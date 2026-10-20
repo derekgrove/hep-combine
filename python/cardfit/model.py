@@ -223,17 +223,23 @@ class Model:
         log_term = np.where(empty, 0.0, self.n_obs * np.log(np.where(empty, 1.0, mu_b)))
         nll = np.sum(mu_b - log_term) + 0.5 * np.sum(np.where(self.bb, (x - self.bb_gobs) ** 2, 0.0))
         mu_b = np.where(empty, 1.0, mu_b)                           # only n/mu is used below; n = 0 there
-        # dNLL/dlog(nu_c): through V_b, and through T_b (x_b is at its optimum, so it does not contribute)
+        # dNLL/dnu_c: through V_b, and through T_b (x_b is at its optimum, so it does not contribute)
         safe_T = np.where(T > 0, T, 1.0)
-        dT = np.where(self.bb[self.cell_bin], (self.rel_err * nu_c) ** 2 / safe_T[self.cell_bin], 0.0)
-        w = (1 - self.n_obs / mu_b)[self.cell_bin] * (nu_c + x[self.cell_bin] * dT)
+        dT = np.where(self.bb[self.cell_bin], self.rel_err ** 2 * nu_c / safe_T[self.cell_bin], 0.0)
+        g_nu = (1 - self.n_obs / mu_b)[self.cell_bin] * (1 + x[self.cell_bin] * dT)
+        w = g_nu * nu_c                                             # dNLL/dlog(nu_c)
         grad = np.zeros_like(params)
         grad[: self.n_lnn] = (self.avg.T @ w) * da + (self.halfdiff.T @ w) * db + (self.log_hi.T @ w) * dc \
             + (self.log_lo.T @ w) * dd
+        sig = np.where(self.is_signal, r, 1.0)
         if self.n_rp:
-            grad[self.n_lnn: self.n_lnn + self.n_rp] = (self.rp_matrix.T @ w) / rp
-        grad[-1] = np.sum(w[self.is_signal]) / r if r != 0 else np.sum(
-            (1 - self.n_obs / mu_b)[self.cell_bin][self.is_signal] * (base * rp_factor)[self.is_signal])
+            # d nu_c / d rp_j = (nu_c without rp_j): the product of the cell's other rateParams, so it stays right
+            # when rp_j = 0 (a normalisation on its lower bound)
+            factors = np.where(self.rp_matrix > 0, rp[None, :], 1.0)
+            for j in range(self.n_rp):
+                others = np.prod(np.delete(factors, j, axis=1), axis=1)
+                grad[self.n_lnn + j] = np.sum(g_nu * base * sig * others * self.rp_matrix[:, j])
+        grad[-1] = np.sum((g_nu * base * rp_factor)[self.is_signal])
         for k, (_, s_down, s_up) in self.constraint.items():
             x = params[k] - self.gobs[k]
             s = s_up if x >= 0 else s_down

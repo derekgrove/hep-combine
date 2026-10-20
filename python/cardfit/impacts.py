@@ -6,7 +6,7 @@ impacts.json format (so Combine's plotImpacts.py reads it too).
 2. For each other floating parameter theta: its 68% interval [theta_lo, theta_hi] from its own profile likelihood
    (MultiDimFit --algo impact), and r refitted with theta held at theta_lo and at theta_hi.
    impact_r = max(|r(theta_hi) - r_hat|, |r(theta_lo) - r_hat|).
-Every fit starts from the nearest solution already found, so the scan follows one minimum.
+Every fit starts from the nearest solution already found and from the best fit; the lower is kept.
 """
 import numpy as np
 from scipy.optimize import brentq
@@ -27,8 +27,13 @@ class _Scan:
         self.solutions = {best.point[self.k]: best.point}
 
     def at(self, value):
+        """The fit with the parameter held at value: from the nearest earlier solution and from the best fit, the
+        lower kept (as in stats.Profile)."""
         near = min(self.solutions, key=lambda v: abs(v - value))
         res = fit(self.model, fixed={self.name: value}, start=self.solutions[near], log=_quiet)
+        if near != self.best.point[self.k]:
+            alt = fit(self.model, fixed={self.name: value}, start=self.best.point, log=_quiet)
+            res = alt if alt.nll < res.nll else res
         self.solutions[value] = res.point
         return res
 

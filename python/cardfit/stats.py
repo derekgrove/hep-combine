@@ -30,7 +30,9 @@ def _quiet(*args):
 
 
 class Profile:
-    """The profile NLL of one dataset as a function of r, each fit started from the nearest earlier solution."""
+    """The profile NLL of one dataset as a function of r. Each point is fitted twice, from the nearest earlier
+    solution and from the global best fit, and the lower NLL is kept: the profile likelihood is the deepest
+    minimum at that r, and the answer must not depend on the order in which points were visited."""
 
     def __init__(self, model, log=_quiet):
         self.model, self.log = model, log
@@ -47,6 +49,9 @@ class Profile:
     def nll(self, r):
         near = min(self.solutions, key=lambda x: abs(x - r))
         res = fit(self.model, fixed={self.poi: r}, start=self.solutions[near], log=_quiet)
+        if near != self.best_r:
+            alt = fit(self.model, fixed={self.poi: r}, start=self.best.point, log=_quiet)
+            res = alt if alt.nll < res.nll else res
         self.solutions[r] = res.point
         return res.nll
 

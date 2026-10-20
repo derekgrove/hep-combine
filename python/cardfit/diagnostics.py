@@ -37,7 +37,10 @@ def jacobian(model, params):
     J[:, : model.n_lnn] = nu[:, None] * (model.avg * da + model.halfdiff * db + model.log_hi * dc + model.log_lo * dd)
     if model.n_rp:
         rp = params[model.n_lnn: model.n_lnn + model.n_rp]
-        J[:, model.n_lnn: model.n_lnn + model.n_rp] = model.rp_matrix * nu[:, None] / np.where(rp == 0, np.inf, rp)
+        factors = np.where(model.rp_matrix > 0, rp[None, :], 1.0)
+        unscaled = model.cell_yields(np.r_[params[: model.n_lnn], np.ones(model.n_rp), params[-1]])
+        for j in range(model.n_rp):             # the cell's other rateParams: right also when rp_j = 0
+            J[:, model.n_lnn + j] = model.rp_matrix[:, j] * unscaled * np.prod(np.delete(factors, j, axis=1), axis=1)
     r = params[-1]
     base = model.with_data().cell_yields(np.r_[params[:-1], 1.0])
     J[:, -1] = np.where(model.is_signal, base, 0.0)

@@ -48,17 +48,18 @@ def _signal_key(model, path):
 def _groups(path, bins):
     if path:
         cfg = tomllib.load(open(path, "rb"))
-        groups = [(g["name"], g["bins"]) for g in cfg.get("group", [])]
-        merge = [(m["label"], m["processes"]) for m in cfg.get("merge", [])]
+        groups = [(g["name"], g.get("include", g.get("bins", [])), g.get("exclude", [])) for g in cfg.get("group", [])]
+        merge = [(m.get("name", m.get("label")), m.get("include", m.get("processes", [])), m.get("exclude", []))
+                 for m in cfg.get("merge", [])]
         return groups, merge
     if len(bins) <= 60:
-        return [("all", ["*"])], []
+        return [("all", ["*"], [])], []
     keys = []
     for b in bins:                      # default: one plot per region, the first four name tokens after "Bin_"
         k = "_".join(b.replace("Bin_", "").split("_")[:4])
         if k not in keys:
             keys.append(k)
-    return [(k, [f"Bin_{k}_*", f"Bin_{k}"]) for k in keys], []
+    return [(k, [f"Bin_{k}_*", f"Bin_{k}"], []) for k in keys], []
 
 
 def main(argv=None):
@@ -86,7 +87,7 @@ def main(argv=None):
             p.add_argument("--out", required=True, help="output directory")
         if name == "diagnostics":
             p.add_argument("--toys", type=int, default=0, help="yield uncertainties from N parameter draws (Combine uses 200)")
-            p.add_argument("--groups", help="TOML: [[group]] name, bins = [globs]; [[merge]] label, processes = [globs]")
+            p.add_argument("--groups", help="TOML: [[group]] name, include, exclude (bin globs); [[merge]] name, include, exclude (process globs)")
             p.add_argument("--skip-sb", action="store_true", help="background-only fit only")
             p.add_argument("--no-plots", action="store_true")
         if name == "impacts":

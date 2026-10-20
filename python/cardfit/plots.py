@@ -187,8 +187,9 @@ def limit_bands(limits, out, x="dm", xsec=None, title=None, lumi=None):
 
 def stack(diag, out, which="fit_b", groups=None, merge=None, title=None, log=True):
     """Pre- or post-fit stack of the background processes over the bins of one group, data on top, ratio below.
-    groups: [(name, [bin glob, ...])]; merge: [(label, [process glob, ...])] (first match wins; unmatched
-    processes are drawn as themselves). Writes one file per group: <out>/<which>_<group>.pdf."""
+    groups: [(name, [include globs], [exclude globs])]; merge: [(label, [include globs], [exclude globs])]
+    (a process goes to the first merge it matches; unmatched processes are drawn as themselves). A bin or process
+    matches when its whole name matches an include glob and no exclude glob. Writes <out>/<which>_<group>.pdf."""
     import fnmatch
     from pathlib import Path
 
@@ -199,11 +200,16 @@ def stack(diag, out, which="fit_b", groups=None, merge=None, title=None, log=Tru
     from .diagnostics import garwood
 
     Path(out).mkdir(parents=True, exist_ok=True)
-    groups = groups or [("all", ["*"])]
+    groups = [g if len(g) == 3 else (g[0], g[1], []) for g in (groups or [("all", ["*"])])]
+    merge = [m if len(m) == 3 else (m[0], m[1], []) for m in (merge or [])]
+
+    def matches(name, include, exclude):
+        return (any(fnmatch.fnmatchcase(name, p) for p in include)
+                and not any(fnmatch.fnmatchcase(name, p) for p in exclude))
     tab = diag[which]["bins"] if which != "prefit" else diag["prefit"]["bins"]
     written = []
-    for gname, patterns in groups:
-        bins = [b for b in diag["bins"] if any(fnmatch.fnmatchcase(b, p) for p in patterns)]
+    for gname, include, exclude in groups:
+        bins = [b for b in diag["bins"] if matches(b, include, exclude)]
         if not bins:
             continue
         stacks = {}
@@ -211,8 +217,7 @@ def stack(diag, out, which="fit_b", groups=None, merge=None, title=None, log=Tru
             for proc, (val, _) in tab[b]["processes"].items():
                 if "SMS" in proc or "Cascades" in proc:
                     continue
-                label = next((lab for lab, pats in (merge or []) if any(fnmatch.fnmatchcase(proc, p) for p in pats)),
-                             proc)
+                label = next((lab for lab, inc, exc in merge if matches(proc, inc, exc)), proc)
                 stacks.setdefault(label, np.zeros(len(bins)))[j] += val
         order = sorted(stacks, key=lambda k: stacks[k].sum())
         total = np.array([tab[b]["total_background"][0] for b in bins])
