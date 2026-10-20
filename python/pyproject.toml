@@ -1,12 +1,13 @@
 [project]
 name = "cardfit"
-version = "0.1.0"
+version = "0.2.0"
 description = "Read a CMS Combine datacard and fit it: the same likelihood as Combine, with every step visible"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24", "scipy>=1.10"]
 
 [project.optional-dependencies]
 shapes = ["uproot>=5"]
+plots = ["matplotlib>=3.7"]
 test = ["pytest"]
 
 [project.scripts]

@@ -22,6 +22,7 @@ Which bins get one: Combine decides at setup, from the pre-fit yields with signa
 include-signal: no parameter if the error is 0; per-process parameters if round(sum^2 / err^2) <= threshold
 (not supported here yet: an error names the bins); otherwise x_b.
 """
+import copy
 import fnmatch
 
 import numpy as np
@@ -73,15 +74,41 @@ class Model:
         self.names = self.lnn_names + self.rp_names + [poi]
         self.n_lnn, self.n_rp = n_k, len(self.rp_names)
         self.initial = np.array([0.0] * n_k + [rp.initial for rp in card.rate_params] + [1.0])
+        # r >= 0, as in Combine (its default range is [0, 20], widened when a limit needs it)
         self.bounds = ([(None, None)] * n_k
-                       + [rp.bounds or (None, None) for rp in card.rate_params] + [(None, None)])
+                       + [rp.bounds or (None, None) for rp in card.rate_params] + [(0.0, None)])
         # Gaussian constraints: every lnN nuisance (0, 1), plus param lines (on any parameter)
         self.constraint = {k: (0.0, 1.0, 1.0) for k in range(n_k)}
         for p in card.params:
             if p.name not in self.names:
                 raise ValueError(f"param {p.name}: no such parameter in the model")
             self.constraint[self.names.index(p.name)] = (p.mean, p.sigma_down, p.sigma_up)
+        # global observables: the centre of each constraint (Combine's "global observables"). They are the
+        # nominal means for real data; an Asimov dataset made after a fit moves them to the fitted values.
+        self.gobs = np.zeros(len(self.names))
+        for k, (mean, _, _) in self.constraint.items():
+            self.gobs[k] = mean
         self._setup_mc_stats(card, mc_errors)
+        self.bb_gobs = np.zeros(len(self.bins))                  # global observables of the MC-stat parameters
+
+    def with_data(self, n_obs=None, gobs=None, bb_gobs=None):
+        """The same model with other observed counts and/or global observables (e.g. an Asimov dataset)."""
+        m = copy.copy(self)
+        if n_obs is not None:
+            m.n_obs = np.asarray(n_obs, float)
+        if gobs is not None:
+            m.gobs = np.asarray(gobs, float)
+        if bb_gobs is not None:
+            m.bb_gobs = np.asarray(bb_gobs, float)
+        return m
+
+    def expected(self, params):
+        """Expected count per bin at params, with each MC-stat parameter at its best value for the current data,
+        and those values: (counts, x)."""
+        nu_c = self.cell_yields(params)
+        nu_b = np.bincount(self.cell_bin, weights=nu_c, minlength=len(self.bins))
+        x, T = self.bb_profile(nu_c, nu_b)
+        return np.maximum(nu_b + T * x, 0.0), x
 
     def _setup_mc_stats(self, card, mc_errors):
         self.bb = np.zeros(len(self.bins), bool)                 # bins with a Barlow-Beeston-lite parameter
@@ -155,9 +182,9 @@ class Model:
         x = np.zeros(len(self.bins))
         on = self.bb & (T > 0)
         if on.any():
-            V, Tn, n = nu_b[on], T[on], self.n_obs[on]
-            b = Tn + V / Tn
-            c = V - n
+            V, Tn, n, g = nu_b[on], T[on], self.n_obs[on], self.bb_gobs[on]
+            b = Tn + V / Tn - g
+            c = V - n - (V / Tn) * g
             tmp = -0.5 * (b + np.copysign(1.0, b) * np.sqrt(b * b - 4 * c))
             x[on] = np.maximum(tmp, c / tmp)
         return x, T
@@ -194,7 +221,7 @@ class Model:
         if np.any(mu_b[~empty] <= 0):
             return np.inf, np.zeros_like(params)
         log_term = np.where(empty, 0.0, self.n_obs * np.log(np.where(empty, 1.0, mu_b)))
-        nll = np.sum(mu_b - log_term) + 0.5 * np.sum(x * x)
+        nll = np.sum(mu_b - log_term) + 0.5 * np.sum(np.where(self.bb, (x - self.bb_gobs) ** 2, 0.0))
         mu_b = np.where(empty, 1.0, mu_b)                           # only n/mu is used below; n = 0 there
         # dNLL/dlog(nu_c): through V_b, and through T_b (x_b is at its optimum, so it does not contribute)
         safe_T = np.where(T > 0, T, 1.0)
@@ -207,8 +234,8 @@ class Model:
             grad[self.n_lnn: self.n_lnn + self.n_rp] = (self.rp_matrix.T @ w) / rp
         grad[-1] = np.sum(w[self.is_signal]) / r if r != 0 else np.sum(
             (1 - self.n_obs / mu_b)[self.cell_bin][self.is_signal] * (base * rp_factor)[self.is_signal])
-        for k, (mean, s_down, s_up) in self.constraint.items():
-            x = params[k] - mean
+        for k, (_, s_down, s_up) in self.constraint.items():
+            x = params[k] - self.gobs[k]
             s = s_up if x >= 0 else s_down
             nll += 0.5 * (x / s) ** 2
             grad[k] += x / s ** 2

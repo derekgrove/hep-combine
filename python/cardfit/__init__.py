@@ -3,7 +3,7 @@ from .datacard import read, Datacard, DatacardError
 from .model import Model
 from .fit import fit, find_minima, FitResult
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 
 def load(path, mass="120", log=print):

@@ -28,6 +28,8 @@ class FitResult:
     eigenvalues: np.ndarray
     eigenvectors: np.ndarray
     warnings: list
+    point: np.ndarray = None        # every parameter of the model at the result (fixed ones included)
+    at_bound: list = None           # free parameters that ended on a bound (their error is the Hessian's, as Hesse)
 
     def table(self, top=None):
         order = np.argsort(-np.abs(self.values)) if top else range(len(self.names))
@@ -71,13 +73,25 @@ def find_minima(model, fixed=None, starts=20, seed=1, spread=1.0, log=print):
     return found
 
 
-def hessian(f_grad, x, step=1e-5):
+def hessian(f_grad, x, step=1e-5, lo=None, hi=None):
+    """Finite differences of the analytic gradient: central, or one-sided next to a bound (the likelihood may
+    not exist beyond it, e.g. a negative signal strength)."""
     n = len(x)
+    lo = np.full(n, -np.inf) if lo is None else lo
+    hi = np.full(n, np.inf) if hi is None else hi
     H = np.zeros((n, n))
+    g0 = None
     for i in range(n):
         e = np.zeros(n)
         e[i] = step
-        H[:, i] = (f_grad(x + e) - f_grad(x - e)) / (2 * step)
+        if x[i] - step < lo[i]:
+            g0 = f_grad(x) if g0 is None else g0
+            H[:, i] = (f_grad(x + e) - g0) / step
+        elif x[i] + step > hi[i]:
+            g0 = f_grad(x) if g0 is None else g0
+            H[:, i] = (g0 - f_grad(x - e)) / step
+        else:
+            H[:, i] = (f_grad(x + e) - f_grad(x - e)) / (2 * step)
     return 0.5 * (H + H.T)
 
 
@@ -109,6 +123,10 @@ def fit(model, fixed=None, start=None, tolerance=1e-6, max_newton=50, log=print)
 
     x = full[free]
     log(f"fit: {len(names)} free parameters, {len(fixed)} fixed ({', '.join(f'{k}={v:g}' for k, v in fixed.items())})")
+    if not len(x):                                          # nothing to fit: the NLL at the given point
+        e = np.zeros((0, 0))
+        return FitResult([], x, x, e, fg(x)[0], 0.0, True, "converged (no free parameters)", time.time() - t0,
+                         np.zeros(0), e, model.warnings(full), point=full, at_bound=[])
     res = minimize(fg, x, jac=True, method="L-BFGS-B", bounds=bounds,
                    options={"maxiter": 20000, "maxfun": 50000, "ftol": 1e-15, "gtol": 1e-9})
     x = res.x
@@ -117,15 +135,20 @@ def fit(model, fixed=None, start=None, tolerance=1e-6, max_newton=50, log=print)
     lo = np.array([b[0] if b[0] is not None else -np.inf for b in bounds])
     hi = np.array([b[1] if b[1] is not None else np.inf for b in bounds])
     edm, H = np.inf, None
+    # Newton steps on the parameters that are not held at a bound (a parameter on its bound whose gradient points
+    # outwards stays there, as in L-BFGS-B's active set)
     for it in range(max_newton):
         g = grad(x)
-        H = hessian(grad, x)
+        H = hessian(grad, x, lo=lo, hi=hi)
+        held = ((x <= lo + 1e-12) & (g > 0)) | ((x >= hi - 1e-12) & (g < 0))
+        move = ~held
+        step = np.zeros_like(x)
         try:
-            step = np.linalg.solve(H, g)
+            step[move] = np.linalg.solve(H[np.ix_(move, move)], g[move])
         except np.linalg.LinAlgError:
             log("  Newton: singular Hessian, stopping")
             break
-        edm = 0.5 * float(g @ step)
+        edm = 0.5 * float(g[move] @ step[move])
         if edm < tolerance:
             break
         new, f_old = np.clip(x - step, lo, hi), fg(x)[0]
@@ -136,14 +159,18 @@ def fit(model, fixed=None, start=None, tolerance=1e-6, max_newton=50, log=print)
         x = new
     log(f"  Newton: {it + 1} step(s), EDM {edm:.3g}")
 
+    held = ((x <= lo + 1e-12) & (grad(x) > 0)) | ((x >= hi - 1e-12) & (grad(x) < 0))
     eigval, eigvec = np.linalg.eigh(H)
-    converged = edm < tolerance and eigval.min() > 0
+    free_eig = np.linalg.eigvalsh(H[np.ix_(~held, ~held)]) if (~held).any() else np.array([1.0])
+    converged = edm < tolerance and free_eig.min() > 0
     try:
         cov = np.linalg.inv(H)
         errors = np.sqrt(np.clip(np.diag(cov), 0, None))
     except np.linalg.LinAlgError:
         cov, errors = np.full_like(H, np.nan), np.full(len(x), np.nan)
-    message = "converged" if converged else ("Hessian not positive definite" if eigval.min() <= 0 else "EDM above tolerance")
+    message = "converged" if converged else ("Hessian not positive definite" if free_eig.min() <= 0 else "EDM above tolerance")
+    if held.any():
+        message += " (" + ", ".join(n for n, h in zip(names, held) if h) + " at a bound)"
     seconds = time.time() - t0
     log(f"  {message}; NLL {fg(x)[0]:.6f}; smallest Hessian eigenvalue {eigval.min():.3g}; {seconds:.1f} s")
     warnings = model.warnings(expand(x))
@@ -151,4 +178,5 @@ def fit(model, fixed=None, start=None, tolerance=1e-6, max_newton=50, log=print)
         log(f"  WARNING: {w}")
     if warnings and converged is False and eigval.min() <= 0:
         message += " (at a likelihood kink, see warnings)"
-    return FitResult(names, x, errors, cov, fg(x)[0], edm, converged, message, seconds, eigval, eigvec, warnings)
+    return FitResult(names, x, errors, cov, fg(x)[0], edm, converged, message, seconds, eigval, eigvec, warnings,
+                     point=expand(x), at_bound=[n for n, h in zip(names, held) if h])
