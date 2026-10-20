@@ -34,6 +34,11 @@
 //!
 //! A bin observing 0 events may reach expectation 0 (the MC-stat parameter's boundary); its term is then mu, with
 //! no log.
+//!
+//! Global observables (Combine's name): each Gaussian constraint is centred on one, `gobs` (its mean for real data),
+//! and each Barlow-Beeston-lite parameter on its own, `bb_gobs` (0 for real data). An Asimov dataset made after a fit
+//! moves them to the fitted values; the constraints become (theta - g)^2 / 2 and (x - g_b)^2 / 2, and x_b then solves
+//! `x^2 + x (T + V/T - g_b) + (V - n - g_b V/T) = 0`. [`Model::with_data`] makes such a dataset's model.
 
 use crate::datacard::{matches, AutoMcStats, Datacard};
 
@@ -198,14 +203,20 @@ pub struct Model {
     pub n_rp: usize,
     /// Starting values: 0 for nuisances, each rateParam's initial value, r = 1.
     pub initial: Vec<f64>,
-    /// (min, max) of each parameter; infinite where unbounded.
+    /// (min, max) of each parameter; infinite where unbounded. r is kept >= 0, as in Combine.
     pub bounds: Vec<(f64, f64)>,
     /// Gaussian constraints: every lnN nuisance (0, 1), then the param lines (on any parameter).
     pub constraints: Vec<Constraint>,
+    /// The global observable of every parameter (the centre of its constraint; 0 for unconstrained ones).
+    pub gobs: Vec<f64>,
     /// Bins with a Barlow-Beeston-lite parameter.
     pub bb: Vec<bool>,
+    /// The global observable of each bin's Barlow-Beeston-lite parameter (0 for real data).
+    pub bb_gobs: Vec<f64>,
     /// Relative MC error of each cell (histogram error / content; 0 without one).
     pub rel_err: Vec<f64>,
+    /// The card's nuisance groups (name and members, in the order first defined).
+    pub groups: Vec<(String, Vec<String>)>,
 }
 
 /// MC statistical content and error of each cell, in the order of `Datacard::cells` (`(0, 0)` for cells without a
@@ -281,7 +292,7 @@ impl Model {
                 .iter()
                 .map(|rp| rp.bounds.unwrap_or(unbounded)),
         );
-        bounds.push(unbounded);
+        bounds.push((0.0, f64::INFINITY)); // r >= 0, as in Combine (its default range is [0, 20], widened as needed)
 
         // Gaussian constraints: every lnN nuisance (0, 1), plus param lines (on any parameter)
         let mut constraints: Vec<Constraint> = (0..n_lnn)
@@ -308,6 +319,12 @@ impl Model {
             }
         }
 
+        // global observables: the centre of each constraint; an Asimov dataset made after a fit moves them
+        let mut gobs = vec![0.0; names.len()];
+        for c in &constraints {
+            gobs[c.index] = c.mean;
+        }
+
         let n_bins = bins.len();
         let n_cells = cells.len();
         let mut model = Model {
@@ -329,8 +346,11 @@ impl Model {
             initial,
             bounds,
             constraints,
+            gobs,
             bb: vec![false; n_bins],
+            bb_gobs: vec![0.0; n_bins],
             rel_err: vec![0.0; n_cells],
+            groups: card.groups.clone(),
         };
         model.setup_mc_stats(card, mc_errors)?;
         Ok(model)
@@ -389,6 +409,63 @@ impl Model {
             ));
         }
         Ok(())
+    }
+
+    /// The same model with other observed counts and/or global observables (e.g. an Asimov dataset).
+    pub fn with_data(
+        &self,
+        n_obs: Option<Vec<f64>>,
+        gobs: Option<Vec<f64>>,
+        bb_gobs: Option<Vec<f64>>,
+    ) -> Model {
+        let mut m = self.clone();
+        if let Some(n) = n_obs {
+            m.n_obs = n;
+        }
+        if let Some(g) = gobs {
+            m.gobs = g;
+        }
+        if let Some(g) = bb_gobs {
+            m.bb_gobs = g;
+        }
+        m
+    }
+
+    /// The expected count of every bin at `params`, with each MC-stat parameter at its best value for the current
+    /// data (counts below 0 raised to 0), and those values: (counts, x).
+    pub fn expected(&self, params: &[f64]) -> (Vec<f64>, Vec<f64>) {
+        let nu_c = self.cell_yields(params);
+        let nu_b = self.sum_by_bin(nu_c.iter().copied());
+        let (x, t) = self.bb_profile(&nu_c, &nu_b);
+        let counts = (0..self.bins.len())
+            .map(|j| np_maximum(nu_b[j] + t[j] * x[j], 0.0))
+            .collect();
+        (counts, x)
+    }
+
+    /// The parameter vector with `name` set to `value`.
+    pub fn with_value(&self, params: &[f64], name: &str, value: f64) -> Vec<f64> {
+        let mut p = params.to_vec();
+        p[self.index(name)] = value;
+        p
+    }
+
+    /// The index of parameter `name` (panics if there is none).
+    pub fn index(&self, name: &str) -> usize {
+        self.names
+            .iter()
+            .position(|n| n == name)
+            .unwrap_or_else(|| panic!("no parameter {name}"))
+    }
+
+    /// The nominal point with the signal strength at `r`: lnN nuisances at their global observables, rateParams at
+    /// their initial values (the parameters of a pre-fit Asimov dataset, Combine's `-t -1 --expectSignal r`).
+    pub fn nominal(&self, r: f64) -> Vec<f64> {
+        let mut p = self.initial.clone();
+        p[..self.n_lnn].copy_from_slice(&self.gobs[..self.n_lnn]);
+        let last = p.len() - 1;
+        p[last] = r;
+        p
     }
 
     // ---- expected yields ----
@@ -460,7 +537,8 @@ impl Model {
         out
     }
 
-    fn sum_by_bin(&self, per_cell: impl Iterator<Item = f64>) -> Vec<f64> {
+    /// Per-cell values summed into their bins.
+    pub fn sum_by_bin(&self, per_cell: impl Iterator<Item = f64>) -> Vec<f64> {
         let mut out = vec![0.0; self.bins.len()];
         for (i, v) in per_cell.enumerate() {
             out[self.cell_bin[i]] += v;
@@ -468,25 +546,29 @@ impl Model {
         out
     }
 
-    /// The best x_b of each Barlow-Beeston-lite bin (0 elsewhere), and T_b, for cell yields `nu_c` and bin yields
-    /// `nu_b`.
-    pub fn bb_profile(&self, nu_c: &[f64], nu_b: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    /// T_b of every bin (0 for bins without a Barlow-Beeston-lite parameter), for cell yields `nu_c`.
+    pub fn mc_error(&self, nu_c: &[f64]) -> Vec<f64> {
         let t2 = self.sum_by_bin(
             nu_c.iter()
                 .zip(&self.rel_err)
                 .map(|(nu, rel)| (rel * nu).powi(2)),
         );
-        let t: Vec<f64> = t2
-            .iter()
+        t2.iter()
             .zip(&self.bb)
             .map(|(t2, &bb)| if bb { t2.sqrt() } else { 0.0 })
-            .collect();
+            .collect()
+    }
+
+    /// The best x_b of each Barlow-Beeston-lite bin (0 elsewhere), and T_b, for cell yields `nu_c` and bin yields
+    /// `nu_b`.
+    pub fn bb_profile(&self, nu_c: &[f64], nu_b: &[f64]) -> (Vec<f64>, Vec<f64>) {
+        let t = self.mc_error(nu_c);
         let mut x = vec![0.0; self.bins.len()];
         for j in 0..self.bins.len() {
             if self.bb[j] && t[j] > 0.0 {
-                let (v, tj, n) = (nu_b[j], t[j], self.n_obs[j]);
-                let b = tj + v / tj;
-                let c = v - n;
+                let (v, tj, n, g) = (nu_b[j], t[j], self.n_obs[j], self.bb_gobs[j]);
+                let b = tj + v / tj - g;
+                let c = v - n - (v / tj) * g;
                 let tmp = -0.5 * (b + 1f64.copysign(b) * (b * b - 4.0 * c).sqrt());
                 x[j] = np_maximum(tmp, c / tmp);
             }
@@ -555,29 +637,35 @@ impl Model {
             };
             nll += mu_b[j] - log_term;
         }
-        nll += 0.5 * x.iter().map(|x| x * x).sum::<f64>();
+        nll += 0.5
+            * (0..self.bins.len())
+                .filter(|&j| self.bb[j])
+                .map(|j| (x[j] - self.bb_gobs[j]).powi(2))
+                .sum::<f64>();
         for j in 0..self.bins.len() {
             if empty[j] {
                 mu_b[j] = 1.0; // only n/mu is used below; n = 0 there
             }
         }
 
-        // dNLL/dlog(nu_c): through V_b, and through T_b (x_b is at its optimum, so it does not contribute)
+        // dNLL/dnu_c: through V_b, and through T_b (x_b is at its optimum, so it does not contribute)
         let pull: Vec<f64> = (0..self.bins.len())
             .map(|j| 1.0 - self.n_obs[j] / mu_b[j])
             .collect();
-        let w: Vec<f64> = (0..n_cells)
+        let g_nu: Vec<f64> = (0..n_cells)
             .map(|i| {
                 let b = self.cell_bin[i];
                 let safe_t = if t[b] > 0.0 { t[b] } else { 1.0 };
                 let d_t = if self.bb[b] {
-                    (self.rel_err[i] * nu_c[i]).powi(2) / safe_t
+                    self.rel_err[i].powi(2) * nu_c[i] / safe_t
                 } else {
                     0.0
                 };
-                pull[b] * (nu_c[i] + x[b] * d_t)
+                pull[b] * (1.0 + x[b] * d_t)
             })
             .collect();
+        // dNLL/dlog(nu_c)
+        let w: Vec<f64> = (0..n_cells).map(|i| g_nu[i] * nu_c[i]).collect();
 
         let mut grad = vec![0.0; params.len()];
         for (k, (column, c)) in self.lnn.iter().zip(&coefficients).enumerate() {
@@ -606,25 +694,30 @@ impl Model {
                     * slope
             };
         }
+        // d nu_c / d rp_j = nu_c without rp_j: the product of the cell's other rateParams, so it stays right when
+        // rp_j = 0 (a normalisation on its lower bound)
         let rp = &params[self.n_lnn..self.n_lnn + self.n_rp];
         for (j, cells) in self.rate_param_cells.iter().enumerate() {
-            grad[self.n_lnn + j] = cells.iter().map(|&i| w[i]).sum::<f64>() / rp[j];
+            grad[self.n_lnn + j] = cells
+                .iter()
+                .map(|&i| {
+                    let others: f64 = self.cell_rate_params[i]
+                        .iter()
+                        .filter(|&&k| k != j)
+                        .map(|&k| rp[k])
+                        .product();
+                    let signal = if self.is_signal[i] { r } else { 1.0 };
+                    g_nu[i] * base[i] * signal * others
+                })
+                .sum();
         }
         let last = params.len() - 1;
-        grad[last] = if r != 0.0 {
-            (0..n_cells)
-                .filter(|&i| self.is_signal[i])
-                .map(|i| w[i])
-                .sum::<f64>()
-                / r
-        } else {
-            (0..n_cells)
-                .filter(|&i| self.is_signal[i])
-                .map(|i| pull[self.cell_bin[i]] * base[i] * rp_factor[i])
-                .sum::<f64>()
-        };
+        grad[last] = (0..n_cells)
+            .filter(|&i| self.is_signal[i])
+            .map(|i| g_nu[i] * base[i] * rp_factor[i])
+            .sum::<f64>();
         for c in &self.constraints {
-            let d = params[c.index] - c.mean;
+            let d = params[c.index] - self.gobs[c.index];
             let s = if d >= 0.0 { c.sigma_up } else { c.sigma_down };
             nll += 0.5 * (d / s).powi(2);
             grad[c.index] += d / (s * s);

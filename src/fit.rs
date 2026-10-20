@@ -6,6 +6,11 @@
 //!      to the minimum (EDM = g^T H^-1 g / 2) is below the tolerance;
 //!   3. errors from the inverse Hessian; the Hessian's eigenvalues are kept, since a near-zero eigenvalue is a
 //!      direction the data cannot constrain, and its eigenvector says which parameters make it up.
+//!
+//! Bounds: a parameter on its bound whose gradient points outwards is held there during the Newton steps (as in
+//! L-BFGS-B's active set), and the Hessian is taken with one-sided differences next to a bound (the likelihood may
+//! not exist beyond it, e.g. a negative signal strength). Such a parameter is named in the message and in
+//! `at_bound`; its error is the Hessian's, as Hesse gives it.
 
 use std::time::Instant;
 
@@ -42,6 +47,10 @@ pub struct FitResult {
     pub eigenvectors: DMatrix<f64>,
     /// Conditions at the minimum that make the errors unreliable (`Model::warnings`).
     pub warnings: Vec<String>,
+    /// Every parameter of the model at the result, fixed ones included (in the order of `Model::names`).
+    pub point: Vec<f64>,
+    /// The free parameters that ended on a bound, held there by their gradient.
+    pub at_bound: Vec<String>,
 }
 
 impl FitResult {
@@ -200,21 +209,58 @@ pub fn find_minima_from(
     Ok(found)
 }
 
-/// The Hessian by central differences of the gradient `grad` at `x` with `step` (the fit uses 1e-5), symmetrised.
-pub fn hessian(grad: &dyn Fn(&[f64]) -> Vec<f64>, x: &[f64], step: f64) -> DMatrix<f64> {
+/// The Hessian by finite differences of the gradient `grad` at `x` with `step` (the fit uses 1e-5), symmetrised:
+/// central differences, or one-sided ones where a step would cross a bound in `bounds` (one (min, max) per
+/// variable; `None` for no bounds).
+pub fn hessian(
+    grad: &dyn Fn(&[f64]) -> Vec<f64>,
+    x: &[f64],
+    step: f64,
+    bounds: Option<&[(f64, f64)]>,
+) -> DMatrix<f64> {
     let n = x.len();
     let mut h = DMatrix::zeros(n, n);
+    let mut g0: Option<Vec<f64>> = None; // the gradient at x, if a one-sided difference needs it
     for i in 0..n {
+        let (lo, hi) = bounds.map_or((f64::NEG_INFINITY, f64::INFINITY), |b| b[i]);
         let mut up = x.to_vec();
         let mut down = x.to_vec();
         up[i] += step;
         down[i] -= step;
-        let (gu, gd) = (grad(&up), grad(&down));
+        let column: Vec<f64> = if x[i] - step < lo {
+            let g0 = g0.get_or_insert_with(|| grad(x));
+            let gu = grad(&up);
+            (0..n).map(|k| (gu[k] - g0[k]) / step).collect()
+        } else if x[i] + step > hi {
+            let g0 = g0.get_or_insert_with(|| grad(x));
+            let gd = grad(&down);
+            (0..n).map(|k| (g0[k] - gd[k]) / step).collect()
+        } else {
+            let (gu, gd) = (grad(&up), grad(&down));
+            (0..n).map(|k| (gu[k] - gd[k]) / (2.0 * step)).collect()
+        };
         for k in 0..n {
-            h[(k, i)] = (gu[k] - gd[k]) / (2.0 * step);
+            h[(k, i)] = column[k];
         }
     }
     (&h + h.transpose()) * 0.5
+}
+
+/// Which variables are held at a bound: on their lower bound with a positive gradient, or on their upper bound with
+/// a negative one (the minimiser would push them out).
+fn held_at_bound(x: &[f64], gradient: &[f64], bounds: &[(f64, f64)]) -> Vec<bool> {
+    (0..x.len())
+        .map(|i| {
+            let (lo, hi) = bounds[i];
+            (x[i] <= lo + 1e-12 && gradient[i] > 0.0) || (x[i] >= hi - 1e-12 && gradient[i] < 0.0)
+        })
+        .collect()
+}
+
+/// The submatrix of `h` on the rows and columns where `keep` is true.
+fn submatrix(h: &DMatrix<f64>, keep: &[bool]) -> DMatrix<f64> {
+    let idx: Vec<usize> = (0..keep.len()).filter(|&i| keep[i]).collect();
+    DMatrix::from_fn(idx.len(), idx.len(), |r, c| h[(idx[r], idx[c])])
 }
 
 /// Fit `model` with the parameters in `fixed` held at their values, from `start` (a full parameter vector; the
@@ -279,6 +325,25 @@ pub fn fit_with(
         fixed_text.join(", ")
     ));
     let x0: Vec<f64> = free.iter().map(|&i| full[i]).collect();
+    if x0.is_empty() {
+        // nothing to fit: the NLL at the given point
+        return Ok(FitResult {
+            names,
+            values: Vec::new(),
+            errors: Vec::new(),
+            covariance: DMatrix::zeros(0, 0),
+            nll: fg(&x0).0,
+            edm: 0.0,
+            converged: true,
+            message: "converged (no free parameters)".into(),
+            seconds: t0.elapsed().as_secs_f64(),
+            eigenvalues: Vec::new(),
+            eigenvectors: DMatrix::zeros(0, 0),
+            warnings: model.warnings(&full),
+            point: full.clone(),
+            at_bound: Vec::new(),
+        });
+    }
     let res = lbfgs::minimize(
         &mut |x: &[f64]| fg(x),
         &x0,
@@ -310,15 +375,30 @@ pub fn fit_with(
     let mut edm = f64::INFINITY;
     let mut h = DMatrix::zeros(n, n);
     let mut steps = 0;
+    // Newton steps on the variables that are not held at a bound (a variable on its bound whose gradient points
+    // outwards stays there, as in L-BFGS-B's active set)
     for it in 0..max_newton {
         steps = it + 1;
-        let gr = DVector::from_vec(grad(&x));
-        h = hessian(&grad, &x, 1e-5);
-        let Some(step) = h.clone().lu().solve(&gr) else {
+        let gr = grad(&x);
+        h = hessian(&grad, &x, 1e-5, Some(&bounds));
+        let held = held_at_bound(&x, &gr, &bounds);
+        let moving: Vec<usize> = (0..n).filter(|&i| !held[i]).collect();
+        let g_move = DVector::from_fn(moving.len(), |r, _| gr[moving[r]]);
+        let h_move = submatrix(&h, &held.iter().map(|b| !b).collect::<Vec<_>>());
+        let solved = if moving.is_empty() {
+            Some(DVector::zeros(0))
+        } else {
+            h_move.lu().solve(&g_move)
+        };
+        let Some(step_move) = solved else {
             log("  Newton: singular Hessian, stopping");
             break;
         };
-        edm = 0.5 * gr.dot(&step);
+        let mut step = vec![0.0; n];
+        for (r, &i) in moving.iter().enumerate() {
+            step[i] = step_move[r];
+        }
+        edm = 0.5 * g_move.dot(&step_move);
         if edm < tolerance {
             break;
         }
@@ -341,8 +421,29 @@ pub fn fit_with(
     let eigenvalues: Vec<f64> = order.iter().map(|&i| eigen.eigenvalues[i]).collect();
     let eigenvectors = DMatrix::from_fn(n, n, |r, c| eigen.eigenvectors[(r, order[c])]);
     let smallest = eigenvalues.first().copied().unwrap_or(f64::NAN);
+    // positive definiteness is asked of the variables not held at a bound
+    let held = held_at_bound(&x, &grad(&x), &bounds);
+    let free_smallest = if held.iter().all(|&b| b) {
+        1.0
+    } else {
+        submatrix(&h, &held.iter().map(|b| !b).collect::<Vec<_>>())
+            .symmetric_eigen()
+            .eigenvalues
+            .iter()
+            .fold(f64::INFINITY, |a, &b| {
+                if a.is_nan() || b.is_nan() {
+                    f64::NAN
+                } else {
+                    a.min(b)
+                }
+            })
+    };
+    let at_bound: Vec<String> = (0..n)
+        .filter(|&i| held[i])
+        .map(|i| names[i].clone())
+        .collect();
 
-    let converged = edm < tolerance && smallest > 0.0;
+    let converged = edm < tolerance && free_smallest > 0.0;
     let (covariance, errors) = match h.clone().try_inverse() {
         Some(cov) => {
             let errors = (0..n).map(|i| cov[(i, i)].max(0.0).sqrt()).collect();
@@ -352,18 +453,22 @@ pub fn fit_with(
     };
     let mut message = if converged {
         "converged".to_string()
-    } else if smallest <= 0.0 {
+    } else if free_smallest <= 0.0 {
         "Hessian not positive definite".to_string()
     } else {
         "EDM above tolerance".to_string()
     };
+    if !at_bound.is_empty() {
+        message += &format!(" ({} at a bound)", at_bound.join(", "));
+    }
     let seconds = t0.elapsed().as_secs_f64();
     let nll = fg(&x).0;
     log(&format!(
         "  {message}; NLL {nll:.6}; smallest Hessian eigenvalue {}; {seconds:.1} s",
         g(smallest, 3)
     ));
-    let warnings = model.warnings(&expand(&x));
+    let point = expand(&x);
+    let warnings = model.warnings(&point);
     for w in &warnings {
         log(&format!("  WARNING: {w}"));
     }
@@ -383,5 +488,7 @@ pub fn fit_with(
         eigenvalues,
         eigenvectors,
         warnings,
+        point,
+        at_bound,
     })
 }

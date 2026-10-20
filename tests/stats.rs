@@ -1,0 +1,583 @@
+//! Limits, significances, diagnostics, impacts, z-scores and plots: against answers known in closed form (the Python
+//! reference's `tests/test_stats.py`, ported), and against the Python reference's numbers on small synthetic cards
+//! (`references/oracle_stats.json`, made by `references/stats_oracle.py`).
+
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use cardfit::diagnostics::{fit_diagnostics, garwood, prepost_csv, yields, Yields};
+use cardfit::impacts::impacts;
+use cardfit::stats::{limits, significance, QUANTILES};
+use cardfit::zscore::{bin_z, table, zscores};
+use cardfit::{fit, quiet, Model};
+use nalgebra::DMatrix;
+use serde_json::Value;
+
+fn one_bin(n: f64, s: f64, b: f64, lnn: Option<f64>) -> Model {
+    let syst = lnn.map_or(String::new(), |k| format!("\nunc lnN {k} {k}"));
+    let text = format!(
+        "bin a\nobservation {n}\nbin a a\nprocess sig bkg\nprocess 0 1\nrate {s} {b}{syst}\n"
+    );
+    Model::new(&cardfit::datacard::parse("one.txt", &text).unwrap(), None).unwrap()
+}
+
+/// Equal to `rel` relative (both NaN counts as equal).
+fn close(a: f64, b: f64, rel: f64) -> bool {
+    (a.is_nan() && b.is_nan()) || (a - b).abs() <= rel * b.abs().max(1e-300)
+}
+
+// ---- closed-form checks (tests/test_stats.py) ----
+
+#[test]
+fn expected_significance_matches_the_asimov_formula() {
+    let (s, b) = (7.0, 20.0);
+    let z = significance(&one_bin(20.0, s, b, None), true, 1.0, &quiet).significance;
+    let want = (2.0 * ((s + b) * (1.0 + s / b).ln() - s)).sqrt();
+    assert!(close(z, want, 1e-6), "{z} vs {want}");
+}
+
+#[test]
+fn observed_significance_of_an_excess() {
+    let (n, s, b) = (35.0, 10.0, 20.0);
+    let z = significance(&one_bin(n, s, b, None), false, 1.0, &quiet).significance;
+    // best fit mu = (n - b) / s; q0 = 2 (n log(n / b) - (n - b))
+    let want = (2.0 * (n * (n / b).ln() - (n - b))).sqrt();
+    assert!(close(z, want, 1e-6), "{z} vs {want}");
+}
+
+#[test]
+fn deficit_has_zero_significance() {
+    assert_eq!(
+        significance(&one_bin(12.0, 5.0, 20.0, None), false, 1.0, &quiet).significance,
+        0.0
+    );
+}
+
+#[test]
+fn median_expected_limit_without_systematics() {
+    // No nuisances: q_A(mu) = 2 (mu s - b log(1 + mu s / b)) on the background-only Asimov; median at q_A = 1.96^2.
+    let (s, b) = (5.0, 20.0);
+    let out = limits(&one_bin(20.0, s, b, None), 0.95, false, true, &quiet).unwrap();
+    let q = |mu: f64| 2.0 * (mu * s - b * (1.0 + mu * s / b).ln());
+    let median = cardfit::roots::brentq(
+        &mut |mu| q(mu) - 1.959963984540054f64.powi(2),
+        1e-6,
+        100.0,
+        1e-12,
+        1e-12,
+        100,
+    )
+    .unwrap();
+    assert!(
+        close(out.expected[2], median, 1e-5),
+        "{} vs {median}",
+        out.expected[2]
+    );
+    assert!(out.expected.windows(2).all(|w| w[0] < w[1]));
+    // data = background exactly
+    assert!(close(out.observed.unwrap(), out.expected[2], 1e-3));
+}
+
+#[test]
+fn systematics_weaken_the_limit() {
+    let plain = limits(&one_bin(20.0, 5.0, 20.0, None), 0.95, false, true, &quiet).unwrap();
+    let with_unc = limits(
+        &one_bin(20.0, 5.0, 20.0, Some(1.3)),
+        0.95,
+        false,
+        true,
+        &quiet,
+    )
+    .unwrap();
+    assert!(with_unc.expected[2] > plain.expected[2]);
+}
+
+#[test]
+fn diagnostics_and_csv() {
+    let m = one_bin(30.0, 5.0, 20.0, Some(1.2));
+    let d = fit_diagnostics(&m, 0, 1, false, &quiet).unwrap();
+    let pre = d.prefit.bins[0].total_background;
+    let post = d.fit_b.yields.bins[0].total_background;
+    assert!(close(pre[0], 20.0, 1e-12));
+    assert!(close(pre[1], 20.0 * 1.2f64.ln(), 1e-6)); // linear: b x log(kappa)
+    assert!(post[0] > 20.0); // pulled up towards 30
+    let dir = std::env::temp_dir().join(format!("cardfit_csv_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let csv = dir.join("out.csv");
+    let z = prepost_csv(&d, &csv, "fit_b").unwrap();
+    let text = std::fs::read_to_string(&csv).unwrap();
+    let rows: Vec<&str> = text.lines().collect();
+    assert!(rows[0].starts_with("RegionName BinNumber"));
+    assert_eq!(rows[1].split(' ').next(), Some("a"));
+    assert!(std::fs::read_to_string(z).unwrap().starts_with("1 a "));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn garwood_interval() {
+    let (lo, hi) = garwood(131.0);
+    assert!(((0.5 * (lo * lo + hi * hi)).sqrt() - 11.9642).abs() < 5e-4); // Combine's data_err for 131
+}
+
+#[test]
+fn bin_z_signs() {
+    assert!(bin_z(40.0, 20.0, 1.0).0 > 3.0);
+    assert!(bin_z(5.0, 20.0, 1.0).0 < -3.0);
+    assert_eq!(bin_z(20.0, 20.0, 1.0).0, 0.0);
+}
+
+#[test]
+fn impacts_shape() {
+    let imp = impacts(&one_bin(30.0, 8.0, 20.0, Some(1.1)), 0.0, &[], None, &quiet).unwrap();
+    assert_eq!(imp.poi, "r");
+    let [lo, best, hi] = imp.poi_fit;
+    assert!(lo < best && best < hi && close(best, 10.0 / 8.0, 1e-3));
+    assert_eq!(imp.params.len(), 1);
+    let p = &imp.params[0];
+    assert!(p.name == "unc" && p.constrained && p.impact > 0.0);
+    assert_eq!(imp.to_json()["params"][0]["type"], "Gaussian");
+}
+
+#[test]
+fn fit_holds_r_at_its_bound_and_fits_nothing_when_all_is_fixed() {
+    // a deficit: r ends on its lower bound, held there, and the fit still converges
+    let m = one_bin(12.0, 5.0, 20.0, Some(1.1));
+    let r = fit(&m, &[], None, &quiet).unwrap();
+    assert!(r.converged, "{}", r.message);
+    assert_eq!(r.at_bound, ["r"]);
+    assert_eq!(r.point[1], 0.0);
+    assert!(r.message.ends_with("(r at a bound)"));
+    // nothing free: the NLL at the given point
+    let all = [("unc".to_string(), 0.5), ("r".to_string(), 1.0)];
+    let none = fit(&m, &all, None, &quiet).unwrap();
+    assert!(
+        none.converged && none.names.is_empty() && none.message == "converged (no free parameters)"
+    );
+    assert_eq!(none.nll, m.nll(&[0.5, 1.0]));
+    assert_eq!(none.point, [0.5, 1.0]);
+}
+
+#[cfg(feature = "plots")]
+#[test]
+fn limit_map_and_bands() {
+    use cardfit::plots;
+    let mut lim = Vec::new();
+    for mp in [100, 200, 300, 400] {
+        for dm in [10, 40, 80] {
+            let r = (mp as f64 / 200.0).powi(2) * (40.0 / dm as f64).sqrt();
+            let values = [
+                ("exp0", r),
+                ("exp+1", 1.4 * r),
+                ("exp-1", 0.7 * r),
+                ("exp+2", 2.0 * r),
+                ("exp-2", 0.5 * r),
+                ("obs", 1.1 * r),
+            ];
+            let name = format!("SMS_X_SMS_{}_{}", mp * 100, (mp - dm) * 100);
+            lim.push((
+                name,
+                values.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            ));
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("cardfit_plots_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for ext in ["png", "svg", "pdf"] {
+        let map = dir.join(format!("map.{ext}"));
+        plots::limit_map(&lim, &map, None, "TChiWZ", true, None, None).unwrap();
+        assert!(std::fs::metadata(&map).unwrap().len() > 10000, "{ext}");
+    }
+    let row: Vec<_> = lim
+        .iter()
+        .filter(|(k, _)| k.contains("_SMS_30000_"))
+        .cloned()
+        .collect();
+    plots::limit_bands(&row, &dir.join("bands.png"), None, None).unwrap();
+    assert!(dir.join("bands.png").exists());
+    assert!(plots::limit_bands(&row, &dir.join("bands.eps"), None, None).is_err());
+    assert!(plots::limit_map(
+        &row,
+        &dir.join("line.png"),
+        None,
+        "TChiWZ",
+        true,
+        None,
+        None
+    )
+    .is_err());
+    assert_eq!(
+        plots::masses("SMS_TChiWZ_Run2_SMS_50000_45000").unwrap(),
+        (500.0, 450.0)
+    );
+    assert_eq!(plots::masses("3000260.0").unwrap(), (300.0, 260.0));
+    assert_eq!(
+        plots::masses("SMS_TChiWZ_SMS_300_260").unwrap(),
+        (300.0, 260.0)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+// ---- the Python reference's numbers on synthetic cards ----
+
+fn oracle() -> Option<&'static Value> {
+    static ORACLE: OnceLock<Option<Value>> = OnceLock::new();
+    ORACLE
+        .get_or_init(|| {
+            let path =
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("references/oracle_stats.json");
+            match std::fs::read_to_string(&path) {
+                Ok(text) => Some(serde_json::from_str(&text).unwrap()),
+                Err(_) => {
+                    eprintln!(
+                        "skipped: {} is not here (it is not in the published crate)",
+                        path.display()
+                    );
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+fn model(entry: &Value) -> Model {
+    match entry["path"].as_str() {
+        Some(p) => {
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(p);
+            cardfit::load(path.to_str().unwrap(), "120", &quiet)
+                .unwrap()
+                .1
+        }
+        None => Model::new(
+            &cardfit::datacard::parse("card.txt", entry["card"].as_str().unwrap()).unwrap(),
+            None,
+        )
+        .unwrap(),
+    }
+}
+
+/// Numbers (null, as NaN is written, read as NaN).
+fn floats(v: &Value) -> Vec<f64> {
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_f64().unwrap_or(f64::NAN))
+        .collect()
+}
+
+/// Each card of the oracle with its model; entries the reference could not compute are `{"error": ..}`.
+fn cards() -> Vec<(String, &'static Value, Model)> {
+    let Some(o) = oracle() else { return Vec::new() };
+    o["cards"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(name, entry)| (name.clone(), entry, model(entry)))
+        .collect()
+}
+
+fn same_limits(name: &str, got: &cardfit::stats::Limits, want: &Value) {
+    for (key, _) in QUANTILES.iter().chain([("obs", 0.0)].iter()) {
+        if let Some(w) = want.get(*key).and_then(|v| v.as_f64()) {
+            let g = got.get(key).unwrap();
+            assert!(close(g, w, 1e-6), "{name} {key}: {g} vs {w}");
+        }
+    }
+}
+
+#[test]
+fn limits_equal_python() {
+    for (name, entry, m) in cards() {
+        same_limits(
+            &name,
+            &limits(&m, 0.95, false, true, &quiet).unwrap(),
+            &entry["limits"],
+        );
+        if entry["limits_blind_90"].get("error").is_none() {
+            same_limits(
+                &name,
+                &limits(&m, 0.90, true, false, &quiet).unwrap(),
+                &entry["limits_blind_90"],
+            );
+        }
+    }
+}
+
+#[test]
+fn significances_equal_python() {
+    for (name, entry, m) in cards() {
+        for (expected, key) in [(false, "significance"), (true, "significance_expected")] {
+            let got = significance(&m, expected, 1.0, &quiet);
+            let want = &entry[key];
+            let (z, q0) = (
+                want["significance"].as_f64().unwrap(),
+                want["q0"].as_f64().unwrap(),
+            );
+            assert!(
+                close(got.significance, z, 1e-6) || (got.significance - z).abs() < 1e-9,
+                "{name} {key}: {} vs {z}",
+                got.significance
+            );
+            assert!(
+                (got.q0 - q0).abs() < 1e-6 * q0.abs().max(1e-3),
+                "{name} {key} q0: {} vs {q0}",
+                got.q0
+            );
+        }
+    }
+}
+
+fn same_yields(name: &str, got: &Yields, want: &Value, rel: f64) {
+    for (i, w) in want["cells"].as_array().unwrap().iter().enumerate() {
+        for (k, (g, w)) in got.cells[i].iter().zip(floats(w)).enumerate() {
+            assert!(
+                close(*g, w, rel) || (g - w).abs() < 1e-14,
+                "{name} cell {i}.{k}: {g} vs {w}"
+            );
+        }
+    }
+    for (s, sum) in ["background", "signal", "total"].iter().enumerate() {
+        for (b, w) in want["bins"][sum].as_array().unwrap().iter().enumerate() {
+            let w = floats(w);
+            let g = match s {
+                0 => got.bins[b].total_background,
+                1 => got.bins[b].total_signal,
+                _ => got.bins[b].total,
+            };
+            for k in 0..2 {
+                assert!(
+                    close(g[k], w[k], rel) || (g[k] - w[k]).abs() < 1e-14,
+                    "{name} {sum} bin {b}.{k}: {} vs {}",
+                    g[k],
+                    w[k]
+                );
+            }
+        }
+    }
+}
+
+fn matrix(v: &Value) -> DMatrix<f64> {
+    let rows: Vec<Vec<f64>> = v.as_array().unwrap().iter().map(floats).collect();
+    DMatrix::from_fn(rows.len(), rows.len(), |r, c| rows[r][c])
+}
+
+#[test]
+fn yields_and_linear_errors_equal_python_at_the_same_point() {
+    for (name, entry, m) in cards() {
+        let d = &entry["diagnostics"];
+        let n = m.names.len();
+        let mut prior = DMatrix::zeros(n, n);
+        for c in &m.constraints {
+            prior[(c.index, c.index)] = (0.5 * (c.sigma_down + c.sigma_up)).powi(2);
+        }
+        let pre = yields(&m, &floats(&d["prefit_point"]), &prior, 0, 1, true).unwrap();
+        same_yields(&name, &pre, &d["yields_prefit"], 1e-9);
+        let post = yields(
+            &m,
+            &floats(&d["fit_b_point"]),
+            &matrix(&d["fit_b_covariance"]),
+            0,
+            1,
+            false,
+        )
+        .unwrap();
+        same_yields(&name, &post, &d["yields_fit_b"], 1e-9);
+    }
+}
+
+#[test]
+fn diagnostics_equal_python() {
+    let dir = std::env::temp_dir().join(format!("cardfit_diag_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, entry, m) in cards() {
+        let d = fit_diagnostics(&m, 0, 1, false, &quiet).unwrap();
+        let want = &entry["diagnostics"]["json"];
+        let got = d.to_json();
+        // the fits converge to their tolerance (EDM < 1e-6): yields and parameters agree to about 1e-6
+        for which in ["prefit", "fit_b", "fit_s"] {
+            for (bin, w) in want[which]["bins"].as_object().unwrap() {
+                for sum in ["total_background", "total_signal", "total"] {
+                    let (g, w) = (floats(&got[which]["bins"][bin][sum]), floats(&w[sum]));
+                    for k in 0..2 {
+                        assert!(
+                            close(g[k], w[k], 1e-6) || (g[k] - w[k]).abs() < 1e-9,
+                            "{name} {which} {bin} {sum}: {g:?} vs {w:?}"
+                        );
+                    }
+                }
+            }
+        }
+        for which in ["fit_b", "fit_s"] {
+            for (p, w) in want[which]["parameters"].as_object().unwrap() {
+                let g = &got[which]["parameters"][p];
+                for k in ["value", "error"] {
+                    let (g, w) = (g[k].as_f64().unwrap(), w[k].as_f64().unwrap());
+                    assert!(
+                        (g - w).abs() < 1e-5 * w.abs().max(1.0),
+                        "{name} {which} {p} {k}: {g} vs {w}"
+                    );
+                }
+            }
+            assert!(
+                (got[which]["nll"].as_f64().unwrap() - want[which]["nll"].as_f64().unwrap()).abs()
+                    < 1e-8
+            );
+        }
+        // the framework's files: the same text (numbers printed with %g)
+        let csv = dir.join(format!("{name}.csv"));
+        let z = prepost_csv(&d, &csv, "fit_b").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&csv).unwrap(),
+            entry["diagnostics"]["csv"].as_str().unwrap(),
+            "{name}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(z).unwrap(),
+            entry["diagnostics"]["zscore_input"].as_str().unwrap(),
+            "{name}"
+        );
+        assert_eq!(
+            table(&zscores(&d, "fit_b").unwrap(), None) + "\n",
+            entry["diagnostics"]["zscores_txt"].as_str().unwrap(),
+            "{name}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn toy_errors_agree_with_python_statistically() {
+    let Some(o) = oracle() else { return };
+    let toys = &o["toys"];
+    let (_, entry, m) = cards()
+        .into_iter()
+        .find(|(n, _, _)| n == toys["card"].as_str().unwrap())
+        .unwrap();
+    let _ = entry;
+    let fb = fit(&m, &[("r".into(), 0.0)], None, &quiet).unwrap();
+    let cov = cardfit::diagnostics::full_covariance(&m, &fb);
+    let got = yields(
+        &m,
+        &fb.point,
+        &cov,
+        toys["toys"].as_u64().unwrap() as usize,
+        7,
+        false,
+    )
+    .unwrap();
+    let want = &toys["fit_b"];
+    // 4000 draws: an RMS is known to about 1.1% each; 6% is over 3 sigma of the difference
+    for (i, w) in want["cells"].as_array().unwrap().iter().enumerate() {
+        let w = floats(w);
+        assert!(close(got.cells[i][0], w[0], 1e-9));
+        if w[1] > 0.0 {
+            assert!(
+                close(got.cells[i][1], w[1], 0.06),
+                "cell {i}: {} vs {}",
+                got.cells[i][1],
+                w[1]
+            );
+        }
+    }
+    let w = floats(&want["bins"]["background"][0]);
+    assert!(
+        close(got.bins[0].total_background[1], w[1], 0.06),
+        "{:?} vs {w:?}",
+        got.bins[0].total_background
+    );
+}
+
+#[test]
+fn impacts_equal_python() {
+    for (name, entry, m) in cards() {
+        for (key, expect) in [("impacts", None), ("impacts_expected", Some(1.0))] {
+            let want = &entry[key];
+            if want.get("error").is_some() {
+                continue;
+            }
+            let got = impacts(&m, 0.0, &[], expect, &quiet).unwrap().to_json();
+            let (g, w) = (
+                floats(&got["POIs"][0]["fit"]),
+                floats(&want["POIs"][0]["fit"]),
+            );
+            for k in 0..3 {
+                assert!((g[k] - w[k]).abs() < 1e-5, "{name} {key} r: {g:?} vs {w:?}");
+            }
+            let want_params = want["params"].as_array().unwrap();
+            assert_eq!(got["params"].as_array().unwrap().len(), want_params.len());
+            for w in want_params {
+                let p = got["params"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|p| p["name"] == w["name"])
+                    .unwrap();
+                for field in ["fit", "prefit", "r"] {
+                    let (g, w) = (floats(&p[field]), floats(&w[field]));
+                    for k in 0..3 {
+                        assert!(
+                            (g[k] - w[k]).abs() < 1e-5,
+                            "{name} {key} {} {field}: {g:?} vs {w:?}",
+                            p["name"]
+                        );
+                    }
+                }
+                assert_eq!(p["type"], w["type"]);
+                assert_eq!(p["groups"], w["groups"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn zscores_and_garwood_equal_python() {
+    let Some(o) = oracle() else { return };
+    for row in o["bin_z"].as_array().unwrap() {
+        let v = floats(row);
+        let (z, pe, pd) = bin_z(v[0], v[1], v[2]);
+        assert!(
+            (z - v[3]).abs() <= 1e-9 * v[3].abs().max(1.0),
+            "{v:?}: z {z}"
+        );
+        assert!(
+            close(pe, v[4], 1e-9) || (pe - v[4]).abs() < 1e-15,
+            "{v:?}: p_excess {pe}"
+        );
+        assert!(
+            close(pd, v[5], 1e-9) || (pd - v[5]).abs() < 1e-15,
+            "{v:?}: p_deficit {pd}"
+        );
+    }
+    for row in o["garwood"].as_array().unwrap() {
+        let v = floats(row);
+        let (lo, hi) = garwood(v[0]);
+        assert!(
+            (lo - v[1]).abs() < 1e-9 * v[1].max(1.0) && (hi - v[2]).abs() < 1e-9 * v[2].max(1.0),
+            "{v:?}: {lo} {hi}"
+        );
+    }
+}
+
+#[test]
+fn rate_param_on_its_bound_has_a_gradient() {
+    // the analytic gradient at norm = 0 (its lower bound) is the limit of the gradient above it, not 0/0
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/mcstats.txt");
+    let (_, m) = cardfit::load(path.to_str().unwrap(), "120", &quiet).unwrap();
+    let p = [-0.1, -0.3, 0.0, 16.0];
+    let (_, g) = m.nll_and_grad(&p);
+    let (_, above) = m.nll_and_grad(&[-0.1, -0.3, 1e-9, 16.0]);
+    assert!(
+        (g[2] - above[2]).abs() < 1e-6 * above[2].abs(),
+        "{} vs {}",
+        g[2],
+        above[2]
+    );
+    // and at r = 16 the deepest profile point has norm on that bound (a branch the two-start profile finds)
+    let res = fit(
+        &m.with_data(None, None, None),
+        &[("r".into(), 16.0)],
+        Some(&p),
+        &quiet,
+    )
+    .unwrap();
+    assert_eq!(res.at_bound, ["norm"]);
+}

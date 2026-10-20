@@ -7,15 +7,30 @@
 //!   [`fit::find_minima`] fits from many starting points and lists the distinct minima.
 //! - [`lint`]: checks that predict fit trouble before any fit runs.
 //! - [`shapes`]: the one-bin histograms of the shapes files (for autoMCStats), read with `hep-root`.
+//! - [`stats`]: asymptotic CLs upper limits and significances, as Combine's AsymptoticLimits and Significance.
+//! - [`diagnostics`]: Combine's FitDiagnostics (fits, pulls, pre/post-fit yields with uncertainties) and the
+//!   framework's pre/post-fit CSV.
+//! - [`impacts`]: combineTool's Impacts, in its `impacts.json` format.
+//! - [`zscore`]: per-bin z-scores against the post-fit prediction, and the saturated chi-square.
+//! - `plots` (feature `plots`, on by default): the exclusion map, limit bands, stacks, pulls and impacts, as PNG,
+//!   SVG or PDF.
+//! - [`roots`]: Brent's root finder, as scipy's `brentq`.
 #![forbid(unsafe_code)]
 
 pub mod datacard;
+pub mod diagnostics;
 pub mod fit;
+pub mod impacts;
 pub mod lbfgs;
 pub mod lint;
 pub mod model;
+#[cfg(feature = "plots")]
+pub mod plots;
 pub mod pyfmt;
+pub mod roots;
 pub mod shapes;
+pub mod stats;
+pub mod zscore;
 
 pub use datacard::{read, Datacard, DatacardError};
 pub use fit::{find_minima, fit, FitResult, Minimum};

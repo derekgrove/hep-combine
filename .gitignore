@@ -11,6 +11,9 @@ references/make_oracle.py
 references/oracle_as_run.json
 references/oracle_mcstats.json
 references/oracle_mcstats_rp.json
+references/cascades_stats_oracle.py
+references/oracle_aug20.json
+references/oracle_crfit_limits.json
 tests/cascades.rs
 python/tests/test_cascades.py
 .DS_Store

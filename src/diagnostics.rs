@@ -1,0 +1,506 @@
+//! What Combine's FitDiagnostics produces, from the card alone: the background-only and signal-plus-background
+//! fits, every nuisance's pull, and the pre-fit and post-fit yield of every process in every bin with its
+//! uncertainty.
+//!
+//! Uncertainties on yields, two ways:
+//! - linear (default): J C J^T, with J the derivative of each yield with respect to the parameters and C their
+//!   covariance (post-fit: the fit's; pre-fit: each constraint's width). Exact for small changes, deterministic.
+//! - toys = N: Combine's way (FitDiagnostics `--saveWithUncertainties`, 200 toys by default): draw N parameter sets
+//!   from a Gaussian with that covariance, and take the RMS of each yield around its central value. With extreme
+//!   lnN factors this can be far larger than the linear value (one draw at theta = 3 of a x2920 factor dominates).
+//!
+//! Bin totals also carry the MC-statistical uncertainty when the card has autoMCStats (T_b times the width of the
+//! bin's Barlow-Beeston parameter: 1 pre-fit, 1 / sqrt(1 + n T^2 / mu^2) post-fit).
+//!
+//! Data uncertainty in the CSV follows `CreatePrePostCSV.C`: `TGraphAsymmErrors::GetErrorY` of Combine's data
+//! graph, i.e. sqrt((lo^2 + hi^2) / 2) of the 68% Garwood (Poisson) interval.
+
+use std::path::{Path, PathBuf};
+
+use nalgebra::DMatrix;
+use serde_json::{json, Map, Value};
+use statrs::distribution::{ChiSquared, ContinuousCDF};
+
+use crate::fit::{fit, FitResult, Rng};
+use crate::model::{Coefficients, Model};
+use crate::pyfmt::g;
+
+/// d(yield of cell c) / d(parameter k): cells x parameters.
+pub fn jacobian(model: &Model, params: &[f64]) -> DMatrix<f64> {
+    let nu = model.cell_yields(params);
+    let mut j = DMatrix::zeros(model.cells.len(), model.names.len());
+    for (k, column) in model.lnn.iter().enumerate() {
+        let c = Coefficients::at(params[k]);
+        for (e, &cell) in column.cells.iter().enumerate() {
+            let slope = column.avg[e] * c.da
+                + column.halfdiff[e] * c.db
+                + column.log_hi[e] * c.dc
+                + column.log_lo[e] * c.dd;
+            j[(cell as usize, k)] = nu[cell as usize] * slope;
+        }
+    }
+    // d nu_c / d rp_j: the cell's yield with every rateParam at 1, times its other rateParams (right also at 0)
+    let mut unscaled_params = params.to_vec();
+    for v in &mut unscaled_params[model.n_lnn..model.n_lnn + model.n_rp] {
+        *v = 1.0;
+    }
+    let unscaled = model.cell_yields(&unscaled_params);
+    let rp = &params[model.n_lnn..model.n_lnn + model.n_rp];
+    for (r, cells) in model.rate_param_cells.iter().enumerate() {
+        for &i in cells {
+            let others: f64 = model.cell_rate_params[i]
+                .iter()
+                .filter(|&&k| k != r)
+                .map(|&k| rp[k])
+                .product();
+            j[(i, model.n_lnn + r)] = unscaled[i] * others;
+        }
+    }
+    let last = params.len() - 1;
+    let mut at_one = params.to_vec();
+    at_one[last] = 1.0;
+    let base = model.cell_yields(&at_one);
+    for i in 0..model.cells.len() {
+        if model.is_signal[i] {
+            j[(i, last)] = base[i];
+        }
+    }
+    j
+}
+
+/// The 68% Poisson (Garwood) interval of a count: (lower error, upper error).
+pub fn garwood(n: f64) -> (f64, f64) {
+    let lo = if n > 0.0 {
+        n - ChiSquared::new(2.0 * n)
+            .expect("positive degrees of freedom")
+            .inverse_cdf(0.158655)
+            / 2.0
+    } else {
+        0.0
+    };
+    let hi = ChiSquared::new(2.0 * n + 2.0)
+        .expect("positive degrees of freedom")
+        .inverse_cdf(0.841345)
+        / 2.0
+        - n;
+    (lo, hi)
+}
+
+/// `CreatePrePostCSV.C`'s data error: sqrt((lo^2 + hi^2) / 2) of the Garwood interval.
+pub fn data_error(n: f64) -> f64 {
+    let (lo, hi) = garwood(n);
+    (0.5 * (lo * lo + hi * hi)).sqrt()
+}
+
+/// A value and its uncertainty.
+pub type Yield = [f64; 2];
+
+/// The yields of one bin.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BinYields {
+    /// Each process in the bin (in the order of the rate line), with its yield.
+    pub processes: Vec<(String, Yield)>,
+    /// All background processes, with the MC-statistical shift and uncertainty.
+    pub total_background: Yield,
+    /// All signal processes.
+    pub total_signal: Yield,
+    /// Everything, with the MC-statistical shift and uncertainty.
+    pub total: Yield,
+}
+
+/// One set of yields: per cell (value, error), and per bin.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Yields {
+    /// Each cell's yield and error, in the order of `Model::cells`.
+    pub cells: Vec<Yield>,
+    /// Each bin's yields, in the order of `Model::bins`.
+    pub bins: Vec<BinYields>,
+}
+
+/// Which of the three per-bin sums a cell enters.
+#[derive(Clone, Copy, PartialEq)]
+enum Sum {
+    Background,
+    Signal,
+    Total,
+}
+
+impl Sum {
+    const ALL: [Sum; 3] = [Sum::Background, Sum::Signal, Sum::Total];
+
+    fn includes(self, is_signal: bool) -> bool {
+        match self {
+            Sum::Background => !is_signal,
+            Sum::Signal => is_signal,
+            Sum::Total => true,
+        }
+    }
+}
+
+/// Per cell and per bin (background, signal, total) yields with uncertainties at `params`, from `cov` (the full
+/// parameter covariance, zero rows for fixed parameters). `toys` > 0: errors from that many parameter draws (seeded
+/// with `seed`) instead of linear propagation. `prefit`: the MC-stat parameters at 0 with width 1.
+pub fn yields(
+    model: &Model,
+    params: &[f64],
+    cov: &DMatrix<f64>,
+    toys: usize,
+    seed: u64,
+    prefit: bool,
+) -> Result<Yields, String> {
+    let nb = model.bins.len();
+    let nu = model.cell_yields(params);
+    let nu_b = model.sum_by_bin(nu.iter().copied());
+    let (x, t) = if prefit {
+        (vec![0.0; nb], model.mc_error(&nu))
+    } else {
+        model.bb_profile(&nu, &nu_b)
+    };
+    let shift: Vec<f64> = (0..nb).map(|b| t[b] * x[b]).collect();
+    // the width of each bin's MC-stat parameter
+    let s_x: Vec<f64> = (0..nb)
+        .map(|b| {
+            if !model.bb[b] {
+                0.0
+            } else if prefit {
+                1.0
+            } else {
+                let mu = (nu_b[b] + shift[b]).max(1e-12);
+                1.0 / (1.0 + model.n_obs[b] * t[b] * t[b] / (mu * mu)).sqrt()
+            }
+        })
+        .collect();
+    // per-bin sums of per-cell values
+    let sum = |which: Sum, per_cell: &dyn Fn(usize) -> f64| -> Vec<f64> {
+        let mut out = vec![0.0; nb];
+        for i in 0..model.cells.len() {
+            if which.includes(model.is_signal[i]) {
+                out[model.cell_bin[i]] += per_cell(i);
+            }
+        }
+        out
+    };
+
+    let (cell_err, bin_err): (Vec<f64>, Vec<Vec<f64>>) = if toys > 0 {
+        let free: Vec<usize> = (0..cov.nrows()).filter(|&k| cov[(k, k)] > 0.0).collect();
+        let sub = DMatrix::from_fn(free.len(), free.len(), |r, c| {
+            cov[(free[r], free[c])] + if r == c { 1e-12 } else { 0.0 }
+        });
+        let l = sub
+            .cholesky()
+            .ok_or("toys: the covariance is not positive definite")?
+            .l();
+        let mut rng = Rng::new(seed);
+        let mut dev_cell = vec![0.0; nu.len()];
+        let mut dev = vec![vec![0.0; nb]; 3];
+        for _ in 0..toys {
+            let z: Vec<f64> = (0..free.len()).map(|_| rng.normal(0.0, 1.0)).collect();
+            let mut p = params.to_vec();
+            for (r, &k) in free.iter().enumerate() {
+                let draw = params[k] + (0..=r).map(|c| l[(r, c)] * z[c]).sum::<f64>();
+                let (lo, hi) = model.bounds[k];
+                p[k] = draw.clamp(lo, hi);
+            }
+            let nt = model.cell_yields(&p);
+            let dx: Vec<f64> = (0..nb).map(|b| rng.normal(0.0, 1.0) * s_x[b]).collect();
+            for i in 0..nu.len() {
+                dev_cell[i] += (nt[i] - nu[i]).powi(2);
+            }
+            for (s, which) in Sum::ALL.iter().enumerate() {
+                let toy = sum(*which, &|i| nt[i]);
+                let central = sum(*which, &|i| nu[i]);
+                for b in 0..nb {
+                    let extra = if *which == Sum::Signal {
+                        0.0
+                    } else {
+                        t[b] * dx[b]
+                    };
+                    dev[s][b] += (toy[b] + extra - central[b]).powi(2);
+                }
+            }
+        }
+        let n = toys as f64;
+        (
+            dev_cell.iter().map(|d| (d / n).sqrt()).collect(),
+            dev.iter()
+                .map(|d| d.iter().map(|d| (d / n).sqrt()).collect())
+                .collect(),
+        )
+    } else {
+        let j = jacobian(model, params);
+        let jc = &j * cov;
+        let cell_err = (0..nu.len())
+            .map(|i| jc.row(i).dot(&j.row(i)).sqrt())
+            .collect();
+        let bin_err = Sum::ALL
+            .iter()
+            .map(|&which| {
+                // the Jacobian of each bin's sum, and its variance
+                let mut jb = DMatrix::zeros(nb, model.names.len());
+                for i in 0..nu.len() {
+                    if which.includes(model.is_signal[i]) {
+                        let mut row = jb.row_mut(model.cell_bin[i]);
+                        row += j.row(i);
+                    }
+                }
+                let jbc = &jb * cov;
+                (0..nb)
+                    .map(|b| {
+                        let mut var = jbc.row(b).dot(&jb.row(b));
+                        if which != Sum::Signal {
+                            var += (t[b] * s_x[b]).powi(2);
+                        }
+                        var.sqrt()
+                    })
+                    .collect()
+            })
+            .collect();
+        (cell_err, bin_err)
+    };
+
+    let values: Vec<Vec<f64>> = Sum::ALL
+        .iter()
+        .map(|&which| {
+            let v = sum(which, &|i| nu[i]);
+            (0..nb)
+                .map(|b| v[b] + if which == Sum::Signal { 0.0 } else { shift[b] })
+                .collect()
+        })
+        .collect();
+    let bins = (0..nb)
+        .map(|b| BinYields {
+            processes: (0..nu.len())
+                .filter(|&i| model.cell_bin[i] == b)
+                .map(|i| (model.cells[i].1.clone(), [nu[i], cell_err[i]]))
+                .collect(),
+            total_background: [values[0][b], bin_err[0][b]],
+            total_signal: [values[1][b], bin_err[1][b]],
+            total: [values[2][b], bin_err[2][b]],
+        })
+        .collect();
+    Ok(Yields {
+        cells: nu.iter().zip(&cell_err).map(|(v, e)| [*v, *e]).collect(),
+        bins,
+    })
+}
+
+/// The covariance of all the model's parameters from a fit's (zero for the fixed ones).
+pub fn full_covariance(model: &Model, res: &FitResult) -> DMatrix<f64> {
+    let n = model.names.len();
+    let idx: Vec<usize> = res.names.iter().map(|name| model.index(name)).collect();
+    let mut c = DMatrix::zeros(n, n);
+    for (a, &i) in idx.iter().enumerate() {
+        for (b, &k) in idx.iter().enumerate() {
+            c[(i, k)] = res.covariance[(a, b)];
+        }
+    }
+    c
+}
+
+/// One fit of the diagnostics, with its post-fit yields.
+#[derive(Debug, Clone)]
+pub struct FitEntry {
+    /// The fit.
+    pub result: FitResult,
+    /// The yields at its minimum.
+    pub yields: Yields,
+}
+
+/// Pre-fit, background-only and signal-plus-background results.
+#[derive(Debug, Clone)]
+pub struct Diagnostics {
+    /// The bins, in the card's order.
+    pub bins: Vec<String>,
+    /// Observed count of each bin.
+    pub data: Vec<f64>,
+    /// The model's parameter names (the fits' fixed parameters are those not in their `names`).
+    pub names: Vec<String>,
+    /// Pre-fit yields (nuisances at their global observables, r = 1, the constraints' widths).
+    pub prefit: Yields,
+    /// The background-only fit (r = 0).
+    pub fit_b: FitEntry,
+    /// The signal-plus-background fit (r free, >= 0), unless skipped.
+    pub fit_s: Option<FitEntry>,
+}
+
+impl Diagnostics {
+    /// The yields of `which`: "prefit", "fit_b" or "fit_s".
+    pub fn yields_of(&self, which: &str) -> Option<&Yields> {
+        match which {
+            "prefit" => Some(&self.prefit),
+            "fit_b" => Some(&self.fit_b.yields),
+            "fit_s" => self.fit_s.as_ref().map(|f| &f.yields),
+            _ => None,
+        }
+    }
+
+    /// The whole result as JSON, laid out as the Python reference writes `diagnostics.json`.
+    pub fn to_json(&self) -> Value {
+        let mut data = Map::new();
+        for (b, n) in self.bins.iter().zip(&self.data) {
+            data.insert(b.clone(), json!(n));
+        }
+        let mut out = Map::new();
+        out.insert("bins".into(), json!(self.bins));
+        out.insert("data".into(), Value::Object(data));
+        out.insert(
+            "prefit".into(),
+            json!({"bins": self.bins_json(&self.prefit)}),
+        );
+        out.insert("fit_b".into(), self.entry_json(&self.fit_b));
+        if let Some(fs) = &self.fit_s {
+            out.insert("fit_s".into(), self.entry_json(fs));
+        }
+        Value::Object(out)
+    }
+
+    fn bins_json(&self, y: &Yields) -> Value {
+        let mut bins = Map::new();
+        for (name, b) in self.bins.iter().zip(&y.bins) {
+            let mut processes = Map::new();
+            for (p, v) in &b.processes {
+                processes.insert(p.clone(), json!(v));
+            }
+            bins.insert(
+                name.clone(),
+                json!({
+                    "processes": processes,
+                    "total_background": b.total_background,
+                    "total_signal": b.total_signal,
+                    "total": b.total,
+                }),
+            );
+        }
+        Value::Object(bins)
+    }
+
+    fn entry_json(&self, entry: &FitEntry) -> Value {
+        let res = &entry.result;
+        let mut parameters = Map::new();
+        for (i, n) in res.names.iter().enumerate() {
+            parameters.insert(
+                n.clone(),
+                json!({"value": res.values[i], "error": res.errors[i]}),
+            );
+        }
+        let mut fixed = Map::new();
+        for (i, n) in self.names.iter().enumerate() {
+            if !res.names.contains(n) {
+                fixed.insert(n.clone(), json!(res.point[i]));
+            }
+        }
+        json!({
+            "nll": res.nll, "edm": res.edm, "converged": res.converged, "message": res.message,
+            "warnings": res.warnings,
+            "parameters": parameters,
+            "fixed": fixed,
+            "bins": self.bins_json(&entry.yields),
+            "correlation": correlation(res),
+        })
+    }
+}
+
+/// The fit's correlation matrix, rounded to 6 decimals: `{"names": [..], "matrix": [[..], ..]}`.
+fn correlation(res: &FitResult) -> Value {
+    let n = res.names.len();
+    let d: Vec<f64> = (0..n)
+        .map(|i| res.covariance[(i, i)].max(1e-300).sqrt())
+        .collect();
+    let matrix: Vec<Vec<f64>> = (0..n)
+        .map(|r| {
+            (0..n)
+                .map(|c| {
+                    let v = res.covariance[(r, c)] / (d[r] * d[c]);
+                    (v * 1e6).round_ties_even() / 1e6 // NumPy's round(6)
+                })
+                .collect()
+        })
+        .collect();
+    json!({"names": res.names, "matrix": matrix})
+}
+
+fn fit_entry(model: &Model, result: FitResult, toys: usize, seed: u64) -> Result<FitEntry, String> {
+    let cov = full_covariance(model, &result);
+    let yields = yields(model, &result.point, &cov, toys, seed, false)?;
+    Ok(FitEntry { result, yields })
+}
+
+/// Pre-fit, background-only and (unless `skip_sb`) signal-plus-background results. `toys` > 0: yield errors from
+/// that many draws, seeded with `seed`. The fits report their steps through `log`.
+pub fn fit_diagnostics(
+    model: &Model,
+    toys: usize,
+    seed: u64,
+    skip_sb: bool,
+    log: &dyn Fn(&str),
+) -> Result<Diagnostics, String> {
+    let poi = model.poi.clone();
+    let n = model.names.len();
+    let mut prior = DMatrix::zeros(n, n);
+    for c in &model.constraints {
+        prior[(c.index, c.index)] = (0.5 * (c.sigma_down + c.sigma_up)).powi(2);
+    }
+    let prefit = yields(model, &model.nominal(1.0), &prior, toys, seed, true)?;
+    log("background-only fit (r = 0):");
+    let fb = fit(model, &[(poi.clone(), 0.0)], None, log)?;
+    let fb_point = fb.point.clone();
+    let fit_b = fit_entry(model, fb, toys, seed)?;
+    let fit_s = if skip_sb {
+        None
+    } else {
+        log("signal-plus-background fit (r free, >= 0):");
+        let fs = fit(model, &[], None, log)?;
+        let alt = fit(model, &[], Some(&fb_point), &crate::quiet)?;
+        let fs = if alt.nll < fs.nll { alt } else { fs };
+        Some(fit_entry(model, fs, toys, seed)?)
+    };
+    Ok(Diagnostics {
+        bins: model.bins.clone(),
+        data: model.n_obs.clone(),
+        names: model.names.clone(),
+        prefit,
+        fit_b,
+        fit_s,
+    })
+}
+
+/// `CreatePrePostCSV.C`'s two files from the `which` fit ("fit_b" as the framework uses): `path`, and
+/// `<path without .csv>_zscore.txt`, whose path is returned. Numbers are written as C's `%g`.
+pub fn prepost_csv(diag: &Diagnostics, path: &Path, which: &str) -> Result<PathBuf, String> {
+    let post = diag
+        .yields_of(which)
+        .ok_or_else(|| format!("no {which} in these diagnostics"))?;
+    let mut rows = vec![
+        "RegionName BinNumber bprefit bprefit_err bpostfit bpostfit_err data data_err".to_string(),
+    ];
+    let mut z = Vec::new();
+    for (i, b) in diag.bins.iter().enumerate() {
+        let pre = diag.prefit.bins[i].total_background;
+        let post = post.bins[i].total_background;
+        let n = diag.data[i];
+        rows.push(format!(
+            "{b} 1 {} {} {} {} {} {}",
+            g(pre[0], 6),
+            g(pre[1], 6),
+            g(post[0], 6),
+            g(post[1], 6),
+            g(n, 6),
+            g(data_error(n), 6)
+        ));
+        z.push(format!(
+            "{} {b} {} {} {}",
+            i + 1,
+            g(post[0], 6),
+            g(post[1], 6),
+            g(n, 6)
+        ));
+    }
+    std::fs::write(path, rows.join("\n") + "\n").map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = path.to_string_lossy();
+    let zpath = PathBuf::from(match text.strip_suffix(".csv") {
+        Some(stem) => format!("{stem}_zscore.txt"),
+        None => format!("{text}_zscore.txt"),
+    });
+    std::fs::write(&zpath, z.join("\n") + "\n").map_err(|e| format!("{}: {e}", zpath.display()))?;
+    Ok(zpath)
+}
