@@ -1,0 +1,19 @@
+# A two-bin counting card with autoMCStats; its histograms are in shapes.root (make_shapes_fixture.C).
+imax 2 number of bins
+jmax 1
+kmax *
+---
+shapes * * shapes.root $CHANNEL/$PROCESS $CHANNEL/$PROCESS_$SYSTEMATIC
+---
+bin          A     B
+observation  12    0
+---
+bin          A     A     B     B
+process      sig   bkg   sig   bkg
+process      0     1     0     1
+rate         2.0   10.0  1.0   0.5
+---
+lumi    lnN  1.025 1.025 1.025 1.025
+jes     lnN  0.9/1.2  0.95/1.04  1.1  4.0/0.5
+norm    rateParam * bkg 1 [0,5]
+* autoMCStats 0

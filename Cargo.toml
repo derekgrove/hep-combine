@@ -1,0 +1,30 @@
+[package]
+name = "cardfit"
+version = "0.1.0"
+description = "Read a CMS Combine datacard and fit it: the same likelihood as Combine (asymmetric log-normals, rateParams, autoMCStats), with every step visible"
+keywords = ["cms", "combine", "datacard", "likelihood", "hep"]
+categories = ["science", "mathematics", "command-line-utilities"]
+readme = "README.md"
+authors = ["Derek Grove <derek.william.grove@cern.ch>"]
+repository = "https://gitlab.cern.ch/dgrove/cardfit"
+edition = "2021"
+rust-version = "1.91"
+license = "MIT"
+# The Python reference and the validation files stay in the repository, not in the published crate.
+exclude = ["python/", "references/", "tests/cascades.rs"]
+
+[dependencies]
+hep-root = "0.1.2"
+nalgebra = { version = "0.35", default-features = false, features = ["std"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[profile.release]
+debug = 1
+
+# Dependencies (decompression, linear algebra, JSON) optimized in dev and test builds; this crate as usual.
+[profile.dev.package."*"]
+opt-level = 2
+
+# The tests fit 456-bin cards hundreds of times (when those cards are on the machine): optimized.
+[profile.test]
+opt-level = 2
