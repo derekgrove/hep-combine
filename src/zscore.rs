@@ -83,7 +83,9 @@ fn nodes() -> &'static (Vec<f64>, Vec<f64>) {
 
 /// P(N >= n) for N ~ Poisson(mu) (scipy's `poisson.sf(n - 1, mu)`).
 fn poisson_at_least(n: f64, mu: f64) -> f64 {
-    if n <= 0.0 {
+    // n need not be a whole number (an Asimov observation): P(N >= n) = P(N >= floor(n)) as scipy's
+    // poisson.sf(n - 1, mu) has it, which is 1 for n < 1
+    if n.floor() <= 0.0 {
         1.0
     } else {
         gamma_lr(n.floor(), mu)
@@ -237,5 +239,13 @@ mod tests {
         );
         assert!((x[32] - 0.19558891056727556).abs() < 1e-14, "{}", x[32]);
         assert!((w[32] - 0.38378563487387873).abs() < 1e-14, "{}", w[32]);
+    }
+
+    #[test]
+    fn fractional_observations_below_one() {
+        // an Asimov observation of 0.3 events: P(N >= 0.3) = 1 (scipy: poisson.sf(-0.7, mu) = 1), no panic
+        let (z, p_excess, p_deficit) = super::bin_z(0.3, 0.5, 0.1);
+        assert!((p_excess - 1.0).abs() < 1e-12);
+        assert!((p_deficit - 0.6095708667694735).abs() < 1e-12 && z == 0.0); // the Python reference (scipy)
     }
 }
