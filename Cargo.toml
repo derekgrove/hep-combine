@@ -1,6 +1,6 @@
 [package]
 name = "cardfit"
-version = "0.2.1"
+version = "0.2.2"
 description = "Read a CMS Combine datacard and fit it: the same likelihood as Combine (asymmetric log-normals, rateParams, autoMCStats), with every step visible"
 keywords = ["cms", "combine", "datacard", "likelihood", "hep"]
 categories = ["science", "mathematics", "command-line-utilities"]

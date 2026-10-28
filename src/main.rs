@@ -270,13 +270,7 @@ fn signal_key(card: &cardfit::Datacard, model: &cardfit::Model, path: &str) -> S
         .collect();
     signals.sort();
     signals.dedup();
-    let carries_masses = |name: &str| {
-        name.rsplit_once('_').is_some_and(|(head, tail)| {
-            !tail.is_empty()
-                && tail.chars().all(|c| c.is_ascii_digit())
-                && head.ends_with(|c: char| c.is_ascii_digit())
-        })
-    };
+    let carries_masses = |name: &str| name.contains('_') && cardfit::plots::masses(name).is_ok();
     if signals.len() == 1 && carries_masses(signals[0]) {
         signals[0].to_string()
     } else {
@@ -695,6 +689,13 @@ mod tests {
                 .unwrap();
         let model = cardfit::Model::new(&card, None).unwrap();
         assert_eq!(signal_key(&card, &model, "x/card.txt"), "card");
+        let card = cardfit::datacard::parse(
+            "x/card.txt",
+            &text.replace("SMS_TChiWZ_SMS_300_260", "TChiWZ_300_292p5"),
+        )
+        .unwrap();
+        let model = cardfit::Model::new(&card, None).unwrap();
+        assert_eq!(signal_key(&card, &model, "x/card.txt"), "TChiWZ_300_292p5");
     }
 
     #[test]

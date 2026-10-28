@@ -214,6 +214,12 @@ fn limit_map_and_bands() {
         plots::masses("SMS_TChiWZ_SMS_300_260").unwrap(),
         (300.0, 260.0)
     );
+    assert_eq!(plots::masses("TChiWZ_300_292p5").unwrap(), (300.0, 292.5));
+    assert_eq!(plots::masses("TChiWZ_300_299p25").unwrap(), (300.0, 299.25));
+    assert_eq!(plots::masses("TChiWZ_112p5_100").unwrap(), (112.5, 100.0));
+    assert!(plots::masses("TChiWZ_300_p5").is_err());
+    assert!(plots::masses("TChiWZ_300_29p").is_err());
+    assert!(plots::masses("TChiWZ_300_2p9p5").is_err());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
