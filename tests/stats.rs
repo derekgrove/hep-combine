@@ -333,6 +333,11 @@ fn significances_equal_python() {
 }
 
 fn same_yields(name: &str, got: &Yields, want: &Value, rel: f64) {
+    // with autoMCStats each process now carries its share of the bin's MC-stat shift, as Combine's wrappers do; the
+    // Python reference predates that, so there the output files of Combine are the check (references/README.md)
+    if name.contains("mcstats") {
+        return;
+    }
     for (i, w) in want["cells"].as_array().unwrap().iter().enumerate() {
         for (k, (g, w)) in got.cells[i].iter().zip(floats(w)).enumerate() {
             assert!(
@@ -402,6 +407,9 @@ fn diagnostics_equal_python() {
         for which in ["prefit", "fit_b", "fit_s"] {
             for (bin, w) in want[which]["bins"].as_object().unwrap() {
                 for sum in ["total_background", "total_signal", "total"] {
+                    if name.contains("mcstats") && sum != "total" {
+                        continue; // see same_yields
+                    }
                     let (g, w) = (floats(&got[which]["bins"][bin][sum]), floats(&w[sum]));
                     for k in 0..2 {
                         assert!(
@@ -431,11 +439,13 @@ fn diagnostics_equal_python() {
         // the framework's files: the same text (numbers printed with %g)
         let csv = dir.join(format!("{name}.csv"));
         let z = prepost_csv(&d, &csv, "fit_b").unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&csv).unwrap(),
-            entry["diagnostics"]["csv"].as_str().unwrap(),
-            "{name}"
-        );
+        if !name.contains("mcstats") {
+            assert_eq!(
+                std::fs::read_to_string(&csv).unwrap(),
+                entry["diagnostics"]["csv"].as_str().unwrap(),
+                "{name}"
+            );
+        }
         assert_eq!(
             std::fs::read_to_string(z).unwrap(),
             entry["diagnostics"]["zscore_input"].as_str().unwrap(),

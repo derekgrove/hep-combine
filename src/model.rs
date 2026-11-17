@@ -217,6 +217,127 @@ pub struct Model {
     pub rel_err: Vec<f64>,
     /// The card's nuisance groups (name and members, in the order first defined).
     pub groups: Vec<(String, Vec<String>)>,
+    /// Templates of channels with histograms; a cell in none has unit shape 1.
+    pub templates: Vec<Template>,
+    /// Parameters with a Poisson constraint (gmN, per-process MC statistics): In = gobs, as Combine's noRounding Poisson.
+    pub poisson: Vec<usize>,
+    /// Per-process MC-statistics parameters.
+    pub cell_stats: Vec<CellStat>,
+    /// rateParams defined by formulas.
+    pub formulas: Vec<Formula>,
+    /// The channel of each bin (differs from `bins` when a channel holds several histogram bins).
+    pub channel_of: Vec<String>,
+}
+
+/// How a template's bins relate to its rate: Combine's two binned evaluation paths.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TemplateMode {
+    /// Plain channels (`FastVerticalInterpHistPdf2`): morph the unit-normalised density, crop at 1e-9, renormalise.
+    Density,
+    /// Channels with autoMCStats (`CMSHistFunc`): morph in events, crop at 1e-9, no renormalisation.
+    Events,
+}
+
+/// One shape systematic of a template.
+#[derive(Debug, Clone)]
+pub struct Morph {
+    pub name: String,
+    /// Index of its nuisance (resolved by `Model::build`).
+    pub param: usize,
+    pub scale: f64,
+    /// The range of the smooth interpolation.
+    pub region: f64,
+    /// hi - lo and hi + lo per bin.
+    pub diff: Vec<f64>,
+    pub sum: Vec<f64>,
+}
+
+/// The bins of one (channel, process), with its shape systematics.
+#[derive(Debug, Clone)]
+pub struct Template {
+    pub cells: Vec<usize>,
+    pub h0: Vec<f64>,
+    pub morphs: Vec<Morph>,
+    pub mode: TemplateMode,
+    /// `shapeN`: morph in log space.
+    pub log: bool,
+    /// The nominal integral.
+    pub integral: f64,
+    /// MC error per bin in the units of the coefficient.
+    pub err: Vec<f64>,
+}
+
+/// Combine's smooth step S(x; R) and its derivative.
+fn smooth(x: f64, r: f64) -> (f64, f64) {
+    if x.abs() >= r {
+        (x.signum(), 0.0)
+    } else {
+        let u = x / r;
+        let u2 = u * u;
+        (0.125 * u * (u2 * (3.0 * u2 - 10.0) + 15.0), 1.875 * (1.0 - u2).powi(2) / r)
+    }
+}
+
+impl Template {
+    /// The unit shape f per bin (ν = coefficient x f) at `params`, and with `seed` = Some(morph) its derivative in
+    /// that morph's nuisance.
+    fn shape(&self, params: &[f64], seed: Option<usize>) -> (Vec<f64>, Vec<f64>) {
+        let n = self.h0.len();
+        let mut h = vec![0.0; n];
+        let mut dh = vec![0.0; n];
+        // the sum of the morphs' terms, in events (or log events)
+        for (k, m) in self.morphs.iter().enumerate() {
+            let x = m.scale * params[m.param];
+            let (s, ds) = smooth(x, m.region);
+            for b in 0..n {
+                h[b] += 0.5 * x * (m.diff[b] + s * m.sum[b]);
+                if seed == Some(k) {
+                    dh[b] = m.scale * 0.5 * (m.diff[b] + s * m.sum[b] + x * ds * m.sum[b]);
+                }
+            }
+        }
+        for b in 0..n {
+            if self.log {
+                let v = if self.h0[b] > 0.0 { self.h0[b] * h[b].exp() } else { 0.0 };
+                dh[b] *= v;
+                h[b] = v;
+            } else {
+                h[b] += self.h0[b];
+            }
+            if !self.log && h[b] < 1e-9 {
+                h[b] = 1e-9;
+                dh[b] = 0.0;
+            }
+        }
+        let renormalise = self.mode == TemplateMode::Density || self.log;
+        if renormalise {
+            let (total, dtotal): (f64, f64) = (h.iter().sum(), dh.iter().sum());
+            let f: Vec<f64> = h.iter().map(|v| v / total).collect();
+            let df = (0..n).map(|b| (dh[b] - f[b] * dtotal) / total).collect();
+            (f, df)
+        } else {
+            let i = self.integral;
+            (h.iter().map(|v| v / i).collect(), dh.iter().map(|v| v / i).collect())
+        }
+    }
+}
+
+/// A per-process MC-statistics parameter (autoMCStats below its threshold).
+#[derive(Debug, Clone, Copy)]
+pub struct CellStat {
+    pub param: usize,
+    pub cell: usize,
+    /// `Some(n)`: Poisson, the yield scales by param / n. `None`: Gaussian, shift param x error.
+    pub poisson: Option<f64>,
+}
+
+/// A rateParam that is a formula.
+#[derive(Debug, Clone)]
+pub struct Formula {
+    pub name: String,
+    pub expr: crate::formula::Expr,
+    pub args: Vec<usize>,
+    pub cells: Vec<usize>,
 }
 
 /// MC statistical content and error of each cell, in the order of `Datacard::cells` (`(0, 0)` for cells without a
@@ -226,6 +347,11 @@ pub type McErrors = Vec<(f64, f64)>;
 impl Model {
     /// Build the model of `card`. `mc_errors` is needed when the card has `autoMCStats`.
     pub fn new(card: &Datacard, mc_errors: Option<&McErrors>) -> Result<Model, String> {
+        Self::build(card, mc_errors, None)
+    }
+
+    /// `new`, for a card made by `shapes::expand`.
+    pub fn build(card: &Datacard, mc_errors: Option<&McErrors>, expanded: Option<crate::shapes::Expanded>) -> Result<Model, String> {
         let bins = card.bins.clone();
         let cells = card.cells.clone();
         let cell_bin: Vec<usize> = cells
@@ -236,7 +362,12 @@ impl Model {
                     .expect("the reader checks every cell's bin")
             })
             .collect();
-        let rate = card.rates.clone();
+        let mut rate = card.rates.clone();
+        for g in &card.gammas {
+            for &(c, alpha) in &g.alphas {
+                rate[c] = alpha;
+            }
+        }
         let is_signal: Vec<bool> = cells
             .iter()
             .map(|(_, p)| card.signals.contains(p))
@@ -260,19 +391,58 @@ impl Model {
         }
 
         // rateParams: which cells each one scales
-        let rp_names: Vec<String> = card.rate_params.iter().map(|rp| rp.name.clone()).collect();
+        // an extArg or gmN is a rateParam-like factor; gmN starts at N + 1 with a Poisson constraint
+        let mut rate_params = card.rate_params.clone();
+        for g in &card.gammas {
+            rate_params.push(crate::datacard::RateParam {
+                name: g.name.clone(),
+                targets: Vec::new(),
+                initial: g.n + 1.0,
+                bounds: Some((0.0, f64::INFINITY)),
+            });
+        }
+        for (name, value, range) in &card.ext_args {
+            if !rate_params.iter().any(|r| r.name == *name) {
+                rate_params.push(crate::datacard::RateParam { name: name.clone(), targets: Vec::new(), initial: *value, bounds: *range });
+            }
+        }
+        let rp_names: Vec<String> = rate_params.iter().map(|rp| rp.name.clone()).collect();
         let mut cell_rate_params = vec![Vec::new(); cells.len()];
         let mut rate_param_cells = vec![Vec::new(); rp_names.len()];
-        for (j, rp) in card.rate_params.iter().enumerate() {
-            for (i, (b, p)) in cells.iter().enumerate() {
-                if rp
-                    .targets
-                    .iter()
-                    .any(|(bpat, ppat)| matches(bpat, b) && matches(ppat, p))
-                {
-                    cell_rate_params[i].push(j);
-                    rate_param_cells[j].push(i);
+        let channel_of: Vec<String> = expanded.as_ref().map(|e| e.channel_of.clone()).unwrap_or_else(|| bins.clone());
+        let bin_index: std::collections::HashMap<&str, usize> = bins.iter().enumerate().map(|(j, b)| (b.as_str(), j)).collect();
+        let channel = |b: &String| -> String { bin_index.get(b.as_str()).map_or(b.clone(), |&j| channel_of[j].clone()) };
+        for g in &card.gammas {
+            let j = rp_names.iter().position(|n| *n == g.name).unwrap();
+            for &(c, _) in &g.alphas {
+                cell_rate_params[c].push(j);
+                rate_param_cells[j].push(c);
+            }
+        }
+        // exact (channel, process) targets through a table: framework cards have thousands of them
+        let mut by_cell: std::collections::HashMap<(String, &str), Vec<usize>> = std::collections::HashMap::new();
+        for (i, (b, p)) in cells.iter().enumerate() {
+            by_cell.entry((channel(b), p.as_str())).or_default().push(i);
+        }
+        let wild = |s: &str| s.contains(['*', '?', '[']);
+        for (j, rp) in rate_params.iter().enumerate() {
+            let mut hit: Vec<usize> = Vec::new();
+            for (bpat, ppat) in &rp.targets {
+                if wild(bpat) || wild(ppat) {
+                    for (i, (b, p)) in cells.iter().enumerate() {
+                        if matches(bpat, &channel(b)) && matches(ppat, p) {
+                            hit.push(i);
+                        }
+                    }
+                } else if let Some(list) = by_cell.get(&(bpat.clone(), ppat.as_str())) {
+                    hit.extend(list);
                 }
+            }
+            hit.sort_unstable();
+            hit.dedup();
+            for i in hit {
+                cell_rate_params[i].push(j);
+                rate_param_cells[j].push(i);
             }
         }
 
@@ -283,12 +453,12 @@ impl Model {
         names.extend(rp_names.iter().cloned());
         names.push(poi.clone());
         let mut initial = vec![0.0; n_lnn];
-        initial.extend(card.rate_params.iter().map(|rp| rp.initial));
+        initial.extend(rate_params.iter().map(|rp| rp.initial));
         initial.push(1.0);
         let unbounded = (f64::NEG_INFINITY, f64::INFINITY);
-        let mut bounds = vec![unbounded; n_lnn];
+        let mut bounds: Vec<(f64, f64)> = card.lognormals.iter().map(|l| if l.flat { (-1.0, 1.0) } else { unbounded }).collect();
         bounds.extend(
-            card.rate_params
+            rate_params
                 .iter()
                 .map(|rp| rp.bounds.unwrap_or(unbounded)),
         );
@@ -296,6 +466,7 @@ impl Model {
 
         // Gaussian constraints: every lnN nuisance (0, 1), plus param lines (on any parameter)
         let mut constraints: Vec<Constraint> = (0..n_lnn)
+            .filter(|&k| !card.lognormals[k].flat)
             .map(|k| Constraint {
                 index: k,
                 mean: 0.0,
@@ -325,9 +496,42 @@ impl Model {
             gobs[c.index] = c.mean;
         }
 
+        let mut poisson = Vec::new();
+        for g in &card.gammas {
+            let j = names.iter().position(|n| *n == g.name).unwrap();
+            gobs[j] = g.n;
+            poisson.push(j);
+        }
+        let mut formulas = Vec::new();
+        for f in &card.formulas {
+            let mut args = Vec::new();
+            for a in &f.args {
+                let Some(k) = names.iter().position(|n| n == a) else {
+                    return Err(format!("rateParam {}: {a} is not a parameter of the model", f.name));
+                };
+                args.push(k);
+            }
+            let cells_of: Vec<usize> = (0..cells.len()).filter(|&i| {
+                let b = channel(&cells[i].0);
+                f.targets.iter().any(|(bp, pp)| matches(bp, &b) && matches(pp, &cells[i].1))
+            }).collect();
+            formulas.push(Formula { name: f.name.clone(), expr: f.expr.clone(), args, cells: cells_of });
+        }
+        let mut templates = expanded.map(|e| e.templates).unwrap_or_default();
+        for t in &mut templates {
+            for m in &mut t.morphs {
+                m.param = names.iter().position(|n| *n == m.name).ok_or("a shape systematic has no parameter")?;
+            }
+        }
+
         let n_bins = bins.len();
         let n_cells = cells.len();
         let mut model = Model {
+            templates,
+            poisson,
+            cell_stats: Vec::new(),
+            formulas,
+            channel_of,
             bins,
             cells,
             cell_bin,
@@ -380,15 +584,25 @@ impl Model {
         for (i, &(content, error)) in mc_errors.iter().enumerate() {
             self.rel_err[i] = if content > 0.0 { error / content } else { 0.0 };
         }
+        // rel_err x coefficient is the bin's error, also for cells of a template (their coefficient is the integral)
+        for t in &self.templates {
+            for (b, &c) in t.cells.iter().enumerate() {
+                self.rel_err[c] = t.err[b];
+                if t.mode == TemplateMode::Events && t.integral > 0.0 {
+                    self.rel_err[c] = mc_errors[c].1 / t.integral;
+                }
+            }
+        }
         let nu = self.cell_yields(&self.initial); // pre-fit, r = 1, as at text2workspace time
-        let mut per_process = Vec::new();
-        for (j, b) in self.bins.iter().enumerate() {
+        let coeff = self.cell_coeffs(&self.initial);
+        let mut stats: Vec<(usize, Option<f64>)> = Vec::new();
+        for j in 0..self.bins.len() {
             let Some(a) = flags[j] else { continue };
             let (mut sub_sum, mut sub_err2) = (0.0, 0.0);
-            for (i, nu) in nu.iter().enumerate() {
+            for i in 0..nu.len() {
                 if self.cell_bin[i] == j && (a.include_signal || !self.is_signal[i]) {
-                    sub_sum += nu;
-                    sub_err2 += (self.rel_err[i] * nu).powi(2);
+                    sub_sum += nu[i];
+                    sub_err2 += (self.rel_err[i] * coeff[i]).powi(2);
                 }
             }
             let sub_err = sub_err2.sqrt();
@@ -396,17 +610,48 @@ impl Model {
                 continue;
             }
             if (0.5 + sub_sum * sub_sum / (sub_err * sub_err)).floor() <= a.threshold {
-                per_process.push(b.clone());
+                // per process, for every process including signal; from the template's own content and error
+                for i in 0..nu.len() {
+                    if self.cell_bin[i] != j {
+                        continue;
+                    }
+                    let (v, e) = mc_errors[i];
+                    if e <= 0.0 || v < 0.0 || self.rate[i] == 0.0 {
+                        continue;
+                    }
+                    if v > 0.0 && v >= 0.999 * e {
+                        let n = (0.5 + v * v / (e * e)).floor();
+                        stats.push((i, if n <= a.threshold { Some(n) } else { None }));
+                    } else {
+                        stats.push((i, None));
+                    }
+                }
                 continue;
             }
             self.bb[j] = true;
         }
-        if !per_process.is_empty() {
-            let first: Vec<&str> = per_process.iter().take(3).map(|s| s.as_str()).collect();
-            return Err(format!(
-                "{} bins are below the autoMCStats threshold and need per-process parameters (not supported yet), e.g. {first:?}",
-                per_process.len()
-            ));
+        // the new parameters go before the POI, which stays last
+        for (i, kind) in stats {
+            let (b, p) = &self.cells[i];
+            let param = self.names.len() - 1;
+            let channel = self.channel_of[self.cell_bin[i]].clone();
+            let k = if b == &channel { 0 } else { b.rsplit("__b").next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(1) - 1 };
+            self.names.insert(param, format!("prop_bin{channel}_bin{k}_{p}"));
+            self.initial.insert(param, kind.unwrap_or(0.0));
+            self.bounds.insert(param, if kind.is_some() { (0.0, f64::INFINITY) } else { (f64::NEG_INFINITY, f64::INFINITY) });
+            self.gobs.insert(param, kind.unwrap_or(0.0));
+            match kind {
+                Some(_) => self.poisson.push(param),
+                None => self.constraints.push(Constraint { index: param, mean: 0.0, sigma_down: 1.0, sigma_up: 1.0 }),
+            }
+            for f in &mut self.formulas {
+                for a in &mut f.args {
+                    if *a >= param {
+                        *a += 1;
+                    }
+                }
+            }
+            self.cell_stats.push(CellStat { param, cell: i, poisson: kind });
         }
         Ok(())
     }
@@ -434,8 +679,8 @@ impl Model {
     /// The expected count of every bin at `params`, with each MC-stat parameter at its best value for the current
     /// data (counts below 0 raised to 0), and those values: (counts, x).
     pub fn expected(&self, params: &[f64]) -> (Vec<f64>, Vec<f64>) {
-        let nu_c = self.cell_yields(params);
-        let nu_b = self.sum_by_bin(nu_c.iter().copied());
+        let nu_c = self.cell_coeffs(params);
+        let nu_b = self.sum_by_bin(self.cell_yields(params).into_iter());
         let (x, t) = self.bb_profile(&nu_c, &nu_b);
         let counts = (0..self.bins.len())
             .map(|j| np_maximum(nu_b[j] + t[j] * x[j], 0.0))
@@ -505,24 +750,58 @@ impl Model {
         self.cell_rate_params
             .iter()
             .map(|js| js.iter().fold(1.0, |product, &j| product * rp[j]))
+            .collect::<Vec<f64>>()
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let mut v = v;
+                for f in &self.formulas {
+                    if f.cells.binary_search(&i).is_ok() {
+                        v *= self.formula_value(f, params, None).0;
+                    }
+                }
+                v
+            })
+            .collect()
+    }
+
+    fn formula_value(&self, f: &Formula, params: &[f64], wrt: Option<usize>) -> (f64, f64) {
+        let args: Vec<f64> = f.args.iter().map(|&k| params[k]).collect();
+        f.expr.eval(&args, wrt)
+    }
+
+    /// The unit shape of every cell at `params`: 1 unless the cell is in a template or has a per-process MC parameter.
+    fn cell_shapes(&self, params: &[f64]) -> Vec<f64> {
+        let mut f = vec![1.0; self.cells.len()];
+        for t in &self.templates {
+            let (s, _) = t.shape(params, None);
+            for (b, &c) in t.cells.iter().enumerate() {
+                f[c] = s[b];
+            }
+        }
+        for s in &self.cell_stats {
+            match s.poisson {
+                Some(n) => f[s.cell] *= params[s.param] / n,
+                None => f[s.cell] += params[s.param] * self.rel_err[s.cell],
+            }
+        }
+        f
+    }
+
+    /// Each cell's coefficient (its yield without the unit shape): what its MC error scales with.
+    pub fn cell_coeffs(&self, params: &[f64]) -> Vec<f64> {
+        let (f, _) = self.log_factor(params);
+        let rp_factor = self.rate_param_factor(params);
+        let r = params[params.len() - 1];
+        (0..self.cells.len())
+            .map(|i| self.rate[i] * f[i].exp() * rp_factor[i] * if self.is_signal[i] { r } else { 1.0 })
             .collect()
     }
 
     /// The expected yield of every cell at `params`.
     pub fn cell_yields(&self, params: &[f64]) -> Vec<f64> {
-        let (f, _) = self.log_factor(params);
-        let rp_factor = self.rate_param_factor(params);
-        let r = params[params.len() - 1];
-        (0..self.cells.len())
-            .map(|i| {
-                let nu = self.rate[i] * f[i].exp() * rp_factor[i];
-                if self.is_signal[i] {
-                    nu * r
-                } else {
-                    nu
-                }
-            })
-            .collect()
+        let shapes = self.cell_shapes(params);
+        self.cell_coeffs(params).iter().zip(shapes).map(|(c, f)| c * f).collect()
     }
 
     /// The expected yield of every bin at `params` (without signal if `signal` is false).
@@ -578,8 +857,8 @@ impl Model {
 
     /// Conditions at a point that make Hessian-based errors unreliable, as readable sentences.
     pub fn warnings(&self, params: &[f64]) -> Vec<String> {
-        let nu_c = self.cell_yields(params);
-        let nu_b = self.sum_by_bin(nu_c.iter().copied());
+        let nu_c = self.cell_coeffs(params);
+        let nu_b = self.sum_by_bin(self.cell_yields(params).into_iter());
         let (_, t) = self.bb_profile(&nu_c, &nu_b);
         let mut out = Vec::new();
         for j in 0..self.bins.len() {
@@ -597,6 +876,33 @@ impl Model {
 
     // ---- NLL and gradient ----
 
+    /// The NLL at `params` with every merged MC-stat parameter at its global observable rather than profiled:
+    /// the state a pre-fit point has in Combine, which its `nll_min` is measured from.
+    pub fn nll_prefit(&self, params: &[f64]) -> f64 {
+        let nu = self.bin_yields(params, true);
+        let t = self.mc_error(&self.cell_coeffs(params));
+        let mut mu_nll = 0.0;
+        for j in 0..self.bins.len() {
+            let mu = nu[j] + t[j] * self.bb_gobs[j];
+            let n = self.n_obs[j];
+            mu_nll += mu - if n > 0.0 { n * mu.max(1e-9).ln() } else { 0.0 };
+        }
+        let saved = self.with_mc_stats_off();
+        let (with_constraints, no_constraints) = (saved.nll(params), saved.nll_without_constraints(params));
+        mu_nll + with_constraints - no_constraints
+    }
+
+    fn with_mc_stats_off(&self) -> Model {
+        let mut m = self.clone();
+        m.bb = vec![false; self.bins.len()];
+        m
+    }
+
+    fn nll_without_constraints(&self, params: &[f64]) -> f64 {
+        let nu = self.bin_yields(params, true);
+        (0..self.bins.len()).map(|j| nu[j] - if self.n_obs[j] > 0.0 { self.n_obs[j] * nu[j].max(1e-300).ln() } else { 0.0 }).sum()
+    }
+
     /// The negative log-likelihood at `params`.
     pub fn nll(&self, params: &[f64]) -> f64 {
         self.nll_and_grad(params).0
@@ -613,7 +919,8 @@ impl Model {
         let nu_c: Vec<f64> = (0..n_cells)
             .map(|i| base[i] * rp_factor[i] * if self.is_signal[i] { r } else { 1.0 })
             .collect();
-        let nu_b = self.sum_by_bin(nu_c.iter().copied());
+        let shape = self.cell_shapes(params);
+        let nu_b = self.sum_by_bin(nu_c.iter().zip(&shape).map(|(c, f)| c * f));
         let (x, t) = self.bb_profile(&nu_c, &nu_b);
 
         // expected count with the MC-stat shift; a bin observing 0 may reach expectation 0: its term is mu, no log
@@ -661,7 +968,7 @@ impl Model {
                 } else {
                     0.0
                 };
-                pull[b] * (1.0 + x[b] * d_t)
+                pull[b] * (shape[i] + x[b] * d_t)
             })
             .collect();
         // dNLL/dlog(nu_c)
@@ -707,7 +1014,8 @@ impl Model {
                         .map(|&k| rp[k])
                         .product();
                     let signal = if self.is_signal[i] { r } else { 1.0 };
-                    g_nu[i] * base[i] * signal * others
+                    let formulas: f64 = self.formulas.iter().filter(|f| f.cells.binary_search(&i).is_ok()).map(|f| self.formula_value(f, params, None).0).product();
+                    g_nu[i] * base[i] * signal * others * formulas
                 })
                 .sum();
         }
@@ -716,6 +1024,56 @@ impl Model {
             .filter(|&i| self.is_signal[i])
             .map(|i| g_nu[i] * base[i] * rp_factor[i])
             .sum::<f64>();
+        // a formula's dependencies, by the chain rule
+        for f in &self.formulas {
+            let value = self.formula_value(f, params, None).0;
+            let d_f: f64 = f.cells.iter().map(|&i| {
+                let signal = if self.is_signal[i] { r } else { 1.0 };
+                let others = if value != 0.0 { rp_factor[i] / value } else { 0.0 };
+                g_nu[i] * base[i] * signal * others
+            }).sum();
+            for (a, &k) in f.args.iter().enumerate() {
+                grad[k] += d_f * self.formula_value(f, params, Some(a)).1;
+            }
+        }
+        // shape systematics: through the unit shape, with the coefficient fixed
+        let stat_factor: Vec<f64> = {
+            let mut v = vec![1.0; n_cells];
+            for s in &self.cell_stats {
+                if let Some(n) = s.poisson {
+                    v[s.cell] = params[s.param] / n;
+                }
+            }
+            v
+        };
+        for t in &self.templates {
+            for (k, m) in t.morphs.iter().enumerate() {
+                let (_, df) = t.shape(params, Some(k));
+                for (b, &c) in t.cells.iter().enumerate() {
+                    grad[m.param] += pull[self.cell_bin[c]] * nu_c[c] * stat_factor[c] * df[b];
+                }
+            }
+        }
+        for s in &self.cell_stats {
+            let (pb, c) = (pull[self.cell_bin[s.cell]], nu_c[s.cell]);
+            grad[s.param] += match s.poisson {
+                Some(n) => pb * c * (shape[s.cell] / params[s.param].max(f64::MIN_POSITIVE)).max(0.0) * if n > 0.0 { 1.0 } else { 0.0 },
+                None => pb * c * self.rel_err[s.cell],
+            };
+        }
+        for &k in &self.poisson {
+            let (v, g) = (params[k], self.gobs[k]);
+            if v <= 0.0 {
+                if g > 0.0 {
+                    return (f64::INFINITY, vec![0.0; params.len()]);
+                }
+                nll += v;
+                grad[k] += 1.0;
+            } else {
+                nll += v - g * v.ln();
+                grad[k] += 1.0 - g / v;
+            }
+        }
         for c in &self.constraints {
             let d = params[c.index] - self.gobs[c.index];
             let s = if d >= 0.0 { c.sigma_up } else { c.sigma_down };

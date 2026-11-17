@@ -213,32 +213,39 @@ pub fn find_minima_from(
 /// central differences, or one-sided ones where a step would cross a bound in `bounds` (one (min, max) per
 /// variable; `None` for no bounds).
 pub fn hessian(
-    grad: &dyn Fn(&[f64]) -> Vec<f64>,
+    grad: &(dyn Fn(&[f64]) -> Vec<f64> + Sync),
     x: &[f64],
     step: f64,
     bounds: Option<&[(f64, f64)]>,
 ) -> DMatrix<f64> {
+    use rayon::prelude::*;
     let n = x.len();
+    let at_bound = |i: usize| bounds.map_or((f64::NEG_INFINITY, f64::INFINITY), |b| b[i]);
+    let needs_g0 = (0..n).any(|i| x[i] - step < at_bound(i).0 || x[i] + step > at_bound(i).1);
+    let g0 = needs_g0.then(|| grad(x));
+    // the columns are independent: one gradient pair each
+    let columns: Vec<Vec<f64>> = (0..n)
+        .into_par_iter()
+        .map(|i| {
+            let (lo, hi) = at_bound(i);
+            let mut up = x.to_vec();
+            let mut down = x.to_vec();
+            up[i] += step;
+            down[i] -= step;
+            if x[i] - step < lo {
+                let gu = grad(&up);
+                (0..n).map(|k| (gu[k] - g0.as_ref().unwrap()[k]) / step).collect()
+            } else if x[i] + step > hi {
+                let gd = grad(&down);
+                (0..n).map(|k| (g0.as_ref().unwrap()[k] - gd[k]) / step).collect()
+            } else {
+                let (gu, gd) = (grad(&up), grad(&down));
+                (0..n).map(|k| (gu[k] - gd[k]) / (2.0 * step)).collect()
+            }
+        })
+        .collect();
     let mut h = DMatrix::zeros(n, n);
-    let mut g0: Option<Vec<f64>> = None; // the gradient at x, if a one-sided difference needs it
-    for i in 0..n {
-        let (lo, hi) = bounds.map_or((f64::NEG_INFINITY, f64::INFINITY), |b| b[i]);
-        let mut up = x.to_vec();
-        let mut down = x.to_vec();
-        up[i] += step;
-        down[i] -= step;
-        let column: Vec<f64> = if x[i] - step < lo {
-            let g0 = g0.get_or_insert_with(|| grad(x));
-            let gu = grad(&up);
-            (0..n).map(|k| (gu[k] - g0[k]) / step).collect()
-        } else if x[i] + step > hi {
-            let g0 = g0.get_or_insert_with(|| grad(x));
-            let gd = grad(&down);
-            (0..n).map(|k| (g0[k] - gd[k]) / step).collect()
-        } else {
-            let (gu, gd) = (grad(&up), grad(&down));
-            (0..n).map(|k| (gu[k] - gd[k]) / (2.0 * step)).collect()
-        };
+    for (i, column) in columns.iter().enumerate() {
         for k in 0..n {
             h[(k, i)] = column[k];
         }

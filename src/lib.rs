@@ -17,9 +17,11 @@
 //! - [`roots`]: Brent's root finder, as scipy's `brentq`.
 #![forbid(unsafe_code)]
 
+pub mod combine_cli;
 pub mod datacard;
 pub mod diagnostics;
 pub mod fit;
+pub mod formula;
 pub mod impacts;
 pub mod lbfgs;
 pub mod lint;
@@ -27,7 +29,9 @@ pub mod model;
 #[cfg(feature = "plots")]
 pub mod plots;
 pub mod pyfmt;
+pub mod robust_hesse;
 pub mod roots;
+pub mod rootw;
 pub mod shapes;
 pub mod stats;
 pub mod zscore;
@@ -48,12 +52,11 @@ pub fn quiet(_line: &str) {}
 /// `mass` is the value of `$MASS` in shapes lines (Combine's default is 120).
 pub fn load(path: &str, mass: &str, log: &dyn Fn(&str)) -> Result<(Datacard, Model), String> {
     let card = read(path).map_err(|e| e.to_string())?;
-    let mc_errors = if card.auto_mc_stats.is_empty() {
-        None
-    } else {
-        Some(shapes::read_cells(&card, mass, log)?)
-    };
-    let model = Model::new(&card, mc_errors.as_ref())?;
+    if let Some((expanded, mc, extra)) = shapes::expand(&card, mass, log)? {
+        let model = Model::build(&expanded, Some(&mc), Some(extra))?;
+        return Ok((expanded, model));
+    }
+    let model = Model::new(&card, None)?;
     Ok((card, model))
 }
 

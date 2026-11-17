@@ -32,7 +32,8 @@ usage: cardfit <command> <card> [options]
   cardfit fit          <card> [--fix r=0] [--starts N] [--json out.json]
   cardfit limits       <card> [<card> ...] [--json limits.json] [--blind] [--cl 0.95]
   cardfit significance <card> [<card> ...] [--expected [--expect-signal 1]] [--json out.json]
-  cardfit diagnostics  <card> --out DIR [--toys 200] [--groups groups.toml] [--skip-sb] [--no-plots]
+  cardfit combine      -M <method> <card> [combine's flags]   (also: a link to cardfit named combine)
+  cardfit diagnostics  <card> --out DIR [--toys 200] [--groups groups.toml] [--skip-sb] [--robust-hesse] [--no-plots]
   cardfit impacts      <card> --out DIR [--r-min 0] [--expected [--expect-signal 1]] [--top 30]
   cardfit plot-limits  <limits.json> --out FILE [--xsec xsec.csv] [--br 1] [--process TChiWZ] [--bands]
                        [--expected-only] [--lumi TEXT] [--note TEXT]
@@ -109,6 +110,7 @@ const COMMANDS: [(&str, &[(&str, bool)]); 8] = [
             ("--toys", true),
             ("--groups", true),
             ("--skip-sb", false),
+            ("--robust-hesse", false),
             ("--no-plots", false),
             ("--format", true),
         ],
@@ -448,11 +450,12 @@ fn diagnostics(args: &Args) -> Result<u8, String> {
     let (_, model) = cardfit::load(args.card(), args.mass(), &cardfit::print)?;
     let out = PathBuf::from(args.get("--out").expect("checked"));
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    let diag = cardfit::diagnostics::fit_diagnostics(
+    let diag = cardfit::diagnostics::fit_diagnostics_with(
         &model,
         args.number("--toys", 0)?,
         1,
         args.flag("--skip-sb"),
+        args.flag("--robust-hesse"),
         &cardfit::print,
     )?;
     write_json(&out.join("diagnostics.json"), &diag.to_json())?;
@@ -620,6 +623,19 @@ fn fit(args: &Args) -> Result<u8, String> {
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    // run through a link named `combine`, or as `cardfit combine ...`: Combine's own command line
+    let called = std::env::args().next().unwrap_or_default();
+    let as_combine = std::path::Path::new(&called).file_name().is_some_and(|n| n == "combine");
+    if as_combine || argv.first().is_some_and(|a| a == "combine") {
+        let rest = if as_combine { &argv[..] } else { &argv[1..] };
+        return match cardfit::combine_cli::main(rest) {
+            Ok(code) => ExitCode::from(code),
+            Err(e) => {
+                eprintln!("combine: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
     if argv.is_empty() || argv.iter().any(|a| a == "-h" || a == "--help") {
         println!("{USAGE}");
         return ExitCode::from(if argv.is_empty() { 2 } else { 0 });

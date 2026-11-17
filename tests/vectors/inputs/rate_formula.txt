@@ -1,0 +1,17 @@
+imax 2
+jmax 1
+kmax *
+---
+bin sr cr
+observation 30 200
+---
+bin sr sr cr cr
+process sig bkg sig bkg
+process 0 1 0 1
+rate 5 25 0.5 190
+---
+lumi lnN 1.02 1.02 1.02 1.02
+tf param 1 0.1
+norm rateParam cr bkg 1 [0,10]
+tf rateParam sr bkg 1 [0,5]
+srnorm rateParam sr bkg (@0) norm

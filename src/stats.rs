@@ -153,6 +153,9 @@ pub fn asimov_background(model: &Model, prefit: bool, log: &dyn Fn(&str)) -> Mod
     for c in &model.constraints {
         gobs[c.index] = b.point[c.index];
     }
+    for &k in &model.poisson {
+        gobs[k] = b.point[k]; // In = theta-hat, as asimovDatasetWithFit
+    }
     log(&format!(
         "  Asimov dataset: background-only fit to the data (NLL {:.4}, {})",
         b.nll, b.message

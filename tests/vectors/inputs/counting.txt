@@ -1,0 +1,16 @@
+imax 3
+jmax 2
+kmax *
+---
+bin a b c
+observation 25 7 2
+---
+bin a a a b b c c
+process sig bg1 bg2 sig bg1 sig bg1
+process 0 1 2 0 1 0 1
+rate 3 15.2 6 2 4 1 1.6
+---
+lumi lnN 1.025 1.025 - 1.025 1.025 1.025 1.025
+asym lnN 0.9/1.2 - 0.8/1.15 - 1.3/0.8 - -
+cr gmN 40 - 0.38 - - 0.1 - 0.04
+sc lnU - - 1.5 - - - -

@@ -6,8 +6,9 @@
 //!
 //! Supported: `imax` / `jmax` / `kmax`, `shapes`, `bin` + `observation`, `bin` / `process` / `process` / `rate`,
 //! `lnN` (symmetric `1.1` and asymmetric `0.9/1.1`), `rateParam` (a number, optional `[min,max]`), `param`,
+//! `lnU`, `gmN`, `shape` / `shapeN` / `shapeU` / `shape*` / `shape?`, rateParam formulas, `extArg`, `flatParam`,
 //! `autoMCStats`, `group`.
-//! Not yet: `gmN`, `lnU`, shape systematics, `extArg`, `nuisance edit`, rateParam formulas, `discrete`, ...
+//! Not yet: `gmM`, `trG`, `unif`, `dFD`, `constr`, `nuisance edit`, `discrete`, parametric shapes: these stop the read.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -43,6 +44,38 @@ pub struct LogNormal {
     pub name: String,
     /// Its effects, one per cell it touches.
     pub effects: Vec<Effect>,
+    /// `lnU`: no constraint, the nuisance is flat on [-1, 1].
+    pub flat: bool,
+}
+
+/// A `gmN` nuisance: the cells' yields are alpha x theta, theta constrained by Poisson(N; theta), starting at N + 1.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gamma {
+    pub name: String,
+    /// N, the control-region count.
+    pub n: f64,
+    /// (cell, alpha).
+    pub alphas: Vec<(usize, f64)>,
+}
+
+/// A shape systematic: its pdf name as written, and the scale on each cell it touches.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShapeSyst {
+    pub name: String,
+    pub kind: String,
+    /// (cell, scale).
+    pub scales: Vec<(usize, f64)>,
+}
+
+/// A rateParam defined by a formula of other parameters.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RateFormula {
+    pub name: String,
+    pub targets: Vec<(String, String)>,
+    pub text: String,
+    pub expr: crate::formula::Expr,
+    /// The parameters `@0`, `@1`, ...
+    pub args: Vec<String>,
 }
 
 impl LogNormal {
@@ -134,6 +167,14 @@ pub struct Datacard {
     pub params: Vec<Param>,
     /// The `autoMCStats` lines.
     pub auto_mc_stats: Vec<AutoMcStats>,
+    /// The `gmN` nuisances.
+    pub gammas: Vec<Gamma>,
+    /// The shape systematics.
+    pub shape_systs: Vec<ShapeSyst>,
+    /// rateParams defined by a formula.
+    pub formulas: Vec<RateFormula>,
+    /// `extArg` parameters: name, value, range.
+    pub ext_args: Vec<(String, f64, Option<(f64, f64)>)>,
     /// Group name and its members, in the order first defined.
     pub groups: Vec<(String, Vec<String>)>,
 }
@@ -172,6 +213,9 @@ impl Datacard {
 /// Shell-style wildcard match of the whole `name`, case-sensitive (Python's `fnmatch.fnmatchcase`): `*` any run,
 /// `?` one character, `[abc]`, `[a-z]`, `[!abc]` one character of (or not of) a set.
 pub fn matches(pattern: &str, name: &str) -> bool {
+    if !pattern.contains(['*', '?', '[']) {
+        return pattern == name;
+    }
     let p: Vec<char> = pattern.chars().collect();
     let n: Vec<char> = name.chars().collect();
     match_from(&p, &n)
@@ -275,6 +319,10 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
     let mut params = Vec::new();
     let mut auto = Vec::new();
     let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    let mut gammas: Vec<Gamma> = Vec::new();
+    let mut shape_systs: Vec<ShapeSyst> = Vec::new();
+    let mut formulas: Vec<RateFormula> = Vec::new();
+    let mut ext_args: Vec<(String, f64, Option<(f64, f64)>)> = Vec::new();
 
     for (index, raw) in text.lines().enumerate() {
         let line = raw.split('#').next().unwrap_or("").trim();
@@ -361,7 +409,7 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
         }
         let (name, kind) = (words[0], words[1]);
         match kind {
-            "lnN" => {
+            "lnN" | "lnU" => {
                 let (Some(rates), Some(cbins), Some(cprocs)) =
                     (&cell_rates, &cell_bins, &cell_procs)
                 else {
@@ -378,6 +426,7 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                 let mut ln = LogNormal {
                     name: name.into(),
                     effects: Vec::new(),
+                    flat: kind == "lnU",
                 };
                 for (cell, value) in values
                     .iter()
@@ -401,10 +450,32 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                         "{place}: rateParam needs bin, process and an initial value"
                     )));
                 }
-                if words[4].contains(['@', '(', ')']) {
+                if words[4].contains(".root:") {
                     return Err(DatacardError(format!(
-                        "{place}: rateParam formulas are not supported yet"
+                        "{place}: rateParams from a workspace are not supported yet"
                     )));
+                }
+                if words[4].parse::<f64>().is_err() {
+                    let args: Vec<String> = words
+                        .get(5)
+                        .map(|a| a.split(',').map(String::from).collect())
+                        .unwrap_or_default();
+                    let target = (words[2].to_string(), words[3].to_string());
+                    if let Some(f) = formulas.iter_mut().find(|f| f.name == name) {
+                        f.targets.push(target);
+                        continue;
+                    }
+                    let expr = crate::formula::parse(words[4])
+                        .and_then(|e| e.check().map(|_| e))
+                        .map_err(|e| DatacardError(format!("{place}: {e}")))?;
+                    formulas.push(RateFormula {
+                        name: name.into(),
+                        targets: vec![target],
+                        text: words[4].into(),
+                        expr,
+                        args,
+                    });
+                    continue;
                 }
                 let at = match rate_params.iter().position(|rp| rp.name == name) {
                     Some(at) => at,
@@ -492,6 +563,80 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                     None => groups.push((name.into(), members)),
                 }
             }
+            "gmN" => {
+                let (Some(rates), Some(n)) = (&cell_rates, words.get(2)) else {
+                    return Err(DatacardError(format!("{place}: gmN needs N, after the rate line")));
+                };
+                let n = number(n, &place)?;
+                let values = &words[3..];
+                if values.len() != rates.len() {
+                    return Err(DatacardError(format!(
+                        "{place}: {name} has {} entries for {} cells",
+                        values.len(),
+                        rates.len()
+                    )));
+                }
+                let mut alphas = Vec::new();
+                for (cell, v) in values.iter().enumerate() {
+                    if v.chars().all(|c| c == '-') {
+                        continue;
+                    }
+                    let alpha = number(v, &place)?;
+                    if alpha != 0.0 {
+                        // as Combine (ModelTools.py): the rate must agree with alpha x N
+                        if (alpha * n - rates[cell]).abs() > (0.05 * rates[cell].max(1.0)).max(alpha) {
+                            return Err(DatacardError(format!(
+                                "{place}: {name}: alpha x N = {} but the rate is {}",
+                                alpha * n,
+                                rates[cell]
+                            )));
+                        }
+                        alphas.push((cell, alpha));
+                    }
+                }
+                gammas.push(Gamma { name: name.into(), n, alphas });
+            }
+            k if k.starts_with("shape") => {
+                let Some(rates) = &cell_rates else {
+                    return Err(DatacardError(format!("{place}: {kind} before the rate line")));
+                };
+                let values = &words[2..];
+                if values.len() != rates.len() {
+                    return Err(DatacardError(format!(
+                        "{place}: {name} has {} entries for {} cells",
+                        values.len(),
+                        rates.len()
+                    )));
+                }
+                let mut scales = Vec::new();
+                for (cell, v) in values.iter().enumerate() {
+                    if v.chars().all(|c| c == '-') {
+                        continue;
+                    }
+                    let scale = number(v, &place)?;
+                    if scale != 0.0 {
+                        scales.push((cell, scale));
+                    }
+                }
+                shape_systs.push(ShapeSyst { name: name.into(), kind: kind.into(), scales });
+            }
+            "flatParam" => {} // floating and unconstrained, as every rateParam and extArg already is
+            "extArg" => {
+                let Some(v) = words.get(2) else {
+                    return Err(DatacardError(format!("{place}: extArg needs a value")));
+                };
+                if v.contains(".root:") {
+                    return Err(DatacardError(format!("{place}: extArg from a workspace is not supported yet")));
+                }
+                let range = match words.get(3) {
+                    Some(r) if r.contains(',') => {
+                        let (lo, hi) = r.trim_matches(['[', ']']).split_once(',').unwrap();
+                        Some((number(lo, &place)?, number(hi, &place)?))
+                    }
+                    _ => None,
+                };
+                ext_args.push((name.into(), number(v, &place)?, range));
+            }
             _ => {
                 return Err(DatacardError(format!(
                     "{place}: '{kind}' ({name}) is not supported yet"
@@ -540,15 +685,19 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
         .filter(|(_, &i)| i <= 0)
         .map(|(p, _)| p.clone())
         .collect();
-    for rp in &rate_params {
-        for (bpat, ppat) in &rp.targets {
-            if !cells
-                .iter()
-                .any(|(b, p)| matches(bpat, b) && matches(ppat, p))
-            {
+    let cell_set: HashSet<(&str, &str)> = cells.iter().map(|(b, p)| (b.as_str(), p.as_str())).collect();
+    for rp in rate_params.iter().map(|r| (&r.name, &r.targets)).chain(formulas.iter().map(|f| (&f.name, &f.targets))) {
+        for (bpat, ppat) in rp.1 {
+            let wild = |s: &str| s.contains(['*', '?', '[']);
+            let found = if wild(bpat) || wild(ppat) {
+                cells.iter().any(|(b, p)| matches(bpat, b) && matches(ppat, p))
+            } else {
+                cell_set.contains(&(bpat.as_str(), ppat.as_str()))
+            };
+            if !found {
                 return Err(DatacardError(format!(
                     "{path}: rateParam {} ({bpat}, {ppat}) matches no cell",
-                    rp.name
+                    rp.0
                 )));
             }
         }
@@ -566,6 +715,10 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
         rate_params,
         params,
         auto_mc_stats: auto,
+        gammas,
+        shape_systs,
+        formulas,
+        ext_args,
         groups,
     })
 }

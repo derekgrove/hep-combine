@@ -40,6 +40,28 @@ fn main() -> Result<(), String> {
 The Python reference: `cd python && pip install -e '.[shapes,plots]'`, then `python -m cardfit` with the same
 arguments.
 
+## Combine's own command line
+
+`cardfit combine` takes Combine's flags and writes Combine's files, so scripts need no changes (make a link named
+`combine` to the program and it answers to that name):
+
+```sh
+ln -s "$(which cardfit)" combine
+./combine -M AsymptoticLimits card.txt -n .x -m 120          # higgsCombine.x.AsymptoticLimits.mH120.root
+./combine -M Significance -t -1 --expectSignal 1 card.txt
+./combine -M FitDiagnostics card.txt --saveShapes --saveWithUncertainties [--robustHesse 1]   # fitDiagnostics.root
+./combine -M MultiDimFit --algo singles|grid card.txt
+./combine -M GoodnessOfFit --algo saturated card.txt [-t 500 --toysFrequentist]
+```
+
+The `limit` tree, the fit trees and the `shapes_*` histograms are real ROOT files, written without ROOT and read back
+with ROOT and uproot. A flag it does not know stops the run. Not yet: `-M HybridNew` and the other toy-based methods,
+KS and AD, `fit_b` / `fit_s` as `RooFitResult`, negative r, physics models (`-P`), RooWorkspace input.
+
+With autoMCStats a process's MC error grows with its rate, so inflating a process can let the MC-stat parameters absorb
+the data: a second minimum far from the first. `-M FitDiagnostics` looks for one and warns; `--deepest` fits from it.
+Combine's fit can land in either.
+
 ## From a Combine workflow to cardfit
 
 | Combine / framework step | cardfit |
@@ -69,9 +91,10 @@ exclude = []
 
 ## What it implements
 
-- **Datacard reading**: `bin`/`observation`, the process block, `lnN` (symmetric and asymmetric), `rateParam`
-  (a number with an optional range, wildcards allowed), `param`, `autoMCStats`, `group`, and `shapes` for
-  one-bin channels. Anything else stops with a message naming the line, never a silent skip.
+- **Datacard reading**: `bin`/`observation`, the process block, `lnN` (symmetric and asymmetric), `lnU`, `gmN`,
+  shape systematics, `rateParam` (a number with an optional range, wildcards allowed, or a formula), `extArg`,
+  `flatParam`, `param`, `autoMCStats`, `group`, and `shapes` lines. Anything else stops with a message naming the
+  line, never a silent skip.
 - **The likelihood**: Poisson per bin × Gaussian constraints, with Combine's exact asymmetric log-normal
   interpolation (`CombineMathFuncs.h logKappaForX`, v10.3.1). `autoMCStats` is Barlow-Beeston-lite, with each
   bin's parameter profiled in closed form (as Combine's analytic minimiser does). Global observables are kept
@@ -101,8 +124,11 @@ exclude = []
 - **Lint**: extreme lnN factors, same-sided factors (which make the likelihood non-convex), cells with MC error
   above their yield, and empty bins whose MC-stat parameter can pin them at zero.
 
-Not yet: multi-bin shapes and shape systematics, autoMCStats below its threshold (per-process parameters),
-`gmN`, `lnU`, rateParam formulas, discrete profiling, toy-based (HybridNew) limits.
+Also read: multi-bin histogram channels, `shape` / `shapeN` / `shapeU` / `shape?`, `lnU`, `gmN`, rateParam formulas,
+`extArg`, and autoMCStats below its threshold (per-process Gaussian and Poisson parameters).
+
+Not yet: `gmM`, `trG`, `unif`, `dFD`, `constr`, `nuisance edit`, discrete profiling, parametric shapes, toy-based
+(HybridNew) limits.
 
 ## Validation
 

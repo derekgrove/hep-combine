@@ -63,17 +63,14 @@ fn parse() {
 #[test]
 fn unsupported_line_is_an_error() {
     let err =
-        cardfit::datacard::parse("bad.txt", &format!("{CARD}x  lnU  1.5 - - -\n")).unwrap_err();
+        cardfit::datacard::parse("bad.txt", &format!("{CARD}x  gmM  1.5 - - -\n")).unwrap_err();
     assert_eq!(
         err.to_string(),
-        "bad.txt:17: 'lnU' (x) is not supported yet"
+        "bad.txt:17: 'gmM' (x) is not supported yet"
     );
-    let err = cardfit::datacard::parse("bad.txt", &format!("{CARD}y  rateParam A sig (@0*2) r\n"))
+    let err = cardfit::datacard::parse("bad.txt", &format!("{CARD}y  rateParam A sig (@0*foo(2)) r\n"))
         .unwrap_err();
-    assert!(
-        err.to_string().contains("formulas are not supported"),
-        "{err}"
-    );
+    assert!(err.to_string().contains("foo"), "{err}");
     let err =
         cardfit::datacard::parse("bad.txt", &format!("{CARD}z  rateParam C bkg 1\n")).unwrap_err();
     assert!(err.to_string().contains("matches no cell"));
@@ -272,4 +269,30 @@ fn find_minima_lists_the_minima_best_first() {
     assert_eq!(found.iter().map(|f| f.starts).sum::<usize>(), 6);
     assert!(found.windows(2).all(|w| w[0].result.nll <= w[1].result.nll));
     assert!((found[0].result.nll - -17.483429045033958).abs() < 1e-6);
+}
+
+/// The analytic gradient against central differences, on a model with every input type.
+#[test]
+fn gradient_on_every_input_type() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/inputs");
+    for name in ["counting", "rate_formula", "shape_plain", "shapeN", "shape_auto", "lowstat"] {
+        let path = dir.join(format!("{name}.txt"));
+        if !path.exists() {
+            continue;
+        }
+        let (_, m) = cardfit::load(path.to_str().unwrap(), "120", &cardfit::quiet).unwrap();
+        let mut p = m.initial.clone();
+        for (k, v) in p.iter_mut().enumerate() {
+            *v += 0.11 + 0.017 * k as f64; // off every kink of the interpolation
+        }
+        let (_, g) = m.nll_and_grad(&p);
+        for k in 0..p.len() {
+            let h = 1e-6;
+            let (mut u, mut d) = (p.clone(), p.clone());
+            u[k] += h;
+            d[k] -= h;
+            let fd = (m.nll(&u) - m.nll(&d)) / (2.0 * h);
+            assert!((fd - g[k]).abs() < 2e-5 * (1.0 + fd.abs()), "{name} {}: analytic {} numeric {fd}", m.names[k], g[k]);
+        }
+    }
 }

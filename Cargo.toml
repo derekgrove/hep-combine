@@ -1,6 +1,6 @@
 [package]
 name = "cardfit"
-version = "0.2.2"
+version = "0.3.0"
 description = "Read a CMS Combine datacard and fit it: the same likelihood as Combine (asymmetric log-normals, rateParams, autoMCStats), with every step visible"
 keywords = ["cms", "combine", "datacard", "likelihood", "hep"]
 categories = ["science", "mathematics", "command-line-utilities"]
@@ -16,6 +16,7 @@ exclude = ["python/", "references/", "tests/cascades.rs"]
 [dependencies]
 delaunator = { version = "1.1", optional = true }
 hep-root = "0.1.2"
+rayon = "1"
 nalgebra = { version = "0.35", default-features = false, features = ["std"] }
 resvg = { version = "0.45", default-features = false, features = ["text"], optional = true }
 serde = "1"
