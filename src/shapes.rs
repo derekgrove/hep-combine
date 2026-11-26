@@ -247,6 +247,11 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
     let (mut bins, mut observation, mut channel_of) = (Vec::new(), Vec::new(), Vec::new());
     for (j, ch) in card.bins.iter().enumerate() {
         let data = reader.get("data_obs", ch, None)?;
+        if let Some(d) = &data {
+            if (widths[j] > 1 || card.observation[j] < 0.0) && d.0.len() != widths[j] {
+                return Err(format!("channel {ch}: data_obs has {} bins, its templates {}", d.0.len(), widths[j]));
+            }
+        }
         for k in 0..widths[j] {
             bins.push(if widths[j] == 1 { ch.clone() } else { format!("{ch}__b{}", k + 1) });
             channel_of.push(ch.clone());

@@ -42,3 +42,15 @@ fn auto_mc_stats_by_channel_name() {
     let (p, q) = (named.nominal(1.0), star.nominal(1.0));
     assert_eq!(named.nll_and_grad(&p).0, star.nll_and_grad(&q).0);
 }
+
+/// data_obs with fewer bins than the channel's templates is an error naming both counts, not an index panic.
+/// odd/short has 2 bins; odd/sig has 3.
+#[test]
+fn data_obs_bin_count() {
+    let p = card(
+        "data_bins",
+        "imax 1\njmax 0\nkmax *\nshapes * * hists.root $CHANNEL/$PROCESS\nshapes data_obs * hists.root odd/short\nbin odd\nobservation -1\nbin odd\nprocess sig\nprocess 0\nrate -1\n",
+    );
+    let e = cardfit::load(&p, "120", &cardfit::quiet).unwrap_err();
+    assert!(e.contains("channel odd") && e.contains("2 bins") && e.contains("3"), "{e}");
+}
