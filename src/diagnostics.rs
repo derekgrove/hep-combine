@@ -130,6 +130,11 @@ pub struct Yields {
     pub cells: Vec<Yield>,
     /// Each bin's yields, in the order of `Model::bins`.
     pub bins: Vec<BinYields>,
+    /// The covariance of the bins' totals within each channel (Combine's `total_covar`): for each bin, in the order of
+    /// `Model::bins`, its covariance with every bin of its channel (`Model::channel_of`), in the same order. Its
+    /// diagonal is the square of `BinYields::total`'s error, computed the same way: from the same draws (deviations
+    /// from the central value, averaged over the draws), or by linear propagation.
+    pub total_covariance: Vec<Vec<f64>>,
 }
 
 /// Which of the three per-bin sums a cell enters.
@@ -192,6 +197,12 @@ pub fn yields(
         out
     };
     let shares: Vec<Vec<f64>> = Sum::ALL.iter().map(|&w| share_of(w)).collect();
+    // the bins of each bin's channel, in order
+    let mut of_channel: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    for (k, c) in model.channel_of.iter().enumerate() {
+        of_channel.entry(c.as_str()).or_default().push(k);
+    }
+    let channel_bins: Vec<Vec<usize>> = model.channel_of.iter().map(|c| of_channel[c.as_str()].clone()).collect();
     // the width of each bin's MC-stat parameter
     let s_x: Vec<f64> = (0..nb)
         .map(|b| {
@@ -216,7 +227,7 @@ pub fn yields(
         out
     };
 
-    let (cell_err, bin_err): (Vec<f64>, Vec<Vec<f64>>) = if toys > 0 {
+    let (cell_err, bin_err, total_covariance): (Vec<f64>, Vec<Vec<f64>>, Vec<Vec<f64>>) = if toys > 0 {
         let free: Vec<usize> = (0..cov.nrows()).filter(|&k| cov[(k, k)] > 0.0).collect();
         let sub = DMatrix::from_fn(free.len(), free.len(), |r, c| {
             cov[(free[r], free[c])] + if r == c { 1e-12 } else { 0.0 }
@@ -230,12 +241,16 @@ pub fn yields(
         // on the number of threads nor on how the work happens to be split among them.
         use rayon::prelude::*;
         const RUN: usize = 64;
-        type Squares = (Vec<f64>, Vec<Vec<f64>>);
-        let zero = || -> Squares { (vec![0.0; nu.len()], vec![vec![0.0; nb]; 3]) };
+        // squared deviations per cell and per bin sum, and the products of the totals' deviations within each channel
+        type Squares = (Vec<f64>, Vec<Vec<f64>>, Vec<Vec<f64>>);
+        let zero = || -> Squares { (vec![0.0; nu.len()], vec![vec![0.0; nb]; 3], channel_bins.iter().map(|c| vec![0.0; c.len()]).collect()) };
         let add = |a: &mut Squares, b: &Squares| {
             a.0.iter_mut().zip(&b.0).for_each(|(x, y)| *x += y);
             for s in 0..3 {
                 a.1[s].iter_mut().zip(&b.1[s]).for_each(|(x, y)| *x += y);
+            }
+            for (x, y) in a.2.iter_mut().zip(&b.2) {
+                x.iter_mut().zip(y).for_each(|(x, y)| *x += y);
             }
         };
         // Pre-fit, Combine draws each parameter from its constraint taken as a density of the parameter
@@ -279,11 +294,12 @@ pub fn yields(
                     if t[b] > 0.0 { (t_t[b] * (x_t[b] + z) - t[b] * x[b]) / t[b] } else { 0.0 }
                 })
                 .collect();
-            let (mut one_cell, mut one) = zero();
+            let (mut one_cell, mut one, mut products) = zero();
             for i in 0..nu.len() {
                 let b = model.cell_bin[i];
                 one_cell[i] = (nt[i] - nu[i] + share[i] * t[b] * dx[b]).powi(2);
             }
+            let mut total_dev = vec![0.0; nb];
             for (s, which) in Sum::ALL.iter().enumerate() {
                 let (mut toy_sum, mut central) = (vec![0.0; nb], vec![0.0; nb]);
                 for i in 0..nu.len() {
@@ -294,10 +310,21 @@ pub fn yields(
                 }
                 for b in 0..nb {
                     let extra = shares[s][b] * t[b] * dx[b];
-                    one[s][b] = (toy_sum[b] + extra - central[b]).powi(2);
+                    let dev = toy_sum[b] + extra - central[b];
+                    one[s][b] = dev.powi(2);
+                    if *which == Sum::Total {
+                        total_dev[b] = dev;
+                    }
                 }
             }
-            (one_cell, one)
+            // as Combine's total_covar: products of the deviations from the central values (so the diagonal is the
+            // square summed for the total's error, bit for bit)
+            for b in 0..nb {
+                for (k, &c) in channel_bins[b].iter().enumerate() {
+                    products[b][k] = total_dev[b] * total_dev[c];
+                }
+            }
+            (one_cell, one, products)
         };
         let runs: Vec<Squares> = (0..toys.div_ceil(RUN))
             .into_par_iter()
@@ -311,13 +338,14 @@ pub fn yields(
             .collect();
         let mut sum = zero();
         runs.iter().for_each(|run| add(&mut sum, run));
-        let (dev_cell, dev) = sum;
+        let (dev_cell, dev, products) = sum;
         let n = toys as f64;
         (
             dev_cell.iter().map(|d| (d / n).sqrt()).collect(),
             dev.iter()
                 .map(|d| d.iter().map(|d| (d / n).sqrt()).collect())
                 .collect(),
+            products.iter().map(|row| row.iter().map(|d| d / n).collect()).collect(),
         )
     } else {
         let j = jacobian(model, params);
@@ -328,6 +356,7 @@ pub fn yields(
                 (jc.row(i).dot(&j.row(i)) + (share[i] * t[b] * s_x[b]).powi(2)).sqrt()
             })
             .collect();
+        let mut total_covariance = Vec::new();
         let bin_err = Sum::ALL
             .iter()
             .enumerate()
@@ -341,15 +370,22 @@ pub fn yields(
                     }
                 }
                 let jbc = &jb * cov;
+                // the MC-statistical term, independent between bins
+                let mc = |b: usize| (shares[s][b] * t[b] * s_x[b]).powi(2);
+                if which == Sum::Total {
+                    total_covariance = (0..nb)
+                        .map(|b| channel_bins[b].iter().map(|&c| jbc.row(b).dot(&jb.row(c)) + if c == b { mc(b) } else { 0.0 }).collect())
+                        .collect();
+                }
                 (0..nb)
                     .map(|b| {
-                        let var = jbc.row(b).dot(&jb.row(b)) + (shares[s][b] * t[b] * s_x[b]).powi(2);
+                        let var = jbc.row(b).dot(&jb.row(b)) + mc(b);
                         var.sqrt()
                     })
                     .collect()
             })
             .collect();
-        (cell_err, bin_err)
+        (cell_err, bin_err, total_covariance)
     };
 
     let values: Vec<Vec<f64>> = Sum::ALL
@@ -374,6 +410,7 @@ pub fn yields(
     Ok(Yields {
         cells: nu.iter().zip(&cell_err).map(|(v, e)| [*v, *e]).collect(),
         bins,
+        total_covariance,
     })
 }
 

@@ -55,9 +55,41 @@ ln -s "$(which cardfit)" combine
 ./combine -M GoodnessOfFit --algo saturated card.txt [-t 500 --toysFrequentist]
 ```
 
-The `limit` tree, the fit trees and the `shapes_*` histograms are real ROOT files, written uncompressed without ROOT
-by `hep-root`'s writer, and read by ROOT and uproot. A flag it does not know stops the run. Not yet: `-M HybridNew` and the other toy-based methods,
-KS and AD, `fit_b` / `fit_s` as `RooFitResult`, negative r, physics models (`-P`), RooWorkspace input.
+The files are real ROOT files, written uncompressed without ROOT by `hep-root`'s writer, and read by ROOT and uproot.
+A flag it does not know stops the run. Not yet: `-M HybridNew` and the other toy-based methods, KS and AD, negative r,
+physics models (`-P`), RooWorkspace input.
+
+**What the files hold.** A `higgsCombine*.root` file holds an empty `toys` directory and the `limit` tree, as
+Combine's does when it saves no toys. `fitDiagnostics<name>.root` is laid out as Combine's, in its order:
+
+- with `--saveShapes`, `shapes_prefit`, `shapes_fit_b` and `shapes_fit_s` (a skipped fit has none), one directory
+  per channel, in Combine's order, holding `data` (a `TGraphAsymmErrors`: the observed counts at the bin centres,
+  with ROOT's Poisson errors, titled after the channel's first process as Combine's is), each process (`TH1F`, in
+  the order of Combine's normalisation names), `total`, `total_signal` and `total_background` (each only when the
+  channel has such a process) and `total_covar` (`TH2F`: the covariance of the total's bins). Without
+  `--saveWithUncertainties` the errors and `total_covar` are 0, as Combine's. A channel of histograms has the bins
+  of the widest channel; the extra bins hold 0, or, without autoMCStats, 1e-9 of each process's rate, as
+  Combine's do. A process of rate 0 is not there (text2workspace leaves it out), and neither are the systematics
+  that then act on nothing. A card without a `shapes` line has empty directories, as Combine's has with
+  `--forceRecreateNLL` (without it Combine stops on such a card);
+- `tree_fit_sb`, `tree_fit_b` and `tree_prefit`: the fit's status, r and its errors, `nll_min` (and `nll_nll0`),
+  then every global observable (`<name>_In`, none for `lnU` or `shapeU`), then every nuisance, the card's lines in order and
+  then the autoMCStats parameters. `tree_prefit` holds the starting values (a gmN's N + 1). A skipped fit's tree
+  holds Combine's placeholders: status -1, -999 in every nuisance.
+
+What Combine writes and cardfit does not:
+
+- the RooFit objects: `fit_b` and `fit_s` (`RooFitResult`), `nuisances_prefit`, and with `--saveNormalizations`
+  (accepted, and writes nothing) `norm_prefit`, `norm_fit_b` and `norm_fit_s` (`RooArgSet`), and the
+  `ProcessID0` that comes with them;
+- `shapes_*/overall_total_covar` (`--saveOverallShapes`, refused);
+- the saved toys: Combine's `toys` directory holds `toy_asimov` (with `-t -1 --saveToys`) or `toy_<n>` and
+  `toy_<n>_snapshot` (with `-t N --saveToys`), a `RooDataSet` and a `RooArgSet`; `--saveToys` is refused, so
+  cardfit's `toys` directory is always the empty one Combine writes without it;
+- in the extra bins of a channel without autoMCStats, Combine's errors (about 1e-9 of the rate's error, 7e-11 to
+  3e-9 on the test cards) and their covariances (about 1e-17): cardfit writes 0 there. Inside a channel, a bin
+  where a process's template is empty is raised by Combine to 1e-9 of its rate too (`CropUnderflows`), and is 0 in
+  cardfit; no card checked has one.
 
 With autoMCStats a process's MC error grows with its rate, so inflating a process can let the MC-stat parameters absorb
 the data: a second minimum far from the first. `-M FitDiagnostics` looks for one and warns; `--deepest` fits from it.

@@ -288,7 +288,9 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
             return Err(format!("{p} in {ch}: rate {rate} but the histogram's integral is {integral}"));
         }
         let auto = auto_on(ch);
-        let c0 = if auto { integral } else { rate };
+        // with autoMCStats the template carries the rate, but a rate of 0 leaves the process out (ShapeTools.py), whatever
+        // its histogram holds
+        let c0 = if auto && card.rates[i] != 0.0 { integral } else { rate };
         coefficient.push(c0);
         let scale_shape = if integral > 0.0 { 1.0 / integral } else { 0.0 };
         for k in 0..width {

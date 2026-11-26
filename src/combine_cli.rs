@@ -5,10 +5,11 @@
 
 use std::path::{Path, PathBuf};
 
-use hep_root::write::{Axis, Column, Directory, Histogram, HistogramClass, Tree, WriteError};
+use hep_root::write::{Axis, Column, Directory, Graph, Histogram, HistogramClass, Tree, WriteError};
 use rayon::prelude::*;
 
 use crate::fit::{fit, FitResult, Rng};
+use crate::datacard::Datacard;
 use crate::model::Model;
 use crate::pyfmt::g;
 use crate::roots::brentq;
@@ -190,13 +191,16 @@ fn limit_tree(rows: &[(f64, f64, i32, f32)], mh: f64, seed: i32) -> Tree {
 }
 
 /// A TH1F with the bins `values` and errors `errors` on [0, n] (`CMS_th1x`, as Combine's shapes directories), its
-/// entries the number of bins and its statistics summed from the values as given.
-fn th1f(name: &str, values: &[f64], errors: &[f64]) -> Histogram {
+/// entries the number of bins and its statistics summed from the values as given; titled as Combine titles it, with
+/// its x axis named after the observable.
+fn th1f(name: &str, title: &str, x_title: &str, values: &[f64], errors: &[f64]) -> Histogram {
     let n = values.len();
     let err2: Vec<f64> = errors.iter().map(|e| e * e).collect();
-    let mut h = Histogram::new(HistogramClass::TH1F, name, name, Axis::Fixed { bins: n, min: 0.0, max: n as f64 })
+    let mut h = Histogram::new(HistogramClass::TH1F, name, title, Axis::Fixed { bins: n, min: 0.0, max: n as f64 })
         .with_values(values)
         .with_variances(&err2);
+    h.x_title = x_title.into();
+    h.y_title = "Events / ( 1 )".into();
     let (mut sx, mut sx2) = (0.0, 0.0);
     for (k, v) in values.iter().enumerate() {
         let c = k as f64 + 0.5;
@@ -208,20 +212,29 @@ fn th1f(name: &str, values: &[f64], errors: &[f64]) -> Histogram {
     h
 }
 
-/// Write a file of `trees` and then the directories `dirs`, uncompressed, with hep-root's writer.
-fn write(path: &Path, trees: Vec<Tree>, dirs: Vec<(&str, Result<Directory, WriteError>)>) -> Result<(), String> {
+/// Named directories to write.
+type Dirs<'a> = Vec<(&'a str, Result<Directory, WriteError>)>;
+
+/// Write a file of the directories `dirs` and then the `trees`, in that order, uncompressed, with hep-root's writer.
+fn write(path: &Path, dirs: Dirs, trees: Vec<Tree>) -> Result<(), String> {
     let fail = |e: WriteError| match e {
         WriteError::Io(e) => e.to_string(), // already names the file
         e => format!("{}: {e}", path.display()),
     };
     let mut top = Directory::new();
-    for t in trees {
-        top.add_tree(t).map_err(fail)?;
-    }
     for (name, d) in dirs {
         top.add_directory(name, d.map_err(fail)?).map_err(fail)?;
     }
+    for t in trees {
+        top.add_tree(t).map_err(fail)?;
+    }
     top.write_file(path, &hep_root::write::Options::default()).map_err(fail)
+}
+
+/// A result file, laid out as Combine's: the `toys` directory (empty: cardfit saves no toys, and stops on
+/// `--saveToys`), then the `limit` tree.
+fn write_result(path: &Path, limit: Tree) -> Result<(), String> {
+    write(path, vec![("toys", Ok(Directory::new()))], vec![limit])
 }
 
 fn asymptotic(model: &Model, o: &Options) -> Result<(), String> {
@@ -246,7 +259,7 @@ fn asymptotic(model: &Model, o: &Options) -> Result<(), String> {
     if let Some(v) = l.observed {
         rows.push((v, 0.0, 0, -1.0));
     }
-    write(&file_name(o, "AsymptoticLimits"), vec![limit_tree(&rows, mh(o), o.seed)], vec![])
+    write_result(&file_name(o, "AsymptoticLimits"), limit_tree(&rows, mh(o), o.seed))
 }
 
 fn significance(model: &Model, o: &Options) -> Result<(), String> {
@@ -258,7 +271,7 @@ fn significance(model: &Model, o: &Options) -> Result<(), String> {
     println!("\n -- Significance -- ");
     println!("Significance: {}", g(s.significance, 6));
     let row = (s.significance, 0.0, if asimov { -1 } else { 0 }, -1.0);
-    write(&file_name(o, "Significance"), vec![limit_tree(&[row], mh(o), o.seed)], vec![])
+    write_result(&file_name(o, "Significance"), limit_tree(&[row], mh(o), o.seed))
 }
 
 /// The data this run fits: the observed counts, or an Asimov dataset with `-t -1`.
@@ -294,72 +307,256 @@ fn r_interval(model: &Model) -> Result<(f64, f64), String> {
     Ok((best - lo, up - best))
 }
 
-/// One fit tree: the fit's status and every parameter with its global observable.
-fn fit_tree(name: &str, model: &Model, r: &FitResult, nll0: f64, poi: (f64, f64, f64, f64), nll_ratio: Option<f64>) -> Tree {
+/// A nuisance parameter of Combine's trees: the model's parameter, or the Barlow-Beeston-lite parameter of a bin.
+#[derive(Debug, Clone, Copy)]
+enum Param {
+    Model(usize),
+    Bin(usize),
+}
+
+/// One nuisance of Combine's trees: its name, where its value is, and whether it has a global observable.
+struct Nuisance {
+    name: String,
+    param: Param,
+    constrained: bool,
+}
+
+/// Whether Combine keeps the card's cell `c`: its rate is not 0 (a gmN factor on it makes it 1e-6, so it stays).
+fn live(card: &Datacard, c: usize) -> bool {
+    card.rates[c] != 0.0 || card.gammas.iter().any(|g| g.alphas.iter().any(|&(k, a)| k == c && a != 0.0))
+}
+
+/// The nuisance parameters of Combine's trees, in its order: the card's systematic lines in the card's order, without
+/// those that act on no process of non-zero rate (`DatacardParser.py` drops them), rateParams not among them; then
+/// the autoMCStats parameters bin by bin, the per-process ones of a bin in the order of its processes. `card` is the
+/// card as written, `m` the model of the run.
+fn tree_nuisances(card: &Datacard, m: &Model) -> Vec<Nuisance> {
+    let mut out = Vec::new();
+    for name in &card.systematics {
+        let param_line = card.params.iter().any(|p| p.name == *name);
+        let ln = card.lognormals.iter().find(|l| l.name == *name);
+        let shape = card.shape_systs.iter().find(|s| s.name == *name);
+        let effect = param_line
+            || ln.is_some_and(|l| l.effects.iter().any(|e| live(card, e.cell)))
+            || shape.is_some_and(|s| s.scales.iter().any(|&(c, _)| live(card, c)))
+            || card.gammas.iter().any(|g| g.name == *name && !g.alphas.is_empty());
+        let Some(k) = m.names.iter().position(|n| n == name) else { continue };
+        if !effect {
+            continue;
+        }
+        let flat = ln.is_some_and(|l| l.flat) || shape.is_some_and(|s| s.kind == "shapeU");
+        out.push(Nuisance { name: name.clone(), param: Param::Model(k), constrained: param_line || !flat });
+    }
+    for j in 0..m.bins.len() {
+        if m.bb[j] {
+            let (bin, ch) = (&m.bins[j], &m.channel_of[j]);
+            let i = if bin == ch { 0 } else { bin.rsplit("__b").next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(1) - 1 };
+            out.push(Nuisance { name: format!("prop_bin{ch}_bin{i}"), param: Param::Bin(j), constrained: true });
+        }
+        for st in m.cell_stats.iter().filter(|st| m.cell_bin[st.cell] == j) {
+            out.push(Nuisance { name: m.names[st.param].clone(), param: Param::Model(st.param), constrained: true });
+        }
+    }
+    out
+}
+
+/// The nuisance branches of a tree, as Combine lays them out: every global observable (`<name>_In`), then every
+/// nuisance, from the parameter values `point` and the Barlow-Beeston-lite values `x`; `None`: a fit that did not run,
+/// whose branches Combine leaves at -999.
+fn nuisance_columns(nuisances: &[Nuisance], m: &Model, values: Option<(&[f64], &[f64])>) -> Vec<(String, Column)> {
+    let mut b: Vec<(String, Column)> = Vec::new();
+    for n in nuisances.iter().filter(|n| n.constrained) {
+        let g = match (values, n.param) {
+            (None, _) => -999.0,
+            (_, Param::Model(k)) => m.gobs[k],
+            (_, Param::Bin(j)) => m.bb_gobs[j],
+        };
+        b.push((format!("{}_In", n.name), Column::F64(vec![g])));
+    }
+    for n in nuisances {
+        let v = match (values, n.param) {
+            (None, _) => -999.0,
+            (Some((point, _)), Param::Model(k)) => point[k],
+            (Some((_, x)), Param::Bin(j)) => x[j],
+        };
+        b.push((n.name.clone(), Column::F64(vec![v])));
+    }
+    b
+}
+
+/// The header of a fit tree: fit_status, r, rErr, rLoErr, rHiErr, numbadnll, nll_min and (s+b) nll_nll0.
+fn fit_header(status: i32, poi: (f64, f64, f64, f64), numbadnll: i32, nll_min: f64, nll_ratio: Option<f64>) -> Vec<(String, Column)> {
     let mut b: Vec<(String, Column)> = vec![
-        ("fit_status".into(), Column::I32(vec![if r.converged { 0 } else { -1 }])),
+        ("fit_status".into(), Column::I32(vec![status])),
         ("r".into(), Column::F64(vec![poi.0])),
         ("rErr".into(), Column::F64(vec![poi.1])),
         ("rLoErr".into(), Column::F64(vec![poi.2])),
         ("rHiErr".into(), Column::F64(vec![poi.3])),
-        ("numbadnll".into(), Column::I32(vec![0])),
-        ("nll_min".into(), Column::F64(vec![r.nll - nll0])),
+        ("numbadnll".into(), Column::I32(vec![numbadnll])),
+        ("nll_min".into(), Column::F64(vec![nll_min])),
     ];
     if let Some(v) = nll_ratio {
         b.push(("nll_nll0".into(), Column::F64(vec![v])));
     }
-    let last = model.names.len() - 1;
-    for (k, n) in model.names.iter().enumerate().take(last) {
-        b.push((format!("{n}_In"), Column::F64(vec![model.gobs[k]])));
-        b.push((n.clone(), Column::F64(vec![r.point[k]])));
-    }
+    b
+}
+
+/// One fit tree: the fit's status and every nuisance with its global observable.
+fn fit_tree(name: &str, model: &Model, nuisances: &[Nuisance], r: &FitResult, nll0: f64, poi: (f64, f64, f64, f64), nll_ratio: Option<f64>) -> Tree {
+    let mut b = fit_header(if r.converged { 0 } else { -1 }, poi, 0, r.nll - nll0, nll_ratio);
     // the Barlow-Beeston parameters, at their best values for this fit
     let (_, x) = model.expected(&r.point);
-    for j in 0..model.bins.len() {
-        if model.bb[j] {
-            let (bin, ch) = (&model.bins[j], &model.channel_of[j]);
-            let i = if bin == ch { 0 } else { bin.rsplit("__b").next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(1) - 1 };
-            let n = format!("prop_bin{ch}_bin{i}");
-            b.push((format!("{n}_In"), Column::F64(vec![model.bb_gobs[j]])));
-            b.push((n, Column::F64(vec![x[j]])));
-        }
-    }
+    b.extend(nuisance_columns(nuisances, model, Some((&r.point, &x))));
     Tree::new(name, b)
 }
 
-/// `shapes_*`: one directory per channel, each with its processes and totals as histograms.
-fn shapes_dir(model: &Model, y: &crate::diagnostics::Yields, errors: bool) -> Result<Directory, WriteError> {
-    let mut channels: Vec<String> = Vec::new();
-    for c in &model.channel_of {
-        if !channels.contains(c) {
-            channels.push(c.clone());
+/// The tree of a fit skipped (`--skipBOnlyFit`, `--skipSBFit`), filled as Combine fills it: status, numbadnll and
+/// nll_min -1, r at its value for that fit, its errors 0, every nuisance and global observable -999.
+fn skipped_tree(name: &str, model: &Model, nuisances: &[Nuisance], r: f64, nll_ratio: Option<f64>) -> Tree {
+    let mut b = fit_header(-1, (r, 0.0, 0.0, 0.0), -1, -1.0, nll_ratio);
+    b.extend(nuisance_columns(nuisances, model, None));
+    Tree::new(name, b)
+}
+
+/// A channel of the shapes directories, as Combine lays it out.
+struct ShapeChannel {
+    name: String,
+    /// The model's bins of this channel, in order.
+    bins: Vec<usize>,
+    /// Its processes of non-zero rate, in the order of their normalisations' names (`n_exp_bin<ch>_proc_<p>`, or
+    /// `n_exp_final_bin<ch>_proc_<p>` when a shape systematic changes the process's normalisation), each with whether
+    /// it is a signal.
+    processes: Vec<(String, bool)>,
+    /// Bins written: a channel of histograms has as many as the widest (Combine pads the others with empty bins), a
+    /// counting channel one.
+    width: usize,
+    /// The observable: `CMS_th1x`, or `CMS_fakeObs` for a counting channel.
+    observable: &'static str,
+    /// Whether the bins it is padded with hold 1e-9 of each process's rate: a channel of histograms without
+    /// autoMCStats, whose processes are `FastVerticalInterpHistPdf2`s; their `setActiveBins` raises the bins beyond the
+    /// channel's own to 1e-9 of the normalised template (`CropUnderflows(1e-9, false)`). With autoMCStats
+    /// (`CMSHistFunc`) they are 0.
+    floor: bool,
+    /// The smallest name of its processes' normalisations: Combine makes the directories in that order.
+    first: String,
+}
+
+/// The channels of the shapes directories: what Combine's `getShapesAndNorms` finds in the workspace text2workspace
+/// makes of the card as written (`card`), on the model `m`. A process whose rate is 0 is not in it (`ShapeTools.py`
+/// leaves it out of the channel's pdf), nor a channel's `total_signal` when no signal is left.
+fn shape_channels(card: &Datacard, m: &Model) -> Vec<ShapeChannel> {
+    let mut channels = Vec::new();
+    // A card without a shapes line is a counting experiment, whose channel pdfs depend on no observable: Combine
+    // leaves the directories empty (a card with `shapes * * FAKE` has one-bin channels, written below).
+    if card.shapes.is_empty() {
+        return channels;
+    }
+    for ch in &card.bins {
+        let bins: Vec<usize> = (0..m.bins.len()).filter(|&j| m.channel_of[j] == *ch).collect();
+        let mut named: Vec<(String, String, bool)> = Vec::new();
+        let mut histograms = false;
+        for (c, (b, p)) in card.cells.iter().enumerate() {
+            if b != ch || !live(card, c) {
+                continue;
+            }
+            histograms |= crate::shapes::rule(card, p, ch).is_some_and(|l| l.file != "FAKE");
+            // the model's cells of this process in this channel
+            let cells: Vec<usize> = (0..m.cells.len()).filter(|&i| m.cells[i].1 == *p && m.channel_of[m.cell_bin[i]] == *ch).collect();
+            // a shape systematic that changes the normalisation adds a factor, and the coefficient becomes n_exp_final_
+            let extra_norm = m.templates.iter().any(|t| {
+                t.cells.iter().any(|c| cells.contains(c))
+                    && t.morphs.iter().any(|mo| {
+                        m.lnn_names.iter().position(|n| *n == mo.name).is_some_and(|k| m.lnn[k].cells.iter().any(|&c| cells.contains(&(c as usize))))
+                    })
+            });
+            let coefficient = format!("n_exp_{}bin{ch}_proc_{p}", if extra_norm { "final_" } else { "" });
+            named.push((coefficient, p.clone(), card.signals.contains(p)));
+        }
+        if named.is_empty() {
+            continue;
+        }
+        named.sort();
+        channels.push(ShapeChannel {
+            name: ch.clone(),
+            first: named[0].0.clone(),
+            processes: named.into_iter().map(|(_, p, s)| (p, s)).collect(),
+            width: bins.len(),
+            bins,
+            observable: if histograms { "CMS_th1x" } else { "CMS_fakeObs" },
+            floor: histograms && !card.auto_mc_stats.iter().any(|a| crate::datacard::matches(&a.channel, ch)),
+        });
+    }
+    let widest = channels.iter().filter(|c| c.observable == "CMS_th1x").map(|c| c.width).max().unwrap_or(1);
+    for c in &mut channels {
+        if c.observable == "CMS_th1x" {
+            c.width = widest;
         }
     }
+    channels.sort_by(|a, b| a.first.cmp(&b.first));
+    channels
+}
+
+/// Combine's data graph of a channel (`utils::makeDataGraph`): the observed counts (held in a TH1F, so rounded to
+/// float) at the bin centres, x errors of half a bin, and ROOT's Poisson errors of the rounded counts.
+fn data_graph(title: &str, counts: &[f64]) -> Graph {
+    let y: Vec<f64> = counts.iter().map(|&v| v as f32 as f64).collect();
+    let (lo, hi): (Vec<f64>, Vec<f64>) = crate::root_math::poisson_errors(&y).into_iter().unzip();
+    let x: Vec<f64> = (0..y.len()).map(|k| k as f64 + 0.5).collect();
+    let half = vec![0.5; y.len()];
+    Graph::with_asymmetric_errors("data", title, x, y, half.clone(), half, lo, hi)
+}
+
+/// `shapes_*`: one directory per channel, each with the data graph, its processes and totals as histograms, and the
+/// covariance of the total's bins, as Combine writes them (the errors and the covariance 0 without uncertainties, as
+/// Combine's).
+fn shapes_dir(model: &Model, channels: &[ShapeChannel], y: &crate::diagnostics::Yields, errors: bool) -> Result<Directory, WriteError> {
     let mut top = Directory::new();
-    for ch in &channels {
-        let bins: Vec<usize> = (0..model.bins.len()).filter(|&j| model.channel_of[j] == *ch).collect();
-        let hist = |h: &str, pick: &dyn Fn(usize) -> Option<[f64; 2]>| {
-            let v: Vec<[f64; 2]> = bins.iter().map(|&j| pick(j).unwrap_or([0.0, 0.0])).collect();
-            let values: Vec<f64> = v.iter().map(|a| a[0]).collect();
-            let errs: Vec<f64> = v.iter().map(|a| if errors { a[1] } else { 0.0 }).collect();
-            th1f(h, &values, &errs)
-        };
+    for ch in channels {
+        let (name, w) = (&ch.name, ch.width);
+        let padded = |v: Vec<f64>, fill: f64| -> Vec<f64> { (0..w).map(|k| v.get(k).copied().unwrap_or(fill)).collect() };
         let per = &y.bins;
-        let mut procs: Vec<String> = Vec::new();
-        for &j in &bins {
-            for (p, _) in &per[j].processes {
-                if !procs.contains(p) {
-                    procs.push(p.clone());
+        let value = |p: &str, j: usize| per[j].processes.iter().find(|x| x.0 == p).map(|x| x.1);
+        // what a padded bin holds: 1e-9 of the process's rate in the channel (the errors there, about 1e-9 of the
+        // rate's, are not written), and the sums of those in the totals'
+        let fill = |p: &str| if ch.floor { 1e-9 * ch.bins.iter().map(|&j| value(p, j).map_or(0.0, |v| v[0])).sum::<f64>() } else { 0.0 };
+        let fills = |signal: Option<bool>| ch.processes.iter().filter(|q| signal.is_none_or(|s| q.1 == s)).map(|q| fill(&q.0)).sum::<f64>();
+        let hist = |h: &str, title: String, fill: f64, pick: &dyn Fn(usize) -> Option<[f64; 2]>| {
+            let v: Vec<[f64; 2]> = ch.bins.iter().map(|&j| pick(j).unwrap_or([0.0, 0.0])).collect();
+            let values = padded(v.iter().map(|a| a[0]).collect(), fill);
+            let errs = padded(v.iter().map(|a| if errors { a[1] } else { 0.0 }).collect(), 0.0);
+            th1f(h, &title, ch.observable, &values, &errs)
+        };
+        let dir = top.add_directory(name, Directory::new())?;
+        let counts = padded(ch.bins.iter().map(|&j| model.n_obs[j]).collect(), 0.0);
+        // titled after the channel's first process, as Combine's is
+        dir.add_graph(data_graph(&format!("{} in {name}", ch.processes[0].0), &counts))?;
+        for (p, _) in &ch.processes {
+            dir.add_histogram(hist(p, format!("{p} in {name}"), fill(p), &|j| value(p, j)))?;
+        }
+        dir.add_histogram(hist("total", format!("Total signal+background in {name}"), fills(None), &|j| Some(per[j].total)))?;
+        if ch.processes.iter().any(|p| p.1) {
+            dir.add_histogram(hist("total_signal", format!("Total signal in {name}"), fills(Some(true)), &|j| Some(per[j].total_signal)))?;
+        }
+        if ch.processes.iter().any(|p| !p.1) {
+            dir.add_histogram(hist("total_background", format!("Total background in {name}"), fills(Some(false)), &|j| Some(per[j].total_background)))?;
+        }
+        // cell (a, b): the covariance of bins a and b, x fastest as the writer takes the cells (the matrix is symmetric)
+        let mut cov = vec![0.0; w * w];
+        if errors {
+            for (a, &j) in ch.bins.iter().enumerate() {
+                for (b, v) in y.total_covariance[j].iter().enumerate() {
+                    cov[b * w + a] = *v;
                 }
             }
         }
-        let dir = top.add_directory(ch, Directory::new())?;
-        for p in &procs {
-            dir.add_histogram(hist(p, &|j| per[j].processes.iter().find(|x| x.0 == *p).map(|x| x.1)))?;
-        }
-        dir.add_histogram(hist("total", &|j| Some(per[j].total)))?;
-        dir.add_histogram(hist("total_background", &|j| Some(per[j].total_background)))?;
-        dir.add_histogram(hist("total_signal", &|j| Some(per[j].total_signal)))?;
+        let axis = Axis::Fixed { bins: w, min: 0.0, max: w as f64 };
+        let mut h = Histogram::new_2d(HistogramClass::TH2F, "total_covar", "Covariance signal+background", axis.clone(), axis).with_values(&cov);
+        h.x_title = "Bin number".into();
+        h.y_title = "Bin number".into();
+        h.z_title = "covar (Events / ( 1 ))".into();
+        h.entries = Some(if errors { (w * w) as f64 } else { 0.0 });
+        h.stats = Some(vec![0.0; 7]);
+        dir.add_histogram(h)?;
     }
     Ok(top)
 }
@@ -421,9 +618,15 @@ fn fit_diagnostics(model: &Model, o: &Options) -> Result<(), String> {
         diag.prefit = crate::diagnostics::fit_diagnostics_with(&nominal_model, toys, o.seed as u64, true, false, &crate::quiet)?.prefit;
     }
     let m = nominal_model;
+    let card = crate::read(&o.card).map_err(|e| e.to_string())?;
+    let nuisances = tree_nuisances(&card, &m);
     let nll0 = m.nll_prefit(&m.nominal(0.0));
     let fb = &diag.fit_b.result;
-    let mut trees = vec![fit_tree("tree_fit_b", &m, fb, nll0, (0.0, 0.0, 0.0, 0.0), None)];
+    let mut trees = vec![if o.skip_b {
+        skipped_tree("tree_fit_b", &m, &nuisances, 0.0, None)
+    } else {
+        fit_tree("tree_fit_b", &m, &nuisances, fb, nll0, (0.0, 0.0, 0.0, 0.0), None)
+    }];
     println!("\n --- FitDiagnostics ---");
     let toy = if o.toys == -1 { -1 } else { 0 };
     let mut rows = Vec::new();
@@ -433,24 +636,35 @@ fn fit_diagnostics(model: &Model, o: &Options) -> Result<(), String> {
         let r_err = fs.result.names.iter().position(|n| *n == m.poi).map_or(0.0, |i| fs.result.errors[i]);
         let (lo, hi) = r_interval(&m)?;
         println!("Best fit r: {}  {}/+{}  (68% CL)", g(r_hat, 6), g(-lo, 6), g(hi, 6));
-        trees.push(fit_tree("tree_fit_sb", &m, &fs.result, nll0, (r_hat, r_err, lo, hi), Some(fs.result.nll - fb.nll)));
+        // with the background-only fit skipped, Combine subtracts its unset NLL, -1
+        let ratio = if o.skip_b { fs.result.nll - nll0 + 1.0 } else { fs.result.nll - fb.nll };
+        trees.push(fit_tree("tree_fit_sb", &m, &nuisances, &fs.result, nll0, (r_hat, r_err, lo, hi), Some(ratio)));
         rows.push((r_hat, 0.0, toy, 0.5f32));
         rows.push((r_hat - lo, 0.0, toy, 0.16));
         rows.push((r_hat + hi, 0.0, toy, 0.84));
         rows.push((r_hat, hi.max(lo).max(r_err), toy, -1.0));
     } else {
         println!("Done with the background-only fit (r = 0)");
+        trees.push(skipped_tree("tree_fit_sb", &m, &nuisances, 1.0, Some(-1.0)));
     }
+    // the pre-fit tree: every nuisance at its starting value
+    let zeros = vec![0.0; m.bins.len()];
+    trees.push(Tree::new("tree_prefit", nuisance_columns(&nuisances, &m, Some((&m.initial, &zeros)))));
     let mut dirs = Vec::new();
     if o.save_shapes {
-        dirs.push(("shapes_prefit", shapes_dir(&m, &diag.prefit, o.with_uncertainties)));
-        dirs.push(("shapes_fit_b", shapes_dir(&m, &diag.fit_b.yields, o.with_uncertainties)));
+        let channels = shape_channels(&card, &m);
+        dirs.push(("shapes_prefit", shapes_dir(&m, &channels, &diag.prefit, o.with_uncertainties)));
+        if !o.skip_b {
+            dirs.push(("shapes_fit_b", shapes_dir(&m, &channels, &diag.fit_b.yields, o.with_uncertainties)));
+        }
         if let Some(fs) = &diag.fit_s {
-            dirs.push(("shapes_fit_s", shapes_dir(&m, &fs.yields, o.with_uncertainties)));
+            dirs.push(("shapes_fit_s", shapes_dir(&m, &channels, &fs.yields, o.with_uncertainties)));
         }
     }
-    write(&PathBuf::from(format!("fitDiagnostics{}.root", o.name)), trees, dirs)?;
-    write(&file_name(o, "FitDiagnostics"), vec![limit_tree(&rows, mh(o), o.seed)], vec![])
+    // Combine's order: the directories, then the trees, the s+b fit's first
+    trees.swap(0, 1);
+    write(&PathBuf::from(format!("fitDiagnostics{}.root", o.name)), dirs, trees)?;
+    write_result(&file_name(o, "FitDiagnostics"), limit_tree(&rows, mh(o), o.seed))
 }
 
 fn mdf_tree(rows: &[(f32, f32, f32)], o: &Options, toy: i32) -> Tree {
@@ -486,7 +700,7 @@ fn multidimfit(model: &Model, o: &Options) -> Result<(), String> {
         }
         other => return Err(format!("MultiDimFit --algo {other}: not supported yet (none, singles, grid)")),
     }
-    write(&file_name(o, "MultiDimFit"), vec![mdf_tree(&rows, o, toy)], vec![])
+    write_result(&file_name(o, "MultiDimFit"), mdf_tree(&rows, o, toy))
 }
 
 /// The saturated test statistic of a dataset.
@@ -546,7 +760,7 @@ fn goodness_of_fit(model: &Model, o: &Options) -> Result<(), String> {
         let t = saturated(model, &fixed)?;
         println!("\n --- GoodnessOfFit --- ");
         println!("Best fit test statistic: {}", g(t, 6));
-        return write(&file_name(o, "GoodnessOfFit"), vec![limit_tree(&[(t, 0.0, 0, -1.0)], mh(o), o.seed)], vec![]);
+        return write_result(&file_name(o, "GoodnessOfFit"), limit_tree(&[(t, 0.0, 0, -1.0)], mh(o), o.seed));
     }
     if o.toys < 0 {
         return Err("GoodnessOfFit -t -1 is not meaningful".into());
@@ -578,7 +792,7 @@ fn goodness_of_fit(model: &Model, o: &Options) -> Result<(), String> {
     let values: Vec<f64> = rows.iter().map(|r| r.0).collect();
     println!("\n --- GoodnessOfFit --- ");
     println!("{} toys; mean test statistic {}", values.len(), g(values.iter().sum::<f64>() / values.len().max(1) as f64, 6));
-    write(&file_name(o, "GoodnessOfFit"), vec![limit_tree(&rows, mh(o), o.seed)], vec![])
+    write_result(&file_name(o, "GoodnessOfFit"), limit_tree(&rows, mh(o), o.seed))
 }
 
 /// Run a `combine` command line; returns the exit code.

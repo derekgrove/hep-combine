@@ -177,6 +177,9 @@ pub struct Datacard {
     pub ext_args: Vec<(String, f64, Option<(f64, f64)>)>,
     /// Group name and its members, in the order first defined.
     pub groups: Vec<(String, Vec<String>)>,
+    /// The names of the systematic lines (`lnN`, `lnU`, `shape*`, `gmN`, `param`), each once, in the order of the card:
+    /// the order of Combine's nuisance parameters.
+    pub systematics: Vec<String>,
 }
 
 impl Datacard {
@@ -323,6 +326,7 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
     let mut shape_systs: Vec<ShapeSyst> = Vec::new();
     let mut formulas: Vec<RateFormula> = Vec::new();
     let mut ext_args: Vec<(String, f64, Option<(f64, f64)>)> = Vec::new();
+    let mut systematics: Vec<String> = Vec::new();
 
     for (index, raw) in text.lines().enumerate() {
         let line = raw.split('#').next().unwrap_or("").trim();
@@ -337,7 +341,8 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
             continue;
         }
         if key == "shapes" {
-            if words.len() < 5 {
+            // a FAKE line (a counting channel in a card of shapes) names no histogram
+            if words.len() < 5 && !(words.len() == 4 && words[3] == "FAKE") {
                 return Err(DatacardError(format!(
                     "{place}: shapes line needs process, channel, file, histogram"
                 )));
@@ -346,7 +351,7 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                 process: words[1].into(),
                 channel: words[2].into(),
                 file: words[3].into(),
-                histogram: words[4].into(),
+                histogram: words.get(4).map_or(String::new(), |s| s.to_string()),
                 systematic: words.get(5).map(|s| s.to_string()),
             });
             continue;
@@ -408,6 +413,11 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
             return Err(DatacardError(format!("{place}: cannot read '{line}'")));
         }
         let (name, kind) = (words[0], words[1]);
+        if matches!(kind, "lnN" | "lnU" | "param" | "gmN") || kind.starts_with("shape") {
+            if !systematics.iter().any(|s| s == name) {
+                systematics.push(name.into());
+            }
+        }
         match kind {
             "lnN" | "lnU" => {
                 let (Some(rates), Some(cbins), Some(cprocs)) =
@@ -720,6 +730,7 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
         formulas,
         ext_args,
         groups,
+        systematics,
     })
 }
 

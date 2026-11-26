@@ -97,6 +97,10 @@ const LIMIT_BRANCHES: [(&str, &str); 10] = [
 /// row holds the same in (`mh`, `syst`, `iSeed`, `iChannel`, the times), and returns (limit, iToy, quantileExpected).
 fn limit_tree(dir: &Scratch, name: &str, extra: &[(&str, &str)], mh: f64, seed: f64) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let f = dir.open(name);
+    // Combine's two keys: an empty `toys` directory (cardfit saves no toys), then the tree
+    let top: Vec<(&str, &str)> = f.keys().iter().map(|k| (k.name.as_str(), k.class_name.as_str())).collect();
+    assert_eq!(top, [("toys", "TDirectory"), ("limit", "TTree")], "{name}");
+    assert!(f.directory_keys_at("toys").unwrap().is_empty(), "{name}");
     let t = f.tree("limit").unwrap();
     assert_eq!(t.title, "limit");
     let want: Vec<(String, String)> = LIMIT_BRANCHES.iter().chain(extra).map(|(a, b)| (a.to_string(), b.to_string())).collect();
@@ -177,9 +181,9 @@ const FIT_FIXED: [(&str, &str); 7] = [
     ("nll_min", "TLeafD"),
 ];
 
-/// A fit tree: one entry, the fixed columns (`nll_nll0` in the s+b fit only), then a double for each parameter's
-/// global observable and value; returns the parameter names.
-fn fit_tree(f: &RootFile<LocalFile>, name: &str, sb: bool) -> Vec<String> {
+/// A fit tree as Combine lays it out: one entry, the fixed columns (`nll_nll0` in the s+b fit only), then every global
+/// observable (`<name>_In`), then every nuisance, all doubles; returns (nuisances, those with a global observable).
+fn fit_tree(f: &RootFile<LocalFile>, name: &str, sb: bool) -> (Vec<String>, Vec<String>) {
     let t = f.tree(name).unwrap();
     assert_eq!((t.title.as_str(), t.entries), (name, 1));
     let b = branches(f, name);
@@ -189,29 +193,44 @@ fn fit_tree(f: &RootFile<LocalFile>, name: &str, sb: bool) -> Vec<String> {
         want.push(("nll_nll0".into(), "TLeafD".into()));
     }
     assert_eq!(b[..fixed], want[..], "{name}");
-    assert_eq!((b.len() - fixed) % 2, 0);
-    let mut params = Vec::new();
-    for pair in b[fixed..].chunks(2) {
-        assert_eq!(pair[0].0, format!("{}_In", pair[1].0));
-        assert_eq!((pair[0].1.as_str(), pair[1].1.as_str()), ("TLeafD", "TLeafD"));
-        params.push(pair[1].0.clone());
-    }
-    assert_eq!(column(f, name, "fit_status"), [0.0], "{name} converged");
-    assert_eq!(column(f, name, "numbadnll"), [0.0]);
-    params
+    nuisance_branches(&b[fixed..], name)
 }
+
+/// The nuisance branches of a tree: all the `_In` first, each of a nuisance that follows, in the nuisances' order.
+fn nuisance_branches(b: &[(String, String)], name: &str) -> (Vec<String>, Vec<String>) {
+    assert!(b.iter().all(|x| x.1 == "TLeafD"), "{name}: {b:?}");
+    let k = b.iter().take_while(|x| x.0.ends_with("_In")).count();
+    let constrained: Vec<String> = b[..k].iter().map(|x| x.0.strip_suffix("_In").unwrap().to_string()).collect();
+    let params: Vec<String> = b[k..].iter().map(|x| x.0.clone()).collect();
+    assert!(params.iter().all(|p| !p.ends_with("_In")), "{name}: the _In come first: {params:?}");
+    assert_eq!(params.iter().filter(|p| constrained.contains(p)).cloned().collect::<Vec<_>>(), constrained, "{name}");
+    (params, constrained)
+}
+
+/// The names of a directory's keys, in order.
+fn key_names(f: &RootFile<LocalFile>, dir: &str) -> Vec<String> {
+    let keys = if dir.is_empty() { f.keys().to_vec() } else { f.directory_keys_at(dir).unwrap() };
+    keys.iter().map(|k| k.name.clone()).collect()
+}
+
+/// Combine 10.3.1's nuisances on shape_auto.txt, in its trees' order: the card's lines, then autoMCStats bin by bin.
+const SHAPE_AUTO_NUISANCES: [&str; 12] =
+    ["lumi", "bnorm", "jes", "res", "prop_binA_bin0", "prop_binA_bin1", "prop_binA_bin2", "prop_binA_bin3", "prop_binA_bin4", "prop_binB_bin0", "prop_binB_bin1", "prop_binB_bin2"];
 
 #[test]
 fn fit_diagnostics_fit_trees_and_limit_rows() {
     let (dir, stdout) = run("fitdiagnostics", &["-M", "FitDiagnostics"], "shape_auto.txt");
     assert_eq!(dir.files(), ["fitDiagnosticsTest.root", "higgsCombineTest.FitDiagnostics.mH120.root"]);
     let f = dir.open("fitDiagnosticsTest.root");
-    let names: Vec<&str> = f.keys().iter().map(|k| k.name.as_str()).collect();
-    assert_eq!(names, ["tree_fit_b", "tree_fit_sb"]);
-    let params = fit_tree(&f, "tree_fit_b", false);
-    assert_eq!(fit_tree(&f, "tree_fit_sb", true), params);
-    for p in ["lumi", "bnorm", "jes", "res", "prop_binA_bin0", "prop_binB_bin2"] {
-        assert!(params.iter().any(|n| n == p), "{p} in {params:?}");
+    // Combine's order of the keys
+    assert_eq!(key_names(&f, ""), ["tree_fit_sb", "tree_fit_b", "tree_prefit"]);
+    let (params, constrained) = fit_tree(&f, "tree_fit_b", false);
+    assert_eq!(params, SHAPE_AUTO_NUISANCES);
+    assert_eq!(constrained, SHAPE_AUTO_NUISANCES);
+    assert_eq!(fit_tree(&f, "tree_fit_sb", true), (params.clone(), constrained));
+    for t in ["tree_fit_b", "tree_fit_sb"] {
+        assert_eq!(column(&f, t, "fit_status"), [0.0], "{t} converged");
+        assert_eq!(column(&f, t, "numbadnll"), [0.0]);
     }
     assert_eq!(column(&f, "tree_fit_b", "r"), [0.0]);
     let r = column(&f, "tree_fit_sb", "r")[0];
@@ -222,113 +241,239 @@ fn fit_diagnostics_fit_trees_and_limit_rows() {
     let (limit, toy, q) = limit_tree(&dir, "higgsCombineTest.FitDiagnostics.mH120.root", &[], 120.0, 123456.0);
     assert_eq!((toy, q), (vec![0.0; 4], f32s(&[0.5, 0.16, 0.84, -1.0])));
     assert_eq!(limit, [r, r - lo, r + hi, r]);
-
-    // background only: no s+b tree, no rows
-    let (dir, stdout) = run("fitdiagnostics-b", &["-M", "FitDiagnostics", "--skipSBFit"], "shape_auto.txt");
-    assert!(stdout.contains("Done with the background-only fit"));
-    let f = dir.open("fitDiagnosticsTest.root");
-    assert_eq!(f.keys().iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["tree_fit_b"]);
-    fit_tree(&f, "tree_fit_b", false);
-    let (limit, ..) = limit_tree(&dir, "higgsCombineTest.FitDiagnostics.mH120.root", &[], 120.0, 123456.0);
-    assert!(limit.is_empty());
 }
 
-/// A histogram's name and (value, error) per bin.
-type Hist = (String, Vec<[f64; 2]>);
-
-/// What `shapes_*` should hold, from the library's own FitDiagnostics on the same model: per channel, (histogram,
-/// [(value, error)] per bin), processes first in order, then the totals.
-fn expected_shapes(model: &cardfit::Model, y: &cardfit::diagnostics::Yields) -> Vec<(String, Vec<Hist>)> {
-    let mut channels: Vec<String> = Vec::new();
-    for c in &model.channel_of {
-        if !channels.contains(c) {
-            channels.push(c.clone());
+/// A skipped fit's tree holds what Combine's FitDiagnostics leaves in it: fit_status, numbadnll and nll_min -1, r at
+/// the value the fit would start from (0 for the background-only fit, 1 for the s+b fit), its errors 0, and -999 in
+/// every nuisance and global observable. With the background-only fit skipped, nll_nll0 subtracts its unset nll_min,
+/// so it is the s+b nll_min plus 1; with the s+b fit skipped it is -1.
+#[test]
+fn fit_diagnostics_skipped_fits_hold_combines_placeholders() {
+    for (flag, skipped, r) in [("--skipBOnlyFit", "tree_fit_b", 0.0), ("--skipSBFit", "tree_fit_sb", 1.0)] {
+        let (dir, _) = run(&format!("skip{flag}"), &["-M", "FitDiagnostics", "--saveShapes", flag], "shape_auto.txt");
+        let f = dir.open("fitDiagnosticsTest.root");
+        let (shapes, ran) = if skipped == "tree_fit_b" { ("shapes_fit_s", "tree_fit_sb") } else { ("shapes_fit_b", "tree_fit_b") };
+        assert_eq!(key_names(&f, ""), ["shapes_prefit", shapes, "tree_fit_sb", "tree_fit_b", "tree_prefit"], "{flag}");
+        let sb = skipped == "tree_fit_sb";
+        let (params, _) = fit_tree(&f, skipped, sb);
+        assert_eq!(params, SHAPE_AUTO_NUISANCES);
+        assert_eq!(column(&f, skipped, "fit_status"), [-1.0]);
+        assert_eq!(column(&f, skipped, "numbadnll"), [-1.0]);
+        assert_eq!(column(&f, skipped, "nll_min"), [-1.0]);
+        assert_eq!(column(&f, skipped, "r"), [r], "{flag}");
+        for b in ["rErr", "rLoErr", "rHiErr"] {
+            assert_eq!(column(&f, skipped, b), [0.0], "{flag} {b}");
+        }
+        for p in &params {
+            assert_eq!(column(&f, skipped, p), [-999.0], "{flag} {p}");
+            assert_eq!(column(&f, skipped, &format!("{p}_In")), [-999.0], "{flag} {p}_In");
+        }
+        assert_eq!(column(&f, ran, "fit_status"), [0.0], "{flag}: the other fit ran");
+        let nll_nll0 = column(&f, "tree_fit_sb", "nll_nll0")[0];
+        if sb {
+            assert_eq!(nll_nll0, -1.0);
+        } else {
+            let nll_min = column(&f, "tree_fit_sb", "nll_min")[0];
+            assert!((nll_nll0 - (nll_min + 1.0)).abs() < 1e-12, "{nll_nll0} {nll_min}");
         }
     }
-    channels
-        .iter()
-        .map(|ch| {
-            let bins: Vec<usize> = (0..model.bins.len()).filter(|&j| model.channel_of[j] == *ch).collect();
-            let mut procs: Vec<String> = Vec::new();
-            for &j in &bins {
-                for (p, _) in &y.bins[j].processes {
-                    if !procs.contains(p) {
-                        procs.push(p.clone());
-                    }
-                }
-            }
-            let mut hists: Vec<Hist> = procs
-                .iter()
-                .map(|p| (p.clone(), bins.iter().map(|&j| y.bins[j].processes.iter().find(|x| x.0 == *p).map_or([0.0; 2], |x| x.1)).collect()))
-                .collect();
-            hists.push(("total".into(), bins.iter().map(|&j| y.bins[j].total).collect()));
-            hists.push(("total_background".into(), bins.iter().map(|&j| y.bins[j].total_background).collect()));
-            hists.push(("total_signal".into(), bins.iter().map(|&j| y.bins[j].total_signal).collect()));
-            (ch.clone(), hists)
-        })
-        .collect()
 }
+
+/// tree_prefit: every global observable, then every nuisance, at the values the toys of Combine start from. The
+/// values are Combine 10.3.1's on these cards: a gmN's observable is its N (40) and its parameter N + 1; an lnU has
+/// no global observable; an autoMCStats per-process parameter of a bin with few events (lowstat.txt) is its effective
+/// count of MC events, (sum of weights)^2 / (sum of squared weights), rounded: 7, 3, 4, 2, 1 for these bins.
+#[test]
+fn fit_diagnostics_prefit_tree_holds_the_starting_values() {
+    let (dir, _) = run("prefit-counting", &["-M", "FitDiagnostics"], "counting.txt");
+    let f = dir.open("fitDiagnosticsTest.root");
+    let b = branches(&f, "tree_prefit");
+    let (params, constrained) = nuisance_branches(&b, "tree_prefit");
+    assert_eq!((params, constrained), (vec!["lumi".to_string(), "asym".into(), "cr".into(), "sc".into()], vec!["lumi".to_string(), "asym".into(), "cr".into()]));
+    for (p, v) in [("lumi_In", 0.0), ("asym_In", 0.0), ("cr_In", 40.0), ("lumi", 0.0), ("asym", 0.0), ("cr", 41.0), ("sc", 0.0)] {
+        assert_eq!(column(&f, "tree_prefit", p), [v], "{p}");
+    }
+    // the fit trees have the same nuisances, in the same order
+    assert_eq!(nuisance_branches(&branches(&f, "tree_fit_b")[7..], "tree_fit_b"), nuisance_branches(&b, ""));
+
+    let (dir, _) = run("prefit-lowstat", &["-M", "FitDiagnostics"], "lowstat.txt");
+    let f = dir.open("fitDiagnosticsTest.root");
+    let (params, _) = nuisance_branches(&branches(&f, "tree_prefit"), "tree_prefit");
+    let mut want = vec!["lumi".to_string(), "jes".into()];
+    for bin in 0..4 {
+        for p in ["sig", "bkg", "other"] {
+            want.push(format!("prop_binC_bin{bin}_{p}"));
+        }
+    }
+    assert_eq!(params, want);
+    for p in &params {
+        let n = match p.as_str() {
+            "prop_binC_bin0_bkg" => 7.0,
+            "prop_binC_bin0_other" => 3.0,
+            "prop_binC_bin1_bkg" => 4.0,
+            "prop_binC_bin1_other" => 2.0,
+            "prop_binC_bin2_bkg" => 1.0,
+            _ => 0.0,
+        };
+        assert_eq!(column(&f, "tree_prefit", p), [n], "{p}");
+        assert_eq!(column(&f, "tree_prefit", &format!("{p}_In")), [n], "{p}_In");
+    }
+}
+
+/// What one channel directory of `shapes_*` should hold, in order, with its data graph's title.
+struct ShapeDir {
+    channel: &'static str,
+    title: &'static str,
+    processes: &'static [&'static str],
+    totals: &'static [&'static str],
+}
+
+/// shape_plain.txt as Combine 10.3.1 writes it: processes in the order of their normalisations' names
+/// (`n_exp_binA_proc_other`, `n_exp_binA_proc_sig`, then `n_exp_final_binA_proc_bkg`: its shape systematics change
+/// its rate), the data graph titled after the first; B's `other` has rate 0 and is not there.
+const SHAPE_PLAIN: [ShapeDir; 2] = [
+    ShapeDir { channel: "A", title: "other in A", processes: &["other", "sig", "bkg"], totals: &["total", "total_signal", "total_background"] },
+    ShapeDir { channel: "B", title: "sig in B", processes: &["sig", "bkg"], totals: &["total", "total_signal", "total_background"] },
+];
 
 #[test]
 fn fit_diagnostics_shapes_hold_the_yields_with_errors_only_when_asked() {
-    for card_name in ["counting.txt", "shape_plain.txt"] {
-        let (_, mut model) = cardfit::load(&card(card_name), "120", &cardfit::quiet).unwrap();
-        let last = model.names.len() - 1;
-        model.bounds[last] = (0.0, 20.0);
-        model.initial[last] = model.initial[last].min(20.0);
-        let diag = cardfit::diagnostics::fit_diagnostics_with(&model, 0, 123456, false, false, &cardfit::quiet).unwrap();
-        let with_toys = cardfit::diagnostics::fit_diagnostics_with(&model, 2000, 123456, false, false, &cardfit::quiet).unwrap();
-        for uncertainties in [false, true] {
-            let mut args = vec!["-M", "FitDiagnostics", "--saveShapes"];
-            if uncertainties {
-                args.push("--saveWithUncertainties");
-            }
-            let (dir, _) = run(&format!("shapes-{card_name}-{uncertainties}"), &args, card_name);
-            let f = dir.open("fitDiagnosticsTest.root");
-            let top: Vec<(&str, &str)> = f.keys().iter().map(|k| (k.name.as_str(), k.class_name.as_str())).collect();
-            assert_eq!(top[..2], [("tree_fit_b", "TTree"), ("tree_fit_sb", "TTree")]);
-            assert_eq!(top[2..].iter().map(|k| k.0).collect::<Vec<_>>(), ["shapes_prefit", "shapes_fit_b", "shapes_fit_s"]);
-            assert!(top[2..].iter().all(|k| k.1.starts_with("TDirectory")));
-            let fit_s = diag.fit_s.as_ref().unwrap();
-            let fit_s_toys = with_toys.fit_s.as_ref().unwrap();
-            for (shapes, yields, toys) in [
-                ("shapes_prefit", &diag.prefit, &with_toys.prefit),
-                ("shapes_fit_b", &diag.fit_b.yields, &with_toys.fit_b.yields),
-                ("shapes_fit_s", &fit_s.yields, &fit_s_toys.yields),
-            ] {
-                let want = expected_shapes(&model, yields);
-                let errors = expected_shapes(&model, toys);
-                let channels: Vec<String> = f.directory_keys_at(shapes).unwrap().iter().map(|k| k.name.clone()).collect();
-                assert_eq!(channels, want.iter().map(|c| c.0.clone()).collect::<Vec<_>>(), "{card_name} {shapes}");
-                for ((ch, hists), (_, err_hists)) in want.iter().zip(&errors) {
-                    let keys = f.directory_keys_at(&format!("{shapes}/{ch}")).unwrap();
-                    assert_eq!(keys.iter().map(|k| k.name.clone()).collect::<Vec<_>>(), hists.iter().map(|h| h.0.clone()).collect::<Vec<_>>());
-                    for ((name, bins), (_, err_bins)) in hists.iter().zip(err_hists) {
-                        let what = format!("{card_name} {shapes}/{ch}/{name} uncertainties={uncertainties}");
-                        let h = f.histogram_at(&format!("{shapes}/{ch}/{name}")).unwrap();
-                        let n = bins.len();
-                        assert_eq!((h.class_name.as_str(), h.title.as_str(), h.bins, h.x_min, h.x_max), ("TH1F", name.as_str(), n, 0.0, n as f64), "{what}");
-                        assert_eq!(h.entries, n as f64, "{what}");
-                        let values: Vec<f64> = bins.iter().map(|b| b[0] as f32 as f64).collect();
-                        assert_eq!(h.values(), values, "{what}");
-                        assert_eq!(h.sumw2.len(), n + 2, "{what}: Sumw2 is always kept");
-                        if uncertainties {
-                            // the squared toy errors, to the bit: the draws are added up in the same order in any run
-                            for (k, want) in err_bins.iter().enumerate() {
-                                assert_eq!(h.sumw2[k + 1], want[1] * want[1], "{what} bin {k}");
-                            }
-                        } else {
-                            assert!(h.sumw2.iter().all(|&s| s == 0.0), "{what}: no errors without --saveWithUncertainties");
-                        }
+    let (_, mut model) = cardfit::load(&card("shape_plain.txt"), "120", &cardfit::quiet).unwrap();
+    let last = model.names.len() - 1;
+    model.bounds[last] = (0.0, 20.0);
+    model.initial[last] = model.initial[last].min(20.0);
+    let diag = cardfit::diagnostics::fit_diagnostics_with(&model, 0, 123456, false, false, &cardfit::quiet).unwrap();
+    let with_toys = cardfit::diagnostics::fit_diagnostics_with(&model, 2000, 123456, false, false, &cardfit::quiet).unwrap();
+    // Combine pads every channel to the widest: A has 5 bins, B 3
+    let width = 5;
+    for uncertainties in [false, true] {
+        let mut args = vec!["-M", "FitDiagnostics", "--saveShapes"];
+        if uncertainties {
+            args.push("--saveWithUncertainties");
+        }
+        let (dir, _) = run(&format!("shapes-{uncertainties}"), &args, "shape_plain.txt");
+        let f = dir.open("fitDiagnosticsTest.root");
+        assert_eq!(key_names(&f, ""), ["shapes_prefit", "shapes_fit_b", "shapes_fit_s", "tree_fit_sb", "tree_fit_b", "tree_prefit"]);
+        let fit_s = diag.fit_s.as_ref().unwrap();
+        let fit_s_toys = with_toys.fit_s.as_ref().unwrap();
+        for (shapes, yields, toys) in [
+            ("shapes_prefit", &diag.prefit, &with_toys.prefit),
+            ("shapes_fit_b", &diag.fit_b.yields, &with_toys.fit_b.yields),
+            ("shapes_fit_s", &fit_s.yields, &fit_s_toys.yields),
+        ] {
+            assert_eq!(key_names(&f, shapes), ["A", "B"]);
+            for want in &SHAPE_PLAIN {
+                let ch = want.channel;
+                let mut names = vec!["data"];
+                names.extend(want.processes);
+                names.extend(want.totals);
+                names.push("total_covar");
+                assert_eq!(key_names(&f, &format!("{shapes}/{ch}")), names, "{shapes}/{ch}");
+                let bins: Vec<usize> = (0..model.bins.len()).filter(|&j| model.channel_of[j] == ch).collect();
+                let pick = |y: &cardfit::diagnostics::Yields, h: &str, k: usize| -> [f64; 2] {
+                    let j = bins[k];
+                    let b = &y.bins[j];
+                    match h {
+                        "total" => b.total,
+                        "total_signal" => b.total_signal,
+                        "total_background" => b.total_background,
+                        p => b.processes.iter().find(|x| x.0 == p).unwrap().1,
                     }
-                    if !uncertainties {
-                        continue;
+                };
+                for h in want.processes.iter().chain(want.totals) {
+                    let what = format!("{shapes}/{ch}/{h} uncertainties={uncertainties}");
+                    let hist = f.histogram_at(&format!("{shapes}/{ch}/{h}")).unwrap();
+                    assert_eq!((hist.class_name.as_str(), hist.bins, hist.x_min, hist.x_max), ("TH1F", width, 0.0, width as f64), "{what}");
+                    assert_eq!((hist.x_axis.title.as_str(), hist.y_axis.title.as_str()), ("CMS_th1x", "Events / ( 1 )"), "{what}");
+                    let values: Vec<f64> = (0..bins.len()).map(|k| pick(yields, h, k)[0] as f32 as f64).collect();
+                    assert_eq!(hist.values()[..bins.len()], values[..], "{what}");
+                    // a padded bin holds 1e-9 of the channel's rate (FastVerticalInterpHistPdf2::setActiveBins); in
+                    // Combine 10.3.1's file, pre-fit B: sig 3e-09, bkg 2.75e-08 (rates 3 and 27.5)
+                    let floor = 1e-9 * (0..bins.len()).map(|k| pick(yields, h, k)[0]).sum::<f64>();
+                    for k in bins.len()..width {
+                        assert!((hist.values()[k] - floor).abs() <= 1e-6 * floor, "{what} bin {k}: {} {floor}", hist.values()[k]);
                     }
-                    let total = f.histogram_at(&format!("{shapes}/{ch}/total")).unwrap();
-                    assert!(total.errors().iter().all(|&e| e > 0.0), "{card_name} {shapes}/{ch}: errors with --saveWithUncertainties");
+                    if shapes == "shapes_prefit" && ch == "B" && *h == "bkg" {
+                        assert!((hist.values()[4] - 2.75e-8).abs() < 1e-15, "{}", hist.values()[4]);
+                    }
+                    assert_eq!(hist.sumw2.len(), width + 2, "{what}: Sumw2 is always kept");
+                    for k in 0..width {
+                        // the squared toy errors, to the bit: the draws are added up in the same order in any run
+                        let e = if uncertainties && k < bins.len() { pick(toys, h, k)[1] } else { 0.0 };
+                        assert_eq!(hist.sumw2[k + 1], e * e, "{what} bin {k}");
+                    }
                 }
+                // the data graph: the observed counts at the bin centres, ROOT's Poisson errors
+                let data = f.graph_at(&format!("{shapes}/{ch}/data")).unwrap();
+                assert_eq!((data.class_name.as_str(), data.title.as_str()), ("TGraphAsymmErrors", want.title));
+                let counts: Vec<f64> = (0..width).map(|k| bins.get(k).map_or(0.0, |&j| model.n_obs[j])).collect();
+                assert_eq!(data.x, (0..width).map(|k| k as f64 + 0.5).collect::<Vec<_>>());
+                assert_eq!(data.y, counts);
+                assert_eq!((data.ex_low.clone(), data.ex_high.clone()), (vec![0.5; width], vec![0.5; width]));
+                let (lo, hi): (Vec<f64>, Vec<f64>) = cardfit::root_math::poisson_errors(&counts).into_iter().unzip();
+                assert_eq!((data.ey_low.clone(), data.ey_high.clone()), (lo, hi));
+                // ROOT 6.34 and 6.38 (TH1::kPoisson, GetBinErrorLow/Up): 54 events -7.3256 +8.3938, 0 events -0 +1.8410
+                if ch == "A" {
+                    assert_eq!((data.y[0], data.ey_low[0], data.ey_high[0]), (54.0, 7.325640359979317, 8.393849924338511));
+                } else {
+                    assert_eq!((data.y[4], data.ey_low[4], data.ey_high[4]), (0.0, 0.0, 1.8410216445772387), "a padded bin");
+                }
+                // total_covar: the covariance of the total's bins, symmetric, its diagonal the total's squared errors
+                let cov = f.histogram2d_at(&format!("{shapes}/{ch}/total_covar")).unwrap();
+                assert_eq!((cov.class_name.as_str(), cov.title.as_str()), ("TH2F", "Covariance signal+background"));
+                assert_eq!((cov.x_axis.bins, cov.y_axis.bins, cov.x_axis.title.as_str(), cov.z_axis.title.as_str()), (width, width, "Bin number", "covar (Events / ( 1 ))"));
+                let total = f.histogram_at(&format!("{shapes}/{ch}/total")).unwrap();
+                let c = |a: usize, b: usize| cov.contents[cov.cell(a + 1, b + 1).unwrap()];
+                for a in 0..width {
+                    for b in 0..width {
+                        assert_eq!(c(a, b), c(b, a), "{shapes}/{ch} ({a}, {b})");
+                        if !uncertainties || a >= bins.len() || b >= bins.len() {
+                            assert_eq!(c(a, b), 0.0, "{shapes}/{ch} ({a}, {b})");
+                            continue;
+                        }
+                        assert_eq!(c(a, b), toys.total_covariance[bins[a]][b] as f32 as f64);
+                    }
+                    // the same toys' deviations: equal but for the float the TH2F holds (2^-24 relative)
+                    let var = total.sumw2[a + 1];
+                    assert!((c(a, a) - var).abs() <= 1e-7 * var, "{shapes}/{ch} bin {a}: {} {var}", c(a, a));
+                }
+                assert_eq!(cov.entries, if uncertainties { (width * width) as f64 } else { 0.0 });
             }
         }
+    }
+}
+
+/// A card whose B channel has only zero-rate signal and a zero-rate other: Combine leaves those processes out of the
+/// channel (`ShapeTools.py`), writes no `total_signal` for B, and drops the systematics that then act on nothing
+/// (`dead` acts only on a zero-rate process; an lnN of 1.0, `one`, is no effect); `free`, an lnU, has no global
+/// observable. A counting card (no shapes line) has empty `shapes_*` directories, as Combine's.
+#[test]
+fn fit_diagnostics_leaves_out_what_combine_leaves_out() {
+    let dir = Scratch::new("zero-rate");
+    std::fs::copy(card("shapes.root"), dir.0.join("shapes.root")).unwrap();
+    let text = std::fs::read_to_string(card("shape_plain.txt")).unwrap().replace("rate 10 131 5.62 3 27.5 0", "rate 10 131 5.62 0 27.5 0")
+        + "dead lnN - - - 1.1 - 1.2\none lnN 1.0 1.0 - - - -\nfree lnU - 1.5 - - - -\n";
+    std::fs::write(dir.0.join("zr.txt"), text).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_cardfit"))
+        .args(["combine", "-M", "FitDiagnostics", "--saveShapes", "--saveWithUncertainties", "zr.txt"])
+        .current_dir(&dir.0)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let f = dir.open("fitDiagnosticsTest.root");
+    for shapes in ["shapes_prefit", "shapes_fit_b", "shapes_fit_s"] {
+        assert_eq!(key_names(&f, &format!("{shapes}/B")), ["data", "bkg", "total", "total_background", "total_covar"], "{shapes}");
+        assert_eq!(f.graph_at(&format!("{shapes}/B/data")).unwrap().title, "bkg in B");
+        assert_eq!(key_names(&f, &format!("{shapes}/A")), ["data", "other", "sig", "bkg", "total", "total_signal", "total_background", "total_covar"]);
+    }
+    let (params, constrained) = fit_tree(&f, "tree_fit_b", false);
+    assert_eq!(params, ["lumi", "bnorm", "jes", "res", "free"]);
+    assert_eq!(constrained, ["lumi", "bnorm", "jes", "res"]);
+
+    let (dir, _) = run("counting-shapes", &["-M", "FitDiagnostics", "--saveShapes", "--saveWithUncertainties"], "counting.txt");
+    let f = dir.open("fitDiagnosticsTest.root");
+    for shapes in ["shapes_prefit", "shapes_fit_b", "shapes_fit_s"] {
+        assert!(key_names(&f, shapes).is_empty(), "{shapes}");
     }
 }
 

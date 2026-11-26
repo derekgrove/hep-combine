@@ -18,6 +18,7 @@
 //!   SVG or PDF.
 //! - [`names`]: the masses a signal's name carries (`TChiWZ_300_292p5`).
 //! - [`roots`]: Brent's root finder, as scipy's `brentq`.
+//! - [`root_math`]: ROOT's Poisson errors of a histogram bin, as Combine's data graphs take them.
 #![forbid(unsafe_code)]
 
 pub mod combine_cli;
@@ -34,6 +35,7 @@ pub mod names;
 pub mod plots;
 pub mod pyfmt;
 pub mod robust_hesse;
+pub mod root_math;
 pub mod roots;
 pub mod shapes;
 pub mod stats;
