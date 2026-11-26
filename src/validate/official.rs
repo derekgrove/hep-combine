@@ -435,9 +435,10 @@ impl Reader<'_> {
             match function(w, obj) {
                 Err(e) => p.unknown = Some(e),
                 // a function that is not a pdf, with the observable of the channel's data as a server: its rate is
-                // multiplied by its integral over the observable (`Process::rate`)
+                // multiplied by its integral over the observable (`Process::rate`). A RooRealVar has no servers; of
+                // another function, what hep-root reads does not say whether the observable is one
                 Ok(Some(n)) if self.obs_ws_bins.contains(&p.bin) && w.is_a(&n.class_name, "RooAbsPdf") != Some(true) && n.class_name != "RooRealVar" => {
-                    p.unknown = Some(format!("{obj} is a {}, not a pdf: CombineHarvester takes its integral over the observable into the rate, which is not evaluated here", n.class_name));
+                    p.unknown = Some(format!("{obj} is a {}, not a pdf: if the observable is one of its servers, CombineHarvester multiplies the rate by its integral over the observable, which is not evaluated here", n.class_name));
                 }
                 Ok(_) => {}
             }

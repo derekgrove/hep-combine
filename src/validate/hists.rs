@@ -8,7 +8,7 @@
 //! the histogram had none and `fEntries > 0`, as zeros otherwise), `SetBinContent` counts an entry, and a bin past
 //! the last one reads as the overflow. [`H`] keeps those (each checked against ROOT 6.38).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -234,14 +234,17 @@ impl Ws {
     /// Whether `class` is `base` or derives from it, by the file's streamer infos; `None` when a class on the way
     /// is not described there.
     pub fn is_a(&self, class: &str, base: &str) -> Option<bool> {
-        if class == base {
-            return Some(true);
-        }
-        let mut known = true;
-        for b in self.bases.get(class)? {
-            match self.is_a(b, base) {
-                Some(true) => return Some(true),
-                Some(false) => {}
+        // each class is looked at once: a file can describe a class as a base of its own base
+        let (mut seen, mut todo, mut known) = (HashSet::new(), vec![class], true);
+        while let Some(c) = todo.pop() {
+            if c == base {
+                return Some(true);
+            }
+            if !seen.insert(c) {
+                continue;
+            }
+            match self.bases.get(c) {
+                Some(bases) => todo.extend(bases.iter().map(String::as_str)),
                 None => known = false,
             }
         }
@@ -383,6 +386,42 @@ pub fn resolve(rules: &[(String, String)], process: &str, channel: &str) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Ws::is_a` over base classes as a file's streamer infos give them: a class is its bases' bases, an
+    /// undescribed class on the way leaves the answer open unless the base was found, and a file that describes
+    /// classes as bases of each other (which no ROOT writes, but a file can say) ends the search all the same.
+    #[test]
+    fn is_a_follows_the_bases_a_file_describes() {
+        let ws = |bases: &[(&str, &[&str])]| Ws {
+            w: Workspace {
+                name: "w".into(),
+                title: String::new(),
+                nodes: vec![],
+                variables: vec![],
+                categories: vec![],
+                datasets: vec![],
+                embedded_datasets: vec![],
+                snapshots: vec![],
+                named_sets: vec![],
+                generic_objects: vec![],
+            },
+            bases: bases.iter().map(|(class, of)| (class.to_string(), of.iter().map(|b| b.to_string()).collect())).collect(),
+        };
+        let w = ws(&[("RooGaussian", &["RooAbsPdf"]), ("RooAbsPdf", &["RooAbsReal"]), ("RooAbsReal", &["RooAbsArg"]), ("RooAbsArg", &["TNamed", "RooPrintable"]), ("TNamed", &[]), ("RooPrintable", &[])]);
+        assert_eq!(w.is_a("RooGaussian", "RooAbsReal"), Some(true));
+        assert_eq!(w.is_a("RooGaussian", "RooGaussian"), Some(true));
+        assert_eq!(w.is_a("RooAbsReal", "RooAbsPdf"), Some(false));
+        assert_eq!(w.is_a("RooUnknown", "RooAbsReal"), None, "a class the file does not describe");
+        // TNamed's base is not described: found on another branch is still found, not found is open
+        let open = ws(&[("RooAbsArg", &["TNamed", "RooPrintable"]), ("TNamed", &["TObject"]), ("RooPrintable", &[])]);
+        assert_eq!(open.is_a("RooAbsArg", "RooPrintable"), Some(true));
+        assert_eq!(open.is_a("RooAbsArg", "RooAbsReal"), None);
+        // classes described as bases of each other, and of themselves
+        let cyclic = ws(&[("A", &["B", "A"]), ("B", &["A", "C"]), ("C", &[])]);
+        assert_eq!(cyclic.is_a("A", "C"), Some(true));
+        assert_eq!(cyclic.is_a("A", "D"), Some(false));
+        assert_eq!(cyclic.is_a("C", "A"), Some(false));
+    }
 
     #[test]
     fn th1_operations_as_root() {
