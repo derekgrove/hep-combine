@@ -65,7 +65,7 @@ fn card_checks(card: &Card, out: &mut Vec<Finding>) {
 
     // negative rates: -1 is the integral of the cell's histogram, any other value below 0 a negative yield
     for c in &card.cells {
-        if c.rate < 0.0 && !(c.shaped && c.rate == -1.0) {
+        if c.rate < 0.0 && !((c.shaped || card.has_shapes) && c.rate == -1.0) {
             out.push(
                 Finding::new("negativeRate", Severity::Error, format!("the rate of {} in {} is {}: a negative expected yield (Combine builds the workspace anyway)", c.process, c.bin, g(c.rate, 6)))
                     .channel(&c.bin)

@@ -81,6 +81,8 @@ pub struct Card {
     pub auto: Vec<(String, f64, bool)>,
     /// Whether the text was read to the end of its process block.
     pub complete: bool,
+    /// The card has a `shapes` line, well formed or not (so a rate of `-1` asks for an integral).
+    pub has_shapes: bool,
 }
 
 /// The pdf types and directives Combine knows (`parseCard`).
@@ -215,6 +217,7 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
                 }
             }
             "shapes" => {
+                card.has_shapes = true;
                 if words.len() < 4 || (words.len() == 4 && words[3].text != "FAKE") {
                     out.at("badShapesLine", Severity::Error, n, Some(&words[0]), "malformed shapes line: expected shapes <process> <channel> <file> <histogram> [<systematic histogram>], or shapes <process> <channel> FAKE".into());
                     continue;
