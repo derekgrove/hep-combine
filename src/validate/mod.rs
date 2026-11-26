@@ -84,7 +84,7 @@ pub const RULES: &[Rule] = &[
     rule("smallShapeEff1bin", Layer::Official, "shape uncertainties with 1 bin only (consider lnN)"),
     rule("officialToolStops", Layer::Structure, "CombineHarvester would stop or crash here, reading the card or in a check, so ValidateDatacards.py gives no result"),
     rule("officialToolReadsDifferently", Layer::Structure, "CombineHarvester reads this differently from Combine, so ValidateDatacards.py checks another card than Combine fits"),
-    rule("workspaceNotEvaluated", Layer::Structure, "a process in a RooWorkspace, which is not read: the official checks that need its rate were skipped"),
+    rule("workspaceNotEvaluated", Layer::Structure, "something in a RooWorkspace that would need evaluating, or that hep-root does not read: the official checks that need it were skipped"),
     rule("unreadableCard", Layer::Structure, "the card cannot be read"),
     rule("badNumber", Layer::Structure, "a number that does not parse, or one Combine refuses"),
     rule("badSyntax", Layer::Structure, "a directive line not in the form Combine expects"),

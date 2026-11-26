@@ -32,18 +32,32 @@
 //! object imported from a workspace was observed on ROOT 6.34: `RooWorkspace::argSet` throws there on a name the
 //! workspace does not have, where older versions only print an error.
 //!
-//! What is inside a RooWorkspace is not read. A process whose shape is in one makes the card a non-shape card, as
-//! in CombineHarvester, and its rate is not known here (CombineHarvester takes a `RooDataHist`'s sum of entries,
-//! or the card's rate times the pdf's `_norm`): the checks that need that rate are skipped and the process is
-//! named in a `workspaceNotEvaluated` finding. Whether the workspace holds the object is not checked either.
+//! A RooWorkspace is read with hep-root's RooFit reader, which lists what it holds (nodes and their classes,
+//! variables with their values and ranges, datasets with their sums of entries) and evaluates nothing; whether a
+//! class is a `RooAbsReal`, a `RooAbsPdf` or a `RooDataHist` is told from the base classes the file's streamer infos
+//! give. A process whose shape is in one makes the card a non-shape card, as in CombineHarvester
+//! (`LoadShapes(Process*)`): a dataset of the object's name sets its rate to the sum of entries; otherwise the
+//! object (any `RooAbsReal`; a missing one is allowed) is its pdf and the rate line's value stays; then a function
+//! `<object>_norm` (the systematics pattern instead, for a pdf whose shapes line has one) normalises it, and
+//! `Process::rate()` multiplies by its value: a `RooRealVar`'s, as the last `param` or `rateParam` line of its name
+//! left it (`Parameter::set_val`, clipped to the range by `RooRealVar::setVal`). A `shape` systematic takes
+//! `value_u` / `value_d` from three `RooDataHist`s of the systematics pattern's workspace (`Systematic::set_data`).
+//! `data_obs` must be a dataset of the workspace (`RooWorkspace::data`, which does not see embedded datasets), and
+//! a `rateParam` or `extArg` taken from a workspace must be a node it owns (`RooWorkspace::arg`). What would have to
+//! be evaluated (a normalisation that is a function, a pdf that is a function of the observable, whose integral
+//! `Process::rate()` takes) or what hep-root does not read is a `workspaceNotEvaluated` finding naming the reason,
+//! and the checks that need the number are skipped. Each of these was compared with `ValidateDatacards.py` on a
+//! card written for it.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use hep_root::BinErrorOption;
 
-use super::hists::{resolve, Class, Fetched, Files, H};
+use hep_root::Node;
+
+use super::hists::{resolve, Class, Fetched, Files, Ws, WsRead, H};
 use super::text::{ch_space, split, Word};
 use super::{Finding, Options, Severity};
 use crate::pyfmt::g;
@@ -73,15 +87,19 @@ pub struct Proc {
     pub bin: String,
     pub process: String,
     pub signal: bool,
-    /// The histogram's integral for a histogram process, else the rate line's value.
+    /// `Process::rate()`: the histogram's integral for a histogram process, a dataset's sum of entries for one in a
+    /// RooWorkspace, else the rate line's value; times the value of the `_norm` variable when the workspace has one.
     pub rate: f64,
-    /// False for a process in a RooWorkspace: CombineHarvester's rate is then the sum of entries of a `RooDataHist`,
-    /// or the rate line's value times the pdf's `_norm`, neither of which is read here.
-    pub rate_known: bool,
+    /// Why the rate CombineHarvester gets is not known here (something in a RooWorkspace that hep-root does not read,
+    /// or that would have to be evaluated); `None` when it is.
+    pub unknown: Option<String>,
     /// The histogram, normalised to 1 when its integral is positive.
     pub shape: Option<H>,
     /// From a RooWorkspace.
     pub pdf: bool,
+    /// The `RooRealVar` that normalises it (`<object>_norm`): its name, value and range. A `param` or `rateParam`
+    /// line of that name sets it later (`Parameter::set_val`, which `RooRealVar::setVal` clips to the range).
+    pub norm: Option<(String, f64, f64, f64)>,
     pub line: usize,
     pub columns: (usize, usize),
 }
@@ -100,6 +118,9 @@ pub struct Syst {
     pub asymm: bool,
     pub shape_u: Option<H>,
     pub shape_d: Option<H>,
+    /// Why `value_u` / `value_d` are not known here (the sums of entries of RooDataHists hep-root cannot work out,
+    /// or a workspace it does not read); `None` when they are.
+    pub unknown: Option<String>,
     pub line: usize,
     pub columns: (usize, usize),
 }
@@ -119,7 +140,8 @@ pub struct Ch {
     pub param_bin: bool,
     /// Where CombineHarvester would throw or crash.
     pub stops: Vec<Finding>,
-    /// Where CombineHarvester reads the card differently from Combine, without stopping.
+    /// Where CombineHarvester reads the card differently from Combine, without stopping, and what of a RooWorkspace
+    /// could not be read or evaluated here.
     pub notes: Vec<Finding>,
 }
 
@@ -310,11 +332,28 @@ fn subst(pattern: &str, bin: &str, process: &str, mass: &str) -> String {
     pattern.replace("$CHANNEL", bin).replace("$BIN", bin).replace("$PROCESS", process).replace("$MASS", mass)
 }
 
+/// What follows the last `:` of a workspace pattern (`HistMapping::WorkspaceObj`), the whole when there is none.
+fn object(pattern: &str) -> &str {
+    pattern.rfind(':').map_or(pattern, |at| &pattern[at + 1..])
+}
+
+/// `RooWorkspace::function(name)`: the node of that name if it is a `RooAbsReal` (a pdf, a function, a variable;
+/// not a category). `Err` when the file does not describe its class far enough to tell.
+fn function<'w>(w: &'w Ws, name: &str) -> Result<Option<&'w Node>, String> {
+    let Some(n) = w.arg(name) else { return Ok(None) };
+    match w.is_a(&n.class_name, "RooAbsReal") {
+        Some(real) => Ok(real.then_some(n)),
+        None => Err(format!("the class {} of {name} is not described in the file", n.class_name)),
+    }
+}
+
 struct Reader<'a> {
     mappings: Vec<Mapping>,
     rules: Vec<(String, String)>,
     files: &'a mut Files,
     mass: String,
+    /// The channels whose observation was loaded from a workspace's dataset so far (`FindMatchingData`).
+    obs_ws_bins: BTreeSet<String>,
 }
 
 impl Reader<'_> {
@@ -344,7 +383,7 @@ impl Reader<'_> {
         }
         if m.is_pdf() {
             p.pdf = true;
-            p.rate_known = false;
+            self.load_ws_process(i, p);
             return Ok(());
         }
         if m.is_hist() {
@@ -358,6 +397,107 @@ impl Reader<'_> {
             p.shape = Some(h);
         }
         Ok(())
+    }
+
+    /// The workspace mapping `m` loaded at its shapes line (`mapping.ws`, or `mapping.sys_ws` for `syst`); `None`
+    /// when there was none (CombineHarvester stopped there, which is said at that line).
+    fn ws(&mut self, m: usize, syst: bool) -> Option<WsRead> {
+        let mapping = &self.mappings[m];
+        let pattern = if syst { &mapping.syst_pattern } else { &mapping.pattern };
+        let name = pattern.rfind(':').map(|at| pattern[..at].to_string())?;
+        let path = mapping.file.clone()?;
+        self.files.workspace(&path, &name).ok().flatten()
+    }
+
+    /// `LoadShapes(Process*)` for a RooWorkspace mapping: a dataset of the object's name gives the rate (its sum
+    /// of entries), else a function (any `RooAbsReal`) of that name is the pdf and the rate line's value stays,
+    /// else nothing is found, which CombineHarvester allows (`allow-missing-shapes`). Then the normalisation: a
+    /// function `<object>_norm` (the systematics pattern instead, for a pdf with one) multiplies the rate.
+    fn load_ws_process(&mut self, m: usize, p: &mut Proc) {
+        let Some(read) = self.ws(m, false) else { return };
+        let w = match read.as_ref() {
+            Ok(w) => w,
+            Err(e) => {
+                p.unknown = Some(format!("hep-root does not read the workspace ({e})"));
+                return;
+            }
+        };
+        let mapping = &self.mappings[m];
+        let pattern = subst(&mapping.pattern, &p.bin, &p.process, &self.mass);
+        let obj = object(&pattern);
+        let data = w.data(obj);
+        if let Some(d) = data {
+            match d.sum_entries {
+                Some(sum) => p.rate = sum,
+                None => p.unknown = Some(format!("{obj} is a {} whose sum of entries hep-root does not work out", d.class_name)),
+            }
+        } else {
+            match function(w, obj) {
+                Err(e) => p.unknown = Some(e),
+                // a function that is not a pdf, with the observable of the channel's data as a server: its rate is
+                // multiplied by its integral over the observable (`Process::rate`)
+                Ok(Some(n)) if self.obs_ws_bins.contains(&p.bin) && w.is_a(&n.class_name, "RooAbsPdf") != Some(true) && n.class_name != "RooRealVar" => {
+                    p.unknown = Some(format!("{obj} is a {}, not a pdf: CombineHarvester takes its integral over the observable into the rate, which is not evaluated here", n.class_name));
+                }
+                Ok(_) => {}
+            }
+        }
+        let norm = if data.is_none() && !mapping.syst_pattern.is_empty() {
+            object(&subst(&mapping.syst_pattern, &p.bin, &p.process, &self.mass)).to_string()
+        } else {
+            format!("{obj}_norm")
+        };
+        match function(w, &norm) {
+            Err(e) => {
+                p.unknown.get_or_insert(e);
+            }
+            Ok(Some(n)) => match w.w.variable(&norm).filter(|_| n.class_name == "RooRealVar") {
+                Some(v) => p.norm = Some((norm, v.value, v.min, v.max)),
+                None => {
+                    p.unknown.get_or_insert(format!("its normalisation {norm} is a {}, whose value is not evaluated here", n.class_name));
+                }
+            },
+            Ok(None) => {}
+        }
+    }
+
+    /// `LoadShapes(Systematic*)` for a RooWorkspace mapping: the nominal and the Up and Down objects are looked up
+    /// in the workspace of the systematics pattern (none without one); three `RooDataHist`s set `value_u` and
+    /// `value_d` to the Up and Down sums of entries over the nominal's (when that is positive). Three functions,
+    /// or anything missing (allowed), leave the card's numbers.
+    fn load_ws_syst(&mut self, m: usize, nominal: &str, s: &mut Syst) {
+        if self.mappings[m].syst_pattern.is_empty() {
+            return;
+        }
+        let Some(read) = self.ws(m, true) else { return };
+        let w = match read.as_ref() {
+            Ok(w) => w,
+            Err(e) => {
+                s.unknown = Some(format!("hep-root does not read the workspace of its Up and Down shapes ({e})"));
+                return;
+            }
+        };
+        let p_s = subst(object(&self.mappings[m].syst_pattern), &s.bin, &s.process, &self.mass);
+        let names = [object(nominal).to_string(), p_s.replace("$SYSTEMATIC", &format!("{}Up", s.name)), p_s.replace("$SYSTEMATIC", &format!("{}Down", s.name))];
+        let mut hists = Vec::new();
+        for name in &names {
+            match w.data(name).map(|d| (d, w.is_a(&d.class_name, "RooDataHist"))) {
+                Some((d, Some(true))) => hists.push(d),
+                Some((d, None)) => {
+                    s.unknown = Some(format!("the class {} of {name} is not described in the file", d.class_name));
+                    return;
+                }
+                _ => return,
+            }
+        }
+        match (hists[0].sum_entries, hists[1].sum_entries, hists[2].sum_entries) {
+            (Some(n), Some(u), Some(d)) => {
+                if n > 0.0 {
+                    (s.value_u, s.value_d) = (u / n, d / n);
+                }
+            }
+            _ => s.unknown = Some(format!("hep-root does not work out the sums of entries of {}", names.join(", "))),
+        }
     }
 
     /// `LoadShapes(Systematic*)` and `Systematic::set_shapes`.
@@ -387,7 +527,8 @@ impl Reader<'_> {
             s.shape_d = Some(d);
             Ok(())
         } else if is_pdf {
-            Ok(()) // RooDataHist / pdf variations: not evaluated here
+            self.load_ws_syst(i, &nominal, s);
+            Ok(())
         } else {
             Err("\"Resolved mapping is not of TH1 / RooAbsData type\"".into())
         }
@@ -425,7 +566,7 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
         .collect();
     let dir = path.rfind('/').map(|i| &path[..i]);
 
-    let mut reader = Reader { mappings: Vec::new(), rules: Vec::new(), files, mass: mass.to_string() };
+    let mut reader = Reader { mappings: Vec::new(), rules: Vec::new(), files, mass: mass.to_string(), obs_ws_bins: BTreeSet::new() };
     let mut shapes_lines: Vec<usize> = Vec::new();
     for l in &lines {
         let n = l.words.len();
@@ -453,31 +594,29 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
         }
     }
     reader.rules = reader.mappings.iter().map(|m| (m.process.clone(), m.category.clone())).collect();
-    // a RooWorkspace mapping: CombineHarvester loads the workspace while reading the shapes lines
+    // a RooWorkspace mapping: CombineHarvester loads the workspace while reading the shapes lines, and the one of
+    // its systematics pattern when it has one (`SystWorkspaceName`, empty when the pattern has no `:`); `ws_store`
+    // keeps each under the file as written followed by the workspace's name, in the order of a `std::map`
+    let mut store: BTreeMap<String, (PathBuf, String)> = BTreeMap::new();
     for (k, m) in reader.mappings.iter().enumerate() {
         if !m.is_pdf() {
             continue;
         }
-        let ws = &m.pattern[..m.pattern.rfind(':').unwrap()];
-        let found = match &m.file {
-            Some(path) => matches!(reader.files.class_of(path, ws), Ok(Some(class)) if class == "RooWorkspace"),
-            None => false,
-        };
-        if !found {
-            ch.stops.push(stop(shapes_lines[k], None, format!("\"Workspace not found in file\" ({ws})")));
+        let syst = (!m.syst_pattern.is_empty()).then(|| m.syst_pattern.rfind(':').map_or("", |at| &m.syst_pattern[..at]));
+        for ws in std::iter::once(&m.pattern[..m.pattern.rfind(':').unwrap()]).chain(syst) {
+            let found = match &m.file {
+                Some(path) => matches!(reader.files.class_of(path, ws), Ok(Some(class)) if class == "RooWorkspace"),
+                None => false,
+            };
+            if !found {
+                ch.stops.push(stop(shapes_lines[k], None, format!("\"Workspace not found in file\" ({ws})")));
+                break;
+            }
+            let path = m.file.clone().unwrap();
+            store.insert(format!("{}{ws}", path.display()), (path, ws.to_string()));
         }
     }
 
-    // the workspaces the shapes lines loaded, as `ws_store` names them: the file as written, then the workspace
-    let store: Vec<String> = reader
-        .mappings
-        .iter()
-        .filter(|m| m.is_pdf())
-        .filter_map(|m| {
-            let (path, ws) = (m.file.as_ref()?, &m.pattern[..m.pattern.rfind(':')?]);
-            matches!(reader.files.class_of(path, ws), Ok(Some(class)) if class == "RooWorkspace").then(|| format!("{}{ws}", path.display()))
-        })
-        .collect();
     let mut rate_params = RateParams::default();
     // extArg lines are read first, wherever they are
     for l in &lines {
@@ -498,16 +637,38 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
             if tokens.len() < 2 {
                 let e = format!("{} is not a number and not file:workspace: the workspace's name is read past the end of what was split", l.w(2));
                 ch.stops.push(crash(l.number, l.words[2].columns(), e));
-            } else if store.iter().any(|key| key.ends_with(&format!("{}{}", tokens[0], tokens[1]))) {
-                // from the workspace a shapes line loaded, if it has the object (not known here)
-                rate_params.imported(l.w(0));
-            } else if let Some(e) = rate_params.import(l.w(0), l.w(2), reader.files) {
-                ch.stops.push(crash(l.number, l.words[2].columns(), e));
+                continue;
+            }
+            // `SetupRateParamWspObjFromWsStore`: the first workspace of the store whose key ends with the file and
+            // the workspace as written, if it has the object (and `_rateParams` does not yet); else the import
+            // from the file as written
+            let suffix = format!("{}{}", tokens[0], tokens[1]);
+            let from_store = store.iter().find(|(key, _)| key.ends_with(&suffix)).map(|(_, (path, ws))| reader.files.workspace(path, ws));
+            if let Some(Ok(Some(read))) = from_store {
+                match read.as_ref() {
+                    Ok(w) if w.arg(l.w(0)).is_some() => {
+                        rate_params.imported(l.w(0));
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        ch.notes.push(not_read(l.number, l.words[2].columns(), format!("whether workspace {} holds {} is not known: hep-root does not read it ({e})", tokens[1], l.w(0))));
+                        rate_params.imported(l.w(0));
+                        continue;
+                    }
+                }
+            }
+            match rate_params.import(l.w(0), l.w(2), reader.files) {
+                Err(e) => ch.stops.push(crash(l.number, l.words[2].columns(), e)),
+                Ok(Some(note)) => ch.notes.push(not_read(l.number, l.words[2].columns(), note)),
+                Ok(None) => {}
             }
         }
     }
 
     let mut r: Option<usize> = None; // the rate line
+    // the values `param` and `rateParam` lines give their names after the processes are loaded
+    let mut set_later: HashMap<String, f64> = HashMap::new();
     let mut bin_names: BTreeSet<String> = BTreeSet::new();
     let mut single_obs: Option<usize> = None;
     let number = |w: &Word| w.text.parse::<f64>().map_err(|_| format!("\"{}\" is not a number (boost::bad_lexical_cast)", w.text));
@@ -525,7 +686,10 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
                 }
                 let bin = lines[i - 1].w(p).to_string();
                 match load_observation(&mut reader, &bin) {
-                    Ok(()) => ch.obs_bins.push(bin),
+                    Ok(note) => {
+                        ch.notes.extend(note.map(|e| not_read(l.number, l.words[p].columns(), e)));
+                        ch.obs_bins.push(bin);
+                    }
                     Err(e) => ch.stops.push(stop(l.number, Some(l.words[p].columns()), e)),
                 }
             }
@@ -556,7 +720,7 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
                         continue;
                     }
                 };
-                let mut proc = Proc { bin, process, signal, rate, rate_known: true, shape: None, pdf: false, line: l.number, columns: l.words[p].columns() };
+                let mut proc = Proc { bin, process, signal, rate, unknown: None, shape: None, pdf: false, norm: None, line: l.number, columns: l.words[p].columns() };
                 match reader.load_process(&mut proc) {
                     Ok(()) => ch.procs.push(proc),
                     Err(e) => ch.stops.push(stop(l.number, Some(l.words[p].columns()), e)),
@@ -603,6 +767,7 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
                 ch.stops.push(stop(l.number, Some(w.columns()), not_a_number(t)));
             } else {
                 ch.params.insert(l.w(0).to_string(), l.w(2).parse::<f64>().unwrap());
+                set_later.insert(l.w(0).to_string(), l.w(2).parse::<f64>().unwrap());
                 ch.param_bin = true;
             }
             continue;
@@ -616,14 +781,18 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
                     ch.stops.push(crash(l.number, l.words[0].columns(), e));
                 } else if let Some(bad) = bad_range(l.w(n - 1)).filter(|_| has_range) {
                     ch.stops.push(stop(l.number, Some(l.words[5].columns()), format!("\"{bad}\" is not a number (boost::bad_lexical_cast)")));
+                } else {
+                    set_later.insert(l.w(0).to_string(), l.w(4).parse::<f64>().unwrap());
                 }
             } else if n == 6 && !has_range {
                 if let Some((at, e)) = rate_params.formula(l.w(0), l.w(4), l.w(5)) {
                     ch.stops.push(crash(l.number, l.words[at].columns(), e));
                 }
             } else if n == 5 && from_workspace {
-                if let Some(e) = rate_params.import(l.w(0), l.w(4), reader.files) {
-                    ch.stops.push(crash(l.number, l.words[4].columns(), e));
+                match rate_params.import(l.w(0), l.w(4), reader.files) {
+                    Err(e) => ch.stops.push(crash(l.number, l.words[4].columns(), e)),
+                    Ok(Some(note)) => ch.notes.push(not_read(l.number, l.words[4].columns(), note)),
+                    Ok(None) => {}
                 }
             }
             continue;
@@ -675,6 +844,7 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
                 asymm: false,
                 shape_u: None,
                 shape_d: None,
+                unknown: None,
                 line: l.number,
                 columns: word.columns(),
             };
@@ -701,10 +871,10 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
             } else if kind == "shape?" {
                 let loaded = reader.load_syst(&mut s);
                 if loaded.is_err() || s.shape_u.is_none() || s.shape_d.is_none() {
+                    // an lnN, with the numbers loading left: the card's, or for three RooDataHists their ratios
                     s.kind = "lnN".into();
                     s.shape_u = None;
                     s.shape_d = None;
-                    (s.value_d, s.value_u) = (d, u);
                 } else {
                     s.kind = "shape".into();
                     match word.text.parse::<f64>() {
@@ -727,28 +897,57 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
         if bin_names.len() == 1 {
             let bin = bin_names.iter().next().unwrap().clone();
             match load_observation(&mut reader, &bin) {
-                Ok(()) => ch.obs_bins.push(bin),
+                Ok(note) => {
+                    ch.notes.extend(note.map(|e| not_read(l.number, l.words[1].columns(), e)));
+                    ch.obs_bins.push(bin);
+                }
                 Err(e) => ch.stops.push(stop(l.number, Some(l.words[1].columns()), e)),
             }
         } else {
             ch.stops.push(stop(l.number, None, "\"Input card specifies a single observation entry without a bin, but multiple bins defined elsewhere\"".into()));
         }
     }
+    // `Process::rate()`: the rate times the `_norm` variable, as the last line of its name left it
+    for p in &mut ch.procs {
+        if let Some((name, value, min, max)) = &p.norm {
+            let v = match set_later.get(name) {
+                Some(&x) if x < *min => *min,
+                Some(&x) if x > *max => *max,
+                Some(&x) => x,
+                None => *value,
+            };
+            p.rate *= v;
+        }
+    }
     ch
 }
 
-/// `LoadShapes(Observation*)`, for what it can throw.
-fn load_observation(reader: &mut Reader, bin: &str) -> Result<(), String> {
+/// `LoadShapes(Observation*)`, for what it can throw: a histogram that is not there, or a workspace without a
+/// dataset of that name (`RooAbsData not found in workspace`; allowing missing shapes does not cover this one).
+/// `Ok(Some)` is why that could not be checked.
+fn load_observation(reader: &mut Reader, bin: &str) -> Result<Option<String>, String> {
     if reader.mappings.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let i = resolve(&reader.rules, "data_obs", bin).ok_or_else(|| format!("no shapes line for ({bin}, data_obs): \"Valid mapping not found\""))?;
     let m = &reader.mappings[i];
-    if m.fake || !m.is_hist() {
-        return Ok(());
+    if m.fake {
+        return Ok(None);
     }
     let name = subst(&m.pattern, bin, "data_obs", &reader.mass);
-    reader.th1(i, &name).map(|_| ())
+    if m.is_pdf() {
+        let Some(read) = reader.ws(i, false) else { return Ok(None) };
+        reader.obs_ws_bins.insert(bin.to_string());
+        return match read.as_ref() {
+            Ok(w) if w.data(object(&name)).is_none() => Err(format!("\"RooAbsData not found in workspace\" ({} in {})", object(&name), w.w.name)),
+            Ok(_) => Ok(None),
+            Err(e) => Ok(Some(format!("whether the workspace holds {} for data_obs in {bin} is not known: hep-root does not read it ({e})", object(&name)))),
+        };
+    }
+    if !m.is_hist() {
+        return Ok(None);
+    }
+    reader.th1(i, &name).map(|_| None)
 }
 
 /// A crash of CombineHarvester while it reads the card (a null pointer, an exception nobody catches).
@@ -799,24 +998,38 @@ fn expand(path: &str) -> Option<String> {
     Some(out)
 }
 
-/// `RooWorkspace::import("<spec>:<name>")` for a `rateParam` or `extArg` given as `file:workspace`: the whole must
-/// be `filename:wsname:objname`, the file is opened as written (so from the working directory, with `$NAME` taken
-/// from the environment) and must hold a `RooWorkspace` of that name. `Err` is ROOT's reason. Whether the workspace
-/// holds the object is not checked.
-fn import_from_workspace(spec: &str, files: &mut Files) -> Result<(), String> {
+/// `RooWorkspace::import("<spec>:<name>")` for a `rateParam` or `extArg` given as `file:workspace`, and the
+/// `RooAbsArg` CombineHarvester then takes from `_rateParams` under `name`: the whole must be
+/// `filename:wsname:objname`, the file is opened as written (so from the working directory, with `$NAME` taken
+/// from the environment), it must hold a `RooWorkspace` of that name, and that must own a node called `name` (a
+/// dataset of that name is imported as data, which leaves no `RooAbsArg` of the name). `Err` is ROOT's reason, or
+/// why the pointer CombineHarvester uses is null; `Ok(Some)` is why the object could not be looked for.
+fn import_from_workspace(spec: &str, name: &str, files: &mut Files) -> Result<Option<String>, String> {
     let tokens: Vec<&str> = spec.split(':').collect();
     let [file, workspace] = tokens[..] else {
         return Err(format!("\"ERROR in file specification, expecting 'filename:wsname:objname'\": {spec} is not file:workspace"));
     };
     if file.starts_with('~') && !file.starts_with("~/") {
-        return Ok(()); // another user's home directory: not looked up
+        return Ok(Some(format!("{file} is in another user's home directory, which is not looked up")));
     }
     let Some(path) = expand(file) else { return Err(format!("\"ERROR opening file {file}\": a variable in it is not set")) };
-    match files.class_of(Path::new(&path), workspace) {
+    match files.workspace(Path::new(&path), workspace) {
         Err(_) => Err(format!("\"ERROR opening file {file}\", which is looked for from the working directory, not from the card's")),
-        Ok(Some(class)) if class == "RooWorkspace" => Ok(()),
-        Ok(_) => Err(format!("\"No object named {workspace} in file {file} or object is not a RooWorkspace\"")),
+        Ok(None) => Err(format!("\"No object named {workspace} in file {file} or object is not a RooWorkspace\"")),
+        Ok(Some(read)) => match read.as_ref() {
+            Ok(w) if w.arg(name).is_some() => Ok(None),
+            Ok(w) => match w.data(name) {
+                Some(d) => Err(format!("{name} in workspace {workspace} in file {file} is a {}, a dataset: RooWorkspace::import takes it as data (and refuses RecycleConflictNodes), which leaves no RooAbsArg of that name, and the null pointer CombineHarvester then asks for is used", d.class_name)),
+                None => Err(format!("\"No RooAbsArg or RooAbsData object named {name} in workspace {workspace} in file {file}\", and the null pointer that leaves is used")),
+            },
+            Err(e) => Ok(Some(format!("whether workspace {workspace} in {file} holds {name} is not known: hep-root does not read it ({e})"))),
+        },
     }
+}
+
+/// A `workspaceNotEvaluated` finding at a word of the card.
+fn not_read(line: usize, columns: (usize, usize), what: String) -> Finding {
+    Finding::new("workspaceNotEvaluated", Severity::Info, format!("{what}; the official checks go on as if CombineHarvester got past it")).line(line).columns(columns)
 }
 
 /// What the `_rateParams` workspace holds under a name.
@@ -864,14 +1077,15 @@ impl RateParams {
 
     /// `SetupRateParamWspObj(name, spec)`: the import, whose outcome CombineHarvester does not look at, and then
     /// the object it expects to have: after a failed import that is a null pointer, unless the name was there
-    /// before. `Some` is why it crashes.
-    fn import(&mut self, name: &str, spec: &str, files: &mut Files) -> Option<String> {
-        match import_from_workspace(spec, files) {
-            Ok(()) => {
+    /// before. `Err` is why it crashes, `Ok(Some)` why that could not be told.
+    fn import(&mut self, name: &str, spec: &str, files: &mut Files) -> Result<Option<String>, String> {
+        match import_from_workspace(spec, name, files) {
+            Ok(note) => {
                 self.imported(name);
-                None
+                Ok(note)
             }
-            Err(e) => (!self.held.contains_key(name)).then_some(e),
+            Err(_) if self.held.contains_key(name) => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
@@ -1124,14 +1338,16 @@ pub fn checks(ch: &Ch, o: &Options) -> Vec<Finding> {
         );
     }
 
-    // a rate that only a RooWorkspace knows: taken as not zero below, and its channel's signals are not compared
-    for p in ch.procs.iter().filter(|p| !p.rate_known) {
+    // what of a RooWorkspace is not known here: a process is taken as not empty (so its systematics are checked)
+    // and its channel's signals are not compared; a systematic whose numbers are not known is not checked
+    for p in ch.procs.iter() {
+        let Some(why) = &p.unknown else { continue };
         out.push(
             Finding::new(
                 "workspaceNotEvaluated",
                 Severity::Info,
                 format!(
-                    "{} in {} is in a RooWorkspace, which is not read here: CombineHarvester takes its rate from there (a RooDataHist's sum of entries, or the card's rate times the pdf's _norm), so emptyProcessShape for it and smallSignalProc for the signals of {} were not checked",
+                    "the rate CombineHarvester gives {} in {} is not known here: {why}; so emptyProcessShape for it and smallSignalProc for the signals of {} were not checked, and its systematics were checked as if it were not empty",
                     p.process, p.bin, p.bin
                 ),
             )
@@ -1141,14 +1357,19 @@ pub fn checks(ch: &Ch, o: &Options) -> Vec<Finding> {
             .columns(p.columns),
         );
     }
+    for s in ch.systs.iter() {
+        let Some(why) = &s.unknown else { continue };
+        out.push(syst_finding("workspaceNotEvaluated", Severity::Info, s, format!("{} on {} in {}: {why}; so emptySystematicShape and largeNormEff were not checked for it", s.name, s.process, s.bin)));
+    }
+    let unknown = |s: &Syst| s.unknown.is_some();
 
     // CheckEmptyShapes
-    let empty: Vec<&Proc> = ch.procs.iter().filter(|p| p.rate_known && p.rate == 0.0).collect();
+    let empty: Vec<&Proc> = ch.procs.iter().filter(|p| p.unknown.is_none() && p.rate == 0.0).collect();
     for p in &empty {
         out.push(Finding::new("emptyProcessShape", Severity::Warning, format!("{} in {} has zero yield", p.process, p.bin)).channel(&p.bin).process(&p.process).line(p.line).columns(p.columns));
     }
     let of_empty = |s: &Syst| empty.iter().any(|p| p.bin == s.bin && p.process == s.process && p.signal == s.signal);
-    for s in ch.systs.iter().filter(|s| !of_empty(s) && s.kind == "shape" && (s.value_u == 0.0 || s.value_d == 0.0)) {
+    for s in ch.systs.iter().filter(|s| !of_empty(s) && !unknown(s) && s.kind == "shape" && (s.value_u == 0.0 || s.value_d == 0.0)) {
         let which = match (s.value_u == 0.0, s.value_d == 0.0) {
             (true, true) => "Up and Down templates",
             (true, false) => "Up template",
@@ -1162,7 +1383,7 @@ pub fn checks(ch: &Ch, o: &Options) -> Vec<Finding> {
     }
     // CheckNormEff: both sides for shape, only value_u for lnN
     let t = o.check_uncert_over;
-    for s in ch.systs.iter().filter(|s| !of_empty(s)) {
+    for s in ch.systs.iter().filter(|s| !of_empty(s) && !unknown(s)) {
         let large = (s.kind == "shape" && ((s.value_u - 1.0).abs() > t || (s.value_d - 1.0).abs() > t)) || (s.kind == "lnN" && (s.value_u - 1.0).abs() > t);
         if large {
             let effect = if s.kind == "shape" { format!("x{} (Up) and x{} (Down)", g(s.value_u, 4), g(s.value_d, 4)) } else { format!("x{}", g(s.value_u, 4)) };
@@ -1176,7 +1397,7 @@ pub fn checks(ch: &Ch, o: &Options) -> Vec<Finding> {
     // CheckSmallSignals
     for &b in &bins {
         let signals: Vec<&Proc> = ch.procs.iter().filter(|p| p.bin == b && p.signal).collect();
-        if signals.iter().any(|p| !p.rate_known) {
+        if signals.iter().any(|p| p.unknown.is_some()) {
             continue;
         }
         let total = ch.rate(signals.iter().copied());

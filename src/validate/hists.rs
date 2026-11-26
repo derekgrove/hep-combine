@@ -1,5 +1,5 @@
-//! The histograms of the shapes files, read once, and a small model of ROOT's `TH1` for the operations
-//! CombineHarvester applies to them.
+//! The histograms and RooWorkspaces of the shapes files, each read once, and a small model of ROOT's `TH1` for the
+//! operations CombineHarvester applies to the histograms.
 //!
 //! The official checks compare numbers that CombineHarvester gets after a chain of `TH1` operations (normalise at
 //! import, copy into a `TH1F`, zero the negative bins, scale by the rate, add the processes), and some of their
@@ -10,9 +10,11 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use hep_root::file::{latest_cycles, Key};
-use hep_root::{BinErrorOption, LocalFile, RootFile};
+use hep_root::streamer_info::ElementKind;
+use hep_root::{BinErrorOption, Dataset, LocalFile, Node, RootFile, Workspace};
 
 /// The class of a one-dimensional histogram, by what a cell holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,11 +222,53 @@ struct Opened {
     directories: HashMap<String, HashMap<String, Key>>,
 }
 
+/// A `RooWorkspace` as hep-root reads it (nothing in it is evaluated), with the base classes of every class the
+/// file's streamer infos describe, so that what `RooWorkspace::function` and `dynamic_cast` would accept can be told.
+#[derive(Debug)]
+pub struct Ws {
+    pub w: Workspace,
+    bases: HashMap<String, Vec<String>>,
+}
+
+impl Ws {
+    /// Whether `class` is `base` or derives from it, by the file's streamer infos; `None` when a class on the way
+    /// is not described there.
+    pub fn is_a(&self, class: &str, base: &str) -> Option<bool> {
+        if class == base {
+            return Some(true);
+        }
+        let mut known = true;
+        for b in self.bases.get(class)? {
+            match self.is_a(b, base) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => known = false,
+            }
+        }
+        known.then_some(false)
+    }
+
+    /// `RooWorkspace::data(name)`: a dataset of the workspace (not an embedded one).
+    pub fn data(&self, name: &str) -> Option<&Dataset> {
+        self.w.datasets.iter().find(|d| d.name == name)
+    }
+
+    /// `RooWorkspace::arg(name)`: a node the workspace owns (a pdf, a function, a variable, a category).
+    pub fn arg(&self, name: &str) -> Option<&Node> {
+        self.w.nodes.iter().find(|n| n.name == name)
+    }
+}
+
+/// What reading a `RooWorkspace` gave: the workspace, or why hep-root could not read it (a class or layout it does
+/// not read, for instance).
+pub type WsRead = Rc<Result<Ws, String>>;
+
 /// Every shapes file a card names, each opened once, and every object looked up, each read once.
 #[derive(Default)]
 pub struct Files {
     opened: HashMap<PathBuf, Result<Opened, String>>,
     cache: HashMap<(PathBuf, String), Fetched>,
+    workspaces: HashMap<(PathBuf, String), WsRead>,
 }
 
 impl Files {
@@ -249,6 +293,33 @@ impl Files {
     pub fn class_of(&mut self, path: &Path, name: &str) -> Result<Option<String>, String> {
         let opened = self.open(path)?;
         Ok(key(opened, name)?.map(|k| k.class_name))
+    }
+
+    /// The `RooWorkspace` `name` (`dir/sub/w`) of the file at `path`, read once: `Ok(None)` when the file has no
+    /// `RooWorkspace` of that name, `Err` when the file does not open or the directory cannot be read (as
+    /// [`Files::class_of`]).
+    pub fn workspace(&mut self, path: &Path, name: &str) -> Result<Option<WsRead>, String> {
+        let k = (path.to_path_buf(), name.to_string());
+        if let Some(w) = self.workspaces.get(&k) {
+            return Ok(Some(w.clone()));
+        }
+        if self.class_of(path, name)?.as_deref() != Some("RooWorkspace") {
+            return Ok(None);
+        }
+        let opened = self.open(path)?;
+        let read = (|| {
+            let w = opened.file.workspace_at(name.trim_matches('/'))?;
+            let mut bases: HashMap<String, Vec<String>> = HashMap::new();
+            for info in opened.file.streamer_infos()? {
+                let of = info.elements.iter().filter(|e| e.kind == ElementKind::Base).map(|e| e.name.clone());
+                bases.entry(info.class).or_default().extend(of);
+            }
+            Ok::<_, hep_root::Error>(Ws { w, bases })
+        })()
+        .map_err(|e| e.to_string());
+        let read = Rc::new(read);
+        self.workspaces.insert(k, read.clone());
+        Ok(Some(read))
     }
 
     fn open(&mut self, path: &Path) -> Result<&mut Opened, String> {

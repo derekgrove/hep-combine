@@ -925,25 +925,168 @@ fn official_stops_on_rate_parameters() {
     assert!(found[1].1.contains("Systematic type extArg not supported"), "{}", found[1].1);
 }
 
-/// Processes whose shapes are in a RooWorkspace. CombineHarvester takes the rate of a RooDataHist from its sum of
-/// entries, not from the rate line: in ws.root 6.5 for sig and 0.001 for sigtiny, so ValidateDatacards.py reports
-/// sigtiny as a small signal. The workspace is not read here: each process is named as not evaluated, and nothing
-/// is worked out from the -1 of the rate line (which would make a signal of rate -1 among -2).
+/// Processes whose shapes are in a RooWorkspace, read with hep-root. CombineHarvester takes the rate of a RooDataHist
+/// from its sum of entries, not from the rate line (its -1 included): in ws.root 6.5 for sig and 0.001f summed in
+/// double for sigtiny, so ValidateDatacards.py reports sigtiny as a small signal. An extArg of that workspace is taken
+/// from the copy the shapes line loaded, wherever the tool is run from.
 #[test]
-fn processes_in_a_workspace_are_not_evaluated() {
+fn processes_in_a_workspace_take_its_rates() {
     let text = "imax *\njmax *\nkmax *\nshapes * * ws.root w:$PROCESS\nbin ok\nobservation -1\nbin ok ok ok\nprocess sig sigtiny bkg\nprocess 0 -1 1\nrate -1 -1 -1\n";
-    let r = run(&card_ws("ws_processes", text));
-    assert_eq!(at(&r, "workspaceNotEvaluated"), [t("ok", "sig", ""), t("ok", "sigtiny", ""), t("ok", "bkg", "")]);
-    assert!(r.of("workspaceNotEvaluated").all(|f| f.severity == Severity::Info && f.at.line == Some(10)));
-    assert_eq!(r.to_official_json(), "null\n");
-    assert!(!r.shape_card);
-    assert_eq!(count(&r, "officialToolStops"), 0);
-    // an extArg of that workspace is taken from the copy the shapes line loaded, wherever the tool is run from
-    let r = run(&card_ws("ws_ext_arg", &format!("{text}alpha extArg ws.root:w\n")));
-    assert_eq!(count(&r, "officialToolStops"), 0);
+    let small = json!({"smallSignalProc": {"ok": {"sigtiny": {"procrate": 0.0010000000474974513, "sigrate_tot": 6.5010000000474975}}}});
+    for (name, tail) in [("ws_processes", ""), ("ws_ext_arg", "alpha extArg ws.root:w\n")] {
+        let r = run(&card_ws(name, &format!("{text}{tail}")));
+        assert_eq!(r.official_value(), small, "{name}");
+        assert_eq!((count(&r, "workspaceNotEvaluated"), count(&r, "officialToolStops"), r.shape_card), (0, 0, false), "{name}: {:#?}", r.findings);
+    }
     // a name that is no RooWorkspace in the file stops the tool at the shapes line
     let r = run(&card_ws("ws_other_name", &text.replace("w:$PROCESS", "v:$PROCESS")));
     let f: Vec<_> = r.of("officialToolStops").collect();
     assert_eq!((f.len(), f[0].at.line), (1, Some(4)));
     assert!(f[0].message.contains("Workspace not found in file"), "{}", f[0].message);
+}
+
+/// `card`, with ws_pdf.root and ws_unread.root (tests/vectors/validate/make_pdf_workspace_fixture.C) next to it.
+fn card_pdf(name: &str, text: &str) -> String {
+    let path = card(name, text);
+    for f in ["ws_pdf.root", "ws_unread.root"] {
+        std::fs::copy(vectors(f), PathBuf::from(&path).with_file_name(f)).unwrap();
+    }
+    path
+}
+
+const WS_HEAD: &str = "imax *\njmax *\nkmax *\n";
+
+/// A card of ws_pdf.root: the shapes lines, then one channel `ok` with these processes (the first a signal of id 0,
+/// the last a background, those between signals of ids -1, -2, ...) and rates.
+fn pdf_card(name: &str, shapes: &str, procs: &[&str], rates: &[&str], tail: &str) -> Report {
+    let n = procs.len();
+    let ids: Vec<String> = (0..n).map(|i| if i + 1 == n { "1".to_string() } else { format!("-{i}") }).collect();
+    let ids: Vec<String> = ids.into_iter().map(|i| if i == "-0" { "0".into() } else { i }).collect();
+    let text = format!("{WS_HEAD}{shapes}bin ok\nobservation -1\nbin {}\nprocess {}\nprocess {}\nrate {}\n{tail}", vec!["ok"; n].join(" "), procs.join(" "), ids.join(" "), rates.join(" "));
+    run(&card_pdf(name, &text))
+}
+
+fn small(process: &str, procrate: f64, total: f64) -> serde_json::Value {
+    json!({"smallSignalProc": {"ok": {process: {"procrate": procrate, "sigrate_tot": total}}}})
+}
+
+/// The rate CombineHarvester gives a process of a workspace (`LoadShapes(Process*)`, `Process::rate()`), each case
+/// a card ValidateDatacards.py was run on with these results:
+/// - a pdf keeps the rate line's value (-1 too), times the value of a RooRealVar `<pdf>_norm` (looked up even when
+///   the pdf itself is not there, which is allowed); a RooDataHist's sum of entries, a RooDataSet's (its entries
+///   without weights) is multiplied by its `_norm` the same way;
+/// - a `param` or `rateParam` line named after that variable sets it (`Parameter::set_val`), clipped to its range,
+///   an `extArg` line, read before the processes, does not;
+/// - with a systematics pattern on its shapes line a pdf's normalisation is looked for under that pattern instead,
+///   `$SYSTEMATIC` left in it, so not found;
+/// - a RooRealVar of the name is a "pdf" too, a RooCategory is nothing, and `$MASS` in the name is the mass.
+#[test]
+fn rates_of_workspace_processes() {
+    let w = "shapes * * ws_pdf.root w:$PROCESS\n";
+    let pdfs = ["sig2pdf", "sigpdf", "bkgpdf"];
+    let one = ["1", "1", "1"];
+    assert_eq!(pdf_card("wp_norm", w, &pdfs, &one, "").official_value(), small("sigpdf", 0.0001, 6.0001));
+    assert_eq!(pdf_card("wp_norm_param", w, &pdfs, &one, "sigpdf_norm param 0.3 0.1\n").to_official_json(), "null\n");
+    assert_eq!(pdf_card("wp_norm_rate_param", w, &pdfs, &one, "sigpdf_norm rateParam ok bkgpdf 0.3\n").to_official_json(), "null\n");
+    assert_eq!(pdf_card("wp_norm_ext_arg", w, &pdfs, &one, "sigpdf_norm extArg 0.3\n").official_value(), small("sigpdf", 0.0001, 6.0001));
+    let clip = pdf_card("wp_norm_clipped", w, &["sig2pdf", "sigclip", "bkgpdf"], &one, "sigclip_norm param 0.5 0.1\n");
+    assert_eq!(clip.official_value(), small("sigclip", 0.0003, 6.0003));
+    assert_eq!(pdf_card("wp_rate_minus", w, &pdfs, &["-1", "-1", "-1"], "").official_value(), small("sig2pdf", -6.0, -6.0001));
+    let patterned = "shapes * * ws_pdf.root w:$PROCESS w:$PROCESS_$SYSTEMATIC\n";
+    assert_eq!(pdf_card("wp_norm_pattern", patterned, &pdfs, &one, "").to_official_json(), "null\n");
+    assert_eq!(pdf_card("wp_missing_norm", w, &["sig", "ghost", "bkg"], &["1", "1", "1"], "").to_official_json(), "null\n");
+    assert_eq!(pdf_card("wp_datahist_norm", w, &["sig", "sigx", "bkg"], &one, "").official_value(), small("sigx", 0.002, 6.502));
+    let ds = pdf_card("wp_dataset", w, &["sig", "sigds", "sigx", "bkg"], &["1", "1", "1", "1"], "");
+    assert_eq!(ds.official_value(), small("sigx", 0.002, 9.502));
+    let r = pdf_card("wp_variable_category", w, &["sig", "sigvar", "cat", "bkg"], &["1", "0.001", "0.002", "1"], "");
+    let both = json!({"smallSignalProc": {"ok": {"cat": {"procrate": 0.002, "sigrate_tot": 6.503}, "sigvar": {"procrate": 0.001, "sigrate_tot": 6.503}}}});
+    assert_eq!(r.official_value(), both);
+    let mass = "shapes sigm * ws_pdf.root w:sig$MASS\nshapes * * ws_pdf.root w:$PROCESS\n";
+    let r = pdf_card("wp_mass", mass, &["sig2pdf", "sigm", "bkg"], &["1", "0.001", "1"], "");
+    // there is no sig120: the card's rate stays
+    assert_eq!(r.official_value(), small("sigm", 0.001, 6.001));
+    for r in [&clip, &ds] {
+        assert_eq!((count(r, "workspaceNotEvaluated"), count(r, "officialToolStops")), (0, 0), "{:#?}", r.findings);
+    }
+}
+
+/// The `value_u` and `value_d` of a shape systematic on a process of a workspace (`LoadShapes(Systematic*)`,
+/// `Systematic::set_data`): the nominal and the Up and Down RooDataHists are taken from the workspace of the
+/// systematics pattern, the ratios of their sums of entries set both; without a pattern nothing is found (allowed) and
+/// the card's 1 and 0 stay, so the Down side is empty; `shape?` becomes an lnN with the ratios.
+#[test]
+fn shape_systematics_of_workspace_processes() {
+    let patterned = "shapes * * ws_pdf.root w:$PROCESS w:$PROCESS_$SYSTEMATIC\n";
+    let r = pdf_card("wp_shape_ratios", patterned, &["sig", "bkg"], &["1", "1"], "big shape - 1\n");
+    assert_eq!(r.official_value(), json!({"largeNormEff": {"big": {"ok": {"bkg": {"value_d": 0.5, "value_u": 1.5}}}}}));
+    let r = pdf_card("wp_shapeq_ratios", patterned, &["sig", "bkg"], &["1", "1"], "big shape? - 1\n");
+    assert_eq!(r.official_value(), json!({"largeNormEff": {"big": {"ok": {"bkg": {"value_d": 0.5, "value_u": 1.5}}}}}));
+    let r = pdf_card("wp_shape_zero_up", patterned, &["sig", "bkg"], &["1", "1"], "zero shape - 1\n");
+    let zero = json!({"bkg": {"value_d": 0.5, "value_u": 0.0}});
+    assert_eq!(r.official_value(), json!({"emptySystematicShape": {"zero": {"ok": zero}}, "largeNormEff": {"zero": {"ok": zero}}}));
+    let r = pdf_card("wp_shape_no_pattern", "shapes * * ws_pdf.root w:$PROCESS\n", &["sig", "bkg"], &["1", "1"], "big shape - 1\n");
+    let card_numbers = json!({"bkg": {"value_d": 0.0, "value_u": 1.0}});
+    assert_eq!(r.official_value(), json!({"emptySystematicShape": {"big": {"ok": card_numbers}}, "largeNormEff": {"big": {"ok": card_numbers}}}));
+    // the nominal comes from the systematics' workspace too: 57 and 19 over wsys's 76
+    let r = pdf_card("wp_shape_other_workspace", "shapes * * ws_pdf.root w:$PROCESS wsys:$PROCESS_$SYSTEMATIC\n", &["sig", "bkg"], &["1", "1"], "big shape - 1\n");
+    assert_eq!(r.official_value(), json!({"largeNormEff": {"big": {"ok": {"bkg": {"value_d": 0.25, "value_u": 0.75}}}}}));
+}
+
+/// Where CombineHarvester stops on a workspace: a data_obs that is not a dataset of it (an embedded one is not seen,
+/// a pdf is no data), a systematics pattern whose workspace is not in the file (or that has no `:`, which names the
+/// workspace ""), and a `rateParam` or `extArg` whose object the workspace does not own as a RooAbsArg (a dataset is
+/// imported as data and leaves none). Each is a card ValidateDatacards.py stopped or crashed on.
+#[test]
+fn official_stops_on_workspaces() {
+    let w = "shapes * * ws_pdf.root w:$PROCESS\n";
+    let cases: Vec<(&str, String, &str, usize, &str)> = vec![
+        ("wp_data_missing", format!("shapes data_obs * ws_pdf.root w:nodata\n{w}"), "", 7, "RooAbsData not found in workspace"),
+        ("wp_data_embedded", format!("shapes data_obs * ws_pdf.root w:data_emb\n{w}"), "", 7, "RooAbsData not found in workspace"),
+        ("wp_data_pdf", format!("shapes data_obs * ws_pdf.root w:sigpdf\n{w}"), "", 7, "RooAbsData not found in workspace"),
+        ("wp_syst_no_colon", "shapes * * ws_pdf.root w:$PROCESS $PROCESS_$SYSTEMATIC\n".into(), "", 4, "Workspace not found in file"),
+        ("wp_syst_missing", "shapes * * ws_pdf.root w:$PROCESS nows:$PROCESS_$SYSTEMATIC\n".into(), "", 4, "Workspace not found in file"),
+        ("wp_rate_param_missing", w.into(), "beta rateParam ok bkg tests/vectors/validate/ws_pdf.root:w\n", 11, "No RooAbsArg or RooAbsData object named beta"),
+        ("wp_rate_param_dataset", w.into(), "sig rateParam ok bkg tests/vectors/validate/ws_pdf.root:w\n", 11, "is a RooDataHist"),
+        ("wp_ext_arg_missing", w.into(), "e2 extArg tests/vectors/validate/ws_pdf.root:w\n", 11, "No RooAbsArg or RooAbsData object named e2"),
+        // the workspace the shapes line loaded does not have it: imported from the file as written after all, which
+        // is looked for from the working directory (the package root, for cargo)
+        ("wp_ext_arg_missing_store", w.into(), "e2 extArg ws_pdf.root:w\n", 11, "ERROR opening file ws_pdf.root"),
+    ];
+    for (name, shapes, tail, line, why) in &cases {
+        let r = pdf_card(name, shapes, &["sig", "bkg"], &["1", "1"], tail);
+        let f: Vec<_> = r.of("officialToolStops").collect();
+        assert!(!f.is_empty(), "{name}: no stop");
+        assert_eq!(f[0].at.line, Some(*line), "{name}: {}", f[0].message);
+        assert!(f[0].message.contains(why), "{name}: {}", f[0].message);
+    }
+    // what the workspace does own: a variable, from the file or from the copy a shapes line loaded
+    for (name, tail) in [("wp_rate_param_var", "alpha rateParam ok bkg tests/vectors/validate/ws_pdf.root:w\n"), ("wp_ext_arg_var", "alpha extArg ws_pdf.root:w\n")] {
+        let r = pdf_card(name, w, &["sig", "bkg"], &["1", "1"], tail);
+        assert_eq!(count(&r, "officialToolStops"), 0, "{name}: {:#?}", r.findings);
+    }
+}
+
+/// What is not worked out from a workspace is said, never guessed: a workspace hep-root does not read (ws_unread.root,
+/// a RooRealVar with a RooParamBinning), a normalisation that is a function, a "pdf" that is a function of the
+/// observable (CombineHarvester multiplies the rate by its integral). Each is a `workspaceNotEvaluated` info naming
+/// the reason, and the checks that need the number are skipped: ValidateDatacards.py writes nothing on the first two
+/// cards below, and on the third reports sigfun (rate 1 times the integral 0.001) as a small signal, which is not
+/// reported here.
+#[test]
+fn what_is_not_read_in_a_workspace_is_said() {
+    let r = pdf_card("wp_unread", "shapes * * ws_unread.root w:$PROCESS\n", &["sig", "bkg"], &["1", "1"], "alpha extArg ws_unread.root:w\n");
+    assert_eq!((r.to_official_json().as_str(), count(&r, "officialToolStops")), ("null\n", 0));
+    let notes: Vec<_> = r.of("workspaceNotEvaluated").collect();
+    // data_obs, the extArg, both processes
+    assert_eq!(notes.len(), 4, "{notes:#?}");
+    assert!(notes.iter().all(|f| f.severity == Severity::Info && f.message.contains("RooParamBinning")), "{notes:#?}");
+    assert_eq!(at(&r, "workspaceNotEvaluated")[2..], [t("ok", "sig", ""), t("ok", "bkg", "")]);
+    let r = pdf_card("wp_norm_formula", "shapes * * ws_pdf.root w:$PROCESS\n", &["sig2pdf", "sigform", "bkgpdf"], &["1", "1", "1"], "");
+    assert_eq!(r.to_official_json(), "null\n");
+    let notes: Vec<_> = r.of("workspaceNotEvaluated").collect();
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].message.contains("sigform_norm is a RooFormulaVar"), "{}", notes[0].message);
+    let r = pdf_card("wp_function", "shapes * * ws_pdf.root w:$PROCESS\n", &["sig", "sigfun", "bkg"], &["1", "1", "1"], "");
+    assert_eq!(r.to_official_json(), "null\n");
+    assert_eq!(at(&r, "workspaceNotEvaluated"), [t("ok", "sigfun", "")]);
 }
