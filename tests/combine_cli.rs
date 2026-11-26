@@ -313,9 +313,9 @@ fn fit_diagnostics_shapes_hold_the_yields_with_errors_only_when_asked() {
                         assert_eq!(h.values(), values, "{what}");
                         assert_eq!(h.sumw2.len(), n + 2, "{what}: Sumw2 is always kept");
                         if uncertainties {
-                            for (k, (e, want)) in h.errors().iter().zip(err_bins).enumerate() {
-                                // the toys' sums may round differently from one run to the next in the last bits
-                                assert!((e - want[1]).abs() <= 1e-9 * want[1], "{what} bin {k}: {e} vs {}", want[1]);
+                            // the squared toy errors, to the bit: the draws are added up in the same order in any run
+                            for (k, want) in err_bins.iter().enumerate() {
+                                assert_eq!(h.sumw2[k + 1], want[1] * want[1], "{what} bin {k}");
                             }
                         } else {
                             assert!(h.sumw2.iter().all(|&s| s == 0.0), "{what}: no errors without --saveWithUncertainties");

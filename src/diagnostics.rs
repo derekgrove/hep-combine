@@ -223,64 +223,78 @@ pub fn yields(
             .cholesky()
             .ok_or("toys: the covariance is not positive definite")?
             .l();
-        // every draw has its own stream, so the result does not depend on the number of threads
+        // Every draw has its own stream, and the draws are added up in a fixed order: in runs of `RUN` draws, each
+        // run summed in order (the runs in parallel), then the runs one after the other. So the result depends neither
+        // on the number of threads nor on how the work happens to be split among them.
         use rayon::prelude::*;
-        let zero = || (vec![0.0; nu.len()], vec![vec![0.0; nb]; 3]);
-        let (dev_cell, dev) = (0..toys)
-            .into_par_iter()
-            .map(|toy| {
-                let mut rng = Rng::new(seed.wrapping_mul(1_000_003).wrapping_add(toy as u64 + 1));
-                let z: Vec<f64> = (0..free.len()).map(|_| rng.normal(0.0, 1.0)).collect();
-                let mut p = params.to_vec();
-                for (r, &k) in free.iter().enumerate() {
-                    let draw = params[k] + (0..=r).map(|c| l[(r, c)] * z[c]).sum::<f64>();
-                    let (lo, hi) = model.bounds[k];
-                    p[k] = draw.clamp(lo, hi);
-                }
-                let nt = model.cell_yields(&p);
-                // the MC-stat parameters follow the nuisances: each sits at its best value for this draw (fixed at its
-                // constraint's centre pre-fit), and scatters around it. Drawing them around the central fit instead would
-                // lose their correlation with the nuisances, which Combine's joint draw has.
-                let coeff_t = model.cell_coeffs(&p);
-                let nb_t = model.sum_by_bin(nt.iter().copied());
-                let (x_t, t_t) = if prefit {
-                    (vec![0.0; nb], model.mc_error(&coeff_t))
-                } else {
-                    model.bb_profile(&coeff_t, &nb_t)
-                };
-                let dx: Vec<f64> = (0..nb)
-                    .map(|b| {
-                        let z = rng.normal(0.0, 1.0) * s_x[b];
-                        if t[b] > 0.0 { (t_t[b] * (x_t[b] + z) - t[b] * x[b]) / t[b] } else { 0.0 }
-                    })
-                    .collect();
-                let (mut one_cell, mut one) = zero();
+        const RUN: usize = 64;
+        type Squares = (Vec<f64>, Vec<Vec<f64>>);
+        let zero = || -> Squares { (vec![0.0; nu.len()], vec![vec![0.0; nb]; 3]) };
+        let add = |a: &mut Squares, b: &Squares| {
+            a.0.iter_mut().zip(&b.0).for_each(|(x, y)| *x += y);
+            for s in 0..3 {
+                a.1[s].iter_mut().zip(&b.1[s]).for_each(|(x, y)| *x += y);
+            }
+        };
+        let one_toy = |toy: usize| -> Squares {
+            let mut rng = Rng::new(seed.wrapping_mul(1_000_003).wrapping_add(toy as u64 + 1));
+            let z: Vec<f64> = (0..free.len()).map(|_| rng.normal(0.0, 1.0)).collect();
+            let mut p = params.to_vec();
+            for (r, &k) in free.iter().enumerate() {
+                let draw = params[k] + (0..=r).map(|c| l[(r, c)] * z[c]).sum::<f64>();
+                let (lo, hi) = model.bounds[k];
+                p[k] = draw.clamp(lo, hi);
+            }
+            let nt = model.cell_yields(&p);
+            // the MC-stat parameters follow the nuisances: each sits at its best value for this draw (fixed at its
+            // constraint's centre pre-fit), and scatters around it. Drawing them around the central fit instead would
+            // lose their correlation with the nuisances, which Combine's joint draw has.
+            let coeff_t = model.cell_coeffs(&p);
+            let nb_t = model.sum_by_bin(nt.iter().copied());
+            let (x_t, t_t) = if prefit {
+                (vec![0.0; nb], model.mc_error(&coeff_t))
+            } else {
+                model.bb_profile(&coeff_t, &nb_t)
+            };
+            let dx: Vec<f64> = (0..nb)
+                .map(|b| {
+                    let z = rng.normal(0.0, 1.0) * s_x[b];
+                    if t[b] > 0.0 { (t_t[b] * (x_t[b] + z) - t[b] * x[b]) / t[b] } else { 0.0 }
+                })
+                .collect();
+            let (mut one_cell, mut one) = zero();
+            for i in 0..nu.len() {
+                let b = model.cell_bin[i];
+                one_cell[i] = (nt[i] - nu[i] + share[i] * t[b] * dx[b]).powi(2);
+            }
+            for (s, which) in Sum::ALL.iter().enumerate() {
+                let (mut toy_sum, mut central) = (vec![0.0; nb], vec![0.0; nb]);
                 for i in 0..nu.len() {
-                    let b = model.cell_bin[i];
-                    one_cell[i] = (nt[i] - nu[i] + share[i] * t[b] * dx[b]).powi(2);
-                }
-                for (s, which) in Sum::ALL.iter().enumerate() {
-                    let (mut toy_sum, mut central) = (vec![0.0; nb], vec![0.0; nb]);
-                    for i in 0..nu.len() {
-                        if which.includes(model.is_signal[i]) {
-                            toy_sum[model.cell_bin[i]] += nt[i];
-                            central[model.cell_bin[i]] += nu[i];
-                        }
-                    }
-                    for b in 0..nb {
-                        let extra = shares[s][b] * t[b] * dx[b];
-                        one[s][b] = (toy_sum[b] + extra - central[b]).powi(2);
+                    if which.includes(model.is_signal[i]) {
+                        toy_sum[model.cell_bin[i]] += nt[i];
+                        central[model.cell_bin[i]] += nu[i];
                     }
                 }
-                (one_cell, one)
+                for b in 0..nb {
+                    let extra = shares[s][b] * t[b] * dx[b];
+                    one[s][b] = (toy_sum[b] + extra - central[b]).powi(2);
+                }
+            }
+            (one_cell, one)
+        };
+        let runs: Vec<Squares> = (0..toys.div_ceil(RUN))
+            .into_par_iter()
+            .map(|run| {
+                let mut sum = zero();
+                for toy in run * RUN..((run + 1) * RUN).min(toys) {
+                    add(&mut sum, &one_toy(toy));
+                }
+                sum
             })
-            .reduce(zero, |mut a, b| {
-                a.0.iter_mut().zip(&b.0).for_each(|(x, y)| *x += y);
-                for s in 0..3 {
-                    a.1[s].iter_mut().zip(&b.1[s]).for_each(|(x, y)| *x += y);
-                }
-                a
-            });
+            .collect();
+        let mut sum = zero();
+        runs.iter().for_each(|run| add(&mut sum, run));
+        let (dev_cell, dev) = sum;
         let n = toys as f64;
         (
             dev_cell.iter().map(|d| (d / n).sqrt()).collect(),

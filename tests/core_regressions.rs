@@ -54,3 +54,26 @@ fn data_obs_bin_count() {
     let e = cardfit::load(&p, "120", &cardfit::quiet).unwrap_err();
     assert!(e.contains("channel odd") && e.contains("2 bins") && e.contains("3"), "{e}");
 }
+
+/// The toy errors of FitDiagnostics do not depend on the threads: the draws are seeded one by one and added up in a
+/// fixed order, so one thread, three and eight give the same bits (2000 draws on a card with shapes and autoMCStats;
+/// 130 draws too, a number that is not a whole number of runs).
+#[test]
+fn toy_errors_are_the_same_on_any_number_of_threads() {
+    let path = format!("{}/tests/vectors/inputs/shape_auto.txt", env!("CARGO_MANIFEST_DIR"));
+    let (_, m) = cardfit::load(&path, "120", &cardfit::quiet).unwrap();
+    for toys in [2000, 130] {
+        let on = |threads: usize| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            pool.install(|| cardfit::diagnostics::fit_diagnostics_with(&m, toys, 123456, false, false, &cardfit::quiet).unwrap())
+        };
+        let one = on(1);
+        for threads in [3, 8] {
+            let many = on(threads);
+            assert_eq!(one.prefit, many.prefit, "{toys} toys, {threads} threads: prefit");
+            assert_eq!(one.fit_b.yields, many.fit_b.yields, "{toys} toys, {threads} threads: fit_b");
+            assert_eq!(one.fit_s.as_ref().unwrap().yields, many.fit_s.as_ref().unwrap().yields, "{toys} toys, {threads} threads: fit_s");
+        }
+        assert!(one.fit_b.yields.bins.iter().all(|b| b.total[1] > 0.0));
+    }
+}
