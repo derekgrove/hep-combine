@@ -87,9 +87,22 @@ fn card_checks(card: &Card, out: &mut Vec<Finding>) {
             }
         };
         let bins = l.h.bins();
-        let nonfinite: Vec<usize> = (1..=bins.len()).filter(|&i| !l.h.content(i).is_finite() || l.h.sumw2.as_ref().is_some_and(|s| !s[i].is_finite())).collect();
+        let nonfinite: Vec<usize> = (1..=bins.len()).filter(|&i| !l.h.content(i).is_finite()).collect();
         if let Some(&first) = nonfinite.first() {
-            out.push(at(Finding::new("nonFinite", Severity::Error, format!("{what} ({}): {} bins with a NaN or infinite content or error, e.g. bin {first}", l.object, nonfinite.len())).bin(first)).integer("bins", nonfinite.len() as i64));
+            out.push(at(Finding::new("nonFinite", Severity::Error, format!("{what} ({}): {} bins with a NaN or infinite content, e.g. bin {first}", l.object, nonfinite.len())).bin(first)).integer("bins", nonfinite.len() as i64));
+        }
+        // a finite content with a NaN or infinite error (fSumw2): Combine reads errors only for autoMCStats, and never
+        // those of data_obs (the input file of Combine's own shapes tutorial has such a data_obs bin)
+        let bad_errors: Vec<usize> = (1..=bins.len()).filter(|&i| l.h.content(i).is_finite() && l.h.sumw2.as_ref().is_some_and(|s| !s[i].is_finite())).collect();
+        if let Some(&first) = bad_errors.first() {
+            let (severity, why) = if l.process == "data_obs" {
+                (Severity::Info, "Combine reads only the contents of data_obs, so nothing uses it")
+            } else if card.auto.iter().any(|(pattern, _, _)| fnmatch(pattern, &l.channel)) {
+                (Severity::Error, "autoMCStats builds its parameters from these errors")
+            } else {
+                (Severity::Warning, "Combine uses template errors only with autoMCStats, which this channel does not have")
+            };
+            out.push(at(Finding::new("nonFinite", severity, format!("{what} ({}): {} bins with a NaN or infinite error, e.g. bin {first}; {why}", l.object, bad_errors.len())).bin(first)).integer("bins", bad_errors.len() as i64));
         }
         let negative: Vec<usize> = (1..=bins.len()).filter(|&i| l.h.content(i) < 0.0).collect();
         if let Some(&first) = negative.first() {

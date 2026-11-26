@@ -99,5 +99,13 @@ void make_validate_fixture() {
   put(odd, "nan", {1, std::numeric_limits<double>::quiet_NaN(), 1}, {0.25, 0.25, 0.25});
   put(odd, "zero", {0, 0, 0}, {0, 0, 0});
   put(odd, "short", {1, 1}, {0.25, 0.25});
+
+  // channel nanerr (3 bins): finite contents with a NaN error, in data_obs (as in the input file of Combine's own
+  // shapes tutorial, where nothing reads it) and in a template (read only by autoMCStats)
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  TDirectory *nanerr = f.mkdir("nanerr");
+  put(nanerr, "data_obs", {10, 6, 3}, {nan, 2.5, 1.75});
+  put(nanerr, "sig", {1, 1, 1}, {0.25, 0.25, 0.25});
+  put(nanerr, "bkg", {9, 5, 2}, {0.5, nan, 0.25});
   f.Close();
 }

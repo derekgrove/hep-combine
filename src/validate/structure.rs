@@ -723,22 +723,44 @@ fn names(words: &[Word], process: &str, channel: &str, syst: Option<&str>, mass:
     Some((fill(file), fill(pattern)))
 }
 
+/// Where Combine's `FileCache` (ShapeTools.py) finds a shapes file: the name as given (an absolute path, or one
+/// relative to the working directory) when that exists, otherwise the name relative to the card's directory. A file
+/// found nowhere is named relative to the card.
+fn shapes_path(base: &Path, file: &str) -> PathBuf {
+    let given = Path::new(file);
+    if given.is_absolute() || given.exists() {
+        given.to_path_buf()
+    } else {
+        base.join(given)
+    }
+}
+
+/// What to add to the message of a shapes file that is not there, when its path is absolute.
+fn absolute_hint(file: &str) -> &'static str {
+    if Path::new(file).is_absolute() {
+        " The path is absolute: shapes files are usually given relative to the card, so the card can move with them."
+    } else {
+        ""
+    }
+}
+
 fn check_shapes(path: &str, o: &Options, shapes: &[(usize, Vec<Word>)], card: &mut Card, auto_lines: &[(usize, String, Option<bool>, i64)], files: &mut Files, out: &mut Out) {
     let base = Path::new(path).parent().unwrap_or(Path::new("")).to_path_buf();
     let rules: Vec<(String, String)> = shapes.iter().map(|(_, w)| (w[1].text.clone(), w[2].text.clone())).collect();
     let mut reported_files: HashSet<PathBuf> = HashSet::new();
     let mut reported_ws: HashSet<usize> = HashSet::new();
-    let hist_mode = |channel: &str| auto_lines.iter().rev().find(|(_, pat, _, _)| fnmatch(pat, channel)).map(|a| a.3);
+    let mut missing_ws_files: HashSet<PathBuf> = HashSet::new();
+    let hist_mode =|channel: &str| auto_lines.iter().rev().find(|(_, pat, _, _)| fnmatch(pat, channel)).map(|a| a.3);
 
     // fetch one object: None (with a finding) when it cannot be had
     let mut fetch = |files: &mut Files, out: &mut Out, rule: usize, file: &str, object: &str, what: &str, f: &dyn Fn(Finding) -> Finding| -> Option<H> {
         let (line, words) = &shapes[rule];
-        let full = if Path::new(file).is_absolute() { PathBuf::from(file) } else { base.join(file) };
+        let full = shapes_path(&base, file);
         match files.get(&full, object) {
             Fetched::Hist(h) => Some(h),
             Fetched::NoFile(e) => {
                 if reported_files.insert(full.clone()) {
-                    let hint = if Path::new(file).is_absolute() { " The path is absolute: shapes files are usually given relative to the card, so the card can move with them." } else { "" };
+                    let hint = absolute_hint(file);
                     let exists = full.exists();
                     let why = if exists { format!("it does not open as a ROOT file ({e})") } else { "it does not exist".to_string() };
                     out.findings.push(Finding::new("missingFile", Severity::Error, format!("shapes file {}: {why}.{hint}", full.display())).line(*line).columns(words[3].columns()));
@@ -782,6 +804,13 @@ fn check_shapes(path: &str, o: &Options, shapes: &[(usize, Vec<Word>)], card: &m
             card.cells[i].shaped = true;
         }
         if words[4].text.contains(':') {
+            // a RooWorkspace (or a data frame): what it holds is not read here, but Combine opens the file whatever it
+            // holds, and stops when it is not there ("Failed to open file")
+            let (file, _) = names(words, &process, &channel, None, &o.mass).unwrap();
+            let full = shapes_path(&base, &file);
+            if !full.exists() && missing_ws_files.insert(full.clone()) {
+                out.findings.push(Finding::new("missingFile", Severity::Error, format!("shapes file {}: it does not exist.{}", full.display(), absolute_hint(&file))).line(shapes[rule].0).columns(words[3].columns()));
+            }
             if reported_ws.insert(rule) {
                 out.findings.push(Finding::new("notSupportedByCardfit", Severity::Info, format!("shapes from a RooWorkspace ({}) are valid for Combine but not supported by cardfit; they are not checked here", words[4].text)).line(shapes[rule].0).columns(words[4].columns()));
             }
@@ -896,7 +925,7 @@ fn check_shapes(path: &str, o: &Options, shapes: &[(usize, Vec<Word>)], card: &m
             for variation in ["Up", "Down"] {
                 let syst = format!("{}{variation}", nu.name);
                 let (file, object) = names(words, &process, &channel, Some(&syst), &o.mass).unwrap();
-                let full = if Path::new(&file).is_absolute() { PathBuf::from(&file) } else { base.join(&file) };
+                let full = shapes_path(&base, &file);
                 // isShapeSystematic looks at the Up template only: without it shape? is an lnN; with it, Down must exist
                 if optional && variation == "Up" && !matches!(files.get(&full, &object), Fetched::Hist(_)) {
                     break;

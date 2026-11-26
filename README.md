@@ -144,7 +144,9 @@ Not yet: `gmM`, `trG`, `unif`, `dFD`, `constr`, `nuisance edit`, discrete profil
 2. **Everything Combine would stop on, all at once**, each finding with its line and columns:
    - bad numbers, header counts, column counts, unknown directives;
    - duplicate or mixed-type nuisances, and `rateParam` / `param` / `group` / `autoMCStats` lines that name nothing;
-   - missing shapes files (with a hint for absolute paths) and missing nominal, Up and Down histograms;
+   - missing shapes files (with a hint for absolute paths), also the file of a RooWorkspace line, looked for as
+     Combine does: the name as given first, then next to the card;
+   - missing nominal, Up and Down histograms;
    - templates with different bin counts in one channel;
    - rate and observation against the integrals, at Combine's 1% and 0.5% tolerances;
    - "Null norm" and "Bogus norm";
@@ -157,7 +159,9 @@ Not yet: `gmM`, `trG`, `unif`, `dFD`, `constr`, `nuisance edit`, discrete profil
      largest; below 1e-3, an uncertainty above about 32 natural units);
    - bins with data, or with signal, but no background;
    - autoMCStats bins with no MC error, and a per-channel preview of the parameters autoMCStats adds;
-   - negative rates, negative bins, and NaN or infinite numbers anywhere;
+   - negative rates, negative bins, and NaN or infinite numbers anywhere. A NaN error on a finite content is an
+     error only where Combine reads it (a template of an autoMCStats channel), a warning on any other template,
+     and a note on `data_obs`, whose errors Combine never reads;
    - non-integer observations, nuisances with no effect, nuisances with identical effects, and near-miss names;
    - `lint`'s four findings, as coded rules.
 

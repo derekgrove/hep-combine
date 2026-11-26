@@ -656,3 +656,55 @@ fn one_word_line_is_ignored() {
     let f = r.of("ignoredLine").next().unwrap();
     assert_eq!((f.severity, f.at.line), (Severity::Warning, Some(14)));
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Review round 2: from running the validator and text2workspace.py on Combine's own benchmark and tutorial cards
+
+/// A NaN error on a finite content. Combine reads the errors of templates only for autoMCStats and never those of
+/// data_obs: the input file of its shapes tutorial (simple-shapes-TH1_input.root) has a NaN in data_obs's fSumw2
+/// and builds. nanerr/data_obs has one in bin 1, nanerr/bkg in bin 2.
+#[test]
+fn nan_errors_matter_only_where_combine_reads_them() {
+    let text = |auto: &str| format!("imax 1\njmax 1\nkmax *\nshapes * * hists.root $CHANNEL/$PROCESS\nbin nanerr\nobservation -1\nbin nanerr nanerr\nprocess sig bkg\nprocess 0 1\nrate -1 -1\n{auto}");
+    let found = |r: &Report| r.of("nonFinite").map(|f| (f.at.process.clone().unwrap(), f.severity, f.at.bin.unwrap())).collect::<Vec<_>>();
+    let plain = run(&card("nanerr_plain", &text("")));
+    assert_eq!(found(&plain), [("data_obs".to_string(), Severity::Info, 1), ("bkg".to_string(), Severity::Warning, 2)]);
+    assert!(!plain.has_errors(), "{:#?}", plain.findings);
+    let auto = run(&card("nanerr_auto", &text("nanerr autoMCStats 10\n")));
+    assert_eq!(found(&auto), [("data_obs".to_string(), Severity::Info, 1), ("bkg".to_string(), Severity::Error, 2)]);
+    // a NaN content stays an error everywhere (odd/nan, in structure_shapes)
+    let broken = run(&card("nanerr_content", BROKEN));
+    assert!(broken.of("nonFinite").any(|f| f.severity == Severity::Error && f.message.contains("content")));
+}
+
+/// Combine opens a shapes file whatever it holds, so a RooWorkspace file that is not there stops it ("Failed to
+/// open file"), though what a workspace holds is not checked here.
+#[test]
+fn a_missing_workspace_file_is_an_error() {
+    let text = "imax 1\njmax 1\nkmax *\nshapes * * WSFILE w:$PROCESS_$CHANNEL\nbin ok\nobservation -1\nbin ok ok\nprocess sig bkg\nprocess 0 1\nrate 1 1\n";
+    let missing = run(&card("ws_missing", &text.replace("WSFILE", "no_such_workspace.root")));
+    assert_eq!(missing.of("missingFile").map(|f| (f.severity, f.at.line, f.at.columns)).collect::<Vec<_>>(), [(Severity::Error, Some(4), Some((12, 33)))]);
+    assert_eq!(count(&missing, "notSupportedByCardfit"), 1);
+    // a file that is there: only the note that workspaces are not read (hists.root stands in for one)
+    let present = run(&card("ws_present", &text.replace("WSFILE", "hists.root")));
+    assert_eq!(count(&present, "missingFile"), 0);
+    assert_eq!(count(&present, "notSupportedByCardfit"), 1);
+}
+
+/// Combine's `FileCache` (ShapeTools.py) takes a shapes file's name as given when that exists (so relative to the
+/// working directory) and only otherwise relative to the card. cargo runs the tests from the package root, where
+/// tests/vectors/validate/hists.root is; next to this card there is no such path. cardfit's own reader looks next to
+/// the card only, which the report says.
+#[test]
+fn a_shapes_file_is_looked_for_as_given_before_next_to_the_card() {
+    let text = "imax 1\njmax 1\nkmax *\nshapes * * tests/vectors/validate/hists.root $CHANNEL/$PROCESS\nbin ok\nobservation -1\nbin ok ok\nprocess sig bkg\nprocess 0 1\nrate -1 -1\n";
+    let r = run(&card("as_given", text));
+    assert_eq!(count(&r, "missingFile") + count(&r, "missingHistogram"), 0, "{:#?}", r.findings);
+    assert!(!r.has_errors(), "{:#?}", r.findings);
+    assert_eq!(r.of("modelNotBuilt").map(|f| f.severity).collect::<Vec<_>>(), [Severity::Info]);
+    // a name found neither way is reported relative to the card
+    let r = run(&card("as_given_missing", &text.replace("tests/vectors", "tests/no_such_dir")));
+    let missing: Vec<_> = r.of("missingFile").collect();
+    assert_eq!(missing.len(), 1);
+    assert!(missing[0].message.contains("as_given_missing/tests/no_such_dir/validate/hists.root: it does not exist."), "{}", missing[0].message);
+}
