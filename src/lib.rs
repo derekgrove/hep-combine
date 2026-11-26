@@ -6,6 +6,8 @@
 //! - [`mod@fit`]: L-BFGS-B, Newton refinement with the Hessian, errors and the least-constrained directions;
 //!   [`fit::find_minima`] fits from many starting points and lists the distinct minima.
 //! - [`lint`]: checks that predict fit trouble before any fit runs.
+//! - [`validate`]: CombineHarvester's ValidateDatacards checks, Combine's hard errors all at once, and checks on the
+//!   model (flat directions, data without background, autoMCStats) that neither makes.
 //! - [`shapes`]: the one-bin histograms of the shapes files (for autoMCStats), read with `hep-root`.
 //! - [`stats`]: asymptotic CLs upper limits and significances, as Combine's AsymptoticLimits and Significance.
 //! - [`diagnostics`]: Combine's FitDiagnostics (fits, pulls, pre/post-fit yields with uncertainties) and the
@@ -34,6 +36,7 @@ pub mod roots;
 pub mod rootw;
 pub mod shapes;
 pub mod stats;
+pub mod validate;
 pub mod zscore;
 
 pub use datacard::{read, Datacard, DatacardError};

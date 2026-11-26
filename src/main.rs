@@ -3,6 +3,7 @@
 //! ```text
 //! cardfit summary      <card>
 //! cardfit lint         <card> [--max-kappa 3]
+//! cardfit validate     <card> [--json FILE] [--official-json FILE] [--print-level 1] [thresholds]
 //! cardfit fit          <card> [--fix r=0] [--starts N] [--json out.json]
 //! cardfit limits       <card> [<card> ...] [--json limits.json] [--blind] [--cl 0.95]
 //! cardfit significance <card> [<card> ...] [--expected [--expect-signal 1]] [--json out.json]
@@ -10,6 +11,9 @@
 //! cardfit impacts      <card> --out DIR [--r-min 0] [--expected [--expect-signal 1]] [--top 30]
 //! cardfit plot-limits  <limits.json> --out FILE [--xsec xsec.csv] [--process TChiWZ] [--bands] [--expected-only]
 //! ```
+//!
+//! `validate` makes CombineHarvester's ValidateDatacards checks (and writes its `validation.json`), lists every error
+//! Combine would stop on, and checks the model (flat directions, data without background, autoMCStats).
 //!
 //! `fit` prints every step (minimiser, Newton refinement, Hessian), the parameters, the least-constrained
 //! directions, and any warnings. With `--starts N` it also fits from N random starting points and lists every
@@ -29,6 +33,8 @@ usage: cardfit <command> <card> [options]
 
   cardfit summary      <card>
   cardfit lint         <card> [--max-kappa 3]
+  cardfit validate     <card> [--json FILE] [--official-json FILE] [--print-level 1] [--check-uncert-over 0.1]
+                       [--report-sig-under 0.001] [--report-bin-err-over 2] [--max-kappa 3]
   cardfit fit          <card> [--fix r=0] [--starts N] [--json out.json]
   cardfit limits       <card> [<card> ...] [--json limits.json] [--blind] [--cl 0.95]
   cardfit significance <card> [<card> ...] [--expected [--expect-signal 1]] [--json out.json]
@@ -40,10 +46,15 @@ usage: cardfit <command> <card> [options]
 
 options:
   --mass M            value of $MASS in shapes lines (default 120; every command but plot-limits)
-  --max-kappa K       lint: report lnN factors beyond xK (default 3)
+  --max-kappa K       lint, validate: report lnN factors beyond xK (default 3)
   --fix name=value    fit: hold a parameter, e.g. r=0 for a background-only fit (repeatable)
   --starts N          fit: also fit from N random starting points and list every distinct minimum
-  --json FILE         fit, limits, significance: write the result here
+  --json FILE         fit, limits, significance, validate: write the result here
+  --official-json F   validate: write ValidateDatacards.py's validation.json (its eleven checks) here
+  --print-level N     validate: 0 nothing, 1 counts (default), 2 and 3 more detail, as ValidateDatacards.py
+  --check-uncert-over X    validate: largeNormEff above this fraction (default 0.1, as --checkUncertOver)
+  --report-sig-under X     validate: smallSignalProc below this fraction (default 0.001, as --reportSigUnder)
+  --report-bin-err-over X  validate: largeBinError above this relative error (default 2, as --reportBinErrOver)
   --cl CL             limits: confidence level (default 0.95)
   --blind             limits: expected only, from the pre-fit Asimov (Combine's --run blind)
   --expected          significance, impacts: on the Asimov dataset with r = --expect-signal (Combine's -t -1)
@@ -65,6 +76,9 @@ options:
   --lumi TEXT         plot-limits: e.g. \"138 fb$^{-1}$ (13 TeV)\"
   --note TEXT         plot-limits: small red note in the corner (e.g. 'demonstration')
 
+`validate` makes the eleven checks of CombineHarvester's ValidateDatacards.py on the numbers CombineHarvester holds,
+lists every error text2workspace.py would stop on (with line numbers), and checks the model itself; it exits with 1
+when there is an error.
 `fit` prints every step (minimiser, Newton refinement, Hessian), the parameters, the least-constrained
 directions, and any warnings. More than one minimum means a single fit can stop in the wrong place.
 `limits` and `significance` follow Combine's AsymptoticLimits and Significance; `diagnostics` its FitDiagnostics
@@ -72,9 +86,22 @@ directions, and any warnings. More than one minimum means a single fit can stop 
 Every JSON written is keyed by the card's signal process (several cards make one file, as CollectLimits does).";
 
 /// The commands, and the options each takes: (name, takes a value).
-const COMMANDS: [(&str, &[(&str, bool)]); 8] = [
+const COMMANDS: [(&str, &[(&str, bool)]); 9] = [
     ("summary", &[("--mass", true)]),
     ("lint", &[("--mass", true), ("--max-kappa", true)]),
+    (
+        "validate",
+        &[
+            ("--mass", true),
+            ("--json", true),
+            ("--official-json", true),
+            ("--print-level", true),
+            ("--check-uncert-over", true),
+            ("--report-sig-under", true),
+            ("--report-bin-err-over", true),
+            ("--max-kappa", true),
+        ],
+    ),
     (
         "fit",
         &[
@@ -396,10 +423,39 @@ fn run(args: &Args) -> Result<u8, String> {
             }
             Ok(if findings.is_empty() { 0 } else { 1 })
         }
+        "validate" => validate(args),
         "diagnostics" => diagnostics(args),
         "impacts" => impacts(args),
         _ => fit(args),
     }
+}
+
+/// `cardfit validate`: the summary at `--print-level`, the reports asked for, and 1 if there is an error.
+fn validate(args: &Args) -> Result<u8, String> {
+    let defaults = cardfit::validate::Options::default();
+    let options = cardfit::validate::Options {
+        check_uncert_over: args.number("--check-uncert-over", defaults.check_uncert_over)?,
+        report_sig_under: args.number("--report-sig-under", defaults.report_sig_under)?,
+        report_bin_err_over: args.number("--report-bin-err-over", defaults.report_bin_err_over)?,
+        mass: args.mass().to_string(),
+        max_kappa: args.number("--max-kappa", defaults.max_kappa)?,
+    };
+    let level: u8 = args.number("--print-level", 1)?;
+    if level > 3 {
+        return Err(format!("--print-level: 0 to 3, not {level}"));
+    }
+    let report = cardfit::validate::validate(args.card(), &options);
+    let text = report.summary(level);
+    if !text.is_empty() {
+        println!("{text}");
+    }
+    if let Some(path) = args.get("--json") {
+        write_json(Path::new(path), &report.to_json())?;
+    }
+    if let Some(path) = args.get("--official-json") {
+        std::fs::write(path, report.to_official_json()).map_err(|e| format!("{path}: {e}"))?;
+    }
+    Ok(if report.has_errors() { 1 } else { 0 })
 }
 
 fn limits_or_significance(args: &Args) -> Result<u8, String> {
