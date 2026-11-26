@@ -767,3 +767,183 @@ fn a_shapes_file_is_looked_for_as_given_before_next_to_the_card() {
     assert_eq!(missing.len(), 1);
     assert!(missing[0].message.contains("as_given_missing/tests/no_such_dir/validate/hists.root: it does not exist."), "{}", missing[0].message);
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Review round 3: the official layer against ValidateDatacards.py itself (CombineHarvester built for Combine
+// v10.3.1 on ROOT 6.34.10). Every card this file writes was run through both; these are the cases that differed.
+
+/// `card`, with ws.root (tests/vectors/validate/make_workspace_fixture.C) next to it as well.
+fn card_ws(name: &str, text: &str) -> String {
+    let path = card(name, text);
+    std::fs::copy(vectors("ws.root"), PathBuf::from(&path).with_file_name("ws.root")).unwrap();
+    path
+}
+
+/// `GetShape()` over no process at all is a default `TH1F`: one bin, with nothing in it. CheckEmptyBins goes over
+/// the bins of the observations as well as those of the processes, so a channel without a background process is
+/// reported with its bin 1 empty: `sr` has an observation and no process in the first card, and only signals in
+/// the second.
+#[test]
+fn a_channel_without_a_background_process_is_one_empty_bin() {
+    let shapes = "imax *\njmax *\nkmax *\nshapes * * hists.root $CHANNEL/$PROCESS $CHANNEL/$PROCESS_$SYSTEMATIC\n";
+    let r = run(&card("no_bkg_observed_only", &format!("{shapes}bin ok sr\nobservation -1 -1\nbin ok ok\nprocess sig bkg\nprocess 0 1\nrate -1 -1\n")));
+    assert_eq!(r.official_value(), json!({"emptyBkgBin": {"sr": [1]}}));
+    assert_eq!(r.of("emptyBkgBin").map(|f| f.severity).collect::<Vec<_>>(), [Severity::Warning]);
+    let r = run(&card("no_bkg_signals_only", &format!("{shapes}bin sr\nobservation -1\nbin sr sr\nprocess sig sigtiny\nprocess 0 -1\nrate -1 -1\n")));
+    let small = json!({"sr": {"sigtiny": {"procrate": 0.003000000142492354, "sigrate_tot": 4.003000000142492}}});
+    assert_eq!(r.official_value(), json!({"emptyBkgBin": {"sr": [1]}, "smallSignalProc": small}));
+    // with autoMCStats too: the empty histogram has no bin error to be large
+    let r = run(&card("no_bkg_auto", &format!("{shapes}bin ok\nobservation -1\nbin ok\nprocess sig\nprocess 0\nrate -1\n* autoMCStats 10\n")));
+    assert_eq!(r.official_value(), json!({"emptyBkgBin": {"ok": [1]}}));
+}
+
+/// CombineHarvester takes the bin, process, process and rate lines for the process block only when all four have
+/// the same number of words. A comment after the rates makes the rate line longer: it then reads no process and no
+/// nuisance, says nothing, and a card without a process passes for a shape card, whose channel `a` (known from the
+/// observation) has no background.
+#[test]
+fn an_unrecognised_process_block_leaves_the_official_tool_nothing() {
+    let r = run(&card("block_rate_comment", &COUNTING.replace("rate 2 8\n", "rate 2 8 # yields\n")));
+    assert_eq!(r.official_value(), json!({"emptyBkgBin": {"a": [1]}}));
+    assert!(r.shape_card);
+    let f: Vec<_> = r.of("officialToolReadsDifferently").collect();
+    assert_eq!(f.len(), 1, "{:#?}", r.findings);
+    assert_eq!((f[0].severity, f[0].at.line), (Severity::Warning, Some(11)));
+    assert!(f[0].message.contains("(here 3, 3, 3, 5)"), "{}", f[0].message);
+    assert_eq!(count(&r, "officialToolStops"), 0);
+    // the card as it is: a block, and nothing to say
+    let r = run(&card("block_plain", COUNTING));
+    assert_eq!((count(&r, "officialToolReadsDifferently"), r.to_official_json().as_str(), r.shape_card), (0, "null\n", false));
+}
+
+/// A `param` line is a `Systematic` without a bin for CombineHarvester, so the bins of a shape card include one with
+/// an empty name, which has no process: ValidateDatacards.py reports its bin 1 as empty of background. That is in
+/// validation.json as the tool writes it, and an info here.
+#[test]
+fn a_param_line_adds_a_bin_without_a_name() {
+    let r = ok_card("param_bin", "p1 param 1 0.1\n");
+    assert_eq!(r.official_value(), json!({"emptyBkgBin": {"": [1]}}));
+    let f: Vec<_> = r.of("emptyBkgBin").collect();
+    assert_eq!((f.len(), f[0].severity), (1, Severity::Info));
+    assert!(f[0].message.contains("artefact"), "{}", f[0].message);
+    // not for a rateParam or an extArg, and a counting card has no such check
+    assert_eq!(ok_card("rate_param_bin", "alpha rateParam ok bkg 1\ne1 extArg 1.5\n").to_official_json(), "null\n");
+    assert_eq!(counting("param_counting", "2", "lumi lnN 1.02 1.02\np1 param 1 0.1\n").to_official_json(), "null\n");
+    // a param line the tool stops on is no systematic
+    let r = ok_card("param_bin_text", "p1 param 1 x\n");
+    assert_eq!((count(&r, "officialToolStops"), count(&r, "emptyBkgBin")), (1, 0));
+}
+
+/// The first place the official tool stops on COUNTING followed by `tail`: (line, message).
+fn tool_stops(name: &str, tail: &str) -> Vec<(Option<usize>, String)> {
+    let r = run(&card(name, &format!("{COUNTING}{tail}")));
+    r.of("officialToolStops").map(|f| (f.at.line, f.message.clone())).collect()
+}
+
+/// rateParam, extArg and param lines, which CombineHarvester keeps in a workspace of its own (`_rateParams`). It
+/// holds the names of those lines only, each from the line that defines it on (an extArg from the start), and:
+/// - a formula's arguments must all be in it already (`RooWorkspace::argSet` throws on any other name with ROOT
+///   6.34, and nothing catches that), each counting once, with every `@k` among them and no parameter used by name
+///   without being an argument;
+/// - a formula under a name it holds already is not looked at; a number under the name of a formula crashes;
+/// - an object of a workspace file is imported from `file:workspace`, the file looked for from the working
+///   directory (cargo runs the tests from the package root); when that fails, the null pointer is used, unless
+///   the name was there before;
+/// - a `[lo,hi]` range is cast to numbers when splitting it at `[`, `]` and `,` gives four pieces.
+///
+/// Every row is a card ValidateDatacards.py was run on: the first list aborts or crashes there and writes no
+/// validation.json, the second runs through.
+#[test]
+fn official_stops_on_rate_parameters() {
+    let ws = "tests/vectors/validate/ws.root";
+    let hists = "tests/vectors/validate/hists.root";
+    // the name of the card, the lines after the lumi line (line 13), the line it stops on, a piece of the reason
+    let stops: Vec<(&str, String, usize, &str)> = vec![
+        ("rp_args_after", "alpha rateParam a b (@0*@1) beta,gamma\nbeta rateParam a s 1\ngamma rateParam a s 2\n".into(), 14, "no RooAbsArg named \"beta\""),
+        ("rp_ghost_unused", "beta rateParam a s 1\nalpha rateParam a b @0*2 beta,ghost\n".into(), 15, "no RooAbsArg named \"ghost\""),
+        ("rp_number_and_ghost", "alpha rateParam a b 2.0 ghost\n".into(), 14, "no RooAbsArg named \"ghost\""),
+        ("rp_index_beyond", "beta rateParam a s 1\nalpha rateParam a b @0*@1 beta\n".into(), 15, "@1 in a formula with 1 argument"),
+        ("rp_nuisance_arg", "alpha rateParam a b @0*2 lumi\n".into(), 14, "no RooAbsArg named \"lumi\""),
+        ("rp_range_text", "alpha rateParam a b 1 [x,y]\n".into(), 14, "\"x\" is not a number"),
+        ("rp_ws_no_file", "alpha rateParam a b nofile.root:w\n".into(), 14, "ERROR opening file nofile.root"),
+        ("rp_ws_no_workspace", format!("alpha rateParam a b {ws}:nope\n"), 14, "No object named nope in file"),
+        ("rp_ws_three_names", format!("alpha rateParam a b {ws}:w:alpha\n"), 14, "ERROR in file specification"),
+        ("rp_ws_not_a_workspace", format!("alpha rateParam a b {hists}:ok\n"), 14, "or object is not a RooWorkspace"),
+        ("rp_param_after", "alpha rateParam a b @0*2 p1\np1 param 1 0.1\n".into(), 14, "no RooAbsArg named \"p1\""),
+        ("rp_named_not_listed", "beta rateParam a s 1\ngamma rateParam a s 2\nalpha rateParam a b beta*2 gamma\n".into(), 16, "beta is used in the formula by name"),
+        ("rp_trailing_comma", "beta rateParam a s 1\nalpha rateParam a b @0*2 beta,\n".into(), 15, "no RooAbsArg named \"\""),
+        ("rp_formula_then_value", "beta rateParam a s 1\nalpha rateParam a b (@0) beta\nalpha rateParam a s 1\n".into(), 16, "alpha is a formula rateParam already"),
+        ("rp_formula_then_param", "beta rateParam a s 1\nalpha rateParam a b (@0) beta\nalpha param 1 0.1\n".into(), 16, "alpha is a formula rateParam already"),
+        ("rp_repeated_argument", "beta rateParam a s 1\nalpha rateParam a b @0*@1 beta,beta\n".into(), 15, "@1 in a formula with 1 argument"),
+        ("rp_open_bracket", "beta rateParam a s 1\nalpha rateParam a b (@0 beta\n".into(), 15, "brackets of the formula do not close"),
+        ("rp_param_three_words", "p1 param 1\nalpha rateParam a b @0*2 p1\n".into(), 15, "no RooAbsArg named \"p1\""),
+        ("rp_ext_range_text", "e1 extArg 1.5 [x,y]\n".into(), 14, "\"x\" is not a number"),
+        ("rp_ext_no_colon", "e1 extArg abc\n".into(), 14, "not file:workspace"),
+        ("rp_ext_ws_no_file", "e1 extArg nofile.root:w\n".into(), 14, "ERROR opening file nofile.root"),
+        ("rp_ext_four_words", "alpha rateParam a b @0*2 e1\ne1 extArg 1.5 [0,3]\n".into(), 15, "Systematic type extArg not supported"),
+        ("rp_four_words", "alpha rateParam a b\n".into(), 14, "Systematic type rateParam not supported"),
+    ];
+    for (name, tail, line, why) in &stops {
+        let found = tool_stops(name, tail);
+        assert!(!found.is_empty(), "{name}: no stop");
+        assert_eq!(found[0].0, Some(*line), "{name}: {}", found[0].1);
+        assert!(found[0].1.contains(why), "{name}: {}", found[0].1);
+    }
+    let fine: Vec<(&str, String)> = vec![
+        ("rp_args_before", "beta rateParam a s 1\ngamma rateParam a s 2\nalpha rateParam a b (@0*@1) beta,gamma\n".into()),
+        ("rp_named", "beta rateParam a s 1\nalpha rateParam a b beta*2 beta\n".into()),
+        ("rp_param_arg", "p1 param 1 0.1\nalpha rateParam a b @0*2 p1\n".into()),
+        ("rp_ext_after", "alpha rateParam a b @0*2 e1\ne1 extArg 1.5\n".into()),
+        ("rp_range_three", "alpha rateParam a b 1 [0,2,3]\n".into()),
+        ("rp_ws", format!("alpha rateParam a b {ws}:w\n")),
+        ("rp_seven_words", "alpha rateParam a b 1.0 extra1 extra2\n".into()),
+        ("rp_text_and_range", "alpha rateParam a b one [0,2]\n".into()),
+        ("rp_value_then_formula", "beta rateParam a s 1\nalpha rateParam a b 1\nalpha rateParam a s (@0) beta\n".into()),
+        ("rp_formula_twice", "beta rateParam a s 1\nalpha rateParam a b (@0) beta\nalpha rateParam a s (@0*@1) ghost\n".into()),
+        ("rp_value_then_ws_no_file", "alpha rateParam a s 1\nalpha rateParam a b nofile.root:w\n".into()),
+        ("rp_repeated_argument_once", "beta rateParam a s 1\nalpha rateParam a b @0*2 beta,beta\n".into()),
+        ("rp_functions", "beta rateParam a s 1\nalpha rateParam a b TMath::Sqrt(@0)+exp(0)+max(1.,@0) beta\n".into()),
+        ("rp_ws_then_formula", format!("alpha rateParam a b {ws}:w\nalpha rateParam a s (@0) ghost\n")),
+        ("rp_ws_then_value", format!("alpha rateParam a b {ws}:w\nalpha rateParam a s 3\n")),
+        ("rp_name_and_index", "beta rateParam a s 1\ngamma rateParam a s 2\nalpha rateParam a b beta*@1 beta,gamma\n".into()),
+        ("rp_ext_then_value", "e1 extArg 1.5\ne1 rateParam a b 2\n".into()),
+        ("rp_no_match", "alpha rateParam zz b 1\n".into()),
+        ("rp_exponents", "e rateParam a s 1\nalpha rateParam a b 1e-3*@0+2.5E2 e\n".into()),
+        ("rp_ext_ws_formula", format!("alpha extArg {ws}:w\nq rateParam a b @0*2 alpha\n")),
+    ];
+    for (name, tail) in &fine {
+        assert_eq!(tool_stops(name, tail), [], "{name}");
+    }
+    // a param line above the process block is not read at all
+    let r = run(&card("rp_param_above", &format!("{}alpha rateParam a b @0*2 p1\n", COUNTING.replace("bin a a\n", "p1 param 1 0.1\nbin a a\n"))));
+    let f: Vec<_> = r.of("officialToolStops").collect();
+    assert_eq!((f.len(), f[0].at.line), (1, Some(15)));
+    assert!(f[0].message.contains("no RooAbsArg named \"p1\""), "{}", f[0].message);
+    // both failures of a line that has two are said, in the order the tool comes to them
+    let found = tool_stops("rp_ext_range_text_twice", "e1 extArg 1.5 [x,y]\n");
+    assert_eq!(found.len(), 2);
+    assert!(found[1].1.contains("Systematic type extArg not supported"), "{}", found[1].1);
+}
+
+/// Processes whose shapes are in a RooWorkspace. CombineHarvester takes the rate of a RooDataHist from its sum of
+/// entries, not from the rate line: in ws.root 6.5 for sig and 0.001 for sigtiny, so ValidateDatacards.py reports
+/// sigtiny as a small signal. The workspace is not read here: each process is named as not evaluated, and nothing
+/// is worked out from the -1 of the rate line (which would make a signal of rate -1 among -2).
+#[test]
+fn processes_in_a_workspace_are_not_evaluated() {
+    let text = "imax *\njmax *\nkmax *\nshapes * * ws.root w:$PROCESS\nbin ok\nobservation -1\nbin ok ok ok\nprocess sig sigtiny bkg\nprocess 0 -1 1\nrate -1 -1 -1\n";
+    let r = run(&card_ws("ws_processes", text));
+    assert_eq!(at(&r, "workspaceNotEvaluated"), [t("ok", "sig", ""), t("ok", "sigtiny", ""), t("ok", "bkg", "")]);
+    assert!(r.of("workspaceNotEvaluated").all(|f| f.severity == Severity::Info && f.at.line == Some(10)));
+    assert_eq!(r.to_official_json(), "null\n");
+    assert!(!r.shape_card);
+    assert_eq!(count(&r, "officialToolStops"), 0);
+    // an extArg of that workspace is taken from the copy the shapes line loaded, wherever the tool is run from
+    let r = run(&card_ws("ws_ext_arg", &format!("{text}alpha extArg ws.root:w\n")));
+    assert_eq!(count(&r, "officialToolStops"), 0);
+    // a name that is no RooWorkspace in the file stops the tool at the shapes line
+    let r = run(&card_ws("ws_other_name", &text.replace("w:$PROCESS", "v:$PROCESS")));
+    let f: Vec<_> = r.of("officialToolStops").collect();
+    assert_eq!((f.len(), f[0].at.line), (1, Some(4)));
+    assert!(f[0].message.contains("Workspace not found in file"), "{}", f[0].message);
+}

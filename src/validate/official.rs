@@ -16,21 +16,34 @@
 //!   whole number, which empties it; `GetShape()` throws on such a process (`Process::ShapeAsTH1F` takes a `TH1F`
 //!   or a `TH1D`), and the checks that do not call it go on with the emptied shape.
 //!
+//! - `bin_set()` is the bins of the observations, the processes and the systematics, and `GetShape()` over no
+//!   process at all returns a default `TH1F`, which has one bin with nothing in it: a channel of a shape card
+//!   without a background histogram gets an `emptyBkgBin` for bin 1; so does every channel of a card whose
+//!   process block CombineHarvester does not recognise (it then holds no process, and a card with no process
+//!   passes for a shape card).
+//!
 //! This module reads the card as `CombineHarvester::ParseDatacard` does (not as Combine does: inline comments
-//! are not stripped, a nuisance line of the wrong length is skipped, an `autoMCStats` line names one bin or `*`,
-//! shapes paths are joined to the card's directory as written) and keeps those numbers. Where CombineHarvester
-//! would throw, reading the card or summing its shapes in a check, the Python tool writes nothing; that is reported
-//! as `officialToolStops` and the object is left out. Shapes from a RooWorkspace are not evaluated: such a process
-//! makes the card a non-shape card, as in CombineHarvester, and its rate stays the card's (a `_norm` function in
-//! the workspace is not applied).
+//! are not stripped, the `bin`, `process`, `process` and `rate` lines are the process block only when all four have
+//! the same number of words, a nuisance line of the wrong length is skipped, an `autoMCStats` line names one bin
+//! or `*`, shapes paths are joined to the card's directory as written, the file of a `rateParam` or `extArg` taken
+//! from a workspace is opened from the working directory) and keeps those numbers. Where CombineHarvester would
+//! throw or crash, reading the card or summing its shapes in a check, the Python tool writes nothing; that is
+//! reported as `officialToolStops` and the object is left out. What it does with a formula `rateParam` and with an
+//! object imported from a workspace was observed on ROOT 6.34: `RooWorkspace::argSet` throws there on a name the
+//! workspace does not have, where older versions only print an error.
+//!
+//! What is inside a RooWorkspace is not read. A process whose shape is in one makes the card a non-shape card, as
+//! in CombineHarvester, and its rate is not known here (CombineHarvester takes a `RooDataHist`'s sum of entries,
+//! or the card's rate times the pdf's `_norm`): the checks that need that rate are skipped and the process is
+//! named in a `workspaceNotEvaluated` finding. Whether the workspace holds the object is not checked either.
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use hep_root::BinErrorOption;
 
-use super::hists::{resolve, Fetched, Files, H};
+use super::hists::{resolve, Class, Fetched, Files, H};
 use super::text::{ch_space, split, Word};
 use super::{Finding, Options, Severity};
 use crate::pyfmt::g;
@@ -62,6 +75,9 @@ pub struct Proc {
     pub signal: bool,
     /// The histogram's integral for a histogram process, else the rate line's value.
     pub rate: f64,
+    /// False for a process in a RooWorkspace: CombineHarvester's rate is then the sum of entries of a `RooDataHist`,
+    /// or the rate line's value times the pdf's `_norm`, neither of which is read here.
+    pub rate_known: bool,
     /// The histogram, normalised to 1 when its integral is positive.
     pub shape: Option<H>,
     /// From a RooWorkspace.
@@ -93,18 +109,33 @@ pub struct Syst {
 pub struct Ch {
     pub procs: Vec<Proc>,
     pub systs: Vec<Syst>,
+    /// The bin of each `Observation`.
+    pub obs_bins: Vec<String>,
     /// `GetAutoMCStatsBins()`.
     pub auto_bins: BTreeSet<String>,
     /// Parameter values set by `param` lines (their mean); every other parameter is 0.
     pub params: HashMap<String, f64>,
-    /// Where CombineHarvester would throw.
+    /// A `param` line was read. Its `Systematic` has no bin, so `bin_set()` has the empty name among the bins.
+    pub param_bin: bool,
+    /// Where CombineHarvester would throw or crash.
     pub stops: Vec<Finding>,
+    /// Where CombineHarvester reads the card differently from Combine, without stopping.
+    pub notes: Vec<Finding>,
 }
 
 impl Ch {
-    /// `ValidateCards`'s `is_shape_card`: every process has a histogram and none a pdf.
+    /// `ValidateCards`'s `is_shape_card`: every process has a histogram and none a pdf (so a card with no process
+    /// at all is one).
     pub fn is_shape_card(&self) -> bool {
         self.procs.iter().all(|p| !p.pdf && p.shape.is_some())
+    }
+
+    /// `bin_set()`: the bins of the observations, the processes and the systematics. A `param` line is a
+    /// systematic without a bin, which makes the empty name one of them.
+    fn bin_set(&self) -> BTreeSet<&str> {
+        let systs = self.systs.iter().map(|s| s.bin.as_str());
+        let of_params = self.param_bin.then_some("");
+        self.obs_bins.iter().map(String::as_str).chain(self.procs.iter().map(|p| p.bin.as_str())).chain(systs).chain(of_params).collect()
     }
 
     fn matching<'a>(&'a self, p: &'a Proc) -> impl Iterator<Item = &'a Syst> + 'a {
@@ -133,9 +164,9 @@ impl Ch {
         rate
     }
 
-    /// `GetShape()` over `procs` (the processes with a histogram), as a `TH1F`; `None` when there is none. A
-    /// process whose histogram is not a `TH1F` or a `TH1D` is left out and added to `refused`: `ShapeAsTH1F` throws
-    /// on it.
+    /// `GetShape()` over `procs` (the processes with a histogram), as a `TH1F`; `None` when nothing was summed,
+    /// where CombineHarvester returns a default `TH1F` (see [`default_th1f`]). A process whose histogram is not a
+    /// `TH1F` or a `TH1D` is left out and added to `refused`: `ShapeAsTH1F` throws on it.
     fn shape<'a>(&self, procs: impl Iterator<Item = &'a Proc>, refused: &RefCell<Vec<&'a Proc>>) -> Option<H> {
         let mut total: Option<H> = None;
         for p in procs {
@@ -182,6 +213,11 @@ impl Ch {
         }
         total
     }
+}
+
+/// `TH1F()`, what `GetShape()` returns when it summed no process: one bin from 0 to 1 with nothing in it.
+fn default_th1f() -> H {
+    H::from_bins(Class::F, &[0.0], None)
 }
 
 /// `CombineHarvester::logKappaForX`: the asymmetric log-normal factor at x (1 when a kappa is 0).
@@ -308,6 +344,7 @@ impl Reader<'_> {
         }
         if m.is_pdf() {
             p.pdf = true;
+            p.rate_known = false;
             return Ok(());
         }
         if m.is_hist() {
@@ -423,11 +460,50 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
         }
         let ws = &m.pattern[..m.pattern.rfind(':').unwrap()];
         let found = match &m.file {
-            Some(path) => matches!(reader.files.get(path, ws), Fetched::Unreadable(_) | Fetched::Hist(_)),
+            Some(path) => matches!(reader.files.class_of(path, ws), Ok(Some(class)) if class == "RooWorkspace"),
             None => false,
         };
         if !found {
             ch.stops.push(stop(shapes_lines[k], None, format!("\"Workspace not found in file\" ({ws})")));
+        }
+    }
+
+    // the workspaces the shapes lines loaded, as `ws_store` names them: the file as written, then the workspace
+    let store: Vec<String> = reader
+        .mappings
+        .iter()
+        .filter(|m| m.is_pdf())
+        .filter_map(|m| {
+            let (path, ws) = (m.file.as_ref()?, &m.pattern[..m.pattern.rfind(':')?]);
+            matches!(reader.files.class_of(path, ws), Ok(Some(class)) if class == "RooWorkspace").then(|| format!("{}{ws}", path.display()))
+        })
+        .collect();
+    let mut rate_params = RateParams::default();
+    // extArg lines are read first, wherever they are
+    for l in &lines {
+        let n = l.words.len();
+        if n < 3 || !iequals(l.w(1), "extArg") {
+            continue;
+        }
+        let has_range = n == 4 && l.w(3).starts_with('[');
+        let from_workspace = l.w(2).parse::<f64>().is_err();
+        if !from_workspace && (n == 3 || has_range) {
+            if let Err(e) = rate_params.var(l.w(0)) {
+                ch.stops.push(crash(l.number, l.words[0].columns(), e));
+            } else if let Some(bad) = bad_range(l.w(n - 1)).filter(|_| has_range) {
+                ch.stops.push(stop(l.number, Some(l.words[3].columns()), format!("\"{bad}\" is not a number (boost::bad_lexical_cast)")));
+            }
+        } else if n == 3 && from_workspace {
+            let tokens: Vec<&str> = l.w(2).split(':').collect();
+            if tokens.len() < 2 {
+                let e = format!("{} is not a number and not file:workspace: the workspace's name is read past the end of what was split", l.w(2));
+                ch.stops.push(crash(l.number, l.words[2].columns(), e));
+            } else if store.iter().any(|key| key.ends_with(&format!("{}{}", tokens[0], tokens[1]))) {
+                // from the workspace a shapes line loaded, if it has the object (not known here)
+                rate_params.imported(l.w(0));
+            } else if let Some(e) = rate_params.import(l.w(0), l.w(2), reader.files) {
+                ch.stops.push(crash(l.number, l.words[2].columns(), e));
+            }
         }
     }
 
@@ -448,8 +524,9 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
                     continue;
                 }
                 let bin = lines[i - 1].w(p).to_string();
-                if let Err(e) = load_observation(&mut reader, &bin) {
-                    ch.stops.push(stop(l.number, Some(l.words[p].columns()), e));
+                match load_observation(&mut reader, &bin) {
+                    Ok(()) => ch.obs_bins.push(bin),
+                    Err(e) => ch.stops.push(stop(l.number, Some(l.words[p].columns()), e)),
                 }
             }
         }
@@ -479,7 +556,7 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
                         continue;
                     }
                 };
-                let mut proc = Proc { bin, process, signal, rate, shape: None, pdf: false, line: l.number, columns: l.words[p].columns() };
+                let mut proc = Proc { bin, process, signal, rate, rate_known: true, shape: None, pdf: false, line: l.number, columns: l.words[p].columns() };
                 match reader.load_process(&mut proc) {
                     Ok(()) => ch.procs.push(proc),
                     Err(e) => ch.stops.push(stop(l.number, Some(l.words[p].columns()), e)),
@@ -488,30 +565,67 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
             r = Some(i);
             continue;
         }
+        if i >= 3 && r.is_none() && iequals(l.w(0), "rate") && iequals(lines[i - 1].w(0), "process") && iequals(lines[i - 2].w(0), "process") && iequals(lines[i - 3].w(0), "bin") {
+            let counts: Vec<String> = (0..4).rev().map(|k| lines[i - k].words.len().to_string()).collect();
+            ch.notes.push(
+                Finding::new(
+                    "officialToolReadsDifferently",
+                    Severity::Warning,
+                    format!(
+                        "CombineHarvester takes the bin, process, process and rate lines as the process block only when all four have the same number of words (here {}): it reads no process and no nuisance from this card, without a word, and its checks run on nothing",
+                        counts.join(", ")
+                    ),
+                )
+                .line(l.number),
+            );
+        }
         let Some(r) = r else { continue };
         let kind = l.w(1);
         if n >= 4 && iequals(kind, "param") {
-            // boost::lexical_cast of the mean, the sigma (or both halves of `d/u`) and a `[lo,hi]` range
-            let mut words: Vec<(&Word, String)> = vec![(&l.words[2], l.w(2).to_string())];
+            // boost::lexical_cast of the mean, then the RooRealVar, then the sigma (or both halves of `d/u`) and a
+            // `[lo,hi]` range
+            let mut words: Vec<(&Word, String)> = Vec::new();
             match l.w(3).split_once('/') {
                 Some((d, u)) => words.extend([(&l.words[3], d.to_string()), (&l.words[3], u.to_string())]),
                 None => words.push((&l.words[3], l.w(3).to_string())),
             }
             if n >= 5 {
-                let tokens: Vec<&str> = l.w(4).split(['[', ']', ',']).collect();
-                if tokens.len() == 4 {
-                    words.extend([(&l.words[4], tokens[1].to_string()), (&l.words[4], tokens[2].to_string())]);
+                if let Some([lo, hi]) = range(l.w(4)) {
+                    words.extend([(&l.words[4], lo.to_string()), (&l.words[4], hi.to_string())]);
                 }
             }
-            match words.iter().find(|(_, t)| t.parse::<f64>().is_err()) {
-                Some((w, t)) => ch.stops.push(stop(l.number, Some(w.columns()), format!("\"{t}\" is not a number (boost::bad_lexical_cast)"))),
-                None => {
-                    ch.params.insert(l.w(0).to_string(), l.w(2).parse::<f64>().unwrap());
-                }
+            let not_a_number = |t: &str| format!("\"{t}\" is not a number (boost::bad_lexical_cast)");
+            if l.w(2).parse::<f64>().is_err() {
+                ch.stops.push(stop(l.number, Some(l.words[2].columns()), not_a_number(l.w(2))));
+            } else if let Err(e) = rate_params.var(l.w(0)) {
+                ch.stops.push(crash(l.number, l.words[0].columns(), e));
+            } else if let Some((w, t)) = words.iter().find(|(_, t)| t.parse::<f64>().is_err()) {
+                ch.stops.push(stop(l.number, Some(w.columns()), not_a_number(t)));
+            } else {
+                ch.params.insert(l.w(0).to_string(), l.w(2).parse::<f64>().unwrap());
+                ch.param_bin = true;
             }
             continue;
         }
         if n >= 5 && iequals(kind, "rateParam") {
+            // a number (with an optional range), a formula and its arguments, or an object of a workspace
+            let has_range = n == 6 && l.w(5).starts_with('[');
+            let from_workspace = l.w(4).parse::<f64>().is_err();
+            if !from_workspace && (n == 5 || has_range) {
+                if let Err(e) = rate_params.var(l.w(0)) {
+                    ch.stops.push(crash(l.number, l.words[0].columns(), e));
+                } else if let Some(bad) = bad_range(l.w(n - 1)).filter(|_| has_range) {
+                    ch.stops.push(stop(l.number, Some(l.words[5].columns()), format!("\"{bad}\" is not a number (boost::bad_lexical_cast)")));
+                }
+            } else if n == 6 && !has_range {
+                if let Some((at, e)) = rate_params.formula(l.w(0), l.w(4), l.w(5)) {
+                    ch.stops.push(crash(l.number, l.words[at].columns(), e));
+                }
+            } else if n == 5 && from_workspace {
+                if let Some(e) = rate_params.import(l.w(0), l.w(4), reader.files) {
+                    ch.stops.push(crash(l.number, l.words[4].columns(), e));
+                }
+            }
             continue;
         }
         if n >= 4 && iequals(kind, "group") {
@@ -612,8 +726,9 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
         let l = &lines[i];
         if bin_names.len() == 1 {
             let bin = bin_names.iter().next().unwrap().clone();
-            if let Err(e) = load_observation(&mut reader, &bin) {
-                ch.stops.push(stop(l.number, Some(l.words[1].columns()), e));
+            match load_observation(&mut reader, &bin) {
+                Ok(()) => ch.obs_bins.push(bin),
+                Err(e) => ch.stops.push(stop(l.number, Some(l.words[1].columns()), e)),
             }
         } else {
             ch.stops.push(stop(l.number, None, "\"Input card specifies a single observation entry without a bin, but multiple bins defined elsewhere\"".into()));
@@ -636,6 +751,205 @@ fn load_observation(reader: &mut Reader, bin: &str) -> Result<(), String> {
     reader.th1(i, &name).map(|_| ())
 }
 
+/// A crash of CombineHarvester while it reads the card (a null pointer, an exception nobody catches).
+fn crash(line: usize, columns: (usize, usize), what: String) -> Finding {
+    Finding::new("officialToolStops", Severity::Warning, format!("CombineHarvester crashes reading the card here ({what}), so ValidateDatacards.py writes no validation.json"))
+        .line(line)
+        .columns(columns)
+}
+
+/// A `[lo,hi]` word as `ParseDatacard` reads it: split at `[`, `]` and `,`, and four pieces make a range, of which
+/// the two in the middle are cast to numbers.
+fn range(word: &str) -> Option<[&str; 2]> {
+    let tokens: Vec<&str> = word.split(['[', ']', ',']).collect();
+    (tokens.len() == 4).then(|| [tokens[1], tokens[2]])
+}
+
+/// The piece of a `[lo,hi]` range that is not a number, if any.
+fn bad_range(word: &str) -> Option<&str> {
+    range(word)?.into_iter().find(|t| t.parse::<f64>().is_err())
+}
+
+/// `TSystem::ExpandPathName` for the usual cases: `$NAME`, `${NAME}` and `$(NAME)` from the environment, and a
+/// leading `~`. `None` when a variable is not set (ROOT then fails to open the file).
+fn expand(path: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = path;
+    if let Some(tail) = rest.strip_prefix('~').filter(|t| t.is_empty() || t.starts_with('/')) {
+        out.push_str(&std::env::var("HOME").ok()?);
+        rest = tail;
+    }
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let (name, tail) = match after.chars().next() {
+            Some(open @ ('{' | '(')) => {
+                let end = after.find(if open == '{' { '}' } else { ')' })?;
+                (&after[1..end], &after[end + 1..])
+            }
+            _ => {
+                let end = after.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(after.len());
+                (&after[..end], &after[end..])
+            }
+        };
+        out.push_str(&std::env::var(name).ok()?);
+        rest = tail;
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// `RooWorkspace::import("<spec>:<name>")` for a `rateParam` or `extArg` given as `file:workspace`: the whole must
+/// be `filename:wsname:objname`, the file is opened as written (so from the working directory, with `$NAME` taken
+/// from the environment) and must hold a `RooWorkspace` of that name. `Err` is ROOT's reason. Whether the workspace
+/// holds the object is not checked.
+fn import_from_workspace(spec: &str, files: &mut Files) -> Result<(), String> {
+    let tokens: Vec<&str> = spec.split(':').collect();
+    let [file, workspace] = tokens[..] else {
+        return Err(format!("\"ERROR in file specification, expecting 'filename:wsname:objname'\": {spec} is not file:workspace"));
+    };
+    if file.starts_with('~') && !file.starts_with("~/") {
+        return Ok(()); // another user's home directory: not looked up
+    }
+    let Some(path) = expand(file) else { return Err(format!("\"ERROR opening file {file}\": a variable in it is not set")) };
+    match files.class_of(Path::new(&path), workspace) {
+        Err(_) => Err(format!("\"ERROR opening file {file}\", which is looked for from the working directory, not from the card's")),
+        Ok(Some(class)) if class == "RooWorkspace" => Ok(()),
+        Ok(_) => Err(format!("\"No object named {workspace} in file {file} or object is not a RooWorkspace\"")),
+    }
+}
+
+/// What the `_rateParams` workspace holds under a name.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Held {
+    /// A `RooRealVar`: a `param`, or a `rateParam` or `extArg` given as a number.
+    Var,
+    /// A `RooFormulaVar`: a `rateParam` given as a formula.
+    Function,
+    /// An object imported from a workspace file; its class is not known here.
+    Imported,
+}
+
+/// CombineHarvester's `_rateParams` workspace, as far as the card tells: `SetupRateParamVar`, `SetupRateParamFunc`
+/// and `SetupRateParamWspObj` put the `param`, `rateParam` and `extArg` names in it (not the other nuisances), and
+/// each of them fails in its own way on what is already there.
+#[derive(Default)]
+struct RateParams {
+    held: HashMap<String, Held>,
+    /// Something was imported from a workspace file. It came with everything it depends on, under names not known
+    /// here: from then on a name this does not hold may be in the workspace all the same.
+    anything_imported: bool,
+}
+
+impl RateParams {
+    /// `SetupRateParamVar`: the `RooRealVar` of that name, made if there is none. Over a formula of that name the
+    /// import fails ("another instance with same name already in the workspace") and the null pointer it leaves is
+    /// used. `Err` is why it crashes.
+    fn var(&mut self, name: &str) -> Result<(), String> {
+        match self.held.get(name) {
+            Some(Held::Function) => Err(format!("{name} is a formula rateParam already: no RooRealVar of that name can be added to it, and the null pointer that leaves is used")),
+            Some(_) => Ok(()),
+            None => {
+                self.held.insert(name.to_string(), Held::Var);
+                Ok(())
+            }
+        }
+    }
+
+    /// An object taken from a workspace under `name`.
+    fn imported(&mut self, name: &str) {
+        self.held.entry(name.to_string()).or_insert(Held::Imported);
+        self.anything_imported = true;
+    }
+
+    /// `SetupRateParamWspObj(name, spec)`: the import, whose outcome CombineHarvester does not look at, and then
+    /// the object it expects to have: after a failed import that is a null pointer, unless the name was there
+    /// before. `Some` is why it crashes.
+    fn import(&mut self, name: &str, spec: &str, files: &mut Files) -> Option<String> {
+        match import_from_workspace(spec, files) {
+            Ok(()) => {
+                self.imported(name);
+                None
+            }
+            Err(e) => (!self.held.contains_key(name)).then_some(e),
+        }
+    }
+
+    /// `SetupRateParamFunc(name, formula, arguments)`: nothing when the workspace has a function of that name,
+    /// else `RooFormulaVar(name, formula, RooArgList(argSet(arguments)))`. `Some` is the word of the line at fault
+    /// and why CombineHarvester does not get past it: an argument the workspace does not hold (`argSet` throws on
+    /// it with ROOT 6.34, and nothing catches that), an `@k` past the arguments (which `argSet` counts once each),
+    /// a parameter used by name without being an argument, or brackets that do not close (the formula does not
+    /// compile). Whether the formula compiles is not checked beyond that.
+    fn formula(&mut self, name: &str, formula: &str, arguments: &str) -> Option<(usize, String)> {
+        if self.held.contains_key(name) {
+            return None;
+        }
+        if self.anything_imported {
+            // the name, or an argument, may have come with an imported object
+            self.held.insert(name.to_string(), Held::Imported);
+            return None;
+        }
+        let mut args: Vec<&str> = Vec::new();
+        for a in arguments.split(',') {
+            if !self.held.contains_key(a) {
+                let why = if a.is_empty() { "an empty name in the list of arguments".to_string() } else { format!("{a} is not a param, a rateParam or an extArg that CombineHarvester has read at this line") };
+                return Some((5, format!("\"RooWorkspace::argSet(_rateParams) no RooAbsArg named \"{a}\" in workspace\": {why}")));
+            }
+            if !args.contains(&a) {
+                args.push(a);
+            }
+        }
+        let mut depth = (0i32, 0i32);
+        for c in formula.chars() {
+            match c {
+                '(' => depth.0 += 1,
+                ')' => depth.0 -= 1,
+                '[' => depth.1 += 1,
+                ']' => depth.1 -= 1,
+                _ => {}
+            }
+            if depth.0 < 0 || depth.1 < 0 {
+                break;
+            }
+        }
+        if depth != (0, 0) {
+            return Some((4, "\"RooFormula did not compile or is invalid\": the brackets of the formula do not close".into()));
+        }
+        let bytes = formula.as_bytes();
+        let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let mut i = 0;
+        while i < bytes.len() {
+            let c = bytes[i];
+            if c == b'@' {
+                let end = (i + 1..bytes.len()).find(|&k| !bytes[k].is_ascii_digit()).unwrap_or(bytes.len());
+                if let Ok(k) = formula[i + 1..end].parse::<usize>() {
+                    if k >= args.len() {
+                        let n = args.len();
+                        return Some((4, format!("@{k} in a formula with {n} argument{}", if n == 1 { "" } else { "s" })));
+                    }
+                }
+                i = end.max(i + 1);
+            } else if c.is_ascii_digit() || (c == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+                // a number, with its exponent and suffix
+                i = (i..bytes.len()).find(|&k| !(word(bytes[k]) || bytes[k] == b'.')).unwrap_or(bytes.len());
+            } else if c.is_ascii_alphabetic() || c == b'_' {
+                let end = (i..bytes.len()).find(|&k| !word(bytes[k])).unwrap_or(bytes.len());
+                let id = &formula[i..end];
+                let member = matches!(bytes.get(end), Some(b'(' | b':')) || (i >= 1 && matches!(bytes[i - 1], b':' | b'.'));
+                if !member && self.held.contains_key(id) && !args.contains(&id) {
+                    return Some((4, format!("\"RooFormula did not compile or is invalid\": {id} is used in the formula by name and is not one of its arguments")));
+                }
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+        self.held.insert(name.to_string(), Held::Function);
+        None
+    }
+}
+
 /// The process name and signal flag of column `p`: the first process line as indices if they are integers, else
 /// the second (as `ParseDatacard`).
 fn process_of(first: &ChLine, second: &ChLine, p: usize) -> Option<(String, bool)> {
@@ -656,7 +970,7 @@ fn syst_finding(rule: &'static str, severity: Severity, s: &Syst, message: Strin
 /// The eleven checks of `ValidateCards`, with its thresholds from `o`.
 pub fn checks(ch: &Ch, o: &Options) -> Vec<Finding> {
     let mut out = Vec::new();
-    let bins: BTreeSet<&str> = ch.procs.iter().map(|p| p.bin.as_str()).collect();
+    let bins = ch.bin_set();
     // the processes GetShape() throws on, in the order the checks come to them
     let refused = RefCell::new(Vec::new());
     let backgrounds = |b: &str| ch.shape(ch.procs.iter().filter(move |p| p.bin == b && !p.signal), &refused);
@@ -727,10 +1041,23 @@ pub fn checks(ch: &Ch, o: &Options) -> Vec<Finding> {
         }
         // CheckEmptyBins
         for &b in &bins {
-            let Some(total) = backgrounds(b) else { continue };
+            let (total, summed) = match backgrounds(b) {
+                Some(total) => (total, true),
+                // every background histogram of the channel was refused: GetShape() throws
+                None if ch.procs.iter().any(|p| p.bin == b && !p.signal && p.shape.is_some()) => continue,
+                None => (default_th1f(), false),
+            };
             for i in 1..=total.nbins() {
                 if total.content(i) <= 0.0 {
-                    out.push(Finding::new("emptyBkgBin", Severity::Warning, format!("bin {i} of {b} has no background")).channel(b).bin(i).integer("bin", i as i64));
+                    let (severity, message) = if summed {
+                        (Severity::Warning, format!("bin {i} of {b} has no background"))
+                    } else if b.is_empty() {
+                        let what = "an artefact of ValidateDatacards.py, not a fault of the card: CombineHarvester files a param line under a channel with no name, which has no process, sums nothing for it, and reports bin 1 of the empty one-bin histogram it gets";
+                        (Severity::Info, what.to_string())
+                    } else {
+                        (Severity::Warning, format!("{b} has no background process: CombineHarvester sums nothing for it, and reports bin 1 of the empty one-bin histogram it gets"))
+                    };
+                    out.push(Finding::new("emptyBkgBin", severity, message).channel(b).bin(i).integer("bin", i as i64));
                 }
             }
         }
@@ -797,8 +1124,26 @@ pub fn checks(ch: &Ch, o: &Options) -> Vec<Finding> {
         );
     }
 
+    // a rate that only a RooWorkspace knows: taken as not zero below, and its channel's signals are not compared
+    for p in ch.procs.iter().filter(|p| !p.rate_known) {
+        out.push(
+            Finding::new(
+                "workspaceNotEvaluated",
+                Severity::Info,
+                format!(
+                    "{} in {} is in a RooWorkspace, which is not read here: CombineHarvester takes its rate from there (a RooDataHist's sum of entries, or the card's rate times the pdf's _norm), so emptyProcessShape for it and smallSignalProc for the signals of {} were not checked",
+                    p.process, p.bin, p.bin
+                ),
+            )
+            .channel(&p.bin)
+            .process(&p.process)
+            .line(p.line)
+            .columns(p.columns),
+        );
+    }
+
     // CheckEmptyShapes
-    let empty: Vec<&Proc> = ch.procs.iter().filter(|p| p.rate == 0.0).collect();
+    let empty: Vec<&Proc> = ch.procs.iter().filter(|p| p.rate_known && p.rate == 0.0).collect();
     for p in &empty {
         out.push(Finding::new("emptyProcessShape", Severity::Warning, format!("{} in {} has zero yield", p.process, p.bin)).channel(&p.bin).process(&p.process).line(p.line).columns(p.columns));
     }
@@ -831,6 +1176,9 @@ pub fn checks(ch: &Ch, o: &Options) -> Vec<Finding> {
     // CheckSmallSignals
     for &b in &bins {
         let signals: Vec<&Proc> = ch.procs.iter().filter(|p| p.bin == b && p.signal).collect();
+        if signals.iter().any(|p| !p.rate_known) {
+            continue;
+        }
         let total = ch.rate(signals.iter().copied());
         let names: BTreeSet<&str> = signals.iter().map(|p| p.process.as_str()).collect();
         for name in names {
@@ -850,4 +1198,68 @@ pub fn checks(ch: &Ch, o: &Options) -> Vec<Finding> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranges_as_parse_datacard_splits_them() {
+        assert_eq!(range("[0,2]"), Some(["0", "2"]));
+        assert_eq!(range("[0,2,3]"), None);
+        assert_eq!(range("[0;2]"), None);
+        assert_eq!(range("0,2]x"), None);
+        assert_eq!(range("a[0,2"), None);
+        assert_eq!(range("a[0,2]"), Some(["0", "2"]), "any four pieces");
+        assert_eq!(bad_range("[0,2]"), None);
+        assert_eq!(bad_range("[0,two]"), Some("two"));
+        assert_eq!(bad_range("[,2]"), Some(""));
+        assert_eq!(bad_range("[x,y,z]"), None);
+    }
+
+    #[test]
+    fn paths_expand_from_the_environment() {
+        assert_eq!(expand("ws.root").as_deref(), Some("ws.root"));
+        assert_eq!(expand("$CARDFIT_NO_SUCH_VARIABLE/ws.root"), None);
+        assert_eq!(expand("a/${CARDFIT_NO_SUCH_VARIABLE}"), None);
+        assert_eq!(expand("a/${PATH"), None, "an open brace");
+        if let Ok(path) = std::env::var("PATH") {
+            assert_eq!(expand("$PATH/ws.root"), Some(format!("{path}/ws.root")));
+            assert_eq!(expand("a/${PATH}b"), Some(format!("a/{path}b")));
+            assert_eq!(expand("$(PATH)"), Some(path));
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            assert_eq!(expand("~/ws.root"), Some(format!("{home}/ws.root")));
+        }
+        assert_eq!(expand("~other/ws.root").as_deref(), Some("~other/ws.root"));
+    }
+
+    #[test]
+    fn formulas_against_what_the_workspace_holds() {
+        let mut w = RateParams::default();
+        w.var("beta").unwrap();
+        w.var("e").unwrap();
+        assert_eq!(w.formula("f1", "@0*2", "beta"), None);
+        assert_eq!(w.held["f1"], Held::Function);
+        // a number over a formula; a formula over anything
+        assert!(w.var("f1").is_err());
+        assert_eq!(w.formula("beta", "@7", "nobody"), None);
+        // arguments: unknown, empty, counted once
+        assert_eq!(w.formula("f2", "@0", "gamma").unwrap().0, 5);
+        assert_eq!(w.formula("f2", "@0", "beta,").unwrap().0, 5);
+        assert_eq!(w.formula("f2", "@0+@1", "beta,beta").unwrap().0, 4);
+        assert_eq!(w.formula("f2", "@0+@1", "beta,e"), None);
+        // by name: an argument is fine, a parameter that is not one is not; numbers and calls are neither
+        assert_eq!(w.formula("f3", "beta*1e-3+2.E2+.5e1", "beta"), None);
+        assert_eq!(w.formula("f4", "e*2", "beta").unwrap().0, 4);
+        assert_eq!(w.formula("f4", "TMath::Exp(@0)+e(1)+a.e", "beta"), None);
+        assert_eq!(w.formula("f5", "(@0", "beta").unwrap().0, 4);
+        assert_eq!(w.formula("f5", "@0)(", "beta").unwrap().0, 4);
+        assert!(!w.held.contains_key("f5"));
+        // once something came from a workspace file, a name not held may be there all the same
+        w.imported("alpha");
+        assert_eq!(w.formula("f6", "@0*@5", "nobody"), None);
+        assert_eq!(w.held["f6"], Held::Imported);
+    }
 }

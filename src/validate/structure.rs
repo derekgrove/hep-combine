@@ -568,7 +568,7 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
                     out.at("unknownName", Severity::Error, n, Some(&words[0]), format!("autoMCStats: no such channel '{}'", words[0].text));
                 }
                 if words[0].text != "*" && words[0].text.contains('*') {
-                    out.at("officialToolStops", Severity::Info, n, Some(&words[0]), format!("autoMCStats '{}': CombineHarvester takes the channel literally (only '*' means every channel), so ValidateDatacards.py makes no autoMCStats checks for these channels", words[0].text));
+                    out.at("officialToolReadsDifferently", Severity::Info, n, Some(&words[0]), format!("autoMCStats '{}': CombineHarvester takes the channel literally (only '*' means every channel), so ValidateDatacards.py makes no autoMCStats checks for these channels", words[0].text));
                 }
                 if let (Some(t), Some(inc)) = (threshold, include) {
                     card.auto.push((words[0].text.clone(), t, inc));

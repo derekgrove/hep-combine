@@ -244,6 +244,13 @@ impl Files {
         self.open(path).map(|_| ())
     }
 
+    /// The class of the object `name` (`dir/sub/object`) in the file at `path`: `Ok(None)` when the file has no
+    /// such object, `Err` when the file does not open or the directory cannot be read.
+    pub fn class_of(&mut self, path: &Path, name: &str) -> Result<Option<String>, String> {
+        let opened = self.open(path)?;
+        Ok(key(opened, name)?.map(|k| k.class_name))
+    }
+
     fn open(&mut self, path: &Path) -> Result<&mut Opened, String> {
         let entry = self.opened.entry(path.to_path_buf()).or_insert_with(|| {
             LocalFile::open(path)
@@ -259,25 +266,34 @@ impl Files {
             Ok(o) => o,
             Err(e) => return Fetched::NoFile(e),
         };
-        let trimmed = name.trim_matches('/');
-        let (dir, hist) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
-        if !opened.directories.contains_key(dir) {
-            let keys = match opened.file.directory_keys_at(dir) {
-                Ok(keys) => latest_cycles(&keys).into_iter().map(|k| (k.name.clone(), k.clone())).collect(),
-                Err(hep_root::Error::KeyNotFound(_)) => HashMap::new(),
-                Err(e) => return Fetched::Unreadable(e.to_string()),
-            };
-            opened.directories.insert(dir.to_string(), keys);
-        }
-        let Some(k) = opened.directories[dir].get(hist) else { return Fetched::Missing };
+        let k = match key(opened, name) {
+            Ok(Some(k)) => k,
+            Ok(None) => return Fetched::Missing,
+            Err(e) => return Fetched::Unreadable(e),
+        };
         let Some(class) = Class::of(&k.class_name) else {
             return Fetched::Unreadable(format!("a {}, not a one-dimensional histogram (TH1F, TH1D, ...)", k.class_name));
         };
-        match opened.file.histogram(k) {
+        match opened.file.histogram(&k) {
             Ok(h) => Fetched::Hist(H::from_root(class, &h)),
             Err(e) => Fetched::Unreadable(e.to_string()),
         }
     }
+}
+
+/// The key of the object `name` (`dir/sub/object`), highest cycle; the keys of each directory are listed once.
+fn key(opened: &mut Opened, name: &str) -> Result<Option<Key>, String> {
+    let trimmed = name.trim_matches('/');
+    let (dir, object) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
+    if !opened.directories.contains_key(dir) {
+        let keys = match opened.file.directory_keys_at(dir) {
+            Ok(keys) => latest_cycles(&keys).into_iter().map(|k| (k.name.clone(), k.clone())).collect(),
+            Err(hep_root::Error::KeyNotFound(_)) => HashMap::new(),
+            Err(e) => return Err(e.to_string()),
+        };
+        opened.directories.insert(dir.to_string(), keys);
+    }
+    Ok(opened.directories[dir].get(object).cloned())
 }
 
 /// The shapes rule that covers `process` in `channel`, by Combine's and CombineHarvester's precedence: (process,

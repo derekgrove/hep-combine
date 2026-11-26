@@ -188,15 +188,51 @@ The official rules, with `ValidateDatacards.py`'s defaults:
 
 The template checks (the first three, `smallShapeEff*`, `emptyBkgBin`, `binErrorIsNotSumw2`, `largeBinError`) run
 only on a shape card, where every process comes from a histogram, as in `ValidateCards`. Where CombineHarvester
-would throw, `ValidateDatacards.py` writes nothing. Here that is an `officialToolStops` finding, and the object is
-left out. It throws while it reads the card (a histogram that is not there), and also in a check: a template of
-an integer class (`TH1I`, `TH1S`, ...) is one Combine takes like any other, but CombineHarvester cuts it to whole
-numbers when it normalises it, which empties it, and throws when a check sums the shapes of its channel.
+would throw or crash, `ValidateDatacards.py` writes nothing. Here that is an `officialToolStops` finding, and the
+object is left out. It stops
+
+- while it reads the card: a histogram that is not there, a number that does not parse;
+- on `rateParam`, `extArg` and `param` lines, which it keeps in a workspace of its own that holds only their names,
+  each from its line on (an `extArg` from the start). A formula whose argument is not there yet (defined further
+  down, or an ordinary nuisance), an `@k` past the arguments, a parameter used by name without being an argument, a
+  number under the name of a formula, and an object of a workspace file that does not open from the working
+  directory or holds no such workspace: each ends the run (with ROOT 6.34, an exception nobody catches or a null
+  pointer). Combine itself accepts some of these cards;
+- in a check: a template of an integer class (`TH1I`, `TH1S`, ...) is one Combine takes like any other, but
+  CombineHarvester cuts it to whole numbers when it normalises it, which empties it, and throws when a check sums
+  the shapes of its channel.
+
+Three things in `validation.json` are artefacts of the tool, and are reproduced with a finding that says so:
+
+- CombineHarvester takes the `bin`, `process`, `process` and `rate` lines for the process block only when all four
+  have the same number of words (a comment after the rates is enough to break that). Otherwise it reads no process
+  and no nuisance, without a word (`officialToolReadsDifferently`), and a card without a process passes for a shape
+  card.
+- A channel without a background process (only an observation, or only signals) is reported as `emptyBkgBin` bin 1:
+  the sum of no histogram is an empty one-bin histogram.
+- A `param` line is a systematic without a channel, so a shape card with one gets an `emptyBkgBin` for a channel
+  with an empty name (an info here).
+
+Compared with `ValidateDatacards.py` itself (CombineHarvester at its commit 54fbb7a, built against Combine v10.3.1
+and ROOT 6.34.10) on 527 cards: the fixtures and the 131 cards the tests write, 149 synthetic cards, the 176 cards
+in the `data` directory of Combine's repository, and 68 cards written to probe one behaviour each. On 393 the two
+`validation.json` files are byte for byte the same, with the same printed summary (3,307 numbers on Combine's
+cards alone); on 125 the tool stops and an `officialToolStops` finding says where; never does a finding say it
+stops when it does not. The other 9 are the gaps below.
 
 Gaps:
-- Shapes from a RooWorkspace are not evaluated. As in CombineHarvester, such a card is not a shape card, and its
-  rates stay the card's: a `_norm` function in the workspace is not applied.
-- `$MASS` defaults to 120, as in Combine and cardfit. `ValidateDatacards.py` defaults to `*`; pass `--mass`.
+- What is inside a RooWorkspace is not read. As in CombineHarvester, a card with a process in one is not a shape
+  card. CombineHarvester takes such a process's rate from the workspace (a `RooDataHist`'s sum of entries, or the
+  card's rate times the pdf's `_norm`), so `emptyProcessShape` for it and `smallSignalProc` for its channel's
+  signals are not checked: a `workspaceNotEvaluated` finding names each such process (6 of the 9 cards). Nor is
+  it checked that a workspace holds the object a `rateParam` or `extArg` line takes from it, without which the tool
+  crashes (2 cards).
+- Whether a `rateParam` formula compiles is checked only for brackets that do not close and for parameters used
+  by name: an unknown identifier in it ends the run unannounced (1 card).
+- `$MASS` defaults to 120, as in Combine and cardfit. `ValidateDatacards.py` defaults to `*`; pass the same
+  `--mass` to both when comparing.
+- A workspace file of a `rateParam` or `extArg` line is looked for from the working directory, as
+  CombineHarvester does: run `cardfit validate` from where you would run `ValidateDatacards.py`.
 - nlohmann::json prints doubles with Grisu2 and Rust prints the shortest round-trip digits. The two agree on the
   numbers here; they could differ in the last digit of a rare value.
 - CombineHarvester reads a card differently from Combine, and the official layer follows CombineHarvester:

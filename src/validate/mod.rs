@@ -82,7 +82,9 @@ pub const RULES: &[Rule] = &[
     rule("largeBinError", Layer::Official, "bins of the background template have a large relative bin error"),
     rule("smallSignalProc", Layer::Official, "small signal process"),
     rule("smallShapeEff1bin", Layer::Official, "shape uncertainties with 1 bin only (consider lnN)"),
-    rule("officialToolStops", Layer::Structure, "CombineHarvester would stop here, reading the card or in a check, so ValidateDatacards.py gives no result"),
+    rule("officialToolStops", Layer::Structure, "CombineHarvester would stop or crash here, reading the card or in a check, so ValidateDatacards.py gives no result"),
+    rule("officialToolReadsDifferently", Layer::Structure, "CombineHarvester reads this differently from Combine, so ValidateDatacards.py checks another card than Combine fits"),
+    rule("workspaceNotEvaluated", Layer::Structure, "a process in a RooWorkspace, which is not read: the official checks that need its rate were skipped"),
     rule("unreadableCard", Layer::Structure, "the card cannot be read"),
     rule("badNumber", Layer::Structure, "a number that does not parse, or one Combine refuses"),
     rule("badSyntax", Layer::Structure, "a directive line not in the form Combine expects"),
@@ -313,6 +315,7 @@ pub fn validate(card_path: &str, options: &Options) -> Report {
     let card = structure::read(card_path, &text, options, &mut files, &mut findings);
     let ch = official::read(card_path, &text, &options.mass, &mut files);
     findings.extend(ch.stops.iter().cloned());
+    findings.extend(ch.notes.iter().cloned());
     findings.extend(official::checks(&ch, options));
     model_checks::run(card_path, &card, &mut files, options, &mut findings);
     let order = |f: &Finding| RULES.iter().position(|r| r.code == f.rule).unwrap_or(RULES.len());
