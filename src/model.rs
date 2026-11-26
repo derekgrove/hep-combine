@@ -572,11 +572,12 @@ impl Model {
         let Some(mc_errors) = mc_errors else {
             return Err("the card has autoMCStats: pass the MC errors (shapes::read_cells)".into());
         };
-        // The last autoMCStats line matching a bin decides for it.
+        // The last autoMCStats line matching a bin's channel decides for it (the pattern names the card's channel, not
+        // the `<channel>__b<k>` bins a multi-bin template is split into).
         let mut flags: Vec<Option<&AutoMcStats>> = vec![None; self.bins.len()];
         for a in &card.auto_mc_stats {
-            for (j, b) in self.bins.iter().enumerate() {
-                if matches(&a.channel, b) {
+            for (j, channel) in self.channel_of.iter().enumerate() {
+                if matches(&a.channel, channel) {
                     flags[j] = Some(a);
                 }
             }

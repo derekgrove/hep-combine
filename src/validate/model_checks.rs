@@ -5,7 +5,7 @@
 //! Hessian of the NLL on the pre-fit Asimov data, bins with data but no background, the autoMCStats bins and the
 //! parameters they will add, and `lint`'s findings.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use nalgebra::DMatrix;
 
@@ -338,18 +338,6 @@ fn mc_stats(model: &Model, card: &Card, out: &mut Vec<Finding>) {
             entry.1 += (0..nu.len()).filter(|&i| model.cell_bin[i] == j && model.rate[i] != 0.0 && nu[i] >= 0.0 && model.rel_err[i] * coeff[i] > 0.0).count();
         } else {
             entry.2 += 1;
-        }
-    }
-    // model.rs matches an autoMCStats pattern against the bin's own name, which for a shape card is `<channel>__b<k>`:
-    // a pattern naming a channel then matches none of its template bins
-    for (pat, _, _) in &card.auto {
-        let missed: BTreeSet<&str> = (0..model.bins.len()).filter(|&j| model.bins[j] != model.channel_of[j] && fnmatch(pat, &model.channel_of[j]) && !fnmatch(pat, &model.bins[j])).map(|j| model.channel_of[j].as_str()).collect();
-        if !missed.is_empty() {
-            let names: Vec<&str> = missed.into_iter().collect();
-            out.push(
-                Finding::new("notSupportedByCardfit", Severity::Warning, format!("autoMCStats '{pat}' names the shape channel(s) {}: Combine applies it to their bins, cardfit's model does not (it matches the pattern against its per-bin names), so cardfit fits without these MC-stat parameters", names.join(", ")))
-                    .channel(names[0]),
-            );
         }
     }
     let (mut total, mut channels) = (0, 0);

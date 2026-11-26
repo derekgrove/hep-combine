@@ -485,10 +485,11 @@ fn model_mc_stats() {
     assert_eq!(preview.value("bins_at_or_below"), Some(&Value::Integer(0)));
     assert_eq!(preview.value("parameters"), Some(&Value::Integer(2)));
     assert_eq!(count(&r, "notSupportedByCardfit"), 0);
-    // a named channel: Combine applies it; cardfit's model matches it against `sr__b1`... and misses
+    // a named channel: the same as `*`
     let r = run(&card("mcnamed", &MC.replace("PATTERN", "sr").replace("THRESHOLD", "143")));
-    assert_eq!(count(&r, "notSupportedByCardfit"), 1);
+    assert_eq!(count(&r, "notSupportedByCardfit"), 0);
     assert_eq!(count(&r, "mcStatsPreview"), 2);
+    assert_eq!(r.of("mcStatsPreview").next().unwrap().value("parameters"), Some(&Value::Integer(2)));
     // without autoMCStats: no preview
     let r = run(&card("nomc", &MC.replace("PATTERN autoMCStats THRESHOLD\n", "")));
     assert_eq!(count(&r, "mcStatsPreview") + count(&r, "mcStatsEmptyBin"), 0);
