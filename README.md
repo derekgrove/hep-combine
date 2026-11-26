@@ -139,7 +139,8 @@ Not yet: `gmM`, `trG`, `unif`, `dFD`, `constr`, `nuisance edit`, discrete profil
 `cardfit validate card.txt` checks a card in three layers and exits with 1 if any finding is an error.
 
 1. **The eleven checks of CombineHarvester's `ValidateDatacards.py`**, made on the numbers CombineHarvester holds
-   (`ValidationTools.cc`). CombineHarvester replaces a shape process's rate with its histogram's integral. Its
+   (`ValidationTools.cc`). CombineHarvester replaces a shape process's rate with its histogram's integral, and that
+   of a process in a RooWorkspace with what the workspace says, which cardfit reads with hep-root (below). Its
    `shape` systematics carry Up/nominal and Down/nominal integral ratios, and an lnN `k` has `value_d = 0`.
    `--official-json FILE` writes the same `validation.json`: the same keys and nesting, keys sorted, four-space
    indent, numbers as nlohmann::json prints them, and `null` when there is nothing. The text block is the one
@@ -199,8 +200,12 @@ object is left out. It stops
   each from its line on (an `extArg` from the start). A formula whose argument is not there yet (defined further
   down, or an ordinary nuisance), an `@k` past the arguments, a parameter used by name without being an argument, a
   number under the name of a formula, and an object of a workspace file that does not open from the working
-  directory or holds no such workspace: each ends the run (with ROOT 6.34, an exception nobody catches or a null
-  pointer). Combine itself accepts some of these cards;
+  directory, holds no such workspace, or whose workspace owns no `RooAbsArg` of the line's name (a dataset of that
+  name is not one): each ends the run (with ROOT 6.34, an exception nobody catches or a null pointer). Combine
+  itself accepts some of these cards;
+- on a RooWorkspace: a shapes line whose workspace, or the workspace of its systematics pattern, is not in the file
+  (a pattern without `:` names the workspace ""), and a `data_obs` that is not a dataset of the workspace (an
+  embedded dataset or a pdf is not one);
 - in a check: a template of an integer class (`TH1I`, `TH1S`, ...) is one Combine takes like any other, but
   CombineHarvester cuts it to whole numbers when it normalises it, which empties it, and throws when a check sums
   the shapes of its channel.
@@ -216,20 +221,38 @@ Three things in `validation.json` are artefacts of the tool, and are reproduced 
 - A `param` line is a systematic without a channel, so a shape card with one gets an `emptyBkgBin` for a channel
   with an empty name (an info here).
 
+Processes in a RooWorkspace are read as CombineHarvester reads them (`LoadShapes`, `Process::rate()`), with
+hep-root's RooFit reader, which lists what a workspace holds without evaluating anything. A dataset of the object's
+name gives the rate, its sum of entries (a `RooDataHist`'s weights, a `RooDataSet`'s); otherwise the object is the pdf
+(any `RooAbsReal`) and the rate line's value stays, `-1` included, also when nothing of that name is there, which
+CombineHarvester allows. Either is then multiplied by a `RooRealVar` `<object>_norm` if the workspace has one, at the
+value the last `param` or `rateParam` line of its name sets (clipped to its range; an `extArg` does not set it). A
+pdf whose shapes line has a systematics pattern looks for its normalisation under that pattern instead, with
+`$SYSTEMATIC` left in it. A `shape` systematic on such a process takes the ratios of the Up and Down `RooDataHist`s'
+sums of entries to the nominal's, all three from the workspace of the systematics pattern; without a pattern, or
+with pdfs, the card's numbers stay (for a `1`, `value_u = 1` and `value_d = 0`: an empty Down side). Where a number
+would need evaluating, or hep-root does not read the workspace (a class or layout it does not know), a
+`workspaceNotEvaluated` info says what and why, and the checks that need that number are skipped rather than
+guessed.
+
 Compared with `ValidateDatacards.py` itself (CombineHarvester at its commit 54fbb7a, built against Combine v10.3.1
-and ROOT 6.34.10) on 527 cards: the fixtures and the 131 cards the tests write, 149 synthetic cards, the 176 cards
-in the `data` directory of Combine's repository, and 68 cards written to probe one behaviour each. On 393 the two
+and ROOT 6.34.10) on 588 cards: the fixtures and the 162 cards the tests write, 149 synthetic cards, the 176 cards
+in the `data` directory of Combine's repository, and 98 cards written to probe one behaviour each. On 440 the two
 `validation.json` files are byte for byte the same, with the same printed summary (3,307 numbers on Combine's
-cards alone); on 125 the tool stops and an `officialToolStops` finding says where; never does a finding say it
-stops when it does not. The other 9 are the gaps below.
+cards alone); on 143 the tool stops and an `officialToolStops` finding says where; never does a finding say it
+stops when it does not. The other 5 are the gaps below.
 
 Gaps:
-- What is inside a RooWorkspace is not read. As in CombineHarvester, a card with a process in one is not a shape
-  card. CombineHarvester takes such a process's rate from the workspace (a `RooDataHist`'s sum of entries, or the
-  card's rate times the pdf's `_norm`), so `emptyProcessShape` for it and `smallSignalProc` for its channel's
-  signals are not checked: a `workspaceNotEvaluated` finding names each such process (6 of the 9 cards). Nor is
-  it checked that a workspace holds the object a `rateParam` or `extArg` line takes from it, without which the tool
-  crashes (2 cards).
+- What would have to be evaluated in a RooWorkspace, or what hep-root does not read, is not worked out: a
+  normalisation that is a function (a `RooFormulaVar`, a `RooAddition`, ...; 12 of Combine's cards have one, and no
+  finding of the tool depends on it there), a "pdf" that is a function and not a pdf (CombineHarvester multiplies its
+  rate by the function's integral over the observable), a sum of entries hep-root does not reproduce (a tree store
+  with weights), and a whole workspace it refuses. Each is a `workspaceNotEvaluated` finding, and
+  `emptyProcessShape` for the process, `smallSignalProc` for its channel's signals, or the checks of the systematic
+  are not made (3 cards, all written to show it). Whether such a workspace holds the object of a `rateParam` or
+  `extArg` line is not known either, without which the tool crashes (1 card).
+- A pdf's parameters become CombineHarvester parameters at their workspace values, which `GetRate` would use for a
+  nuisance of the same name; that is not modelled (a nuisance is at 0 unless a `param` line sets it).
 - Whether a `rateParam` formula compiles is checked only for brackets that do not close and for parameters used
   by name: an unknown identifier in it ends the run unannounced (1 card).
 - `$MASS` defaults to 120, as in Combine and cardfit. `ValidateDatacards.py` defaults to `*`; pass the same
