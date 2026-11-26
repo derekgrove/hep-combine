@@ -33,7 +33,6 @@ pub mod plots;
 pub mod pyfmt;
 pub mod robust_hesse;
 pub mod roots;
-pub mod rootw;
 pub mod shapes;
 pub mod stats;
 pub mod validate;

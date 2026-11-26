@@ -15,7 +15,7 @@ exclude = ["python/", "references/", "tests/cascades.rs"]
 
 [dependencies]
 delaunator = { version = "1.1", optional = true }
-hep-root = "0.3"
+hep-root = "0.4"
 rayon = "1"
 nalgebra = { version = "0.35", default-features = false, features = ["std"] }
 resvg = { version = "0.45", default-features = false, features = ["text"], optional = true }

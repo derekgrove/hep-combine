@@ -1,16 +1,17 @@
 //! `combine`'s command line on cardfit's machinery: the same flags, file names, trees and printed lines for the binned
 //! methods. Run it as `cardfit combine ...`, or through a link named `combine`. A flag it does not know stops the run:
-//! silently ignoring one could change the answer.
+//! silently ignoring one could change the answer. The output files are written uncompressed with hep-root's writer
+//! ([`hep_root::write`]), without ROOT.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use hep_root::write::{Axis, Column, Directory, Histogram, HistogramClass, Tree, WriteError};
 use rayon::prelude::*;
 
 use crate::fit::{fit, FitResult, Rng};
 use crate::model::Model;
 use crate::pyfmt::g;
 use crate::roots::brentq;
-use crate::rootw::{limit_tree, th1f, write, Column, Node};
 use crate::stats::{self, norm_sf};
 
 /// Flags that take a value and change nothing here, because this tool has no such knob (its fits run to full precision).
@@ -168,6 +169,61 @@ fn mh(o: &Options) -> f64 {
     o.mass.parse().unwrap_or(120.0)
 }
 
+/// Combine's `limit` tree from its rows: (limit, limitErr, iToy, quantileExpected).
+fn limit_tree(rows: &[(f64, f64, i32, f32)], mh: f64, seed: i32) -> Tree {
+    let n = rows.len();
+    Tree::new(
+        "limit",
+        vec![
+            ("limit".into(), Column::F64(rows.iter().map(|r| r.0).collect())),
+            ("limitErr".into(), Column::F64(rows.iter().map(|r| r.1).collect())),
+            ("mh".into(), Column::F64(vec![mh; n])),
+            ("syst".into(), Column::I32(vec![1; n])),
+            ("iToy".into(), Column::I32(rows.iter().map(|r| r.2).collect())),
+            ("iSeed".into(), Column::I32(vec![seed; n])),
+            ("iChannel".into(), Column::I32(vec![0; n])),
+            ("t_cpu".into(), Column::F32(vec![0.0; n])),
+            ("t_real".into(), Column::F32(vec![0.0; n])),
+            ("quantileExpected".into(), Column::F32(rows.iter().map(|r| r.3).collect())),
+        ],
+    )
+}
+
+/// A TH1F with the bins `values` and errors `errors` on [0, n] (`CMS_th1x`, as Combine's shapes directories), its
+/// entries the number of bins and its statistics summed from the values as given.
+fn th1f(name: &str, values: &[f64], errors: &[f64]) -> Histogram {
+    let n = values.len();
+    let err2: Vec<f64> = errors.iter().map(|e| e * e).collect();
+    let mut h = Histogram::new(HistogramClass::TH1F, name, name, Axis::Fixed { bins: n, min: 0.0, max: n as f64 })
+        .with_values(values)
+        .with_variances(&err2);
+    let (mut sx, mut sx2) = (0.0, 0.0);
+    for (k, v) in values.iter().enumerate() {
+        let c = k as f64 + 0.5;
+        sx += v * c;
+        sx2 += v * c * c;
+    }
+    h.entries = Some(n as f64);
+    h.stats = Some(vec![values.iter().sum(), err2.iter().sum(), sx, sx2]);
+    h
+}
+
+/// Write a file of `trees` and then the directories `dirs`, uncompressed, with hep-root's writer.
+fn write(path: &Path, trees: Vec<Tree>, dirs: Vec<(&str, Result<Directory, WriteError>)>) -> Result<(), String> {
+    let fail = |e: WriteError| match e {
+        WriteError::Io(e) => e.to_string(), // already names the file
+        e => format!("{}: {e}", path.display()),
+    };
+    let mut top = Directory::new();
+    for t in trees {
+        top.add_tree(t).map_err(fail)?;
+    }
+    for (name, d) in dirs {
+        top.add_directory(name, d.map_err(fail)?).map_err(fail)?;
+    }
+    top.write_file(path, &hep_root::write::Options::default()).map_err(fail)
+}
+
 fn asymptotic(model: &Model, o: &Options) -> Result<(), String> {
     let observed = matches!(o.run.as_str(), "both" | "observed");
     let expected = matches!(o.run.as_str(), "both" | "blind" | "expected");
@@ -190,7 +246,7 @@ fn asymptotic(model: &Model, o: &Options) -> Result<(), String> {
     if let Some(v) = l.observed {
         rows.push((v, 0.0, 0, -1.0));
     }
-    write(&file_name(o, "AsymptoticLimits"), &[limit_tree(&rows, mh(o), o.seed)])
+    write(&file_name(o, "AsymptoticLimits"), vec![limit_tree(&rows, mh(o), o.seed)], vec![])
 }
 
 fn significance(model: &Model, o: &Options) -> Result<(), String> {
@@ -202,7 +258,7 @@ fn significance(model: &Model, o: &Options) -> Result<(), String> {
     println!("\n -- Significance -- ");
     println!("Significance: {}", g(s.significance, 6));
     let row = (s.significance, 0.0, if asimov { -1 } else { 0 }, -1.0);
-    write(&file_name(o, "Significance"), &[limit_tree(&[row], mh(o), o.seed)])
+    write(&file_name(o, "Significance"), vec![limit_tree(&[row], mh(o), o.seed)], vec![])
 }
 
 /// The data this run fits: the observed counts, or an Asimov dataset with `-t -1`.
@@ -239,23 +295,23 @@ fn r_interval(model: &Model) -> Result<(f64, f64), String> {
 }
 
 /// One fit tree: the fit's status and every parameter with its global observable.
-fn fit_tree(name: &str, model: &Model, r: &FitResult, nll0: f64, poi: (f64, f64, f64, f64), nll_ratio: Option<f64>) -> Node {
+fn fit_tree(name: &str, model: &Model, r: &FitResult, nll0: f64, poi: (f64, f64, f64, f64), nll_ratio: Option<f64>) -> Tree {
     let mut b: Vec<(String, Column)> = vec![
-        ("fit_status".into(), Column::I(vec![if r.converged { 0 } else { -1 }])),
-        ("r".into(), Column::D(vec![poi.0])),
-        ("rErr".into(), Column::D(vec![poi.1])),
-        ("rLoErr".into(), Column::D(vec![poi.2])),
-        ("rHiErr".into(), Column::D(vec![poi.3])),
-        ("numbadnll".into(), Column::I(vec![0])),
-        ("nll_min".into(), Column::D(vec![r.nll - nll0])),
+        ("fit_status".into(), Column::I32(vec![if r.converged { 0 } else { -1 }])),
+        ("r".into(), Column::F64(vec![poi.0])),
+        ("rErr".into(), Column::F64(vec![poi.1])),
+        ("rLoErr".into(), Column::F64(vec![poi.2])),
+        ("rHiErr".into(), Column::F64(vec![poi.3])),
+        ("numbadnll".into(), Column::I32(vec![0])),
+        ("nll_min".into(), Column::F64(vec![r.nll - nll0])),
     ];
     if let Some(v) = nll_ratio {
-        b.push(("nll_nll0".into(), Column::D(vec![v])));
+        b.push(("nll_nll0".into(), Column::F64(vec![v])));
     }
     let last = model.names.len() - 1;
     for (k, n) in model.names.iter().enumerate().take(last) {
-        b.push((format!("{n}_In"), Column::D(vec![model.gobs[k]])));
-        b.push((n.clone(), Column::D(vec![r.point[k]])));
+        b.push((format!("{n}_In"), Column::F64(vec![model.gobs[k]])));
+        b.push((n.clone(), Column::F64(vec![r.point[k]])));
     }
     // the Barlow-Beeston parameters, at their best values for this fit
     let (_, x) = model.expected(&r.point);
@@ -264,29 +320,29 @@ fn fit_tree(name: &str, model: &Model, r: &FitResult, nll0: f64, poi: (f64, f64,
             let (bin, ch) = (&model.bins[j], &model.channel_of[j]);
             let i = if bin == ch { 0 } else { bin.rsplit("__b").next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(1) - 1 };
             let n = format!("prop_bin{ch}_bin{i}");
-            b.push((format!("{n}_In"), Column::D(vec![model.bb_gobs[j]])));
-            b.push((n, Column::D(vec![x[j]])));
+            b.push((format!("{n}_In"), Column::F64(vec![model.bb_gobs[j]])));
+            b.push((n, Column::F64(vec![x[j]])));
         }
     }
-    Node::Tree(name.into(), b)
+    Tree::new(name, b)
 }
 
 /// `shapes_*`: one directory per channel, each with its processes and totals as histograms.
-fn shapes_dir(name: &str, model: &Model, y: &crate::diagnostics::Yields, errors: bool) -> Node {
+fn shapes_dir(model: &Model, y: &crate::diagnostics::Yields, errors: bool) -> Result<Directory, WriteError> {
     let mut channels: Vec<String> = Vec::new();
     for c in &model.channel_of {
         if !channels.contains(c) {
             channels.push(c.clone());
         }
     }
-    let mut dirs = Vec::new();
+    let mut top = Directory::new();
     for ch in &channels {
         let bins: Vec<usize> = (0..model.bins.len()).filter(|&j| model.channel_of[j] == *ch).collect();
         let hist = |h: &str, pick: &dyn Fn(usize) -> Option<[f64; 2]>| {
             let v: Vec<[f64; 2]> = bins.iter().map(|&j| pick(j).unwrap_or([0.0, 0.0])).collect();
             let values: Vec<f64> = v.iter().map(|a| a[0]).collect();
             let errs: Vec<f64> = v.iter().map(|a| if errors { a[1] } else { 0.0 }).collect();
-            Node::Hist(h.to_string(), th1f(h, &values, &errs))
+            th1f(h, &values, &errs)
         };
         let per = &y.bins;
         let mut procs: Vec<String> = Vec::new();
@@ -297,16 +353,15 @@ fn shapes_dir(name: &str, model: &Model, y: &crate::diagnostics::Yields, errors:
                 }
             }
         }
-        let mut nodes: Vec<Node> = procs
-            .iter()
-            .map(|p| hist(p, &|j| per[j].processes.iter().find(|x| x.0 == *p).map(|x| x.1)))
-            .collect();
-        nodes.push(hist("total", &|j| Some(per[j].total)));
-        nodes.push(hist("total_background", &|j| Some(per[j].total_background)));
-        nodes.push(hist("total_signal", &|j| Some(per[j].total_signal)));
-        dirs.push(Node::Dir(ch.clone(), nodes));
+        let dir = top.add_directory(ch, Directory::new())?;
+        for p in &procs {
+            dir.add_histogram(hist(p, &|j| per[j].processes.iter().find(|x| x.0 == *p).map(|x| x.1)))?;
+        }
+        dir.add_histogram(hist("total", &|j| Some(per[j].total)))?;
+        dir.add_histogram(hist("total_background", &|j| Some(per[j].total_background)))?;
+        dir.add_histogram(hist("total_signal", &|j| Some(per[j].total_signal)))?;
     }
-    Node::Dir(name.into(), dirs)
+    Ok(top)
 }
 
 /// Look for a deeper minimum far along each nuisance: with autoMCStats a bin's MC error grows with its process's rate, so
@@ -368,7 +423,7 @@ fn fit_diagnostics(model: &Model, o: &Options) -> Result<(), String> {
     let m = nominal_model;
     let nll0 = m.nll_prefit(&m.nominal(0.0));
     let fb = &diag.fit_b.result;
-    let mut nodes = vec![fit_tree("tree_fit_b", &m, fb, nll0, (0.0, 0.0, 0.0, 0.0), None)];
+    let mut trees = vec![fit_tree("tree_fit_b", &m, fb, nll0, (0.0, 0.0, 0.0, 0.0), None)];
     println!("\n --- FitDiagnostics ---");
     let toy = if o.toys == -1 { -1 } else { 0 };
     let mut rows = Vec::new();
@@ -378,7 +433,7 @@ fn fit_diagnostics(model: &Model, o: &Options) -> Result<(), String> {
         let r_err = fs.result.names.iter().position(|n| *n == m.poi).map_or(0.0, |i| fs.result.errors[i]);
         let (lo, hi) = r_interval(&m)?;
         println!("Best fit r: {}  {}/+{}  (68% CL)", g(r_hat, 6), g(-lo, 6), g(hi, 6));
-        nodes.push(fit_tree("tree_fit_sb", &m, &fs.result, nll0, (r_hat, r_err, lo, hi), Some(fs.result.nll - fb.nll)));
+        trees.push(fit_tree("tree_fit_sb", &m, &fs.result, nll0, (r_hat, r_err, lo, hi), Some(fs.result.nll - fb.nll)));
         rows.push((r_hat, 0.0, toy, 0.5f32));
         rows.push((r_hat - lo, 0.0, toy, 0.16));
         rows.push((r_hat + hi, 0.0, toy, 0.84));
@@ -386,23 +441,24 @@ fn fit_diagnostics(model: &Model, o: &Options) -> Result<(), String> {
     } else {
         println!("Done with the background-only fit (r = 0)");
     }
+    let mut dirs = Vec::new();
     if o.save_shapes {
-        nodes.push(shapes_dir("shapes_prefit", &m, &diag.prefit, o.with_uncertainties));
-        nodes.push(shapes_dir("shapes_fit_b", &m, &diag.fit_b.yields, o.with_uncertainties));
+        dirs.push(("shapes_prefit", shapes_dir(&m, &diag.prefit, o.with_uncertainties)));
+        dirs.push(("shapes_fit_b", shapes_dir(&m, &diag.fit_b.yields, o.with_uncertainties)));
         if let Some(fs) = &diag.fit_s {
-            nodes.push(shapes_dir("shapes_fit_s", &m, &fs.yields, o.with_uncertainties));
+            dirs.push(("shapes_fit_s", shapes_dir(&m, &fs.yields, o.with_uncertainties)));
         }
     }
-    write(&PathBuf::from(format!("fitDiagnostics{}.root", o.name)), &nodes)?;
-    write(&file_name(o, "FitDiagnostics"), &[limit_tree(&rows, mh(o), o.seed)])
+    write(&PathBuf::from(format!("fitDiagnostics{}.root", o.name)), trees, dirs)?;
+    write(&file_name(o, "FitDiagnostics"), vec![limit_tree(&rows, mh(o), o.seed)], vec![])
 }
 
-fn mdf_tree(rows: &[(f32, f32, f32)], o: &Options, toy: i32) -> Node {
+fn mdf_tree(rows: &[(f32, f32, f32)], o: &Options, toy: i32) -> Tree {
     let base: Vec<(f64, f64, i32, f32)> = rows.iter().map(|r| (0.0, 0.0, toy, r.2)).collect();
-    let Node::Tree(name, mut b) = limit_tree(&base, mh(o), o.seed) else { unreachable!() };
-    b.push(("r".into(), Column::F(rows.iter().map(|r| r.0).collect())));
-    b.push(("deltaNLL".into(), Column::F(rows.iter().map(|r| r.1).collect())));
-    Node::Tree(name, b)
+    let mut t = limit_tree(&base, mh(o), o.seed);
+    t.columns.push(("r".into(), Column::F32(rows.iter().map(|r| r.0).collect())));
+    t.columns.push(("deltaNLL".into(), Column::F32(rows.iter().map(|r| r.1).collect())));
+    t
 }
 
 fn multidimfit(model: &Model, o: &Options) -> Result<(), String> {
@@ -430,7 +486,7 @@ fn multidimfit(model: &Model, o: &Options) -> Result<(), String> {
         }
         other => return Err(format!("MultiDimFit --algo {other}: not supported yet (none, singles, grid)")),
     }
-    write(&file_name(o, "MultiDimFit"), &[mdf_tree(&rows, o, toy)])
+    write(&file_name(o, "MultiDimFit"), vec![mdf_tree(&rows, o, toy)], vec![])
 }
 
 /// The saturated test statistic of a dataset.
@@ -490,7 +546,7 @@ fn goodness_of_fit(model: &Model, o: &Options) -> Result<(), String> {
         let t = saturated(model, &fixed)?;
         println!("\n --- GoodnessOfFit --- ");
         println!("Best fit test statistic: {}", g(t, 6));
-        return write(&file_name(o, "GoodnessOfFit"), &[limit_tree(&[(t, 0.0, 0, -1.0)], mh(o), o.seed)]);
+        return write(&file_name(o, "GoodnessOfFit"), vec![limit_tree(&[(t, 0.0, 0, -1.0)], mh(o), o.seed)], vec![]);
     }
     if o.toys < 0 {
         return Err("GoodnessOfFit -t -1 is not meaningful".into());
@@ -522,7 +578,7 @@ fn goodness_of_fit(model: &Model, o: &Options) -> Result<(), String> {
     let values: Vec<f64> = rows.iter().map(|r| r.0).collect();
     println!("\n --- GoodnessOfFit --- ");
     println!("{} toys; mean test statistic {}", values.len(), g(values.iter().sum::<f64>() / values.len().max(1) as f64, 6));
-    write(&file_name(o, "GoodnessOfFit"), &[limit_tree(&rows, mh(o), o.seed)])
+    write(&file_name(o, "GoodnessOfFit"), vec![limit_tree(&rows, mh(o), o.seed)], vec![])
 }
 
 /// Run a `combine` command line; returns the exit code.

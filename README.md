@@ -55,8 +55,8 @@ ln -s "$(which cardfit)" combine
 ./combine -M GoodnessOfFit --algo saturated card.txt [-t 500 --toysFrequentist]
 ```
 
-The `limit` tree, the fit trees and the `shapes_*` histograms are real ROOT files, written without ROOT and read back
-with ROOT and uproot. A flag it does not know stops the run. Not yet: `-M HybridNew` and the other toy-based methods,
+The `limit` tree, the fit trees and the `shapes_*` histograms are real ROOT files, written uncompressed without ROOT
+by `hep-root`'s writer, and read by ROOT and uproot. A flag it does not know stops the run. Not yet: `-M HybridNew` and the other toy-based methods,
 KS and AD, `fit_b` / `fit_s` as `RooFitResult`, negative r, physics models (`-P`), RooWorkspace input.
 
 With autoMCStats a process's MC error grows with its rate, so inflating a process can let the MC-stat parameters absorb
