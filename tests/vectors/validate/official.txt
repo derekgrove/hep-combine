@@ -1,0 +1,25 @@
+# Synthetic card for the eleven checks of ValidateDatacards.py (histograms: make_validate_fixture.C).
+imax 3
+jmax 4
+kmax *
+---
+shapes * * hists.root $CHANNEL/$PROCESS $CHANNEL/$PROCESS_$SYSTEMATIC
+---
+bin         sr cr one
+observation -1 -1 -1
+---
+bin     sr  sr      sr  sr  sr    cr  cr  one one
+process sig sigtiny bkg qcd empty sig bkg sig bkg
+process 0   -1      1   2   3     0   1   0   1
+rate    -1  -1      -1  -1  0     -1  -1  -1  -1
+---
+lumi    lnN   1.025 1.025 1.025 1.025     - 1.025 1.025 1.025 1.025
+big     lnN   -     -     1.2   -         - -     -     -     -
+edge    lnN   -     -     -     -         - -     1.1   -     -
+asym    lnN   -     -     -     0.95/1.15 - -     -     -     -
+asymlow lnN   -     -     -     0.8/1.05  - -     -     -     -
+jes     shape -     -     1     -         1 -     -     -     1
+res     shape -     -     1     -         - -     -     -     -
+same    shape -     -     1     -         - -     -     -     -
+emptyup shape 1     -     -     -         - -     -     -     -
+* autoMCStats 0

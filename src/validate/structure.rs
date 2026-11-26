@@ -42,7 +42,10 @@ pub struct Nuisance {
     pub name: String,
     pub pdf: String,
     pub columns: (usize, usize),
+    /// One per cell (`None` for `-`), padded with `None` when the line is short.
     pub entries: Vec<Option<Entry>>,
+    /// The line has fewer entries than there are cells.
+    pub short: bool,
 }
 
 /// A histogram read for the card: nominal (`nuisance` None), data (`process` data_obs) or a variation.
@@ -623,7 +626,7 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
         if non_null > 0 {
             kmax_count += 1;
         }
-        card.nuisances.push(Nuisance { line: n, name, pdf: pdf.to_string(), columns: words[0].columns(), entries });
+        card.nuisances.push(Nuisance { line: n, name, pdf: pdf.to_string(), columns: words[0].columns(), entries, short: numbers.len() < n_cells });
     }
     for k in gamma_bumped {
         if card.cells[k].rate == 0.0 {

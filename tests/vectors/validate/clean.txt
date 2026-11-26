@@ -1,0 +1,18 @@
+# Synthetic card on which none of the eleven checks of ValidateDatacards.py fires.
+imax 1
+jmax 1
+kmax *
+---
+shapes * * hists.root $CHANNEL/$PROCESS $CHANNEL/$PROCESS_$SYSTEMATIC
+---
+bin         ok
+observation 24
+---
+bin     ok  ok
+process sig bkg
+process 0   1
+rate    3   19
+---
+lumi lnN   1.025 1.025
+jes  shape -     1
+ok autoMCStats 10

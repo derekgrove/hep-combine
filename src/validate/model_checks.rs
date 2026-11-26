@@ -5,7 +5,7 @@
 //! Hessian of the NLL on the pre-fit Asimov data, bins with data but no background, the autoMCStats bins and the
 //! parameters they will add, and `lint`'s findings.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nalgebra::DMatrix;
 
@@ -96,6 +96,9 @@ fn card_checks(card: &Card, out: &mut Vec<Finding>) {
     // nuisances that do nothing, and nuisances that do the same thing
     let mut effects: BTreeMap<(String, Vec<(usize, u64, u64)>), Vec<usize>> = BTreeMap::new();
     for (k, nu) in card.nuisances.iter().enumerate() {
+        if nu.short {
+            continue; // a malformed line: nuisanceColumnCount
+        }
         let live: Vec<(usize, Entry)> = nu.entries.iter().enumerate().filter_map(|(i, e)| e.map(|e| (i, e))).filter(|&(i, e)| card.cells[i].rate != 0.0 && !(nu.pdf == "lnN" && e == Entry::Value(1.0))).collect();
         if live.is_empty() {
             out.push(
@@ -140,28 +143,28 @@ fn card_checks(card: &Card, out: &mut Vec<Finding>) {
     near_miss(card, out);
 }
 
-/// Whether `a` and `b` are within edit distance 2 (Levenshtein), by a DP restricted to the band |i - j| <= 2.
-fn within_two(a: &[char], b: &[char]) -> bool {
-    if a.len().abs_diff(b.len()) > 2 {
+/// Whether `a` and `b` are within edit distance `k` (Levenshtein), by a DP restricted to the band |i - j| <= k.
+fn within(a: &[char], b: &[char], k: usize) -> bool {
+    if a.len().abs_diff(b.len()) > k {
         return false;
     }
-    const FAR: usize = 3;
-    let mut prev: Vec<usize> = (0..=b.len()).map(|j| j.min(FAR)).collect();
+    let far = k + 1;
+    let mut prev: Vec<usize> = (0..=b.len()).map(|j| j.min(far)).collect();
     for i in 1..=a.len() {
-        let mut row = vec![FAR; b.len() + 1];
-        row[0] = i.min(FAR);
-        let lo = i.saturating_sub(2).max(1);
-        let hi = (i + 2).min(b.len());
+        let mut row = vec![far; b.len() + 1];
+        row[0] = i.min(far);
+        let lo = i.saturating_sub(k).max(1);
+        let hi = (i + k).min(b.len());
         for j in lo..=hi {
             let cost = usize::from(a[i - 1] != b[j - 1]);
-            row[j] = (prev[j - 1] + cost).min(prev[j] + 1).min(row[j - 1] + 1).min(FAR);
+            row[j] = (prev[j - 1] + cost).min(prev[j] + 1).min(row[j - 1] + 1).min(far);
         }
-        if row.iter().all(|&v| v >= FAR) {
+        if row.iter().all(|&v| v >= far) {
             return false;
         }
         prev = row;
     }
-    prev[b.len()] <= 2
+    prev[b.len()] <= k
 }
 
 /// The name with every run of digits replaced by `#`, and the runs.
@@ -199,6 +202,23 @@ fn one_token_family(a: &str, b: &str) -> bool {
     }
 }
 
+/// Two names a typo apart: at most two edits when both have 8 characters or more, one when the shorter has 5 to 7
+/// (two edits turn many short names into each other: `short` and `ghost`), none below 5.
+fn edit_typo(a: &[char], b: &[char]) -> bool {
+    match a.len().min(b.len()) {
+        0..=4 => false,
+        5..=7 => within(a, b, 1),
+        _ => within(a, b, 2),
+    }
+}
+
+/// Names that are the same but for their numbers (`CMS_lumi_2016` / `CMS_Lumi_2017`, `bin3` / `bin12`): a numbered
+/// family, compared with case and underscores folded.
+fn numbered_family(a: &(String, Vec<String>), b: &(String, Vec<String>)) -> bool {
+    let fold = |s: &str| s.to_lowercase().replace(['_', '-'], "");
+    a.1 != b.1 && fold(&a.0) == fold(&b.0)
+}
+
 fn near_miss(card: &Card, out: &mut Vec<Finding>) {
     let mut names: Vec<(&str, usize)> = Vec::new();
     for (n, l) in &card.names {
@@ -216,7 +236,7 @@ fn near_miss(card: &Card, out: &mut Vec<Finding>) {
                 Some((Severity::Warning, "they differ only in case or underscores"))
             } else if runs[i].1 == runs[j].1 && !runs[i].1.is_empty() && runs[i].0.replace(['#', '_'], "") == runs[j].0.replace(['#', '_'], "") {
                 Some((Severity::Warning, "they differ only in where the digits are"))
-            } else if chars[i].len().min(chars[j].len()) >= 5 && runs[i].0 != runs[j].0 && !one_token_family(a, b) && within_two(&chars[i], &chars[j]) {
+            } else if edit_typo(&chars[i], &chars[j]) && !numbered_family(&runs[i], &runs[j]) && !one_token_family(a, b) {
                 Some((Severity::Info, "they are within two edits of each other"))
             } else {
                 None
@@ -309,9 +329,22 @@ fn mc_stats(model: &Model, card: &Card, out: &mut Vec<Finding>) {
             }
         } else if (0.5 + sum * sum / err2).floor() <= *threshold {
             entry.0 += 1;
-            entry.1 += model.cell_stats.iter().filter(|s| model.cell_bin[s.cell] == j).count();
+            // one parameter per process with an MC error, signal included (CMSHistErrorPropagator::setupBinPars)
+            entry.1 += (0..nu.len()).filter(|&i| model.cell_bin[i] == j && model.rate[i] != 0.0 && nu[i] >= 0.0 && model.rel_err[i] * coeff[i] > 0.0).count();
         } else {
             entry.2 += 1;
+        }
+    }
+    // model.rs matches an autoMCStats pattern against the bin's own name, which for a shape card is `<channel>__b<k>`:
+    // a pattern naming a channel then matches none of its template bins
+    for (pat, _, _) in &card.auto {
+        let missed: BTreeSet<&str> = (0..model.bins.len()).filter(|&j| model.bins[j] != model.channel_of[j] && fnmatch(pat, &model.channel_of[j]) && !fnmatch(pat, &model.bins[j])).map(|j| model.channel_of[j].as_str()).collect();
+        if !missed.is_empty() {
+            let names: Vec<&str> = missed.into_iter().collect();
+            out.push(
+                Finding::new("notSupportedByCardfit", Severity::Warning, format!("autoMCStats '{pat}' names the shape channel(s) {}: Combine applies it to their bins, cardfit's model does not (it matches the pattern against its per-bin names), so cardfit fits without these MC-stat parameters", names.join(", ")))
+                    .channel(names[0]),
+            );
         }
     }
     let (mut total, mut channels) = (0, 0);
@@ -385,10 +418,15 @@ mod tests {
     #[test]
     fn edit_distance_two() {
         let c = |s: &str| s.chars().collect::<Vec<_>>();
-        assert!(within_two(&c("CMS_btag_heavy"), &c("CMS_btag_haevy")));
-        assert!(within_two(&c("lumi"), &c("lumi_x")));
-        assert!(!within_two(&c("lumi"), &c("lumi_xy")));
-        assert!(!within_two(&c("abcdef"), &c("abcxyz")));
+        assert!(within(&c("CMS_btag_heavy"), &c("CMS_btag_haevy"), 2));
+        assert!(within(&c("lumi"), &c("lumi_x"), 2));
+        assert!(!within(&c("lumi"), &c("lumi_xy"), 2));
+        assert!(!within(&c("abcdef"), &c("abcxyz"), 2));
+        assert!(!within(&c("CMS_btag_heavy"), &c("CMS_btag_haevy"), 1));
+        assert!(!edit_typo(&c("short"), &c("ghost")));
+        assert!(edit_typo(&c("jetres"), &c("jetrse")) == false && edit_typo(&c("jetres"), &c("jetre5")));
+        assert!(numbered_family(&digit_runs("CMS_Lumi_2016"), &digit_runs("CMS_lumi_2017")));
+        assert!(!numbered_family(&digit_runs("CMS_lumi_2016"), &digit_runs("CMS_lumi_2016")));
         assert!(one_token_family("CMS_eff_e", "CMS_eff_m"));
         assert!(!one_token_family("CMS_btag_heavy", "CMS_btag_haevy"));
         assert_eq!(digit_runs("CMS_2016_eff3"), ("CMS_#_eff#".to_string(), vec!["2016".to_string(), "3".to_string()]));
