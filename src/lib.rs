@@ -16,6 +16,7 @@
 //! - [`zscore`]: per-bin z-scores against the post-fit prediction, and the saturated chi-square.
 //! - `plots` (feature `plots`, on by default): the exclusion map, limit bands, stacks, pulls and impacts, as PNG,
 //!   SVG or PDF.
+//! - [`names`]: the masses a signal's name carries (`TChiWZ_300_292p5`).
 //! - [`roots`]: Brent's root finder, as scipy's `brentq`.
 #![forbid(unsafe_code)]
 
@@ -28,6 +29,7 @@ pub mod impacts;
 pub mod lbfgs;
 pub mod lint;
 pub mod model;
+pub mod names;
 #[cfg(feature = "plots")]
 pub mod plots;
 pub mod pyfmt;

@@ -299,7 +299,7 @@ fn signal_key(card: &cardfit::Datacard, model: &cardfit::Model, path: &str) -> S
         .collect();
     signals.sort();
     signals.dedup();
-    let carries_masses = |name: &str| name.contains('_') && cardfit::plots::masses(name).is_ok();
+    let carries_masses = |name: &str| name.contains('_') && cardfit::names::masses(name).is_ok();
     if signals.len() == 1 && carries_masses(signals[0]) {
         signals[0].to_string()
     } else {
