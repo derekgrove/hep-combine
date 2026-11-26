@@ -147,7 +147,8 @@ Not yet: `gmM`, `trG`, `unif`, `dFD`, `constr`, `nuisance edit`, discrete profil
    - missing shapes files (with a hint for absolute paths) and missing nominal, Up and Down histograms;
    - templates with different bin counts in one channel;
    - rate and observation against the integrals, at Combine's 1% and 0.5% tolerances;
-   - "Null norm" and "Bogus norm".
+   - "Null norm" and "Bogus norm";
+   - Up/Down templates of another class than the nominal, and two morphing algorithms on one process.
 
    Constructs that Combine accepts but cardfit does not are a separate `notSupportedByCardfit` finding, not an
    error. `cardfit::datacard::read` stays strict; this pass is a separate, tolerant reader.
@@ -156,7 +157,7 @@ Not yet: `gmM`, `trG`, `unif`, `dFD`, `constr`, `nuisance edit`, discrete profil
      largest; below 1e-3, an uncertainty above about 32 natural units);
    - bins with data, or with signal, but no background;
    - autoMCStats bins with no MC error, and a per-channel preview of the parameters autoMCStats adds;
-   - negative bins, and NaN or infinite numbers anywhere;
+   - negative rates, negative bins, and NaN or infinite numbers anywhere;
    - non-integer observations, nuisances with no effect, nuisances with identical effects, and near-miss names;
    - `lint`'s four findings, as coded rules.
 

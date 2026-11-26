@@ -24,6 +24,8 @@ pub struct Cell {
     pub rate: f64,
     pub line: usize,
     pub columns: (usize, usize),
+    /// A shapes line gives it a histogram (or a RooWorkspace pdf), so a rate of `-1` means the integral.
+    pub shaped: bool,
 }
 
 /// One entry of a nuisance line.
@@ -46,6 +48,9 @@ pub struct Nuisance {
     pub entries: Vec<Option<Entry>>,
     /// The line has fewer entries than there are cells.
     pub short: bool,
+    /// Combine keeps it: an entry other than `-`, 0 (or 1 for lnN) on a cell with a non-zero rate (`parseCard`'s
+    /// cleanup of systematics with no effect).
+    pub effective: bool,
 }
 
 /// A histogram read for the card: nominal (`nuisance` None), data (`process` data_obs) or a variation.
@@ -156,7 +161,21 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
         let (stripped, had_comment) = strip_comment(raw);
         let words = if had_comment { split(stripped, python_space) } else { words };
         if header && had_comment {
-            out.at("inlineComment", Severity::Error, n, None, format!("an inline comment on the '{key}' line: Combine does not strip comments before the rate line, so it reads the comment's words as entries"));
+            match key {
+                // parseCard reads only f[1] of these
+                "imax" | "jmax" | "kmax" => {}
+                // the comment's words are extra entries: the systematic pattern when there is only a nominal one
+                "shapes" => {
+                    let kept = split(stripped, python_space).len();
+                    let why = if kept == 5 {
+                        "with only a nominal pattern before it, Combine takes the comment's first word as the systematic pattern, so every shape nuisance on this line fails (\"Failed to find #...\"); cardfit strips it"
+                    } else {
+                        "Combine keeps the comment's words as extra entries of the line and ignores them here; cardfit strips it"
+                    };
+                    out.at("inlineComment", Severity::Warning, n, None, format!("an inline comment on a shapes line: {why}"));
+                }
+                _ => out.at("inlineComment", Severity::Error, n, None, format!("an inline comment on the '{key}' line: Combine does not strip comments before the rate line, so it reads the comment's words as entries")),
+            }
         }
         if !header {
             if key.starts_with('#') || key.starts_with("--") {
@@ -284,7 +303,7 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
                             signal_of.entry(p.clone()).or_insert((signal, k));
                         }
                     }
-                    card.cells.push(Cell { bin: b, process: p, signal, rate, line: n, columns: words[k + 1].columns() });
+                    card.cells.push(Cell { bin: b, process: p, signal, rate, line: n, columns: words[k + 1].columns(), shaped: false });
                 }
                 rate_at = Some(index);
                 break;
@@ -341,7 +360,7 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
     let mut seen: HashMap<(&str, &str), usize> = HashMap::new();
     for (i, c) in card.cells.iter().enumerate() {
         if let Some(&first) = seen.get(&(c.bin.as_str(), c.process.as_str())) {
-            out.findings.push(Finding::new("duplicateCell", Severity::Error, format!("({}, {}) appears twice in the process block (entries {} and {})", c.bin, c.process, first + 1, i + 1)).channel(&c.bin).process(&c.process).line(c.line).columns(c.columns));
+            out.findings.push(Finding::new("duplicateCell", Severity::Error, format!("({}, {}) appears twice in the process block (entries {} and {}): Combine keeps the last of them, cardfit stops", c.bin, c.process, first + 1, i + 1)).channel(&c.bin).process(&c.process).line(c.line).columns(c.columns));
         } else {
             seen.insert((c.bin.as_str(), c.process.as_str()), i);
         }
@@ -354,7 +373,11 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
     let mut group_members: Vec<(usize, String, Word)> = Vec::new();
     let mut params: Vec<(usize, Word)> = Vec::new();
     let mut auto_lines: Vec<(usize, String, Option<bool>, i64)> = Vec::new();
+    // parseCard appends every line of entries to ret.systs, effect or not, and every param and constr line; its
+    // cleanup drops a line with no effect and lowers the declared count with it, so kmax must count them all
     let mut kmax_count: i64 = 0;
+    // the names `Datacard.getAllVariables` knows, besides the nuisance lines Combine keeps
+    let mut existing: HashSet<String> = HashSet::new();
     let mut kmax_unknown = false;
     let mut gamma_bumped: HashSet<usize> = HashSet::new();
     for (index, raw) in lines.iter().enumerate().skip(rate_index + 1) {
@@ -364,7 +387,11 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
         }
         let (stripped, had_comment) = strip_comment(raw);
         let words = split(stripped, python_space);
-        if words.len() <= 1 {
+        if words.len() == 1 {
+            out.at("ignoredLine", Severity::Warning, n, Some(&words[0]), format!("'{}' alone on a line: Combine skips it, cardfit stops on it", words[0].text));
+            continue;
+        }
+        if words.is_empty() {
             continue;
         }
         if had_comment {
@@ -407,6 +434,10 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
         match pdf {
             p if is_entry_pdf(p) => {}
             "constr" | "discrete" => {
+                if pdf == "constr" {
+                    kmax_count += 1;
+                }
+                existing.insert(name.clone());
                 card.names.push((name, n));
                 continue;
             }
@@ -429,6 +460,7 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
                     }
                 }
                 kmax_count += 1;
+                existing.insert(name.clone());
                 params.push((n, words[0].clone()));
                 if let Some((other, first)) = pdf_of.get(&name) {
                     if is_entry_pdf(other) {
@@ -439,6 +471,7 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
                 continue;
             }
             "flatParam" => {
+                existing.insert(name.clone());
                 card.names.push((name, n));
                 continue;
             }
@@ -446,10 +479,12 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
                 if words.get(2).is_some_and(|w| w.text.contains(".root:")) {
                     out.at("notSupportedByCardfit", Severity::Info, n, Some(&words[2]), format!("extArg {name} from a RooWorkspace is valid for Combine but not supported by cardfit"));
                 }
+                existing.insert(name.clone());
                 card.names.push((name, n));
                 continue;
             }
             "rateParam" => {
+                existing.insert(name.clone());
                 card.names.push((name.clone(), n));
                 if words.len() < 5 || words.len() > 6 {
                     out.at("badSyntax", Severity::Error, n, Some(&words[1]), format!("rateParam {name}: expected <name> rateParam <channel> <process> <initial value> [range], or a formula and its arguments"));
@@ -557,8 +592,8 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
                 format!("{name} has {} entries for {n_cells} (bin, process) entries: Combine ignores the extra ones, CombineHarvester (ValidateDatacards.py) skips the whole line, cardfit stops", numbers.len()),
             );
         }
+        kmax_count += 1;
         let mut entries = vec![None; n_cells];
-        let mut non_null = 0;
         for (k, w) in numbers.iter().enumerate().take(n_cells) {
             let cell = &card.cells[k];
             let entry = if let Some((a, b)) = w.text.split_once('/') {
@@ -602,14 +637,6 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
                     }
                 }
             };
-            let null = match entry {
-                None => true,
-                Some(Entry::Value(v)) => pdf == "lnN" && v == 1.0,
-                Some(Entry::Asym(..)) => false,
-            };
-            if !null && cell.rate != 0.0 {
-                non_null += 1;
-            }
             entries[k] = entry;
         }
         if pdf == "gmN" {
@@ -624,14 +651,24 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
                 }
             }
         }
-        if non_null > 0 {
-            kmax_count += 1;
-        }
-        card.nuisances.push(Nuisance { line: n, name, pdf: pdf.to_string(), columns: words[0].columns(), entries, short: numbers.len() < n_cells });
+        card.nuisances.push(Nuisance { line: n, name, pdf: pdf.to_string(), columns: words[0].columns(), entries, short: numbers.len() < n_cells, effective: false });
     }
     for k in gamma_bumped {
         if card.cells[k].rate == 0.0 {
             card.cells[k].rate = 1e-6;
+        }
+    }
+    for nu in &mut card.nuisances {
+        nu.effective = nu.entries.iter().zip(&card.cells).any(|(e, c)| {
+            let null = match e {
+                None => true,
+                Some(Entry::Value(v)) => nu.pdf == "lnN" && *v == 1.0,
+                Some(Entry::Asym(..)) => false,
+            };
+            !null && c.rate != 0.0
+        });
+        if nu.effective {
+            existing.insert(nu.name.clone());
         }
     }
 
@@ -646,15 +683,18 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
     }
     if let Some((at, k)) = kmax {
         if !kmax_unknown && kmax_count != k {
-            out.at("headerCount", Severity::Error, at, None, format!("kmax {k}, but Combine counts {kmax_count} nuisances (lines whose entries all do nothing are not counted)"));
+            out.at("headerCount", Severity::Error, at, None, format!("kmax {k}, but Combine counts {kmax_count}: every line of entries (with an effect or not) and every param and constr line"));
         }
     }
-    let declared: HashSet<&str> = card.names.iter().map(|(n, _)| n.as_str()).collect();
+    // ModelTools.doNuisancesGroups: a member must be a nuisance Combine keeps, or a param, constr, flatParam, extArg,
+    // discrete or rateParam
     for (n, group, w) in &group_members {
-        if !declared.contains(w.text.as_str()) {
-            out.at("unknownName", Severity::Warning, *n, Some(w), format!("group {group} names {}, which is not a parameter of this card", w.text));
+        if !existing.contains(&w.text) {
+            let why = if card.nuisances.iter().any(|x| x.name == w.text) { " (it has no effect, so Combine drops it)" } else { "" };
+            out.at("unknownName", Severity::Error, *n, Some(w), format!("group {group} names {}, which does not exist{why}: Combine stops ('Nuisance group refers to nuisance ... but it does not exist')", w.text));
         }
     }
+    mixed_morphing(&mut card, !shapes.is_empty(), &mut out);
     let used: HashSet<&str> = card.nuisances.iter().map(|x| x.name.as_str()).chain(card.names.iter().filter(|(_, l)| params.iter().all(|(pl, _)| pl != l)).map(|(n, _)| n.as_str())).collect();
     for (n, w) in &params {
         if !used.contains(w.text.as_str()) {
@@ -735,6 +775,9 @@ fn check_shapes(path: &str, o: &Options, shapes: &[(usize, Vec<Word>)], card: &m
         if words.len() == 4 {
             continue; // FAKE
         }
+        if let Some(i) = cell {
+            card.cells[i].shaped = true;
+        }
         if words[4].text.contains(':') {
             if reported_ws.insert(rule) {
                 out.findings.push(Finding::new("notSupportedByCardfit", Severity::Info, format!("shapes from a RooWorkspace ({}) are valid for Combine but not supported by cardfit; they are not checked here", words[4].text)).line(shapes[rule].0).columns(words[4].columns()));
@@ -769,7 +812,7 @@ fn check_shapes(path: &str, o: &Options, shapes: &[(usize, Vec<Word>)], card: &m
         if let Some((_, first)) = counts.first() {
             if counts.iter().any(|(_, k)| k != first) {
                 let list: Vec<String> = counts.iter().map(|(p, k)| format!("{p} {k}")).collect();
-                out.findings.push(Finding::new("binCountMismatch", Severity::Error, format!("channel {b}: the templates have different numbers of bins ({})", list.join(", "))).channel(b));
+                out.findings.push(Finding::new("binCountMismatch", Severity::Error, format!("channel {b}: the templates have different numbers of bins ({}); Combine builds a workspace anyway, cardfit stops, and the inputs disagree on the binning", list.join(", "))).channel(b));
             }
         }
     }
@@ -851,9 +894,9 @@ fn check_shapes(path: &str, o: &Options, shapes: &[(usize, Vec<Word>)], card: &m
                 let syst = format!("{}{variation}", nu.name);
                 let (file, object) = names(words, &process, &channel, Some(&syst), &o.mass).unwrap();
                 let full = if Path::new(&file).is_absolute() { PathBuf::from(&file) } else { base.join(&file) };
-                if optional && !matches!(files.get(&full, &object), Fetched::Hist(_)) {
-                    varied.clear();
-                    break; // shape? without templates is an lnN
+                // isShapeSystematic looks at the Up template only: without it shape? is an lnN; with it, Down must exist
+                if optional && variation == "Up" && !matches!(files.get(&full, &object), Fetched::Hist(_)) {
+                    break;
                 }
                 let what = format!("{} {variation} for {process} in {channel}", nu.name);
                 let (c, p, name) = (channel.clone(), process.clone(), nu.name.clone());
@@ -868,9 +911,23 @@ fn check_shapes(path: &str, o: &Options, shapes: &[(usize, Vec<Word>)], card: &m
             let Some(nom) = &nominal[i] else { continue };
             for (variation, h) in &varied {
                 let Some(h) = h else { continue };
+                if h.float != nom.float {
+                    let class = |h: &H| if h.float { "TH1F" } else { "TH1D" };
+                    out.findings.push(
+                        Finding::new(
+                            "shapeTypeMismatch",
+                            Severity::Error,
+                            format!("{} {variation} for {process} in {channel} is a {}, the nominal a {} (Combine stops: 'Mismatched shape types')", nu.name, class(h), class(nom)),
+                        )
+                        .channel(channel)
+                        .process(process)
+                        .nuisance(&nu.name)
+                        .line(nu.line),
+                    );
+                }
                 if h.nbins() != nom.nbins() {
                     out.findings.push(
-                        Finding::new("binCountMismatch", Severity::Error, format!("{} {variation} for {process} in {channel} has {} bins, the nominal {}", nu.name, h.nbins(), nom.nbins())).channel(channel).process(process).nuisance(&nu.name).line(nu.line),
+                        Finding::new("binCountMismatch", Severity::Error, format!("{} {variation} for {process} in {channel} has {} bins, the nominal {}; Combine builds a workspace anyway, cardfit stops, and the inputs disagree on the binning", nu.name, h.nbins(), nom.nbins())).channel(channel).process(process).nuisance(&nu.name).line(nu.line),
                     );
                 }
                 let norm = h.integral();
@@ -884,6 +941,47 @@ fn check_shapes(path: &str, o: &Options, shapes: &[(usize, Vec<Word>)], card: &m
                             .number("integral", norm),
                     );
                 }
+            }
+        }
+    }
+}
+
+/// `ShapeTools.getPdf`: the shape nuisances Combine keeps that act on one (channel, process) must use one morphing
+/// algorithm, their pdf with `?` and then one trailing `U` removed (`shape` = `shape?` = `shapeU`; `shapeN2` differs).
+/// A `shape?` line counts even when it has no templates.
+fn mixed_morphing(card: &mut Card, has_shapes: bool, out: &mut Out) {
+    if !has_shapes {
+        return;
+    }
+    let algorithm = |pdf: &str| {
+        let p = pdf.replace('?', "");
+        p.strip_suffix('U').map(str::to_string).unwrap_or(p)
+    };
+    for (i, c) in card.cells.iter().enumerate() {
+        if c.rate == 0.0 {
+            continue;
+        }
+        let mut first: Option<(&str, String)> = None;
+        for nu in card.nuisances.iter().filter(|x| x.effective && x.pdf.starts_with("shape") && x.entries.get(i).is_some_and(|e| e.is_some())) {
+            let a = algorithm(&nu.pdf);
+            match &first {
+                None => first = Some((nu.name.as_str(), a)),
+                Some((other, b)) if *b != a => {
+                    out.findings.push(
+                        Finding::new(
+                            "mixedMorphing",
+                            Severity::Error,
+                            format!("{} on {} in {} morphs with {}, but {other} already asked for {b}: Combine stops ('One can use only one morphing algorithm for a given shape')", nu.name, c.process, c.bin, nu.pdf),
+                        )
+                        .channel(&c.bin)
+                        .process(&c.process)
+                        .nuisance(&nu.name)
+                        .line(nu.line)
+                        .columns(nu.columns),
+                    );
+                    break;
+                }
+                _ => {}
             }
         }
     }

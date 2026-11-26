@@ -33,9 +33,23 @@ pub fn run(path: &str, card: &Card, _files: &mut Files, o: &Options, out: &mut V
     if !card.complete {
         return;
     }
-    match crate::load(path, &o.mass, &crate::quiet) {
-        Ok((_, model)) => model_checks(&model, card, o, out),
-        Err(e) => out.push(Finding::new("modelNotBuilt", Severity::Info, format!("cardfit cannot build the model ({e}); the Hessian, background, autoMCStats and lint checks did not run"))),
+    // validate must report on any card, never crash: a panic inside cardfit's reader or model on an input it does not
+    // expect is caught here and becomes a finding (the model checks only read, so nothing is left half-changed)
+    let mut found = Vec::new();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match crate::load(path, &o.mass, &crate::quiet) {
+        Ok((_, model)) => {
+            model_checks(&model, card, o, &mut found);
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }));
+    match result {
+        Ok(Ok(())) => out.extend(found),
+        Ok(Err(e)) => out.push(Finding::new("modelNotBuilt", Severity::Info, format!("cardfit cannot build the model ({e}); the Hessian, background, autoMCStats and lint checks did not run"))),
+        Err(panic) => {
+            let what = panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+            out.push(Finding::new("modelNotBuilt", Severity::Warning, format!("cardfit hit an internal error building or checking the model ({what}); please report it. The Hessian, background, autoMCStats and lint checks did not run")));
+        }
     }
 }
 
@@ -48,6 +62,20 @@ fn label(process: &str, channel: &str, nuisance: &Option<String>, variation: Opt
 
 fn card_checks(card: &Card, out: &mut Vec<Finding>) {
     // (non-finite numbers in the text are reported by the structure pass, with their columns)
+
+    // negative rates: -1 is the integral of the cell's histogram, any other value below 0 a negative yield
+    for c in &card.cells {
+        if c.rate < 0.0 && !(c.shaped && c.rate == -1.0) {
+            out.push(
+                Finding::new("negativeRate", Severity::Error, format!("the rate of {} in {} is {}: a negative expected yield (Combine builds the workspace anyway)", c.process, c.bin, g(c.rate, 6)))
+                    .channel(&c.bin)
+                    .process(&c.process)
+                    .line(c.line)
+                    .columns(c.columns)
+                    .number("rate", c.rate),
+            );
+        }
+    }
     // the histograms: negative, NaN and infinite contents
     for l in &card.hists {
         let what = label(&l.process, &l.channel, &l.nuisance, l.variation);

@@ -381,13 +381,14 @@ rp2 rateParam c other 1
 rt rateParam d tiny 1
 ";
 
-fn model(tiny: &str) -> Report {
-    run(&card(&format!("model{tiny}"), &MODEL.replace("TINY", tiny)))
+/// MODEL with the yield of `tiny` in d set, in a directory of its own for each `test` (tests run in parallel).
+fn model(test: &str, tiny: &str) -> Report {
+    run(&card(&format!("{test}_{tiny}"), &MODEL.replace("TINY", tiny)))
 }
 
 #[test]
 fn model_directions() {
-    let r = model("0.0009");
+    let r = model("model_directions", "0.0009");
     // rp1 and rp2 scale the same process: their difference is flat
     assert_eq!(count(&r, "flatDirection"), 1);
     let flat = r.of("flatDirection").next().unwrap();
@@ -398,12 +399,12 @@ fn model_directions() {
     assert_eq!(weak.at.nuisance.as_deref(), Some("rt"));
     assert!((number(&r, "weakDirection", 0, "eigenvalue") - 0.0009).abs() < 1e-6);
     // 0.0011 is above the weak threshold of 1e-3
-    assert_eq!(count(&model("0.0011"), "weakDirection"), 0);
+    assert_eq!(count(&model("model_directions", "0.0011"), "weakDirection"), 0);
 }
 
 #[test]
 fn model_background() {
-    let r = model("0.0009");
+    let r = model("model_background", "0.0009");
     // a: 3 observed, nothing expected at all -> error; b: 2.5 observed, signal 1 and no background -> warning
     let found: Vec<(String, Severity)> = r.of("dataWithoutBackground").map(|f| (f.at.channel.clone().unwrap(), f.severity)).collect();
     assert_eq!(found, [("a".to_string(), Severity::Error), ("b".to_string(), Severity::Warning)]);
@@ -413,7 +414,7 @@ fn model_background() {
 
 #[test]
 fn model_card_checks() {
-    let r = model("0.0009");
+    let r = model("model_card_checks", "0.0009");
     assert_eq!(r.of("nonIntegerObservation").map(|f| f.at.channel.clone().unwrap()).collect::<Vec<_>>(), ["b"]);
     // dead: its one entry is lnN 1
     assert_eq!(at(&r, "nuisanceNoEffect"), [t("", "", "dead")]);
@@ -527,4 +528,131 @@ fn reports() {
     assert_eq!(missing.findings.len(), 1);
     assert_eq!(missing.findings[0].rule, "unreadableCard");
     assert!(missing.has_errors());
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Review round 1: each case checked against text2workspace.py (Combine v10.3.1)
+
+/// COUNTING with `kmax` and the nuisance block replaced.
+fn counting(name: &str, kmax: &str, nuisances: &str) -> Report {
+    run(&card(name, &COUNTING.replace("kmax 1", &format!("kmax {kmax}")).replace("lumi lnN 1.02 1.02\n", nuisances)))
+}
+
+/// kmax counts every line of entries, with an effect or not, and param and constr lines (parseCard appends them
+/// all; its cleanup lowers the declared count with each line it drops).
+#[test]
+fn kmax_counts_every_line() {
+    let lines = "lumi lnN 1.02 1.02\ndead lnN - -\n";
+    assert_eq!(count(&counting("kmax_dead1", "1", lines), "headerCount"), 1); // "Found 1 systematics, expected 0"
+    assert_eq!(count(&counting("kmax_dead2", "2", lines), "headerCount"), 0);
+    let constr = "lumi lnN 1.02 1.02\ncc constr lumi-1 0.1\n";
+    assert_eq!(count(&counting("kmax_constr2", "2", constr), "headerCount"), 0);
+    assert_eq!(count(&counting("kmax_constr1", "1", constr), "headerCount"), 1); // "Found 2 systematics, expected 1"
+    // rateParam, flatParam, extArg, group and autoMCStats are not counted; param is
+    let others = "lumi lnN 1.02 1.02\nrp rateParam a b 1\nfp flatParam\ng group = lumi\npp param 0 1\n";
+    assert_eq!(count(&counting("kmax_others", "2", others), "headerCount"), 0);
+    // a gmN on a zero-rate cell is counted
+    let r = run(&card("kmax_gmn", &COUNTING.replace("rate 2 8", "rate 2 0").replace("lumi lnN 1.02 1.02\n", "lumi lnN 1.02 -\ncr gmN 4 - 1\n")));
+    assert_eq!(count(&r, "headerCount"), 1, "kmax 1 for 2 lines");
+    assert!(count(&counting("kmax_star", "*", lines), "headerCount") == 0);
+}
+
+#[test]
+fn inline_comments_by_line() {
+    let r = run(&card("hc_imax", &COUNTING.replace("imax 1\n", "imax 1 # one bin\n").replace("kmax 1\n", "kmax 1#x\n")));
+    assert_eq!(count(&r, "inlineComment"), 0, "Combine reads only the value of imax/jmax/kmax");
+    let shapes = |line: &str| {
+        let text = format!("imax 1\njmax 1\nkmax *\n{line}\nbin ok\nobservation 24\nbin ok ok\nprocess sig bkg\nprocess 0 1\nrate 3 19\n");
+        run(&card(&format!("hc_shapes{}", line.len()), &text))
+    };
+    let r = shapes("shapes * * hists.root $CHANNEL/$PROCESS # nominal only");
+    let f = r.of("inlineComment").next().unwrap();
+    assert_eq!(f.severity, Severity::Warning);
+    assert!(f.message.contains("systematic pattern"), "{}", f.message);
+    let r = shapes("shapes * * hists.root $CHANNEL/$PROCESS $CHANNEL/$PROCESS_$SYSTEMATIC # all");
+    assert_eq!(r.of("inlineComment").next().unwrap().severity, Severity::Warning);
+    let r = run(&card("hc_rate", &COUNTING.replace("rate 2 8\n", "rate 2 8 # yields\n")));
+    assert_eq!(r.of("inlineComment").next().unwrap().severity, Severity::Error);
+}
+
+/// The ok channel's shape card (sig 3, bkg 19) with extra nuisance lines.
+fn ok_card(name: &str, nuisances: &str) -> Report {
+    run(&card(name, &format!("imax 1\njmax 1\nkmax *\nshapes * * hists.root $CHANNEL/$PROCESS $CHANNEL/$PROCESS_$SYSTEMATIC\nbin ok\nobservation 24\nbin ok ok\nprocess sig bkg\nprocess 0 1\nrate 3 19\n{nuisances}")))
+}
+
+#[test]
+fn shape_types_and_morphing() {
+    // ok/bkg is a TH1F, ok/bkg_classUp and Down TH1Ds: "Mismatched shape types"
+    let r = ok_card("class", "class shape - 1\n");
+    assert_eq!(count(&r, "shapeTypeMismatch"), 2);
+    assert!(r.has_errors());
+    assert_eq!(count(&ok_card("class_same", "jes shape - 1\n"), "shapeTypeMismatch"), 0);
+    // shape with shapeN2 on one process: one morphing algorithm only; a shape? without templates takes part
+    assert_eq!(count(&ok_card("morph_n2", "jes shape - 1\nnosuch shapeN2? - 1\n"), "mixedMorphing"), 1);
+    assert_eq!(count(&ok_card("morph_opt", "jes shape - 1\nnosuch shape? - 1\n"), "mixedMorphing"), 0);
+    assert_eq!(count(&ok_card("morph_u", "jes shape - 1\njes2 shapeU - 1\n"), "mixedMorphing"), 0);
+    // a nuisance Combine drops (no effective entry) does not take part
+    assert_eq!(count(&ok_card("morph_dead", "jes shape - 1\nnosuch shapeN2 - 0\n"), "mixedMorphing"), 0);
+}
+
+/// shape?: Combine looks at the Up template only. No Up: an lnN. Up but no Down: "Failed to find ..._onlyupDown".
+#[test]
+fn optional_shape_templates() {
+    let r = ok_card("opt_up", "onlyup shape? - 1\n");
+    assert_eq!(count(&r, "missingHistogram"), 1);
+    assert!(r.of("missingHistogram").next().unwrap().message.contains("onlyup Down"));
+    assert!(!ok_card("opt_down", "onlydown shape? - 1\n").has_errors());
+    assert!(!ok_card("opt_none", "nosuch shape? - 1\n").has_errors());
+}
+
+/// ModelTools.doNuisancesGroups: a group member must exist, and a nuisance with no effect does not.
+#[test]
+fn group_members_must_exist() {
+    let unknown = counting("group_unknown", "1", "lumi lnN 1.02 1.02\ng group = lumi nobody\n");
+    assert_eq!(unknown.of("unknownName").map(|f| f.severity).collect::<Vec<_>>(), [Severity::Error]);
+    let dead = counting("group_dead", "2", "lumi lnN 1.02 1.02\ndead lnN - -\ng group = dead\n");
+    assert_eq!(count(&dead, "unknownName"), 1);
+    assert!(dead.of("unknownName").next().unwrap().message.contains("no effect"));
+    let fine = counting("group_fine", "2", "lumi lnN 1.02 1.02\nrp rateParam a b 1\npp param 0 1\ng group = lumi rp pp\n");
+    // (only the warning that nothing uses pp)
+    assert!(fine.of("unknownName").all(|f| f.severity == Severity::Warning && f.message.starts_with("param pp")), "{:#?}", fine.findings);
+}
+
+#[test]
+fn messages_say_combine_goes_on() {
+    let r = run(&card("dup_msg", "imax 1\njmax 1\nkmax 0\nbin a\nobservation 1\nbin a a a\nprocess s b b\nprocess 0 1 1\nrate 1 1 1\n"));
+    assert!(r.of("duplicateCell").next().unwrap().message.contains("Combine keeps the last"));
+    let r = run(&card("bins_msg", BROKEN));
+    assert!(r.of("binCountMismatch").next().unwrap().message.contains("Combine builds a workspace anyway"));
+}
+
+#[test]
+fn negative_rates() {
+    let r = run(&card("neg_counting", &COUNTING.replace("rate 2 8", "rate 2 -8")));
+    assert_eq!(at(&r, "negativeRate"), [t("a", "b", "")]);
+    assert_eq!(r.of("negativeRate").next().unwrap().at.columns, Some((8, 9)));
+    let shape = |rate: &str| count(&run(&card(&format!("neg_shape_{rate}"), &format!("imax 1\njmax 1\nkmax *\nshapes * * hists.root $CHANNEL/$PROCESS\nbin ok\nobservation 24\nbin ok ok\nprocess sig bkg\nprocess 0 1\nrate -1 {rate}\n"))), "negativeRate");
+    assert_eq!(shape("-5"), 1);
+    assert_eq!(shape("-1"), 0, "-1 is the histogram's integral");
+    assert_eq!(count(&run(&card("neg_none", COUNTING)), "negativeRate"), 0);
+}
+
+/// CombineHarvester's boost::lexical_cast throws on a param's mean or sigma and an autoMCStats threshold.
+#[test]
+fn official_stops_on_casts() {
+    let r = counting("param_text", "2", "lumi lnN 1.02 1.02\nlumi param zero 1\n");
+    assert_eq!(count(&r, "officialToolStops"), 1);
+    assert_eq!(r.of("officialToolStops").next().unwrap().at.columns, Some((12, 15)));
+    let r = counting("param_sigma", "2", "lumi lnN 1.02 1.02\nlumi param 0 -1/x\n");
+    assert_eq!(count(&r, "officialToolStops"), 1);
+    assert_eq!(count(&counting("param_ok", "2", "lumi lnN 1.02 1.02\nlumi param 0 -1/2\n"), "officialToolStops"), 0);
+    let r = counting("auto_text", "1", "lumi lnN 1.02 1.02\na autoMCStats ten\n");
+    assert_eq!(count(&r, "officialToolStops"), 1);
+}
+
+#[test]
+fn one_word_line_is_ignored() {
+    let r = counting("orphan", "1", "lumi lnN 1.02 1.02\norphan\n");
+    let f = r.of("ignoredLine").next().unwrap();
+    assert_eq!((f.severity, f.at.line), (Severity::Warning, Some(14)));
 }

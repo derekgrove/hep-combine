@@ -478,8 +478,23 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
         let Some(r) = r else { continue };
         let kind = l.w(1);
         if n >= 4 && iequals(kind, "param") {
-            if let Ok(mean) = l.w(2).parse::<f64>() {
-                ch.params.insert(l.w(0).to_string(), mean);
+            // boost::lexical_cast of the mean, the sigma (or both halves of `d/u`) and a `[lo,hi]` range
+            let mut words: Vec<(&Word, String)> = vec![(&l.words[2], l.w(2).to_string())];
+            match l.w(3).split_once('/') {
+                Some((d, u)) => words.extend([(&l.words[3], d.to_string()), (&l.words[3], u.to_string())]),
+                None => words.push((&l.words[3], l.w(3).to_string())),
+            }
+            if n >= 5 {
+                let tokens: Vec<&str> = l.w(4).split(['[', ']', ',']).collect();
+                if tokens.len() == 4 {
+                    words.extend([(&l.words[4], tokens[1].to_string()), (&l.words[4], tokens[2].to_string())]);
+                }
+            }
+            match words.iter().find(|(_, t)| t.parse::<f64>().is_err()) {
+                Some((w, t)) => ch.stops.push(stop(l.number, Some(w.columns()), format!("\"{t}\" is not a number (boost::bad_lexical_cast)"))),
+                None => {
+                    ch.params.insert(l.w(0).to_string(), l.w(2).parse::<f64>().unwrap());
+                }
             }
             continue;
         }
@@ -490,6 +505,13 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
             continue;
         }
         if n >= 3 && iequals(kind, "autoMCStats") {
+            // the threshold is cast to double, the optional flags to int, once per bin it applies to
+            let applies = l.w(0) != "*" || !bin_names.is_empty();
+            let bad = (2..n.min(5)).find(|&k| if k == 2 { l.w(k).parse::<f64>().is_err() } else { l.w(k).parse::<i32>().is_err() });
+            if let (true, Some(k)) = (applies, bad) {
+                ch.stops.push(stop(l.number, Some(l.words[k].columns()), format!("\"{}\" is not a number (boost::bad_lexical_cast)", l.w(k))));
+                continue;
+            }
             if l.w(0) == "*" {
                 ch.auto_bins.extend(bin_names.iter().cloned());
             } else {

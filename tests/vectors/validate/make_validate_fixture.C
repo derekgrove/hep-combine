@@ -11,6 +11,7 @@
 
 #include "TDirectory.h"
 #include "TFile.h"
+#include "TH1D.h"
 #include "TH1F.h"
 
 // contents c; errors e (empty: no Sumw2)
@@ -69,6 +70,24 @@ void make_validate_fixture() {
   put(ok, "bkg", {10, 6, 3}, {0.5, 0.375, 0.25});
   put(ok, "bkg_jesUp", {10.5, 6, 3}, {0.5, 0.375, 0.25});
   put(ok, "bkg_jesDown", {9.5, 6, 3}, {0.5, 0.375, 0.25});
+  put(ok, "bkg_onlyupUp", {10.5, 6, 3}, {0.5, 0.375, 0.25});      // a shape? with Up and no Down
+  put(ok, "bkg_onlydownDown", {9.5, 6, 3}, {0.5, 0.375, 0.25});  // a shape? with Down and no Up
+  {
+    // a TH1D variation of the TH1F nominal: Combine's "Mismatched shape types"
+    ok->cd();
+    TH1D up("bkg_classUp", "bkg_classUp", 3, 0, 3), down("bkg_classDown", "bkg_classDown", 3, 0, 3);
+    up.Sumw2();
+    down.Sumw2();
+    double u[] = {10.5, 6, 3}, d[] = {9.5, 6, 3}, e[] = {0.5, 0.375, 0.25};
+    for (int i = 0; i < 3; ++i) {
+      up.SetBinContent(i + 1, u[i]);
+      up.SetBinError(i + 1, e[i]);
+      down.SetBinContent(i + 1, d[i]);
+      down.SetBinError(i + 1, e[i]);
+    }
+    up.Write();
+    down.Write();
+  }
 
   // broken.txt, channel odd (3 bins): what Combine stops on, and negative / non-finite bins
   TDirectory *odd = f.mkdir("odd");
