@@ -112,7 +112,10 @@ exclude = []
   r = 1 and nominal nuisances.
 - **Diagnostics**: the background-only and signal-plus-background fits, pulls, correlations, and pre/post-fit
   yields per process and bin. Uncertainties come from linear propagation (exact for small changes,
-  deterministic), or from `--toys N` draws as Combine does them. Bin totals include the MC-statistical term.
+  deterministic), or from `--toys N` draws as Combine does them: post-fit from the fit's covariance, pre-fit each
+  parameter from its constraint, which for a Poisson constraint (a `gmN` line, an autoMCStats parameter of one
+  process) is a gamma density, wider and more skewed than the normal one linear propagation assumes. Bin totals
+  include the MC-statistical term.
 - **Impacts**: each parameter's 68% profile-likelihood interval, and r refitted at both ends.
 - **Z-scores**: each bin's observed count against its post-fit prediction (Poisson ⊗ Gaussian, integrated, no
   toys), and the saturated χ².
@@ -254,7 +257,9 @@ nuisances.
   tightened (`--rRelAcc`, minimiser tolerance). The observed limit is identical to 5 digits too.
 - **Significance:** the expected significance agrees to 1e-6.
 - **FitDiagnostics:** the post-fit nuisances are identical to 4 decimals, values and errors. Pre/post-fit
-  yields agree to 1e-7. With `--toys`, the uncertainties agree within the noise of Combine's 200 draws.
+  yields agree to 1e-7. With `--toys`, the uncertainties agree within the noise of Combine's 200 draws; with
+  20,000 draws on both sides, every bin error of a low-statistics card (pre-fit, `fit_b` and `fit_s`) is within
+  1.7% of Combine's.
 - **Impacts:** at tight tolerance, the same intervals and Δr within 1%. cardfit's interval ends are the exact
   ΔNLL = 0.5 crossings; Combine's robust fit stops at about ΔNLL = 0.494.
 - **Z-scores:** the same saturated χ² as the framework's `Zscore.x`, and per-bin z-scores within its toy

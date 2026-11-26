@@ -154,7 +154,9 @@ impl Sum {
 
 /// Per cell and per bin (background, signal, total) yields with uncertainties at `params`, from `cov` (the full
 /// parameter covariance, zero rows for fixed parameters). `toys` > 0: errors from that many parameter draws (seeded
-/// with `seed`) instead of linear propagation. `prefit`: the MC-stat parameters at 0 with width 1.
+/// with `seed`) instead of linear propagation. `prefit`: the MC-stat parameters at 0 with width 1, and with `toys`
+/// each Poisson-constrained parameter drawn from the gamma density its constraint gives (`cov` holds its variance
+/// for linear propagation only).
 pub fn yields(
     model: &Model,
     params: &[f64],
@@ -236,14 +238,29 @@ pub fn yields(
                 a.1[s].iter_mut().zip(&b.1[s]).for_each(|(x, y)| *x += y);
             }
         };
+        // Pre-fit, Combine draws each parameter from its constraint taken as a density of the parameter
+        // (`FitDiagnostics::ToySampler`, the nuisance pdf's `generate`). For a Gaussian constraint that is the normal
+        // draw below. For a Poisson constraint with `gobs` events (a gmN line, a per-process MC-statistics
+        // parameter) it is a gamma density of shape `gobs + 1`: mean and variance `gobs + 1`, not a normal one
+        // around `gobs`. Post-fit, Combine draws from the fit's covariance, as below.
+        let gamma_drawn: Vec<usize> = if prefit { free.iter().copied().filter(|k| model.poisson.contains(k)).collect() } else { Vec::new() };
         let one_toy = |toy: usize| -> Squares {
-            let mut rng = Rng::new(seed.wrapping_mul(1_000_003).wrapping_add(toy as u64 + 1));
+            let stream = seed.wrapping_mul(1_000_003).wrapping_add(toy as u64 + 1);
+            let mut rng = Rng::new(stream);
             let z: Vec<f64> = (0..free.len()).map(|_| rng.normal(0.0, 1.0)).collect();
             let mut p = params.to_vec();
             for (r, &k) in free.iter().enumerate() {
                 let draw = params[k] + (0..=r).map(|c| l[(r, c)] * z[c]).sum::<f64>();
                 let (lo, hi) = model.bounds[k];
                 p[k] = draw.clamp(lo, hi);
+            }
+            if !gamma_drawn.is_empty() {
+                // a stream of their own, so that the other parameters' draws are the same with or without them
+                let mut rng = Rng::new(stream ^ 0x5851_F42D_4C95_7F2D);
+                for &k in &gamma_drawn {
+                    let (lo, hi) = model.bounds[k];
+                    p[k] = rng.gamma(model.gobs[k] + 1.0).clamp(lo, hi);
+                }
             }
             let nt = model.cell_yields(&p);
             // the MC-stat parameters follow the nuisances: each sits at its best value for this draw (fixed at its
