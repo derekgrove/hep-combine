@@ -137,7 +137,6 @@ pub struct Expanded {
 
 /// Opens each shapes file once and fetches histograms.
 struct Reader<'c> {
-    card: &'c Datacard,
     rules: HashMap<(&'c str, &'c str), &'c ShapesLine>,
     mass: String,
     base: PathBuf,
@@ -218,7 +217,7 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
     for l in &card.shapes {
         rules.entry((l.process.as_str(), l.channel.as_str())).or_insert(l);
     }
-    let mut reader = Reader { card, rules, mass: mass.into(), base, files: HashMap::new(), log };
+    let mut reader = Reader { rules, mass: mass.into(), base, files: HashMap::new(), log };
     let mut nominal = Vec::with_capacity(card.cells.len());
     for (b, p) in &card.cells {
         match reader.get(p, b, None) {
