@@ -376,6 +376,7 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
     let dir = path.rfind('/').map(|i| &path[..i]);
 
     let mut reader = Reader { mappings: Vec::new(), rules: Vec::new(), files, mass: mass.to_string() };
+    let mut shapes_lines: Vec<usize> = Vec::new();
     for l in &lines {
         let n = l.words.len();
         if n <= 1 || !iequals(l.w(0), "shapes") {
@@ -395,11 +396,27 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
                 syst_pattern: if n > 5 { l.w(5).into() } else { String::new() },
                 fake: false,
             });
+            shapes_lines.push(l.number);
         } else if n == 4 && iequals(l.w(3), "FAKE") {
             reader.mappings.push(Mapping { process: l.w(1).into(), category: l.w(2).into(), file: None, pattern: String::new(), syst_pattern: String::new(), fake: true });
+            shapes_lines.push(l.number);
         }
     }
     reader.rules = reader.mappings.iter().map(|m| (m.process.clone(), m.category.clone())).collect();
+    // a RooWorkspace mapping: CombineHarvester loads the workspace while reading the shapes lines
+    for (k, m) in reader.mappings.iter().enumerate() {
+        if !m.is_pdf() {
+            continue;
+        }
+        let ws = &m.pattern[..m.pattern.rfind(':').unwrap()];
+        let found = match &m.file {
+            Some(path) => matches!(reader.files.get(path, ws), Fetched::Unreadable(_) | Fetched::Hist(_)),
+            None => false,
+        };
+        if !found {
+            ch.stops.push(stop(shapes_lines[k], None, format!("\"Workspace not found in file\" ({ws})")));
+        }
+    }
 
     let mut r: Option<usize> = None; // the rate line
     let mut bin_names: BTreeSet<String> = BTreeSet::new();

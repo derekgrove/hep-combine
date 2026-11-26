@@ -89,6 +89,7 @@ pub const RULES: &[Rule] = &[
     rule("officialToolStops", Layer::Structure, "CombineHarvester would stop reading the card here, so ValidateDatacards.py gives no result"),
     rule("unreadableCard", Layer::Structure, "the card cannot be read"),
     rule("badNumber", Layer::Structure, "a number that does not parse, or one Combine refuses"),
+    rule("badSyntax", Layer::Structure, "a directive line not in the form Combine expects"),
     rule("headerCount", Layer::Structure, "imax / jmax / kmax disagree with the card"),
     rule("missingLine", Layer::Structure, "a line the card needs (observation, bin, process or rate) is missing"),
     rule("columnCount", Layer::Structure, "bin / observation / process / rate lines of different lengths"),

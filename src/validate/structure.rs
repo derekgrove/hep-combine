@@ -412,7 +412,7 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
             }
             "param" => {
                 if words.len() < 4 {
-                    out.at("badNumber", Severity::Error, n, Some(&words[1]), format!("param {name} needs a mean and a sigma"));
+                    out.at("badSyntax", Severity::Error, n, Some(&words[1]), format!("param {name} needs a mean and a sigma"));
                 } else {
                     for w in &words[2..4] {
                         let ok = match w.text.split_once('/') {
@@ -448,7 +448,7 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
             "rateParam" => {
                 card.names.push((name.clone(), n));
                 if words.len() < 5 || words.len() > 6 {
-                    out.at("badNumber", Severity::Error, n, Some(&words[1]), format!("rateParam {name}: expected <name> rateParam <channel> <process> <initial value> [range], or a formula and its arguments"));
+                    out.at("badSyntax", Severity::Error, n, Some(&words[1]), format!("rateParam {name}: expected <name> rateParam <channel> <process> <initial value> [range], or a formula and its arguments"));
                     continue;
                 }
                 let (b, p) = (&words[2], &words[3]);
@@ -471,22 +471,22 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
             "group" => {
                 let rest = &words[2..];
                 let Some(tok) = rest.first() else {
-                    out.at("badNumber", Severity::Error, n, Some(&words[1]), format!("group {name}: empty line after 'group'"));
+                    out.at("badSyntax", Severity::Error, n, Some(&words[1]), format!("group {name}: empty line after 'group'"));
                     continue;
                 };
                 match tok.text.as_str() {
                     "=" => {
                         if let Some(first) = groups.get(&name) {
-                            out.at("badNumber", Severity::Error, n, Some(tok), format!("group {name} is defined again with '=' (first on line {first}); use '+=' to add to it"));
+                            out.at("badSyntax", Severity::Error, n, Some(tok), format!("group {name} is defined again with '=' (first on line {first}); use '+=' to add to it"));
                         }
                         groups.entry(name.clone()).or_insert(n);
                     }
                     "+=" => {
                         if !groups.contains_key(&name) {
-                            out.at("badNumber", Severity::Error, n, Some(tok), format!("group {name}: '+=' before the group is defined"));
+                            out.at("badSyntax", Severity::Error, n, Some(tok), format!("group {name}: '+=' before the group is defined"));
                         }
                     }
-                    _ => out.at("badNumber", Severity::Error, n, Some(tok), format!("group {name}: the first thing after 'group' must be '=' or '+=', not '{}' (cardfit accepts it)", tok.text)),
+                    _ => out.at("badSyntax", Severity::Error, n, Some(tok), format!("group {name}: the first thing after 'group' must be '=' or '+=', not '{}' (cardfit accepts it)", tok.text)),
                 }
                 let members = if matches!(tok.text.as_str(), "=" | "+=") { &rest[1..] } else { rest };
                 group_members.extend(members.iter().map(|w| (n, name.clone(), w.clone())));
@@ -494,7 +494,7 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
             }
             "autoMCStats" => {
                 if words.len() > 5 {
-                    out.at("badNumber", Severity::Error, n, Some(&words[1]), "autoMCStats takes: channel autoMCStats threshold [include-signal] [hist-mode]".into());
+                    out.at("badSyntax", Severity::Error, n, Some(&words[1]), "autoMCStats takes: channel autoMCStats threshold [include-signal] [hist-mode]".into());
                     continue;
                 }
                 let threshold = words.get(2).and_then(parse_f64);
