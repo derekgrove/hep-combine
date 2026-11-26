@@ -3,44 +3,91 @@
 //!
 //! The official checks compare numbers that CombineHarvester gets after a chain of `TH1` operations (normalise at
 //! import, copy into a `TH1F`, zero the negative bins, scale by the rate, add the processes), and some of their
-//! outcomes depend on ROOT details: a `TH1F` stores its contents as 32-bit floats, `TH1::Scale` always creates the
-//! sums of squared weights (from the contents when the histogram had none and `fEntries > 0`, as zeros otherwise),
-//! `SetBinContent` counts an entry, and a bin past the last one reads as the overflow. [`H`] keeps those (each
-//! checked against ROOT 6.38).
+//! outcomes depend on ROOT details: a `TH1F` stores its contents as 32-bit floats and a `TH1I` as whole numbers
+//! (so normalising one empties it), `TH1::Scale` always creates the sums of squared weights (from the contents when
+//! the histogram had none and `fEntries > 0`, as zeros otherwise), `SetBinContent` counts an entry, and a bin past
+//! the last one reads as the overflow. [`H`] keeps those (each checked against ROOT 6.38).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use hep_root::file::{latest_cycles, Key};
-use hep_root::{LocalFile, RootFile};
+use hep_root::{BinErrorOption, LocalFile, RootFile};
+
+/// The class of a one-dimensional histogram, by what a cell holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    /// `TH1C`: whole numbers.
+    C,
+    /// `TH1S`: whole numbers.
+    S,
+    /// `TH1I`: whole numbers.
+    I,
+    /// `TH1L`: whole numbers.
+    L,
+    /// `TH1F`: 32-bit floats.
+    F,
+    /// `TH1D`: doubles.
+    D,
+}
+
+impl Class {
+    /// The class called `name`, if it is a one-dimensional histogram class.
+    pub fn of(name: &str) -> Option<Class> {
+        Some(match name {
+            "TH1C" => Class::C,
+            "TH1S" => Class::S,
+            "TH1I" => Class::I,
+            "TH1L" => Class::L,
+            "TH1F" => Class::F,
+            "TH1D" => Class::D,
+            _ => return None,
+        })
+    }
+
+    /// ROOT's name of the class.
+    pub fn name(self) -> &'static str {
+        match self {
+            Class::C => "TH1C",
+            Class::S => "TH1S",
+            Class::I => "TH1I",
+            Class::L => "TH1L",
+            Class::F => "TH1F",
+            Class::D => "TH1D",
+        }
+    }
+
+    /// A `TH1F` or `TH1D`: the classes CombineHarvester can sum (`Process::ShapeAsTH1F` throws on the others).
+    pub fn real(self) -> bool {
+        matches!(self, Class::F | Class::D)
+    }
+}
 
 /// A one-dimensional histogram as ROOT holds it: every cell (underflow, the bins, overflow), the sums of squared
 /// weights if it keeps them, and `fEntries`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct H {
-    /// A `TH1F`: contents are stored as 32-bit floats.
-    pub float: bool,
+    /// What a cell holds: a `TH1F` rounds its contents to 32-bit floats, an integer class cuts them to whole numbers.
+    pub class: Class,
     /// The `bins + 2` cells.
     pub cells: Vec<f64>,
     /// `fSumw2`, one per cell; `None` when `GetSumw2N() == 0`.
     pub sumw2: Option<Vec<f64>>,
     /// `fEntries`.
     pub entries: f64,
+    /// `GetBinErrorOption()`: the errors the histogram is set to give (`kNormal`, or Poisson intervals). It stays
+    /// with the histogram through `Clone`, `Scale` and `Copy`.
+    pub error_option: BinErrorOption,
 }
 
 impl H {
-    /// The histogram as read from a file.
-    pub fn from_root(h: &hep_root::Histogram1D) -> H {
-        H {
-            float: h.class_name == "TH1F",
-            cells: h.contents.clone(),
-            sumw2: (!h.sumw2.is_empty()).then(|| h.sumw2.clone()),
-            entries: h.entries,
-        }
+    /// The histogram of class `class` as read from a file.
+    pub fn from_root(class: Class, h: &hep_root::Histogram1D) -> H {
+        H { class, cells: h.contents.clone(), sumw2: (!h.sumw2.is_empty()).then(|| h.sumw2.clone()), entries: h.entries, error_option: h.bin_error_option }
     }
 
     /// A histogram with these bin contents (no underflow or overflow), with or without sums of squared weights.
-    pub fn from_bins(float: bool, bins: &[f64], sumw2: Option<&[f64]>) -> H {
+    pub fn from_bins(class: Class, bins: &[f64], sumw2: Option<&[f64]>) -> H {
         let mut cells = vec![0.0];
         cells.extend_from_slice(bins);
         cells.push(0.0);
@@ -50,7 +97,7 @@ impl H {
             v.push(0.0);
             v
         });
-        let mut h = H { float, cells, sumw2, entries: bins.len() as f64 };
+        let mut h = H { class, cells, sumw2, entries: bins.len() as f64, error_option: BinErrorOption::Normal };
         h.cells = h.cells.iter().map(|&v| h.store(v)).collect();
         h
     }
@@ -70,8 +117,8 @@ impl H {
         self.cells[i.min(self.cells.len() - 1)]
     }
 
-    /// `GetBinError(i)` with `kNormal` errors: the square root of the sum of squared weights, or of |content|
-    /// without them.
+    /// `GetBinError(i)`: the square root of the sum of squared weights, or of |content| without them (whatever
+    /// the bin error option, which only `GetBinErrorLow` and `GetBinErrorUp` follow).
     pub fn error(&self, i: usize) -> f64 {
         let i = i.min(self.cells.len() - 1);
         match &self.sumw2 {
@@ -80,11 +127,13 @@ impl H {
         }
     }
 
+    /// What a cell keeps of `v` (`UpdateBinContent`, a cast to the cell's type): an integer class drops the
+    /// fraction. The ranges of the integer types are not modelled.
     fn store(&self, v: f64) -> f64 {
-        if self.float {
-            v as f32 as f64
-        } else {
-            v
+        match self.class {
+            Class::F => v as f32 as f64,
+            Class::D => v,
+            Class::C | Class::S | Class::I | Class::L => v.trunc(),
         }
     }
 
@@ -117,10 +166,10 @@ impl H {
         self.entries += 1.0;
     }
 
-    /// `TH1::Copy` into a fresh `TH1F` (`Process::ShapeAsTH1F`): the contents rounded to 32-bit floats, the sums of
-    /// squared weights and the entries as they are.
+    /// `TH1::Copy` into a fresh `TH1F` (`Process::ShapeAsTH1F`, which takes a `TH1F` or a `TH1D` only): the contents
+    /// rounded to 32-bit floats, the sums of squared weights, the entries and the bin error option as they are.
     pub fn to_th1f(&self) -> H {
-        H { float: true, cells: self.cells.iter().map(|&v| v as f32 as f64).collect(), sumw2: self.sumw2.clone(), entries: self.entries }
+        H { class: Class::F, cells: self.cells.iter().map(|&v| v as f32 as f64).collect(), ..self.clone() }
     }
 
     /// `TH1::Reset()`: contents, sums of squared weights (kept, at zero) and entries to zero.
@@ -132,8 +181,8 @@ impl H {
         self.entries = 0.0;
     }
 
-    /// `TH1::Add(other)`: cell by cell, squared errors added; ROOT refuses (and changes nothing) when the bin counts
-    /// differ, which is returned as `false`.
+    /// `TH1::Add(other)` of a `TH1F` or `TH1D`: cell by cell, squared errors added; ROOT refuses (and changes
+    /// nothing) when the bin counts differ, which is returned as `false`.
     pub fn add(&mut self, other: &H) -> bool {
         if other.cells.len() != self.cells.len() {
             return false;
@@ -156,7 +205,7 @@ impl H {
 /// What looking up an object in a shapes file found.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Fetched {
-    /// A `TH1F` or `TH1D`.
+    /// A one-dimensional histogram (`TH1F`, `TH1D`, or an integer class).
     Hist(H),
     /// The file could not be opened (the reason).
     NoFile(String),
@@ -221,11 +270,11 @@ impl Files {
             opened.directories.insert(dir.to_string(), keys);
         }
         let Some(k) = opened.directories[dir].get(hist) else { return Fetched::Missing };
-        if !hep_root::histogram::is_histogram1d(&k.class_name) {
-            return Fetched::Unreadable(format!("a {}, not a TH1F or TH1D", k.class_name));
-        }
+        let Some(class) = Class::of(&k.class_name) else {
+            return Fetched::Unreadable(format!("a {}, not a one-dimensional histogram (TH1F, TH1D, ...)", k.class_name));
+        };
         match opened.file.histogram(k) {
-            Ok(h) => Fetched::Hist(H::from_root(&h)),
+            Ok(h) => Fetched::Hist(H::from_root(class, &h)),
             Err(e) => Fetched::Unreadable(e.to_string()),
         }
     }
@@ -251,21 +300,54 @@ mod tests {
     #[test]
     fn th1_operations_as_root() {
         // Values checked with ROOT 6.38.04 (TH1::Scale creates Sumw2 from |content| when fEntries > 0, else zeros).
-        let mut h = H::from_bins(true, &[4.0, 6.0], None);
+        let mut h = H::from_bins(Class::F, &[4.0, 6.0], None);
         assert_eq!(h.integral(), 10.0);
         h.scale(0.1);
         assert_eq!(h.content(1), 0.4f32 as f64);
         assert!((h.error(1) - 0.2).abs() < 1e-12);
-        let mut z = H::from_bins(true, &[4.0, 0.0], None);
+        let mut z = H::from_bins(Class::F, &[4.0, 0.0], None);
         z.entries = 0.0;
         z.scale(0.5);
         assert_eq!(z.error(1), 0.0);
-        let d = H::from_bins(false, &[0.1, -0.3], None);
+        let d = H::from_bins(Class::D, &[0.1, -0.3], None);
         assert_eq!(d.to_th1f().content(1), 0.10000000149011612);
         // past the last bin: the overflow
-        let mut o = H::from_bins(true, &[1.0, 2.0], None);
+        let mut o = H::from_bins(Class::F, &[1.0, 2.0], None);
         o.cells[3] = 5.0;
         assert_eq!(o.content(7), 5.0);
+    }
+
+    #[test]
+    fn integer_histograms_keep_whole_numbers() {
+        // Values checked with ROOT 6.38.04, the same for TH1C, TH1S, TH1I and TH1L: Scale and SetBinContent cut
+        // toward zero, the sums of squared weights are made and scaled as for any class, and normalising empties
+        // the histogram (also a one-bin one when 1/n * n falls below 1, as for 49).
+        for class in [Class::C, Class::S, Class::I, Class::L] {
+            let h = H::from_bins(class, &[7.0, 5.0, 3.0], None);
+            let mut half = h.clone();
+            half.scale(0.5);
+            assert_eq!(half.bins(), [3.0, 2.0, 1.0]);
+            assert_eq!((half.error(1), half.error(3)), (1.75f64.sqrt(), 0.75f64.sqrt()));
+            let mut unit = h.clone();
+            unit.scale(1.0 / h.integral());
+            assert_eq!((unit.bins(), unit.integral()), (&[0.0, 0.0, 0.0][..], 0.0));
+            assert!((unit.error(1) - 0.176383).abs() < 1e-6);
+            unit.scale(15.0);
+            assert_eq!(unit.bins(), [0.0, 0.0, 0.0]);
+            assert!((unit.error(1) - 7f64.sqrt()).abs() < 1e-12);
+            let mut set = h.clone();
+            set.set_content(1, -3.7);
+            set.set_content(2, 3.7);
+            set.set_content(3, 0.9);
+            assert_eq!((set.bins(), set.entries), (&[-3.0, 3.0, 0.0][..], 6.0));
+            for (n, kept) in [(3.0, 1.0), (7.0, 1.0), (49.0, 0.0), (10.0, 1.0)] {
+                let mut one = H::from_bins(class, &[n], None);
+                one.scale(1.0 / one.integral());
+                assert_eq!(one.content(1), kept, "{n}");
+            }
+        }
+        assert_eq!(Class::of("TH1I").map(Class::name), Some("TH1I"));
+        assert_eq!((Class::of("TH2F"), Class::of("TProfile")), (None, None));
     }
 
     #[test]

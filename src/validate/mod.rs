@@ -12,10 +12,6 @@
 //!   background, autoMCStats bins with nothing to float and how many parameters autoMCStats will add, negative or
 //!   non-finite templates, nuisances that do nothing, duplicate or near-miss nuisances, and the findings of
 //!   [`crate::lint`].
-//!
-//! Known gap: the official `binErrorIsNotSumw2` also reports histograms whose `TH1::GetBinErrorOption()` is not
-//! `kNormal`; hep-root does not read that member, so that sub-check is missing here (the `NoSumw2Defined` and
-//! `BinErrorIsSqrtN` sub-checks are made).
 
 pub mod hists;
 mod model_checks;
@@ -86,7 +82,7 @@ pub const RULES: &[Rule] = &[
     rule("largeBinError", Layer::Official, "bins of the background template have a large relative bin error"),
     rule("smallSignalProc", Layer::Official, "small signal process"),
     rule("smallShapeEff1bin", Layer::Official, "shape uncertainties with 1 bin only (consider lnN)"),
-    rule("officialToolStops", Layer::Structure, "CombineHarvester would stop reading the card here, so ValidateDatacards.py gives no result"),
+    rule("officialToolStops", Layer::Structure, "CombineHarvester would stop here, reading the card or in a check, so ValidateDatacards.py gives no result"),
     rule("unreadableCard", Layer::Structure, "the card cannot be read"),
     rule("badNumber", Layer::Structure, "a number that does not parse, or one Combine refuses"),
     rule("badSyntax", Layer::Structure, "a directive line not in the form Combine expects"),
@@ -114,7 +110,7 @@ pub const RULES: &[Rule] = &[
     rule("rateMismatch", Layer::Structure, "the rate disagrees with the histogram's integral beyond Combine's tolerance"),
     rule("observationMismatch", Layer::Structure, "the observation disagrees with data_obs beyond Combine's tolerance"),
     rule("nullNorm", Layer::Structure, "a process with a rate whose histogram is empty"),
-    rule("shapeTypeMismatch", Layer::Structure, "an Up or Down template of another class (TH1F, TH1D) than its nominal"),
+    rule("shapeTypeMismatch", Layer::Structure, "an Up or Down template of another class (TH1F, TH1D, TH1I, ...) than its nominal"),
     rule("mixedMorphing", Layer::Structure, "shape nuisances of one process asking for different morphing algorithms"),
     rule("badVariationNorm", Layer::Structure, "an Up or Down template whose integral is not positive"),
     rule("flatDirection", Layer::Model, "a direction of the parameters the pre-fit Asimov data do not constrain at all"),

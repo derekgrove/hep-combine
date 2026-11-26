@@ -11,17 +11,24 @@
 //!   (`CombineHarvester::ParseDatacard`), and entries of `0` or `1` are kept;
 //! - `GetShape()` adds the processes as `TH1F`s, each its normalised shape with negative bins set to 0, scaled by its
 //!   rate, the bin errors added in quadrature (`CombineHarvester::GetShapeInternal`); `GetRate()` sums the rates
-//!   (`GetRateInternal`), both with every nuisance at its value (0, or a `param` line's mean).
+//!   (`GetRateInternal`), both with every nuisance at its value (0, or a `param` line's mean);
+//! - a histogram of an integer class (`TH1I`, ...) is taken like any other, so normalising it cuts every bin to a
+//!   whole number, which empties it; `GetShape()` throws on such a process (`Process::ShapeAsTH1F` takes a `TH1F`
+//!   or a `TH1D`), and the checks that do not call it go on with the emptied shape.
 //!
 //! This module reads the card as `CombineHarvester::ParseDatacard` does (not as Combine does: inline comments
 //! are not stripped, a nuisance line of the wrong length is skipped, an `autoMCStats` line names one bin or `*`,
 //! shapes paths are joined to the card's directory as written) and keeps those numbers. Where CombineHarvester
-//! would throw, the Python tool writes nothing; that is reported as `officialToolStops` and the object is left
-//! out. Shapes from a RooWorkspace are not evaluated: such a process makes the card a non-shape card, as in
-//! CombineHarvester, and its rate stays the card's (a `_norm` function in the workspace is not applied).
+//! would throw, reading the card or summing its shapes in a check, the Python tool writes nothing; that is reported
+//! as `officialToolStops` and the object is left out. Shapes from a RooWorkspace are not evaluated: such a process
+//! makes the card a non-shape card, as in CombineHarvester, and its rate stays the card's (a `_norm` function in
+//! the workspace is not applied).
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+
+use hep_root::BinErrorOption;
 
 use super::hists::{resolve, Fetched, Files, H};
 use super::text::{ch_space, split, Word};
@@ -126,11 +133,17 @@ impl Ch {
         rate
     }
 
-    /// `GetShape()` over `procs` (the processes with a histogram), as a `TH1F`; `None` when there is none.
-    fn shape<'a>(&self, procs: impl Iterator<Item = &'a Proc>) -> Option<H> {
+    /// `GetShape()` over `procs` (the processes with a histogram), as a `TH1F`; `None` when there is none. A
+    /// process whose histogram is not a `TH1F` or a `TH1D` is left out and added to `refused`: `ShapeAsTH1F` throws
+    /// on it.
+    fn shape<'a>(&self, procs: impl Iterator<Item = &'a Proc>, refused: &RefCell<Vec<&'a Proc>>) -> Option<H> {
         let mut total: Option<H> = None;
         for p in procs {
             let Some(nominal) = &p.shape else { continue };
+            if !nominal.class.real() {
+                refused.borrow_mut().push(p);
+                continue;
+            }
             let mut p_rate = p.rate;
             let mut h = nominal.to_th1f();
             for s in self.matching(p) {
@@ -644,7 +657,9 @@ fn syst_finding(rule: &'static str, severity: Severity, s: &Syst, message: Strin
 pub fn checks(ch: &Ch, o: &Options) -> Vec<Finding> {
     let mut out = Vec::new();
     let bins: BTreeSet<&str> = ch.procs.iter().map(|p| p.bin.as_str()).collect();
-    let backgrounds = |b: &str| ch.shape(ch.procs.iter().filter(move |p| p.bin == b && !p.signal));
+    // the processes GetShape() throws on, in the order the checks come to them
+    let refused = RefCell::new(Vec::new());
+    let backgrounds = |b: &str| ch.shape(ch.procs.iter().filter(move |p| p.bin == b && !p.signal), &refused);
 
     if ch.is_shape_card() {
         // ValidateShapeUncertaintyDirection
@@ -662,7 +677,7 @@ pub fn checks(ch: &Ch, o: &Options) -> Vec<Finding> {
         // CheckSizeOfShapeEffect
         for s in ch.systs.iter().filter(|s| s.kind == "shape") {
             let (Some(hu), Some(hd)) = (&s.shape_u, &s.shape_d) else { continue };
-            let Some(mut nom) = ch.shape(ch.procs.iter().filter(|p| p.bin == s.bin && p.process == s.process)) else { continue };
+            let Some(mut nom) = ch.shape(ch.procs.iter().filter(|p| p.bin == s.bin && p.process == s.process), &refused) else { continue };
             let c = 1.0 / nom.integral();
             nom.scale(c);
             let diff = |h: &H| {
@@ -722,15 +737,23 @@ pub fn checks(ch: &Ch, o: &Options) -> Vec<Finding> {
         // CheckBinErrors, on the bins of autoMCStats lines
         for p in ch.procs.iter().filter(|p| ch.auto_bins.contains(&p.bin)) {
             let Some(shape) = &p.shape else { continue };
-            // (the GetBinErrorOption() != kNormal sub-check is not made: hep-root does not read that member)
-            let (kind, message) = if shape.cells.len() >= 3 && shape.sumw2.is_none() {
-                ("NoSumw2Defined", format!("the histogram of {} in {} has no sums of squared weights (Sumw2): autoMCStats takes its errors from them", p.process, p.bin))
+            let (kind, message) = if shape.error_option != BinErrorOption::Normal {
+                let option = if shape.error_option == BinErrorOption::Poisson { "TH1::kPoisson" } else { "TH1::kPoisson2" };
+                (
+                    format!("BinErrorOption={option}"),
+                    format!("the histogram of {} in {} is set to give Poisson intervals as its bin errors ({option}), not TH1::kNormal: autoMCStats needs sqrt(sum of w^2)", p.process, p.bin),
+                )
+            } else if shape.cells.len() >= 3 && shape.sumw2.is_none() {
+                ("NoSumw2Defined".to_string(), format!("the histogram of {} in {} has no sums of squared weights (Sumw2): autoMCStats takes its errors from them", p.process, p.bin))
             } else if errors_are_sqrt_n(shape, p.rate) {
-                ("BinErrorIsSqrtN", format!("the bin errors of {} in {} are sqrt(N) of the yields, not sqrt(sum of w^2): autoMCStats would use Poisson errors of the weighted yields", p.process, p.bin))
+                (
+                    "BinErrorIsSqrtN".to_string(),
+                    format!("the bin errors of {} in {} are sqrt(N) of the yields, not sqrt(sum of w^2): autoMCStats would use Poisson errors of the weighted yields", p.process, p.bin),
+                )
             } else {
                 continue;
             };
-            out.push(Finding::new("binErrorIsNotSumw2", Severity::Warning, message).channel(&p.bin).process(&p.process).line(p.line).columns(p.columns).text("error", kind));
+            out.push(Finding::new("binErrorIsNotSumw2", Severity::Warning, message).channel(&p.bin).process(&p.process).line(p.line).columns(p.columns).text("error", &kind));
         }
         for b in bins.iter().filter(|b| ch.auto_bins.contains(**b)) {
             let Some(total) = backgrounds(b) else { continue };
@@ -750,6 +773,28 @@ pub fn checks(ch: &Ch, o: &Options) -> Vec<Finding> {
                 }
             }
         }
+    }
+
+    // GetShape() threw on these (once is enough for the tool; each is said here)
+    let mut said = BTreeSet::new();
+    for p in refused.into_inner() {
+        let Some(shape) = p.shape.as_ref().filter(|_| said.insert((p.line, p.columns))) else { continue };
+        out.push(
+            Finding::new(
+                "officialToolStops",
+                Severity::Warning,
+                format!(
+                    "the histogram of {} in {} is a {}: CombineHarvester takes it, cuts it to whole numbers when it normalises it, and stops when a check needs it as a TH1F (\"TH1 shape is not a TH1F or a TH1D\"), so ValidateDatacards.py writes no validation.json; this report leaves the process out of the sums of shapes",
+                    p.process,
+                    p.bin,
+                    shape.class.name()
+                ),
+            )
+            .channel(&p.bin)
+            .process(&p.process)
+            .line(p.line)
+            .columns(p.columns),
+        );
     }
 
     // CheckEmptyShapes

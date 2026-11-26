@@ -182,18 +182,18 @@ The official rules, with `ValidateDatacards.py`'s defaults:
 | `smallShapeEff1bin` | any `shape` on a one-bin template | |
 | `emptyProcessShape` | a process with rate (integral) 0 | |
 | `emptyBkgBin` | a bin whose total background is at most 0 | |
-| `binErrorIsNotSumw2` | (autoMCStats channels) a histogram without Sumw2 (`NoSumw2Defined`), or with errors sqrt(N) (`BinErrorIsSqrtN`) | |
+| `binErrorIsNotSumw2` | (autoMCStats channels) a histogram set to give Poisson intervals as its errors (`BinErrorOption=TH1::kPoisson`), or without Sumw2 (`NoSumw2Defined`), or with errors sqrt(N) (`BinErrorIsSqrtN`) | |
 | `largeBinError` | (autoMCStats channels) a background bin whose relative error is above the threshold | `--report-bin-err-over 2` |
 | `smallSignalProc` | a signal below the fraction of its channel's total signal | `--report-sig-under 0.001` |
 
 The template checks (the first three, `smallShapeEff*`, `emptyBkgBin`, `binErrorIsNotSumw2`, `largeBinError`) run
 only on a shape card, where every process comes from a histogram, as in `ValidateCards`. Where CombineHarvester
-would throw while reading the card, `ValidateDatacards.py` writes nothing. Here that is an `officialToolStops`
-finding, and the object is left out.
+would throw, `ValidateDatacards.py` writes nothing. Here that is an `officialToolStops` finding, and the object is
+left out. It throws while it reads the card (a histogram that is not there), and also in a check: a template of
+an integer class (`TH1I`, `TH1S`, ...) is one Combine takes like any other, but CombineHarvester cuts it to whole
+numbers when it normalises it, which empties it, and throws when a check sums the shapes of its channel.
 
 Gaps:
-- The `GetBinErrorOption() != kNormal` sub-check of `binErrorIsNotSumw2` is not made: hep-root does not read that
-  member.
 - Shapes from a RooWorkspace are not evaluated. As in CombineHarvester, such a card is not a shape card, and its
   rates stay the card's: a `_norm` function in the workspace is not applied.
 - `$MASS` defaults to 120, as in Combine and cardfit. `ValidateDatacards.py` defaults to `*`; pass `--mass`.

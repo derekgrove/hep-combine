@@ -943,13 +943,12 @@ fn check_shapes(path: &str, o: &Options, shapes: &[(usize, Vec<Word>)], card: &m
             let Some(nom) = &nominal[i] else { continue };
             for (variation, h) in &varied {
                 let Some(h) = h else { continue };
-                if h.float != nom.float {
-                    let class = |h: &H| if h.float { "TH1F" } else { "TH1D" };
+                if h.class != nom.class {
                     out.findings.push(
                         Finding::new(
                             "shapeTypeMismatch",
                             Severity::Error,
-                            format!("{} {variation} for {process} in {channel} is a {}, the nominal a {} (Combine stops: 'Mismatched shape types')", nu.name, class(h), class(nom)),
+                            format!("{} {variation} for {process} in {channel} is a {}, the nominal a {} (Combine stops: 'Mismatched shape types')", nu.name, h.class.name(), nom.class.name()),
                         )
                         .channel(channel)
                         .process(process)

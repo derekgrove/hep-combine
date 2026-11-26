@@ -162,6 +162,49 @@ fn official_print_block() {
     assert_eq!(run(&vectors("clean.txt")).summary(0), "");
 }
 
+/// kinds.txt: histograms of integer classes and histograms set to give Poisson bin errors. Combine builds its
+/// workspace from the card (text2workspace.py v10.3.1 does), so nothing here is an error.
+///
+/// The official numbers, from what CombineHarvester does with each histogram:
+/// - ints/bkg (a TH1I of 6, 4, 2) and ints/sigint (a TH1S of 2, 1, 1) are normalised in whole numbers, which
+///   leaves 0 in every bin. `HistErrorsAreSqrtN` then meets no bin with content: `BinErrorIsSqrtN`.
+/// - ints/bkg is a background, so CheckEmptyBins comes to add it to ints/qcd and `ShapeAsTH1F` throws: one
+///   `officialToolStops` (CheckSizeOfShapeEffect of `res` and CheckBinErrors come to it as well). Without it the
+///   background of ints is qcd: no empty bin, relative errors 0.25, 0.25 and 0.5.
+/// - ints/sigint is a signal without a shape systematic: no check adds it to anything, and nothing stops.
+/// - pois/bkg and pois/raw are set to kPoisson and pois/mc to kPoisson2, which is looked at first (raw has no
+///   Sumw2 either).
+/// - `res` on ints/bkg: 13/12 and 11/12 of the nominal, opposite ways and below 10%.
+#[test]
+fn integer_classes_and_poisson_bin_errors() {
+    let r = run(&vectors("kinds.txt"));
+    assert!(!r.has_errors(), "{}", r.summary(3));
+    assert!(r.shape_card);
+    assert_eq!(
+        r.official_value(),
+        json!({"binErrorIsNotSumw2": {
+            "ints": {"bkg": "BinErrorIsSqrtN", "sigint": "BinErrorIsSqrtN"},
+            "pois": {"bkg": "BinErrorOption=TH1::kPoisson", "mc": "BinErrorOption=TH1::kPoisson2", "raw": "BinErrorOption=TH1::kPoisson"}
+        }})
+    );
+    assert_eq!(at(&r, "officialToolStops"), [t("ints", "bkg", "")]);
+    let stop = r.of("officialToolStops").next().unwrap();
+    assert_eq!((stop.at.line, stop.at.columns), (Some(15), Some((21, 22))));
+    assert!(stop.message.contains("is a TH1I") && stop.message.contains("\"TH1 shape is not a TH1F or a TH1D\""), "{}", stop.message);
+    assert_eq!(count(&r, "missingHistogram") + count(&r, "shapeTypeMismatch"), 0);
+    // the model is made of them as of any histogram: autoMCStats adds what Combine adds to its workspace, a
+    // parameter per process and bin in ints (every bin at or below the threshold) and one per bin in pois
+    let previews: Vec<_> = r.of("mcStatsPreview").map(|f| (f.at.channel.clone().unwrap_or_default(), f.value("per_process_parameters").cloned(), f.value("parameters").cloned())).collect();
+    assert_eq!(
+        previews,
+        [
+            ("ints".to_string(), Some(Value::Integer(12)), Some(Value::Integer(12))),
+            ("pois".to_string(), Some(Value::Integer(0)), Some(Value::Integer(3))),
+            (String::new(), None, Some(Value::Integer(15)))
+        ]
+    );
+}
+
 /// A shapes file CombineHarvester cannot read stops it: no official results, a distinct finding.
 #[test]
 fn official_tool_stops() {
@@ -587,6 +630,22 @@ fn shape_types_and_morphing() {
     assert_eq!(count(&r, "shapeTypeMismatch"), 2);
     assert!(r.has_errors());
     assert_eq!(count(&ok_card("class_same", "jes shape - 1\n"), "shapeTypeMismatch"), 0);
+    // classes are compared by name, as Combine compares them: the TH1I variations of the TH1D ints/qcd stop it
+    // too (text2workspace.py v10.3.1 does stop there), the TH1I variations of the TH1I ints/bkg do not
+    let ints = |name: &str, nuisances: &str| {
+        let head = "imax 1\njmax 2\nkmax *\nshapes * * hists.root $CHANNEL/$PROCESS $CHANNEL/$PROCESS_$SYSTEMATIC\nbin ints\nobservation 15\n";
+        run(&card(name, &format!("{head}bin ints ints ints\nprocess sig bkg qcd\nprocess 0 1 2\nrate 3 12 1.75\n{nuisances}")))
+    };
+    let r = ints("class_int", "jes shape - - 1\n");
+    assert_eq!(
+        r.of("shapeTypeMismatch").map(|f| f.message.as_str()).collect::<Vec<_>>(),
+        [
+            "jes Up for qcd in ints is a TH1I, the nominal a TH1D (Combine stops: 'Mismatched shape types')",
+            "jes Down for qcd in ints is a TH1I, the nominal a TH1D (Combine stops: 'Mismatched shape types')"
+        ]
+    );
+    let r = ints("class_int_same", "res shape - 1 -\n");
+    assert!(!r.has_errors(), "{}", r.summary(3));
     // shape with shapeN2 on one process: one morphing algorithm only; a shape? without templates takes part
     assert_eq!(count(&ok_card("morph_n2", "jes shape - 1\nnosuch shapeN2? - 1\n"), "mixedMorphing"), 1);
     assert_eq!(count(&ok_card("morph_opt", "jes shape - 1\nnosuch shape? - 1\n"), "mixedMorphing"), 0);

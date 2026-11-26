@@ -1,0 +1,19 @@
+# Synthetic card whose histograms are of integer classes (channel ints) or set to give Poisson bin errors (channel
+# pois). Combine builds its workspace from it.
+imax 2
+jmax *
+kmax *
+---
+shapes * * hists.root $CHANNEL/$PROCESS $CHANNEL/$PROCESS_$SYSTEMATIC
+---
+bin         ints pois
+observation -1   -1
+---
+bin     ints ints   ints ints pois pois pois pois
+process sig  sigint bkg  qcd  sig  bkg  mc   raw
+process 0    -1     1    2    0    1    3    4
+rate    -1   -1     -1   -1   -1   -1   -1   -1
+---
+lumi lnN   1.025 1.025 1.025 1.025 1.025 1.025 1.025 1.025
+res  shape -     -     1     -     -     -     -     -
+* autoMCStats 10

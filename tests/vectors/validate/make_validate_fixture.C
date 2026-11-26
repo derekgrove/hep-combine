@@ -1,9 +1,9 @@
 // Write hists.root, the synthetic histograms of the cards in tests/vectors/validate (run once; the file is
-// committed). Every histogram is a TH1F over [0, nbins). Contents and errors are chosen to be exact in float, so
-// the expected numbers in tests/validate.rs can be worked out by hand. "no Sumw2" means the histogram is filled
-// with SetBinContent only (fEntries > 0, no fSumw2 array).
+// committed). Every histogram is over [0, nbins) and a TH1F unless said otherwise. Contents and errors are chosen
+// to be exact in float, so the expected numbers in tests/validate.rs can be worked out by hand. "no Sumw2" means
+// the histogram is filled with SetBinContent only (fEntries > 0, no fSumw2 array).
 //
-//   cd <scratch dir> && micromamba run -n dwg_analysis root -l -b -q <repo>/tests/vectors/validate/make_validate_fixture.C \
+//   cd <scratch dir> && root -l -b -q <repo>/tests/vectors/validate/make_validate_fixture.C \
 //     && mv hists.root <repo>/tests/vectors/validate/
 #include <cmath>
 #include <limits>
@@ -13,18 +13,25 @@
 #include "TFile.h"
 #include "TH1D.h"
 #include "TH1F.h"
+#include "TH1I.h"
+#include "TH1S.h"
 
-// contents c; errors e (empty: no Sumw2)
-void put(TDirectory *d, const char *name, std::vector<double> c, std::vector<double> e = {}) {
+// a histogram of class T: contents c; errors e (empty: no Sumw2); the errors it is set to give
+template <class T>
+void put_as(TDirectory *d, const char *name, std::vector<double> c, std::vector<double> e = {}, TH1::EBinErrorOpt option = TH1::kNormal) {
   d->cd();
-  TH1F h(name, name, c.size(), 0, c.size());
+  T h(name, name, c.size(), 0, c.size());
   if (!e.empty()) h.Sumw2();
   for (size_t i = 0; i < c.size(); ++i) {
     h.SetBinContent(i + 1, c[i]);
     if (!e.empty()) h.SetBinError(i + 1, e[i]);
   }
+  h.SetBinErrorOption(option);
   h.Write();
 }
+
+// a TH1F: contents c; errors e (empty: no Sumw2)
+void put(TDirectory *d, const char *name, std::vector<double> c, std::vector<double> e = {}) { put_as<TH1F>(d, name, c, e); }
 
 void make_validate_fixture() {
   TH1::AddDirectory(false);
@@ -107,5 +114,26 @@ void make_validate_fixture() {
   put(nanerr, "data_obs", {10, 6, 3}, {nan, 2.5, 1.75});
   put(nanerr, "sig", {1, 1, 1}, {0.25, 0.25, 0.25});
   put(nanerr, "bkg", {9, 5, 2}, {0.5, nan, 0.25});
+
+  // kinds.txt, channel ints (3 bins): histograms of integer classes. Combine takes them like any TH1;
+  // CombineHarvester cuts them to whole numbers when it normalises them, and cannot add them to others
+  TDirectory *ints = f.mkdir("ints");
+  put_as<TH1I>(ints, "data_obs", {8, 5, 2});
+  put(ints, "sig", {1, 1, 1}, {0.25, 0.25, 0.25});
+  put_as<TH1S>(ints, "sigint", {2, 1, 1});
+  put_as<TH1I>(ints, "bkg", {6, 4, 2});
+  put_as<TH1I>(ints, "bkg_resUp", {7, 4, 2});    // x13/12, of the nominal's class
+  put_as<TH1I>(ints, "bkg_resDown", {5, 4, 2});  // x11/12
+  put_as<TH1D>(ints, "qcd", {1, 0.5, 0.25}, {0.25, 0.125, 0.125});
+  put_as<TH1I>(ints, "qcd_jesUp", {2, 1, 0});    // a TH1I variation of a TH1D nominal: "Mismatched shape types"
+  put_as<TH1I>(ints, "qcd_jesDown", {1, 0, 0});
+
+  // kinds.txt, channel pois (3 bins): histograms set to give Poisson intervals as their bin errors
+  TDirectory *pois = f.mkdir("pois");
+  put(pois, "data_obs", {12, 8, 4});
+  put(pois, "sig", {1, 1, 1}, {0.25, 0.25, 0.25});
+  put_as<TH1F>(pois, "bkg", {10, 6, 3}, {0.5, 0.375, 0.25}, TH1::kPoisson);
+  put_as<TH1D>(pois, "mc", {1, 1, 1}, {0.25, 0.25, 0.25}, TH1::kPoisson2);
+  put_as<TH1F>(pois, "raw", {4, 2, 1}, {}, TH1::kPoisson);  // and no Sumw2: the option is what is reported
   f.Close();
 }
