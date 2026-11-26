@@ -11,6 +11,7 @@ repository also holds the Python reference it was validated against (`python/`),
 cargo install cardfit
 cardfit summary      card.txt
 cardfit lint         card.txt                          # predicts fit trouble before any fit runs
+cardfit validate     card.txt --official-json validation.json   # ValidateDatacards.py, and more
 cardfit fit          card.txt --fix r=0 --starts 40    # background-only, from 41 starting points
 cardfit diagnostics  card.txt --out diag/ [--toys 200] [--groups groups.toml]
 cardfit impacts      card.txt --out impacts/ [--expected]
@@ -129,6 +130,76 @@ Also read: multi-bin histogram channels, `shape` / `shapeN` / `shapeU` / `shape?
 
 Not yet: `gmM`, `trG`, `unif`, `dFD`, `constr`, `nuisance edit`, discrete profiling, parametric shapes, toy-based
 (HybridNew) limits.
+
+## `cardfit validate`
+
+`cardfit validate card.txt` checks a card in three layers and exits with 1 if any finding is an error.
+
+1. **The eleven checks of CombineHarvester's `ValidateDatacards.py`**, made on the numbers CombineHarvester holds
+   (`ValidationTools.cc`). CombineHarvester replaces a shape process's rate with its histogram's integral. Its
+   `shape` systematics carry Up/nominal and Down/nominal integral ratios, and an lnN `k` has `value_d = 0`.
+   `--official-json FILE` writes the same `validation.json`: the same keys and nesting, keys sorted, four-space
+   indent, numbers as nlohmann::json prints them, and `null` when there is nothing. The text block is the one
+   the Python tool prints.
+2. **Everything Combine would stop on, all at once**, each finding with its line and columns:
+   - bad numbers, header counts, column counts, unknown directives;
+   - duplicate or mixed-type nuisances, and `rateParam` / `param` / `group` / `autoMCStats` lines that name nothing;
+   - missing shapes files (with a hint for absolute paths) and missing nominal, Up and Down histograms;
+   - templates with different bin counts in one channel;
+   - rate and observation against the integrals, at Combine's 1% and 0.5% tolerances;
+   - "Null norm" and "Bogus norm".
+
+   Constructs that Combine accepts but cardfit does not are a separate `notSupportedByCardfit` finding, not an
+   error. `cardfit::datacard::read` stays strict; this pass is a separate, tolerant reader.
+3. **Checks on the model** that neither tool makes:
+   - flat and weak directions of the NLL's Hessian on the pre-fit Asimov data (eigenvalue at most 1e-8 of the
+     largest; below 1e-3, an uncertainty above about 32 natural units);
+   - bins with data, or with signal, but no background;
+   - autoMCStats bins with no MC error, and a per-channel preview of the parameters autoMCStats adds;
+   - negative bins, and NaN or infinite numbers anywhere;
+   - non-integer observations, nuisances with no effect, nuisances with identical effects, and near-miss names;
+   - `lint`'s four findings, as coded rules.
+
+```sh
+cardfit validate card.txt [--print-level 0..3] [--json report.json] [--official-json validation.json]
+                 [--check-uncert-over 0.1] [--report-sig-under 0.001] [--report-bin-err-over 2] [--mass 120]
+```
+
+The official rules, with `ValidateDatacards.py`'s defaults:
+
+| rule | fires when | default |
+| --- | --- | --- |
+| `uncertVarySameDirect` | a `shape`'s Up and Down both raise, or both lower, the yield | |
+| `uncertTemplSame` | a `shape`'s Up and Down are the same (each bin within 0.1%) | |
+| `emptySystematicShape` | a `shape`'s Up or Down is empty, and its process is not | |
+| `largeNormEff` | a `shape` changes the yield by more than the threshold on either side, or an lnN does on its up side | `--check-uncert-over 0.1` |
+| `smallShapeEff` | a `shape`'s normalised Up and Down are both within a summed 0.001 of the nominal | 0.001 (fixed) |
+| `smallShapeEff1bin` | any `shape` on a one-bin template | |
+| `emptyProcessShape` | a process with rate (integral) 0 | |
+| `emptyBkgBin` | a bin whose total background is at most 0 | |
+| `binErrorIsNotSumw2` | (autoMCStats channels) a histogram without Sumw2 (`NoSumw2Defined`), or with errors sqrt(N) (`BinErrorIsSqrtN`) | |
+| `largeBinError` | (autoMCStats channels) a background bin whose relative error is above the threshold | `--report-bin-err-over 2` |
+| `smallSignalProc` | a signal below the fraction of its channel's total signal | `--report-sig-under 0.001` |
+
+The template checks (the first three, `smallShapeEff*`, `emptyBkgBin`, `binErrorIsNotSumw2`, `largeBinError`) run
+only on a shape card, where every process comes from a histogram, as in `ValidateCards`. Where CombineHarvester
+would throw while reading the card, `ValidateDatacards.py` writes nothing. Here that is an `officialToolStops`
+finding, and the object is left out.
+
+Gaps:
+- The `GetBinErrorOption() != kNormal` sub-check of `binErrorIsNotSumw2` is not made: hep-root does not read that
+  member.
+- Shapes from a RooWorkspace are not evaluated. As in CombineHarvester, such a card is not a shape card, and its
+  rates stay the card's: a `_norm` function in the workspace is not applied.
+- `$MASS` defaults to 120, as in Combine and cardfit. `ValidateDatacards.py` defaults to `*`; pass `--mass`.
+- nlohmann::json prints doubles with Grisu2 and Rust prints the shortest round-trip digits. The two agree on the
+  numbers here; they could differ in the last digit of a rare value.
+- CombineHarvester reads a card differently from Combine, and the official layer follows CombineHarvester:
+  - it does not strip inline comments;
+  - it silently skips a nuisance line of the wrong length;
+  - it takes an `autoMCStats` name other than `*` literally.
+
+  The other layers follow Combine, and report these differences.
 
 ## Validation
 

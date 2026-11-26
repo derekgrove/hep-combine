@@ -24,6 +24,9 @@ pub const FLAT: f64 = 1e-8;
 /// below 1e-3 is an uncertainty above sqrt(1000) ≈ 32 of those units along that direction: the pre-fit Asimov data
 /// say next to nothing about it.
 pub const WEAK: f64 = 1e-3;
+/// An expectation below this many events is empty: cardfit (as Combine's histogram pdfs) crops a template bin at
+/// 1e-9 events, so an empty bin of a shape card never expects exactly 0.
+pub const EMPTY: f64 = 1e-6;
 
 pub fn run(path: &str, card: &Card, _files: &mut Files, o: &Options, out: &mut Vec<Finding>) {
     card_checks(card, out);
@@ -94,7 +97,9 @@ fn card_checks(card: &Card, out: &mut Vec<Finding>) {
     }
 
     // nuisances that do nothing, and nuisances that do the same thing
-    let mut effects: BTreeMap<(String, Vec<(usize, u64, u64)>), Vec<usize>> = BTreeMap::new();
+    // (pdf, [(cell, kappa down bits, kappa up bits)]) -> the nuisances with exactly that effect
+    type Effect = (String, Vec<(usize, u64, u64)>);
+    let mut effects: BTreeMap<Effect, Vec<usize>> = BTreeMap::new();
     for (k, nu) in card.nuisances.iter().enumerate() {
         if nu.short {
             continue; // a malformed line: nuisanceColumnCount
@@ -272,8 +277,8 @@ fn model_checks(model: &Model, card: &Card, o: &Options, out: &mut Vec<Finding>)
     for j in 0..model.bins.len() {
         let (channel, k) = where_is(model, j);
         let (n, b, s) = (model.n_obs[j], bkg[j], all[j] - bkg[j]);
-        if n > 0.0 && b <= 0.0 {
-            let (severity, tail) = if all[j] <= 0.0 {
+        if n > 0.0 && b < EMPTY {
+            let (severity, tail) = if all[j] < EMPTY {
                 (Severity::Error, "and nothing else either: the likelihood is zero for every parameter value")
             } else {
                 (Severity::Warning, "so a background-only fit (r = 0) has zero likelihood there")
@@ -286,7 +291,7 @@ fn model_checks(model: &Model, card: &Card, o: &Options, out: &mut Vec<Finding>)
                     .number("signal", s),
             );
         }
-        if s > 0.0 && b <= 0.0 {
+        if s >= EMPTY && b < EMPTY {
             out.push(Finding::new("signalWithoutBackground", Severity::Warning, format!("bin {k} of {channel} has signal ({}) but no background", g(s, 4))).channel(&channel).bin(k).number("signal", s));
         }
     }
@@ -320,7 +325,7 @@ fn mc_stats(model: &Model, card: &Card, out: &mut Vec<Finding>) {
         let entry = per.entry(channel.clone()).or_insert((0, 0, 0, 0, *threshold));
         if err2.sqrt() <= 0.0 {
             entry.3 += 1;
-            if sum == 0.0 {
+            if sum < EMPTY {
                 out.push(
                     Finding::new("mcStatsEmptyBin", Severity::Warning, format!("bin {k} of {channel} is empty in MC with zero error: autoMCStats adds no parameter, so nothing can float its expectation{}", if model.n_obs[j] > 0.0 { format!(", yet it observes {}", g(model.n_obs[j], 6)) } else { String::new() }))
                         .channel(&channel)
@@ -424,7 +429,7 @@ mod tests {
         assert!(!within(&c("abcdef"), &c("abcxyz"), 2));
         assert!(!within(&c("CMS_btag_heavy"), &c("CMS_btag_haevy"), 1));
         assert!(!edit_typo(&c("short"), &c("ghost")));
-        assert!(edit_typo(&c("jetres"), &c("jetrse")) == false && edit_typo(&c("jetres"), &c("jetre5")));
+        assert!(!edit_typo(&c("jetres"), &c("jetrse")) && edit_typo(&c("jetres"), &c("jetre5")));
         assert!(numbered_family(&digit_runs("CMS_Lumi_2016"), &digit_runs("CMS_lumi_2017")));
         assert!(!numbered_family(&digit_runs("CMS_lumi_2016"), &digit_runs("CMS_lumi_2016")));
         assert!(one_token_family("CMS_eff_e", "CMS_eff_m"));

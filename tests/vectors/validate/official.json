@@ -1,0 +1,151 @@
+{
+    "binErrorIsNotSumw2": {
+        "sr": {
+            "empty": "NoSumw2Defined",
+            "qcd": "BinErrorIsSqrtN"
+        }
+    },
+    "emptyBkgBin": {
+        "sr": [
+            3
+        ]
+    },
+    "emptyProcessShape": {
+        "sr": [
+            "empty"
+        ]
+    },
+    "emptySystematicShape": {
+        "emptyup": {
+            "sr": {
+                "sig": {
+                    "value_d": 1.0,
+                    "value_u": 0.0
+                }
+            }
+        }
+    },
+    "largeBinError": {
+        "cr": [
+            2
+        ]
+    },
+    "largeNormEff": {
+        "asym": {
+            "sr": {
+                "qcd": {
+                    "value_d": 0.95,
+                    "value_u": 1.15
+                }
+            }
+        },
+        "big": {
+            "sr": {
+                "bkg": {
+                    "value_d": 0.0,
+                    "value_u": 1.2
+                }
+            }
+        },
+        "edge": {
+            "cr": {
+                "bkg": {
+                    "value_d": 0.0,
+                    "value_u": 1.1
+                }
+            }
+        },
+        "emptyup": {
+            "sr": {
+                "sig": {
+                    "value_d": 1.0,
+                    "value_u": 0.0
+                }
+            }
+        },
+        "jes": {
+            "sr": {
+                "bkg": {
+                    "value_d": 0.75,
+                    "value_u": 1.25
+                }
+            }
+        },
+        "res": {
+            "sr": {
+                "bkg": {
+                    "value_d": 1.2,
+                    "value_u": 1.1
+                }
+            }
+        },
+        "same": {
+            "sr": {
+                "bkg": {
+                    "value_d": 1.1,
+                    "value_u": 1.1
+                }
+            }
+        }
+    },
+    "smallShapeEff": {
+        "jes": {
+            "sr": {
+                "bkg": {
+                    "diff_d": 0.0,
+                    "diff_u": 0.0
+                },
+                "empty": {
+                    "diff_d": 0.0,
+                    "diff_u": 0.0
+                }
+            }
+        }
+    },
+    "smallShapeEff1bin": {
+        "jes": {
+            "one": {
+                "bkg": {
+                    "diff_d": 0.0,
+                    "diff_u": 0.0
+                }
+            }
+        }
+    },
+    "smallSignalProc": {
+        "sr": {
+            "sigtiny": {
+                "procrate": 0.003000000142492354,
+                "sigrate_tot": 4.003000000142492
+            }
+        }
+    },
+    "uncertTemplSame": {
+        "same": {
+            "sr": {
+                "bkg": {
+                    "value_d": 1.1,
+                    "value_u": 1.1
+                }
+            }
+        }
+    },
+    "uncertVarySameDirect": {
+        "res": {
+            "sr": {
+                "bkg": {
+                    "value_d": 1.2,
+                    "value_u": 1.1
+                }
+            }
+        },
+        "same": {
+            "sr": {
+                "bkg": {
+                    "value_d": 1.1,
+                    "value_u": 1.1
+                }
+            }
+        }
+    }
+}

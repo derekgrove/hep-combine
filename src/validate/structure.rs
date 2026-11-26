@@ -137,7 +137,8 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
     let lines: Vec<&str> = text.lines().collect();
 
     // ---- the header, up to the rate line (parseCard's first loop) ----
-    let (mut imax, mut jmax, mut kmax): (Option<(usize, i64)>, Option<(usize, i64)>, Option<(usize, i64)>) = (None, None, None);
+    // (line, value) of each header line
+    let (mut imax, mut jmax, mut kmax) = (None::<(usize, i64)>, None::<(usize, i64)>, None::<(usize, i64)>);
     let mut binline: Vec<Word> = Vec::new();
     let mut bins_declared = false;
     let mut process_names: Option<(usize, Vec<Word>)> = None;

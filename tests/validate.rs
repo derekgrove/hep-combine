@@ -1,0 +1,535 @@
+//! `cardfit::validate` on synthetic cards. The histograms are in tests/vectors/validate/hists.root, written by
+//! tests/vectors/validate/make_validate_fixture.C; every content and error there is exact in float, so the expected
+//! numbers below are worked out by hand from what CombineHarvester's C++ does with them.
+
+use cardfit::validate::{validate, Options, Report, Severity, Value};
+use serde_json::json;
+use std::path::PathBuf;
+
+fn vectors(name: &str) -> String {
+    format!("{}/tests/vectors/validate/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Write `text` as `<tmp>/validate/<name>/card.txt`, next to a copy of hists.root, and return its path.
+fn card(name: &str, text: &str) -> String {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("validate").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(vectors("hists.root"), dir.join("hists.root")).unwrap();
+    let path = dir.join("card.txt");
+    std::fs::write(&path, text).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+fn run(path: &str) -> Report {
+    validate(path, &Options::default())
+}
+
+fn with(path: &str, o: Options) -> Report {
+    validate(path, &o)
+}
+
+fn count(r: &Report, rule: &str) -> usize {
+    r.of(rule).count()
+}
+
+/// The (channel, process, nuisance) of each finding of `rule`.
+fn at(r: &Report, rule: &str) -> Vec<(String, String, String)> {
+    r.of(rule).map(|f| (f.at.channel.clone().unwrap_or_default(), f.at.process.clone().unwrap_or_default(), f.at.nuisance.clone().unwrap_or_default())).collect()
+}
+
+fn t(c: &str, p: &str, n: &str) -> (String, String, String) {
+    (c.into(), p.into(), n.into())
+}
+
+fn number(r: &Report, rule: &str, i: usize, name: &str) -> f64 {
+    match r.of(rule).nth(i).and_then(|f| f.value(name)) {
+        Some(Value::Number(x)) => *x,
+        other => panic!("{rule} #{i} {name}: {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Layer 1: the eleven checks of ValidateDatacards.py, on official.txt
+
+/// The whole validation.json of official.txt, byte for byte, as nlohmann::json's `dump(4)` writes it.
+///
+/// How each entry comes about (CombineTools/src/ValidationTools.cc; values are CombineHarvester's, not the card's):
+/// - `uncertVarySameDirect` (ValidateShapeUncertaintyDirection): `res` on sr/bkg has Up integral 11 and Down 12 over a
+///   nominal of 10, so value_u = 1.1 and value_d = 1.2, both > 1; `same` has 11/10 twice. `jes` (1.25 / 0.75) and
+///   `emptyup` (0 / 1) do not vary the same way.
+/// - `uncertTemplSame` (ValidateShapeTemplates): `same`'s Up and Down are the same histogram and |u - d| < 1e-7.
+/// - `emptySystematicShape` (CheckEmptyShapes): `emptyup`'s Up on sr/sig is all zeros, value_u = 0. `jes` on the
+///   empty process `empty` has value_d = 0 too (its nominal integral is 0, so value_u keeps the card's 1 and
+///   value_d stays 0) but is skipped because its process is empty.
+/// - `largeNormEff` (CheckNormEff, threshold 0.1): shapes on both sides, lnN on value_u only. `big` 1.2 and `asym`
+///   0.95/1.15 fire; `edge` 1.1 fires too because 1.1 - 1 is 0.10000000000000009 in double, as in the C++;
+///   `asymlow` 0.8/1.05 does not (only value_u = 1.05 is looked at); lnN entries have value_d = 0; `lumi` 1.025 and
+///   `jes` on one/bkg (1.0625 / 0.9375) are below.
+/// - `smallShapeEff` (CheckSizeOfShapeEffect): `jes` on sr/bkg is the nominal times 1.25 and 0.75, so the normalised
+///   templates are equal and both summed differences are 0. On `empty`, the nominal's integral is 0 and
+///   `Scale(1/0)` makes it NaN: every `fabs(u) + fabs(nom) > 0` is false and both sums stay 0, so it is reported too.
+/// - `smallShapeEff1bin`: `jes` on the one-bin channel `one` is always reported (the json variant of the C++), here
+///   with differences 0 (2.125 and 1.875 normalise to 1, as does 2).
+/// - `emptyProcessShape`: `empty` has integral 0, so rate 0.
+/// - `emptyBkgBin` (CheckEmptyBins): bin 3 of sr has bkg 0 and qcd 0 (sig 1 is signal).
+/// - `binErrorIsNotSumw2` (CheckBinErrors, autoMCStats on `*`): `qcd` has no Sumw2 but fEntries > 0, so the
+///   `Scale(1/integral)` of LoadShapes creates Sumw2 from |content| and its errors are sqrt(N): BinErrorIsSqrtN.
+///   `empty` has integral 0, is never scaled and keeps no Sumw2 (5 cells >= 3): NoSumw2Defined.
+/// - `largeBinError`: bin 2 of cr has background 0.125 +- 0.3125, relative error 2.5 > 2.
+/// - `smallSignalProc` (CheckSmallSignals, 0.001): sigtiny is 3 x 0.001f = 0.003000000142492354 (the float
+///   0.001000000047497451 summed in double), below 0.001 x (4 + that).
+#[test]
+fn official_json_byte_for_byte() {
+    let r = run(&vectors("official.txt"));
+    let expected = std::fs::read_to_string(vectors("official.json")).unwrap();
+    assert_eq!(r.to_official_json(), expected);
+    assert!(r.shape_card);
+    // the same, as a value, for the cases the text compare would hide
+    let v = r.official_value();
+    assert_eq!(v["smallSignalProc"]["sr"]["sigtiny"], json!({"procrate": 0.003000000142492354, "sigrate_tot": 4.003000000142492}));
+    assert_eq!(v["binErrorIsNotSumw2"], json!({"sr": {"empty": "NoSumw2Defined", "qcd": "BinErrorIsSqrtN"}}));
+    assert_eq!(v["largeBinError"], json!({"cr": [2]}));
+    assert_eq!(v["emptyBkgBin"], json!({"sr": [3]}));
+    assert_eq!(v["emptyProcessShape"], json!({"sr": ["empty"]}));
+    assert_eq!(v["largeNormEff"]["edge"]["cr"]["bkg"], json!({"value_u": 1.1, "value_d": 0.0}));
+    assert_eq!(v["largeNormEff"]["asym"]["sr"]["qcd"], json!({"value_u": 1.15, "value_d": 0.95}));
+    assert!(v["largeNormEff"].get("asymlow").is_none());
+    assert!(v["largeNormEff"].get("lumi").is_none());
+    assert!(v["largeNormEff"]["jes"].get("one").is_none());
+    assert!(v["largeNormEff"]["jes"]["sr"].get("empty").is_none(), "an empty process's systematics are skipped");
+    assert!(v["emptySystematicShape"]["emptyup"]["sr"].get("sig").is_some());
+    assert!(v["emptySystematicShape"].get("jes").is_none(), "jes on the empty process is skipped");
+    assert_eq!(v["smallShapeEff"]["jes"]["sr"]["empty"], json!({"diff_u": 0.0, "diff_d": 0.0}));
+    assert!(v["smallShapeEff"].get("res").is_none());
+    assert!(v["smallShapeEff"]["jes"].get("one").is_none(), "one-bin shapes go to smallShapeEff1bin");
+    assert_eq!(v["smallShapeEff1bin"]["jes"]["one"]["bkg"], json!({"diff_u": 0.0, "diff_d": 0.0}));
+    assert_eq!(v["uncertVarySameDirect"]["res"]["sr"]["bkg"], json!({"value_u": 1.1, "value_d": 1.2}));
+    assert!(v["uncertVarySameDirect"].get("jes").is_none());
+    assert!(v["uncertVarySameDirect"].get("emptyup").is_none());
+    assert_eq!(v["uncertTemplSame"], json!({"same": {"sr": {"bkg": {"value_u": 1.1, "value_d": 1.1}}}}));
+    // official rules are warnings (and the two "alerts" infos)
+    assert!(r.of("smallSignalProc").all(|f| f.severity == Severity::Info));
+    assert!(r.of("largeNormEff").all(|f| f.severity == Severity::Warning));
+}
+
+/// None of the eleven fires on clean.txt, and validation.json is then `null`, as nlohmann prints an empty object
+/// that was never assigned.
+#[test]
+fn official_clean_card() {
+    let r = run(&vectors("clean.txt"));
+    assert_eq!(r.to_official_json(), "null\n");
+    assert!(!r.has_errors(), "{:#?}", r.findings);
+    assert!(r.findings.iter().all(|f| f.severity == Severity::Info), "{:#?}", r.findings);
+}
+
+/// The thresholds at their edges.
+#[test]
+fn official_thresholds() {
+    let path = vectors("official.txt");
+    // largeBinError: the relative error of bin 2 of cr is exactly 2.5 (0.3125 / 0.125, the float scalings cancel);
+    // the C++ fires on `>`
+    let r = run(&path);
+    assert_eq!(number(&r, "largeBinError", 0, "relative_error"), 2.5);
+    assert_eq!(count(&with(&path, Options { report_bin_err_over: 2.5, ..Options::default() }), "largeBinError"), 0);
+    assert_eq!(count(&with(&path, Options { report_bin_err_over: 2.4999, ..Options::default() }), "largeBinError"), 1);
+    // smallSignalProc: procrate / sigrate_tot = 0.000749438...
+    assert_eq!(count(&with(&path, Options { report_sig_under: 0.000749, ..Options::default() }), "smallSignalProc"), 0);
+    assert_eq!(count(&with(&path, Options { report_sig_under: 0.00075, ..Options::default() }), "smallSignalProc"), 1);
+    // largeNormEff: `edge` (1.1) is 0.10000000000000009 away from 1
+    let at_edge = |t: f64| at(&with(&path, Options { check_uncert_over: t, ..Options::default() }), "largeNormEff").contains(&t_("cr", "bkg", "edge"));
+    assert!(at_edge(0.1));
+    assert!(!at_edge(0.10000000000000009));
+    // and jes on sr/bkg (1.25 / 0.75) is gone at 0.25 (|0.75 - 1| = 0.25 is not > 0.25)
+    let r = with(&path, Options { check_uncert_over: 0.25, ..Options::default() });
+    assert!(!at(&r, "largeNormEff").contains(&t_("sr", "bkg", "jes")));
+    assert!(at(&r, "largeNormEff").contains(&t_("sr", "sig", "emptyup")));
+}
+
+fn t_(c: &str, p: &str, n: &str) -> (String, String, String) {
+    t(c, p, n)
+}
+
+/// What ValidateDatacards.py prints for official.txt at --printLevel 1, as `print()` writes it (with its double
+/// spaces between arguments).
+#[test]
+fn official_print_block() {
+    let text = run(&vectors("official.txt")).summary(1);
+    assert!(text.contains(">>>There were  2 warnings of type  'up/down templates vary the yield in the same direction'\n"), "{text}");
+    assert!(text.contains(">>>There were  7 warnings of type  'Uncertainty has normalisation effect of more than 10.0%'\n"), "{text}");
+    assert!(text.contains(">>>INFO: there were  1  alerts of type  'Small signal process'\n"), "{text}");
+    let clean = run(&vectors("clean.txt")).summary(1);
+    assert!(clean.contains(">>>There were no warnings\n"), "{clean}");
+    assert_eq!(run(&vectors("clean.txt")).summary(0), "");
+}
+
+/// A shapes file CombineHarvester cannot read stops it: no official results, a distinct finding.
+#[test]
+fn official_tool_stops() {
+    let p = card(
+        "stops",
+        "imax 1\njmax 1\nkmax *\nshapes * * hists.root $CHANNEL/$PROCESS\nbin ok\nobservation 24\nbin ok ok\nprocess sig nobody\nprocess 0 1\nrate 3 19\n",
+    );
+    let r = run(&p);
+    assert_eq!(count(&r, "officialToolStops"), 1);
+    assert_eq!(count(&r, "missingHistogram"), 1);
+    let f = r.of("officialToolStops").next().unwrap();
+    assert_eq!(f.at.line, Some(10));
+    assert!(f.message.contains("TH1 ok/nobody not found"), "{}", f.message);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Layer 2: everything Combine stops on, with line and columns
+
+const TEXT: &str = "imax 2
+jmax 1
+kmax 9
+---
+bin 1abc b2 # two channels
+observation 3 x
+---
+bin 1abc 1abc b2 b2 b2
+process s bkg s bkg bkg
+process 0 1 1 1 1
+rate 1 2 1 nan
+---
+lumi lnN 1.02 1.02 1.02 1.02 1.02
+lumi lnN 1.02 1.02 1.02 1.02 1.02
+mix lnN 1.1 - - - -
+mix lnU - 1.1 - - -
+short lnN 1.1
+weird lnX 1.1 - - - -
+unif unif 1 - - - -
+r2 rateParam b2 nobody 1
+ghost param 0 1
+grp group ghost2
+grp2 group
+foo bar baz
+zz autoMCStats
+";
+
+#[test]
+fn structure_errors_on_the_text() {
+    let r = run(&card("text", TEXT));
+    assert!(r.has_errors());
+    let lines = |rule: &str| r.of(rule).map(|f| f.at.line.unwrap_or(0)).collect::<Vec<_>>();
+    assert_eq!(lines("headerCount"), [3]);
+    assert_eq!(lines("columnCount"), [11]);
+    assert_eq!(lines("inlineComment"), [5]);
+    assert_eq!(lines("badBinName"), [5, 8, 8]);
+    assert_eq!(r.of("badBinName").next().unwrap().at.columns, Some((5, 8)));
+    assert_eq!(lines("signalBackgroundConflict"), [10]);
+    assert_eq!(lines("duplicateNuisance"), [14]);
+    assert_eq!(lines("mixedNuisanceTypes"), [16]);
+    assert_eq!(r.of("mixedNuisanceTypes").next().unwrap().at.columns, Some((5, 7)));
+    assert_eq!(lines("unknownDirective"), [18, 24]);
+    assert_eq!(lines("notSupportedByCardfit"), [19]);
+    assert!(r.of("notSupportedByCardfit").all(|f| f.severity != Severity::Error));
+    assert_eq!(lines("unknownName"), [20, 25, 22, 21]);
+    assert_eq!(lines("badSyntax"), [22, 23]);
+    assert_eq!(lines("badNumber"), [6, 25]);
+    assert_eq!(r.of("badNumber").next().unwrap().at.columns, Some((15, 15)));
+    assert_eq!(lines("nonFinite"), [11]);
+    assert_eq!(r.of("nonFinite").next().unwrap().at.columns, Some((12, 14)));
+    assert!(lines("nuisanceColumnCount").contains(&17));
+    // the malformed `short` line is not compared with others
+    assert_eq!(count(&r, "identicalNuisances"), 0);
+    // `read` itself stays strict: the model checks do not run
+    assert_eq!(count(&r, "modelNotBuilt"), 1);
+}
+
+const COUNTING: &str = "imax 1
+jmax 1
+kmax 1
+---
+bin a
+observation 10
+---
+bin a a
+process s b
+process 0 1
+rate 2 8
+---
+lumi lnN 1.02 1.02
+";
+
+#[test]
+fn structure_clean_counting_card() {
+    let r = run(&card("counting", COUNTING));
+    assert!(r.findings.is_empty(), "{:#?}", r.findings);
+    assert!(!r.shape_card);
+}
+
+#[test]
+fn structure_channels() {
+    let r = run(&card(
+        "channels",
+        "imax 2\njmax 1\nkmax 0\nbin a b\nobservation 1 1\nbin a a b b b\nprocess s b s b b\nprocess 0 1 0 1 1\nrate 1 1 1 0 1\n",
+    ));
+    assert_eq!(count(&r, "duplicateCell"), 1);
+    assert_eq!(count(&r, "emptyChannel"), 0);
+    let r = run(&card("nosignal", "imax 1\njmax 0\nkmax 0\nbin a\nobservation 1\nbin a\nprocess b\nprocess 1\nrate 1\n"));
+    assert_eq!(count(&r, "noSignal"), 1);
+    let r = run(&card("nobkg", "imax 1\njmax 1\nkmax 0\nbin a\nobservation 1\nbin a a\nprocess s b\nprocess 0 1\nrate 1 0\n"));
+    assert_eq!(count(&r, "emptyChannel"), 1);
+    let r = run(&card("noobs", "imax 1\njmax 1\nkmax 0\nbin a a\nprocess s b\nprocess 0 1\nrate 1 1\n"));
+    // no observation line: valid for Combine (toys and Asimov only), not for cardfit
+    assert_eq!(count(&r, "notSupportedByCardfit"), 1);
+    assert_eq!(count(&r, "missingLine"), 0);
+    let r = run(&card("norate", "imax 1\njmax 1\nkmax 0\nbin a\nobservation 1\nbin a a\nprocess s b\nprocess 0 1\n"));
+    assert_eq!(count(&r, "missingLine"), 1);
+}
+
+const BROKEN: &str = "imax 1
+jmax 5
+kmax *
+shapes * * hists.root $CHANNEL/$PROCESS $CHANNEL/$PROCESS_$SYSTEMATIC
+shapes short * hists.root odd/short
+shapes gone * missing.root $CHANNEL/$PROCESS
+bin odd
+observation 9
+bin odd odd odd odd odd odd
+process sig bkg nan zero short gone
+process 0 1 2 3 4 5
+rate -1 7 -1 1 -1 -1
+jes shape - 1 - - - -
+";
+
+#[test]
+fn structure_shapes() {
+    let r = run(&card("broken", BROKEN));
+    let lines = |rule: &str| r.of(rule).map(|f| f.at.line.unwrap_or(0)).collect::<Vec<_>>();
+    // missing.root: absent; the finding points at the file name on its shapes line
+    assert_eq!(lines("missingFile"), [6]);
+    assert_eq!(r.of("missingFile").next().unwrap().at.columns, Some((15, 26)));
+    assert_eq!(count(&r, "binCountMismatch"), 1);
+    assert!(r.of("binCountMismatch").next().unwrap().message.contains("short 2"));
+    // bkg: 3 - 0.5 + 1 = 3.5 against 7; Combine's tolerance is 1% of max(1, rate)
+    assert_eq!(at(&r, "rateMismatch"), [t("odd", "bkg", "")]);
+    // data_obs is 4 + 2.5 + 1 = 7.5 against 9
+    assert_eq!(lines("observationMismatch"), [8]);
+    assert_eq!(at(&r, "nullNorm"), [t("odd", "zero", "")]);
+    // jes Down of bkg integrates to -4.5: Combine's "Bogus norm"
+    assert_eq!(at(&r, "badVariationNorm"), [t("odd", "bkg", "jes")]);
+    // and layer 3 on the histograms still runs
+    assert_eq!(at(&r, "negativeBin"), [t("odd", "bkg", ""), t("odd", "bkg", "jes")]);
+    assert_eq!(at(&r, "nonFinite"), [t("odd", "nan", "")]);
+    assert_eq!(r.of("nonFinite").next().unwrap().at.bin, Some(2));
+    assert_eq!(count(&r, "nonIntegerObservation"), 1);
+    assert_eq!(count(&r, "officialToolStops"), 1);
+}
+
+/// rate and observation against the integrals, at Combine's tolerances (DatacardParser.py / ShapeTools.py).
+#[test]
+fn structure_tolerances() {
+    // channel ok: sig integrates to 3, bkg to 19, data_obs to 24
+    let make = |rate: &str, obs: &str| format!("imax 1\njmax 1\nkmax *\nshapes * * hists.root $CHANNEL/$PROCESS\nbin ok\nobservation {obs}\nbin ok ok\nprocess sig bkg\nprocess 0 1\nrate {rate} 19\n");
+    let rates = |rate: &str| count(&run(&card(&format!("rate{rate}"), &make(rate, "24"))), "rateMismatch");
+    assert_eq!(rates("3.029"), 0); // |3 - 3.029| = 0.029 <= 0.03029
+    assert_eq!(rates("3.031"), 1);
+    assert_eq!(rates("2.971"), 0);
+    assert_eq!(rates("2.969"), 1); // 0.031 > 0.02969
+    let obs = |o: &str| count(&run(&card(&format!("obs{o}"), &make("-1", o))), "observationMismatch");
+    assert_eq!(obs("24.11"), 0); // |24 / 24.11 - 1| = 0.0046
+    assert_eq!(obs("24.13"), 1); // 0.0054 > 0.005
+    assert_eq!(obs("-1"), 0); // -1: the integral
+}
+
+#[test]
+fn structure_missing_and_precedence() {
+    let r = run(&card(
+        "absolute",
+        "imax 1\njmax 1\nkmax *\nshapes * * /no/such/dir/h.root $CHANNEL/$PROCESS\nbin ok\nobservation 24\nbin ok ok\nprocess sig bkg\nprocess 0 1\nrate 3 19\n",
+    ));
+    assert_eq!(count(&r, "missingFile"), 1);
+    assert!(r.of("missingFile").next().unwrap().message.contains("absolute"), "{}", r.of("missingFile").next().unwrap().message);
+    // (*, sr) before (bkg, *) for Combine and CombineHarvester; cardfit's reader takes (bkg, *)
+    let prec = "imax 1\njmax 1\nkmax *\nshapes * sr hists.root sr/$PROCESS\nshapes bkg * hists.root sr/qcd\nbin sr\nobservation -1\nbin sr sr\nprocess sig bkg\nprocess 0 1\nrate -1 -1\n";
+    let r = run(&card("precedence", prec));
+    assert_eq!(count(&r, "shapesRulePrecedence"), 1);
+    assert_eq!(r.of("shapesRulePrecedence").next().unwrap().at.line, Some(4));
+    let r = run(&card("noprecedence", &prec.replace("shapes bkg * hists.root sr/qcd\n", "")));
+    assert_eq!(count(&r, "shapesRulePrecedence"), 0);
+    let r = run(&card("norule", &prec.replace("shapes * sr hists.root sr/$PROCESS\n", "")));
+    assert!(count(&r, "noShapesRule") >= 1);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Layer 3: the model
+
+const MODEL: &str = "imax 4
+jmax 3
+kmax *
+---
+bin a b c d
+observation 3 2.5 0 0
+---
+bin a a a a b b b b c c c c d
+process sig bkg tiny other sig bkg tiny other sig bkg tiny other tiny
+process 0 1 2 3 0 1 2 3 0 1 2 3 2
+rate 0 0 0 0 1 0 0 0 1 5 0 1 TINY
+---
+lumi lnN 1.025 1.025 1.025 1.025 1.025 1.025 1.025 1.025 1.025 1.025 1.025 1.025 -
+dead lnN - - - - - - - - - 1 - - -
+idA lnN - - - - - - - - - - - 1.05 -
+idB lnN - - - - - - - - - - - 1.05 -
+idC lnN - - - - - - - - - 1.06 - 1.05 -
+huge lnN - - - - - - - - - 5.0 - - -
+same lnN - - - - - - - - - 1.1/1.2 - - -
+CMS_btag_heavy lnN - - - - - - - - - 1.01 - - -
+CMS_btag_haevy lnN - - - - - - - - - - - 1.02 -
+CMS_Lumi_2016 lnN - - - - - - - - - 1.03 - - -
+CMS_lumi_2016 lnN - - - - - - - - - - - 1.04 -
+CMS_lumi_2017 lnN - - - - - - - - - - - 1.06 -
+CMS_eff_e lnN - - - - - - - - - 1.07 - - -
+CMS_eff_m lnN - - - - - - - - - - - 1.08 -
+rp1 rateParam c other 1
+rp2 rateParam c other 1
+rt rateParam d tiny 1
+";
+
+fn model(tiny: &str) -> Report {
+    run(&card(&format!("model{tiny}"), &MODEL.replace("TINY", tiny)))
+}
+
+#[test]
+fn model_directions() {
+    let r = model("0.0009");
+    // rp1 and rp2 scale the same process: their difference is flat
+    assert_eq!(count(&r, "flatDirection"), 1);
+    let flat = r.of("flatDirection").next().unwrap();
+    assert!(flat.message.contains("rp1") && flat.message.contains("rp2"), "{}", flat.message);
+    // rt scales a process of 0.0009 events alone in its channel: on Asimov data its Hessian is the yield, 0.0009
+    assert_eq!(count(&r, "weakDirection"), 1);
+    let weak = r.of("weakDirection").next().unwrap();
+    assert_eq!(weak.at.nuisance.as_deref(), Some("rt"));
+    assert!((number(&r, "weakDirection", 0, "eigenvalue") - 0.0009).abs() < 1e-6);
+    // 0.0011 is above the weak threshold of 1e-3
+    assert_eq!(count(&model("0.0011"), "weakDirection"), 0);
+}
+
+#[test]
+fn model_background() {
+    let r = model("0.0009");
+    // a: 3 observed, nothing expected at all -> error; b: 2.5 observed, signal 1 and no background -> warning
+    let found: Vec<(String, Severity)> = r.of("dataWithoutBackground").map(|f| (f.at.channel.clone().unwrap(), f.severity)).collect();
+    assert_eq!(found, [("a".to_string(), Severity::Error), ("b".to_string(), Severity::Warning)]);
+    assert_eq!(at(&r, "signalWithoutBackground"), [t("b", "", "")]);
+    // c has background; d observes 0
+}
+
+#[test]
+fn model_card_checks() {
+    let r = model("0.0009");
+    assert_eq!(r.of("nonIntegerObservation").map(|f| f.at.channel.clone().unwrap()).collect::<Vec<_>>(), ["b"]);
+    // dead: its one entry is lnN 1
+    assert_eq!(at(&r, "nuisanceNoEffect"), [t("", "", "dead")]);
+    // idA and idB: lnN 1.05 on c/other and nothing else; idC differs on c/bkg
+    assert_eq!(count(&r, "identicalNuisances"), 1);
+    assert!(r.of("identicalNuisances").next().unwrap().message.starts_with("idA, idB have"));
+    // names: btag_heavy / btag_haevy (two edits, info), Lumi_2016 / lumi_2016 (case, warning); not lumi_2016 /
+    // lumi_2017 (a numbered family) nor eff_e / eff_m (one short token)
+    let pairs: Vec<(String, String, Severity)> = r
+        .of("nearMissName")
+        .map(|f| (f.at.nuisance.clone().unwrap(), match f.value("other") { Some(Value::Text(s)) => s.clone(), _ => String::new() }, f.severity))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("CMS_btag_heavy".to_string(), "CMS_btag_haevy".to_string(), Severity::Info),
+            ("CMS_Lumi_2016".to_string(), "CMS_lumi_2016".to_string(), Severity::Warning),
+        ]
+    );
+    // lint's findings, with their own codes and lint's text
+    assert_eq!(count(&r, "lintLargeKappa"), 1);
+    assert_eq!(count(&r, "lintSameSidedKappa"), 1);
+    let large = r.of("lintLargeKappa").next().unwrap();
+    assert!(large.message.starts_with("1 lnN entries beyond x3: huge 1."), "{}", large.message);
+    let clean = run(&card("counting2", COUNTING));
+    for rule in ["nonIntegerObservation", "nuisanceNoEffect", "identicalNuisances", "nearMissName", "lintLargeKappa", "flatDirection", "weakDirection", "dataWithoutBackground"] {
+        assert_eq!(count(&clean, rule), 0, "{rule}");
+    }
+}
+
+#[test]
+fn model_digit_placement() {
+    let text = COUNTING.replace("kmax 1", "kmax 2").replace("lumi lnN 1.02 1.02\n", "lumi2016_x lnN 1.02 1.02\nlumi_x2016 lnN 1.01 1.03\n");
+    let r = run(&card("digits", &text));
+    assert_eq!(count(&r, "nearMissName"), 1);
+    assert_eq!(r.of("nearMissName").next().unwrap().severity, Severity::Warning);
+}
+
+const MC: &str = "imax 1
+jmax 1
+kmax *
+shapes * * hists.root $CHANNEL/$PROCESS $CHANNEL/$PROCESS_$SYSTEMATIC
+bin sr
+observation -1
+bin sr sr
+process sig bkg
+process 0 1
+rate -1 -1
+lumi lnN 1.025 1.025
+PATTERN autoMCStats THRESHOLD
+";
+
+/// sr: background 6 +- 0.5, 4 +- 0.25, 0 +- 0, so round(sum^2 / err^2) is 144 and 256 in bins 1 and 2, and bin 3 has
+/// no MC error at all (the signal, 1 +- 0.125 there, is not included).
+#[test]
+fn model_mc_stats() {
+    let r = run(&card("mc144", &MC.replace("PATTERN", "*").replace("THRESHOLD", "144")));
+    assert_eq!(at(&r, "mcStatsEmptyBin"), [t("sr", "", "")]);
+    assert_eq!(r.of("mcStatsEmptyBin").next().unwrap().at.bin, Some(3));
+    let preview = r.of("mcStatsPreview").next().unwrap();
+    // bin 1 at the threshold: one parameter each for sig and bkg; bin 2 above: one Barlow-Beeston-lite parameter
+    assert_eq!(preview.value("bins_at_or_below"), Some(&Value::Integer(1)));
+    assert_eq!(preview.value("per_process_parameters"), Some(&Value::Integer(2)));
+    assert_eq!(preview.value("bins_above"), Some(&Value::Integer(1)));
+    assert_eq!(preview.value("bins_without_error"), Some(&Value::Integer(1)));
+    assert_eq!(preview.value("parameters"), Some(&Value::Integer(3)));
+    let r = run(&card("mc143", &MC.replace("PATTERN", "*").replace("THRESHOLD", "143")));
+    let preview = r.of("mcStatsPreview").next().unwrap();
+    assert_eq!(preview.value("bins_at_or_below"), Some(&Value::Integer(0)));
+    assert_eq!(preview.value("parameters"), Some(&Value::Integer(2)));
+    assert_eq!(count(&r, "notSupportedByCardfit"), 0);
+    // a named channel: Combine applies it; cardfit's model matches it against `sr__b1`... and misses
+    let r = run(&card("mcnamed", &MC.replace("PATTERN", "sr").replace("THRESHOLD", "143")));
+    assert_eq!(count(&r, "notSupportedByCardfit"), 1);
+    assert_eq!(count(&r, "mcStatsPreview"), 2);
+    // without autoMCStats: no preview
+    let r = run(&card("nomc", &MC.replace("PATTERN autoMCStats THRESHOLD\n", "")));
+    assert_eq!(count(&r, "mcStatsPreview") + count(&r, "mcStatsEmptyBin"), 0);
+}
+
+/// lint's text is the text of `lint_coded`, finding for finding.
+#[test]
+fn lint_unchanged() {
+    let path = format!("{}/tests/vectors/mcstats.txt", env!("CARGO_MANIFEST_DIR"));
+    let (_, m) = cardfit::load(&path, "120", &cardfit::quiet).unwrap();
+    let plain = cardfit::lint::lint(&m, 3.0, 5);
+    let coded = cardfit::lint::lint_coded(&m, 3.0, 5);
+    assert_eq!(plain, coded.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>());
+    assert_eq!(
+        plain,
+        [
+            "1 lnN entries beyond x3: jes 1. Largest: jes on ('B', 'bkg'), kappa down/up 4/0.5, cell yield 0.5",
+            "1 cells with MC error above their yield: bkg 1",
+            "bin B observes 0; its MC error can reach 2.48 against a pre-fit yield of 1.5: the fit may pin its expectation at 0",
+        ]
+    );
+    assert_eq!(coded.iter().map(|(c, _)| *c).collect::<Vec<_>>(), ["lintLargeKappa", "lintMcErrorAboveYield", "lintEmptyBinMcStat"]);
+}
+
+#[test]
+fn reports() {
+    let r = run(&vectors("official.txt"));
+    let j = r.to_json();
+    assert_eq!(j["counts"]["largeNormEff"], json!(7));
+    assert_eq!(j["shape_card"], json!(true));
+    let f = j["findings"].as_array().unwrap().iter().find(|f| f["rule"] == "binErrorIsNotSumw2").unwrap();
+    assert_eq!(f["location"]["line"], json!(14));
+    assert_eq!(f["values"]["error"], json!("BinErrorIsSqrtN"));
+    let missing = validate("/no/such/card.txt", &Options::default());
+    assert_eq!(missing.findings.len(), 1);
+    assert_eq!(missing.findings[0].rule, "unreadableCard");
+    assert!(missing.has_errors());
+}
