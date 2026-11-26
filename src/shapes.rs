@@ -4,7 +4,7 @@
 //! autoMCStats needs.
 //!
 //! Rule matching follows Combine (`ShapeTools.py` `getShape`): an exact (process, channel) rule beats
-//! (process, *), which beats (*, channel), which beats (*, *). `$PROCESS`, `$CHANNEL` and `$MASS` are substituted.
+//! (*, channel), which beats (process, *), which beats (*, *). `$PROCESS`, `$CHANNEL` and `$MASS` are substituted.
 //! Multi-bin histograms are refused for now: the model here is one number per (bin, process).
 
 use std::collections::HashMap;
@@ -24,8 +24,8 @@ pub fn rule<'a>(card: &'a Datacard, process: &str, channel: &str) -> Option<&'a 
 fn rule_in<'a>(shapes: &'a [ShapesLine], process: &str, channel: &str) -> Option<&'a ShapesLine> {
     for (p, c) in [
         (process, channel),
-        (process, "*"),
         ("*", channel),
+        (process, "*"),
         ("*", "*"),
     ] {
         if let Some(line) = shapes
@@ -148,7 +148,7 @@ struct Reader<'c> {
 impl Reader<'_> {
     /// The rule's histogram with `$SYSTEMATIC` filled: `Ok(None)` when absent (or FAKE).
     fn get(&mut self, process: &str, channel: &str, syst: Option<&str>) -> Result<Option<(Vec<f64>, Vec<f64>)>, String> {
-        let found = [(process, channel), (process, "*"), ("*", channel), ("*", "*")].iter().find_map(|k| self.rules.get(k).copied());
+        let found = [(process, channel), ("*", channel), (process, "*"), ("*", "*")].iter().find_map(|k| self.rules.get(k).copied());
         let Some(line) = found else { return Ok(None) };
         if line.file == "FAKE" {
             return Ok(None);

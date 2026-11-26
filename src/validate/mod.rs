@@ -108,7 +108,6 @@ pub const RULES: &[Rule] = &[
     rule("unknownName", Layer::Structure, "a rateParam, param, group or autoMCStats line naming something that does not exist"),
     rule("badShapesLine", Layer::Structure, "a malformed or duplicate shapes line"),
     rule("noShapesRule", Layer::Structure, "no shapes line covers a (channel, process)"),
-    rule("shapesRulePrecedence", Layer::Structure, "cardfit's reader would pick a different shapes line than Combine"),
     rule("missingFile", Layer::Structure, "a shapes file that does not exist or does not open"),
     rule("missingHistogram", Layer::Structure, "a histogram that the shapes lines point to but the file does not have"),
     rule("binCountMismatch", Layer::Structure, "templates of one channel with different numbers of bins"),

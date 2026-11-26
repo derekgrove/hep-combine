@@ -335,21 +335,15 @@ fn structure_tolerances() {
 }
 
 #[test]
-fn structure_missing_and_precedence() {
+fn structure_missing_files_and_rules() {
     let r = run(&card(
         "absolute",
         "imax 1\njmax 1\nkmax *\nshapes * * /no/such/dir/h.root $CHANNEL/$PROCESS\nbin ok\nobservation 24\nbin ok ok\nprocess sig bkg\nprocess 0 1\nrate 3 19\n",
     ));
     assert_eq!(count(&r, "missingFile"), 1);
     assert!(r.of("missingFile").next().unwrap().message.contains("absolute"), "{}", r.of("missingFile").next().unwrap().message);
-    // (*, sr) before (bkg, *) for Combine and CombineHarvester; cardfit's reader takes (bkg, *)
-    let prec = "imax 1\njmax 1\nkmax *\nshapes * sr hists.root sr/$PROCESS\nshapes bkg * hists.root sr/qcd\nbin sr\nobservation -1\nbin sr sr\nprocess sig bkg\nprocess 0 1\nrate -1 -1\n";
-    let r = run(&card("precedence", prec));
-    assert_eq!(count(&r, "shapesRulePrecedence"), 1);
-    assert_eq!(r.of("shapesRulePrecedence").next().unwrap().at.line, Some(4));
-    let r = run(&card("noprecedence", &prec.replace("shapes bkg * hists.root sr/qcd\n", "")));
-    assert_eq!(count(&r, "shapesRulePrecedence"), 0);
-    let r = run(&card("norule", &prec.replace("shapes * sr hists.root sr/$PROCESS\n", "")));
+    let prec = "imax 1\njmax 1\nkmax *\nshapes * sr hists.root sr/$PROCESS\nbin sr\nobservation -1\nbin sr sr\nprocess sig bkg\nprocess 0 1\nrate -1 -1\n";
+    let r = run(&card("norule", &prec.replace("shapes * sr hists.root sr/$PROCESS\n", "shapes sig sr hists.root sr/sig\n")));
     assert!(count(&r, "noShapesRule") >= 1);
 }
 

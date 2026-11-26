@@ -683,11 +683,8 @@ fn names(words: &[Word], process: &str, channel: &str, syst: Option<&str>, mass:
 fn check_shapes(path: &str, o: &Options, shapes: &[(usize, Vec<Word>)], card: &mut Card, auto_lines: &[(usize, String, Option<bool>, i64)], files: &mut Files, out: &mut Out) {
     let base = Path::new(path).parent().unwrap_or(Path::new("")).to_path_buf();
     let rules: Vec<(String, String)> = shapes.iter().map(|(_, w)| (w[1].text.clone(), w[2].text.clone())).collect();
-    // cardfit's reader (shapes.rs) tries (process, *) before (*, channel)
-    let cardfit_rule = |p: &str, c: &str| [(p, c), (p, "*"), ("*", c), ("*", "*")].iter().find_map(|(rp, rc)| rules.iter().position(|(a, b)| a == rp && b == rc));
     let mut reported_files: HashSet<PathBuf> = HashSet::new();
     let mut reported_ws: HashSet<usize> = HashSet::new();
-    let mut precedence_reported: HashSet<(usize, usize)> = HashSet::new();
     let hist_mode = |channel: &str| auto_lines.iter().rev().find(|(_, pat, _, _)| fnmatch(pat, channel)).map(|a| a.3);
 
     // fetch one object: None (with a finding) when it cannot be had
@@ -734,23 +731,6 @@ fn check_shapes(path: &str, o: &Options, shapes: &[(usize, Vec<Word>)], card: &m
             out.findings.push(f);
             continue;
         };
-        if let Some(theirs) = cardfit_rule(&process, &channel) {
-            if theirs != rule && precedence_reported.insert((rule, theirs)) {
-                out.findings.push(
-                    Finding::new(
-                        "shapesRulePrecedence",
-                        Severity::Warning,
-                        format!(
-                            "{process} in {channel}: Combine takes the shapes line on line {} ({}, {}), cardfit's reader the one on line {} ({}, {}); cardfit's results may differ from Combine's",
-                            shapes[rule].0, rules[rule].0, rules[rule].1, shapes[theirs].0, rules[theirs].0, rules[theirs].1
-                        ),
-                    )
-                    .channel(&channel)
-                    .process(&process)
-                    .line(shapes[rule].0),
-                );
-            }
-        }
         let words = &shapes[rule].1;
         if words.len() == 4 {
             continue; // FAKE
