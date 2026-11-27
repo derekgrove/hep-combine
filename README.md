@@ -101,17 +101,17 @@ options, and the datacard is the option `-d` wherever it stands, given once. Bey
   Combine's numbers follow some of them as they follow those options, where the numbers here stay as they are. A limit
   on the minimiser's calls that a fit reaches ends the fit there: with `MINIMIZER_MaxCalls=5` FitDiagnostics says "Fit
   failed." and a significance of 2.06548 is 2.7086, with `=50` FitDiagnostics still says "Fit failed." and an observed
-  limit of 4.0114 is 4.0449, and on the cards tried Combine has the numbers it has without the define from 100 up.
-  With `FITTER_NEW_CROSSING_ALGO` the robust fit, in FitDiagnostics and in the `singles`, looks for the ends of its
-  interval to within the minimiser's tolerance of the rise, and an end is up to 0.1 from where it is without the
-  define (`-1.12003/+1.38168` at the default tolerance and `-1.22156/+1.3887` at 1e-5, for the `-1.22155/+1.38871`
-  here); with `FITTER_DYN_STEP` one moves by 0.002. A define that may change what Combine computes stops the run
-  (`UNBOUND_GAUSSIANS`, `OPTIMIZE_BOUNDS=0`, any name that is not known here), unless it is set to 0 and is off in
-  Combine without the option (`UNBOUND_GAUSSIANS=0`). Two of those are on in Combine, whose analytic minimisation of
-  the bins' MC-statistics parameters goes wrong on some cards without them: `ADDNLL_ROOREALSUM_BASICINT=0` and
-  `ADDNLL_ROOREALSUM_KEEPZEROS=0` (2.79783 and 2.7043 for that 2.06548). The value of a define is read as Combine
-  reads it, by C's `atoi`, for which `=1.5`, `=1x` and `= 1` are 1 and `=x1`, `=0.9`, `=` and `=4294967296` are 0; the
-  last one given counts.
+  limit of 4.0114 is 4.0449, with `=100` it says so on one card of three, and on the cards tried Combine has the
+  numbers it has without the define from 200 up. With `FITTER_NEW_CROSSING_ALGO` the robust fit, in FitDiagnostics and
+  in the `singles`, looks for the ends of its interval to within the minimiser's tolerance of the rise, and an end is
+  up to 0.1 from where it is without the define (`-1.12003/+1.38168` at the default tolerance and `-1.22156/+1.3887`
+  at 1e-5, for the `-1.22155/+1.38871` here); with `FITTER_DYN_STEP` one moves by 0.002. A define that may change what
+  Combine computes stops the run (`UNBOUND_GAUSSIANS`, `OPTIMIZE_BOUNDS=0`, any name that is not known here), unless
+  it is set to 0 and is off in Combine without the option (`UNBOUND_GAUSSIANS=0`). Two of those are on in Combine,
+  whose analytic minimisation of the bins' MC-statistics parameters goes wrong on some cards without them:
+  `ADDNLL_ROOREALSUM_BASICINT=0` and `ADDNLL_ROOREALSUM_KEEPZEROS=0` (2.79783 and 2.7043 for that 2.06548). The value
+  of a define is read as Combine reads it, by C's `atoi`, for which `=1.5`, `=1x` and `= 1` are 1 and `=x1`, `=0.9`,
+  `=` and `=4294967296` are 0; the last one given counts.
 - `--X-rtd MINIMIZER_no_analytic` is read, for the two things it changes in Combine's numbers. It gives the bins'
   MC-statistics parameters to Combine's minimiser, which then has something to fit where r and those parameters
   are all there is (the two cases below). And on any card, with such parameters or without, Combine then keeps
@@ -762,10 +762,11 @@ nuisances.
   two of them move the ends of Combine's interval, `FITTER_NEW_CROSSING_ALGO` and `FITTER_DYN_STEP` (above; run in
   FitDiagnostics and in the `singles`, with the upper end at the top of r's range and with `MINIMIZER_no_analytic`).
   With `MINIMIZER_MaxCalls=5` Combine's fits end early in all five methods (an observed limit of 3.4000 for 3.6532, a
-  goodness of fit of 1.47342 for 0.225063, "MultiDimFit failed"), with 50 in some ("Fit failed." on two of the cards),
-  and from 100 to 9999999 they are the ones without. Seven defines that are off in Combine, set to 0, and a define
-  given twice (`OPTIMIZE_BOUNDS=0` and then `=1`, and the other way round) leave Combine's numbers, or change them, as
-  they are taken or refused here.
+  goodness of fit of 1.47342 for 0.225063, "MultiDimFit failed"), with 50 in some ("Fit failed." on each of the three
+  cards, a significance of 1.02899 for 1.07474), with 100 in FitDiagnostics on one of them, and from 200 to 9999999
+  they are the ones without. Seven defines that are off in Combine, set to 0, and a define given twice
+  (`OPTIMIZE_BOUNDS=0` and then `=1`, and the other way round) leave Combine's numbers, or change them, as they are
+  taken or refused here.
 - **The robust fit**: with `--robustFit 1` FitDiagnostics has Combine's interval on nine cards, each end within
   1e-3 of Combine's: 4.40014 -1.22111/+1.38856 against 4.4 -1.22155/+1.38871 with 30 events on 5 + 8 (Combine has
   -1.2217/+1.38858 with `--setCrossingTolerance 0.000001 --stepSize 0.01`, -1.22156/+1.3887 with its other search,
