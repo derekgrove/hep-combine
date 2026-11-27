@@ -403,6 +403,11 @@ fn diagnostics_equal_python() {
         let d = fit_diagnostics(&m, 0, 1, false, &quiet).unwrap();
         let want = &entry["diagnostics"]["json"];
         let got = d.to_json();
+        // A fit that ends with the signal strength on its bound, 0 (mcstats): the yields' errors are those with r held
+        // there, which is the background-only fit, as Minuit's covariance gives Combine. The Python reference takes
+        // the inverse of the whole Hessian there, which on this card is not a covariance (correlations of 1e149).
+        let s_on_bound = d.fit_s.as_ref().is_some_and(|f| f.result.at_bound == ["r"] && f.result.point[m.index("r")] == 0.0);
+        assert_eq!(s_on_bound, name.contains("mcstats"), "{name}");
         // the fits converge to their tolerance (EDM < 1e-6): yields and parameters agree to about 1e-6
         for which in ["prefit", "fit_b", "fit_s"] {
             for (bin, w) in want[which]["bins"].as_object().unwrap() {
@@ -411,12 +416,9 @@ fn diagnostics_equal_python() {
                         continue; // see same_yields
                     }
                     let (g, w) = (floats(&got[which]["bins"][bin][sum]), floats(&w[sum]));
-                    for k in 0..2 {
-                        assert!(
-                            close(g[k], w[k], 1e-6) || (g[k] - w[k]).abs() < 1e-9,
-                            "{name} {which} {bin} {sum}: {g:?} vs {w:?}"
-                        );
-                    }
+                    assert!(close(g[0], w[0], 1e-6) || (g[0] - w[0]).abs() < 1e-9, "{name} {which} {bin} {sum}: {g:?} vs {w:?}");
+                    let error = if which == "fit_s" && s_on_bound { floats(&want["fit_b"]["bins"][bin][sum])[1] } else { w[1] };
+                    assert!(close(g[1], error, 1e-6) || (g[1] - error).abs() < 1e-9, "{name} {which} {bin} {sum}: {g:?} vs {w:?} (error {error})");
                 }
             }
         }

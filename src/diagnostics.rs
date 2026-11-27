@@ -160,8 +160,10 @@ impl Sum {
 /// Per cell and per bin (background, signal, total) yields with uncertainties at `params`, from `cov` (the full
 /// parameter covariance, zero rows for fixed parameters). `toys` > 0: errors from that many parameter draws (seeded
 /// with `seed`) instead of linear propagation. `prefit`: the MC-stat parameters at 0 with width 1, and with `toys`
-/// each Poisson-constrained parameter drawn from the gamma density its constraint gives (`cov` holds its variance
-/// for linear propagation only).
+/// each Poisson-constrained parameter drawn from the gamma density its constraint gives and each flat nuisance
+/// uniformly over its range (`cov` holds their variances for linear propagation only). The draws are Combine's
+/// (`FitDiagnostics`): post-fit one normal draw of all the fit's parameters, a bin's MC-stat parameter among them,
+/// and in every draw the bin's MC error and each process's share of its shift taken from that draw's yields.
 pub fn yields(
     model: &Model,
     params: &[f64],
@@ -257,17 +259,43 @@ pub fn yields(
         // (`FitDiagnostics::ToySampler`, the nuisance pdf's `generate`). For a Gaussian constraint that is the normal
         // draw below. For a Poisson constraint with `gobs` events (a gmN line, a per-process MC-statistics
         // parameter) it is a gamma density of shape `gobs + 1`: mean and variance `gobs + 1`, not a normal one
-        // around `gobs`. Post-fit, Combine draws from the fit's covariance, as below.
+        // around `gobs`. A flat nuisance (lnU, shapeU) has a uniform density over its range. Post-fit, Combine draws
+        // from the fit's covariance, as below.
         let gamma_drawn: Vec<usize> = if prefit { free.iter().copied().filter(|k| model.poisson.contains(k)).collect() } else { Vec::new() };
+        // Post-fit, Combine's MC-statistics parameters are parameters of its fit like the others, and one normal draw
+        // from the fit's covariance gives them all. Here each bin's parameter is at its best value for the other
+        // parameters, so the same draw is: its best value at the fit, plus its slope in every free parameter times that
+        // parameter's deviation (before the deviation is cut to the parameter's range, as the joint draw is cut after
+        // it is made), plus a normal deviation of its own width `s_x`. The slopes, by central differences:
+        let slopes: Vec<Vec<f64>> = if prefit {
+            Vec::new()
+        } else {
+            free.iter()
+                .map(|&k| {
+                    let h = 1e-3 * cov[(k, k)].sqrt();
+                    let (lo, hi) = model.bounds[k];
+                    let best_at = |value: f64| {
+                        let mut q = params.to_vec();
+                        q[k] = value.clamp(lo, hi);
+                        let x = model.bb_profile(&model.cell_coeffs(&q), &model.sum_by_bin(model.cell_yields(&q).into_iter())).0;
+                        (q[k], x)
+                    };
+                    let ((a, xa), (b, xb)) = (best_at(params[k] - h), best_at(params[k] + h));
+                    (0..nb).map(|bin| if b > a { (xb[bin] - xa[bin]) / (b - a) } else { 0.0 }).collect()
+                })
+                .collect()
+        };
+        let flat_drawn: Vec<usize> = if prefit { free.iter().copied().filter(|&k| model.is_flat(k)).collect() } else { Vec::new() };
         let one_toy = |toy: usize| -> Squares {
             let stream = seed.wrapping_mul(1_000_003).wrapping_add(toy as u64 + 1);
             let mut rng = Rng::new(stream);
             let z: Vec<f64> = (0..free.len()).map(|_| rng.normal(0.0, 1.0)).collect();
             let mut p = params.to_vec();
+            let mut deviation = vec![0.0; free.len()];
             for (r, &k) in free.iter().enumerate() {
-                let draw = params[k] + (0..=r).map(|c| l[(r, c)] * z[c]).sum::<f64>();
+                deviation[r] = (0..=r).map(|c| l[(r, c)] * z[c]).sum::<f64>();
                 let (lo, hi) = model.bounds[k];
-                p[k] = draw.clamp(lo, hi);
+                p[k] = (params[k] + deviation[r]).clamp(lo, hi);
             }
             if !gamma_drawn.is_empty() {
                 // a stream of their own, so that the other parameters' draws are the same with or without them
@@ -277,40 +305,48 @@ pub fn yields(
                     p[k] = rng.gamma(model.gobs[k] + 1.0).clamp(lo, hi);
                 }
             }
+            if !flat_drawn.is_empty() {
+                let mut rng = Rng::new(stream ^ 0x2545_F491_4F6C_DD1D);
+                for &k in &flat_drawn {
+                    let (lo, hi) = model.bounds[k];
+                    p[k] = lo + (hi - lo) * rng.uniform();
+                }
+            }
             let nt = model.cell_yields(&p);
-            // the MC-stat parameters follow the nuisances: each sits at its best value for this draw (fixed at its
-            // constraint's centre pre-fit), and scatters around it. Drawing them around the central fit instead would
-            // lose their correlation with the nuisances, which Combine's joint draw has.
+            // the MC-stat parameters: at their constraint's centre pre-fit, post-fit following the other parameters
+            // along their slopes; a normal deviation around that; Combine's range for them, -7 to 7. The bin's error
+            // is the one of this draw's yields, and so is each process's share of the shift (CMSHistErrorPropagator
+            // computes both from the processes' current normalisations).
             let coeff_t = model.cell_coeffs(&p);
-            let nb_t = model.sum_by_bin(nt.iter().copied());
-            let (x_t, t_t) = if prefit {
-                (vec![0.0; nb], model.mc_error(&coeff_t))
-            } else {
-                model.bb_profile(&coeff_t, &nb_t)
-            };
-            let dx: Vec<f64> = (0..nb)
+            let t_t = model.mc_error(&coeff_t);
+            let shift_t: Vec<f64> = (0..nb)
                 .map(|b| {
                     let z = rng.normal(0.0, 1.0) * s_x[b];
-                    if t[b] > 0.0 { (t_t[b] * (x_t[b] + z) - t[b] * x[b]) / t[b] } else { 0.0 }
+                    let best = if prefit { 0.0 } else { x[b] + slopes.iter().zip(&deviation).map(|(s, d)| s[b] * d).sum::<f64>() };
+                    t_t[b] * (best + z).clamp(-7.0, 7.0)
                 })
                 .collect();
+            let share_t = |i: usize| {
+                let b = model.cell_bin[i];
+                if model.bb[b] && t_t[b] > 0.0 { (model.rel_err[i] * coeff_t[i] / t_t[b]).powi(2) } else { 0.0 }
+            };
             let (mut one_cell, mut one, mut products) = zero();
             for i in 0..nu.len() {
                 let b = model.cell_bin[i];
-                one_cell[i] = (nt[i] - nu[i] + share[i] * t[b] * dx[b]).powi(2);
+                one_cell[i] = (nt[i] + share_t(i) * shift_t[b] - nu[i] - share[i] * shift[b]).powi(2);
             }
             let mut total_dev = vec![0.0; nb];
             for (s, which) in Sum::ALL.iter().enumerate() {
-                let (mut toy_sum, mut central) = (vec![0.0; nb], vec![0.0; nb]);
+                let (mut toy_sum, mut central, mut toy_share) = (vec![0.0; nb], vec![0.0; nb], vec![0.0; nb]);
                 for i in 0..nu.len() {
                     if which.includes(model.is_signal[i]) {
                         toy_sum[model.cell_bin[i]] += nt[i];
                         central[model.cell_bin[i]] += nu[i];
+                        toy_share[model.cell_bin[i]] += share_t(i);
                     }
                 }
                 for b in 0..nb {
-                    let extra = shares[s][b] * t[b] * dx[b];
-                    let dev = toy_sum[b] + extra - central[b];
+                    let dev = toy_sum[b] + toy_share[b] * shift_t[b] - central[b] - shares[s][b] * shift[b];
                     one[s][b] = dev.powi(2);
                     if *which == Sum::Total {
                         total_dev[b] = dev;
@@ -414,17 +450,64 @@ pub fn yields(
     })
 }
 
-/// The covariance of all the model's parameters from a fit's (zero for the fixed ones).
+/// The covariance of all the model's parameters from a fit's, as the uncertainties of the yields take it: zero for the
+/// fixed parameters and for those the fit ends on a bound, and for the others their covariance with those held where
+/// they are. That is the covariance Minuit gives Combine, whose post-fit draws come from it: a parameter at a limit
+/// has no variance in it and no correlation (`MnUserTransformation::Int2extCovariance`: the derivative of its
+/// transformation is 0 there), and the others have the inverse of the Hessian over themselves alone. That inverse is
+/// taken from the fit's covariance, or, where the whole Hessian has no inverse (a signal only in bins without events
+/// and without a systematic of its own leaves r no curvature at 0), from the Hessian itself.
 pub fn full_covariance(model: &Model, res: &FitResult) -> DMatrix<f64> {
     let n = model.names.len();
     let idx: Vec<usize> = res.names.iter().map(|name| model.index(name)).collect();
+    let held: Vec<usize> = (0..res.names.len()).filter(|&a| res.at_bound.contains(&res.names[a])).collect();
+    let cov = if held.is_empty() { None } else { given(&res.covariance, &held).or_else(|| without(res, &held)) };
+    let cov = cov.as_ref().unwrap_or(&res.covariance);
     let mut c = DMatrix::zeros(n, n);
     for (a, &i) in idx.iter().enumerate() {
         for (b, &k) in idx.iter().enumerate() {
-            c[(i, k)] = res.covariance[(a, b)];
+            c[(i, k)] = cov[(a, b)];
         }
     }
     c
+}
+
+/// `cov` given the variables `held`: their rows and columns zero, and for the others (A) their covariance with
+/// those (B) fixed, `C_AA - C_AB C_BB^-1 C_BA`, which is the inverse of the Hessian over A when `cov` is the inverse
+/// of the whole Hessian. `None` when `C_BB` cannot be inverted.
+fn given(cov: &DMatrix<f64>, held: &[usize]) -> Option<DMatrix<f64>> {
+    let n = cov.nrows();
+    let rest: Vec<usize> = (0..n).filter(|i| !held.contains(i)).collect();
+    let bb = DMatrix::from_fn(held.len(), held.len(), |r, c| cov[(held[r], held[c])]).try_inverse()?;
+    let ab = DMatrix::from_fn(rest.len(), held.len(), |r, c| cov[(rest[r], held[c])]);
+    let reduced = &ab * bb * ab.transpose();
+    let mut out = DMatrix::zeros(n, n);
+    for (r, &i) in rest.iter().enumerate() {
+        for (c, &k) in rest.iter().enumerate() {
+            out[(i, k)] = cov[(i, k)] - reduced[(r, c)];
+        }
+    }
+    out.iter().all(|v| v.is_finite()).then_some(out)
+}
+
+/// The inverse of the fit's Hessian over the parameters that are not `held`, their rows and columns zero: the
+/// Hessian is put together again from its eigenvalues and eigenvectors, which the fit keeps. `None` when that part
+/// of the Hessian has no inverse either.
+fn without(res: &FitResult, held: &[usize]) -> Option<DMatrix<f64>> {
+    let n = res.names.len();
+    if res.eigenvalues.len() != n || res.eigenvectors.shape() != (n, n) {
+        return None;
+    }
+    let hessian = &res.eigenvectors * DMatrix::from_diagonal(&nalgebra::DVector::from_column_slice(&res.eigenvalues)) * res.eigenvectors.transpose();
+    let rest: Vec<usize> = (0..n).filter(|i| !held.contains(i)).collect();
+    let inverse = DMatrix::from_fn(rest.len(), rest.len(), |r, c| hessian[(rest[r], rest[c])]).try_inverse()?;
+    let mut out = DMatrix::zeros(n, n);
+    for (r, &i) in rest.iter().enumerate() {
+        for (c, &k) in rest.iter().enumerate() {
+            out[(i, k)] = inverse[(r, c)];
+        }
+    }
+    (out.iter().all(|v| v.is_finite()) && rest.iter().all(|&i| out[(i, i)] > 0.0)).then_some(out)
 }
 
 /// One fit of the diagnostics, with its post-fit yields.
@@ -585,6 +668,11 @@ pub fn fit_diagnostics_with(
     // a Poisson constraint's prior width: the square root of its mean
     for &k in &model.poisson {
         prior[(k, k)] = model.initial[k].max(1.0);
+    }
+    // a flat nuisance (lnU, shapeU) is uniform over its range: a twelfth of the range squared
+    for k in (0..n).filter(|&k| model.is_flat(k)) {
+        let (lo, hi) = model.bounds[k];
+        prior[(k, k)] = (hi - lo).powi(2) / 12.0;
     }
     let prefit = yields(model, &model.nominal(1.0), &prior, toys, seed, true)?;
     log("background-only fit (r = 0):");

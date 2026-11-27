@@ -283,15 +283,20 @@ fn dataset(model: &Model, o: &Options) -> Result<Model, String> {
     }
 }
 
-/// Where the profile likelihood in r rises by 0.5 on either side of its minimum (r >= 0).
-fn r_interval(model: &Model) -> Result<(f64, f64), String> {
+/// Where the profile likelihood in r rises by 0.5 on either side of its minimum (r >= 0), as distances from `r_hat`,
+/// the best fit they are quoted with. The crossings are looked for from the profile's own best fit, which is another
+/// r than `r_hat` when the likelihood is flat between them (two parameters that scale the same yield, one of them
+/// in a range): the distances are then those of the same two crossings.
+fn r_interval(model: &Model, r_hat: f64) -> Result<(f64, f64), String> {
     let mut p = stats::Profile::new(model);
     let best = p.best_r;
+    let below = |x: f64| (r_hat - x).max(0.0);
+    let above = |x: f64| (x - r_hat).max(0.0);
     let mut f = |r: f64| p.q(r) - 1.0;
     let lo = if best > 0.0 && f(0.0) > 0.0 { brentq(&mut f, 0.0, best, 1e-6, 1e-6, 100)? } else { 0.0 };
     let top = model.bounds[model.names.len() - 1].1;
     if best >= top {
-        return Ok((best - lo, 0.0)); // at the range's end: nothing above it
+        return Ok((below(lo), 0.0)); // at the range's end: nothing above it
     }
     let mut hi = ((best * 1.5).max(best + 0.5)).min(top);
     for _ in 0..60 {
@@ -301,10 +306,10 @@ fn r_interval(model: &Model) -> Result<(f64, f64), String> {
         hi = (best + (hi - best) * 2.0).min(top);
     }
     if f(hi) <= 0.0 {
-        return Ok((best - lo, top - best)); // no crossing inside the range: Combine reports the distance to its edge
+        return Ok((below(lo), above(top))); // no crossing inside the range: Combine reports the distance to its edge
     }
     let up = brentq(&mut f, best, hi, 1e-6, 1e-6, 100)?;
-    Ok((best - lo, up - best))
+    Ok((below(lo), above(up)))
 }
 
 /// A nuisance parameter of Combine's trees: the model's parameter, or the Barlow-Beeston-lite parameter of a bin.
@@ -399,6 +404,30 @@ fn fit_header(status: i32, poi: (f64, f64, f64, f64), numbadnll: i32, nll_min: f
         b.push(("nll_nll0".into(), Column::F64(vec![v])));
     }
     b
+}
+
+/// The error Minuit gives a parameter it keeps in `[lo, hi]`, which Combine writes as `rErr` (the `RooRealVar`'s error
+/// after the fit). Minuit fits an angle, `value = lo + (hi - lo) (sin(angle) + 1) / 2`, and gives half the distance
+/// between the values one standard deviation of the angle either side, the upper side counting as the whole range
+/// above one radian (`MnUserTransformation::Int2extError`). Off the limits the angle's standard deviation is the
+/// parameter's, `sigma`, over the slope of the transformation. On a limit that slope is 0, and the angle's variance
+/// comes from the slope of the NLL in the parameter, `slope`: 2 / (|slope| (hi - lo)).
+fn minuit_error(value: f64, (lo, hi): (f64, f64), sigma: f64, slope: Option<f64>) -> f64 {
+    let range = hi - lo;
+    if !range.is_finite() {
+        return sigma;
+    }
+    let angle = (2.0 * (value - lo) / range - 1.0).clamp(-1.0, 1.0).asin();
+    let at = |a: f64| lo + 0.5 * range * (a.sin() + 1.0);
+    let step = match slope {
+        Some(g) => (2.0 / (g.abs() * range)).sqrt(),
+        None => sigma / (0.5 * range * angle.cos()),
+    };
+    if !step.is_finite() {
+        return range;
+    }
+    let up = if step > 1.0 { range } else { (at(angle + step) - value).abs() };
+    0.5 * (up + (at(angle - step) - value).abs())
 }
 
 /// One fit tree: the fit's status and every nuisance with its global observable.
@@ -533,12 +562,18 @@ fn shapes_dir(model: &Model, channels: &[ShapeChannel], y: &crate::diagnostics::
         for (p, _) in &ch.processes {
             dir.add_histogram(hist(p, format!("{p} in {name}"), fill(p), &|j| value(p, j)))?;
         }
-        dir.add_histogram(hist("total", format!("Total signal+background in {name}"), fills(None), &|j| Some(per[j].total)))?;
+        // a total is the sum of its processes' histograms (`TH1::Add`), so it has the entries of them all
+        let total = |h: &str, title: String, signal: Option<bool>, pick: &dyn Fn(usize) -> Option<[f64; 2]>| {
+            let mut sum = hist(h, title, fills(signal), pick);
+            sum.entries = Some((w * ch.processes.iter().filter(|q| signal.is_none_or(|s| q.1 == s)).count()) as f64);
+            sum
+        };
+        dir.add_histogram(total("total", format!("Total signal+background in {name}"), None, &|j| Some(per[j].total)))?;
         if ch.processes.iter().any(|p| p.1) {
-            dir.add_histogram(hist("total_signal", format!("Total signal in {name}"), fills(Some(true)), &|j| Some(per[j].total_signal)))?;
+            dir.add_histogram(total("total_signal", format!("Total signal in {name}"), Some(true), &|j| Some(per[j].total_signal)))?;
         }
         if ch.processes.iter().any(|p| !p.1) {
-            dir.add_histogram(hist("total_background", format!("Total background in {name}"), fills(Some(false)), &|j| Some(per[j].total_background)))?;
+            dir.add_histogram(total("total_background", format!("Total background in {name}"), Some(false), &|j| Some(per[j].total_background)))?;
         }
         // cell (a, b): the covariance of bins a and b, x fastest as the writer takes the cells (the matrix is symmetric)
         let mut cov = vec![0.0; w * w];
@@ -633,8 +668,12 @@ fn fit_diagnostics(model: &Model, o: &Options) -> Result<(), String> {
     if let Some(fs) = &diag.fit_s {
         let last = m.names.len() - 1;
         let r_hat = fs.result.point[last];
-        let r_err = fs.result.names.iter().position(|n| *n == m.poi).map_or(0.0, |i| fs.result.errors[i]);
-        let (lo, hi) = r_interval(&m)?;
+        // rErr: the error Minuit gives r in its range, from r's variance with what the fit holds at a bound held
+        // there, or on a bound itself from the slope of the NLL
+        let sigma = crate::diagnostics::full_covariance(&m, &fs.result)[(last, last)].sqrt();
+        let slope = if fs.result.at_bound.contains(&m.poi) { Some(m.nll_and_grad(&fs.result.point).1[last]) } else { None };
+        let r_err = if fs.result.names.contains(&m.poi) { minuit_error(r_hat, m.bounds[last], sigma, slope) } else { 0.0 };
+        let (lo, hi) = r_interval(&m, r_hat)?;
         println!("Best fit r: {}  {}/+{}  (68% CL)", g(r_hat, 6), g(-lo, 6), g(hi, 6));
         // with the background-only fit skipped, Combine subtracts its unset NLL, -1
         let ratio = if o.skip_b { fs.result.nll - nll0 + 1.0 } else { fs.result.nll - fb.nll };
@@ -653,6 +692,9 @@ fn fit_diagnostics(model: &Model, o: &Options) -> Result<(), String> {
     let mut dirs = Vec::new();
     if o.save_shapes {
         let channels = shape_channels(&card, &m);
+        if card.shapes.is_empty() {
+            eprintln!("{}: a counting card (no shapes line): the shapes directories are empty, as Combine's. With a line `shapes * * FAKE` each channel is a shape of one bin.", o.card);
+        }
         dirs.push(("shapes_prefit", shapes_dir(&m, &channels, &diag.prefit, o.with_uncertainties)));
         if !o.skip_b {
             dirs.push(("shapes_fit_b", shapes_dir(&m, &channels, &diag.fit_b.yields, o.with_uncertainties)));
@@ -684,7 +726,7 @@ fn multidimfit(model: &Model, o: &Options) -> Result<(), String> {
     match if o.algo.is_empty() { "none" } else { o.algo.as_str() } {
         "none" => {}
         "singles" => {
-            let (lo, hi) = r_interval(&m)?;
+            let (lo, hi) = r_interval(&m, best)?;
             println!("\n --- MultiDimFit ---\nbest fit parameter values and profile-likelihood uncertainties: ");
             println!("   r :    {:+.3}   {:.3}/{:+.3} (68%)", best, -lo, hi);
             rows.push(((best - lo) as f32, 0.0, -0.32));

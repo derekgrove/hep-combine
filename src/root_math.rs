@@ -4,6 +4,11 @@
 //! are that algorithm, step for step. Where the compiler of an arm64 ROOT fuses a multiply and an add into one
 //! instruction (clang contracts `a * b + c` there), these do the same with `mul_add`: so the errors are those of ROOT
 //! built for arm64 to the last bit; a ROOT built for x86-64 without fused multiply-adds can differ in the last bits.
+//!
+//! The functions ported here (`lgam`, `igam`, `igamc`, `igami`, `ndtri`, `polevl`, `p1evl`) were read in ROOT's copy
+//! of them, `math/mathcore/src/SpecFuncCephes.cxx` and `SpecFuncCephesInv.cxx`, which names their source: "gamma and
+//! related functions from Cephes library, see <http://www.netlib.org/cephes>. Copyright 1985, 1987, 2000 by Stephen L.
+//! Moshier" (the functions' own notices there say 1984 to 2000).
 
 // the constants as Cephes writes them, to be read against its source
 #![allow(clippy::excessive_precision)]

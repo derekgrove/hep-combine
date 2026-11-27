@@ -10,7 +10,7 @@
 //! `autoMCStats`, `group`.
 //! Not yet: `gmM`, `trG`, `unif`, `dFD`, `constr`, `nuisance edit`, `discrete`, parametric shapes: these stop the read.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 /// A datacard that cannot be read, with the file and line it stopped at.
@@ -95,9 +95,11 @@ pub struct RateParam {
     pub name: String,
     /// (bin pattern, process pattern), shell-style wildcards (`*`, `?`, `[...]`).
     pub targets: Vec<(String, String)>,
-    /// The initial value of the first line that names it.
+    /// The value of the line that makes it: Combine keeps the `rateParam` lines by (bin, process), in the order each
+    /// pair is first named, and makes a parameter from the first line of its name it meets going through the pairs in
+    /// that order (`ModelTools.py`, `doRateParams`); the other lines of its name only say what it scales.
     pub initial: f64,
-    /// `[min,max]`, from the last line that gives one.
+    /// The `[min,max]` of that line; without one the parameter has no range.
     pub bounds: Option<(f64, f64)>,
 }
 
@@ -112,6 +114,16 @@ pub struct Param {
     pub sigma_down: f64,
     /// Its width above the mean.
     pub sigma_up: f64,
+    /// The `[min,max]` a third argument gives. Without one Combine keeps the parameter within 4 sigma of the mean.
+    pub range: Option<(f64, f64)>,
+}
+
+impl Param {
+    /// The parameter's range, as Combine makes it (`ModelTools.py`, `doNuisances`): the line's own, or 4 sigma either
+    /// side of the mean.
+    pub fn bounds(&self) -> (f64, f64) {
+        self.range.unwrap_or((self.mean - 4.0 * self.sigma_down, self.mean + 4.0 * self.sigma_up))
+    }
 }
 
 /// An `autoMCStats` line: `<channel> autoMCStats <threshold> [include-signal] [hist-mode]`.
@@ -307,6 +319,29 @@ pub fn read(path: &str) -> Result<Datacard, DatacardError> {
     parse(path, &text)
 }
 
+/// A `rateParam` line with a number, for one of the (bin, process) pairs it names.
+struct RateParamLine {
+    /// The pair's place in the order the card first names the pairs.
+    pair: usize,
+    name: String,
+    value: f64,
+    range: Option<(f64, f64)>,
+}
+
+/// Whether a line before the rate line reads as a systematic or a directive of the card, from its second word and
+/// what follows it. Free text there (a title, `Combination of ...`) does not.
+fn misplaced(words: &[&str]) -> bool {
+    let number = |k: usize| words.get(k).is_some_and(|w| w.parse::<f64>().is_ok());
+    match words[1] {
+        "lnN" | "lnU" | "gmN" | "gmM" | "trG" | "unif" | "dFD" | "dFD2" | "shape" | "shapeN" | "shapeN2" | "shapeU" | "shape?" => words.len() > 2,
+        "param" | "autoMCStats" => number(2),
+        "rateParam" => words.len() > 4,
+        "group" => words.get(2) == Some(&"="),
+        "extArg" | "flatParam" | "constr" | "discrete" => true,
+        _ => false,
+    }
+}
+
 /// Read a datacard from its text; `path` is where it came from (for messages, and the base of relative shapes
 /// files).
 pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
@@ -327,6 +362,10 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
     let mut formulas: Vec<RateFormula> = Vec::new();
     let mut ext_args: Vec<(String, f64, Option<(f64, f64)>)> = Vec::new();
     let mut systematics: Vec<String> = Vec::new();
+    // Combine's table of the rateParam lines: the (bin, process) pairs in the order each is first named, and every
+    // line with a number, once for each pair it names
+    let mut rp_pairs: HashMap<(String, String), usize> = HashMap::new();
+    let mut rp_lines: Vec<RateParamLine> = Vec::new();
 
     for (index, raw) in text.lines().enumerate() {
         let line = raw.split('#').next().unwrap_or("").trim();
@@ -361,7 +400,7 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
             bins = Some(words[1..].iter().map(|s| s.to_string()).collect());
             continue;
         }
-        if key == "observation" {
+        if key == "observation" || key == "Observation" {
             let Some(names) = &bins else {
                 return Err(DatacardError(format!(
                     "{place}: observation before its bin line"
@@ -405,6 +444,19 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                     .map(|v| number(v, &place))
                     .collect::<Result<_, _>>()?,
             );
+            continue;
+        }
+
+        // Before the rate line Combine reads only its keywords and skips any other line: `combineCards.py` writes one
+        // ("Combination of ..."). A line that reads as a systematic there is refused: Combine would leave it out
+        // without a word.
+        if cell_rates.is_none() {
+            if words.len() > 1 && misplaced(&words) {
+                return Err(DatacardError(format!(
+                    "{place}: {} {} comes before the rate line, where Combine skips it",
+                    words[0], words[1]
+                )));
+            }
             continue;
         }
 
@@ -465,6 +517,23 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                         "{place}: rateParams from a workspace are not supported yet"
                     )));
                 }
+                // the pairs the line names, as Combine goes through them: every process, and for each every bin
+                let wild = |s: &str| s.contains(['*', '?', '[']);
+                let named: Vec<(String, String)> = if wild(words[2]) || wild(words[3]) {
+                    let mut seen = HashSet::new();
+                    let processes = cell_procs.iter().flatten().filter(|p| seen.insert(p.as_str()));
+                    processes
+                        .filter(|p| matches(words[3], p))
+                        .flat_map(|p| bins.iter().flatten().filter(|b| matches(words[2], b)).map(move |b| (b.clone(), p.clone())))
+                        .collect()
+                } else {
+                    vec![(words[2].to_string(), words[3].to_string())]
+                };
+                let mut pairs = Vec::with_capacity(named.len());
+                for pair in named {
+                    let next = rp_pairs.len();
+                    pairs.push(*rp_pairs.entry(pair).or_insert(next));
+                }
                 if words[4].parse::<f64>().is_err() {
                     let args: Vec<String> = words
                         .get(5)
@@ -487,14 +556,29 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                     });
                     continue;
                 }
+                let value = number(words[4], &place)?;
+                let range = match words.get(5) {
+                    Some(range) => {
+                        let Some((lo, hi)) = range.trim_matches(['[', ']']).split_once(',') else {
+                            return Err(DatacardError(format!(
+                                "{place}: rateParam range should be [min,max], got {}",
+                                words[5]
+                            )));
+                        };
+                        Some((number(lo, &place)?, number(hi, &place)?))
+                    }
+                    None => None,
+                };
+                rp_lines.extend(pairs.into_iter().map(|pair| RateParamLine { pair, name: name.to_string(), value, range }));
                 let at = match rate_params.iter().position(|rp| rp.name == name) {
                     Some(at) => at,
                     None => {
+                        // its value and range are set below, from the line that makes it
                         rate_params.push(RateParam {
                             name: name.into(),
                             targets: Vec::new(),
-                            initial: number(words[4], &place)?,
-                            bounds: None,
+                            initial: value,
+                            bounds: range,
                         });
                         rate_params.len() - 1
                     }
@@ -502,16 +586,6 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                 rate_params[at]
                     .targets
                     .push((words[2].into(), words[3].into()));
-                if let Some(range) = words.get(5) {
-                    let range = range.trim_matches(['[', ']']);
-                    let Some((lo, hi)) = range.split_once(',') else {
-                        return Err(DatacardError(format!(
-                            "{place}: rateParam range should be [min,max], got {}",
-                            words[5]
-                        )));
-                    };
-                    rate_params[at].bounds = Some((number(lo, &place)?, number(hi, &place)?));
-                }
             }
             "param" => {
                 let (Some(mean), Some(sigma)) = (words.get(2), words.get(3)) else {
@@ -520,12 +594,23 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                     )));
                 };
                 let mean = number(mean, &place)?;
+                let range = match words.get(4) {
+                    Some(r) => {
+                        let inner = r.strip_prefix('[').and_then(|r| r.strip_suffix(']')).and_then(|r| r.split_once(','));
+                        let Some((lo, hi)) = inner else {
+                            return Err(DatacardError(format!("{place}: param range should be [min,max], got {r}")));
+                        };
+                        Some((number(lo, &place)?, number(hi, &place)?))
+                    }
+                    None => None,
+                };
                 if let Some((lo, hi)) = sigma.split_once('/') {
                     params.push(Param {
                         name: name.into(),
                         mean,
                         sigma_down: number(lo, &place)?.abs(),
                         sigma_up: number(hi, &place)?.abs(),
+                        range,
                     });
                 } else {
                     let s = number(sigma, &place)?;
@@ -534,6 +619,7 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                         mean,
                         sigma_down: s,
                         sigma_up: s,
+                        range,
                     });
                 }
             }
@@ -695,6 +781,18 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
         .filter(|(_, &i)| i <= 0)
         .map(|(p, _)| p.clone())
         .collect();
+    // the line that makes each rateParam: the first of its name, going through the pairs in the order they were named
+    let mut made: HashMap<&str, &RateParamLine> = HashMap::new();
+    for line in &rp_lines {
+        if made.get(line.name.as_str()).is_none_or(|first| line.pair < first.pair) {
+            made.insert(&line.name, line);
+        }
+    }
+    for rp in &mut rate_params {
+        if let Some(line) = made.get(rp.name.as_str()) {
+            (rp.initial, rp.bounds) = (line.value, line.range);
+        }
+    }
     let cell_set: HashSet<(&str, &str)> = cells.iter().map(|(b, p)| (b.as_str(), p.as_str())).collect();
     for rp in rate_params.iter().map(|r| (&r.name, &r.targets)).chain(formulas.iter().map(|f| (&f.name, &f.targets))) {
         for (bpat, ppat) in rp.1 {

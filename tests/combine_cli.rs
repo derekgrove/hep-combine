@@ -560,3 +560,105 @@ fn a_file_that_cannot_be_written_is_an_error_naming_it() {
     assert!(stderr.starts_with("combine: higgsCombine/x.Significance.mH120.root: "), "{stderr}");
     assert!(dir.files().is_empty());
 }
+
+/// `cardfit combine <args> card.txt` in a directory of its own that holds `text` as card.txt: the directory, and what
+/// was printed on each stream.
+fn run_text(test: &str, args: &[&str], text: &str) -> (Scratch, String, String) {
+    let dir = Scratch::new(test);
+    std::fs::write(dir.0.join("card.txt"), text).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_cardfit")).arg("combine").args(args).arg("card.txt").current_dir(&dir.0).output().unwrap();
+    let (stdout, stderr) = (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap());
+    assert!(out.status.success(), "{args:?}: {stderr}\n{stdout}");
+    (dir, stdout, stderr)
+}
+
+/// `rErr` is the error Minuit gives r, which has a range (0 to 20 by default): `MnUserTransformation::Int2extError`,
+/// half the sum of the two steps one standard deviation of the fit's inner variable makes. Combine 10.3.1 on these
+/// cards: 1.10715 where r is inside its range (r = 1.04416 -1.03189/+1.19583), and 0.33969 where the fit ends on
+/// r = 0 (+0.30411), which is neither the Hessian's error nor the interval. The last `limit` row holds the largest of
+/// the three errors.
+#[test]
+fn fit_diagnostics_r_error_is_minuits() {
+    let (dir, _) = run("rerr-inside", &["-M", "FitDiagnostics"], "counting.txt");
+    let f = dir.open("fitDiagnosticsTest.root");
+    let get = |f: &RootFile<LocalFile>, b: &str| column(f, "tree_fit_sb", b)[0];
+    let (r, err, lo, hi) = (get(&f, "r"), get(&f, "rErr"), get(&f, "rLoErr"), get(&f, "rHiErr"));
+    for (got, combine) in [(r, 1.04416), (err, 1.10715), (lo, 1.03189), (hi, 1.19583)] {
+        assert!((got / combine - 1.0).abs() < 5e-4, "{got} vs Combine's {combine}");
+    }
+    let last = column(&dir.open("higgsCombineTest.FitDiagnostics.mH120.root"), "limit", "limitErr");
+    assert_eq!(last, [0.0, 0.0, 0.0, hi.max(lo).max(err)]);
+    assert_eq!(column(&f, "tree_fit_b", "rErr"), [0.0]);
+
+    let deficit = "imax *\njmax *\nkmax *\n---\nshapes * * FAKE\n---\nbin a b\nobservation 14 40\n---\nbin a a b b\nprocess sig bkg sig bkg\nprocess 0 1 0 1\nrate 6 20 3 45\n---\nlumi lnN 1.02 1.02 1.02 1.02\nbnorm lnN - 1.15 - 1.10\neff lnN 1.08 - 1.08 -\n";
+    let (dir, stdout, _) = run_text("rerr-bound", &["-M", "FitDiagnostics"], deficit);
+    let f = dir.open("fitDiagnosticsTest.root");
+    let (r, err, lo, hi) = (get(&f, "r"), get(&f, "rErr"), get(&f, "rLoErr"), get(&f, "rHiErr"));
+    assert_eq!((r, lo), (0.0, 0.0));
+    assert!((err / 0.33969 - 1.0).abs() < 5e-4 && (hi / 0.30411 - 1.0).abs() < 5e-4, "{err} {hi}");
+    assert_eq!(printed(&stdout, "Best fit r:"), format!("0  -0/+{}  (68% CL)", g(hi, 6)));
+    let last = column(&dir.open("higgsCombineTest.FitDiagnostics.mH120.root"), "limit", "limitErr");
+    assert_eq!(last, [0.0, 0.0, 0.0, err]);
+}
+
+/// Two parameters that scale the same yield, one of them in a range: the likelihood is flat in r from 3.5 to 4.5, and
+/// any r there is a best fit (Combine stops at 3.69932, -1.48479/+2.22416). Wherever the fit stops, the interval's
+/// ends are the two crossings, 2.21453 and 5.92348 in Combine: the errors are quoted from the best fit printed with
+/// them.
+#[test]
+fn the_r_interval_is_quoted_from_the_best_fit_it_is_printed_with() {
+    let text = "imax 2\njmax 1\nkmax *\n---\nbin A B\nobservation 45 150\n---\nbin A A B B\nprocess sig bkg sig bkg\nprocess 0 1 0 1\nrate 5 25 0.5 100\n---\nlumi lnN 1.02 1.02 1.02 1.02\nnorm rateParam B bkg 1 [0,10]\nSF rateParam A bkg 1\nSF rateParam B bkg 1 [0.9,1.1]\n";
+    let (dir, stdout, _) = run_text("flat-valley", &["-M", "FitDiagnostics"], text);
+    let f = dir.open("fitDiagnosticsTest.root");
+    let get = |b: &str| column(&f, "tree_fit_sb", b)[0];
+    let (r, lo, hi) = (get("r"), get("rLoErr"), get("rHiErr"));
+    assert!((3.5..=4.5).contains(&r), "{r}");
+    assert!((r - lo - 2.21453).abs() < 1e-3 && (r + hi - 5.92348).abs() < 1e-3, "{r} -{lo} +{hi}");
+    assert_eq!(printed(&stdout, "Best fit r:"), format!("{}  {}/+{}  (68% CL)", g(r, 6), g(-lo, 6), g(hi, 6)));
+}
+
+/// Combine's `total`, `total_signal` and `total_background` are sums made with `TH1::Add`, which adds the entries
+/// too: a process's histogram has one entry per bin, and a sum as many times that as it has processes.
+#[test]
+fn fit_diagnostics_totals_count_the_entries_of_their_processes() {
+    let (dir, _) = run("entries", &["-M", "FitDiagnostics", "--saveShapes"], "shape_plain.txt");
+    let f = dir.open("fitDiagnosticsTest.root");
+    for shapes in ["shapes_prefit", "shapes_fit_b", "shapes_fit_s"] {
+        // A has sig, bkg and other; B's other has rate 0 and is left out
+        for (channel, signals, backgrounds) in [("A", 1.0, 2.0), ("B", 1.0, 1.0)] {
+            let entries = |h: &str| f.histogram_at(&format!("{shapes}/{channel}/{h}")).unwrap().entries;
+            assert_eq!(entries("sig"), 5.0, "{shapes}/{channel}");
+            assert_eq!(entries("bkg"), 5.0, "{shapes}/{channel}");
+            assert_eq!(entries("total_signal"), 5.0 * signals, "{shapes}/{channel}");
+            assert_eq!(entries("total_background"), 5.0 * backgrounds, "{shapes}/{channel}");
+            assert_eq!(entries("total"), 5.0 * (signals + backgrounds), "{shapes}/{channel}");
+        }
+    }
+}
+
+/// A card without a shapes line has empty `shapes_*` directories, as Combine's file has: the run says so, and says
+/// what makes each channel a shape of one bin. With that line the directories hold the channels.
+#[test]
+fn a_counting_card_says_why_its_shapes_are_empty() {
+    let note = "a counting card (no shapes line)";
+    let dir = Scratch::new("counting-note");
+    let out = run_in(&dir, &["-M", "FitDiagnostics", "--saveShapes"], "counting.txt");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success() && stderr.contains(note) && stderr.contains("shapes * * FAKE"), "{stderr}");
+    // not without --saveShapes
+    let dir = Scratch::new("counting-no-note");
+    let out = run_in(&dir, &["-M", "FitDiagnostics"], "counting.txt");
+    assert!(out.status.success() && !String::from_utf8_lossy(&out.stderr).contains(note));
+
+    let text = std::fs::read_to_string(card("counting.txt")).unwrap().replacen("---", "---\nshapes * * FAKE\n---", 1);
+    let (dir, _, stderr) = run_text("counting-fake", &["-M", "FitDiagnostics", "--saveShapes"], &text);
+    assert!(!stderr.contains(note), "{stderr}");
+    let f = dir.open("fitDiagnosticsTest.root");
+    for shapes in ["shapes_prefit", "shapes_fit_b", "shapes_fit_s"] {
+        assert_eq!(key_names(&f, shapes), ["a", "b", "c"], "{shapes}");
+        let h = f.histogram_at(&format!("{shapes}/a/bg1")).unwrap();
+        assert_eq!((h.bins, h.x_min, h.x_max), (1, 0.0, 1.0));
+    }
+    // pre-fit, the card's rates
+    assert_eq!(f.histogram_at("shapes_prefit/a/bg2").unwrap().values(), [6.0]);
+}

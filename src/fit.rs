@@ -10,7 +10,9 @@
 //! Bounds: a parameter on its bound whose gradient points outwards is held there during the Newton steps (as in
 //! L-BFGS-B's active set), and the Hessian is taken with one-sided differences next to a bound (the likelihood may
 //! not exist beyond it, e.g. a negative signal strength). Such a parameter is named in the message and in
-//! `at_bound`; its error is the Hessian's, as Hesse gives it.
+//! `at_bound`; its error is the Hessian's, as Hesse gives it. (Minuit, whose parameters with a range go through a
+//! sine, gives a parameter at a limit no variance and no correlation: `diagnostics::full_covariance` is that
+//! covariance, from which the yields' uncertainties are taken.)
 
 use std::time::Instant;
 

@@ -345,6 +345,12 @@ pub struct Formula {
 pub type McErrors = Vec<(f64, f64)>;
 
 impl Model {
+    /// Whether parameter `k` is a flat nuisance: an `lnU` or `shapeU` line, a nuisance without a constraint, which
+    /// Combine keeps in [-1, 1] with a uniform density.
+    pub fn is_flat(&self, k: usize) -> bool {
+        k < self.n_lnn && !self.constraints.iter().any(|c| c.index == k)
+    }
+
     /// Build the model of `card`. `mc_errors` is needed when the card has `autoMCStats`.
     pub fn new(card: &Datacard, mc_errors: Option<&McErrors>) -> Result<Model, String> {
         Self::build(card, mc_errors, None)
@@ -404,6 +410,19 @@ impl Model {
         for (name, value, range) in &card.ext_args {
             if !rate_params.iter().any(|r| r.name == *name) {
                 rate_params.push(crate::datacard::RateParam { name: name.clone(), targets: Vec::new(), initial: *value, bounds: *range });
+            }
+        }
+        // A param line makes its parameter before the rateParam and extArg lines are read (ModelTools.py: doNuisances,
+        // then doExtArgs and doRateParams, which leave alone a parameter already made): it starts at the mean, in the
+        // line's own range or 4 sigma either side of the mean, whatever a rateParam line of its name says, which only
+        // tells what it scales. A parameter named by a param line alone can be the argument of a formula.
+        for p in &card.params {
+            if lnn_names.contains(&p.name) {
+                continue;
+            }
+            match rate_params.iter_mut().find(|r| r.name == p.name) {
+                Some(r) => (r.initial, r.bounds) = (p.mean, Some(p.bounds())),
+                None => rate_params.push(crate::datacard::RateParam { name: p.name.clone(), targets: Vec::new(), initial: p.mean, bounds: Some(p.bounds()) }),
             }
         }
         let rp_names: Vec<String> = rate_params.iter().map(|rp| rp.name.clone()).collect();

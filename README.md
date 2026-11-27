@@ -71,11 +71,14 @@ Combine's does when it saves no toys. `fitDiagnostics<name>.root` is laid out as
   of the widest channel; the extra bins hold 0, or, without autoMCStats, 1e-9 of each process's rate, as
   Combine's do. A process of rate 0 is not there (text2workspace leaves it out), and neither are the systematics
   that then act on nothing. A card without a `shapes` line has empty directories, as Combine's has with
-  `--forceRecreateNLL` (without it Combine stops on such a card);
+  `--forceRecreateNLL` (without it Combine stops on such a card); the run says so, and that a line
+  `shapes * * FAKE` makes each channel a shape of one bin;
 - `tree_fit_sb`, `tree_fit_b` and `tree_prefit`: the fit's status, r and its errors, `nll_min` (and `nll_nll0`),
   then every global observable (`<name>_In`, none for `lnU` or `shapeU`), then every nuisance, the card's lines in order and
   then the autoMCStats parameters. `tree_prefit` holds the starting values (a gmN's N + 1). A skipped fit's tree
-  holds Combine's placeholders: status -1, -999 in every nuisance.
+  holds Combine's placeholders: status -1, -999 in every nuisance. `rErr` is the error Minuit gives a parameter
+  with a range (`Int2extError`), also where the fit ends on r = 0: it is neither the Hessian's error nor half the
+  interval.
 
 What Combine writes and cardfit does not:
 
@@ -89,7 +92,12 @@ What Combine writes and cardfit does not:
 - in the extra bins of a channel without autoMCStats, Combine's errors (about 1e-9 of the rate's error, 7e-11 to
   3e-9 on the test cards) and their covariances (about 1e-17): cardfit writes 0 there. Inside a channel, a bin
   where a process's template is empty is raised by Combine to 1e-9 of its rate too (`CropUnderflows`), and is 0 in
-  cardfit; no card checked has one.
+  cardfit; no card checked has one;
+- the statistics Combine leaves in each histogram (`fTsumw` and the three after it), which are those of how it
+  filled the histogram, not of what it holds (20134.6 in one that sums to 141.9): cardfit stores those of the
+  contents. The mean and RMS ROOT prints from them are the same;
+- with autoMCStats, Combine's pre-fit contents are about 2e-5 off the card's rates (1.8e-5 to 3.8e-5 of a yield on
+  the test cards, while its `tree_prefit` holds the starting values exactly): cardfit writes the card's.
 
 With autoMCStats a process's MC error grows with its rate, so inflating a process can let the MC-stat parameters absorb
 the data: a second minimum far from the first. `-M FitDiagnostics` looks for one and warns; `--deepest` fits from it.
@@ -126,8 +134,17 @@ exclude = []
 
 - **Datacard reading**: `bin`/`observation`, the process block, `lnN` (symmetric and asymmetric), `lnU`, `gmN`,
   shape systematics, `rateParam` (a number with an optional range, wildcards allowed, or a formula), `extArg`,
-  `flatParam`, `param`, `autoMCStats`, `group`, and `shapes` lines. Anything else stops with a message naming the
-  line, never a silent skip.
+  `flatParam`, `param`, `autoMCStats`, `group`, and `shapes` lines. After the `rate` line anything else stops
+  with a message naming the line, never a silent skip. Before it Combine reads only the lines that start with
+  the card's own keywords and skips the rest, so a card may start with a title, as the cards `combineCards.py`
+  writes do (`Combination of ...`); cardfit skips those too, but stops on a line that reads as a systematic
+  there, which Combine would drop without a word.
+- **Parameters** are made as Combine makes them (`ModelTools.py`). A `param` line makes its parameter, at its
+  mean and within 4σ of it, or within the `[min,max]` the line gives; a `rateParam` line of the same name then
+  only says what the parameter scales, and a formula can use a parameter that only a `param` line makes. Of
+  several `rateParam` lines of one name, the line that sets the value and the range is the first in Combine's
+  order, which goes through the (bin, process) pairs in the order the card first names them; without a range on
+  that line the parameter has none.
 - **The likelihood**: Poisson per bin × Gaussian constraints, with Combine's exact asymmetric log-normal
   interpolation (`CombineMathFuncs.h logKappaForX`, v10.3.1). `autoMCStats` is Barlow-Beeston-lite, with each
   bin's parameter profiled in closed form (as Combine's analytic minimiser does). Global observables are kept
@@ -135,7 +152,12 @@ exclude = []
   strength `r` is kept ≥ 0, as in Combine.
 - **The fit**: L-BFGS-B, then Newton steps with the Hessian (a parameter held at a bound stays there), then
   errors from its inverse. The Hessian's eigenvalues and eigenvectors are kept, so the least-constrained
-  directions can be named. `--starts N` fits from N random points and lists every distinct minimum.
+  directions can be named. `--starts N` fits from N random points and lists every distinct minimum. Where a
+  fit ends with a parameter on a bound (r = 0 when the data are below the background), the errors and pulls it
+  prints are still the whole Hessian's, and the message says which parameter it is; the yields' uncertainties
+  are computed with that parameter held there, as Minuit's covariance has it, with no variance and no
+  correlation at a limit. So the signal is then 0 ± 0 and the backgrounds have the background-only fit's
+  uncertainties, as in Combine.
 - **Limits**: asymptotic CLs with q̃μ. The observed limit is where CLs = 0.05, using the a-posteriori Asimov
   dataset: a background-only fit to the data, with the global observables moved to it. The expected bands are
   where the Asimov profile likelihood crosses each quantile's threshold. `--blind` uses the pre-fit Asimov.
@@ -146,8 +168,11 @@ exclude = []
   yields per process and bin. Uncertainties come from linear propagation (exact for small changes,
   deterministic), or from `--toys N` draws as Combine does them: post-fit from the fit's covariance, pre-fit each
   parameter from its constraint, which for a Poisson constraint (a `gmN` line, an autoMCStats parameter of one
-  process) is a gamma density, wider and more skewed than the normal one linear propagation assumes. Bin totals
-  include the MC-statistical term.
+  process) is a gamma density, wider and more skewed than the normal one linear propagation assumes, and for a
+  flat nuisance (`lnU`, `shapeU`) is uniform over its range. A bin's autoMCStats parameter is drawn with the
+  others, as in the one normal draw Combine makes of all its fit's parameters, and in every draw the bin's MC
+  error and each process's share of the shift are those of that draw's yields (`CMSHistErrorPropagator`). Bin
+  totals include the MC-statistical term.
 - **Impacts**: each parameter's 68% profile-likelihood interval, and r refitted at both ends.
 - **Z-scores**: each bin's observed count against its post-fit prediction (Poisson ⊗ Gaussian, integrated, no
   toys), and the saturated χ².
@@ -268,8 +293,8 @@ would need evaluating, or hep-root does not read the workspace (a class or layou
 guessed.
 
 Compared with `ValidateDatacards.py` itself (CombineHarvester at its commit 54fbb7a, built against Combine v10.3.1
-and ROOT 6.34.10) on 588 cards: the fixtures and the 162 cards the tests write, 149 synthetic cards, the 176 cards
-in the `data` directory of Combine's repository, and 98 cards written to probe one behaviour each. On 440 the two
+and ROOT 6.34.10) on 605 cards: the fixtures and the 179 cards the tests write, 149 synthetic cards, the 176 cards
+in the `data` directory of Combine's repository, and 98 cards written to probe one behaviour each. On 457 the two
 `validation.json` files are byte for byte the same, with the same printed summary (3,307 numbers on Combine's
 cards alone); on 143 the tool stops and an `officialToolStops` finding says where; never does a finding say it
 stops when it does not. The other 5 are the gaps below.
@@ -321,14 +346,35 @@ nuisances.
   same tree branches in the same order. The data graphs and `tree_prefit` are identical; the Poisson errors are
   ROOT's to the bit (2213 counts, ROOT 6.34 and 6.38 on arm64). `total_covar`'s diagonal is the total's squared
   error to 1e-7 (the float a `TH2F` holds); with 20,000 toys on both sides every element is within
-  0.027 of Combine's in units of sqrt(var_i var_j) (shape_auto; 0.023 on lowstat), the variances within 2.6%
-  and the correlations within 0.024. In the extra bins of a channel without autoMCStats the pre-fit values are
-  Combine's to the bit. ROOT 6.34, ROOT 6.38 and uproot read every object alike.
+  0.029 of Combine's in units of sqrt(var_i var_j) (shape_auto; 0.024 on lowstat), the variances within 2.6%
+  and the correlations within 0.024, and every process's bin errors within 1.5% (1.7% on lowstat). In the extra
+  bins of a channel without autoMCStats the pre-fit values are Combine's to the bit. ROOT 6.34, ROOT 6.38 and
+  uproot read every object alike.
+- **Fits that end on a bound**: on a card with fewer events than its background, Combine has r = 0, the signal
+  0 ± 0 and the backgrounds 18.003 ± 1.943 and 41.854 ± 3.10 in both fits (40,000 toys); cardfit 18.003 ± 1.949
+  and 41.854 ± 3.108 (20,000). From the inverse of the whole Hessian the signal was 0 ± 3.8 and the totals'
+  errors almost twice Combine's. Where the whole Hessian has no inverse (a signal only in a bin without events,
+  with no systematic of its own), the uncertainties are still those with r held at 0: 0.447 ± 0.103 and
+  43.22 ± 3.48, Combine's 0.447 ± 0.102 and 43.22 ± 3.46. `rErr` is within 5e-4 of Combine's on 18 cards, three
+  of them with r = 0.
+- **Card rules**: a card written by `combineCards.py -S` gives Combine's numbers. On four probe cards for the
+  `param` and `rateParam` rules the background-only yields are Combine's to 5 digits (26.0771 and 190.9677;
+  27.9176 and 120.6039 with a parameter stopped at 4σ; 39.000 and 156.000 against Combine's 38.9997 and
+  155.9989; 27.687 and 150.000 against 27.6868 and 149.9999), and a card whose formula uses a `param`-made
+  parameter has Combine's significance, 2.31591.
+- **Draws with autoMCStats**: on a card made to show them (an lnN of 4.0/0.5 on a background whose MC error is
+  larger than its content), the pre-fit error of the signal in that bin is 0.193 to 0.196 in six runs of 20,000
+  toys and 0.195 to 0.198 in Combine's four, and the post-fit error of the bin's total 6.7 to 10.6 against
+  Combine's 6.0 to 9.9 in eight (a quantity with a heavy tail). With each process's share fixed at the card's,
+  and the bin's parameter at its best value for every draw, they were 0.8 and 3.9 to 5.8.
 - **Impacts:** at tight tolerance, the same intervals and Δr within 1%. cardfit's interval ends are the exact
   ΔNLL = 0.5 crossings; Combine's robust fit stops at about ΔNLL = 0.494.
 - **Z-scores:** the same saturated χ² as the framework's `Zscore.x`, and per-bin z-scores within its toy
   precision.
-- **Rust and Python** agree to 1e-15 in the likelihood.
+- **Rust and Python** agree to 1e-15 in the likelihood. The Python reference stops at the rules of 0.2: it does
+  not skip a card's title lines, makes parameters by its earlier rules, draws a flat nuisance as a normal one,
+  takes the whole Hessian for a fit on a bound and keeps each bin's autoMCStats parameter at its best value in
+  every draw.
 
 **Cards with several minima.** If `cardfit fit --starts N` lists more than one minimum, a fit can stop in either
 of them. Combine's Minuit follows the minimum it reaches from its starting point. cardfit fits every point of a
@@ -339,6 +385,7 @@ same minimum, they agree; this was checked on such a card to 4-5 digits. `cardfi
 same-sided lnN factors.
 
 `references/` holds the generic comparison scripts: `extract_fitdiagnostics.py` turns a Combine
-FitDiagnostics file into JSON, and `compare_with_combine.py` compares.
+FitDiagnostics file into JSON, and `compare_with_combine.py` compares. `references/validate_datacards/` holds how
+`ValidateDatacards.py` itself is built and run for the comparison above.
 
 Licensed under the MIT license. Source: <https://gitlab.cern.ch/dgrove/cardfit>.
