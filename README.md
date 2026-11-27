@@ -315,6 +315,15 @@ nuisances.
   yields agree to 1e-7. With `--toys`, the uncertainties agree within the noise of Combine's 200 draws; with
   20,000 draws on both sides, every bin error of a low-statistics card (pre-fit, `fit_b` and `fit_s`) is within
   1.7% of Combine's.
+- **FitDiagnostics files** (`cardfit combine -M FitDiagnostics --saveShapes --saveWithUncertainties`), on seven
+  synthetic cards and on probe cards with zero rates, FAKE and mixed channels, rate formulas, `-t -1`,
+  `--skipBOnlyFit`, `--skipSBFit`: the same objects in the same order but for the RooFit ones listed above, the
+  same tree branches in the same order. The data graphs and `tree_prefit` are identical; the Poisson errors are
+  ROOT's to the bit (2213 counts, ROOT 6.34 and 6.38 on arm64). `total_covar`'s diagonal is the total's squared
+  error to 1e-7 (the float a `TH2F` holds); with 20,000 toys on both sides every element is within
+  0.027 of Combine's in units of sqrt(var_i var_j) (shape_auto; 0.023 on lowstat), the variances within 2.6%
+  and the correlations within 0.024. In the extra bins of a channel without autoMCStats the pre-fit values are
+  Combine's to the bit. ROOT 6.34, ROOT 6.38 and uproot read every object alike.
 - **Impacts:** at tight tolerance, the same intervals and Δr within 1%. cardfit's interval ends are the exact
   ΔNLL = 0.5 crossings; Combine's robust fit stops at about ΔNLL = 0.494.
 - **Z-scores:** the same saturated χ² as the framework's `Zscore.x`, and per-bin z-scores within its toy
