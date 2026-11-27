@@ -15,28 +15,116 @@ use crate::pyfmt::g;
 use crate::roots::brentq;
 use crate::stats::{self, norm_sf};
 
-/// Flags that take a value and change nothing here, because this tool has no such knob (its fits run to full precision).
-const IGNORED_WITH_VALUE: [&str; 13] = [
-    "--cminDefaultMinimizerStrategy", "--cminDefaultMinimizerTolerance", "--cminDefaultMinimizerType", "--cminDefaultMinimizerAlgo",
-    "--cminFallbackAlgo", "--X-rtd", "--rAbsAcc", "--rRelAcc", "--stepSize", "--robustFit", "--setRobustFitTolerance", "--setCrossingTolerance", "--verbose",
+/// What boost reads an option's value as.
+#[derive(Clone, Copy)]
+enum Reads {
+    Whole,
+    Number,
+}
+
+/// Flags that take a value and change nothing here: this tool has no such knob. Its fits run to full precision, and
+/// r's interval is where the profiled likelihood crosses, however Combine is told to look for the crossing. The
+/// value is still read as Combine reads it, and one that boost cannot read stops the run (`-vv` is `-v v`).
+const IGNORED_WITH_VALUE: [(&str, Reads); 5] = [
+    ("--cminDefaultMinimizerStrategy", Reads::Whole),
+    ("--stepSize", Reads::Number),
+    ("--setRobustFitTolerance", Reads::Number),
+    ("--setCrossingTolerance", Reads::Number),
+    ("--verbose", Reads::Whole),
 ];
-const IGNORED_FLAGS: [&str; 4] = ["--keepFailures", "--saveNLL", "--cminPreScan", "--saveNormalizations"];
+/// The short options Combine has with every method. A word that is one of them is not the value of the option
+/// before it: boost stops there ("the required argument for option '--name' is missing"), where it takes any
+/// other word, `--rMax` and `-m125` included. `-P` is one more in MultiDimFit.
+const SHORT_OPTIONS: [&str; 15] = ["-d", "-M", "-v", "-h", "-t", "-s", "-H", "-n", "-m", "-D", "-L", "-C", "-U", "-w", "-V"];
+/// The options with a number for a value that Combine has with every method. It reads those before it knows its
+/// method's own, `-P` among them, so a `-P` after one of these is its value, and no number; after any other
+/// option of MultiDimFit it is the option, and the value is missing.
+const NUMBERS_OF_EVERY_METHOD: [&str; 10] =
+    ["--mass", "--toys", "--seed", "--verbose", "--cl", "--rMin", "--rMax", "--expectSignal", "--cminDefaultMinimizerStrategy", "--cminDefaultMinimizerTolerance"];
+/// The options whose value is any text: the word after one of them is its value, `-MMultiDimFit` too.
+const TEXT_OPTIONS: [&str; 14] = [
+    "-n",
+    "--name",
+    "-d",
+    "--datacard",
+    "--run",
+    "--algo",
+    "--algorithm",
+    "--setParameters",
+    "--freezeParameters",
+    "--setParameterRanges",
+    "--X-rtd",
+    "--cminDefaultMinimizerType",
+    "--cminDefaultMinimizerAlgo",
+    "--cminFallbackAlgo",
+];
+/// What `-h` prints: the part of Combine's command line that is taken here. (Combine prints its own options and
+/// those of the method that is given, and stops there, before it looks at its method or at anything else on the
+/// line that boost can read.)
+const USAGE: &str = "\
+usage: combine -M <method> <datacard> [options]      (cardfit combine ..., or a link to cardfit named combine)
+
+Combine's command line and Combine's files, for five of its methods:
+  -M AsymptoticLimits  [--run both|observed|expected|blind] [--cl 0.95] [--noFitAsimov] [--rAbsAcc A] [--rRelAcc A]
+  -M Significance
+  -M FitDiagnostics    [--saveShapes] [--saveWithUncertainties] [--numToysForShapes 2000] [--skipSBFit]
+                       [--skipBOnlyFit] [--robustFit 1] [--robustHesse 1]
+                       and two options of cardfit's own: [--deepest] [--noRunawayScan]
+  -M MultiDimFit       [--algo none|singles|grid] [--points 50] [--robustFit 1]
+  -M GoodnessOfFit     --algo saturated [-t N --toysFrequentist] [--fixedSignalStrength R]
+
+with every method:
+  -n NAME  -m MASS  -s SEED                 the name and the mass in the names of the files, and the seed
+  -t -1 [--expectSignal R]                  the Asimov dataset
+  --toysFrequentist [--bypassFrequentistFit]   with -t -1, though not yet in every method
+  --rMin R  --rMax R                        the range of r
+  --setParameters a=1,b=2  --setParameterRanges a=0,2:b=-1,1  --freezeParameters a,b
+  --X-rtd NAME[=value]                      a runtime define; MINIMIZER_no_analytic is read
+
+The options of Combine's minimiser are read and change nothing here. What is not supported stops the run and
+says so. The README says what is read, what is refused and how each number compares with Combine's.";
+/// Combine's minimisers, a type and the algorithms it has (`CascadeMinimizer::minimizerAlgoMap_`). Which of them
+/// minimises changes nothing here; a pair that is not in the table stops Combine before it fits, and this tool.
+const MINIMIZERS: [(&str, &[&str]); 3] =
+    [("Minuit", &["Migrad", "Simplex", "Combined", "Scan"]), ("Minuit2", &["Migrad", "Simplex", "Combined", "Scan"]), ("GSLMultiMin", &["ConjugateFR", "ConjugatePR", "BFGS", "BFGS2", "SteepestDescent"])];
+/// Flags without a value that change nothing here.
+const IGNORED_FLAGS: [&str; 2] = ["--keepFailures", "--cminPreScan"];
+/// The options Combine takes more than once; any other given twice stops it, and this tool.
+const REPEATABLE: [&str; 2] = ["--X-rtd", "--cminFallbackAlgo"];
+/// Combine's runtime defines (`--X-rtd NAME[=value]`) that change nothing this tool computes, on or off: how Combine
+/// evaluates, caches and minimises its likelihood, how it looks for a crossing, and what it prints. A name ending in
+/// `_` stands for every define that starts with it. (Combine's own numbers follow some of them, as they follow the
+/// options of its minimiser: `MINIMIZER_MaxCalls` ends its fits at that many calls, and `FITTER_NEW_CROSSING_ALGO`
+/// looks for the ends of the robust fit's interval to within the minimiser's tolerance.)
+const HARMLESS_DEFINES: [&str; 11] = [
+    "ADDNLL_", "CACHINGPDF_", "SIMNLL_", "MINIMIZER_", "FITTER_", "CMIN_", "DEBUG_", "DBG_", "FAST_VERTICAL_MORPH", "REMOVE_CONSTANT_ZERO_POINT", "NO_ADDNLL_FASTEXIT",
+];
 
 #[derive(Default)]
 struct Options {
+    /// `-h`: print what is taken, and stop.
+    help: bool,
     method: String,
     card: String,
     name: String,
-    mass: String,
+    /// `-m`, a `float` in Combine: the file names, the `mh` column and `$MASS` are made from the float.
+    mass: f32,
     toys: i64,
     seed: i32,
-    expect_signal: f64,
+    expect_signal: Option<f64>,
     run: String,
     no_fit_asimov: bool,
+    bypass_frequentist_fit: bool,
     set: Vec<(String, f64)>,
     freeze: Vec<String>,
     ranges: Vec<(String, f64, f64)>,
+    r_min: Option<f64>,
+    r_max: Option<f64>,
     algo: String,
+    /// Whether an algorithm was given: MultiDimFit has one without (`none`), and none that is an empty word.
+    algo_given: bool,
+    /// Whether the algorithm was given as `--algorithm`, which is GoodnessOfFit's spelling alone.
+    algo_long: bool,
     points: usize,
     skip_sb: bool,
     skip_b: bool,
@@ -44,119 +132,622 @@ struct Options {
     with_uncertainties: bool,
     shape_toys: usize,
     robust_hesse: bool,
+    /// `--robustFit 1`: Combine looks for the ends of r's interval itself, and at another rise of the likelihood
+    /// than Minos (`r_interval`).
+    robust_fit: bool,
     fixed_signal: Option<f64>,
     cl: f64,
+    /// `--rAbsAcc`, `--rRelAcc` and `--cminDefaultMinimizerTolerance`: where Combine's search for the expected limits
+    /// stops, and so how far it has widened r's range (`top_after_expected_search`). Nothing else here uses them.
+    r_abs_acc: f64,
+    r_rel_acc: f64,
+    tolerance: f64,
     toys_frequentist: bool,
     deepest: bool,
     no_scan: bool,
+    /// `--X-rtd MINIMIZER_no_analytic`: Combine's minimiser has the bins' MC-statistics parameters.
+    no_analytic: bool,
+    /// What Combine says of the names of its minimisers, where it does not know one.
+    unknown_minimizer: Option<String>,
+    /// The first thing on the line that Combine reads and this tool refuses (`Refused`).
+    refused: Option<String>,
 }
 
+/// A number that Combine reads itself, inside the value of `--setParameters` or `--setParameterRanges`, which
+/// `nan` and `inf` are not here.
+fn number(flag: &str, text: &str) -> Result<f64, String> {
+    match text.parse::<f64>() {
+        Ok(v) if v.is_finite() => Ok(v),
+        _ => Err(format!("{flag} {text}: not a number")),
+    }
+}
+
+/// A value of the command line. `Err` is what stops Combine where it reads the line, in boost's words. The inner `Err`
+/// is what Combine reads and this tool has no use for (`nan` for a confidence level): the run stops on it too, but
+/// only where Combine is through its own checks of the line (`Refused`).
+type Read<T> = Result<Result<T, String>, String>;
+
+/// What Combine reads on the command line and this tool refuses: a number that is `nan`, a negative `--rMin`, a
+/// define that changes Combine's numbers. Combine goes on from these to its method and the names of its minimisers,
+/// and stops on those where it does not know one. So the first refusal is kept, and stops the run after them (`main`).
+#[derive(Default)]
+struct Refused {
+    /// The refusal that stands first on the line, and where.
+    first: Option<(usize, String)>,
+    /// Where the option that is being read stands.
+    at: usize,
+}
+
+impl Refused {
+    fn say(&mut self, what: String) {
+        self.say_at(self.at, what);
+    }
+
+    /// A refusal of the option that stands at `at`, which may be said once the whole line is read.
+    fn say_at(&mut self, at: usize, what: String) {
+        if self.first.as_ref().is_none_or(|(first, _)| at < *first) {
+            self.first = Some((at, what));
+        }
+    }
+
+    /// The value read; or the refusal kept, with a value in its place that nothing gets to use.
+    fn keep<T: Default>(&mut self, read: Result<T, String>) -> T {
+        read.unwrap_or_else(|what| {
+            self.say(what);
+            T::default()
+        })
+    }
+}
+
+/// boost's words for a value it cannot read; an empty one is left out of them.
+fn invalid(name: &str, text: &str) -> String {
+    let shown = if text.is_empty() { String::new() } else { format!(" ('{text}')") };
+    format!("the argument{shown} for option '{name}' is invalid")
+}
+
+/// What boost reads into a `float` (`single`) or a `double`: a number that the type holds (`1e39` is too large
+/// for a float, `1e400` for a double), or `inf`, `infinity`, `nan` or `nan(...)` spelled out, in either case,
+/// with a sign or without. A float is read straight from the text, as boost reads it: by way of a double, a text
+/// that the double puts halfway between two floats ends on the wrong one of them. Where boost reads a text one way
+/// on Linux (libstdc++) and another on macOS (libc++), this is the one on Linux: a number below the smallest normal
+/// float is the float nearest to it (`1e-40` is 9.99995e-41 and `1e-46` is 0; libc++ fails), and a hexadecimal
+/// float is not read (libc++ reads `0x1p3`).
+fn read_by_boost(text: &str, single: bool) -> Option<f64> {
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text).to_ascii_lowercase();
+    if unsigned == "nan" || (unsigned.starts_with("nan(") && unsigned.ends_with(')')) {
+        return Some(f64::NAN);
+    }
+    if matches!(unsigned.as_str(), "inf" | "infinity") {
+        return Some(if text.starts_with('-') { f64::NEG_INFINITY } else { f64::INFINITY });
+    }
+    if single {
+        text.parse::<f32>().ok().filter(|v| v.is_finite()).map(f64::from)
+    } else {
+        text.parse::<f64>().ok().filter(|v| v.is_finite())
+    }
+}
+
+/// The value of an option that Combine reads into a `float` (`single`) or a `double`; `flag` is the option as this
+/// tool names it in its own messages, `name` as boost does. What boost cannot read stops the run under boost's
+/// words, as it stops Combine: `--cl x`, `--cl 1e39`, an empty word. `inf` and `nan` boost reads, and nothing here
+/// has a use for them: this tool's refusal. A float is the double of its value here.
+fn real(flag: &str, name: &str, text: &str, single: bool) -> Read<f64> {
+    match read_by_boost(text, single) {
+        Some(v) if v.is_finite() => Ok(Ok(v)),
+        Some(_) => Ok(Err(format!("{flag} {text}: not a number"))),
+        None => Err(invalid(name, text)),
+    }
+}
+
+/// A number Combine keeps as a `float`: the mass, an end of r's range, a confidence level, a signal strength.
+/// `--rMax 0.3` is 0.30000001192092896, which counts where a search steps by a fraction of the range and compares
+/// r with its top, and `--cl 0.9999999` is 0.99999988, which leaves another tail than 1e-7; `--cl 0.99999998` is 1.
+fn float(flag: &str, name: &str, text: &str) -> Read<f64> {
+    real(flag, name, text, true)
+}
+
+fn single(flag: &str, text: &str) -> Read<f64> {
+    float(flag, flag, text)
+}
+
+/// A whole number of the command line, of the type Combine reads it into: what is no whole number, or one
+/// beyond the type, stops boost, and the run under boost's words (`-t x`, `-t 1.5`, `-t 3000000000`).
+fn whole<T: std::str::FromStr>(name: &str, text: &str) -> Result<T, String> {
+    text.parse().map_err(|_| invalid(name, text))
+}
+
+/// A `bool` of boost's: these spellings, in any case, and an empty word, which is true.
+fn truth(name: &str, text: &str) -> Result<bool, String> {
+    match text.to_ascii_lowercase().as_str() {
+        "" | "1" | "on" | "yes" | "true" => Ok(true),
+        "0" | "off" | "no" | "false" => Ok(false),
+        _ => Err(format!("the argument ('{text}') for option '{name}' is invalid. Valid choices are 'on|off', 'yes|no', '1|0' and 'true|false'")),
+    }
+}
+
+/// The value of an option that changes nothing here, read as boost reads it for Combine: a whole number is an
+/// `int`, and a number a `float`, for which `inf` and `nan` are spelled out and `1e39` is too large.
+fn inert(name: &str, reads: Reads, text: &str) -> Result<(), String> {
+    let read = match reads {
+        Reads::Whole => text.parse::<i32>().is_ok(),
+        Reads::Number => read_by_boost(text, true).is_some(),
+    };
+    if read {
+        Ok(())
+    } else {
+        Err(invalid(name, text))
+    }
+}
+
+/// boost's words for a long option that ends in its `=`: `--name=`.
+fn nothing_after_equals(name: &str) -> String {
+    let named = if name == "--" { String::new() } else { format!(" '{name}'") };
+    format!("the argument for option{named} should follow immediately after the equal sign")
+}
+
+/// `--setParameters`: `name=value` pairs separated by commas.
 fn pairs(text: &str) -> Result<Vec<(String, f64)>, String> {
+    // (a comma at the end names nothing, to Combine either)
     text.split(',')
+        .filter(|p| !p.is_empty())
         .map(|p| {
-            let (k, v) = p.split_once('=').ok_or(format!("{p}: expected name=value"))?;
-            Ok((k.to_string(), v.parse::<f64>().map_err(|_| format!("{p}: bad number"))?))
+            let (k, v) = p.split_once('=').ok_or(format!("--setParameters {text}: expected name=value[,name=value...]"))?;
+            Ok((k.to_string(), number(&format!("--setParameters {k}="), v).map_err(|_| format!("--setParameters {p}: not a number (the pairs are separated by commas)"))?))
         })
         .collect()
 }
 
+/// The long name of an option, by which its uses are counted.
+fn long_name(flag: &str) -> &str {
+    match flag {
+        "-M" => "--method",
+        "-d" => "--datacard",
+        "-n" => "--name",
+        "-m" => "--mass",
+        "-t" => "--toys",
+        "-s" => "--seed",
+        "-v" => "--verbose",
+        "-h" => "--help",
+        "-C" => "--cl",
+        "--toysFreq" => "--toysFrequentist",
+        "--algorithm" => "--algo",
+        f => f,
+    }
+}
+
+fn known_minimizer(kind: &str, algo: &str) -> bool {
+    MINIMIZERS.iter().any(|(k, algos)| *k == kind && algos.contains(&algo))
+}
+
+/// One `--cminFallbackAlgo`, read as `CascadeMinimizer::applyOptions` reads it, `Type[,Algo],strategy[:tolerance]`:
+/// what follows a `:` or `;` is a tolerance, and the type is then the default one unless one is given; a comma
+/// before a digit ends the type, whose first algorithm is taken; any other comma wants the three parts. A
+/// fallback is used for nothing here, and Combine stops on one it cannot read.
+fn fallback(text: &str, default_kind: &str, default_algo: &str) -> Result<(), String> {
+    let (mut kind, mut algo) = ("", text);
+    if let Some(at) = algo.find([';', ':']) {
+        (kind, algo) = (default_kind, &algo[..at]);
+    }
+    if let Some(at) = algo.find(',') {
+        if algo[at + 1..].starts_with(|c: char| c.is_ascii_digit()) {
+            kind = &algo[..at];
+            algo = MINIMIZERS.iter().find(|(k, _)| *k == kind).map_or(default_algo, |(_, algos)| algos[0]);
+        } else {
+            let parts: Vec<&str> = algo.split(',').collect();
+            if parts.len() != 3 {
+                return Err(format!("The fallback command from --cminFallbackAlgo {text} is malformed. It should be formatted as Type[,Algo],strategy[:tolerance]"));
+            }
+            (kind, algo) = (parts[0], parts[1]);
+        }
+    }
+    if known_minimizer(kind, algo) {
+        Ok(())
+    } else {
+        Err(format!("The fallback combination of minimizer type/algo {kind}/{algo}, is not recognized. Please check --cminFallbackAlgo again"))
+    }
+}
+
+/// C's `atoi`, with which Combine reads the value of a define: the digits the text starts with, after any white
+/// space and one sign. What follows them is not read (`1.5` and `1x` are 1), a text without a digit there is 0, and
+/// a number beyond a `long` is the `long`'s nearest end, of which an `int` keeps the low 32 bits like of any other
+/// (`4294967296` is 0).
+fn atoi(text: &str) -> i32 {
+    let text = text.trim_start_matches(|c: char| c == ' ' || ('\t'..='\r').contains(&c));
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(digits) => (true, digits),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let mut value = 0i64;
+    for digit in digits.bytes().take_while(u8::is_ascii_digit) {
+        let digit = i64::from(digit - b'0');
+        value = if negative { value.saturating_mul(10).saturating_sub(digit) } else { value.saturating_mul(10).saturating_add(digit) };
+    }
+    value as i32
+}
+
+/// Whether a runtime define is on, where it changes nothing this tool computes; `None` where it may change what
+/// Combine computes, and the run stops. A define that is 0 is the same to Combine as one that was not given
+/// (`runtimedef::get`), so one that is off without the option is taken off, whatever it is. Three are on without
+/// the option (`combine.cpp`) and change Combine's numbers off, and are taken on alone: without `OPTIMIZE_BOUNDS`
+/// the nuisances keep their ranges in the fits of FitDiagnostics and MultiDimFit; and without
+/// `ADDNLL_ROOREALSUM_BASICINT` (which is on above 0) or `ADDNLL_ROOREALSUM_KEEPZEROS` Combine's analytic
+/// minimisation of the bins' MC-statistics parameters goes wrong on some cards: a significance of 2.79783 and of
+/// 2.7043 for the 2.06548 it has with them, or with `MINIMIZER_no_analytic`, and "Fit failed." in FitDiagnostics.
+fn runtime_define(name: &str, value: i32) -> Option<bool> {
+    let on = value != 0;
+    let taken = match name {
+        "OPTIMIZE_BOUNDS" | "ADDNLL_ROOREALSUM_KEEPZEROS" => on,
+        "ADDNLL_ROOREALSUM_BASICINT" => value > 0,
+        // (on in Combine, and a number that the toys of methods this tool does not have are made by)
+        "TMCSO_AdaptivePseudoAsimov" => false,
+        _ => !on || HARMLESS_DEFINES.iter().any(|h| if h.ends_with('_') { name.starts_with(h) } else { name == *h }),
+    };
+    taken.then_some(on)
+}
+
 fn parse(args: &[String]) -> Result<Options, String> {
-    let mut o = Options { name: "Test".into(), mass: "120".into(), seed: 123456, expect_signal: 0.0, run: "both".into(), points: 50, shape_toys: 2000, cl: 0.95, ..Default::default() };
+    let mut o = Options {
+        name: "Test".into(),
+        mass: 120.0,
+        seed: 123456,
+        run: "both".into(),
+        points: 50,
+        shape_toys: 2000,
+        cl: f64::from(0.95f32),
+        r_abs_acc: 0.0005,
+        r_rel_acc: 0.005,
+        tolerance: 0.1,
+        ..Default::default()
+    };
+    let mut seen: Vec<String> = Vec::new();
     let mut i = 0;
-    let value = |i: &mut usize| -> Result<String, String> {
+    let mut options_over = false;
+    let mut refused = Refused::default();
+    // The runtime defines: a name, its value, where it stands and how it was given
+    let mut defines: Vec<(String, i32, usize, String)> = Vec::new();
+    let (mut minimizer, mut algorithm, mut fallbacks) = (String::from("Minuit2"), String::from("Migrad"), Vec::new());
+    // MultiDimFit has an option `-P` of its own. Combine knows its method before it reads that method's options,
+    // from a first reading of the command line with the options every method has
+    let multi = {
+        let (mut k, mut found) = (0, false);
+        while k < args.len() && !found {
+            let word = args[k].as_str();
+            if TEXT_OPTIONS.contains(&word) {
+                k += 2;
+                continue;
+            }
+            found = matches!(word, "-MMultiDimFit" | "--method=MultiDimFit") || (matches!(word, "-M" | "--method") && args.get(k + 1).is_some_and(|m| m == "MultiDimFit"));
+            k += 1;
+        }
+        found
+    };
+    let missing = |name: &str| format!("the required argument for option '{name}' is missing");
+    // The word after an option that takes a value. boost tries it as an option first: a long one that ends in its
+    // `=` stops it there, under the name of the option before; one of the short options is no value; any other
+    // word is
+    let value = |i: &mut usize, name: &str| -> Result<String, String> {
         *i += 1;
-        args.get(*i).cloned().ok_or(format!("{} needs a value", args[*i - 1]))
+        match args.get(*i) {
+            Some(next) if next.len() > 2 && next.starts_with("--") && next.find('=') == Some(next.len() - 1) => Err(nothing_after_equals(name)),
+            Some(next) if SHORT_OPTIONS.contains(&next.as_str()) => Err(missing(name)),
+            Some(next) if multi && next == "-P" && !NUMBERS_OF_EVERY_METHOD.contains(&name) => Err(missing(name)),
+            Some(next) => Ok(next.clone()),
+            None => Err(missing(name)),
+        }
     };
     while i < args.len() {
-        let (flag, inline) = match args[i].split_once('=') {
-            Some((f, v)) if f.starts_with('-') => (f.to_string(), Some(v.to_string())),
-            _ => (args[i].clone(), None),
-        };
-        let val = |i: &mut usize| inline.clone().map(Ok).unwrap_or_else(|| value(i));
-        match flag.as_str() {
-            "-M" | "--method" => o.method = val(&mut i)?,
-            "-d" | "--datacard" => o.card = val(&mut i)?,
-            "-n" | "--name" => o.name = val(&mut i)?,
-            "-m" | "--mass" => o.mass = val(&mut i)?,
-            "-t" | "--toys" => o.toys = val(&mut i)?.parse().map_err(|_| "-t: not a number")?,
-            "-s" | "--seed" => o.seed = val(&mut i)?.parse().map_err(|_| "-s: not a number")?,
-            "-v" => {
-                val(&mut i)?;
+        let word = &args[i];
+        refused.at = i;
+        // boost's rules. After a bare `--` every word is the datacard's, and so is a word that is no option. A
+        // long option has its value after `=` or in the next word; a short one takes the rest of its own word, an
+        // `=` included: `-m125` is the mass 125, `-n=x` the name "=x", and `-m=125` no number
+        if word == "--" && !options_over {
+            options_over = true;
+            i += 1;
+            continue;
+        }
+        let (flag, inline) = if options_over || !word.starts_with('-') || word == "-" {
+            ("--datacard".to_string(), Some(word.clone()))
+        } else if word.starts_with("--") {
+            match word.split_once('=') {
+                Some((f, "")) => return Err(nothing_after_equals(f)),
+                Some((f, v)) => (f.to_string(), Some(v.to_string())),
+                None => (word.clone(), None),
             }
-            "-C" | "--cl" => o.cl = val(&mut i)?.parse().map_err(|_| "--cl: not a number")?,
-            "--expectSignal" => o.expect_signal = val(&mut i)?.parse().map_err(|_| "--expectSignal: not a number")?,
+        } else {
+            let mut letters = word.chars().skip(1);
+            let short = format!("-{}", letters.next().unwrap_or('-'));
+            let rest: String = letters.collect();
+            (short, (!rest.is_empty()).then_some(rest))
+        };
+        let name = long_name(&flag);
+        if seen.iter().any(|s| s == name) && !REPEATABLE.contains(&name) {
+            return Err(format!("option '{name}' cannot be specified more than once"));
+        }
+        seen.push(name.to_string());
+        let val = |i: &mut usize| inline.clone().map(Ok).unwrap_or_else(|| value(i, name));
+        // an option without a value takes none: `--toysFrequentist=0` stops Combine too
+        let bare = || if inline.is_some() { Err(format!("option '{name}' does not take any arguments")) } else { Ok(true) };
+        match name {
+            "--help" => o.help = bare()?,
+            "--method" => o.method = val(&mut i)?,
+            "--datacard" => o.card = val(&mut i)?,
+            "--name" => o.name = val(&mut i)?,
+            "--mass" => o.mass = refused.keep(float("-m", name, &val(&mut i)?)?) as f32,
+            "--toys" => o.toys = i64::from(whole::<i32>(name, &val(&mut i)?)?),
+            "--seed" => o.seed = whole(name, &val(&mut i)?)?,
+            "--cl" => o.cl = refused.keep(single(name, &val(&mut i)?)?),
+            "--expectSignal" => o.expect_signal = Some(refused.keep(single(name, &val(&mut i)?)?)),
             "--run" => o.run = val(&mut i)?,
-            "--noFitAsimov" | "--bypassFrequentistFit" => o.no_fit_asimov = true,
-            "--setParameters" => o.set.extend(pairs(&val(&mut i)?)?),
-            "--freezeParameters" => o.freeze.extend(val(&mut i)?.split(',').map(String::from)),
+            "--noFitAsimov" => o.no_fit_asimov = bare()?,
+            "--bypassFrequentistFit" => o.bypass_frequentist_fit = bare()?,
+            "--setParameters" => o.set = refused.keep(pairs(&val(&mut i)?)),
+            "--freezeParameters" => o.freeze = val(&mut i)?.split(',').filter(|k| !k.is_empty()).map(String::from).collect(),
             "--setParameterRanges" => {
-                for part in val(&mut i)?.split(':') {
-                    let (k, r) = part.split_once('=').ok_or("--setParameterRanges: name=lo,hi")?;
-                    let (a, b) = r.split_once(',').ok_or("--setParameterRanges: name=lo,hi")?;
-                    o.ranges.push((k.into(), a.parse().map_err(|_| "bad range")?, b.parse().map_err(|_| "bad range")?));
-                }
+                let text = val(&mut i)?;
+                let ranges = || -> Result<Vec<(String, f64, f64)>, String> {
+                    let mut ranges = Vec::new();
+                    for part in text.split(':') {
+                        let wrong = || format!("--setParameterRanges {text}: expected name=lo,hi[:name=lo,hi...]");
+                        let (k, r) = part.split_once('=').ok_or_else(wrong)?;
+                        let (a, b) = r.split_once(',').ok_or_else(wrong)?;
+                        let (a, b) = (number(&format!("--setParameterRanges {k}="), a)?, number(&format!("--setParameterRanges {k}="), b)?);
+                        if a > b {
+                            return Err(format!("--setParameterRanges {k}={a},{b}: not a range"));
+                        }
+                        if k == "r" && a < 0.0 {
+                            return Err(format!("--setParameterRanges r={a},{b}: negative signal strengths are not supported yet"));
+                        }
+                        ranges.push((k.into(), a, b));
+                    }
+                    Ok(ranges)
+                };
+                o.ranges.extend(refused.keep(ranges()));
             }
             "--rMin" => {
-                let v: f64 = val(&mut i)?.parse().map_err(|_| "--rMin: not a number")?;
-                if v != 0.0 {
-                    return Err("--rMin other than 0: negative signal strengths are not supported yet".into());
+                let v = refused.keep(single("--rMin", &val(&mut i)?)?);
+                if v < 0.0 {
+                    refused.say(format!("--rMin {}: negative signal strengths are not supported yet", g(v, 6)));
+                }
+                o.r_min = Some(v);
+            }
+            "--rMax" => o.r_max = Some(refused.keep(single("--rMax", &val(&mut i)?)?)),
+            "--algo" => {
+                o.algo = val(&mut i)?;
+                o.algo_given = true;
+                o.algo_long = flag == "--algorithm";
+            }
+            "--points" => {
+                // (an `unsigned int`, into which boost reads `-1` as 4294967295, and `-0` as 0)
+                let text = val(&mut i)?;
+                match text.strip_prefix('-').filter(|m| m.starts_with(|c: char| c.is_ascii_digit())).map(str::parse::<u32>) {
+                    Some(Ok(0)) => o.points = 0,
+                    Some(Ok(_)) => refused.say(format!("--points {text}: out of range")),
+                    _ => o.points = whole::<u32>(name, &text)? as usize,
                 }
             }
-            "--rMax" => {
-                let v: f64 = val(&mut i)?.parse().map_err(|_| "--rMax: not a number")?;
-                o.ranges.push(("r".into(), 0.0, v));
+            "--fixedSignalStrength" => o.fixed_signal = Some(refused.keep(single(name, &val(&mut i)?)?)),
+            "--skipSBFit" => o.skip_sb = bare()?,
+            "--skipBOnlyFit" => o.skip_b = bare()?,
+            "--saveShapes" => o.save_shapes = bare()?,
+            "--saveWithUncertainties" => o.with_uncertainties = bare()?,
+            "--numToysForShapes" => {
+                // (an `int` in Combine, which makes no toy at all for a negative one)
+                let text = val(&mut i)?;
+                o.shape_toys = refused.keep(usize::try_from(whole::<i32>(name, &text)?).map_err(|_| format!("--numToysForShapes {text}: out of range")));
             }
-            "--algo" | "--algorithm" => o.algo = val(&mut i)?,
-            "--points" => o.points = val(&mut i)?.parse().map_err(|_| "--points: not a number")?,
-            "--fixedSignalStrength" => o.fixed_signal = Some(val(&mut i)?.parse().map_err(|_| "not a number")?),
-            "--skipSBFit" => o.skip_sb = true,
-            "--skipBOnlyFit" => o.skip_b = true,
-            "--saveShapes" => o.save_shapes = true,
-            "--saveWithUncertainties" => o.with_uncertainties = true,
-            "--numToysForShapes" => o.shape_toys = val(&mut i)?.parse().map_err(|_| "not a number")?,
-            "--robustHesse" => o.robust_hesse = val(&mut i)? != "0",
-            "--toysFrequentist" | "--toysFreq" => o.toys_frequentist = true,
-            "--deepest" => o.deepest = true,
-            "--noRunawayScan" => o.no_scan = true,
-            f if IGNORED_WITH_VALUE.contains(&f) => {
-                val(&mut i)?;
+            "--robustHesse" => o.robust_hesse = truth(name, &val(&mut i)?)?,
+            "--robustFit" => o.robust_fit = truth(name, &val(&mut i)?)?,
+            "--cminDefaultMinimizerType" => minimizer = val(&mut i)?,
+            "--cminDefaultMinimizerAlgo" => algorithm = val(&mut i)?,
+            "--cminFallbackAlgo" => fallbacks.push(val(&mut i)?),
+            "--toysFrequentist" => o.toys_frequentist = bare()?,
+            "--deepest" => o.deepest = bare()?,
+            "--noRunawayScan" => o.no_scan = bare()?,
+            "--X-rtd" => {
+                // (a value is what C's `atoi` reads of it, and of a define given again the last one counts)
+                let text = val(&mut i)?;
+                let (name, value) = text.split_once('=').unwrap_or((text.as_str(), "1"));
+                defines.retain(|(given, ..)| given != name);
+                defines.push((name.to_string(), atoi(value), refused.at, text.clone()));
             }
-            f if IGNORED_FLAGS.contains(&f) => {}
-            f if f.starts_with('-') => return Err(format!("{f}: not supported; stopping rather than ignoring it")),
-            _ if o.card.is_empty() => o.card = args[i].clone(),
-            _ => return Err(format!("{}: unexpected argument", args[i])),
+            "--rAbsAcc" | "--rRelAcc" | "--cminDefaultMinimizerTolerance" => {
+                // (doubles in Combine)
+                let v = refused.keep(real(name, name, &val(&mut i)?, false)?);
+                match name {
+                    "--rAbsAcc" => o.r_abs_acc = v,
+                    "--rRelAcc" => o.r_rel_acc = v,
+                    _ => o.tolerance = v,
+                }
+            }
+            // Combine's sets of normalisations are RooFit objects, which are not written: said, not passed over
+            "--saveNormalizations" => {
+                bare()?;
+                eprintln!("combine: --saveNormalizations: the norm_prefit, norm_fit_b and norm_fit_s sets are RooFit objects and are not written (--saveShapes writes each process's histogram, whose integral is its normalisation)");
+            }
+            f if IGNORED_FLAGS.contains(&f) => {
+                bare()?;
+            }
+            f => match IGNORED_WITH_VALUE.iter().find(|(known, _)| *known == f) {
+                Some((_, reads)) => inert(f, *reads, &val(&mut i)?)?,
+                None => return Err(format!("{f}: not supported; stopping rather than ignoring it")),
+            },
         }
         i += 1;
     }
-    if o.card.is_empty() {
-        return Err("no datacard: combine -M <method> card.txt".into());
-    }
+    // (Combine checks its minimisers once the line is read and it has its method: `main` stops the run there)
+    o.unknown_minimizer = if known_minimizer(&minimizer, &algorithm) {
+        fallbacks.iter().find_map(|text| fallback(text, &minimizer, &algorithm).err())
+    } else {
+        Some(format!("The combination of minimizer type/algo {minimizer}/{algorithm}, is not recognized. Please set these with --cminDefaultMinimizerType and --cminDefaultMinimizerAlgo"))
+    };
+    // (a line without a datacard: `main`, which looks for the method first, as Combine does)
     if o.card.ends_with(".root") {
-        return Err("a RooWorkspace cannot be read: give the text datacard".into());
+        refused.say("a RooWorkspace cannot be read: give the text datacard".into());
     }
     if o.method.is_empty() {
         o.method = "AsymptoticLimits".into();
     }
+    if o.algo_long && o.method != "GoodnessOfFit" {
+        return Err(format!("unrecognised option '--algorithm' (-M {} takes --algo)", o.method));
+    }
+    if o.r_max.is_some_and(|top| top <= o.r_min.unwrap_or(0.0)) {
+        refused.say(format!("--rMax {}: not above the lower end of r's range, {}", g(o.r_max.unwrap_or(0.0), 6), g(o.r_min.unwrap_or(0.0), 6)));
+    }
+    for (name, value, at, text) in &defines {
+        match runtime_define(name, *value) {
+            // One of the defines that choose how Combine minimises decides what its minimiser has: without the
+            // analytic minimisation the bins' MC-statistics parameters are Minuit's
+            Some(on) => o.no_analytic |= on && name == "MINIMIZER_no_analytic",
+            None => refused.say_at(*at, format!("--X-rtd {text}: not supported; it may change what Combine computes, and is not ignored")),
+        }
+    }
+    o.refused = refused.first.map(|(_, what)| what);
+    if o.seed == -1 {
+        // Combine asks OpenSSL for a seed; the keys of the standard library's hasher are the system's random numbers
+        use std::hash::{BuildHasher, Hasher};
+        o.seed = std::collections::hash_map::RandomState::new().build_hasher().finish() as i32;
+    }
     Ok(o)
 }
 
-/// Freeze parameters and apply `--setParameters`: frozen ones through equal bounds, which every fit respects.
-fn prepared(model: &Model, o: &Options) -> Result<Model, String> {
-    let mut m = model.clone();
-    for (k, v) in &o.set {
-        let at = m.names.iter().position(|n| n == k).ok_or(format!("--setParameters: no parameter {k}"))?;
-        m.initial[at] = *v;
+/// Where a parameter the command line names is in the model. Combine warns about a name it does not know and goes on;
+/// here the run stops, and says so where the name is one Combine would have taken.
+fn parameter(m: &Model, flag: &str, name: &str) -> Result<usize, String> {
+    if let Some(at) = m.names.iter().position(|n| n == name) {
+        return Ok(at);
     }
-    for k in &o.freeze {
-        let at = m.names.iter().position(|n| n == k).ok_or(format!("--freezeParameters: no parameter {k}"))?;
-        m.bounds[at] = (m.initial[at], m.initial[at]);
-    }
-    Ok(m)
+    Err(if name.starts_with("rgx{") || name.starts_with("var{") {
+        format!("{flag} {name}: patterns of names are not supported yet: name each parameter")
+    } else if name == "allConstrainedNuisances" {
+        format!("{flag} {name}: not supported yet: name each parameter")
+    } else if name.starts_with("prop_bin") && m.bb.iter().any(|&b| b) {
+        format!("{flag} {name}: the parameter of a bin's MC statistics (autoMCStats) cannot be set, held or given a range yet")
+    } else {
+        format!("{flag}: no parameter {name}")
+    })
 }
 
+/// The model of the run: with the nuisances' ranges where Combine's method keeps them (`fits` is false), and with
+/// the command line's ranges, values and frozen parameters, applied in Combine's order.
+fn prepared(card: &Datacard, model: &Model, o: &Options, fits: bool) -> Result<Model, String> {
+    // Combine's workspace has every parameter in its range, and there the command line's ranges, values and
+    // constants are set, in this order. A new range leaves the value where it is, inside it or not (RooFit's
+    // setRange); a value set after it moves to the nearer end of the range it is outside of (setVal); a frozen
+    // parameter stays where it is. r's range is the method's own business
+    let mut m = model.with_combine_ranges(card);
+    for (k, lo, hi) in o.ranges.iter().filter(|r| r.0 != m.poi) {
+        let at = parameter(&m, "--setParameterRanges", k)?;
+        m.bounds[at] = (*lo, *hi);
+    }
+    for (k, v) in &o.set {
+        let at = parameter(&m, "--setParameters", k)?;
+        m.initial[at] = v.clamp(m.bounds[at].0, m.bounds[at].1);
+    }
+    let mut frozen = vec![false; m.names.len()];
+    // (r is the methods' own: Significance, AsymptoticLimits and FitDiagnostics let it float whatever the command
+    // line holds, as Combine's do, and the others are stopped in `main`)
+    for k in o.freeze.iter().filter(|k| **k != m.poi) {
+        let at = parameter(&m, "--freezeParameters", k)?;
+        m.bounds[at] = (m.initial[at], m.initial[at]);
+        frozen[at] = true;
+    }
+    if !fits {
+        return Ok(m);
+    }
+    // FitDiagnostics and MultiDimFit then take the range of every Gaussian nuisance that floats away, its own or
+    // the command line's, and that of the bins' parameters
+    let mut free = model.clone();
+    free.initial.clone_from(&m.initial);
+    for (k, &held) in frozen.iter().enumerate() {
+        if held || !free.is_gaussian_nuisance(k) {
+            free.bounds[k] = m.bounds[k];
+        }
+    }
+    // A range of one value is left to a parameter that keeps its range. Minuit holds one it has no error estimate
+    // for, as a frozen one is held. One with an estimate (a constraint gives it) it takes for a parameter it can
+    // move, finds no second derivative for, and gives the fit up: "Fit failed." and "MultiDimFit failed" in Combine
+    for (k, &held) in frozen.iter().enumerate().take(free.names.len() - 1) {
+        let (lo, hi) = free.bounds[k];
+        if lo == hi && !held && !free.constant.contains(&k) && free.constraints.iter().any(|c| c.index == k) {
+            let name = &free.names[k];
+            return Err(format!(
+                "{name} has a constraint and a range of one value, {lo}: the fit of Combine's {} fails with it. Hold the parameter instead: --setParameters {name}={lo} --freezeParameters {name}",
+                o.method
+            ));
+        }
+    }
+    Ok(free)
+}
+
+/// A parameter Combine would not fit: one that floats in `m` and that `--setParameterRanges` has left outside its
+/// range. Combine's variable stays there, and Minuit, which starts every parameter from its error estimate, gets a
+/// step of the wrong sign for one without an estimate: it holds the parameter at the middle of the range through
+/// the first fit and frees it in the next. A nuisance with a Gaussian constraint has an estimate (text2workspace
+/// gives it its width), and Minuit fits it in the range, as it is fitted here. r is the methods' own.
+///
+/// A range of one value holds a parameter that is at that value, as freezing it does. One that is elsewhere it holds
+/// too, by the same step, when the parameter has no estimate. A nuisance with a constraint is then neither held
+/// there nor fitted by Combine (with the background's lnN at 0 and `bk=0.5,0.5` its significance is 4.55754, where
+/// 5.10266 is that of bk held at 0.5 and 3.87398 that of bk fitted).
+fn stranded(m: &Model) -> Result<(), String> {
+    let last = m.names.len() - 1;
+    for k in 0..last {
+        let ((lo, hi), v) = (m.bounds[k], m.initial[k]);
+        if m.constant.contains(&k) || (v >= lo && v <= hi) {
+            continue;
+        }
+        let (name, constrained) = (&m.names[k], m.constraints.iter().any(|c| c.index == k));
+        if lo < hi && !constrained {
+            return Err(format!(
+                "{name} starts at {v}, outside the range given for it ({lo} to {hi}): Combine leaves it there, and its first fit then holds it at the middle of the range, {}, instead of fitting it. Give it a value in the range: --setParameters {name}=<value>",
+                0.5 * (lo + hi)
+            ));
+        }
+        if lo == hi && constrained {
+            return Err(format!(
+                "{name} is at {v}, and the range given for it holds {lo} alone: Combine then neither holds it there nor fits it. Set it to that value, which holds it: --setParameters {name}={lo}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// r's value where the command line leaves it outside its range for a method that fits it from where it is
+/// (MultiDimFit, GoodnessOfFit): Combine starts r at 1, or in the middle of its range once `--rMin` or `--rMax` is
+/// given, and a range of `--setParameterRanges`, which comes after, does not move it. `--setParameters r=` does, and
+/// so does a dataset's signal strength (`-t`); a param line on r gives it an error estimate, with which it is fitted.
+fn r_stranded(model: &Model, o: &Options) -> Result<(), String> {
+    let last = model.names.len() - 1;
+    if o.toys != 0 || o.set.iter().any(|(k, _)| *k == model.poi) || model.constraints.iter().any(|c| c.index == last) {
+        return Ok(());
+    }
+    let (lo, hi) = r_range(model, o);
+    let middle = o.r_min.is_some() || o.r_max.is_some();
+    let v = if middle { 0.5 * (o.r_min.unwrap_or(0.0) + o.r_max.or(model.r_max).unwrap_or(20.0)) } else { 1.0 };
+    if v >= lo && v <= hi {
+        return Ok(());
+    }
+    let why = if middle { " (the middle of the range --rMin and --rMax give)" } else { "" };
+    Err(format!(
+        "r starts at {v}{why}, outside the range of --setParameterRanges ({lo} to {hi}): Combine leaves it there, and its first fit then holds r at the middle of that range, {}, instead of fitting it. Give r a value in the range: --setParameters r=<value>",
+        0.5 * (lo + hi),
+        v = g(v, 6)
+    ))
+}
+
+/// Combine's result file: `mH` with the mass as C's `%g` writes the float, and the seed when the run has toys or a
+/// seed of its own.
 fn file_name(o: &Options, method: &str) -> PathBuf {
     let seed = if o.toys > 0 || o.seed != 123456 { format!("{}.", o.seed) } else { String::new() };
-    PathBuf::from(format!("higgsCombine{}.{method}.mH{}.{seed}root", o.name, o.mass))
+    PathBuf::from(format!("higgsCombine{}.{method}.mH{}.{seed}root", o.name, g(o.mass as f64, 6)))
+}
+
+/// What `$MASS` stands for in the card's shapes lines: Combine hands the float to text2workspace.py as `%f`, which
+/// writes a whole number without a point and anything else as Python writes the number it read back.
+fn mass_text(o: &Options) -> String {
+    let m: f64 = format!("{:.6}", o.mass as f64).parse().unwrap_or(120.0);
+    if m.fract() == 0.0 { format!("{m:.0}") } else { format!("{m}") }
 }
 
 fn preamble(o: &Options) {
@@ -167,7 +758,7 @@ fn preamble(o: &Options) {
 }
 
 fn mh(o: &Options) -> f64 {
-    o.mass.parse().unwrap_or(120.0)
+    o.mass as f64
 }
 
 /// Combine's `limit` tree from its rows: (limit, limitErr, iToy, quantileExpected).
@@ -240,12 +831,87 @@ fn write_result(path: &Path, limit: Tree) -> Result<(), String> {
 fn asymptotic(model: &Model, o: &Options) -> Result<(), String> {
     let observed = matches!(o.run.as_str(), "both" | "observed");
     let expected = matches!(o.run.as_str(), "both" | "blind" | "expected");
-    if !matches!(o.run.as_str(), "both" | "observed" | "blind" | "expected") {
-        return Err(format!("--run {}: expected both, observed, expected or blind", o.run));
+    // (Combine prints a number at any level: the end of a search that has found nothing. The level is a float:
+    // 0.99999998 is 1. And below 1.1e-16 one minus the level is 1, and Combine's searches find nothing either)
+    if !(o.cl > 0.0 && o.cl < 1.0) {
+        return Err(format!("--cl {}: a limit has a confidence level above 0 and below 1", g(o.cl, 6)));
     }
-    let prefit = o.run == "blind" || o.no_fit_asimov;
-    let l = stats::limits(model, o.cl, prefit, observed && o.run != "blind", &crate::quiet)?;
+    if 1.0 - o.cl >= 1.0 {
+        return Err(format!("--cl {}: too near 0 for a limit (one minus the level is 1)", g(o.cl, 6)));
+    }
+    // with -t -1 the data are an Asimov dataset, and the limit is "observed" on it. The fits of r on the data and on
+    // the Asimov dataset stay in r's range, as Combine's do: where the data's best r is beyond it, the limit is
+    // further out than with a range that holds it
+    let mut m = model.clone();
+    with_r_range(&mut m, o);
+    let model = &m;
+    // --bypassFrequentistFit counts as --noFitAsimov here, as in Combine
+    let prefit = o.run == "blind" || o.no_fit_asimov || o.bypass_frequentist_fit;
+    if prefit {
+        // the expected limits are then on a dataset made at the parameters' values as they stand, which here is the
+        // card's: not after a fit has moved them, nor with a nuisance set by hand
+        if o.toys == -1 && o.toys_frequentist && !o.bypass_frequentist_fit {
+            return Err("AsymptoticLimits --run blind or --noFitAsimov with -t -1 --toysFrequentist: not supported yet".into());
+        }
+        if let Some((k, _)) = o.set.iter().find(|(k, _)| model.names.iter().position(|n| n == k).is_some_and(|at| at < model.n_lnn)) {
+            return Err(format!("AsymptoticLimits --run blind or --noFitAsimov with --setParameters {k}: not supported yet"));
+        }
+    }
+    let observed = observed && o.run != "blind";
+    let mut l = stats::limits(model, o.cl, prefit, observed, &crate::quiet)?;
+    if let Some(mut limit) = l.observed {
+        let last = model.names.len() - 1;
+        let best = |m: &Model| -> Result<f64, String> { Ok(fit(m, &[], None, &crate::quiet)?.point[last]) };
+        let at = |r: f64, top: f64| r >= top * (1.0 - 1e-6);
+        let (lo, top) = model.bounds[last];
+        let mut r = best(model)?;
+        // Where Combine's own search for the observed limit ends (`AsymptoticLimits::runLimit`): it looks from the
+        // best r to three of the errors its fit has for r beyond it, takes that end five times to its double, and
+        // where the limit is further still it prints the end, which is no limit. The error is Minuit's, and at
+        // the least a fiftieth of r's range. At an end of a range that the fit would leave it is no measure of
+        // anything: at most the range, and half of it or more where the likelihood is flat across the range
+        // (0.65 to 1 of it in every run of Combine looked at); only at a top that the likelihood falls steeply
+        // towards is it small (b100's 0.036 of the range)
+        let search_ends = |r: f64, top: f64, errors: f64| 32.0 * (r.max(0.0) + 3.0 * errors * (top - lo));
+        // The top of r's range is the one Combine fits the data in: after its search for the expected limits,
+        // where that runs first. It counts where the best r is at the top, and the limit is measured from there,
+        // and where the limit is far above the range
+        let mut reached = top;
+        if o.run == "both" && (at(r, top) || limit > search_ends(r, top, 0.5)) {
+            reached = top_after_expected_search(&stats::asimov_background(model, prefit, &crate::quiet), o)?;
+        }
+        if at(r, top) && reached > top {
+            let mut wide = model.clone();
+            wide.bounds[last].1 = reached;
+            l.observed = stats::limits(&wide, o.cl, prefit, true, &crate::quiet)?.observed;
+            limit = l.observed.unwrap_or(limit);
+            r = best(&wide)?;
+        }
+        let stuck = at(r, reached);
+        let (nearest, furthest) = (search_ends(r, reached, 0.02), search_ends(r, reached, 1.0));
+        let ends = format!("between {} and {} (32 times the sum of the best r and three of the errors its fit has for r)", g(nearest, 6), g(furthest, 6));
+        let search = if limit > furthest {
+            format!(". Combine's own search for the limit ends before it, {ends}, and Combine prints where it ends")
+        } else if limit > search_ends(r, reached, if stuck { 0.02 } else { 0.5 }) {
+            format!(". Combine's own search for the limit ends {ends}, and where that is before the limit Combine prints where it ends")
+        } else {
+            String::new()
+        };
+        let widened = if reached > top { format!(", where Combine's search for the expected limits has taken it from {}", g(top, 6)) } else { String::new() };
+        if stuck && search.is_empty() {
+            eprintln!("combine: the best fit of r is at the top of its range, {}{widened}: the observed limit is measured from there, as Combine's is, and is further out than with a range that holds the best fit (--rMax)", g(reached, 6));
+        } else if stuck {
+            eprintln!(
+                "combine: the best fit of r is at the top of its range, {}{widened}: the observed limit, {}, is measured from there and is further out than with a range that holds the best fit (--rMax){search}",
+                g(reached, 6),
+                g(limit, 6)
+            );
+        } else if !search.is_empty() {
+            eprintln!("combine: the observed limit, {}, is far above r's range, {} to {}{widened} (--rMax){search}", g(limit, 6), g(lo, 6), g(reached, 6));
+        }
+    }
     println!("\n -- AsymptoticLimits ( CLs ) --");
+    let toy = if o.toys == -1 { -1 } else { 0 };
     let mut rows = Vec::new();
     if let Some(v) = l.observed {
         println!("Observed Limit: r < {v:6.4}");
@@ -253,13 +919,125 @@ fn asymptotic(model: &Model, o: &Options) -> Result<(), String> {
     if expected {
         for (q, v) in [0.025f32, 0.16, 0.5, 0.84, 0.975].iter().zip(&l.expected) {
             println!("Expected {:4.1}%: r < {v:6.4}", q * 100.0);
-            rows.push((*v, 0.0, 0, *q));
+            rows.push((*v, 0.0, toy, *q));
         }
     }
     if let Some(v) = l.observed {
-        rows.push((v, 0.0, 0, -1.0));
+        rows.push((v, 0.0, toy, -1.0));
     }
     write_result(&file_name(o, "AsymptoticLimits"), limit_tree(&rows, mh(o), o.seed))
+}
+
+/// The top of r's range when Combine's AsymptoticLimits comes to fit the data. Its search for the expected limits
+/// runs first, takes the top to 1.1 times every r it tries at or beyond it, and the range stays that way
+/// (`AsymptoticLimits::findExpectedLimitFromCrossing`). This is that search on the Asimov dataset `asimov`, step for
+/// step. The median: by steps of a twentieth of the range from 0, halved when a step has come more than halfway to
+/// the level and each time one is past it. The other limits: by bisection, the 2.5% and 16% ones below the median
+/// (from the bottom of the range, and from the limit before), the 84% and 97.5% ones between the limit before and
+/// the median plus two and four of its standard deviations. A search stops within `--rRelAcc` or `--rAbsAcc` of the
+/// crossing, or where the NLL is within a twentieth of the minimiser's tolerance of the level, and one that is
+/// that near before its first step gives Combine no number: the limits end there, and so does the widening. (The
+/// searches below the median try nothing beyond the range. They count where the steps have stopped short of the
+/// median, which they do from a top far below it, `--rMax 0.001`: the relative accuracy is met by the distance
+/// alone, the 2.5% limit is found at that "median", the 16% one has nowhere to go, and the range stays where the
+/// steps left it.)
+fn top_after_expected_search(asimov: &Model, o: &Options) -> Result<f64, String> {
+    let top = asimov.bounds[asimov.names.len() - 1].1;
+    let mut reached = top;
+    let mut p = stats::Profile::new(asimov);
+    let nll0 = p.min_nll;
+    let alpha = 1.0 - o.cl;
+    // the NLL above the best fit where the limit of a quantile is
+    let level = |quantile: f64| 0.5 * (stats::norm_ppf(quantile) + stats::norm_isf(quantile * alpha)).powi(2);
+    let accurate = |r: f64, err: f64| err <= (o.r_rel_acc * r).max(o.r_abs_acc);
+    let close = 0.05 * o.tolerance;
+
+    // the first step is compared with the NLL in the middle of the range, where Combine has put r before it starts,
+    // the nuisances at the best fit
+    let wanted = level(0.5);
+    let mut there = asimov.nll(&asimov.with_value(&p.best.point, &asimov.poi, 0.5 * top)) - nll0;
+    let (mut r, mut err, mut overstepped) = (0.05 * top, top, false);
+    let mut stride = r;
+    let mut stepped = false;
+    // (Combine's loops end by the accuracies alone; these also end where a step no longer moves r, as none does once
+    // the accuracies are 0. The dataset has a median limit, so the steps reach the level)
+    for step in 0.. {
+        if accurate(r, err) {
+            break;
+        }
+        if step == 100_000_000 {
+            return Err(format!("the search for the expected limits has not reached the median in {step} steps of {} from the top of r's range, {}", g(0.05 * top, 6), g(top, 6)));
+        }
+        if r >= reached {
+            reached = 1.1 * r;
+        }
+        let here = p.nll(r) - nll0;
+        stepped = true;
+        if (here - wanted).abs() < close {
+            break;
+        }
+        let from = r;
+        if here < wanted {
+            if wanted - here < 0.5 * (wanted - there).abs() {
+                stride *= 0.5;
+            }
+            r += stride;
+        } else {
+            stride *= 0.5;
+            overstepped = true;
+            r -= stride;
+        }
+        if overstepped {
+            err = stride;
+        }
+        there = here;
+        if r == from {
+            break;
+        }
+    }
+    if !stepped {
+        return Ok(reached);
+    }
+    let median = r;
+    let sigma = median / stats::norm_isf(0.5 * alpha);
+    {
+        // a limit, or none where the search has made no step
+        let mut bisect = |quantile: f64, mut lo: f64, mut hi: f64| {
+            let wanted = level(quantile);
+            let (mut r, mut err) = (0.5 * (lo + hi), 0.5 * (hi - lo));
+            let mut stepped = false;
+            while !accurate(r, err) {
+                if r >= reached {
+                    reached = 1.1 * r;
+                }
+                let here = p.nll(r) - nll0;
+                stepped = true;
+                if (here - wanted).abs() < close {
+                    break;
+                }
+                if here < wanted {
+                    lo = r;
+                } else {
+                    hi = r;
+                }
+                let from = r;
+                (r, err) = (0.5 * (lo + hi), 0.5 * (hi - lo));
+                if r == from {
+                    break;
+                }
+            }
+            stepped.then_some(r)
+        };
+        let bottom = asimov.bounds[asimov.names.len() - 1].0;
+        let mut the_rest = || {
+            let lowest = bisect(0.025, bottom, median)?;
+            bisect(0.16, lowest, median)?;
+            let above = bisect(0.84, median, median + 2.0 * sigma)?;
+            bisect(0.975, above, median + 4.0 * sigma)
+        };
+        the_rest();
+    }
+    Ok(reached)
 }
 
 fn significance(model: &Model, o: &Options) -> Result<(), String> {
@@ -267,32 +1045,132 @@ fn significance(model: &Model, o: &Options) -> Result<(), String> {
         return Err("Significance with -t N (N > 0) is not supported yet".into());
     }
     let asimov = o.toys == -1;
-    let s = stats::significance(model, asimov, o.expect_signal, &crate::quiet);
+    let s = stats::significance(model, false, 0.0, &crate::quiet);
     println!("\n -- Significance -- ");
     println!("Significance: {}", g(s.significance, 6));
     let row = (s.significance, 0.0, if asimov { -1 } else { 0 }, -1.0);
     write_result(&file_name(o, "Significance"), limit_tree(&[row], mh(o), o.seed))
 }
 
-/// The data this run fits: the observed counts, or an Asimov dataset with `-t -1`.
+/// r's range when a method starts: Combine's 0 to 20 or the range a param line on r gives it, then `--rMin` and
+/// `--rMax`, then the last `r=` of `--setParameterRanges`, which Combine applies after the two whatever the order on
+/// the command line.
+fn r_range(model: &Model, o: &Options) -> (f64, f64) {
+    match o.ranges.iter().rev().find(|r| r.0 == model.poi) {
+        Some(r) => (r.1, r.2),
+        None => (o.r_min.unwrap_or(0.0), o.r_max.or(model.r_max).unwrap_or(20.0)),
+    }
+}
+
+/// The signal strength a dataset is generated at (`-t`): `--expectSignal`, without it the r of `--setParameters`,
+/// and 0 with neither. A value outside r's range is moved to the range's nearer end, as RooFit moves the value
+/// Combine gives its variable: the dataset is then not the one asked for, and a line says so.
+fn generated_signal(model: &Model, o: &Options) -> f64 {
+    let set = o.set.iter().rev().find(|(k, _)| *k == model.poi).map(|(_, v)| *v);
+    let asked = o.expect_signal.or(set).unwrap_or(0.0);
+    let (lo, top) = r_range(model, o);
+    let r = asked.clamp(lo, top);
+    // (an end of the range is a float, and `--expectSignal 0.7` is at the top of `--rMax 0.7`, as it is in Combine,
+    // which keeps both as floats)
+    if r as f32 != asked as f32 {
+        eprintln!(
+            "combine: a signal strength of {} is outside r's range, {} to {}: the dataset is generated at r = {}, as Combine's is (--rMax and --setParameterRanges r=lo,hi set the range)",
+            // (the float Combine has, as short as it reads back: 20.000002 is outside a range that ends at 20)
+            if (asked as f32).abs() < 1e9 { (asked as f32).to_string() } else { format!("{:e}", asked as f32) },
+            g(lo, 6),
+            g(top, 6),
+            g(r, 6)
+        );
+    }
+    r
+}
+
+/// The model holding the dataset of the run: the data, or with `-t -1` an Asimov dataset at `generated_signal`, made
+/// at the parameters' values as they stand, or with `--toysFrequentist` at a fit of the nuisances to the data, whose
+/// values the global observables then take and the run starts from (Combine's snapshot holds them);
+/// `--bypassFrequentistFit` leaves that fit out, and the observables take the values the nuisances have.
 fn dataset(model: &Model, o: &Options) -> Result<Model, String> {
     match o.toys {
         0 => Ok(model.clone()),
-        -1 => Ok(stats::asimov_signal(model, o.expect_signal)),
+        -1 => {
+            let r = generated_signal(model, o);
+            if !o.toys_frequentist || o.bypass_frequentist_fit {
+                let at = model.with_value(&model.initial, &model.poi, r);
+                // --toysFrequentist without its fit: the global observables still move to the nuisances' values,
+                // which are the card's (a gmN parameter starts at N + 1, and its observable goes there from N)
+                let gobs = o.toys_frequentist.then(|| {
+                    let mut gobs = model.gobs.clone();
+                    for k in model.constraints.iter().map(|c| c.index).chain(model.poisson.iter().copied()) {
+                        gobs[k] = model.initial[k].clamp(model.gobs_bounds[k].0, model.gobs_bounds[k].1);
+                    }
+                    gobs
+                });
+                return Ok(model.with_data(Some(model.bin_yields(&at, true)), gobs, None));
+            }
+            let (mut asimov, fitted) = stats::asimov_fitted(model, r)?;
+            let last = asimov.names.len() - 1;
+            asimov.initial[..last].copy_from_slice(&fitted.point[..last]);
+            Ok(asimov)
+        }
         _ => Err(format!("{} with -t {}: not supported yet", o.method, o.toys)),
     }
 }
 
-/// Where the profile likelihood in r rises by 0.5 on either side of its minimum (r >= 0), as distances from `r_hat`,
-/// the best fit they are quoted with. The crossings are looked for from the profile's own best fit, which is another
-/// r than `r_hat` when the likelihood is flat between them (two parameters that scale the same yield, one of them
-/// in a range): the distances are then those of the same two crossings.
-fn r_interval(model: &Model, r_hat: f64) -> Result<(f64, f64), String> {
+/// Whether Combine's minimiser has nothing but r in a fit: there is no nuisance, or every one is held. The bins'
+/// MC-statistics parameters are not the minimiser's, which Combine minimises analytically, unless that is switched
+/// off (`--X-rtd MINIMIZER_no_analytic`). `fitted` are the names of the fit's free parameters.
+fn only_r_floats(model: &Model, o: &Options, fitted: &[String]) -> bool {
+    let bins = o.no_analytic && model.bb.contains(&true);
+    !bins && !fitted.iter().any(|n| *n != model.poi && model.bounds[model.index(n)].0 < model.bounds[model.index(n)].1)
+}
+
+/// What `--robustFit 1` leaves of r's interval where nothing but r is fitted. Combine's search for each end starts
+/// with a minimisation at the best fit with r held, and its minimiser fails where it has nothing to minimise
+/// ("Minimization failed at r = 2"): no end is found, and FitDiagnostics and MultiDimFit then give the distance to
+/// each end of r's range, as they do for any interval that was not found.
+const ROBUST_FIT_UNFOUND: &str = "combine: --robustFit: nothing but r is fitted, and Combine's search for the ends of r's interval fails then (its minimiser has nothing to minimise with r held): r's interval is the distance to each end of its range, as Combine's is; run without --robustFit for the 68% interval";
+
+/// The error level `FitterAlgoBase::doFit` asks its minimiser for: half the quantile of a chi-square that leaves 0.32
+/// above it, 0.494473. Its 68% is 0.68, where a rise of 0.5 has one standard deviation, 0.6827.
+fn level_68() -> f64 {
+    0.5 * stats::norm_isf(0.16).powi(2)
+}
+
+/// Minuit's error level in the fits of FitDiagnostics and MultiDimFit: the rise of the NLL its errors stand for,
+/// and the one Minos looks for. Combine asks for `level_68`, as a float, and makes its minimiser anew for every
+/// step it takes with it (the fit, Hesse, Minos), so that the level is RooFit's own for a likelihood, 0.5, after
+/// all. The minimiser is only made anew to switch the analytic minimisation of the bins' MC-statistics parameters
+/// on and off (`CascadeMinimizer::improve`, `hesse`, `minos`): with `--X-rtd MINIMIZER_no_analytic` it stays, and
+/// the level with it, whether the card has such parameters or not.
+fn minuit_level(o: &Options) -> f64 {
+    if o.no_analytic {
+        f64::from(level_68() as f32)
+    } else {
+        0.5
+    }
+}
+
+/// The rise of the NLL at the ends of r's 68% interval: Minuit's level where Minos looks for them, and `level_68`
+/// where Combine looks itself (`--robustFit 1`; `FitterAlgoBase::doFit` adds it to the NLL of the best fit). At
+/// 0.494473 the interval is 0.55% narrower for a parabola than at 0.5.
+fn interval_rise(o: &Options) -> f64 {
+    if o.robust_fit {
+        level_68()
+    } else {
+        minuit_level(o)
+    }
+}
+
+/// Where the profile likelihood in r rises by `rise` on either side of its minimum (r >= 0), as distances from
+/// `r_hat`, the best fit they are quoted with. The crossings are looked for from the profile's own best fit, which
+/// is another r than `r_hat` when the likelihood is flat between them (two parameters that scale the same yield,
+/// one of them in a range): the distances are then those of the same two crossings.
+fn r_interval(model: &Model, r_hat: f64, rise: f64) -> Result<(f64, f64), String> {
     let mut p = stats::Profile::new(model);
     let best = p.best_r;
     let below = |x: f64| (r_hat - x).max(0.0);
     let above = |x: f64| (x - r_hat).max(0.0);
-    let mut f = |r: f64| p.q(r) - 1.0;
+    let mut f = |r: f64| p.q(r) - 2.0 * rise;
     let lo = if best > 0.0 && f(0.0) > 0.0 { brentq(&mut f, 0.0, best, 1e-6, 1e-6, 100)? } else { 0.0 };
     let top = model.bounds[model.names.len() - 1].1;
     if best >= top {
@@ -319,11 +1197,13 @@ enum Param {
     Bin(usize),
 }
 
-/// One nuisance of Combine's trees: its name, where its value is, and whether it has a global observable.
+/// One nuisance of Combine's trees: its name, where its value is, whether it has a global observable, and whether
+/// the command line holds it (`--freezeParameters`): Combine's trees then have its observable and not its value.
 struct Nuisance {
     name: String,
     param: Param,
     constrained: bool,
+    frozen: bool,
 }
 
 /// Whether Combine keeps the card's cell `c`: its rate is not 0 (a gmN factor on it makes it 1e-6, so it stays).
@@ -350,24 +1230,24 @@ fn tree_nuisances(card: &Datacard, m: &Model) -> Vec<Nuisance> {
             continue;
         }
         let flat = ln.is_some_and(|l| l.flat) || shape.is_some_and(|s| s.kind == "shapeU");
-        out.push(Nuisance { name: name.clone(), param: Param::Model(k), constrained: param_line || !flat });
+        out.push(Nuisance { name: name.clone(), param: Param::Model(k), constrained: param_line || !flat, frozen: false });
     }
     for j in 0..m.bins.len() {
         if m.bb[j] {
             let (bin, ch) = (&m.bins[j], &m.channel_of[j]);
             let i = if bin == ch { 0 } else { bin.rsplit("__b").next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(1) - 1 };
-            out.push(Nuisance { name: format!("prop_bin{ch}_bin{i}"), param: Param::Bin(j), constrained: true });
+            out.push(Nuisance { name: format!("prop_bin{ch}_bin{i}"), param: Param::Bin(j), constrained: true, frozen: false });
         }
         for st in m.cell_stats.iter().filter(|st| m.cell_bin[st.cell] == j) {
-            out.push(Nuisance { name: m.names[st.param].clone(), param: Param::Model(st.param), constrained: true });
+            out.push(Nuisance { name: m.names[st.param].clone(), param: Param::Model(st.param), constrained: true, frozen: false });
         }
     }
     out
 }
 
 /// The nuisance branches of a tree, as Combine lays them out: every global observable (`<name>_In`), then every
-/// nuisance, from the parameter values `point` and the Barlow-Beeston-lite values `x`; `None`: a fit that did not run,
-/// whose branches Combine leaves at -999.
+/// nuisance that is not frozen, from the parameter values `point` and the Barlow-Beeston-lite values `x`; `None`: a
+/// fit that did not run, whose branches Combine leaves at -999.
 fn nuisance_columns(nuisances: &[Nuisance], m: &Model, values: Option<(&[f64], &[f64])>) -> Vec<(String, Column)> {
     let mut b: Vec<(String, Column)> = Vec::new();
     for n in nuisances.iter().filter(|n| n.constrained) {
@@ -378,7 +1258,7 @@ fn nuisance_columns(nuisances: &[Nuisance], m: &Model, values: Option<(&[f64], &
         };
         b.push((format!("{}_In", n.name), Column::F64(vec![g])));
     }
-    for n in nuisances {
+    for n in nuisances.iter().filter(|n| !n.frozen) {
         let v = match (values, n.param) {
             (None, _) => -999.0,
             (Some((point, _)), Param::Model(k)) => point[k],
@@ -411,18 +1291,22 @@ fn fit_header(status: i32, poi: (f64, f64, f64, f64), numbadnll: i32, nll_min: f
 /// between the values one standard deviation of the angle either side, the upper side counting as the whole range
 /// above one radian (`MnUserTransformation::Int2extError`). Off the limits the angle's standard deviation is the
 /// parameter's, `sigma`, over the slope of the transformation. On a limit that slope is 0, and the angle's variance
-/// comes from the slope of the NLL in the parameter, `slope`: 2 / (|slope| (hi - lo)).
-fn minuit_error(value: f64, (lo, hi): (f64, f64), sigma: f64, slope: Option<f64>) -> f64 {
+/// comes from the slope of the NLL in the parameter, `slope`: 2 / (|slope| (hi - lo)). A standard deviation is that
+/// of a rise of 0.5; Minuit's error is the one of its error level, `level` (`minuit_level`), the square root of
+/// twice the level times as large, in the angle.
+fn minuit_error(value: f64, (lo, hi): (f64, f64), sigma: f64, slope: Option<f64>, level: f64) -> f64 {
     let range = hi - lo;
+    let scale = (2.0 * level).sqrt();
     if !range.is_finite() {
-        return sigma;
+        return sigma * scale;
     }
     let angle = (2.0 * (value - lo) / range - 1.0).clamp(-1.0, 1.0).asin();
     let at = |a: f64| lo + 0.5 * range * (a.sin() + 1.0);
-    let step = match slope {
-        Some(g) => (2.0 / (g.abs() * range)).sqrt(),
-        None => sigma / (0.5 * range * angle.cos()),
-    };
+    let step = scale
+        * match slope {
+            Some(g) => (2.0 / (g.abs() * range)).sqrt(),
+            None => sigma / (0.5 * range * angle.cos()),
+        };
     if !step.is_finite() {
         return range;
     }
@@ -430,21 +1314,32 @@ fn minuit_error(value: f64, (lo, hi): (f64, f64), sigma: f64, slope: Option<f64>
     0.5 * (up + (at(angle - step) - value).abs())
 }
 
-/// One fit tree: the fit's status and every nuisance with its global observable.
-fn fit_tree(name: &str, model: &Model, nuisances: &[Nuisance], r: &FitResult, nll0: f64, poi: (f64, f64, f64, f64), nll_ratio: Option<f64>) -> Tree {
-    let mut b = fit_header(if r.converged { 0 } else { -1 }, poi, 0, r.nll - nll0, nll_ratio);
-    // the Barlow-Beeston parameters, at their best values for this fit
-    let (_, x) = model.expected(&r.point);
-    b.extend(nuisance_columns(nuisances, model, Some((&r.point, &x))));
-    Tree::new(name, b)
+/// A fit tree's columns: its header, then the nuisances'. A nuisance of the name of a header column is left to the
+/// header: with a `param` line on r Combine writes a second branch `r` of the same value, which a tree cannot be
+/// asked for by name; `r_In` is written.
+fn with_header(mut header: Vec<(String, Column)>, nuisances: Vec<(String, Column)>) -> Vec<(String, Column)> {
+    for column in nuisances {
+        if !header.iter().any(|(name, _)| *name == column.0) {
+            header.push(column);
+        }
+    }
+    header
 }
 
-/// The tree of a fit skipped (`--skipBOnlyFit`, `--skipSBFit`), filled as Combine fills it: status, numbadnll and
-/// nll_min -1, r at its value for that fit, its errors 0, every nuisance and global observable -999.
-fn skipped_tree(name: &str, model: &Model, nuisances: &[Nuisance], r: f64, nll_ratio: Option<f64>) -> Tree {
-    let mut b = fit_header(-1, (r, 0.0, 0.0, 0.0), -1, -1.0, nll_ratio);
-    b.extend(nuisance_columns(nuisances, model, None));
-    Tree::new(name, b)
+/// One fit tree: the fit's status and every nuisance with its global observable.
+fn fit_tree(name: &str, model: &Model, nuisances: &[Nuisance], r: &FitResult, nll0: f64, poi: (f64, f64, f64, f64), nll_ratio: Option<f64>) -> Tree {
+    let header = fit_header(if r.converged { 0 } else { -1 }, poi, 0, r.nll - nll0, nll_ratio);
+    // the Barlow-Beeston parameters, at their best values for this fit
+    let (_, x) = model.expected(&r.point);
+    Tree::new(name, with_header(header, nuisance_columns(nuisances, model, Some((&r.point, &x)))))
+}
+
+/// The tree of a fit that gave no result, filled as Combine fills it: status and numbadnll -1, r at its value for
+/// that fit, its errors 0, every nuisance and global observable -999. `nll_min` is -1 for a fit skipped
+/// (`--skipBOnlyFit`, `--skipSBFit`), and where the NLL ended for a fit in which nothing floats.
+fn unfitted_tree(name: &str, model: &Model, nuisances: &[Nuisance], r: f64, nll_min: f64, nll_ratio: Option<f64>) -> Tree {
+    let header = fit_header(-1, (r, 0.0, 0.0, 0.0), -1, nll_min, nll_ratio);
+    Tree::new(name, with_header(header, nuisance_columns(nuisances, model, None)))
 }
 
 /// A channel of the shapes directories, as Combine lays it out.
@@ -618,16 +1513,17 @@ pub fn runaway_scan(model: &Model, fixed: &[(String, f64)], best: &FitResult) ->
     found.into_iter().max_by(|a, b| a.2.total_cmp(&b.2)).map(|f| (model.names[f.0].clone(), f.1, f.2, f.3))
 }
 
-/// r's range in the fitting methods: Combine's default [0, 20], or `--rMax`. (Limits and significance widen it, as Combine does.)
+/// r in its range (`r_range`) for the fits of a method, and starting inside it. (Limits and significance go beyond
+/// it, as Combine's do.) A range from above 0 is the grid's alone, which `main` sees to.
 fn with_r_range(model: &mut Model, o: &Options) {
     let last = model.names.len() - 1;
-    let hi = o.ranges.iter().find(|r| r.0 == "r").map_or(20.0, |r| r.2);
-    model.bounds[last] = (0.0, hi);
-    model.initial[last] = model.initial[last].min(hi);
+    let (lo, hi) = r_range(model, o);
+    model.bounds[last] = (lo, hi);
+    model.initial[last] = model.initial[last].clamp(lo, hi);
 }
 
 fn fit_diagnostics(model: &Model, o: &Options) -> Result<(), String> {
-    let mut m = dataset(model, o)?;
+    let mut m = model.clone();
     with_r_range(&mut m, o);
     let toys = if o.save_shapes && o.with_uncertainties { o.shape_toys } else { 0 };
     // the second well autoMCStats can open: always looked for and reported; --deepest fits from it
@@ -647,18 +1543,33 @@ fn fit_diagnostics(model: &Model, o: &Options) -> Result<(), String> {
     if let Some(p) = deep_start {
         m.initial = p;
     }
-    let mut diag = crate::diagnostics::fit_diagnostics_with(&m, toys, o.seed as u64, o.skip_sb, o.robust_hesse, &crate::quiet)?;
+    // (Minuit's covariance, from which Combine draws the uncertainties of the yields, is the fit's times twice
+    // Minuit's error level; the covariance of the robust Hesse is its own)
+    let drawn = if o.robust_hesse { 1.0 } else { 2.0 * minuit_level(o) };
+    let mut diag = crate::diagnostics::fit_diagnostics_scaled(&m, toys, o.seed as u64, o.skip_sb, o.robust_hesse, drawn, &crate::quiet)?;
     if o.deepest {
         // pre-fit means the card's nominal point, wherever the fit started
         diag.prefit = crate::diagnostics::fit_diagnostics_with(&nominal_model, toys, o.seed as u64, true, false, &crate::quiet)?.prefit;
     }
     let m = nominal_model;
     let card = crate::read(&o.card).map_err(|e| e.to_string())?;
-    let nuisances = tree_nuisances(&card, &m);
-    let nll0 = m.nll_prefit(&m.nominal(0.0));
+    let mut nuisances = tree_nuisances(&card, &m);
+    // Combine makes its pre-fit shapes when the card has a constrained nuisance, held or not
+    let has_prefit = nuisances.iter().any(|n| n.constrained);
+    for n in &mut nuisances {
+        n.frozen = o.freeze.contains(&n.name);
+    }
+    // nll_min is measured from where the run starts: the values of --setParameters, r = 0
+    let nll0 = m.nll_prefit(&m.with_value(&m.initial, &m.poi, 0.0));
     let fb = &diag.fit_b.result;
+    // A background-only fit in which nothing floats (no nuisance, or every one frozen; the bins' MC-statistics
+    // parameters are not the minimiser's, unless Combine is told to minimise them itself) is no fit to Combine's
+    // minimiser: its tree is that of a failed fit, with the NLL where it is, and the file has no shapes_fit_b
+    let b_unfitted = !o.skip_b && only_r_floats(&m, o, &fb.names);
     let mut trees = vec![if o.skip_b {
-        skipped_tree("tree_fit_b", &m, &nuisances, 0.0, None)
+        unfitted_tree("tree_fit_b", &m, &nuisances, 0.0, -1.0, None)
+    } else if b_unfitted {
+        unfitted_tree("tree_fit_b", &m, &nuisances, 0.0, fb.nll - nll0, None)
     } else {
         fit_tree("tree_fit_b", &m, &nuisances, fb, nll0, (0.0, 0.0, 0.0, 0.0), None)
     }];
@@ -672,8 +1583,25 @@ fn fit_diagnostics(model: &Model, o: &Options) -> Result<(), String> {
         // there, or on a bound itself from the slope of the NLL
         let sigma = crate::diagnostics::full_covariance(&m, &fs.result)[(last, last)].sqrt();
         let slope = if fs.result.at_bound.contains(&m.poi) { Some(m.nll_and_grad(&fs.result.point).1[last]) } else { None };
-        let r_err = if fs.result.names.contains(&m.poi) { minuit_error(r_hat, m.bounds[last], sigma, slope) } else { 0.0 };
-        let (lo, hi) = r_interval(&m, r_hat)?;
+        // (--robustHesse gives r the error of its own covariance, on a bound too, without Minuit's transformation)
+        let r_err = match fs.result.names.iter().position(|n| *n == m.poi) {
+            None => 0.0,
+            Some(at) if o.robust_hesse => fs.result.errors[at],
+            Some(_) => minuit_error(r_hat, m.bounds[last], sigma, slope, minuit_level(o)),
+        };
+        // Combine's robust Hesse puts a fit result of its own in the place of the fit's, and that one has no
+        // interval of r: FitDiagnostics then reports the distances to the ends of r's range. So it does where the
+        // robust fit finds no end (`ROBUST_FIT_UNFOUND`)
+        let unfound = o.robust_fit && only_r_floats(&m, o, &fs.result.names);
+        let (lo, hi) = if o.robust_hesse {
+            eprintln!("combine: --robustHesse: r's interval is the distance to each end of its range, as Combine's is then (its robust Hesse result has no interval); run without --robustHesse for the 68% interval");
+            (r_hat - m.bounds[last].0, m.bounds[last].1 - r_hat)
+        } else if unfound {
+            eprintln!("{ROBUST_FIT_UNFOUND}");
+            (r_hat - m.bounds[last].0, m.bounds[last].1 - r_hat)
+        } else {
+            r_interval(&m, r_hat, interval_rise(o))?
+        };
         println!("Best fit r: {}  {}/+{}  (68% CL)", g(r_hat, 6), g(-lo, 6), g(hi, 6));
         // with the background-only fit skipped, Combine subtracts its unset NLL, -1
         let ratio = if o.skip_b { fs.result.nll - nll0 + 1.0 } else { fs.result.nll - fb.nll };
@@ -681,22 +1609,30 @@ fn fit_diagnostics(model: &Model, o: &Options) -> Result<(), String> {
         rows.push((r_hat, 0.0, toy, 0.5f32));
         rows.push((r_hat - lo, 0.0, toy, 0.16));
         rows.push((r_hat + hi, 0.0, toy, 0.84));
-        rows.push((r_hat, hi.max(lo).max(r_err), toy, -1.0));
+        rows.push((r_hat, if o.robust_hesse || unfound { r_err } else { hi.max(lo).max(r_err) }, toy, -1.0));
     } else {
         println!("Done with the background-only fit (r = 0)");
-        trees.push(skipped_tree("tree_fit_sb", &m, &nuisances, 1.0, Some(-1.0)));
+        trees.push(unfitted_tree("tree_fit_sb", &m, &nuisances, 1.0, -1.0, Some(-1.0)));
     }
-    // the pre-fit tree: every nuisance at its starting value
+    // the pre-fit tree: every nuisance at its starting value. Without a nuisance Combine's has no branch, which
+    // cannot be written: the file is then without the tree
     let zeros = vec![0.0; m.bins.len()];
-    trees.push(Tree::new("tree_prefit", nuisance_columns(&nuisances, &m, Some((&m.initial, &zeros)))));
+    let prefit = nuisance_columns(&nuisances, &m, Some((&m.initial, &zeros)));
+    if prefit.is_empty() {
+        eprintln!("{}: no nuisance parameter: Combine's tree_prefit has no branch then, and is not written", o.card);
+    } else {
+        trees.push(Tree::new("tree_prefit", prefit));
+    }
     let mut dirs = Vec::new();
     if o.save_shapes {
         let channels = shape_channels(&card, &m);
         if card.shapes.is_empty() {
             eprintln!("{}: a counting card (no shapes line): the shapes directories are empty, as Combine's. With a line `shapes * * FAKE` each channel is a shape of one bin.", o.card);
         }
-        dirs.push(("shapes_prefit", shapes_dir(&m, &channels, &diag.prefit, o.with_uncertainties)));
-        if !o.skip_b {
+        if has_prefit {
+            dirs.push(("shapes_prefit", shapes_dir(&m, &channels, &diag.prefit, o.with_uncertainties)));
+        }
+        if !o.skip_b && !b_unfitted {
             dirs.push(("shapes_fit_b", shapes_dir(&m, &channels, &diag.fit_b.yields, o.with_uncertainties)));
         }
         if let Some(fs) = &diag.fit_s {
@@ -718,22 +1654,35 @@ fn mdf_tree(rows: &[(f32, f32, f32)], o: &Options, toy: i32) -> Tree {
 }
 
 fn multidimfit(model: &Model, o: &Options) -> Result<(), String> {
-    let m = dataset(model, o)?;
+    r_stranded(model, o)?;
+    let mut m = model.clone();
+    with_r_range(&mut m, o);
     let toy = if o.toys == -1 { -1 } else { 0 };
+    println!("Doing initial fit: ");
     let mut p = stats::Profile::new(&m);
     let best = p.best_r;
     let mut rows = vec![(best as f32, 0.0f32, -1.0f32)];
     match if o.algo.is_empty() { "none" } else { o.algo.as_str() } {
-        "none" => {}
+        "none" => {
+            println!("\n --- MultiDimFit ---\nbest fit parameter values: ");
+            println!("   r :  {best:+8.3}");
+        }
         "singles" => {
-            let (lo, hi) = r_interval(&m, best)?;
+            let (lo, hi) = if o.robust_fit && only_r_floats(&m, o, &p.best.names) {
+                eprintln!("{ROBUST_FIT_UNFOUND}");
+                let (bottom, top) = m.bounds[m.index(&m.poi)];
+                (best - bottom, top - best)
+            } else {
+                r_interval(&m, best, interval_rise(o))?
+            };
             println!("\n --- MultiDimFit ---\nbest fit parameter values and profile-likelihood uncertainties: ");
-            println!("   r :    {:+.3}   {:.3}/{:+.3} (68%)", best, -lo, hi);
+            println!("   r :  {:+8.3}   {:+6.3}/{:+6.3} (68%)", best, -lo, hi);
             rows.push(((best - lo) as f32, 0.0, -0.32));
             rows.push(((best + hi) as f32, 0.0, 0.32));
         }
         "grid" => {
-            let (a, b) = o.ranges.iter().find(|r| r.0 == "r").map_or((0.0, 20.0), |r| (r.1, r.2));
+            // the points are in r's range, and so is the best fit they are measured from
+            let (a, b) = r_range(&m, o);
             for i in 0..o.points {
                 let x = a + (i as f64 + 0.5) * (b - a) / o.points as f64;
                 let d = 0.5 * p.q(x);
@@ -745,15 +1694,48 @@ fn multidimfit(model: &Model, o: &Options) -> Result<(), String> {
     write_result(&file_name(o, "MultiDimFit"), mdf_tree(&rows, o, toy))
 }
 
-/// The saturated test statistic of a dataset.
+/// The saturated test statistic of a dataset: twice the NLL of the best fit above that of the saturated model, whose
+/// bins expect what they hold. Combine keeps the constraints in the saturated model and minimises it too
+/// (`GoodnessOfFit::runSaturatedModel`): each constraint is there as near to its observable as its parameter can
+/// come, which is at it unless the parameter is held (frozen, constant, the signal strength of
+/// `--fixedSignalStrength`) or its range ends before it. What a held parameter's constraint adds, it adds to both.
 fn saturated(m: &Model, fixed: &[(String, f64)]) -> Result<f64, String> {
     let f = fit(m, fixed, None, &crate::quiet)?;
     let sat: f64 = m.n_obs.iter().map(|&n| if n > 0.0 { n - n * n.ln() } else { 0.0 }).sum();
-    let constraints: f64 = m.poisson.iter().map(|&k| {
-        let g = m.gobs[k];
-        if g > 0.0 { g - g * g.ln() } else { 0.0 }
-    }).sum();
+    let nearest = |k: usize| {
+        if let Some((_, v)) = fixed.iter().find(|(name, _)| *name == m.names[k]) {
+            return *v;
+        }
+        if m.constant.contains(&k) {
+            return m.initial[k];
+        }
+        m.gobs[k].clamp(m.bounds[k].0, m.bounds[k].1)
+    };
+    let mut constraints = 0.0;
+    for &k in &m.poisson {
+        let (g, v) = (m.gobs[k], nearest(k));
+        constraints += if v > 0.0 { v - g * v.ln() } else { v };
+    }
+    for c in &m.constraints {
+        let d = nearest(c.index) - m.gobs[c.index];
+        let sigma = if d >= 0.0 { c.sigma_up } else { c.sigma_down };
+        constraints += 0.5 * (d / sigma).powi(2);
+    }
     Ok(2.0 * (f.nll - sat - constraints))
+}
+
+/// A draw inside lo..hi (the ends count with `closed`): drawn again while it is outside, and after 100,000 draws
+/// moved to the nearer end.
+fn within(lo: f64, hi: f64, closed: bool, mut draw: impl FnMut() -> f64) -> f64 {
+    let inside = |v: f64| if closed { v >= lo && v <= hi } else { v > lo && v < hi };
+    let mut v = draw();
+    for _ in 0..100_000 {
+        if inside(v) {
+            return v;
+        }
+        v = draw();
+    }
+    v.clamp(lo, hi)
 }
 
 /// A Poisson draw (inversion below 30, the normal approximation with continuity above is not exact: PTRS there).
@@ -797,7 +1779,14 @@ fn goodness_of_fit(model: &Model, o: &Options) -> Result<(), String> {
     if o.algo != "saturated" {
         return Err(format!("GoodnessOfFit --algo {:?}: only saturated is supported yet", o.algo));
     }
+    // r stays in its range in these fits too
+    let mut m = model.clone();
+    with_r_range(&mut m, o);
+    let model = &m;
     let fixed: Vec<(String, f64)> = o.fixed_signal.map(|r| vec![(model.poi.clone(), r)]).unwrap_or_default();
+    if fixed.is_empty() {
+        r_stranded(model, o)?;
+    }
     if o.toys == 0 {
         let t = saturated(model, &fixed)?;
         println!("\n --- GoodnessOfFit --- ");
@@ -805,27 +1794,44 @@ fn goodness_of_fit(model: &Model, o: &Options) -> Result<(), String> {
         return write_result(&file_name(o, "GoodnessOfFit"), limit_tree(&[(t, 0.0, 0, -1.0)], mh(o), o.seed));
     }
     if o.toys < 0 {
-        return Err("GoodnessOfFit -t -1 is not meaningful".into());
+        return Err(format!("GoodnessOfFit with -t {}: not supported (the toys of the test are -t N, N above 0)", o.toys));
     }
     if !o.toys_frequentist {
         return Err("GoodnessOfFit toys: use --toysFrequentist, as Combine's documentation requires for the saturated test".into());
     }
-    // frequentist toys around the fit to data; every toy has its own stream, so the result does not depend on threads
-    let base = fit(model, &fixed, None, &crate::quiet)?;
-    let (mu, _) = model.expected(&base.point);
+    // Combine's frequentist toys: the nuisances are fitted to the data with r held at --expectSignal (0 without it:
+    // background-only toys; --bypassFrequentistFit leaves them where they are), a toy's counts are drawn at that
+    // point and its global observables around the nuisances' values there. --fixedSignalStrength is for the fits of
+    // the test statistic alone. A parameter the command line or the card holds is no nuisance of Combine's then,
+    // and its observable is not drawn. Every toy has its own stream, so the result does not depend on threads
+    let held: Vec<bool> = (0..model.names.len()).map(|k| o.freeze.contains(&model.names[k]) || model.constant.contains(&k)).collect();
+    let signal = generated_signal(model, o);
+    let (point, mu, x) = if o.bypass_frequentist_fit {
+        let at = model.with_value(&model.initial, &model.poi, signal);
+        let mu = model.bin_yields(&at, true);
+        (at, mu, model.bb_gobs.clone())
+    } else {
+        let base = fit(model, &[(model.poi.clone(), signal)], None, &crate::quiet)?;
+        let (mu, x) = model.expected(&base.point);
+        (base.point, mu, x)
+    };
     let rows: Vec<Option<(f64, f64, i32, f32)>> = (0..o.toys)
         .into_par_iter()
         .map(|i| {
             let mut rng = Rng::new((o.seed as u64) << 20 ^ (i as u64 + 1));
             let n: Vec<f64> = mu.iter().map(|&v| poisson(&mut rng, v)).collect();
+            // an observable is drawn within its range, as RooFit draws it: again until it is inside
             let mut gobs = model.gobs.clone();
-            for c in &model.constraints {
-                gobs[c.index] = base.point[c.index] + rng.normal(0.0, 0.5 * (c.sigma_down + c.sigma_up));
+            for c in model.constraints.iter().filter(|c| !held[c.index]) {
+                let (lo, hi) = model.gobs_bounds[c.index];
+                gobs[c.index] = within(lo, hi, false, || point[c.index] + rng.normal(0.0, 0.5 * (c.sigma_down + c.sigma_up)));
             }
-            for &k in &model.poisson {
-                gobs[k] = poisson(&mut rng, base.point[k]);
+            for &k in model.poisson.iter().filter(|&&k| !held[k]) {
+                let (lo, hi) = model.gobs_bounds[k];
+                gobs[k] = within(lo, hi, true, || poisson(&mut rng, point[k]));
             }
-            let bb: Vec<f64> = model.bb.iter().map(|&on| if on { rng.normal(0.0, 1.0) } else { 0.0 }).collect();
+            let top = model.bb_range.unwrap_or(f64::INFINITY);
+            let bb: Vec<f64> = model.bb.iter().zip(&x).map(|(&on, &x)| if on { within(-top, top, false, || rng.normal(x, 1.0)) } else { 0.0 }).collect();
             let toy = model.with_data(Some(n), Some(gobs), Some(bb));
             saturated(&toy, &fixed).ok().map(|t| (t, 0.0, i as i32 + 1, -1.0f32))
         })
@@ -837,19 +1843,102 @@ fn goodness_of_fit(model: &Model, o: &Options) -> Result<(), String> {
     write_result(&file_name(o, "GoodnessOfFit"), limit_tree(&rows, mh(o), o.seed))
 }
 
+/// What stops Combine where its method reads its own options, once the names of the minimisers are checked ("Error
+/// when configuring the algorithm"): a `--run` that AsymptoticLimits does not have, an `--algo` that MultiDimFit or
+/// GoodnessOfFit does not have (GoodnessOfFit has none of its own, and stops without one). An algorithm that Combine
+/// has and this tool does not (`--algo cross`, `--algo KS`) is refused where the method runs.
+fn unknown_to_the_method(o: &Options) -> Option<String> {
+    let algo = o.algo.as_str();
+    match o.method.as_str() {
+        "AsymptoticLimits" if !matches!(o.run.as_str(), "both" | "observed" | "blind" | "expected") => {
+            Some(format!("--run {}: expected both, observed, expected or blind", o.run))
+        }
+        "MultiDimFit" if o.algo_given && !matches!(algo, "none" | "singles" | "cross" | "grid" | "grid3x3" | "fixed" | "random" | "contour2d" | "stitch2d" | "impact") => {
+            Some(format!("MultiDimFit --algo {algo}: no algorithm of Combine's (none, singles and grid are supported here)"))
+        }
+        "GoodnessOfFit" if !matches!(algo, "saturated" | "KS" | "AD") => {
+            Some(format!("GoodnessOfFit --algo {algo:?}: Combine has saturated, KS and AD, and only saturated is supported yet"))
+        }
+        _ => None,
+    }
+}
+
 /// Run a `combine` command line; returns the exit code.
 pub fn main(args: &[String]) -> Result<u8, String> {
     let o = parse(args)?;
+    if o.help {
+        println!("{USAGE}");
+        return Ok(0);
+    }
     preamble(&o);
-    let (_, model) = crate::load(&o.card, &o.mass, &crate::quiet)?;
-    let model = prepared(&model, &o)?;
+    const METHODS: [&str; 7] = ["AsymptoticLimits", "Significance", "ProfileLikelihood", "FitDiagnostics", "MaxLikelihoodFit", "MultiDimFit", "GoodnessOfFit"];
+    if !METHODS.contains(&o.method.as_str()) {
+        return Err(format!("-M {}: not supported yet", o.method));
+    }
+    // Combine's stops, in its order: a line without a datacard, the names of its minimisers, what its method does
+    // not have. Then what Combine reads and this tool refuses
+    if o.card.is_empty() {
+        return Err("no datacard: combine -M <method> card.txt".into());
+    }
+    if let Some(said) = &o.unknown_minimizer {
+        return Err(said.clone());
+    }
+    if let Some(said) = unknown_to_the_method(&o) {
+        return Err(said);
+    }
+    if let Some(what) = &o.refused {
+        return Err(what.clone());
+    }
+    let (card, model) = crate::load(&o.card, &mass_text(&o), &crate::quiet)?;
+    let fits = matches!(o.method.as_str(), "FitDiagnostics" | "MaxLikelihoodFit" | "MultiDimFit");
+    let fitted_asimov = o.toys == -1 && o.toys_frequentist && !o.bypass_frequentist_fit;
+    if fitted_asimov && matches!(o.method.as_str(), "FitDiagnostics" | "MaxLikelihoodFit") {
+        return Err(format!("{} with -t -1 --toysFrequentist: not supported yet", o.method));
+    }
+    // Combine sets --rMin before --rMax, and RooFit takes a lower end above the upper end of the time for that upper
+    // end: `--rMin 30 --rMax 40` is the range 20 to 40 (and `--rMin 20 --rMax 30` the one asked for)
+    let made = model.r_max.unwrap_or(20.0);
+    if let Some(low) = o.r_min.filter(|low| *low > made) {
+        return Err(format!(
+            "--rMin {low}: above the top of r's range when Combine sets it, {made} (--rMax comes after): Combine's range then starts at {made}. --setParameterRanges r={low},<top> gives the range, and --setParameters r=<value> a start in it",
+            low = g(low, 6)
+        ));
+    }
+    let (lo, hi) = r_range(&model, &o);
+    if lo == hi {
+        return Err(format!("r's range holds one value, {}: there is nothing to fit or to scan", g(lo, 6)));
+    }
+    // r from above 0: where a scan starts. A fit of r, and a dataset, with its range away from 0 are not Combine's
+    // anywhere else yet
+    if lo > 0.0 && !(o.method == "MultiDimFit" && o.algo == "grid") {
+        return Err(format!("a range of r from above 0 ({} to {}): not supported yet, but for the grid of MultiDimFit", g(lo, 6), g(hi, 6)));
+    }
+    // Combine's MultiDimFit and GoodnessOfFit leave a signal strength the command line holds where it is
+    if o.freeze.contains(&model.poi) && matches!(o.method.as_str(), "MultiDimFit" | "GoodnessOfFit") {
+        let instead = if o.method == "GoodnessOfFit" { " (--fixedSignalStrength holds r in the fits of the test)" } else { "" };
+        return Err(format!("{} with --freezeParameters {}: not supported yet{instead}", o.method, model.poi));
+    }
+    // Combine makes the dataset before the method runs, with the nuisances in the ranges they are made with; the
+    // fits of FitDiagnostics and MultiDimFit then take the ranges away. The goodness of fit draws its own toys
+    let ranged = prepared(&card, &model, &o, false)?;
+    if !fits || fitted_asimov {
+        stranded(&ranged)?;
+    }
+    let data = if o.method == "GoodnessOfFit" && o.toys != 0 { ranged } else { dataset(&ranged, &o)? };
+    let model = if fits {
+        let mut m = prepared(&card, &model, &o, true)?;
+        stranded(&m)?;
+        (m.n_obs, m.gobs, m.bb_gobs, m.initial) = (data.n_obs, data.gobs, data.bb_gobs, data.initial);
+        m
+    } else {
+        data
+    };
     match o.method.as_str() {
         "AsymptoticLimits" => asymptotic(&model, &o)?,
         "Significance" | "ProfileLikelihood" => significance(&model, &o)?,
         "FitDiagnostics" | "MaxLikelihoodFit" => fit_diagnostics(&model, &o)?,
         "MultiDimFit" => multidimfit(&model, &o)?,
-        "GoodnessOfFit" => goodness_of_fit(&model, &o)?,
-        other => return Err(format!("-M {other}: not supported yet")),
+        _ => goodness_of_fit(&model, &o)?,
     }
     Ok(0)
 }

@@ -412,7 +412,10 @@ fn directions(model: &Model, out: &mut Vec<Finding>) {
     let p = model.nominal(1.0);
     let asimov = model.with_data(Some(model.bin_yields(&p, true)), None, None);
     let grad = |x: &[f64]| asimov.nll_and_grad(x).1;
-    let h: DMatrix<f64> = crate::fit::hessian(&grad, &p, 1e-5, Some(&model.bounds));
+    let whole: DMatrix<f64> = crate::fit::hessian(&grad, &p, 1e-5, Some(&model.bounds));
+    // what the card holds constant (an extArg with [const]) is not a direction of the fit
+    let free: Vec<usize> = (0..whole.nrows()).filter(|k| !model.constant.contains(k)).collect();
+    let h = DMatrix::from_fn(free.len(), free.len(), |r, c| whole[(free[r], free[c])]);
     if h.iter().any(|v| !v.is_finite()) {
         out.push(Finding::new("flatDirection", Severity::Warning, "the Hessian of the NLL at the nominal point is not finite (a bin with data and no expectation?); its directions were not checked"));
         return;
@@ -433,12 +436,12 @@ fn directions(model: &Model, out: &mut Vec<Finding>) {
         let mut by_size: Vec<usize> = (0..n).collect();
         by_size.sort_by(|&a, &b| v[b].abs().total_cmp(&v[a].abs()));
         let sign = if v[by_size[0]] < 0.0 { -1.0 } else { 1.0 };
-        let parts: Vec<String> = by_size.iter().take(4).filter(|&&i| v[i].abs() >= 0.01).map(|&i| format!("{:+.2} {}", sign * v[i], model.names[i])).collect();
-        let lead = &model.names[by_size[0]];
+        let parts: Vec<String> = by_size.iter().take(4).filter(|&&i| v[i].abs() >= 0.01).map(|&i| format!("{:+.2} {}", sign * v[i], model.names[free[i]])).collect();
+        let lead = &model.names[free[by_size[0]]];
         let f = if flat {
             Finding::new("flatDirection", Severity::Warning, format!("a flat direction (eigenvalue {}): {}. The data cannot fix this combination at all; Hesse will fail or report huge errors", g(lambda, 3), parts.join(", ")))
         } else {
-            let severity = if by_size[0] == poi { Severity::Info } else { Severity::Warning };
+            let severity = if free[by_size[0]] == poi { Severity::Info } else { Severity::Warning };
             Finding::new("weakDirection", severity, format!("a weak direction (eigenvalue {}, so an uncertainty of about {} along it): {}", g(lambda, 3), g(1.0 / lambda.sqrt(), 3), parts.join(", ")))
         };
         out.push(f.nuisance(lead).number("eigenvalue", lambda));

@@ -1090,3 +1090,48 @@ fn what_is_not_read_in_a_workspace_is_said() {
     assert_eq!(r.to_official_json(), "null\n");
     assert_eq!(at(&r, "workspaceNotEvaluated"), [t("ok", "sigfun", "")]);
 }
+
+/// A rateParam formula comes with its arguments: Combine takes the value of a line of five words, and of a line that
+/// ends in a range, for a number, and stops where it is none.
+#[test]
+fn a_rate_param_formula_without_arguments_is_an_error() {
+    for line in ["f rateParam a b (2.0)", "f rateParam a b (@0*2) [0,5]"] {
+        let r = counting("formula_alone", "*", &format!("lumi lnN 1.02 1.02\n{line}\n"));
+        assert!(r.of("badSyntax").any(|f| f.message.contains("is not a number, and a formula needs its arguments after it")), "{line}");
+        assert!(r.has_errors(), "{line}");
+    }
+    let fine = counting("formula_args", "*", "lumi lnN 1.02 1.02\nk extArg 3\nf rateParam a b (@0*2.0) k\n");
+    assert_eq!(count(&fine, "badSyntax"), 0);
+}
+
+/// What stops Combine's reader on a gmN or an autoMCStats line is an error at the line: a count that Python's
+/// `int()` does not read or that is below 0, a channel the card does not have, a fourth number; and an autoMCStats
+/// line that covers a channel whose shapes line says FAKE, where Combine has no observable for the parameters.
+#[test]
+fn gmn_and_automcstats_lines_that_stop_combine() {
+    let lines = [
+        ("gmn_fraction", "cr gmN 2.5 - 4", "badNumber", "gmN cr: N must be a whole number, 0 or more"),
+        ("gmn_point", "cr gmN 2.0 - 4", "badNumber", "gmN cr: N must be a whole number, 0 or more"),
+        ("gmn_negative", "cr gmN -1 - 2", "badNumber", "gmN cr: N must be a whole number, 0 or more"),
+        ("auto_channel", "zz autoMCStats 25", "unknownName", "autoMCStats: no such channel 'zz'"),
+        ("auto_words", "* autoMCStats 0 1 1 7", "badSyntax", "autoMCStats takes: channel autoMCStats threshold"),
+    ];
+    for (name, line, rule, message) in lines {
+        let r = counting(name, "*", &format!("lumi lnN 1.02 1.02\n{line}\n"));
+        assert!(r.of(rule).any(|f| f.message.contains(message)), "{line}: {:#?}", r.findings);
+        assert!(r.has_errors(), "{line}");
+    }
+    assert_eq!(count(&counting("gmn_whole", "*", "lumi lnN 1.02 1.02\ncr gmN 4 - 2\n"), "badNumber"), 0);
+
+    let fake = COUNTING.replace("---\nbin a\n", "---\nshapes * * FAKE\n---\nbin a\n").replace("kmax 1", "kmax *");
+    let r = run(&card("auto_fake", &format!("{fake}* autoMCStats 0\n")));
+    let found: Vec<_> = r.of("autoMcStatsWithoutHistograms").collect();
+    assert_eq!(found.len(), 1, "{:#?}", r.findings);
+    assert!(found[0].message.contains("autoMCStats on channel a, which has no histograms (shapes FAKE): Combine stops there") && r.has_errors());
+    assert_eq!((found[0].at.channel.as_deref(), found[0].at.line), (Some("a"), Some(16)));
+    assert_eq!(count(&run(&card("auto_fake_none", &fake)), "autoMcStatsWithoutHistograms"), 0);
+    // without a shapes line the card is a counting experiment, and Combine passes the line over
+    let r = run(&card("auto_counting", &format!("{}* autoMCStats 0\n", COUNTING.replace("kmax 1", "kmax *"))));
+    assert_eq!(count(&r, "autoMcStatsWithoutHistograms"), 0);
+    assert!(!r.has_errors(), "{:#?}", r.findings);
+}

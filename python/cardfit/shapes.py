@@ -4,14 +4,14 @@ Used for what the text card does not carry: the MC statistical error of each (bi
 autoMCStats needs, and rates or observations given as -1 ("take it from the histogram").
 
 Rule matching follows Combine (ShapeTools.py getShape): an exact (process, channel) rule beats
-(process, *), which beats (*, channel), which beats (*, *). $PROCESS, $CHANNEL and $MASS are substituted.
+(*, channel), which beats (process, *), which beats (*, *). $PROCESS, $CHANNEL and $MASS are substituted.
 Multi-bin histograms are refused for now: the model here is one number per (bin, process).
 """
 from pathlib import Path
 
 
 def _rule(card, process, channel):
-    for p, c in ((process, channel), (process, "*"), ("*", channel), ("*", "*")):
+    for p, c in ((process, channel), ("*", channel), (process, "*"), ("*", "*")):
         for rule in card.shapes:
             if rule[0] == p and rule[1] == c:
                 return rule

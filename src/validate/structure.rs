@@ -420,9 +420,10 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
         let (args_n, numbers): (usize, &[Word]) = match pdf {
             p if is_entry_pdf(p) && !matches!(p, "gmN" | "unif" | "dFD" | "dFD2") => (0, &words[2..]),
             "gmN" => {
+                // (Python's int() of the word, and a count: Combine stops at 2.0 as at 2.5)
                 match words.get(2).map(|w| w.text.parse::<i64>()) {
-                    Some(Ok(_)) => {}
-                    _ => out.at("badNumber", Severity::Error, n, words.get(2).or(Some(&words[1])), format!("gmN {name}: N must be an integer")),
+                    Some(Ok(count)) if count >= 0 => {}
+                    _ => out.at("badNumber", Severity::Error, n, words.get(2).or(Some(&words[1])), format!("gmN {name}: N must be a whole number, 0 or more")),
                 }
                 (1, words.get(3..).unwrap_or(&[]))
             }
@@ -496,6 +497,9 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
                 let (b, p) = (&words[2], &words[3]);
                 if words[4].text.contains(".root") && words[4].text.contains(':') {
                     out.at("notSupportedByCardfit", Severity::Info, n, Some(&words[4]), format!("rateParam {name} from a RooWorkspace is valid for Combine but not supported by cardfit"));
+                } else if words[4].text.parse::<f64>().is_err() && words.get(5).is_none_or(|w| w.text.contains('[') && w.text.contains(']')) {
+                    // the value of a line of five words, and of a line that ends in a range, is a number to Combine
+                    out.at("badSyntax", Severity::Error, n, Some(&words[4]), format!("rateParam {name}: \"{}\" is not a number, and a formula needs its arguments after it (Combine: could not convert string to float)", words[4].text));
                 }
                 if b.text.contains('*') || p.text.contains('*') {
                     let found = card.cells.iter().any(|c| fnmatch(&p.text, &c.process) && fnmatch(&b.text, &c.bin)) || processes.iter().any(|pr| fnmatch(&p.text, pr)) && card.bins.iter().any(|bn| fnmatch(&b.text, bn));
@@ -506,7 +510,7 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
                     let w = if !card.bins.contains(&b.text) { b } else { p };
                     out.at("unknownName", Severity::Error, n, Some(w), format!("rateParam {name}: no such channel/process '{}/{}'", b.text, p.text));
                 } else if !card.cells.iter().any(|c| c.bin == b.text && c.process == p.text) {
-                    out.at("unknownName", Severity::Warning, n, Some(p), format!("rateParam {name}: process {} has no entry in bin {}, so it scales nothing there (cardfit stops on this)", p.text, b.text));
+                    out.at("unknownName", Severity::Warning, n, Some(p), format!("rateParam {name}: process {} has no entry in bin {}, so it scales nothing there", p.text, b.text));
                 }
                 continue;
             }
@@ -698,7 +702,9 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
         }
     }
     mixed_morphing(&mut card, !shapes.is_empty(), &mut out);
-    let used: HashSet<&str> = card.nuisances.iter().map(|x| x.name.as_str()).chain(card.names.iter().filter(|(_, l)| params.iter().all(|(pl, _)| pl != l)).map(|(n, _)| n.as_str())).collect();
+    // the signal strength scales the signal of every card: a param line on it is its constraint
+    let used: HashSet<&str> =
+        std::iter::once("r").chain(card.nuisances.iter().map(|x| x.name.as_str())).chain(card.names.iter().filter(|(_, l)| params.iter().all(|(pl, _)| pl != l)).map(|(n, _)| n.as_str())).collect();
     for (n, w) in &params {
         if !used.contains(w.text.as_str()) {
             out.at("unknownName", Severity::Warning, *n, Some(w), format!("param {} constrains a parameter that nothing in the card uses", w.text));
@@ -787,6 +793,7 @@ fn check_shapes(path: &str, o: &Options, shapes: &[(usize, Vec<Word>)], card: &m
         .map(|j| (None, card.bins[j].clone(), "data_obs".to_string()))
         .chain(card.cells.iter().enumerate().filter(|(_, c)| c.rate != 0.0).map(|(i, c)| (Some(i), c.bin.clone(), c.process.clone())))
         .collect();
+    let mut fake_auto: Vec<String> = Vec::new();
     for (cell, channel, process) in targets {
         let Some(rule) = resolve(&rules, &process, &channel) else {
             let mut f = Finding::new("noShapesRule", Severity::Error, format!("no shapes line covers {process} in {channel}")).channel(&channel).process(&process);
@@ -798,7 +805,15 @@ fn check_shapes(path: &str, o: &Options, shapes: &[(usize, Vec<Word>)], card: &m
         };
         let words = &shapes[rule].1;
         if words.len() == 4 {
-            continue; // FAKE
+            // FAKE: a channel without histograms. Combine stops where an autoMCStats line covers one
+            if cell.is_some() && !fake_auto.contains(&channel) {
+                if let Some((line, ..)) = auto_lines.iter().rev().find(|(_, pattern, _, _)| fnmatch(pattern, &channel)) {
+                    fake_auto.push(channel.clone());
+                    let message = format!("autoMCStats on channel {channel}, which has no histograms (shapes FAKE): Combine stops there. Name the channels that have histograms, one autoMCStats line each");
+                    out.findings.push(Finding::new("autoMcStatsWithoutHistograms", Severity::Error, message).channel(&channel).line(*line));
+                }
+            }
+            continue;
         }
         if let Some(i) = cell {
             card.cells[i].shaped = true;

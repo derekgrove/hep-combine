@@ -53,6 +53,31 @@ fn deficit_has_zero_significance() {
     );
 }
 
+/// A limit has a confidence level above 0 and below 1: any other has no quantile (1.5 and -0.5 ended in a panic).
+/// And one so low that every r above the best fit is excluded has no crossing above it: 30 events on 5 + 8 at a
+/// level of 0.3, where CLs is a half at the best fit of 4.4 and falls from there.
+#[test]
+fn a_confidence_level_is_above_0_and_below_1() {
+    let m = one_bin(30.0, 5.0, 8.0, None);
+    for cl in [1.0, 1.5, 0.0, -0.5, f64::NAN] {
+        let e = limits(&m, cl, false, true, &quiet).unwrap_err();
+        assert!(e.contains("a limit has one above 0 and below 1"), "{cl}: {e}");
+    }
+    let e = limits(&m, 0.3, false, true, &quiet).unwrap_err();
+    assert!(e.starts_with("no observed limit at a confidence level of 0.3: every r above the best fit, 4.4, has a CLs below 0.7"), "{e}");
+    assert!(limits(&m, 0.3, false, false, &quiet).is_ok());
+    let e = limits(&m, 1e-10, false, true, &quiet).unwrap_err();
+    assert!(e.ends_with("every r above the best fit, 4.4, has a CLs below 1 - 1e-10"), "{e}");
+    // one minus the level is 1 in a double: no quantile tells it from 0
+    let e = limits(&m, 1e-30, false, true, &quiet).unwrap_err();
+    assert!(e.contains("too near 0 for a limit"), "{e}");
+    // 2000 events on a background of 5000: 42 standard deviations below it, where both of the tail probabilities
+    // that CLs is the ratio of are 0 in a double just above the best fit. Said, where the root finder's words
+    // came out, and no limit is made up (Combine 10.3.1 prints 0.0003 on such a card)
+    let e = limits(&one_bin(2000.0, 500.0, 5000.0, None), 0.95, false, true, &quiet).unwrap_err();
+    assert!(e.starts_with("no observed limit: the data are so far below the expectation"), "{e}");
+}
+
 #[test]
 fn median_expected_limit_without_systematics() {
     // No nuisances: q_A(mu) = 2 (mu s - b log(1 + mu s / b)) on the background-only Asimov; median at q_A = 1.96^2.

@@ -183,6 +183,10 @@ pub fn robust_hesse(
     let mut alive: Vec<usize> = (0..m).collect();
     let mut removed: Vec<usize> = (0..n).filter(|i| found[*i].0.is_none()).collect();
     for _ in 0..20 {
+        // (nothing left: every parameter is held, or has been removed)
+        if alive.is_empty() {
+            break;
+        }
         let sub = DMatrix::from_fn(alive.len(), alive.len(), |r, c| h[(alive[r], alive[c])]);
         let eig = sub.symmetric_eigen();
         let (idx, val) = eig.eigenvalues.iter().enumerate().fold((0, f64::INFINITY), |b, (i, &v)| if v < b.1 { (i, v) } else { b });
@@ -208,6 +212,10 @@ pub fn robust_hesse(
 
 /// Replace a fit's covariance and errors by Combine's `--robustHesse` ones, over the parameters it floated.
 pub fn apply(model: &crate::model::Model, result: &mut crate::fit::FitResult, log: &dyn Fn(&str)) -> usize {
+    // (a fit that floated nothing has no Hessian: the background-only fit of a card without a nuisance)
+    if result.names.is_empty() {
+        return 0;
+    }
     let free: Vec<usize> = result.names.iter().map(|n| model.index(n)).collect();
     let bounds: Vec<(f64, f64)> = free.iter().map(|&i| model.bounds[i]).collect();
     let point = result.point.clone();

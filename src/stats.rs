@@ -146,21 +146,28 @@ pub fn asimov_background(model: &Model, prefit: bool, log: &dyn Fn(&str)) -> Mod
             None,
         );
     }
-    let fixed = [(model.poi.clone(), 0.0)];
-    let b = fit(model, &fixed, None, &crate::quiet).expect("the POI is a parameter");
-    let (counts, x) = model.expected(&b.point);
-    let mut gobs = model.gobs.clone();
-    for c in &model.constraints {
-        gobs[c.index] = b.point[c.index];
-    }
-    for &k in &model.poisson {
-        gobs[k] = b.point[k]; // In = theta-hat, as asimovDatasetWithFit
-    }
+    let (asimov, b) = asimov_fitted(model, 0.0).expect("the POI is a parameter");
     log(&format!(
         "  Asimov dataset: background-only fit to the data (NLL {:.4}, {})",
         b.nll, b.message
     ));
-    model.with_data(Some(counts), Some(gobs), Some(x))
+    asimov
+}
+
+/// The Asimov dataset of a fit to the data with r held at `r` (Combine's `asimovDatasetWithFit`, which makes the
+/// dataset of `-t -1 --toysFrequentist --expectSignal r` and the one the expected limits are computed on): the
+/// counts expected at the fitted nuisances, with the global observables moved to them. Returns the model holding
+/// it, and the fit.
+pub fn asimov_fitted(model: &Model, r: f64) -> Result<(Model, FitResult), String> {
+    let fixed = [(model.poi.clone(), r)];
+    let b = fit(model, &fixed, None, &crate::quiet)?;
+    let (counts, x) = model.expected(&b.point);
+    let mut gobs = model.gobs.clone();
+    // In = theta-hat, as asimovDatasetWithFit, within the observable's range where it has one
+    for k in model.constraints.iter().map(|c| c.index).chain(model.poisson.iter().copied()) {
+        gobs[k] = b.point[k].clamp(model.gobs_bounds[k].0, model.gobs_bounds[k].1);
+    }
+    Ok((model.with_data(Some(counts), Some(gobs), Some(x)), b))
 }
 
 /// CLs, CLs+b and CLb at r (Combine's getCLs with q-tilde), from the data's and the Asimov dataset's profiles.
@@ -236,7 +243,14 @@ pub fn limits(
     observed: bool,
     log: &dyn Fn(&str),
 ) -> Result<Limits, String> {
+    // (no other level has a quantile)
+    if !(cl > 0.0 && cl < 1.0) {
+        return Err(format!("a confidence level of {}: a limit has one above 0 and below 1", g(cl, 6)));
+    }
     let alpha = 1.0 - cl;
+    if alpha >= 1.0 {
+        return Err(format!("a confidence level of {}: too near 0 for a limit (one minus the level is 1)", g(cl, 6)));
+    }
     let asimov = asimov_background(model, prefit_asimov, log);
     let mut pa = Profile::new(&asimov);
     log(&format!(
@@ -244,12 +258,23 @@ pub fn limits(
         g(pa.best_r, 4)
     ));
     let mut expected = [f64::NAN; 5];
+    let best_r = pa.best_r;
     for (i, &(_, p)) in QUANTILES.iter().enumerate() {
         let target = (norm_ppf(p) + norm_isf(alpha * p)).powi(2);
         let mut f = |r: f64| target - pa.q(r);
         let start = if i > 2 { expected[2] } else { 1.0 }; // from the median once it is known
         let hi = bracket(&mut f, start.max(1e-3))?;
-        expected[i] = brentq(&mut f, 0.0, hi, 1e-9, 1e-7, 100)?;
+        expected[i] = match brentq(&mut f, 0.0, hi, 1e-9, 1e-7, 100) {
+            Ok(limit) => limit,
+            // The Asimov dataset's own best fit is above 0 and q at 0 is already past the target: its observables
+            // could not follow the nuisances (Combine keeps them in a range). q falls from 0 to the best fit and
+            // rises after it, and the limit is the crossing above, where Combine's search ends too.
+            Err(_) if best_r > 0.0 => {
+                let hi = if hi > best_r { hi } else { bracket(&mut f, 2.0 * best_r)? };
+                brentq(&mut f, best_r, hi, 1e-9, 1e-7, 100)?
+            }
+            Err(e) => return Err(e),
+        };
     }
     let text: Vec<String> = QUANTILES
         .iter()
@@ -265,10 +290,37 @@ pub fn limits(
         let mut pd = Profile::new(model);
         log(&format!("  data best fit r = {}", g(pd.best_r, 4)));
         let exp0 = expected[2];
-        let lo = pd.best_r.max(0.0) + 1e-4 * exp0;
-        let mut f = |r: f64| cls(&mut pd, &mut pa, r).0 - alpha;
+        let best = pd.best_r;
+        let lo = best.max(0.0) + 1e-4 * exp0;
+        let mut tails = |r: f64| cls(&mut pd, &mut pa, r);
+        let mut f = |r: f64| tails(r).0 - alpha;
         let hi = bracket(&mut f, exp0.max(2.0 * lo).max(1e-3))?;
-        let obs = brentq(&mut f, lo, hi, 1e-9, 1e-7, 100)?;
+        let obs = match brentq(&mut f, lo, hi, 1e-9, 1e-7, 100) {
+            Ok(obs) => obs,
+            Err(e) => {
+                let (just_above, _, one_minus_pb) = tails(lo);
+                // Data some 38 standard deviations or more below the expectation at r = 0: both of the tail
+                // probabilities that CLs is the ratio of are 0 in a double just above the best fit
+                if one_minus_pb == 0.0 {
+                    return Err(format!(
+                        "no observed limit: the data are so far below the expectation that the tail probabilities CLs is the ratio of are both 0 to machine precision just above the best fit, {}",
+                        g(best, 6)
+                    ));
+                }
+                // CLs is a half or more at the best fit and falls from there: a level of a half or less can
+                // exclude every r above it, and there is no crossing to find
+                if just_above <= alpha {
+                    // (one minus a level near 0 prints as 1, which any CLs is below)
+                    let below = if g(alpha, 6) == "1" { format!("1 - {}", g(cl, 6)) } else { g(alpha, 6) };
+                    return Err(format!(
+                        "no observed limit at a confidence level of {}: every r above the best fit, {}, has a CLs below {below}",
+                        g(cl, 6),
+                        g(best, 6)
+                    ));
+                }
+                return Err(e);
+            }
+        };
         log(&format!("  observed: {}", g(obs, 5)));
         out.observed = Some(obs);
     }

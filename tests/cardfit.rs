@@ -73,7 +73,7 @@ fn unsupported_line_is_an_error() {
     assert!(err.to_string().contains("foo"), "{err}");
     let err =
         cardfit::datacard::parse("bad.txt", &format!("{CARD}z  rateParam C bkg 1\n")).unwrap_err();
-    assert!(err.to_string().contains("matches no cell"));
+    assert!(err.to_string().contains("no such channel/process 'C/bkg'"), "{err}");
 }
 
 #[test]
@@ -212,6 +212,28 @@ fn mc_errors_come_from_the_shapes_file() {
     }
     let without = Model::new(&card, None).unwrap_err();
     assert!(without.contains("autoMCStats"));
+}
+
+/// Combine's `getShape` looks for (process, channel), then (*, channel), then (process, *), then (*, *). With a
+/// rule for every process of A and a rule for bkg everywhere (which names B's histograms), bkg in A is A/bkg
+/// (10.0 ± 1.5, as Combine takes it) and bkg in B is B/bkg (0.5 ± 0.6).
+#[test]
+fn a_channel_rule_comes_before_a_process_rule() {
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("precedence");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/shapes.root"), dir.join("shapes.root")).unwrap();
+    let rules = "shapes * A shapes.root A/$PROCESS\nshapes bkg * shapes.root B/$PROCESS\nshapes * * shapes.root $CHANNEL/$PROCESS\n";
+    let text = std::fs::read_to_string(SMALL).unwrap().replace("shapes * * shapes.root $CHANNEL/$PROCESS $CHANNEL/$PROCESS_$SYSTEMATIC\n", rules);
+    assert!(text.contains(rules));
+    let path = dir.join("card.txt");
+    std::fs::write(&path, text).unwrap();
+    let (card, m) = cardfit::load(path.to_str().unwrap(), "120", &cardfit::quiet).unwrap();
+    assert_eq!(cardfit::shapes::rule(&card, "bkg", "A").unwrap().histogram, "A/$PROCESS");
+    assert_eq!(cardfit::shapes::rule(&card, "bkg", "B").unwrap().histogram, "B/$PROCESS");
+    assert_eq!(cardfit::shapes::rule(&card, "sig", "B").unwrap().histogram, "$CHANNEL/$PROCESS");
+    for (got, want) in m.rel_err.iter().zip([0.25, 0.15, 0.3, 1.2]) {
+        assert!(close(*got, want, 1e-7), "{got} vs {want}");
+    }
 }
 
 #[test]

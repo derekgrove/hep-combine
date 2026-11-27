@@ -209,6 +209,9 @@ pub fn impacts(
     } else {
         nuisances.to_vec()
     };
+    if let Some(name) = names.iter().find(|name| !best.names.contains(name)) {
+        return Err(format!("{name} is not a floating parameter of the fit"));
+    }
     let mut params = Vec::new();
     for name in &names {
         let k = m.index(name);

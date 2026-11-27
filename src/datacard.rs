@@ -131,7 +131,8 @@ impl Param {
 pub struct AutoMcStats {
     /// Bin name or pattern.
     pub channel: String,
-    /// Bins whose total MC events (sum^2 / err^2) are at most this get per-process parameters (not supported yet).
+    /// Bins whose total MC events (sum^2 / err^2) are at most this get per-process parameters; below 0, the channel
+    /// gets no MC-statistics parameters at all.
     pub threshold: f64,
     /// Whether signal processes count in the bin's MC error.
     pub include_signal: bool,
@@ -187,11 +188,16 @@ pub struct Datacard {
     pub formulas: Vec<RateFormula>,
     /// `extArg` parameters: name, value, range.
     pub ext_args: Vec<(String, f64, Option<(f64, f64)>)>,
+    /// The `extArg` parameters the card holds constant (`[const]` where the range goes).
+    pub constants: Vec<String>,
     /// Group name and its members, in the order first defined.
     pub groups: Vec<(String, Vec<String>)>,
     /// The names of the systematic lines (`lnN`, `lnU`, `shape*`, `gmN`, `param`), each once, in the order of the card:
     /// the order of Combine's nuisance parameters.
     pub systematics: Vec<String>,
+    /// The type of the first line of each name in `systematics`: the line that makes Combine's variable, and with it
+    /// the variable's range, whatever a later line of the name says.
+    pub first_kinds: Vec<String>,
 }
 
 impl Datacard {
@@ -209,8 +215,16 @@ impl Datacard {
     /// Three lines: the path, the counts of bins, processes and cells, and the counts of each kind of nuisance.
     pub fn summary(&self) -> String {
         let n_entries: usize = self.lognormals.iter().map(|l| l.effects.len()).sum();
+        // formulas and extArgs are named where a card has them
+        let mut more = String::new();
+        if !self.formulas.is_empty() {
+            more += &format!(", {} rateParam formulas", self.formulas.len());
+        }
+        if !self.ext_args.is_empty() {
+            more += &format!(", {} extArgs", self.ext_args.len());
+        }
         format!(
-            "{}\n  {} bins, {} processes ({} signal), {} (bin, process) cells\n  {} lnN nuisances ({} entries), {} rateParams, {} param constraints, autoMCStats: {}",
+            "{}\n  {} bins, {} processes ({} signal), {} (bin, process) cells\n  {} lnN nuisances ({} entries), {} rateParams{more}, {} param constraints, autoMCStats: {}",
             self.path,
             self.bins.len(),
             self.processes().len(),
@@ -283,8 +297,18 @@ fn in_set(set: &[char], c: char) -> bool {
 }
 
 fn number(text: &str, place: &str) -> Result<f64, DatacardError> {
-    text.parse::<f64>()
-        .map_err(|_| DatacardError(format!("{place}: expected a number, got '{text}'")))
+    // `nan` and `inf` parse, here as in Python, and no card means either: every result would be NaN
+    match text.parse::<f64>() {
+        Ok(value) if value.is_finite() => Ok(value),
+        _ => Err(DatacardError(format!("{place}: expected a number, got '{text}'"))),
+    }
+}
+
+/// The two ends of a range written `min,max`: numbers, or an infinity for an open end, with something between them.
+fn ends(inner: &str) -> Option<(f64, f64)> {
+    let (lo, hi) = inner.split_once(',')?;
+    let (lo, hi) = (lo.trim().parse::<f64>().ok()?, hi.trim().parse::<f64>().ok()?);
+    (lo <= hi && lo < f64::INFINITY && hi > f64::NEG_INFINITY).then_some((lo, hi))
 }
 
 /// An lnN entry as (kappa_down, kappa_up), or `None` for `-` and for an entry of exactly 0 or 1 (no effect).
@@ -323,21 +347,34 @@ pub fn read(path: &str) -> Result<Datacard, DatacardError> {
 struct RateParamLine {
     /// The pair's place in the order the card first names the pairs.
     pair: usize,
+    /// The line of the card, from 1.
+    line: usize,
     name: String,
     value: f64,
     range: Option<(f64, f64)>,
 }
 
-/// Whether a line before the rate line reads as a systematic or a directive of the card, from its second word and
-/// what follows it. Free text there (a title, `Combination of ...`) does not.
+/// Whether a line before the rate line reads as a systematic or a directive of the card: its second word is a type
+/// and what follows has that type's form (columns of numbers and dashes after `lnN` or `shape`, a mean after `param`,
+/// a value or a formula after a rateParam's bin and process). Free text does not: a title, `Combination of ...`,
+/// `Signal shape study`.
 fn misplaced(words: &[&str]) -> bool {
     let number = |k: usize| words.get(k).is_some_and(|w| w.parse::<f64>().is_ok());
+    // the columns of a systematic: numbers, two with a slash, dashes
+    let columns = |from: usize| {
+        words.len() > from && words[from..].iter().all(|w| *w == "-" || w.split('/').all(|x| x.parse::<f64>().is_ok()))
+    };
     match words[1] {
-        "lnN" | "lnU" | "gmN" | "gmM" | "trG" | "unif" | "dFD" | "dFD2" | "shape" | "shapeN" | "shapeN2" | "shapeU" | "shape?" => words.len() > 2,
+        "lnN" | "lnU" | "gmM" | "trG" => columns(2),
+        kind if kind.starts_with("shape") => columns(2),
+        "gmN" | "dFD" | "dFD2" => number(2) && columns(3),
+        "unif" => number(2) && number(3) && columns(4),
         "param" | "autoMCStats" => number(2),
-        "rateParam" => words.len() > 4,
-        "group" => words.get(2) == Some(&"="),
-        "extArg" | "flatParam" | "constr" | "discrete" => true,
+        "rateParam" => number(4) || words.get(4).is_some_and(|w| w.contains(['@', '(']) || w.contains(".root:")),
+        "group" => matches!(words.get(2), Some(&"=") | Some(&"+=")),
+        "extArg" => number(2) || words.get(2).is_some_and(|w| w.contains(".root:")),
+        "flatParam" | "discrete" => words.len() == 2,
+        "constr" => words.len() > 2,
         _ => false,
     }
 }
@@ -361,25 +398,33 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
     let mut shape_systs: Vec<ShapeSyst> = Vec::new();
     let mut formulas: Vec<RateFormula> = Vec::new();
     let mut ext_args: Vec<(String, f64, Option<(f64, f64)>)> = Vec::new();
+    let mut constants: Vec<String> = Vec::new();
     let mut systematics: Vec<String> = Vec::new();
+    let mut first_kinds: Vec<String> = Vec::new();
     // Combine's table of the rateParam lines: the (bin, process) pairs in the order each is first named, and every
     // line with a number, once for each pair it names
     let mut rp_pairs: HashMap<(String, String), usize> = HashMap::new();
     let mut rp_lines: Vec<RateParamLine> = Vec::new();
+    // the first line before the rate line that reads as a systematic
+    let mut early: Option<String> = None;
 
     for (index, raw) in text.lines().enumerate() {
         let line = raw.split('#').next().unwrap_or("").trim();
-        if line.is_empty() || line.starts_with("---") {
+        // a line of dashes parts the card; Combine skips whatever starts with two
+        if line.is_empty() || line.starts_with("--") {
             continue;
         }
         let place = format!("{path}:{}", index + 1);
         let words: Vec<&str> = line.split_whitespace().collect();
         let key = words[0];
 
-        if matches!(key, "imax" | "jmax" | "kmax") {
+        // After the rate line Combine reads every line as a systematic or a directive, the card's keywords among them
+        // (it stops at one: "Unsupported pdf"): none is taken a second time here.
+        let header = cell_rates.is_none();
+        if header && matches!(key, "imax" | "jmax" | "kmax") {
             continue;
         }
-        if key == "shapes" {
+        if header && key == "shapes" {
             // a FAKE line (a counting channel in a card of shapes) names no histogram
             if words.len() < 5 && !(words.len() == 4 && words[3] == "FAKE") {
                 return Err(DatacardError(format!(
@@ -396,11 +441,11 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
             continue;
         }
         // The first `bin` line names the channels; the second (after observation) names each cell's bin.
-        if key == "bin" && cell_bins.is_none() && observation.is_none() && bins.is_none() {
+        if header && key == "bin" && cell_bins.is_none() && observation.is_none() && bins.is_none() {
             bins = Some(words[1..].iter().map(|s| s.to_string()).collect());
             continue;
         }
-        if key == "observation" || key == "Observation" {
+        if header && (key == "observation" || key == "Observation") {
             let Some(names) = &bins else {
                 return Err(DatacardError(format!(
                     "{place}: observation before its bin line"
@@ -421,11 +466,11 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
             );
             continue;
         }
-        if key == "bin" {
+        if header && key == "bin" {
             cell_bins = Some(words[1..].iter().map(|s| s.to_string()).collect());
             continue;
         }
-        if key == "process" {
+        if header && key == "process" {
             // Two process lines: one of indices (all integers), one of names.
             match words[1..]
                 .iter()
@@ -437,7 +482,7 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
             }
             continue;
         }
-        if key == "rate" {
+        if header && key == "rate" {
             cell_rates = Some(
                 words[1..]
                     .iter()
@@ -448,26 +493,24 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
         }
 
         // Before the rate line Combine reads only its keywords and skips any other line: `combineCards.py` writes one
-        // ("Combination of ..."). A line that reads as a systematic there is refused: Combine would leave it out
-        // without a word.
-        if cell_rates.is_none() {
-            if words.len() > 1 && misplaced(&words) {
-                return Err(DatacardError(format!(
-                    "{place}: {} {} comes before the rate line, where Combine skips it",
-                    words[0], words[1]
-                )));
+        // ("Combination of ..."). A line that reads as a systematic there is refused once the card is read (Combine
+        // would leave it out without a word), if the card has a rate line: without one, that is what is wrong.
+        if header {
+            if words.len() > 1 && early.is_none() && misplaced(&words) {
+                early = Some(format!("{place}: {} {} comes before the rate line, where Combine skips it", words[0], words[1]));
             }
             continue;
         }
 
-        // systematics and directives: "<name> <type> ..."
+        // systematics and directives: "<name> <type> ..."; a line of one word is none, and Combine skips it
         if words.len() < 2 {
-            return Err(DatacardError(format!("{place}: cannot read '{line}'")));
+            continue;
         }
         let (name, kind) = (words[0], words[1]);
         if matches!(kind, "lnN" | "lnU" | "param" | "gmN") || kind.starts_with("shape") {
             if !systematics.iter().any(|s| s == name) {
                 systematics.push(name.into());
+                first_kinds.push(kind.into());
             }
         }
         match kind {
@@ -507,9 +550,9 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                 lognormals.push(ln);
             }
             "rateParam" => {
-                if words.len() < 5 {
+                if words.len() < 5 || words.len() > 6 {
                     return Err(DatacardError(format!(
-                        "{place}: rateParam needs bin, process and an initial value"
+                        "{place}: rateParam takes a bin, a process and a value with an optional [min,max], or a formula and its arguments"
                     )));
                 }
                 if words[4].contains(".root:") {
@@ -517,9 +560,10 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                         "{place}: rateParams from a workspace are not supported yet"
                     )));
                 }
-                // the pairs the line names, as Combine goes through them: every process, and for each every bin
-                let wild = |s: &str| s.contains(['*', '?', '[']);
-                let named: Vec<(String, String)> = if wild(words[2]) || wild(words[3]) {
+                // The pairs the line names. With a `*` in the bin or in the process Combine goes through every process
+                // and for each every bin, and takes those that match the two as patterns; without one the two are
+                // names as they stand.
+                let named: Vec<(String, String)> = if words[2].contains('*') || words[3].contains('*') {
                     let mut seen = HashSet::new();
                     let processes = cell_procs.iter().flatten().filter(|p| seen.insert(p.as_str()));
                     processes
@@ -527,20 +571,51 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                         .flat_map(|p| bins.iter().flatten().filter(|b| matches(words[2], b)).map(move |b| (b.clone(), p.clone())))
                         .collect()
                 } else {
+                    // a bin of the card and a process of the card, though not every bin has every process: of the
+                    // lines `combineCards.py` writes for a `*`, those for a bin without the process scale nothing
+                    if let (Some(bins), Some(processes)) = (&bins, &cell_procs) {
+                        if !bins.iter().any(|b| b == words[2]) || !processes.iter().any(|p| p == words[3]) {
+                            return Err(DatacardError(format!("{place}: rateParam {name}: no such channel/process '{}/{}'", words[2], words[3])));
+                        }
+                    }
                     vec![(words[2].to_string(), words[3].to_string())]
                 };
+                if named.is_empty() {
+                    return Err(DatacardError(format!(
+                        "{place}: rateParam {name} with process '{}' bin '{}' doesn't match anything",
+                        words[3], words[2]
+                    )));
+                }
                 let mut pairs = Vec::with_capacity(named.len());
                 for pair in named {
                     let next = rp_pairs.len();
                     pairs.push(*rp_pairs.entry(pair).or_insert(next));
                 }
                 if words[4].parse::<f64>().is_err() {
+                    // A formula comes with its arguments. The value of a line of five words, and of a line that ends
+                    // in a range, is a number to Combine, which stops where it is none (`addRateParam`)
+                    if words.get(5).is_none_or(|w| w.contains('[') && w.contains(']')) {
+                        return Err(DatacardError(format!(
+                            "{place}: rateParam {name}: {} is not a number, and a formula needs its arguments after it",
+                            words[4]
+                        )));
+                    }
                     let args: Vec<String> = words
                         .get(5)
                         .map(|a| a.split(',').map(String::from).collect())
                         .unwrap_or_default();
                     let target = (words[2].to_string(), words[3].to_string());
                     if let Some(f) = formulas.iter_mut().find(|f| f.name == name) {
+                        // Combine makes the first formula of a name and takes the other lines for it
+                        if f.text != words[4] || f.args != args {
+                            return Err(DatacardError(format!(
+                                "{place}: rateParam {name} is the formula {} of {} on another line, and {} of {} here",
+                                f.text,
+                                f.args.join(","),
+                                words[4],
+                                args.join(",")
+                            )));
+                        }
                         f.targets.push(target);
                         continue;
                     }
@@ -558,18 +633,12 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                 }
                 let value = number(words[4], &place)?;
                 let range = match words.get(5) {
-                    Some(range) => {
-                        let Some((lo, hi)) = range.trim_matches(['[', ']']).split_once(',') else {
-                            return Err(DatacardError(format!(
-                                "{place}: rateParam range should be [min,max], got {}",
-                                words[5]
-                            )));
-                        };
-                        Some((number(lo, &place)?, number(hi, &place)?))
-                    }
+                    Some(range) => Some(ends(range.trim_matches(['[', ']'])).ok_or_else(|| {
+                        DatacardError(format!("{place}: rateParam range should be [min,max], got {range}"))
+                    })?),
                     None => None,
                 };
-                rp_lines.extend(pairs.into_iter().map(|pair| RateParamLine { pair, name: name.to_string(), value, range }));
+                rp_lines.extend(pairs.into_iter().map(|pair| RateParamLine { pair, line: index + 1, name: name.to_string(), value, range }));
                 let at = match rate_params.iter().position(|rp| rp.name == name) {
                     Some(at) => at,
                     None => {
@@ -595,33 +664,30 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                 };
                 let mean = number(mean, &place)?;
                 let range = match words.get(4) {
-                    Some(r) => {
-                        let inner = r.strip_prefix('[').and_then(|r| r.strip_suffix(']')).and_then(|r| r.split_once(','));
-                        let Some((lo, hi)) = inner else {
-                            return Err(DatacardError(format!("{place}: param range should be [min,max], got {r}")));
-                        };
-                        Some((number(lo, &place)?, number(hi, &place)?))
-                    }
+                    Some(r) => Some(r.strip_prefix('[').and_then(|r| r.strip_suffix(']')).and_then(ends).ok_or_else(|| {
+                        DatacardError(format!("{place}: param range should be [min,max], got {r}"))
+                    })?),
                     None => None,
                 };
-                if let Some((lo, hi)) = sigma.split_once('/') {
-                    params.push(Param {
-                        name: name.into(),
-                        mean,
-                        sigma_down: number(lo, &place)?.abs(),
-                        sigma_up: number(hi, &place)?.abs(),
-                        range,
-                    });
-                } else {
-                    let s = number(sigma, &place)?;
-                    params.push(Param {
-                        name: name.into(),
-                        mean,
-                        sigma_down: s,
-                        sigma_up: s,
-                        range,
-                    });
+                let (sigma_down, sigma_up) = match sigma.split_once('/') {
+                    Some((lo, hi)) => (number(lo, &place)?.abs(), number(hi, &place)?.abs()),
+                    None => (number(sigma, &place)?, number(sigma, &place)?),
+                };
+                // a width of 0 or below gives a range that holds nothing (RooFit says so, and Combine goes on)
+                if sigma_down <= 0.0 || sigma_up <= 0.0 {
+                    return Err(DatacardError(format!("{place}: param {name} needs a sigma above 0, got {sigma}")));
                 }
+                let param = Param { name: name.into(), mean, sigma_down, sigma_up, range };
+                if name == "r" {
+                    // Combine gives the signal strength the line's range, and r is not fitted below 0 here
+                    let (lo, hi) = param.bounds();
+                    if lo != 0.0 {
+                        return Err(DatacardError(format!(
+                            "{place}: a param line on r gives the signal strength the range [{lo},{hi}] in Combine, and only a range from 0 is supported yet: `r param {mean} {sigma} [0,{hi}]` gives it one"
+                        )));
+                    }
+                }
+                params.push(param);
             }
             "autoMCStats" => {
                 let integer = |text: &str| {
@@ -634,6 +700,17 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                         "{place}: autoMCStats needs a threshold"
                     )));
                 };
+                // as Combine reads the line (DatacardParser.py): at most five words, and a channel of the card
+                // unless the name is a pattern
+                if words.len() > 5 {
+                    return Err(DatacardError(format!(
+                        "{place}: autoMCStats takes a threshold, include-signal and hist-mode, got {}",
+                        words[2..].join(" ")
+                    )));
+                }
+                if !name.contains('*') && !bins.iter().flatten().chain(cell_bins.iter().flatten()).any(|b| b == name) {
+                    return Err(DatacardError(format!("{place}: autoMCStats: no such channel '{name}'")));
+                }
                 auto.push(AutoMcStats {
                     channel: name.into(),
                     threshold: number(threshold, &place)?,
@@ -648,22 +725,34 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                 });
             }
             "group" => {
-                let members = if words.len() > 2 && words[2] == "=" {
-                    &words[3..]
-                } else {
-                    &words[2..]
-                };
-                let members: Vec<String> = members.iter().map(|s| s.to_string()).collect();
-                match groups.iter_mut().find(|(g, _)| g == name) {
-                    Some(group) => group.1 = members,
-                    None => groups.push((name.into(), members)),
+                // `=` names a group and `+=` adds to one, as in Combine, which stops at anything else
+                let members = words.get(3..).unwrap_or_default().iter().map(|s| s.to_string());
+                match (words.get(2), groups.iter_mut().find(|(g, _)| g == name)) {
+                    (Some(&"="), None) => groups.push((name.into(), members.collect())),
+                    (Some(&"+="), Some(group)) => {
+                        for member in members {
+                            if !group.1.contains(&member) {
+                                group.1.push(member);
+                            }
+                        }
+                    }
+                    (Some(&"="), Some(_)) => return Err(DatacardError(format!("{place}: group {name} is defined twice"))),
+                    (Some(&"+="), None) => {
+                        return Err(DatacardError(format!("{place}: group {name} is added to before it is defined")))
+                    }
+                    _ => return Err(DatacardError(format!("{place}: group {name} needs = or += before its members"))),
                 }
             }
             "gmN" => {
                 let (Some(rates), Some(n)) = (&cell_rates, words.get(2)) else {
                     return Err(DatacardError(format!("{place}: gmN needs N, after the rate line")));
                 };
-                let n = number(n, &place)?;
+                // Combine reads the count with Python's int(): 2.0 is none, and nothing is observed a negative
+                // number of times
+                let n = match n.parse::<i64>() {
+                    Ok(n) if n >= 0 => n as f64,
+                    _ => return Err(DatacardError(format!("{place}: gmN {name}: N is a whole number, 0 or more, got {n}"))),
+                };
                 let values = &words[3..];
                 if values.len() != rates.len() {
                     return Err(DatacardError(format!(
@@ -724,14 +813,38 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                 if v.contains(".root:") {
                     return Err(DatacardError(format!("{place}: extArg from a workspace is not supported yet")));
                 }
-                let range = match words.get(3) {
-                    Some(r) if r.contains(',') => {
-                        let (lo, hi) = r.trim_matches(['[', ']']).split_once(',').unwrap();
-                        Some((number(lo, &place)?, number(hi, &place)?))
+                // after the value: nothing (floating, without a range), [min,max], or [const] (held where it is), as
+                // `ModelTools.doExtArgs` reads the line
+                let bad = |r: &str| DatacardError(format!("{place}: extArg range should be [min,max] or [const], got {r}"));
+                if words.len() > 4 {
+                    return Err(bad(&words[3..].join(" ")));
+                }
+                let mut constant = false;
+                let range = match words.get(3).map(|r| (*r, r.trim_matches(['[', ']']))) {
+                    None => None,
+                    Some((r, _)) if !r.contains('[') => return Err(bad(r)),
+                    Some((_, "")) => None,
+                    Some((_, "const")) => {
+                        constant = true;
+                        None
                     }
-                    _ => None,
+                    Some((r, inner)) => Some(ends(inner).ok_or_else(|| bad(r))?),
                 };
-                ext_args.push((name.into(), number(v, &place)?, range));
+                // a second line of a name replaces the first, as in Combine's table of them
+                let entry = (name.to_string(), number(v, &place)?, range);
+                constants.retain(|c| c != name);
+                if constant {
+                    constants.push(name.into());
+                }
+                match ext_args.iter_mut().find(|e| e.0 == name) {
+                    Some(old) => *old = entry,
+                    None => ext_args.push(entry),
+                }
+            }
+            _ if matches!(name, "imax" | "jmax" | "kmax" | "shapes" | "bin" | "process" | "rate" | "observation" | "Observation") => {
+                return Err(DatacardError(format!(
+                    "{place}: a {name} line after the rate line, where Combine reads it as a systematic and stops"
+                )))
             }
             _ => {
                 return Err(DatacardError(format!(
@@ -739,6 +852,9 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                 )))
             }
         }
+    }
+    if let (Some(e), true) = (early, cell_rates.is_some()) {
+        return Err(DatacardError(e));
     }
 
     let (Some(bins), Some(observation)) = (bins, observation) else {
@@ -791,26 +907,19 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
     for rp in &mut rate_params {
         if let Some(line) = made.get(rp.name.as_str()) {
             (rp.initial, rp.bounds) = (line.value, line.range);
-        }
-    }
-    let cell_set: HashSet<(&str, &str)> = cells.iter().map(|(b, p)| (b.as_str(), p.as_str())).collect();
-    for rp in rate_params.iter().map(|r| (&r.name, &r.targets)).chain(formulas.iter().map(|f| (&f.name, &f.targets))) {
-        for (bpat, ppat) in rp.1 {
-            let wild = |s: &str| s.contains(['*', '?', '[']);
-            let found = if wild(bpat) || wild(ppat) {
-                cells.iter().any(|(b, p)| matches(bpat, b) && matches(ppat, p))
-            } else {
-                cell_set.contains(&(bpat.as_str(), ppat.as_str()))
-            };
-            if !found {
-                return Err(DatacardError(format!(
-                    "{path}: rateParam {} ({bpat}, {ppat}) matches no cell",
-                    rp.0
-                )));
+            // Combine stops at a parameter it is to make outside its range. One that a param or an extArg line
+            // makes is made before these lines are read, and they are not looked at.
+            let made_before = params.iter().any(|p| p.name == rp.name) || ext_args.iter().any(|(n, ..)| *n == rp.name);
+            if let (Some((lo, hi)), false) = (line.range, made_before) {
+                if line.value < lo || line.value > hi {
+                    return Err(DatacardError(format!(
+                        "{path}:{}: rateParam {} starts at {}, outside its range [{lo},{hi}]",
+                        line.line, rp.name, line.value
+                    )));
+                }
             }
         }
     }
-
     Ok(Datacard {
         path: path.to_string(),
         bins,
@@ -827,8 +936,10 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
         shape_systs,
         formulas,
         ext_args,
+        constants,
         groups,
         systematics,
+        first_kinds,
     })
 }
 

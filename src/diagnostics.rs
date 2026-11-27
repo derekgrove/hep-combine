@@ -172,6 +172,20 @@ pub fn yields(
     seed: u64,
     prefit: bool,
 ) -> Result<Yields, String> {
+    yields_scaled(model, params, cov, toys, seed, prefit, 1.0)
+}
+
+/// `yields`, post-fit with the variance of each bin's MC-stat parameter times `scale`, as `cov` is taken to be the
+/// fit's covariance times it (`fit_diagnostics_scaled`).
+fn yields_scaled(
+    model: &Model,
+    params: &[f64],
+    cov: &DMatrix<f64>,
+    toys: usize,
+    seed: u64,
+    prefit: bool,
+    scale: f64,
+) -> Result<Yields, String> {
     let nb = model.bins.len();
     let nu = model.cell_yields(params);
     let nu_b = model.sum_by_bin(nu.iter().copied());
@@ -214,7 +228,8 @@ pub fn yields(
                 1.0
             } else {
                 let mu = (nu_b[b] + shift[b]).max(1e-12);
-                1.0 / (1.0 + model.n_obs[b] * t[b] * t[b] / (mu * mu)).sqrt()
+                // (the root of the scale apart: a scale of 1 leaves the width as it is, to the bit)
+                scale.sqrt() / (1.0 + model.n_obs[b] * t[b] * t[b] / (mu * mu)).sqrt()
             }
         })
         .collect();
@@ -286,6 +301,14 @@ pub fn yields(
                 .collect()
         };
         let flat_drawn: Vec<usize> = if prefit { free.iter().copied().filter(|&k| model.is_flat(k)).collect() } else { Vec::new() };
+        // What a draw is made around: the fit's point, and pre-fit, for a Gaussian constraint, its observable,
+        // which is where the parameter starts unless it was set by hand
+        let mut centre = params.to_vec();
+        if prefit {
+            for c in &model.constraints {
+                centre[c.index] = model.gobs[c.index];
+            }
+        }
         let one_toy = |toy: usize| -> Squares {
             let stream = seed.wrapping_mul(1_000_003).wrapping_add(toy as u64 + 1);
             let mut rng = Rng::new(stream);
@@ -295,7 +318,7 @@ pub fn yields(
             for (r, &k) in free.iter().enumerate() {
                 deviation[r] = (0..=r).map(|c| l[(r, c)] * z[c]).sum::<f64>();
                 let (lo, hi) = model.bounds[k];
-                p[k] = (params[k] + deviation[r]).clamp(lo, hi);
+                p[k] = (centre[k] + deviation[r]).clamp(lo, hi);
             }
             if !gamma_drawn.is_empty() {
                 // a stream of their own, so that the other parameters' draws are the same with or without them
@@ -314,16 +337,18 @@ pub fn yields(
             }
             let nt = model.cell_yields(&p);
             // the MC-stat parameters: at their constraint's centre pre-fit, post-fit following the other parameters
-            // along their slopes; a normal deviation around that; Combine's range for them, -7 to 7. The bin's error
-            // is the one of this draw's yields, and so is each process's share of the shift (CMSHistErrorPropagator
-            // computes both from the processes' current normalisations).
+            // along their slopes; a normal deviation around that, without a range (Combine makes them in -7 to 7 and
+            // takes the range away for the fit and its draws, as it does for every Gaussian-constrained nuisance:
+            // FitterAlgoBase::optimizeBounds; a fit can end beyond 7). The bin's error is the one of this draw's
+            // yields, and so is each process's share of the shift (CMSHistErrorPropagator computes both from the
+            // processes' current normalisations).
             let coeff_t = model.cell_coeffs(&p);
             let t_t = model.mc_error(&coeff_t);
             let shift_t: Vec<f64> = (0..nb)
                 .map(|b| {
                     let z = rng.normal(0.0, 1.0) * s_x[b];
                     let best = if prefit { 0.0 } else { x[b] + slopes.iter().zip(&deviation).map(|(s, d)| s[b] * d).sum::<f64>() };
-                    t_t[b] * (best + z).clamp(-7.0, 7.0)
+                    t_t[b] * (best + z)
                 })
                 .collect();
             let share_t = |i: usize| {
@@ -632,9 +657,9 @@ fn correlation(res: &FitResult) -> Value {
     json!({"names": res.names, "matrix": matrix})
 }
 
-fn fit_entry(model: &Model, result: FitResult, toys: usize, seed: u64) -> Result<FitEntry, String> {
-    let cov = full_covariance(model, &result);
-    let yields = yields(model, &result.point, &cov, toys, seed, false)?;
+fn fit_entry(model: &Model, result: FitResult, toys: usize, seed: u64, scale: f64) -> Result<FitEntry, String> {
+    let cov = full_covariance(model, &result) * scale;
+    let yields = yields_scaled(model, &result.point, &cov, toys, seed, false, scale)?;
     Ok(FitEntry { result, yields })
 }
 
@@ -659,6 +684,22 @@ pub fn fit_diagnostics_with(
     robust: bool,
     log: &dyn Fn(&str),
 ) -> Result<Diagnostics, String> {
+    fit_diagnostics_scaled(model, toys, seed, skip_sb, robust, 1.0, log)
+}
+
+/// `fit_diagnostics_with`, the uncertainties of the post-fit yields from each fit's covariance times `scale`. The
+/// covariance Combine draws from is Minuit's, the inverse of the Hessian times twice Minuit's error level: that
+/// level is 0.5 for a likelihood, and another where Combine's fit keeps the one `FitterAlgoBase` asks for
+/// (`--X-rtd MINIMIZER_no_analytic`). The fits' results are not scaled.
+pub(crate) fn fit_diagnostics_scaled(
+    model: &Model,
+    toys: usize,
+    seed: u64,
+    skip_sb: bool,
+    robust: bool,
+    scale: f64,
+    log: &dyn Fn(&str),
+) -> Result<Diagnostics, String> {
     let poi = model.poi.clone();
     let n = model.names.len();
     let mut prior = DMatrix::zeros(n, n);
@@ -674,14 +715,15 @@ pub fn fit_diagnostics_with(
         let (lo, hi) = model.bounds[k];
         prior[(k, k)] = (hi - lo).powi(2) / 12.0;
     }
-    let prefit = yields(model, &model.nominal(1.0), &prior, toys, seed, true)?;
+    // pre-fit: the parameters where the model starts, r = 1 (Combine's `preFitValue`)
+    let prefit = yields(model, &model.with_value(&model.initial, &poi, 1.0), &prior, toys, seed, true)?;
     log("background-only fit (r = 0):");
     let mut fb = fit(model, &[(poi.clone(), 0.0)], None, log)?;
     if robust {
         crate::robust_hesse::apply(model, &mut fb, log);
     }
     let fb_point = fb.point.clone();
-    let fit_b = fit_entry(model, fb, toys, seed)?;
+    let fit_b = fit_entry(model, fb, toys, seed, scale)?;
     let fit_s = if skip_sb {
         None
     } else {
@@ -692,7 +734,7 @@ pub fn fit_diagnostics_with(
         if robust {
             crate::robust_hesse::apply(model, &mut fs, log);
         }
-        Some(fit_entry(model, fs, toys, seed)?)
+        Some(fit_entry(model, fs, toys, seed, scale)?)
     };
     Ok(Diagnostics {
         bins: model.bins.clone(),

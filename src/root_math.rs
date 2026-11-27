@@ -2,8 +2,10 @@
 //! (`utils::makeDataGraph`: `GetBinErrorLow` and `GetBinErrorUp`). ROOT computes them with the Cephes library's
 //! inverse incomplete gamma function (`ROOT::Math::Cephes::igami`, Cephes 2.8 by S. L. Moshier); the functions below
 //! are that algorithm, step for step. Where the compiler of an arm64 ROOT fuses a multiply and an add into one
-//! instruction (clang contracts `a * b + c` there), these do the same with `mul_add`: so the errors are those of ROOT
-//! built for arm64 to the last bit; a ROOT built for x86-64 without fused multiply-adds can differ in the last bits.
+//! instruction (clang contracts `a * b + c` there), these do the same with `mul_add`: so on macOS the errors are those
+//! of ROOT built for arm64 to the last bit. `exp` and `log` are the system's, as they are ROOT's: on Linux they move
+//! the last bit of some errors (1.841021644577239 for 1.8410216445772387), and a ROOT built for x86-64 without fused
+//! multiply-adds can differ in the last bits too.
 //!
 //! The functions ported here (`lgam`, `igam`, `igamc`, `igami`, `ndtri`, `polevl`, `p1evl`) were read in ROOT's copy
 //! of them, `math/mathcore/src/SpecFuncCephes.cxx` and `SpecFuncCephesInv.cxx`, which names their source: "gamma and
@@ -303,6 +305,72 @@ fn igami(a: f64, y0: f64) -> f64 {
     x
 }
 
+/// `ROOT::Math::normal_cdf_c(7)`, the probability beyond 7 standard deviations: 1.279812543885835e-12.
+const BEYOND_7_SIGMA: f64 = f64::from_bits(0x3d76_83c3_6759_a444);
+
+/// The range Combine gives the Poisson parameter of a process with `n` unweighted MC events in a bin (autoMCStats
+/// below its threshold): 7 standard deviations each way, as `CMSHistErrorPropagator` computes them,
+/// `0.5 chisquared_quantile(p, 2n)` and `0.5 chisquared_quantile(1 - p, 2n + 2)` with p = `normal_cdf_c(7)`, where
+/// ROOT's `chisquared_quantile(z, r)` is `2 igami(r / 2, 1 - z)`.
+pub fn poisson_parameter_range(n: f64) -> (f64, f64) {
+    if !n.is_finite() || n < 0.0 {
+        return (0.0, f64::INFINITY); // no count: no range (the quantile below does not end on one)
+    }
+    let p = BEYOND_7_SIGMA;
+    (igami(n, 1.0 - p), igami(n + 1.0, 1.0 - (1.0 - p)))
+}
+
+/// `TMath::Poisson(x, mu)`: the Poisson probability, continued to an x that is not a whole number; 0 below 0.
+fn tmath_poisson(x: f64, mu: f64) -> f64 {
+    if x < 0.0 {
+        0.0
+    } else if x == 0.0 {
+        (-mu).exp()
+    } else {
+        (x * mu.ln() - lgam(x + 1.0) - mu).exp()
+    }
+}
+
+/// The range Combine gives the global observable of a Poisson constraint whose count is `n`: down from n and up from
+/// n + 2, in steps of 1 and 2 (of sqrt(n) above 10), until the Poisson probability at mean n + 1 is `p` or less;
+/// written into the workspace with six decimals. p is 1e-12 for a gmN line (`ModelTools.py`) and `normal_cdf_c(7)`
+/// for a process's MC statistics (`ShapeTools.py`): [`GMN_TAIL`] and [`MC_STAT_TAIL`].
+pub fn poisson_observable_range(n: f64, p: f64) -> (f64, f64) {
+    let (down, up) = if n > 10.0 { (n.sqrt(), n.sqrt()) } else { (1.0, 2.0) };
+    let mut lo = n;
+    while lo > 0.0 && tmath_poisson(lo, n + 1.0) > p {
+        lo -= down;
+    }
+    let mut hi = n + 2.0;
+    while tmath_poisson(hi, n + 1.0) > p {
+        hi += up;
+    }
+    let six = |v: f64| format!("{v:.6}").parse().unwrap_or(v);
+    (six(lo), six(hi))
+}
+
+/// The tail probability that ends the range of a gmN line's observable.
+pub const GMN_TAIL: f64 = 1e-12;
+/// The tail probability that ends the range of the observable of a process's Poisson MC statistics.
+pub const MC_STAT_TAIL: f64 = BEYOND_7_SIGMA;
+
+/// The range Combine gives a gmN parameter (`ModelTools.py`): from N + 1 down by factors of 0.8 and up by factors of
+/// 1.2, until the Poisson probability of N is 1e-12 or less, written into the workspace with six decimals. From 0
+/// for N = 0.
+pub fn gamma_parameter_range(n: f64) -> (f64, f64) {
+    let p = |mu: f64| tmath_poisson(n, mu);
+    let mut lo = if n > 0.0 { n + 1.0 } else { 0.0 };
+    while lo > 0.0 && p(lo) > 1e-12 {
+        lo *= 0.8;
+    }
+    let mut hi = n + 1.0;
+    while p(hi) > 1e-12 {
+        hi *= 1.2;
+    }
+    let six = |v: f64| format!("{v:.6}").parse().unwrap_or(v);
+    (six(lo), six(hi))
+}
+
 /// `TH1::GetBinErrorLow` and `TH1::GetBinErrorUp` of every bin of a histogram with `contents`, `Sumw2(false)` and
 /// `SetBinErrorOption(TH1::kPoisson)`, asked bin by bin, low then up, as `makeDataGraph` does. With n the integer
 /// part of a content c: low = c - (the alpha/2 quantile of a gamma of shape n), 0 for n = 0; up = (the 1 - alpha/2
@@ -343,8 +411,18 @@ mod tests {
         }
     }
 
-    /// ROOT 6.34.10 and 6.38.04 on arm64 (`TH1F` with `SetBinErrorOption(TH1::kPoisson)`, `GetBinErrorLow`,
-    /// `GetBinErrorUp`), printed with `repr`: these are the bits, and the tolerance is 0.
+    /// Equal to the bit where the reference values were taken (macOS on arm64); elsewhere the system's `exp` and
+    /// `log` can move the last bits: within 1e-13.
+    fn same(got: (f64, f64), root: (f64, f64)) -> bool {
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            return got == root;
+        }
+        let near = |a: f64, b: f64| (a - b).abs() <= 1e-13 * b.abs().max(1.0);
+        near(got.0, root.0) && near(got.1, root.1)
+    }
+
+    /// ROOT 6.34.10 and 6.38.04 on macOS arm64 (`TH1F` with `SetBinErrorOption(TH1::kPoisson)`, `GetBinErrorLow`,
+    /// `GetBinErrorUp`), printed with `repr`: there these are the bits, and the tolerance is 0.
     #[test]
     fn poisson_errors_are_roots() {
         let root = [
@@ -357,10 +435,11 @@ mod tests {
         ];
         let got = poisson_errors(&root.map(|r| r.0));
         for (r, e) in root.iter().zip(&got) {
-            assert_eq!(*e, (r.1, r.2), "{}", r.0);
+            assert!(same(*e, (r.1, r.2)), "{}: {e:?}", r.0);
         }
         // a negative count switches the histogram to normal errors, sqrt(|c|), from that bin on
         let got = poisson_errors(&[3.0, -1.0, 4.0, 0.0]);
-        assert_eq!(got, [(1.632704685821775, 2.918185832145859), (1.0, 1.0), (2.0, 2.0), (0.0, 0.0)]);
+        assert!(same(got[0], (1.632704685821775, 2.918185832145859)), "{:?}", got[0]);
+        assert_eq!(got[1..], [(1.0, 1.0), (2.0, 2.0), (0.0, 0.0)]);
     }
 }

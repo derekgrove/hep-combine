@@ -320,6 +320,14 @@ pub fn fit_with(
             return Err(format!("cannot fix {name}: no such parameter"));
         }
     }
+    // what the card holds constant is held in every fit, where the model has it
+    let mut held = fixed.to_vec();
+    for &k in &model.constant {
+        if !held.iter().any(|(name, _)| *name == model.names[k]) {
+            held.push((model.names[k].clone(), model.initial[k]));
+        }
+    }
+    let fixed = &held[..];
     let mut full = start
         .map(|s| s.to_vec())
         .unwrap_or_else(|| model.initial.clone());

@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use cardfit::diagnostics::fit_diagnostics_with;
 use cardfit::{fit, load, quiet, Model};
+use hep_root::write::{Axis, Directory, Histogram, HistogramClass, Options};
 
 /// Write `text` as `<tmp>/rules/<name>/card.txt`.
 fn card(name: &str, text: &str) -> String {
@@ -86,12 +87,14 @@ fn the_first_rate_param_line_in_combines_order_makes_the_parameter() {
     assert!(near(a, 27.687, 1e-4) && near(b, 150.0, 1e-4), "{a} {b}");
     assert!(near(value("SF"), 1.1, 1e-6), "{}", value("SF"));
 
-    // a wildcard line names every process, and for each every bin, in the order of the card: `* bkg` reaches (A, bkg)
-    // before the line on B alone
-    let wild = two_channels("45 150", "5 25 0.5 100", "SF rateParam * bkg 1 [0.5,2]\nSF rateParam B bkg 3 [0.9,1.1]\n");
-    let (card_read, _) = load(&card("rp_wild", &wild), "120", &quiet).unwrap();
+    // a wildcard line names every process, and for each every bin: `* *` puts (B, sig) before (A, bkg), so SF's line
+    // on (B, sig) makes it although the one on (A, bkg) is earlier in the card. Combine: A/bkg 25 before the fit and
+    // SF in 0.9 to 1.1 (37.5 if the pairs went bin by bin).
+    let wild = two_channels("45 150", "5 25 0.5 100", "X rateParam * * 1 [0.5,2]\nSF rateParam A bkg 1.5 [0.5,2]\nSF rateParam B sig 1 [0.9,1.1]\n");
+    let (card_read, m) = load(&card("rp_wild", &wild), "120", &quiet).unwrap();
     let sf = card_read.rate_params.iter().find(|p| p.name == "SF").unwrap();
-    assert_eq!((sf.initial, sf.bounds), (1.0, Some((0.5, 2.0))));
+    assert_eq!((sf.initial, sf.bounds), (1.0, Some((0.9, 1.1))));
+    assert!(near(m.cell_yields(&m.nominal(1.0))[1], 25.0, 1e-12));
 }
 
 /// A `param` line makes its parameter before any `rateParam` line is read (`ModelTools.py`: `doNuisances`, then
@@ -254,5 +257,396 @@ fn a_hessian_without_an_inverse_still_gives_the_yields_their_errors() {
         assert!(near(s.bins[bin].total[0], value, 1e-4) && near(s.bins[bin].total[1] / error, 1.0, 0.03), "{:?}", s.bins[bin].total);
         assert!(near(s.bins[bin].total[1], b.bins[bin].total[1], 1e-4), "{:?} {:?}", s.bins[bin].total, b.bins[bin].total);
         assert_eq!(s.bins[bin].total_signal, [0.0, 0.0]);
+    }
+}
+
+/// One channel `a` with sig 5 and bkg 10, a lumi lnN on both, and `lines` after it.
+fn one_channel(observation: &str, lumi: &str, lines: &str) -> String {
+    format!("imax 1\njmax 1\nkmax *\n---\nbin a\nobservation {observation}\n---\nbin a a\nprocess sig bkg\nprocess 0 1\nrate 5 10\n---\nlumi lnN {lumi} {lumi}\n{lines}")
+}
+
+/// Combine makes a bin's MC-statistics parameter in -7 to 7 and takes the range away for the fit and its draws, as
+/// for every Gaussian-constrained nuisance (`FitterAlgoBase::optimizeBounds`). With 400 events on 105 +- 20 its
+/// background-only fit ends at 8.562 and the total is 283.88 +- 12.04 (20,000 toys; 12.03 to 12.15 here over four
+/// seeds). Held to 7 in the draws and not in the fit, the error was 33.
+#[test]
+fn an_mc_statistics_parameter_has_no_range() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("rules").join("beyond7");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut top = Directory::new();
+    let a = top.add_directory("A", Directory::new()).unwrap();
+    for (name, value, error) in [("bkg", 100.0, 20.0), ("sig", 5.0, 0.5), ("data_obs", 400.0, 20.0)] {
+        let axis = Axis::Fixed { bins: 1, min: 0.0, max: 1.0 };
+        a.add_histogram(Histogram::new(HistogramClass::TH1F, name, name, axis).with_values(&[value]).with_variances(&[error * error])).unwrap();
+    }
+    top.write_file(dir.join("s.root"), &Options::default()).unwrap();
+    let text = "imax 1\njmax 1\nkmax *\n---\nshapes * * s.root $CHANNEL/$PROCESS\n---\nbin A\nobservation 400\n---\nbin A A\nprocess sig bkg\nprocess 0 1\nrate 5 100\n---\nlumi lnN 1.02 1.02\n* autoMCStats 0\n";
+    let m = model("beyond7", text);
+    let d = fit_diagnostics_with(&m, 20_000, 123456, true, false, &quiet).unwrap();
+    let (_, x) = m.expected(&d.fit_b.result.point);
+    assert!(near(x[0], 8.5621, 1e-4), "{x:?}");
+    let total = d.fit_b.yields.bins[0].total;
+    assert!(near(total[0], 283.879, 1e-5) && near(total[1] / 12.09, 1.0, 0.02), "{total:?}");
+}
+
+/// A `param` line on the signal strength is its constraint, and gives r the line's range in Combine: 0.819898 with
+/// `r param 1 0.5 [0,3]`, there and here. (A second parameter named r was made for it, which scaled nothing, and r was
+/// left free: 0.4.) With a range that does not start at 0 Combine fits r below 0, or the background-only fit above
+/// it: refused, with the line that gives the range.
+#[test]
+fn a_param_line_on_the_signal_strength_constrains_it() {
+    let m = model("param_r", &one_channel("12", "1.05", "r param 1 0.5 [0,3]\n"));
+    assert_eq!(m.names.iter().filter(|name| *name == "r").count(), 1);
+    assert_eq!(m.r_max, Some(3.0));
+    let f = fit(&m, &[], None, &quiet).unwrap();
+    assert!(near(f.point[m.index("r")], 0.819898, 2e-5), "{}", f.point[m.index("r")]);
+    // 4 sigma below the mean is 0 here, and the line needs no range of its own: Combine's 0.944191 in 0 to 2
+    let m = model("param_r_4sigma", &one_channel("12", "1.05", "r param 1 0.25\n"));
+    assert_eq!(m.r_max, Some(2.0));
+    let f = fit(&m, &[], None, &quiet).unwrap();
+    assert!(near(f.point[m.index("r")], 0.944191, 2e-5), "{}", f.point[m.index("r")]);
+    assert_eq!(model("param_r_none", &one_channel("12", "1.05", "")).r_max, None);
+    for (line, range) in [("r param 1 0.5", "[-1,3]"), ("r param 0 0.5", "[-2,2]"), ("r param 2 0.25", "[1,3]"), ("r param 1 0.5 [0.5,3]", "[0.5,3]")] {
+        let e = cardfit::read(&card("param_r_range", &one_channel("12", "1.05", &format!("{line}\n")))).unwrap_err().to_string();
+        assert!(e.contains(&format!("the range {range} in Combine")) && e.contains("only a range from 0 is supported yet"), "{line}: {e}");
+    }
+}
+
+/// Combine makes one variable of a name, by the first of its lines it comes to: param lines, then extArgs, then the
+/// rateParams with a number, then the formulas (`ModelTools.py`). The lines it leaves alone still say which rates the
+/// variable scales.
+#[test]
+fn one_name_is_one_parameter_made_by_the_first_of_its_lines() {
+    // a param line and a formula: the formula is not made, and x (2 +- 0.1) scales a/bkg. Combine: 20 before the fit,
+    // 20.893 with x 2.04454 in the background-only fit. (The formula of lumi gave 0.)
+    let m = model("name_param_formula", &one_channel("30", "1.05", "x rateParam a bkg (@0*3) lumi\nx param 2 0.1\n"));
+    assert!(m.formulas.is_empty());
+    assert!(near(m.cell_yields(&m.nominal(1.0))[1], 20.0, 1e-12));
+    let fb = fit(&m, &[("r".into(), 0.0)], None, &quiet).unwrap();
+    assert!(near(m.cell_yields(&fb.point)[1], 20.893, 1e-4) && near(fb.point[m.index("x")], 2.04454, 2e-5), "{:?}", fb.point);
+
+    // a number and a formula: k, made by the number, scales b/bkg too. Combine: 20 and 20 before the fit (30 from the
+    // formula), 25 and 25 after.
+    let lines = "k rateParam A bkg 2 [0,5]\nk rateParam B bkg (@0+3) lumi\n";
+    let m = model("name_number_formula", &two_channels("30 20", "5 10 5 10", lines).replace("1.02", "1.05"));
+    assert!(m.formulas.is_empty());
+    let y = m.cell_yields(&m.nominal(1.0));
+    assert!(near(y[1], 20.0, 1e-12) && near(y[3], 20.0, 1e-12), "{y:?}");
+    let ((a, b), _) = background_fit(&m);
+    assert!(near(a, 25.0, 1e-5) && near(b, 25.0, 1e-5), "{a} {b}");
+
+    // an extArg and a rateParam: the extArg's 3 in 0 to 10, not the rateParam's 1 in 0 to 2. Combine: 30 before the
+    // fit, 60 after (20.3 with the rateParam's range).
+    let m = model("name_extarg", &one_channel("60", "1.02", "k extArg 3 [0,10]\nk rateParam a bkg 1 [0,2]\n"));
+    let k = m.index("k");
+    assert_eq!((m.initial[k], m.bounds[k]), (3.0, (0.0, 10.0)));
+    assert!(near(m.cell_yields(&m.nominal(1.0))[1], 30.0, 1e-12));
+    let fb = fit(&m, &[("r".into(), 0.0)], None, &quiet).unwrap();
+    assert!(near(m.cell_yields(&fb.point)[1], 60.0, 1e-4), "{:?}", fb.point);
+}
+
+/// What Combine reads without a word and no card means is refused: a rate scaled by the square of a parameter, a
+/// constraint that depends on the order of two lines, a parameter made outside its range (there Combine stops too).
+#[test]
+fn names_that_no_card_means_are_refused() {
+    let refused = |name: &str, text: &str| load(&card(name, text), "120", &quiet).map(|_| ()).unwrap_err();
+    // a/bkg named by two lines of k: Combine multiplies it by k twice (40 before the fit for 10 times 2)
+    let twice = "imax 2\njmax 1\nkmax *\n---\nbin a b\nobservation 30 20\n---\nbin a a b b\nprocess sig bkg sig bkg\nprocess 0 1 0 1\nrate 5 10 5 10\n---\nk rateParam a bkg 2 [0,10]\nk rateParam * bkg 2 [0,10]\n";
+    let e = refused("twice", twice);
+    assert!(e.contains("rateParam k: two of its lines name a/bkg"), "{e}");
+    let e = refused("twice_formula", &twice.replace("2 [0,10]", "(@0*2) r"));
+    assert!(e.contains("rateParam k: two of its lines name a/bkg"), "{e}");
+    // a systematic that is also a param line: Combine keeps the lnN's unit constraint and starts lumi at 0.5, or the
+    // reverse with the lines the other way round
+    let e = refused("lnn_param", &one_channel("12", "1.1", "lumi param 0.5 1\n"));
+    assert!(e.contains("lumi is a systematic of the rate table and a param line"), "{e}");
+    // a rateParam, an extArg or a formula of the name of a systematic or of r: Combine scales the rate by that variable
+    for (name, line) in [("lumi", "lumi rateParam a bkg 1"), ("lumi", "lumi extArg 1"), ("lumi", "lumi rateParam a bkg (@0*2) r"), ("r", "r rateParam a bkg 1")] {
+        let e = refused("named_twice", &one_channel("12", "1.1", &format!("{line}\n")));
+        assert!(e.starts_with(&format!("{name} is ")) && e.contains("one name is one variable"), "{line}: {e}");
+    }
+    // two formulas of one name: Combine makes the first and takes the other for it
+    let e = refused("two_formulas", &two_channels("30 20", "5 10 5 10", "f rateParam A bkg (@0*2) r\nf rateParam B bkg (@0*3) r\n"));
+    assert!(e.contains("card.txt:15:") && e.contains("rateParam f is the formula (@0*2) of r on another line"), "{e}");
+    // a rateParam made outside its range; not one a param line makes first, whose rateParam lines are not looked at
+    let e = refused("out_of_range", &one_channel("12", "1.1", "k rateParam a bkg 7 [0,5]\n"));
+    assert!(e.contains("card.txt:14:") && e.contains("rateParam k starts at 7, outside its range [0,5]"), "{e}");
+    let m = model("out_of_range_param", &one_channel("12", "1.1", "k param 1 0.1\nk rateParam a bkg 7 [0,5]\n"));
+    assert_eq!(m.initial[m.index("k")], 1.0);
+}
+
+/// After the `rate` line Combine reads every line as a systematic: one of the card's keywords there stops it
+/// ("Unsupported pdf"). A second `rate` line replaced the rates here.
+#[test]
+fn the_cards_keywords_are_read_before_the_rate_line_only() {
+    let plain = two_channels("30 200", "5 25 0.5 190", "");
+    for line in ["rate 50 100 50 100", "bin A A B B", "process sig bkg sig bkg", "observation 1 2", "shapes * * FAKE", "kmax 3"] {
+        let e = cardfit::read(&card("keyword_after", &format!("{plain}{line}\n"))).unwrap_err().to_string();
+        let key = line.split(' ').next().unwrap();
+        assert!(e.contains("card.txt:14:") && e.contains(&format!("a {key} line after the rate line")), "{line}: {e}");
+    }
+    // a title whose second word is a type of systematic is still a title: Combine skips it, as any text there
+    for title in ["Signal shape study", "A lnN example", "The rateParam lines are further down", "Two-channel param card v2"] {
+        let m = model("title", &format!("{title}\n{plain}"));
+        assert_eq!(m.names, model("title_plain", &plain).names, "{title}");
+    }
+    // a card without a rate line is told that, not that its systematics come before one
+    let e = cardfit::read(&card("no_rate", &plain.replace("rate 5 25 0.5 190\n", ""))).unwrap_err().to_string();
+    assert!(e.contains("incomplete bin/process/process/rate block") && !e.contains("before the rate line"), "{e}");
+}
+
+/// A rateParam's bin and process are patterns when one of them has a `*`, and names as they stand otherwise
+/// (`DatacardParser.py`: Combine stops at `?` alone, "No such channel/process").
+#[test]
+fn rate_param_patterns_need_a_star() {
+    let e = cardfit::read(&card("pattern_name", &two_channels("30 200", "5 25 0.5 190", "SF rateParam ? bkg 1\n"))).unwrap_err().to_string();
+    assert!(e.contains("card.txt:14: rateParam SF: no such channel/process '?/bkg'"), "{e}");
+    let m = model("pattern_star", &two_channels("30 200", "5 25 0.5 190", "SF rateParam ? bk* 2\n"));
+    let y = m.cell_yields(&m.nominal(1.0));
+    assert_eq!((y[0], y[1], y[2], y[3]), (5.0, 50.0, 0.5, 380.0));
+}
+
+/// `=` names a group of nuisances and `+=` adds to it; Combine stops at anything else, and at a group named twice.
+#[test]
+fn a_group_is_named_once_and_added_to() {
+    let lines = "jes lnN 1.01 1.01 1.01 1.01\nexp group = lumi\nexp group += jes lumi\n";
+    let (card_read, _) = load(&card("groups", &two_channels("30 200", "5 25 0.5 190", lines)), "120", &quiet).unwrap();
+    assert_eq!(card_read.groups, [("exp".to_string(), vec!["lumi".to_string(), "jes".to_string()])]);
+    for (bad, message) in [("exp group lumi", "needs = or +="), ("exp group = lumi\nexp group = lumi", "defined twice"), ("exp group += lumi", "before it is defined")] {
+        let e = cardfit::read(&card("groups_bad", &two_channels("30 200", "5 25 0.5 190", &format!("{bad}\n")))).unwrap_err().to_string();
+        assert!(e.contains(message), "{bad}: {e}");
+    }
+}
+
+/// An extArg with `[const]` where its range goes is constant (it floated here). With k = 2 held, Combine's
+/// background-only fit moves lumi alone (a/bkg 20.314, lumi 0.785893) and r is 8; with k free a/bkg is 60. A param
+/// line of the name makes the parameter first, and Combine does not look at the extArg line: 22.07 with k 2.17444.
+#[test]
+fn an_ext_arg_can_be_constant() {
+    let formula = "f rateParam a bkg (@0) k\n";
+    let m = model("extarg_const", &one_channel("60", "1.02", &format!("k extArg 2 [const]\n{formula}")));
+    assert_eq!(m.constant, [m.index("k")]);
+    let fb = fit(&m, &[("r".into(), 0.0)], None, &quiet).unwrap();
+    assert!(!fb.names.iter().any(|name| name == "k"));
+    assert!(near(m.cell_yields(&fb.point)[1], 20.314, 1e-4) && near(fb.point[m.index("lumi")], 0.785893, 2e-5), "{:?}", fb.point);
+    let fs = fit(&m, &[], None, &quiet).unwrap();
+    assert!(near(fs.point[m.index("r")], 8.0, 1e-5) && fs.point[m.index("k")] == 2.0, "{:?}", fs.point);
+
+    let m = model("extarg_floating", &one_channel("60", "1.02", &format!("k extArg 2\n{formula}")));
+    assert!(m.constant.is_empty());
+    let fb = fit(&m, &[("r".into(), 0.0)], None, &quiet).unwrap();
+    assert!(near(m.cell_yields(&fb.point)[1], 60.0, 1e-4), "{:?}", fb.point);
+
+    let m = model("extarg_const_param", &one_channel("60", "1.02", &format!("k param 2 0.1\nk extArg 2 [const]\n{formula}")));
+    assert!(m.constant.is_empty());
+    let fb = fit(&m, &[("r".into(), 0.0)], None, &quiet).unwrap();
+    assert!(near(m.cell_yields(&fb.point)[1], 22.07, 1e-4) && near(fb.point[m.index("k")], 2.17444, 2e-5), "{:?}", fb.point);
+
+    // Combine keeps one line for each name, the last: 3 in 0 to 10 and floating here (30 before the fit, 60 after)
+    let m = model("extarg_twice", &one_channel("60", "1.02", &format!("k extArg 2 [const]\nk extArg 3 [0,10]\n{formula}")));
+    assert!(m.constant.is_empty());
+    assert_eq!((m.initial[m.index("k")], m.bounds[m.index("k")]), (3.0, (0.0, 10.0)));
+    let m = model("extarg_twice_const", &one_channel("60", "1.02", &format!("k extArg 3 [0,10]\nk extArg 2 [const]\n{formula}")));
+    assert_eq!((m.constant.len(), m.initial[m.index("k")]), (1, 2.0));
+
+    // a value outside the range starts at its nearer end: Combine's 100 before the fit, for 20 in 0 to 10
+    let m = model("extarg_clip", &one_channel("60", "1.02", &format!("k extArg 20 [0,10]\n{formula}")));
+    assert!(near(m.cell_yields(&m.nominal(1.0))[1], 100.0, 1e-12));
+
+    // anything else where the range goes is refused. Combine stops at a word without a bracket and at a word after
+    // the range; `[5]` it reads as the range from the value to 5, and after `[10,0]` it goes on with a variable in an
+    // empty range, which no card means.
+    for bad in ["k extArg 2 const", "k extArg 2 [0,10] x", "k extArg 2 [5]", "k extArg 2 [10,0]"] {
+        let e = cardfit::read(&card("extarg_bad", &one_channel("60", "1.02", &format!("{bad}\n")))).unwrap_err().to_string();
+        assert!(e.contains("extArg range should be [min,max] or [const], got"), "{bad}: {e}");
+    }
+}
+
+/// `nan` and `inf` parse as numbers, in Rust as in Python, and no card means either: the results were NaN, or a panic
+/// where a range is applied. An infinite end of a range is an open end.
+#[test]
+fn nan_and_inf_are_no_numbers_of_a_card() {
+    let lines = [
+        "k extArg 1 [nan,nan]", "k extArg nan", "k extArg inf", "k rateParam a bkg nan", "k rateParam a bkg inf", "k rateParam a bkg 1 [nan,2]",
+        "k rateParam a bkg 1 [0,NaN]", "k rateParam a bkg 1 [inf,inf]", "k param nan 1", "k param 1 nan", "k param inf 1", "jes lnN nan 1.1",
+        "jes lnN 1.1/nan 1.1", "jes lnN inf 1.1", "g gmN 4 nan -",
+    ];
+    for line in lines {
+        let e = cardfit::read(&card("nan", &one_channel("60", "1.02", &format!("{line}\n")))).unwrap_err().to_string();
+        assert!(e.contains("card.txt:14") && (e.contains("expected a number, got") || e.contains("range should be [min,max]")), "{line}: {e}");
+    }
+    for (old, new) in [("observation 60", "observation nan"), ("rate 5 10", "rate 5 nan"), ("rate 5 10", "rate inf 10")] {
+        let e = cardfit::read(&card("nan", &one_channel("60", "1.02", "").replace(old, new))).unwrap_err().to_string();
+        assert!(e.contains("expected a number, got"), "{new}: {e}");
+    }
+    let m = model("open_range", &one_channel("60", "1.02", "k rateParam a bkg 1 [0,inf]\n"));
+    assert_eq!(m.bounds[m.index("k")], (0.0, f64::INFINITY));
+}
+
+/// A param line with a sigma of 0 or below, or a range that holds nothing: RooFit says so and Combine goes on, with
+/// a variable in an empty range. Here the fit panicked.
+#[test]
+fn a_param_line_needs_a_width_and_a_range_that_holds_something() {
+    for (line, message) in [("x param 1 -0.1", "param x needs a sigma above 0, got -0.1"), ("x param 1 0", "param x needs a sigma above 0, got 0"), ("x param 1 0.1 [2,0]", "param range should be [min,max], got [2,0]")] {
+        let e = cardfit::read(&card("param_bad", &one_channel("60", "1.02", &format!("{line}\nf rateParam a bkg (@0) x\n")))).unwrap_err().to_string();
+        assert!(e.contains("card.txt:14") && e.contains(message), "{line}: {e}");
+    }
+    // the two widths of an asymmetric constraint are written with their signs
+    let m = model("param_asymmetric", &one_channel("60", "1.02", "x param 1 -0.1/+0.2\nf rateParam a bkg (@0) x\n"));
+    assert!(near(m.bounds[m.index("x")].0, 0.6, 1e-12) && near(m.bounds[m.index("x")].1, 1.8, 1e-12));
+}
+
+/// `combineCards.py` writes a line for every bin a `*` matched, also where the bin has no such process. Combine wants
+/// the bin and the process to be the card's, not the pair to be a cell (`addRateParam`), and such a line scales
+/// nothing; it was refused here. The pairs that are no cells still count in the order in which Combine comes to the
+/// lines: X below is made by its line on (b, qcd), a pair that Y's line names first, and a/qcd is 30 before the fit
+/// in Combine (20 if the cells alone counted).
+#[test]
+fn a_rate_param_pair_need_not_be_a_cell() {
+    let head = "imax 2\njmax 2\nkmax *\n---\nbin a b\nobservation 60 45\n---\nbin a a a b b\nprocess sig bkg qcd sig bkg\nprocess 0 1 2 0 1\nrate 5 20 10 4 30\n---\nlumi lnN 1.02 1.02 1.02 1.02 1.02\n";
+    let wild = model("noncell_wild", &format!("{head}SF rateParam * qcd 1 [0,5]\nSB rateParam * bkg 1 [0,5]\n"));
+    let lines = "SF rateParam a qcd 1 [0,5]\nSF rateParam b qcd 1 [0,5]\nSB rateParam a bkg 1 [0,5]\nSB rateParam b bkg 1 [0,5]\n";
+    let written = model("noncell_lines", &format!("{head}{lines}"));
+    assert_eq!(wild.names, written.names);
+    assert!(wild.constant.is_empty() && written.constant.is_empty());
+    // Combine's background-only fit of either: 30, 30 and 45 (to 0.02, where it stops)
+    for m in [&wild, &written] {
+        let fb = fit(m, &[("r".into(), 0.0)], None, &quiet).unwrap();
+        let y = m.cell_yields(&fb.point);
+        assert!(near(y[1], 30.0, 1e-5) && near(y[2], 30.0, 1e-5) && near(y[4], 45.0, 1e-5), "{y:?}");
+    }
+
+    let order = model("noncell_order", &format!("{head}Y rateParam b * 1 [0,5]\nX rateParam a qcd 2 [0,5]\nX rateParam b qcd 3 [0,10]\n"));
+    let x = order.index("X");
+    assert_eq!((order.initial[x], order.bounds[x]), (3.0, (0.0, 10.0)));
+    assert!(near(order.cell_yields(&order.nominal(1.0))[2], 30.0, 1e-12));
+
+    // a bin or a process that is not the card's, a pattern that matches none, a word too many: Combine stops at each
+    let cases = [
+        ("SF rateParam c qcd 1", "rateParam SF: no such channel/process 'c/qcd'"),
+        ("SF rateParam a top 1", "rateParam SF: no such channel/process 'a/top'"),
+        ("SF rateParam a top (@0) lumi", "rateParam SF: no such channel/process 'a/top'"),
+        ("SF rateParam c* qcd 1", "rateParam SF with process 'qcd' bin 'c*' doesn't match anything"),
+        ("SF rateParam a qcd 1 [0,5] x", "rateParam takes a bin, a process and a value"),
+    ];
+    for (line, message) in cases {
+        let e = cardfit::read(&card("noncell_bad", &format!("{head}{line}\n"))).unwrap_err().to_string();
+        assert!(e.contains("card.txt:14: ") && e.contains(message), "{line}: {e}");
+    }
+}
+
+/// Combine's fit has the parameters its likelihood depends on. An extArg that no formula uses is none of them, nor is
+/// a rateParam none of whose bins has its process. Here each was a flat direction of the fit, whose Hessian then had
+/// no inverse: no error for any parameter, where Combine has r = 2 with the errors of the card without the line.
+#[test]
+fn a_parameter_nothing_depends_on_is_held() {
+    let head = "imax 1\njmax 1\nkmax *\n---\nbin a\nobservation 30\n---\nbin a a\nprocess sig bkg\nprocess 0 1\nrate 5 20\n---\nlumi lnN 1.02 1.1\n";
+    let plain = fit(&model("unused_plain", head), &[], None, &quiet).unwrap();
+    let m = model("unused_extarg", &format!("{head}k extArg 2\n"));
+    assert_eq!(m.constant, [m.index("k")]);
+    let f = fit(&m, &[], None, &quiet).unwrap();
+    assert_eq!(f.names, plain.names);
+    assert!(near(f.point[m.index("r")], 2.0, 1e-6) && f.point[m.index("k")] == 2.0, "{:?}", f.point);
+    assert!(f.errors.iter().zip(&plain.errors).all(|(a, b)| a.is_finite() && near(*a, *b, 1e-9)), "{:?} {:?}", f.errors, plain.errors);
+    // one that a formula uses, or that a param line constrains, is a parameter of the fit
+    assert!(model("used_formula", &format!("{head}k extArg 2\nf rateParam a bkg (@0/2) k\n")).constant.is_empty());
+    assert!(model("used_param", &format!("{head}k extArg 2\nk param 2 0.5\n")).constant.is_empty());
+
+    let two = "imax 2\njmax 2\nkmax *\n---\nbin a b\nobservation 60 45\n---\nbin a a a b b\nprocess sig bkg qcd sig bkg\nprocess 0 1 2 0 1\nrate 5 20 10 4 30\n---\nlumi lnN 1.02 1.02 1.02 1.02 1.02\n";
+    let m = model("unused_rateparam", &format!("{two}SF rateParam b qcd 1 [0,5]\n"));
+    assert_eq!(m.constant, [m.index("SF")]);
+    let f = fit(&m, &[], None, &quiet).unwrap();
+    assert!(near(f.point[m.index("r")], 5.07288, 2e-5) && f.errors.iter().all(|e| e.is_finite()), "{:?} {:?}", f.point, f.errors);
+}
+
+/// After the rate line Combine skips a line of one word, and a line that starts with two dashes (before it, any line
+/// that is not the card's). Both were errors.
+#[test]
+fn a_word_alone_and_a_dashed_line_are_skipped_after_the_rate_line() {
+    let plain = two_channels("30 200", "5 25 0.5 190", "jes lnN 1.05 1.03 1.05 1.03\n");
+    let noisy = format!("{}end\n", plain.replace("lumi lnN", "Systematics\n-- the luminosity --\n--\nlumi lnN"));
+    assert!(noisy.contains("Systematics\n-- the luminosity --\n--\nlumi lnN 1.02"));
+    let (a, b) = (model("skipped_plain", &plain), model("skipped_noisy", &noisy));
+    assert_eq!(a.names, b.names);
+    assert_eq!(a.nll_and_grad(&a.nominal(1.0)).0, b.nll_and_grad(&b.nominal(1.0)).0);
+}
+
+/// A rateParam formula comes with its arguments: the value of a line of five words, and of a line that ends in a
+/// range, is a number to Combine (`addRateParam`), which stops where it is none ("could not convert string to
+/// float"). A formula alone was read as a constant here, and gave a fit where Combine has none.
+#[test]
+fn a_rate_param_formula_comes_with_its_arguments() {
+    for line in ["f rateParam a bkg (2.0)", "f rateParam a bkg (@0*2) [0,5]", "f rateParam a bkg two"] {
+        let e = cardfit::read(&card("formula_alone", &one_channel("12", "1.05", &format!("{line}\n")))).unwrap_err().to_string();
+        assert!(e.contains("card.txt:14:") && e.contains("is not a number, and a formula needs its arguments after it"), "{line}: {e}");
+    }
+    let m = model("formula_args", &one_channel("12", "1.05", "k extArg 3\nf rateParam a bkg (@0*2.0) k\n"));
+    assert!(near(m.cell_yields(&m.initial)[1], 60.0, 1e-12));
+}
+
+/// The count of a gmN line is what Python's `int()` reads: Combine stops at `2.5` and at `2.0` ("invalid literal for
+/// int()"), and at a count below 0. They were read as 2.5, 2 and -1 events.
+#[test]
+fn a_gmn_count_is_a_whole_number() {
+    for (n, alpha) in [("2.5", "4"), ("2.0", "5"), ("-1", "2")] {
+        let e = cardfit::read(&card("gmn_count", &one_channel("60", "1.02", &format!("cr gmN {n} - {alpha}\n")))).unwrap_err().to_string();
+        assert!(e.contains("card.txt:14") && e.contains(&format!("gmN cr: N is a whole number, 0 or more, got {n}")), "{n}: {e}");
+    }
+    let m = model("gmn_whole", &one_channel("60", "1.02", "cr gmN 2 - 5\n"));
+    assert_eq!(m.gobs[m.index("cr")], 2.0);
+}
+
+/// An autoMCStats line names a channel of the card, or a pattern with a `*`, and has up to three numbers: Combine
+/// stops at another name ("No such channel 'zz'") and at a fourth number. A pattern that matches no channel is read,
+/// there and here.
+#[test]
+fn an_automcstats_line_names_a_channel_and_up_to_three_numbers() {
+    for (line, message) in [("zz autoMCStats 25", "autoMCStats: no such channel 'zz'"), ("* autoMCStats 0 1 1 7", "autoMCStats takes a threshold, include-signal and hist-mode, got 0 1 1 7")] {
+        let e = cardfit::read(&card("auto_line", &one_channel("60", "1.02", &format!("{line}\n")))).unwrap_err().to_string();
+        assert!(e.contains("card.txt:14") && e.contains(message), "{line}: {e}");
+    }
+    let read = cardfit::read(&card("auto_pattern", &one_channel("60", "1.02", "z* autoMCStats 25\n"))).unwrap();
+    assert_eq!(read.auto_mc_stats.len(), 1);
+}
+
+/// Which channels get parameters for their MC statistics. Combine makes none on a card without a shapes line, which
+/// is a counting experiment to it whatever an autoMCStats line says: its significance on 30 events on 5 + 20 is
+/// 1.88739 with `* autoMCStats 0` and without. It makes none for a threshold below 0 (`ShapeTools.py` sets them up
+/// from 0): 400 events on 105 +- 20 have a significance of 21.1489 with `* autoMCStats -1`, as without the line,
+/// and of 11.0717 with a threshold of 0. And it stops where the line covers a channel that has a shapes line and no
+/// histograms (`FAKE`), having no observable to give the parameters: so does the model here, naming the channel.
+#[test]
+fn which_channels_get_mc_statistics_parameters() {
+    let counting = "imax 1\njmax 1\nkmax *\n---\nbin a\nobservation 30\n---\nbin a a\nprocess sig bkg\nprocess 0 1\nrate 5 20\n---\nlumi lnN 1.02 1.1\n";
+    for (name, lines) in [("auto_counting", "* autoMCStats 0\n"), ("auto_counting_none", "")] {
+        let m = model(name, &format!("{counting}{lines}"));
+        assert!(m.bb.iter().all(|b| !b));
+        let z = cardfit::stats::significance(&m, false, 0.0, &quiet).significance;
+        assert!(near(z, 1.88739, 1e-5), "{name}: {z}");
+    }
+
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("rules");
+    let mut top = Directory::new();
+    let a = top.add_directory("A", Directory::new()).unwrap();
+    for (name, value, error) in [("bkg", 105.0, 20.0), ("sig", 5.0, 0.5), ("data_obs", 400.0, 20.0)] {
+        let axis = Axis::Fixed { bins: 1, min: 0.0, max: 1.0 };
+        a.add_histogram(Histogram::new(HistogramClass::TH1F, name, name, axis).with_values(&[value]).with_variances(&[error * error])).unwrap();
+    }
+    let shapes = |lines: &str| format!("imax 1\njmax 1\nkmax *\n---\nshapes * * s.root $CHANNEL/$PROCESS\n---\nbin A\nobservation 400\n---\nbin A A\nprocess sig bkg\nprocess 0 1\nrate 5 105\n---\nlumi lnN 1.02 1.02\n{lines}");
+    for (name, lines, parameters, combine) in [("auto_negative", "* autoMCStats -1\n", false, 21.1489), ("auto_none", "", false, 21.1489), ("auto_zero", "* autoMCStats 0\n", true, 11.0717)] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+        top.write_file(dir.join(name).join("s.root"), &Options::default()).unwrap();
+        let path = card(name, &shapes(lines));
+        let (c, m) = load(&path, "120", &quiet).unwrap();
+        assert_eq!(m.bb.iter().any(|&b| b), parameters, "{name}");
+        let z = cardfit::stats::significance(&m.with_combine_ranges(&c), false, 0.0, &quiet).significance;
+        assert!(near(z, combine, 2e-5), "{name}: {z}");
+    }
+
+    let fake = counting.replace("---\nbin a\n", "---\nshapes * * FAKE\n---\nbin a\n");
+    assert!(model("auto_fake_none", &fake).bb.iter().all(|b| !b));
+    for line in ["* autoMCStats 0", "a autoMCStats -1"] {
+        let e = load(&card("auto_fake", &format!("{fake}{line}\n")), "120", &quiet).map(|_| ()).unwrap_err();
+        assert!(e.contains("autoMCStats on channel a, which has no histograms (shapes FAKE): Combine stops there"), "{line}: {e}");
     }
 }

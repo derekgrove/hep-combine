@@ -209,14 +209,27 @@ pub struct Model {
     pub constraints: Vec<Constraint>,
     /// The global observable of every parameter (the centre of its constraint; 0 for unconstrained ones).
     pub gobs: Vec<f64>,
+    /// The range of every parameter's global observable: none as a model is built; `with_combine_ranges` sets
+    /// Combine's. An observable moved to a fitted value stays in it, and one drawn for a toy is drawn within it.
+    pub gobs_bounds: Vec<(f64, f64)>,
     /// Bins with a Barlow-Beeston-lite parameter.
     pub bb: Vec<bool>,
+    /// The range of every bin's parameter, -top to top: `None` for no range, which is what the fits of
+    /// FitDiagnostics and MultiDimFit have in Combine; `with_combine_ranges` sets Combine's 7.
+    pub bb_range: Option<f64>,
     /// The global observable of each bin's Barlow-Beeston-lite parameter (0 for real data).
     pub bb_gobs: Vec<f64>,
     /// Relative MC error of each cell (histogram error / content; 0 without one).
     pub rel_err: Vec<f64>,
     /// The card's nuisance groups (name and members, in the order first defined).
     pub groups: Vec<(String, Vec<String>)>,
+    /// The parameters no fit moves: those the card holds constant (an `extArg` with `[const]`) and those nothing
+    /// depends on (an `extArg` no formula uses, a `rateParam` none of whose bins has its process), which are no
+    /// parameters of Combine's likelihood. Every fit holds them at their initial values, and no draw moves them.
+    pub constant: Vec<usize>,
+    /// The top of the range a `param` line on `r` gives the signal strength: `cardfit combine` keeps r below it in
+    /// its fits, as Combine does (limits and significance widen r's range, there as here). `None` without the line.
+    pub r_max: Option<f64>,
     /// Templates of channels with histograms; a cell in none has unit shape 1.
     pub templates: Vec<Template>,
     /// Parameters with a Poisson constraint (gmN, per-process MC statistics): In = gobs, as Combine's noRounding Poisson.
@@ -351,6 +364,50 @@ impl Model {
         k < self.n_lnn && !self.constraints.iter().any(|c| c.index == k)
     }
 
+    /// Whether parameter `k` is a nuisance with a Gaussian constraint that Combine makes in a range and frees from it
+    /// in the fits of FitDiagnostics and MultiDimFit: an lnN or shape line, or a process's Gaussian MC-statistics
+    /// parameter. (A `param` line's parameter keeps its range everywhere.)
+    pub fn is_gaussian_nuisance(&self, k: usize) -> bool {
+        (k < self.n_lnn && !self.is_flat(k)) || self.cell_stats.iter().any(|s| s.param == k && s.poisson.is_none())
+    }
+
+    /// The model with the ranges Combine makes the Gaussian nuisances in: -4 to 4 for a `shape` line, -7 to 7 for an
+    /// lnN line, the other shape kinds and the Gaussian MC-statistics parameters, those of the bins included
+    /// (`ModelTools.py`, `ShapeTools.py`, `CMSHistErrorPropagator`). Combine's limits, significance and goodness of
+    /// fit keep them, and Combine makes its Asimov datasets and toys with them; the fits of FitDiagnostics and
+    /// MultiDimFit take them away (`FitterAlgoBase::optimizeBounds`), and a model has none as it is built. A fit
+    /// differs between the two only where it would pull a nuisance past its range. The global observables get
+    /// Combine's ranges too: the nuisance's own for a Gaussian one and for a `param` line, and for a Poisson
+    /// constraint the counts whose probability is above 1e-12 (a gmN line) or above that of 7 standard deviations (a
+    /// process's MC statistics). `card` is the card the model was built from.
+    pub fn with_combine_ranges(&self, card: &Datacard) -> Model {
+        let mut m = self.clone();
+        for k in 0..m.names.len() {
+            if m.is_gaussian_nuisance(k) {
+                // the first line of a name makes the variable: `shape` there is -4 to 4, anything else -7 to 7,
+                // whatever a later line of the name is
+                let first = card.systematics.iter().position(|s| *s == m.names[k]).map(|i| card.first_kinds[i].as_str());
+                let top = if first == Some("shape") { 4.0 } else { 7.0 };
+                m.bounds[k] = (-top, top);
+                m.gobs_bounds[k] = (-top, top);
+            } else if m.constraints.iter().any(|c| c.index == k) {
+                m.gobs_bounds[k] = m.bounds[k];
+            }
+        }
+        for g in &card.gammas {
+            if let Some(k) = m.names.iter().position(|n| *n == g.name) {
+                m.gobs_bounds[k] = crate::root_math::poisson_observable_range(g.n, crate::root_math::GMN_TAIL);
+            }
+        }
+        for s in &m.cell_stats {
+            if let Some(n) = s.poisson {
+                m.gobs_bounds[s.param] = crate::root_math::poisson_observable_range(n, crate::root_math::MC_STAT_TAIL);
+            }
+        }
+        m.bb_range = Some(7.0);
+        m
+    }
+
     /// Build the model of `card`. `mc_errors` is needed when the card has `autoMCStats`.
     pub fn new(card: &Datacard, mc_errors: Option<&McErrors>) -> Result<Model, String> {
         Self::build(card, mc_errors, None)
@@ -396,6 +453,26 @@ impl Model {
             lnn.push(column);
         }
 
+        // One name is one variable in Combine, made by the first of its lines that Combine comes to: the systematics
+        // and the param lines in the card's order (doNuisances), then the extArgs, then the rateParams with a number,
+        // then the formulas (ModelTools.py), each leaving alone what is made already. What that gives for a
+        // systematic of the rate table that is also a parameter depends on the order of the two lines, and is not
+        // what either says: refused.
+        let systematic = |name: &String| lnn_names.contains(name) || card.gammas.iter().any(|g| g.name == *name);
+        let scaling = card.rate_params.iter().map(|r| &r.name).chain(card.ext_args.iter().map(|(n, ..)| n)).chain(card.formulas.iter().map(|f| &f.name));
+        for name in scaling {
+            if systematic(name) || name == "r" {
+                let what = if name == "r" { "the signal strength" } else { "a systematic of the rate table" };
+                return Err(format!("{name} is {what} and a rateParam or an extArg: one name is one variable in Combine"));
+            }
+        }
+        if let Some(p) = card.params.iter().find(|p| systematic(&p.name)) {
+            return Err(format!(
+                "{} is a systematic of the rate table and a param line: Combine keeps the constraint of whichever line comes first",
+                p.name
+            ));
+        }
+
         // rateParams: which cells each one scales
         // an extArg or gmN is a rateParam-like factor; gmN starts at N + 1 with a Poisson constraint
         let mut rate_params = card.rate_params.clone();
@@ -404,25 +481,33 @@ impl Model {
                 name: g.name.clone(),
                 targets: Vec::new(),
                 initial: g.n + 1.0,
-                bounds: Some((0.0, f64::INFINITY)),
+                bounds: Some(crate::root_math::gamma_parameter_range(g.n)),
             });
         }
+        // An extArg is made before the rateParam lines are read: its value and range are the parameter's, and a
+        // rateParam line of its name only tells what it scales. A value outside the range is moved to its nearer end
+        // (RooFit does that to the variable Combine makes, without a word).
         for (name, value, range) in &card.ext_args {
-            if !rate_params.iter().any(|r| r.name == *name) {
-                rate_params.push(crate::datacard::RateParam { name: name.clone(), targets: Vec::new(), initial: *value, bounds: *range });
+            let value = range.map_or(*value, |(lo, hi)| value.clamp(lo, hi));
+            match rate_params.iter_mut().find(|r| r.name == *name) {
+                Some(r) => (r.initial, r.bounds) = (value, *range),
+                None => rate_params.push(crate::datacard::RateParam { name: name.clone(), targets: Vec::new(), initial: value, bounds: *range }),
             }
         }
-        // A param line makes its parameter before the rateParam and extArg lines are read (ModelTools.py: doNuisances,
-        // then doExtArgs and doRateParams, which leave alone a parameter already made): it starts at the mean, in the
-        // line's own range or 4 sigma either side of the mean, whatever a rateParam line of its name says, which only
-        // tells what it scales. A parameter named by a param line alone can be the argument of a formula.
-        for p in &card.params {
-            if lnn_names.contains(&p.name) {
-                continue;
-            }
+        // A param line makes its parameter before either: it starts at the mean, in the line's own range or 4 sigma
+        // either side of the mean, whatever an extArg or a rateParam line of its name says. A parameter named by a
+        // param line alone can be the argument of a formula. On the signal strength a param line is its constraint
+        // and nothing else here (Combine also starts r at the mean and gives it the line's range).
+        for p in card.params.iter().filter(|p| p.name != "r") {
             match rate_params.iter_mut().find(|r| r.name == p.name) {
                 Some(r) => (r.initial, r.bounds) = (p.mean, Some(p.bounds())),
                 None => rate_params.push(crate::datacard::RateParam { name: p.name.clone(), targets: Vec::new(), initial: p.mean, bounds: Some(p.bounds()) }),
+            }
+        }
+        // A formula of the name of a parameter is not made: the parameter scales the cells the formula's lines name.
+        for f in &card.formulas {
+            if let Some(r) = rate_params.iter_mut().find(|r| r.name == f.name) {
+                r.targets.extend(f.targets.iter().cloned());
             }
         }
         let rp_names: Vec<String> = rate_params.iter().map(|rp| rp.name.clone()).collect();
@@ -443,11 +528,20 @@ impl Model {
         for (i, (b, p)) in cells.iter().enumerate() {
             by_cell.entry((channel(b), p.as_str())).or_default().push(i);
         }
-        let wild = |s: &str| s.contains(['*', '?', '[']);
+        // Combine multiplies a rate by a parameter once for every line of the parameter that names the cell: a cell
+        // named twice would be scaled by the square, which no card means. Refused.
+        let twice = |name: &str, cell: usize| {
+            format!(
+                "rateParam {name}: two of its lines name {}/{}; Combine multiplies the rate by it once for each",
+                channel(&cells[cell].0),
+                cells[cell].1
+            )
+        };
         for (j, rp) in rate_params.iter().enumerate() {
             let mut hit: Vec<usize> = Vec::new();
             for (bpat, ppat) in &rp.targets {
-                if wild(bpat) || wild(ppat) {
+                // patterns only with a `*` in one of the two, as the card is read
+                if bpat.contains('*') || ppat.contains('*') {
                     for (i, (b, p)) in cells.iter().enumerate() {
                         if matches(bpat, &channel(b)) && matches(ppat, p) {
                             hit.push(i);
@@ -458,7 +552,9 @@ impl Model {
                 }
             }
             hit.sort_unstable();
-            hit.dedup();
+            if let Some(pair) = hit.windows(2).find(|pair| pair[0] == pair[1]) {
+                return Err(twice(&rp.name, pair[0]));
+            }
             for i in hit {
                 cell_rate_params[i].push(j);
                 rate_param_cells[j].push(i);
@@ -471,6 +567,14 @@ impl Model {
         let mut names = lnn_names.clone();
         names.extend(rp_names.iter().cloned());
         names.push(poi.clone());
+        if let Some((_, name)) = names.iter().enumerate().find(|(k, name)| names[..*k].contains(name)) {
+            return Err(format!("{name}: two parameters of the model have this name"));
+        }
+        // an extArg with [const] is constant, unless a param line made the parameter: Combine does not look at the
+        // extArg line then
+        let made_by_param = |name: &String| card.params.iter().any(|p| p.name == *name);
+        let mut constant: Vec<usize> =
+            card.constants.iter().filter(|name| !made_by_param(name)).filter_map(|name| names.iter().position(|n| n == name)).collect();
         let mut initial = vec![0.0; n_lnn];
         initial.extend(rate_params.iter().map(|rp| rp.initial));
         initial.push(1.0);
@@ -522,7 +626,7 @@ impl Model {
             poisson.push(j);
         }
         let mut formulas = Vec::new();
-        for f in &card.formulas {
+        for f in card.formulas.iter().filter(|f| !rp_names.contains(&f.name)) {
             let mut args = Vec::new();
             for a in &f.args {
                 let Some(k) = names.iter().position(|n| n == a) else {
@@ -530,12 +634,32 @@ impl Model {
                 };
                 args.push(k);
             }
-            let cells_of: Vec<usize> = (0..cells.len()).filter(|&i| {
-                let b = channel(&cells[i].0);
-                f.targets.iter().any(|(bp, pp)| matches(bp, &b) && matches(pp, &cells[i].1))
-            }).collect();
+            let mut cells_of = Vec::new();
+            for (i, (b, p)) in cells.iter().enumerate() {
+                let b = channel(b);
+                match f.targets.iter().filter(|(bp, pp)| matches(bp, &b) && matches(pp, p)).count() {
+                    0 => {}
+                    1 => cells_of.push(i),
+                    _ => return Err(twice(&f.name, i)),
+                }
+            }
             formulas.push(Formula { name: f.name.clone(), expr: f.expr.clone(), args, cells: cells_of });
         }
+        // A parameter nothing depends on (an extArg no formula uses, a rateParam none of whose bins has its process)
+        // is not a parameter of Combine's likelihood, and no fit of it moves it. Here it would be a flat direction of
+        // every fit: it is held as a constant is.
+        for (j, cells) in rate_param_cells.iter().enumerate().take(n_rp) {
+            let k = n_lnn + j;
+            let used = !cells.is_empty()
+                || formulas.iter().any(|f: &Formula| !f.cells.is_empty() && f.args.contains(&k))
+                || constraints.iter().any(|c| c.index == k)
+                || poisson.contains(&k);
+            if !used && !constant.contains(&k) {
+                constant.push(k);
+            }
+        }
+        // the top of the range a param line gives r (the reader lets none through that does not start at 0)
+        let r_max = card.params.iter().find(|p| p.name == "r").map(|p| p.bounds().1);
         let mut templates = expanded.map(|e| e.templates).unwrap_or_default();
         for t in &mut templates {
             for m in &mut t.morphs {
@@ -569,11 +693,15 @@ impl Model {
             initial,
             bounds,
             constraints,
+            gobs_bounds: vec![(f64::NEG_INFINITY, f64::INFINITY); gobs.len()],
             gobs,
             bb: vec![false; n_bins],
             bb_gobs: vec![0.0; n_bins],
+            bb_range: None,
             rel_err: vec![0.0; n_cells],
             groups: card.groups.clone(),
+            constant,
+            r_max,
         };
         model.setup_mc_stats(card, mc_errors)?;
         Ok(model)
@@ -585,8 +713,20 @@ impl Model {
         card: &Datacard,
         mc_errors: Option<&McErrors>,
     ) -> Result<(), String> {
-        if card.auto_mc_stats.is_empty() {
+        // a card without a shapes line is a counting experiment to Combine, which then makes no MC-statistics
+        // parameters whatever the card's autoMCStats lines say
+        if card.auto_mc_stats.is_empty() || card.shapes.is_empty() {
             return Ok(());
+        }
+        // Combine stops at an autoMCStats line on a channel without histograms (`shapes ... FAKE`), whatever its
+        // threshold: ShapeTools.py asks the channel's pdf for its observable, and that of such a channel has none
+        for (bin, process) in &card.cells {
+            let fake = crate::shapes::rule(card, process, bin).is_some_and(|l| l.file == "FAKE");
+            if fake && card.auto_mc_stats.iter().any(|a| matches(&a.channel, bin)) {
+                return Err(format!(
+                    "autoMCStats on channel {bin}, which has no histograms (shapes FAKE): Combine stops there. Name the channels that have histograms, one autoMCStats line each"
+                ));
+            }
         }
         let Some(mc_errors) = mc_errors else {
             return Err("the card has autoMCStats: pass the MC errors (shapes::read_cells)".into());
@@ -618,6 +758,10 @@ impl Model {
         let mut stats: Vec<(usize, Option<f64>)> = Vec::new();
         for j in 0..self.bins.len() {
             let Some(a) = flags[j] else { continue };
+            // a threshold below 0 turns the channel's parameters off (ShapeTools.py makes them from 0 up)
+            if a.threshold < 0.0 {
+                continue;
+            }
             let (mut sub_sum, mut sub_err2) = (0.0, 0.0);
             for i in 0..nu.len() {
                 if self.cell_bin[i] == j && (a.include_signal || !self.is_signal[i]) {
@@ -658,8 +802,9 @@ impl Model {
             let k = if b == &channel { 0 } else { b.rsplit("__b").next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(1) - 1 };
             self.names.insert(param, format!("prop_bin{channel}_bin{k}_{p}"));
             self.initial.insert(param, kind.unwrap_or(0.0));
-            self.bounds.insert(param, if kind.is_some() { (0.0, f64::INFINITY) } else { (f64::NEG_INFINITY, f64::INFINITY) });
+            self.bounds.insert(param, kind.map_or((f64::NEG_INFINITY, f64::INFINITY), crate::root_math::poisson_parameter_range));
             self.gobs.insert(param, kind.unwrap_or(0.0));
+            self.gobs_bounds.insert(param, (f64::NEG_INFINITY, f64::INFINITY));
             match kind {
                 Some(_) => self.poisson.push(param),
                 None => self.constraints.push(Constraint { index: param, mean: 0.0, sigma_down: 1.0, sigma_up: 1.0 }),
@@ -870,6 +1015,10 @@ impl Model {
                 let c = v - n - (v / tj) * g;
                 let tmp = -0.5 * (b + 1f64.copysign(b) * (b * b - 4.0 * c).sqrt());
                 x[j] = np_maximum(tmp, c / tmp);
+                // the bin's term is convex in x: within a range, its minimum is the nearest point to the free one
+                if let Some(top) = self.bb_range {
+                    x[j] = x[j].clamp(-top, top);
+                }
             }
         }
         (x, t)
