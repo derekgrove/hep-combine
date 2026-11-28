@@ -2,8 +2,8 @@
 //! ported), and a small autoMCStats card read through its ROOT shapes file, against the Python reference's numbers
 //! (`references/small_card_oracle.py` printed them).
 
-use cardfit::model::{h, Coefficients};
-use cardfit::{fit, Model};
+use combine_fit::model::{h, Coefficients};
+use combine_fit::{fit, Model};
 
 const CARD: &str = "\
 imax 2 number of bins
@@ -24,8 +24,8 @@ norm    rateParam B bkg 1 [0,5]
 norm    param 1.0 0.2
 ";
 
-fn card() -> cardfit::Datacard {
-    cardfit::datacard::parse("card.txt", CARD).unwrap()
+fn card() -> combine_fit::Datacard {
+    combine_fit::datacard::parse("card.txt", CARD).unwrap()
 }
 
 fn r0() -> Vec<(String, f64)> {
@@ -63,16 +63,16 @@ fn parse() {
 #[test]
 fn unsupported_line_is_an_error() {
     let err =
-        cardfit::datacard::parse("bad.txt", &format!("{CARD}x  gmM  1.5 - - -\n")).unwrap_err();
+        combine_fit::datacard::parse("bad.txt", &format!("{CARD}x  gmM  1.5 - - -\n")).unwrap_err();
     assert_eq!(
         err.to_string(),
         "bad.txt:17: 'gmM' (x) is not supported yet"
     );
-    let err = cardfit::datacard::parse("bad.txt", &format!("{CARD}y  rateParam A sig (@0*foo(2)) r\n"))
+    let err = combine_fit::datacard::parse("bad.txt", &format!("{CARD}y  rateParam A sig (@0*foo(2)) r\n"))
         .unwrap_err();
     assert!(err.to_string().contains("foo"), "{err}");
     let err =
-        cardfit::datacard::parse("bad.txt", &format!("{CARD}z  rateParam C bkg 1\n")).unwrap_err();
+        combine_fit::datacard::parse("bad.txt", &format!("{CARD}z  rateParam C bkg 1\n")).unwrap_err();
     assert!(err.to_string().contains("no such channel/process 'C/bkg'"), "{err}");
 }
 
@@ -128,13 +128,13 @@ fn factors_at_plus_minus_one() {
 #[test]
 fn fit_one_bin_known_answer() {
     // One bin, one free normalisation, no constraint: the best fit makes the expectation equal the count.
-    let card = cardfit::datacard::parse(
+    let card = combine_fit::datacard::parse(
         "one.txt",
         "bin a\nobservation 37\nbin a\nprocess b\nprocess 1\nrate 20\nmu rateParam a b 1\n",
     )
     .unwrap();
     let m = Model::new(&card, None).unwrap();
-    let r = fit(&m, &r0(), None, &cardfit::quiet).unwrap();
+    let r = fit(&m, &r0(), None, &combine_fit::quiet).unwrap();
     assert!(r.converged, "{}", r.message);
     assert!(close(r.values[0], 37.0 / 20.0, 1e-6), "{}", r.values[0]);
     assert!(
@@ -148,7 +148,7 @@ fn fit_one_bin_known_answer() {
 fn fixing_an_unknown_parameter_is_an_error() {
     let m = Model::new(&card(), None).unwrap();
     assert_eq!(
-        fit(&m, &[("x".into(), 0.0)], None, &cardfit::quiet).unwrap_err(),
+        fit(&m, &[("x".into(), 0.0)], None, &combine_fit::quiet).unwrap_err(),
         "cannot fix x: no such parameter"
     );
 }
@@ -203,7 +203,7 @@ const POINTS: [([f64; 4], f64, [f64; 4]); 4] = [
 
 #[test]
 fn mc_errors_come_from_the_shapes_file() {
-    let (card, m) = cardfit::load(SMALL, "120", &cardfit::quiet).unwrap();
+    let (card, m) = combine_fit::load(SMALL, "120", &combine_fit::quiet).unwrap();
     assert_eq!(card.auto_mc_stats.len(), 1);
     assert_eq!(m.bb, [true, true]);
     let expected = [0.25, 0.15, 0.3, 1.2];
@@ -227,10 +227,10 @@ fn a_channel_rule_comes_before_a_process_rule() {
     assert!(text.contains(rules));
     let path = dir.join("card.txt");
     std::fs::write(&path, text).unwrap();
-    let (card, m) = cardfit::load(path.to_str().unwrap(), "120", &cardfit::quiet).unwrap();
-    assert_eq!(cardfit::shapes::rule(&card, "bkg", "A").unwrap().histogram, "A/$PROCESS");
-    assert_eq!(cardfit::shapes::rule(&card, "bkg", "B").unwrap().histogram, "B/$PROCESS");
-    assert_eq!(cardfit::shapes::rule(&card, "sig", "B").unwrap().histogram, "$CHANNEL/$PROCESS");
+    let (card, m) = combine_fit::load(path.to_str().unwrap(), "120", &combine_fit::quiet).unwrap();
+    assert_eq!(combine_fit::shapes::rule(&card, "bkg", "A").unwrap().histogram, "A/$PROCESS");
+    assert_eq!(combine_fit::shapes::rule(&card, "bkg", "B").unwrap().histogram, "B/$PROCESS");
+    assert_eq!(combine_fit::shapes::rule(&card, "sig", "B").unwrap().histogram, "$CHANNEL/$PROCESS");
     for (got, want) in m.rel_err.iter().zip([0.25, 0.15, 0.3, 1.2]) {
         assert!(close(*got, want, 1e-7), "{got} vs {want}");
     }
@@ -238,7 +238,7 @@ fn a_channel_rule_comes_before_a_process_rule() {
 
 #[test]
 fn small_card_nll_and_gradient_equal_python() {
-    let (_, m) = cardfit::load(SMALL, "120", &cardfit::quiet).unwrap();
+    let (_, m) = combine_fit::load(SMALL, "120", &combine_fit::quiet).unwrap();
     assert_eq!(m.names, ["lumi", "jes", "norm", "r"]);
     for (params, nll, grad) in POINTS {
         let (v, g) = m.nll_and_grad(&params);
@@ -256,8 +256,8 @@ fn small_card_nll_and_gradient_equal_python() {
 
 #[test]
 fn small_card_fit_and_lint_equal_python() {
-    let (_, m) = cardfit::load(SMALL, "120", &cardfit::quiet).unwrap();
-    let r = fit(&m, &r0(), None, &cardfit::quiet).unwrap();
+    let (_, m) = combine_fit::load(SMALL, "120", &combine_fit::quiet).unwrap();
+    let r = fit(&m, &r0(), None, &combine_fit::quiet).unwrap();
     assert!(r.converged);
     assert!((r.nll - -17.483429045033958).abs() < 1e-9, "{}", r.nll);
     for (got, want) in r.values.iter().zip([
@@ -275,7 +275,7 @@ fn small_card_fit_and_lint_equal_python() {
         assert!(close(*got, want, 1e-5), "{got} vs {want}");
     }
     assert_eq!(
-        cardfit::lint::lint(&m, 3.0, 5),
+        combine_fit::lint::lint(&m, 3.0, 5),
         [
             "1 lnN entries beyond x3: jes 1. Largest: jes on ('B', 'bkg'), kappa down/up 4/0.5, cell yield 0.5",
             "1 cells with MC error above their yield: bkg 1",
@@ -286,8 +286,8 @@ fn small_card_fit_and_lint_equal_python() {
 
 #[test]
 fn find_minima_lists_the_minima_best_first() {
-    let (_, m) = cardfit::load(SMALL, "120", &cardfit::quiet).unwrap();
-    let found = cardfit::find_minima(&m, &r0(), 5, 1, 1.0, &cardfit::quiet).unwrap();
+    let (_, m) = combine_fit::load(SMALL, "120", &combine_fit::quiet).unwrap();
+    let found = combine_fit::find_minima(&m, &r0(), 5, 1, 1.0, &combine_fit::quiet).unwrap();
     assert_eq!(found.iter().map(|f| f.starts).sum::<usize>(), 6);
     assert!(found.windows(2).all(|w| w[0].result.nll <= w[1].result.nll));
     assert!((found[0].result.nll - -17.483429045033958).abs() < 1e-6);
@@ -302,7 +302,7 @@ fn gradient_on_every_input_type() {
         if !path.exists() {
             continue;
         }
-        let (_, m) = cardfit::load(path.to_str().unwrap(), "120", &cardfit::quiet).unwrap();
+        let (_, m) = combine_fit::load(path.to_str().unwrap(), "120", &combine_fit::quiet).unwrap();
         let mut p = m.initial.clone();
         for (k, v) in p.iter_mut().enumerate() {
             *v += 0.11 + 0.017 * k as f64; // off every kink of the interpolation

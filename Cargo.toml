@@ -1,12 +1,12 @@
 [package]
-name = "cardfit"
-version = "0.3.0"
+name = "combine-fit"
+version = "0.3.1"
 description = "Read a CMS Combine datacard and fit it: the same likelihood as Combine (asymmetric log-normals, rateParams, autoMCStats), with every step visible"
 keywords = ["cms", "combine", "datacard", "likelihood", "hep"]
 categories = ["science", "mathematics", "command-line-utilities"]
 readme = "README.md"
 authors = ["Derek Grove <derek.william.grove@cern.ch>"]
-repository = "https://gitlab.cern.ch/dgrove/cardfit"
+repository = "https://gitlab.cern.ch/dgrove/combine-fit"
 edition = "2021"
 rust-version = "1.91"
 license = "MIT AND Bitstream-Vera"

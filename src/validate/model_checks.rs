@@ -1,7 +1,7 @@
 //! Checks on the model that neither ValidateDatacards.py nor text2workspace.py makes.
 //!
 //! From the card and its histograms: negative or non-finite numbers, non-integer observations, nuisances that do
-//! nothing or the same thing, near-miss nuisance names. From cardfit's model of the card (`crate::load`): the
+//! nothing or the same thing, near-miss nuisance names. From combine-fit's model of the card (`crate::load`): the
 //! Hessian of the NLL on the pre-fit Asimov data, bins with data but no background, the autoMCStats bins and the
 //! parameters they will add, and `lint`'s findings.
 
@@ -24,7 +24,7 @@ pub const FLAT: f64 = 1e-8;
 /// below 1e-3 is an uncertainty above sqrt(1000) ≈ 32 of those units along that direction: the pre-fit Asimov data
 /// say next to nothing about it.
 pub const WEAK: f64 = 1e-3;
-/// An expectation below this many events is empty: cardfit (as Combine's histogram pdfs) crops a template bin at
+/// An expectation below this many events is empty: combine-fit (as Combine's histogram pdfs) crops a template bin at
 /// 1e-9 events, so an empty bin of a shape card never expects exactly 0.
 pub const EMPTY: f64 = 1e-6;
 
@@ -33,7 +33,7 @@ pub fn run(path: &str, card: &Card, _files: &mut Files, o: &Options, out: &mut V
     if !card.complete {
         return;
     }
-    // validate must report on any card, never crash: a panic inside cardfit's reader or model on an input it does not
+    // validate must report on any card, never crash: a panic inside combine-fit's reader or model on an input it does not
     // expect is caught here and becomes a finding (the model checks only read, so nothing is left half-changed)
     let mut found = Vec::new();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match crate::load(path, &o.mass, &crate::quiet) {
@@ -45,10 +45,10 @@ pub fn run(path: &str, card: &Card, _files: &mut Files, o: &Options, out: &mut V
     }));
     match result {
         Ok(Ok(())) => out.extend(found),
-        Ok(Err(e)) => out.push(Finding::new("modelNotBuilt", Severity::Info, format!("cardfit cannot build the model ({e}); the Hessian, background, autoMCStats and lint checks did not run"))),
+        Ok(Err(e)) => out.push(Finding::new("modelNotBuilt", Severity::Info, format!("combine-fit cannot build the model ({e}); the Hessian, background, autoMCStats and lint checks did not run"))),
         Err(panic) => {
             let what = panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
-            out.push(Finding::new("modelNotBuilt", Severity::Warning, format!("cardfit hit an internal error building or checking the model ({what}); please report it. The Hessian, background, autoMCStats and lint checks did not run")));
+            out.push(Finding::new("modelNotBuilt", Severity::Warning, format!("combine-fit hit an internal error building or checking the model ({what}); please report it. The Hessian, background, autoMCStats and lint checks did not run")));
         }
     }
 }

@@ -1,4 +1,4 @@
-"""Turn a Combine fitDiagnostics ROOT file into plain JSON, so cardfit's results can be compared with it.
+"""Turn a Combine fitDiagnostics ROOT file into plain JSON, so combine-fit's results can be compared with it.
 
 Run with an environment that has PyROOT (here: dwg_analysis):
     python references/extract_fitdiagnostics.py <fitDiagnostics.root> <out.json>

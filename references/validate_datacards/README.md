@@ -1,7 +1,7 @@
-# `cardfit validate` against the real `ValidateDatacards.py`
+# `combine-fit validate` against the real `ValidateDatacards.py`
 
 The numbers in the main README ("Compared with `ValidateDatacards.py` itself") come from running CombineHarvester's
-own script and `cardfit validate --official-json` on the same cards and comparing the two `validation.json` files
+own script and `combine-fit validate --official-json` on the same cards and comparing the two `validation.json` files
 byte for byte, the printed summaries, and where the real tool stops. The three files here make that run again.
 
 CombineHarvester is built outside CMSSW, unmodified, against an environment that has ROOT, Boost and Combine (the
@@ -22,11 +22,11 @@ mkdir -p PKG/CombineHarvester && ln -s PARENT/CombineHarvester/CombineTools/pyth
 directory, five at a time, each in the card's own directory:
 
 ```sh
-python3 references/validate_datacards/run_vd.py CARDFIT PREFIX/bin/python references/validate_datacards/run_validate.py \
+python3 references/validate_datacards/run_vd.py COMBINE_FIT PREFIX/bin/python references/validate_datacards/run_validate.py \
         BUILD PKG PARENT/CombineHarvester/CombineTools/scripts/ValidateDatacards.py WORK CARDS [MASS]
 ```
 
 Each card gets one line: `identical` (the same bytes and the same printed summary), `stop` (the real tool stops and
-an `officialToolStops` finding says so), or what differs (`DIFF`, a stop cardfit did not announce as `MISSEDSTOP`,
+an `officialToolStops` finding says so), or what differs (`DIFF`, a stop combine-fit did not announce as `MISSEDSTOP`,
 one it announced wrongly as `FALSESTOP`); the last line gives the totals, and `WORK/results.json` every detail.
 Both tools write next to the card: run on a copy of anything you want to keep unchanged.

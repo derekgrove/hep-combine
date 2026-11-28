@@ -1,8 +1,8 @@
-"""Fit a datacard with cardfit and compare with Combine's FitDiagnostics result (from extract_fitdiagnostics.py).
+"""Fit a datacard with combine-fit and compare with Combine's FitDiagnostics result (from extract_fitdiagnostics.py).
 
     python references/compare_with_combine.py <datacard.txt> <fitdiagnostics.json> [--fit fit_b]
 
-Prints, for every parameter, cardfit's and Combine's value and error and their difference; then the post-fit
+Prints, for every parameter, combine-fit's and Combine's value and error and their difference; then the post-fit
 total background per channel. Exits non-zero if any value differs by more than 0.01 (in units of the
 parameter's error) or any channel total by more than 1e-4 relative.
 """
@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
-import cardfit  # noqa: E402
+import combine_fit  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("card")
@@ -26,9 +26,9 @@ ap.add_argument("--yield-tol", type=float, default=1e-4, help="max relative diff
 args = ap.parse_args()
 
 ref = json.load(open(args.reference))[args.fit]
-card = cardfit.read(args.card)
+card = combine_fit.read(args.card)
 print(card.summary())
-model = cardfit.Model(card)
+model = combine_fit.Model(card)
 fixed = {name: value for name, value in ref["constant"].items() if name in model.names}
 start = None
 if args.start_at_reference:
@@ -36,10 +36,10 @@ if args.start_at_reference:
     for i, n in enumerate(model.names):
         if n in ref["parameters"]:
             start[i] = ref["parameters"][n]["value"]
-res = cardfit.fit(model, fixed=fixed, start=start)
+res = combine_fit.fit(model, fixed=fixed, start=start)
 
 print(f"\nCombine {args.fit}: status {ref['status']}, covQual {ref['covQual']}, edm {ref['edm']:.3g}")
-print(f"{'parameter':36s} {'cardfit':>18s} {'Combine':>18s} {'diff/err':>9s} {'err ratio':>9s}")
+print(f"{'parameter':36s} {'combine-fit':>18s} {'Combine':>18s} {'diff/err':>9s} {'err ratio':>9s}")
 worst_value = 0.0
 for i, name in enumerate(res.names):
     r = ref["parameters"].get(name)
@@ -52,7 +52,7 @@ for i, name in enumerate(res.names):
           f"{dv:+9.4f} {res.errors[i] / r['error']:9.4f}")
 missing = set(ref["parameters"]) - set(res.names)
 if missing:
-    print("in Combine's result but not cardfit's:", ", ".join(sorted(missing)))
+    print("in Combine's result but not combine-fit's:", ", ".join(sorted(missing)))
 
 shapes = json.load(open(args.reference)).get("shapes_" + args.fit, {})
 worst_yield = 0.0
@@ -67,7 +67,7 @@ if shapes:
     worst_yield = rel[worst[0]]
     print(f"\npost-fit total background, {len(rel)} channels: largest relative differences")
     for b in worst:
-        print(f"  {b:55s} cardfit {mine[b]:.6g}  Combine {shapes[b]['total_background'][0][0]:.6g}  ({rel[b]:.2e})")
+        print(f"  {b:55s} combine-fit {mine[b]:.6g}  Combine {shapes[b]['total_background'][0][0]:.6g}  ({rel[b]:.2e})")
 
 ok = worst_value <= args.value_tol and worst_yield <= args.yield_tol
 print(f"\nlargest value difference {worst_value:.4f} error(s), largest yield difference {worst_yield:.2e}: "

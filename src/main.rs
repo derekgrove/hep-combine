@@ -1,15 +1,15 @@
-//! cardfit command line.
+//! combine-fit command line.
 //!
 //! ```text
-//! cardfit summary      <card>
-//! cardfit lint         <card> [--max-kappa 3]
-//! cardfit validate     <card> [--json FILE] [--official-json FILE] [--print-level 1] [thresholds]
-//! cardfit fit          <card> [--fix r=0] [--starts N] [--json out.json]
-//! cardfit limits       <card> [<card> ...] [--json limits.json] [--blind] [--cl 0.95]
-//! cardfit significance <card> [<card> ...] [--expected [--expect-signal 1]] [--json out.json]
-//! cardfit diagnostics  <card> --out DIR [--toys 200] [--groups groups.toml] [--skip-sb] [--no-plots]
-//! cardfit impacts      <card> --out DIR [--r-min 0] [--expected [--expect-signal 1]] [--top 30]
-//! cardfit plot-limits  <limits.json> --out FILE [--xsec xsec.csv] [--process TChiWZ] [--bands] [--expected-only]
+//! combine-fit summary      <card>
+//! combine-fit lint         <card> [--max-kappa 3]
+//! combine-fit validate     <card> [--json FILE] [--official-json FILE] [--print-level 1] [thresholds]
+//! combine-fit fit          <card> [--fix r=0] [--starts N] [--json out.json]
+//! combine-fit limits       <card> [<card> ...] [--json limits.json] [--blind] [--cl 0.95]
+//! combine-fit significance <card> [<card> ...] [--expected [--expect-signal 1]] [--json out.json]
+//! combine-fit diagnostics  <card> --out DIR [--toys 200] [--groups groups.toml] [--skip-sb] [--no-plots]
+//! combine-fit impacts      <card> --out DIR [--r-min 0] [--expected [--expect-signal 1]] [--top 30]
+//! combine-fit plot-limits  <limits.json> --out FILE [--xsec xsec.csv] [--process TChiWZ] [--bands] [--expected-only]
 //! ```
 //!
 //! `validate` makes CombineHarvester's ValidateDatacards checks (and writes its `validation.json`), lists every error
@@ -29,20 +29,20 @@ use std::process::ExitCode;
 use serde_json::{json, Map, Value};
 
 const USAGE: &str = "\
-usage: cardfit <command> <card> [options]
+usage: combine-fit <command> <card> [options]
 
-  cardfit summary      <card>
-  cardfit lint         <card> [--max-kappa 3]
-  cardfit validate     <card> [--json FILE] [--official-json FILE] [--print-level 1] [--check-uncert-over 0.1]
-                       [--report-sig-under 0.001] [--report-bin-err-over 2] [--max-kappa 3]
-  cardfit fit          <card> [--fix r=0] [--starts N] [--json out.json]
-  cardfit limits       <card> [<card> ...] [--json limits.json] [--blind] [--cl 0.95]
-  cardfit significance <card> [<card> ...] [--expected [--expect-signal 1]] [--json out.json]
-  cardfit combine      -M <method> <card> [combine's flags]   (also: a link to cardfit named combine)
-  cardfit diagnostics  <card> --out DIR [--toys 200] [--groups groups.toml] [--skip-sb] [--robust-hesse] [--no-plots]
-  cardfit impacts      <card> --out DIR [--r-min 0] [--expected [--expect-signal 1]] [--top 30]
-  cardfit plot-limits  <limits.json> --out FILE [--xsec xsec.csv] [--br 1] [--process TChiWZ] [--bands]
-                       [--expected-only] [--lumi TEXT] [--note TEXT]
+  combine-fit summary      <card>
+  combine-fit lint         <card> [--max-kappa 3]
+  combine-fit validate     <card> [--json FILE] [--official-json FILE] [--print-level 1] [--check-uncert-over 0.1]
+                           [--report-sig-under 0.001] [--report-bin-err-over 2] [--max-kappa 3]
+  combine-fit fit          <card> [--fix r=0] [--starts N] [--json out.json]
+  combine-fit limits       <card> [<card> ...] [--json limits.json] [--blind] [--cl 0.95]
+  combine-fit significance <card> [<card> ...] [--expected [--expect-signal 1]] [--json out.json]
+  combine-fit combine      -M <method> <card> [combine's flags]   (also: a link to combine-fit named combine)
+  combine-fit diagnostics  <card> --out DIR [--toys 200] [--groups groups.toml] [--skip-sb] [--robust-hesse] [--no-plots]
+  combine-fit impacts      <card> --out DIR [--r-min 0] [--expected [--expect-signal 1]] [--top 30]
+  combine-fit plot-limits  <limits.json> --out FILE [--xsec xsec.csv] [--br 1] [--process TChiWZ] [--bands]
+                           [--expected-only] [--lumi TEXT] [--note TEXT]
 
 options:
   --mass M            value of $MASS in shapes lines (default 120; every command but plot-limits)
@@ -290,7 +290,7 @@ fn write_json(path: &Path, value: &Value) -> Result<(), String> {
 }
 
 /// The signal process's name when it carries its masses (`..._<m1>_<m2>`), else the card's file name.
-fn signal_key(card: &cardfit::Datacard, model: &cardfit::Model, path: &str) -> String {
+fn signal_key(card: &combine_fit::Datacard, model: &combine_fit::Model, path: &str) -> String {
     let mut signals: Vec<&str> = model
         .cells
         .iter()
@@ -299,7 +299,7 @@ fn signal_key(card: &cardfit::Datacard, model: &cardfit::Model, path: &str) -> S
         .collect();
     signals.sort();
     signals.dedup();
-    let carries_masses = |name: &str| name.contains('_') && cardfit::names::masses(name).is_ok();
+    let carries_masses = |name: &str| name.contains('_') && combine_fit::names::masses(name).is_ok();
     if signals.len() == 1 && carries_masses(signals[0]) {
         signals[0].to_string()
     } else {
@@ -376,7 +376,7 @@ fn groups(path: Option<&str>, bins: &[String]) -> Result<(Vec<Group>, Vec<Group>
 }
 
 #[cfg(feature = "plots")]
-use cardfit::plots::Group;
+use combine_fit::plots::Group;
 
 /// A plot group without the plots feature (only its shape is needed to read the configuration).
 #[cfg(not(feature = "plots"))]
@@ -403,7 +403,7 @@ fn run(args: &Args) -> Result<u8, String> {
         "summary" => {
             println!(
                 "{}",
-                cardfit::read(args.card())
+                combine_fit::read(args.card())
                     .map_err(|e| e.to_string())?
                     .summary()
             );
@@ -412,8 +412,8 @@ fn run(args: &Args) -> Result<u8, String> {
         "plot-limits" => plot_limits(args),
         "limits" | "significance" => limits_or_significance(args),
         "lint" => {
-            let (card, model) = cardfit::load(args.card(), args.mass(), &cardfit::print)?;
-            let findings = cardfit::lint::lint(&model, args.number("--max-kappa", 3.0)?, 5);
+            let (card, model) = combine_fit::load(args.card(), args.mass(), &combine_fit::print)?;
+            let findings = combine_fit::lint::lint(&model, args.number("--max-kappa", 3.0)?, 5);
             println!("{}", card.summary());
             if findings.is_empty() {
                 println!("no findings");
@@ -430,10 +430,10 @@ fn run(args: &Args) -> Result<u8, String> {
     }
 }
 
-/// `cardfit validate`: the summary at `--print-level`, the reports asked for, and 1 if there is an error.
+/// `combine-fit validate`: the summary at `--print-level`, the reports asked for, and 1 if there is an error.
 fn validate(args: &Args) -> Result<u8, String> {
-    let defaults = cardfit::validate::Options::default();
-    let options = cardfit::validate::Options {
+    let defaults = combine_fit::validate::Options::default();
+    let options = combine_fit::validate::Options {
         check_uncert_over: args.number("--check-uncert-over", defaults.check_uncert_over)?,
         report_sig_under: args.number("--report-sig-under", defaults.report_sig_under)?,
         report_bin_err_over: args.number("--report-bin-err-over", defaults.report_bin_err_over)?,
@@ -444,7 +444,7 @@ fn validate(args: &Args) -> Result<u8, String> {
     if level > 3 {
         return Err(format!("--print-level: 0 to 3, not {level}"));
     }
-    let report = cardfit::validate::validate(args.card(), &options);
+    let report = combine_fit::validate::validate(args.card(), &options);
     let text = report.summary(level);
     if !text.is_empty() {
         println!("{text}");
@@ -461,25 +461,25 @@ fn validate(args: &Args) -> Result<u8, String> {
 fn limits_or_significance(args: &Args) -> Result<u8, String> {
     let mut results = Map::new();
     for path in &args.positional {
-        let (card, model) = cardfit::load(path, args.mass(), &cardfit::print)?;
+        let (card, model) = combine_fit::load(path, args.mass(), &combine_fit::print)?;
         let key = signal_key(&card, &model, path);
         println!("{key} ({path})");
         let value = if args.command == "limits" {
             let blind = args.flag("--blind");
-            cardfit::stats::limits(
+            combine_fit::stats::limits(
                 &model,
                 args.number("--cl", 0.95)?,
                 blind,
                 !blind,
-                &cardfit::print,
+                &combine_fit::print,
             )?
             .to_json()
         } else {
-            cardfit::stats::significance(
+            combine_fit::stats::significance(
                 &model,
                 args.flag("--expected"),
                 args.number("--expect-signal", 1.0)?,
-                &cardfit::print,
+                &combine_fit::print,
             )
             .to_json()
         };
@@ -503,25 +503,25 @@ fn format(args: &Args) -> Result<String, String> {
 
 fn diagnostics(args: &Args) -> Result<u8, String> {
     let ext = format(args)?;
-    let (_, model) = cardfit::load(args.card(), args.mass(), &cardfit::print)?;
+    let (_, model) = combine_fit::load(args.card(), args.mass(), &combine_fit::print)?;
     let out = PathBuf::from(args.get("--out").expect("checked"));
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    let diag = cardfit::diagnostics::fit_diagnostics_with(
+    let diag = combine_fit::diagnostics::fit_diagnostics_with(
         &model,
         args.number("--toys", 0)?,
         1,
         args.flag("--skip-sb"),
         args.flag("--robust-hesse"),
-        &cardfit::print,
+        &combine_fit::print,
     )?;
     write_json(&out.join("diagnostics.json"), &diag.to_json())?;
     let zpath =
-        cardfit::diagnostics::prepost_csv(&diag, &out.join("fitDiagnosticsCSV.csv"), "fit_b")?;
-    let z = cardfit::zscore::zscores(&diag, "fit_b")?;
+        combine_fit::diagnostics::prepost_csv(&diag, &out.join("fitDiagnosticsCSV.csv"), "fit_b")?;
+    let z = combine_fit::zscore::zscores(&diag, "fit_b")?;
     let ztable = out.join("zscores.txt");
-    std::fs::write(&ztable, cardfit::zscore::table(&z, None) + "\n")
+    std::fs::write(&ztable, combine_fit::zscore::table(&z, None) + "\n")
         .map_err(|e| format!("{}: {e}", ztable.display()))?;
-    println!("{}", cardfit::zscore::table(&z, Some(15)));
+    println!("{}", combine_fit::zscore::table(&z, Some(15)));
     #[cfg_attr(not(feature = "plots"), allow(unused_mut, clippy::useless_vec))]
     let mut written = vec![
         out.join("diagnostics.json"),
@@ -534,7 +534,7 @@ fn diagnostics(args: &Args) -> Result<u8, String> {
         #[cfg(feature = "plots")]
         {
             for which in ["prefit", "fit_b"] {
-                written.extend(cardfit::plots::stack(
+                written.extend(combine_fit::plots::stack(
                     &diag,
                     &out.join("stacks"),
                     which,
@@ -544,7 +544,7 @@ fn diagnostics(args: &Args) -> Result<u8, String> {
                 )?);
             }
             let pulls = out.join(format!("pulls_fit_b.{ext}"));
-            cardfit::plots::pulls_plot(&diag, &pulls, "fit_b")?;
+            combine_fit::plots::pulls_plot(&diag, &pulls, "fit_b")?;
             written.push(pulls);
         }
         #[cfg(not(feature = "plots"))]
@@ -560,7 +560,7 @@ fn diagnostics(args: &Args) -> Result<u8, String> {
 
 fn impacts(args: &Args) -> Result<u8, String> {
     let ext = format(args)?;
-    let (_, model) = cardfit::load(args.card(), args.mass(), &cardfit::print)?;
+    let (_, model) = combine_fit::load(args.card(), args.mass(), &combine_fit::print)?;
     let out = PathBuf::from(args.get("--out").expect("checked"));
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let expect_signal = if args.flag("--expected") {
@@ -568,19 +568,19 @@ fn impacts(args: &Args) -> Result<u8, String> {
     } else {
         None
     };
-    let imp = cardfit::impacts::impacts(
+    let imp = combine_fit::impacts::impacts(
         &model,
         args.number("--r-min", 0.0)?,
         &[],
         expect_signal,
-        &cardfit::print,
+        &combine_fit::print,
     )?;
     let json_path = out.join("impacts.json");
     write_json(&json_path, &imp.to_json())?;
     let plot = out.join(format!("impacts.{ext}"));
     #[cfg(feature = "plots")]
     {
-        cardfit::plots::impacts_plot(&imp, &plot, args.number("--top", 30)?)?;
+        combine_fit::plots::impacts_plot(&imp, &plot, args.number("--top", 30)?)?;
         println!("wrote {} and {}", json_path.display(), plot.display());
     }
     #[cfg(not(feature = "plots"))]
@@ -596,7 +596,7 @@ fn impacts(args: &Args) -> Result<u8, String> {
 
 #[cfg(feature = "plots")]
 fn plot_limits(args: &Args) -> Result<u8, String> {
-    use cardfit::plots;
+    use combine_fit::plots;
     let path = args.card();
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let limits = plots::read_limits(&text).map_err(|e| format!("{path}: {e}"))?;
@@ -624,11 +624,11 @@ fn plot_limits(args: &Args) -> Result<u8, String> {
 
 #[cfg(not(feature = "plots"))]
 fn plot_limits(_: &Args) -> Result<u8, String> {
-    Err("plot-limits: cardfit was built without the plots feature".into())
+    Err("plot-limits: combine-fit was built without the plots feature".into())
 }
 
 fn fit(args: &Args) -> Result<u8, String> {
-    let (_, model) = cardfit::load(args.card(), args.mass(), &cardfit::print)?;
+    let (_, model) = combine_fit::load(args.card(), args.mass(), &combine_fit::print)?;
     let mut fixed = Vec::new();
     for item in args.all("--fix") {
         let (n, v) = item
@@ -639,10 +639,10 @@ fn fit(args: &Args) -> Result<u8, String> {
             .map_err(|_| format!("--fix {n}: not a number: {v}"))?;
         fixed.push((n.to_string(), v));
     }
-    let mut res = cardfit::fit(&model, &fixed, None, &cardfit::print)?;
+    let mut res = combine_fit::fit(&model, &fixed, None, &combine_fit::print)?;
     let starts: usize = args.number("--starts", 0)?;
     if starts > 0 {
-        let found = cardfit::find_minima(&model, &fixed, starts, 1, 1.0, &cardfit::print)?;
+        let found = combine_fit::find_minima(&model, &fixed, starts, 1, 1.0, &combine_fit::print)?;
         res = found
             .into_iter()
             .next()
@@ -679,12 +679,12 @@ fn fit(args: &Args) -> Result<u8, String> {
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    // run through a link named `combine`, or as `cardfit combine ...`: Combine's own command line
+    // run through a link named `combine`, or as `combine-fit combine ...`: Combine's own command line
     let called = std::env::args().next().unwrap_or_default();
     let as_combine = std::path::Path::new(&called).file_name().is_some_and(|n| n == "combine");
     if as_combine || argv.first().is_some_and(|a| a == "combine") {
         let rest = if as_combine { &argv[..] } else { &argv[1..] };
-        return match cardfit::combine_cli::main(rest) {
+        return match combine_fit::combine_cli::main(rest) {
             Ok(code) => ExitCode::from(code),
             Err(e) => {
                 eprintln!("combine: {e}");
@@ -699,14 +699,14 @@ fn main() -> ExitCode {
     let args = match parse_args(&argv) {
         Ok(args) => args,
         Err(e) => {
-            eprintln!("cardfit: {e}\n\n{USAGE}");
+            eprintln!("combine-fit: {e}\n\n{USAGE}");
             return ExitCode::from(2);
         }
     };
     match run(&args) {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
-            eprintln!("cardfit: {e}");
+            eprintln!("combine-fit: {e}");
             ExitCode::from(1)
         }
     }
@@ -718,7 +718,7 @@ mod tests {
 
     #[test]
     fn groups_from_toml_and_by_default() {
-        let path = std::env::temp_dir().join(format!("cardfit_groups_{}.toml", std::process::id()));
+        let path = std::env::temp_dir().join(format!("combine_fit_groups_{}.toml", std::process::id()));
         std::fs::write(
             &path,
             "[[group]]\nname = \"low\"\ninclude = [\"*_R7_*\"]\nexclude = [\"*Btag*\"]\n\n[[group]]\nname = \"old\"\nbins = [\"*\"]\n\n[[merge]]\nlabel = \"Fakes\"\nprocesses = [\"*FAKES*\"]\n",
@@ -750,23 +750,23 @@ mod tests {
     #[test]
     fn signal_key_carries_the_masses() {
         let text = "bin a\nobservation 3\nbin a a\nprocess SMS_TChiWZ_SMS_300_260 bkg\nprocess 0 1\nrate 1 2\n";
-        let card = cardfit::datacard::parse("x/card.txt", text).unwrap();
-        let model = cardfit::Model::new(&card, None).unwrap();
+        let card = combine_fit::datacard::parse("x/card.txt", text).unwrap();
+        let model = combine_fit::Model::new(&card, None).unwrap();
         assert_eq!(
             signal_key(&card, &model, "x/card.txt"),
             "SMS_TChiWZ_SMS_300_260"
         );
         let card =
-            cardfit::datacard::parse("x/card.txt", &text.replace("SMS_TChiWZ_SMS_300_260", "sig"))
+            combine_fit::datacard::parse("x/card.txt", &text.replace("SMS_TChiWZ_SMS_300_260", "sig"))
                 .unwrap();
-        let model = cardfit::Model::new(&card, None).unwrap();
+        let model = combine_fit::Model::new(&card, None).unwrap();
         assert_eq!(signal_key(&card, &model, "x/card.txt"), "card");
-        let card = cardfit::datacard::parse(
+        let card = combine_fit::datacard::parse(
             "x/card.txt",
             &text.replace("SMS_TChiWZ_SMS_300_260", "TChiWZ_300_292p5"),
         )
         .unwrap();
-        let model = cardfit::Model::new(&card, None).unwrap();
+        let model = combine_fit::Model::new(&card, None).unwrap();
         assert_eq!(signal_key(&card, &model, "x/card.txt"), "TChiWZ_300_292p5");
     }
 

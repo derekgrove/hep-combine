@@ -1,4 +1,4 @@
-# cardfit
+# combine-fit
 
 Read a CMS Combine datacard and get everything a counting analysis needs from it, with every step visible:
 the fit, pulls, pre- and post-fit yields with uncertainties, impacts, per-bin z-scores, CLs upper limits,
@@ -7,18 +7,20 @@ follow Combine's AsymptoticLimits and Significance. A 456-bin card fits in under
 Combine installation: the shapes files are read with [`hep-root`](https://crates.io/crates/hep-root). The
 repository also holds the Python reference it was validated against (`python/`), with the same commands.
 
+Up to version 0.3.0 this crate was published as `cardfit`.
+
 ```sh
-cargo install cardfit
-cardfit summary      card.txt
-cardfit lint         card.txt                          # predicts fit trouble before any fit runs
-cardfit validate     card.txt --official-json validation.json   # ValidateDatacards.py, and more
-cardfit fit          card.txt --fix r=0 --starts 40    # background-only, from 41 starting points
-cardfit diagnostics  card.txt --out diag/ [--toys 200] [--groups groups.toml]
-cardfit impacts      card.txt --out impacts/ [--expected]
-cardfit limits       cards/*.txt --json limits.json [--blind]
-cardfit significance cards/*.txt [--expected]
-cardfit plot-limits  limits.json --xsec xsec.csv --out limit_map.pdf          # 2D exclusion map
-cardfit plot-limits  limits.json --xsec xsec.csv --bands --out bands.pdf      # 1D bands against dM
+cargo install combine-fit
+combine-fit summary      card.txt
+combine-fit lint         card.txt                          # predicts fit trouble before any fit runs
+combine-fit validate     card.txt --official-json validation.json   # ValidateDatacards.py, and more
+combine-fit fit          card.txt --fix r=0 --starts 40    # background-only, from 41 starting points
+combine-fit diagnostics  card.txt --out diag/ [--toys 200] [--groups groups.toml]
+combine-fit impacts      card.txt --out impacts/ [--expected]
+combine-fit limits       cards/*.txt --json limits.json [--blind]
+combine-fit significance cards/*.txt [--expected]
+combine-fit plot-limits  limits.json --xsec xsec.csv --out limit_map.pdf          # 2D exclusion map
+combine-fit plot-limits  limits.json --xsec xsec.csv --bands --out bands.pdf      # 1D bands against dM
 ```
 
 As a library:
@@ -26,28 +28,28 @@ As a library:
 ```rust,no_run
 fn main() -> Result<(), String> {
     // The card, and its model (the shapes files are read only if the card has autoMCStats).
-    let (card, model) = cardfit::load("card.txt", "120", &cardfit::print)?;
+    let (card, model) = combine_fit::load("card.txt", "120", &combine_fit::print)?;
     println!("{}", card.summary());
     let background_only = [("r".to_string(), 0.0)];
-    let result = cardfit::fit(&model, &background_only, None, &cardfit::print)?;
+    let result = combine_fit::fit(&model, &background_only, None, &combine_fit::print)?;
     println!("{}\n{}", result.table(None), result.weakest_directions(3, 4));
     // Every distinct minimum from 41 starting points, deepest first.
-    let minima = cardfit::find_minima(&model, &background_only, 40, 1, 1.0, &cardfit::print)?;
+    let minima = combine_fit::find_minima(&model, &background_only, 40, 1, 1.0, &combine_fit::print)?;
     println!("{} minima; the deepest reached {} times", minima.len(), minima[0].starts);
     Ok(())
 }
 ```
 
-The Python reference: `cd python && pip install -e '.[shapes,plots]'`, then `python -m cardfit` with the same
+The Python reference: `cd python && pip install -e '.[shapes,plots]'`, then `python -m combine_fit` with the same
 arguments.
 
 ## Combine's own command line
 
-`cardfit combine` takes Combine's flags and writes Combine's files, so scripts need no changes (make a link named
+`combine-fit combine` takes Combine's flags and writes Combine's files, so scripts need no changes (make a link named
 `combine` to the program and it answers to that name):
 
 ```sh
-ln -s "$(which cardfit)" combine
+ln -s "$(which combine-fit)" combine
 ./combine -M AsymptoticLimits card.txt -n .x -m 120          # higgsCombine.x.AsymptoticLimits.mH120.root
 ./combine -M Significance -t -1 --expectSignal 1 card.txt
 ./combine -M FitDiagnostics card.txt --saveShapes --saveWithUncertainties [--robustHesse 1]   # fitDiagnostics.root
@@ -173,7 +175,7 @@ options, and the datacard is the option `-d` wherever it stands, given once. Bey
   are those of ten times the toys.
 
 **What each method fits.** Combine makes every parameter in a range, and its methods differ in the ranges they
-keep. `cardfit combine` gives each method Combine's:
+keep. `combine-fit combine` gives each method Combine's:
 
 - The nuisance of an `lnN` line or of a shape line is made in -7 to 7 (of a line of the kind `shape` itself in -4
   to 4; where a name is on several lines, the first of them decides), and so is a bin's autoMCStats parameter.
@@ -182,7 +184,7 @@ keep. `cardfit combine` gives each method Combine's:
   at the end of its range, and the number is that fit's (a significance of 15.21 where the free fit has 14.90, on
   a card made to show it).
 - A `gmN` parameter and the Poisson parameter of one process's MC statistics have the range Combine works out
-  from their count, in every method and in cardfit's own commands. An `lnU` or `shapeU` nuisance is in -1 to 1,
+  from their count, in every method and in combine-fit's own commands. An `lnU` or `shapeU` nuisance is in -1 to 1,
   and `param`, `rateParam` and `extArg` parameters are in the ranges of their lines.
 - Each constraint's global observable has a range too, which counts where an Asimov dataset moves the observable
   to a fitted value: that of a `gmN` line with 2 events goes no further than 24, so a fit that ends with the
@@ -312,7 +314,7 @@ Combine's does when it saves no toys. `fitDiagnostics<name>.root` is laid out as
   robust result has no interval, and that is what it prints and writes then. The run says so; without the option
   the interval is the 68% one.
 
-What Combine writes and cardfit does not:
+What Combine writes and combine-fit does not:
 
 - the RooFit objects: `fit_b` and `fit_s` (`RooFitResult`), `nuisances_prefit`, and with `--saveNormalizations`
   (taken, with a line saying they are not written) `norm_prefit`, `norm_fit_b` and `norm_fit_s` (`RooArgSet`), and
@@ -320,16 +322,16 @@ What Combine writes and cardfit does not:
 - `shapes_*/overall_total_covar` (`--saveOverallShapes`, refused);
 - the saved toys: Combine's `toys` directory holds `toy_asimov` (with `-t -1 --saveToys`) or `toy_<n>` and
   `toy_<n>_snapshot` (with `-t N --saveToys`), a `RooDataSet` and a `RooArgSet`; `--saveToys` is refused, so
-  cardfit's `toys` directory is always the empty one Combine writes without it;
+  combine-fit's `toys` directory is always the empty one Combine writes without it;
 - in the extra bins of a channel without autoMCStats, Combine's errors (about 1e-9 of the rate's error, 7e-11 to
-  3e-9 on the test cards) and their covariances (about 1e-17): cardfit writes 0 there. Inside a channel, a bin
+  3e-9 on the test cards) and their covariances (about 1e-17): combine-fit writes 0 there. Inside a channel, a bin
   where a process's template is empty is raised by Combine to 1e-9 of its rate too (`CropUnderflows`), and is 0 in
-  cardfit; no card checked has one;
+  combine-fit; no card checked has one;
 - the statistics Combine leaves in each histogram (`fTsumw` and the three after it), which are those of how it
-  filled the histogram, not of what it holds (20134.6 in one that sums to 141.9): cardfit stores those of the
+  filled the histogram, not of what it holds (20134.6 in one that sums to 141.9): combine-fit stores those of the
   contents. The mean and RMS ROOT prints from them are the same;
 - with autoMCStats, Combine's pre-fit contents are about 2e-5 off the card's rates (1.8e-5 to 3.8e-5 of a yield on
-  the test cards, while its `tree_prefit` holds the starting values exactly): cardfit writes the card's;
+  the test cards, while its `tree_prefit` holds the starting values exactly): combine-fit writes the card's;
 - the error of the observed limit: Combine's `limitErr` in that row of AsymptoticLimits is the precision its
   search stopped at (0.0025 on a limit of 0.58), and 0 here, where the search runs to full precision.
 
@@ -349,7 +351,7 @@ Where a number is not Combine's, knowingly:
   -3/+0.469949` with `--rMax 3` on one card, where it has `3 -0.420158/+0` at 1e-5). Here the interval is the
   likelihood's crossing on the open side and 0 on the other, which is Combine's where its Minos works (-0.420154
   there, and -0.246073 against -0.246081 with `--rMax 2`).
-- From a range of r far below the observed limit Combine prints the end of its search for it (above), and cardfit
+- From a range of r far below the observed limit Combine prints the end of its search for it (above), and combine-fit
   the limit, with a line that says so.
 - With `--robustFit 1` the ends of Combine's interval are as near the crossings as its search for them goes
   (`--setCrossingTolerance`): within 1e-3 in the runs compared, and within 1e-5 at a tolerance of 1e-6. With `--X-rtd
@@ -365,26 +367,26 @@ Where a number is not Combine's, knowingly:
 - A card whose likelihood does not bound r (a `rateParam` without a range on the only background of the only
   channel) has no limit, and each tool prints a number that means nothing: 92.05 and 476619 on one such card.
 - A `param` line with different errors up and down (`-0.5/+2`) has a symmetric constraint in the toys' observable.
-- cardfit's other commands (`fit`, `limits`, `significance`, `diagnostics`, `impacts`) fit without the ranges of
+- combine-fit's other commands (`fit`, `limits`, `significance`, `diagnostics`, `impacts`) fit without the ranges of
   the Gaussian nuisances, as FitDiagnostics does: they differ from Combine's limits and significance where a
-  nuisance would end beyond 7 (or 4), and `cardfit combine` is the one that follows each method.
+  nuisance would end beyond 7 (or 4), and `combine-fit combine` is the one that follows each method.
 
 With autoMCStats a process's MC error grows with its rate, so inflating a process can let the MC-stat parameters absorb
 the data: a second minimum far from the first. `-M FitDiagnostics` looks for one and warns; `--deepest` fits from it.
 Combine's fit can land in either.
 
-## From a Combine workflow to cardfit
+## From a Combine workflow to combine-fit
 
-| Combine / framework step | cardfit |
+| Combine / framework step | combine-fit |
 |---|---|
-| `combine -M FitDiagnostics --saveShapes --saveWithUncertainties` | `cardfit diagnostics` → `diagnostics.json` (fits, pulls, correlations, yields per process and bin) |
-| `CreatePrePostCSV.C` (pre/post-fit CSV and z-score input) | `cardfit diagnostics` → `fitDiagnosticsCSV.csv`, `fitDiagnosticsCSV_zscore.txt` |
-| `Zscore.x` (per-bin z-scores, saturated χ²) | `cardfit diagnostics` → `zscores.txt` |
-| `PlotFitDiagnostics.x` with an FDpattern file (stacks per region group) | `cardfit diagnostics --groups groups.toml` → `stacks/prefit_*.pdf`, `stacks/fit_b_*.pdf` |
-| `combineTool.py -M Impacts` + `plotImpacts.py` | `cardfit impacts` → `impacts.json` (the same format) and `impacts.pdf` |
-| `combine -M AsymptoticLimits` + `combineTool.py -M CollectLimits` | `cardfit limits cards/*.txt --json limits.json` |
-| `combine -M Significance [-t -1 --expectSignal 1]` | `cardfit significance [--expected]` |
-| `PlotLimitJSON.C` (the exclusion map) | `cardfit plot-limits limits.json --xsec xsec.csv` |
+| `combine -M FitDiagnostics --saveShapes --saveWithUncertainties` | `combine-fit diagnostics` → `diagnostics.json` (fits, pulls, correlations, yields per process and bin) |
+| `CreatePrePostCSV.C` (pre/post-fit CSV and z-score input) | `combine-fit diagnostics` → `fitDiagnosticsCSV.csv`, `fitDiagnosticsCSV_zscore.txt` |
+| `Zscore.x` (per-bin z-scores, saturated χ²) | `combine-fit diagnostics` → `zscores.txt` |
+| `PlotFitDiagnostics.x` with an FDpattern file (stacks per region group) | `combine-fit diagnostics --groups groups.toml` → `stacks/prefit_*.pdf`, `stacks/fit_b_*.pdf` |
+| `combineTool.py -M Impacts` + `plotImpacts.py` | `combine-fit impacts` → `impacts.json` (the same format) and `impacts.pdf` |
+| `combine -M AsymptoticLimits` + `combineTool.py -M CollectLimits` | `combine-fit limits cards/*.txt --json limits.json` |
+| `combine -M Significance [-t -1 --expectSignal 1]` | `combine-fit significance [--expected]` |
+| `PlotLimitJSON.C` (the exclusion map) | `combine-fit plot-limits limits.json --xsec xsec.csv` |
 
 `groups.toml` lists plot groups and process merges with the same globs as an FDpattern file:
 
@@ -412,14 +414,14 @@ exclude = []
   that starts with `--`: one of the card's own keywords (a second `rate` line, a `bin` or a `shapes` line)
   stops with a message naming the line. Before it Combine reads only the lines that start with the card's own
   keywords and skips the rest, so a card may start with a title, as the cards `combineCards.py` writes do
-  (`Combination of ...`); cardfit skips those too, but stops on a line that reads as a whole systematic there
+  (`Combination of ...`); combine-fit skips those too, but stops on a line that reads as a whole systematic there
   (a name, a type and what the type takes), which Combine would drop without a word. `nan` and `inf` are no
   numbers of a card (an infinite end of a range is an open end), and the count of a `gmN` line is a whole
   number, 0 or more, written without a point (Combine reads it with Python's `int()`, and stops at `2.0`).
 - **autoMCStats**: a line names a channel of the card, or a pattern with a `*` (one that matches nothing is
   read), and has up to three numbers. Combine makes no parameters on a card without a `shapes` line, which is a
   counting experiment to it, and none in a channel whose threshold is below 0; it stops where a line covers a
-  channel that has a `shapes` line saying `FAKE`, and so does cardfit, naming the channel.
+  channel that has a `shapes` line saying `FAKE`, and so does combine-fit, naming the channel.
 - **Parameters** are made as Combine makes them (`ModelTools.py`): one variable for each name, by the first of
   its lines Combine comes to, which are the `param` lines, then the `extArg` lines, then the `rateParam` lines
   with a number, then the formulas. A `param` line makes its parameter at its mean and within 4σ of it, or
@@ -436,7 +438,7 @@ exclude = []
   held: it is no parameter of Combine's fit, and as a flat direction it would leave the fit without errors. A
   `gmN` parameter and the Poisson parameter of one process's MC statistics have Combine's ranges.
 
-  Some cards Combine reads without a word in a way that no card means, and cardfit stops on them and says why:
+  Some cards Combine reads without a word in a way that no card means, and combine-fit stops on them and says why:
   a rate that two lines of one parameter name (Combine multiplies it by the parameter twice), a name that is
   both a systematic of the rate table and a `param`, `rateParam` or `extArg` line (one variable in Combine,
   with the constraint of whichever line comes first), two different formulas of one name (Combine keeps the
@@ -462,7 +464,7 @@ exclude = []
 - **Limits**: asymptotic CLs with q̃μ. The observed limit is where CLs = 0.05, using the a-posteriori Asimov
   dataset: a background-only fit to the data, with the global observables moved to it. The expected bands are
   where the Asimov profile likelihood crosses each quantile's threshold. `--blind` uses the pre-fit Asimov.
-  Combine stops each search at 0.5% relative accuracy on r; cardfit solves every crossing to 1e-6.
+  Combine stops each search at 0.5% relative accuracy on r; combine-fit solves every crossing to 1e-6.
 - **Significance**: √(2ΔNLL) between r = 0 and the best fit (r ≥ 0). `--expected` uses the Asimov dataset with
   r = 1 and nominal nuisances.
 - **Diagnostics**: the background-only and signal-plus-background fits, pulls, correlations, and pre/post-fit
@@ -478,7 +480,7 @@ exclude = []
   MultiDimFit). Bin totals include the MC-statistical term.
 - **Ranges**: these commands and the library's `Model` give a Gaussian nuisance and a global observable no
   range, and r no upper end, where Combine's limits and significances keep the ranges its parameters are made
-  in. `cardfit combine` has Combine's for each method (above), and `Model::with_combine_ranges` is the model
+  in. `combine-fit combine` has Combine's for each method (above), and `Model::with_combine_ranges` is the model
   of its limits and significances. The numbers are the same unless a fit pulls a nuisance beyond 7 standard
   deviations (4 for a `shape` line) or r beyond Combine's range.
 - **Impacts**: each parameter's 68% profile-likelihood interval, and r refitted at both ends.
@@ -499,13 +501,13 @@ Also read: multi-bin histogram channels, `shape` / `shapeN` / `shapeU` / `shape?
 Not yet: `gmM`, `trG`, `unif`, `dFD`, `constr`, `nuisance edit`, discrete profiling, parametric shapes, toy-based
 (HybridNew) limits.
 
-## `cardfit validate`
+## `combine-fit validate`
 
-`cardfit validate card.txt` checks a card in three layers and exits with 1 if any finding is an error.
+`combine-fit validate card.txt` checks a card in three layers and exits with 1 if any finding is an error.
 
 1. **The eleven checks of CombineHarvester's `ValidateDatacards.py`**, made on the numbers CombineHarvester holds
    (`ValidationTools.cc`). CombineHarvester replaces a shape process's rate with its histogram's integral, and that
-   of a process in a RooWorkspace with what the workspace says, which cardfit reads with hep-root (below). Its
+   of a process in a RooWorkspace with what the workspace says, which combine-fit reads with hep-root (below). Its
    `shape` systematics carry Up/nominal and Down/nominal integral ratios, and an lnN `k` has `value_d = 0`.
    `--official-json FILE` writes the same `validation.json`: the same keys and nesting, keys sorted, four-space
    indent, numbers as nlohmann::json prints them, and `null` when there is nothing. The text block is the one
@@ -521,8 +523,8 @@ Not yet: `gmM`, `trG`, `unif`, `dFD`, `constr`, `nuisance edit`, discrete profil
    - "Null norm" and "Bogus norm";
    - Up/Down templates of another class than the nominal, and two morphing algorithms on one process.
 
-   Constructs that Combine accepts but cardfit does not are a separate `notSupportedByCardfit` finding, not an
-   error. `cardfit::datacard::read` stays strict; this pass is a separate, tolerant reader.
+   Constructs that Combine accepts but combine-fit does not are a separate `notSupportedByCombineFit` finding, not an
+   error. `combine_fit::datacard::read` stays strict; this pass is a separate, tolerant reader.
 3. **Checks on the model** that neither tool makes:
    - flat and weak directions of the NLL's Hessian on the pre-fit Asimov data (eigenvalue at most 1e-8 of the
      largest; below 1e-3, an uncertainty above about 32 natural units);
@@ -535,7 +537,7 @@ Not yet: `gmM`, `trG`, `unif`, `dFD`, `constr`, `nuisance edit`, discrete profil
    - `lint`'s four findings, as coded rules.
 
 ```sh
-cardfit validate card.txt [--print-level 0..3] [--json report.json] [--official-json validation.json]
+combine-fit validate card.txt [--print-level 0..3] [--json report.json] [--official-json validation.json]
                  [--check-uncert-over 0.1] [--report-sig-under 0.001] [--report-bin-err-over 2] [--mass 120]
 ```
 
@@ -622,10 +624,10 @@ Gaps:
   nuisance of the same name; that is not modelled (a nuisance is at 0 unless a `param` line sets it).
 - Whether a `rateParam` formula compiles is checked only for brackets that do not close and for parameters used
   by name: an unknown identifier in it ends the run unannounced (1 card).
-- `$MASS` defaults to 120, as in Combine and cardfit. `ValidateDatacards.py` defaults to `*`; pass the same
+- `$MASS` defaults to 120, as in Combine and combine-fit. `ValidateDatacards.py` defaults to `*`; pass the same
   `--mass` to both when comparing.
 - A workspace file of a `rateParam` or `extArg` line is looked for from the working directory, as
-  CombineHarvester does: run `cardfit validate` from where you would run `ValidateDatacards.py`.
+  CombineHarvester does: run `combine-fit validate` from where you would run `ValidateDatacards.py`.
 - nlohmann::json prints doubles with Grisu2 and Rust prints the shortest round-trip digits. The two agree on the
   numbers here; they could differ in the last digit of a rare value.
 - CombineHarvester reads a card differently from Combine, and the official layer follows CombineHarvester:
@@ -650,7 +652,7 @@ nuisances.
   yields agree to 1e-7. With `--toys`, the uncertainties agree within the noise of Combine's 200 draws; with
   20,000 draws on both sides, every bin error of a low-statistics card (pre-fit, `fit_b` and `fit_s`) is within
   1.7% of Combine's.
-- **FitDiagnostics files** (`cardfit combine -M FitDiagnostics --saveShapes --saveWithUncertainties`), on seven
+- **FitDiagnostics files** (`combine-fit combine -M FitDiagnostics --saveShapes --saveWithUncertainties`), on seven
   synthetic cards and on probe cards with zero rates, FAKE and mixed channels, rate formulas, `-t -1`,
   `--skipBOnlyFit`, `--skipSBFit`: the same objects in the same order but for the RooFit ones listed above, the
   same tree branches in the same order. The data graphs and `tree_prefit` are identical; the Poisson errors are
@@ -662,7 +664,7 @@ nuisances.
   bins of a channel without autoMCStats the pre-fit values are Combine's to the bit. ROOT 6.34, ROOT 6.38 and
   uproot read every object alike.
 - **Fits that end on a bound**: on a card with fewer events than its background, Combine has r = 0, the signal
-  0 ± 0 and the backgrounds 18.003 ± 1.943 and 41.854 ± 3.10 in both fits (40,000 toys); cardfit 18.003 ± 1.949
+  0 ± 0 and the backgrounds 18.003 ± 1.943 and 41.854 ± 3.10 in both fits (40,000 toys); combine-fit 18.003 ± 1.949
   and 41.854 ± 3.108 (20,000). From the inverse of the whole Hessian the signal was 0 ± 3.8 and the totals'
   errors almost twice Combine's. Where the whole Hessian has no inverse (a signal only in a bin without events,
   with no systematic of its own), the uncertainties are still those with r held at 0: 0.447 ± 0.103 and
@@ -706,10 +708,10 @@ nuisances.
   elsewhere), 3.70505 (a `param` parameter that is) and a failed fit (a `param` parameter in FitDiagnostics and
   MultiDimFit, 3.60036 -1.13925/+1.34091 once it is frozen, 3.6 -1.1389/+1.34127 here). One case runs here where
   Combine does not: FitDiagnostics on a card whose only parameter beside r has such a range, where Combine
-  10.3.1 ends in a segmentation fault and cardfit has the fit with the parameter held (2.8 -1.02982/+1.1631,
+  10.3.1 ends in a segmentation fault and combine-fit has the fit with the parameter held (2.8 -1.02982/+1.1631,
   Combine's 2.8 -1.02967/+1.16321 with it frozen). Where a name
   is on a `shapeN` line and then on a `shape` line the limits are those of a nuisance in -7 to 7 (Combine: 0.7500
-  observed and 1.6484 expected; cardfit 0.7489 and 1.6501), and of one in -4 to 4 with the lines exchanged
+  observed and 1.6484 expected; combine-fit 0.7489 and 1.6501), and of one in -4 to 4 with the lines exchanged
   (0.6518 and 1.4453; 0.6510 and 1.4449).
 - **The range of r**: with 30 events on 5 + 8, `--rMax 2 --setParameterRanges r=0,10` in either order, and
   `r=0,3:r=0,10`, give Combine's 4.40015 -1.22802/+1.39707 (4.4 -1.22798/+1.397), and `r=0,10:r=0,3` ends at 3 in
@@ -741,7 +743,7 @@ nuisances.
   `--cl` and `--rMax`, and to one side of it for `-m` and `--rMin`; `--points -0`) the two stop or run alike,
   with boost's message, or Combine's, where there is one, and their files have the same names and the same
   `mh`: for 196 values that boost cannot read, of every kind of option, the words are the same in both. Where
-  Combine goes on without a word and cardfit stops (a value that is no number, a pattern of names, `--saveNLL`,
+  Combine goes on without a word and combine-fit stops (a value that is no number, a pattern of names, `--saveNLL`,
   `-t -3` in GoodnessOfFit) the message says what was not done. With a name of a minimiser that Combine does not
   know on the same line, Combine's words for the name come first in both where what is refused is a value
   (eighteen lines), as its words for an unknown method do, and boost's for a value it cannot read; an option that
@@ -784,7 +786,7 @@ nuisances.
   r to fit Combine has `2 -2/+18` on a card without a nuisance (`2 -2/+3` with `--rMax 5`, `1 -1/+19` on the
   Asimov dataset of r = 1), `4.4 -4.4/+15.6` with both nuisances held, `1.90926 -1.90926/+18.0907` with
   autoMCStats alone, `4 -4/+16` with an lnN and a gmN nuisance held and `4.4 -4.4/+15.6` with a rateParam held,
-  the same in `singles`, and rErr for limitErr: cardfit the same in each. With autoMCStats alone and
+  the same in `singles`, and rErr for limitErr: combine-fit the same in each. With autoMCStats alone and
   `--X-rtd MINIMIZER_no_analytic` Combine's search works, 1.9079 -0.77168/+0.853217, and the ends here are within
   6e-4 of those (1.90927 -0.77252/+0.851876; Combine's fit of r and eight bin parameters stops 1.4e-3 short of
   the best r). `--robustHesse 1` on those cards has Combine's `2 -2/+18` with rErr 1.09566 against 1.09567, and
@@ -801,7 +803,7 @@ nuisances.
   on 0, +0.40886 and 0.572765 against +0.40886 and 0.572766. At the top of `--rMax 3` Combine has 2.99998 -0.416124 at
   its default tolerance, against 3 -0.416138, and at 1e-5, where its Minos fails, an `rErr` of 0.465063 against
   0.465062. On a card with Poisson and Gaussian MC-statistics parameters Combine has 2.31899 -1.46687/+1.65447 at a
-  tolerance of 0.001 and cardfit 2.31912 -1.46706/+1.65406. The two agree as well on the Asimov dataset of r = 1
+  tolerance of 0.001 and combine-fit 2.31912 -1.46706/+1.65406. The two agree as well on the Asimov dataset of r = 1
   (-0.827763/+0.924925 against -0.827783/+0.924797), with a nuisance held (-1.12047/+1.22056 against -1.1205/+1.2205),
   with a constrained `rateParam` held (-1.01796/+1.12086 and 1.06032 against -1.018/+1.12079 and 1.06032) and with a
   `shapeU` nuisance (-0.931318/+0.994824 and 0.960435 against -0.931331/+0.994819 and 0.960438); the background-only
@@ -844,9 +846,9 @@ nuisances.
   the line on the channels of histograms only, a card that mixes them with a `FAKE` channel has Combine's
   2.19122, and both stop where the line covers the `FAKE` channel.
 - **Limits with the best r beyond its range**: 150 events on 5 + 20 have r = 26, and Combine's observed limit is
-  34.366 in its default range and 30.467 with `--rMax 40`; cardfit's 34.406 and 30.494. Where the search for the
+  34.366 in its default range and 30.467 with `--rMax 40`; combine-fit's 34.406 and 30.494. Where the search for the
   expected limits has widened the range first: on 30 events on 5 + 8 with `--rMax 3` Combine has 6.8030 (6.8040 in
-  its default range) and 7.4214 with `--run observed`; cardfit 6.8080 and 7.4162. On 60 events with `--rMax 6`,
+  its default range) and 7.4214 with `--run observed`; combine-fit 6.8080 and 7.4162. On 60 events with `--rMax 6`,
   14.1744 and 17.8096 against 14.1674 and 17.8285; with `--rMax 1`, 14.1483 against 14.1698; on 100 events with
   `--rMax 2`, 27.2233 against 27.2602, and with `--rMax 5 --noFitAsimov`, where the search stays below 5, 47.3382
   against 47.3636. The top the search leaves is Combine's to its six digits in one of two traces compared
@@ -878,7 +880,7 @@ nuisances.
   parameter ends beyond 7 (400 events on 105 ± 20: 8.562 in the background-only fit, as Combine's), the error
   of the total is 12.03 to 12.15 in four runs of 20,000 toys and Combine's 12.04; before the fit 20.02 to 20.22
   against 20.09, and in the signal-plus-background fit 13.55 to 13.69 against 13.62.
-- **Impacts:** at tight tolerance, the same intervals and Δr within 1%. cardfit's interval ends are the exact
+- **Impacts:** at tight tolerance, the same intervals and Δr within 1%. combine-fit's interval ends are the exact
   ΔNLL = 0.5 crossings; Combine's robust fit stops at about ΔNLL = 0.494.
 - **Z-scores:** the same saturated χ² as the framework's `Zscore.x`, and per-bin z-scores within its toy
   precision.
@@ -887,16 +889,16 @@ nuisances.
   rules, draws a flat nuisance as a normal one, takes the whole Hessian for a fit on a bound, keeps each bin's
   autoMCStats parameter at its best value in every draw, and has none of Combine's ranges.
 
-**Cards with several minima.** If `cardfit fit --starts N` lists more than one minimum, a fit can stop in either
-of them. Combine's Minuit follows the minimum it reaches from its starting point. cardfit fits every point of a
+**Cards with several minima.** If `combine-fit fit --starts N` lists more than one minimum, a fit can stop in either
+of them. Combine's Minuit follows the minimum it reaches from its starting point. combine-fit fits every point of a
 limit or impact scan from two starts, the nearest earlier solution and the best fit, and keeps the deeper
 minimum. Its numbers are therefore the profile likelihood's, and they don't depend on the order in which points
 are visited. On such a card the two tools can disagree, by tens of percent on an observed limit. Started in the
-same minimum, they agree; this was checked on such a card to 4-5 digits. `cardfit lint` flags the usual cause,
+same minimum, they agree; this was checked on such a card to 4-5 digits. `combine-fit lint` flags the usual cause,
 same-sided lnN factors.
 
 `references/` holds the generic comparison scripts: `extract_fitdiagnostics.py` turns a Combine
 FitDiagnostics file into JSON, and `compare_with_combine.py` compares. `references/validate_datacards/` holds how
 `ValidateDatacards.py` itself is built and run for the comparison above.
 
-Licensed under the MIT license. Source: <https://gitlab.cern.ch/dgrove/cardfit>.
+Licensed under the MIT license. Source: <https://gitlab.cern.ch/dgrove/combine-fit>.

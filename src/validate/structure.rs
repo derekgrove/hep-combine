@@ -3,7 +3,7 @@
 //! Follows Combine's `DatacardParser.py` (`parseCard`) for the text and `ShapeTools.py` (`prepareAllShapes`,
 //! `getShape`, `getExtraNorm`) for the shapes files, both from the `main` branch: where Combine raises, this records
 //! an error with the line (and the columns of the word) and goes on. `datacard::read` stays strict; this pass does
-//! not replace it. What Combine accepts but `datacard.rs` refuses is reported as `notSupportedByCardfit`.
+//! not replace it. What Combine accepts but `datacard.rs` refuses is reported as `notSupportedByCombineFit`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -88,7 +88,7 @@ pub struct Card {
 /// The pdf types and directives Combine knows (`parseCard`).
 const KNOWN: &[&str] = &["lnN", "lnU", "gmM", "trG", "gmN", "unif", "dFD", "dFD2", "constr", "param", "flatParam", "extArg", "rateParam", "discrete", "edit", "group", "autoMCStats"];
 /// Those `datacard.rs` stops on.
-const NOT_IN_CARDFIT: &[&str] = &["gmM", "trG", "unif", "dFD", "dFD2", "constr", "discrete", "edit"];
+const NOT_IN_COMBINE_FIT: &[&str] = &["gmM", "trG", "unif", "dFD", "dFD2", "constr", "discrete", "edit"];
 
 fn is_entry_pdf(pdf: &str) -> bool {
     matches!(pdf, "lnN" | "lnU" | "gmM" | "trG" | "gmN" | "unif" | "dFD" | "dFD2") || pdf.starts_with("shape")
@@ -159,7 +159,7 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
         let key = first.text.clone();
         let key = key.as_str();
         let header = matches!(key, "imax" | "jmax" | "kmax" | "shapes" | "observation" | "Observation" | "bin" | "process" | "rate");
-        // Combine does not strip comments in the header; cardfit and this pass do
+        // Combine does not strip comments in the header; combine-fit and this pass do
         let (stripped, had_comment) = strip_comment(raw);
         let words = if had_comment { split(stripped, python_space) } else { words };
         if header && had_comment {
@@ -170,9 +170,9 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
                 "shapes" => {
                     let kept = split(stripped, python_space).len();
                     let why = if kept == 5 {
-                        "with only a nominal pattern before it, Combine takes the comment's first word as the systematic pattern, so every shape nuisance on this line fails (\"Failed to find #...\"); cardfit strips it"
+                        "with only a nominal pattern before it, Combine takes the comment's first word as the systematic pattern, so every shape nuisance on this line fails (\"Failed to find #...\"); combine-fit strips it"
                     } else {
-                        "Combine keeps the comment's words as extra entries of the line and ignores them here; cardfit strips it"
+                        "Combine keeps the comment's words as extra entries of the line and ignores them here; combine-fit strips it"
                     };
                     out.at("inlineComment", Severity::Warning, n, None, format!("an inline comment on a shapes line: {why}"));
                 }
@@ -189,7 +189,7 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
                     Severity::Warning,
                     n,
                     Some(&words[0]),
-                    format!("'{}' ({}) comes before the rate line: Combine ignores it (cardfit stops on it); nuisances go after the bin/process/process/rate block", words[0].text, w.text),
+                    format!("'{}' ({}) comes before the rate line: Combine ignores it (combine-fit stops on it); nuisances go after the bin/process/process/rate block", words[0].text, w.text),
                 ),
                 _ => out.at("ignoredLine", Severity::Warning, n, Some(&words[0]), format!("'{key}' is not a header keyword (imax, jmax, kmax, shapes, bin, observation, process, rate): Combine ignores this line")),
             }
@@ -341,7 +341,7 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
             }
         }
         if card.observation.is_empty() {
-            out.findings.push(Finding::new("notSupportedByCardfit", Severity::Info, "the card has no observation line: Combine accepts that (toys or Asimov only); cardfit needs one"));
+            out.findings.push(Finding::new("notSupportedByCombineFit", Severity::Info, "the card has no observation line: Combine accepts that (toys or Asimov only); combine-fit needs one"));
         } else if card.observation.len() != card.bins.len() {
             let (l, _) = card.observation_at.clone().unwrap();
             out.at("columnCount", Severity::Error, l, None, format!("{} observations for {} bins", card.observation.len(), card.bins.len()));
@@ -363,7 +363,7 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
     let mut seen: HashMap<(&str, &str), usize> = HashMap::new();
     for (i, c) in card.cells.iter().enumerate() {
         if let Some(&first) = seen.get(&(c.bin.as_str(), c.process.as_str())) {
-            out.findings.push(Finding::new("duplicateCell", Severity::Error, format!("({}, {}) appears twice in the process block (entries {} and {}): Combine keeps the last of them, cardfit stops", c.bin, c.process, first + 1, i + 1)).channel(&c.bin).process(&c.process).line(c.line).columns(c.columns));
+            out.findings.push(Finding::new("duplicateCell", Severity::Error, format!("({}, {}) appears twice in the process block (entries {} and {}): Combine keeps the last of them, combine-fit stops", c.bin, c.process, first + 1, i + 1)).channel(&c.bin).process(&c.process).line(c.line).columns(c.columns));
         } else {
             seen.insert((c.bin.as_str(), c.process.as_str()), i);
         }
@@ -391,14 +391,14 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
         let (stripped, had_comment) = strip_comment(raw);
         let words = split(stripped, python_space);
         if words.len() == 1 {
-            out.at("ignoredLine", Severity::Warning, n, Some(&words[0]), format!("'{}' alone on a line: Combine skips it, cardfit stops on it", words[0].text));
+            out.at("ignoredLine", Severity::Warning, n, Some(&words[0]), format!("'{}' alone on a line: Combine skips it, combine-fit stops on it", words[0].text));
             continue;
         }
         if words.is_empty() {
             continue;
         }
         if had_comment {
-            out.at("inlineComment", Severity::Warning, n, None, "an inline comment: Combine and cardfit strip it, but CombineHarvester (ValidateDatacards.py) does not, and skips this line or stops on it".into());
+            out.at("inlineComment", Severity::Warning, n, None, "an inline comment: Combine and combine-fit strip it, but CombineHarvester (ValidateDatacards.py) does not, and skips this line or stops on it".into());
         }
         let mut name = words[0].text.clone();
         if let Some(base) = name.strip_suffix("[nofloat]") {
@@ -432,8 +432,8 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
             _ => (0, &[][..]),
         };
         let _ = args_n;
-        if NOT_IN_CARDFIT.contains(&pdf) {
-            out.at("notSupportedByCardfit", Severity::Info, n, Some(&words[1]), format!("'{pdf}' ({name}) is valid for Combine but not supported by cardfit (its reader stops here)"));
+        if NOT_IN_COMBINE_FIT.contains(&pdf) {
+            out.at("notSupportedByCombineFit", Severity::Info, n, Some(&words[1]), format!("'{pdf}' ({name}) is valid for Combine but not supported by combine-fit (its reader stops here)"));
         }
         match pdf {
             p if is_entry_pdf(p) => {}
@@ -481,7 +481,7 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
             }
             "extArg" => {
                 if words.get(2).is_some_and(|w| w.text.contains(".root:")) {
-                    out.at("notSupportedByCardfit", Severity::Info, n, Some(&words[2]), format!("extArg {name} from a RooWorkspace is valid for Combine but not supported by cardfit"));
+                    out.at("notSupportedByCombineFit", Severity::Info, n, Some(&words[2]), format!("extArg {name} from a RooWorkspace is valid for Combine but not supported by combine-fit"));
                 }
                 existing.insert(name.clone());
                 card.names.push((name, n));
@@ -496,7 +496,7 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
                 }
                 let (b, p) = (&words[2], &words[3]);
                 if words[4].text.contains(".root") && words[4].text.contains(':') {
-                    out.at("notSupportedByCardfit", Severity::Info, n, Some(&words[4]), format!("rateParam {name} from a RooWorkspace is valid for Combine but not supported by cardfit"));
+                    out.at("notSupportedByCombineFit", Severity::Info, n, Some(&words[4]), format!("rateParam {name} from a RooWorkspace is valid for Combine but not supported by combine-fit"));
                 } else if words[4].text.parse::<f64>().is_err() && words.get(5).is_none_or(|w| w.text.contains('[') && w.text.contains(']')) {
                     // the value of a line of five words, and of a line that ends in a range, is a number to Combine
                     out.at("badSyntax", Severity::Error, n, Some(&words[4]), format!("rateParam {name}: \"{}\" is not a number, and a formula needs its arguments after it (Combine: could not convert string to float)", words[4].text));
@@ -532,7 +532,7 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
                             out.at("badSyntax", Severity::Error, n, Some(tok), format!("group {name}: '+=' before the group is defined"));
                         }
                     }
-                    _ => out.at("badSyntax", Severity::Error, n, Some(tok), format!("group {name}: the first thing after 'group' must be '=' or '+=', not '{}' (cardfit accepts it)", tok.text)),
+                    _ => out.at("badSyntax", Severity::Error, n, Some(tok), format!("group {name}: the first thing after 'group' must be '=' or '+=', not '{}' (combine-fit accepts it)", tok.text)),
                 }
                 let members = if matches!(tok.text.as_str(), "=" | "+=") { &rest[1..] } else { rest };
                 group_members.extend(members.iter().map(|w| (n, name.clone(), w.clone())));
@@ -596,7 +596,7 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
                 Severity::Warning,
                 n,
                 Some(&numbers[n_cells]),
-                format!("{name} has {} entries for {n_cells} (bin, process) entries: Combine ignores the extra ones, CombineHarvester (ValidateDatacards.py) skips the whole line, cardfit stops", numbers.len()),
+                format!("{name} has {} entries for {n_cells} (bin, process) entries: Combine ignores the extra ones, CombineHarvester (ValidateDatacards.py) skips the whole line, combine-fit stops", numbers.len()),
             );
         }
         kmax_count += 1;
@@ -827,7 +827,7 @@ fn check_shapes(path: &str, o: &Options, shapes: &[(usize, Vec<Word>)], card: &m
                 out.findings.push(Finding::new("missingFile", Severity::Error, format!("shapes file {}: it does not exist.{}", full.display(), absolute_hint(&file))).line(shapes[rule].0).columns(words[3].columns()));
             }
             if reported_ws.insert(rule) {
-                out.findings.push(Finding::new("notSupportedByCardfit", Severity::Info, format!("shapes from a RooWorkspace ({}) are valid for Combine but not supported by cardfit; they are not checked here", words[4].text)).line(shapes[rule].0).columns(words[4].columns()));
+                out.findings.push(Finding::new("notSupportedByCombineFit", Severity::Info, format!("shapes from a RooWorkspace ({}) are valid for Combine but not supported by combine-fit; they are not checked here", words[4].text)).line(shapes[rule].0).columns(words[4].columns()));
             }
             continue;
         }
@@ -859,7 +859,7 @@ fn check_shapes(path: &str, o: &Options, shapes: &[(usize, Vec<Word>)], card: &m
         if let Some((_, first)) = counts.first() {
             if counts.iter().any(|(_, k)| k != first) {
                 let list: Vec<String> = counts.iter().map(|(p, k)| format!("{p} {k}")).collect();
-                out.findings.push(Finding::new("binCountMismatch", Severity::Error, format!("channel {b}: the templates have different numbers of bins ({}); Combine builds a workspace anyway, cardfit stops, and the inputs disagree on the binning", list.join(", "))).channel(b));
+                out.findings.push(Finding::new("binCountMismatch", Severity::Error, format!("channel {b}: the templates have different numbers of bins ({}); Combine builds a workspace anyway, combine-fit stops, and the inputs disagree on the binning", list.join(", "))).channel(b));
             }
         }
     }
@@ -973,7 +973,7 @@ fn check_shapes(path: &str, o: &Options, shapes: &[(usize, Vec<Word>)], card: &m
                 }
                 if h.nbins() != nom.nbins() {
                     out.findings.push(
-                        Finding::new("binCountMismatch", Severity::Error, format!("{} {variation} for {process} in {channel} has {} bins, the nominal {}; Combine builds a workspace anyway, cardfit stops, and the inputs disagree on the binning", nu.name, h.nbins(), nom.nbins())).channel(channel).process(process).nuisance(&nu.name).line(nu.line),
+                        Finding::new("binCountMismatch", Severity::Error, format!("{} {variation} for {process} in {channel} has {} bins, the nominal {}; Combine builds a workspace anyway, combine-fit stops, and the inputs disagree on the binning", nu.name, h.nbins(), nom.nbins())).channel(channel).process(process).nuisance(&nu.name).line(nu.line),
                     );
                 }
                 let norm = h.integral();

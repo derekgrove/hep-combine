@@ -2,8 +2,8 @@
 import numpy as np
 import pytest
 
-import cardfit
-from cardfit.model import h
+import combine_fit
+from combine_fit.model import h
 
 CARD = """\
 imax 2 number of bins
@@ -29,7 +29,7 @@ norm    param 1.0 0.2
 def card(tmp_path):
     path = tmp_path / "card.txt"
     path.write_text(CARD)
-    return cardfit.read(str(path))
+    return combine_fit.read(str(path))
 
 
 def test_parse(card):
@@ -46,8 +46,8 @@ def test_parse(card):
 def test_unsupported_line_is_an_error(tmp_path):
     path = tmp_path / "bad.txt"
     path.write_text(CARD + "x  lnU  1.5 - - -\n")
-    with pytest.raises(cardfit.DatacardError, match="lnU"):
-        cardfit.read(str(path))
+    with pytest.raises(combine_fit.DatacardError, match="lnU"):
+        combine_fit.read(str(path))
 
 
 def test_interpolation_matches_combine_endpoints():
@@ -58,7 +58,7 @@ def test_interpolation_matches_combine_endpoints():
 
 
 def test_gradient(card):
-    m = cardfit.Model(card)
+    m = combine_fit.Model(card)
     p = m.initial + np.array([0.3, -0.7, 0.2, 0.4])
     _, g = m.nll_and_grad(p)
     num = [(m.nll(p + e) - m.nll(p - e)) / 2e-6 for e in np.eye(len(p)) * 1e-6]
@@ -66,7 +66,7 @@ def test_gradient(card):
 
 
 def test_factors_at_plus_minus_one(card):
-    m = cardfit.Model(card)
+    m = combine_fit.Model(card)
     p = m.initial.copy()
     p[1] = 1.0
     assert m.cell_yields(p)[0] == pytest.approx(2.0 * 1.2)
@@ -78,8 +78,8 @@ def test_fit_one_bin_known_answer(tmp_path):
     """One bin, one free normalisation, no constraint: the best fit makes the expectation equal the count."""
     path = tmp_path / "one.txt"
     path.write_text("bin a\nobservation 37\nbin a\nprocess b\nprocess 1\nrate 20\nmu rateParam a b 1\n")
-    m = cardfit.Model(cardfit.read(str(path)))
-    r = cardfit.fit(m, fixed={"r": 0}, log=lambda *a: None)
+    m = combine_fit.Model(combine_fit.read(str(path)))
+    r = combine_fit.fit(m, fixed={"r": 0}, log=lambda *a: None)
     assert r.converged
     assert r.values[0] == pytest.approx(37 / 20, rel=1e-6)
     assert r.errors[0] == pytest.approx(np.sqrt(37) / 20, rel=1e-4)

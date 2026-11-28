@@ -1,5 +1,5 @@
-//! `combine`'s command line on cardfit's machinery: the same flags, file names, trees and printed lines for the binned
-//! methods. Run it as `cardfit combine ...`, or through a link named `combine`. A flag it does not know stops the run:
+//! `combine`'s command line on combine-fit's machinery: the same flags, file names, trees and printed lines for the binned
+//! methods. Run it as `combine-fit combine ...`, or through a link named `combine`. A flag it does not know stops the run:
 //! silently ignoring one could change the answer. The output files are written uncompressed with hep-root's writer
 //! ([`hep_root::write`]), without ROOT.
 
@@ -62,14 +62,14 @@ const TEXT_OPTIONS: [&str; 14] = [
 /// those of the method that is given, and stops there, before it looks at its method or at anything else on the
 /// line that boost can read.)
 const USAGE: &str = "\
-usage: combine -M <method> <datacard> [options]      (cardfit combine ..., or a link to cardfit named combine)
+usage: combine -M <method> <datacard> [options]      (combine-fit combine ..., or a link to combine-fit named combine)
 
 Combine's command line and Combine's files, for five of its methods:
   -M AsymptoticLimits  [--run both|observed|expected|blind] [--cl 0.95] [--noFitAsimov] [--rAbsAcc A] [--rRelAcc A]
   -M Significance
   -M FitDiagnostics    [--saveShapes] [--saveWithUncertainties] [--numToysForShapes 2000] [--skipSBFit]
                        [--skipBOnlyFit] [--robustFit 1] [--robustHesse 1]
-                       and two options of cardfit's own: [--deepest] [--noRunawayScan]
+                       and two options of combine-fit's own: [--deepest] [--noRunawayScan]
   -M MultiDimFit       [--algo none|singles|grid] [--points 50] [--robustFit 1]
   -M GoodnessOfFit     --algo saturated [-t N --toysFrequentist] [--fixedSignalStrength R]
 
@@ -752,7 +752,7 @@ fn mass_text(o: &Options) -> String {
 
 fn preamble(o: &Options) {
     println!(" <<< Combine >>> ");
-    println!(" <<< cardfit {}, Combine v11.1.0 command line >>>", env!("CARGO_PKG_VERSION"));
+    println!(" <<< combine-fit {}, Combine v11.1.0 command line >>>", env!("CARGO_PKG_VERSION"));
     println!(">>> Random number generator seed is {}", o.seed);
     println!(">>> Method used is {}", o.method);
 }
@@ -822,7 +822,7 @@ fn write(path: &Path, dirs: Dirs, trees: Vec<Tree>) -> Result<(), String> {
     top.write_file(path, &hep_root::write::Options::default()).map_err(fail)
 }
 
-/// A result file, laid out as Combine's: the `toys` directory (empty: cardfit saves no toys, and stops on
+/// A result file, laid out as Combine's: the `toys` directory (empty: combine-fit saves no toys, and stops on
 /// `--saveToys`), then the `limit` tree.
 fn write_result(path: &Path, limit: Tree) -> Result<(), String> {
     write(path, vec![("toys", Ok(Directory::new()))], vec![limit])

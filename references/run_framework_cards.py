@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Every completed framework run: cardfit on the same card and the same command, against Combine's stored output."""
+"""Every completed framework run: combine-fit on the same card and the same command, against Combine's stored output."""
 import glob, json, os, re, subprocess, sys, time
 C = os.path.expanduser("~/Downloads/cc_completed_fits_2026_11_02"); here = os.path.dirname(os.path.abspath(__file__))
 X = os.path.join(here, "..", "validate", "bin", "combine")

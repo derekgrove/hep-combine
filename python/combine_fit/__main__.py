@@ -1,13 +1,13 @@
-"""cardfit command line.
+"""combine-fit command line.
 
-    cardfit summary      <card>
-    cardfit lint         <card> [--max-kappa 3]
-    cardfit fit          <card> [--fix r=0] [--starts N] [--json out.json]
-    cardfit limits       <card> [<card> ...] [--json limits.json] [--blind] [--cl 0.95]
-    cardfit significance <card> [<card> ...] [--expected [--expect-signal 1]] [--json out.json]
-    cardfit diagnostics  <card> --out DIR [--toys 200] [--groups groups.toml] [--no-plots]
-    cardfit impacts      <card> --out DIR [--r-min 0] [--top 30]
-    cardfit plot-limits  <limits.json> --out FILE [--xsec xsec.csv] [--process TChiWZ] [--bands] [--expected-only]
+    combine-fit summary      <card>
+    combine-fit lint         <card> [--max-kappa 3]
+    combine-fit fit          <card> [--fix r=0] [--starts N] [--json out.json]
+    combine-fit limits       <card> [<card> ...] [--json limits.json] [--blind] [--cl 0.95]
+    combine-fit significance <card> [<card> ...] [--expected [--expect-signal 1]] [--json out.json]
+    combine-fit diagnostics  <card> --out DIR [--toys 200] [--groups groups.toml] [--no-plots]
+    combine-fit impacts      <card> --out DIR [--r-min 0] [--top 30]
+    combine-fit plot-limits  <limits.json> --out FILE [--xsec xsec.csv] [--process TChiWZ] [--bands] [--expected-only]
 
 `fit` prints every step (minimiser, Newton refinement, Hessian), the parameters, the least-constrained
 directions, and any warnings. With --starts N it also fits from N random starting points and lists every
@@ -63,7 +63,7 @@ def _groups(path, bins):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="cardfit", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(prog="combine-fit", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="command", required=True)
     for name in ("summary", "lint", "fit", "limits", "significance", "diagnostics", "impacts"):
         p = sub.add_parser(name)

@@ -1,5 +1,5 @@
 """How far each bin's observed count is from its post-fit prediction, as a signed z-score, and the fit's
-saturated chi-square: cardfit's version of what the framework's Zscore.x reports (whose source is not available,
+saturated chi-square: combine-fit's version of what the framework's Zscore.x reports (whose source is not available,
 so this is its own, stated definition).
 
 For a bin with post-fit background b +- s and n observed events, the prediction is Poisson(n | mu) with mu drawn

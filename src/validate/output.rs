@@ -355,7 +355,7 @@ pub fn summary(r: &Report, level: u8) -> String {
     }
     let count = |s: Severity| r.findings.iter().filter(|f| f.severity == s).count();
     let mut out = vec![format!(
-        "cardfit validate: {}\n  {} errors, {} warnings, {} infos{}",
+        "combine-fit validate: {}\n  {} errors, {} warnings, {} infos{}",
         r.card,
         count(Severity::Error),
         count(Severity::Warning),
@@ -364,7 +364,7 @@ pub fn summary(r: &Report, level: u8) -> String {
     )];
     out.extend(python_block(&r.official_tree(), level, r.options.check_uncert_over, r.options.report_bin_err_over));
     out.push("================================".into());
-    out.push("=======cardfit checks===========".into());
+    out.push("=======combine-fit checks===========".into());
     out.push("================================".into());
     let shown = match level {
         1 => 1,

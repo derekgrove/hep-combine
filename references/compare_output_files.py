@@ -3,7 +3,7 @@
 import os, sys, ROOT
 ROOT.gErrorIgnoreLevel = ROOT.kFatal
 V = os.path.dirname(os.path.abspath(__file__))
-A, B = V + "/out_combine", V + "/out_cardfit"
+A, B = V + "/out_combine", V + "/out_combine_fit"
 def rows(path, extra=()):
     f = ROOT.TFile.Open(path)
     if not f or f.IsZombie(): return None
@@ -16,18 +16,18 @@ def rows(path, extra=()):
 def time_of(path):
     try: return float(open(path).readline().split()[1])
     except Exception: return None
-tot = {"combine": 0.0, "cardfit": 0.0}
+tot = {"combine": 0.0, "combine-fit": 0.0}
 for c in "rate_formula shape_plain shapeN shape_auto lowstat".split():
     print(f"=== {c}")
     for tag, name, extra in [("sig", "Significance", ()), ("sigexp", "Significance", ()), ("lim", "AsymptoticLimits", ()), ("blind", "AsymptoticLimits", ()), ("gof", "GoodnessOfFit", ()), ("mdf", "MultiDimFit", ("r",)), ("grid", "MultiDimFit", ("r", "deltaNLL")), ("fd", "FitDiagnostics", ())]:
         ta, tb = time_of(f"{A}/{c}/t_{tag}.txt"), time_of(f"{B}/{c}/t_{tag}.txt")
         if ta is not None: tot["combine"] += ta
-        if tb is not None: tot["cardfit"] += tb
+        if tb is not None: tot["combine-fit"] += tb
         ra = rows(f"{A}/{c}/higgsCombine.{tag}.{name}.mH120.root", extra); rb = rows(f"{B}/{c}/higgsCombine.{tag}.{name}.mH120.root", extra)
         if ra is None or rb is None:
-            print(f"  {tag:7s} combine rows {None if ra is None else len(ra)}  cardfit rows {None if rb is None else len(rb)}"); continue
+            print(f"  {tag:7s} combine rows {None if ra is None else len(ra)}  combine-fit rows {None if rb is None else len(rb)}"); continue
         if len(ra) != len(rb):
-            print(f"  {tag:7s} ROW COUNT combine {len(ra)} cardfit {len(rb)}: {ra[:3]} | {rb[:3]}")
+            print(f"  {tag:7s} ROW COUNT combine {len(ra)} combine-fit {len(rb)}: {ra[:3]} | {rb[:3]}")
             continue
         worst = 0.0; note = ""
         for x, y in zip(ra, rb):

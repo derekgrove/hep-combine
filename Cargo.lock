@@ -83,8 +83,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "cardfit"
-version = "0.3.0"
+name = "cfg-if"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+
+[[package]]
+name = "combine-fit"
+version = "0.3.1"
 dependencies = [
  "delaunator",
  "hep-root",
@@ -98,12 +104,6 @@ dependencies = [
  "toml",
  "ttf-parser",
 ]
-
-[[package]]
-name = "cfg-if"
-version = "1.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "core_maths"

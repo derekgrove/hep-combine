@@ -1,4 +1,4 @@
-"""cardfit: read a Combine datacard and fit it, with every step visible."""
+"""combine-fit: read a Combine datacard and fit it, with every step visible."""
 from .datacard import read, Datacard, DatacardError
 from .model import Model
 from .fit import fit, find_minima, FitResult
