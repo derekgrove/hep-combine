@@ -523,7 +523,7 @@ impl Model {
                 rate_param_cells[j].push(c);
             }
         }
-        // exact (channel, process) targets through a table: framework cards have thousands of them
+        // exact (channel, process) targets through a table: large cards have thousands of them
         let mut by_cell: std::collections::HashMap<(String, &str), Vec<usize>> = std::collections::HashMap::new();
         for (i, (b, p)) in cells.iter().enumerate() {
             by_cell.entry((channel(b), p.as_str())).or_default().push(i);

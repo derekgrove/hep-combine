@@ -1,11 +1,10 @@
 //! Plots: the 2D exclusion map and 1D limit bands, pre/post-fit stacks per region group, pulls and impacts, each as
 //! PNG, SVG or PDF (by the file's extension), drawn as the Python reference draws them with matplotlib.
 //!
-//! The exclusion map follows the CascadesCombine macro `PlotLimitJSON.C` (dM against the parent mass): a 700 x 600
+//! The exclusion map (dM against the parent mass) is a 700 x 600
 //! canvas, viridis colour map of the 95% CL cross-section upper limit (r x sigma_theory, log scale, fb), the expected
-//! exclusion (r = 1) in magenta with its +-1 sigma band dashed, the observed in black, a grid, "CMS Preliminary". As
-//! there, the limit is interpolated linearly in 1/r over a Delaunay triangulation of the mass points (ROOT's
-//! `TGraph2D`).
+//! exclusion (r = 1) in magenta with its +-1 sigma band dashed, the observed in black, a grid, "CMS Preliminary". The
+//! limit is interpolated linearly in 1/r over a Delaunay triangulation of the mass points, as ROOT's `TGraph2D` does.
 
 mod axes;
 mod canvas;
@@ -653,7 +652,7 @@ const TAB20: [&str; 20] = [
 
 /// Pre- or post-fit stacks of the background processes over the bins of each group, data on top, data / background
 /// below; `which` is "prefit", "fit_b" or "fit_s". Processes join the first `merge` they belong to (others are drawn
-/// as themselves); signal processes (named `*SMS*` or `*Cascades*`) are left out. Writes `<out>/<which>_<group>.<ext>`
+/// as themselves); signal processes (named `*SMS*`) are left out. Writes `<out>/<which>_<group>.<ext>`
 /// for each group with bins, and returns the paths.
 pub fn stack(
     diag: &Diagnostics,
@@ -681,7 +680,7 @@ pub fn stack(
         let mut stacks: Vec<(String, Vec<f64>)> = Vec::new();
         for (j, &b) in bins.iter().enumerate() {
             for (process, [value, _]) in &tab.bins[b].processes {
-                if process.contains("SMS") || process.contains("Cascades") {
+                if process.contains("SMS") {
                     continue;
                 }
                 let label = merge

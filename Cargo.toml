@@ -1,6 +1,6 @@
 [package]
 name = "combine-fit"
-version = "0.3.1"
+version = "0.3.2"
 description = "Read a CMS Combine datacard and fit it: the same likelihood as Combine (asymmetric log-normals, rateParams, autoMCStats), with every step visible"
 keywords = ["cms", "combine", "datacard", "likelihood", "hep"]
 categories = ["science", "mathematics", "command-line-utilities"]
@@ -11,7 +11,7 @@ edition = "2021"
 rust-version = "1.91"
 license = "MIT AND Bitstream-Vera"
 # The Python reference and the validation files stay in the repository, not in the published crate.
-exclude = ["python/", "references/", "tests/cascades.rs"]
+exclude = ["python/", "references/"]
 
 [dependencies]
 delaunator = { version = "1.1", optional = true }

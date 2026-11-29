@@ -463,7 +463,7 @@ fn diagnostics_equal_python() {
                     < 1e-8
             );
         }
-        // the framework's files: the same text (numbers printed with %g)
+        // the CSV files: the same text (numbers printed with %g)
         let csv = dir.join(format!("{name}.csv"));
         let z = prepost_csv(&d, &csv, "fit_b").unwrap();
         if !name.contains("mcstats") {

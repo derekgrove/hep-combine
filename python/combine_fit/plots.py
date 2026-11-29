@@ -1,9 +1,9 @@
 """Plots: the 2D exclusion map and 1D limit bands, pre/post-fit stacks per region group, pulls and impacts.
 
-The exclusion map follows the CascadesCombine macro PlotLimitJSON.C (dM vs parent mass): a 700 x 600 canvas, viridis
+The exclusion map (dM vs parent mass) is a 700 x 600 canvas, viridis
 colour map of the 95% CL cross-section upper limit (r x sigma_theory, log scale, fb), the expected exclusion
-(r = 1) in magenta with its +-1 sigma band dashed, the observed in black, a grid, "CMS Preliminary". As there,
-the limit is interpolated linearly in 1/r over a Delaunay triangulation of the mass points (ROOT's TGraph2D).
+(r = 1) in magenta with its +-1 sigma band dashed, the observed in black, a grid, "CMS Preliminary". The
+limit is interpolated linearly in 1/r over a Delaunay triangulation of the mass points, as ROOT's TGraph2D does.
 
 Needs matplotlib (pip install 'combine-fit[plots]').
 """
@@ -34,7 +34,7 @@ PROCESSES = {
 
 
 def masses(name):
-    """(parent mass, LSP mass) from a signal name: ..._SMS_<mP x 100>_<mLSP x 100> (the framework's SMS names), or a
+    """(parent mass, LSP mass) from a signal name: ..._SMS_<mP x 100>_<mLSP x 100> (masses in hundredths), or a
     Combine CollectLimits key mP x 10000 + mLSP."""
     m = re.search(r"(\d+)_(\d+)$", str(name))
     if m:
@@ -215,7 +215,7 @@ def stack(diag, out, which="fit_b", groups=None, merge=None, title=None, log=Tru
         stacks = {}
         for j, b in enumerate(bins):
             for proc, (val, _) in tab[b]["processes"].items():
-                if "SMS" in proc or "Cascades" in proc:
+                if "SMS" in proc:
                     continue
                 label = next((lab for lab, inc, exc in merge if matches(proc, inc, exc)), proc)
                 stacks.setdefault(label, np.zeros(len(bins)))[j] += val

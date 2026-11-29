@@ -14,7 +14,7 @@ directions, and any warnings. With --starts N it also fits from N random startin
 distinct minimum, best first: more than one means a single fit can stop in the wrong place.
 
 `limits` and `significance` follow Combine's AsymptoticLimits and Significance; `diagnostics` its FitDiagnostics
-(+ the framework's pre/post-fit CSV, z-scores, pulls and stack plots); `impacts` combineTool's Impacts.
+(+ a pre/post-fit CSV, z-scores, pulls and stack plots); `impacts` combineTool's Impacts.
 Every JSON written is keyed by the card's signal process (several cards make one file, as CollectLimits does).
 """
 import argparse

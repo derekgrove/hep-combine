@@ -10,7 +10,7 @@ fn mass(s: &str) -> Option<f64> {
 }
 
 /// (parent mass, LSP mass) from a signal name: `..._<mP>_<mLSP>` with `p` for a decimal point (`TChiWZ_300_292p5`),
-/// `..._SMS_<mP x 100>_<mLSP x 100>` (the framework's SMS names, read as hundredths when the first is at least
+/// `..._SMS_<mP x 100>_<mLSP x 100>` (masses in hundredths, read so when the first is at least
 /// 10000), or a Combine CollectLimits key mP x 10000 + mLSP.
 pub fn masses(name: &str) -> Result<(f64, f64), String> {
     let mut parts = name.rsplitn(3, '_');

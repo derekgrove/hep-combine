@@ -1,6 +1,5 @@
 """How far each bin's observed count is from its post-fit prediction, as a signed z-score, and the fit's
-saturated chi-square: combine-fit's version of what the framework's Zscore.x reports (whose source is not available,
-so this is its own, stated definition).
+saturated chi-square: combine-fit's own, stated definition.
 
 For a bin with post-fit background b +- s and n observed events, the prediction is Poisson(n | mu) with mu drawn
 from a Gaussian(b, s) truncated at 0. Integrating over mu (Gauss-Hermite, 64 points; no toys, so no randomness):
@@ -8,9 +7,8 @@ from a Gaussian(b, s) truncated at 0. Integrating over mu (Gauss-Hermite, 64 poi
   z = +Phi^-1(1 - p_excess) when n > b, -Phi^-1(1 - p_deficit) when n < b (0 when either p >= 0.5).
 The saturated chi-square of a bin is 2 (b - n + n log(n / b)), the Poisson deviance; the total is its sum.
 
-Checked against Zscore.x on a 456-bin fit (its "-f 2" input, 2026-10-20): the same saturated chi-square total
-(610.862), and the ten most significant bins' z-scores within 0.001-0.017 of Zscore.x's toy values (its quoted toy
-error is 0.004-0.009).
+Checked against a toy-based implementation on a 456-bin fit: the same saturated chi-square total, and the ten
+most significant bins' z-scores within 0.001-0.017 of its toy values (whose toy error is 0.004-0.009).
 """
 import numpy as np
 from scipy.stats import norm, poisson

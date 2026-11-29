@@ -377,23 +377,23 @@ Combine's fit can land in either.
 
 ## From a Combine workflow to combine-fit
 
-| Combine / framework step | combine-fit |
+| Step | combine-fit |
 |---|---|
 | `combine -M FitDiagnostics --saveShapes --saveWithUncertainties` | `combine-fit diagnostics` → `diagnostics.json` (fits, pulls, correlations, yields per process and bin) |
-| `CreatePrePostCSV.C` (pre/post-fit CSV and z-score input) | `combine-fit diagnostics` → `fitDiagnosticsCSV.csv`, `fitDiagnosticsCSV_zscore.txt` |
-| `Zscore.x` (per-bin z-scores, saturated χ²) | `combine-fit diagnostics` → `zscores.txt` |
-| `PlotFitDiagnostics.x` with an FDpattern file (stacks per region group) | `combine-fit diagnostics --groups groups.toml` → `stacks/prefit_*.pdf`, `stacks/fit_b_*.pdf` |
+| pre/post-fit CSV and z-score input | `combine-fit diagnostics` → `fitDiagnosticsCSV.csv`, `fitDiagnosticsCSV_zscore.txt` |
+| per-bin z-scores, saturated χ² | `combine-fit diagnostics` → `zscores.txt` |
+| stacks per region group | `combine-fit diagnostics --groups groups.toml` → `stacks/prefit_*.pdf`, `stacks/fit_b_*.pdf` |
 | `combineTool.py -M Impacts` + `plotImpacts.py` | `combine-fit impacts` → `impacts.json` (the same format) and `impacts.pdf` |
 | `combine -M AsymptoticLimits` + `combineTool.py -M CollectLimits` | `combine-fit limits cards/*.txt --json limits.json` |
 | `combine -M Significance [-t -1 --expectSignal 1]` | `combine-fit significance [--expected]` |
-| `PlotLimitJSON.C` (the exclusion map) | `combine-fit plot-limits limits.json --xsec xsec.csv` |
+| the exclusion map | `combine-fit plot-limits limits.json --xsec xsec.csv` |
 
-`groups.toml` lists plot groups and process merges with the same globs as an FDpattern file:
+`groups.toml` lists plot groups and process merges with shell-style globs:
 
 ```toml
 [[group]]
-name = "2L_Bronze_0J_low_RISR"
-include = ["*2L_Bronze_0J_P250_R7_*", "*2L_Bronze_0J_P250_R75_*"]
+name = "SR_0J_low"
+include = ["*SR_0J_A_*", "*SR_0J_B_*"]
 exclude = ["*Btag*"]
 
 [[merge]]                     # a process joins the first merge it matches
@@ -487,8 +487,7 @@ exclude = []
 - **Z-scores**: each bin's observed count against its post-fit prediction (Poisson ⊗ Gaussian, integrated, no
   toys), and the saturated χ².
 - **Plots**:
-  - the 2D exclusion map in the style of the CascadesCombine macro `PlotLimitJSON.C`: viridis cross-section
-    upper limit, magenta expected ±1σ, black observed;
+  - the 2D exclusion map: viridis cross-section upper limit, magenta expected ±1σ, black observed;
   - 1D limit bands;
   - stacks per region group with a data/background panel;
   - pulls and impacts.
@@ -882,8 +881,7 @@ nuisances.
   against 20.09, and in the signal-plus-background fit 13.55 to 13.69 against 13.62.
 - **Impacts:** at tight tolerance, the same intervals and Δr within 1%. combine-fit's interval ends are the exact
   ΔNLL = 0.5 crossings; Combine's robust fit stops at about ΔNLL = 0.494.
-- **Z-scores:** the same saturated χ² as the framework's `Zscore.x`, and per-bin z-scores within its toy
-  precision.
+- **Z-scores:** the same saturated χ² as a toy-based z-score tool, and per-bin z-scores within its toy precision.
 - **Rust and Python** agree to 1e-15 in the likelihood. The Python reference stops at the rules of 0.2: it does
   not skip a card's title lines, reads the lines after the `rate` line and makes parameters by its earlier
   rules, draws a flat nuisance as a normal one, takes the whole Hessian for a fit on a bound, keeps each bin's

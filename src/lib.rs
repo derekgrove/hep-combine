@@ -10,8 +10,8 @@
 //!   model (flat directions, data without background, autoMCStats) that neither makes.
 //! - [`shapes`]: the one-bin histograms of the shapes files (for autoMCStats), read with `hep-root`.
 //! - [`stats`]: asymptotic CLs upper limits and significances, as Combine's AsymptoticLimits and Significance.
-//! - [`diagnostics`]: Combine's FitDiagnostics (fits, pulls, pre/post-fit yields with uncertainties) and the
-//!   framework's pre/post-fit CSV.
+//! - [`diagnostics`]: Combine's FitDiagnostics (fits, pulls, pre/post-fit yields with uncertainties) and a
+//!   pre/post-fit CSV.
 //! - [`impacts`]: combineTool's Impacts, in its `impacts.json` format.
 //! - [`zscore`]: per-bin z-scores against the post-fit prediction, and the saturated chi-square.
 //! - `plots` (feature `plots`, on by default): the exclusion map, limit bands, stacks, pulls and impacts, as PNG,

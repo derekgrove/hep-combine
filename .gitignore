@@ -3,17 +3,7 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 
-# Analysis-specific checks (CMS Cascades Run 2 CR card): kept on this machine only, never pushed or packaged
-references/README.md
-references/cascades_crfit_run2_2026_10_07/
-references/cascades_all_on.py
-references/make_oracle.py
-references/oracle_as_run.json
-references/oracle_mcstats.json
-references/oracle_mcstats_rp.json
-references/cascades_stats_oracle.py
-references/oracle_aug20.json
-references/oracle_crfit_limits.json
-tests/cascades.rs
-python/tests/test_cascades.py
 .DS_Store
+
+# Local GitLab project avatar source & renders
+.avatar/

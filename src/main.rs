@@ -20,7 +20,7 @@
 //! distinct minimum, best first: more than one means a single fit can stop in the wrong place.
 //!
 //! `limits` and `significance` follow Combine's AsymptoticLimits and Significance; `diagnostics` its FitDiagnostics
-//! (+ the framework's pre/post-fit CSV, z-scores, pulls and stack plots); `impacts` combineTool's Impacts.
+//! (+ a pre/post-fit CSV, z-scores, pulls and stack plots); `impacts` combineTool's Impacts.
 //! Every JSON written is keyed by the card's signal process (several cards make one file, as CollectLimits does).
 
 use std::path::{Path, PathBuf};
@@ -82,7 +82,7 @@ when there is an error.
 `fit` prints every step (minimiser, Newton refinement, Hessian), the parameters, the least-constrained
 directions, and any warnings. More than one minimum means a single fit can stop in the wrong place.
 `limits` and `significance` follow Combine's AsymptoticLimits and Significance; `diagnostics` its FitDiagnostics
-(+ the framework's pre/post-fit CSV, z-scores, pulls and stack plots); `impacts` combineTool's Impacts.
+(+ a pre/post-fit CSV, z-scores, pulls and stack plots); `impacts` combineTool's Impacts.
 Every JSON written is keyed by the card's signal process (several cards make one file, as CollectLimits does).";
 
 /// The commands, and the options each takes: (name, takes a value).
@@ -736,13 +736,13 @@ mod tests {
             ("Fakes", &["*FAKES*".to_string()][..])
         );
         let bins: Vec<String> = (0..61)
-            .map(|i| format!("Bin_Run2_2L_Gold_{}J_x", i % 2))
+            .map(|i| format!("Bin_Run2_SR_A_{}J_x", i % 2))
             .collect();
         let (by_region, _) = super::groups(None, &bins).unwrap();
         assert_eq!(by_region.len(), 2);
         assert_eq!(
             by_region[0].include,
-            ["Bin_Run2_2L_Gold_0J_*", "Bin_Run2_2L_Gold_0J"]
+            ["Bin_Run2_SR_A_0J_*", "Bin_Run2_SR_A_0J"]
         );
         assert_eq!(super::groups(None, &bins[..3]).unwrap().0[0].name, "all");
     }

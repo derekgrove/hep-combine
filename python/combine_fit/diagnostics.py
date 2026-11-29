@@ -10,7 +10,7 @@ Uncertainties on yields, two ways:
 Bin totals also carry the MC-statistical uncertainty when the card has autoMCStats (T_b times the width of the bin's
 Barlow-Beeston parameter: 1 pre-fit, 1 / sqrt(1 + n T^2 / mu^2) post-fit).
 
-Data uncertainty in the CSV follows CreatePrePostCSV.C: TGraphAsymmErrors::GetErrorY of Combine's data graph, i.e.
+Data uncertainty in the CSV is TGraphAsymmErrors::GetErrorY of Combine's data graph, i.e.
 sqrt((lo^2 + hi^2) / 2) of the 68% Garwood (Poisson) interval.
 """
 import numpy as np
@@ -176,7 +176,7 @@ def _correlation(res):
 
 
 def prepost_csv(diag, path, fit="fit_b"):
-    """CreatePrePostCSV.C's two files: <path> and <path stem>_zscore.txt."""
+    """The pre/post-fit CSV files: <path> and <path stem>_zscore.txt."""
     rows = ["RegionName BinNumber bprefit bprefit_err bpostfit bpostfit_err data data_err"]
     z = []
     for i, b in enumerate(diag["bins"], 1):

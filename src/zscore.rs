@@ -1,6 +1,5 @@
 //! How far each bin's observed count is from its post-fit prediction, as a signed z-score, and the fit's
-//! saturated chi-square: combine-fit's version of what the framework's `Zscore.x` reports (whose source is not
-//! available, so this is its own, stated definition).
+//! saturated chi-square: combine-fit's own, stated definition.
 //!
 //! For a bin with post-fit background b +- s and n observed events, the prediction is Poisson(n | mu) with mu drawn
 //! from a Gaussian(b, s) truncated at 0. Integrating over mu (Gauss-Hermite, 64 points; no toys, so no randomness):
@@ -159,8 +158,7 @@ pub struct ZScores {
     pub ndof_bins: usize,
 }
 
-/// The z-scores against the total background of fit `which` ("fit_b" as the framework uses, or "fit_s",
-/// "prefit").
+/// The z-scores against the total background of fit `which` ("fit_b", "fit_s" or "prefit").
 pub fn zscores(diag: &Diagnostics, which: &str) -> Result<ZScores, String> {
     let fit = diag
         .yields_of(which)

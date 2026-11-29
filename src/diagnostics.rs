@@ -12,8 +12,7 @@
 //! Bin totals also carry the MC-statistical uncertainty when the card has autoMCStats (T_b times the width of the
 //! bin's Barlow-Beeston parameter: 1 pre-fit, 1 / sqrt(1 + n T^2 / mu^2) post-fit).
 //!
-//! Data uncertainty in the CSV follows `CreatePrePostCSV.C`: `TGraphAsymmErrors::GetErrorY` of Combine's data
-//! graph, i.e. sqrt((lo^2 + hi^2) / 2) of the 68% Garwood (Poisson) interval.
+//! Data uncertainty in the CSV is `TGraphAsymmErrors::GetErrorY` of Combine's data graph, i.e. sqrt((lo^2 + hi^2) / 2) of the 68% Garwood (Poisson) interval.
 
 use std::path::{Path, PathBuf};
 
@@ -101,7 +100,7 @@ pub fn garwood(n: f64) -> (f64, f64) {
     (lo, hi)
 }
 
-/// `CreatePrePostCSV.C`'s data error: sqrt((lo^2 + hi^2) / 2) of the Garwood interval.
+/// The CSV's data error: sqrt((lo^2 + hi^2) / 2) of the Garwood interval.
 pub fn data_error(n: f64) -> f64 {
     let (lo, hi) = garwood(n);
     (0.5 * (lo * lo + hi * hi)).sqrt()
@@ -746,7 +745,7 @@ pub(crate) fn fit_diagnostics_scaled(
     })
 }
 
-/// `CreatePrePostCSV.C`'s two files from the `which` fit ("fit_b" as the framework uses): `path`, and
+/// The pre/post-fit CSV files from the `which` fit (usually "fit_b"): `path`, and
 /// `<path without .csv>_zscore.txt`, whose path is returned. Numbers are written as C's `%g`.
 pub fn prepost_csv(diag: &Diagnostics, path: &Path, which: &str) -> Result<PathBuf, String> {
     let post = diag
