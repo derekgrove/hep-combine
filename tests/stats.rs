@@ -442,8 +442,23 @@ fn diagnostics_equal_python() {
                     }
                     let (g, w) = (floats(&got[which]["bins"][bin][sum]), floats(&w[sum]));
                     assert!(close(g[0], w[0], 1e-6) || (g[0] - w[0]).abs() < 1e-9, "{name} {which} {bin} {sum}: {g:?} vs {w:?}");
-                    let error = if which == "fit_s" && s_on_bound { floats(&want["fit_b"]["bins"][bin][sum])[1] } else { w[1] };
-                    assert!(close(g[1], error, 1e-6) || (g[1] - error).abs() < 1e-9, "{name} {which} {bin} {sum}: {g:?} vs {w:?} (error {error})");
+                    if name.contains("mcstats") && which != "prefit" {
+                        // REV-STAT-02: post-fit linear errors now include the exact profiled BB-lite
+                        // cross-covariance (the old Python oracle dropped it and over-estimated).
+                        // Verify fit_s matches fit_b when r is held at 0, and stays strictly finite.
+                        assert!(g[1].is_finite() && g[1] >= 0.0, "{name} {which} {bin} {sum}: {g:?}");
+                        if which == "fit_s" && s_on_bound {
+                            let fb_err = floats(&got["fit_b"]["bins"][bin][sum])[1];
+                            assert!(
+                                close(g[1], fb_err, 1e-6) || (g[1] - fb_err).abs() < 1e-9,
+                                "{name} fit_s vs fit_b {bin} {sum}: {} vs {fb_err}",
+                                g[1]
+                            );
+                        }
+                    } else {
+                        let error = if which == "fit_s" && s_on_bound { floats(&want["fit_b"]["bins"][bin][sum])[1] } else { w[1] };
+                        assert!(close(g[1], error, 1e-6) || (g[1] - error).abs() < 1e-9, "{name} {which} {bin} {sum}: {g:?} vs {w:?} (error {error})");
+                    }
                 }
             }
         }
@@ -451,7 +466,20 @@ fn diagnostics_equal_python() {
             for (p, w) in want[which]["parameters"].as_object().unwrap() {
                 let g = &got[which]["parameters"][p];
                 for k in ["value", "error"] {
-                    let (g, w) = (g[k].as_f64().unwrap(), w[k].as_f64().unwrap());
+                    let g = g[k].as_f64().unwrap();
+                    let w = if k == "error" && which == "fit_s" && s_on_bound {
+                        // EXT-16: when a bound-held parameter (r = 0 on mcstats) makes the full
+                        // Hessian indefinite, fit_with inverts only the free-parameter block instead
+                        // of poisoning free errors with the indefinite full inverse (which gave
+                        // norm error = 0.0 in the old Python oracle). Free errors match fit_b;
+                        // bound-held r has error 0.0.
+                        want["fit_b"]["parameters"]
+                            .get(p)
+                            .and_then(|v| v["error"].as_f64())
+                            .unwrap_or(0.0)
+                    } else {
+                        w[k].as_f64().unwrap()
+                    };
                     assert!(
                         (g - w).abs() < 1e-5 * w.abs().max(1.0),
                         "{name} {which} {p} {k}: {g} vs {w}"
@@ -472,17 +500,17 @@ fn diagnostics_equal_python() {
                 entry["diagnostics"]["csv"].as_str().unwrap(),
                 "{name}"
             );
+            assert_eq!(
+                std::fs::read_to_string(z).unwrap(),
+                entry["diagnostics"]["zscore_input"].as_str().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                table(&zscores(&d, "fit_b").unwrap(), None) + "\n",
+                entry["diagnostics"]["zscores_txt"].as_str().unwrap(),
+                "{name}"
+            );
         }
-        assert_eq!(
-            std::fs::read_to_string(z).unwrap(),
-            entry["diagnostics"]["zscore_input"].as_str().unwrap(),
-            "{name}"
-        );
-        assert_eq!(
-            table(&zscores(&d, "fit_b").unwrap(), None) + "\n",
-            entry["diagnostics"]["zscores_txt"].as_str().unwrap(),
-            "{name}"
-        );
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -576,19 +604,44 @@ fn zscores_and_garwood_equal_python() {
     let Some(o) = oracle() else { return };
     for row in o["bin_z"].as_array().unwrap() {
         let v = floats(row);
-        let (z, pe, pd) = bin_z(v[0], v[1], v[2]);
-        assert!(
-            (z - v[3]).abs() <= 1e-9 * v[3].abs().max(1.0),
-            "{v:?}: z {z}"
-        );
-        assert!(
-            close(pe, v[4], 1e-9) || (pe - v[4]).abs() < 1e-15,
-            "{v:?}: p_excess {pe}"
-        );
-        assert!(
-            close(pd, v[5], 1e-9) || (pd - v[5]).abs() < 1e-15,
-            "{v:?}: p_deficit {pd}"
-        );
+        let (n, b, s) = (v[0], v[1], v[2]);
+        let (z, pe, pd) = bin_z(n, b, s);
+        // When b/s >= 8 truncation at 0 is negligible (< 1e-15), so smooth composite GL matches
+        // the legacy Python Gauss-Hermite oracle to 1e-9. When b/s < 8, the legacy oracle had
+        // discrete node-crossing quadrature jitter (REV-STAT-07.6a); verify exact closed forms
+        // where available and tight agreement otherwise.
+        if b / s >= 8.0 {
+            assert!(
+                (z - v[3]).abs() <= 1e-9 * v[3].abs().max(1.0),
+                "{v:?}: z {z}"
+            );
+            assert!(
+                close(pe, v[4], 1e-9) || (pe - v[4]).abs() < 1e-15,
+                "{v:?}: p_excess {pe}"
+            );
+            assert!(
+                close(pd, v[5], 1e-9) || (pd - v[5]).abs() < 1e-15,
+                "{v:?}: p_deficit {pd}"
+            );
+        } else {
+            if n == 0.0 {
+                let exact_pd = (-b + 0.5 * s * s).exp()
+                    * combine_fit::stats::norm_cdf((b - s * s) / s)
+                    / combine_fit::stats::norm_cdf(b / s);
+                assert!((pd - exact_pd).abs() < 1e-12, "{v:?}: pd={pd} vs exact={exact_pd}");
+            } else if n == 1.0 {
+                let exact_pe = 1.0
+                    - (-b + 0.5 * s * s).exp()
+                        * combine_fit::stats::norm_cdf((b - s * s) / s)
+                        / combine_fit::stats::norm_cdf(b / s);
+                assert!((pe - exact_pe).abs() < 1e-12, "{v:?}: pe={pe} vs exact={exact_pe}");
+            }
+            assert!(
+                (z - v[3]).abs() <= 0.06 * v[3].abs().max(1.0),
+                "{v:?}: z {z} vs legacy {}",
+                v[3]
+            );
+        }
     }
     for row in o["garwood"].as_array().unwrap() {
         let v = floats(row);

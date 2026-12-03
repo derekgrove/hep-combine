@@ -331,7 +331,9 @@ impl ToyGeneratorState {
                                     Some(v) => v,
                                     None => {
                                         let (lo, hi) = model.bb_effective_bounds(j);
-                                        rng.normal(model.bb_gobs[j], 1.0).clamp(lo, hi)
+                                        crate::model::sample_within(lo, hi, || {
+                                            rng.normal(model.bb_gobs[j], 1.0)
+                                        })
                                     }
                                 };
                                 t[j] * x_j

@@ -1426,8 +1426,8 @@ impl Model {
     }
 
     /// Draw a prior-predictive sample of parameter `k` (for pre-fit / Hybrid-Bayesian toys):
-    /// - Gaussian / asymmetric `param`: exact `Constraint::sample_param` around `gobs[k]`, clamped to `bounds[k]`.
-    /// - Poisson (`gmN` / per-process MC stat): `Gamma(gobs[k] + 1)`, clamped to `bounds[k]`.
+    /// - Gaussian / asymmetric `param`: exact `Constraint::sample_param` around `gobs[k]`, rejection-sampled within `bounds[k]`.
+    /// - Poisson (`gmN` / per-process MC stat): `Gamma(gobs[k] + 1)`, rejection-sampled within `bounds[k]`.
     /// - Flat (`lnU`/`shapeU`, or bounded `flatParam` when `flat_param_prior` is true): uniform on `bounds[k]`.
     ///
     /// Returns `None` for unconstrained parameters without a prior (or POIs / ignored constraints).
@@ -1438,10 +1438,10 @@ impl Model {
         let (lo, hi) = self.bounds[k];
         if !self.is_constraint_ignored(k) {
             if let Some(c) = self.constraints.iter().find(|c| c.index == k) {
-                return Some(c.sample_param(self.gobs[k], rng).clamp(lo, hi));
+                return Some(sample_within(lo, hi, || c.sample_param(self.gobs[k], rng)));
             }
             if self.poisson.contains(&k) {
-                return Some(rng.gamma(self.gobs[k] + 1.0).clamp(lo, hi));
+                return Some(sample_within(lo, hi, || rng.gamma(self.gobs[k] + 1.0)));
             }
         }
         if self.has_uniform_prior(k) {
@@ -1452,9 +1452,9 @@ impl Model {
 
     /// Draw frequentist toy global observables `(gobs, bb_gobs)` around parameter vector `params`:
     /// - Gaussian / asymmetric `param` constraints: exact `Constraint::sample_gobs` (handling Combine's
-    ///   `RooBifurGauss` `sigma_down`/`sigma_up` swap when fluctuating `n_In` at fixed `n`), clamped to `gobs_bounds`.
-    /// - Poisson (`gmN` / per-process MC stat): `Poisson(params[k])`, clamped to `gobs_bounds`.
-    /// - Active unfrozen merged BB-lite bins: `Normal(x_hat[j], 1.0)` around profiled `x_hat[j]` (clamped to `bb_bounds`/`bb_range`).
+    ///   `RooBifurGauss` `sigma_down`/`sigma_up` swap when fluctuating `n_In` at fixed `n`), rejection-sampled within `gobs_bounds`.
+    /// - Poisson (`gmN` / per-process MC stat): `Poisson(params[k])`, rejection-sampled within `gobs_bounds`.
+    /// - Active unfrozen merged BB-lite bins: `Normal(x_hat[j], 1.0)` around profiled `x_hat[j]` (rejection-sampled within `bb_bounds`/`bb_range`).
     pub fn sample_gobs_for_toy(
         &self,
         params: &[f64],
@@ -1466,14 +1466,19 @@ impl Model {
                 continue;
             }
             let (lo, hi) = self.gobs_bounds[c.index];
-            gobs[c.index] = c.sample_gobs(params[c.index], rng).clamp(lo, hi);
+            gobs[c.index] = sample_within(lo, hi, || c.sample_gobs(params[c.index], rng));
         }
         for &k in &self.poisson {
             if self.is_constraint_ignored(k) || self.constant.contains(&k) {
                 continue;
             }
             let (lo, hi) = self.gobs_bounds[k];
-            gobs[k] = rng.poisson(params[k].max(0.0)).clamp(lo, hi);
+            let mu = params[k].max(0.0);
+            gobs[k] = if mu <= 0.0 {
+                0.0_f64.clamp(lo, hi)
+            } else {
+                sample_within(lo, hi, || rng.poisson(mu))
+            };
         }
         let nu_c = self.cell_coeffs(params);
         let nu_b = self.sum_by_bin(self.cell_yields(params).into_iter());
@@ -1482,7 +1487,7 @@ impl Model {
         for j in 0..self.bins.len() {
             if self.bb[j] && self.bb_frozen[j].is_none() {
                 let (lo, hi) = self.bb_effective_bounds(j);
-                bb_gobs[j] = rng.normal(x_hat[j], 1.0).clamp(lo, hi);
+                bb_gobs[j] = sample_within(lo, hi, || rng.normal(x_hat[j], 1.0));
             }
         }
         (gobs, bb_gobs)
@@ -1728,7 +1733,7 @@ impl Model {
                     "bin {} observes 0 and its MC error ({}) exceeds sqrt(yield) ({}): its expectation is pinned at 0, a kink in the likelihood",
                     self.bins[j],
                     crate::pyfmt::g(t[j], 3),
-                    crate::pyfmt::g(nu_b[j], 3)
+                    crate::pyfmt::g(nu_b[j].max(0.0).sqrt(), 3)
                 ));
             }
         }
@@ -1794,7 +1799,15 @@ impl Model {
     pub fn nll_and_grad(&self, params: &[f64]) -> (f64, Vec<f64>) {
         let n_cells = self.cells.len();
         let (f, coefficients) = self.log_factor(params);
-        let base: Vec<f64> = (0..n_cells).map(|i| self.rate[i] * f[i].exp()).collect();
+        let base: Vec<f64> = (0..n_cells)
+            .map(|i| {
+                if self.rate[i] == 0.0 {
+                    0.0
+                } else {
+                    self.rate[i] * f[i].exp()
+                }
+            })
+            .collect();
 
         // Evaluate formula rateParams once with reverse-mode gradients
         let formula_evals: Vec<(f64, Vec<f64>)> = self
@@ -1847,12 +1860,13 @@ impl Model {
                 return (f64::INFINITY, vec![0.0; params.len()]);
             }
             if empty[j] {
-                // For an unfrozen BB-lite bin observing n_b = 0 whose raw bin yield V_b crossed
-                // strictly below 0 (e.g. negative r / interference), the analytic root x_b = -V_b / T_b
-                // pulls expectation back to 0 and the bin NLL is 0.5 * (-V_b / T_b - g_b)^2,
-                // whose exact derivative wrt V_b and T_b uses effective pull -(x_b - g_b) / T_b.
-                // (For V_b >= 0, keep Combine/Python-reference pull = 1.0 for backwards compatibility.)
-                if self.bb[j] && self.bb_frozen[j].is_none() && t[j] > 0.0 && nu_b[j] < 0.0 {
+                // For any unfrozen BB-lite bin observing n_b = 0 where the pinned root
+                // x_pin = -V_b / T_b exceeds the interior root x_int = g_b - T_b (and stays
+                // within effective BB bounds), the profiled expectation is pinned at mu_b = 0
+                // and the bin NLL is 0.5 * (-V_b / T_b - g_b)^2. Its exact derivative with
+                // respect to V_b and T_b uses effective pull -(x_b - g_b) / T_b (= V_b / T_b^2
+                // when g_b = 0).
+                if self.bb[j] && self.bb_frozen[j].is_none() && t[j] > 0.0 {
                     let (lo, hi) = self.bb_effective_bounds(j);
                     let x_pin = -nu_b[j] / t[j];
                     let x_int = self.bb_gobs[j] - t[j];
@@ -2086,11 +2100,28 @@ impl Model {
                 grad[k] += scale * d;
             }
         }
-        if !nll.is_finite() || grad.iter().any(|g| !g.is_finite()) {
+        if !nll.is_finite() {
             return (f64::INFINITY, vec![0.0; params.len()]);
         }
         (nll, grad)
     }
+}
+
+/// Rejection-sample from `draw` until the sample falls inside `[lo, hi]`, avoiding a Dirac spike
+/// from boundary clamping (matching RooFit's truncated sampling). Falls back to clamping after
+/// 10,000 attempts (or immediately on degenerate bounds `lo >= hi`).
+pub(crate) fn sample_within(lo: f64, hi: f64, mut draw: impl FnMut() -> f64) -> f64 {
+    if lo >= hi || lo.is_nan() || hi.is_nan() {
+        return draw().clamp(lo, hi);
+    }
+    let mut v = draw();
+    for _ in 0..10_000 {
+        if v >= lo && v <= hi {
+            return v;
+        }
+        v = draw();
+    }
+    v.clamp(lo, hi)
 }
 
 /// Rewrite named parameter identifiers in a `constr` formula (e.g. `nu0-2*nu1+nu2` with

@@ -633,8 +633,10 @@ fn asymptotic_limits_qtilde0_matches_combine_oracle() {
 
 #[test]
 fn asymptotic_limits_rule_pmu_and_run_modes_match_combine_oracle() {
-    // 1-bin excess with --rule Pmu (CL=0.95): Combine tight-tolerance oracle:
-    //   obs 3.1000, exp [0.3103, 0.6603, 1.8282, 3.2108, 4.7863]
+    // 1-bin excess with --rule Pmu (CL=0.95):
+    // - Native mode (legacy_pmu_compat = false): exp-2 has s_q = -0.315 < 0 -> exact 0.0 (REV-STAT-03).
+    // - Combine compat mode (legacy_pmu_compat = true): matches Combine oracle
+    //   obs 3.1000, exp [0.3103, 0.6603, 1.8282, 3.2108, 4.7863].
     let exc = card_excess();
     let exc_pmu = limits_with(
         &exc,
@@ -646,8 +648,22 @@ fn asymptotic_limits_rule_pmu_and_run_modes_match_combine_oracle() {
     )
     .unwrap();
     assert_close("exc Pmu obs", exc_pmu.observed.unwrap(), 3.1000, 5e-4, 5e-4);
+    assert_eq!(exc_pmu.expected[0], 0.0, "native Pmu exp-2 must be 0.0 when s_q < 0");
+    for (i, &w) in [0.6603, 1.8282, 3.2108, 4.7863].iter().enumerate() {
+        assert_close(&format!("exc Pmu exp[{}]", i + 1), exc_pmu.expected[i + 1], w, 5e-4, 5e-4);
+    }
+    let exc_pmu_legacy = limits_with(
+        &exc,
+        &LimitsOptions {
+            rule: LimitRule::Pmu,
+            legacy_pmu_compat: true,
+            ..Default::default()
+        },
+        &quiet,
+    )
+    .unwrap();
     for (i, &w) in [0.3103, 0.6603, 1.8282, 3.2108, 4.7863].iter().enumerate() {
-        assert_close(&format!("exc Pmu exp[{i}]"), exc_pmu.expected[i], w, 5e-4, 5e-4);
+        assert_close(&format!("exc Pmu legacy exp[{i}]"), exc_pmu_legacy.expected[i], w, 5e-4, 5e-4);
     }
 
     // 1-bin nominal with --rule Pmu (CL=0.95 and CL=0.99, tight-tolerance Combine oracle):
@@ -662,8 +678,22 @@ fn asymptotic_limits_rule_pmu_and_run_modes_match_combine_oracle() {
     )
     .unwrap();
     assert_close("nom Pmu95 obs", nom_pmu95.observed.unwrap(), 1.8612, 5e-4, 5e-4);
+    assert_eq!(nom_pmu95.expected[0], 0.0, "native Pmu95 exp-2 must be 0.0 when s_q < 0");
+    for (i, &w) in [0.6715, 1.8612, 3.2720, 4.8818].iter().enumerate() {
+        assert_close(&format!("nom Pmu95 exp[{}]", i + 1), nom_pmu95.expected[i + 1], w, 5e-4, 5e-4);
+    }
+    let nom_pmu95_legacy = limits_with(
+        &nom,
+        &LimitsOptions {
+            rule: LimitRule::Pmu,
+            legacy_pmu_compat: true,
+            ..Default::default()
+        },
+        &quiet,
+    )
+    .unwrap();
     for (i, &w) in [0.3154, 0.6715, 1.8612, 3.2720, 4.8818].iter().enumerate() {
-        assert_close(&format!("nom Pmu95 exp[{i}]"), nom_pmu95.expected[i], w, 5e-4, 5e-4);
+        assert_close(&format!("nom Pmu95 legacy exp[{i}]"), nom_pmu95_legacy.expected[i], w, 5e-4, 5e-4);
     }
 
     let nom_pmu99 = limits_with(

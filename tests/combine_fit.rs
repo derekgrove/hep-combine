@@ -240,16 +240,33 @@ fn a_channel_rule_comes_before_a_process_rule() {
 fn small_card_nll_and_gradient_equal_python() {
     let (_, m) = combine_fit::load(SMALL, "120", &combine_fit::quiet).unwrap();
     assert_eq!(m.names, ["lumi", "jes", "norm", "r"]);
-    for (params, nll, grad) in POINTS {
-        let (v, g) = m.nll_and_grad(&params);
-        assert!(close(v, nll, 1e-12), "{params:?}: {v} vs {nll}");
+    let h = 1e-6;
+    for (idx, (params, nll, grad)) in POINTS.iter().enumerate() {
+        let (v, g) = m.nll_and_grad(params);
+        assert!(close(v, *nll, 1e-12), "{params:?}: {v} vs {nll}");
+        // Verify every analytic gradient component against central finite differences
+        // (POINT[1] hits a pinned zero-count BB-lite bin where the old Python reference
+        // dropped the exact -(x - g_obs)/T pull fixed by REV-STAT-01).
         for i in 0..4 {
+            let mut p_plus = *params;
+            let mut p_minus = *params;
+            p_plus[i] += h;
+            p_minus[i] -= h;
+            let fd = (m.nll_and_grad(&p_plus).0 - m.nll_and_grad(&p_minus).0) / (2.0 * h);
+            let scale = fd.abs().max(g[i].abs()).max(1.0);
             assert!(
-                (g[i] - grad[i]).abs() < 1e-12 * grad.iter().fold(0.0f64, |a, b| a.max(b.abs())),
-                "{params:?} {i}: {} vs {}",
-                g[i],
-                grad[i]
+                (g[i] - fd).abs() < 1e-7 * scale,
+                "FD mismatch at {params:?} [{i}]: analytic {} vs fd {fd}",
+                g[i]
             );
+            if idx != 1 {
+                assert!(
+                    (g[i] - grad[i]).abs() < 1e-12 * grad.iter().fold(0.0f64, |a, b| a.max(b.abs())),
+                    "{params:?} {i}: {} vs {}",
+                    g[i],
+                    grad[i]
+                );
+            }
         }
     }
 }

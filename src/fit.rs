@@ -181,7 +181,7 @@ impl Rng {
         let ln_lambda = lambda.ln();
         loop {
             let u = self.uniform() - 0.5;
-            let v = self.uniform();
+            let v = 1.0 - self.uniform(); // in (0, 1] so v == 0.0 cannot happen
             let us = 0.5 - u.abs();
             let k = ((2.0 * a / us + b) * u + lambda + 0.43).floor();
             if k < 0.0 {
@@ -338,9 +338,11 @@ pub fn find_minima_from(
 /// A thread-safe `(value, gradient)` callback for Hessian finite differences.
 pub type ValueGradFn<'a> = dyn Fn(&[f64]) -> (f64, Vec<f64>) + Sync + 'a;
 
-/// The Hessian by finite differences of `(value, gradient)` `fg` at `x` with `step` (the fit uses 1e-5),
-/// symmetrised: central differences, or adaptive / one-sided differences where a step would cross a box bound in
-/// `bounds` or a non-finite likelihood domain wall (such as negative expected bin yields when `r < 0`).
+/// The Hessian by finite differences of `(value, gradient)` `fg` at `x` with relative base `step`
+/// (the fit uses 1e-5), symmetrised: central differences using a per-parameter scale-relative step
+/// `h_k = step * scale_k` that accounts for parameter magnitude, bound span, and proximity to finite
+/// bounds, or adaptive / one-sided differences where a step would cross a box bound in `bounds` or a
+/// non-finite likelihood domain wall (such as negative expected bin yields when `r < 0`).
 pub fn hessian_fg(
     fg: &ValueGradFn<'_>,
     x: &[f64],
@@ -362,23 +364,57 @@ pub fn hessian_fg(
         .into_par_iter()
         .map(|i| {
             let (lo, hi) = at_bound(i);
+            if lo.is_finite() && hi.is_finite() && hi <= lo {
+                return vec![0.0; n];
+            }
+            let span = if lo.is_finite() && hi.is_finite() && hi > lo {
+                hi - lo
+            } else {
+                1.0
+            };
+            let mut step_i = step * x[i].abs().max(span.min(1.0));
+            let d_lo = if lo.is_finite() {
+                (x[i] - lo).max(0.0)
+            } else {
+                f64::INFINITY
+            };
+            let d_hi = if hi.is_finite() {
+                (hi - x[i]).max(0.0)
+            } else {
+                f64::INFINITY
+            };
+            // Keep interior probes well clear of finite bounds (e.g. small positive parameters
+            // near a pole at 0 on [0, 1]), while letting parameters already sitting on a bound
+            // (d <= 1e-12 * scale) take the clean one-sided branch.
+            let bound_tol = 1e-12 * span.min(1.0);
+            if d_lo > bound_tol && step_i > 0.01 * d_lo {
+                step_i = 0.01 * d_lo;
+            }
+            if d_hi > bound_tol && step_i > 0.01 * d_hi {
+                step_i = 0.01 * d_hi;
+            }
+            let min_rep = 16.0 * f64::EPSILON * x[i].abs().max(1e-300);
+            if step_i < min_rep {
+                step_i = min_rep;
+            }
             let mut up = x.to_vec();
             let mut down = x.to_vec();
-            let can_down = x[i] - step >= lo;
-            let can_up = x[i] + step <= hi;
+            let can_down = x[i] - step_i >= lo;
+            let can_up = x[i] + step_i <= hi;
             if can_down && can_up {
-                up[i] = x[i] + step;
-                down[i] = x[i] - step;
+                up[i] = x[i] + step_i;
+                down[i] = x[i] - step_i;
+                let denom = up[i] - down[i];
                 let gu = eval_ok(&up);
                 let gd = eval_ok(&down);
                 match (gu, gd) {
-                    (Some(gu), Some(gd)) => {
-                        return (0..n).map(|k| (gu[k] - gd[k]) / (2.0 * step)).collect();
+                    (Some(gu), Some(gd)) if denom > 0.0 => {
+                        return (0..n).map(|k| (gu[k] - gd[k]) / denom).collect();
                     }
                     (Some(gu), None) => {
-                        let mut h = 0.5 * step;
-                        let min_h = 1e-10 * x[i].abs().max(1.0);
-                        for _ in 0..20 {
+                        let mut h = 0.5 * step_i;
+                        let min_h = 16.0 * f64::EPSILON * x[i].abs().max(1e-15);
+                        for _ in 0..50 {
                             up[i] = x[i] + h;
                             down[i] = x[i] - h;
                             if eval_ok(&down).is_some() {
@@ -386,17 +422,19 @@ pub fn hessian_fg(
                                 let safe_h = (h * 0.03125).max(min_h);
                                 up[i] = x[i] + safe_h;
                                 down[i] = x[i] - safe_h;
-                                if let (Some(gu_h), Some(gd_h)) = (eval_ok(&up), eval_ok(&down)) {
-                                    return (0..n)
-                                        .map(|k| (gu_h[k] - gd_h[k]) / (2.0 * safe_h))
-                                        .collect();
+                                let d_safe = up[i] - down[i];
+                                if d_safe > 0.0 {
+                                    if let (Some(gu_h), Some(gd_h)) = (eval_ok(&up), eval_ok(&down)) {
+                                        return (0..n).map(|k| (gu_h[k] - gd_h[k]) / d_safe).collect();
+                                    }
                                 }
                                 up[i] = x[i] + h;
                                 down[i] = x[i] - h;
-                                if let (Some(gu_h), Some(gd_h)) = (eval_ok(&up), eval_ok(&down)) {
-                                    return (0..n)
-                                        .map(|k| (gu_h[k] - gd_h[k]) / (2.0 * h))
-                                        .collect();
+                                let d_h = up[i] - down[i];
+                                if d_h > 0.0 {
+                                    if let (Some(gu_h), Some(gd_h)) = (eval_ok(&up), eval_ok(&down)) {
+                                        return (0..n).map(|k| (gu_h[k] - gd_h[k]) / d_h).collect();
+                                    }
                                 }
                             }
                             h *= 0.5;
@@ -405,31 +443,36 @@ pub fn hessian_fg(
                             }
                         }
                         if let Some(g0) = get_g0() {
-                            return (0..n).map(|k| (gu[k] - g0[k]) / step).collect();
+                            let d_f = (x[i] + step_i) - x[i];
+                            if d_f > 0.0 {
+                                return (0..n).map(|k| (gu[k] - g0[k]) / d_f).collect();
+                            }
                         }
                         return vec![0.0; n];
                     }
                     (None, Some(gd)) => {
-                        let mut h = 0.5 * step;
-                        let min_h = 1e-10 * x[i].abs().max(1.0);
-                        for _ in 0..20 {
+                        let mut h = 0.5 * step_i;
+                        let min_h = 16.0 * f64::EPSILON * x[i].abs().max(1e-15);
+                        for _ in 0..50 {
                             up[i] = x[i] + h;
                             down[i] = x[i] - h;
                             if eval_ok(&up).is_some() {
                                 let safe_h = (h * 0.03125).max(min_h);
                                 up[i] = x[i] + safe_h;
                                 down[i] = x[i] - safe_h;
-                                if let (Some(gu_h), Some(gd_h)) = (eval_ok(&up), eval_ok(&down)) {
-                                    return (0..n)
-                                        .map(|k| (gu_h[k] - gd_h[k]) / (2.0 * safe_h))
-                                        .collect();
+                                let d_safe = up[i] - down[i];
+                                if d_safe > 0.0 {
+                                    if let (Some(gu_h), Some(gd_h)) = (eval_ok(&up), eval_ok(&down)) {
+                                        return (0..n).map(|k| (gu_h[k] - gd_h[k]) / d_safe).collect();
+                                    }
                                 }
                                 up[i] = x[i] + h;
                                 down[i] = x[i] - h;
-                                if let (Some(gu_h), Some(gd_h)) = (eval_ok(&up), eval_ok(&down)) {
-                                    return (0..n)
-                                        .map(|k| (gu_h[k] - gd_h[k]) / (2.0 * h))
-                                        .collect();
+                                let d_h = up[i] - down[i];
+                                if d_h > 0.0 {
+                                    if let (Some(gu_h), Some(gd_h)) = (eval_ok(&up), eval_ok(&down)) {
+                                        return (0..n).map(|k| (gu_h[k] - gd_h[k]) / d_h).collect();
+                                    }
                                 }
                             }
                             h *= 0.5;
@@ -438,30 +481,36 @@ pub fn hessian_fg(
                             }
                         }
                         if let Some(g0) = get_g0() {
-                            return (0..n).map(|k| (g0[k] - gd[k]) / step).collect();
+                            let d_b = x[i] - (x[i] - step_i);
+                            if d_b > 0.0 {
+                                return (0..n).map(|k| (g0[k] - gd[k]) / d_b).collect();
+                            }
                         }
                         return vec![0.0; n];
                     }
-                    (None, None) => {
-                        let mut h = 0.5 * step;
-                        for _ in 0..16 {
+                    _ => {
+                        let mut h = 0.5 * step_i;
+                        for _ in 0..32 {
                             up[i] = x[i] + h;
                             down[i] = x[i] - h;
+                            let d_c = up[i] - down[i];
+                            let d_f = up[i] - x[i];
+                            let d_b = x[i] - down[i];
                             match (eval_ok(&up), eval_ok(&down)) {
-                                (Some(gu_h), Some(gd_h)) => {
-                                    return (0..n).map(|k| (gu_h[k] - gd_h[k]) / (2.0 * h)).collect();
+                                (Some(gu_h), Some(gd_h)) if d_c > 0.0 => {
+                                    return (0..n).map(|k| (gu_h[k] - gd_h[k]) / d_c).collect();
                                 }
-                                (Some(gu_h), None) => {
+                                (Some(gu_h), None) if d_f > 0.0 => {
                                     if let Some(g0) = get_g0() {
-                                        return (0..n).map(|k| (gu_h[k] - g0[k]) / h).collect();
+                                        return (0..n).map(|k| (gu_h[k] - g0[k]) / d_f).collect();
                                     }
                                 }
-                                (None, Some(gd_h)) => {
+                                (None, Some(gd_h)) if d_b > 0.0 => {
                                     if let Some(g0) = get_g0() {
-                                        return (0..n).map(|k| (g0[k] - gd_h[k]) / h).collect();
+                                        return (0..n).map(|k| (g0[k] - gd_h[k]) / d_b).collect();
                                     }
                                 }
-                                (None, None) => {}
+                                _ => {}
                             }
                             h *= 0.5;
                         }
@@ -473,12 +522,15 @@ pub fn hessian_fg(
                 return vec![0.0; n];
             };
             let try_forward = |up: &mut Vec<f64>| -> Option<Vec<f64>> {
-                let mut h = step;
-                for _ in 0..16 {
+                let mut h = step_i;
+                for _ in 0..24 {
                     if x[i] + h <= hi {
                         up[i] = x[i] + h;
-                        if let Some(gu) = eval_ok(up) {
-                            return Some((0..n).map(|k| (gu[k] - g0[k]) / h).collect());
+                        let d_f = up[i] - x[i];
+                        if d_f > 0.0 {
+                            if let Some(gu) = eval_ok(up) {
+                                return Some((0..n).map(|k| (gu[k] - g0[k]) / d_f).collect());
+                            }
                         }
                     }
                     h *= 0.5;
@@ -486,12 +538,15 @@ pub fn hessian_fg(
                 None
             };
             let try_backward = |down: &mut Vec<f64>| -> Option<Vec<f64>> {
-                let mut h = step;
-                for _ in 0..16 {
+                let mut h = step_i;
+                for _ in 0..24 {
                     if x[i] - h >= lo {
                         down[i] = x[i] - h;
-                        if let Some(gd) = eval_ok(down) {
-                            return Some((0..n).map(|k| (g0[k] - gd[k]) / h).collect());
+                        let d_b = x[i] - down[i];
+                        if d_b > 0.0 {
+                            if let Some(gd) = eval_ok(down) {
+                                return Some((0..n).map(|k| (g0[k] - gd[k]) / d_b).collect());
+                            }
                         }
                     }
                     h *= 0.5;
@@ -626,7 +681,12 @@ pub fn fit_with(
     };
     let fg = |x: &[f64]| {
         let (v, gr) = model.nll_and_grad(&expand(x));
-        (v, free.iter().map(|&i| gr[i]).collect::<Vec<f64>>())
+        let g_free: Vec<f64> = free.iter().map(|&i| gr[i]).collect();
+        if !v.is_finite() || g_free.iter().any(|c| !c.is_finite()) {
+            (f64::INFINITY, vec![0.0; free.len()])
+        } else {
+            (v, g_free)
+        }
     };
 
     let fixed_text: Vec<String> = fixed
@@ -713,6 +773,7 @@ pub fn fit_with(
     };
     let mut edm = f64::INFINITY;
     let mut h = DMatrix::zeros(n, n);
+    let mut h_stale = true;
     let mut steps = 0;
     // Newton steps on the variables that are not held at a bound (a variable on its bound whose gradient points
     // outwards stays there, as in L-BFGS-B's active set)
@@ -724,6 +785,7 @@ pub fn fit_with(
                 break;
             }
             h = hessian_fg(&fg, &x, 1e-5, Some(&bounds));
+            h_stale = false;
             let held = held_at_bound(&x, &gr, &bounds);
             let moving: Vec<usize> = (0..n).filter(|&i| !held[i]).collect();
             let g_move = DVector::from_fn(moving.len(), |r, _| gr[moving[r]]);
@@ -731,42 +793,106 @@ pub fn fit_with(
             let solved = if moving.is_empty() {
                 Some(DVector::zeros(0))
             } else {
-                h_move.lu().solve(&g_move)
+                h_move.clone().lu().solve(&g_move)
             };
-            let Some(step_move) = solved else {
-                log("  Newton: singular Hessian, stopping");
-                break;
+            let raw_edm = solved.as_ref().map(|sm| 0.5 * g_move.dot(sm));
+            let step_move = match (solved, raw_edm) {
+                (Some(sm), Some(e)) if e.is_finite() && e >= 0.0 => {
+                    edm = e;
+                    if edm < tolerance {
+                        break;
+                    }
+                    sm
+                }
+                (_, opt_e) => {
+                    // Saddle (edm < 0) or singular/indefinite Hessian: take a shifted-Hessian
+                    // descent step rather than breaking early on negative EDM.
+                    edm = opt_e.unwrap_or(f64::INFINITY);
+                    let sym = (&h_move + h_move.transpose()) * 0.5;
+                    let eig = sym.symmetric_eigen();
+                    let min_ev = eig
+                        .eigenvalues
+                        .iter()
+                        .copied()
+                        .fold(f64::INFINITY, f64::min);
+                    let max_ev = eig
+                        .eigenvalues
+                        .iter()
+                        .copied()
+                        .fold(0.0_f64, |a, b| a.max(b.abs()));
+                    if !min_ev.is_finite() || !max_ev.is_finite() {
+                        log("  Newton: singular Hessian, stopping");
+                        break;
+                    }
+                    if g_move.norm() > 0.0 {
+                        let shift = if min_ev <= 0.0 {
+                            (-min_ev) + 1e-3 * max_ev.max(1.0)
+                        } else {
+                            1e-3 * max_ev.max(1.0)
+                        };
+                        let mut sm = DVector::zeros(moving.len());
+                        for j in 0..moving.len() {
+                            let q = eig.eigenvectors.column(j);
+                            let coeff = q.dot(&g_move) / (eig.eigenvalues[j] + shift);
+                            sm += q * coeff;
+                        }
+                        sm
+                    } else if min_ev < 0.0 {
+                        // Exact stationary saddle (grad == 0, negative curvature): escape along min eigenvector.
+                        let min_j = eig
+                            .eigenvalues
+                            .iter()
+                            .enumerate()
+                            .min_by(|a, b| a.1.total_cmp(b.1))
+                            .map(|(j, _)| j)
+                            .unwrap_or(0);
+                        let q = eig.eigenvectors.column(min_j);
+                        let mut sp = vec![0.0; n];
+                        let mut sm_v = vec![0.0; n];
+                        for (r, &i) in moving.iter().enumerate() {
+                            sp[i] = 1e-3 * q[r];
+                            sm_v[i] = -1e-3 * q[r];
+                        }
+                        let fp = fg(&clip((0..n).map(|i| x[i] - sp[i]).collect())).0;
+                        let fm = fg(&clip((0..n).map(|i| x[i] - sm_v[i]).collect())).0;
+                        let sign = if fm < fp { -1.0 } else { 1.0 };
+                        q * (sign * 1e-3)
+                    } else {
+                        log("  Newton: singular Hessian, stopping");
+                        break;
+                    }
+                }
             };
             let mut step = vec![0.0; n];
             for (r, &i) in moving.iter().enumerate() {
                 step[i] = step_move[r];
             }
-            edm = 0.5 * g_move.dot(&step_move);
-            if edm.is_finite() && edm < tolerance {
-                break;
-            }
             let mut scale = 1.0;
             let mut new = clip((0..n).map(|i| x[i] - step[i]).collect());
             let mut f_new = fg(&new).0;
-            while (!f_new.is_finite() || f_new > f_old) && scale > 1e-4 {
+            while (!f_new.is_finite() || f_new > f_old) && scale > 1e-12 {
                 // backtrack if a full step goes uphill or crosses a non-finite domain wall
                 scale /= 2.0;
                 new = clip((0..n).map(|i| x[i] - scale * step[i]).collect());
                 f_new = fg(&new).0;
             }
-            if f_new.is_finite() && f_new <= f_old {
+            if f_new.is_finite() && f_new <= f_old && new != x {
                 x = new;
+                h_stale = true;
             } else {
                 break;
             }
         }
+    }
+    if h_stale && fg(&x).0.is_finite() {
+        h = hessian_fg(&fg, &x, 1e-5, Some(&bounds));
     }
     log(&format!("  Newton: {steps} step(s), EDM {}", g(edm, 3)));
 
     let (nll, final_grad) = fg(&x);
     let h_finite = nll.is_finite() && h.iter().all(|v| v.is_finite());
     // eigenvalues ascending, with their eigenvectors
-    let (eigenvalues, eigenvectors, smallest, free_smallest, at_bound) = if h_finite {
+    let (eigenvalues, eigenvectors, smallest, free_smallest, held, at_bound) = if h_finite {
         let eigen = h.clone().symmetric_eigen();
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by(|&a, &b| eigen.eigenvalues[a].total_cmp(&eigen.eigenvalues[b]));
@@ -794,25 +920,57 @@ pub fn fit_with(
             .filter(|&i| held[i])
             .map(|i| names[i].clone())
             .collect();
-        (eigenvalues, eigenvectors, smallest, free_smallest, at_bound)
+        (eigenvalues, eigenvectors, smallest, free_smallest, held, at_bound)
     } else {
         (
             vec![f64::NAN; n],
             DMatrix::from_element(n, n, f64::NAN),
             f64::NAN,
             f64::NAN,
+            vec![false; n],
             Vec::new(),
         )
     };
 
-    let converged = nll.is_finite() && edm < tolerance && free_smallest > 0.0;
+    let converged =
+        nll.is_finite() && edm.is_finite() && edm >= 0.0 && edm < tolerance && free_smallest > 0.0;
+    // Invert the full Hessian when it is strictly positive definite and invertible (preserving
+    // Minuit-compatible Hessian errors for positive-curvature boundary hits); otherwise invert
+    // only the free-variable (`!held`) block and fill boundary-active rows/cols with 0.0 so a
+    // zero-curvature bounded parameter never poisons free parameters with NaN (`EXT-16`).
     let (covariance, errors) = if h_finite {
-        match h.clone().try_inverse() {
-            Some(cov) => {
-                let errors = (0..n).map(|i| cov[(i, i)].max(0.0).sqrt()).collect();
-                (cov, errors)
+        let full_cov = if smallest > 0.0 {
+            h.clone()
+                .try_inverse()
+                .filter(|cov| cov.iter().all(|v| v.is_finite()) && (0..n).all(|i| cov[(i, i)] >= 0.0))
+        } else {
+            None
+        };
+        if let Some(cov) = full_cov {
+            let errors = (0..n).map(|i| cov[(i, i)].max(0.0).sqrt()).collect();
+            (cov, errors)
+        } else {
+            let free_idx: Vec<usize> = (0..n).filter(|&i| !held[i]).collect();
+            if free_idx.is_empty() {
+                (DMatrix::zeros(n, n), vec![0.0; n])
+            } else {
+                let h_free = DMatrix::from_fn(free_idx.len(), free_idx.len(), |r, c| {
+                    h[(free_idx[r], free_idx[c])]
+                });
+                match h_free.try_inverse() {
+                    Some(cov_free) if cov_free.iter().all(|v| v.is_finite()) => {
+                        let mut cov = DMatrix::zeros(n, n);
+                        for (r, &i) in free_idx.iter().enumerate() {
+                            for (c, &j) in free_idx.iter().enumerate() {
+                                cov[(i, j)] = cov_free[(r, c)];
+                            }
+                        }
+                        let errors = (0..n).map(|i| cov[(i, i)].max(0.0).sqrt()).collect();
+                        (cov, errors)
+                    }
+                    _ => (DMatrix::from_element(n, n, f64::NAN), vec![f64::NAN; n]),
+                }
             }
-            None => (DMatrix::from_element(n, n, f64::NAN), vec![f64::NAN; n]),
         }
     } else {
         (DMatrix::from_element(n, n, f64::NAN), vec![f64::NAN; n])

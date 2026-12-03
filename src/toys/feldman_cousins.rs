@@ -81,11 +81,12 @@ pub struct FcPointResult {
 pub struct FeldmanCousinsResult {
     /// Confidence level (`opts.cl`).
     pub cl: f64,
-    /// Lower endpoint of the confidence interval (`r_min` when the physical boundary is accepted).
+    /// Lower endpoint of the primary confidence interval (containing the peak `p_value`;
+    /// equals `r_min` when the physical boundary is accepted).
     pub lower: f64,
     /// Estimated uncertainty on `lower`.
     pub lower_err: f64,
-    /// Upper endpoint of the confidence interval.
+    /// Upper endpoint of the primary confidence interval.
     pub upper: f64,
     /// Estimated uncertainty on `upper`.
     pub upper_err: f64,
@@ -93,6 +94,10 @@ pub struct FeldmanCousinsResult {
     pub at_lower_boundary: bool,
     /// `true` when `upper` reached `r_max` without dropping below $1 - \mathrm{CL}$.
     pub at_upper_boundary: bool,
+    /// All disjoint accepted confidence intervals `(lo, hi)` where `p_value >= 1 - cl`,
+    /// sorted ascending (`REV-STAT-07.1`). For unimodal likelihoods this contains a single
+    /// entry `[(lower, upper)]`; for multimodal likelihoods secondary islands are preserved.
+    pub intervals: Vec<(f64, f64)>,
     /// Full scan across `[r_min, r_max]`, sorted ascending by the primary POI value.
     pub scan: Vec<FcPointResult>,
 }
@@ -143,10 +148,11 @@ pub fn feldman_cousins_point(
         })
         .collect::<Result<Vec<f64>, String>>()?;
 
-    let n = q_toys.len() as f64;
-    let k = q_toys.iter().filter(|&&q| q >= q_obs - TAIL_EPS).count() as f64;
-    let p_value = k / n;
-    let p_value_err = (p_value * (1.0 - p_value) / n).max(0.0).sqrt();
+    let n_usize = q_toys.len();
+    let k_usize = q_toys.iter().filter(|&&q| q >= q_obs - TAIL_EPS).count();
+    let n = n_usize as f64;
+    let p_value = k_usize as f64 / n;
+    let (_, _, p_value_err) = super::hybrid_new::clopper_pearson_1sigma(k_usize, n_usize);
 
     let mut sorted = q_toys.clone();
     sorted.sort_by(f64::total_cmp);
@@ -247,61 +253,59 @@ pub fn feldman_cousins_1d(
         ));
     }
 
-    // Lower crossing: search downward from peak_idx toward 0.
-    let (lower, lower_err, at_lower_boundary) = if scan[0].p_value >= alpha {
-        (r_grid[0], 0.0, true)
-    } else {
-        let mut crossing = None;
-        for i in (0..peak_idx).rev() {
-            if scan[i].p_value < alpha && scan[i + 1].p_value >= alpha {
-                crossing = Some(i);
-                break;
-            }
+    // Extract ALL maximal contiguous accepted intervals (runs of points with p_value >= alpha)
+    // so secondary islands in multimodal likelihoods are never dropped (`REV-STAT-07.1`).
+    let m = scan.len();
+    let mut intervals: Vec<(f64, f64)> = Vec::new();
+    let mut primary = None;
+    let mut idx = 0;
+    while idx < m {
+        if scan[idx].p_value < alpha {
+            idx += 1;
+            continue;
         }
-        match crossing {
-            Some(i) => {
-                let (val, err) = interp_fc_crossing(
-                    r_grid[i],
-                    scan[i].p_value,
-                    scan[i].p_value_err,
-                    r_grid[i + 1],
-                    scan[i + 1].p_value,
-                    scan[i + 1].p_value_err,
-                    alpha,
-                );
-                (val, err, false)
-            }
-            None => (r_grid[0], 0.5 * step, true),
+        let start = idx;
+        while idx + 1 < m && scan[idx + 1].p_value >= alpha {
+            idx += 1;
         }
-    };
+        let end = idx;
+        let (lo_val, lo_err, at_lo) = if start == 0 {
+            (r_grid[0], 0.0, true)
+        } else {
+            let (v, e) = interp_fc_crossing(
+                r_grid[start - 1],
+                scan[start - 1].p_value,
+                scan[start - 1].p_value_err,
+                r_grid[start],
+                scan[start].p_value,
+                scan[start].p_value_err,
+                alpha,
+            );
+            (v, e, false)
+        };
+        let (hi_val, hi_err, at_hi) = if end + 1 == m {
+            (r_grid[m - 1], 0.0, true)
+        } else {
+            let (v, e) = interp_fc_crossing(
+                r_grid[end],
+                scan[end].p_value,
+                scan[end].p_value_err,
+                r_grid[end + 1],
+                scan[end + 1].p_value,
+                scan[end + 1].p_value_err,
+                alpha,
+            );
+            (v, e, false)
+        };
+        intervals.push((lo_val, hi_val));
+        if peak_idx >= start && peak_idx <= end {
+            primary = Some((lo_val, lo_err, hi_val, hi_err, at_lo, at_hi));
+        }
+        idx += 1;
+    }
 
-    // Upper crossing: search upward from peak_idx toward points - 1.
-    let (upper, upper_err, at_upper_boundary) = if scan[scan.len() - 1].p_value >= alpha {
-        (r_grid[r_grid.len() - 1], 0.0, true)
-    } else {
-        let mut crossing = None;
-        for i in peak_idx..scan.len() - 1 {
-            if scan[i].p_value >= alpha && scan[i + 1].p_value < alpha {
-                crossing = Some(i);
-                break;
-            }
-        }
-        match crossing {
-            Some(i) => {
-                let (val, err) = interp_fc_crossing(
-                    r_grid[i],
-                    scan[i].p_value,
-                    scan[i].p_value_err,
-                    r_grid[i + 1],
-                    scan[i + 1].p_value,
-                    scan[i + 1].p_value_err,
-                    alpha,
-                );
-                (val, err, false)
-            }
-            None => (r_grid[r_grid.len() - 1], 0.5 * step, true),
-        }
-    };
+    let (lower, lower_err, upper, upper_err, at_lower_boundary, at_upper_boundary) =
+        primary.unwrap_or((r_grid[0], 0.5 * step, r_grid[m - 1], 0.5 * step, true, true));
 
     log(&format!(
         "  FeldmanCousins {:.1}% CL interval: [{}, {}] (+/- {}, +/- {})",
@@ -320,6 +324,7 @@ pub fn feldman_cousins_1d(
         upper_err,
         at_lower_boundary,
         at_upper_boundary,
+        intervals,
         scan,
     })
 }

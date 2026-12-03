@@ -949,7 +949,7 @@ pub fn directional_decomposition(
             return zero_decomp(f64::INFINITY);
         }
         if empty[j] {
-            if model.bb[j] && model.bb_frozen[j].is_none() && t_b[j].v > 0.0 && nu_b[j].v < 0.0 {
+            if model.bb[j] && model.bb_frozen[j].is_none() && t_b[j].v > 0.0 {
                 let (lo, hi) = model.bb_effective_bounds(j);
                 let x_pin = -nu_b[j].v / t_b[j].v;
                 let x_int = model.bb_gobs[j] - t_b[j].v;
@@ -1180,7 +1180,9 @@ pub fn directional_decomposition(
     // Compute exact data-only Hessian quadratic form v_full^T H_data v_full BEFORE adding
     // auxiliary parameter constraints!
     // For active interior BB bins: d(NLL_data)/dx_b = pull_b * T_b, whose tangent is (pull_b * T_b).d.
-    let mut data_hessian_quad: f64 = (0..n_params).map(|k| v[k] * grad_dual[k].d).sum();
+    let mut data_hessian_quad: f64 = (0..n_params)
+        .map(|k| if v[k] != 0.0 { v[k] * grad_dual[k].d } else { 0.0 })
+        .sum();
     for j in 0..n_bins {
         if bb_active[j] {
             let g_data_x_dot = (pull[j] * t_b[j]).d;
@@ -1257,10 +1259,7 @@ pub fn directional_decomposition(
 
     let grad: Vec<f64> = grad_dual.iter().map(|g| g.v).collect();
     let hvp_vec: Vec<f64> = grad_dual.iter().map(|g| g.d).collect();
-    if !nll.is_finite()
-        || grad.iter().any(|x| !x.is_finite())
-        || hvp_vec.iter().any(|x| !x.is_finite())
-    {
+    if !nll.is_finite() {
         return zero_decomp(f64::INFINITY);
     }
 
@@ -1598,7 +1597,7 @@ pub fn hessian_diag(model: &Model, params: &[f64]) -> Vec<f64> {
         if model.n_obs[j] == 0.0 {
             let x_pin = -nu_b[j] / t[j];
             let x_int = model.bb_gobs[j] - t[j];
-            if x_pin > x_int && nu_b[j] < 0.0 {
+            if x_pin > x_int {
                 bb_pinned_zero[j] = true;
             }
         } else if mu_b[j] > 0.0 {
@@ -2300,7 +2299,12 @@ pub fn fit_krylov(
     };
     let fg = |x: &[f64]| -> (f64, Vec<f64>) {
         let (v, gr) = model.nll_and_grad(&expand(x));
-        (v, free.iter().map(|&k| gr[k]).collect())
+        let g_free: Vec<f64> = free.iter().map(|&k| gr[k]).collect();
+        if !v.is_finite() || g_free.iter().any(|c| !c.is_finite()) {
+            (f64::INFINITY, vec![0.0; free.len()])
+        } else {
+            (v, g_free)
+        }
     };
 
     if nf == 0 {

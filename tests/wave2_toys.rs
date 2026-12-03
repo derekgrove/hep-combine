@@ -303,22 +303,27 @@ process      0     1
 rate         5.0   10.0
 ";
     let mut model = model_from_card(card);
-    // Allow negative r on the model: unconstrained hat_r = (5 - 10) / 5 = -1.0.
     let poi = model.primary_poi();
+    let exact_nonneg = 2.0 * ((15.0 - 5.0 * 15.0_f64.ln()) - (10.0 - 5.0 * 10.0_f64.ln()));
+    let exact_unconstrained = 2.0 * ((15.0 - 5.0 * 15.0_f64.ln()) - (5.0 - 5.0 * 5.0_f64.ln()));
+
+    // With non-negative bounds [0, 20], LhcFc clamps hat_r >= 0 (baseline at r=0, nu=10).
+    let q_lhcfc_nonneg = evaluate_test_stat(&model, TestStatKind::LhcFc, 1.0).unwrap();
+    assert!((q_lhcfc_nonneg - exact_nonneg).abs() < 1e-6);
+
+    // Allow negative r on the model: unconstrained hat_r = (5 - 10) / 5 = -1.0.
     model.bounds[poi] = (-1.5, 20.0);
 
     let q_mlz = evaluate_test_stat(&model, TestStatKind::Mlz, 0.0).unwrap();
     assert_eq!(q_mlz, 0.0, "discovery q0 must be 0 on a deficit (hat_r < 0)");
 
-    let q_lhcfc = evaluate_test_stat(&model, TestStatKind::LhcFc, 1.0).unwrap();
+    // REV-STAT-07.1a: when model.bounds[poi].0 < 0 (e.g. kappa_lambda / Wilson coefficients),
+    // LhcFc respects the model's negative physical domain instead of hard-coding hat_r >= 0.
+    let q_lhcfc_neg = evaluate_test_stat(&model, TestStatKind::LhcFc, 1.0).unwrap();
     let q_profile = evaluate_test_stat(&model, TestStatKind::Profile, 1.0).unwrap();
-    // LhcFc clamps hat_r >= 0 (baseline at r=0, nu=10), whereas Profile allows hat_r = -1 (nu=5):
-    // 2*(NLL(15) - NLL(10)) < 2*(NLL(15) - NLL(5)).
-    let exact_lhcfc = 2.0 * ((15.0 - 5.0 * 15.0_f64.ln()) - (10.0 - 5.0 * 10.0_f64.ln()));
-    let exact_profile = 2.0 * ((15.0 - 5.0 * 15.0_f64.ln()) - (5.0 - 5.0 * 5.0_f64.ln()));
-    assert!((q_lhcfc - exact_lhcfc).abs() < 1e-6);
-    assert!((q_profile - exact_profile).abs() < 1e-6);
-    assert!(q_profile > q_lhcfc + 1.0);
+    assert!((q_lhcfc_neg - exact_unconstrained).abs() < 1e-6);
+    assert!((q_profile - exact_unconstrained).abs() < 1e-6);
+    assert!(q_profile > q_lhcfc_nonneg + 1.0);
 }
 
 // =========================================================================

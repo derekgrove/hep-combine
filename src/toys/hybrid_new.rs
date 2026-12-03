@@ -17,6 +17,7 @@ use std::path::Path;
 
 use rayon::prelude::*;
 use serde_json::{json, Value};
+use statrs::distribution::{Beta, ContinuousCDF};
 
 use crate::model::Model;
 use crate::pyfmt::g;
@@ -305,7 +306,40 @@ impl HypoTestPoint {
     }
 }
 
-/// Compute exact `(clsb, clsb_err, clb, clb_err, cls, cls_err)` at threshold `q_obs`.
+/// Exact 1-sigma (68.27% CL) Clopper–Pearson binomial confidence interval `(p_lo, p_hi, err)`
+/// for `k` surviving toys out of `n` total toys (`REV-STAT-05`).
+///
+/// - `k == 0`: one-sided 68.27% upper bound `p_hi = 1 - alpha^(1/n)` (`alpha = 2 * Phi(-1) ≈ 0.3173105`),
+///   `p_lo = 0.0`, `err = p_hi > 0` (never collapses to `0`).
+/// - `k == n`: symmetric lower bound `p_lo = alpha^(1/n)`, `p_hi = 1.0`, `err = 1.0 - p_lo > 0`.
+/// - `0 < k < n`: exact Beta-quantile two-sided 68.27% interval with `err = 0.5 * (p_hi - p_lo)`.
+pub(crate) fn clopper_pearson_1sigma(k: usize, n: usize) -> (f64, f64, f64) {
+    if n == 0 {
+        return (0.0, 1.0, 0.0);
+    }
+    const ALPHA_1SIGMA: f64 = 0.317_310_507_862_914_15; // 1 - erf(1 / sqrt(2))
+    let nf = n as f64;
+    if k == 0 {
+        let p_hi = 1.0 - ALPHA_1SIGMA.powf(1.0 / nf);
+        return (0.0, p_hi, p_hi);
+    }
+    if k >= n {
+        let p_lo = ALPHA_1SIGMA.powf(1.0 / nf);
+        return (p_lo, 1.0, 1.0 - p_lo);
+    }
+    let kf = k as f64;
+    let p_lo = Beta::new(kf, nf - kf + 1.0)
+        .map(|b| b.inverse_cdf(0.5 * ALPHA_1SIGMA))
+        .unwrap_or(0.0);
+    let p_hi = Beta::new(kf + 1.0, nf - kf)
+        .map(|b| b.inverse_cdf(1.0 - 0.5 * ALPHA_1SIGMA))
+        .unwrap_or(1.0);
+    let err = 0.5 * (p_hi - p_lo);
+    (p_lo, p_hi, err)
+}
+
+/// Compute exact `(clsb, clsb_err, clb, clb_err, cls, cls_err)` at threshold `q_obs`, using exact
+/// Clopper–Pearson 1-sigma binomial uncertainties so `k == 0` or `k == n` never collapses to zero error.
 pub(crate) fn compute_cls_stats(
     q_obs: f64,
     q_sb: &[f64],
@@ -316,13 +350,13 @@ pub(crate) fn compute_cls_stats(
         if samples.is_empty() {
             return (0.0, 0.0);
         }
-        let n = samples.len() as f64;
+        let n = samples.len();
         let k = match tail {
             TailDirection::Right => samples.iter().filter(|&&q| q >= q_obs - TAIL_EPS).count(),
             TailDirection::Left => samples.iter().filter(|&&q| q <= q_obs + TAIL_EPS).count(),
-        } as f64;
-        let p = k / n;
-        let err = (p * (1.0 - p) / n).max(0.0).sqrt();
+        };
+        let p = k as f64 / n as f64;
+        let (_, _, err) = clopper_pearson_1sigma(k, n);
         (p, err)
     };
 
@@ -333,7 +367,7 @@ pub(crate) fn compute_cls_stats(
         let err = (clsb_err * clsb_err + (cls * clb_err).powi(2)).sqrt() / clb;
         (cls, err)
     } else {
-        (0.0, 0.0)
+        (0.0, clsb_err.max(clb_err))
     };
     (clsb, clsb_err, clb, clb_err, cls, cls_err)
 }
@@ -1005,16 +1039,9 @@ pub fn hybrid_new_limit(
         }
     }
 
-    let (observed, mut observed_err) =
+    let (mut observed, mut observed_err) =
         interpolate_crossing(r_lo, val_lo, err_lo, r_hi, val_hi, err_hi, alpha);
     observed_err = observed_err.min(0.5 * (r_hi - r_lo)).max(1e-12);
-    log(&format!(
-        "  HybridNew observed limit: r < {} +/- {} @ {:.1}% CL ({})",
-        g(observed, 5),
-        g(observed_err, 4),
-        100.0 * opts.cl,
-        if converged { "converged" } else { "max_iters" }
-    ));
 
     // Step 4: optional expected quantiles from the grid (extending grid coverage if needed).
     let mut expected = Vec::with_capacity(opts.expected_quantiles.len());
@@ -1026,6 +1053,21 @@ pub fn hybrid_new_limit(
             }
         }
     }
+
+    // Recompute observed from the final merged grid so merged toy pools at repeated r values
+    // are reflected accurately and live search matches `--from-grid` reload bit-for-bit.
+    if let Ok((grid_obs, grid_err)) = limit_from_grid(&grid, opts.cl, opts.rule, None) {
+        observed = grid_obs;
+        observed_err = grid_err.max(1e-12);
+    }
+
+    log(&format!(
+        "  HybridNew observed limit: r < {} +/- {} @ {:.1}% CL ({})",
+        g(observed, 5),
+        g(observed_err, 4),
+        100.0 * opts.cl,
+        if converged { "converged" } else { "max_iters" }
+    ));
 
     let total_toys = grid.total_toys();
     Ok(HybridNewResult {
@@ -1083,14 +1125,24 @@ pub struct HybridSignificanceResult {
     pub q0_obs: f64,
     /// Empirical null $p$-value $p_0 = P(q_0^{\mathrm{toy}} \ge q_0^{\mathrm{obs}} \mid \mu = 0)$.
     pub p_value: f64,
-    /// Binomial standard error on `p_value`.
+    /// Clopper–Pearson 68.27% uncertainty on `p_value` (or 68.27% upper bound `1 - 0.3173^(1/n)` when `k == 0`).
     pub p_value_err: f64,
-    /// One-sided Gaussian significance $Z_0 = \Phi^{-1}(1 - p_0)$ (`0.0` if $p_0 \ge 0.5$, `inf` if $p_0 = 0$).
+    /// One-sided Gaussian significance $Z_0 = \Phi^{-1}(1 - p_0)$ (`0.0` if $p_0 \ge 0.5$; when `k == 0`
+    /// surviving toys, finite 68.27% Clopper–Pearson lower bound $Z_{\mathrm{lo}} = \Phi^{-1}(1 - p_{\mathrm{up}})$,
+    /// never `inf`).
     pub significance: f64,
-    /// Conservative uncertainty on `significance`.
+    /// Non-zero uncertainty on `significance` derived from the Clopper–Pearson binomial interval.
     pub significance_err: f64,
     /// Background-only toy distribution of $q_0$.
     pub q0_toys: Vec<f64>,
+}
+
+impl HybridSignificanceResult {
+    /// Whether zero background-only toys survived (`k == 0`), meaning `p_value_err` is a 68.27%
+    /// Clopper–Pearson upper bound on `p` and `significance` is the corresponding lower bound on `Z`.
+    pub fn is_lower_bound(&self) -> bool {
+        self.p_value == 0.0 && !self.q0_toys.is_empty()
+    }
 }
 
 /// Compute toy-based frequentist discovery significance (`HybridNew --LHCmode LHC-significance`).
@@ -1116,10 +1168,11 @@ pub fn hybrid_new_significance(
         })
         .collect::<Result<Vec<f64>, String>>()?;
 
-    let n = q0_toys.len() as f64;
-    let k = q0_toys.iter().filter(|&&q| q >= q0_obs - TAIL_EPS).count() as f64;
-    let p_value = k / n;
-    let p_value_err = (p_value * (1.0 - p_value) / n).max(0.0).sqrt();
+    let n_usize = q0_toys.len();
+    let k_usize = q0_toys.iter().filter(|&&q| q >= q0_obs - TAIL_EPS).count();
+    let n = n_usize as f64;
+    let p_value = k_usize as f64 / n;
+    let (p_lo, p_hi, p_value_err) = clopper_pearson_1sigma(k_usize, n_usize);
 
     let p_to_z = |p: f64| -> f64 {
         if p <= 0.0 {
@@ -1130,13 +1183,24 @@ pub fn hybrid_new_significance(
             norm_isf(p)
         }
     };
-    let significance = p_to_z(p_value);
-    let significance_err = if significance.is_finite() && p_value_err > 0.0 {
-        let z_hi = p_to_z((p_value - p_value_err).max(1e-16));
-        let z_lo = p_to_z((p_value + p_value_err).min(1.0));
-        (z_hi - significance).abs().max((significance - z_lo).abs())
+    let (significance, significance_err) = if k_usize == 0 {
+        // Zero surviving toys: report the exact finite 68.27% Clopper-Pearson lower bound Z_lo
+        // (never `inf +/- 0`), with non-zero uncertainty spanning to the 95% bound / half-p_up.
+        let z_lo = p_to_z(p_hi);
+        let p_hi_95 = (1.0 - 0.05_f64.powf(1.0 / n)).min(1.0);
+        let z_95 = p_to_z(p_hi_95);
+        let z_half = p_to_z((0.5 * p_hi).max(1e-16));
+        let z_err = (z_half - z_lo).abs().max((z_lo - z_95).abs());
+        (z_lo, z_err)
+    } else if k_usize >= n_usize {
+        let z_hi = p_to_z(p_lo.max(1e-16));
+        (0.0, z_hi)
     } else {
-        0.0
+        let z = p_to_z(p_value);
+        let z_hi = p_to_z(p_lo.max(1e-16));
+        let z_lo = p_to_z(p_hi.min(1.0));
+        let z_err = (z_hi - z).abs().max((z - z_lo).abs());
+        (z, z_err)
     };
 
     Ok(HybridSignificanceResult {
@@ -1257,16 +1321,60 @@ pub struct BatchBundle {
 }
 
 impl BatchBundle {
-    /// Write submit file, worker script, and task manifest into `dir`.
+    /// Write submit file, worker script (executable `0o755` on Unix), task manifest, and the
+    /// scheduler's `logs/` directory into `dir` so jobs can be submitted immediately (`REV-UX-01`).
     pub fn write_to_dir(&self, dir: &Path) -> Result<(), String> {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("BatchBundle::write_to_dir: cannot create {}: {e}", dir.display()))?;
-        std::fs::write(dir.join(&self.submit_filename), &self.submit_script)
+        let submit_path = dir.join(&self.submit_filename);
+        let worker_path = dir.join(&self.worker_filename);
+        let manifest_path = dir.join(&self.manifest_filename);
+        std::fs::write(&submit_path, &self.submit_script)
             .map_err(|e| format!("cannot write {}: {e}", self.submit_filename))?;
-        std::fs::write(dir.join(&self.worker_filename), &self.worker_script)
+        std::fs::write(&worker_path, &self.worker_script)
             .map_err(|e| format!("cannot write {}: {e}", self.worker_filename))?;
-        std::fs::write(dir.join(&self.manifest_filename), &self.manifest)
+        std::fs::write(&manifest_path, &self.manifest)
             .map_err(|e| format!("cannot write {}: {e}", self.manifest_filename))?;
+        // Ensure logs/ exists before condor_submit / sbatch opens output/error log files.
+        let mut created_logs = false;
+        for line in self.submit_script.lines() {
+            let trimmed = line.trim();
+            let log_target = trimmed
+                .strip_prefix("#SBATCH --output=")
+                .or_else(|| trimmed.strip_prefix("output").and_then(|s| s.trim_start().strip_prefix('=')))
+                .map(str::trim);
+            if let Some(target) = log_target {
+                if let Some(parent) = Path::new(target).parent() {
+                    if !parent.as_os_str().is_empty() && parent.is_relative() {
+                        std::fs::create_dir_all(dir.join(parent))
+                            .map_err(|e| format!("cannot create log directory {}: {e}", parent.display()))?;
+                        created_logs = true;
+                    }
+                }
+            }
+        }
+        if !created_logs {
+            std::fs::create_dir_all(dir.join("logs"))
+                .map_err(|e| format!("cannot create logs directory: {e}"))?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&worker_path)
+                .map_err(|e| format!("cannot stat {}: {e}", self.worker_filename))?
+                .permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&worker_path, perms)
+                .map_err(|e| format!("cannot chmod {}: {e}", self.worker_filename))?;
+            if self.backend == BatchBackend::Slurm {
+                let mut sperms = std::fs::metadata(&submit_path)
+                    .map_err(|e| format!("cannot stat {}: {e}", self.submit_filename))?
+                    .permissions();
+                sperms.set_mode(0o755);
+                std::fs::set_permissions(&submit_path, sperms)
+                    .map_err(|e| format!("cannot chmod {}: {e}", self.submit_filename))?;
+            }
+        }
         Ok(())
     }
 }
@@ -1371,6 +1479,7 @@ pub fn generate_batch_script(
             let submit_filename = format!("{safe_name}.sub");
             let submit_script = format!(
                 "# Auto-generated HTCondor submission file for combine-fit HybridNew ({total_jobs} jobs)\n\
+                 # Prerequisite (before condor_submit): mkdir -p \"{out}/logs\" && chmod +x \"{worker}\"\n\
                  universe                = vanilla\n\
                  executable              = {worker}\n\
                  arguments               = $(R_VAL) $(SEED) $(GRID_OUT)\n\
@@ -1422,8 +1531,8 @@ pub fn generate_batch_script(
                  {partition}\
                  #SBATCH --output={out}/logs/{name}_%A_%a.out\n\
                  #SBATCH --error={out}/logs/{name}_%A_%a.err\n\
+                 # Prerequisite (run BEFORE sbatch so Slurm can open log files): mkdir -p \"{out}/logs\" && chmod +x \"{worker}\"\n\
                  set -euo pipefail\n\
-                 mkdir -p \"{out}/logs\"\n\
                  LINE=$(sed -n \"$((SLURM_ARRAY_TASK_ID + 1))p\" \"{manifest}\")\n\
                  read -r R_VAL SEED GRID_OUT <<< \"$LINE\"\n\
                  bash \"{worker}\" \"$R_VAL\" \"$SEED\" \"$GRID_OUT\"\n",

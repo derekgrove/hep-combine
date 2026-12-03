@@ -74,14 +74,32 @@ pub fn hermegauss(deg: usize) -> (Vec<f64>, Vec<f64>) {
     (x, w.iter().map(|w| w * scale).collect())
 }
 
-/// The 64 nodes, and weights normalised to sum to 1 (a standard normal average).
-fn nodes() -> &'static (Vec<f64>, Vec<f64>) {
-    static NODES: OnceLock<(Vec<f64>, Vec<f64>)> = OnceLock::new();
-    NODES.get_or_init(|| {
-        let (x, w) = hermegauss(64);
-        let total: f64 = w.iter().sum();
-        (x, w.iter().map(|w| w / total).collect())
-    })
+/// Gauss–Legendre nodes and weights on `[-1, 1]` of order `deg`, via the Golub–Welsch Jacobi matrix.
+fn gauss_legendre(deg: usize) -> (Vec<f64>, Vec<f64>) {
+    let jacobi = DMatrix::from_fn(deg, deg, |r, c| {
+        if r + 1 == c || c + 1 == r {
+            let k = r.max(c) as f64;
+            k / (4.0 * k * k - 1.0).sqrt()
+        } else {
+            0.0
+        }
+    });
+    let eig = jacobi.symmetric_eigen();
+    let mut order: Vec<usize> = (0..deg).collect();
+    order.sort_by(|&a, &b| eig.eigenvalues[a].total_cmp(&eig.eigenvalues[b]));
+    let x: Vec<f64> = order.iter().map(|&i| eig.eigenvalues[i]).collect();
+    let w: Vec<f64> = order
+        .iter()
+        .map(|&i| 2.0 * eig.eigenvectors[(0, i)].powi(2))
+        .collect();
+    (x, w)
+}
+
+/// 16-point Gauss–Legendre nodes and weights on `[-1, 1]` cached once for smooth truncated-normal
+/// integration (`REV-STAT-07.6a`).
+fn gl16() -> &'static (Vec<f64>, Vec<f64>) {
+    static GL: OnceLock<(Vec<f64>, Vec<f64>)> = OnceLock::new();
+    GL.get_or_init(|| gauss_legendre(16))
 }
 
 /// P(N >= n) for N ~ Poisson(mu) (scipy's `poisson.sf(n - 1, mu)`).
@@ -104,28 +122,52 @@ fn poisson_at_most(n: f64, mu: f64) -> f64 {
     }
 }
 
-/// The z-score of `n` observed against a prediction `b` +- `s`, and (p_excess, p_deficit).
+/// The z-score of `n` observed against a prediction `b` +- `s`, and `(p_excess, p_deficit)`.
+///
+/// Guards `s <= 0` with exact Poisson tails (no `NaN` at `b = s = 0`) and integrates the
+/// zero-truncated Gaussian `Normal(b, s | mu > 0)` smoothly over `[max(-b/s, -9.5), sqrt(peak^2 + 84)]`
+/// using 4-panel × 16-point composite Gauss–Legendre quadrature in log-shifted density so the
+/// result is machine-accurate (`~1e-15`), $C^\infty$, and strictly monotone in `b` (`REV-STAT-07.6a`).
 pub fn bin_z(n: f64, b: f64, s: f64) -> (f64, f64, f64) {
-    let (x, w0) = nodes();
-    let mu: Vec<f64> = x.iter().map(|x| (b + s * x).max(1e-12)).collect();
-    let w: Vec<f64> = x
-        .iter()
-        .zip(w0)
-        .map(|(x, w)| if b + s * x > 0.0 { *w } else { 0.0 })
-        .collect();
-    let total: f64 = w.iter().sum();
-    let w: Vec<f64> = w.iter().map(|w| w / total).collect();
-    let p_excess: f64 = (0..mu.len())
-        .map(|i| w[i] * poisson_at_least(n, mu[i]))
-        .sum();
-    let p_deficit: f64 = (0..mu.len())
-        .map(|i| w[i] * poisson_at_most(n, mu[i]))
-        .sum();
+    let (p_excess, p_deficit) = if !(s > 0.0 && s.is_finite()) {
+        let mu = b.max(1e-12);
+        (poisson_at_least(n, mu), poisson_at_most(n, mu))
+    } else {
+        let a = -b / s;
+        let z_peak = a.max(0.0);
+        let z_lo = a.max(-9.5);
+        let z_hi = (z_peak * z_peak + 84.0).sqrt();
+        let (x16, w16) = gl16();
+        const PANELS: usize = 4;
+        let panel_w = (z_hi - z_lo) / PANELS as f64;
+        let mut total = 0.0;
+        let mut p_ex = 0.0;
+        let mut p_def = 0.0;
+        for p in 0..PANELS {
+            let p_lo = z_lo + panel_w * p as f64;
+            let mid = p_lo + 0.5 * panel_w;
+            let half = 0.5 * panel_w;
+            for (&xi, &wi) in x16.iter().zip(w16) {
+                let z = mid + half * xi;
+                let w = half * wi * (-0.5 * (z * z - z_peak * z_peak)).exp();
+                let mu = (b + s * z).max(1e-12);
+                total += w;
+                p_ex += w * poisson_at_least(n, mu);
+                p_def += w * poisson_at_most(n, mu);
+            }
+        }
+        if total > 0.0 {
+            (p_ex / total, p_def / total)
+        } else {
+            let mu = b.max(1e-12);
+            (poisson_at_least(n, mu), poisson_at_most(n, mu))
+        }
+    };
     if n > b && p_excess < 0.5 {
-        return (norm_isf(p_excess), p_excess, p_deficit);
+        return (norm_isf(p_excess.max(f64::MIN_POSITIVE)), p_excess, p_deficit);
     }
     if n < b && p_deficit < 0.5 {
-        return (-norm_isf(p_deficit), p_excess, p_deficit);
+        return (-norm_isf(p_deficit.max(f64::MIN_POSITIVE)), p_excess, p_deficit);
     }
     (0.0, p_excess, p_deficit)
 }
@@ -151,43 +193,49 @@ pub struct ZRow {
     pub sat_chi2: f64,
 }
 
-/// Every bin's z-score, largest |z| first, and the saturated chi-square.
+/// Every unmasked bin's z-score, largest |z| first, and the saturated chi-square.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ZScores {
-    /// The bins, largest |z| first.
+    /// The unmasked bins, largest |z| first.
     pub rows: Vec<ZRow>,
-    /// The sum of the bins' saturated chi-squares.
+    /// The sum of the unmasked bins' saturated chi-squares.
     pub saturated_chi2: f64,
-    /// The number of bins.
+    /// The number of unmasked bins included in `saturated_chi2`.
     pub ndof_bins: usize,
+    /// Number of masked bins excluded from `rows`, `saturated_chi2`, and `ndof_bins`.
+    pub masked_bins: usize,
 }
 
 /// The z-scores against the total background of fit `which` ("fit_b", "fit_s" or "prefit").
+///
+/// Masked bins (`diag.masked_bins[i] == true`) are excluded from `rows`, `saturated_chi2`,
+/// and `ndof_bins` so hidden signal-region observations neither leak nor distort the fit summary.
 pub fn zscores(diag: &Diagnostics, which: &str) -> Result<ZScores, String> {
     let fit = diag
         .yields_of(which)
         .ok_or_else(|| format!("no {which} in these diagnostics"))?;
-    let mut rows: Vec<ZRow> = diag
-        .bins
-        .iter()
-        .enumerate()
-        .map(|(i, bin)| {
-            let [bkg, err] = fit.bins[i].total_background;
-            let n = diag.data[i];
-            let (z, p_excess, p_deficit) = bin_z(n, bkg, err);
-            let log_term = if n > 0.0 { n * (n / bkg).ln() } else { 0.0 };
-            ZRow {
-                bin: bin.clone(),
-                n,
-                b: bkg,
-                b_err: err,
-                z,
-                p_excess,
-                p_deficit,
-                sat_chi2: 2.0 * (bkg - n + log_term),
-            }
-        })
-        .collect();
+    let mut masked_bins = 0usize;
+    let mut rows: Vec<ZRow> = Vec::new();
+    for (i, bin) in diag.bins.iter().enumerate() {
+        if diag.masked_bins.get(i).copied().unwrap_or(false) {
+            masked_bins += 1;
+            continue;
+        }
+        let [bkg, err] = fit.bins[i].total_background;
+        let n = diag.data[i];
+        let (z, p_excess, p_deficit) = bin_z(n, bkg, err);
+        let log_term = if n > 0.0 { n * (n / bkg).ln() } else { 0.0 };
+        rows.push(ZRow {
+            bin: bin.clone(),
+            n,
+            b: bkg,
+            b_err: err,
+            z,
+            p_excess,
+            p_deficit,
+            sat_chi2: 2.0 * (bkg - n + log_term),
+        });
+    }
     rows.sort_by(|a, b| b.z.abs().total_cmp(&a.z.abs())); // stable: ties keep the card's order
     let saturated_chi2 = rows.iter().map(|r| r.sat_chi2).sum();
     let ndof_bins = rows.len();
@@ -195,6 +243,7 @@ pub fn zscores(diag: &Diagnostics, which: &str) -> Result<ZScores, String> {
         rows,
         saturated_chi2,
         ndof_bins,
+        masked_bins,
     })
 }
 
@@ -218,10 +267,17 @@ pub fn table(result: &ZScores, top: Option<usize>) -> String {
             r.sat_chi2
         ));
     }
-    lines.push(format!(
-        "saturated chi-square total {:.2} over {} bins",
-        result.saturated_chi2, result.ndof_bins
-    ));
+    if result.masked_bins > 0 {
+        lines.push(format!(
+            "saturated chi-square total {:.2} over {} bins ({} masked bin(s) excluded)",
+            result.saturated_chi2, result.ndof_bins, result.masked_bins
+        ));
+    } else {
+        lines.push(format!(
+            "saturated chi-square total {:.2} over {} bins",
+            result.saturated_chi2, result.ndof_bins
+        ));
+    }
     lines.join("\n")
 }
 
@@ -678,9 +734,12 @@ mod tests {
 
     #[test]
     fn fractional_observations_below_one() {
-        // an Asimov observation of 0.3 events: P(N >= 0.3) = 1 (scipy: poisson.sf(-0.7, mu) = 1), no panic
+        // an Asimov observation of 0.3 events: P(N >= 0.3) = 1 (scipy: poisson.sf(-0.7, mu) = 1), no panic.
+        // Exact analytic truncated-normal expectation E[exp(-mu) | mu ~ N(0.5, 0.1^2), mu > 0]
+        // = exp(-0.5 + 0.5*0.1^2) * Phi(4.9) / Phi(5.0) = 0.6095707899345497.
         let (z, p_excess, p_deficit) = super::bin_z(0.3, 0.5, 0.1);
+        let exact = (-0.495_f64).exp() * crate::stats::norm_cdf(4.9) / crate::stats::norm_cdf(5.0);
         assert!((p_excess - 1.0).abs() < 1e-12);
-        assert!((p_deficit - 0.6095708667694735).abs() < 1e-12 && z == 0.0); // the Python reference (scipy)
+        assert!((p_deficit - exact).abs() < 1e-12 && z == 0.0, "got {p_deficit} vs exact {exact}");
     }
 }

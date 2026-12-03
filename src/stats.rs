@@ -499,8 +499,54 @@ fn compute_expected_limits(
         let s_q = n_q + norm_isf(alpha * w_q);
         let target = s_q * s_q;
 
+        if !opts.legacy_pmu_compat && s_q <= 0.0 {
+            let left_anchor = if opts.qtilde {
+                0.0_f64.min(best_r)
+            } else {
+                poi_lo
+            };
+            if s_q == 0.0 || best_r <= left_anchor {
+                expected[i] = best_r.max(left_anchor);
+                continue;
+            }
+            // Downward fluctuation below best_r: search strictly left down to left_anchor
+            // and clamp at left_anchor if no crossing exists (never fall through to the right side).
+            let mut f = |r: f64| target - pa_exp.q(r);
+            if left_anchor.is_finite() {
+                let fl = f(left_anchor);
+                if fl.is_finite() {
+                    if fl <= 0.0 {
+                        expected[i] = brentq(&mut f, left_anchor, best_r, 1e-9, 1e-7, 100)?;
+                    } else {
+                        expected[i] = left_anchor;
+                    }
+                } else {
+                    let step = (best_r - left_anchor).abs().max(1e-6) * 0.5;
+                    match bracket_below(&mut f, best_r, step, left_anchor) {
+                        Ok(lo_cross) => {
+                            expected[i] = brentq(&mut f, lo_cross, best_r, 1e-9, 1e-7, 100)?;
+                        }
+                        Err(_) => {
+                            expected[i] = left_anchor;
+                        }
+                    }
+                }
+            } else {
+                let step = best_r.abs().max(1.0) * 0.5;
+                match bracket_below(&mut f, best_r, step, poi_lo) {
+                    Ok(lo_cross) => {
+                        expected[i] = brentq(&mut f, lo_cross, best_r, 1e-9, 1e-7, 100)?;
+                    }
+                    Err(_) => {
+                        expected[i] = 0.0_f64.min(best_r);
+                    }
+                }
+            }
+            continue;
+        }
+
         if mu0 != 0.0 && s_q < 0.0 {
-            // Downward fluctuation below the injected signal strength mu0: search left of best_r.
+            // Legacy Combine parity path when legacy_pmu_compat == true.
             let mut f = |r: f64| target - pa_exp.q(r);
             let left_anchor = if opts.qtilde { 0.0_f64.min(best_r) } else { poi_lo };
             if best_r > left_anchor && left_anchor.is_finite() && f(left_anchor) < 0.0 {
@@ -1147,7 +1193,9 @@ pub fn significance_with(
             null
         ));
     }
-    let raw_q = (2.0 * (null - prof.min_nll)).max(0.0);
+    let nll_tol = 8.0 * f64::EPSILON * null.abs().max(prof.min_nll.abs()).max(1.0);
+    let diff = null - prof.min_nll;
+    let raw_q = if diff > nll_tol { 2.0 * diff } else { 0.0 };
     let (q0, z) = if opts.uncapped {
         if raw_q > 0.0 {
             let sign = if prof.best_r < mu0 { -1.0 } else { 1.0 };
@@ -1179,20 +1227,34 @@ pub fn significance_with(
     })
 }
 
+/// Fallible profile-likelihood significance of r > 0 (Z >= 0), returning `Err` on failure
+/// instead of silently falling back to `Z = 0, p = 0.5` (`EXT-20`).
+pub fn try_significance(
+    model: &Model,
+    expected: bool,
+    expect_signal: f64,
+    log: &dyn Fn(&str),
+) -> Result<Significance, String> {
+    let opts = SignificanceOptions {
+        expected,
+        expect_signal,
+        ..SignificanceOptions::default()
+    };
+    significance_with(model, &opts, log)
+}
+
 /// Profile-likelihood significance of r > 0 (Z >= 0). `expected`: on the Asimov dataset with r = `expect_signal`
 /// and nominal nuisances (Combine's `-t -1 --expectSignal`).
+///
+/// Backward-compatible wrapper around [`try_significance`] that returns a zero-significance
+/// fallback on error; prefer [`try_significance`] or [`significance_with`] when error propagation is desired.
 pub fn significance(
     model: &Model,
     expected: bool,
     expect_signal: f64,
     log: &dyn Fn(&str),
 ) -> Significance {
-    let opts = SignificanceOptions {
-        expected,
-        expect_signal,
-        ..SignificanceOptions::default()
-    };
-    significance_with(model, &opts, log).unwrap_or(Significance {
+    try_significance(model, expected, expect_signal, log).unwrap_or(Significance {
         significance: 0.0,
         q0: 0.0,
         best_r: 0.0,

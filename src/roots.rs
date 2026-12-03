@@ -12,10 +12,24 @@ pub fn brentq(
     rtol: f64,
     maxiter: usize,
 ) -> Result<f64, String> {
+    if !a.is_finite() || !b.is_finite() {
+        return Err(format!("brentq: non-finite bracket endpoints [{a}, {b}]"));
+    }
     let (mut xpre, mut xcur) = (a, b);
     let (mut xblk, mut fblk, mut spre, mut scur) = (0.0, 0.0, 0.0, 0.0);
     let mut fpre = f(xpre);
+    if fpre.is_nan() {
+        return Err(format!("brentq: NaN evaluation f({xpre}) = {fpre}"));
+    }
     let mut fcur = f(xcur);
+    if fcur.is_nan() {
+        return Err(format!("brentq: NaN evaluation f({xcur}) = {fcur}"));
+    }
+    if !fpre.is_finite() && !fcur.is_finite() {
+        return Err(format!(
+            "brentq: both bracket evaluations non-finite (f({a}) = {fpre}, f({b}) = {fcur})"
+        ));
+    }
     if fpre == 0.0 {
         return Ok(xpre);
     }
@@ -27,6 +41,7 @@ pub fn brentq(
             "f(a) and f(b) must have different signs (f({a}) = {fpre}, f({b}) = {fcur})"
         ));
     }
+    let mut had_finite_bracket = fpre.is_finite() && fcur.is_finite();
     for _ in 0..maxiter {
         if fpre != 0.0 && fcur != 0.0 && fpre.is_sign_negative() != fcur.is_sign_negative() {
             // the root lies between xpre and xcur: xpre becomes the other end of the bracket
@@ -34,6 +49,9 @@ pub fn brentq(
             fblk = fpre;
             spre = xcur - xpre;
             scur = spre;
+        }
+        if fblk.is_finite() && fcur.is_finite() {
+            had_finite_bracket = true;
         }
         if fblk.abs() < fcur.abs() {
             // keep the best point in xcur
@@ -47,11 +65,20 @@ pub fn brentq(
 
         let delta = (xtol + rtol * xcur.abs()) / 2.0;
         let sbis = (xblk - xcur) / 2.0;
-        if fcur == 0.0 || sbis.abs() < delta {
+        if fcur == 0.0 {
+            return Ok(xcur);
+        }
+        if sbis.abs() < delta {
+            if !fcur.is_finite() || !fblk.is_finite() {
+                return Err(format!(
+                    "brentq: bracket collapsed onto non-finite wall at x = {xcur} (f = {fcur}, fblk = {fblk})"
+                ));
+            }
             return Ok(xcur);
         }
 
-        if spre.abs() > delta && fcur.abs() < fpre.abs() {
+        let all_finite = fpre.is_finite() && fcur.is_finite() && fblk.is_finite();
+        if all_finite && spre.abs() > delta && fcur.abs() < fpre.abs() {
             let stry = if xpre == xblk {
                 // interpolate (secant)
                 -fcur * (xcur - xpre) / (fcur - fpre)
@@ -61,7 +88,7 @@ pub fn brentq(
                 let dblk = (fblk - fcur) / (xblk - xcur);
                 -fcur * (fblk * dblk - fpre * dpre) / (dblk * dpre * (fblk - fpre))
             };
-            if 2.0 * stry.abs() < spre.abs().min(3.0 * sbis.abs() - delta) {
+            if stry.is_finite() && 2.0 * stry.abs() < spre.abs().min(3.0 * sbis.abs() - delta) {
                 // a good short step
                 spre = scur;
                 scur = stry;
@@ -70,7 +97,7 @@ pub fn brentq(
                 scur = sbis;
             }
         } else {
-            // bisect
+            // bisect (also forced while shrinking away from a +-inf domain wall)
             spre = sbis;
             scur = sbis;
         }
@@ -82,7 +109,16 @@ pub fn brentq(
         } else {
             xcur += if sbis > 0.0 { delta } else { -delta };
         }
+        if !xcur.is_finite() {
+            return Err(format!("brentq: non-finite iterate x = {xcur}"));
+        }
         fcur = f(xcur);
+        if fcur.is_nan() {
+            return Err(format!("brentq: NaN evaluation f({xcur}) = {fcur}"));
+        }
+        if !fcur.is_finite() && (had_finite_bracket || fcur.is_sign_negative() == fpre.is_sign_negative()) {
+            return Err(format!("brentq: non-finite evaluation f({xcur}) = {fcur}"));
+        }
     }
     Err(format!(
         "brentq: no convergence in {maxiter} iterations (last x {xcur})"

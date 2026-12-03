@@ -139,9 +139,9 @@ pub fn robust_hesse(
         .into_par_iter()
         .map(|a| {
             let mut out = [0.0; 3];
-            for k in 0..3 {
-                if stencils[a].points[k] != 0.0 {
-                    out[k] = value(a, stencils[a].points[k], None);
+            for (slot, &pt) in out.iter_mut().zip(&stencils[a].points) {
+                if pt != 0.0 {
+                    *slot = value(a, pt, None);
                 }
             }
             out

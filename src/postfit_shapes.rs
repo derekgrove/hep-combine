@@ -815,7 +815,7 @@ pub fn compute_postfit_shapes_from_fits(
     let channels = resolve_channel_edges(model, bin_edges)?;
     let mut stages = Vec::new();
     if options.include_prefit {
-        let prefit_point = model.with_value(&model.initial, &model.poi, 1.0);
+        let prefit_point = model.initial.clone();
         let prior = prior_covariance(model);
         stages.push(build_stage_shapes(
             model,
@@ -900,11 +900,19 @@ pub fn compute_postfit_shapes(
                 .into(),
         );
     }
-    let poi = model.poi.clone();
+    let b_only_fixed: Vec<(String, f64)> = if model.pois.is_empty() {
+        vec![(model.poi.clone(), 0.0)]
+    } else {
+        model
+            .pois
+            .iter()
+            .map(|&idx| (model.names[idx].clone(), 0.0))
+            .collect()
+    };
     let fit_b = if options.include_fit_b || options.include_fit_s {
         // Also run B-only when fit_s is requested so we can warm-start S+B from B-only (matching FitDiagnostics)
-        log("postfit_shapes: background-only fit (r = 0):");
-        Some(fit(model, &[(poi.clone(), 0.0)], None, log)?)
+        log("postfit_shapes: background-only fit (all POIs = 0):");
+        Some(fit(model, &b_only_fixed, None, log)?)
     } else {
         None
     };

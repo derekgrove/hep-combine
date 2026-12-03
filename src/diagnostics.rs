@@ -22,7 +22,7 @@ use serde_json::{json, Map, Value};
 use statrs::distribution::{ChiSquared, ContinuousCDF};
 
 use crate::fit::{fit, FitResult, Rng};
-use crate::model::{Coefficients, Model};
+use crate::model::Model;
 use crate::pyfmt::g;
 use crate::roots::brentq;
 
@@ -37,58 +37,128 @@ pub fn delta_nll_95() -> f64 {
 }
 
 /// d(yield of cell c) / d(parameter k): cells x parameters.
+///
+/// Always differentiates `model.cell_yields` numerically (central differences with one-sided
+/// fallback at domain boundaries) so multi-POI models, physics-model `yield_exprs`, templates,
+/// formula `rateParam`s, and per-process `cell_stats` are all handled consistently.
 pub fn jacobian(model: &Model, params: &[f64]) -> DMatrix<f64> {
-    if !model.templates.is_empty() || !model.formulas.is_empty() || !model.cell_stats.is_empty() {
-        // central differences of the yields: the structure below covers lnN, rateParams and r only
-        let mut j = DMatrix::zeros(model.cells.len(), model.names.len());
-        for k in 0..model.names.len() {
-            let h = 1e-5;
-            let (mut up, mut dn) = (params.to_vec(), params.to_vec());
-            up[k] += h;
-            dn[k] -= h;
-            let (a, b) = (model.cell_yields(&up), model.cell_yields(&dn));
-            for c in 0..model.cells.len() {
-                j[(c, k)] = (a[c] - b[c]) / (2.0 * h);
+    let n_cells = model.cells.len();
+    let n_params = model.names.len();
+    let mut j = DMatrix::zeros(n_cells, n_params);
+    let base = model.cell_yields(params);
+    for k in 0..n_params {
+        let h = 1e-5 * params[k].abs().max(1.0);
+        let (mut up, mut dn) = (params.to_vec(), params.to_vec());
+        up[k] = params[k] + h;
+        dn[k] = params[k] - h;
+        let a = model.cell_yields(&up);
+        let b = model.cell_yields(&dn);
+        let a_ok = a.iter().all(|v| v.is_finite());
+        let b_ok = b.iter().all(|v| v.is_finite());
+        if a_ok && b_ok {
+            let denom = up[k] - dn[k];
+            if denom > 0.0 {
+                for c in 0..n_cells {
+                    j[(c, k)] = (a[c] - b[c]) / denom;
+                }
+            }
+        } else if a_ok {
+            let denom = up[k] - params[k];
+            if denom > 0.0 {
+                for c in 0..n_cells {
+                    j[(c, k)] = (a[c] - base[c]) / denom;
+                }
+            }
+        } else if b_ok {
+            let denom = params[k] - dn[k];
+            if denom > 0.0 {
+                for c in 0..n_cells {
+                    j[(c, k)] = (base[c] - b[c]) / denom;
+                }
             }
         }
-        return j;
     }
+    j
+}
+
+/// Post-fit cell yields including each cell's share of the profiled Barlow-Beeston-lite shift
+/// `nu_i(theta) + share_i(theta) * T_b(theta) * x_hat_b(theta)`.
+///
+/// Differentiating this function with respect to the fitted parameters yields the exact linear
+/// propagation Jacobian `J_eff` that accounts for the theta-BB cross-covariance (matching the
+/// Schur-complement covariance and the toy resampling branch). For masked bins and frozen BB bins,
+/// `bb_profile` holds `x_b` constant independent of `n_obs[b]` and `theta`, so `dx_b / dtheta = 0`.
+fn profiled_cell_yields(model: &Model, params: &[f64]) -> Vec<f64> {
     let nu = model.cell_yields(params);
-    let mut j = DMatrix::zeros(model.cells.len(), model.names.len());
-    for (k, column) in model.lnn.iter().enumerate() {
-        let c = Coefficients::at(params[k]);
-        for (e, &cell) in column.cells.iter().enumerate() {
-            let slope = column.avg[e] * c.da
-                + column.halfdiff[e] * c.db
-                + column.log_hi[e] * c.dc
-                + column.log_lo[e] * c.dd;
-            j[(cell as usize, k)] = nu[cell as usize] * slope;
+    if !model.bb.iter().any(|&b| b) {
+        return nu;
+    }
+    let coeffs = model.cell_coeffs(params);
+    let nu_b = model.sum_by_bin(nu.iter().copied());
+    let (x, t) = model.bb_profile(&coeffs, &nu_b);
+    (0..nu.len())
+        .map(|i| {
+            let b = model.cell_bin[i];
+            if model.bb[b] && t[b] > 0.0 {
+                let share = (model.rel_err[i] * coeffs[i] / t[b]).powi(2);
+                nu[i] + share * t[b] * x[b]
+            } else {
+                nu[i]
+            }
+        })
+        .collect()
+}
+
+/// Effective Jacobian `d(yield_i)/d(theta_k)` for linear uncertainty propagation given parameter
+/// covariance `cov`. Skips fixed/zero-variance columns (`cov[(k, k)] <= 0`) and, for post-fit
+/// yields (`!prefit`), includes the profiled Barlow-Beeston-lite response `dx_hat_b / dtheta`.
+fn effective_jacobian(
+    model: &Model,
+    params: &[f64],
+    cov: &DMatrix<f64>,
+    prefit: bool,
+) -> DMatrix<f64> {
+    let n_cells = model.cells.len();
+    let n_params = model.names.len();
+    let mut j = DMatrix::zeros(n_cells, n_params);
+    let eval = |q: &[f64]| -> Vec<f64> {
+        if prefit {
+            model.cell_yields(q)
+        } else {
+            profiled_cell_yields(model, q)
         }
-    }
-    // d nu_c / d rp_j: the cell's yield with every rateParam at 1, times its other rateParams (right also at 0)
-    let mut unscaled_params = params.to_vec();
-    for v in &mut unscaled_params[model.n_lnn..model.n_lnn + model.n_rp] {
-        *v = 1.0;
-    }
-    let unscaled = model.cell_yields(&unscaled_params);
-    let rp = &params[model.n_lnn..model.n_lnn + model.n_rp];
-    for (r, cells) in model.rate_param_cells.iter().enumerate() {
-        for &i in cells {
-            let others: f64 = model.cell_rate_params[i]
-                .iter()
-                .filter(|&&k| k != r)
-                .map(|&k| rp[k])
-                .product();
-            j[(i, model.n_lnn + r)] = unscaled[i] * others;
+    };
+    let base = eval(params);
+    for k in 0..n_params {
+        if cov[(k, k)] <= 0.0 {
+            continue;
         }
-    }
-    let last = params.len() - 1;
-    let mut at_one = params.to_vec();
-    at_one[last] = 1.0;
-    let base = model.cell_yields(&at_one);
-    for i in 0..model.cells.len() {
-        if model.is_signal[i] {
-            j[(i, last)] = base[i];
+        let sigma = cov[(k, k)].sqrt();
+        let scale = params[k].abs().max(sigma);
+        let h = if scale > 0.0 { 1e-5 * scale } else { 1e-5 };
+        let (lo, hi) = model.bounds[k];
+        let (mut up, mut dn) = (params.to_vec(), params.to_vec());
+        up[k] = (params[k] + h).clamp(lo, hi);
+        dn[k] = (params[k] - h).clamp(lo, hi);
+        let a = if up[k] != params[k] { eval(&up) } else { base.clone() };
+        let b = if dn[k] != params[k] { eval(&dn) } else { base.clone() };
+        let a_ok = a.iter().all(|v| v.is_finite());
+        let b_ok = b.iter().all(|v| v.is_finite());
+        if a_ok && b_ok && up[k] > dn[k] {
+            let denom = up[k] - dn[k];
+            for c in 0..n_cells {
+                j[(c, k)] = (a[c] - b[c]) / denom;
+            }
+        } else if a_ok && up[k] > params[k] {
+            let denom = up[k] - params[k];
+            for c in 0..n_cells {
+                j[(c, k)] = (a[c] - base[c]) / denom;
+            }
+        } else if b_ok && params[k] > dn[k] {
+            let denom = params[k] - dn[k];
+            for c in 0..n_cells {
+                j[(c, k)] = (base[c] - b[c]) / denom;
+            }
         }
     }
     j
@@ -568,7 +638,16 @@ pub(crate) fn yields_detailed(
     let nu = model.cell_yields(params);
     let nu_b = model.sum_by_bin(nu.iter().copied());
     let (x, t) = if prefit {
-        (vec![0.0; nb], model.mc_error(&model.cell_coeffs(params)))
+        let x0: Vec<f64> = (0..nb)
+            .map(|b| {
+                if model.bb[b] {
+                    model.bb_frozen[b].unwrap_or(0.0)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        (x0, model.mc_error(&model.cell_coeffs(params)))
     } else {
         model.bb_profile(&model.cell_coeffs(params), &nu_b)
     };
@@ -634,13 +713,18 @@ pub(crate) fn yields_detailed(
             norm_central[cell_norm_idx[i]] += nu[i] + share[i] * shift[b];
         }
     }
-    // the width of each bin's MC-stat parameter
+    // the width of each bin's MC-stat parameter:
+    // - 0 when BB-lite is inactive or explicitly frozen
+    // - prior width (1 pre-fit, scale.sqrt() post-fit) for masked bins, which are unconstrained by n_obs[b]
+    // - conditional posterior width scale.sqrt() / sqrt(1 + n T^2 / mu^2) for active unmasked post-fit bins
     let s_x: Vec<f64> = (0..nb)
         .map(|b| {
-            if !model.bb[b] {
+            if !model.bb[b] || model.bb_frozen[b].is_some() {
                 0.0
             } else if prefit {
                 1.0
+            } else if model.channel_mask[b] {
+                scale.sqrt()
             } else {
                 let mu = (nu_b[b] + shift[b]).max(1e-12);
                 // (the root of the scale apart: a scale of 1 leaves the width as it is, to the bit)
@@ -782,7 +866,17 @@ pub(crate) fn yields_detailed(
                         (q[k], x)
                     };
                     let ((a, xa), (b, xb)) = (best_at(params[k] - h), best_at(params[k] + h));
-                    (0..nb).map(|bin| if b > a { (xb[bin] - xa[bin]) / (b - a) } else { 0.0 }).collect()
+                    (0..nb)
+                        .map(|bin| {
+                            if model.channel_mask[bin] || model.bb_frozen[bin].is_some() {
+                                0.0
+                            } else if b > a {
+                                (xb[bin] - xa[bin]) / (b - a)
+                            } else {
+                                0.0
+                            }
+                        })
+                        .collect()
                 })
                 .collect()
         };
@@ -837,7 +931,7 @@ pub(crate) fn yields_detailed(
             let shift_t: Vec<f64> = (0..nb)
                 .map(|b| {
                     let z = rng.normal(0.0, 1.0) * s_x[b];
-                    let best = if prefit { 0.0 } else { x[b] + slopes.iter().zip(&deviation).map(|(s, d)| s[b] * d).sum::<f64>() };
+                    let best = if prefit { x[b] } else { x[b] + slopes.iter().zip(&deviation).map(|(s, d)| s[b] * d).sum::<f64>() };
                     t_t[b] * (best + z)
                 })
                 .collect();
@@ -952,7 +1046,7 @@ pub(crate) fn yields_detailed(
             products.iter().map(|row| row.iter().map(|d| d / n).collect()).collect(),
         )
     } else {
-        let j = jacobian(model, params);
+        let j = effective_jacobian(model, params, cov, prefit);
         let jc = &j * cov;
         let cell_err = (0..nu.len())
             .map(|i| {
@@ -1141,7 +1235,14 @@ pub fn full_covariance(model: &Model, res: &FitResult) -> DMatrix<f64> {
     let n = model.names.len();
     let idx: Vec<usize> = res.names.iter().map(|name| model.index(name)).collect();
     let held: Vec<usize> = (0..res.names.len()).filter(|&a| res.at_bound.contains(&res.names[a])).collect();
-    let cov = if held.is_empty() { None } else { given(&res.covariance, &held).or_else(|| without(res, &held)) };
+    let already_zeroed = !held.is_empty()
+        && held.iter().all(|&i| res.covariance[(i, i)] == 0.0)
+        && res.covariance.iter().all(|v| v.is_finite());
+    let cov = if held.is_empty() || already_zeroed {
+        None
+    } else {
+        given(&res.covariance, &held).or_else(|| without(res, &held))
+    };
     let cov = cov.as_ref().unwrap_or(&res.covariance);
     let mut c = DMatrix::zeros(n, n);
     for (a, &i) in idx.iter().enumerate() {

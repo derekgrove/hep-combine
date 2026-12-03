@@ -786,9 +786,25 @@ nuisance edit add sig sr sig_th lnN 1.05
     )
     .unwrap();
     let exp_qt1_pmu_ref = [0.1706542969, 0.3439750671, 0.9101562500, 1.5283360481, 2.1826021671];
+    assert_eq!(lim_qt1_pmu.expected[0], 0.0, "native Pmu exp-2 must be 0.0 when s_q < 0");
+    for (i, &ref_v) in exp_qt1_pmu_ref.iter().enumerate().skip(1) {
+        assert_close(&format!("W2-O2 strong qt1 Pmu exp[{i}]"), lim_qt1_pmu.expected[i], ref_v, 7e-3, 6e-3);
+    }
+    let lim_qt1_pmu_legacy = limits_with(
+        &m_strong,
+        &LimitsOptions {
+            qtilde: true,
+            rule: LimitRule::Pmu,
+            expected_only: true,
+            legacy_pmu_compat: true,
+            ..LimitsOptions::default()
+        },
+        &quiet,
+    )
+    .unwrap();
     for (i, &ref_v) in exp_qt1_pmu_ref.iter().enumerate() {
         // Combine AsymptoticLimits stops its binary search at ~0.005 absolute / 0.5% relative step
-        assert_close(&format!("W2-O2 strong qt1 Pmu exp[{i}]"), lim_qt1_pmu.expected[i], ref_v, 7e-3, 6e-3);
+        assert_close(&format!("W2-O2 strong qt1 Pmu legacy exp[{i}]"), lim_qt1_pmu_legacy.expected[i], ref_v, 7e-3, 6e-3);
     }
 
     // Under qtilde=0 + rule=Pmu on the 2.2-sigma deficit, p_mu(0) = 0.014 < 0.05,

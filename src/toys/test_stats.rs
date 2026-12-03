@@ -202,8 +202,18 @@ pub fn evaluate_test_stat_with_nuisances(
             Ok((2.0 * (nll_mu - nll_best)).max(0.0))
         }
         TestStatKind::LhcFc => {
-            // Unified two-sided Feldman-Cousins with physical boundary hat_mu >= 0 (t_tilde_mu).
-            let m_phys = model_with_poi_lower_bound(model, poi_idx, 0.0, mu);
+            // Unified two-sided Feldman-Cousins respecting the model's physical domain:
+            // preserve negative lower bounds (e.g. kappa_lambda / Wilson coefficients) instead
+            // of hard-coding 0.0, and reject tested points outside model bounds (`REV-STAT-07.1`).
+            let (lo, hi) = model.bounds[poi_idx];
+            let phys_lo = if lo < 0.0 { lo } else { 0.0 };
+            if mu < phys_lo || mu > hi {
+                return Err(format!(
+                    "evaluate_test_stat(LHCFC): tested value {mu} for POI '{poi_name}' lies outside model bounds [{phys_lo}, {hi}]"
+                ));
+            }
+            let mut m_phys = model.clone();
+            m_phys.bounds[poi_idx].0 = phys_lo;
             let (mut nll_best, best_pt) = unconstrained_best(&m_phys, poi_idx, mu)?;
             let mut start_mu = best_pt;
             start_mu[poi_idx] = mu;
@@ -276,7 +286,7 @@ pub fn evaluate_test_stat_multi_poi(
     if poi_vals.is_empty() {
         return Err("evaluate_test_stat_multi_poi: poi_vals must not be empty".into());
     }
-    let mut m_adj = model.clone();
+    let m_adj = model.clone();
     let mut fixed_indices = Vec::with_capacity(poi_vals.len());
     for (name, val) in poi_vals {
         if !val.is_finite() {
@@ -289,12 +299,14 @@ pub fn evaluate_test_stat_multi_poi(
             .iter()
             .position(|n| n == name)
             .ok_or_else(|| format!("evaluate_test_stat_multi_poi: unknown POI '{name}'"))?;
-        // Ensure tested coordinate lies inside the unconstrained search domain.
-        if m_adj.bounds[idx].1 < *val {
-            m_adj.bounds[idx].1 = (*val * 2.0).max(*val + 1.0);
-        }
-        if m_adj.bounds[idx].0 > *val {
-            m_adj.bounds[idx].0 = *val;
+        // Reject tested points outside the model's physical domain rather than silently widening
+        // Ω per tested point (`REV-STAT-07.1`).
+        let (lo, hi) = m_adj.bounds[idx];
+        if *val < lo || *val > hi {
+            return Err(format!(
+                "evaluate_test_stat_multi_poi: tested value {} for POI '{name}' lies outside model bounds [{lo}, {hi}]",
+                *val
+            ));
         }
         fixed_indices.push(idx);
     }
@@ -485,7 +497,12 @@ pub(crate) fn fast_minimize(
 
     let mut fg = |x: &[f64]| {
         let (v, gr) = model.nll_and_grad(&expand(x));
-        (v, free.iter().map(|&i| gr[i]).collect::<Vec<f64>>())
+        let g_free: Vec<f64> = free.iter().map(|&i| gr[i]).collect();
+        if !v.is_finite() || g_free.iter().any(|c| !c.is_finite()) {
+            (f64::INFINITY, vec![0.0; free.len()])
+        } else {
+            (v, g_free)
+        }
     };
     let outcome = lbfgs::minimize(&mut fg, &x0, &bounds, &lbfgs::Options::default());
     let pt = expand(&outcome.x);

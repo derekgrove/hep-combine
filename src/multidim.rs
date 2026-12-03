@@ -921,140 +921,186 @@ pub fn multi_dim_fit(
         n_other_floating_pois,
     };
 
-    let best_poi_values: Vec<f64> = poi_indices.iter().map(|&k| best_fit.point[k]).collect();
-    let best_point0 = make_point(
-        &work_model,
-        &best_fit,
-        best_poi_values.clone(),
-        0.0,
-        -1.0,
-        opts,
-    );
-    let mut points = vec![best_point0];
+    let mut best_nll = best_fit.nll;
+    let mut final_best_pois: Vec<f64> = poi_indices.iter().map(|&k| best_fit.point[k]).collect();
+    let mut points = Vec::new();
     let mut singles_intervals = Vec::new();
     let mut contours = Vec::new();
     let mut impact = None;
     let mut grid_shape = None;
-    let mut candidate_deepest: Option<(f64, Vec<f64>)> = None;
 
-    match &opts.algo {
-        MultiDimAlgo::None => {}
-        MultiDimAlgo::Singles | MultiDimAlgo::Mus => {
-            let (ivs, extra_pts, deepest) = run_singles(&ctx, &best_fit, log)?;
-            singles_intervals = ivs;
-            points.extend(extra_pts);
-            candidate_deepest = deepest;
+    const MAX_PASSES: usize = 2;
+    for pass in 0..MAX_PASSES {
+        let best_point0 = make_point(
+            &work_model,
+            &best_fit,
+            final_best_pois.clone(),
+            0.0,
+            -1.0,
+            opts,
+        );
+        points = vec![best_point0];
+        singles_intervals.clear();
+        contours.clear();
+        impact = None;
+        grid_shape = None;
+        let mut candidate_deepest: Option<(f64, Vec<f64>)> = None;
+
+        match &opts.algo {
+            MultiDimAlgo::None => {}
+            MultiDimAlgo::Singles | MultiDimAlgo::Mus => {
+                let (ivs, extra_pts, deepest) = run_singles(&ctx, &best_fit, log)?;
+                singles_intervals = ivs;
+                points.extend(extra_pts);
+                candidate_deepest = deepest;
+            }
+            MultiDimAlgo::Grid => {
+                let (shape, extra_pts, deepest) = run_grid(&ctx, &best_fit, log)?;
+                grid_shape = Some(shape);
+                points.extend(extra_pts);
+                candidate_deepest = deepest;
+            }
+            MultiDimAlgo::Cross => {
+                let (extra_pts, deepest) = run_cross(&ctx, &best_fit, log)?;
+                points.extend(extra_pts);
+                candidate_deepest = deepest;
+            }
+            MultiDimAlgo::Contour2D => {
+                let (shape, lvls, extra_pts, deepest) = run_contour2d(&ctx, &best_fit, log)?;
+                grid_shape = Some(shape);
+                contours = lvls;
+                points.extend(extra_pts);
+                candidate_deepest = deepest;
+            }
+            MultiDimAlgo::Random => {
+                let (extra_pts, deepest) = run_random(&ctx, &best_fit, log)?;
+                points.extend(extra_pts);
+                candidate_deepest = deepest;
+            }
+            MultiDimAlgo::Fixed => {
+                let (pt, deepest) = run_fixed(&ctx, &best_fit, &opts.fixed_point)?;
+                points.push(pt);
+                candidate_deepest = deepest;
+            }
+            MultiDimAlgo::FromFile(rows) => {
+                let (extra_pts, deepest) = run_from_file(&ctx, &best_fit, rows)?;
+                points.extend(extra_pts);
+                candidate_deepest = deepest;
+            }
+            MultiDimAlgo::Impact(nuis_name) => {
+                let (imp_entry, extra_pts, deepest) = run_impact(&ctx, &best_fit, nuis_name, log)?;
+                impact = Some(imp_entry);
+                points.extend(extra_pts);
+                candidate_deepest = deepest;
+            }
         }
-        MultiDimAlgo::Grid => {
-            let (shape, extra_pts, deepest) = run_grid(&ctx, &best_fit, log)?;
-            grid_shape = Some(shape);
-            points.extend(extra_pts);
-            candidate_deepest = deepest;
+
+        // Check whether any scanned point discovered a strictly deeper minimum than the current global fit
+        let mut found_deeper = false;
+        if let Some((deep_nll, deep_full_point)) = candidate_deepest {
+            if deep_nll.is_finite() && deep_nll < best_nll - DEEPER_MIN_TOL {
+                found_deeper = true;
+                let init_nll = best_nll;
+                let deep_pois: Vec<f64> = poi_indices.iter().map(|&k| deep_full_point[k]).collect();
+                let mut updated_fit: Option<FitResult> = None;
+                if !opts.skip_initial_fit && !opts.fast_scan {
+                    if let Ok(polished) = fit_with(
+                        &work_model,
+                        &base_fixed,
+                        Some(&deep_full_point),
+                        opts.tolerance,
+                        opts.max_newton,
+                        &crate::quiet,
+                    ) {
+                        if polished.nll.is_finite() && polished.nll <= deep_nll {
+                            updated_fit = Some(polished);
+                        }
+                    }
+                }
+                if let Some(polished) = updated_fit {
+                    best_nll = polished.nll;
+                    final_best_pois = poi_indices.iter().map(|&k| polished.point[k]).collect();
+                    best_fit = polished;
+                } else {
+                    best_nll = deep_nll;
+                    final_best_pois = deep_pois;
+                    best_fit.nll = deep_nll;
+                    best_fit.point = deep_full_point;
+                }
+                let msg = format!(
+                    "deeper minimum found during {} scan (NLL {:.6} vs initial {:.6}, improvement {:.6}); updated global minimum and re-zeroed delta_nll",
+                    opts.algo.name(),
+                    best_nll,
+                    init_nll,
+                    init_nll - best_nll
+                );
+                log(&format!("WARNING: {msg}"));
+                warnings.push(msg);
+
+                // Recompute derived intervals/contours/crossings/impacts from the updated minimum
+                // so singles_intervals / contours / impact are never stale (`REV-STAT-04`).
+                let needs_rerun = matches!(
+                    opts.algo,
+                    MultiDimAlgo::Singles
+                        | MultiDimAlgo::Mus
+                        | MultiDimAlgo::Contour2D
+                        | MultiDimAlgo::Cross
+                        | MultiDimAlgo::Impact(_)
+                );
+                if needs_rerun && pass + 1 < MAX_PASSES {
+                    continue;
+                }
+
+                // Refresh row 0 and re-reference all subsequent delta_nll / quantile_expected values
+                // without silently clamping negative delta_nll to zero (`EXT-15`).
+                points[0] = make_point(
+                    &work_model,
+                    &best_fit,
+                    final_best_pois.clone(),
+                    0.0,
+                    -1.0,
+                    opts,
+                );
+                let ndof = poi_names.len() + n_other_floating_pois;
+                let is_chi2_p_algo = matches!(
+                    opts.algo,
+                    MultiDimAlgo::Grid
+                        | MultiDimAlgo::Random
+                        | MultiDimAlgo::Fixed
+                        | MultiDimAlgo::FromFile(_)
+                        | MultiDimAlgo::Contour2D
+                );
+                for pt in points.iter_mut().skip(1) {
+                    if pt.nll.is_finite() {
+                        pt.delta_nll = pt.nll - best_nll;
+                        if is_chi2_p_algo && pt.converged {
+                            pt.quantile_expected = chi2_pvalue(2.0 * pt.delta_nll, ndof);
+                        }
+                    }
+                }
+            }
         }
-        MultiDimAlgo::Cross => {
-            let (extra_pts, deepest) = run_cross(&ctx, &best_fit, log)?;
-            points.extend(extra_pts);
-            candidate_deepest = deepest;
-        }
-        MultiDimAlgo::Contour2D => {
-            let (shape, lvls, extra_pts, deepest) = run_contour2d(&ctx, &best_fit, log)?;
-            grid_shape = Some(shape);
-            contours = lvls;
-            points.extend(extra_pts);
-            candidate_deepest = deepest;
-        }
-        MultiDimAlgo::Random => {
-            let (extra_pts, deepest) = run_random(&ctx, &best_fit, log)?;
-            points.extend(extra_pts);
-            candidate_deepest = deepest;
-        }
-        MultiDimAlgo::Fixed => {
-            let (pt, deepest) = run_fixed(&ctx, &best_fit, &opts.fixed_point)?;
-            points.push(pt);
-            candidate_deepest = deepest;
-        }
-        MultiDimAlgo::FromFile(rows) => {
-            let (extra_pts, deepest) = run_from_file(&ctx, &best_fit, rows)?;
-            points.extend(extra_pts);
-            candidate_deepest = deepest;
-        }
-        MultiDimAlgo::Impact(nuis_name) => {
-            let (imp_entry, extra_pts, deepest) = run_impact(&ctx, &best_fit, nuis_name, log)?;
-            impact = Some(imp_entry);
-            points.extend(extra_pts);
-            candidate_deepest = deepest;
+        if !found_deeper {
+            break;
         }
     }
 
-    // Check whether any scanned point discovered a strictly deeper minimum than the initial global fit
-    let mut best_nll = best_fit.nll;
-    let mut final_best_pois = best_poi_values;
-    if let Some((deep_nll, deep_full_point)) = candidate_deepest {
-        if deep_nll.is_finite() && deep_nll < best_nll - DEEPER_MIN_TOL {
-            let init_nll = best_nll;
-            let deep_pois: Vec<f64> = poi_indices.iter().map(|&k| deep_full_point[k]).collect();
-            let mut updated_fit: Option<FitResult> = None;
-            if !opts.skip_initial_fit && !opts.fast_scan {
-                if let Ok(polished) = fit_with(
-                    &work_model,
-                    &base_fixed,
-                    Some(&deep_full_point),
-                    opts.tolerance,
-                    opts.max_newton,
-                    &crate::quiet,
-                ) {
-                    if polished.nll.is_finite() && polished.nll <= deep_nll + 1e-7 {
-                        updated_fit = Some(polished);
-                    }
-                }
-            }
-            if let Some(polished) = updated_fit {
-                best_nll = polished.nll;
-                final_best_pois = poi_indices.iter().map(|&k| polished.point[k]).collect();
-                best_fit = polished;
-            } else {
-                best_nll = deep_nll;
-                final_best_pois = deep_pois;
-                best_fit.nll = deep_nll;
-                best_fit.point = deep_full_point;
-            }
-            let msg = format!(
-                "deeper minimum found during {} scan (NLL {:.6} vs initial {:.6}, improvement {:.6}); updated global minimum and re-zeroed delta_nll",
-                opts.algo.name(),
-                best_nll,
-                init_nll,
-                init_nll - best_nll
-            );
-            log(&format!("WARNING: {msg}"));
-            warnings.push(msg);
-
-            // Refresh row 0 and re-zero all subsequent delta_nll / quantile_expected values
-            points[0] = make_point(
-                &work_model,
-                &best_fit,
-                final_best_pois.clone(),
-                0.0,
-                -1.0,
-                opts,
-            );
-            let ndof = poi_names.len() + n_other_floating_pois;
-            let is_chi2_p_algo = matches!(
-                opts.algo,
-                MultiDimAlgo::Grid
-                    | MultiDimAlgo::Random
-                    | MultiDimAlgo::Fixed
-                    | MultiDimAlgo::FromFile(_)
-                    | MultiDimAlgo::Contour2D
-            );
-            for pt in points.iter_mut().skip(1) {
-                if pt.nll.is_finite() {
-                    pt.delta_nll = (pt.nll - best_nll).max(0.0);
-                    if is_chi2_p_algo && pt.converged {
-                        pt.quantile_expected = chi2_pvalue(2.0 * pt.delta_nll, ndof);
-                    }
-                }
-            }
+    // Warn if any scanned point still lies strictly below the reported global minimum (`EXT-15`).
+    let mut neg_count = 0usize;
+    let mut min_dnll = 0.0_f64;
+    for pt in points.iter().skip(1) {
+        if pt.delta_nll.is_finite() && pt.delta_nll < -DEEPER_MIN_TOL {
+            neg_count += 1;
+            min_dnll = min_dnll.min(pt.delta_nll);
         }
+    }
+    if neg_count > 0 {
+        let msg = format!(
+            "{neg_count} scan point(s) dropped below the reported global minimum (min delta_nll = {:.6}); best fit may not be global",
+            min_dnll
+        );
+        log(&format!("WARNING: {msg}"));
+        warnings.push(msg);
     }
 
     Ok(MultiDimResult {
@@ -1433,7 +1479,7 @@ struct PointEval<'a> {
 fn make_point_from_eval(ctx: &EvalContext<'_>, ev: PointEval<'_>) -> MultiDimPoint {
     let tracked = extract_tracked(ctx.model, ev.full_point, ev.fit_res, ctx.opts);
     let delta_nll = if ev.nll.is_finite() {
-        (ev.nll - ev.best_nll).max(0.0)
+        ev.nll - ev.best_nll
     } else {
         f64::NAN
     };

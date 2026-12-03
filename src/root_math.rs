@@ -37,6 +37,9 @@ fn lgam(x: f64) -> f64 {
     const A: [f64; 5] = [8.11614167470508450300E-4, -5.95061904284301438324E-4, 7.93650340457716943945E-4, -2.77777777730099687205E-3, 8.33333333333331927722E-2];
     const B: [f64; 6] = [-1.37825152569120859100E3, -3.88016315134637840924E4, -3.31612992738871184744E5, -1.16237097492762307383E6, -1.72173700820839662146E6, -8.53555664245765465627E5];
     const C: [f64; 6] = [-3.51815701436523470549E2, -1.70642106651881159223E4, -2.20528590553854454839E5, -1.13933444367982507207E6, -2.53252307177582951285E6, -2.01889141433532773231E6];
+    if x.is_nan() {
+        return f64::NAN;
+    }
     if x >= f64::INFINITY {
         return f64::INFINITY;
     }
@@ -82,25 +85,40 @@ fn lgam(x: f64) -> f64 {
 
 /// The regularised lower incomplete gamma function P(a, x).
 fn igam(a: f64, x: f64) -> f64 {
+    if a.is_nan() || x.is_nan() {
+        return f64::NAN;
+    }
     if a <= 0.0 {
         return 1.0;
     }
     if x <= 0.0 {
         return 0.0;
     }
+    if x.is_infinite() {
+        return 1.0;
+    }
+    if a.is_infinite() {
+        return 0.0;
+    }
     if x > 1.0 && x > a {
         return 1.0 - igamc(a, x);
     }
     let ax = a.mul_add(x.ln(), -x) - lgam(a);
+    if !ax.is_finite() {
+        return if ax.is_nan() { f64::NAN } else { 0.0 };
+    }
     if ax < -MAXLOG {
         return 0.0;
     }
     let ax = ax.exp();
     let (mut r, mut c, mut ans) = (a, 1.0, 1.0);
-    loop {
+    for _ in 0..10_000 {
         r += 1.0;
         c *= x / r;
         ans += c;
+        if !ans.is_finite() || !c.is_finite() {
+            return f64::NAN;
+        }
         if c / ans <= MACHEP {
             break;
         }
@@ -110,16 +128,28 @@ fn igam(a: f64, x: f64) -> f64 {
 
 /// The regularised upper incomplete gamma function Q(a, x) = 1 - P(a, x).
 fn igamc(a: f64, x: f64) -> f64 {
+    if a.is_nan() || x.is_nan() {
+        return f64::NAN;
+    }
     if a <= 0.0 {
         return 0.0;
     }
     if x <= 0.0 {
         return 1.0;
     }
+    if x.is_infinite() {
+        return 0.0;
+    }
+    if a.is_infinite() {
+        return 1.0;
+    }
     if x < 1.0 || x < a {
         return 1.0 - igam(a, x);
     }
     let ax = a.mul_add(x.ln(), -x) - lgam(a);
+    if !ax.is_finite() {
+        return if ax.is_nan() { f64::NAN } else { 0.0 };
+    }
     if ax < -MAXLOG {
         return 0.0;
     }
@@ -130,7 +160,7 @@ fn igamc(a: f64, x: f64) -> f64 {
     let mut c = 0.0;
     let (mut pkm2, mut qkm2, mut pkm1, mut qkm1) = (1.0, x, x + 1.0, z * x);
     let mut ans = pkm1 / qkm1;
-    loop {
+    for _ in 0..10_000 {
         c += 1.0;
         y += 1.0;
         z += 2.0;
@@ -154,6 +184,9 @@ fn igamc(a: f64, x: f64) -> f64 {
             pkm1 *= BIGINV;
             qkm2 *= BIGINV;
             qkm1 *= BIGINV;
+        }
+        if !t.is_finite() {
+            return f64::NAN;
         }
         if t <= MACHEP {
             break;
@@ -204,6 +237,9 @@ fn ndtri(y0: f64) -> f64 {
 /// The x for which Q(a, x) = y0 (Cephes `igami`: Newton steps from the Wilson-Hilferty approximation, then interval
 /// halving if they do not converge).
 fn igami(a: f64, y0: f64) -> f64 {
+    if !a.is_finite() || !y0.is_finite() {
+        return f64::NAN;
+    }
     if a <= 0.0 || y0 >= 1.0 {
         return 0.0;
     }
@@ -249,15 +285,24 @@ fn igami(a: f64, y0: f64) -> f64 {
         if x <= 0.0 {
             x = 1.0;
         }
-        while x0 == f64::MAX {
+        for _ in 0..1024 {
             x *= 1.0 + d;
+            if !x.is_finite() {
+                return f64::NAN;
+            }
             y = igamc(a, x);
+            if !y.is_finite() {
+                return f64::NAN;
+            }
             if y < y0 {
                 x0 = x;
                 yl = y;
                 break;
             }
             d += d;
+        }
+        if x0 == f64::MAX {
+            return f64::NAN;
         }
     }
     d = 0.5;
@@ -382,6 +427,9 @@ pub fn poisson_errors(contents: &[f64]) -> Vec<(f64, f64)> {
     contents
         .iter()
         .map(|&c| {
+            if !c.is_finite() {
+                return (f64::NAN, f64::NAN);
+            }
             let n = c.trunc();
             if n < 0.0 {
                 normal = true;
