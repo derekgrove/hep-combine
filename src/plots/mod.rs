@@ -12,6 +12,7 @@ pub mod contour;
 pub mod gof;
 mod grid;
 pub mod scan;
+pub mod toys;
 mod viridis;
 
 pub use contour::{plot_contour_2d, ContourPlotOptions, ContourPlotResult, PlottedContour};
@@ -20,6 +21,7 @@ pub use scan::{
     analyze_scan, plot_scan, BreakdownComponent, Crossing, LevelInterval, LineStyle, ScanCurve,
     ScanPlotOptions, ScanPlotResult, ScanSummary,
 };
+pub use toys::{plot_hypo_test, ToyPlotOptions};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
