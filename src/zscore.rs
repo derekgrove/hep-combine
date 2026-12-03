@@ -11,12 +11,16 @@
 //!
 //! The saturated chi-square of a bin is 2 (b - n + n log(n / b)), the Poisson deviance; the total is its sum.
 
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::OnceLock;
 
 use nalgebra::DMatrix;
+use serde_json::{json, Map, Value};
 use statrs::function::gamma::{gamma_lr, gamma_ur};
 
 use crate::diagnostics::Diagnostics;
+use crate::pyfmt::g;
 use crate::stats::norm_isf;
 
 /// The normalised Hermite function of order n at x (He_n(x) / sqrt(n! sqrt(2 pi))), by its recurrence (NumPy's
@@ -219,6 +223,439 @@ pub fn table(result: &ZScores, top: Option<usize>) -> String {
         result.saturated_chi2, result.ndof_bins
     ));
     lines.join("\n")
+}
+
+// ---- Goodness-of-Fit (GoF) JSON aggregator (`combineTool.py -M CollectGoodnessOfFit`) ----
+
+/// Empirical quantiles of a Goodness-of-Fit toy test-statistic distribution.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GofQuantiles {
+    /// 2.5% quantile (-2 sigma).
+    pub q025: f64,
+    /// 16% quantile (-1 sigma).
+    pub q16: f64,
+    /// 50% quantile (median).
+    pub q50: f64,
+    /// 84% quantile (+1 sigma).
+    pub q84: f64,
+    /// 97.5% quantile (+2 sigma).
+    pub q975: f64,
+}
+
+impl GofQuantiles {
+    /// Compute linearly interpolated empirical quantiles from `samples`. Returns `None` if `samples` is empty.
+    pub fn from_samples(samples: &[f64]) -> Option<Self> {
+        if samples.is_empty() {
+            return None;
+        }
+        let mut sorted: Vec<f64> = samples.iter().copied().filter(|v| v.is_finite()).collect();
+        if sorted.is_empty() {
+            return None;
+        }
+        sorted.sort_by(f64::total_cmp);
+        Some(GofQuantiles {
+            q025: quantile_sorted(&sorted, 0.025),
+            q16: quantile_sorted(&sorted, 0.16),
+            q50: quantile_sorted(&sorted, 0.50),
+            q84: quantile_sorted(&sorted, 0.84),
+            q975: quantile_sorted(&sorted, 0.975),
+        })
+    }
+
+    /// Serialize to JSON (`{"0.025": .., "0.16": .., "0.5": .., "0.84": .., "0.975": ..}`).
+    pub fn to_json(&self) -> Value {
+        json!({
+            "0.025": gof_json_num(self.q025),
+            "0.16": gof_json_num(self.q16),
+            "0.5": gof_json_num(self.q50),
+            "0.84": gof_json_num(self.q84),
+            "0.975": gof_json_num(self.q975),
+        })
+    }
+}
+
+/// Goodness-of-Fit summary compatible with `combineTool.py -M CollectGoodnessOfFit` (`gof.json`) and `plotGof.py`.
+///
+/// The emitted JSON preserves Combine's exact schema:
+/// ```json
+/// {
+///   "125.0": {
+///     "obs": [142.8],
+///     "toy": [118.4, 131.2, 149.7],
+///     "p": 0.3333333333333333,
+///     "p_err": 0.2721655269759087,
+///     "algo": "saturated",
+///     "n_toys": 3,
+///     "n_dropped": 0,
+///     "quantiles": {"0.025": ..., "0.16": ..., "0.5": ..., "0.84": ..., "0.975": ...}
+///   }
+/// }
+/// ```
+/// while [`GofSummary::from_json`] seamlessly reads both Combine's minimal `gof.json` (containing only `"obs"`,
+/// `"toy"`, and optionally `"p"`) and `combine-fit`'s enriched format.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GofSummary {
+    /// Mass hypothesis (`mh`, Combine's default `120.0`).
+    pub mass: f64,
+    /// Test-statistic algorithm name (`"saturated"`, `"KS"`, `"AD"`).
+    pub algo: String,
+    /// Observed test-statistic value $t_{\mathrm{obs}}$.
+    pub obs: f64,
+    /// Valid toy test-statistic values $\{t_k\}$ (excluding failed toys with $t_k < -0.5$ or non-finite values,
+    /// matching `CollectGoodnessOfFit`).
+    pub toys: Vec<f64>,
+    /// Number of failed/unphysical toy entries filtered out ($t_k < -0.5$ or non-finite).
+    pub n_dropped: usize,
+    /// Empirical tail probability $p = N(t_k \ge t_{\mathrm{obs}}) / N_{\mathrm{toys}}$ (`None` when `toys` is empty,
+    /// avoiding `CollectGoodnessOfFit`'s `ZeroDivisionError`).
+    pub p_value: Option<f64>,
+    /// Binomial standard error $\sqrt{p(1-p)/N_{\mathrm{toys}}}$ (`None` when `toys` is empty).
+    pub p_value_err: Option<f64>,
+    /// Empirical quantiles of `toys` (`None` when `toys` is empty).
+    pub quantiles: Option<GofQuantiles>,
+}
+
+impl GofSummary {
+    /// Construct a `GofSummary` from an observed test statistic and raw toy values, filtering failed toys
+    /// (`t < -0.5` or non-finite, matching Combine's `CollectGoodnessOfFit`).
+    pub fn new(mass: f64, algo: impl Into<String>, obs: f64, raw_toys: &[f64]) -> Self {
+        let mut toys = Vec::with_capacity(raw_toys.len());
+        let mut n_dropped = 0usize;
+        for &t in raw_toys {
+            if t.is_finite() && t >= -0.5 {
+                toys.push(t);
+            } else {
+                n_dropped += 1;
+            }
+        }
+        let mut summary = GofSummary {
+            mass,
+            algo: algo.into(),
+            obs,
+            toys,
+            n_dropped,
+            p_value: None,
+            p_value_err: None,
+            quantiles: None,
+        };
+        summary.recompute();
+        summary
+    }
+
+    /// Append an additional batch of raw toy evaluations and recompute `p_value`, `p_value_err`, and `quantiles`.
+    pub fn merge(&mut self, more_toys: &[f64]) {
+        for &t in more_toys {
+            if t.is_finite() && t >= -0.5 {
+                self.toys.push(t);
+            } else {
+                self.n_dropped += 1;
+            }
+        }
+        self.recompute();
+    }
+
+    /// Recompute `p_value`, `p_value_err`, and `quantiles` from `obs` and `toys`.
+    pub fn recompute(&mut self) {
+        if self.toys.is_empty() || !self.obs.is_finite() {
+            self.p_value = None;
+            self.p_value_err = None;
+        } else {
+            let n = self.toys.len() as f64;
+            let tail = self.toys.iter().filter(|&&t| t >= self.obs).count() as f64;
+            let p = tail / n;
+            self.p_value = Some(p);
+            self.p_value_err = Some((p * (1.0 - p) / n).max(0.0).sqrt());
+        }
+        self.quantiles = GofQuantiles::from_samples(&self.toys);
+    }
+
+    /// Aggregate `(mass, i_toy, limit)` rows as emitted by `GoodnessOfFit` `limit` trees:
+    /// `i_toy <= 0` gives the observed value and `i_toy > 0` gives toys (filtering `limit < -0.5`).
+    pub fn collect_from_rows(
+        rows: &[(f64, i32, f64)],
+        algo: impl Into<String>,
+    ) -> Result<Vec<Self>, String> {
+        let algo = algo.into();
+        // Group by mass key string (preserving ascending mass order).
+        let mut by_mass: BTreeMap<u64, (f64, Option<f64>, Vec<f64>)> = BTreeMap::new();
+        for &(mass, i_toy, val) in rows {
+            if !mass.is_finite() {
+                return Err("CollectGoodnessOfFit: non-finite mass value".into());
+            }
+            let key = mass.to_bits();
+            let entry = by_mass
+                .entry(key)
+                .or_insert_with(|| (mass, None, Vec::new()));
+            if i_toy <= 0 {
+                if val.is_finite() {
+                    entry.1 = Some(val);
+                }
+            } else {
+                entry.2.push(val);
+            }
+        }
+        let mut out = Vec::new();
+        for (_, (mass, obs, toys)) in by_mass {
+            let obs = obs.ok_or_else(|| {
+                format!(
+                    "CollectGoodnessOfFit: missing observed entry (iToy <= 0) for mass {}",
+                    format_mass_key(mass)
+                )
+            })?;
+            out.push(GofSummary::new(mass, algo.clone(), obs, &toys));
+        }
+        out.sort_by(|a, b| a.mass.total_cmp(&b.mass));
+        Ok(out)
+    }
+
+    /// Stringified mass key matching Combine's `str(float(mh))` (`125.0` -> `"125.0"`).
+    pub fn mass_key(&self) -> String {
+        format_mass_key(self.mass)
+    }
+
+    /// Serialize this mass point's inner JSON object (suitable as a value inside `gof.json`).
+    pub fn entry_to_json(&self) -> Value {
+        let mut m = Map::new();
+        m.insert("obs".into(), json!([gof_json_num(self.obs)]));
+        m.insert(
+            "toy".into(),
+            Value::Array(self.toys.iter().copied().map(gof_json_num).collect()),
+        );
+        m.insert(
+            "p".into(),
+            self.p_value.map(gof_json_num).unwrap_or(Value::Null),
+        );
+        m.insert(
+            "p_err".into(),
+            self.p_value_err.map(gof_json_num).unwrap_or(Value::Null),
+        );
+        m.insert("algo".into(), json!(self.algo));
+        m.insert("n_toys".into(), json!(self.toys.len()));
+        m.insert("n_dropped".into(), json!(self.n_dropped));
+        if let Some(q) = &self.quantiles {
+            m.insert("quantiles".into(), q.to_json());
+        }
+        Value::Object(m)
+    }
+
+    /// Serialize as a full top-level `gof.json` object keyed by `self.mass_key()`.
+    pub fn to_json(&self) -> Value {
+        let mut root = Map::new();
+        root.insert(self.mass_key(), self.entry_to_json());
+        Value::Object(root)
+    }
+
+    /// Parse a single mass point from a `gof.json` `Value` (either top-level `{mass: {...}}` or a bare entry object).
+    /// When `mass` is `None`, selects the sole mass entry in the file (or errors if multiple exist).
+    pub fn from_json(value: &Value, mass: Option<&str>) -> Result<Self, String> {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| "gof.json: top-level value must be a JSON object".to_string())?;
+        // Bare entry object (has "obs" directly at top level).
+        if obj.contains_key("obs") && !obj["obs"].is_object() {
+            let m = mass
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(120.0);
+            return parse_gof_entry(m, obj);
+        }
+        let (key, entry) = match mass {
+            Some(target) => {
+                if let Some(v) = obj.get(target) {
+                    (target.to_string(), v)
+                } else if let Ok(tf) = target.parse::<f64>() {
+                    obj.iter()
+                        .find(|(k, _)| {
+                            k.parse::<f64>()
+                                .is_ok_and(|kf| (kf - tf).abs() <= 1e-6 * tf.abs().max(1.0))
+                        })
+                        .map(|(k, v)| (k.clone(), v))
+                        .ok_or_else(|| {
+                            let avail: Vec<&str> = obj.keys().map(String::as_str).collect();
+                            format!(
+                                "gof.json: mass '{target}' not found (available: {})",
+                                avail.join(", ")
+                            )
+                        })?
+                } else {
+                    let avail: Vec<&str> = obj.keys().map(String::as_str).collect();
+                    return Err(format!(
+                        "gof.json: mass '{target}' not found (available: {})",
+                        avail.join(", ")
+                    ));
+                }
+            }
+            None => {
+                if obj.is_empty() {
+                    return Err("gof.json: empty JSON object".into());
+                }
+                if obj.len() > 1 {
+                    let avail: Vec<&str> = obj.keys().map(String::as_str).collect();
+                    return Err(format!(
+                        "gof.json contains multiple masses ({}); specify which mass to read",
+                        avail.join(", ")
+                    ));
+                }
+                let (k, v) = obj.iter().next().unwrap();
+                (k.clone(), v)
+            }
+        };
+        let mass_val = key
+            .parse::<f64>()
+            .map_err(|_| format!("gof.json: mass key '{key}' is not a number"))?;
+        let entry_obj = entry
+            .as_object()
+            .ok_or_else(|| format!("gof.json: entry for mass '{key}' must be an object"))?;
+        parse_gof_entry(mass_val, entry_obj)
+    }
+
+    /// Parse all mass points from a multi-mass `gof.json` `Value`.
+    pub fn from_json_all(value: &Value) -> Result<Vec<Self>, String> {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| "gof.json: top-level value must be a JSON object".to_string())?;
+        if obj.contains_key("obs") && !obj["obs"].is_object() {
+            return Ok(vec![parse_gof_entry(120.0, obj)?]);
+        }
+        let mut out = Vec::with_capacity(obj.len());
+        for (k, v) in obj {
+            let m = k
+                .parse::<f64>()
+                .map_err(|_| format!("gof.json: mass key '{k}' is not a number"))?;
+            let entry = v
+                .as_object()
+                .ok_or_else(|| format!("gof.json: entry for mass '{k}' must be an object"))?;
+            out.push(parse_gof_entry(m, entry)?);
+        }
+        out.sort_by(|a, b| a.mass.total_cmp(&b.mass));
+        Ok(out)
+    }
+
+    /// Read one mass point from a `gof.json` file on disk.
+    pub fn read_json(path: &Path, mass: Option<&str>) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let val: Value =
+            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::from_json(&val, mass)
+    }
+
+    /// Write this `GofSummary` to `path` as pretty-printed `gof.json`.
+    pub fn write_json(&self, path: &Path) -> Result<(), String> {
+        let text = serde_json::to_string_pretty(&self.to_json())
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        std::fs::write(path, text + "\n").map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// Read all mass points from a `gof.json` file on disk.
+    pub fn read_all_json(path: &Path) -> Result<Vec<Self>, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let val: Value =
+            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::from_json_all(&val)
+    }
+
+    /// Write multiple mass points into one combined `gof.json` file.
+    pub fn write_all_json(summaries: &[Self], path: &Path) -> Result<(), String> {
+        let mut root = Map::new();
+        for s in summaries {
+            root.insert(s.mass_key(), s.entry_to_json());
+        }
+        let text = serde_json::to_string_pretty(&Value::Object(root))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        std::fs::write(path, text + "\n").map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// One-line human-readable summary.
+    pub fn summary_line(&self) -> String {
+        match (self.p_value, self.p_value_err) {
+            (Some(p), Some(e)) => format!(
+                "GoF ({}, m={}): obs = {}, toys = {}, p = {:.4} +/- {:.4}",
+                self.algo,
+                self.mass_key(),
+                g(self.obs, 4),
+                self.toys.len(),
+                p,
+                e
+            ),
+            _ => format!(
+                "GoF ({}, m={}): obs = {}, toys = {} (no p-value)",
+                self.algo,
+                self.mass_key(),
+                g(self.obs, 4),
+                self.toys.len()
+            ),
+        }
+    }
+}
+
+fn parse_gof_entry(mass: f64, obj: &Map<String, Value>) -> Result<GofSummary, String> {
+    let obs = match obj.get("obs") {
+        Some(Value::Array(arr)) => arr
+            .first()
+            .and_then(Value::as_f64)
+            .ok_or_else(|| "gof.json: 'obs' array is empty or non-numeric".to_string())?,
+        Some(Value::Number(n)) => n
+            .as_f64()
+            .ok_or_else(|| "gof.json: 'obs' is not a valid f64".to_string())?,
+        _ => return Err("gof.json: missing 'obs' field".into()),
+    };
+    let toys_val = obj.get("toy").or_else(|| obj.get("toys"));
+    let mut raw_toys = Vec::new();
+    if let Some(Value::Array(arr)) = toys_val {
+        for v in arr {
+            if let Some(x) = v.as_f64() {
+                raw_toys.push(x);
+            }
+        }
+    } else if toys_val.is_some() {
+        return Err("gof.json: 'toy' must be a JSON array".into());
+    }
+    let algo = obj
+        .get("algo")
+        .and_then(Value::as_str)
+        .unwrap_or("saturated")
+        .to_string();
+    let mut summary = GofSummary::new(mass, algo, obs, &raw_toys);
+    if let Some(d) = obj.get("n_dropped").and_then(Value::as_u64) {
+        summary.n_dropped = summary.n_dropped.max(d as usize);
+    }
+    // If the input file had no toys but explicitly stored a precomputed p-value, preserve it.
+    if summary.toys.is_empty() {
+        if let Some(p) = obj.get("p").and_then(Value::as_f64) {
+            summary.p_value = Some(p);
+        }
+        if let Some(pe) = obj.get("p_err").and_then(Value::as_f64) {
+            summary.p_value_err = Some(pe);
+        }
+    }
+    Ok(summary)
+}
+
+fn format_mass_key(mass: f64) -> String {
+    if mass.is_finite() && mass.fract() == 0.0 {
+        format!("{mass:.1}")
+    } else {
+        format!("{mass}")
+    }
+}
+
+fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
+    let n = sorted.len();
+    if n == 1 {
+        return sorted[0];
+    }
+    let pos = q.clamp(0.0, 1.0) * (n - 1) as f64;
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    let frac = pos - lo as f64;
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
+fn gof_json_num(x: f64) -> Value {
+    serde_json::Number::from_f64(x)
+        .map(Value::Number)
+        .unwrap_or(Value::Null)
 }
 
 #[cfg(test)]

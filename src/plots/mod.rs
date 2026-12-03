@@ -8,8 +8,16 @@
 
 mod axes;
 mod canvas;
+pub mod gof;
 mod grid;
+pub mod scan;
 mod viridis;
+
+pub use gof::{plot_gof, GofPlotOptions, GofPlotResult};
+pub use scan::{
+    analyze_scan, plot_scan, BreakdownComponent, Crossing, LevelInterval, LineStyle, ScanCurve,
+    ScanPlotOptions, ScanPlotResult, ScanSummary,
+};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
