@@ -2677,7 +2677,6 @@ fn significance(model: &Model, o: &Options, card_path: &str) -> Result<(), Strin
         signal_for_significance: o.signal_for_significance,
         use_minos: o.use_minos,
     };
-    let s = stats::significance_with(&m, &opts, &combine_warn_log)?;
     // Verify primary free and null fits converged honestly (`EXT-15`).
     {
         let mut m_check = m.clone();
@@ -2703,6 +2702,7 @@ fn significance(model: &Model, o: &Options, card_path: &str) -> Result<(), Strin
         }
         check_fit_quality("Significance (null fit)", &null_fit, Some(&m_check), false)?;
     }
+    let s = stats::significance_with(&m, &opts, &combine_warn_log)?;
     println!("\n -- Significance -- ");
     let stored = if o.pvalue {
         println!("p-value of background: {}", g(s.pvalue, 6));

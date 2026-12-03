@@ -897,11 +897,12 @@ big_norm rateParam CR bkg 500 [10,1000]
 #[test]
 fn ext15_unconverged_fit_in_combine_frontend_warns_and_exits_nonzero() {
     let dir = Scratch::new("ext15-unconv");
-    // Genuine mathematical saddle point: at alpha = 0, d(NLL)/d(alpha) = 0 while
-    // d^2(NLL)/d(alpha)^2 = (1 - 5/(r+20))*(-20) + 1 <= -14.0 < 0 -> strictly negative free
-    // Hessian eigenvalue ("Hessian not positive definite", converged = false) across all methods!
-    let saddle_card = dir.write(
-        "saddle.txt",
+    // Unrecoverable non-finite NLL everywhere in parameter bounds:
+    // mu(r, alpha) = r + 10 * (-10 - alpha^2) <= 20 - 100 = -80 < 0 for every (r, alpha) in bounds,
+    // so NLL = +inf everywhere (`converged = false`, `NLL is not finite`) regardless of optimizer
+    // saddle-escape or multi-start strategies.
+    let infeasible_card = dir.write(
+        "infeasible.txt",
         "\
 imax 1
 jmax 1
@@ -916,10 +917,10 @@ process      0    1
 rate         1    10
 ---
 alpha param  0.0  1.0 [-2,2]
-scale rateParam a bkg (2.0-@0*@0) alpha
+scale rateParam a bkg (-10.0-@0*@0) alpha
 ",
     );
-    let card_s = saddle_card.to_str().unwrap();
+    let card_s = infeasible_card.to_str().unwrap();
 
     for method_args in [
         &["combine", "-M", "MultiDimFit", "--algo", "none", card_s][..],
