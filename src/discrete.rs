@@ -1,1 +1,3290 @@
-//! `RooMultiPdf` discrete profiling, envelope optimization & single-command `bias-study` (`G2.06`).
+//! `RooMultiPdf` discrete profiling, envelope optimization & single-command `bias-study` (`G2.06`, `REV-STAT-13`).
+//!
+//! Built directly on top of [`crate::parametric`] and [`crate::pdfs`] with `#![forbid(unsafe_code)]`
+//! and zero duplicated likelihood or optimizer code:
+//! - [`DiscreteCandidate`], [`DiscreteSlot`], and [`DiscreteModel`] manage multi-category discrete
+//!   background model families (`RooMultiPdf`), automatically inferring candidate-exclusive shape
+//!   parameters (`own_params`) so inactive parameters are frozen during each fit (preventing flat
+//!   directions and singular Hessians) and computing CMS Combine's exact AIC-style penalty
+//!   $\Delta\mathrm{NLL}_{\text{pen}}(\vec k) = \sum_s c_s N_{\text{param}, s, k_s}$ (default $c_s = 0.5$,
+//!   corresponding to $+N_{\text{param}}$ on $2\mathrm{NLL}$).
+//! - Four envelope solvers ([`EnvelopeStrategy`]):
+//!   - [`EnvelopeStrategy::Exhaustive`]: exact enumeration over $\prod_s K_s$ combinations;
+//!   - [`EnvelopeStrategy::CoordDescent`]: CMS Combine's `CascadeMinimizer` discrete coordinate descent;
+//!   - [`EnvelopeStrategy::BranchAndBound`]: *Beyond Combine* exact branch-and-bound pruning using
+//!     provably sound per-channel uncoupled lower bounds;
+//!   - [`EnvelopeStrategy::Auto`]: `Exhaustive` for $\le 64$ combos, `BranchAndBound` for $\le 2048$,
+//!     else `CoordDescent`.
+//! - Smooth Laplace-BMA / Akaike model-averaging diagnostics (`REV-STAT-13`): exact overflow-free
+//!   weights $w_{\vec k} \propto \exp(-\Delta\mathrm{NLL}_{\text{pen}}(\vec k))$ and smooth curve
+//!   $2\Delta\mathrm{NLL}_{\text{BMA}}(\mu) = -2\ln\sum_{\vec k}\exp(-\mathrm{NLL}_{\text{pen}}(\mu; \vec k))$
+//!   (normalized to `0` at its minimum) alongside the exact discrete lower envelope.
+//! - Full statistical drivers: [`fit_discrete`], parallel [`profile_envelope_1d`] (with exact
+//!   switching points and 68%/95% crossings), [`envelope_significance`], [`envelope_limits`],
+//!   stat-only discrete floating ([`DiscreteModel::freeze_constrained_nuisances_keeping_discrete`]),
+//!   index locking ([`DiscreteModel::lock_index`]), and single-command [`run_bias_study`].
+
+use std::collections::{BTreeSet, HashMap};
+
+use rayon::prelude::*;
+use serde_json::{json, Map, Value};
+
+use crate::fit::{FitResult, Rng};
+use crate::multidim::{DELTA_NLL_1SIGMA, DELTA_NLL_95_1D};
+use crate::parametric::{
+    fit_parametric_with, generate_asimov_parametric_at, generate_toy_parametric,
+    ParametricChannel, ParametricFitOptions, ParametricModel,
+};
+use crate::pdfs::{ParamRef, Pdf};
+use crate::pyfmt::g;
+use crate::roots::brentq;
+use crate::stats::{
+    norm_cdf, norm_isf, norm_ppf, norm_sf, LimitRule, Limits, LimitsOptions, Significance,
+    SignificanceOptions, QUANTILES,
+};
+
+/// Safety margin subtracted from uncoupled lower bounds in [`EnvelopeStrategy::BranchAndBound`]
+/// so finite optimizer convergence tolerances (`~1e-6`) never prune a true global optimum.
+const BNB_PRUNE_SAFETY: f64 = 1e-4;
+
+/// Deterministic SplitMix64 mixing helper for bit-reproducible per-toy RNG seeds in parallel runs.
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Derive an independent deterministic seed from `(base_seed, truth_idx, mu_idx, toy_idx)`.
+#[inline]
+fn derive_toy_seed(base_seed: u64, truth_idx: usize, mu_idx: usize, toy_idx: usize) -> u64 {
+    let mut s = splitmix64(base_seed ^ 0xD15C_2E7E_B1A5_0001);
+    s = splitmix64(s ^ (truth_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    s = splitmix64(s ^ (mu_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    splitmix64(s ^ (toy_idx as u64).wrapping_mul(0x94D0_49BB_1331_11EB))
+}
+
+// ============================================================================
+// 1. Core Discrete Model Structures
+// ============================================================================
+
+/// One candidate PDF inside a [`DiscreteSlot`] (`RooMultiPdf` member).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiscreteCandidate {
+    /// Human-readable candidate PDF name (e.g., `"bkg_exp"`, `"bkg_bern2"`, `"bkg_pow"`).
+    pub name: String,
+    /// Differentiable shape PDF replacing the slot's target component PDF when active.
+    pub pdf: Pdf,
+    /// Optional replacement expected-yield reference; if `None`, keeps the component's existing `yield_ref`.
+    pub yield_ref: Option<ParamRef>,
+    /// Effective free parameter count $N_{\text{param}}$ for the discrete profiling penalty.
+    /// If `None`, automatically computed as `pdf.n_free_shape_params(Some(&constant_mask)) as f64`.
+    pub n_params: Option<f64>,
+    /// Global parameter indices belonging exclusively to this candidate PDF.
+    /// If empty, automatically inferred by [`DiscreteModel::new`] as the set difference of this
+    /// candidate's active parameters against shared and other-candidate parameters.
+    pub own_params: Vec<usize>,
+}
+
+impl DiscreteCandidate {
+    /// Construct a candidate PDF with automatic `n_params` counting, inherited `yield_ref`,
+    /// and automatic `own_params` inference.
+    pub fn new(name: impl Into<String>, pdf: Pdf) -> Self {
+        Self {
+            name: name.into(),
+            pdf,
+            yield_ref: None,
+            n_params: None,
+            own_params: Vec::new(),
+        }
+    }
+
+    /// Override the component's `yield_ref` when this candidate is active.
+    pub fn with_yield_ref(mut self, yield_ref: ParamRef) -> Self {
+        self.yield_ref = Some(yield_ref);
+        self
+    }
+
+    /// Explicitly set the effective parameter count $N_{\text{param}}$ used in the penalty term.
+    pub fn with_n_params(mut self, n_params: f64) -> Self {
+        self.n_params = Some(n_params);
+        self
+    }
+
+    /// Explicitly set candidate-exclusive parameter indices.
+    pub fn with_own_params(mut self, own_params: Vec<usize>) -> Self {
+        self.own_params = own_params;
+        self
+    }
+
+    /// Collect all global parameter indices referenced by this candidate's `pdf` and optional `yield_ref`.
+    fn referenced_params(&self) -> Vec<usize> {
+        let mut refs = self.pdf.active_params();
+        if let Some(yr) = &self.yield_ref {
+            yr.collect_params(&mut refs);
+        }
+        refs.sort_unstable();
+        refs.dedup();
+        refs
+    }
+}
+
+/// One discrete model-choice index (`RooMultiPdf` + `RooCategory` `pdfindex`) attached to a
+/// specific `(channel_idx, component_idx)` of a [`ParametricModel`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiscreteSlot {
+    /// Discrete index name (e.g., `"pdfindex_cat0"`).
+    pub index_name: String,
+    /// Target channel index in [`DiscreteModel::base`]`::channels`.
+    pub channel_idx: usize,
+    /// Target component index inside that channel's `components` vector.
+    pub component_idx: usize,
+    /// Penalty factor $c$ per free parameter on NLL (default `0.5`, matching CMS Combine's
+    /// `RooMultiPdf::cFactor = 0.5`, i.e., $+2c N_{\text{param}} = +N_{\text{param}}$ on $2\mathrm{NLL}$).
+    pub correction: f64,
+    /// Candidate PDFs indexed `0..candidates.len()`.
+    pub candidates: Vec<DiscreteCandidate>,
+    /// Default candidate index (used for initial state and pre-fit Asimov generation).
+    pub default_index: usize,
+    /// Optional locked candidate index (matching `--setParameters pdfindex=i --freezeParameters pdfindex`).
+    pub frozen_index: Option<usize>,
+}
+
+impl DiscreteSlot {
+    /// Construct a discrete slot with CMS Combine's default penalty factor `correction = 0.5`,
+    /// `default_index = 0`, and `frozen_index = None`.
+    pub fn new(
+        index_name: impl Into<String>,
+        channel_idx: usize,
+        component_idx: usize,
+        candidates: Vec<DiscreteCandidate>,
+    ) -> Self {
+        Self {
+            index_name: index_name.into(),
+            channel_idx,
+            component_idx,
+            correction: 0.5,
+            candidates,
+            default_index: 0,
+            frozen_index: None,
+        }
+    }
+
+    /// Active candidate indices for this slot (`vec![i]` if frozen, else `0..candidates.len()`).
+    pub fn active_indices(&self) -> Vec<usize> {
+        match self.frozen_index {
+            Some(idx) => vec![idx],
+            None => (0..self.candidates.len()).collect(),
+        }
+    }
+
+    /// Effective parameter count $N_{\text{param}}$ for candidate `cand_idx`.
+    pub fn effective_n_params(&self, cand_idx: usize, constant_mask: &[bool]) -> f64 {
+        match self.candidates.get(cand_idx) {
+            Some(cand) => cand
+                .n_params
+                .unwrap_or_else(|| cand.pdf.n_free_shape_params(Some(constant_mask)) as f64),
+            None => 0.0,
+        }
+    }
+
+    /// Exact NLL penalty contribution $c \cdot N_{\text{param}}$ for candidate `cand_idx`.
+    pub fn penalty_for(&self, cand_idx: usize, constant_mask: &[bool]) -> f64 {
+        self.correction * self.effective_n_params(cand_idx, constant_mask)
+    }
+}
+
+/// Simultaneous parametric statistical model augmented with one or more [`DiscreteSlot`]s
+/// (`RooMultiPdf` discrete profiling envelope).
+#[derive(Debug, Clone)]
+pub struct DiscreteModel {
+    /// Underlying simultaneous parametric/hybrid likelihood model.
+    pub base: ParametricModel,
+    /// Discrete PDF-choice slots attached to channel components.
+    pub slots: Vec<DiscreteSlot>,
+}
+
+impl DiscreteModel {
+    /// Construct and validate a [`DiscreteModel`], automatically inferring `own_params` for any
+    /// candidate whose `own_params` is empty and synchronizing `base.discrete_indices`.
+    pub fn new(mut base: ParametricModel, mut slots: Vec<DiscreteSlot>) -> Result<Self, String> {
+        base.validate()?;
+        validate_slots(&base, &slots)?;
+
+        // Collect all parameters referenced outside discrete slots (POIs, non-slot components,
+        // BinnedTemplate channels, and base yield_ref of slot components when inherited).
+        let base_shared = collect_non_slot_params(&base, &slots);
+
+        // Precompute union of referenced params per slot across all its candidates.
+        let slot_cand_refs: Vec<Vec<Vec<usize>>> = slots
+            .iter()
+            .map(|slot| {
+                slot.candidates
+                    .iter()
+                    .map(DiscreteCandidate::referenced_params)
+                    .collect()
+            })
+            .collect();
+
+        for (s_idx, slot) in slots.iter_mut().enumerate() {
+            for (c_idx, cand) in slot.candidates.iter_mut().enumerate() {
+                if !cand.own_params.is_empty() {
+                    cand.own_params.sort_unstable();
+                    cand.own_params.dedup();
+                    continue;
+                }
+                let mut used_elsewhere = base_shared.clone();
+                // Parameters used by other candidates in the same slot.
+                for (other_c, other_refs) in slot_cand_refs[s_idx].iter().enumerate() {
+                    if other_c != c_idx {
+                        used_elsewhere.extend(other_refs.iter().copied());
+                    }
+                }
+                // Parameters used by any candidate in any other slot.
+                for (other_s, other_slot_refs) in slot_cand_refs.iter().enumerate() {
+                    if other_s != s_idx {
+                        for rlist in other_slot_refs {
+                            used_elsewhere.extend(rlist.iter().copied());
+                        }
+                    }
+                }
+                cand.own_params = slot_cand_refs[s_idx][c_idx]
+                    .iter()
+                    .copied()
+                    .filter(|p| !used_elsewhere.contains(p))
+                    .collect();
+                cand.own_params.sort_unstable();
+                cand.own_params.dedup();
+            }
+        }
+
+        base.discrete_indices = slots
+            .iter()
+            .map(|s| (s.index_name.clone(), s.frozen_index.unwrap_or(s.default_index)))
+            .collect();
+
+        Ok(Self { base, slots })
+    }
+
+    /// Validate structural invariants of `base` and all `slots`.
+    pub fn validate(&self) -> Result<(), String> {
+        self.base.validate()?;
+        validate_slots(&self.base, &self.slots)
+    }
+
+    /// Constant-parameter boolean mask parallel to `self.base.names`.
+    pub fn constant_mask(&self) -> Vec<bool> {
+        let mut mask = vec![false; self.base.names.len()];
+        for &idx in &self.base.constant {
+            if let Some(flag) = mask.get_mut(idx) {
+                *flag = true;
+            }
+        }
+        mask
+    }
+
+    /// Total number of active discrete combinations $\prod_s K_s^{\text{active}}$ (saturating).
+    pub fn total_combinations(&self) -> usize {
+        self.slots
+            .iter()
+            .fold(1usize, |acc, s| acc.saturating_mul(s.active_indices().len()))
+    }
+
+    /// Default candidate combination (respecting any `frozen_index`).
+    pub fn default_combo(&self) -> Vec<usize> {
+        self.slots
+            .iter()
+            .map(|s| s.frozen_index.unwrap_or(s.default_index))
+            .collect()
+    }
+
+    /// Lexicographic enumeration of all active discrete combinations (respecting `frozen_index`).
+    pub fn enumerate_combinations(&self) -> Vec<Vec<usize>> {
+        let mut combos: Vec<Vec<usize>> = vec![Vec::with_capacity(self.slots.len())];
+        for slot in &self.slots {
+            let active = slot.active_indices();
+            let mut next = Vec::with_capacity(combos.len().saturating_mul(active.len()));
+            for prefix in &combos {
+                for &idx in &active {
+                    let mut row = Vec::with_capacity(prefix.len() + 1);
+                    row.extend_from_slice(prefix);
+                    row.push(idx);
+                    next.push(row);
+                }
+            }
+            combos = next;
+        }
+        combos
+    }
+
+    /// Candidate names for each slot in `combo`.
+    pub fn combo_names(&self, combo: &[usize]) -> Vec<String> {
+        self.slots
+            .iter()
+            .zip(combo)
+            .map(|(slot, &idx)| {
+                slot.candidates
+                    .get(idx)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| format!("idx{idx}"))
+            })
+            .collect()
+    }
+
+    /// Compact human-readable label for a combination (`cand.name` for 1 slot, `"c0 / c1 / ..."` for multi-slot).
+    pub fn combo_label(&self, combo: &[usize]) -> String {
+        let names = self.combo_names(combo);
+        if names.is_empty() {
+            "base".to_string()
+        } else {
+            names.join(" / ")
+        }
+    }
+
+    /// Total discrete profiling NLL penalty $\Delta\mathrm{NLL}_{\text{pen}}(\vec k) = \sum_s c_s N_{\text{param}, s, k_s}$.
+    pub fn penalty(&self, combo: &[usize]) -> Result<f64, String> {
+        if combo.len() != self.slots.len() {
+            return Err(format!(
+                "combo length ({}) does not match slot count ({})",
+                combo.len(),
+                self.slots.len()
+            ));
+        }
+        let mask = self.constant_mask();
+        let mut total = 0.0_f64;
+        for (s, &cand_idx) in combo.iter().enumerate() {
+            let slot = &self.slots[s];
+            if cand_idx >= slot.candidates.len() {
+                return Err(format!(
+                    "slot '{}' candidate index {cand_idx} out of range (len={})",
+                    slot.index_name,
+                    slot.candidates.len()
+                ));
+            }
+            total += slot.penalty_for(cand_idx, &mask);
+        }
+        Ok(total)
+    }
+
+    /// Materialize a concrete [`ParametricModel`] for discrete combination `combo`:
+    /// - Swaps each slot's component PDF (and optional `yield_ref`) into a cloned [`ParametricModel`];
+    /// - Updates `discrete_indices` on the materialized model;
+    /// - Collects ALL exclusive / unused parameters of **inactive** candidates into `inactive_fixed`
+    ///   at their initial values so the Hessian is strictly non-singular and L-BFGS never drifts on
+    ///   flat directions;
+    /// - Returns `(materialized_model, inactive_fixed, total_penalty)`.
+    #[allow(clippy::type_complexity)]
+    pub fn materialize(
+        &self,
+        combo: &[usize],
+    ) -> Result<(ParametricModel, Vec<(String, f64)>, f64), String> {
+        self.validate()?;
+        if combo.len() != self.slots.len() {
+            return Err(format!(
+                "materialize: combo length ({}) does not match slot count ({})",
+                combo.len(),
+                self.slots.len()
+            ));
+        }
+
+        let mask = self.constant_mask();
+        let mut model = self.base.clone();
+        let mut total_penalty = 0.0_f64;
+        let mut active_used = collect_non_slot_params(&self.base, &self.slots);
+
+        for (s, &cand_idx) in combo.iter().enumerate() {
+            let slot = &self.slots[s];
+            let cand = slot.candidates.get(cand_idx).ok_or_else(|| {
+                format!(
+                    "materialize: slot '{}' candidate index {cand_idx} out of range (len={})",
+                    slot.index_name,
+                    slot.candidates.len()
+                )
+            })?;
+
+            // Swap PDF (and optional yield_ref) into the cloned ParametricModel.
+            let ch = model.channels.get_mut(slot.channel_idx).ok_or_else(|| {
+                format!(
+                    "materialize: slot '{}' channel_idx {} out of range",
+                    slot.index_name, slot.channel_idx
+                )
+            })?;
+            let comps = match ch {
+                ParametricChannel::Unbinned { components, .. }
+                | ParametricChannel::BinnedParametric { components, .. } => components,
+                ParametricChannel::BinnedTemplate { name, .. } => {
+                    return Err(format!(
+                        "materialize: slot '{}' cannot target BinnedTemplate channel '{name}'",
+                        slot.index_name
+                    ));
+                }
+            };
+            let comp = comps.get_mut(slot.component_idx).ok_or_else(|| {
+                format!(
+                    "materialize: slot '{}' component_idx {} out of range",
+                    slot.index_name, slot.component_idx
+                )
+            })?;
+            comp.pdf = cand.pdf.clone();
+            if let Some(yr) = &cand.yield_ref {
+                comp.yield_ref = yr.clone();
+            }
+
+            // Record active parameters used by the chosen candidate (and component yield_ref).
+            for p in cand.referenced_params() {
+                active_used.insert(p);
+            }
+            let mut yr_refs = Vec::new();
+            comp.yield_ref.collect_params(&mut yr_refs);
+            for p in yr_refs {
+                active_used.insert(p);
+            }
+
+            total_penalty += slot.penalty_for(cand_idx, &mask);
+        }
+
+        model.discrete_indices = self
+            .slots
+            .iter()
+            .zip(combo)
+            .map(|(s, &idx)| (s.index_name.clone(), idx))
+            .collect();
+
+        // Collect all inactive candidate parameters not needed by any active component/POI.
+        let mut inactive_indices = BTreeSet::new();
+        for (s, &active_idx) in combo.iter().enumerate() {
+            let slot = &self.slots[s];
+            for (c_idx, cand) in slot.candidates.iter().enumerate() {
+                if c_idx == active_idx {
+                    continue;
+                }
+                for &p in &cand.own_params {
+                    if !active_used.contains(&p) {
+                        inactive_indices.insert(p);
+                    }
+                }
+                for p in cand.referenced_params() {
+                    if !active_used.contains(&p) {
+                        inactive_indices.insert(p);
+                    }
+                }
+            }
+        }
+
+        let inactive_fixed: Vec<(String, f64)> = inactive_indices
+            .into_iter()
+            .filter_map(|p| {
+                let name = self.base.names.get(p)?;
+                let val = self.base.initial.get(p).copied()?;
+                Some((name.clone(), val))
+            })
+            .collect();
+
+        Ok((model, inactive_fixed, total_penalty))
+    }
+
+    /// Return `(name, value)` pairs freezing ALL constrained systematic nuisances (Gaussian,
+    /// bifurcated-Gaussian, formula constraints, and embedded template constraints) at their
+    /// global observables / initial values while keeping ALL discrete indices AND active
+    /// unconstrained background shape/yield parameters floating!
+    ///
+    /// Matches CMS Combine's `--freezeParameters allConstrainedNuisances` rule for stat-only
+    /// discrete profiling (`G2.06`).
+    pub fn freeze_constrained_nuisances_keeping_discrete(&self) -> Vec<(String, f64)> {
+        let indices = self.constrained_nuisance_indices();
+        indices
+            .into_iter()
+            .filter_map(|idx| {
+                let name = self.base.names.get(idx)?;
+                let val = self
+                    .base
+                    .gobs
+                    .get(idx)
+                    .copied()
+                    .filter(|v| v.is_finite())
+                    .or_else(|| self.base.initial.get(idx).copied())?;
+                Some((name.clone(), val))
+            })
+            .collect()
+    }
+
+    /// Like [`DiscreteModel::freeze_constrained_nuisances_keeping_discrete`], but freezes each
+    /// constrained nuisance at its post-fit value in `point` (matching Combine's post-fit
+    /// `--snapshotName MultiDimFit --freezeParameters allConstrainedNuisances` breakdown).
+    pub fn freeze_constrained_nuisances_at(&self, point: &[f64]) -> Result<Vec<(String, f64)>, String> {
+        if point.len() != self.base.names.len() {
+            return Err(format!(
+                "freeze_constrained_nuisances_at: point length ({}) does not match model ({})",
+                point.len(),
+                self.base.names.len()
+            ));
+        }
+        let indices = self.constrained_nuisance_indices();
+        let mut out = Vec::with_capacity(indices.len());
+        for idx in indices {
+            if let (Some(name), Some(&val)) = (self.base.names.get(idx), point.get(idx)) {
+                out.push((name.clone(), val));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Sorted, deduplicated indices of all constrained nuisance parameters (excluding POIs).
+    fn constrained_nuisance_indices(&self) -> BTreeSet<usize> {
+        let mut indices = BTreeSet::new();
+        for c in &self.base.constraints {
+            if !self.base.pois.contains(&c.index) {
+                indices.insert(c.index);
+            }
+        }
+        for fc in &self.base.formula_constraints {
+            for &k in &fc.args {
+                if !self.base.pois.contains(&k) {
+                    indices.insert(k);
+                }
+            }
+        }
+        for ch in &self.base.channels {
+            if let ParametricChannel::BinnedTemplate {
+                model, param_map, ..
+            } = ch
+            {
+                for c in &model.constraints {
+                    if !model.is_constraint_ignored(c.index) {
+                        if let Some(&global_idx) = param_map.get(c.index) {
+                            if !self.base.pois.contains(&global_idx) {
+                                indices.insert(global_idx);
+                            }
+                        }
+                    }
+                }
+                for &k in &model.poisson {
+                    if !model.is_constraint_ignored(k) {
+                        if let Some(&global_idx) = param_map.get(k) {
+                            if !self.base.pois.contains(&global_idx) {
+                                indices.insert(global_idx);
+                            }
+                        }
+                    }
+                }
+                for fc in &model.formula_constraints {
+                    for &k in &fc.args {
+                        if let Some(&global_idx) = param_map.get(k) {
+                            if !self.base.pois.contains(&global_idx) {
+                                indices.insert(global_idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        indices
+    }
+
+    /// Lock discrete index `index_name` to candidate `idx`
+    /// (matching `--setParameters <index_name>=<idx> --freezeParameters <index_name>`).
+    pub fn lock_index(&mut self, index_name: &str, idx: usize) -> Result<(), String> {
+        let pos = self
+            .slots
+            .iter()
+            .position(|s| s.index_name == index_name)
+            .ok_or_else(|| format!("lock_index: unknown discrete index '{index_name}'"))?;
+        let n_cand = self.slots[pos].candidates.len();
+        if idx >= n_cand {
+            return Err(format!(
+                "lock_index: index {idx} out of range for '{index_name}' (has {n_cand} candidates)"
+            ));
+        }
+        self.slots[pos].frozen_index = Some(idx);
+        if let Some(entry) = self.base.discrete_indices.get_mut(pos) {
+            entry.1 = idx;
+        }
+        Ok(())
+    }
+
+    /// Unlock a previously locked discrete index so all its candidates float again.
+    pub fn unlock_index(&mut self, index_name: &str) -> Result<(), String> {
+        let pos = self
+            .slots
+            .iter()
+            .position(|s| s.index_name == index_name)
+            .ok_or_else(|| format!("unlock_index: unknown discrete index '{index_name}'"))?;
+        self.slots[pos].frozen_index = None;
+        if let Some(entry) = self.base.discrete_indices.get_mut(pos) {
+            entry.1 = self.slots[pos].default_index;
+        }
+        Ok(())
+    }
+
+    /// Generate an Asimov [`DiscreteModel`] from combination `gen_combo` at parameter vector
+    /// `gen_params`, replacing channel data and `gobs` while keeping all discrete slots intact.
+    pub fn with_asimov_from(
+        &self,
+        gen_combo: &[usize],
+        gen_params: &[f64],
+    ) -> Result<DiscreteModel, String> {
+        let (gen_model, _, _) = self.materialize(gen_combo)?;
+        let asimov_mat = generate_asimov_parametric_at(&gen_model, gen_params)?;
+        Ok(self.clone_with_datasets_from(&asimov_mat))
+    }
+
+    /// Generate a deterministic frequentist toy [`DiscreteModel`] from combination `gen_combo` at
+    /// `gen_params`, replacing channel data and `gobs` while keeping all discrete slots intact.
+    pub fn with_toy_from(
+        &self,
+        gen_combo: &[usize],
+        gen_params: &[f64],
+        rng: &mut Rng,
+    ) -> Result<DiscreteModel, String> {
+        let (gen_model, _, _) = self.materialize(gen_combo)?;
+        let toy_mat = generate_toy_parametric(&gen_model, gen_params, rng)?;
+        Ok(self.clone_with_datasets_from(&toy_mat))
+    }
+
+    /// Copy channel datasets and global observables from a materialized model back onto `self`.
+    fn clone_with_datasets_from(&self, src: &ParametricModel) -> DiscreteModel {
+        let mut out = self.clone();
+        out.base.gobs = src.gobs.clone();
+        for (dst_ch, src_ch) in out.base.channels.iter_mut().zip(&src.channels) {
+            match (dst_ch, src_ch) {
+                (
+                    ParametricChannel::Unbinned { data: dst, .. },
+                    ParametricChannel::Unbinned { data: s, .. },
+                ) => {
+                    *dst = s.clone();
+                }
+                (
+                    ParametricChannel::BinnedParametric { data: dst, .. },
+                    ParametricChannel::BinnedParametric { data: s, .. },
+                ) => {
+                    *dst = s.clone();
+                }
+                (
+                    ParametricChannel::BinnedTemplate { model: dst, .. },
+                    ParametricChannel::BinnedTemplate { model: s, .. },
+                ) => {
+                    *dst = s.clone();
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+fn validate_slots(base: &ParametricModel, slots: &[DiscreteSlot]) -> Result<(), String> {
+    let n_params = base.names.len();
+    let mut seen_names = BTreeSet::new();
+    let mut seen_targets = BTreeSet::new();
+
+    for slot in slots {
+        if slot.index_name.is_empty() {
+            return Err("DiscreteSlot index_name cannot be empty".into());
+        }
+        if !seen_names.insert(slot.index_name.clone()) {
+            return Err(format!(
+                "duplicate DiscreteSlot index_name '{}'",
+                slot.index_name
+            ));
+        }
+        if !slot.correction.is_finite() || slot.correction < 0.0 {
+            return Err(format!(
+                "DiscreteSlot '{}' correction must be finite >= 0, got {}",
+                slot.index_name, slot.correction
+            ));
+        }
+        let ch = base.channels.get(slot.channel_idx).ok_or_else(|| {
+            format!(
+                "DiscreteSlot '{}' channel_idx {} out of range (model has {} channels)",
+                slot.index_name,
+                slot.channel_idx,
+                base.channels.len()
+            )
+        })?;
+        let n_comp = match ch {
+            ParametricChannel::Unbinned { components, .. }
+            | ParametricChannel::BinnedParametric { components, .. } => components.len(),
+            ParametricChannel::BinnedTemplate { name, .. } => {
+                return Err(format!(
+                    "DiscreteSlot '{}' cannot attach to BinnedTemplate channel '{name}'",
+                    slot.index_name
+                ));
+            }
+        };
+        if slot.component_idx >= n_comp {
+            return Err(format!(
+                "DiscreteSlot '{}' component_idx {} out of range (channel has {n_comp} components)",
+                slot.index_name, slot.component_idx
+            ));
+        }
+        if !seen_targets.insert((slot.channel_idx, slot.component_idx)) {
+            return Err(format!(
+                "multiple DiscreteSlots target the same (channel_idx={}, component_idx={})",
+                slot.channel_idx, slot.component_idx
+            ));
+        }
+        if slot.candidates.is_empty() {
+            return Err(format!(
+                "DiscreteSlot '{}' requires at least one candidate PDF",
+                slot.index_name
+            ));
+        }
+        if slot.default_index >= slot.candidates.len() {
+            return Err(format!(
+                "DiscreteSlot '{}' default_index {} out of range (len={})",
+                slot.index_name,
+                slot.default_index,
+                slot.candidates.len()
+            ));
+        }
+        if let Some(fi) = slot.frozen_index {
+            if fi >= slot.candidates.len() {
+                return Err(format!(
+                    "DiscreteSlot '{}' frozen_index {fi} out of range (len={})",
+                    slot.index_name,
+                    slot.candidates.len()
+                ));
+            }
+        }
+        for (c_idx, cand) in slot.candidates.iter().enumerate() {
+            if cand.name.is_empty() {
+                return Err(format!(
+                    "DiscreteSlot '{}' candidate {c_idx} has an empty name",
+                    slot.index_name
+                ));
+            }
+            if let Some(np) = cand.n_params {
+                if !np.is_finite() || np < 0.0 {
+                    return Err(format!(
+                        "DiscreteSlot '{}' candidate '{}' has invalid n_params {np}",
+                        slot.index_name, cand.name
+                    ));
+                }
+            }
+            for p in cand.referenced_params() {
+                if p >= n_params {
+                    return Err(format!(
+                        "DiscreteSlot '{}' candidate '{}' references param index {p} out of range (n={n_params})",
+                        slot.index_name, cand.name
+                    ));
+                }
+            }
+            for &p in &cand.own_params {
+                if p >= n_params {
+                    return Err(format!(
+                        "DiscreteSlot '{}' candidate '{}' own_params index {p} out of range (n={n_params})",
+                        slot.index_name, cand.name
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Collect parameter indices used outside discrete-slot candidate PDFs (POIs, non-slot components,
+/// embedded template channels, and inherited component yield references).
+fn collect_non_slot_params(base: &ParametricModel, slots: &[DiscreteSlot]) -> BTreeSet<usize> {
+    let mut used = BTreeSet::new();
+    for &p in &base.pois {
+        used.insert(p);
+    }
+    for (ch_idx, ch) in base.channels.iter().enumerate() {
+        match ch {
+            ParametricChannel::Unbinned { components, .. }
+            | ParametricChannel::BinnedParametric { components, .. } => {
+                for (comp_idx, comp) in components.iter().enumerate() {
+                    let slot_opt = slots
+                        .iter()
+                        .find(|s| s.channel_idx == ch_idx && s.component_idx == comp_idx);
+                    match slot_opt {
+                        None => {
+                            for p in comp.pdf.active_params() {
+                                used.insert(p);
+                            }
+                            let mut yr = Vec::new();
+                            comp.yield_ref.collect_params(&mut yr);
+                            for p in yr {
+                                used.insert(p);
+                            }
+                        }
+                        Some(slot) => {
+                            // If any candidate inherits the base component's yield_ref, it is shared.
+                            if slot.candidates.iter().any(|c| c.yield_ref.is_none()) {
+                                let mut yr = Vec::new();
+                                comp.yield_ref.collect_params(&mut yr);
+                                for p in yr {
+                                    used.insert(p);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ParametricChannel::BinnedTemplate { param_map, .. } => {
+                for &p in param_map {
+                    used.insert(p);
+                }
+            }
+        }
+    }
+    used
+}
+
+// ============================================================================
+// 2. Envelope Solver Strategies & Laplace-BMA Weights
+// ============================================================================
+
+/// Discrete profiling envelope optimization strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EnvelopeStrategy {
+    /// Exact enumeration over all $\prod_s K_s$ active candidate combinations.
+    Exhaustive,
+    /// CMS Combine's `CascadeMinimizer` discrete coordinate descent (cyclic single-slot sweeps
+    /// to a fixed point with deterministic lowest-index tie-breaking).
+    CoordDescent,
+    /// Exact depth-first branch-and-bound pruning using provably sound per-channel uncoupled
+    /// lower bounds (`min_{k_s} [NLL_channel_s + pen_s(k_s)]`), finding the provably global
+    /// optimum in a fraction of exhaustive fits for multi-category models (*Beyond Combine*).
+    BranchAndBound,
+    /// Automatic selection: `Exhaustive` when $\prod K_s \le 64$, `BranchAndBound` when
+    /// $\le 2048$, else `CoordDescent`.
+    #[default]
+    Auto,
+}
+
+impl EnvelopeStrategy {
+    /// Resolve [`EnvelopeStrategy::Auto`] into a concrete solver for `total_combos`.
+    pub fn resolve(self, total_combos: usize) -> Self {
+        match self {
+            Self::Auto => {
+                if total_combos <= 64 {
+                    Self::Exhaustive
+                } else if total_combos <= 2048 {
+                    Self::BranchAndBound
+                } else {
+                    Self::CoordDescent
+                }
+            }
+            other => other,
+        }
+    }
+}
+
+/// Result of a discrete-profiled fit ([`fit_discrete`]).
+#[derive(Debug, Clone)]
+pub struct DiscreteFitResult {
+    /// Winning candidate index per discrete slot.
+    pub best_combo: Vec<usize>,
+    /// Winning candidate name per discrete slot.
+    pub best_labels: Vec<String>,
+    /// Full [`FitResult`] of the winning candidate combination (with covariance when requested).
+    pub best_fit: FitResult,
+    /// Minimum penalized NLL: `raw_nll + penalty`.
+    pub penalized_nll: f64,
+    /// Unpenalized NLL of the winning candidate combination.
+    pub raw_nll: f64,
+    /// Total discrete profiling penalty $\sum_s c_s N_{\text{param}, s, k_s}$ of the winning combo.
+    pub penalty: f64,
+    /// Number of full-model candidate combinations evaluated by the solver.
+    pub candidates_evaluated: usize,
+    /// Per-evaluated-combination record: `(combo, penalized_nll, raw_nll, converged)`.
+    pub per_combo_nll: Vec<(Vec<usize>, f64, f64, bool)>,
+    /// Normalized Laplace-BMA / Akaike weights $w_{\vec k} \propto \exp(-\Delta\mathrm{NLL}_{\text{pen}}(\vec k))$
+    /// across all finite evaluated combinations (`sum == 1.0`).
+    pub bma_weights: Vec<(Vec<usize>, f64)>,
+}
+
+impl DiscreteFitResult {
+    /// Smooth Laplace-BMA effective NLL $-\ln \sum_{\vec k} \exp(-\mathrm{NLL}_{\text{pen}}(\vec k))$,
+    /// evaluated overflow-free via log-sum-exp over all finite combinations in `per_combo_nll`.
+    pub fn bma_free_energy(&self) -> f64 {
+        bma_free_energy_from_records(&self.per_combo_nll)
+    }
+}
+
+/// Overflow-free $-\ln \sum_i \exp(-v_i)$ from `(combo, pen_nll, raw_nll, converged)` records.
+fn bma_free_energy_from_records(records: &[(Vec<usize>, f64, f64, bool)]) -> f64 {
+    let min_pen = records
+        .iter()
+        .map(|(_, pen, _, _)| *pen)
+        .filter(|v| v.is_finite())
+        .fold(f64::INFINITY, f64::min);
+    if !min_pen.is_finite() {
+        return f64::NAN;
+    }
+    let sum_exp: f64 = records
+        .iter()
+        .filter(|(_, pen, _, _)| pen.is_finite())
+        .map(|(_, pen, _, _)| (-(*pen - min_pen)).exp())
+        .sum();
+    if sum_exp <= 0.0 || !sum_exp.is_finite() {
+        return min_pen;
+    }
+    min_pen - sum_exp.ln()
+}
+
+/// Exact Akaike / Laplace-BMA normalized weights $w_{\vec k} \propto \exp(-(\mathrm{NLL}_{\text{pen}}(\vec k) - m))$.
+fn compute_bma_weights(records: &[(Vec<usize>, f64, f64, bool)]) -> Vec<(Vec<usize>, f64)> {
+    let min_pen = records
+        .iter()
+        .map(|(_, pen, _, _)| *pen)
+        .filter(|v| v.is_finite())
+        .fold(f64::INFINITY, f64::min);
+    if !min_pen.is_finite() {
+        return records.iter().map(|(c, _, _, _)| (c.clone(), 0.0)).collect();
+    }
+    let unnorm: Vec<f64> = records
+        .iter()
+        .map(|(_, pen, _, _)| {
+            if pen.is_finite() {
+                (-(*pen - min_pen)).exp()
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let total: f64 = unnorm.iter().sum();
+    if total <= 0.0 || !total.is_finite() {
+        return records.iter().map(|(c, _, _, _)| (c.clone(), 0.0)).collect();
+    }
+    records
+        .iter()
+        .zip(unnorm)
+        .map(|((combo, _, _, _), w)| (combo.clone(), w / total))
+        .collect()
+}
+
+/// Merge user `fixed` parameters with `inactive_fixed` (user `fixed` always wins on name collisions).
+fn merge_fixed(user_fixed: &[(String, f64)], inactive_fixed: &[(String, f64)]) -> Vec<(String, f64)> {
+    let mut out = Vec::with_capacity(user_fixed.len() + inactive_fixed.len());
+    for (name, val) in inactive_fixed {
+        if !user_fixed.iter().any(|(un, _)| un == name) {
+            out.push((name.clone(), *val));
+        }
+    }
+    for (name, val) in user_fixed {
+        out.push((name.clone(), *val));
+    }
+    out
+}
+
+/// Single evaluated combination payload during discrete optimization.
+struct ComboEval {
+    combo: Vec<usize>,
+    fit: FitResult,
+    raw_nll: f64,
+    penalty: f64,
+    penalized_nll: f64,
+}
+
+/// Fit one discrete combination with safe fallback from `start_hint` to `model.base.initial`.
+fn evaluate_combo(
+    model: &DiscreteModel,
+    combo: &[usize],
+    fixed: &[(String, f64)],
+    start_hint: Option<&[f64]>,
+    fit_opts: &ParametricFitOptions,
+) -> Result<ComboEval, String> {
+    let (mat, inactive_fixed, penalty) = model.materialize(combo)?;
+    let merged = merge_fixed(fixed, &inactive_fixed);
+    let mut fit = fit_parametric_with(&mat, &merged, start_hint, fit_opts, &crate::quiet)?;
+    if start_hint.is_some() && (!fit.converged || !fit.nll.is_finite()) {
+        let retry = fit_parametric_with(&mat, &merged, None, fit_opts, &crate::quiet)?;
+        if retry.nll.is_finite() && (!fit.nll.is_finite() || retry.nll < fit.nll) {
+            fit = retry;
+        }
+    }
+    let raw_nll = fit.nll;
+    let penalized_nll = if raw_nll.is_finite() {
+        raw_nll + penalty
+    } else {
+        f64::INFINITY
+    };
+    Ok(ComboEval {
+        combo: combo.to_vec(),
+        fit,
+        raw_nll,
+        penalty,
+        penalized_nll,
+    })
+}
+
+/// Deterministic comparison: returns true if `cand` is strictly better than `incumbent`,
+/// breaking exact ties (within `1e-12`) in favor of lexicographically smaller `combo`.
+fn is_better_combo(cand_pen: f64, cand_combo: &[usize], best_pen: f64, best_combo: &[usize]) -> bool {
+    if !cand_pen.is_finite() {
+        return false;
+    }
+    if !best_pen.is_finite() {
+        return true;
+    }
+    if cand_pen < best_pen - 1e-12 {
+        true
+    } else if (cand_pen - best_pen).abs() <= 1e-12 {
+        cand_combo < best_combo
+    } else {
+        false
+    }
+}
+
+/// Fit a [`DiscreteModel`] over all active discrete combinations using `strategy` with default
+/// [`ParametricFitOptions`] (covariance computed on the winning combination).
+pub fn fit_discrete(
+    model: &DiscreteModel,
+    fixed: &[(String, f64)],
+    strategy: EnvelopeStrategy,
+    log: &dyn Fn(&str),
+) -> Result<DiscreteFitResult, String> {
+    fit_discrete_with(
+        model,
+        fixed,
+        None,
+        &ParametricFitOptions::default(),
+        strategy,
+        log,
+    )
+}
+
+/// Fit a [`DiscreteModel`] with explicit start hint and [`ParametricFitOptions`].
+pub fn fit_discrete_with(
+    model: &DiscreteModel,
+    fixed: &[(String, f64)],
+    start_hint: Option<&[f64]>,
+    fit_opts: &ParametricFitOptions,
+    strategy: EnvelopeStrategy,
+    log: &dyn Fn(&str),
+) -> Result<DiscreteFitResult, String> {
+    model.validate()?;
+
+    // Validate all user-supplied fixed parameter names upfront.
+    for (name, val) in fixed {
+        if model.base.index(name).is_none() {
+            return Err(format!("fit_discrete: unknown fixed parameter '{name}'"));
+        }
+        if !val.is_finite() {
+            return Err(format!(
+                "fit_discrete: fixed parameter '{name}' has non-finite value {val}"
+            ));
+        }
+    }
+
+    // Degenerate case: no discrete slots -> delegate directly to fit_parametric_with.
+    if model.slots.is_empty() {
+        let fit = fit_parametric_with(&model.base, fixed, start_hint, fit_opts, log)?;
+        let raw_nll = fit.nll;
+        let per = vec![(Vec::new(), raw_nll, raw_nll, fit.converged)];
+        let bma = compute_bma_weights(&per);
+        return Ok(DiscreteFitResult {
+            best_combo: Vec::new(),
+            best_labels: Vec::new(),
+            best_fit: fit,
+            penalized_nll: raw_nll,
+            raw_nll,
+            penalty: 0.0,
+            candidates_evaluated: 1,
+            per_combo_nll: per,
+            bma_weights: bma,
+        });
+    }
+
+    let total_combos = model.total_combinations();
+    let resolved = strategy.resolve(total_combos);
+    let search_opts = ParametricFitOptions {
+        compute_covariance: false,
+        ..*fit_opts
+    };
+
+    let evals = match resolved {
+        EnvelopeStrategy::Exhaustive => {
+            solve_exhaustive(model, fixed, start_hint, &search_opts)?
+        }
+        EnvelopeStrategy::CoordDescent => {
+            solve_coord_descent(model, fixed, start_hint, &search_opts)?
+        }
+        EnvelopeStrategy::BranchAndBound => {
+            solve_branch_and_bound(model, fixed, start_hint, &search_opts)?
+        }
+        EnvelopeStrategy::Auto => unreachable!("Auto is resolved above"),
+    };
+
+    if evals.is_empty() {
+        return Err("fit_discrete: no discrete candidate combinations evaluated".into());
+    }
+
+    // Find best combination deterministically.
+    let mut best_pos = 0usize;
+    for i in 1..evals.len() {
+        if is_better_combo(
+            evals[i].penalized_nll,
+            &evals[i].combo,
+            evals[best_pos].penalized_nll,
+            &evals[best_pos].combo,
+        ) {
+            best_pos = i;
+        }
+    }
+
+    let candidates_evaluated = evals.len();
+    let mut per_combo_nll: Vec<(Vec<usize>, f64, f64, bool)> = evals
+        .iter()
+        .map(|e| (e.combo.clone(), e.penalized_nll, e.raw_nll, e.fit.converged))
+        .collect();
+    per_combo_nll.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let best_eval = &evals[best_pos];
+    let best_combo = best_eval.combo.clone();
+    let best_labels = model.combo_names(&best_combo);
+
+    // If covariance was requested, polish/compute Hesse covariance ONCE on the winning combo.
+    let (best_fit, raw_nll, penalty, penalized_nll) = if fit_opts.compute_covariance {
+        let polished = evaluate_combo(
+            model,
+            &best_combo,
+            fixed,
+            Some(&best_eval.fit.point),
+            fit_opts,
+        )?;
+        // Update per_combo_nll if polishing slightly improved the winner.
+        if let Some(rec) = per_combo_nll.iter_mut().find(|(c, _, _, _)| *c == best_combo) {
+            rec.1 = polished.penalized_nll;
+            rec.2 = polished.raw_nll;
+            rec.3 = polished.fit.converged;
+        }
+        (
+            polished.fit,
+            polished.raw_nll,
+            polished.penalty,
+            polished.penalized_nll,
+        )
+    } else {
+        (
+            best_eval.fit.clone(),
+            best_eval.raw_nll,
+            best_eval.penalty,
+            best_eval.penalized_nll,
+        )
+    };
+
+    let bma_weights = compute_bma_weights(&per_combo_nll);
+    log(&format!(
+        "discrete fit ({resolved:?}): winner [{}] pen_nll={penalized_nll:.6} (raw={raw_nll:.6} + pen={penalty:.3}), evaluated {candidates_evaluated}/{total_combos}",
+        best_labels.join(" / ")
+    ));
+
+    Ok(DiscreteFitResult {
+        best_combo,
+        best_labels,
+        best_fit,
+        penalized_nll,
+        raw_nll,
+        penalty,
+        candidates_evaluated,
+        per_combo_nll,
+        bma_weights,
+    })
+}
+
+/// Solver 1: Exact exhaustive enumeration over all active candidate combinations.
+fn solve_exhaustive(
+    model: &DiscreteModel,
+    fixed: &[(String, f64)],
+    start_hint: Option<&[f64]>,
+    fit_opts: &ParametricFitOptions,
+) -> Result<Vec<ComboEval>, String> {
+    let combos = model.enumerate_combinations();
+    let mut out = Vec::with_capacity(combos.len());
+    for combo in &combos {
+        out.push(evaluate_combo(model, combo, fixed, start_hint, fit_opts)?);
+    }
+    Ok(out)
+}
+
+/// Solver 2: CMS Combine's `CascadeMinimizer` discrete coordinate descent with full evaluation cache
+/// and deterministic lowest-index tie-breaking.
+fn solve_coord_descent(
+    model: &DiscreteModel,
+    fixed: &[(String, f64)],
+    start_hint: Option<&[f64]>,
+    fit_opts: &ParametricFitOptions,
+) -> Result<Vec<ComboEval>, String> {
+    fn get_or_eval(
+        model: &DiscreteModel,
+        fixed: &[(String, f64)],
+        fit_opts: &ParametricFitOptions,
+        cache: &mut HashMap<Vec<usize>, usize>,
+        evals: &mut Vec<ComboEval>,
+        combo: &[usize],
+        hint: Option<&[f64]>,
+    ) -> Result<usize, String> {
+        if let Some(&idx) = cache.get(combo) {
+            return Ok(idx);
+        }
+        let ev = evaluate_combo(model, combo, fixed, hint, fit_opts)?;
+        let idx = evals.len();
+        cache.insert(combo.to_vec(), idx);
+        evals.push(ev);
+        Ok(idx)
+    }
+
+    let mut cache: HashMap<Vec<usize>, usize> = HashMap::new();
+    let mut evals: Vec<ComboEval> = Vec::new();
+
+    let mut current = model.default_combo();
+    let mut best_idx = get_or_eval(
+        model,
+        fixed,
+        fit_opts,
+        &mut cache,
+        &mut evals,
+        &current,
+        start_hint,
+    )?;
+    let max_sweeps = model.slots.len().saturating_mul(8).max(8);
+
+    for _sweep in 0..max_sweeps {
+        let mut improved = false;
+        for s in 0..model.slots.len() {
+            let active = model.slots[s].active_indices();
+            if active.len() <= 1 {
+                continue;
+            }
+            let current_best_slot = current[s];
+            let mut slot_best_cand = current_best_slot;
+            let mut slot_best_idx = best_idx;
+
+            for &cand_idx in &active {
+                if cand_idx == current_best_slot {
+                    continue;
+                }
+                let mut trial = current.clone();
+                trial[s] = cand_idx;
+                let warm = evals[best_idx].fit.point.clone();
+                let trial_idx = get_or_eval(
+                    model,
+                    fixed,
+                    fit_opts,
+                    &mut cache,
+                    &mut evals,
+                    &trial,
+                    Some(&warm),
+                )?;
+                if is_better_combo(
+                    evals[trial_idx].penalized_nll,
+                    &evals[trial_idx].combo,
+                    evals[slot_best_idx].penalized_nll,
+                    &evals[slot_best_idx].combo,
+                ) {
+                    slot_best_cand = cand_idx;
+                    slot_best_idx = trial_idx;
+                }
+            }
+
+            if slot_best_cand != current_best_slot {
+                current[s] = slot_best_cand;
+                best_idx = slot_best_idx;
+                improved = true;
+            }
+        }
+        if !improved {
+            break;
+        }
+    }
+
+    Ok(evals)
+}
+
+/// Build a single-channel relaxation of `base` where every channel other than `target_ch` is
+/// masked, unused parameters are fixed, and every global constraint whose parameters are active
+/// in `target_ch` is split equally across the `share_counts` unmasked channels that reference it
+/// (`sigma -> sqrt(k) * sigma`), keeping the single-channel Hessian strictly non-singular while
+/// guaranteeing that summing across all channels is an exact lower bound on the full NLL.
+fn build_single_channel_relaxation(
+    base: &ParametricModel,
+    target_ch: usize,
+    constraint_shares: &[usize],
+    formula_shares: &[usize],
+) -> (ParametricModel, Vec<(String, f64)>) {
+    let mut relaxed = base.clone();
+    for (ci, ch) in relaxed.channels.iter_mut().enumerate() {
+        ch.set_masked(ci != target_ch);
+    }
+
+    let used = channel_used_params(&relaxed, target_ch);
+
+    // Retain ONLY constraints whose parameters are used in `target_ch`, scaled by 1 / k
+    // (sigma -> sigma * sqrt(k)) where k is the number of unmasked channels referencing that constraint.
+    relaxed.constraints = base
+        .constraints
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            if !used.contains(&c.index) {
+                return None;
+            }
+            let k = constraint_shares.get(i).copied().unwrap_or(1).max(1) as f64;
+            let scale = k.sqrt();
+            let mut scaled = *c;
+            scaled.sigma_down *= scale;
+            scaled.sigma_up *= scale;
+            Some(scaled)
+        })
+        .collect();
+
+    relaxed.formula_constraints = base
+        .formula_constraints
+        .iter()
+        .enumerate()
+        .filter_map(|(i, fc)| {
+            if !fc.args.iter().all(|a| used.contains(a)) {
+                return None;
+            }
+            let k = formula_shares.get(i).copied().unwrap_or(1).max(1) as f64;
+            let mut scaled = fc.clone();
+            scaled.sigma *= k.sqrt();
+            Some(scaled)
+        })
+        .collect();
+
+    let unused_fixed: Vec<(String, f64)> = (0..relaxed.names.len())
+        .filter(|p| !used.contains(p))
+        .map(|p| (relaxed.names[p].clone(), relaxed.initial[p]))
+        .collect();
+    (relaxed, unused_fixed)
+}
+
+/// All parameter indices referenced by channel `ch_idx` (and all candidate PDFs of any slot on it).
+fn channel_used_params(model: &ParametricModel, ch_idx: usize) -> BTreeSet<usize> {
+    let mut used = BTreeSet::new();
+    if let Some(ch) = model.channels.get(ch_idx) {
+        match ch {
+            ParametricChannel::Unbinned { components, .. }
+            | ParametricChannel::BinnedParametric { components, .. } => {
+                for comp in components {
+                    for p in comp.pdf.active_params() {
+                        used.insert(p);
+                    }
+                    let mut yr = Vec::new();
+                    comp.yield_ref.collect_params(&mut yr);
+                    for p in yr {
+                        used.insert(p);
+                    }
+                }
+            }
+            ParametricChannel::BinnedTemplate { param_map, .. } => {
+                for &p in param_map {
+                    used.insert(p);
+                }
+            }
+        }
+    }
+    used
+}
+
+/// Count how many unmasked channels may reference each global constraint (across any active candidate).
+fn compute_constraint_shares(model: &DiscreteModel) -> (Vec<usize>, Vec<usize>) {
+    let n_ch = model.base.channels.len();
+    let mut per_ch_union: Vec<BTreeSet<usize>> = (0..n_ch)
+        .map(|ci| {
+            if model.base.channels[ci].is_masked() {
+                BTreeSet::new()
+            } else {
+                channel_used_params(&model.base, ci)
+            }
+        })
+        .collect();
+    for slot in &model.slots {
+        if let Some(set) = per_ch_union.get_mut(slot.channel_idx) {
+            if !model.base.channels[slot.channel_idx].is_masked() {
+                for &ci in &slot.active_indices() {
+                    if let Some(cand) = slot.candidates.get(ci) {
+                        for p in cand.referenced_params() {
+                            set.insert(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let c_shares: Vec<usize> = model
+        .base
+        .constraints
+        .iter()
+        .map(|c| {
+            per_ch_union
+                .iter()
+                .filter(|s| s.contains(&c.index))
+                .count()
+                .max(1)
+        })
+        .collect();
+    let fc_shares: Vec<usize> = model
+        .base
+        .formula_constraints
+        .iter()
+        .map(|fc| {
+            per_ch_union
+                .iter()
+                .filter(|s| fc.args.iter().all(|a| s.contains(a)))
+                .count()
+                .max(1)
+        })
+        .collect();
+    (c_shares, fc_shares)
+}
+
+/// Solver 3 (*Beyond Combine*): Exact depth-first branch-and-bound pruning using provably sound
+/// per-channel uncoupled lower bounds.
+fn solve_branch_and_bound(
+    model: &DiscreteModel,
+    fixed: &[(String, f64)],
+    start_hint: Option<&[f64]>,
+    fit_opts: &ParametricFitOptions,
+) -> Result<Vec<ComboEval>, String> {
+    let total_combos = model.total_combinations();
+    if model.slots.len() <= 1 || total_combos <= 1 {
+        return solve_exhaustive(model, fixed, start_hint, fit_opts);
+    }
+
+    let (constraint_shares, formula_shares) = compute_constraint_shares(model);
+
+    // Group slots by their target channel_idx.
+    let mut channel_slots: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (s_idx, slot) in model.slots.iter().enumerate() {
+        channel_slots
+            .entry(slot.channel_idx)
+            .or_default()
+            .push(s_idx);
+    }
+
+    // 1. Lower bound for every unmasked non-discrete channel.
+    let mut fixed_channels_lb = 0.0_f64;
+    for (ch_idx, ch) in model.base.channels.iter().enumerate() {
+        if ch.is_masked() || channel_slots.contains_key(&ch_idx) {
+            continue;
+        }
+        let (relaxed, unused_fixed) = build_single_channel_relaxation(
+            &model.base,
+            ch_idx,
+            &constraint_shares,
+            &formula_shares,
+        );
+        let merged = merge_fixed(fixed, &unused_fixed);
+        let mut res = fit_parametric_with(&relaxed, &merged, start_hint, fit_opts, &crate::quiet)?;
+        if start_hint.is_some() && (!res.converged || !res.nll.is_finite()) {
+            let retry = fit_parametric_with(&relaxed, &merged, None, fit_opts, &crate::quiet)?;
+            if retry.nll.is_finite() && (!res.nll.is_finite() || retry.nll < res.nll) {
+                res = retry;
+            }
+        }
+        if !res.converged || !res.nll.is_finite() {
+            // Cannot guarantee a sound lower bound for this channel -> safe fallback.
+            return solve_exhaustive(model, fixed, start_hint, fit_opts);
+        }
+        fixed_channels_lb += res.nll;
+    }
+
+    // 2. Per-channel uncoupled lower bounds for every discrete channel group.
+    struct GroupBounds {
+        slot_indices: Vec<usize>,
+        /// `(local_choices_for_slots, lower_bound)` sorted ascending by `lower_bound`.
+        options: Vec<(Vec<usize>, f64)>,
+        min_lb: f64,
+        spread: f64,
+    }
+
+    let mask = model.constant_mask();
+    let mut groups: Vec<GroupBounds> = Vec::with_capacity(channel_slots.len());
+
+    let mut sorted_channels: Vec<usize> = channel_slots.keys().copied().collect();
+    sorted_channels.sort_unstable();
+
+    for ch_idx in sorted_channels {
+        let Some(slot_indices) = channel_slots.get(&ch_idx) else {
+            continue;
+        };
+        let is_masked = model
+            .base
+            .channels
+            .get(ch_idx)
+            .is_none_or(ParametricChannel::is_masked);
+
+        // Enumerate local Cartesian product for slots sharing this channel (normally 1 slot!).
+        let mut local_combos: Vec<Vec<usize>> = vec![Vec::with_capacity(slot_indices.len())];
+        for &s_idx in slot_indices {
+            let active = model.slots[s_idx].active_indices();
+            let mut next = Vec::with_capacity(local_combos.len().saturating_mul(active.len()));
+            for pref in &local_combos {
+                for &c_idx in &active {
+                    let mut row = Vec::with_capacity(pref.len() + 1);
+                    row.extend_from_slice(pref);
+                    row.push(c_idx);
+                    next.push(row);
+                }
+            }
+            local_combos = next;
+        }
+        if local_combos.len() > 64 {
+            return solve_exhaustive(model, fixed, start_hint, fit_opts);
+        }
+
+        let mut options = Vec::with_capacity(local_combos.len());
+        for local in local_combos {
+            let mut pen = 0.0_f64;
+            for (&s_idx, &c_idx) in slot_indices.iter().zip(&local) {
+                pen += model.slots[s_idx].penalty_for(c_idx, &mask);
+            }
+            if is_masked {
+                options.push((local, pen));
+                continue;
+            }
+            // Swap the channel's candidate PDF(s) into a cloned base model and build its 1-channel relaxation.
+            let mut swapped = model.base.clone();
+            if let Some(
+                ParametricChannel::Unbinned { components, .. }
+                | ParametricChannel::BinnedParametric { components, .. },
+            ) = swapped.channels.get_mut(ch_idx)
+            {
+                for (&s_idx, &c_idx) in slot_indices.iter().zip(&local) {
+                    let slot = &model.slots[s_idx];
+                    let cand = &slot.candidates[c_idx];
+                    components[slot.component_idx].pdf = cand.pdf.clone();
+                    if let Some(yr) = &cand.yield_ref {
+                        components[slot.component_idx].yield_ref = yr.clone();
+                    }
+                }
+            }
+            let (relaxed, unused_fixed) = build_single_channel_relaxation(
+                &swapped,
+                ch_idx,
+                &constraint_shares,
+                &formula_shares,
+            );
+            let merged = merge_fixed(fixed, &unused_fixed);
+
+            // Fit from both initial and start_hint (if provided), taking the deeper minimum so the
+            // uncoupled lower bound is guaranteed <= any feasible full-model evaluation.
+            let mut res = fit_parametric_with(&relaxed, &merged, None, fit_opts, &crate::quiet)?;
+            if let Some(hint) = start_hint {
+                let alt = fit_parametric_with(&relaxed, &merged, Some(hint), fit_opts, &crate::quiet)?;
+                if alt.nll.is_finite() && (!res.nll.is_finite() || alt.nll < res.nll) {
+                    res = alt;
+                }
+            }
+            let lb = if res.converged && res.nll.is_finite() {
+                res.nll + pen
+            } else {
+                f64::NEG_INFINITY
+            };
+            options.push((local, lb));
+        }
+
+        options.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let min_lb = options
+            .first()
+            .map_or(f64::NEG_INFINITY, |(_, v)| *v);
+        let max_lb = options
+            .iter()
+            .map(|(_, v)| *v)
+            .filter(|v| v.is_finite())
+            .fold(min_lb, f64::max);
+        let spread = if min_lb.is_finite() && max_lb.is_finite() {
+            (max_lb - min_lb).max(0.0)
+        } else {
+            0.0
+        };
+        groups.push(GroupBounds {
+            slot_indices: slot_indices.clone(),
+            options,
+            min_lb,
+            spread,
+        });
+    }
+
+    // Order channel groups by descending spread so the tightest bounds prune highest in the tree.
+    groups.sort_by(|a, b| b.spread.total_cmp(&a.spread));
+
+    // Precompute suffix sums of minimum achievable lower bounds.
+    let n_groups = groups.len();
+    let mut suffix_min = vec![0.0_f64; n_groups + 1];
+    for d in (0..n_groups).rev() {
+        suffix_min[d] = suffix_min[d + 1] + groups[d].min_lb;
+    }
+
+    // Depth-first branch-and-bound search.
+    struct SearchState<'a> {
+        model: &'a DiscreteModel,
+        fixed: &'a [(String, f64)],
+        start_hint: Option<&'a [f64]>,
+        fit_opts: &'a ParametricFitOptions,
+        groups: &'a [GroupBounds],
+        suffix_min: &'a [f64],
+        fixed_channels_lb: f64,
+        best_pen: f64,
+        best_point: Option<Vec<f64>>,
+        evals: Vec<ComboEval>,
+    }
+
+    fn dfs(
+        st: &mut SearchState<'_>,
+        depth: usize,
+        accum_lb: f64,
+        combo: &mut [usize],
+    ) -> Result<(), String> {
+        let lower_bound = st.fixed_channels_lb + accum_lb + st.suffix_min[depth];
+        if st.best_pen.is_finite()
+            && lower_bound.is_finite()
+            && lower_bound - BNB_PRUNE_SAFETY > st.best_pen
+        {
+            return Ok(());
+        }
+
+        if depth == st.groups.len() {
+            let hint = st.best_point.as_deref().or(st.start_hint);
+            let ev = evaluate_combo(st.model, combo, st.fixed, hint, st.fit_opts)?;
+            if ev.penalized_nll.is_finite() && ev.penalized_nll < st.best_pen {
+                st.best_pen = ev.penalized_nll;
+                st.best_point = Some(ev.fit.point.clone());
+            }
+            st.evals.push(ev);
+            return Ok(());
+        }
+
+        let grp = &st.groups[depth];
+        for (local, lb) in &grp.options {
+            let next_lb = st.fixed_channels_lb + accum_lb + *lb + st.suffix_min[depth + 1];
+            if st.best_pen.is_finite()
+                && next_lb.is_finite()
+                && next_lb - BNB_PRUNE_SAFETY > st.best_pen
+            {
+                // Options are sorted ascending by `lb`: all remaining siblings also exceed best_pen!
+                break;
+            }
+            for (&s_idx, &c_idx) in grp.slot_indices.iter().zip(local) {
+                combo[s_idx] = c_idx;
+            }
+            dfs(st, depth + 1, accum_lb + *lb, combo)?;
+        }
+        Ok(())
+    }
+
+    let mut state = SearchState {
+        model,
+        fixed,
+        start_hint,
+        fit_opts,
+        groups: &groups,
+        suffix_min: &suffix_min,
+        fixed_channels_lb,
+        best_pen: f64::INFINITY,
+        best_point: None,
+        evals: Vec::new(),
+    };
+    let mut combo = model.default_combo();
+    dfs(&mut state, 0, 0.0, &mut combo)?;
+    Ok(state.evals)
+}
+
+// ============================================================================
+// 3. 1D Profile Envelope Scan, Significance, and Asymptotic Limits
+// ============================================================================
+
+/// One evaluated POI coordinate along a 1D discrete-profiled likelihood envelope scan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnvelopePoint {
+    /// Scanned POI coordinate value.
+    pub poi_val: f64,
+    /// Exact lower-envelope $2\Delta\mathrm{NLL}_{\text{env}}(\mu) \ge 0$.
+    pub delta_2nll: f64,
+    /// Smooth Laplace-BMA $2\Delta\mathrm{NLL}_{\text{BMA}}(\mu) \ge 0$ (`REV-STAT-13`).
+    pub bma_delta_2nll: f64,
+    /// Winning discrete combination at this POI value.
+    pub winning_combo: Vec<usize>,
+    /// Human-readable label of the winning discrete combination.
+    pub winning_label: String,
+    /// Individual penalized $2\Delta\mathrm{NLL}(\mu; \vec k)$ for each combination in
+    /// [`EnvelopeScanResult::combo_labels`] (`NaN` if a combination was pruned / not evaluated).
+    pub per_combo_delta_2nll: Vec<f64>,
+}
+
+/// Complete output of [`profile_envelope_1d`].
+#[derive(Debug, Clone)]
+pub struct EnvelopeScanResult {
+    /// Scanned POI parameter name.
+    pub poi: String,
+    /// Global unconstrained discrete best fit (re-zeroed if any scan point found a deeper minimum).
+    pub best_fit: DiscreteFitResult,
+    /// Evaluated scan points in the order requested.
+    pub points: Vec<EnvelopePoint>,
+    /// Exact POI values where the winning PDF combination switches: `(poi_switch, left_combo, right_combo)`.
+    pub switching_points: Vec<(f64, Vec<usize>, Vec<usize>)>,
+    /// Exact 68% CL ($2\Delta\mathrm{NLL}_{\text{env}} = 1.0$) envelope interval `(lo, hi)`.
+    pub interval_68: Option<(f64, f64)>,
+    /// Exact 95% CL ($2\Delta\mathrm{NLL}_{\text{env}} = 3.8415$) envelope interval `(lo, hi)`.
+    pub interval_95: Option<(f64, f64)>,
+    /// Labels of every active combination, aligned with [`EnvelopePoint::per_combo_delta_2nll`].
+    pub combo_labels: Vec<String>,
+}
+
+impl EnvelopeScanResult {
+    /// Serialize the full envelope scan (best fit, per-point envelope & BMA curves, per-candidate
+    /// curves, switching points, and 68%/95% intervals) as RFC 8259 JSON.
+    pub fn to_json(&self) -> String {
+        let opt_num = |v: f64| -> Value {
+            if v.is_finite() {
+                json!(v)
+            } else {
+                Value::Null
+            }
+        };
+        let best_poi = self
+            .best_fit
+            .best_fit
+            .names
+            .iter()
+            .position(|n| n == &self.poi)
+            .and_then(|i| self.best_fit.best_fit.values.get(i).copied())
+            .unwrap_or(f64::NAN);
+
+        let points_json: Vec<Value> = self
+            .points
+            .iter()
+            .map(|p| {
+                json!({
+                    "poi_val": opt_num(p.poi_val),
+                    "delta_2nll": opt_num(p.delta_2nll),
+                    "bma_delta_2nll": opt_num(p.bma_delta_2nll),
+                    "winning_combo": p.winning_combo,
+                    "winning_label": p.winning_label,
+                    "per_combo_delta_2nll": p.per_combo_delta_2nll.iter().map(|&v| opt_num(v)).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+
+        let switches_json: Vec<Value> = self
+            .switching_points
+            .iter()
+            .map(|(x, left, right)| {
+                json!({
+                    "poi_val": opt_num(*x),
+                    "left_combo": left,
+                    "right_combo": right,
+                })
+            })
+            .collect();
+
+        let bma_json: Vec<Value> = self
+            .best_fit
+            .bma_weights
+            .iter()
+            .map(|(combo, w)| json!({ "combo": combo, "weight": opt_num(*w) }))
+            .collect();
+
+        let root = json!({
+            "poi": self.poi,
+            "best_poi": opt_num(best_poi),
+            "best_combo": self.best_fit.best_combo,
+            "best_labels": self.best_fit.best_labels,
+            "penalized_nll": opt_num(self.best_fit.penalized_nll),
+            "raw_nll": opt_num(self.best_fit.raw_nll),
+            "penalty": opt_num(self.best_fit.penalty),
+            "interval_68": self.interval_68.map(|(a, b)| json!([opt_num(a), opt_num(b)])),
+            "interval_95": self.interval_95.map(|(a, b)| json!([opt_num(a), opt_num(b)])),
+            "combo_labels": self.combo_labels,
+            "bma_weights": bma_json,
+            "switching_points": switches_json,
+            "points": points_json,
+        });
+        serde_json::to_string_pretty(&root).unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
+/// Evaluate a 1D discrete-profiled likelihood envelope scan across `points` in parallel (`rayon`),
+/// returning individual candidate curves, exact lower envelope, smooth Laplace-BMA curve, exact
+/// PDF switching points, and exact 68% / 95% envelope intervals.
+pub fn profile_envelope_1d(
+    model: &DiscreteModel,
+    poi: &str,
+    points: &[f64],
+    fixed: &[(String, f64)],
+    strategy: EnvelopeStrategy,
+    log: &dyn Fn(&str),
+) -> Result<EnvelopeScanResult, String> {
+    model.validate()?;
+    let poi_idx = model
+        .base
+        .index(poi)
+        .ok_or_else(|| format!("profile_envelope_1d: unknown POI '{poi}'"))?;
+    if points.iter().any(|p| !p.is_finite()) {
+        return Err("profile_envelope_1d: all scan points must be finite".into());
+    }
+
+    let mut best_fit = fit_discrete(model, fixed, strategy, log)?;
+    if !best_fit.penalized_nll.is_finite() {
+        return Err(format!(
+            "profile_envelope_1d: global discrete fit failed ({})",
+            best_fit.best_fit.message
+        ));
+    }
+
+    let all_combos = model.enumerate_combinations();
+    let combo_labels: Vec<String> = all_combos.iter().map(|c| model.combo_label(c)).collect();
+    let combo_index: HashMap<Vec<usize>, usize> = all_combos
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.clone(), i))
+        .collect();
+
+    let scan_opts = ParametricFitOptions {
+        compute_covariance: false,
+        ..ParametricFitOptions::default()
+    };
+
+    // Evaluate every scan point in parallel via rayon.
+    let raw_results: Vec<DiscreteFitResult> = points
+        .par_iter()
+        .map(|&poi_val| -> Result<DiscreteFitResult, String> {
+            let mut f = fixed.to_vec();
+            f.push((poi.to_string(), poi_val));
+            fit_discrete_with(
+                model,
+                &f,
+                Some(&best_fit.best_fit.point),
+                &scan_opts,
+                strategy,
+                &crate::quiet,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // Re-zero check: if any scan point found a strictly deeper penalized minimum, polish global fit!
+    if let Some(deeper) = raw_results
+        .iter()
+        .filter(|r| r.penalized_nll.is_finite())
+        .min_by(|a, b| a.penalized_nll.total_cmp(&b.penalized_nll))
+    {
+        if deeper.penalized_nll + 1e-6 < best_fit.penalized_nll {
+            let polished = fit_discrete_with(
+                model,
+                fixed,
+                Some(&deeper.best_fit.point),
+                &ParametricFitOptions::default(),
+                strategy,
+                log,
+            )?;
+            if polished.penalized_nll.is_finite() && polished.penalized_nll < best_fit.penalized_nll {
+                best_fit = polished;
+            }
+        }
+    }
+
+    let mut min_pen_nll = best_fit.penalized_nll;
+    let mut min_bma_fe = best_fit.bma_free_energy();
+    for res in &raw_results {
+        if res.penalized_nll.is_finite() && res.penalized_nll < min_pen_nll {
+            min_pen_nll = res.penalized_nll;
+        }
+        let fe = res.bma_free_energy();
+        if fe.is_finite() && (!min_bma_fe.is_finite() || fe < min_bma_fe) {
+            min_bma_fe = fe;
+        }
+    }
+
+    let mut env_points = Vec::with_capacity(points.len());
+    for (&poi_val, res) in points.iter().zip(&raw_results) {
+        let delta_2nll = if res.penalized_nll.is_finite() {
+            (2.0 * (res.penalized_nll - min_pen_nll)).max(0.0)
+        } else {
+            f64::NAN
+        };
+        let bma_fe = res.bma_free_energy();
+        let bma_delta_2nll = if bma_fe.is_finite() && min_bma_fe.is_finite() {
+            (2.0 * (bma_fe - min_bma_fe)).max(0.0)
+        } else {
+            f64::NAN
+        };
+        let mut per_combo = vec![f64::NAN; all_combos.len()];
+        for (combo, pen, _, _) in &res.per_combo_nll {
+            if let Some(&ci) = combo_index.get(combo) {
+                if pen.is_finite() {
+                    per_combo[ci] = (2.0 * (*pen - min_pen_nll)).max(0.0);
+                }
+            }
+        }
+        env_points.push(EnvelopePoint {
+            poi_val,
+            delta_2nll,
+            bma_delta_2nll,
+            winning_combo: res.best_combo.clone(),
+            winning_label: model.combo_label(&res.best_combo),
+            per_combo_delta_2nll: per_combo,
+        });
+    }
+
+    // Refine exact switching points between adjacent sorted scan points where the winner changes.
+    let mut order: Vec<usize> = (0..env_points.len()).collect();
+    order.sort_by(|&a, &b| env_points[a].poi_val.total_cmp(&env_points[b].poi_val));
+
+    let mut switching_points = Vec::new();
+    for win in order.windows(2) {
+        let (ia, ib) = (win[0], win[1]);
+        let (pa, pb) = (&env_points[ia], &env_points[ib]);
+        if pa.winning_combo != pb.winning_combo
+            && !pa.winning_combo.is_empty()
+            && !pb.winning_combo.is_empty()
+            && pb.poi_val > pa.poi_val
+        {
+            let x_sw = refine_switching_point(
+                model,
+                poi,
+                fixed,
+                &pa.winning_combo,
+                &pb.winning_combo,
+                pa.poi_val,
+                pb.poi_val,
+                &best_fit.best_fit.point,
+                &scan_opts,
+            );
+            switching_points.push((x_sw, pa.winning_combo.clone(), pb.winning_combo.clone()));
+        }
+    }
+
+    // Exact 68% (2*dNLL = 1.0) and 95% (2*dNLL = 3.8415) envelope intervals via Brent root-finding.
+    let best_x = best_fit.best_fit.point[poi_idx];
+    let (lo_bound, hi_bound) = model.base.bounds[poi_idx];
+    let sorted_pts: Vec<(f64, f64)> = order
+        .iter()
+        .map(|&i| (env_points[i].poi_val, env_points[i].delta_2nll))
+        .filter(|(_, y)| y.is_finite())
+        .collect();
+
+    let interval_68 = find_envelope_interval(
+        model,
+        poi,
+        fixed,
+        best_x,
+        min_pen_nll,
+        &best_fit.best_fit.point,
+        &sorted_pts,
+        (lo_bound, hi_bound),
+        2.0 * DELTA_NLL_1SIGMA,
+        strategy,
+        &scan_opts,
+    );
+    let interval_95 = find_envelope_interval(
+        model,
+        poi,
+        fixed,
+        best_x,
+        min_pen_nll,
+        &best_fit.best_fit.point,
+        &sorted_pts,
+        (lo_bound, hi_bound),
+        2.0 * DELTA_NLL_95_1D,
+        strategy,
+        &scan_opts,
+    );
+
+    Ok(EnvelopeScanResult {
+        poi: poi.to_string(),
+        best_fit,
+        points: env_points,
+        switching_points,
+        interval_68,
+        interval_95,
+        combo_labels,
+    })
+}
+
+/// Refine the exact POI value in `[x_lo, x_hi]` where `pen_nll(combo_left, x) == pen_nll(combo_right, x)`.
+#[allow(clippy::too_many_arguments)]
+fn refine_switching_point(
+    model: &DiscreteModel,
+    poi: &str,
+    fixed: &[(String, f64)],
+    combo_left: &[usize],
+    combo_right: &[usize],
+    x_lo: f64,
+    x_hi: f64,
+    start_hint: &[f64],
+    opts: &ParametricFitOptions,
+) -> f64 {
+    let mut diff_at = |x: f64| -> f64 {
+        let mut f = fixed.to_vec();
+        f.push((poi.to_string(), x));
+        let left = evaluate_combo(model, combo_left, &f, Some(start_hint), opts)
+            .map_or(f64::NAN, |e| e.penalized_nll);
+        let right = evaluate_combo(model, combo_right, &f, Some(start_hint), opts)
+            .map_or(f64::NAN, |e| e.penalized_nll);
+        left - right
+    };
+    let fa = diff_at(x_lo);
+    let fb = diff_at(x_hi);
+    if fa.is_finite() && fb.is_finite() && fa * fb <= 0.0 {
+        if let Ok(root) = brentq(&mut diff_at, x_lo, x_hi, 1e-6, 1e-5, 40) {
+            return root;
+        }
+        let denom = fb - fa;
+        if denom.abs() > 1e-15 {
+            return (x_lo + (x_hi - x_lo) * (-fa / denom)).clamp(x_lo, x_hi);
+        }
+    }
+    0.5 * (x_lo + x_hi)
+}
+
+/// Find the exact `(lo, hi)` envelope crossings where $2(\mathrm{NLL}_{\text{env}}(x) - \mathrm{NLL}_{\text{min}}) = \text{target}$.
+#[allow(clippy::too_many_arguments)]
+fn find_envelope_interval(
+    model: &DiscreteModel,
+    poi: &str,
+    fixed: &[(String, f64)],
+    best_x: f64,
+    min_pen_nll: f64,
+    best_point: &[f64],
+    sorted_pts: &[(f64, f64)],
+    bounds: (f64, f64),
+    target_2dnll: f64,
+    strategy: EnvelopeStrategy,
+    opts: &ParametricFitOptions,
+) -> Option<(f64, f64)> {
+    let eval_f = |x: f64| -> f64 {
+        let mut f = fixed.to_vec();
+        f.push((poi.to_string(), x));
+        match fit_discrete_with(model, &f, Some(best_point), opts, strategy, &crate::quiet) {
+            Ok(res) if res.penalized_nll.is_finite() => {
+                (2.0 * (res.penalized_nll - min_pen_nll)).max(0.0) - target_2dnll
+            }
+            _ => f64::NAN,
+        }
+    };
+
+    let lo = find_one_sided_envelope_crossing(
+        &eval_f,
+        best_x,
+        sorted_pts,
+        bounds.0,
+        -1.0,
+        target_2dnll,
+    )?;
+    let hi = find_one_sided_envelope_crossing(
+        &eval_f,
+        best_x,
+        sorted_pts,
+        bounds.1,
+        1.0,
+        target_2dnll,
+    )?;
+    Some((lo, hi))
+}
+
+fn find_one_sided_envelope_crossing(
+    eval_f: &dyn Fn(f64) -> f64,
+    best_x: f64,
+    sorted_pts: &[(f64, f64)],
+    bound: f64,
+    dir: f64,
+    target_2dnll: f64,
+) -> Option<f64> {
+    // 1. Try to bracket tightly using the already-evaluated scan grid points.
+    let mut inner = best_x;
+    let mut bracket: Option<(f64, f64)> = None;
+    if dir < 0.0 {
+        for &(x, y) in sorted_pts.iter().rev() {
+            if x >= best_x {
+                continue;
+            }
+            if y >= target_2dnll {
+                bracket = Some((x, inner));
+                break;
+            }
+            inner = x;
+        }
+    } else {
+        for &(x, y) in sorted_pts {
+            if x <= best_x {
+                continue;
+            }
+            if y >= target_2dnll {
+                bracket = Some((inner, x));
+                break;
+            }
+            inner = x;
+        }
+    }
+
+    // 2. If not bracketed by the scan points, probe outward up to `bound`.
+    if bracket.is_none() {
+        let span = if sorted_pts.len() >= 2 {
+            (sorted_pts[sorted_pts.len() - 1].0 - sorted_pts[0].0).abs().max(0.5)
+        } else {
+            best_x.abs().max(1.0)
+        };
+        let mut step = (span * 0.25).max(1e-3);
+        let mut prev = inner;
+        for _ in 0..24 {
+            let raw = prev + dir * step;
+            let cand = if dir < 0.0 {
+                raw.max(bound)
+            } else {
+                raw.min(bound)
+            };
+            if (cand - prev).abs() <= 1e-14 {
+                break;
+            }
+            let val = eval_f(cand);
+            if val.is_finite() && val >= 0.0 {
+                bracket = Some(if dir < 0.0 { (cand, prev) } else { (prev, cand) });
+                break;
+            }
+            if (dir < 0.0 && cand <= bound) || (dir > 0.0 && cand >= bound) {
+                break;
+            }
+            prev = cand;
+            step *= 2.0;
+        }
+    }
+
+    let (a, b) = bracket?;
+    let mut f = |x: f64| eval_f(x);
+    let fa = f(a);
+    let fb = f(b);
+    if !fa.is_finite() || !fb.is_finite() {
+        return None;
+    }
+    if fa * fb <= 0.0 {
+        brentq(&mut f, a, b, 1e-7, 1e-6, 60).ok()
+    } else if dir < 0.0 && fa >= 0.0 {
+        // Fallback: inner point had slight numerical shift; bracket directly against best_x.
+        brentq(&mut f, a, best_x, 1e-7, 1e-6, 60).ok()
+    } else if dir > 0.0 && fb >= 0.0 {
+        brentq(&mut f, best_x, b, 1e-7, 1e-6, 60).ok()
+    } else {
+        None
+    }
+}
+
+/// Multi-start 1D discrete-profiled wrapper mirroring `ParametricProfile` / [`crate::stats::Profile`].
+struct DiscreteProfile<'a> {
+    model: &'a DiscreteModel,
+    poi_name: String,
+    strategy: EnvelopeStrategy,
+    best: DiscreteFitResult,
+    best_r: f64,
+    min_pen_nll: f64,
+    solutions: Vec<(f64, Vec<f64>)>,
+    fit_opts: ParametricFitOptions,
+}
+
+impl<'a> DiscreteProfile<'a> {
+    fn new_with_hint(
+        model: &'a DiscreteModel,
+        poi_name: &str,
+        strategy: EnvelopeStrategy,
+        hint_r: Option<f64>,
+    ) -> Result<Self, String> {
+        let poi_idx = model
+            .base
+            .index(poi_name)
+            .ok_or_else(|| format!("DiscreteProfile: unknown POI '{poi_name}'"))?;
+        let (lo, hi) = model.base.bounds[poi_idx];
+        let fit_opts = ParametricFitOptions {
+            compute_covariance: false,
+            ..ParametricFitOptions::default()
+        };
+
+        let mut best = fit_discrete_with(model, &[], None, &fit_opts, strategy, &crate::quiet)?;
+        let start0 = model
+            .base
+            .with_value(&model.base.initial, poi_name, 0.0_f64.clamp(lo, hi))?;
+        let alt0 =
+            fit_discrete_with(model, &[], Some(&start0), &fit_opts, strategy, &crate::quiet)?;
+        if alt0.penalized_nll.is_finite()
+            && (!best.penalized_nll.is_finite() || alt0.penalized_nll < best.penalized_nll)
+        {
+            best = alt0;
+        }
+        if let Some(hr) = hint_r {
+            let start_h = model
+                .base
+                .with_value(&model.base.initial, poi_name, hr.clamp(lo, hi))?;
+            let alt_h = fit_discrete_with(
+                model,
+                &[],
+                Some(&start_h),
+                &fit_opts,
+                strategy,
+                &crate::quiet,
+            )?;
+            if alt_h.penalized_nll.is_finite()
+                && (!best.penalized_nll.is_finite() || alt_h.penalized_nll < best.penalized_nll)
+            {
+                best = alt_h;
+            }
+        }
+        let best_r = best.best_fit.point[poi_idx];
+        let min_pen_nll = best.penalized_nll;
+        let solutions = vec![(best_r, best.best_fit.point.clone())];
+        Ok(Self {
+            model,
+            poi_name: poi_name.to_string(),
+            strategy,
+            best,
+            best_r,
+            min_pen_nll,
+            solutions,
+            fit_opts,
+        })
+    }
+
+    fn nll(&mut self, r: f64) -> f64 {
+        let mut near = 0usize;
+        for (i, (x, _)) in self.solutions.iter().enumerate() {
+            if (x - r).abs() < (self.solutions[near].0 - r).abs() {
+                near = i;
+            }
+        }
+        let fixed = [(self.poi_name.clone(), r)];
+        let Ok(mut res) = fit_discrete_with(
+            self.model,
+            &fixed,
+            Some(&self.solutions[near].1),
+            &self.fit_opts,
+            self.strategy,
+            &crate::quiet,
+        ) else {
+            return f64::NAN;
+        };
+        if (self.solutions[near].0 - self.best_r).abs() > 0.0 {
+            if let Ok(alt) = fit_discrete_with(
+                self.model,
+                &fixed,
+                Some(&self.best.best_fit.point),
+                &self.fit_opts,
+                self.strategy,
+                &crate::quiet,
+            ) {
+                if alt.penalized_nll.is_finite()
+                    && (!res.penalized_nll.is_finite() || alt.penalized_nll < res.penalized_nll)
+                {
+                    res = alt;
+                }
+            }
+        }
+        if res.penalized_nll.is_finite() {
+            if let Some(entry) = self.solutions.iter_mut().find(|(x, _)| *x == r) {
+                entry.1 = res.best_fit.point;
+            } else {
+                self.solutions.push((r, res.best_fit.point));
+            }
+        }
+        res.penalized_nll
+    }
+
+    fn q(&mut self, r: f64) -> f64 {
+        let q = 2.0 * (self.nll(r) - self.min_pen_nll);
+        if q.is_nan() {
+            q
+        } else {
+            q.max(0.0)
+        }
+    }
+}
+
+/// Exact discrete-profiled discovery significance (`Combine -M Significance` with `RooMultiPdf`),
+/// computing $q_0 = 2(\mathrm{NLL}_{\text{env}}(\mu_0) - \mathrm{NLL}_{\text{env}}(\hat\mu))$
+/// with support for capped (`Z >= 0`), uncapped signed (`--uncapped 1`), expected (`-t -1`), and
+/// arbitrary null signal (`--signalForSignificance`).
+pub fn envelope_significance(
+    model: &DiscreteModel,
+    opts: &SignificanceOptions,
+    strategy: EnvelopeStrategy,
+    log: &dyn Fn(&str),
+) -> Result<Significance, String> {
+    model.validate()?;
+    let mu0 = opts.signal_for_significance;
+    if !mu0.is_finite() {
+        return Err(format!(
+            "envelope_significance: signal_for_significance must be finite, got {mu0}"
+        ));
+    }
+    if opts.expected && !opts.expect_signal.is_finite() {
+        return Err(format!(
+            "envelope_significance: expect_signal must be finite, got {}",
+            opts.expect_signal
+        ));
+    }
+
+    // For expected significance (-t -1), generate the pre-fit Asimov from the default combination,
+    // matching CMS Combine's RooMultiPdf Asimov generation while keeping all discrete slots floating.
+    let mut work = if opts.expected {
+        let default_combo = model.default_combo();
+        let nom = model.base.nominal(opts.expect_signal);
+        model.with_asimov_from(&default_combo, &nom)?
+    } else {
+        model.clone()
+    };
+
+    let poi_idx = work.base.primary_poi()?;
+    let poi_name = work.base.names[poi_idx].clone();
+    if work.base.bounds[poi_idx].1 < mu0 {
+        return Err(format!(
+            "envelope_significance: null signal {} exceeds upper bound {} of '{}'",
+            g(mu0, 6),
+            g(work.base.bounds[poi_idx].1, 6),
+            poi_name
+        ));
+    }
+    if opts.uncapped {
+        if work.base.bounds[poi_idx].0 >= mu0 || work.base.bounds[poi_idx].0 == 0.0 {
+            work.base.bounds[poi_idx].0 = f64::NEG_INFINITY;
+        }
+    } else {
+        work.base.bounds[poi_idx].0 = mu0;
+    }
+
+    let hint = if opts.expected {
+        Some(opts.expect_signal)
+    } else if mu0 != 0.0 {
+        Some(mu0)
+    } else {
+        None
+    };
+
+    let mut prof = DiscreteProfile::new_with_hint(&work, &poi_name, strategy, hint)?;
+    let null_nll = prof.nll(mu0);
+    if !null_nll.is_finite() || !prof.min_pen_nll.is_finite() {
+        return Err(format!(
+            "envelope_significance: non-finite penalized NLL (min = {}, null at {} = {})",
+            prof.min_pen_nll,
+            g(mu0, 6),
+            null_nll
+        ));
+    }
+
+    let raw_q = (2.0 * (null_nll - prof.min_pen_nll)).max(0.0);
+    let (q0, z) = if opts.uncapped {
+        if raw_q > 0.0 {
+            let sign = if prof.best_r < mu0 { -1.0 } else { 1.0 };
+            (sign * raw_q, sign * raw_q.sqrt())
+        } else {
+            (0.0, 0.0)
+        }
+    } else if raw_q > 0.0 && prof.best_r > mu0 {
+        (raw_q, raw_q.sqrt())
+    } else {
+        (0.0, 0.0)
+    };
+    let pvalue = norm_sf(z);
+    log(&format!(
+        "  envelope significance: best fit {} = {} (winner {}), q0 = {}, Z = {}, p = {}",
+        poi_name,
+        g(prof.best_r, 4),
+        prof.best.best_labels.join(" / "),
+        g(q0, 5),
+        g(z, 5),
+        g(pvalue, 5)
+    ));
+
+    Ok(Significance {
+        significance: z,
+        q0,
+        best_r: prof.best_r,
+        pvalue,
+        uncapped: opts.uncapped,
+        null_signal: mu0,
+    })
+}
+
+fn cls_discrete(
+    data: &mut DiscreteProfile<'_>,
+    asimov: &mut DiscreteProfile<'_>,
+    r: f64,
+    qtilde: bool,
+) -> (f64, f64, f64) {
+    let qmu = if r < data.best_r { 0.0 } else { data.q(r) };
+    let qa = asimov.q(r);
+    let mut pmu = norm_sf(qmu.sqrt());
+    let mut one_minus_pb = norm_cdf(qa.sqrt() - qmu.sqrt());
+    if qtilde && qmu > qa && qa > 0.0 {
+        let mos = qa.sqrt();
+        pmu = norm_sf((qmu + qa) / (2.0 * mos));
+        one_minus_pb = norm_sf((qmu - qa) / (2.0 * mos));
+    }
+    let cls = if one_minus_pb > 0.0 {
+        pmu / one_minus_pb
+    } else {
+        0.0
+    };
+    (cls, pmu, one_minus_pb)
+}
+
+fn bracket_above(
+    f: &mut dyn FnMut(f64) -> f64,
+    origin: f64,
+    step: f64,
+) -> Result<f64, String> {
+    let mut offset = step.max(1e-6);
+    for _ in 0..60 {
+        let hi = origin + offset;
+        if f(hi) < 0.0 {
+            return Ok(hi);
+        }
+        offset *= 2.0;
+    }
+    Err(format!(
+        "no upper limit below r = {}",
+        g(origin + offset, 6)
+    ))
+}
+
+fn bracket_below(
+    f: &mut dyn FnMut(f64) -> f64,
+    origin: f64,
+    step: f64,
+    lo_limit: f64,
+) -> Result<f64, String> {
+    let mut prev = origin;
+    let mut offset = step.max(1e-6);
+    for _ in 0..60 {
+        let probe = (origin - offset).max(lo_limit);
+        let val = f(probe);
+        if val < 0.0 || !val.is_finite() {
+            if val.is_finite() {
+                return Ok(probe);
+            }
+            let (mut finite_end, mut bad_end) = (prev, probe);
+            for _ in 0..50 {
+                let mid = 0.5 * (finite_end + bad_end);
+                let vm = f(mid);
+                if vm.is_finite() {
+                    if vm < 0.0 {
+                        return Ok(mid);
+                    }
+                    finite_end = mid;
+                } else {
+                    bad_end = mid;
+                }
+            }
+            return Ok(finite_end);
+        }
+        if probe <= lo_limit {
+            return Err(format!("no limit crossing above r = {}", g(lo_limit, 6)));
+        }
+        prev = probe;
+        offset *= 2.0;
+    }
+    Err(format!(
+        "no limit crossing above r = {}",
+        g(origin - offset, 6)
+    ))
+}
+
+fn prepare_discrete_asimov_bounds(
+    asimov: &mut DiscreteModel,
+    mu0: f64,
+    qtilde: bool,
+) -> Result<(), String> {
+    let poi_idx = asimov.base.primary_poi()?;
+    if mu0 == 0.0 {
+        asimov.base.bounds[poi_idx].0 = 0.0;
+    } else if qtilde {
+        asimov.base.bounds[poi_idx].0 = 0.0_f64.min(mu0);
+    } else if asimov.base.bounds[poi_idx].0 > 0.0_f64.min(mu0) {
+        asimov.base.bounds[poi_idx].0 = f64::NEG_INFINITY;
+    }
+    if asimov.base.bounds[poi_idx].1 < mu0 || asimov.base.bounds[poi_idx].1.is_finite() {
+        asimov.base.bounds[poi_idx].1 = f64::INFINITY;
+    }
+    Ok(())
+}
+
+/// Exact discrete-profiled asymptotic upper limits (`Combine -M AsymptoticLimits` with `RooMultiPdf`),
+/// supporting `qtilde=1/0`, `CLs`/`Pmu`, `blind`, `expected_only`, `observed_only`, and
+/// `signal_for_expected`.
+///
+/// Matches CMS Combine's exact procedure: builds the B-only Asimov from the best-fit B-only
+/// discrete candidate (or default candidate when `blind`), then profiles all discrete slots on both
+/// the Asimov and observed datasets.
+pub fn envelope_limits(
+    model: &DiscreteModel,
+    opts: &LimitsOptions,
+    strategy: EnvelopeStrategy,
+    log: &dyn Fn(&str),
+) -> Result<Limits, String> {
+    model.validate()?;
+    if !(opts.cl > 0.0 && opts.cl < 1.0) {
+        return Err(format!(
+            "envelope_limits: cl must be in (0, 1), got {}",
+            opts.cl
+        ));
+    }
+    let alpha = 1.0 - opts.cl;
+    if opts.expected_only && opts.observed_only {
+        return Err("envelope_limits: expected_only and observed_only cannot both be true".into());
+    }
+    if opts.blind && opts.observed_only {
+        return Err("envelope_limits: blind and observed_only cannot both be true".into());
+    }
+    if !opts.signal_for_expected.is_finite() {
+        return Err(format!(
+            "envelope_limits: signal_for_expected must be finite, got {}",
+            opts.signal_for_expected
+        ));
+    }
+
+    let poi_idx = model.base.primary_poi()?;
+    let poi_name = model.base.names[poi_idx].clone();
+    let compute_expected = !opts.observed_only;
+    let compute_observed = !opts.blind && !opts.expected_only;
+    let mu0 = opts.signal_for_expected;
+    let fast_opts = ParametricFitOptions {
+        compute_covariance: false,
+        ..ParametricFitOptions::default()
+    };
+
+    // Build B-only Asimov dataset (pre-fit from default combo if blind, post-fit from best B-only combo otherwise).
+    let mut asimov_bkg = if opts.blind {
+        let def = model.default_combo();
+        let nom = model.base.nominal(0.0);
+        model.with_asimov_from(&def, &nom)?
+    } else {
+        let bonly = fit_discrete_with(
+            model,
+            &[(poi_name.clone(), 0.0)],
+            None,
+            &fast_opts,
+            strategy,
+            log,
+        )?;
+        if !bonly.penalized_nll.is_finite() {
+            return Err(format!(
+                "envelope_limits: B-only discrete fit failed ({})",
+                bonly.best_fit.message
+            ));
+        }
+        log(&format!(
+            "  Asimov B-only generator: winner [{}] pen_nll={:.6}",
+            bonly.best_labels.join(" / "),
+            bonly.penalized_nll
+        ));
+        model.with_asimov_from(&bonly.best_combo, &bonly.best_fit.point)?
+    };
+    prepare_discrete_asimov_bounds(&mut asimov_bkg, 0.0, opts.qtilde)?;
+    let mut pa_bkg = DiscreteProfile::new_with_hint(&asimov_bkg, &poi_name, strategy, Some(0.0))?;
+    log(&format!(
+        "  Asimov best fit {} = {} (winner [{}])",
+        poi_name,
+        g(pa_bkg.best_r, 4),
+        pa_bkg.best.best_labels.join(" / ")
+    ));
+
+    let compute_exp_on =
+        |pa_exp: &mut DiscreteProfile<'_>, mu0_val: f64| -> Result<[f64; 5], String> {
+            let z_shift = if mu0_val == 0.0 {
+                0.0
+            } else {
+                let nll_zero = pa_exp.nll(0.0);
+                if !nll_zero.is_finite() || !pa_exp.min_pen_nll.is_finite() {
+                    return Err(format!(
+                        "cannot evaluate B-only NLL on Asimov dataset at r = {}",
+                        g(mu0_val, 6)
+                    ));
+                }
+                let q0_a = (2.0 * (nll_zero - pa_exp.min_pen_nll)).max(0.0);
+                if mu0_val >= 0.0 {
+                    q0_a.sqrt()
+                } else {
+                    -q0_a.sqrt()
+                }
+            };
+            let best_r = pa_exp.best_r;
+            let poi_lo = pa_exp.model.base.bounds[poi_idx].0;
+            let mut expected = [f64::NAN; 5];
+
+            for (i, &(_, p)) in QUANTILES.iter().enumerate() {
+                let n_q = norm_ppf(p);
+                let pb_exp = if mu0_val == 0.0 {
+                    p
+                } else {
+                    norm_cdf(n_q + z_shift)
+                };
+                let w_q = match opts.rule {
+                    LimitRule::Cls => pb_exp,
+                    LimitRule::Pmu => 1.0,
+                };
+                let s_q = n_q + norm_isf(alpha * w_q);
+                let target = s_q * s_q;
+
+                if mu0_val != 0.0 && s_q < 0.0 {
+                    let mut f = |r: f64| target - pa_exp.q(r);
+                    let left_anchor = if opts.qtilde { 0.0_f64.min(best_r) } else { poi_lo };
+                    if best_r > left_anchor && left_anchor.is_finite() && f(left_anchor) < 0.0 {
+                        expected[i] = brentq(&mut f, left_anchor, best_r, 1e-9, 1e-7, 100)?;
+                        continue;
+                    }
+                    if !opts.qtilde {
+                        let step = best_r.abs().max(1.0) * 0.5;
+                        if let Ok(lo_cross) = bracket_below(&mut f, best_r, step, poi_lo) {
+                            expected[i] = brentq(&mut f, lo_cross, best_r, 1e-9, 1e-7, 100)?;
+                            continue;
+                        }
+                    }
+                }
+
+                let mut f = |r: f64| target - pa_exp.q(r);
+                let anchor = if mu0_val == 0.0 {
+                    best_r.max(0.0)
+                } else {
+                    best_r
+                };
+                let start_step = if i > 2 && expected[2].is_finite() && expected[2] > anchor {
+                    expected[2] - anchor
+                } else {
+                    anchor.abs().max(1.0)
+                };
+                let hi = bracket_above(&mut f, anchor, start_step.max(1e-3))?;
+                expected[i] = brentq(&mut f, anchor, hi, 1e-9, 1e-7, 100)?;
+            }
+
+            let text: Vec<String> = QUANTILES
+                .iter()
+                .zip(&expected)
+                .map(|((k, _), v)| format!("{k} {}", g(*v, 5)))
+                .collect();
+            log(&format!("  expected: {}", text.join(", ")));
+            Ok(expected)
+        };
+
+    let expected = if compute_expected {
+        if mu0 == 0.0 {
+            compute_exp_on(&mut pa_bkg, 0.0)?
+        } else {
+            let mut asimov_exp = if opts.blind {
+                let def = model.default_combo();
+                model.with_asimov_from(&def, &model.base.nominal(mu0))?
+            } else {
+                let cond = fit_discrete_with(
+                    model,
+                    &[(poi_name.clone(), mu0)],
+                    None,
+                    &fast_opts,
+                    strategy,
+                    log,
+                )?;
+                model.with_asimov_from(&cond.best_combo, &cond.best_fit.point)?
+            };
+            prepare_discrete_asimov_bounds(&mut asimov_exp, mu0, opts.qtilde)?;
+            let mut pa_exp =
+                DiscreteProfile::new_with_hint(&asimov_exp, &poi_name, strategy, Some(mu0))?;
+            compute_exp_on(&mut pa_exp, mu0)?
+        }
+    } else {
+        [f64::NAN; 5]
+    };
+
+    let mut out = Limits {
+        expected,
+        observed: None,
+    };
+
+    if compute_observed {
+        let mut data_model = model.clone();
+        if opts.qtilde {
+            data_model.base.bounds[poi_idx].0 = 0.0;
+        } else if data_model.base.bounds[poi_idx].0 >= 0.0 {
+            data_model.base.bounds[poi_idx].0 = f64::NEG_INFINITY;
+        }
+        if data_model.base.bounds[poi_idx].1.is_finite() {
+            data_model.base.bounds[poi_idx].1 = f64::INFINITY;
+        }
+
+        let mut pd = DiscreteProfile::new_with_hint(&data_model, &poi_name, strategy, None)?;
+        log(&format!(
+            "  data best fit {} = {} (winner [{}])",
+            poi_name,
+            g(pd.best_r, 4),
+            pd.best.best_labels.join(" / ")
+        ));
+        let best = pd.best_r;
+        let scale = if expected[2].is_finite() && expected[2] > 0.0 {
+            expected[2]
+        } else {
+            1.0
+        };
+
+        let rule = opts.rule;
+        let qtilde = opts.qtilde;
+        let mut eval_tails = |r: f64| -> (f64, f64, f64) {
+            if !qtilde && rule == LimitRule::Pmu {
+                let qmu = if r < pd.best_r { 0.0 } else { pd.q(r) };
+                let pmu = norm_sf(qmu.sqrt());
+                (pmu, pmu, 1.0)
+            } else {
+                cls_discrete(&mut pd, &mut pa_bkg, r, qtilde)
+            }
+        };
+        let pick = |(cls_v, pmu_v, _): (f64, f64, f64)| -> f64 {
+            match rule {
+                LimitRule::Cls => cls_v,
+                LimitRule::Pmu => pmu_v,
+            }
+        };
+
+        let mut lo = best.max(0.0) + 1e-4 * scale;
+        if !qtilde && rule == LimitRule::Pmu && best < 0.0 && pick(eval_tails(lo)) <= alpha {
+            let lo_neg = best + 1e-4 * scale.min((0.0 - best).abs().max(1e-6));
+            let mut f_neg = |r: f64| pick(eval_tails(r)) - alpha;
+            if f_neg(lo_neg) > 0.0 && f_neg(lo) <= 0.0 {
+                let obs = brentq(&mut f_neg, lo_neg, lo, 1e-9, 1e-7, 100)?;
+                log(&format!("  observed: {}", g(obs, 5)));
+                out.observed = Some(obs);
+                return Ok(out);
+            }
+            lo = lo_neg;
+        }
+
+        let mut f = |r: f64| pick(eval_tails(r)) - alpha;
+        let start_offset = scale.max(lo.abs()).max(1e-3);
+        let hi = bracket_above(&mut f, lo, start_offset)?;
+        let obs = brentq(&mut f, lo, hi, 1e-9, 1e-7, 100)?;
+        log(&format!("  observed: {}", g(obs, 5)));
+        out.observed = Some(obs);
+    }
+
+    Ok(out)
+}
+
+// ============================================================================
+// 4. Single-Command `bias-study` Engine (`G2.06` + `REV-STAT-13`)
+// ============================================================================
+
+/// Configuration for [`run_bias_study`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct BiasStudyConfig {
+    /// Truth discrete combinations to generate toys from. If empty, uses ALL active combinations
+    /// of the model for a full $M \times M$ cross-check matrix.
+    pub truth_combos: Vec<Vec<usize>>,
+    /// If `true`, fits BOTH the discrete envelope AND every fixed active candidate combination on
+    /// every toy for a full $M \times M$ (+ envelope) bias matrix; if `false`, fits only `"envelope"`.
+    pub fit_fixed_combos: bool,
+    /// Injected signal strengths $\mu_{\text{inj}}$ to test (e.g., `vec![0.0, 1.0]`).
+    pub injected_signals: Vec<f64>,
+    /// Number of frequentist toys per `(truth_combo, injected_mu)` cell.
+    pub n_toys: usize,
+    /// Base deterministic seed (each toy receives an independent SplitMix64 seed so `rayon`
+    /// execution is bit-reproducible regardless of thread count).
+    pub seed: u64,
+    /// Envelope optimization strategy used when fitting `"envelope"`.
+    pub strategy: EnvelopeStrategy,
+    /// Pass criterion on $|\text{median pull}|$ (default `0.14`, CMS $H\to\gamma\gamma$ bias criterion).
+    pub pull_threshold: f64,
+}
+
+impl Default for BiasStudyConfig {
+    fn default() -> Self {
+        Self {
+            truth_combos: Vec::new(),
+            fit_fixed_combos: true,
+            injected_signals: vec![0.0, 1.0],
+            n_toys: 200,
+            seed: 42,
+            strategy: EnvelopeStrategy::Auto,
+            pull_threshold: 0.14,
+        }
+    }
+}
+
+/// Summary statistics for one `(truth_label, fit_label, injected_mu)` cell of a bias study.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BiasCellSummary {
+    /// Label of the generating truth PDF combination.
+    pub truth_label: String,
+    /// Label of the fitting model (`"envelope"` or a fixed candidate combination label).
+    pub fit_label: String,
+    /// Injected true signal strength $\mu_{\text{inj}}$.
+    pub injected_mu: f64,
+    /// Number of toys with converged fits and finite positive POI uncertainty $\sigma_{\hat\mu}$.
+    pub n_converged: usize,
+    /// Total number of toys generated for this cell.
+    pub n_toys: usize,
+    /// Sample mean of pulls $(\hat\mu - \mu_{\text{inj}}) / \sigma_{\hat\mu}$.
+    pub mean_pull: f64,
+    /// Sample median of pulls $(\hat\mu - \mu_{\text{inj}}) / \sigma_{\hat\mu}$.
+    pub median_pull: f64,
+    /// Sample standard deviation of pulls.
+    pub pull_width: f64,
+    /// Mean raw signal-strength bias $\langle \hat\mu - \mu_{\text{inj}} \rangle$.
+    pub mean_bias_mu: f64,
+    /// Empirical 68% coverage: fraction of converged toys with $|\hat\mu - \mu_{\text{inj}}| \le \sigma_{\hat\mu}$.
+    pub coverage_68: f64,
+    /// `true` iff `n_converged > 0 && median_pull.abs() < pull_threshold`.
+    pub passed: bool,
+    /// All converged per-toy pulls $(\hat\mu - \mu_{\text{inj}}) / \sigma_{\hat\mu}$ in toy-index order.
+    pub pulls: Vec<f64>,
+}
+
+/// Aggregated result of [`run_bias_study`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct BiasStudyResult {
+    /// Primary POI name (e.g., `"r"`).
+    pub poi: String,
+    /// Bias pass criterion on $|\text{median pull}|$ used to evaluate `passed`.
+    pub pull_threshold: f64,
+    /// All evaluated `(truth, fit, injected_mu)` cells.
+    pub cells: Vec<BiasCellSummary>,
+    /// `true` iff every `"envelope"` cell (or all cells if no `"envelope"` cells exist) passed
+    /// $|\text{median pull}| < \text{pull\_threshold}$.
+    pub all_passed: bool,
+}
+
+impl BiasStudyResult {
+    /// Serialize the complete bias study (including per-cell pull arrays) to RFC 8259 JSON.
+    pub fn to_json(&self) -> String {
+        let opt_num = |v: f64| -> Value {
+            if v.is_finite() {
+                json!(v)
+            } else {
+                Value::Null
+            }
+        };
+        let cells_json: Vec<Value> = self
+            .cells
+            .iter()
+            .map(|c| {
+                let mut obj = Map::new();
+                obj.insert("truth_label".into(), json!(c.truth_label));
+                obj.insert("fit_label".into(), json!(c.fit_label));
+                obj.insert("injected_mu".into(), opt_num(c.injected_mu));
+                obj.insert("n_converged".into(), json!(c.n_converged));
+                obj.insert("n_toys".into(), json!(c.n_toys));
+                obj.insert("mean_pull".into(), opt_num(c.mean_pull));
+                obj.insert("median_pull".into(), opt_num(c.median_pull));
+                obj.insert("pull_width".into(), opt_num(c.pull_width));
+                obj.insert("mean_bias_mu".into(), opt_num(c.mean_bias_mu));
+                obj.insert("coverage_68".into(), opt_num(c.coverage_68));
+                obj.insert("passed".into(), json!(c.passed));
+                obj.insert(
+                    "pulls".into(),
+                    Value::Array(c.pulls.iter().map(|&p| opt_num(p)).collect()),
+                );
+                Value::Object(obj)
+            })
+            .collect();
+
+        let root = json!({
+            "poi": self.poi,
+            "pull_threshold": opt_num(self.pull_threshold),
+            "all_passed": self.all_passed,
+            "cells": cells_json,
+        });
+        serde_json::to_string_pretty(&root).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Format a crisp human-readable ASCII summary table of all bias-study cells.
+    pub fn summary_table(&self) -> String {
+        let mut lines = Vec::with_capacity(self.cells.len() + 3);
+        lines.push(format!(
+            "{:<18} {:<18} {:>7} {:>9} {:>10} {:>11} {:>8} {:>9} {:>7} {:>6}",
+            "Truth",
+            "Fit",
+            "mu_inj",
+            "Conv",
+            "MeanPull",
+            "MedPull",
+            "Width",
+            "MeanBias",
+            "Cov68",
+            "Status"
+        ));
+        lines.push("-".repeat(112));
+        for c in &self.cells {
+            let status = if c.passed { "PASS" } else { "FAIL" };
+            lines.push(format!(
+                "{:<18} {:<18} {:>7.2} {:>4}/{:<4} {:>+10.4} {:>+11.4} {:>8.3} {:>+9.4} {:>6.1}% {:>6}",
+                truncate_label(&c.truth_label, 18),
+                truncate_label(&c.fit_label, 18),
+                c.injected_mu,
+                c.n_converged,
+                c.n_toys,
+                c.mean_pull,
+                c.median_pull,
+                c.pull_width,
+                c.mean_bias_mu,
+                c.coverage_68 * 100.0,
+                status
+            ));
+        }
+        lines.push(format!(
+            "Overall envelope bias check (|median pull| < {:.2}): {}",
+            self.pull_threshold,
+            if self.all_passed { "PASS" } else { "FAIL" }
+        ));
+        lines.join("\n")
+    }
+}
+
+fn truncate_label(s: &str, max_len: usize) -> String {
+    if s.chars().count() <= max_len {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_len.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Extract `(r_hat, r_err)` from a [`FitResult`] for parameter `poi_name` at index `poi_idx`.
+fn extract_poi_val_err(fit: &FitResult, poi_name: &str, poi_idx: usize) -> Option<(f64, f64)> {
+    if !fit.converged || !fit.nll.is_finite() {
+        return None;
+    }
+    let val = fit.point.get(poi_idx).copied()?;
+    let free_pos = fit.names.iter().position(|n| n == poi_name)?;
+    let err = fit.errors.get(free_pos).copied()?;
+    if val.is_finite() && err.is_finite() && err > 0.0 {
+        Some((val, err))
+    } else {
+        None
+    }
+}
+
+/// Summarize collected `(bias_mu, pull, covered_68)` samples for one bias-study cell.
+fn summarize_bias_cell(
+    truth_label: String,
+    fit_label: String,
+    injected_mu: f64,
+    n_toys: usize,
+    samples: Vec<(f64, f64, bool)>,
+    pull_threshold: f64,
+) -> BiasCellSummary {
+    let n_converged = samples.len();
+    if n_converged == 0 {
+        return BiasCellSummary {
+            truth_label,
+            fit_label,
+            injected_mu,
+            n_converged: 0,
+            n_toys,
+            mean_pull: f64::NAN,
+            median_pull: f64::NAN,
+            pull_width: f64::NAN,
+            mean_bias_mu: f64::NAN,
+            coverage_68: 0.0,
+            passed: false,
+            pulls: Vec::new(),
+        };
+    }
+
+    let nf = n_converged as f64;
+    let pulls: Vec<f64> = samples.iter().map(|&(_, p, _)| p).collect();
+    let mean_pull = pulls.iter().sum::<f64>() / nf;
+    let mean_bias_mu = samples.iter().map(|&(b, _, _)| b).sum::<f64>() / nf;
+    let n_cov = samples.iter().filter(|&&(_, _, cov)| cov).count();
+    let coverage_68 = n_cov as f64 / nf;
+
+    let mut sorted = pulls.clone();
+    sorted.sort_by(f64::total_cmp);
+    let median_pull = if n_converged % 2 == 1 {
+        sorted[n_converged / 2]
+    } else {
+        0.5 * (sorted[n_converged / 2 - 1] + sorted[n_converged / 2])
+    };
+
+    let pull_width = if n_converged >= 2 {
+        let var: f64 = pulls
+            .iter()
+            .map(|&p| (p - mean_pull).powi(2))
+            .sum::<f64>()
+            / (nf - 1.0);
+        var.max(0.0).sqrt()
+    } else {
+        0.0
+    };
+
+    let passed = median_pull.is_finite() && median_pull.abs() < pull_threshold;
+
+    BiasCellSummary {
+        truth_label,
+        fit_label,
+        injected_mu,
+        n_converged,
+        n_toys,
+        mean_pull,
+        median_pull,
+        pull_width,
+        mean_bias_mu,
+        coverage_68,
+        passed,
+        pulls,
+    }
+}
+
+/// Run a single-command discrete-profiling bias study (`G2.06` + `REV-STAT-13`):
+/// 1. Fits each truth PDF combination to data (at $r = 0$, falling back to best-fit if needed) to
+///    obtain realistic background parameters;
+/// 2. Injects each $\mu_{\text{inj}} \in \text{cfg.injected\_signals}$ and generates `cfg.n_toys`
+///    bit-reproducible frequentist toys in parallel (`rayon`) via SplitMix64 per-toy seeds;
+/// 3. Fits the discrete envelope (and, when `cfg.fit_fixed_combos` is `true`, every fixed candidate
+///    combination) to each toy;
+/// 4. Computes pull $(\hat\mu - \mu_{\text{inj}}) / \sigma_{\hat\mu}$, mean/median pull, pull
+///    width, mean bias, empirical 68% coverage, and CMS pass/fail status against `cfg.pull_threshold`.
+pub fn run_bias_study(
+    model: &DiscreteModel,
+    cfg: &BiasStudyConfig,
+    log: &dyn Fn(&str),
+) -> Result<BiasStudyResult, String> {
+    model.validate()?;
+    if cfg.n_toys == 0 {
+        return Err("run_bias_study: n_toys must be >= 1".into());
+    }
+    if cfg.injected_signals.is_empty() {
+        return Err("run_bias_study: injected_signals must not be empty".into());
+    }
+    if cfg.injected_signals.iter().any(|v| !v.is_finite()) {
+        return Err("run_bias_study: all injected_signals must be finite".into());
+    }
+    if !cfg.pull_threshold.is_finite() || cfg.pull_threshold <= 0.0 {
+        return Err(format!(
+            "run_bias_study: pull_threshold must be finite > 0, got {}",
+            cfg.pull_threshold
+        ));
+    }
+
+    let poi_idx = model.base.primary_poi()?;
+    let poi_name = model.base.names[poi_idx].clone();
+    let all_fit_combos = model.enumerate_combinations();
+    let truth_combos = if cfg.truth_combos.is_empty() {
+        all_fit_combos.clone()
+    } else {
+        for tc in &cfg.truth_combos {
+            let _ = model.penalty(tc)?;
+        }
+        cfg.truth_combos.clone()
+    };
+
+    let fit_opts_cov = ParametricFitOptions {
+        compute_covariance: true,
+        ..ParametricFitOptions::default()
+    };
+    let fit_opts_fast = ParametricFitOptions {
+        compute_covariance: false,
+        ..ParametricFitOptions::default()
+    };
+    let reuse_fixed_for_envelope = cfg.fit_fixed_combos
+        && matches!(
+            cfg.strategy.resolve(all_fit_combos.len()),
+            EnvelopeStrategy::Exhaustive
+        );
+
+    let mut cells = Vec::new();
+
+    for (t_idx, truth_combo) in truth_combos.iter().enumerate() {
+        let truth_label = model.combo_label(truth_combo);
+
+        // Fit truth combination to data at r = 0 to anchor realistic background parameters.
+        let bonly_eval = evaluate_combo(
+            model,
+            truth_combo,
+            &[(poi_name.clone(), 0.0)],
+            None,
+            &fit_opts_fast,
+        )?;
+        let base_truth_point = if bonly_eval.fit.nll.is_finite() {
+            bonly_eval.fit.point
+        } else {
+            let uncond = evaluate_combo(model, truth_combo, &[], None, &fit_opts_fast)?;
+            if uncond.fit.nll.is_finite() {
+                uncond.fit.point
+            } else {
+                model.base.nominal(0.0)
+            }
+        };
+
+        for (m_idx, &mu_inj) in cfg.injected_signals.iter().enumerate() {
+            let mut gen_params = base_truth_point.clone();
+            gen_params[poi_idx] = mu_inj;
+
+            // Ensure toy-fit POI bounds permit symmetric fluctuations around mu_inj.
+            let mut fit_template = model.clone();
+            if fit_template.base.bounds[poi_idx].0 >= mu_inj {
+                fit_template.base.bounds[poi_idx].0 = mu_inj - 10.0;
+            }
+            if fit_template.base.bounds[poi_idx].1 <= mu_inj {
+                fit_template.base.bounds[poi_idx].1 = mu_inj + 10.0;
+            }
+
+            // Per-toy parallel generation + fitting.
+            // Each toy returns `(envelope_sample, fixed_combo_samples)`.
+            type ToyOutcome = (Option<(f64, f64, bool)>, Vec<Option<(f64, f64, bool)>>);
+            let outcomes: Vec<ToyOutcome> = (0..cfg.n_toys)
+                .into_par_iter()
+                .map(|toy_idx| -> Result<ToyOutcome, String> {
+                    let toy_seed = derive_toy_seed(cfg.seed, t_idx, m_idx, toy_idx);
+                    let mut rng = Rng::new(toy_seed);
+                    let toy_model = fit_template.with_toy_from(truth_combo, &gen_params, &mut rng)?;
+
+                    let mut fixed_samples = if cfg.fit_fixed_combos {
+                        vec![None; all_fit_combos.len()]
+                    } else {
+                        Vec::new()
+                    };
+
+                    let env_sample = if reuse_fixed_for_envelope {
+                        // Fit every candidate combination once (with covariance) and take exact envelope winner.
+                        let mut best_pen = f64::INFINITY;
+                        let mut best_combo_idx: Option<usize> = None;
+                        let mut best_val_err: Option<(f64, f64)> = None;
+
+                        for (c_idx, fit_combo) in all_fit_combos.iter().enumerate() {
+                            let ev = evaluate_combo(
+                                &toy_model,
+                                fit_combo,
+                                &[],
+                                Some(&gen_params),
+                                &fit_opts_cov,
+                            )?;
+                            let val_err = extract_poi_val_err(&ev.fit, &poi_name, poi_idx);
+                            if let Some((r_hat, r_err)) = val_err {
+                                let bias = r_hat - mu_inj;
+                                let pull = bias / r_err;
+                                fixed_samples[c_idx] = Some((bias, pull, bias.abs() <= r_err));
+                            }
+                            let better = match best_combo_idx {
+                                None => ev.penalized_nll.is_finite(),
+                                Some(b_idx) => is_better_combo(
+                                    ev.penalized_nll,
+                                    &ev.combo,
+                                    best_pen,
+                                    &all_fit_combos[b_idx],
+                                ),
+                            };
+                            if better {
+                                best_pen = ev.penalized_nll;
+                                best_combo_idx = Some(c_idx);
+                                best_val_err = val_err;
+                            }
+                        }
+
+                        best_val_err.map(|(r_hat, r_err)| {
+                            let bias = r_hat - mu_inj;
+                            let pull = bias / r_err;
+                            (bias, pull, bias.abs() <= r_err)
+                        })
+                    } else {
+                        // Envelope fit via requested strategy.
+                        let env_res = fit_discrete_with(
+                            &toy_model,
+                            &[],
+                            Some(&gen_params),
+                            &fit_opts_cov,
+                            cfg.strategy,
+                            &crate::quiet,
+                        )?;
+                        let env_s = extract_poi_val_err(&env_res.best_fit, &poi_name, poi_idx)
+                            .map(|(r_hat, r_err)| {
+                                let bias = r_hat - mu_inj;
+                                let pull = bias / r_err;
+                                (bias, pull, bias.abs() <= r_err)
+                            });
+
+                        if cfg.fit_fixed_combos {
+                            for (c_idx, fit_combo) in all_fit_combos.iter().enumerate() {
+                                let ev = evaluate_combo(
+                                    &toy_model,
+                                    fit_combo,
+                                    &[],
+                                    Some(&gen_params),
+                                    &fit_opts_cov,
+                                )?;
+                                if let Some((r_hat, r_err)) =
+                                    extract_poi_val_err(&ev.fit, &poi_name, poi_idx)
+                                {
+                                    let bias = r_hat - mu_inj;
+                                    let pull = bias / r_err;
+                                    fixed_samples[c_idx] = Some((bias, pull, bias.abs() <= r_err));
+                                }
+                            }
+                        }
+                        env_s
+                    };
+
+                    Ok((env_sample, fixed_samples))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+
+            // Aggregate envelope cell first, then each fixed-combo cell (if requested).
+            let env_collected: Vec<(f64, f64, bool)> =
+                outcomes.iter().filter_map(|(e, _)| *e).collect();
+            let env_cell = summarize_bias_cell(
+                truth_label.clone(),
+                "envelope".to_string(),
+                mu_inj,
+                cfg.n_toys,
+                env_collected,
+                cfg.pull_threshold,
+            );
+            log(&format!(
+                "  bias-study truth=[{truth_label}] mu={:.2} fit=[envelope]: med_pull={:+.4} width={:.3} cov68={:.1}% ({}/{}) {}",
+                mu_inj,
+                env_cell.median_pull,
+                env_cell.pull_width,
+                env_cell.coverage_68 * 100.0,
+                env_cell.n_converged,
+                env_cell.n_toys,
+                if env_cell.passed { "PASS" } else { "FAIL" }
+            ));
+            cells.push(env_cell);
+
+            if cfg.fit_fixed_combos {
+                for (c_idx, fit_combo) in all_fit_combos.iter().enumerate() {
+                    let fit_label = model.combo_label(fit_combo);
+                    let collected: Vec<(f64, f64, bool)> = outcomes
+                        .iter()
+                        .filter_map(|(_, fixed_v)| fixed_v.get(c_idx).copied().flatten())
+                        .collect();
+                    let cell = summarize_bias_cell(
+                        truth_label.clone(),
+                        fit_label,
+                        mu_inj,
+                        cfg.n_toys,
+                        collected,
+                        cfg.pull_threshold,
+                    );
+                    cells.push(cell);
+                }
+            }
+        }
+    }
+
+    let env_cells: Vec<&BiasCellSummary> =
+        cells.iter().filter(|c| c.fit_label == "envelope").collect();
+    let all_passed = if env_cells.is_empty() {
+        cells.iter().all(|c| c.passed)
+    } else {
+        env_cells.iter().all(|c| c.passed)
+    };
+
+    Ok(BiasStudyResult {
+        poi: poi_name,
+        pull_threshold: cfg.pull_threshold,
+        cells,
+        all_passed,
+    })
+}
+
+// Compile-time thread-safety guarantees (`Send + Sync + Clone + Debug`).
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync + Clone + std::fmt::Debug>() {}
+    assert_send_sync::<DiscreteCandidate>();
+    assert_send_sync::<DiscreteSlot>();
+    assert_send_sync::<DiscreteModel>();
+    assert_send_sync::<EnvelopeStrategy>();
+    assert_send_sync::<DiscreteFitResult>();
+    assert_send_sync::<EnvelopePoint>();
+    assert_send_sync::<EnvelopeScanResult>();
+    assert_send_sync::<BiasStudyConfig>();
+    assert_send_sync::<BiasCellSummary>();
+    assert_send_sync::<BiasStudyResult>();
+};
