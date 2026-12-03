@@ -71,18 +71,41 @@ impl<'a> Scan<'a> {
         res
     }
 
-    /// The value on one side (`direction` -1 or +1) where NLL - NLL_min = 0.5, or the bound (`lo`, `hi`) if it is
+    /// The value on one side (`direction` -1 or +1) where NLL - NLL_min = `level`, or the bound (`lo`, `hi`) if it is
     /// reached first: steps of `step`, doubling, then Brent's method inside the first bracket.
-    fn crossing(&mut self, direction: f64, step: f64, lo: f64, hi: f64) -> Result<f64, String> {
-        let level = 0.5;
+    fn crossing(&mut self, direction: f64, step: f64, lo: f64, hi: f64, level: f64) -> Result<f64, String> {
         let x0 = self.best.point[self.k];
         let min_nll = self.best.nll;
         let (mut a, mut b) = (x0, x0 + direction * step);
         for _ in 0..40 {
             b = b.max(lo).min(hi);
-            if self.at(b).nll - min_nll - level > 0.0 {
+            let nll_b = self.at(b).nll;
+            if nll_b - min_nll - level > 0.0 || !nll_b.is_finite() {
+                // If stepping hit an infinite NLL domain boundary, shrink toward `a` until finite before Brent
+                let mut f_b = b;
+                if !nll_b.is_finite() {
+                    let (mut finite_end, mut inf_end) = (a, b);
+                    for _ in 0..40 {
+                        let mid = 0.5 * (finite_end + inf_end);
+                        let nm = self.at(mid).nll;
+                        if nm.is_finite() {
+                            if nm - min_nll - level > 0.0 {
+                                f_b = mid;
+                                break;
+                            }
+                            finite_end = mid;
+                        } else {
+                            inf_end = mid;
+                        }
+                        f_b = finite_end;
+                    }
+                    if self.at(f_b).nll - min_nll - level <= 0.0 {
+                        return Ok(f_b);
+                    }
+                    a = finite_end;
+                }
                 let mut f = |v: f64| self.at(v).nll - min_nll - level;
-                return brentq(&mut f, a.min(b), a.max(b), 1e-6, 1e-6, 100);
+                return brentq(&mut f, a.min(f_b), a.max(f_b), 1e-6, 1e-6, 100);
             }
             if b == lo || b == hi {
                 return Ok(b);
@@ -91,6 +114,43 @@ impl<'a> Scan<'a> {
         }
         Ok(b)
     }
+}
+
+/// Compute the 1D profile-likelihood interval `[lo, best, hi]` for parameter `name` at NLL rise `delta_nll`
+/// (e.g., `0.5` for exact 1-sigma / 68.27% CL, `0.4944731145` for Combine's 68.00% CL, `1.92072941` for 95% CL).
+pub fn profile_interval(
+    model: &Model,
+    name: &str,
+    best: &FitResult,
+    delta_nll: f64,
+) -> Result<[f64; 3], String> {
+    if !(delta_nll > 0.0 && delta_nll.is_finite()) {
+        return Err(format!("profile_interval: delta_nll must be finite and > 0, got {delta_nll}"));
+    }
+    let k = model
+        .names
+        .iter()
+        .position(|n| n == name)
+        .ok_or_else(|| format!("profile_interval: unknown parameter '{name}'"))?;
+    let x0 = best.point[k];
+    let (lo_b, hi_b) = model.bounds[k];
+    let step = best
+        .names
+        .iter()
+        .position(|n| n == name)
+        .map(|i| best.errors[i])
+        .filter(|e| e.is_finite() && *e > 0.0)
+        .unwrap_or_else(|| {
+            if lo_b.is_finite() && hi_b.is_finite() && hi_b > lo_b {
+                0.1 * (hi_b - lo_b)
+            } else {
+                x0.abs().max(1.0) * 0.5
+            }
+        });
+    let mut scan = Scan::new(model, name, best);
+    let lo = scan.crossing(-1.0, step, lo_b, hi_b, delta_nll)?;
+    let hi = scan.crossing(1.0, step, lo_b, hi_b, delta_nll)?;
+    Ok([lo, x0, hi])
 }
 
 /// One parameter's entry in `impacts.json`.
@@ -173,7 +233,7 @@ pub fn impacts(
     };
     let k_r = m.index(&poi);
     if r_min != 0.0 {
-        m.bounds[k_r] = (r_min, f64::INFINITY);
+        m.bounds[k_r] = (r_min, m.bounds[k_r].1);
     }
     let m = &m;
     let best = fit(m, &[], None, &crate::quiet)?;
@@ -196,8 +256,8 @@ pub fn impacts(
     };
     let mut scan_r = Scan::new(m, &poi, &best);
     let r_err = error_of(&poi);
-    let r_lo = scan_r.crossing(-1.0, r_err, m.bounds[k_r].0, f64::INFINITY)?;
-    let r_hi = scan_r.crossing(1.0, r_err, f64::NEG_INFINITY, f64::INFINITY)?;
+    let r_lo = scan_r.crossing(-1.0, r_err, m.bounds[k_r].0, m.bounds[k_r].1, 0.5)?;
+    let r_hi = scan_r.crossing(1.0, r_err, m.bounds[k_r].0, m.bounds[k_r].1, 0.5)?;
     log(&format!(
         "best fit {poi} = {}  -{} / +{}",
         g(r_hat, 4),
@@ -218,11 +278,13 @@ pub fn impacts(
         let mut scan = Scan::new(m, name, &best);
         let (lo_b, hi_b) = m.bounds[k];
         let err = error_of(name);
-        let t_lo = scan.crossing(-1.0, err, lo_b, hi_b)?;
-        let t_hi = scan.crossing(1.0, err, lo_b, hi_b)?;
+        let t_lo = scan.crossing(-1.0, err, lo_b, hi_b, 0.5)?;
+        let t_hi = scan.crossing(1.0, err, lo_b, hi_b, 0.5)?;
         let r_at_lo = scan.at(t_lo).point[k_r];
         let r_at_hi = scan.at(t_hi).point[k_r];
-        let constraint = m.constraints.iter().find(|c| c.index == k);
+        let constraint = (!m.is_constraint_ignored(k))
+            .then(|| m.constraints.iter().find(|c| c.index == k))
+            .flatten();
         let prefit = match constraint {
             Some(c) => [m.gobs[k] - c.sigma_down, m.gobs[k], m.gobs[k] + c.sigma_up],
             None => [m.initial[k]; 3],

@@ -165,7 +165,9 @@ pub fn asimov_fitted(model: &Model, r: f64) -> Result<(Model, FitResult), String
     let mut gobs = model.gobs.clone();
     // In = theta-hat, as asimovDatasetWithFit, within the observable's range where it has one
     for k in model.constraints.iter().map(|c| c.index).chain(model.poisson.iter().copied()) {
-        gobs[k] = b.point[k].clamp(model.gobs_bounds[k].0, model.gobs_bounds[k].1);
+        if !model.is_constraint_ignored(k) {
+            gobs[k] = b.point[k].clamp(model.gobs_bounds[k].0, model.gobs_bounds[k].1);
+        }
     }
     Ok((model.with_data(Some(counts), Some(gobs), Some(x)), b))
 }

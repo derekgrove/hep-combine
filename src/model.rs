@@ -155,7 +155,34 @@ impl LnNColumn {
     }
 }
 
-/// A Gaussian constraint on parameter `index`: mean, sigma below the mean, sigma above.
+/// Sample a bifurcated Gaussian with mode `mode`, left width `sigma_left` (`x < mode`),
+/// and right width `sigma_right` (`x >= mode`).
+///
+/// Matches ROOT/Combine's `RooBifurGauss` density:
+/// `p(x) ∝ exp(-(x - mode)^2 / (2 sigma_left^2))` for `x < mode`,
+/// `p(x) ∝ exp(-(x - mode)^2 / (2 sigma_right^2))` for `x >= mode`,
+/// which places probability mass `sigma_left / (sigma_left + sigma_right)` below `mode`
+/// and `sigma_right / (sigma_left + sigma_right)` above `mode`.
+pub fn sample_bifur_gauss(
+    mode: f64,
+    sigma_left: f64,
+    sigma_right: f64,
+    rng: &mut crate::fit::Rng,
+) -> f64 {
+    if (sigma_left - sigma_right).abs() <= 1e-12 * sigma_left.max(sigma_right).max(1.0) {
+        return rng.normal(mode, sigma_right);
+    }
+    let p_left = sigma_left / (sigma_left + sigma_right);
+    let z = rng.normal(0.0, 1.0).abs();
+    if rng.uniform() < p_left {
+        mode - sigma_left * z
+    } else {
+        mode + sigma_right * z
+    }
+}
+
+/// A Gaussian (or asymmetric bifurcated Gaussian) constraint on parameter `index`:
+/// mean, sigma below the mean, sigma above.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Constraint {
     /// The constrained parameter (index into `Model::names`).
@@ -166,6 +193,67 @@ pub struct Constraint {
     pub sigma_down: f64,
     /// Its width above the mean.
     pub sigma_up: f64,
+}
+
+impl Constraint {
+    /// Whether this constraint has unequal downward and upward widths (asymmetric `param` / `RooBifurGauss`).
+    pub fn is_asymmetric(&self) -> bool {
+        (self.sigma_down - self.sigma_up).abs() > 1e-12 * self.sigma_down.max(self.sigma_up).max(1.0)
+    }
+
+    /// Constraint NLL contribution `0.5 * ((value - gobs) / sigma)^2` and derivative wrt `value`.
+    pub fn nll_and_grad(&self, value: f64, gobs: f64) -> (f64, f64) {
+        let d = value - gobs;
+        let s = if d >= 0.0 { self.sigma_up } else { self.sigma_down };
+        (0.5 * (d / s).powi(2), d / (s * s))
+    }
+
+    /// Draw a parameter value from this constraint PDF centered at global observable `centre`
+    /// (left width `sigma_down`, right width `sigma_up`).
+    pub fn sample_param(&self, centre: f64, rng: &mut crate::fit::Rng) -> f64 {
+        sample_bifur_gauss(centre, self.sigma_down, self.sigma_up, rng)
+    }
+
+    /// Draw a frequentist toy global observable given fixed parameter value `param_val`.
+    ///
+    /// Matches Combine's `RooBifurGauss(n, n_In, sigma_down, sigma_up)` (`ModelTools.py:688-702`):
+    /// because the kernel uses `sigma_down` when `n < n_In` (`n_In > n`) and `sigma_up` when
+    /// `n >= n_In` (`n_In <= n`), fluctuating `n_In` at fixed `n = param_val` swaps left/right widths!
+    pub fn sample_gobs(&self, param_val: f64, rng: &mut crate::fit::Rng) -> f64 {
+        sample_bifur_gauss(param_val, self.sigma_up, self.sigma_down, rng)
+    }
+}
+
+/// How a cell's expected yield is scaled by the physics model (POIs or derived expressions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YieldScale {
+    /// Unscaled (multiplier `1.0`, e.g. backgrounds in `defaultModel`).
+    One,
+    /// Multiplied directly by parameter `Model::names[k]` (e.g. `r` for signal in `defaultModel`).
+    Param(usize),
+    /// Multiplied by `Model::yield_exprs[e]` (arbitrary differentiable formula of model parameters).
+    Expr(usize),
+}
+
+/// A differentiable expression referenced by [`YieldScale::Expr`].
+#[derive(Debug, Clone)]
+pub struct YieldExpr {
+    pub name: String,
+    pub expr: crate::formula::Expr,
+    /// Parameter indices into `Model::names` for `@0`, `@1`, ...
+    pub args: Vec<usize>,
+}
+
+/// A formula-based Gaussian constraint (`<name> constr <formula> <args> <sigma>`),
+/// contributing `0.5 * (f(args) / sigma)^2` to the NLL with exact analytic gradient.
+#[derive(Debug, Clone)]
+pub struct FormulaConstraint {
+    pub name: String,
+    pub expr: crate::formula::Expr,
+    /// Parameter indices into `Model::names` for `@0`, `@1`, ...
+    pub args: Vec<usize>,
+    /// Gaussian width `sigma > 0`.
+    pub sigma: f64,
 }
 
 /// The likelihood of one datacard.
@@ -240,15 +328,48 @@ pub struct Model {
     pub formulas: Vec<Formula>,
     /// The channel of each bin (differs from `bins` when a channel holds several histogram bins).
     pub channel_of: Vec<String>,
+    /// Indices of the parameters of interest into `names` (default `[r_idx]`; `poi` stays synced with `names[pois[0]]`).
+    pub pois: Vec<usize>,
+    /// Per-cell physics-model yield multiplier (default `Param(r_idx)` for signal cells and `One` for backgrounds).
+    pub cell_yield_scale: Vec<YieldScale>,
+    /// Differentiable yield expressions referenced by [`YieldScale::Expr`].
+    pub yield_exprs: Vec<YieldExpr>,
+    /// Channel mask per expanded bin: when `true`, skips the bin's data Poisson NLL/gradient contribution while
+    /// keeping constraints and yields active (`--channel-masks` / `mask_<ch>=1`).
+    pub channel_mask: Vec<bool>,
+    /// Combine's `CMSHistErrorPropagator` name for each bin's merged BB-lite parameter (`prop_bin<channel>_bin<idx>`).
+    pub bb_names: Vec<String>,
+    /// Initial / post-fit value for each bin's merged BB-lite parameter (default `0.0`; used when freezing a BB bin).
+    pub bb_initial: Vec<f64>,
+    /// Optional per-bin range override for merged BB-lite parameters (from `--setParameterRanges`); falls back to `bb_range`.
+    pub bb_bounds: Vec<Option<(f64, f64)>>,
+    /// Frozen value for each bin's merged BB-lite parameter: when `Some(val)`, bypasses analytic quadratic profiling
+    /// and holds the BB shift at `val` (`CMSHistErrorPropagator.cc:234`).
+    pub bb_frozen: Vec<Option<f64>>,
+    /// Formula-based Gaussian constraints (`constr` directives), evaluated as `0.5 * (f(args) / sigma)^2`.
+    pub formula_constraints: Vec<FormulaConstraint>,
+    /// Parameter indices whose Gaussian or Poisson constraint is ignored (e.g. when promoted to a POI via
+    /// `--redefineSignalPOIs`, matching Combine's `ignoreConstraint` attribute).
+    pub ignored_constraints: Vec<usize>,
+    /// Whether unconstrained bounded parameters (`rateParam`/`extArg`/`flatParam`) receive a uniform prior over their
+    /// bounds (`--X-assign-flatParam-prior`).
+    pub flat_param_prior: bool,
+    /// Optional custom RooFit-style attributes per parameter (parallel to `names`), queried by `--freezeWithAttributes`
+    /// in addition to built-in attributes (`group_*`, `flatParam`, `optimizeBounds`, etc.).
+    pub param_attributes: Vec<Vec<String>>,
 }
 
-/// How a template's bins relate to its rate: Combine's two binned evaluation paths.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// How a template's bins relate to its rate: Combine's binned evaluation paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TemplateMode {
     /// Plain channels (`FastVerticalInterpHistPdf2`): morph the unit-normalised density, crop at 1e-9, renormalise.
     Density,
-    /// Channels with autoMCStats (`CMSHistFunc`): morph in events, crop at 1e-9, no renormalisation.
+    /// Channels with autoMCStats `hist-mode=1` (`CMSHistFunc`): morph in events (Up/Down scaled to nominal integral,
+    /// norm factored into `AsymPow`), crop at 1e-9, no renormalisation for additive morphing.
     Events,
+    /// Channels with autoMCStats `hist-mode=2` (`CMSHistFunc` unnormalized): Up/Down templates carry their own
+    /// normalization directly (no `AsymPow` extra norm), cropped at 1e-9, never renormalised.
+    Unnormalized,
 }
 
 /// One shape systematic of a template.
@@ -322,7 +443,8 @@ impl Template {
                 dh[b] = 0.0;
             }
         }
-        let renormalise = self.mode == TemplateMode::Density || self.log;
+        let renormalise = self.mode == TemplateMode::Density
+            || (self.log && self.mode != TemplateMode::Unnormalized);
         if renormalise {
             let (total, dtotal): (f64, f64) = (h.iter().sum(), dh.iter().sum());
             let f: Vec<f64> = h.iter().map(|v| v / total).collect();
@@ -669,6 +791,29 @@ impl Model {
 
         let n_bins = bins.len();
         let n_cells = cells.len();
+        let n_params = names.len();
+        let r_idx = n_params - 1;
+        let pois = vec![r_idx];
+        let cell_yield_scale: Vec<YieldScale> = is_signal
+            .iter()
+            .map(|&sig| if sig { YieldScale::Param(r_idx) } else { YieldScale::One })
+            .collect();
+        let bb_names: Vec<String> = bins
+            .iter()
+            .zip(&channel_of)
+            .map(|(b, ch)| {
+                let k = if b == ch {
+                    0
+                } else {
+                    b.rsplit("__b")
+                        .next()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(1)
+                        .saturating_sub(1)
+                };
+                format!("prop_bin{ch}_bin{k}")
+            })
+            .collect();
         let mut model = Model {
             templates,
             poisson,
@@ -702,6 +847,18 @@ impl Model {
             groups: card.groups.clone(),
             constant,
             r_max,
+            pois,
+            cell_yield_scale,
+            yield_exprs: Vec::new(),
+            channel_mask: vec![false; n_bins],
+            bb_names,
+            bb_initial: vec![0.0; n_bins],
+            bb_bounds: vec![None; n_bins],
+            bb_frozen: vec![None; n_bins],
+            formula_constraints: Vec::new(),
+            ignored_constraints: Vec::new(),
+            flat_param_prior: false,
+            param_attributes: vec![Vec::new(); n_params],
         };
         model.setup_mc_stats(card, mc_errors)?;
         Ok(model)
@@ -741,6 +898,60 @@ impl Model {
                 }
             }
         }
+        // Support `hist-mode=2` unnormalized morphing (`ShapeTools.py:969-980, 1103-1106`):
+        // Up/Down templates carry their own normalization directly inside the template (linear extrapolation
+        // for QuadLinear) instead of splitting out an `AsymPow` lnN factor.
+        for t in &mut self.templates {
+            let Some(&first_cell) = t.cells.first() else { continue };
+            let bin_j = self.cell_bin[first_cell];
+            if flags[bin_j].is_some_and(|a| a.hist_mode == 2) && t.mode == TemplateMode::Events {
+                for m in &mut t.morphs {
+                    if m.param < self.lnn.len() {
+                        let col = &mut self.lnn[m.param];
+                        let mut ku = 1.0_f64;
+                        let mut kd = 1.0_f64;
+                        if let Some(pos) = col.cells.iter().position(|&c| c as usize == first_cell) {
+                            if m.scale != 0.0 {
+                                ku = (col.log_hi[pos] / m.scale).exp();
+                                kd = (-col.log_lo[pos] / m.scale).exp();
+                            }
+                            // Remove the shape-normalization lnN entries for this template's cells
+                            let mut keep = Vec::with_capacity(col.cells.len());
+                            for idx in 0..col.cells.len() {
+                                if !t.cells.contains(&(col.cells[idx] as usize)) {
+                                    keep.push(idx);
+                                }
+                            }
+                            col.cells = keep.iter().map(|&idx| col.cells[idx]).collect();
+                            col.log_hi = keep.iter().map(|&idx| col.log_hi[idx]).collect();
+                            col.log_lo = keep.iter().map(|&idx| col.log_lo[idx]).collect();
+                            col.avg = keep.iter().map(|&idx| col.avg[idx]).collect();
+                            col.halfdiff = keep.iter().map(|&idx| col.halfdiff[idx]).collect();
+                        }
+                        if (ku - 1.0).abs() > 1e-12 || (kd - 1.0).abs() > 1e-12 {
+                            for b in 0..t.h0.len() {
+                                if t.log {
+                                    let hi = 0.5 * (m.sum[b] + m.diff[b]);
+                                    let lo = 0.5 * (m.sum[b] - m.diff[b]);
+                                    let hi_raw = if t.h0[b] > 0.0 { hi + ku.ln() } else { 0.0 };
+                                    let lo_raw = if t.h0[b] > 0.0 { lo + kd.ln() } else { 0.0 };
+                                    m.diff[b] = hi_raw - lo_raw;
+                                    m.sum[b] = hi_raw + lo_raw;
+                                } else {
+                                    let u_norm = t.h0[b] + 0.5 * (m.sum[b] + m.diff[b]);
+                                    let d_norm = t.h0[b] + 0.5 * (m.sum[b] - m.diff[b]);
+                                    let hi_raw = u_norm * ku - t.h0[b];
+                                    let lo_raw = d_norm * kd - t.h0[b];
+                                    m.diff[b] = hi_raw - lo_raw;
+                                    m.sum[b] = hi_raw + lo_raw;
+                                }
+                            }
+                        }
+                    }
+                }
+                t.mode = TemplateMode::Unnormalized;
+            }
+        }
         for (i, &(content, error)) in mc_errors.iter().enumerate() {
             self.rel_err[i] = if content > 0.0 { error / content } else { 0.0 };
         }
@@ -748,7 +959,7 @@ impl Model {
         for t in &self.templates {
             for (b, &c) in t.cells.iter().enumerate() {
                 self.rel_err[c] = t.err[b];
-                if t.mode == TemplateMode::Events && t.integral > 0.0 {
+                if matches!(t.mode, TemplateMode::Events | TemplateMode::Unnormalized) && t.integral > 0.0 {
                     self.rel_err[c] = mc_errors[c].1 / t.integral;
                 }
             }
@@ -756,16 +967,16 @@ impl Model {
         let nu = self.cell_yields(&self.initial); // pre-fit, r = 1, as at text2workspace time
         let coeff = self.cell_coeffs(&self.initial);
         let mut stats: Vec<(usize, Option<f64>)> = Vec::new();
-        for j in 0..self.bins.len() {
-            let Some(a) = flags[j] else { continue };
+        for (j, flag) in flags.iter().enumerate().take(self.bins.len()) {
+            let Some(a) = *flag else { continue };
             // a threshold below 0 turns the channel's parameters off (ShapeTools.py makes them from 0 up)
             if a.threshold < 0.0 {
                 continue;
             }
             let (mut sub_sum, mut sub_err2) = (0.0, 0.0);
-            for i in 0..nu.len() {
+            for (i, &val) in nu.iter().enumerate() {
                 if self.cell_bin[i] == j && (a.include_signal || !self.is_signal[i]) {
-                    sub_sum += nu[i];
+                    sub_sum += val;
                     sub_err2 += (self.rel_err[i] * coeff[i]).powi(2);
                 }
             }
@@ -775,11 +986,10 @@ impl Model {
             }
             if (0.5 + sub_sum * sub_sum / (sub_err * sub_err)).floor() <= a.threshold {
                 // per process, for every process including signal; from the template's own content and error
-                for i in 0..nu.len() {
+                for (i, &(v, e)) in mc_errors.iter().enumerate().take(nu.len()) {
                     if self.cell_bin[i] != j {
                         continue;
                     }
-                    let (v, e) = mc_errors[i];
                     if e <= 0.0 || v < 0.0 || self.rate[i] == 0.0 {
                         continue;
                     }
@@ -799,15 +1009,67 @@ impl Model {
             let (b, p) = &self.cells[i];
             let param = self.names.len() - 1;
             let channel = self.channel_of[self.cell_bin[i]].clone();
-            let k = if b == &channel { 0 } else { b.rsplit("__b").next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(1) - 1 };
+            let k = if b == &channel {
+                0
+            } else {
+                b.rsplit("__b")
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .saturating_sub(1)
+            };
             self.names.insert(param, format!("prop_bin{channel}_bin{k}_{p}"));
             self.initial.insert(param, kind.unwrap_or(0.0));
             self.bounds.insert(param, kind.map_or((f64::NEG_INFINITY, f64::INFINITY), crate::root_math::poisson_parameter_range));
             self.gobs.insert(param, kind.unwrap_or(0.0));
             self.gobs_bounds.insert(param, (f64::NEG_INFINITY, f64::INFINITY));
-            match kind {
-                Some(_) => self.poisson.push(param),
-                None => self.constraints.push(Constraint { index: param, mean: 0.0, sigma_down: 1.0, sigma_up: 1.0 }),
+            self.param_attributes.insert(param, Vec::new());
+            // Shift all existing parameter indices >= param (specifically the POI and any refs to it)
+            for p_idx in &mut self.pois {
+                if *p_idx >= param {
+                    *p_idx += 1;
+                }
+            }
+            for ys in &mut self.cell_yield_scale {
+                if let YieldScale::Param(k_idx) = ys {
+                    if *k_idx >= param {
+                        *k_idx += 1;
+                    }
+                }
+            }
+            for ye in &mut self.yield_exprs {
+                for a in &mut ye.args {
+                    if *a >= param {
+                        *a += 1;
+                    }
+                }
+            }
+            for fc in &mut self.formula_constraints {
+                for a in &mut fc.args {
+                    if *a >= param {
+                        *a += 1;
+                    }
+                }
+            }
+            for ic in &mut self.ignored_constraints {
+                if *ic >= param {
+                    *ic += 1;
+                }
+            }
+            for c_idx in &mut self.constant {
+                if *c_idx >= param {
+                    *c_idx += 1;
+                }
+            }
+            for c in &mut self.constraints {
+                if c.index >= param {
+                    c.index += 1;
+                }
+            }
+            for p_idx in &mut self.poisson {
+                if *p_idx >= param {
+                    *p_idx += 1;
+                }
             }
             for f in &mut self.formulas {
                 for a in &mut f.args {
@@ -815,6 +1077,17 @@ impl Model {
                         *a += 1;
                     }
                 }
+            }
+            for t in &mut self.templates {
+                for m in &mut t.morphs {
+                    if m.param >= param {
+                        m.param += 1;
+                    }
+                }
+            }
+            match kind {
+                Some(_) => self.poisson.push(param),
+                None => self.constraints.push(Constraint { index: param, mean: 0.0, sigma_down: 1.0, sigma_up: 1.0 }),
             }
             self.cell_stats.push(CellStat { param, cell: i, poisson: kind });
         }
@@ -868,13 +1141,317 @@ impl Model {
             .unwrap_or_else(|| panic!("no parameter {name}"))
     }
 
-    /// The nominal point with the signal strength at `r`: lnN nuisances at their global observables, rateParams at
+    /// Index of the primary parameter of interest (`pois[0]`, synced with `self.poi`).
+    pub fn primary_poi(&self) -> usize {
+        self.pois
+            .first()
+            .copied()
+            .unwrap_or_else(|| self.index(&self.poi))
+    }
+
+    /// Add a new unconstrained parameter (e.g. an additional POI for multi-POI physics models) to the model,
+    /// returning its index in `Model::names`. Existing parameter indices are not shifted.
+    pub fn add_parameter(
+        &mut self,
+        name: impl Into<String>,
+        initial: f64,
+        bounds: (f64, f64),
+    ) -> Result<usize, String> {
+        let name = name.into();
+        if self.names.iter().any(|n| n == &name) {
+            return Err(format!("add_parameter: parameter '{name}' already exists"));
+        }
+        if bounds.0.is_nan() || bounds.1.is_nan() || bounds.0 > bounds.1 {
+            return Err(format!(
+                "add_parameter: invalid bounds [{}, {}] for '{name}'",
+                bounds.0, bounds.1
+            ));
+        }
+        let idx = self.names.len();
+        self.names.push(name);
+        self.initial.push(initial);
+        self.bounds.push(bounds);
+        self.gobs.push(0.0);
+        self.gobs_bounds.push((f64::NEG_INFINITY, f64::INFINITY));
+        self.param_attributes.push(Vec::new());
+        Ok(idx)
+    }
+
+    /// Redefine the signal POIs (`--redefineSignalPOIs`): promotes `poi_indices` to POIs, keeps `poi` synced
+    /// with `names[pois[0]]`, unfreezes them from `constant`, and marks any Gaussian/Poisson constraints on them
+    /// as ignored (`Combine.cc:602-620`, `ignoreConstraint`).
+    pub fn redefine_pois(&mut self, poi_indices: Vec<usize>) -> Result<(), String> {
+        if poi_indices.is_empty() {
+            return Err("redefine_pois: at least one POI is required".into());
+        }
+        let mut deduped = Vec::with_capacity(poi_indices.len());
+        for idx in poi_indices {
+            if idx >= self.names.len() {
+                return Err(format!(
+                    "redefine_pois: parameter index {idx} out of range (model has {} parameters)",
+                    self.names.len()
+                ));
+            }
+            if !deduped.contains(&idx) {
+                deduped.push(idx);
+            }
+        }
+        for &idx in &deduped {
+            self.constant.retain(|&c| c != idx);
+            if !self.ignored_constraints.contains(&idx) {
+                self.ignored_constraints.push(idx);
+            }
+        }
+        self.poi = self.names[deduped[0]].clone();
+        self.pois = deduped;
+        Ok(())
+    }
+
+    /// Add a differentiable yield-scaling expression (for [`YieldScale::Expr`]) and return its index.
+    pub fn add_yield_expr(
+        &mut self,
+        name: impl Into<String>,
+        expr: crate::formula::Expr,
+        args: Vec<usize>,
+    ) -> Result<usize, String> {
+        expr.check()?;
+        if let Some(max_arg) = expr.max_arg() {
+            if max_arg >= args.len() {
+                return Err(format!(
+                    "yield expression references @{max_arg}, but only {} arguments were supplied",
+                    args.len()
+                ));
+            }
+        }
+        for &k in &args {
+            if k >= self.names.len() {
+                return Err(format!(
+                    "yield expression argument index {k} out of range (model has {} parameters)",
+                    self.names.len()
+                ));
+            }
+        }
+        let idx = self.yield_exprs.len();
+        self.yield_exprs.push(YieldExpr {
+            name: name.into(),
+            expr,
+            args,
+        });
+        Ok(idx)
+    }
+
+    /// Add a formula-based Gaussian constraint (`constr`: `0.5 * (f(args) / sigma)^2`) and return its index.
+    pub fn add_formula_constraint(
+        &mut self,
+        name: impl Into<String>,
+        expr: crate::formula::Expr,
+        args: Vec<usize>,
+        sigma: f64,
+    ) -> Result<usize, String> {
+        if !(sigma > 0.0 && sigma.is_finite()) {
+            return Err(format!("formula constraint sigma must be finite and > 0, got {sigma}"));
+        }
+        expr.check()?;
+        if let Some(max_arg) = expr.max_arg() {
+            if max_arg >= args.len() {
+                return Err(format!(
+                    "formula constraint references @{max_arg}, but only {} arguments were supplied",
+                    args.len()
+                ));
+            }
+        }
+        for &k in &args {
+            if k >= self.names.len() {
+                return Err(format!(
+                    "formula constraint argument index {k} out of range (model has {} parameters)",
+                    self.names.len()
+                ));
+            }
+        }
+        let idx = self.formula_constraints.len();
+        self.formula_constraints.push(FormulaConstraint {
+            name: name.into(),
+            expr,
+            args,
+            sigma,
+        });
+        Ok(idx)
+    }
+
+    /// Mask or unmask all expanded bins belonging to `channel` (matches `channel_of[j] == channel` or `bins[j] == channel`).
+    /// Masked bins skip their data Poisson NLL/gradient contribution while keeping constraints and yields active.
+    pub fn set_channel_masked(&mut self, channel: &str, masked: bool) {
+        for j in 0..self.bins.len() {
+            if self.channel_of[j] == channel || self.bins[j] == channel {
+                self.channel_mask[j] = masked;
+            }
+        }
+    }
+
+    /// Whether every bin matching `channel` is currently masked (returns `false` if no bin matches).
+    pub fn is_channel_masked(&self, channel: &str) -> bool {
+        let mut matched = false;
+        for j in 0..self.bins.len() {
+            if self.channel_of[j] == channel || self.bins[j] == channel {
+                matched = true;
+                if !self.channel_mask[j] {
+                    return false;
+                }
+            }
+        }
+        matched
+    }
+
+    /// Whether parameter `k`'s auxiliary constraint is ignored (Combine `ignoreConstraint` attribute).
+    pub fn is_constraint_ignored(&self, k: usize) -> bool {
+        self.ignored_constraints.contains(&k)
+    }
+
+    /// Whether parameter `k` has an active (non-ignored) Gaussian or Poisson constraint.
+    pub fn is_constrained(&self, k: usize) -> bool {
+        !self.is_constraint_ignored(k)
+            && (self.constraints.iter().any(|c| c.index == k) || self.poisson.contains(&k))
+    }
+
+    /// Whether parameter `k` is an unconstrained `rateParam` / `extArg` / `flatParam` (not a POI, not constrained).
+    pub fn is_flat_param(&self, k: usize) -> bool {
+        k >= self.n_lnn
+            && k < self.n_lnn + self.n_rp
+            && !self.pois.contains(&k)
+            && !self.constraints.iter().any(|c| c.index == k)
+            && !self.poisson.contains(&k)
+    }
+
+    /// Whether parameter `k` has a uniform prior over its bounds: either an `lnU`/`shapeU` flat nuisance or,
+    /// when `flat_param_prior` (`--X-assign-flatParam-prior`) is enabled, a bounded `flatParam`/`rateParam`/`extArg`.
+    pub fn has_uniform_prior(&self, k: usize) -> bool {
+        if self.is_flat(k) {
+            return true;
+        }
+        if self.flat_param_prior && self.is_flat_param(k) {
+            let (lo, hi) = self.bounds[k];
+            return lo.is_finite() && hi.is_finite() && hi >= lo;
+        }
+        false
+    }
+
+    /// Validate that when `flat_param_prior` (`--X-assign-flatParam-prior`) is enabled, every active
+    /// unconstrained `flatParam`/`rateParam`/`extArg` has finite bounds `[lo, hi]` (matching `ModelTools.py:322`).
+    pub fn validate_flat_param_prior(&self) -> Result<(), String> {
+        if !self.flat_param_prior {
+            return Ok(());
+        }
+        for k in 0..self.names.len() {
+            if self.is_flat_param(k) && !self.constant.contains(&k) {
+                let (lo, hi) = self.bounds[k];
+                if !lo.is_finite() || !hi.is_finite() || hi < lo {
+                    return Err(format!(
+                        "cannot assign flatParam prior to '{}': parameter must have finite range [lo,hi]",
+                        self.names[k]
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Draw a prior-predictive sample of parameter `k` (for pre-fit / Hybrid-Bayesian toys):
+    /// - Gaussian / asymmetric `param`: exact `Constraint::sample_param` around `gobs[k]`, clamped to `bounds[k]`.
+    /// - Poisson (`gmN` / per-process MC stat): `Gamma(gobs[k] + 1)`, clamped to `bounds[k]`.
+    /// - Flat (`lnU`/`shapeU`, or bounded `flatParam` when `flat_param_prior` is true): uniform on `bounds[k]`.
+    ///
+    /// Returns `None` for unconstrained parameters without a prior (or POIs / ignored constraints).
+    pub fn sample_prior_param(&self, k: usize, rng: &mut crate::fit::Rng) -> Option<f64> {
+        if self.constant.contains(&k) {
+            return None;
+        }
+        let (lo, hi) = self.bounds[k];
+        if !self.is_constraint_ignored(k) {
+            if let Some(c) = self.constraints.iter().find(|c| c.index == k) {
+                return Some(c.sample_param(self.gobs[k], rng).clamp(lo, hi));
+            }
+            if self.poisson.contains(&k) {
+                return Some(rng.gamma(self.gobs[k] + 1.0).clamp(lo, hi));
+            }
+        }
+        if self.has_uniform_prior(k) {
+            return Some(lo + (hi - lo) * rng.uniform());
+        }
+        None
+    }
+
+    /// Draw frequentist toy global observables `(gobs, bb_gobs)` around parameter vector `params`:
+    /// - Gaussian / asymmetric `param` constraints: exact `Constraint::sample_gobs` (handling Combine's
+    ///   `RooBifurGauss` `sigma_down`/`sigma_up` swap when fluctuating `n_In` at fixed `n`), clamped to `gobs_bounds`.
+    /// - Poisson (`gmN` / per-process MC stat): `Poisson(params[k])`, clamped to `gobs_bounds`.
+    /// - Active unfrozen merged BB-lite bins: `Normal(x_hat[j], 1.0)` around profiled `x_hat[j]` (clamped to `bb_bounds`/`bb_range`).
+    pub fn sample_gobs_for_toy(
+        &self,
+        params: &[f64],
+        rng: &mut crate::fit::Rng,
+    ) -> (Vec<f64>, Vec<f64>) {
+        let mut gobs = self.gobs.clone();
+        for c in &self.constraints {
+            if self.is_constraint_ignored(c.index) || self.constant.contains(&c.index) {
+                continue;
+            }
+            let (lo, hi) = self.gobs_bounds[c.index];
+            gobs[c.index] = c.sample_gobs(params[c.index], rng).clamp(lo, hi);
+        }
+        for &k in &self.poisson {
+            if self.is_constraint_ignored(k) || self.constant.contains(&k) {
+                continue;
+            }
+            let (lo, hi) = self.gobs_bounds[k];
+            gobs[k] = rng.poisson(params[k].max(0.0)).clamp(lo, hi);
+        }
+        let nu_c = self.cell_coeffs(params);
+        let nu_b = self.sum_by_bin(self.cell_yields(params).into_iter());
+        let (x_hat, _) = self.bb_profile(&nu_c, &nu_b);
+        let mut bb_gobs = self.bb_gobs.clone();
+        for j in 0..self.bins.len() {
+            if self.bb[j] && self.bb_frozen[j].is_none() {
+                let (lo, hi) = self.bb_effective_bounds(j);
+                bb_gobs[j] = rng.normal(x_hat[j], 1.0).clamp(lo, hi);
+            }
+        }
+        (gobs, bb_gobs)
+    }
+
+    /// Bin index for an active merged BB-lite parameter name (`prop_bin<channel>_bin<k>`), if present and active.
+    pub fn bb_index(&self, name: &str) -> Option<usize> {
+        self.bb_names
+            .iter()
+            .enumerate()
+            .find(|&(j, n)| self.bb[j] && n == name)
+            .map(|(j, _)| j)
+    }
+
+    /// Effective `(min, max)` bounds for merged BB-lite bin `bin`: per-bin override if set, else `(-bb_range, +bb_range)`,
+    /// else `(-inf, +inf)`.
+    pub fn bb_effective_bounds(&self, bin: usize) -> (f64, f64) {
+        self.bb_bounds[bin]
+            .or_else(|| self.bb_range.map(|top| (-top, top)))
+            .unwrap_or((f64::NEG_INFINITY, f64::INFINITY))
+    }
+
+    /// All active merged BB-lite parameters `(bin_index, param_name)`.
+    pub fn active_bb_params(&self) -> Vec<(usize, &str)> {
+        self.bb_names
+            .iter()
+            .enumerate()
+            .filter(|&(j, _)| self.bb[j])
+            .map(|(j, name)| (j, name.as_str()))
+            .collect()
+    }
+
+    /// The nominal point with the primary POI at `r`: lnN nuisances at their global observables, rateParams at
     /// their initial values (the parameters of a pre-fit Asimov dataset, Combine's `-t -1 --expectSignal r`).
     pub fn nominal(&self, r: f64) -> Vec<f64> {
         let mut p = self.initial.clone();
         p[..self.n_lnn].copy_from_slice(&self.gobs[..self.n_lnn]);
-        let last = p.len() - 1;
-        p[last] = r;
+        let poi_idx = self.primary_poi();
+        p[poi_idx] = r;
         p
     }
 
@@ -909,30 +1486,44 @@ impl Model {
         (f, coefficients)
     }
 
-    /// The product of the rateParams on each cell (1 without any).
-    fn rate_param_factor(&self, params: &[f64]) -> Vec<f64> {
+    /// The product of the rateParams (and formula rateParams) on each cell (1 without any).
+    fn rate_param_factor_with_formulas(&self, params: &[f64], formula_vals: &[f64]) -> Vec<f64> {
         let rp = &params[self.n_lnn..self.n_lnn + self.n_rp];
-        self.cell_rate_params
+        let mut out: Vec<f64> = self
+            .cell_rate_params
             .iter()
             .map(|js| js.iter().fold(1.0, |product, &j| product * rp[j]))
-            .collect::<Vec<f64>>()
-            .into_iter()
-            .enumerate()
-            .map(|(i, v)| {
-                let mut v = v;
-                for f in &self.formulas {
-                    if f.cells.binary_search(&i).is_ok() {
-                        v *= self.formula_value(f, params, None).0;
-                    }
-                }
-                v
-            })
-            .collect()
+            .collect();
+        for (fi, f) in self.formulas.iter().enumerate() {
+            let fv = formula_vals[fi];
+            for &i in &f.cells {
+                out[i] *= fv;
+            }
+        }
+        out
     }
 
-    fn formula_value(&self, f: &Formula, params: &[f64], wrt: Option<usize>) -> (f64, f64) {
-        let args: Vec<f64> = f.args.iter().map(|&k| params[k]).collect();
-        f.expr.eval(&args, wrt)
+    fn rate_param_factor(&self, params: &[f64]) -> Vec<f64> {
+        let formula_vals: Vec<f64> = self
+            .formulas
+            .iter()
+            .map(|f| {
+                let args: Vec<f64> = f.args.iter().map(|&k| params[k]).collect();
+                f.expr.eval_value(&args)
+            })
+            .collect();
+        self.rate_param_factor_with_formulas(params, &formula_vals)
+    }
+
+    /// Evaluate all `yield_exprs` values once.
+    fn yield_expr_values(&self, params: &[f64]) -> Vec<f64> {
+        self.yield_exprs
+            .iter()
+            .map(|ye| {
+                let args: Vec<f64> = ye.args.iter().map(|&k| params[k]).collect();
+                ye.expr.eval_value(&args)
+            })
+            .collect()
     }
 
     /// The unit shape of every cell at `params`: 1 unless the cell is in a template or has a per-process MC parameter.
@@ -957,9 +1548,16 @@ impl Model {
     pub fn cell_coeffs(&self, params: &[f64]) -> Vec<f64> {
         let (f, _) = self.log_factor(params);
         let rp_factor = self.rate_param_factor(params);
-        let r = params[params.len() - 1];
+        let ye_vals = self.yield_expr_values(params);
         (0..self.cells.len())
-            .map(|i| self.rate[i] * f[i].exp() * rp_factor[i] * if self.is_signal[i] { r } else { 1.0 })
+            .map(|i| {
+                let scale = match self.cell_yield_scale[i] {
+                    YieldScale::One => 1.0,
+                    YieldScale::Param(k) => params[k],
+                    YieldScale::Expr(e) => ye_vals[e],
+                };
+                self.rate[i] * f[i].exp() * rp_factor[i] * scale
+            })
             .collect()
     }
 
@@ -1004,20 +1602,34 @@ impl Model {
     }
 
     /// The best x_b of each Barlow-Beeston-lite bin (0 elsewhere), and T_b, for cell yields `nu_c` and bin yields
-    /// `nu_b`.
+    /// `nu_b`. Frozen BB bins (`bb_frozen[j] == Some(val)`) bypass analytic profiling and hold `val`; masked bins
+    /// minimize only their Gaussian constraint (`bb_gobs[j]` clamped to bounds).
     pub fn bb_profile(&self, nu_c: &[f64], nu_b: &[f64]) -> (Vec<f64>, Vec<f64>) {
         let t = self.mc_error(nu_c);
         let mut x = vec![0.0; self.bins.len()];
         for j in 0..self.bins.len() {
-            if self.bb[j] && t[j] > 0.0 {
+            if !self.bb[j] {
+                continue;
+            }
+            if let Some(val) = self.bb_frozen[j] {
+                x[j] = val;
+                continue;
+            }
+            if self.channel_mask[j] {
+                let (lo, hi) = self.bb_effective_bounds(j);
+                x[j] = self.bb_gobs[j].clamp(lo, hi);
+                continue;
+            }
+            if t[j] > 0.0 {
                 let (v, tj, n, g) = (nu_b[j], t[j], self.n_obs[j], self.bb_gobs[j]);
                 let b = tj + v / tj - g;
                 let c = v - n - (v / tj) * g;
                 let tmp = -0.5 * (b + 1f64.copysign(b) * (b * b - 4.0 * c).sqrt());
                 x[j] = np_maximum(tmp, c / tmp);
                 // the bin's term is convex in x: within a range, its minimum is the nearest point to the free one
-                if let Some(top) = self.bb_range {
-                    x[j] = x[j].clamp(-top, top);
+                let (lo, hi) = self.bb_effective_bounds(j);
+                if lo.is_finite() || hi.is_finite() {
+                    x[j] = x[j].clamp(lo, hi);
                 }
             }
         }
@@ -1031,7 +1643,12 @@ impl Model {
         let (_, t) = self.bb_profile(&nu_c, &nu_b);
         let mut out = Vec::new();
         for j in 0..self.bins.len() {
-            if self.bb[j] && self.n_obs[j] == 0.0 && t[j] * t[j] >= nu_b[j] {
+            if self.bb[j]
+                && self.bb_frozen[j].is_none()
+                && !self.channel_mask[j]
+                && self.n_obs[j] == 0.0
+                && t[j] * t[j] >= nu_b[j]
+            {
                 out.push(format!(
                     "bin {} observes 0 and its MC error ({}) exceeds sqrt(yield) ({}): its expectation is pinned at 0, a kink in the likelihood",
                     self.bins[j],
@@ -1045,16 +1662,22 @@ impl Model {
 
     // ---- NLL and gradient ----
 
-    /// The NLL at `params` with every merged MC-stat parameter at its global observable rather than profiled:
+    /// The NLL at `params` with every unfrozen merged MC-stat parameter at its global observable rather than profiled:
     /// the state a pre-fit point has in Combine, which its `nll_min` is measured from.
     pub fn nll_prefit(&self, params: &[f64]) -> f64 {
         let nu = self.bin_yields(params, true);
         let t = self.mc_error(&self.cell_coeffs(params));
         let mut mu_nll = 0.0;
         for j in 0..self.bins.len() {
-            let mu = nu[j] + t[j] * self.bb_gobs[j];
-            let n = self.n_obs[j];
-            mu_nll += mu - if n > 0.0 { n * mu.max(1e-9).ln() } else { 0.0 };
+            let x_j = self.bb_frozen[j].unwrap_or(self.bb_gobs[j]);
+            if !self.channel_mask[j] {
+                let mu = nu[j] + t[j] * x_j;
+                let n = self.n_obs[j];
+                mu_nll += mu - if n > 0.0 { n * mu.max(1e-9).ln() } else { 0.0 };
+            }
+            if self.bb[j] {
+                mu_nll += 0.5 * (x_j - self.bb_gobs[j]).powi(2);
+            }
         }
         let saved = self.with_mc_stats_off();
         let (with_constraints, no_constraints) = (saved.nll(params), saved.nll_without_constraints(params));
@@ -1069,7 +1692,17 @@ impl Model {
 
     fn nll_without_constraints(&self, params: &[f64]) -> f64 {
         let nu = self.bin_yields(params, true);
-        (0..self.bins.len()).map(|j| nu[j] - if self.n_obs[j] > 0.0 { self.n_obs[j] * nu[j].max(1e-300).ln() } else { 0.0 }).sum()
+        (0..self.bins.len())
+            .filter(|&j| !self.channel_mask[j])
+            .map(|j| {
+                nu[j]
+                    - if self.n_obs[j] > 0.0 {
+                        self.n_obs[j] * nu[j].max(1e-300).ln()
+                    } else {
+                        0.0
+                    }
+            })
+            .sum()
     }
 
     /// The negative log-likelihood at `params`.
@@ -1077,16 +1710,44 @@ impl Model {
         self.nll_and_grad(params).0
     }
 
-    /// The negative log-likelihood at `params` and its gradient. A point where a bin that observes events expects
-    /// none (or fewer) gives an infinite NLL and a zero gradient.
+    /// The negative log-likelihood at `params` and its gradient. A point where an unmasked bin that observes events
+    /// expects none (or fewer) gives an infinite NLL and a zero gradient.
     pub fn nll_and_grad(&self, params: &[f64]) -> (f64, Vec<f64>) {
         let n_cells = self.cells.len();
         let (f, coefficients) = self.log_factor(params);
         let base: Vec<f64> = (0..n_cells).map(|i| self.rate[i] * f[i].exp()).collect();
-        let rp_factor = self.rate_param_factor(params);
-        let r = params[params.len() - 1];
+
+        // Evaluate formula rateParams once with reverse-mode gradients
+        let formula_evals: Vec<(f64, Vec<f64>)> = self
+            .formulas
+            .iter()
+            .map(|fm| {
+                let args: Vec<f64> = fm.args.iter().map(|&k| params[k]).collect();
+                fm.expr.eval_grad(&args)
+            })
+            .collect();
+        let formula_vals: Vec<f64> = formula_evals.iter().map(|(v, _)| *v).collect();
+        let rp_factor = self.rate_param_factor_with_formulas(params, &formula_vals);
+
+        // Evaluate yield_exprs once with reverse-mode gradients
+        let ye_evals: Vec<(f64, Vec<f64>)> = self
+            .yield_exprs
+            .iter()
+            .map(|ye| {
+                let args: Vec<f64> = ye.args.iter().map(|&k| params[k]).collect();
+                ye.expr.eval_grad(&args)
+            })
+            .collect();
+        let scale_vec: Vec<f64> = (0..n_cells)
+            .map(|i| match self.cell_yield_scale[i] {
+                YieldScale::One => 1.0,
+                YieldScale::Param(k) => params[k],
+                YieldScale::Expr(e) => ye_evals[e].0,
+            })
+            .collect();
+
         let nu_c: Vec<f64> = (0..n_cells)
-            .map(|i| base[i] * rp_factor[i] * if self.is_signal[i] { r } else { 1.0 })
+            .map(|i| base[i] * rp_factor[i] * scale_vec[i])
             .collect();
         let shape = self.cell_shapes(params);
         let nu_b = self.sum_by_bin(nu_c.iter().zip(&shape).map(|(c, f)| c * f));
@@ -1097,8 +1758,15 @@ impl Model {
             .map(|j| nu_b[j] + t[j] * x[j])
             .collect();
         let empty: Vec<bool> = self.n_obs.iter().map(|&n| n == 0.0).collect();
+        let mut clamped_zero = vec![false; self.bins.len()];
         for j in 0..self.bins.len() {
+            if self.channel_mask[j] {
+                continue;
+            }
             if empty[j] {
+                if self.bb_frozen[j].is_some() && mu_b[j] < 0.0 {
+                    clamped_zero[j] = true;
+                }
                 mu_b[j] = np_maximum(mu_b[j], 0.0);
             } else if mu_b[j] <= 0.0 {
                 return (f64::INFINITY, vec![0.0; params.len()]);
@@ -1106,6 +1774,9 @@ impl Model {
         }
         let mut nll = 0.0;
         for j in 0..self.bins.len() {
+            if self.channel_mask[j] {
+                continue;
+            }
             let log_term = if empty[j] {
                 0.0
             } else {
@@ -1119,18 +1790,27 @@ impl Model {
                 .map(|j| (x[j] - self.bb_gobs[j]).powi(2))
                 .sum::<f64>();
         for j in 0..self.bins.len() {
-            if empty[j] {
-                mu_b[j] = 1.0; // only n/mu is used below; n = 0 there
+            if empty[j] || self.channel_mask[j] {
+                mu_b[j] = 1.0; // only n/mu is used below; n = 0 or masked there
             }
         }
 
-        // dNLL/dnu_c: through V_b, and through T_b (x_b is at its optimum, so it does not contribute)
+        // dNLL/dnu_c: through V_b, and through T_b (x_b is at its optimum or frozen, so dx_b/dtheta drops out)
         let pull: Vec<f64> = (0..self.bins.len())
-            .map(|j| 1.0 - self.n_obs[j] / mu_b[j])
+            .map(|j| {
+                if self.channel_mask[j] || clamped_zero[j] {
+                    0.0
+                } else {
+                    1.0 - self.n_obs[j] / mu_b[j]
+                }
+            })
             .collect();
         let g_nu: Vec<f64> = (0..n_cells)
             .map(|i| {
                 let b = self.cell_bin[i];
+                if pull[b] == 0.0 {
+                    return 0.0;
+                }
                 let safe_t = if t[b] > 0.0 { t[b] } else { 1.0 };
                 let d_t = if self.bb[b] {
                     self.rel_err[i].powi(2) * nu_c[i] / safe_t
@@ -1146,7 +1826,7 @@ impl Model {
         let mut grad = vec![0.0; params.len()];
         for (k, (column, c)) in self.lnn.iter().zip(&coefficients).enumerate() {
             // (avg^T w) da + (halfdiff^T w) db + (log_hi^T w) dc + (log_lo^T w) dd, the non-zero terms only
-            grad[k] = if c.da != 0.0 {
+            grad[k] += if c.da != 0.0 {
                 let (mut avg_w, mut halfdiff_w) = (0.0, 0.0);
                 for ((&cell, avg), halfdiff) in
                     column.cells.iter().zip(&column.avg).zip(&column.halfdiff)
@@ -1174,7 +1854,7 @@ impl Model {
         // rp_j = 0 (a normalisation on its lower bound)
         let rp = &params[self.n_lnn..self.n_lnn + self.n_rp];
         for (j, cells) in self.rate_param_cells.iter().enumerate() {
-            grad[self.n_lnn + j] = cells
+            grad[self.n_lnn + j] += cells
                 .iter()
                 .map(|&i| {
                     let others: f64 = self.cell_rate_params[i]
@@ -1182,27 +1862,63 @@ impl Model {
                         .filter(|&&k| k != j)
                         .map(|&k| rp[k])
                         .product();
-                    let signal = if self.is_signal[i] { r } else { 1.0 };
-                    let formulas: f64 = self.formulas.iter().filter(|f| f.cells.binary_search(&i).is_ok()).map(|f| self.formula_value(f, params, None).0).product();
-                    g_nu[i] * base[i] * signal * others * formulas
+                    let formulas: f64 = self
+                        .formulas
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, fm)| fm.cells.binary_search(&i).is_ok())
+                        .map(|(fi, _)| formula_vals[fi])
+                        .product();
+                    g_nu[i] * base[i] * scale_vec[i] * others * formulas
+                })
+                .sum::<f64>();
+        }
+        // Physics-model yield scales (POIs and yield expressions)
+        let mut ye_adjoint = vec![0.0; self.yield_exprs.len()];
+        for i in 0..n_cells {
+            match self.cell_yield_scale[i] {
+                YieldScale::One => {}
+                YieldScale::Param(k) => {
+                    grad[k] += g_nu[i] * base[i] * rp_factor[i];
+                }
+                YieldScale::Expr(e) => {
+                    ye_adjoint[e] += g_nu[i] * base[i] * rp_factor[i];
+                }
+            }
+        }
+        for (e, &adj) in ye_adjoint.iter().enumerate() {
+            if adj == 0.0 {
+                continue;
+            }
+            for (&k, &d) in self.yield_exprs[e].args.iter().zip(&ye_evals[e].1) {
+                grad[k] += adj * d;
+            }
+        }
+        // a formula rateParam's dependencies, by the chain rule
+        for (fi, fm) in self.formulas.iter().enumerate() {
+            let (value, ref df) = formula_evals[fi];
+            let d_f: f64 = fm
+                .cells
+                .iter()
+                .map(|&i| {
+                    let others = if value != 0.0 {
+                        rp_factor[i] / value
+                    } else {
+                        let rp_prod: f64 = self.cell_rate_params[i].iter().map(|&k| rp[k]).product();
+                        let other_formulas: f64 = self
+                            .formulas
+                            .iter()
+                            .enumerate()
+                            .filter(|&(oj, ofm)| oj != fi && ofm.cells.binary_search(&i).is_ok())
+                            .map(|(oj, _)| formula_vals[oj])
+                            .product();
+                        rp_prod * other_formulas
+                    };
+                    g_nu[i] * base[i] * scale_vec[i] * others
                 })
                 .sum();
-        }
-        let last = params.len() - 1;
-        grad[last] = (0..n_cells)
-            .filter(|&i| self.is_signal[i])
-            .map(|i| g_nu[i] * base[i] * rp_factor[i])
-            .sum::<f64>();
-        // a formula's dependencies, by the chain rule
-        for f in &self.formulas {
-            let value = self.formula_value(f, params, None).0;
-            let d_f: f64 = f.cells.iter().map(|&i| {
-                let signal = if self.is_signal[i] { r } else { 1.0 };
-                let others = if value != 0.0 { rp_factor[i] / value } else { 0.0 };
-                g_nu[i] * base[i] * signal * others
-            }).sum();
-            for (a, &k) in f.args.iter().enumerate() {
-                grad[k] += d_f * self.formula_value(f, params, Some(a)).1;
+            for (&k, &d) in fm.args.iter().zip(df) {
+                grad[k] += d_f * d;
             }
         }
         // shape systematics: through the unit shape, with the coefficient fixed
@@ -1231,6 +1947,9 @@ impl Model {
             };
         }
         for &k in &self.poisson {
+            if self.ignored_constraints.contains(&k) {
+                continue;
+            }
             let (v, g) = (params[k], self.gobs[k]);
             if v <= 0.0 {
                 if g > 0.0 {
@@ -1244,10 +1963,21 @@ impl Model {
             }
         }
         for c in &self.constraints {
-            let d = params[c.index] - self.gobs[c.index];
-            let s = if d >= 0.0 { c.sigma_up } else { c.sigma_down };
-            nll += 0.5 * (d / s).powi(2);
-            grad[c.index] += d / (s * s);
+            if self.ignored_constraints.contains(&c.index) {
+                continue;
+            }
+            let (cnll, cgrad) = c.nll_and_grad(params[c.index], self.gobs[c.index]);
+            nll += cnll;
+            grad[c.index] += cgrad;
+        }
+        for fc in &self.formula_constraints {
+            let args: Vec<f64> = fc.args.iter().map(|&k| params[k]).collect();
+            let (val, df) = fc.expr.eval_grad(&args);
+            nll += 0.5 * (val / fc.sigma).powi(2);
+            let scale = val / (fc.sigma * fc.sigma);
+            for (&k, &d) in fc.args.iter().zip(&df) {
+                grad[k] += scale * d;
+            }
         }
         (nll, grad)
     }
