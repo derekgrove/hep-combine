@@ -29,7 +29,7 @@
 //! combine-fit plot-gof        <gof.json> --out FILE [--mass M] [--title TEXT]
 //! combine-fit plot-limits     <limits.json> --out FILE [--xsec xsec.csv] [--process TChiWZ] [--bands] [--expected-only]
 //! combine-fit unfold          <card> --pois p1,p2,... [--order 0|1|2] [--delta D] [--scan-deltas d1,d2,...]
-//!                             [--widths w1,w2,...] [--bias-truth v1,v2,...] [--allow-negative] [--mass M] [--json FILE]
+//!                             [--widths w1,w2,...] [--bias-truth v1,v2,...] [--no-negative] [--allow-negative] [--mass M] [--json FILE]
 //! combine-fit hybrid-limits   <card> [--test-stat LHC|LEP|TEV|LHCFC|Profile|MLZ] [--mode frequentist|prior|no-syst]
 //!                             [--rule CLs|Pmu] [--toys 500] [--cl 0.95] [--expected] [--r-min X] [--r-max Y] [--seed S]
 //!                             [--grid-out FILE] [--from-grid FILE] [--plot FILE] [--mass M] [--json FILE]
@@ -105,7 +105,7 @@ usage: combine-fit <command> <card> [options]
   combine-fit plot-limits     <limits.json> --out FILE [--xsec xsec.csv] [--br 1] [--process TChiWZ] [--bands]
                               [--expected-only] [--lumi TEXT] [--note TEXT]
   combine-fit unfold          <card> --pois p1,p2,... [--order 0|1|2] [--delta D] [--scan-deltas d1,d2,...]
-                              [--widths w1,w2,...] [--bias-truth v1,v2,...] [--allow-negative] [--mass M] [--json FILE]
+                              [--widths w1,w2,...] [--bias-truth v1,v2,...] [--no-negative] [--allow-negative] [--mass M] [--json FILE]
   combine-fit hybrid-limits   <card> [--test-stat LHC|LEP|TEV|LHCFC|Profile|MLZ] [--mode frequentist|prior|no-syst]
                               [--rule CLs|Pmu] [--toys 500] [--cl 0.95] [--expected] [--r-min X] [--r-max Y] [--seed S]
                               [--grid-out FILE] [--from-grid FILE] [--plot FILE] [--mass M] [--json FILE]
@@ -140,6 +140,7 @@ usage: combine-fit <command> <card> [options]
   combine-fit prune-card      <card> [--out pruned.txt] [--min-lnn 0.005] [--drop-zero-bkg] [--csv OUT] [--json OUT]
 
 options:
+  -V, --version       print combine-fit version and exit
   --mass M            value of $MASS in shapes lines (default 120; also mass key for plot-gof)
   --model SPEC        built-in Combine PhysicsModel name (e.g. multiSignalModel, cVcF, interferenceModel, stxs_eft)
   --po OPT            physics option passed to --model (repeatable, as text2workspace --PO)
@@ -206,7 +207,8 @@ options:
   --scan-deltas LIST  unfold: comma-separated delta grid for parallel regularization & L-curve scan
   --widths LIST       unfold: comma-separated physical truth bin widths
   --bias-truth LIST   unfold: comma-separated injected truth POI values for Asimov bias closure test
-  --allow-negative    unfold: allow truth POIs to float negative
+  --no-negative       unfold: constrain truth POIs >= 0 (default allows negative POIs, matching library)
+  --allow-negative    unfold: allow truth POIs to float negative (default; kept for compatibility)
   --test-stat STAT    hybrid-limits, batch-script: LHC (default), LEP, TEV, LHCFC, Profile, MLZ
   --mode MODE         hybrid-limits, feldman-cousins, toys, batch-script: frequentist (default), prior, no-syst
   --grid-out FILE     hybrid-limits: save HybridNewGrid JSON here
@@ -476,6 +478,7 @@ const COMMANDS: [(&str, &[(&str, bool)]); 38] = [
             ("--scan-deltas", true),
             ("--widths", true),
             ("--bias-truth", true),
+            ("--no-negative", false),
             ("--allow-negative", false),
             ("--model", true),
             ("--po", true),
@@ -981,20 +984,85 @@ fn groups(path: Option<&str>, bins: &[String]) -> Result<(Vec<Group>, Vec<Group>
     if bins.len() <= 60 {
         return Ok((vec![Group::new("all", vec!["*".into()])], Vec::new()));
     }
-    let mut keys: Vec<String> = Vec::new();
-    for b in bins {
-        let stripped = b.replace("Bin_", "");
-        let k = stripped.split('_').take(4).collect::<Vec<_>>().join("_");
-        if !keys.contains(&k) {
-            keys.push(k);
+    // Preserve CMS `Bin_*` 4-token region grouping when all bins follow that convention.
+    if bins.iter().all(|b| b.starts_with("Bin_")) {
+        let mut keys: Vec<String> = Vec::new();
+        for b in bins {
+            let stripped = b.strip_prefix("Bin_").unwrap_or(b);
+            let k = stripped.split('_').take(4).collect::<Vec<_>>().join("_");
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
         }
+        return Ok((
+            keys.iter()
+                .map(|k| Group::new(k, vec![format!("Bin_{k}_*"), format!("Bin_{k}")]))
+                .collect(),
+            Vec::new(),
+        ));
     }
-    Ok((
-        keys.iter()
-            .map(|k| Group::new(k, vec![format!("Bin_{k}_*"), format!("Bin_{k}")]))
-            .collect(),
-        Vec::new(),
-    ))
+
+    // For arbitrary >60-bin cards (`REV-UX-10.1`), group by channel prefix when present
+    // (`<ch>__b<k>` multi-bin shapes or shared `<prefix>_*` channel groups), sub-chunking any
+    // group above 60 bins; otherwise chunk directly into readable groups of <= 60 bins.
+    const MAX_PER_GROUP: usize = 60;
+    let push_chunked = |out: &mut Vec<Group>, base_name: &str, members: &[String]| {
+        if members.len() <= MAX_PER_GROUP {
+            out.push(Group::new(base_name, members.to_vec()));
+        } else {
+            for (idx, chunk) in members.chunks(MAX_PER_GROUP).enumerate() {
+                out.push(Group::new(
+                    &format!("{base_name}_part_{}", idx + 1),
+                    chunk.to_vec(),
+                ));
+            }
+        }
+    };
+
+    let prefix_groups = |extract: &dyn Fn(&str) -> Option<&str>| -> Option<Vec<(String, Vec<String>)>> {
+        let mut order: Vec<String> = Vec::new();
+        let mut map: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+        for b in bins {
+            let p = extract(b)?;
+            if p.is_empty() {
+                return None;
+            }
+            if !map.contains_key(p) {
+                order.push(p.to_string());
+            }
+            map.entry(p.to_string()).or_default().push(b.clone());
+        }
+        // Only accept a prefix grouping if it genuinely groups multiple bins (fewer groups than bins).
+        if order.len() < bins.len() && order.len() <= 60 {
+            Some(
+                order
+                    .into_iter()
+                    .map(|k| {
+                        let members = map.remove(&k).unwrap_or_default();
+                        (k, members)
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        }
+    };
+
+    if let Some(grouped) = prefix_groups(&|b| b.split_once("__b").map(|(ch, _)| ch))
+        .or_else(|| prefix_groups(&|b| b.split_once('_').map(|(p, _)| p)))
+    {
+        let mut out = Vec::new();
+        for (name, members) in grouped {
+            push_chunked(&mut out, &name, &members);
+        }
+        return Ok((out, Vec::new()));
+    }
+
+    let mut out = Vec::new();
+    for (idx, chunk) in bins.chunks(MAX_PER_GROUP).enumerate() {
+        out.push(Group::new(&format!("part_{}", idx + 1), chunk.to_vec()));
+    }
+    Ok((out, Vec::new()))
 }
 
 #[cfg(feature = "plots")]
@@ -1017,6 +1085,16 @@ impl Group {
             include,
             exclude: Vec::new(),
         }
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.include
+            .iter()
+            .any(|p| combine_fit::datacard::matches(p, name))
+            && !self
+                .exclude
+                .iter()
+                .any(|p| combine_fit::datacard::matches(p, name))
     }
 }
 
@@ -1428,6 +1506,78 @@ fn format(args: &Args) -> Result<String, String> {
     Ok(f.to_string())
 }
 
+/// Format the z-scores table with masked bins (`diag.masked_bins`) clearly tagged `[MASKED]` and
+/// excluded from observed counts, z-scores, and the saturated chi-square total (`REV-UX-04`).
+fn format_zscores_table(
+    diag: &combine_fit::diagnostics::Diagnostics,
+    z: &combine_fit::zscore::ZScores,
+    top: Option<usize>,
+) -> String {
+    if !diag.masked_bins.iter().any(|&m| m) {
+        return combine_fit::zscore::table(z, top);
+    }
+    let masked_set: std::collections::HashSet<&str> = diag
+        .bins
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| diag.masked_bins.get(*i).copied().unwrap_or(false))
+        .map(|(_, name)| name.as_str())
+        .collect();
+    let mut unmasked_rows = Vec::new();
+    let mut masked_rows = Vec::new();
+    for r in &z.rows {
+        if masked_set.contains(r.bin.as_str()) {
+            masked_rows.push(r);
+        } else {
+            unmasked_rows.push(r);
+        }
+    }
+    let unmasked_chi2: f64 = unmasked_rows.iter().map(|r| r.sat_chi2).sum();
+    let unmasked_count = unmasked_rows.len();
+    let masked_count = masked_rows.len();
+
+    let mut ordered = Vec::with_capacity(z.rows.len());
+    ordered.extend(unmasked_rows.into_iter().map(|r| (r, false)));
+    ordered.extend(masked_rows.into_iter().map(|r| (r, true)));
+
+    let mut lines = vec![format!(
+        "{:>4} {:55} {:>7} {:>10} {:>9} {:>7} {:>9}",
+        "rank", "bin", "n", "b", "b err", "z", "sat chi2"
+    )];
+    let shown = top.unwrap_or(ordered.len()).min(ordered.len());
+    for (i, (r, is_masked)) in ordered[..shown].iter().enumerate() {
+        if *is_masked {
+            let label = format!("{} [MASKED]", r.bin);
+            lines.push(format!(
+                "{:4} {:55} {:>7} {:10.3} {:9.3} {:>7} {:>9}",
+                i + 1,
+                label,
+                "-",
+                r.b,
+                r.b_err,
+                "-",
+                "-"
+            ));
+        } else {
+            lines.push(format!(
+                "{:4} {:55} {:7.0} {:10.3} {:9.3} {:+7.2} {:9.3}",
+                i + 1,
+                r.bin,
+                r.n,
+                r.b,
+                r.b_err,
+                r.z,
+                r.sat_chi2
+            ));
+        }
+    }
+    lines.push(format!(
+        "saturated chi-square total {:.2} over {} unmasked bins ({} masked bin(s) excluded)",
+        unmasked_chi2, unmasked_count, masked_count
+    ));
+    lines.join("\n")
+}
+
 fn diagnostics(args: &Args) -> Result<u8, String> {
     let ext = format(args)?;
     let (_, mut model) = combine_fit::load(args.card(), args.mass(), &combine_fit::print)?;
@@ -1467,9 +1617,9 @@ fn diagnostics(args: &Args) -> Result<u8, String> {
         combine_fit::diagnostics::prepost_csv(&diag, &out.join("fitDiagnosticsCSV.csv"), "fit_b")?;
     let z = combine_fit::zscore::zscores(&diag, "fit_b")?;
     let ztable = out.join("zscores.txt");
-    std::fs::write(&ztable, combine_fit::zscore::table(&z, None) + "\n")
+    std::fs::write(&ztable, format_zscores_table(&diag, &z, None) + "\n")
         .map_err(|e| format!("{}: {e}", ztable.display()))?;
-    println!("{}", combine_fit::zscore::table(&z, Some(15)));
+    println!("{}", format_zscores_table(&diag, &z, Some(15)));
     #[cfg_attr(not(feature = "plots"), allow(unused_mut, clippy::useless_vec))]
     let mut written = vec![
         out.join("diagnostics.json"),
@@ -1479,6 +1629,14 @@ fn diagnostics(args: &Args) -> Result<u8, String> {
     ];
     if !args.flag("--no-plots") {
         let (groups, merge) = groups(args.get("--groups"), &diag.bins)?;
+        for g in &groups {
+            if !diag.bins.iter().any(|b| g.contains(b)) {
+                eprintln!(
+                    "combine-fit: warning: stack plot group '{}' matched 0 bins (patterns: {:?})",
+                    g.name, g.include
+                );
+            }
+        }
         #[cfg(feature = "plots")]
         {
             for which in ["prefit", "fit_b"] {
@@ -2068,7 +2226,19 @@ fn plot_limits(args: &Args) -> Result<u8, String> {
     };
     let out = Path::new(args.get("--out").expect("checked"));
     if args.flag("--bands") {
-        plots::limit_bands(&limits, out, xsec.as_ref(), args.get("--lumi"))?;
+        let mut limits = limits;
+        if args.flag("--expected-only") {
+            for (_, vals) in &mut limits {
+                vals.remove("obs");
+            }
+        }
+        plots::limit_bands_with_process(
+            &limits,
+            out,
+            xsec.as_ref(),
+            args.get("--process"),
+            args.get("--lumi"),
+        )?;
     } else {
         plots::limit_map(
             &limits,
@@ -2089,7 +2259,7 @@ fn plot_limits(_: &Args) -> Result<u8, String> {
     Err("plot-limits: combine-fit was built without the plots feature".into())
 }
 
-/// `combine-fit unfold <card> --pois p1,p2,... [--order 0|1|2] [--delta D] [--scan-deltas d1,d2,...] [--widths w1,w2,...] [--bias-truth v1,v2,...] [--allow-negative] [--mass M] [--json FILE]`
+/// `combine-fit unfold <card> --pois p1,p2,... [--order 0|1|2] [--delta D] [--scan-deltas d1,d2,...] [--widths w1,w2,...] [--bias-truth v1,v2,...] [--no-negative] [--allow-negative] [--mass M] [--json FILE]`
 fn unfold_cmd(args: &Args) -> Result<u8, String> {
     let (_, mut model) = combine_fit::load(args.card(), args.mass(), &combine_fit::print)?;
     apply_native_physics_and_masks(&mut model, args)?;
@@ -2106,11 +2276,19 @@ fn unfold_cmd(args: &Args) -> Result<u8, String> {
         Some(raw) => Some(parse_csv_f64("--widths", raw)?),
         None => None,
     };
+    // Default matches library `UnfoldConfig::new` (`allow_negative = true`, `REV-PHYS-09.4`);
+    // `--no-negative` constrains POIs >= 0 while `--allow-negative` remains accepted for compatibility.
+    let allow_negative = args
+        .flags
+        .iter()
+        .rev()
+        .find(|f| f.as_str() == "--no-negative" || f.as_str() == "--allow-negative")
+        .is_none_or(|f| f == "--allow-negative");
     let cfg = combine_fit::unfolding::UnfoldConfig {
         truth_pois: truth_pois.clone(),
         reg_order,
         delta,
-        allow_negative: args.flag("--allow-negative"),
+        allow_negative,
         bin_widths,
     };
     let scan_deltas = match args.get("--scan-deltas") {
@@ -2237,14 +2415,18 @@ fn hybrid_limits_cmd(args: &Args) -> Result<u8, String> {
     };
 
     let from_grids = split_csv_options(&args.all("--from-grid"))?;
-    let (observed, observed_err, expected, grid, iterations, converged, total_toys, eff_ts) =
+    let (observed_opt, expected, grid, iterations, converged, total_toys, eff_ts) =
         if !from_grids.is_empty() {
             let mut loaded = Vec::with_capacity(from_grids.len());
             for p in &from_grids {
                 loaded.push(combine_fit::toys::load_grid(Path::new(p))?);
             }
             let merged = combine_fit::toys::merge_grids(&loaded);
-            let (obs, obs_err) = combine_fit::toys::limit_from_grid(&merged, cl, rule, None)?;
+            let obs_opt = if want_expected {
+                None
+            } else {
+                Some(combine_fit::toys::limit_from_grid(&merged, cl, rule, None)?)
+            };
             let mut exp_out = Vec::new();
             for &q in &quantiles {
                 if let Ok((lim, err)) =
@@ -2255,7 +2437,7 @@ fn hybrid_limits_cmd(args: &Args) -> Result<u8, String> {
             }
             let total = merged.total_toys();
             let ts = merged.test_stat;
-            (obs, obs_err, exp_out, merged, 0usize, true, total, ts)
+            (obs_opt, exp_out, merged, 0usize, true, total, ts)
         } else {
             let (_, mut model) = combine_fit::load(args.card(), args.mass(), &combine_fit::print)?;
             apply_native_physics_and_masks(&mut model, args)?;
@@ -2271,34 +2453,62 @@ fn hybrid_limits_cmd(args: &Args) -> Result<u8, String> {
                 toys_per_point,
                 seed,
                 full_b_toys: want_expected,
-                expected_quantiles: quantiles,
+                expected_quantiles: quantiles.clone(),
                 r_min,
                 r_max,
                 ..combine_fit::toys::HybridNewOptions::default()
             };
-            let res = combine_fit::toys::hybrid_new_limit(&model, &opts, &combine_fit::print)?;
-            (
-                res.observed,
-                res.observed_err,
-                res.expected,
-                res.grid,
-                res.iterations,
-                res.converged,
-                res.total_toys,
-                test_stat,
-            )
+            if want_expected {
+                let res = combine_fit::combine_cli::hybrid_new_expected_search(
+                    &model,
+                    &opts,
+                    &quantiles,
+                    &combine_fit::print,
+                )?;
+                (
+                    None,
+                    res.expected,
+                    res.grid,
+                    res.iterations,
+                    res.converged,
+                    res.total_toys,
+                    test_stat,
+                )
+            } else {
+                let res = combine_fit::toys::hybrid_new_limit(&model, &opts, &combine_fit::print)?;
+                (
+                    Some((res.observed, res.observed_err)),
+                    res.expected,
+                    res.grid,
+                    res.iterations,
+                    res.converged,
+                    res.total_toys,
+                    test_stat,
+                )
+            }
         };
 
-    println!(
-        "HybridNew ({}, {}): observed r < {} +/- {} @ {:.1}% CL ({} grid pts, {} toys)",
-        eff_ts.as_str(),
-        rule.as_str(),
-        combine_fit::pyfmt::g(observed, 6),
-        combine_fit::pyfmt::g(observed_err, 4),
-        100.0 * cl,
-        grid.points.len(),
-        total_toys
-    );
+    if let Some((observed, observed_err)) = observed_opt {
+        println!(
+            "HybridNew ({}, {}): observed r < {} +/- {} @ {:.1}% CL ({} grid pts, {} toys)",
+            eff_ts.as_str(),
+            rule.as_str(),
+            combine_fit::pyfmt::g(observed, 6),
+            combine_fit::pyfmt::g(observed_err, 4),
+            100.0 * cl,
+            grid.points.len(),
+            total_toys
+        );
+    } else {
+        println!(
+            "HybridNew ({}, {}): expected limits @ {:.1}% CL ({} grid pts, {} toys)",
+            eff_ts.as_str(),
+            rule.as_str(),
+            100.0 * cl,
+            grid.points.len(),
+            total_toys
+        );
+    }
     for &(q, lim, err) in &expected {
         println!(
             "  Expected {:4.1}%: r < {} +/- {}",
@@ -2314,10 +2524,20 @@ fn hybrid_limits_cmd(args: &Args) -> Result<u8, String> {
     }
 
     if let Some(plot_path) = args.get("--plot") {
+        let target_r = observed_opt
+            .map(|(obs, _)| obs)
+            .or_else(|| {
+                expected
+                    .iter()
+                    .find(|&&(q, _, _)| (q - 0.5).abs() < 1e-6)
+                    .or_else(|| expected.first())
+                    .map(|&(_, lim, _)| lim)
+            })
+            .unwrap_or(1.0);
         let best_pt = grid
             .points
             .iter()
-            .min_by(|a, b| (a.r - observed).abs().total_cmp(&(b.r - observed).abs()))
+            .min_by(|a, b| (a.r - target_r).abs().total_cmp(&(b.r - target_r).abs()))
             .ok_or_else(|| "hybrid-limits --plot: grid has no points to plot".to_string())?;
         #[cfg(feature = "plots")]
         {
@@ -2340,13 +2560,17 @@ fn hybrid_limits_cmd(args: &Args) -> Result<u8, String> {
             .iter()
             .map(|&(q, lim, err)| json!({"quantile": q, "limit": lim, "limit_err": err}))
             .collect();
+        let (obs_json, obs_err_json) = match observed_opt {
+            Some((obs, obs_err)) => (json!(obs), json!(obs_err)),
+            None => (Value::Null, Value::Null),
+        };
         let payload = json!({
             "test_stat": eff_ts.as_str(),
             "toy_mode": grid.toy_mode.as_str(),
             "rule": rule.as_str(),
             "cl": cl,
-            "observed": observed,
-            "observed_err": observed_err,
+            "observed": obs_json,
+            "observed_err": obs_err_json,
             "expected": exp_json,
             "iterations": iterations,
             "converged": converged,
@@ -2883,6 +3107,21 @@ fn batch_script_cmd(args: &Args) -> Result<u8, String> {
     }
     let out_path = Path::new(out_dir);
     bundle.write_to_dir(out_path)?;
+    // Create `<out>/logs/` upfront so Slurm/HTCondor submission never fails before the job starts (`REV-UX-01`).
+    let logs_dir = out_path.join("logs");
+    std::fs::create_dir_all(&logs_dir)
+        .map_err(|e| format!("{}: {e}", logs_dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let worker_path = out_path.join(&bundle.worker_filename);
+        let mut perms = std::fs::metadata(&worker_path)
+            .map_err(|e| format!("{}: {e}", worker_path.display()))?
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&worker_path, perms)
+            .map_err(|e| format!("{}: {e}", worker_path.display()))?;
+    }
     println!(
         "generated {} batch bundle ({} jobs) in {}:",
         bundle.backend.as_str(),
@@ -4797,6 +5036,10 @@ fn main() -> ExitCode {
             }
         };
     }
+    if argv.len() == 1 && matches!(argv[0].as_str(), "--version" | "-V") {
+        println!("combine-fit {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::from(0);
+    }
     if argv.is_empty() || argv.iter().any(|a| a == "-h" || a == "--help") {
         println!("{USAGE}");
         return ExitCode::from(if argv.is_empty() { 2 } else { 0 });
@@ -4850,6 +5093,11 @@ mod tests {
             ["Bin_Run2_SR_A_0J_*", "Bin_Run2_SR_A_0J"]
         );
         assert_eq!(super::groups(None, &bins[..3]).unwrap().0[0].name, "all");
+        let arbitrary: Vec<String> = (1..=61).map(|i| format!("ch{i}")).collect();
+        let (chunked, _) = super::groups(None, &arbitrary).unwrap();
+        assert_eq!(chunked.len(), 2);
+        assert_eq!(chunked[0].include.len(), 60);
+        assert_eq!(chunked[1].include.len(), 1);
     }
 
     #[test]
@@ -4905,6 +5153,7 @@ mod tests {
         assert!(parse_args(&argv("significance a.txt --uncapped --pvalue --null-signal 1.0 --r-min -5")).is_ok());
         assert!(parse_args(&argv("unfold a.txt")).is_err()); // --pois is required
         assert!(parse_args(&argv("unfold a.txt --pois r1,r2,r3 --order 2 --delta 0.5 --scan-deltas 0.1,0.5,1.0 --widths 10,20,30 --bias-truth 1,1.2,0.8 --allow-negative --json u.json")).is_ok());
+        assert!(parse_args(&argv("unfold a.txt --pois r1,r2,r3 --no-negative --json u.json")).is_ok());
         assert!(parse_args(&argv("hybrid-limits a.txt --test-stat LHC --mode frequentist --rule CLs --toys 200 --cl 0.95 --expected --r-min 0 --r-max 5 --seed 7 --grid-out g.json --plot h.png --json hl.json")).is_ok());
         assert!(parse_args(&argv("hybrid-limits --from-grid g.json --cl 0.95 --rule Pmu")).is_ok());
         assert!(parse_args(&argv("feldman-cousins a.txt --cl 0.90 --toys 200 --points 11 --r-min 0 --r-max 4 --mode no-syst --seed 3 --json fc.json")).is_ok());

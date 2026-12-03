@@ -1466,7 +1466,7 @@ fn native_hybrid_fc_toys_lee_and_batch_script() {
     let card = dir.write("counting.txt", COUNTING_CARD);
     let card_s = card.to_str().unwrap();
 
-    // `hybrid-limits` live + --grid-out + --expected + --json (+ feature-gated --plot)
+    // `hybrid-limits` live observed + --grid-out + --json (+ feature-gated --plot)
     let hgrid = dir.path("hgrid.json");
     let hjson = dir.path("hlim.json");
     let hplot = dir.path("hplot.svg");
@@ -1483,7 +1483,6 @@ fn native_hybrid_fc_toys_lee_and_batch_script() {
         "80",
         "--cl",
         "0.95",
-        "--expected",
         "--r-min",
         "0",
         "--r-max",
@@ -1502,7 +1501,6 @@ fn native_hybrid_fc_toys_lee_and_batch_script() {
     let hval = read_json(&hjson);
     let obs = hval["observed"].as_f64().unwrap();
     assert!(obs > 0.5 && obs < 8.0, "unexpected hybrid-limits obs: {obs}");
-    assert_eq!(hval["expected"].as_array().unwrap().len(), 5);
     assert!(hgrid.is_file());
     #[cfg(feature = "plots")]
     assert!(std::fs::metadata(&hplot).unwrap().len() > 200);
@@ -1515,13 +1513,72 @@ fn native_hybrid_fc_toys_lee_and_batch_script() {
             "hybrid-limits",
             "--from-grid",
             hgrid.to_str().unwrap(),
-            "--expected",
             "--json",
             hjson2.to_str().unwrap(),
         ],
     );
     let hval2 = read_json(&hjson2);
     assert!((hval2["observed"].as_f64().unwrap() - obs).abs() < 1e-6);
+
+    // Blinded `--expected` live run & `--from-grid --expected` reload MUST omit observed (`REV-UX-04`)
+    let hgrid_exp = dir.path("hgrid_exp.json");
+    let hjson_exp = dir.path("hlim_exp.json");
+    let (exp_out, _) = run_ok(
+        &dir,
+        &[
+            "hybrid-limits",
+            card_s,
+            "--test-stat",
+            "LHC",
+            "--mode",
+            "no-syst",
+            "--rule",
+            "CLs",
+            "--toys",
+            "80",
+            "--cl",
+            "0.95",
+            "--expected",
+            "--r-min",
+            "0",
+            "--r-max",
+            "10",
+            "--seed",
+            "501",
+            "--grid-out",
+            hgrid_exp.to_str().unwrap(),
+            "--json",
+            hjson_exp.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !exp_out.to_ascii_lowercase().contains("observed"),
+        "expected-only hybrid-limits leaked observed on stdout:\n{exp_out}"
+    );
+    let hval_exp = read_json(&hjson_exp);
+    assert!(hval_exp["observed"].is_null(), "expected null observed: {hval_exp}");
+    assert!(hval_exp["observed_err"].is_null(), "expected null observed_err: {hval_exp}");
+    assert_eq!(hval_exp["expected"].as_array().unwrap().len(), 5);
+
+    let hjson_exp2 = dir.path("hlim_exp_reload.json");
+    let (exp_out2, _) = run_ok(
+        &dir,
+        &[
+            "hybrid-limits",
+            "--from-grid",
+            hgrid_exp.to_str().unwrap(),
+            "--expected",
+            "--json",
+            hjson_exp2.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !exp_out2.to_ascii_lowercase().contains("observed"),
+        "expected-only --from-grid leaked observed on stdout:\n{exp_out2}"
+    );
+    let hval_exp2 = read_json(&hjson_exp2);
+    assert!(hval_exp2["observed"].is_null(), "expected null observed on reload: {hval_exp2}");
+    assert_eq!(hval_exp2["expected"].as_array().unwrap().len(), 5);
 
     #[cfg(not(feature = "plots"))]
     {

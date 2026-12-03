@@ -2023,6 +2023,202 @@ fn split_path_list(items: &[String]) -> Vec<String> {
     out
 }
 
+/// Whether a log message emitted by the optimizer/fitter carries a fit-quality warning (`EXT-15`).
+fn is_fit_quality_warning(msg: &str) -> bool {
+    msg.contains("LINE SEARCH FAILED")
+        || msg.contains("ABNORMAL:")
+        || msg.contains("EDM above tolerance")
+        || msg.contains("Hessian not positive definite")
+        || msg.contains("singular Hessian")
+        || msg.contains("NLL is not finite")
+        || msg.contains("did not converge")
+        || msg.contains("deeper minimum")
+        || msg.contains("WARNING:")
+}
+
+thread_local! {
+    /// Holds a transient L-BFGS-B line-search message until the subsequent Newton polish stage
+    /// finishes: dropped if Newton rescues the fit (`converged; NLL ...`), flushed to `stderr` if
+    /// the fit finishes unconverged or emits another warning.
+    static PENDING_LBFGS_WARN: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Forward optimizer / fit-quality warnings emitted via `log` to `stderr`, staying completely
+/// silent for normal converged fits (`EXT-15`).
+fn combine_warn_log(msg: &str) {
+    let trimmed = msg.trim();
+    if trimmed.starts_with("fit:") {
+        PENDING_LBFGS_WARN.with(|slot| *slot.borrow_mut() = None);
+        return;
+    }
+    if trimmed.contains("LINE SEARCH FAILED") || trimmed.contains("ABNORMAL:") {
+        PENDING_LBFGS_WARN.with(|slot| *slot.borrow_mut() = Some(trimmed.to_string()));
+        return;
+    }
+    if trimmed.starts_with("converged") && trimmed.contains("; NLL ") {
+        PENDING_LBFGS_WARN.with(|slot| *slot.borrow_mut() = None);
+        return;
+    }
+    if is_fit_quality_warning(trimmed) {
+        PENDING_LBFGS_WARN.with(|slot| {
+            if let Some(prev) = slot.borrow_mut().take() {
+                eprintln!("combine: warning: {prev}");
+            }
+        });
+        eprintln!("combine: warning: {trimmed}");
+    }
+}
+
+/// Returns true only when `!res.converged` is caused solely by an exact rank-deficient flat
+/// direction at a stationary KKT minimum (finite NLL, zero projected gradient, positive
+/// semidefinite Hessian with no negative curvature, and no model warnings — e.g. two collinear
+/// unconstrained scale parameters in a 1-bin card, matching Minuit2 status 2).
+fn is_stationary_flat_valley(model: &Model, res: &FitResult) -> bool {
+    if !res.nll.is_finite() || !res.warnings.is_empty() {
+        return false;
+    }
+    if res.edm.is_finite() && res.edm >= 1e-5 {
+        return false;
+    }
+    if res.eigenvalues.iter().any(|v| !v.is_finite()) {
+        return false;
+    }
+    let max_eig = res
+        .eigenvalues
+        .iter()
+        .copied()
+        .fold(1.0_f64, |a, b| a.max(b.abs()));
+    if let Some(&min_eig) = res.eigenvalues.first() {
+        if min_eig < -1e-6 * max_eig {
+            return false;
+        }
+    }
+    let (nll_eval, grad) = model.nll_and_grad(&res.point);
+    if !nll_eval.is_finite() {
+        return false;
+    }
+    for (k, name) in res.names.iter().enumerate() {
+        let Some(idx) = model.names.iter().position(|n| n == name) else {
+            continue;
+        };
+        let g_i = grad[idx];
+        if !g_i.is_finite() {
+            return false;
+        }
+        let (lo, hi) = model.bounds[idx];
+        let x_i = res.values[k];
+        let held_lo = x_i <= lo + 1e-9 && g_i >= 0.0;
+        let held_hi = x_i >= hi - 1e-9 && g_i <= 0.0;
+        if !held_lo && !held_hi && g_i.abs() > 1e-4 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Emit fit-quality warnings from `res` to `stderr` and return `Err` if `res` did not converge
+/// (unless `allow_unconverged` is true, or `res` reached an exact stationary flat valley).
+fn check_fit_quality(
+    context: &str,
+    res: &FitResult,
+    model: Option<&Model>,
+    allow_unconverged: bool,
+) -> Result<(), String> {
+    for w in &res.warnings {
+        eprintln!("combine: warning ({context}): {w}");
+    }
+    if !res.converged {
+        if model.is_some_and(|m| is_stationary_flat_valley(m, res)) {
+            eprintln!(
+                "combine: warning ({context}): flat/singular Hessian at stationary minimum ({}; EDM = {}, NLL = {})",
+                res.message,
+                g(res.edm, 4),
+                g(res.nll, 6)
+            );
+            return Ok(());
+        }
+        eprintln!(
+            "combine: warning ({context}): fit did not converge ({}; EDM = {}, NLL = {})",
+            res.message,
+            g(res.edm, 4),
+            g(res.nll, 6)
+        );
+        if !allow_unconverged {
+            return Err(format!(
+                "{context}: fit did not converge ({}; EDM = {})",
+                res.message,
+                g(res.edm, 4)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Run `fit` capturing any optimizer warning lines so callers can flush warnings only when the
+/// winning start fails to converge or emits post-fit warnings.
+fn fit_capturing_warnings(
+    model: &Model,
+    fixed: &[(String, f64)],
+    start: Option<&[f64]>,
+) -> Result<(FitResult, Vec<String>), String> {
+    let warnings = std::sync::Mutex::new(Vec::<String>::new());
+    let res = fit(model, fixed, start, &|msg| {
+        if is_fit_quality_warning(msg) {
+            if let Ok(mut guard) = warnings.lock() {
+                guard.push(msg.trim().to_string());
+            }
+        }
+    })?;
+    let captured = warnings.into_inner().unwrap_or_default();
+    Ok((res, captured))
+}
+
+/// Check convergence and optimizer warnings for the best unconstrained fit of `model` (mirroring
+/// `stats::Profile::new_with_hint`), flushing optimizer warnings to `stderr` only when the winning
+/// fit did not converge or carries model warnings.
+fn check_profile_best_fit(
+    context: &str,
+    model: &Model,
+    hint_r: Option<f64>,
+) -> Result<FitResult, String> {
+    let poi_idx = model.primary_poi();
+    let (lo, hi) = model.bounds[poi_idx];
+    let (mut best, mut best_logs) = fit_capturing_warnings(model, &[], None)?;
+    let start0 = model.with_value(&model.initial, &model.poi, 0.0_f64.clamp(lo, hi));
+    let (alt0, alt0_logs) = fit_capturing_warnings(model, &[], Some(&start0))?;
+    if alt0.nll.is_finite() && (!best.nll.is_finite() || alt0.nll < best.nll) {
+        best = alt0;
+        best_logs = alt0_logs;
+    }
+    if let Some(hr) = hint_r {
+        let start_h = model.with_value(&model.initial, &model.poi, hr.clamp(lo, hi));
+        let (alt_h, alt_h_logs) = fit_capturing_warnings(model, &[], Some(&start_h))?;
+        if alt_h.nll.is_finite() && (!best.nll.is_finite() || alt_h.nll < best.nll) {
+            best = alt_h;
+            best_logs = alt_h_logs;
+        }
+    }
+    if !best.converged || !best.warnings.is_empty() {
+        for line in &best_logs {
+            // Avoid duplicating `res.warnings` lines already emitted by `check_fit_quality`.
+            if !line.starts_with("WARNING:") {
+                eprintln!("combine: warning ({context}): {line}");
+            }
+        }
+    }
+    check_fit_quality(context, &best, Some(model), false)?;
+    Ok(best)
+}
+
+/// Safe parameter index lookup returning `Err` instead of panicking (`REV-ARCH-05(iii)`).
+fn param_index(model: &Model, name: &str) -> Result<usize, String> {
+    model
+        .names
+        .iter()
+        .position(|n| n == name)
+        .ok_or_else(|| format!("unknown parameter '{name}'"))
+}
+
 /// Interpolate AsymptoticLimits from `--getLimitFromGrid` JSON files (with or without a datacard).
 fn asymptotic_from_grid(o: &Options, model: Option<&Model>) -> Result<(), String> {
     let rule = parse_limit_rule(&o.rule)?;
@@ -2056,20 +2252,28 @@ fn asymptotic_from_grid(o: &Options, model: Option<&Model>) -> Result<(), String
         LimitRule::Cls => "CLs",
         LimitRule::Pmu => "Pmu",
     };
+    let show_observed = matches!(o.run.as_str(), "both" | "observed");
+    let show_expected = matches!(o.run.as_str(), "both" | "blind" | "expected");
     let poi_name = model.map_or("r", |m| m.poi.as_str());
     println!("\n -- AsymptoticLimits ( {rule_label} ) --");
     let mut rows = Vec::new();
-    if let Some(v) = lim.observed {
-        println!("Observed Limit: {poi_name} < {v:6.4}");
-    }
-    for (q, v) in [0.025f32, 0.16, 0.5, 0.84, 0.975].iter().zip(&lim.expected) {
-        if v.is_finite() {
-            println!("Expected {:4.1}%: {poi_name} < {v:6.4}", q * 100.0);
-            rows.push((*v, 0.0, 0, *q));
+    if show_observed {
+        if let Some(v) = lim.observed {
+            println!("Observed Limit: {poi_name} < {v:6.4}");
         }
     }
-    if let Some(v) = lim.observed {
-        rows.push((v, 0.0, 0, -1.0));
+    if show_expected {
+        for (q, v) in [0.025f32, 0.16, 0.5, 0.84, 0.975].iter().zip(&lim.expected) {
+            if v.is_finite() {
+                println!("Expected {:4.1}%: {poi_name} < {v:6.4}", q * 100.0);
+                rows.push((*v, 0.0, 0, *q));
+            }
+        }
+    }
+    if show_observed {
+        if let Some(v) = lim.observed {
+            rows.push((v, 0.0, 0, -1.0));
+        }
     }
     let root_path = file_name(o, "AsymptoticLimits");
     let mut tree = limit_tree(&rows, mh(o), o.seed);
@@ -2118,6 +2322,35 @@ fn asymptotic(model: &Model, o: &Options, card_path: &str) -> Result<(), String>
     }
     let observed = observed && o.run != "blind";
     let toy = active_i_toy(o);
+    let legacy_pmu_compat = rule == LimitRule::Pmu;
+    if legacy_pmu_compat {
+        eprintln!(
+            "[quirk Q003] --rule Pmu negative quantile branch reproduces Combine (native CLI uses exact 0.0)"
+        );
+    }
+
+    // Check primary fit quality honestly (`EXT-15`) without ever touching observed data when blinded.
+    if !prefit {
+        let (b_fit, b_logs) = fit_capturing_warnings(model, &[(model.poi.clone(), 0.0)], None)?;
+        if !b_fit.converged || !b_fit.warnings.is_empty() {
+            for line in &b_logs {
+                if !line.starts_with("WARNING:") {
+                    eprintln!("combine: warning (AsymptoticLimits B-only fit): {line}");
+                }
+            }
+        }
+        check_fit_quality("AsymptoticLimits (B-only fit)", &b_fit, Some(model), false)?;
+    }
+    if observed {
+        let mut data_check = model.clone();
+        let poi_idx = data_check.primary_poi();
+        if o.qtilde {
+            data_check.bounds[poi_idx].0 = 0.0;
+        } else if data_check.bounds[poi_idx].0 >= 0.0 {
+            data_check.bounds[poi_idx].0 = f64::NEG_INFINITY;
+        }
+        let _ = check_profile_best_fit("AsymptoticLimits (data fit)", &data_check, None)?;
+    }
 
     // Single-point CLs / Pmu evaluation (`--singlePoint <r>`)
     if let Some(r_pt) = o.single_point {
@@ -2129,11 +2362,11 @@ fn asymptotic(model: &Model, o: &Options, card_path: &str) -> Result<(), String>
             signal_for_expected: o.signal_for_expected,
             expected_only: o.run == "expected",
             observed_only: o.run == "observed",
-            ..LimitsOptions::default()
+            legacy_pmu_compat,
         };
-        let sp = stats::single_point(model, r_pt, &sp_opts, &crate::quiet)?;
+        let sp = stats::single_point(model, r_pt, &sp_opts, &combine_warn_log)?;
         println!("\n -- AsymptoticLimits ( {rule_label} ) --");
-        if sp.cls_obs.is_finite() {
+        if observed && sp.cls_obs.is_finite() {
             println!(
                 "Single point {} = {}: {rule_label} = {:.4}  (CLs = {:.4}, CLs+b = {:.4}, CLb = {:.4})",
                 model.poi,
@@ -2153,7 +2386,7 @@ fn asymptotic(model: &Model, o: &Options, card_path: &str) -> Result<(), String>
                 }
             }
         }
-        if sp.cls_obs.is_finite() {
+        if observed && sp.cls_obs.is_finite() {
             rows.push((sp.cls_obs, 0.0, toy, -1.0));
         }
         let root_path = file_name(o, "AsymptoticLimits");
@@ -2165,7 +2398,11 @@ fn asymptotic(model: &Model, o: &Options, card_path: &str) -> Result<(), String>
         std::fs::write(&grid_path, text + "\n")
             .map_err(|e| format!("{}: {e}", grid_path.display()))?;
         if o.save_workspace {
-            let best_fit = fit(model, &[], None, &crate::quiet).ok();
+            let best_fit = if observed {
+                fit(model, &[], None, &crate::quiet).ok()
+            } else {
+                None
+            };
             save_workspace_snapshot(&root_path, card_path, model, best_fit.as_ref(), "AsymptoticLimits", mh(o))?;
         }
         return Ok(());
@@ -2173,18 +2410,23 @@ fn asymptotic(model: &Model, o: &Options, card_path: &str) -> Result<(), String>
 
     let is_standard_cls = o.qtilde && rule == LimitRule::Cls && o.signal_for_expected == 0.0;
     let mut l = if is_standard_cls {
-        stats::limits(model, o.cl, prefit, observed, &crate::quiet)?
+        stats::limits(model, o.cl, prefit, observed, &combine_warn_log)?
     } else if prefit && observed {
         // Compute pre-fit expected limits via blind mode, and observed limit with the requested qtilde/rule.
-        let exp_opts = LimitsOptions {
-            cl: o.cl,
-            blind: true,
-            qtilde: o.qtilde,
-            rule,
-            signal_for_expected: o.signal_for_expected,
-            ..LimitsOptions::default()
+        let exp_lim = if expected {
+            let exp_opts = LimitsOptions {
+                cl: o.cl,
+                blind: true,
+                qtilde: o.qtilde,
+                rule,
+                signal_for_expected: o.signal_for_expected,
+                legacy_pmu_compat,
+                ..LimitsOptions::default()
+            };
+            stats::limits_with(model, &exp_opts, &combine_warn_log)?.expected
+        } else {
+            [f64::NAN; 5]
         };
-        let exp_lim = stats::limits_with(model, &exp_opts, &crate::quiet)?;
         let obs_opts = LimitsOptions {
             cl: o.cl,
             blind: false,
@@ -2192,11 +2434,12 @@ fn asymptotic(model: &Model, o: &Options, card_path: &str) -> Result<(), String>
             rule,
             signal_for_expected: 0.0,
             observed_only: true,
+            legacy_pmu_compat,
             ..LimitsOptions::default()
         };
-        let obs_lim = stats::limits_with(model, &obs_opts, &crate::quiet)?;
+        let obs_lim = stats::limits_with(model, &obs_opts, &combine_warn_log)?;
         stats::Limits {
-            expected: exp_lim.expected,
+            expected: exp_lim,
             observed: obs_lim.observed,
         }
     } else {
@@ -2208,9 +2451,9 @@ fn asymptotic(model: &Model, o: &Options, card_path: &str) -> Result<(), String>
             signal_for_expected: o.signal_for_expected,
             expected_only: !observed && !prefit,
             observed_only: !expected,
-            ..LimitsOptions::default()
+            legacy_pmu_compat,
         };
-        stats::limits_with(model, &lim_opts, &crate::quiet)?
+        stats::limits_with(model, &lim_opts, &combine_warn_log)?
     };
 
     if is_standard_cls {
@@ -2268,8 +2511,10 @@ fn asymptotic(model: &Model, o: &Options, card_path: &str) -> Result<(), String>
     }
     println!("\n -- AsymptoticLimits ( {rule_label} ) --");
     let mut rows = Vec::new();
-    if let Some(v) = l.observed {
-        println!("Observed Limit: {} < {v:6.4}", model.poi);
+    if observed {
+        if let Some(v) = l.observed {
+            println!("Observed Limit: {} < {v:6.4}", model.poi);
+        }
     }
     if expected {
         for (q, v) in [0.025f32, 0.16, 0.5, 0.84, 0.975].iter().zip(&l.expected) {
@@ -2277,14 +2522,20 @@ fn asymptotic(model: &Model, o: &Options, card_path: &str) -> Result<(), String>
             rows.push((*v, 0.0, toy, *q));
         }
     }
-    if let Some(v) = l.observed {
-        rows.push((v, 0.0, toy, -1.0));
+    if observed {
+        if let Some(v) = l.observed {
+            rows.push((v, 0.0, toy, -1.0));
+        }
     }
     let root_path = file_name(o, "AsymptoticLimits");
     let tree = finalize_limit_tree(limit_tree(&rows, mh(o), o.seed), model, o, None)?;
     write_result(&root_path, tree)?;
     if o.save_workspace {
-        let best_fit = fit(model, &[], None, &crate::quiet).ok();
+        let best_fit = if observed {
+            fit(model, &[], None, &crate::quiet).ok()
+        } else {
+            None
+        };
         save_workspace_snapshot(&root_path, card_path, model, best_fit.as_ref(), "AsymptoticLimits", mh(o))?;
     }
     Ok(())
@@ -2426,7 +2677,32 @@ fn significance(model: &Model, o: &Options, card_path: &str) -> Result<(), Strin
         signal_for_significance: o.signal_for_significance,
         use_minos: o.use_minos,
     };
-    let s = stats::significance_with(&m, &opts, &crate::quiet)?;
+    let s = stats::significance_with(&m, &opts, &combine_warn_log)?;
+    // Verify primary free and null fits converged honestly (`EXT-15`).
+    {
+        let mut m_check = m.clone();
+        let poi_idx = m_check.primary_poi();
+        let mu0 = opts.signal_for_significance;
+        if opts.uncapped {
+            if m_check.bounds[poi_idx].0 >= mu0 || m_check.bounds[poi_idx].0 == 0.0 {
+                m_check.bounds[poi_idx].0 = f64::NEG_INFINITY;
+            }
+        } else {
+            m_check.bounds[poi_idx].0 = mu0;
+        }
+        let hint = (mu0 != 0.0).then_some(mu0);
+        let best_fit = check_profile_best_fit("Significance (free fit)", &m_check, hint)?;
+        let (null_fit, null_logs) =
+            fit_capturing_warnings(&m_check, &[(m_check.poi.clone(), mu0)], Some(&best_fit.point))?;
+        if !null_fit.converged || !null_fit.warnings.is_empty() {
+            for line in &null_logs {
+                if !line.starts_with("WARNING:") {
+                    eprintln!("combine: warning (Significance null fit): {line}");
+                }
+            }
+        }
+        check_fit_quality("Significance (null fit)", &null_fit, Some(&m_check), false)?;
+    }
     println!("\n -- Significance -- ");
     let stored = if o.pvalue {
         println!("p-value of background: {}", g(s.pvalue, 6));
@@ -2571,9 +2847,20 @@ fn dataset(model: &Model, o: &Options) -> Result<Model, String> {
 /// Whether Combine's minimiser has nothing but the POI in a fit: there is no nuisance, or every one is held. The bins'
 /// MC-statistics parameters are not the minimiser's, which Combine minimises analytically, unless that is switched
 /// off (`--X-rtd MINIMIZER_no_analytic`). `fitted` are the names of the fit's free parameters.
-fn only_r_floats(model: &Model, o: &Options, fitted: &[String]) -> bool {
+fn only_r_floats(model: &Model, o: &Options, fitted: &[String]) -> Result<bool, String> {
     let bins = o.no_analytic && (0..model.bins.len()).any(|b| model.bb[b] && model.bb_frozen[b].is_none());
-    !bins && !fitted.iter().any(|n| *n != model.poi && model.bounds[model.index(n)].0 < model.bounds[model.index(n)].1)
+    if bins {
+        return Ok(false);
+    }
+    for n in fitted {
+        if *n != model.poi {
+            let idx = param_index(model, n)?;
+            if model.bounds[idx].0 < model.bounds[idx].1 {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// What `--robustFit 1` leaves of r's interval where nothing but r is fitted. Combine's search for each end starts
@@ -3077,7 +3364,7 @@ fn fit_diagnostics(model: &Model, raw_card: Option<&Datacard>, o: &Options, card
         save_predictions_per_toy: o.save_predictions_per_toy,
         init_from_bonly: o.init_from_bonly,
     };
-    let mut diag = diagnostics::fit_diagnostics_options(&m, &fd_opts, &crate::quiet)?;
+    let mut diag = diagnostics::fit_diagnostics_options(&m, &fd_opts, &combine_warn_log)?;
     if o.deepest {
         // pre-fit means the card's nominal point, wherever the fit started
         let mut pre_opts = fd_opts.clone();
@@ -3111,7 +3398,13 @@ fn fit_diagnostics(model: &Model, raw_card: Option<&Datacard>, o: &Options, card
     // A background-only fit in which nothing floats (no nuisance, or every one frozen; the bins' MC-statistics
     // parameters are not the minimiser's, unless Combine is told to minimise them itself) is no fit to Combine's
     // minimiser: its tree is that of a failed fit, with the NLL where it is, and the file has no shapes_fit_b
-    let b_unfitted = !o.skip_b && only_r_floats(&m, o, &fb.names);
+    let b_unfitted = !o.skip_b && only_r_floats(&m, o, &fb.names)?;
+    if !o.skip_b && !b_unfitted {
+        check_fit_quality("FitDiagnostics (fit_b)", fb, Some(&m), false)?;
+    }
+    if let Some(fs) = &diag.fit_s {
+        check_fit_quality("FitDiagnostics (fit_s)", &fs.result, Some(&m), false)?;
+    }
     let mut trees = vec![if o.skip_b {
         unfitted_tree("tree_fit_b", &m, &nuisances, 0.0, -1.0, None)
     } else if b_unfitted {
@@ -3120,6 +3413,19 @@ fn fit_diagnostics(model: &Model, raw_card: Option<&Datacard>, o: &Options, card
         fit_tree("tree_fit_b", &m, &nuisances, fb, nll0, (0.0, 0.0, 0.0, 0.0), None)
     }];
     println!("\n --- FitDiagnostics ---");
+    if diag.masked_bins.iter().any(|&masked| masked) {
+        let masked_list: Vec<String> = diag
+            .bins
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| diag.masked_bins.get(*i).copied().unwrap_or(false))
+            .map(|(_, name)| format!("[MASKED] {name}"))
+            .collect();
+        println!(
+            "Masked bins (excluded from fit and chi2): {}",
+            masked_list.join(", ")
+        );
+    }
     let toy = active_i_toy(o);
     let mut rows = Vec::new();
     let poi_idx = m.primary_poi();
@@ -3138,7 +3444,7 @@ fn fit_diagnostics(model: &Model, raw_card: Option<&Datacard>, o: &Options, card
         // Combine's robust Hesse puts a fit result of its own in the place of the fit's, and that one has no
         // interval of r: FitDiagnostics then reports the distances to the ends of r's range. So it does where the
         // robust fit finds no end (`ROBUST_FIT_UNFOUND`)
-        let unfound = o.robust_fit && only_r_floats(&m, o, &fs.result.names);
+        let unfound = o.robust_fit && only_r_floats(&m, o, &fs.result.names)?;
         let (lo, hi) = if o.robust_hesse {
             eprintln!("combine: --robustHesse: r's interval is the distance to each end of its range, as Combine's is then (its robust Hesse result has no interval); run without --robustHesse for the 68% interval");
             (r_hat - m.bounds[poi_idx].0, m.bounds[poi_idx].1 - r_hat)
@@ -3306,6 +3612,9 @@ fn mdf_tree_multi(res: &MultiDimResult, o: &Options, toy: i32) -> Tree {
 }
 
 fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result<(), String> {
+    if o.float_other_pois {
+        eprintln!("[quirk Q012] dof = K + floating POIs reproduces Combine");
+    }
     r_stranded(model, o)?;
     let mut m = model.clone();
     with_r_range(&mut m, o);
@@ -3348,6 +3657,10 @@ fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result<(), String
         let nll0 = o.rtd.nll_zero_point(&m);
         println!("Doing initial fit: ");
         let mut p = stats::Profile::new(&m);
+        if !p.best.converged || !p.best.warnings.is_empty() {
+            let _ = check_profile_best_fit("MultiDimFit", &m, None)?;
+        }
+        check_fit_quality("MultiDimFit", &p.best, Some(&m), false)?;
         let best = p.best_r;
         let nll_best = p.min_nll - nll0;
         let mut rows = vec![(best as f32, 0.0f32, -1.0f32)];
@@ -3364,7 +3677,7 @@ fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result<(), String
                 println!("   {poi_name} :  {best:+8.3}");
             }
             "singles" => {
-                let (lo, hi) = if o.robust_fit && only_r_floats(&m, o, &p.best.names) {
+                let (lo, hi) = if o.robust_fit && only_r_floats(&m, o, &p.best.names)? {
                     eprintln!("{ROBUST_FIT_UNFOUND}");
                     let (bottom, top) = m.bounds[m.primary_poi()];
                     (best - bottom, top - best)
@@ -3510,7 +3823,13 @@ fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result<(), String
     }
 
     println!("Doing initial fit: ");
-    let res = multidim::multi_dim_fit(&m, &opts, &crate::quiet)?;
+    let res = multidim::multi_dim_fit(&m, &opts, &combine_warn_log)?;
+    for w in &res.warnings {
+        eprintln!("combine: warning (MultiDimFit): {w}");
+    }
+    if !o.skip_initial_fit {
+        check_fit_quality("MultiDimFit", &res.best_fit, Some(&m), false)?;
+    }
     println!("\n --- MultiDimFit ---");
     match &res.algo {
         MultiDimAlgo::None => {
@@ -3572,20 +3891,10 @@ fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result<(), String
     Ok(())
 }
 
-/// The saturated test statistic of a dataset: twice the NLL of the best fit above that of the saturated model, whose
-/// bins expect what they hold. Combine keeps the constraints in the saturated model and minimises it too
-/// (`GoodnessOfFit::runSaturatedModel`): each constraint is there as near to its observable as its parameter can
-/// come, which is at it unless the parameter is held (frozen, constant, the signal strength of
-/// `--fixedSignalStrength`) or its range ends before it. What a held parameter's constraint adds, it adds to both.
-fn saturated(m: &Model, fixed: &[(String, f64)]) -> Result<f64, String> {
-    let f = fit(m, fixed, None, &crate::quiet)?;
-    let sat: f64 = m
-        .n_obs
-        .iter()
-        .enumerate()
-        .filter(|&(j, _)| !m.channel_mask[j])
-        .map(|(_, &n)| if n > 0.0 { n - n * n.ln() } else { 0.0 })
-        .sum();
+/// Evaluate the minimum constraint NLL of the saturated model (where bin expectations match `n_obs`
+/// exactly so the data Poisson term is constant, while all constraint terms — Poisson `gmN`/MC-stat,
+/// Gaussian/asymmetric `param`, Barlow-Beeston-lite, and `constr` formula constraints — remain active).
+fn saturated_constraints_nll(m: &Model, fixed: &[(String, f64)], best_point: &[f64]) -> f64 {
     let nearest = |k: usize| {
         if let Some((_, v)) = fixed.iter().find(|(name, _)| *name == m.names[k]) {
             return *v;
@@ -3595,35 +3904,119 @@ fn saturated(m: &Model, fixed: &[(String, f64)]) -> Result<f64, String> {
         }
         m.gobs[k].clamp(m.bounds[k].0, m.bounds[k].1)
     };
-    let mut constraints = 0.0;
-    for &k in &m.poisson {
-        if m.is_constraint_ignored(k) {
+    if m.formula_constraints.is_empty() {
+        let mut constraints = 0.0;
+        for &k in &m.poisson {
+            if m.is_constraint_ignored(k) {
+                continue;
+            }
+            let (g, v) = (m.gobs[k], nearest(k));
+            constraints += if v > 0.0 { v - g * v.ln() } else { v };
+        }
+        for c in &m.constraints {
+            if m.is_constraint_ignored(c.index) {
+                continue;
+            }
+            let d = nearest(c.index) - m.gobs[c.index];
+            let sigma = if d >= 0.0 { c.sigma_up } else { c.sigma_down };
+            constraints += 0.5 * (d / sigma).powi(2);
+        }
+        for j in 0..m.bins.len() {
+            if m.bb[j] {
+                let x_sat = match m.bb_frozen[j] {
+                    Some(v) => v,
+                    None => {
+                        let (lo, hi) = m.bb_effective_bounds(j);
+                        m.bb_gobs[j].clamp(lo, hi)
+                    }
+                };
+                constraints += 0.5 * (x_sat - m.bb_gobs[j]).powi(2);
+            }
+        }
+        return constraints;
+    }
+
+    // With `constr` formula constraints (`REV-STAT-06.2a`), mask all data channels so `m_sat.nll`
+    // equals the exact sum of all active constraint terms (`poisson`, `constraints`, `bb`, and
+    // `formula_constraints`), freeze parameters outside `formula_constraints` at their analytic
+    // saturated optimum, and minimize over any free formula-constrained parameters.
+    let mut m_sat = m.clone();
+    m_sat.channel_mask.fill(true);
+
+    let mut in_formula = vec![false; m.names.len()];
+    for fc in &m.formula_constraints {
+        for &k in &fc.args {
+            in_formula[k] = true;
+        }
+    }
+    let has_individual_constraint = |k: usize| {
+        !m.is_constraint_ignored(k)
+            && (m.poisson.contains(&k) || m.constraints.iter().any(|c| c.index == k))
+    };
+
+    let mut sat_fixed: Vec<(String, f64)> = fixed.to_vec();
+    let mut sat_guess = best_point.to_vec();
+    for k in 0..m.names.len() {
+        let already_fixed = fixed.iter().any(|(name, _)| *name == m.names[k]);
+        if already_fixed {
+            if let Some((_, v)) = fixed.iter().find(|(name, _)| *name == m.names[k]) {
+                sat_guess[k] = *v;
+            }
             continue;
         }
-        let (g, v) = (m.gobs[k], nearest(k));
-        constraints += if v > 0.0 { v - g * v.ln() } else { v };
-    }
-    for c in &m.constraints {
-        if m.is_constraint_ignored(c.index) {
+        if m.constant.contains(&k) {
+            sat_guess[k] = m.initial[k];
             continue;
         }
-        let d = nearest(c.index) - m.gobs[c.index];
-        let sigma = if d >= 0.0 { c.sigma_up } else { c.sigma_down };
-        constraints += 0.5 * (d / sigma).powi(2);
-    }
-    for j in 0..m.bins.len() {
-        if m.bb[j] {
-            let x_sat = match m.bb_frozen[j] {
-                Some(v) => v,
-                None => {
-                    let (lo, hi) = m.bb_effective_bounds(j);
-                    m.bb_gobs[j].clamp(lo, hi)
-                }
-            };
-            constraints += 0.5 * (x_sat - m.bb_gobs[j]).powi(2);
+        if has_individual_constraint(k) {
+            sat_guess[k] = nearest(k);
+        } else {
+            sat_guess[k] = best_point[k].clamp(m.bounds[k].0, m.bounds[k].1);
+        }
+        if !in_formula[k] {
+            sat_fixed.push((m.names[k].clone(), sat_guess[k]));
         }
     }
-    Ok(2.0 * (f.nll - sat - constraints))
+
+    let mut min_c = m_sat.nll(best_point);
+    let nll_guess = m_sat.nll(&sat_guess);
+    if nll_guess.is_finite() && (!min_c.is_finite() || nll_guess < min_c) {
+        min_c = nll_guess;
+    }
+    if let Ok(r1) = fit(&m_sat, &sat_fixed, Some(best_point), &crate::quiet) {
+        if r1.nll.is_finite() && (!min_c.is_finite() || r1.nll < min_c) {
+            min_c = r1.nll;
+        }
+    }
+    if let Ok(r2) = fit(&m_sat, &sat_fixed, Some(&sat_guess), &crate::quiet) {
+        if r2.nll.is_finite() && (!min_c.is_finite() || r2.nll < min_c) {
+            min_c = r2.nll;
+        }
+    }
+    min_c
+}
+
+/// The saturated test statistic of a dataset together with the underlying fit result.
+fn saturated_with_fit(m: &Model, fixed: &[(String, f64)], log: &dyn Fn(&str)) -> Result<(f64, FitResult), String> {
+    let f = fit(m, fixed, None, log)?;
+    let sat: f64 = m
+        .n_obs
+        .iter()
+        .enumerate()
+        .filter(|&(j, _)| !m.channel_mask[j])
+        .map(|(_, &n)| if n > 0.0 { n - n * n.ln() } else { 0.0 })
+        .sum();
+    let constraints = saturated_constraints_nll(m, fixed, &f.point);
+    Ok((2.0 * (f.nll - sat - constraints), f))
+}
+
+/// The saturated test statistic of a dataset: twice the NLL of the best fit above that of the saturated model, whose
+/// bins expect what they hold. Combine keeps the constraints in the saturated model and minimises it too
+/// (`GoodnessOfFit::runSaturatedModel`): each constraint is there as near to its observable as its parameter can
+/// come, which is at it unless the parameter is held (frozen, constant, the signal strength of
+/// `--fixedSignalStrength`) or its range ends before it. What a held parameter's constraint adds, it adds to both.
+fn saturated(m: &Model, fixed: &[(String, f64)]) -> Result<f64, String> {
+    saturated_with_fit(m, fixed, &crate::quiet).map(|(t, _)| t)
 }
 
 /// Run the saturated Goodness-of-Fit test (observed + `toys` frequentist toys) and return a [`GofSummary`].
@@ -3632,7 +4025,19 @@ pub fn saturated_gof(model: &Model, toys: usize, seed: u64, mass: f64) -> Result
     let mut values = Vec::new();
     if toys > 0 {
         let held: Vec<bool> = (0..model.names.len()).map(|k| model.constant.contains(&k)).collect();
-        let base = fit(model, &[(model.poi.clone(), 0.0)], None, &crate::quiet)?;
+        // Fix ALL POIs (primary at 0.0 clamped to bounds, remaining POIs at their default/initial values, `STAT-06.2c`).
+        let primary_poi = model.primary_poi();
+        let mut base_fixed: Vec<(String, f64)> = Vec::with_capacity(model.pois.len());
+        for &poi_idx in &model.pois {
+            let (lo, hi) = model.bounds[poi_idx];
+            let val = if poi_idx == primary_poi {
+                0.0_f64.clamp(lo, hi)
+            } else {
+                model.initial[poi_idx].clamp(lo, hi)
+            };
+            base_fixed.push((model.names[poi_idx].clone(), val));
+        }
+        let base = fit(model, &base_fixed, None, &crate::quiet)?;
         let (mu, x) = model.expected(&base.point);
         let point = base.point;
         let toy_vals: Vec<Option<f64>> = (0..toys)
@@ -3643,7 +4048,7 @@ pub fn saturated_gof(model: &Model, toys: usize, seed: u64, mass: f64) -> Result
                 let mut gobs = model.gobs.clone();
                 for c in model.constraints.iter().filter(|c| !held[c.index] && !model.is_constraint_ignored(c.index)) {
                     let (lo, hi) = model.gobs_bounds[c.index];
-                    gobs[c.index] = within(lo, hi, false, || point[c.index] + rng.normal(0.0, 0.5 * (c.sigma_down + c.sigma_up)));
+                    gobs[c.index] = within(lo, hi, false, || c.sample_gobs(point[c.index], &mut rng));
                 }
                 for &k in model.poisson.iter().filter(|&&k| !held[k] && !model.is_constraint_ignored(k)) {
                     let (lo, hi) = model.gobs_bounds[k];
@@ -3824,15 +4229,15 @@ fn goodness_of_fit(model: &Model, o: &Options, card_path: &str) -> Result<(), St
     with_r_range(&mut m, o);
     let model = &m;
     if o.toys == 0 {
-        let t = saturated(model, &fixed)?;
+        let (t, f) = saturated_with_fit(model, &fixed, &combine_warn_log)?;
+        check_fit_quality("GoodnessOfFit", &f, Some(model), false)?;
         println!("\n --- GoodnessOfFit --- ");
         println!("Best fit test statistic: {}", g(t, 6));
         let root_path = file_name(o, "GoodnessOfFit");
         let tree = finalize_limit_tree(limit_tree(&[(t, 0.0, 0, -1.0)], mh(o), o.seed), model, o, None)?;
         write_result(&root_path, tree)?;
         if o.save_workspace {
-            let best_fit = fit(model, &fixed, None, &crate::quiet).ok();
-            save_workspace_snapshot(&root_path, card_path, model, best_fit.as_ref(), "GoodnessOfFit", mh(o))?;
+            save_workspace_snapshot(&root_path, card_path, model, Some(&f), "GoodnessOfFit", mh(o))?;
         }
         return Ok(());
     }
@@ -3842,19 +4247,42 @@ fn goodness_of_fit(model: &Model, o: &Options, card_path: &str) -> Result<(), St
     if !o.toys_frequentist {
         return Err("GoodnessOfFit toys: use --toysFrequentist, as Combine's documentation requires for the saturated test".into());
     }
-    // Combine's frequentist toys: the nuisances are fitted to the data with r held at --expectSignal (0 without it:
-    // background-only toys; --bypassFrequentistFit leaves them where they are), a toy's counts are drawn at that
-    // point and its global observables around the nuisances' values there. --fixedSignalStrength is for the fits of
-    // the test statistic alone. A parameter the command line or the card holds is no nuisance of Combine's then,
-    // and its observable is not drawn. Every toy has its own stream, so the result does not depend on threads
+    // Combine's frequentist toys: the nuisances are fitted to the data with all POIs held at their
+    // expected/default values (primary POI at `--expectSignal` / `--setParameters` / 0, other POIs at
+    // `--setParameters` / `--expectSignal` / default `initial`, `STAT-06.2c`), a toy's counts are drawn
+    // at that point and its global observables around the nuisances' values there. --fixedSignalStrength
+    // is for the fits of the test statistic alone. A parameter the command line or the card holds is no
+    // nuisance of Combine's then, and its observable is not drawn. Every toy has its own stream, so the
+    // result does not depend on threads
     let held: Vec<bool> = (0..model.names.len()).map(|k| model.constant.contains(&k)).collect();
     let signal = generated_signal(model, o);
+    let primary_poi = model.primary_poi();
+    let mut base_fixed: Vec<(String, f64)> = Vec::with_capacity(model.pois.len());
+    for &poi_idx in &model.pois {
+        let (lo, hi) = model.bounds[poi_idx];
+        let val = if poi_idx == primary_poi {
+            signal
+        } else {
+            let name = &model.names[poi_idx];
+            let explicit = o.set.iter().rev().find(|(k, _)| k == name).map(|(_, v)| *v);
+            explicit
+                .or(o.expect_signal)
+                .unwrap_or(model.initial[poi_idx])
+                .clamp(lo, hi)
+        };
+        base_fixed.push((model.names[poi_idx].clone(), val));
+    }
     let (point, mu, x) = if o.bypass_frequentist_fit {
-        let at = model.with_value(&model.initial, &model.poi, signal);
+        let mut at = model.initial.clone();
+        for (name, val) in &base_fixed {
+            let idx = param_index(model, name)?;
+            at[idx] = *val;
+        }
         let mu = model.bin_yields(&at, true);
         (at, mu, model.bb_gobs.clone())
     } else {
-        let base = fit(model, &[(model.poi.clone(), signal)], None, &crate::quiet)?;
+        let base = fit(model, &base_fixed, None, &combine_warn_log)?;
+        check_fit_quality("GoodnessOfFit (base fit)", &base, Some(model), false)?;
         let (mu, x) = model.expected(&base.point);
         (base.point, mu, x)
     };
@@ -3867,7 +4295,7 @@ fn goodness_of_fit(model: &Model, o: &Options, card_path: &str) -> Result<(), St
             let mut gobs = model.gobs.clone();
             for c in model.constraints.iter().filter(|c| !held[c.index] && !model.is_constraint_ignored(c.index)) {
                 let (lo, hi) = model.gobs_bounds[c.index];
-                gobs[c.index] = within(lo, hi, false, || point[c.index] + rng.normal(0.0, 0.5 * (c.sigma_down + c.sigma_up)));
+                gobs[c.index] = within(lo, hi, false, || c.sample_gobs(point[c.index], &mut rng));
             }
             for &k in model.poisson.iter().filter(|&&k| !held[k] && !model.is_constraint_ignored(k)) {
                 let (lo, hi) = model.gobs_bounds[k];
@@ -3974,6 +4402,360 @@ fn hybrid_new_from_grid(o: &Options, model: Option<&Model>) -> Result<(), String
     Ok(())
 }
 
+/// Output of a strictly blinded expected-only `HybridNew` search (`REV-UX-04`):
+/// never computes, logs, prints, or returns an observed limit.
+#[derive(Debug, Clone)]
+pub struct HybridExpectedResult {
+    /// Expected upper limits `(quantile, limit, limit_err)` for each requested quantile.
+    pub expected: Vec<(f64, f64, f64)>,
+    /// Populated hypothesis-test grid (`q_obs` blinded to `0.0`).
+    pub grid: HybridNewGrid,
+    /// Total adaptive search iterations performed across requested quantiles.
+    pub iterations: usize,
+    /// Whether all requested quantiles satisfied accuracy criteria within `max_iters`.
+    pub converged: bool,
+    /// Total S+B + B-only toys evaluated across the grid.
+    pub total_toys: usize,
+}
+
+/// Interpolate a bracket crossing between `(r0, v0, e0)` and `(r1, v1, e1)` at target `alpha`.
+fn hybrid_interp_crossing(
+    r0: f64,
+    v0: f64,
+    e0: f64,
+    r1: f64,
+    v1: f64,
+    e1: f64,
+    alpha: f64,
+) -> (f64, f64) {
+    let dr = (r1 - r0).abs();
+    if (v0 - alpha).abs() <= 1e-12 {
+        return (r0, 0.5 * dr);
+    }
+    if (v1 - alpha).abs() <= 1e-12 {
+        return (r1, 0.5 * dr);
+    }
+    if v0 > 0.0 && v1 > 0.0 && v0 > v1 {
+        let log0 = v0.ln();
+        let log1 = v1.ln();
+        let log_t = alpha.ln();
+        let dlog = log1 - log0;
+        let frac = ((log_t - log0) / dlog).clamp(0.0, 1.0);
+        let r_est = r0 + (r1 - r0) * frac;
+        let err = if e0 > 0.0 || e1 > 0.0 {
+            let t0 = ((log_t - log1) * (e0 / v0)).abs();
+            let t1 = ((log_t - log0) * (e1 / v1)).abs();
+            let prop = t0.hypot(t1) * dr / (dlog * dlog);
+            prop.max(0.1 * dr).min(0.5 * dr)
+        } else {
+            0.5 * dr
+        };
+        (r_est, err)
+    } else {
+        let dv = v1 - v0;
+        let frac = if dv.abs() > 1e-15 {
+            ((alpha - v0) / dv).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let r_est = r0 + (r1 - r0) * frac;
+        let err = if dv.abs() > 1e-15 && (e0 > 0.0 || e1 > 0.0) {
+            let prop = ((1.0 - frac) * e0).hypot(frac * e1) * dr / dv.abs();
+            prop.max(0.1 * dr).min(0.5 * dr)
+        } else {
+            0.5 * dr
+        };
+        (r_est, err)
+    }
+}
+
+/// Blinded expected-only `HybridNew` adaptive search (`REV-UX-04`): searches directly for the
+/// requested background-only quantile crossing(s) without ever computing, logging, printing, or
+/// emitting an observed limit.
+pub fn hybrid_new_expected_search(
+    model: &Model,
+    opts: &HybridNewOptions,
+    quantiles: &[f64],
+    log: &dyn Fn(&str),
+) -> Result<HybridExpectedResult, String> {
+    if !(opts.cl > 0.0 && opts.cl < 1.0) {
+        return Err(format!("HybridNew: cl must be in (0, 1), got {}", opts.cl));
+    }
+    if opts.toys_per_point == 0 {
+        return Err("HybridNew: toys_per_point must be >= 1".into());
+    }
+    if !(opts.r_min.is_finite() && opts.r_max.is_finite() && opts.r_min < opts.r_max) {
+        return Err(format!(
+            "HybridNew: invalid search range [{}, {}]",
+            opts.r_min, opts.r_max
+        ));
+    }
+    if opts.max_iters == 0 {
+        return Err("HybridNew: max_iters must be >= 1".into());
+    }
+    if quantiles.is_empty() {
+        return Err("HybridNew expected search: quantiles list must not be empty".into());
+    }
+    for &q in quantiles {
+        if !(0.0..=1.0).contains(&q) || !q.is_finite() {
+            return Err(format!(
+                "HybridNew expected search: quantile must be in [0, 1], got {q}"
+            ));
+        }
+    }
+    toys::limit_accuracy(1.0, opts.r_abs_acc, opts.r_rel_acc)?;
+
+    let alpha = 1.0 - opts.cl;
+    let tail = opts.test_stat.tail_direction();
+    let mut eval_opts = opts.clone();
+    eval_opts.full_b_toys = true;
+    eval_opts.expected_quantiles = quantiles.to_vec();
+
+    // For non-frequentist toy modes, replace `n_obs` with pre-fit B-only Asimov so real observed
+    // counts are never even touched during toy point evaluation.
+    let eval_model = if opts.toy_mode == ToyMode::Frequentist {
+        model.clone()
+    } else {
+        let b_asimov = model.bin_yields(&model.nominal(0.0), true);
+        model.with_data(Some(b_asimov), None, None)
+    };
+
+    // Strictly blind asymptotic hint (never touches observed data).
+    let asym_opts = LimitsOptions {
+        cl: opts.cl,
+        blind: true,
+        qtilde: true,
+        rule: match opts.rule {
+            HybridRule::Cls => LimitRule::Cls,
+            HybridRule::Pmu => LimitRule::Pmu,
+        },
+        signal_for_expected: 0.0,
+        expected_only: true,
+        observed_only: false,
+        legacy_pmu_compat: false,
+    };
+    let asym = stats::limits_with(model, &asym_opts, &crate::quiet).ok();
+    let eps_r = 1e-9 * (opts.r_max - opts.r_min).max(1.0);
+    let hint_for_quantile = |q: f64| -> f64 {
+        let qs = [0.025, 0.16, 0.5, 0.84, 0.975];
+        let raw = if let Some(a) = &asym {
+            let ex = a.expected;
+            if ex.iter().all(|v| v.is_finite() && *v > 0.0) {
+                if q <= qs[0] {
+                    ex[0]
+                } else if q >= qs[4] {
+                    ex[4]
+                } else {
+                    let mut val = ex[2];
+                    for k in 0..4 {
+                        if q >= qs[k] && q <= qs[k + 1] {
+                            let frac = (q - qs[k]) / (qs[k + 1] - qs[k]);
+                            val = ex[k] + frac * (ex[k + 1] - ex[k]);
+                            break;
+                        }
+                    }
+                    val
+                }
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
+        raw.clamp(opts.r_min + eps_r, opts.r_max)
+    };
+
+    let mut grid = HybridNewGrid::new(opts.test_stat, opts.toy_mode);
+    let eval_blind_at = |r: f64, grid: &mut HybridNewGrid| -> Result<toys::HypoTestPoint, String> {
+        let tol = 1e-9 * r.abs().max(1.0);
+        if let Some(existing) = grid.points.iter().find(|p| (p.r - r).abs() <= tol) {
+            return Ok(existing.clone());
+        }
+        let mut pt = toys::eval_hypo_test(&eval_model, r, &eval_opts)?;
+        // Blind observed fields on the point so even saved grids cannot leak `q_obs`.
+        pt.q_obs = 0.0;
+        pt.clsb = 0.0;
+        pt.clsb_err = 0.0;
+        pt.clb = 0.0;
+        pt.clb_err = 0.0;
+        pt.cls = 0.0;
+        pt.cls_err = 0.0;
+        grid.insert(pt.clone());
+        Ok(pt)
+    };
+
+    let mut expected = Vec::with_capacity(quantiles.len());
+    let mut total_iters = 0usize;
+    let mut all_converged = true;
+
+    for &q in quantiles {
+        let r_hint = hint_for_quantile(q);
+        // Ensure anchor at `r_min` (or analytic CLs(0) = 1) and evaluate `r_hint`.
+        let (mut r_lo, mut val_lo, mut err_lo) =
+            if opts.rule == HybridRule::Cls && opts.r_min == 0.0 {
+                (0.0, 1.0, 0.0)
+            } else {
+                let pt0 = eval_blind_at(opts.r_min, &mut grid)?;
+                let (v0, e0) = pt0.expected_metric(q, opts.rule, tail)?;
+                (opts.r_min, v0, e0)
+            };
+        if val_lo < alpha {
+            return Err(format!(
+                "HybridNew expected ({:.1}%): {} = {} at r_min = {} is already below target {}",
+                q * 100.0,
+                opts.rule.as_str(),
+                g(val_lo, 4),
+                g(opts.r_min, 5),
+                g(alpha, 4)
+            ));
+        }
+
+        // Reuse any existing grid points to form the tightest starting bracket around `alpha`.
+        let mut best_hi: Option<(f64, f64, f64)> = None;
+        for pt in &grid.points {
+            let (v, e) = pt.expected_metric(q, opts.rule, tail)?;
+            if v > alpha {
+                if pt.r > r_lo {
+                    r_lo = pt.r;
+                    val_lo = v;
+                    err_lo = e;
+                }
+            } else if best_hi.is_none_or(|(rh, _, _)| pt.r < rh) {
+                best_hi = Some((pt.r, v, e));
+            }
+        }
+
+        if best_hi.is_none() || best_hi.is_some_and(|(rh, _, _)| rh <= r_lo) {
+            let pt_h = eval_blind_at(r_hint, &mut grid)?;
+            let (vh, eh) = pt_h.expected_metric(q, opts.rule, tail)?;
+            if vh > alpha {
+                if r_hint > r_lo {
+                    r_lo = r_hint;
+                    val_lo = vh;
+                    err_lo = eh;
+                }
+                let mut r_try = (r_lo * 1.5).max(r_lo + 0.1).min(opts.r_max);
+                for _ in 0..20 {
+                    if r_try <= r_lo {
+                        break;
+                    }
+                    let pt = eval_blind_at(r_try, &mut grid)?;
+                    let (v, e) = pt.expected_metric(q, opts.rule, tail)?;
+                    if v <= alpha {
+                        best_hi = Some((r_try, v, e));
+                        break;
+                    }
+                    r_lo = r_try;
+                    val_lo = v;
+                    err_lo = e;
+                    if (r_try - opts.r_max).abs() <= 1e-12 * opts.r_max.abs().max(1.0) {
+                        break;
+                    }
+                    r_try = (r_try * 2.0).min(opts.r_max);
+                }
+            } else {
+                best_hi = Some((r_hint, vh, eh));
+            }
+        }
+
+        let Some((mut r_hi, mut val_hi, mut err_hi)) = best_hi else {
+            return Err(format!(
+                "HybridNew expected ({:.1}%): could not bracket upper limit below r_max = {} ({} = {})",
+                q * 100.0,
+                g(opts.r_max, 5),
+                opts.rule.as_str(),
+                g(val_lo, 4)
+            ));
+        };
+
+        // Tighten lower end if `r_lo` is still far below `r_hi`.
+        if r_lo == opts.r_min && r_hi > r_lo + eps_r {
+            let mut r_try = 0.5 * (r_lo + r_hi);
+            for _ in 0..12 {
+                if r_try <= r_lo + 1e-12 * r_hi.abs().max(1.0) {
+                    break;
+                }
+                let pt = eval_blind_at(r_try, &mut grid)?;
+                let (v, e) = pt.expected_metric(q, opts.rule, tail)?;
+                if v > alpha {
+                    r_lo = r_try;
+                    val_lo = v;
+                    err_lo = e;
+                    break;
+                }
+                r_hi = r_try;
+                val_hi = v;
+                err_hi = e;
+                r_try = 0.5 * (r_lo + r_hi);
+            }
+        }
+
+        // Safeguarded log-secant / bisection refinement directly on `expected_metric(q)`.
+        let mut q_conv = false;
+        let mut last_err = err_lo.max(err_hi);
+        for _ in 1..=opts.max_iters {
+            let (r_est, _) =
+                hybrid_interp_crossing(r_lo, val_lo, err_lo, r_hi, val_hi, err_hi, alpha);
+            let half_bracket = 0.5 * (r_hi - r_lo);
+            let dr_req = toys::limit_accuracy(r_est, opts.r_abs_acc, opts.r_rel_acc)?;
+            if toys::is_converged(r_est, half_bracket, last_err, opts)? || half_bracket <= 0.25 * dr_req {
+                q_conv = half_bracket <= dr_req;
+                break;
+            }
+            total_iters += 1;
+            let dr = r_hi - r_lo;
+            let r_mid = if val_lo > 0.0 && val_hi > 0.0 && val_lo > val_hi {
+                let log_lo = val_lo.ln();
+                let log_hi = val_hi.ln();
+                let frac = ((alpha.ln() - log_lo) / (log_hi - log_lo)).clamp(0.15, 0.85);
+                r_lo + dr * frac
+            } else {
+                0.5 * (r_lo + r_hi)
+            };
+            let pt = eval_blind_at(r_mid, &mut grid)?;
+            let (v_mid, e_mid) = pt.expected_metric(q, opts.rule, tail)?;
+            last_err = e_mid;
+            if v_mid > alpha {
+                r_lo = r_mid;
+                val_lo = v_mid;
+                err_lo = e_mid;
+            } else {
+                r_hi = r_mid;
+                val_hi = v_mid;
+                err_hi = e_mid;
+            }
+        }
+        all_converged &= q_conv;
+
+        let (lim, lim_err) = match toys::limit_from_grid(&grid, opts.cl, opts.rule, Some(q)) {
+            Ok(pair) => pair,
+            Err(_) => {
+                let (r_est, err) =
+                    hybrid_interp_crossing(r_lo, val_lo, err_lo, r_hi, val_hi, err_hi, alpha);
+                (r_est, err.min(0.5 * (r_hi - r_lo)).max(1e-12))
+            }
+        };
+        log(&format!(
+            "  HybridNew expected {:4.1}%: r < {} +/- {} @ {:.1}% CL ({})",
+            q * 100.0,
+            g(lim, 5),
+            g(lim_err, 4),
+            100.0 * opts.cl,
+            if q_conv { "converged" } else { "max_iters" }
+        ));
+        expected.push((q, lim, lim_err));
+    }
+
+    let total_toys = grid.total_toys();
+    Ok(HybridExpectedResult {
+        expected,
+        grid,
+        iterations: total_iters,
+        converged: all_converged,
+        total_toys,
+    })
+}
+
 fn hybrid_new(model: &Model, o: &Options, card_path: &str) -> Result<(), String> {
     if o.read_hybrid_results || !o.grid_files.is_empty() {
         return hybrid_new_from_grid(o, Some(model));
@@ -4039,7 +4821,7 @@ fn hybrid_new(model: &Model, o: &Options, card_path: &str) -> Result<(), String>
     };
 
     // 1. Discovery significance (`--LHCmode LHC-significance` / `--significance`)
-    if is_sig_mode || test_stat == TestStatKind::Mlz {
+    if is_sig_mode || (test_stat == TestStatKind::Mlz && o.single_point.is_none()) {
         let sig = toys::hybrid_new_significance(&m, &opts)?;
         println!("\n -- HybridNew -- ");
         let (val, err) = if o.pvalue {
@@ -4080,6 +4862,46 @@ fn hybrid_new(model: &Model, o: &Options, card_path: &str) -> Result<(), String>
 
     // 2. Single hypothesis-test point (`--singlePoint <r>`)
     if let Some(r_pt) = o.single_point {
+        if let Some(q) = o.expected_from_grid {
+            opts.full_b_toys = true;
+            let eval_model = if opts.toy_mode == ToyMode::Frequentist {
+                m.clone()
+            } else {
+                let b_asimov = m.bin_yields(&m.nominal(0.0), true);
+                m.with_data(Some(b_asimov), None, None)
+            };
+            let mut pt = toys::eval_hypo_test(&eval_model, r_pt, &opts)?;
+            pt.q_obs = 0.0;
+            pt.clsb = 0.0;
+            pt.clsb_err = 0.0;
+            pt.clb = 0.0;
+            pt.clb_err = 0.0;
+            pt.cls = 0.0;
+            pt.cls_err = 0.0;
+            let (exp_metric, exp_err) = pt.expected_metric(q, rule, test_stat.tail_direction())?;
+            println!("\n -- HybridNew -- ");
+            println!(
+                "Expected {:4.1}% ({} = {}): {} = {} +/- {}",
+                q * 100.0,
+                m.poi,
+                g(r_pt, 6),
+                rule.as_str(),
+                g(exp_metric, 5),
+                g(exp_err, 4),
+            );
+            let mut grid = HybridNewGrid::new(test_stat, toy_mode);
+            grid.insert(pt);
+            let tree = finalize_limit_tree(limit_tree(&[(exp_metric, exp_err, i_toy, q as f32)], mh(o), o.seed), &m, o, None)?;
+            write_result(&root_path, tree)?;
+            toys::save_grid(&grid, &grid_companion_path(&root_path))?;
+            if let Some(out_grid) = &o.save_grid {
+                toys::save_grid(&grid, Path::new(out_grid))?;
+            }
+            if o.save_workspace {
+                save_workspace_snapshot(&root_path, card_path, &m, None, "HybridNew", mh(o))?;
+            }
+            return Ok(());
+        }
         let pt = toys::eval_hypo_test(&m, r_pt, &opts)?;
         let (metric, metric_err) = pt.metric(rule);
         println!("\n -- HybridNew -- ");
@@ -4112,11 +4934,35 @@ fn hybrid_new(model: &Model, o: &Options, card_path: &str) -> Result<(), String>
         return Ok(());
     }
 
-    // 3. Adaptive upper-limit search
-    if !opts.expected_quantiles.is_empty() {
-        opts.full_b_toys = true;
+    // 3. Adaptive upper-limit search: strictly blinded when `--expectedFromGrid` is set (`REV-UX-04`).
+    if let Some(q) = o.expected_from_grid {
+        let res = hybrid_new_expected_search(&m, &opts, &[q], &combine_warn_log)?;
+        println!("\n -- HybridNew -- ");
+        let mut rows = Vec::new();
+        for &(qf, lim, err) in &res.expected {
+            println!(
+                "Expected {:4.1}%: {} < {} +/- {} @ {:.1}% CL",
+                qf * 100.0,
+                m.poi,
+                g(lim, 6),
+                g(err, 5),
+                100.0 * o.cl
+            );
+            rows.push((lim, err, i_toy, qf as f32));
+        }
+        let tree = finalize_limit_tree(limit_tree(&rows, mh(o), o.seed), &m, o, None)?;
+        write_result(&root_path, tree)?;
+        toys::save_grid(&res.grid, &grid_companion_path(&root_path))?;
+        if let Some(out_grid) = &o.save_grid {
+            toys::save_grid(&res.grid, Path::new(out_grid))?;
+        }
+        if o.save_workspace {
+            save_workspace_snapshot(&root_path, card_path, &m, None, "HybridNew", mh(o))?;
+        }
+        return Ok(());
     }
-    let res = toys::hybrid_new_limit(&m, &opts, &crate::quiet)?;
+
+    let res = toys::hybrid_new_limit(&m, &opts, &combine_warn_log)?;
     println!("\n -- HybridNew -- ");
     println!(
         "Limit: {} < {} +/- {} @ {:.1}% CL",
@@ -4125,19 +4971,7 @@ fn hybrid_new(model: &Model, o: &Options, card_path: &str) -> Result<(), String>
         g(res.observed_err, 5),
         100.0 * o.cl
     );
-    let mut rows = Vec::new();
-    for &(q, lim, err) in &res.expected {
-        println!(
-            "Expected {:4.1}%: {} < {} +/- {} @ {:.1}% CL",
-            q * 100.0,
-            m.poi,
-            g(lim, 6),
-            g(err, 5),
-            100.0 * o.cl
-        );
-        rows.push((lim, err, i_toy, q as f32));
-    }
-    rows.push((res.observed, res.observed_err, i_toy, -1.0));
+    let rows = vec![(res.observed, res.observed_err, i_toy, -1.0)];
     let tree = finalize_limit_tree(limit_tree(&rows, mh(o), o.seed), &m, o, None)?;
     write_result(&root_path, tree)?;
     toys::save_grid(&res.grid, &grid_companion_path(&root_path))?;
@@ -4534,7 +5368,8 @@ fn channel_compatibility_check_method(model: &Model, o: &Options, card_path: &st
         fixed_signal_strength: o.fixed_signal,
         ..CccOptions::default()
     };
-    let res = ccc::channel_compatibility_check(model, &opts, &crate::quiet)?;
+    let res = ccc::channel_compatibility_check(model, &opts, &combine_warn_log)?;
+    check_fit_quality("ChannelCompatibilityCheck", &res.nominal_fit, Some(model), false)?;
     println!("\n{}", res.summary_table());
     let toy = active_i_toy(o);
     let root_path = file_name(o, "ChannelCompatibilityCheck");
@@ -5451,8 +6286,9 @@ fn wave3_fit_diagnostics(dm: &DiscreteModel, o: &Options) -> Result<(), String> 
             dm,
             &[(poi_name.clone(), 0.0)],
             EnvelopeStrategy::Auto,
-            &crate::quiet,
+            &combine_warn_log,
         )?;
+        check_fit_quality("FitDiagnostics (fit_b)", &fb.best_fit, None, false)?;
         let pen = fb.penalized_nll;
         (Some(fb.best_fit), Some(fb.best_combo), pen)
     } else {
@@ -5460,8 +6296,9 @@ fn wave3_fit_diagnostics(dm: &DiscreteModel, o: &Options) -> Result<(), String> 
             &mat_default,
             &[(poi_name.clone(), 0.0)],
             None,
-            &crate::quiet,
+            &combine_warn_log,
         )?;
+        check_fit_quality("FitDiagnostics (fit_b)", &fb, None, false)?;
         let nll = fb.nll;
         (Some(fb), Some(dm.default_combo()), nll)
     };
@@ -5485,7 +6322,8 @@ fn wave3_fit_diagnostics(dm: &DiscreteModel, o: &Options) -> Result<(), String> 
             Some(-1.0),
         )
     } else if floating_discrete {
-        let fs = discrete::fit_discrete(dm, &[], EnvelopeStrategy::Auto, &crate::quiet)?;
+        let fs = discrete::fit_discrete(dm, &[], EnvelopeStrategy::Auto, &combine_warn_log)?;
+        check_fit_quality("FitDiagnostics (fit_s)", &fs.best_fit, None, false)?;
         let r_hat = fs.best_fit.point[poi_idx];
         let r_err = fs
             .best_fit
@@ -5570,7 +6408,8 @@ fn wave3_fit_diagnostics(dm: &DiscreteModel, o: &Options) -> Result<(), String> 
         best_fit_for_track = Some(fs.best_fit);
         tree
     } else {
-        let fs = parametric::fit_parametric(&mat_default, &[], None, &crate::quiet)?;
+        let fs = parametric::fit_parametric(&mat_default, &[], None, &combine_warn_log)?;
+        check_fit_quality("FitDiagnostics (fit_s)", &fs, None, false)?;
         let singles = parametric::singles_parametric(
             &mat_default,
             std::slice::from_ref(&poi_name),
@@ -5701,6 +6540,9 @@ fn wave3_fit_diagnostics(dm: &DiscreteModel, o: &Options) -> Result<(), String> 
 }
 
 fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), String> {
+    if o.float_other_pois {
+        eprintln!("[quirk Q012] dof = K + floating POIs reproduces Combine");
+    }
     let algo_str = if o.algo.is_empty() {
         "none"
     } else {
@@ -5745,13 +6587,14 @@ fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), String> {
 
     println!("Doing initial fit: ");
     let (best_fit, best_nll, best_combo) = if floating_discrete {
-        let df = discrete::fit_discrete(dm, &[], EnvelopeStrategy::Auto, &crate::quiet)?;
+        let df = discrete::fit_discrete(dm, &[], EnvelopeStrategy::Auto, &combine_warn_log)?;
         (df.best_fit, df.penalized_nll, df.best_combo)
     } else {
-        let f = parametric::fit_parametric(&mat_default, &[], None, &crate::quiet)?;
+        let f = parametric::fit_parametric(&mat_default, &[], None, &combine_warn_log)?;
         let nll = f.nll;
         (f, nll, dm.default_combo())
     };
+    check_fit_quality("MultiDimFit", &best_fit, None, false)?;
     let best_poi_vals: Vec<f64> = poi_indices.iter().map(|&idx| best_fit.point[idx]).collect();
 
     let mut poi_rows: Vec<Vec<f32>> = vec![best_poi_vals.iter().map(|&v| v as f32).collect()];
@@ -6145,10 +6988,10 @@ fn wave3_significance(dm: &DiscreteModel, o: &Options) -> Result<(), String> {
         use_minos: o.use_minos,
     };
     let s = if has_floating_discrete(dm) {
-        discrete::envelope_significance(dm, &opts, EnvelopeStrategy::Auto, &crate::quiet)?
+        discrete::envelope_significance(dm, &opts, EnvelopeStrategy::Auto, &combine_warn_log)?
     } else {
         let mat = materialize_locked(dm)?;
-        parametric::significance_parametric(&mat, &opts, &crate::quiet)?
+        parametric::significance_parametric(&mat, &opts, &combine_warn_log)?
     };
     println!("\n -- Significance -- ");
     let stored = if o.pvalue {
@@ -6203,25 +7046,37 @@ fn wave3_asymptotic_limits(dm: &DiscreteModel, o: &Options) -> Result<(), String
     let observed = matches!(o.run.as_str(), "both" | "observed") && o.run != "blind";
     let expected = matches!(o.run.as_str(), "both" | "blind" | "expected");
     let floating_discrete = has_floating_discrete(dm);
+    let legacy_pmu_compat = rule == LimitRule::Pmu;
+    if legacy_pmu_compat {
+        eprintln!(
+            "[quirk Q003] --rule Pmu negative quantile branch reproduces Combine (native CLI uses exact 0.0)"
+        );
+    }
 
     let run_limits = |opts: &LimitsOptions| -> Result<Limits, String> {
         if floating_discrete {
-            discrete::envelope_limits(dm, opts, EnvelopeStrategy::Auto, &crate::quiet)
+            discrete::envelope_limits(dm, opts, EnvelopeStrategy::Auto, &combine_warn_log)
         } else {
             let mat = materialize_locked(dm)?;
-            parametric::asymptotic_limits_parametric(&mat, opts, &crate::quiet)
+            parametric::asymptotic_limits_parametric(&mat, opts, &combine_warn_log)
         }
     };
 
     let l = if prefit && observed {
-        let exp_lim = run_limits(&LimitsOptions {
-            cl: o.cl,
-            blind: true,
-            qtilde: o.qtilde,
-            rule,
-            signal_for_expected: o.signal_for_expected,
-            ..LimitsOptions::default()
-        })?;
+        let exp_lim = if expected {
+            run_limits(&LimitsOptions {
+                cl: o.cl,
+                blind: true,
+                qtilde: o.qtilde,
+                rule,
+                signal_for_expected: o.signal_for_expected,
+                legacy_pmu_compat,
+                ..LimitsOptions::default()
+            })?
+            .expected
+        } else {
+            [f64::NAN; 5]
+        };
         let obs_lim = run_limits(&LimitsOptions {
             cl: o.cl,
             blind: false,
@@ -6229,10 +7084,11 @@ fn wave3_asymptotic_limits(dm: &DiscreteModel, o: &Options) -> Result<(), String
             rule,
             signal_for_expected: 0.0,
             observed_only: true,
+            legacy_pmu_compat,
             ..LimitsOptions::default()
         })?;
         Limits {
-            expected: exp_lim.expected,
+            expected: exp_lim,
             observed: obs_lim.observed,
         }
     } else {
@@ -6244,15 +7100,17 @@ fn wave3_asymptotic_limits(dm: &DiscreteModel, o: &Options) -> Result<(), String
             signal_for_expected: o.signal_for_expected,
             expected_only: !observed && !prefit,
             observed_only: !expected,
-            ..LimitsOptions::default()
+            legacy_pmu_compat,
         })?
     };
 
     println!("\n -- AsymptoticLimits ( {rule_label} ) --");
     let toy = active_i_toy(o);
     let mut rows = Vec::new();
-    if let Some(v) = l.observed {
-        println!("Observed Limit: {poi_name} < {v:6.4}");
+    if observed {
+        if let Some(v) = l.observed {
+            println!("Observed Limit: {poi_name} < {v:6.4}");
+        }
     }
     if expected {
         for (q, v) in [0.025f32, 0.16, 0.5, 0.84, 0.975].iter().zip(&l.expected) {
@@ -6260,8 +7118,10 @@ fn wave3_asymptotic_limits(dm: &DiscreteModel, o: &Options) -> Result<(), String
             rows.push((*v, 0.0, toy, *q));
         }
     }
-    if let Some(v) = l.observed {
-        rows.push((v, 0.0, toy, -1.0));
+    if observed {
+        if let Some(v) = l.observed {
+            rows.push((v, 0.0, toy, -1.0));
+        }
     }
     let mut tree = limit_tree(&rows, mh(o), o.seed);
     let def_rows = vec![dm.default_combo(); rows.len()];
