@@ -21,6 +21,13 @@ combine-fit limits       cards/*.txt --json limits.json [--blind]
 combine-fit significance cards/*.txt [--expected]
 combine-fit plot-limits  limits.json --xsec xsec.csv --out limit_map.pdf          # 2D exclusion map
 combine-fit plot-limits  limits.json --xsec xsec.csv --bands --out bands.pdf      # 1D bands against dM
+combine-fit combine-cards ch1=card1.txt ch2=card2.txt --out combined.txt          # combineCards.py + PR #1238 pruning
+combine-fit breakdown    card.txt --groups theory,exp [--json out.json]           # single-command stat/syst breakdown
+combine-fit fast-scan    card.txt [--points 51] [--json scan.json]                # 1D NLL + analytic deriv profiler
+combine-fit postfit-shapes card.txt --out shapes.root [--covariance] [--freeze p] # physical-edge TH1/TH2 + Schur freeze
+combine-fit pulls        card.txt [--pull-def compatAsym] [--format markdown]     # all 4 pull definitions (fixed)
+combine-fit scan         card.txt --points 50 [--breakdown syst] --out scan.pdf   # 1D 2ΔNLL scan + vector plot
+combine-fit gof          card.txt --toys 500 --json gof.json --plot gof.pdf       # saturated GoF + gof.json + plot
 ```
 
 As a library:
