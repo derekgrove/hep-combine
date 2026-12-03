@@ -861,6 +861,33 @@ impl Model {
             param_attributes: vec![Vec::new(); n_params],
         };
         model.setup_mc_stats(card, mc_errors)?;
+        if !card.discretes.is_empty() {
+            return Err(format!(
+                "discrete parameter {:?}: discrete profiling (RooMultiPdf) is not supported yet",
+                card.discretes[0].name
+            ));
+        }
+        for name in &card.frozen_nuisances {
+            if let Some(idx) = model.names.iter().position(|n| n == name) {
+                if !model.constant.contains(&idx) {
+                    model.constant.push(idx);
+                }
+            }
+        }
+        for c in &card.constrs {
+            let expr = crate::formula::parse(&c.formula)
+                .map_err(|e| format!("constr {}: {e}", c.name))?;
+            let mut arg_indices = Vec::with_capacity(c.args.len());
+            for a in &c.args {
+                let idx = model
+                    .names
+                    .iter()
+                    .position(|n| n == a)
+                    .ok_or_else(|| format!("constr {}: unknown parameter {a}", c.name))?;
+                arg_indices.push(idx);
+            }
+            model.add_formula_constraint(&c.name, expr, arg_indices, c.delta)?;
+        }
         Ok(model)
     }
 

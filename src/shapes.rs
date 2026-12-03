@@ -519,10 +519,18 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
         // shape systematics on this cell
         for syst in &card.shape_systs {
             let Some(&(_, scale)) = syst.scales.iter().find(|(c, _)| *c == i) else { continue };
-            let (up, down) = (
-                reader.get(p, ch, Some(&format!("{}Up", syst.name)))?,
-                reader.get(p, ch, Some(&format!("{}Down", syst.name)))?,
+            let hist_syst = card
+                .shape_rename_map
+                .get(&(ch.clone(), p.clone(), syst.name.clone()))
+                .map(String::as_str)
+                .unwrap_or(syst.name.as_str());
+            let (mut up, mut down) = (
+                reader.get(p, ch, Some(&format!("{hist_syst}Up")))?,
+                reader.get(p, ch, Some(&format!("{hist_syst}Down")))?,
             );
+            if card.flipped_shapes.contains(&(ch.clone(), p.clone(), syst.name.clone())) {
+                std::mem::swap(&mut up, &mut down);
+            }
             let at = lognormals.iter().position(|l| l.name == syst.name).unwrap_or_else(|| {
                 lognormals.push(crate::datacard::LogNormal { name: syst.name.clone(), effects: Vec::new(), flat: syst.kind == "shapeU" });
                 lognormals.len() - 1
