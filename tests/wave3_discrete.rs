@@ -402,7 +402,7 @@ fn oracle_hgg_multipdf_matches_live_combine() {
         );
     }
 
-    // Verify qtilde=0, Pmu, and blind modes run cleanly and remain well-ordered.
+    // Verify qtilde=0, Pmu (both fixed native REV-STAT-03 and legacy Combine parity), and blind modes.
     let lim_q0 = envelope_limits(
         &model,
         &LimitsOptions {
@@ -415,7 +415,27 @@ fn oracle_hgg_multipdf_matches_live_combine() {
     )
     .unwrap();
     assert!(lim_q0.observed.unwrap().is_finite() && lim_q0.observed.unwrap() > 0.0);
-    assert!(lim_q0.expected.windows(2).all(|w| w[0] > 0.0 && w[1] > w[0]));
+    // At 95% CL with Pmu, exp-2 has s_q = -0.315 <= 0 -> fixed native branch yields <= 0.0 (0.0 at boundary).
+    assert!(
+        lim_q0.expected[0] <= 0.0,
+        "fixed Pmu exp-2 must not square negative s_q into > 0, got {}",
+        lim_q0.expected[0]
+    );
+    assert!(lim_q0.expected.windows(2).all(|w| w[1] > w[0]));
+
+    let lim_q0_legacy = envelope_limits(
+        &model,
+        &LimitsOptions {
+            qtilde: false,
+            rule: LimitRule::Pmu,
+            legacy_pmu_compat: true,
+            ..LimitsOptions::default()
+        },
+        EnvelopeStrategy::Exhaustive,
+        &combine_fit::quiet,
+    )
+    .unwrap();
+    assert!(lim_q0_legacy.expected.windows(2).all(|w| w[0] > 0.0 && w[1] > w[0]));
 
     let lim_blind = envelope_limits(
         &model,
