@@ -277,20 +277,28 @@ pub fn find_minima_from(
     Ok(found)
 }
 
-/// The Hessian by finite differences of the gradient `grad` at `x` with `step` (the fit uses 1e-5), symmetrised:
-/// central differences, or one-sided ones where a step would cross a bound in `bounds` (one (min, max) per
-/// variable; `None` for no bounds).
-pub fn hessian(
-    grad: &(dyn Fn(&[f64]) -> Vec<f64> + Sync),
+/// A thread-safe `(value, gradient)` callback for Hessian finite differences.
+pub type ValueGradFn<'a> = dyn Fn(&[f64]) -> (f64, Vec<f64>) + Sync + 'a;
+
+/// The Hessian by finite differences of `(value, gradient)` `fg` at `x` with `step` (the fit uses 1e-5),
+/// symmetrised: central differences, or adaptive / one-sided differences where a step would cross a box bound in
+/// `bounds` or a non-finite likelihood domain wall (such as negative expected bin yields when `r < 0`).
+pub fn hessian_fg(
+    fg: &ValueGradFn<'_>,
     x: &[f64],
     step: f64,
     bounds: Option<&[(f64, f64)]>,
 ) -> DMatrix<f64> {
     use rayon::prelude::*;
+    use std::sync::OnceLock;
     let n = x.len();
     let at_bound = |i: usize| bounds.map_or((f64::NEG_INFINITY, f64::INFINITY), |b| b[i]);
-    let needs_g0 = (0..n).any(|i| x[i] - step < at_bound(i).0 || x[i] + step > at_bound(i).1);
-    let g0 = needs_g0.then(|| grad(x));
+    let g0_cell: OnceLock<Option<Vec<f64>>> = OnceLock::new();
+    let eval_ok = |p: &[f64]| -> Option<Vec<f64>> {
+        let (v, g) = fg(p);
+        (v.is_finite() && g.iter().all(|c| c.is_finite())).then_some(g)
+    };
+    let get_g0 = || g0_cell.get_or_init(|| eval_ok(x)).as_deref();
     // the columns are independent: one gradient pair each
     let columns: Vec<Vec<f64>> = (0..n)
         .into_par_iter()
@@ -298,17 +306,156 @@ pub fn hessian(
             let (lo, hi) = at_bound(i);
             let mut up = x.to_vec();
             let mut down = x.to_vec();
-            up[i] += step;
-            down[i] -= step;
-            if x[i] - step < lo {
-                let gu = grad(&up);
-                (0..n).map(|k| (gu[k] - g0.as_ref().unwrap()[k]) / step).collect()
-            } else if x[i] + step > hi {
-                let gd = grad(&down);
-                (0..n).map(|k| (g0.as_ref().unwrap()[k] - gd[k]) / step).collect()
+            let can_down = x[i] - step >= lo;
+            let can_up = x[i] + step <= hi;
+            if can_down && can_up {
+                up[i] = x[i] + step;
+                down[i] = x[i] - step;
+                let gu = eval_ok(&up);
+                let gd = eval_ok(&down);
+                match (gu, gd) {
+                    (Some(gu), Some(gd)) => {
+                        return (0..n).map(|k| (gu[k] - gd[k]) / (2.0 * step)).collect();
+                    }
+                    (Some(gu), None) => {
+                        let mut h = 0.5 * step;
+                        let min_h = 1e-10 * x[i].abs().max(1.0);
+                        for _ in 0..20 {
+                            up[i] = x[i] + h;
+                            down[i] = x[i] - h;
+                            if eval_ok(&down).is_some() {
+                                // Back well away from the domain-wall pole (h <= dist/32) so curvature stays accurate.
+                                let safe_h = (h * 0.03125).max(min_h);
+                                up[i] = x[i] + safe_h;
+                                down[i] = x[i] - safe_h;
+                                if let (Some(gu_h), Some(gd_h)) = (eval_ok(&up), eval_ok(&down)) {
+                                    return (0..n)
+                                        .map(|k| (gu_h[k] - gd_h[k]) / (2.0 * safe_h))
+                                        .collect();
+                                }
+                                up[i] = x[i] + h;
+                                down[i] = x[i] - h;
+                                if let (Some(gu_h), Some(gd_h)) = (eval_ok(&up), eval_ok(&down)) {
+                                    return (0..n)
+                                        .map(|k| (gu_h[k] - gd_h[k]) / (2.0 * h))
+                                        .collect();
+                                }
+                            }
+                            h *= 0.5;
+                            if h < min_h {
+                                break;
+                            }
+                        }
+                        if let Some(g0) = get_g0() {
+                            return (0..n).map(|k| (gu[k] - g0[k]) / step).collect();
+                        }
+                        return vec![0.0; n];
+                    }
+                    (None, Some(gd)) => {
+                        let mut h = 0.5 * step;
+                        let min_h = 1e-10 * x[i].abs().max(1.0);
+                        for _ in 0..20 {
+                            up[i] = x[i] + h;
+                            down[i] = x[i] - h;
+                            if eval_ok(&up).is_some() {
+                                let safe_h = (h * 0.03125).max(min_h);
+                                up[i] = x[i] + safe_h;
+                                down[i] = x[i] - safe_h;
+                                if let (Some(gu_h), Some(gd_h)) = (eval_ok(&up), eval_ok(&down)) {
+                                    return (0..n)
+                                        .map(|k| (gu_h[k] - gd_h[k]) / (2.0 * safe_h))
+                                        .collect();
+                                }
+                                up[i] = x[i] + h;
+                                down[i] = x[i] - h;
+                                if let (Some(gu_h), Some(gd_h)) = (eval_ok(&up), eval_ok(&down)) {
+                                    return (0..n)
+                                        .map(|k| (gu_h[k] - gd_h[k]) / (2.0 * h))
+                                        .collect();
+                                }
+                            }
+                            h *= 0.5;
+                            if h < min_h {
+                                break;
+                            }
+                        }
+                        if let Some(g0) = get_g0() {
+                            return (0..n).map(|k| (g0[k] - gd[k]) / step).collect();
+                        }
+                        return vec![0.0; n];
+                    }
+                    (None, None) => {
+                        let mut h = 0.5 * step;
+                        for _ in 0..16 {
+                            up[i] = x[i] + h;
+                            down[i] = x[i] - h;
+                            match (eval_ok(&up), eval_ok(&down)) {
+                                (Some(gu_h), Some(gd_h)) => {
+                                    return (0..n).map(|k| (gu_h[k] - gd_h[k]) / (2.0 * h)).collect();
+                                }
+                                (Some(gu_h), None) => {
+                                    if let Some(g0) = get_g0() {
+                                        return (0..n).map(|k| (gu_h[k] - g0[k]) / h).collect();
+                                    }
+                                }
+                                (None, Some(gd_h)) => {
+                                    if let Some(g0) = get_g0() {
+                                        return (0..n).map(|k| (g0[k] - gd_h[k]) / h).collect();
+                                    }
+                                }
+                                (None, None) => {}
+                            }
+                            h *= 0.5;
+                        }
+                        return vec![0.0; n];
+                    }
+                }
+            }
+            let Some(g0) = get_g0() else {
+                return vec![0.0; n];
+            };
+            let try_forward = |up: &mut Vec<f64>| -> Option<Vec<f64>> {
+                let mut h = step;
+                for _ in 0..16 {
+                    if x[i] + h <= hi {
+                        up[i] = x[i] + h;
+                        if let Some(gu) = eval_ok(up) {
+                            return Some((0..n).map(|k| (gu[k] - g0[k]) / h).collect());
+                        }
+                    }
+                    h *= 0.5;
+                }
+                None
+            };
+            let try_backward = |down: &mut Vec<f64>| -> Option<Vec<f64>> {
+                let mut h = step;
+                for _ in 0..16 {
+                    if x[i] - h >= lo {
+                        down[i] = x[i] - h;
+                        if let Some(gd) = eval_ok(down) {
+                            return Some((0..n).map(|k| (g0[k] - gd[k]) / h).collect());
+                        }
+                    }
+                    h *= 0.5;
+                }
+                None
+            };
+            if !can_down && can_up {
+                try_forward(&mut up)
+                    .or_else(|| try_backward(&mut down))
+                    .unwrap_or_else(|| vec![0.0; n])
+            } else if !can_up && can_down {
+                try_backward(&mut down)
+                    .or_else(|| try_forward(&mut up))
+                    .unwrap_or_else(|| vec![0.0; n])
+            } else if (hi - x[i]) >= (x[i] - lo) {
+                try_forward(&mut up)
+                    .or_else(|| try_backward(&mut down))
+                    .unwrap_or_else(|| vec![0.0; n])
             } else {
-                let (gu, gd) = (grad(&up), grad(&down));
-                (0..n).map(|k| (gu[k] - gd[k]) / (2.0 * step)).collect()
+                try_backward(&mut down)
+                    .or_else(|| try_forward(&mut up))
+                    .unwrap_or_else(|| vec![0.0; n])
             }
         })
         .collect();
@@ -319,6 +466,18 @@ pub fn hessian(
         }
     }
     (&h + h.transpose()) * 0.5
+}
+
+/// The Hessian by finite differences of the gradient `grad` at `x` with `step` (the fit uses 1e-5), symmetrised:
+/// central differences, or adaptive / one-sided ones where a step would cross a bound in `bounds` (one (min, max)
+/// per variable; `None` for no bounds) or a non-finite gradient region.
+pub fn hessian(
+    grad: &(dyn Fn(&[f64]) -> Vec<f64> + Sync),
+    x: &[f64],
+    step: f64,
+    bounds: Option<&[(f64, f64)]>,
+) -> DMatrix<f64> {
+    hessian_fg(&|p| (0.0, grad(p)), x, step, bounds)
 }
 
 /// Which variables are held at a bound: on their lower bound with a positive gradient, or on their upper bound with
@@ -411,7 +570,6 @@ pub fn fit_with(
         let (v, gr) = model.nll_and_grad(&expand(x));
         (v, free.iter().map(|&i| gr[i]).collect::<Vec<f64>>())
     };
-    let grad = |x: &[f64]| fg(x).1;
 
     let fixed_text: Vec<String> = fixed
         .iter()
@@ -423,18 +581,23 @@ pub fn fit_with(
         fixed.len(),
         fixed_text.join(", ")
     ));
-    let x0: Vec<f64> = free.iter().map(|&i| full[i]).collect();
+    let mut x0: Vec<f64> = free.iter().map(|&i| full[i]).collect();
     if x0.is_empty() {
         // nothing to fit: the NLL at the given point
+        let nll = fg(&x0).0;
         return Ok(FitResult {
             names,
             values: Vec::new(),
             errors: Vec::new(),
             covariance: DMatrix::zeros(0, 0),
-            nll: fg(&x0).0,
+            nll,
             edm: 0.0,
-            converged: true,
-            message: "converged (no free parameters)".into(),
+            converged: nll.is_finite(),
+            message: if nll.is_finite() {
+                "converged (no free parameters)".into()
+            } else {
+                "NLL is not finite".into()
+            },
             seconds: t0.elapsed().as_secs_f64(),
             eigenvalues: Vec::new(),
             eigenvectors: DMatrix::zeros(0, 0),
@@ -442,6 +605,25 @@ pub fn fit_with(
             point: full.clone(),
             at_bound: Vec::new(),
         });
+    }
+    // If the clamped starting point lies outside the finite Poisson domain (e.g. a negative POI start
+    // that drives a bin yield <= 0), try starting free POIs at 0 (clamped to bounds) before giving up.
+    let x0_clamped: Vec<f64> = x0
+        .iter()
+        .zip(&bounds)
+        .map(|(&v, &(lo, hi))| v.clamp(lo, hi))
+        .collect();
+    if !fg(&x0_clamped).0.is_finite() {
+        let mut alt_x0 = x0_clamped;
+        for (k, &idx) in free.iter().enumerate() {
+            if model.pois.contains(&idx) {
+                let (lo, hi) = bounds[k];
+                alt_x0[k] = 0.0_f64.clamp(lo, hi);
+            }
+        }
+        if fg(&alt_x0).0.is_finite() {
+            x0 = alt_x0;
+        }
     }
     let res = lbfgs::minimize(
         &mut |x: &[f64]| fg(x),
@@ -476,83 +658,112 @@ pub fn fit_with(
     let mut steps = 0;
     // Newton steps on the variables that are not held at a bound (a variable on its bound whose gradient points
     // outwards stays there, as in L-BFGS-B's active set)
-    for it in 0..max_newton {
-        steps = it + 1;
-        let gr = grad(&x);
-        h = hessian(&grad, &x, 1e-5, Some(&bounds));
-        let held = held_at_bound(&x, &gr, &bounds);
-        let moving: Vec<usize> = (0..n).filter(|&i| !held[i]).collect();
-        let g_move = DVector::from_fn(moving.len(), |r, _| gr[moving[r]]);
-        let h_move = submatrix(&h, &held.iter().map(|b| !b).collect::<Vec<_>>());
-        let solved = if moving.is_empty() {
-            Some(DVector::zeros(0))
-        } else {
-            h_move.lu().solve(&g_move)
-        };
-        let Some(step_move) = solved else {
-            log("  Newton: singular Hessian, stopping");
-            break;
-        };
-        let mut step = vec![0.0; n];
-        for (r, &i) in moving.iter().enumerate() {
-            step[i] = step_move[r];
+    if fg(&x).0.is_finite() {
+        for it in 0..max_newton {
+            steps = it + 1;
+            let (f_old, gr) = fg(&x);
+            if !f_old.is_finite() || gr.iter().any(|c| !c.is_finite()) {
+                break;
+            }
+            h = hessian_fg(&fg, &x, 1e-5, Some(&bounds));
+            let held = held_at_bound(&x, &gr, &bounds);
+            let moving: Vec<usize> = (0..n).filter(|&i| !held[i]).collect();
+            let g_move = DVector::from_fn(moving.len(), |r, _| gr[moving[r]]);
+            let h_move = submatrix(&h, &held.iter().map(|b| !b).collect::<Vec<_>>());
+            let solved = if moving.is_empty() {
+                Some(DVector::zeros(0))
+            } else {
+                h_move.lu().solve(&g_move)
+            };
+            let Some(step_move) = solved else {
+                log("  Newton: singular Hessian, stopping");
+                break;
+            };
+            let mut step = vec![0.0; n];
+            for (r, &i) in moving.iter().enumerate() {
+                step[i] = step_move[r];
+            }
+            edm = 0.5 * g_move.dot(&step_move);
+            if edm.is_finite() && edm < tolerance {
+                break;
+            }
+            let mut scale = 1.0;
+            let mut new = clip((0..n).map(|i| x[i] - step[i]).collect());
+            let mut f_new = fg(&new).0;
+            while (!f_new.is_finite() || f_new > f_old) && scale > 1e-4 {
+                // backtrack if a full step goes uphill or crosses a non-finite domain wall
+                scale /= 2.0;
+                new = clip((0..n).map(|i| x[i] - scale * step[i]).collect());
+                f_new = fg(&new).0;
+            }
+            if f_new.is_finite() && f_new <= f_old {
+                x = new;
+            } else {
+                break;
+            }
         }
-        edm = 0.5 * g_move.dot(&step_move);
-        if edm < tolerance {
-            break;
-        }
-        let f_old = fg(&x).0;
-        let mut scale = 1.0;
-        let mut new = clip((0..n).map(|i| x[i] - step[i]).collect());
-        while fg(&new).0 > f_old && scale > 1e-4 {
-            // backtrack if a full step goes uphill
-            scale /= 2.0;
-            new = clip((0..n).map(|i| x[i] - scale * step[i]).collect());
-        }
-        x = new;
     }
     log(&format!("  Newton: {steps} step(s), EDM {}", g(edm, 3)));
 
+    let (nll, final_grad) = fg(&x);
+    let h_finite = nll.is_finite() && h.iter().all(|v| v.is_finite());
     // eigenvalues ascending, with their eigenvectors
-    let eigen = h.clone().symmetric_eigen();
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| eigen.eigenvalues[a].total_cmp(&eigen.eigenvalues[b]));
-    let eigenvalues: Vec<f64> = order.iter().map(|&i| eigen.eigenvalues[i]).collect();
-    let eigenvectors = DMatrix::from_fn(n, n, |r, c| eigen.eigenvectors[(r, order[c])]);
-    let smallest = eigenvalues.first().copied().unwrap_or(f64::NAN);
-    // positive definiteness is asked of the variables not held at a bound
-    let held = held_at_bound(&x, &grad(&x), &bounds);
-    let free_smallest = if held.iter().all(|&b| b) {
-        1.0
+    let (eigenvalues, eigenvectors, smallest, free_smallest, at_bound) = if h_finite {
+        let eigen = h.clone().symmetric_eigen();
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a, &b| eigen.eigenvalues[a].total_cmp(&eigen.eigenvalues[b]));
+        let eigenvalues: Vec<f64> = order.iter().map(|&i| eigen.eigenvalues[i]).collect();
+        let eigenvectors = DMatrix::from_fn(n, n, |r, c| eigen.eigenvectors[(r, order[c])]);
+        let smallest = eigenvalues.first().copied().unwrap_or(f64::NAN);
+        // positive definiteness is asked of the variables not held at a bound
+        let held = held_at_bound(&x, &final_grad, &bounds);
+        let free_smallest = if held.iter().all(|&b| b) {
+            1.0
+        } else {
+            submatrix(&h, &held.iter().map(|b| !b).collect::<Vec<_>>())
+                .symmetric_eigen()
+                .eigenvalues
+                .iter()
+                .fold(f64::INFINITY, |a, &b| {
+                    if a.is_nan() || b.is_nan() {
+                        f64::NAN
+                    } else {
+                        a.min(b)
+                    }
+                })
+        };
+        let at_bound: Vec<String> = (0..n)
+            .filter(|&i| held[i])
+            .map(|i| names[i].clone())
+            .collect();
+        (eigenvalues, eigenvectors, smallest, free_smallest, at_bound)
     } else {
-        submatrix(&h, &held.iter().map(|b| !b).collect::<Vec<_>>())
-            .symmetric_eigen()
-            .eigenvalues
-            .iter()
-            .fold(f64::INFINITY, |a, &b| {
-                if a.is_nan() || b.is_nan() {
-                    f64::NAN
-                } else {
-                    a.min(b)
-                }
-            })
+        (
+            vec![f64::NAN; n],
+            DMatrix::from_element(n, n, f64::NAN),
+            f64::NAN,
+            f64::NAN,
+            Vec::new(),
+        )
     };
-    let at_bound: Vec<String> = (0..n)
-        .filter(|&i| held[i])
-        .map(|i| names[i].clone())
-        .collect();
 
-    let converged = edm < tolerance && free_smallest > 0.0;
-    let (covariance, errors) = match h.clone().try_inverse() {
-        Some(cov) => {
-            let errors = (0..n).map(|i| cov[(i, i)].max(0.0).sqrt()).collect();
-            (cov, errors)
+    let converged = nll.is_finite() && edm < tolerance && free_smallest > 0.0;
+    let (covariance, errors) = if h_finite {
+        match h.clone().try_inverse() {
+            Some(cov) => {
+                let errors = (0..n).map(|i| cov[(i, i)].max(0.0).sqrt()).collect();
+                (cov, errors)
+            }
+            None => (DMatrix::from_element(n, n, f64::NAN), vec![f64::NAN; n]),
         }
-        None => (DMatrix::from_element(n, n, f64::NAN), vec![f64::NAN; n]),
+    } else {
+        (DMatrix::from_element(n, n, f64::NAN), vec![f64::NAN; n])
     };
     let mut message = if converged {
         "converged".to_string()
-    } else if free_smallest <= 0.0 {
+    } else if !nll.is_finite() {
+        "NLL is not finite".to_string()
+    } else if free_smallest <= 0.0 || free_smallest.is_nan() {
         "Hessian not positive definite".to_string()
     } else {
         "EDM above tolerance".to_string()
@@ -561,7 +772,6 @@ pub fn fit_with(
         message += &format!(" ({} at a bound)", at_bound.join(", "));
     }
     let seconds = t0.elapsed().as_secs_f64();
-    let nll = fg(&x).0;
     log(&format!(
         "  {message}; NLL {nll:.6}; smallest Hessian eigenvalue {}; {seconds:.1} s",
         g(smallest, 3)
