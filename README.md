@@ -28,14 +28,18 @@ combine-fit postfit-shapes card.txt --out shapes.root [--covariance] [--freeze p
 combine-fit pulls        card.txt [--pull-def compatAsym] [--format markdown]     # all 4 pull definitions (fixed)
 combine-fit scan         card.txt --points 50 [--breakdown syst] --out scan.pdf   # 1D 2ΔNLL scan + vector plot
 combine-fit gof          card.txt --toys 500 --json gof.json --plot gof.pdf       # saturated GoF + gof.json + plot
-combine-fit contour      card.txt -P multiSignalModel --pois r1,r2 --out c2d.pdf  # 2D 68%/95% contour + heatmap
-combine-fit unfold       card.txt --reg tikhonov --scan-delta --out unfold.json   # regularized unfolding + L-curve/GCC
-combine-fit abcd         card.txt --spec abcd.toml --out abcd.json                # 4-region ABCD + transfer factors
-combine-fit hybrid-limits card.txt --lhc-mode LHC-limits --toys 2000 --plot h.pdf # parallel HybridNew CLs/Pmu + grid
-combine-fit feldman-cousins card.txt --cl 0.90 --toys 1000 --out fc.json          # 1D/2D Feldman-Cousins intervals
-combine-fit toys         card.txt --toys 500 --mode frequentist --out toys.json   # bit-reproducible toy generation
-combine-fit lee          scan.json --reference-z 1.0 --out lee.json               # exact Gross-Vitells global p-value
-combine-fit batch-script card.txt --scheduler slurm --jobs 20 --out batch/        # Condor / Slurm grid job generator
+combine-fit contour      card.txt --model multiSignalModel --pois r1,r2 --out c2d.pdf  # 2D 68%/95% contour + heatmap
+combine-fit unfold       card.txt --pois r0,r1,r2 --order 2 --scan-deltas 0.1,0.5 --json unfold.json
+combine-fit abcd         card.txt --spec abcd.toml --json abcd.json                    # 4-region ABCD + transfer factors
+combine-fit hybrid-limits card.txt --test-stat LHC --toys 2000 --plot h.pdf            # parallel HybridNew CLs/Pmu + grid
+combine-fit feldman-cousins card.txt --cl 0.90 --toys 1000 --json fc.json              # 1D/2D Feldman-Cousins intervals
+combine-fit toys         card.txt --toys 500 --mode frequentist --out toys.json        # bit-reproducible toy generation
+combine-fit lee          scan.json --c0 1.0 --json lee.json                            # exact Gross-Vitells global p-value
+combine-fit batch-script card.txt --backend slurm --jobs-per-point 20 --grid-points 0.5,1.0,1.5 --out batch/
+combine-fit inspect-workspace ws.root --export-hs3 ws.hs3.json                         # inspect RooWorkspace / TOML / HS3
+combine-fit parametric-fit ws.root --sumw2 --json fit.json --plot fit.pdf              # unbinned/binned parametric EML fit
+combine-fit envelope-scan ws.root --poi r --points 41 --strategy bnb --plot env.pdf    # RooMultiPdf discrete envelope scan
+combine-fit bias-study   ws.root --toys 200 --inject 0,1 --fit-fixed --plot bias.pdf   # M×M discrete profiling bias study
 ```
 
 As a library:
@@ -77,9 +81,9 @@ ln -s "$(which combine-fit)" combine
 
 The files are real ROOT files, written uncompressed without ROOT by `hep-root`'s writer, and read by ROOT and uproot.
 Built-in and declarative TOML/JSON physics models (`--physics-model` / `--PO`), `--channel-masks`, negative `--rMin`,
-and multi-POI workflows work end-to-end without `text2workspace.py`. A flag it does not know stops the run, and `-h`
-prints the ones it takes. Not yet: `RooWorkspace` parametric/unbinned/`RooMultiPdf` inputs (Wave 3), `Bayesian*`/MCMC,
-and `KS`/`AD` goodness-of-fit (Wave 4).
+multi-POI workflows, and binary `.root` `RooWorkspace` / declarative TOML / HS3 `v0.2` parametric, unbinned EML, and
+`RooMultiPdf` discrete-profiling inputs work end-to-end without ROOT or `text2workspace.py`. A flag it does not know
+stops the run, and `-h` prints the ones it takes. Not yet: `Bayesian*`/MCMC and `KS`/`AD` goodness-of-fit (Wave 4).
 
 **The command line** is read as Combine's is, by the rules of boost's parser: an option is given once (`--X-rtd`
 and `--cminFallbackAlgo` any number of times), a flag takes no value (`--toysFrequentist=0` is an error), and
