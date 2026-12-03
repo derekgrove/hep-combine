@@ -155,6 +155,50 @@ impl Rng {
             }
         }
     }
+
+    /// Exact Poisson draw with mean `lambda >= 0` (Knuth for `lambda < 30`, Hormann PTRS for `lambda >= 30`).
+    pub fn poisson(&mut self, lambda: f64) -> f64 {
+        if lambda <= 0.0 || lambda.is_nan() {
+            return 0.0;
+        }
+        if lambda < 30.0 {
+            let l = (-lambda).exp();
+            let mut k = 0.0;
+            let mut p = 1.0;
+            loop {
+                k += 1.0;
+                p *= 1.0 - self.uniform();
+                if p <= l {
+                    return k - 1.0;
+                }
+            }
+        }
+        // Hormann (1993) PTRS transformed rejection algorithm, exact for all lambda >= 10
+        let b = 0.931 + 2.53 * lambda.sqrt();
+        let a = -0.059 + 0.02483 * b;
+        let inv_alpha = 1.1239 + 1.1328 / (b - 3.4);
+        let v_r = 0.9277 - 3.6224 / (b - 2.0);
+        let ln_lambda = lambda.ln();
+        loop {
+            let u = self.uniform() - 0.5;
+            let v = self.uniform();
+            let us = 0.5 - u.abs();
+            let k = ((2.0 * a / us + b) * u + lambda + 0.43).floor();
+            if k < 0.0 {
+                continue;
+            }
+            if us >= 0.07 && v <= v_r {
+                return k;
+            }
+            if us < 0.013 && v > us {
+                continue;
+            }
+            let rhs = k * ln_lambda - lambda - statrs::function::gamma::ln_gamma(k + 1.0);
+            if (v * inv_alpha / (a / (us * us) + b)).ln() <= rhs {
+                return k;
+            }
+        }
+    }
 }
 
 /// The starting points `find_minima` uses: the model's initial values, then `starts` points with every lnN
@@ -315,13 +359,29 @@ pub fn fit_with(
     log: &dyn Fn(&str),
 ) -> Result<FitResult, String> {
     let t0 = Instant::now();
-    for (name, _) in fixed {
-        if !model.names.contains(name) {
+    let mut bb_overrides: Vec<(usize, f64)> = Vec::new();
+    let mut held: Vec<(String, f64)> = Vec::with_capacity(fixed.len() + model.constant.len());
+    for (name, val) in fixed {
+        if model.names.contains(name) {
+            held.push((name.clone(), *val));
+        } else if let Some(bin_idx) = model.bb_index(name) {
+            bb_overrides.push((bin_idx, *val));
+        } else {
             return Err(format!("cannot fix {name}: no such parameter"));
         }
     }
+    let overridden;
+    let model = if bb_overrides.is_empty() {
+        model
+    } else {
+        let mut m = model.clone();
+        for (bin_idx, val) in bb_overrides {
+            m.bb_frozen[bin_idx] = Some(val);
+        }
+        overridden = m;
+        &overridden
+    };
     // what the card holds constant is held in every fit, where the model has it
-    let mut held = fixed.to_vec();
     for &k in &model.constant {
         if !held.iter().any(|(name, _)| *name == model.names[k]) {
             held.push((model.names[k].clone(), model.initial[k]));
