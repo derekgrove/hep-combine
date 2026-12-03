@@ -1,1 +1,136 @@
-//! Dual parametric & `RooWorkspace` frontend (`G2.04`–`G2.06`).
+//! Pure-Rust ROOT 6 / CMS Combine binary `RooWorkspace` decoder (`G2.04`–`G2.06`).
+//!
+//! Decodes binary `.root` `RooWorkspace` files (standalone ROOT 6 workspaces as well as
+//! `text2workspace.py` CMS Combine workspaces including `RooMultiPdf`, `ProcessNormalization`,
+//! `RooDataSet` over `RooVectorDataStore`/`RooTreeDataStore`, `RooDataHist`, and `ModelConfig`)
+//! into a typed [`RooWorkspaceGraph`] intermediate representation.
+
+pub mod graph;
+pub mod streamer;
+
+use std::path::Path;
+
+use hep_root::cursor::Cursor;
+use hep_root::file::{latest_cycles, RootFile};
+use hep_root::source::{ByteSource, LocalFile};
+use hep_root::streamer_info::StreamerInfo;
+
+pub use graph::{
+    RooBinning, RooCatDef, RooDataHistDef, RooDataSetDef, RooFormulaDef, RooFuncDef,
+    RooModelConfigDef, RooPdfDef, RooVarDef, RooWorkspaceGraph,
+};
+use streamer::{on_deep_stack, Infos, Reader};
+
+/// List the names (or `dir/name` paths) of all `RooWorkspace` keys in a ROOT file.
+pub fn list_rooworkspaces(path: &Path) -> Result<Vec<String>, String> {
+    let source = LocalFile::open(path)
+        .map_err(|e| format!("failed to open ROOT file {}: {e}", path.display()))?;
+    let file = RootFile::open(source)
+        .map_err(|e| format!("failed to parse ROOT file {}: {e}", path.display()))?;
+    list_rooworkspaces_in_file(&file)
+}
+
+/// List all `RooWorkspace` key paths in an already-opened [`RootFile`].
+pub fn list_rooworkspaces_in_file<S: ByteSource>(file: &RootFile<S>) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for key in latest_cycles(file.keys()) {
+        if key.class_name == "RooWorkspace" {
+            out.push(key.name.clone());
+        } else if key.class_name.starts_with("TDirectory") {
+            if let Ok(sub_keys) = file.directory_keys(key) {
+                for sub in latest_cycles(&sub_keys) {
+                    if sub.class_name == "RooWorkspace" {
+                        out.push(format!("{}/{}", key.name, sub.name));
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Read and decode a binary `RooWorkspace` from a ROOT file into a [`RooWorkspaceGraph`].
+///
+/// When `ws_name` is `None`, automatically selects the single `RooWorkspace` key in the file
+/// (returning an error if the file contains zero or multiple workspaces).
+/// When `ws_name` is `Some(name)`, reads the key at `name` (supporting `"dir/w"` paths).
+pub fn read_rooworkspace(
+    path: &Path,
+    ws_name: Option<&str>,
+) -> Result<RooWorkspaceGraph, String> {
+    let source = LocalFile::open(path)
+        .map_err(|e| format!("failed to open ROOT file {}: {e}", path.display()))?;
+    let file = RootFile::open(source)
+        .map_err(|e| format!("failed to parse ROOT file {}: {e}", path.display()))?;
+    read_rooworkspace_from_file(&file, ws_name)
+}
+
+/// Read and decode a binary `RooWorkspace` from an already-opened [`RootFile`].
+pub fn read_rooworkspace_from_file<S: ByteSource + Sync>(
+    file: &RootFile<S>,
+    ws_name: Option<&str>,
+) -> Result<RooWorkspaceGraph, String> {
+    let target_path = match ws_name {
+        Some(name) => name.trim_matches('/').to_string(),
+        None => {
+            let found = list_rooworkspaces_in_file(file)?;
+            match found.as_slice() {
+                [] => return Err("no RooWorkspace keys found in ROOT file".into()),
+                [only] => only.clone(),
+                many => {
+                    return Err(format!(
+                        "multiple RooWorkspace keys found ({}); specify ws_name explicitly",
+                        many.join(", ")
+                    ));
+                }
+            }
+        }
+    };
+
+    let key = file
+        .key_at(&target_path)
+        .map_err(|e| format!("RooWorkspace key '{target_path}' not found: {e}"))?;
+    if key.class_name != "RooWorkspace" {
+        return Err(format!(
+            "key '{target_path}' has class '{}', expected 'RooWorkspace'",
+            key.class_name
+        ));
+    }
+
+    let dir = target_path
+        .rsplit_once('/')
+        .map_or("", |(parent, _)| parent);
+    let infos = file
+        .streamer_infos()
+        .map_err(|e| format!("failed to read TStreamerInfo list: {e}"))?;
+    let (bytes, origin) = file
+        .read_object(&key)
+        .map_err(|e| format!("failed to read RooWorkspace '{target_path}' bytes: {e}"))?;
+
+    on_deep_stack(|| {
+        let index = Infos::new(&infos);
+        let mut cursor = Cursor::new(&bytes, origin);
+        let mut reader = Reader::new(&index, bytes.len());
+        let top = reader.read_top(&mut cursor, "RooWorkspace")?;
+        let ws_obj = reader.object(top)?;
+        graph::extract_workspace(&reader, ws_obj, Some(file), dir)
+    })
+}
+
+/// Decode a `RooWorkspace` directly from its decompressed `TKey` object bytes and
+/// `TStreamerInfo` table (without a backing [`RootFile`]; out-of-line `RooTreeDataStore`
+/// datasets cannot be loaded through this entry point).
+pub fn parse_rooworkspace_bytes(
+    infos: &[StreamerInfo],
+    bytes: &[u8],
+    origin: u64,
+) -> Result<RooWorkspaceGraph, String> {
+    on_deep_stack(|| {
+        let index = Infos::new(infos);
+        let mut cursor = Cursor::new(bytes, origin);
+        let mut reader = Reader::new(&index, bytes.len());
+        let top = reader.read_top(&mut cursor, "RooWorkspace")?;
+        let ws_obj = reader.object(top)?;
+        graph::extract_workspace::<LocalFile>(&reader, ws_obj, None, "")
+    })
+}
