@@ -28,6 +28,14 @@ combine-fit postfit-shapes card.txt --out shapes.root [--covariance] [--freeze p
 combine-fit pulls        card.txt [--pull-def compatAsym] [--format markdown]     # all 4 pull definitions (fixed)
 combine-fit scan         card.txt --points 50 [--breakdown syst] --out scan.pdf   # 1D 2ΔNLL scan + vector plot
 combine-fit gof          card.txt --toys 500 --json gof.json --plot gof.pdf       # saturated GoF + gof.json + plot
+combine-fit contour      card.txt -P multiSignalModel --pois r1,r2 --out c2d.pdf  # 2D 68%/95% contour + heatmap
+combine-fit unfold       card.txt --reg tikhonov --scan-delta --out unfold.json   # regularized unfolding + L-curve/GCC
+combine-fit abcd         card.txt --spec abcd.toml --out abcd.json                # 4-region ABCD + transfer factors
+combine-fit hybrid-limits card.txt --lhc-mode LHC-limits --toys 2000 --plot h.pdf # parallel HybridNew CLs/Pmu + grid
+combine-fit feldman-cousins card.txt --cl 0.90 --toys 1000 --out fc.json          # 1D/2D Feldman-Cousins intervals
+combine-fit toys         card.txt --toys 500 --mode frequentist --out toys.json   # bit-reproducible toy generation
+combine-fit lee          scan.json --reference-z 1.0 --out lee.json               # exact Gross-Vitells global p-value
+combine-fit batch-script card.txt --scheduler slurm --jobs 20 --out batch/        # Condor / Slurm grid job generator
 ```
 
 As a library:
@@ -57,16 +65,21 @@ arguments.
 
 ```sh
 ln -s "$(which combine-fit)" combine
-./combine -M AsymptoticLimits card.txt -n .x -m 120          # higgsCombine.x.AsymptoticLimits.mH120.root
-./combine -M Significance -t -1 --expectSignal 1 card.txt
-./combine -M FitDiagnostics card.txt --saveShapes --saveWithUncertainties [--robustHesse 1]   # fitDiagnostics.root
-./combine -M MultiDimFit --algo singles|grid card.txt
+./combine -M AsymptoticLimits card.txt -n .x -m 120 [--qtilde 0 --rule Pmu]   # higgsCombine.x.AsymptoticLimits.mH120.root
+./combine -M Significance -t -1 --expectSignal 1 [--uncapped 1 --pvalue] card.txt
+./combine -M FitDiagnostics card.txt --saveShapes --saveWithUncertainties [--rMin -5 --robustHesse 1]
+./combine -M MultiDimFit --algo singles|grid|contour2d|cross|random|fixed|impact|mus card.txt
+./combine -M HybridNew --LHCmode LHC-limits -T 2000 [--expectedFromGrid 0.5] card.txt
+./combine -M FeldmanCousins --cl 0.90 -T 1000 card.txt
+./combine -M GenerateOnly -t 500 --saveToys card.txt
 ./combine -M GoodnessOfFit --algo saturated card.txt [-t 500 --toysFrequentist]
 ```
 
 The files are real ROOT files, written uncompressed without ROOT by `hep-root`'s writer, and read by ROOT and uproot.
-A flag it does not know stops the run, and `-h` prints the ones it takes. Not yet: `-M HybridNew` and the other
-toy-based methods, KS and AD, negative r, physics models (`-P`), RooWorkspace input.
+Built-in and declarative TOML/JSON physics models (`--physics-model` / `--PO`), `--channel-masks`, negative `--rMin`,
+and multi-POI workflows work end-to-end without `text2workspace.py`. A flag it does not know stops the run, and `-h`
+prints the ones it takes. Not yet: `RooWorkspace` parametric/unbinned/`RooMultiPdf` inputs (Wave 3), `Bayesian*`/MCMC,
+and `KS`/`AD` goodness-of-fit (Wave 4).
 
 **The command line** is read as Combine's is, by the rules of boost's parser: an option is given once (`--X-rtd`
 and `--cminFallbackAlgo` any number of times), a flag takes no value (`--toysFrequentist=0` is an error), and
