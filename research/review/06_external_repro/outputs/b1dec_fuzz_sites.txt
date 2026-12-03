@@ -1,0 +1,189 @@
+### replay L3 ws.root - 2842 6158 <tmp> --random 0 --trace
+target=L3_ws_auto base_len=5212 index=6158 mutation: sweep32@1519=0x7fffffff  mutant_len=5212
+G 17179869184
+=== refused allocation of 17179869184 bytes; call stack:
+   3: ext_b1a_fuzz::trace_refusal
+   4: ext_b1a_fuzz::Counting::admit
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:113:13
+   5: <ext_b1a_fuzz::Counting as core::alloc::global::GlobalAlloc>::alloc
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:130:13
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:185:15
+  15: combine_fit::workspace::graph::RooBinning::edges
+             at <scratch>/snap/src/workspace/graph.rs:56:31
+  18: combine_fit::workspace::graph::extract_data_hist
+             at <scratch>/snap/src/workspace/graph.rs:1911:18
+  19: combine_fit::workspace::graph::extract_dataset_or_hist
+             at <scratch>/snap/src/workspace/graph.rs:1247:18
+  20: combine_fit::workspace::graph::extract_workspace
+             at <scratch>/snap/src/workspace/graph.rs:482:17
+  21: combine_fit::workspace::parse_rooworkspace_bytes::{{closure}}
+             at <scratch>/snap/src/workspace/mod.rs:144:9
+  32: __pthread_cond_wait
+
+memory allocation of 17179869184 bytes failed
+### replay L1 hgg_multipdf_ws.root - 2842 373 <tmp> --random 0 --trace
+target=L1_hgg_multipdf_ws_auto base_len=21125 index=373 mutation: sweep32@10=0x40000000  mutant_len=21125
+G 3194877869
+=== refused allocation of 3194877869 bytes; call stack:
+   3: ext_b1a_fuzz::trace_refusal
+   4: ext_b1a_fuzz::Counting::admit
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:113:13
+   5: <ext_b1a_fuzz::Counting as core::alloc::global::GlobalAlloc>::alloc_zeroed
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:140:13
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:185:15
+  13: <u8 as alloc::vec::spec_from_elem::SpecFromElem>::from_elem
+  15: hep_root::file::RootFile<S>::open
+             at ~cargo/hep-root-0.4.0/src/file.rs:211:24
+  16: combine_fit::workspace::read_rooworkspace
+             at <scratch>/snap/src/workspace/mod.rs:73:16
+  17: ext_b1a_fuzz::run_input
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:410:13
+  18: ext_b1a_fuzz::execute::{{closure}}
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:739:55
+  24: ext_b1a_fuzz::execute
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:739:15
+  25: ext_b1a_fuzz::replay
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:1251:16
+  26: ext_b1a_fuzz::main
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:1275:27
+  39: _main
+
+memory allocation of 3194877869 bytes failed
+### replay L1 hgg_multipdf_ws.root - 2842 483 <tmp> --random 0 --trace
+target=L1_hgg_multipdf_ws_auto base_len=21125 index=483 mutation: sweep32@38=0x7fffffff  mutant_len=21125
+G 4278202393
+=== refused allocation of 4278202393 bytes; call stack:
+   3: ext_b1a_fuzz::trace_refusal
+   4: ext_b1a_fuzz::Counting::admit
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:113:13
+   5: <ext_b1a_fuzz::Counting as core::alloc::global::GlobalAlloc>::alloc_zeroed
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:140:13
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:185:15
+   7: hep_root::file::RootFile<S>::read
+   8: hep_root::streamer_info::<impl hep_root::file::RootFile<S>>::streamer_infos
+             at ~cargo/hep-root-0.4.0/src/streamer_info.rs:396:24
+   9: combine_fit::workspace::read_rooworkspace_from_file
+             at <scratch>/snap/src/workspace/mod.rs:114:10
+  10: combine_fit::workspace::read_rooworkspace
+             at <scratch>/snap/src/workspace/mod.rs:75:5
+  11: ext_b1a_fuzz::run_input
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:410:13
+  12: ext_b1a_fuzz::execute::{{closure}}
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:739:55
+  18: ext_b1a_fuzz::execute
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:739:15
+  19: ext_b1a_fuzz::replay
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:1251:16
+  20: ext_b1a_fuzz::main
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:1275:27
+  33: _main
+
+memory allocation of 4278202393 bytes failed
+### replay L1 hgg_multipdf_ws.root - 2842 83919 <tmp> --random 0 --trace
+target=L1_hgg_multipdf_ws_auto base_len=21125 index=83919 mutation: sweep32@20897=0x7fffffff  mutant_len=21125
+G 2147483647
+=== refused allocation of 2147483647 bytes; call stack:
+   3: ext_b1a_fuzz::trace_refusal
+   4: ext_b1a_fuzz::Counting::admit
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:113:13
+   5: <ext_b1a_fuzz::Counting as core::alloc::global::GlobalAlloc>::alloc_zeroed
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:140:13
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:185:15
+   7: hep_root::file::RootFile<S>::read
+   8: hep_root::file::RootFile<S>::read_object
+             at ~cargo/hep-root-0.4.0/src/file.rs:264:24
+   9: combine_fit::workspace::read_rooworkspace_from_file
+             at <scratch>/snap/src/workspace/mod.rs:117:10
+  10: combine_fit::workspace::read_rooworkspace
+             at <scratch>/snap/src/workspace/mod.rs:75:5
+  11: ext_b1a_fuzz::run_input
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:410:13
+  12: ext_b1a_fuzz::execute::{{closure}}
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:739:55
+  18: ext_b1a_fuzz::execute
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:739:15
+  19: ext_b1a_fuzz::replay
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:1251:16
+  20: ext_b1a_fuzz::main
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:1275:27
+  33: _main
+
+memory allocation of 2147483647 bytes failed
+### replay L1 simul_2d_ws.root - 2842 2005 <tmp> --random 0   (contained panic)
+target=L1_simul_2d_ws_auto base_len=19720 index=2005 mutation: sweep32@424=0x7fffffff  mutant_len=19720
+elapsed=1665 us heap_growth=775564 bytes largest_single_alloc=53113 bytes
+panic: hep-root-0.4.0/src/tree.rs:314:24 || range start index 65380 out of range for slice of length 132 || thread=combine-fit-rooworkspace-reader
+outcome: Err(RooWorkspace reader thread panicked unexpectedly)
+### replay L2 simul_2d_ws.root - 2842 79799 <tmp> --random 0 --trace
+target=L2_simul_2d_ws_auto base_len=92598 index=79799 mutation: sweep32@38118=0x7fffffff  mutant_len=92598
+G 2147483647
+=== refused allocation of 2147483647 bytes; call stack:
+   3: ext_b1a_fuzz::trace_refusal
+   4: ext_b1a_fuzz::Counting::admit
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:113:13
+   5: <ext_b1a_fuzz::Counting as core::alloc::global::GlobalAlloc>::alloc_zeroed
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:140:13
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:185:15
+  13: <u8 as alloc::vec::spec_from_elem::SpecFromElem>::from_elem
+  15: hep_root::source::ByteSource::read_ranges::{{closure}}
+             at ~cargo/hep-root-0.4.0/src/source.rs:25:31
+  30: hep_root::source::ByteSource::read_ranges
+             at ~cargo/hep-root-0.4.0/src/source.rs:29:14
+  31: <hep_root::source::Counting<S> as hep_root::source::ByteSource>::read_ranges
+             at ~cargo/hep-root-0.4.0/src/source.rs:157:30
+  32: hep_root::file::RootFile<S>::read_spans
+             at ~cargo/hep-root-0.4.0/src/file.rs:463:32
+  33: hep_root::tree::<impl hep_root::file::RootFile<S>>::read_baskets
+             at ~cargo/hep-root-0.4.0/src/tree.rs:377:29
+  34: hep_root::bulk::<impl hep_root::file::RootFile<S>>::read_range
+             at ~cargo/hep-root-0.4.0/src/bulk.rs:137:28
+  35: combine_fit::workspace::graph::extract_store_data
+             at <scratch>/snap/src/workspace/graph.rs:1546:26
+  36: combine_fit::workspace::graph::extract_data_set
+             at <scratch>/snap/src/workspace/graph.rs:1295:5
+  37: combine_fit::workspace::graph::extract_dataset_or_hist
+             at <scratch>/snap/src/workspace/graph.rs:1252:18
+  38: combine_fit::workspace::graph::extract_workspace
+             at <scratch>/snap/src/workspace/graph.rs:482:17
+  39: combine_fit::workspace::read_rooworkspace_from_file::{{closure}}
+             at <scratch>/snap/src/workspace/mod.rs:126:9
+  50: __pthread_cond_wait
+
+memory allocation of 2147483647 bytes failed
+### replay L2 simul_2d_ws.root - 2842 79951 <tmp> --random 0 --trace
+target=L2_simul_2d_ws_auto base_len=92598 index=79951 mutation: sweep32@38156=0x7fffffff  mutant_len=92598
+elapsed=739 us heap_growth=697346 bytes largest_single_alloc=53177 bytes
+panic: hep-root-0.4.0/src/bulk.rs:99:47 || range start index 576460752303423488 out of range for slice of length 32 || thread=combine-fit-rooworkspace-reader
+outcome: Err(RooWorkspace reader thread panicked unexpectedly)
+### replay L3 simple-shapes-UnbinnedParam.root - 2842 17377 <tmp> --random 0 --trace
+target=L3_simple-shapes-UnbinnedParam_auto base_len=8720 index=17377 mutation: sweep32@4310=0x7fffffff  mutant_len=8720
+G 288230376017494696
+=== refused allocation of 288230376017494696 bytes; call stack:
+   3: ext_b1a_fuzz::trace_refusal
+   4: ext_b1a_fuzz::Counting::admit
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:113:13
+   5: <ext_b1a_fuzz::Counting as core::alloc::global::GlobalAlloc>::alloc
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:130:13
+             at <scratch>/snap/examples/ext_b1a_fuzz.rs:185:15
+  15: combine_fit::workspace::graph::extract_inline_tree_dataset::{{closure}}
+             at <scratch>/snap/src/workspace/graph.rs:1694:23
+  16: combine_fit::workspace::graph::extract_inline_tree_dataset
+             at <scratch>/snap/src/workspace/graph.rs:1733:26
+  17: combine_fit::workspace::graph::extract_store_data
+             at <scratch>/snap/src/workspace/graph.rs:1488:24
+  18: combine_fit::workspace::graph::extract_data_set
+             at <scratch>/snap/src/workspace/graph.rs:1295:5
+  19: combine_fit::workspace::graph::extract_dataset_or_hist
+             at <scratch>/snap/src/workspace/graph.rs:1252:18
+  20: combine_fit::workspace::graph::extract_workspace
+             at <scratch>/snap/src/workspace/graph.rs:482:17
+  21: combine_fit::workspace::parse_rooworkspace_bytes::{{closure}}
+             at <scratch>/snap/src/workspace/mod.rs:144:9
+  32: __pthread_cond_wait
+
+memory allocation of 288230376017494696 bytes failed
+### replay L3 simple-shapes-UnbinnedParam.root - 2842 17373 <tmp> --random 0 --trace
+target=L3_simple-shapes-UnbinnedParam_auto base_len=8720 index=17373 mutation: sweep32@4309=0x7fffffff  mutant_len=8720
+elapsed=707 us heap_growth=332687 bytes largest_single_alloc=7888 bytes
+panic: src/workspace/graph.rs:1694:23 || capacity overflow || thread=combine-fit-rooworkspace-reader
+outcome: Err(RooWorkspace reader thread panicked unexpectedly)

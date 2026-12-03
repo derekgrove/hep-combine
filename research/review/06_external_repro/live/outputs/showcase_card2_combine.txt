@@ -1,0 +1,13 @@
+### text2workspace.py counting_100bin_300lnN.txt -m 120 -o ws_card2.root
+t2w exit=0 elapsed=18s
+-rw-r--r-- 1 root root 617379 Dec  3 22:23 ws_card2.root
+### combine -M Significance -t -1 --expectSignal 1 -m 120 -d ws_card2.root -n .cms_sig
+ <<< Combine >>> 
+ <<< v10.3.1 >>>
+>>> Random number generator seed is 123456
+>>> Method used is Significance
+
+ -- Significance -- 
+Significance: 0.855894
+combine exit=0 elapsed=77s
+wrapper exit=0

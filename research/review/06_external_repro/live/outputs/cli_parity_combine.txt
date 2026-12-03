@@ -1,0 +1,16 @@
+## 1 prefix --nam Foo
+exit=0
+higgsCombineFoo.AsymptoticLimits.mH120.root
+## 2 unknown option
+Invalid options: unrecognised option '--fooBar'
+Use combine --help to get a list of all the allowed options
+exit=231
+## 3 --saveToys file name
+exit=0
+higgsCombineTest.AsymptoticLimits.mH120.123456.root
+## 4 --useMinos 0 (switch followed by a value)
+Invalid options: the required argument for option '--uncapped' is missing
+Use combine --help to get a list of all the allowed options
+exit=0
+## 5 no card
+exit=234

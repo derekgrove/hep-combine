@@ -1,0 +1,11 @@
+imax 1
+jmax 1
+kmax 1
+shapes * * $CHANNEL.root $PROCESS $PROCESS_$SYSTEMATIC
+bin ch
+observation -1
+bin ch ch
+process sig bkg
+process 0 1
+rate -1 -1
+jes shape - 1

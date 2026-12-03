@@ -1,0 +1,168 @@
+card=<scratch>/work/p0num/cards/B10_M1_shape/card.txt nparams=3 templates=2 morph_ops_M2B=20 M_B=20 nll_and_grad_s=7.6544e-7 replica_quad_s=1.6013e-7 replica_lin_s=1.5020e-7 quad_frac=0.209 adjoint_relerr=0.0e0 est_speedup_nll_and_grad=1.01
+fit_s=7.5500e-5 fit/nll_and_grad=99 converged=true message="converged"
+  +5.4100e-7s  fit: 3 free parameters, 0 fixed ()
+  +3.4875e-5s    L-BFGS-B: 11 iterations, NLL -56673.329896, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  +3.2584e-5s    Newton: 1 step(s), EDM 9.78e-18
+  +5.6660e-6s    converged; NLL -56673.329896; smallest Hessian eigenvalue 2.21; 0.0 s
+  +1.8340e-6s  (after last log line: final gradient, eigen x2, inverse, warnings)
+card=<scratch>/work/p0num/cards/B10_M1_lnN/card.txt nparams=3 templates=0 morph_ops_M2B=0 M_B=0 nll_and_grad_s=4.9566e-7 replica_quad_s=2.4558e-10 replica_lin_s=2.4537e-10 quad_frac=0.000 adjoint_relerr=0.0e0 est_speedup_nll_and_grad=1.00
+fit_s=5.1917e-5 fit/nll_and_grad=105 converged=true message="converged"
+  +2.0900e-7s  fit: 3 free parameters, 0 fixed ()
+  +2.2708e-5s    L-BFGS-B: 12 iterations, NLL -56673.054816, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  +1.7542e-5s    Newton: 1 step(s), EDM 3.59e-13
+  +1.0458e-5s    converged; NLL -56673.054816; smallest Hessian eigenvalue 1; 0.0 s
+  +1.0000e-6s  (after last log line: final gradient, eigen x2, inverse, warnings)
+card=<scratch>/work/p0num/cards/B10_M4_shape/card.txt nparams=6 templates=2 morph_ops_M2B=320 M_B=80 nll_and_grad_s=1.5683e-6 replica_quad_s=7.3711e-7 replica_lin_s=2.1414e-7 quad_frac=0.470 adjoint_relerr=7.3e-16 est_speedup_nll_and_grad=1.50
+fit_s=1.2775e-4 fit/nll_and_grad=81 converged=true message="converged"
+  +2.5000e-7s  fit: 6 free parameters, 0 fixed ()
+  +7.1625e-5s    L-BFGS-B: 16 iterations, NLL -56067.531199, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  +4.8459e-5s    Newton: 1 step(s), EDM 1.38e-11
+  +6.5000e-6s    converged; NLL -56067.531199; smallest Hessian eigenvalue 1.18; 0.0 s
+  +9.1600e-7s  (after last log line: final gradient, eigen x2, inverse, warnings)
+card=<scratch>/work/p0num/cards/B10_M4_lnN/card.txt nparams=6 templates=0 morph_ops_M2B=0 M_B=0 nll_and_grad_s=5.4696e-7 replica_quad_s=2.5067e-10 replica_lin_s=2.3753e-10 quad_frac=0.000 adjoint_relerr=0.0e0 est_speedup_nll_and_grad=1.00
+fit_s=5.4708e-5 fit/nll_and_grad=100 converged=true message="converged"
+  +2.0000e-6s  fit: 6 free parameters, 0 fixed ()
+  +1.5292e-5s    L-BFGS-B: 11 iterations, NLL -56066.505906, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  +2.4541e-5s    Newton: 1 step(s), EDM 1.42e-15
+  +1.2125e-5s    converged; NLL -56066.505906; smallest Hessian eigenvalue 0.999; 0.0 s
+  +7.5000e-7s  (after last log line: final gradient, eigen x2, inverse, warnings)
+card=<scratch>/work/p0num/cards/B10_M16_shape/card.txt nparams=18 templates=2 morph_ops_M2B=5120 M_B=320 nll_and_grad_s=7.9267e-6 replica_quad_s=5.6484e-6 replica_lin_s=4.9033e-7 quad_frac=0.713 adjoint_relerr=1.7e-15 est_speedup_nll_and_grad=2.86
+fit_s=6.2150e-4 fit/nll_and_grad=78 converged=true message="converged"
+  +5.0000e-7s  fit: 18 free parameters, 0 fixed ()
+  +2.4179e-4s    L-BFGS-B: 25 iterations, NLL -54953.161818, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  +3.5104e-4s    Newton: 1 step(s), EDM 7.92e-10
+  +2.6834e-5s    converged; NLL -54953.161818; smallest Hessian eigenvalue 0.968; 0.0 s
+  +1.3330e-6s  (after last log line: final gradient, eigen x2, inverse, warnings)
+card=<scratch>/work/p0num/cards/B10_M16_lnN/card.txt nparams=18 templates=0 morph_ops_M2B=0 M_B=0 nll_and_grad_s=8.3787e-7 replica_quad_s=2.6402e-10 replica_lin_s=2.5378e-10 quad_frac=0.000 adjoint_relerr=0.0e0 est_speedup_nll_and_grad=1.00
+fit_s=1.0796e-4 fit/nll_and_grad=129 converged=true message="converged"
+  +1.0830e-6s  fit: 18 free parameters, 0 fixed ()
+  +2.4834e-5s    L-BFGS-B: 11 iterations, NLL -54951.965505, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  +6.5125e-5s    Newton: 1 step(s), EDM 3.24e-12
+  +1.5541e-5s    converged; NLL -54951.965505; smallest Hessian eigenvalue 0.999; 0.0 s
+  +1.3750e-6s  (after last log line: final gradient, eigen x2, inverse, warnings)
+card=<scratch>/work/p0num/cards/B10_M64_shape/card.txt nparams=66 templates=2 morph_ops_M2B=81920 M_B=1280 nll_and_grad_s=7.8657e-5 replica_quad_s=6.5310e-5 replica_lin_s=1.5335e-6 quad_frac=0.830 adjoint_relerr=9.3e-15 est_speedup_nll_and_grad=5.29
+fit_s=1.3695e-2 fit/nll_and_grad=174 converged=true message="converged"
+  +4.2080e-6s  fit: 66 free parameters, 0 fixed ()
+  +2.6397e-3s    L-BFGS-B: 27 iterations, NLL -56182.100556, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  +1.0604e-2s    Newton: 1 step(s), EDM 2.47e-12
+  +4.4308e-4s    converged; NLL -56182.100556; smallest Hessian eigenvalue 0.731; 0.0 s
+  +4.5000e-6s  (after last log line: final gradient, eigen x2, inverse, warnings)
+card=<scratch>/work/p0num/cards/B10_M64_lnN/card.txt nparams=66 templates=0 morph_ops_M2B=0 M_B=0 nll_and_grad_s=1.9530e-6 replica_quad_s=2.5795e-10 replica_lin_s=2.5795e-10 quad_frac=0.000 adjoint_relerr=0.0e0 est_speedup_nll_and_grad=1.00
+fit_s=7.1479e-4 fit/nll_and_grad=366 converged=true message="converged"
+  +2.8340e-6s  fit: 66 free parameters, 0 fixed ()
+  +1.4817e-4s    L-BFGS-B: 13 iterations, NLL -56181.463930, ABNORMAL: LINE SEARCH FAILED
+  +3.5679e-4s    Newton: 1 step(s), EDM 1.21e-11
+  +2.0433e-4s    converged; NLL -56181.463930; smallest Hessian eigenvalue 0.998; 0.0 s
+  +2.6670e-6s  (after last log line: final gradient, eigen x2, inverse, warnings)
+card=<scratch>/work/p0num/cards/B100_M1_shape/card.txt nparams=3 templates=2 morph_ops_M2B=200 M_B=200 nll_and_grad_s=4.7018e-6 replica_quad_s=7.7123e-7 replica_lin_s=7.2774e-7 quad_frac=0.164 adjoint_relerr=5.8e-16 est_speedup_nll_and_grad=1.01
+fit_s=1.7317e-4 fit/nll_and_grad=37 converged=true message="converged"
+  +4.1700e-7s  fit: 3 free parameters, 0 fixed ()
+  +9.7583e-5s    L-BFGS-B: 15 iterations, NLL -34270.743678, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  +5.6583e-5s    Newton: 1 step(s), EDM 5.09e-18
+  +1.5375e-5s    converged; NLL -34270.743678; smallest Hessian eigenvalue 2.39; 0.0 s
+  +3.2090e-6s  (after last log line: final gradient, eigen x2, inverse, warnings)
+card=<scratch>/work/p0num/cards/B100_M1_lnN/card.txt nparams=3 templates=0 morph_ops_M2B=0 M_B=0 nll_and_grad_s=2.9623e-6 replica_quad_s=2.6963e-10 replica_lin_s=2.5151e-10 quad_frac=0.000 adjoint_relerr=0.0e0 est_speedup_nll_and_grad=1.00
+fit_s=2.2350e-4 fit/nll_and_grad=75 converged=true message="converged"
+  +7.0800e-7s  fit: 3 free parameters, 0 fixed ()
+  +1.4392e-4s    L-BFGS-B: 13 iterations, NLL -34270.672139, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  +5.4708e-5s    Newton: 1 step(s), EDM 3.52e-13
+  +1.8542e-5s    converged; NLL -34270.672139; smallest Hessian eigenvalue 1; 0.0 s
+  +5.6250e-6s  (after last log line: final gradient, eigen x2, inverse, warnings)
+card=<scratch>/work/p0num/cards/B100_M4_shape/card.txt nparams=6 templates=2 morph_ops_M2B=3200 M_B=800 nll_and_grad_s=1.0589e-5 replica_quad_s=4.4827e-6 replica_lin_s=1.2999e-6 quad_frac=0.423 adjoint_relerr=9.1e-16 est_speedup_nll_and_grad=1.43
+fit_s=3.6696e-4 fit/nll_and_grad=35 converged=true message="converged"
+  +4.1700e-7s  fit: 6 free parameters, 0 fixed ()
+  +2.0421e-4s    L-BFGS-B: 17 iterations, NLL -34368.527891, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  +1.4508e-4s    Newton: 1 step(s), EDM 4.31e-12
+  +1.3375e-5s    converged; NLL -34368.527891; smallest Hessian eigenvalue 1.3; 0.0 s
+  +3.8750e-6s  (after last log line: final gradient, eigen x2, inverse, warnings)
+card=<scratch>/work/p0num/cards/B100_M4_lnN/card.txt nparams=6 templates=0 morph_ops_M2B=0 M_B=0 nll_and_grad_s=3.4929e-6 replica_quad_s=2.7294e-10 replica_lin_s=2.5675e-10 quad_frac=0.000 adjoint_relerr=0.0e0 est_speedup_nll_and_grad=1.00
+fit_s=1.3238e-4 fit/nll_and_grad=38 converged=true message="converged"
+  +2.9200e-7s  fit: 6 free parameters, 0 fixed ()
+  +6.6250e-5s    L-BFGS-B: 12 iterations, NLL -34366.569395, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  +5.6667e-5s    Newton: 1 step(s), EDM 6.2e-14
+  +6.1660e-6s    converged; NLL -34366.569395; smallest Hessian eigenvalue 0.999; 0.0 s
+  +3.0000e-6s  (after last log line: final gradient, eigen x2, inverse, warnings)
+card=<scratch>/work/p0num/cards/B100_M16_shape/card.txt nparams=18 templates=2 morph_ops_M2B=51200 M_B=3200 nll_and_grad_s=6.1601e-5 replica_quad_s=4.1440e-5 replica_lin_s=3.6190e-6 quad_frac=0.673 adjoint_relerr=4.4e-15 est_speedup_nll_and_grad=2.59
+fit_s=3.9036e-3 fit/nll_and_grad=63 converged=true message="converged"
+  +1.1670e-6s  fit: 18 free parameters, 0 fixed ()
+  +1.5370e-3s    L-BFGS-B: 22 iterations, NLL -35358.087975, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  +2.2737e-3s    Newton: 1 step(s), EDM 1.54e-11
+  +8.3875e-5s    converged; NLL -35358.087975; smallest Hessian eigenvalue 1.16; 0.0 s
+  +7.8330e-6s  (after last log line: final gradient, eigen x2, inverse, warnings)
+card=<scratch>/work/p0num/cards/B100_M16_lnN/card.txt nparams=18 templates=0 morph_ops_M2B=0 M_B=0 nll_and_grad_s=5.8900e-6 replica_quad_s=2.6611e-10 replica_lin_s=2.4594e-10 quad_frac=0.000 adjoint_relerr=0.0e0 est_speedup_nll_and_grad=1.00
+fit_s=4.9254e-4 fit/nll_and_grad=84 converged=true message="converged"
+  +8.3300e-7s  fit: 18 free parameters, 0 fixed ()
+  +2.3292e-4s    L-BFGS-B: 16 iterations, NLL -35352.267667, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  +2.3437e-4s    Newton: 1 step(s), EDM 5e-12
+  +1.8833e-5s    converged; NLL -35352.267667; smallest Hessian eigenvalue 0.998; 0.0 s
+  +5.5840e-6s  (after last log line: final gradient, eigen x2, inverse, warnings)
+card=<scratch>/work/p0num/cards/B100_M64_shape/card.txt nparams=66 templates=2 morph_ops_M2B=819200 M_B=12800 nll_and_grad_s=7.0130e-4 replica_quad_s=5.5633e-4 replica_lin_s=1.4005e-5 quad_frac=0.793 adjoint_relerr=4.9e-15 est_speedup_nll_and_grad=4.41
+fit_s=1.2295e-1 fit/nll_and_grad=175 converged=true message="converged"
+  +9.3750e-6s  fit: 66 free parameters, 0 fixed ()
+  +2.5670e-2s    L-BFGS-B: 31 iterations, NLL -34369.758998, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  +9.6126e-2s    Newton: 1 step(s), EDM 1.35e-11
+  +1.1187e-3s    converged; NLL -34369.758998; smallest Hessian eigenvalue 1.03; 0.1 s
+  +2.1542e-5s  (after last log line: final gradient, eigen x2, inverse, warnings)
+card=<scratch>/work/p0num/cards/B100_M64_lnN/card.txt nparams=66 templates=0 morph_ops_M2B=0 M_B=0 nll_and_grad_s=1.5987e-5 replica_quad_s=2.8835e-10 replica_lin_s=2.3991e-10 quad_frac=0.000 adjoint_relerr=0.0e0 est_speedup_nll_and_grad=1.00
+fit_s=3.0790e-3 fit/nll_and_grad=193 converged=true message="converged"
+  +1.5410e-6s  fit: 66 free parameters, 0 fixed ()
+  +6.3033e-4s    L-BFGS-B: 13 iterations, NLL -34341.042718, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  +2.1967e-3s    Newton: 1 step(s), EDM 8.47e-15
+  +2.3408e-4s    converged; NLL -34341.042718; smallest Hessian eigenvalue 0.998; 0.0 s
+  +1.6375e-5s  (after last log line: final gradient, eigen x2, inverse, warnings)
+card=<scratch>/work/p0num/cards/B1000_M1_shape/card.txt nparams=3 templates=2 morph_ops_M2B=2000 M_B=2000 nll_and_grad_s=4.5554e-5 replica_quad_s=7.9224e-6 replica_lin_s=5.9523e-6 quad_frac=0.174 adjoint_relerr=4.2e-15 est_speedup_nll_and_grad=1.05
+fit_s=2.0417e-3 fit/nll_and_grad=45 converged=true message="converged"
+  +2.5000e-7s  fit: 3 free parameters, 0 fixed ()
+  +1.5899e-3s    L-BFGS-B: 9 iterations, NLL -15213.939234, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  +3.8363e-4s    Newton: 1 step(s), EDM 7e-14
+  +4.4750e-5s    converged; NLL -15213.939234; smallest Hessian eigenvalue 2.68; 0.0 s
+  +2.3167e-5s  (after last log line: final gradient, eigen x2, inverse, warnings)
+card=<scratch>/work/p0num/cards/B1000_M1_lnN/card.txt nparams=3 templates=0 morph_ops_M2B=0 M_B=0 nll_and_grad_s=2.6599e-5 replica_quad_s=3.1679e-10 replica_lin_s=2.3855e-10 quad_frac=0.000 adjoint_relerr=0.0e0 est_speedup_nll_and_grad=1.00
+fit_s=8.1542e-4 fit/nll_and_grad=31 converged=true message="converged"
+  +3.7500e-7s  fit: 3 free parameters, 0 fixed ()
+  +5.2062e-4s    L-BFGS-B: 13 iterations, NLL -15213.940747, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  +2.3254e-4s    Newton: 1 step(s), EDM 2.6e-14
+  +4.2958e-5s    converged; NLL -15213.940747; smallest Hessian eigenvalue 1; 0.0 s
+  +1.8917e-5s  (after last log line: final gradient, eigen x2, inverse, warnings)
+card=<scratch>/work/p0num/cards/B1000_M4_shape/card.txt nparams=6 templates=2 morph_ops_M2B=32000 M_B=8000 nll_and_grad_s=1.1323e-4 replica_quad_s=5.4589e-5 replica_lin_s=1.2882e-5 quad_frac=0.482 adjoint_relerr=2.9e-14 est_speedup_nll_and_grad=1.58
+fit_s=6.0342e-3 fit/nll_and_grad=53 converged=true message="converged"
+  +1.1250e-6s  fit: 6 free parameters, 0 fixed ()
+  +4.1503e-3s    L-BFGS-B: 13 iterations, NLL -15132.638891, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  +1.7169e-3s    Newton: 1 step(s), EDM 3.51e-14
+  +1.2983e-4s    converged; NLL -15132.638891; smallest Hessian eigenvalue 1.27; 0.0 s
+  +3.6083e-5s  (after last log line: final gradient, eigen x2, inverse, warnings)
+card=<scratch>/work/p0num/cards/B1000_M4_lnN/card.txt nparams=6 templates=0 morph_ops_M2B=0 M_B=0 nll_and_grad_s=3.3831e-5 replica_quad_s=2.8153e-10 replica_lin_s=2.8153e-10 quad_frac=0.000 adjoint_relerr=0.0e0 est_speedup_nll_and_grad=1.00
+fit_s=2.4458e-3 fit/nll_and_grad=72 converged=true message="converged"
+  +7.9100e-7s  fit: 6 free parameters, 0 fixed ()
+  +1.8850e-3s    L-BFGS-B: 11 iterations, NLL -15132.424591, ABNORMAL: LINE SEARCH FAILED
+  +4.8887e-4s    Newton: 1 step(s), EDM 2.14e-12
+  +3.5708e-5s    converged; NLL -15132.424591; smallest Hessian eigenvalue 0.999; 0.0 s
+  +3.5417e-5s  (after last log line: final gradient, eigen x2, inverse, warnings)
+card=<scratch>/work/p0num/cards/B1000_M16_shape/card.txt nparams=18 templates=2 morph_ops_M2B=512000 M_B=32000 nll_and_grad_s=6.2628e-4 replica_quad_s=4.3058e-4 replica_lin_s=4.0587e-5 quad_frac=0.688 adjoint_relerr=2.2e-14 est_speedup_nll_and_grad=2.65
+fit_s=5.3434e-2 fit/nll_and_grad=85 converged=true message="converged"
+  +1.7500e-6s  fit: 18 free parameters, 0 fixed ()
+  +2.8645e-2s    L-BFGS-B: 21 iterations, NLL -15005.555795, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  +2.4099e-2s    Newton: 1 step(s), EDM 8.6e-12
+  +6.3362e-4s    converged; NLL -15005.555795; smallest Hessian eigenvalue 1.26; 0.1 s
+  +5.4917e-5s  (after last log line: final gradient, eigen x2, inverse, warnings)
+card=<scratch>/work/p0num/cards/B1000_M16_lnN/card.txt nparams=18 templates=0 morph_ops_M2B=0 M_B=0 nll_and_grad_s=6.2061e-5 replica_quad_s=3.0627e-10 replica_lin_s=3.0627e-10 quad_frac=0.000 adjoint_relerr=0.0e0 est_speedup_nll_and_grad=1.00
+fit_s=4.7650e-3 fit/nll_and_grad=77 converged=true message="converged"
+  +1.2080e-6s  fit: 18 free parameters, 0 fixed ()
+  +2.3427e-3s    L-BFGS-B: 12 iterations, NLL -14996.654922, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  +2.2824e-3s    Newton: 1 step(s), EDM 6.65e-17
+  +8.8208e-5s    converged; NLL -14996.654922; smallest Hessian eigenvalue 0.999; 0.0 s
+  +5.0417e-5s  (after last log line: final gradient, eigen x2, inverse, warnings)
+card=<scratch>/work/p0num/cards/B1000_M64_shape/card.txt nparams=66 templates=2 morph_ops_M2B=8192000 M_B=128000 nll_and_grad_s=7.1179e-3 replica_quad_s=5.7134e-3 replica_lin_s=1.5621e-4 quad_frac=0.803 adjoint_relerr=8.4e-14 est_speedup_nll_and_grad=4.56
+fit_s=1.5614e0 fit/nll_and_grad=219 converged=true message="converged"
+  +4.0830e-6s  fit: 66 free parameters, 0 fixed ()
+  +6.1418e-1s    L-BFGS-B: 25 iterations, NLL -15445.049521, ABNORMAL: LINE SEARCH FAILED
+  +9.3941e-1s    Newton: 1 step(s), EDM 8.15e-12
+  +7.6293e-3s    converged; NLL -15445.049521; smallest Hessian eigenvalue 1.23; 1.6 s
+  +1.4512e-4s  (after last log line: final gradient, eigen x2, inverse, warnings)
+card=<scratch>/work/p0num/cards/B1000_M64_lnN/card.txt nparams=66 templates=0 morph_ops_M2B=0 M_B=0 nll_and_grad_s=1.7502e-4 replica_quad_s=4.1414e-10 replica_lin_s=0.0000e0 quad_frac=0.000 adjoint_relerr=0.0e0 est_speedup_nll_and_grad=1.00
+fit_s=3.3029e-2 fit/nll_and_grad=189 converged=true message="converged"
+  +2.8750e-6s  fit: 66 free parameters, 0 fixed ()
+  +9.4551e-3s    L-BFGS-B: 14 iterations, NLL -15422.024952, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  +2.3053e-2s    Newton: 1 step(s), EDM 3.11e-15
+  +3.8275e-4s    converged; NLL -15422.024952; smallest Hessian eigenvalue 0.999; 0.0 s
+  +1.3496e-4s  (after last log line: final gradient, eigen x2, inverse, warnings)

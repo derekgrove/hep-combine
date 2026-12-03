@@ -1,0 +1,23 @@
+POS2D j=0 means=[158.8945, 83.8148] sig=[2.0, 1.0] eps_def=-7.2627e-1 eps_prop=+1.67e-15 nodes def=1600 prop=413440 ([608, 680]/axis) closure_prop=[-2.7e-14,-1.1e-14] t_def=1.06e-4s t_prop=5.60e-2s
+POS2D j=1 means=[145.6318, 97.3208] sig=[2.0, 1.0] eps_def=-7.6329e-1 eps_prop=+7.77e-16 nodes def=1600 prop=413440 ([608, 680]/axis) closure_prop=[-2.4e-14,-3.8e-14] t_def=4.12e-5s t_prop=5.66e-2s
+POS2D j=2 means=[145.3692, 102.1055] sig=[2.0, 1.0] eps_def=+1.5129e-1 eps_prop=+7.77e-16 nodes def=1600 prop=413440 ([608, 680]/axis) closure_prop=[-1.8e-14,+3.4e-14] t_def=4.37e-5s t_prop=5.74e-2s
+POS2D j=3 means=[144.5096, 104.3597] sig=[2.0, 1.0] eps_def=-1.2814e0 eps_prop=+8.88e-16 nodes def=1600 prop=413440 ([608, 680]/axis) closure_prop=[-3.3e-14,+3.0e-14] t_def=8.96e-5s t_prop=6.15e-2s
+POS2D j=4 means=[143.2088, 101.2621] sig=[2.0, 1.0] eps_def=+8.3973e-1 eps_prop=+4.44e-16 nodes def=1600 prop=413440 ([608, 680]/axis) closure_prop=[-2.8e-14,-3.1e-14] t_def=8.91e-5s t_prop=6.13e-2s
+POS2D j=5 means=[157.4339, 93.6501] sig=[2.0, 1.0] eps_def=+9.2004e-1 eps_prop=+1.11e-15 nodes def=1600 prop=413440 ([608, 680]/axis) closure_prop=[-3.7e-14,-2.5e-14] t_def=4.35e-5s t_prop=5.55e-2s
+POS2D j=6 means=[143.7336, 95.4527] sig=[2.0, 1.0] eps_def=-9.7350e-1 eps_prop=+1.11e-16 nodes def=1600 prop=413440 ([608, 680]/axis) closure_prop=[-2.7e-14,+7.3e-14] t_def=4.40e-5s t_prop=5.53e-2s
+POS2D j=7 means=[151.3643, 102.9251] sig=[2.0, 1.0] eps_def=-1.2036e0 eps_prop=+6.66e-16 nodes def=1600 prop=418880 ([616, 680]/axis) closure_prop=[-3.4e-14,+5.5e-14] t_def=9.16e-5s t_prop=5.66e-2s
+POS2D j=8 means=[157.4258, 112.567] sig=[2.0, 1.0] eps_def=+6.9167e-1 eps_prop=+1.22e-15 nodes def=1600 prop=413440 ([608, 680]/axis) closure_prop=[-2.8e-14,+4.4e-15] t_def=9.26e-5s t_prop=5.77e-2s
+POS2D j=9 means=[151.6059, 85.7229] sig=[2.0, 1.0] eps_def=+5.4472e-1 eps_prop=+1.22e-15 nodes def=1600 prop=418880 ([616, 680]/axis) closure_prop=[-2.7e-14,+4.7e-14] t_def=9.69e-5s t_prop=5.75e-2s
+POS2D j=10 means=[154.3369, 101.2853] sig=[2.0, 1.0] eps_def=+8.3198e-1 eps_prop=+8.88e-16 nodes def=1600 prop=413440 ([608, 680]/axis) closure_prop=[-3.5e-14,+1.2e-14] t_def=4.44e-5s t_prop=6.24e-2s
+POS2D j=11 means=[153.6176, 117.9117] sig=[2.0, 1.0] eps_def=+3.8946e-1 eps_prop=+4.44e-16 nodes def=1600 prop=413440 ([608, 680]/axis) closure_prop=[-3.4e-14,+1.5e-14] t_def=1.05e-4s t_prop=5.69e-2s
+POS2D j=12 means=[142.0646, 96.2538] sig=[2.0, 1.0] eps_def=-1.8822e0 eps_prop=+1.22e-15 nodes def=1600 prop=413440 ([608, 680]/axis) closure_prop=[-2.8e-14,+8.2e-15] t_def=4.33e-5s t_prop=6.56e-2s
+POS2D j=13 means=[145.0351, 88.0087] sig=[2.0, 1.0] eps_def=+1.6499e-1 eps_prop=+4.44e-16 nodes def=1600 prop=413440 ([608, 680]/axis) closure_prop=[-2.2e-14,+2.7e-15] t_def=4.32e-5s t_prop=6.50e-2s
+POS2D j=14 means=[144.7368, 107.412] sig=[2.0, 1.0] eps_def=+9.7680e-1 eps_prop=+4.44e-16 nodes def=1600 prop=413440 ([608, 680]/axis) closure_prop=[-3.2e-14,+2.4e-15] t_def=4.27e-5s t_prop=5.97e-2s
+POS2D j=15 means=[155.7474, 114.3504] sig=[2.0, 1.0] eps_def=+4.9035e-1 eps_prop=+6.66e-16 nodes def=1600 prop=413440 ([608, 680]/axis) closure_prop=[-3.8e-14,-2.7e-14] t_def=4.17e-5s t_prop=6.32e-2s
+POS2D j=16 means=[157.3599, 109.1992] sig=[2.0, 1.0] eps_def=-5.9570e-2 eps_prop=+1.11e-15 nodes def=1600 prop=413440 ([608, 680]/axis) closure_prop=[-2.4e-14,+1.5e-14] t_def=1.17e-4s t_prop=6.11e-2s
+POS2D j=17 means=[149.4687, 113.2191] sig=[2.0, 1.0] eps_def=+8.9226e-1 eps_prop=-2.22e-16 nodes def=1600 prop=418880 ([616, 680]/axis) closure_prop=[-1.9e-14,-7.1e-15] t_def=9.23e-5s t_prop=5.96e-2s
+POS2D j=18 means=[147.7354, 117.1211] sig=[2.0, 1.0] eps_def=+2.2475e-2 eps_prop=+1.11e-16 nodes def=1600 prop=418880 ([616, 680]/axis) closure_prop=[-3.4e-14,-3.9e-15] t_def=4.27e-5s t_prop=6.58e-2s
+POS2D j=19 means=[150.3962, 104.3484] sig=[2.0, 1.0] eps_def=-1.2779e0 eps_prop=+1.22e-15 nodes def=1600 prop=418880 ([616, 680]/axis) closure_prop=[-2.9e-14,-2.9e-14] t_def=5.66e-5s t_prop=5.68e-2s
+WORST2D eps_def=-1.8822e0 means=[142.06455813758348, 96.25381884082366]
+LIM2D Beff=1e2 Z=1 eps=-1.8822e0 rhatA=1.594e1 med ref=2.130391 lib=19.274313 prop=2.130391 | rel(lib/ref-1)%=[+1490.609,+1118.499,+804.731,+576.782,+431.743] rel(prop/ref-1)max=1.4e-10 mine_def_vs_lib=3.0e-9 t_lib=0.03s t_prop_limits=6.06s ref_nodes=[712, 776]
+LIM2D Beff=1e4 Z=1 eps=-1.8822e0 rhatA=1.594e2 med ref=1.977037 lib=162.580449 prop=1.977037 | rel(lib/ref-1)%=[+14979.309,+11259.383,+8123.438,+5846.195,+4398.192] rel(prop/ref-1)max=5.7e-8 mine_def_vs_lib=1.9e-8 t_lib=0.04s t_prop_limits=5.49s ref_nodes=[712, 776]

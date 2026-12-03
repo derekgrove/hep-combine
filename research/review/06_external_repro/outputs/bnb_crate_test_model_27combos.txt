@@ -1,0 +1,59 @@
+==================== audit: crate test model 3 cat x 3 pdf, all free ====================
+slots = 3, total combinations = 27
+constraint shares k_j = [3]; formula shares = []
+fixed_channels_lb = 0.000000  (per non-discrete channel: [])
+would fall back to Exhaustive (non-converged fixed-channel bound / >64 local combos): false
+group channel 1 slots [1] spread 14.120210
+    local [1]: lb =    -174.155761 (raw -175.155761 + pen 1.00) converged=true
+    local [0]: lb =    -160.052904 (raw -160.552904 + pen 0.50) converged=true
+    local [2]: lb =    -160.035551 (raw -160.535551 + pen 0.50) converged=true
+group channel 2 slots [2] spread 0.472896
+    local [1]: lb =    -183.411160 (raw -184.411160 + pen 1.00) converged=true
+    local [2]: lb =    -183.080623 (raw -183.580623 + pen 0.50) converged=true
+    local [0]: lb =    -182.938264 (raw -183.438264 + pen 0.50) converged=true
+group channel 0 slots [0] spread 0.189184
+    local [0]: lb =    -185.270744 (raw -185.770744 + pen 0.50) converged=true
+    local [2]: lb =    -185.203723 (raw -185.703723 + pen 0.50) converged=true
+    local [1]: lb =    -185.081560 (raw -186.081560 + pen 1.00) converged=true
+combo              L(k) bound       F_exh(k)       F_ref(k)    L - F_ref  note
+[0,0,0]           -528.261912    -527.329258    -527.329258    -9.327e-1  
+[0,0,1]           -528.734808    -527.892568    -527.892568    -8.422e-1  
+[0,0,2]           -528.404271    -527.592918    -527.592918    -8.114e-1  
+[0,1,0]           -542.364769    -542.129907    -542.129907    -2.349e-1  
+[0,1,1]           -542.837665    -542.648904    -542.648904    -1.888e-1  
+[0,1,2]           -542.507129    -542.338098    -542.338098    -1.690e-1  
+[0,2,0]           -528.244559    -527.280967    -527.280967    -9.636e-1  
+[0,2,1]           -528.717455    -527.845525    -527.845525    -8.719e-1  
+[0,2,2]           -528.386919    -527.546083    -527.546083    -8.408e-1  
+[1,0,0]           -528.072728    -527.139448    -527.139448    -9.333e-1  
+[1,0,1]           -528.545624    -527.702406    -527.702406    -8.432e-1  
+[1,0,2]           -528.215088    -527.402700    -527.402700    -8.124e-1  
+[1,1,0]           -542.175585    -541.949695    -541.949695    -2.259e-1  
+[1,1,1]           -542.648481    -542.467686    -542.467686    -1.808e-1  
+[1,1,2]           -542.317945    -542.156540    -542.156540    -1.614e-1  
+[1,2,0]           -528.055376    -527.091018    -527.091018    -9.644e-1  
+[1,2,1]           -528.528272    -527.655240    -527.655240    -8.730e-1  
+[1,2,2]           -528.197735    -527.355746    -527.355746    -8.420e-1  
+[2,0,0]           -528.194890    -527.262412    -527.262412    -9.325e-1  
+[2,0,1]           -528.667786    -527.829960    -527.829960    -8.378e-1  
+[2,0,2]           -528.337250    -527.530998    -527.530998    -8.063e-1  
+[2,1,0]           -542.297748    -542.001905    -542.001905    -2.958e-1  
+[2,1,1]           -542.770644    -542.525523    -542.525523    -2.451e-1  
+[2,1,2]           -542.440107    -542.216263    -542.216263    -2.238e-1  
+[2,2,0]           -528.177538    -527.215725    -527.215725    -9.618e-1  
+[2,2,1]           -528.650434    -527.784505    -527.784505    -8.659e-1  
+[2,2,2]           -528.319897    -527.485733    -527.485733    -8.342e-1  
+bound violations (L(k) - F_ref(k) > 1e-4): 0 of 27 ; max (L - F_ref) = -1.614046e-1
+replayed DFS decisions (in order):
+    EVAL  [0,1,1]        lower_bound -542.837665  -> penalized NLL -542.648904
+    EVAL  [2,1,1]        lower_bound -542.770644  -> penalized NLL -542.525523
+    PRUNE [1,1,1]        lower_bound -542.648481 - 1e-4 > best_pen -542.648904
+    PRUNE [*,1,2]        lower_bound -542.507129 - 1e-4 > best_pen -542.648904
+    PRUNE [*,1,0]        lower_bound -542.364769 - 1e-4 > best_pen -542.648904
+    PRUNE [*,0,*]        lower_bound -528.734808 - 1e-4 > best_pen -542.648904
+    PRUNE [*,2,*]        lower_bound -528.717455 - 1e-4 > best_pen -542.648904
+copied bound + DFS reproduces the crate's BranchAndBound evaluation set exactly: true
+Exhaustive      : winner [0,1,1] [exp / bern2 / bern2] pen_nll = -542.648904  evaluated 27/27
+BranchAndBound  : winner [0,1,1] [exp / bern2 / bern2] pen_nll = -542.648904  evaluated 2/27
+B&B - Exhaustive penalized NLL = +0.000000e0  (same winner)
+BMA weight of the exhaustive winner: Exhaustive 0.158060, BranchAndBound 0.530806;  BMA free energy: Exhaustive -544.493687, BranchAndBound -543.282263

@@ -1,0 +1,20 @@
+# combine-fit-noplots diagnostics bb.txt --out out_bb --no-plots
+RegionName BinNumber bprefit bprefit_err bpostfit bpostfit_err data data_err
+ch 1 100 14.1421 100 10.8012 100 10.5214
+
+# diagnostics expl.txt (explicit shape nuisance)
+RegionName BinNumber bprefit bprefit_err bpostfit bpostfit_err data data_err
+ch 1 100 14.1659 100 8.16953 100 10.5214
+
+# diagnostics bb.txt --toys 4000 (fit_b/fit_s total)
+fit_b [100.0, 8.158389505598178]
+fit_s [100.0, 12.768709373039053]
+
+# T=3 variant
+RegionName BinNumber bprefit bprefit_err bpostfit bpostfit_err data data_err
+ch 1 100 10.4403 100 7.77239 100 10.5214
+
+# reference (ext_p0diag_a_reference.py)
+fit_b (theta,x): exact-linear sigma = 8.1650; tool formula = 10.8012 (+32.3%); MC (full cov, nonlinear lnN) rms = 8.1878; marginal sd = [0.81649658]
+fit_s (r,theta,x): exact-linear sigma = 10.0000; tool formula = 15.8114 (+58.1%); MC (full cov, nonlinear lnN) rms = 10.0397; marginal sd = [17.32050808  1.        ]
+# postfit-shapes bb.txt: ch_fit_b/TotalProcs err 10.8012345, ch_fit_s/TotalProcs err 15.81138845

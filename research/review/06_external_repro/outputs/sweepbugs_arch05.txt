@@ -1,0 +1,40 @@
+# REV-ARCH-05 runs (combine-fit-noplots, RAYON_NUM_THREADS=2)
+
+## (i) wildcard matcher: `rp rateParam ch <pattern> 1 [0,5]`, process name = 40 x 'a', pattern = ('*a' x k) + '*b'
+## command: combine-fit-noplots summary wc<k>.txt   (wall time includes ~0.4 s start-up)
+k=6: 0.52 s; combine-fit: wc6.txt:11: rateParam rp with process '*a*a*a*a*a*a*b' bin 'ch' doesn't match anything
+k=8: 1.54 s; ... doesn't match anything
+k=10: 11.27 s; ... doesn't match anything
+k=12: >30 s, killed
+
+## (ii) formula nesting: rateParam formula, command combine-fit-noplots summary deep.txt (mk_deep_formula.py <depth> <kind>)
+paren (bisection 1000..100000): depth 3125 exit 0; depth 3319 exit 134 "fatal runtime error: stack overflow, aborting"
+neg ('-' x d '@0'): 3000 exit 0; 20000 exit 134; 100000 exit 134
+func ('exp(' x d): 2000 exit 0; 3000 exit 0
+pow ('@0' + '^1' x d): 3000 exit 0; 100000 exit 134
+combine-fit-noplots fit deep.txt (paren): depth 500/1000/2000/3000 all exit 0
+
+## container parsers (ext_sweepbugs_depth <kind> <depth>, nested arrays)
+toml  depth 50: Err(unknown top-level declarative workspace key 'x'); depth 100 and 100000: Err(TOML parse error at line 1, column 85 ...)  [no crash]
+djson depth 100: Err(unknown top-level key); 1000 and 100000: Err(... recursion limit exceeded at line 1 column 133)
+hs3   depth 100: Ok; 1000 and 100000: Err(failed to parse HS3 JSON: recursion limit exceeded at line 1 column 133)
+
+## selector / --setParameters
+combine -M MultiDimFit ok.txt --setParameters "rgx{(((...r...)))}=1" depth 300 and 100000: exit 1, "invalid regex" (regex nest limit)
+combine -M MultiDimFit ok.txt --freezeParameters "var{{{...r...}}}" depth 300 and 100000: exit 1, clean error
+
+## (iii) CLI bad-input probes (card ok.txt), exit code, any 'panicked' in output
+[1] fit ok.txt --fix nosuch=0 :: no panic
+[1] fit ok.txt --freeze nosuch :: no panic
+[1] combine -M MultiDimFit ok.txt --redefineSignalPOIs nosuch :: no panic
+[1] combine -M MultiDimFit ok.txt -P nosuch --algo grid --points 3 :: no panic
+[1] combine -M FitDiagnostics ok.txt --setParameters r= :: no panic
+[1] combine -M AsymptoticLimits ok.txt --rMin 5 --rMax 1 :: no panic
+[0] combine -M MultiDimFit ok.txt --algo grid --points 0 :: no panic
+[1] combine -M HybridNew ok.txt -T 0 --singlePoint 1 :: no panic
+[1] scan ok.txt --points 0 :: no panic
+[1] fast-scan ok.txt --points 1 :: no panic
+[0] pulls ok.txt --top 0 :: no panic
+[1] breakdown ok.txt --groups nosuch :: no panic
+[1] combine -M Significance ok.txt --freezeParameters allConstrainedNuisances,r :: no panic
+[1] combine -M MultiDimFit ok.txt --algo grid --points 5 --setParameterRanges r=1,1 :: no panic

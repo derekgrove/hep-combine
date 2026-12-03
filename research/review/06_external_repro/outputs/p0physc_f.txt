@@ -1,0 +1,45 @@
+### combine-cards A=f_sr.txt B=f_other.txt
+imax 2  number of channels
+jmax 2  number of backgrounds
+kmax 2  number of nuisance parameters
+----------------------------------------------------------------------------------------------------
+bin           A      B    
+observation   3      10   
+----------------------------------------------------------------------------------------------------
+bin         A     A     B     B   
+process     sig   bkg   sig   bkg2
+process     0     1     0     2   
+rate        2     0     1     9   
+----------------------------------------------------------------------------------------------------
+lumi  lnN   1.05  -     1.05  -   
+cr  gmN  0  -     0.5   -     -   
+### combine-cards --no-prune
+imax 2  number of channels
+jmax 2  number of backgrounds
+kmax 3  number of nuisance parameters
+----------------------------------------------------------------------------------------------------
+bin           A      B    
+observation   3      10   
+----------------------------------------------------------------------------------------------------
+bin         A     A     B     B   
+process     sig   bkg   sig   bkg2
+process     0     1     0     2   
+rate        2     0     1     9   
+----------------------------------------------------------------------------------------------------
+tf  lnN     -     1.2   -     -   
+lumi  lnN   1.05  -     1.05  -   
+cr  gmN  0  -     0.5   -     -   
+### combine-cards Z=f_zero.txt B=f_other.txt
+imax 2  number of channels
+jmax 3  number of backgrounds
+kmax 1  number of nuisance parameters
+----------------------------------------------------------------------------------------------------
+bin           Z      B    
+observation   5      10   
+----------------------------------------------------------------------------------------------------
+bin         Z     Z     Z     B     B   
+process     sig   bkg   zb    sig   bkg2
+process     0     1     2     0     3   
+rate        1     4     0     1     9   
+----------------------------------------------------------------------------------------------------
+lumi  lnN   -     -     -     1.05  -   

@@ -1,0 +1,16 @@
+== combine-fit-noplots combine -M FitDiagnostics cardA.txt
+>>> Random number generator seed is 123456
+>>> Method used is FitDiagnostics
+combine: $CHANNEL.root: I/O error: No such file or directory (os error 2)
+== combine-fit-noplots combine -M FitDiagnostics cardB.txt
+>>> Random number generator seed is 123456
+>>> Method used is FitDiagnostics
+combine: jes: non-positive integral for sig in ch
+== combine-fit-noplots combine -M FitDiagnostics cardC.txt
+>>> Random number generator seed is 123456
+>>> Method used is FitDiagnostics
+combine: jes_a: no Up/Down histograms for bkg in ch
+== combine-fit-noplots combine -M FitDiagnostics cardD.txt
+
+ --- FitDiagnostics ---
+Best fit r: 0  -0/+1.89143  (68% CL)

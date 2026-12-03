@@ -1,0 +1,11 @@
+imax 1
+jmax 1
+kmax 0
+------
+bin chA
+observation 30
+------
+bin chA chA
+process ggH_htt_0J_PTH_0_10 bkg
+process 0 1
+rate 10 20

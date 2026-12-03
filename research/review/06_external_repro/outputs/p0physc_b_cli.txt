@@ -1,0 +1,4 @@
+== b_lnU MultiDimFit singles --freezeParameters allConstrainedNuisances -v 1
+   r :    +1.000   -0.934/+1.068 (68%)
+== b_rp MultiDimFit singles --freezeParameters allConstrainedNuisances -v 1
+   r :    +1.000   -1.000/+1.135 (68%)

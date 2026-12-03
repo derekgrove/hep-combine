@@ -1,0 +1,57 @@
+## pyscan (independent Python RooRealVar scan) vs Rust, 4 files
+OK  f02/simple-shapes-RooDataHist.root [w;1] ROOT 5.27.6: ws_v7 coll_v1 absarg_v[4] owned=7 vars=1(const=0) cats=0 pdfs=6 funcs=0 other=[] census_classes=12 census_objs=98
+OK  f20/parametric-analysis-datacard-input.root [w;1] ROOT 6.22.9: ws_v8 coll_v3 absarg_v[7] owned=7 vars=5(const=1) cats=0 pdfs=2 funcs=0 other=[] census_classes=9 census_objs=20
+OK  f28/shapes_RooMultiPdf.root [w45;1] ROOT 6.30.7: ws_v8 coll_v3 absarg_v[9] owned=59 vars=4(const=1) cats=0 pdfs=5 funcs=50 other=[] census_classes=9 census_objs=198
+OK  f28/shapes_RooMultiPdf.root [w46;1] ROOT 6.30.7: ws_v8 coll_v3 absarg_v[9] owned=44 vars=21(const=1) cats=1 pdfs=12 funcs=10 other=[] census_classes=17 census_objs=81
+OK  f28/shapes_RooMultiPdf.root [w47;1] ROOT 6.30.7: ws_v8 coll_v3 absarg_v[9] owned=59 vars=4(const=1) cats=0 pdfs=5 funcs=50 other=[] census_classes=9 census_objs=198
+OK  f28/shapes_RooMultiPdf.root [w48;1] ROOT 6.30.7: ws_v8 coll_v3 absarg_v[9] owned=38 vars=18(const=1) cats=1 pdfs=12 funcs=7 other=[] census_classes=18 census_objs=76
+OK  f28/shapes_RooMultiPdf.root [w49;1] ROOT 6.30.7: ws_v8 coll_v3 absarg_v[9] owned=59 vars=4(const=1) cats=0 pdfs=5 funcs=50 other=[] census_classes=9 census_objs=198
+OK  f28/shapes_RooMultiPdf.root [w50;1] ROOT 6.30.7: ws_v8 coll_v3 absarg_v[9] owned=38 vars=18(const=1) cats=1 pdfs=12 funcs=7 other=[] census_classes=17 census_objs=72
+OK  f28/shapes_RooMultiPdf.root [w51;1] ROOT 6.30.7: ws_v8 coll_v3 absarg_v[9] owned=59 vars=4(const=1) cats=0 pdfs=5 funcs=50 other=[] census_classes=9 census_objs=198
+OK  f28/shapes_RooMultiPdf.root [w52;1] ROOT 6.30.7: ws_v8 coll_v3 absarg_v[9] owned=38 vars=18(const=1) cats=1 pdfs=12 funcs=7 other=[] census_classes=17 census_objs=72
+OK  f28/shapes_RooMultiPdf.root [w53;1] ROOT 6.30.7: ws_v8 coll_v3 absarg_v[9] owned=59 vars=4(const=1) cats=0 pdfs=5 funcs=50 other=[] census_classes=9 census_objs=198
+OK  f28/shapes_RooMultiPdf.root [w54;1] ROOT 6.30.7: ws_v8 coll_v3 absarg_v[9] owned=38 vars=18(const=1) cats=1 pdfs=12 funcs=7 other=[] census_classes=17 census_objs=72
+OK  f08/hgg_8cats.inputbkg.root [wbkg;1] ROOT 5.27.6: ws_v7 coll_v1 absarg_v[4] owned=68 vars=28(const=0) cats=1 pdfs=20 funcs=19 other=[] census_classes=29 census_objs=484
+TOTAL {'files': 4, 'ws': 13, 'ws_ok': 13, 'vars': 147, 'var_mismatch': 0, 'count_mismatch': 0, 'name_mismatch': 0, 'const_true': 11}
+
+## byte search of Rust-decoded arrays in uproot-decompressed payloads
+== f20
+dataset data_obs.m: n=567 found=yes as >d hits=1 int32_before=[567]
+TOTAL arrays=1 found_contiguous=1
+== f28_w46
+data_hist data_cat0_ggh.weights: n=800 found=yes as >d hits=1 int32_before=[257]
+TOTAL arrays=1 found_contiguous=1
+== f08
+dataset data_cat7.CMS_hgg_mass: n=1687 found=NO as None hits=0 int32_before=[]
+dataset data_combcat.CMS_hgg_mass: n=8057 found=NO as None hits=0 int32_before=[]
+data_hist databinned_cat0.weights: n=120 found=yes as >d hits=2 int32_before=[257, 1]
+data_hist databinned_cat1.weights: n=120 found=yes as >d hits=2 int32_before=[257, 1]
+data_hist databinned_cat2.weights: n=120 found=yes as >d hits=2 int32_before=[257, 1]
+data_hist databinned_cat3.weights: n=120 found=yes as >d hits=2 int32_before=[257, 1]
+data_hist databinned_cat4.weights: n=120 found=yes as >d hits=2 int32_before=[257, 1]
+data_hist databinned_cat5.weights: n=120 found=yes as >d hits=2 int32_before=[257, 1]
+data_hist databinned_cat6.weights: n=120 found=yes as >d hits=2 int32_before=[257, 1]
+data_hist databinned_cat7.weights: n=120 found=yes as >d hits=2 int32_before=[257, 1]
+data_hist databinned_combcat.weights: n=120 found=yes as >d hits=2 int32_before=[257, 1]
+TOTAL arrays=18 found_contiguous=12
+== f02
+data_hist data_obs.weights: n=10 found=yes as >d hits=2 int32_before=[257, 1]
+data_hist data_sig.weights: n=10 found=yes as >d hits=2 int32_before=[257, 1]
+data_hist hbackground.weights: n=10 found=yes as >d hits=1 int32_before=[257]
+data_hist hbackground_alphaDown.weights: n=10 found=yes as >d hits=1 int32_before=[257]
+data_hist hbackground_alphaUp.weights: n=10 found=yes as >d hits=1 int32_before=[257]
+data_hist hsignal.weights: n=10 found=yes as >d hits=1 int32_before=[257]
+data_hist hsignal_sigmaDown.weights: n=10 found=yes as >d hits=1 int32_before=[257]
+data_hist hsignal_sigmaUp.weights: n=10 found=yes as >d hits=1 int32_before=[257]
+TOTAL arrays=8 found_contiguous=8
+
+## f08 (ROOT 5.27/06) inline-TTree datasets: contiguous-run coverage + histogram vs RooDataHist
+data_cat0: n=479 num_entries=479 covered_by_contiguous_runs=[479] | histogram(rust column) vs databinned_cat0: max|diff|=0 sums 479 vs 479.0
+data_cat1: n=637 num_entries=637 covered_by_contiguous_runs=[501, 136] | histogram(rust column) vs databinned_cat1: max|diff|=0 sums 637 vs 637.0
+data_cat2: n=358 num_entries=358 covered_by_contiguous_runs=[358] | histogram(rust column) vs databinned_cat2: max|diff|=0 sums 358 vs 358.0
+data_cat3: n=486 num_entries=486 covered_by_contiguous_runs=[486] | histogram(rust column) vs databinned_cat3: max|diff|=0 sums 486 vs 486.0
+data_cat4: n=1284 num_entries=1284 covered_by_contiguous_runs=[501, 501, 282] | histogram(rust column) vs databinned_cat4: max|diff|=0 sums 1284 vs 1284.0
+data_cat5: n=1945 num_entries=1945 covered_by_contiguous_runs=[501, 501, 501, 442] | histogram(rust column) vs databinned_cat5: max|diff|=0 sums 1945 vs 1945.0
+data_cat6: n=1181 num_entries=1181 covered_by_contiguous_runs=[501, 501, 179] | histogram(rust column) vs databinned_cat6: max|diff|=0 sums 1181 vs 1181.0
+data_cat7: n=1687 num_entries=1687 covered_by_contiguous_runs=[501, 501, 501, 184] | histogram(rust column) vs databinned_cat7: max|diff|=0 sums 1687 vs 1687.0
+data_combcat: n=8057 num_entries=8057 covered_by_contiguous_runs=[501, 501, 501, 501, 501, 501, 501, 501, 501, 501, 501, 501, 501, 501, 501, 501, 41] | histogram(rust column) vs databinned_combcat: max|diff|=0 sums 8057 vs 8057.0

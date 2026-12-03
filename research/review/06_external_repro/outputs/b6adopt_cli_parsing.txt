@@ -1,0 +1,523 @@
+=== [base] $ combine-fit combine -M AsymptoticLimits count.txt
+exit=0
+--- stdout (last 6 lines)
+Observed Limit: r < 4.5728
+Expected  2.5%: r < 0.9618
+Expected 16.0%: r < 1.3374
+Expected 50.0%: r < 1.9816
+Expected 84.0%: r < 3.0106
+Expected 97.5%: r < 4.4172
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.AsymptoticLimits.mH120.root 
+=== [prefix_nam] $ combine-fit combine -M AsymptoticLimits count.txt --nam Foo
+exit=1
+--- stdout (last 6 lines)
+--- stderr (last 4 lines)
+combine: --nam: not supported; stopping rather than ignoring it
+--- files: 
+=== [prefix_meth] $ combine-fit combine --meth AsymptoticLimits count.txt
+exit=1
+--- stdout (last 6 lines)
+--- stderr (last 4 lines)
+combine: --meth: not supported; stopping rather than ignoring it
+--- files: 
+=== [prefix_ambig] $ combine-fit combine -M AsymptoticLimits count.txt --set r=1
+exit=1
+--- stdout (last 6 lines)
+--- stderr (last 4 lines)
+combine: --set: not supported; stopping rather than ignoring it
+--- files: 
+=== [prefix_freezePar] $ combine-fit combine -M AsymptoticLimits count.txt --freezePar bkgsys
+exit=1
+--- stdout (last 6 lines)
+--- stderr (last 4 lines)
+combine: --freezePar: not supported; stopping rather than ignoring it
+--- files: 
+=== [eq_mass] $ combine-fit combine -M AsymptoticLimits count.txt --mass=125
+exit=0
+--- stdout (last 6 lines)
+Observed Limit: r < 4.5728
+Expected  2.5%: r < 0.9618
+Expected 16.0%: r < 1.3374
+Expected 50.0%: r < 1.9816
+Expected 84.0%: r < 3.0106
+Expected 97.5%: r < 4.4172
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.AsymptoticLimits.mH125.root 
+=== [sp_mass] $ combine-fit combine -M AsymptoticLimits count.txt --mass 125
+exit=0
+--- stdout (last 6 lines)
+Observed Limit: r < 4.5728
+Expected  2.5%: r < 0.9618
+Expected 16.0%: r < 1.3374
+Expected 50.0%: r < 1.9816
+Expected 84.0%: r < 3.0106
+Expected 97.5%: r < 4.4172
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.AsymptoticLimits.mH125.root 
+=== [att_m125] $ combine-fit combine -M AsymptoticLimits count.txt -m125
+exit=0
+--- stdout (last 6 lines)
+Observed Limit: r < 4.5728
+Expected  2.5%: r < 0.9618
+Expected 16.0%: r < 1.3374
+Expected 50.0%: r < 1.9816
+Expected 84.0%: r < 3.0106
+Expected 97.5%: r < 4.4172
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.AsymptoticLimits.mH125.root 
+=== [att_m_eq] $ combine-fit combine -M AsymptoticLimits count.txt -m=125
+exit=1
+--- stdout (last 6 lines)
+--- stderr (last 4 lines)
+combine: the argument ('=125') for option '--mass' is invalid
+--- files: 
+=== [att_MAsym] $ combine-fit combine -MAsymptoticLimits count.txt
+exit=0
+--- stdout (last 6 lines)
+Observed Limit: r < 4.5728
+Expected  2.5%: r < 0.9618
+Expected 16.0%: r < 1.3374
+Expected 50.0%: r < 1.9816
+Expected 84.0%: r < 3.0106
+Expected 97.5%: r < 4.4172
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.AsymptoticLimits.mH120.root 
+=== [att_n_eq] $ combine-fit combine -M AsymptoticLimits count.txt -n=x
+exit=0
+--- stdout (last 6 lines)
+Observed Limit: r < 4.5728
+Expected  2.5%: r < 0.9618
+Expected 16.0%: r < 1.3374
+Expected 50.0%: r < 1.9816
+Expected 84.0%: r < 3.0106
+Expected 97.5%: r < 4.4172
+--- stderr (last 4 lines)
+--- files: higgsCombine=x.AsymptoticLimits.mH120.root 
+=== [neg_t] $ combine-fit combine -M AsymptoticLimits count.txt -t -1
+exit=0
+--- stdout (last 6 lines)
+Observed Limit: r < 1.9352
+Expected  2.5%: r < 0.9361
+Expected 16.0%: r < 1.3035
+Expected 50.0%: r < 1.9352
+Expected 84.0%: r < 2.9473
+Expected 97.5%: r < 4.3349
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.AsymptoticLimits.mH120.root 
+=== [neg_rmin] $ combine-fit combine -M AsymptoticLimits count.txt --rMin -5
+exit=0
+--- stdout (last 6 lines)
+Observed Limit: r < 4.5728
+Expected  2.5%: r < 0.9618
+Expected 16.0%: r < 1.3374
+Expected 50.0%: r < 1.9816
+Expected 84.0%: r < 3.0106
+Expected 97.5%: r < 4.4172
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.AsymptoticLimits.mH120.root 
+=== [neg_rmin_eq] $ combine-fit combine -M AsymptoticLimits count.txt --rMin=-5
+exit=0
+--- stdout (last 6 lines)
+Observed Limit: r < 4.5728
+Expected  2.5%: r < 0.9618
+Expected 16.0%: r < 1.3374
+Expected 50.0%: r < 1.9816
+Expected 84.0%: r < 3.0106
+Expected 97.5%: r < 4.4172
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.AsymptoticLimits.mH120.root 
+=== [neg_m] $ combine-fit combine -M AsymptoticLimits count.txt -m -5
+exit=0
+--- stdout (last 6 lines)
+Observed Limit: r < 4.5728
+Expected  2.5%: r < 0.9618
+Expected 16.0%: r < 1.3374
+Expected 50.0%: r < 1.9816
+Expected 84.0%: r < 3.0106
+Expected 97.5%: r < 4.4172
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.AsymptoticLimits.mH-5.root 
+=== [rep_m] $ combine-fit combine -M AsymptoticLimits count.txt -m 125 -m 130
+exit=1
+--- stdout (last 6 lines)
+--- stderr (last 4 lines)
+combine: option '--mass' cannot be specified more than once
+--- files: 
+=== [rep_card] $ combine-fit combine -M AsymptoticLimits count.txt count.txt
+exit=1
+--- stdout (last 6 lines)
+--- stderr (last 4 lines)
+combine: option '--datacard' cannot be specified more than once
+--- files: 
+=== [card_first] $ combine-fit combine count.txt -M AsymptoticLimits -m 125
+exit=0
+--- stdout (last 6 lines)
+Observed Limit: r < 4.5728
+Expected  2.5%: r < 0.9618
+Expected 16.0%: r < 1.3374
+Expected 50.0%: r < 1.9816
+Expected 84.0%: r < 3.0106
+Expected 97.5%: r < 4.4172
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.AsymptoticLimits.mH125.root 
+=== [dashdash] $ combine-fit combine -M AsymptoticLimits -m 125 -- count.txt
+exit=0
+--- stdout (last 6 lines)
+Observed Limit: r < 4.5728
+Expected  2.5%: r < 0.9618
+Expected 16.0%: r < 1.3374
+Expected 50.0%: r < 1.9816
+Expected 84.0%: r < 3.0106
+Expected 97.5%: r < 4.4172
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.AsymptoticLimits.mH125.root 
+=== [dashdash_opt] $ combine-fit combine -M AsymptoticLimits -- count.txt -m 125
+exit=1
+--- stdout (last 6 lines)
+--- stderr (last 4 lines)
+combine: option '--datacard' cannot be specified more than once
+--- files: 
+=== [d_flag] $ combine-fit combine -M AsymptoticLimits -d count.txt
+exit=0
+--- stdout (last 6 lines)
+Observed Limit: r < 4.5728
+Expected  2.5%: r < 0.9618
+Expected 16.0%: r < 1.3374
+Expected 50.0%: r < 1.9816
+Expected 84.0%: r < 3.0106
+Expected 97.5%: r < 4.4172
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.AsymptoticLimits.mH120.root 
+=== [case_MASS] $ combine-fit combine -M AsymptoticLimits count.txt --MASS 125
+exit=1
+--- stdout (last 6 lines)
+--- stderr (last 4 lines)
+combine: --MASS: not supported; stopping rather than ignoring it
+--- files: 
+=== [case_method] $ combine-fit combine -M asymptoticlimits count.txt
+exit=1
+--- stdout (last 6 lines)
+ <<< Combine >>> 
+ <<< combine-fit 0.6.0, Combine v11.1.0 command line >>>
+>>> Random number generator seed is 123456
+>>> Method used is asymptoticlimits
+--- stderr (last 4 lines)
+combine: -M asymptoticlimits: not supported yet
+--- files: 
+=== [case_rmin] $ combine-fit combine -M AsymptoticLimits count.txt --rmin 0
+exit=1
+--- stdout (last 6 lines)
+--- stderr (last 4 lines)
+combine: --rmin: not supported; stopping rather than ignoring it
+--- files: 
+=== [sw_saveToys] $ combine-fit combine -M GenerateOnly count.txt -t 1 --saveToys
+exit=0
+--- stdout (last 6 lines)
+>>> Random number generator seed is 123456
+>>> Method used is GenerateOnly
+
+ --- GenerateOnly --- 
+Generated 1 toy(s) at r = 0 (seed = 123456)
+Saved toys to higgsCombineTest.GenerateOnly.mH120.123456.root.toys.json
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.GenerateOnly.mH120.123456.root higgsCombineTest.GenerateOnly.mH120.123456.root.toys.json 
+=== [sw_saveToys_eq] $ combine-fit combine -M GenerateOnly count.txt -t 1 --saveToys=1
+exit=1
+--- stdout (last 6 lines)
+--- stderr (last 4 lines)
+combine: option '--saveToys' does not take any arguments
+--- files: 
+=== [sw_saveToys_noToys] $ combine-fit combine -M AsymptoticLimits count.txt --saveToys
+exit=0
+--- stdout (last 6 lines)
+Observed Limit: r < 4.5728
+Expected  2.5%: r < 0.9618
+Expected 16.0%: r < 1.3374
+Expected 50.0%: r < 1.9816
+Expected 84.0%: r < 3.0106
+Expected 97.5%: r < 4.4172
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.AsymptoticLimits.mH120.root 
+=== [bool_uncapped_noval] $ combine-fit combine -M Significance --uncapped count.txt
+exit=0
+--- stdout (last 6 lines)
+ <<< combine-fit 0.6.0, Combine v11.1.0 command line >>>
+>>> Random number generator seed is 123456
+>>> Method used is Significance
+
+ -- Significance -- 
+Significance: 2.56629
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.Significance.mH120.root 
+=== [bool_uncapped_1] $ combine-fit combine -M Significance count.txt --uncapped 1
+exit=0
+--- stdout (last 6 lines)
+ <<< combine-fit 0.6.0, Combine v11.1.0 command line >>>
+>>> Random number generator seed is 123456
+>>> Method used is Significance
+
+ -- Significance -- 
+Significance: 2.56629
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.Significance.mH120.root 
+=== [bool_uncapped_true] $ combine-fit combine -M Significance count.txt --uncapped true
+exit=0
+--- stdout (last 6 lines)
+ <<< combine-fit 0.6.0, Combine v11.1.0 command line >>>
+>>> Random number generator seed is 123456
+>>> Method used is Significance
+
+ -- Significance -- 
+Significance: 2.56629
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.Significance.mH120.root 
+=== [bool_uncapped_yes_eq] $ combine-fit combine -M Significance count.txt --uncapped=yes
+exit=0
+--- stdout (last 6 lines)
+ <<< combine-fit 0.6.0, Combine v11.1.0 command line >>>
+>>> Random number generator seed is 123456
+>>> Method used is Significance
+
+ -- Significance -- 
+Significance: 2.56629
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.Significance.mH120.root 
+=== [bool_uncapped_on] $ combine-fit combine -M Significance count.txt --uncapped on
+exit=0
+--- stdout (last 6 lines)
+ <<< combine-fit 0.6.0, Combine v11.1.0 command line >>>
+>>> Random number generator seed is 123456
+>>> Method used is Significance
+
+ -- Significance -- 
+Significance: 2.56629
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.Significance.mH120.root 
+=== [bool_uncapped_TRUE] $ combine-fit combine -M Significance count.txt --uncapped TRUE
+exit=0
+--- stdout (last 6 lines)
+ <<< combine-fit 0.6.0, Combine v11.1.0 command line >>>
+>>> Random number generator seed is 123456
+>>> Method used is Significance
+
+ -- Significance -- 
+Significance: 2.56629
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.Significance.mH120.root 
+=== [bool_uncapped_last] $ combine-fit combine -M Significance count.txt --uncapped
+exit=0
+--- stdout (last 6 lines)
+ <<< combine-fit 0.6.0, Combine v11.1.0 command line >>>
+>>> Random number generator seed is 123456
+>>> Method used is Significance
+
+ -- Significance -- 
+Significance: 2.56629
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.Significance.mH120.root 
+=== [bool_uncapped_empty_eq] $ combine-fit combine -M Significance count.txt --uncapped=
+exit=1
+--- stdout (last 6 lines)
+--- stderr (last 4 lines)
+combine: the argument for option '--uncapped' should follow immediately after the equal sign
+--- files: 
+=== [pvalue_eq] $ combine-fit combine -M Significance count.txt --pvalue=1
+exit=1
+--- stdout (last 6 lines)
+--- stderr (last 4 lines)
+combine: option '--pvalue' does not take any arguments
+--- files: 
+=== [setpar_list] $ combine-fit combine -M MultiDimFit count.txt --setParameters r=1,bkgsys=0.5 --saveNLL
+exit=0
+--- stdout (last 6 lines)
+Doing initial fit: 
+
+ --- MultiDimFit ---
+best fit parameter values: 
+   r :    +2.333
+   nll0 = -16.9448, nll = -0.874032
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.MultiDimFit.mH120.root 
+=== [setpar_rep] $ combine-fit combine -M MultiDimFit count.txt --setParameters r=1 --setParameters bkgsys=0.5
+exit=1
+--- stdout (last 6 lines)
+--- stderr (last 4 lines)
+combine: option '--setParameters' cannot be specified more than once
+--- files: 
+=== [freeze_one] $ combine-fit combine -M MultiDimFit count.txt --freezeParameters bkgsys
+exit=0
+--- stdout (last 6 lines)
+>>> Method used is MultiDimFit
+Doing initial fit: 
+
+ --- MultiDimFit ---
+best fit parameter values: 
+   r :    +2.333
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.MultiDimFit.mH120.root 
+=== [freeze_rep] $ combine-fit combine -M MultiDimFit count.txt --freezeParameters bkgsys --freezeParameters r
+exit=1
+--- stdout (last 6 lines)
+--- stderr (last 4 lines)
+combine: option '--freezeParameters' cannot be specified more than once
+--- files: 
+=== [PO_rep] $ combine-fit combine -M AsymptoticLimits count.txt -P HiggsAnalysis.CombinedLimit.PhysicsModel:multiSignalModel --PO verbose --PO map=.*/sig:r[1,0,20]
+exit=0
+--- stdout (last 6 lines)
+Observed Limit: r < 4.5728
+Expected  2.5%: r < 0.9618
+Expected 16.0%: r < 1.3374
+Expected 50.0%: r < 1.9816
+Expected 84.0%: r < 3.0106
+Expected 97.5%: r < 4.4172
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.AsymptoticLimits.mH120.root 
+=== [PO_alone] $ combine-fit combine -M AsymptoticLimits count.txt --PO verbose
+exit=0
+--- stdout (last 6 lines)
+Observed Limit: r < 4.5728
+Expected  2.5%: r < 0.9618
+Expected 16.0%: r < 1.3374
+Expected 50.0%: r < 1.9816
+Expected 84.0%: r < 3.0106
+Expected 97.5%: r < 4.4172
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.AsymptoticLimits.mH120.root 
+=== [unknown] $ combine-fit combine -M AsymptoticLimits count.txt --fooBar 3
+exit=1
+--- stdout (last 6 lines)
+--- stderr (last 4 lines)
+combine: --fooBar: not supported; stopping rather than ignoring it
+--- files: 
+=== [unknown_sw] $ combine-fit combine -M AsymptoticLimits count.txt --fooBar
+exit=1
+--- stdout (last 6 lines)
+--- stderr (last 4 lines)
+combine: --fooBar: not supported; stopping rather than ignoring it
+--- files: 
+=== [help_h] $ combine-fit combine -h
+exit=0
+--- stdout (last 6 lines)
+  --saveWorkspace  --snapshotName NAME [--snapshotFile FILE] [--overrideSnapshotMass]
+  --trackParameters a,rgx{...}  --trackErrors a,rgx{...}  --keyword-value KEY=VAL
+  --cminDiscreteMinTol TOL  --X-rtd NAME[=value]  --X-assign-flatParam-prior
+
+The options of Combine's minimiser are read and change nothing here. What is not supported stops the run and
+says so. The README says what is read, what is refused and how each number compares with Combine's.
+--- stderr (last 4 lines)
+--- files: 
+=== [help_long] $ combine-fit combine --help
+exit=0
+--- stdout (last 6 lines)
+  --saveWorkspace  --snapshotName NAME [--snapshotFile FILE] [--overrideSnapshotMass]
+  --trackParameters a,rgx{...}  --trackErrors a,rgx{...}  --keyword-value KEY=VAL
+  --cminDiscreteMinTol TOL  --X-rtd NAME[=value]  --X-assign-flatParam-prior
+
+The options of Combine's minimiser are read and change nothing here. What is not supported stops the run and
+says so. The README says what is read, what is refused and how each number compares with Combine's.
+--- stderr (last 4 lines)
+--- files: 
+=== [help_M] $ combine-fit combine -M Significance -h
+exit=0
+--- stdout (last 6 lines)
+  --saveWorkspace  --snapshotName NAME [--snapshotFile FILE] [--overrideSnapshotMass]
+  --trackParameters a,rgx{...}  --trackErrors a,rgx{...}  --keyword-value KEY=VAL
+  --cminDiscreteMinTol TOL  --X-rtd NAME[=value]  --X-assign-flatParam-prior
+
+The options of Combine's minimiser are read and change nothing here. What is not supported stops the run and
+says so. The README says what is read, what is refused and how each number compares with Combine's.
+--- stderr (last 4 lines)
+--- files: 
+=== [nocard] $ combine-fit combine -M AsymptoticLimits
+exit=1
+--- stdout (last 6 lines)
+ <<< Combine >>> 
+ <<< combine-fit 0.6.0, Combine v11.1.0 command line >>>
+>>> Random number generator seed is 123456
+>>> Method used is AsymptoticLimits
+--- stderr (last 4 lines)
+combine: no datacard: combine -M <method> card.txt
+--- files: 
+=== [missing_card] $ combine-fit combine -M AsymptoticLimits nonexist.txt
+exit=1
+--- stdout (last 6 lines)
+ <<< Combine >>> 
+ <<< combine-fit 0.6.0, Combine v11.1.0 command line >>>
+>>> Random number generator seed is 123456
+>>> Method used is AsymptoticLimits
+--- stderr (last 4 lines)
+combine: nonexist.txt: No such file or directory (os error 2)
+--- files: 
+=== [bad_method] $ combine-fit combine -M Foo count.txt
+exit=1
+--- stdout (last 6 lines)
+ <<< Combine >>> 
+ <<< combine-fit 0.6.0, Combine v11.1.0 command line >>>
+>>> Random number generator seed is 123456
+>>> Method used is Foo
+--- stderr (last 4 lines)
+combine: -M Foo: not supported yet
+--- files: 
+=== [impl_t] $ combine-fit combine -M AsymptoticLimits count.txt -t
+exit=1
+--- stdout (last 6 lines)
+--- stderr (last 4 lines)
+combine: the required argument for option '--toys' is missing
+--- files: 
+=== [sw_useMinos0] $ combine-fit combine -M Significance count.txt --useMinos 0
+exit=0
+--- stdout (last 6 lines)
+ <<< combine-fit 0.6.0, Combine v11.1.0 command line >>>
+>>> Random number generator seed is 123456
+>>> Method used is Significance
+
+ -- Significance -- 
+Significance: 2.56629
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.Significance.mH120.root 
+=== [sw_initFromBonly1] $ combine-fit combine -M FitDiagnostics count.txt --initFromBonly 1
+exit=0
+--- stdout (last 6 lines)
+ <<< combine-fit 0.6.0, Combine v11.1.0 command line >>>
+>>> Random number generator seed is 123456
+>>> Method used is FitDiagnostics
+
+ --- FitDiagnostics ---
+Best fit r: 2.33333  -1.05987/+1.27737  (68% CL)
+--- stderr (last 4 lines)
+--- files: fitDiagnosticsTest.root higgsCombineTest.FitDiagnostics.mH120.root 
+=== [bool_do95_bare] $ combine-fit combine -M FitDiagnostics count.txt --do95
+exit=0
+--- stdout (last 6 lines)
+>>> Random number generator seed is 123456
+>>> Method used is FitDiagnostics
+
+ --- FitDiagnostics ---
+Best fit r: 2.33333  -1.05987/+1.27737  (68% CL)
+Best fit r: 2.33333  -1.89162/+2.72365  (95% CL)
+--- stderr (last 4 lines)
+--- files: fitDiagnosticsTest.root higgsCombineTest.FitDiagnostics.mH120.root 
+=== [bool_robustFit_bare] $ combine-fit combine -M FitDiagnostics count.txt --robustFit
+exit=1
+--- stdout (last 6 lines)
+--- stderr (last 4 lines)
+combine: the required argument for option '--robustFit' is missing
+--- files: 
+=== [sw_skipB_eq] $ combine-fit combine -M FitDiagnostics count.txt --skipBOnlyFit=1
+exit=1
+--- stdout (last 6 lines)
+--- stderr (last 4 lines)
+combine: option '--skipBOnlyFit' does not take any arguments
+--- files: 
+=== [prefix_exact_algo] $ combine-fit combine -M MultiDimFit count.txt --algo none
+exit=0
+--- stdout (last 6 lines)
+>>> Method used is MultiDimFit
+Doing initial fit: 
+
+ --- MultiDimFit ---
+best fit parameter values: 
+   r :    +2.333
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.MultiDimFit.mH120.root 

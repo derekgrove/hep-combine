@@ -1,0 +1,4 @@
+lumi         is_flat_param=false has_uniform_prior(flatParamPrior on)=false attrs=["optimizeBounds", "createGaussianConstraint"]
+bnorm        is_flat_param=true has_uniform_prior(flatParamPrior on)=true attrs=["flatParam"]
+r            is_flat_param=false has_uniform_prior(flatParamPrior on)=false attrs=["POI", "group_POI"]
+added_free   is_flat_param=false has_uniform_prior(flatParamPrior on)=false attrs=[]

@@ -1,0 +1,18 @@
+twoslot:s268 combos=48 fixed=[("r", 0.7696576397159789)] count=None
+combo [0,3,2,1] achieved=44.696618 bound=44.738798 excess=+4.218e-2 | F(theta*)=42.196618 sumR(theta*)=42.196618 diff=+0.000e0 | bound with min(cold, from-theta*) sub-fits=44.696618
+    ch0: R(theta*)=11.95151 cold=11.95151 from-theta*=11.95151
+    ch1: R(theta*)=12.95734 cold=12.95734 from-theta*=12.95734
+    ch2: R(theta*)=17.28777 cold=17.32995 from-theta*=17.28777
+combo [1,3,2,1] achieved=42.176563 bound=42.218743 excess=+4.218e-2 | F(theta*)=39.676563 sumR(theta*)=39.676563 diff=+0.000e0 | bound with min(cold, from-theta*) sub-fits=42.176563
+    ch0: R(theta*)=9.43146 cold=9.43146 from-theta*=9.43146
+    ch1: R(theta*)=12.95734 cold=12.95734 from-theta*=12.95734
+    ch2: R(theta*)=17.28777 cold=17.32995 from-theta*=17.28777
+twoslot:s84 combos=24 fixed=[] count=None
+combo [0,2,0,1] achieved=58.649743 bound=58.816090 excess=+1.663e-1 | F(theta*)=56.149743 sumR(theta*)=56.149743 diff=+0.000e0 | bound with min(cold, from-theta*) sub-fits=58.471326
+    ch0: R(theta*)=14.67976 cold=14.57780 from-theta*=14.57780
+    ch1: R(theta*)=37.11755 cold=37.05807 from-theta*=37.05807
+    ch2: R(theta*)=4.35244 cold=4.68022 from-theta*=4.33545
+combo [1,2,0,1] achieved=57.731756 bound=57.988812 excess=+2.571e-1 | F(theta*)=55.731756 sumR(theta*)=55.731756 diff=+0.000e0 | bound with min(cold, from-theta*) sub-fits=57.644049
+    ch0: R(theta*)=14.27254 cold=14.25053 from-theta*=14.25053
+    ch1: R(theta*)=37.09586 cold=37.05807 from-theta*=37.05807
+    ch2: R(theta*)=4.36335 cold=4.68022 from-theta*=4.33545

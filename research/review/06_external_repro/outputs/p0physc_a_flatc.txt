@@ -1,0 +1,13 @@
+card.nofloat = {}  card.flat_params = ["bnorm"]
+  [1] bnorm      init=1        bounds=((0.6, 1.4)) constant=false is_flat(lnU)=false constrained=true is_flat_param=false model_nuisance=true attrs=["createGaussianConstraint"]
+allConstrainedNuisances -> ["lumi", "bnorm"]
+freezeWithAttributes flatParam (nuisance universe) -> []
+flatParam attribute over all params -> []
+  bnorm      = +1.000000 +- 0.070711
+== MultiDimFit singles 
+   r :    +1.000   -1.000/+1.139 (68%)
+== MultiDimFit singles --freezeWithAttributes flatParam
+== MultiDimFit singles --freezeWithAttributes flatParam (full tail)
+   r :    +1.000   -1.000/+1.139 (68%)
+== MultiDimFit singles --freezeParameters bnorm (what Combine's attribute freeze would do, per ModelTools.py:1032-1034 + Combine.cc:695-705)
+   r :    +1.000   -0.957/+1.106 (68%)

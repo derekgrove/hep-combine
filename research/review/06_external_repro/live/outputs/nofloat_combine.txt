@@ -1,0 +1,6 @@
+## a_nofloat
+$ combine -M MultiDimFit a_nofloat.txt --algo singles --redefineSignalPOIs bsys --setParameters r=1 --freezeParameters r -m 125 -n .a_nofloat
+   bsys :    +3.786   -0.806/+0.744 (68%)
+## a_plain
+$ combine -M MultiDimFit a_plain.txt --algo singles --redefineSignalPOIs bsys --setParameters r=1 --freezeParameters r -m 125 -n .a_plain
+   bsys :    +3.786   -0.806/+0.744 (68%)

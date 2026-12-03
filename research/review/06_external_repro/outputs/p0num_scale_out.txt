@@ -1,0 +1,66 @@
+  log: fit: 2 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 6 iterations, NLL -12815523.583815, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  log:   Newton: 1 step(s), EDM 8.35e-12
+  log:   converged; NLL -12815523.583815; smallest Hessian eigenvalue 1e-06; 0.0 s
+<scratch>/work/p0num/scale/big1e6.txt: converged=true msg="converged" R_hat=9.9999999591e5 R_exact=n/s err_R=1.000000e3 exact_sigma=1.000000e3 ratio=1.000000 | H_RR: lib(1e-5)=1.000000e-6 richardson=1.000000e-6 exact=1.000000e-6 sigma_rich=1.000000e3 edm=8.35e-12 min_eig=1.000e-6
+  log: fit: 2 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 5 iterations, NLL -19723265849.972267, CONVERGENCE: NORM OF PROJECTED GRADIENT <= PGTOL
+  log:   Newton: 1 step(s), EDM 7.89e-09
+  log:   converged; NLL -19723265849.972267; smallest Hessian eigenvalue 1.01e-09; 0.0 s
+<scratch>/work/p0num/scale/big1e9.txt: converged=true msg="converged" R_hat=9.9999999601e8 R_exact=n/s err_R=3.146112e4 exact_sigma=3.162278e4 ratio=0.994888 | H_RR: lib(1e-5)=1.010303e-9 richardson=1.000000e-9 exact=1.000000e-9 sigma_rich=3.162278e4 edm=7.89e-9 min_eig=1.010e-9
+  log: fit: 2 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 5 iterations, NLL -220258509312.430420, CONVERGENCE: NORM OF PROJECTED GRADIENT <= PGTOL
+  log:   Newton: 1 step(s), EDM 2.47e-08
+  log:   converged; NLL -220258509312.430420; smallest Hessian eigenvalue 8.88e-11; 0.0 s
+<scratch>/work/p0num/scale/big1e10.txt: converged=true msg="converged" R_hat=9.9999999790e9 R_exact=n/s err_R=1.061084e5 exact_sigma=1.000000e5 ratio=1.061084 | H_RR: lib(1e-5)=8.881784e-11 richardson=1.000000e-10 exact=1.000000e-10 sigma_rich=1.000000e5 edm=2.47e-8 min_eig=8.882e-11
+  log: fit: 2 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 4 iterations, NLL -2432843602303.946777, CONVERGENCE: NORM OF PROJECTED GRADIENT <= PGTOL
+  log:   Newton: 5 step(s), EDM 2.15e-08
+  log:   converged; NLL -2432843602306.476562; smallest Hessian eigenvalue 1.11e-11; 0.0 s
+<scratch>/work/p0num/scale/big1e11.txt: converged=true msg="converged" R_hat=9.9999999931e10 R_exact=n/s err_R=3.001200e5 exact_sigma=3.162278e5 ratio=0.949063 | H_RR: lib(1e-5)=1.110223e-11 richardson=1.000000e-11 exact=1.000000e-11 sigma_rich=3.162278e5 edm=2.15e-8 min_eig=1.110e-11
+  log: fit: 2 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 4 iterations, NLL -26631021115925.441406, CONVERGENCE: NORM OF PROJECTED GRADIENT <= PGTOL
+  log:   Newton: singular Hessian, stopping
+  log:   Newton: 1 step(s), EDM inf
+  log:   Hessian not positive definite; NLL -26631021115925.441406; smallest Hessian eigenvalue 0; 0.0 s
+<scratch>/work/p0num/scale/big1e12.txt: converged=false msg="Hessian not positive definite" R_hat=9.9999431922e11 R_exact=n/s err_R=NaN exact_sigma=9.999943e5 ratio=NaN | H_RR: lib(1e-5)=0.000000e0 richardson=1.000011e-12 exact=1.000011e-12 sigma_rich=9.999943e5 edm=inf min_eig=0.000e0
+  log: fit: 2 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 5 iterations, NLL -12815523.583815, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  log:   Newton: 1 step(s), EDM 3.33e-19
+  log:   converged; NLL -12815523.583815; smallest Hessian eigenvalue 10; 0.0 s
+<scratch>/work/p0num/scale/ctrl1.txt: converged=true msg="converged" R_hat=1.0000000000e0 R_exact=n/s err_R=1.000000e-3 exact_sigma=1.000000e-3 ratio=1.000000 | H_RR: lib(1e-5)=1.000000e6 richardson=1.000000e6 exact=1.000000e6 sigma_rich=1.000000e-3 edm=3.33e-19 min_eig=1.000e1
+  log: fit: 2 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 5 iterations, NLL -12815523.583815, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  log:   Newton: 1 step(s), EDM 2.47e-12
+  log:   converged; NLL -12815523.583815; smallest Hessian eigenvalue 10; 0.0 s
+<scratch>/work/p0num/scale/small1e4.txt: converged=true msg="converged" R_hat=1.0000000022e-4 R_exact=n/s err_R=9.949874e-8 exact_sigma=1.000000e-7 ratio=0.994987 | H_RR: lib(1e-5)=1.010101e14 richardson=1.000000e14 exact=1.000000e14 sigma_rich=1.000000e-7 edm=2.47e-12 min_eig=1.000e1
+  log: fit: 2 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 2 iterations, NLL -12815523.583742, ABNORMAL: LINE SEARCH FAILED
+  log:   Newton: 2 step(s), EDM 1.78e-09
+  log:   converged; NLL -12815523.583742; smallest Hessian eigenvalue 10; 0.0 s
+<scratch>/work/p0num/scale/small1e5.txt: converged=true msg="converged" R_hat=1.0000121084e-5 R_exact=n/s err_R=4.921071e-11 exact_sigma=1.000012e-8 ratio=0.004921 | H_RR: lib(1e-5)=4.129341e20 richardson=9.999758e15 exact=9.999758e15 sigma_rich=1.000012e-8 edm=1.78e-9 min_eig=1.000e1
+  log: fit: 2 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 0 iterations, NLL -12810163.068157, ABNORMAL: LINE SEARCH FAILED
+  log:   Newton: 14 step(s), EDM 4.4e-07
+  log:   converged; NLL -12815523.583815; smallest Hessian eigenvalue 10; 0.0 s
+<scratch>/work/p0num/scale/small1e6.txt: converged=true msg="converged" R_hat=1.0000002828e-6 R_exact=n/s err_R=3.316625e-9 exact_sigma=1.000000e-9 ratio=3.316624 | H_RR: lib(1e-5)=9.090906e16 richardson=9.999994e17 exact=9.999994e17 sigma_rich=1.000000e-9 edm=4.40e-7 min_eig=1.000e1
+  log: fit: 2 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 0 iterations, NLL -12810163.068157, ABNORMAL: LINE SEARCH FAILED
+  log:   Newton: 4 step(s), EDM 1.3e-09
+  log:   converged; NLL -12815523.583815; smallest Hessian eigenvalue 10; 0.0 s
+<scratch>/work/p0num/scale/small1e6sym.txt: converged=true msg="converged" R_hat=9.9999994908e-7 R_exact=n/s err_R=9.998092e-10 exact_sigma=9.999999e-10 ratio=0.999809 | H_RR: lib(1e-5)=1.000382e18 richardson=1.000000e18 exact=1.000000e18 sigma_rich=9.999999e-10 edm=1.30e-9 min_eig=1.000e1
+  log: fit: 2 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 0 iterations, NLL -12810163.068157, ABNORMAL: LINE SEARCH FAILED
+  log:   Newton: 26 step(s), EDM 6.35e-07
+  log:   converged; NLL -12815523.583815; smallest Hessian eigenvalue 10; 0.0 s
+<scratch>/work/p0num/scale/small1e7.txt: converged=true msg="converged" R_hat=1.0000001121e-7 R_exact=n/s err_R=1.004988e-9 exact_sigma=1.000000e-10 ratio=10.049875 | H_RR: lib(1e-5)=9.900989e17 richardson=9.999998e19 exact=9.999998e19 sigma_rich=1.000000e-10 edm=6.35e-7 min_eig=1.000e1
+  log: fit: 2 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 0 iterations, NLL -12810163.068157, ABNORMAL: LINE SEARCH FAILED
+  log:   Newton: 15 step(s), EDM 3.78e-07
+  log:   converged; NLL -12815523.583815; smallest Hessian eigenvalue 10; 0.0 s
+<scratch>/work/p0num/scale/small1e9.txt: converged=true msg="converged" R_hat=9.9999999130e-10 R_exact=n/s err_R=1.000050e-10 exact_sigma=1.000000e-12 ratio=100.005000 | H_RR: lib(1e-5)=9.999000e19 richardson=1.000000e24 exact=1.000000e24 sigma_rich=1.000000e-12 edm=3.78e-7 min_eig=1.000e1
+  log: fit: 2 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 37 iterations, NLL -12815523.583815, CONVERGENCE: NORM OF PROJECTED GRADIENT <= PGTOL
+  log:   Newton: 1 step(s), EDM 2.37e-19
+  log:   converged; NLL -12815523.583815; smallest Hessian eigenvalue 1e-06; 0.0 s
+<scratch>/work/p0num/scale/far.txt: converged=true msg="converged" R_hat=1.0000000000e6 R_exact=n/s err_R=1.000003e3 exact_sigma=1.000000e3 ratio=1.000003 | H_RR: lib(1e-5)=9.999945e-7 richardson=1.000000e-6 exact=1.000000e-6 sigma_rich=1.000000e3 edm=2.37e-19 min_eig=1.000e-6

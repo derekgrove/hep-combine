@@ -1,0 +1,91 @@
+model=c7 PO=["verbose"]
+POIs=["kappa_W", "kappa_Z", "kappa_tau", "kappa_t", "kappa_b", "kappa_g", "kappa_gam"]
+added=["kappa_W", "kappa_Z", "kappa_tau", "kappa_t", "kappa_b", "kappa_g", "kappa_gam"]
+  note: ch1/WH_hbb (WH, hbb, 13TeV) -> xs_WH * pw_hbb / kappa_H2
+  note: ch1/ZH_hbb (ZH, hbb, 13TeV) -> xs_ZH * pw_hbb / kappa_H2
+  note: ch1/VH_hbb (VH, hbb, 13TeV) -> xs_VH * pw_hbb / kappa_H2
+  note: ch1/qqH_hbb (qqH, hbb, 13TeV) -> xs_qqH * pw_hbb / kappa_H2
+--- point []
+  ch1            WH_hbb                     yield = 10.0000000000
+  ch1            ZH_hbb                     yield = 10.0000000000
+  ch1            VH_hbb                     yield = 10.0000000000
+  ch1            qqH_hbb                    yield = 10.0000000000
+  ch1            bkg                        yield = 20.0000000000
+  nll = -144.7172281111
+  dNLL/dkappa_W    analytic = +5.350287e0  central-diff = +5.350287e0
+  dNLL/dkappa_Z    analytic = +4.763186e0  central-diff = +4.763186e0
+  dNLL/dkappa_tau  analytic = -8.390946e-1  central-diff = -8.390946e-1
+  dNLL/dkappa_t    analytic = -3.842288e-1  central-diff = -3.842288e-1
+  dNLL/dkappa_b    analytic = +5.565351e0  central-diff = +5.565351e0
+  dNLL/dkappa_g    analytic = -1.091903e0  central-diff = -1.091903e0
+  dNLL/dkappa_gam  analytic = -3.026399e-2  central-diff = -3.026399e-2
+--- point [kappa_Z=2]
+  ch1            WH_hbb                     yield = 9.2715952944
+  ch1            ZH_hbb                     yield = 37.0863811775
+  ch1            VH_hbb                     yield = 16.6940604156
+  ch1            qqH_hbb                    yield = 16.6940604156
+  ch1            bkg                        yield = 20.0000000000
+  nll = -130.3852992081
+  dNLL/dkappa_W    analytic = +6.929942e0  central-diff = +6.929942e0
+  dNLL/dkappa_Z    analytic = +2.450478e1  central-diff = +2.450478e1
+  dNLL/dkappa_tau  analytic = -4.641188e0  central-diff = -4.641188e0
+  dNLL/dkappa_t    analytic = -2.125241e0  central-diff = -2.125241e0
+  dNLL/dkappa_b    analytic = +3.657695e1  central-diff = +3.657695e1
+  dNLL/dkappa_g    analytic = -6.039520e0  central-diff = -6.039520e0
+  dNLL/dkappa_gam  analytic = -1.673957e-1  central-diff = -1.673957e-1
+--- point [kappa_W=2]
+  ch1            WH_hbb                     yield = 24.3013591280
+  ch1            ZH_hbb                     yield = 6.0753397820
+  ch1            VH_hbb                     yield = 19.4376872140
+  ch1            qqH_hbb                    yield = 19.4376872140
+  ch1            bkg                        yield = 20.0000000000
+  nll = -135.3211592154
+  dNLL/dkappa_W    analytic = +1.041987e1  central-diff = +1.041987e1
+  dNLL/dkappa_Z    analytic = +7.226606e0  central-diff = +7.226606e0
+  dNLL/dkappa_tau  analytic = -2.328897e0  central-diff = -2.328897e0
+  dNLL/dkappa_t    analytic = -1.062889e0  central-diff = -1.062889e0
+  dNLL/dkappa_b    analytic = +3.935258e1  central-diff = +3.935258e1
+  dNLL/dkappa_g    analytic = -3.030561e0  central-diff = -3.030561e0
+  dNLL/dkappa_gam  analytic = -8.399724e-2  central-diff = -8.399724e-2
+
+model=cVcF PO=["verbose"]
+POIs=["kappa_V", "kappa_F"]
+added=["kappa_V", "kappa_F"]
+  note: ch1/WH_hbb (WH, hbb, 13TeV) -> xs_WH * pw_hbb / kappa_H2
+  note: ch1/ZH_hbb (ZH, hbb, 13TeV) -> xs_ZH * pw_hbb / kappa_H2
+  note: ch1/VH_hbb (VH, hbb, 13TeV) -> xs_VH * pw_hbb / kappa_H2
+  note: ch1/qqH_hbb (qqH, hbb, 13TeV) -> xs_qqH * pw_hbb / kappa_H2
+--- point []
+  ch1            WH_hbb                     yield = 9.9999999999
+  ch1            ZH_hbb                     yield = 9.9999999999
+  ch1            VH_hbb                     yield = 9.9999999999
+  ch1            qqH_hbb                    yield = 9.9999999999
+  ch1            bkg                        yield = 20.0000000000
+  nll = -144.7172281112
+  dNLL/dkappa_V    analytic = +1.007533e1  central-diff = +1.007533e1
+  dNLL/dkappa_F    analytic = +3.258006e0  central-diff = +3.258006e0
+
+thread 'main' (3661275) panicked at examples/ext_p0physm_yields.rs:28:83:
+no param kappa_Z
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+model=cVcF PO=["verbose"]
+POIs=["kappa_V", "kappa_F"]
+added=["kappa_V", "kappa_F"]
+  note: ch1/WH_hbb (WH, hbb, 13TeV) -> xs_WH * pw_hbb / kappa_H2
+  note: ch1/ZH_hbb (ZH, hbb, 13TeV) -> xs_ZH * pw_hbb / kappa_H2
+  note: ch1/VH_hbb (VH, hbb, 13TeV) -> xs_VH * pw_hbb / kappa_H2
+  note: ch1/qqH_hbb (qqH, hbb, 13TeV) -> xs_qqH * pw_hbb / kappa_H2
+--- point []
+  ch1            WH_hbb                     yield = 9.9999999999
+  ch1            ZH_hbb                     yield = 9.9999999999
+  ch1            VH_hbb                     yield = 9.9999999999
+  ch1            qqH_hbb                    yield = 9.9999999999
+  ch1            bkg                        yield = 20.0000000000
+  nll = -144.7172281112
+  dNLL/dkappa_V    analytic = +1.007533e1  central-diff = +1.007533e1
+  dNLL/dkappa_F    analytic = +3.258006e0  central-diff = +3.258006e0
+
+thread 'main' (3661288) panicked at examples/ext_p0physm_yields.rs:28:83:
+no param CV
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

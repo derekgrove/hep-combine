@@ -1,0 +1,13 @@
+imax 2
+jmax 1
+kmax 2
+shapes * * shapes.root $CHANNEL/$PROCESS
+bin CR SR
+observation -1 -1
+bin CR CR SR SR
+process sig bkg sig bkg
+process 0 1 0 1
+rate -1 -1 -1 -1
+lumi lnN 1.025 1.025 1.025 1.025
+bnorm lnN - 1.15 - 1.15
+* autoMCStats 0

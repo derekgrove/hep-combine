@@ -1,0 +1,47 @@
+$ combine-fit combine --help
+usage: combine -M <method> <datacard> [options]      (combine-fit combine ..., or a link to combine-fit named combine)
+
+Combine v11.1.0 (+ main PR #1209 & 684754e) command line and files, for eight methods:
+  -M AsymptoticLimits  [--run both|observed|expected|blind] [--cl 0.95] [--noFitAsimov] [--rAbsAcc A] [--rRelAcc A]
+                       [--qtilde 0|1] [--rule CLs|Pmu] [--signalStrengthForExpected R] [--singlePoint R]
+                       [--getLimitFromGrid FILE[,FILE...]]
+  -M Significance      [--uncapped 0|1] [--pvalue] [--signalForSignificance R] [--useMinos 0|1]
+  -M FitDiagnostics    [--saveShapes] [--saveWithUncertainties] [--numToysForShapes 2000] [--skipSBFit]
+                       [--skipBOnlyFit] [--robustFit 1] [--robustHesse 1] [--do95 1] [--saveNormalizations]
+                       [--savePredictionsPerToy] [--initFromBonly]
+                       and two options of combine-fit's own: [--deepest] [--noRunawayScan]
+  -M MultiDimFit       [--algo none|singles|grid|cross|contour2d|random|fixed|fromfile|impact|mus]
+                       [-P|--parameters POI] [--points 50] [--gridPoints N1,N2] [--alignEdges 1]
+                       [--squareDistPoiStep] [--firstPoint N] [--lastPoint M] [--floatOtherPOIs 0|1] [--fastScan]
+                       [--skipInitialFit] [--fixedPointPOIs p1=v1,p2=v2] [--fromfile FILE]
+                       [--autoBoundsPOIs POIS] [--autoMaxPOIs POIS] [--saveNLL] [--robustFit 1] [--do95 1]
+  -M GoodnessOfFit     --algo saturated [-t N --toysFrequentist] [--fixedSignalStrength R]
+  -M HybridNew         [--LHCmode LHC-limits|LHC-significance|LHC-feldman-cousins]
+                       [--testStat LHC|LHCFC|Profile|LEP|TEV|MLZ] [--rule CLs|Pmu] [-T|--toysH 500]
+                       [--toysFrequentist|--toysNoSystematics|--toysPriorPredictive] [--rAbsAcc 0] [--rRelAcc 0.05]
+                       [--clsAcc 0.005] [--fullBToys] [--singlePoint R] [--saveHybridResult] [--saveGrid FILE]
+                       [--readHybridResults] [--grid FILE] [--expectedFromGrid Q]
+  -M FeldmanCousins    [--cl 0.95] [-T|--toysH 500] [--points 21] [--toysFrequentist|--toysNoSystematics]
+                       [--singlePoint R] [--rMin LO] [--rMax HI]
+  -M GenerateOnly      -t N [--expectSignal R] [--toysFrequentist|--toysNoSystematics] [--saveToys]
+
+with every method:
+  -d FILE                                   datacard (.txt, binned or parametric/hybrid) or workspace (.root/.toml/.json/.hs3)
+  -w|--workspaceName NAME  -D|--dataset D   workspace key and dataset override for .root/.toml/.json/.hs3 inputs
+  -n NAME  -m MASS  -s SEED                 the name and the mass in the names of the files, and the seed
+  -t -1 [--expectSignal R]                  the Asimov dataset (or --toysFile FILE [--pickToy K] for saved toys)
+  --toysFrequentist [--bypassFrequentistFit]
+  -P|--physicsModel MODEL [--PO OPT]...     built-in Combine PhysicsModel or --physics-model-file FILE (TOML/JSON)
+  --channel-masks                           honor mask_<channel>=0|1 (and globs) in --setParameters
+  --rMin R  --rMax R                        the range of r (negative --rMin supported!)
+  --setParameters a=1,rgx{b.*}=2            strict out-of-range error per Combine v10.5.1+ PR #1209 (supports discrete pdfindex=i)
+  --setParameterRanges a=0,2:rgx{b.*}=-1,1  parameter ranges (supports rgx{...}, var{...}, prop_bin*)
+  --freezeParameters a,allConstrainedNuisances,rgx{...},var{...},prop_bin*   (supports discrete pdfindex locking)
+  --floatParameters a,all,rgx{...}  --freezeNuisanceGroups grp,^grp  --freezeWithAttributes attr  --floatAllNuisances 1
+  --redefineSignalPOIs p1[,p2,...]          promote one or more parameters to POIs (ignores their constraints)
+  --saveWorkspace  --snapshotName NAME [--snapshotFile FILE] [--overrideSnapshotMass]
+  --trackParameters a,rgx{...}  --trackErrors a,rgx{...}  --keyword-value KEY=VAL
+  --cminDiscreteMinTol TOL  --X-rtd NAME[=value]  --X-assign-flatParam-prior
+
+The options of Combine's minimiser are read and change nothing here. What is not supported stops the run and
+says so. The README says what is read, what is refused and how each number compares with Combine's.

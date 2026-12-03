@@ -1,0 +1,35 @@
+## COMBINE-FIT N1
+Expected  2.5%: r < 0.8741
+Expected 16.0%: r < 1.2225
+Expected 50.0%: r < 1.7694
+Expected 84.0%: r < 2.5405
+Expected 97.5%: r < 3.4528
+exit=0
+## COMBINE-FIT N2
+Expected  2.5%: r < 1.0211
+Expected 16.0%: r < 1.3751
+Expected 50.0%: r < 1.9272
+Expected 84.0%: r < 2.7028
+Expected 97.5%: r < 3.6188
+exit=0
+## COMBINE-FIT N3
+Expected  2.5%: r < 0.8741
+Expected 16.0%: r < 1.2225
+Expected 50.0%: r < 1.7694
+Expected 84.0%: r < 2.5405
+Expected 97.5%: r < 3.4528
+exit=0
+## COMBINE-FIT N4
+Expected  2.5%: r < 0.2510
+Expected 16.0%: r < 0.4274
+Expected 50.0%: r < 0.7654
+Expected 84.0%: r < 1.3281
+Expected 97.5%: r < 2.0699
+exit=0
+## COMBINE-FIT H1
+Expected  2.5%: r < 1.0675
+Expected 16.0%: r < 1.4218
+Expected 50.0%: r < 1.9743
+Expected 84.0%: r < 2.7503
+Expected 97.5%: r < 3.6666
+exit=0

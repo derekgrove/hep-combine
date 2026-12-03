@@ -1,0 +1,41 @@
+== f_merged_pruned
+   r :    +1.467   -0.682/+0.975 (68%)
+== f_merged_noprune
+   r :    +1.467   -0.682/+0.975 (68%)
+cell_yields(nominal) = [2.0, 0.5, 1.0, 9.0]
+gmN cr (N=0) = 1: cell_yields = [2.0, 0.5, 1.0, 9.0] sum=12.5
+gmN cr (N=0) = 2: cell_yields = [2.0, 1.0, 1.0, 9.0] sum=13
+gmN cr (N=0) = 3: cell_yields = [2.0, 1.5, 1.0, 9.0] sum=13.5
+== f_merged_pruned
+FIT nll=-13.310374594822022 converged=true
+  lumi       = +0.000000 +- 1.000000
+  cr         = +0.000000 +- 13.666873
+  r          = +1.467251 +- 3.310810
+== f_merged_noprune
+FIT nll=-13.31037459482202 converged=true
+  tf         = -0.000000 +- 1.000387
+  lumi       = -0.000000 +- 1.000000
+  cr         = +0.000000 +- 13.672160
+  r          = +1.467251 +- 3.312011
+== f2_merged
+Observed Limit: r < 5.4160
+== f2_merged--no-prune
+Observed Limit: r < 5.4160
+== f2_merged
+Observed Limit: r < 5.4160
+Expected  2.5%: r < 1.9263
+Expected 16.0%: r < 2.9813
+Expected 50.0%: r < 4.8292
+Expected 84.0%: r < 7.7916
+Expected 97.5%: r < 11.8215
+-- -t -1 MultiDimFit singles
+   r :    +2.250   -1.858/+2.600 (68%)
+== f2_merged--no-prune
+Observed Limit: r < 5.4160
+Expected  2.5%: r < 1.9263
+Expected 16.0%: r < 2.9813
+Expected 50.0%: r < 4.8292
+Expected 84.0%: r < 7.7916
+Expected 97.5%: r < 11.8215
+-- -t -1 MultiDimFit singles
+   r :    +2.250   -1.861/+2.600 (68%)

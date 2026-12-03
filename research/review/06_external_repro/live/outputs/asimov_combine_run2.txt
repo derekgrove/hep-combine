@@ -1,0 +1,21 @@
+made C1: mean=508.16406 sigma=3 (0.7 G(sigma) + 0.3 G(3 sigma)) S=100 NB=828302.2 bins=3600
+made C2: mean=504.64844 sigma=3 (0.7 G(sigma) + 0.3 G(3 sigma)) S=100 NB=816735.7 bins=3600
+made C3: mean=505.35156 sigma=2 (0.7 G(sigma) + 0.3 G(3 sigma)) S=100 NB=1228516 bins=3600
+## COMBINE C1
+Expected  2.5%: r < 1.0655
+Expected 16.0%: r < 1.4214
+Expected 50.0%: r < 1.9766
+Expected 84.0%: r < 2.7526
+Expected 97.5%: r < 3.6721
+## COMBINE C2
+Expected  2.5%: r < 1.0655
+Expected 16.0%: r < 1.4214
+Expected 50.0%: r < 1.9766
+Expected 84.0%: r < 2.7526
+Expected 97.5%: r < 3.6721
+## COMBINE C3
+Expected  2.5%: r < 1.0655
+Expected 16.0%: r < 1.4214
+Expected 50.0%: r < 1.9766
+Expected 84.0%: r < 2.7526
+Expected 97.5%: r < 3.6721

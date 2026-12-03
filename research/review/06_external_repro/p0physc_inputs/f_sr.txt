@@ -1,0 +1,12 @@
+imax 1
+jmax 1
+kmax *
+bin sr
+observation 3
+bin sr sr
+process sig bkg
+process 0 1
+rate 2.0 0
+cr gmN 0 - 0.5
+tf lnN - 1.20
+lumi lnN 1.05 -

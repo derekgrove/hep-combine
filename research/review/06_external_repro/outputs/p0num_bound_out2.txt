@@ -1,0 +1,20 @@
+  log: fit: 6 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 1 iterations, NLL -12815648.709070, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  log:   Newton: singular Hessian, stopping
+  log:   Newton: 1 step(s), EDM inf
+  log:   Hessian not positive definite (R0 at a bound); NLL -12815648.709070; smallest Hessian eigenvalue 0; 0.0 s
+<scratch>/work/p0num/bound/L1.txt: converged=false msg="Hessian not positive definite (R0 at a bound)" edm=inf nll=-12815648.709069854 nll_opt=-6118256.831914829 dNLL=-6.697e6 proj_grad_inf=1.000e1
+    R0=0.000000e0+-NaN R1=1.000000e-3+-NaN R2=1.000000e-3+-NaN R3=1.000000e-3+-NaN R4=1.000000e-3+-NaN r=1.000000e0+-NaN
+  log: fit: 6 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 1 iterations, NLL -12815648.711959, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  log:   Newton: singular Hessian, stopping
+  log:   Newton: 1 step(s), EDM inf
+  log:   Hessian not positive definite (R0 at a bound); NLL -12815648.711959; smallest Hessian eigenvalue 0; 0.0 s
+<scratch>/work/p0num/bound/L2.txt: converged=false msg="Hessian not positive definite (R0 at a bound)" edm=inf nll=-12815648.711958854 nll_opt=-6118256.831914829 dNLL=-6.697e6 proj_grad_inf=1.000e1
+    R0=0.000000e0+-NaN R1=9.999980e-7+-NaN R2=9.999998e-6+-NaN R3=1.000000e-4+-NaN R4=1.000000e-3+-NaN r=1.000000e0+-NaN
+  log: fit: 6 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 12 iterations, NLL -14201902.811545, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  log:   Newton: 1 step(s), EDM 5.89e-21
+  log:   converged (R0, R1, R2, R3, R4 at a bound); NLL -14201902.811545; smallest Hessian eigenvalue 0; 0.0 s
+<scratch>/work/p0num/bound/L3.txt: converged=true msg="converged (R0, R1, R2, R3, R4 at a bound)" edm=5.89e-21 nll=-14201902.811545460 nll_opt=-7729905.216054153 dNLL=-6.472e6 proj_grad_inf=1.035e-7
+    R0=0.000000e0+-NaN R1=0.000000e0+-NaN R2=0.000000e0+-NaN R3=0.000000e0+-NaN R4=0.000000e0+-NaN r=1.100000e0+-NaN

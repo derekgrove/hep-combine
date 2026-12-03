@@ -1,0 +1,375 @@
+seed=2842 random_per_target=0 sweep=true wall=683.5s
+=== L2_hgg_multipdf_ws_auto
+  pristine: ok 2267 us peak=1160165 biggest=51822
+  plan: 371596 trunc=1764 random=0 sweep=369832 base_len=112864
+  inputs=371596 ok_same=170600 ok_diff_values=7754 ok_diff_structure=1566 ok_where_pristine_errs=0 clean_err=191640 (same text as pristine: 0) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=36 live_cap=0 died_other=0 worker_restarts=36
+  slowest: 488567 us at index 174750; largest heap growth: 301058494 bytes at index 1811; largest single allocation admitted: 301055952 bytes at index 1811
+  GIANT x1 first index 1890: request of 796352886 bytes
+  GIANT x3 first index 1930: request of 1073741824 bytes
+  GIANT x1 first index 1885: request of 1348757031 bytes
+  GIANT x1 first index 1886: request of 1373821811 bytes
+  GIANT x1 first index 1810: request of 1600611694 bytes
+  GIANT x1 first index 1887: request of 1681893130 bytes
+  GIANT x3 first index 1928: request of 2147483647 bytes
+  GIANT x3 first index 1931: request of 2147483648 bytes
+  GIANT x1 first index 1807: request of 2748779072 bytes
+  GIANT x1 first index 1806: request of 3194877869 bytes
+  GIANT x1 first index 1891: request of 3624075104 bytes
+  GIANT x2 first index 2616: request of 4278190302 bytes
+  GIANT x2 first index 1916: request of 4278241902 bytes
+  GIANT x2 first index 2620: request of 4294901982 bytes
+  GIANT x2 first index 1920: request of 4294953582 bytes
+  GIANT x2 first index 1924: request of 4294967150 bytes
+  GIANT x2 first index 2624: request of 4294967262 bytes
+  GIANT x3 first index 1929: request of 4294967295 bytes
+  GIANT x2 first index 127762: request of 8589934600 bytes
+  GIANT x2 first index 127760: request of 17179869184 bytes
+  error categories: 7519 distinct; top:
+       23317  malformed ROOT data at byte #: byte count # runs past buffer end
+       10314  failed to read TStreamerInfo list: malformed ROOT data at byte #: byte count # runs past buffer end
+        7885  at offset #: back-reference # to unknown object
+        6444  failed to read TStreamerInfo list: malformed ROOT data at byte #: object byte count # runs past the buffer
+        6070  failed to read TStreamerInfo list: malformed ROOT data at byte #: need # bytes, # remain
+        6018  failed to read TStreamerInfo list: malformed ROOT data at byte #: TNamed runs past its byte count
+        4936  failed to read TStreamerInfo list: malformed ROOT data at byte #: class reference # outside the bytes before i~
+        4232  failed to read TStreamerInfo list: unsupported ROOT layout: TStreamerElement version #
+        3010  at offset #: object byte count # exceeds remaining # bytes
+        2921  failed to read TStreamerInfo list: malformed ROOT data at byte #: TStreamerElement runs # bytes past its byte ~
+        2899  malformed ROOT data at byte #: need # bytes, # remain
+        2843  RooSTLRefCountList<RooAbsArg>::_refCount: array of # x # bytes exceeds remaining # bytes
+=== L2_simul_2d_ws_auto
+  pristine: ok 1780 us peak=697473 biggest=53177
+  plan: 297707 trunc=1447 random=0 sweep=296260 base_len=92598
+  inputs=297707 ok_same=162449 ok_diff_values=4725 ok_diff_structure=898 ok_where_pristine_errs=0 clean_err=129534 (same text as pristine: 0) panic_contained=51 panic_propagated=0 hang=0 giant_alloc=50 live_cap=0 died_other=0 worker_restarts=50
+  slowest: 487867 us at index 232353; largest heap growth: 301058490 bytes at index 1494; largest single allocation admitted: 301055952 bytes at index 1494
+  PANIC x21 first index 79951: contained hep-root-0.4.0/src/bulk.rs:99:47 :: range start index # out of range for slice of length #
+        first: sweep32@38156=0x7fffffff || hep-root-0.4.0/src/bulk.rs:99:47 || range start index 576460752303423488 out of range for slice of length 32 || thread=combine-fit-rooworkspace-reader
+  PANIC x30 first index 3143: contained hep-root-0.4.0/src/tree.rs:314:24 :: range start index # out of range for slice of length #
+        first: sweep32@424=0x7fffffff || hep-root-0.4.0/src/tree.rs:314:24 || range start index 65380 out of range for slice of length 132 || thread=combine-fit-rooworkspace-reader
+  GIANT x7 first index 1613: request of 1073741824 bytes
+  GIANT x1 first index 1489: request of 1145197745 bytes
+  GIANT x1 first index 1569: request of 1420894817 bytes
+  GIANT x1 first index 1493: request of 1635149107 bytes
+  GIANT x1 first index 1573: request of 1697865575 bytes
+  GIANT x7 first index 1611: request of 2147483647 bytes
+  GIANT x4 first index 1614: request of 2147483648 bytes
+  GIANT x1 first index 1574: request of 3218080256 bytes
+  GIANT x1 first index 1571: request of 4055879682 bytes
+  GIANT x2 first index 2267: request of 4278190386 bytes
+  GIANT x2 first index 5579: request of 4278192019 bytes
+  GIANT x2 first index 1599: request of 4278243257 bytes
+  GIANT x2 first index 2271: request of 4294902066 bytes
+  GIANT x2 first index 5583: request of 4294903699 bytes
+  GIANT x2 first index 1603: request of 4294954937 bytes
+  GIANT x2 first index 2275: request of 4294967090 bytes
+  GIANT x2 first index 5587: request of 4294967187 bytes
+  GIANT x2 first index 1607: request of 4294967225 bytes
+  GIANT x4 first index 1612: request of 4294967295 bytes
+  GIANT x2 first index 64521: request of 8589934600 bytes
+  GIANT x2 first index 64519: request of 17179869184 bytes
+  error categories: 5869 distinct; top:
+       11650  malformed ROOT data at byte #: byte count # runs past buffer end
+       10675  failed to read TStreamerInfo list: malformed ROOT data at byte #: byte count # runs past buffer end
+        6529  failed to read TStreamerInfo list: malformed ROOT data at byte #: need # bytes, # remain
+        6477  failed to read TStreamerInfo list: malformed ROOT data at byte #: object byte count # runs past the buffer
+        6120  failed to read TStreamerInfo list: malformed ROOT data at byte #: TNamed runs past its byte count
+        4981  failed to read TStreamerInfo list: malformed ROOT data at byte #: class reference # outside the bytes before i~
+        4472  failed to read TStreamerInfo list: unsupported ROOT layout: TStreamerElement version #
+        3059  failed to read TStreamerInfo list: malformed ROOT data at byte #: TStreamerElement runs # bytes past its byte ~
+        2730  at offset #: back-reference # to unknown object
+        2398  failed to read TStreamerInfo list: malformed ROOT data at byte #: TStreamerElement without a byte count
+        2183  failed to read TStreamerInfo list: malformed ROOT data at byte #: class reference # does not point to a class ~
+        1974  failed to read TStreamerInfo list: malformed ROOT data at byte #: TStreamerElement version #: # bytes left aft~
+=== L2_t2w_parametric_ws_auto
+  pristine: ok 1453 us peak=718982 biggest=43225
+  plan: 266401 trunc=1297 random=0 sweep=265104 base_len=82970
+  inputs=266401 ok_same=132570 ok_diff_values=4488 ok_diff_structure=2044 ok_where_pristine_errs=0 clean_err=127270 (same text as pristine: 0) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=29 live_cap=0 died_other=0 worker_restarts=29
+  slowest: 488562 us at index 238002; largest heap growth: 301050606 bytes at index 1344; largest single allocation admitted: 301048062 bytes at index 1344
+  GIANT x3 first index 1463: request of 1073741824 bytes
+  GIANT x1 first index 1424: request of 1121714177 bytes
+  GIANT x1 first index 1419: request of 1489085888 bytes
+  GIANT x1 first index 1343: request of 1701719924 bytes
+  GIANT x1 first index 1423: request of 1836068727 bytes
+  GIANT x3 first index 1461: request of 2147483647 bytes
+  GIANT x3 first index 1464: request of 2147483648 bytes
+  GIANT x1 first index 1339: request of 3774842814 bytes
+  GIANT x2 first index 2165: request of 4278190283 bytes
+  GIANT x2 first index 1449: request of 4278233305 bytes
+  GIANT x2 first index 2169: request of 4294901963 bytes
+  GIANT x2 first index 1453: request of 4294944985 bytes
+  GIANT x2 first index 2173: request of 4294967243 bytes
+  GIANT x2 first index 1457: request of 4294967257 bytes
+  GIANT x3 first index 1462: request of 4294967295 bytes
+  error categories: 6215 distinct; top:
+       14387  malformed ROOT data at byte #: byte count # runs past buffer end
+        8722  failed to read TStreamerInfo list: malformed ROOT data at byte #: byte count # runs past buffer end
+        5357  failed to read TStreamerInfo list: malformed ROOT data at byte #: object byte count # runs past the buffer
+        4975  failed to read TStreamerInfo list: malformed ROOT data at byte #: need # bytes, # remain
+        4862  failed to read TStreamerInfo list: malformed ROOT data at byte #: TNamed runs past its byte count
+        4331  at offset #: back-reference # to unknown object
+        4101  failed to read TStreamerInfo list: malformed ROOT data at byte #: class reference # outside the bytes before i~
+        3362  failed to read TStreamerInfo list: unsupported ROOT layout: TStreamerElement version #
+        2273  failed to read TStreamerInfo list: malformed ROOT data at byte #: TStreamerElement runs # bytes past its byte ~
+        1951  malformed ROOT data at byte #: need # bytes, # remain
+        1772  failed to read TStreamerInfo list: malformed ROOT data at byte #: TStreamerElement without a byte count
+        1647  at offset #: object byte count # exceeds remaining # bytes
+=== L2_ws_auto
+  pristine: ok 955 us peak=258657 biggest=26281
+  plan: 129131 trunc=643 random=0 sweep=128488 base_len=41096
+  inputs=129131 ok_same=75769 ok_diff_values=1536 ok_diff_structure=78 ok_where_pristine_errs=0 clean_err=51712 (same text as pristine: 0) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=36 live_cap=0 died_other=0 worker_restarts=36
+  slowest: 67795 us at index 50199; largest heap growth: 301054242 bytes at index 690; largest single allocation admitted: 301051714 bytes at index 690
+  GIANT x3 first index 809: request of 1073741824 bytes
+  GIANT x1 first index 770: request of 1349676899 bytes
+  GIANT x1 first index 767: request of 1414558319 bytes
+  GIANT x1 first index 765: request of 1835165028 bytes
+  GIANT x1 first index 685: request of 1867278702 bytes
+  GIANT x3 first index 807: request of 2147483647 bytes
+  GIANT x3 first index 810: request of 2147483648 bytes
+  GIANT x2 first index 1271: request of 4278190253 bytes
+  GIANT x2 first index 795: request of 4278216361 bytes
+  GIANT x2 first index 1275: request of 4294901933 bytes
+  GIANT x2 first index 799: request of 4294928041 bytes
+  GIANT x2 first index 803: request of 4294967209 bytes
+  GIANT x2 first index 1279: request of 4294967213 bytes
+  GIANT x3 first index 808: request of 4294967295 bytes
+  GIANT x4 first index 9249: request of 8589934600 bytes
+  GIANT x4 first index 9247: request of 17179869184 bytes
+  error categories: 3092 distinct; top:
+        5646  failed to read TStreamerInfo list: malformed ROOT data at byte #: byte count # runs past buffer end
+        3380  failed to read TStreamerInfo list: malformed ROOT data at byte #: object byte count # runs past the buffer
+        3324  malformed ROOT data at byte #: byte count # runs past buffer end
+        3072  failed to read TStreamerInfo list: malformed ROOT data at byte #: need # bytes, # remain
+        2894  failed to read TStreamerInfo list: malformed ROOT data at byte #: TNamed runs past its byte count
+        2522  failed to read TStreamerInfo list: malformed ROOT data at byte #: class reference # outside the bytes before i~
+        1879  failed to read TStreamerInfo list: unsupported ROOT layout: TStreamerElement version #
+        1234  failed to read TStreamerInfo list: malformed ROOT data at byte #: TStreamerElement runs # bytes past its byte ~
+        1076  failed to read TStreamerInfo list: malformed ROOT data at byte #: TStreamerElement without a byte count
+         924  failed to parse ROOT file <scratch>/~
+         906  failed to read TStreamerInfo list: malformed ROOT data at byte #: TStreamerElement version #: # bytes left aft~
+         808  failed to read TStreamerInfo list: malformed ROOT data at byte #: class reference # does not point to a class ~
+=== L2_ws_pdf_w
+  pristine: ok 814 us peak=597513 biggest=31099
+  plan: 220607 trunc=1063 random=0 sweep=219544 base_len=68003
+  inputs=220607 ok_same=115920 ok_diff_values=4617 ok_diff_structure=586 ok_where_pristine_errs=0 clean_err=99440 (same text as pristine: 0) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=44 live_cap=0 died_other=0 worker_restarts=44
+  slowest: 52822 us at index 1109; largest heap growth: 341014594 bytes at index 1105; largest single allocation admitted: 341012065 bytes at index 1105
+  GIANT x3 first index 1229: request of 1073741824 bytes
+  GIANT x1 first index 1188: request of 1631085360 bytes
+  GIANT x1 first index 1184: request of 1919361568 bytes
+  GIANT x3 first index 1227: request of 2147483647 bytes
+  GIANT x3 first index 1230: request of 2147483648 bytes
+  GIANT x2 first index 1723: request of 4278190306 bytes
+  GIANT x2 first index 1215: request of 4278221179 bytes
+  GIANT x2 first index 1727: request of 4294901986 bytes
+  GIANT x2 first index 1219: request of 4294932859 bytes
+  GIANT x2 first index 1223: request of 4294967163 bytes
+  GIANT x2 first index 1731: request of 4294967266 bytes
+  GIANT x3 first index 1228: request of 4294967295 bytes
+  GIANT x9 first index 42257: request of 8589934600 bytes
+  GIANT x9 first index 42255: request of 17179869184 bytes
+  error categories: 4423 distinct; top:
+       12487  malformed ROOT data at byte #: byte count # runs past buffer end
+        6828  failed to read TStreamerInfo list: malformed ROOT data at byte #: byte count # runs past buffer end
+        4113  failed to read TStreamerInfo list: malformed ROOT data at byte #: object byte count # runs past the buffer
+        3706  failed to read TStreamerInfo list: malformed ROOT data at byte #: need # bytes, # remain
+        3533  failed to read TStreamerInfo list: malformed ROOT data at byte #: TNamed runs past its byte count
+        3041  failed to read TStreamerInfo list: malformed ROOT data at byte #: class reference # outside the bytes before i~
+        2901  at offset #: back-reference # to unknown object
+        2306  failed to read TStreamerInfo list: unsupported ROOT layout: TStreamerElement version #
+        1645  at offset #: object byte count # exceeds remaining # bytes
+        1524  failed to read TStreamerInfo list: malformed ROOT data at byte #: TStreamerElement runs # bytes past its byte ~
+        1403  failed to parse ROOT file <scratch>/~
+        1328  failed to read TStreamerInfo list: malformed ROOT data at byte #: TStreamerElement without a byte count
+=== L2_ws_pdf_wsys
+  pristine: ok 746 us peak=253601 biggest=31099
+  plan: 220607 trunc=1063 random=0 sweep=219544 base_len=68003
+  inputs=220607 ok_same=164294 ok_diff_values=1103 ok_diff_structure=90 ok_where_pristine_errs=0 clean_err=55082 (same text as pristine: 0) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=38 live_cap=0 died_other=0 worker_restarts=38
+  slowest: 60951 us at index 118273; largest heap growth: 341014597 bytes at index 1105; largest single allocation admitted: 341012065 bytes at index 1105
+  GIANT x3 first index 1229: request of 1073741824 bytes
+  GIANT x1 first index 1188: request of 1631085360 bytes
+  GIANT x1 first index 1184: request of 1919361568 bytes
+  GIANT x3 first index 1227: request of 2147483647 bytes
+  GIANT x3 first index 1230: request of 2147483648 bytes
+  GIANT x2 first index 1723: request of 4278190306 bytes
+  GIANT x2 first index 3251: request of 4278193932 bytes
+  GIANT x2 first index 1215: request of 4278221179 bytes
+  GIANT x2 first index 1727: request of 4294901986 bytes
+  GIANT x2 first index 3255: request of 4294905612 bytes
+  GIANT x2 first index 1219: request of 4294932859 bytes
+  GIANT x2 first index 3259: request of 4294967052 bytes
+  GIANT x2 first index 1223: request of 4294967163 bytes
+  GIANT x2 first index 1731: request of 4294967266 bytes
+  GIANT x3 first index 1228: request of 4294967295 bytes
+  GIANT x3 first index 85257: request of 8589934600 bytes
+  GIANT x3 first index 85255: request of 17179869184 bytes
+  error categories: 3129 distinct; top:
+        6828  failed to read TStreamerInfo list: malformed ROOT data at byte #: byte count # runs past buffer end
+        4113  failed to read TStreamerInfo list: malformed ROOT data at byte #: object byte count # runs past the buffer
+        3706  failed to read TStreamerInfo list: malformed ROOT data at byte #: need # bytes, # remain
+        3533  failed to read TStreamerInfo list: malformed ROOT data at byte #: TNamed runs past its byte count
+        3041  failed to read TStreamerInfo list: malformed ROOT data at byte #: class reference # outside the bytes before i~
+        2375  malformed ROOT data at byte #: byte count # runs past buffer end
+        2306  failed to read TStreamerInfo list: unsupported ROOT layout: TStreamerElement version #
+        1524  failed to read TStreamerInfo list: malformed ROOT data at byte #: TStreamerElement runs # bytes past its byte ~
+        1403  failed to parse ROOT file <scratch>/~
+        1328  failed to read TStreamerInfo list: malformed ROOT data at byte #: TStreamerElement without a byte count
+        1104  failed to read TStreamerInfo list: malformed ROOT data at byte #: TStreamerElement version #: # bytes left aft~
+        1024  failed to read TStreamerInfo list: malformed ROOT data at byte #: class reference # does not point to a class ~
+=== L2_ws_unread_auto
+  pristine: err 456 us || unsupported RooAbsBinning subclass RooParamBinning
+  plan: 133802 trunc=666 random=0 sweep=133136 base_len=42616
+  inputs=133802 ok_same=0 ok_diff_values=0 ok_diff_structure=0 ok_where_pristine_errs=0 clean_err=133774 (same text as pristine: 78877) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=28 live_cap=0 died_other=0 worker_restarts=28
+  slowest: 36674 us at index 93004; largest heap growth: 301056804 bytes at index 713; largest single allocation admitted: 301054269 bytes at index 713
+  GIANT x3 first index 832: request of 1073741824 bytes
+  GIANT x1 first index 786: request of 1073741946 bytes
+  GIANT x1 first index 791: request of 1680683109 bytes
+  GIANT x1 first index 712: request of 1919246692 bytes
+  GIANT x3 first index 830: request of 2147483647 bytes
+  GIANT x3 first index 833: request of 2147483648 bytes
+  GIANT x1 first index 790: request of 3640677632 bytes
+  GIANT x2 first index 1350: request of 4278190260 bytes
+  GIANT x2 first index 818: request of 4278216961 bytes
+  GIANT x2 first index 1354: request of 4294901940 bytes
+  GIANT x2 first index 822: request of 4294928641 bytes
+  GIANT x2 first index 826: request of 4294967041 bytes
+  GIANT x2 first index 1358: request of 4294967220 bytes
+  GIANT x3 first index 831: request of 4294967295 bytes
+  error categories: 3461 distinct; top:
+       78877  unsupported RooAbsBinning subclass RooParamBinning
+        5823  failed to read TStreamerInfo list: malformed ROOT data at byte #: byte count # runs past buffer end
+        3714  malformed ROOT data at byte #: byte count # runs past buffer end
+        3493  failed to read TStreamerInfo list: malformed ROOT data at byte #: object byte count # runs past the buffer
+        3155  failed to read TStreamerInfo list: malformed ROOT data at byte #: need # bytes, # remain
+        2999  failed to read TStreamerInfo list: malformed ROOT data at byte #: TNamed runs past its byte count
+        2597  failed to read TStreamerInfo list: malformed ROOT data at byte #: class reference # outside the bytes before i~
+        1943  failed to read TStreamerInfo list: unsupported ROOT layout: TStreamerElement version #
+        1277  failed to read TStreamerInfo list: malformed ROOT data at byte #: TStreamerElement runs # bytes past its byte ~
+        1116  failed to read TStreamerInfo list: malformed ROOT data at byte #: TStreamerElement without a byte count
+         945  failed to parse ROOT file <scratch>/~
+         936  failed to read TStreamerInfo list: malformed ROOT data at byte #: TStreamerElement version #: # bytes left aft~
+=== L4_hgg_multipdf_ws_auto
+  pristine: ok 1205 us peak=1119284 biggest=18432
+  plan: 207829 trunc=809 random=0 sweep=207020 base_len=51758
+  inputs=207829 ok_same=120721 ok_diff_values=821 ok_diff_structure=34 ok_where_pristine_errs=0 clean_err=86253 (same text as pristine: 0) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=0 live_cap=0 died_other=0 worker_restarts=0
+  slowest: 21112 us at index 40554; largest heap growth: 1330384 bytes at index 18304; largest single allocation admitted: 1048576 bytes at index 18304
+  error categories: 4817 distinct; top:
+       11111  INFOS: malformed ROOT data at byte #: byte count # runs past buffer end
+        6444  INFOS: malformed ROOT data at byte #: object byte count # runs past the buffer
+        6071  INFOS: malformed ROOT data at byte #: need # bytes, # remain
+        6018  INFOS: malformed ROOT data at byte #: TNamed runs past its byte count
+        4936  INFOS: malformed ROOT data at byte #: class reference # outside the bytes before it
+        4232  INFOS: unsupported ROOT layout: TStreamerElement version #
+        2921  INFOS: malformed ROOT data at byte #: TStreamerElement runs # bytes past its byte count
+        2332  INFOS: malformed ROOT data at byte #: TStreamerElement without a byte count
+        2115  INFOS: malformed ROOT data at byte #: class reference # does not point to a class name
+        1867  INFOS: malformed ROOT data at byte #: TStreamerElement version #: # bytes left after its last member
+        1028  INFOS: malformed ROOT data at byte #: object tag #x# after a byte count
+        1025  INFOS: unsupported ROOT layout: TObjArray version #
+=== L4_simul_2d_ws_auto
+  pristine: err 1038 us || RooDataSet data_tree: RooTreeDataStore requires RootFile handle to read tree RooTreeDataStore_data_tree_Tree_data
+  plan: 213270 trunc=830 random=0 sweep=212440 base_len=53113
+  inputs=213270 ok_same=0 ok_diff_values=0 ok_diff_structure=0 ok_where_pristine_errs=34 clean_err=213236 (same text as pristine: 135088) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=0 live_cap=0 died_other=0 worker_restarts=0
+  slowest: 24951 us at index 38668; largest heap growth: 823672 bytes at index 22940; largest single allocation admitted: 524288 bytes at index 22940
+  error categories: 3991 distinct; top:
+      135088  RooDataSet data_tree: RooTreeDataStore requires RootFile handle to read tree RooTreeDataStore_data_tree_Tree_d~
+       11492  INFOS: malformed ROOT data at byte #: byte count # runs past buffer end
+        6528  INFOS: malformed ROOT data at byte #: need # bytes, # remain
+        6477  INFOS: malformed ROOT data at byte #: object byte count # runs past the buffer
+        6120  INFOS: malformed ROOT data at byte #: TNamed runs past its byte count
+        4981  INFOS: malformed ROOT data at byte #: class reference # outside the bytes before it
+        4472  INFOS: unsupported ROOT layout: TStreamerElement version #
+        3059  INFOS: malformed ROOT data at byte #: TStreamerElement runs # bytes past its byte count
+        2398  INFOS: malformed ROOT data at byte #: TStreamerElement without a byte count
+        2183  INFOS: malformed ROOT data at byte #: class reference # does not point to a class name
+        1974  INFOS: malformed ROOT data at byte #: TStreamerElement version #: # bytes left after its last member
+        1111  INFOS: malformed ROOT data at byte #: object tag #x# after a byte count
+=== L4_t2w_parametric_ws_auto
+  pristine: ok 752 us peak=695692 biggest=9216
+  plan: 173307 trunc=675 random=0 sweep=172632 base_len=43161
+  inputs=173307 ok_same=105464 ok_diff_values=958 ok_diff_structure=114 ok_where_pristine_errs=0 clean_err=66771 (same text as pristine: 0) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=0 live_cap=0 died_other=0 worker_restarts=0
+  slowest: 23609 us at index 142365; largest heap growth: 756933 bytes at index 18169; largest single allocation admitted: 524288 bytes at index 18169
+  error categories: 4150 distinct; top:
+        9382  INFOS: malformed ROOT data at byte #: byte count # runs past buffer end
+        5357  INFOS: malformed ROOT data at byte #: object byte count # runs past the buffer
+        4974  INFOS: malformed ROOT data at byte #: need # bytes, # remain
+        4862  INFOS: malformed ROOT data at byte #: TNamed runs past its byte count
+        4101  INFOS: malformed ROOT data at byte #: class reference # outside the bytes before it
+        3362  INFOS: unsupported ROOT layout: TStreamerElement version #
+        2273  INFOS: malformed ROOT data at byte #: TStreamerElement runs # bytes past its byte count
+        1772  INFOS: malformed ROOT data at byte #: TStreamerElement without a byte count
+        1579  INFOS: malformed ROOT data at byte #: class reference # does not point to a class name
+        1518  INFOS: malformed ROOT data at byte #: TStreamerElement version #: # bytes left after its last member
+         836  INFOS: malformed ROOT data at byte #: object tag #x# after a byte count
+         810  INFOS: unsupported ROOT layout: TObjArray version #
+=== L4_ws_auto
+  pristine: ok 496 us peak=252473 biggest=4168
+  plan: 105266 trunc=410 random=0 sweep=104856 base_len=26217
+  inputs=105266 ok_same=67855 ok_diff_values=22 ok_diff_structure=34 ok_where_pristine_errs=0 clean_err=37355 (same text as pristine: 0) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=0 live_cap=0 died_other=0 worker_restarts=0
+  slowest: 9683 us at index 29410; largest heap growth: 252468 bytes at index 46339; largest single allocation admitted: 8160 bytes at index 17907
+  error categories: 2497 distinct; top:
+        6045  INFOS: malformed ROOT data at byte #: byte count # runs past buffer end
+        3380  INFOS: malformed ROOT data at byte #: object byte count # runs past the buffer
+        3072  INFOS: malformed ROOT data at byte #: need # bytes, # remain
+        2894  INFOS: malformed ROOT data at byte #: TNamed runs past its byte count
+        2522  INFOS: malformed ROOT data at byte #: class reference # outside the bytes before it
+        1879  INFOS: unsupported ROOT layout: TStreamerElement version #
+        1234  INFOS: malformed ROOT data at byte #: TStreamerElement runs # bytes past its byte count
+        1076  INFOS: malformed ROOT data at byte #: TStreamerElement without a byte count
+         906  INFOS: malformed ROOT data at byte #: TStreamerElement version #: # bytes left after its last member
+         808  INFOS: malformed ROOT data at byte #: class reference # does not point to a class name
+         458  INFOS: unsupported ROOT layout: TObjArray version #
+         458  INFOS: unsupported ROOT layout: TStreamerInfo version #
+=== L4_ws_pdf_w
+  pristine: ok 936 us peak=577275 biggest=9216
+  plan: 124613 trunc=485 random=0 sweep=124128 base_len=31035
+  inputs=124613 ok_same=76733 ok_diff_values=152 ok_diff_structure=100 ok_where_pristine_errs=0 clean_err=47628 (same text as pristine: 0) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=0 live_cap=0 died_other=0 worker_restarts=0
+  slowest: 9472 us at index 82920; largest heap growth: 691633 bytes at index 17979; largest single allocation admitted: 524288 bytes at index 17979
+  error categories: 3315 distinct; top:
+        7303  INFOS: malformed ROOT data at byte #: byte count # runs past buffer end
+        4113  INFOS: malformed ROOT data at byte #: object byte count # runs past the buffer
+        3706  INFOS: malformed ROOT data at byte #: need # bytes, # remain
+        3533  INFOS: malformed ROOT data at byte #: TNamed runs past its byte count
+        3041  INFOS: malformed ROOT data at byte #: class reference # outside the bytes before it
+        2306  INFOS: unsupported ROOT layout: TStreamerElement version #
+        1524  INFOS: malformed ROOT data at byte #: TStreamerElement runs # bytes past its byte count
+        1328  INFOS: malformed ROOT data at byte #: TStreamerElement without a byte count
+        1104  INFOS: malformed ROOT data at byte #: TStreamerElement version #: # bytes left after its last member
+        1024  INFOS: malformed ROOT data at byte #: class reference # does not point to a class name
+         565  INFOS: unsupported ROOT layout: TStreamerInfo version #
+         564  INFOS: unsupported ROOT layout: TObjArray version #
+=== L4_ws_pdf_wsys
+  pristine: ok 366 us peak=248789 biggest=4168
+  plan: 124613 trunc=485 random=0 sweep=124128 base_len=31035
+  inputs=124613 ok_same=80567 ok_diff_values=22 ok_diff_structure=34 ok_where_pristine_errs=0 clean_err=43990 (same text as pristine: 0) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=0 live_cap=0 died_other=0 worker_restarts=0
+  slowest: 16054 us at index 73672; largest heap growth: 248784 bytes at index 53534; largest single allocation admitted: 8160 bytes at index 17982
+  error categories: 2523 distinct; top:
+        7303  INFOS: malformed ROOT data at byte #: byte count # runs past buffer end
+        4113  INFOS: malformed ROOT data at byte #: object byte count # runs past the buffer
+        3706  INFOS: malformed ROOT data at byte #: need # bytes, # remain
+        3533  INFOS: malformed ROOT data at byte #: TNamed runs past its byte count
+        3041  INFOS: malformed ROOT data at byte #: class reference # outside the bytes before it
+        2306  INFOS: unsupported ROOT layout: TStreamerElement version #
+        1524  INFOS: malformed ROOT data at byte #: TStreamerElement runs # bytes past its byte count
+        1328  INFOS: malformed ROOT data at byte #: TStreamerElement without a byte count
+        1104  INFOS: malformed ROOT data at byte #: TStreamerElement version #: # bytes left after its last member
+        1024  INFOS: malformed ROOT data at byte #: class reference # does not point to a class name
+         565  INFOS: unsupported ROOT layout: TStreamerInfo version #
+         564  INFOS: unsupported ROOT layout: TObjArray version #
+=== L4_ws_unread_auto
+  pristine: err 379 us || unsupported RooAbsBinning subclass RooParamBinning
+  plan: 107676 trunc=420 random=0 sweep=107256 base_len=26817
+  inputs=107676 ok_same=0 ok_diff_values=0 ok_diff_structure=0 ok_where_pristine_errs=0 clean_err=107676 (same text as pristine: 68669) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=0 live_cap=0 died_other=0 worker_restarts=0
+  slowest: 7999 us at index 34816; largest heap growth: 266568 bytes at index 46349; largest single allocation admitted: 8160 bytes at index 17917
+  error categories: 2639 distinct; top:
+       68669  unsupported RooAbsBinning subclass RooParamBinning
+        6230  INFOS: malformed ROOT data at byte #: byte count # runs past buffer end
+        3493  INFOS: malformed ROOT data at byte #: object byte count # runs past the buffer
+        3156  INFOS: malformed ROOT data at byte #: need # bytes, # remain
+        2999  INFOS: malformed ROOT data at byte #: TNamed runs past its byte count
+        2597  INFOS: malformed ROOT data at byte #: class reference # outside the bytes before it
+        1943  INFOS: unsupported ROOT layout: TStreamerElement version #
+        1277  INFOS: malformed ROOT data at byte #: TStreamerElement runs # bytes past its byte count
+        1116  INFOS: malformed ROOT data at byte #: TStreamerElement without a byte count
+         936  INFOS: malformed ROOT data at byte #: TStreamerElement version #: # bytes left after its last member
+         838  INFOS: malformed ROOT data at byte #: class reference # does not point to a class name
+         471  INFOS: unsupported ROOT layout: TObjArray version #
+=== GRAND TOTAL inputs=2696425 ok_same=1272942 ok_diff_values=26198 ok_diff_structure=5578 ok_where_pristine_errs=34 clean_err=1391361 panic_contained=51 panic_propagated=0 hang=0 giant_alloc=261 live_cap=0 died_other=0

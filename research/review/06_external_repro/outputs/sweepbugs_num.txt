@@ -1,0 +1,22 @@
+eval_grad sqrt(@0) at [0.0]: value = 0, grad = [inf]
+eval_grad @0^-2 at [-2.0]: value = 0.25, grad = [0.25]
+eval_grad @0^(1+1) at [-2.0]: value = 4, grad = [-4.0]
+eval_grad @0^@1 at [-2.0, 2.0]: value = 4, grad = [-4.0, NaN]
+sqrt(r) card: r = 0: nll_and_grad -> nll = inf, grad = [0.0, 0.0]; nll() = inf
+sqrt(r) card: r = 0.000000000001: nll_and_grad -> nll = -13.02585092994046, grad = [0.0, 0.0]; nll() = -13.02585092994046
+sqrt(r) card: r = 0.5: nll_and_grad -> nll = -13.019744444929117, grad = [0.00700128602321924, 0.036219449096645914]; nll() = -13.019744444929117
+fit with r fixed at 0: nll = inf, converged = false
+brentq(NaN after 2 calls) on [0,1] -> Ok(5.456968210637569e-13)
+poisson_errors(&[NaN]): TIMEOUT (>5 s, still running)
+poisson_observable_range(NaN, 1e-12): (NaN, NaN)
+gamma_parameter_range(NaN): (0.0, NaN)
+bin_z(5, 0, 0) = (0.0, NaN, NaN)
+bin_z(3, 0.9, 1.0) = (0.9724821233310184, 0.16540537703502203, 0.9284895312491624)
+bin_z(3, 0.95, 1.0) = (0.9359900974547504, 0.1746391431339162, 0.9236843581025639)
+bin_z(3, 1, 1.0) = (0.9784712810931268, 0.1639206442831003, 0.9275953463124464)
+bin_z(3, 1.05, 1.0) = (0.9437669333280809, 0.17264438079192337, 0.9229185754766108)
+bin_z(3, 1.1, 1.0) = (0.9092122800272573, 0.18161904167215906, 0.9180382595044393)
+norm_sf(37) = 5.72557122224431e-300
+norm_sf(38) = 2.88542835e-316
+norm_sf(38.5) = 0e0
+norm_sf(39) = 0e0

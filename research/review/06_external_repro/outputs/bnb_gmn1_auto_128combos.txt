@@ -1,0 +1,48 @@
+config: TwoCh { lo: 100.0, hi: 180.0, nbins: 80, mh_float: false, mh_init: 125.0, mh_lo: 110.0, mh_hi: 150.0, r_init: 1.0, r_lo: -50.0, r_hi: 50.0, lam0: -0.03, alp0: -4.083, na: 20000.0, fa: 0.5, sa: 50.0, siga: 2.0, a_bumps: [], nb: 20000.0, fb: 1.0, sb: 200.0, sigb: 2.0, b_bumps: [(125.0, -160.0)], b_cands: 2, count: "gmn1", n_nuis: 1, n_a: 6, dfa: 0.05, mask_cnt: false }
+==================== audit: two binned categories ====================
+slots = 7, total combinations = 128
+constraint shares k_j = []; formula shares = []
+fixed_channels_lb = -0.545177  (per non-discrete channel: [(7, -0.5451774444795623, true)])
+would fall back to Exhaustive (non-converged fixed-channel bound / >64 local combos): false
+group channel 6 slots [6] spread 19.530813
+    local [0]: lb =       1.806853 (raw 1.306853 + pen 0.50) converged=true r=-0.8000 fake_stat0=2.0000 | multi-start sub-problem min raw = 1.306853 (sub-fit too high by 0.000e0) r=-0.8000 fake_stat0=2.0000
+    local [1]: lb =      21.337666 (raw 20.837666 + pen 0.50) converged=true r=-0.2145 fake_stat0=2.0000 | multi-start sub-problem min raw = 20.837666 (sub-fit too high by 0.000e0) r=-0.2145 fake_stat0=2.0000
+group channel 5 slots [5] spread 9.595689
+    local [0]: lb =       3.141191 (raw 2.641191 + pen 0.50) converged=true r=-0.6156 fake_stat0=2.0000 | multi-start sub-problem min raw = 2.641191 (sub-fit too high by 0.000e0) r=-0.6156 fake_stat0=2.0000
+    local [1]: lb =      12.736880 (raw 12.236880 + pen 0.50) converged=true r=1.7716 fake_stat0=2.0000 | multi-start sub-problem min raw = 12.236880 (sub-fit too high by 6.750e-14) r=1.7716 fake_stat0=2.0000
+group channel 4 slots [4] spread 7.595048
+    local [0]: lb =       3.726924 (raw 3.226924 + pen 0.50) converged=true r=-0.7382 fake_stat0=2.0000 | multi-start sub-problem min raw = 3.226924 (sub-fit too high by 1.021e-14) r=-0.7382 fake_stat0=2.0000
+    local [1]: lb =      11.321972 (raw 10.821972 + pen 0.50) converged=true r=1.6522 fake_stat0=2.0000 | multi-start sub-problem min raw = 10.821972 (sub-fit too high by 8.882e-15) r=1.6522 fake_stat0=2.0000
+group channel 3 slots [3] spread 5.587539
+    local [0]: lb =       4.418427 (raw 3.918427 + pen 0.50) converged=true r=-0.8606 fake_stat0=2.0000 | multi-start sub-problem min raw = 3.918427 (sub-fit too high by 0.000e0) r=-0.8606 fake_stat0=2.0000
+    local [1]: lb =      10.005966 (raw 9.505966 + pen 0.50) converged=true r=1.5330 fake_stat0=2.0000 | multi-start sub-problem min raw = 9.505966 (sub-fit too high by 5.329e-15) r=1.5330 fake_stat0=2.0000
+group channel 2 slots [2] spread 3.573166
+    local [0]: lb =       5.215485 (raw 4.715485 + pen 0.50) converged=true r=-0.9828 fake_stat0=2.0000 | multi-start sub-problem min raw = 4.715485 (sub-fit too high by 0.000e0) r=-0.9828 fake_stat0=2.0000
+    local [1]: lb =       8.788651 (raw 8.288651 + pen 0.50) converged=true r=1.4140 fake_stat0=2.0000 | multi-start sub-problem min raw = 8.288651 (sub-fit too high by 4.796e-14) r=1.4140 fake_stat0=2.0000
+group channel 1 slots [1] spread 1.551930
+    local [0]: lb =       6.117889 (raw 5.617889 + pen 0.50) converged=true r=-1.1049 fake_stat0=2.0000 | multi-start sub-problem min raw = 5.617889 (sub-fit too high by 3.109e-14) r=-1.1049 fake_stat0=2.0000
+    local [1]: lb =       7.669819 (raw 7.169819 + pen 0.50) converged=true r=1.2951 fake_stat0=2.0000 | multi-start sub-problem min raw = 7.169819 (sub-fit too high by 5.418e-14) r=1.2951 fake_stat0=2.0000
+group channel 0 slots [0] spread 0.476166
+    local [1]: lb =       6.649265 (raw 6.149265 + pen 0.50) converged=true r=1.1765 fake_stat0=2.0000 | multi-start sub-problem min raw = 6.149265 (sub-fit too high by 2.043e-14) r=1.1765 fake_stat0=2.0000
+    local [0]: lb =       7.125431 (raw 6.625431 + pen 0.50) converged=true r=-1.2267 fake_stat0=2.0000 | multi-start sub-problem min raw = 6.625431 (sub-fit too high by 0.000e0) r=-1.2267 fake_stat0=2.0000
+combo              L(k) bound       F_exh(k)       F_ref(k)    L - F_ref  note
+[0,0,0,0,0,0,0]      31.007022      22.110735      22.110735      8.896e0  <-- BOUND EXCEEDS ACHIEVED OBJECTIVE (invalid)
+[1,0,0,0,0,0,0]      30.530856      23.524245      23.524245      7.007e0  <-- BOUND EXCEEDS ACHIEVED OBJECTIVE (invalid)
+bound violations (L(k) - F_ref(k) > 1e-4): 115 of 128 ; max (L - F_ref) = 8.896287e0
+replayed DFS decisions (in order; first 40 shown): 1 evaluations, 7 prune decisions
+    EVAL  [1,0,0,0,0,0,0] lower_bound 30.530856  -> penalized NLL 23.524245
+    PRUNE [0,0,0,0,0,0,0] lower_bound 31.007022 - 1e-4 > best_pen 23.524245
+    PRUNE [*,1,0,0,0,0,0] lower_bound 32.082786 - 1e-4 > best_pen 23.524245
+    PRUNE [*,*,1,0,0,0,0] lower_bound 34.104022 - 1e-4 > best_pen 23.524245
+    PRUNE [*,*,*,1,0,0,0] lower_bound 36.118395 - 1e-4 > best_pen 23.524245
+    PRUNE [*,*,*,*,1,0,0] lower_bound 38.125904 - 1e-4 > best_pen 23.524245
+    PRUNE [*,*,*,*,*,1,0] lower_bound 40.126545 - 1e-4 > best_pen 23.524245
+    PRUNE [*,*,*,*,*,*,1] lower_bound 50.061669 - 1e-4 > best_pen 23.524245
+copied bound + DFS reproduces the crate's BranchAndBound evaluation set exactly: true
+Exhaustive      : winner [0,0,0,0,0,0,0] [exp / exp / exp / exp / exp / exp / exp] pen_nll = 22.110735  evaluated 128/128
+BranchAndBound  : winner [1,0,0,0,0,0,0] [pow / exp / exp / exp / exp / exp / exp] pen_nll = 23.524245  evaluated 1/128
+Auto (-> BranchAndBound) : winner [1,0,0,0,0,0,0] [pow / exp / exp / exp / exp / exp / exp] pen_nll = 23.524245  evaluated 1/128
+    Exhaustive winner point: r=-0.8270 fake_stat0=1.1523
+    BranchAndBound winner point: r=-0.7184 fake_stat0=1.1389
+B&B - Exhaustive penalized NLL = +1.413510e0  (DIFFERENT WINNER)
+BMA weight of the exhaustive winner: Exhaustive 0.782291, BranchAndBound NaN;  BMA free energy: Exhaustive 21.865206, BranchAndBound 23.524245

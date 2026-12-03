@@ -1,0 +1,8 @@
+higgsCombine.C1.AsymptoticLimits.mH125.root          q0.025=0.7788  q0.160=1.1262  q0.500=1.6785  q0.840=2.4631  q0.975=3.3949
+higgsCombine.C2.AsymptoticLimits.mH125.root          q0.025=1.3715  q0.160=1.7201  q0.500=2.2640  q0.840=3.0286  q0.975=3.9324
+higgsCombine.C3.AsymptoticLimits.mH125.root          q0.025=6.7125  q0.160=7.0464  q0.500=7.5671  q0.840=8.2991  q0.975=9.1643
+higgsCombine.H1.AsymptoticLimits.mH125.root          q0.025=1.0675  q0.160=1.4218  q0.500=1.9743  q0.840=2.7503  q0.975=3.6666
+higgsCombine.N1.AsymptoticLimits.mH125.root          q0.025=0.8741  q0.160=1.2225  q0.500=1.7694  q0.840=2.5405  q0.975=3.4528
+higgsCombine.N2.AsymptoticLimits.mH125.root          q0.025=1.0211  q0.160=1.3751  q0.500=1.9272  q0.840=2.7028  q0.975=3.6188
+higgsCombine.N3.AsymptoticLimits.mH125.root          q0.025=0.8741  q0.160=1.2225  q0.500=1.7694  q0.840=2.5405  q0.975=3.4528
+higgsCombine.N4.AsymptoticLimits.mH125.root          q0.025=0.2510  q0.160=0.4274  q0.500=0.7654  q0.840=1.3281  q0.975=2.0699

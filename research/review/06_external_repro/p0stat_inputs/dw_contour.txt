@@ -1,0 +1,13 @@
+imax 3
+jmax 1
+kmax 1
+bin A B C
+observation 13 12 15
+bin A A B B C C
+process sig bkg sig bkg sig bkg
+process 0 1 0 1 0 1
+rate 0.001 10 0.001 10 0.001 10
+bkgsys lnN - 1.05 - 1.05 - 1.05
+kA rateParam A bkg (1+0.3*(@0-2)*(@0-2)) r
+kB rateParam B bkg (1+0.04*@0) r
+m rateParam C bkg 1 [0,3]

@@ -1,0 +1,24 @@
+### ext_p0stat_zero sig13.txt 500 1 8
+defaults: cls_acc=0.005 r_rel_acc=0.05 toys_per_point=500 max_iters=30
+N=   5 k=0: CLs=0 err=0  (Clopper-Pearson 68% upper bound on CLs+b = 0.2051); is_converged(cls_err=err, dr tiny) = true
+N=  20 k=0: CLs=0 err=0  (Clopper-Pearson 68% upper bound on CLs+b = 0.0558); is_converged(cls_err=err, dr tiny) = true
+N= 100 k=0: CLs=0 err=0  (Clopper-Pearson 68% upper bound on CLs+b = 0.0114); is_converged(cls_err=err, dr tiny) = true
+seed 1: N=500 k=0 p=0.00000 p_err=0.00000 Z=inf Z_err=0
+seed 2: N=500 k=1 p=0.00200 p_err=0.00200 Z=2.878161739095483 Z_err=1.7331166256035804
+seed 3: N=500 k=0 p=0.00000 p_err=0.00000 Z=inf Z_err=0
+seed 4: N=500 k=2 p=0.00400 p_err=0.00282 Z=2.6520698079021967 Z_err=0.3893732688431033
+seed 5: N=500 k=0 p=0.00000 p_err=0.00000 Z=inf Z_err=0
+seed 6: N=500 k=0 p=0.00000 p_err=0.00000 Z=inf Z_err=0
+seed 7: N=500 k=0 p=0.00000 p_err=0.00000 Z=inf Z_err=0
+seed 8: N=500 k=0 p=0.00000 p_err=0.00000 Z=inf Z_err=0
+
+### CLI: combine-fit combine -M HybridNew count.txt --testStat MLZ -T 100   and   ... --testStat q0 -T 100 --singlePoint 1
+>>> Method used is HybridNew
+
+ -- HybridNew -- 
+Significance: inf +/- 0
+       (p-value = 0 +/- 0, q0_obs = 6.58585)
+
+ -- HybridNew -- 
+Significance: inf +/- 0
+       (p-value = 0 +/- 0, q0_obs = 6.58585)

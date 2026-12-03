@@ -1,0 +1,22 @@
+chA            ggH_hgg                    | note: chA/ggH_hgg (ggH, hgg, 13TeV) -> xs_ggH * pw_hgg / kappa_H2
+chA            ggH_hgg_2018               | ERROR: c7: could not determine Higgs decay mode for signal chA/ggH_hgg_2018 (include one of _hgg, _hzz, _hww, _hbb, _htt, _hmm, _hzg, _hcc, _hgluglu, _hinv)
+cat_hzz        ggH_hgg_2018               | note: cat_hzz/ggH_hgg_2018 (ggH, hzz, 13TeV) -> xs_ggH * pw_hzz / kappa_H2
+chA            qqH_hzz_13TeV              | ERROR: c7: could not determine Higgs decay mode for signal chA/qqH_hzz_13TeV (include one of _hgg, _hzz, _hww, _hbb, _htt, _hmm, _hzg, _hcc, _hgluglu, _hinv)
+chA            ggH_htt_0J_PTH_0_10        | ERROR: c7: could not determine Higgs decay mode for signal chA/ggH_htt_0J_PTH_0_10 (include one of _hgg, _hzz, _hww, _hbb, _htt, _hmm, _hzg, _hcc, _hgluglu, _hinv)
+chA            WH_hbb_13p6TeV             | ERROR: c7: could not determine Higgs decay mode for signal chA/WH_hbb_13p6TeV (include one of _hgg, _hzz, _hww, _hbb, _htt, _hmm, _hzg, _hcc, _hgluglu, _hinv)
+chA            ggH_hmumu                  | ERROR: c7: could not determine Higgs decay mode for signal chA/ggH_hmumu (include one of _hgg, _hzz, _hww, _hbb, _htt, _hmm, _hzg, _hcc, _hgluglu, _hinv)
+chA            ggH_htautau                | ERROR: c7: could not determine Higgs decay mode for signal chA/ggH_htautau (include one of _hgg, _hzz, _hww, _hbb, _htt, _hmm, _hzg, _hcc, _hgluglu, _hinv)
+chA            ggH_hgamgam                | ERROR: c7: could not determine Higgs decay mode for signal chA/ggH_hgamgam (include one of _hgg, _hzz, _hww, _hbb, _htt, _hmm, _hzg, _hcc, _hgluglu, _hinv)
+chA            ggH_hzz4l                  | note: chA/ggH_hzz4l (ggH, hzz, 13TeV) -> xs_ggH * pw_hzz / kappa_H2
+chA            ggH_hww2l2nu               | note: chA/ggH_hww2l2nu (ggH, hww, 13TeV) -> xs_ggH * pw_hww / kappa_H2
+chA            qqZH_hbb                   | ERROR: Higgs model: unrecognized production mode 'qqZH' in chA/qqZH_hbb (expected one of ggH, qqH, VH, WH, ZH, ttH, tHq, tHW, ggZH, bbH, WPlusH, WMinusH)
+chA            ggF_hgg                    | ERROR: Higgs model: unrecognized production mode 'ggF' in chA/ggF_hgg (expected one of ggH, qqH, VH, WH, ZH, ttH, tHq, tHW, ggZH, bbH, WPlusH, WMinusH)
+chA            VBF_hgg                    | ERROR: Higgs model: unrecognized production mode 'VBF' in chA/VBF_hgg (expected one of ggH, qqH, VH, WH, ZH, ttH, tHq, tHW, ggZH, bbH, WPlusH, WMinusH)
+chA            ggH125_hzz                 | ERROR: Higgs model: unrecognized production mode 'ggH125' in chA/ggH125_hzz (expected one of ggH, qqH, VH, WH, ZH, ttH, tHq, tHW, ggZH, bbH, WPlusH, WMinusH)
+chA            WplusH_hbb                 | ERROR: Higgs model: unrecognized production mode 'WplusH' in chA/WplusH_hbb (expected one of ggH, qqH, VH, WH, ZH, ttH, tHq, tHW, ggZH, bbH, WPlusH, WMinusH)
+chA            WPlusH_hbb                 | note: chA/WPlusH_hbb (WH, hbb, 13TeV) -> xs_WH * pw_hbb / kappa_H2
+chA            ggH_0J_PTH_0_10_hgg_2018   | ERROR: c7: could not determine Higgs decay mode for signal chA/ggH_0J_PTH_0_10_hgg_2018 (include one of _hgg, _hzz, _hww, _hbb, _htt, _hmm, _hzg, _hcc, _hgluglu, _hinv)
+hgg_hzz        ggH_2018                   | note: hgg_hzz/ggH_2018 (ggH, hzz, 13TeV) -> xs_ggH * pw_hzz / kappa_H2
+chA            ggH_hzzhgg                 | note: chA/ggH_hzzhgg (ggH, hzz, 13TeV) -> xs_ggH * pw_hzz / kappa_H2
+file=hzz_8TeV.txt   | ERROR: c7: could not determine Higgs decay mode for signal ch1/ggH (include one of _hgg, _hzz, _hww, _hbb, _htt, _hmm, _hzg, _hcc, _hgluglu, _hinv)
+file=hgg_8TeV.txt   | note: ch1/ggH_hzz (ggH, hzz, 13TeV) -> xs_ggH * pw_hzz / kappa_H2

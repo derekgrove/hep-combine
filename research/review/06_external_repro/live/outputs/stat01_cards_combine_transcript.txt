@@ -1,0 +1,64 @@
+##### card stat01   (r range for the fit: [-2, 2])
+$ combine -M MultiDimFit card.txt --algo singles -m 125 -n .single --rMin -2 --rMax 2
+Analyzing bin errors for: prop_binch
+Bin        Contents        Error           Notes                         
+   r :    -1.645   -0.355/+2.636 (68%)
+exit=0
+$ combine -M AsymptoticLimits card.txt -m 125 -n .lim
+Analyzing bin errors for: prop_binch
+Bin        Contents        Error           Notes                         
+Observed Limit: r < 5.4320
+Expected  2.5%: r < 2.9895
+Expected 16.0%: r < 4.0834
+Expected 50.0%: r < 6.1719
+Expected 84.0%: r < 9.9113
+Expected 97.5%: r < 15.5158
+exit=0
+$ combine -M Significance card.txt -m 125 -n .sig
+Analyzing bin errors for: prop_binch
+Bin        Contents        Error           Notes                         
+Significance: 0
+exit=0
+##### card stat01b   (r range for the fit: [-1, 3])
+$ combine -M MultiDimFit card.txt --algo singles -m 125 -n .single --rMin -1 --rMax 3
+Analyzing bin errors for: prop_binch
+Bin        Contents        Error           Notes                         
+   r :    -0.803   -0.197/+0.452 (68%)
+exit=0
+$ combine -M AsymptoticLimits card.txt -m 125 -n .lim
+Analyzing bin errors for: prop_binch
+Bin        Contents        Error           Notes                         
+Observed Limit: r < 0.5364
+Expected  2.5%: r < 0.4794
+Expected 16.0%: r < 0.6413
+Expected 50.0%: r < 0.9023
+Expected 84.0%: r < 1.2908
+Expected 97.5%: r < 1.8584
+exit=0
+$ combine -M Significance card.txt -m 125 -n .sig
+Analyzing bin errors for: prop_binch
+Bin        Contents        Error           Notes                         
+Significance: 0
+exit=0
+##### card stat01c   (r range for the fit: [0, 20])
+$ combine -M MultiDimFit card.txt --algo singles -m 125 -n .single --rMin 0 --rMax 20
+Analyzing bin errors for: prop_binch
+Bin        Contents        Error           Notes                         
+   r :    +0.651   -0.644/+0.684 (68%)
+exit=0
+$ combine -M AsymptoticLimits card.txt -m 125 -n .lim
+Analyzing bin errors for: prop_binch
+Bin        Contents        Error           Notes                         
+Observed Limit: r < 1.9298
+Expected  2.5%: r < 0.7974
+Expected 16.0%: r < 1.0754
+Expected 50.0%: r < 1.5234
+Expected 84.0%: r < 2.1975
+Expected 97.5%: r < 3.0821
+exit=0
+$ combine -M Significance card.txt -m 125 -n .sig
+Analyzing bin errors for: prop_binch
+Bin        Contents        Error           Notes                         
+Significance: 1.01114
+exit=0
+exit=0

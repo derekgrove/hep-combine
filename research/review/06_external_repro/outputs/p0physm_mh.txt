@@ -1,0 +1,103 @@
+model=c7 PO=["higgsMassRange=120,130"]
+POIs=["kappa_W", "kappa_Z", "kappa_tau", "kappa_t", "kappa_b", "kappa_g", "kappa_gam", "MH"]
+added=["kappa_W", "kappa_Z", "kappa_tau", "kappa_t", "kappa_b", "kappa_g", "kappa_gam", "MH"]
+--- point [MH=120]
+  ch1            ggH_hgg                    yield = 10.0000000000
+  ch1            qqH_hzz                    yield = 10.0000000000
+  ch1            bkg                        yield = 20.0000000000
+  nll = -144.4439727057
+  dNLL/dkappa_W    analytic = -1.512716e0  central-diff = -1.512716e0
+  dNLL/dkappa_Z    analytic = -6.072389e0  central-diff = -6.072389e0
+  dNLL/dkappa_tau  analytic = +6.293209e-1  central-diff = +6.293209e-1
+  dNLL/dkappa_t    analytic = +2.881716e-1  central-diff = +2.881716e-1
+  dNLL/dkappa_b    analytic = +5.825987e0  central-diff = +5.825987e0
+  dNLL/dkappa_g    analytic = -4.181073e0  central-diff = -4.181073e0
+  dNLL/dkappa_gam  analytic = -4.977302e0  central-diff = -4.977302e0
+  dNLL/dMH         analytic = +0.000000e0  central-diff = +0.000000e0
+--- point [MH=125]
+  ch1            ggH_hgg                    yield = 10.0000000000
+  ch1            qqH_hzz                    yield = 10.0000000000
+  ch1            bkg                        yield = 20.0000000000
+  nll = -144.4439727057
+  dNLL/dkappa_W    analytic = -1.512716e0  central-diff = -1.512716e0
+  dNLL/dkappa_Z    analytic = -6.072389e0  central-diff = -6.072389e0
+  dNLL/dkappa_tau  analytic = +6.293209e-1  central-diff = +6.293209e-1
+  dNLL/dkappa_t    analytic = +2.881716e-1  central-diff = +2.881716e-1
+  dNLL/dkappa_b    analytic = +5.825987e0  central-diff = +5.825987e0
+  dNLL/dkappa_g    analytic = -4.181073e0  central-diff = -4.181073e0
+  dNLL/dkappa_gam  analytic = -4.977302e0  central-diff = -4.977302e0
+  dNLL/dMH         analytic = +0.000000e0  central-diff = +0.000000e0
+--- point [MH=130]
+  ch1            ggH_hgg                    yield = 10.0000000000
+  ch1            qqH_hzz                    yield = 10.0000000000
+  ch1            bkg                        yield = 20.0000000000
+  nll = -144.4439727057
+  dNLL/dkappa_W    analytic = -1.512716e0  central-diff = -1.512716e0
+  dNLL/dkappa_Z    analytic = -6.072389e0  central-diff = -6.072389e0
+  dNLL/dkappa_tau  analytic = +6.293209e-1  central-diff = +6.293209e-1
+  dNLL/dkappa_t    analytic = +2.881716e-1  central-diff = +2.881716e-1
+  dNLL/dkappa_b    analytic = +5.825987e0  central-diff = +5.825987e0
+  dNLL/dkappa_g    analytic = -4.181073e0  central-diff = -4.181073e0
+  dNLL/dkappa_gam  analytic = -4.977302e0  central-diff = -4.977302e0
+  dNLL/dMH         analytic = +0.000000e0  central-diff = +0.000000e0
+--- point [MH=120, kappa_b=1.5]
+  ch1            ggH_hgg                    yield = 5.7862073385
+  ch1            qqH_hzz                    yield = 5.7862073385
+  ch1            bkg                        yield = 20.0000000000
+  nll = -141.0417746274
+  dNLL/dkappa_W    analytic = -3.269040e0  central-diff = -3.269040e0
+  dNLL/dkappa_Z    analytic = -8.352097e0  central-diff = -8.352097e0
+  dNLL/dkappa_tau  analytic = +4.919045e-1  central-diff = +4.919045e-1
+  dNLL/dkappa_t    analytic = +2.252469e-1  central-diff = +2.252469e-1
+  dNLL/dkappa_b    analytic = +6.830756e0  central-diff = +6.830756e0
+  dNLL/dkappa_g    analytic = -6.114257e0  central-diff = -6.114257e0
+  dNLL/dkappa_gam  analytic = -6.736625e0  central-diff = -6.736625e0
+  dNLL/dMH         analytic = +0.000000e0  central-diff = +0.000000e0
+--- point [MH=130, kappa_b=1.5]
+  ch1            ggH_hgg                    yield = 5.7862073385
+  ch1            qqH_hzz                    yield = 5.7862073385
+  ch1            bkg                        yield = 20.0000000000
+  nll = -141.0417746274
+  dNLL/dkappa_W    analytic = -3.269040e0  central-diff = -3.269040e0
+  dNLL/dkappa_Z    analytic = -8.352097e0  central-diff = -8.352097e0
+  dNLL/dkappa_tau  analytic = +4.919045e-1  central-diff = +4.919045e-1
+  dNLL/dkappa_t    analytic = +2.252469e-1  central-diff = +2.252469e-1
+  dNLL/dkappa_b    analytic = +6.830756e0  central-diff = +6.830756e0
+  dNLL/dkappa_g    analytic = -6.114257e0  central-diff = -6.114257e0
+  dNLL/dkappa_gam  analytic = -6.736625e0  central-diff = -6.736625e0
+  dNLL/dMH         analytic = +0.000000e0  central-diff = +0.000000e0
+
+model=c7 PO=["higgsMassRange=120,130", "mass=130"]
+POIs=["kappa_W", "kappa_Z", "kappa_tau", "kappa_t", "kappa_b", "kappa_g", "kappa_gam", "MH"]
+added=["kappa_W", "kappa_Z", "kappa_tau", "kappa_t", "kappa_b", "kappa_g", "kappa_gam", "MH"]
+--- point [kappa_b=1.5]
+  ch1            ggH_hgg                    yield = 5.8117770488
+  ch1            qqH_hzz                    yield = 5.8117770488
+  ch1            bkg                        yield = 20.0000000000
+  nll = -141.0715571909
+  dNLL/dkappa_W    analytic = -3.210892e0  central-diff = -3.210892e0
+  dNLL/dkappa_Z    analytic = -8.343907e0  central-diff = -8.343907e0
+  dNLL/dkappa_tau  analytic = +4.889761e-1  central-diff = +4.889761e-1
+  dNLL/dkappa_t    analytic = +2.240061e-1  central-diff = +2.240061e-1
+  dNLL/dkappa_b    analytic = +6.789387e0  central-diff = +6.789387e0
+  dNLL/dkappa_g    analytic = -6.114539e0  central-diff = -6.114539e0
+  dNLL/dkappa_gam  analytic = -6.736619e0  central-diff = -6.736619e0
+  dNLL/dMH         analytic = +0.000000e0  central-diff = +0.000000e0
+
+model=defaultModel PO=["higgsMassRange=120,130"]
+POIs=["r", "MH"]
+added=["MH"]
+--- point [MH=120]
+  ch1            ggH_hgg                    yield = 10.0000000000
+  ch1            qqH_hzz                    yield = 10.0000000000
+  ch1            bkg                        yield = 20.0000000000
+  nll = -144.4439727057
+  dNLL/dr          analytic = -5.000000e0  central-diff = -5.000000e0
+  dNLL/dMH         analytic = +0.000000e0  central-diff = +0.000000e0
+--- point [MH=130]
+  ch1            ggH_hgg                    yield = 10.0000000000
+  ch1            qqH_hzz                    yield = 10.0000000000
+  ch1            bkg                        yield = 20.0000000000
+  nll = -144.4439727057
+  dNLL/dr          analytic = -5.000000e0  central-diff = -5.000000e0
+  dNLL/dMH         analytic = +0.000000e0  central-diff = +0.000000e0

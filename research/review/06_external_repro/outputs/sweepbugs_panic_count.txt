@@ -1,0 +1,18 @@
+snap-v050 non-test totals: {'unwrap()': 47, 'expect(': 38, 'panic!': 1, 'unreachable!': 6, 'index[..]': 2930} explicit (unwrap+expect+panic+unreachable) = 92
+    src/main.rs {'unwrap()': 0, 'expect(': 12, 'panic!': 0, 'unreachable!': 1, 'index[..]': 66}
+    src/stats.rs {'unwrap()': 1, 'expect(': 7, 'panic!': 0, 'unreachable!': 0, 'index[..]': 47}
+    src/validate/structure.rs {'unwrap()': 7, 'expect(': 0, 'panic!': 0, 'unreachable!': 1, 'index[..]': 132}
+    src/cards/nuisance_edit.rs {'unwrap()': 8, 'expect(': 0, 'panic!': 0, 'unreachable!': 0, 'index[..]': 120}
+    src/validate/official.rs {'unwrap()': 7, 'expect(': 0, 'panic!': 0, 'unreachable!': 0, 'index[..]': 96}
+    src/shapes.rs {'unwrap()': 6, 'expect(': 0, 'panic!': 0, 'unreachable!': 0, 'index[..]': 57}
+    src/diagnostics.rs {'unwrap()': 0, 'expect(': 5, 'panic!': 0, 'unreachable!': 0, 'index[..]': 250}
+    src/model.rs {'unwrap()': 2, 'expect(': 1, 'panic!': 1, 'unreachable!': 0, 'index[..]': 325}
+snap non-test totals: {'unwrap()': 47, 'expect(': 38, 'panic!': 1, 'unreachable!': 10, 'index[..]': 4098} explicit (unwrap+expect+panic+unreachable) = 96
+    src/main.rs {'unwrap()': 0, 'expect(': 12, 'panic!': 0, 'unreachable!': 1, 'index[..]': 91}
+    src/stats.rs {'unwrap()': 1, 'expect(': 7, 'panic!': 0, 'unreachable!': 0, 'index[..]': 47}
+    src/validate/structure.rs {'unwrap()': 7, 'expect(': 0, 'panic!': 0, 'unreachable!': 1, 'index[..]': 132}
+    src/cards/nuisance_edit.rs {'unwrap()': 8, 'expect(': 0, 'panic!': 0, 'unreachable!': 0, 'index[..]': 120}
+    src/validate/official.rs {'unwrap()': 7, 'expect(': 0, 'panic!': 0, 'unreachable!': 0, 'index[..]': 96}
+    src/shapes.rs {'unwrap()': 6, 'expect(': 0, 'panic!': 0, 'unreachable!': 0, 'index[..]': 57}
+    src/diagnostics.rs {'unwrap()': 0, 'expect(': 5, 'panic!': 0, 'unreachable!': 0, 'index[..]': 250}
+    src/combine_cli.rs {'unwrap()': 0, 'expect(': 0, 'panic!': 0, 'unreachable!': 5, 'index[..]': 213}

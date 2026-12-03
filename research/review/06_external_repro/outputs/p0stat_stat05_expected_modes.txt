@@ -1,0 +1,21 @@
+## 1 combine -M HybridNew count.txt --expectedFromGrid 0.5 -T 500 -s 3
+
+ -- HybridNew -- 
+Limit: r < 4.59972 +/- 0.049534 @ 95.0% CL
+Expected 50.0%: r < 2.00068 +/- 0.13382 @ 95.0% CL
+higgsCombineTest.HybridNew.mH120.3.root
+higgsCombineTest.HybridNew.mH120.3.root.grid.json
+higgsCombineTest.HybridNew.mH120.root
+## 2 combine -M HybridNew count.txt --readHybridResults --grid <companion grid of run 1> --expectedFromGrid 0.5
+grid=higgsCombineTest.HybridNew.mH120.3.root.grid.json
+
+ -- HybridNew -- 
+Expected 50.0%: r < 2.00068 +/- 0.13382 @ 95.0% CL
+## 3 hybrid-limits count.txt --from-grid <grid> --expected
+HybridNew (LHC, CLs): observed r < 4.59972 +/- 0.04953 @ 95.0% CL (9 grid pts, 15000 toys)
+  Expected  2.5%: r < 1.11776 +/- 0.2362
+  Expected 16.0%: r < 1.3786 +/- 0.2338
+  Expected 50.0%: r < 2.00068 +/- 0.1338
+  Expected 84.0%: r < 2.60574 +/- 0.1217
+  Expected 97.5%: r < 3.8103 +/- 0.1584
+higgsCombineTest.HybridNew.mH120.3.root {'limit': [np.float64(2.0006776416073677), np.float64(4.599718189871875)], 'limitErr': [np.float64(0.1338185831596791), np.float64(0.04953378205481428)], 'quantileExpected': [np.float32(0.5), np.float32(-1.0)]}

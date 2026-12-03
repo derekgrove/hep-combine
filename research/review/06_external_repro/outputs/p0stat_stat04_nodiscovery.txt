@@ -1,0 +1,39 @@
+### harness: ext_p0stat_dw dw_nodiscovery.txt 0.17 / 1.0
+pois: ["r"]
+TRUTH profile scan (step 0.005): global min r=3.0050 nll=-38.136274; 68% interval [0.5350, 3.5350]
+TRUTH set 2dNLL<1: r in [0.5400, 3.5300] (profiled over all other params incl. m)
+TRUTH set 2dNLL<2.2957: r in [0.2850, 3.7700] (profiled over all other params incl. m)
+TRUTH set 2dNLL<5.9915: r in [-0.1350, 4.1750] (profiled over all other params incl. m)
+TRUTH local min near start: r=0.7650 nll=-37.942701 (dNLL vs global 0.1936)
+plain fit from start: r=1.0311 nll=-38.050308
+
+===== Singles =====
+best_poi_values=[1.0310572984678872] best_nll=-38.050308 ndof=1
+singles: r best=1.0311 lo68=0.4943 hi68=3.5724
+
+===== Impact("bkgsys") =====
+best_poi_values=[1.0310572984678872] best_nll=-38.050308 ndof=1
+impact: nuis_fit=[-0.9044046183953166, 0.08176958183689909, 1.0673888587468319]
+  r best=1.0311 at_lo=0.9339 at_hi=1.1331 impact=0.1020
+
+===== Contour2D =====
+ERR multi_dim_fit: unknown parameter 'm'
+pois: ["r"]
+TRUTH profile scan (step 0.005): global min r=3.0050 nll=-38.136274; 68% interval [0.5350, 3.5350]
+TRUTH set 2dNLL<1: r in [0.5400, 3.5300] (profiled over all other params incl. m)
+TRUTH set 2dNLL<2.2957: r in [0.2850, 3.7700] (profiled over all other params incl. m)
+TRUTH set 2dNLL<5.9915: r in [-0.1350, 4.1750] (profiled over all other params incl. m)
+TRUTH local min near start: r=1.0300 nll=-38.050306 (dNLL vs global 0.0860)
+plain fit from start: r=1.0311 nll=-38.050308
+
+===== Singles =====
+best_poi_values=[1.031057298561166] best_nll=-38.050308 ndof=1
+singles: r best=1.0311 lo68=0.4943 hi68=3.5724
+
+===== Impact("bkgsys") =====
+best_poi_values=[1.031057298561166] best_nll=-38.050308 ndof=1
+impact: nuis_fit=[-0.9044046183952371, 0.08176957984673046, 1.0673888587474052]
+  r best=1.0311 at_lo=0.9339 at_hi=1.1331 impact=0.1020
+
+===== Contour2D =====
+ERR multi_dim_fit: unknown parameter 'm'

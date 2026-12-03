@@ -1,0 +1,27 @@
+== default model
+templates=0 formulas=0 cell_stats=0 yield_exprs=0  -> analytic branch taken: true
+names = ["lumi", "bnorm", "r"]
+pois  = ["r"] (last index = 2)
+point = [0.3, -0.4, 1.2]
+max |jacobian - central diff| = 6.846e-10
+== multiSignalModel
+templates=0 formulas=0 cell_stats=0 yield_exprs=0  -> analytic branch taken: true
+names = ["lumi", "bnorm", "r", "rA", "rB"]
+pois  = ["rA", "rB"] (last index = 4)
+point = [0.3, -0.4, 1.2, 1.3, 0.7]
+  MISMATCH cell ("A", "sigA") d/drA: jacobian = +0.000000  central-diff = +5.073723
+  MISMATCH cell ("B", "sigA") d/drA: jacobian = +0.000000  central-diff = +2.029489
+  MISMATCH cell ("A", "sigA") d/drB: jacobian = +6.595841  central-diff = +0.000000
+  MISMATCH cell ("B", "sigA") d/drB: jacobian = +2.638336  central-diff = +0.000000
+max |jacobian - central diff| = 6.596e0
+
+# CLI diagnostics --model multiSignalModel, toys 0 vs 4000, and independent reference
+names ['lumi', 'bnorm', 'rA', 'rB']
+A sigA: yield 6.2500  correct linear err 8.4054  tool linear 7.1272
+A sigB: yield 3.7500  correct linear err 3.4186  tool linear 3.4186
+A bkg: yield 20.0000  correct linear err 3.7747  tool linear 3.7747
+A total: correct linear err 5.4772  tool linear 11.1549  sqrt(n_obs) 5.4772
+B sigA: yield 2.5000  correct linear err 3.3622  tool linear 2.8509
+B sigB: yield 7.5000  correct linear err 6.8371  tool linear 6.8371
+B bkg: yield 15.0000  correct linear err 1.6061  tool linear 1.6061
+B total: correct linear err 5.0000  tool linear 9.7801  sqrt(n_obs) 5.0000

@@ -1,0 +1,4 @@
+MH= 120.00  BRbb+BRss=6.5388e-01  SMBRs=1.00001  Gscal_tot=1.817341  yield(ggH_hgg, qqH_hzz)=10/Gscal_tot=5.502544
+MH= 125.00  BRbb+BRss=5.8265e-01  SMBRs=1.00009  Gscal_tot=1.728245  yield(ggH_hgg, qqH_hzz)=10/Gscal_tot=5.786215
+MH= 125.09  BRbb+BRss=5.8115e-01  SMBRs=0.99999  Gscal_tot=1.726445  yield(ggH_hgg, qqH_hzz)=10/Gscal_tot=5.792249
+MH= 130.00  BRbb+BRss=4.9871e-01  SMBRs=1.00000  Gscal_tot=1.623391  yield(ggH_hgg, qqH_hzz)=10/Gscal_tot=6.159944

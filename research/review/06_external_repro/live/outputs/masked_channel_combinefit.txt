@@ -1,0 +1,18 @@
+## sr61_37
+Best fit r: 1.38707e-06  -1.38707e-06/+20  (68% CL)
+card.txt fitDiagnostics.m.root higgsCombine.m.FitDiagnostics.mH120.root shapes.root 
+shapes_prefit  CR  total_background 100.0000+-16.7919 80.0000+-13.9733
+shapes_prefit  SR  total_background 50.0000+-10.0808 30.0000+-6.6310
+shapes_fit_b   CR  total_background 100.0000+-8.0623 80.0000+-6.8698
+shapes_fit_b   SR  total_background 50.0000+-6.1707 30.0000+-4.2488
+shapes_fit_s   CR  total_background 100.0000+-15.8789 80.0000+-13.6499
+shapes_fit_s   SR  total_background 50.0000+-8.2918 30.0000+-5.1960
+## sr347_263
+Best fit r: 1.38707e-06  -1.38707e-06/+20  (68% CL)
+card.txt fitDiagnostics.m.root higgsCombine.m.FitDiagnostics.mH120.root shapes.root 
+shapes_prefit  CR  total_background 100.0000+-16.7919 80.0000+-13.9733
+shapes_prefit  SR  total_background 50.0000+-10.0808 30.0000+-6.6310
+shapes_fit_b   CR  total_background 100.0000+-8.0623 80.0000+-6.8698
+shapes_fit_b   SR  total_background 50.0000+-4.6946 30.0000+-2.9663
+shapes_fit_s   CR  total_background 100.0000+-15.8789 80.0000+-13.6499
+shapes_fit_s   SR  total_background 50.0000+-7.5478 30.0000+-4.5473

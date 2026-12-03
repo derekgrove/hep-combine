@@ -1,0 +1,46 @@
+=== b_lnU
+card.nofloat = {}  card.flat_params = []
+n_lnn = 2  n_rp = 0  pois = [2]
+  [0] lumi       init=0        bounds=((-inf, inf)) constant=false is_flat(lnU)=false constrained=true is_flat_param=false model_nuisance=true attrs=["optimizeBounds", "createGaussianConstraint"]
+  [1] bnorm      init=0        bounds=((-1.0, 1.0)) constant=false is_flat(lnU)=true constrained=false is_flat_param=false model_nuisance=true attrs=[]
+  [2] r          init=1        bounds=((0.0, inf)) constant=false is_flat(lnU)=false constrained=false is_flat_param=false model_nuisance=false attrs=["POI", "group_POI"]
+allConstrainedNuisances -> ["lumi", "bnorm"]
+freezeWithAttributes flatParam (nuisance universe) -> []
+flatParam attribute over all params -> []
+bins = ["SR", "CR"]
+bin_yields(nominal, with signal) = [25.0, 100.0]  sum=125
+cell_yields(nominal) = [5.0, 20.0, 0.0, 100.0]
+FIT nll=-415.9889142205142 converged=true
+  lumi       = +0.000000 +- 1.000000
+  bnorm      = +0.000000 +- 0.144270
+  r          = +1.000000 +- 1.104315
+--- breakdown
+breakdown r = 1  -1 / +1.17 (total)
+  stat-only: -0.9345 / +1.068,  syst: -0.356 / +0.4792
+
+r = 1  -1 / +1.17 (total)
+  stat                     -0.9345 / +1.068
+  syst (total)             -0.356 / +0.4792
+=== b_rp
+card.nofloat = {}  card.flat_params = []
+n_lnn = 1  n_rp = 1  pois = [2]
+  [0] lumi       init=0        bounds=((-inf, inf)) constant=false is_flat(lnU)=false constrained=true is_flat_param=false model_nuisance=true attrs=["optimizeBounds", "createGaussianConstraint"]
+  [1] bnorm      init=1        bounds=((0.5, 2.0)) constant=false is_flat(lnU)=false constrained=false is_flat_param=true model_nuisance=false attrs=["flatParam"]
+  [2] r          init=1        bounds=((0.0, inf)) constant=false is_flat(lnU)=false constrained=false is_flat_param=false model_nuisance=false attrs=["POI", "group_POI"]
+allConstrainedNuisances -> ["lumi"]
+freezeWithAttributes flatParam (nuisance universe) -> []
+flatParam attribute over all params -> ["bnorm"]
+bins = ["SR", "CR"]
+bin_yields(nominal, with signal) = [25.0, 100.0]  sum=125
+cell_yields(nominal) = [5.0, 20.0, 0.0, 100.0]
+FIT nll=-415.9889142205142 converged=true
+  lumi       = +0.000000 +- 1.000000
+  bnorm      = +1.000000 +- 0.100000
+  r          = +1.000000 +- 1.104315
+--- breakdown
+breakdown r = 1  -1 / +1.17 (total)
+  stat-only: -1 / +1.135,  syst: -0 / +0.2861
+
+r = 1  -1 / +1.17 (total)
+  stat                     -1 / +1.135
+  syst (total)             -0 / +0.2861

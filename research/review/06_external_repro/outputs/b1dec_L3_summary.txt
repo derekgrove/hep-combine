@@ -1,0 +1,136 @@
+seed=2842 random_per_target=0 sweep=true wall=91.9s
+=== L3_hgg_multipdf_ws_auto
+  pristine: ok 955 us peak=1010738 biggest=18432
+  plan: 160023 trunc=623 random=0 sweep=159400 base_len=39853
+  inputs=160023 ok_same=47110 ok_diff_values=6933 ok_diff_structure=1532 ok_where_pristine_errs=0 clean_err=104444 (same text as pristine: 0) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=4 live_cap=0 died_other=0 worker_restarts=4
+  slowest: 17094 us at index 151348; largest heap growth: 135228209 bytes at index 123480; largest single allocation admitted: 134217728 bytes at index 123480
+  GIANT x2 first index 123477: request of 8589934600 bytes
+  GIANT x2 first index 123475: request of 17179869184 bytes
+  error categories: 2863 distinct; top:
+       23909  malformed ROOT data at byte #: byte count # runs past buffer end
+        7830  at offset #: back-reference # to unknown object
+        3004  at offset #: object byte count # exceeds remaining # bytes
+        2900  malformed ROOT data at byte #: need # bytes, # remain
+        2843  RooSTLRefCountList<RooAbsArg>::_refCount: array of # x # bytes exceeds remaining # bytes
+        2520  RooSTLRefCountList<RooAbsArg>::_storage: # elements exceed remaining # bytes
+        2285  unsupported TNamed version #
+        2210  TNamed version #: ran # bytes past byte-count end
+        1805  at offset #: class back-reference # not found
+        1704  RooSTLRefCountList<RooAbsArg> version #: no TStreamerInfo in file
+        1662  TNamed version #: # unread bytes before byte-count end
+        1484  RooSTLRefCountList<RooAbsArg>::_storage: cannot determine member-wise value class
+=== L3_simul_2d_ws_auto
+  pristine: err 736 us || RooDataSet data_tree: RooTreeDataStore requires RootFile handle to read tree RooTreeDataStore_data_tree_Tree_data
+  plan: 71021 trunc=277 random=0 sweep=70744 base_len=17689
+  inputs=71021 ok_same=0 ok_diff_values=0 ok_diff_structure=0 ok_where_pristine_errs=0 clean_err=71021 (same text as pristine: 23958) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=0 live_cap=0 died_other=0 worker_restarts=0
+  slowest: 2339 us at index 38933; largest heap growth: 793367 bytes at index 4079; largest single allocation admitted: 524288 bytes at index 631
+  error categories: 1912 distinct; top:
+       23958  RooDataSet data_tree: RooTreeDataStore requires RootFile handle to read tree RooTreeDataStore_data_tree_Tree_d~
+       11907  malformed ROOT data at byte #: byte count # runs past buffer end
+        2683  at offset #: back-reference # to unknown object
+        1400  at offset #: object byte count # exceeds remaining # bytes
+        1257  malformed ROOT data at byte #: need # bytes, # remain
+        1200  RooSTLRefCountList<RooAbsArg>::_refCount: array of # x # bytes exceeds remaining # bytes
+        1186  RooSTLRefCountList<RooAbsArg>::_storage: # elements exceed remaining # bytes
+         966  at offset #: class back-reference # not found
+         946  TNamed version #: ran # bytes past byte-count end
+         848  unsupported TNamed version #
+         802  RooPrintable: missing byte count in version header
+         720  RooSTLRefCountList<RooAbsArg> version #: no TStreamerInfo in file
+=== L3_t2w_parametric_ws_auto
+  pristine: ok 613 us peak=609130 biggest=9216
+  plan: 89545 trunc=349 random=0 sweep=89196 base_len=22302
+  inputs=89545 ok_same=24478 ok_diff_values=3530 ok_diff_structure=1930 ok_where_pristine_errs=0 clean_err=59607 (same text as pristine: 0) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=0 live_cap=0 died_other=0 worker_restarts=0
+  slowest: 7136 us at index 75022; largest heap growth: 1430931 bytes at index 23751; largest single allocation admitted: 1179648 bytes at index 2979
+  error categories: 2229 distinct; top:
+       14720  malformed ROOT data at byte #: byte count # runs past buffer end
+        4288  at offset #: back-reference # to unknown object
+        1952  malformed ROOT data at byte #: need # bytes, # remain
+        1639  at offset #: object byte count # exceeds remaining # bytes
+        1440  RooSTLRefCountList<RooAbsArg>::_refCount: array of # x # bytes exceeds remaining # bytes
+        1382  RooSTLRefCountList<RooAbsArg>::_storage: # elements exceed remaining # bytes
+        1132  RooPrintable: missing byte count in version header
+         984  at offset #: class back-reference # not found
+         980  TNamed version #: ran # bytes past byte-count end
+         931  unsupported TNamed version #
+         864  RooSTLRefCountList<RooAbsArg> version #: no TStreamerInfo in file
+         720  RooSTLRefCountList<RooAbsArg>::_refCount version #: ran # bytes past byte-count end
+=== L3_ws_auto
+  pristine: ok 259 us peak=196545 biggest=4168
+  plan: 20918 trunc=82 random=0 sweep=20836 base_len=5212
+  inputs=20918 ok_same=5764 ok_diff_values=1514 ok_diff_structure=44 ok_where_pristine_errs=0 clean_err=13588 (same text as pristine: 0) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=8 live_cap=0 died_other=0 worker_restarts=8
+  slowest: 22362 us at index 6163; largest heap growth: 134414209 bytes at index 18239; largest single allocation admitted: 134217728 bytes at index 6163
+  GIANT x4 first index 6160: request of 8589934600 bytes
+  GIANT x4 first index 6158: request of 17179869184 bytes
+  error categories: 638 distinct; top:
+        3402  malformed ROOT data at byte #: byte count # runs past buffer end
+         594  at offset #: back-reference # to unknown object
+         464  at offset #: object byte count # exceeds remaining # bytes
+         354  RooPrintable: missing byte count in version header
+         335  at offset #: class back-reference # not found
+         315  TNamed version #: ran # bytes past byte-count end
+         288  malformed ROOT data at byte #: need # bytes, # remain
+         252  unsupported TNamed version #
+         244  RooSTLRefCountList<RooAbsArg>::_refCount: array of # x # bytes exceeds remaining # bytes
+         240  RooSTLRefCountList<RooAbsArg>::_storage: # elements exceed remaining # bytes
+         222  RooPrintable version #: no TStreamerInfo in file
+         170  RooAbsCollection::_list: # elements exceed remaining # bytes
+=== L3_ws_pdf_w
+  pristine: ok 440 us peak=512137 biggest=9216
+  plan: 77253 trunc=301 random=0 sweep=76952 base_len=19241
+  inputs=77253 ok_same=21426 ok_diff_values=4465 ok_diff_structure=486 ok_where_pristine_errs=0 clean_err=50858 (same text as pristine: 0) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=18 live_cap=0 died_other=0 worker_restarts=18
+  slowest: 22132 us at index 42874; largest heap growth: 134729801 bytes at index 74602; largest single allocation admitted: 134217728 bytes at index 38710
+  GIANT x9 first index 38707: request of 8589934600 bytes
+  GIANT x9 first index 38705: request of 17179869184 bytes
+  error categories: 1131 distinct; top:
+       12784  malformed ROOT data at byte #: byte count # runs past buffer end
+        2863  at offset #: back-reference # to unknown object
+        1643  at offset #: object byte count # exceeds remaining # bytes
+        1199  malformed ROOT data at byte #: need # bytes, # remain
+        1164  RooSTLRefCountList<RooAbsArg>::_refCount: array of # x # bytes exceeds remaining # bytes
+        1163  TNamed version #: ran # bytes past byte-count end
+        1150  at offset #: class back-reference # not found
+        1137  RooSTLRefCountList<RooAbsArg>::_storage: # elements exceed remaining # bytes
+        1039  unsupported TNamed version #
+        1026  RooPrintable: missing byte count in version header
+         696  RooSTLRefCountList<RooAbsArg> version #: no TStreamerInfo in file
+         684  RooPrintable version #: no TStreamerInfo in file
+=== L3_ws_pdf_wsys
+  pristine: ok 308 us peak=183651 biggest=4168
+  plan: 15260 trunc=60 random=0 sweep=15200 base_len=3803
+  inputs=15260 ok_same=4251 ok_diff_values=1081 ok_diff_structure=56 ok_where_pristine_errs=0 clean_err=9866 (same text as pristine: 0) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=6 live_cap=0 died_other=0 worker_restarts=6
+  slowest: 27904 us at index 8481; largest heap growth: 134401312 bytes at index 12517; largest single allocation admitted: 134217728 bytes at index 4309
+  GIANT x3 first index 4306: request of 8589934600 bytes
+  GIANT x3 first index 4304: request of 17179869184 bytes
+  error categories: 616 distinct; top:
+        2428  malformed ROOT data at byte #: byte count # runs past buffer end
+         432  at offset #: back-reference # to unknown object
+         330  at offset #: object byte count # exceeds remaining # bytes
+         262  RooPrintable: missing byte count in version header
+         230  at offset #: class back-reference # not found
+         225  TNamed version #: ran # bytes past byte-count end
+         217  malformed ROOT data at byte #: need # bytes, # remain
+         180  unsupported TNamed version #
+         164  RooSTLRefCountList<RooAbsArg>::_refCount: array of # x # bytes exceeds remaining # bytes
+         162  RooPrintable version #: no TStreamerInfo in file
+         160  RooSTLRefCountList<RooAbsArg>::_storage: # elements exceed remaining # bytes
+         130  RooAbsCollection::_list: # elements exceed remaining # bytes
+=== L3_ws_unread_auto
+  pristine: err 251 us || unsupported RooAbsBinning subclass RooParamBinning
+  plan: 23062 trunc=90 random=0 sweep=22972 base_len=5746
+  inputs=23062 ok_same=0 ok_diff_values=0 ok_diff_structure=0 ok_where_pristine_errs=0 clean_err=23062 (same text as pristine: 7942) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=0 live_cap=0 died_other=0 worker_restarts=0
+  slowest: 2036 us at index 13972; largest heap growth: 219279 bytes at index 21971; largest single allocation admitted: 18360 bytes at index 1515
+  error categories: 869 distinct; top:
+        7942  unsupported RooAbsBinning subclass RooParamBinning
+        3800  malformed ROOT data at byte #: byte count # runs past buffer end
+         671  at offset #: back-reference # to unknown object
+         503  at offset #: object byte count # exceeds remaining # bytes
+         355  at offset #: class back-reference # not found
+         345  TNamed version #: ran # bytes past byte-count end
+         324  RooSTLRefCountList<RooAbsArg>::_refCount: array of # x # bytes exceeds remaining # bytes
+         320  RooSTLRefCountList<RooAbsArg>::_storage: # elements exceed remaining # bytes
+         318  malformed ROOT data at byte #: need # bytes, # remain
+         316  RooPrintable: missing byte count in version header
+         276  unsupported TNamed version #
+         216  RooPrintable version #: no TStreamerInfo in file
+=== GRAND TOTAL inputs=457082 ok_same=103029 ok_diff_values=17523 ok_diff_structure=4048 ok_where_pristine_errs=0 clean_err=332446 panic_contained=0 panic_propagated=0 hang=0 giant_alloc=36 live_cap=0 died_other=0

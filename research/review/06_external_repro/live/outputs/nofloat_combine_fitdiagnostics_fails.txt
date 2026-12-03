@@ -1,0 +1,10 @@
+## a_nofloat
+$ combine -M FitDiagnostics a_nofloat.txt -m 125 -n .a_nofloat --setParameters r=1 --freezeParameters r
+Caught exception Error: no category in dataset. You should try to recreate your datacard as a Fake shape datacard -- combineCards.py mycard.txt -S > myshapecard.txt OR rerun with option --forceRecreateNLL
+fit_s missing
+fit_b missing
+## a_plain
+$ combine -M FitDiagnostics a_plain.txt -m 125 -n .a_plain --setParameters r=1 --freezeParameters r
+Caught exception Error: no category in dataset. You should try to recreate your datacard as a Fake shape datacard -- combineCards.py mycard.txt -S > myshapecard.txt OR rerun with option --forceRecreateNLL
+fit_s missing
+fit_b missing

@@ -1,0 +1,215 @@
+=== [fn_nms] $ combine-fit combine -M AsymptoticLimits count.txt -n X -m 125.5 -s 7
+exit=0
+--- stdout (last 6 lines)
+Observed Limit: r < 4.5728
+Expected  2.5%: r < 0.9618
+Expected 16.0%: r < 1.3374
+Expected 50.0%: r < 1.9816
+Expected 84.0%: r < 3.0106
+Expected 97.5%: r < 4.4172
+--- stderr (last 4 lines)
+--- files: higgsCombineX.AsymptoticLimits.mH125.5.7.root 
+=== [fn_toys] $ combine-fit combine -M GenerateOnly count.txt -t 2 -s 7 -n T
+exit=0
+--- stdout (last 6 lines)
+>>> Random number generator seed is 7
+>>> Method used is GenerateOnly
+
+ --- GenerateOnly --- 
+Generated 2 toy(s) at r = 0 (seed = 7)
+Saved toys to higgsCombineT.GenerateOnly.mH120.7.root.toys.json
+--- stderr (last 4 lines)
+--- files: higgsCombineT.GenerateOnly.mH120.7.root higgsCombineT.GenerateOnly.mH120.7.root.toys.json 
+=== [fn_seedm1] $ combine-fit combine -M AsymptoticLimits count.txt -s -1
+exit=0
+--- stdout (last 6 lines)
+Observed Limit: r < 4.5728
+Expected  2.5%: r < 0.9618
+Expected 16.0%: r < 1.3374
+Expected 50.0%: r < 1.9816
+Expected 84.0%: r < 3.0106
+Expected 97.5%: r < 4.4172
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.AsymptoticLimits.mH120.493823672.root 
+=== [fn_kw] $ combine-fit combine -M AsymptoticLimits count.txt --keyword-value FOO=3
+exit=0
+--- stdout (last 6 lines)
+Observed Limit: r < 4.5728
+Expected  2.5%: r < 0.9618
+Expected 16.0%: r < 1.3374
+Expected 50.0%: r < 1.9816
+Expected 84.0%: r < 3.0106
+Expected 97.5%: r < 4.4172
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.AsymptoticLimits.mH120.FOO3.root 
+=== [fn_track] $ combine-fit combine -M MultiDimFit count.txt --trackParameters bkgsys --trackErrors bkgsys
+exit=0
+--- stdout (last 6 lines)
+>>> Method used is MultiDimFit
+Doing initial fit: 
+
+ --- MultiDimFit ---
+best fit parameter values: 
+   r :    +2.333
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.MultiDimFit.mH120.root 
+=== [fn_sig] $ combine-fit combine -M Significance count.txt -m 130
+exit=0
+--- stdout (last 6 lines)
+ <<< combine-fit 0.6.0, Combine v11.1.0 command line >>>
+>>> Random number generator seed is 123456
+>>> Method used is Significance
+
+ -- Significance -- 
+Significance: 2.56629
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.Significance.mH130.root 
+=== [fn_fd] $ combine-fit combine -M FitDiagnostics count.txt
+exit=0
+--- stdout (last 6 lines)
+ <<< combine-fit 0.6.0, Combine v11.1.0 command line >>>
+>>> Random number generator seed is 123456
+>>> Method used is FitDiagnostics
+
+ --- FitDiagnostics ---
+Best fit r: 2.33333  -1.05987/+1.27737  (68% CL)
+--- stderr (last 4 lines)
+--- files: fitDiagnosticsTest.root higgsCombineTest.FitDiagnostics.mH120.root 
+=== [fn_mdf_grid] $ combine-fit combine -M MultiDimFit count.txt --algo grid --points 3 --rMax 6
+exit=0
+--- stdout (last 6 lines)
+ <<< Combine >>> 
+ <<< combine-fit 0.6.0, Combine v11.1.0 command line >>>
+>>> Random number generator seed is 123456
+>>> Method used is MultiDimFit
+Doing initial fit: 
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.MultiDimFit.mH120.root 
+=== [fn_hn_quant] $ combine-fit combine -M HybridNew count.txt --expectedFromGrid 0.5 -T 20
+exit=0
+--- stdout (last 6 lines)
+>>> Random number generator seed is 123456
+>>> Method used is HybridNew
+
+ -- HybridNew -- 
+Limit: r < 4.52666 +/- 0.0083711 @ 95.0% CL
+Expected 50.0%: r < 1.97778 +/- 0.31245 @ 95.0% CL
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.HybridNew.mH120.root higgsCombineTest.HybridNew.mH120.root.grid.json 
+=== base/higgsCombineTest.AsymptoticLimits.mH120.root
+keys: ['toys;1', 'limit;1']
+entries: 6
+branches: [('limit', 'double'), ('limitErr', 'double'), ('mh', 'double'), ('syst', 'int32_t'), ('iToy', 'int32_t'), ('iSeed', 'int32_t'), ('iChannel', 'int32_t'), ('t_cpu', 'float'), ('t_real', 'float'), ('quantileExpected', 'float')]
+  limit: [np.float64(0.9617975188237021), np.float64(1.3373778066427973), np.float64(1.9816191383923862), np.float64(3.0106148071223027), np.float64(4.41723274069407), np.float64(4.572797505593832)]
+  limitErr: [np.float64(0.0), np.float64(0.0), np.float64(0.0), np.float64(0.0), np.float64(0.0), np.float64(0.0)]
+  mh: [np.float64(120.0), np.float64(120.0), np.float64(120.0), np.float64(120.0), np.float64(120.0), np.float64(120.0)]
+  syst: [np.int32(1), np.int32(1), np.int32(1), np.int32(1), np.int32(1), np.int32(1)]
+  iToy: [np.int32(0), np.int32(0), np.int32(0), np.int32(0), np.int32(0), np.int32(0)]
+  iSeed: [np.int32(123456), np.int32(123456), np.int32(123456), np.int32(123456), np.int32(123456), np.int32(123456)]
+  iChannel: [np.int32(0), np.int32(0), np.int32(0), np.int32(0), np.int32(0), np.int32(0)]
+  t_cpu: [np.float32(0.0), np.float32(0.0), np.float32(0.0), np.float32(0.0), np.float32(0.0), np.float32(0.0)]
+  t_real: [np.float32(0.0), np.float32(0.0), np.float32(0.0), np.float32(0.0), np.float32(0.0), np.float32(0.0)]
+  quantileExpected: [np.float32(0.025), np.float32(0.16), np.float32(0.5), np.float32(0.84), np.float32(0.975), np.float32(-1.0)]
+=== fn_nms/higgsCombineX.AsymptoticLimits.mH125.5.7.root
+keys: ['toys;1', 'limit;1']
+entries: 6
+branches: [('limit', 'double'), ('limitErr', 'double'), ('mh', 'double'), ('syst', 'int32_t'), ('iToy', 'int32_t'), ('iSeed', 'int32_t'), ('iChannel', 'int32_t'), ('t_cpu', 'float'), ('t_real', 'float'), ('quantileExpected', 'float')]
+  limit: [np.float64(0.9617975188237021), np.float64(1.3373778066427973), np.float64(1.9816191383923862), np.float64(3.0106148071223027), np.float64(4.41723274069407), np.float64(4.572797505593832)]
+  limitErr: [np.float64(0.0), np.float64(0.0), np.float64(0.0), np.float64(0.0), np.float64(0.0), np.float64(0.0)]
+  mh: [np.float64(125.5), np.float64(125.5), np.float64(125.5), np.float64(125.5), np.float64(125.5), np.float64(125.5)]
+  syst: [np.int32(1), np.int32(1), np.int32(1), np.int32(1), np.int32(1), np.int32(1)]
+  iToy: [np.int32(0), np.int32(0), np.int32(0), np.int32(0), np.int32(0), np.int32(0)]
+  iSeed: [np.int32(7), np.int32(7), np.int32(7), np.int32(7), np.int32(7), np.int32(7)]
+  iChannel: [np.int32(0), np.int32(0), np.int32(0), np.int32(0), np.int32(0), np.int32(0)]
+  t_cpu: [np.float32(0.0), np.float32(0.0), np.float32(0.0), np.float32(0.0), np.float32(0.0), np.float32(0.0)]
+  t_real: [np.float32(0.0), np.float32(0.0), np.float32(0.0), np.float32(0.0), np.float32(0.0), np.float32(0.0)]
+  quantileExpected: [np.float32(0.025), np.float32(0.16), np.float32(0.5), np.float32(0.84), np.float32(0.975), np.float32(-1.0)]
+=== fn_toys/higgsCombineT.GenerateOnly.mH120.7.root
+keys: ['toys;1', 'limit;1']
+entries: 2
+branches: [('limit', 'double'), ('limitErr', 'double'), ('mh', 'double'), ('syst', 'int32_t'), ('iToy', 'int32_t'), ('iSeed', 'int32_t'), ('iChannel', 'int32_t'), ('t_cpu', 'float'), ('t_real', 'float'), ('quantileExpected', 'float')]
+  limit: [np.float64(0.0), np.float64(0.0)]
+  limitErr: [np.float64(0.0), np.float64(0.0)]
+  mh: [np.float64(120.0), np.float64(120.0)]
+  syst: [np.int32(1), np.int32(1)]
+  iToy: [np.int32(1), np.int32(2)]
+  iSeed: [np.int32(7), np.int32(7)]
+  iChannel: [np.int32(0), np.int32(0)]
+  t_cpu: [np.float32(0.0), np.float32(0.0)]
+  t_real: [np.float32(0.0), np.float32(0.0)]
+  quantileExpected: [np.float32(-1.0), np.float32(-1.0)]
+=== fn_track/higgsCombineTest.MultiDimFit.mH120.root
+keys: ['toys;1', 'limit;1']
+entries: 1
+branches: [('limit', 'double'), ('limitErr', 'double'), ('mh', 'double'), ('syst', 'int32_t'), ('iToy', 'int32_t'), ('iSeed', 'int32_t'), ('iChannel', 'int32_t'), ('t_cpu', 'float'), ('t_real', 'float'), ('quantileExpected', 'float'), ('r', 'float'), ('deltaNLL', 'float'), ('trackedParam_bkgsys', 'float'), ('trackedError_bkgsys', 'float')]
+  limit: [np.float64(0.0)]
+  limitErr: [np.float64(0.0)]
+  mh: [np.float64(120.0)]
+  syst: [np.int32(1)]
+  iToy: [np.int32(0)]
+  iSeed: [np.int32(123456)]
+  iChannel: [np.int32(0)]
+  t_cpu: [np.float32(0.0)]
+  t_real: [np.float32(0.0)]
+  quantileExpected: [np.float32(-1.0)]
+  r: [np.float32(2.3333333)]
+  deltaNLL: [np.float32(0.0)]
+  trackedParam_bkgsys: [np.float32(-1.245056e-10)]
+  trackedError_bkgsys: [np.float32(1.0)]
+=== fn_sig/higgsCombineTest.Significance.mH130.root
+keys: ['toys;1', 'limit;1']
+entries: 1
+branches: [('limit', 'double'), ('limitErr', 'double'), ('mh', 'double'), ('syst', 'int32_t'), ('iToy', 'int32_t'), ('iSeed', 'int32_t'), ('iChannel', 'int32_t'), ('t_cpu', 'float'), ('t_real', 'float'), ('quantileExpected', 'float')]
+  limit: [np.float64(2.566291332034209)]
+  limitErr: [np.float64(0.0)]
+  mh: [np.float64(130.0)]
+  syst: [np.int32(1)]
+  iToy: [np.int32(0)]
+  iSeed: [np.int32(123456)]
+  iChannel: [np.int32(0)]
+  t_cpu: [np.float32(0.0)]
+  t_real: [np.float32(0.0)]
+  quantileExpected: [np.float32(-1.0)]
+=== sw_saveToys_noToys/higgsCombineTest.AsymptoticLimits.mH120.root
+keys: ['toys;1', 'limit;1']
+entries: 6
+branches: [('limit', 'double'), ('limitErr', 'double'), ('mh', 'double'), ('syst', 'int32_t'), ('iToy', 'int32_t'), ('iSeed', 'int32_t'), ('iChannel', 'int32_t'), ('t_cpu', 'float'), ('t_real', 'float'), ('quantileExpected', 'float')]
+  limit: [np.float64(0.9617975188237021), np.float64(1.3373778066427973), np.float64(1.9816191383923862), np.float64(3.0106148071223027), np.float64(4.41723274069407), np.float64(4.572797505593832)]
+  limitErr: [np.float64(0.0), np.float64(0.0), np.float64(0.0), np.float64(0.0), np.float64(0.0), np.float64(0.0)]
+  mh: [np.float64(120.0), np.float64(120.0), np.float64(120.0), np.float64(120.0), np.float64(120.0), np.float64(120.0)]
+  syst: [np.int32(1), np.int32(1), np.int32(1), np.int32(1), np.int32(1), np.int32(1)]
+  iToy: [np.int32(0), np.int32(0), np.int32(0), np.int32(0), np.int32(0), np.int32(0)]
+  iSeed: [np.int32(123456), np.int32(123456), np.int32(123456), np.int32(123456), np.int32(123456), np.int32(123456)]
+  iChannel: [np.int32(0), np.int32(0), np.int32(0), np.int32(0), np.int32(0), np.int32(0)]
+  t_cpu: [np.float32(0.0), np.float32(0.0), np.float32(0.0), np.float32(0.0), np.float32(0.0), np.float32(0.0)]
+  t_real: [np.float32(0.0), np.float32(0.0), np.float32(0.0), np.float32(0.0), np.float32(0.0), np.float32(0.0)]
+  quantileExpected: [np.float32(0.025), np.float32(0.16), np.float32(0.5), np.float32(0.84), np.float32(0.975), np.float32(-1.0)]
+=== sw_saveToys/higgsCombineTest.GenerateOnly.mH120.123456.root
+keys: ['toys;1', 'limit;1']
+entries: 1
+branches: [('limit', 'double'), ('limitErr', 'double'), ('mh', 'double'), ('syst', 'int32_t'), ('iToy', 'int32_t'), ('iSeed', 'int32_t'), ('iChannel', 'int32_t'), ('t_cpu', 'float'), ('t_real', 'float'), ('quantileExpected', 'float')]
+  limit: [np.float64(0.0)]
+  limitErr: [np.float64(0.0)]
+  mh: [np.float64(120.0)]
+  syst: [np.int32(1)]
+  iToy: [np.int32(1)]
+  iSeed: [np.int32(123456)]
+  iChannel: [np.int32(0)]
+  t_cpu: [np.float32(0.0)]
+  t_real: [np.float32(0.0)]
+  quantileExpected: [np.float32(-1.0)]
+=== fn_kw/higgsCombineTest.AsymptoticLimits.mH120.FOO3.root
+keys: ['toys;1', 'limit;1']
+entries: 6
+branches: [('limit', 'double'), ('limitErr', 'double'), ('mh', 'double'), ('syst', 'int32_t'), ('iToy', 'int32_t'), ('iSeed', 'int32_t'), ('iChannel', 'int32_t'), ('t_cpu', 'float'), ('t_real', 'float'), ('quantileExpected', 'float'), ('FOO', 'float')]
+  limit: [np.float64(0.9617975188237021), np.float64(1.3373778066427973), np.float64(1.9816191383923862), np.float64(3.0106148071223027), np.float64(4.41723274069407), np.float64(4.572797505593832)]
+  limitErr: [np.float64(0.0), np.float64(0.0), np.float64(0.0), np.float64(0.0), np.float64(0.0), np.float64(0.0)]
+  mh: [np.float64(120.0), np.float64(120.0), np.float64(120.0), np.float64(120.0), np.float64(120.0), np.float64(120.0)]
+  syst: [np.int32(1), np.int32(1), np.int32(1), np.int32(1), np.int32(1), np.int32(1)]
+  iToy: [np.int32(0), np.int32(0), np.int32(0), np.int32(0), np.int32(0), np.int32(0)]
+  iSeed: [np.int32(123456), np.int32(123456), np.int32(123456), np.int32(123456), np.int32(123456), np.int32(123456)]
+  iChannel: [np.int32(0), np.int32(0), np.int32(0), np.int32(0), np.int32(0), np.int32(0)]
+  t_cpu: [np.float32(0.0), np.float32(0.0), np.float32(0.0), np.float32(0.0), np.float32(0.0), np.float32(0.0)]
+  t_real: [np.float32(0.0), np.float32(0.0), np.float32(0.0), np.float32(0.0), np.float32(0.0), np.float32(0.0)]
+  quantileExpected: [np.float32(0.025), np.float32(0.16), np.float32(0.5), np.float32(0.84), np.float32(0.975), np.float32(-1.0)]
+  FOO: [np.float32(3.0), np.float32(3.0), np.float32(3.0), np.float32(3.0), np.float32(3.0), np.float32(3.0)]

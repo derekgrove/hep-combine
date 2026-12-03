@@ -1,0 +1,22 @@
+### combine -M AsymptoticLimits count.txt --run blind --rule Pmu -m 125 
+>>> Random number generator seed is 123456
+Will use a-priori instead of a-posteriori expected background.
+>>> Method used is AsymptoticLimits
+ -- AsymptoticLimits ( Pmu ) --
+Expected  2.5%: r < 0.2441
+Expected 16.0%: r < 0.5428
+Expected 50.0%: r < 1.5625
+Expected 84.0%: r < 2.8316
+Expected 97.5%: r < 4.3144
+exit=0
+### combine -M AsymptoticLimits count.txt --run blind --rule Pmu -m 125 --cl 0.9
+>>> Random number generator seed is 123456
+Will use a-priori instead of a-posteriori expected background.
+>>> Method used is AsymptoticLimits
+ -- AsymptoticLimits ( Pmu ) --
+Expected  2.5%: r < 0.5638
+Expected 16.0%: r < 0.5662
+Expected 50.0%: r < 1.1641
+Expected 84.0%: r < 2.3349
+Expected 97.5%: r < 3.7297
+exit=0

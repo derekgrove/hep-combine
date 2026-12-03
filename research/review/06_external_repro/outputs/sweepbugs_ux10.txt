@@ -1,0 +1,25 @@
+== combine-fit diagnostics c61.txt --out out_c61 (exit 0); files written:
+<scratch>/work/sweepbugs/ux10/out_c61/diagnostics.json
+<scratch>/work/sweepbugs/ux10/out_c61/fitDiagnosticsCSV.csv
+<scratch>/work/sweepbugs/ux10/out_c61/fitDiagnosticsCSV_zscore.txt
+<scratch>/work/sweepbugs/ux10/out_c61/pulls_fit_b.pdf
+<scratch>/work/sweepbugs/ux10/out_c61/zscores.txt
+
+== combine-fit diagnostics c3.txt --out out_c3svg --format svg; files written:
+<scratch>/work/sweepbugs/ux10/out_c3svg/diagnostics.json
+<scratch>/work/sweepbugs/ux10/out_c3svg/fitDiagnosticsCSV.csv
+<scratch>/work/sweepbugs/ux10/out_c3svg/fitDiagnosticsCSV_zscore.txt
+<scratch>/work/sweepbugs/ux10/out_c3svg/pulls_fit_b.svg
+<scratch>/work/sweepbugs/ux10/out_c3svg/stacks/fit_b_all.svg
+<scratch>/work/sweepbugs/ux10/out_c3svg/stacks/prefit_all.svg
+<scratch>/work/sweepbugs/ux10/out_c3svg/zscores.txt
+
+== process-coloured paths in stacks/prefit_all.svg:
+<path fill="#1f77b4" stroke="none" d="M 64 430.182 L 256 430.182 L 256 449 L 64 449 Z"/>
+<path fill="#1f77b4" stroke="none" d="M 256 430.182 L 448 430.182 L 448 449 L 256 449 Z"/>
+<path fill="#1f77b4" stroke="none" d="M 448 430.182 L 640 430.182 L 640 449 L 448 449 Z"/>
+<path fill="#aec7e8" stroke="none" d="M 64 128.115 L 256 128.115 L 256 430.181 L 64 430.181 Z"/>
+<path fill="#aec7e8" stroke="none" d="M 256 128.115 L 448 128.115 L 448 430.181 L 256 430.181 Z"/>
+<path fill="#aec7e8" stroke="none" d="M 448 128.115 L 640 128.115 L 640 430.181 L 448 430.181 Z"/>
+<path fill="#1f77b4" stroke="none" d="M 650.76 64.125 L 675.76 64.125 L 675.76 72.875 L 650.76 72.875 Z"/>
+<path fill="#aec7e8" stroke="none" d="M 650.76 82.875 L 675.76 82.875 L 675.76 91.625 L 650.76 91.625 Z"/>

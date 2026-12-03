@@ -1,0 +1,12 @@
+imax 1
+jmax 1
+kmax 1
+shapes * * shapes.root $PROCESS
+bin ch
+observation -1
+bin ch ch
+process sig bkg
+process 0 1
+rate -1 -1
+lumi lnN 1.02 1.02
+ch autoMCStats 0

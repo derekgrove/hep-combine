@@ -1,0 +1,74 @@
+model=K2Undet PO=[]
+POIs=["kappa_W", "kappa_Z", "kappa_tau", "kappa_t", "kappa_b", "kappa_g", "kappa_gam", "BRinv", "BRundet"]
+added=["kappa_W", "kappa_Z", "kappa_tau", "kappa_t", "kappa_b", "kappa_g", "kappa_gam", "BRinv", "BRundet"]
+--- point [BRinv=0.5, BRundet=0.4]
+  ch1            ggH_hbb                    yield = 1.0000000000
+  ch1            ggH_hinv                   yield = 5.0000000000
+  ch1            bkg                        yield = 20.0000000000
+  nll = -136.9048269011
+  dNLL/dkappa_W    analytic = +3.974803e-1  central-diff = +3.974803e-1
+  dNLL/dkappa_Z    analytic = +4.834649e-2  central-diff = +4.834649e-2
+  dNLL/dkappa_tau  analytic = +1.161823e-1  central-diff = +1.161823e-1
+  dNLL/dkappa_t    analytic = +5.320091e-2  central-diff = +5.320091e-2
+  dNLL/dkappa_b    analytic = -7.705870e-1  central-diff = -7.705870e-1
+  dNLL/dkappa_g    analytic = -1.092574e1  central-diff = -1.092574e1
+  dNLL/dkappa_gam  analytic = +4.190398e-3  central-diff = +4.190397e-3
+  dNLL/dBRinv      analytic = -1.776357e-15  central-diff = +0.000000e0
+  dNLL/dBRundet    analytic = +9.230769e0  central-diff = +9.230769e0
+--- point [BRinv=0.6, BRundet=0.4]
+  ch1            ggH_hbb                    yield = 0.0000000000
+  ch1            ggH_hinv                   yield = 6.0000000000
+  ch1            bkg                        yield = 20.0000000000
+  nll = -136.9048269011
+  dNLL/dkappa_W    analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dkappa_Z    analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dkappa_tau  analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dkappa_t    analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dkappa_b    analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dkappa_g    analytic = -1.107692e1  central-diff = -1.107692e1
+  dNLL/dkappa_gam  analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dBRinv      analytic = -9.230769e0  central-diff = +0.000000e0
+  dNLL/dBRundet    analytic = +0.000000e0  central-diff = +9.230769e0
+--- point [BRinv=0.7, BRundet=0.5]
+  ch1            ggH_hbb                    yield = -2.0000000000
+  ch1            ggH_hinv                   yield = 7.0000000000
+  ch1            bkg                        yield = 20.0000000000
+  nll = -135.9437912434
+  dNLL/dkappa_W    analytic = -8.612074e-1  central-diff = -8.612074e-1
+  dNLL/dkappa_Z    analytic = -1.047507e-1  central-diff = -1.047507e-1
+  dNLL/dkappa_tau  analytic = -2.517284e-1  central-diff = -2.517284e-1
+  dNLL/dkappa_t    analytic = -1.152686e-1  central-diff = -1.152686e-1
+  dNLL/dkappa_b    analytic = +1.669605e0  central-diff = +1.669605e0
+  dNLL/dkappa_g    analytic = -1.032757e1  central-diff = -1.032757e1
+  dNLL/dkappa_gam  analytic = -9.079196e-3  central-diff = -9.079196e-3
+  dNLL/dBRinv      analytic = -1.776357e-15  central-diff = +0.000000e0
+  dNLL/dBRundet    analytic = +1.000000e1  central-diff = +1.000000e1
+
+model=c7inv PO=[]
+POIs=["kappa_W", "kappa_Z", "kappa_tau", "kappa_t", "kappa_b", "kappa_g", "kappa_gam", "BRinv"]
+added=["kappa_W", "kappa_Z", "kappa_tau", "kappa_t", "kappa_b", "kappa_g", "kappa_gam", "BRinv"]
+--- point [BRinv=1.0]
+  ch1            ggH_hbb                    yield = 0.0000000000
+  ch1            ggH_hinv                   yield = 10.0000000000
+  ch1            bkg                        yield = 20.0000000000
+  nll = -140.0598690831
+  dNLL/dkappa_W    analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dkappa_Z    analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dkappa_tau  analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dkappa_t    analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dkappa_b    analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dkappa_g    analytic = -1.333333e1  central-diff = -1.333333e1
+  dNLL/dkappa_gam  analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dBRinv      analytic = -6.666667e0  central-diff = +0.000000e0
+
+### CLI: combine -M MultiDimFit inv.txt -P K2Undet --algo singles --parameters BRinv,BRundet
+ <<< Combine >>> 
+ <<< combine-fit 0.6.0, Combine v11.1.0 command line >>>
+>>> Random number generator seed is 123456
+>>> Method used is MultiDimFit
+Doing initial fit: 
+
+ --- MultiDimFit ---
+best fit parameter values and profile-likelihood uncertainties: 
+   BRinv :    +0.000   -0.000/+1.000 (68%)
+   BRundet :    +0.000   -0.000/+0.073 (68%)

@@ -1,0 +1,30 @@
+=== as built
+  combo [0,0,0] bound_pen=1.50 materialize_pen=1.50 equal=true free_shape_params_in_fit=3 -> c*Nfloat=1.50
+  combo [0,0,1] bound_pen=2.00 materialize_pen=2.00 equal=true free_shape_params_in_fit=4 -> c*Nfloat=2.00
+  combo [0,1,0] bound_pen=2.00 materialize_pen=2.00 equal=true free_shape_params_in_fit=4 -> c*Nfloat=2.00
+  combo [0,1,1] bound_pen=2.50 materialize_pen=2.50 equal=true free_shape_params_in_fit=5 -> c*Nfloat=2.50
+  combo [1,0,0] bound_pen=2.50 materialize_pen=2.50 equal=true free_shape_params_in_fit=5 -> c*Nfloat=2.50
+  combo [1,0,1] bound_pen=3.00 materialize_pen=3.00 equal=true free_shape_params_in_fit=6 -> c*Nfloat=3.00
+  combo [1,1,0] bound_pen=3.00 materialize_pen=3.00 equal=true free_shape_params_in_fit=6 -> c*Nfloat=3.00
+  combo [1,1,1] bound_pen=3.50 materialize_pen=3.50 equal=true free_shape_params_in_fit=7 -> c*Nfloat=3.50
+  exh winner [1,1,0] pen_nll=41.545261 penalty=3.00 | bnb winner [1,1,0] pen_nll=41.545261 evals 1/8 | max(bound - achieved) over combos = -5.330e-1 | replica==lib true
+=== b2_c0_k1 + la2_c2_k1 frozen via `fixed`
+  combo [0,0,0] bound_pen=1.50 materialize_pen=1.50 equal=true free_shape_params_in_fit=3 -> c*Nfloat=1.50
+  combo [0,0,1] bound_pen=2.00 materialize_pen=2.00 equal=true free_shape_params_in_fit=3 -> c*Nfloat=1.50
+  combo [0,1,0] bound_pen=2.00 materialize_pen=2.00 equal=true free_shape_params_in_fit=4 -> c*Nfloat=2.00
+  combo [0,1,1] bound_pen=2.50 materialize_pen=2.50 equal=true free_shape_params_in_fit=4 -> c*Nfloat=2.00
+  combo [1,0,0] bound_pen=2.50 materialize_pen=2.50 equal=true free_shape_params_in_fit=4 -> c*Nfloat=2.00
+  combo [1,0,1] bound_pen=3.00 materialize_pen=3.00 equal=true free_shape_params_in_fit=4 -> c*Nfloat=2.00
+  combo [1,1,0] bound_pen=3.00 materialize_pen=3.00 equal=true free_shape_params_in_fit=5 -> c*Nfloat=2.50
+  combo [1,1,1] bound_pen=3.50 materialize_pen=3.50 equal=true free_shape_params_in_fit=5 -> c*Nfloat=2.50
+  exh winner [0,1,0] pen_nll=42.933731 penalty=2.00 | bnb winner [0,1,0] pen_nll=42.933731 evals 3/8 | max(bound - achieved) over combos = -5.330e-1 | replica==lib true
+=== b2_c0_k1 + la2_c2_k1 made constant in base
+  combo [0,0,0] bound_pen=1.50 materialize_pen=1.50 equal=true free_shape_params_in_fit=3 -> c*Nfloat=1.50
+  combo [0,0,1] bound_pen=1.50 materialize_pen=1.50 equal=true free_shape_params_in_fit=3 -> c*Nfloat=1.50
+  combo [0,1,0] bound_pen=2.00 materialize_pen=2.00 equal=true free_shape_params_in_fit=4 -> c*Nfloat=2.00
+  combo [0,1,1] bound_pen=2.00 materialize_pen=2.00 equal=true free_shape_params_in_fit=4 -> c*Nfloat=2.00
+  combo [1,0,0] bound_pen=2.00 materialize_pen=2.00 equal=true free_shape_params_in_fit=4 -> c*Nfloat=2.00
+  combo [1,0,1] bound_pen=2.00 materialize_pen=2.00 equal=true free_shape_params_in_fit=4 -> c*Nfloat=2.00
+  combo [1,1,0] bound_pen=2.50 materialize_pen=2.50 equal=true free_shape_params_in_fit=5 -> c*Nfloat=2.50
+  combo [1,1,1] bound_pen=2.50 materialize_pen=2.50 equal=true free_shape_params_in_fit=5 -> c*Nfloat=2.50
+  exh winner [1,1,0] pen_nll=42.484933 penalty=2.50 | bnb winner [1,1,0] pen_nll=42.484933 evals 3/8 | max(bound - achieved) over combos = -5.330e-1 | replica==lib true

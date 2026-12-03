@@ -1,0 +1,20 @@
+=== L3_ws_auto
+  pristine: ok 664 us peak=196545 biggest=4168
+  plan: 20918 trunc=82 random=0 sweep=20836 base_len=5212
+  inputs=20918 ok_same=5764 ok_diff_values=1514 ok_diff_structure=44 ok_where_pristine_errs=0 clean_err=13588 (same text as pristine: 0) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=8 live_cap=0 died_other=0 worker_restarts=8
+  slowest: 53741 us at index 14283; largest heap growth: 134414209 bytes at index 18239; largest single allocation admitted: 134217728 bytes at index 6163
+  GIANT x4 first index 6160: request of 8589934600 bytes
+  GIANT x4 first index 6158: request of 17179869184 bytes
+  error categories: 638 distinct; top:
+        3402  malformed ROOT data at byte #: byte count # runs past buffer end
+         594  at offset #: back-reference # to unknown object
+         464  at offset #: object byte count # exceeds remaining # bytes
+         354  RooPrintable: missing byte count in version header
+         335  at offset #: class back-reference # not found
+         315  TNamed version #: ran # bytes past byte-count end
+         288  malformed ROOT data at byte #: need # bytes, # remain
+         252  unsupported TNamed version #
+         244  RooSTLRefCountList<RooAbsArg>::_refCount: array of # x # bytes exceeds remaining # bytes
+         240  RooSTLRefCountList<RooAbsArg>::_storage: # elements exceed remaining # bytes
+         222  RooPrintable version #: no TStreamerInfo in file
+         170  RooAbsCollection::_list: # elements exceed remaining # bytes

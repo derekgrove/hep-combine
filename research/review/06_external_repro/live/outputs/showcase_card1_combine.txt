@@ -1,0 +1,15 @@
+### text2workspace.py TChiWZ_1786bin_88lnN_autoMCStats.txt -m 120 -o ws_card1_opt.root --use-histsum --no-wrappers --no-b-only --optimize-simpdf-constraints=cms
+t2w exit=0 elapsed=345s
+-rw-r--r-- 1 root root 11550756 Dec  3 22:32 ws_card1_opt.root
+### combine -M Significance -t -1 --expectSignal 1 -m 120 -d ws_card1_opt.root -n .cms_sig
+ <<< Combine >>> 
+ <<< v10.3.1 >>>
+>>> Random number generator seed is 123456
+>>> Method used is Significance
+Missing background ModelConfig 'ModelConfig_bonly' in workspace 'w' in file <container scratch>/card1/ws_card1_opt.root
+Will make one from the signal ModelConfig 'ModelConfig' setting signal strength 'r' to zero
+
+ -- Significance -- 
+Significance: 2.19565
+combine exit=0 elapsed=532s
+wrapper exit=0

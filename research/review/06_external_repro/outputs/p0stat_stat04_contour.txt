@@ -1,0 +1,39 @@
+### harness: ext_p0stat_dw dw_contour.txt 0.17
+pois: ["r", "m"]
+TRUTH profile scan (step 0.005): global min r=3.0050 nll=-63.757027; 68% interval [0.5350, 3.5350]
+TRUTH set 2dNLL<2.2957: r in [0.2850, 3.7700] (profiled over all other params incl. m)
+TRUTH set 2dNLL<5.9915: r in [-0.1350, 4.1750] (profiled over all other params incl. m)
+TRUTH local min near start: r=0.7650 nll=-63.563454 (dNLL vs global 0.1936)
+plain fit from start: r=1.0311 nll=-63.671061
+
+===== Singles =====
+best_poi_values=[1.0545389208466904] best_nll=-62.637266 ndof=1
+singles: r best=1.0545 lo68=0.5144 hi68=3.5460
+
+===== Impact("bkgsys") =====
+best_poi_values=[1.0545389208466904] best_nll=-62.637266 ndof=1
+impact: nuis_fit=[-0.6632143356125468, 0.31155595196734476, 1.2854263771616645]
+  r best=1.0545 at_lo=0.9575 at_hi=1.1567 impact=0.1021
+
+===== Contour2D =====
+best_poi_values=[3.005771959550676, 1.4971474807807588] best_nll=-63.757028 ndof=2
+warning: deeper minimum found during contour2d scan (NLL -63.757028 vs initial -63.671061, improvement 0.085967); updated global minimum and re-zeroed delta_nll
+contour 68% CL level=2.2957: 1 loops, r-extent of loops [0.2542,3.7965], radial r-extent [0.2542,3.7965] (72 radial pts)
+contour 95% CL level=5.9915: 1 loops, r-extent of loops [-0.1543,4.1937], radial r-extent [-0.1543,4.1937] (72 radial pts)
+
+### CLI: combine -M MultiDimFit dw_contour.txt --algo contour2d -P r -P m --rMin -1 --rMax 5 --setParameters r=0.17 (point rows elided)
+ <<< Combine >>> 
+ <<< combine-fit 0.6.0, Combine v11.1.0 command line >>>
+>>> Random number generator seed is 123456
+>>> Method used is MultiDimFit
+Doing initial fit: 
+
+ --- MultiDimFit ---
+MultiDimFit (contour2d, ndof=2, best_nll=-63.757028, nll0=-61.111318):
+  r                        :   +3.0058
+  m                        :   +1.4971
+  Contour 68% CL     (2*dNLL=2.2957): 1 loop(s), 72 radial pts
+  Contour 95% CL     (2*dNLL=5.9915): 1 loop(s), 72 radial pts
+  Points evaluated: 442 (442 converged)
+    ... (430 more points)
+  WARNING: deeper minimum found during contour2d scan (NLL -63.757028 vs initial -63.671061, improvement 0.085967); updated global minimum and re-zeroed delta_nll

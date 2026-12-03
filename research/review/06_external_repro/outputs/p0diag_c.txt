@@ -1,0 +1,49 @@
+# diagnostics card.txt --mask mask_SR=1 --save-norms, SR data 61,37 vs 347,263: JSON leaf diff
+/data/SR__b1: 61.0 -> 347.0
+/data/SR__b2: 37.0 -> 263.0
+/fit_b/bins/SR__b1/processes/bkg[1]: 6.157894638892478 -> 4.6779685065494
+/fit_b/bins/SR__b1/total_background[1]: 6.157894638892478 -> 4.6779685065494
+/fit_b/bins/SR__b1/total[1]: 6.157894638892478 -> 4.6779685065494
+/fit_b/bins/SR__b2/processes/bkg[1]: 4.236224345243096 -> 2.9371521963900142
+/fit_b/bins/SR__b2/total_background[1]: 4.236224345243096 -> 2.9371521963900142
+/fit_b/bins/SR__b2/total[1]: 4.236224345243096 -> 2.9371521963900142
+/fit_s/bins/SR__b1/processes/bkg[1]: 8.44555767420072 -> 7.435802838907963
+/fit_s/bins/SR__b1/total_background[1]: 8.44555767420072 -> 7.435802838907963
+/fit_s/bins/SR__b1/total[1]: 295.48860621532395 -> 295.4614697765271
+/fit_s/bins/SR__b2/processes/bkg[1]: 5.474705269986441 -> 4.544630041702281
+/fit_s/bins/SR__b2/total_background[1]: 5.474705269986441 -> 4.544630041702281
+/fit_s/bins/SR__b2/total[1]: 177.30527466176056 -> 177.27899392569068
+/norm_fit_b/SR/bkg/error: 8.636436090909072 -> 7.016624376326015
+/norm_fit_s/SR/bkg/error: 12.653534420642613 -> 11.608484706798473
+
+# zscores.txt diff
+2,3c2,3
+<    1 SR__b1                                                       61     50.000     6.158   +1.11     2.260
+<    2 SR__b2                                                       37     30.000     4.236   +0.94     1.519
+---
+>    1 SR__b1                                                      347     50.000     4.678  +21.97   750.487
+>    2 SR__b2                                                      263     30.000     2.937  +21.79   675.923
+6c6
+< saturated chi-square total 3.78 over 4 bins
+---
+> saturated chi-square total 1426.41 over 4 bins
+
+# derived correct values
+SR__b1: JCJ from run1 15.6023, run2 15.6023; correct (s_x=1) 8.0376; tool 6.1579 (-23.4%) with n=61, 4.6780 (-41.8%) with n=347
+SR__b2: JCJ from run1 5.6168, run2 5.6168; correct (s_x=1) 5.5332; tool 4.2362 (-23.4%) with n=37, 2.9372 (-46.9%) with n=263
+
+# combine -M FitDiagnostics --setParameters mask_SR=1 --saveShapes --saveWithUncertainties
+sr_61.0_37.0 shapes_fit_b/SR/data;1 [np.float64(61.0), np.float64(37.0)]
+sr_61.0_37.0 shapes_fit_b/SR/total_background;1 [np.float32(50.0), np.float32(30.0)] [np.float64(6.170709447343898), np.float64(4.248776751820053)]
+sr_61.0_37.0 shapes_fit_s/SR/data;1 [np.float64(61.0), np.float64(37.0)]
+sr_61.0_37.0 shapes_fit_s/SR/total_background;1 [np.float32(50.0), np.float32(30.0)] [np.float64(8.291793128243908), np.float64(5.195954717244535)]
+sr_61.0_37.0 shapes_prefit/SR/data;1 [np.float64(61.0), np.float64(37.0)]
+sr_61.0_37.0 shapes_prefit/SR/total_background;1 [np.float32(50.0), np.float32(30.0)] [np.float64(10.080796824265311), np.float64(6.630977658141465)]
+sr_347.0_263.0 shapes_fit_b/SR/data;1 [np.float64(347.0), np.float64(263.0)]
+sr_347.0_263.0 shapes_fit_b/SR/total_background;1 [np.float32(50.0), np.float32(30.0)] [np.float64(4.694608774735079), np.float64(2.966318547986032)]
+sr_347.0_263.0 shapes_fit_s/SR/data;1 [np.float64(347.0), np.float64(263.0)]
+sr_347.0_263.0 shapes_fit_s/SR/total_background;1 [np.float32(50.0), np.float32(30.0)] [np.float64(7.547807818907639), np.float64(4.547285876384442)]
+sr_347.0_263.0 shapes_prefit/SR/data;1 [np.float64(347.0), np.float64(263.0)]
+sr_347.0_263.0 shapes_prefit/SR/total_background;1 [np.float32(50.0), np.float32(30.0)] [np.float64(10.080796824265311), np.float64(6.630977658141465)]
+
+# postfit-shapes --freeze prop_binch_bin0 -> combine-fit: unknown frozen parameter 'prop_binch_bin0'; postfit-shapes --mask -> rejected (usage printed)

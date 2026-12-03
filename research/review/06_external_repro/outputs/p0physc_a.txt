@@ -1,0 +1,49 @@
+=== a_nofloat
+card.nofloat = {"bsys"}  card.flat_params = []
+n_lnn = 2  n_rp = 0  pois = [2]
+  [0] bsys       init=0        bounds=((-inf, inf)) constant=false is_flat(lnU)=false constrained=true is_flat_param=false model_nuisance=true attrs=["optimizeBounds", "createGaussianConstraint"]
+  [1] lumi       init=0        bounds=((-inf, inf)) constant=false is_flat(lnU)=false constrained=true is_flat_param=false model_nuisance=true attrs=["optimizeBounds", "createGaussianConstraint"]
+  [2] r          init=1        bounds=((0.0, inf)) constant=false is_flat(lnU)=false constrained=false is_flat_param=false model_nuisance=false attrs=["POI", "group_POI"]
+allConstrainedNuisances -> ["bsys", "lumi"]
+freezeWithAttributes flatParam (nuisance universe) -> []
+flatParam attribute over all params -> []
+bins = ["ch"]
+bin_yields(nominal, with signal) = [13.0]  sum=13
+cell_yields(nominal) = [3.0, 10.0]
+FIT nll=-72.03592144986467 converged=true
+  bsys       = -0.000000 +- 1.000000
+  lumi       = -0.000000 +- 1.000000
+  r          = +6.666667 +- 2.034055
+=== a_plain
+card.nofloat = {}  card.flat_params = []
+n_lnn = 2  n_rp = 0  pois = [2]
+  [0] bsys       init=0        bounds=((-inf, inf)) constant=false is_flat(lnU)=false constrained=true is_flat_param=false model_nuisance=true attrs=["optimizeBounds", "createGaussianConstraint"]
+  [1] lumi       init=0        bounds=((-inf, inf)) constant=false is_flat(lnU)=false constrained=true is_flat_param=false model_nuisance=true attrs=["optimizeBounds", "createGaussianConstraint"]
+  [2] r          init=1        bounds=((0.0, inf)) constant=false is_flat(lnU)=false constrained=false is_flat_param=false model_nuisance=false attrs=["POI", "group_POI"]
+allConstrainedNuisances -> ["bsys", "lumi"]
+freezeWithAttributes flatParam (nuisance universe) -> []
+flatParam attribute over all params -> []
+bins = ["ch"]
+bin_yields(nominal, with signal) = [13.0]  sum=13
+cell_yields(nominal) = [3.0, 10.0]
+FIT nll=-72.03592144986467 converged=true
+  bsys       = -0.000000 +- 1.000000
+  lumi       = -0.000000 +- 1.000000
+  r          = +6.666667 +- 2.034055
+=== a_flatparam
+card.nofloat = {}  card.flat_params = ["bnorm", "kb"]
+n_lnn = 1  n_rp = 2  pois = [3]
+  [0] lumi       init=0        bounds=((-inf, inf)) constant=false is_flat(lnU)=false constrained=true is_flat_param=false model_nuisance=true attrs=["optimizeBounds", "createGaussianConstraint"]
+  [1] bnorm      init=1        bounds=((0.0, 5.0)) constant=false is_flat(lnU)=false constrained=false is_flat_param=true model_nuisance=false attrs=["flatParam"]
+  [2] kb         init=1        bounds=((0.5, 3.0)) constant=true is_flat(lnU)=false constrained=false is_flat_param=true model_nuisance=false attrs=["flatParam", "Constant"]
+  [3] r          init=1        bounds=((0.0, inf)) constant=false is_flat(lnU)=false constrained=false is_flat_param=false model_nuisance=false attrs=["POI", "group_POI"]
+allConstrainedNuisances -> ["lumi"]
+freezeWithAttributes flatParam (nuisance universe) -> []
+flatParam attribute over all params -> ["bnorm", "kb"]
+bins = ["ch"]
+bin_yields(nominal, with signal) = [13.0]  sum=13
+cell_yields(nominal) = [3.0, 10.0]
+FIT nll=-72.03592144986467 converged=false
+  lumi       = -0.000000 +- 0.000000
+  bnorm      = +2.559633 +- 0.000000
+  r          = +1.467890 +- 0.000000

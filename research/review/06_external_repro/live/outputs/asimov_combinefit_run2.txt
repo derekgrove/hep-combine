@@ -1,0 +1,21 @@
+## COMBINE-FIT C1
+Expected  2.5%: r < 0.7788
+Expected 16.0%: r < 1.1262
+Expected 50.0%: r < 1.6785
+Expected 84.0%: r < 2.4631
+Expected 97.5%: r < 3.3949
+exit=0
+## COMBINE-FIT C2
+Expected  2.5%: r < 1.3715
+Expected 16.0%: r < 1.7201
+Expected 50.0%: r < 2.2640
+Expected 84.0%: r < 3.0286
+Expected 97.5%: r < 3.9324
+exit=0
+## COMBINE-FIT C3
+Expected  2.5%: r < 6.7125
+Expected 16.0%: r < 7.0464
+Expected 50.0%: r < 7.5671
+Expected 84.0%: r < 8.2991
+Expected 97.5%: r < 9.1643
+exit=0

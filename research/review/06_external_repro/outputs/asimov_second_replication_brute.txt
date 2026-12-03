@@ -1,0 +1,11 @@
+BRUTE sigma=0.1 mean=400 Bwin=10000 z=2 B=2.01837e7 S=2.00000e2
+BRUTE verbatim-copy check: same node count = true, max |dx| = 0.000e0, max rel dw = 0.000e0
+BRUTE default(driver)        n=     0  lim=[0.3967333,0.5598136,0.8165060,1.1791132,1.6086001]  Z=1.8614717  (0.19 s)
+BRUTE graded ref level 1       n=   952  lim=[0.5028320,0.6698016,0.9301807,1.2960241,1.7281847]  Z=2.1148465  (0.63 s)
+BRUTE graded ref level 2       n=  1896  lim=[0.5028318,0.6698017,0.9301808,1.2960239,1.7281847]  Z=2.1148464  (1.17 s)
+BRUTE graded ref level 4       n=  3784  lim=[0.5028323,0.6698017,0.9301807,1.2960241,1.7281848]  Z=2.1148463  (2.42 s)
+BRUTE uniform  6400 panels hints=true  n= 51240  lim=[0.5028322,0.6698017,0.9301807,1.2960241,1.7281847]  Z=2.1148464  (16.00 s)
+BRUTE uniform 12800 panels hints=true  n=102440  lim=[0.5028323,0.6698017,0.9301807,1.2960241,1.7281847]  Z=2.1148462  (44.05 s)
+BRUTE uniform  6400 panels hints=false n= 51200  lim=[0.5028321,0.6698017,0.9301807,1.2960241,1.7281847]  Z=2.1148464  (27.86 s)
+BRUTE uniform 25600 panels hints=false n=204800  lim=[0.5028322,0.6698016,0.9301808,1.2960241,1.7281847]  Z=2.1148462  (140.57 s)
+RAYON_NUM_THREADS=1 ./target/release/examples/ext_b2b_lab brute 0.1 400 1e4 2  164.49s user 2.95s system 71% cpu 3:53.13 total

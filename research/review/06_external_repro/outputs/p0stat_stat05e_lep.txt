@@ -1,0 +1,7 @@
+### ext_p0stat_lep count.txt
+data gobs = [0.0, 0.0]; names = ["bkgsys", "r"]
+same n_obs, gobs[0]=-1.0: q_LEP(default path) = 6.163622   q_LEP(nuisances fixed at data nominal) = 5.280087
+same n_obs, gobs[0]=+0.0: q_LEP(default path) = 5.280087   q_LEP(nuisances fixed at data nominal) = 5.280087
+same n_obs, gobs[0]=+1.0: q_LEP(default path) = 4.447634   q_LEP(nuisances fixed at data nominal) = 5.280087
+Frequentist     : 400 S+B toys -> 400 distinct q_LEP values; CLs=0.9116 CLs+b=0.9025 CLb=0.9900
+PriorPredictive : 400 S+B toys -> 16 distinct q_LEP values; CLs=0.9350 CLs+b=0.9350 CLb=1.0000

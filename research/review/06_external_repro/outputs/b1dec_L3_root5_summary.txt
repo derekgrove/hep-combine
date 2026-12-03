@@ -1,0 +1,86 @@
+seed=2842 random_per_target=0 sweep=true wall=284.8s
+=== L3_simple-shapes-UnbinnedParam_auto
+  pristine: ok 1663 us peak=336116 biggest=7888
+  plan: 35005 trunc=137 random=0 sweep=34868 base_len=8720
+  inputs=35005 ok_same=12047 ok_diff_values=6629 ok_diff_structure=96 ok_where_pristine_errs=0 clean_err=16197 (same text as pristine: 0) panic_contained=4 panic_propagated=0 hang=0 giant_alloc=32 live_cap=0 died_other=0 worker_restarts=32
+  slowest: 4866 us at index 29161; largest heap growth: 134553036 bytes at index 17394; largest single allocation admitted: 134217720 bytes at index 17394
+  PANIC x4 first index 17373: contained src/workspace/graph.rs:1694:23 :: capacity overflow
+        first: sweep32@4309=0x7fffffff || src/workspace/graph.rs:1694:23 || capacity overflow || thread=combine-fit-rooworkspace-reader
+  GIANT x2 first index 17391: request of 8589934592 bytes
+  GIANT x2 first index 17389: request of 17179869176 bytes
+  GIANT x2 first index 17392: request of 17179869184 bytes
+  GIANT x2 first index 17390: request of 34359738360 bytes
+  GIANT x1 first index 17387: request of 2199023256232 bytes
+  GIANT x1 first index 27327: request of 2199023256408 bytes
+  GIANT x1 first index 17385: request of 4398046509736 bytes
+  GIANT x1 first index 27325: request of 4398046509912 bytes
+  GIANT x1 first index 17388: request of 4398046511784 bytes
+  GIANT x1 first index 27328: request of 4398046511960 bytes
+  GIANT x1 first index 17386: request of 8796093020840 bytes
+  GIANT x1 first index 27326: request of 8796093021016 bytes
+  GIANT x1 first index 17383: request of 562949953421992 bytes
+  GIANT x1 first index 27323: request of 562949953422168 bytes
+  GIANT x1 first index 17381: request of 1125899906319016 bytes
+  GIANT x1 first index 27321: request of 1125899906319192 bytes
+  GIANT x1 first index 17384: request of 1125899906843304 bytes
+  GIANT x1 first index 27324: request of 1125899906843480 bytes
+  GIANT x1 first index 17382: request of 2251799813161640 bytes
+  GIANT x1 first index 27322: request of 2251799813161816 bytes
+  GIANT x1 first index 17379: request of 144115188075856552 bytes
+  GIANT x1 first index 27319: request of 144115188075856728 bytes
+  GIANT x1 first index 17377: request of 288230376017494696 bytes
+  GIANT x1 first index 27317: request of 288230376017494872 bytes
+  GIANT x1 first index 17380: request of 288230376151712424 bytes
+  GIANT x1 first index 27320: request of 288230376151712600 bytes
+  GIANT x1 first index 17378: request of 576460752169206440 bytes
+  GIANT x1 first index 27318: request of 576460752169206616 bytes
+  error categories: 1069 distinct; top:
+        3264  malformed ROOT data at byte #: byte count # runs past buffer end
+        1360  at offset #: back-reference # to unknown object
+         724  malformed ROOT data at byte #: need # bytes, # remain
+         688  at offset #: object byte count # exceeds remaining # bytes
+         680  RooLinkedList: # pointers exceed remaining # bytes
+         510  TNamed version #: ran # bytes past byte-count end
+         439  at offset #: class back-reference # not found
+         414  unsupported RooLinkedList version #
+         408  unsupported TNamed version #
+         254  RooPrintable: missing byte count in version header
+         230  TNamed version #: # unread bytes before byte-count end
+         212  RooLinkedList: negative count -#
+=== L3_toy-ZZ-mh140_auto
+  pristine: ok 2672 us peak=2263039 biggest=36864
+  plan: 284359 trunc=1107 random=0 sweep=283252 base_len=70816
+  inputs=284359 ok_same=94325 ok_diff_values=10803 ok_diff_structure=5572 ok_where_pristine_errs=0 clean_err=173641 (same text as pristine: 0) panic_contained=2 panic_propagated=0 hang=0 giant_alloc=16 live_cap=0 died_other=0 worker_restarts=16
+  slowest: 24802 us at index 61323; largest heap growth: 203589439 bytes at index 266112; largest single allocation admitted: 134217720 bytes at index 266112
+  PANIC x2 first index 266091: contained src/workspace/graph.rs:1706:23 :: capacity overflow
+        first: sweep32@66246=0x7fffffff || src/workspace/graph.rs:1706:23 || capacity overflow || thread=combine-fit-rooworkspace-reader
+  GIANT x1 first index 266109: request of 4294967296 bytes
+  GIANT x1 first index 266107: request of 8589934588 bytes
+  GIANT x1 first index 266110: request of 8589934592 bytes
+  GIANT x1 first index 266108: request of 17179869180 bytes
+  GIANT x1 first index 266105: request of 1099511627796 bytes
+  GIANT x1 first index 266103: request of 2199023254548 bytes
+  GIANT x1 first index 266106: request of 2199023255572 bytes
+  GIANT x1 first index 266104: request of 4398046510100 bytes
+  GIANT x1 first index 266101: request of 281474976710676 bytes
+  GIANT x1 first index 266099: request of 562949953159188 bytes
+  GIANT x1 first index 266102: request of 562949953421332 bytes
+  GIANT x1 first index 266100: request of 1125899906580500 bytes
+  GIANT x1 first index 266097: request of 72057594037927956 bytes
+  GIANT x1 first index 266095: request of 144115188008747028 bytes
+  GIANT x1 first index 266098: request of 144115188075855892 bytes
+  GIANT x1 first index 266096: request of 288230376084602900 bytes
+  error categories: 2698 distinct; top:
+       27759  malformed ROOT data at byte #: byte count # runs past buffer end
+       24997  at offset #: back-reference # to unknown object
+        8058  at offset #: object byte count # exceeds remaining # bytes
+        7577  RooLinkedList: # pointers exceed remaining # bytes
+        6807  malformed ROOT data at byte #: need # bytes, # remain
+        5995  at offset #: class back-reference # not found
+        4367  unsupported RooLinkedList version #
+        4180  TNamed version #: ran # bytes past byte-count end
+        3970  unsupported TNamed version #
+        3502  RooPrintable: missing byte count in version header
+        2364  RooLinkedList: negative count -#
+        2124  TNamed version #: # unread bytes before byte-count end
+=== GRAND TOTAL inputs=319364 ok_same=106372 ok_diff_values=17432 ok_diff_structure=5668 ok_where_pristine_errs=0 clean_err=189838 panic_contained=6 panic_propagated=0 hang=0 giant_alloc=48 live_cap=0 died_other=0

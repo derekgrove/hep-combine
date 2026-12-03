@@ -1,0 +1,11 @@
+imax 1
+jmax 1
+kmax 0
+------
+bin cat_hzz
+observation 30
+------
+bin cat_hzz cat_hzz
+process ggH_hgg_2018 bkg
+process 0 1
+rate 10 20

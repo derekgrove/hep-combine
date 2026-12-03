@@ -1,0 +1,264 @@
+   Compiling autocfg v1.5.1
+   Compiling libm v0.2.16
+   Compiling version_check v0.9.5
+   Compiling generic-array v0.14.7
+   Compiling num-traits v0.2.19
+   Compiling proc-macro2 v1.0.107
+   Compiling serde_core v1.0.229
+    Checking typenum v1.20.1
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling crossbeam-utils v0.8.23
+   Compiling libc v0.2.191
+    Checking memchr v2.8.3
+   Compiling crossbeam-epoch v0.9.21
+   Compiling syn v3.0.9
+    Checking crypto-common v0.1.7
+    Checking block-buffer v0.10.4
+   Compiling crossbeam-deque v0.8.8
+   Compiling thiserror v2.0.21
+   Compiling zmij v1.0.23
+    Checking cpufeatures v0.2.17
+    Checking digest v0.10.7
+    Checking approx v0.5.1
+   Compiling matrixmultiply v0.3.11
+   Compiling rayon-core v1.13.0
+   Compiling serde_json v1.0.154
+    Checking hashbrown v0.17.1
+   Compiling thiserror-impl v2.0.21
+    Checking bytemuck v1.25.2
+    Checking equivalent v1.0.3
+    Checking cfg-if v1.0.5
+    Checking sha2 v0.10.9
+    Checking indexmap v2.14.2
+    Checking wide v1.7.1
+    Checking aho-corasick v1.1.5
+    Checking num-integer v0.1.47
+    Checking num-complex v0.4.6
+    Checking regex-syntax v0.8.11
+   Compiling serde v1.0.229
+    Checking rawpointer v0.2.1
+    Checking winnow v1.0.4
+    Checking foldhash v0.2.0
+    Checking itoa v1.0.18
+    Checking zlib-rs v0.6.8
+    Checking twox-hash v2.1.5
+    Checking ruzstd v0.8.3
+    Checking regex-automata v0.4.18
+    Checking flate2 v1.1.10
+    Checking simba v0.10.2
+    Checking toml_parser v1.1.5+spec-1.1.0
+    Checking num-rational v0.4.2
+    Checking xz4rust v0.2.3
+    Checking toml_datetime v0.7.5+spec-1.1.0
+    Checking serde_spanned v1.1.2
+    Checking lz4_flex v0.11.6
+    Checking winnow v0.7.15
+    Checking xxhash-rust v0.8.19
+    Checking either v1.19.0
+    Checking rayon v1.12.0
+    Checking toml v0.9.12+spec-1.1.0
+    Checking hep-root v0.4.0
+    Checking nalgebra v0.35.0
+    Checking regex v1.13.1
+    Checking statrs v0.19.1
+    Checking combine-fit v0.6.0 (<scratch>/snap)
+warning: very complex type used. Consider factoring parts into `type` definitions
+   --> src/datacard.rs:206:19
+    |
+206 |     pub ext_args: Vec<(String, f64, Option<(f64, f64)>)>,
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.91.0/index.html#type_complexity
+    = note: `#[warn(clippy::type_complexity)]` on by default
+
+warning: very complex type used. Consider factoring parts into `type` definitions
+   --> src/datacard.rs:523:23
+    |
+523 |     let mut ext_args: Vec<(String, f64, Option<(f64, f64)>)> = Vec::new();
+    |                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.91.0/index.html#type_complexity
+
+warning: this `if` statement can be collapsed
+   --> src/datacard.rs:645:9
+    |
+645 | /         if matches!(kind, "lnN" | "lnU" | "param" | "gmN") || kind.starts_with("shape") {
+646 | |             if !systematics.iter().any(|s| s == name) {
+647 | |                 systematics.push(name.into());
+648 | |                 first_kinds.push(kind.into());
+649 | |             }
+650 | |         }
+    | |_________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.91.0/index.html#collapsible_if
+    = note: `#[warn(clippy::collapsible_if)]` on by default
+help: collapse nested if block
+    |
+645 ~         if (matches!(kind, "lnN" | "lnU" | "param" | "gmN") || kind.starts_with("shape")) {
+646 ~             && !systematics.iter().any(|s| s == name) {
+647 |                 systematics.push(name.into());
+648 |                 first_kinds.push(kind.into());
+649 ~             }
+    |
+
+warning: the loop variable `k` is used to index `out`
+   --> src/robust_hesse.rs:142:22
+    |
+142 |             for k in 0..3 {
+    |                      ^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.91.0/index.html#needless_range_loop
+    = note: `#[warn(clippy::needless_range_loop)]` on by default
+help: consider using an iterator and enumerate()
+    |
+142 -             for k in 0..3 {
+142 +             for (k, <item>) in out.iter_mut().enumerate() {
+    |
+
+warning: `combine-fit` (lib test) generated 4 warnings (4 duplicates)
+warning: `combine-fit` (lib) generated 4 warnings (run `cargo clippy --fix --lib -p combine-fit` to apply 1 suggestion)
+warning: variant `Constr` is never constructed
+   --> examples/ext_b2b_lab.rs:282:5
+    |
+278 | enum ParMode {
+    |      ------- variant in this enum
+...
+282 |     Constr(f64),
+    |     ^^^^^^
+    |
+    = note: `ParMode` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: doc list item without indentation
+ --> examples/ext_b2b_lab.rs:9:5
+  |
+9 | //! One private crate function is copied verbatim for the "no hints / other panel counts" study:
+  |     ^
+  |
+  = help: if this is supposed to be its own paragraph, add a blank line
+  = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.91.0/index.html#doc_lazy_continuation
+  = note: `#[warn(clippy::doc_lazy_continuation)]` on by default
+help: indent this line
+  |
+9 | //!     One private crate function is copied verbatim for the "no hints / other panel counts" study:
+  |     ++++
+
+warning: doc list item without indentation
+  --> examples/ext_b2b_lab.rs:10:5
+   |
+10 | //! `composite_gl8_nodes` (src/parametric.rs:2534-2565) together with `GL8_HALF` (src/parametric.rs:37-42).
+   |     ^
+   |
+   = help: if this is supposed to be its own paragraph, add a blank line
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.91.0/index.html#doc_lazy_continuation
+help: indent this line
+   |
+10 | //!     `composite_gl8_nodes` (src/parametric.rs:2534-2565) together with `GL8_HALF` (src/parametric.rs:37-42).
+   |     ++++
+
+warning: `combine-fit` (example "ext_b2b_lab") generated 3 warnings
+warning: very complex type used. Consider factoring parts into `type` definitions
+   --> examples/ext_b1b_probe.rs:152:6
+    |
+152 | ) -> Result<(BTreeMap<String, usize>, BTreeMap<String, i32>, Vec<String>), String> {
+    |      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.91.0/index.html#type_complexity
+    = note: `#[warn(clippy::type_complexity)]` on by default
+
+warning: `combine-fit` (example "ext_b1b_probe") generated 1 warning
+warning: very complex type used. Consider factoring parts into `type` definitions
+    --> examples/ext_b3a_audit.rs:1054:23
+     |
+1054 |         let mut cats: Vec<(String, f64, f64, f64, f64, &Vec<(f64, f64)>, usize)> = Vec::new();
+     |                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.91.0/index.html#type_complexity
+     = note: `#[warn(clippy::type_complexity)]` on by default
+
+warning: `combine-fit` (example "ext_b3a_audit") generated 1 warning
+warning: the borrowed expression implements the required traits
+   --> examples/ext_b5map_param.rs:104:39
+    |
+104 |                 let idx = m.add_param(&format!("b{k}"), *c0, (0.01, 10.0)).unwrap();
+    |                                       ^^^^^^^^^^^^^^^^ help: change this to: `format!("b{k}")`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.91.0/index.html#needless_borrows_for_generic_args
+    = note: `#[warn(clippy::needless_borrows_for_generic_args)]` on by default
+
+warning: the borrowed expression implements the required traits
+   --> examples/ext_b5map_param.rs:137:31
+    |
+137 |         let idx = m.add_param(&format!("nuis{k}"), 0.0, (-7.0, 7.0)).unwrap();
+    |                               ^^^^^^^^^^^^^^^^^^^ help: change this to: `format!("nuis{k}")`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.91.0/index.html#needless_borrows_for_generic_args
+
+warning: `combine-fit` (example "ext_b5map_param") generated 2 warnings (run `cargo clippy --fix --example "ext_b5map_param"` to apply 2 suggestions)
+warning: very complex type used. Consider factoring parts into `type` definitions
+   --> examples/ext_b1a_fuzz.rs:277:31
+    |
+277 | fn build_twin(orig: &[u8]) -> Result<(Vec<u8>, Vec<(usize, usize)>), String> {
+    |                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.91.0/index.html#type_complexity
+    = note: `#[warn(clippy::type_complexity)]` on by default
+
+warning: `combine-fit` (example "ext_b1a_fuzz") generated 1 warning
+warning: the loop variable `b` is used to index `h`
+  --> examples/ext_p0num_morph.rs:64:18
+   |
+64 |         for b in 0..n {
+   |                  ^^^^
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.91.0/index.html#needless_range_loop
+   = note: `#[warn(clippy::needless_range_loop)]` on by default
+help: consider using an iterator and enumerate()
+   |
+64 -         for b in 0..n {
+64 +         for (b, <item>) in h.iter_mut().enumerate().take(n) {
+   |
+
+warning: the loop variable `b` is used to index `hbar`
+  --> examples/ext_p0num_morph.rs:82:22
+   |
+82 |             for b in 0..n {
+   |                      ^^^^
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.91.0/index.html#needless_range_loop
+help: consider using an iterator and enumerate()
+   |
+82 -             for b in 0..n {
+82 +             for (b, <item>) in hbar.iter().enumerate().take(n) {
+   |
+
+warning: this `map_or` can be simplified
+   --> examples/ext_p0num_morph.rs:104:18
+    |
+104 |     let do_fit = std::env::args().nth(2).map_or(true, |s| s != "nofit");
+    |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.91.0/index.html#unnecessary_map_or
+    = note: `#[warn(clippy::unnecessary_map_or)]` on by default
+help: use is_none_or instead
+    |
+104 -     let do_fit = std::env::args().nth(2).map_or(true, |s| s != "nofit");
+104 +     let do_fit = std::env::args().nth(2).is_none_or(|s| s != "nofit");
+    |
+
+warning: `combine-fit` (example "ext_p0num_morph") generated 3 warnings (run `cargo clippy --fix --example "ext_p0num_morph"` to apply 1 suggestion)
+warning: field `b_dens` is never read
+   --> examples/ext_b2a_asimov.rs:461:5
+    |
+456 | struct Built {
+    |        ----- field in this struct
+...
+461 |     b_dens: f64,
+    |     ^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `combine-fit` (example "ext_b2a_asimov") generated 1 warning
+    Finished `release` profile [optimized + debuginfo] target(s) in 22.42s
+exit=0

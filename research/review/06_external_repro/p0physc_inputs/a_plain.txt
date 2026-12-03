@@ -1,0 +1,11 @@
+imax 1
+jmax 1
+kmax 2
+bin ch
+observation 30
+bin ch ch
+process sig bkg
+process 0 1
+rate 3.0 10.0
+bsys lnN - 1.30
+lumi lnN 1.02 1.02

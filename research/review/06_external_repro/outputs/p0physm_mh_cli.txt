@@ -1,0 +1,10 @@
+### combine-fit combine -M MultiDimFit mh.txt -P c7 --PO higgsMassRange=120,130 --algo singles --parameters MH
+ <<< Combine >>> 
+ <<< combine-fit 0.6.0, Combine v11.1.0 command line >>>
+>>> Random number generator seed is 123456
+>>> Method used is MultiDimFit
+Doing initial fit: 
+
+ --- MultiDimFit ---
+best fit parameter values and profile-likelihood uncertainties: 
+   MH :  +125.000   -5.000/+5.000 (68%)

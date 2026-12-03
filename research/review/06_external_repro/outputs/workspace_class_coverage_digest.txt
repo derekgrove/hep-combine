@@ -1,0 +1,49 @@
+  49     COMPILE[workspace] OK in #s: # discrete slots, # warnings
+  24     pdf kinds : Gaussian x#, ProdPdf x#, Simultaneous x#, UNSUPPORTED:RooPoisson x#, UNSUPPORTED:RooRealSumPdf x#
+  24     func kinds: AsymPow x#, Const x#, Formula x#, ProcessNormalization x#, Product x#, UNSUPPORTED:CMSHistErrorPropagator x#, UNSUPPORTED:CMSHistFunc x#, UNSUPPORTED:CMSHistFuncWrapper x#
+  24     COMPILE[workspace] ERROR in #s: unsupported RooFit PDF 'pdf_binch#_nuis' of C++ class 'RooRealSumPdf' (servers: ["prop_binch#", "ONE"])
+  12     func kinds: Formula x#, UNSUPPORTED:RooSpline#D x#
+   6     pdf kinds : CrystalBall x#, HistPdf x#, Landau x#, ProdPdf x#, UNSUPPORTED:FastVerticalInterpHistPdf#D x#, UNSUPPORTED:RooggZZPdf_v# x#, UNSUPPORTED:RooqqZZPdf_v# x#
+   6     func kinds: Formula x#, UNSUPPORTED:RooHistFunc x#
+   6     COMPILE[workspace] ERROR in #s: unsupported RooFit PDF 'sigTemplateMorphPdf_WH_#_#' of C++ class 'FastVerticalInterpHistPdf#D' (servers: ["sigTemplatePdf_WH_#_#", "CMS_zz#l_mass", "melaLD"])
+   6     COMPILE[datacard] OK in #s: # discrete slots, # warnings
+   5     pdf kinds : Bernstein x#, Chebychev x#, GenericPdf x#, MultiPdf x#, ProdPdf x#, UNSUPPORTED:RooModZPdf x#, UNSUPPORTED:RooSumTwoExpPdf x#
+   5     COMPILE[workspace] ERROR in #s: unsupported RooFit PDF 'bwzr_cat_ggh_pdf' of C++ class 'RooModZPdf' (servers: ["bwzr_cat_ggh_coef#", "bwzr_cat_ggh_coef#", "bwzr_cat_ggh_coef#", "mh_ggh"])
+   5     COMPILE[workspace] ERROR in #s: BinnedParametricData bin # count must be finite >= #, got -#.#
+   3     pdf kinds : CrystalBall x#, UNSUPPORTED:RooBifurGauss x#
+   3     pdf kinds : CrystalBall x#, Landau x#, UNSUPPORTED:RooFFTConvPdf x#, UNSUPPORTED:RooRelBWUFParam x#, UNSUPPORTED:RooggZZPdf x#, UNSUPPORTED:RooqqZZPdf x#
+   3     COMPILE[datacard] ERROR in #s: unsupported RooFit PDF 'sig_ggH' of C++ class 'RooFFTConvPdf' (servers: [])
+   2     pdf kinds : UNSUPPORTED:RooParametricHist x#
+   2     pdf kinds : DoubleCrystalBall x#, ProdPdf x#, UNSUPPORTED:RooCB x#, UNSUPPORTED:RooFFTConvPdf x#, UNSUPPORTED:RooFermi x#, UNSUPPORTED:RooRelBW x#
+   2     COMPILE[workspace] ERROR in #s: workspace 'wsig' contains no datasets or data_hists (specify CompileOptions::data_name)
+   2     COMPILE[workspace] ERROR in #s: unsupported RooFit PDF 'mainControl_atlas_emu#j_pois' of C++ class 'RooPoisson' (servers: [])
+   2     COMPILE[workspace] ERROR in #s: unsupported RooFit PDF 'fermi_BKG' of C++ class 'RooFermi' (servers: [])
+   2     COMPILE[workspace] ERROR in #s: unsupported RooFit PDF 'bkg_A' of C++ class 'RooParametricHist' (servers: [])
+   2     COMPILE[datacard] ERROR in #s: unsupported RooFit PDF 'sig' of C++ class 'RooFFTConvPdf' (servers: [])
+   1     pdf kinds : Gaussian x#, ProdPdf x#, UNSUPPORTED:RooPoisson x#
+   1     pdf kinds : Exponential x#, Gaussian x#, ProdPdf x#, UNSUPPORTED:RooGamma x#, UNSUPPORTED:RooPoisson x#, UNSUPPORTED:RooUniform x#
+   1     pdf kinds : AddPdf x#, HistPdf x#, Simultaneous x#, UNSUPPORTED:RooParametricHist x#
+   1     pdf kinds : AddPdf x#, CrystalBall x#, Gaussian x#, ProdPdf x#, Simultaneous x#, UNSUPPORTED:RooBifurGauss x#
+   1     pdf kinds : AddPdf x#, CrystalBall x#, Exponential x#, Gaussian x#, ProdPdf x#, Simultaneous x#, UNSUPPORTED:RooBifurGauss x#, UNSUPPORTED:RooGamma x#, UNSUPPORTED:RooPoisson x#, UNSUPPORTED:RooUniform x#
+   1     func kinds: UNSUPPORTED:RooSpline#D x#
+   1     func kinds: Const x#, Formula x#, RecursiveFraction x#, UNSUPPORTED:RooHistFunc x#
+   1     func kinds: Addition x#, Const x#, Formula x#, RecursiveFraction x#, UNSUPPORTED:RooHistFunc x#
+   1     COMPILE[workspace] ERROR in #s: workspace 'xs_#TeV' contains no PDFs
+   1     COMPILE[workspace] ERROR in #s: workspace 'xs_#.#TeV' contains no PDFs
+   1     COMPILE[workspace] ERROR in #s: workspace 'workspace_signal' contains no datasets or data_hists (specify CompileOptions::data_name)
+   1     COMPILE[workspace] ERROR in #s: workspace 'workspace' contains no PDFs
+   1     COMPILE[workspace] ERROR in #s: workspace 'w' contains no datasets or data_hists (specify CompileOptions::data_name)
+   1     COMPILE[workspace] ERROR in #s: workspace 'br' contains no PDFs
+   1     COMPILE[workspace] ERROR in #s: unsupported RooFit PDF 'shape_background_ZZ_#mu' of C++ class 'RooBifurGauss' (servers: [])
+   1     COMPILE[workspace] ERROR in #s: unresolved variable or function 'higgs_jes_#j_expon_ww_atlas' in workspace 'w'
+   1     COMPILE[workspace] ERROR in #s: cannot split single RooDataHist 'muonCRfail#_data_obs' across # simultaneous channels (missing per-channel data for 'ptbin#pass#')
+   1     COMPILE[datacard] ERROR in #s: unsupported RooFit function 'ggH_cat#_ggh_spline_norm' of C++ class 'RooSpline#D' (servers: ["MH"])
+   1     COMPILE[datacard] ERROR in #s: unsupported RooFit function 'fsmxsecs' of C++ class 'RooHistFunc' (servers: [])
+   1     COMPILE[datacard] ERROR in #s: simple-shapes-UnbinnedParam_resolutionAffectShapeParam.txt:#: 'affects' (resolustion) is not supported yet
+   1     COMPILE[datacard] ERROR in #s: mPhi_#_Catany_#_SR.txt:# (lumi, A, Bkg): expected a number, got '--'
+   1     COMPILE[datacard] ERROR in #s: failed to open ROOT file hgg#-shapes-combined-Unbinned.reparam.root: I/O error: No such file or directory (os error #)
+   1     COMPILE[datacard] ERROR in #s: datacard_RooParametricHist.txt:#: extArg from a workspace is not supported yet
+   1     COMPILE[datacard] ERROR in #s: channel 'ch#' process 'mPhi_#': PDF 'mPhi_#_B' not found in workspace 'wspace'
+   1     COMPILE[datacard] ERROR in #s: card_shape_H#_#mu.txt:#: CMS_eff_b has # entries for # cells
+   1     COMPILE[datacard] ERROR in #s: card_shape_H#_#mu#e.txt:#: CMS_eff_b has # entries for # cells
+   1     COMPILE[datacard] ERROR in #s: card_shape_H#_#e.txt:#: CMS_eff_b has # entries for # cells

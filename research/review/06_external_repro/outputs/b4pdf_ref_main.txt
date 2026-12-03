@@ -1,0 +1,173 @@
+P1 cond density A_cond_x_q                           cases=  8 max rel err=2.48e-14 cases>1e-9: 0
+P1 grad FD A_cond_x_q                                cases=  8 max rel err=2.03e-05 cases>1e-9: 3
+      2.03e-05  m=1.1e2 sm=7e-1 param 0
+      5.37e-09  m=1.263e2 sm=5e-1 param 0
+      5.26e-09  m=1.499e2 sm=2.5e0 param 0
+      9.81e-10  m=1.01e2 sm=3e0 param 0
+      1.76e-11  m=1.4e2 sm=2.5e1 param 1
+      1.45e-11  m=1.005e2 sm=2.9e1 param 1
+P1 int_m p / marginal(sm) - 1 A_cond_x_q             cases=  8 max rel err=1.07e-15 cases>1e-9: 0
+P1 cond density C_addcond_x_q                        cases=  8 max rel err=1.04e-14 cases>1e-9: 0
+P1 grad FD C_addcond_x_q                             cases=  8 max rel err=7.17e-04 cases>1e-9: 3
+      7.17e-04  m=1.01e2 sm=3e0 param 1
+      2.54e-05  m=1.499e2 sm=2.5e0 param 0
+      5.37e-09  m=1.263e2 sm=5e-1 param 0
+      6.26e-10  m=1.25e2 sm=1e0 param 3
+      2.47e-11  m=1.4e2 sm=2.5e1 param 1
+      1.32e-11  m=1.005e2 sm=2.9e1 param 1
+P1 int_m p / marginal(sm) - 1 C_addcond_x_q          cases=  8 max rel err=1.07e-15 cases>1e-9: 0
+P1 grad FD D_cond_x_expm_x_q                         cases=  8 max rel err=2.03e-05 cases>1e-9: 3
+      2.03e-05  m=1.1e2 sm=7e-1 param 0
+      5.37e-09  m=1.263e2 sm=5e-1 param 0
+      5.26e-09  m=1.499e2 sm=2.5e0 param 0
+      9.81e-10  m=1.01e2 sm=3e0 param 0
+      2.26e-11  m=1.4e2 sm=2.5e1 param 1
+      2.23e-11  m=1.25e2 sm=1e0 param 3
+P1 int_m p / marginal(sm) - 1 D_cond_x_expm_x_q      cases=  8 max rel err=9.82e-01 cases>1e-9: 8
+      9.82e-01  sm=5e-1 ratio=0.0182436297735
+      9.82e-01  sm=7e-1 ratio=0.0182460140068
+      9.82e-01  sm=1e0 ratio=0.0182510815372
+      9.82e-01  sm=2.5e0 ratio=0.0183033291778
+      9.82e-01  sm=3e0 ratio=0.0183307566548
+      9.81e-01  sm=1.2e1 ratio=0.0193130484584
+P1 grad FD E_cond_x_expm_x_bern                      cases=  8 max rel err=2.03e-05 cases>1e-9: 3
+      2.03e-05  m=1.1e2 sm=7e-1 param 0
+      5.37e-09  m=1.263e2 sm=5e-1 param 0
+      5.26e-09  m=1.499e2 sm=2.5e0 param 0
+      9.81e-10  m=1.01e2 sm=3e0 param 0
+      1.84e-11  m=1.4e2 sm=2.5e1 param 3
+      1.44e-11  m=1.25e2 sm=1e0 param 3
+P1 int_m p / marginal(sm) - 1 E_cond_x_expm_x_bern   cases=  8 max rel err=3.01e+00 cases>1e-9: 8
+      3.01e+00  sm=2.9e1 ratio=4.00542867783
+      1.39e+00  sm=2.5e1 ratio=2.38966155236
+      9.97e-01  sm=5e-1 ratio=0.00341216943097
+      9.95e-01  sm=7e-1 ratio=0.00489413230811
+      9.93e-01  sm=1e0 ratio=0.00725123935152
+      9.78e-01  sm=2.5e0 ratio=0.0218071523919
+P1 cond density F_cond_only                          cases=  8 max rel err=2.49e-14 cases>1e-9: 0
+P1 grad FD F_cond_only                               cases=  8 max rel err=2.03e-05 cases>1e-9: 3
+      2.03e-05  m=1.1e2 sm=7e-1 param 0
+      5.37e-09  m=1.263e2 sm=5e-1 param 0
+      5.26e-09  m=1.499e2 sm=2.5e0 param 0
+      9.81e-10  m=1.01e2 sm=3e0 param 0
+      1.15e-11  m=1.005e2 sm=2.9e1 param 1
+      1.08e-11  m=1.4e2 sm=2.5e1 param 1
+P1 int_m p / marginal(sm) - 1 F_cond_only            cases=  8 max rel err=8.00e-16 cases>1e-9: 0
+P1 cond density G_bare_leaf                          cases=  8 max rel err=2.49e-14 cases>1e-9: 0
+P1 grad FD G_bare_leaf                               cases=  8 max rel err=2.03e-05 cases>1e-9: 3
+      2.03e-05  m=1.1e2 sm=7e-1 param 0
+      5.37e-09  m=1.263e2 sm=5e-1 param 0
+      5.26e-09  m=1.499e2 sm=2.5e0 param 0
+      9.81e-10  m=1.01e2 sm=3e0 param 0
+      1.15e-11  m=1.005e2 sm=2.9e1 param 1
+      1.08e-11  m=1.4e2 sm=2.5e1 param 1
+P1 int_m p / marginal(sm) - 1 G_bare_leaf            cases=  8 max rel err=8.00e-16 cases>1e-9: 0
+P1S same-obs product density                         cases=  5 max rel err=4.39e-15 cases>1e-9: 0
+P1S grad FD                                          cases=  5 max rel err=8.56e-11 cases>1e-9: 0
+      8.56e-11  m=1.25e2
+      4.19e-11  m=1.5e2
+      2.56e-11  m=1e2
+      2.12e-11  m=1.333e2
+DCB integral                                         cases=180 max rel err=4.98e-08 cases>1e-9: 6
+      4.98e-08  nl,nr,al,ar,lo,hi=['3e0', '1.5e2', '1e-6', '1e-6', '1.249e2', '1.251e2'] got 2.00000003286534e-1 ref 0.19999999333343351
+      4.81e-08  nl,nr,al,ar,lo,hi=['1.5e2', '1e0', '1e-6', '1e-6', '1.249e2', '1.251e2'] got 2.000000029534672e-1 ref 0.19999999333343356
+      4.74e-08  nl,nr,al,ar,lo,hi=['3e0', '1.5e2', '8e0', '1e-6', '1.249e2', '1.251e2'] got 1.9992598142218915e-1 ref 0.19992597194924158
+      2.80e-09  nl,nr,al,ar,lo,hi=['1.5e2', '1e0', '1e-6', '1e-6', '1e2', '1.1e2'] got 9.99986669562783e0 ref 9.9998666675851191
+      1.47e-09  nl,nr,al,ar,lo,hi=['1.000000000001e0', '1.000000000001e0', '1e-6', '1e-6', '1.249e2', '1.251e2'] got 1.9999999362779453e-1 ref 0.19999999333343363
+      1.47e-09  nl,nr,al,ar,lo,hi=['1e0', '1e0', '1e-6', '1e-6', '1.249e2', '1.251e2'] got 1.9999999362759452e-1 ref 0.19999999333343363
+DCB density                                          cases=900 max rel err=4.98e-08 cases>1e-9: 30
+      4.98e-08  nl,nr,al,ar,lo,hi=['3e0', '1.5e2', '1e-6', '1e-6', '1.249e2', '1.251e2'] x=1.2509979999999999e2
+      4.98e-08  nl,nr,al,ar,lo,hi=['3e0', '1.5e2', '1e-6', '1e-6', '1.249e2', '1.251e2'] x=1.2505e2
+      4.98e-08  nl,nr,al,ar,lo,hi=['3e0', '1.5e2', '1e-6', '1e-6', '1.249e2', '1.251e2'] x=1.2490020000000001e2
+      4.98e-08  nl,nr,al,ar,lo,hi=['3e0', '1.5e2', '1e-6', '1e-6', '1.249e2', '1.251e2'] x=1.2495e2
+      4.98e-08  nl,nr,al,ar,lo,hi=['3e0', '1.5e2', '1e-6', '1e-6', '1.249e2', '1.251e2'] x=1.25e2
+      4.81e-08  nl,nr,al,ar,lo,hi=['1.5e2', '1e0', '1e-6', '1e-6', '1.249e2', '1.251e2'] x=1.2490020000000001e2
+Generic narrow-peak integral                         cases= 36 max rel err=1.00e+00 cases>1e-9: 21
+      1.00e+00  sigma=3e-3 mu=5.519462e-1 scale=1e0 got 1.621927111938817e-66 ref 0.007519884824
+      1.00e+00  sigma=1e-3 mu=1.23456789e-1 scale=1e0 got 8.968908229105812e-89 ref 0.002506628275
+      1.00e+00  sigma=1e-3 mu=5.519462e-1 scale=1e0 got 0e0 ref 0.002506628275
+      1.00e+00  sigma=1e-3 mu=7.7e-1 scale=1e0 got 4.1675193211143824e-117 ref 0.002506628275
+      1.00e+00  sigma=1e-4 mu=5e-1 scale=1e0 got 9.365866054612668e-102 ref 0.0002506628275
+      1.00e+00  sigma=1e-4 mu=3e-1 scale=1e0 got 3.1865685284872984e-187 ref 0.0002506628275
+Generic narrow-peak density                          cases= 36 max rel err=inf cases>1e-9: 21
+      inf  sigma=1e-3 mu=5.519462e-1 scale=1e0 got ERR:PDF has non-positive normalization integral 0 ref 398.9422804
+      inf  sigma=1e-4 mu=1.23456789e-1 scale=1e0 got ERR:PDF has non-positive normalization integral 0 ref 3989.422804
+      inf  sigma=1e-4 mu=5.519462e-1 scale=1e0 got ERR:PDF has non-positive normalization integral 0 ref 3989.422804
+      inf  sigma=1e-4 mu=9.995e-1 scale=1e0 got inf ref 3989.423948
+      inf  sigma=1e-4 mu=7.7e-1 scale=1e0 got ERR:PDF has non-positive normalization integral 0 ref 3989.422804
+      inf  sigma=1e-5 mu=5e-1 scale=1e0 got ERR:PDF has non-positive normalization integral 0 ref 39894.22804
+PRODGEN density                                      cases=  3 max rel err=inf cases>1e-9: 2
+      inf  sigma=1e-3 got ERR:ProdPdf has non-positive integral 0 ref 398.9414825
+      inf  sigma=1e-4 got ERR:ProdPdf has non-positive integral 0 ref 3989.422724
+PRODGAU density                                      cases=  3 max rel err=2.71e-03 cases>1e-9: 1
+      2.71e-03  sigma=1e-4 got 4.0002225113413674e3 ref 3989.422724
+Generic 2D integral                                  cases=  6 max rel err=1.00e+00 cases>1e-9: 4
+      1.00e+00  sigma=1e-3 mu=5e-1 got 9.863716901468423e-129 ref 0.00124103047
+      1.00e+00  sigma=1e-3 mu=5.519462e-1 got 9.55347631149199e-92 ref 0.00124103047
+      7.92e-01  sigma=1e-2 mu=5e-1 got 2.5855122935467875e-3 ref 0.0124103047
+      7.16e-01  sigma=1e-2 mu=5.519462e-1 got 3.5248684775011784e-3 ref 0.0124103047
+Dijet integral                                       cases=  7 max rel err=9.02e-04 cases>1e-9: 3
+      9.02e-04  [1e-3,1.299999999e4] p=-5e-1,-5e-1 got 4.079593640560108e4 ref 40832.7722838
+      1.74e-04  [1e3,1.2999999999e4] p=-9e-1,-5e0 got 1.0256748036799596e8 ref 102585355.573
+      2.17e-09  [1e-3,1.299999999e4] p=5e-1,-5e-1 got 2.041314119010971e4 ref 20413.1411459
+      1.05e-10  [1e3,8e3] p=3e1,2e1 got 5.403022142518641e-12 ref 5.40302214309e-12
+Dijet density                                        cases= 21 max rel err=9.03e-04 cases>1e-9: 9
+      9.03e-04  [1e-3,1.299999999e4] p=-5e-1,-5e-1 x=6.500000495e3
+      9.03e-04  [1e-3,1.299999999e4] p=-5e-1,-5e-1 x=1.001e-3
+      9.03e-04  [1e-3,1.299999999e4] p=-5e-1,-5e-1 x=3.605551274077239e0
+      1.74e-04  [1e3,1.2999999999e4] p=-9e-1,-5e0 x=1.0009999999999999e3
+      1.74e-04  [1e3,1.2999999999e4] p=-9e-1,-5e0 x=6.9999999995e3
+      1.74e-04  [1e3,1.2999999999e4] p=-9e-1,-5e0 x=3.6055512753253142e3
+Argus integral                                       cases= 27 max rel err=6.55e-01 cases>1e-9: 6
+      6.55e-01  c=-5e0 p=-9.9e-1 [0e0,5.29e0] got 3.6814723722385446e2 ref 1067.97190312
+      6.39e-01  c=-5e0 p=-9.9e-1 [5e0,5.29e0] got 3.8313877820476665e2 ref 1060.80900952
+      6.35e-01  c=-5e0 p=-9.9e-1 [5.2e0,5.3e0] got 3.828748724941889e2 ref 1049.34616865
+      4.20e-02  c=-5e0 p=-9e-1 [0e0,5.29e0] got 1.0854635968026876e2 ref 113.308474257
+      3.55e-02  c=-5e0 p=-9e-1 [5e0,5.29e0] got 1.0330460350814097e2 ref 107.11166037
+      3.45e-02  c=-5e0 p=-9e-1 [5.2e0,5.3e0] got 9.484221213631348e1 ref 98.2354117781
+Argus density                                        cases= 54 max rel err=1.90e+00 cases>1e-9: 12
+      1.90e+00  c=-5e0 p=-9.9e-1 [0e0,5.29e0] x=5.28e0
+      1.90e+00  c=-5e0 p=-9.9e-1 [0e0,5.29e0] x=1.587e0
+      1.77e+00  c=-5e0 p=-9.9e-1 [5e0,5.29e0] x=5.28e0
+      1.77e+00  c=-5e0 p=-9.9e-1 [5e0,5.29e0] x=5.087e0
+      1.74e+00  c=-5e0 p=-9.9e-1 [5.2e0,5.3e0] x=5.28e0
+      1.74e+00  c=-5e0 p=-9.9e-1 [5.2e0,5.3e0] x=5.227e0
+Hist integral                                        cases=  6 max rel err=8.40e-15 cases>1e-9: 0
+AddPdf density                                       cases= 40 max rel err=1.21e-15 cases>1e-9: 0
+TG far-window density                                cases= 16 max rel err=inf cases>1e-9: 3
+      inf  ['3.8e1', '3.9e1'] x=3.8e1 ERR:PDF has non-positive normalization i ref 38.026279
+      inf  ['3.8e1', '3.9e1'] x=3.85e1 ERR:PDF has non-positive normalization i ref 1.8801906e-7
+      inf  ['3.8e1', '3.9e1'] x=3.9e1 ERR:PDF has non-positive normalization i ref 7.2401286e-16
+      4.57e-11  ['3.7e1', '3.8e1'] x=3.8e1 got 1.9163521147745527e-15 ref 1.916352114686987e-15
+TCB far-window density                               cases= 50 max rel err=inf cases>1e-9: 6
+      inf  ['2e0', '3e0', '3.8e1', '3.9e1'] x=3.8e1 ERR:PDF has non-positive normalization i ref 38.026279
+      inf  ['2e0', '3e0', '3.8e1', '3.9e1'] x=3.85e1 ERR:PDF has non-positive normalization i ref 1.8801906e-7
+      inf  ['2e0', '3e0', '3.8e1', '3.9e1'] x=3.9e1 ERR:PDF has non-positive normalization i ref 7.2401286e-16
+      inf  ['2e0', '1e0', '3.8e1', '3.9e1'] x=3.8e1 ERR:PDF has non-positive normalization i ref 38.026279
+      inf  ['2e0', '1e0', '3.8e1', '3.9e1'] x=3.85e1 ERR:PDF has non-positive normalization i ref 1.8801906e-7
+      inf  ['2e0', '1e0', '3.8e1', '3.9e1'] x=3.9e1 ERR:PDF has non-positive normalization i ref 7.2401286e-16
+TG far-window density (ref underflows double)        cases=  2 max rel err=0.00e+00 cases>1e-9: 0
+TCB far-window density (ref underflows double)       cases=  4 max rel err=0.00e+00 cases>1e-9: 0
+Exponential integral                                 cases= 11 max rel err=1.17e-16 cases>1e-9: 0
+Exponential dI/dlam                                  cases= 11 max rel err=1.48e-16 cases>1e-9: 0
+Exponential density                                  cases= 41 max rel err=inf cases>1e-9: 8
+      inf  lam=-1e0 [7.5e2,7.6e2] x=7.5e2 ERR:PDF has non-positive normalization integral 0 ref 1.0000454
+      inf  lam=-1e0 [7.5e2,7.6e2] x=7.537e2 ERR:PDF has non-positive normalization integral 0 ref 0.024724649
+      inf  lam=-1e0 [7.5e2,7.6e2] x=7.6e2 ERR:PDF has non-positive normalization integral 0 ref 4.5401991e-5
+      inf  lam=1e0 [7e2,8e2] x=7e2 ERR:Exponential integral overflowed for lambda=1 o ref 3.720076e-44
+      inf  lam=1e0 [7e2,8e2] x=7.37e2 ERR:Exponential integral overflowed for lambda=1 o ref 4.35961e-28
+      inf  lam=1e0 [7e2,8e2] x=8e2 ERR:Exponential integral overflowed for lambda=1 o ref 1.0
+PowerLaw integral                                    cases= 14 max rel err=1.99e-15 cases>1e-9: 0
+PowerLaw dI/dalpha                                   cases= 14 max rel err=1.85e-15 cases>1e-9: 0
+PowerLaw density                                     cases= 42 max rel err=2.10e-15 cases>1e-9: 0
+Chebychev integral                                   cases= 12 max rel err=3.86e-15 cases>1e-9: 0
+Chebychev density                                    cases= 36 max rel err=3.95e-15 cases>1e-9: 0
+Landau integral                                      cases=  6 max rel err=6.41e-05 cases>1e-9: 1
+      6.41e-05  [1e6,1.000001e6] got 1.000088900582341e-12 ref 1.00002478588e-12
+      5.09e-10  [1e4,1.0001e4] got 1.0015590912182404e-8 ref 1.0015590917276e-8
+Landau density (unnorm)                              cases= 12 max rel err=3.36e-11 cases>1e-9: 0
+      3.36e-11  x=1e6 got 1.0000257859502997e-12 ref 1.0000257859166e-12
+      2.70e-11  x=4.999995e5 got 4.000203200568851e-12 ref 4.000203200461e-12
+      2.31e-11  x=1.0000005e6 got 1.0000247859028578e-12 ref 1.0000247858797e-12
+Bernstein squared integral                           cases=  2 max rel err=2.99e-16 cases>1e-9: 0
+Bernstein squared density                            cases=  6 max rel err=2.42e-16 cases>1e-9: 0

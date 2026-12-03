@@ -1,0 +1,184 @@
+=== [meth_BayesianSimple] $ combine-fit combine -M BayesianSimple count.txt
+exit=1
+--- stdout (last 6 lines)
+ <<< Combine >>> 
+ <<< combine-fit 0.6.0, Combine v11.1.0 command line >>>
+>>> Random number generator seed is 123456
+>>> Method used is BayesianSimple
+--- stderr (last 4 lines)
+combine: -M BayesianSimple: not supported yet
+--- files: 
+=== [meth_BayesianToyMC] $ combine-fit combine -M BayesianToyMC count.txt
+exit=1
+--- stdout (last 6 lines)
+ <<< Combine >>> 
+ <<< combine-fit 0.6.0, Combine v11.1.0 command line >>>
+>>> Random number generator seed is 123456
+>>> Method used is BayesianToyMC
+--- stderr (last 4 lines)
+combine: -M BayesianToyMC: not supported yet
+--- files: 
+=== [meth_MarkovChainMC] $ combine-fit combine -M MarkovChainMC count.txt
+exit=1
+--- stdout (last 6 lines)
+ <<< Combine >>> 
+ <<< combine-fit 0.6.0, Combine v11.1.0 command line >>>
+>>> Random number generator seed is 123456
+>>> Method used is MarkovChainMC
+--- stderr (last 4 lines)
+combine: -M MarkovChainMC: not supported yet
+--- files: 
+=== [meth_ChannelCompatibilityCheck] $ combine-fit combine -M ChannelCompatibilityCheck count.txt
+exit=1
+--- stdout (last 6 lines)
+ <<< Combine >>> 
+ <<< combine-fit 0.6.0, Combine v11.1.0 command line >>>
+>>> Random number generator seed is 123456
+>>> Method used is ChannelCompatibilityCheck
+--- stderr (last 4 lines)
+combine: -M ChannelCompatibilityCheck: not supported yet
+--- files: 
+=== [meth_ProfileLikelihood] $ combine-fit combine -M ProfileLikelihood count.txt
+exit=0
+--- stdout (last 6 lines)
+ <<< combine-fit 0.6.0, Combine v11.1.0 command line >>>
+>>> Random number generator seed is 123456
+>>> Method used is ProfileLikelihood
+
+ -- Significance -- 
+Significance: 2.56629
+--- stderr (last 4 lines)
+--- files: higgsCombineTest.Significance.mH120.root 
+=== [meth_MaxLikelihoodFit] $ combine-fit combine -M MaxLikelihoodFit count.txt
+exit=0
+--- stdout (last 6 lines)
+ <<< combine-fit 0.6.0, Combine v11.1.0 command line >>>
+>>> Random number generator seed is 123456
+>>> Method used is MaxLikelihoodFit
+
+ --- FitDiagnostics ---
+Best fit r: 2.33333  -1.05987/+1.27737  (68% CL)
+--- stderr (last 4 lines)
+--- files: fitDiagnosticsTest.root higgsCombineTest.FitDiagnostics.mH120.root 
+
+### option acceptance (one option per run, counting card)
+AsymptoticLimits   -v 2                                                    exit=0   
+AsymptoticLimits   -v -1                                                   exit=0   
+AsymptoticLimits   --cminDefaultMinimizerStrategy 0                        exit=0   
+AsymptoticLimits   --cminDefaultMinimizerType Minuit2 --cminDefaultMinimizerAlgo Migrad exit=0   
+AsymptoticLimits   --cminDefaultMinimizerTolerance 0.01                    exit=0   
+AsymptoticLimits   --cminFallbackAlgo Minuit2,Simplex,0                    exit=0   
+AsymptoticLimits   --cminPreScan                                           exit=0   
+AsymptoticLimits   --X-rtd MINIMIZER_analytic                              exit=0   
+AsymptoticLimits   --X-rtd MINIMIZER_freezeDisassociatedParams             exit=0   
+AsymptoticLimits   --X-rtd FITTER_NEW_CROSSING_ALGO                        exit=0   
+AsymptoticLimits   --X-rtd TMCSO_AdaptivePseudoAsimov=0                    exit=1   combine: --X-rtd TMCSO_AdaptivePseudoAsimov=0: not supported; it may change what Combine computes, and is not ignored
+AsymptoticLimits   --X-rtd OPTIMIZE_BOUNDS=0                               exit=1   combine: --X-rtd OPTIMIZE_BOUNDS=0: not supported; it may change what Combine computes, and is not ignored
+AsymptoticLimits   --X-rtd ADDNLL_RECURSIVE=0                              exit=0   
+AsymptoticLimits   --X-rtd MINIMIZER_no_analytic                           exit=0   
+AsymptoticLimits   --run blind                                             exit=0   
+AsymptoticLimits   --run expected                                          exit=0   
+AsymptoticLimits   --noFitAsimov                                           exit=0   
+AsymptoticLimits   --cl 0.9                                                exit=0   
+AsymptoticLimits   --rAbsAcc 0.0001 --rRelAcc 0.001                        exit=0   
+AsymptoticLimits   --freezeNuisanceGroups grp                              exit=1   combine: unknown nuisance group 'grp'
+AsymptoticLimits   --text2workspace --X-allow-no-signal                    exit=1   combine: --text2workspace: not supported; stopping rather than ignoring it
+AsymptoticLimits   --LoadLibrary libfoo.so                                 exit=1   combine: --LoadLibrary: not supported; stopping rather than ignoring it
+AsymptoticLimits   --hintMethod Significance                               exit=1   combine: --hintMethod: not supported; stopping rather than ignoring it
+AsymptoticLimits   --strictBounds                                          exit=1   combine: --strictBounds: not supported; stopping rather than ignoring it
+AsymptoticLimits   --newExpected 0                                         exit=1   combine: --newExpected: not supported; stopping rather than ignoring it
+AsymptoticLimits   --picky                                                 exit=1   combine: --picky: not supported; stopping rather than ignoring it
+AsymptoticLimits   --optimizeSimPdf 0                                      exit=1   combine: --optimizeSimPdf: not supported; stopping rather than ignoring it
+AsymptoticLimits   --noMCbonly 1                                           exit=1   combine: --noMCbonly: not supported; stopping rather than ignoring it
+AsymptoticLimits   --tempDir 1                                             exit=1   combine: --tempDir: not supported; stopping rather than ignoring it
+AsymptoticLimits   --validateModel                                         exit=1   combine: --validateModel: not supported; stopping rather than ignoring it
+AsymptoticLimits   --saveWorkspace                                         exit=0   
+AsymptoticLimits   -t 5                                                    exit=1   combine: AsymptoticLimits with -t 5: not supported yet
+AsymptoticLimits   --toysNoSystematics -t -1                               exit=0   
+AsymptoticLimits   -t -1 --toysFrequentist                                 exit=0   
+AsymptoticLimits   --expectSignal 1 -t -1                                  exit=0   
+AsymptoticLimits   --setParameterRanges r=0,10                             exit=0   
+AsymptoticLimits   --redefineSignalPOIs r                                  exit=0   
+AsymptoticLimits   --prior 1/sqrt(r)                                       exit=1   combine: --prior: not supported; stopping rather than ignoring it
+AsymptoticLimits   --lowerLimit                                            exit=1   combine: --lowerLimit: not supported; stopping rather than ignoring it
+AsymptoticLimits   --significance                                          exit=0   
+AsymptoticLimits   -U                                                      exit=1   combine: -U: not supported; stopping rather than ignoring it
+AsymptoticLimits   --generateBinnedWorkaround                              exit=1   combine: --generateBinnedWorkaround: not supported; stopping rather than ignoring it
+AsymptoticLimits   --compile                                               exit=1   combine: --compile: not supported; stopping rather than ignoring it
+AsymptoticLimits   --X-fpeMask 0                                           exit=1   combine: --X-fpeMask: not supported; stopping rather than ignoring it
+AsymptoticLimits   --perfCounters                                          exit=1   combine: --perfCounters: not supported; stopping rather than ignoring it
+AsymptoticLimits   --igpMem                                                exit=1   combine: --igpMem: not supported; stopping rather than ignoring it
+AsymptoticLimits   -H Significance                                         exit=1   combine: -H: not supported; stopping rather than ignoring it
+Significance       -t -1 --expectSignal 1                                  exit=0   
+Significance       -t 10                                                   exit=1   combine: Significance with -t 10: not supported yet
+Significance       --pvalue                                                exit=0   
+Significance       --signalForSignificance 1                               exit=0   
+Significance       --useMinos 0                                            exit=0   
+Significance       --bruteForce                                            exit=1   combine: --bruteForce: not supported; stopping rather than ignoring it
+Significance       --maxTries 5                                            exit=1   combine: --maxTries: not supported; stopping rather than ignoring it
+FitDiagnostics     --saveShapes --saveWithUncertainties                    exit=0   count.txt: a counting card (no shapes line): the shapes directories are empty, as Combine's. With a line `shapes * * FAKE` each channel is a shape of one bin.
+FitDiagnostics     --plots                                                 exit=1   combine: --plots: not supported; stopping rather than ignoring it
+FitDiagnostics     --saveOverallShapes                                     exit=1   combine: --saveOverallShapes: not supported; stopping rather than ignoring it
+FitDiagnostics     --robustFit 1                                           exit=0   
+FitDiagnostics     --robustHesse 1                                         exit=0   combine: --robustHesse: r's interval is the distance to each end of its range, as Combine's is then (its robust Hesse result has no interval); run without --robustHesse for the 68% interval
+FitDiagnostics     --saveNormalizations                                    exit=0   combine: --saveNormalizations: the norm_prefit, norm_fit_b and norm_fit_s sets are RooFit objects and are not written (--saveShapes writes each process's histogram, whose integral is its normalisation
+FitDiagnostics     --saveNLL                                               exit=0   
+FitDiagnostics     --skipBOnlyFit                                          exit=0   
+FitDiagnostics     --minos all                                             exit=1   combine: --minos: not supported; stopping rather than ignoring it
+FitDiagnostics     --out outdir                                            exit=1   combine: --out: not supported; stopping rather than ignoring it
+FitDiagnostics     --setRobustFitTolerance 0.1                             exit=0   
+FitDiagnostics     --stepSize 0.1                                          exit=0   
+FitDiagnostics     --setRobustFitStrategy 1                                exit=1   combine: --setRobustFitStrategy: not supported; stopping rather than ignoring it
+FitDiagnostics     --keepFailures                                          exit=0   
+FitDiagnostics     --ignoreCovWarning                                      exit=1   combine: --ignoreCovWarning: not supported; stopping rather than ignoring it
+FitDiagnostics     --justFit                                               exit=1   combine: --justFit: not supported; stopping rather than ignoring it
+FitDiagnostics     --noErrors                                              exit=1   combine: --noErrors: not supported; stopping rather than ignoring it
+FitDiagnostics     --customStartingPoint                                   exit=1   combine: --customStartingPoint: not supported; stopping rather than ignoring it
+FitDiagnostics     -t 3                                                    exit=1   combine: FitDiagnostics with -t 3: not supported yet
+MultiDimFit        --algo singles                                          exit=0   
+MultiDimFit        --algo grid --points 5                                  exit=0   
+MultiDimFit        --algo impact -P bkgsys                                 exit=0   
+MultiDimFit        --saveFitResult                                         exit=1   combine: --saveFitResult: not supported; stopping rather than ignoring it
+MultiDimFit        --saveSpecifiedNuis bkgsys                              exit=1   combine: --saveSpecifiedNuis: not supported; stopping rather than ignoring it
+MultiDimFit        --saveSpecifiedFunc bkgsys                              exit=1   combine: --saveSpecifiedFunc: not supported; stopping rather than ignoring it
+MultiDimFit        --saveInactivePOI 1                                     exit=1   combine: --saveInactivePOI: not supported; stopping rather than ignoring it
+MultiDimFit        --robustFit 1 --algo singles                            exit=0   
+MultiDimFit        --setParametersForGrid r=1                              exit=1   combine: --setParametersForGrid: not supported; stopping rather than ignoring it
+MultiDimFit        --saveToys -t 2                                         exit=1   combine: MultiDimFit with -t 2: not supported yet
+MultiDimFit        -t 2                                                    exit=1   combine: MultiDimFit with -t 2: not supported yet
+MultiDimFit        --squareDistPoiStep --algo grid --points 3              exit=0   
+MultiDimFit        --snapshotName MultiDimFit                              exit=1   combine: --snapshotName 'MultiDimFit': no matching .snapshot.json found (pass -d <file>.root, -d <file>.snapshot.json, or --snapshotFile <path>)
+MultiDimFit        --saveWorkspace                                         exit=0   
+MultiDimFit        --freezeParameters allConstrainedNuisances              exit=0   
+MultiDimFit        --trackParameters rgx{.*}                               exit=0   
+MultiDimFit        --expectSignal 1 -t -1                                  exit=0   
+MultiDimFit        --X-rtd MINIMIZER_MaxCalls=9999999                      exit=0   
+MultiDimFit        --cminApproxPreFitTolerance 0.1                         exit=1   combine: --cminApproxPreFitTolerance: not supported; stopping rather than ignoring it
+MultiDimFit        --maxFailedSteps 10                                     exit=1   combine: --maxFailedSteps: not supported; stopping rather than ignoring it
+MultiDimFit        --startFromPreFit 1                                     exit=1   combine: --startFromPreFit: not supported; stopping rather than ignoring it
+MultiDimFit        --skipInitialFit                                        exit=0   
+MultiDimFit        --split-points 2                                        exit=1   combine: --split-points: not supported; stopping rather than ignoring it
+MultiDimFit        --pointsRandProf 2                                      exit=1   combine: --pointsRandProf: not supported; stopping rather than ignoring it
+MultiDimFit        --saveSpecifiedIndex x                                  exit=1   combine: --saveSpecifiedIndex: not supported; stopping rather than ignoring it
+GoodnessOfFit      --algo saturated                                        exit=0   
+GoodnessOfFit      --algo KS                                               exit=1   combine: GoodnessOfFit --algo "KS": only saturated is supported yet
+GoodnessOfFit      --algo AD                                               exit=1   combine: GoodnessOfFit --algo "AD": only saturated is supported yet
+GoodnessOfFit      --algo saturated -t 2 --toysFrequentist                 exit=0   
+GoodnessOfFit      --algo saturated --fixedSignalStrength 0                exit=0   
+GoodnessOfFit      --algo saturated --setParametersForFit r=1              exit=1   combine: --setParametersForFit: not supported; stopping rather than ignoring it
+GoodnessOfFit      --algo saturated --plots                                exit=1   combine: --plots: not supported; stopping rather than ignoring it
+HybridNew          --LHCmode LHC-limits -T 50 --rRelAcc 0.2                exit=0   
+HybridNew          --LHCmode LHC-significance -T 50                        exit=0   
+HybridNew          --frequentist --testStat LHC -T 50                      exit=1   combine: --frequentist: not supported; stopping rather than ignoring it
+HybridNew          --saveToys -T 50                                        exit=0   
+HybridNew          --fork 4 -T 50                                          exit=1   combine: --fork: not supported; stopping rather than ignoring it
+HybridNew          --iterations 2 -T 50                                    exit=1   combine: --iterations: not supported; stopping rather than ignoring it
+HybridNew          --singlePoint 1 --saveHybridResult -T 50                exit=0   
+HybridNew          --adaptiveToys 1 -T 50                                  exit=1   combine: --adaptiveToys: not supported; stopping rather than ignoring it
+HybridNew          --importanceSamplingNull 1 -T 50                        exit=1   combine: --importanceSamplingNull: not supported; stopping rather than ignoring it
+HybridNew          --generateNuisances 1 -T 50                             exit=1   combine: --generateNuisances: not supported; stopping rather than ignoring it
+HybridNew          --generateExternalMeasurements 1 -T 50                  exit=1   combine: --generateExternalMeasurements: not supported; stopping rather than ignoring it
+HybridNew          --fitNuisances 1 -T 50                                  exit=1   combine: --fitNuisances: not supported; stopping rather than ignoring it
+HybridNew          --interpAcc 0.1 -T 50                                   exit=1   combine: --interpAcc: not supported; stopping rather than ignoring it
+FeldmanCousins     -T 50 --points 5                                        exit=1   combine: feldman_cousins_1d: no scan point in [0, 20] has p_value >= 0.0500 (max p = 0.0400 at r = 5)
+GenerateOnly       -t 1 --saveToys --toysFrequentist                       exit=0   

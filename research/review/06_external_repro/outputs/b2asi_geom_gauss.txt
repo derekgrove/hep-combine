@@ -1,0 +1,6 @@
+sig=gauss sigma=3 sigma/width=3.33e-3 h/sigma=9.38: dS/S worst=+1.3017e-6 (at f=0.3150) most-positive=+1.302e-6 mean|dS/S|=3.4960e-7 min|dS/S|=1.49e-9 ; worst dI/I=-5.043e-7
+sig=gauss sigma=2 sigma/width=2.22e-3 h/sigma=14.06: dS/S worst=+5.4120e-6 (at f=0.0050) most-positive=+5.412e-6 mean|dS/S|=1.9694e-6 min|dS/S|=6.74e-10 ; worst dI/I=-2.681e-6
+sig=gauss sigma=1 sigma/width=1.11e-3 h/sigma=28.12: dS/S worst=-4.8119e-4 (at f=0.8950) most-positive=+5.400e-6 mean|dS/S|=1.4267e-4 min|dS/S|=5.31e-7 ; worst dI/I=-1.517e-5
+sig=gauss sigma=0.5 sigma/width=5.56e-4 h/sigma=56.25: dS/S worst=-2.1270e-3 (at f=0.0050) most-positive=+0.000e0 mean|dS/S|=8.5849e-4 min|dS/S|=4.71e-4 ; worst dI/I=-2.188e-5
+sig=gauss sigma=0.2 sigma/width=2.22e-4 h/sigma=140.62: dS/S worst=-2.6994e-3 (at f=0.9950) most-positive=+0.000e0 mean|dS/S|=1.9125e-3 min|dS/S|=1.35e-3 ; worst dI/I=-2.209e-5
+sig=gauss sigma=0.1 sigma/width=1.11e-4 h/sigma=281.25: dS/S worst=-2.6998e-3 (at f=0.0050) most-positive=+0.000e0 mean|dS/S|=2.3042e-3 min|dS/S|=1.35e-3 ; worst dI/I=-2.209e-5

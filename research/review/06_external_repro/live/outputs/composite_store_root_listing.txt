@@ -1,0 +1,17 @@
+[#1] INFO:ObjectHandling -- RooWorkspace::import(w) importing dataset comb
+[#1] INFO:ObjectHandling -- RooWorkspace::import(w) importing RooRealVar::x
+[#1] INFO:ObjectHandling -- RooWorkspace::import(w) importing RooRealVar::y
+[#1] INFO:ObjectHandling -- RooWorkspace::import(w) importing RooCategory::cat
+store class before import: RooCompositeDataStore
+sub-store variable order: A = ['x', 'y']  B = ['y', 'x']
+store class in workspace: RooCompositeDataStore
+TRUTH entries (index, cat, x, y):
+  0 a 1.000 101.000
+  1 a 2.000 102.000
+  2 a 3.000 103.000
+  3 a 4.000 104.000
+  4 a 5.000 105.000
+  5 b 7.000 170.000
+  6 b 7.500 171.000
+  7 b 8.000 172.000
+streamer infos with 'Store': ['RooCompositeDataStore', 'pair<int,RooAbsDataStore*>', 'RooAbsDataStore', 'RooVectorDataStore', 'RooVectorDataStore::RealVector']

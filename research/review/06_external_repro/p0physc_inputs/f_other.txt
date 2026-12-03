@@ -1,0 +1,10 @@
+imax 1
+jmax 1
+kmax *
+bin oth
+observation 10
+bin oth oth
+process sig bkg2
+process 0 1
+rate 1.0 9.0
+lumi lnN 1.05 -

@@ -1,0 +1,18 @@
+== small1e7
+max_newton= 1 converged=false edm=5.606e5 R=1.057656e-7 err_reported=9.5294e-10 err_fresh_H_at_point=1.0338e-9 ratio=0.9217 [Newton: 1 step(s), EDM 5.61e+05]
+max_newton= 2 converged=false edm=1.588e5 R=9.666155e-8 err_reported=1.0338e-9 err_fresh_H_at_point=9.8791e-10 ratio=1.0465 [Newton: 2 step(s), EDM 1.59e+05]
+max_newton= 5 converged=false edm=6.353e3 R=1.006446e-7 err_reported=9.9931e-10 err_fresh_H_at_point=1.0083e-9 ratio=0.9911 [Newton: 5 step(s), EDM 6.35e+03]
+max_newton=20 converged=false edm=4.556e-4 R=9.999983e-8 err_reported=1.0050e-9 err_fresh_H_at_point=1.0050e-9 ratio=1.0000 [Newton: 20 step(s), EDM 0.000456]
+max_newton=50 converged=true edm=6.352e-7 R=1.000000e-7 err_reported=1.0050e-9 err_fresh_H_at_point=1.0050e-9 ratio=1.0000 [Newton: 26 step(s), EDM 6.35e-07]
+== small1e9
+max_newton= 1 converged=false edm=5.556e7 R=1.022081e-9 err_reported=9.4873e-11 err_fresh_H_at_point=1.0110e-10 ratio=0.9384 [Newton: 1 step(s), EDM 5.56e+07]
+max_newton= 2 converged=false edm=2.385e6 R=9.951238e-10 err_reported=1.0110e-10 err_fresh_H_at_point=9.9761e-11 ratio=1.0135 [Newton: 2 step(s), EDM 2.39e+06]
+max_newton= 5 converged=false edm=2.828e2 R=1.000053e-9 err_reported=9.9993e-11 err_fresh_H_at_point=1.0001e-10 ratio=0.9999 [Newton: 5 step(s), EDM 283]
+max_newton=20 converged=true edm=3.783e-7 R=1.000000e-9 err_reported=1.0000e-10 err_fresh_H_at_point=1.0000e-10 ratio=1.0000 [Newton: 15 step(s), EDM 3.78e-07]
+max_newton=50 converged=true edm=3.783e-7 R=1.000000e-9 err_reported=1.0000e-10 err_fresh_H_at_point=1.0000e-10 ratio=1.0000 [Newton: 15 step(s), EDM 3.78e-07]
+== far
+max_newton= 1 converged=true edm=2.371e-19 R=1.000000e6 err_reported=1.0000e3 err_fresh_H_at_point=1.0000e3 ratio=1.0000 [Newton: 1 step(s), EDM 2.37e-19]
+max_newton= 2 converged=true edm=2.371e-19 R=1.000000e6 err_reported=1.0000e3 err_fresh_H_at_point=1.0000e3 ratio=1.0000 [Newton: 1 step(s), EDM 2.37e-19]
+max_newton= 5 converged=true edm=2.371e-19 R=1.000000e6 err_reported=1.0000e3 err_fresh_H_at_point=1.0000e3 ratio=1.0000 [Newton: 1 step(s), EDM 2.37e-19]
+max_newton=20 converged=true edm=2.371e-19 R=1.000000e6 err_reported=1.0000e3 err_fresh_H_at_point=1.0000e3 ratio=1.0000 [Newton: 1 step(s), EDM 2.37e-19]
+max_newton=50 converged=true edm=2.371e-19 R=1.000000e6 err_reported=1.0000e3 err_fresh_H_at_point=1.0000e3 ratio=1.0000 [Newton: 1 step(s), EDM 2.37e-19]

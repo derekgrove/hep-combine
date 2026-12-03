@@ -1,0 +1,15 @@
+  warning: bin ch__b1 observes 0 and its MC error (1) exceeds sqrt(yield) (0.8): its expectation is pinned at 0, a kink in the likelihood
+r = 0: nll = -2.727189562171
+    d/dlumi   analytic = -0.000000000   central-diff = +0.000000000   diff = -4.441e-10
+    d/dr      analytic = +0.300000000   central-diff = +0.240000000   diff = +6.000e-2
+  warning: bin ch__b1 observes 0 and its MC error (1) exceeds sqrt(yield) (0.86): its expectation is pinned at 0, a kink in the likelihood
+r = 0.2: nll = -2.676485545899
+    d/dlumi   analytic = +0.001887611   central-diff = +0.001887611   diff = +4.370e-11
+    d/dr      analytic = +0.308923668   central-diff = +0.266958102   diff = +4.197e-2
+  warning: bin ch__b1 observes 0 and its MC error (1) exceeds sqrt(yield) (0.95): its expectation is pinned at 0, a kink in the likelihood
+r = 0.5: nll = -2.590444019018
+    d/dlumi   analytic = +0.004724621   central-diff = +0.004724622   diff = -1.051e-9
+    d/dr      analytic = +0.321582594   central-diff = +0.306464621   diff = +1.512e-2
+r = 1: nll = -2.425991940392
+    d/dlumi   analytic = +0.011395791   central-diff = +0.011395790   diff = +7.481e-10
+    d/dr      analytic = +0.341107417   central-diff = +0.341107417   diff = -7.938e-11

@@ -1,0 +1,9 @@
+>>> Method used is HybridNew
+
+ -- HybridNew -- 
+Significance: inf +/- 0
+       (p-value = 0 +/- 0, q0_obs = 6.58585)
+
+ -- HybridNew -- 
+Significance: inf +/- 0
+       (p-value = 0 +/- 0, q0_obs = 6.58585)

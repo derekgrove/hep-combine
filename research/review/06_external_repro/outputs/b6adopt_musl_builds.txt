@@ -1,0 +1,68 @@
+$ rustup target list --installed (BEFORE)
+aarch64-apple-darwin
+x86_64-apple-darwin
+x86_64-pc-windows-msvc
+x86_64-unknown-linux-gnu
+$ rustup show active-toolchain
+stable-aarch64-apple-darwin (default)
+rustc 1.91.0 (f8297e351 2025-10-28)
+binary: rustc
+commit-hash: f8297e351a40c1439a467bbbb6879088047f50b3
+commit-date: 2025-10-28
+host: aarch64-apple-darwin
+release: 1.91.0
+LLVM version: 21.1.2
+cargo 1.91.0 (ea2d97820 2025-10-10)
+$ which rust-lld / ld.lld
+gcc-ld
+rust-lld
+rust-objcopy
+wasm-component-ld
+/opt/homebrew/bin/ld.lld
+rust-lld not found
+137
+
+$ rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+info: downloading 2 components
+
+### build script: for each target and feature set, from snap/: CARGO_TARGET_DIR=<scratch>/target-musl RUSTFLAGS="-C linker=rust-lld" cargo build --release --offline -j 4 --target $t --bin combine-fit [--no-default-features]
+===== target=x86_64-unknown-linux-musl features=default RUSTFLAGS="-C linker=rust-lld" (15:35:25)
+    Finished `release` profile [optimized + debuginfo] target(s) in 2m 09s
+cargo exit=0 (15:37:35)
+size_bytes=122580072
+<scratch>/work/b6adopt/combine-fit.x86_64-unknown-linux-musl.default: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, with debug_info, not stripped
+===== target=x86_64-unknown-linux-musl features=nodefault RUSTFLAGS="-C linker=rust-lld" (15:37:36)
+    Finished `release` profile [optimized + debuginfo] target(s) in 54.80s
+cargo exit=0 (15:38:30)
+size_bytes=73831808
+<scratch>/work/b6adopt/combine-fit.x86_64-unknown-linux-musl.nodefault: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, with debug_info, not stripped
+===== target=aarch64-unknown-linux-musl features=default RUSTFLAGS="-C linker=rust-lld" (15:38:30)
+    Finished `release` profile [optimized + debuginfo] target(s) in 1m 43s
+cargo exit=0 (15:40:14)
+size_bytes=124887176
+<scratch>/work/b6adopt/combine-fit.aarch64-unknown-linux-musl.default: ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, with debug_info, not stripped
+===== target=aarch64-unknown-linux-musl features=nodefault RUSTFLAGS="-C linker=rust-lld" (15:40:14)
+    Finished `release` profile [optimized + debuginfo] target(s) in 1m 14s
+cargo exit=0 (15:41:29)
+size_bytes=74154496
+<scratch>/work/b6adopt/combine-fit.aarch64-unknown-linux-musl.nodefault: ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, with debug_info, not stripped
+DONE
+
+### sizes after rust-objcopy --strip-all (copies; release profile has debug = 1)
+combine-fit.aarch64-unknown-linux-musl.default.stripped 12079352
+combine-fit.aarch64-unknown-linux-musl.nodefault.stripped 8320792
+combine-fit.x86_64-unknown-linux-musl.default.stripped 15420592
+combine-fit.x86_64-unknown-linux-musl.nodefault.stripped 10829680
+combine-fit.aarch64-unknown-linux-musl.default.stripped:   ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, stripped
+combine-fit.aarch64-unknown-linux-musl.nodefault.stripped: ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, stripped
+combine-fit.x86_64-unknown-linux-musl.default.stripped:    ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, stripped
+combine-fit.x86_64-unknown-linux-musl.nodefault.stripped:  ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, stripped
+
+$ rustup target remove x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+info: removing component rust-std for target x86_64-unknown-linux-musl
+info: removing component rust-std for target aarch64-unknown-linux-musl
+$ rustup target list --installed (AFTER)
+aarch64-apple-darwin
+x86_64-apple-darwin
+x86_64-pc-windows-msvc
+x86_64-unknown-linux-gnu

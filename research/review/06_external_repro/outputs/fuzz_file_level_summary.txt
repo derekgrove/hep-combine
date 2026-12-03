@@ -1,0 +1,229 @@
+seed=2842 random_per_target=0 sweep=true wall=137.5s
+=== L1_hgg_multipdf_ws_auto
+  pristine: ok 5123 us peak=1160162 biggest=51758
+  plan: 84819 trunc=331 random=0 sweep=84488 base_len=21125
+  inputs=84819 ok_same=2757 ok_diff_values=0 ok_diff_structure=0 ok_where_pristine_errs=0 clean_err=82033 (same text as pristine: 0) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=29 live_cap=0 died_other=0 worker_restarts=29
+  slowest: 138351 us at index 76372; largest heap growth: 301058491 bytes at index 378; largest single allocation admitted: 301055952 bytes at index 378
+  GIANT x1 first index 457: request of 796352886 bytes
+  GIANT x3 first index 497: request of 1073741824 bytes
+  GIANT x1 first index 453: request of 1373821811 bytes
+  GIANT x1 first index 377: request of 1600611694 bytes
+  GIANT x3 first index 495: request of 2147483647 bytes
+  GIANT x3 first index 498: request of 2147483648 bytes
+  GIANT x1 first index 373: request of 3194877869 bytes
+  GIANT x1 first index 458: request of 3624075104 bytes
+  GIANT x2 first index 1183: request of 4278190302 bytes
+  GIANT x2 first index 483: request of 4278202393 bytes
+  GIANT x2 first index 1187: request of 4294901982 bytes
+  GIANT x2 first index 487: request of 4294914073 bytes
+  GIANT x2 first index 491: request of 4294967065 bytes
+  GIANT x2 first index 1191: request of 4294967262 bytes
+  GIANT x3 first index 496: request of 4294967295 bytes
+  error categories: 52 distinct; top:
+       41949  failed to read TStreamerInfo list: decompression failed (zlib): corrupt deflate stream
+       16228  failed to read RooWorkspace 'w' bytes: decompression failed (zlib): corrupt deflate stream
+       15846  failed to read RooWorkspace 'w' bytes: decompression failed (ZL): block produced # bytes, header says #
+        6997  failed to read TStreamerInfo list: decompression failed (ZL): block produced # bytes, header says #
+         603  failed to parse ROOT file <scratch>~
+         112  failed to read RooWorkspace 'w' bytes: source changed during reading: key w at # no longer matches the directo~
+          42  no RooWorkspace keys found in ROOT file
+          30  failed to read TStreamerInfo list: decompression failed (zlib): incomplete deflate stream
+          23  failed to read TStreamerInfo list: malformed ROOT data at byte #: streamer info key: malformed ROOT data at by~
+          22  failed to read TStreamerInfo list: malformed ROOT data at byte #: cannot read # bytes: failed to fill whole bu~
+          21  failed to read RooWorkspace 'w' bytes: malformed ROOT data at byte #: cannot read # bytes: failed to fill whol~
+          19  failed to read TStreamerInfo list: decompression failed (?): block header truncated at # (# of # bytes produce~
+=== L1_simul_2d_ws_auto
+  pristine: ok 2389 us peak=775689 biggest=53113
+  plan: 79177 trunc=309 random=0 sweep=78868 base_len=19720
+  inputs=79177 ok_same=3502 ok_diff_values=316 ok_diff_structure=0 ok_where_pristine_errs=0 clean_err=75289 (same text as pristine: 0) panic_contained=30 panic_propagated=0 hang=0 giant_alloc=40 live_cap=0 died_other=0 worker_restarts=40
+  slowest: 138351 us at index 77050; largest heap growth: 301058487 bytes at index 356; largest single allocation admitted: 301055952 bytes at index 356
+  PANIC x30 first index 2005: contained hep-root-0.4.0/src/tree.rs:314:24 :: range start index # out of range for slice of length #
+        first: sweep32@424=0x7fffffff || hep-root-0.4.0/src/tree.rs:314:24 || range start index 65380 out of range for slice of length 132 || thread=combine-fit-rooworkspace-reader
+  GIANT x4 first index 475: request of 1073741824 bytes
+  GIANT x1 first index 351: request of 1145197745 bytes
+  GIANT x1 first index 431: request of 1420894817 bytes
+  GIANT x1 first index 355: request of 1635149107 bytes
+  GIANT x1 first index 435: request of 1697865575 bytes
+  GIANT x4 first index 473: request of 2147483647 bytes
+  GIANT x4 first index 476: request of 2147483648 bytes
+  GIANT x1 first index 436: request of 3218080256 bytes
+  GIANT x1 first index 433: request of 4055879682 bytes
+  GIANT x2 first index 1129: request of 4278190386 bytes
+  GIANT x2 first index 78561: request of 4278190674 bytes
+  GIANT x2 first index 461: request of 4278204286 bytes
+  GIANT x2 first index 1133: request of 4294902066 bytes
+  GIANT x2 first index 78565: request of 4294902354 bytes
+  GIANT x2 first index 465: request of 4294915966 bytes
+  GIANT x2 first index 1137: request of 4294967090 bytes
+  GIANT x2 first index 78569: request of 4294967122 bytes
+  GIANT x2 first index 469: request of 4294967166 bytes
+  GIANT x4 first index 474: request of 4294967295 bytes
+  error categories: 117 distinct; top:
+       47875  failed to read TStreamerInfo list: decompression failed (zlib): corrupt deflate stream
+       11795  failed to read RooWorkspace 'w_simul' bytes: decompression failed (zlib): corrupt deflate stream
+        8656  failed to read TStreamerInfo list: decompression failed (ZL): block produced # bytes, header says #
+        2800  failed to read RooWorkspace 'w_simul' bytes: decompression failed (ZL): block produced # bytes, header says #
+        1356  RooDataSet data_tree: failed to read tree RooTreeDataStore_data_tree_Tree_data: decompression failed (zlib): c~
+         691  RooDataSet data_tree: failed to read tree RooTreeDataStore_data_tree_Tree_data: decompression failed (ZL): blo~
+         658  failed to parse ROOT file <scratch>~
+         220  RooDataSet data_tree: failed to read tree RooTreeDataStore_data_tree_Tree_data: source changed during reading:~
+         152  RooDataSet data_tree: failed to read tree RooTreeDataStore_data_tree_Tree_data: object not found: RooTreeDataS~
+         131  failed to read RooWorkspace 'w_simul' bytes: source changed during reading: key w_simul at # no longer matches~
+          63  RooDataSet data_tree: reading CMS_channel_idx: source changed during reading: basket # of CMS_channel_idx at #~
+          63  RooDataSet data_tree: reading weight branch wgt: source changed during reading: basket # of wgt at #: key head~
+=== L1_t2w_parametric_ws_auto
+  pristine: ok 2268 us peak=718979 biggest=47488
+  plan: 69860 trunc=272 random=0 sweep=69588 base_len=17400
+  inputs=69860 ok_same=2618 ok_diff_values=0 ok_diff_structure=0 ok_where_pristine_errs=0 clean_err=67213 (same text as pristine: 0) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=29 live_cap=0 died_other=0 worker_restarts=29
+  slowest: 71381 us at index 69473; largest heap growth: 301050811 bytes at index 319; largest single allocation admitted: 301048062 bytes at index 319
+  GIANT x3 first index 438: request of 1073741824 bytes
+  GIANT x1 first index 399: request of 1121714177 bytes
+  GIANT x1 first index 394: request of 1489085888 bytes
+  GIANT x1 first index 318: request of 1701719924 bytes
+  GIANT x1 first index 398: request of 1836068727 bytes
+  GIANT x3 first index 436: request of 2147483647 bytes
+  GIANT x3 first index 439: request of 2147483648 bytes
+  GIANT x1 first index 314: request of 3774842814 bytes
+  GIANT x2 first index 1140: request of 4278190283 bytes
+  GIANT x2 first index 424: request of 4278201538 bytes
+  GIANT x2 first index 1144: request of 4294901963 bytes
+  GIANT x2 first index 428: request of 4294913218 bytes
+  GIANT x2 first index 432: request of 4294967234 bytes
+  GIANT x2 first index 1148: request of 4294967243 bytes
+  GIANT x3 first index 437: request of 4294967295 bytes
+  error categories: 50 distinct; top:
+       22904  failed to read TStreamerInfo list: decompression failed (zlib): corrupt deflate stream
+       22648  failed to read TStreamerInfo list: decompression failed (ZL): block produced # bytes, header says #
+       10463  failed to read RooWorkspace 'w' bytes: decompression failed (ZL): block produced # bytes, header says #
+       10249  failed to read RooWorkspace 'w' bytes: decompression failed (zlib): corrupt deflate stream
+         553  failed to parse ROOT file <scratch>~
+         112  failed to read RooWorkspace 'w' bytes: source changed during reading: key w at # no longer matches the directo~
+          38  no RooWorkspace keys found in ROOT file
+          23  failed to read TStreamerInfo list: malformed ROOT data at byte #: streamer info key: malformed ROOT data at by~
+          22  failed to read RooWorkspace 'w' bytes: decompression failed (zlib): incomplete deflate stream
+          22  failed to read TStreamerInfo list: malformed ROOT data at byte #: cannot read # bytes: failed to fill whole bu~
+          21  failed to read RooWorkspace 'w' bytes: malformed ROOT data at byte #: cannot read # bytes: failed to fill whol~
+          17  failed to read RooWorkspace 'w' bytes: malformed ROOT data at byte #: re-reading key w: malformed ROOT data at~
+=== L1_ws_auto
+  pristine: ok 3765 us peak=258655 biggest=47488
+  plan: 38378 trunc=150 random=0 sweep=38228 base_len=9560
+  inputs=38378 ok_same=2132 ok_diff_values=0 ok_diff_structure=0 ok_where_pristine_errs=0 clean_err=36220 (same text as pristine: 0) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=26 live_cap=0 died_other=0 worker_restarts=26
+  slowest: 31181 us at index 10434; largest heap growth: 301054240 bytes at index 197; largest single allocation admitted: 301051714 bytes at index 197
+  GIANT x3 first index 316: request of 1073741824 bytes
+  GIANT x1 first index 277: request of 1349676899 bytes
+  GIANT x1 first index 274: request of 1414558319 bytes
+  GIANT x3 first index 314: request of 2147483647 bytes
+  GIANT x3 first index 317: request of 2147483648 bytes
+  GIANT x2 first index 778: request of 4278190253 bytes
+  GIANT x2 first index 302: request of 4278198038 bytes
+  GIANT x2 first index 782: request of 4294901933 bytes
+  GIANT x2 first index 306: request of 4294909718 bytes
+  GIANT x2 first index 310: request of 4294967062 bytes
+  GIANT x2 first index 786: request of 4294967213 bytes
+  GIANT x3 first index 315: request of 4294967295 bytes
+  error categories: 51 distinct; top:
+       16208  failed to read TStreamerInfo list: decompression failed (ZL): block produced # bytes, header says #
+       15336  failed to read TStreamerInfo list: decompression failed (zlib): corrupt deflate stream
+        3344  failed to read RooWorkspace 'w' bytes: decompression failed (zlib): corrupt deflate stream
+         484  failed to read RooWorkspace 'w' bytes: decompression failed (ZL): block produced # bytes, header says #
+         440  failed to parse ROOT file <scratch>~
+         112  failed to read RooWorkspace 'w' bytes: source changed during reading: key w at # no longer matches the directo~
+          36  no RooWorkspace keys found in ROOT file
+          26  failed to read RooWorkspace 'w' bytes: decompression failed (zlib): incomplete deflate stream
+          23  failed to read TStreamerInfo list: malformed ROOT data at byte #: cannot read # bytes: failed to fill whole bu~
+          23  failed to read TStreamerInfo list: malformed ROOT data at byte #: streamer info key: malformed ROOT data at by~
+          22  failed to read RooWorkspace 'w' bytes: malformed ROOT data at byte #: cannot read # bytes: failed to fill whol~
+          20  failed to read TStreamerInfo list: decompression failed (?): block header truncated at # (# of # bytes produce~
+=== L1_ws_pdf_w
+  pristine: ok 1878 us peak=597511 biggest=47488
+  plan: 55276 trunc=216 random=0 sweep=55060 base_len=13768
+  inputs=55276 ok_same=5809 ok_diff_values=0 ok_diff_structure=0 ok_where_pristine_errs=0 clean_err=49442 (same text as pristine: 0) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=25 live_cap=0 died_other=0 worker_restarts=25
+  slowest: 139298 us at index 22402; largest heap growth: 301056796 bytes at index 263; largest single allocation admitted: 301054269 bytes at index 263
+  GIANT x3 first index 382: request of 1073741824 bytes
+  GIANT x1 first index 341: request of 1631085360 bytes
+  GIANT x3 first index 380: request of 2147483647 bytes
+  GIANT x3 first index 383: request of 2147483648 bytes
+  GIANT x2 first index 876: request of 4278190306 bytes
+  GIANT x2 first index 368: request of 4278199214 bytes
+  GIANT x2 first index 880: request of 4294901986 bytes
+  GIANT x2 first index 372: request of 4294910894 bytes
+  GIANT x2 first index 376: request of 4294967214 bytes
+  GIANT x2 first index 884: request of 4294967266 bytes
+  GIANT x3 first index 381: request of 4294967295 bytes
+  error categories: 85 distinct; top:
+       24303  failed to read TStreamerInfo list: decompression failed (zlib): corrupt deflate stream
+       11936  failed to read TStreamerInfo list: decompression failed (ZL): block produced # bytes, header says #
+        9719  failed to read RooWorkspace 'w' bytes: decompression failed (zlib): corrupt deflate stream
+        2517  failed to read RooWorkspace 'w' bytes: decompression failed (ZL): block produced # bytes, header says #
+         560  failed to parse ROOT file <scratch>~
+         112  failed to read RooWorkspace 'w' bytes: source changed during reading: key w at # no longer matches the directo~
+          23  failed to read TStreamerInfo list: malformed ROOT data at byte #: streamer info key: malformed ROOT data at by~
+          22  failed to read RooWorkspace 'w' bytes: malformed ROOT data at byte #: cannot read # bytes: failed to fill whol~
+          22  failed to read TStreamerInfo list: malformed ROOT data at byte #: cannot read # bytes: failed to fill whole bu~
+          21  failed to read TStreamerInfo list: decompression failed (?): block header truncated at # (# of # bytes produce~
+          21  failed to read TStreamerInfo list: decompression failed (zlib): incomplete deflate stream
+          17  failed to read RooWorkspace 'w' bytes: malformed ROOT data at byte #: re-reading key w: malformed ROOT data at~
+=== L1_ws_pdf_wsys
+  pristine: ok 834 us peak=253599 biggest=47488
+  plan: 55276 trunc=216 random=0 sweep=55060 base_len=13768
+  inputs=55276 ok_same=14765 ok_diff_values=0 ok_diff_structure=0 ok_where_pristine_errs=0 clean_err=40480 (same text as pristine: 0) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=31 live_cap=0 died_other=0 worker_restarts=31
+  slowest: 140750 us at index 3950; largest heap growth: 301056799 bytes at index 263; largest single allocation admitted: 301054269 bytes at index 263
+  GIANT x3 first index 382: request of 1073741824 bytes
+  GIANT x1 first index 341: request of 1631085360 bytes
+  GIANT x3 first index 380: request of 2147483647 bytes
+  GIANT x3 first index 383: request of 2147483648 bytes
+  GIANT x2 first index 876: request of 4278190306 bytes
+  GIANT x2 first index 54860: request of 4278190949 bytes
+  GIANT x2 first index 368: request of 4278199214 bytes
+  GIANT x2 first index 880: request of 4294901986 bytes
+  GIANT x2 first index 54864: request of 4294902629 bytes
+  GIANT x2 first index 372: request of 4294910894 bytes
+  GIANT x2 first index 54868: request of 4294967141 bytes
+  GIANT x2 first index 376: request of 4294967214 bytes
+  GIANT x2 first index 884: request of 4294967266 bytes
+  GIANT x3 first index 381: request of 4294967295 bytes
+  error categories: 87 distinct; top:
+       24303  failed to read TStreamerInfo list: decompression failed (zlib): corrupt deflate stream
+       11936  failed to read TStreamerInfo list: decompression failed (ZL): block produced # bytes, header says #
+        2700  failed to read RooWorkspace 'wsys' bytes: decompression failed (zlib): corrupt deflate stream
+         560  failed to parse ROOT file <scratch>~
+         531  failed to read RooWorkspace 'wsys' bytes: decompression failed (ZL): block produced # bytes, header says #
+         120  failed to read RooWorkspace 'wsys' bytes: source changed during reading: key wsys at # no longer matches the d~
+          23  failed to read RooWorkspace 'wsys' bytes: decompression failed (zlib): incomplete deflate stream
+          23  failed to read TStreamerInfo list: malformed ROOT data at byte #: streamer info key: malformed ROOT data at by~
+          22  failed to read RooWorkspace 'wsys' bytes: malformed ROOT data at byte #: cannot read # bytes: failed to fill w~
+          22  failed to read TStreamerInfo list: malformed ROOT data at byte #: cannot read # bytes: failed to fill whole bu~
+          21  failed to read RooWorkspace 'wsys' bytes: malformed ROOT data at byte #: re-reading key wsys: malformed ROOT d~
+          21  failed to read TStreamerInfo list: decompression failed (?): block header truncated at # (# of # bytes produce~
+=== L1_ws_unread_auto
+  pristine: err 640 us || unsupported RooAbsBinning subclass RooParamBinning
+  plan: 39928 trunc=156 random=0 sweep=39772 base_len=9946
+  inputs=39928 ok_same=0 ok_diff_values=0 ok_diff_structure=0 ok_where_pristine_errs=0 clean_err=39901 (same text as pristine: 2248) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=27 live_cap=0 died_other=0 worker_restarts=27
+  slowest: 62912 us at index 26023; largest heap growth: 301056802 bytes at index 203; largest single allocation admitted: 301054269 bytes at index 203
+  GIANT x3 first index 322: request of 1073741824 bytes
+  GIANT x1 first index 281: request of 1680683109 bytes
+  GIANT x1 first index 202: request of 1919246692 bytes
+  GIANT x3 first index 320: request of 2147483647 bytes
+  GIANT x3 first index 323: request of 2147483648 bytes
+  GIANT x1 first index 280: request of 3640677632 bytes
+  GIANT x2 first index 840: request of 4278190260 bytes
+  GIANT x2 first index 308: request of 4278198138 bytes
+  GIANT x2 first index 844: request of 4294901940 bytes
+  GIANT x2 first index 312: request of 4294909818 bytes
+  GIANT x2 first index 316: request of 4294967162 bytes
+  GIANT x2 first index 848: request of 4294967220 bytes
+  GIANT x3 first index 321: request of 4294967295 bytes
+  error categories: 50 distinct; top:
+       16029  failed to read TStreamerInfo list: decompression failed (zlib): corrupt deflate stream
+       15895  failed to read TStreamerInfo list: decompression failed (ZL): block produced # bytes, header says #
+        4094  failed to read RooWorkspace 'w' bytes: decompression failed (zlib): corrupt deflate stream
+        2248  unsupported RooAbsBinning subclass RooParamBinning
+         777  failed to read RooWorkspace 'w' bytes: decompression failed (ZL): block produced # bytes, header says #
+         441  failed to parse ROOT file <scratch>~
+         112  failed to read RooWorkspace 'w' bytes: source changed during reading: key w at # no longer matches the directo~
+          36  no RooWorkspace keys found in ROOT file
+          32  failed to read TStreamerInfo list: decompression failed (zlib): incomplete deflate stream
+          23  failed to read TStreamerInfo list: malformed ROOT data at byte #: streamer info key: malformed ROOT data at by~
+          22  failed to read RooWorkspace 'w' bytes: malformed ROOT data at byte #: cannot read # bytes: failed to fill whol~
+          22  failed to read TStreamerInfo list: malformed ROOT data at byte #: cannot read # bytes: failed to fill whole bu~
+=== GRAND TOTAL inputs=422714 ok_same=31583 ok_diff_values=316 ok_diff_structure=0 ok_where_pristine_errs=0 clean_err=390578 panic_contained=30 panic_propagated=0 hang=0 giant_alloc=207 live_cap=0 died_other=0

@@ -1,0 +1,35 @@
+faddeeva Re w                      cases=154  max rel err=1.00e+00  cases>1e-9: 6
+      1.00e+00  x=2.6e1 y=1e-300 got 8.364587832109242e-304 ref 3.6133402604927216e-89
+      1.00e+00  x=2.7e1 y=1e-300 got 7.75520531934656e-304 ref 3.413861657712201e-89
+      1.00e+00  x=3e1 y=1e-300 got 6.2792502413109344e-304 ref 2.8361312233301362e-89
+      1.00e+00  x=1e2 y=1e-300 got 5.642742331498062e-305 ref 3.1020185255173365e-91
+      1.00e+00  x=1e3 y=1e-300 got 5.641904298342473e-307 ref 2.9427631101447946e-94
+      1.00e+00  x=1e5 y=1e-300 got 5.641895836324e-311 ref 1.0565412131436676e-100
+faddeeva Im w                      cases=150  max rel err=4.92e-16  cases>1e-9: 0
+CrystalBall integral               cases= 64  max rel err=7.94e-10  cases>1e-9: 0
+      7.94e-10  n=1.5e2 alpha=1e-6 got 2.6879762895163886e1 ref 26.879762873817535
+      1.75e-10  n=5e1 alpha=1e-6 got 2.6879762878526257e1 ref 26.879762873832967
+      1.35e-11  n=3e0 alpha=1e-6 got 2.6879762874559106e1 ref 26.879762874195616
+      6.14e-12  n=1.0001e0 alpha=1e-6 got 2.6879762875132002e1 ref 26.879762874967087
+CrystalBall density                cases=192  max rel err=7.94e-10  cases>1e-9: 0
+      7.94e-10  n=1.5e2 alpha=1e-6 x=140
+      7.94e-10  n=1.5e2 alpha=1e-6 x=110
+      7.94e-10  n=1.5e2 alpha=1e-6 x=124
+      1.75e-10  n=5e1 alpha=1e-6 x=124
+Voigtian integral                  cases=  6  max rel err=2.94e-15  cases>1e-9: 0
+Voigtian density                   cases= 12  max rel err=3.13e-14  cases>1e-9: 0
+Bernstein density                  cases= 72  max rel err=7.52e-15  cases>1e-9: 0
+Argus integral [5,m0] vs [5,5.3]   cases=  6  max rel err=0.00e+00  cases>1e-9: 0
+Argus density                      cases= 42  max rel err=1.22e-02  cases>1e-9: 12
+      1.22e-02  c=-2e1 p=1.5e0 m=5.289999999999995 got 9.3110817e-20 ref 9.425724e-20
+      4.07e-03  c=-1e-6 p=5e-1 m=5.289999999999995 got 7.2803781e-7 ref 7.3101361e-7
+      4.07e-03  c=-2e1 p=5e-1 m=5.289999999999995 got 2.2273906e-6 ref 2.2364949e-6
+      4.07e-03  c=5e0 p=5e-1 m=5.289999999999995 got 5.2367318e-7 ref 5.2581366e-7
+      4.07e-03  c=-2e2 p=5e-1 m=5.289999999999995 got 5.3940597e-5 ref 5.4161075e-5
+      8.15e-04  c=-2e1 p=1e-1 m=5.289999999999995 got 0.42218012 ref 0.42252468
+      8.05e-08  c=-2e1 p=1.5e0 m=5.2899999947100005 got 9.3222537e-11 ref 9.3222544e-11
+      2.68e-08  c=5e0 p=5e-1 m=5.2899999947100005 got 0.00052388256 ref 0.00052388257
+      2.68e-08  c=-1e-6 p=5e-1 m=5.2899999947100005 got 0.00072832889 ref 0.00072832891
+      2.68e-08  c=-2e1 p=5e-1 m=5.2899999947100005 got 0.0022282811 ref 0.0022282811
+      2.68e-08  c=-2e2 p=5e-1 m=5.2899999947100005 got 0.053962141 ref 0.053962142
+      5.36e-09  c=-2e1 p=1e-1 m=5.2899999947100005 got 1.6808636 ref 1.6808636

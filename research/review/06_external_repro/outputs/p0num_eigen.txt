@@ -1,0 +1,5 @@
+N=  50 eigen_s=8.137e-5 lu_inverse_s=4.029e-5 chol_inverse_s=5.279e-5 current(2eig+inv)=2.030e-4 minimal(1eig+chol)=1.342e-4 ratio=1.51
+N= 100 eigen_s=4.599e-4 lu_inverse_s=2.317e-4 chol_inverse_s=2.650e-4 current(2eig+inv)=1.151e-3 minimal(1eig+chol)=7.249e-4 ratio=1.59
+N= 200 eigen_s=4.020e-3 lu_inverse_s=1.985e-3 chol_inverse_s=2.741e-3 current(2eig+inv)=1.002e-2 minimal(1eig+chol)=6.761e-3 ratio=1.48
+N= 400 eigen_s=3.257e-2 lu_inverse_s=1.483e-2 chol_inverse_s=1.409e-2 current(2eig+inv)=7.998e-2 minimal(1eig+chol)=4.666e-2 ratio=1.71
+N= 800 eigen_s=2.479e-1 lu_inverse_s=1.445e-1 chol_inverse_s=1.306e-1 current(2eig+inv)=6.404e-1 minimal(1eig+chol)=3.785e-1 ratio=1.69

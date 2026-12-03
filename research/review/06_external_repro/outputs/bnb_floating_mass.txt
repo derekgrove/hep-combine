@@ -1,0 +1,30 @@
+config: TwoCh { lo: 100.0, hi: 180.0, nbins: 80, mh_float: true, mh_init: 122.0, mh_lo: 110.0, mh_hi: 150.0, r_init: 1.0, r_lo: -50.0, r_hi: 50.0, lam0: -0.03, alp0: -4.083, na: 20000.0, fa: 0.34, sa: 150.0, siga: 1.0, a_bumps: [(121.0, 80.0), (130.0, 150.0)], nb: 20000.0, fb: 1.0, sb: 600.0, sigb: 4.0, b_bumps: [(130.0, 600.0)], b_cands: 2, count: "none", n_nuis: 1, n_a: 1, dfa: 0.0, mask_cnt: false }
+==================== audit: two binned categories ====================
+slots = 2, total combinations = 4
+constraint shares k_j = []; formula shares = []
+fixed_channels_lb = 0.000000  (per non-discrete channel: [])
+would fall back to Exhaustive (non-converged fixed-channel bound / >64 local combos): false
+group channel 1 slots [1] spread 16.181444
+    local [0]: lb =       0.500000 (raw 0.000000 + pen 0.50) converged=true r=1.0000 MH=130.0000 | multi-start sub-problem min raw = 0.000000 (sub-fit too high by 4.772e-20) r=1.0000 MH=130.0000
+    local [1]: lb =      16.681444 (raw 16.181444 + pen 0.50) converged=true r=1.4063 MH=129.8760 | multi-start sub-problem min raw = 16.181444 (sub-fit too high by 1.421e-14) r=1.4063 MH=129.8760
+group channel 0 slots [0] spread 1.221504
+    local [0]: lb =      15.076560 (raw 14.576560 + pen 0.50) converged=true r=-0.3102 MH=116.8258 | multi-start sub-problem min raw = 9.827761 (sub-fit too high by 4.749e0) r=0.7233 MH=130.0072
+    local [1]: lb =      16.298064 (raw 15.798064 + pen 0.50) converged=true r=0.5959 MH=121.0206 | multi-start sub-problem min raw = 5.894454 (sub-fit too high by 9.904e0) r=1.0975 MH=129.9981
+combo              L(k) bound       F_exh(k)       F_ref(k)    L - F_ref  note
+[0,0]               15.576560      11.390020      11.390020      4.187e0  <-- BOUND EXCEEDS ACHIEVED OBJECTIVE (invalid)
+[0,1]               31.758004      30.358560      30.358560      1.399e0  <-- BOUND EXCEEDS ACHIEVED OBJECTIVE (invalid)
+[1,0]               16.798064       6.964881       6.964881      9.833e0  <-- BOUND EXCEEDS ACHIEVED OBJECTIVE (invalid)
+[1,1]               32.979508      23.778044      23.778044      9.201e0  <-- BOUND EXCEEDS ACHIEVED OBJECTIVE (invalid)
+bound violations (L(k) - F_ref(k) > 1e-4): 4 of 4 ; max (L - F_ref) = 9.833183e0
+replayed DFS decisions (in order; first 40 shown): 1 evaluations, 2 prune decisions
+    EVAL  [0,0]          lower_bound 15.576560  -> penalized NLL 11.390020
+    PRUNE [1,0]          lower_bound 16.798064 - 1e-4 > best_pen 11.390020
+    PRUNE [*,1]          lower_bound 31.758004 - 1e-4 > best_pen 11.390020
+copied bound + DFS reproduces the crate's BranchAndBound evaluation set exactly: true
+Exhaustive      : winner [1,0] [pow / exp] pen_nll = 6.964881  evaluated 4/4
+BranchAndBound  : winner [0,0] [exp / exp] pen_nll = 11.390020  evaluated 1/4
+Auto (-> Exhaustive) : winner [1,0] [pow / exp] pen_nll = 6.964881  evaluated 4/4
+    Exhaustive winner point: r=1.0222 MH=129.9985
+    BranchAndBound winner point: r=0.9388 MH=130.0059
+B&B - Exhaustive penalized NLL = +4.425138e0  (DIFFERENT WINNER)
+BMA weight of the exhaustive winner: Exhaustive 0.988169, BranchAndBound NaN;  BMA free energy: Exhaustive 6.952980, BranchAndBound 11.390020

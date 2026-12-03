@@ -1,0 +1,38 @@
+models parsed: 360; replica fidelity failures: 0
+family counts: {'formula': 41, 'hard': 43, 'nuis': 39, 'negpoi': 56, 'count': 96, 'twoslot': 49, 'plain': 36}
+
+== Step 3: winners vs Exhaustive, split by trigger (A = counting channel w/ private constraint present; B = 8-start relaxation found a lower sub-fit minimum)
+A,B=(0, 0): n=238 | BnB worse 0 better 0 | CD worse 4 better 2 | models with >=1 invalid bound 2
+   BnB-Exh gap where !=0 : n/a
+   CD-Exh  gap where !=0 : min -6.80e-01 p50 2.01e-01 p90 1.14e+00 p99 1.43e+00 max 1.47e+00
+A,B=(1, 0): n=96 | BnB worse 6 better 0 | CD worse 0 better 0 | models with >=1 invalid bound 24
+   BnB-Exh gap where !=0 : min 4.53e-02 p50 2.21e-01 p90 4.94e-01 p99 5.43e-01 max 5.48e-01
+   CD-Exh  gap where !=0 : n/a
+A,B=(0, 1): n=26 | BnB worse 2 better 2 | CD worse 2 better 4 | models with >=1 invalid bound 2
+   BnB-Exh gap where !=0 : min -1.14e-01 p50 9.56e-03 p90 2.09e-01 p99 2.82e-01 max 2.90e-01
+   CD-Exh  gap where !=0 : min -2.05e-01 p50 -7.89e-04 p90 1.05e-01 p99 1.81e-01 max 1.90e-01
+A,B=all: n=360 | BnB worse 8 better 2 | CD worse 6 better 6 | models with >=1 invalid bound 28
+   BnB-Exh gap where !=0 : min -1.14e-01 p50 1.49e-01 p90 4.50e-01 p99 5.38e-01 max 5.48e-01
+   CD-Exh  gap where !=0 : min -6.80e-01 p50 7.49e-03 p90 7.70e-01 p99 1.40e+00 max 1.47e+00
+
+per-family (step 2):
+  count    n= 96 invalid-bound models= 24 B=  0 BnB worse=  6 max gap=+5.480e-01 inval & !B & !A = 0
+  formula  n= 41 invalid-bound models=  0 B=  0 BnB worse=  0 max gap=+1.620e-12 inval & !B & !A = 0
+  hard     n= 43 invalid-bound models=  0 B=  0 BnB worse=  0 max gap=+9.024e-13 inval & !B & !A = 0
+  negpoi   n= 56 invalid-bound models=  0 B=  0 BnB worse=  0 max gap=+5.365e-13 inval & !B & !A = 0
+  nuis     n= 39 invalid-bound models=  0 B=  8 BnB worse=  0 max gap=+3.126e-13 inval & !B & !A = 0
+  plain    n= 36 invalid-bound models=  0 B=  0 BnB worse=  0 max gap=+9.592e-13 inval & !B & !A = 0
+  twoslot  n= 49 invalid-bound models=  4 B= 18 BnB worse=  2 max gap=+2.897e-01 inval & !B & !A = 2
+
+== Step 4: guards. failing = BnB(lib) penalised NLL > Exhaustive + 1e-5
+failing cases: 8 (A-only 6, B-only 2, A&B 0, neither 0)
+guard a  : catches 6/8 failing; new failures 0; fits x1.12 vs lib BnB; wall x1.05 vs lib BnB | guard a fired on 22 models
+guard b  : catches 6/8 failing; new failures 0; fits x0.97 vs lib BnB; wall x0.98 vs lib BnB | models still with invalid bounds: 4 (lib 28)
+guard c  : catches 2/8 failing; new failures 0; fits x2.21 vs lib BnB; wall x1.01 vs lib BnB | models still with invalid bounds: 28 (lib 28)
+guard abc: catches 8/8 failing; new failures 0; fits x2.20 vs lib BnB; wall x0.96 vs lib BnB | models still with invalid bounds (before guard a): 4 | guard a fired on 0 models
+  (fits = relaxation sub-fits + leaf evaluations; guard-a fallback counts all combinations again)
+
+== Step 6: models where the library bound was valid at every combination (ninval==0)
+combos 1-16: n=139 full fits: exh 1440 bnb 589 (59.1% saved) + 922 single-channel sub-fits | wall exh 3.5s bnb 3.8s (ratio 1.09) CD 3.5s | bnb faster on 103/139 | median per-model t_bnb/t_exh 0.60
+combos 17-64: n=141 full fits: exh 4957 bnb 1733 (65.0% saved) + 1436 single-channel sub-fits | wall exh 41.2s bnb 37.0s (ratio 0.90) CD 10.4s | bnb faster on 110/141 | median per-model t_bnb/t_exh 0.35
+combos 65-256: n=52 full fits: exh 6204 bnb 1995 (67.8% saved) + 715 single-channel sub-fits | wall exh 67.7s bnb 38.6s (ratio 0.57) CD 8.5s | bnb faster on 48/52 | median per-model t_bnb/t_exh 0.25

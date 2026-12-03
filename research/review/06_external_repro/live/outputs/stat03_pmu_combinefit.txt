@@ -1,0 +1,26 @@
+### combine-fit combine -M AsymptoticLimits count.txt --run blind --rule Pmu -m 125 
+>>> Random number generator seed is 123456
+>>> Method used is AsymptoticLimits
+ -- AsymptoticLimits ( Pmu ) --
+Expected  2.5%: r < 0.2508
+Expected 16.0%: r < 0.5419
+Expected 50.0%: r < 1.5611
+Expected 84.0%: r < 2.8295
+Expected 97.5%: r < 4.3144
+### combine-fit combine -M AsymptoticLimits count.txt --run blind --rule Pmu -m 125 --cl 0.9
+>>> Random number generator seed is 123456
+>>> Method used is AsymptoticLimits
+ -- AsymptoticLimits ( Pmu ) --
+Expected  2.5%: r < 0.5674
+Expected 16.0%: r < 0.2277
+Expected 50.0%: r < 1.1609
+Expected 84.0%: r < 2.3361
+Expected 97.5%: r < 3.7256
+### same with the default rule (CLs), for reference
+>>> Method used is AsymptoticLimits
+ -- AsymptoticLimits ( CLs ) --
+Expected  2.5%: r < 0.9361
+Expected 16.0%: r < 1.3035
+Expected 50.0%: r < 1.9352
+Expected 84.0%: r < 2.9473
+Expected 97.5%: r < 4.3349

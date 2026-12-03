@@ -1,0 +1,192 @@
+{
+ "bins": [
+  "ch"
+ ],
+ "data": {
+  "ch": 100.0
+ },
+ "prefit": {
+  "bins": {
+   "ch": {
+    "processes": {
+     "sig": [
+      1.0,
+      0.0
+     ],
+     "bkg": [
+      100.0,
+      14.142135623965686
+     ]
+    },
+    "total_background": [
+     100.0,
+     14.142135623965686
+    ],
+    "total_signal": [
+     1.0,
+     0.0
+    ],
+    "total": [
+     101.0,
+     14.142135623965686
+    ]
+   }
+  }
+ },
+ "fit_b": {
+  "nll": -360.51701859880916,
+  "edm": 0.0,
+  "converged": true,
+  "message": "converged",
+  "warnings": [],
+  "parameters": {
+   "lnk": {
+    "value": 0.0,
+    "error": 0.8164965809185217
+   }
+  },
+  "fixed": {
+   "r": 0.0
+  },
+  "bins": {
+   "ch": {
+    "processes": {
+     "sig": [
+      0.0,
+      0.0
+     ],
+     "bkg": [
+      100.0,
+      10.80123449748175
+     ]
+    },
+    "total_background": [
+     100.0,
+     10.80123449748175
+    ],
+    "total_signal": [
+     0.0,
+     0.0
+    ],
+    "total": [
+     100.0,
+     10.80123449748175
+    ]
+   }
+  },
+  "correlation": {
+   "names": [
+    "lnk"
+   ],
+   "matrix": [
+    [
+     1.0
+    ]
+   ]
+  }
+ },
+ "fit_s": {
+  "nll": -360.51701859880916,
+  "edm": 0.0,
+  "converged": true,
+  "message": "converged",
+  "warnings": [],
+  "parameters": {
+   "lnk": {
+    "value": 0.0,
+    "error": 0.9999999875001259
+   },
+   "r": {
+    "value": 0.0,
+    "error": 17.320508065849314
+   }
+  },
+  "fixed": {},
+  "bins": {
+   "ch": {
+    "processes": {
+     "sig": [
+      0.0,
+      17.320508065849314
+     ],
+     "bkg": [
+      100.0,
+      12.247448612125895
+     ]
+    },
+    "total_background": [
+     100.0,
+     12.247448612125895
+    ],
+    "total_signal": [
+     0.0,
+     17.320508065849314
+    ],
+    "total": [
+     100.0,
+     15.811388451625872
+    ]
+   }
+  },
+  "correlation": {
+   "names": [
+    "lnk",
+    "r"
+   ],
+   "matrix": [
+    [
+     1.0,
+     -0.57735
+    ],
+    [
+     -0.57735,
+     1.0
+    ]
+   ]
+  }
+ },
+ "nuisances_prefit_res": {
+  "names": [
+   "lnk",
+   "prop_binch_bin0"
+  ],
+  "params": [
+   {
+    "name": "lnk",
+    "kind": "Gaussian",
+    "mean": 0.0,
+    "error": 1.0,
+    "sigma_down": 1.0,
+    "sigma_up": 1.0,
+    "bounds": [
+     null,
+     null
+    ],
+    "constrained": true
+   },
+   {
+    "name": "prop_binch_bin0",
+    "kind": "Gaussian",
+    "mean": 0.0,
+    "error": 1.0,
+    "sigma_down": 1.0,
+    "sigma_up": 1.0,
+    "bounds": [
+     null,
+     null
+    ],
+    "constrained": true
+   }
+  ],
+  "covariance": [
+   [
+    1.0,
+    0.0
+   ],
+   [
+    0.0,
+    1.0
+   ]
+  ]
+ }
+}

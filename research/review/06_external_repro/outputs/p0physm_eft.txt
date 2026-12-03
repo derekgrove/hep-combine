@@ -1,0 +1,247 @@
+model=STXStoSMEFTModel PO=["verbose"]
+POIs=["cHG", "cHW", "cHB", "cHbox", "cuH", "cdH"]
+added=["cHG", "cHW", "cHB", "cHbox", "cuH", "cdH"]
+  note: STXS/EFT: ch1/ggH_0J_hgg -> (1.0 + (1.960000000000000e-1)*cHG + (1.200000000000000e-1)*cHbox + (-1.250000000000000e-1)*cuH + (9.599999999999999e-3)*cHG*cHG + (-1.220000000000000e-2)*cHG*cuH + (4.000000000000000e-3)*cuH*cuH) * (1.0 + (-2.100000000000000e-1)*cHW + (-7.050000000000001e-1)*cHB + (1.200000000000000e-1)*cHbox + (1.150000000000000e-2)*cHW*cHW + (7.400000000000001e-2)*cHW*cHB + (1.250000000000000e-1)*cHB*cHB) / (1.0 + (1.610000000000000e-2)*cHG + (-1.400000000000000e-2)*cHW + (-2.000000000000000e-3)*cHB + (-2.800000000000000e0)*cdH + (1.200000000000000e-1)*cHbox + (7.860000000000000e-4)*cHG*cHG + (3.350000000000000e0)*cdH*cdH)
+  note: STXS/EFT: ch1/ggH_hgg -> (1.0 + (1.960000000000000e-1)*cHG + (1.200000000000000e-1)*cHbox + (-1.250000000000000e-1)*cuH + (9.599999999999999e-3)*cHG*cHG + (-1.220000000000000e-2)*cHG*cuH + (4.000000000000000e-3)*cuH*cuH) * (1.0 + (-2.100000000000000e-1)*cHW + (-7.050000000000001e-1)*cHB + (1.200000000000000e-1)*cHbox + (1.150000000000000e-2)*cHW*cHW + (7.400000000000001e-2)*cHW*cHB + (1.250000000000000e-1)*cHB*cHB) / (1.0 + (1.610000000000000e-2)*cHG + (-1.400000000000000e-2)*cHW + (-2.000000000000000e-3)*cHB + (-2.800000000000000e0)*cdH + (1.200000000000000e-1)*cHbox + (7.860000000000000e-4)*cHG*cHG + (3.350000000000000e0)*cdH*cdH)
+  note: STXS/EFT: ch1/ggH_PTH_GT200_hgg -> (1.0 + (1.960000000000000e-1)*cHG + (1.200000000000000e-1)*cHbox + (-1.250000000000000e-1)*cuH + (9.599999999999999e-3)*cHG*cHG + (-1.220000000000000e-2)*cHG*cuH + (4.000000000000000e-3)*cuH*cuH) * (1.0 + (-2.100000000000000e-1)*cHW + (-7.050000000000001e-1)*cHB + (1.200000000000000e-1)*cHbox + (1.150000000000000e-2)*cHW*cHW + (7.400000000000001e-2)*cHW*cHB + (1.250000000000000e-1)*cHB*cHB) / (1.0 + (1.610000000000000e-2)*cHG + (-1.400000000000000e-2)*cHW + (-2.000000000000000e-3)*cHB + (-2.800000000000000e0)*cdH + (1.200000000000000e-1)*cHbox + (7.860000000000000e-4)*cHG*cHG + (3.350000000000000e0)*cdH*cdH)
+--- point []
+  ch1            ggH_0J_hgg                 yield = 10.0000000000
+  ch1            ggH_hgg                    yield = 10.0000000000
+  ch1            ggH_PTH_GT200_hgg          yield = 10.0000000000
+  ch1            bkg                        yield = 20.0000000000
+  nll = -145.6011502714
+  dNLL/dcHG        analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dcHW        analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dcHB        analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dcHbox      analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dcuH        analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dcdH        analytic = +0.000000e0  central-diff = +1.705303e-8
+--- point [cHW=1]
+  ch1            ggH_0J_hgg                 yield = 8.1288032454
+  ch1            ggH_hgg                    yield = 8.1288032454
+  ch1            ggH_PTH_GT200_hgg          yield = 8.1288032454
+  ch1            bkg                        yield = 20.0000000000
+  nll = -145.2602570419
+  dNLL/dcHG        analytic = -5.541375e-1  central-diff = -5.541375e-1
+  dNLL/dcHW        analytic = +6.757845e-1  central-diff = +6.757845e-1
+  dNLL/dcHB        analytic = +2.421832e0  central-diff = +2.421832e0
+  dNLL/dcHbox      analytic = -4.565050e-1  central-diff = -4.565050e-1
+  dNLL/dcuH        analytic = +3.855215e-1  central-diff = +3.855215e-1
+  dNLL/dcdH        analytic = -8.758297e0  central-diff = -8.758297e0
+--- point [cHB=1]
+  ch1            ggH_0J_hgg                 yield = 4.2084168337
+  ch1            ggH_hgg                    yield = 4.2084168337
+  ch1            ggH_PTH_GT200_hgg          yield = 4.2084168337
+  ch1            bkg                        yield = 20.0000000000
+  nll = -141.6290766892
+  dNLL/dcHG        analytic = -1.209367e0  central-diff = -1.209367e0
+  dNLL/dcHW        analytic = +2.082860e0  central-diff = +2.082860e0
+  dNLL/dcHB        analytic = +7.270473e0  central-diff = +7.270473e0
+  dNLL/dcHbox      analytic = -1.919424e0  central-diff = -1.919424e0
+  dNLL/dcuH        analytic = +8.404555e-1  central-diff = +8.404555e-1
+  dNLL/dcdH        analytic = -1.886393e1  central-diff = -1.886393e1
+--- point [cHG=1]
+  ch1            ggH_0J_hgg                 yield = 11.8558029120
+  ch1            ggH_hgg                    yield = 11.8558029120
+  ch1            ggH_PTH_GT200_hgg          yield = 11.8558029120
+  ch1            bkg                        yield = 20.0000000000
+  nll = -145.3124340428
+  dNLL/dcHG        analytic = +5.741686e-1  central-diff = +5.741686e-1
+  dNLL/dcHW        analytic = -6.992880e-1  central-diff = -6.992880e-1
+  dNLL/dcHB        analytic = -2.505307e0  central-diff = -2.505307e0
+  dNLL/dcHbox      analytic = +3.618027e-1  central-diff = +3.618027e-1
+  dNLL/dcuH        analytic = -4.055422e-1  central-diff = -4.055422e-1
+  dNLL/dcdH        analytic = +9.812303e0  central-diff = +9.812303e0
+
+model=STXStoSMEFTModel PO=["verbose", "preset=stage1_2_smeft"]
+POIs=["cHG", "cHW", "cHB", "cHbox", "cuH", "cdH"]
+added=["cHG", "cHW", "cHB", "cHbox", "cuH", "cdH"]
+  note: STXS/EFT: ch1/ggH_0J_hgg -> 1.0 + (1.960000000000000e-1)*cHG + (-1.250000000000000e-1)*cuH + (1.200000000000000e-1)*cHbox + (9.599999999999999e-3)*cHG*cHG
+  note: STXS/EFT: ch1/ggH_hgg -> (1.0 + (1.960000000000000e-1)*cHG + (1.200000000000000e-1)*cHbox + (-1.250000000000000e-1)*cuH + (9.599999999999999e-3)*cHG*cHG + (-1.220000000000000e-2)*cHG*cuH + (4.000000000000000e-3)*cuH*cuH) * (1.0 + (-2.100000000000000e-1)*cHW + (-7.050000000000001e-1)*cHB + (1.200000000000000e-1)*cHbox + (1.150000000000000e-2)*cHW*cHW + (7.400000000000001e-2)*cHW*cHB + (1.250000000000000e-1)*cHB*cHB) / (1.0 + (1.610000000000000e-2)*cHG + (-1.400000000000000e-2)*cHW + (-2.000000000000000e-3)*cHB + (-2.800000000000000e0)*cdH + (1.200000000000000e-1)*cHbox + (7.860000000000000e-4)*cHG*cHG + (3.350000000000000e0)*cdH*cdH)
+  note: STXS/EFT: ch1/ggH_PTH_GT200_hgg -> 1.0 + (2.450000000000000e-1)*cHG + (-1.050000000000000e-1)*cuH + (1.200000000000000e-1)*cHbox + (1.500000000000000e-2)*cHG*cHG
+--- point []
+  ch1            ggH_0J_hgg                 yield = 10.0000000000
+  ch1            ggH_hgg                    yield = 10.0000000000
+  ch1            ggH_PTH_GT200_hgg          yield = 10.0000000000
+  ch1            bkg                        yield = 20.0000000000
+  nll = -145.6011502714
+  dNLL/dcHG        analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dcHW        analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dcHB        analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dcHbox      analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dcuH        analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dcdH        analytic = +0.000000e0  central-diff = +1.421085e-9
+--- point [cHW=1]
+  ch1            ggH_0J_hgg                 yield = 10.0000000000
+  ch1            ggH_hgg                    yield = 8.1288032454
+  ch1            ggH_PTH_GT200_hgg          yield = 10.0000000000
+  ch1            bkg                        yield = 20.0000000000
+  nll = -145.5652376527
+  dNLL/dcHG        analytic = -2.282393e-1  central-diff = -2.282393e-1
+  dNLL/dcHW        analytic = +6.924854e-2  central-diff = +6.924854e-2
+  dNLL/dcHB        analytic = +2.481684e-1  central-diff = +2.481684e-1
+  dNLL/dcHbox      analytic = -1.400881e-1  central-diff = -1.400881e-1
+  dNLL/dcuH        analytic = +1.289265e-1  central-diff = +1.289265e-1
+  dNLL/dcdH        analytic = -8.974745e-1  central-diff = -8.974745e-1
+--- point [cHB=1]
+  ch1            ggH_0J_hgg                 yield = 10.0000000000
+  ch1            ggH_hgg                    yield = 4.2084168337
+  ch1            ggH_PTH_GT200_hgg          yield = 10.0000000000
+  ch1            bkg                        yield = 20.0000000000
+  nll = -145.2373430191
+  dNLL/dcHG        analytic = -6.769043e-1  central-diff = -6.769043e-1
+  dNLL/dcHW        analytic = +1.707916e-1  central-diff = +1.707916e-1
+  dNLL/dcHB        analytic = +5.961686e-1  central-diff = +5.961686e-1
+  dNLL/dcHbox      analytic = -4.718053e-1  central-diff = -4.718053e-1
+  dNLL/dcuH        analytic = +3.702308e-1  central-diff = +3.702308e-1
+  dNLL/dcdH        analytic = -1.546816e0  central-diff = -1.546816e0
+--- point [cHG=1]
+  ch1            ggH_0J_hgg                 yield = 12.0560000000
+  ch1            ggH_hgg                    yield = 11.8558029120
+  ch1            ggH_PTH_GT200_hgg          yield = 12.6000000000
+  ch1            bkg                        yield = 20.0000000000
+  nll = -145.2106729596
+  dNLL/dcHG        analytic = +7.849668e-1  central-diff = +7.849668e-1
+  dNLL/dcHW        analytic = -2.680797e-1  central-diff = -2.680797e-1
+  dNLL/dcHB        analytic = -9.604370e-1  central-diff = -9.604370e-1
+  dNLL/dcHbox      analytic = +4.152508e-1  central-diff = +4.152508e-1
+  dNLL/dcuH        analytic = -4.204959e-1  central-diff = -4.204959e-1
+  dNLL/dcdH        analytic = +3.761654e0  central-diff = +3.761654e0
+
+model=STXStoEFTModel PO=["verbose"]
+POIs=["cHG", "cHW", "cHB", "cHbox", "cuH", "cdH"]
+added=["cHG", "cHW", "cHB", "cHbox", "cuH", "cdH"]
+  note: STXS/EFT: ch1/ggH_0J_hgg -> (1.0 + (1.960000000000000e-1)*cHG + (1.200000000000000e-1)*cHbox + (-1.250000000000000e-1)*cuH + (9.599999999999999e-3)*cHG*cHG + (-1.220000000000000e-2)*cHG*cuH + (4.000000000000000e-3)*cuH*cuH) * (1.0 + (-2.100000000000000e-1)*cHW + (-7.050000000000001e-1)*cHB + (1.200000000000000e-1)*cHbox + (1.150000000000000e-2)*cHW*cHW + (7.400000000000001e-2)*cHW*cHB + (1.250000000000000e-1)*cHB*cHB) / (1.0 + (1.610000000000000e-2)*cHG + (-1.400000000000000e-2)*cHW + (-2.000000000000000e-3)*cHB + (-2.800000000000000e0)*cdH + (1.200000000000000e-1)*cHbox + (7.860000000000000e-4)*cHG*cHG + (3.350000000000000e0)*cdH*cdH)
+  note: STXS/EFT: ch1/ggH_hgg -> (1.0 + (1.960000000000000e-1)*cHG + (1.200000000000000e-1)*cHbox + (-1.250000000000000e-1)*cuH + (9.599999999999999e-3)*cHG*cHG + (-1.220000000000000e-2)*cHG*cuH + (4.000000000000000e-3)*cuH*cuH) * (1.0 + (-2.100000000000000e-1)*cHW + (-7.050000000000001e-1)*cHB + (1.200000000000000e-1)*cHbox + (1.150000000000000e-2)*cHW*cHW + (7.400000000000001e-2)*cHW*cHB + (1.250000000000000e-1)*cHB*cHB) / (1.0 + (1.610000000000000e-2)*cHG + (-1.400000000000000e-2)*cHW + (-2.000000000000000e-3)*cHB + (-2.800000000000000e0)*cdH + (1.200000000000000e-1)*cHbox + (7.860000000000000e-4)*cHG*cHG + (3.350000000000000e0)*cdH*cdH)
+  note: STXS/EFT: ch1/ggH_PTH_GT200_hgg -> (1.0 + (1.960000000000000e-1)*cHG + (1.200000000000000e-1)*cHbox + (-1.250000000000000e-1)*cuH + (9.599999999999999e-3)*cHG*cHG + (-1.220000000000000e-2)*cHG*cuH + (4.000000000000000e-3)*cuH*cuH) * (1.0 + (-2.100000000000000e-1)*cHW + (-7.050000000000001e-1)*cHB + (1.200000000000000e-1)*cHbox + (1.150000000000000e-2)*cHW*cHW + (7.400000000000001e-2)*cHW*cHB + (1.250000000000000e-1)*cHB*cHB) / (1.0 + (1.610000000000000e-2)*cHG + (-1.400000000000000e-2)*cHW + (-2.000000000000000e-3)*cHB + (-2.800000000000000e0)*cdH + (1.200000000000000e-1)*cHbox + (7.860000000000000e-4)*cHG*cHG + (3.350000000000000e0)*cdH*cdH)
+--- point []
+  ch1            ggH_0J_hgg                 yield = 10.0000000000
+  ch1            ggH_hgg                    yield = 10.0000000000
+  ch1            ggH_PTH_GT200_hgg          yield = 10.0000000000
+  ch1            bkg                        yield = 20.0000000000
+  nll = -145.6011502714
+  dNLL/dcHG        analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dcHW        analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dcHB        analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dcHbox      analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dcuH        analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dcdH        analytic = +0.000000e0  central-diff = +1.705303e-8
+--- point [cHW=1]
+  ch1            ggH_0J_hgg                 yield = 8.1288032454
+  ch1            ggH_hgg                    yield = 8.1288032454
+  ch1            ggH_PTH_GT200_hgg          yield = 8.1288032454
+  ch1            bkg                        yield = 20.0000000000
+  nll = -145.2602570419
+  dNLL/dcHG        analytic = -5.541375e-1  central-diff = -5.541375e-1
+  dNLL/dcHW        analytic = +6.757845e-1  central-diff = +6.757845e-1
+  dNLL/dcHB        analytic = +2.421832e0  central-diff = +2.421832e0
+  dNLL/dcHbox      analytic = -4.565050e-1  central-diff = -4.565050e-1
+  dNLL/dcuH        analytic = +3.855215e-1  central-diff = +3.855215e-1
+  dNLL/dcdH        analytic = -8.758297e0  central-diff = -8.758297e0
+--- point [cHB=1]
+  ch1            ggH_0J_hgg                 yield = 4.2084168337
+  ch1            ggH_hgg                    yield = 4.2084168337
+  ch1            ggH_PTH_GT200_hgg          yield = 4.2084168337
+  ch1            bkg                        yield = 20.0000000000
+  nll = -141.6290766892
+  dNLL/dcHG        analytic = -1.209367e0  central-diff = -1.209367e0
+  dNLL/dcHW        analytic = +2.082860e0  central-diff = +2.082860e0
+  dNLL/dcHB        analytic = +7.270473e0  central-diff = +7.270473e0
+  dNLL/dcHbox      analytic = -1.919424e0  central-diff = -1.919424e0
+  dNLL/dcuH        analytic = +8.404555e-1  central-diff = +8.404555e-1
+  dNLL/dcdH        analytic = -1.886393e1  central-diff = -1.886393e1
+--- point [cHG=1]
+  ch1            ggH_0J_hgg                 yield = 11.8558029120
+  ch1            ggH_hgg                    yield = 11.8558029120
+  ch1            ggH_PTH_GT200_hgg          yield = 11.8558029120
+  ch1            bkg                        yield = 20.0000000000
+  nll = -145.3124340428
+  dNLL/dcHG        analytic = +5.741686e-1  central-diff = +5.741686e-1
+  dNLL/dcHW        analytic = -6.992880e-1  central-diff = -6.992880e-1
+  dNLL/dcHB        analytic = -2.505307e0  central-diff = -2.505307e0
+  dNLL/dcHbox      analytic = +3.618027e-1  central-diff = +3.618027e-1
+  dNLL/dcuH        analytic = -4.055422e-1  central-diff = -4.055422e-1
+  dNLL/dcdH        analytic = +9.812303e0  central-diff = +9.812303e0
+
+model=STXStoEFTModel PO=["verbose", "preset=stage1_2_smeft"]
+POIs=["cHG", "cHW", "cHB", "cHbox", "cuH", "cdH"]
+added=["cHG", "cHW", "cHB", "cHbox", "cuH", "cdH"]
+  note: STXS/EFT: ch1/ggH_0J_hgg -> 1.0 + (1.960000000000000e-1)*cHG + (-1.250000000000000e-1)*cuH + (1.200000000000000e-1)*cHbox + (9.599999999999999e-3)*cHG*cHG
+  note: STXS/EFT: ch1/ggH_hgg -> (1.0 + (1.960000000000000e-1)*cHG + (1.200000000000000e-1)*cHbox + (-1.250000000000000e-1)*cuH + (9.599999999999999e-3)*cHG*cHG + (-1.220000000000000e-2)*cHG*cuH + (4.000000000000000e-3)*cuH*cuH) * (1.0 + (-2.100000000000000e-1)*cHW + (-7.050000000000001e-1)*cHB + (1.200000000000000e-1)*cHbox + (1.150000000000000e-2)*cHW*cHW + (7.400000000000001e-2)*cHW*cHB + (1.250000000000000e-1)*cHB*cHB) / (1.0 + (1.610000000000000e-2)*cHG + (-1.400000000000000e-2)*cHW + (-2.000000000000000e-3)*cHB + (-2.800000000000000e0)*cdH + (1.200000000000000e-1)*cHbox + (7.860000000000000e-4)*cHG*cHG + (3.350000000000000e0)*cdH*cdH)
+  note: STXS/EFT: ch1/ggH_PTH_GT200_hgg -> 1.0 + (2.450000000000000e-1)*cHG + (-1.050000000000000e-1)*cuH + (1.200000000000000e-1)*cHbox + (1.500000000000000e-2)*cHG*cHG
+--- point []
+  ch1            ggH_0J_hgg                 yield = 10.0000000000
+  ch1            ggH_hgg                    yield = 10.0000000000
+  ch1            ggH_PTH_GT200_hgg          yield = 10.0000000000
+  ch1            bkg                        yield = 20.0000000000
+  nll = -145.6011502714
+  dNLL/dcHG        analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dcHW        analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dcHB        analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dcHbox      analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dcuH        analytic = +0.000000e0  central-diff = +0.000000e0
+  dNLL/dcdH        analytic = +0.000000e0  central-diff = +1.421085e-9
+--- point [cHW=1]
+  ch1            ggH_0J_hgg                 yield = 10.0000000000
+  ch1            ggH_hgg                    yield = 8.1288032454
+  ch1            ggH_PTH_GT200_hgg          yield = 10.0000000000
+  ch1            bkg                        yield = 20.0000000000
+  nll = -145.5652376527
+  dNLL/dcHG        analytic = -2.282393e-1  central-diff = -2.282393e-1
+  dNLL/dcHW        analytic = +6.924854e-2  central-diff = +6.924854e-2
+  dNLL/dcHB        analytic = +2.481684e-1  central-diff = +2.481684e-1
+  dNLL/dcHbox      analytic = -1.400881e-1  central-diff = -1.400881e-1
+  dNLL/dcuH        analytic = +1.289265e-1  central-diff = +1.289265e-1
+  dNLL/dcdH        analytic = -8.974745e-1  central-diff = -8.974745e-1
+--- point [cHB=1]
+  ch1            ggH_0J_hgg                 yield = 10.0000000000
+  ch1            ggH_hgg                    yield = 4.2084168337
+  ch1            ggH_PTH_GT200_hgg          yield = 10.0000000000
+  ch1            bkg                        yield = 20.0000000000
+  nll = -145.2373430191
+  dNLL/dcHG        analytic = -6.769043e-1  central-diff = -6.769043e-1
+  dNLL/dcHW        analytic = +1.707916e-1  central-diff = +1.707916e-1
+  dNLL/dcHB        analytic = +5.961686e-1  central-diff = +5.961686e-1
+  dNLL/dcHbox      analytic = -4.718053e-1  central-diff = -4.718053e-1
+  dNLL/dcuH        analytic = +3.702308e-1  central-diff = +3.702308e-1
+  dNLL/dcdH        analytic = -1.546816e0  central-diff = -1.546816e0
+--- point [cHG=1]
+  ch1            ggH_0J_hgg                 yield = 12.0560000000
+  ch1            ggH_hgg                    yield = 11.8558029120
+  ch1            ggH_PTH_GT200_hgg          yield = 12.6000000000
+  ch1            bkg                        yield = 20.0000000000
+  nll = -145.2106729596
+  dNLL/dcHG        analytic = +7.849668e-1  central-diff = +7.849668e-1
+  dNLL/dcHW        analytic = -2.680797e-1  central-diff = -2.680797e-1
+  dNLL/dcHB        analytic = -9.604370e-1  central-diff = -9.604370e-1
+  dNLL/dcHbox      analytic = +4.152508e-1  central-diff = +4.152508e-1
+  dNLL/dcuH        analytic = -4.204959e-1  central-diff = -4.204959e-1
+  dNLL/dcdH        analytic = +3.761654e0  central-diff = +3.761654e0
+
+model=STXStoSMEFTModel PO=["preset=stage1_2_smeft", "linear_only=1"]
+POIs=["cHG", "cHW", "cHB", "cHbox", "cuH", "cdH"]
+added=["cHG", "cHW", "cHB", "cHbox", "cuH", "cdH"]
+--- point [cHG=-4.0]
+  ch1            ggH_0J_hgg                 yield = 2.1600000000
+  ch1            ggH_hgg                    yield = 2.3086789226
+  ch1            ggH_PTH_GT200_hgg          yield = 0.2000000000
+  ch1            bkg                        yield = 20.0000000000
+  nll = -135.6080400350
+  dNLL/dcHG        analytic = -6.638850e0  central-diff = -6.638850e0
+  dNLL/dcHW        analytic = +4.623715e-1  central-diff = +4.623715e-1
+  dNLL/dcHB        analytic = +1.666271e0  central-diff = +1.666271e0
+  dNLL/dcHbox      analytic = -3.761938e0  central-diff = -3.761938e0
+  dNLL/dcuH        analytic = +3.733711e0  central-diff = +3.733711e0
+  dNLL/dcdH        analytic = -7.094851e0  central-diff = -7.094851e0
+--- point [cHG=-4.1]
+  ch1            ggH_0J_hgg                 yield = 1.9640000000
+  ch1            ggH_hgg                    yield = 2.1028062399
+  ch1            ggH_PTH_GT200_hgg          yield = -0.0450000000
+  ch1            bkg                        yield = 20.0000000000
+  nll = -134.9262943179
+  dNLL/dcHG        analytic = -6.999392e0  central-diff = -6.999392e0
+  dNLL/dcHW        analytic = +4.434663e-1  central-diff = +4.434663e-1
+  dNLL/dcHB        analytic = +1.598345e0  central-diff = +1.598345e0
+  dNLL/dcHbox      analytic = -3.965623e0  central-diff = -3.965623e0
+  dNLL/dcuH        analytic = +3.934659e0  central-diff = +3.934659e0
+  dNLL/dcdH        analytic = -6.817393e0  central-diff = -6.817393e0

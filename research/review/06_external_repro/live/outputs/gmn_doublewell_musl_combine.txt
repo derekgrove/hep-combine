@@ -1,0 +1,38 @@
+##### gmN (d) rate -1 : text2workspace
+exit=0 file=d_m1.root
+##### gmN (d) rate 20 : text2workspace
+exit=0 file=d_20.root
+##### gmN (e) gmN 0 : text2workspace
+    self.prepareAllShapes()
+  File "/cmssw/CMSSW_14_1_0_pre4/src/HiggsAnalysis/CombinedLimit/python/ShapeTools.py", line 550, in prepareAllShapes
+    raise RuntimeError(f"Mismatch in normalizations for bin {b}, process {p}: rate {self.DC.exp[b][p]:f}, shape {norm:f}")
+RuntimeError: Mismatch in normalizations for bin ch, process bkg: rate 0.000001, shape 20.000000
+exit=0 file=
+##### gmN (e) gmN 0 with autoMCStats : text2workspace
+    self.prepareAllShapes()
+  File "/cmssw/CMSSW_14_1_0_pre4/src/HiggsAnalysis/CombinedLimit/python/ShapeTools.py", line 550, in prepareAllShapes
+    raise RuntimeError(f"Mismatch in normalizations for bin {b}, process {p}: rate {self.DC.exp[b][p]:f}, shape {norm:f}")
+RuntimeError: Mismatch in normalizations for bin ch, process bkg: rate 0.000001, shape 20.000000
+exit=0 file=
+##### STAT-04 dw_singles in Combine
+   r :    +1.122   +0.928/+2.417 (68%)
+   r :    +3.022   -0.972/+0.517 (68%)
+##### static musl binary on EL9
+	statically linked
+combine-fit: unknown command --version
+
+Observed Limit: r < 4.5728
+Expected  2.5%: r < 0.9618
+Expected 16.0%: r < 1.3374
+Expected 50.0%: r < 1.9816
+Expected 84.0%: r < 3.0106
+Expected 97.5%: r < 4.4172
+--- real combine on the same card
+Observed Limit: r < 4.5682
+Expected  2.5%: r < 0.9612
+Expected 16.0%: r < 1.3369
+Expected 50.0%: r < 1.9844
+Expected 84.0%: r < 3.0126
+Expected 97.5%: r < 4.4172
+AlmaLinux release 9.8 (Olive Jaguar)
+done

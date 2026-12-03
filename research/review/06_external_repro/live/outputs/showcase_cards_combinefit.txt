@@ -1,0 +1,26 @@
+=== card1: combine-fit combine -M Significance -t -1 --expectSignal 1 -m 120
+ <<< Combine >>> 
+ <<< combine-fit 0.6.0, Combine v11.1.0 command line >>>
+>>> Random number generator seed is 123456
+>>> Method used is Significance
+ -- Significance -- 
+Significance: 2.19569
+exit=0 elapsed=6.3s
+=== card2: combine-fit combine -M Significance -t -1 --expectSignal 1 -m 120
+ <<< Combine >>> 
+ <<< combine-fit 0.6.0, Combine v11.1.0 command line >>>
+>>> Random number generator seed is 123456
+>>> Method used is Significance
+ -- Significance -- 
+Significance: 0.855934
+exit=0 elapsed=0.3s
+=== card2: AsymptoticLimits --run blind
+>>> Random number generator seed is 123456
+>>> Method used is AsymptoticLimits
+ -- AsymptoticLimits ( CLs ) --
+Expected  2.5%: r < 1.2151
+Expected 16.0%: r < 1.6587
+Expected 50.0%: r < 2.4155
+Expected 84.0%: r < 3.6569
+Expected 97.5%: r < 5.5153
+exit=0 elapsed=6.2s

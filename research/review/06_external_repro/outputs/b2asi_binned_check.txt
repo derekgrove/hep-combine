@@ -1,0 +1,6 @@
+gauss    binw= 1.0 mean=500.37 sigma=0.1: bins checked=11 max|count/exact-1|=1.22e-15  max|count-exact|/S=1.0e-15
+gauss    binw= 9.0 mean=500.37 sigma=0.1: bins checked=11 max|count/exact-1|=7.8e-16  max|count-exact|/S=5.61e-15
+generic  binw= 1.0 mean=500.37 sigma=0.1: bins checked=11 max|count/exact-1|=1.22e-15  max|count-exact|/S=1.0e-15
+generic  binw= 9.0 mean=500.37 sigma=0.1: bins checked=11 max|count/exact-1|=7.8e-16  max|count-exact|/S=5.61e-15
+generic  binw= 9.0 mean=503.17 sigma=5.0: bins checked=11 max|count/exact-1|=6.5e-16  max|count-exact|/S=5.02e-15
+cb       binw= 9.0 mean=500.37 sigma=0.1: bins checked=11 max|count/exact-1|=7.8e-16  max|count-exact|/S=5.61e-15

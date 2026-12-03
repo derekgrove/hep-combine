@@ -1,0 +1,4 @@
+MP kind=gauss M=494.1015625 width=0.5 Beff=1e4 NB=6636794.43628 limit[2.5%]=1.06773181894 limit[median]=1.97476240048
+MP kind=gauss M=494.1015625 width=0.5 Beff=1e6 NB=663679443.628 limit[2.5%]=1.0638127099 limit[median]=1.96144269029
+MP kind=bw M=494.1015625 width=0.5 Beff=1e4 NB=7494200.00521 limit[2.5%]=1.06902928039 limit[median]=1.97916437257
+MP kind=bw M=495.5078125 width=0.5 Beff=1e4 NB=7536469.44938 limit[2.5%]=1.06902928197 limit[median]=1.97916437794

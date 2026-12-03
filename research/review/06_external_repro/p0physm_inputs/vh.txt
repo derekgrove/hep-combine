@@ -1,0 +1,11 @@
+imax 1
+jmax 4
+kmax 0
+------
+bin ch1
+observation 50
+------
+bin ch1 ch1 ch1 ch1 ch1
+process WH_hbb ZH_hbb VH_hbb qqH_hbb bkg
+process -3 -2 -1 0 1
+rate 10 10 10 10 20

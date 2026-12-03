@@ -1,0 +1,60 @@
+Expected 16.0%: r < 1.4214
+Expected 50.0%: r < 1.9766
+Expected 84.0%: r < 2.7526
+Expected 97.5%: r < 3.6689
+## COMBINE N2
+Expected  2.5%: r < 1.0655
+Expected 16.0%: r < 1.4214
+Expected 50.0%: r < 1.9766
+Expected 84.0%: r < 2.7526
+Expected 97.5%: r < 3.6689
+## COMBINE N3
+Expected  2.5%: r < 0.0057
+Expected 16.0%: r < 0.0100
+Expected 50.0%: r < 0.0192
+Expected 84.0%: r < 0.0370
+Expected 97.5%: r < 0.0583
+## COMBINE N4
+Expected  2.5%: r < 1.0647
+Expected 16.0%: r < 1.4148
+Expected 50.0%: r < 1.9609
+Expected 84.0%: r < 2.7269
+Expected 97.5%: r < 3.6213
+## COMBINE H1
+Expected  2.5%: r < 1.0655
+Expected 16.0%: r < 1.4214
+Expected 50.0%: r < 1.9766
+Expected 84.0%: r < 2.7487
+Expected 97.5%: r < 3.6660
+## ASIMOV N1
+exit=0
+higgsCombine.asimovN1.GenerateOnly.mH125.123456.root: class=RooDataSet entries=3600 sumw=6631189.948227 weighted=True
+first 3: ['100.125000 w=6814.0610', '100.375000 w=6807.2505', '100.625000 w=6800.4468']
+last  2: ['999.625000 w=186.5583', '999.875000 w=186.3718']
+spacing: 0.250000
+## ASIMOV N3
+exit=0
+higgsCombine.asimovN3.GenerateOnly.mH125.123456.root: class=RooDataSet entries=100 sumw=6631190.007935 weighted=True
+first 3: ['104.500000 w=241063.6816', '113.500000 w=232539.7500', '122.500000 w=224317.2129']
+last  2: ['986.500000 w=7078.4940', '995.500000 w=6828.2001']
+spacing: 9.000000
+card_H1.txt
+card_N1.txt
+card_N2.txt
+card_N3.txt
+card_N4.txt
+combine_logger.out
+dump_asimov.py
+higgsCombine.H1.AsymptoticLimits.mH125.root
+higgsCombine.N1.AsymptoticLimits.mH125.root
+higgsCombine.N2.AsymptoticLimits.mH125.root
+higgsCombine.N3.AsymptoticLimits.mH125.root
+higgsCombine.N4.AsymptoticLimits.mH125.root
+higgsCombine.asimovN1.GenerateOnly.mH125.123456.root
+higgsCombine.asimovN3.GenerateOnly.mH125.123456.root
+mk_asimov_ws.py
+ws_H1.root
+ws_N1.root
+ws_N2.root
+ws_N3.root
+ws_N4.root
