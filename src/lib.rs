@@ -21,18 +21,27 @@
 //! - [`root_math`]: ROOT's Poisson errors of a histogram bin, as Combine's data graphs take them.
 #![forbid(unsafe_code)]
 
+pub mod bayesian;
 pub mod cards;
+pub mod ccc;
 pub mod combine_cli;
 pub mod datacard;
 pub mod diagnostics;
 pub mod discrete;
+pub mod exotic_pdfs;
 pub mod fast_scan;
 pub mod fit;
 pub mod formula;
+pub mod global_impacts;
+pub mod gof_extra;
+pub mod hs3;
+pub mod html_viewer;
 pub mod impacts;
+pub mod krylov;
 pub mod lbfgs;
 pub mod lint;
 pub mod model;
+pub mod morph;
 pub mod multidim;
 pub mod names;
 pub mod parametric;
@@ -48,6 +57,7 @@ pub mod root_math;
 pub mod roots;
 pub mod selector;
 pub mod shapes;
+pub mod simplified;
 pub mod snapshot;
 pub mod stats;
 pub mod toys;
