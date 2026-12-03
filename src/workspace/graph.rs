@@ -153,9 +153,24 @@ pub enum RooPdfDef {
         /// `true` if ROOT 6.28+ `RooExponential::_negateCoefficient` is set (`exp(-lambda * x)`).
         negate: bool,
     },
+    SumExp {
+        x: String,
+        /// `(coeff_name, lambda_name)` terms for $\sum_k c_k \exp(\lambda_k x)$.
+        terms: Vec<(String, String)>,
+    },
     PowerLaw {
         x: String,
         exponent: String,
+    },
+    Laurent {
+        x: String,
+        /// `(coeff_name, power)` terms for $\sum_k c_k x^{-p_k}$.
+        terms: Vec<(String, f64)>,
+    },
+    Dijet {
+        x: String,
+        sqrt_s: f64,
+        params: Vec<String>,
     },
     Bernstein {
         x: String,

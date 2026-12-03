@@ -5,6 +5,8 @@
 //! `RooDataSet` over `RooVectorDataStore`/`RooTreeDataStore`, `RooDataHist`, and `ModelConfig`)
 //! into a typed [`RooWorkspaceGraph`] intermediate representation.
 
+pub mod compile;
+pub mod declarative;
 pub mod graph;
 pub mod streamer;
 

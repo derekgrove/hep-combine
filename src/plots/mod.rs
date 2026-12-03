@@ -9,8 +9,10 @@
 mod axes;
 mod canvas;
 pub mod contour;
+pub mod discrete;
 pub mod gof;
 mod grid;
+pub mod parametric;
 pub mod scan;
 pub mod toys;
 mod viridis;

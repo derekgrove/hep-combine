@@ -25,6 +25,7 @@ pub mod cards;
 pub mod combine_cli;
 pub mod datacard;
 pub mod diagnostics;
+pub mod discrete;
 pub mod fast_scan;
 pub mod fit;
 pub mod formula;
@@ -34,6 +35,7 @@ pub mod lint;
 pub mod model;
 pub mod multidim;
 pub mod names;
+pub mod parametric;
 pub mod pdfs;
 pub mod physics_model;
 #[cfg(feature = "plots")]
