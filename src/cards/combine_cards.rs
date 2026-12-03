@@ -964,14 +964,13 @@ pub fn combine_datacards(
 
     for name in syst_order {
         let Some(syst) = merged_systs.remove(&name) else { continue };
+        // Match Combine (`combineCards.py:425`): prune a systematic only when every entry over
+        // retained cells is `-` (do NOT drop nuisances / `lnN` on zero-rate processes, e.g. `gmN 0`,
+        // `REV-PHYS-03`).
         let is_empty = match &syst {
-            MergedSyst::LogNormal { effects, .. } => {
-                effects.iter().all(|e| out_rates[e.cell] == 0.0)
-            }
+            MergedSyst::LogNormal { effects, .. } => effects.is_empty(),
             MergedSyst::Gamma { alphas, .. } => alphas.is_empty(),
-            MergedSyst::Shape { scales, asym, .. } => {
-                scales.iter().all(|&(c, _)| out_rates[c] == 0.0) && asym.is_empty()
-            }
+            MergedSyst::Shape { scales, asym, .. } => scales.is_empty() && asym.is_empty(),
         };
         if opts.prune_unused_systematics && is_empty && !edit_referenced.contains(&name) {
             pruned.insert(name.clone());

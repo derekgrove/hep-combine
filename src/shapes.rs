@@ -191,21 +191,20 @@ pub fn read_cells(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<McE
         if line.file == "FAKE" {
             continue;
         }
-        let path = base.join(&line.file);
-        if !files.contains_key(&path) {
-            log(&format!("  reading histograms from {}", path.display()));
-            let file = LocalFile::open(&path)
-                .and_then(RootFile::open)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            files.insert(
-                path.clone(),
-                Opened {
+        let path = base.join(name(&line.file, p, b, mass));
+        let opened = match files.entry(path.clone()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                log(&format!("  reading histograms from {}", path.display()));
+                let file = LocalFile::open(&path)
+                    .and_then(RootFile::open)
+                    .map_err(|err| format!("{}: {err}", path.display()))?;
+                e.insert(Opened {
                     file,
                     directories: HashMap::new(),
-                },
-            );
-        }
-        let opened = files.get_mut(&path).unwrap();
+                })
+            }
+        };
         let key = name(&line.histogram, p, b, mass);
         let (dir, hist) = key
             .trim_matches('/')
@@ -294,13 +293,24 @@ impl Reader<'_> {
             },
             None => line.histogram.clone(),
         };
-        let path = self.base.join(&line.file);
-        if !self.files.contains_key(&path) {
-            (self.log)(&format!("  reading histograms from {}", path.display()));
-            let file = LocalFile::open(&path).and_then(RootFile::open).map_err(|e| format!("{}: {e}", path.display()))?;
-            self.files.insert(path.clone(), Opened { file, directories: HashMap::new() });
+        let mut file_resolved = name(&line.file, process, channel, &self.mass);
+        if let Some(s) = syst {
+            file_resolved = file_resolved.replace("$SYSTEMATIC", s);
         }
-        let opened = self.files.get_mut(&path).unwrap();
+        let path = self.base.join(&file_resolved);
+        let opened = match self.files.entry(path.clone()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                (self.log)(&format!("  reading histograms from {}", path.display()));
+                let file = LocalFile::open(&path)
+                    .and_then(RootFile::open)
+                    .map_err(|err| format!("{}: {err}", path.display()))?;
+                e.insert(Opened {
+                    file,
+                    directories: HashMap::new(),
+                })
+            }
+        };
         let key = name(&template, process, channel, &self.mass);
         if key.contains(':') {
             return Err(format!("{key}: shapes from a RooWorkspace are not supported yet"));
@@ -474,7 +484,12 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
     let mut templates: Vec<Option<Template>> = Vec::with_capacity(card.cells.len());
     let mut lognormals = card.lognormals.clone();
     for (i, (ch, p)) in card.cells.iter().enumerate() {
-        let width = widths[card.bins.iter().position(|b| b == ch).unwrap()];
+        let bin_idx = card
+            .bins
+            .iter()
+            .position(|b| b == ch)
+            .ok_or_else(|| format!("cell ({ch}, {p}) references unknown channel '{ch}'"))?;
+        let width = widths[bin_idx];
         first_cell.push(cells.len());
         let name_in = |k: usize| if width == 1 { ch.clone() } else { format!("{ch}__b{}", k + 1) };
         let (h0, e0) = match &nominal[i] {
@@ -487,9 +502,46 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
             return Err(format!("{p} in {ch} has {} bins, the channel {width}", h0.len()));
         }
         let integral: f64 = h0.iter().sum();
+        if !integral.is_finite() {
+            return Err(format!("{p} in {ch}: nominal template has non-finite integral {integral}"));
+        }
+        // `REV-PHYS-01`: refuse negative-integral nominal templates and non-positive templates on
+        // non-zero-rate processes loudly instead of silently zeroing `scale_shape` and dropping them.
+        // Intentional zero-rate processes (`card.rates[i] == 0.0`) with an all-zero (or absent)
+        // histogram remain allowed.
+        if nominal[i].is_some() {
+            let has_nonzero_bin = h0.iter().any(|&v| v != 0.0);
+            if integral < 0.0 || (integral == 0.0 && (card.rates[i] != 0.0 || has_nonzero_bin)) {
+                return Err(format!(
+                    "{p} in {ch}: nominal template has non-positive integral {integral} (card rate {})",
+                    card.rates[i]
+                ));
+            }
+        }
         let rate = if card.rates[i] < 0.0 { integral } else { card.rates[i] };
         if card.rates[i] > 0.0 && (integral - rate).abs() > 0.01 * rate.max(1.0) && nominal[i].is_some() {
             return Err(format!("{p} in {ch}: rate {rate} but the histogram's integral is {integral}"));
+        }
+        // `REV-PHYS-03`: cross-check `gmN` against the resolved shape integral (matching Combine
+        // `ShapeTools.py:564-569` & `ModelTools.py:957-962`).
+        for g in &card.gammas {
+            if let Some(&(_, alpha)) = g.alphas.iter().find(|&&(c, _)| c == i) {
+                if g.n == 0.0 && card.rates[i] == 0.0 && nominal[i].is_some() && integral > 0.0 {
+                    return Err(format!(
+                        "Mismatch in normalizations for bin {ch}, process {p}: gmN '{}' has N = 0 (rate 0) but shape integral is {integral}",
+                        g.name
+                    ));
+                }
+                if card.rates[i] < 0.0
+                    && (alpha * g.n - rate).abs() > (0.05 * rate.max(1.0)).max(alpha)
+                {
+                    return Err(format!(
+                        "{}: {p} in {ch}: alpha x N = {} but the resolved shape rate is {rate}",
+                        g.name,
+                        alpha * g.n
+                    ));
+                }
+            }
         }
         let auto = auto_on(ch);
         // with autoMCStats the template carries the rate, but a rate of 0 leaves the process out (ShapeTools.py), whatever
@@ -634,7 +686,20 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
             let self_norm = templates[c].as_ref().is_some_and(|t| t.mode == TemplateMode::Events) || auto_on(&card.cells[c].0);
             let total = coefficient[c];
             let alpha = if self_norm && g.n > 0.0 { total / g.n } else { a };
-            let weights: Vec<(usize, f64)> = span(c).map(|k| (k, if total > 0.0 { alpha * rates[k] / total } else { alpha })).collect();
+            let cell_span = span(c);
+            let span_len = (cell_span.end - cell_span.start).max(1) as f64;
+            let weights: Vec<(usize, f64)> = cell_span
+                .map(|k| {
+                    (
+                        k,
+                        if total > 0.0 {
+                            alpha * rates[k] / total
+                        } else {
+                            alpha / span_len
+                        },
+                    )
+                })
+                .collect();
             weights
         }).collect(),
     }).collect();
@@ -653,10 +718,39 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
     for g in &mut out.gammas {
         for a in &mut g.alphas {
             if let Some(t) = extra.templates.iter().find(|t| t.cells.contains(&a.0)) {
-                let old = card.gammas.iter().find(|x| x.name == g.name).unwrap();
-                let old_cell = first_cell.iter().rposition(|&f| f <= t.cells[0]).unwrap();
-                let v = old.alphas.iter().find(|(c, _)| *c == old_cell).unwrap().1;
-                a.1 = if t.mode == TemplateMode::Events && old.n > 0.0 { t.integral / old.n } else { v };
+                let old = card
+                    .gammas
+                    .iter()
+                    .find(|x| x.name == g.name)
+                    .ok_or_else(|| format!("internal error: missing gmN '{}' during shape expansion", g.name))?;
+                let first_t_cell = *t.cells.first().ok_or_else(|| {
+                    format!("internal error: empty template for gmN '{}'", g.name)
+                })?;
+                let old_cell = first_cell
+                    .iter()
+                    .rposition(|&f| f <= first_t_cell)
+                    .ok_or_else(|| {
+                        format!(
+                            "internal error: cell {first_t_cell} out of range for gmN '{}'",
+                            g.name
+                        )
+                    })?;
+                let v = old
+                    .alphas
+                    .iter()
+                    .find(|(c, _)| *c == old_cell)
+                    .map(|&(_, v)| v)
+                    .ok_or_else(|| {
+                        format!(
+                            "internal error: missing gmN '{}' alpha for cell {old_cell}",
+                            g.name
+                        )
+                    })?;
+                a.1 = if t.mode == TemplateMode::Events && old.n > 0.0 {
+                    t.integral / old.n
+                } else {
+                    v
+                };
             }
         }
     }

@@ -192,17 +192,81 @@ pub struct CompileOptions {
 
 /// Compile any [`RooWorkspaceGraph`] (decoded from binary `.root`, declarative TOML/JSON, or
 /// HS3 `v0.2`) into a runnable [`CompiledWorkspace`].
+///
+/// When the workspace has no `ModelConfig` and `opts.pdf_name` / `opts.data_name` are not
+/// explicitly specified, a PDF and dataset are heuristically chosen and a diagnostic warning is
+/// recorded in [`CompiledWorkspace::warnings`] (and written to `stderr`). Use
+/// [`compile_workspace_strict`] to require either a `ModelConfig` or explicit `pdf_name` +
+/// `data_name` selection (`EXT-19`).
 pub fn compile_workspace(
     graph: &RooWorkspaceGraph,
     opts: &CompileOptions,
 ) -> Result<CompiledWorkspace, String> {
+    compile_workspace_inner(graph, opts, false)
+}
+
+/// Strict variant of [`compile_workspace`] (`EXT-19`): refuses to guess a PDF/dataset pair when
+/// the workspace has no `ModelConfig` and explicit `opts.pdf_name` / `opts.data_name` were not
+/// provided.
+pub fn compile_workspace_strict(
+    graph: &RooWorkspaceGraph,
+    opts: &CompileOptions,
+) -> Result<CompiledWorkspace, String> {
+    compile_workspace_inner(graph, opts, true)
+}
+
+fn compile_workspace_inner(
+    graph: &RooWorkspaceGraph,
+    opts: &CompileOptions,
+    require_model_config: bool,
+) -> Result<CompiledWorkspace, String> {
     let vars = build_working_vars(graph, opts)?;
     let mc = graph.default_model_config();
 
+    let mc_has_valid_pdf = mc
+        .and_then(|m| m.pdf.as_deref())
+        .is_some_and(|p| graph.pdfs.contains_key(p));
+
+    if require_model_config {
+        let has_explicit_pdf = opts.pdf_name.is_some() || mc_has_valid_pdf;
+        let has_explicit_data = opts.data_name.is_some() || mc.is_some();
+        if !has_explicit_pdf || !has_explicit_data {
+            let pdfs: Vec<&str> = graph.pdfs.keys().map(String::as_str).collect();
+            let dsets: Vec<&str> = graph
+                .datasets
+                .keys()
+                .chain(graph.data_hists.keys())
+                .map(String::as_str)
+                .collect();
+            return Err(format!(
+                "workspace '{}' has no ModelConfig and explicit pdf_name/data_name were not provided \
+                 (available PDFs: {pdfs:?}; available datasets/data_hists: {dsets:?}); \
+                 specify CompileOptions::pdf_name and CompileOptions::data_name or compile through a datacard",
+                graph.name
+            ));
+        }
+    }
+
     let top_pdf_name = select_top_pdf(graph, mc, opts)?;
     let selected_data = select_dataset(graph, mc, &top_pdf_name, opts)?;
+    let selected_data_name = match &selected_data {
+        SelectedData::Unbinned(ds) => ds.name.clone(),
+        SelectedData::Binned(dh) => dh.name.clone(),
+    };
 
     let mut ctx = LowerCtx::new(graph, &vars, mc, opts)?;
+
+    // Record an explicit warning whenever heuristic PDF/dataset selection is used without ModelConfig (`EXT-19`).
+    if mc.is_none() && (opts.pdf_name.is_none() || opts.data_name.is_none()) {
+        let warn = format!(
+            "workspace '{}' has no ModelConfig; heuristically selected PDF '{}' and dataset '{}' \
+             (specify CompileOptions::pdf_name/data_name or use compile_workspace_strict to disable heuristic selection)",
+            graph.name, top_pdf_name, selected_data_name
+        );
+        eprintln!("warning: {warn}");
+        ctx.warnings.push(warn);
+    }
+
     let top_obs_names: HashSet<String> = match &selected_data {
         SelectedData::Unbinned(ds) => ds.observables.iter().cloned().collect(),
         SelectedData::Binned(dh) => dh.observables.iter().cloned().collect(),
@@ -251,7 +315,17 @@ pub fn compile_workspace(
     }
 
     ctx.finalize_pois()?;
-    let (model, discrete_slots, warnings) = ctx.finish()?;
+    let (model, discrete_slots, mut warnings) = ctx.finish()?;
+    let init_nll = model.nll(&model.initial);
+    if !init_nll.is_finite() {
+        let warn = format!(
+            "compiled workspace '{}' (PDF '{}', dataset '{}') evaluates to non-finite initial NLL ({init_nll}); \
+             verify PDF/dataset selection, observable bounds, or initial parameter values",
+            graph.name, top_pdf_name, selected_data_name
+        );
+        eprintln!("warning: {warn}");
+        warnings.push(warn);
+    }
     Ok(CompiledWorkspace {
         model,
         discrete_slots,
@@ -3350,7 +3424,8 @@ impl<'a> LowerCtx<'a> {
                 } else if let Some(var) = self.vars.get(observable) {
                     var.bins
                         .as_ref()
-                        .map(|b| b.edges())
+                        .map(|b| b.checked_edges())
+                        .transpose()?
                         .unwrap_or_default()
                 } else {
                     Vec::new()
@@ -4021,8 +4096,13 @@ pub fn compile_parametric_datacard(
         })?;
         let (data_ws_name, data_obj_name) =
             split_workspace_target(data_line, "data_obs", ch_name, mass)?;
+        let data_file = data_line
+            .file
+            .replace("$PROCESS", "data_obs")
+            .replace("$CHANNEL", ch_name)
+            .replace("$MASS", mass);
         let (data_graph, data_vars) =
-            ws_cache.load(&data_line.file, data_ws_name.as_deref(), log)?;
+            ws_cache.load(&data_file, data_ws_name.as_deref(), log)?;
 
         // Resolve channel dataset (RooDataSet or RooDataHist) and observable domain.
         enum CardChData {
@@ -4121,8 +4201,13 @@ pub fn compile_parametric_datacard(
             })?;
             let (ws_opt, pdf_obj_name) =
                 split_workspace_target(proc_line, proc_name, ch_name, mass)?;
+            let proc_file = proc_line
+                .file
+                .replace("$PROCESS", proc_name)
+                .replace("$CHANNEL", ch_name)
+                .replace("$MASS", mass);
             let (ws_graph, ws_vars) =
-                ws_cache.load(&proc_line.file, ws_opt.as_deref(), log)?;
+                ws_cache.load(&proc_file, ws_opt.as_deref(), log)?;
             if !ws_graph.pdfs.contains_key(&pdf_obj_name) {
                 return Err(format!(
                     "channel '{ch_name}' process '{proc_name}': PDF '{pdf_obj_name}' not found in workspace '{}'",
@@ -4409,19 +4494,17 @@ pub fn compile_parametric_datacard(
         model.add_formula_constraint(&c.name, expr, arg_indices, c.delta)?;
     }
 
-    // 7. Apply datacard frozen / constant / nofloat directives and flatParam unfreezing.
+    // 7. Apply datacard frozen / constant directives and flatParam unfreezing.
+    // Note (`REV-PHYS-04`): `[nofloat]` nuisances are intentionally NOT frozen here, matching
+    // Combine (`ModelTools.py:798-799`) and the binned `Model::new` path where `[nofloat]`
+    // only sets `globalConstrained` for HybridNew `--testStat LHC` and still floats in fits.
     for fp in &card.flat_params {
         if let Some(idx) = model.index(fp) {
             originally_constant.remove(&idx);
             model.constant.retain(|&c| c != idx);
         }
     }
-    for frozen in card
-        .constants
-        .iter()
-        .chain(card.frozen_nuisances.iter())
-        .chain(card.nofloat.iter())
-    {
+    for frozen in card.constants.iter().chain(card.frozen_nuisances.iter()) {
         if let Some(idx) = model.index(frozen) {
             originally_constant.insert(idx);
             if !model.constant.contains(&idx) {
@@ -4453,6 +4536,16 @@ pub fn compile_parametric_datacard(
 
     finalize_discrete_slots(&mut model, &mut discrete_slots, &originally_constant);
     model.validate()?;
+
+    let init_nll = model.nll(&model.initial);
+    if !init_nll.is_finite() {
+        let warn = format!(
+            "compiled parametric datacard '{}' evaluates to non-finite initial NLL ({init_nll})",
+            card.path
+        );
+        eprintln!("warning: {warn}");
+        warnings.push(warn);
+    }
 
     Ok(CompiledWorkspace {
         model,

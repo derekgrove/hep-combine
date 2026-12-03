@@ -18,7 +18,7 @@
 //!   eliminating Combine's `0/0` NaN bugs and `2 * obs` tail-truncation bias
 //! - Fully compatible with `lnN`, `param`, `shape`, and `autoMCStats` in the exact same channel (no segfaults!)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde_json::Value;
@@ -643,47 +643,139 @@ pub struct TransferSummary {
 // 3. Engine Implementation: CR -> SR Transfer & 4-Region ABCD
 // ===========================================================================
 
-/// Normalize a background cell so that at nominal shape systematics (`theta = 0`),
-/// `rate[cell] * shape[cell] == 1.0`, allowing `cell_yield_scale[cell]` to represent
-/// the exact physical expected background yield in that bin.
+/// Normalize a batch of background cells converted to free parametric yields so that at nominal
+/// shape systematics (`theta = 0`), `rate[cell] * shape[cell] == 1.0` for EVERY cell with zero
+/// multi-bin `TemplateMode::Density` normalization drift (`REV-PHYS-08.1`).
 ///
-/// Clears `rel_err[cell] = 0.0` so `autoMCStats` does not double-count MC statistical
-/// error on a freely floating data-driven yield while preserving `autoMCStats` for
-/// signal and minor MC backgrounds in the exact same channel!
-fn prepare_parametric_cell(model: &mut Model, cell: usize) {
-    let mut shape_nominal = 1.0;
+/// Also clears `rel_err[cell] = 0.0`, removes and freezes any stale per-process MC-stat
+/// (`cell_stats`) entries on converted cells, and recomputes `bb[b]` for affected bins while
+/// preserving `autoMCStats` on signal and other MC backgrounds in the same channel (`REV-PHYS-08.2`).
+fn prepare_parametric_cells(model: &mut Model, cells: &[usize]) {
+    let cell_set: HashSet<usize> = cells.iter().copied().collect();
+
+    // Pass 1: apply ALL placeholder bin fixes across touched templates BEFORE computing any rates.
+    let mut old_density_sums: Vec<Option<f64>> = Vec::with_capacity(model.templates.len());
     for t in &mut model.templates {
-        if let Some(pos) = t.cells.iter().position(|&c| c == cell) {
-            let denom = match t.mode {
-                TemplateMode::Density => t.h0.iter().sum::<f64>(),
-                TemplateMode::Events | TemplateMode::Unnormalized => t.integral,
-            };
+        let orig_sum = if t.mode == TemplateMode::Density {
+            Some(t.h0.iter().sum::<f64>())
+        } else {
+            None
+        };
+        let denom_hint = match t.mode {
+            TemplateMode::Density => t.h0.iter().sum::<f64>(),
+            TemplateMode::Events | TemplateMode::Unnormalized => t.integral,
+        };
+        let mut modified = false;
+        for (pos, &c) in t.cells.iter().enumerate() {
+            if !cell_set.contains(&c) {
+                continue;
+            }
             if t.h0[pos] <= 0.0 {
                 // Ensure zero placeholder bin doesn't kill the floating parametric yield
-                t.h0[pos] = if denom > 0.0 { denom / t.h0.len() as f64 } else { 1.0 };
-                if t.integral <= 0.0 {
-                    t.integral = t.h0.iter().sum();
+                t.h0[pos] = if denom_hint > 0.0 {
+                    denom_hint / t.h0.len() as f64
+                } else {
+                    1.0
+                };
+                modified = true;
+            }
+            t.err[pos] = 0.0;
+        }
+        if modified && t.integral <= 0.0 {
+            t.integral = t.h0.iter().sum();
+        }
+        old_density_sums.push(if modified { orig_sum } else { None });
+    }
+
+    // Preserve nominal yields of any sibling cells sharing a modified Density template that were
+    // not themselves converted to parametric yields.
+    for (ti, old_sum_opt) in old_density_sums.into_iter().enumerate() {
+        if let Some(old_sum) = old_sum_opt {
+            let t = &model.templates[ti];
+            let new_sum: f64 = t.h0.iter().sum();
+            if old_sum > 0.0 && new_sum > 0.0 && (new_sum - old_sum).abs() > 0.0 {
+                let scale = new_sum / old_sum;
+                for &c in &t.cells {
+                    if !cell_set.contains(&c) {
+                        model.rate[c] *= scale;
+                    }
                 }
             }
-            let new_denom = match t.mode {
-                TemplateMode::Density => t.h0.iter().sum::<f64>(),
-                TemplateMode::Events | TemplateMode::Unnormalized => t.integral,
-            };
-            shape_nominal = if new_denom > 0.0 {
-                t.h0[pos] / new_denom
-            } else {
-                1.0
-            };
-            t.err[pos] = 0.0;
-            break;
         }
     }
-    model.rate[cell] = if shape_nominal > 0.0 {
-        1.0 / shape_nominal
-    } else {
-        1.0
-    };
-    model.rel_err[cell] = 0.0;
+
+    // Pass 2: compute every converted cell's rate from the FINAL template sum/integral.
+    for &cell in cells {
+        let mut shape_nominal = 1.0;
+        for t in &model.templates {
+            if let Some(pos) = t.cells.iter().position(|&c| c == cell) {
+                let final_denom = match t.mode {
+                    TemplateMode::Density => t.h0.iter().sum::<f64>(),
+                    TemplateMode::Events | TemplateMode::Unnormalized => t.integral,
+                };
+                shape_nominal = if final_denom > 0.0 {
+                    t.h0[pos] / final_denom
+                } else {
+                    1.0
+                };
+                break;
+            }
+        }
+        model.rate[cell] = if shape_nominal > 0.0 {
+            1.0 / shape_nominal
+        } else {
+            1.0
+        };
+        model.rel_err[cell] = 0.0;
+    }
+
+    // Pass 3: drop and freeze stale per-process `cell_stats` attached to converted cells, and
+    // recompute `bb[b]` on every touched bin.
+    let mut dropped_stat_params: HashSet<usize> = HashSet::new();
+    for s in &model.cell_stats {
+        if cell_set.contains(&s.cell) {
+            dropped_stat_params.insert(s.param);
+            let nom = s.poisson.unwrap_or(0.0);
+            model.initial[s.param] = nom;
+            model.gobs[s.param] = nom;
+            if !model.constant.contains(&s.param) {
+                model.constant.push(s.param);
+            }
+        }
+    }
+    if !dropped_stat_params.is_empty() {
+        model.cell_stats.retain(|s| !cell_set.contains(&s.cell));
+        model
+            .constraints
+            .retain(|c| !dropped_stat_params.contains(&c.index));
+        model
+            .poisson
+            .retain(|p| !dropped_stat_params.contains(p));
+    }
+
+    let touched_bins: HashSet<usize> = cells.iter().map(|&c| model.cell_bin[c]).collect();
+    for b in touched_bins {
+        if !model.bb[b] {
+            continue;
+        }
+        let has_remaining_mc_err = (0..model.cells.len()).any(|c| {
+            if model.cell_bin[c] != b {
+                return false;
+            }
+            if model.rel_err[c] > 0.0 {
+                return true;
+            }
+            model.templates.iter().any(|t| {
+                t.cells
+                    .iter()
+                    .position(|&tc| tc == c)
+                    .is_some_and(|pos| t.err.get(pos).copied().unwrap_or(0.0) > 0.0)
+            })
+        });
+        if !has_remaining_mc_err {
+            model.bb[b] = false;
+        }
+    }
 }
 
 /// Choose a safe initial value and bounds `[min_yield, hi]` for a floating CR background bin parameter.
@@ -769,23 +861,7 @@ pub fn apply_transfer_factors(
     let base_cells = spec.base_region.resolve_cells(model, &spec.process)?;
     let n_bins = base_cells.len();
 
-    let mut bin_params = Vec::with_capacity(n_bins);
-    for (k, &(bin_idx, cell_idx)) in base_cells.iter().enumerate() {
-        let pname = format!("{}_bin_{k}", spec.param_prefix);
-        let (init, bounds) = initial_and_bounds_for_bin(
-            model.n_obs[bin_idx],
-            nom_yields[cell_idx],
-            spec.min_yield,
-            spec.max_yield_factor,
-        );
-        let (p_idx, _) = ensure_parameter(model, &pname, init, bounds, false, true)?;
-        prepare_parametric_cell(model, cell_idx);
-        model.cell_yield_scale[cell_idx] = YieldScale::Param(p_idx);
-        bin_params.push(pname);
-    }
-
-    let helpers = HashMap::new();
-    let mut linked_cells = 0usize;
+    let mut resolved_targets = Vec::with_capacity(spec.targets.len());
     for (t_idx, target) in spec.targets.iter().enumerate() {
         let proc_name = target.process.as_deref().unwrap_or(&spec.process);
         let target_cells = target.region.resolve_cells(model, proc_name)?;
@@ -802,6 +878,31 @@ pub fn apply_transfer_factors(
                 target.transfer_exprs.len()
             ));
         }
+        resolved_targets.push(target_cells);
+    }
+
+    let mut parametric_cells: Vec<usize> = base_cells.iter().map(|&(_, c)| c).collect();
+    for tc in &resolved_targets {
+        parametric_cells.extend(tc.iter().map(|&(_, c)| c));
+    }
+
+    let mut bin_params = Vec::with_capacity(n_bins);
+    for (k, &(bin_idx, cell_idx)) in base_cells.iter().enumerate() {
+        let pname = format!("{}_bin_{k}", spec.param_prefix);
+        let (init, bounds) = initial_and_bounds_for_bin(
+            model.n_obs[bin_idx],
+            nom_yields[cell_idx],
+            spec.min_yield,
+            spec.max_yield_factor,
+        );
+        let (p_idx, _) = ensure_parameter(model, &pname, init, bounds, false, true)?;
+        model.cell_yield_scale[cell_idx] = YieldScale::Param(p_idx);
+        bin_params.push(pname);
+    }
+
+    let helpers = HashMap::new();
+    let mut linked_cells = 0usize;
+    for (t_idx, (target, target_cells)) in spec.targets.iter().zip(resolved_targets.iter()).enumerate() {
         for (k, &(_bin_idx, cell_idx)) in target_cells.iter().enumerate() {
             let tf_s = if target.transfer_exprs.len() == 1 {
                 &target.transfer_exprs[0]
@@ -817,11 +918,12 @@ pub fn apply_transfer_factors(
                 expr,
                 args,
             )?;
-            prepare_parametric_cell(model, cell_idx);
             model.cell_yield_scale[cell_idx] = scale;
             linked_cells += 1;
         }
     }
+
+    prepare_parametric_cells(model, &parametric_cells);
 
     Ok(TransferSummary {
         n_bins,
@@ -874,6 +976,7 @@ pub fn apply_abcd(model: &mut Model, spec: &AbcdSpec) -> Result<TransferSummary,
     let helpers = HashMap::new();
     let mut bin_params = Vec::with_capacity(3 * n_bins);
     let mut linked_cells = 0usize;
+    let mut parametric_cells = Vec::with_capacity(4 * n_bins);
 
     for k in 0..n_bins {
         let p_cr1 = format!("{}_cr1_bin_{k}", spec.param_prefix);
@@ -892,7 +995,7 @@ pub fn apply_abcd(model: &mut Model, spec: &AbcdSpec) -> Result<TransferSummary,
                 spec.max_yield_factor,
             );
             let (p_idx, _) = ensure_parameter(model, pname, init, bounds, false, true)?;
-            prepare_parametric_cell(model, c_idx);
+            parametric_cells.push(c_idx);
             model.cell_yield_scale[c_idx] = YieldScale::Param(p_idx);
             bin_params.push(pname.clone());
         }
@@ -916,10 +1019,12 @@ pub fn apply_abcd(model: &mut Model, spec: &AbcdSpec) -> Result<TransferSummary,
             args,
         )?;
         let (_sr_b, sr_c) = sr_cells[k];
-        prepare_parametric_cell(model, sr_c);
+        parametric_cells.push(sr_c);
         model.cell_yield_scale[sr_c] = scale;
         linked_cells += 1;
     }
+
+    prepare_parametric_cells(model, &parametric_cells);
 
     Ok(TransferSummary {
         n_bins,

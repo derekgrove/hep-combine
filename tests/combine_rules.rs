@@ -306,9 +306,20 @@ fn a_param_line_on_the_signal_strength_constrains_it() {
     let f = fit(&m, &[], None, &quiet).unwrap();
     assert!(near(f.point[m.index("r")], 0.944191, 2e-5), "{}", f.point[m.index("r")]);
     assert_eq!(model("param_r_none", &one_channel("12", "1.05", "")).r_max, None);
-    for (line, range) in [("r param 1 0.5", "[-1,3]"), ("r param 0 0.5", "[-2,2]"), ("r param 2 0.25", "[1,3]"), ("r param 1 0.5 [0.5,3]", "[0.5,3]")] {
-        let e = combine_fit::read(&card("param_r_range", &one_channel("12", "1.05", &format!("{line}\n")))).unwrap_err().to_string();
-        assert!(e.contains(&format!("the range {range} in Combine")) && e.contains("only a range from 0 is supported yet"), "{line}: {e}");
+    // `REV-PHYS-07.7c`: `r param` with negative or non-zero lower bounds is accepted cleanly.
+    for (line, expected_bounds) in [
+        ("r param 1 0.5", (-1.0, 3.0)),
+        ("r param 0 0.5", (-2.0, 2.0)),
+        ("r param 2 0.25", (1.0, 3.0)),
+        ("r param 1 0.5 [0.5,3]", (0.5, 3.0)),
+    ] {
+        let parsed = combine_fit::read(&card(
+            "param_r_range",
+            &one_channel("12", "1.05", &format!("{line}\n")),
+        ))
+        .unwrap_or_else(|e| panic!("{line} should parse: {e}"));
+        let rp = parsed.params.iter().find(|p| p.name == "r").unwrap();
+        assert_eq!(rp.bounds(), expected_bounds, "{line}");
     }
 }
 

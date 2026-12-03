@@ -1060,8 +1060,17 @@ fn unfolding_scan_lcurve_gcc_nonuniform_widths_and_bias_closure() {
     let r0 = unfold(&base, &UnfoldConfig::new(pois.clone(), RegOrder::Zeroth, Some(0.5)), &combine_fit::quiet).unwrap();
     let r1 = unfold(&base, &UnfoldConfig::new(pois.clone(), RegOrder::First, Some(0.3)), &combine_fit::quiet).unwrap();
     assert!(r0.fit.converged && r1.fit.converged);
-    // Zeroth-order ridge shrinks toward 0
-    assert!(r0.values.iter().sum::<f64>() < scan.unregularized.values.iter().sum::<f64>());
+    // `REV-PHYS-09.1`: Zeroth-order ridge pulls SM-normalized POIs toward 1.0 (not 0.0).
+    let dist_unreg: f64 = scan.unregularized.values.iter().map(|v| (v - 1.0).powi(2)).sum();
+    let dist_r0: f64 = r0.values.iter().map(|v| (v - 1.0).powi(2)).sum();
+    assert!(
+        dist_r0 < dist_unreg,
+        "zeroth-order ridge should pull toward 1.0: dist_r0={dist_r0} vs dist_unreg={dist_unreg}"
+    );
+    assert!(
+        r0.values.iter().sum::<f64>() > scan.unregularized.values.iter().sum::<f64>(),
+        "unregularized sum (3.52 < 4.0) should increase toward 4.0 under ridge toward 1.0"
+    );
 
     // 5. Idempotency of build_unfolding_model
     let m_once = build_unfolding_model(&base, &cfg_reg).unwrap();
