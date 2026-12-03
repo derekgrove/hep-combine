@@ -544,8 +544,9 @@ fn goodness_of_fit_on_data_and_toys() {
 #[test]
 fn refusals_stop_before_any_file() {
     // Wave 2 lifted the legacy Wave 1 refusals on negative `--rMin`/`--setParameterRanges`,
-    // `-M HybridNew`, and `-M MultiDimFit --algo cross`; those are now exercised in `tests/wave2_cli.rs`.
-    let cases: [(&[&str], &str, &str); 31] = [
+    // `-M HybridNew`, and `-M MultiDimFit --algo cross`; Wave 4 lifted `--algo KS` and semantic
+    // `--X-rtd OPTIMIZE_BOUNDS=0` / `UNBOUND_GAUSSIANS=1` (exercised in `tests/wave4_cli.rs`).
+    let cases: [(&[&str], &str, &str); 29] = [
         (&["-M", "AsymptoticLimits", "--frobnicate"], "counting.txt", "--frobnicate: not supported"),
         (&["-M", "AsymptoticLimits", "-t", "5"], "counting.txt", "AsymptoticLimits with -t 5: not supported yet"),
         (&["-M", "AsymptoticLimits", "--rule", "CLsplusb"], "counting.txt", "CLsplusb"),
@@ -566,7 +567,6 @@ fn refusals_stop_before_any_file() {
         // a plain histogram ROOT file with no RooWorkspace key still stops before writing any file.
         (&["-M", "AsymptoticLimits"], "shapes.root", "no RooWorkspace"),
         (&["-M", "MultiDimFit", "--algo", "grid3x3"], "counting.txt", "MultiDimFit --algo grid3x3: not supported yet"),
-        (&["-M", "GoodnessOfFit", "--algo", "KS"], "counting.txt", "only saturated is supported"),
         // boost's parser, which Combine reads its command line with: an option once, no value on a flag, a bool
         (&["-M", "Significance", "--rMax", "5", "--rMax", "6"], "counting.txt", "option '--rMax' cannot be specified more than once"),
         (&["-M", "FitDiagnostics", "--saveShapes", "--saveShapes"], "counting.txt", "option '--saveShapes' cannot be specified more than once"),
@@ -577,7 +577,6 @@ fn refusals_stop_before_any_file() {
         (&["-M", "FitDiagnostics", "--robustHesse", "2"], "counting.txt", "the argument ('2') for option '--robustHesse' is invalid. Valid choices are 'on|off', 'yes|no', '1|0' and 'true|false'"),
         (&["-M", "MultiDimFit", "--algorithm", "singles"], "counting.txt", "unrecognised option '--algorithm' (-M MultiDimFit takes --algo)"),
         // what Combine takes and this tool cannot do is said, not passed over
-        (&["-M", "FitDiagnostics", "--X-rtd", "OPTIMIZE_BOUNDS=0"], "counting.txt", "--X-rtd OPTIMIZE_BOUNDS=0: not supported; it may change what Combine computes, and is not ignored"),
         (&["-M", "MultiDimFit", "--algo", "grid", "--saveFitResult"], "counting.txt", "--saveFitResult: not supported; stopping rather than ignoring it"),
         (&["-M", "Significance", "--setParameters", "lumi=nan"], "counting.txt", "--setParameters lumi=nan: not a number"),
         (&["-M", "Significance", "--setParameters", "lumi=1:asym=1"], "counting.txt", "--setParameters lumi=1:asym=1: not a number (the pairs are separated by commas)"),
@@ -1408,10 +1407,10 @@ fn a_defines_value_is_what_atoi_reads() {
     }
     assert_eq!(upper("atoi-last", &["--X-rtd", "MINIMIZER_no_analytic=1x", "--X-rtd", "MINIMIZER_no_analytic=x1"]), off);
     assert_eq!(upper("atoi-last-on", &["--X-rtd", "MINIMIZER_no_analytic=x1", "--X-rtd", "MINIMIZER_no_analytic=1x"]), on);
-    // OPTIMIZE_BOUNDS is on unless it is set to 0, and off it is not supported: `=1.5` is on, `=0x1` is 0
+    // OPTIMIZE_BOUNDS=1.5 parses as on via atoi; ADDNLL_ROOREALSUM_KEEPZEROS=0x1 parses as 0 via atoi and is refused
     assert_eq!(upper("atoi-bounds", &["--X-rtd", "OPTIMIZE_BOUNDS=1.5"]), off);
-    let stderr = refused("atoi-bounds-off", &["-M", "FitDiagnostics", "--X-rtd", "OPTIMIZE_BOUNDS=0x1"], &text);
-    assert!(stderr.contains("--X-rtd OPTIMIZE_BOUNDS=0x1: not supported"), "{stderr}");
+    let stderr = refused("atoi-keepzeros-off", &["-M", "FitDiagnostics", "--X-rtd", "ADDNLL_ROOREALSUM_KEEPZEROS=0x1"], &text);
+    assert!(stderr.contains("--X-rtd ADDNLL_ROOREALSUM_KEEPZEROS=0x1: not supported"), "{stderr}");
 }
 
 /// A runtime define that leaves Combine as it is without the option is taken, and one that may change what Combine
@@ -1460,11 +1459,10 @@ fn a_define_is_taken_where_it_leaves_combine_as_it_is() {
     for (i, defines) in taken.iter().enumerate() {
         assert_eq!(significance(&format!("define-taken-{i}"), defines), plain, "{defines:?}");
     }
-    let stops: [(&[&str], &str); 11] = [
-        (&["UNBOUND_GAUSSIANS"], "UNBOUND_GAUSSIANS"),
+    // Wave 4 supports semantic `OPTIMIZE_BOUNDS=0` and `UNBOUND_GAUSSIANS=1`; unknown/unsupported defines still stop.
+    let stops: [(&[&str], &str); 9] = [
         (&["FOO=0", "FOO=1"], "FOO=1"),
         (&["FOO=1", "MINIMIZER_analytic", "FOO=2"], "FOO=2"),
-        (&["OPTIMIZE_BOUNDS=1", "OPTIMIZE_BOUNDS=0"], "OPTIMIZE_BOUNDS=0"),
         (&["ADDNLL_ROOREALSUM_BASICINT=0"], "ADDNLL_ROOREALSUM_BASICINT=0"),
         (&["ADDNLL_ROOREALSUM_BASICINT=-1"], "ADDNLL_ROOREALSUM_BASICINT=-1"),
         (&["ADDNLL_ROOREALSUM_BASICINT=0x1"], "ADDNLL_ROOREALSUM_BASICINT=0x1"),
@@ -1479,12 +1477,12 @@ fn a_define_is_taken_where_it_leaves_combine_as_it_is() {
         assert_eq!(stderr.trim_end(), format!("combine: --X-rtd {said}: not supported; it may change what Combine computes, and is not ignored"), "{defines:?}");
     }
     // of two refusals the one that stands first on the line is said, and a define stands where it was last given
-    // (Wave 2: uses `--cl nan` instead of `--rMin -1` since negative `--rMin` is now supported)
+    // (Wave 4: uses unknown define `FOO` alongside `--cl nan` since `UNBOUND_GAUSSIANS` is now supported)
     let first: [(&[&str], &str); 4] = [
-        (&["--X-rtd", "UNBOUND_GAUSSIANS", "--cl", "nan"], "--X-rtd UNBOUND_GAUSSIANS: not supported"),
-        (&["--cl", "nan", "--X-rtd", "UNBOUND_GAUSSIANS"], "--cl nan: not a number"),
-        (&["--X-rtd", "UNBOUND_GAUSSIANS=0", "--cl", "nan", "--X-rtd", "UNBOUND_GAUSSIANS"], "--cl nan: not a number"),
-        (&["--X-rtd", "UNBOUND_GAUSSIANS", "--cl", "nan", "--X-rtd", "UNBOUND_GAUSSIANS=0"], "--cl nan: not a number"),
+        (&["--X-rtd", "FOO", "--cl", "nan"], "--X-rtd FOO: not supported"),
+        (&["--cl", "nan", "--X-rtd", "FOO"], "--cl nan: not a number"),
+        (&["--X-rtd", "FOO=0", "--cl", "nan", "--X-rtd", "FOO"], "--cl nan: not a number"),
+        (&["--X-rtd", "FOO", "--cl", "nan", "--X-rtd", "FOO=0"], "--cl nan: not a number"),
     ];
     for (i, (flags, said)) in first.iter().enumerate() {
         let args: Vec<&str> = ["-M", "Significance"].iter().chain(*flags).copied().collect();
@@ -1627,15 +1625,14 @@ fn the_names_of_combines_minimisers() {
     assert!(stderr.contains("the argument ('x') for option '--toys' is invalid") && !stderr.contains("minimizer"), "{stderr}");
     // What Combine reads and this tool refuses is no stop of Combine's: Combine goes on to its minimisers' names
     // and stops there, and so does the run here, with those words (it stopped on its own refusal, first on the line).
-    // Wave 2: negative `--rMin` is now supported, so it is no longer in `own`.
-    let own: [(&[&str], &str); 8] = [
+    // Wave 2: negative `--rMin` is now supported; Wave 4: `OPTIMIZE_BOUNDS=0` is now supported.
+    let own: [(&[&str], &str); 7] = [
         (&["--rMin", "5", "--rMax", "1"], "--rMax 1: not above the lower end of r's range, 5"),
         (&["--setParameters", "lumi"], "--setParameters lumi: expected name=value"),
         (&["--setParameterRanges", "lumi"], "--setParameterRanges lumi: expected name=lo,hi"),
         (&["--cl", "nan"], "--cl nan: not a number"),
         (&["-m", "inf"], "-m inf: not a number"),
         (&["--X-rtd", "FOO"], "--X-rtd FOO: not supported"),
-        (&["--X-rtd", "OPTIMIZE_BOUNDS=0"], "--X-rtd OPTIMIZE_BOUNDS=0: not supported"),
         (&["--cminDefaultMinimizerTolerance", "nan"], "--cminDefaultMinimizerTolerance nan: not a number"),
     ];
     for (i, (flags, said)) in own.iter().enumerate() {
@@ -1832,8 +1829,8 @@ fn combines_stops_come_in_its_order() {
         assert!(stderr.starts_with(&format!("combine: {said}")), "{flags:?}: {stderr}");
     }
     // alone, the algorithms Combine has and this tool does not are refused where the method runs
+    // (Wave 4 supports GoodnessOfFit `--algo KS` and `--algo AD`, tested in `tests/wave4_cli.rs`)
     assert!(refused("order-grid3x3", &["-M", "MultiDimFit", "--algo", "grid3x3"], &text).contains("MultiDimFit --algo grid3x3: not supported yet (none, singles, grid, cross, contour2d, random, fixed, fromfile, impact, mus)"));
-    assert!(refused("order-ks", &["-M", "GoodnessOfFit", "--algo", "KS"], &text).contains("only saturated is supported"));
     // without a datacard: the method first, then the datacard, then the minimisers
     let no_card = |args: &[&str]| -> String {
         let out = Command::new(env!("CARGO_BIN_EXE_combine-fit")).arg("combine").args(args).output().unwrap();

@@ -25,7 +25,7 @@
 //! combine-fit scan            <card> [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC]
 //!                             [--points 50] [--r-min X] [--r-max Y] [--breakdown grp1,grp2,...] [--out scan.pdf] [--json scan.json] [--mass M]
 //! combine-fit plot-scan       <scan.json> --out FILE [--breakdown label=file.json] [--title TEXT]
-//! combine-fit gof             <card> [--toys 200] [--seed 1] [--mass M] [--json gof.json] [--plot gof.pdf]
+//! combine-fit gof             <card> [--algo saturated|ks|ad] [--toys 200] [--seed 1] [--mass M] [--json gof.json] [--plot gof.pdf]
 //! combine-fit plot-gof        <gof.json> --out FILE [--mass M] [--title TEXT]
 //! combine-fit plot-limits     <limits.json> --out FILE [--xsec xsec.csv] [--process TChiWZ] [--bands] [--expected-only]
 //! combine-fit unfold          <card> --pois p1,p2,... [--order 0|1|2] [--delta D] [--scan-deltas d1,d2,...]
@@ -52,6 +52,16 @@
 //! combine-fit bias-study      <file> [--ws NAME] [--data NAME] [--poi NAME] [--toys N] [--inject 0,1]
 //!                             [--truth LIST] [--fit-fixed] [--fix p=v] [--strategy auto|exhaustive|coord|bnb]
 //!                             [--seed S] [--threshold 0.14] [--mass M] [--json OUT] [--plot OUT]
+//! combine-fit krylov-fit      <card> [--fix p=v] [--tol T] [--max-iter N] [--r-min X] [--r-max X] [--mass M] [--json OUT]
+//! combine-fit global-impacts  <card> [--poi NAME] [--groups groups.toml] [--krylov] [--mass M] [--json OUT]
+//! combine-fit hs3             <input> [--to-hs3 OUT] [--to-pyhf OUT] [--patch FILE] [--name NAME] [--fit] [--limits] [--mass M] [--json OUT]
+//! combine-fit simplified      <input> [--toys N] [--seed S] [--json OUT] [--mode sl1|sl2] [--fit] [--limits] [--significance] [--mass M]
+//! combine-fit bayesian        <card> [--method simple|toymc|mcmc|hmc] [--prior flat|jeffreys|log-uniform]
+//!                             [--interval upper|central|hpd] [--cl 0.95] [--chains N] [--samples N] [--burn-in N]
+//!                             [--toys N] [--seed S] [--r-min X] [--r-max X] [--mass M] [--json OUT] [--chains-json OUT]
+//! combine-fit ccc             <card> [--group NAME=PAT] [--r-min X] [--r-max X] [--fixed-r X] [--mass M] [--json OUT]
+//! combine-fit html-report     <card> --out report.html [--mode report|datacard|covariance] [--title T] [--mass M]
+//! combine-fit prune-card      <card> [--out pruned.txt] [--min-lnn 0.005] [--drop-zero-bkg] [--csv OUT] [--json OUT]
 //! combine-fit combine         -M <method> <card|ws> [combine's flags]
 //! ```
 
@@ -90,7 +100,7 @@ usage: combine-fit <command> <card> [options]
                               [--points 50] [--r-min X] [--r-max Y] [--breakdown grp1,grp2,...]
                               [--out scan.pdf] [--json scan.json] [--mass M]
   combine-fit plot-scan       <scan.json> --out FILE [--breakdown label=file.json] [--title TEXT]
-  combine-fit gof             <card> [--toys 200] [--seed 1] [--mass M] [--json gof.json] [--plot gof.pdf]
+  combine-fit gof             <card> [--algo saturated|ks|ad] [--toys 200] [--seed 1] [--mass M] [--json gof.json] [--plot gof.pdf]
   combine-fit plot-gof        <gof.json> --out FILE [--mass M] [--title TEXT]
   combine-fit plot-limits     <limits.json> --out FILE [--xsec xsec.csv] [--br 1] [--process TChiWZ] [--bands]
                               [--expected-only] [--lumi TEXT] [--note TEXT]
@@ -118,6 +128,16 @@ usage: combine-fit <command> <card> [options]
   combine-fit bias-study      <file> [--ws NAME] [--data NAME] [--poi NAME] [--toys N] [--inject 0,1]
                               [--truth LIST] [--fit-fixed] [--fix p=v] [--strategy auto|exhaustive|coord|bnb]
                               [--seed S] [--threshold 0.14] [--mass M] [--json OUT] [--plot OUT]
+  combine-fit krylov-fit      <card> [--fix p=v] [--tol T] [--max-iter N] [--r-min X] [--r-max X] [--mass M] [--json OUT]
+  combine-fit global-impacts  <card> [--poi NAME] [--groups groups.toml] [--krylov] [--mass M] [--json OUT]
+  combine-fit hs3             <input> [--to-hs3 OUT] [--to-pyhf OUT] [--patch FILE] [--name NAME] [--fit] [--limits] [--mass M] [--json OUT]
+  combine-fit simplified      <input> [--toys N] [--seed S] [--json OUT] [--mode sl1|sl2] [--fit] [--limits] [--significance] [--mass M]
+  combine-fit bayesian        <card> [--method simple|toymc|mcmc|hmc] [--prior flat|jeffreys|log-uniform]
+                              [--interval upper|central|hpd] [--cl 0.95] [--chains N] [--samples N] [--burn-in N]
+                              [--toys N] [--seed S] [--r-min X] [--r-max X] [--mass M] [--json OUT] [--chains-json OUT]
+  combine-fit ccc             <card> [--group NAME=PAT] [--r-min X] [--r-max X] [--fixed-r X] [--mass M] [--json OUT]
+  combine-fit html-report     <card> --out report.html [--mode report|datacard|covariance] [--title T] [--mass M]
+  combine-fit prune-card      <card> [--out pruned.txt] [--min-lnn 0.005] [--drop-zero-bkg] [--csv OUT] [--json OUT]
 
 options:
   --mass M            value of $MASS in shapes lines (default 120; also mass key for plot-gof)
@@ -218,10 +238,31 @@ options:
   --inject LIST       bias-study: comma-separated injected signal strengths (default 0,1)
   --truth LIST        bias-study: comma-separated truth PDF indices or names (default: all active combos)
   --fit-fixed         bias-study: also fit every fixed candidate combo alongside the discrete envelope
-  --threshold VAL     bias-study: |median pull| pass threshold (default 0.14)";
+  --threshold VAL     bias-study: |median pull| pass threshold (default 0.14)
+  --tol T             krylov-fit: stopping EDM tolerance (default 1e-6)
+  --max-iter N        krylov-fit: maximum outer trust-region Newton-CG iterations (default 100)
+  --krylov            global-impacts: use matrix-free Krylov fit & single PCG adjoint solve
+  --to-hs3 FILE       hs3: export model to binned HS3 v0.2 JSON
+  --to-pyhf FILE      hs3: export model to ATLAS/HEPData pyhf v1.0.0 JSON
+  --patch FILE        hs3: apply RFC 6902 JSON patch or patchset to a pyhf workspace
+  --fit               hs3, simplified: run maximum-likelihood fit
+  --limits            hs3, simplified: compute asymptotic CLs upper limits
+  --significance      simplified: compute asymptotic discovery significance
+  --method M          bayesian: simple, toymc, mcmc (MH), or hmc (preconditioned HMC, default)
+  --prior P           bayesian: flat (default), jeffreys, or log-uniform
+  --interval I        bayesian: upper (default), central, or hpd
+  --chains N          bayesian: number of parallel MCMC/HMC chains (default 4)
+  --samples N         bayesian: retained samples per chain (default 2000)
+  --burn-in N         bayesian: warmup/burn-in steps per chain (default 500)
+  --chains-json FILE  bayesian: write per-chain diagnostic JSON (debugChains.py replacement)
+  --group SPEC        ccc: channel grouping NAME=PATTERN or PATTERN (repeatable)
+  --fixed-r X         ccc: hold nominal common signal strength fixed at X
+  --min-lnn X         prune-card: drop lnN entries with max(|kappa - 1|) < X (default 0.005)
+  --drop-zero-bkg     prune-card: drop zero-rate background cells
+  --csv FILE          prune-card: write tidy per-(channel, process) CSV table";
 
 /// The commands, and the options each takes: (name, takes a value).
-const COMMANDS: [(&str, &[(&str, bool)]); 30] = [
+const COMMANDS: [(&str, &[(&str, bool)]); 38] = [
     ("summary", &[("--mass", true)]),
     ("lint", &[("--mass", true), ("--max-kappa", true)]),
     (
@@ -414,6 +455,7 @@ const COMMANDS: [(&str, &[(&str, bool)]); 30] = [
     (
         "gof",
         &[
+            ("--algo", true),
             ("--toys", true),
             ("--seed", true),
             ("--mass", true),
@@ -620,6 +662,103 @@ const COMMANDS: [(&str, &[(&str, bool)]); 30] = [
             ("--plot", true),
         ],
     ),
+    (
+        "krylov-fit",
+        &[
+            ("--fix", true),
+            ("--tol", true),
+            ("--max-iter", true),
+            ("--r-min", true),
+            ("--r-max", true),
+            ("--mass", true),
+            ("--json", true),
+        ],
+    ),
+    (
+        "global-impacts",
+        &[
+            ("--poi", true),
+            ("--groups", true),
+            ("--krylov", false),
+            ("--mass", true),
+            ("--json", true),
+        ],
+    ),
+    (
+        "hs3",
+        &[
+            ("--to-hs3", true),
+            ("--to-pyhf", true),
+            ("--patch", true),
+            ("--name", true),
+            ("--fit", false),
+            ("--limits", false),
+            ("--mass", true),
+            ("--json", true),
+        ],
+    ),
+    (
+        "simplified",
+        &[
+            ("--toys", true),
+            ("--seed", true),
+            ("--json", true),
+            ("--mode", true),
+            ("--fit", false),
+            ("--limits", false),
+            ("--significance", false),
+            ("--mass", true),
+        ],
+    ),
+    (
+        "bayesian",
+        &[
+            ("--method", true),
+            ("--prior", true),
+            ("--interval", true),
+            ("--cl", true),
+            ("--chains", true),
+            ("--samples", true),
+            ("--burn-in", true),
+            ("--toys", true),
+            ("--seed", true),
+            ("--r-min", true),
+            ("--r-max", true),
+            ("--mass", true),
+            ("--json", true),
+            ("--chains-json", true),
+        ],
+    ),
+    (
+        "ccc",
+        &[
+            ("--group", true),
+            ("--r-min", true),
+            ("--r-max", true),
+            ("--fixed-r", true),
+            ("--mass", true),
+            ("--json", true),
+        ],
+    ),
+    (
+        "html-report",
+        &[
+            ("--out", true),
+            ("--mode", true),
+            ("--title", true),
+            ("--mass", true),
+        ],
+    ),
+    (
+        "prune-card",
+        &[
+            ("--out", true),
+            ("--min-lnn", true),
+            ("--drop-zero-bkg", false),
+            ("--csv", true),
+            ("--json", true),
+        ],
+    ),
 ];
 
 /// The command line, read: the command, its positional arguments, its options (in order) and its flags.
@@ -734,6 +873,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         "plot-gof",
         "toys",
         "batch-script",
+        "html-report",
     ] {
         if command == required && args.get("--out").is_none() {
             return Err(format!("{command}: --out is required"));
@@ -929,6 +1069,14 @@ fn run(args: &Args) -> Result<u8, String> {
         "parametric-fit" => parametric_fit_cmd(args),
         "envelope-scan" => envelope_scan_cmd(args),
         "bias-study" => bias_study_cmd(args),
+        "krylov-fit" => krylov_fit_cmd(args),
+        "global-impacts" => global_impacts_cmd(args),
+        "hs3" => hs3_cmd(args),
+        "simplified" => simplified_cmd(args),
+        "bayesian" => bayesian_cmd(args),
+        "ccc" => ccc_cmd(args),
+        "html-report" => html_report_cmd(args),
+        "prune-card" => prune_card_cmd(args),
         _ => fit(args),
     }
 }
@@ -1817,19 +1965,54 @@ fn plot_scan_cmd(_: &Args) -> Result<u8, String> {
     Err("plot-scan: combine-fit was built without the plots feature".into())
 }
 
-/// `combine-fit gof <card> [--toys 200] [--seed 1] [--mass M] [--json gof.json] [--plot gof.pdf]`
+/// `combine-fit gof <card> [--algo saturated|ks|ad] [--toys 200] [--seed 1] [--mass M] [--json gof.json] [--plot gof.pdf]`
 fn gof_cmd(args: &Args) -> Result<u8, String> {
-    let (_, model) = combine_fit::load(args.card(), args.mass(), &combine_fit::print)?;
+    let model = load_binned_model(args.card(), args.mass(), &combine_fit::print)?;
+    let algo_raw = args.get("--algo").unwrap_or("saturated");
     let toys: usize = args.number("--toys", 200usize)?;
     let seed: u64 = args.number("--seed", 1u64)?;
     let mass: f64 = args
         .mass()
         .parse()
         .map_err(|_| format!("--mass: not a valid number: {}", args.mass()))?;
-    let summary = combine_fit::combine_cli::saturated_gof(&model, toys, seed, mass)?;
+    let (summary, extra_json) = if algo_raw.eq_ignore_ascii_case("saturated") {
+        let s = combine_fit::combine_cli::saturated_gof(&model, toys, seed, mass)?;
+        (s, None)
+    } else {
+        let algo = parse_native_gof_algo(algo_raw)?;
+        let opts = combine_fit::gof_extra::GofExtraOptions {
+            n_toys: toys,
+            seed,
+            toy_mode: combine_fit::toys::ToyMode::Frequentist,
+            fixed_r: None,
+            fit_toys: true,
+            mass,
+        };
+        let extra = combine_fit::gof_extra::run_gof_extra(&model, algo, &opts, &combine_fit::print)?;
+        let s = extra.to_gof_summary();
+        for ch in &extra.observed.channels {
+            if ch.empty {
+                println!("  channel {:20}: empty (0 events)", ch.channel);
+            } else {
+                println!(
+                    "  channel {:20}: {} = {} (n_obs = {}, n_exp = {})",
+                    ch.channel,
+                    algo.as_str(),
+                    combine_fit::pyfmt::g(ch.statistic, 6),
+                    combine_fit::pyfmt::g(ch.n_obs_total, 6),
+                    combine_fit::pyfmt::g(ch.n_exp_total, 6),
+                );
+            }
+        }
+        (s, Some(extra.to_json()))
+    };
     println!("{}", summary.summary_line());
     if let Some(path) = args.get("--json") {
-        summary.write_json(Path::new(path))?;
+        if let Some(val) = extra_json {
+            write_json_with_dirs(Path::new(path), &val)?;
+        } else {
+            summary.write_json(Path::new(path))?;
+        }
         println!("wrote {path}");
     }
     if let Some(plot_path) = args.get("--plot") {
@@ -3556,6 +3739,998 @@ fn bias_study_cmd(args: &Args) -> Result<u8, String> {
     Ok(0)
 }
 
+// ============================================================================
+// Wave 4 Flagship Native Commands (G3.02-G3.07, G4.01-G4.05)
+// ============================================================================
+
+/// Ensure parent directories exist and write a pretty JSON payload.
+fn write_json_with_dirs(path: &Path, value: &Value) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    write_json(path, value)
+}
+
+/// Ensure parent directories exist and write raw UTF-8 text.
+fn write_text_with_dirs(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Load a binned [`combine_fit::Model`] from a datacard `.txt`, `pyhf` JSON, or binned HS3 `v0.2` JSON.
+fn load_binned_model(path: &str, mass: &str, log: &dyn Fn(&str)) -> Result<combine_fit::Model, String> {
+    let p = Path::new(path);
+    match combine_fit::combine_cli::detect_binned_json(p) {
+        Some(combine_fit::combine_cli::BinnedJsonKind::Pyhf) => {
+            let text = std::fs::read_to_string(p).map_err(|e| format!("{path}: {e}"))?;
+            combine_fit::hs3::import_pyhf_json(&text)
+        }
+        Some(combine_fit::combine_cli::BinnedJsonKind::BinnedHs3) => {
+            let text = std::fs::read_to_string(p).map_err(|e| format!("{path}: {e}"))?;
+            combine_fit::hs3::import_model_from_hs3_json(&text)
+        }
+        None => Ok(combine_fit::load(path, mass, log)?.1),
+    }
+}
+
+/// Parse a native GoF non-saturated algorithm (`ks` / `ad` and full names).
+fn parse_native_gof_algo(raw: &str) -> Result<combine_fit::gof_extra::GofAlgorithm, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ks" | "kolmogorov" | "kolmogorovsmirnov" | "kolmogorov-smirnov" | "kolmogorov_smirnov" => {
+            Ok(combine_fit::gof_extra::GofAlgorithm::KolmogorovSmirnov)
+        }
+        "ad" | "anderson" | "andersondarling" | "anderson-darling" | "anderson_darling" => {
+            Ok(combine_fit::gof_extra::GofAlgorithm::AndersonDarling)
+        }
+        other => Err(format!(
+            "gof --algo '{other}': expected saturated, ks, or ad"
+        )),
+    }
+}
+
+/// Parse nuisance group definitions from a TOML file (`[[group]]` array, `[groups]` table,
+/// or top-level `name = [patterns...]`), expanding glob patterns against `model.names` and
+/// Barlow–Beeston-lite `prop_bin*` parameter names, and merge into `model.groups`.
+fn load_nuisance_groups_toml(
+    path: &str,
+    model: &mut combine_fit::Model,
+) -> Result<(), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let table: toml::Table = text.parse().map_err(|e| format!("{path}: {e}"))?;
+
+    let mut all_candidates: Vec<String> = model.names.clone();
+    for b in 0..model.bins.len() {
+        if model.bb[b] {
+            if let Some(bb_name) = model.bb_names.get(b) {
+                if !bb_name.is_empty() {
+                    all_candidates.push(bb_name.clone());
+                }
+            }
+        }
+    }
+
+    let expand = |patterns: &[String], excludes: &[String]| -> Vec<String> {
+        let mut out = Vec::new();
+        for cand in &all_candidates {
+            let inc = patterns.iter().any(|p| combine_fit::datacard::matches(p, cand));
+            let exc = excludes.iter().any(|p| combine_fit::datacard::matches(p, cand));
+            if inc && !exc && !out.contains(cand) {
+                out.push(cand.clone());
+            }
+        }
+        // Keep literal names even if not matched above (e.g. formula constraints).
+        for p in patterns {
+            if !p.contains('*') && !p.contains('?') && !out.contains(p) {
+                out.push(p.clone());
+            }
+        }
+        out
+    };
+
+    let mut parsed: Vec<(String, Vec<String>)> = Vec::new();
+    if let Some(list) = table.get("group").and_then(|v| v.as_array()) {
+        for entry in list {
+            let name = entry
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("{path}: [[group]] entry missing 'name'"))?;
+            let read_arr = |keys: &[&str]| -> Vec<String> {
+                keys.iter()
+                    .find_map(|k| entry.get(*k))
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let include = read_arr(&["members", "nuisances", "params", "include"]);
+            let exclude = read_arr(&["exclude"]);
+            parsed.push((name.to_string(), expand(&include, &exclude)));
+        }
+    } else if let Some(sub) = table.get("groups").and_then(|v| v.as_table()) {
+        for (gname, val) in sub {
+            let arr = val
+                .as_array()
+                .ok_or_else(|| format!("{path}: groups.{gname} must be an array of strings"))?;
+            let patterns: Vec<String> = arr
+                .iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect();
+            parsed.push((gname.clone(), expand(&patterns, &[])));
+        }
+    } else {
+        for (gname, val) in &table {
+            if let Some(arr) = val.as_array() {
+                let patterns: Vec<String> = arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect();
+                parsed.push((gname.clone(), expand(&patterns, &[])));
+            }
+        }
+    }
+
+    for (gname, members) in parsed {
+        if let Some(existing) = model.groups.iter_mut().find(|(n, _)| *n == gname) {
+            existing.1 = members;
+        } else {
+            model.groups.push((gname, members));
+        }
+    }
+    Ok(())
+}
+
+/// `combine-fit krylov-fit <card> [--fix p=v] [--tol T] [--max-iter N] [--r-min X] [--r-max X] [--mass M] [--json OUT]`
+fn krylov_fit_cmd(args: &Args) -> Result<u8, String> {
+    let mut model = load_binned_model(args.card(), args.mass(), &combine_fit::print)?;
+    apply_native_poi_bounds(&mut model, args)?;
+    let mut fixed = Vec::new();
+    for item in args.all("--fix") {
+        let (n, v) = item
+            .split_once('=')
+            .ok_or_else(|| format!("--fix wants name=value, got {item}"))?;
+        let v: f64 = v
+            .parse()
+            .map_err(|_| format!("--fix {n}: not a number: {v}"))?;
+        fixed.push((n.to_string(), v));
+    }
+    let tol: f64 = args.number("--tol", 1e-6f64)?;
+    let max_outer_iter: usize = args.number("--max-iter", 100usize)?;
+    let opts = combine_fit::krylov::KrylovOptions {
+        tolerance: tol,
+        max_outer_iter,
+        ..combine_fit::krylov::KrylovOptions::default()
+    };
+    let res = combine_fit::krylov::fit_krylov(&model, &fixed, None, &opts, &combine_fit::print)?;
+    println!(
+        "\nKrylov TRON Newton-CG fit: {} (NLL = {}, EDM = {}, |g_proj| = {}, iters = {}, HVPs = {}, {:.3}s)",
+        if res.converged { "converged" } else { "not converged" },
+        combine_fit::pyfmt::g(res.nll, 8),
+        combine_fit::pyfmt::g(res.edm, 4),
+        combine_fit::pyfmt::g(res.grad_norm, 4),
+        res.outer_iters,
+        res.total_hvps,
+        res.seconds,
+    );
+    if !res.poi_errors.is_empty() {
+        println!("POIs (matrix-free PCG errors):");
+        for (pname, err) in &res.poi_errors {
+            let val = res.value(pname).unwrap_or_else(|| {
+                model
+                    .names
+                    .iter()
+                    .position(|n| n == pname)
+                    .map_or(f64::NAN, |k| res.point[k])
+            });
+            println!("  {:24} {:+12.6} +/- {:.6}", pname, val, err);
+        }
+    }
+    let show = res.names.len().min(30);
+    if show > 0 {
+        println!("Free parameters (showing {show} of {}):", res.names.len());
+        for i in 0..show {
+            println!("  {:32} {:+12.6}", res.names[i], res.values[i]);
+        }
+    }
+    if let Some(json_out) = args.get("--json") {
+        let mut params_map = Map::new();
+        for (name, &val) in res.names.iter().zip(&res.values) {
+            params_map.insert(name.clone(), json!(val));
+        }
+        let mut poi_errs = Map::new();
+        for (name, err) in &res.poi_errors {
+            let val = res.value(name).unwrap_or_else(|| {
+                model
+                    .names
+                    .iter()
+                    .position(|n| n == name)
+                    .map_or(f64::NAN, |k| res.point[k])
+            });
+            poi_errs.insert(name.clone(), json!({"value": val, "error": *err}));
+        }
+        let fixed_map: Map<String, Value> =
+            fixed.iter().map(|(n, v)| (n.clone(), json!(v))).collect();
+        let payload = json!({
+            "card": args.card(),
+            "converged": res.converged,
+            "message": res.message,
+            "nll": res.nll,
+            "edm": res.edm,
+            "grad_norm": res.grad_norm,
+            "outer_iters": res.outer_iters,
+            "total_hvps": res.total_hvps,
+            "seconds": res.seconds,
+            "fixed": fixed_map,
+            "at_bound": res.at_bound,
+            "pois": poi_errs,
+            "parameters": params_map,
+        });
+        write_json_with_dirs(Path::new(json_out), &payload)?;
+        println!("wrote {json_out}");
+    }
+    Ok(if res.converged { 0 } else { 2 })
+}
+
+/// `combine-fit global-impacts <card> [--poi NAME] [--groups groups.toml] [--krylov] [--mass M] [--json OUT]`
+fn global_impacts_cmd(args: &Args) -> Result<u8, String> {
+    let mut model = load_binned_model(args.card(), args.mass(), &combine_fit::print)?;
+    if let Some(groups_file) = args.get("--groups") {
+        load_nuisance_groups_toml(groups_file, &mut model)?;
+    }
+    let poi = args
+        .get("--poi")
+        .map(String::from)
+        .unwrap_or_else(|| model.poi.clone());
+    let has_masked = model.channel_mask.iter().any(|&m| m);
+
+    let (impacts, masked_prop) = if args.flag("--krylov") {
+        let kfit = combine_fit::krylov::fit_krylov(
+            &model,
+            &[],
+            None,
+            &combine_fit::krylov::KrylovOptions::default(),
+            &combine_fit::print,
+        )?;
+        let imp = combine_fit::global_impacts::global_observable_impacts_from_krylov(
+            &model, &kfit, &poi,
+        )?;
+        let mp = if has_masked {
+            let fixed: Vec<usize> = (0..model.names.len())
+                .filter(|&k| {
+                    !kfit.names.contains(&model.names[k]) || kfit.at_bound.contains(&model.names[k])
+                })
+                .collect();
+            combine_fit::global_impacts::propagate_all_masked_channels(
+                &model,
+                &kfit.point,
+                &fixed,
+                None,
+            )
+            .ok()
+        } else {
+            None
+        };
+        (imp, mp)
+    } else {
+        let fres = combine_fit::fit(&model, &[], None, &combine_fit::print)?;
+        let imp = combine_fit::global_impacts::global_observable_impacts_from_fit(
+            &model, &fres, &poi,
+        )?;
+        let mp = if has_masked {
+            let fixed: Vec<usize> = (0..model.names.len())
+                .filter(|&k| {
+                    !fres.names.contains(&model.names[k]) || fres.at_bound.contains(&model.names[k])
+                })
+                .collect();
+            let cov = combine_fit::diagnostics::full_covariance(&model, &fres);
+            let cov_opt = cov.iter().all(|v| v.is_finite()).then_some(&cov);
+            combine_fit::global_impacts::propagate_all_masked_channels(
+                &model,
+                &fres.point,
+                &fixed,
+                cov_opt,
+            )
+            .ok()
+        } else {
+            None
+        };
+        (imp, mp)
+    };
+
+    println!("\n{}", impacts.summary_table(Some(30)));
+    if let Some(mp) = &masked_prop {
+        println!(
+            "Propagated {} masked-channel observables.",
+            mp.observables.len()
+        );
+    }
+    if let Some(json_out) = args.get("--json") {
+        let mut payload = impacts.to_json();
+        if let (Some(obj), Some(mp)) = (payload.as_object_mut(), &masked_prop) {
+            obj.insert("masked_channels".into(), mp.to_json());
+        }
+        write_json_with_dirs(Path::new(json_out), &payload)?;
+        println!("wrote {json_out}");
+    }
+    Ok(0)
+}
+
+/// `combine-fit hs3 <input> [--to-hs3 OUT] [--to-pyhf OUT] [--patch FILE] [--name NAME] [--fit] [--limits] [--mass M] [--json OUT]`
+fn hs3_cmd(args: &Args) -> Result<u8, String> {
+    let input = args.card();
+    let input_path = Path::new(input);
+    let detected = combine_fit::combine_cli::detect_binned_json(input_path);
+    let patch_file = args.get("--patch");
+    let explicit_name = args.get("--name");
+
+    let (source_kind, model) = match detected {
+        Some(combine_fit::combine_cli::BinnedJsonKind::Pyhf) => {
+            let base_json =
+                std::fs::read_to_string(input_path).map_err(|e| format!("{input}: {e}"))?;
+            let effective_json = if let Some(pf) = patch_file {
+                let patch_text =
+                    std::fs::read_to_string(pf).map_err(|e| format!("--patch {pf}: {e}"))?;
+                let patch_val: Value = serde_json::from_str(&patch_text)
+                    .map_err(|e| format!("--patch {pf}: invalid JSON: {e}"))?;
+                let is_patchset = patch_val.get("patches").and_then(Value::as_array).is_some();
+                if is_patchset {
+                    if let Some(patch_name) = explicit_name {
+                        combine_fit::hs3::apply_pyhf_patchset(&base_json, &patch_text, patch_name)?
+                    } else {
+                        combine_fit::hs3::apply_pyhf_patch(&base_json, &patch_text)?
+                    }
+                } else {
+                    combine_fit::hs3::apply_pyhf_patch(&base_json, &patch_text)?
+                }
+            } else {
+                base_json
+            };
+            ("pyhf", combine_fit::hs3::import_pyhf_json(&effective_json)?)
+        }
+        Some(combine_fit::combine_cli::BinnedJsonKind::BinnedHs3) => {
+            if patch_file.is_some() {
+                return Err("hs3: --patch requires a pyhf JSON workspace input".into());
+            }
+            let text =
+                std::fs::read_to_string(input_path).map_err(|e| format!("{input}: {e}"))?;
+            ("hs3", combine_fit::hs3::import_model_from_hs3_json(&text)?)
+        }
+        None => {
+            if patch_file.is_some() {
+                return Err("hs3: --patch requires a pyhf JSON workspace input".into());
+            }
+            let (_, m) = combine_fit::load(input, args.mass(), &combine_fit::print)?;
+            ("datacard", m)
+        }
+    };
+
+    let mut channels: Vec<&str> = Vec::new();
+    for ch in &model.channel_of {
+        if !channels.contains(&ch.as_str()) {
+            channels.push(ch.as_str());
+        }
+    }
+    println!(
+        "Loaded {source_kind} model '{input}': {} channels, {} bins, {} cells, {} parameters (POI = {})",
+        channels.len(),
+        model.bins.len(),
+        model.cells.len(),
+        model.names.len(),
+        model.poi
+    );
+
+    if let Some(hs3_out) = args.get("--to-hs3") {
+        let model_name = explicit_name.map(String::from).unwrap_or_else(|| {
+            input_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "model".into())
+        });
+        let hs3_json = combine_fit::hs3::export_model_to_hs3_json(&model, &model_name)?;
+        write_text_with_dirs(Path::new(hs3_out), &(hs3_json + "\n"))?;
+        println!("wrote {hs3_out}");
+    }
+    if let Some(pyhf_out) = args.get("--to-pyhf") {
+        let pyhf_json = combine_fit::hs3::export_pyhf_json(&model)?;
+        write_text_with_dirs(Path::new(pyhf_out), &(pyhf_json + "\n"))?;
+        println!("wrote {pyhf_out}");
+    }
+
+    let mut fit_json = None;
+    if args.flag("--fit") {
+        let res = combine_fit::fit(&model, &[], None, &combine_fit::print)?;
+        let poi_idx = model.primary_poi();
+        let poi_val = res.point[poi_idx];
+        let poi_err = res
+            .names
+            .iter()
+            .position(|n| n == &model.poi)
+            .map(|i| res.errors[i])
+            .unwrap_or(0.0);
+        println!(
+            "\nFit ({}): {} = {} +/- {}, NLL = {}",
+            if res.converged { "converged" } else { "not converged" },
+            model.poi,
+            combine_fit::pyfmt::g(poi_val, 6),
+            combine_fit::pyfmt::g(poi_err, 5),
+            combine_fit::pyfmt::g(res.nll, 8),
+        );
+        fit_json = Some(json!({
+            "converged": res.converged,
+            "nll": res.nll,
+            "edm": res.edm,
+            "poi": model.poi,
+            "poi_value": poi_val,
+            "poi_error": poi_err,
+        }));
+    }
+
+    let mut limits_json = None;
+    if args.flag("--limits") {
+        let lim = combine_fit::stats::limits(&model, 0.95, false, true, &combine_fit::print)?;
+        println!("\nAsymptotic CLs limits (95% CL) on {}:", model.poi);
+        if let Some(obs) = lim.observed {
+            println!("  Observed      : {} < {:.4}", model.poi, obs);
+        }
+        for ((label, _), val) in combine_fit::stats::QUANTILES.iter().zip(&lim.expected) {
+            println!("  Expected {label:>5}: {} < {:.4}", model.poi, val);
+        }
+        limits_json = Some(lim.to_json());
+    }
+
+    if let Some(json_out) = args.get("--json") {
+        let mut payload = Map::new();
+        payload.insert("source_kind".into(), json!(source_kind));
+        payload.insert("input".into(), json!(input));
+        payload.insert("poi".into(), json!(model.poi));
+        payload.insert("n_channels".into(), json!(channels.len()));
+        payload.insert("n_bins".into(), json!(model.bins.len()));
+        payload.insert("n_params".into(), json!(model.names.len()));
+        if let Some(fj) = fit_json {
+            payload.insert("fit".into(), fj);
+        }
+        if let Some(lj) = limits_json {
+            payload.insert("limits".into(), lj);
+        }
+        write_json_with_dirs(Path::new(json_out), &Value::Object(payload))?;
+        println!("wrote {json_out}");
+    }
+    Ok(0)
+}
+
+/// `combine-fit simplified <input> [--toys N] [--seed S] [--json OUT] [--mode sl1|sl2] [--fit] [--limits] [--significance] [--mass M]`
+fn simplified_cmd(args: &Args) -> Result<u8, String> {
+    let input = args.card();
+    let input_path = Path::new(input);
+    let is_existing_sl = input_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        && combine_fit::combine_cli::detect_binned_json(input_path).is_none();
+
+    let sl = if is_existing_sl {
+        let text = std::fs::read_to_string(input_path).map_err(|e| format!("{input}: {e}"))?;
+        combine_fit::simplified::SimplifiedLikelihood::from_json(&text)?
+    } else {
+        let model = load_binned_model(input, args.mass(), &combine_fit::print)?;
+        let toys: usize = args.number("--toys", 2000usize)?;
+        let seed: u64 = args.number("--seed", 12345u64)?;
+        let b_fit = combine_fit::fit(
+            &model,
+            &[(model.poi.clone(), 0.0)],
+            None,
+            &combine_fit::print,
+        )?;
+        combine_fit::simplified::extract_simplified_likelihood(&model, &b_fit, toys, seed)?
+    };
+
+    let mode_raw = args.get("--mode").unwrap_or_else(|| {
+        if sl.third_moments.is_some() {
+            "sl2"
+        } else {
+            "sl1"
+        }
+    });
+    let use_sl2 = match mode_raw.trim().to_ascii_lowercase().as_str() {
+        "sl1" | "slv1" => false,
+        "sl2" | "slv2" => true,
+        other => {
+            return Err(format!(
+                "simplified --mode '{other}': expected sl1 or sl2"
+            ));
+        }
+    };
+    let mode_str = if use_sl2 { "SLv2" } else { "SLv1" };
+    let obs_sum: f64 = sl.observed.iter().sum();
+    let bkg_sum: f64 = sl.background.iter().sum();
+    let sig_sum: f64 = sl.signal_nominal.iter().sum();
+    println!(
+        "SimplifiedLikelihood ({mode_str}): {} bins, sum(obs) = {}, sum(bkg) = {}, sum(sig) = {}, M3 = {}",
+        sl.n_bins(),
+        combine_fit::pyfmt::g(obs_sum, 6),
+        combine_fit::pyfmt::g(bkg_sum, 6),
+        combine_fit::pyfmt::g(sig_sum, 6),
+        if sl.third_moments.is_some() { "present" } else { "none" },
+    );
+
+    let mut fit_json = None;
+    let mut limits_json = None;
+    let mut sig_json = None;
+
+    if use_sl2 {
+        let lik = sl.to_slv2()?;
+        if args.flag("--fit") {
+            let res = lik.fit(None)?;
+            let r_val = res.point[lik.n_nuisances()];
+            let r_err = res
+                .names
+                .iter()
+                .position(|n| n == "r")
+                .map(|i| res.errors[i])
+                .unwrap_or(0.0);
+            println!(
+                "SLv2 fit ({}): r = {} +/- {}, NLL = {}",
+                if res.converged { "converged" } else { "not converged" },
+                combine_fit::pyfmt::g(r_val, 6),
+                combine_fit::pyfmt::g(r_err, 5),
+                combine_fit::pyfmt::g(res.nll, 8),
+            );
+            fit_json = Some(json!({
+                "converged": res.converged,
+                "r": r_val,
+                "r_err": r_err,
+                "nll": res.nll,
+                "edm": res.edm,
+            }));
+        }
+        if args.flag("--limits") {
+            let lim = lik.limits(0.95, false, true)?;
+            println!("SLv2 asymptotic CLs limits (95% CL):");
+            if let Some(obs) = lim.observed {
+                println!("  Observed      : r < {obs:.4}");
+            }
+            for ((label, _), val) in combine_fit::stats::QUANTILES.iter().zip(&lim.expected) {
+                println!("  Expected {label:>5}: r < {val:.4}");
+            }
+            limits_json = Some(lim.to_json());
+        }
+        if args.flag("--significance") {
+            let s = lik.significance(false, 1.0)?;
+            println!(
+                "SLv2 discovery significance: Z = {}, q0 = {}, p0 = {}",
+                combine_fit::pyfmt::g(s.significance, 6),
+                combine_fit::pyfmt::g(s.q0, 6),
+                combine_fit::pyfmt::g(s.pvalue, 6),
+            );
+            sig_json = Some(json!({
+                "significance": s.significance,
+                "q0": s.q0,
+                "pvalue": s.pvalue,
+                "best_r": s.best_r,
+            }));
+        }
+    } else {
+        let lik = sl.to_slv1()?;
+        if args.flag("--fit") {
+            let res = lik.fit(None)?;
+            let r_val = res.point[lik.n_nuisances()];
+            let r_err = res
+                .names
+                .iter()
+                .position(|n| n == "r")
+                .map(|i| res.errors[i])
+                .unwrap_or(0.0);
+            println!(
+                "SLv1 fit ({}): r = {} +/- {}, NLL = {}",
+                if res.converged { "converged" } else { "not converged" },
+                combine_fit::pyfmt::g(r_val, 6),
+                combine_fit::pyfmt::g(r_err, 5),
+                combine_fit::pyfmt::g(res.nll, 8),
+            );
+            fit_json = Some(json!({
+                "converged": res.converged,
+                "r": r_val,
+                "r_err": r_err,
+                "nll": res.nll,
+                "edm": res.edm,
+            }));
+        }
+        if args.flag("--limits") {
+            let lim = lik.limits(0.95, false, true)?;
+            println!("SLv1 asymptotic CLs limits (95% CL):");
+            if let Some(obs) = lim.observed {
+                println!("  Observed      : r < {obs:.4}");
+            }
+            for ((label, _), val) in combine_fit::stats::QUANTILES.iter().zip(&lim.expected) {
+                println!("  Expected {label:>5}: r < {val:.4}");
+            }
+            limits_json = Some(lim.to_json());
+        }
+        if args.flag("--significance") {
+            let s = lik.significance(false, 1.0)?;
+            println!(
+                "SLv1 discovery significance: Z = {}, q0 = {}, p0 = {}",
+                combine_fit::pyfmt::g(s.significance, 6),
+                combine_fit::pyfmt::g(s.q0, 6),
+                combine_fit::pyfmt::g(s.pvalue, 6),
+            );
+            sig_json = Some(json!({
+                "significance": s.significance,
+                "q0": s.q0,
+                "pvalue": s.pvalue,
+                "best_r": s.best_r,
+            }));
+        }
+    }
+
+    if let Some(json_out) = args.get("--json") {
+        let mut payload = sl.to_json_value();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("mode".into(), json!(mode_str));
+            if let Some(fj) = fit_json {
+                obj.insert("fit".into(), fj);
+            }
+            if let Some(lj) = limits_json {
+                obj.insert("limits".into(), lj);
+            }
+            if let Some(sj) = sig_json {
+                obj.insert("significance".into(), sj);
+            }
+        }
+        write_json_with_dirs(Path::new(json_out), &payload)?;
+        println!("wrote {json_out}");
+    }
+    Ok(0)
+}
+
+/// `combine-fit bayesian <card> [--method simple|toymc|mcmc|hmc] [--prior flat|jeffreys|log-uniform] [--interval upper|central|hpd] [--cl 0.95] [--chains N] [--samples N] [--burn-in N] [--toys N] [--seed S] [--r-min X] [--r-max X] [--mass M] [--json OUT] [--chains-json OUT]`
+fn bayesian_cmd(args: &Args) -> Result<u8, String> {
+    use combine_fit::bayesian::{
+        bayesian_simple, bayesian_toy_mc, markov_chain_mc, BayesianOptions, IntervalKind,
+        McmcOptions, PriorKind, ProposalKind,
+    };
+    let model = load_binned_model(args.card(), args.mass(), &combine_fit::print)?;
+    let method = args.get("--method").unwrap_or("hmc").trim().to_ascii_lowercase();
+    let prior = match args.get("--prior").unwrap_or("flat").trim().to_ascii_lowercase().as_str() {
+        "flat" | "uniform" => PriorKind::Flat,
+        "jeffreys" => PriorKind::Jeffreys,
+        "log-uniform" | "log_uniform" | "loguniform" => PriorKind::LogUniform,
+        other => {
+            return Err(format!(
+                "bayesian --prior '{other}': expected flat, jeffreys, or log-uniform"
+            ));
+        }
+    };
+    let interval = match args
+        .get("--interval")
+        .unwrap_or("upper")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "upper" | "upper_limit" | "upper-limit" => IntervalKind::UpperLimit,
+        "central" => IntervalKind::Central,
+        "hpd" | "shortest_hpd" | "shortest-hpd" => IntervalKind::ShortestHpd,
+        other => {
+            return Err(format!(
+                "bayesian --interval '{other}': expected upper, central, or hpd"
+            ));
+        }
+    };
+    let cl: f64 = args.number("--cl", 0.95f64)?;
+    let r_min: f64 = args.number("--r-min", 0.0f64)?;
+    let r_max: f64 = args.number("--r-max", 20.0f64)?;
+    let seed: u64 = args.number("--seed", 12345u64)?;
+
+    match method.as_str() {
+        "simple" | "toymc" => {
+            if args.get("--chains-json").is_some() {
+                return Err(format!(
+                    "bayesian: --chains-json is only available with --method mcmc or hmc (got '{method}')"
+                ));
+            }
+            let n_toys: usize = args.number("--toys", 4000usize)?;
+            let opts = BayesianOptions {
+                cl,
+                r_min,
+                r_max,
+                prior,
+                interval,
+                n_toys,
+                seed,
+                ..BayesianOptions::default()
+            };
+            let res = if method == "simple" {
+                bayesian_simple(&model, &opts, &combine_fit::print)?
+            } else {
+                bayesian_toy_mc(&model, &opts, &combine_fit::print)?
+            };
+            println!(
+                "{} ({}, {}, {:.1}% CL) on {}: [{}, {}]{}",
+                res.method,
+                res.prior.as_str(),
+                res.interval_kind.as_str(),
+                100.0 * res.cl,
+                res.poi,
+                combine_fit::pyfmt::g(res.lower, 6),
+                combine_fit::pyfmt::g(res.upper, 6),
+                if res.limit_err > 0.0 {
+                    format!(" +/- {}", combine_fit::pyfmt::g(res.limit_err, 5))
+                } else {
+                    String::new()
+                },
+            );
+            println!(
+                "  posterior mean = {}, median = {}, mode = {}, std = {}, log Z = {}",
+                combine_fit::pyfmt::g(res.posterior_mean, 6),
+                combine_fit::pyfmt::g(res.posterior_median, 6),
+                combine_fit::pyfmt::g(res.posterior_mode, 6),
+                combine_fit::pyfmt::g(res.posterior_std, 6),
+                combine_fit::pyfmt::g(res.log_evidence, 6),
+            );
+            if let Some(json_out) = args.get("--json") {
+                write_json_with_dirs(Path::new(json_out), &res.to_json())?;
+                println!("wrote {json_out}");
+            }
+        }
+        "mcmc" | "mh" | "hmc" => {
+            let proposal = if method == "hmc" {
+                ProposalKind::PreconditionedHmc
+            } else {
+                ProposalKind::MetropolisHastings
+            };
+            let n_chains: usize = args.number("--chains", 4usize)?;
+            let n_samples: usize = args.number("--samples", 2000usize)?;
+            let burn_in: usize = args.number("--burn-in", 500usize)?;
+            let opts = McmcOptions {
+                cl,
+                r_min,
+                r_max,
+                prior,
+                interval,
+                proposal,
+                n_chains,
+                n_samples,
+                burn_in,
+                seed,
+                ..McmcOptions::default()
+            };
+            let res = markov_chain_mc(&model, &opts, &combine_fit::print)?;
+            println!(
+                "MarkovChainMC ({}, {}, {}, {:.1}% CL) on {}: [{}, {}]",
+                res.proposal.as_str(),
+                res.prior.as_str(),
+                res.interval_kind.as_str(),
+                100.0 * res.cl,
+                res.poi,
+                combine_fit::pyfmt::g(res.lower, 6),
+                combine_fit::pyfmt::g(res.upper, 6),
+            );
+            println!(
+                "  posterior mean = {}, median = {}, std = {}, split-Rhat = {}, ESS = {}, accept = {:.3}, divergences = {}",
+                combine_fit::pyfmt::g(res.posterior_mean, 6),
+                combine_fit::pyfmt::g(res.posterior_median, 6),
+                combine_fit::pyfmt::g(res.posterior_std, 6),
+                combine_fit::pyfmt::g(res.split_rhat, 5),
+                combine_fit::pyfmt::g(res.ess, 5),
+                res.acceptance_rate,
+                res.n_divergences,
+            );
+            if let Some(json_out) = args.get("--json") {
+                write_json_with_dirs(Path::new(json_out), &res.to_json())?;
+                println!("wrote {json_out}");
+            }
+            if let Some(chains_out) = args.get("--chains-json") {
+                write_json_with_dirs(Path::new(chains_out), &res.debug_chains_json())?;
+                println!("wrote {chains_out}");
+            }
+        }
+        other => {
+            return Err(format!(
+                "bayesian --method '{other}': expected simple, toymc, mcmc, or hmc"
+            ));
+        }
+    }
+    Ok(0)
+}
+
+/// `combine-fit ccc <card> [--group NAME=PAT] [--r-min X] [--r-max X] [--fixed-r X] [--mass M] [--json OUT]`
+fn ccc_cmd(args: &Args) -> Result<u8, String> {
+    let model = load_binned_model(args.card(), args.mass(), &combine_fit::print)?;
+    let mut groups: Vec<(String, String)> = Vec::new();
+    for raw in args.all("--group") {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("ccc: --group must not be empty".into());
+        }
+        if let Some((name, pat)) = trimmed.split_once('=') {
+            let name = name.trim();
+            let pat = pat.trim();
+            if name.is_empty() || pat.is_empty() {
+                return Err(format!("ccc --group '{raw}': expected NAME=PATTERN or PATTERN"));
+            }
+            groups.push((name.to_string(), pat.to_string()));
+        } else {
+            groups.push((trimmed.to_string(), trimmed.to_string()));
+        }
+    }
+    let r_min: f64 = args.number("--r-min", -20.0f64)?;
+    let r_max: f64 = args.number("--r-max", 20.0f64)?;
+    let fixed_signal_strength = match args.get("--fixed-r") {
+        Some(_) => Some(args.number("--fixed-r", 1.0f64)?),
+        None => None,
+    };
+    let opts = combine_fit::ccc::CccOptions {
+        groups,
+        r_min,
+        r_max,
+        fixed_signal_strength,
+        ..combine_fit::ccc::CccOptions::default()
+    };
+    let res = combine_fit::ccc::channel_compatibility_check(&model, &opts, &combine_fit::print)?;
+    println!("\n{}", res.summary_table());
+    if let Some(json_out) = args.get("--json") {
+        write_json_with_dirs(Path::new(json_out), &res.to_json())?;
+        println!("wrote {json_out}");
+    }
+    Ok(0)
+}
+
+/// `combine-fit html-report <card> --out report.html [--mode report|datacard|covariance] [--title T] [--mass M]`
+fn html_report_cmd(args: &Args) -> Result<u8, String> {
+    let out = args.get("--out").expect("checked in parse_args");
+    let mode = args
+        .get("--mode")
+        .unwrap_or("report")
+        .trim()
+        .to_ascii_lowercase();
+    let (card, model) = combine_fit::load(args.card(), args.mass(), &combine_fit::print)?;
+    let default_title = format!(
+        "combine-fit: {}",
+        Path::new(args.card())
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| args.card().to_string())
+    );
+    let title = args.get("--title").unwrap_or(&default_title);
+
+    let html = match mode.as_str() {
+        "datacard" => combine_fit::html_viewer::render_datacard_viewer_html(
+            &card,
+            Some(&model),
+            title,
+        ),
+        "covariance" => {
+            let fres = combine_fit::fit(&model, &[], None, &combine_fit::print)?;
+            combine_fit::html_viewer::render_covariance_viewer_html(
+                &fres.names,
+                &fres.covariance,
+                title,
+            )
+        }
+        "report" => {
+            let fres = combine_fit::fit(&model, &[], None, &combine_fit::print).ok();
+            let pulls = fres.as_ref().map(|f| {
+                combine_fit::pulls::PullTable::from_fit(
+                    &model,
+                    f,
+                    combine_fit::pulls::PullDef::RelDiffAsymErrs,
+                    Some(&model.poi),
+                )
+            });
+            let impacts = if model.names.len() <= 100 {
+                combine_fit::impacts::impacts(&model, 0.0, &[], None, &combine_fit::quiet).ok()
+            } else {
+                None
+            };
+            let limits =
+                combine_fit::stats::limits(&model, 0.95, false, true, &combine_fit::quiet).ok();
+            let significance = Some(combine_fit::stats::significance(
+                &model,
+                false,
+                1.0,
+                &combine_fit::quiet,
+            ));
+            let mut scans = Vec::new();
+            if let Some(f) = &fres {
+                let poi_idx = model.primary_poi();
+                let best_r = f.point[poi_idx];
+                let sigma = f
+                    .names
+                    .iter()
+                    .position(|n| n == &model.poi)
+                    .map(|i| f.errors[i])
+                    .filter(|e| e.is_finite() && *e > 1e-4)
+                    .unwrap_or(1.0);
+                let (b_lo, b_hi) = model.bounds[poi_idx];
+                let lo = (best_r - 2.5 * sigma).max(if b_lo.is_finite() { b_lo } else { 0.0 });
+                let hi = (best_r + 2.5 * sigma)
+                    .max(lo + 1.0)
+                    .min(if b_hi.is_finite() { b_hi } else { best_r + 10.0 * sigma });
+                if hi > lo && lo.is_finite() && hi.is_finite() {
+                    let mut prof = combine_fit::stats::Profile::new(&model);
+                    let n_pts = 25usize;
+                    let pts: Vec<(f64, f64)> = (0..n_pts)
+                        .map(|i| {
+                            let x = lo + (hi - lo) * (i as f64) / ((n_pts - 1) as f64);
+                            (x, prof.q(x))
+                        })
+                        .collect();
+                    scans.push(combine_fit::html_viewer::HtmlScanSeries {
+                        label: "Total".into(),
+                        poi_name: model.poi.clone(),
+                        points: pts,
+                        interval_68: None,
+                        interval_95: None,
+                    });
+                }
+            }
+            let report = combine_fit::html_viewer::HtmlAnalysisReport {
+                title: title.to_string(),
+                subtitle: Some(format!("{} · mH = {}", args.card(), args.mass())),
+                blind: false,
+                card: Some(card),
+                model: Some(model),
+                fit: fres,
+                pulls,
+                impacts,
+                limits,
+                significance,
+                scans,
+                ..combine_fit::html_viewer::HtmlAnalysisReport::default()
+            };
+            combine_fit::html_viewer::render_analysis_report_html(&report)
+        }
+        other => {
+            return Err(format!(
+                "html-report --mode '{other}': expected report, datacard, or covariance"
+            ));
+        }
+    };
+
+    write_text_with_dirs(Path::new(out), &html)?;
+    println!("wrote {out} ({} bytes, mode={mode})", html.len());
+    Ok(0)
+}
+
+/// `combine-fit prune-card <card> [--out pruned.txt] [--min-lnn 0.005] [--drop-zero-bkg] [--csv OUT] [--json OUT]`
+fn prune_card_cmd(args: &Args) -> Result<u8, String> {
+    let card = combine_fit::read(args.card()).map_err(|e| e.to_string())?;
+    let min_lnn_effect: f64 = args.number("--min-lnn", 0.005f64)?;
+    if !min_lnn_effect.is_finite() || min_lnn_effect < 0.0 {
+        return Err(format!(
+            "prune-card --min-lnn must be finite and >= 0, got {min_lnn_effect}"
+        ));
+    }
+    let opts = combine_fit::cards::tools::PruneOptions {
+        min_lnn_effect,
+        drop_zero_rate_backgrounds: args.flag("--drop-zero-bkg"),
+        ..combine_fit::cards::tools::PruneOptions::default()
+    };
+    let (pruned, report) = combine_fit::cards::tools::prune_uncertainties(&card, &opts);
+    print!("{}", report.summary());
+    if let Some(out) = args.get("--out") {
+        let formatted = combine_fit::cards::format_datacard(&pruned);
+        write_text_with_dirs(Path::new(out), &formatted)?;
+        println!("wrote {out}");
+    }
+    if let Some(csv_out) = args.get("--csv") {
+        let csv = combine_fit::cards::tools::card_to_csv(&pruned);
+        write_text_with_dirs(Path::new(csv_out), &csv)?;
+        println!("wrote {csv_out}");
+    }
+    if let Some(json_out) = args.get("--json") {
+        let records_json = combine_fit::cards::tools::card_to_records_json(&pruned);
+        write_text_with_dirs(Path::new(json_out), &(records_json + "\n"))?;
+        println!("wrote {json_out}");
+    }
+    Ok(0)
+}
+
 fn fit(args: &Args) -> Result<u8, String> {
     let (_, mut model) = combine_fit::load(args.card(), args.mass(), &combine_fit::print)?;
     apply_native_physics_and_masks(&mut model, args)?;
@@ -3752,5 +4927,18 @@ mod tests {
         assert!(parse_args(&argv("bias-study ws.root --ws w --data data_obs --poi r --toys 20 --inject 0,1 --truth 0,1 --fit-fixed --fix MH=125 --strategy coord --seed 7 --threshold 0.14 --mass 125 --json bias.json --plot bias.svg")).is_ok());
         assert!(parse_args(&argv("limits ws.root --ws w --data data_obs --cl 0.95 --rule Pmu")).is_ok());
         assert!(parse_args(&argv("significance ws.root --ws w --data data_obs --uncapped --pvalue")).is_ok());
+        // Wave 4 flagship subcommands & gof --algo
+        assert!(parse_args(&argv("gof a.txt --algo ks --toys 50 --seed 7 --json g.json")).is_ok());
+        assert!(parse_args(&argv("gof a.txt --algo ad --toys 50 --seed 7 --json g.json")).is_ok());
+        assert!(parse_args(&argv("krylov-fit a.txt --fix r=0 --tol 1e-7 --max-iter 50 --r-min -2 --r-max 5 --mass 125 --json k.json")).is_ok());
+        assert!(parse_args(&argv("global-impacts a.txt --poi r --groups g.toml --krylov --mass 125 --json gi.json")).is_ok());
+        assert!(parse_args(&argv("hs3 a.txt --to-hs3 out.json --to-pyhf pyhf.json --name m1 --fit --limits --mass 125")).is_ok());
+        assert!(parse_args(&argv("hs3 base.json --patch p.json --name sig1 --fit --limits")).is_ok());
+        assert!(parse_args(&argv("simplified a.txt --toys 500 --seed 7 --json sl.json --mode sl2 --fit --limits --significance --mass 125")).is_ok());
+        assert!(parse_args(&argv("bayesian a.txt --method hmc --prior jeffreys --interval hpd --cl 0.95 --chains 2 --samples 100 --burn-in 50 --seed 7 --r-min 0 --r-max 10 --json b.json --chains-json c.json")).is_ok());
+        assert!(parse_args(&argv("ccc a.txt --group chA=A* --r-min -5 --r-max 5 --fixed-r 1.0 --mass 125 --json ccc.json")).is_ok());
+        assert!(parse_args(&argv("html-report a.txt")).is_err()); // --out is required
+        assert!(parse_args(&argv("html-report a.txt --out rep.html --mode report --title Test --mass 125")).is_ok());
+        assert!(parse_args(&argv("prune-card a.txt --out p.txt --min-lnn 0.01 --drop-zero-bkg --csv t.csv --json t.json")).is_ok());
     }
 }
