@@ -1,1 +1,1098 @@
-//! Pure-Rust differentiable analytic PDF library (`G2.04`).
+//! Pure-Rust (`#![forbid(unsafe_code)]`) differentiable analytic PDF library (`G2.04`) matching
+//! CMS Combine / RooFit conventions.
+//!
+//! # Architecture
+//! - [`special`]: pure-Rust Faddeeva $w(z)$ and $w'(z)$, `erf`/`erfc`/`erfcx`, exact steepest-descent
+//!   Landau density/derivative/CDF, smooth exponential integrals, and 32/64-pt Gauss–Legendre +
+//!   adaptive Gauss–Kronrod G7/K15 quadrature.
+//! - [`analytic`]: 14 core 1D analytic PDFs ([`Gaussian`], [`CrystalBall`], [`DoubleCrystalBall`],
+//!   [`Voigtian`], [`BreitWigner`], [`Landau`], [`Argus`], [`Exponential`], [`SumExp`], [`PowerLaw`],
+//!   [`Bernstein`], [`Chebychev`], [`Laurent`], [`Dijet`]) with closed-form or adaptive normalization
+//!   integrals and exact analytic parameter gradients.
+//! - [`combinators`]: [`AddPdf`], [`ProdPdf`], [`GenericPdf`], [`HistPdf`], and
+//!   [`ParametricShapeBinPdf`].
+//! - [`ParamRef`] and [`Pdf`]: composable, `Clone + Debug + Send + Sync` AST with zero-allocation
+//!   inner-loop gradient evaluation, fast batch log-likelihood evaluation ([`Pdf::eval_log_norm_batch`]),
+//!   exact per-bin integration ([`Pdf::bin_integrals_and_grad`]), and deterministic sampling
+//!   ([`Pdf::sample`]).
+
+pub mod analytic;
+pub mod combinators;
+pub mod special;
+
+pub use analytic::{
+    Argus, Bernstein, BreitWigner, Chebychev, CrystalBall, Dijet, DoubleCrystalBall, Exponential,
+    Gaussian, Landau, Laurent, PowerLaw, SumExp, Voigtian,
+};
+pub use combinators::{
+    AddMode, AddPdf, GenericArg, GenericPdf, HistInterpolation, HistPdf, ParametricShapeBinPdf,
+    ProdFactor, ProdPdf,
+};
+
+use crate::fit::Rng;
+use crate::formula::Expr;
+
+use analytic::domain_1d;
+
+/// Binding for a variable slot `@k` inside [`ParamRef::MixedExpr`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VarBinding {
+    /// Global parameter `params[idx]`.
+    Param(usize),
+    /// Conditioning observable `x[obs_idx]`.
+    Obs(usize),
+}
+
+/// Reference to a PDF shape or normalization parameter.
+///
+/// Supports constants, direct global parameter indices, derived parameter formulas
+/// (`mean = MH + dm`, `sigma = s0 * (1 + unc)`), and conditioning observables (`sigma = dm4l`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParamRef {
+    /// Constant fixed value.
+    Const(f64),
+    /// Direct reference to `params[idx]`.
+    Param(usize),
+    /// Derived parameter expression `expr(@0, @1, ...)` where `@k` binds to `params[indices[k]]`.
+    Expr(Expr, Vec<usize>),
+    /// Direct reference to a conditioning observable `x[obs_idx]` (e.g. per-event mass error $\sigma_m$).
+    Obs(usize),
+    /// Expression combining parameters and conditioning observables.
+    MixedExpr(Expr, Vec<VarBinding>),
+}
+
+impl ParamRef {
+    /// Parse and validate a [`ParamRef::Expr`] from formula text and parameter index bindings.
+    pub fn from_expr_str(text: &str, param_indices: Vec<usize>) -> Result<Self, String> {
+        let expr = crate::formula::parse(text)?;
+        expr.check()?;
+        if let Some(max_a) = expr.max_arg() {
+            if max_a >= param_indices.len() {
+                return Err(format!(
+                    "ParamRef expression references @{max_a} but only {} parameter indices provided",
+                    param_indices.len()
+                ));
+            }
+        }
+        Ok(Self::Expr(expr, param_indices))
+    }
+
+    /// Evaluate a non-observable-dependent parameter reference.
+    #[inline]
+    pub fn eval(&self, params: &[f64]) -> f64 {
+        self.eval_at(&[], params)
+    }
+
+    /// Evaluate value and exact sparse gradient `(param_idx, dp/dtheta)` with respect to `params`.
+    pub fn eval_grad(&self, params: &[f64]) -> (f64, Vec<(usize, f64)>) {
+        match self {
+            Self::Const(v) => (*v, Vec::new()),
+            Self::Param(i) => (params.get(*i).copied().unwrap_or(f64::NAN), vec![(*i, 1.0)]),
+            Self::Expr(expr, indices) => {
+                let args: Vec<f64> = indices
+                    .iter()
+                    .map(|&i| params.get(i).copied().unwrap_or(f64::NAN))
+                    .collect();
+                let (val, g) = expr.eval_grad(&args);
+                let sparse = indices.iter().copied().zip(g).collect();
+                (val, sparse)
+            }
+            Self::Obs(_) => (f64::NAN, Vec::new()),
+            Self::MixedExpr(expr, bindings) => {
+                let args: Vec<f64> = bindings
+                    .iter()
+                    .map(|b| match b {
+                        VarBinding::Param(i) => params.get(*i).copied().unwrap_or(f64::NAN),
+                        VarBinding::Obs(_) => f64::NAN,
+                    })
+                    .collect();
+                let (val, g) = expr.eval_grad(&args);
+                let sparse = bindings
+                    .iter()
+                    .zip(g)
+                    .filter_map(|(b, d)| match b {
+                        VarBinding::Param(i) => Some((*i, d)),
+                        VarBinding::Obs(_) => None,
+                    })
+                    .collect();
+                (val, sparse)
+            }
+        }
+    }
+
+    /// Evaluate parameter value given event observables `x` and global `params` (zero heap allocations
+    /// for `Const`, `Param`, `Obs`, and expressions with up to 16 arguments).
+    #[inline]
+    pub fn eval_at(&self, x: &[f64], params: &[f64]) -> f64 {
+        match self {
+            Self::Const(v) => *v,
+            Self::Param(i) => params.get(*i).copied().unwrap_or(f64::NAN),
+            Self::Obs(oi) => x.get(*oi).copied().unwrap_or(f64::NAN),
+            Self::Expr(expr, indices) => {
+                let n = indices.len();
+                let mut stack_buf = [0.0_f64; 16];
+                let mut heap_buf;
+                let args: &mut [f64] = if n <= stack_buf.len() {
+                    &mut stack_buf[..n]
+                } else {
+                    heap_buf = vec![0.0_f64; n];
+                    &mut heap_buf
+                };
+                for (k, &idx) in indices.iter().enumerate() {
+                    args[k] = params.get(idx).copied().unwrap_or(f64::NAN);
+                }
+                expr.eval_value(args)
+            }
+            Self::MixedExpr(expr, bindings) => {
+                let n = bindings.len();
+                let mut stack_buf = [0.0_f64; 16];
+                let mut heap_buf;
+                let args: &mut [f64] = if n <= stack_buf.len() {
+                    &mut stack_buf[..n]
+                } else {
+                    heap_buf = vec![0.0_f64; n];
+                    &mut heap_buf
+                };
+                for (k, b) in bindings.iter().enumerate() {
+                    args[k] = match b {
+                        VarBinding::Param(idx) => params.get(*idx).copied().unwrap_or(f64::NAN),
+                        VarBinding::Obs(oi) => x.get(*oi).copied().unwrap_or(f64::NAN),
+                    };
+                }
+                expr.eval_value(args)
+            }
+        }
+    }
+
+    /// Accumulate `adjoint * d(param_ref)/d(params)` into `grad_out` (zero allocations for
+    /// `Const`, `Param`, and `Obs`).
+    #[inline]
+    pub fn accum_grad_at(&self, x: &[f64], params: &[f64], adjoint: f64, grad_out: &mut [f64]) {
+        if adjoint == 0.0 || grad_out.is_empty() {
+            return;
+        }
+        match self {
+            Self::Const(_) | Self::Obs(_) => {}
+            Self::Param(i) => {
+                if let Some(slot) = grad_out.get_mut(*i) {
+                    *slot += adjoint;
+                }
+            }
+            Self::Expr(expr, indices) => {
+                let n = indices.len();
+                let mut stack_buf = [0.0_f64; 16];
+                let mut heap_buf;
+                let args: &mut [f64] = if n <= stack_buf.len() {
+                    &mut stack_buf[..n]
+                } else {
+                    heap_buf = vec![0.0_f64; n];
+                    &mut heap_buf
+                };
+                for (k, &idx) in indices.iter().enumerate() {
+                    args[k] = params.get(idx).copied().unwrap_or(f64::NAN);
+                }
+                let (_, local_grad) = expr.eval_grad(args);
+                for (&idx, &dg) in indices.iter().zip(&local_grad) {
+                    if dg != 0.0 {
+                        if let Some(slot) = grad_out.get_mut(idx) {
+                            *slot += adjoint * dg;
+                        }
+                    }
+                }
+            }
+            Self::MixedExpr(expr, bindings) => {
+                let n = bindings.len();
+                let mut stack_buf = [0.0_f64; 16];
+                let mut heap_buf;
+                let args: &mut [f64] = if n <= stack_buf.len() {
+                    &mut stack_buf[..n]
+                } else {
+                    heap_buf = vec![0.0_f64; n];
+                    &mut heap_buf
+                };
+                for (k, b) in bindings.iter().enumerate() {
+                    args[k] = match b {
+                        VarBinding::Param(idx) => params.get(*idx).copied().unwrap_or(f64::NAN),
+                        VarBinding::Obs(oi) => x.get(*oi).copied().unwrap_or(f64::NAN),
+                    };
+                }
+                let (_, local_grad) = expr.eval_grad(args);
+                for (b, &dg) in bindings.iter().zip(&local_grad) {
+                    if let VarBinding::Param(idx) = b {
+                        if dg != 0.0 {
+                            if let Some(slot) = grad_out.get_mut(*idx) {
+                                *slot += adjoint * dg;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Push all global parameter indices referenced by this parameter expression.
+    pub fn collect_params(&self, out: &mut Vec<usize>) {
+        match self {
+            Self::Const(_) | Self::Obs(_) => {}
+            Self::Param(i) => out.push(*i),
+            Self::Expr(_, indices) => out.extend_from_slice(indices),
+            Self::MixedExpr(_, bindings) => {
+                for b in bindings {
+                    if let VarBinding::Param(i) = b {
+                        out.push(*i);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Push all conditioning observable indices referenced by this parameter expression.
+    pub fn collect_obs(&self, out: &mut Vec<usize>) {
+        match self {
+            Self::Const(_) | Self::Param(_) | Self::Expr(_, _) => {}
+            Self::Obs(oi) => out.push(*oi),
+            Self::MixedExpr(_, bindings) => {
+                for b in bindings {
+                    if let VarBinding::Obs(oi) = b {
+                        out.push(*oi);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Composable differentiable probability density function AST matching CMS Combine / RooFit.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pdf {
+    Gaussian(Gaussian),
+    CrystalBall(CrystalBall),
+    DoubleCrystalBall(DoubleCrystalBall),
+    Voigtian(Voigtian),
+    BreitWigner(BreitWigner),
+    Landau(Landau),
+    Argus(Argus),
+    Exponential(Exponential),
+    SumExp(SumExp),
+    PowerLaw(PowerLaw),
+    Bernstein(Bernstein),
+    Chebychev(Chebychev),
+    Laurent(Laurent),
+    Dijet(Dijet),
+    Generic(GenericPdf),
+    Hist(HistPdf),
+    Add(AddPdf),
+    Prod(ProdPdf),
+    ParametricShapeBin(ParametricShapeBinPdf),
+}
+
+impl Pdf {
+    /// Evaluate the unnormalized PDF $g(x; \theta)$ and accumulate $\nabla_\theta g(x; \theta)$
+    /// into `grad_out` (pass `&mut []` to skip gradient work).
+    pub fn eval_unnorm_and_grad(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> f64 {
+        match self {
+            Self::Gaussian(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::CrystalBall(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::DoubleCrystalBall(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::Voigtian(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::BreitWigner(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::Landau(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::Argus(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::Exponential(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::SumExp(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::PowerLaw(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::Bernstein(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::Chebychev(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::Laurent(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::Dijet(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::Generic(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::Hist(p) => p.eval_unnorm(x),
+            Self::Add(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::Prod(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::ParametricShapeBin(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+        }
+    }
+
+    /// Evaluate the unnormalized PDF $g(x; \theta)$ without computing gradients.
+    #[inline]
+    pub fn eval_unnorm(&self, x: &[f64], params: &[f64]) -> f64 {
+        self.eval_unnorm_and_grad(x, params, &mut [])
+    }
+
+    /// Internal normalization integral conditioned on fixed observable values `cond_x`
+    /// (used by conditional [`ProdPdf`] factors).
+    pub(crate) fn integral_and_grad_at(
+        &self,
+        cond_x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        match self {
+            Self::Gaussian(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::CrystalBall(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::DoubleCrystalBall(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::Voigtian(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::BreitWigner(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::Landau(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::Argus(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::Exponential(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::SumExp(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::PowerLaw(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::Bernstein(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::Chebychev(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::Laurent(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::Dijet(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::Generic(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::Hist(p) => p.integral(domain),
+            Self::Add(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::Prod(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::ParametricShapeBin(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+        }
+    }
+
+    /// Compute the normalization integral $Z(\theta) = \int_{\text{domain}} g(x; \theta)\,dx$ and
+    /// accumulate $\nabla_\theta Z(\theta)$ into `grad_out`.
+    pub fn integral_and_grad(
+        &self,
+        domain: &[(f64, f64)],
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        self.integral_and_grad_at(&[], domain, params, grad_out)
+    }
+
+    /// Compute the normalization integral $Z(\theta)$ without gradients.
+    #[inline]
+    pub fn integral(&self, domain: &[(f64, f64)], params: &[f64]) -> Result<f64, String> {
+        self.integral_and_grad(domain, params, &mut [])
+    }
+
+    /// Evaluate the normalized PDF $p(x; \theta) = g(x; \theta) / Z(\theta)$ and accumulate
+    /// $\nabla_\theta p(x; \theta)$ into `grad_out`.
+    ///
+    /// For [`AddPdf`], [`ProdPdf`], and [`ParametricShapeBinPdf`], follows exact RooFit component
+    /// normalization semantics.
+    pub fn eval_norm_and_grad(
+        &self,
+        x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        match self {
+            Self::Add(p) => p.eval_norm_and_grad(x, domain, params, grad_out),
+            Self::Prod(p) => p.eval_norm_and_grad(x, domain, params, grad_out),
+            Self::ParametricShapeBin(p) => p.eval_norm_and_grad(x, domain, params, grad_out),
+            _ => self.eval_leaf_norm_and_grad(x, domain, params, grad_out),
+        }
+    }
+
+    /// Evaluate normalized PDF conditioned on observables not in `cond_obs` (for conditional [`ProdPdf`]).
+    pub(crate) fn eval_norm_conditional_and_grad(
+        &self,
+        x: &[f64],
+        cond_obs: &[usize],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        match self {
+            Self::Generic(p) => {
+                let want_grad = !grad_out.is_empty();
+                let mut gx = if want_grad {
+                    vec![0.0_f64; grad_out.len()]
+                } else {
+                    Vec::new()
+                };
+                let mut gz = if want_grad {
+                    vec![0.0_f64; grad_out.len()]
+                } else {
+                    Vec::new()
+                };
+                let val = p.eval_unnorm_and_grad(x, params, &mut gx);
+                let z = p.integral_over_obs_and_grad(cond_obs, x, domain, params, &mut gz)?;
+                if !z.is_finite() || z <= 0.0 {
+                    return Err(format!("conditional GenericPdf has non-positive integral {z}"));
+                }
+                let prob = val / z;
+                if want_grad {
+                    let inv_z = 1.0 / z;
+                    for i in 0..grad_out.len() {
+                        grad_out[i] += (gx[i] - prob * gz[i]) * inv_z;
+                    }
+                }
+                Ok(prob)
+            }
+            Self::Add(p) => {
+                // Conditional mixture: normalize each component over `cond_obs` holding other x fixed.
+                let (weights, total_yield) = p.component_weights(x, params)?;
+                let n = p.pdfs.len();
+                let want_grad = !grad_out.is_empty();
+                let mut comp_p = vec![0.0_f64; n];
+                let mut total = 0.0_f64;
+                let mut scratch = if want_grad {
+                    vec![0.0_f64; grad_out.len()]
+                } else {
+                    Vec::new()
+                };
+                for k in 0..n {
+                    let wk = weights[k];
+                    if want_grad {
+                        scratch.fill(0.0);
+                        let pk = p.pdfs[k].eval_norm_conditional_and_grad(
+                            x,
+                            cond_obs,
+                            domain,
+                            params,
+                            &mut scratch,
+                        )?;
+                        comp_p[k] = pk;
+                        total += wk * pk;
+                        for (dst, &src) in grad_out.iter_mut().zip(&scratch) {
+                            *dst += wk * src;
+                        }
+                    } else {
+                        let pk = p.pdfs[k].eval_norm_conditional_and_grad(
+                            x,
+                            cond_obs,
+                            domain,
+                            params,
+                            &mut [],
+                        )?;
+                        comp_p[k] = pk;
+                        total += wk * pk;
+                    }
+                }
+                if want_grad {
+                    p.accum_coeff_grads(x, params, &comp_p, total, total_yield, grad_out);
+                }
+                Ok(total)
+            }
+            _ => {
+                // For any 1D analytic PDF whose parameters reference conditioning obs via ParamRef::Obs,
+                // `integral_and_grad_at(x, domain, ...)` integrates ONLY over self.obs_idx while keeping x fixed!
+                self.eval_leaf_norm_and_grad(x, domain, params, grad_out)
+            }
+        }
+    }
+
+    fn eval_leaf_norm_and_grad(
+        &self,
+        x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        let want_grad = !grad_out.is_empty();
+        let mut gx = if want_grad {
+            vec![0.0_f64; grad_out.len()]
+        } else {
+            Vec::new()
+        };
+        let mut gz = if want_grad {
+            vec![0.0_f64; grad_out.len()]
+        } else {
+            Vec::new()
+        };
+        let val = self.eval_unnorm_and_grad(x, params, &mut gx);
+        let z = self.integral_and_grad_at(x, domain, params, &mut gz)?;
+        if !z.is_finite() || z <= 0.0 {
+            return Err(format!("PDF has non-positive normalization integral {z}"));
+        }
+        let prob = val / z;
+        if want_grad {
+            let inv_z = 1.0 / z;
+            for i in 0..grad_out.len() {
+                grad_out[i] += (gx[i] - prob * gz[i]) * inv_z;
+            }
+        }
+        Ok(prob)
+    }
+
+    /// Evaluate the normalized PDF $p(x; \theta)$ without gradients.
+    #[inline]
+    pub fn eval_norm(
+        &self,
+        x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+    ) -> Result<f64, String> {
+        self.eval_norm_and_grad(x, domain, params, &mut [])
+    }
+
+    /// Vectorized batch log-likelihood evaluation for unbinned EML fits:
+    /// computes $\sum_{e=0}^{N-1} w_e \ln p(\vec{x}_e; \theta)$ and accumulates
+    /// $\nabla_\theta \sum_e w_e \ln p(\vec{x}_e; \theta)$ into `grad_out`.
+    ///
+    /// Normalization integrals $Z(\theta)$ and $\nabla_\theta Z(\theta)$ are computed **ONCE**
+    /// outside the event loop!
+    pub fn eval_log_norm_batch(
+        &self,
+        columns: &[&[f64]],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        weights: Option<&[f64]>,
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        match self {
+            Self::Add(p) => p.eval_log_norm_batch(columns, domain, params, weights, grad_out),
+            Self::Prod(p) => p.eval_log_norm_batch(columns, domain, params, weights, grad_out),
+            Self::ParametricShapeBin(p) => {
+                p.eval_log_norm_batch(columns, domain, params, weights, grad_out)
+            }
+            _ => {
+                let n_events = validate_batch_columns(columns, weights)?;
+                if n_events == 0 {
+                    return Ok(0.0);
+                }
+                let want_grad = !grad_out.is_empty();
+                let mut z_grad = if want_grad {
+                    vec![0.0_f64; grad_out.len()]
+                } else {
+                    Vec::new()
+                };
+                let z = self.integral_and_grad(domain, params, &mut z_grad)?;
+                if !z.is_finite() || z <= 0.0 {
+                    return Err(format!("PDF has non-positive normalization integral {z}"));
+                }
+                let ln_z = z.ln();
+                let mut total_ll = 0.0_f64;
+                let mut sum_w = 0.0_f64;
+                let mut x_buf = vec![0.0_f64; columns.len()];
+                let mut g_scratch = if want_grad {
+                    vec![0.0_f64; grad_out.len()]
+                } else {
+                    Vec::new()
+                };
+
+                for e in 0..n_events {
+                    let we = weights.map_or(1.0, |w| w[e]);
+                    for (c, col) in columns.iter().enumerate() {
+                        x_buf[c] = col[e];
+                    }
+                    if want_grad {
+                        g_scratch.fill(0.0);
+                        let g = self.eval_unnorm_and_grad(&x_buf, params, &mut g_scratch);
+                        if !g.is_finite() || g <= 0.0 {
+                            return Err(format!(
+                                "non-positive unnormalized PDF value {g} at event {e}"
+                            ));
+                        }
+                        total_ll += we * (g.ln() - ln_z);
+                        sum_w += we;
+                        let fac = we / g;
+                        for (dst, &src) in grad_out.iter_mut().zip(&g_scratch) {
+                            *dst += fac * src;
+                        }
+                    } else {
+                        let g = self.eval_unnorm_and_grad(&x_buf, params, &mut []);
+                        if !g.is_finite() || g <= 0.0 {
+                            return Err(format!(
+                                "non-positive unnormalized PDF value {g} at event {e}"
+                            ));
+                        }
+                        total_ll += we * (g.ln() - ln_z);
+                    }
+                }
+                if want_grad {
+                    let fac = sum_w / z;
+                    for (dst, &zg) in grad_out.iter_mut().zip(&z_grad) {
+                        *dst -= fac * zg;
+                    }
+                }
+                Ok(total_ll)
+            }
+        }
+    }
+
+    /// Compute exact normalized per-bin probabilities $p_b(\theta) = \frac{I_b(\theta)}{\sum_j I_j(\theta)}$
+    /// and their exact parameter gradients $\partial p_b / \partial\theta_j$ over arbitrary variable
+    /// `edges` (length $B + 1$).
+    pub fn bin_integrals_and_grad(
+        &self,
+        edges: &[f64],
+        params: &[f64],
+    ) -> Result<(Vec<f64>, Vec<Vec<f64>>), String> {
+        if edges.len() < 2 {
+            return Err("bin_integrals_and_grad requires at least 2 edges".into());
+        }
+        for w in edges.windows(2) {
+            if !w[0].is_finite() || !w[1].is_finite() || w[1] <= w[0] {
+                return Err(format!(
+                    "bin edges must be finite and strictly increasing, got {}..{}",
+                    w[0], w[1]
+                ));
+            }
+        }
+
+        if let Self::Add(add) = self {
+            return add.bin_integrals_and_grad(edges, params);
+        }
+
+        let obs = self.observables();
+        if obs.len() != 1 {
+            return Err(format!(
+                "bin_integrals_and_grad requires a 1D PDF, got {} observables",
+                obs.len()
+            ));
+        }
+        let oi = obs[0];
+        let n_bins = edges.len() - 1;
+        let n_params = params.len();
+
+        let mut raw_i = Vec::with_capacity(n_bins);
+        let mut raw_g = Vec::with_capacity(n_bins);
+        let mut total_i = 0.0_f64;
+        let mut total_g = vec![0.0_f64; n_params];
+        let mut dom = vec![(0.0, 1.0); oi + 1];
+
+        for b in 0..n_bins {
+            dom[oi] = (edges[b], edges[b + 1]);
+            let mut gb = vec![0.0_f64; n_params];
+            let ib = self.integral_and_grad(&dom, params, &mut gb)?;
+            total_i += ib;
+            for j in 0..n_params {
+                total_g[j] += gb[j];
+            }
+            raw_i.push(ib);
+            raw_g.push(gb);
+        }
+
+        if !total_i.is_finite() || total_i <= 0.0 {
+            return Err(format!(
+                "bin_integrals_and_grad total integral must be > 0, got {total_i}"
+            ));
+        }
+        let inv_tot = 1.0 / total_i;
+        let mut probs = Vec::with_capacity(n_bins);
+        let mut grads = Vec::with_capacity(n_bins);
+        for b in 0..n_bins {
+            let pb = raw_i[b] * inv_tot;
+            let mut dpb = vec![0.0_f64; n_params];
+            for j in 0..n_params {
+                dpb[j] = (raw_g[b][j] - pb * total_g[j]) * inv_tot;
+            }
+            probs.push(pb);
+            grads.push(dpb);
+        }
+        Ok((probs, grads))
+    }
+
+    /// Generate `n` independent samples from this PDF on `domain`, deterministic with `rng`.
+    ///
+    /// Returns `domain.len()` columns of length `n`, where column `obs_idx` contains the sampled
+    /// values of observable `obs_idx`.
+    pub fn sample(
+        &self,
+        domain: &[(f64, f64)],
+        params: &[f64],
+        n: usize,
+        rng: &mut Rng,
+    ) -> Result<Vec<Vec<f64>>, String> {
+        match self {
+            Self::Add(p) => p.sample(domain, params, n, rng),
+            Self::Prod(p) => p.sample(domain, params, n, rng),
+            Self::ParametricShapeBin(p) => p.sample(domain, params, n, rng),
+            _ => {
+                let obs = self.observables();
+                if obs.len() != 1 {
+                    return Err(format!(
+                        "direct sampling of non-ProdPdf requires 1D observable, got {} observables",
+                        obs.len()
+                    ));
+                }
+                let oi = obs[0];
+                let (lo, hi) = domain_1d(domain, oi)?;
+                let col = self.sample_1d_at(&[], lo, hi, params, n, rng)?;
+                let mut out = vec![vec![0.0; n]; domain.len()];
+                out[oi] = col;
+                Ok(out)
+            }
+        }
+    }
+
+    /// Sample a 1D PDF on `[lo, hi]` conditioned on fixed values in `cond_x`.
+    pub(crate) fn sample_1d_at(
+        &self,
+        cond_x: &[f64],
+        lo: f64,
+        hi: f64,
+        params: &[f64],
+        n: usize,
+        rng: &mut Rng,
+    ) -> Result<Vec<f64>, String> {
+        if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+            return Err(format!("invalid 1D sampling interval [{lo}, {hi}]"));
+        }
+        match self {
+            Self::Gaussian(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
+            Self::BreitWigner(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
+            Self::Exponential(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
+            Self::PowerLaw(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
+            Self::Hist(p) => p.sample_1d(lo, hi, n, rng),
+            _ => {
+                let oi = self.primary_1d_obs()?;
+                let max_obs = cond_x.len().max(oi + 1);
+                let mut x_buf = vec![0.0_f64; max_obs];
+                for (i, &v) in cond_x.iter().enumerate() {
+                    x_buf[i] = v;
+                }
+                let hints = self.sampling_hints(cond_x, params);
+                sample_1d_rejection(lo, hi, &hints, n, rng, |xv| {
+                    x_buf[oi] = xv;
+                    self.eval_unnorm_and_grad(&x_buf, params, &mut [])
+                })
+            }
+        }
+    }
+
+    /// Primary 1D observable index for leaf PDFs.
+    fn primary_1d_obs(&self) -> Result<usize, String> {
+        match self {
+            Self::Gaussian(p) => Ok(p.obs_idx),
+            Self::CrystalBall(p) => Ok(p.obs_idx),
+            Self::DoubleCrystalBall(p) => Ok(p.obs_idx),
+            Self::Voigtian(p) => Ok(p.obs_idx),
+            Self::BreitWigner(p) => Ok(p.obs_idx),
+            Self::Landau(p) => Ok(p.obs_idx),
+            Self::Argus(p) => Ok(p.obs_idx),
+            Self::Exponential(p) => Ok(p.obs_idx),
+            Self::SumExp(p) => Ok(p.obs_idx),
+            Self::PowerLaw(p) => Ok(p.obs_idx),
+            Self::Bernstein(p) => Ok(p.obs_idx),
+            Self::Chebychev(p) => Ok(p.obs_idx),
+            Self::Laurent(p) => Ok(p.obs_idx),
+            Self::Dijet(p) => Ok(p.obs_idx),
+            Self::Hist(p) => Ok(p.obs_idx),
+            Self::Generic(p) => {
+                for b in &p.bindings {
+                    if let GenericArg::Obs(oi) = b {
+                        return Ok(*oi);
+                    }
+                }
+                Err("GenericPdf has no observable binding".into())
+            }
+            Self::ParametricShapeBin(p) => p.validate(),
+            Self::Add(p) => p
+                .pdfs
+                .first()
+                .ok_or_else(|| "empty AddPdf".to_string())?
+                .primary_1d_obs(),
+            Self::Prod(_) => Err("ProdPdf does not have a single primary observable".into()),
+        }
+    }
+
+    /// Peak / breakpoint hints for adaptive quadrature and piecewise-majorant rejection sampling.
+    pub(crate) fn sampling_hints(&self, cond_x: &[f64], params: &[f64]) -> Vec<f64> {
+        match self {
+            Self::Gaussian(p) => p.hints(cond_x, params),
+            Self::CrystalBall(p) => p.hints(cond_x, params),
+            Self::DoubleCrystalBall(p) => p.hints(cond_x, params),
+            Self::Voigtian(p) => p.hints(cond_x, params),
+            Self::Landau(p) => p.hints(cond_x, params),
+            Self::Argus(p) => p.hints(cond_x, params),
+            Self::BreitWigner(p) => {
+                let mu = p.mean.eval_at(cond_x, params);
+                let w = p.width.eval_at(cond_x, params).abs();
+                vec![mu - 4.0 * w, mu - w, mu, mu + w, mu + 4.0 * w]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Expected total event yield $\sum_k \nu_k$ and gradient if this is an extended [`AddPdf`],
+    /// otherwise `None`.
+    pub fn expected_events_and_grad(
+        &self,
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Option<f64> {
+        match self {
+            Self::Add(p) => p.expected_events_and_grad(params, grad_out),
+            _ => None,
+        }
+    }
+
+    /// Sorted, deduplicated list of all global parameter indices referenced by this PDF tree.
+    ///
+    /// Critical for `RooMultiPdf` inactive-parameter freezing and degree-of-freedom counting.
+    pub fn active_params(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        self.collect_params(&mut out);
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Number of free shape parameters referenced by this PDF.
+    ///
+    /// If `is_fixed` is `Some(flags)`, excludes any parameter index `i` with `flags.get(i) == Some(&true)`.
+    pub fn n_free_shape_params(&self, is_fixed: Option<&[bool]>) -> usize {
+        let active = self.active_params();
+        match is_fixed {
+            None => active.len(),
+            Some(flags) => active
+                .into_iter()
+                .filter(|&i| !flags.get(i).copied().unwrap_or(false))
+                .count(),
+        }
+    }
+
+    /// Sorted, deduplicated list of all observable indices referenced by this PDF tree.
+    pub fn observables(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        self.collect_obs(&mut out);
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    pub(crate) fn collect_params(&self, out: &mut Vec<usize>) {
+        match self {
+            Self::Gaussian(p) => p.collect_params(out),
+            Self::CrystalBall(p) => p.collect_params(out),
+            Self::DoubleCrystalBall(p) => p.collect_params(out),
+            Self::Voigtian(p) => p.collect_params(out),
+            Self::BreitWigner(p) => p.collect_params(out),
+            Self::Landau(p) => p.collect_params(out),
+            Self::Argus(p) => p.collect_params(out),
+            Self::Exponential(p) => p.collect_params(out),
+            Self::SumExp(p) => p.collect_params(out),
+            Self::PowerLaw(p) => p.collect_params(out),
+            Self::Bernstein(p) => p.collect_params(out),
+            Self::Chebychev(p) => p.collect_params(out),
+            Self::Laurent(p) => p.collect_params(out),
+            Self::Dijet(p) => p.collect_params(out),
+            Self::Generic(p) => p.collect_params(out),
+            Self::Hist(_) => {}
+            Self::Add(p) => p.collect_params(out),
+            Self::Prod(p) => p.collect_params(out),
+            Self::ParametricShapeBin(p) => p.collect_params(out),
+        }
+    }
+
+    pub(crate) fn collect_obs(&self, out: &mut Vec<usize>) {
+        match self {
+            Self::Gaussian(p) => p.collect_obs(out),
+            Self::CrystalBall(p) => p.collect_obs(out),
+            Self::DoubleCrystalBall(p) => p.collect_obs(out),
+            Self::Voigtian(p) => p.collect_obs(out),
+            Self::BreitWigner(p) => p.collect_obs(out),
+            Self::Landau(p) => p.collect_obs(out),
+            Self::Argus(p) => p.collect_obs(out),
+            Self::Exponential(p) => p.collect_obs(out),
+            Self::SumExp(p) => p.collect_obs(out),
+            Self::PowerLaw(p) => p.collect_obs(out),
+            Self::Bernstein(p) => p.collect_obs(out),
+            Self::Chebychev(p) => p.collect_obs(out),
+            Self::Laurent(p) => p.collect_obs(out),
+            Self::Dijet(p) => p.collect_obs(out),
+            Self::Generic(p) => p.collect_obs(out),
+            Self::Hist(p) => out.push(p.obs_idx),
+            Self::Add(p) => p.collect_obs(out),
+            Self::Prod(p) => p.collect_obs(out),
+            Self::ParametricShapeBin(p) => p.collect_obs(out),
+        }
+    }
+}
+
+/// Validate batch event columns and optional weights, returning the event count.
+pub(crate) fn validate_batch_columns(
+    columns: &[&[f64]],
+    weights: Option<&[f64]>,
+) -> Result<usize, String> {
+    if columns.is_empty() {
+        return Err("eval_log_norm_batch requires at least one observable column".into());
+    }
+    let n = columns[0].len();
+    for (c, col) in columns.iter().enumerate().skip(1) {
+        if col.len() != n {
+            return Err(format!(
+                "observable column {c} length ({}) does not match column 0 length ({n})",
+                col.len()
+            ));
+        }
+    }
+    if let Some(w) = weights {
+        if w.len() != n {
+            return Err(format!(
+                "weights length ({}) does not match event count ({n})",
+                w.len()
+            ));
+        }
+    }
+    Ok(n)
+}
+
+/// Adaptive piecewise-constant majorant rejection sampler for arbitrary 1D non-negative densities.
+///
+/// Builds an adaptively refined piecewise-constant envelope using interior `hints` and local
+/// variation checks, and dynamically tightens/restarts if an unexpected spike ever exceeds the
+/// envelope (guaranteeing exact unbiased sampling).
+pub(crate) fn sample_1d_rejection<F: FnMut(f64) -> f64>(
+    lo: f64,
+    hi: f64,
+    hints: &[f64],
+    n: usize,
+    rng: &mut Rng,
+    mut f: F,
+) -> Result<Vec<f64>, String> {
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    // 1. Seed grid with 64 uniform intervals + interior hints.
+    let n_base = 64usize;
+    let mut pts = Vec::with_capacity(n_base + 1 + hints.len());
+    for i in 0..=n_base {
+        pts.push(lo + (hi - lo) * (i as f64 / n_base as f64));
+    }
+    for &h in hints {
+        if h.is_finite() && h > lo && h < hi {
+            pts.push(h);
+        }
+    }
+    pts.sort_by(f64::total_cmp);
+    pts.dedup_by(|a, b| (*a - *b).abs() <= 1e-13 * (1.0 + b.abs()));
+
+    // 2. Evaluate 5 probe points per interval and adaptively bisect steep intervals up to 256 bins.
+    #[derive(Clone, Copy)]
+    struct Bin {
+        a: f64,
+        b: f64,
+        f_min: f64,
+        f_max: f64,
+        majorant: f64,
+    }
+
+    let eval_bin = |a: f64, b: f64, f: &mut F| -> Result<Bin, String> {
+        let mut f_min = f64::INFINITY;
+        let mut f_max = 0.0_f64;
+        for k in 0..=4 {
+            let x = a + (b - a) * (0.25 * k as f64);
+            let v = f(x);
+            if !v.is_finite() {
+                return Err(format!("non-finite PDF value {v} at x={x} during sampling"));
+            }
+            if v < -1e-9 {
+                return Err(format!("negative PDF value {v} at x={x} during sampling"));
+            }
+            let vp = v.max(0.0);
+            f_min = f_min.min(vp);
+            f_max = f_max.max(vp);
+        }
+        Ok(Bin {
+            a,
+            b,
+            f_min,
+            f_max,
+            majorant: f_max,
+        })
+    };
+
+    let mut bins: Vec<Bin> = Vec::with_capacity(256);
+    for w in pts.windows(2) {
+        if w[1] > w[0] {
+            bins.push(eval_bin(w[0], w[1], &mut f)?);
+        }
+    }
+
+    let mut global_max = bins.iter().map(|b| b.f_max).fold(0.0_f64, f64::max);
+    if global_max <= 0.0 {
+        return Err(format!("PDF appears identically zero on [{lo}, {hi}]"));
+    }
+
+    // Refine high-contrast bins (sharp peaks) up to 256 total bins.
+    for _ in 0..4 {
+        if bins.len() >= 256 {
+            break;
+        }
+        let mut next = Vec::with_capacity(bins.len() * 2);
+        let mut refined_any = false;
+        for bin in &bins {
+            let steep = bin.f_max > 2.5 * bin.f_min.max(1e-300)
+                && bin.f_max > 1e-6 * global_max
+                && next.len() + 2 <= 256;
+            if steep {
+                let mid = 0.5 * (bin.a + bin.b);
+                let b1 = eval_bin(bin.a, mid, &mut f)?;
+                let b2 = eval_bin(mid, bin.b, &mut f)?;
+                global_max = global_max.max(b1.f_max).max(b2.f_max);
+                next.push(b1);
+                next.push(b2);
+                refined_any = true;
+            } else {
+                next.push(*bin);
+            }
+        }
+        bins = next;
+        if !refined_any {
+            break;
+        }
+    }
+
+    for b in &mut bins {
+        b.majorant = 1.15 * b.f_max + 1e-12 * global_max;
+    }
+
+    // 3. Rejection loop with exact envelope-bump restart safeguard.
+    let mut cum = vec![0.0_f64; bins.len()];
+    let mut out = Vec::with_capacity(n);
+    let max_restarts = 12usize;
+    let max_trials = n.saturating_mul(500).max(50_000);
+
+    for _restart in 0..max_restarts {
+        let mut total_area = 0.0_f64;
+        for (j, b) in bins.iter().enumerate() {
+            total_area += b.majorant * (b.b - b.a);
+            cum[j] = total_area;
+        }
+        if total_area <= 0.0 {
+            return Err("sampling envelope has zero total area".into());
+        }
+
+        out.clear();
+        let mut bumped = false;
+        for _ in 0..max_trials {
+            if out.len() == n {
+                return Ok(out);
+            }
+            let target = rng.uniform() * total_area;
+            let j = cum.partition_point(|&c| c < target).min(bins.len() - 1);
+            let b = &mut bins[j];
+            let x = b.a + rng.uniform() * (b.b - b.a);
+            let fx = f(x);
+            if !fx.is_finite() {
+                return Err(format!("non-finite PDF value {fx} at x={x} during sampling"));
+            }
+            if fx < -1e-9 * global_max.max(1.0) {
+                return Err(format!("negative PDF value {fx} at x={x} during sampling"));
+            }
+            let fpos = fx.max(0.0);
+            if fpos > b.majorant {
+                // Envelope underestimated an unhinted spike: bump and restart for exactness.
+                b.majorant = 1.5 * fpos;
+                global_max = global_max.max(fpos);
+                bumped = true;
+                break;
+            }
+            if rng.uniform() * b.majorant <= fpos {
+                out.push(x);
+            }
+        }
+        if !bumped {
+            return Err(format!(
+                "rejection sampling exceeded {max_trials} trials (collected {}/{n} samples)",
+                out.len()
+            ));
+        }
+    }
+    Err("rejection sampling exceeded envelope restart limit".into())
+}
+
+// Compile-time thread-safety guarantee for Stage 3B parallel consumers.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync + Clone + std::fmt::Debug>() {}
+    assert_send_sync::<ParamRef>();
+    assert_send_sync::<Pdf>();
+};
