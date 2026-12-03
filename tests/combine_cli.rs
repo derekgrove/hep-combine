@@ -562,7 +562,9 @@ fn refusals_stop_before_any_file() {
         (&["-M", "MultiDimFit", "--algo", "singles", "--setParameters", "r=1", "--freezeParameters", "r"], "counting.txt", "MultiDimFit with --freezeParameters r: not supported yet"),
         (&["-M", "GoodnessOfFit", "--algo", "saturated", "--freezeParameters", "r"], "counting.txt", "GoodnessOfFit with --freezeParameters r: not supported yet (--fixedSignalStrength"),
         (&["-M", "GoodnessOfFit", "--algo", "saturated", "-t", "-1"], "counting.txt", "GoodnessOfFit with -t -1: not supported (the toys of the test are -t N, N above 0)"),
-        (&["-M", "AsymptoticLimits"], "shapes.root", "a RooWorkspace cannot be read"),
+        // Wave 3 supports binary `.root` RooWorkspace inputs (exercised in `tests/wave3_cli.rs`);
+        // a plain histogram ROOT file with no RooWorkspace key still stops before writing any file.
+        (&["-M", "AsymptoticLimits"], "shapes.root", "no RooWorkspace"),
         (&["-M", "MultiDimFit", "--algo", "grid3x3"], "counting.txt", "MultiDimFit --algo grid3x3: not supported yet"),
         (&["-M", "GoodnessOfFit", "--algo", "KS"], "counting.txt", "only saturated is supported"),
         // boost's parser, which Combine reads its command line with: an option once, no value on a flag, a bool

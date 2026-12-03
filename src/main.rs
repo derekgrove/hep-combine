@@ -42,7 +42,17 @@
 //! combine-fit toys            <card> --toys N [--r 1.0] [--mode frequentist|prior|no-syst] [--seed S] [--mass M] --out FILE
 //! combine-fit abcd            <card> --spec FILE [--mass M] [--json FILE]
 //! combine-fit batch-script    --backend condor|slurm --command CMD --grid-points r1,r2,... --out DIR [--name NAME]
-//! combine-fit combine         -M <method> <card> [combine's flags]
+//! combine-fit inspect-workspace <file> [--ws NAME] [--export-hs3 OUT.json] [--json]
+//! combine-fit parametric-fit  <file> [--ws NAME] [--data NAME] [--pois LIST] [--fix p=v] [--r-min X] [--r-max X]
+//!                             [--mass M] [--snapshot NAME] [--sumw2] [--strategy auto|exhaustive|coord|bnb]
+//!                             [--json OUT] [--plot OUT] [--channel CH] [--bins N] [--log-y]
+//! combine-fit envelope-scan   <file> [--ws NAME] [--data NAME] [--poi NAME] [--min LO] [--max HI] [--points N]
+//!                             [--strategy auto|exhaustive|coord|bnb] [--fix p=v] [--stat-only] [--mass M]
+//!                             [--json OUT] [--plot OUT]
+//! combine-fit bias-study      <file> [--ws NAME] [--data NAME] [--poi NAME] [--toys N] [--inject 0,1]
+//!                             [--truth LIST] [--fit-fixed] [--fix p=v] [--strategy auto|exhaustive|coord|bnb]
+//!                             [--seed S] [--threshold 0.14] [--mass M] [--json OUT] [--plot OUT]
+//! combine-fit combine         -M <method> <card|ws> [combine's flags]
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -98,6 +108,16 @@ usage: combine-fit <command> <card> [options]
   combine-fit toys            <card> --toys N [--r 1.0] [--mode frequentist|prior|no-syst] [--seed S] [--mass M] --out FILE
   combine-fit abcd            <card> --spec FILE [--mass M] [--json FILE]
   combine-fit batch-script    --backend condor|slurm --command CMD --grid-points r1,r2,... --out DIR [--name NAME]
+  combine-fit inspect-workspace <file> [--ws NAME] [--export-hs3 OUT.json] [--json]
+  combine-fit parametric-fit  <file> [--ws NAME] [--data NAME] [--pois LIST] [--fix p=v] [--r-min X] [--r-max X]
+                              [--mass M] [--snapshot NAME] [--sumw2] [--strategy auto|exhaustive|coord|bnb]
+                              [--json OUT] [--plot OUT] [--channel CH] [--bins N] [--log-y]
+  combine-fit envelope-scan   <file> [--ws NAME] [--data NAME] [--poi NAME] [--min LO] [--max HI] [--points N]
+                              [--strategy auto|exhaustive|coord|bnb] [--fix p=v] [--stat-only] [--mass M]
+                              [--json OUT] [--plot OUT]
+  combine-fit bias-study      <file> [--ws NAME] [--data NAME] [--poi NAME] [--toys N] [--inject 0,1]
+                              [--truth LIST] [--fit-fixed] [--fix p=v] [--strategy auto|exhaustive|coord|bnb]
+                              [--seed S] [--threshold 0.14] [--mass M] [--json OUT] [--plot OUT]
 
 options:
   --mass M            value of $MASS in shapes lines (default 120; also mass key for plot-gof)
@@ -182,10 +202,26 @@ options:
   --backend B         batch-script: condor or slurm
   --command CMD       batch-script: worker command template
   --grid-points LIST  batch-script: comma-separated signal-strength grid points
-  --name NAME         batch-script: campaign / job name (default hybrid_grid)";
+  --name NAME         batch-script: campaign / job name (default hybrid_grid)
+  --ws NAME           inspect-workspace, parametric-fit, envelope-scan, bias-study, limits, significance: RooWorkspace key
+  --export-hs3 FILE   inspect-workspace: write HS3 v0.2 JSON representation of workspace
+  --data NAME         parametric-fit, envelope-scan, bias-study, limits, significance: dataset override in workspace
+  --snapshot NAME     parametric-fit: apply named snapshot stored in workspace before fitting
+  --sumw2             parametric-fit: compute RooFit-compatible SumW2Error(true) sandwich covariance
+  --strategy STRAT    parametric-fit, envelope-scan, bias-study: auto (default), exhaustive, coord, bnb
+  --channel CH        parametric-fit --plot: channel name or 0-based index to plot
+  --bins N            parametric-fit --plot: histogram bin count for unbinned channels (default 40)
+  --log-y             parametric-fit --plot: use logarithmic y-axis on upper fit panel
+  --poi NAME          envelope-scan, bias-study: target parameter of interest
+  --min LO  --max HI  envelope-scan: explicit scan window bounds
+  --stat-only         envelope-scan: freeze constrained nuisances while keeping discrete indices floating
+  --inject LIST       bias-study: comma-separated injected signal strengths (default 0,1)
+  --truth LIST        bias-study: comma-separated truth PDF indices or names (default: all active combos)
+  --fit-fixed         bias-study: also fit every fixed candidate combo alongside the discrete envelope
+  --threshold VAL     bias-study: |median pull| pass threshold (default 0.14)";
 
 /// The commands, and the options each takes: (name, takes a value).
-const COMMANDS: [(&str, &[(&str, bool)]); 26] = [
+const COMMANDS: [(&str, &[(&str, bool)]); 30] = [
     ("summary", &[("--mass", true)]),
     ("lint", &[("--mass", true), ("--max-kappa", true)]),
     (
@@ -222,6 +258,8 @@ const COMMANDS: [(&str, &[(&str, bool)]); 26] = [
         "limits",
         &[
             ("--mass", true),
+            ("--ws", true),
+            ("--data", true),
             ("--model", true),
             ("--po", true),
             ("--model-file", true),
@@ -240,6 +278,8 @@ const COMMANDS: [(&str, &[(&str, bool)]); 26] = [
         "significance",
         &[
             ("--mass", true),
+            ("--ws", true),
+            ("--data", true),
             ("--model", true),
             ("--po", true),
             ("--model-file", true),
@@ -518,6 +558,66 @@ const COMMANDS: [(&str, &[(&str, bool)]); 26] = [
             ("--walltime", true),
             ("--partition", true),
             ("--memory-mb", true),
+        ],
+    ),
+    (
+        "inspect-workspace",
+        &[("--ws", true), ("--export-hs3", true), ("--json", false)],
+    ),
+    (
+        "parametric-fit",
+        &[
+            ("--ws", true),
+            ("--data", true),
+            ("--pois", true),
+            ("--fix", true),
+            ("--r-min", true),
+            ("--r-max", true),
+            ("--mass", true),
+            ("--snapshot", true),
+            ("--sumw2", false),
+            ("--strategy", true),
+            ("--json", true),
+            ("--plot", true),
+            ("--channel", true),
+            ("--bins", true),
+            ("--log-y", false),
+        ],
+    ),
+    (
+        "envelope-scan",
+        &[
+            ("--ws", true),
+            ("--data", true),
+            ("--poi", true),
+            ("--min", true),
+            ("--max", true),
+            ("--points", true),
+            ("--strategy", true),
+            ("--fix", true),
+            ("--stat-only", false),
+            ("--mass", true),
+            ("--json", true),
+            ("--plot", true),
+        ],
+    ),
+    (
+        "bias-study",
+        &[
+            ("--ws", true),
+            ("--data", true),
+            ("--poi", true),
+            ("--toys", true),
+            ("--inject", true),
+            ("--truth", true),
+            ("--fit-fixed", false),
+            ("--fix", true),
+            ("--strategy", true),
+            ("--seed", true),
+            ("--threshold", true),
+            ("--mass", true),
+            ("--json", true),
+            ("--plot", true),
         ],
     ),
 ];
@@ -825,6 +925,10 @@ fn run(args: &Args) -> Result<u8, String> {
         "toys" => toys_cmd(args),
         "abcd" => abcd_cmd(args),
         "batch-script" => batch_script_cmd(args),
+        "inspect-workspace" => inspect_workspace_cmd(args),
+        "parametric-fit" => parametric_fit_cmd(args),
+        "envelope-scan" => envelope_scan_cmd(args),
+        "bias-study" => bias_study_cmd(args),
         _ => fit(args),
     }
 }
@@ -992,6 +1096,120 @@ fn validate(args: &Args) -> Result<u8, String> {
 fn limits_or_significance(args: &Args) -> Result<u8, String> {
     let mut results = Map::new();
     for path in &args.positional {
+        let p = Path::new(path);
+        if combine_fit::combine_cli::is_workspace_or_parametric_path(p) {
+            let mass_opt = match args.get("--mass") {
+                Some(_) => Some(args.number("--mass", 125.0f64)?),
+                None => None,
+            };
+            let compile_opts = combine_fit::workspace::CompileOptions {
+                data_name: args.get("--data").map(String::from),
+                mass: mass_opt,
+                ..combine_fit::workspace::CompileOptions::default()
+            };
+            let mut compiled = combine_fit::workspace::load_and_compile(
+                p,
+                args.get("--ws"),
+                &compile_opts,
+                &combine_fit::print,
+            )?;
+            combine_fit::combine_cli::ensure_primary_poi(&mut compiled.model);
+            let mut dm = combine_fit::discrete::DiscreteModel::from_compiled(&compiled)?;
+            if args.get("--r-min").is_some() {
+                let lo = args.number("--r-min", 0.0f64)?;
+                let poi_idx = dm.base.primary_poi()?;
+                let hi = dm.base.bounds[poi_idx].1;
+                if lo.is_nan() || lo > hi {
+                    return Err(format!("invalid POI bounds [{lo}, {hi}]"));
+                }
+                dm.base.bounds[poi_idx].0 = lo;
+                dm.base.initial[poi_idx] = dm.base.initial[poi_idx].clamp(lo, hi);
+            }
+            let key = p
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string());
+            println!("{key} ({path})");
+            let floating_discrete = combine_fit::combine_cli::has_floating_discrete(&dm);
+            let value = if args.command == "limits" {
+                if args.get("--single-point").is_some() {
+                    return Err("limits --single-point on workspace/parametric inputs is not supported yet".into());
+                }
+                let blind = args.flag("--blind");
+                let cl = args.number("--cl", 0.95)?;
+                let qtilde = match args.get("--qtilde") {
+                    Some(raw) => parse_bool_opt("--qtilde", raw)?,
+                    None => true,
+                };
+                let rule = match args.get("--rule") {
+                    None => combine_fit::stats::LimitRule::Cls,
+                    Some(raw) => match combine_fit::toys::HybridRule::parse(raw)? {
+                        combine_fit::toys::HybridRule::Cls => combine_fit::stats::LimitRule::Cls,
+                        combine_fit::toys::HybridRule::Pmu => combine_fit::stats::LimitRule::Pmu,
+                    },
+                };
+                let signal_for_expected = args.number("--signal-for-expected", 0.0)?;
+                let opts = combine_fit::stats::LimitsOptions {
+                    cl,
+                    blind,
+                    qtilde,
+                    rule,
+                    signal_for_expected,
+                    expected_only: false,
+                    observed_only: false,
+                };
+                let lim = if floating_discrete {
+                    combine_fit::discrete::envelope_limits(
+                        &dm,
+                        &opts,
+                        combine_fit::discrete::EnvelopeStrategy::Auto,
+                        &combine_fit::print,
+                    )?
+                } else {
+                    let mat = combine_fit::combine_cli::materialize_locked(&dm)?;
+                    combine_fit::parametric::asymptotic_limits_parametric(
+                        &mat,
+                        &opts,
+                        &combine_fit::print,
+                    )?
+                };
+                lim.to_json()
+            } else {
+                let opts = combine_fit::stats::SignificanceOptions {
+                    expected: args.flag("--expected"),
+                    expect_signal: args.number("--expect-signal", 1.0)?,
+                    uncapped: args.flag("--uncapped"),
+                    signal_for_significance: args.number("--null-signal", 0.0)?,
+                    use_minos: true,
+                };
+                let sig = if floating_discrete {
+                    combine_fit::discrete::envelope_significance(
+                        &dm,
+                        &opts,
+                        combine_fit::discrete::EnvelopeStrategy::Auto,
+                        &combine_fit::print,
+                    )?
+                } else {
+                    let mat = combine_fit::combine_cli::materialize_locked(&dm)?;
+                    combine_fit::parametric::significance_parametric(
+                        &mat,
+                        &opts,
+                        &combine_fit::print,
+                    )?
+                };
+                if args.flag("--pvalue") {
+                    println!(
+                        "  p-value = {} (Z = {})",
+                        combine_fit::pyfmt::g(sig.pvalue, 6),
+                        combine_fit::pyfmt::g(sig.significance, 6)
+                    );
+                }
+                sig.to_json()
+            };
+            results.insert(key, value);
+            continue;
+        }
+
         let (card, mut model) = combine_fit::load(path, args.mass(), &combine_fit::print)?;
         apply_native_physics_and_masks(&mut model, args)?;
         apply_native_poi_bounds(&mut model, args)?;
@@ -2497,6 +2715,847 @@ fn batch_script_cmd(args: &Args) -> Result<u8, String> {
     Ok(0)
 }
 
+/// Parse an envelope optimization strategy (`auto|exhaustive|coord|bnb`).
+fn parse_envelope_strategy(raw: &str) -> Result<combine_fit::discrete::EnvelopeStrategy, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(combine_fit::discrete::EnvelopeStrategy::Auto),
+        "exhaustive" => Ok(combine_fit::discrete::EnvelopeStrategy::Exhaustive),
+        "coord" | "coord-descent" | "coord_descent" => {
+            Ok(combine_fit::discrete::EnvelopeStrategy::CoordDescent)
+        }
+        "bnb" | "branch-and-bound" | "branch_and_bound" => {
+            Ok(combine_fit::discrete::EnvelopeStrategy::BranchAndBound)
+        }
+        other => Err(format!(
+            "--strategy: expected auto, exhaustive, coord, or bnb, got '{other}'"
+        )),
+    }
+}
+
+/// Parse repeatable `--fix name=value` options onto a [`combine_fit::discrete::DiscreteModel`],
+/// locking discrete slots when `name` matches a `RooMultiPdf` category index and returning the
+/// remaining continuous fixed `(name, value)` pairs.
+fn parse_wave3_fixes(
+    dm: &mut combine_fit::discrete::DiscreteModel,
+    items: &[&str],
+) -> Result<Vec<(String, f64)>, String> {
+    let mut fixed = Vec::new();
+    for item in items {
+        let (name, raw_v) = item
+            .split_once('=')
+            .ok_or_else(|| format!("--fix wants name=value, got {item}"))?;
+        let name = name.trim();
+        let raw_v = raw_v.trim();
+        let val: f64 = raw_v
+            .parse()
+            .map_err(|_| format!("--fix {name}: not a number: {raw_v}"))?;
+        if !val.is_finite() {
+            return Err(format!("--fix {name}: value must be finite"));
+        }
+        if dm.slots.iter().any(|s| s.index_name == name) {
+            if val < -1e-9 || (val - val.round()).abs() > 1e-6 {
+                return Err(format!(
+                    "--fix {name}={raw_v}: discrete index must be a non-negative integer"
+                ));
+            }
+            let idx = val.round() as usize;
+            dm.lock_index(name, idx)?;
+        } else if dm.base.index(name).is_some() {
+            if let Some(entry) = fixed.iter_mut().find(|(n, _)| n == name) {
+                entry.1 = val;
+            } else {
+                fixed.push((name.to_string(), val));
+            }
+        } else {
+            return Err(format!("--fix: unknown parameter '{name}'"));
+        }
+    }
+    Ok(fixed)
+}
+
+/// Human-readable PDF variant tag for `inspect-workspace --json`.
+fn pdf_kind_tag(pdf: &combine_fit::workspace::RooPdfDef) -> &str {
+    use combine_fit::workspace::RooPdfDef;
+    match pdf {
+        RooPdfDef::Gaussian { .. } => "RooGaussian",
+        RooPdfDef::Exponential { .. } => "RooExponential",
+        RooPdfDef::Chebychev { .. } => "RooChebychev",
+        RooPdfDef::Bernstein { .. } => "RooBernstein",
+        RooPdfDef::Polynomial { .. } => "RooPolynomial",
+        RooPdfDef::CrystalBall { .. } => "RooCrystalBall",
+        RooPdfDef::DoubleCrystalBall { .. } => "RooDoubleCrystalBall",
+        RooPdfDef::Voigtian { .. } => "RooVoigtian",
+        RooPdfDef::BreitWigner { .. } => "RooBreitWigner",
+        RooPdfDef::Landau { .. } => "RooLandau",
+        RooPdfDef::Argus { .. } => "RooArgusBG",
+        RooPdfDef::PowerLaw { .. } => "PowerLaw",
+        RooPdfDef::Laurent { .. } => "Laurent",
+        RooPdfDef::Dijet { .. } => "Dijet",
+        RooPdfDef::SumExp { .. } => "SumExp",
+        RooPdfDef::GenericPdf { .. } => "RooGenericPdf",
+        RooPdfDef::HistPdf { .. } => "RooHistPdf",
+        RooPdfDef::ParametricShapeBinPdf { .. } => "RooParametricShapeBinPdf",
+        RooPdfDef::AddPdf { .. } => "RooAddPdf",
+        RooPdfDef::ProdPdf { .. } => "RooProdPdf",
+        RooPdfDef::ExtendPdf { .. } => "RooExtendPdf",
+        RooPdfDef::Simultaneous { .. } => "RooSimultaneous",
+        RooPdfDef::MultiPdf { .. } => "RooMultiPdf",
+        RooPdfDef::Unsupported { class_name, .. } => class_name.as_str(),
+    }
+}
+
+/// `combine-fit inspect-workspace <FILE> [--ws NAME] [--export-hs3 OUT.json] [--json]`
+fn inspect_workspace_cmd(args: &Args) -> Result<u8, String> {
+    let path = Path::new(args.card());
+    let graph = combine_fit::workspace::load_workspace_any(path, args.get("--ws"))?;
+    let validation = combine_fit::workspace::validate_workspace(&graph);
+    let summary_text = combine_fit::workspace::summarize_workspace(&graph);
+
+    let exported_hs3 = if let Some(out) = args.get("--export-hs3") {
+        let hs3 = combine_fit::workspace::export_hs3_json(&graph)?;
+        let out_path = Path::new(out);
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        std::fs::write(out_path, hs3 + "\n").map_err(|e| format!("{out}: {e}"))?;
+        Some(out.to_string())
+    } else {
+        None
+    };
+
+    if args.flag("--json") {
+        let vars: Vec<Value> = graph
+            .variables
+            .values()
+            .map(|v| {
+                json!({
+                    "name": v.name,
+                    "value": v.value,
+                    "min": v.min,
+                    "max": v.max,
+                    "error": v.error,
+                    "constant": v.constant,
+                })
+            })
+            .collect();
+        let cats: Vec<Value> = graph
+            .categories
+            .values()
+            .map(|c| {
+                json!({
+                    "name": c.name,
+                    "index": c.index,
+                    "states": c.states,
+                })
+            })
+            .collect();
+        let pdfs: Vec<Value> = graph
+            .pdfs
+            .iter()
+            .map(|(name, def)| json!({ "name": name, "kind": pdf_kind_tag(def) }))
+            .collect();
+        let datasets: Vec<Value> = graph
+            .datasets
+            .values()
+            .map(|ds| {
+                json!({
+                    "name": ds.name,
+                    "observables": ds.observables,
+                    "num_entries": ds.num_entries,
+                    "sum_weights": ds.sum_weights,
+                    "weighted": ds.weights.is_some(),
+                })
+            })
+            .collect();
+        let data_hists: Vec<Value> = graph
+            .data_hists
+            .values()
+            .map(|dh| {
+                json!({
+                    "name": dh.name,
+                    "observables": dh.observables,
+                    "sum_entries": dh.sum_entries,
+                })
+            })
+            .collect();
+        let model_configs: Vec<Value> = graph
+            .model_configs
+            .iter()
+            .map(|mc| {
+                json!({
+                    "name": mc.name,
+                    "pdf": mc.pdf,
+                    "observables": mc.observables,
+                    "pois": mc.pois,
+                    "nuisances": mc.nuisances,
+                    "global_observables": mc.global_observables,
+                })
+            })
+            .collect();
+        let snapshots: Vec<Value> = graph
+            .snapshots
+            .iter()
+            .map(|(name, items)| json!({ "name": name, "num_vars": items.len() }))
+            .collect();
+        let payload = json!({
+            "file": args.card(),
+            "name": graph.name,
+            "title": graph.title,
+            "valid": validation.is_ok(),
+            "validation_error": validation.err(),
+            "counts": {
+                "variables": graph.variables.len(),
+                "categories": graph.categories.len(),
+                "formulas": graph.formulas.len(),
+                "pdfs": graph.pdfs.len(),
+                "functions": graph.functions.len(),
+                "datasets": graph.datasets.len(),
+                "data_hists": graph.data_hists.len(),
+                "model_configs": graph.model_configs.len(),
+                "snapshots": graph.snapshots.len(),
+            },
+            "discrete_params": graph.discrete_params,
+            "model_configs": model_configs,
+            "variables": vars,
+            "categories": cats,
+            "pdfs": pdfs,
+            "functions": graph.functions.keys().collect::<Vec<_>>(),
+            "formulas": graph.formulas.keys().collect::<Vec<_>>(),
+            "datasets": datasets,
+            "data_hists": data_hists,
+            "snapshots": snapshots,
+            "exported_hs3": exported_hs3,
+            "summary": summary_text,
+        });
+        let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+        println!("{text}");
+    } else {
+        print!("{summary_text}");
+        if let Err(err) = validation {
+            eprintln!("warning: workspace validation note: {err}");
+        }
+        if let Some(out) = exported_hs3 {
+            println!("wrote HS3 v0.2 JSON to {out}");
+        }
+    }
+    Ok(0)
+}
+
+/// `combine-fit parametric-fit <FILE> [--ws NAME] [--data NAME] [--pois LIST] [--fix p=v] [--r-min X] [--r-max X] [--mass M] [--snapshot NAME] [--sumw2] [--strategy auto|exhaustive|coord|bnb] [--json OUT] [--plot OUT] [--channel CH] [--bins N] [--log-y]`
+fn parametric_fit_cmd(args: &Args) -> Result<u8, String> {
+    let path = Path::new(args.card());
+    let pois_opt = if !args.all("--pois").is_empty() {
+        Some(split_csv_options(&args.all("--pois"))?)
+    } else {
+        None
+    };
+    let mass_opt = match args.get("--mass") {
+        Some(_) => Some(args.number("--mass", 125.0f64)?),
+        None => None,
+    };
+    let compile_opts = combine_fit::workspace::CompileOptions {
+        pdf_name: None,
+        data_name: args.get("--data").map(String::from),
+        pois: pois_opt,
+        mass: mass_opt,
+        apply_snapshot: args.get("--snapshot").map(String::from),
+    };
+    let mut compiled = combine_fit::workspace::load_and_compile(
+        path,
+        args.get("--ws"),
+        &compile_opts,
+        &combine_fit::print,
+    )?;
+    combine_fit::combine_cli::ensure_primary_poi(&mut compiled.model);
+    let mut dm = combine_fit::discrete::DiscreteModel::from_compiled(&compiled)?;
+
+    if args.get("--r-min").is_some() || args.get("--r-max").is_some() {
+        let poi_idx = dm.base.primary_poi()?;
+        let lo = match args.get("--r-min") {
+            Some(_) => args.number("--r-min", 0.0f64)?,
+            None => dm.base.bounds[poi_idx].0,
+        };
+        let hi = match args.get("--r-max") {
+            Some(_) => args.number("--r-max", f64::INFINITY)?,
+            None => dm.base.bounds[poi_idx].1,
+        };
+        if lo.is_nan() || hi.is_nan() || lo > hi {
+            return Err(format!("invalid POI bounds [{lo}, {hi}]"));
+        }
+        dm.base.bounds[poi_idx] = (lo, hi);
+        dm.base.initial[poi_idx] = dm.base.initial[poi_idx].clamp(lo, hi);
+    }
+
+    let fixed_cont = parse_wave3_fixes(&mut dm, &args.all("--fix"))?;
+    let strategy = parse_envelope_strategy(args.get("--strategy").unwrap_or("auto"))?;
+    let sumw2 = args.flag("--sumw2");
+    let fit_opts = combine_fit::parametric::ParametricFitOptions {
+        sumw2_error: sumw2,
+        ..combine_fit::parametric::ParametricFitOptions::default()
+    };
+
+    let floating_discrete = combine_fit::combine_cli::has_floating_discrete(&dm);
+    let (res, discrete_info, plot_model) = if floating_discrete {
+        let dres = combine_fit::discrete::fit_discrete_with(
+            &dm,
+            &fixed_cont,
+            None,
+            &fit_opts,
+            strategy,
+            &combine_fit::print,
+        )?;
+        let (mat, _, _) = dm.materialize(&dres.best_combo)?;
+        let combo_desc: Vec<String> = dm
+            .slots
+            .iter()
+            .zip(&dres.best_combo)
+            .zip(&dres.best_labels)
+            .map(|((slot, &idx), lbl)| format!("{} = {idx} ({lbl})", slot.index_name))
+            .collect();
+        println!(
+            "\ndiscrete winner: {}  (penalized NLL = {}, raw NLL = {}, penalty = {}, evaluated = {})",
+            combo_desc.join(", "),
+            combine_fit::pyfmt::g(dres.penalized_nll, 8),
+            combine_fit::pyfmt::g(dres.raw_nll, 8),
+            combine_fit::pyfmt::g(dres.penalty, 4),
+            dres.candidates_evaluated
+        );
+        let bma_json: Vec<Value> = dres
+            .bma_weights
+            .iter()
+            .map(|(c, w)| json!({ "combo": c, "label": dm.combo_label(c), "weight": w }))
+            .collect();
+        let info = json!({
+            "best_combo": dres.best_combo,
+            "best_labels": dres.best_labels,
+            "penalized_nll": dres.penalized_nll,
+            "raw_nll": dres.raw_nll,
+            "penalty": dres.penalty,
+            "candidates_evaluated": dres.candidates_evaluated,
+            "bma_weights": bma_json,
+        });
+        (dres.best_fit, Some(info), mat)
+    } else {
+        let mat = combine_fit::combine_cli::materialize_locked(&dm)?;
+        let fres = combine_fit::parametric::fit_parametric_with(
+            &mat,
+            &fixed_cont,
+            None,
+            &fit_opts,
+            &combine_fit::print,
+        )?;
+        let info = if !dm.slots.is_empty() {
+            let combo = dm.default_combo();
+            let labels = dm.combo_names(&combo);
+            let penalty = dm.penalty(&combo).unwrap_or(0.0);
+            println!(
+                "\nlocked discrete PDF: {}  (penalty = {})",
+                labels.join(" / "),
+                combine_fit::pyfmt::g(penalty, 4)
+            );
+            Some(json!({
+                "best_combo": combo,
+                "best_labels": labels,
+                "penalized_nll": fres.nll + penalty,
+                "raw_nll": fres.nll,
+                "penalty": penalty,
+                "candidates_evaluated": 1,
+                "locked": true,
+            }))
+        } else {
+            None
+        };
+        (fres, info, mat)
+    };
+
+    println!("\nparameters:\n{}", res.table(None));
+    if sumw2 {
+        println!("(covariance: RooFit SumW2Error sandwich)");
+    }
+
+    if let Some(json_out) = args.get("--json") {
+        let mut parameters = Map::new();
+        for (i, name) in res.names.iter().enumerate() {
+            parameters.insert(
+                name.clone(),
+                json!({ "value": res.values[i], "error": res.errors[i] }),
+            );
+        }
+        let n = res.names.len();
+        let covariance: Vec<Vec<f64>> = (0..n)
+            .map(|r| (0..n).map(|c| res.covariance[(r, c)]).collect())
+            .collect();
+        let fixed_map: Map<String, Value> =
+            fixed_cont.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+        let mut payload = json!({
+            "file": args.card(),
+            "converged": res.converged,
+            "message": res.message,
+            "nll": res.nll,
+            "edm": res.edm,
+            "sumw2": sumw2,
+            "warnings": res.warnings,
+            "fixed": fixed_map,
+            "parameters": parameters,
+            "covariance": covariance,
+        });
+        if let (Some(obj), Some(d_info)) = (payload.as_object_mut(), discrete_info) {
+            obj.insert("discrete".into(), d_info);
+        }
+        write_json(Path::new(json_out), &payload)?;
+        println!("wrote {json_out}");
+    }
+
+    if let Some(plot_out) = args.get("--plot") {
+        #[cfg(feature = "plots")]
+        {
+            let ch_idx = if let Some(ch_spec) = args.get("--channel") {
+                if let Some(pos) = plot_model
+                    .channels
+                    .iter()
+                    .position(|c| c.name() == ch_spec)
+                {
+                    pos
+                } else if let Ok(idx) = ch_spec.parse::<usize>() {
+                    if idx < plot_model.channels.len() {
+                        idx
+                    } else {
+                        return Err(format!(
+                            "--channel: index {idx} out of range ({} channels)",
+                            plot_model.channels.len()
+                        ));
+                    }
+                } else {
+                    let avail: Vec<&str> = plot_model.channels.iter().map(|c| c.name()).collect();
+                    return Err(format!(
+                        "--channel: unknown channel '{ch_spec}' (available: {})",
+                        avail.join(", ")
+                    ));
+                }
+            } else {
+                plot_model
+                    .channels
+                    .iter()
+                    .position(|c| {
+                        !matches!(c, combine_fit::parametric::ParametricChannel::BinnedTemplate { .. })
+                    })
+                    .unwrap_or(0)
+            };
+            let n_bins: usize = args.number("--bins", 40usize)?;
+            if n_bins == 0 {
+                return Err("--bins must be >= 1".into());
+            }
+            let x_label = match &plot_model.channels[ch_idx] {
+                combine_fit::parametric::ParametricChannel::Unbinned { observables, .. } => {
+                    observables.first().cloned().unwrap_or_else(|| "x".into())
+                }
+                combine_fit::parametric::ParametricChannel::BinnedParametric {
+                    observable, ..
+                } => observable.clone(),
+                combine_fit::parametric::ParametricChannel::BinnedTemplate { .. } => {
+                    return Err(format!(
+                        "parametric-fit --plot: channel '{}' is a BinnedTemplate channel",
+                        plot_model.channels[ch_idx].name()
+                    ));
+                }
+            };
+            // Optional B-only overlay when a POI is present and not already fixed.
+            let bonly_point = plot_model
+                .primary_poi_name()
+                .ok()
+                .and_then(|poi_name| {
+                    if fixed_cont.iter().any(|(n, _)| n == poi_name) {
+                        return None;
+                    }
+                    let mut b_fixed = fixed_cont.clone();
+                    b_fixed.push((poi_name.to_string(), 0.0));
+                    let fast = combine_fit::parametric::ParametricFitOptions {
+                        compute_covariance: false,
+                        ..combine_fit::parametric::ParametricFitOptions::default()
+                    };
+                    combine_fit::parametric::fit_parametric_with(
+                        &plot_model,
+                        &b_fixed,
+                        Some(&res.point),
+                        &fast,
+                        &combine_fit::quiet,
+                    )
+                    .ok()
+                    .filter(|r| r.nll.is_finite())
+                    .map(|r| r.point)
+                });
+            let plot_opts = combine_fit::plots::ParametricPlotOptions {
+                title: Some(format!("Channel: {}", plot_model.channels[ch_idx].name())),
+                x_label,
+                n_bins,
+                log_y: args.flag("--log-y"),
+                ..combine_fit::plots::ParametricPlotOptions::default()
+            };
+            combine_fit::plots::plot_parametric_fit(
+                &plot_model,
+                ch_idx,
+                &res.point,
+                bonly_point.as_deref(),
+                Path::new(plot_out),
+                &plot_opts,
+            )?;
+            println!("wrote {plot_out}");
+        }
+        #[cfg(not(feature = "plots"))]
+        {
+            let _ = (&plot_model, plot_out);
+            return Err(
+                "parametric-fit --plot: combine-fit was built without the plots feature".into(),
+            );
+        }
+    }
+
+    Ok(if res.converged { 0 } else { 2 })
+}
+
+/// `combine-fit envelope-scan <FILE> [--ws NAME] [--data NAME] [--poi NAME] [--min LO] [--max HI] [--points N] [--strategy auto|exhaustive|coord|bnb] [--fix p=v] [--stat-only] [--mass M] [--json OUT] [--plot OUT]`
+fn envelope_scan_cmd(args: &Args) -> Result<u8, String> {
+    let path = Path::new(args.card());
+    let mass_opt = match args.get("--mass") {
+        Some(_) => Some(args.number("--mass", 125.0f64)?),
+        None => None,
+    };
+    let compile_opts = combine_fit::workspace::CompileOptions {
+        pdf_name: None,
+        data_name: args.get("--data").map(String::from),
+        pois: args.get("--poi").map(|p| vec![p.to_string()]),
+        mass: mass_opt,
+        apply_snapshot: None,
+    };
+    let mut compiled = combine_fit::workspace::load_and_compile(
+        path,
+        args.get("--ws"),
+        &compile_opts,
+        &combine_fit::print,
+    )?;
+    combine_fit::combine_cli::ensure_primary_poi(&mut compiled.model);
+    let mut dm = combine_fit::discrete::DiscreteModel::from_compiled(&compiled)?;
+
+    let mut fixed_cont = parse_wave3_fixes(&mut dm, &args.all("--fix"))?;
+    if args.flag("--stat-only") {
+        for (name, val) in dm.freeze_constrained_nuisances_keeping_discrete() {
+            if !fixed_cont.iter().any(|(n, _)| n == &name) {
+                fixed_cont.push((name, val));
+            }
+        }
+    }
+    let strategy = parse_envelope_strategy(args.get("--strategy").unwrap_or("auto"))?;
+    let poi_name = match args.get("--poi") {
+        Some(p) => p.to_string(),
+        None => dm.base.primary_poi_name()?.to_string(),
+    };
+    let poi_idx = dm
+        .base
+        .index(&poi_name)
+        .ok_or_else(|| format!("envelope-scan: unknown POI '{poi_name}'"))?;
+
+    let points: usize = args.number("--points", 41usize)?;
+    if points < 2 {
+        return Err(format!(
+            "envelope-scan: --points must be at least 2, got {points}"
+        ));
+    }
+
+    let req_min = match args.get("--min") {
+        Some(_) => Some(args.number("--min", 0.0f64)?),
+        None => None,
+    };
+    let req_max = match args.get("--max") {
+        Some(_) => Some(args.number("--max", 1.0f64)?),
+        None => None,
+    };
+    if let Some(lo) = req_min {
+        if lo < dm.base.bounds[poi_idx].0 {
+            dm.base.bounds[poi_idx].0 = lo;
+        }
+    }
+    if let Some(hi) = req_max {
+        if hi > dm.base.bounds[poi_idx].1 {
+            dm.base.bounds[poi_idx].1 = hi;
+        }
+    }
+
+    let (lo, hi) = match (req_min, req_max) {
+        (Some(a), Some(b)) => (a, b),
+        (opt_a, opt_b) => {
+            let init = combine_fit::discrete::fit_discrete(
+                &dm,
+                &fixed_cont,
+                strategy,
+                &combine_fit::quiet,
+            )?;
+            let best_val = init.best_fit.point[poi_idx];
+            let sigma = init
+                .best_fit
+                .names
+                .iter()
+                .position(|n| n == &poi_name)
+                .map(|i| init.best_fit.errors[i])
+                .filter(|e| e.is_finite() && *e > 1e-4)
+                .unwrap_or_else(|| best_val.abs().max(1.0) * 0.5);
+            let (b_lo, b_hi) = dm.base.bounds[poi_idx];
+            let a = opt_a.unwrap_or_else(|| {
+                let est = best_val - 3.0 * sigma;
+                if b_lo.is_finite() { est.max(b_lo) } else { est }
+            });
+            let b = opt_b.unwrap_or_else(|| {
+                let est = (best_val + 3.0 * sigma).max(a + 1.0);
+                if b_hi.is_finite() { est.min(b_hi) } else { est }
+            });
+            (a, b)
+        }
+    };
+    if !(lo.is_finite() && hi.is_finite() && hi > lo) {
+        return Err(format!("envelope-scan: invalid range [{lo}, {hi}]"));
+    }
+
+    let xs: Vec<f64> = (0..points)
+        .map(|i| lo + (hi - lo) * (i as f64) / ((points - 1) as f64))
+        .collect();
+    let scan = combine_fit::discrete::profile_envelope_1d(
+        &dm,
+        &poi_name,
+        &xs,
+        &fixed_cont,
+        strategy,
+        &combine_fit::print,
+    )?;
+
+    let best_poi = scan.best_fit.best_fit.point[poi_idx];
+    println!(
+        "\nEnvelope scan on {poi_name} ({} points in [{}, {}]):",
+        scan.points.len(),
+        combine_fit::pyfmt::g(lo, 5),
+        combine_fit::pyfmt::g(hi, 5)
+    );
+    println!(
+        "  best fit {poi_name} = {}  (winner: [{}], pen_nll = {}, penalty = {})",
+        combine_fit::pyfmt::g(best_poi, 6),
+        scan.best_fit.best_labels.join(" / "),
+        combine_fit::pyfmt::g(scan.best_fit.penalized_nll, 8),
+        combine_fit::pyfmt::g(scan.best_fit.penalty, 4)
+    );
+    if let Some((a68, b68)) = scan.interval_68 {
+        println!(
+            "  68% CL interval : [{}, {}]  (-{}/+{})",
+            combine_fit::pyfmt::g(a68, 6),
+            combine_fit::pyfmt::g(b68, 6),
+            combine_fit::pyfmt::g((best_poi - a68).max(0.0), 5),
+            combine_fit::pyfmt::g((b68 - best_poi).max(0.0), 5),
+        );
+    }
+    if let Some((a95, b95)) = scan.interval_95 {
+        println!(
+            "  95% CL interval : [{}, {}]  (-{}/+{})",
+            combine_fit::pyfmt::g(a95, 6),
+            combine_fit::pyfmt::g(b95, 6),
+            combine_fit::pyfmt::g((best_poi - a95).max(0.0), 5),
+            combine_fit::pyfmt::g((b95 - best_poi).max(0.0), 5),
+        );
+    }
+    if scan.switching_points.is_empty() {
+        println!("  switching points: none");
+    } else {
+        println!("  switching points ({}):", scan.switching_points.len());
+        for (x_sw, left, right) in &scan.switching_points {
+            println!(
+                "    {poi_name} = {}: [{}] -> [{}]",
+                combine_fit::pyfmt::g(*x_sw, 6),
+                dm.combo_label(left),
+                dm.combo_label(right)
+            );
+        }
+    }
+
+    if let Some(json_out) = args.get("--json") {
+        let out_path = Path::new(json_out);
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        std::fs::write(out_path, scan.to_json() + "\n")
+            .map_err(|e| format!("{json_out}: {e}"))?;
+        println!("wrote {json_out}");
+    }
+
+    if let Some(plot_out) = args.get("--plot") {
+        #[cfg(feature = "plots")]
+        {
+            let popts = combine_fit::plots::EnvelopePlotOptions::default();
+            combine_fit::plots::plot_envelope_scan(&scan, Path::new(plot_out), &popts)?;
+            println!("wrote {plot_out}");
+        }
+        #[cfg(not(feature = "plots"))]
+        {
+            let _ = plot_out;
+            return Err(
+                "envelope-scan --plot: combine-fit was built without the plots feature".into(),
+            );
+        }
+    }
+    Ok(0)
+}
+
+/// Parse `--truth LIST` entries into discrete combinations (`Vec<Vec<usize>>`).
+/// Supports candidate indices (`0,1`), candidate names (`bkg_exp,bkg_pow`), and multi-slot
+/// colon/slash-separated tuples (`0:1,1:0` or `bkg_exp/bkg_pow`).
+fn parse_truth_combos(
+    dm: &combine_fit::discrete::DiscreteModel,
+    raw_items: &[&str],
+) -> Result<Vec<Vec<usize>>, String> {
+    let tokens = split_csv_options(raw_items)?;
+    if tokens.is_empty() {
+        return Ok(Vec::new());
+    }
+    let n_slots = dm.slots.len();
+    if n_slots == 0 {
+        return Err("--truth: workspace contains no RooMultiPdf discrete slots".into());
+    }
+    let resolve_slot = |s_idx: usize, tok: &str| -> Result<usize, String> {
+        let slot = &dm.slots[s_idx];
+        if let Ok(idx) = tok.parse::<usize>() {
+            if idx < slot.candidates.len() {
+                return Ok(idx);
+            }
+            return Err(format!(
+                "--truth: index {idx} out of range for '{}' (0..{})",
+                slot.index_name,
+                slot.candidates.len()
+            ));
+        }
+        slot.candidates
+            .iter()
+            .position(|c| c.name == tok)
+            .ok_or_else(|| {
+                let avail: Vec<String> = slot
+                    .candidates
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| format!("{i}:{}", c.name))
+                    .collect();
+                format!(
+                    "--truth: unknown candidate '{tok}' for '{}' (available: {})",
+                    slot.index_name,
+                    avail.join(", ")
+                )
+            })
+    };
+
+    let mut out = Vec::with_capacity(tokens.len());
+    for tok in tokens {
+        let combo = if n_slots == 1 {
+            vec![resolve_slot(0, &tok)?]
+        } else {
+            let sep = if tok.contains(':') { ':' } else { '/' };
+            let parts: Vec<&str> = tok.split(sep).map(str::trim).collect();
+            if parts.len() != n_slots {
+                return Err(format!(
+                    "--truth '{tok}': expected {n_slots} slot entries separated by ':' or '/'"
+                ));
+            }
+            parts
+                .iter()
+                .enumerate()
+                .map(|(s, p)| resolve_slot(s, p))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        if !out.contains(&combo) {
+            out.push(combo);
+        }
+    }
+    Ok(out)
+}
+
+/// `combine-fit bias-study <FILE> [--ws NAME] [--data NAME] [--poi NAME] [--toys N] [--inject 0,1] [--truth LIST] [--fit-fixed] [--fix p=v] [--strategy auto|exhaustive|coord|bnb] [--seed S] [--threshold 0.14] [--mass M] [--json OUT] [--plot OUT]`
+fn bias_study_cmd(args: &Args) -> Result<u8, String> {
+    let path = Path::new(args.card());
+    let mass_opt = match args.get("--mass") {
+        Some(_) => Some(args.number("--mass", 125.0f64)?),
+        None => None,
+    };
+    let compile_opts = combine_fit::workspace::CompileOptions {
+        pdf_name: None,
+        data_name: args.get("--data").map(String::from),
+        pois: args.get("--poi").map(|p| vec![p.to_string()]),
+        mass: mass_opt,
+        apply_snapshot: None,
+    };
+    let mut compiled = combine_fit::workspace::load_and_compile(
+        path,
+        args.get("--ws"),
+        &compile_opts,
+        &combine_fit::print,
+    )?;
+    combine_fit::combine_cli::ensure_primary_poi(&mut compiled.model);
+    let mut dm = combine_fit::discrete::DiscreteModel::from_compiled(&compiled)?;
+
+    // Apply optional `--fix` (locking discrete indices or marking continuous params constant).
+    let fixed_cont = parse_wave3_fixes(&mut dm, &args.all("--fix"))?;
+    for (name, val) in fixed_cont {
+        if let Some(idx) = dm.base.index(&name) {
+            dm.base.initial[idx] = val;
+            if !dm.base.constant.contains(&idx) {
+                dm.base.constant.push(idx);
+            }
+        }
+    }
+
+    let n_toys: usize = args.number("--toys", 200usize)?;
+    if n_toys == 0 {
+        return Err("bias-study: --toys must be >= 1".into());
+    }
+    let injected_signals = match args.get("--inject") {
+        Some(raw) => parse_csv_f64("--inject", raw)?,
+        None => vec![0.0, 1.0],
+    };
+    let truth_combos = parse_truth_combos(&dm, &args.all("--truth"))?;
+    let strategy = parse_envelope_strategy(args.get("--strategy").unwrap_or("auto"))?;
+    let seed: u64 = args.number("--seed", 42u64)?;
+    let pull_threshold: f64 = args.number("--threshold", 0.14f64)?;
+
+    let cfg = combine_fit::discrete::BiasStudyConfig {
+        truth_combos,
+        fit_fixed_combos: args.flag("--fit-fixed"),
+        injected_signals,
+        n_toys,
+        seed,
+        strategy,
+        pull_threshold,
+    };
+    let result = combine_fit::discrete::run_bias_study(&dm, &cfg, &combine_fit::print)?;
+    println!("\n{}", result.summary_table());
+
+    if let Some(json_out) = args.get("--json") {
+        let out_path = Path::new(json_out);
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        std::fs::write(out_path, result.to_json() + "\n")
+            .map_err(|e| format!("{json_out}: {e}"))?;
+        println!("wrote {json_out}");
+    }
+
+    if let Some(plot_out) = args.get("--plot") {
+        #[cfg(feature = "plots")]
+        {
+            let popts = combine_fit::plots::BiasPlotOptions::default();
+            combine_fit::plots::plot_bias_study(&result, Path::new(plot_out), &popts)?;
+            println!("wrote {plot_out}");
+        }
+        #[cfg(not(feature = "plots"))]
+        {
+            let _ = plot_out;
+            return Err("bias-study --plot: combine-fit was built without the plots feature".into());
+        }
+    }
+
+    Ok(0)
+}
+
 fn fit(args: &Args) -> Result<u8, String> {
     let (_, mut model) = combine_fit::load(args.card(), args.mass(), &combine_fit::print)?;
     apply_native_physics_and_masks(&mut model, args)?;
@@ -2685,5 +3744,13 @@ mod tests {
         assert!(parse_args(&argv("abcd a.txt --spec abcd.toml --json abcd.json")).is_ok());
         assert!(parse_args(&argv("batch-script --backend condor --grid-points 0.5,1.0")).is_err()); // --out required
         assert!(parse_args(&argv("batch-script --backend slurm --command combine-fit --grid-points 0.5,1.0,1.5 --out jobs --name run1")).is_ok());
+        // Wave 3 flagship subcommands
+        assert!(parse_args(&argv("inspect-workspace ws.root --ws w --export-hs3 out.json --json")).is_ok());
+        assert!(parse_args(&argv("inspect-workspace ws.root --json=foo")).is_err()); // --json is a flag on inspect-workspace
+        assert!(parse_args(&argv("parametric-fit ws.root --ws w --data data_obs --pois r --fix MH=125 --r-min -2 --r-max 5 --mass 125 --snapshot s0 --sumw2 --strategy bnb --json out.json --plot out.svg --channel ch1 --bins 30 --log-y")).is_ok());
+        assert!(parse_args(&argv("envelope-scan ws.root --ws w --data data_obs --poi r --min -1 --max 3 --points 25 --strategy exhaustive --fix MH=125 --stat-only --mass 125 --json env.json --plot env.svg")).is_ok());
+        assert!(parse_args(&argv("bias-study ws.root --ws w --data data_obs --poi r --toys 20 --inject 0,1 --truth 0,1 --fit-fixed --fix MH=125 --strategy coord --seed 7 --threshold 0.14 --mass 125 --json bias.json --plot bias.svg")).is_ok());
+        assert!(parse_args(&argv("limits ws.root --ws w --data data_obs --cl 0.95 --rule Pmu")).is_ok());
+        assert!(parse_args(&argv("significance ws.root --ws w --data data_obs --uncapped --pvalue")).is_ok());
     }
 }
