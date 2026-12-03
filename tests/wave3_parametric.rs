@@ -224,6 +224,7 @@ fn oracle1_unbinned_hgg_dcb_exp_matches_live_roofit_and_combine() {
         assert_close(&format!("O1 CLs exp[{k}] vs Combine"), lim_cls.expected[k], ora, 2e-3, 5e-4);
     }
 
+    // Native Pmu (legacy_pmu_compat = false): REV-STAT-03 gives exact 0.0 when s_q <= 0 (exp-2 at 95% CL).
     let lim_pmu = asymptotic_limits_parametric(
         &m,
         &LimitsOptions {
@@ -234,12 +235,31 @@ fn oracle1_unbinned_hgg_dcb_exp_matches_live_roofit_and_combine() {
     )
     .unwrap();
     assert_close("O1 Pmu obs vs Combine", lim_pmu.observed.unwrap(), 1.7263, 2e-3, 5e-4);
+    assert_eq!(lim_pmu.expected[0], 0.0, "O1 native Pmu exp[0] must be 0.0 (REV-STAT-03)");
     let exp_pmu_oracle = [0.0736, 0.1484, 0.3926, 0.6555, 0.9284];
+    for (k, &ora) in exp_pmu_oracle.iter().enumerate().skip(1) {
+        assert_close(&format!("O1 Pmu exp[{k}] vs Combine"), lim_pmu.expected[k], ora, 2e-3, 1e-3);
+    }
+    // Legacy Combine compat mode (legacy_pmu_compat = true) reproduces Combine's squared exp-2 branch.
+    let lim_pmu_legacy = asymptotic_limits_parametric(
+        &m,
+        &LimitsOptions {
+            rule: LimitRule::Pmu,
+            legacy_pmu_compat: true,
+            ..LimitsOptions::default()
+        },
+        &combine_fit::quiet,
+    )
+    .unwrap();
     for (k, &ora) in exp_pmu_oracle.iter().enumerate() {
-        // Combine's default binary-search accuracy stops early near r=0.07 (exp-2);
-        // our Brent solver finds exact root 0.07095 vs Combine's 0.0736.
         let atol = if k == 0 { 3e-3 } else { 1e-3 };
-        assert_close(&format!("O1 Pmu exp[{k}] vs Combine"), lim_pmu.expected[k], ora, 2e-3, atol);
+        assert_close(
+            &format!("O1 Pmu legacy exp[{k}] vs Combine"),
+            lim_pmu_legacy.expected[k],
+            ora,
+            2e-3,
+            atol,
+        );
     }
 
     // qtilde=0 CLs: finite monotonic quantiles (cleanly avoiding Combine's -19.9997 negative-branch bug).

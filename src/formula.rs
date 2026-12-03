@@ -45,12 +45,31 @@ pub enum Expr {
     Call(String, Vec<Expr>),
 }
 
+/// Maximum allowed syntactic nesting depth in [`parse`] (`REV-ARCH-05`).
+pub const MAX_PARSE_DEPTH: usize = 256;
+
 struct Parser<'a> {
     text: &'a [u8],
     at: usize,
+    depth: usize,
 }
 
 impl Parser<'_> {
+    fn with_depth<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(format!(
+                "formula nesting depth exceeded maximum limit ({MAX_PARSE_DEPTH})"
+            ));
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
+    }
+
     fn skip(&mut self) {
         while self.at < self.text.len() && self.text[self.at].is_ascii_whitespace() {
             self.at += 1;
@@ -75,12 +94,12 @@ impl Parser<'_> {
         let cond = self.logical_or()?;
         if self.peek() == Some(b'?') {
             self.at += 1;
-            let then_branch = self.expr()?;
+            let then_branch = self.with_depth(Self::expr)?;
             if self.peek() != Some(b':') {
                 return Err("missing : in ternary expression".into());
             }
             self.at += 1;
-            let else_branch = self.ternary()?;
+            let else_branch = self.with_depth(Self::ternary)?;
             return Ok(Expr::Ternary(
                 Box::new(cond),
                 Box::new(then_branch),
@@ -183,26 +202,34 @@ impl Parser<'_> {
         match self.peek() {
             Some(b'-') => {
                 self.at += 1;
-                return Ok(Expr::Neg(Box::new(self.unary()?)));
+                return Ok(Expr::Neg(Box::new(self.with_depth(Self::unary)?)));
             }
             Some(b'+') => {
                 self.at += 1;
-                return self.unary();
+                return self.with_depth(Self::unary);
             }
             Some(b'!') if !self.starts_with(b"!=") => {
                 self.at += 1;
-                return Ok(Expr::Not(Box::new(self.unary()?)));
+                return Ok(Expr::Not(Box::new(self.with_depth(Self::unary)?)));
             }
             _ => {}
         }
         let base = self.atom()?;
         if self.peek() == Some(b'^') {
             self.at += 1;
-            return Ok(Expr::Binary('^', Box::new(base), Box::new(self.unary()?)));
+            return Ok(Expr::Binary(
+                '^',
+                Box::new(base),
+                Box::new(self.with_depth(Self::unary)?),
+            ));
         }
         if self.starts_with(b"**") {
             self.at += 2;
-            return Ok(Expr::Binary('^', Box::new(base), Box::new(self.unary()?)));
+            return Ok(Expr::Binary(
+                '^',
+                Box::new(base),
+                Box::new(self.with_depth(Self::unary)?),
+            ));
         }
         Ok(base)
     }
@@ -211,7 +238,7 @@ impl Parser<'_> {
         match self.peek() {
             Some(b'(') => {
                 self.at += 1;
-                let e = self.expr()?;
+                let e = self.with_depth(Self::expr)?;
                 if self.peek() != Some(b')') {
                     return Err("missing )".into());
                 }
@@ -268,10 +295,10 @@ impl Parser<'_> {
                 self.at += 1;
                 let mut args = Vec::new();
                 if self.peek() != Some(b')') {
-                    args.push(self.expr()?);
+                    args.push(self.with_depth(Self::expr)?);
                     while self.peek() == Some(b',') {
                         self.at += 1;
-                        args.push(self.expr()?);
+                        args.push(self.with_depth(Self::expr)?);
                     }
                 }
                 if self.peek() != Some(b')') {
@@ -290,6 +317,7 @@ pub fn parse(text: &str) -> Result<Expr, String> {
     let mut p = Parser {
         text: text.as_bytes(),
         at: 0,
+        depth: 0,
     };
     let e = p.expr()?;
     if p.peek().is_some() {
@@ -352,8 +380,14 @@ fn unary_math(name: &str, x: f64) -> Option<(f64, f64)> {
         "log" | "ln" => (x.ln(), 1.0 / x),
         "log10" => (x.log10(), 1.0 / (x * LN_10)),
         "sqrt" => {
-            let s = x.sqrt();
-            (s, 0.5 / s)
+            if x == 0.0 {
+                // Guard the x = 0 boundary (`REV-NUM-05.1`): avoid an `+inf` derivative
+                // that poisons `nll_and_grad` when a `sqrt(r)` parameter is fixed at `r = 0`.
+                (0.0, 0.0)
+            } else {
+                let s = x.sqrt();
+                (s, 0.5 / s)
+            }
         }
         "abs" => {
             let d = if x > 0.0 {
@@ -377,10 +411,16 @@ fn pow_partials(x: f64, y: f64, y_is_const: bool) -> (f64, f64, f64) {
         0.0
     } else if y == 1.0 {
         1.0
+    } else if x == 0.0 && y > 0.0 && y < 1.0 {
+        // Match `sqrt(0)` boundary guard (`REV-NUM-05.1`): finite one-sided guarded derivative.
+        0.0
     } else {
         y * x.powf(y - 1.0)
     };
-    let dy = if y_is_const || (x == 0.0 && y > 0.0) {
+    // Guard `d/dy` when `x <= 0.0` and `y` is an exact integer (`REV-NUM-05.2`): avoids
+    // `ln(x) = NaN` poisoning NLL when the exponent parameter is fixed to an integer value.
+    let y_is_int = y.is_finite() && y.fract() == 0.0;
+    let dy = if y_is_const || (x == 0.0 && y > 0.0) || (x <= 0.0 && y_is_int) {
         0.0
     } else {
         v * x.ln()
@@ -766,27 +806,9 @@ impl Expr {
 }
 
 fn pow(x: f64, dx: f64, y: f64, dy: f64) -> (f64, f64) {
-    let v = x.powf(y);
-    let by_x = if dx != 0.0 {
-        if y == 0.0 {
-            0.0
-        } else if y == 1.0 {
-            dx
-        } else {
-            y * x.powf(y - 1.0) * dx
-        }
-    } else {
-        0.0
-    };
-    let by_y = if dy != 0.0 {
-        if x == 0.0 && y > 0.0 {
-            0.0
-        } else {
-            v * x.ln() * dy
-        }
-    } else {
-        0.0
-    };
+    let (v, px, py) = pow_partials(x, y, dy == 0.0);
+    let by_x = if dx != 0.0 { px * dx } else { 0.0 };
+    let by_y = if dy != 0.0 { py * dy } else { 0.0 };
     (v, by_x + by_y)
 }
 

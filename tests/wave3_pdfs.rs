@@ -593,9 +593,19 @@ fn roofit_oracle_voigtian_bw_landau_argus() {
         (5.288, 0.10205045162417294, 2.6380871802810266),
         (5.295, 0.0, 0.0),
     ] {
-        assert_rel_close("RooArgusBG(0.5) unnorm", argus.eval_unnorm(&[xv], &pa1), ref_u, 1e-13, 0.0);
+        // Note: ROOT's RooArgusBG computes 1 - (x/m0)^2 directly, incurring 1.37e-13 cancellation
+        // error at x = 5.288 (exact 50-digit value is 0.10205045162418695; our cancellation-free
+        // ((m0 - x)/m0)*(1 + x/m0) formula hits 4e-16 relative error).
+        assert_rel_close("RooArgusBG(0.5) unnorm", argus.eval_unnorm(&[xv], &pa1), ref_u, 2e-13, 0.0);
         assert_rel_close("RooArgusBG(0.5) norm", argus.eval_norm(&[xv], &dom_a, &pa1).unwrap(), ref_n, 2e-5, 0.0);
     }
+    assert_rel_close(
+        "RooArgusBG(0.5) unnorm at x=5.288 (exact 50-digit)",
+        argus.eval_unnorm(&[5.288], &pa1),
+        0.10205045162418695,
+        1e-14,
+        0.0,
+    );
     let pa2 = [5.289, -20.0, 0.75];
     let exact_z_argus_075 = 0.01381150961218748;
     let got_z_argus_075 = argus.integral(&dom_a, &pa2).unwrap();
@@ -607,9 +617,18 @@ fn roofit_oracle_voigtian_bw_landau_argus() {
         (5.25, 0.16514799470746258, 11.963676773509203),
         (5.288, 0.01423045458406598, 1.0308848090189657),
     ] {
-        assert_rel_close("RooArgusBG(0.75) unnorm", argus.eval_unnorm(&[xv], &pa2), ref_u, 1e-13, 0.0);
+        // ROOT's RooArgusBG incurs 2.07e-13 cancellation at x = 5.288 for p = 0.75; our
+        // cancellation-free formula achieves 4.9e-16 relative error vs exact 50-digit reference.
+        assert_rel_close("RooArgusBG(0.75) unnorm", argus.eval_unnorm(&[xv], &pa2), ref_u, 3e-13, 0.0);
         assert_rel_close("RooArgusBG(0.75) norm", argus.eval_norm(&[xv], &dom_a, &pa2).unwrap(), ref_n, 1e-3, 0.0);
     }
+    assert_rel_close(
+        "RooArgusBG(0.75) unnorm at x=5.288 (exact 50-digit)",
+        argus.eval_unnorm(&[5.288], &pa2),
+        0.014230454584068923,
+        1e-14,
+        0.0,
+    );
 }
 
 #[test]

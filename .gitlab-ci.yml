@@ -1,8 +1,14 @@
-# Build and test on every push, with the Rust image from CERN's mirror of Docker Hub.
+# Build, lint, and test on every push, with the Rust image from CERN's mirror of Docker Hub.
 test:
   image: registry.cern.ch/docker.io/library/rust:1.91
   script:
+    # Static analysis gate: zero warnings permitted in library and binary targets.
+    - cargo clippy --lib --bins --locked -- -D warnings
+    # Full unit, integration, and doc test suites.
     - cargo test --all-targets --locked
     - cargo test --doc --locked
-    # The plots are an optional feature: the library, the command and the tests build without it.
+    # Explicit v1.0.1 hardening & property-test tier.
+    - cargo test --locked --test hardening_core --test hardening_discrete --test hardening_parametric --test hardening_inputs --test hardening_cli_plots
+    # The plots are an optional feature: the library, the command and the tests build and pass without it.
     - cargo check --no-default-features --all-targets --locked
+    - cargo test --no-default-features --lib --bins --locked

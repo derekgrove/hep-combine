@@ -9,7 +9,7 @@
 //! - `merge <proc> <ch> <name1> <name2> [ifexists]` (log-quadrature combination)
 //! - `split <proc> <ch> <oldname> <newname1> <newname2> <val1> [<val2>] [ifexists]` (explicit values or quadrature fraction)
 //! - `freeze <pattern> [ifexists]` (searches all parameter containers, fixing Combine's short-circuit bug)
-//! - `flip <proc> <ch> <name> [p2n|n2p|ifexists]` (swaps `kappa_down`/`kappa_up` or flags shape Up/Down flip)
+//! - `flip <proc> <ch> <name> [p2n|n2p|ifexists]` (inverts `kappa_down`/`kappa_up` to `1/kappa` as Combine's `doFlipNuisance`, or flags shape Up/Down flip)
 
 use regex::Regex;
 
@@ -600,6 +600,13 @@ fn rename_in_groups(card: &mut Datacard, old_name: &str, new_name: &str, keep_ol
 fn rename_in_formula_args(card: &mut Datacard, old_name: &str, new_name: &str) {
     for f in &mut card.formulas {
         for a in &mut f.args {
+            if a == old_name {
+                *a = new_name.to_string();
+            }
+        }
+    }
+    for c in &mut card.constrs {
+        for a in &mut c.args {
             if a == old_name {
                 *a = new_name.to_string();
             }
@@ -1334,8 +1341,11 @@ fn apply_rename(
     }
 
     // ---- Local (channel/process-scoped) rename ----
-    let proc_pat = process.unwrap();
-    let chan_pat = channel.unwrap();
+    let (Some(proc_pat), Some(chan_pat)) = (process, channel) else {
+        return Err(DatacardError(format!(
+            "nuisance edit rename '{old_name}' -> '{new_name}': local rename requires both process and channel patterns"
+        )));
+    };
     let proc_m = Matcher::new(proc_pat, false)?;
     let chan_m = Matcher::new(chan_pat, true)?;
 
@@ -1940,8 +1950,12 @@ fn apply_split(
                     Some((e.kappa_down.powf(f1), e.kappa_up.powf(f1))),
                     Some((e.kappa_down.powf(f2), e.kappa_up.powf(f2))),
                 )
+            } else if let Some(pair) = explicit {
+                pair
             } else {
-                explicit.unwrap()
+                return Err(DatacardError(
+                    "nuisance edit split: internal error resolving split values".into(),
+                ));
             };
             add_eff(card, new_name1, e.cell, e1);
             add_eff(card, new_name2, e.cell, e2);
@@ -1985,7 +1999,14 @@ fn apply_split(
             }
             None => None,
         };
-        let add_shape = |card: &mut Datacard, target_name: &str, cell: usize, sc: f64| {
+        let add_shape = |card: &mut Datacard,
+                         target_name: &str,
+                         cell: usize,
+                         sc: f64,
+                         b: &str,
+                         p: &str,
+                         orig_hist_syst: &str,
+                         was_flipped: bool| {
             if sc == 0.0 {
                 return;
             }
@@ -2007,15 +2028,37 @@ fn apply_split(
                 card.shape_systs[idx].scales.push((cell, sc));
             }
             card.shape_systs[idx].scales.sort_by_key(|(c, _)| *c);
+            // Record `(new, bin, process) -> original_hist_syst` so shape loading finds Up/Down
+            // templates under the original systematic name (`REV-PHYS-07.1`).
+            card.shape_rename_map.insert(
+                (target_name.to_string(), b.to_string(), p.to_string()),
+                orig_hist_syst.to_string(),
+            );
+            if was_flipped {
+                card.flipped_shapes
+                    .insert((target_name.to_string(), b.to_string(), p.to_string()));
+            }
         };
         for (cell, orig_sc) in scales {
             let (s1, s2) = if let Some((f1, f2)) = fraction {
                 (orig_sc * f1, orig_sc * f2)
+            } else if let Some(pair) = explicit_scales {
+                pair
             } else {
-                explicit_scales.unwrap()
+                return Err(DatacardError(
+                    "nuisance edit split: internal error resolving split shape scales".into(),
+                ));
             };
-            add_shape(card, new_name1, cell, s1);
-            add_shape(card, new_name2, cell, s2);
+            let (b, p) = card.cells[cell].clone();
+            let orig_hist_syst = card
+                .shape_rename_map
+                .remove(&(src_name.clone(), b.clone(), p.clone()))
+                .unwrap_or_else(|| src_name.clone());
+            let was_flipped = card
+                .flipped_shapes
+                .remove(&(src_name.clone(), b.clone(), p.clone()));
+            add_shape(card, new_name1, cell, s1, &b, &p, &orig_hist_syst, was_flipped);
+            add_shape(card, new_name2, cell, s2, &b, &p, &orig_hist_syst, was_flipped);
         }
         for (_, members) in &mut card.groups {
             if members.iter().any(|m| m == &src_name) {

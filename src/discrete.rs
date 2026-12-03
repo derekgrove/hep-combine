@@ -12,9 +12,10 @@
 //!   - [`EnvelopeStrategy::Exhaustive`]: exact enumeration over $\prod_s K_s$ combinations;
 //!   - [`EnvelopeStrategy::CoordDescent`]: CMS Combine's `CascadeMinimizer` discrete coordinate descent;
 //!   - [`EnvelopeStrategy::BranchAndBound`]: *Beyond Combine* exact branch-and-bound pruning using
-//!     provably sound per-channel uncoupled lower bounds;
-//!   - [`EnvelopeStrategy::Auto`]: `Exhaustive` for $\le 64$ combos, `BranchAndBound` for $\le 2048$,
-//!     else `CoordDescent`.
+//!     provably sound per-channel uncoupled lower bounds with multi-start sub-fits and leaf bound
+//!     verification;
+//!   - [`EnvelopeStrategy::Auto`]: `Exhaustive` for $\le 2048$ combos (guaranteeing exact envelope
+//!     optima and exact Laplace-BMA weights), else `CoordDescent` (explicitly flagged as heuristic).
 //! - Smooth Laplace-BMA / Akaike model-averaging diagnostics (`REV-STAT-13`): exact overflow-free
 //!   weights $w_{\vec k} \propto \exp(-\Delta\mathrm{NLL}_{\text{pen}}(\vec k))$ and smooth curve
 //!   $2\Delta\mathrm{NLL}_{\text{BMA}}(\mu) = -2\ln\sum_{\vec k}\exp(-\mathrm{NLL}_{\text{pen}}(\mu; \vec k))$
@@ -43,9 +44,40 @@ use crate::stats::{
     SignificanceOptions, QUANTILES,
 };
 
-/// Safety margin subtracted from uncoupled lower bounds in [`EnvelopeStrategy::BranchAndBound`]
-/// so finite optimizer convergence tolerances (`~1e-6`) never prune a true global optimum.
-const BNB_PRUNE_SAFETY: f64 = 1e-4;
+/// Minimum safety floor for Branch-and-Bound pruning and leaf bound-invariant verification.
+const BNB_PRUNE_SAFETY_FLOOR: f64 = 1e-4;
+
+/// Compute a conservative, scale- and tolerance-adaptive safety margin for Branch-and-Bound
+/// pruning and leaf lower-bound verification (`EXT-02`).
+///
+/// Combines:
+/// - an absolute term scaled to the optimizer EDM tolerance (`fit_tol`) and the number of summed
+///   relaxation sub-problems (`n_subproblems`), floored at [`BNB_PRUNE_SAFETY_FLOOR`];
+/// - a relative term proportional to objective magnitude (`max(1, |lower_bound|, |ref_nll|)`) so
+///   large-NLL datasets never suffer false pruning from floating-point or finite-step Hessian noise.
+#[inline]
+fn bnb_prune_margin(fit_tol: f64, n_subproblems: usize, lower_bound: f64, ref_nll: f64) -> f64 {
+    let tol = if fit_tol.is_finite() && fit_tol > 0.0 {
+        fit_tol
+    } else {
+        1e-6
+    };
+    let n_sub = n_subproblems.max(1) as f64;
+    let scale = 1.0_f64
+        .max(if lower_bound.is_finite() {
+            lower_bound.abs()
+        } else {
+            1.0
+        })
+        .max(if ref_nll.is_finite() {
+            ref_nll.abs()
+        } else {
+            1.0
+        });
+    let abs_term = (50.0 * n_sub * tol).max(BNB_PRUNE_SAFETY_FLOOR);
+    let rel_term = 1e-9_f64.max(1e-3 * tol) * scale;
+    abs_term.max(rel_term)
+}
 
 /// Deterministic SplitMix64 mixing helper for bit-reproducible per-toy RNG seeds in parallel runs.
 #[inline]
@@ -881,8 +913,8 @@ pub enum EnvelopeStrategy {
     /// lower bounds (`min_{k_s} [NLL_channel_s + pen_s(k_s)]`), finding the provably global
     /// optimum in a fraction of exhaustive fits for multi-category models (*Beyond Combine*).
     BranchAndBound,
-    /// Automatic selection: `Exhaustive` when $\prod K_s \le 64$, `BranchAndBound` when
-    /// $\le 2048$, else `CoordDescent`.
+    /// Automatic selection: `Exhaustive` when $\prod K_s \le 2048$ (guaranteeing exact envelope
+    /// optima and exact Laplace-BMA weights), else `CoordDescent` (heuristic, explicitly flagged).
     #[default]
     Auto,
 }
@@ -892,16 +924,19 @@ impl EnvelopeStrategy {
     pub fn resolve(self, total_combos: usize) -> Self {
         match self {
             Self::Auto => {
-                if total_combos <= 64 {
+                if total_combos <= 2048 {
                     Self::Exhaustive
-                } else if total_combos <= 2048 {
-                    Self::BranchAndBound
                 } else {
                     Self::CoordDescent
                 }
             }
             other => other,
         }
+    }
+
+    /// Return `true` if this strategy is heuristic (not guaranteed to find the global optimum).
+    pub fn is_heuristic(self) -> bool {
+        matches!(self, Self::CoordDescent)
     }
 }
 
@@ -926,7 +961,22 @@ pub struct DiscreteFitResult {
     pub per_combo_nll: Vec<(Vec<usize>, f64, f64, bool)>,
     /// Normalized Laplace-BMA / Akaike weights $w_{\vec k} \propto \exp(-\Delta\mathrm{NLL}_{\text{pen}}(\vec k))$
     /// across all finite evaluated combinations (`sum == 1.0`).
+    ///
+    /// Exact over the full discrete space iff [`Self::bma_is_exact`] is `true` (`EXT-10`).
     pub bma_weights: Vec<(Vec<usize>, f64)>,
+    /// Concrete [`EnvelopeStrategy`] actually executed (after resolving `Auto` and any safety
+    /// fallback to `Exhaustive`).
+    pub resolved_strategy: EnvelopeStrategy,
+    /// `true` when the executed solver is heuristic (i.e. [`EnvelopeStrategy::CoordDescent`]),
+    /// meaning the returned combination is a local optimum rather than a guaranteed global minimum.
+    pub is_heuristic: bool,
+    /// `true` iff `bma_weights` and [`Self::bma_free_energy`] were computed over all active
+    /// combinations (`resolved_strategy == EnvelopeStrategy::Exhaustive`). When `false`, BMA
+    /// quantities are restricted to the evaluated subset and depend on the solver strategy (`EXT-10`).
+    pub bma_is_exact: bool,
+    /// Diagnostic warnings emitted during discrete optimization (e.g., heuristic search,
+    /// non-exact subset BMA, or Branch-and-Bound bound-violation fallback).
+    pub warnings: Vec<String>,
 }
 
 impl DiscreteFitResult {
@@ -1119,25 +1169,51 @@ pub fn fit_discrete_with(
             candidates_evaluated: 1,
             per_combo_nll: per,
             bma_weights: bma,
+            resolved_strategy: EnvelopeStrategy::Exhaustive,
+            is_heuristic: false,
+            bma_is_exact: true,
+            warnings: Vec::new(),
         });
     }
 
     let total_combos = model.total_combinations();
-    let resolved = strategy.resolve(total_combos);
+    let requested_resolved = strategy.resolve(total_combos);
     let search_opts = ParametricFitOptions {
         compute_covariance: false,
         ..*fit_opts
     };
 
-    let evals = match resolved {
-        EnvelopeStrategy::Exhaustive => {
-            solve_exhaustive(model, fixed, start_hint, &search_opts)?
-        }
+    let mut warnings: Vec<String> = Vec::new();
+    let (evals, resolved_strategy) = match requested_resolved {
+        EnvelopeStrategy::Exhaustive => (
+            solve_exhaustive(model, fixed, start_hint, &search_opts)?,
+            EnvelopeStrategy::Exhaustive,
+        ),
         EnvelopeStrategy::CoordDescent => {
-            solve_coord_descent(model, fixed, start_hint, &search_opts)?
+            if matches!(strategy, EnvelopeStrategy::Auto) {
+                warnings.push(format!(
+                    "Auto strategy resolved to heuristic CoordDescent for {total_combos} combinations (> 2048); returned winner is a local optimum rather than a guaranteed global minimum"
+                ));
+            } else {
+                warnings.push(
+                    "CoordDescent is a heuristic local search; returned winner is not guaranteed to be the global envelope minimum"
+                        .to_string(),
+                );
+            }
+            (
+                solve_coord_descent(model, fixed, start_hint, &search_opts)?,
+                EnvelopeStrategy::CoordDescent,
+            )
         }
         EnvelopeStrategy::BranchAndBound => {
-            solve_branch_and_bound(model, fixed, start_hint, &search_opts)?
+            let bnb_out = solve_branch_and_bound(model, fixed, start_hint, &search_opts)?;
+            warnings.extend(bnb_out.warnings);
+            let actual = if bnb_out.fell_back_to_exhaustive {
+                EnvelopeStrategy::Exhaustive
+            } else {
+                EnvelopeStrategy::BranchAndBound
+            };
+            (bnb_out.evals, actual)
         }
         EnvelopeStrategy::Auto => unreachable!("Auto is resolved above"),
     };
@@ -1200,11 +1276,22 @@ pub fn fit_discrete_with(
         )
     };
 
+    let is_heuristic = resolved_strategy.is_heuristic();
+    let bma_is_exact = resolved_strategy == EnvelopeStrategy::Exhaustive;
+    if !bma_is_exact {
+        warnings.push(format!(
+            "BMA weights and free energy were computed over the {candidates_evaluated}/{total_combos} combinations evaluated by {resolved_strategy:?} and are not exact over the full discrete space; use EnvelopeStrategy::Exhaustive for exact BMA"
+        ));
+    }
+
     let bma_weights = compute_bma_weights(&per_combo_nll);
     log(&format!(
-        "discrete fit ({resolved:?}): winner [{}] pen_nll={penalized_nll:.6} (raw={raw_nll:.6} + pen={penalty:.3}), evaluated {candidates_evaluated}/{total_combos}",
+        "discrete fit ({resolved_strategy:?}): winner [{}] pen_nll={penalized_nll:.6} (raw={raw_nll:.6} + pen={penalty:.3}), evaluated {candidates_evaluated}/{total_combos}",
         best_labels.join(" / ")
     ));
+    for w in &warnings {
+        log(&format!("  warning: {w}"));
+    }
 
     Ok(DiscreteFitResult {
         best_combo,
@@ -1216,6 +1303,10 @@ pub fn fit_discrete_with(
         candidates_evaluated,
         per_combo_nll,
         bma_weights,
+        resolved_strategy,
+        is_heuristic,
+        bma_is_exact,
+        warnings,
     })
 }
 
@@ -1328,26 +1419,121 @@ fn solve_coord_descent(
     Ok(evals)
 }
 
-/// Build a single-channel relaxation of `base` where every channel other than `target_ch` is
-/// masked, unused parameters are fixed, and every global constraint whose parameters are active
-/// in `target_ch` is split equally across the `share_counts` unmasked channels that reference it
-/// (`sigma -> sqrt(k) * sigma`), keeping the single-channel Hessian strictly non-singular while
-/// guaranteeing that summing across all channels is an exact lower bound on the full NLL.
+/// Return `true` iff `ch` is a masked `BinnedTemplate` channel with at least one active private
+/// constraint term (non-skipped Gaussian constraint, `gmN` Poisson constraint, or formula constraint)
+/// that `ParametricModel::nll` still evaluates while the channel's data bins are masked (`EXT-01`).
+fn masked_template_has_private_terms(ch: &ParametricChannel) -> bool {
+    match ch {
+        ParametricChannel::BinnedTemplate {
+            model,
+            skip_constraints,
+            masked: true,
+            ..
+        } => {
+            let has_priv_gauss = model.constraints.iter().enumerate().any(|(ci, c)| {
+                !model.is_constraint_ignored(c.index) && !skip_constraints.contains(&ci)
+            });
+            let has_priv_poisson = model
+                .poisson
+                .iter()
+                .any(|&k| !model.is_constraint_ignored(k));
+            let has_priv_formula = !model.formula_constraints.is_empty();
+            has_priv_gauss || has_priv_poisson || has_priv_formula
+        }
+        _ => false,
+    }
+}
+
+/// Active parameter indices referenced by channel `ch_idx` inside its single-channel relaxation:
+/// - Unmasked channels: every parameter referenced by the channel's components or template `param_map`;
+/// - Base-masked `BinnedTemplate` channels: ONLY parameters referenced by active private constraints
+///   (non-skipped Gaussian, `gmN` Poisson, or template formula constraints);
+/// - Base-masked `Unbinned` / `BinnedParametric` channels: empty (they contribute identically `0`).
+fn channel_relaxation_params(model: &ParametricModel, ch_idx: usize) -> BTreeSet<usize> {
+    let mut used = BTreeSet::new();
+    let Some(ch) = model.channels.get(ch_idx) else {
+        return used;
+    };
+    match ch {
+        ParametricChannel::Unbinned {
+            components, masked, ..
+        }
+        | ParametricChannel::BinnedParametric {
+            components, masked, ..
+        } => {
+            if !*masked {
+                for comp in components {
+                    for p in comp.pdf.active_params() {
+                        used.insert(p);
+                    }
+                    let mut yr = Vec::new();
+                    comp.yield_ref.collect_params(&mut yr);
+                    for p in yr {
+                        used.insert(p);
+                    }
+                }
+            }
+        }
+        ParametricChannel::BinnedTemplate {
+            model: tm,
+            param_map,
+            skip_constraints,
+            masked,
+            ..
+        } => {
+            if !*masked {
+                for &p in param_map {
+                    used.insert(p);
+                }
+            } else {
+                for (ci, c) in tm.constraints.iter().enumerate() {
+                    if !tm.is_constraint_ignored(c.index) && !skip_constraints.contains(&ci) {
+                        if let Some(&global_idx) = param_map.get(c.index) {
+                            used.insert(global_idx);
+                        }
+                    }
+                }
+                for &k in &tm.poisson {
+                    if !tm.is_constraint_ignored(k) {
+                        if let Some(&global_idx) = param_map.get(k) {
+                            used.insert(global_idx);
+                        }
+                    }
+                }
+                for fc in &tm.formula_constraints {
+                    for &k in &fc.args {
+                        if let Some(&global_idx) = param_map.get(k) {
+                            used.insert(global_idx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    used
+}
+
+/// Build a single-channel relaxation of `base` containing **ONLY** `base.channels[target_ch]`
+/// (preserving its `masked` flag so base-masked `BinnedTemplate` channels evaluate only their
+/// private constraints and never leak into any other channel's relaxation — `EXT-01`), fixing
+/// unused parameters, and splitting every global constraint referenced by `target_ch` evenly
+/// across the `constraint_shares` / `formula_shares` relaxations that can reference it
+/// (`sigma -> sqrt(k) * sigma`).
 fn build_single_channel_relaxation(
     base: &ParametricModel,
     target_ch: usize,
     constraint_shares: &[usize],
     formula_shares: &[usize],
 ) -> (ParametricModel, Vec<(String, f64)>) {
+    let used = channel_relaxation_params(base, target_ch);
+
     let mut relaxed = base.clone();
-    for (ci, ch) in relaxed.channels.iter_mut().enumerate() {
-        ch.set_masked(ci != target_ch);
-    }
+    // Retain ONLY `target_ch` so masked `BinnedTemplate` channels from other indices are never
+    // present in this sub-problem and cannot multiply-count private gmN / formula constraints.
+    relaxed.channels = vec![base.channels[target_ch].clone()];
 
-    let used = channel_used_params(&relaxed, target_ch);
-
-    // Retain ONLY constraints whose parameters are used in `target_ch`, scaled by 1 / k
-    // (sigma -> sigma * sqrt(k)) where k is the number of unmasked channels referencing that constraint.
+    // Retain ONLY global constraints whose parameters are active in `target_ch`, scaled by 1 / k
+    // (sigma -> sigma * sqrt(k)) where k is the number of channel relaxations referencing it.
     relaxed.constraints = base
         .constraints
         .iter()
@@ -1387,45 +1573,15 @@ fn build_single_channel_relaxation(
     (relaxed, unused_fixed)
 }
 
-/// All parameter indices referenced by channel `ch_idx` (and all candidate PDFs of any slot on it).
-fn channel_used_params(model: &ParametricModel, ch_idx: usize) -> BTreeSet<usize> {
-    let mut used = BTreeSet::new();
-    if let Some(ch) = model.channels.get(ch_idx) {
-        match ch {
-            ParametricChannel::Unbinned { components, .. }
-            | ParametricChannel::BinnedParametric { components, .. } => {
-                for comp in components {
-                    for p in comp.pdf.active_params() {
-                        used.insert(p);
-                    }
-                    let mut yr = Vec::new();
-                    comp.yield_ref.collect_params(&mut yr);
-                    for p in yr {
-                        used.insert(p);
-                    }
-                }
-            }
-            ParametricChannel::BinnedTemplate { param_map, .. } => {
-                for &p in param_map {
-                    used.insert(p);
-                }
-            }
-        }
-    }
-    used
-}
-
-/// Count how many unmasked channels may reference each global constraint (across any active candidate).
-fn compute_constraint_shares(model: &DiscreteModel) -> (Vec<usize>, Vec<usize>) {
+/// Count how many active channel relaxations may reference each global constraint (across any
+/// active discrete candidate), and collect the set of parameters shared across `>= 2` channels.
+///
+/// Raw share counts may be `0` when a global constraint belongs exclusively to a masked channel
+/// (handled separately by [`orphan_constraints_lb`]).
+fn compute_constraint_shares(model: &DiscreteModel) -> (Vec<usize>, Vec<usize>, BTreeSet<usize>) {
     let n_ch = model.base.channels.len();
     let mut per_ch_union: Vec<BTreeSet<usize>> = (0..n_ch)
-        .map(|ci| {
-            if model.base.channels[ci].is_masked() {
-                BTreeSet::new()
-            } else {
-                channel_used_params(&model.base, ci)
-            }
-        })
+        .map(|ci| channel_relaxation_params(&model.base, ci))
         .collect();
     for slot in &model.slots {
         if let Some(set) = per_ch_union.get_mut(slot.channel_idx) {
@@ -1450,7 +1606,6 @@ fn compute_constraint_shares(model: &DiscreteModel) -> (Vec<usize>, Vec<usize>) 
                 .iter()
                 .filter(|s| s.contains(&c.index))
                 .count()
-                .max(1)
         })
         .collect();
     let fc_shares: Vec<usize> = model
@@ -1462,26 +1617,300 @@ fn compute_constraint_shares(model: &DiscreteModel) -> (Vec<usize>, Vec<usize>) 
                 .iter()
                 .filter(|s| fc.args.iter().all(|a| s.contains(a)))
                 .count()
-                .max(1)
         })
         .collect();
-    (c_shares, fc_shares)
+
+    let mut shared_params = BTreeSet::new();
+    for p in 0..model.base.names.len() {
+        let count = per_ch_union.iter().filter(|s| s.contains(&p)).count();
+        if count >= 2 {
+            shared_params.insert(p);
+        }
+    }
+
+    (c_shares, fc_shares, shared_params)
+}
+
+/// Exact analytic lower bound contributed by any global Gaussian constraints in `base.constraints`
+/// not referenced by any active channel relaxation (`raw_c_shares[i] == 0`), e.g. a pulled `lnN`
+/// promoted from a masked counting channel (`EXT-01`).
+fn orphan_constraints_lb(
+    base: &ParametricModel,
+    raw_c_shares: &[usize],
+    fixed: &[(String, f64)],
+) -> f64 {
+    let mut total = 0.0_f64;
+    for (i, c) in base.constraints.iter().enumerate() {
+        if raw_c_shares.get(i).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        let gobs = base.gobs[c.index];
+        let name = &base.names[c.index];
+        let v_star = if let Some((_, fv)) = fixed.iter().rfind(|(n, _)| n == name) {
+            *fv
+        } else if base.constant.contains(&c.index) {
+            base.initial[c.index]
+        } else {
+            let (lo, hi) = base.bounds[c.index];
+            gobs.clamp(lo, hi)
+        };
+        let (cnll, _) = c.nll_and_grad(v_star, gobs);
+        if cnll.is_finite() {
+            total += cnll;
+        }
+    }
+    total
+}
+
+/// Multi-start optimization for a single-channel relaxation sub-problem (`EXT-02`):
+/// 1. Nominal start (`relaxed.initial`);
+/// 2. Caller `start_hint` and incumbent full-model optimum `incumbent_hint` when provided;
+/// 3. Coarse 1D screening over floating shared unconstrained bounded parameters (e.g., floating
+///    signal mass `MH` with multiple narrow bumps) to localize deep global basins cheaply;
+/// 4. Three deterministic stratified diverse starts spanning all free parameters of `relaxed`.
+///
+/// Soundness guard: if a non-converged start reaches a strictly deeper feasible point than the
+/// best converged minimum, polishes once from it and (if still non-converged) marks the sub-fit
+/// unconverged so a provably shallower local minimum is never mistaken for a valid lower bound.
+fn fit_relaxation_multistart(
+    relaxed: &ParametricModel,
+    merged: &[(String, f64)],
+    start_hint: Option<&[f64]>,
+    incumbent_hint: Option<&[f64]>,
+    shared_params: &BTreeSet<usize>,
+    fit_opts: &ParametricFitOptions,
+    seed: u64,
+) -> Result<FitResult, String> {
+    let mut best = fit_parametric_with(relaxed, merged, None, fit_opts, &crate::quiet)?;
+
+    // Determine free parameter indices (excluding model.constant and merged fixed params).
+    let free_indices: Vec<usize> = (0..relaxed.names.len())
+        .filter(|&p| {
+            !relaxed.constant.contains(&p)
+                && !merged.iter().any(|(n, _)| n == &relaxed.names[p])
+        })
+        .collect();
+    if free_indices.is_empty() {
+        return Ok(best);
+    }
+
+    let accept_candidate = |best: &mut FitResult, cand: FitResult| {
+        if !cand.nll.is_finite() {
+            return;
+        }
+        if !best.nll.is_finite() {
+            *best = cand;
+            return;
+        }
+        if cand.converged {
+            if !best.converged || cand.nll < best.nll {
+                *best = cand;
+            }
+        } else if cand.nll < best.nll - 1e-6 {
+            // Discovered a feasible point strictly deeper than `best`: polish once from it; if
+            // still non-converged, adopt it so `best.converged == false` prevents an unsound bound.
+            if let Ok(pol) =
+                fit_parametric_with(relaxed, merged, Some(&cand.point), fit_opts, &crate::quiet)
+            {
+                if pol.nll.is_finite()
+                    && pol.nll <= cand.nll + 1e-6
+                    && (pol.converged || pol.nll < cand.nll)
+                {
+                    *best = pol;
+                    return;
+                }
+            }
+            *best = cand;
+        }
+    };
+
+    let try_start = |best: &mut FitResult, pt: &[f64]| {
+        if let Ok(cand) = fit_parametric_with(relaxed, merged, Some(pt), fit_opts, &crate::quiet) {
+            accept_candidate(best, cand);
+        }
+    };
+
+    // 1. Warm starts from caller hint and current full-model incumbent.
+    if let Some(hint) = start_hint {
+        try_start(&mut best, hint);
+    }
+    if let Some(inc) = incumbent_hint {
+        let same_as_hint = start_hint.is_some_and(|h| {
+            h.len() == inc.len()
+                && h.iter()
+                    .zip(inc)
+                    .all(|(a, b)| (a - b).abs() <= 1e-12)
+        });
+        if !same_as_hint {
+            try_start(&mut best, inc);
+        }
+    }
+
+    // 2. Coarse 1D screening over floating shared unconstrained non-POI bounded parameters (e.g. MH).
+    let scan_params: Vec<usize> = free_indices
+        .iter()
+        .copied()
+        .filter(|&p| {
+            if !shared_params.contains(&p) || relaxed.pois.contains(&p) {
+                return false;
+            }
+            if relaxed.constraints.iter().any(|c| c.index == p) {
+                return false;
+            }
+            let (lo, hi) = relaxed.bounds[p];
+            lo.is_finite() && hi.is_finite() && hi > lo
+        })
+        .take(4)
+        .collect();
+
+    if !scan_params.is_empty() {
+        let mut base_pt = if best.point.len() == relaxed.names.len() {
+            best.point.clone()
+        } else {
+            relaxed.initial.clone()
+        };
+        for (name, val) in merged {
+            if let Some(idx) = relaxed.index(name) {
+                base_pt[idx] = *val;
+            }
+        }
+        let free_poi = free_indices
+            .iter()
+            .copied()
+            .find(|p| relaxed.pois.contains(p));
+
+        let mut templates: Vec<Vec<f64>> = vec![base_pt.clone()];
+        if let Some(r_idx) = free_poi {
+            let (r_lo, r_hi) = relaxed.bounds[r_idx];
+            let pos_r = if relaxed.initial[r_idx] > 0.0 {
+                relaxed.initial[r_idx]
+            } else {
+                1.0
+            }
+            .clamp(r_lo, r_hi);
+            if (pos_r - base_pt[r_idx]).abs() > 1e-3 {
+                let mut tp = base_pt.clone();
+                tp[r_idx] = pos_r;
+                templates.push(tp);
+            }
+            if r_lo < 0.0 {
+                let neg_r = (-1.0_f64).clamp(r_lo, r_hi);
+                if templates.iter().all(|t| (t[r_idx] - neg_r).abs() > 1e-3) {
+                    let mut tn = base_pt.clone();
+                    tn[r_idx] = neg_r;
+                    templates.push(tn);
+                }
+            }
+        }
+
+        const N_GRID: usize = 17;
+        for p in scan_params {
+            let (lo, hi) = relaxed.bounds[p];
+            let mut grid_best: Vec<(usize, f64, Vec<f64>)> = Vec::with_capacity(N_GRID);
+            for j in 0..N_GRID {
+                let x = lo + ((j as f64) + 0.5) / (N_GRID as f64) * (hi - lo);
+                let mut best_v = f64::INFINITY;
+                let mut best_vec: Option<Vec<f64>> = None;
+                for tpl in &templates {
+                    let mut probe = tpl.clone();
+                    probe[p] = x;
+                    let v = relaxed.nll(&probe);
+                    if v.is_finite() && v < best_v {
+                        best_v = v;
+                        best_vec = Some(probe);
+                    }
+                }
+                if let Some(vec_j) = best_vec {
+                    grid_best.push((j, best_v, vec_j));
+                }
+            }
+            grid_best.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+            let mut chosen_j: Vec<usize> = Vec::new();
+            for (j, _, pt) in grid_best {
+                if chosen_j.iter().any(|&cj| cj.abs_diff(j) < 2) {
+                    continue;
+                }
+                chosen_j.push(j);
+                try_start(&mut best, &pt);
+                if chosen_j.len() >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+
+    // 3. Three deterministic stratified diverse starts spanning all free parameters of `relaxed`.
+    let mut rng = Rng::new(splitmix64(seed ^ 0xB2B2_57A2_7001));
+    let poi_offsets = [-2.0_f64, 0.0, 2.5];
+    let n_diverse = poi_offsets.len();
+    for (s, &poi_offset) in poi_offsets.iter().enumerate() {
+        let mut pt = relaxed.initial.clone();
+        for (name, val) in merged {
+            if let Some(idx) = relaxed.index(name) {
+                pt[idx] = *val;
+            }
+        }
+        for &p in &free_indices {
+            let v0 = relaxed.initial[p];
+            let (lo, hi) = relaxed.bounds[p];
+            let sampled = if let Some(c) = relaxed.constraints.iter().find(|c| c.index == p) {
+                let sigma = 0.5 * (c.sigma_down + c.sigma_up);
+                (relaxed.gobs[p] + rng.normal(0.0, sigma)).clamp(lo, hi)
+            } else if lo.is_finite() && hi.is_finite() && hi > lo {
+                if lo > 0.0 && v0 > lo && hi / v0 >= 5.0 && v0 / lo >= 5.0 {
+                    // Wide positive yield/scale parameter: multiplicative stratum in ~[0.5, 2.0].
+                    let u = (s as f64 + rng.uniform()) / (n_diverse as f64);
+                    let fac = ((u - 0.5) * 1.4).exp();
+                    (v0 * fac).clamp(lo, hi)
+                } else if relaxed.pois.contains(&p) && (hi - lo) > 20.0 {
+                    // Wide-bounded POI: probe negative, near-zero, and positive signal regimes.
+                    (v0 + poi_offset + rng.normal(0.0, 0.75)).clamp(lo, hi)
+                } else {
+                    // Bounded shape / location parameter: stratified across interior of (lo, hi).
+                    let inset = 0.02 * (hi - lo);
+                    let (alo, ahi) = (lo + inset, hi - inset);
+                    let u = (s as f64 + rng.uniform()) / (n_diverse as f64);
+                    (alo + u * (ahi - alo)).clamp(lo, hi)
+                }
+            } else {
+                let scale = v0.abs().max(1.0);
+                (v0 + rng.normal(0.0, 0.5 * scale)).clamp(lo, hi)
+            };
+            pt[p] = sampled;
+        }
+        try_start(&mut best, &pt);
+    }
+
+    Ok(best)
+}
+
+/// Output of [`solve_branch_and_bound`], tracking any safety fallback to `Exhaustive`.
+struct BnbOutcome {
+    evals: Vec<ComboEval>,
+    fell_back_to_exhaustive: bool,
+    warnings: Vec<String>,
 }
 
 /// Solver 3 (*Beyond Combine*): Exact depth-first branch-and-bound pruning using provably sound
-/// per-channel uncoupled lower bounds.
+/// per-channel uncoupled lower bounds (`EXT-01` exact partition + `EXT-02` multi-start sub-fits,
+/// adaptive pruning margin, and leaf lower-bound verification with automatic `Exhaustive` fallback).
 fn solve_branch_and_bound(
     model: &DiscreteModel,
     fixed: &[(String, f64)],
     start_hint: Option<&[f64]>,
     fit_opts: &ParametricFitOptions,
-) -> Result<Vec<ComboEval>, String> {
+) -> Result<BnbOutcome, String> {
     let total_combos = model.total_combinations();
     if model.slots.len() <= 1 || total_combos <= 1 {
-        return solve_exhaustive(model, fixed, start_hint, fit_opts);
+        return Ok(BnbOutcome {
+            evals: solve_exhaustive(model, fixed, start_hint, fit_opts)?,
+            fell_back_to_exhaustive: true,
+            warnings: Vec::new(),
+        });
     }
 
-    let (constraint_shares, formula_shares) = compute_constraint_shares(model);
+    let (constraint_shares, formula_shares, shared_params) = compute_constraint_shares(model);
 
     // Group slots by their target channel_idx.
     let mut channel_slots: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -1492,10 +1921,28 @@ fn solve_branch_and_bound(
             .push(s_idx);
     }
 
-    // 1. Lower bound for every unmasked non-discrete channel.
+    // Evaluate the default combination upfront to obtain a real full-model incumbent (seeding
+    // both the multi-start sub-fits and the DFS upper bound without wasted re-evaluation).
+    let default_combo = model.default_combo();
+    let default_eval = evaluate_combo(model, &default_combo, fixed, start_hint, fit_opts)?;
+    let incumbent_hint: Option<&[f64]> =
+        if default_eval.fit.converged && default_eval.penalized_nll.is_finite() {
+            Some(default_eval.fit.point.as_slice())
+        } else {
+            None
+        };
+
+    // 1. Lower bound for every non-discrete channel that contributes to the full NLL:
+    //    - every unmasked non-discrete channel (counted once),
+    //    - every base-masked `BinnedTemplate` channel with active private constraints (counted once),
+    //    - plus analytic exact minima of any unreferenced global Gaussian constraints.
     let mut fixed_channels_lb = 0.0_f64;
+    let mut n_subproblems = 0usize;
     for (ch_idx, ch) in model.base.channels.iter().enumerate() {
-        if ch.is_masked() || channel_slots.contains_key(&ch_idx) {
+        if channel_slots.contains_key(&ch_idx) {
+            continue;
+        }
+        if ch.is_masked() && !masked_template_has_private_terms(ch) {
             continue;
         }
         let (relaxed, unused_fixed) = build_single_channel_relaxation(
@@ -1505,19 +1952,32 @@ fn solve_branch_and_bound(
             &formula_shares,
         );
         let merged = merge_fixed(fixed, &unused_fixed);
-        let mut res = fit_parametric_with(&relaxed, &merged, start_hint, fit_opts, &crate::quiet)?;
-        if start_hint.is_some() && (!res.converged || !res.nll.is_finite()) {
-            let retry = fit_parametric_with(&relaxed, &merged, None, fit_opts, &crate::quiet)?;
-            if retry.nll.is_finite() && (!res.nll.is_finite() || retry.nll < res.nll) {
-                res = retry;
-            }
-        }
+        let seed = splitmix64(0xF1ED_0001 ^ (ch_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let res = fit_relaxation_multistart(
+            &relaxed,
+            &merged,
+            start_hint,
+            incumbent_hint,
+            &shared_params,
+            fit_opts,
+            seed,
+        )?;
         if !res.converged || !res.nll.is_finite() {
-            // Cannot guarantee a sound lower bound for this channel -> safe fallback.
-            return solve_exhaustive(model, fixed, start_hint, fit_opts);
+            let warn = format!(
+                "BranchAndBound non-discrete channel {} ('{}') relaxation failed to converge; falling back to Exhaustive",
+                ch_idx,
+                ch.name()
+            );
+            return Ok(BnbOutcome {
+                evals: solve_exhaustive(model, fixed, start_hint, fit_opts)?,
+                fell_back_to_exhaustive: true,
+                warnings: vec![warn],
+            });
         }
         fixed_channels_lb += res.nll;
+        n_subproblems += 1;
     }
+    fixed_channels_lb += orphan_constraints_lb(&model.base, &constraint_shares, fixed);
 
     // 2. Per-channel uncoupled lower bounds for every discrete channel group.
     struct GroupBounds {
@@ -1560,11 +2020,23 @@ fn solve_branch_and_bound(
             local_combos = next;
         }
         if local_combos.len() > 64 {
-            return solve_exhaustive(model, fixed, start_hint, fit_opts);
+            let warn = format!(
+                "BranchAndBound channel {} has {} local slot combinations (> 64); falling back to Exhaustive",
+                ch_idx,
+                local_combos.len()
+            );
+            return Ok(BnbOutcome {
+                evals: solve_exhaustive(model, fixed, start_hint, fit_opts)?,
+                fell_back_to_exhaustive: true,
+                warnings: vec![warn],
+            });
+        }
+        if !is_masked {
+            n_subproblems += 1;
         }
 
         let mut options = Vec::with_capacity(local_combos.len());
-        for local in local_combos {
+        for (opt_idx, local) in local_combos.into_iter().enumerate() {
             let mut pen = 0.0_f64;
             for (&s_idx, &c_idx) in slot_indices.iter().zip(&local) {
                 pen += model.slots[s_idx].penalty_for(c_idx, &mask);
@@ -1597,15 +2069,20 @@ fn solve_branch_and_bound(
             );
             let merged = merge_fixed(fixed, &unused_fixed);
 
-            // Fit from both initial and start_hint (if provided), taking the deeper minimum so the
-            // uncoupled lower bound is guaranteed <= any feasible full-model evaluation.
-            let mut res = fit_parametric_with(&relaxed, &merged, None, fit_opts, &crate::quiet)?;
-            if let Some(hint) = start_hint {
-                let alt = fit_parametric_with(&relaxed, &merged, Some(hint), fit_opts, &crate::quiet)?;
-                if alt.nll.is_finite() && (!res.nll.is_finite() || alt.nll < res.nll) {
-                    res = alt;
-                }
-            }
+            let seed = splitmix64(
+                0xD15C_0001
+                    ^ (ch_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ (opt_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9),
+            );
+            let res = fit_relaxation_multistart(
+                &relaxed,
+                &merged,
+                start_hint,
+                incumbent_hint,
+                &shared_params,
+                fit_opts,
+                seed,
+            )?;
             let lb = if res.converged && res.nll.is_finite() {
                 res.nll + pen
             } else {
@@ -1639,6 +2116,37 @@ fn solve_branch_and_bound(
     // Order channel groups by descending spread so the tightest bounds prune highest in the tree.
     groups.sort_by(|a, b| b.spread.total_cmp(&a.spread));
 
+    // Immediate leaf-bound invariant check on the already-evaluated `default_combo` (`EXT-02`).
+    let mut default_lb = fixed_channels_lb;
+    for grp in &groups {
+        let local: Vec<usize> = grp.slot_indices.iter().map(|&s| default_combo[s]).collect();
+        if let Some((_, opt_lb)) = grp.options.iter().find(|(l, _)| *l == local) {
+            default_lb += *opt_lb;
+        } else {
+            default_lb = f64::NEG_INFINITY;
+        }
+    }
+    let default_margin = bnb_prune_margin(
+        fit_opts.tolerance,
+        n_subproblems,
+        default_lb,
+        default_eval.penalized_nll,
+    );
+    if default_eval.penalized_nll.is_finite()
+        && default_lb.is_finite()
+        && default_lb > default_eval.penalized_nll + default_margin
+    {
+        let warn = format!(
+            "BranchAndBound detected lower-bound violation on default combo {:?} (lower_bound={:.6} > achieved={:.6} + margin={:.3e}); falling back to Exhaustive",
+            default_combo, default_lb, default_eval.penalized_nll, default_margin
+        );
+        return Ok(BnbOutcome {
+            evals: solve_exhaustive(model, fixed, start_hint, fit_opts)?,
+            fell_back_to_exhaustive: true,
+            warnings: vec![warn],
+        });
+    }
+
     // Precompute suffix sums of minimum achievable lower bounds.
     let n_groups = groups.len();
     let mut suffix_min = vec![0.0_f64; n_groups + 1];
@@ -1646,7 +2154,7 @@ fn solve_branch_and_bound(
         suffix_min[d] = suffix_min[d + 1] + groups[d].min_lb;
     }
 
-    // Depth-first branch-and-bound search.
+    // Depth-first branch-and-bound search with per-leaf bound verification.
     struct SearchState<'a> {
         model: &'a DiscreteModel,
         fixed: &'a [(String, f64)],
@@ -1655,9 +2163,12 @@ fn solve_branch_and_bound(
         groups: &'a [GroupBounds],
         suffix_min: &'a [f64],
         fixed_channels_lb: f64,
+        n_subproblems: usize,
+        default_combo: &'a [usize],
         best_pen: f64,
         best_point: Option<Vec<f64>>,
         evals: Vec<ComboEval>,
+        violation: Option<(Vec<usize>, f64, f64, f64)>,
     }
 
     fn dfs(
@@ -1666,17 +2177,43 @@ fn solve_branch_and_bound(
         accum_lb: f64,
         combo: &mut [usize],
     ) -> Result<(), String> {
+        if st.violation.is_some() {
+            return Ok(());
+        }
         let lower_bound = st.fixed_channels_lb + accum_lb + st.suffix_min[depth];
+        let prune_margin = bnb_prune_margin(
+            st.fit_opts.tolerance,
+            st.n_subproblems,
+            lower_bound,
+            st.best_pen,
+        );
         if st.best_pen.is_finite()
             && lower_bound.is_finite()
-            && lower_bound - BNB_PRUNE_SAFETY > st.best_pen
+            && lower_bound - prune_margin > st.best_pen
         {
             return Ok(());
         }
 
         if depth == st.groups.len() {
+            if combo == st.default_combo {
+                // Already evaluated and invariant-checked before DFS.
+                return Ok(());
+            }
             let hint = st.best_point.as_deref().or(st.start_hint);
             let ev = evaluate_combo(st.model, combo, st.fixed, hint, st.fit_opts)?;
+            let leaf_margin = bnb_prune_margin(
+                st.fit_opts.tolerance,
+                st.n_subproblems,
+                lower_bound,
+                ev.penalized_nll,
+            );
+            if ev.penalized_nll.is_finite()
+                && lower_bound.is_finite()
+                && lower_bound > ev.penalized_nll + leaf_margin
+            {
+                st.violation = Some((combo.to_vec(), lower_bound, ev.penalized_nll, leaf_margin));
+                return Ok(());
+            }
             if ev.penalized_nll.is_finite() && ev.penalized_nll < st.best_pen {
                 st.best_pen = ev.penalized_nll;
                 st.best_point = Some(ev.fit.point.clone());
@@ -1687,10 +2224,19 @@ fn solve_branch_and_bound(
 
         let grp = &st.groups[depth];
         for (local, lb) in &grp.options {
+            if st.violation.is_some() {
+                break;
+            }
             let next_lb = st.fixed_channels_lb + accum_lb + *lb + st.suffix_min[depth + 1];
+            let next_margin = bnb_prune_margin(
+                st.fit_opts.tolerance,
+                st.n_subproblems,
+                next_lb,
+                st.best_pen,
+            );
             if st.best_pen.is_finite()
                 && next_lb.is_finite()
-                && next_lb - BNB_PRUNE_SAFETY > st.best_pen
+                && next_lb - next_margin > st.best_pen
             {
                 // Options are sorted ascending by `lb`: all remaining siblings also exceed best_pen!
                 break;
@@ -1703,6 +2249,13 @@ fn solve_branch_and_bound(
         Ok(())
     }
 
+    let init_best_pen = default_eval.penalized_nll;
+    let init_best_point = if default_eval.penalized_nll.is_finite() {
+        Some(default_eval.fit.point.clone())
+    } else {
+        None
+    };
+
     let mut state = SearchState {
         model,
         fixed,
@@ -1711,13 +2264,33 @@ fn solve_branch_and_bound(
         groups: &groups,
         suffix_min: &suffix_min,
         fixed_channels_lb,
-        best_pen: f64::INFINITY,
-        best_point: None,
-        evals: Vec::new(),
+        n_subproblems: n_subproblems.max(1),
+        default_combo: &default_combo,
+        best_pen: init_best_pen,
+        best_point: init_best_point,
+        evals: vec![default_eval],
+        violation: None,
     };
     let mut combo = model.default_combo();
     dfs(&mut state, 0, 0.0, &mut combo)?;
-    Ok(state.evals)
+
+    if let Some((bad_combo, lb, achieved, margin)) = state.violation {
+        let warn = format!(
+            "BranchAndBound detected lower-bound violation on combo {:?} (lower_bound={:.6} > achieved={:.6} + margin={:.3e}); falling back to Exhaustive",
+            bad_combo, lb, achieved, margin
+        );
+        return Ok(BnbOutcome {
+            evals: solve_exhaustive(model, fixed, start_hint, fit_opts)?,
+            fell_back_to_exhaustive: true,
+            warnings: vec![warn],
+        });
+    }
+
+    Ok(BnbOutcome {
+        evals: state.evals,
+        fell_back_to_exhaustive: false,
+        warnings: Vec::new(),
+    })
 }
 
 // ============================================================================
@@ -1759,6 +2332,13 @@ pub struct EnvelopeScanResult {
     pub interval_95: Option<(f64, f64)>,
     /// Labels of every active combination, aligned with [`EnvelopePoint::per_combo_delta_2nll`].
     pub combo_labels: Vec<String>,
+    /// Concrete [`EnvelopeStrategy`] resolved for the scan's global best fit.
+    pub resolved_strategy: EnvelopeStrategy,
+    /// `true` iff every evaluated point (including the global fit) used an exact full-space
+    /// strategy (`Exhaustive`), so `bma_delta_2nll` and `best_fit.bma_weights` are exact (`EXT-10`).
+    pub bma_is_exact: bool,
+    /// Diagnostic warnings collected from the global fit and scan points.
+    pub warnings: Vec<String>,
 }
 
 impl EnvelopeScanResult {
@@ -1823,6 +2403,10 @@ impl EnvelopeScanResult {
             "penalized_nll": opt_num(self.best_fit.penalized_nll),
             "raw_nll": opt_num(self.best_fit.raw_nll),
             "penalty": opt_num(self.best_fit.penalty),
+            "resolved_strategy": format!("{:?}", self.resolved_strategy),
+            "is_heuristic": self.best_fit.is_heuristic,
+            "bma_is_exact": self.bma_is_exact,
+            "warnings": self.warnings,
             "interval_68": self.interval_68.map(|(a, b)| json!([opt_num(a), opt_num(b)])),
             "interval_95": self.interval_95.map(|(a, b)| json!([opt_num(a), opt_num(b)])),
             "combo_labels": self.combo_labels,
@@ -1909,6 +2493,10 @@ pub fn profile_envelope_1d(
             )?;
             if polished.penalized_nll.is_finite() && polished.penalized_nll < best_fit.penalized_nll {
                 best_fit = polished;
+            }
+            // Ensure `best_fit` is never strictly worse than a discovered scan point.
+            if deeper.penalized_nll < best_fit.penalized_nll {
+                best_fit = deeper.clone();
             }
         }
     }
@@ -2020,6 +2608,20 @@ pub fn profile_envelope_1d(
         &scan_opts,
     );
 
+    let resolved_strategy = best_fit.resolved_strategy;
+    let bma_is_exact = best_fit.bma_is_exact && raw_results.iter().all(|r| r.bma_is_exact);
+    let mut warnings = best_fit.warnings.clone();
+    if !bma_is_exact
+        && !warnings
+            .iter()
+            .any(|w| w.contains("bma_delta_2nll"))
+    {
+        warnings.push(format!(
+            "bma_delta_2nll curve was computed over strategy-dependent evaluated subsets ({resolved_strategy:?}) rather than all {} combinations; use EnvelopeStrategy::Exhaustive for exact BMA",
+            all_combos.len()
+        ));
+    }
+
     Ok(EnvelopeScanResult {
         poi: poi.to_string(),
         best_fit,
@@ -2028,6 +2630,9 @@ pub fn profile_envelope_1d(
         interval_68,
         interval_95,
         combo_labels,
+        resolved_strategy,
+        bma_is_exact,
+        warnings,
     })
 }
 
@@ -2650,7 +3255,44 @@ pub fn envelope_limits(
                 let s_q = n_q + norm_isf(alpha * w_q);
                 let target = s_q * s_q;
 
-                if mu0_val != 0.0 && s_q < 0.0 {
+                if !opts.legacy_pmu_compat && s_q <= 0.0 {
+                    // REV-STAT-03: never square a non-positive s_q onto the right-hand branch.
+                    let left_anchor = if opts.qtilde {
+                        0.0_f64.min(best_r)
+                    } else {
+                        poi_lo
+                    };
+                    if mu0_val == 0.0 && left_anchor >= 0.0 {
+                        // Under the B-only hypothesis (mu0 == 0) on r >= 0, a downward fluctuation
+                        // with s_q <= 0 saturates strictly at 0.0 (even if discrete AIC penalty
+                        // switching nudges the Asimov unconstrained best_r slightly above 0).
+                        expected[i] = 0.0;
+                        continue;
+                    }
+                    if s_q == 0.0 || best_r <= left_anchor {
+                        expected[i] = best_r.max(left_anchor);
+                        continue;
+                    }
+                    let mut f = |r: f64| target - pa_exp.q(r);
+                    if left_anchor.is_finite() {
+                        if f(left_anchor) < 0.0 {
+                            expected[i] = brentq(&mut f, left_anchor, best_r, 1e-9, 1e-7, 100)?;
+                        } else {
+                            expected[i] = left_anchor;
+                        }
+                    } else {
+                        let step = best_r.abs().max(1.0) * 0.5;
+                        let lo_cross = bracket_below(&mut f, best_r, step, poi_lo)?;
+                        if f(lo_cross) < 0.0 {
+                            expected[i] = brentq(&mut f, lo_cross, best_r, 1e-9, 1e-7, 100)?;
+                        } else {
+                            expected[i] = lo_cross;
+                        }
+                    }
+                    continue;
+                }
+
+                if opts.legacy_pmu_compat && mu0_val != 0.0 && s_q < 0.0 {
                     let mut f = |r: f64| target - pa_exp.q(r);
                     let left_anchor = if opts.qtilde { 0.0_f64.min(best_r) } else { poi_lo };
                     if best_r > left_anchor && left_anchor.is_finite() && f(left_anchor) < 0.0 {
@@ -3321,3 +3963,462 @@ const _: fn() = || {
     assert_send_sync::<BiasCellSummary>();
     assert_send_sync::<BiasStudyResult>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parametric::{BinnedParametricData, ParamComponent};
+    use crate::pdfs::{Exponential, Gaussian, PowerLaw};
+
+    /// Verify the exact EXT-01 algebraic decomposition identity:
+    ///   sum_of_relaxations(theta) == full_materialized_nll(theta)
+    /// identically at arbitrary parameter vectors `theta`, across both unmasked and base-masked
+    /// `BinnedTemplate` counting channels (`gmN 0, 1, 2, 3, 10` and `lnN`) + shared constraints.
+    #[test]
+    fn ext01_relaxation_sum_equals_full_objective_identically() {
+        let edges: Vec<f64> = (0..=20).map(|i| 100.0 + 4.0 * i as f64).collect();
+
+        for &(kind, mask_cnt, fix_lnn_pull) in &[
+            ("gmn0", false, false),
+            ("gmn1", false, false),
+            ("gmn2", false, false),
+            ("gmn3", false, false),
+            ("gmn10", false, false),
+            ("gmn0", true, false),
+            ("gmn1", true, false),
+            ("gmn2", true, false),
+            ("gmn3", true, false),
+            ("gmn10", true, false),
+            ("lnn", false, false),
+            ("lnn", true, false),
+            ("lnn", true, true),
+        ] {
+            let mut base = ParametricModel::new();
+            let r_idx = base.add_poi("r", 1.0, (-10.0, 10.0)).unwrap();
+            let lumi_idx = base.add_param("lumi", 0.0, (-5.0, 5.0)).unwrap();
+            base.add_gaussian_constraint(lumi_idx, 0.0, 1.0).unwrap();
+
+            let mut slots = Vec::new();
+            for cat in 0..3 {
+                let nb_idx = base
+                    .add_param(format!("nb_{cat}"), 500.0, (1.0, 5000.0))
+                    .unwrap();
+                let lam_idx = base
+                    .add_param(format!("lam_{cat}"), -0.03, (-0.5, -1e-4))
+                    .unwrap();
+                let alp_idx = base
+                    .add_param(format!("alp_{cat}"), -4.0, (-20.0, -0.05))
+                    .unwrap();
+                let sig_pdf = Pdf::Gaussian(Gaussian {
+                    obs_idx: 0,
+                    mean: ParamRef::Const(125.0),
+                    sigma: ParamRef::Const(2.0),
+                });
+                let exp_pdf = Pdf::Exponential(Exponential {
+                    obs_idx: 0,
+                    lambda: ParamRef::Param(lam_idx),
+                });
+                let pow_pdf = Pdf::PowerLaw(PowerLaw {
+                    obs_idx: 0,
+                    alpha: ParamRef::Param(alp_idx),
+                });
+                let sig_yield =
+                    ParamRef::from_expr_str("20.0 * @0 * exp(0.05 * @1)", vec![r_idx, lumi_idx])
+                        .unwrap();
+                let counts = vec![25.0; 20];
+                let data =
+                    BinnedParametricData::new(format!("m_{cat}"), edges.clone(), counts).unwrap();
+                base.add_channel(ParametricChannel::BinnedParametric {
+                    name: format!("cat{cat}"),
+                    observable: format!("m_{cat}"),
+                    bin_edges: edges.clone(),
+                    components: vec![
+                        ParamComponent {
+                            name: "sig".into(),
+                            pdf: sig_pdf,
+                            yield_ref: sig_yield,
+                            is_signal: true,
+                        },
+                        ParamComponent {
+                            name: "bkg".into(),
+                            pdf: exp_pdf.clone(),
+                            yield_ref: ParamRef::Param(nb_idx),
+                            is_signal: false,
+                        },
+                    ],
+                    data,
+                    masked: false,
+                })
+                .unwrap();
+                slots.push(DiscreteSlot::new(
+                    format!("pdfindex_{cat}"),
+                    cat,
+                    1,
+                    vec![
+                        DiscreteCandidate::new("exp", exp_pdf),
+                        DiscreteCandidate::new("pow", pow_pdf),
+                    ],
+                ));
+            }
+
+            // Embedded counting channel with gmN or lnN nuisance.
+            let gm: Option<u32> = kind.strip_prefix("gmn").map(|t| t.parse().unwrap());
+            let alpha = 0.6_f64;
+            let rate = gm.map_or(alpha, |k| alpha * k as f64);
+            let nuis = match gm {
+                Some(k) => format!("fake_stat0 gmN {k} - - {alpha}\n"),
+                None => "fake_stat0 lnN - - 1.5\n".to_string(),
+            };
+            let card_text = format!(
+                "imax 1\njmax 2\nkmax 1\nbin cnt\nobservation 4\nbin cnt cnt cnt\nprocess sig zz fake0\nprocess 0 1 2\nrate 0.5 3.0 {rate}\n{nuis}"
+            );
+            let card = crate::datacard::parse("unit_cnt.txt", &card_text).unwrap();
+            let cnt = crate::model::Model::new(&card, None).unwrap();
+            base.add_binned_template("cnt", cnt).unwrap();
+            if mask_cnt {
+                assert!(base.set_channel_masked("cnt", true));
+            }
+            let dm = DiscreteModel::new(base, slots).unwrap();
+            let (cs, fs, _) = compute_constraint_shares(&dm);
+
+            let combo = vec![0, 1, 0];
+            let (mat, _, _) = dm.materialize(&combo).unwrap();
+
+            // Build a non-trivial arbitrary parameter vector `theta` (pulled lumi, non-nominal r & fake_stat0).
+            let mut theta = mat.initial.clone();
+            theta[mat.index("r").unwrap()] = 1.75;
+            theta[mat.index("lumi").unwrap()] = -1.35;
+            if let Some(fi) = mat.index("fake_stat0") {
+                theta[fi] = if kind == "lnn" { 2.2 } else { 3.7 };
+            }
+
+            let fixed: Vec<(String, f64)> = if fix_lnn_pull {
+                vec![("fake_stat0".to_string(), 2.2)]
+            } else {
+                Vec::new()
+            };
+
+            let full_nll = mat.nll(&theta);
+
+            // Sum every channel relaxation evaluated at the EXACT same `theta`, plus orphan constraints.
+            let mut sum_relax = 0.0_f64;
+            for (ci, ch) in mat.channels.iter().enumerate() {
+                if ch.is_masked() && !masked_template_has_private_terms(ch) {
+                    continue;
+                }
+                let (relaxed, _) = build_single_channel_relaxation(&mat, ci, &cs, &fs);
+                sum_relax += relaxed.nll(&theta);
+            }
+            if fix_lnn_pull {
+                sum_relax += orphan_constraints_lb(&mat, &cs, &fixed);
+            } else if mask_cnt && kind == "lnn" {
+                // Unreferenced free lnN constraint is >= 0, so sum_relax <= full_nll.
+                assert!(
+                    sum_relax <= full_nll + 1e-12,
+                    "case ({kind}, mask={mask_cnt}, fix={fix_lnn_pull}): sum_relax={sum_relax} > full_nll={full_nll}"
+                );
+                // Adding its exact constraint value at theta gives exact equality!
+                let fi = mat.index("fake_stat0").unwrap();
+                let c = mat.constraints.iter().find(|c| c.index == fi).unwrap();
+                sum_relax += c.nll_and_grad(theta[fi], mat.gobs[fi]).0;
+            }
+
+            assert!(
+                (sum_relax - full_nll).abs() <= 1e-11 * full_nll.abs().max(1.0),
+                "EXT-01 identity failed for ({kind}, mask={mask_cnt}, fix={fix_lnn_pull}): sum_relax={sum_relax:.12} vs full_nll={full_nll:.12} (diff={:.3e})",
+                sum_relax - full_nll
+            );
+        }
+    }
+
+    #[test]
+    fn bnb_prune_margin_scales_with_tolerance_and_objective_scale() {
+        let m_small = bnb_prune_margin(1e-6, 3, 20.0, 22.0);
+        assert!(m_small >= BNB_PRUNE_SAFETY_FLOOR);
+        assert!(m_small < 1e-3);
+
+        // Large objective scale increases margin proportionally.
+        let m_large = bnb_prune_margin(1e-6, 3, 1e8, 1e8);
+        assert!(m_large > 5e-2, "expected scaled margin at NLL=1e8, got {m_large}");
+
+        // Looser fit tolerance scales margin proportionally.
+        let m_loose = bnb_prune_margin(1e-3, 4, 20.0, 22.0);
+        assert!(m_loose >= 0.1, "expected margin >= 0.1 at fit_tol=1e-3, got {m_loose}");
+    }
+
+    /// Directly verify 0 of 128 bound violations (`lower_bound(k) <= achieved(k) + margin`) on
+    /// the exact EXT-01 7-category + `gmN 1` model, and 0 of 4 bound violations on EXT-02.
+    #[test]
+    fn ext01_and_ext02_zero_leaf_bound_violations_across_all_combos() {
+        let edges: Vec<f64> = (0..=80).map(|i| 100.0 + i as f64).collect();
+        let make_counts = |n_bkg: f64, f_exp: f64, sigma: f64, bumps: &[(f64, f64)]| -> Vec<f64> {
+            let e = Pdf::Exponential(Exponential {
+                obs_idx: 0,
+                lambda: ParamRef::Const(-0.03),
+            });
+            let p = Pdf::PowerLaw(PowerLaw {
+                obs_idx: 0,
+                alpha: ParamRef::Const(-4.083),
+            });
+            let (pe, _) = e.bin_integrals_and_grad(&edges, &[]).unwrap();
+            let (pp, _) = p.bin_integrals_and_grad(&edges, &[]).unwrap();
+            let mut c: Vec<f64> = (0..80)
+                .map(|b| n_bkg * (f_exp * pe[b] + (1.0 - f_exp) * pp[b]))
+                .collect();
+            for &(m, y) in bumps {
+                let g = Pdf::Gaussian(Gaussian {
+                    obs_idx: 0,
+                    mean: ParamRef::Const(m),
+                    sigma: ParamRef::Const(sigma),
+                });
+                let (pg, _) = g.bin_integrals_and_grad(&edges, &[]).unwrap();
+                for b in 0..80 {
+                    c[b] += y * pg[b];
+                }
+            }
+            c
+        };
+
+        let check_all_bounds = |label: &str, dm: &DiscreteModel| {
+            let opts = ParametricFitOptions {
+                compute_covariance: false,
+                ..ParametricFitOptions::default()
+            };
+            let exh = fit_discrete_with(
+                dm,
+                &[],
+                None,
+                &opts,
+                EnvelopeStrategy::Exhaustive,
+                &crate::quiet,
+            )
+            .unwrap();
+            let (cs, fs, shared) = compute_constraint_shares(dm);
+            let mut channel_slots: HashMap<usize, Vec<usize>> = HashMap::new();
+            for (s, slot) in dm.slots.iter().enumerate() {
+                channel_slots.entry(slot.channel_idx).or_default().push(s);
+            }
+            let default_eval = evaluate_combo(dm, &dm.default_combo(), &[], None, &opts).unwrap();
+            let inc = Some(default_eval.fit.point.as_slice());
+
+            let mut fixed_lb = 0.0_f64;
+            let mut n_sub = 0usize;
+            for (ci, ch) in dm.base.channels.iter().enumerate() {
+                if channel_slots.contains_key(&ci)
+                    || (ch.is_masked() && !masked_template_has_private_terms(ch))
+                {
+                    continue;
+                }
+                let (relaxed, unused) = build_single_channel_relaxation(&dm.base, ci, &cs, &fs);
+                let res = fit_relaxation_multistart(
+                    &relaxed,
+                    &unused,
+                    None,
+                    inc,
+                    &shared,
+                    &opts,
+                    splitmix64(0xF1ED_0001 ^ (ci as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                )
+                .unwrap();
+                assert!(res.converged && res.nll.is_finite());
+                fixed_lb += res.nll;
+                n_sub += 1;
+            }
+            fixed_lb += orphan_constraints_lb(&dm.base, &cs, &[]);
+
+            let mask = dm.constant_mask();
+            let mut per_slot_lbs: Vec<Vec<f64>> = Vec::with_capacity(dm.slots.len());
+            for (s_idx, slot) in dm.slots.iter().enumerate() {
+                let ci = slot.channel_idx;
+                n_sub += 1;
+                let mut lbs = Vec::with_capacity(slot.candidates.len());
+                for (c_idx, cand) in slot.candidates.iter().enumerate() {
+                    let pen = slot.penalty_for(c_idx, &mask);
+                    let mut swapped = dm.base.clone();
+                    if let ParametricChannel::BinnedParametric { components, .. } =
+                        &mut swapped.channels[ci]
+                    {
+                        components[slot.component_idx].pdf = cand.pdf.clone();
+                    }
+                    let (relaxed, unused) = build_single_channel_relaxation(&swapped, ci, &cs, &fs);
+                    let res = fit_relaxation_multistart(
+                        &relaxed,
+                        &unused,
+                        None,
+                        inc,
+                        &shared,
+                        &opts,
+                        splitmix64(
+                            0xD15C_0001
+                                ^ (ci as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                                ^ (c_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9),
+                        ),
+                    )
+                    .unwrap();
+                    assert!(res.converged && res.nll.is_finite());
+                    lbs.push(res.nll + pen);
+                }
+                assert_eq!(per_slot_lbs.len(), s_idx);
+                per_slot_lbs.push(lbs);
+            }
+
+            let mut violations = 0usize;
+            let mut max_excess = f64::NEG_INFINITY;
+            for (combo, achieved, _, _) in &exh.per_combo_nll {
+                let mut lb = fixed_lb;
+                for (s, &c) in combo.iter().enumerate() {
+                    lb += per_slot_lbs[s][c];
+                }
+                let margin = bnb_prune_margin(opts.tolerance, n_sub, lb, *achieved);
+                max_excess = max_excess.max(lb - *achieved);
+                if lb > *achieved + margin {
+                    violations += 1;
+                }
+            }
+            assert_eq!(
+                violations,
+                0,
+                "{label}: expected 0 bound violations across {} combos, got {violations} (max lb - achieved = {max_excess:+.3e})",
+                exh.per_combo_nll.len()
+            );
+        };
+
+        // 1. Exact EXT-01 7-cat + gmN 1 model (128 combos).
+        {
+            let mut base = ParametricModel::new();
+            let r_idx = base.add_poi("r", 1.0, (-50.0, 50.0)).unwrap();
+            let mut slots = Vec::new();
+            for i in 0..7 {
+                let (tag, f_exp, s, bumps): (String, f64, f64, Vec<(f64, f64)>) = if i < 6 {
+                    (format!("A{i}"), 0.5 + 0.05 * i as f64, 50.0, vec![])
+                } else {
+                    ("B".into(), 1.0, 200.0, vec![(125.0, -160.0)])
+                };
+                let counts = make_counts(20000.0, f_exp, 2.0, &bumps);
+                let nb = base.add_param(format!("nb_{tag}"), 20000.0, (1.0, 4e5)).unwrap();
+                let lam = base.add_param(format!("lam_{tag}"), -0.03, (-0.5, -1e-4)).unwrap();
+                let alp = base.add_param(format!("alp_{tag}"), -4.083, (-30.0, -0.05)).unwrap();
+                let sig = Pdf::Gaussian(Gaussian {
+                    obs_idx: 0,
+                    mean: ParamRef::Const(125.0),
+                    sigma: ParamRef::Const(2.0),
+                });
+                let exp_pdf = Pdf::Exponential(Exponential {
+                    obs_idx: 0,
+                    lambda: ParamRef::Param(lam),
+                });
+                let pow_pdf = Pdf::PowerLaw(PowerLaw {
+                    obs_idx: 0,
+                    alpha: ParamRef::Param(alp),
+                });
+                let data = BinnedParametricData::new(format!("m_{tag}"), edges.clone(), counts).unwrap();
+                base.add_channel(ParametricChannel::BinnedParametric {
+                    name: format!("cat{tag}"),
+                    observable: format!("m_{tag}"),
+                    bin_edges: edges.clone(),
+                    components: vec![
+                        ParamComponent {
+                            name: "sig".into(),
+                            pdf: sig,
+                            yield_ref: ParamRef::from_expr_str(&format!("{s} * @0"), vec![r_idx]).unwrap(),
+                            is_signal: true,
+                        },
+                        ParamComponent {
+                            name: "bkg".into(),
+                            pdf: exp_pdf.clone(),
+                            yield_ref: ParamRef::Param(nb),
+                            is_signal: false,
+                        },
+                    ],
+                    data,
+                    masked: false,
+                })
+                .unwrap();
+                slots.push(DiscreteSlot::new(
+                    format!("idx_{tag}"),
+                    i,
+                    1,
+                    vec![
+                        DiscreteCandidate::new("exp", exp_pdf),
+                        DiscreteCandidate::new("pow", pow_pdf),
+                    ],
+                ));
+            }
+            let card_text = "imax 1\njmax 2\nkmax 1\nbin cnt\nobservation 4\nbin cnt cnt cnt\nprocess sig zz fake0\nprocess 0 1 2\nrate 0.5 3.0 0.6\nfake_stat0 gmN 1 - - 0.6\n";
+            let card = crate::datacard::parse("ext01_128.txt", card_text).unwrap();
+            let cnt = crate::model::Model::new(&card, None).unwrap();
+            base.add_binned_template("cnt", cnt).unwrap();
+            let dm = DiscreteModel::new(base, slots).unwrap();
+            assert_eq!(dm.total_combinations(), 128);
+            check_all_bounds("EXT-01 128 combos", &dm);
+        }
+
+        // 2. Exact EXT-02 multimodal floating MH model (4 combos).
+        {
+            let mut base = ParametricModel::new();
+            let r_idx = base.add_poi("r", 1.0, (-50.0, 50.0)).unwrap();
+            let mh_idx = base.add_param("MH", 122.0, (110.0, 150.0)).unwrap();
+            let mut slots = Vec::new();
+            for (ci, (tag, f_exp, s, sig_w, bumps)) in [
+                ("A", 0.34, 150.0, 1.0, vec![(121.0, 80.0), (130.0, 150.0)]),
+                ("B", 1.0, 600.0, 4.0, vec![(130.0, 600.0)]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let counts = make_counts(20000.0, f_exp, sig_w, &bumps);
+                let nb = base.add_param(format!("nb_{tag}"), 20000.0, (1.0, 4e5)).unwrap();
+                let lam = base.add_param(format!("lam_{tag}"), -0.03, (-0.5, -1e-4)).unwrap();
+                let alp = base.add_param(format!("alp_{tag}"), -4.083, (-30.0, -0.05)).unwrap();
+                let sig = Pdf::Gaussian(Gaussian {
+                    obs_idx: 0,
+                    mean: ParamRef::Param(mh_idx),
+                    sigma: ParamRef::Const(sig_w),
+                });
+                let exp_pdf = Pdf::Exponential(Exponential {
+                    obs_idx: 0,
+                    lambda: ParamRef::Param(lam),
+                });
+                let pow_pdf = Pdf::PowerLaw(PowerLaw {
+                    obs_idx: 0,
+                    alpha: ParamRef::Param(alp),
+                });
+                let data = BinnedParametricData::new(format!("m_{tag}"), edges.clone(), counts).unwrap();
+                base.add_channel(ParametricChannel::BinnedParametric {
+                    name: format!("cat{tag}"),
+                    observable: format!("m_{tag}"),
+                    bin_edges: edges.clone(),
+                    components: vec![
+                        ParamComponent {
+                            name: "sig".into(),
+                            pdf: sig,
+                            yield_ref: ParamRef::from_expr_str(&format!("{s} * @0"), vec![r_idx]).unwrap(),
+                            is_signal: true,
+                        },
+                        ParamComponent {
+                            name: "bkg".into(),
+                            pdf: exp_pdf.clone(),
+                            yield_ref: ParamRef::Param(nb),
+                            is_signal: false,
+                        },
+                    ],
+                    data,
+                    masked: false,
+                })
+                .unwrap();
+                slots.push(DiscreteSlot::new(
+                    format!("idx_{tag}"),
+                    ci,
+                    1,
+                    vec![
+                        DiscreteCandidate::new("exp", exp_pdf),
+                        DiscreteCandidate::new("pow", pow_pdf),
+                    ],
+                ));
+            }
+            let dm = DiscreteModel::new(base, slots).unwrap();
+            assert_eq!(dm.total_combinations(), 4);
+            check_all_bounds("EXT-02 4 combos", &dm);
+        }
+    }
+}

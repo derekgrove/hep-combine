@@ -195,7 +195,8 @@ fn apply_multi_signal(
             if procs.is_empty() {
                 return Err("multiSignalModel: turnoff= requires at least one process".into());
             }
-            expanded_opts.push(format!("map=.*/({}):0", procs.join("|")));
+            // Anchor with `$` so `turnoff=ggH` does NOT match prefix-sharing processes like `ggH_hgg` (`REV-PHYS-07.7a`).
+            expanded_opts.push(format!("map=.*/({})$:0", procs.join("|")));
         } else {
             expanded_opts.push(po.clone());
         }
@@ -1309,6 +1310,9 @@ struct SmHiggsParams {
     br_hzz: f64,
     // VBF R_VBF = sigma_ZZH / sigma_WWH
     r_vbf: f64,
+    // VH R_VH = sigma_ZH / sigma_WH at mH = 125 GeV (LHCHXSWG 13 TeV: 0.888 / 1.383 = 0.642;
+    // documented extension for merged `VH_*` processes, which Combine's kappa models reject).
+    r_vh: f64,
     // ggH: (kt^2, kb^2, kt*kb, kt*kc, kb*kc, kc^2)
     ggh: [f64; 6],
     // ggZH: (kt^2, kb^2, kZ^2, kt*kb, kt*kZ, kb*kZ)
@@ -1414,6 +1418,7 @@ impl SmHiggsParams {
             br_hww,
             br_hzz,
             r_vbf,
+            r_vh: 0.642,
             ggh,
             ggzh,
             thq,
@@ -1554,11 +1559,14 @@ fn build_kappa_helpers(
     );
     h.insert("xs_WH".into(), format!("({kw})^2"));
     h.insert("xs_ZH".into(), format!("({kz})^2"));
+    // Merged VH cross-section weighting using sigma_ZH / sigma_WH = 0.642 (LHCHXSWG 13 TeV:
+    // 0.888 pb / 1.383 pb), instead of VBF's sigma_ZZH / sigma_WWH = 0.364 (`REV-PHYS-05`).
+    let vh_den = 1.0 + tbl.r_vh;
     h.insert(
         "xs_VH".into(),
         format!(
             "(({kw})^2 + ({:.15e})*({kz})^2) / ({:.15e})",
-            tbl.r_vbf, vbf_den
+            tbl.r_vh, vh_den
         ),
     );
     h.insert("xs_ttH".into(), format!("({kt})^2"));
@@ -1748,6 +1756,48 @@ fn bind_higgs_cells(
     Ok(())
 }
 
+/// Emit a clear warning (in both `notes` and `stderr`) when `higgsMassRange=` requests `MH` as a
+/// floating POI while no active cell yield, formula, or constraint depends on `MH` (`REV-PHYS-05`).
+fn warn_if_dead_mh(
+    model: &Model,
+    mh_idx: usize,
+    model_label: &str,
+    lo: f64,
+    hi: f64,
+    notes: &mut Vec<String>,
+) {
+    let used_in_scale = model.cell_yield_scale.iter().any(|s| match s {
+        YieldScale::Param(k) => *k == mh_idx,
+        YieldScale::Expr(ei) => model
+            .yield_exprs
+            .get(*ei)
+            .is_some_and(|ye| ye.args.contains(&mh_idx)),
+        YieldScale::One => false,
+    });
+    let used_in_rp = model
+        .cell_rate_params
+        .iter()
+        .any(|rps| rps.iter().any(|&j| model.n_lnn + j == mh_idx));
+    let used_in_formula = model
+        .formulas
+        .iter()
+        .any(|f| !f.cells.is_empty() && f.args.contains(&mh_idx));
+    let used_in_constr = model.constraints.iter().any(|c| c.index == mh_idx)
+        || model
+            .formula_constraints
+            .iter()
+            .any(|fc| fc.args.contains(&mh_idx));
+    if !(used_in_scale || used_in_rp || used_in_formula || used_in_constr) {
+        let msg = format!(
+            "{model_label}: floating POI 'MH' in [{lo}, {hi}] has no yield or BR dependence \
+             (dNLL/dMH == 0 identically; built-in SM Higgs tables are evaluated at fixed mass); \
+             fits will report a flat interval over [{lo}, {hi}]"
+        );
+        eprintln!("warning: {msg}");
+        notes.push(format!("WARNING: {msg}"));
+    }
+}
+
 // --- 4a. cVcF / kVkF / K3 / K3Inv ---
 
 fn apply_cvcf(
@@ -1814,13 +1864,16 @@ fn apply_cvcf(
     } else {
         None
     };
-    if let Some((lo, hi)) = mh_range {
+    let mh_poi = if let Some((lo, hi)) = mh_range {
         let (mh_idx, am) = ensure_parameter(model, "MH", 125.0_f64.clamp(lo, hi), (lo, hi), false, true)?;
         if am {
             added_params.push("MH".into());
         }
         pois.push(mh_idx);
-    }
+        Some((mh_idx, lo, hi))
+    } else {
+        None
+    };
 
     bind_higgs_cells(
         model,
@@ -1837,6 +1890,17 @@ fn apply_cvcf(
         verbose,
         &mut notes,
     )?;
+
+    if let Some((mh_idx, lo, hi)) = mh_poi {
+        warn_if_dead_mh(
+            model,
+            mh_idx,
+            if add_inv { "cVcFinv" } else { "cVcF" },
+            lo,
+            hi,
+            &mut notes,
+        );
+    }
 
     model.redefine_pois(pois)?;
     freeze_unused_params(model, &old_pois);
@@ -2010,13 +2074,16 @@ fn apply_kappas(
         None
     };
 
-    if let Some((lo, hi)) = mh_range {
+    let mh_poi = if let Some((lo, hi)) = mh_range {
         let (mh_idx, am) = ensure_parameter(model, "MH", 125.0_f64.clamp(lo, hi), (lo, hi), false, true)?;
         if am {
             added_params.push("MH".into());
         }
         pois.push(mh_idx);
-    }
+        Some((mh_idx, lo, hi))
+    } else {
+        None
+    };
 
     let label = match variant {
         KappaVariant::C5 => "c5",
@@ -2051,6 +2118,10 @@ fn apply_kappas(
         verbose,
         &mut notes,
     )?;
+
+    if let Some((mh_idx, lo, hi)) = mh_poi {
+        warn_if_dead_mh(model, mh_idx, label, lo, hi, &mut notes);
+    }
 
     model.redefine_pois(pois)?;
     freeze_unused_params(model, &old_pois);
@@ -2225,6 +2296,7 @@ fn apply_floating_xs_higgs(
             added_params.push("MH".into());
         }
         final_pois.push(mh_idx);
+        warn_if_dead_mh(model, mh_idx, "floatingXSHiggs", lo, hi, &mut notes);
     }
 
     if !final_pois.is_empty() {
@@ -2316,6 +2388,7 @@ fn apply_rvrf(model: &mut Model, options: &[String]) -> Result<PhysicsModelSumma
             added_params.push("MH".into());
         }
         pois.push(mh_idx);
+        warn_if_dead_mh(model, mh_idx, "rVrF", lo, hi, &mut notes);
     }
 
     model.redefine_pois(pois)?;
@@ -2407,10 +2480,22 @@ fn apply_rwzrz(
         &helpers,
         model,
     )?;
-    let s_vbf_opt = if !has_decay_tags {
-        Some(expr_to_yield_scale(model, "RqqH_wz", e_vbf, a_vbf)?.0)
+    let (e_vh, a_vh) = compile_named_expr(
+        &format!(
+            "Rhzz * (Rwz + ({:.15e})) / ({:.15e})",
+            tbl.r_vh,
+            1.0 + tbl.r_vh
+        ),
+        &helpers,
+        model,
+    )?;
+    let (s_vbf_opt, s_vh_opt) = if !has_decay_tags {
+        (
+            Some(expr_to_yield_scale(model, "RqqH_wz", e_vbf, a_vbf)?.0),
+            Some(expr_to_yield_scale(model, "RVH_wz", e_vh, a_vh)?.0),
+        )
     } else {
-        None
+        (None, None)
     };
 
     for i in 0..model.cells.len() {
@@ -2446,7 +2531,16 @@ fn apply_rwzrz(
             match prod.as_str() {
                 "ZH" | "ggZH" => model.cell_yield_scale[i] = YieldScale::Param(rz_idx),
                 "WH" => model.cell_yield_scale[i] = s_hww,
-                "qqH" | "VH" => model.cell_yield_scale[i] = s_vbf_opt.unwrap(),
+                "qqH" => {
+                    model.cell_yield_scale[i] = s_vbf_opt.ok_or_else(|| {
+                        "rWZrZ: internal error resolving VBF yield scale".to_string()
+                    })?;
+                }
+                "VH" => {
+                    model.cell_yield_scale[i] = s_vh_opt.ok_or_else(|| {
+                        "rWZrZ: internal error resolving VH yield scale".to_string()
+                    })?;
+                }
                 _ => model.cell_yield_scale[i] = s_zero,
             }
         }
@@ -2463,6 +2557,7 @@ fn apply_rwzrz(
             added_params.push("MH".into());
         }
         pois.push(mh_idx);
+        warn_if_dead_mh(model, mh_idx, "rWZrZ", lo, hi, &mut notes);
     }
 
     model.redefine_pois(pois)?;
@@ -2767,7 +2862,7 @@ fn builtin_eft_preset(name: &str) -> Result<EftParametrization, String> {
 
     let mut bins = Vec::new();
     match name.to_ascii_lowercase().as_str() {
-        "stage0_smeft" | "stage0" | "hel_stage0" => {}
+        "stage0_smeft" | "stage0" => {}
         "stage1_2_smeft" | "stage1_2" => {
             bins.push(EftBinEntry {
                 pattern: ".*/ggH_0J.*".into(),
@@ -2807,7 +2902,7 @@ fn builtin_eft_preset(name: &str) -> Result<EftParametrization, String> {
         }
         other => {
             return Err(format!(
-                "STXS/EFT: unknown built-in preset '{other}' (expected 'stage0_smeft', 'stage1_2_smeft', or 'hel_stage0')"
+                "STXS/EFT: unknown built-in SMEFT preset '{other}' (expected 'stage0_smeft' or 'stage1_2_smeft'; for HEL-basis STXStoEFTModel supply an explicit paramFile=)"
             ));
         }
     }
@@ -3003,11 +3098,7 @@ fn apply_stxs_eft(
     let mut notes = Vec::new();
 
     let mut param_file: Option<String> = None;
-    let mut preset_name: String = if is_hel {
-        "hel_stage0".into()
-    } else {
-        "stage0_smeft".into()
-    };
+    let mut preset_name: Option<String> = None;
     let mut linear_only = false;
     let mut expand_equations = false;
     let mut active_pois_filter: Option<Vec<String>> = None;
@@ -3048,10 +3139,10 @@ fn apply_stxs_eft(
             {
                 param_file = Some(v.to_string());
             } else {
-                preset_name = v.to_string();
+                preset_name = Some(v.to_string());
             }
         } else if let Some(v) = po.strip_prefix("preset=") {
-            preset_name = v.to_string();
+            preset_name = Some(v.to_string());
         } else if let Some(v) = po.strip_prefix("pois=").or_else(|| po.strip_prefix("POIs=")) {
             active_pois_filter = Some(
                 v.split(',')
@@ -3073,9 +3164,21 @@ fn apply_stxs_eft(
         }
     }
 
+    // `REV-PHYS-02`: Do NOT silently alias `STXStoEFTModel` (HEL operator basis) to the
+    // Warsaw-basis SMEFT preset. Require an explicit `paramFile=` for HEL models.
+    if is_hel && param_file.is_none() {
+        return Err(
+            "STXStoEFTModel (HEL basis: cG, cA, cu, cd, cl, cHW, cHB, cWW) is distinct from \
+             STXStoSMEFTModel (Warsaw basis: cHG, cHW, cHB, cHbox, cuH, cdH) and has no built-in \
+             HEL preset; supply an explicit HEL parameterization via 'paramFile=<file.toml|json>' \
+             or use 'STXStoSMEFTModel' for the Warsaw-basis SMEFT presets"
+                .into(),
+        );
+    }
+
     let param = match &param_file {
         Some(p) => load_eft_parametrization(Path::new(p))?,
-        None => builtin_eft_preset(&preset_name)?,
+        None => builtin_eft_preset(preset_name.as_deref().unwrap_or("stage0_smeft"))?,
     };
 
     let mut scale_of: HashMap<String, f64> = HashMap::new();
@@ -3114,7 +3217,7 @@ fn apply_stxs_eft(
     }
 
     let include_quad = !linear_only;
-    let mut compiled_bins: Vec<(Regex, String)> = Vec::with_capacity(param.bins.len());
+    let mut compiled_bins: Vec<(Regex, &EftPoly)> = Vec::with_capacity(param.bins.len());
     for entry in &param.bins {
         let re_str = if entry.pattern.contains('/') {
             format!("^(?:{})$", entry.pattern)
@@ -3123,11 +3226,11 @@ fn apply_stxs_eft(
         };
         let re = Regex::new(&re_str)
             .map_err(|e| format!("STXS/EFT: invalid bin pattern '{}': {e}", entry.pattern))?;
-        let formula = entry.poly.to_formula(&scale_of, include_quad)?;
-        compiled_bins.push((re, formula));
+        compiled_bins.push((re, &entry.poly));
     }
 
     let helpers: HashMap<String, String> = HashMap::new();
+    let has_decay_model = !param.decay.is_empty() || param.total_width.is_some();
     let tot_poly = param.total_width.clone().unwrap_or_default();
 
     let n_cells = model.cells.len();
@@ -3140,41 +3243,61 @@ fn apply_stxs_eft(
         let proc_name = model.cells[i].1.clone();
         let key = format!("{ch}/{proc_name}");
 
-        // First try explicit per-bin pattern match (last match wins)
-        let mut matched_formula: Option<String> = None;
-        for (re, form) in &compiled_bins {
+        // First try explicit per-bin pattern match (last match wins) for the production factor.
+        let mut matched_prod_poly: Option<&EftPoly> = None;
+        for (re, poly) in &compiled_bins {
             if re.is_match(&key) {
-                matched_formula = Some(form.clone());
+                matched_prod_poly = Some(*poly);
             }
         }
 
-        // Fall back to factorized production * decay / total_width
-        if matched_formula.is_none() && !param.production.is_empty() {
-            if let Ok((prod, dec_opt, _)) = parse_higgs_prod_dec(&ch, &proc_name, "13TeV") {
-                if let Some(p_poly) = param.production.get(&prod) {
-                    if let Some(dec) = dec_opt {
-                        let d_poly = param.decay.get(&dec).cloned().unwrap_or_default();
-                        if expand_equations {
-                            let expanded = EftPoly::taylor_expand(
-                                p_poly,
-                                &d_poly,
-                                &tot_poly,
-                                &all_poi_names,
-                                include_quad,
-                            );
-                            matched_formula = Some(expanded.to_formula(&scale_of, include_quad)?);
-                        } else {
-                            let sp = p_poly.to_formula(&scale_of, include_quad)?;
-                            let sd = d_poly.to_formula(&scale_of, include_quad)?;
-                            let st = tot_poly.to_formula(&scale_of, include_quad)?;
-                            matched_formula = Some(format!("({sp}) * ({sd}) / ({st})"));
-                        }
-                    } else {
-                        matched_formula = Some(p_poly.to_formula(&scale_of, include_quad)?);
-                    }
-                }
+        // Parse `(production, decay)` so BOTH bin-matched STXS processes AND production-fallback
+        // processes always receive partial-width / total-width decay scaling (`REV-PHYS-02`).
+        let parsed_higgs = parse_higgs_prod_dec(&ch, &proc_name, "13TeV").ok();
+        let dec_opt = parsed_higgs
+            .as_ref()
+            .and_then(|(_, d, _)| d.clone())
+            .or_else(|| {
+                // Allow custom STXS bin names ending in `_<known_decay>` to pick up decay scaling too.
+                proc_name.rsplit_once('_').and_then(|(_, suffix)| {
+                    let lower = suffix.to_ascii_lowercase();
+                    KNOWN_DECAYS
+                        .iter()
+                        .find(|&&d| lower == d || lower.contains(d))
+                        .map(|&d| d.to_string())
+                })
+            });
+
+        if matched_prod_poly.is_none() && !param.production.is_empty() {
+            if let Some((prod, _, _)) = &parsed_higgs {
+                matched_prod_poly = param.production.get(prod);
             }
         }
+
+        let matched_formula: Option<String> = if let Some(p_poly) = matched_prod_poly {
+            if let (Some(dec), true) = (dec_opt, has_decay_model) {
+                let d_poly = param.decay.get(&dec).cloned().unwrap_or_default();
+                if expand_equations {
+                    let expanded = EftPoly::taylor_expand(
+                        p_poly,
+                        &d_poly,
+                        &tot_poly,
+                        &all_poi_names,
+                        include_quad,
+                    );
+                    Some(expanded.to_formula(&scale_of, include_quad)?)
+                } else {
+                    let sp = p_poly.to_formula(&scale_of, include_quad)?;
+                    let sd = d_poly.to_formula(&scale_of, include_quad)?;
+                    let st = tot_poly.to_formula(&scale_of, include_quad)?;
+                    Some(format!("({sp}) * ({sd}) / ({st})"))
+                }
+            } else {
+                Some(p_poly.to_formula(&scale_of, include_quad)?)
+            }
+        } else {
+            None
+        };
 
         if let Some(formula) = matched_formula {
             let (expr, args) = compile_named_expr(&formula, &helpers, model)?;
@@ -3202,6 +3325,7 @@ fn apply_stxs_eft(
             added_params.push("MH".into());
         }
         poi_indices.push(mh_idx);
+        warn_if_dead_mh(model, mh_idx, "STXStoSMEFTModel", lo, hi, &mut notes);
     }
 
     if !poi_indices.is_empty() {
@@ -3320,13 +3444,16 @@ fn apply_twohdm(model: &mut Model, options: &[String]) -> Result<PhysicsModelSum
     }
 
     let mut pois = vec![c_idx, tb_idx];
-    if let Some((lo, hi)) = mh_range {
+    let mh_poi = if let Some((lo, hi)) = mh_range {
         let (mh_idx, am) = ensure_parameter(model, "MH", 125.0_f64.clamp(lo, hi), (lo, hi), false, true)?;
         if am {
             added_params.push("MH".into());
         }
         pois.push(mh_idx);
-    }
+        Some((mh_idx, lo, hi))
+    } else {
+        None
+    };
 
     // Smooth non-negative sin(beta - alpha) avoiding 1/(2*sqrt(0)) singularity at |cosbma| == 1
     let sinbma = "sqrt(max(1.0e-12, 1.0 - cosbma * cosbma))";
@@ -3371,6 +3498,17 @@ fn apply_twohdm(model: &mut Model, options: &[String]) -> Result<PhysicsModelSum
         verbose,
         &mut notes,
     )?;
+
+    if let Some((mh_idx, lo, hi)) = mh_poi {
+        warn_if_dead_mh(
+            model,
+            mh_idx,
+            &format!("twoHiggs(type={thdm_type})"),
+            lo,
+            hi,
+            &mut notes,
+        );
+    }
 
     model.redefine_pois(pois)?;
     freeze_unused_params(model, &old_pois);

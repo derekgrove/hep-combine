@@ -15,6 +15,48 @@ use hep_root::source::ByteSource;
 
 use crate::workspace::streamer::{DecodeResult, Object, Reader, Value};
 
+/// Maximum allowed bin count for a single `RooBinning` axis (`EXT-06`).
+pub const MAX_BINNING_BINS: usize = 1_000_000;
+
+/// Maximum allowed entry count decoded for a single `RooDataSet` / inline `TTree` (`EXT-06`).
+pub const MAX_DATASET_ENTRIES: usize = 50_000_000;
+
+/// Validate an unsigned count against a hard cap and an optional payload-capacity hint before
+/// allocating or iterating (`EXT-06`).
+fn checked_count_usize(
+    n: usize,
+    max_cap: usize,
+    remaining_bytes_hint: Option<usize>,
+    context: &str,
+) -> DecodeResult<usize> {
+    if n > max_cap {
+        return Err(format!(
+            "{context}: count {n} exceeds maximum allowed limit {max_cap}"
+        ));
+    }
+    if let Some(hint) = remaining_bytes_hint {
+        if n > hint {
+            return Err(format!(
+                "{context}: count {n} exceeds decoded payload capacity {hint}"
+            ));
+        }
+    }
+    Ok(n)
+}
+
+/// Validate a raw signed count read from a binary ROOT workspace against a hard cap and an optional
+/// payload-capacity hint before sizing any allocation or loop (`EXT-06`).
+fn checked_count(
+    raw: i64,
+    max_cap: usize,
+    remaining_bytes_hint: Option<usize>,
+    context: &str,
+) -> DecodeResult<usize> {
+    let n = usize::try_from(raw)
+        .map_err(|_| format!("{context}: negative or out-of-range count {raw}"))?;
+    checked_count_usize(n, max_cap, remaining_bytes_hint, context)
+}
+
 /// Binning specification attached to a [`RooVarDef`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum RooBinning {
@@ -45,23 +87,41 @@ impl RooBinning {
         }
     }
 
-    /// Explicit vector of `nbins + 1` bin edges.
-    pub fn edges(&self) -> Vec<f64> {
+    /// Checked explicit vector of `nbins + 1` bin edges, rejecting oversized bin counts (`EXT-06`).
+    pub fn checked_edges(&self) -> DecodeResult<Vec<f64>> {
         match self {
             RooBinning::Uniform { nbins, lo, hi } => {
                 if *nbins == 0 {
-                    return Vec::new();
+                    return Ok(Vec::new());
                 }
-                let step = (*hi - *lo) / (*nbins as f64);
-                let mut out = Vec::with_capacity(*nbins + 1);
-                for i in 0..*nbins {
+                let n = checked_count_usize(*nbins, MAX_BINNING_BINS, None, "RooBinning::edges")?;
+                let cap = n
+                    .checked_add(1)
+                    .ok_or_else(|| "RooBinning::edges: bin count overflow".to_string())?;
+                let step = (*hi - *lo) / (n as f64);
+                let mut out = Vec::with_capacity(cap);
+                for i in 0..n {
                     out.push(*lo + (i as f64) * step);
                 }
                 out.push(*hi);
-                out
+                Ok(out)
             }
-            RooBinning::Variable { edges } => edges.clone(),
+            RooBinning::Variable { edges } => {
+                checked_count_usize(
+                    edges.len().saturating_sub(1),
+                    MAX_BINNING_BINS,
+                    None,
+                    "RooBinning::edges",
+                )?;
+                Ok(edges.clone())
+            }
         }
+    }
+
+    /// Explicit vector of `nbins + 1` bin edges (guarded against oversized allocations; returns an
+    /// empty vector if `nbins > MAX_BINNING_BINS` — prefer [`Self::checked_edges`] when decoding).
+    pub fn edges(&self) -> Vec<f64> {
+        self.checked_edges().unwrap_or_default()
     }
 }
 
@@ -606,7 +666,15 @@ fn extract_var(r: &Reader, v: &Object) -> DecodeResult<RooVarDef> {
         None => {
             let lo = v.get_f64("fitMin").unwrap_or(-1e30);
             let hi = v.get_f64("fitMax").unwrap_or(1e30);
-            let nb = v.get_i64("fitBins").and_then(|n| usize::try_from(n).ok());
+            let nb = match v.get_i64("fitBins") {
+                Some(raw) if raw >= 0 => Some(checked_count(
+                    raw,
+                    MAX_BINNING_BINS,
+                    None,
+                    "RooRealVar::fitBins",
+                )?),
+                _ => None,
+            };
             let b = nb.map(|nbins| RooBinning::Uniform { nbins, lo, hi });
             (lo, hi, b)
         }
@@ -633,15 +701,23 @@ fn extract_binning(r: &Reader, b: &Object) -> DecodeResult<(f64, f64, Option<Roo
         "RooUniformBinning" => {
             let lo = req_f64(b, "_xlo")?;
             let hi = req_f64(b, "_xhi")?;
-            let nbins = usize::try_from(req_i64(b, "_nbins")?)
-                .map_err(|_| "RooUniformBinning negative _nbins".to_string())?;
+            let nbins = checked_count(
+                req_i64(b, "_nbins")?,
+                MAX_BINNING_BINS,
+                None,
+                "RooUniformBinning::_nbins",
+            )?;
             Ok((lo, hi, Some(RooBinning::Uniform { nbins, lo, hi })))
         }
         "RooBinning" => {
             let lo = req_f64(b, "_xlo")?;
             let hi = req_f64(b, "_xhi")?;
-            let nbins = usize::try_from(req_i64(b, "_nbins")?)
-                .map_err(|_| "RooBinning negative _nbins".to_string())?;
+            let nbins = checked_count(
+                req_i64(b, "_nbins")?,
+                MAX_BINNING_BINS,
+                None,
+                "RooBinning::_nbins",
+            )?;
             let mut edges = match b.get("_boundaries") {
                 Some(Value::Doubles(vals)) => vals.clone(),
                 Some(Value::Object(tlist)) if tlist.class == "TList" => {
@@ -1033,7 +1109,15 @@ fn extract_pdf<'r>(
         "RooParametricShapeBinPdf" => {
             let pdf = req_proxy_name(r, o, "mypdf", aux_consts)?;
             let observable = req_proxy_name(r, o, "x", aux_consts)?;
-            let x_bins = usize::try_from(o.get_i64("xBins").unwrap_or(0)).unwrap_or(0);
+            let x_bins = match o.get_i64("xBins") {
+                Some(raw) if raw >= 0 => checked_count(
+                    raw,
+                    MAX_BINNING_BINS,
+                    None,
+                    "RooParametricShapeBinPdf::xBins",
+                )?,
+                _ => 0,
+            };
             let bin_edges = match o.get("xArray") {
                 Some(Value::Doubles(arr)) if x_bins > 0 && arr.len() > x_bins => {
                     arr[..=x_bins].to_vec()
@@ -1044,7 +1128,9 @@ fn extract_pdf<'r>(
                     if x_obj.class == "RooRealVar" {
                         extract_var(r, x_obj)?
                             .bins
-                            .map(|b| b.edges())
+                            .as_ref()
+                            .map(RooBinning::checked_edges)
+                            .transpose()?
                             .unwrap_or_default()
                     } else {
                         Vec::new()
@@ -1438,13 +1524,28 @@ fn extract_store_data<S: ByteSource>(
                 }
             }
 
-            let num_entries = columns
+            let num_entries = if let Some(n) = columns
                 .first()
                 .map(Vec::len)
                 .or_else(|| cat_columns.first().map(|(_, c)| c.len()))
                 .or_else(|| weights.as_ref().map(Vec::len))
-                .or_else(|| store.get_i64("_nEntries").and_then(|n| usize::try_from(n).ok()))
-                .unwrap_or(0);
+            {
+                checked_count_usize(
+                    n,
+                    MAX_DATASET_ENTRIES,
+                    None,
+                    &format!("RooDataSet {ds_name}: RooVectorDataStore entries"),
+                )?
+            } else if let Some(raw) = store.get_i64("_nEntries") {
+                checked_count(
+                    raw,
+                    MAX_DATASET_ENTRIES,
+                    Some(0),
+                    &format!("RooDataSet {ds_name}: RooVectorDataStore _nEntries"),
+                )?
+            } else {
+                0
+            };
 
             let sum_weights = if let Some(sw) = store.get_f64("_sumWeight") {
                 sw + store.get_f64("_sumWeightCarry").unwrap_or(0.0)
@@ -1511,8 +1612,12 @@ fn extract_store_data<S: ByteSource>(
             let tree = root_file
                 .tree_at(&tree_path)
                 .map_err(|e| format!("RooDataSet {ds_name}: failed to read tree {tree_path}: {e}"))?;
-            let n_entries = usize::try_from(tree.entries)
-                .map_err(|_| format!("RooDataSet {ds_name}: negative TTree entries {}", tree.entries))?;
+            let n_entries = checked_count(
+                tree.entries,
+                MAX_DATASET_ENTRIES,
+                None,
+                &format!("RooDataSet {ds_name}: TTree entries"),
+            )?;
 
             let mut observables = Vec::new();
             let mut columns = Vec::new();
@@ -1621,12 +1726,66 @@ fn extract_store_data<S: ByteSource>(
                     dir,
                     depth + 1,
                 )?;
+                // Cross-check each sub-store's entry count against its own columns and cap total
+                // merged entries BEFORE allocating/extending (`EXT-06` site 3).
+                for (oi, col) in sub.columns.iter().enumerate() {
+                    if col.len() != sub.num_entries {
+                        return Err(format!(
+                            "RooDataSet {ds_name}: RooCompositeDataStore sub-store observable {:?} length {} != num_entries {}",
+                            sub.observables.get(oi),
+                            col.len(),
+                            sub.num_entries
+                        ));
+                    }
+                }
+                if let Some(ref sw) = sub.weights {
+                    if sw.len() != sub.num_entries {
+                        return Err(format!(
+                            "RooDataSet {ds_name}: RooCompositeDataStore sub-store weights length {} != num_entries {}",
+                            sw.len(),
+                            sub.num_entries
+                        ));
+                    }
+                }
+                let next_total = total_entries.checked_add(sub.num_entries).ok_or_else(|| {
+                    format!("RooDataSet {ds_name}: RooCompositeDataStore entry count overflow")
+                })?;
+                checked_count_usize(
+                    next_total,
+                    MAX_DATASET_ENTRIES,
+                    None,
+                    &format!("RooDataSet {ds_name}: RooCompositeDataStore merged entries"),
+                )?;
+
                 if merged_obs.is_empty() && !sub.observables.is_empty() {
                     merged_obs = sub.observables.clone();
                     merged_cols = vec![Vec::new(); merged_obs.len()];
                 }
-                for (dst, src) in merged_cols.iter_mut().zip(sub.columns.into_iter()) {
-                    dst.extend(src);
+                if !sub.observables.is_empty() && sub.observables != merged_obs {
+                    if sub.observables.len() != merged_obs.len() {
+                        return Err(format!(
+                            "RooDataSet {ds_name}: RooCompositeDataStore observable mismatch ({:?} vs {:?})",
+                            sub.observables, merged_obs
+                        ));
+                    }
+                    // Align by observable name when sub-stores carry the same observables in different order.
+                    let mut sub_by_name: HashMap<String, Vec<f64>> = sub
+                        .observables
+                        .into_iter()
+                        .zip(sub.columns)
+                        .collect();
+                    for (name, dst) in merged_obs.iter().zip(merged_cols.iter_mut()) {
+                        let Some(src) = sub_by_name.remove(name) else {
+                            return Err(format!(
+                                "RooDataSet {ds_name}: RooCompositeDataStore sub-store missing observable '{name}'"
+                            ));
+                        };
+                        dst.extend(src);
+                    }
+                } else {
+                    for (dst, src) in merged_cols.iter_mut().zip(sub.columns.into_iter()) {
+                        dst.extend(src);
+                    }
                 }
                 for (cname, cvals) in sub.cat_columns {
                     if let Some((_, existing)) = merged_cats.iter_mut().find(|(n, _)| *n == cname) {
@@ -1639,7 +1798,7 @@ fn extract_store_data<S: ByteSource>(
                     merged_wgts.get_or_insert_with(Vec::new).extend(sw);
                 }
                 idx_col.extend(std::iter::repeat_n(cat_idx, sub.num_entries));
-                total_entries += sub.num_entries;
+                total_entries = next_total;
                 total_sum_wgt += sub.sum_weights;
             }
             if let Some(cat_name) = idx_cat_name {
@@ -1672,8 +1831,13 @@ fn extract_inline_tree_dataset(
     all_vars: &[&Object],
     wgt_name: Option<&str>,
 ) -> DecodeResult<RooDataSetDef> {
-    let n_entries = usize::try_from(tree.get_i64("fEntries").unwrap_or(0))
-        .map_err(|_| format!("RooDataSet {ds_name}: negative inline TTree fEntries"))?;
+    let raw_entries = tree.get_i64("fEntries").unwrap_or(0);
+    let n_entries = checked_count(
+        raw_entries,
+        MAX_DATASET_ENTRIES,
+        None,
+        &format!("RooDataSet {ds_name}: inline TTree fEntries"),
+    )?;
 
     let mut branch_map: HashMap<String, &Object> = HashMap::new();
     if let Some(Value::Object(arr)) = tree.get("fBranches") {
@@ -1691,24 +1855,79 @@ fn extract_inline_tree_dataset(
 
     let read_branch_f64 = |br: &Object, bname: &str| -> DecodeResult<Vec<f64>> {
         let leaf_class = first_leaf_class(r, br).unwrap_or_else(|| "TLeafD".to_string());
-        let mut out = Vec::with_capacity(n_entries);
-        for (nev, buf) in inline_branch_baskets(r, br)? {
+        let elem_width = match leaf_class.as_str() {
+            "TLeafD" => 8usize,
+            "TLeafF" | "TLeafI" => 4usize,
+            other => {
+                return Err(format!(
+                    "inline branch {bname}: unsupported TLeaf class {other} for real observable"
+                ));
+            }
+        };
+        let baskets = inline_branch_baskets(r, br)?;
+        let mut max_from_bytes = 0usize;
+        for &(nev, buf) in &baskets {
+            let cap_in_buf = (buf.len() / elem_width).min(nev);
+            max_from_bytes = max_from_bytes.saturating_add(cap_in_buf);
+        }
+        let checked_n = checked_count_usize(
+            n_entries,
+            MAX_DATASET_ENTRIES,
+            Some(max_from_bytes),
+            &format!("RooDataSet {ds_name}: inline branch {bname}"),
+        )?;
+        let mut out = Vec::with_capacity(checked_n);
+        for (nev, buf) in baskets {
             decode_be_f64_basket(&leaf_class, buf, nev, bname, &mut out)?;
         }
-        if out.len() > n_entries {
-            out.truncate(n_entries);
+        if out.len() > checked_n {
+            out.truncate(checked_n);
+        }
+        if out.len() != checked_n {
+            return Err(format!(
+                "RooDataSet {ds_name}: inline branch {bname} decoded {} entries, expected fEntries = {checked_n}",
+                out.len()
+            ));
         }
         Ok(out)
     };
 
     let read_branch_i32 = |br: &Object, bname: &str| -> DecodeResult<Vec<i32>> {
         let leaf_class = first_leaf_class(r, br).unwrap_or_else(|| "TLeafI".to_string());
-        let mut out = Vec::with_capacity(n_entries);
-        for (nev, buf) in inline_branch_baskets(r, br)? {
+        let elem_width = match leaf_class.as_str() {
+            "TLeafI" => 4usize,
+            "TLeafS" => 2usize,
+            "TLeafB" | "TLeafO" => 1usize,
+            other => {
+                return Err(format!(
+                    "inline branch {bname}: unsupported TLeaf class {other} for category observable"
+                ));
+            }
+        };
+        let baskets = inline_branch_baskets(r, br)?;
+        let mut max_from_bytes = 0usize;
+        for &(nev, buf) in &baskets {
+            let cap_in_buf = (buf.len() / elem_width).min(nev);
+            max_from_bytes = max_from_bytes.saturating_add(cap_in_buf);
+        }
+        let checked_n = checked_count_usize(
+            n_entries,
+            MAX_DATASET_ENTRIES,
+            Some(max_from_bytes),
+            &format!("RooDataSet {ds_name}: inline branch {bname}"),
+        )?;
+        let mut out = Vec::with_capacity(checked_n);
+        for (nev, buf) in baskets {
             decode_be_i32_basket(&leaf_class, buf, nev, bname, &mut out)?;
         }
-        if out.len() > n_entries {
-            out.truncate(n_entries);
+        if out.len() > checked_n {
+            out.truncate(checked_n);
+        }
+        if out.len() != checked_n {
+            return Err(format!(
+                "RooDataSet {ds_name}: inline branch {bname} decoded {} entries, expected fEntries = {checked_n}",
+                out.len()
+            ));
         }
         Ok(out)
     };
@@ -1743,6 +1962,38 @@ fn extract_inline_tree_dataset(
     } else {
         None
     };
+
+    // Cross-check declared `fEntries` against actual decoded column lengths (`EXT-06`).
+    if n_entries > 0 && columns.is_empty() && cat_columns.is_empty() && weights.is_none() {
+        return Err(format!(
+            "RooDataSet {ds_name}: inline TTree declares fEntries = {n_entries} but decoded no columns"
+        ));
+    }
+    for (oi, col) in columns.iter().enumerate() {
+        if col.len() != n_entries {
+            return Err(format!(
+                "RooDataSet {ds_name}: column '{}' length {} disagrees with inline TTree fEntries = {n_entries}",
+                observables[oi],
+                col.len()
+            ));
+        }
+    }
+    for (cn, col) in &cat_columns {
+        if col.len() != n_entries {
+            return Err(format!(
+                "RooDataSet {ds_name}: category column '{cn}' length {} disagrees with inline TTree fEntries = {n_entries}",
+                col.len()
+            ));
+        }
+    }
+    if let Some(ref w) = weights {
+        if w.len() != n_entries {
+            return Err(format!(
+                "RooDataSet {ds_name}: weight column length {} disagrees with inline TTree fEntries = {n_entries}",
+                w.len()
+            ));
+        }
+    }
 
     let sum_weights = match &weights {
         Some(w) => kahan_sum(w),
@@ -1785,11 +2036,17 @@ fn inline_branch_baskets<'r>(r: &'r Reader, branch: &'r Object) -> DecodeResult<
     };
     for item in items {
         if let Some(b) = r.pointee(item, "TBranch::fBaskets")? {
-            let nev = usize::try_from(b.get_i64("fNevBuf").unwrap_or(0)).unwrap_or(0);
-            if nev == 0 {
+            let raw_nev = b.get_i64("fNevBuf").unwrap_or(0);
+            if raw_nev == 0 {
                 continue;
             }
             if let Some(Value::Bytes(buf)) = b.get("fBuffer") {
+                let nev = checked_count(
+                    raw_nev,
+                    MAX_DATASET_ENTRIES,
+                    Some(buf.len()),
+                    "TBasket::fNevBuf",
+                )?;
                 out.push((nev, buf.as_slice()));
             }
         }
@@ -1806,30 +2063,39 @@ fn decode_be_f64_basket(
 ) -> DecodeResult<()> {
     match leaf_class {
         "TLeafD" => {
-            if buf.len() < nev.saturating_mul(8) {
+            let need = nev
+                .checked_mul(8)
+                .ok_or_else(|| format!("inline branch {bname}: basket size overflow for {nev} doubles"))?;
+            if buf.len() < need {
                 return Err(format!("inline branch {bname}: basket shorter than {nev} doubles"));
             }
-            for chunk in buf[..nev * 8].chunks_exact(8) {
+            for chunk in buf[..need].chunks_exact(8) {
                 let mut a = [0u8; 8];
                 a.copy_from_slice(chunk);
                 out.push(f64::from_be_bytes(a));
             }
         }
         "TLeafF" => {
-            if buf.len() < nev.saturating_mul(4) {
+            let need = nev
+                .checked_mul(4)
+                .ok_or_else(|| format!("inline branch {bname}: basket size overflow for {nev} floats"))?;
+            if buf.len() < need {
                 return Err(format!("inline branch {bname}: basket shorter than {nev} floats"));
             }
-            for chunk in buf[..nev * 4].chunks_exact(4) {
+            for chunk in buf[..need].chunks_exact(4) {
                 let mut a = [0u8; 4];
                 a.copy_from_slice(chunk);
                 out.push(f32::from_be_bytes(a) as f64);
             }
         }
         "TLeafI" => {
-            if buf.len() < nev.saturating_mul(4) {
+            let need = nev
+                .checked_mul(4)
+                .ok_or_else(|| format!("inline branch {bname}: basket size overflow for {nev} i32s"))?;
+            if buf.len() < need {
                 return Err(format!("inline branch {bname}: basket shorter than {nev} i32s"));
             }
-            for chunk in buf[..nev * 4].chunks_exact(4) {
+            for chunk in buf[..need].chunks_exact(4) {
                 let mut a = [0u8; 4];
                 a.copy_from_slice(chunk);
                 out.push(i32::from_be_bytes(a) as f64);
@@ -1853,20 +2119,26 @@ fn decode_be_i32_basket(
 ) -> DecodeResult<()> {
     match leaf_class {
         "TLeafI" => {
-            if buf.len() < nev.saturating_mul(4) {
+            let need = nev
+                .checked_mul(4)
+                .ok_or_else(|| format!("inline branch {bname}: basket size overflow for {nev} i32s"))?;
+            if buf.len() < need {
                 return Err(format!("inline branch {bname}: basket shorter than {nev} i32s"));
             }
-            for chunk in buf[..nev * 4].chunks_exact(4) {
+            for chunk in buf[..need].chunks_exact(4) {
                 let mut a = [0u8; 4];
                 a.copy_from_slice(chunk);
                 out.push(i32::from_be_bytes(a));
             }
         }
         "TLeafS" => {
-            if buf.len() < nev.saturating_mul(2) {
+            let need = nev
+                .checked_mul(2)
+                .ok_or_else(|| format!("inline branch {bname}: basket size overflow for {nev} i16s"))?;
+            if buf.len() < need {
                 return Err(format!("inline branch {bname}: basket shorter than {nev} i16s"));
             }
-            for chunk in buf[..nev * 2].chunks_exact(2) {
+            for chunk in buf[..need].chunks_exact(2) {
                 let mut a = [0u8; 2];
                 a.copy_from_slice(chunk);
                 out.push(i16::from_be_bytes(a) as i32);
@@ -1896,6 +2168,11 @@ fn extract_data_hist(r: &Reader, dh: &Object) -> DecodeResult<RooDataHistDef> {
         _ => return Err(format!("RooDataHist {name}: missing _vars")),
     };
 
+    let weights = match dh.get("_wgt") {
+        Some(Value::Doubles(w)) => w.clone(),
+        _ => return Err(format!("RooDataHist {name}: missing _wgt array")),
+    };
+
     let mut observables = Vec::with_capacity(vars_obj.len());
     let mut bin_edges = Vec::with_capacity(vars_obj.len());
     let mut expected_bins: usize = 1;
@@ -1905,11 +2182,18 @@ fn extract_data_hist(r: &Reader, dh: &Object) -> DecodeResult<RooDataHistDef> {
         observables.push(vn.clone());
         if v.class == "RooRealVar" {
             let var = extract_var(r, v)?;
-            let edges = var
+            let binning = var
                 .bins
                 .as_ref()
-                .map(RooBinning::edges)
                 .ok_or_else(|| format!("RooDataHist {name}: observable {vn} has no binning"))?;
+            if !weights.is_empty() && binning.nbins() > weights.len() {
+                return Err(format!(
+                    "RooDataHist {name}: observable {vn} bin count {} exceeds _wgt length {}",
+                    binning.nbins(),
+                    weights.len()
+                ));
+            }
+            let edges = binning.checked_edges()?;
             let nb = edges.len().saturating_sub(1);
             expected_bins = expected_bins
                 .checked_mul(nb)
@@ -1930,10 +2214,6 @@ fn extract_data_hist(r: &Reader, dh: &Object) -> DecodeResult<RooDataHistDef> {
         }
     }
 
-    let weights = match dh.get("_wgt") {
-        Some(Value::Doubles(w)) => w.clone(),
-        _ => return Err(format!("RooDataHist {name}: missing _wgt array")),
-    };
     if weights.len() != expected_bins {
         return Err(format!(
             "RooDataHist {name}: _wgt length {} does not match product of bin counts {expected_bins}",

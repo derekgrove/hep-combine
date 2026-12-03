@@ -308,9 +308,39 @@ pub fn faddeeva(re: f64, im: f64) -> (f64, f64) {
 }
 
 /// Faddeeva function $w(z)$ and its exact complex derivative $w'(z) = -2 z w(z) + 2 i / \sqrt{\pi}$.
+///
+/// For large $|z|$ in the closed upper half-plane ($|z| > 100, \operatorname{Im}(z) \ge 0$), evaluates
+/// $w'(z)$ directly via the cancellation-free asymptotic series
+/// $w'(z) \sim -\frac{i}{\sqrt{\pi} z^2}\sum_{k=0}^{6}\frac{(2k+1)!!}{2^k z^{2k}}$
+/// to avoid catastrophic $O(|z|^2)$ cancellation in $-2 z w(z) + 2 i / \sqrt{\pi}$.
 #[inline]
 pub fn faddeeva_and_deriv(re: f64, im: f64) -> ((f64, f64), (f64, f64)) {
     let (wr, wi) = faddeeva(re, im);
+    let r2 = re * re + im * im;
+    if r2 > 10_000.0 && im >= 0.0 {
+        const COEFFS: [f64; 7] = [1.0, 1.5, 3.75, 13.125, 59.0625, 324.84375, 2111.484375];
+        let inv_r2 = 1.0 / r2;
+        let iz_re = re * inv_r2;
+        let iz_im = -im * inv_r2;
+        let iz2_re = iz_re * iz_re - iz_im * iz_im;
+        let iz2_im = 2.0 * iz_re * iz_im;
+
+        let mut s_re = COEFFS[6];
+        let mut s_im = 0.0_f64;
+        for &ck in COEFFS[..6].iter().rev() {
+            let nr = s_re * iz2_re - s_im * iz2_im + ck;
+            let ni = s_re * iz2_im + s_im * iz2_re;
+            s_re = nr;
+            s_im = ni;
+        }
+        // prod = (1 / z^2) * s
+        let p_re = iz2_re * s_re - iz2_im * s_im;
+        let p_im = iz2_re * s_im + iz2_im * s_re;
+        // -(i / sqrt(pi)) * (p_re + i * p_im) = (p_im - i * p_re) / sqrt(pi)
+        let dwr = p_im * INV_SQRT_PI;
+        let dwi = -p_re * INV_SQRT_PI;
+        return ((wr, wi), (dwr, dwi));
+    }
     // z * w = (re*wr - im*wi) + i*(re*wi + im*wr)
     let dwr = -2.0 * (re * wr - im * wi);
     let dwi = -2.0 * (re * wi + im * wr) + 2.0 * INV_SQRT_PI;
@@ -501,53 +531,13 @@ pub fn adaptive_integrate<F: FnMut(f64) -> f64>(
     max_depth: usize,
     mut f: F,
 ) -> Result<f64, String> {
-    if !a.is_finite() || !b.is_finite() {
-        return Err(format!("non-finite integration bounds [{a}, {b}]"));
-    }
-    if a == b {
-        return Ok(0.0);
-    }
-    let sign = if b < a { -1.0 } else { 1.0 };
-    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
-
-    let mut stack: Vec<(f64, f64, usize)> = vec![(lo, hi, 0)];
-    let mut total = 0.0_f64;
-    let max_subintervals = 4096usize;
-    let mut n_evals = 0usize;
-
-    while let Some((x0, x1, depth)) = stack.pop() {
-        n_evals += 1;
-        if n_evals > max_subintervals {
-            return Err("adaptive scalar quadrature exceeded subinterval limit".into());
-        }
-        let mid = 0.5 * (x0 + x1);
-        let half = 0.5 * (x1 - x0);
-        let f_mid = f(mid);
-        let mut res_k = GK15_WK[7] * f_mid;
-        let mut res_g = GK15_WG[3] * f_mid;
-        for i in 0..7 {
-            let dx = half * GK15_X[i];
-            let f_sum = f(mid - dx) + f(mid + dx);
-            res_k += GK15_WK[i] * f_sum;
-            if i % 2 == 1 {
-                res_g += GK15_WG[i / 2] * f_sum;
-            }
-        }
-        res_k *= half;
-        res_g *= half;
-        if !res_k.is_finite() {
-            return Err(format!("non-finite integrand encountered on [{x0}, {x1}]"));
-        }
-        let err = (res_k - res_g).abs();
-        let tol = atol.max(rtol * res_k.abs().max(total.abs()));
-        if err <= tol || depth >= max_depth || (x1 - x0) <= 1e-14 * (1.0 + mid.abs()) {
-            total += res_k;
-        } else {
-            stack.push((mid, x1, depth + 1));
-            stack.push((x0, mid, depth + 1));
-        }
-    }
-    Ok(sign * total)
+    let cfg = QuadConfig {
+        rtol,
+        atol,
+        max_depth,
+    };
+    let (val, _) = adaptive_integrate_vec(a, b, 0, cfg, &[], |x, _| f(x))?;
+    Ok(val)
 }
 
 /// Stopping tolerances and subdivision depth limit for adaptive quadrature.
@@ -568,8 +558,101 @@ impl Default for QuadConfig {
     }
 }
 
+/// Build sorted, deduplicated 1D panel edges on `[lo, hi]` combining uniform base panels,
+/// graded panels around each `(centre, scale)` peak feature, and exact `extra_breakpoints`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn graded_mesh_edges_params(
+    lo: f64,
+    hi: f64,
+    n_uni: usize,
+    features: &[(f64, f64)],
+    extra_breakpoints: &[f64],
+    core_step_factor: f64,
+    core_half_span: f64,
+    growth: f64,
+) -> Vec<f64> {
+    if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+        return vec![lo, hi];
+    }
+    let range = hi - lo;
+    let n_base = n_uni.max(1);
+    let base_w = range / n_base as f64;
+    let mut edges = Vec::with_capacity(n_base + 1 + extra_breakpoints.len() + features.len() * 64);
+    for i in 0..=n_base {
+        edges.push(lo + range * (i as f64 / n_base as f64));
+    }
+
+    let mut smin = base_w;
+    let step_fac = core_step_factor.max(1e-3);
+    let half_span = core_half_span.max(step_fac);
+    let grow = growth.max(1.1);
+    let core_steps = (half_span / step_fac).round() as i64;
+
+    for &(c, s) in features {
+        if !c.is_finite() || !s.is_finite() || s <= 0.0 {
+            continue;
+        }
+        let s_eff = s.max(1e-12 * range);
+        smin = smin.min(s_eff);
+        if c > lo && c < hi {
+            edges.push(c);
+        }
+        let w0 = step_fac * s_eff;
+        if w0 < base_w {
+            for k in -core_steps..=core_steps {
+                let x = c + (k as f64) * w0;
+                if x > lo && x < hi {
+                    edges.push(x);
+                }
+            }
+            for dir in [-1.0_f64, 1.0_f64] {
+                let mut x = c + dir * half_span * s_eff;
+                let mut w = w0;
+                while w < base_w {
+                    w *= grow;
+                    x += dir * w;
+                    if (dir > 0.0 && x >= hi) || (dir < 0.0 && x <= lo) {
+                        break;
+                    }
+                    if x > lo && x < hi {
+                        edges.push(x);
+                    }
+                }
+            }
+        }
+    }
+
+    for &bp in extra_breakpoints {
+        if bp.is_finite() && bp > lo && bp < hi {
+            edges.push(bp);
+        }
+    }
+
+    edges.sort_by(f64::total_cmp);
+    let tol = (1e-6 * smin)
+        .min(1e-9 * range)
+        .max(1e-14 * (1.0 + lo.abs().max(hi.abs())));
+    let mut out = Vec::with_capacity(edges.len().min(4096) + 2);
+    out.push(lo);
+    for x in edges {
+        if x <= lo || x >= hi {
+            continue;
+        }
+        let last = *out.last().unwrap();
+        if x - last >= tol && hi - x >= tol {
+            out.push(x);
+        }
+    }
+    out.push(hi);
+    out
+}
+
 /// Adaptive Gauss–Kronrod (G7/K15) integration of a scalar value and `n_extra` gradient components
 /// simultaneously in a single quadrature pass, optionally pre-split at sorted interior `breakpoints`.
+///
+/// Always seeds a minimum initial panel subdivision (so narrow peaks cannot slip between single-panel
+/// nodes) and evaluates all initial seed panels before refinement to obtain a global scale estimate
+/// (so `atol = 0.0` is strictly invariant under constant rescaling of the integrand).
 ///
 /// The closure `f(x, extra_out)` must return the scalar integrand and write (overwrite) `extra_out`
 /// with length `n_extra`.
@@ -595,8 +678,9 @@ pub fn adaptive_integrate_vec<F: FnMut(f64, &mut [f64]) -> f64>(
     let sign = if b < a { -1.0 } else { 1.0 };
     let (lo, hi) = if a < b { (a, b) } else { (b, a) };
 
-    // Build initial panels split at any interior breakpoints.
-    let mut pts = Vec::with_capacity(breakpoints.len() + 2);
+    // Build initial panels split at any interior breakpoints, enforcing a minimum of 4 uniform
+    // seed panels so a single-panel |K15 - G7| check is never trusted on an unsubdivided interval.
+    let mut pts = Vec::with_capacity(breakpoints.len() + 6);
     pts.push(lo);
     for &bp in breakpoints {
         if bp.is_finite() && bp > lo && bp < hi {
@@ -607,34 +691,37 @@ pub fn adaptive_integrate_vec<F: FnMut(f64, &mut [f64]) -> f64>(
     pts.sort_by(f64::total_cmp);
     pts.dedup_by(|u, v| (*u - *v).abs() <= 1e-14 * (1.0 + v.abs()));
 
-    let mut stack: Vec<(f64, f64, usize)> = Vec::with_capacity(pts.len() + 16);
-    for w in pts.windows(2).rev() {
-        if w[1] > w[0] {
-            stack.push((w[0], w[1], 0));
+    if pts.len() < 5 {
+        let n_min = 4usize;
+        for i in 1..n_min {
+            pts.push(lo + (hi - lo) * (i as f64 / n_min as f64));
         }
+        pts.sort_by(f64::total_cmp);
+        pts.dedup_by(|u, v| (*u - *v).abs() <= 1e-14 * (1.0 + v.abs()));
     }
 
-    let mut total_val = 0.0_f64;
-    let mut total_ext = vec![0.0_f64; n_extra];
+    struct Panel {
+        x0: f64,
+        x1: f64,
+        depth: usize,
+        res_k: f64,
+        err_val: f64,
+        ext_k: Vec<f64>,
+        err_ext: Vec<f64>,
+    }
+
     let mut scratch_l = vec![0.0_f64; n_extra];
     let mut scratch_r = vec![0.0_f64; n_extra];
-    let mut ext_k = vec![0.0_f64; n_extra];
-    let mut ext_g = vec![0.0_f64; n_extra];
 
-    let max_subintervals = 4096usize;
-    let mut n_panels = 0usize;
-
-    while let Some((x0, x1, depth)) = stack.pop() {
-        n_panels += 1;
-        if n_panels > max_subintervals {
-            return Err("adaptive vector quadrature exceeded subinterval limit".into());
-        }
+    let mut eval_panel = |x0: f64, x1: f64, depth: usize| -> Result<Panel, String> {
         let mid = 0.5 * (x0 + x1);
         let half = 0.5 * (x1 - x0);
 
         let f_mid = f(mid, &mut scratch_l);
         let mut res_k = GK15_WK[7] * f_mid;
         let mut res_g = GK15_WG[3] * f_mid;
+        let mut ext_k = vec![0.0_f64; n_extra];
+        let mut ext_g = vec![0.0_f64; n_extra];
         for j in 0..n_extra {
             ext_k[j] = GK15_WK[7] * scratch_l[j];
             ext_g[j] = GK15_WG[3] * scratch_l[j];
@@ -667,31 +754,100 @@ pub fn adaptive_integrate_vec<F: FnMut(f64, &mut [f64]) -> f64>(
         if !res_k.is_finite() {
             return Err(format!("non-finite integrand encountered on [{x0}, {x1}]"));
         }
+        let mut err_ext = vec![0.0_f64; n_extra];
         for j in 0..n_extra {
             ext_k[j] *= half;
             ext_g[j] *= half;
+            err_ext[j] = (ext_k[j] - ext_g[j]).abs();
         }
+        Ok(Panel {
+            x0,
+            x1,
+            depth,
+            res_k,
+            err_val: (res_k - res_g).abs(),
+            ext_k,
+            err_ext,
+        })
+    };
 
-        let val_tol = atol.max(rtol * res_k.abs().max(total_val.abs()));
-        let mut converged = (res_k - res_g).abs() <= val_tol;
-        if converged && n_extra > 0 {
+    // Pass 1: evaluate every initial seed panel so global L1 scales are known across the entire domain.
+    let mut seed_panels: Vec<Panel> = Vec::with_capacity(pts.len().saturating_sub(1));
+    let mut total_val = 0.0_f64;
+    let mut scale_val = 0.0_f64;
+    let mut total_ext = vec![0.0_f64; n_extra];
+    let mut scale_ext = vec![0.0_f64; n_extra];
+
+    for w in pts.windows(2) {
+        if w[1] > w[0] {
+            let p = eval_panel(w[0], w[1], 0)?;
+            total_val += p.res_k;
+            scale_val += p.res_k.abs();
             for j in 0..n_extra {
-                let g_tol = atol.max(rtol * ext_k[j].abs().max(total_ext[j].abs()));
-                if (ext_k[j] - ext_g[j]).abs() > g_tol {
-                    converged = false;
-                    break;
-                }
+                total_ext[j] += p.ext_k[j];
+                scale_ext[j] += p.ext_k[j].abs();
+            }
+            seed_panels.push(p);
+        }
+    }
+
+    let is_panel_converged = |p: &Panel, scale_v: f64, scale_e: &[f64]| -> bool {
+        let mid = 0.5 * (p.x0 + p.x1);
+        if p.depth >= max_depth || (p.x1 - p.x0) <= 1e-14 * (1.0 + mid.abs()) {
+            return true;
+        }
+        let val_tol = atol.max(rtol * p.res_k.abs().max(scale_v));
+        if p.err_val > val_tol {
+            return false;
+        }
+        for (j, &se) in scale_e.iter().enumerate() {
+            let g_tol = atol.max(rtol * p.ext_k[j].abs().max(se));
+            if p.err_ext[j] > g_tol {
+                return false;
             }
         }
+        true
+    };
 
-        if converged || depth >= max_depth || (x1 - x0) <= 1e-14 * (1.0 + mid.abs()) {
-            total_val += res_k;
-            for j in 0..n_extra {
-                total_ext[j] += ext_k[j];
-            }
-        } else {
-            stack.push((mid, x1, depth + 1));
-            stack.push((x0, mid, depth + 1));
+    // Push only unconverged seed panels, ordered by ascending error so the largest-error panel
+    // (where any localized peak lives) is popped and refined first, updating global scale early.
+    let mut pending: Vec<Panel> = seed_panels
+        .into_iter()
+        .filter(|p| !is_panel_converged(p, scale_val, &scale_ext))
+        .collect();
+    pending.sort_by(|a, b| a.err_val.total_cmp(&b.err_val));
+
+    let max_subintervals = 8192usize;
+    let mut n_panels = pts.len().saturating_sub(1);
+
+    // Pass 2: adaptive bisection against updated global L1 scales.
+    while let Some(p) = pending.pop() {
+        if is_panel_converged(&p, scale_val, &scale_ext) {
+            continue;
+        }
+        n_panels += 2;
+        if n_panels > max_subintervals {
+            return Err("adaptive vector quadrature exceeded subinterval limit".into());
+        }
+        let mid = 0.5 * (p.x0 + p.x1);
+        let left = eval_panel(p.x0, mid, p.depth + 1)?;
+        let right = eval_panel(mid, p.x1, p.depth + 1)?;
+
+        total_val += left.res_k + right.res_k - p.res_k;
+        scale_val = (scale_val + left.res_k.abs() + right.res_k.abs() - p.res_k.abs())
+            .max(total_val.abs());
+        for j in 0..n_extra {
+            total_ext[j] += left.ext_k[j] + right.ext_k[j] - p.ext_k[j];
+            scale_ext[j] = (scale_ext[j] + left.ext_k[j].abs() + right.ext_k[j].abs()
+                - p.ext_k[j].abs())
+            .max(total_ext[j].abs());
+        }
+
+        if !is_panel_converged(&right, scale_val, &scale_ext) {
+            pending.push(right);
+        }
+        if !is_panel_converged(&left, scale_val, &scale_ext) {
+            pending.push(left);
         }
     }
 

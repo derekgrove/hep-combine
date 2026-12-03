@@ -501,28 +501,121 @@ fn legend(c: &mut Canvas, ax: &Axes, entries: &[(Handle, &str)], size: f64) {
     }
 }
 
-/// The 1D limit plot: expected limit with its 68% (green) and 95% (yellow) bands and the observed, against dM, in
-/// r or (with `xsec`) in fb, written to `out`.
+/// Parse a single mass token: digits with optional `p` or `.` decimal separator (e.g. `125`, `125p5`, `125.5`).
+fn parse_mass_token(token: &str) -> Option<f64> {
+    if token.is_empty() {
+        return None;
+    }
+    if let Some((int, frac)) = token.split_once('p') {
+        if !int.is_empty()
+            && !frac.is_empty()
+            && int.chars().all(|c| c.is_ascii_digit())
+            && frac.chars().all(|c| c.is_ascii_digit())
+        {
+            return format!("{int}.{frac}")
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite());
+        }
+        return None;
+    }
+    token.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Extract `(x_coord, parent_mass_for_xsec, is_two_mass)` from a 1D limit point key.
+///
+/// Accepts both two-mass SUSY keys (`..._<mP>_<mLSP>`, `..._SMS_<mP*100>_<mLSP*100>`, packed
+/// `mP * 10000 + mLSP >= 100_000`) and single-mass keys (`"125"`, `"125.0"`, `"mH125"`,
+/// `"ggH_125"`, `"Zprime_1500p5"`, etc.).
+fn parse_band_point(name: &str) -> Result<(f64, f64, bool), String> {
+    let mut parts = name.rsplitn(3, '_');
+    if let (Some(b), Some(a)) = (parts.next(), parts.next()) {
+        if let (Some(m1), Some(m2)) = (parse_mass_token(a), parse_mass_token(b)) {
+            let (mp, mlsp) = if m1 >= 10000.0 {
+                (m1 / 100.0, m2 / 100.0)
+            } else {
+                (m1, m2)
+            };
+            return Ok((mp - mlsp, mp, true));
+        }
+        if let Some(m) = parse_mass_token(b) {
+            return Ok((m, m, false));
+        }
+        let stripped_b = b.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+        if let Some(m) = parse_mass_token(stripped_b) {
+            return Ok((m, m, false));
+        }
+    }
+    if let Some(v) = parse_mass_token(name) {
+        if v >= 100_000.0 && (v - v.trunc()).abs() < 1e-9 {
+            let k = v as i64;
+            let mp = (k / 10000) as f64;
+            let mlsp = (k % 10000) as f64;
+            return Ok((mp - mlsp, mp, true));
+        }
+        return Ok((v, v, false));
+    }
+    let stripped = name.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+    if let Some(m) = parse_mass_token(stripped) {
+        return Ok((m, m, false));
+    }
+    Err(format!("{name}: no mass in the name"))
+}
+
+fn limit_bands_xlabel(all_two_mass: bool, process: Option<&str>) -> String {
+    if all_two_mass {
+        match process {
+            Some("TChiWZ") => spec("TChiWZ").y.to_string(),
+            Some("TSlepSlep") => spec("TSlepSlep").y.to_string(),
+            _ => r"$\Delta m$ [GeV]".to_string(),
+        }
+    } else {
+        match process {
+            Some("TChiWZ") => spec("TChiWZ").x.to_string(),
+            Some("TSlepSlep") => spec("TSlepSlep").x.to_string(),
+            Some("generic") | None => "Mass [GeV]".to_string(),
+            Some(other) => format!("{other} mass [GeV]"),
+        }
+    }
+}
+
+/// The 1D limit plot: expected limit with its 68% (green) and 95% (yellow) bands and the observed,
+/// against mass (for single-mass keys) or dM (for two-mass keys), in r or (with `xsec`) in fb,
+/// written to `out`.
 pub fn limit_bands(
     limits: &[LimitPoint],
     out: &Path,
     xsec: Option<&XsecTable>,
     lumi: Option<&str>,
 ) -> Result<(), String> {
+    limit_bands_with_process(limits, out, xsec, None, lumi)
+}
+
+/// Like [`limit_bands`], taking an optional `--process` specification (`TChiWZ`, `TSlepSlep`,
+/// `generic`, or a custom label) to determine the x-axis label instead of hard-coding `TChiWZ`.
+pub fn limit_bands_with_process(
+    limits: &[LimitPoint],
+    out: &Path,
+    xsec: Option<&XsecTable>,
+    process: Option<&str>,
+    lumi: Option<&str>,
+) -> Result<(), String> {
     let mut pts = Vec::new();
     for (name, values) in limits {
-        pts.push((masses(name)?, values));
+        let (x, mp, is_two_mass) = parse_band_point(name)?;
+        pts.push((x, mp, is_two_mass, values));
     }
-    pts.sort_by(|a, b| (a.0 .0 - a.0 .1).total_cmp(&(b.0 .0 - b.0 .1)));
-    let xs: Vec<f64> = pts.iter().map(|p| p.0 .0 - p.0 .1).collect();
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let all_two_mass = !pts.is_empty() && pts.iter().all(|p| p.2);
+    let xs: Vec<f64> = pts.iter().map(|p| p.0).collect();
     let scale: Vec<f64> = pts
         .iter()
-        .map(|p| xsec.map_or(1.0, |x| x.at(p.0 .0)))
+        .map(|p| xsec.map_or(1.0, |x| x.at(p.1)))
         .collect();
     let col = |key: &str| -> Vec<f64> {
         pts.iter()
             .zip(&scale)
-            .map(|(p, s)| p.1.get(key).copied().unwrap_or(f64::NAN) * s)
+            .map(|(p, s)| p.3.get(key).copied().unwrap_or(f64::NAN) * s)
             .collect()
     };
     let cols: HashMap<&str, Vec<f64>> = KEYS.iter().map(|k| (*k, col(k))).collect();
@@ -596,7 +689,8 @@ pub fn limit_bands(
         &log_ticks(ax.y.lo, ax.y.hi),
         &style,
     );
-    xlabel(&mut c, &ax, spec("TChiWZ").y, 16.0, below);
+    let x_label = limit_bands_xlabel(all_two_mass, process);
+    xlabel(&mut c, &ax, &x_label, 16.0, below);
     let label = if xsec.is_some() {
         "95% CL upper limit [fb]"
     } else {
@@ -670,8 +764,8 @@ const TAB20: [&str; 20] = [
 
 /// Pre- or post-fit stacks of the background processes over the bins of each group, data on top, data / background
 /// below; `which` is "prefit", "fit_b" or "fit_s". Processes join the first `merge` they belong to (others are drawn
-/// as themselves); signal processes (named `*SMS*`) are left out. Writes `<out>/<which>_<group>.<ext>`
-/// for each group with bins, and returns the paths.
+/// as themselves); signal processes (`diag.signal_processes`, falling back to `*SMS*` only when empty) are left out.
+/// Writes `<out>/<which>_<group>.<ext>` for each group with bins, and returns the paths.
 pub fn stack(
     diag: &Diagnostics,
     out: &Path,
@@ -686,6 +780,13 @@ pub fn stack(
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let all = [Group::new("all", vec!["*".into()])];
     let groups = if groups.is_empty() { &all[..] } else { groups };
+    let is_signal_proc = |process: &str| -> bool {
+        if !diag.signal_processes.is_empty() {
+            diag.signal_processes.iter().any(|s| s == process)
+        } else {
+            process.contains("SMS")
+        }
+    };
     let mut written = Vec::new();
     for group in groups {
         let bins: Vec<usize> = (0..diag.bins.len())
@@ -698,7 +799,7 @@ pub fn stack(
         let mut stacks: Vec<(String, Vec<f64>)> = Vec::new();
         for (j, &b) in bins.iter().enumerate() {
             for (process, [value, _]) in &tab.bins[b].processes {
-                if process.contains("SMS") {
+                if is_signal_proc(process) {
                     continue;
                 }
                 let label = merge
@@ -967,10 +1068,31 @@ pub fn pulls_plot(diag: &Diagnostics, out: &Path, which: &str) -> Result<(), Str
         _ => &diag.fit_b,
     };
     let res = &entry.result;
-    let pars: Vec<(String, f64, f64)> = (0..res.names.len())
-        .filter(|&i| res.names[i] != "r")
-        .map(|i| (res.names[i].clone(), res.values[i], res.errors[i]))
-        .collect();
+    let pars: Vec<(String, f64, f64)> = if !diag.gaussian_nuisances.is_empty() {
+        (0..res.names.len())
+            .filter_map(|i| {
+                let (_, prior_mean, prior_sigma) = diag
+                    .gaussian_nuisances
+                    .iter()
+                    .find(|(nm, _, _)| nm == &res.names[i])?;
+                let sigma = if prior_sigma.is_finite() && *prior_sigma > 0.0 {
+                    *prior_sigma
+                } else {
+                    1.0
+                };
+                Some((
+                    res.names[i].clone(),
+                    (res.values[i] - prior_mean) / sigma,
+                    res.errors[i] / sigma,
+                ))
+            })
+            .collect()
+    } else {
+        (0..res.names.len())
+            .filter(|&i| res.names[i] != "r")
+            .map(|i| (res.names[i].clone(), res.values[i], res.errors[i]))
+            .collect()
+    };
     let n = pars.len().max(1);
     let mut c = Canvas::new(7.0, 0.25 * n as f64 + 1.5);
     let names: Vec<String> = pars.iter().map(|p| p.0.clone()).collect();
@@ -1147,9 +1269,23 @@ pub fn impacts_plot(imp: &Impacts, out: &Path, top: usize) -> Result<(), String>
     axi.clip(&mut c);
     for (i, p) in params.iter().enumerate() {
         let (y0, y1) = (axi.py(i as f64 + 0.35), axi.py(i as f64 - 0.35));
-        for (d, color) in [(p.r[2] - r_hat, "#e0464b"), (p.r[0] - r_hat, "#4b7be0")] {
+        let y_mid = axi.py(i as f64);
+        let d_up = p.r[2] - r_hat;
+        let d_dn = p.r[0] - r_hat;
+        let same_side = d_up * d_dn > 0.0;
+        let (up_top, up_bot, dn_top, dn_bot) = if same_side {
+            // Split the row vertically (upper half +1 sigma red, lower half -1 sigma blue) so
+            // same-sided impact bars never occlude each other (`REV-UX-10.5`).
+            (y0, y_mid, y_mid, y1)
+        } else {
+            (y0, y1, y0, y1)
+        };
+        for (d, top, bot, color) in [
+            (d_up, up_top, up_bot, "#e0464b"),
+            (d_dn, dn_top, dn_bot, "#4b7be0"),
+        ] {
             let (a, b) = (axi.px(0.0).min(axi.px(d)), axi.px(0.0).max(axi.px(d)));
-            c.rect(a, y0, b - a, y1 - y0, color, 1.0, false);
+            c.rect(a, top, b - a, bot - top, color, 1.0, false);
         }
     }
     c.line((axi.px(0.0), axi.top), (axi.px(0.0), axi.bottom()), &gray);
@@ -1192,4 +1328,26 @@ pub fn impacts_plot(imp: &Impacts, out: &Path, top: usize) -> Result<(), String>
         &TextStyle::new(13.0).align(HAlign::Center, VAlign::Top),
     );
     c.save(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn band_point_parsing_and_xlabels_support_single_and_two_mass_keys() {
+        assert_eq!(parse_band_point("125").unwrap(), (125.0, 125.0, false));
+        assert_eq!(parse_band_point("ggH_125").unwrap(), (125.0, 125.0, false));
+        assert_eq!(parse_band_point("mH125").unwrap(), (125.0, 125.0, false));
+        assert_eq!(parse_band_point("Zprime_1500p5").unwrap(), (1500.5, 1500.5, false));
+        assert_eq!(parse_band_point("TChiWZ_200_190").unwrap(), (10.0, 200.0, true));
+        assert_eq!(parse_band_point("2000190").unwrap(), (10.0, 200.0, true));
+
+        assert_eq!(limit_bands_xlabel(false, None), "Mass [GeV]");
+        assert_eq!(limit_bands_xlabel(false, Some("generic")), "Mass [GeV]");
+        assert_eq!(limit_bands_xlabel(false, Some("ggH")), "ggH mass [GeV]");
+        assert_eq!(limit_bands_xlabel(true, None), r"$\Delta m$ [GeV]");
+        assert_eq!(limit_bands_xlabel(true, Some("TChiWZ")), spec("TChiWZ").y);
+        assert_eq!(limit_bands_xlabel(true, Some("TSlepSlep")), spec("TSlepSlep").y);
+    }
 }

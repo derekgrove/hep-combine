@@ -171,6 +171,9 @@ pub struct ShapesLine {
     pub systematic: Option<String>,
 }
 
+/// An `extArg` parameter declaration: `(name, initial_value, optional_bounds)`.
+pub type ExtArg = (String, f64, Option<(f64, f64)>);
+
 /// A datacard read into plain values.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Datacard {
@@ -203,7 +206,7 @@ pub struct Datacard {
     /// rateParams defined by a formula.
     pub formulas: Vec<RateFormula>,
     /// `extArg` parameters: name, value, range.
-    pub ext_args: Vec<(String, f64, Option<(f64, f64)>)>,
+    pub ext_args: Vec<ExtArg>,
     /// The `extArg` parameters the card holds constant (`[const]` where the range goes),
     /// plus parameters frozen by `nuisance edit freeze`.
     pub constants: Vec<String>,
@@ -281,30 +284,93 @@ impl Datacard {
     }
 }
 
+/// Pre-tokenized glob element for linear-backtracking $O(n \cdot m)$ matching (`REV-ARCH-05`).
+enum GlobTok<'a> {
+    Star,
+    Any,
+    Char(char),
+    Set(&'a [char]),
+}
+
 /// Shell-style wildcard match of the whole `name`, case-sensitive (Python's `fnmatch.fnmatchcase`): `*` any run,
 /// `?` one character, `[abc]`, `[a-z]`, `[!abc]` one character of (or not of) a set.
+///
+/// Uses an iterative two-pointer matcher with single-star backtracking ($O(n \cdot m)$ worst-case
+/// time, immune to exponential multi-star blowup).
 pub fn matches(pattern: &str, name: &str) -> bool {
     if !pattern.contains(['*', '?', '[']) {
         return pattern == name;
     }
     let p: Vec<char> = pattern.chars().collect();
     let n: Vec<char> = name.chars().collect();
-    match_from(&p, &n)
-}
-
-fn match_from(p: &[char], n: &[char]) -> bool {
-    match p.first() {
-        None => n.is_empty(),
-        Some('*') => (0..=n.len()).any(|skip| match_from(&p[1..], &n[skip..])),
-        Some('?') => !n.is_empty() && match_from(&p[1..], &n[1..]),
-        Some('[') => match (n.first(), set_end(p)) {
-            (Some(&c), Some(end)) => in_set(&p[1..end], c) && match_from(&p[end + 1..], &n[1..]),
-            // An unclosed `[` is a literal character, as in fnmatch.
-            (Some(&c), None) => c == '[' && match_from(&p[1..], &n[1..]),
-            (None, _) => false,
-        },
-        Some(&c) => n.first() == Some(&c) && match_from(&p[1..], &n[1..]),
+    let mut toks: Vec<GlobTok<'_>> = Vec::with_capacity(p.len());
+    let mut i = 0;
+    while i < p.len() {
+        match p[i] {
+            '*' => {
+                if !matches!(toks.last(), Some(GlobTok::Star)) {
+                    toks.push(GlobTok::Star);
+                }
+                i += 1;
+            }
+            '?' => {
+                toks.push(GlobTok::Any);
+                i += 1;
+            }
+            '[' => match set_end(&p[i..]) {
+                Some(end) => {
+                    toks.push(GlobTok::Set(&p[i + 1..i + end]));
+                    i += end + 1;
+                }
+                // An unclosed `[` is a literal character, as in fnmatch.
+                None => {
+                    toks.push(GlobTok::Char('['));
+                    i += 1;
+                }
+            },
+            c => {
+                toks.push(GlobTok::Char(c));
+                i += 1;
+            }
+        }
     }
+
+    let (mut ti, mut ni) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    while ni < n.len() {
+        match toks.get(ti) {
+            Some(GlobTok::Star) => {
+                ti += 1;
+                star = Some((ti, ni));
+            }
+            Some(GlobTok::Any) => {
+                ti += 1;
+                ni += 1;
+            }
+            Some(GlobTok::Char(c)) if *c == n[ni] => {
+                ti += 1;
+                ni += 1;
+            }
+            Some(GlobTok::Set(set)) if in_set(set, n[ni]) => {
+                ti += 1;
+                ni += 1;
+            }
+            _ => {
+                if let Some((star_ti, star_ni)) = star {
+                    let next_ni = star_ni + 1;
+                    star = Some((star_ti, next_ni));
+                    ti = star_ti;
+                    ni = next_ni;
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    while matches!(toks.get(ti), Some(GlobTok::Star)) {
+        ti += 1;
+    }
+    ti == toks.len()
 }
 
 /// Index of the `]` closing the set that starts at `p[0] == '['` (a `]` right after `[` or `[!` is a member).
@@ -520,7 +586,7 @@ pub fn parse_raw(path: &str, text: &str) -> Result<Datacard, DatacardError> {
     let mut gammas: Vec<Gamma> = Vec::new();
     let mut shape_systs: Vec<ShapeSyst> = Vec::new();
     let mut formulas: Vec<RateFormula> = Vec::new();
-    let mut ext_args: Vec<(String, f64, Option<(f64, f64)>)> = Vec::new();
+    let mut ext_args: Vec<ExtArg> = Vec::new();
     let mut constants: Vec<String> = Vec::new();
     let mut systematics: Vec<String> = Vec::new();
     let mut first_kinds: Vec<String> = Vec::new();
@@ -642,11 +708,11 @@ pub fn parse_raw(path: &str, text: &str) -> Result<Datacard, DatacardError> {
         } else {
             raw_name
         };
-        if matches!(kind, "lnN" | "lnU" | "param" | "gmN") || kind.starts_with("shape") {
-            if !systematics.iter().any(|s| s == name) {
-                systematics.push(name.into());
-                first_kinds.push(kind.into());
-            }
+        if (matches!(kind, "lnN" | "lnU" | "param" | "gmN") || kind.starts_with("shape"))
+            && !systematics.iter().any(|s| s == name)
+        {
+            systematics.push(name.into());
+            first_kinds.push(kind.into());
         }
         match kind {
             "lnN" | "lnU" => {
@@ -812,16 +878,8 @@ pub fn parse_raw(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                 if sigma_down <= 0.0 || sigma_up <= 0.0 {
                     return Err(DatacardError(format!("{place}: param {name} needs a sigma above 0, got {sigma}")));
                 }
+                // Accept `r param` with arbitrary (including negative) lower bounds (`REV-PHYS-07.7c`).
                 let param = Param { name: name.into(), mean, sigma_down, sigma_up, range };
-                if name == "r" {
-                    // Combine gives the signal strength the line's range, and r is not fitted below 0 here
-                    let (lo, hi) = param.bounds();
-                    if lo != 0.0 {
-                        return Err(DatacardError(format!(
-                            "{place}: a param line on r gives the signal strength the range [{lo},{hi}] in Combine, and only a range from 0 is supported yet: `r param {mean} {sigma} [0,{hi}]` gives it one"
-                        )));
-                    }
-                }
                 params.push(param);
             }
             "autoMCStats" => {
@@ -903,8 +961,13 @@ pub fn parse_raw(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                     }
                     let alpha = number(v, &place)?;
                     if alpha != 0.0 {
-                        // as Combine (ModelTools.py): the rate must agree with alpha x N
-                        if (alpha * n - rates[cell]).abs() > (0.05 * rates[cell].max(1.0)).max(alpha) {
+                        // as Combine (ModelTools.py): the rate must agree with alpha x N.
+                        // When `rates[cell] < 0.0` (the `-1` shape-integral sentinel), defer the
+                        // normalization cross-check until `shapes::expand` resolves the template
+                        // integral (`REV-PHYS-03`, matching Combine `ShapeTools.py:564-566`).
+                        if rates[cell] >= 0.0
+                            && (alpha * n - rates[cell]).abs() > (0.05 * rates[cell].max(1.0)).max(alpha)
+                        {
                             return Err(DatacardError(format!(
                                 "{place}: {name}: alpha x N = {} but the rate is {}",
                                 alpha * n,

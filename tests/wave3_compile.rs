@@ -545,6 +545,7 @@ fn compile_t2w_parametric_root_and_match_live_combine_fit_sig_limits() {
         );
     }
 
+    // Native Pmu (legacy_pmu_compat = false): REV-STAT-03 gives exact 0.0 when s_q <= 0 (exp-2 at 95% CL).
     let lim_pmu = asymptotic_limits_parametric(
         &cw.model,
         &LimitsOptions {
@@ -555,12 +556,34 @@ fn compile_t2w_parametric_root_and_match_live_combine_fit_sig_limits() {
     )
     .unwrap();
     assert_close("t2w Combine Pmu obs", lim_pmu.observed.unwrap(), 0.6502, 1e-3, 1e-3);
+    assert_eq!(lim_pmu.expected[0], 0.0, "t2w native Pmu exp[0] must be 0.0 (REV-STAT-03)");
     let exp_pmu_oracle = [0.0334, 0.0792, 0.2676, 0.5510, 0.9183];
-    for (q, &exp_ref) in exp_pmu_oracle.iter().enumerate() {
+    for (q, &exp_ref) in exp_pmu_oracle.iter().enumerate().skip(1) {
         let rtol = if q == 4 { 7e-3 } else { 2e-3 };
         assert_close(
             &format!("t2w Combine Pmu exp[{q}]"),
             lim_pmu.expected[q],
+            exp_ref,
+            rtol,
+            1e-3,
+        );
+    }
+    // Legacy Combine compat mode reproduces Combine's squared exp-2 branch.
+    let lim_pmu_legacy = asymptotic_limits_parametric(
+        &cw.model,
+        &LimitsOptions {
+            rule: LimitRule::Pmu,
+            legacy_pmu_compat: true,
+            ..LimitsOptions::default()
+        },
+        &quiet,
+    )
+    .unwrap();
+    for (q, &exp_ref) in exp_pmu_oracle.iter().enumerate() {
+        let rtol = if q == 4 { 7e-3 } else { 2e-3 };
+        assert_close(
+            &format!("t2w Combine Pmu legacy exp[{q}]"),
+            lim_pmu_legacy.expected[q],
             exp_ref,
             rtol,
             1e-3,

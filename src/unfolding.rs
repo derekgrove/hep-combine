@@ -25,7 +25,8 @@ const REG_CONSTRAINT_PREFIX: &str = "__tikhonov_reg_";
 /// Derivative order of the Tikhonov regularization penalty operator $\mathbf{A}$.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegOrder {
-    /// 0th-order ridge penalty: $\sum_{i=0}^{K-1} w_i r_i^2$.
+    /// 0th-order ridge penalty toward a reference $r_0$ (default $r_0 = 1.0$ for SM-normalized
+    /// POIs, configurable via [`unfold_with_reference`]): $\sum_{i=0}^{K-1} w_i (r_i - r_0)^2$.
     Zeroth,
     /// 1st-order slope penalty: $\sum_{i=0}^{K-2} (r_{i+1} - r_i)^2 / \Delta x_{i+1/2}$.
     First,
@@ -280,17 +281,20 @@ impl BiasTestResult {
     }
 }
 
-/// Truth-to-reco yield matrix, column-normalized response matrix $P(\text{reco}\mid\text{gen})$,
-/// and row-normalized purity matrix $P(\text{gen}\mid\text{reco})$.
+/// Truth-to-reco yield matrix, column-normalized response matrix $P(\text{reco}\mid\text{gen}, \text{reconstructed})$
+/// (conditional on reconstruction, since datacards carry reconstructed yields rather than generator-level efficiencies),
+/// and row-normalized purity matrix $P(\text{gen}\mid\text{reco})$ over the listed `truth_processes`.
 #[derive(Debug, Clone)]
 pub struct MigrationMatrix {
     pub reco_bins: Vec<String>,
     pub truth_processes: Vec<String>,
-    /// Raw expected yield matrix $M_{ij}$ (`n_reco x n_truth`).
+    /// Raw expected reconstructed yield matrix $M_{ij}$ (`n_reco x n_truth`).
     pub yields: DMatrix<f64>,
-    /// Column-normalized response matrix $P(\text{reco } i \mid \text{gen } j, \text{reco})$ (columns sum to 1).
+    /// Column-normalized response matrix $P(\text{reco } i \mid \text{gen } j, \text{reconstructed})$,
+    /// conditional on reconstruction (columns sum to 1 over the card's reconstructed bins).
     pub response: DMatrix<f64>,
-    /// Row-normalized purity matrix $P(\text{gen } j \mid \text{reco } i)$ (rows sum to 1).
+    /// Row-normalized purity matrix $P(\text{gen } j \mid \text{reco } i)$ over the listed `truth_processes`
+    /// (rows sum to 1; backgrounds and out-of-fiducial signal are excluded).
     pub purity: DMatrix<f64>,
     /// Condition number $\sigma_{\max} / \sigma_{\min}$ of `yields`.
     pub condition_number: f64,
@@ -301,7 +305,25 @@ pub struct MigrationMatrix {
 /// - Configures negative or non-negative POI bounds according to `cfg.allow_negative`
 /// - Removes any previously injected `__tikhonov_reg_*` constraints (idempotent) and injects
 ///   the exact Tikhonov [`FormulaConstraint`](crate::model::FormulaConstraint) rows for `cfg.reg_order` and `cfg.delta`.
+///
+/// For [`RegOrder::Zeroth`], regularizes toward the SM reference `1.0` (`REV-PHYS-09.1`). Use
+/// [`build_unfolding_model_with_reference`] to specify a custom zeroth-order ridge target.
 pub fn build_unfolding_model(model: &Model, cfg: &UnfoldConfig) -> Result<Model, String> {
+    build_unfolding_model_with_reference(model, cfg, 1.0)
+}
+
+/// Variant of [`build_unfolding_model`] with a configurable zeroth-order ridge reference value
+/// `zero_reference` (penalizing $\sqrt{w_i}(r_i - \text{zero\_reference})$ for [`RegOrder::Zeroth`]).
+pub fn build_unfolding_model_with_reference(
+    model: &Model,
+    cfg: &UnfoldConfig,
+    zero_reference: f64,
+) -> Result<Model, String> {
+    if !zero_reference.is_finite() {
+        return Err(format!(
+            "unfolding: zero_reference must be finite, got {zero_reference}"
+        ));
+    }
     let k = cfg.truth_pois.len();
     if k == 0 {
         return Err("unfolding: truth_pois must not be empty".into());
@@ -397,7 +419,12 @@ pub fn build_unfolding_model(model: &Model, cfg: &UnfoldConfig) -> Result<Model,
 
     // Inject Tikhonov FormulaConstraint rows when delta is finite
     if let Some(delta) = active_delta {
-        let rows = build_regularization_rows(&poi_indices, cfg.reg_order, cfg.bin_widths.as_deref());
+        let rows = build_regularization_rows(
+            &poi_indices,
+            cfg.reg_order,
+            cfg.bin_widths.as_deref(),
+            zero_reference,
+        );
         for (row_idx, (expr, args)) in rows.into_iter().enumerate() {
             out.add_formula_constraint(
                 format!("{REG_CONSTRAINT_PREFIX}{row_idx}"),
@@ -411,11 +438,12 @@ pub fn build_unfolding_model(model: &Model, cfg: &UnfoldConfig) -> Result<Model,
     Ok(out)
 }
 
-/// Build the `(Expr, args)` rows of the regularization operator $\mathbf{A} \vec r$.
+/// Build the `(Expr, args)` rows of the regularization operator $\mathbf{A}(\vec r - \vec r_0)$.
 fn build_regularization_rows(
     poi_indices: &[usize],
     order: RegOrder,
     bin_widths: Option<&[f64]>,
+    zero_reference: f64,
 ) -> Vec<(Expr, Vec<usize>)> {
     let k = poi_indices.len();
     let w: Vec<f64> = match bin_widths {
@@ -425,12 +453,23 @@ fn build_regularization_rows(
     let mut rows = Vec::new();
     match order {
         RegOrder::Zeroth => {
+            // `REV-PHYS-09.1`: regularize toward `zero_reference` (default `1.0` for SM-normalized
+            // POIs) instead of biasing downward toward `0.0`.
             for i in 0..k {
                 let sw = w[i].sqrt();
-                let expr = if (sw - 1.0).abs() < 1e-15 {
+                let shifted = if zero_reference == 0.0 {
                     Expr::Arg(0)
                 } else {
-                    Expr::Binary('*', Box::new(Expr::Number(sw)), Box::new(Expr::Arg(0)))
+                    Expr::Binary(
+                        '-',
+                        Box::new(Expr::Arg(0)),
+                        Box::new(Expr::Number(zero_reference)),
+                    )
+                };
+                let expr = if (sw - 1.0).abs() < 1e-15 {
+                    shifted
+                } else {
+                    Expr::Binary('*', Box::new(Expr::Number(sw)), Box::new(shifted))
                 };
                 rows.push((expr, vec![poi_indices[i]]));
             }
@@ -555,13 +594,25 @@ fn data_saturated_deviance(model: &Model, params: &[f64]) -> f64 {
     dev.max(0.0)
 }
 
-/// Run a single Tikhonov-regularized (or unregularized) unfolding fit.
+/// Run a single Tikhonov-regularized (or unregularized) unfolding fit (defaulting [`RegOrder::Zeroth`]
+/// ridge regularization to the SM reference `1.0`).
 pub fn unfold(
     model: &Model,
     cfg: &UnfoldConfig,
     log: &dyn Fn(&str),
 ) -> Result<UnfoldResult, String> {
-    let unfold_model = build_unfolding_model(model, cfg)?;
+    unfold_with_reference(model, cfg, 1.0, log)
+}
+
+/// Run a single Tikhonov-regularized unfolding fit with an explicit zeroth-order ridge reference
+/// `zero_reference` (ignored for [`RegOrder::First`] and [`RegOrder::Second`]).
+pub fn unfold_with_reference(
+    model: &Model,
+    cfg: &UnfoldConfig,
+    zero_reference: f64,
+    log: &dyn Fn(&str),
+) -> Result<UnfoldResult, String> {
+    let unfold_model = build_unfolding_model_with_reference(model, cfg, zero_reference)?;
     let fit_res = fit(&unfold_model, &[], None, log)?;
 
     let k = cfg.truth_pois.len();
@@ -593,7 +644,12 @@ pub fn unfold(
 
     // Evaluate Tikhonov regularization norm and penalty at the fitted point
     let poi_indices: Vec<usize> = cfg.truth_pois.iter().map(|n| unfold_model.index(n)).collect();
-    let reg_rows = build_regularization_rows(&poi_indices, cfg.reg_order, cfg.bin_widths.as_deref());
+    let reg_rows = build_regularization_rows(
+        &poi_indices,
+        cfg.reg_order,
+        cfg.bin_widths.as_deref(),
+        zero_reference,
+    );
     let mut reg_norm_sq = 0.0;
     for (expr, args) in &reg_rows {
         let vals: Vec<f64> = args.iter().map(|&idx| fit_res.point[idx]).collect();
@@ -806,11 +862,23 @@ pub fn bias_test(
         truth_params[idx] = val;
     }
 
-    let (asimov_obs, asimov_bb_x) = gen_model.expected(&truth_params);
+    // Generate purely synthetic Asimov data at `x = 0` (`bb_gobs = 0`) without invoking
+    // `Model::expected` / `bb_profile`, which would read observed `n_obs` (`REV-STAT-07.2`).
+    let cell_y = gen_model.cell_yields(&truth_params);
+    let mut asimov_obs = vec![0.0; gen_model.bins.len()];
+    for (c_idx, &y) in cell_y.iter().enumerate() {
+        asimov_obs[gen_model.cell_bin[c_idx]] += y;
+    }
+    for obs in &mut asimov_obs {
+        if *obs < 0.0 {
+            *obs = 0.0;
+        }
+    }
+    let asimov_bb_gobs = vec![0.0; gen_model.bins.len()];
     let asimov_model = gen_model.with_data(
         Some(asimov_obs),
         Some(gen_model.gobs.clone()),
-        Some(asimov_bb_x),
+        Some(asimov_bb_gobs),
     );
 
     let result = unfold(&asimov_model, cfg, log)?;
@@ -864,8 +932,10 @@ pub fn bias_test(
     })
 }
 
-/// Extract the truth-to-reco migration/response matrix (`P(reco|gen)`, column-normalized) AND
-/// purity matrix (`P(gen|reco)`, row-normalized) for `truth_processes` at `params` (default: nominal).
+/// Extract the truth-to-reco migration/response matrix (`P(reco|gen, reconstructed)`, column-normalized
+/// conditional on reconstruction since the datacard carries reconstructed yields rather than
+/// generator-level selection efficiency) AND purity matrix (`P(gen|reco)`, row-normalized over the
+/// listed `truth_processes`) at `params` (default: nominal).
 pub fn migration_matrix(
     model: &Model,
     truth_processes: &[String],
