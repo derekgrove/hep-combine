@@ -1,0 +1,872 @@
+//! Special functions and high-accuracy quadrature rules for analytic PDFs.
+//!
+//! Pure Rust (`#![forbid(unsafe_code)]`):
+//! - [`erf`], [`erfc`], [`erfcx`], [`erf_diff`], [`erf_inv`]
+//! - [`faddeeva`] ($w(z) = e^{-z^2}\operatorname{erfc}(-iz)$) and [`faddeeva_and_deriv`] ($w'(z) = -2 z w(z) + 2i/\sqrt{\pi}$)
+//!   accurate to $< 10^{-14}$ across the entire complex plane (Zaghloul–Ali Algorithm 916 + Laplace continued fraction)
+//! - [`exp_integral_and_deriv`] ($\int_{u_1}^{u_2} e^{\delta u}\,du$ and $\partial/\partial\delta$, smooth across $\delta = 0$)
+//! - [`landau_pdf`], [`landau_pdf_and_deriv`], [`landau_cdf`], [`landau_pdf_deriv_cdf`] (exact steepest-descent
+//!   quadrature matching `TMath::Landau` / `ROOT::Math::landau_pdf` and `landau_cdf`)
+//! - 32-point and 64-point Gauss–Legendre rules ([`gauss_legendre_32`], [`gauss_legendre_64`]) and adaptive
+//!   Gauss–Kronrod G7/K15 quadrature ([`adaptive_integrate`], [`adaptive_integrate_vec`]).
+
+use std::f64::consts::PI;
+
+/// $1 / \sqrt{\pi}$.
+pub const INV_SQRT_PI: f64 = 0.564_189_583_547_756_3;
+/// $\sqrt{\pi}$.
+pub const SQRT_PI: f64 = 1.772_453_850_905_516;
+/// $\sqrt{2\pi}$.
+pub const SQRT_2PI: f64 = 2.506_628_274_631_000_7;
+/// $\sqrt{\pi / 2}$.
+pub const SQRT_PI_OVER_2: f64 = 1.253_314_137_315_500_3;
+/// $1 / \sqrt{2}$.
+pub const INV_SQRT_2: f64 = std::f64::consts::FRAC_1_SQRT_2;
+
+/// Cody (1969) rational Chebyshev core for `y >= 0`, returning `(erf(y), erfc(y), erfcx(y))`
+/// to full IEEE 754 double precision ($< 2 \times 10^{-16}$ relative error).
+#[allow(clippy::excessive_precision)]
+fn cody_erf_core(y: f64) -> (f64, f64, f64) {
+    if !y.is_finite() {
+        return if y.is_sign_positive() {
+            (1.0, 0.0, 0.0)
+        } else {
+            (f64::NAN, f64::NAN, f64::NAN)
+        };
+    }
+    if y <= 0.46875 {
+        const A: [f64; 5] = [
+            3.16112374387056560e0,
+            1.13864154151050156e2,
+            3.77485237685302021e2,
+            3.20937758913846947e3,
+            1.85777706184603153e-1,
+        ];
+        const B: [f64; 4] = [
+            2.36012909523441209e1,
+            2.44024637934444173e2,
+            1.28261652607737228e3,
+            2.84423683343917062e3,
+        ];
+        let ysq = y * y;
+        let mut xnum = A[4] * ysq;
+        let mut xden = ysq;
+        for i in 0..3 {
+            xnum = (xnum + A[i]) * ysq;
+            xden = (xden + B[i]) * ysq;
+        }
+        let erf_v = y * (xnum + A[3]) / (xden + B[3]);
+        let erfc_v = 1.0 - erf_v;
+        (erf_v, erfc_v, ysq.exp() * erfc_v)
+    } else if y <= 4.0 {
+        const C: [f64; 9] = [
+            5.64188496988670089e-1,
+            8.88314979438837594e0,
+            6.61191906371416295e1,
+            2.98635138197400131e2,
+            8.81952221241769090e2,
+            1.71204761263407058e3,
+            2.05107837782607147e3,
+            1.23033935479799725e3,
+            2.15311535474403846e-8,
+        ];
+        const D: [f64; 8] = [
+            1.57449261107098347e1,
+            1.17693950891312499e2,
+            5.37181101862009858e2,
+            1.62138957456669019e3,
+            3.29079923573345963e3,
+            4.36261909014324716e3,
+            3.43936767414372164e3,
+            1.23033935480374942e3,
+        ];
+        let mut xnum = C[8] * y;
+        let mut xden = y;
+        for i in 0..7 {
+            xnum = (xnum + C[i]) * y;
+            xden = (xden + D[i]) * y;
+        }
+        let erfcx_v = (xnum + C[7]) / (xden + D[7]);
+        let y16 = (y * 16.0).floor() / 16.0;
+        let del = (y - y16) * (y + y16);
+        let erfc_v = (-y16 * y16).exp() * (-del).exp() * erfcx_v;
+        (1.0 - erfc_v, erfc_v, erfcx_v)
+    } else {
+        const P: [f64; 6] = [
+            3.05326634961232344e-1,
+            3.60344899949804439e-1,
+            1.25781726111229246e-1,
+            1.60837851487422766e-2,
+            6.58749161529837803e-4,
+            1.63153871373020978e-2,
+        ];
+        const Q: [f64; 5] = [
+            2.56852019228982242e0,
+            1.87295284992346047e0,
+            5.27905102951428412e-1,
+            6.05183413124413191e-2,
+            2.33520497626869185e-3,
+        ];
+        let inv_y2 = 1.0 / (y * y);
+        let mut xnum = P[5] * inv_y2;
+        let mut xden = inv_y2;
+        for i in 0..4 {
+            xnum = (xnum + P[i]) * inv_y2;
+            xden = (xden + Q[i]) * inv_y2;
+        }
+        let res = inv_y2 * (xnum + P[4]) / (xden + Q[4]);
+        let erfcx_v = (INV_SQRT_PI - res) / y;
+        let erfc_v = if y < 26.6 {
+            let y16 = (y * 16.0).floor() / 16.0;
+            let del = (y - y16) * (y + y16);
+            (-y16 * y16).exp() * (-del).exp() * erfcx_v
+        } else {
+            0.0
+        };
+        (1.0 - erfc_v, erfc_v, erfcx_v)
+    }
+}
+
+/// Error function $\operatorname{erf}(x)$ to full IEEE 754 double precision (Cody 1969).
+#[inline]
+pub fn erf(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    let e = cody_erf_core(x.abs()).0;
+    if x < 0.0 { -e } else { e }
+}
+
+/// Complementary error function $\operatorname{erfc}(x) = 1 - \operatorname{erf}(x)$ to full IEEE 754 double precision.
+#[inline]
+pub fn erfc(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    if x >= 0.0 {
+        cody_erf_core(x).1
+    } else {
+        2.0 - cody_erf_core(-x).1
+    }
+}
+
+/// Inverse error function $\operatorname{erf}^{-1}(y)$ for $y \in (-1, 1)$.
+#[inline]
+pub fn erf_inv(y: f64) -> f64 {
+    statrs::function::erf::erf_inv(y)
+}
+
+/// Scaled complementary error function $\operatorname{erfcx}(x) = e^{x^2}\operatorname{erfc}(x)$
+/// to full IEEE 754 double precision, overflow-free for all $x \ge 0$.
+#[inline]
+pub fn erfcx(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    if x < 0.0 {
+        let e = (x * x).exp();
+        if !e.is_finite() {
+            return f64::INFINITY;
+        }
+        return 2.0 * e - cody_erf_core(-x).2;
+    }
+    cody_erf_core(x).2
+}
+
+/// Cancellation-free $\operatorname{erf}(b) - \operatorname{erf}(a)$.
+#[inline]
+pub fn erf_diff(a: f64, b: f64) -> f64 {
+    if a == b {
+        return 0.0;
+    }
+    if a > 0.5 && b > 0.5 {
+        erfc(a) - erfc(b)
+    } else if a < -0.5 && b < -0.5 {
+        erfc(-b) - erfc(-a)
+    } else {
+        erf(b) - erf(a)
+    }
+}
+
+/// Laplace continued fraction for the Faddeeva function $w(z)$ in the upper half-plane at large $|z|$.
+#[inline]
+fn faddeeva_cf(re: f64, im: f64, n_terms: usize) -> (f64, f64) {
+    let mut tr = 0.0_f64;
+    let mut ti = 0.0_f64;
+    for n in (1..=n_terms).rev() {
+        let dr = re - tr;
+        let di = im - ti;
+        let denom = dr * dr + di * di;
+        let num = 0.5 * n as f64;
+        tr = num * dr / denom;
+        ti = -num * di / denom;
+    }
+    let dr = re - tr;
+    let di = im - ti;
+    let denom = dr * dr + di * di;
+    // (i / sqrt(pi)) / (dr + i*di) = (1/sqrt(pi)) * (di + i*dr) / (dr^2 + di^2)
+    (INV_SQRT_PI * di / denom, INV_SQRT_PI * dr / denom)
+}
+
+/// Faddeeva function $w(z)$ in the first quadrant $x \ge 0, y \ge 0$ via Zaghloul–Ali Algorithm 916
+/// ($a = 0.5$, truncation error $< e^{-4\pi^2} \approx 7 \times 10^{-18}$) and Laplace continued fraction
+/// for large $|z|$.
+fn faddeeva_q1(x: f64, y: f64) -> (f64, f64) {
+    if x == 0.0 {
+        return (erfcx(y), 0.0);
+    }
+    let r2 = x * x + y * y;
+    if r2 > 100.0 && (y > 0.5 || x > 7.5) {
+        let n_terms = if r2 > 400.0 { 16 } else { 24 };
+        let (re, im) = faddeeva_cf(x, y, n_terms);
+        if y == 0.0 {
+            return ((-x * x).exp(), im);
+        }
+        return (re, im);
+    }
+
+    let ex2 = (-x * x).exp();
+    let xy = x * y;
+    let xy2 = 2.0 * xy;
+    let (sin2xy, cos2xy) = xy2.sin_cos();
+    let (sin_xy_over_xy, sin2xy_over_2xy) = if xy2.abs() < 1e-4 {
+        let xy_sq = xy * xy;
+        let xy2_sq = xy2 * xy2;
+        (
+            1.0 - xy_sq / 6.0 + xy_sq * xy_sq / 120.0,
+            1.0 - xy2_sq / 6.0 + xy2_sq * xy2_sq / 120.0,
+        )
+    } else {
+        (xy.sin() / xy, sin2xy / xy2)
+    };
+
+    let ey = erfcx(y);
+    let mut re = ex2 * (ey * cos2xy + (x / PI) * xy.sin() * sin_xy_over_xy);
+    let mut im = ex2 * (-ey * sin2xy + (x / PI) * sin2xy_over_2xy);
+
+    let mut sum_re = 0.0_f64;
+    let mut sum_im = 0.0_f64;
+    let n_max = (2.0 * x) as usize + 16;
+    let y2_4 = 4.0 * y * y;
+    let x2 = x * x;
+
+    for n in 1..=n_max {
+        let nf = n as f64;
+        let denom = nf * nf + y2_4;
+        let dm = x - 0.5 * nf;
+        let dm2 = dm * dm;
+        let dp = x + 0.5 * nf;
+        let dp2 = dp * dp;
+        let dn2 = 0.25 * nf * nf + x2;
+
+        let em = if dm2 < 700.0 { (-dm2).exp() } else { 0.0 };
+        let ep = if dp2 < 700.0 { (-dp2).exp() } else { 0.0 };
+        let en = if dn2 < 700.0 { (-dn2).exp() } else { 0.0 };
+
+        sum_re += (y * (em + ep) - 2.0 * y * en * cos2xy) / denom;
+        sum_im += (2.0 * y * en * sin2xy + 0.5 * nf * (em - ep)) / denom;
+    }
+
+    let scale = 2.0 / PI;
+    re += scale * sum_re;
+    im += scale * sum_im;
+    if y == 0.0 {
+        // Exact real part on the real axis: Re[w(x)] = exp(-x^2)
+        re = ex2;
+    }
+    (re, im)
+}
+
+/// Complex Faddeeva function $w(z) = e^{-z^2} \operatorname{erfc}(-i z)$ for $z = \text{re} + i\,\text{im}$.
+///
+/// Accurate to $< 10^{-14}$ relative error across the entire complex plane (matching `RooMath::faddeeva`
+/// and `scipy.special.wofz`).
+pub fn faddeeva(re: f64, im: f64) -> (f64, f64) {
+    if !re.is_finite() || !im.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
+    let x = re.abs();
+    let y = im.abs();
+    let (mut wr, mut wi) = faddeeva_q1(x, y);
+    // Reflection across imaginary axis: w(-x + i y) = conj(w(x + i y))
+    if re < 0.0 {
+        wi = -wi;
+    }
+    // Reflection to lower half-plane: w(z) = 2 exp(-z^2) - w(-z)
+    if im < 0.0 {
+        // Currently (wr, wi) = w(re + i |im|), so w(-z) = w(-re + i |im|) = conj(w(re + i |im|)).
+        let w_neg_r = wr;
+        let w_neg_i = -wi;
+        let exp_arg_re = -(re * re - im * im);
+        let exp_arg_im = -2.0 * re * im;
+        let e = exp_arg_re.exp();
+        let (s, c) = exp_arg_im.sin_cos();
+        wr = 2.0 * e * c - w_neg_r;
+        wi = 2.0 * e * s - w_neg_i;
+    }
+    (wr, wi)
+}
+
+/// Faddeeva function $w(z)$ and its exact complex derivative $w'(z) = -2 z w(z) + 2 i / \sqrt{\pi}$.
+#[inline]
+pub fn faddeeva_and_deriv(re: f64, im: f64) -> ((f64, f64), (f64, f64)) {
+    let (wr, wi) = faddeeva(re, im);
+    // z * w = (re*wr - im*wi) + i*(re*wi + im*wr)
+    let dwr = -2.0 * (re * wr - im * wi);
+    let dwi = -2.0 * (re * wi + im * wr) + 2.0 * INV_SQRT_PI;
+    ((wr, wi), (dwr, dwi))
+}
+
+/// Exact integral $F(\delta, u_1, u_2) = \int_{u_1}^{u_2} e^{\delta u}\,du$ and its exact derivative
+/// $\partial F / \partial \delta = \int_{u_1}^{u_2} u e^{\delta u}\,du$.
+///
+/// Smooth ($C^\infty$) across $\delta = 0$ via Horner Taylor expansion for $|\delta (u_2 - u_1)/2| \le 0.5$
+/// and overflow-safe factored exponentials elsewhere.
+pub fn exp_integral_and_deriv(delta: f64, u1: f64, u2: f64) -> (f64, f64) {
+    let h = u2 - u1;
+    if h == 0.0 {
+        return (0.0, 0.0);
+    }
+    let m = 0.5 * (u1 + u2);
+    let r = 0.5 * h;
+    let z = delta * r;
+
+    if z.abs() <= 0.5 {
+        // sinh(z)/z = sum_{k>=0} z^{2k} / (2k+1)!
+        // d/dz [sinh(z)/z] = sum_{k>=1} 2k * z^{2k-1} / (2k+1)!
+        let z2 = z * z;
+        // 8 terms in z^2 gives < 1e-19 error at |z| = 0.5.
+        let sinhc = 1.0
+            + z2 * (1.0 / 6.0
+                + z2 * (1.0 / 120.0
+                    + z2 * (1.0 / 5_040.0
+                        + z2 * (1.0 / 362_880.0
+                            + z2 * (1.0 / 39_916_800.0
+                                + z2 * (1.0 / 6_227_020_800.0
+                                    + z2 * (1.0 / 1_307_674_368_000.0)))))));
+        let dsinhc = z
+            * (1.0 / 3.0
+                + z2 * (1.0 / 30.0
+                    + z2 * (1.0 / 840.0
+                        + z2 * (1.0 / 45_360.0
+                            + z2 * (1.0 / 3_991_680.0
+                                + z2 * (1.0 / 518_918_400.0
+                                    + z2 * (1.0 / 93_405_312_000.0)))))));
+        let em = (delta * m).exp();
+        let val = em * h * sinhc;
+        let dval = m * val + em * h * r * dsinhc;
+        return (val, dval);
+    }
+
+    let a1 = delta * u1;
+    let a2 = delta * u2;
+    if a2 >= a1 {
+        let e2 = a2.exp();
+        let q = (a1 - a2).exp();
+        let val = e2 * (1.0 - q) / delta;
+        let dval = (e2 * (u2 - u1 * q) - val) / delta;
+        (val, dval)
+    } else {
+        let e1 = a1.exp();
+        let q = (a2 - a1).exp();
+        let val = e1 * (q - 1.0) / delta;
+        let dval = (e1 * (u2 * q - u1) - val) / delta;
+        (val, dval)
+    }
+}
+
+/// 32-point Gauss–Legendre positive half-nodes and weights $(x_i, w_i)$ on $(0, 1)$.
+#[allow(clippy::excessive_precision)]
+pub const GL32_HALF: [(f64, f64); 16] = [
+    (4.830_766_568_773_831e-02, 9.654_008_851_472_781e-02),
+    (1.444_719_615_827_965e-01, 9.563_872_007_927_483e-02),
+    (2.392_873_622_521_370_6e-01, 9.384_439_908_080_457e-02),
+    (3.318_686_022_821_276_7e-01, 9.117_387_869_576_386e-02),
+    (4.213_512_761_306_353_3e-01, 8.765_209_300_440_391e-02),
+    (5.068_999_089_322_293_6e-01, 8.331_192_422_694_685e-02),
+    (5.877_157_572_407_623e-01, 7.819_389_578_707_031e-02),
+    (6.630_442_669_302_152e-01, 7.234_579_410_884_845e-02),
+    (7.321_821_187_402_897e-01, 6.582_222_277_636_175e-02),
+    (7.944_837_959_679_424e-01, 5.868_409_347_853_570_4e-02),
+    (8.493_676_137_325_7e-01, 5.099_805_926_237_624_4e-02),
+    (8.963_211_557_660_522e-01, 4.283_589_802_222_642_6e-02),
+    (9.349_060_759_377_397e-01, 3.427_386_291_302_162_6e-02),
+    (9.647_622_555_875_064e-01, 2.539_206_530_926_242_7e-02),
+    (9.856_115_115_452_684e-01, 1.627_439_473_090_596_5e-02),
+    (9.972_638_618_494_816e-01, 7.018_610_009_469_298e-03),
+];
+
+/// 64-point Gauss–Legendre positive half-nodes and weights $(x_i, w_i)$ on $(0, 1)$.
+#[allow(clippy::excessive_precision)]
+pub const GL64_HALF: [(f64, f64); 32] = [
+    (2.435_029_266_342_443e-02, 4.869_095_700_913_975e-02),
+    (7.299_312_178_779_904e-02, 4.857_546_744_150_345_6e-02),
+    (1.214_628_192_961_205_6e-01, 4.834_476_223_480_295_4e-02),
+    (1.696_444_204_239_928e-01, 4.799_938_859_645_832e-02),
+    (2.174_236_437_400_071e-01, 4.754_016_571_483_03e-02),
+    (2.646_871_622_087_674_2e-01, 4.696_818_281_621e-02),
+    (3.113_228_719_902_11e-01, 4.628_479_658_131_437_5e-02),
+    (3.572_201_583_376_681e-01, 4.549_162_792_741_811_4e-02),
+    (4.022_701_579_639_916_3e-01, 4.459_055_816_375_654_5e-02),
+    (4.463_660_172_534_641e-01, 4.358_372_452_932_346_4e-02),
+    (4.894_031_457_070_529_6e-01, 4.247_351_512_365_36e-02),
+    (5.312_794_640_198_946e-01, 4.126_256_324_262_348_6e-02),
+    (5.718_956_462_026_34e-01, 3.995_374_113_272_035e-02),
+    (6.111_553_551_723_933e-01, 3.855_015_317_861_559e-02),
+    (6.489_654_712_546_573e-01, 3.705_512_854_024_015e-02),
+    (6.852_363_130_542_333e-01, 3.547_221_325_688_232_3e-02),
+    (7.198_818_501_716_108e-01, 3.380_516_183_714_178_7e-02),
+    (7.528_199_072_605_319e-01, 3.205_792_835_485_145_3e-02),
+    (7.839_723_589_433_414e-01, 3.023_465_707_240_249_5e-02),
+    (8.132_653_151_227_975e-01, 2.833_967_261_425_97e-02),
+    (8.406_292_962_525_803e-01, 2.637_746_971_505_462_7e-02),
+    (8.659_993_981_540_928e-01, 2.435_270_256_871_085_3e-02),
+    (8.893_154_459_951_141e-01, 2.227_017_380_838_300_7e-02),
+    (9.105_221_370_785_028e-01, 2.013_482_315_353_009_5e-02),
+    (9.295_691_721_319_396e-01, 1.795_171_577_569_73e-02),
+    (9.464_113_748_584_028e-01, 1.572_603_047_602_508_2e-02),
+    (9.610_087_996_520_538e-01, 1.346_304_789_671_823_2e-02),
+    (9.733_268_277_899_11e-01, 1.116_813_946_013_146_6e-02),
+    (9.833_362_538_846_26e-01, 8.846_759_826_364_391e-03),
+    (9.910_133_714_767_443e-01, 6.504_457_968_979_654e-03),
+    (9.963_401_167_719_552e-01, 4.147_033_260_562_923e-03),
+    (9.993_050_417_357_722e-01, 1.783_280_721_694_215_2e-03),
+];
+
+/// Integrate `f` on `[a, b]` with the 32-point Gauss–Legendre rule.
+#[inline]
+pub fn gauss_legendre_32<F: FnMut(f64) -> f64>(a: f64, b: f64, mut f: F) -> f64 {
+    let mid = 0.5 * (a + b);
+    let half = 0.5 * (b - a);
+    let mut sum = 0.0;
+    for &(x, w) in &GL32_HALF {
+        let dx = half * x;
+        sum += w * (f(mid - dx) + f(mid + dx));
+    }
+    half * sum
+}
+
+/// Integrate `f` on `[a, b]` with the 64-point Gauss–Legendre rule.
+#[inline]
+pub fn gauss_legendre_64<F: FnMut(f64) -> f64>(a: f64, b: f64, mut f: F) -> f64 {
+    let mid = 0.5 * (a + b);
+    let half = 0.5 * (b - a);
+    let mut sum = 0.0;
+    for &(x, w) in &GL64_HALF {
+        let dx = half * x;
+        sum += w * (f(mid - dx) + f(mid + dx));
+    }
+    half * sum
+}
+
+/// Gauss–Kronrod 7/15 abscissae on $[0, 1]$ (QUADPACK `dqk15`).
+const GK15_X: [f64; 8] = [
+    0.991_455_371_120_812_6,
+    0.949_107_912_342_758_5,
+    0.864_864_423_359_769_1,
+    0.741_531_185_599_394_5,
+    0.586_087_235_467_691_1,
+    0.405_845_151_377_397_2,
+    0.207_784_955_007_898_5,
+    0.0,
+];
+
+/// Gauss–Kronrod 15-point weights matching [`GK15_X`].
+const GK15_WK: [f64; 8] = [
+    0.022_935_322_010_529_224,
+    0.063_092_092_629_978_55,
+    0.104_790_010_322_250_18,
+    0.140_653_259_715_525_92,
+    0.169_004_726_639_267_9,
+    0.190_350_578_064_785_4,
+    0.204_432_940_075_298_9,
+    0.209_482_141_084_727_82,
+];
+
+/// Embedded 7-point Gauss weights at indices 1, 3, 5, 7 of [`GK15_X`].
+#[allow(clippy::excessive_precision)]
+const GK15_WG: [f64; 4] = [
+    0.129_484_966_168_869_7,
+    0.279_705_391_489_276_67,
+    0.381_830_050_505_118_95,
+    0.417_959_183_673_469_4,
+];
+
+/// Adaptive Gauss–Kronrod (G7/K15) integration of a scalar function `f` on `[a, b]`.
+pub fn adaptive_integrate<F: FnMut(f64) -> f64>(
+    a: f64,
+    b: f64,
+    rtol: f64,
+    atol: f64,
+    max_depth: usize,
+    mut f: F,
+) -> Result<f64, String> {
+    if !a.is_finite() || !b.is_finite() {
+        return Err(format!("non-finite integration bounds [{a}, {b}]"));
+    }
+    if a == b {
+        return Ok(0.0);
+    }
+    let sign = if b < a { -1.0 } else { 1.0 };
+    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+
+    let mut stack: Vec<(f64, f64, usize)> = vec![(lo, hi, 0)];
+    let mut total = 0.0_f64;
+    let max_subintervals = 4096usize;
+    let mut n_evals = 0usize;
+
+    while let Some((x0, x1, depth)) = stack.pop() {
+        n_evals += 1;
+        if n_evals > max_subintervals {
+            return Err("adaptive scalar quadrature exceeded subinterval limit".into());
+        }
+        let mid = 0.5 * (x0 + x1);
+        let half = 0.5 * (x1 - x0);
+        let f_mid = f(mid);
+        let mut res_k = GK15_WK[7] * f_mid;
+        let mut res_g = GK15_WG[3] * f_mid;
+        for i in 0..7 {
+            let dx = half * GK15_X[i];
+            let f_sum = f(mid - dx) + f(mid + dx);
+            res_k += GK15_WK[i] * f_sum;
+            if i % 2 == 1 {
+                res_g += GK15_WG[i / 2] * f_sum;
+            }
+        }
+        res_k *= half;
+        res_g *= half;
+        if !res_k.is_finite() {
+            return Err(format!("non-finite integrand encountered on [{x0}, {x1}]"));
+        }
+        let err = (res_k - res_g).abs();
+        let tol = atol.max(rtol * res_k.abs().max(total.abs()));
+        if err <= tol || depth >= max_depth || (x1 - x0) <= 1e-14 * (1.0 + mid.abs()) {
+            total += res_k;
+        } else {
+            stack.push((mid, x1, depth + 1));
+            stack.push((x0, mid, depth + 1));
+        }
+    }
+    Ok(sign * total)
+}
+
+/// Stopping tolerances and subdivision depth limit for adaptive quadrature.
+#[derive(Debug, Clone, Copy)]
+pub struct QuadConfig {
+    pub rtol: f64,
+    pub atol: f64,
+    pub max_depth: usize,
+}
+
+impl Default for QuadConfig {
+    fn default() -> Self {
+        Self {
+            rtol: 1e-11,
+            atol: 1e-13,
+            max_depth: 14,
+        }
+    }
+}
+
+/// Adaptive Gauss–Kronrod (G7/K15) integration of a scalar value and `n_extra` gradient components
+/// simultaneously in a single quadrature pass, optionally pre-split at sorted interior `breakpoints`.
+///
+/// The closure `f(x, extra_out)` must return the scalar integrand and write (overwrite) `extra_out`
+/// with length `n_extra`.
+pub fn adaptive_integrate_vec<F: FnMut(f64, &mut [f64]) -> f64>(
+    a: f64,
+    b: f64,
+    n_extra: usize,
+    cfg: QuadConfig,
+    breakpoints: &[f64],
+    mut f: F,
+) -> Result<(f64, Vec<f64>), String> {
+    let QuadConfig {
+        rtol,
+        atol,
+        max_depth,
+    } = cfg;
+    if !a.is_finite() || !b.is_finite() {
+        return Err(format!("non-finite integration bounds [{a}, {b}]"));
+    }
+    if a == b {
+        return Ok((0.0, vec![0.0; n_extra]));
+    }
+    let sign = if b < a { -1.0 } else { 1.0 };
+    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+
+    // Build initial panels split at any interior breakpoints.
+    let mut pts = Vec::with_capacity(breakpoints.len() + 2);
+    pts.push(lo);
+    for &bp in breakpoints {
+        if bp.is_finite() && bp > lo && bp < hi {
+            pts.push(bp);
+        }
+    }
+    pts.push(hi);
+    pts.sort_by(f64::total_cmp);
+    pts.dedup_by(|u, v| (*u - *v).abs() <= 1e-14 * (1.0 + v.abs()));
+
+    let mut stack: Vec<(f64, f64, usize)> = Vec::with_capacity(pts.len() + 16);
+    for w in pts.windows(2).rev() {
+        if w[1] > w[0] {
+            stack.push((w[0], w[1], 0));
+        }
+    }
+
+    let mut total_val = 0.0_f64;
+    let mut total_ext = vec![0.0_f64; n_extra];
+    let mut scratch_l = vec![0.0_f64; n_extra];
+    let mut scratch_r = vec![0.0_f64; n_extra];
+    let mut ext_k = vec![0.0_f64; n_extra];
+    let mut ext_g = vec![0.0_f64; n_extra];
+
+    let max_subintervals = 4096usize;
+    let mut n_panels = 0usize;
+
+    while let Some((x0, x1, depth)) = stack.pop() {
+        n_panels += 1;
+        if n_panels > max_subintervals {
+            return Err("adaptive vector quadrature exceeded subinterval limit".into());
+        }
+        let mid = 0.5 * (x0 + x1);
+        let half = 0.5 * (x1 - x0);
+
+        let f_mid = f(mid, &mut scratch_l);
+        let mut res_k = GK15_WK[7] * f_mid;
+        let mut res_g = GK15_WG[3] * f_mid;
+        for j in 0..n_extra {
+            ext_k[j] = GK15_WK[7] * scratch_l[j];
+            ext_g[j] = GK15_WG[3] * scratch_l[j];
+        }
+
+        for i in 0..7 {
+            let dx = half * GK15_X[i];
+            let fl = f(mid - dx, &mut scratch_l);
+            let fr = f(mid + dx, &mut scratch_r);
+            let f_sum = fl + fr;
+            let wk = GK15_WK[i];
+            res_k += wk * f_sum;
+            if i % 2 == 1 {
+                let wg = GK15_WG[i / 2];
+                res_g += wg * f_sum;
+                for j in 0..n_extra {
+                    let s = scratch_l[j] + scratch_r[j];
+                    ext_k[j] += wk * s;
+                    ext_g[j] += wg * s;
+                }
+            } else {
+                for j in 0..n_extra {
+                    ext_k[j] += wk * (scratch_l[j] + scratch_r[j]);
+                }
+            }
+        }
+
+        res_k *= half;
+        res_g *= half;
+        if !res_k.is_finite() {
+            return Err(format!("non-finite integrand encountered on [{x0}, {x1}]"));
+        }
+        for j in 0..n_extra {
+            ext_k[j] *= half;
+            ext_g[j] *= half;
+        }
+
+        let val_tol = atol.max(rtol * res_k.abs().max(total_val.abs()));
+        let mut converged = (res_k - res_g).abs() <= val_tol;
+        if converged && n_extra > 0 {
+            for j in 0..n_extra {
+                let g_tol = atol.max(rtol * ext_k[j].abs().max(total_ext[j].abs()));
+                if (ext_k[j] - ext_g[j]).abs() > g_tol {
+                    converged = false;
+                    break;
+                }
+            }
+        }
+
+        if converged || depth >= max_depth || (x1 - x0) <= 1e-14 * (1.0 + mid.abs()) {
+            total_val += res_k;
+            for j in 0..n_extra {
+                total_ext[j] += ext_k[j];
+            }
+        } else {
+            stack.push((mid, x1, depth + 1));
+            stack.push((x0, mid, depth + 1));
+        }
+    }
+
+    if sign < 0.0 {
+        total_val = -total_val;
+        for v in &mut total_ext {
+            *v = -*v;
+        }
+    }
+    Ok((total_val, total_ext))
+}
+
+/// Helper for Landau steepest-descent contour: $\ln g(\pi - s)$ where $g(t) = (t / \sin t) e^{-t \cot t}$,
+/// strictly decreasing from $+\infty$ at $s \to 0^+$ to $-1$ at $s \to \pi^-$.
+#[inline]
+fn landau_log_g_from_s(s: f64) -> f64 {
+    if s <= 1e-15 {
+        return f64::INFINITY;
+    }
+    let t = PI - s;
+    if t < 1e-6 {
+        let t2 = t * t;
+        return -1.0 + 0.5 * t2 + (7.0 / 360.0) * t2 * t2;
+    }
+    let (sn, cs) = s.sin_cos();
+    t * (cs / sn) + (t / sn).ln()
+}
+
+/// Invert `landau_log_g_from_s(s) = target` for $s \in (0, \pi]$.
+fn landau_find_s(target: f64) -> f64 {
+    if target <= -1.0 {
+        return PI;
+    }
+    let mut lo = 1e-15_f64;
+    let mut hi = PI - 1e-15_f64;
+    let mut s = (PI / (target + 1.0).max(1.5)).clamp(lo, hi);
+
+    for _ in 0..16 {
+        let val = landau_log_g_from_s(s) - target;
+        if val > 0.0 {
+            lo = lo.max(s);
+        } else {
+            hi = hi.min(s);
+        }
+        if val.abs() < 1e-13 || (hi - lo) <= 1e-14 * (1.0 + s) {
+            break;
+        }
+        let t = PI - s;
+        if t < 1e-6 {
+            s = 0.5 * (lo + hi);
+            continue;
+        }
+        let (sn, cs) = s.sin_cos();
+        let deriv = -(t / (sn * sn) + 1.0 / t + 2.0 * cs / sn);
+        let s_new = s - val / deriv;
+        if s_new <= lo || s_new >= hi || !s_new.is_finite() {
+            s = 0.5 * (lo + hi);
+        } else {
+            s = s_new;
+        }
+    }
+    s
+}
+
+/// Simultaneously compute the exact standard Landau density $\phi_L(\lambda)$, its exact derivative
+/// $\phi_L'(\lambda)$, and its exact cumulative distribution $\Phi_L(\lambda) = \int_{-\infty}^\lambda \phi_L(\xi)\,d\xi$.
+///
+/// Uses the non-oscillatory steepest-descent contour integral:
+/// $$\Phi_L(\lambda) = \frac{1}{\pi}\int_0^\pi e^{-u(t,\lambda)}\,dt, \quad
+///   \phi_L(\lambda) = \frac{1}{\pi}\int_0^\pi u e^{-u}\,dt, \quad
+///   \phi_L'(\lambda) = \frac{1}{\pi}\int_0^\pi u(u - 1) e^{-u}\,dt$$
+/// where $u(t,\lambda) = \frac{t}{\sin t} e^{-\lambda - t\cot t}$.
+/// Matches `ROOT::Math::landau_pdf` and `ROOT::Math::landau_cdf` to CERNLIB's accuracy ($\sim 10^{-9}$)
+/// while maintaining exact mathematical consistency $\Phi_L'(\lambda) = \phi_L(\lambda)$ to $< 10^{-13}$.
+pub fn landau_pdf_deriv_cdf(lam: f64) -> (f64, f64, f64) {
+    if !lam.is_finite() {
+        return if lam.is_sign_positive() {
+            (0.0, 0.0, 1.0)
+        } else if lam.is_sign_negative() {
+            (0.0, 0.0, 0.0)
+        } else {
+            (f64::NAN, f64::NAN, f64::NAN)
+        };
+    }
+    // For lam < -10: u(0) = exp(-lam - 1) > e^9 ~ 8103 => exp(-u) < 10^{-3500}
+    if lam < -10.0 {
+        return (0.0, 0.0, 0.0);
+    }
+
+    let s_min = landau_find_s(lam + 4.0); // u = e^4 ~ 54.6 (exp(-u) < 2e-24)
+    let s_mid = landau_find_s(lam); // u = 1 (peak of u*exp(-u))
+    let s_q1 = landau_find_s(lam - 6.0); // u = e^{-6}
+    let s_max = landau_find_s(lam - 42.0); // u = e^{-42} (1 - exp(-u) < 6e-19)
+
+    let inv_pi = 1.0 / PI;
+    let mut cdf = (PI - s_max) * inv_pi;
+    let mut pdf = 0.0_f64;
+    let mut dpdf = 0.0_f64;
+
+    let mut edges = [0.0_f64; 4];
+    let mut n_edges = 0usize;
+    for &cand in &[s_min, s_mid, s_q1, s_max] {
+        if n_edges == 0 || cand > edges[n_edges - 1] + 1e-15 {
+            edges[n_edges] = cand;
+            n_edges += 1;
+        }
+    }
+
+    for k in 0..n_edges.saturating_sub(1) {
+        let a = edges[k];
+        let b = edges[k + 1];
+        if b <= a {
+            continue;
+        }
+        if b > 3.0 * a {
+            // Log-space Gauss-Legendre 32 for wide dynamic range in s near 0.
+            let la = a.ln();
+            let lb = b.ln();
+            let mid = 0.5 * (la + lb);
+            let half = 0.5 * (lb - la);
+            for &(xi, wi) in &GL32_HALF {
+                let d = half * xi;
+                for &ls in &[mid - d, mid + d] {
+                    let s = ls.exp();
+                    let wt = wi * half * s * inv_pi;
+                    let lu = landau_log_g_from_s(s) - lam;
+                    if lu < 6.0 {
+                        let u = lu.exp();
+                        let eu = (-u).exp();
+                        let ueu = u * eu;
+                        cdf += wt * eu;
+                        pdf += wt * ueu;
+                        dpdf += wt * ueu * (u - 1.0);
+                    }
+                }
+            }
+        } else {
+            let mid = 0.5 * (a + b);
+            let half = 0.5 * (b - a);
+            for &(xi, wi) in &GL32_HALF {
+                let d = half * xi;
+                for &s in &[mid - d, mid + d] {
+                    let wt = wi * half * inv_pi;
+                    let lu = landau_log_g_from_s(s) - lam;
+                    if lu < 6.0 {
+                        let u = lu.exp();
+                        let eu = (-u).exp();
+                        let ueu = u * eu;
+                        cdf += wt * eu;
+                        pdf += wt * ueu;
+                        dpdf += wt * ueu * (u - 1.0);
+                    }
+                }
+            }
+        }
+    }
+
+    (pdf.max(0.0), dpdf, cdf.clamp(0.0, 1.0))
+}
+
+/// Standard Landau density $\phi_L(\lambda)$ (matches `TMath::Landau(lam, 0, 1, false)`).
+#[inline]
+pub fn landau_pdf(lam: f64) -> f64 {
+    landau_pdf_deriv_cdf(lam).0
+}
+
+/// Standard Landau density $\phi_L(\lambda)$ and its derivative $\phi_L'(\lambda)$.
+#[inline]
+pub fn landau_pdf_and_deriv(lam: f64) -> (f64, f64) {
+    let (p, dp, _) = landau_pdf_deriv_cdf(lam);
+    (p, dp)
+}
+
+/// Standard Landau cumulative distribution $\Phi_L(\lambda)$ (matches `ROOT::Math::landau_cdf`).
+#[inline]
+pub fn landau_cdf(lam: f64) -> f64 {
+    landau_pdf_deriv_cdf(lam).2
+}
