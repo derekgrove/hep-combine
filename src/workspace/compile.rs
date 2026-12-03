@@ -1,1 +1,4789 @@
-//! Compiler from [`crate::workspace::RooWorkspaceGraph`] and parametric Combine datacards to runnable models (`G2.04`–`G2.06`).
+//! Unified compiler from [`crate::workspace::RooWorkspaceGraph`] (binary `.root`, declarative
+//! TOML/JSON, or HS3 `v0.2`) and parametric/hybrid CMS Combine datacards into runnable
+//! [`crate::parametric::ParametricModel`] instances plus [`CompiledDiscreteSlot`] metadata
+//! (`G2.04`–`G2.06`).
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use crate::datacard::{matches as glob_matches, Datacard, ShapesLine};
+use crate::formula::{CmpOp, Expr, LogicOp};
+use crate::model::Model;
+use crate::parametric::{
+    BinnedParametricData, ParamComponent, ParametricChannel, ParametricModel, UnbinnedDataset,
+};
+use crate::pdfs::{
+    AddMode, AddPdf, Argus, Bernstein, BreitWigner, Chebychev, CrystalBall, Dijet,
+    DoubleCrystalBall, Exponential, Gaussian, GenericArg, GenericPdf, HistInterpolation, HistPdf,
+    Landau, Laurent, ParamRef, ParametricShapeBinPdf, Pdf, PowerLaw, ProdFactor, ProdPdf, SumExp,
+    VarBinding, Voigtian,
+};
+use crate::workspace::declarative::load_workspace_any;
+use crate::workspace::graph::{
+    RooDataHistDef, RooDataSetDef, RooFuncDef, RooModelConfigDef, RooPdfDef, RooVarDef,
+    RooWorkspaceGraph,
+};
+use crate::workspace::read_rooworkspace;
+
+/// Sentinel threshold matching [`crate::workspace::graph`] / [`crate::workspace::declarative`]
+/// unbounded RooRealVar range (`±1e30`).
+const UNBOUNDED_SENTINEL: f64 = 1e29;
+
+// =============================================================================
+// 1. Public Output & Option Structs
+// =============================================================================
+
+/// One compiled candidate PDF inside a [`CompiledDiscreteSlot`] (`RooMultiPdf` branch).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompiledCandidate {
+    /// Candidate PDF name in the source workspace (e.g. `"bkg_exp"`).
+    pub name: String,
+    /// Lowered differentiable shape PDF.
+    pub pdf: Pdf,
+    /// Optional candidate-specific expected yield (when a `MultiPdf` branch wraps a `RooExtendPdf`).
+    pub yield_ref: Option<ParamRef>,
+    /// Effective parameter count from `RooMultiPdf::corr` when recorded in the workspace.
+    pub n_params: Option<f64>,
+    /// Global parameter indices in [`CompiledWorkspace::model`] belonging exclusively to this
+    /// candidate (excluding parameters that were already constant in the source workspace).
+    pub own_params: Vec<usize>,
+}
+
+/// Compiled discrete-profiling metadata for one `RooMultiPdf` slot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompiledDiscreteSlot {
+    /// Discrete category parameter name (e.g. `"pdfindex_ch1"`).
+    pub index_name: String,
+    /// Index of the owning channel in [`CompiledWorkspace::model`]`::channels`.
+    pub channel_idx: usize,
+    /// Index of the owning component in that channel's `components`.
+    pub component_idx: usize,
+    /// Penalty multiplier (`RooMultiPdf::cFactor`, default `0.5`).
+    pub correction: f64,
+    /// All lowered candidate PDFs in category-index order.
+    pub candidates: Vec<CompiledCandidate>,
+    /// Active default candidate index (from `RooCatDef::index`).
+    pub default_index: usize,
+}
+
+/// Result of compiling a [`RooWorkspaceGraph`] or parametric/hybrid CMS Combine datacard.
+#[derive(Debug, Clone)]
+pub struct CompiledWorkspace {
+    /// Runnable parametric, binned-parametric, or hybrid simultaneous statistical model.
+    ///
+    /// When `discrete_slots` is non-empty, each slot's default candidate is installed on its
+    /// channel component and exclusive parameters of inactive candidates are marked constant so
+    /// direct calls to `fit_parametric`, `significance_parametric`, and
+    /// `asymptotic_limits_parametric` run cleanly with a non-singular Hessian.
+    pub model: ParametricModel,
+    /// Compiled `RooMultiPdf` discrete-profiling slots (empty if the model has no `RooMultiPdf`).
+    pub discrete_slots: Vec<CompiledDiscreteSlot>,
+    /// Non-fatal diagnostic warnings collected during compilation.
+    pub warnings: Vec<String>,
+}
+
+impl CompiledWorkspace {
+    /// Returns `true` if this compiled workspace contains at least one `RooMultiPdf` discrete slot.
+    pub fn has_multipdf(&self) -> bool {
+        !self.discrete_slots.is_empty()
+    }
+
+    /// Return a clone of [`Self::model`] with exclusive parameters of all `MultiPdf` candidates
+    /// removed from `model.constant`, ready for discrete-profiling engines that dynamically freeze
+    /// inactive candidate parameters per combination.
+    pub fn model_with_unfrozen_discrete_params(&self) -> ParametricModel {
+        let mut m = self.model.clone();
+        let mut owned = HashSet::new();
+        for slot in &self.discrete_slots {
+            for cand in &slot.candidates {
+                for &p in &cand.own_params {
+                    owned.insert(p);
+                }
+            }
+        }
+        m.constant.retain(|p| !owned.contains(p));
+        m
+    }
+
+    /// Return a clone of [`Self::model`] with every discrete slot switched to `indices[slot_idx]`,
+    /// swapping active candidate PDFs/yields, updating `discrete_indices`, and keeping exclusive
+    /// parameters of inactive candidates constant (while unfreezing active candidates' `own_params`).
+    pub fn with_discrete_indices(&self, indices: &[usize]) -> Result<ParametricModel, String> {
+        if indices.len() != self.discrete_slots.len() {
+            return Err(format!(
+                "expected {} discrete indices, got {}",
+                self.discrete_slots.len(),
+                indices.len()
+            ));
+        }
+        let mut m = self.model_with_unfrozen_discrete_params();
+        m.discrete_indices.clear();
+
+        for (slot, &chosen) in self.discrete_slots.iter().zip(indices.iter()) {
+            let cand = slot.candidates.get(chosen).ok_or_else(|| {
+                format!(
+                    "discrete index {chosen} out of range for '{}' (has {} candidates)",
+                    slot.index_name,
+                    slot.candidates.len()
+                )
+            })?;
+            let ch = m.channels.get_mut(slot.channel_idx).ok_or_else(|| {
+                format!(
+                    "discrete slot '{}' channel_idx {} out of range",
+                    slot.index_name, slot.channel_idx
+                )
+            })?;
+            let comps = match ch {
+                ParametricChannel::Unbinned { components, .. }
+                | ParametricChannel::BinnedParametric { components, .. } => components,
+                ParametricChannel::BinnedTemplate { .. } => {
+                    return Err(format!(
+                        "discrete slot '{}' points to a BinnedTemplate channel",
+                        slot.index_name
+                    ));
+                }
+            };
+            let comp = comps.get_mut(slot.component_idx).ok_or_else(|| {
+                format!(
+                    "discrete slot '{}' component_idx {} out of range",
+                    slot.index_name, slot.component_idx
+                )
+            })?;
+            comp.pdf = cand.pdf.clone();
+            if let Some(yr) = &cand.yield_ref {
+                comp.yield_ref = yr.clone();
+            }
+            m.discrete_indices.push((slot.index_name.clone(), chosen));
+
+            for (k, other) in slot.candidates.iter().enumerate() {
+                if k != chosen {
+                    for &p in &other.own_params {
+                        if !m.constant.contains(&p) {
+                            m.constant.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(m)
+    }
+}
+
+/// Options controlling [`compile_workspace`], [`compile_parametric_datacard`], and [`load_and_compile`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CompileOptions {
+    /// Override `ModelConfig::pdf`; when `None`, auto-detects `ModelConfig`, `"model_s"`,
+    /// or a top-level `RooSimultaneous` / `RooAddPdf` / `RooProdPdf`.
+    pub pdf_name: Option<String>,
+    /// Override dataset name; when `None`, auto-detects `"data_obs"`, `"data"`, or a matching
+    /// dataset/data_hist in the workspace.
+    pub data_name: Option<String>,
+    /// Override `ModelConfig::pois`; when `None`, uses `ModelConfig::pois` or auto-detects `"r"`.
+    pub pois: Option<Vec<String>>,
+    /// Optional mass value applied to `"MH"` if present in the workspace.
+    pub mass: Option<f64>,
+    /// Optional snapshot name from `graph.snapshots` whose variable values override live values.
+    pub apply_snapshot: Option<String>,
+}
+
+// =============================================================================
+// 2. Top-Level Entry Points
+// =============================================================================
+
+/// Compile any [`RooWorkspaceGraph`] (decoded from binary `.root`, declarative TOML/JSON, or
+/// HS3 `v0.2`) into a runnable [`CompiledWorkspace`].
+pub fn compile_workspace(
+    graph: &RooWorkspaceGraph,
+    opts: &CompileOptions,
+) -> Result<CompiledWorkspace, String> {
+    let vars = build_working_vars(graph, opts)?;
+    let mc = graph.default_model_config();
+
+    let top_pdf_name = select_top_pdf(graph, mc, opts)?;
+    let selected_data = select_dataset(graph, mc, &top_pdf_name, opts)?;
+
+    let mut ctx = LowerCtx::new(graph, &vars, mc, opts)?;
+    let top_obs_names: HashSet<String> = match &selected_data {
+        SelectedData::Unbinned(ds) => ds.observables.iter().cloned().collect(),
+        SelectedData::Binned(dh) => dh.observables.iter().cloned().collect(),
+    };
+
+    // Strip any top-level constraint factors (e.g. ProdPdf([sim_pdf, constr_1, ...])).
+    let top_physics = ctx.strip_top_constraints(&top_pdf_name, &top_obs_names)?;
+    let mut poisson_constraints: Vec<PoissonConstraintSpec> = Vec::new();
+    std::mem::swap(&mut poisson_constraints, &mut ctx.pending_poisson);
+
+    match top_physics.as_slice() {
+        [] => {
+            return Err(format!(
+                "top-level PDF '{top_pdf_name}' contains only constraint factors and no physics PDF"
+            ));
+        }
+        [single] if matches!(graph.pdf(single), Some(RooPdfDef::Simultaneous { .. })) => {
+            let Some(RooPdfDef::Simultaneous {
+                index_cat,
+                channel_pdfs,
+            }) = graph.pdf(single)
+            else {
+                return Err(format!("internal error resolving Simultaneous '{single}'"));
+            };
+            ctx.compile_simultaneous(index_cat, channel_pdfs, &selected_data, &top_obs_names)?;
+        }
+        _ => {
+            let ch_name = graph
+                .pdfs
+                .get(&top_pdf_name)
+                .map(|_| top_pdf_name.clone())
+                .unwrap_or_else(|| "ch0".to_string());
+            ctx.compile_single_channel_factors(
+                &ch_name,
+                &top_physics,
+                &selected_data,
+                &top_obs_names,
+            )?;
+        }
+    }
+
+    // Drain any Poisson constraints discovered inside per-channel ProdPdfs as well.
+    poisson_constraints.append(&mut ctx.pending_poisson);
+    for pc in poisson_constraints {
+        ctx.add_poisson_constraint_channel(pc)?;
+    }
+
+    ctx.finalize_pois()?;
+    let (model, discrete_slots, warnings) = ctx.finish()?;
+    Ok(CompiledWorkspace {
+        model,
+        discrete_slots,
+        warnings,
+    })
+}
+
+/// Auto-detect and compile a `.root` `RooWorkspace`, declarative `.toml`/`.json`/`.hs3` workspace,
+/// or parametric/hybrid CMS Combine `.txt` datacard through one unified entry point.
+pub fn load_and_compile(
+    path: &Path,
+    ws_name: Option<&str>,
+    opts: &CompileOptions,
+    log: &dyn Fn(&str),
+) -> Result<CompiledWorkspace, String> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+
+    match ext.as_deref() {
+        Some("root") => {
+            let graph = read_rooworkspace(path, ws_name)?;
+            return compile_workspace(&graph, opts);
+        }
+        Some("toml") | Some("json") | Some("hs3") => {
+            let graph = load_workspace_any(path, ws_name)?;
+            return compile_workspace(&graph, opts);
+        }
+        Some("txt") | Some("card") | Some("datacard") => {
+            let mass_str = format_mass_opt(opts.mass);
+            return compile_parametric_datacard(path, &mass_str, opts, log);
+        }
+        _ => {}
+    }
+
+    // Inspect content magic / structure when extension is absent or non-standard.
+    let raw = std::fs::read(path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if raw.starts_with(b"root") {
+        let graph = read_rooworkspace(path, ws_name)?;
+        return compile_workspace(&graph, opts);
+    }
+    let text = String::from_utf8(raw).map_err(|e| {
+        format!(
+            "{} is neither a ROOT file nor valid UTF-8 text: {e}",
+            path.display()
+        )
+    })?;
+    if looks_like_combine_datacard(&text) {
+        let mass_str = format_mass_opt(opts.mass);
+        compile_parametric_datacard(path, &mass_str, opts, log)
+    } else {
+        let graph = load_workspace_any(path, ws_name)?;
+        compile_workspace(&graph, opts)
+    }
+}
+
+fn format_mass_opt(mass: Option<f64>) -> String {
+    match mass {
+        Some(m) if m.is_finite() => {
+            if (m - m.round()).abs() < 1e-12 {
+                format!("{}", m.round() as i64)
+            } else {
+                format!("{m}")
+            }
+        }
+        _ => "125".to_string(),
+    }
+}
+
+fn looks_like_combine_datacard(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return false;
+    }
+    let mut has_bin = false;
+    let mut has_obs_or_rate = false;
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        let first = line.split_whitespace().next().unwrap_or("");
+        if first == "imax" || first == "jmax" || first == "kmax" {
+            return true;
+        }
+        if first == "bin" {
+            has_bin = true;
+        }
+        if first == "observation" || first == "Observation" || first == "rate" {
+            has_obs_or_rate = true;
+        }
+    }
+    has_bin && has_obs_or_rate
+}
+
+// =============================================================================
+// 3. Expression Lowering, Formula Rewriting & Asymmetric Log-Normal
+// =============================================================================
+
+/// Intermediate lowered expression AST with deduplicated parameter/observable bindings.
+#[derive(Debug, Clone)]
+struct LoweredExpr {
+    expr: Expr,
+    bindings: Vec<VarBinding>,
+}
+
+impl LoweredExpr {
+    fn constant(v: f64) -> Self {
+        Self {
+            expr: Expr::Number(v),
+            bindings: Vec::new(),
+        }
+    }
+
+    fn param(idx: usize) -> Self {
+        Self {
+            expr: Expr::Arg(0),
+            bindings: vec![VarBinding::Param(idx)],
+        }
+    }
+
+    fn obs(oi: usize) -> Self {
+        Self {
+            expr: Expr::Arg(0),
+            bindings: vec![VarBinding::Obs(oi)],
+        }
+    }
+
+    fn into_param_ref(self) -> ParamRef {
+        let folded = fold_expr(self.expr);
+        if let Expr::Number(v) = folded {
+            return ParamRef::Const(v);
+        }
+        if let Expr::Arg(k) = folded {
+            if let Some(&b) = self.bindings.get(k) {
+                return match b {
+                    VarBinding::Param(i) => ParamRef::Param(i),
+                    VarBinding::Obs(oi) => ParamRef::Obs(oi),
+                };
+            }
+        }
+        // Compact unused bindings so ParamRef only carries referenced slots.
+        let mut used = Vec::new();
+        collect_expr_args(&folded, &mut used);
+        used.sort_unstable();
+        used.dedup();
+        if used.is_empty() {
+            let val = folded.eval_value(&[]);
+            return ParamRef::Const(val);
+        }
+        let mut remap = HashMap::with_capacity(used.len());
+        let mut compact_bindings = Vec::with_capacity(used.len());
+        for old_k in used {
+            if let Some(&b) = self.bindings.get(old_k) {
+                let new_k = compact_bindings.len();
+                remap.insert(old_k, new_k);
+                compact_bindings.push(b);
+            }
+        }
+        let remapped = remap_expr_args(folded, &remap);
+        if let Expr::Arg(0) = remapped {
+            if compact_bindings.len() == 1 {
+                return match compact_bindings[0] {
+                    VarBinding::Param(i) => ParamRef::Param(i),
+                    VarBinding::Obs(oi) => ParamRef::Obs(oi),
+                };
+            }
+        }
+        let all_params = compact_bindings
+            .iter()
+            .all(|b| matches!(b, VarBinding::Param(_)));
+        if all_params {
+            let indices = compact_bindings
+                .into_iter()
+                .filter_map(|b| match b {
+                    VarBinding::Param(i) => Some(i),
+                    VarBinding::Obs(_) => None,
+                })
+                .collect();
+            ParamRef::Expr(remapped, indices)
+        } else {
+            ParamRef::MixedExpr(remapped, compact_bindings)
+        }
+    }
+}
+
+fn collect_expr_args(e: &Expr, out: &mut Vec<usize>) {
+    match e {
+        Expr::Number(_) => {}
+        Expr::Arg(i) => out.push(*i),
+        Expr::Neg(a) | Expr::Not(a) => collect_expr_args(a, out),
+        Expr::Binary(_, a, b) | Expr::Compare(_, a, b) | Expr::Logic(_, a, b) => {
+            collect_expr_args(a, out);
+            collect_expr_args(b, out);
+        }
+        Expr::Ternary(c, t, f) => {
+            collect_expr_args(c, out);
+            collect_expr_args(t, out);
+            collect_expr_args(f, out);
+        }
+        Expr::Call(_, list) => {
+            for item in list {
+                collect_expr_args(item, out);
+            }
+        }
+    }
+}
+
+fn remap_expr_args(e: Expr, remap: &HashMap<usize, usize>) -> Expr {
+    match e {
+        Expr::Number(v) => Expr::Number(v),
+        Expr::Arg(i) => Expr::Arg(remap.get(&i).copied().unwrap_or(i)),
+        Expr::Neg(a) => Expr::Neg(Box::new(remap_expr_args(*a, remap))),
+        Expr::Not(a) => Expr::Not(Box::new(remap_expr_args(*a, remap))),
+        Expr::Binary(op, a, b) => Expr::Binary(
+            op,
+            Box::new(remap_expr_args(*a, remap)),
+            Box::new(remap_expr_args(*b, remap)),
+        ),
+        Expr::Compare(op, a, b) => Expr::Compare(
+            op,
+            Box::new(remap_expr_args(*a, remap)),
+            Box::new(remap_expr_args(*b, remap)),
+        ),
+        Expr::Logic(op, a, b) => Expr::Logic(
+            op,
+            Box::new(remap_expr_args(*a, remap)),
+            Box::new(remap_expr_args(*b, remap)),
+        ),
+        Expr::Ternary(c, t, f) => Expr::Ternary(
+            Box::new(remap_expr_args(*c, remap)),
+            Box::new(remap_expr_args(*t, remap)),
+            Box::new(remap_expr_args(*f, remap)),
+        ),
+        Expr::Call(name, list) => Expr::Call(
+            name,
+            list.into_iter().map(|x| remap_expr_args(x, remap)).collect(),
+        ),
+    }
+}
+
+/// Compose an outer [`Expr`] referencing `@0..@m` with lowered child expressions,
+/// deduplicating shared `VarBinding`s cleanly.
+fn compose_expr(outer: Expr, children: Vec<LoweredExpr>) -> LoweredExpr {
+    let mut bindings: Vec<VarBinding> = Vec::new();
+    let mut remapped_children: Vec<Expr> = Vec::with_capacity(children.len());
+
+    for child in children {
+        let mut child_map = HashMap::with_capacity(child.bindings.len());
+        for (old_k, b) in child.bindings.into_iter().enumerate() {
+            let new_k = match bindings.iter().position(|existing| *existing == b) {
+                Some(pos) => pos,
+                None => {
+                    let pos = bindings.len();
+                    bindings.push(b);
+                    pos
+                }
+            };
+            child_map.insert(old_k, new_k);
+        }
+        remapped_children.push(remap_expr_args(child.expr, &child_map));
+    }
+
+    let expr = substitute_expr(outer, &remapped_children);
+    LoweredExpr {
+        expr: fold_expr(expr),
+        bindings,
+    }
+}
+
+fn substitute_expr(e: Expr, subs: &[Expr]) -> Expr {
+    match e {
+        Expr::Number(v) => Expr::Number(v),
+        Expr::Arg(i) => subs.get(i).cloned().unwrap_or(Expr::Arg(i)),
+        Expr::Neg(a) => Expr::Neg(Box::new(substitute_expr(*a, subs))),
+        Expr::Not(a) => Expr::Not(Box::new(substitute_expr(*a, subs))),
+        Expr::Binary(op, a, b) => Expr::Binary(
+            op,
+            Box::new(substitute_expr(*a, subs)),
+            Box::new(substitute_expr(*b, subs)),
+        ),
+        Expr::Compare(op, a, b) => Expr::Compare(
+            op,
+            Box::new(substitute_expr(*a, subs)),
+            Box::new(substitute_expr(*b, subs)),
+        ),
+        Expr::Logic(op, a, b) => Expr::Logic(
+            op,
+            Box::new(substitute_expr(*a, subs)),
+            Box::new(substitute_expr(*b, subs)),
+        ),
+        Expr::Ternary(c, t, f) => Expr::Ternary(
+            Box::new(substitute_expr(*c, subs)),
+            Box::new(substitute_expr(*t, subs)),
+            Box::new(substitute_expr(*f, subs)),
+        ),
+        Expr::Call(name, list) => Expr::Call(
+            name,
+            list.into_iter().map(|x| substitute_expr(x, subs)).collect(),
+        ),
+    }
+}
+
+/// Safe algebraic constant-folding (`1 * x -> x`, `0 + x -> x`, pure constant subtrees).
+fn fold_expr(e: Expr) -> Expr {
+    match e {
+        Expr::Number(_) | Expr::Arg(_) => e,
+        Expr::Neg(a) => match fold_expr(*a) {
+            Expr::Number(v) => Expr::Number(-v),
+            Expr::Neg(inner) => *inner,
+            other => Expr::Neg(Box::new(other)),
+        },
+        Expr::Not(a) => match fold_expr(*a) {
+            Expr::Number(v) => Expr::Number(if v == 0.0 { 1.0 } else { 0.0 }),
+            other => Expr::Not(Box::new(other)),
+        },
+        Expr::Binary(op, a, b) => {
+            let fa = fold_expr(*a);
+            let fb = fold_expr(*b);
+            if let (Expr::Number(x), Expr::Number(y)) = (&fa, &fb) {
+                let val = match op {
+                    '+' => x + y,
+                    '-' => x - y,
+                    '*' => x * y,
+                    '/' => x / y,
+                    '^' => x.powf(*y),
+                    _ => f64::NAN,
+                };
+                if val.is_finite() {
+                    return Expr::Number(val);
+                }
+            }
+            match (op, &fa, &fb) {
+                ('+', Expr::Number(x), _) if *x == 0.0 => fb,
+                ('+', _, Expr::Number(y)) if *y == 0.0 => fa,
+                ('-', _, Expr::Number(y)) if *y == 0.0 => fa,
+                ('*', Expr::Number(x), _) if *x == 1.0 => fb,
+                ('*', _, Expr::Number(y)) if *y == 1.0 => fa,
+                ('/', _, Expr::Number(y)) if *y == 1.0 => fa,
+                ('^', _, Expr::Number(y)) if *y == 1.0 => fa,
+                _ => Expr::Binary(op, Box::new(fa), Box::new(fb)),
+            }
+        }
+        Expr::Compare(op, a, b) => {
+            let fa = fold_expr(*a);
+            let fb = fold_expr(*b);
+            if let (Expr::Number(x), Expr::Number(y)) = (&fa, &fb) {
+                let cond = match op {
+                    CmpOp::Lt => x < y,
+                    CmpOp::Le => x <= y,
+                    CmpOp::Gt => x > y,
+                    CmpOp::Ge => x >= y,
+                    CmpOp::Eq => x == y,
+                    CmpOp::Ne => x != y,
+                };
+                return Expr::Number(if cond { 1.0 } else { 0.0 });
+            }
+            Expr::Compare(op, Box::new(fa), Box::new(fb))
+        }
+        Expr::Logic(op, a, b) => {
+            let fa = fold_expr(*a);
+            let fb = fold_expr(*b);
+            if let (Expr::Number(x), Expr::Number(y)) = (&fa, &fb) {
+                let cond = match op {
+                    LogicOp::And => *x != 0.0 && *y != 0.0,
+                    LogicOp::Or => *x != 0.0 || *y != 0.0,
+                };
+                return Expr::Number(if cond { 1.0 } else { 0.0 });
+            }
+            Expr::Logic(op, Box::new(fa), Box::new(fb))
+        }
+        Expr::Ternary(c, t, f) => {
+            let fc = fold_expr(*c);
+            let ft = fold_expr(*t);
+            let ff = fold_expr(*f);
+            if let Expr::Number(v) = fc {
+                return if v != 0.0 { ft } else { ff };
+            }
+            Expr::Ternary(Box::new(fc), Box::new(ft), Box::new(ff))
+        }
+        Expr::Call(name, args) => {
+            let folded: Vec<Expr> = args.into_iter().map(fold_expr).collect();
+            if folded.iter().all(|a| matches!(a, Expr::Number(_))) {
+                let test = Expr::Call(name.clone(), folded.clone());
+                let val = test.eval_value(&[]);
+                if val.is_finite() {
+                    return Expr::Number(val);
+                }
+            }
+            Expr::Call(name, folded)
+        }
+    }
+}
+
+fn lower_product(items: Vec<LoweredExpr>) -> LoweredExpr {
+    let mut iter = items.into_iter();
+    let Some(first) = iter.next() else {
+        return LoweredExpr::constant(1.0);
+    };
+    let mut acc = first;
+    for next in iter {
+        acc = compose_expr(
+            Expr::Binary('*', Box::new(Expr::Arg(0)), Box::new(Expr::Arg(1))),
+            vec![acc, next],
+        );
+    }
+    acc
+}
+
+fn lower_addition(items: Vec<LoweredExpr>) -> LoweredExpr {
+    let mut iter = items.into_iter();
+    let Some(first) = iter.next() else {
+        return LoweredExpr::constant(0.0);
+    };
+    let mut acc = first;
+    for next in iter {
+        acc = compose_expr(
+            Expr::Binary('+', Box::new(Expr::Arg(0)), Box::new(Expr::Arg(1))),
+            vec![acc, next],
+        );
+    }
+    acc
+}
+
+fn negate_param_ref(pr: ParamRef) -> ParamRef {
+    match pr {
+        ParamRef::Const(v) => ParamRef::Const(-v),
+        ParamRef::Param(i) => ParamRef::Expr(Expr::Neg(Box::new(Expr::Arg(0))), vec![i]),
+        ParamRef::Expr(e, idx) => ParamRef::Expr(fold_expr(Expr::Neg(Box::new(e))), idx),
+        ParamRef::Obs(oi) => {
+            ParamRef::MixedExpr(Expr::Neg(Box::new(Expr::Arg(0))), vec![VarBinding::Obs(oi)])
+        }
+        ParamRef::MixedExpr(e, b) => ParamRef::MixedExpr(fold_expr(Expr::Neg(Box::new(e))), b),
+    }
+}
+
+/// Build the exact CMS Combine asymmetric log-normal exponent $f(\theta; \log\kappa_{\text{lo}}, \log\kappa_{\text{hi}})$
+/// matching [`crate::model::LnNColumn::log_kappa`] (`CombineMathFuncs.h::logKappaForX`):
+///
+/// - `log_lo = -ln(kappa_down)` (so at `theta = -1`, `f = -log_lo = ln(kappa_down)`)
+/// - `log_hi = +ln(kappa_up)` (so at `theta = +1`, `f = +log_hi = ln(kappa_up)`)
+/// - For `|theta| >= 0.5`: `theta * log_hi` (`theta >= 0`) or `theta * log_lo` (`theta < 0`)
+/// - For `|theta| < 0.5`: `theta * (avg + halfdiff * (3*(2*theta)^5 - 10*(2*theta)^3 + 15*(2*theta))/8)`
+///
+/// Returns an [`Expr`] in `@0 = theta`, `@1 = log_lo`, `@2 = log_hi`.
+fn asym_log_kappa_template_expr() -> Expr {
+    // Check symmetric simplification at call sites when log_lo == log_hi; here build general C^2 template.
+    let theta = Expr::Arg(0);
+    let log_lo = Expr::Arg(1);
+    let log_hi = Expr::Arg(2);
+
+    let avg = Expr::Binary(
+        '*',
+        Box::new(Expr::Number(0.5)),
+        Box::new(Expr::Binary(
+            '+',
+            Box::new(log_hi.clone()),
+            Box::new(log_lo.clone()),
+        )),
+    );
+    let halfdiff = Expr::Binary(
+        '*',
+        Box::new(Expr::Number(0.5)),
+        Box::new(Expr::Binary(
+            '-',
+            Box::new(log_hi.clone()),
+            Box::new(log_lo.clone()),
+        )),
+    );
+
+    // x = 2 * theta; h(x) = 0.125 * x * (x^2 * (3*x^2 - 10) + 15)
+    let x = Expr::Binary('*', Box::new(Expr::Number(2.0)), Box::new(theta.clone()));
+    let x2 = Expr::Binary('*', Box::new(x.clone()), Box::new(x.clone()));
+    let inner_poly = Expr::Binary(
+        '+',
+        Box::new(Expr::Binary(
+            '*',
+            Box::new(x2.clone()),
+            Box::new(Expr::Binary(
+                '-',
+                Box::new(Expr::Binary('*', Box::new(Expr::Number(3.0)), Box::new(x2))),
+                Box::new(Expr::Number(10.0)),
+            )),
+        )),
+        Box::new(Expr::Number(15.0)),
+    );
+    let h_x = Expr::Binary(
+        '*',
+        Box::new(Expr::Number(0.125)),
+        Box::new(Expr::Binary('*', Box::new(x), Box::new(inner_poly))),
+    );
+    let smooth_branch = Expr::Binary(
+        '*',
+        Box::new(theta.clone()),
+        Box::new(Expr::Binary(
+            '+',
+            Box::new(avg),
+            Box::new(Expr::Binary('*', Box::new(halfdiff), Box::new(h_x))),
+        )),
+    );
+    let hi_branch = Expr::Binary('*', Box::new(theta.clone()), Box::new(log_hi));
+    let lo_branch = Expr::Binary('*', Box::new(theta.clone()), Box::new(log_lo));
+
+    // theta >= 0.5 ? hi_branch : (theta <= -0.5 ? lo_branch : smooth_branch)
+    let inner_tern = Expr::Ternary(
+        Box::new(Expr::Compare(
+            CmpOp::Le,
+            Box::new(theta.clone()),
+            Box::new(Expr::Number(-0.5)),
+        )),
+        Box::new(lo_branch),
+        Box::new(smooth_branch),
+    );
+    Expr::Ternary(
+        Box::new(Expr::Compare(
+            CmpOp::Ge,
+            Box::new(theta),
+            Box::new(Expr::Number(0.5)),
+        )),
+        Box::new(hi_branch),
+        Box::new(inner_tern),
+    )
+}
+
+/// Build a [`LoweredExpr`] for `f(theta; log_lo, log_hi)` where `log_lo = -ln(kappa_down)` and
+/// `log_hi = ln(kappa_up)`. Collapses to linear `theta * log_hi` when `log_lo == log_hi`.
+fn lower_asym_log_kappa(
+    theta: LoweredExpr,
+    log_lo: LoweredExpr,
+    log_hi: LoweredExpr,
+) -> LoweredExpr {
+    if let (Expr::Number(lo), Expr::Number(hi)) = (&log_lo.expr, &log_hi.expr) {
+        if (lo - hi).abs() <= 1e-14 * lo.abs().max(hi.abs()).max(1.0) {
+            return compose_expr(
+                Expr::Binary('*', Box::new(Expr::Arg(0)), Box::new(Expr::Number(*hi))),
+                vec![theta],
+            );
+        }
+    }
+    compose_expr(asym_log_kappa_template_expr(), vec![theta, log_lo, log_hi])
+}
+
+/// Rewrite a RooFit / `TFormula` expression string (`x[0]`, `@0`, named dependents, `TMath::Pi`,
+/// `std::exp`, `fabs`, ...) into `crate::formula` positional `@k` syntax.
+///
+/// Any unknown standalone identifier that is not a known function name and exists in
+/// `extra_known_names` is automatically appended to `dependents` so named formulas without explicit
+/// `_actualVars` also resolve cleanly.
+fn rewrite_roofit_formula(
+    raw: &str,
+    dependents: &mut Vec<String>,
+    extra_known: &HashSet<String>,
+) -> Result<String, String> {
+    let bytes = raw.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(raw.len() + 16);
+    let mut i = 0usize;
+
+    while i < n {
+        let c = bytes[i];
+
+        // Numeric literal (including scientific notation like 1.5e-3 so `e` is not parsed as ident).
+        if c.is_ascii_digit()
+            || (c == b'.' && i + 1 < n && bytes[i + 1].is_ascii_digit())
+        {
+            let start = i;
+            while i < n && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            if i < n && matches!(bytes[i], b'e' | b'E') {
+                let mut j = i + 1;
+                if j < n && matches!(bytes[j], b'+' | b'-') {
+                    j += 1;
+                }
+                if j < n && bytes[j].is_ascii_digit() {
+                    i = j;
+                    while i < n && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+            }
+            out.push_str(&raw[start..i]);
+            continue;
+        }
+
+        // Positional `@k` token.
+        if c == b'@' {
+            let start = i;
+            i += 1;
+            while i < n && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            out.push_str(&raw[start..i]);
+            continue;
+        }
+
+        // Identifier or namespace-qualified function (`TMath::Power`, `std::exp`, `x[0]`, named var).
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            while i < n
+                && (bytes[i].is_ascii_alphanumeric()
+                    || bytes[i] == b'_'
+                    || (bytes[i] == b':' && i + 1 < n && bytes[i + 1] == b':')
+                    || (bytes[i] == b':' && i > start && bytes[i - 1] == b':'))
+            {
+                i += 1;
+            }
+            let ident = &raw[start..i];
+
+            // Look ahead past spaces.
+            let mut look = i;
+            while look < n && bytes[look].is_ascii_whitespace() {
+                look += 1;
+            }
+
+            // `x[k]` RooFit TFormula positional syntax.
+            if ident == "x" && look < n && bytes[look] == b'[' {
+                let mut j = look + 1;
+                while j < n && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let d_start = j;
+                while j < n && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let d_end = j;
+                while j < n && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if d_end > d_start && j < n && bytes[j] == b']' {
+                    out.push('@');
+                    out.push_str(&raw[d_start..d_end]);
+                    i = j + 1;
+                    continue;
+                }
+            }
+
+            let next_is_call = look < n && bytes[look] == b'(';
+            if next_is_call {
+                // Function call: normalize `std::` / `fabs` / `TMath::*`.
+                let lowered = ident.to_ascii_lowercase();
+                let stripped = lowered
+                    .strip_prefix("std::")
+                    .or_else(|| lowered.strip_prefix("tmath::"))
+                    .unwrap_or(&lowered);
+                match stripped {
+                    "fabs" => out.push_str("abs"),
+                    _ => out.push_str(stripped),
+                }
+                continue;
+            }
+
+            // Standalone identifier: check dependents first (so a variable literally named `pi` works).
+            if let Some(pos) = dependents.iter().position(|d| d == ident) {
+                out.push('@');
+                out.push_str(&pos.to_string());
+                continue;
+            }
+
+            // Built-in constants `TMath::Pi`, `M_PI`, `pi`.
+            let lowered = ident.to_ascii_lowercase();
+            if matches!(lowered.as_str(), "tmath::pi" | "m_pi" | "pi") {
+                out.push_str("pi()");
+                continue;
+            }
+
+            // Fallback: known workspace variable/function referenced by name without listing in dependents.
+            if extra_known.contains(ident) {
+                let pos = dependents.len();
+                dependents.push(ident.to_string());
+                out.push('@');
+                out.push_str(&pos.to_string());
+                continue;
+            }
+
+            return Err(format!(
+                "formula '{raw}' references unknown identifier '{ident}' (not in dependents {:?})",
+                dependents
+            ));
+        }
+
+        // Everything else (operators, parentheses, commas, whitespace).
+        let Some(ch) = raw[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    Ok(out)
+}
+
+// =============================================================================
+// 4. Working Variables, Top-Level PDF & Dataset Selection
+// =============================================================================
+
+fn build_working_vars(
+    graph: &RooWorkspaceGraph,
+    opts: &CompileOptions,
+) -> Result<HashMap<String, RooVarDef>, String> {
+    let mut vars: HashMap<String, RooVarDef> = graph
+        .variables
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    if let Some(snap_name) = &opts.apply_snapshot {
+        let snap = graph.snapshot(snap_name).ok_or_else(|| {
+            let avail: Vec<&str> = graph.snapshots.keys().map(String::as_str).collect();
+            format!(
+                "snapshot '{snap_name}' not found in workspace '{}' (available: {:?})",
+                graph.name, avail
+            )
+        })?;
+        for sv in snap {
+            if let Some(entry) = vars.get_mut(&sv.name) {
+                entry.value = sv.value;
+                entry.error = sv.error;
+                if sv.value < entry.min {
+                    entry.min = sv.value;
+                }
+                if sv.value > entry.max {
+                    entry.max = sv.value;
+                }
+            } else {
+                vars.insert(sv.name.clone(), sv.clone());
+            }
+        }
+    }
+
+    if let Some(mass) = opts.mass {
+        if !mass.is_finite() {
+            return Err(format!("CompileOptions::mass must be finite, got {mass}"));
+        }
+        if let Some(mh) = vars.get_mut("MH") {
+            mh.value = mass;
+            if mass < mh.min {
+                mh.min = mass;
+            }
+            if mass > mh.max {
+                mh.max = mass;
+            }
+        }
+    }
+
+    Ok(vars)
+}
+
+fn select_top_pdf(
+    graph: &RooWorkspaceGraph,
+    mc: Option<&RooModelConfigDef>,
+    opts: &CompileOptions,
+) -> Result<String, String> {
+    if let Some(name) = &opts.pdf_name {
+        if graph.pdfs.contains_key(name) {
+            return Ok(name.clone());
+        }
+        let avail: Vec<&str> = graph.pdfs.keys().map(String::as_str).collect();
+        return Err(format!(
+            "requested pdf_name '{name}' not found in workspace '{}' (available PDFs: {:?})",
+            graph.name, avail
+        ));
+    }
+
+    if let Some(mc_pdf) = mc.and_then(|m| m.pdf.as_deref()) {
+        if graph.pdfs.contains_key(mc_pdf) {
+            return Ok(mc_pdf.to_string());
+        }
+    }
+
+    if graph.pdfs.contains_key("model_s") {
+        return Ok("model_s".to_string());
+    }
+
+    if graph.pdfs.is_empty() {
+        return Err(format!("workspace '{}' contains no PDFs", graph.name));
+    }
+    if graph.pdfs.len() == 1 {
+        if let Some(only) = graph.pdfs.keys().next() {
+            return Ok(only.clone());
+        }
+    }
+
+    // Identify root PDFs not referenced by any other PDF in the workspace.
+    let mut referenced = HashSet::new();
+    for def in graph.pdfs.values() {
+        collect_child_pdf_names(def, &mut referenced);
+    }
+    let roots: Vec<&String> = graph
+        .pdfs
+        .keys()
+        .filter(|name| !referenced.contains(name.as_str()))
+        .collect();
+    let pool: Vec<&String> = if roots.is_empty() {
+        graph.pdfs.keys().collect()
+    } else {
+        roots
+    };
+
+    // Prefer Simultaneous > non-empty ProdPdf > extended AddPdf > AddPdf > ExtendPdf > any supported.
+    let priority = |name: &str| -> u8 {
+        match graph.pdfs.get(name) {
+            Some(RooPdfDef::Simultaneous { .. }) => 0,
+            Some(RooPdfDef::ProdPdf { pdfs, .. }) if !pdfs.is_empty() => 1,
+            Some(RooPdfDef::AddPdf { extended: true, .. }) => 2,
+            Some(RooPdfDef::AddPdf { .. }) => 3,
+            Some(RooPdfDef::ExtendPdf { .. }) => 4,
+            Some(RooPdfDef::Unsupported { .. }) => 9,
+            Some(_) => 5,
+            None => 10,
+        }
+    };
+
+    let mut ranked: Vec<(u8, &String)> = pool.into_iter().map(|n| (priority(n), n)).collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    ranked
+        .first()
+        .map(|(_, n)| (*n).clone())
+        .ok_or_else(|| format!("unable to select a top-level PDF in workspace '{}'", graph.name))
+}
+
+fn collect_child_pdf_names(def: &RooPdfDef, out: &mut HashSet<String>) {
+    match def {
+        RooPdfDef::ParametricShapeBinPdf { pdf, .. } | RooPdfDef::ExtendPdf { pdf, .. } => {
+            out.insert(pdf.clone());
+        }
+        RooPdfDef::AddPdf { pdfs, .. }
+        | RooPdfDef::ProdPdf { pdfs, .. }
+        | RooPdfDef::MultiPdf { pdfs, .. } => {
+            for p in pdfs {
+                out.insert(p.clone());
+            }
+        }
+        RooPdfDef::Simultaneous { channel_pdfs, .. } => {
+            for (_, p) in channel_pdfs {
+                out.insert(p.clone());
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SelectedData<'a> {
+    Unbinned(&'a RooDataSetDef),
+    Binned(&'a RooDataHistDef),
+}
+
+fn select_dataset<'a>(
+    graph: &'a RooWorkspaceGraph,
+    mc: Option<&RooModelConfigDef>,
+    top_pdf_name: &str,
+    opts: &CompileOptions,
+) -> Result<SelectedData<'a>, String> {
+    if let Some(name) = &opts.data_name {
+        if let Some(ds) = graph.dataset(name) {
+            return Ok(SelectedData::Unbinned(ds));
+        }
+        if let Some(dh) = graph.datahist(name) {
+            return Ok(SelectedData::Binned(dh));
+        }
+        let ds_names: Vec<&str> = graph.datasets.keys().map(String::as_str).collect();
+        let dh_names: Vec<&str> = graph.data_hists.keys().map(String::as_str).collect();
+        return Err(format!(
+            "requested data_name '{name}' not found in workspace '{}' (datasets: {:?}, data_hists: {:?})",
+            graph.name, ds_names, dh_names
+        ));
+    }
+
+    for preferred in ["data_obs", "data"] {
+        if let Some(ds) = graph.dataset(preferred) {
+            return Ok(SelectedData::Unbinned(ds));
+        }
+        if let Some(dh) = graph.datahist(preferred) {
+            return Ok(SelectedData::Binned(dh));
+        }
+    }
+
+    if graph.datasets.len() == 1 && graph.data_hists.is_empty() {
+        if let Some(ds) = graph.datasets.values().next() {
+            return Ok(SelectedData::Unbinned(ds));
+        }
+    }
+    if graph.datasets.is_empty() && graph.data_hists.len() == 1 {
+        if let Some(dh) = graph.data_hists.values().next() {
+            return Ok(SelectedData::Binned(dh));
+        }
+    }
+
+    // Collect observables and index category needed by top_pdf_name to score candidates.
+    let mut needed_obs = HashSet::new();
+    let mut sim_cat: Option<String> = None;
+    let mut visited = HashSet::new();
+    collect_pdf_obs_candidates(graph, top_pdf_name, &mut needed_obs, &mut sim_cat, &mut visited);
+    if let Some(m) = mc {
+        for o in &m.observables {
+            if graph.variables.contains_key(o) && !m.global_observables.contains(o) {
+                needed_obs.insert(o.clone());
+            }
+        }
+    }
+
+    // Embedded HistPdf data_hists should not beat real observed datasets.
+    let mut embedded_hists = HashSet::new();
+    for pdf in graph.pdfs.values() {
+        if let RooPdfDef::HistPdf { data_hist, .. } = pdf {
+            embedded_hists.insert(data_hist.as_str());
+        }
+    }
+
+    let mut best_score: i32 = i32::MIN;
+    let mut best: Option<(SelectedData<'a>, &str)> = None;
+
+    for (name, ds) in &graph.datasets {
+        let mut score = 100i32;
+        if let Some(cat) = &sim_cat {
+            if ds.cat_columns.iter().any(|(c, _)| c == cat) {
+                score += 200;
+            }
+        }
+        let ds_obs: HashSet<&str> = ds.observables.iter().map(String::as_str).collect();
+        let covered = needed_obs
+            .iter()
+            .filter(|o| ds_obs.contains(o.as_str()))
+            .count() as i32;
+        score += covered * 40;
+        if ds.weights.is_none() {
+            score += 10;
+        }
+        if name.starts_with("data") {
+            score += 5;
+        }
+        if score > best_score || (score == best_score && best.is_none_or(|(_, bn)| name.as_str() < bn)) {
+            best_score = score;
+            best = Some((SelectedData::Unbinned(ds), name.as_str()));
+        }
+    }
+
+    for (name, dh) in &graph.data_hists {
+        let mut score = if embedded_hists.contains(name.as_str()) {
+            0i32
+        } else {
+            50i32
+        };
+        let dh_obs: HashSet<&str> = dh.observables.iter().map(String::as_str).collect();
+        let covered = needed_obs
+            .iter()
+            .filter(|o| dh_obs.contains(o.as_str()))
+            .count() as i32;
+        score += covered * 40;
+        if name.starts_with("data") {
+            score += 5;
+        }
+        if score > best_score || (score == best_score && best.is_none_or(|(_, bn)| name.as_str() < bn)) {
+            best_score = score;
+            best = Some((SelectedData::Binned(dh), name.as_str()));
+        }
+    }
+
+    best.map(|(d, _)| d).ok_or_else(|| {
+        format!(
+            "workspace '{}' contains no datasets or data_hists (specify CompileOptions::data_name)",
+            graph.name
+        )
+    })
+}
+
+fn collect_pdf_obs_candidates(
+    graph: &RooWorkspaceGraph,
+    pdf_name: &str,
+    obs: &mut HashSet<String>,
+    sim_cat: &mut Option<String>,
+    visited: &mut HashSet<String>,
+) {
+    if !visited.insert(pdf_name.to_string()) {
+        return;
+    }
+    let Some(def) = graph.pdf(pdf_name) else {
+        return;
+    };
+    match def {
+        RooPdfDef::Gaussian { x, .. }
+        | RooPdfDef::CrystalBall { x, .. }
+        | RooPdfDef::DoubleCrystalBall { x, .. }
+        | RooPdfDef::Voigtian { x, .. }
+        | RooPdfDef::BreitWigner { x, .. }
+        | RooPdfDef::Landau { x, .. }
+        | RooPdfDef::Argus { x, .. }
+        | RooPdfDef::Exponential { x, .. }
+        | RooPdfDef::SumExp { x, .. }
+        | RooPdfDef::PowerLaw { x, .. }
+        | RooPdfDef::Laurent { x, .. }
+        | RooPdfDef::Dijet { x, .. }
+        | RooPdfDef::Bernstein { x, .. }
+        | RooPdfDef::Chebychev { x, .. }
+        | RooPdfDef::Polynomial { x, .. } => {
+            obs.insert(x.clone());
+        }
+        RooPdfDef::GenericPdf { dependents, .. } => {
+            for d in dependents {
+                if graph.variables.contains_key(d) {
+                    obs.insert(d.clone());
+                }
+            }
+        }
+        RooPdfDef::HistPdf { observables, .. } => {
+            for o in observables {
+                obs.insert(o.clone());
+            }
+        }
+        RooPdfDef::ParametricShapeBinPdf {
+            pdf, observable, ..
+        } => {
+            obs.insert(observable.clone());
+            collect_pdf_obs_candidates(graph, pdf, obs, sim_cat, visited);
+        }
+        RooPdfDef::ExtendPdf { pdf, .. } => {
+            collect_pdf_obs_candidates(graph, pdf, obs, sim_cat, visited);
+        }
+        RooPdfDef::AddPdf { pdfs, .. }
+        | RooPdfDef::ProdPdf { pdfs, .. }
+        | RooPdfDef::MultiPdf { pdfs, .. } => {
+            for p in pdfs {
+                collect_pdf_obs_candidates(graph, p, obs, sim_cat, visited);
+            }
+        }
+        RooPdfDef::Simultaneous {
+            index_cat,
+            channel_pdfs,
+        } => {
+            if sim_cat.is_none() {
+                *sim_cat = Some(index_cat.clone());
+            }
+            for (_, p) in channel_pdfs {
+                collect_pdf_obs_candidates(graph, p, obs, sim_cat, visited);
+            }
+        }
+        RooPdfDef::Unsupported { .. } => {}
+    }
+}
+
+/// Collect all variable names from `candidate_obs` that are transitively referenced by `pdf_name`
+/// (including inside PDF shape parameters, formulas, and conditional observables).
+fn collect_used_observables(
+    graph: &RooWorkspaceGraph,
+    pdf_name: &str,
+    candidate_obs: &HashSet<String>,
+    out: &mut HashSet<String>,
+    visited_pdfs: &mut HashSet<String>,
+    visited_funcs: &mut HashSet<String>,
+) {
+    if !visited_pdfs.insert(pdf_name.to_string()) {
+        return;
+    }
+    let Some(def) = graph.pdf(pdf_name) else {
+        return;
+    };
+    let check_real = |name: &str, out: &mut HashSet<String>, vf: &mut HashSet<String>| {
+        collect_used_obs_in_real(graph, name, candidate_obs, out, vf);
+    };
+    match def {
+        RooPdfDef::Gaussian { x, mean, sigma } => {
+            check_real(x, out, visited_funcs);
+            check_real(mean, out, visited_funcs);
+            check_real(sigma, out, visited_funcs);
+        }
+        RooPdfDef::CrystalBall {
+            x,
+            mean,
+            sigma,
+            alpha,
+            n,
+        } => {
+            for s in [x, mean, sigma, alpha, n] {
+                check_real(s, out, visited_funcs);
+            }
+        }
+        RooPdfDef::DoubleCrystalBall {
+            x,
+            mean,
+            sigma,
+            sigma_r,
+            alpha_l,
+            n_l,
+            alpha_r,
+            n_r,
+        } => {
+            for s in [x, mean, sigma, alpha_l, n_l, alpha_r, n_r] {
+                check_real(s, out, visited_funcs);
+            }
+            if let Some(sr) = sigma_r {
+                check_real(sr, out, visited_funcs);
+            }
+        }
+        RooPdfDef::Voigtian {
+            x,
+            mean,
+            width,
+            sigma,
+        } => {
+            for s in [x, mean, width, sigma] {
+                check_real(s, out, visited_funcs);
+            }
+        }
+        RooPdfDef::BreitWigner { x, mean, width } => {
+            for s in [x, mean, width] {
+                check_real(s, out, visited_funcs);
+            }
+        }
+        RooPdfDef::Landau { x, mean, sigma } => {
+            for s in [x, mean, sigma] {
+                check_real(s, out, visited_funcs);
+            }
+        }
+        RooPdfDef::Argus { x, m0, c, p } => {
+            for s in [x, m0, c, p] {
+                check_real(s, out, visited_funcs);
+            }
+        }
+        RooPdfDef::Exponential { x, lambda, .. } => {
+            check_real(x, out, visited_funcs);
+            check_real(lambda, out, visited_funcs);
+        }
+        RooPdfDef::SumExp { x, terms } => {
+            check_real(x, out, visited_funcs);
+            for (c, l) in terms {
+                check_real(c, out, visited_funcs);
+                check_real(l, out, visited_funcs);
+            }
+        }
+        RooPdfDef::PowerLaw { x, exponent } => {
+            check_real(x, out, visited_funcs);
+            check_real(exponent, out, visited_funcs);
+        }
+        RooPdfDef::Laurent { x, terms } => {
+            check_real(x, out, visited_funcs);
+            for (c, _) in terms {
+                check_real(c, out, visited_funcs);
+            }
+        }
+        RooPdfDef::Dijet { x, params, .. } => {
+            check_real(x, out, visited_funcs);
+            for p in params {
+                check_real(p, out, visited_funcs);
+            }
+        }
+        RooPdfDef::Bernstein { x, coeffs, .. }
+        | RooPdfDef::Chebychev { x, coeffs }
+        | RooPdfDef::Polynomial { x, coeffs, .. } => {
+            check_real(x, out, visited_funcs);
+            for c in coeffs {
+                check_real(c, out, visited_funcs);
+            }
+        }
+        RooPdfDef::GenericPdf { dependents, .. } => {
+            for d in dependents {
+                check_real(d, out, visited_funcs);
+            }
+        }
+        RooPdfDef::HistPdf { observables, .. } => {
+            for o in observables {
+                if candidate_obs.contains(o) {
+                    out.insert(o.clone());
+                }
+            }
+        }
+        RooPdfDef::ParametricShapeBinPdf {
+            pdf, observable, ..
+        } => {
+            if candidate_obs.contains(observable) {
+                out.insert(observable.clone());
+            }
+            collect_used_observables(graph, pdf, candidate_obs, out, visited_pdfs, visited_funcs);
+        }
+        RooPdfDef::ExtendPdf { pdf, norm } => {
+            check_real(norm, out, visited_funcs);
+            collect_used_observables(graph, pdf, candidate_obs, out, visited_pdfs, visited_funcs);
+        }
+        RooPdfDef::AddPdf { pdfs, coeffs, .. } => {
+            for c in coeffs {
+                check_real(c, out, visited_funcs);
+            }
+            for p in pdfs {
+                collect_used_observables(graph, p, candidate_obs, out, visited_pdfs, visited_funcs);
+            }
+        }
+        RooPdfDef::ProdPdf {
+            pdfs,
+            conditional_obs,
+        } => {
+            for (_, cobs) in conditional_obs {
+                for o in cobs {
+                    if candidate_obs.contains(o) {
+                        out.insert(o.clone());
+                    }
+                }
+            }
+            for p in pdfs {
+                collect_used_observables(graph, p, candidate_obs, out, visited_pdfs, visited_funcs);
+            }
+        }
+        RooPdfDef::Simultaneous { channel_pdfs, .. } => {
+            for (_, p) in channel_pdfs {
+                collect_used_observables(graph, p, candidate_obs, out, visited_pdfs, visited_funcs);
+            }
+        }
+        RooPdfDef::MultiPdf { pdfs, .. } => {
+            for p in pdfs {
+                collect_used_observables(graph, p, candidate_obs, out, visited_pdfs, visited_funcs);
+            }
+        }
+        RooPdfDef::Unsupported { servers, .. } => {
+            for s in servers {
+                if candidate_obs.contains(s) {
+                    out.insert(s.clone());
+                }
+            }
+        }
+    }
+}
+
+fn collect_used_obs_in_real(
+    graph: &RooWorkspaceGraph,
+    name: &str,
+    candidate_obs: &HashSet<String>,
+    out: &mut HashSet<String>,
+    visited: &mut HashSet<String>,
+) {
+    if candidate_obs.contains(name) {
+        out.insert(name.to_string());
+        return;
+    }
+    if !visited.insert(name.to_string()) {
+        return;
+    }
+    if let Some(func) = graph.func(name) {
+        match func {
+            RooFuncDef::Const(_) => {}
+            RooFuncDef::Formula { dependents, .. } => {
+                for d in dependents {
+                    collect_used_obs_in_real(graph, d, candidate_obs, out, visited);
+                }
+            }
+            RooFuncDef::Product(items)
+            | RooFuncDef::Addition(items)
+            | RooFuncDef::RecursiveFraction(items) => {
+                for d in items {
+                    collect_used_obs_in_real(graph, d, candidate_obs, out, visited);
+                }
+            }
+            RooFuncDef::LinearVar { var, slope, offset } => {
+                for d in [var, slope, offset] {
+                    collect_used_obs_in_real(graph, d, candidate_obs, out, visited);
+                }
+            }
+            RooFuncDef::ProcessNormalization {
+                sym_log_kappas,
+                asym_log_kappas,
+                other_factors,
+                ..
+            } => {
+                for (t, _) in sym_log_kappas {
+                    collect_used_obs_in_real(graph, t, candidate_obs, out, visited);
+                }
+                for (t, _, _) in asym_log_kappas {
+                    collect_used_obs_in_real(graph, t, candidate_obs, out, visited);
+                }
+                for o in other_factors {
+                    collect_used_obs_in_real(graph, o, candidate_obs, out, visited);
+                }
+            }
+            RooFuncDef::AsymPow {
+                kappa_low,
+                kappa_high,
+                theta,
+            } => {
+                for d in [kappa_low, kappa_high, theta] {
+                    collect_used_obs_in_real(graph, d, candidate_obs, out, visited);
+                }
+            }
+            RooFuncDef::Unsupported { servers, .. } => {
+                for s in servers {
+                    if candidate_obs.contains(s) {
+                        out.insert(s.clone());
+                    }
+                }
+            }
+        }
+    } else if let Some(f) = graph.formula(name) {
+        for d in &f.dependents {
+            collect_used_obs_in_real(graph, d, candidate_obs, out, visited);
+        }
+    }
+}
+
+// =============================================================================
+// 5. Core Graph Lowering Context
+// =============================================================================
+
+#[derive(Debug, Clone)]
+struct PoissonConstraintSpec {
+    name: String,
+    yield_ref: ParamRef,
+    observed_n: f64,
+}
+
+#[derive(Debug, Clone)]
+struct ChannelObsContext {
+    obs_map: HashMap<String, usize>,
+    obs_bounds: Vec<(f64, f64)>,
+}
+
+struct LowerCtx<'a> {
+    graph: &'a RooWorkspaceGraph,
+    vars: &'a HashMap<String, RooVarDef>,
+    model: ParametricModel,
+    discrete_slots: Vec<CompiledDiscreteSlot>,
+    warnings: Vec<String>,
+    global_obs: HashSet<String>,
+    declared_nuisances: HashSet<String>,
+    requested_pois: Vec<String>,
+    /// Names of all known symbols (variables + functions + formulas) for formula rewriting.
+    known_symbols: HashSet<String>,
+    /// Tracks constraint PDF names already extracted so shared constraints are never duplicated.
+    extracted_constraints: HashSet<String>,
+    /// Tracks parameter indices that were explicitly `constant: true` in the source graph.
+    originally_constant: HashSet<usize>,
+    /// Poisson auxiliary constraints lowered as 1-bin `BinnedParametric` channels.
+    pending_poisson: Vec<PoissonConstraintSpec>,
+}
+
+impl<'a> LowerCtx<'a> {
+    fn new(
+        graph: &'a RooWorkspaceGraph,
+        vars: &'a HashMap<String, RooVarDef>,
+        mc: Option<&RooModelConfigDef>,
+        opts: &CompileOptions,
+    ) -> Result<Self, String> {
+        let mut global_obs = HashSet::new();
+        let mut declared_nuisances = HashSet::new();
+
+        if let Some(m) = mc {
+            for g in &m.global_observables {
+                global_obs.insert(g.clone());
+            }
+            for n in &m.nuisances {
+                declared_nuisances.insert(n.clone());
+            }
+        }
+        for set_name in ["globalObservables", "ModelConfig_GlobalObservables"] {
+            if let Some(items) = graph.named_set(set_name) {
+                for g in items {
+                    global_obs.insert(g.clone());
+                }
+            }
+        }
+        for set_name in ["nuisances", "ModelConfig_NuisParams"] {
+            if let Some(items) = graph.named_set(set_name) {
+                for n in items {
+                    declared_nuisances.insert(n.clone());
+                }
+            }
+        }
+        // Standard CMS Combine convention: `<nuis>_In` constant RooRealVar paired with `<nuis>`.
+        for (name, var) in vars {
+            if var.constant {
+                if let Some(base) = name.strip_suffix("_In") {
+                    if vars.contains_key(base) {
+                        global_obs.insert(name.clone());
+                        declared_nuisances.insert(base.to_string());
+                    }
+                }
+            }
+        }
+
+        let requested_pois: Vec<String> = if let Some(pois) = &opts.pois {
+            pois.clone()
+        } else if let Some(m) = mc {
+            if !m.pois.is_empty() {
+                m.pois.clone()
+            } else if vars.contains_key("r") {
+                vec!["r".to_string()]
+            } else {
+                Vec::new()
+            }
+        } else if vars.contains_key("r") {
+            vec!["r".to_string()]
+        } else {
+            Vec::new()
+        };
+
+        let mut known_symbols = HashSet::new();
+        for k in vars.keys() {
+            known_symbols.insert(k.clone());
+        }
+        for k in graph.functions.keys() {
+            known_symbols.insert(k.clone());
+        }
+        for k in graph.formulas.keys() {
+            known_symbols.insert(k.clone());
+        }
+
+        Ok(Self {
+            graph,
+            vars,
+            model: ParametricModel::new(),
+            discrete_slots: Vec::new(),
+            warnings: Vec::new(),
+            global_obs,
+            declared_nuisances,
+            requested_pois,
+            known_symbols,
+            extracted_constraints: HashSet::new(),
+            originally_constant: HashSet::new(),
+            pending_poisson: Vec::new(),
+        })
+    }
+
+    fn is_poi_name(&self, name: &str) -> bool {
+        self.requested_pois.iter().any(|p| p == name)
+    }
+
+    /// Normalize RooFit's `±1e30` sentinel bounds to `±INFINITY` and validate/clamp initial value.
+    fn var_initial_and_bounds(&mut self, var: &RooVarDef) -> (f64, (f64, f64)) {
+        let lo = if !var.min.is_finite() || var.min <= -UNBOUNDED_SENTINEL {
+            f64::NEG_INFINITY
+        } else {
+            var.min
+        };
+        let hi = if !var.max.is_finite() || var.max >= UNBOUNDED_SENTINEL {
+            f64::INFINITY
+        } else {
+            var.max
+        };
+        let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+        let val = if var.value.is_finite() {
+            let clamped = var.value.clamp(lo, hi);
+            if (clamped - var.value).abs() > 1e-12 {
+                self.warnings.push(format!(
+                    "variable '{}' initial value {} clamped to bounds [{lo}, {hi}] -> {clamped}",
+                    var.name, var.value
+                ));
+            }
+            clamped
+        } else {
+            0.0_f64.clamp(lo, hi)
+        };
+        (val, (lo, hi))
+    }
+
+    /// Ensure variable `name` exists as a parameter in `self.model` and return its global index.
+    fn ensure_param(&mut self, name: &str) -> Result<usize, String> {
+        if let Some(idx) = self.model.index(name) {
+            return Ok(idx);
+        }
+        let var = self.vars.get(name).ok_or_else(|| {
+            format!(
+                "parameter '{name}' not found in workspace '{}'",
+                self.graph.name
+            )
+        })?;
+        let (val, bounds) = self.var_initial_and_bounds(var);
+        let idx = self.model.add_param(name, val, bounds)?;
+        if var.constant && !self.is_poi_name(name) {
+            self.originally_constant.insert(idx);
+            if !self.model.constant.contains(&idx) {
+                self.model.constant.push(idx);
+            }
+        }
+        Ok(idx)
+    }
+
+    /// Evaluate a constant numeric reference (constant `RooRealVar`, `RooFuncDef::Const`,
+    /// constant expression, or literal number string).
+    fn eval_const_ref(&self, name: &str, visiting: &mut Vec<String>) -> Result<f64, String> {
+        if visiting.iter().any(|v| v == name) {
+            let chain = visiting
+                .iter()
+                .cloned()
+                .chain(std::iter::once(name.to_string()))
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            return Err(format!("cyclic constant reference detected: {chain}"));
+        }
+        if let Some(v) = self.vars.get(name) {
+            return Ok(v.value);
+        }
+        if let Some(func) = self.graph.func(name) {
+            visiting.push(name.to_string());
+            let res = match func {
+                RooFuncDef::Const(c) => Ok(*c),
+                RooFuncDef::Product(items) => {
+                    let mut prod = 1.0;
+                    for item in items {
+                        prod *= self.eval_const_ref(item, visiting)?;
+                    }
+                    Ok(prod)
+                }
+                RooFuncDef::Addition(items) => {
+                    let mut sum = 0.0;
+                    for item in items {
+                        sum += self.eval_const_ref(item, visiting)?;
+                    }
+                    Ok(sum)
+                }
+                RooFuncDef::LinearVar { var, slope, offset } => {
+                    let x = self.eval_const_ref(var, visiting)?;
+                    let s = self.eval_const_ref(slope, visiting)?;
+                    let o = self.eval_const_ref(offset, visiting)?;
+                    Ok(s * x + o)
+                }
+                RooFuncDef::Formula {
+                    expression,
+                    dependents,
+                } => {
+                    let mut deps = dependents.clone();
+                    let rewritten =
+                        rewrite_roofit_formula(expression, &mut deps, &self.known_symbols)?;
+                    let expr = crate::formula::parse(&rewritten)?;
+                    expr.check()?;
+                    let mut vals = Vec::with_capacity(deps.len());
+                    for d in &deps {
+                        vals.push(self.eval_const_ref(d, visiting)?);
+                    }
+                    Ok(expr.eval_value(&vals))
+                }
+                RooFuncDef::Unsupported { class_name, .. } => Err(format!(
+                    "unsupported RooFit function '{name}' of C++ class '{class_name}'"
+                )),
+                _ => Err(format!(
+                    "expected constant value for '{name}', got non-constant function"
+                )),
+            };
+            visiting.pop();
+            return res;
+        }
+        if let Ok(num) = name.trim().parse::<f64>() {
+            return Ok(num);
+        }
+        Err(format!(
+            "cannot resolve constant '{name}' in workspace '{}'",
+            self.graph.name
+        ))
+    }
+
+    /// Recursively lower any `RooVarDef`, `RooFuncDef`, `RooFormulaDef`, or observable reference
+    /// into a [`LoweredExpr`], detecting cyclic references cleanly.
+    fn resolve_to_expr(
+        &mut self,
+        name: &str,
+        obs_ctx: &ChannelObsContext,
+        visiting: &mut Vec<String>,
+    ) -> Result<LoweredExpr, String> {
+        if let Some(&oi) = obs_ctx.obs_map.get(name) {
+            return Ok(LoweredExpr::obs(oi));
+        }
+
+        if visiting.iter().any(|v| v == name) {
+            let chain = visiting
+                .iter()
+                .cloned()
+                .chain(std::iter::once(name.to_string()))
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            return Err(format!("cyclic function/formula reference detected: {chain}"));
+        }
+
+        if let Some(var) = self.vars.get(name) {
+            if var.constant && !self.is_poi_name(name) {
+                return Ok(LoweredExpr::constant(var.value));
+            }
+            let idx = self.ensure_param(name)?;
+            return Ok(LoweredExpr::param(idx));
+        }
+
+        if let Some(func) = self.graph.func(name) {
+            visiting.push(name.to_string());
+            let res = self.lower_func_def(name, func, obs_ctx, visiting);
+            visiting.pop();
+            return res;
+        }
+
+        if let Some(fdef) = self.graph.formula(name) {
+            visiting.push(name.to_string());
+            let res = self.lower_formula_expr(
+                name,
+                &fdef.expression,
+                &fdef.dependents,
+                obs_ctx,
+                visiting,
+            );
+            visiting.pop();
+            return res;
+        }
+
+        if let Ok(num) = name.trim().parse::<f64>() {
+            return Ok(LoweredExpr::constant(num));
+        }
+
+        Err(format!(
+            "unresolved variable or function '{name}' in workspace '{}'",
+            self.graph.name
+        ))
+    }
+
+    fn resolve_param_ref(
+        &mut self,
+        name: &str,
+        obs_ctx: &ChannelObsContext,
+        visiting: &mut Vec<String>,
+    ) -> Result<ParamRef, String> {
+        Ok(self
+            .resolve_to_expr(name, obs_ctx, visiting)?
+            .into_param_ref())
+    }
+
+    fn lower_func_def(
+        &mut self,
+        name: &str,
+        func: &RooFuncDef,
+        obs_ctx: &ChannelObsContext,
+        visiting: &mut Vec<String>,
+    ) -> Result<LoweredExpr, String> {
+        match func {
+            RooFuncDef::Const(v) => Ok(LoweredExpr::constant(*v)),
+            RooFuncDef::Formula {
+                expression,
+                dependents,
+            } => self.lower_formula_expr(name, expression, dependents, obs_ctx, visiting),
+            RooFuncDef::Product(factors) => {
+                let mut lowered = Vec::with_capacity(factors.len());
+                for f in factors {
+                    lowered.push(self.resolve_to_expr(f, obs_ctx, visiting)?);
+                }
+                Ok(lower_product(lowered))
+            }
+            RooFuncDef::Addition(terms) => {
+                let mut lowered = Vec::with_capacity(terms.len());
+                for t in terms {
+                    lowered.push(self.resolve_to_expr(t, obs_ctx, visiting)?);
+                }
+                Ok(lower_addition(lowered))
+            }
+            RooFuncDef::LinearVar { var, slope, offset } => {
+                let v = self.resolve_to_expr(var, obs_ctx, visiting)?;
+                let s = self.resolve_to_expr(slope, obs_ctx, visiting)?;
+                let o = self.resolve_to_expr(offset, obs_ctx, visiting)?;
+                Ok(compose_expr(
+                    Expr::Binary(
+                        '+',
+                        Box::new(Expr::Binary(
+                            '*',
+                            Box::new(Expr::Arg(0)),
+                            Box::new(Expr::Arg(1)),
+                        )),
+                        Box::new(Expr::Arg(2)),
+                    ),
+                    vec![s, v, o],
+                ))
+            }
+            RooFuncDef::RecursiveFraction(items) => {
+                // RooRecursiveFraction::evaluate() = items[0] * prod_{j >= 1} (1 - items[j]).
+                let Some((first, rest)) = items.split_first() else {
+                    return Ok(LoweredExpr::constant(1.0));
+                };
+                let mut factors = Vec::with_capacity(items.len());
+                factors.push(self.resolve_to_expr(first, obs_ctx, visiting)?);
+                for item in rest {
+                    let sub = self.resolve_to_expr(item, obs_ctx, visiting)?;
+                    let one_minus = compose_expr(
+                        Expr::Binary('-', Box::new(Expr::Number(1.0)), Box::new(Expr::Arg(0))),
+                        vec![sub],
+                    );
+                    factors.push(one_minus);
+                }
+                Ok(lower_product(factors))
+            }
+            RooFuncDef::ProcessNormalization {
+                nominal,
+                sym_log_kappas,
+                asym_log_kappas,
+                other_factors,
+            } => {
+                let mut exp_terms: Vec<LoweredExpr> = Vec::new();
+                for (theta_name, log_k) in sym_log_kappas {
+                    if *log_k == 0.0 {
+                        continue;
+                    }
+                    let theta = self.resolve_to_expr(theta_name, obs_ctx, visiting)?;
+                    exp_terms.push(compose_expr(
+                        Expr::Binary('*', Box::new(Expr::Number(*log_k)), Box::new(Expr::Arg(0))),
+                        vec![theta],
+                    ));
+                }
+                for (theta_name, raw_log_lo, raw_log_hi) in asym_log_kappas {
+                    // ProcessNormalization stores raw_log_lo = ln(kappa_down) (negative for kappa_down < 1)
+                    // and raw_log_hi = ln(kappa_up); Combine's logKappaForX uses log_lo = -ln(kappa_down).
+                    let theta = self.resolve_to_expr(theta_name, obs_ctx, visiting)?;
+                    let log_lo = LoweredExpr::constant(-*raw_log_lo);
+                    let log_hi = LoweredExpr::constant(*raw_log_hi);
+                    exp_terms.push(lower_asym_log_kappa(theta, log_lo, log_hi));
+                }
+
+                let mut prod_factors = Vec::new();
+                if (*nominal - 1.0).abs() > 0.0 || (exp_terms.is_empty() && other_factors.is_empty())
+                {
+                    prod_factors.push(LoweredExpr::constant(*nominal));
+                }
+                if !exp_terms.is_empty() {
+                    let sum_exp = lower_addition(exp_terms);
+                    let exp_node = compose_expr(
+                        Expr::Call("exp".to_string(), vec![Expr::Arg(0)]),
+                        vec![sum_exp],
+                    );
+                    prod_factors.push(exp_node);
+                }
+                for other in other_factors {
+                    prod_factors.push(self.resolve_to_expr(other, obs_ctx, visiting)?);
+                }
+                Ok(lower_product(prod_factors))
+            }
+            RooFuncDef::AsymPow {
+                kappa_low,
+                kappa_high,
+                theta,
+            } => {
+                let th = self.resolve_to_expr(theta, obs_ctx, visiting)?;
+                let kl = self.resolve_to_expr(kappa_low, obs_ctx, visiting)?;
+                let kh = self.resolve_to_expr(kappa_high, obs_ctx, visiting)?;
+                let log_lo = compose_expr(
+                    Expr::Neg(Box::new(Expr::Call("log".to_string(), vec![Expr::Arg(0)]))),
+                    vec![kl],
+                );
+                let log_hi = compose_expr(
+                    Expr::Call("log".to_string(), vec![Expr::Arg(0)]),
+                    vec![kh],
+                );
+                let exponent = lower_asym_log_kappa(th, log_lo, log_hi);
+                Ok(compose_expr(
+                    Expr::Call("exp".to_string(), vec![Expr::Arg(0)]),
+                    vec![exponent],
+                ))
+            }
+            RooFuncDef::Unsupported {
+                class_name,
+                servers,
+            } => Err(format!(
+                "unsupported RooFit function '{name}' of C++ class '{class_name}' (servers: {:?})",
+                servers
+            )),
+        }
+    }
+
+    fn lower_formula_expr(
+        &mut self,
+        name: &str,
+        expression: &str,
+        dependents: &[String],
+        obs_ctx: &ChannelObsContext,
+        visiting: &mut Vec<String>,
+    ) -> Result<LoweredExpr, String> {
+        let mut eff_deps = dependents.to_vec();
+        let mut known = self.known_symbols.clone();
+        for o in obs_ctx.obs_map.keys() {
+            known.insert(o.clone());
+        }
+        let rewritten = rewrite_roofit_formula(expression, &mut eff_deps, &known)
+            .map_err(|e| format!("formula '{name}': {e}"))?;
+        let parsed = crate::formula::parse(&rewritten)
+            .map_err(|e| format!("formula '{name}' ('{expression}' -> '{rewritten}'): {e}"))?;
+        parsed
+            .check()
+            .map_err(|e| format!("formula '{name}' ('{expression}'): {e}"))?;
+        if let Some(max_a) = parsed.max_arg() {
+            if max_a >= eff_deps.len() {
+                return Err(format!(
+                    "formula '{name}' references @{max_a} but only {} dependents exist ({:?})",
+                    eff_deps.len(),
+                    eff_deps
+                ));
+            }
+        }
+        let mut child_exprs = Vec::with_capacity(eff_deps.len());
+        for dep in &eff_deps {
+            child_exprs.push(self.resolve_to_expr(dep, obs_ctx, visiting)?);
+        }
+        Ok(compose_expr(parsed, child_exprs))
+    }
+
+    // -------------------------------------------------------------------------
+    // Constraint Detection & Extraction
+    // -------------------------------------------------------------------------
+
+    /// Walk a top-level PDF (which may be a `RooProdPdf`), stripping out constraint factors and
+    /// empty `ProdPdf`s, returning the remaining physics PDF names.
+    fn strip_top_constraints(
+        &mut self,
+        pdf_name: &str,
+        physics_obs: &HashSet<String>,
+    ) -> Result<Vec<String>, String> {
+        let mut remaining = Vec::new();
+        let mut visiting = Vec::new();
+        self.collect_non_constraint_factors(pdf_name, physics_obs, &mut remaining, &mut visiting)?;
+        Ok(remaining)
+    }
+
+    fn collect_non_constraint_factors(
+        &mut self,
+        pdf_name: &str,
+        physics_obs: &HashSet<String>,
+        remaining: &mut Vec<String>,
+        visiting: &mut Vec<String>,
+    ) -> Result<(), String> {
+        if visiting.iter().any(|v| v == pdf_name) {
+            return Err(format!("cyclic PDF reference detected at '{pdf_name}'"));
+        }
+        let Some(def) = self.graph.pdf(pdf_name) else {
+            return Err(format!(
+                "PDF '{pdf_name}' not found in workspace '{}'",
+                self.graph.name
+            ));
+        };
+
+        if let RooPdfDef::ProdPdf {
+            pdfs,
+            conditional_obs,
+        } = def
+        {
+            if pdfs.is_empty() {
+                // Combine's empty `pdfbins_bin<ch>` ProdPdf is an identity factor (1.0).
+                return Ok(());
+            }
+            if conditional_obs.is_empty() {
+                visiting.push(pdf_name.to_string());
+                for child in pdfs {
+                    self.collect_non_constraint_factors(child, physics_obs, remaining, visiting)?;
+                }
+                visiting.pop();
+                return Ok(());
+            }
+            // Conditional ProdPdf: check if any non-conditional child is a constraint.
+            let cond_names: HashSet<&str> =
+                conditional_obs.iter().map(|(n, _)| n.as_str()).collect();
+            let mut has_constraint = false;
+            for child in pdfs {
+                if !cond_names.contains(child.as_str())
+                    && self.is_constraint_pdf(child, physics_obs)
+                {
+                    has_constraint = true;
+                    break;
+                }
+            }
+            if !has_constraint {
+                remaining.push(pdf_name.to_string());
+                return Ok(());
+            }
+            // Otherwise leave the ProdPdf intact and strip non-conditional constraints when lowering ProdPdf.
+            remaining.push(pdf_name.to_string());
+            return Ok(());
+        }
+
+        if self.is_constraint_pdf(pdf_name, physics_obs) {
+            self.extract_constraint_pdf(pdf_name)?;
+            return Ok(());
+        }
+
+        remaining.push(pdf_name.to_string());
+        Ok(())
+    }
+
+    fn pdf_touches_physics_obs(&self, pdf_name: &str, physics_obs: &HashSet<String>) -> bool {
+        let mut used = HashSet::new();
+        let mut vp = HashSet::new();
+        let mut vf = HashSet::new();
+        collect_used_observables(self.graph, pdf_name, physics_obs, &mut used, &mut vp, &mut vf);
+        !used.is_empty()
+    }
+
+    fn is_constraint_pdf(&self, pdf_name: &str, physics_obs: &HashSet<String>) -> bool {
+        let Some(def) = self.graph.pdf(pdf_name) else {
+            return false;
+        };
+        if self.pdf_touches_physics_obs(pdf_name, physics_obs) {
+            return false;
+        }
+        match def {
+            RooPdfDef::ProdPdf { pdfs, .. } => {
+                pdfs.is_empty() || pdfs.iter().all(|p| self.is_constraint_pdf(p, physics_obs))
+            }
+            RooPdfDef::Gaussian { x, mean, .. } => {
+                let x_is_gobs = self.global_obs.contains(x) || self.is_constant_symbol(x);
+                let m_is_gobs = self.global_obs.contains(mean) || self.is_constant_symbol(mean);
+                let x_is_nuis = self.declared_nuisances.contains(x);
+                let m_is_nuis = self.declared_nuisances.contains(mean);
+                x_is_gobs || m_is_gobs || x_is_nuis || m_is_nuis
+            }
+            RooPdfDef::GenericPdf {
+                formula,
+                dependents,
+            } => {
+                is_bifur_gauss_constraint(formula, dependents)
+                    || is_poisson_constraint(formula, dependents)
+            }
+            RooPdfDef::Unsupported {
+                class_name,
+                servers,
+            } if class_name == "RooPoisson" && servers.len() == 2 => {
+                servers.iter().any(|s| self.global_obs.contains(s))
+            }
+            _ => false,
+        }
+    }
+
+    fn is_constant_symbol(&self, name: &str) -> bool {
+        if let Some(v) = self.vars.get(name) {
+            return v.constant;
+        }
+        matches!(self.graph.func(name), Some(RooFuncDef::Const(_)))
+    }
+
+    fn extract_constraint_pdf(&mut self, pdf_name: &str) -> Result<(), String> {
+        if !self.extracted_constraints.insert(pdf_name.to_string()) {
+            return Ok(());
+        }
+        let Some(def) = self.graph.pdf(pdf_name) else {
+            return Ok(());
+        };
+        match def {
+            RooPdfDef::ProdPdf { pdfs, .. } => {
+                for p in pdfs {
+                    self.extract_constraint_pdf(p)?;
+                }
+                Ok(())
+            }
+            RooPdfDef::Gaussian { x, mean, sigma } => {
+                let mut v = Vec::new();
+                let sigma_val = self.eval_const_ref(sigma, &mut v)?;
+                if !sigma_val.is_finite() || sigma_val <= 0.0 {
+                    return Err(format!(
+                        "Gaussian constraint '{pdf_name}' has invalid sigma {sigma_val}"
+                    ));
+                }
+                // Identify which side is the global observable / constant center and which is the constrained parameter.
+                let x_is_gobs = self.global_obs.contains(x)
+                    || (self.is_constant_symbol(x) && !self.is_constant_symbol(mean));
+                let (param_side, center_side) = if x_is_gobs {
+                    (mean.as_str(), x.as_str())
+                } else {
+                    (x.as_str(), mean.as_str())
+                };
+                let mut vc = Vec::new();
+                let center_val = self.eval_const_ref(center_side, &mut vc)?;
+
+                if let Some(pvar) = self.vars.get(param_side) {
+                    if pvar.constant && !self.is_poi_name(param_side) {
+                        // Constant parameter under a Gaussian constraint contributes a constant NLL offset.
+                        return Ok(());
+                    }
+                    let idx = self.ensure_param(param_side)?;
+                    self.model
+                        .add_gaussian_constraint(idx, center_val, sigma_val)?;
+                    Ok(())
+                } else {
+                    // Formula-based Gaussian constraint (e.g., Combine `constr`): 0.5 * ((f(args) - center) / sigma)^2.
+                    let empty_obs = ChannelObsContext {
+                        obs_map: HashMap::new(),
+                        obs_bounds: Vec::new(),
+                    };
+                    let mut vf = Vec::new();
+                    let lowered = self.resolve_to_expr(param_side, &empty_obs, &mut vf)?;
+                    let diff = compose_expr(
+                        Expr::Binary('-', Box::new(Expr::Arg(0)), Box::new(Expr::Number(center_val))),
+                        vec![lowered],
+                    );
+                    match diff.into_param_ref() {
+                        ParamRef::Const(_) => Ok(()),
+                        ParamRef::Param(idx) => {
+                            self.model.add_gaussian_constraint(idx, 0.0, sigma_val)
+                        }
+                        ParamRef::Expr(expr, args) => {
+                            self.model
+                                .add_formula_constraint(pdf_name, expr, args, sigma_val)?;
+                            Ok(())
+                        }
+                        ParamRef::Obs(_) | ParamRef::MixedExpr(_, _) => Err(format!(
+                            "constraint '{pdf_name}' unexpectedly references an observable"
+                        )),
+                    }
+                }
+            }
+            RooPdfDef::GenericPdf {
+                formula,
+                dependents,
+            } => {
+                if is_bifur_gauss_constraint(formula, dependents) {
+                    let param_name = &dependents[0];
+                    let gobs_name = &dependents[1];
+                    let sd_name = &dependents[2];
+                    let su_name = &dependents[3];
+                    let mut v = Vec::new();
+                    let mean_val = self.eval_const_ref(gobs_name, &mut v)?;
+                    let sd_val = self.eval_const_ref(sd_name, &mut v)?;
+                    let su_val = self.eval_const_ref(su_name, &mut v)?;
+                    let idx = self.ensure_param(param_name)?;
+                    self.model
+                        .add_asym_gaussian_constraint(idx, mean_val, sd_val, su_val)?;
+                    return Ok(());
+                }
+                if is_poisson_constraint(formula, dependents) {
+                    let param_name = &dependents[0];
+                    let gobs_name = &dependents[1];
+                    let mut v = Vec::new();
+                    let obs_n = self.eval_const_ref(gobs_name, &mut v)?;
+                    let empty_obs = ChannelObsContext {
+                        obs_map: HashMap::new(),
+                        obs_bounds: Vec::new(),
+                    };
+                    let param_expr = self.resolve_to_expr(param_name, &empty_obs, &mut v)?;
+                    let yield_ref = if dependents.len() == 3 {
+                        let scale_expr =
+                            self.resolve_to_expr(&dependents[2], &empty_obs, &mut v)?;
+                        lower_product(vec![scale_expr, param_expr]).into_param_ref()
+                    } else {
+                        param_expr.into_param_ref()
+                    };
+                    self.pending_poisson.push(PoissonConstraintSpec {
+                        name: format!("__constraint_poisson_{pdf_name}"),
+                        yield_ref,
+                        observed_n: obs_n,
+                    });
+                    return Ok(());
+                }
+                Err(format!(
+                    "unrecognized constraint GenericPdf '{pdf_name}' (formula: '{formula}')"
+                ))
+            }
+            RooPdfDef::Unsupported {
+                class_name,
+                servers,
+            } if class_name == "RooPoisson" && servers.len() == 2 => {
+                let (gobs_name, mean_name) = if self.global_obs.contains(&servers[0]) {
+                    (&servers[0], &servers[1])
+                } else {
+                    (&servers[1], &servers[0])
+                };
+                let mut v = Vec::new();
+                let obs_n = self.eval_const_ref(gobs_name, &mut v)?;
+                let empty_obs = ChannelObsContext {
+                    obs_map: HashMap::new(),
+                    obs_bounds: Vec::new(),
+                };
+                let yield_ref = self.resolve_param_ref(mean_name, &empty_obs, &mut v)?;
+                self.pending_poisson.push(PoissonConstraintSpec {
+                    name: format!("__constraint_poisson_{pdf_name}"),
+                    yield_ref,
+                    observed_n: obs_n,
+                });
+                Ok(())
+            }
+            _ => Err(format!(
+                "cannot extract auxiliary constraint from PDF '{pdf_name}'"
+            )),
+        }
+    }
+
+    fn add_poisson_constraint_channel(&mut self, spec: PoissonConstraintSpec) -> Result<(), String> {
+        let data = BinnedParametricData::new(
+            "__pois_obs",
+            vec![0.0, 1.0],
+            vec![spec.observed_n],
+        )?;
+        let unit_pdf = Pdf::Exponential(Exponential {
+            obs_idx: 0,
+            lambda: ParamRef::Const(0.0),
+        });
+        let comp = ParamComponent {
+            name: spec.name.clone(),
+            pdf: unit_pdf,
+            yield_ref: spec.yield_ref,
+            is_signal: false,
+        };
+        self.model.add_channel(ParametricChannel::BinnedParametric {
+            name: spec.name,
+            observable: "__pois_obs".to_string(),
+            bin_edges: vec![0.0, 1.0],
+            components: vec![comp],
+            data,
+            masked: false,
+        })?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Simultaneous & Single-Channel Compilation
+    // -------------------------------------------------------------------------
+
+    fn compile_simultaneous(
+        &mut self,
+        index_cat: &str,
+        channel_pdfs: &[(String, String)],
+        selected_data: &SelectedData<'a>,
+        top_obs_names: &HashSet<String>,
+    ) -> Result<(), String> {
+        if channel_pdfs.is_empty() {
+            return Err(format!(
+                "RooSimultaneous with index category '{index_cat}' has no channels"
+            ));
+        }
+
+        let cat_def = self.graph.cat(index_cat);
+        if cat_def.is_none() {
+            self.warnings.push(format!(
+                "RooSimultaneous index category '{index_cat}' not found in workspace; using sequential indices"
+            ));
+        }
+
+        for (pos, (ch_label, ch_pdf_name)) in channel_pdfs.iter().enumerate() {
+            // Strip per-channel nuisance constraints (e.g. Combine's `pdf_binch1`).
+            let physics_factors = self.strip_top_constraints(ch_pdf_name, top_obs_names)?;
+            if physics_factors.is_empty() {
+                return Err(format!(
+                    "simultaneous channel '{ch_label}' PDF '{ch_pdf_name}' has no physics factors"
+                ));
+            }
+
+            let state_idx = cat_def
+                .and_then(|c| {
+                    c.states
+                        .iter()
+                        .find(|(lbl, _)| lbl == ch_label)
+                        .map(|(_, idx)| *idx)
+                })
+                .unwrap_or(pos as i32);
+
+            let ch_data = self.resolve_channel_data(
+                ch_label,
+                index_cat,
+                state_idx,
+                channel_pdfs.len(),
+                &physics_factors,
+                selected_data,
+            )?;
+
+            match ch_data {
+                OwnedChannelData::Unbinned(ds) => {
+                    self.compile_unbinned_channel(ch_label, &physics_factors, ds)?;
+                }
+                OwnedChannelData::Binned(dh) => {
+                    self.compile_binned_channel(ch_label, &physics_factors, dh)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_channel_data(
+        &mut self,
+        ch_label: &str,
+        index_cat: &str,
+        state_idx: i32,
+        n_channels: usize,
+        physics_factors: &[String],
+        selected_data: &SelectedData<'a>,
+    ) -> Result<OwnedChannelData, String> {
+        match selected_data {
+            SelectedData::Unbinned(ds) => {
+                if let Some((_, cat_col)) = ds.cat_columns.iter().find(|(c, _)| c == index_cat) {
+                    if cat_col.len() != ds.num_entries {
+                        return Err(format!(
+                            "dataset '{}' category column '{}' length ({}) != num_entries ({})",
+                            ds.name,
+                            index_cat,
+                            cat_col.len(),
+                            ds.num_entries
+                        ));
+                    }
+                    let kept_rows: Vec<usize> = cat_col
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(row, &val)| (val == state_idx).then_some(row))
+                        .collect();
+                    let ds_obs_set: HashSet<String> = ds.observables.iter().cloned().collect();
+                    let mut used_obs = HashSet::new();
+                    for f in physics_factors {
+                        let mut vp = HashSet::new();
+                        let mut vf = HashSet::new();
+                        collect_used_observables(
+                            self.graph,
+                            f,
+                            &ds_obs_set,
+                            &mut used_obs,
+                            &mut vp,
+                            &mut vf,
+                        );
+                    }
+                    let keep_col_indices: Vec<usize> = if used_obs.is_empty() {
+                        (0..ds.observables.len()).collect()
+                    } else {
+                        ds.observables
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(ci, o)| used_obs.contains(o).then_some(ci))
+                            .collect()
+                    };
+                    let obs_names: Vec<String> = keep_col_indices
+                        .iter()
+                        .map(|&ci| ds.observables[ci].clone())
+                        .collect();
+                    let mut cols = Vec::with_capacity(keep_col_indices.len());
+                    for &ci in &keep_col_indices {
+                        let src = &ds.columns[ci];
+                        let mut col = Vec::with_capacity(kept_rows.len());
+                        for &r in &kept_rows {
+                            col.push(src[r]);
+                        }
+                        cols.push(col);
+                    }
+                    let mut sub = UnbinnedDataset::from_columns(obs_names, cols)?;
+                    if let Some(ws) = &ds.weights {
+                        let sub_w: Vec<f64> = kept_rows.iter().map(|&r| ws[r]).collect();
+                        sub = sub.with_weights(sub_w)?;
+                    }
+                    return Ok(OwnedChannelData::Unbinned(sub));
+                }
+
+                // Fallback: look for per-channel dataset/data_hist matching channel label.
+                if let Some(found) = self.find_per_channel_dataset(&ds.name, ch_label)? {
+                    return Ok(found);
+                }
+                if n_channels == 1 {
+                    return Ok(OwnedChannelData::Unbinned(dataset_def_to_unbinned(ds)?));
+                }
+                Err(format!(
+                    "simultaneous dataset '{}' does not contain index category column '{}' and no per-channel dataset found for '{}'",
+                    ds.name, index_cat, ch_label
+                ))
+            }
+            SelectedData::Binned(dh) => {
+                if let Some(found) = self.find_per_channel_dataset(&dh.name, ch_label)? {
+                    return Ok(found);
+                }
+                if n_channels == 1 {
+                    return Ok(OwnedChannelData::Binned(datahist_def_to_binned(dh)?));
+                }
+                Err(format!(
+                    "cannot split single RooDataHist '{}' across {n_channels} simultaneous channels (missing per-channel data for '{ch_label}')",
+                    dh.name
+                ))
+            }
+        }
+    }
+
+    fn find_per_channel_dataset(
+        &self,
+        base_name: &str,
+        ch_label: &str,
+    ) -> Result<Option<OwnedChannelData>, String> {
+        let candidates = [
+            format!("{base_name}_{ch_label}"),
+            format!("data_obs_{ch_label}"),
+            format!("data_{ch_label}"),
+            ch_label.to_string(),
+        ];
+        for cand in &candidates {
+            if let Some(ds) = self.graph.dataset(cand) {
+                return Ok(Some(OwnedChannelData::Unbinned(dataset_def_to_unbinned(
+                    ds,
+                )?)));
+            }
+            if let Some(dh) = self.graph.datahist(cand) {
+                return Ok(Some(OwnedChannelData::Binned(datahist_def_to_binned(dh)?)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn compile_single_channel_factors(
+        &mut self,
+        ch_name: &str,
+        physics_factors: &[String],
+        selected_data: &SelectedData<'a>,
+        _top_obs_names: &HashSet<String>,
+    ) -> Result<(), String> {
+        match selected_data {
+            SelectedData::Unbinned(ds) => {
+                let unb = dataset_def_to_unbinned(ds)?;
+                self.compile_unbinned_channel(ch_name, physics_factors, unb)
+            }
+            SelectedData::Binned(dh) => {
+                let bin = datahist_def_to_binned(dh)?;
+                self.compile_binned_channel(ch_name, physics_factors, bin)
+            }
+        }
+    }
+
+    fn build_obs_ctx(&self, obs_names: &[String]) -> Result<ChannelObsContext, String> {
+        let mut obs_map = HashMap::with_capacity(obs_names.len());
+        let mut obs_bounds = Vec::with_capacity(obs_names.len());
+        for (idx, oname) in obs_names.iter().enumerate() {
+            obs_map.insert(oname.clone(), idx);
+            let bounds = if let Some(var) = self.vars.get(oname) {
+                if !var.min.is_finite()
+                    || !var.max.is_finite()
+                    || var.min <= -UNBOUNDED_SENTINEL
+                    || var.max >= UNBOUNDED_SENTINEL
+                    || var.max <= var.min
+                {
+                    return Err(format!(
+                        "observable '{oname}' requires finite domain bounds [min, max] with min < max, got [{}, {}]",
+                        var.min, var.max
+                    ));
+                }
+                (var.min, var.max)
+            } else {
+                return Err(format!(
+                    "observable '{oname}' not found in workspace '{}'",
+                    self.graph.name
+                ));
+            };
+            obs_bounds.push(bounds);
+        }
+        Ok(ChannelObsContext {
+            obs_map,
+            obs_bounds,
+        })
+    }
+
+    fn compile_unbinned_channel(
+        &mut self,
+        ch_name: &str,
+        physics_factors: &[String],
+        data: UnbinnedDataset,
+    ) -> Result<(), String> {
+        let obs_names = data.observable_names.clone();
+        let obs_ctx = self.build_obs_ctx(&obs_names)?;
+        let domain = obs_ctx.obs_bounds.clone();
+        let channel_idx = self.model.channels.len();
+
+        let (components, extended) = self.lower_channel_components(
+            channel_idx,
+            physics_factors,
+            &obs_ctx,
+            false,
+            None,
+        )?;
+
+        self.model.add_channel(ParametricChannel::Unbinned {
+            name: ch_name.to_string(),
+            observables: obs_names,
+            domain,
+            components,
+            data,
+            masked: false,
+            extended,
+        })?;
+        Ok(())
+    }
+
+    fn compile_binned_channel(
+        &mut self,
+        ch_name: &str,
+        physics_factors: &[String],
+        data: BinnedParametricData,
+    ) -> Result<(), String> {
+        let obs_name = data.observable_name.clone();
+        let bin_edges = data.bin_edges.clone();
+        let lo = bin_edges
+            .first()
+            .copied()
+            .ok_or_else(|| format!("channel '{ch_name}': empty bin_edges"))?;
+        let hi = bin_edges
+            .last()
+            .copied()
+            .ok_or_else(|| format!("channel '{ch_name}': empty bin_edges"))?;
+        let mut obs_map = HashMap::new();
+        obs_map.insert(obs_name.clone(), 0);
+        let obs_ctx = ChannelObsContext {
+            obs_map,
+            obs_bounds: vec![(lo, hi)],
+        };
+        let channel_idx = self.model.channels.len();
+
+        let (mut components, extended) = self.lower_channel_components(
+            channel_idx,
+            physics_factors,
+            &obs_ctx,
+            true,
+            Some(&bin_edges),
+        )?;
+
+        // For non-extended binned shape fits, scale single component by observed total count.
+        if !extended && components.len() == 1 {
+            components[0].yield_ref = ParamRef::Const(data.total_count().max(1.0));
+        }
+
+        self.model.add_channel(ParametricChannel::BinnedParametric {
+            name: ch_name.to_string(),
+            observable: obs_name,
+            bin_edges,
+            components,
+            data,
+            masked: false,
+        })?;
+        Ok(())
+    }
+
+    /// Lower a channel's physics PDF(s) into `(components, extended)`, registering any
+    /// `RooMultiPdf` discrete slots at `(channel_idx, component_idx)`.
+    fn lower_channel_components(
+        &mut self,
+        channel_idx: usize,
+        physics_factors: &[String],
+        obs_ctx: &ChannelObsContext,
+        unwrap_shape_bin: bool,
+        expected_edges: Option<&[f64]>,
+    ) -> Result<(Vec<ParamComponent>, bool), String> {
+        if physics_factors.len() > 1 {
+            // Multiple physics factors at channel top level -> combine via factorized ProdPdf.
+            let mut factors = Vec::with_capacity(physics_factors.len());
+            for f in physics_factors {
+                let mut vp = Vec::new();
+                let pdf = self.lower_pdf_node(f, obs_ctx, &mut vp)?;
+                factors.push(ProdFactor {
+                    pdf,
+                    conditional_obs: None,
+                });
+            }
+            let prod = Pdf::Prod(ProdPdf::new(factors));
+            let comp = ParamComponent {
+                name: physics_factors.join("_x_"),
+                pdf: maybe_unwrap_psb(prod, unwrap_shape_bin),
+                yield_ref: ParamRef::Const(1.0),
+                is_signal: false,
+            };
+            return Ok((vec![comp], false));
+        }
+
+        let root_name = &physics_factors[0];
+        let Some(root_def) = self.graph.pdf(root_name) else {
+            return Err(format!("channel PDF '{root_name}' not found in workspace"));
+        };
+
+        match root_def {
+            RooPdfDef::AddPdf {
+                pdfs,
+                coeffs,
+                extended: true,
+                ..
+            } => {
+                if pdfs.is_empty() {
+                    return Err(format!("extended RooAddPdf '{root_name}' has no components"));
+                }
+                let mut components = Vec::with_capacity(pdfs.len());
+                if coeffs.is_empty() {
+                    // All children must be extendable (ExtendPdf).
+                    for child_name in pdfs {
+                        let comp_idx = components.len();
+                        let comp = self.lower_extendable_component(
+                            channel_idx,
+                            comp_idx,
+                            child_name,
+                            None,
+                            obs_ctx,
+                            unwrap_shape_bin,
+                            expected_edges,
+                        )?;
+                        components.push(comp);
+                    }
+                } else if coeffs.len() == pdfs.len() {
+                    for (child_name, coeff_name) in pdfs.iter().zip(coeffs.iter()) {
+                        let comp_idx = components.len();
+                        let comp = self.lower_extendable_component(
+                            channel_idx,
+                            comp_idx,
+                            child_name,
+                            Some(coeff_name.as_str()),
+                            obs_ctx,
+                            unwrap_shape_bin,
+                            expected_edges,
+                        )?;
+                        components.push(comp);
+                    }
+                } else {
+                    return Err(format!(
+                        "extended RooAddPdf '{root_name}' has {} PDFs and {} coefficients",
+                        pdfs.len(),
+                        coeffs.len()
+                    ));
+                }
+                Ok((components, true))
+            }
+            RooPdfDef::ExtendPdf { pdf, norm } => {
+                let comp = self.lower_extendable_component(
+                    channel_idx,
+                    0,
+                    pdf,
+                    Some(norm.as_str()),
+                    obs_ctx,
+                    unwrap_shape_bin,
+                    expected_edges,
+                )?;
+                Ok((vec![comp], true))
+            }
+            RooPdfDef::MultiPdf { .. } => {
+                let comp = self.lower_multipdf_component(
+                    channel_idx,
+                    0,
+                    root_name,
+                    ParamRef::Const(1.0),
+                    obs_ctx,
+                    unwrap_shape_bin,
+                )?;
+                Ok((vec![comp], false))
+            }
+            _ => {
+                let mut vp = Vec::new();
+                let pdf = self.lower_pdf_node(root_name, obs_ctx, &mut vp)?;
+                let pdf = maybe_unwrap_psb(pdf, unwrap_shape_bin);
+                let is_sig = self.infer_is_signal(root_name, &ParamRef::Const(1.0));
+                Ok((
+                    vec![ParamComponent {
+                        name: root_name.clone(),
+                        pdf,
+                        yield_ref: ParamRef::Const(1.0),
+                        is_signal: is_sig,
+                    }],
+                    false,
+                ))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_extendable_component(
+        &mut self,
+        channel_idx: usize,
+        component_idx: usize,
+        pdf_name: &str,
+        explicit_norm: Option<&str>,
+        obs_ctx: &ChannelObsContext,
+        unwrap_shape_bin: bool,
+        _expected_edges: Option<&[f64]>,
+    ) -> Result<ParamComponent, String> {
+        let Some(def) = self.graph.pdf(pdf_name) else {
+            return Err(format!("component PDF '{pdf_name}' not found in workspace"));
+        };
+
+        match def {
+            RooPdfDef::ExtendPdf { pdf: inner, norm } => {
+                let mut vf = Vec::new();
+                let yield_ref = match explicit_norm {
+                    Some(outer_norm) => {
+                        let e1 = self.resolve_to_expr(outer_norm, obs_ctx, &mut vf)?;
+                        let e2 = self.resolve_to_expr(norm, obs_ctx, &mut vf)?;
+                        lower_product(vec![e1, e2]).into_param_ref()
+                    }
+                    None => self.resolve_param_ref(norm, obs_ctx, &mut vf)?,
+                };
+                if matches!(self.graph.pdf(inner), Some(RooPdfDef::MultiPdf { .. })) {
+                    return self.lower_multipdf_component(
+                        channel_idx,
+                        component_idx,
+                        inner,
+                        yield_ref,
+                        obs_ctx,
+                        unwrap_shape_bin,
+                    );
+                }
+                let mut vp = Vec::new();
+                let pdf = maybe_unwrap_psb(
+                    self.lower_pdf_node(inner, obs_ctx, &mut vp)?,
+                    unwrap_shape_bin,
+                );
+                let is_signal = self.infer_is_signal(pdf_name, &yield_ref)
+                    || self.infer_is_signal(inner, &yield_ref);
+                Ok(ParamComponent {
+                    name: pdf_name.to_string(),
+                    pdf,
+                    yield_ref,
+                    is_signal,
+                })
+            }
+            RooPdfDef::MultiPdf { .. } => {
+                let yield_ref = match explicit_norm {
+                    Some(n) => {
+                        let mut vf = Vec::new();
+                        self.resolve_param_ref(n, obs_ctx, &mut vf)?
+                    }
+                    None => {
+                        return Err(format!(
+                            "RooMultiPdf '{pdf_name}' used inside extended AddPdf without yield"
+                        ));
+                    }
+                };
+                self.lower_multipdf_component(
+                    channel_idx,
+                    component_idx,
+                    pdf_name,
+                    yield_ref,
+                    obs_ctx,
+                    unwrap_shape_bin,
+                )
+            }
+            _ => {
+                let yield_ref = match explicit_norm {
+                    Some(n) => {
+                        let mut vf = Vec::new();
+                        self.resolve_param_ref(n, obs_ctx, &mut vf)?
+                    }
+                    None => {
+                        return Err(format!(
+                            "PDF '{pdf_name}' inside extended AddPdf is not a RooExtendPdf and has no explicit yield"
+                        ));
+                    }
+                };
+                let mut vp = Vec::new();
+                let pdf = maybe_unwrap_psb(
+                    self.lower_pdf_node(pdf_name, obs_ctx, &mut vp)?,
+                    unwrap_shape_bin,
+                );
+                let is_signal = self.infer_is_signal(pdf_name, &yield_ref);
+                Ok(ParamComponent {
+                    name: pdf_name.to_string(),
+                    pdf,
+                    yield_ref,
+                    is_signal,
+                })
+            }
+        }
+    }
+
+    fn lower_multipdf_component(
+        &mut self,
+        channel_idx: usize,
+        component_idx: usize,
+        pdf_name: &str,
+        yield_ref: ParamRef,
+        obs_ctx: &ChannelObsContext,
+        unwrap_shape_bin: bool,
+    ) -> Result<ParamComponent, String> {
+        let Some(RooPdfDef::MultiPdf {
+            cat,
+            pdfs,
+            correction,
+            per_pdf_corrections,
+        }) = self.graph.pdf(pdf_name)
+        else {
+            return Err(format!("expected RooMultiPdf at '{pdf_name}'"));
+        };
+        if pdfs.is_empty() {
+            return Err(format!("RooMultiPdf '{pdf_name}' has no candidate PDFs"));
+        }
+
+        let default_index = match self.graph.cat(cat) {
+            Some(cdef) => {
+                let pos = cdef
+                    .states
+                    .iter()
+                    .position(|(_, idx)| *idx == cdef.index)
+                    .or_else(|| usize::try_from(cdef.index).ok())
+                    .unwrap_or(0);
+                if pos < pdfs.len() {
+                    pos
+                } else {
+                    self.warnings.push(format!(
+                        "RooMultiPdf '{pdf_name}' category '{cat}' index {} out of range 0..{}; defaulting to 0",
+                        cdef.index,
+                        pdfs.len()
+                    ));
+                    0
+                }
+            }
+            None => 0,
+        };
+
+        let mut candidates = Vec::with_capacity(pdfs.len());
+        for (k, cand_name) in pdfs.iter().enumerate() {
+            let (cand_pdf, cand_yield) = match self.graph.pdf(cand_name) {
+                Some(RooPdfDef::ExtendPdf { pdf: inner, norm }) => {
+                    let mut vp = Vec::new();
+                    let p = maybe_unwrap_psb(
+                        self.lower_pdf_node(inner, obs_ctx, &mut vp)?,
+                        unwrap_shape_bin,
+                    );
+                    let mut vf = Vec::new();
+                    let y = self.resolve_param_ref(norm, obs_ctx, &mut vf)?;
+                    (p, Some(y))
+                }
+                _ => {
+                    let mut vp = Vec::new();
+                    let p = maybe_unwrap_psb(
+                        self.lower_pdf_node(cand_name, obs_ctx, &mut vp)?,
+                        unwrap_shape_bin,
+                    );
+                    (p, None)
+                }
+            };
+            candidates.push(CompiledCandidate {
+                name: cand_name.clone(),
+                pdf: cand_pdf,
+                yield_ref: cand_yield,
+                n_params: per_pdf_corrections.get(k).copied(),
+                own_params: Vec::new(), // populated after all channels are compiled
+            });
+        }
+
+        let active_pdf = candidates[default_index].pdf.clone();
+        let active_yield = candidates[default_index]
+            .yield_ref
+            .clone()
+            .unwrap_or(yield_ref);
+
+        self.discrete_slots.push(CompiledDiscreteSlot {
+            index_name: cat.clone(),
+            channel_idx,
+            component_idx,
+            correction: *correction,
+            candidates,
+            default_index,
+        });
+        self.model.discrete_indices.push((cat.clone(), default_index));
+
+        let is_signal = self.infer_is_signal(pdf_name, &active_yield);
+        Ok(ParamComponent {
+            name: pdf_name.to_string(),
+            pdf: active_pdf,
+            yield_ref: active_yield,
+            is_signal,
+        })
+    }
+
+    fn infer_is_signal(&self, name: &str, yield_ref: &ParamRef) -> bool {
+        let mut p_indices = Vec::new();
+        yield_ref.collect_params(&mut p_indices);
+        for idx in p_indices {
+            if let Some(pname) = self.model.names.get(idx) {
+                if self.is_poi_name(pname) {
+                    return true;
+                }
+            }
+        }
+        let lower = name.to_ascii_lowercase();
+        lower.starts_with("shapesig_") || lower.starts_with("sig_") || lower == "sig" || lower == "signal"
+    }
+
+    // -------------------------------------------------------------------------
+    // All 23 RooPdfDef Variants Lowering
+    // -------------------------------------------------------------------------
+
+    fn obs_idx_of(&self, name: &str, obs_ctx: &ChannelObsContext, pdf_name: &str) -> Result<usize, String> {
+        obs_ctx.obs_map.get(name).copied().ok_or_else(|| {
+            format!(
+                "PDF '{pdf_name}' observable '{name}' is not present in channel observables {:?}",
+                obs_ctx.obs_map.keys().collect::<Vec<_>>()
+            )
+        })
+    }
+
+    fn lower_pdf_node(
+        &mut self,
+        pdf_name: &str,
+        obs_ctx: &ChannelObsContext,
+        visiting_pdfs: &mut Vec<String>,
+    ) -> Result<Pdf, String> {
+        if visiting_pdfs.iter().any(|v| v == pdf_name) {
+            let chain = visiting_pdfs
+                .iter()
+                .cloned()
+                .chain(std::iter::once(pdf_name.to_string()))
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            return Err(format!("cyclic PDF reference detected: {chain}"));
+        }
+        let Some(def) = self.graph.pdf(pdf_name) else {
+            return Err(format!(
+                "PDF '{pdf_name}' not found in workspace '{}'",
+                self.graph.name
+            ));
+        };
+
+        visiting_pdfs.push(pdf_name.to_string());
+        let res = self.lower_pdf_def(pdf_name, def, obs_ctx, visiting_pdfs);
+        visiting_pdfs.pop();
+        res
+    }
+
+    fn lower_pdf_def(
+        &mut self,
+        pdf_name: &str,
+        def: &RooPdfDef,
+        obs_ctx: &ChannelObsContext,
+        visiting_pdfs: &mut Vec<String>,
+    ) -> Result<Pdf, String> {
+        let mut vf = Vec::new();
+        match def {
+            RooPdfDef::Gaussian { x, mean, sigma } => {
+                let obs_idx = self.obs_idx_of(x, obs_ctx, pdf_name)?;
+                let mean = self.resolve_param_ref(mean, obs_ctx, &mut vf)?;
+                let sigma = self.resolve_param_ref(sigma, obs_ctx, &mut vf)?;
+                Ok(Pdf::Gaussian(Gaussian {
+                    obs_idx,
+                    mean,
+                    sigma,
+                }))
+            }
+            RooPdfDef::CrystalBall {
+                x,
+                mean,
+                sigma,
+                alpha,
+                n,
+            } => {
+                let obs_idx = self.obs_idx_of(x, obs_ctx, pdf_name)?;
+                let mean = self.resolve_param_ref(mean, obs_ctx, &mut vf)?;
+                let sigma = self.resolve_param_ref(sigma, obs_ctx, &mut vf)?;
+                let alpha = self.resolve_param_ref(alpha, obs_ctx, &mut vf)?;
+                let n = self.resolve_param_ref(n, obs_ctx, &mut vf)?;
+                Ok(Pdf::CrystalBall(CrystalBall {
+                    obs_idx,
+                    mean,
+                    sigma,
+                    alpha,
+                    n,
+                }))
+            }
+            RooPdfDef::DoubleCrystalBall {
+                x,
+                mean,
+                sigma,
+                sigma_r,
+                alpha_l,
+                n_l,
+                alpha_r,
+                n_r,
+            } => {
+                let obs_idx = self.obs_idx_of(x, obs_ctx, pdf_name)?;
+                let mean_r = self.resolve_param_ref(mean, obs_ctx, &mut vf)?;
+                let sigma_l_r = self.resolve_param_ref(sigma, obs_ctx, &mut vf)?;
+                let al_r = self.resolve_param_ref(alpha_l, obs_ctx, &mut vf)?;
+                let nl_r = self.resolve_param_ref(n_l, obs_ctx, &mut vf)?;
+                let ar_r = self.resolve_param_ref(alpha_r, obs_ctx, &mut vf)?;
+                let nr_r = self.resolve_param_ref(n_r, obs_ctx, &mut vf)?;
+                let asym_sigma_r = match sigma_r {
+                    Some(sr) if sr != sigma => Some(self.resolve_param_ref(sr, obs_ctx, &mut vf)?),
+                    _ => None,
+                };
+                if let Some(sr_r) = asym_sigma_r {
+                    if sr_r != sigma_l_r {
+                        return build_asymmetric_dcb_pdf(
+                            obs_idx, mean_r, sigma_l_r, sr_r, al_r, nl_r, ar_r, nr_r,
+                        );
+                    }
+                }
+                Ok(Pdf::DoubleCrystalBall(DoubleCrystalBall {
+                    obs_idx,
+                    mean: mean_r,
+                    sigma: sigma_l_r,
+                    alpha_l: al_r,
+                    n_l: nl_r,
+                    alpha_r: ar_r,
+                    n_r: nr_r,
+                }))
+            }
+            RooPdfDef::Voigtian {
+                x,
+                mean,
+                width,
+                sigma,
+            } => {
+                let obs_idx = self.obs_idx_of(x, obs_ctx, pdf_name)?;
+                let mean = self.resolve_param_ref(mean, obs_ctx, &mut vf)?;
+                let width = self.resolve_param_ref(width, obs_ctx, &mut vf)?;
+                let sigma = self.resolve_param_ref(sigma, obs_ctx, &mut vf)?;
+                Ok(Pdf::Voigtian(Voigtian {
+                    obs_idx,
+                    mean,
+                    width,
+                    sigma,
+                }))
+            }
+            RooPdfDef::BreitWigner { x, mean, width } => {
+                let obs_idx = self.obs_idx_of(x, obs_ctx, pdf_name)?;
+                let mean = self.resolve_param_ref(mean, obs_ctx, &mut vf)?;
+                let width = self.resolve_param_ref(width, obs_ctx, &mut vf)?;
+                Ok(Pdf::BreitWigner(BreitWigner {
+                    obs_idx,
+                    mean,
+                    width,
+                }))
+            }
+            RooPdfDef::Landau { x, mean, sigma } => {
+                let obs_idx = self.obs_idx_of(x, obs_ctx, pdf_name)?;
+                let mpv = self.resolve_param_ref(mean, obs_ctx, &mut vf)?;
+                let sigma = self.resolve_param_ref(sigma, obs_ctx, &mut vf)?;
+                Ok(Pdf::Landau(Landau {
+                    obs_idx,
+                    mpv,
+                    sigma,
+                }))
+            }
+            RooPdfDef::Argus { x, m0, c, p } => {
+                let obs_idx = self.obs_idx_of(x, obs_ctx, pdf_name)?;
+                let m0 = self.resolve_param_ref(m0, obs_ctx, &mut vf)?;
+                let c = self.resolve_param_ref(c, obs_ctx, &mut vf)?;
+                let p = self.resolve_param_ref(p, obs_ctx, &mut vf)?;
+                Ok(Pdf::Argus(Argus { obs_idx, m0, c, p }))
+            }
+            RooPdfDef::Exponential { x, lambda, negate } => {
+                let obs_idx = self.obs_idx_of(x, obs_ctx, pdf_name)?;
+                let lam = self.resolve_param_ref(lambda, obs_ctx, &mut vf)?;
+                let lam = if *negate { negate_param_ref(lam) } else { lam };
+                Ok(Pdf::Exponential(Exponential {
+                    obs_idx,
+                    lambda: lam,
+                }))
+            }
+            RooPdfDef::SumExp { x, terms } => {
+                let obs_idx = self.obs_idx_of(x, obs_ctx, pdf_name)?;
+                let mut lowered = Vec::with_capacity(terms.len());
+                for (c, l) in terms {
+                    let cr = self.resolve_param_ref(c, obs_ctx, &mut vf)?;
+                    let lr = self.resolve_param_ref(l, obs_ctx, &mut vf)?;
+                    lowered.push((cr, lr));
+                }
+                Ok(Pdf::SumExp(SumExp {
+                    obs_idx,
+                    terms: lowered,
+                }))
+            }
+            RooPdfDef::PowerLaw { x, exponent } => {
+                let obs_idx = self.obs_idx_of(x, obs_ctx, pdf_name)?;
+                let alpha = self.resolve_param_ref(exponent, obs_ctx, &mut vf)?;
+                Ok(Pdf::PowerLaw(PowerLaw { obs_idx, alpha }))
+            }
+            RooPdfDef::Laurent { x, terms } => {
+                let obs_idx = self.obs_idx_of(x, obs_ctx, pdf_name)?;
+                let mut coeffs = Vec::with_capacity(terms.len());
+                let mut powers = Vec::with_capacity(terms.len());
+                for (c, p) in terms {
+                    coeffs.push(self.resolve_param_ref(c, obs_ctx, &mut vf)?);
+                    powers.push(*p);
+                }
+                Ok(Pdf::Laurent(Laurent {
+                    obs_idx,
+                    coeffs,
+                    powers,
+                }))
+            }
+            RooPdfDef::Dijet { x, sqrt_s, params } => {
+                let obs_idx = self.obs_idx_of(x, obs_ctx, pdf_name)?;
+                let mut p_refs = Vec::with_capacity(params.len());
+                for p in params {
+                    p_refs.push(self.resolve_param_ref(p, obs_ctx, &mut vf)?);
+                }
+                Ok(Pdf::Dijet(Dijet {
+                    obs_idx,
+                    sqrt_s: *sqrt_s,
+                    params: p_refs,
+                }))
+            }
+            RooPdfDef::Bernstein {
+                x,
+                coeffs,
+                xmin,
+                xmax,
+                squared,
+                implicit_c0,
+            } => {
+                let obs_idx = self.obs_idx_of(x, obs_ctx, pdf_name)?;
+                let (def_min, def_max) = obs_ctx
+                    .obs_bounds
+                    .get(obs_idx)
+                    .copied()
+                    .ok_or_else(|| format!("Bernstein '{pdf_name}' missing observable bounds"))?;
+                let x_min = xmin.unwrap_or(def_min);
+                let x_max = xmax.unwrap_or(def_max);
+                let mut c_refs = Vec::with_capacity(coeffs.len() + usize::from(*implicit_c0));
+                if *implicit_c0 {
+                    c_refs.push(ParamRef::Const(1.0));
+                }
+                for c in coeffs {
+                    c_refs.push(self.resolve_param_ref(c, obs_ctx, &mut vf)?);
+                }
+                Ok(Pdf::Bernstein(Bernstein {
+                    obs_idx,
+                    x_min,
+                    x_max,
+                    coeffs: c_refs,
+                    squared_coeffs: *squared,
+                }))
+            }
+            RooPdfDef::Chebychev { x, coeffs } => {
+                let obs_idx = self.obs_idx_of(x, obs_ctx, pdf_name)?;
+                let (x_min, x_max) = obs_ctx
+                    .obs_bounds
+                    .get(obs_idx)
+                    .copied()
+                    .ok_or_else(|| format!("Chebychev '{pdf_name}' missing observable bounds"))?;
+                let mut c_refs = Vec::with_capacity(coeffs.len());
+                for c in coeffs {
+                    c_refs.push(self.resolve_param_ref(c, obs_ctx, &mut vf)?);
+                }
+                Ok(Pdf::Chebychev(Chebychev {
+                    obs_idx,
+                    x_min,
+                    x_max,
+                    coeffs: c_refs,
+                }))
+            }
+            RooPdfDef::Polynomial {
+                x,
+                coeffs,
+                lowest_order,
+            } => {
+                let obs_idx = self.obs_idx_of(x, obs_ctx, pdf_name)?;
+                let mut c_refs = Vec::with_capacity(coeffs.len());
+                for c in coeffs {
+                    c_refs.push(self.resolve_param_ref(c, obs_ctx, &mut vf)?);
+                }
+                build_polynomial_pdf(obs_idx, c_refs, *lowest_order)
+            }
+            RooPdfDef::GenericPdf {
+                formula,
+                dependents,
+            } => {
+                let mut eff_deps = dependents.clone();
+                let mut known = self.known_symbols.clone();
+                for o in obs_ctx.obs_map.keys() {
+                    known.insert(o.clone());
+                }
+                let rewritten = rewrite_roofit_formula(formula, &mut eff_deps, &known)
+                    .map_err(|e| format!("GenericPdf '{pdf_name}': {e}"))?;
+                let mut bindings = Vec::with_capacity(eff_deps.len());
+                for dep in &eff_deps {
+                    if let Some(&oi) = obs_ctx.obs_map.get(dep) {
+                        bindings.push(GenericArg::Obs(oi));
+                    } else {
+                        let pr = self.resolve_param_ref(dep, obs_ctx, &mut vf)?;
+                        bindings.push(GenericArg::Param(pr));
+                    }
+                }
+                let gp = GenericPdf::from_str(&rewritten, bindings).map_err(|e| {
+                    format!("GenericPdf '{pdf_name}' ('{formula}' -> '{rewritten}'): {e}")
+                })?;
+                Ok(Pdf::Generic(gp))
+            }
+            RooPdfDef::HistPdf {
+                observables,
+                data_hist,
+                interpolation_order,
+            } => {
+                if observables.len() != 1 {
+                    return Err(format!(
+                        "HistPdf '{pdf_name}' has {} observables; only 1D HistPdf is supported",
+                        observables.len()
+                    ));
+                }
+                let obs_idx = self.obs_idx_of(&observables[0], obs_ctx, pdf_name)?;
+                let dh = self.graph.datahist(data_hist).ok_or_else(|| {
+                    format!(
+                        "HistPdf '{pdf_name}' references missing RooDataHist '{data_hist}'"
+                    )
+                })?;
+                if dh.bin_edges.is_empty() {
+                    return Err(format!(
+                        "HistPdf '{pdf_name}' RooDataHist '{data_hist}' has no bin edges"
+                    ));
+                }
+                let interpolation = if *interpolation_order <= 0 {
+                    HistInterpolation::PiecewiseConstant
+                } else {
+                    if *interpolation_order > 1 {
+                        self.warnings.push(format!(
+                            "HistPdf '{pdf_name}' interpolation order {} lowered to order-1 linear interpolation",
+                            interpolation_order
+                        ));
+                    }
+                    HistInterpolation::Linear
+                };
+                let hp = HistPdf {
+                    obs_idx,
+                    bin_edges: dh.bin_edges[0].clone(),
+                    bin_contents: dh.weights.clone(),
+                    interpolation,
+                };
+                hp.validate()?;
+                Ok(Pdf::Hist(hp))
+            }
+            RooPdfDef::ParametricShapeBinPdf {
+                pdf: inner_name,
+                observable,
+                bin_edges,
+            } => {
+                let inner_pdf = self.lower_pdf_node(inner_name, obs_ctx, visiting_pdfs)?;
+                let edges = if bin_edges.len() >= 2 {
+                    bin_edges.clone()
+                } else if let Some(var) = self.vars.get(observable) {
+                    var.bins
+                        .as_ref()
+                        .map(|b| b.edges())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let psb = ParametricShapeBinPdf {
+                    pdf: Box::new(inner_pdf),
+                    bin_edges: edges,
+                };
+                psb.validate()?;
+                Ok(Pdf::ParametricShapeBin(psb))
+            }
+            RooPdfDef::ExtendPdf { pdf: inner_name, .. } => {
+                self.lower_pdf_node(inner_name, obs_ctx, visiting_pdfs)
+            }
+            RooPdfDef::AddPdf {
+                pdfs,
+                coeffs,
+                recursive,
+                extended,
+            } => {
+                if pdfs.is_empty() {
+                    return Err(format!("RooAddPdf '{pdf_name}' has no component PDFs"));
+                }
+                let mut lowered_pdfs = Vec::with_capacity(pdfs.len());
+                let mut extracted_ext_yields: Vec<Option<ParamRef>> = Vec::with_capacity(pdfs.len());
+                for child_name in pdfs {
+                    if let Some(RooPdfDef::ExtendPdf { pdf: inner, norm }) =
+                        self.graph.pdf(child_name)
+                    {
+                        lowered_pdfs.push(self.lower_pdf_node(inner, obs_ctx, visiting_pdfs)?);
+                        extracted_ext_yields
+                            .push(Some(self.resolve_param_ref(norm, obs_ctx, &mut vf)?));
+                    } else {
+                        lowered_pdfs.push(self.lower_pdf_node(child_name, obs_ctx, visiting_pdfs)?);
+                        extracted_ext_yields.push(None);
+                    }
+                }
+
+                if *extended {
+                    let yield_refs: Vec<ParamRef> = if coeffs.is_empty() {
+                        extracted_ext_yields
+                            .into_iter()
+                            .enumerate()
+                            .map(|(k, opt)| {
+                                opt.ok_or_else(|| {
+                                    format!(
+                                        "extended AddPdf '{pdf_name}' component '{}' has no yield",
+                                        pdfs[k]
+                                    )
+                                })
+                            })
+                            .collect::<Result<_, _>>()?
+                    } else if coeffs.len() == pdfs.len() {
+                        let mut out = Vec::with_capacity(coeffs.len());
+                        for c in coeffs {
+                            out.push(self.resolve_param_ref(c, obs_ctx, &mut vf)?);
+                        }
+                        out
+                    } else {
+                        return Err(format!(
+                            "extended AddPdf '{pdf_name}' has {} PDFs and {} coefficients",
+                            pdfs.len(),
+                            coeffs.len()
+                        ));
+                    };
+                    return Ok(Pdf::Add(AddPdf {
+                        pdfs: lowered_pdfs,
+                        coeffs: yield_refs,
+                        mode: AddMode::Extended,
+                    }));
+                }
+
+                // Non-extended AddPdf (fraction mixture).
+                if coeffs.len() + 1 == pdfs.len() {
+                    let mut c_refs = Vec::with_capacity(coeffs.len());
+                    for c in coeffs {
+                        c_refs.push(self.resolve_param_ref(c, obs_ctx, &mut vf)?);
+                    }
+                    Ok(Pdf::Add(AddPdf {
+                        pdfs: lowered_pdfs,
+                        coeffs: c_refs,
+                        mode: AddMode::Fractions {
+                            recursive: *recursive,
+                        },
+                    }))
+                } else if coeffs.len() == pdfs.len() && *recursive {
+                    // ROOT 6 serializes recursive RooAddPdf with N pre-expanded RooRecursiveFraction
+                    // entries in `_coefList` whose weights already sum to 1. Dropping the last entry
+                    // and combining non-recursively recovers w_{N-1} = 1 - sum_{k<N-1} w_k identically!
+                    let has_rec_func = coeffs
+                        .iter()
+                        .any(|c| matches!(self.graph.func(c), Some(RooFuncDef::RecursiveFraction(_))));
+                    let mut c_refs = Vec::with_capacity(pdfs.len() - 1);
+                    for c in coeffs.iter().take(pdfs.len() - 1) {
+                        c_refs.push(self.resolve_param_ref(c, obs_ctx, &mut vf)?);
+                    }
+                    Ok(Pdf::Add(AddPdf {
+                        pdfs: lowered_pdfs,
+                        coeffs: c_refs,
+                        mode: AddMode::Fractions {
+                            recursive: !has_rec_func,
+                        },
+                    }))
+                } else if coeffs.len() == pdfs.len() {
+                    // Non-recursive N coeffs for N PDFs -> normalize by sum of coeffs (Extended mode).
+                    let mut c_refs = Vec::with_capacity(coeffs.len());
+                    for c in coeffs {
+                        c_refs.push(self.resolve_param_ref(c, obs_ctx, &mut vf)?);
+                    }
+                    Ok(Pdf::Add(AddPdf {
+                        pdfs: lowered_pdfs,
+                        coeffs: c_refs,
+                        mode: AddMode::Extended,
+                    }))
+                } else {
+                    Err(format!(
+                        "AddPdf '{pdf_name}' has {} PDFs and {} coefficients",
+                        pdfs.len(),
+                        coeffs.len()
+                    ))
+                }
+            }
+            RooPdfDef::ProdPdf {
+                pdfs,
+                conditional_obs,
+            } => {
+                let physics_obs: HashSet<String> = obs_ctx.obs_map.keys().cloned().collect();
+                let cond_map: HashMap<&str, &[String]> = conditional_obs
+                    .iter()
+                    .map(|(p, obs)| (p.as_str(), obs.as_slice()))
+                    .collect();
+                let mut factors = Vec::new();
+                for child_name in pdfs {
+                    if !cond_map.contains_key(child_name.as_str())
+                        && self.is_constraint_pdf(child_name, &physics_obs)
+                    {
+                        self.extract_constraint_pdf(child_name)?;
+                        continue;
+                    }
+                    if let Some(RooPdfDef::ProdPdf { pdfs: inner, .. }) = self.graph.pdf(child_name)
+                    {
+                        if inner.is_empty() {
+                            continue;
+                        }
+                    }
+                    let child_pdf = self.lower_pdf_node(child_name, obs_ctx, visiting_pdfs)?;
+                    let cobs = if let Some(obs_list) = cond_map.get(child_name.as_str()) {
+                        let mut idxs = Vec::with_capacity(obs_list.len());
+                        for o in *obs_list {
+                            idxs.push(self.obs_idx_of(o, obs_ctx, pdf_name)?);
+                        }
+                        Some(idxs)
+                    } else {
+                        None
+                    };
+                    factors.push(ProdFactor {
+                        pdf: child_pdf,
+                        conditional_obs: cobs,
+                    });
+                }
+                if factors.is_empty() {
+                    return Err(format!(
+                        "ProdPdf '{pdf_name}' has no physics PDF factors after constraint extraction"
+                    ));
+                }
+                if factors.len() == 1 && factors[0].conditional_obs.is_none() {
+                    return Ok(factors.remove(0).pdf);
+                }
+                Ok(Pdf::Prod(ProdPdf::new(factors)))
+            }
+            RooPdfDef::MultiPdf { cat, pdfs, .. } => {
+                // Nested MultiPdf inside a shape combinator: lower its active default candidate
+                // and emit a warning (top-level / component MultiPdfs produce CompiledDiscreteSlots).
+                if pdfs.is_empty() {
+                    return Err(format!("RooMultiPdf '{pdf_name}' has no candidates"));
+                }
+                let active_idx = self
+                    .graph
+                    .cat(cat)
+                    .and_then(|c| {
+                        c.states
+                            .iter()
+                            .position(|(_, i)| *i == c.index)
+                            .or_else(|| usize::try_from(c.index).ok())
+                    })
+                    .filter(|&i| i < pdfs.len())
+                    .unwrap_or(0);
+                self.warnings.push(format!(
+                    "nested RooMultiPdf '{pdf_name}' lowered using active candidate '{}' (index {active_idx})",
+                    pdfs[active_idx]
+                ));
+                self.lower_pdf_node(&pdfs[active_idx], obs_ctx, visiting_pdfs)
+            }
+            RooPdfDef::Simultaneous { .. } => Err(format!(
+                "nested RooSimultaneous '{pdf_name}' inside a channel PDF is not supported"
+            )),
+            RooPdfDef::Unsupported {
+                class_name,
+                servers,
+            } => Err(format!(
+                "unsupported RooFit PDF '{pdf_name}' of C++ class '{class_name}' (servers: {:?})",
+                servers
+            )),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Finalization: POIs, Discrete Slot `own_params`, Inactive Freezing
+    // -------------------------------------------------------------------------
+
+    fn finalize_pois(&mut self) -> Result<(), String> {
+        let req = self.requested_pois.clone();
+        for pname in req {
+            if let Some(idx) = self.model.index(&pname) {
+                if !self.model.pois.contains(&idx) {
+                    self.model.pois.push(idx);
+                }
+            } else if self.vars.contains_key(&pname) {
+                let idx = self.ensure_param(&pname)?;
+                if !self.model.pois.contains(&idx) {
+                    self.model.pois.push(idx);
+                }
+            } else {
+                return Err(format!(
+                    "requested POI '{pname}' not found in workspace '{}'",
+                    self.graph.name
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(
+        mut self,
+    ) -> Result<(ParametricModel, Vec<CompiledDiscreteSlot>, Vec<String>), String> {
+        finalize_discrete_slots(
+            &mut self.model,
+            &mut self.discrete_slots,
+            &self.originally_constant,
+        );
+        self.model.validate()?;
+        Ok((self.model, self.discrete_slots, self.warnings))
+    }
+}
+
+/// Compute `own_params` for every candidate in `discrete_slots` and mark exclusive parameters of
+/// inactive candidates as constant on `model` so direct fits have strictly positive-definite Hessians.
+fn finalize_discrete_slots(
+    model: &mut ParametricModel,
+    discrete_slots: &mut [CompiledDiscreteSlot],
+    originally_constant: &HashSet<usize>,
+) {
+    if discrete_slots.is_empty() {
+        return;
+    }
+
+    // 1. Collect parameters used anywhere OUTSIDE MultiPdf candidate PDFs (shared params).
+    let slot_locs: HashSet<(usize, usize)> = discrete_slots
+        .iter()
+        .map(|s| (s.channel_idx, s.component_idx))
+        .collect();
+
+    let mut shared = HashSet::new();
+    for &p in &model.pois {
+        shared.insert(p);
+    }
+    for c in &model.constraints {
+        shared.insert(c.index);
+    }
+    for fc in &model.formula_constraints {
+        for &a in &fc.args {
+            shared.insert(a);
+        }
+    }
+    for (ci, ch) in model.channels.iter().enumerate() {
+        match ch {
+            ParametricChannel::Unbinned { components, .. }
+            | ParametricChannel::BinnedParametric { components, .. } => {
+                for (ki, comp) in components.iter().enumerate() {
+                    let mut tmp = Vec::new();
+                    comp.yield_ref.collect_params(&mut tmp);
+                    if !slot_locs.contains(&(ci, ki)) {
+                        comp.pdf.collect_params(&mut tmp);
+                    }
+                    for p in tmp {
+                        shared.insert(p);
+                    }
+                }
+            }
+            ParametricChannel::BinnedTemplate { param_map, .. } => {
+                for &p in param_map {
+                    shared.insert(p);
+                }
+            }
+        }
+    }
+
+    // 2. Count how many (slot, candidate) branches reference each parameter.
+    let mut cand_param_sets: Vec<Vec<BTreeSet<usize>>> = Vec::with_capacity(discrete_slots.len());
+    let mut usage_count: HashMap<usize, usize> = HashMap::new();
+    for slot in discrete_slots.iter() {
+        let mut slot_sets = Vec::with_capacity(slot.candidates.len());
+        for cand in &slot.candidates {
+            let mut tmp = Vec::new();
+            cand.pdf.collect_params(&mut tmp);
+            if let Some(yr) = &cand.yield_ref {
+                yr.collect_params(&mut tmp);
+            }
+            let set: BTreeSet<usize> = tmp.into_iter().collect();
+            for &p in &set {
+                *usage_count.entry(p).or_insert(0) += 1;
+            }
+            slot_sets.push(set);
+        }
+        cand_param_sets.push(slot_sets);
+    }
+
+    // 3. Assign exclusive non-originally-constant `own_params` and freeze inactive ones on `model`.
+    for (si, slot) in discrete_slots.iter_mut().enumerate() {
+        for (ki, cand) in slot.candidates.iter_mut().enumerate() {
+            let own: Vec<usize> = cand_param_sets[si][ki]
+                .iter()
+                .copied()
+                .filter(|p| {
+                    !shared.contains(p)
+                        && !originally_constant.contains(p)
+                        && usage_count.get(p).copied().unwrap_or(0) == 1
+                })
+                .collect();
+            if ki != slot.default_index {
+                for &p in &own {
+                    if !model.constant.contains(&p) {
+                        model.constant.push(p);
+                    }
+                }
+            }
+            cand.own_params = own;
+        }
+    }
+}
+
+// =============================================================================
+// 6. Helper Builders for Special PDFs & Constraint Recognition
+// =============================================================================
+
+fn maybe_unwrap_psb(pdf: Pdf, unwrap: bool) -> Pdf {
+    if unwrap {
+        if let Pdf::ParametricShapeBin(psb) = pdf {
+            return *psb.pdf;
+        }
+    }
+    pdf
+}
+
+/// Exact asymmetric two-sided Crystal Ball (`RooCrystalBall` with `sigmaL != sigmaR`) lowered as a
+/// differentiable [`GenericPdf`].
+#[allow(clippy::too_many_arguments)]
+fn build_asymmetric_dcb_pdf(
+    obs_idx: usize,
+    mean: ParamRef,
+    sigma_l: ParamRef,
+    sigma_r: ParamRef,
+    alpha_l: ParamRef,
+    n_l: ParamRef,
+    alpha_r: ParamRef,
+    n_r: ParamRef,
+) -> Result<Pdf, String> {
+    let formula = "@0 < @1 ? \
+        (((@0 - @1) / @2) >= -abs(@4) ? \
+            exp(-0.5 * ((@0 - @1) / @2)^2) : \
+            exp(-0.5 * abs(@4)^2) * (1.0 - (abs(@4) / @5) * (abs(@4) + (@0 - @1) / @2))^(-@5)) : \
+        (((@0 - @1) / @3) <= abs(@6) ? \
+            exp(-0.5 * ((@0 - @1) / @3)^2) : \
+            exp(-0.5 * abs(@6)^2) * (1.0 - (abs(@6) / @7) * (abs(@6) - (@0 - @1) / @3))^(-@7))";
+    let bindings = vec![
+        GenericArg::Obs(obs_idx),
+        GenericArg::Param(mean),
+        GenericArg::Param(sigma_l),
+        GenericArg::Param(sigma_r),
+        GenericArg::Param(alpha_l),
+        GenericArg::Param(n_l),
+        GenericArg::Param(alpha_r),
+        GenericArg::Param(n_r),
+    ];
+    Ok(Pdf::Generic(GenericPdf::from_str(formula, bindings)?))
+}
+
+/// Exact `RooPolynomial` lowered as a differentiable [`GenericPdf`]:
+/// - `lowest_order == 0`: $\sum_{k=0}^{m-1} c_k x^k$ (or `1.0` if empty)
+/// - `lowest_order > 0`: $1 + \sum_{k=0}^{m-1} c_k x^{\text{lowest\_order} + k}$
+fn build_polynomial_pdf(
+    obs_idx: usize,
+    coeffs: Vec<ParamRef>,
+    lowest_order: i32,
+) -> Result<Pdf, String> {
+    let mut bindings = Vec::with_capacity(coeffs.len() + 1);
+    bindings.push(GenericArg::Obs(obs_idx));
+    for c in coeffs {
+        bindings.push(GenericArg::Param(c));
+    }
+
+    let n_c = bindings.len() - 1;
+    let base_order = lowest_order.max(0) as usize;
+    let mut terms: Vec<Expr> = Vec::with_capacity(n_c + 1);
+    if base_order > 0 || n_c == 0 {
+        terms.push(Expr::Number(1.0));
+    }
+    for k in 0..n_c {
+        let p = base_order + k;
+        let coeff = Expr::Arg(k + 1);
+        let term = if p == 0 {
+            coeff
+        } else if p == 1 {
+            Expr::Binary('*', Box::new(coeff), Box::new(Expr::Arg(0)))
+        } else {
+            Expr::Binary(
+                '*',
+                Box::new(coeff),
+                Box::new(Expr::Binary(
+                    '^',
+                    Box::new(Expr::Arg(0)),
+                    Box::new(Expr::Number(p as f64)),
+                )),
+            )
+        };
+        terms.push(term);
+    }
+
+    let mut iter = terms.into_iter();
+    let first = iter.next().unwrap_or(Expr::Number(1.0));
+    let expr = iter.fold(first, |acc, t| {
+        Expr::Binary('+', Box::new(acc), Box::new(t))
+    });
+    expr.check()?;
+    Ok(Pdf::Generic(GenericPdf { expr, bindings }))
+}
+
+fn is_bifur_gauss_constraint(formula: &str, dependents: &[String]) -> bool {
+    if dependents.len() != 4 {
+        return false;
+    }
+    let compact: String = formula.chars().filter(|c| !c.is_whitespace()).collect();
+    compact == "exp(-0.5*((@0-@1)/(@0<@1?@2:@3))^2)"
+        || compact == "exp(-0.5*((@0-@1)/(@0<=@1?@2:@3))^2)"
+}
+
+fn is_poisson_constraint(formula: &str, dependents: &[String]) -> bool {
+    if !(dependents.len() == 2 || dependents.len() == 3) {
+        return false;
+    }
+    let compact: String = formula.chars().filter(|c| !c.is_whitespace()).collect();
+    compact == "(@1>0?exp(@1*log(@0/@1)-(@0-@1)):exp(-@0))"
+        || compact == "(@1>0?exp(@1*log((@2*@0)/@1)-((@2*@0)-@1)):exp(-(@2*@0)))"
+}
+
+enum OwnedChannelData {
+    Unbinned(UnbinnedDataset),
+    Binned(BinnedParametricData),
+}
+
+fn dataset_def_to_unbinned(ds: &RooDataSetDef) -> Result<UnbinnedDataset, String> {
+    let mut out = UnbinnedDataset::from_columns(ds.observables.clone(), ds.columns.clone())?;
+    if let Some(ws) = &ds.weights {
+        out = out.with_weights(ws.clone())?;
+    }
+    Ok(out)
+}
+
+fn datahist_def_to_binned(dh: &RooDataHistDef) -> Result<BinnedParametricData, String> {
+    if dh.observables.len() != 1 || dh.bin_edges.len() != 1 {
+        return Err(format!(
+            "RooDataHist '{}' has {} dimensions; BinnedParametric channels require 1D histograms",
+            dh.name,
+            dh.observables.len()
+        ));
+    }
+    let mut out = BinnedParametricData::new(
+        dh.observables[0].clone(),
+        dh.bin_edges[0].clone(),
+        dh.weights.clone(),
+    )?;
+    let has_non_poisson_sumw2 = dh.sumw2.len() == dh.weights.len()
+        && dh
+            .sumw2
+            .iter()
+            .zip(&dh.weights)
+            .any(|(&s2, &w)| (s2 - w).abs() > 1e-9 * (1.0 + w.abs()));
+    if has_non_poisson_sumw2 {
+        out = out.with_sumw2(dh.sumw2.clone())?;
+    }
+    Ok(out)
+}
+
+// =============================================================================
+// 7. Parametric & Hybrid CMS Combine Datacard Compiler
+// =============================================================================
+
+/// Compile a parametric or hybrid CMS Combine `.txt` datacard (`shapes * ch ws.root w:$PROCESS`,
+/// or `.toml`/`.json`/`.hs3` workspace references, optionally mixed with `TH1`/`TH2` binned
+/// template or counting channels!) into a unified runnable [`CompiledWorkspace`].
+///
+/// Matches CMS Combine `ShapeTools.py` + `ModelTools.py` semantics:
+/// - Multiplies datacard `rate` by `<pdf>_norm` (when present in the workspace) and by `r` for
+///   signal processes;
+/// - Wires `lnN` (symmetric & asymmetric via Combine's exact 6th-order smoothstep), `lnU`,
+///   `param` (symmetric & asymmetric bifurcated Gaussian), `rateParam` (scalar & formula),
+///   `extArg`, `flatParam`, `gmN`, `constr`, and `discrete` (`RooMultiPdf` slots);
+/// - Compiles any non-parametric (`TH1`/`TH2` or counting/`FAKE`) channels into a
+///   [`crate::model::Model`] embedded as [`ParametricChannel::BinnedTemplate`] sharing `r` and all
+///   common systematics without double-counting constraints.
+pub fn compile_parametric_datacard(
+    card_path: &Path,
+    mass: &str,
+    opts: &CompileOptions,
+    log: &dyn Fn(&str),
+) -> Result<CompiledWorkspace, String> {
+    let card_path_str = card_path
+        .to_str()
+        .ok_or_else(|| format!("datacard path '{}' is not valid UTF-8", card_path.display()))?;
+    let card = crate::datacard::read(card_path_str).map_err(|e| e.0)?;
+    let base_dir = card_path.parent().unwrap_or_else(|| Path::new(""));
+    let mass_val: Option<f64> = opts.mass.or_else(|| mass.parse::<f64>().ok());
+
+    // 1. Classify channels into parametric (workspace-backed) vs binned/counting.
+    let mut is_param_bin: Vec<bool> = Vec::with_capacity(card.bins.len());
+    for ch in &card.bins {
+        let data_ws = crate::shapes::rule(&card, "data_obs", ch).is_some_and(is_workspace_shapes_line);
+        let proc_ws = card
+            .cells
+            .iter()
+            .filter(|(b, _)| b == ch)
+            .any(|(_, p)| crate::shapes::rule(&card, p, ch).is_some_and(is_workspace_shapes_line));
+        is_param_bin.push(data_ws || proc_ws);
+    }
+
+    let param_bins: Vec<usize> = is_param_bin
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &p)| p.then_some(i))
+        .collect();
+    let binned_bins: Vec<usize> = is_param_bin
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &p)| (!p).then_some(i))
+        .collect();
+
+    // Pure binned/counting datacard: wrap directly in a BinnedTemplate channel!
+    if param_bins.is_empty() {
+        let binned_model = build_binned_model_from_card(&card, mass, log)?;
+        let mut model = ParametricModel::new();
+        let name = card
+            .bins
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "binned".to_string());
+        model.add_binned_template(name, binned_model)?;
+        model.validate()?;
+        return Ok(CompiledWorkspace {
+            model,
+            discrete_slots: Vec::new(),
+            warnings: Vec::new(),
+        });
+    }
+
+    // 2. Build shared ParametricModel + parameter registry across all parametric channels.
+    let mut model = ParametricModel::new();
+    let mut discrete_slots: Vec<CompiledDiscreteSlot> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut originally_constant: HashSet<usize> = HashSet::new();
+
+    // Register primary POI `r` (or custom POIs if requested).
+    let r_param = card.params.iter().find(|p| p.name == "r");
+    let (r_init, r_bounds) = match r_param {
+        Some(p) => (p.mean, p.bounds()),
+        None => (1.0, (0.0, f64::INFINITY)),
+    };
+    let r_idx = model.add_poi("r", r_init, r_bounds)?;
+    if let Some(p) = r_param {
+        model.add_asym_gaussian_constraint(r_idx, p.mean, p.sigma_down, p.sigma_up)?;
+    }
+
+    // Register datacard lnN / lnU nuisances touching any parametric cell.
+    let param_bin_names: HashSet<&str> = param_bins
+        .iter()
+        .map(|&bi| card.bins[bi].as_str())
+        .collect();
+    let is_param_cell = |cell_idx: usize| -> bool {
+        card.cells
+            .get(cell_idx)
+            .is_some_and(|(b, _)| param_bin_names.contains(b.as_str()))
+    };
+
+    for ln in &card.lognormals {
+        if !ln.effects.iter().any(|e| is_param_cell(e.cell)) {
+            continue;
+        }
+        let bounds = if ln.flat {
+            (-1.0, 1.0)
+        } else {
+            (f64::NEG_INFINITY, f64::INFINITY)
+        };
+        let idx = if let Some(existing) = model.index(&ln.name) {
+            existing
+        } else {
+            model.add_param(&ln.name, 0.0, bounds)?
+        };
+        if !ln.flat {
+            model.add_gaussian_constraint(idx, 0.0, 1.0)?;
+        }
+    }
+
+    // Register datacard gmN nuisances touching parametric cells.
+    let mut param_gmn_channels: Vec<PoissonConstraintSpec> = Vec::new();
+    for g in &card.gammas {
+        if !g.alphas.iter().any(|(c, _)| is_param_cell(*c)) {
+            continue;
+        }
+        let bounds = crate::root_math::gamma_parameter_range(g.n);
+        let idx = if let Some(existing) = model.index(&g.name) {
+            existing
+        } else {
+            model.add_param(&g.name, g.n + 1.0, bounds)?
+        };
+        param_gmn_channels.push(PoissonConstraintSpec {
+            name: format!("__constraint_gmn_{}", g.name),
+            yield_ref: ParamRef::Param(idx),
+            observed_n: g.n,
+        });
+    }
+
+    // Register extArgs & rateParams targeting parametric channels (or referenced by formulas/constrs).
+    for (name, val, range) in &card.ext_args {
+        let bounds = range.unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
+        let init = val.clamp(bounds.0, bounds.1);
+        if model.index(name).is_none() {
+            let idx = model.add_param(name, init, bounds)?;
+            if card.constants.iter().any(|c| c == name)
+                && !card.params.iter().any(|p| p.name == *name)
+            {
+                originally_constant.insert(idx);
+                model.constant.push(idx);
+            }
+        }
+    }
+    for rp in &card.rate_params {
+        let touches_param = rp.targets.iter().any(|(bpat, _)| {
+            param_bins
+                .iter()
+                .any(|&bi| glob_matches(bpat, &card.bins[bi]))
+        });
+        if !touches_param {
+            continue;
+        }
+        let bounds = rp.bounds.unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
+        if model.index(&rp.name).is_none() {
+            model.add_param(&rp.name, rp.initial, bounds)?;
+        }
+    }
+
+    // Cache loaded workspaces by `(joined path, ws_name)`.
+    let mut ws_cache = WorkspaceCache::new(base_dir, mass_val, opts.apply_snapshot.as_deref());
+
+    // 3. Compile each parametric channel.
+    for &bin_idx in &param_bins {
+        let ch_name = &card.bins[bin_idx];
+        let data_line = crate::shapes::rule(&card, "data_obs", ch_name).ok_or_else(|| {
+            format!("parametric channel '{ch_name}' has no shapes line covering data_obs")
+        })?;
+        let (data_ws_name, data_obj_name) =
+            split_workspace_target(data_line, "data_obs", ch_name, mass)?;
+        let (data_graph, data_vars) =
+            ws_cache.load(&data_line.file, data_ws_name.as_deref(), log)?;
+
+        // Resolve channel dataset (RooDataSet or RooDataHist) and observable domain.
+        enum CardChData {
+            Unbinned {
+                data: UnbinnedDataset,
+                obs_names: Vec<String>,
+                obs_ctx: ChannelObsContext,
+            },
+            Binned {
+                data: BinnedParametricData,
+                obs_name: String,
+                bin_edges: Vec<f64>,
+                obs_ctx: ChannelObsContext,
+            },
+        }
+
+        let ch_data = if let Some(ds) = data_graph.dataset(&data_obj_name) {
+            let unb = dataset_def_to_unbinned(ds)?;
+            if card.observation[bin_idx] >= 0.0
+                && (card.observation[bin_idx] - unb.sum_weights).abs()
+                    > 1e-3 * card.observation[bin_idx].max(1.0)
+            {
+                warnings.push(format!(
+                    "channel '{ch_name}': datacard observation {} differs from dataset '{}' sum_weights {}",
+                    card.observation[bin_idx], data_obj_name, unb.sum_weights
+                ));
+            }
+            let obs_names = unb.observable_names.clone();
+            let mut obs_map = HashMap::with_capacity(obs_names.len());
+            let mut obs_bounds = Vec::with_capacity(obs_names.len());
+            for (oi, oname) in obs_names.iter().enumerate() {
+                obs_map.insert(oname.clone(), oi);
+                let var = data_vars.get(oname).ok_or_else(|| {
+                    format!(
+                        "channel '{ch_name}': observable '{oname}' missing from workspace '{}'",
+                        data_graph.name
+                    )
+                })?;
+                if !var.min.is_finite() || !var.max.is_finite() || var.max <= var.min {
+                    return Err(format!(
+                        "channel '{ch_name}': observable '{oname}' has invalid range [{}, {}]",
+                        var.min, var.max
+                    ));
+                }
+                obs_bounds.push((var.min, var.max));
+            }
+            CardChData::Unbinned {
+                data: unb,
+                obs_names,
+                obs_ctx: ChannelObsContext {
+                    obs_map,
+                    obs_bounds,
+                },
+            }
+        } else if let Some(dh) = data_graph.datahist(&data_obj_name) {
+            let binned = datahist_def_to_binned(dh)?;
+            let obs_name = binned.observable_name.clone();
+            let bin_edges = binned.bin_edges.clone();
+            let lo = bin_edges.first().copied().unwrap_or(0.0);
+            let hi = bin_edges.last().copied().unwrap_or(1.0);
+            let mut obs_map = HashMap::new();
+            obs_map.insert(obs_name.clone(), 0);
+            CardChData::Binned {
+                data: binned,
+                obs_name,
+                bin_edges,
+                obs_ctx: ChannelObsContext {
+                    obs_map,
+                    obs_bounds: vec![(lo, hi)],
+                },
+            }
+        } else {
+            return Err(format!(
+                "channel '{ch_name}': data_obs '{data_obj_name}' not found in workspace '{}' ({})",
+                data_graph.name, data_line.file
+            ));
+        };
+
+        let (obs_ctx, unwrap_shape_bin) = match &ch_data {
+            CardChData::Unbinned { obs_ctx, .. } => (obs_ctx.clone(), false),
+            CardChData::Binned { obs_ctx, .. } => (obs_ctx.clone(), true),
+        };
+
+        let channel_idx = model.channels.len();
+        let mut components: Vec<ParamComponent> = Vec::new();
+
+        // Lower every process cell in this channel.
+        for (cell_idx, (cell_bin, proc_name)) in card.cells.iter().enumerate() {
+            if cell_bin != ch_name {
+                continue;
+            }
+            let proc_line = crate::shapes::rule(&card, proc_name, ch_name).ok_or_else(|| {
+                format!(
+                    "parametric channel '{ch_name}' process '{proc_name}' has no matching shapes line"
+                )
+            })?;
+            let (ws_opt, pdf_obj_name) =
+                split_workspace_target(proc_line, proc_name, ch_name, mass)?;
+            let (ws_graph, ws_vars) =
+                ws_cache.load(&proc_line.file, ws_opt.as_deref(), log)?;
+            if !ws_graph.pdfs.contains_key(&pdf_obj_name) {
+                return Err(format!(
+                    "channel '{ch_name}' process '{proc_name}': PDF '{pdf_obj_name}' not found in workspace '{}'",
+                    ws_graph.name
+                ));
+            }
+
+            // Build a temporary lowering context attached to the shared `model`!
+            let mut sub_ctx = LowerCtx {
+                graph: ws_graph,
+                vars: ws_vars,
+                model: std::mem::take(&mut model),
+                discrete_slots: std::mem::take(&mut discrete_slots),
+                warnings: std::mem::take(&mut warnings),
+                global_obs: HashSet::new(),
+                declared_nuisances: HashSet::new(),
+                requested_pois: vec!["r".to_string()],
+                known_symbols: ws_vars
+                    .keys()
+                    .chain(ws_graph.functions.keys())
+                    .chain(ws_graph.formulas.keys())
+                    .cloned()
+                    .collect(),
+                extracted_constraints: HashSet::new(),
+                originally_constant: std::mem::take(&mut originally_constant),
+                pending_poisson: Vec::new(),
+            };
+
+            // Determine yield expression: base rate * optional <pdf>_norm * optional ExtendPdf norm * r * lnN * rateParams.
+            let mut yield_factors: Vec<LoweredExpr> = Vec::new();
+
+            // Check gmN override on this cell first.
+            let gmn_hit = card.gammas.iter().find_map(|g| {
+                g.alphas
+                    .iter()
+                    .find(|(c, _)| *c == cell_idx)
+                    .map(|&(_, alpha)| (g.name.as_str(), alpha))
+            });
+            if let Some((gmn_name, alpha)) = gmn_hit {
+                let g_idx = sub_ctx
+                    .model
+                    .index(gmn_name)
+                    .ok_or_else(|| format!("missing gmN parameter '{gmn_name}'"))?;
+                yield_factors.push(LoweredExpr::constant(alpha));
+                yield_factors.push(LoweredExpr::param(g_idx));
+            } else {
+                let base_rate = if card.rates[cell_idx] < 0.0 {
+                    1.0
+                } else {
+                    card.rates[cell_idx]
+                };
+                yield_factors.push(LoweredExpr::constant(base_rate));
+            }
+
+            // Combine ShapeTools.py convention: multiply by `<pdf_obj_name>_norm` when present!
+            let norm_name = format!("{pdf_obj_name}_norm");
+            if ws_vars.contains_key(&norm_name)
+                || ws_graph.functions.contains_key(&norm_name)
+                || ws_graph.formulas.contains_key(&norm_name)
+            {
+                let mut vf = Vec::new();
+                yield_factors.push(sub_ctx.resolve_to_expr(&norm_name, &obs_ctx, &mut vf)?);
+            }
+
+            // If target PDF is itself a RooExtendPdf, unwrap and include its internal norm factor.
+            let effective_pdf_name = if let Some(RooPdfDef::ExtendPdf { pdf: inner, norm }) =
+                ws_graph.pdf(&pdf_obj_name)
+            {
+                let mut vf = Vec::new();
+                yield_factors.push(sub_ctx.resolve_to_expr(norm, &obs_ctx, &mut vf)?);
+                inner.clone()
+            } else {
+                pdf_obj_name.clone()
+            };
+
+            let is_signal = card.signals.contains(proc_name);
+            if is_signal {
+                yield_factors.push(LoweredExpr::param(r_idx));
+            }
+
+            // Multiply by all lnN / lnU effects touching this cell.
+            let mut log_sum_terms: Vec<LoweredExpr> = Vec::new();
+            for ln in &card.lognormals {
+                if let Some((kappa_down, kappa_up)) = ln.effect(cell_idx) {
+                    let ln_idx = sub_ctx
+                        .model
+                        .index(&ln.name)
+                        .ok_or_else(|| format!("missing lnN parameter '{}'", ln.name))?;
+                    let log_lo = LoweredExpr::constant(-kappa_down.ln());
+                    let log_hi = LoweredExpr::constant(kappa_up.ln());
+                    log_sum_terms.push(lower_asym_log_kappa(
+                        LoweredExpr::param(ln_idx),
+                        log_lo,
+                        log_hi,
+                    ));
+                }
+            }
+            if !log_sum_terms.is_empty() {
+                let sum_e = lower_addition(log_sum_terms);
+                yield_factors.push(compose_expr(
+                    Expr::Call("exp".to_string(), vec![Expr::Arg(0)]),
+                    vec![sum_e],
+                ));
+            }
+
+            // Multiply by matching scalar rateParams.
+            for rp in &card.rate_params {
+                if rp
+                    .targets
+                    .iter()
+                    .any(|(bp, pp)| glob_matches(bp, ch_name) && glob_matches(pp, proc_name))
+                {
+                    let rp_idx = sub_ctx
+                        .model
+                        .index(&rp.name)
+                        .ok_or_else(|| format!("missing rateParam '{}'", rp.name))?;
+                    yield_factors.push(LoweredExpr::param(rp_idx));
+                }
+            }
+
+            // Multiply by matching rateParam formulas.
+            for rf in &card.formulas {
+                if rf
+                    .targets
+                    .iter()
+                    .any(|(bp, pp)| glob_matches(bp, ch_name) && glob_matches(pp, proc_name))
+                {
+                    let mut child_exprs = Vec::with_capacity(rf.args.len());
+                    for arg_name in &rf.args {
+                        if let Some(idx) = sub_ctx.model.index(arg_name) {
+                            child_exprs.push(LoweredExpr::param(idx));
+                        } else {
+                            let mut vf = Vec::new();
+                            child_exprs.push(sub_ctx.resolve_to_expr(arg_name, &obs_ctx, &mut vf)?);
+                        }
+                    }
+                    yield_factors.push(compose_expr(rf.expr.clone(), child_exprs));
+                }
+            }
+
+            let yield_ref = lower_product(yield_factors).into_param_ref();
+            let comp_idx = components.len();
+
+            let comp = if matches!(
+                ws_graph.pdf(&effective_pdf_name),
+                Some(RooPdfDef::MultiPdf { .. })
+            ) {
+                let mut c = sub_ctx.lower_multipdf_component(
+                    channel_idx,
+                    comp_idx,
+                    &effective_pdf_name,
+                    yield_ref,
+                    &obs_ctx,
+                    unwrap_shape_bin,
+                )?;
+                c.name = proc_name.clone();
+                c.is_signal = is_signal;
+                c
+            } else {
+                let mut vp = Vec::new();
+                let pdf = maybe_unwrap_psb(
+                    sub_ctx.lower_pdf_node(&effective_pdf_name, &obs_ctx, &mut vp)?,
+                    unwrap_shape_bin,
+                );
+                ParamComponent {
+                    name: proc_name.clone(),
+                    pdf,
+                    yield_ref,
+                    is_signal,
+                }
+            };
+
+            // Move shared state back out of sub_ctx.
+            model = sub_ctx.model;
+            discrete_slots = sub_ctx.discrete_slots;
+            warnings = sub_ctx.warnings;
+            originally_constant = sub_ctx.originally_constant;
+            components.push(comp);
+        }
+
+        match ch_data {
+            CardChData::Unbinned {
+                data,
+                obs_names,
+                obs_ctx,
+            } => {
+                model.add_channel(ParametricChannel::Unbinned {
+                    name: ch_name.clone(),
+                    observables: obs_names,
+                    domain: obs_ctx.obs_bounds,
+                    components,
+                    data,
+                    masked: false,
+                    extended: true,
+                })?;
+            }
+            CardChData::Binned {
+                data,
+                obs_name,
+                bin_edges,
+                ..
+            } => {
+                model.add_channel(ParametricChannel::BinnedParametric {
+                    name: ch_name.clone(),
+                    observable: obs_name,
+                    bin_edges,
+                    components,
+                    data,
+                    masked: false,
+                })?;
+            }
+        }
+    }
+
+    // Add any gmN Poisson constraints for parametric channels.
+    for pc in param_gmn_channels {
+        let data = BinnedParametricData::new("__pois_obs", vec![0.0, 1.0], vec![pc.observed_n])?;
+        let unit_pdf = Pdf::Exponential(Exponential {
+            obs_idx: 0,
+            lambda: ParamRef::Const(0.0),
+        });
+        model.add_channel(ParametricChannel::BinnedParametric {
+            name: pc.name.clone(),
+            observable: "__pois_obs".to_string(),
+            bin_edges: vec![0.0, 1.0],
+            components: vec![ParamComponent {
+                name: pc.name,
+                pdf: unit_pdf,
+                yield_ref: pc.yield_ref,
+                is_signal: false,
+            }],
+            data,
+            masked: false,
+        })?;
+    }
+
+    // 4. Wire datacard `param` constraints onto existing workspace/datacard parameters.
+    for p in &card.params {
+        if p.name == "r" {
+            continue;
+        }
+        let idx = if let Some(existing) = model.index(&p.name) {
+            if let Some(range) = p.range {
+                model.bounds[existing] = range;
+                model.initial[existing] = model.initial[existing].clamp(range.0, range.1);
+            }
+            existing
+        } else {
+            // Parameter may belong to a binned channel or a formula constraint; register it cleanly.
+            model.add_param(&p.name, p.mean, p.bounds())?
+        };
+        model.add_asym_gaussian_constraint(idx, p.mean, p.sigma_down, p.sigma_up)?;
+    }
+
+    // 5. Compile any binned / counting channels (hybrid datacards!) and embed via add_binned_template.
+    if !binned_bins.is_empty() {
+        let sub_card = slice_binned_datacard(&card, &binned_bins);
+        let binned_model = build_binned_model_from_card(&sub_card, mass, log)?;
+        let ch_label = if binned_bins.len() == 1 {
+            card.bins[binned_bins[0]].clone()
+        } else {
+            format!("binned_{}_channels", binned_bins.len())
+        };
+        model.add_binned_template(ch_label, binned_model)?;
+    }
+
+    // 6. Wire datacard `constr` formula constraints once all parametric & binned parameters exist.
+    for c in &card.constrs {
+        let mut eff_args = c.args.clone();
+        let known: HashSet<String> = model.names.iter().cloned().collect();
+        let rewritten = rewrite_roofit_formula(&c.formula, &mut eff_args, &known)
+            .map_err(|e| format!("constr '{}': {e}", c.name))?;
+        let expr = crate::formula::parse(&rewritten)
+            .map_err(|e| format!("constr '{}': {e}", c.name))?;
+        expr.check()
+            .map_err(|e| format!("constr '{}': {e}", c.name))?;
+        let mut arg_indices = Vec::with_capacity(eff_args.len());
+        for a in &eff_args {
+            let idx = model.index(a).ok_or_else(|| {
+                format!("constr '{}' references unknown parameter '{a}'", c.name)
+            })?;
+            arg_indices.push(idx);
+        }
+        model.add_formula_constraint(&c.name, expr, arg_indices, c.delta)?;
+    }
+
+    // 7. Apply datacard frozen / constant / nofloat directives and flatParam unfreezing.
+    for fp in &card.flat_params {
+        if let Some(idx) = model.index(fp) {
+            originally_constant.remove(&idx);
+            model.constant.retain(|&c| c != idx);
+        }
+    }
+    for frozen in card
+        .constants
+        .iter()
+        .chain(card.frozen_nuisances.iter())
+        .chain(card.nofloat.iter())
+    {
+        if let Some(idx) = model.index(frozen) {
+            originally_constant.insert(idx);
+            if !model.constant.contains(&idx) {
+                model.constant.push(idx);
+            }
+        }
+    }
+
+    // Check `discrete` lines against compiled MultiPdf slots.
+    for d in &card.discretes {
+        if !discrete_slots.iter().any(|s| s.index_name == d.name) {
+            warnings.push(format!(
+                "datacard declares 'discrete' parameter '{}' which does not match any loaded RooMultiPdf category",
+                d.name
+            ));
+        }
+    }
+
+    // Apply optional POI override from `opts.pois`.
+    if let Some(custom_pois) = &opts.pois {
+        model.pois.clear();
+        for pname in custom_pois {
+            let idx = model.index(pname).ok_or_else(|| {
+                format!("requested POI '{pname}' not found in compiled datacard")
+            })?;
+            model.pois.push(idx);
+        }
+    }
+
+    finalize_discrete_slots(&mut model, &mut discrete_slots, &originally_constant);
+    model.validate()?;
+
+    Ok(CompiledWorkspace {
+        model,
+        discrete_slots,
+        warnings,
+    })
+}
+
+type WsCacheKey = (PathBuf, Option<String>);
+type CachedWorkspace = (RooWorkspaceGraph, HashMap<String, RooVarDef>);
+
+struct WorkspaceCache<'a> {
+    base_dir: &'a Path,
+    mass_val: Option<f64>,
+    apply_snapshot: Option<&'a str>,
+    entries: HashMap<WsCacheKey, CachedWorkspace>,
+}
+
+impl<'a> WorkspaceCache<'a> {
+    fn new(base_dir: &'a Path, mass_val: Option<f64>, apply_snapshot: Option<&'a str>) -> Self {
+        Self {
+            base_dir,
+            mass_val,
+            apply_snapshot,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn load(
+        &mut self,
+        file_str: &str,
+        ws_name: Option<&str>,
+        log: &dyn Fn(&str),
+    ) -> Result<(&RooWorkspaceGraph, &HashMap<String, RooVarDef>), String> {
+        let full_path = self.base_dir.join(file_str);
+        let key = (full_path.clone(), ws_name.map(String::from));
+        if !self.entries.contains_key(&key) {
+            log(&format!(
+                "  reading workspace {} ({})",
+                full_path.display(),
+                ws_name.unwrap_or("auto")
+            ));
+            let graph = load_workspace_any(&full_path, ws_name)?;
+            let ws_opts = CompileOptions {
+                mass: self.mass_val,
+                apply_snapshot: self.apply_snapshot.map(String::from),
+                ..CompileOptions::default()
+            };
+            let vars = build_working_vars(&graph, &ws_opts)?;
+            self.entries.insert(key.clone(), (graph, vars));
+        }
+        self.entries
+            .get(&key)
+            .map(|(g, v)| (g, v))
+            .ok_or_else(|| format!("internal cache error for {}", full_path.display()))
+    }
+}
+
+fn is_workspace_shapes_line(line: &ShapesLine) -> bool {
+    if line.file == "FAKE" {
+        return false;
+    }
+    if line.histogram.contains(':') {
+        return true;
+    }
+    let lower = line.file.to_ascii_lowercase();
+    lower.ends_with(".toml") || lower.ends_with(".json") || lower.ends_with(".hs3")
+}
+
+fn split_workspace_target(
+    line: &ShapesLine,
+    process: &str,
+    channel: &str,
+    mass: &str,
+) -> Result<(Option<String>, String), String> {
+    let sub = crate::shapes::name(&line.histogram, process, channel, mass);
+    if let Some((ws, obj)) = sub.split_once(':') {
+        let ws = ws.trim();
+        let obj = obj.trim();
+        if obj.is_empty() {
+            return Err(format!(
+                "empty workspace object name in shapes target '{sub}' for {process}/{channel}"
+            ));
+        }
+        let ws_opt = if ws.is_empty() {
+            None
+        } else {
+            Some(ws.to_string())
+        };
+        Ok((ws_opt, obj.to_string()))
+    } else if !sub.trim().is_empty() {
+        Ok((None, sub.trim().to_string()))
+    } else {
+        Ok((None, process.to_string()))
+    }
+}
+
+fn build_binned_model_from_card(
+    card: &Datacard,
+    mass: &str,
+    log: &dyn Fn(&str),
+) -> Result<Model, String> {
+    if let Some((exp_card, mc, expanded)) = crate::shapes::expand(card, mass, log)? {
+        Model::build(&exp_card, Some(&mc), Some(expanded))
+    } else if !card.auto_mc_stats.is_empty() {
+        let mc = crate::shapes::read_cells(card, mass, log)?;
+        Model::new(card, Some(&mc))
+    } else {
+        Model::new(card, None)
+    }
+}
+
+/// Extract a self-consistent sub-[`Datacard`] containing only the binned/counting bins in
+/// `keep_bins`, remapping cell indices on all `lnN`, `gmN`, `shape*`, `rateParam`, and `param`
+/// entries so `shapes::expand` + `Model::build` compile them cleanly.
+fn slice_binned_datacard(card: &Datacard, keep_bins: &[usize]) -> Datacard {
+    let keep_names: HashSet<&str> = keep_bins.iter().map(|&i| card.bins[i].as_str()).collect();
+    let bins: Vec<String> = keep_bins.iter().map(|&i| card.bins[i].clone()).collect();
+    let observation: Vec<f64> = keep_bins.iter().map(|&i| card.observation[i]).collect();
+
+    let mut old_to_new_cell: HashMap<usize, usize> = HashMap::new();
+    let mut cells = Vec::new();
+    let mut rates = Vec::new();
+    let mut process_ids = Vec::new();
+    for (old_c, (b, p)) in card.cells.iter().enumerate() {
+        if keep_names.contains(b.as_str()) {
+            let new_c = cells.len();
+            old_to_new_cell.insert(old_c, new_c);
+            cells.push((b.clone(), p.clone()));
+            rates.push(card.rates[old_c]);
+            if let Some(&pid) = card.process_ids.get(old_c) {
+                process_ids.push(pid);
+            }
+        }
+    }
+
+    let signals: HashSet<String> = cells
+        .iter()
+        .filter(|(_, p)| card.signals.contains(p))
+        .map(|(_, p)| p.clone())
+        .collect();
+
+    // Keep only non-workspace shapes lines relevant to binned channels.
+    let shapes: Vec<ShapesLine> = card
+        .shapes
+        .iter()
+        .filter(|l| {
+            !is_workspace_shapes_line(l)
+                && (l.channel == "*" || keep_names.contains(l.channel.as_str()))
+        })
+        .cloned()
+        .collect();
+
+    let lognormals = card
+        .lognormals
+        .iter()
+        .filter_map(|ln| {
+            let effects: Vec<_> = ln
+                .effects
+                .iter()
+                .filter_map(|e| {
+                    old_to_new_cell
+                        .get(&e.cell)
+                        .map(|&nc| crate::datacard::Effect { cell: nc, ..*e })
+                })
+                .collect();
+            if effects.is_empty() {
+                None
+            } else {
+                Some(crate::datacard::LogNormal {
+                    name: ln.name.clone(),
+                    effects,
+                    flat: ln.flat,
+                })
+            }
+        })
+        .collect::<Vec<_>>();
+
+    let gammas = card
+        .gammas
+        .iter()
+        .filter_map(|g| {
+            let alphas: Vec<_> = g
+                .alphas
+                .iter()
+                .filter_map(|&(c, a)| old_to_new_cell.get(&c).map(|&nc| (nc, a)))
+                .collect();
+            if alphas.is_empty() {
+                None
+            } else {
+                Some(crate::datacard::Gamma {
+                    name: g.name.clone(),
+                    n: g.n,
+                    alphas,
+                })
+            }
+        })
+        .collect::<Vec<_>>();
+
+    let shape_systs = card
+        .shape_systs
+        .iter()
+        .filter_map(|s| {
+            let scales: Vec<_> = s
+                .scales
+                .iter()
+                .filter_map(|&(c, sc)| old_to_new_cell.get(&c).map(|&nc| (nc, sc)))
+                .collect();
+            if scales.is_empty() {
+                None
+            } else {
+                Some(crate::datacard::ShapeSyst {
+                    name: s.name.clone(),
+                    kind: s.kind.clone(),
+                    scales,
+                })
+            }
+        })
+        .collect::<Vec<_>>();
+
+    let mut shape_opt_asym = HashMap::new();
+    for ((sname, old_c), pair) in &card.shape_opt_asym {
+        if let Some(&nc) = old_to_new_cell.get(old_c) {
+            shape_opt_asym.insert((sname.clone(), nc), *pair);
+        }
+    }
+
+    let rate_params = card
+        .rate_params
+        .iter()
+        .filter_map(|rp| {
+            let targets: Vec<_> = rp
+                .targets
+                .iter()
+                .filter(|(bp, _)| bins.iter().any(|b| glob_matches(bp, b)))
+                .cloned()
+                .collect();
+            if targets.is_empty() {
+                None
+            } else {
+                Some(crate::datacard::RateParam {
+                    targets,
+                    ..rp.clone()
+                })
+            }
+        })
+        .collect::<Vec<_>>();
+
+    let formulas = card
+        .formulas
+        .iter()
+        .filter_map(|rf| {
+            let targets: Vec<_> = rf
+                .targets
+                .iter()
+                .filter(|(bp, _)| bins.iter().any(|b| glob_matches(bp, b)))
+                .cloned()
+                .collect();
+            if targets.is_empty() {
+                None
+            } else {
+                Some(crate::datacard::RateFormula {
+                    targets,
+                    ..rf.clone()
+                })
+            }
+        })
+        .collect::<Vec<_>>();
+
+    let auto_mc_stats = card
+        .auto_mc_stats
+        .iter()
+        .filter(|a| bins.iter().any(|b| glob_matches(&a.channel, b)))
+        .cloned()
+        .collect::<Vec<_>>();
+
+    // Keep extArgs & params referenced by binned rateParams / formulas / r.
+    let mut binned_param_names: HashSet<&str> = HashSet::new();
+    binned_param_names.insert("r");
+    for rp in &rate_params {
+        binned_param_names.insert(rp.name.as_str());
+    }
+    for rf in &formulas {
+        for a in &rf.args {
+            binned_param_names.insert(a.as_str());
+        }
+    }
+    let ext_args = card
+        .ext_args
+        .iter()
+        .filter(|(n, ..)| binned_param_names.contains(n.as_str()))
+        .cloned()
+        .collect();
+    let params = card
+        .params
+        .iter()
+        .filter(|p| binned_param_names.contains(p.name.as_str()))
+        .cloned()
+        .collect();
+
+    Datacard {
+        path: card.path.clone(),
+        bins,
+        observation,
+        cells,
+        rates,
+        signals,
+        shapes,
+        lognormals,
+        rate_params,
+        params,
+        auto_mc_stats,
+        gammas,
+        shape_systs,
+        formulas,
+        ext_args,
+        constants: card.constants.clone(),
+        groups: card.groups.clone(),
+        systematics: card.systematics.clone(),
+        first_kinds: card.first_kinds.clone(),
+        constrs: Vec::new(), // formula constraints are owned directly by ParametricModel
+        discretes: Vec::new(),
+        nuisance_edits: Vec::new(),
+        frozen_nuisances: card.frozen_nuisances.clone(),
+        shape_rename_map: card.shape_rename_map.clone(),
+        param_rename_map: card.param_rename_map.clone(),
+        flipped_shapes: card.flipped_shapes.clone(),
+        shape_opt_asym,
+        process_ids,
+        flat_params: card.flat_params.clone(),
+        nofloat: card.nofloat.clone(),
+        edits_applied: true,
+    }
+}
