@@ -33,6 +33,7 @@ pub mod lbfgs;
 pub mod lint;
 pub mod model;
 pub mod names;
+pub mod physics_model;
 #[cfg(feature = "plots")]
 pub mod plots;
 pub mod postfit_shapes;
@@ -45,6 +46,8 @@ pub mod selector;
 pub mod shapes;
 pub mod snapshot;
 pub mod stats;
+pub mod transfer;
+pub mod unfolding;
 pub mod validate;
 pub mod zscore;
 
