@@ -206,6 +206,39 @@ pub struct DiscreteModel {
 }
 
 impl DiscreteModel {
+    /// Build a [`DiscreteModel`] directly from a [`crate::workspace::compile::CompiledWorkspace`],
+    /// unfreezing all candidate-exclusive parameters so [`Self::materialize`] dynamically holds
+    /// inactive candidates constant per combination.
+    pub fn from_compiled(
+        compiled: &crate::workspace::compile::CompiledWorkspace,
+    ) -> Result<Self, String> {
+        let base = compiled.model_with_unfrozen_discrete_params();
+        let slots = compiled
+            .discrete_slots
+            .iter()
+            .map(|slot| DiscreteSlot {
+                index_name: slot.index_name.clone(),
+                channel_idx: slot.channel_idx,
+                component_idx: slot.component_idx,
+                correction: slot.correction,
+                candidates: slot
+                    .candidates
+                    .iter()
+                    .map(|c| DiscreteCandidate {
+                        name: c.name.clone(),
+                        pdf: c.pdf.clone(),
+                        yield_ref: c.yield_ref.clone(),
+                        n_params: c.n_params,
+                        own_params: c.own_params.clone(),
+                    })
+                    .collect(),
+                default_index: slot.default_index,
+                frozen_index: None,
+            })
+            .collect();
+        Self::new(base, slots)
+    }
+
     /// Construct and validate a [`DiscreteModel`], automatically inferring `own_params` for any
     /// candidate whose `own_params` is empty and synchronizing `base.discrete_indices`.
     pub fn new(mut base: ParametricModel, mut slots: Vec<DiscreteSlot>) -> Result<Self, String> {

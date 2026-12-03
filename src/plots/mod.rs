@@ -18,7 +18,11 @@ pub mod toys;
 mod viridis;
 
 pub use contour::{plot_contour_2d, ContourPlotOptions, ContourPlotResult, PlottedContour};
+pub use discrete::{
+    plot_bias_study, plot_envelope_scan, BiasPlotMode, BiasPlotOptions, EnvelopePlotOptions,
+};
 pub use gof::{plot_gof, GofPlotOptions, GofPlotResult};
+pub use parametric::{plot_parametric_fit, ParametricPlotOptions};
 pub use scan::{
     analyze_scan, plot_scan, BreakdownComponent, Crossing, LevelInterval, LineStyle, ScanCurve,
     ScanPlotOptions, ScanPlotResult, ScanSummary,

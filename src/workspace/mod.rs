@@ -17,6 +17,14 @@ use hep_root::file::{latest_cycles, RootFile};
 use hep_root::source::{ByteSource, LocalFile};
 use hep_root::streamer_info::StreamerInfo;
 
+pub use compile::{
+    compile_parametric_datacard, compile_workspace, load_and_compile, CompileOptions,
+    CompiledCandidate, CompiledDiscreteSlot, CompiledWorkspace,
+};
+pub use declarative::{
+    export_hs3_json, load_declarative_file, load_workspace_any, parse_declarative_json,
+    parse_declarative_toml, parse_hs3_json, summarize_workspace, validate_workspace,
+};
 pub use graph::{
     RooBinning, RooCatDef, RooDataHistDef, RooDataSetDef, RooFormulaDef, RooFuncDef,
     RooModelConfigDef, RooPdfDef, RooVarDef, RooWorkspaceGraph,
