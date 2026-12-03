@@ -1075,3 +1075,115 @@ fn single_point_and_limit_from_grid_match_combine_oracle() {
     let (_, pmu_piecewise, clb_piecewise) = cls_with(&mut pd_unb, &mut pa, 1.0, true);
     assert!(pmu_piecewise < pmu_unb && clb_piecewise < clb_unb);
 }
+
+#[test]
+fn find_minima_explores_multimodal_pois_and_preserves_mirror_minima() {
+    use combine_fit::fit::find_minima;
+    use combine_fit::physics_model::declarative::DeclarativeModel;
+
+    // 1. Exact mirror-degenerate quadratic model: mu(c) = c^2, bkg = 20, sig = 4, obs = 36
+    //    -> exact global minima at c = +2.0 and c = -2.0 with identical NLL!
+    let mut m_sym = parse_model(
+        "\
+imax 1
+jmax 1
+kmax 0
+bin a
+observation 36
+bin a a
+process sig bkg
+process 0 1
+rate 4 20
+",
+    );
+    let sym_toml = r#"
+name = "sym_quad"
+[[poi]]
+name = "c"
+initial = 1.0
+bounds = [-5.0, 5.0]
+[[scale]]
+channel = "*"
+process = "sig"
+expr = "c^2"
+"#;
+    DeclarativeModel::from_toml(sym_toml)
+        .unwrap()
+        .apply(&mut m_sym)
+        .unwrap();
+
+    let minima = find_minima(&m_sym, &[], 12, 42, 1.5, &quiet).unwrap();
+    assert_eq!(
+        minima.len(),
+        2,
+        "degenerate mirror minima at c=+2 and c=-2 must both be found and kept distinct: {:?}",
+        minima
+            .iter()
+            .map(|m| (&m.result.values, m.result.nll))
+            .collect::<Vec<_>>()
+    );
+    let mut cs: Vec<f64> = minima.iter().map(|m| m.result.values[0]).collect();
+    cs.sort_by(|a, b| a.total_cmp(b));
+    assert_close("mirror min -", cs[0], -2.0, 1e-4, 1e-4);
+    assert_close("mirror min +", cs[1], 2.0, 1e-4, 1e-4);
+    assert_close(
+        "mirror NLL equality",
+        minima[0].result.nll,
+        minima[1].result.nll,
+        1e-8,
+        1e-8,
+    );
+
+    // 2. Asymmetric double-well POI starting deep in the higher local minimum (initial = 4.5):
+    //    bin1 prefers kl^2 - 4.8*kl + 6.0 ~ 3.5 -> kl ~ 0.6 or kl ~ 4.2;
+    //    bin2 breaks symmetry slightly so global min is near kl ~ 0.6 while local min is near kl ~ 4.2.
+    let mut m_asym = parse_model(
+        "\
+imax 2
+jmax 1
+kmax 0
+bin b1 b2
+observation 55 30
+bin b1 b1 b2 b2
+process sig bkg sig bkg
+process 0 1 0 1
+rate 10 20 10 20
+",
+    );
+    let asym_toml = r#"
+name = "asym_double_well"
+[[poi]]
+name = "kl"
+initial = 4.5
+bounds = [-10.0, 10.0]
+[[scale]]
+channel = "b1"
+process = "sig"
+expr = "6.0 - 4.8 * kl + kl^2"
+[[scale]]
+channel = "b2"
+process = "sig"
+expr = "1.1 - 0.1 * kl"
+"#;
+    DeclarativeModel::from_toml(asym_toml)
+        .unwrap()
+        .apply(&mut m_asym)
+        .unwrap();
+
+    let minima2 = find_minima(&m_asym, &[], 16, 123, 3.0, &quiet).unwrap();
+    assert!(
+        minima2.len() >= 2,
+        "must escape initial=4.5 local basin and find both minima, got {:?}",
+        minima2
+            .iter()
+            .map(|m| (&m.result.values, m.result.nll))
+            .collect::<Vec<_>>()
+    );
+    let best_kl = minima2[0].result.values[0];
+    let local_kl = minima2[1].result.values[0];
+    assert!(
+        best_kl < 1.5 && local_kl > 3.5,
+        "global min should be near ~0.6 (got {best_kl}) and local near ~4.2 (got {local_kl})"
+    );
+    assert!(minima2[0].result.nll < minima2[1].result.nll - 1e-2);
+}

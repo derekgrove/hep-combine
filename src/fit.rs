@@ -201,16 +201,60 @@ impl Rng {
     }
 }
 
-/// The starting points `find_minima` uses: the model's initial values, then `starts` points with every lnN
-/// nuisance drawn from N(0, spread) (rateParams and r at their initial values).
+/// The starting points `find_minima` uses: the model's initial values, then `starts` points with every
+/// non-constant lnN/shape nuisance drawn from N(0, spread) and every non-constant POI perturbed across
+/// its allowed range (including sign-flipped starts on signed/multimodal physics models such as `cVcF`,
+/// HH `interferenceModel`, or quadratic SMEFT likelihoods).
 pub fn random_starts(model: &Model, starts: usize, seed: u64, spread: f64) -> Vec<Vec<f64>> {
     let mut rng = Rng::new(seed);
+    let spread = spread.abs().max(1e-6);
+    let cap = 10.0 * spread.max(1.0);
     (0..=starts)
         .map(|s| {
             let mut start = model.initial.clone();
             if s > 0 {
-                for v in start.iter_mut().take(model.n_lnn) {
-                    *v = rng.normal(0.0, spread);
+                for (k, v) in start.iter_mut().enumerate().take(model.n_lnn) {
+                    if model.constant.contains(&k) {
+                        continue;
+                    }
+                    let (lo, hi) = model.bounds[k];
+                    *v = rng.normal(0.0, spread).clamp(lo, hi);
+                }
+                for &p in &model.pois {
+                    if model.constant.contains(&p) {
+                        continue;
+                    }
+                    let (lo, hi) = model.bounds[p];
+                    let init = model.initial[p];
+                    let val = if lo.is_finite() && hi.is_finite() && hi > lo {
+                        let span_lo = lo.max(init.min(0.0) - cap);
+                        let span_hi = hi.min(init.max(0.0) + cap);
+                        if s % 2 == 1 {
+                            span_lo + rng.uniform() * (span_hi - span_lo)
+                        } else {
+                            let center = if s % 4 == 2 && lo < 0.0 && hi > 0.0 && init.abs() > 1e-6 {
+                                -init
+                            } else {
+                                init
+                            };
+                            center + rng.normal(0.0, spread)
+                        }
+                    } else if lo < 0.0 && hi > 0.0 {
+                        let scale = init.abs().max(1.0) * spread;
+                        if s % 2 == 1 {
+                            rng.normal(0.0, scale)
+                        } else {
+                            let center = if s % 4 == 2 && init.abs() > 1e-6 {
+                                -init
+                            } else {
+                                init
+                            };
+                            center + rng.normal(0.0, spread)
+                        }
+                    } else {
+                        init + rng.normal(0.0, spread)
+                    };
+                    start[p] = val.clamp(lo, hi);
                 }
             }
             start
@@ -218,9 +262,21 @@ pub fn random_starts(model: &Model, starts: usize, seed: u64, spread: f64) -> Ve
         .collect()
 }
 
-/// Fit from the initial point and from `starts` random points (nuisances drawn from N(0, spread)); return the
-/// distinct minima found, best first, each with how many starts reached it. More than one means the likelihood is
-/// multimodal and a single fit may stop in the wrong one.
+/// Whether two fitted minima represent the same local minimum (matching NLL and parameter vector).
+fn same_minimum(a: &FitResult, b: &FitResult) -> bool {
+    if (a.nll - b.nll).abs() >= 1e-3 || a.values.len() != b.values.len() {
+        return false;
+    }
+    a.values.iter().zip(&b.values).all(|(&x, &y)| {
+        let scale = 1.0 + x.abs().max(y.abs());
+        (x - y).abs() < 1e-2 * scale
+    })
+}
+
+/// Fit from the initial point and from `starts` random points (nuisances drawn from N(0, spread) and
+/// free POIs perturbed across their allowed range); return the distinct minima found, best first, each
+/// with how many starts reached it. More than one means the likelihood is multimodal and a single fit
+/// may stop in the wrong one.
 pub fn find_minima(
     model: &Model,
     fixed: &[(String, f64)],
@@ -247,11 +303,13 @@ pub fn find_minima_from(
     let mut found: Vec<Minimum> = Vec::new();
     for start in starts {
         let r = fit(model, fixed, Some(start), &crate::quiet)?;
-        match found
-            .iter_mut()
-            .find(|m| (m.result.nll - r.nll).abs() < 1e-3)
-        {
-            Some(m) => m.starts += 1,
+        match found.iter_mut().find(|m| same_minimum(&m.result, &r)) {
+            Some(m) => {
+                m.starts += 1;
+                if r.nll < m.result.nll {
+                    m.result = r;
+                }
+            }
             None => found.push(Minimum {
                 result: r,
                 starts: 1,
@@ -259,7 +317,7 @@ pub fn find_minima_from(
         }
     }
     found.sort_by(|a, b| a.result.nll.total_cmp(&b.result.nll));
-    let best = found[0].result.nll;
+    let best = found.first().map(|m| m.result.nll).unwrap_or(0.0);
     log(&format!(
         "minima from {} starts: {}",
         starts.len(),
