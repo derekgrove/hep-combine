@@ -192,11 +192,12 @@ impl Gaussian {
 #[inline]
 fn cb_tail_eval_and_derivs(s: f64, a: f64, n: f64) -> (f64, f64, f64, f64) {
     let d = -a - s; // >= 0
-    let w = 1.0 + (a / n) * d;
+    let ad_over_n = (a / n) * d;
+    let w = 1.0 + ad_over_n;
     if w <= 0.0 || !w.is_finite() {
         return (0.0, 0.0, 0.0, 0.0);
     }
-    let ln_w = w.ln();
+    let ln_w = ad_over_n.ln_1p();
     let val = (-0.5 * a * a - n * ln_w).exp();
     if val == 0.0 {
         return (0.0, 0.0, 0.0, 0.0);
@@ -204,7 +205,7 @@ fn cb_tail_eval_and_derivs(s: f64, a: f64, n: f64) -> (f64, f64, f64, f64) {
     let inv_w = 1.0 / w;
     let ds = val * (a * inv_w);
     let da = val * (-a + (a - d) * inv_w);
-    let dn = val * ((w - 1.0) * inv_w - ln_w);
+    let dn = val * (ad_over_n * inv_w - ln_w);
     (val, ds, da, dn)
 }
 
@@ -224,10 +225,10 @@ fn cb_tail_integral_and_derivs(
     }
     let d1 = (-a - s_hi).max(0.0);
     let d2 = (-a - s_lo).max(0.0);
-    let w1 = 1.0 + (a / n) * d1;
-    let w2 = 1.0 + (a / n) * d2;
-    let u1 = w1.ln();
-    let u2 = w2.ln();
+    let t1 = (a / n) * d1;
+    let t2 = (a / n) * d2;
+    let u1 = t1.ln_1p();
+    let u2 = t2.ln_1p();
     let e_a = (-0.5 * a * a).exp();
     let (f_val, f_delta) = exp_integral_and_deriv(1.0 - n, u1, u2);
     let n_over_a = n / a;
@@ -238,7 +239,7 @@ fn cb_tail_integral_and_derivs(
     let ds_lo = -g2;
     let ds_hi = g1;
     let da = -(a + 1.0 / a) * integral + (g2 * (d2 - a) - g1 * (d1 - a)) / a;
-    let dn = integral / n - e_a * n_over_a * f_delta - (g2 * (w2 - 1.0) - g1 * (w1 - 1.0)) / a;
+    let dn = integral / n - e_a * n_over_a * f_delta - (g2 * t2 - g1 * t1) / a;
     (integral, ds_lo, ds_hi, da, dn)
 }
 
@@ -716,7 +717,40 @@ fn voigt_eval_partials(x: f64, mu: f64, width: f64, sigma: f64) -> (f64, f64, f6
     let val = (wr * norm).max(0.0);
     let dmu = -dwr * inv_s2 * norm;
     let dwidth = -0.5 * dwi * inv_s2 * norm;
-    let dsigma = -(wr + u * dwr - v * dwi) * (norm / sigma);
+    // Use cancellation-free asymptotic expansion of Re[w''(z)] = -2 Re[w(z) + z w'(z)] when
+    // |z| > 100 in the upper half-plane (eliminates O(|z|^2) cancellation in wr + u*dwr - v*dwi
+    // when sigma / width << 1).
+    let r2 = u * u + v * v;
+    let dsigma = if r2 > 10_000.0 && v > 0.0 {
+        // w''(z) ~ (i / (sqrt(pi) * z^3)) * sum_{k=0..=6} c_k / z^{2k}
+        // with c_k = (2k+1)!! * (2k+2) / 2^k.
+        const COEFFS: [f64; 7] = [2.0, 6.0, 22.5, 105.0, 590.625, 3898.125, 29560.78125];
+        let inv_r2 = 1.0 / r2;
+        let inv_z_re = u * inv_r2;
+        let inv_z_im = -v * inv_r2;
+        // inv_z2 = 1 / z^2
+        let iz2_re = inv_z_re * inv_z_re - inv_z_im * inv_z_im;
+        let iz2_im = 2.0 * inv_z_re * inv_z_im;
+        // inv_z3 = 1 / z^3
+        let iz3_re = iz2_re * inv_z_re - iz2_im * inv_z_im;
+        let iz3_im = iz2_re * inv_z_im + iz2_im * inv_z_re;
+
+        // Horner evaluation of sum c_k * (1/z^2)^k
+        let mut s_re = COEFFS[6];
+        let mut s_im = 0.0_f64;
+        for &ck in COEFFS[..6].iter().rev() {
+            let nr = s_re * iz2_re - s_im * iz2_im + ck;
+            let ni = s_re * iz2_im + s_im * iz2_re;
+            s_re = nr;
+            s_im = ni;
+        }
+        // (i / sqrt(pi)) * (iz3 * s): Re[i * (p + i q)] = -q
+        let prod_im = iz3_re * s_im + iz3_im * s_re;
+        let re_w2 = -prod_im / SQRT_PI;
+        0.5 * re_w2 * (norm / sigma)
+    } else {
+        -(wr + u * dwr - v * dwi) * (norm / sigma)
+    };
     (val, dmu, dwidth, dsigma)
 }
 
@@ -775,7 +809,7 @@ impl Voigtian {
             return Ok(z);
         }
 
-        // Exact Gaussian limit when width == 0 (with adaptive dZ/dwidth only if needed).
+        // Exact Gaussian limit when width == 0 (all 3 derivatives closed-form via FTC!).
         if width == 0.0 {
             let inv_s = 1.0 / sigma;
             let ta = (lo - mu) * inv_s;
@@ -789,32 +823,23 @@ impl Voigtian {
                 self.mean.accum_grad_at(cond_x, params, dmu, grad_out);
                 self.sigma.accum_grad_at(cond_x, params, dsigma, grad_out);
                 if !matches!(self.width, ParamRef::Const(_) | ParamRef::Obs(_)) {
-                    let bps = [
-                        mu - 4.0 * sigma,
-                        mu - sigma,
-                        mu,
-                        mu + sigma,
-                        mu + 4.0 * sigma,
-                    ];
-                    let (_, ext) = adaptive_integrate_vec(
-                        lo,
-                        hi,
-                        1,
-                        QuadConfig::default(),
-                        &bps,
-                        |xv, out| {
-                            let (v, _, dw, _) = voigt_eval_partials(xv, mu, 0.0, sigma);
-                            out[0] = dw;
-                            v
-                        },
-                    )?;
-                    self.width.accum_grad_at(cond_x, params, ext[0], grad_out);
+                    // Exact FTC from Cauchy–Riemann on w(z):
+                    // dV/dGamma = -1/2 * d/dx [ Im[w(z)] / (sigma * sqrt(2*pi)) ]
+                    let ((_, wi_lo), _) = faddeeva_and_deriv(ta * INV_SQRT_2, 0.0);
+                    let ((_, wi_hi), _) = faddeeva_and_deriv(tb * INV_SQRT_2, 0.0);
+                    let dwidth = (wi_lo - wi_hi) / (2.0 * sigma * SQRT_2PI);
+                    self.width.accum_grad_at(cond_x, params, dwidth, grad_out);
                 }
             }
             return Ok(z);
         }
 
-        // General Voigtian: adaptive Gauss-Kronrod G7/K15 split around the peak.
+        // General Voigtian: scalar adaptive Gauss-Kronrod G7/K15 for Z, plus exact closed-form
+        // Fundamental Theorem of Calculus boundary expressions for ALL THREE derivatives:
+        //   dZ/dmu    = V(lo) - V(hi)
+        //   dZ/dGamma = (Im[w(z_lo)] - Im[w(z_hi)]) / (2 * sigma * sqrt(2*pi))   (Cauchy–Riemann)
+        //   dZ/dsigma = sigma * (dV/dmu(lo) - dV/dmu(hi))                        (heat equation)
+        // This avoids adaptive quadrature of oscillatory derivative integrands when sigma / Gamma << 1.
         let scale = (sigma * sigma + 0.25 * width * width).sqrt();
         let bps = [
             mu - 12.0 * scale,
@@ -826,29 +851,36 @@ impl Voigtian {
             mu + 12.0 * scale,
         ];
         let want_grad = !grad_out.is_empty();
-        let n_extra = if want_grad { 2 } else { 0 };
-        let (z, ext) = adaptive_integrate_vec(
+        let (z, _) = adaptive_integrate_vec(
             lo,
             hi,
-            n_extra,
+            0,
             QuadConfig::default(),
             &bps,
-            |xv, out| {
-                let (v, _, dw, ds) = voigt_eval_partials(xv, mu, width, sigma);
-                if want_grad {
-                    out[0] = dw;
-                    out[1] = ds;
-                }
-                v
-            },
+            |xv, _| voigt_eval_partials(xv, mu, width, sigma).0,
         )?;
         if want_grad {
-            // Exact FTC for dZ/dmu = V(lo) - V(hi)
-            let (va, _, _, _) = voigt_eval_partials(lo, mu, width, sigma);
-            let (vb, _, _, _) = voigt_eval_partials(hi, mu, width, sigma);
-            self.mean.accum_grad_at(cond_x, params, va - vb, grad_out);
-            self.width.accum_grad_at(cond_x, params, ext[0], grad_out);
-            self.sigma.accum_grad_at(cond_x, params, ext[1], grad_out);
+            let s2 = sigma * std::f64::consts::SQRT_2;
+            let inv_s2 = 1.0 / s2;
+            let v_im = 0.5 * width * inv_s2;
+            let norm = 1.0 / (s2 * SQRT_PI);
+
+            let ua = (lo - mu) * inv_s2;
+            let ub = (hi - mu) * inv_s2;
+            let ((wr_a, wi_a), (dwr_a, _)) = faddeeva_and_deriv(ua, v_im);
+            let ((wr_b, wi_b), (dwr_b, _)) = faddeeva_and_deriv(ub, v_im);
+
+            let va = (wr_a * norm).max(0.0);
+            let vb = (wr_b * norm).max(0.0);
+            let dmu_a = -dwr_a * inv_s2 * norm;
+            let dmu_b = -dwr_b * inv_s2 * norm;
+
+            let dmu = va - vb;
+            let dwidth = 0.5 * (wi_a - wi_b) * norm;
+            let dsigma = sigma * (dmu_a - dmu_b);
+            self.mean.accum_grad_at(cond_x, params, dmu, grad_out);
+            self.width.accum_grad_at(cond_x, params, dwidth, grad_out);
+            self.sigma.accum_grad_at(cond_x, params, dsigma, grad_out);
         }
         Ok(z)
     }
@@ -1130,7 +1162,8 @@ impl Argus {
         }
         let t = xv / m0;
         let t2 = t * t;
-        let u = 1.0 - t2;
+        // Cancellation-free 1 - (x/m0)^2 = ((m0 - x) / m0) * (1 + x/m0) near the endpoint m0.
+        let u = ((m0 - xv) / m0) * (1.0 + t);
         if u <= 0.0 {
             return 0.0;
         }
@@ -1172,8 +1205,8 @@ impl Argus {
         }
         // Substitution s = sqrt(1 - (x/m0)^2) in [s_b, s_a]:
         // Z = m0^2 * int_{s_b}^{s_a} s^{2p + 1} exp(c s^2) ds
-        let ua = (1.0 - (a / m0) * (a / m0)).max(0.0);
-        let ub = (1.0 - (b / m0) * (b / m0)).max(0.0);
+        let ua = (((m0 - a) / m0) * (1.0 + a / m0)).max(0.0);
+        let ub = (((m0 - b) / m0) * (1.0 + b / m0)).max(0.0);
         let sa = ua.sqrt();
         let sb = ub.sqrt();
         let exp_s = 2.0 * p + 1.0;

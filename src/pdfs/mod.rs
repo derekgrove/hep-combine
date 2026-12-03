@@ -797,7 +797,269 @@ impl Pdf {
                 let w = p.width.eval_at(cond_x, params).abs();
                 vec![mu - 4.0 * w, mu - w, mu, mu + w, mu + 4.0 * w]
             }
+            Self::Hist(p) => p.breakpoints_at(p.obs_idx),
+            Self::ParametricShapeBin(p) => p.bin_edges.clone(),
+            Self::Add(p) => p
+                .pdfs
+                .iter()
+                .flat_map(|child| child.sampling_hints(cond_x, params))
+                .collect(),
+            Self::Prod(p) => p
+                .factors
+                .iter()
+                .flat_map(|f| f.pdf.sampling_hints(cond_x, params))
+                .collect(),
             _ => Vec::new(),
+        }
+    }
+
+    /// Recursively extract localized `(centre, scale)` peak / sharp-edge features along observable
+    /// index `obs_idx`, recursing through `AddPdf` (all children) and `ProdPdf` (all factors
+    /// depending on `obs_idx`).
+    pub fn features(&self, obs_idx: usize, params: &[f64]) -> Vec<(f64, f64)> {
+        self.features_at(obs_idx, &[], &[], params)
+    }
+
+    /// Recursively extract `(centre, scale)` features along named observable `obs_name` given the
+    /// channel's ordered `obs_names`.
+    pub fn features_by_name(
+        &self,
+        obs_name: &str,
+        obs_names: &[String],
+        params: &[f64],
+    ) -> Vec<(f64, f64)> {
+        let Some(obs_idx) = obs_names.iter().position(|n| n == obs_name) else {
+            return Vec::new();
+        };
+        self.features_at(obs_idx, &[], &[], params)
+    }
+
+    /// Recursively extract `(centre, scale)` peak / sharp-edge features along `obs_idx` with
+    /// optional conditioning coordinates `cond_x` and integration `domain`.
+    pub fn features_at(
+        &self,
+        obs_idx: usize,
+        cond_x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+    ) -> Vec<(f64, f64)> {
+        let mut out = Vec::new();
+        self.collect_features_at(obs_idx, cond_x, domain, params, &mut out);
+        combinators::dedup_features(&mut out);
+        out
+    }
+
+    fn collect_features_at(
+        &self,
+        obs_idx: usize,
+        cond_x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        out: &mut Vec<(f64, f64)>,
+    ) {
+        let dom_range = domain
+            .get(obs_idx)
+            .copied()
+            .filter(|&(lo, hi)| lo.is_finite() && hi.is_finite() && hi > lo);
+        match self {
+            Self::Gaussian(p) if p.obs_idx == obs_idx => {
+                let mu = p.mean.eval_at(cond_x, params);
+                let s = p.sigma.eval_at(cond_x, params).abs();
+                if mu.is_finite() && s.is_finite() && s > 0.0 {
+                    out.push((mu, s));
+                }
+            }
+            Self::CrystalBall(p) if p.obs_idx == obs_idx => {
+                let mu = p.mean.eval_at(cond_x, params);
+                let s = p.sigma.eval_at(cond_x, params).abs();
+                if mu.is_finite() && s.is_finite() && s > 0.0 {
+                    out.push((mu, s));
+                }
+            }
+            Self::DoubleCrystalBall(p) if p.obs_idx == obs_idx => {
+                let mu = p.mean.eval_at(cond_x, params);
+                let s = p.sigma.eval_at(cond_x, params).abs();
+                if mu.is_finite() && s.is_finite() && s > 0.0 {
+                    out.push((mu, s));
+                }
+            }
+            Self::Voigtian(p) if p.obs_idx == obs_idx => {
+                let mu = p.mean.eval_at(cond_x, params);
+                let w = p.width.eval_at(cond_x, params).abs();
+                let s = p.sigma.eval_at(cond_x, params).abs();
+                let scale = (s * s + 0.25 * w * w).sqrt();
+                if mu.is_finite() && scale.is_finite() && scale > 0.0 {
+                    out.push((mu, scale));
+                }
+            }
+            Self::BreitWigner(p) if p.obs_idx == obs_idx => {
+                let mu = p.mean.eval_at(cond_x, params);
+                let h = 0.5 * p.width.eval_at(cond_x, params).abs();
+                if mu.is_finite() && h.is_finite() && h > 0.0 {
+                    out.push((mu, h));
+                }
+            }
+            Self::Landau(p) if p.obs_idx == obs_idx => {
+                let mpv = p.mpv.eval_at(cond_x, params);
+                let s = p.sigma.eval_at(cond_x, params).abs();
+                if mpv.is_finite() && s.is_finite() && s > 0.0 {
+                    out.push((mpv, s));
+                }
+            }
+            Self::Argus(p) if p.obs_idx == obs_idx => {
+                let m0 = p.m0.eval_at(cond_x, params);
+                let c = p.c.eval_at(cond_x, params);
+                if m0.is_finite() && m0 > 0.0 && c.is_finite() {
+                    let s = (m0 / (2.0 * c.abs().max(10.0))).min(0.05 * m0);
+                    if s > 0.0 {
+                        out.push((m0, s));
+                    }
+                }
+            }
+            Self::Exponential(p) if p.obs_idx == obs_idx => {
+                if let Some((lo, hi)) = dom_range {
+                    let lam = p.lambda.eval_at(cond_x, params);
+                    let range = hi - lo;
+                    if lam.is_finite() && lam != 0.0 {
+                        let s = 1.0 / lam.abs();
+                        if s < 0.05 * range {
+                            let edge = if lam < 0.0 { lo } else { hi };
+                            out.push((edge, s));
+                        }
+                    }
+                }
+            }
+            Self::SumExp(p) if p.obs_idx == obs_idx => {
+                if let Some((lo, hi)) = dom_range {
+                    let range = hi - lo;
+                    for (_, lam_ref) in &p.terms {
+                        let lam = lam_ref.eval_at(cond_x, params);
+                        if lam.is_finite() && lam != 0.0 {
+                            let s = 1.0 / lam.abs();
+                            if s < 0.05 * range {
+                                let edge = if lam < 0.0 { lo } else { hi };
+                                out.push((edge, s));
+                            }
+                        }
+                    }
+                }
+            }
+            Self::PowerLaw(p) if p.obs_idx == obs_idx => {
+                if let Some((lo, hi)) = dom_range {
+                    let alpha = p.alpha.eval_at(cond_x, params);
+                    let range = hi - lo;
+                    if alpha.is_finite() && alpha.abs() > 1.0 {
+                        let edge = if alpha < 0.0 { lo } else { hi };
+                        let s = edge.abs().max(1e-3 * range) / alpha.abs();
+                        if s > 0.0 && s < 0.05 * range {
+                            out.push((edge, s));
+                        }
+                    }
+                }
+            }
+            Self::Hist(p) => {
+                out.extend(p.features_at(obs_idx));
+            }
+            Self::Generic(p) => {
+                let (feats, _) = p.features_and_breakpoints_at(obs_idx, cond_x, domain, params);
+                out.extend(feats);
+            }
+            Self::ParametricShapeBin(p) => {
+                if p.pdf.observables().contains(&obs_idx) {
+                    p.pdf
+                        .collect_features_at(obs_idx, cond_x, domain, params, out);
+                }
+            }
+            Self::Add(p) => {
+                for child in &p.pdfs {
+                    child.collect_features_at(obs_idx, cond_x, domain, params, out);
+                }
+            }
+            Self::Prod(p) => {
+                for f in &p.factors {
+                    if f.pdf.observables().contains(&obs_idx) {
+                        f.pdf
+                            .collect_features_at(obs_idx, cond_x, domain, params, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Recursively extract exact interior panel breakpoints (junctions, endpoints, histogram bin
+    /// edges, piecewise formula thresholds) along observable index `obs_idx`.
+    pub(crate) fn breakpoints_at(
+        &self,
+        obs_idx: usize,
+        cond_x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+    ) -> Vec<f64> {
+        let mut out = Vec::new();
+        self.collect_breakpoints_at(obs_idx, cond_x, domain, params, &mut out);
+        out.retain(|v| v.is_finite());
+        out.sort_by(f64::total_cmp);
+        out.dedup_by(|a, b| (*a - *b).abs() <= 1e-12 * (1.0 + b.abs()));
+        out
+    }
+
+    fn collect_breakpoints_at(
+        &self,
+        obs_idx: usize,
+        cond_x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        out: &mut Vec<f64>,
+    ) {
+        match self {
+            Self::CrystalBall(p) if p.obs_idx == obs_idx => {
+                let mu = p.mean.eval_at(cond_x, params);
+                let s = p.sigma.eval_at(cond_x, params).abs();
+                let a = p.alpha.eval_at(cond_x, params);
+                out.push(mu - a * s);
+                out.push(mu);
+            }
+            Self::DoubleCrystalBall(p) if p.obs_idx == obs_idx => {
+                let mu = p.mean.eval_at(cond_x, params);
+                let s = p.sigma.eval_at(cond_x, params).abs();
+                let al = p.alpha_l.eval_at(cond_x, params).abs();
+                let ar = p.alpha_r.eval_at(cond_x, params).abs();
+                out.push(mu - al * s);
+                out.push(mu);
+                out.push(mu + ar * s);
+            }
+            Self::Argus(p) if p.obs_idx == obs_idx => {
+                let m0 = p.m0.eval_at(cond_x, params);
+                out.push(0.0);
+                out.push(m0);
+            }
+            Self::Hist(p) => {
+                out.extend(p.breakpoints_at(obs_idx));
+            }
+            Self::ParametricShapeBin(p) => {
+                if p.pdf.observables().contains(&obs_idx) {
+                    out.extend_from_slice(&p.bin_edges);
+                }
+            }
+            Self::Generic(p) => {
+                let (_, bps) = p.features_and_breakpoints_at(obs_idx, cond_x, domain, params);
+                out.extend(bps);
+            }
+            Self::Add(p) => {
+                for child in &p.pdfs {
+                    child.collect_breakpoints_at(obs_idx, cond_x, domain, params, out);
+                }
+            }
+            Self::Prod(p) => {
+                for f in &p.factors {
+                    if f.pdf.observables().contains(&obs_idx) {
+                        f.pdf
+                            .collect_breakpoints_at(obs_idx, cond_x, domain, params, out);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 

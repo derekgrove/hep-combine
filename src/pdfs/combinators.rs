@@ -9,7 +9,7 @@ use crate::fit::Rng;
 use crate::formula::Expr;
 
 use super::analytic::domain_1d;
-use super::special::{adaptive_integrate_vec, QuadConfig, GL32_HALF};
+use super::special::{adaptive_integrate_vec, graded_mesh_edges_params, QuadConfig};
 use super::{ParamRef, Pdf};
 
 // ============================================================================
@@ -83,6 +83,173 @@ impl GenericPdf {
         val
     }
 
+    /// Inspect the formula AST (and optionally probe numerically when `domain` and all other
+    /// observables are available) to detect localized `(centre, scale)` peak features and
+    /// piecewise breakpoints along observable `obs_idx`.
+    pub(crate) fn features_and_breakpoints_at(
+        &self,
+        obs_idx: usize,
+        cond_x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+    ) -> (Vec<(f64, f64)>, Vec<f64>) {
+        let mut target_slots = Vec::new();
+        let mut base_args = Vec::with_capacity(self.bindings.len());
+        let mut can_probe = true;
+        for (k, b) in self.bindings.iter().enumerate() {
+            match b {
+                GenericArg::Obs(oi) => {
+                    if *oi == obs_idx {
+                        target_slots.push(k);
+                        base_args.push(f64::NAN);
+                    } else {
+                        let v = cond_x.get(*oi).copied().unwrap_or(f64::NAN);
+                        if !v.is_finite() {
+                            can_probe = false;
+                        }
+                        base_args.push(v);
+                    }
+                }
+                GenericArg::Param(p) => {
+                    let mut p_obs = Vec::new();
+                    p.collect_obs(&mut p_obs);
+                    if p_obs.contains(&obs_idx) {
+                        target_slots.push(k);
+                        base_args.push(f64::NAN);
+                    } else {
+                        let v = p.eval_at(cond_x, params);
+                        if !v.is_finite() {
+                            can_probe = false;
+                        }
+                        base_args.push(v);
+                    }
+                }
+            }
+        }
+        if target_slots.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+
+        let mut features: Vec<(f64, f64)> = Vec::new();
+        let mut breakpoints: Vec<f64> = Vec::new();
+        extract_expr_features(
+            &self.expr,
+            &target_slots,
+            &base_args,
+            &mut features,
+            &mut breakpoints,
+        );
+
+        let dom_opt = domain
+            .get(obs_idx)
+            .copied()
+            .filter(|&(lo, hi)| lo.is_finite() && hi.is_finite() && hi > lo);
+
+        if let (Some((lo, hi)), true) = (dom_opt, can_probe) {
+            let range = hi - lo;
+            let max_obs = domain.len().max(cond_x.len()).max(obs_idx + 1);
+            let mut x_buf = vec![0.0_f64; max_obs];
+            for (i, &v) in cond_x.iter().enumerate() {
+                x_buf[i] = v;
+            }
+            let mut eval_at = |xv: f64| -> f64 {
+                x_buf[obs_idx] = xv;
+                self.eval_unnorm_and_grad(&x_buf, params, &mut [])
+            };
+
+            // Refine width of any AST-extracted centre inside [lo, hi] whose linear slope gave
+            // a coarser scale than the actual peak (e.g. exp(-1e8*(x-c)^2) or 1/((x-c)^2 + g^2)).
+            for (c, s) in &mut features {
+                if *c >= lo && *c <= hi {
+                    let fc = eval_at(*c);
+                    if fc.is_finite() && fc > 0.0 {
+                        let probe_s = (*s).min(0.25 * range);
+                        let fl = if *c - 0.5 * probe_s >= lo {
+                            eval_at(*c - 0.5 * probe_s)
+                        } else {
+                            0.0
+                        };
+                        let fr = if *c + 0.5 * probe_s <= hi {
+                            eval_at(*c + 0.5 * probe_s)
+                        } else {
+                            0.0
+                        };
+                        if fl.max(fr) < 0.05 * fc || *s >= 0.05 * range {
+                            if let Some(hw) = probe_half_width(*c, lo, hi, fc, &mut eval_at) {
+                                if hw < *s {
+                                    *s = hw;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // If AST inspection found no features inside [lo, hi] (e.g. expanded polynomial),
+            // run a fast 128-point scan to localize any sharp peak numerically.
+            let has_interior_feat = features
+                .iter()
+                .any(|&(c, s)| c >= lo - 12.0 * s && c <= hi + 12.0 * s && s < 0.2 * range);
+            if !has_interior_feat {
+                let n_scan = 128usize;
+                let mut best_x = lo;
+                let mut best_v = 0.0_f64;
+                let mut best_i = 0usize;
+                let mut sum_v = 0.0_f64;
+                for i in 0..=n_scan {
+                    let xv = lo + range * (i as f64 / n_scan as f64);
+                    let v = eval_at(xv);
+                    if v.is_finite() && v > 0.0 {
+                        sum_v += v;
+                        if v > best_v {
+                            best_v = v;
+                            best_x = xv;
+                            best_i = i;
+                        }
+                    }
+                }
+                let avg_v = sum_v / (n_scan + 1) as f64;
+                if best_v > 0.0 && best_v > 4.0 * avg_v {
+                    // Golden-section refinement on the bracket around best_i.
+                    let mut a = lo + range * (best_i.saturating_sub(1) as f64 / n_scan as f64);
+                    let mut b = lo + range * ((best_i + 1).min(n_scan) as f64 / n_scan as f64);
+                    let phi = 0.618_033_988_749_894_9_f64;
+                    let mut x1 = b - phi * (b - a);
+                    let mut x2 = a + phi * (b - a);
+                    let mut f1 = eval_at(x1);
+                    let mut f2 = eval_at(x2);
+                    for _ in 0..20 {
+                        if f1 > f2 {
+                            b = x2;
+                            x2 = x1;
+                            f2 = f1;
+                            x1 = b - phi * (b - a);
+                            f1 = eval_at(x1);
+                        } else {
+                            a = x1;
+                            x1 = x2;
+                            f1 = f2;
+                            x2 = a + phi * (b - a);
+                            f2 = eval_at(x2);
+                        }
+                    }
+                    let c_peak = if f1 > f2 { x1 } else { x2 };
+                    let f_peak = f1.max(f2).max(best_v);
+                    let c_use = if f1.max(f2) >= best_v { c_peak } else { best_x };
+                    if let Some(hw) = probe_half_width(c_use, lo, hi, f_peak, &mut eval_at) {
+                        features.push((c_use, hw));
+                    }
+                }
+            }
+        }
+
+        dedup_features(&mut features);
+        breakpoints.retain(|v| v.is_finite());
+        breakpoints.sort_by(f64::total_cmp);
+        breakpoints.dedup_by(|a, b| (*a - *b).abs() <= 1e-12 * (1.0 + b.abs()));
+        (features, breakpoints)
+    }
+
     /// Integrate this `GenericPdf` over the specified observable indices `integrate_obs`
     /// (treating all other observables in `cond_x` as fixed).
     pub fn integral_over_obs_and_grad(
@@ -125,13 +292,18 @@ impl GenericPdf {
                 } else {
                     Vec::new()
                 };
+                // Minimum 64 uniform panels + graded AST/probe features and purely relative tolerance
+                // (atol = 0.0) so narrow peaks never slip between nodes and normalization is strictly
+                // invariant under rescaling the formula by any positive constant.
+                let (feats, bps) = self.features_and_breakpoints_at(oi, cond_x, domain, params);
+                let edges = graded_mesh_edges_params(lo, hi, 64, &feats, &bps, 0.5, 12.0, 1.4);
                 let cfg = QuadConfig {
                     rtol: 1e-10,
-                    atol: 1e-12,
-                    max_depth: 14,
+                    atol: 0.0,
+                    max_depth: 20,
                 };
                 let (z, ext) =
-                    adaptive_integrate_vec(lo, hi, n_active, cfg, &[], |xv, out| {
+                    adaptive_integrate_vec(lo, hi, n_active, cfg, &edges, |xv, out| {
                         x_buf[oi] = xv;
                         if want_grad {
                             for &idx in &active {
@@ -167,27 +339,41 @@ impl GenericPdf {
                 } else {
                     Vec::new()
                 };
-                // Outer 32-pt Gauss-Legendre over o0, inner adaptive GK15 over o1.
-                let mid0 = 0.5 * (lo0 + hi0);
-                let half0 = 0.5 * (hi0 - lo0);
-                let mut total_z = 0.0_f64;
-                let mut total_g = vec![0.0_f64; n_active];
-                for &(xi, wi) in &GL32_HALF {
-                    let dx0 = half0 * xi;
-                    for &x0 in &[mid0 - dx0, mid0 + dx0] {
+                // Adaptive outer GK15 over o0 (with AST feature grading + 16 uniform base panels)
+                // and adaptive inner GK15 over o1 (with AST + conditional feature grading).
+                // Both use purely relative tolerance (atol = 0.0) for strict scale invariance.
+                let (feats0, bps0) = self.features_and_breakpoints_at(o0, cond_x, domain, params);
+                let edges0 = graded_mesh_edges_params(lo0, hi0, 16, &feats0, &bps0, 1.0, 10.0, 1.5);
+                let cfg_outer = QuadConfig {
+                    rtol: 1e-9,
+                    atol: 0.0,
+                    max_depth: 12,
+                };
+                let cfg_inner = QuadConfig {
+                    rtol: 1e-10,
+                    atol: 0.0,
+                    max_depth: 14,
+                };
+                let mut inner_err: Option<String> = None;
+                let res = adaptive_integrate_vec(
+                    lo0,
+                    hi0,
+                    n_active,
+                    cfg_outer,
+                    &edges0,
+                    |x0, outer_out| {
                         x_buf[o0] = x0;
-                        let cfg = QuadConfig {
-                            rtol: 1e-9,
-                            atol: 1e-11,
-                            max_depth: 10,
-                        };
-                        let (inner_z, inner_g) = adaptive_integrate_vec(
+                        let (feats1, bps1) =
+                            self.features_and_breakpoints_at(o1, &x_buf, domain, params);
+                        let edges1 =
+                            graded_mesh_edges_params(lo1, hi1, 16, &feats1, &bps1, 1.0, 10.0, 1.5);
+                        match adaptive_integrate_vec(
                             lo1,
                             hi1,
                             n_active,
-                            cfg,
-                            &[],
-                            |x1, out| {
+                            cfg_inner,
+                            &edges1,
+                            |x1, inner_out| {
                                 x_buf[o1] = x1;
                                 if want_grad {
                                     for &idx in &active {
@@ -196,21 +382,33 @@ impl GenericPdf {
                                     let v =
                                         self.eval_unnorm_and_grad(&x_buf, params, &mut full_grad);
                                     for (slot, &idx) in active.iter().enumerate() {
-                                        out[slot] = full_grad[idx];
+                                        inner_out[slot] = full_grad[idx];
                                     }
                                     v
                                 } else {
                                     self.eval_unnorm_and_grad(&x_buf, params, &mut [])
                                 }
                             },
-                        )?;
-                        let wt = half0 * wi;
-                        total_z += wt * inner_z;
-                        for j in 0..n_active {
-                            total_g[j] += wt * inner_g[j];
+                        ) {
+                            Ok((iz, ig)) => {
+                                if want_grad {
+                                    outer_out.copy_from_slice(&ig);
+                                }
+                                iz
+                            }
+                            Err(e) => {
+                                if inner_err.is_none() {
+                                    inner_err = Some(e);
+                                }
+                                f64::NAN
+                            }
                         }
-                    }
+                    },
+                );
+                if let Some(e) = inner_err {
+                    return Err(e);
                 }
+                let (total_z, total_g) = res?;
                 if want_grad {
                     for (slot, &idx) in active.iter().enumerate() {
                         grad_out[idx] += total_g[slot];
@@ -254,6 +452,253 @@ impl GenericPdf {
             }
         }
     }
+}
+
+/// Check if an [`Expr`] references any positional slot in `slots`.
+fn expr_uses_slots(expr: &Expr, slots: &[usize]) -> bool {
+    match expr {
+        Expr::Number(_) => false,
+        Expr::Arg(k) => slots.contains(k),
+        Expr::Neg(a) | Expr::Not(a) => expr_uses_slots(a, slots),
+        Expr::Binary(_, a, b) | Expr::Compare(_, a, b) | Expr::Logic(_, a, b) => {
+            expr_uses_slots(a, slots) || expr_uses_slots(b, slots)
+        }
+        Expr::Ternary(c, a, b) => {
+            expr_uses_slots(c, slots) || expr_uses_slots(a, slots) || expr_uses_slots(b, slots)
+        }
+        Expr::Call(_, args) => args.iter().any(|a| expr_uses_slots(a, slots)),
+    }
+}
+
+/// If `expr` is affine `slope * x + intercept` in the observable slots `target_slots` (with all
+/// other slots evaluated from `base_args`), returns `Some((slope, intercept))`.
+fn linear_in_obs(expr: &Expr, target_slots: &[usize], base_args: &[f64]) -> Option<(f64, f64)> {
+    if !expr_uses_slots(expr, target_slots) {
+        let v = expr.eval_value(base_args);
+        return v.is_finite().then_some((0.0, v));
+    }
+    match expr {
+        Expr::Arg(k) if target_slots.contains(k) => Some((1.0, 0.0)),
+        Expr::Neg(a) => linear_in_obs(a, target_slots, base_args).map(|(s, b)| (-s, -b)),
+        Expr::Binary('+', a, b) => {
+            let (sa, ba) = linear_in_obs(a, target_slots, base_args)?;
+            let (sb, bb) = linear_in_obs(b, target_slots, base_args)?;
+            Some((sa + sb, ba + bb))
+        }
+        Expr::Binary('-', a, b) => {
+            let (sa, ba) = linear_in_obs(a, target_slots, base_args)?;
+            let (sb, bb) = linear_in_obs(b, target_slots, base_args)?;
+            Some((sa - sb, ba - bb))
+        }
+        Expr::Binary('*', a, b) => {
+            let (sa, ba) = linear_in_obs(a, target_slots, base_args)?;
+            let (sb, bb) = linear_in_obs(b, target_slots, base_args)?;
+            if sa == 0.0 {
+                Some((ba * sb, ba * bb))
+            } else if sb == 0.0 {
+                Some((sa * bb, ba * bb))
+            } else {
+                None
+            }
+        }
+        Expr::Binary('/', a, b) => {
+            let (sa, ba) = linear_in_obs(a, target_slots, base_args)?;
+            let (sb, bb) = linear_in_obs(b, target_slots, base_args)?;
+            if sb == 0.0 && bb != 0.0 {
+                Some((sa / bb, ba / bb))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Match a squared affine expression `(slope * x + intercept)^2` (possibly negated or multiplied
+/// by a constant), returning `Some((centre, effective_slope_sq))` where the expression is
+/// `± effective_slope_sq * (x - centre)^2`.
+fn quadratic_in_obs(expr: &Expr, target_slots: &[usize], base_args: &[f64]) -> Option<(f64, f64)> {
+    match expr {
+        Expr::Neg(inner) => quadratic_in_obs(inner, target_slots, base_args),
+        Expr::Binary('^', base, exp) => {
+            if !expr_uses_slots(exp, target_slots) {
+                let p = exp.eval_value(base_args);
+                if (p - 2.0).abs() <= 1e-12 {
+                    let (s, b) = linear_in_obs(base, target_slots, base_args)?;
+                    if s.is_finite() && b.is_finite() && s != 0.0 {
+                        return Some((-b / s, s * s));
+                    }
+                }
+            }
+            None
+        }
+        Expr::Binary('*', a, b) => {
+            if let (Some((sa, ba)), Some((sb, bb))) = (
+                linear_in_obs(a, target_slots, base_args),
+                linear_in_obs(b, target_slots, base_args),
+            ) {
+                if sa != 0.0 && sb != 0.0 {
+                    let ca = -ba / sa;
+                    let cb = -bb / sb;
+                    if (ca - cb).abs() <= 1e-12 * (1.0 + ca.abs()) {
+                        return Some((0.5 * (ca + cb), (sa * sb).abs()));
+                    }
+                }
+            }
+            if !expr_uses_slots(a, target_slots) {
+                let k = a.eval_value(base_args).abs();
+                if k.is_finite() && k > 0.0 {
+                    if let Some((c, s2)) = quadratic_in_obs(b, target_slots, base_args) {
+                        return Some((c, k * s2));
+                    }
+                }
+            }
+            if !expr_uses_slots(b, target_slots) {
+                let k = b.eval_value(base_args).abs();
+                if k.is_finite() && k > 0.0 {
+                    if let Some((c, s2)) = quadratic_in_obs(a, target_slots, base_args) {
+                        return Some((c, k * s2));
+                    }
+                }
+            }
+            None
+        }
+        Expr::Binary('/', a, b) => {
+            if !expr_uses_slots(b, target_slots) {
+                let d = b.eval_value(base_args).abs();
+                if d.is_finite() && d > 0.0 {
+                    if let Some((c, s2)) = quadratic_in_obs(a, target_slots, base_args) {
+                        return Some((c, s2 / d));
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Recursively walk `expr` extracting `(centre, scale)` peak features and comparison breakpoints.
+fn extract_expr_features(
+    expr: &Expr,
+    target_slots: &[usize],
+    base_args: &[f64],
+    features: &mut Vec<(f64, f64)>,
+    breakpoints: &mut Vec<f64>,
+) {
+    if !expr_uses_slots(expr, target_slots) {
+        return;
+    }
+    if let Some((slope, intercept)) = linear_in_obs(expr, target_slots, base_args) {
+        if slope.is_finite() && intercept.is_finite() && slope != 0.0 {
+            // Skip bare unshifted/unscaled `x` (slope == 1, intercept == 0).
+            if intercept != 0.0 || (slope.abs() - 1.0).abs() > 1e-12 {
+                let c = -intercept / slope;
+                let s = 1.0 / slope.abs();
+                if c.is_finite() && s.is_finite() && s > 0.0 {
+                    features.push((c, s));
+                }
+            }
+        }
+        return;
+    }
+    if let Some((c, s2)) = quadratic_in_obs(expr, target_slots, base_args) {
+        if c.is_finite() && s2.is_finite() && s2 > 0.0 {
+            let s = 1.0 / s2.sqrt();
+            if s.is_finite() && s > 0.0 {
+                features.push((c, s));
+                return;
+            }
+        }
+    }
+    match expr {
+        Expr::Compare(_, a, b) => {
+            if let (Some((sa, ba)), Some((sb, bb))) = (
+                linear_in_obs(a, target_slots, base_args),
+                linear_in_obs(b, target_slots, base_args),
+            ) {
+                let ds = sa - sb;
+                if ds.abs() > 0.0 {
+                    let bp = (bb - ba) / ds;
+                    if bp.is_finite() {
+                        breakpoints.push(bp);
+                    }
+                }
+            } else {
+                extract_expr_features(a, target_slots, base_args, features, breakpoints);
+                extract_expr_features(b, target_slots, base_args, features, breakpoints);
+            }
+        }
+        Expr::Neg(a) | Expr::Not(a) => {
+            extract_expr_features(a, target_slots, base_args, features, breakpoints);
+        }
+        Expr::Binary(_, a, b) | Expr::Logic(_, a, b) => {
+            extract_expr_features(a, target_slots, base_args, features, breakpoints);
+            extract_expr_features(b, target_slots, base_args, features, breakpoints);
+        }
+        Expr::Ternary(c, a, b) => {
+            extract_expr_features(c, target_slots, base_args, features, breakpoints);
+            extract_expr_features(a, target_slots, base_args, features, breakpoints);
+            extract_expr_features(b, target_slots, base_args, features, breakpoints);
+        }
+        Expr::Call(_, args) => {
+            for a in args {
+                extract_expr_features(a, target_slots, base_args, features, breakpoints);
+            }
+        }
+        Expr::Number(_) | Expr::Arg(_) => {}
+    }
+}
+
+/// Geometrically probe outward from a positive peak `f(c) = fc` to find its approximate half-width.
+fn probe_half_width<F: FnMut(f64) -> f64>(
+    c: f64,
+    lo: f64,
+    hi: f64,
+    fc: f64,
+    eval_at: &mut F,
+) -> Option<f64> {
+    let range = hi - lo;
+    let mut delta = 1e-8 * range;
+    let max_delta = 0.25 * range;
+    let thresh = 0.5 * fc;
+    while delta <= max_delta {
+        let vl = if c - delta >= lo {
+            eval_at(c - delta)
+        } else {
+            0.0
+        };
+        let vr = if c + delta <= hi {
+            eval_at(c + delta)
+        } else {
+            0.0
+        };
+        let vmax = vl.max(vr);
+        if vmax.is_finite() && vmax <= thresh {
+            return Some(delta);
+        }
+        delta *= 2.0;
+    }
+    None
+}
+
+/// Deduplicate `(centre, scale)` feature pairs by merging near-identical centres (keeping the
+/// narrower scale).
+pub(crate) fn dedup_features(features: &mut Vec<(f64, f64)>) {
+    features.retain(|&(c, s)| c.is_finite() && s.is_finite() && s > 0.0);
+    features.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(features.len());
+    for &(c, s) in features.iter() {
+        if let Some(last) = merged.last_mut() {
+            let c_tol = 1e-9 * (1.0 + last.0.abs().max(c.abs()));
+            if (c - last.0).abs() <= c_tol && (s - last.1).abs() <= 0.1 * last.1.min(s) {
+                last.1 = last.1.min(s);
+                continue;
+            }
+        }
+        merged.push((c, s));
+    }
+    *features = merged;
 }
 
 // ============================================================================
@@ -511,6 +956,47 @@ impl HistPdf {
             }
         }
         Ok(out)
+    }
+
+    /// Peak features `(bin_center, bin_width)` for bins carrying significant density.
+    pub(crate) fn features_at(&self, obs_idx: usize) -> Vec<(f64, f64)> {
+        if self.obs_idx != obs_idx || self.bin_contents.is_empty() {
+            return Vec::new();
+        }
+        let nb = self.bin_contents.len();
+        let mut max_d = 0.0_f64;
+        for i in 0..nb {
+            max_d = max_d.max(self.bin_density(i));
+        }
+        if max_d <= 0.0 || !max_d.is_finite() {
+            return Vec::new();
+        }
+        let range = self.bin_edges[nb] - self.bin_edges[0];
+        let mut feats = Vec::new();
+        for i in 0..nb {
+            let d = self.bin_density(i);
+            let w = self.bin_edges[i + 1] - self.bin_edges[i];
+            let is_local_peak = (i == 0 || d >= self.bin_density(i - 1))
+                && (i + 1 == nb || d >= self.bin_density(i + 1));
+            if d >= 0.1 * max_d && (is_local_peak || w < range / 16.0) {
+                feats.push((self.bin_center(i), w));
+            }
+        }
+        feats
+    }
+
+    /// Exact discontinuity / kink breakpoints (`bin_edges`, plus `bin_centers` for Linear mode).
+    pub(crate) fn breakpoints_at(&self, obs_idx: usize) -> Vec<f64> {
+        if self.obs_idx != obs_idx {
+            return Vec::new();
+        }
+        let mut bps = self.bin_edges.clone();
+        if self.interpolation == HistInterpolation::Linear {
+            for i in 0..self.bin_contents.len() {
+                bps.push(self.bin_center(i));
+            }
+        }
+        bps
     }
 }
 
@@ -1158,6 +1644,15 @@ pub struct ProdPdf {
     pub factors: Vec<ProdFactor>,
 }
 
+/// Connected component of [`ProdFactor`]s sharing normalized observable indices.
+struct ProdFactorGroup {
+    factor_indices: Vec<usize>,
+    /// Sorted, deduplicated union of normalized observable indices for this group.
+    norm_obs: Vec<usize>,
+    /// Whether any factor in this group depends on an observable outside `norm_obs`.
+    depends_on_other_obs: bool,
+}
+
 impl ProdPdf {
     /// Construct a purely factorized product (`conditional_obs: None` for all factors).
     pub fn factorized(pdfs: Vec<Pdf>) -> Self {
@@ -1177,21 +1672,331 @@ impl ProdPdf {
         Self { factors }
     }
 
-    /// Returns true if all unconditional factors act on pairwise-disjoint observable sets.
-    fn unconditional_disjoint(&self) -> bool {
-        let mut seen = Vec::new();
-        for f in &self.factors {
-            if f.conditional_obs.is_none() {
-                let obs = f.pdf.observables();
-                for o in obs {
-                    if seen.contains(&o) {
-                        return false;
+    /// Normalized observable indices for a single factor:
+    /// - When `conditional_obs` is `None`: all observables referenced by the factor PDF.
+    /// - When `conditional_obs` is `Some(cobs)`: for any 1D leaf PDF (whose `integral_and_grad_at`
+    ///   always integrates exclusively over its own `obs_idx`), returns `[obs_idx]` regardless of
+    ///   whether `cobs` listed the normalized observable (RooFit API) or the conditioning variable
+    ///   (declarative TOML); for `GenericPdf`, uses `cobs`; for `AddPdf`/`ProdPdf`, recurses.
+    fn factor_norm_obs(f: &ProdFactor) -> Vec<usize> {
+        fn cond_norm_obs(pdf: &Pdf, cobs: &[usize]) -> Vec<usize> {
+            match pdf {
+                Pdf::Gaussian(p) => vec![p.obs_idx],
+                Pdf::CrystalBall(p) => vec![p.obs_idx],
+                Pdf::DoubleCrystalBall(p) => vec![p.obs_idx],
+                Pdf::Voigtian(p) => vec![p.obs_idx],
+                Pdf::BreitWigner(p) => vec![p.obs_idx],
+                Pdf::Landau(p) => vec![p.obs_idx],
+                Pdf::Argus(p) => vec![p.obs_idx],
+                Pdf::Exponential(p) => vec![p.obs_idx],
+                Pdf::SumExp(p) => vec![p.obs_idx],
+                Pdf::PowerLaw(p) => vec![p.obs_idx],
+                Pdf::Bernstein(p) => vec![p.obs_idx],
+                Pdf::Chebychev(p) => vec![p.obs_idx],
+                Pdf::Laurent(p) => vec![p.obs_idx],
+                Pdf::Dijet(p) => vec![p.obs_idx],
+                Pdf::Hist(p) => vec![p.obs_idx],
+                Pdf::ParametricShapeBin(p) => cond_norm_obs(&p.pdf, cobs),
+                Pdf::Add(a) => {
+                    let mut v = Vec::new();
+                    for child in &a.pdfs {
+                        v.extend(cond_norm_obs(child, cobs));
                     }
-                    seen.push(o);
+                    v.sort_unstable();
+                    v.dedup();
+                    v
+                }
+                Pdf::Generic(_) | Pdf::Prod(_) => {
+                    let mut v = cobs.to_vec();
+                    v.sort_unstable();
+                    v.dedup();
+                    v
                 }
             }
         }
+        match &f.conditional_obs {
+            Some(cobs) => cond_norm_obs(&f.pdf, cobs),
+            None => f.pdf.observables(),
+        }
+    }
+
+    /// Returns true if ALL factors (both unconditional and conditional) have pairwise-disjoint
+    /// normalized observable sets.
+    fn normalized_obs_disjoint(&self) -> bool {
+        let mut seen = Vec::new();
+        for f in &self.factors {
+            for o in Self::factor_norm_obs(f) {
+                if seen.contains(&o) {
+                    return false;
+                }
+                seen.push(o);
+            }
+        }
         true
+    }
+
+    /// Partition `self.factors` into connected components sharing normalized observables,
+    /// validating that cross-group conditional dependencies are acyclic.
+    fn factor_groups(&self) -> Result<Vec<ProdFactorGroup>, String> {
+        let n = self.factors.len();
+        let norm_sets: Vec<Vec<usize>> = self.factors.iter().map(Self::factor_norm_obs).collect();
+        let all_sets: Vec<Vec<usize>> = self.factors.iter().map(|f| f.pdf.observables()).collect();
+
+        // Union-find over factor indices sharing any normalized observable.
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find(parent: &mut [usize], mut i: usize) -> usize {
+            while parent[i] != i {
+                parent[i] = parent[parent[i]];
+                i = parent[i];
+            }
+            i
+        }
+        for i in 0..n {
+            for j in (i + 1)..n {
+                if norm_sets[i].iter().any(|o| norm_sets[j].contains(o)) {
+                    let ri = find(&mut parent, i);
+                    let rj = find(&mut parent, j);
+                    if ri != rj {
+                        if ri < rj {
+                            parent[rj] = ri;
+                        } else {
+                            parent[ri] = rj;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut root_to_group: Vec<Option<usize>> = vec![None; n];
+        let mut groups: Vec<ProdFactorGroup> = Vec::new();
+        for (i, norm_i) in norm_sets.iter().enumerate() {
+            let r = find(&mut parent, i);
+            let g_idx = match root_to_group[r] {
+                Some(idx) => idx,
+                None => {
+                    let idx = groups.len();
+                    root_to_group[r] = Some(idx);
+                    groups.push(ProdFactorGroup {
+                        factor_indices: Vec::new(),
+                        norm_obs: Vec::new(),
+                        depends_on_other_obs: false,
+                    });
+                    idx
+                }
+            };
+            groups[g_idx].factor_indices.push(i);
+            groups[g_idx].norm_obs.extend_from_slice(norm_i);
+        }
+
+        for g in &mut groups {
+            g.norm_obs.sort_unstable();
+            g.norm_obs.dedup();
+            g.depends_on_other_obs = g.factor_indices.iter().any(|&fi| {
+                all_sets[fi]
+                    .iter()
+                    .any(|o| !g.norm_obs.contains(o))
+            });
+        }
+
+        // Verify acyclic cross-group conditioning dependencies via Kahn's algorithm.
+        let ng = groups.len();
+        if ng > 1 {
+            let mut indeg = vec![0usize; ng];
+            let mut adj = vec![Vec::new(); ng];
+            for a in 0..ng {
+                for b in 0..ng {
+                    if a == b {
+                        continue;
+                    }
+                    // Group `a` depends on group `b` if a factor in `a` uses an observable normalized by `b`.
+                    let a_uses_b = groups[a].factor_indices.iter().any(|&fi| {
+                        all_sets[fi]
+                            .iter()
+                            .any(|o| groups[b].norm_obs.contains(o))
+                    });
+                    if a_uses_b {
+                        adj[b].push(a);
+                        indeg[a] += 1;
+                    }
+                }
+            }
+            let mut queue: Vec<usize> = (0..ng).filter(|&i| indeg[i] == 0).collect();
+            let mut visited = 0usize;
+            while let Some(u) = queue.pop() {
+                visited += 1;
+                for &v in &adj[u] {
+                    indeg[v] -= 1;
+                    if indeg[v] == 0 {
+                        queue.push(v);
+                    }
+                }
+            }
+            if visited < ng {
+                return Err("cyclic observable dependency between conditional ProdPdf factors".into());
+            }
+        }
+
+        Ok(groups)
+    }
+
+    /// Evaluate the unnormalized product of factors in an overlapping group `g` (using component-normalized
+    /// evaluation for nested composite factors like `AddPdf` so RooFit mixture weights are respected).
+    fn eval_group_unnorm_and_grad(
+        &self,
+        g: &ProdFactorGroup,
+        x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        let m = g.factor_indices.len();
+        if m == 0 {
+            return Ok(1.0);
+        }
+        let want_grad = !grad_out.is_empty();
+        if !want_grad {
+            let mut prod = 1.0_f64;
+            for &fi in &g.factor_indices {
+                let f = &self.factors[fi];
+                let v = match &f.pdf {
+                    Pdf::Add(_) | Pdf::Prod(_) | Pdf::ParametricShapeBin(_) => {
+                        match &f.conditional_obs {
+                            None => f.pdf.eval_norm_and_grad(x, domain, params, &mut [])?,
+                            Some(cobs) => f.pdf.eval_norm_conditional_and_grad(
+                                x,
+                                cobs,
+                                domain,
+                                params,
+                                &mut [],
+                            )?,
+                        }
+                    }
+                    _ => f.pdf.eval_unnorm_and_grad(x, params, &mut []),
+                };
+                prod *= v;
+            }
+            return Ok(prod);
+        }
+        let mut vals = Vec::with_capacity(m);
+        let mut grads = Vec::with_capacity(m);
+        for &fi in &g.factor_indices {
+            let f = &self.factors[fi];
+            let mut fg = vec![0.0_f64; grad_out.len()];
+            let v = match &f.pdf {
+                Pdf::Add(_) | Pdf::Prod(_) | Pdf::ParametricShapeBin(_) => {
+                    match &f.conditional_obs {
+                        None => f.pdf.eval_norm_and_grad(x, domain, params, &mut fg)?,
+                        Some(cobs) => f.pdf.eval_norm_conditional_and_grad(
+                            x,
+                            cobs,
+                            domain,
+                            params,
+                            &mut fg,
+                        )?,
+                    }
+                }
+                _ => f.pdf.eval_unnorm_and_grad(x, params, &mut fg),
+            };
+            vals.push(v);
+            grads.push(fg);
+        }
+        Ok(accumulate_product_rule(&vals, &grads, grad_out))
+    }
+
+    /// Numerically integrate an overlapping 1D factor group `g` over its shared normalized
+    /// observable `oi`, holding any conditioning observables in `cond_x` fixed, using graded
+    /// recursive feature breakpoints and purely relative adaptive GK15 quadrature.
+    fn integrate_group_1d(
+        &self,
+        g: &ProdFactorGroup,
+        oi: usize,
+        cond_x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        let (lo, hi) = domain_1d(domain, oi)?;
+        let want_grad = !grad_out.is_empty();
+        let mut active = Vec::new();
+        if want_grad {
+            for &fi in &g.factor_indices {
+                self.factors[fi].pdf.collect_params(&mut active);
+            }
+            active.sort_unstable();
+            active.dedup();
+            active.retain(|&idx| idx < grad_out.len());
+        }
+        let n_active = active.len();
+        let max_obs = domain.len().max(cond_x.len()).max(oi + 1);
+        let mut x_buf = vec![0.0_f64; max_obs];
+        for (i, &v) in cond_x.iter().enumerate() {
+            x_buf[i] = v;
+        }
+        let mut full_grad = if want_grad {
+            vec![0.0_f64; grad_out.len()]
+        } else {
+            Vec::new()
+        };
+
+        // Collect recursive graded features & breakpoints from every factor in the overlapping group
+        // so tails beyond ±3σ are resolved accurately.
+        let mut feats = Vec::new();
+        let mut bps = Vec::new();
+        for &fi in &g.factor_indices {
+            feats.extend(self.factors[fi].pdf.features_at(oi, cond_x, domain, params));
+            bps.extend(self.factors[fi].pdf.breakpoints_at(oi, cond_x, domain, params));
+        }
+        dedup_features(&mut feats);
+        let edges = graded_mesh_edges_params(lo, hi, 32, &feats, &bps, 0.5, 12.0, 1.4);
+
+        let cfg = QuadConfig {
+            rtol: 1e-10,
+            atol: 0.0,
+            max_depth: 18,
+        };
+        let mut eval_err: Option<String> = None;
+        let res = adaptive_integrate_vec(lo, hi, n_active, cfg, &edges, |xv, out| {
+            x_buf[oi] = xv;
+            if want_grad {
+                for &idx in &active {
+                    full_grad[idx] = 0.0;
+                }
+                match self.eval_group_unnorm_and_grad(g, &x_buf, domain, params, &mut full_grad) {
+                    Ok(v) => {
+                        for (slot, &idx) in active.iter().enumerate() {
+                            out[slot] = full_grad[idx];
+                        }
+                        v
+                    }
+                    Err(e) => {
+                        if eval_err.is_none() {
+                            eval_err = Some(e);
+                        }
+                        f64::NAN
+                    }
+                }
+            } else {
+                match self.eval_group_unnorm_and_grad(g, &x_buf, domain, params, &mut []) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if eval_err.is_none() {
+                            eval_err = Some(e);
+                        }
+                        f64::NAN
+                    }
+                }
+            }
+        });
+        if let Some(e) = eval_err {
+            return Err(e);
+        }
+        let (z, ext) = res?;
+        if want_grad {
+            for (slot, &idx) in active.iter().enumerate() {
+                grad_out[idx] += ext[slot];
+            }
+        }
+        Ok(z)
     }
 
     /// Exact product-rule evaluation of $\prod_k g_k(x)$ and its gradient (handles zero factors without 0/0).
@@ -1220,10 +2025,10 @@ impl ProdPdf {
     }
 
     /// Integral of [`ProdPdf`]:
-    /// - If unconditional factors are disjoint and there are no conditional factors: exact $\prod_k Z_k$.
-    /// - If conditional factors exist alongside disjoint unconditional factors: returns product of
-    ///   unconditional $Z_k$ (since conditional factors integrate to 1 for every conditioning value).
-    /// - If unconditional factors overlap on a shared 1D observable: integrates $\prod g_k(x)$ via adaptive GK15.
+    /// - Disjoint factors: exact product of unconditional $Z_k$ (conditional singletons integrate to 1).
+    /// - Overlapping 1D groups: integrates $\prod_{k \in G} g_k(x)$ via graded adaptive GK15.
+    /// - Overlapping conditional groups require conditioning observable values in `cond_x`; returns
+    ///   an explicit error if conditioning values are missing or if overlap spans >1 observable.
     pub fn integral_and_grad_at(
         &self,
         cond_x: &[f64],
@@ -1234,121 +2039,61 @@ impl ProdPdf {
         if self.factors.is_empty() {
             return Ok(1.0);
         }
-        let has_cond = self.factors.iter().any(|f| f.conditional_obs.is_some());
-        if !has_cond && self.unconditional_disjoint() {
-            let want_grad = !grad_out.is_empty();
-            let mut vals = Vec::with_capacity(self.factors.len());
-            let mut grads = Vec::with_capacity(self.factors.len());
-            for f in &self.factors {
-                let mut g = if want_grad {
-                    vec![0.0_f64; grad_out.len()]
-                } else {
-                    Vec::new()
-                };
-                let z = f.pdf.integral_and_grad_at(cond_x, domain, params, &mut g)?;
-                vals.push(z);
-                grads.push(g);
-            }
-            if want_grad {
-                return Ok(accumulate_product_rule(&vals, &grads, grad_out));
-            }
-            return Ok(vals.iter().product());
-        }
-
-        if has_cond {
-            // In a normalized conditional product p(x|y)*q(y), the 2D integral of the normalized
-            // conditional factor over x is identically 1 for all y, so the total integral equals
-            // the integral of the unconditional factors (or 1.0 if all are conditional).
-            let mut vals = Vec::new();
-            let mut grads = Vec::new();
-            let want_grad = !grad_out.is_empty();
-            for f in &self.factors {
-                if f.conditional_obs.is_none() {
-                    let mut g = if want_grad {
-                        vec![0.0_f64; grad_out.len()]
-                    } else {
-                        Vec::new()
-                    };
-                    let z = f.pdf.integral_and_grad_at(cond_x, domain, params, &mut g)?;
-                    vals.push(z);
-                    grads.push(g);
-                }
-            }
-            if vals.is_empty() {
-                return Ok(1.0);
-            }
-            if want_grad {
-                return Ok(accumulate_product_rule(&vals, &grads, grad_out));
-            }
-            return Ok(vals.iter().product());
-        }
-
-        // Overlapping unconditional factors (e.g. 1D g1(x) * g2(x)): adaptive quadrature on shared obs.
-        let mut obs = Vec::new();
-        self.collect_obs(&mut obs);
-        obs.sort_unstable();
-        obs.dedup();
-        if obs.len() != 1 {
-            return Err(format!(
-                "overlapping non-conditional ProdPdf integration currently supports 1D shared observable, got {} observables",
-                obs.len()
-            ));
-        }
-        let oi = obs[0];
-        let (lo, hi) = domain_1d(domain, oi)?;
+        let groups = self.factor_groups()?;
         let want_grad = !grad_out.is_empty();
-        let mut active = Vec::new();
-        if want_grad {
-            self.collect_params(&mut active);
-            active.sort_unstable();
-            active.dedup();
-            active.retain(|&idx| idx < grad_out.len());
-        }
-        let n_active = active.len();
-        let max_obs = domain.len().max(cond_x.len()).max(oi + 1);
-        let mut x_buf = vec![0.0_f64; max_obs];
-        for (i, &v) in cond_x.iter().enumerate() {
-            x_buf[i] = v;
-        }
-        let mut full_grad = if want_grad {
-            vec![0.0_f64; grad_out.len()]
-        } else {
-            Vec::new()
-        };
-        let mut bps = Vec::new();
-        for f in &self.factors {
-            bps.extend(f.pdf.sampling_hints(cond_x, params));
-        }
-        let cfg = QuadConfig {
-            rtol: 1e-10,
-            atol: 1e-12,
-            max_depth: 14,
-        };
-        let (z, ext) =
-            adaptive_integrate_vec(lo, hi, n_active, cfg, &bps, |xv, out| {
-                x_buf[oi] = xv;
-                if want_grad {
-                    for &idx in &active {
-                        full_grad[idx] = 0.0;
-                    }
-                    let v = self.eval_unnorm_and_grad(&x_buf, params, &mut full_grad);
-                    for (slot, &idx) in active.iter().enumerate() {
-                        out[slot] = full_grad[idx];
-                    }
-                    v
+        let mut vals = Vec::with_capacity(groups.len());
+        let mut grads = Vec::with_capacity(groups.len());
+
+        for g in &groups {
+            let mut g_grad = if want_grad {
+                vec![0.0_f64; grad_out.len()]
+            } else {
+                Vec::new()
+            };
+            let z_g = if g.factor_indices.len() == 1 {
+                let f = &self.factors[g.factor_indices[0]];
+                if f.conditional_obs.is_none() {
+                    f.pdf.integral_and_grad_at(cond_x, domain, params, &mut g_grad)?
                 } else {
-                    self.eval_unnorm_and_grad(&x_buf, params, &mut [])
+                    1.0
                 }
-            })?;
-        if want_grad {
-            for (slot, &idx) in active.iter().enumerate() {
-                grad_out[idx] += ext[slot];
-            }
+            } else {
+                if g.norm_obs.len() != 1 {
+                    return Err(format!(
+                        "overlapping ProdPdf integration supports 1D shared normalized observable, got {} observables",
+                        g.norm_obs.len()
+                    ));
+                }
+                let oi = g.norm_obs[0];
+                if g.depends_on_other_obs {
+                    // Verify all conditioning observables for this overlapping group are present and finite.
+                    for &fi in &g.factor_indices {
+                        for o in self.factors[fi].pdf.observables() {
+                            if o != oi
+                                && !cond_x.get(o).is_some_and(|v| v.is_finite())
+                            {
+                                return Err(format!(
+                                    "cannot compute x-independent integral of ProdPdf with overlapping conditional factors on observable {oi} (missing conditioning observable {o})"
+                                ));
+                            }
+                        }
+                    }
+                }
+                self.integrate_group_1d(g, oi, cond_x, domain, params, &mut g_grad)?
+            };
+            vals.push(z_g);
+            grads.push(g_grad);
         }
-        Ok(z)
+
+        if want_grad {
+            Ok(accumulate_product_rule(&vals, &grads, grad_out))
+        } else {
+            Ok(vals.iter().product())
+        }
     }
 
-    /// Exact normalized evaluation of `ProdPdf` (factorized, conditional, or overlapping).
+    /// Exact normalized evaluation of `ProdPdf` (factorized, conditional, overlapping unconditional,
+    /// or overlapping conditional + unconditional factors).
     pub fn eval_norm_and_grad(
         &self,
         x: &[f64],
@@ -1360,7 +2105,7 @@ impl ProdPdf {
             return Ok(1.0);
         }
         let want_grad = !grad_out.is_empty();
-        if self.unconditional_disjoint() {
+        if self.normalized_obs_disjoint() {
             let mut vals = Vec::with_capacity(self.factors.len());
             let mut grads = Vec::with_capacity(self.factors.len());
             for f in &self.factors {
@@ -1385,30 +2130,68 @@ impl ProdPdf {
             return Ok(vals.iter().product());
         }
 
-        // Overlapping non-conditional product: g(x) / Z
-        let mut g_x = if want_grad {
-            vec![0.0_f64; grad_out.len()]
-        } else {
-            Vec::new()
-        };
-        let mut g_z = if want_grad {
-            vec![0.0_f64; grad_out.len()]
-        } else {
-            Vec::new()
-        };
-        let val = self.eval_unnorm_and_grad(x, params, &mut g_x);
-        let z = self.integral_and_grad_at(x, domain, params, &mut g_z)?;
-        if !z.is_finite() || z <= 0.0 {
-            return Err(format!("ProdPdf has non-positive integral {z}"));
+        // Connected-component group normalization: each group sharing normalized observables is
+        // normalized jointly (at fixed conditioning values x for conditional groups).
+        let groups = self.factor_groups()?;
+        let mut vals = Vec::with_capacity(groups.len());
+        let mut grads = Vec::with_capacity(groups.len());
+
+        for g in &groups {
+            let mut p_grad = if want_grad {
+                vec![0.0_f64; grad_out.len()]
+            } else {
+                Vec::new()
+            };
+            let p_g = if g.factor_indices.len() == 1 {
+                let f = &self.factors[g.factor_indices[0]];
+                match &f.conditional_obs {
+                    None => f.pdf.eval_norm_and_grad(x, domain, params, &mut p_grad)?,
+                    Some(cobs) => {
+                        f.pdf
+                            .eval_norm_conditional_and_grad(x, cobs, domain, params, &mut p_grad)?
+                    }
+                }
+            } else {
+                if g.norm_obs.len() != 1 {
+                    return Err(format!(
+                        "overlapping ProdPdf evaluation supports 1D shared normalized observable, got {} observables",
+                        g.norm_obs.len()
+                    ));
+                }
+                let oi = g.norm_obs[0];
+                let mut g_x = if want_grad {
+                    vec![0.0_f64; grad_out.len()]
+                } else {
+                    Vec::new()
+                };
+                let mut g_z = if want_grad {
+                    vec![0.0_f64; grad_out.len()]
+                } else {
+                    Vec::new()
+                };
+                let val = self.eval_group_unnorm_and_grad(g, x, domain, params, &mut g_x)?;
+                let z = self.integrate_group_1d(g, oi, x, domain, params, &mut g_z)?;
+                if !z.is_finite() || z <= 0.0 {
+                    return Err(format!("overlapping ProdPdf group has non-positive integral {z}"));
+                }
+                let p = val / z;
+                if want_grad {
+                    let inv_z = 1.0 / z;
+                    for i in 0..grad_out.len() {
+                        p_grad[i] = (g_x[i] - p * g_z[i]) * inv_z;
+                    }
+                }
+                p
+            };
+            vals.push(p_g);
+            grads.push(p_grad);
         }
-        let p = val / z;
+
         if want_grad {
-            let inv_z = 1.0 / z;
-            for i in 0..grad_out.len() {
-                grad_out[i] += (g_x[i] - p * g_z[i]) * inv_z;
-            }
+            Ok(accumulate_product_rule(&vals, &grads, grad_out))
+        } else {
+            Ok(vals.iter().product())
         }
-        Ok(p)
     }
 
     /// Fast batch log-likelihood evaluation for `ProdPdf`.
@@ -1424,9 +2207,9 @@ impl ProdPdf {
         if n_events == 0 || self.factors.is_empty() {
             return Ok(0.0);
         }
-        if self.unconditional_disjoint() {
+        let want_grad = !grad_out.is_empty();
+        if self.normalized_obs_disjoint() {
             let mut total_ll = 0.0_f64;
-            let want_grad = !grad_out.is_empty();
             let mut x_buf = vec![0.0_f64; columns.len()];
             let mut g_scratch = if want_grad {
                 vec![0.0_f64; grad_out.len()]
@@ -1487,59 +2270,205 @@ impl ProdPdf {
             return Ok(total_ll);
         }
 
-        // Overlapping non-conditional product: compute Z once outside event loop!
-        let want_grad = !grad_out.is_empty();
-        let mut z_grad = if want_grad {
-            vec![0.0_f64; grad_out.len()]
-        } else {
-            Vec::new()
-        };
-        let z = self.integral_and_grad_at(&[], domain, params, &mut z_grad)?;
-        if !z.is_finite() || z <= 0.0 {
-            return Err(format!("ProdPdf has non-positive integral {z}"));
-        }
-        let ln_z = z.ln();
+        // Connected-component batch log-likelihood: ln(prod_G p_G) = sum_G ln(p_G).
+        let groups = self.factor_groups()?;
         let mut total_ll = 0.0_f64;
-        let mut sum_w = 0.0_f64;
         let mut x_buf = vec![0.0_f64; columns.len()];
         let mut g_scratch = if want_grad {
             vec![0.0_f64; grad_out.len()]
         } else {
             Vec::new()
         };
-        for e in 0..n_events {
-            let we = weights.map_or(1.0, |w| w[e]);
-            for (c, col) in columns.iter().enumerate() {
-                x_buf[c] = col[e];
-            }
-            if want_grad {
-                g_scratch.fill(0.0);
-                let g = self.eval_unnorm_and_grad(&x_buf, params, &mut g_scratch);
-                if !g.is_finite() || g <= 0.0 {
-                    return Err(format!(
-                        "non-positive overlapping ProdPdf value {g} at event {e}"
-                    ));
-                }
-                total_ll += we * (g.ln() - ln_z);
-                sum_w += we;
-                let fac = we / g;
-                for (dst, &src) in grad_out.iter_mut().zip(&g_scratch) {
-                    *dst += fac * src;
+        let mut z_grad = if want_grad {
+            vec![0.0_f64; grad_out.len()]
+        } else {
+            Vec::new()
+        };
+
+        for g in &groups {
+            if g.factor_indices.len() == 1 {
+                let f = &self.factors[g.factor_indices[0]];
+                match &f.conditional_obs {
+                    None => {
+                        total_ll += f
+                            .pdf
+                            .eval_log_norm_batch(columns, domain, params, weights, grad_out)?;
+                    }
+                    Some(cobs) => {
+                        for e in 0..n_events {
+                            let we = weights.map_or(1.0, |w| w[e]);
+                            for (c, col) in columns.iter().enumerate() {
+                                x_buf[c] = col[e];
+                            }
+                            if want_grad {
+                                g_scratch.fill(0.0);
+                                let p = f.pdf.eval_norm_conditional_and_grad(
+                                    &x_buf,
+                                    cobs,
+                                    domain,
+                                    params,
+                                    &mut g_scratch,
+                                )?;
+                                if !p.is_finite() || p <= 0.0 {
+                                    return Err(format!(
+                                        "non-positive conditional ProdPdf factor {p} at event {e}"
+                                    ));
+                                }
+                                total_ll += we * p.ln();
+                                let fac = we / p;
+                                for (dst, &src) in grad_out.iter_mut().zip(&g_scratch) {
+                                    *dst += fac * src;
+                                }
+                            } else {
+                                let p = f.pdf.eval_norm_conditional_and_grad(
+                                    &x_buf,
+                                    cobs,
+                                    domain,
+                                    params,
+                                    &mut [],
+                                )?;
+                                if !p.is_finite() || p <= 0.0 {
+                                    return Err(format!(
+                                        "non-positive conditional ProdPdf factor {p} at event {e}"
+                                    ));
+                                }
+                                total_ll += we * p.ln();
+                            }
+                        }
+                    }
                 }
             } else {
-                let g = self.eval_unnorm_and_grad(&x_buf, params, &mut []);
-                if !g.is_finite() || g <= 0.0 {
+                if g.norm_obs.len() != 1 {
                     return Err(format!(
-                        "non-positive overlapping ProdPdf value {g} at event {e}"
+                        "overlapping ProdPdf batch evaluation supports 1D shared normalized observable, got {} observables",
+                        g.norm_obs.len()
                     ));
                 }
-                total_ll += we * (g.ln() - ln_z);
-            }
-        }
-        if want_grad {
-            let fac = sum_w / z;
-            for (dst, &zg) in grad_out.iter_mut().zip(&z_grad) {
-                *dst -= fac * zg;
+                let oi = g.norm_obs[0];
+                if !g.depends_on_other_obs {
+                    // Purely unconditional 1D overlap: compute Z once outside the event loop.
+                    if want_grad {
+                        z_grad.fill(0.0);
+                    }
+                    let z = self.integrate_group_1d(g, oi, &[], domain, params, &mut z_grad)?;
+                    if !z.is_finite() || z <= 0.0 {
+                        return Err(format!("overlapping ProdPdf group has non-positive integral {z}"));
+                    }
+                    let ln_z = z.ln();
+                    let mut sum_w = 0.0_f64;
+                    for e in 0..n_events {
+                        let we = weights.map_or(1.0, |w| w[e]);
+                        for (c, col) in columns.iter().enumerate() {
+                            x_buf[c] = col[e];
+                        }
+                        if want_grad {
+                            g_scratch.fill(0.0);
+                            let val = self.eval_group_unnorm_and_grad(
+                                g,
+                                &x_buf,
+                                domain,
+                                params,
+                                &mut g_scratch,
+                            )?;
+                            if !val.is_finite() || val <= 0.0 {
+                                return Err(format!(
+                                    "non-positive overlapping ProdPdf value {val} at event {e}"
+                                ));
+                            }
+                            total_ll += we * (val.ln() - ln_z);
+                            sum_w += we;
+                            let fac = we / val;
+                            for (dst, &src) in grad_out.iter_mut().zip(&g_scratch) {
+                                *dst += fac * src;
+                            }
+                        } else {
+                            let val = self.eval_group_unnorm_and_grad(
+                                g,
+                                &x_buf,
+                                domain,
+                                params,
+                                &mut [],
+                            )?;
+                            if !val.is_finite() || val <= 0.0 {
+                                return Err(format!(
+                                    "non-positive overlapping ProdPdf value {val} at event {e}"
+                                ));
+                            }
+                            total_ll += we * (val.ln() - ln_z);
+                        }
+                    }
+                    if want_grad {
+                        let fac = sum_w / z;
+                        for (dst, &zg) in grad_out.iter_mut().zip(&z_grad) {
+                            *dst -= fac * zg;
+                        }
+                    }
+                } else {
+                    // Overlapping conditional + unconditional group: integrate over `oi` per event
+                    // at that event's fixed conditioning observable value(s).
+                    for e in 0..n_events {
+                        let we = weights.map_or(1.0, |w| w[e]);
+                        for (c, col) in columns.iter().enumerate() {
+                            x_buf[c] = col[e];
+                        }
+                        if want_grad {
+                            g_scratch.fill(0.0);
+                            z_grad.fill(0.0);
+                            let val = self.eval_group_unnorm_and_grad(
+                                g,
+                                &x_buf,
+                                domain,
+                                params,
+                                &mut g_scratch,
+                            )?;
+                            let z = self.integrate_group_1d(
+                                g,
+                                oi,
+                                &x_buf,
+                                domain,
+                                params,
+                                &mut z_grad,
+                            )?;
+                            if !z.is_finite() || z <= 0.0 {
+                                return Err(format!(
+                                    "overlapping conditional ProdPdf group has non-positive integral {z} at event {e}"
+                                ));
+                            }
+                            if !val.is_finite() || val <= 0.0 {
+                                return Err(format!(
+                                    "non-positive overlapping conditional ProdPdf value {val} at event {e}"
+                                ));
+                            }
+                            total_ll += we * (val.ln() - z.ln());
+                            let fac_v = we / val;
+                            let fac_z = we / z;
+                            for i in 0..grad_out.len() {
+                                grad_out[i] += fac_v * g_scratch[i] - fac_z * z_grad[i];
+                            }
+                        } else {
+                            let val = self.eval_group_unnorm_and_grad(
+                                g,
+                                &x_buf,
+                                domain,
+                                params,
+                                &mut [],
+                            )?;
+                            let z =
+                                self.integrate_group_1d(g, oi, &x_buf, domain, params, &mut [])?;
+                            if !z.is_finite() || z <= 0.0 {
+                                return Err(format!(
+                                    "overlapping conditional ProdPdf group has non-positive integral {z} at event {e}"
+                                ));
+                            }
+                            if !val.is_finite() || val <= 0.0 {
+                                return Err(format!(
+                                    "non-positive overlapping conditional ProdPdf value {val} at event {e}"
+                                ));
+                            }
+                            total_ll += we * (val.ln() - z.ln());
+                        }
+                    }
+                }
             }
         }
         Ok(total_ll)
@@ -1557,7 +2486,7 @@ impl ProdPdf {
         if self.factors.is_empty() {
             return Ok(vec![vec![0.0; n]; n_obs]);
         }
-        if !self.unconditional_disjoint() {
+        if !self.normalized_obs_disjoint() {
             // Overlapping 1D product: use general 1D rejection sampler via Pdf::Prod
             let obs = {
                 let mut o = Vec::new();
