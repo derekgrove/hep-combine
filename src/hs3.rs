@@ -1,1 +1,3824 @@
 //! Full bidirectional HS3 `v0.2` and `pyhf` JSON codec for binned `Model` datacards (`G3.02`).
+//!
+//! - [`export_model_to_hs3_json`] / [`import_model_from_hs3_json`]: official HS3 `v0.2` schema
+//!   (`metadata`, `distributions` with `histfactory_dist`, `functions`, `data`, `likelihoods`,
+//!   `domains`, `parameter_points`, `analyses`, and optional non-normative `misc` metadata for
+//!   exact Combine round-trip parity `< 1e-10`).
+//! - [`import_pyhf_json`] / [`export_pyhf_json`]: ATLAS/HEPData `pyhf` `v1.0.0` JSON workspaces
+//!   (`channels`, `samples`, `modifiers` [`normfactor`, `normsys`, `histosys`, `staterror`,
+//!   `shapesys`, `lumi`, `shapefactor`], `observations`, `measurements`).
+//! - [`apply_pyhf_patch`] / [`apply_pyhf_patchset`]: RFC 6902 JSON Patch and HEPData `pyhf`
+//!   patchset application for CMS+ATLAS cross-combinations.
+
+use std::collections::{HashMap, HashSet};
+
+use serde_json::{json, Map, Value};
+
+use crate::formula::{CmpOp, Expr, LogicOp};
+use crate::model::{
+    CellStat, Constraint, Formula, FormulaConstraint, LnNColumn, Model, Morph, Template,
+    TemplateMode, YieldExpr, YieldScale,
+};
+
+/// HS3 schema version emitted by [`export_model_to_hs3_json`].
+pub const HS3_VERSION: &str = "0.2";
+
+/// `pyhf` schema version emitted by [`export_pyhf_json`].
+pub const PYHF_VERSION: &str = "1.0.0";
+
+// ============================================================================
+// Formula AST serialization helper (exact round-trip through crate::formula::parse)
+// ============================================================================
+
+/// Serialize a [`crate::formula::Expr`] back to canonical text parseable by [`crate::formula::parse`].
+fn expr_to_string(expr: &Expr) -> String {
+    match expr {
+        Expr::Number(v) => {
+            if v.is_sign_negative() {
+                format!("({v})")
+            } else {
+                v.to_string()
+            }
+        }
+        Expr::Arg(i) => format!("@{i}"),
+        Expr::Neg(e) => format!("(-({}))", expr_to_string(e)),
+        Expr::Not(e) => format!("(!({}))", expr_to_string(e)),
+        Expr::Binary(op, a, b) => format!("(({}) {op} ({}))", expr_to_string(a), expr_to_string(b)),
+        Expr::Compare(op, a, b) => {
+            let sym = match op {
+                CmpOp::Lt => "<",
+                CmpOp::Le => "<=",
+                CmpOp::Gt => ">",
+                CmpOp::Ge => ">=",
+                CmpOp::Eq => "==",
+                CmpOp::Ne => "!=",
+            };
+            format!("(({}) {sym} ({}))", expr_to_string(a), expr_to_string(b))
+        }
+        Expr::Logic(op, a, b) => {
+            let sym = match op {
+                LogicOp::And => "&&",
+                LogicOp::Or => "||",
+            };
+            format!("(({}) {sym} ({}))", expr_to_string(a), expr_to_string(b))
+        }
+        Expr::Ternary(c, t, f) => format!(
+            "(({}) ? ({}) : ({}))",
+            expr_to_string(c),
+            expr_to_string(t),
+            expr_to_string(f)
+        ),
+        Expr::Call(name, args) => {
+            let inner: Vec<String> = args.iter().map(expr_to_string).collect();
+            format!("{name}({})", inner.join(", "))
+        }
+    }
+}
+
+/// Rewrite named identifiers (matching `param_names`) inside an external HS3 expression into `@0`, `@1`, ...
+fn rewrite_named_to_positional(expr_text: &str, param_names: &[String]) -> String {
+    if param_names.is_empty() || expr_text.contains('@') {
+        return expr_text.to_string();
+    }
+    let bytes = expr_text.as_bytes();
+    let mut out = String::with_capacity(expr_text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b':')
+            {
+                i += 1;
+            }
+            let ident = &expr_text[start..i];
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let is_call = j < bytes.len() && bytes[j] == b'(';
+            if !is_call {
+                if let Some(pos) = param_names.iter().position(|p| p == ident) {
+                    out.push('@');
+                    out.push_str(&pos.to_string());
+                    continue;
+                }
+            }
+            out.push_str(ident);
+        } else {
+            out.push(c as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn bound_to_json(v: f64) -> Value {
+    if v.is_finite() {
+        json!(v)
+    } else {
+        Value::Null
+    }
+}
+
+fn json_to_bound(v: Option<&Value>, default: f64) -> f64 {
+    match v {
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(default),
+        _ => default,
+    }
+}
+
+fn template_mode_str(mode: TemplateMode) -> &'static str {
+    match mode {
+        TemplateMode::Density => "Density",
+        TemplateMode::Events => "Events",
+        TemplateMode::Unnormalized => "Unnormalized",
+    }
+}
+
+fn parse_template_mode(s: &str) -> TemplateMode {
+    match s {
+        "Density" => TemplateMode::Density,
+        "Events" => TemplateMode::Events,
+        _ => TemplateMode::Unnormalized,
+    }
+}
+
+/// Group bin indices by `model.channel_of` preserving first-seen channel order.
+fn group_channels(model: &Model) -> Vec<(String, Vec<usize>)> {
+    let mut order: Vec<String> = Vec::new();
+    let mut map: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (b, ch) in model.channel_of.iter().enumerate() {
+        let entry = map.entry(ch.as_str()).or_insert_with(|| {
+            order.push(ch.clone());
+            Vec::new()
+        });
+        entry.push(b);
+    }
+    order
+        .into_iter()
+        .map(|ch| {
+            let bins = map.remove(ch.as_str()).unwrap_or_default();
+            (ch, bins)
+        })
+        .collect()
+}
+
+/// Compute nominal unit shape factor of each cell (at `theta = 0`, `cell_stats` nominal).
+fn nominal_template_shapes(model: &Model) -> (Vec<f64>, Vec<Option<usize>>) {
+    let mut shapes = vec![1.0; model.cells.len()];
+    let mut cell_template: Vec<Option<usize>> = vec![None; model.cells.len()];
+    for (ti, t) in model.templates.iter().enumerate() {
+        let renormalise =
+            t.mode == TemplateMode::Density || (t.log && t.mode != TemplateMode::Unnormalized);
+        let denom = if renormalise {
+            let s: f64 = t.h0.iter().sum();
+            if s > 0.0 { s } else { 1.0 }
+        } else if t.integral > 0.0 {
+            t.integral
+        } else {
+            1.0
+        };
+        for (loc, &c) in t.cells.iter().enumerate() {
+            if c < shapes.len() {
+                shapes[c] = t.h0.get(loc).copied().unwrap_or(0.0) / denom;
+                cell_template[c] = Some(ti);
+            }
+        }
+    }
+    (shapes, cell_template)
+}
+
+// ============================================================================
+// HS3 v0.2 Export
+// ============================================================================
+
+/// Export a binned [`Model`] to an official HS3 `v0.2` JSON string.
+///
+/// The emitted JSON conforms to the HS3 `v0.2` schema (`metadata.hs3_version = "0.2"`,
+/// `distributions` with `histfactory_dist`, `axes`, `samples`, modifiers `normfactor` /
+/// `normsys` with `AsymPow` interpolation / `histosys` / `staterror` / `shapesys`,
+/// `functions`, `data`, `likelihoods`, `domains`, `parameter_points`, and `analyses`),
+/// while preserving exact Combine metadata so [`import_model_from_hs3_json`] achieves
+/// `< 1e-10` NLL and analytic gradient round-trip parity for any `Model`.
+pub fn export_model_to_hs3_json(model: &Model, name: &str) -> Result<String, String> {
+    if model.bins.is_empty() {
+        return Err("export_model_to_hs3_json: model has no bins".into());
+    }
+    let channels = group_channels(model);
+    let (nom_shapes, cell_template) = nominal_template_shapes(model);
+
+    // Quick lookup for per-cell gmN rateParam (if a cell has a poisson rateParam)
+    let poisson_set: HashSet<usize> = model.poisson.iter().copied().collect();
+    let ignored_set: HashSet<usize> = model.ignored_constraints.iter().copied().collect();
+    let const_set: HashSet<usize> = model.constant.iter().copied().collect();
+
+    // Map each lnN column to HashMap<cell_idx, (log_hi, log_lo)> for O(1) lookup
+    let lnn_maps: Vec<HashMap<usize, (f64, f64)>> = model
+        .lnn
+        .iter()
+        .map(|col| {
+            col.cells
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| (c as usize, (col.log_hi[i], col.log_lo[i])))
+                .collect()
+        })
+        .collect();
+
+    // Build top-level HS3 sections
+    let mut distributions: Vec<Value> = Vec::new();
+    let mut functions: Vec<Value> = Vec::new();
+    let mut data_entries: Vec<Value> = Vec::new();
+    let mut dist_names: Vec<String> = Vec::new();
+    let mut data_names: Vec<String> = Vec::new();
+    let mut aux_dist_names: Vec<String> = Vec::new();
+    let mut emitted_functions: HashSet<String> = HashSet::new();
+
+    // Emit generic_function nodes for rateParam formulas
+    for (fi, fm) in model.formulas.iter().enumerate() {
+        let fn_name = format!("formula_rp_{fi}_{}", fm.name);
+        if emitted_functions.insert(fn_name.clone()) {
+            let param_names: Vec<String> = fm
+                .args
+                .iter()
+                .filter_map(|&k| model.names.get(k).cloned())
+                .collect();
+            functions.push(json!({
+                "name": fn_name,
+                "type": "generic_function",
+                "expression": expr_to_string(&fm.expr),
+                "parameters": param_names,
+                "combine_formula_name": fm.name,
+            }));
+        }
+    }
+
+    // Emit generic_function nodes for YieldScale::Expr
+    for (ei, ye) in model.yield_exprs.iter().enumerate() {
+        let fn_name = format!("yield_expr_{ei}_{}", ye.name);
+        if emitted_functions.insert(fn_name.clone()) {
+            let param_names: Vec<String> = ye
+                .args
+                .iter()
+                .filter_map(|&k| model.names.get(k).cloned())
+                .collect();
+            functions.push(json!({
+                "name": fn_name,
+                "type": "generic_function",
+                "expression": expr_to_string(&ye.expr),
+                "parameters": param_names,
+                "combine_yield_expr_name": ye.name,
+            }));
+        }
+    }
+
+    // Emit per-channel histfactory_dist and binned data
+    let mut channel_bin_meta: Vec<Value> = Vec::new();
+    for (ch_name, ch_bins) in &channels {
+        let nb = ch_bins.len();
+        let bin_to_loc: HashMap<usize, usize> = ch_bins
+            .iter()
+            .enumerate()
+            .map(|(loc, &b)| (b, loc))
+            .collect();
+
+        // Collect processes in this channel in order of first appearance in model.cells
+        let mut proc_order: Vec<String> = Vec::new();
+        let mut proc_cells: HashMap<String, Vec<Option<usize>>> = HashMap::new();
+        for (c, (_, proc_name)) in model.cells.iter().enumerate() {
+            if let Some(&loc) = bin_to_loc.get(&model.cell_bin[c]) {
+                let slots = proc_cells.entry(proc_name.clone()).or_insert_with(|| {
+                    proc_order.push(proc_name.clone());
+                    vec![None; nb]
+                });
+                slots[loc] = Some(c);
+            }
+        }
+
+        let mut samples_json: Vec<Value> = Vec::new();
+        for proc_name in &proc_order {
+            let slots = proc_cells
+                .get(proc_name)
+                .cloned()
+                .unwrap_or_else(|| vec![None; nb]);
+
+            // Nominal contents & errors per bin
+            let mut contents = vec![0.0; nb];
+            let mut errors = vec![0.0; nb];
+            let mut raw_rates = vec![0.0; nb];
+            let mut rel_errs = vec![0.0; nb];
+            let mut is_sig_bins = vec![false; nb];
+            let mut present_bins = vec![false; nb];
+
+            // Detect gmN rateParam(s) scaling cells of this sample
+            let mut gmn_rp_indices: Vec<usize> = Vec::new();
+            for &opt_c in &slots {
+                if let Some(c) = opt_c {
+                    for &rp_j in &model.cell_rate_params[c] {
+                        let p_idx = model.n_lnn + rp_j;
+                        if poisson_set.contains(&p_idx) && !gmn_rp_indices.contains(&rp_j) {
+                            gmn_rp_indices.push(rp_j);
+                        }
+                    }
+                }
+            }
+
+            for (loc, &opt_c) in slots.iter().enumerate() {
+                if let Some(c) = opt_c {
+                    present_bins[loc] = true;
+                    raw_rates[loc] = model.rate[c];
+                    rel_errs[loc] = model.rel_err[c];
+                    is_sig_bins[loc] = model.is_signal[c];
+                    let mut gmn_scale = 1.0;
+                    for &rp_j in &model.cell_rate_params[c] {
+                        let p_idx = model.n_lnn + rp_j;
+                        if poisson_set.contains(&p_idx) {
+                            gmn_scale *= model.gobs[p_idx];
+                        }
+                    }
+                    contents[loc] = model.rate[c] * nom_shapes[c] * gmn_scale;
+                    errors[loc] = model.rel_err[c] * model.rate[c] * gmn_scale;
+                }
+            }
+
+            let mut modifiers: Vec<Value> = Vec::new();
+
+            // 1. normsys (lnN / lnU) modifiers
+            for (k, lnn_name) in model.lnn_names.iter().enumerate() {
+                let lmap = &lnn_maps[k];
+                let mut hi_bins: Vec<Option<f64>> = vec![None; nb];
+                let mut lo_bins: Vec<Option<f64>> = vec![None; nb];
+                let mut log_hi_bins: Vec<Option<f64>> = vec![None; nb];
+                let mut log_lo_bins: Vec<Option<f64>> = vec![None; nb];
+                let mut any = false;
+                for (loc, &opt_c) in slots.iter().enumerate() {
+                    if let Some(c) = opt_c {
+                        if let Some(&(lhi, llo)) = lmap.get(&c) {
+                            any = true;
+                            hi_bins[loc] = Some(lhi.exp());
+                            lo_bins[loc] = Some((-llo).exp());
+                            log_hi_bins[loc] = Some(lhi);
+                            log_lo_bins[loc] = Some(llo);
+                        }
+                    }
+                }
+                if !any {
+                    continue;
+                }
+                let first_present = hi_bins.iter().position(|v| v.is_some()).unwrap_or(0);
+                let ref_hi = hi_bins[first_present].unwrap_or(1.0);
+                let ref_lo = lo_bins[first_present].unwrap_or(1.0);
+                let ref_log_hi = log_hi_bins[first_present].unwrap_or(0.0);
+                let ref_log_lo = log_lo_bins[first_present].unwrap_or(0.0);
+                let uniform = (0..nb).all(|loc| {
+                    !present_bins[loc]
+                        || (log_hi_bins[loc] == Some(ref_log_hi)
+                            && log_lo_bins[loc] == Some(ref_log_lo))
+                });
+                let constraint = if model.is_flat(k) {
+                    "Uniform"
+                } else {
+                    "Gauss"
+                };
+                let mut data_obj = Map::new();
+                data_obj.insert("hi".into(), json!(ref_hi));
+                data_obj.insert("lo".into(), json!(ref_lo));
+                if uniform {
+                    data_obj.insert("log_hi".into(), json!(ref_log_hi));
+                    data_obj.insert("log_lo".into(), json!(ref_log_lo));
+                } else {
+                    data_obj.insert("hi_bins".into(), json!(hi_bins));
+                    data_obj.insert("lo_bins".into(), json!(lo_bins));
+                    data_obj.insert("log_hi_bins".into(), json!(log_hi_bins));
+                    data_obj.insert("log_lo_bins".into(), json!(log_lo_bins));
+                }
+                modifiers.push(json!({
+                    "name": lnn_name,
+                    "type": "normsys",
+                    "parameter": lnn_name,
+                    "constraint": constraint,
+                    "interpolation": "AsymPow",
+                    "data": Value::Object(data_obj),
+                }));
+            }
+
+            // 2. histosys (Template shape morphs)
+            // Find template(s) covering cells of this sample
+            let mut sample_templates: Vec<usize> = Vec::new();
+            for &opt_c in &slots {
+                if let Some(c) = opt_c {
+                    if let Some(ti) = cell_template[c] {
+                        if !sample_templates.contains(&ti) {
+                            sample_templates.push(ti);
+                        }
+                    }
+                }
+            }
+            let mut template_meta: Option<Value> = None;
+            if let Some(&ti) = sample_templates.first() {
+                let t = &model.templates[ti];
+                let rate0 = t
+                    .cells
+                    .first()
+                    .and_then(|&c| model.rate.get(c).copied())
+                    .unwrap_or(1.0);
+                let scale_to_events = if t.mode == TemplateMode::Density {
+                    rate0
+                } else if t.integral > 0.0 {
+                    rate0 / t.integral
+                } else {
+                    1.0
+                };
+                template_meta = Some(json!({
+                    "mode": template_mode_str(t.mode),
+                    "log": t.log,
+                    "h0": t.h0,
+                    "integral": t.integral,
+                    "err": t.err,
+                }));
+                for m in &t.morphs {
+                    let m_len = t.h0.len();
+                    let mut hi_c = vec![0.0; m_len];
+                    let mut lo_c = vec![0.0; m_len];
+                    for b in 0..m_len {
+                        let hi_delta = 0.5 * (m.sum[b] + m.diff[b]);
+                        let lo_delta = 0.5 * (m.sum[b] - m.diff[b]);
+                        if t.log {
+                            hi_c[b] = if t.h0[b] > 0.0 {
+                                t.h0[b] * hi_delta.exp() * scale_to_events
+                            } else {
+                                0.0
+                            };
+                            lo_c[b] = if t.h0[b] > 0.0 {
+                                t.h0[b] * lo_delta.exp() * scale_to_events
+                            } else {
+                                0.0
+                            };
+                        } else {
+                            hi_c[b] = (t.h0[b] + hi_delta) * scale_to_events;
+                            lo_c[b] = (t.h0[b] + lo_delta) * scale_to_events;
+                        }
+                    }
+                    let constraint = if model.is_flat(m.param) {
+                        "Uniform"
+                    } else {
+                        "Gauss"
+                    };
+                    modifiers.push(json!({
+                        "name": m.name,
+                        "type": "histosys",
+                        "parameter": model.names.get(m.param).cloned().unwrap_or_else(|| m.name.clone()),
+                        "constraint": constraint,
+                        "data": {
+                            "hi": { "contents": hi_c },
+                            "lo": { "contents": lo_c },
+                        },
+                        "combine_morph": {
+                            "scale": m.scale,
+                            "region": m.region,
+                            "diff": m.diff,
+                            "sum": m.sum,
+                        }
+                    }));
+                }
+            }
+
+            // 3. normfactor modifiers: non-gmN rateParams
+            let mut non_gmn_rps: Vec<usize> = Vec::new();
+            for &opt_c in &slots {
+                if let Some(c) = opt_c {
+                    for &rp_j in &model.cell_rate_params[c] {
+                        let p_idx = model.n_lnn + rp_j;
+                        if !poisson_set.contains(&p_idx) && !non_gmn_rps.contains(&rp_j) {
+                            non_gmn_rps.push(rp_j);
+                        }
+                    }
+                }
+            }
+            for rp_j in non_gmn_rps {
+                let rp_name = &model.rp_names[rp_j];
+                let mut hit_bins: Vec<usize> = Vec::new();
+                for (loc, &opt_c) in slots.iter().enumerate() {
+                    if let Some(c) = opt_c {
+                        if model.cell_rate_params[c].contains(&rp_j) {
+                            hit_bins.push(loc);
+                        }
+                    }
+                }
+                let all_present = (0..nb).all(|loc| !present_bins[loc] || hit_bins.contains(&loc));
+                let mut m_obj = Map::new();
+                m_obj.insert("name".into(), json!(rp_name));
+                m_obj.insert("type".into(), json!("normfactor"));
+                m_obj.insert("parameter".into(), json!(rp_name));
+                m_obj.insert("combine_role".into(), json!("rate_param"));
+                if !all_present {
+                    m_obj.insert("bins".into(), json!(hit_bins));
+                }
+                modifiers.push(Value::Object(m_obj));
+            }
+
+            // 4. normfactor modifiers: formula rateParams
+            for (fi, fm) in model.formulas.iter().enumerate() {
+                let mut hit_bins: Vec<usize> = Vec::new();
+                for (loc, &opt_c) in slots.iter().enumerate() {
+                    if let Some(c) = opt_c {
+                        if fm.cells.contains(&c) {
+                            hit_bins.push(loc);
+                        }
+                    }
+                }
+                if hit_bins.is_empty() {
+                    continue;
+                }
+                let fn_name = format!("formula_rp_{fi}_{}", fm.name);
+                let all_present = (0..nb).all(|loc| !present_bins[loc] || hit_bins.contains(&loc));
+                let mut m_obj = Map::new();
+                m_obj.insert("name".into(), json!(fn_name));
+                m_obj.insert("type".into(), json!("normfactor"));
+                m_obj.insert("parameter".into(), json!(fn_name));
+                m_obj.insert("combine_role".into(), json!("formula"));
+                if !all_present {
+                    m_obj.insert("bins".into(), json!(hit_bins));
+                }
+                modifiers.push(Value::Object(m_obj));
+            }
+
+            // 5. normfactor modifiers: physics-model YieldScale (POIs & yield_exprs)
+            let mut scale_param_bins: HashMap<usize, Vec<usize>> = HashMap::new();
+            let mut scale_param_order: Vec<usize> = Vec::new();
+            let mut scale_expr_bins: HashMap<usize, Vec<usize>> = HashMap::new();
+            let mut scale_expr_order: Vec<usize> = Vec::new();
+            for (loc, &opt_c) in slots.iter().enumerate() {
+                if let Some(c) = opt_c {
+                    match model.cell_yield_scale[c] {
+                        YieldScale::One => {}
+                        YieldScale::Param(k) => {
+                            let e = scale_param_bins.entry(k).or_insert_with(|| {
+                                scale_param_order.push(k);
+                                Vec::new()
+                            });
+                            e.push(loc);
+                        }
+                        YieldScale::Expr(e_idx) => {
+                            let e = scale_expr_bins.entry(e_idx).or_insert_with(|| {
+                                scale_expr_order.push(e_idx);
+                                Vec::new()
+                            });
+                            e.push(loc);
+                        }
+                    }
+                }
+            }
+            for k in scale_param_order {
+                let hit_bins = scale_param_bins.get(&k).cloned().unwrap_or_default();
+                let p_name = model.names.get(k).cloned().unwrap_or_default();
+                let all_present = (0..nb).all(|loc| !present_bins[loc] || hit_bins.contains(&loc));
+                let mut m_obj = Map::new();
+                m_obj.insert("name".into(), json!(p_name));
+                m_obj.insert("type".into(), json!("normfactor"));
+                m_obj.insert("parameter".into(), json!(p_name));
+                m_obj.insert("combine_role".into(), json!("yield_scale_param"));
+                if !all_present {
+                    m_obj.insert("bins".into(), json!(hit_bins));
+                }
+                modifiers.push(Value::Object(m_obj));
+            }
+            for e_idx in scale_expr_order {
+                let hit_bins = scale_expr_bins.get(&e_idx).cloned().unwrap_or_default();
+                let ye = &model.yield_exprs[e_idx];
+                let fn_name = format!("yield_expr_{e_idx}_{}", ye.name);
+                let all_present = (0..nb).all(|loc| !present_bins[loc] || hit_bins.contains(&loc));
+                let mut m_obj = Map::new();
+                m_obj.insert("name".into(), json!(fn_name));
+                m_obj.insert("type".into(), json!("normfactor"));
+                m_obj.insert("parameter".into(), json!(fn_name));
+                m_obj.insert("combine_role".into(), json!("yield_scale_expr"));
+                if !all_present {
+                    m_obj.insert("bins".into(), json!(hit_bins));
+                }
+                modifiers.push(Value::Object(m_obj));
+            }
+
+            // 6. shapesys modifiers: gmN Poisson rateParams
+            for rp_j in gmn_rp_indices {
+                let p_idx = model.n_lnn + rp_j;
+                let rp_name = &model.rp_names[rp_j];
+                let n_gmn = model.gobs[p_idx];
+                let mut vals = vec![0.0; nb];
+                let mut hit_bins: Vec<usize> = Vec::new();
+                for (loc, &opt_c) in slots.iter().enumerate() {
+                    if let Some(c) = opt_c {
+                        if model.cell_rate_params[c].contains(&rp_j) {
+                            hit_bins.push(loc);
+                            vals[loc] = model.rate[c] * nom_shapes[c] * n_gmn.max(0.0).sqrt();
+                        }
+                    }
+                }
+                modifiers.push(json!({
+                    "name": rp_name,
+                    "type": "shapesys",
+                    "parameter": rp_name,
+                    "constraint": "Poisson",
+                    "data": { "vals": vals },
+                    "combine_gmn": {
+                        "n": n_gmn,
+                        "bins": hit_bins,
+                    }
+                }));
+            }
+
+            // 7. shapesys / cell_stat modifiers: per-process autoMCStats below threshold
+            for cs in &model.cell_stats {
+                if let Some(loc) = slots.iter().position(|&oc| oc == Some(cs.cell)) {
+                    let p_name = model.names.get(cs.param).cloned().unwrap_or_default();
+                    let mut vals = vec![0.0; nb];
+                    match cs.poisson {
+                        Some(n_eff) => {
+                            if n_eff > 0.0 {
+                                vals[loc] = contents[loc] / n_eff.sqrt();
+                            }
+                            modifiers.push(json!({
+                                "name": p_name,
+                                "type": "shapesys",
+                                "parameter": p_name,
+                                "constraint": "Poisson",
+                                "data": { "vals": vals },
+                                "combine_cell_stat": {
+                                    "bin": loc,
+                                    "poisson": n_eff,
+                                }
+                            }));
+                        }
+                        None => {
+                            vals[loc] = model.rel_err[cs.cell] * model.rate[cs.cell];
+                            modifiers.push(json!({
+                                "name": p_name,
+                                "type": "staterror",
+                                "parameter": p_name,
+                                "constraint": "Gauss",
+                                "data": { "uncertainties": vals },
+                                "combine_cell_stat": {
+                                    "bin": loc,
+                                    "poisson": null,
+                                }
+                            }));
+                        }
+                    }
+                }
+            }
+
+            // 8. staterror modifier: merged Barlow-Beeston-lite (autoMCStats)
+            let has_bb_in_sample = ch_bins
+                .iter()
+                .enumerate()
+                .any(|(loc, &b)| model.bb[b] && rel_errs[loc] > 0.0);
+            if has_bb_in_sample {
+                let mut unc = vec![0.0; nb];
+                for (loc, &b) in ch_bins.iter().enumerate() {
+                    if model.bb[b] {
+                        unc[loc] = errors[loc];
+                    }
+                }
+                modifiers.push(json!({
+                    "name": format!("staterror_{ch_name}"),
+                    "type": "staterror",
+                    "constraint": "Gauss",
+                    "data": { "uncertainties": unc },
+                }));
+            }
+
+            let mut sample_obj = Map::new();
+            sample_obj.insert("name".into(), json!(proc_name));
+            sample_obj.insert(
+                "data".into(),
+                json!({
+                    "contents": contents,
+                    "errors": errors,
+                }),
+            );
+            sample_obj.insert("modifiers".into(), Value::Array(modifiers));
+            sample_obj.insert(
+                "combine_sample".into(),
+                json!({
+                    "present": present_bins,
+                    "raw_rates": raw_rates,
+                    "rel_err": rel_errs,
+                    "is_signal": is_sig_bins,
+                    "template": template_meta,
+                }),
+            );
+            samples_json.push(Value::Object(sample_obj));
+        }
+
+        let dist_name = format!("model_{ch_name}");
+        let data_name = format!("data_{ch_name}");
+        let axis_name = format!("obs_{ch_name}");
+        let obs_contents: Vec<f64> = ch_bins.iter().map(|&b| model.n_obs[b]).collect();
+
+        distributions.push(json!({
+            "name": dist_name,
+            "type": "histfactory_dist",
+            "channel": ch_name,
+            "axes": [{
+                "name": axis_name,
+                "min": 0.0,
+                "max": nb as f64,
+                "nbins": nb,
+            }],
+            "samples": samples_json,
+        }));
+        data_entries.push(json!({
+            "name": data_name,
+            "type": "binned",
+            "axes": [{
+                "name": axis_name,
+                "min": 0.0,
+                "max": nb as f64,
+                "nbins": nb,
+            }],
+            "contents": obs_contents,
+        }));
+        dist_names.push(dist_name);
+        data_names.push(data_name);
+
+        // Per-bin channel metadata (bin names, channel_mask, BB-lite state)
+        for &b in ch_bins {
+            let bb_b = model.bb_bounds[b].map(|(lo, hi)| json!([bound_to_json(lo), bound_to_json(hi)]));
+            channel_bin_meta.push(json!({
+                "bin": model.bins[b],
+                "channel": ch_name,
+                "masked": model.channel_mask[b],
+                "bb": model.bb[b],
+                "bb_name": model.bb_names[b],
+                "bb_gobs": model.bb_gobs[b],
+                "bb_initial": model.bb_initial[b],
+                "bb_bounds": bb_b,
+                "bb_frozen": model.bb_frozen[b],
+            }));
+        }
+    }
+
+    // Auxiliary constraint distributions (Gaussian / bifurcated Gaussian)
+    for c in &model.constraints {
+        let p_name = model.names.get(c.index).cloned().unwrap_or_default();
+        let cname = format!("constr_{p_name}");
+        let gobs_name = format!("{p_name}_obs");
+        let mut obj = Map::new();
+        obj.insert("name".into(), json!(cname));
+        if c.is_asymmetric() {
+            obj.insert("type".into(), json!("bifurcated_gaussian_dist"));
+            obj.insert("x".into(), json!(gobs_name));
+            obj.insert("mean".into(), json!(p_name));
+            obj.insert("sigma_down".into(), json!(c.sigma_down));
+            obj.insert("sigma_up".into(), json!(c.sigma_up));
+        } else {
+            obj.insert("type".into(), json!("gaussian_dist"));
+            obj.insert("x".into(), json!(gobs_name));
+            obj.insert("mean".into(), json!(p_name));
+            obj.insert("sigma".into(), json!(c.sigma_up));
+        }
+        obj.insert("nominal_mean".into(), json!(c.mean));
+        if ignored_set.contains(&c.index) {
+            obj.insert("ignored".into(), json!(true));
+        }
+        distributions.push(Value::Object(obj));
+        aux_dist_names.push(cname);
+    }
+
+    // Auxiliary Poisson constraint distributions (gmN & per-process MC-stat Poisson)
+    for &k in &model.poisson {
+        let p_name = model.names.get(k).cloned().unwrap_or_default();
+        let cname = format!("constr_pois_{p_name}");
+        let gobs_name = format!("{p_name}_obs");
+        let mut obj = Map::new();
+        obj.insert("name".into(), json!(cname));
+        obj.insert("type".into(), json!("poisson_dist"));
+        obj.insert("x".into(), json!(gobs_name));
+        obj.insert("mean".into(), json!(p_name));
+        if ignored_set.contains(&k) {
+            obj.insert("ignored".into(), json!(true));
+        }
+        distributions.push(Value::Object(obj));
+        aux_dist_names.push(cname);
+    }
+
+    // Formula Gaussian constraints (`constr`)
+    for (ci, fc) in model.formula_constraints.iter().enumerate() {
+        let fn_name = format!("constr_fn_{ci}_{}", fc.name);
+        let param_names: Vec<String> = fc
+            .args
+            .iter()
+            .filter_map(|&k| model.names.get(k).cloned())
+            .collect();
+        functions.push(json!({
+            "name": fn_name,
+            "type": "generic_function",
+            "expression": expr_to_string(&fc.expr),
+            "parameters": param_names,
+            "combine_formula_constraint": fc.name,
+        }));
+        let cname = format!("formula_constr_{ci}_{}", fc.name);
+        distributions.push(json!({
+            "name": cname,
+            "type": "gaussian_dist",
+            "x": 0.0,
+            "mean": fn_name,
+            "sigma": fc.sigma,
+            "combine_formula_constraint_name": fc.name,
+        }));
+        aux_dist_names.push(cname);
+    }
+
+    // Domains (parameter bounds)
+    let domain_axes: Vec<Value> = model
+        .names
+        .iter()
+        .zip(&model.bounds)
+        .map(|(pname, &(lo, hi))| {
+            json!({
+                "name": pname,
+                "min": bound_to_json(lo),
+                "max": bound_to_json(hi),
+            })
+        })
+        .collect();
+
+    // Parameter points: initial values & global observables
+    let init_params: Vec<Value> = model
+        .names
+        .iter()
+        .enumerate()
+        .map(|(k, pname)| {
+            json!({
+                "name": pname,
+                "value": model.initial[k],
+                "const": const_set.contains(&k),
+            })
+        })
+        .collect();
+    let gobs_params: Vec<Value> = model
+        .names
+        .iter()
+        .enumerate()
+        .map(|(k, pname)| {
+            json!({
+                "name": format!("{pname}_obs"),
+                "parameter": pname,
+                "value": model.gobs[k],
+                "bounds": [bound_to_json(model.gobs_bounds[k].0), bound_to_json(model.gobs_bounds[k].1)],
+            })
+        })
+        .collect();
+
+    let poi_names: Vec<String> = model
+        .pois
+        .iter()
+        .filter_map(|&k| model.names.get(k).cloned())
+        .collect();
+    let likelihood_name = format!("{name}_likelihood");
+
+    // Non-normative Combine metadata in `misc.combine_fit`
+    let groups_json: Vec<Value> = model
+        .groups
+        .iter()
+        .map(|(g, members)| json!({ "name": g, "members": members }))
+        .collect();
+    let cell_order_json: Vec<Value> = model
+        .cells
+        .iter()
+        .map(|(b, p)| json!([b, p]))
+        .collect();
+
+    let doc = json!({
+        "metadata": {
+            "hs3_version": HS3_VERSION,
+            "generator": "combine-fit",
+            "name": name,
+        },
+        "distributions": distributions,
+        "functions": functions,
+        "data": data_entries,
+        "likelihoods": [{
+            "name": likelihood_name,
+            "distributions": dist_names,
+            "data": data_names,
+            "aux_distributions": aux_dist_names,
+        }],
+        "domains": [{
+            "name": "default_domain",
+            "type": "product_domain",
+            "axes": domain_axes,
+        }],
+        "parameter_points": [
+            {
+                "name": "default_values",
+                "parameters": init_params,
+            },
+            {
+                "name": "global_observables",
+                "parameters": gobs_params,
+            }
+        ],
+        "analyses": [{
+            "name": name,
+            "likelihood": likelihood_name,
+            "domains": ["default_domain"],
+            "parameters_of_interest": poi_names,
+            "init": "default_values",
+        }],
+        "misc": {
+            "combine_fit": {
+                "n_lnn": model.n_lnn,
+                "n_rp": model.n_rp,
+                "lnn_names": model.lnn_names,
+                "rp_names": model.rp_names,
+                "param_names": model.names,
+                "cell_order": cell_order_json,
+                "bin_meta": channel_bin_meta,
+                "bb_range": model.bb_range,
+                "r_max": model.r_max,
+                "groups": groups_json,
+                "flat_param_prior": model.flat_param_prior,
+                "param_attributes": model.param_attributes,
+                "ignored_constraints": model.ignored_constraints.iter().filter_map(|&k| model.names.get(k).cloned()).collect::<Vec<_>>(),
+            }
+        }
+    });
+
+    serde_json::to_string_pretty(&doc)
+        .map_err(|e| format!("export_model_to_hs3_json: failed to serialize JSON: {e}"))
+}
+
+// ============================================================================
+// HS3 v0.2 Import (works on both combine-fit exports AND pure external HS3 v0.2)
+// ============================================================================
+
+/// Helper to read a `Vec<f64>` from a JSON array.
+fn parse_f64_vec(val: &Value, ctx: &str) -> Result<Vec<f64>, String> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("{ctx}: expected JSON array of numbers"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, item) in arr.iter().enumerate() {
+        let v = item
+            .as_f64()
+            .ok_or_else(|| format!("{ctx}[{i}]: expected number"))?;
+        if !v.is_finite() {
+            return Err(format!("{ctx}[{i}]: non-finite number"));
+        }
+        out.push(v);
+    }
+    Ok(out)
+}
+
+/// Import a binned [`Model`] from an HS3 `v0.2` JSON string.
+///
+/// Supports both HS3 `v0.2` models exported by [`export_model_to_hs3_json`] (preserving
+/// exact `< 1e-10` NLL and analytic gradient parity across all Combine features) and
+/// pure external HS3 `v0.2` workspaces (e.g. ROOT `RooJSONFactoryWSTool` / `pyhs3` / HEPData)
+/// containing `histfactory_dist` channels, `normfactor`/`normsys`/`histosys`/`staterror`/
+/// `shapesys`/`shapefactor` modifiers, `generic_function` nodes, and auxiliary constraints.
+pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
+    let root: Value = serde_json::from_str(json_str)
+        .map_err(|e| format!("import_model_from_hs3_json: invalid JSON: {e}"))?;
+    let obj = root
+        .as_object()
+        .ok_or_else(|| "import_model_from_hs3_json: top-level JSON must be an object".to_string())?;
+
+    // Validate HS3 version when metadata is present
+    if let Some(meta) = obj.get("metadata").and_then(Value::as_object) {
+        if let Some(ver) = meta.get("hs3_version").and_then(Value::as_str) {
+            if !ver.starts_with("0.2") {
+                return Err(format!(
+                    "import_model_from_hs3_json: unsupported hs3_version '{ver}' (expected '0.2')"
+                ));
+            }
+        }
+    }
+
+    let distributions = obj
+        .get("distributions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "import_model_from_hs3_json: missing 'distributions' array".to_string())?;
+    let functions_arr = obj
+        .get("functions")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let data_arr = obj
+        .get("data")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let domains_arr = obj
+        .get("domains")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let param_points_arr = obj
+        .get("parameter_points")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let analyses_arr = obj
+        .get("analyses")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let likelihoods_arr = obj
+        .get("likelihoods")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let combine_meta = obj
+        .get("misc")
+        .and_then(|m| m.get("combine_fit"))
+        .and_then(Value::as_object);
+
+    // Index functions by name
+    let mut func_by_name: HashMap<String, &Value> = HashMap::new();
+    for f in functions_arr {
+        if let Some(n) = f.get("name").and_then(Value::as_str) {
+            func_by_name.insert(n.to_string(), f);
+        }
+    }
+
+    // Index binned data by name
+    let mut data_by_name: HashMap<String, &Value> = HashMap::new();
+    for d in data_arr {
+        if let Some(n) = d.get("name").and_then(Value::as_str) {
+            data_by_name.insert(n.to_string(), d);
+        }
+    }
+
+    // Determine active distributions & data pairing from analyses/likelihoods if present
+    let mut dist_by_name: HashMap<String, &Value> = HashMap::new();
+    for d in distributions {
+        if let Some(n) = d.get("name").and_then(Value::as_str) {
+            dist_by_name.insert(n.to_string(), d);
+        }
+    }
+
+    let mut channel_dists: Vec<(&Value, Option<&Value>)> = Vec::new();
+    if let Some(lh) = likelihoods_arr.first().and_then(Value::as_object) {
+        let d_names = lh
+            .get("distributions")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let dat_names = lh
+            .get("data")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for (i, dn) in d_names.iter().enumerate() {
+            if let Some(dname) = dn.as_str() {
+                if let Some(&dist) = dist_by_name.get(dname) {
+                    if dist.get("type").and_then(Value::as_str) == Some("histfactory_dist") {
+                        let dat = dat_names
+                            .get(i)
+                            .and_then(Value::as_str)
+                            .and_then(|k| data_by_name.get(k).copied());
+                        channel_dists.push((dist, dat));
+                    }
+                }
+            }
+        }
+    }
+    if channel_dists.is_empty() {
+        for d in distributions {
+            if d.get("type").and_then(Value::as_str) == Some("histfactory_dist") {
+                let dname = d.get("name").and_then(Value::as_str).unwrap_or("");
+                let ch = d
+                    .get("channel")
+                    .and_then(Value::as_str)
+                    .unwrap_or(dname.strip_prefix("model_").unwrap_or(dname));
+                let dat = data_by_name
+                    .get(&format!("data_{ch}"))
+                    .or_else(|| data_by_name.get(ch))
+                    .copied();
+                channel_dists.push((d, dat));
+            }
+        }
+    }
+    if channel_dists.is_empty() {
+        return Err(
+            "import_model_from_hs3_json: no 'histfactory_dist' channel distributions found".into(),
+        );
+    }
+
+    // Parse domain bounds
+    let mut domain_bounds: HashMap<String, (f64, f64)> = HashMap::new();
+    for dom in domains_arr {
+        if let Some(axes) = dom.get("axes").and_then(Value::as_array) {
+            for ax in axes {
+                if let Some(pname) = ax.get("name").and_then(Value::as_str) {
+                    let lo = json_to_bound(ax.get("min"), f64::NEG_INFINITY);
+                    let hi = json_to_bound(ax.get("max"), f64::INFINITY);
+                    domain_bounds.insert(pname.to_string(), (lo, hi));
+                }
+            }
+        }
+    }
+
+    // Parse parameter_points (initial values, const flags, global observables)
+    let init_point_name = analyses_arr
+        .first()
+        .and_then(|a| a.get("init"))
+        .and_then(Value::as_str)
+        .unwrap_or("default_values");
+    let mut init_values: HashMap<String, f64> = HashMap::new();
+    let mut const_names: HashSet<String> = HashSet::new();
+    let mut gobs_values: HashMap<String, f64> = HashMap::new();
+    let mut gobs_bounds_map: HashMap<String, (f64, f64)> = HashMap::new();
+    let mut default_param_order: Vec<String> = Vec::new();
+
+    for pp in param_points_arr {
+        let pp_name = pp.get("name").and_then(Value::as_str).unwrap_or("");
+        let params = pp
+            .get("parameters")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if pp_name == init_point_name || pp_name == "default_values" {
+            for p in params {
+                if let Some(pname) = p.get("name").and_then(Value::as_str) {
+                    if let Some(v) = p.get("value").and_then(Value::as_f64) {
+                        init_values.insert(pname.to_string(), v);
+                    }
+                    if p.get("const").and_then(Value::as_bool).unwrap_or(false) {
+                        const_names.insert(pname.to_string());
+                    }
+                    if !default_param_order.contains(&pname.to_string()) {
+                        default_param_order.push(pname.to_string());
+                    }
+                }
+            }
+        } else if pp_name == "global_observables" {
+            for p in params {
+                let pname = p
+                    .get("parameter")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        p.get("name")
+                            .and_then(Value::as_str)
+                            .and_then(|s| s.strip_suffix("_obs"))
+                    });
+                if let Some(pname) = pname {
+                    if let Some(v) = p.get("value").and_then(Value::as_f64) {
+                        gobs_values.insert(pname.to_string(), v);
+                    }
+                    if let Some(b_arr) = p.get("bounds").and_then(Value::as_array) {
+                        let lo = json_to_bound(b_arr.first(), f64::NEG_INFINITY);
+                        let hi = json_to_bound(b_arr.get(1), f64::INFINITY);
+                        gobs_bounds_map.insert(pname.to_string(), (lo, hi));
+                    }
+                }
+            }
+        }
+    }
+
+    // Point data entries can also provide global observables (`<param>_obs`)
+    for d in data_arr {
+        if d.get("type").and_then(Value::as_str) == Some("point") {
+            if let (Some(dname), Some(val)) = (
+                d.get("name").and_then(Value::as_str),
+                d.get("value").and_then(Value::as_f64),
+            ) {
+                if let Some(pname) = dname.strip_suffix("_obs") {
+                    gobs_values.entry(pname.to_string()).or_insert(val);
+                }
+            }
+        }
+    }
+
+    // POIs from analyses
+    let mut poi_names: Vec<String> = Vec::new();
+    if let Some(a0) = analyses_arr.first() {
+        if let Some(arr) = a0.get("parameters_of_interest").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    poi_names.push(s.to_string());
+                }
+            }
+        }
+    }
+
+    // Build bins and channel_of (using bin_meta if present to restore exact bin names & BB state)
+    let mut bins: Vec<String> = Vec::new();
+    let mut channel_of: Vec<String> = Vec::new();
+    let mut n_obs: Vec<f64> = Vec::new();
+    let mut channel_mask: Vec<bool> = Vec::new();
+    let mut bb: Vec<bool> = Vec::new();
+    let mut bb_names: Vec<String> = Vec::new();
+    let mut bb_gobs: Vec<f64> = Vec::new();
+    let mut bb_initial: Vec<f64> = Vec::new();
+    let mut bb_bounds: Vec<Option<(f64, f64)>> = Vec::new();
+    let mut bb_frozen: Vec<Option<f64>> = Vec::new();
+
+    // Pre-index bin_meta by channel
+    let mut meta_by_ch: HashMap<String, Vec<&Value>> = HashMap::new();
+    if let Some(cm) = combine_meta {
+        if let Some(bm) = cm.get("bin_meta").and_then(Value::as_array) {
+            for entry in bm {
+                if let Some(ch) = entry.get("channel").and_then(Value::as_str) {
+                    meta_by_ch.entry(ch.to_string()).or_default().push(entry);
+                }
+            }
+        }
+    }
+
+    // Track per-channel global bin indices
+    let mut ch_bin_indices: Vec<(String, Vec<usize>)> = Vec::with_capacity(channel_dists.len());
+
+    for (dist, opt_dat) in &channel_dists {
+        let dname = dist.get("name").and_then(Value::as_str).unwrap_or("ch");
+        let ch_name = dist
+            .get("channel")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| dname.strip_prefix("model_").unwrap_or(dname))
+            .to_string();
+
+        // Determine bin count from axes, data, or first sample
+        let obs_vec = if let Some(dat) = opt_dat {
+            if let Some(c) = dat.get("contents") {
+                Some(parse_f64_vec(c, &format!("data[{ch_name}].contents"))?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let nb = if let Some(ref ov) = obs_vec {
+            ov.len()
+        } else if let Some(ax0) = dist.get("axes").and_then(Value::as_array).and_then(|a| a.first())
+        {
+            ax0.get("nbins")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .or_else(|| {
+                    ax0.get("edges")
+                        .and_then(Value::as_array)
+                        .map(|e| e.len().saturating_sub(1))
+                })
+                .unwrap_or(1)
+        } else {
+            dist.get("samples")
+                .and_then(Value::as_array)
+                .and_then(|s| s.first())
+                .and_then(|s| s.get("data"))
+                .and_then(|d| d.get("contents"))
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(1)
+        };
+        if nb == 0 {
+            return Err(format!(
+                "import_model_from_hs3_json: channel '{ch_name}' has 0 bins"
+            ));
+        }
+        let obs_vals = obs_vec.unwrap_or_else(|| vec![0.0; nb]);
+        if obs_vals.len() != nb {
+            return Err(format!(
+                "import_model_from_hs3_json: channel '{ch_name}' observation length {} != {nb}",
+                obs_vals.len()
+            ));
+        }
+
+        let ch_meta = meta_by_ch.get(&ch_name);
+        let mut this_ch_bins = Vec::with_capacity(nb);
+        for (loc, &obs_v) in obs_vals.iter().enumerate() {
+            let b_idx = bins.len();
+            this_ch_bins.push(b_idx);
+            let bm = ch_meta.and_then(|v| v.get(loc)).copied();
+            let bname = bm
+                .and_then(|m| m.get("bin").and_then(Value::as_str))
+                .map(ToString::to_string)
+                .unwrap_or_else(|| {
+                    if nb == 1 {
+                        ch_name.clone()
+                    } else {
+                        format!("{ch_name}__b{}", loc + 1)
+                    }
+                });
+            let masked = bm
+                .and_then(|m| m.get("masked").and_then(Value::as_bool))
+                .unwrap_or(false);
+            let is_bb = bm
+                .and_then(|m| m.get("bb").and_then(Value::as_bool))
+                .unwrap_or(false);
+            let bb_name = bm
+                .and_then(|m| m.get("bb_name").and_then(Value::as_str))
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("prop_bin{ch_name}_bin{loc}"));
+            let bgobs = bm
+                .and_then(|m| m.get("bb_gobs").and_then(Value::as_f64))
+                .unwrap_or(0.0);
+            let binit = bm
+                .and_then(|m| m.get("bb_initial").and_then(Value::as_f64))
+                .unwrap_or(0.0);
+            let bbounds = bm
+                .and_then(|m| m.get("bb_bounds"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    (
+                        json_to_bound(arr.first(), f64::NEG_INFINITY),
+                        json_to_bound(arr.get(1), f64::INFINITY),
+                    )
+                });
+            let bfrozen = bm.and_then(|m| m.get("bb_frozen").and_then(Value::as_f64));
+
+            bins.push(bname);
+            channel_of.push(ch_name.clone());
+            n_obs.push(obs_v);
+            channel_mask.push(masked);
+            bb.push(is_bb);
+            bb_names.push(bb_name);
+            bb_gobs.push(bgobs);
+            bb_initial.push(binit);
+            bb_bounds.push(bbounds);
+            bb_frozen.push(bfrozen);
+        }
+        ch_bin_indices.push((ch_name, this_ch_bins));
+    }
+
+    let bin_name_to_idx: HashMap<String, usize> = bins
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.clone(), i))
+        .collect();
+
+    // First pass over all samples: establish cell list (respecting exact cell_order if in combine_meta)
+    struct SampleParsed<'a> {
+        ch_idx: usize,
+        proc_name: String,
+        contents: Vec<f64>,
+        errors: Vec<f64>,
+        raw_rates: Option<Vec<f64>>,
+        rel_err: Option<Vec<f64>>,
+        is_signal: Option<Vec<bool>>,
+        present: Vec<bool>,
+        template_meta: Option<&'a Value>,
+        modifiers: &'a [Value],
+    }
+
+    let mut parsed_samples: Vec<SampleParsed<'_>> = Vec::new();
+    for (ch_idx, (dist, _)) in channel_dists.iter().enumerate() {
+        let nb = ch_bin_indices[ch_idx].1.len();
+        let samples = dist
+            .get("samples")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                format!(
+                    "import_model_from_hs3_json: channel '{}' missing 'samples' array",
+                    ch_bin_indices[ch_idx].0
+                )
+            })?;
+        for s in samples {
+            let proc_name = s
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "import_model_from_hs3_json: sample missing 'name'".to_string())?
+                .to_string();
+            let sdata = s.get("data").ok_or_else(|| {
+                format!("import_model_from_hs3_json: sample '{proc_name}' missing 'data'")
+            })?;
+            let contents = parse_f64_vec(
+                sdata.get("contents").ok_or_else(|| {
+                    format!(
+                        "import_model_from_hs3_json: sample '{proc_name}' missing 'data.contents'"
+                    )
+                })?,
+                &format!("sample[{proc_name}].contents"),
+            )?;
+            if contents.len() != nb {
+                return Err(format!(
+                    "import_model_from_hs3_json: sample '{proc_name}' has {} bins, expected {nb}",
+                    contents.len()
+                ));
+            }
+            let errors = match sdata.get("errors") {
+                Some(ev) => parse_f64_vec(ev, &format!("sample[{proc_name}].errors"))?,
+                None => vec![0.0; nb],
+            };
+            let cs = s.get("combine_sample").and_then(Value::as_object);
+            let present: Vec<bool> = cs
+                .and_then(|m| m.get("present").and_then(Value::as_array))
+                .map(|arr| {
+                    arr.iter()
+                        .map(|v| v.as_bool().unwrap_or(true))
+                        .collect::<Vec<_>>()
+                })
+                .filter(|v| v.len() == nb)
+                .unwrap_or_else(|| vec![true; nb]);
+            let raw_rates = cs
+                .and_then(|m| m.get("raw_rates"))
+                .and_then(|v| parse_f64_vec(v, "combine_sample.raw_rates").ok());
+            let rel_err = cs
+                .and_then(|m| m.get("rel_err"))
+                .and_then(|v| parse_f64_vec(v, "combine_sample.rel_err").ok());
+            let is_signal = cs
+                .and_then(|m| m.get("is_signal").and_then(Value::as_array))
+                .map(|arr| {
+                    arr.iter()
+                        .map(|v| v.as_bool().unwrap_or(false))
+                        .collect::<Vec<_>>()
+                });
+            let template_meta = cs.and_then(|m| m.get("template")).filter(|v| !v.is_null());
+            let modifiers = s
+                .get("modifiers")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            parsed_samples.push(SampleParsed {
+                ch_idx,
+                proc_name,
+                contents,
+                errors,
+                raw_rates,
+                rel_err,
+                is_signal,
+                present,
+                template_meta,
+                modifiers,
+            });
+        }
+    }
+
+    // Build cell list (preserving exact combine_fit cell_order when present)
+    let mut cells: Vec<(String, String)> = Vec::new();
+    let mut cell_lookup: HashMap<(usize, String), usize> = HashMap::new();
+    if let Some(order_arr) = combine_meta.and_then(|m| m.get("cell_order").and_then(Value::as_array))
+    {
+        for item in order_arr {
+            if let Some(pair) = item.as_array() {
+                if let (Some(bname), Some(pname)) = (
+                    pair.first().and_then(Value::as_str),
+                    pair.get(1).and_then(Value::as_str),
+                ) {
+                    if let Some(&b_idx) = bin_name_to_idx.get(bname) {
+                        let c_idx = cells.len();
+                        cells.push((bname.to_string(), pname.to_string()));
+                        cell_lookup.insert((b_idx, pname.to_string()), c_idx);
+                    }
+                }
+            }
+        }
+    }
+    // Add any cells not already covered by cell_order
+    for sp in &parsed_samples {
+        let ch_bins = &ch_bin_indices[sp.ch_idx].1;
+        for (loc, &b_idx) in ch_bins.iter().enumerate() {
+            if !sp.present[loc] {
+                continue;
+            }
+            let key = (b_idx, sp.proc_name.clone());
+            cell_lookup.entry(key).or_insert_with(|| {
+                let c_idx = cells.len();
+                cells.push((bins[b_idx].clone(), sp.proc_name.clone()));
+                c_idx
+            });
+        }
+    }
+
+    let n_cells = cells.len();
+    let cell_bin: Vec<usize> = cells
+        .iter()
+        .map(|(b, _)| bin_name_to_idx.get(b).copied().unwrap_or(0))
+        .collect();
+    let mut rate = vec![0.0; n_cells];
+    let mut rel_err = vec![0.0; n_cells];
+    let mut is_signal = vec![false; n_cells];
+
+    // Establish parameter ordering:
+    //   [0..n_lnn): lnN / normsys / histosys nuisances
+    //   [n_lnn..n_lnn + n_rp): rateParam / gmN / extArg / shapefactor / lumi parameters
+    //   [n_lnn + n_rp..): cell_stats, POIs, and any additional parameters
+    let mut lnn_names: Vec<String> = Vec::new();
+    let mut rp_names: Vec<String> = Vec::new();
+    let mut extra_names: Vec<String> = Vec::new();
+
+    if let Some(cm) = combine_meta {
+        if let Some(arr) = cm.get("lnn_names").and_then(Value::as_array) {
+            for v in arr {
+                if let Some(s) = v.as_str() {
+                    lnn_names.push(s.to_string());
+                }
+            }
+        }
+        if let Some(arr) = cm.get("rp_names").and_then(Value::as_array) {
+            for v in arr {
+                if let Some(s) = v.as_str() {
+                    rp_names.push(s.to_string());
+                }
+            }
+        }
+        if let Some(arr) = cm.get("param_names").and_then(Value::as_array) {
+            for v in arr {
+                if let Some(s) = v.as_str() {
+                    let s = s.to_string();
+                    if !lnn_names.contains(&s)
+                        && !rp_names.contains(&s)
+                        && !extra_names.contains(&s)
+                    {
+                        extra_names.push(s);
+                    }
+                }
+            }
+        }
+    }
+
+    // Discover any additional parameters from modifiers & functions (for external HS3 files)
+    let mut lnn_flat_names: HashSet<String> = HashSet::new();
+    for sp in &parsed_samples {
+        let nb = sp.contents.len();
+        for m in sp.modifiers {
+            let mtype = m.get("type").and_then(Value::as_str).unwrap_or("");
+            let mname = m
+                .get("parameter")
+                .and_then(Value::as_str)
+                .or_else(|| m.get("name").and_then(Value::as_str))
+                .unwrap_or("");
+            match mtype {
+                "normsys" | "histosys" => {
+                    if !mname.is_empty() && !lnn_names.contains(&mname.to_string()) {
+                        lnn_names.push(mname.to_string());
+                    }
+                    if m.get("constraint").and_then(Value::as_str) == Some("Uniform") {
+                        lnn_flat_names.insert(mname.to_string());
+                    }
+                }
+                "normfactor" => {
+                    let role = m
+                        .get("combine_role")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if role == "formula" || role == "yield_scale_expr" || func_by_name.contains_key(mname)
+                    {
+                        // References a generic_function, not a direct parameter
+                        continue;
+                    }
+                    if !mname.is_empty() {
+                        if role == "yield_scale_param" || poi_names.contains(&mname.to_string()) {
+                            if !lnn_names.contains(&mname.to_string())
+                                && !rp_names.contains(&mname.to_string())
+                                && !extra_names.contains(&mname.to_string())
+                            {
+                                extra_names.push(mname.to_string());
+                            }
+                        } else if !lnn_names.contains(&mname.to_string())
+                            && !rp_names.contains(&mname.to_string())
+                            && !extra_names.contains(&mname.to_string())
+                        {
+                            rp_names.push(mname.to_string());
+                        }
+                    }
+                }
+                "shapefactor" => {
+                    for loc in 0..nb {
+                        let pname = format!("{mname}_bin{loc}");
+                        if !lnn_names.contains(&pname)
+                            && !rp_names.contains(&pname)
+                            && !extra_names.contains(&pname)
+                        {
+                            rp_names.push(pname);
+                        }
+                    }
+                }
+                "shapesys" => {
+                    if m.get("combine_gmn").is_some() {
+                        if !mname.is_empty()
+                            && !lnn_names.contains(&mname.to_string())
+                            && !rp_names.contains(&mname.to_string())
+                        {
+                            rp_names.push(mname.to_string());
+                        }
+                    } else if m.get("combine_cell_stat").is_some() {
+                        if !mname.is_empty()
+                            && !lnn_names.contains(&mname.to_string())
+                            && !rp_names.contains(&mname.to_string())
+                            && !extra_names.contains(&mname.to_string())
+                        {
+                            extra_names.push(mname.to_string());
+                        }
+                    } else {
+                        // External HS3 shapesys: one Poisson CellStat per active bin
+                        if let Some(vals) = m
+                            .get("data")
+                            .and_then(|d| d.get("vals"))
+                            .and_then(|v| parse_f64_vec(v, "shapesys.vals").ok())
+                        {
+                            for (loc, &dv) in vals.iter().enumerate() {
+                                if dv > 0.0 && sp.contents[loc] > 0.0 {
+                                    let pname = format!("{mname}_bin{loc}");
+                                    if !lnn_names.contains(&pname)
+                                        && !rp_names.contains(&pname)
+                                        && !extra_names.contains(&pname)
+                                    {
+                                        extra_names.push(pname);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "staterror" => {
+                    if m.get("combine_cell_stat").is_some()
+                        && !mname.is_empty()
+                        && !lnn_names.contains(&mname.to_string())
+                        && !rp_names.contains(&mname.to_string())
+                        && !extra_names.contains(&mname.to_string())
+                    {
+                        extra_names.push(mname.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Include any parameters referenced by functions or parameter_points or POIs
+    for pname in &poi_names {
+        if !lnn_names.contains(pname)
+            && !rp_names.contains(pname)
+            && !extra_names.contains(pname)
+        {
+            extra_names.push(pname.clone());
+        }
+    }
+    for f in functions_arr {
+        if let Some(params) = f.get("parameters").and_then(Value::as_array) {
+            for p in params {
+                if let Some(s) = p.as_str() {
+                    let s = s.to_string();
+                    if !lnn_names.contains(&s)
+                        && !rp_names.contains(&s)
+                        && !extra_names.contains(&s)
+                    {
+                        extra_names.push(s);
+                    }
+                }
+            }
+        }
+    }
+    for pname in &default_param_order {
+        if !lnn_names.contains(pname)
+            && !rp_names.contains(pname)
+            && !extra_names.contains(pname)
+        {
+            extra_names.push(pname.clone());
+        }
+    }
+    // Ensure at least one POI exists (default "r")
+    if poi_names.is_empty() {
+        let fallback_poi = if extra_names.contains(&"r".to_string()) {
+            "r".to_string()
+        } else if let Some(first_extra) = extra_names.last() {
+            first_extra.clone()
+        } else {
+            extra_names.push("r".to_string());
+            "r".to_string()
+        };
+        poi_names.push(fallback_poi);
+    }
+
+    let n_lnn = lnn_names.len();
+    let n_rp = rp_names.len();
+    let mut names: Vec<String> = Vec::with_capacity(n_lnn + n_rp + extra_names.len());
+    names.extend(lnn_names.iter().cloned());
+    names.extend(rp_names.iter().cloned());
+    names.extend(extra_names.iter().cloned());
+    let n_params = names.len();
+    let param_index: HashMap<String, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.clone(), i))
+        .collect();
+
+    // Populate initial values, bounds, gobs, gobs_bounds, constant
+    let mut initial = vec![0.0; n_params];
+    let mut bounds = vec![(f64::NEG_INFINITY, f64::INFINITY); n_params];
+    let mut gobs = vec![0.0; n_params];
+    let mut gobs_bounds = vec![(f64::NEG_INFINITY, f64::INFINITY); n_params];
+    let mut constant: Vec<usize> = Vec::new();
+
+    for (k, pname) in names.iter().enumerate() {
+        let default_init = if k < n_lnn { 0.0 } else { 1.0 };
+        initial[k] = init_values.get(pname).copied().unwrap_or(default_init);
+        if let Some(&b) = domain_bounds.get(pname) {
+            bounds[k] = b;
+        } else if k < n_lnn && lnn_flat_names.contains(pname) {
+            bounds[k] = (-1.0, 1.0);
+        } else if poi_names.contains(pname) {
+            bounds[k] = (0.0, f64::INFINITY);
+        }
+        if let Some(&g) = gobs_values.get(pname) {
+            gobs[k] = g;
+        }
+        if let Some(&gb) = gobs_bounds_map.get(pname) {
+            gobs_bounds[k] = gb;
+        }
+        if const_names.contains(pname) {
+            constant.push(k);
+        }
+    }
+
+    // Reconstruct constraints, poisson, and formula_constraints from auxiliary distributions
+    let mut constraints: Vec<Constraint> = Vec::new();
+    let mut poisson: Vec<usize> = Vec::new();
+    let mut formula_constraints: Vec<FormulaConstraint> = Vec::new();
+    let mut ignored_constraints: Vec<usize> = Vec::new();
+
+    if let Some(cm) = combine_meta {
+        if let Some(ic_arr) = cm.get("ignored_constraints").and_then(Value::as_array) {
+            for v in ic_arr {
+                if let Some(s) = v.as_str() {
+                    if let Some(&k) = param_index.get(s) {
+                        if !ignored_constraints.contains(&k) {
+                            ignored_constraints.push(k);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut has_explicit_aux = false;
+    for d in distributions {
+        let dtype = d.get("type").and_then(Value::as_str).unwrap_or("");
+        if dtype == "histfactory_dist" {
+            continue;
+        }
+        has_explicit_aux = true;
+        match dtype {
+            "gaussian_dist" | "bifurcated_gaussian_dist" => {
+                let mean_str = d.get("mean").and_then(Value::as_str).unwrap_or("");
+                if let Some(fval) = func_by_name.get(mean_str) {
+                    // Formula constraint (`constr`)
+                    let sigma = d.get("sigma").and_then(Value::as_f64).unwrap_or(1.0);
+                    let expr_raw = fval
+                        .get("expression")
+                        .and_then(Value::as_str)
+                        .unwrap_or("0");
+                    let pnames: Vec<String> = fval
+                        .get("parameters")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(ToString::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let rewritten = rewrite_named_to_positional(expr_raw, &pnames);
+                    let expr = crate::formula::parse(&rewritten).map_err(|e| {
+                        format!("import_model_from_hs3_json: formula constraint '{mean_str}': {e}")
+                    })?;
+                    let mut args = Vec::with_capacity(pnames.len());
+                    for pn in &pnames {
+                        let idx = *param_index.get(pn).ok_or_else(|| {
+                            format!(
+                                "import_model_from_hs3_json: formula constraint unknown param '{pn}'"
+                            )
+                        })?;
+                        args.push(idx);
+                    }
+                    let fc_name = d
+                        .get("combine_formula_constraint_name")
+                        .and_then(Value::as_str)
+                        .or_else(|| d.get("name").and_then(Value::as_str))
+                        .unwrap_or(mean_str)
+                        .to_string();
+                    formula_constraints.push(FormulaConstraint {
+                        name: fc_name,
+                        expr,
+                        args,
+                        sigma,
+                    });
+                } else if let Some(&idx) = param_index.get(mean_str) {
+                    let (sd, su) = if dtype == "bifurcated_gaussian_dist" {
+                        (
+                            d.get("sigma_down").and_then(Value::as_f64).unwrap_or(1.0),
+                            d.get("sigma_up").and_then(Value::as_f64).unwrap_or(1.0),
+                        )
+                    } else {
+                        let s = d.get("sigma").and_then(Value::as_f64).unwrap_or(1.0);
+                        (s, s)
+                    };
+                    let nom_mean = d
+                        .get("nominal_mean")
+                        .and_then(Value::as_f64)
+                        .unwrap_or_else(|| gobs[idx]);
+                    if !gobs_values.contains_key(mean_str) {
+                        gobs[idx] = nom_mean;
+                    }
+                    let c = Constraint {
+                        index: idx,
+                        mean: nom_mean,
+                        sigma_down: sd,
+                        sigma_up: su,
+                    };
+                    match constraints.iter_mut().find(|x| x.index == idx) {
+                        Some(existing) => *existing = c,
+                        None => constraints.push(c),
+                    }
+                    if d.get("ignored").and_then(Value::as_bool).unwrap_or(false)
+                        && !ignored_constraints.contains(&idx)
+                    {
+                        ignored_constraints.push(idx);
+                    }
+                }
+            }
+            "poisson_dist" => {
+                let mean_str = d.get("mean").and_then(Value::as_str).unwrap_or("");
+                if let Some(&idx) = param_index.get(mean_str) {
+                    if !poisson.contains(&idx) {
+                        poisson.push(idx);
+                    }
+                    if d.get("ignored").and_then(Value::as_bool).unwrap_or(false)
+                        && !ignored_constraints.contains(&idx)
+                    {
+                        ignored_constraints.push(idx);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // For external HS3 files without explicit auxiliary distributions, attach standard N(0,1)
+    // constraints to every non-flat normsys/histosys nuisance parameter.
+    if !has_explicit_aux {
+        for (k, pname) in lnn_names.iter().enumerate() {
+            if !lnn_flat_names.contains(pname) && !constraints.iter().any(|c| c.index == k) {
+                constraints.push(Constraint {
+                    index: k,
+                    mean: 0.0,
+                    sigma_down: 1.0,
+                    sigma_up: 1.0,
+                });
+            }
+        }
+    }
+
+    // Populate cells, lnN columns, rate_params, templates, formulas, yield_exprs, cell_stats
+    let mut lnn_entries: Vec<Vec<(u32, f64, f64)>> = vec![Vec::new(); n_lnn];
+    let mut cell_rate_params: Vec<Vec<usize>> = vec![Vec::new(); n_cells];
+    let mut rate_param_cells: Vec<Vec<usize>> = vec![Vec::new(); n_rp];
+    let mut cell_yield_scale: Vec<YieldScale> = vec![YieldScale::One; n_cells];
+    let mut templates: Vec<Template> = Vec::new();
+    let mut cell_stats: Vec<CellStat> = Vec::new();
+
+    // Parse formula rateParams and yield_exprs
+    let mut formulas: Vec<Formula> = Vec::new();
+    let mut formula_name_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut yield_exprs: Vec<YieldExpr> = Vec::new();
+    let mut ye_name_to_idx: HashMap<String, usize> = HashMap::new();
+
+    // Pre-register generic_functions used as formula rateParams or yield_exprs
+    for f in functions_arr {
+        let fn_name = f.get("name").and_then(Value::as_str).unwrap_or("");
+        if f.get("combine_formula_constraint").is_some() {
+            continue;
+        }
+        let expr_raw = f.get("expression").and_then(Value::as_str).unwrap_or("1");
+        let pnames: Vec<String> = f
+            .get("parameters")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let rewritten = rewrite_named_to_positional(expr_raw, &pnames);
+        let expr = crate::formula::parse(&rewritten)
+            .map_err(|e| format!("import_model_from_hs3_json: function '{fn_name}': {e}"))?;
+        let mut args = Vec::with_capacity(pnames.len());
+        for pn in &pnames {
+            let idx = *param_index.get(pn).ok_or_else(|| {
+                format!("import_model_from_hs3_json: function '{fn_name}' unknown param '{pn}'")
+            })?;
+            args.push(idx);
+        }
+        if let Some(ye_orig) = f.get("combine_yield_expr_name").and_then(Value::as_str) {
+            let idx = yield_exprs.len();
+            yield_exprs.push(YieldExpr {
+                name: ye_orig.to_string(),
+                expr,
+                args,
+            });
+            ye_name_to_idx.insert(fn_name.to_string(), idx);
+        } else {
+            let fm_orig = f
+                .get("combine_formula_name")
+                .and_then(Value::as_str)
+                .unwrap_or(fn_name);
+            let idx = formulas.len();
+            formulas.push(Formula {
+                name: fm_orig.to_string(),
+                expr,
+                args,
+                cells: Vec::new(),
+            });
+            formula_name_to_idx.insert(fn_name.to_string(), idx);
+        }
+    }
+
+    // Second pass over parsed samples: fill cell rates, modifiers, templates, BB-lite
+    for sp in &parsed_samples {
+        let ch_bins = &ch_bin_indices[sp.ch_idx].1;
+        let nb = ch_bins.len();
+        let mut slots: Vec<Option<usize>> = vec![None; nb];
+        for (loc, &b_idx) in ch_bins.iter().enumerate() {
+            if sp.present[loc] {
+                if let Some(&c_idx) = cell_lookup.get(&(b_idx, sp.proc_name.clone())) {
+                    slots[loc] = Some(c_idx);
+                    rate[c_idx] = sp
+                        .raw_rates
+                        .as_ref()
+                        .and_then(|v| v.get(loc).copied())
+                        .unwrap_or(sp.contents[loc]);
+                    rel_err[c_idx] = sp
+                        .rel_err
+                        .as_ref()
+                        .and_then(|v| v.get(loc).copied())
+                        .unwrap_or_else(|| {
+                            if sp.contents[loc] > 0.0 {
+                                sp.errors[loc] / sp.contents[loc]
+                            } else {
+                                0.0
+                            }
+                        });
+                    if let Some(sig_v) = sp.is_signal.as_ref().and_then(|v| v.get(loc).copied()) {
+                        is_signal[c_idx] = sig_v;
+                    }
+                }
+            }
+        }
+
+        // Collect histosys modifiers for this sample
+        let mut histosys_mods: Vec<&Value> = Vec::new();
+
+        for m in sp.modifiers {
+            let mtype = m.get("type").and_then(Value::as_str).unwrap_or("");
+            let mname = m
+                .get("parameter")
+                .and_then(Value::as_str)
+                .or_else(|| m.get("name").and_then(Value::as_str))
+                .unwrap_or("");
+            let explicit_bins: Option<Vec<usize>> =
+                m.get("bins").and_then(Value::as_array).map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_u64().map(|u| u as usize))
+                        .collect()
+                });
+            let active_locs = |loc: usize| -> bool {
+                match &explicit_bins {
+                    Some(v) => v.contains(&loc),
+                    None => true,
+                }
+            };
+
+            match mtype {
+                "normsys" => {
+                    let Some(&k) = param_index.get(mname) else {
+                        continue;
+                    };
+                    if k >= n_lnn {
+                        continue;
+                    }
+                    let mdata = m.get("data").and_then(Value::as_object);
+                    let scalar_hi = mdata
+                        .and_then(|d| d.get("hi").and_then(Value::as_f64))
+                        .unwrap_or(1.0);
+                    let scalar_lo = mdata
+                        .and_then(|d| d.get("lo").and_then(Value::as_f64))
+                        .unwrap_or(1.0);
+                    let scalar_log_hi = mdata.and_then(|d| d.get("log_hi").and_then(Value::as_f64));
+                    let scalar_log_lo = mdata.and_then(|d| d.get("log_lo").and_then(Value::as_f64));
+                    let log_hi_bins = mdata.and_then(|d| d.get("log_hi_bins").and_then(Value::as_array));
+                    let log_lo_bins = mdata.and_then(|d| d.get("log_lo_bins").and_then(Value::as_array));
+                    let hi_bins = mdata.and_then(|d| d.get("hi_bins").and_then(Value::as_array));
+                    let lo_bins = mdata.and_then(|d| d.get("lo_bins").and_then(Value::as_array));
+
+                    for (loc, &opt_c) in slots.iter().enumerate() {
+                        let Some(c) = opt_c else { continue };
+                        if !active_locs(loc) {
+                            continue;
+                        }
+                        let pair = if let (Some(lha), Some(lla)) = (log_hi_bins, log_lo_bins) {
+                            match (
+                                lha.get(loc).and_then(Value::as_f64),
+                                lla.get(loc).and_then(Value::as_f64),
+                            ) {
+                                (Some(lhi), Some(llo)) => Some((lhi, llo)),
+                                _ => None,
+                            }
+                        } else if let (Some(ha), Some(la)) = (hi_bins, lo_bins) {
+                            match (
+                                ha.get(loc).and_then(Value::as_f64),
+                                la.get(loc).and_then(Value::as_f64),
+                            ) {
+                                (Some(hi), Some(lo)) if hi > 0.0 && lo > 0.0 => {
+                                    Some((hi.ln(), -lo.ln()))
+                                }
+                                _ => None,
+                            }
+                        } else if let (Some(lhi), Some(llo)) = (scalar_log_hi, scalar_log_lo) {
+                            Some((lhi, llo))
+                        } else if scalar_hi > 0.0 && scalar_lo > 0.0 {
+                            Some((scalar_hi.ln(), -scalar_lo.ln()))
+                        } else {
+                            None
+                        };
+                        if let Some((lhi, llo)) = pair {
+                            lnn_entries[k].push((c as u32, lhi, llo));
+                        }
+                    }
+                }
+                "histosys" => {
+                    histosys_mods.push(m);
+                }
+                "normfactor" => {
+                    let role = m
+                        .get("combine_role")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if role == "yield_scale_expr" {
+                        if let Some(&e_idx) = ye_name_to_idx.get(mname) {
+                            for (loc, &opt_c) in slots.iter().enumerate() {
+                                if let Some(c) = opt_c {
+                                    if active_locs(loc) {
+                                        cell_yield_scale[c] = YieldScale::Expr(e_idx);
+                                    }
+                                }
+                            }
+                        }
+                    } else if role == "formula" || formula_name_to_idx.contains_key(mname) {
+                        if let Some(&fi) = formula_name_to_idx.get(mname) {
+                            for (loc, &opt_c) in slots.iter().enumerate() {
+                                if let Some(c) = opt_c {
+                                    if active_locs(loc) && !formulas[fi].cells.contains(&c) {
+                                        formulas[fi].cells.push(c);
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(&p_idx) = param_index.get(mname) {
+                        let is_ys_param = role == "yield_scale_param"
+                            || (role.is_empty() && poi_names.contains(&mname.to_string()));
+                        if is_ys_param {
+                            for (loc, &opt_c) in slots.iter().enumerate() {
+                                if let Some(c) = opt_c {
+                                    if active_locs(loc) {
+                                        cell_yield_scale[c] = YieldScale::Param(p_idx);
+                                        if sp.is_signal.is_none() {
+                                            is_signal[c] = true;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if p_idx >= n_lnn && p_idx < n_lnn + n_rp {
+                            let rp_j = p_idx - n_lnn;
+                            for (loc, &opt_c) in slots.iter().enumerate() {
+                                if let Some(c) = opt_c {
+                                    if active_locs(loc) && !cell_rate_params[c].contains(&rp_j) {
+                                        cell_rate_params[c].push(rp_j);
+                                        rate_param_cells[rp_j].push(c);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "shapefactor" => {
+                    for (loc, &opt_c) in slots.iter().enumerate() {
+                        let Some(c) = opt_c else { continue };
+                        let pname = format!("{mname}_bin{loc}");
+                        if let Some(&p_idx) = param_index.get(&pname) {
+                            if p_idx >= n_lnn && p_idx < n_lnn + n_rp {
+                                let rp_j = p_idx - n_lnn;
+                                if !cell_rate_params[c].contains(&rp_j) {
+                                    cell_rate_params[c].push(rp_j);
+                                    rate_param_cells[rp_j].push(c);
+                                }
+                            }
+                        }
+                    }
+                }
+                "shapesys" => {
+                    if let Some(gmn) = m.get("combine_gmn").and_then(Value::as_object) {
+                        if let Some(&p_idx) = param_index.get(mname) {
+                            if p_idx >= n_lnn && p_idx < n_lnn + n_rp {
+                                let rp_j = p_idx - n_lnn;
+                                let hit_bins: Vec<usize> = gmn
+                                    .get("bins")
+                                    .and_then(Value::as_array)
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(|v| v.as_u64().map(|u| u as usize))
+                                            .collect()
+                                    })
+                                    .unwrap_or_else(|| (0..nb).collect());
+                                for loc in hit_bins {
+                                    if let Some(c) = slots.get(loc).copied().flatten() {
+                                        if !cell_rate_params[c].contains(&rp_j) {
+                                            cell_rate_params[c].push(rp_j);
+                                            rate_param_cells[rp_j].push(c);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(ccs) = m.get("combine_cell_stat").and_then(Value::as_object) {
+                        let loc = ccs.get("bin").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let pois_n = ccs.get("poisson").and_then(Value::as_f64);
+                        if let (Some(c), Some(&p_idx)) =
+                            (slots.get(loc).copied().flatten(), param_index.get(mname))
+                        {
+                            cell_stats.push(CellStat {
+                                param: p_idx,
+                                cell: c,
+                                poisson: pois_n,
+                            });
+                        }
+                    } else if let Some(vals) = m
+                        .get("data")
+                        .and_then(|d| d.get("vals"))
+                        .and_then(|v| parse_f64_vec(v, "shapesys.vals").ok())
+                    {
+                        // External HS3 shapesys: Poisson CellStat per bin with n = (nom / delta)^2
+                        for (loc, &dv) in vals.iter().enumerate() {
+                            if dv > 0.0 && sp.contents[loc] > 0.0 {
+                                let n_eff = (sp.contents[loc] / dv).powi(2);
+                                let pname = format!("{mname}_bin{loc}");
+                                if let (Some(c), Some(&p_idx)) =
+                                    (slots.get(loc).copied().flatten(), param_index.get(&pname))
+                                {
+                                    initial[p_idx] = n_eff;
+                                    gobs[p_idx] = n_eff;
+                                    bounds[p_idx] = (0.0, f64::INFINITY);
+                                    if !poisson.contains(&p_idx) {
+                                        poisson.push(p_idx);
+                                    }
+                                    cell_stats.push(CellStat {
+                                        param: p_idx,
+                                        cell: c,
+                                        poisson: Some(n_eff),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                "staterror" => {
+                    if let Some(ccs) = m.get("combine_cell_stat").and_then(Value::as_object) {
+                        let loc = ccs.get("bin").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        if let (Some(c), Some(&p_idx)) =
+                            (slots.get(loc).copied().flatten(), param_index.get(mname))
+                        {
+                            cell_stats.push(CellStat {
+                                param: p_idx,
+                                cell: c,
+                                poisson: None,
+                            });
+                        }
+                    } else if let Some(unc) = m
+                        .get("data")
+                        .and_then(|d| d.get("uncertainties"))
+                        .and_then(|v| parse_f64_vec(v, "staterror.uncertainties").ok())
+                    {
+                        for (loc, &u) in unc.iter().enumerate() {
+                            if u > 0.0 {
+                                let b_idx = ch_bins[loc];
+                                bb[b_idx] = true;
+                                if sp.rel_err.is_none() {
+                                    if let Some(c) = slots[loc] {
+                                        if rate[c] > 0.0 {
+                                            rel_err[c] = u / rate[c];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Build Template if sample has template metadata or histosys modifiers
+        if sp.template_meta.is_some() || !histosys_mods.is_empty() {
+            let t_cells: Vec<usize> = slots.iter().filter_map(|&c| c).collect();
+            let t_len = t_cells.len();
+            let (mode, log_morph, h0, integral, t_err) = if let Some(tm) = sp.template_meta {
+                let mode = parse_template_mode(
+                    tm.get("mode").and_then(Value::as_str).unwrap_or("Events"),
+                );
+                let log_m = tm.get("log").and_then(Value::as_bool).unwrap_or(false);
+                let h0 = match tm.get("h0") {
+                    Some(v) => parse_f64_vec(v, "template.h0")?,
+                    None => sp.contents.clone(),
+                };
+                let integral = tm
+                    .get("integral")
+                    .and_then(Value::as_f64)
+                    .unwrap_or_else(|| h0.iter().sum());
+                let t_err = match tm.get("err") {
+                    Some(v) => parse_f64_vec(v, "template.err")?,
+                    None => vec![0.0; t_len],
+                };
+                (mode, log_m, h0, integral, t_err)
+            } else {
+                // External HS3 histosys: Unnormalized template carrying raw bin counts
+                let h0: Vec<f64> = slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(loc, oc)| oc.map(|_| sp.contents[loc]))
+                    .collect();
+                let raw_int: f64 = h0.iter().sum();
+                let integral = if raw_int > 0.0 { raw_int } else { 1.0 };
+                // Set cell rate to integral so rate[c] * (h0[loc] / integral) == h0[loc]
+                for &c in &t_cells {
+                    rate[c] = integral;
+                }
+                // Adjust rel_err for BB-lite if staterror was present
+                for (loc, &opt_c) in slots.iter().enumerate() {
+                    if let Some(c) = opt_c {
+                        if sp.errors[loc] > 0.0 && integral > 0.0 {
+                            rel_err[c] = sp.errors[loc] / integral;
+                        }
+                    }
+                }
+                let t_err: Vec<f64> = slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(loc, oc)| {
+                        oc.map(|_| if integral > 0.0 { sp.errors[loc] / integral } else { 0.0 })
+                    })
+                    .collect();
+                (TemplateMode::Unnormalized, false, h0, integral, t_err)
+            };
+
+            let mut morphs: Vec<Morph> = Vec::with_capacity(histosys_mods.len());
+            for hm in histosys_mods {
+                let pname = hm
+                    .get("parameter")
+                    .and_then(Value::as_str)
+                    .or_else(|| hm.get("name").and_then(Value::as_str))
+                    .unwrap_or("");
+                let Some(&p_idx) = param_index.get(pname) else {
+                    continue;
+                };
+                let mname = hm
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(pname)
+                    .to_string();
+                if let Some(cm) = hm.get("combine_morph").and_then(Value::as_object) {
+                    let scale = cm.get("scale").and_then(Value::as_f64).unwrap_or(1.0);
+                    let region = cm.get("region").and_then(Value::as_f64).unwrap_or(1.0);
+                    let diff = match cm.get("diff") {
+                        Some(v) => parse_f64_vec(v, "combine_morph.diff")?,
+                        None => vec![0.0; t_len],
+                    };
+                    let sum = match cm.get("sum") {
+                        Some(v) => parse_f64_vec(v, "combine_morph.sum")?,
+                        None => vec![0.0; t_len],
+                    };
+                    morphs.push(Morph {
+                        name: mname,
+                        param: p_idx,
+                        scale,
+                        region,
+                        diff,
+                        sum,
+                    });
+                } else {
+                    // External HS3 histosys
+                    let hi_v = hm
+                        .get("data")
+                        .and_then(|d| d.get("hi"))
+                        .and_then(|h| h.get("contents").or(Some(h)))
+                        .ok_or_else(|| {
+                            format!("import_model_from_hs3_json: histosys '{mname}' missing hi contents")
+                        })?;
+                    let lo_v = hm
+                        .get("data")
+                        .and_then(|d| d.get("lo"))
+                        .and_then(|l| l.get("contents").or(Some(l)))
+                        .ok_or_else(|| {
+                            format!("import_model_from_hs3_json: histosys '{mname}' missing lo contents")
+                        })?;
+                    let hi = parse_f64_vec(hi_v, &format!("histosys[{mname}].hi"))?;
+                    let lo = parse_f64_vec(lo_v, &format!("histosys[{mname}].lo"))?;
+                    if hi.len() != h0.len() || lo.len() != h0.len() {
+                        return Err(format!(
+                            "import_model_from_hs3_json: histosys '{mname}' length mismatch"
+                        ));
+                    }
+                    let mut diff = vec![0.0; h0.len()];
+                    let mut sum = vec![0.0; h0.len()];
+                    for b in 0..h0.len() {
+                        let hd = hi[b] - h0[b];
+                        let ld = lo[b] - h0[b];
+                        diff[b] = hd - ld;
+                        sum[b] = hd + ld;
+                    }
+                    morphs.push(Morph {
+                        name: mname,
+                        param: p_idx,
+                        scale: 1.0,
+                        region: 1.0,
+                        diff,
+                        sum,
+                    });
+                }
+            }
+            templates.push(Template {
+                cells: t_cells,
+                h0,
+                morphs,
+                mode,
+                log: log_morph,
+                integral,
+                err: t_err,
+            });
+        }
+    }
+
+    // Finalize LnNColumns (sorted ascending by cell index, deduplicated)
+    let mut lnn: Vec<LnNColumn> = Vec::with_capacity(n_lnn);
+    for entries in &mut lnn_entries {
+        entries.sort_by_key(|&(c, _, _)| c);
+        entries.dedup_by_key(|e| e.0);
+        let mut col = LnNColumn::default();
+        for &(c, lhi, llo) in entries.iter() {
+            col.cells.push(c);
+            col.log_hi.push(lhi);
+            col.log_lo.push(llo);
+            col.avg.push(0.5 * (lhi + llo));
+            col.halfdiff.push(0.5 * (lhi - llo));
+        }
+        lnn.push(col);
+    }
+
+    // Sort cell_rate_params, rate_param_cells, and formula cells ascending
+    for v in &mut cell_rate_params {
+        v.sort_unstable();
+        v.dedup();
+    }
+    for v in &mut rate_param_cells {
+        v.sort_unstable();
+        v.dedup();
+    }
+    for fm in &mut formulas {
+        fm.cells.sort_unstable();
+        fm.cells.dedup();
+    }
+
+    // POIs indices
+    let pois: Vec<usize> = poi_names
+        .iter()
+        .filter_map(|pn| param_index.get(pn).copied())
+        .collect();
+    if pois.is_empty() {
+        return Err("import_model_from_hs3_json: failed to resolve any POI".into());
+    }
+    let poi = names[pois[0]].clone();
+
+    // Restore optional Combine-specific fields
+    let bb_range = combine_meta.and_then(|m| m.get("bb_range").and_then(Value::as_f64));
+    let r_max = combine_meta.and_then(|m| m.get("r_max").and_then(Value::as_f64));
+    let flat_param_prior = combine_meta
+        .and_then(|m| m.get("flat_param_prior").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let groups: Vec<(String, Vec<String>)> = combine_meta
+        .and_then(|m| m.get("groups").and_then(Value::as_array))
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|g| {
+                    let gname = g.get("name").and_then(Value::as_str)?.to_string();
+                    let members = g
+                        .get("members")
+                        .and_then(Value::as_array)?
+                        .iter()
+                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .collect();
+                    Some((gname, members))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let param_attributes: Vec<Vec<String>> = combine_meta
+        .and_then(|m| m.get("param_attributes").and_then(Value::as_array))
+        .filter(|arr| arr.len() == n_params)
+        .map(|arr| {
+            arr.iter()
+                .map(|a| {
+                    a.as_array()
+                        .map(|xs| {
+                            xs.iter()
+                                .filter_map(|x| x.as_str().map(ToString::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
+                .collect()
+        })
+        .unwrap_or_else(|| vec![Vec::new(); n_params]);
+
+    Ok(Model {
+        bins,
+        cells,
+        cell_bin,
+        rate,
+        is_signal,
+        n_obs,
+        lnn_names,
+        lnn,
+        rp_names,
+        cell_rate_params,
+        rate_param_cells,
+        poi,
+        names,
+        n_lnn,
+        n_rp,
+        initial,
+        bounds,
+        constraints,
+        gobs,
+        gobs_bounds,
+        bb,
+        bb_range,
+        bb_gobs,
+        rel_err,
+        groups,
+        constant,
+        r_max,
+        templates,
+        poisson,
+        cell_stats,
+        formulas,
+        channel_of,
+        pois,
+        cell_yield_scale,
+        yield_exprs,
+        channel_mask,
+        bb_names,
+        bb_initial,
+        bb_bounds,
+        bb_frozen,
+        formula_constraints,
+        ignored_constraints,
+        flat_param_prior,
+        param_attributes,
+    })
+}
+
+// ============================================================================
+// pyhf JSON Import, Export & Patchset Application
+// ============================================================================
+
+/// Import an ATLAS/HEPData `pyhf` JSON workspace directly into a runnable [`Model`].
+///
+/// Supports `channels`, `samples`, `observations`, `measurements` (`poi`, `parameters` with
+/// `inits`, `bounds`, `fixed`, `auxdata`, `sigmas`), and all standard `pyhf` modifiers:
+/// - `normfactor` (POI signal scaling or free `rateParam`)
+/// - `normsys` (Gaussian log-normal `lnN` nuisance)
+/// - `histosys` (correlated bin-by-bin shape morphing `Template`)
+/// - `staterror` (merged bin-level Barlow-Beeston-lite `autoMCStats`)
+/// - `shapesys` (uncorrelated per-bin Poisson-constrained MC stat / `gmN`)
+/// - `lumi` (luminosity `rateParam` with Gaussian constraint from `measurements` config)
+/// - `shapefactor` (unconstrained per-bin multiplicative factors)
+pub fn import_pyhf_json(json_str: &str) -> Result<Model, String> {
+    let root: Value = serde_json::from_str(json_str)
+        .map_err(|e| format!("import_pyhf_json: invalid JSON: {e}"))?;
+    let obj = root
+        .as_object()
+        .ok_or_else(|| "import_pyhf_json: top-level JSON must be an object".to_string())?;
+
+    let channels = obj
+        .get("channels")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "import_pyhf_json: missing 'channels' array".to_string())?;
+    if channels.is_empty() {
+        return Err("import_pyhf_json: 'channels' array is empty".into());
+    }
+    let observations = obj
+        .get("observations")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "import_pyhf_json: missing 'observations' array".to_string())?;
+
+    let mut obs_by_ch: HashMap<String, Vec<f64>> = HashMap::new();
+    for obs in observations {
+        let cname = obs
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "import_pyhf_json: observation missing 'name'".to_string())?;
+        let data = parse_f64_vec(
+            obs.get("data").ok_or_else(|| {
+                format!("import_pyhf_json: observation '{cname}' missing 'data'")
+            })?,
+            &format!("observations[{cname}].data"),
+        )?;
+        obs_by_ch.insert(cname.to_string(), data);
+    }
+
+    // Parse measurements[0].config (poi & parameter configs)
+    #[derive(Default, Clone)]
+    struct PyhfParamCfg {
+        inits: Option<Vec<f64>>,
+        bounds: Option<Vec<(f64, f64)>>,
+        fixed: Option<bool>,
+        auxdata: Option<Vec<f64>>,
+        sigmas: Option<Vec<f64>>,
+    }
+
+    let mut poi_name = String::new();
+    let mut param_cfgs: HashMap<String, PyhfParamCfg> = HashMap::new();
+    if let Some(meas0) = obj
+        .get("measurements")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+    {
+        if let Some(cfg) = meas0.get("config").and_then(Value::as_object) {
+            if let Some(p) = cfg.get("poi").and_then(Value::as_str) {
+                poi_name = p.to_string();
+            }
+            if let Some(plist) = cfg.get("parameters").and_then(Value::as_array) {
+                for p in plist {
+                    let Some(pname) = p.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let mut pc = PyhfParamCfg::default();
+                    if let Some(v) = p.get("inits") {
+                        pc.inits = parse_f64_vec(v, "measurements.parameters.inits").ok();
+                    }
+                    if let Some(arr) = p.get("bounds").and_then(Value::as_array) {
+                        let mut bs = Vec::with_capacity(arr.len());
+                        for pair in arr {
+                            if let Some(pa) = pair.as_array() {
+                                let lo = json_to_bound(pa.first(), f64::NEG_INFINITY);
+                                let hi = json_to_bound(pa.get(1), f64::INFINITY);
+                                bs.push((lo, hi));
+                            }
+                        }
+                        if !bs.is_empty() {
+                            pc.bounds = Some(bs);
+                        }
+                    }
+                    pc.fixed = p.get("fixed").and_then(Value::as_bool);
+                    if let Some(v) = p.get("auxdata") {
+                        pc.auxdata = parse_f64_vec(v, "measurements.parameters.auxdata").ok();
+                    }
+                    if let Some(v) = p.get("sigmas") {
+                        pc.sigmas = parse_f64_vec(v, "measurements.parameters.sigmas").ok();
+                    }
+                    param_cfgs.insert(pname.to_string(), pc);
+                }
+            }
+        }
+    }
+
+    // Pass 1: build bins, observations, cells, and discover all parameters
+    let mut bins: Vec<String> = Vec::new();
+    let mut channel_of: Vec<String> = Vec::new();
+    let mut n_obs: Vec<f64> = Vec::new();
+    let mut cells: Vec<(String, String)> = Vec::new();
+    let mut cell_bin: Vec<usize> = Vec::new();
+    let mut rate: Vec<f64> = Vec::new();
+    let mut is_signal: Vec<bool> = Vec::new();
+
+    let mut lnn_names: Vec<String> = Vec::new();
+    let mut rp_names: Vec<String> = Vec::new();
+    let mut shapesys_names: Vec<String> = Vec::new();
+
+    struct PyhfSampleRec<'a> {
+        ch_bins: Vec<usize>,
+        cell_indices: Vec<usize>,
+        data: Vec<f64>,
+        modifiers: &'a [Value],
+    }
+
+    let mut sample_recs: Vec<PyhfSampleRec<'_>> = Vec::new();
+
+    for ch in channels {
+        let ch_name = ch
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "import_pyhf_json: channel missing 'name'".to_string())?
+            .to_string();
+        let samples = ch
+            .get("samples")
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("import_pyhf_json: channel '{ch_name}' missing 'samples'"))?;
+        let obs = obs_by_ch.get(&ch_name).ok_or_else(|| {
+            format!("import_pyhf_json: missing observation for channel '{ch_name}'")
+        })?;
+        let nb = obs.len();
+        if nb == 0 {
+            return Err(format!("import_pyhf_json: channel '{ch_name}' has 0 bins"));
+        }
+
+        let mut ch_bins = Vec::with_capacity(nb);
+        for (loc, &obs_v) in obs.iter().enumerate() {
+            let b_idx = bins.len();
+            ch_bins.push(b_idx);
+            let bname = if nb == 1 {
+                ch_name.clone()
+            } else {
+                format!("{ch_name}__b{}", loc + 1)
+            };
+            bins.push(bname);
+            channel_of.push(ch_name.clone());
+            n_obs.push(obs_v);
+        }
+
+        for s in samples {
+            let sname = s
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    format!("import_pyhf_json: sample in '{ch_name}' missing 'name'")
+                })?
+                .to_string();
+            let sdata = parse_f64_vec(
+                s.get("data").ok_or_else(|| {
+                    format!("import_pyhf_json: sample '{sname}' in '{ch_name}' missing 'data'")
+                })?,
+                &format!("channels[{ch_name}].samples[{sname}].data"),
+            )?;
+            if sdata.len() != nb {
+                return Err(format!(
+                    "import_pyhf_json: sample '{sname}' in '{ch_name}' has {} bins, observation has {nb}",
+                    sdata.len()
+                ));
+            }
+            let modifiers = s
+                .get("modifiers")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+
+            // Check if sample is scaled by the POI
+            let mut sample_has_poi = false;
+            for m in modifiers {
+                let mtype = m.get("type").and_then(Value::as_str).unwrap_or("");
+                let mname = m.get("name").and_then(Value::as_str).unwrap_or("");
+                match mtype {
+                    "normsys" | "histosys" => {
+                        if !mname.is_empty() && !lnn_names.contains(&mname.to_string()) {
+                            lnn_names.push(mname.to_string());
+                        }
+                    }
+                    "normfactor" => {
+                        if !poi_name.is_empty() && mname == poi_name {
+                            sample_has_poi = true;
+                        } else if !mname.is_empty()
+                            && !lnn_names.contains(&mname.to_string())
+                            && !rp_names.contains(&mname.to_string())
+                        {
+                            rp_names.push(mname.to_string());
+                        }
+                    }
+                    "lumi" => {
+                        if !mname.is_empty()
+                            && !lnn_names.contains(&mname.to_string())
+                            && !rp_names.contains(&mname.to_string())
+                        {
+                            rp_names.push(mname.to_string());
+                        }
+                    }
+                    "shapefactor" => {
+                        for loc in 0..nb {
+                            let pname = format!("{mname}_bin{loc}");
+                            if !rp_names.contains(&pname) && !lnn_names.contains(&pname) {
+                                rp_names.push(pname);
+                            }
+                        }
+                    }
+                    "shapesys" => {
+                        if let Some(dv) = m
+                            .get("data")
+                            .and_then(|v| parse_f64_vec(v, "shapesys.data").ok())
+                        {
+                            for (loc, &delta) in dv.iter().enumerate() {
+                                if delta > 0.0 && sdata.get(loc).copied().unwrap_or(0.0) > 0.0 {
+                                    let pname = format!("{mname}_bin{loc}");
+                                    if !shapesys_names.contains(&pname) {
+                                        shapesys_names.push(pname);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "staterror" => {}
+                    other => {
+                        return Err(format!(
+                            "import_pyhf_json: unsupported modifier type '{other}' on '{sname}'"
+                        ));
+                    }
+                }
+            }
+
+            let mut cell_indices = Vec::with_capacity(nb);
+            for (loc, &b_idx) in ch_bins.iter().enumerate() {
+                let c_idx = cells.len();
+                cell_indices.push(c_idx);
+                cells.push((bins[b_idx].clone(), sname.clone()));
+                cell_bin.push(b_idx);
+                rate.push(sdata[loc]);
+                is_signal.push(sample_has_poi);
+            }
+
+            sample_recs.push(PyhfSampleRec {
+                ch_bins: ch_bins.clone(),
+                cell_indices,
+                data: sdata,
+                modifiers,
+            });
+        }
+    }
+
+    if poi_name.is_empty() {
+        poi_name = "mu".to_string();
+    }
+    // Ensure poi_name is not duplicated in rp_names or lnn_names
+    rp_names.retain(|n| n != &poi_name);
+
+    let n_lnn = lnn_names.len();
+    let n_rp = rp_names.len();
+    let mut names: Vec<String> = Vec::with_capacity(n_lnn + n_rp + shapesys_names.len() + 1);
+    names.extend(lnn_names.iter().cloned());
+    names.extend(rp_names.iter().cloned());
+    names.extend(shapesys_names.iter().cloned());
+    let poi_idx = names.len();
+    names.push(poi_name.clone());
+
+    let n_params = names.len();
+    let n_bins = bins.len();
+    let n_cells = cells.len();
+    let param_index: HashMap<String, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.clone(), i))
+        .collect();
+
+    let mut initial = vec![0.0; n_params];
+    let mut bounds = vec![(f64::NEG_INFINITY, f64::INFINITY); n_params];
+    let mut gobs = vec![0.0; n_params];
+    let gobs_bounds = vec![(f64::NEG_INFINITY, f64::INFINITY); n_params];
+    let mut constant: Vec<usize> = Vec::new();
+    let mut constraints: Vec<Constraint> = Vec::new();
+    let mut poisson: Vec<usize> = Vec::new();
+
+    // Standard Gaussian constraints for all normsys/histosys nuisances
+    for k in 0..n_lnn {
+        initial[k] = 0.0;
+        gobs[k] = 0.0;
+        constraints.push(Constraint {
+            index: k,
+            mean: 0.0,
+            sigma_down: 1.0,
+            sigma_up: 1.0,
+        });
+    }
+    // rateParams default initial = 1.0
+    for k in n_lnn..n_lnn + n_rp {
+        initial[k] = 1.0;
+        bounds[k] = (0.0, f64::INFINITY);
+    }
+    // POI default initial = 1.0, bounds = [0, inf)
+    initial[poi_idx] = 1.0;
+    bounds[poi_idx] = (0.0, f64::INFINITY);
+
+    // Apply measurement parameter configurations
+    for (pname, pc) in &param_cfgs {
+        if let Some(&k) = param_index.get(pname) {
+            if let Some(inits) = &pc.inits {
+                if let Some(&v) = inits.first() {
+                    initial[k] = v;
+                }
+            }
+            if let Some(bs) = &pc.bounds {
+                if let Some(&b) = bs.first() {
+                    bounds[k] = b;
+                }
+            }
+            if pc.fixed == Some(true) && !constant.contains(&k) {
+                constant.push(k);
+            }
+            if let Some(aux) = &pc.auxdata {
+                if let Some(&a0) = aux.first() {
+                    gobs[k] = a0;
+                }
+            }
+            // Gaussian constraint on lumi (or constrained normfactor) when sigmas is specified
+            if let Some(sigs) = &pc.sigmas {
+                if let Some(&sig0) = sigs.first() {
+                    if sig0 > 0.0 {
+                        let mean = pc
+                            .auxdata
+                            .as_ref()
+                            .and_then(|a| a.first().copied())
+                            .unwrap_or(1.0);
+                        gobs[k] = mean;
+                        let c = Constraint {
+                            index: k,
+                            mean,
+                            sigma_down: sig0,
+                            sigma_up: sig0,
+                        };
+                        match constraints.iter_mut().find(|x| x.index == k) {
+                            Some(existing) => *existing = c,
+                            None => constraints.push(c),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: build LnN columns, rate_param maps, templates, BB-lite staterror, and shapesys CellStats
+    let mut lnn_entries: Vec<Vec<(u32, f64, f64)>> = vec![Vec::new(); n_lnn];
+    let mut cell_rate_params: Vec<Vec<usize>> = vec![Vec::new(); n_cells];
+    let mut rate_param_cells: Vec<Vec<usize>> = vec![Vec::new(); n_rp];
+    let mut cell_yield_scale: Vec<YieldScale> = vec![YieldScale::One; n_cells];
+    let mut templates: Vec<Template> = Vec::new();
+    let mut cell_stats: Vec<CellStat> = Vec::new();
+    let mut bb = vec![false; n_bins];
+    let mut rel_err = vec![0.0; n_cells];
+    let mut shapesys_n_set: HashMap<usize, f64> = HashMap::new();
+
+    for rec in &sample_recs {
+        let nb = rec.data.len();
+        let mut histosys_mods: Vec<(&str, Vec<f64>, Vec<f64>)> = Vec::new();
+        let mut staterror_vals: Option<Vec<f64>> = None;
+
+        for m in rec.modifiers {
+            let mtype = m.get("type").and_then(Value::as_str).unwrap_or("");
+            let mname = m.get("name").and_then(Value::as_str).unwrap_or("");
+            match mtype {
+                "normfactor" => {
+                    if mname == poi_name {
+                        for &c in &rec.cell_indices {
+                            cell_yield_scale[c] = YieldScale::Param(poi_idx);
+                        }
+                    } else if let Some(&p_idx) = param_index.get(mname) {
+                        if p_idx >= n_lnn && p_idx < n_lnn + n_rp {
+                            let rp_j = p_idx - n_lnn;
+                            for &c in &rec.cell_indices {
+                                if !cell_rate_params[c].contains(&rp_j) {
+                                    cell_rate_params[c].push(rp_j);
+                                    rate_param_cells[rp_j].push(c);
+                                }
+                            }
+                        }
+                    }
+                }
+                "lumi" => {
+                    if let Some(&p_idx) = param_index.get(mname) {
+                        if p_idx >= n_lnn && p_idx < n_lnn + n_rp {
+                            let rp_j = p_idx - n_lnn;
+                            for &c in &rec.cell_indices {
+                                if !cell_rate_params[c].contains(&rp_j) {
+                                    cell_rate_params[c].push(rp_j);
+                                    rate_param_cells[rp_j].push(c);
+                                }
+                            }
+                            // Ensure lumi has a Gaussian constraint (default 1.0 +/- 0.017 if not specified in measurements)
+                            if !constraints.iter().any(|c| c.index == p_idx) {
+                                let mean = gobs[p_idx];
+                                let mean = if mean > 0.0 { mean } else { 1.0 };
+                                gobs[p_idx] = mean;
+                                constraints.push(Constraint {
+                                    index: p_idx,
+                                    mean,
+                                    sigma_down: 0.017,
+                                    sigma_up: 0.017,
+                                });
+                            }
+                        }
+                    }
+                }
+                "shapefactor" => {
+                    for (loc, &c) in rec.cell_indices.iter().enumerate() {
+                        let pname = format!("{mname}_bin{loc}");
+                        if let Some(&p_idx) = param_index.get(&pname) {
+                            if p_idx >= n_lnn && p_idx < n_lnn + n_rp {
+                                let rp_j = p_idx - n_lnn;
+                                if !cell_rate_params[c].contains(&rp_j) {
+                                    cell_rate_params[c].push(rp_j);
+                                    rate_param_cells[rp_j].push(c);
+                                }
+                            }
+                        }
+                    }
+                }
+                "normsys" => {
+                    let Some(&k) = param_index.get(mname) else {
+                        continue;
+                    };
+                    if k >= n_lnn {
+                        continue;
+                    }
+                    let d = m.get("data").and_then(Value::as_object).ok_or_else(|| {
+                        format!("import_pyhf_json: normsys '{mname}' missing 'data'")
+                    })?;
+                    let hi = d
+                        .get("hi")
+                        .and_then(Value::as_f64)
+                        .ok_or_else(|| format!("import_pyhf_json: normsys '{mname}' missing 'hi'"))?;
+                    let lo = d
+                        .get("lo")
+                        .and_then(Value::as_f64)
+                        .ok_or_else(|| format!("import_pyhf_json: normsys '{mname}' missing 'lo'"))?;
+                    if !(hi > 0.0 && lo > 0.0) {
+                        return Err(format!(
+                            "import_pyhf_json: normsys '{mname}' requires hi > 0 and lo > 0"
+                        ));
+                    }
+                    let (lhi, llo) = (hi.ln(), -lo.ln());
+                    for &c in &rec.cell_indices {
+                        lnn_entries[k].push((c as u32, lhi, llo));
+                    }
+                }
+                "histosys" => {
+                    let d = m.get("data").and_then(Value::as_object).ok_or_else(|| {
+                        format!("import_pyhf_json: histosys '{mname}' missing 'data'")
+                    })?;
+                    let hi = parse_f64_vec(
+                        d.get("hi_data").ok_or_else(|| {
+                            format!("import_pyhf_json: histosys '{mname}' missing 'hi_data'")
+                        })?,
+                        &format!("histosys[{mname}].hi_data"),
+                    )?;
+                    let lo = parse_f64_vec(
+                        d.get("lo_data").ok_or_else(|| {
+                            format!("import_pyhf_json: histosys '{mname}' missing 'lo_data'")
+                        })?,
+                        &format!("histosys[{mname}].lo_data"),
+                    )?;
+                    if hi.len() != nb || lo.len() != nb {
+                        return Err(format!(
+                            "import_pyhf_json: histosys '{mname}' length mismatch (got {}/{}, expected {nb})",
+                            hi.len(),
+                            lo.len()
+                        ));
+                    }
+                    histosys_mods.push((mname, hi, lo));
+                }
+                "staterror" => {
+                    let unc = parse_f64_vec(
+                        m.get("data").ok_or_else(|| {
+                            format!("import_pyhf_json: staterror '{mname}' missing 'data'")
+                        })?,
+                        &format!("staterror[{mname}].data"),
+                    )?;
+                    if unc.len() != nb {
+                        return Err(format!(
+                            "import_pyhf_json: staterror '{mname}' has {} bins, expected {nb}",
+                            unc.len()
+                        ));
+                    }
+                    staterror_vals = Some(unc);
+                }
+                "shapesys" => {
+                    let dv = parse_f64_vec(
+                        m.get("data").ok_or_else(|| {
+                            format!("import_pyhf_json: shapesys '{mname}' missing 'data'")
+                        })?,
+                        &format!("shapesys[{mname}].data"),
+                    )?;
+                    if dv.len() != nb {
+                        return Err(format!(
+                            "import_pyhf_json: shapesys '{mname}' has {} bins, expected {nb}",
+                            dv.len()
+                        ));
+                    }
+                    for (loc, &delta) in dv.iter().enumerate() {
+                        if delta > 0.0 && rec.data[loc] > 0.0 {
+                            let pname = format!("{mname}_bin{loc}");
+                            if let Some(&p_idx) = param_index.get(&pname) {
+                                let n_eff = (rec.data[loc] / delta).powi(2);
+                                let n_use = *shapesys_n_set.entry(p_idx).or_insert(n_eff);
+                                initial[p_idx] = n_use;
+                                gobs[p_idx] = n_use;
+                                bounds[p_idx] = (0.0, f64::INFINITY);
+                                if !poisson.contains(&p_idx) {
+                                    poisson.push(p_idx);
+                                }
+                                cell_stats.push(CellStat {
+                                    param: p_idx,
+                                    cell: rec.cell_indices[loc],
+                                    poisson: Some(n_use),
+                                });
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Handle histosys template and staterror relative errors
+        if !histosys_mods.is_empty() {
+            let raw_int: f64 = rec.data.iter().sum();
+            let integral = if raw_int > 0.0 { raw_int } else { 1.0 };
+            for &c in &rec.cell_indices {
+                rate[c] = integral;
+            }
+            let mut t_err = vec![0.0; nb];
+            if let Some(ref unc) = staterror_vals {
+                for (loc, &u) in unc.iter().enumerate() {
+                    if u > 0.0 {
+                        bb[rec.ch_bins[loc]] = true;
+                        let r_e = u / integral;
+                        rel_err[rec.cell_indices[loc]] = r_e;
+                        t_err[loc] = r_e;
+                    }
+                }
+            }
+            let mut morphs = Vec::with_capacity(histosys_mods.len());
+            for (mname, hi, lo) in histosys_mods {
+                let Some(&p_idx) = param_index.get(mname) else {
+                    continue;
+                };
+                let mut diff = vec![0.0; nb];
+                let mut sum = vec![0.0; nb];
+                for b in 0..nb {
+                    let hd = hi[b] - rec.data[b];
+                    let ld = lo[b] - rec.data[b];
+                    diff[b] = hd - ld;
+                    sum[b] = hd + ld;
+                }
+                morphs.push(Morph {
+                    name: mname.to_string(),
+                    param: p_idx,
+                    scale: 1.0,
+                    region: 1.0,
+                    diff,
+                    sum,
+                });
+            }
+            templates.push(Template {
+                cells: rec.cell_indices.clone(),
+                h0: rec.data.clone(),
+                morphs,
+                mode: TemplateMode::Unnormalized,
+                log: false,
+                integral,
+                err: t_err,
+            });
+        } else if let Some(ref unc) = staterror_vals {
+            for (loc, &u) in unc.iter().enumerate() {
+                if u > 0.0 {
+                    bb[rec.ch_bins[loc]] = true;
+                    let c = rec.cell_indices[loc];
+                    if rate[c] > 0.0 {
+                        rel_err[c] = u / rate[c];
+                    }
+                }
+            }
+        }
+    }
+
+    // Finalize LnNColumns
+    let mut lnn: Vec<LnNColumn> = Vec::with_capacity(n_lnn);
+    for entries in &mut lnn_entries {
+        entries.sort_by_key(|&(c, _, _)| c);
+        entries.dedup_by_key(|e| e.0);
+        let mut col = LnNColumn::default();
+        for &(c, lhi, llo) in entries.iter() {
+            col.cells.push(c);
+            col.log_hi.push(lhi);
+            col.log_lo.push(llo);
+            col.avg.push(0.5 * (lhi + llo));
+            col.halfdiff.push(0.5 * (lhi - llo));
+        }
+        lnn.push(col);
+    }
+    for v in &mut cell_rate_params {
+        v.sort_unstable();
+        v.dedup();
+    }
+    for v in &mut rate_param_cells {
+        v.sort_unstable();
+        v.dedup();
+    }
+
+    let bb_names: Vec<String> = bins
+        .iter()
+        .zip(&channel_of)
+        .map(|(b, ch)| {
+            let k = if b == ch {
+                0
+            } else {
+                b.rsplit("__b")
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .saturating_sub(1)
+            };
+            format!("prop_bin{ch}_bin{k}")
+        })
+        .collect();
+
+    Ok(Model {
+        bins,
+        cells,
+        cell_bin,
+        rate,
+        is_signal,
+        n_obs,
+        lnn_names,
+        lnn,
+        rp_names,
+        cell_rate_params,
+        rate_param_cells,
+        poi: poi_name,
+        names,
+        n_lnn,
+        n_rp,
+        initial,
+        bounds,
+        constraints,
+        gobs,
+        gobs_bounds,
+        bb,
+        bb_range: None,
+        bb_gobs: vec![0.0; n_bins],
+        rel_err,
+        groups: Vec::new(),
+        constant,
+        r_max: None,
+        templates,
+        poisson,
+        cell_stats,
+        formulas: Vec::new(),
+        channel_of,
+        pois: vec![poi_idx],
+        cell_yield_scale,
+        yield_exprs: Vec::new(),
+        channel_mask: vec![false; n_bins],
+        bb_names,
+        bb_initial: vec![0.0; n_bins],
+        bb_bounds: vec![None; n_bins],
+        bb_frozen: vec![None; n_bins],
+        formula_constraints: Vec::new(),
+        ignored_constraints: Vec::new(),
+        flat_param_prior: false,
+        param_attributes: vec![Vec::new(); n_params],
+    })
+}
+
+/// Export a binned [`Model`] to a standard `pyhf` `v1.0.0` JSON workspace string.
+pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
+    if model.bins.is_empty() {
+        return Err("export_pyhf_json: model has no bins".into());
+    }
+    let channels = group_channels(model);
+    let (nom_shapes, cell_template) = nominal_template_shapes(model);
+    let poisson_set: HashSet<usize> = model.poisson.iter().copied().collect();
+    let const_set: HashSet<usize> = model.constant.iter().copied().collect();
+
+    let lnn_maps: Vec<HashMap<usize, (f64, f64)>> = model
+        .lnn
+        .iter()
+        .map(|col| {
+            col.cells
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| (c as usize, (col.log_hi[i], col.log_lo[i])))
+                .collect()
+        })
+        .collect();
+
+    let mut ch_json: Vec<Value> = Vec::with_capacity(channels.len());
+    let mut obs_json: Vec<Value> = Vec::with_capacity(channels.len());
+
+    for (ch_name, ch_bins) in &channels {
+        let nb = ch_bins.len();
+        let bin_to_loc: HashMap<usize, usize> = ch_bins
+            .iter()
+            .enumerate()
+            .map(|(loc, &b)| (b, loc))
+            .collect();
+
+        let mut proc_order: Vec<String> = Vec::new();
+        let mut proc_cells: HashMap<String, Vec<Option<usize>>> = HashMap::new();
+        for (c, (_, proc_name)) in model.cells.iter().enumerate() {
+            if let Some(&loc) = bin_to_loc.get(&model.cell_bin[c]) {
+                let slots = proc_cells.entry(proc_name.clone()).or_insert_with(|| {
+                    proc_order.push(proc_name.clone());
+                    vec![None; nb]
+                });
+                slots[loc] = Some(c);
+            }
+        }
+
+        let mut samples_out: Vec<Value> = Vec::new();
+        for proc_name in &proc_order {
+            let slots = proc_cells
+                .get(proc_name)
+                .cloned()
+                .unwrap_or_else(|| vec![None; nb]);
+            let mut data = vec![0.0; nb];
+            let mut errors = vec![0.0; nb];
+            for (loc, &opt_c) in slots.iter().enumerate() {
+                if let Some(c) = opt_c {
+                    let mut gmn_scale = 1.0;
+                    for &rp_j in &model.cell_rate_params[c] {
+                        let p_idx = model.n_lnn + rp_j;
+                        if poisson_set.contains(&p_idx) {
+                            gmn_scale *= model.gobs[p_idx];
+                        }
+                    }
+                    data[loc] = model.rate[c] * nom_shapes[c] * gmn_scale;
+                    errors[loc] = model.rel_err[c] * model.rate[c] * gmn_scale;
+                }
+            }
+
+            let mut modifiers: Vec<Value> = Vec::new();
+
+            // YieldScale::Param (POI) -> normfactor
+            let mut ys_params: Vec<usize> = Vec::new();
+            for &opt_c in &slots {
+                if let Some(c) = opt_c {
+                    if let YieldScale::Param(k) = model.cell_yield_scale[c] {
+                        if !ys_params.contains(&k) {
+                            ys_params.push(k);
+                        }
+                    }
+                }
+            }
+            for k in ys_params {
+                if let Some(pname) = model.names.get(k) {
+                    modifiers.push(json!({
+                        "name": pname,
+                        "type": "normfactor",
+                        "data": null,
+                    }));
+                }
+            }
+
+            // rateParams -> normfactor (or lumi if Gaussian-constrained, or shapesys if gmN Poisson)
+            let mut seen_rps: Vec<usize> = Vec::new();
+            for &opt_c in &slots {
+                if let Some(c) = opt_c {
+                    for &rp_j in &model.cell_rate_params[c] {
+                        if !seen_rps.contains(&rp_j) {
+                            seen_rps.push(rp_j);
+                        }
+                    }
+                }
+            }
+            for rp_j in seen_rps {
+                let p_idx = model.n_lnn + rp_j;
+                let rp_name = &model.rp_names[rp_j];
+                if poisson_set.contains(&p_idx) {
+                    let n_gmn = model.gobs[p_idx];
+                    let mut vals = vec![0.0; nb];
+                    for (loc, &opt_c) in slots.iter().enumerate() {
+                        if let Some(c) = opt_c {
+                            if model.cell_rate_params[c].contains(&rp_j) {
+                                vals[loc] = model.rate[c] * nom_shapes[c] * n_gmn.max(0.0).sqrt();
+                            }
+                        }
+                    }
+                    modifiers.push(json!({
+                        "name": rp_name,
+                        "type": "shapesys",
+                        "data": vals,
+                    }));
+                } else if model.constraints.iter().any(|c| c.index == p_idx) {
+                    modifiers.push(json!({
+                        "name": rp_name,
+                        "type": "lumi",
+                        "data": null,
+                    }));
+                } else {
+                    modifiers.push(json!({
+                        "name": rp_name,
+                        "type": "normfactor",
+                        "data": null,
+                    }));
+                }
+            }
+
+            // lnN -> normsys
+            for (k, lnn_name) in model.lnn_names.iter().enumerate() {
+                let lmap = &lnn_maps[k];
+                let mut found: Option<(f64, f64)> = None;
+                for &opt_c in &slots {
+                    if let Some(c) = opt_c {
+                        if let Some(&(lhi, llo)) = lmap.get(&c) {
+                            found = Some((lhi.exp(), (-llo).exp()));
+                            break;
+                        }
+                    }
+                }
+                if let Some((hi, lo)) = found {
+                    modifiers.push(json!({
+                        "name": lnn_name,
+                        "type": "normsys",
+                        "data": { "hi": hi, "lo": lo },
+                    }));
+                }
+            }
+
+            // Template morphs -> histosys
+            let mut sample_ti: Option<usize> = None;
+            for &opt_c in &slots {
+                if let Some(c) = opt_c {
+                    if let Some(ti) = cell_template[c] {
+                        sample_ti = Some(ti);
+                        break;
+                    }
+                }
+            }
+            if let Some(ti) = sample_ti {
+                let t = &model.templates[ti];
+                let rate0 = t
+                    .cells
+                    .first()
+                    .and_then(|&c| model.rate.get(c).copied())
+                    .unwrap_or(1.0);
+                let scale = if t.mode == TemplateMode::Density {
+                    rate0
+                } else if t.integral > 0.0 {
+                    rate0 / t.integral
+                } else {
+                    1.0
+                };
+                for m in &t.morphs {
+                    let mut hi_d = vec![0.0; t.h0.len()];
+                    let mut lo_d = vec![0.0; t.h0.len()];
+                    for b in 0..t.h0.len() {
+                        let hd = 0.5 * (m.sum[b] + m.diff[b]);
+                        let ld = 0.5 * (m.sum[b] - m.diff[b]);
+                        if t.log {
+                            hi_d[b] = if t.h0[b] > 0.0 {
+                                t.h0[b] * hd.exp() * scale
+                            } else {
+                                0.0
+                            };
+                            lo_d[b] = if t.h0[b] > 0.0 {
+                                t.h0[b] * ld.exp() * scale
+                            } else {
+                                0.0
+                            };
+                        } else {
+                            hi_d[b] = (t.h0[b] + hd) * scale;
+                            lo_d[b] = (t.h0[b] + ld) * scale;
+                        }
+                    }
+                    modifiers.push(json!({
+                        "name": model.names.get(m.param).cloned().unwrap_or_else(|| m.name.clone()),
+                        "type": "histosys",
+                        "data": { "hi_data": hi_d, "lo_data": lo_d },
+                    }));
+                }
+            }
+
+            // Per-process Poisson CellStats -> shapesys
+            let mut cs_vals = vec![0.0; nb];
+            let mut has_cs_pois = false;
+            let mut cs_base_name = String::new();
+            for cs in &model.cell_stats {
+                if let Some(n_eff) = cs.poisson {
+                    if let Some(loc) = slots.iter().position(|&oc| oc == Some(cs.cell)) {
+                        if n_eff > 0.0 {
+                            cs_vals[loc] = data[loc] / n_eff.sqrt();
+                            has_cs_pois = true;
+                            if cs_base_name.is_empty() {
+                                let full = model.names.get(cs.param).cloned().unwrap_or_default();
+                                cs_base_name = full
+                                    .rsplit_once("_bin")
+                                    .map(|(p, _)| p.to_string())
+                                    .unwrap_or_else(|| format!("shapesys_{ch_name}_{proc_name}"));
+                            }
+                        }
+                    }
+                }
+            }
+            if has_cs_pois {
+                modifiers.push(json!({
+                    "name": cs_base_name,
+                    "type": "shapesys",
+                    "data": cs_vals,
+                }));
+            }
+
+            // Merged BB-lite -> staterror
+            let has_bb = ch_bins
+                .iter()
+                .enumerate()
+                .any(|(loc, &b)| model.bb[b] && errors[loc] > 0.0);
+            if has_bb {
+                let unc: Vec<f64> = ch_bins
+                    .iter()
+                    .enumerate()
+                    .map(|(loc, &b)| if model.bb[b] { errors[loc] } else { 0.0 })
+                    .collect();
+                modifiers.push(json!({
+                    "name": format!("staterror_{ch_name}"),
+                    "type": "staterror",
+                    "data": unc,
+                }));
+            }
+
+            samples_out.push(json!({
+                "name": proc_name,
+                "data": data,
+                "modifiers": modifiers,
+            }));
+        }
+
+        ch_json.push(json!({
+            "name": ch_name,
+            "samples": samples_out,
+        }));
+        let obs_data: Vec<f64> = ch_bins.iter().map(|&b| model.n_obs[b]).collect();
+        obs_json.push(json!({
+            "name": ch_name,
+            "data": obs_data,
+        }));
+    }
+
+    // Measurement parameter overrides (POI, lumi/constrained rateParams, bounds, fixed)
+    let mut meas_params: Vec<Value> = Vec::new();
+    for (k, pname) in model.names.iter().enumerate() {
+        let is_poi = model.pois.contains(&k);
+        let is_rp = k >= model.n_lnn && k < model.n_lnn + model.n_rp && !poisson_set.contains(&k);
+        let is_const = const_set.contains(&k);
+        let has_bounds = model.bounds[k].0.is_finite() || model.bounds[k].1.is_finite();
+        let rp_constr = if is_rp {
+            model.constraints.iter().find(|c| c.index == k)
+        } else {
+            None
+        };
+        if is_poi || is_rp || is_const || has_bounds || rp_constr.is_some() {
+            let mut p_obj = Map::new();
+            p_obj.insert("name".into(), json!(pname));
+            p_obj.insert("inits".into(), json!([model.initial[k]]));
+            if has_bounds {
+                p_obj.insert(
+                    "bounds".into(),
+                    json!([[bound_to_json(model.bounds[k].0), bound_to_json(model.bounds[k].1)]]),
+                );
+            }
+            if is_const {
+                p_obj.insert("fixed".into(), json!(true));
+            }
+            if let Some(c) = rp_constr {
+                p_obj.insert("auxdata".into(), json!([model.gobs[k]]));
+                p_obj.insert("sigmas".into(), json!([0.5 * (c.sigma_down + c.sigma_up)]));
+            }
+            meas_params.push(Value::Object(p_obj));
+        }
+    }
+
+    let doc = json!({
+        "channels": ch_json,
+        "observations": obs_json,
+        "measurements": [{
+            "name": "Measurement",
+            "config": {
+                "poi": model.poi,
+                "parameters": meas_params,
+            }
+        }],
+        "version": PYHF_VERSION,
+    });
+
+    serde_json::to_string_pretty(&doc)
+        .map_err(|e| format!("export_pyhf_json: failed to serialize JSON: {e}"))
+}
+
+// ============================================================================
+// RFC 6902 JSON Patch & pyhf Patchset Application
+// ============================================================================
+
+fn decode_json_pointer(pointer: &str) -> Result<Vec<String>, String> {
+    if pointer.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !pointer.starts_with('/') {
+        return Err(format!(
+            "JSON pointer '{pointer}' must be empty or start with '/'"
+        ));
+    }
+    Ok(pointer[1..]
+        .split('/')
+        .map(|tok| tok.replace("~1", "/").replace("~0", "~"))
+        .collect())
+}
+
+fn pointer_get<'a>(doc: &'a Value, tokens: &[String]) -> Result<&'a Value, String> {
+    let mut cur = doc;
+    for tok in tokens {
+        match cur {
+            Value::Object(map) => {
+                cur = map
+                    .get(tok)
+                    .ok_or_else(|| format!("JSON pointer key '{tok}' not found"))?;
+            }
+            Value::Array(arr) => {
+                let idx = tok
+                    .parse::<usize>()
+                    .map_err(|_| format!("JSON pointer array index '{tok}' is invalid"))?;
+                cur = arr
+                    .get(idx)
+                    .ok_or_else(|| format!("JSON pointer array index {idx} out of bounds"))?;
+            }
+            _ => {
+                return Err(format!(
+                    "JSON pointer cannot traverse non-container at '{tok}'"
+                ));
+            }
+        }
+    }
+    Ok(cur)
+}
+
+fn pointer_parent_mut<'a, 'b>(
+    doc: &'a mut Value,
+    tokens: &'b [String],
+) -> Result<(&'a mut Value, &'b str), String> {
+    let (last, parents) = tokens
+        .split_last()
+        .ok_or_else(|| "JSON pointer cannot be empty for container mutation".to_string())?;
+    let mut cur = doc;
+    for tok in parents {
+        match cur {
+            Value::Object(map) => {
+                cur = map
+                    .get_mut(tok)
+                    .ok_or_else(|| format!("JSON pointer key '{tok}' not found"))?;
+            }
+            Value::Array(arr) => {
+                let idx = tok
+                    .parse::<usize>()
+                    .map_err(|_| format!("JSON pointer array index '{tok}' is invalid"))?;
+                cur = arr
+                    .get_mut(idx)
+                    .ok_or_else(|| format!("JSON pointer array index {idx} out of bounds"))?;
+            }
+            _ => {
+                return Err(format!(
+                    "JSON pointer cannot traverse non-container at '{tok}'"
+                ));
+            }
+        }
+    }
+    Ok((cur, last.as_str()))
+}
+
+fn patch_add(doc: &mut Value, path: &str, val: Value) -> Result<(), String> {
+    let tokens = decode_json_pointer(path)?;
+    if tokens.is_empty() {
+        *doc = val;
+        return Ok(());
+    }
+    let (parent, key) = pointer_parent_mut(doc, &tokens)?;
+    match parent {
+        Value::Object(map) => {
+            map.insert(key.to_string(), val);
+            Ok(())
+        }
+        Value::Array(arr) => {
+            if key == "-" {
+                arr.push(val);
+                Ok(())
+            } else {
+                let idx = key
+                    .parse::<usize>()
+                    .map_err(|_| format!("patch add: invalid array index '{key}'"))?;
+                if idx > arr.len() {
+                    return Err(format!(
+                        "patch add: index {idx} out of bounds for len {}",
+                        arr.len()
+                    ));
+                }
+                arr.insert(idx, val);
+                Ok(())
+            }
+        }
+        _ => Err(format!("patch add: parent at '{path}' is not a container")),
+    }
+}
+
+fn patch_remove(doc: &mut Value, path: &str) -> Result<Value, String> {
+    let tokens = decode_json_pointer(path)?;
+    let (parent, key) = pointer_parent_mut(doc, &tokens)?;
+    match parent {
+        Value::Object(map) => map
+            .shift_remove(key)
+            .ok_or_else(|| format!("patch remove: key '{key}' not found at '{path}'")),
+        Value::Array(arr) => {
+            let idx = key
+                .parse::<usize>()
+                .map_err(|_| format!("patch remove: invalid array index '{key}'"))?;
+            if idx >= arr.len() {
+                return Err(format!(
+                    "patch remove: index {idx} out of bounds for len {}",
+                    arr.len()
+                ));
+            }
+            Ok(arr.remove(idx))
+        }
+        _ => Err(format!(
+            "patch remove: parent at '{path}' is not a container"
+        )),
+    }
+}
+
+fn patch_replace(doc: &mut Value, path: &str, val: Value) -> Result<(), String> {
+    let tokens = decode_json_pointer(path)?;
+    if tokens.is_empty() {
+        *doc = val;
+        return Ok(());
+    }
+    let (parent, key) = pointer_parent_mut(doc, &tokens)?;
+    match parent {
+        Value::Object(map) => {
+            if let Some(slot) = map.get_mut(key) {
+                *slot = val;
+                Ok(())
+            } else {
+                Err(format!("patch replace: key '{key}' not found at '{path}'"))
+            }
+        }
+        Value::Array(arr) => {
+            let idx = key
+                .parse::<usize>()
+                .map_err(|_| format!("patch replace: invalid array index '{key}'"))?;
+            let len = arr.len();
+            let slot = arr.get_mut(idx).ok_or_else(|| {
+                format!("patch replace: index {idx} out of bounds for len {len}")
+            })?;
+            *slot = val;
+            Ok(())
+        }
+        _ => Err(format!(
+            "patch replace: parent at '{path}' is not a container"
+        )),
+    }
+}
+
+fn apply_rfc6902_ops(doc: &mut Value, ops: &[Value]) -> Result<(), String> {
+    for (i, op_val) in ops.iter().enumerate() {
+        let op_obj = op_val
+            .as_object()
+            .ok_or_else(|| format!("apply_pyhf_patch: op[{i}] must be a JSON object"))?;
+        let op = op_obj
+            .get("op")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("apply_pyhf_patch: op[{i}] missing 'op'"))?;
+        let path = op_obj
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("apply_pyhf_patch: op[{i}] missing 'path'"))?;
+        match op {
+            "add" => {
+                let val = op_obj
+                    .get("value")
+                    .cloned()
+                    .ok_or_else(|| format!("apply_pyhf_patch: op[{i}] add missing 'value'"))?;
+                patch_add(doc, path, val)?;
+            }
+            "remove" => {
+                patch_remove(doc, path)?;
+            }
+            "replace" => {
+                let val = op_obj
+                    .get("value")
+                    .cloned()
+                    .ok_or_else(|| format!("apply_pyhf_patch: op[{i}] replace missing 'value'"))?;
+                patch_replace(doc, path, val)?;
+            }
+            "move" => {
+                let from = op_obj
+                    .get("from")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("apply_pyhf_patch: op[{i}] move missing 'from'"))?;
+                let moved = patch_remove(doc, from)?;
+                patch_add(doc, path, moved)?;
+            }
+            "copy" => {
+                let from = op_obj
+                    .get("from")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("apply_pyhf_patch: op[{i}] copy missing 'from'"))?;
+                let tokens = decode_json_pointer(from)?;
+                let copied = pointer_get(doc, &tokens)?.clone();
+                patch_add(doc, path, copied)?;
+            }
+            "test" => {
+                let expected = op_obj
+                    .get("value")
+                    .ok_or_else(|| format!("apply_pyhf_patch: op[{i}] test missing 'value'"))?;
+                let tokens = decode_json_pointer(path)?;
+                let actual = pointer_get(doc, &tokens)?;
+                if actual != expected {
+                    return Err(format!(
+                        "apply_pyhf_patch: op[{i}] test failed at '{path}'"
+                    ));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "apply_pyhf_patch: op[{i}] unknown JSON Patch op '{other}'"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Apply an RFC 6902 `pyhf` JSON patch (or single-patch HEPData patch object) to a background-only
+/// `pyhf` workspace JSON string, returning the patched workspace JSON string.
+///
+/// Accepts:
+/// - a raw RFC 6902 JSON Patch array `[{"op": ..., "path": ..., ...}, ...]`;
+/// - a single patch entry object `{"patch": [...], ...}`;
+/// - a patchset object `{"patches": [{"patch": [...]}]}` containing exactly one patch.
+pub fn apply_pyhf_patch(base_json: &str, patch_json: &str) -> Result<String, String> {
+    let mut doc: Value = serde_json::from_str(base_json)
+        .map_err(|e| format!("apply_pyhf_patch: invalid base JSON: {e}"))?;
+    let patch_val: Value = serde_json::from_str(patch_json)
+        .map_err(|e| format!("apply_pyhf_patch: invalid patch JSON: {e}"))?;
+
+    let ops: &[Value] = if let Some(arr) = patch_val.as_array() {
+        arr.as_slice()
+    } else if let Some(arr) = patch_val.get("patch").and_then(Value::as_array) {
+        arr.as_slice()
+    } else if let Some(patches) = patch_val.get("patches").and_then(Value::as_array) {
+        if patches.len() != 1 {
+            return Err(format!(
+                "apply_pyhf_patch: patchset contains {} patches; use apply_pyhf_patchset to select one by name",
+                patches.len()
+            ));
+        }
+        patches[0]
+            .get("patch")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .ok_or_else(|| "apply_pyhf_patch: patchset entry missing 'patch' array".to_string())?
+    } else {
+        return Err(
+            "apply_pyhf_patch: patch JSON must be an RFC 6902 array or object with 'patch'"
+                .to_string(),
+        );
+    };
+
+    apply_rfc6902_ops(&mut doc, ops)?;
+    serde_json::to_string_pretty(&doc)
+        .map_err(|e| format!("apply_pyhf_patch: failed to serialize patched JSON: {e}"))
+}
+
+/// Select a named signal patch (`metadata.name == patch_name`) from an ATLAS/HEPData `pyhf`
+/// `patchset.json` and apply it to `base_json`.
+pub fn apply_pyhf_patchset(
+    base_json: &str,
+    patchset_json: &str,
+    patch_name: &str,
+) -> Result<String, String> {
+    let mut doc: Value = serde_json::from_str(base_json)
+        .map_err(|e| format!("apply_pyhf_patchset: invalid base JSON: {e}"))?;
+    let ps: Value = serde_json::from_str(patchset_json)
+        .map_err(|e| format!("apply_pyhf_patchset: invalid patchset JSON: {e}"))?;
+    let patches = ps
+        .get("patches")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "apply_pyhf_patchset: missing 'patches' array".to_string())?;
+
+    let entry = patches
+        .iter()
+        .find(|p| {
+            p.get("metadata")
+                .and_then(|m| m.get("name"))
+                .and_then(Value::as_str)
+                == Some(patch_name)
+                || p.get("name").and_then(Value::as_str) == Some(patch_name)
+        })
+        .ok_or_else(|| {
+            format!("apply_pyhf_patchset: patch '{patch_name}' not found in patchset")
+        })?;
+    let ops = entry
+        .get("patch")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            format!("apply_pyhf_patchset: patch '{patch_name}' missing 'patch' array")
+        })?;
+
+    apply_rfc6902_ops(&mut doc, ops)?;
+    serde_json::to_string_pretty(&doc)
+        .map_err(|e| format!("apply_pyhf_patchset: failed to serialize patched JSON: {e}"))
+}
