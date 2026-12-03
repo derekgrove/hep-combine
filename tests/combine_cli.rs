@@ -543,11 +543,12 @@ fn goodness_of_fit_on_data_and_toys() {
 
 #[test]
 fn refusals_stop_before_any_file() {
-    let cases: [(&[&str], &str, &str); 34] = [
+    // Wave 2 lifted the legacy Wave 1 refusals on negative `--rMin`/`--setParameterRanges`,
+    // `-M HybridNew`, and `-M MultiDimFit --algo cross`; those are now exercised in `tests/wave2_cli.rs`.
+    let cases: [(&[&str], &str, &str); 31] = [
         (&["-M", "AsymptoticLimits", "--frobnicate"], "counting.txt", "--frobnicate: not supported"),
         (&["-M", "AsymptoticLimits", "-t", "5"], "counting.txt", "AsymptoticLimits with -t 5: not supported yet"),
-        (&["-M", "FitDiagnostics", "--rMin", "-3"], "counting.txt", "negative signal strengths are not supported yet"),
-        (&["-M", "FitDiagnostics", "--setParameterRanges", "r=-3,20"], "counting.txt", "--setParameterRanges r=-3,20: negative signal strengths are not supported yet"),
+        (&["-M", "AsymptoticLimits", "--rule", "CLsplusb"], "counting.txt", "CLsplusb"),
         (&["-M", "MultiDimFit", "--algo", "singles", "--setParameterRanges", "r=1,20"], "counting.txt", "a range of r from above 0 (1 to 20): not supported yet, but for the grid of MultiDimFit"),
         (&["-M", "MultiDimFit", "--algo", "singles", "--rMin", "1"], "counting.txt", "a range of r from above 0 (1 to 20): not supported yet, but for the grid of MultiDimFit"),
         (&["-M", "Significance", "--rMin", "1"], "counting.txt", "a range of r from above 0 (1 to 20): not supported yet"),
@@ -558,13 +559,11 @@ fn refusals_stop_before_any_file() {
         (&["-M", "FitDiagnostics", "-t", "-1", "--toysFrequentist"], "counting.txt", "FitDiagnostics with -t -1 --toysFrequentist: not supported yet"),
         (&["-M", "AsymptoticLimits", "-t", "-1", "--toysFrequentist", "--run", "blind"], "counting.txt", "--run blind or --noFitAsimov with -t -1 --toysFrequentist: not supported yet"),
         (&["-M", "AsymptoticLimits", "--run", "blind", "--setParameters", "lumi=1"], "counting.txt", "--run blind or --noFitAsimov with --setParameters lumi: not supported yet"),
-        (&["-M", "HybridNew", "-t", "-1", "--toysFrequentist"], "counting.txt", "-M HybridNew: not supported yet"),
         (&["-M", "MultiDimFit", "--algo", "singles", "--setParameters", "r=1", "--freezeParameters", "r"], "counting.txt", "MultiDimFit with --freezeParameters r: not supported yet"),
         (&["-M", "GoodnessOfFit", "--algo", "saturated", "--freezeParameters", "r"], "counting.txt", "GoodnessOfFit with --freezeParameters r: not supported yet (--fixedSignalStrength"),
         (&["-M", "GoodnessOfFit", "--algo", "saturated", "-t", "-1"], "counting.txt", "GoodnessOfFit with -t -1: not supported (the toys of the test are -t N, N above 0)"),
         (&["-M", "AsymptoticLimits"], "shapes.root", "a RooWorkspace cannot be read"),
-        (&["-M", "HybridNew"], "counting.txt", "-M HybridNew: not supported yet"),
-        (&["-M", "MultiDimFit", "--algo", "cross"], "counting.txt", "MultiDimFit --algo cross: not supported yet"),
+        (&["-M", "MultiDimFit", "--algo", "grid3x3"], "counting.txt", "MultiDimFit --algo grid3x3: not supported yet"),
         (&["-M", "GoodnessOfFit", "--algo", "KS"], "counting.txt", "only saturated is supported"),
         // boost's parser, which Combine reads its command line with: an option once, no value on a flag, a bool
         (&["-M", "Significance", "--rMax", "5", "--rMax", "6"], "counting.txt", "option '--rMax' cannot be specified more than once"),
@@ -1478,11 +1477,12 @@ fn a_define_is_taken_where_it_leaves_combine_as_it_is() {
         assert_eq!(stderr.trim_end(), format!("combine: --X-rtd {said}: not supported; it may change what Combine computes, and is not ignored"), "{defines:?}");
     }
     // of two refusals the one that stands first on the line is said, and a define stands where it was last given
+    // (Wave 2: uses `--cl nan` instead of `--rMin -1` since negative `--rMin` is now supported)
     let first: [(&[&str], &str); 4] = [
-        (&["--X-rtd", "UNBOUND_GAUSSIANS", "--rMin", "-1"], "--X-rtd UNBOUND_GAUSSIANS: not supported"),
-        (&["--rMin", "-1", "--X-rtd", "UNBOUND_GAUSSIANS"], "--rMin -1: negative signal strengths"),
-        (&["--X-rtd", "UNBOUND_GAUSSIANS=0", "--rMin", "-1", "--X-rtd", "UNBOUND_GAUSSIANS"], "--rMin -1: negative signal strengths"),
-        (&["--X-rtd", "UNBOUND_GAUSSIANS", "--rMin", "-1", "--X-rtd", "UNBOUND_GAUSSIANS=0"], "--rMin -1: negative signal strengths"),
+        (&["--X-rtd", "UNBOUND_GAUSSIANS", "--cl", "nan"], "--X-rtd UNBOUND_GAUSSIANS: not supported"),
+        (&["--cl", "nan", "--X-rtd", "UNBOUND_GAUSSIANS"], "--cl nan: not a number"),
+        (&["--X-rtd", "UNBOUND_GAUSSIANS=0", "--cl", "nan", "--X-rtd", "UNBOUND_GAUSSIANS"], "--cl nan: not a number"),
+        (&["--X-rtd", "UNBOUND_GAUSSIANS", "--cl", "nan", "--X-rtd", "UNBOUND_GAUSSIANS=0"], "--cl nan: not a number"),
     ];
     for (i, (flags, said)) in first.iter().enumerate() {
         let args: Vec<&str> = ["-M", "Significance"].iter().chain(*flags).copied().collect();
@@ -1624,10 +1624,10 @@ fn the_names_of_combines_minimisers() {
     let stderr = refused("minimiser-value", &["-M", "Significance", "--cminDefaultMinimizerAlgo", "migrad", "-t", "x"], &text);
     assert!(stderr.contains("the argument ('x') for option '--toys' is invalid") && !stderr.contains("minimizer"), "{stderr}");
     // What Combine reads and this tool refuses is no stop of Combine's: Combine goes on to its minimisers' names
-    // and stops there, and so does the run here, with those words (it stopped on its own refusal, first on the line)
-    let own: [(&[&str], &str); 9] = [
+    // and stops there, and so does the run here, with those words (it stopped on its own refusal, first on the line).
+    // Wave 2: negative `--rMin` is now supported, so it is no longer in `own`.
+    let own: [(&[&str], &str); 8] = [
         (&["--rMin", "5", "--rMax", "1"], "--rMax 1: not above the lower end of r's range, 5"),
-        (&["--rMin", "-1"], "--rMin -1: negative signal strengths are not supported yet"),
         (&["--setParameters", "lumi"], "--setParameters lumi: expected name=value"),
         (&["--setParameterRanges", "lumi"], "--setParameterRanges lumi: expected name=lo,hi"),
         (&["--cl", "nan"], "--cl nan: not a number"),
@@ -1653,13 +1653,13 @@ fn the_names_of_combines_minimisers() {
         assert!(stderr.contains(&format!("{} -1: out of range", flags[0])), "{flags:?}: {stderr}");
     }
     // the method comes before a refusal too, a value boost cannot read before everything, and of two refusals the
-    // first on the line is the one
-    let stderr = refused("refusal-method", &["-M", "Foo", "--rMin", "-1"], &text);
-    assert!(stderr.contains("-M Foo: not supported yet") && !stderr.contains("--rMin"), "{stderr}");
-    let stderr = refused("refusal-value", &["-M", "Significance", "--rMin", "-1", "--cl", "x"], &text);
-    assert!(stderr.contains("the argument ('x') for option '--cl' is invalid") && !stderr.contains("--rMin"), "{stderr}");
-    let stderr = refused("refusal-first", &["-M", "Significance", "--cl", "nan", "--rMin", "-1"], &text);
-    assert!(stderr.contains("--cl nan: not a number") && !stderr.contains("--rMin"), "{stderr}");
+    // first on the line is the one (Wave 2: `-m inf` replaces `--rMin -1` as the parse-time refusal)
+    let stderr = refused("refusal-method", &["-M", "Foo", "-m", "inf"], &text);
+    assert!(stderr.contains("-M Foo: not supported yet") && !stderr.contains("-m inf"), "{stderr}");
+    let stderr = refused("refusal-value", &["-M", "Significance", "-m", "inf", "--cl", "x"], &text);
+    assert!(stderr.contains("the argument ('x') for option '--cl' is invalid") && !stderr.contains("-m inf"), "{stderr}");
+    let stderr = refused("refusal-first", &["-M", "Significance", "--cl", "nan", "-m", "inf"], &text);
+    assert!(stderr.contains("--cl nan: not a number") && !stderr.contains("-m inf"), "{stderr}");
     let runs: [&[&str]; 6] = [
         &["--cminDefaultMinimizerType", "Minuit", "--cminDefaultMinimizerAlgo", "Combined"],
         &["--cminFallbackAlgo", "Minuit2,Migrad,0:0.1"],
@@ -1809,28 +1809,28 @@ fn help_prints_what_is_taken() {
 #[test]
 fn combines_stops_come_in_its_order() {
     let text = two_nuisances(30);
-    let lines: [(&[&str], &str); 11] = [
-        (&["-M", "AsymptoticLimits", "--run", "bogus", "--rMin", "-1"], "--run bogus: expected both, observed, expected or blind"),
+    // Wave 2: negative `--rMin` and `MultiDimFit --algo cross` are now supported, so `-m inf` / `--cl nan`
+    // act as the parse-time refusal probes for Combine stop-ordering below.
+    let lines: [(&[&str], &str); 10] = [
+        (&["-M", "AsymptoticLimits", "--run", "bogus", "-m", "inf"], "--run bogus: expected both, observed, expected or blind"),
         (&["-M", "AsymptoticLimits", "--run", "bogus", "--X-rtd", "OPTIMIZE_BOUNDS=0"], "--run bogus:"),
         (&["-M", "MultiDimFit", "--algo", "bogus", "--cl", "nan"], "MultiDimFit --algo bogus: no algorithm of Combine's"),
         (&["-M", "MultiDimFit", "--algo", "bogus", "--points", "-1"], "MultiDimFit --algo bogus:"),
         (&["-M", "MultiDimFit", "--algo", ""], "MultiDimFit --algo : no algorithm of Combine's"),
-        (&["-M", "GoodnessOfFit", "--algo", "bogus", "--rMin", "-1"], "GoodnessOfFit --algo \"bogus\": Combine has saturated, KS and AD"),
-        (&["-M", "GoodnessOfFit", "--rMin", "-1"], "GoodnessOfFit --algo \"\": Combine has saturated, KS and AD"),
+        (&["-M", "GoodnessOfFit", "--algo", "bogus", "-m", "inf"], "GoodnessOfFit --algo \"bogus\": Combine has saturated, KS and AD"),
+        (&["-M", "GoodnessOfFit", "-m", "inf"], "GoodnessOfFit --algo \"\": Combine has saturated, KS and AD"),
         // the names of the minimisers before the method's options
         (&["-M", "AsymptoticLimits", "--run", "bogus", "--cminDefaultMinimizerAlgo", "migrad"], "The combination of minimizer type/algo Minuit2/migrad, is not recognized."),
         (&["-M", "MultiDimFit", "--algo", "bogus", "--cminFallbackAlgo", "Migrad"], "The fallback combination of minimizer type/algo /Migrad, is not recognized."),
         // an algorithm Combine has and this tool does not is no stop of Combine's: the refused value comes first
-        (&["-M", "MultiDimFit", "--algo", "cross", "--rMin", "-1"], "--rMin -1: negative signal strengths are not supported yet"),
-        (&["-M", "MultiDimFit", "--algo", "grid3x3", "--rMin", "-1"], "--rMin -1: negative signal strengths are not supported yet"),
+        (&["-M", "MultiDimFit", "--algo", "grid3x3", "--cl", "nan"], "--cl nan: not a number"),
     ];
     for (i, (flags, said)) in lines.iter().enumerate() {
         let stderr = refused(&format!("order-{i}"), flags, &text);
         assert!(stderr.starts_with(&format!("combine: {said}")), "{flags:?}: {stderr}");
     }
     // alone, the algorithms Combine has and this tool does not are refused where the method runs
-    assert!(refused("order-cross", &["-M", "MultiDimFit", "--algo", "cross"], &text).contains("MultiDimFit --algo cross: not supported yet (none, singles, grid)"));
-    assert!(refused("order-grid3x3", &["-M", "MultiDimFit", "--algo", "grid3x3"], &text).contains("MultiDimFit --algo grid3x3: not supported yet (none, singles, grid)"));
+    assert!(refused("order-grid3x3", &["-M", "MultiDimFit", "--algo", "grid3x3"], &text).contains("MultiDimFit --algo grid3x3: not supported yet (none, singles, grid, cross, contour2d, random, fixed, fromfile, impact, mus)"));
     assert!(refused("order-ks", &["-M", "GoodnessOfFit", "--algo", "KS"], &text).contains("only saturated is supported"));
     // without a datacard: the method first, then the datacard, then the minimisers
     let no_card = |args: &[&str]| -> String {
@@ -1841,7 +1841,7 @@ fn combines_stops_come_in_its_order() {
     assert!(no_card(&["-M", "Foo"]).starts_with("combine: -M Foo: not supported yet"));
     assert!(no_card(&["-M", "Significance"]).starts_with("combine: no datacard"));
     assert!(no_card(&["-M", "Significance", "--cminDefaultMinimizerAlgo", "migrad"]).starts_with("combine: no datacard"));
-    assert!(no_card(&["-M", "Significance", "--rMin", "-1"]).starts_with("combine: no datacard"));
+    assert!(no_card(&["-M", "Significance", "-m", "inf"]).starts_with("combine: no datacard"));
     assert!(no_card(&["--cl", "x"]).starts_with("combine: the argument ('x') for option '--cl' is invalid"));
 }
 

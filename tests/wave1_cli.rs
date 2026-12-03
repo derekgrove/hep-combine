@@ -377,12 +377,26 @@ SF rateParam a bkg 1 [0.2,3.0]
     // Without Gaussian penalty on lumi, 5*1.05^theta + 20*1.10^theta = 35 -> theta ~ 4.05 (well above constrained pull)
     assert!(lumi_vals[0] > 3.5, "expected unconstrained lumi > 3.5, got {}", lumi_vals[0]);
 
-    // Multi-POI cleanly guarded in Wave 1
-    let err = run_err(
+    // Wave 2: multi-POI `--redefineSignalPOIs r,SF` is now supported and emits both POI branches.
+    let (_stdout, _) = run_ok(
         &dir,
-        &["combine", "-M", "MultiDimFit", "--redefineSignalPOIs", "r,SF", card_s],
+        &[
+            "combine",
+            "-M",
+            "MultiDimFit",
+            "--redefineSignalPOIs",
+            "r,SF",
+            "-n",
+            "MultiPoiWave2",
+            card_s,
+        ],
     );
-    assert!(err.contains("multi-POI"), "{err}");
+    let mf = dir.open("higgsCombineMultiPoiWave2.MultiDimFit.mH120.root");
+    let mbranches = branch_names(&mf, "limit");
+    assert!(
+        mbranches.contains(&"r".to_string()) && mbranches.contains(&"SF".to_string()),
+        "{mbranches:?}"
+    );
 
     // --X-assign-flatParam-prior: bounded flatParam/rateParam succeeds; unbounded fails cleanly
     let bounded_flat = "\
