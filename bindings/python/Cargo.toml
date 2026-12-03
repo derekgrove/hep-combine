@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "combine-fit-py"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.91"
+description = "Python bindings for combine-fit: pure-Rust CMS Combine statistical fitting engine"
+license = "MIT"
+readme = "README.md"
+
+[lib]
+name = "combine_fit"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+combine-fit = { path = "../..", default-features = false }
+pyo3 = { version = "0.30.1", features = ["extension-module"] }
+
+[features]
+default = []
+auto-initialize = ["pyo3/auto-initialize"]
