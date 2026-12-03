@@ -801,6 +801,13 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
         if n >= 4 && iequals(kind, "group") {
             continue;
         }
+        if iequals(kind, "constr")
+            || iequals(kind, "discrete")
+            || iequals(kind, "edit")
+            || iequals(kind, "flatParam")
+        {
+            continue;
+        }
         if n >= 3 && iequals(kind, "autoMCStats") {
             // the threshold is cast to double, the optional flags to int, once per bin it applies to
             let applies = l.w(0) != "*" || !bin_names.is_empty();

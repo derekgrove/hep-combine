@@ -21,6 +21,7 @@
 //! - [`root_math`]: ROOT's Poisson errors of a histogram bin, as Combine's data graphs take them.
 #![forbid(unsafe_code)]
 
+pub mod cards;
 pub mod combine_cli;
 pub mod datacard;
 pub mod diagnostics;

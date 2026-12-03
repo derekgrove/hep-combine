@@ -7,8 +7,8 @@
 //! Supported: `imax` / `jmax` / `kmax`, `shapes`, `bin` + `observation`, `bin` / `process` / `process` / `rate`,
 //! `lnN` (symmetric `1.1` and asymmetric `0.9/1.1`), `rateParam` (a number, optional `[min,max]`), `param`,
 //! `lnU`, `gmN`, `shape` / `shapeN` / `shapeU` / `shape*` / `shape?`, rateParam formulas, `extArg`, `flatParam`,
-//! `autoMCStats`, `group`.
-//! Not yet: `gmM`, `trG`, `unif`, `dFD`, `constr`, `nuisance edit`, `discrete`, parametric shapes: these stop the read.
+//! `autoMCStats`, `group`, `constr`, `discrete`, `nuisance edit`.
+//! Not yet: `gmM`, `trG`, `unif`, `dFD`, parametric shapes: these stop the read.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -140,6 +140,22 @@ pub struct AutoMcStats {
     pub hist_mode: i64,
 }
 
+/// A `constr` formula Gaussian constraint: `<name> constr <formula> [<args>] <delta>`
+/// (used e.g. for Tikhonov regularization in unfolding).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Constr {
+    pub name: String,
+    pub formula: String,
+    pub args: Vec<String>,
+    pub delta: f64,
+}
+
+/// A `discrete` category index parameter: `<name> discrete` (for `RooMultiPdf` discrete profiling).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Discrete {
+    pub name: String,
+}
+
 /// A `shapes` line: process, channel, file, histogram, and the systematic histogram if given.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShapesLine {
@@ -188,7 +204,8 @@ pub struct Datacard {
     pub formulas: Vec<RateFormula>,
     /// `extArg` parameters: name, value, range.
     pub ext_args: Vec<(String, f64, Option<(f64, f64)>)>,
-    /// The `extArg` parameters the card holds constant (`[const]` where the range goes).
+    /// The `extArg` parameters the card holds constant (`[const]` where the range goes),
+    /// plus parameters frozen by `nuisance edit freeze`.
     pub constants: Vec<String>,
     /// Group name and its members, in the order first defined.
     pub groups: Vec<(String, Vec<String>)>,
@@ -198,6 +215,31 @@ pub struct Datacard {
     /// The type of the first line of each name in `systematics`: the line that makes Combine's variable, and with it
     /// the variable's range, whatever a later line of the name says.
     pub first_kinds: Vec<String>,
+    /// `constr` formula Gaussian constraints, in order.
+    pub constrs: Vec<Constr>,
+    /// `discrete` category parameters, in order.
+    pub discretes: Vec<Discrete>,
+    /// `nuisance edit ...` directives recorded from the card, in order.
+    pub nuisance_edits: Vec<crate::cards::nuisance_edit::NuisanceEdit>,
+    /// Parameters frozen via `nuisance edit freeze` (also mirrored into `constants`).
+    pub frozen_nuisances: Vec<String>,
+    /// Original template systematic names for shape systematics renamed via `nuisance edit rename`:
+    /// `(new_syst_name, bin, process) -> original_syst_name` (Combine's `systematicsShapeMap`).
+    pub shape_rename_map: HashMap<(String, String, String), String>,
+    /// Global `param` renamings (`old_name -> new_name`, Combine's `systematicsParamMap`).
+    pub param_rename_map: HashMap<String, String>,
+    /// Shape systematic `(syst_name, bin, process)` cells whose Up/Down templates are flagged as flipped.
+    pub flipped_shapes: HashSet<(String, String, String)>,
+    /// Asymmetric `lo/hi` fallback kappas on `shape?` lines: `(syst_name, cell) -> (kappa_down, kappa_up)`.
+    pub shape_opt_asym: HashMap<(String, usize), (f64, f64)>,
+    /// Process IDs from the card's integer `process` line, in the order of `cells`.
+    pub process_ids: Vec<i64>,
+    /// `flatParam` names declared in the card, in order.
+    pub flat_params: Vec<String>,
+    /// Nuisance names declared with the `[nofloat]` suffix.
+    pub nofloat: HashSet<String>,
+    /// Whether `nuisance_edits` have already been applied to the card AST.
+    pub edits_applied: bool,
 }
 
 impl Datacard {
@@ -337,10 +379,17 @@ fn kappa(text: &str, place: &str) -> Result<Option<(f64, f64)>, DatacardError> {
     Ok(Some((1.0 / k, k)))
 }
 
-/// Read the datacard at `path`.
+/// Read the datacard at `path` (applying all `nuisance edit` directives in order).
 pub fn read(path: &str) -> Result<Datacard, DatacardError> {
     let text = std::fs::read_to_string(path).map_err(|e| DatacardError(format!("{path}: {e}")))?;
     parse(path, &text)
+}
+
+/// Read the datacard at `path` without applying `nuisance edit` directives (used by `combine_cards`,
+/// matching Combine's `combineCards.py` `evaluateEdits = False`).
+pub fn read_raw(path: &str) -> Result<Datacard, DatacardError> {
+    let text = std::fs::read_to_string(path).map_err(|e| DatacardError(format!("{path}: {e}")))?;
+    parse_raw(path, &text)
 }
 
 /// A `rateParam` line with a number, for one of the (bin, process) pairs it names.
@@ -375,13 +424,87 @@ fn misplaced(words: &[&str]) -> bool {
         "extArg" => number(2) || words.get(2).is_some_and(|w| w.contains(".root:")),
         "flatParam" | "discrete" => words.len() == 2,
         "constr" => words.len() > 2,
+        "edit" => words.len() >= 3,
         _ => false,
     }
 }
 
-/// Read a datacard from its text; `path` is where it came from (for messages, and the base of relative shapes
-/// files).
+/// Extract variable names referenced in a `constr` formula when explicit `<args>` are omitted.
+fn extract_formula_args(formula: &str) -> Vec<String> {
+    let bytes = formula.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut args = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'@' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        } else if c.is_ascii_digit() || (c == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+                let mut j = i + 1;
+                if j < bytes.len() && matches!(bytes[j], b'+' | b'-') {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j].is_ascii_digit() {
+                    i = j;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+            }
+        } else if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            while i < bytes.len() && is_word(bytes[i]) {
+                i += 1;
+            }
+            let ident = &formula[start..i];
+            let is_func_or_ns = matches!(bytes.get(i), Some(b'(' | b':'))
+                || (start >= 1 && matches!(bytes[start - 1], b':' | b'.'));
+            if !is_func_or_ns && !args.iter().any(|a| a == ident) {
+                args.push(ident.to_string());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    args
+}
+
+/// Parse the `<delta>` sigma of a `constr` line: either a positive number or RooFit factory syntax `name[number]`.
+fn parse_constr_delta(text: &str, place: &str) -> Result<f64, DatacardError> {
+    let raw = if let Some((_, rest)) = text.split_once('[') {
+        rest.strip_suffix(']').unwrap_or(rest)
+    } else {
+        text
+    };
+    let v = number(raw, place)?;
+    if v <= 0.0 {
+        return Err(DatacardError(format!("{place}: constr delta must be > 0, got '{text}'")));
+    }
+    Ok(v)
+}
+
+/// Read a datacard from its text and apply all `nuisance edit` directives in Combine execution order;
+/// `path` is where it came from (for messages, and the base of relative shapes files).
 pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
+    let mut card = parse_raw(path, text)?;
+    if !card.nuisance_edits.is_empty() {
+        crate::cards::nuisance_edit::apply_edits(&mut card)?;
+    } else {
+        card.edits_applied = true;
+    }
+    Ok(card)
+}
+
+/// Read a datacard from its text without applying `nuisance edit` directives (records them in
+/// `Datacard::nuisance_edits` with `edits_applied = false` when any are present).
+pub fn parse_raw(path: &str, text: &str) -> Result<Datacard, DatacardError> {
     let mut bins: Option<Vec<String>> = None;
     let mut observation: Option<Vec<f64>> = None;
     let mut shapes = Vec::new();
@@ -401,6 +524,12 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
     let mut constants: Vec<String> = Vec::new();
     let mut systematics: Vec<String> = Vec::new();
     let mut first_kinds: Vec<String> = Vec::new();
+    let mut constrs: Vec<Constr> = Vec::new();
+    let mut discretes: Vec<Discrete> = Vec::new();
+    let mut nuisance_edits: Vec<crate::cards::nuisance_edit::NuisanceEdit> = Vec::new();
+    let mut shape_opt_asym: HashMap<(String, usize), (f64, f64)> = HashMap::new();
+    let mut flat_params: Vec<String> = Vec::new();
+    let mut nofloat: HashSet<String> = HashSet::new();
     // Combine's table of the rateParam lines: the (bin, process) pairs in the order each is first named, and every
     // line with a number, once for each pair it names
     let mut rp_pairs: HashMap<(String, String), usize> = HashMap::new();
@@ -506,7 +635,13 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
         if words.len() < 2 {
             continue;
         }
-        let (name, kind) = (words[0], words[1]);
+        let (raw_name, kind) = (words[0], words[1]);
+        let name = if let Some(base) = raw_name.strip_suffix("[nofloat]") {
+            nofloat.insert(base.to_string());
+            base
+        } else {
+            raw_name
+        };
         if matches!(kind, "lnN" | "lnU" | "param" | "gmN") || kind.starts_with("shape") {
             if !systematics.iter().any(|s| s == name) {
                 systematics.push(name.into());
@@ -798,6 +933,14 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                     if v.chars().all(|c| c == '-') {
                         continue;
                     }
+                    if kind.contains('?') && v.contains('/') {
+                        let at = format!("{place} ({name})");
+                        if let Some((kd, ku)) = kappa(v, &at)? {
+                            scales.push((cell, 1.0));
+                            shape_opt_asym.insert((name.to_string(), cell), (kd, ku));
+                        }
+                        continue;
+                    }
                     let scale = number(v, &place)?;
                     if scale != 0.0 {
                         scales.push((cell, scale));
@@ -805,7 +948,52 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                 }
                 shape_systs.push(ShapeSyst { name: name.into(), kind: kind.into(), scales });
             }
-            "flatParam" => {} // floating and unconstrained, as every rateParam and extArg already is
+            "flatParam" => {
+                if !flat_params.iter().any(|f| f == name) {
+                    flat_params.push(name.into());
+                }
+            }
+            "constr" => {
+                if words.len() < 4 || words.len() > 5 {
+                    return Err(DatacardError(format!(
+                        "{place}: constr takes '<name> constr <formula> [<args>] <delta>'"
+                    )));
+                }
+                let formula = words[2].to_string();
+                let (args, delta_tok) = if words.len() == 5 {
+                    let raw_args = words[3].trim_matches(|c| c == '{' || c == '}');
+                    let args: Vec<String> = raw_args
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect();
+                    (args, words[4])
+                } else {
+                    (extract_formula_args(&formula), words[3])
+                };
+                let delta = parse_constr_delta(delta_tok, &place)?;
+                constrs.push(Constr {
+                    name: name.into(),
+                    formula,
+                    args,
+                    delta,
+                });
+            }
+            "discrete" => {
+                if words.len() != 2 {
+                    return Err(DatacardError(format!(
+                        "{place}: discrete takes '<name> discrete'"
+                    )));
+                }
+                if !discretes.iter().any(|d| d.name == name) {
+                    discretes.push(Discrete { name: name.into() });
+                }
+            }
+            "edit" => {
+                let edit = crate::cards::nuisance_edit::parse_edit_words(&words, &place)?;
+                nuisance_edits.push(edit);
+            }
             "extArg" => {
                 let Some(v) = words.get(2) else {
                     return Err(DatacardError(format!("{place}: extArg needs a value")));
@@ -920,6 +1108,7 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
             }
         }
     }
+    let edits_applied = nuisance_edits.is_empty();
     Ok(Datacard {
         path: path.to_string(),
         bins,
@@ -940,6 +1129,18 @@ pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
         groups,
         systematics,
         first_kinds,
+        constrs,
+        discretes,
+        nuisance_edits,
+        frozen_nuisances: Vec::new(),
+        shape_rename_map: HashMap::new(),
+        param_rename_map: HashMap::new(),
+        flipped_shapes: HashSet::new(),
+        shape_opt_asym,
+        process_ids: cell_ids,
+        flat_params,
+        nofloat,
+        edits_applied,
     })
 }
 
