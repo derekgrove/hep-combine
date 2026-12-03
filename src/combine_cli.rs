@@ -8,12 +8,18 @@ use std::path::{Path, PathBuf};
 use hep_root::write::{Axis, Column, Directory, Graph, Histogram, HistogramClass, Tree, WriteError};
 use rayon::prelude::*;
 
-use crate::fit::{fit, FitResult, Rng};
 use crate::datacard::Datacard;
+use crate::diagnostics::{self, FitDiagnosticsOptions};
+use crate::fit::{fit, FitResult, Rng};
 use crate::model::Model;
 use crate::pyfmt::g;
 use crate::roots::brentq;
+use crate::selector::{
+    self, apply_combine_v11_config, split_top_level, ParamConfig, ParamRef, SelectorScope,
+};
+use crate::snapshot::Snapshot;
 use crate::stats::{self, norm_sf};
+use crate::zscore::GofSummary;
 
 /// What boost reads an option's value as.
 #[derive(Clone, Copy)]
@@ -42,17 +48,28 @@ const SHORT_OPTIONS: [&str; 15] = ["-d", "-M", "-v", "-h", "-t", "-s", "-H", "-n
 const NUMBERS_OF_EVERY_METHOD: [&str; 10] =
     ["--mass", "--toys", "--seed", "--verbose", "--cl", "--rMin", "--rMax", "--expectSignal", "--cminDefaultMinimizerStrategy", "--cminDefaultMinimizerTolerance"];
 /// The options whose value is any text: the word after one of them is its value, `-MMultiDimFit` too.
-const TEXT_OPTIONS: [&str; 14] = [
+const TEXT_OPTIONS: [&str; 25] = [
     "-n",
     "--name",
     "-d",
     "--datacard",
+    "-w",
+    "--workspaceName",
     "--run",
     "--algo",
     "--algorithm",
     "--setParameters",
     "--freezeParameters",
+    "--floatParameters",
+    "--freezeNuisanceGroups",
+    "--freezeWithAttributes",
+    "--redefineSignalPOIs",
     "--setParameterRanges",
+    "--snapshotName",
+    "--snapshotFile",
+    "--keyword-value",
+    "--trackParameters",
+    "--trackErrors",
     "--X-rtd",
     "--cminDefaultMinimizerType",
     "--cminDefaultMinimizerAlgo",
@@ -64,13 +81,15 @@ const TEXT_OPTIONS: [&str; 14] = [
 const USAGE: &str = "\
 usage: combine -M <method> <datacard> [options]      (combine-fit combine ..., or a link to combine-fit named combine)
 
-Combine's command line and Combine's files, for five of its methods:
+Combine v11.1.0 (+ main PR #1209) command line and files, for five of its methods:
   -M AsymptoticLimits  [--run both|observed|expected|blind] [--cl 0.95] [--noFitAsimov] [--rAbsAcc A] [--rRelAcc A]
   -M Significance
   -M FitDiagnostics    [--saveShapes] [--saveWithUncertainties] [--numToysForShapes 2000] [--skipSBFit]
-                       [--skipBOnlyFit] [--robustFit 1] [--robustHesse 1]
+                       [--skipBOnlyFit] [--robustFit 1] [--robustHesse 1] [--do95 1] [--saveNormalizations]
+                       [--savePredictionsPerToy] [--initFromBonly]
                        and two options of combine-fit's own: [--deepest] [--noRunawayScan]
-  -M MultiDimFit       [--algo none|singles|grid] [--points 50] [--robustFit 1]
+  -M MultiDimFit       [--algo none|singles|grid] [--points 50] [--alignEdges 1] [--squareDistPoiStep]
+                       [--firstPoint N] [--lastPoint M] [--saveNLL] [--robustFit 1]
   -M GoodnessOfFit     --algo saturated [-t N --toysFrequentist] [--fixedSignalStrength R]
 
 with every method:
@@ -78,8 +97,14 @@ with every method:
   -t -1 [--expectSignal R]                  the Asimov dataset
   --toysFrequentist [--bypassFrequentistFit]   with -t -1, though not yet in every method
   --rMin R  --rMax R                        the range of r
-  --setParameters a=1,b=2  --setParameterRanges a=0,2:b=-1,1  --freezeParameters a,b
-  --X-rtd NAME[=value]                      a runtime define; MINIMIZER_no_analytic is read
+  --setParameters a=1,rgx{b.*}=2            strict out-of-range error per Combine v10.5.1+ PR #1209
+  --setParameterRanges a=0,2:rgx{b.*}=-1,1  parameter ranges (supports rgx{...}, var{...}, prop_bin*)
+  --freezeParameters a,allConstrainedNuisances,rgx{...},var{...},prop_bin*
+  --floatParameters a,all,rgx{...}  --freezeNuisanceGroups grp,^grp  --freezeWithAttributes attr  --floatAllNuisances 1
+  --redefineSignalPOIs NAME                 promote a single parameter to POI (ignores its constraint)
+  --saveWorkspace  --snapshotName NAME [--snapshotFile FILE] [--overrideSnapshotMass]
+  --trackParameters a,rgx{...}  --trackErrors a,rgx{...}  --keyword-value KEY=VAL
+  --X-rtd NAME[=value]  --X-assign-flatParam-prior
 
 The options of Combine's minimiser are read and change nothing here. What is not supported stops the run and
 says so. The README says what is read, what is refused and how each number compares with Combine's.";
@@ -90,7 +115,7 @@ const MINIMIZERS: [(&str, &[&str]); 3] =
 /// Flags without a value that change nothing here.
 const IGNORED_FLAGS: [&str; 2] = ["--keepFailures", "--cminPreScan"];
 /// The options Combine takes more than once; any other given twice stops it, and this tool.
-const REPEATABLE: [&str; 2] = ["--X-rtd", "--cminFallbackAlgo"];
+const REPEATABLE: [&str; 3] = ["--X-rtd", "--cminFallbackAlgo", "--keyword-value"];
 /// Combine's runtime defines (`--X-rtd NAME[=value]`) that change nothing this tool computes, on or off: how Combine
 /// evaluates, caches and minimises its likelihood, how it looks for a crossing, and what it prints. A name ending in
 /// `_` stands for every define that starts with it. (Combine's own numbers follow some of them, as they follow the
@@ -116,21 +141,45 @@ struct Options {
     no_fit_asimov: bool,
     bypass_frequentist_fit: bool,
     set: Vec<(String, f64)>,
+    set_parameters_raw: Vec<String>,
     freeze: Vec<String>,
+    freeze_parameters_raw: Vec<String>,
+    float_parameters: Vec<String>,
+    freeze_nuisance_groups: Vec<String>,
+    freeze_with_attributes: Vec<String>,
+    float_all_nuisances: bool,
+    redefine_signal_pois: Vec<String>,
+    assign_flat_param_prior: bool,
     ranges: Vec<(String, f64, f64)>,
+    set_parameter_ranges_raw: Vec<String>,
     r_min: Option<f64>,
     r_max: Option<f64>,
+    save_workspace: bool,
+    snapshot_name: String,
+    snapshot_file: Option<String>,
+    override_snapshot_mass: bool,
+    workspace_name: String,
+    snapshot_loaded: bool,
     algo: String,
     /// Whether an algorithm was given: MultiDimFit has one without (`none`), and none that is an empty word.
     algo_given: bool,
     /// Whether the algorithm was given as `--algorithm`, which is GoodnessOfFit's spelling alone.
     algo_long: bool,
     points: usize,
+    align_edges: bool,
+    square_dist_poi_step: bool,
+    first_point: Option<usize>,
+    last_point: Option<usize>,
+    save_nll: bool,
     skip_sb: bool,
     skip_b: bool,
     save_shapes: bool,
     with_uncertainties: bool,
     shape_toys: usize,
+    do95: bool,
+    save_normalizations: bool,
+    save_predictions_per_toy: bool,
+    init_from_bonly: bool,
     robust_hesse: bool,
     /// `--robustFit 1`: Combine looks for the ends of r's interval itself, and at another rise of the likelihood
     /// than Minos (`r_interval`).
@@ -147,6 +196,9 @@ struct Options {
     no_scan: bool,
     /// `--X-rtd MINIMIZER_no_analytic`: Combine's minimiser has the bins' MC-statistics parameters.
     no_analytic: bool,
+    keyword_values: Vec<(String, String)>,
+    track_parameters: Vec<String>,
+    track_errors: Vec<String>,
     /// What Combine says of the names of its minimisers, where it does not know one.
     unknown_minimizer: Option<String>,
     /// The first thing on the line that Combine reads and this tool refuses (`Refused`).
@@ -285,14 +337,43 @@ fn nothing_after_equals(name: &str) -> String {
     format!("the argument for option{named} should follow immediately after the equal sign")
 }
 
-/// `--setParameters`: `name=value` pairs separated by commas.
+/// A range bound inside `--setParameterRanges`: finite number or `±inf`/`±infinity`.
+fn range_end(flag: &str, text: &str) -> Result<f64, String> {
+    let t = text.trim();
+    match t.to_ascii_lowercase().as_str() {
+        "-inf" | "-infinity" => Ok(f64::NEG_INFINITY),
+        "inf" | "+inf" | "infinity" | "+infinity" => Ok(f64::INFINITY),
+        _ => number(flag, t),
+    }
+}
+
+/// Optional boolean flag value: accepts explicit `--flag 1`/`--flag=1`/`--flag 0` as well as bare `--flag`.
+fn optional_truth(args: &[String], i: &mut usize, name: &str, inline: &Option<String>) -> Result<bool, String> {
+    if let Some(v) = inline {
+        return truth(name, v);
+    }
+    if let Some(next) = args.get(*i + 1) {
+        if matches!(
+            next.to_ascii_lowercase().as_str(),
+            "1" | "0" | "on" | "off" | "yes" | "no" | "true" | "false"
+        ) {
+            *i += 1;
+            return truth(name, next);
+        }
+    }
+    Ok(true)
+}
+
+/// `--setParameters`: `selector=value` pairs separated by top-level commas (preserving braces in `rgx{...}` / `var{...}`).
 fn pairs(text: &str) -> Result<Vec<(String, f64)>, String> {
     // (a comma at the end names nothing, to Combine either)
-    text.split(',')
-        .filter(|p| !p.is_empty())
+    split_top_level(text, ',')?
+        .into_iter()
+        .filter(|p| !p.trim().is_empty())
         .map(|p| {
             let (k, v) = p.split_once('=').ok_or(format!("--setParameters {text}: expected name=value[,name=value...]"))?;
-            Ok((k.to_string(), number(&format!("--setParameters {k}="), v).map_err(|_| format!("--setParameters {p}: not a number (the pairs are separated by commas)"))?))
+            let k = k.trim();
+            Ok((k.to_string(), number(&format!("--setParameters {k}="), v.trim()).map_err(|_| format!("--setParameters {p}: not a number (the pairs are separated by commas)"))?))
         })
         .collect()
 }
@@ -309,6 +390,7 @@ fn long_name(flag: &str) -> &str {
         "-v" => "--verbose",
         "-h" => "--help",
         "-C" => "--cl",
+        "-w" => "--workspaceName",
         "--toysFreq" => "--toysFrequentist",
         "--algorithm" => "--algo",
         f => f,
@@ -405,6 +487,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut refused = Refused::default();
     // The runtime defines: a name, its value, where it stands and how it was given
     let mut defines: Vec<(String, i32, usize, String)> = Vec::new();
+    let mut neg_r_ranges: Vec<(usize, f64, f64)> = Vec::new();
+    let mut r_min_at: Option<(usize, f64)> = None;
     let (mut minimizer, mut algorithm, mut fallbacks) = (String::from("Minuit2"), String::from("Migrad"), Vec::new());
     // MultiDimFit has an option `-P` of its own. Combine knows its method before it reads that method's options,
     // from a first reading of the command line with the options every method has
@@ -481,37 +565,61 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--run" => o.run = val(&mut i)?,
             "--noFitAsimov" => o.no_fit_asimov = bare()?,
             "--bypassFrequentistFit" => o.bypass_frequentist_fit = bare()?,
-            "--setParameters" => o.set = refused.keep(pairs(&val(&mut i)?)),
-            "--freezeParameters" => o.freeze = val(&mut i)?.split(',').filter(|k| !k.is_empty()).map(String::from).collect(),
+            "--setParameters" => {
+                let text = val(&mut i)?;
+                o.set = refused.keep(pairs(&text));
+                o.set_parameters_raw.push(text);
+            }
+            "--freezeParameters" => {
+                let text = val(&mut i)?;
+                o.freeze = refused.keep(split_top_level(&text, ',').map(|parts| {
+                    parts.into_iter().map(str::trim).filter(|k| !k.is_empty()).map(String::from).collect()
+                }));
+                o.freeze_parameters_raw.push(text);
+            }
+            "--floatParameters" => o.float_parameters.push(val(&mut i)?),
+            "--freezeNuisanceGroups" => o.freeze_nuisance_groups.push(val(&mut i)?),
+            "--freezeWithAttributes" => o.freeze_with_attributes.push(val(&mut i)?),
+            "--floatAllNuisances" => o.float_all_nuisances = optional_truth(args, &mut i, name, &inline)?,
+            "--redefineSignalPOIs" => o.redefine_signal_pois.push(val(&mut i)?),
+            "--X-assign-flatParam-prior" => o.assign_flat_param_prior = bare()?,
             "--setParameterRanges" => {
                 let text = val(&mut i)?;
-                let ranges = || -> Result<Vec<(String, f64, f64)>, String> {
+                let at = refused.at;
+                let mut parse_ranges = || -> Result<Vec<(String, f64, f64)>, String> {
                     let mut ranges = Vec::new();
-                    for part in text.split(':') {
+                    for part in split_top_level(&text, ':')? {
                         let wrong = || format!("--setParameterRanges {text}: expected name=lo,hi[:name=lo,hi...]");
                         let (k, r) = part.split_once('=').ok_or_else(wrong)?;
                         let (a, b) = r.split_once(',').ok_or_else(wrong)?;
-                        let (a, b) = (number(&format!("--setParameterRanges {k}="), a)?, number(&format!("--setParameterRanges {k}="), b)?);
+                        let k = k.trim();
+                        let (a, b) = (range_end(&format!("--setParameterRanges {k}="), a)?, range_end(&format!("--setParameterRanges {k}="), b)?);
                         if a > b {
                             return Err(format!("--setParameterRanges {k}={a},{b}: not a range"));
                         }
                         if k == "r" && a < 0.0 {
-                            return Err(format!("--setParameterRanges r={a},{b}: negative signal strengths are not supported yet"));
+                            neg_r_ranges.push((at, a, b));
                         }
                         ranges.push((k.into(), a, b));
                     }
                     Ok(ranges)
                 };
-                o.ranges.extend(refused.keep(ranges()));
+                o.ranges.extend(refused.keep(parse_ranges()));
+                o.set_parameter_ranges_raw.push(text);
             }
             "--rMin" => {
                 let v = refused.keep(single("--rMin", &val(&mut i)?)?);
                 if v < 0.0 {
-                    refused.say(format!("--rMin {}: negative signal strengths are not supported yet", g(v, 6)));
+                    r_min_at = Some((refused.at, v));
                 }
                 o.r_min = Some(v);
             }
             "--rMax" => o.r_max = Some(refused.keep(single("--rMax", &val(&mut i)?)?)),
+            "--saveWorkspace" => o.save_workspace = bare()?,
+            "--snapshotName" => o.snapshot_name = val(&mut i)?,
+            "--snapshotFile" => o.snapshot_file = Some(val(&mut i)?),
+            "--overrideSnapshotMass" => o.override_snapshot_mass = bare()?,
+            "--workspaceName" => o.workspace_name = val(&mut i)?,
             "--algo" => {
                 o.algo = val(&mut i)?;
                 o.algo_given = true;
@@ -526,11 +634,34 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     _ => o.points = whole::<u32>(name, &text)? as usize,
                 }
             }
+            "--alignEdges" => o.align_edges = optional_truth(args, &mut i, name, &inline)?,
+            "--squareDistPoiStep" => o.square_dist_poi_step = bare()?,
+            "--firstPoint" => {
+                let text = val(&mut i)?;
+                match text.strip_prefix('-').filter(|m| m.starts_with(|c: char| c.is_ascii_digit())).map(str::parse::<u32>) {
+                    Some(Ok(0)) => o.first_point = Some(0),
+                    Some(Ok(_)) => refused.say(format!("--firstPoint {text}: out of range")),
+                    _ => o.first_point = Some(whole::<u32>(name, &text)? as usize),
+                }
+            }
+            "--lastPoint" => {
+                let text = val(&mut i)?;
+                match text.strip_prefix('-').filter(|m| m.starts_with(|c: char| c.is_ascii_digit())).map(str::parse::<u32>) {
+                    Some(Ok(0)) => o.last_point = Some(0),
+                    Some(Ok(_)) => refused.say(format!("--lastPoint {text}: out of range")),
+                    _ => o.last_point = Some(whole::<u32>(name, &text)? as usize),
+                }
+            }
+            "--saveNLL" => o.save_nll = bare()?,
             "--fixedSignalStrength" => o.fixed_signal = Some(refused.keep(single(name, &val(&mut i)?)?)),
             "--skipSBFit" => o.skip_sb = bare()?,
             "--skipBOnlyFit" => o.skip_b = bare()?,
             "--saveShapes" => o.save_shapes = bare()?,
             "--saveWithUncertainties" => o.with_uncertainties = bare()?,
+            "--do95" => o.do95 = optional_truth(args, &mut i, name, &inline)?,
+            "--saveNormalizations" => o.save_normalizations = bare()?,
+            "--savePredictionsPerToy" => o.save_predictions_per_toy = optional_truth(args, &mut i, name, &inline)?,
+            "--initFromBonly" => o.init_from_bonly = optional_truth(args, &mut i, name, &inline)?,
             "--numToysForShapes" => {
                 // (an `int` in Combine, which makes no toy at all for a negative one)
                 let text = val(&mut i)?;
@@ -551,6 +682,23 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 defines.retain(|(given, ..)| given != name);
                 defines.push((name.to_string(), atoi(value), refused.at, text.clone()));
             }
+            "--keyword-value" => {
+                let text = val(&mut i)?;
+                match text.split_once('=') {
+                    Some((k, v)) if !k.is_empty() => {
+                        if matches!(k, "PROCESS" | "CHANNEL" | "SYSTEMATIC" | "MASS") {
+                            refused.say(format!("--keyword-value {text}: '{k}' is a protected keyword (PROCESS, CHANNEL, SYSTEMATIC, MASS cannot be overridden)"));
+                        } else if let Some(existing) = o.keyword_values.iter_mut().find(|(ek, _)| ek == k) {
+                            existing.1 = v.to_string();
+                        } else {
+                            o.keyword_values.push((k.to_string(), v.to_string()));
+                        }
+                    }
+                    _ => refused.say(format!("--keyword-value {text}: expected KEY=VAL")),
+                }
+            }
+            "--trackParameters" => o.track_parameters.push(val(&mut i)?),
+            "--trackErrors" => o.track_errors.push(val(&mut i)?),
             "--rAbsAcc" | "--rRelAcc" | "--cminDefaultMinimizerTolerance" => {
                 // (doubles in Combine)
                 let v = refused.keep(real(name, name, &val(&mut i)?, false)?);
@@ -559,11 +707,6 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     "--rRelAcc" => o.r_rel_acc = v,
                     _ => o.tolerance = v,
                 }
-            }
-            // Combine's sets of normalisations are RooFit objects, which are not written: said, not passed over
-            "--saveNormalizations" => {
-                bare()?;
-                eprintln!("combine: --saveNormalizations: the norm_prefit, norm_fit_b and norm_fit_s sets are RooFit objects and are not written (--saveShapes writes each process's histogram, whose integral is its normalisation)");
             }
             f if IGNORED_FLAGS.contains(&f) => {
                 bare()?;
@@ -575,6 +718,14 @@ fn parse(args: &[String]) -> Result<Options, String> {
         }
         i += 1;
     }
+    if o.redefine_signal_pois.is_empty() {
+        for &(at, a, b) in &neg_r_ranges {
+            refused.say_at(at, format!("--setParameterRanges r={a},{b}: negative signal strengths are not supported yet"));
+        }
+        if let Some((at, v)) = r_min_at {
+            refused.say_at(at, format!("--rMin {}: negative signal strengths are not supported yet", g(v, 6)));
+        }
+    }
     // (Combine checks its minimisers once the line is read and it has its method: `main` stops the run there)
     o.unknown_minimizer = if known_minimizer(&minimizer, &algorithm) {
         fallbacks.iter().find_map(|text| fallback(text, &minimizer, &algorithm).err())
@@ -582,7 +733,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
         Some(format!("The combination of minimizer type/algo {minimizer}/{algorithm}, is not recognized. Please set these with --cminDefaultMinimizerType and --cminDefaultMinimizerAlgo"))
     };
     // (a line without a datacard: `main`, which looks for the method first, as Combine does)
-    if o.card.ends_with(".root") {
+    if o.card.ends_with(".root")
+        && o.snapshot_file.is_none()
+        && !snapshot_companion_path(Path::new(&o.card)).exists()
+    {
         refused.say("a RooWorkspace cannot be read: give the text datacard".into());
     }
     if o.method.is_empty() {
@@ -611,93 +765,314 @@ fn parse(args: &[String]) -> Result<Options, String> {
     Ok(o)
 }
 
-/// Where a parameter the command line names is in the model. Combine warns about a name it does not know and goes on;
-/// here the run stops, and says so where the name is one Combine would have taken.
-fn parameter(m: &Model, flag: &str, name: &str) -> Result<usize, String> {
-    if let Some(at) = m.names.iter().position(|n| n == name) {
-        return Ok(at);
-    }
-    Err(if name.starts_with("rgx{") || name.starts_with("var{") {
-        format!("{flag} {name}: patterns of names are not supported yet: name each parameter")
-    } else if name == "allConstrainedNuisances" {
-        format!("{flag} {name}: not supported yet: name each parameter")
-    } else if name.starts_with("prop_bin") && m.bb.iter().any(|&b| b) {
-        format!("{flag} {name}: the parameter of a bin's MC statistics (autoMCStats) cannot be set, held or given a range yet")
-    } else {
-        format!("{flag}: no parameter {name}")
-    })
+/// Companion workspace snapshot path for a `higgsCombine*.root` output file.
+fn snapshot_companion_path(root_path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.snapshot.json", root_path.display()))
 }
 
-/// The model of the run: with the nuisances' ranges where Combine's method keeps them (`fits` is false), and with
-/// the command line's ranges, values and frozen parameters, applied in Combine's order.
-fn prepared(card: &Datacard, model: &Model, o: &Options, fits: bool) -> Result<Model, String> {
-    // Combine's workspace has every parameter in its range, and there the command line's ranges, values and
-    // constants are set, in this order. A new range leaves the value where it is, inside it or not (RooFit's
-    // setRange); a value set after it moves to the nearer end of the range it is outside of (setVal); a frozen
-    // parameter stays where it is. r's range is the method's own business
+/// Save a companion `combine_fit_snapshot_v1` JSON snapshot alongside `root_path` (`--saveWorkspace`).
+fn save_workspace_snapshot(
+    root_path: &Path,
+    card_path: &str,
+    model: &Model,
+    fit_result: Option<&FitResult>,
+    label: &str,
+    mass: f64,
+) -> Result<PathBuf, String> {
+    let snap = match fit_result {
+        Some(fr) => Snapshot::capture_with_mass(model, fr, label, Some(mass)),
+        None => Snapshot::capture_state(model, label, Some(mass)),
+    };
+    let mut val = snap.to_json();
+    if let Some(obj) = val.as_object_mut() {
+        let resolved_card = std::fs::canonicalize(card_path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| card_path.to_string());
+        obj.insert("datacard".into(), serde_json::Value::String(resolved_card));
+    }
+    let snap_path = snapshot_companion_path(root_path);
+    let text = serde_json::to_string_pretty(&val).map_err(|e| format!("{}: {e}", snap_path.display()))?;
+    std::fs::write(&snap_path, text + "\n").map_err(|e| format!("{}: {e}", snap_path.display()))?;
+    println!("Saved workspace snapshot '{}' to {}", snap.label, snap_path.display());
+    Ok(snap_path)
+}
+
+/// Read a `combine_fit_snapshot_v1` JSON file together with its optional `"datacard"` metadata field.
+fn read_snapshot_with_datacard(path: &Path) -> Result<(Snapshot, Option<String>), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let val: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let snap = Snapshot::from_json(&val).map_err(|e| format!("{}: {e}", path.display()))?;
+    let datacard = val.get("datacard").and_then(|v| v.as_str()).map(String::from);
+    Ok((snap, datacard))
+}
+
+/// Locate and load any requested snapshot (`--snapshotName` / `--snapshotFile` / `-d *.snapshot.json` /
+/// `-d higgsCombine*.root` with companion `.snapshot.json`), returning `(datacard_path, Option<Snapshot>)`.
+fn resolve_snapshot_and_card(o: &Options) -> Result<(String, Option<Snapshot>), String> {
+    let want_snapshot = o.snapshot_file.is_some()
+        || !o.snapshot_name.is_empty()
+        || o.card.ends_with(".snapshot.json")
+        || o.card.ends_with(".root");
+    if !want_snapshot {
+        return Ok((o.card.clone(), None));
+    }
+    let snap_path = if let Some(file) = &o.snapshot_file {
+        PathBuf::from(file)
+    } else if o.card.ends_with(".snapshot.json") {
+        PathBuf::from(&o.card)
+    } else if o.card.ends_with(".root") {
+        snapshot_companion_path(Path::new(&o.card))
+    } else {
+        let mut candidates = vec![
+            snapshot_companion_path(Path::new(&o.card)),
+            PathBuf::from(&o.snapshot_name),
+            PathBuf::from(format!("{}.snapshot.json", o.snapshot_name)),
+            snapshot_companion_path(&file_name(o, &o.snapshot_name)),
+        ];
+        if o.name != "Test" {
+            let mut test_o = Options {
+                name: "Test".into(),
+                mass: o.mass,
+                toys: o.toys,
+                seed: o.seed,
+                keyword_values: o.keyword_values.clone(),
+                ..Default::default()
+            };
+            candidates.push(snapshot_companion_path(&file_name(&test_o, &o.snapshot_name)));
+            test_o.toys = 0;
+            test_o.seed = 123456;
+            candidates.push(snapshot_companion_path(&file_name(&test_o, &o.snapshot_name)));
+        }
+        let mut found = candidates.into_iter().find(|p| p.is_file());
+        if found.is_none() {
+            if let Ok(entries) = std::fs::read_dir(".") {
+                let mut paths: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".snapshot.json")))
+                    .collect();
+                paths.sort();
+                for p in paths {
+                    if let Ok((s, _)) = read_snapshot_with_datacard(&p) {
+                        if s.label == o.snapshot_name {
+                            found = Some(p);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        found.ok_or_else(|| {
+            format!(
+                "--snapshotName '{}': no matching .snapshot.json found (pass -d <file>.root, -d <file>.snapshot.json, or --snapshotFile <path>)",
+                o.snapshot_name
+            )
+        })?
+    };
+    let (snap, embedded_card) = read_snapshot_with_datacard(&snap_path)?;
+    if !o.snapshot_name.is_empty()
+        && !snap.label.is_empty()
+        && snap.label != o.snapshot_name
+        && Path::new(&o.snapshot_name) != snap_path
+    {
+        return Err(format!(
+            "--snapshotName '{}': snapshot {} has label '{}'",
+            o.snapshot_name,
+            snap_path.display(),
+            snap.label
+        ));
+    }
+    let card_path = if o.card.ends_with(".snapshot.json") || o.card.ends_with(".root") {
+        embedded_card.ok_or_else(|| {
+            format!(
+                "{}: snapshot does not record its source datacard; pass -d <card.txt> --snapshotFile {}",
+                snap_path.display(),
+                snap_path.display()
+            )
+        })?
+    } else {
+        o.card.clone()
+    };
+    Ok((card_path, Some(snap)))
+}
+
+/// Substitute `$KEY` (word-boundary terminated) and `${KEY}` macros in datacard text.
+fn substitute_keywords(text: &str, kvs: &[(String, String)]) -> String {
+    let mut out = text.to_string();
+    for (k, v) in kvs {
+        out = out.replace(&format!("${{{k}}}"), v);
+        let needle = format!("${k}");
+        let mut replaced = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(pos) = rest.find(&needle) {
+            replaced.push_str(&rest[..pos]);
+            let after = &rest[pos + needle.len()..];
+            let boundary = after
+                .chars()
+                .next()
+                .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+            if boundary {
+                replaced.push_str(v);
+            } else {
+                replaced.push_str(&needle);
+            }
+            rest = after;
+        }
+        replaced.push_str(rest);
+        out = replaced;
+    }
+    out
+}
+
+/// Read a datacard (applying any `--keyword-value` substitutions) and expand shapes into `(raw_card, expanded_card, model)`.
+fn load_card_with_keywords(
+    path: &str,
+    mass: &str,
+    kvs: &[(String, String)],
+) -> Result<(Datacard, Datacard, Model), String> {
+    let raw = if kvs.is_empty() {
+        crate::read(path).map_err(|e| e.to_string())?
+    } else {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        let substituted = substitute_keywords(&text, kvs);
+        crate::datacard::parse(path, &substituted).map_err(|e| e.to_string())?
+    };
+    if let Some((expanded, mc, extra)) = crate::shapes::expand(&raw, mass, &crate::quiet)? {
+        let model = Model::build(&expanded, Some(&mc), Some(extra))?;
+        return Ok((raw, expanded, model));
+    }
+    let model = Model::new(&raw, None)?;
+    Ok((raw.clone(), raw, model))
+}
+
+/// Map generic selector unknown-parameter errors back to the originating Combine CLI flag name.
+fn map_selector_err(err: String, o: &Options) -> String {
+    if let Some(name) = err.strip_prefix("unknown parameter '").and_then(|s| s.strip_suffix('\'')) {
+        if o.ranges.iter().any(|(k, _, _)| k == name) {
+            return format!("--setParameterRanges: no parameter {name}");
+        }
+        if o.set.iter().any(|(k, _)| k == name) {
+            return format!("--setParameters: no parameter {name}");
+        }
+        if o.float_parameters.iter().any(|expr| expr.split(',').any(|t| t.trim() == name)) {
+            return format!("--floatParameters: no parameter {name}");
+        }
+        if o.freeze.iter().any(|k| k == name) {
+            return format!("--freezeParameters: no parameter {name}");
+        }
+    }
+    err
+}
+
+/// The model of the run: with Combine `v11.1.0` (+ PR `#1209`) parameter configuration applied in exact
+/// precedence order, and with `OPTIMIZE_BOUNDS` stripping unfrozen non-POI Gaussian/BB bounds when `fits` is true.
+fn prepared(
+    card: &Datacard,
+    model: &Model,
+    o: &Options,
+    snapshot: Option<&Snapshot>,
+    fits: bool,
+) -> Result<Model, String> {
     let mut m = model.with_combine_ranges(card);
-    for (k, lo, hi) in o.ranges.iter().filter(|r| r.0 != m.poi) {
-        let at = parameter(&m, "--setParameterRanges", k)?;
-        m.bounds[at] = (*lo, *hi);
+    // Combine's workspace gives the default POI `r` creation range `[0, 20]` (or `[0, r_max]` from `param`).
+    let default_poi = m.primary_poi();
+    m.bounds[default_poi] = (0.0, m.r_max.unwrap_or(20.0));
+
+    let cfg = ParamConfig {
+        r_min: o.r_min,
+        r_max: o.r_max,
+        mass: Some(mh(o)),
+        snapshot: snapshot.cloned(),
+        override_snapshot_mass: o.override_snapshot_mass,
+        set_parameter_ranges: o.set_parameter_ranges_raw.clone(),
+        set_parameters: o.set_parameters_raw.clone(),
+        clamp_v10_3: false, // Combine v10.5.1+ PR #1209: strict error on out-of-range --setParameters
+        redefine_signal_pois: o.redefine_signal_pois.clone(),
+        float_parameters: o.float_parameters.clone(),
+        freeze_parameters: o.freeze_parameters_raw.clone(),
+        freeze_nuisance_groups: o.freeze_nuisance_groups.clone(),
+        freeze_with_attributes: o.freeze_with_attributes.clone(),
+        float_all_nuisances: o.float_all_nuisances,
+    };
+    apply_combine_v11_config(&mut m, &cfg).map_err(|e| map_selector_err(e, o))?;
+
+    if o.assign_flat_param_prior {
+        m.flat_param_prior = true;
+        m.validate_flat_param_prior()?;
     }
-    for (k, v) in &o.set {
-        let at = parameter(&m, "--setParameters", k)?;
-        m.initial[at] = v.clamp(m.bounds[at].0, m.bounds[at].1);
+
+    // Primary POI freeze rules: Significance, AsymptoticLimits and FitDiagnostics release the POI even if
+    // `--freezeParameters <poi>` was passed (matching Combine); MultiDimFit and GoodnessOfFit stop with a clear message.
+    let poi_idx = m.primary_poi();
+    if m.constant.contains(&poi_idx) {
+        if matches!(o.method.as_str(), "MultiDimFit" | "GoodnessOfFit") {
+            let instead = if o.method == "GoodnessOfFit" {
+                " (--fixedSignalStrength holds r in the fits of the test)"
+            } else {
+                ""
+            };
+            return Err(format!("{} with --freezeParameters {}: not supported yet{instead}", o.method, m.poi));
+        }
+        m.constant.retain(|&c| c != poi_idx);
     }
-    let mut frozen = vec![false; m.names.len()];
-    // (r is the methods' own: Significance, AsymptoticLimits and FitDiagnostics let it float whatever the command
-    // line holds, as Combine's do, and the others are stopped in `main`)
-    for k in o.freeze.iter().filter(|k| **k != m.poi) {
-        let at = parameter(&m, "--freezeParameters", k)?;
-        m.bounds[at] = (m.initial[at], m.initial[at]);
-        frozen[at] = true;
-    }
+
     if !fits {
         return Ok(m);
     }
-    // FitDiagnostics and MultiDimFit then take the range of every Gaussian nuisance that floats away, its own or
-    // the command line's, and that of the bins' parameters
-    let mut free = model.clone();
-    free.initial.clone_from(&m.initial);
-    for (k, &held) in frozen.iter().enumerate() {
-        if held || !free.is_gaussian_nuisance(k) {
-            free.bounds[k] = m.bounds[k];
+
+    // FitDiagnostics and MultiDimFit (`OPTIMIZE_BOUNDS`): strip bounds on unfrozen non-POI Gaussian nuisances
+    // and unfrozen merged Barlow-Beeston-lite bin parameters.
+    for k in 0..m.names.len() {
+        if !m.constant.contains(&k)
+            && !m.pois.contains(&k)
+            && !m.is_constraint_ignored(k)
+            && m.is_gaussian_nuisance(k)
+        {
+            m.bounds[k] = (f64::NEG_INFINITY, f64::INFINITY);
         }
     }
+    m.bb_range = None;
+    for b in 0..m.bins.len() {
+        if m.bb[b] && m.bb_frozen[b].is_none() {
+            m.bb_bounds[b] = None;
+        }
+    }
+
     // A range of one value is left to a parameter that keeps its range. Minuit holds one it has no error estimate
     // for, as a frozen one is held. One with an estimate (a constraint gives it) it takes for a parameter it can
-    // move, finds no second derivative for, and gives the fit up: "Fit failed." and "MultiDimFit failed" in Combine
-    for (k, &held) in frozen.iter().enumerate().take(free.names.len() - 1) {
-        let (lo, hi) = free.bounds[k];
-        if lo == hi && !held && !free.constant.contains(&k) && free.constraints.iter().any(|c| c.index == k) {
-            let name = &free.names[k];
+    // move, finds no second derivative for, and gives the fit up: "Fit failed." and "MultiDimFit failed" in Combine.
+    for k in 0..m.names.len() {
+        if m.pois.contains(&k) || m.constant.contains(&k) || m.is_constraint_ignored(k) {
+            continue;
+        }
+        let (lo, hi) = m.bounds[k];
+        if lo == hi && m.constraints.iter().any(|c| c.index == k) {
+            let name = &m.names[k];
             return Err(format!(
                 "{name} has a constraint and a range of one value, {lo}: the fit of Combine's {} fails with it. Hold the parameter instead: --setParameters {name}={lo} --freezeParameters {name}",
                 o.method
             ));
         }
     }
-    Ok(free)
+    Ok(m)
 }
 
 /// A parameter Combine would not fit: one that floats in `m` and that `--setParameterRanges` has left outside its
 /// range. Combine's variable stays there, and Minuit, which starts every parameter from its error estimate, gets a
 /// step of the wrong sign for one without an estimate: it holds the parameter at the middle of the range through
 /// the first fit and frees it in the next. A nuisance with a Gaussian constraint has an estimate (text2workspace
-/// gives it its width), and Minuit fits it in the range, as it is fitted here. r is the methods' own.
-///
-/// A range of one value holds a parameter that is at that value, as freezing it does. One that is elsewhere it holds
-/// too, by the same step, when the parameter has no estimate. A nuisance with a constraint is then neither held
-/// there nor fitted by Combine (with the background's lnN at 0 and `bk=0.5,0.5` its significance is 4.55754, where
-/// 5.10266 is that of bk held at 0.5 and 3.87398 that of bk fitted).
+/// gives it its width), and Minuit fits it in the range, as it is fitted here. POIs are handled separately.
 fn stranded(m: &Model) -> Result<(), String> {
-    let last = m.names.len() - 1;
-    for k in 0..last {
+    for k in 0..m.names.len() {
+        if m.pois.contains(&k) {
+            continue;
+        }
         let ((lo, hi), v) = (m.bounds[k], m.initial[k]);
         if m.constant.contains(&k) || (v >= lo && v <= hi) {
             continue;
         }
-        let (name, constrained) = (&m.names[k], m.constraints.iter().any(|c| c.index == k));
+        let constrained = !m.is_constraint_ignored(k) && m.constraints.iter().any(|c| c.index == k);
+        let name = &m.names[k];
         if lo < hi && !constrained {
             return Err(format!(
                 "{name} starts at {v}, outside the range given for it ({lo} to {hi}): Combine leaves it there, and its first fit then holds it at the middle of the range, {}, instead of fitting it. Give it a value in the range: --setParameters {name}=<value>",
@@ -718,29 +1093,183 @@ fn stranded(m: &Model) -> Result<(), String> {
 /// given, and a range of `--setParameterRanges`, which comes after, does not move it. `--setParameters r=` does, and
 /// so does a dataset's signal strength (`-t`); a param line on r gives it an error estimate, with which it is fitted.
 fn r_stranded(model: &Model, o: &Options) -> Result<(), String> {
-    let last = model.names.len() - 1;
-    if o.toys != 0 || o.set.iter().any(|(k, _)| *k == model.poi) || model.constraints.iter().any(|c| c.index == last) {
+    if o.toys != 0 || o.snapshot_loaded || !o.redefine_signal_pois.is_empty() {
         return Ok(());
     }
-    let (lo, hi) = r_range(model, o);
-    let middle = o.r_min.is_some() || o.r_max.is_some();
-    let v = if middle { 0.5 * (o.r_min.unwrap_or(0.0) + o.r_max.or(model.r_max).unwrap_or(20.0)) } else { 1.0 };
+    let poi_idx = model.primary_poi();
+    if !model.is_constraint_ignored(poi_idx) && model.constraints.iter().any(|c| c.index == poi_idx) {
+        return Ok(());
+    }
+    let (lo, hi) = model.bounds[poi_idx];
+    let v = model.initial[poi_idx];
     if v >= lo && v <= hi {
         return Ok(());
     }
+    let middle = o.r_min.is_some() || o.r_max.is_some();
     let why = if middle { " (the middle of the range --rMin and --rMax give)" } else { "" };
     Err(format!(
-        "r starts at {v}{why}, outside the range of --setParameterRanges ({lo} to {hi}): Combine leaves it there, and its first fit then holds r at the middle of that range, {}, instead of fitting it. Give r a value in the range: --setParameters r=<value>",
+        "{poi} starts at {v}{why}, outside the range of --setParameterRanges ({lo} to {hi}): Combine leaves it there, and its first fit then holds {poi} at the middle of that range, {}, instead of fitting it. Give {poi} a value in the range: --setParameters {poi}=<value>",
         0.5 * (lo + hi),
+        poi = model.poi,
         v = g(v, 6)
     ))
 }
 
-/// Combine's result file: `mH` with the mass as C's `%g` writes the float, and the seed when the run has toys or a
-/// seed of its own.
+/// Combine's result file: `mH` with the mass as C's `%g` writes the float, any `--keyword-value` pairs, and the
+/// seed when the run has toys or a seed of its own.
 fn file_name(o: &Options, method: &str) -> PathBuf {
+    let mut kws = String::new();
+    for (k, v) in &o.keyword_values {
+        kws.push_str(&format!("{k}{v}."));
+    }
     let seed = if o.toys > 0 || o.seed != 123456 { format!("{}.", o.seed) } else { String::new() };
-    PathBuf::from(format!("higgsCombine{}.{method}.mH{}.{seed}root", o.name, g(o.mass as f64, 6)))
+    PathBuf::from(format!("higgsCombine{}.{method}.mH{}.{kws}{seed}root", o.name, g(o.mass as f64, 6)))
+}
+
+/// Resolve `--trackParameters` / `--trackErrors` expressions via `selector`.
+/// Per Combine (`Combine.cc`), pattern selectors (`rgx{...}`, `var{...}`, `all`, `allConstrainedNuisances`)
+/// skip constant/frozen parameters, while explicit literal names are always retained.
+fn resolve_tracked(model: &Model, exprs: &[String], flag: &str) -> Result<Vec<ParamRef>, String> {
+    let mut out = Vec::new();
+    for expr in exprs {
+        for raw in split_top_level(expr, ',')? {
+            let token = raw.trim();
+            if token.is_empty() {
+                continue;
+            }
+            let is_pattern = token.starts_with("rgx{")
+                || token.starts_with("var{")
+                || token == "all"
+                || token == "allConstrainedNuisances";
+            let matched = selector::resolve_selector(model, token, SelectorScope::AllParams).map_err(|e| {
+                if let Some(name) = e.strip_prefix("unknown parameter '").and_then(|s| s.strip_suffix('\'')) {
+                    format!("{flag}: no parameter {name}")
+                } else {
+                    format!("{flag} {token}: {e}")
+                }
+            })?;
+            for p in matched {
+                if is_pattern && p.is_frozen(model) {
+                    continue;
+                }
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Evaluate tracked parameter values and errors at a fitted point.
+fn eval_tracked(model: &Model, fit_res: &FitResult, targets: &[ParamRef]) -> Vec<(f32, f32)> {
+    let need_bb = targets.iter().any(|p| matches!(p, ParamRef::BbBin(_)));
+    let (bb_x, bb_t, nu_b) = if need_bb {
+        let nu_c = model.cell_coeffs(&fit_res.point);
+        let nu_b = model.sum_by_bin(model.cell_yields(&fit_res.point).into_iter());
+        let (x, t) = model.bb_profile(&nu_c, &nu_b);
+        (x, t, nu_b)
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
+    targets
+        .iter()
+        .map(|&p| match p {
+            ParamRef::Param(k) => {
+                let val = fit_res.point[k] as f32;
+                let err = fit_res
+                    .names
+                    .iter()
+                    .position(|n| n == &model.names[k])
+                    .map_or(0.0, |pos| fit_res.errors[pos]) as f32;
+                (val, err)
+            }
+            ParamRef::BbBin(b) => {
+                let val = bb_x[b] as f32;
+                let err = if model.bb_frozen[b].is_some() {
+                    0.0
+                } else {
+                    let mu = (nu_b[b] + bb_t[b] * bb_x[b]).max(1e-12);
+                    (1.0 / (1.0 + model.n_obs[b] * bb_t[b] * bb_t[b] / (mu * mu)).sqrt()) as f32
+                };
+                (val, err)
+            }
+        })
+        .collect()
+}
+
+/// Append numeric `--keyword-value` branches and `trackedParam_*`/`trackedError_*` branches to a `limit` tree.
+fn append_extra_limit_branches(
+    tree: &mut Tree,
+    o: &Options,
+    model: &Model,
+    tracked_params: &[ParamRef],
+    tracked_errors: &[ParamRef],
+    param_rows: &[Vec<f32>],
+    error_rows: &[Vec<f32>],
+) {
+    let n_rows = tree.columns.first().map_or(0, |(_, c)| match c {
+        Column::F64(v) => v.len(),
+        Column::F32(v) => v.len(),
+        Column::I32(v) => v.len(),
+        _ => 0,
+    });
+    for (k, v) in &o.keyword_values {
+        if let Ok(num) = v.parse::<f32>() {
+            if num.is_finite() && !tree.columns.iter().any(|(name, _)| name == k) {
+                tree.columns.push((k.clone(), Column::F32(vec![num; n_rows])));
+            }
+        }
+    }
+    for (idx, p) in tracked_params.iter().enumerate() {
+        let col_name = format!("trackedParam_{}", p.name(model));
+        if !tree.columns.iter().any(|(name, _)| name == &col_name) {
+            let vals: Vec<f32> = param_rows.iter().map(|r| r[idx]).collect();
+            tree.columns.push((col_name, Column::F32(vals)));
+        }
+    }
+    for (idx, p) in tracked_errors.iter().enumerate() {
+        let col_name = format!("trackedError_{}", p.name(model));
+        if !tree.columns.iter().any(|(name, _)| name == &col_name) {
+            let vals: Vec<f32> = error_rows.iter().map(|r| r[idx]).collect();
+            tree.columns.push((col_name, Column::F32(vals)));
+        }
+    }
+}
+
+/// Helper to attach static (per-run) tracked parameter/error and keyword-value branches to a `limit` tree.
+fn finalize_limit_tree(
+    mut tree: Tree,
+    model: &Model,
+    o: &Options,
+    fit_result: Option<&FitResult>,
+) -> Result<Tree, String> {
+    let tracked_params = resolve_tracked(model, &o.track_parameters, "--trackParameters")?;
+    let tracked_errors = resolve_tracked(model, &o.track_errors, "--trackErrors")?;
+    let n_rows = tree.columns.first().map_or(0, |(_, c)| match c {
+        Column::F64(v) => v.len(),
+        Column::F32(v) => v.len(),
+        Column::I32(v) => v.len(),
+        _ => 0,
+    });
+    let mut param_rows = Vec::new();
+    let mut error_rows = Vec::new();
+    if !tracked_params.is_empty() || !tracked_errors.is_empty() {
+        let owned;
+        let fr = match fit_result {
+            Some(r) => r,
+            None => {
+                owned = fit(model, &[], None, &crate::quiet)?;
+                &owned
+            }
+        };
+        let pv: Vec<f32> = eval_tracked(model, fr, &tracked_params).into_iter().map(|(v, _)| v).collect();
+        let ev: Vec<f32> = eval_tracked(model, fr, &tracked_errors).into_iter().map(|(_, e)| e).collect();
+        param_rows = vec![pv; n_rows];
+        error_rows = vec![ev; n_rows];
+    }
+    append_extra_limit_branches(&mut tree, o, model, &tracked_params, &tracked_errors, &param_rows, &error_rows);
+    Ok(tree)
 }
 
 /// What `$MASS` stands for in the card's shapes lines: Combine hands the float to text2workspace.py as `%f`, which
@@ -828,7 +1357,7 @@ fn write_result(path: &Path, limit: Tree) -> Result<(), String> {
     write(path, vec![("toys", Ok(Directory::new()))], vec![limit])
 }
 
-fn asymptotic(model: &Model, o: &Options) -> Result<(), String> {
+fn asymptotic(model: &Model, o: &Options, card_path: &str) -> Result<(), String> {
     let observed = matches!(o.run.as_str(), "both" | "observed");
     let expected = matches!(o.run.as_str(), "both" | "blind" | "expected");
     // (Combine prints a number at any level: the end of a search that has found nothing. The level is a float:
@@ -860,10 +1389,10 @@ fn asymptotic(model: &Model, o: &Options) -> Result<(), String> {
     let observed = observed && o.run != "blind";
     let mut l = stats::limits(model, o.cl, prefit, observed, &crate::quiet)?;
     if let Some(mut limit) = l.observed {
-        let last = model.names.len() - 1;
-        let best = |m: &Model| -> Result<f64, String> { Ok(fit(m, &[], None, &crate::quiet)?.point[last]) };
+        let poi_idx = model.primary_poi();
+        let best = |m: &Model| -> Result<f64, String> { Ok(fit(m, &[], None, &crate::quiet)?.point[poi_idx]) };
         let at = |r: f64, top: f64| r >= top * (1.0 - 1e-6);
-        let (lo, top) = model.bounds[last];
+        let (lo, top) = model.bounds[poi_idx];
         let mut r = best(model)?;
         // Where Combine's own search for the observed limit ends (`AsymptoticLimits::runLimit`): it looks from the
         // best r to three of the errors its fit has for r beyond it, takes that end five times to its double, and
@@ -882,7 +1411,7 @@ fn asymptotic(model: &Model, o: &Options) -> Result<(), String> {
         }
         if at(r, top) && reached > top {
             let mut wide = model.clone();
-            wide.bounds[last].1 = reached;
+            wide.bounds[poi_idx].1 = reached;
             l.observed = stats::limits(&wide, o.cl, prefit, true, &crate::quiet)?.observed;
             limit = l.observed.unwrap_or(limit);
             r = best(&wide)?;
@@ -914,18 +1443,25 @@ fn asymptotic(model: &Model, o: &Options) -> Result<(), String> {
     let toy = if o.toys == -1 { -1 } else { 0 };
     let mut rows = Vec::new();
     if let Some(v) = l.observed {
-        println!("Observed Limit: r < {v:6.4}");
+        println!("Observed Limit: {} < {v:6.4}", model.poi);
     }
     if expected {
         for (q, v) in [0.025f32, 0.16, 0.5, 0.84, 0.975].iter().zip(&l.expected) {
-            println!("Expected {:4.1}%: r < {v:6.4}", q * 100.0);
+            println!("Expected {:4.1}%: {} < {v:6.4}", q * 100.0, model.poi);
             rows.push((*v, 0.0, toy, *q));
         }
     }
     if let Some(v) = l.observed {
         rows.push((v, 0.0, toy, -1.0));
     }
-    write_result(&file_name(o, "AsymptoticLimits"), limit_tree(&rows, mh(o), o.seed))
+    let root_path = file_name(o, "AsymptoticLimits");
+    let tree = finalize_limit_tree(limit_tree(&rows, mh(o), o.seed), model, o, None)?;
+    write_result(&root_path, tree)?;
+    if o.save_workspace {
+        let best_fit = fit(model, &[], None, &crate::quiet).ok();
+        save_workspace_snapshot(&root_path, card_path, model, best_fit.as_ref(), "AsymptoticLimits", mh(o))?;
+    }
+    Ok(())
 }
 
 /// The top of r's range when Combine's AsymptoticLimits comes to fit the data. Its search for the expected limits
@@ -942,7 +1478,8 @@ fn asymptotic(model: &Model, o: &Options) -> Result<(), String> {
 /// alone, the 2.5% limit is found at that "median", the 16% one has nowhere to go, and the range stays where the
 /// steps left it.)
 fn top_after_expected_search(asimov: &Model, o: &Options) -> Result<f64, String> {
-    let top = asimov.bounds[asimov.names.len() - 1].1;
+    let poi_idx = asimov.primary_poi();
+    let top = asimov.bounds[poi_idx].1;
     let mut reached = top;
     let mut p = stats::Profile::new(asimov);
     let nll0 = p.min_nll;
@@ -1028,7 +1565,7 @@ fn top_after_expected_search(asimov: &Model, o: &Options) -> Result<f64, String>
             }
             stepped.then_some(r)
         };
-        let bottom = asimov.bounds[asimov.names.len() - 1].0;
+        let bottom = asimov.bounds[poi_idx].0;
         let mut the_rest = || {
             let lowest = bisect(0.025, bottom, median)?;
             bisect(0.16, lowest, median)?;
@@ -1040,45 +1577,49 @@ fn top_after_expected_search(asimov: &Model, o: &Options) -> Result<f64, String>
     Ok(reached)
 }
 
-fn significance(model: &Model, o: &Options) -> Result<(), String> {
+fn significance(model: &Model, o: &Options, card_path: &str) -> Result<(), String> {
     if o.toys > 0 {
         return Err("Significance with -t N (N > 0) is not supported yet".into());
     }
+    let mut m = model.clone();
+    if o.redefine_signal_pois.is_empty() && !o.snapshot_loaded {
+        let poi_idx = m.primary_poi();
+        m.bounds[poi_idx] = (0.0, m.r_max.unwrap_or(f64::INFINITY));
+    }
     let asimov = o.toys == -1;
-    let s = stats::significance(model, false, 0.0, &crate::quiet);
+    let s = stats::significance(&m, false, 0.0, &crate::quiet);
     println!("\n -- Significance -- ");
     println!("Significance: {}", g(s.significance, 6));
     let row = (s.significance, 0.0, if asimov { -1 } else { 0 }, -1.0);
-    write_result(&file_name(o, "Significance"), limit_tree(&[row], mh(o), o.seed))
-}
-
-/// r's range when a method starts: Combine's 0 to 20 or the range a param line on r gives it, then `--rMin` and
-/// `--rMax`, then the last `r=` of `--setParameterRanges`, which Combine applies after the two whatever the order on
-/// the command line.
-fn r_range(model: &Model, o: &Options) -> (f64, f64) {
-    match o.ranges.iter().rev().find(|r| r.0 == model.poi) {
-        Some(r) => (r.1, r.2),
-        None => (o.r_min.unwrap_or(0.0), o.r_max.or(model.r_max).unwrap_or(20.0)),
+    let root_path = file_name(o, "Significance");
+    let tree = finalize_limit_tree(limit_tree(&[row], mh(o), o.seed), &m, o, None)?;
+    write_result(&root_path, tree)?;
+    if o.save_workspace {
+        let best_fit = fit(&m, &[], None, &crate::quiet).ok();
+        save_workspace_snapshot(&root_path, card_path, &m, best_fit.as_ref(), "Significance", mh(o))?;
     }
+    Ok(())
 }
 
-/// The signal strength a dataset is generated at (`-t`): `--expectSignal`, without it the r of `--setParameters`,
-/// and 0 with neither. A value outside r's range is moved to the range's nearer end, as RooFit moves the value
+/// The signal strength a dataset is generated at (`-t`): `--expectSignal`, without it the POI of `--setParameters`,
+/// and 0 with neither. A value outside the POI's range is moved to the range's nearer end, as RooFit moves the value
 /// Combine gives its variable: the dataset is then not the one asked for, and a line says so.
 fn generated_signal(model: &Model, o: &Options) -> f64 {
     let set = o.set.iter().rev().find(|(k, _)| *k == model.poi).map(|(_, v)| *v);
     let asked = o.expect_signal.or(set).unwrap_or(0.0);
-    let (lo, top) = r_range(model, o);
+    let (lo, top) = model.bounds[model.primary_poi()];
     let r = asked.clamp(lo, top);
     // (an end of the range is a float, and `--expectSignal 0.7` is at the top of `--rMax 0.7`, as it is in Combine,
     // which keeps both as floats)
     if r as f32 != asked as f32 {
         eprintln!(
-            "combine: a signal strength of {} is outside r's range, {} to {}: the dataset is generated at r = {}, as Combine's is (--rMax and --setParameterRanges r=lo,hi set the range)",
+            "combine: a signal strength of {} is outside {}'s range, {} to {}: the dataset is generated at {} = {}, as Combine's is (--rMax and --setParameterRanges r=lo,hi set the range)",
             // (the float Combine has, as short as it reads back: 20.000002 is outside a range that ends at 20)
             if (asked as f32).abs() < 1e9 { (asked as f32).to_string() } else { format!("{:e}", asked as f32) },
+            model.poi,
             g(lo, 6),
             g(top, 6),
+            model.poi,
             g(r, 6)
         );
     }
@@ -1101,26 +1642,31 @@ fn dataset(model: &Model, o: &Options) -> Result<Model, String> {
                 let gobs = o.toys_frequentist.then(|| {
                     let mut gobs = model.gobs.clone();
                     for k in model.constraints.iter().map(|c| c.index).chain(model.poisson.iter().copied()) {
-                        gobs[k] = model.initial[k].clamp(model.gobs_bounds[k].0, model.gobs_bounds[k].1);
+                        if !model.is_constraint_ignored(k) {
+                            gobs[k] = model.initial[k].clamp(model.gobs_bounds[k].0, model.gobs_bounds[k].1);
+                        }
                     }
                     gobs
                 });
                 return Ok(model.with_data(Some(model.bin_yields(&at, true)), gobs, None));
             }
             let (mut asimov, fitted) = stats::asimov_fitted(model, r)?;
-            let last = asimov.names.len() - 1;
-            asimov.initial[..last].copy_from_slice(&fitted.point[..last]);
+            for k in 0..asimov.names.len() {
+                if !asimov.pois.contains(&k) {
+                    asimov.initial[k] = fitted.point[k];
+                }
+            }
             Ok(asimov)
         }
         _ => Err(format!("{} with -t {}: not supported yet", o.method, o.toys)),
     }
 }
 
-/// Whether Combine's minimiser has nothing but r in a fit: there is no nuisance, or every one is held. The bins'
+/// Whether Combine's minimiser has nothing but the POI in a fit: there is no nuisance, or every one is held. The bins'
 /// MC-statistics parameters are not the minimiser's, which Combine minimises analytically, unless that is switched
 /// off (`--X-rtd MINIMIZER_no_analytic`). `fitted` are the names of the fit's free parameters.
 fn only_r_floats(model: &Model, o: &Options, fitted: &[String]) -> bool {
-    let bins = o.no_analytic && model.bb.contains(&true);
+    let bins = o.no_analytic && (0..model.bins.len()).any(|b| model.bb[b] && model.bb_frozen[b].is_none());
     !bins && !fitted.iter().any(|n| *n != model.poi && model.bounds[model.index(n)].0 < model.bounds[model.index(n)].1)
 }
 
@@ -1161,22 +1707,48 @@ fn interval_rise(o: &Options) -> f64 {
     }
 }
 
-/// Where the profile likelihood in r rises by `rise` on either side of its minimum (r >= 0), as distances from
-/// `r_hat`, the best fit they are quoted with. The crossings are looked for from the profile's own best fit, which
-/// is another r than `r_hat` when the likelihood is flat between them (two parameters that scale the same yield,
-/// one of them in a range): the distances are then those of the same two crossings.
+/// Where the profile likelihood in the primary POI rises by `rise` on either side of its minimum, as distances from
+/// `r_hat`, the best fit they are quoted with. Supports both default `r >= 0` and arbitrary bounded/unbounded single
+/// redefined POIs (`--redefineSignalPOIs`).
 fn r_interval(model: &Model, r_hat: f64, rise: f64) -> Result<(f64, f64), String> {
     let mut p = stats::Profile::new(model);
     let best = p.best_r;
     let below = |x: f64| (r_hat - x).max(0.0);
     let above = |x: f64| (x - r_hat).max(0.0);
     let mut f = |r: f64| p.q(r) - 2.0 * rise;
-    let lo = if best > 0.0 && f(0.0) > 0.0 { brentq(&mut f, 0.0, best, 1e-6, 1e-6, 100)? } else { 0.0 };
-    let top = model.bounds[model.names.len() - 1].1;
+    let (bottom, top) = model.bounds[model.primary_poi()];
+    let lo = if best <= bottom {
+        bottom
+    } else if bottom.is_finite() {
+        if f(bottom) > 0.0 {
+            brentq(&mut f, bottom, best, 1e-6, 1e-6, 100)?
+        } else {
+            bottom
+        }
+    } else {
+        let mut step = 0.5_f64.max(best.abs() * 0.5);
+        let mut low = best - step;
+        for _ in 0..60 {
+            if f(low) > 0.0 {
+                break;
+            }
+            step *= 2.0;
+            low = best - step;
+        }
+        if f(low) <= 0.0 {
+            low
+        } else {
+            brentq(&mut f, low, best, 1e-6, 1e-6, 100)?
+        }
+    };
     if best >= top {
         return Ok((below(lo), 0.0)); // at the range's end: nothing above it
     }
-    let mut hi = ((best * 1.5).max(best + 0.5)).min(top);
+    let mut hi = if top.is_finite() {
+        ((best * 1.5).max(best + 0.5)).min(top)
+    } else {
+        (best * 1.5).max(best + 0.5)
+    };
     for _ in 0..60 {
         if f(hi) > 0.0 || hi >= top {
             break;
@@ -1184,7 +1756,7 @@ fn r_interval(model: &Model, r_hat: f64, rise: f64) -> Result<(f64, f64), String
         hi = (best + (hi - best) * 2.0).min(top);
     }
     if f(hi) <= 0.0 {
-        return Ok((below(lo), above(top))); // no crossing inside the range: Combine reports the distance to its edge
+        return Ok((below(lo), above(if top.is_finite() { top } else { hi })));
     }
     let up = brentq(&mut f, best, hi, 1e-6, 1e-6, 100)?;
     Ok((below(lo), above(up)))
@@ -1269,14 +1841,14 @@ fn nuisance_columns(nuisances: &[Nuisance], m: &Model, values: Option<(&[f64], &
     b
 }
 
-/// The header of a fit tree: fit_status, r, rErr, rLoErr, rHiErr, numbadnll, nll_min and (s+b) nll_nll0.
-fn fit_header(status: i32, poi: (f64, f64, f64, f64), numbadnll: i32, nll_min: f64, nll_ratio: Option<f64>) -> Vec<(String, Column)> {
+/// The header of a fit tree: fit_status, `<poi>`, `<poi>Err`, `<poi>LoErr`, `<poi>HiErr`, numbadnll, nll_min and (s+b) nll_nll0.
+fn fit_header(poi_name: &str, status: i32, poi: (f64, f64, f64, f64), numbadnll: i32, nll_min: f64, nll_ratio: Option<f64>) -> Vec<(String, Column)> {
     let mut b: Vec<(String, Column)> = vec![
         ("fit_status".into(), Column::I32(vec![status])),
-        ("r".into(), Column::F64(vec![poi.0])),
-        ("rErr".into(), Column::F64(vec![poi.1])),
-        ("rLoErr".into(), Column::F64(vec![poi.2])),
-        ("rHiErr".into(), Column::F64(vec![poi.3])),
+        (poi_name.into(), Column::F64(vec![poi.0])),
+        (format!("{poi_name}Err"), Column::F64(vec![poi.1])),
+        (format!("{poi_name}LoErr"), Column::F64(vec![poi.2])),
+        (format!("{poi_name}HiErr"), Column::F64(vec![poi.3])),
         ("numbadnll".into(), Column::I32(vec![numbadnll])),
         ("nll_min".into(), Column::F64(vec![nll_min])),
     ];
@@ -1328,7 +1900,7 @@ fn with_header(mut header: Vec<(String, Column)>, nuisances: Vec<(String, Column
 
 /// One fit tree: the fit's status and every nuisance with its global observable.
 fn fit_tree(name: &str, model: &Model, nuisances: &[Nuisance], r: &FitResult, nll0: f64, poi: (f64, f64, f64, f64), nll_ratio: Option<f64>) -> Tree {
-    let header = fit_header(if r.converged { 0 } else { -1 }, poi, 0, r.nll - nll0, nll_ratio);
+    let header = fit_header(&model.poi, if r.converged { 0 } else { -1 }, poi, 0, r.nll - nll0, nll_ratio);
     // the Barlow-Beeston parameters, at their best values for this fit
     let (_, x) = model.expected(&r.point);
     Tree::new(name, with_header(header, nuisance_columns(nuisances, model, Some((&r.point, &x)))))
@@ -1338,7 +1910,7 @@ fn fit_tree(name: &str, model: &Model, nuisances: &[Nuisance], r: &FitResult, nl
 /// that fit, its errors 0, every nuisance and global observable -999. `nll_min` is -1 for a fit skipped
 /// (`--skipBOnlyFit`, `--skipSBFit`), and where the NLL ended for a fit in which nothing floats.
 fn unfitted_tree(name: &str, model: &Model, nuisances: &[Nuisance], r: f64, nll_min: f64, nll_ratio: Option<f64>) -> Tree {
-    let header = fit_header(-1, (r, 0.0, 0.0, 0.0), -1, nll_min, nll_ratio);
+    let header = fit_header(&model.poi, -1, (r, 0.0, 0.0, 0.0), -1, nll_min, nll_ratio);
     Tree::new(name, with_header(header, nuisance_columns(nuisances, model, None)))
 }
 
@@ -1507,25 +2079,23 @@ pub fn runaway_scan(model: &Model, fixed: &[(String, f64)], best: &FitResult) ->
             let mut all = fixed.to_vec();
             all.push((model.names[k].clone(), v));
             let f = fit(model, &all, Some(&best.point), &crate::quiet).ok()?;
-            (f.nll.is_finite() && f.nll < best.nll - 1e-3).then(|| (k, v, best.nll - f.nll, f.point))
+            (f.nll.is_finite() && f.nll < best.nll - 1e-3).then_some((k, v, best.nll - f.nll, f.point))
         })
         .collect();
     found.into_iter().max_by(|a, b| a.2.total_cmp(&b.2)).map(|f| (model.names[f.0].clone(), f.1, f.2, f.3))
 }
 
-/// r in its range (`r_range`) for the fits of a method, and starting inside it. (Limits and significance go beyond
-/// it, as Combine's do.) A range from above 0 is the grid's alone, which `main` sees to.
-fn with_r_range(model: &mut Model, o: &Options) {
-    let last = model.names.len() - 1;
-    let (lo, hi) = r_range(model, o);
-    model.bounds[last] = (lo, hi);
-    model.initial[last] = model.initial[last].clamp(lo, hi);
+/// Ensure the primary POI starts inside its effective range (`prepared` has already set `bounds[primary_poi]`).
+fn with_r_range(model: &mut Model, _o: &Options) {
+    let poi_idx = model.primary_poi();
+    let (lo, hi) = model.bounds[poi_idx];
+    model.initial[poi_idx] = model.initial[poi_idx].clamp(lo, hi);
 }
 
-fn fit_diagnostics(model: &Model, o: &Options) -> Result<(), String> {
+fn fit_diagnostics(model: &Model, raw_card: &Datacard, o: &Options, card_path: &str) -> Result<(), String> {
     let mut m = model.clone();
     with_r_range(&mut m, o);
-    let toys = if o.save_shapes && o.with_uncertainties { o.shape_toys } else { 0 };
+    let toys = if (o.save_shapes && o.with_uncertainties) || o.save_predictions_per_toy { o.shape_toys } else { 0 };
     // the second well autoMCStats can open: always looked for and reported; --deepest fits from it
     let b_only = [(m.poi.clone(), 0.0)];
     let local = fit(&m, &b_only, None, &crate::quiet)?;
@@ -1546,18 +2116,39 @@ fn fit_diagnostics(model: &Model, o: &Options) -> Result<(), String> {
     // (Minuit's covariance, from which Combine draws the uncertainties of the yields, is the fit's times twice
     // Minuit's error level; the covariance of the robust Hesse is its own)
     let drawn = if o.robust_hesse { 1.0 } else { 2.0 * minuit_level(o) };
-    let mut diag = crate::diagnostics::fit_diagnostics_scaled(&m, toys, o.seed as u64, o.skip_sb, o.robust_hesse, drawn, &crate::quiet)?;
+    let fd_opts = FitDiagnosticsOptions {
+        toys,
+        seed: o.seed as u64,
+        skip_sb: o.skip_sb,
+        robust_hesse: o.robust_hesse,
+        cov_scale: drawn,
+        do95: o.do95,
+        save_normalizations: o.save_normalizations,
+        save_predictions_per_toy: o.save_predictions_per_toy,
+        init_from_bonly: o.init_from_bonly,
+    };
+    let mut diag = diagnostics::fit_diagnostics_options(&m, &fd_opts, &crate::quiet)?;
     if o.deepest {
         // pre-fit means the card's nominal point, wherever the fit started
-        diag.prefit = crate::diagnostics::fit_diagnostics_with(&nominal_model, toys, o.seed as u64, true, false, &crate::quiet)?.prefit;
+        let mut pre_opts = fd_opts.clone();
+        pre_opts.skip_sb = true;
+        pre_opts.robust_hesse = false;
+        pre_opts.do95 = false;
+        let pre = diagnostics::fit_diagnostics_options(&nominal_model, &pre_opts, &crate::quiet)?;
+        diag.prefit = pre.prefit;
+        if o.save_normalizations {
+            diag.norm_prefit = pre.norm_prefit;
+        }
     }
     let m = nominal_model;
-    let card = crate::read(&o.card).map_err(|e| e.to_string())?;
-    let mut nuisances = tree_nuisances(&card, &m);
+    let mut nuisances = tree_nuisances(raw_card, &m);
     // Combine makes its pre-fit shapes when the card has a constrained nuisance, held or not
     let has_prefit = nuisances.iter().any(|n| n.constrained);
     for n in &mut nuisances {
-        n.frozen = o.freeze.contains(&n.name);
+        n.frozen = match n.param {
+            Param::Model(k) => m.constant.contains(&k),
+            Param::Bin(j) => m.bb_frozen[j].is_some(),
+        };
     }
     // nll_min is measured from where the run starts: the values of --setParameters, r = 0
     let nll0 = m.nll_prefit(&m.with_value(&m.initial, &m.poi, 0.0));
@@ -1576,18 +2167,18 @@ fn fit_diagnostics(model: &Model, o: &Options) -> Result<(), String> {
     println!("\n --- FitDiagnostics ---");
     let toy = if o.toys == -1 { -1 } else { 0 };
     let mut rows = Vec::new();
+    let poi_idx = m.primary_poi();
     if let Some(fs) = &diag.fit_s {
-        let last = m.names.len() - 1;
-        let r_hat = fs.result.point[last];
+        let r_hat = fs.result.point[poi_idx];
         // rErr: the error Minuit gives r in its range, from r's variance with what the fit holds at a bound held
         // there, or on a bound itself from the slope of the NLL
-        let sigma = crate::diagnostics::full_covariance(&m, &fs.result)[(last, last)].sqrt();
-        let slope = if fs.result.at_bound.contains(&m.poi) { Some(m.nll_and_grad(&fs.result.point).1[last]) } else { None };
+        let sigma = crate::diagnostics::full_covariance(&m, &fs.result)[(poi_idx, poi_idx)].sqrt();
+        let slope = if fs.result.at_bound.contains(&m.poi) { Some(m.nll_and_grad(&fs.result.point).1[poi_idx]) } else { None };
         // (--robustHesse gives r the error of its own covariance, on a bound too, without Minuit's transformation)
         let r_err = match fs.result.names.iter().position(|n| *n == m.poi) {
             None => 0.0,
             Some(at) if o.robust_hesse => fs.result.errors[at],
-            Some(_) => minuit_error(r_hat, m.bounds[last], sigma, slope, minuit_level(o)),
+            Some(_) => minuit_error(r_hat, m.bounds[poi_idx], sigma, slope, minuit_level(o)),
         };
         // Combine's robust Hesse puts a fit result of its own in the place of the fit's, and that one has no
         // interval of r: FitDiagnostics then reports the distances to the ends of r's range. So it does where the
@@ -1595,24 +2186,77 @@ fn fit_diagnostics(model: &Model, o: &Options) -> Result<(), String> {
         let unfound = o.robust_fit && only_r_floats(&m, o, &fs.result.names);
         let (lo, hi) = if o.robust_hesse {
             eprintln!("combine: --robustHesse: r's interval is the distance to each end of its range, as Combine's is then (its robust Hesse result has no interval); run without --robustHesse for the 68% interval");
-            (r_hat - m.bounds[last].0, m.bounds[last].1 - r_hat)
+            (r_hat - m.bounds[poi_idx].0, m.bounds[poi_idx].1 - r_hat)
         } else if unfound {
             eprintln!("{ROBUST_FIT_UNFOUND}");
-            (r_hat - m.bounds[last].0, m.bounds[last].1 - r_hat)
+            (r_hat - m.bounds[poi_idx].0, m.bounds[poi_idx].1 - r_hat)
         } else {
             r_interval(&m, r_hat, interval_rise(o))?
         };
-        println!("Best fit r: {}  {}/+{}  (68% CL)", g(r_hat, 6), g(-lo, 6), g(hi, 6));
+        println!("Best fit {}: {}  {}/+{}  (68% CL)", m.poi, g(r_hat, 6), g(-lo, 6), g(hi, 6));
+        let bounds_95 = if o.do95 {
+            let (lo95, hi95) = if o.robust_hesse || unfound {
+                (r_hat - m.bounds[poi_idx].0, m.bounds[poi_idx].1 - r_hat)
+            } else if let (Some(a), Some(b)) = (diag.r_err_95_lo, diag.r_err_95_hi) {
+                (a, b)
+            } else {
+                r_interval(&m, r_hat, diagnostics::delta_nll_95())?
+            };
+            println!("Best fit {}: {}  {}/+{}  (95% CL)", m.poi, g(r_hat, 6), g(-lo95, 6), g(hi95, 6));
+            Some((lo95, hi95))
+        } else {
+            None
+        };
         // with the background-only fit skipped, Combine subtracts its unset NLL, -1
         let ratio = if o.skip_b { fs.result.nll - nll0 + 1.0 } else { fs.result.nll - fb.nll };
         trees.push(fit_tree("tree_fit_sb", &m, &nuisances, &fs.result, nll0, (r_hat, r_err, lo, hi), Some(ratio)));
         rows.push((r_hat, 0.0, toy, 0.5f32));
         rows.push((r_hat - lo, 0.0, toy, 0.16));
         rows.push((r_hat + hi, 0.0, toy, 0.84));
+        if let Some((lo95, hi95)) = bounds_95 {
+            rows.push((r_hat - lo95, 0.0, toy, 0.025));
+            rows.push((r_hat + hi95, 0.0, toy, 0.975));
+        }
         rows.push((r_hat, if o.robust_hesse || unfound { r_err } else { hi.max(lo).max(r_err) }, toy, -1.0));
     } else {
-        println!("Done with the background-only fit (r = 0)");
+        println!("Done with the background-only fit ({} = 0)", m.poi);
         trees.push(unfitted_tree("tree_fit_sb", &m, &nuisances, 1.0, -1.0, Some(-1.0)));
+    }
+    if o.save_normalizations {
+        let norms_path = PathBuf::from(format!("fitDiagnostics{}.norms.json", o.name));
+        let to_obj = |entries: &[diagnostics::NormEntry]| {
+            let mut map = serde_json::Map::new();
+            for e in entries {
+                map.insert(format!("{}/{}", e.channel, e.process), e.to_json());
+            }
+            serde_json::Value::Object(map)
+        };
+        let mut root_obj = serde_json::Map::new();
+        if let Some(np) = &diag.norm_prefit {
+            root_obj.insert("norm_prefit".into(), to_obj(np));
+        }
+        if let Some(nb) = &diag.norm_fit_b {
+            root_obj.insert("norm_fit_b".into(), to_obj(nb));
+        }
+        if let Some(ns) = &diag.norm_fit_s {
+            root_obj.insert("norm_fit_s".into(), to_obj(ns));
+        }
+        let text = serde_json::to_string_pretty(&serde_json::Value::Object(root_obj))
+            .map_err(|e| format!("{}: {e}", norms_path.display()))?;
+        std::fs::write(&norms_path, text + "\n").map_err(|e| format!("{}: {e}", norms_path.display()))?;
+        eprintln!(
+            "combine: --saveNormalizations: the norm_prefit, norm_fit_b and norm_fit_s sets are RooFit objects and are not written (--saveShapes writes each process's histogram, whose integral is its normalisation); wrote JSON summary to {}",
+            norms_path.display()
+        );
+    }
+    if o.save_predictions_per_toy {
+        if let Some(preds) = &diag.predictions_per_toy {
+            let preds_path = PathBuf::from(format!("fitDiagnostics{}.predictions_per_toy.json", o.name));
+            let text = serde_json::to_string_pretty(&preds.to_json())
+                .map_err(|e| format!("{}: {e}", preds_path.display()))?;
+            std::fs::write(&preds_path, text + "\n").map_err(|e| format!("{}: {e}", preds_path.display()))?;
+            println!("Saved per-toy predictions ({} toys) to {}", preds.fit_b.len(), preds_path.display());
+        }
     }
     // the pre-fit tree: every nuisance at its starting value. Without a nuisance Combine's has no branch, which
     // cannot be written: the file is then without the tree
@@ -1625,8 +2269,8 @@ fn fit_diagnostics(model: &Model, o: &Options) -> Result<(), String> {
     }
     let mut dirs = Vec::new();
     if o.save_shapes {
-        let channels = shape_channels(&card, &m);
-        if card.shapes.is_empty() {
+        let channels = shape_channels(raw_card, &m);
+        if raw_card.shapes.is_empty() {
             eprintln!("{}: a counting card (no shapes line): the shapes directories are empty, as Combine's. With a line `shapes * * FAKE` each channel is a shape of one bin.", o.card);
         }
         if has_prefit {
@@ -1642,56 +2286,146 @@ fn fit_diagnostics(model: &Model, o: &Options) -> Result<(), String> {
     // Combine's order: the directories, then the trees, the s+b fit's first
     trees.swap(0, 1);
     write(&PathBuf::from(format!("fitDiagnostics{}.root", o.name)), dirs, trees)?;
-    write_result(&file_name(o, "FitDiagnostics"), limit_tree(&rows, mh(o), o.seed))
+    let best_fit_ref = diag.fit_s.as_ref().map(|f| &f.result).unwrap_or(fb);
+    let mut lim_tree = limit_tree(&rows, mh(o), o.seed);
+    if o.save_nll {
+        let n_rows = rows.len();
+        lim_tree.columns.push(("nll".into(), Column::F32(vec![(best_fit_ref.nll - nll0) as f32; n_rows])));
+        lim_tree.columns.push(("nll0".into(), Column::F32(vec![nll0 as f32; n_rows])));
+    }
+    lim_tree = finalize_limit_tree(lim_tree, &m, o, Some(best_fit_ref))?;
+    let root_path = file_name(o, "FitDiagnostics");
+    write_result(&root_path, lim_tree)?;
+    if o.save_workspace {
+        save_workspace_snapshot(&root_path, card_path, &m, Some(best_fit_ref), &o.method, mh(o))?;
+    }
+    Ok(())
 }
 
-fn mdf_tree(rows: &[(f32, f32, f32)], o: &Options, toy: i32) -> Tree {
+fn mdf_tree(
+    rows: &[(f32, f32, f32)],
+    poi_name: &str,
+    o: &Options,
+    toy: i32,
+    save_nll: Option<(f32, f32)>,
+) -> Tree {
     let base: Vec<(f64, f64, i32, f32)> = rows.iter().map(|r| (0.0, 0.0, toy, r.2)).collect();
     let mut t = limit_tree(&base, mh(o), o.seed);
-    t.columns.push(("r".into(), Column::F32(rows.iter().map(|r| r.0).collect())));
+    t.columns.push((poi_name.into(), Column::F32(rows.iter().map(|r| r.0).collect())));
     t.columns.push(("deltaNLL".into(), Column::F32(rows.iter().map(|r| r.1).collect())));
+    if let Some((nll, nll0)) = save_nll {
+        t.columns.push(("nll".into(), Column::F32(vec![nll; rows.len()])));
+        t.columns.push(("nll0".into(), Column::F32(vec![nll0; rows.len()])));
+    }
     t
 }
 
-fn multidimfit(model: &Model, o: &Options) -> Result<(), String> {
+fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result<(), String> {
     r_stranded(model, o)?;
     let mut m = model.clone();
     with_r_range(&mut m, o);
+    let tracked_params = resolve_tracked(&m, &o.track_parameters, "--trackParameters")?;
+    let tracked_errors = resolve_tracked(&m, &o.track_errors, "--trackErrors")?;
+    let need_track = !tracked_params.is_empty() || !tracked_errors.is_empty();
     let toy = if o.toys == -1 { -1 } else { 0 };
+    let nll0 = m.nll_prefit(&m.initial);
     println!("Doing initial fit: ");
     let mut p = stats::Profile::new(&m);
     let best = p.best_r;
+    let nll_best = p.min_nll - nll0;
     let mut rows = vec![(best as f32, 0.0f32, -1.0f32)];
+    let mut param_rows: Vec<Vec<f32>> = Vec::new();
+    let mut error_rows: Vec<Vec<f32>> = Vec::new();
+    if need_track {
+        param_rows.push(eval_tracked(&m, &p.best, &tracked_params).into_iter().map(|(v, _)| v).collect());
+        error_rows.push(eval_tracked(&m, &p.best, &tracked_errors).into_iter().map(|(_, e)| e).collect());
+    }
+    let poi_name = m.poi.clone();
     match if o.algo.is_empty() { "none" } else { o.algo.as_str() } {
         "none" => {
             println!("\n --- MultiDimFit ---\nbest fit parameter values: ");
-            println!("   r :  {best:+8.3}");
+            println!("   {poi_name} :  {best:+8.3}");
         }
         "singles" => {
             let (lo, hi) = if o.robust_fit && only_r_floats(&m, o, &p.best.names) {
                 eprintln!("{ROBUST_FIT_UNFOUND}");
-                let (bottom, top) = m.bounds[m.index(&m.poi)];
+                let (bottom, top) = m.bounds[m.primary_poi()];
                 (best - bottom, top - best)
             } else {
                 r_interval(&m, best, interval_rise(o))?
             };
             println!("\n --- MultiDimFit ---\nbest fit parameter values and profile-likelihood uncertainties: ");
-            println!("   r :  {:+8.3}   {:+6.3}/{:+6.3} (68%)", best, -lo, hi);
+            println!("   {poi_name} :  {:+8.3}   {:+6.3}/{:+6.3} (68%)", best, -lo, hi);
             rows.push(((best - lo) as f32, 0.0, -0.32));
             rows.push(((best + hi) as f32, 0.0, 0.32));
+            if need_track {
+                for &x in &[best - lo, best + hi] {
+                    let res = fit(&m, &[(poi_name.clone(), x)], Some(&p.best.point), &crate::quiet)?;
+                    param_rows.push(eval_tracked(&m, &res, &tracked_params).into_iter().map(|(v, _)| v).collect());
+                    error_rows.push(eval_tracked(&m, &res, &tracked_errors).into_iter().map(|(_, e)| e).collect());
+                }
+            }
         }
         "grid" => {
-            // the points are in r's range, and so is the best fit they are measured from
-            let (a, b) = r_range(&m, o);
-            for i in 0..o.points {
-                let x = a + (i as f64 + 0.5) * (b - a) / o.points as f64;
-                let d = 0.5 * p.q(x);
-                rows.push((x as f32, d as f32, (2.0 * norm_sf((2.0 * d).max(0.0).sqrt())) as f32));
+            // the points are in the POI's range, and so is the best fit they are measured from
+            let (a, b) = m.bounds[m.primary_poi()];
+            if !a.is_finite() || !b.is_finite() {
+                return Err(format!(
+                    "MultiDimFit --algo grid requires finite bounds on POI '{poi_name}' (use --setParameterRanges {poi_name}=lo,hi)"
+                ));
+            }
+            let start = o.first_point.unwrap_or(0);
+            let end = o.last_point.map_or(o.points.saturating_sub(1), |last| last.min(o.points.saturating_sub(1)));
+            if o.points > 0 && start <= end {
+                let c = best.clamp(a, b);
+                let s_lo = (c - a).sqrt();
+                let s_hi = (b - c).sqrt();
+                let s_total = s_lo + s_hi;
+                let mut prev_pt = p.best.point.clone();
+                for i in start..=end {
+                    let u = if o.align_edges {
+                        if o.points <= 1 { 0.0 } else { i as f64 / (o.points - 1) as f64 }
+                    } else {
+                        (i as f64 + 0.5) / o.points as f64
+                    };
+                    let x = if o.square_dist_poi_step {
+                        let s = -s_lo + u * s_total;
+                        if s < 0.0 { c - s * s } else { c + s * s }
+                    } else {
+                        a + u * (b - a)
+                    };
+                    let d = if need_track {
+                        let fixed = [(poi_name.clone(), x)];
+                        let mut res = fit(&m, &fixed, Some(&prev_pt), &crate::quiet)?;
+                        let alt = fit(&m, &fixed, Some(&p.best.point), &crate::quiet)?;
+                        if alt.nll < res.nll {
+                            res = alt;
+                        }
+                        let d = (res.nll - p.min_nll).max(0.0);
+                        param_rows.push(eval_tracked(&m, &res, &tracked_params).into_iter().map(|(v, _)| v).collect());
+                        error_rows.push(eval_tracked(&m, &res, &tracked_errors).into_iter().map(|(_, e)| e).collect());
+                        prev_pt = res.point;
+                        d
+                    } else {
+                        0.5 * p.q(x)
+                    };
+                    rows.push((x as f32, d as f32, (2.0 * norm_sf((2.0 * d).max(0.0).sqrt())) as f32));
+                }
             }
         }
         other => return Err(format!("MultiDimFit --algo {other}: not supported yet (none, singles, grid)")),
     }
-    write_result(&file_name(o, "MultiDimFit"), mdf_tree(&rows, o, toy))
+    if o.save_nll {
+        println!("   nll0 = {}, nll = {}", g(nll0, 6), g(nll_best, 6));
+    }
+    let mut tree = mdf_tree(&rows, &poi_name, o, toy, o.save_nll.then_some((nll_best as f32, nll0 as f32)));
+    append_extra_limit_branches(&mut tree, o, &m, &tracked_params, &tracked_errors, &param_rows, &error_rows);
+    let root_path = file_name(o, "MultiDimFit");
+    write_result(&root_path, tree)?;
+    if o.save_workspace {
+        save_workspace_snapshot(&root_path, card_path, &m, Some(&p.best), "MultiDimFit", mh(o))?;
+    }
+    Ok(())
 }
 
 /// The saturated test statistic of a dataset: twice the NLL of the best fit above that of the saturated model, whose
@@ -1701,7 +2435,13 @@ fn multidimfit(model: &Model, o: &Options) -> Result<(), String> {
 /// `--fixedSignalStrength`) or its range ends before it. What a held parameter's constraint adds, it adds to both.
 fn saturated(m: &Model, fixed: &[(String, f64)]) -> Result<f64, String> {
     let f = fit(m, fixed, None, &crate::quiet)?;
-    let sat: f64 = m.n_obs.iter().map(|&n| if n > 0.0 { n - n * n.ln() } else { 0.0 }).sum();
+    let sat: f64 = m
+        .n_obs
+        .iter()
+        .enumerate()
+        .filter(|&(j, _)| !m.channel_mask[j])
+        .map(|(_, &n)| if n > 0.0 { n - n * n.ln() } else { 0.0 })
+        .sum();
     let nearest = |k: usize| {
         if let Some((_, v)) = fixed.iter().find(|(name, _)| *name == m.names[k]) {
             return *v;
@@ -1713,15 +2453,77 @@ fn saturated(m: &Model, fixed: &[(String, f64)]) -> Result<f64, String> {
     };
     let mut constraints = 0.0;
     for &k in &m.poisson {
+        if m.is_constraint_ignored(k) {
+            continue;
+        }
         let (g, v) = (m.gobs[k], nearest(k));
         constraints += if v > 0.0 { v - g * v.ln() } else { v };
     }
     for c in &m.constraints {
+        if m.is_constraint_ignored(c.index) {
+            continue;
+        }
         let d = nearest(c.index) - m.gobs[c.index];
         let sigma = if d >= 0.0 { c.sigma_up } else { c.sigma_down };
         constraints += 0.5 * (d / sigma).powi(2);
     }
+    for j in 0..m.bins.len() {
+        if m.bb[j] {
+            let x_sat = match m.bb_frozen[j] {
+                Some(v) => v,
+                None => {
+                    let (lo, hi) = m.bb_effective_bounds(j);
+                    m.bb_gobs[j].clamp(lo, hi)
+                }
+            };
+            constraints += 0.5 * (x_sat - m.bb_gobs[j]).powi(2);
+        }
+    }
     Ok(2.0 * (f.nll - sat - constraints))
+}
+
+/// Run the saturated Goodness-of-Fit test (observed + `toys` frequentist toys) and return a [`GofSummary`].
+pub fn saturated_gof(model: &Model, toys: usize, seed: u64, mass: f64) -> Result<GofSummary, String> {
+    let obs = saturated(model, &[])?;
+    let mut values = Vec::new();
+    if toys > 0 {
+        let held: Vec<bool> = (0..model.names.len()).map(|k| model.constant.contains(&k)).collect();
+        let base = fit(model, &[(model.poi.clone(), 0.0)], None, &crate::quiet)?;
+        let (mu, x) = model.expected(&base.point);
+        let point = base.point;
+        let toy_vals: Vec<Option<f64>> = (0..toys)
+            .into_par_iter()
+            .map(|i| {
+                let mut rng = Rng::new((seed << 20) ^ (i as u64 + 1));
+                let n: Vec<f64> = mu.iter().map(|&v| poisson(&mut rng, v)).collect();
+                let mut gobs = model.gobs.clone();
+                for c in model.constraints.iter().filter(|c| !held[c.index] && !model.is_constraint_ignored(c.index)) {
+                    let (lo, hi) = model.gobs_bounds[c.index];
+                    gobs[c.index] = within(lo, hi, false, || point[c.index] + rng.normal(0.0, 0.5 * (c.sigma_down + c.sigma_up)));
+                }
+                for &k in model.poisson.iter().filter(|&&k| !held[k] && !model.is_constraint_ignored(k)) {
+                    let (lo, hi) = model.gobs_bounds[k];
+                    gobs[k] = within(lo, hi, true, || poisson(&mut rng, point[k]));
+                }
+                let bb: Vec<f64> = (0..model.bins.len())
+                    .map(|j| {
+                        if !model.bb[j] {
+                            0.0
+                        } else if model.bb_frozen[j].is_some() {
+                            model.bb_gobs[j]
+                        } else {
+                            let (lo, hi) = model.bb_effective_bounds(j);
+                            within(lo, hi, false, || rng.normal(x[j], 1.0))
+                        }
+                    })
+                    .collect();
+                let toy = model.with_data(Some(n), Some(gobs), Some(bb));
+                saturated(&toy, &[]).ok()
+            })
+            .collect();
+        values = toy_vals.into_iter().flatten().collect();
+    }
+    Ok(GofSummary::new(mass, "saturated", obs, &values))
 }
 
 /// A draw inside lo..hi (the ends count with `closed`): drawn again while it is outside, and after 100,000 draws
@@ -1775,23 +2577,30 @@ fn poisson(rng: &mut Rng, mu: f64) -> f64 {
     }
 }
 
-fn goodness_of_fit(model: &Model, o: &Options) -> Result<(), String> {
+fn goodness_of_fit(model: &Model, o: &Options, card_path: &str) -> Result<(), String> {
     if o.algo != "saturated" {
         return Err(format!("GoodnessOfFit --algo {:?}: only saturated is supported yet", o.algo));
+    }
+    let fixed: Vec<(String, f64)> = o.fixed_signal.map(|r| vec![(model.poi.clone(), r)]).unwrap_or_default();
+    if fixed.is_empty() {
+        r_stranded(model, o)?;
     }
     // r stays in its range in these fits too
     let mut m = model.clone();
     with_r_range(&mut m, o);
     let model = &m;
-    let fixed: Vec<(String, f64)> = o.fixed_signal.map(|r| vec![(model.poi.clone(), r)]).unwrap_or_default();
-    if fixed.is_empty() {
-        r_stranded(model, o)?;
-    }
     if o.toys == 0 {
         let t = saturated(model, &fixed)?;
         println!("\n --- GoodnessOfFit --- ");
         println!("Best fit test statistic: {}", g(t, 6));
-        return write_result(&file_name(o, "GoodnessOfFit"), limit_tree(&[(t, 0.0, 0, -1.0)], mh(o), o.seed));
+        let root_path = file_name(o, "GoodnessOfFit");
+        let tree = finalize_limit_tree(limit_tree(&[(t, 0.0, 0, -1.0)], mh(o), o.seed), model, o, None)?;
+        write_result(&root_path, tree)?;
+        if o.save_workspace {
+            let best_fit = fit(model, &fixed, None, &crate::quiet).ok();
+            save_workspace_snapshot(&root_path, card_path, model, best_fit.as_ref(), "GoodnessOfFit", mh(o))?;
+        }
+        return Ok(());
     }
     if o.toys < 0 {
         return Err(format!("GoodnessOfFit with -t {}: not supported (the toys of the test are -t N, N above 0)", o.toys));
@@ -1804,7 +2613,7 @@ fn goodness_of_fit(model: &Model, o: &Options) -> Result<(), String> {
     // point and its global observables around the nuisances' values there. --fixedSignalStrength is for the fits of
     // the test statistic alone. A parameter the command line or the card holds is no nuisance of Combine's then,
     // and its observable is not drawn. Every toy has its own stream, so the result does not depend on threads
-    let held: Vec<bool> = (0..model.names.len()).map(|k| o.freeze.contains(&model.names[k]) || model.constant.contains(&k)).collect();
+    let held: Vec<bool> = (0..model.names.len()).map(|k| model.constant.contains(&k)).collect();
     let signal = generated_signal(model, o);
     let (point, mu, x) = if o.bypass_frequentist_fit {
         let at = model.with_value(&model.initial, &model.poi, signal);
@@ -1822,16 +2631,26 @@ fn goodness_of_fit(model: &Model, o: &Options) -> Result<(), String> {
             let n: Vec<f64> = mu.iter().map(|&v| poisson(&mut rng, v)).collect();
             // an observable is drawn within its range, as RooFit draws it: again until it is inside
             let mut gobs = model.gobs.clone();
-            for c in model.constraints.iter().filter(|c| !held[c.index]) {
+            for c in model.constraints.iter().filter(|c| !held[c.index] && !model.is_constraint_ignored(c.index)) {
                 let (lo, hi) = model.gobs_bounds[c.index];
                 gobs[c.index] = within(lo, hi, false, || point[c.index] + rng.normal(0.0, 0.5 * (c.sigma_down + c.sigma_up)));
             }
-            for &k in model.poisson.iter().filter(|&&k| !held[k]) {
+            for &k in model.poisson.iter().filter(|&&k| !held[k] && !model.is_constraint_ignored(k)) {
                 let (lo, hi) = model.gobs_bounds[k];
                 gobs[k] = within(lo, hi, true, || poisson(&mut rng, point[k]));
             }
-            let top = model.bb_range.unwrap_or(f64::INFINITY);
-            let bb: Vec<f64> = model.bb.iter().zip(&x).map(|(&on, &x)| if on { within(-top, top, false, || rng.normal(x, 1.0)) } else { 0.0 }).collect();
+            let bb: Vec<f64> = (0..model.bins.len())
+                .map(|j| {
+                    if !model.bb[j] {
+                        0.0
+                    } else if model.bb_frozen[j].is_some() {
+                        model.bb_gobs[j]
+                    } else {
+                        let (lo, hi) = model.bb_effective_bounds(j);
+                        within(lo, hi, false, || rng.normal(x[j], 1.0))
+                    }
+                })
+                .collect();
             let toy = model.with_data(Some(n), Some(gobs), Some(bb));
             saturated(&toy, &fixed).ok().map(|t| (t, 0.0, i as i32 + 1, -1.0f32))
         })
@@ -1840,7 +2659,14 @@ fn goodness_of_fit(model: &Model, o: &Options) -> Result<(), String> {
     let values: Vec<f64> = rows.iter().map(|r| r.0).collect();
     println!("\n --- GoodnessOfFit --- ");
     println!("{} toys; mean test statistic {}", values.len(), g(values.iter().sum::<f64>() / values.len().max(1) as f64, 6));
-    write_result(&file_name(o, "GoodnessOfFit"), limit_tree(&rows, mh(o), o.seed))
+    let root_path = file_name(o, "GoodnessOfFit");
+    let tree = finalize_limit_tree(limit_tree(&rows, mh(o), o.seed), model, o, None)?;
+    write_result(&root_path, tree)?;
+    if o.save_workspace {
+        let best_fit = fit(model, &fixed, None, &crate::quiet).ok();
+        save_workspace_snapshot(&root_path, card_path, model, best_fit.as_ref(), "GoodnessOfFit", mh(o))?;
+    }
+    Ok(())
 }
 
 /// What stops Combine where its method reads its own options, once the names of the minimisers are checked ("Error
@@ -1865,7 +2691,7 @@ fn unknown_to_the_method(o: &Options) -> Option<String> {
 
 /// Run a `combine` command line; returns the exit code.
 pub fn main(args: &[String]) -> Result<u8, String> {
-    let o = parse(args)?;
+    let mut o = parse(args)?;
     if o.help {
         println!("{USAGE}");
         return Ok(0);
@@ -1889,7 +2715,34 @@ pub fn main(args: &[String]) -> Result<u8, String> {
     if let Some(what) = &o.refused {
         return Err(what.clone());
     }
-    let (card, model) = crate::load(&o.card, &mass_text(&o), &crate::quiet)?;
+    // Wave 1 supports single-POI promotion via --redefineSignalPOIs; guard multi-POI cleanly for Wave 2.
+    let mut unique_redefined = Vec::new();
+    for item in &o.redefine_signal_pois {
+        for raw in item.split(',') {
+            let name = raw.trim();
+            if !name.is_empty() && !unique_redefined.iter().any(|p| p == name) {
+                unique_redefined.push(name.to_string());
+            }
+        }
+    }
+    if unique_redefined.len() > 1 {
+        return Err(format!(
+            "--redefineSignalPOIs {}: multi-POI ({} POIs) is not supported yet (Wave 1 supports a single redefined POI)",
+            unique_redefined.join(","),
+            unique_redefined.len()
+        ));
+    }
+
+    let (card_path, snapshot) = resolve_snapshot_and_card(&o)?;
+    if let Some(snap) = &snapshot {
+        o.snapshot_loaded = true;
+        if !o.override_snapshot_mass {
+            if let Some(sm) = snap.mass {
+                o.mass = sm as f32;
+            }
+        }
+    }
+    let (raw_card, card, model) = load_card_with_keywords(&card_path, &mass_text(&o), &o.keyword_values)?;
     let fits = matches!(o.method.as_str(), "FitDiagnostics" | "MaxLikelihoodFit" | "MultiDimFit");
     let fitted_asimov = o.toys == -1 && o.toys_frequentist && !o.bypass_frequentist_fit;
     if fitted_asimov && matches!(o.method.as_str(), "FitDiagnostics" | "MaxLikelihoodFit") {
@@ -1897,36 +2750,33 @@ pub fn main(args: &[String]) -> Result<u8, String> {
     }
     // Combine sets --rMin before --rMax, and RooFit takes a lower end above the upper end of the time for that upper
     // end: `--rMin 30 --rMax 40` is the range 20 to 40 (and `--rMin 20 --rMax 30` the one asked for)
-    let made = model.r_max.unwrap_or(20.0);
-    if let Some(low) = o.r_min.filter(|low| *low > made) {
-        return Err(format!(
-            "--rMin {low}: above the top of r's range when Combine sets it, {made} (--rMax comes after): Combine's range then starts at {made}. --setParameterRanges r={low},<top> gives the range, and --setParameters r=<value> a start in it",
-            low = g(low, 6)
-        ));
-    }
-    let (lo, hi) = r_range(&model, &o);
-    if lo == hi {
-        return Err(format!("r's range holds one value, {}: there is nothing to fit or to scan", g(lo, 6)));
-    }
-    // r from above 0: where a scan starts. A fit of r, and a dataset, with its range away from 0 are not Combine's
-    // anywhere else yet
-    if lo > 0.0 && !(o.method == "MultiDimFit" && o.algo == "grid") {
-        return Err(format!("a range of r from above 0 ({} to {}): not supported yet, but for the grid of MultiDimFit", g(lo, 6), g(hi, 6)));
-    }
-    // Combine's MultiDimFit and GoodnessOfFit leave a signal strength the command line holds where it is
-    if o.freeze.contains(&model.poi) && matches!(o.method.as_str(), "MultiDimFit" | "GoodnessOfFit") {
-        let instead = if o.method == "GoodnessOfFit" { " (--fixedSignalStrength holds r in the fits of the test)" } else { "" };
-        return Err(format!("{} with --freezeParameters {}: not supported yet{instead}", o.method, model.poi));
+    if unique_redefined.is_empty() && !o.snapshot_loaded {
+        let made = model.r_max.unwrap_or(20.0);
+        if let Some(low) = o.r_min.filter(|low| *low > made) {
+            return Err(format!(
+                "--rMin {low}: above the top of r's range when Combine sets it, {made} (--rMax comes after): Combine's range then starts at {made}. --setParameterRanges r={low},<top> gives the range, and --setParameters r=<value> a start in it",
+                low = g(low, 6)
+            ));
+        }
     }
     // Combine makes the dataset before the method runs, with the nuisances in the ranges they are made with; the
     // fits of FitDiagnostics and MultiDimFit then take the ranges away. The goodness of fit draws its own toys
-    let ranged = prepared(&card, &model, &o, false)?;
+    let ranged = prepared(&card, &model, &o, snapshot.as_ref(), false)?;
+    let (lo, hi) = ranged.bounds[ranged.primary_poi()];
+    if lo == hi {
+        return Err(format!("{}'s range holds one value, {}: there is nothing to fit or to scan", ranged.poi, g(lo, 6)));
+    }
+    // r from above 0: where a scan starts. A fit of r, and a dataset, with its range away from 0 are not Combine's
+    // anywhere else yet
+    if unique_redefined.is_empty() && !o.snapshot_loaded && lo > 0.0 && !(o.method == "MultiDimFit" && o.algo == "grid") {
+        return Err(format!("a range of r from above 0 ({} to {}): not supported yet, but for the grid of MultiDimFit", g(lo, 6), g(hi, 6)));
+    }
     if !fits || fitted_asimov {
         stranded(&ranged)?;
     }
     let data = if o.method == "GoodnessOfFit" && o.toys != 0 { ranged } else { dataset(&ranged, &o)? };
     let model = if fits {
-        let mut m = prepared(&card, &model, &o, true)?;
+        let mut m = prepared(&card, &model, &o, snapshot.as_ref(), true)?;
         stranded(&m)?;
         (m.n_obs, m.gobs, m.bb_gobs, m.initial) = (data.n_obs, data.gobs, data.bb_gobs, data.initial);
         m
@@ -1934,11 +2784,11 @@ pub fn main(args: &[String]) -> Result<u8, String> {
         data
     };
     match o.method.as_str() {
-        "AsymptoticLimits" => asymptotic(&model, &o)?,
-        "Significance" | "ProfileLikelihood" => significance(&model, &o)?,
-        "FitDiagnostics" | "MaxLikelihoodFit" => fit_diagnostics(&model, &o)?,
-        "MultiDimFit" => multidimfit(&model, &o)?,
-        _ => goodness_of_fit(&model, &o)?,
+        "AsymptoticLimits" => asymptotic(&model, &o, &card_path)?,
+        "Significance" | "ProfileLikelihood" => significance(&model, &o, &card_path)?,
+        "FitDiagnostics" | "MaxLikelihoodFit" => fit_diagnostics(&model, &raw_card, &o, &card_path)?,
+        "MultiDimFit" => multidimfit(&model, &o, &card_path)?,
+        _ => goodness_of_fit(&model, &o, &card_path)?,
     }
     Ok(0)
 }
