@@ -14,6 +14,7 @@
 //!
 //! Data uncertainty in the CSV is `TGraphAsymmErrors::GetErrorY` of Combine's data graph, i.e. sqrt((lo^2 + hi^2) / 2) of the 68% Garwood (Poisson) interval.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use nalgebra::DMatrix;
@@ -23,6 +24,17 @@ use statrs::distribution::{ChiSquared, ContinuousCDF};
 use crate::fit::{fit, FitResult, Rng};
 use crate::model::{Coefficients, Model};
 use crate::pyfmt::g;
+use crate::roots::brentq;
+
+/// Profile NLL rise corresponding to a 1D 68.27% CL interval (`0.5 * chi2_1^{-1}(0.6827) = 0.5`).
+pub const DELTA_NLL_68: f64 = 0.5;
+
+/// Profile NLL rise corresponding to a 1D 95% CL interval (`0.5 * chi2_1^{-1}(0.95) ≈ 1.92072941`).
+pub fn delta_nll_95() -> f64 {
+    0.5 * ChiSquared::new(1.0)
+        .expect("positive degrees of freedom")
+        .inverse_cdf(0.95)
+}
 
 /// d(yield of cell c) / d(parameter k): cells x parameters.
 pub fn jacobian(model: &Model, params: &[f64]) -> DMatrix<f64> {
@@ -156,6 +168,356 @@ impl Sum {
     }
 }
 
+/// One integrated normalization entry in `norm_prefit` / `norm_fit_b` / `norm_fit_s` (`--saveNormalizations`):
+/// the sum of a process's expected yields across all bins of its original channel, with correlated uncertainty.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NormEntry {
+    /// Original channel name (from `Model::channel_of`).
+    pub channel: String,
+    /// Process name.
+    pub process: String,
+    /// Whether this process is a signal process.
+    pub is_signal: bool,
+    /// Integrated yield across all bins of `channel` (including MC-stat shift).
+    pub value: f64,
+    /// Correlated uncertainty on `value` (from linear propagation or toy resampling).
+    pub error: f64,
+}
+
+impl NormEntry {
+    /// Serialize as JSON matching Combine's per-(channel, process) norm summary.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "channel": self.channel,
+            "process": self.process,
+            "is_signal": self.is_signal,
+            "value": self.value,
+            "error": self.error,
+        })
+    }
+}
+
+/// Process-by-process integrated yield covariance and correlation matrices within one original channel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChannelProcessCovariance {
+    /// Original channel name.
+    pub channel: String,
+    /// Processes present in `channel`, in first-seen datacard order.
+    pub processes: Vec<String>,
+    /// Process-by-process integrated yield covariance matrix (`n_proc x n_proc`).
+    pub covariance: Vec<Vec<f64>>,
+    /// Process-by-process integrated yield correlation matrix (`n_proc x n_proc`).
+    pub correlation: Vec<Vec<f64>>,
+}
+
+/// Predicted yields recorded for one toy draw (`--savePredictionsPerToy`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToyPrediction {
+    /// Zero-based toy index.
+    pub toy: usize,
+    /// Total expected yield in each bin (in `Model::bins` order) for this toy draw.
+    pub bin_totals: Vec<f64>,
+    /// Integrated yield per `(channel, process)` for this toy draw.
+    pub process_norms: Vec<(String, String, f64)>,
+}
+
+impl ToyPrediction {
+    /// Serialize as JSON.
+    pub fn to_json(&self) -> Value {
+        let mut norms = Map::new();
+        for (ch, proc_name, val) in &self.process_norms {
+            norms.insert(format!("{ch}/{proc_name}"), json!(val));
+        }
+        json!({
+            "toy": self.toy,
+            "bin_totals": self.bin_totals,
+            "process_norms": norms,
+        })
+    }
+}
+
+/// Per-toy prediction traces across prefit, background-only, and (optional) signal-plus-background fits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToyPredictions {
+    /// Per-toy traces around pre-fit parameters.
+    pub prefit: Vec<ToyPrediction>,
+    /// Per-toy traces around the B-only best fit.
+    pub fit_b: Vec<ToyPrediction>,
+    /// Per-toy traces around the S+B best fit (when S+B was not skipped).
+    pub fit_s: Option<Vec<ToyPrediction>>,
+}
+
+impl ToyPredictions {
+    /// Serialize as JSON.
+    pub fn to_json(&self) -> Value {
+        let mut out = Map::new();
+        out.insert(
+            "prefit".into(),
+            Value::Array(self.prefit.iter().map(ToyPrediction::to_json).collect()),
+        );
+        out.insert(
+            "fit_b".into(),
+            Value::Array(self.fit_b.iter().map(ToyPrediction::to_json).collect()),
+        );
+        if let Some(fs) = &self.fit_s {
+            out.insert(
+                "fit_s".into(),
+                Value::Array(fs.iter().map(ToyPrediction::to_json).collect()),
+            );
+        }
+        Value::Object(out)
+    }
+}
+
+/// Prior/constraint distribution kind for a nuisance parameter in [`NuisancesPrefitRes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NuisancePriorKind {
+    /// Symmetric Gaussian constraint (e.g. `lnN`, `shape`, symmetric `param`, Barlow-Beeston-lite `prop_bin*`).
+    Gaussian,
+    /// Bifurcated / asymmetric Gaussian constraint (`param mean -lo/+hi`).
+    AsymmetricGaussian,
+    /// Poisson / Gamma constraint (`gmN`, per-process MC-stat Poisson).
+    Poisson,
+    /// Flat / uniform nuisance (`lnU`, `shapeU`): bounded with uniform standard deviation `(hi - lo) / sqrt(12)`.
+    Flat,
+    /// Unconstrained free parameter (`rateParam` / `extArg` without a constraint).
+    Unconstrained,
+}
+
+impl NuisancePriorKind {
+    /// Stable string label for JSON serialization.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NuisancePriorKind::Gaussian => "Gaussian",
+            NuisancePriorKind::AsymmetricGaussian => "AsymmetricGaussian",
+            NuisancePriorKind::Poisson => "Poisson",
+            NuisancePriorKind::Flat => "Flat",
+            NuisancePriorKind::Unconstrained => "Unconstrained",
+        }
+    }
+}
+
+/// One parameter entry in [`NuisancesPrefitRes`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrefitNuisance {
+    /// Parameter name.
+    pub name: String,
+    /// Prior distribution kind.
+    pub kind: NuisancePriorKind,
+    /// Pre-fit central value / prior mean.
+    pub mean: f64,
+    /// Pre-fit symmetric uncertainty (prior standard deviation; never zeroed by flat nuisances).
+    pub error: f64,
+    /// Lower 1-sigma width.
+    pub sigma_down: f64,
+    /// Upper 1-sigma width.
+    pub sigma_up: f64,
+    /// Parameter bounds `(lo, hi)` (infinite where unbounded).
+    pub bounds: (f64, f64),
+    /// Whether the parameter carries a likelihood constraint term (`false` for `Flat` and `Unconstrained`).
+    pub constrained: bool,
+}
+
+impl PrefitNuisance {
+    /// Serialize as JSON (infinite bounds are represented as `null`).
+    pub fn to_json(&self) -> Value {
+        let bound = |v: f64| if v.is_finite() { json!(v) } else { Value::Null };
+        json!({
+            "name": self.name,
+            "kind": self.kind.as_str(),
+            "mean": self.mean,
+            "error": self.error,
+            "sigma_down": self.sigma_down,
+            "sigma_up": self.sigma_up,
+            "bounds": [bound(self.bounds.0), bound(self.bounds.1)],
+            "constrained": self.constrained,
+        })
+    }
+}
+
+/// Structured pre-fit nuisance summary (`nuisances_prefit_res` in Combine's `FitDiagnostics`).
+///
+/// Built analytically from the model's prior constraints so flat `lnU`/`shapeU` nuisances retain
+/// their uniform prior width `(hi - lo) / sqrt(12)` and never corrupt or zero constrained
+/// nuisances' uncertainties (matching Combine `main` commit `1b40285`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NuisancesPrefitRes {
+    /// Pre-fit nuisance parameters (non-constant, non-POI model parameters plus merged BB-lite parameters).
+    pub params: Vec<PrefitNuisance>,
+    /// Pre-fit prior covariance matrix (`params.len() x params.len()`, diagonal).
+    pub covariance: Vec<Vec<f64>>,
+}
+
+impl NuisancesPrefitRes {
+    /// Look up one pre-fit nuisance entry by name.
+    pub fn get(&self, name: &str) -> Option<&PrefitNuisance> {
+        self.params.iter().find(|p| p.name == name)
+    }
+
+    /// Names of all nuisances in order.
+    pub fn names(&self) -> Vec<&str> {
+        self.params.iter().map(|p| p.name.as_str()).collect()
+    }
+
+    /// Serialize as JSON.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "names": self.names(),
+            "params": self.params.iter().map(PrefitNuisance::to_json).collect::<Vec<_>>(),
+            "covariance": self.covariance,
+        })
+    }
+}
+
+/// The pre-fit diagonal prior covariance matrix over all model parameters (`Model::names`).
+///
+/// Gaussian constraints carry `((sigma_down + sigma_up) / 2)^2`, Poisson constraints carry
+/// `initial.max(1)`, flat nuisances (`lnU`/`shapeU`) carry `(hi - lo)^2 / 12`, and constant,
+/// unconstrained, and POI parameters carry `0`.
+pub fn prior_covariance(model: &Model) -> DMatrix<f64> {
+    let n = model.names.len();
+    let mut prior = DMatrix::zeros(n, n);
+    for c in &model.constraints {
+        if !model.constant.contains(&c.index) {
+            prior[(c.index, c.index)] = (0.5 * (c.sigma_down + c.sigma_up)).powi(2);
+        }
+    }
+    // a Poisson constraint's prior width: the square root of its mean
+    for &k in &model.poisson {
+        if !model.constant.contains(&k) {
+            prior[(k, k)] = model.initial[k].max(1.0);
+        }
+    }
+    // a flat nuisance (lnU, shapeU) is uniform over its range: a twelfth of the range squared
+    for k in (0..n).filter(|&k| model.is_flat(k) && !model.constant.contains(&k)) {
+        let (lo, hi) = model.bounds[k];
+        if lo.is_finite() && hi.is_finite() {
+            prior[(k, k)] = (hi - lo).powi(2) / 12.0;
+        }
+    }
+    prior
+}
+
+/// Build the structured pre-fit nuisance summary (`nuisances_prefit_res`) for `model`.
+///
+/// Includes every non-constant, non-POI parameter in `model.names` plus every merged
+/// Barlow-Beeston-lite `prop_bin<ch>_bin<idx>` parameter. Flat nuisances (`lnU`/`shapeU`)
+/// retain their exact uniform width `(hi - lo) / sqrt(12)` without zeroing any constrained
+/// nuisance's uncertainty.
+pub fn prefit_nuisance_summary(model: &Model) -> NuisancesPrefitRes {
+    let poi_idx = model.index(&model.poi);
+    let mut params = Vec::new();
+    for (k, name) in model.names.iter().enumerate() {
+        if k == poi_idx || model.constant.contains(&k) {
+            continue;
+        }
+        let bounds = model.bounds[k];
+        let entry = if let Some(c) = model.constraints.iter().find(|c| c.index == k) {
+            let error = 0.5 * (c.sigma_down + c.sigma_up);
+            let kind = if (c.sigma_down - c.sigma_up).abs() < 1e-12 {
+                NuisancePriorKind::Gaussian
+            } else {
+                NuisancePriorKind::AsymmetricGaussian
+            };
+            PrefitNuisance {
+                name: name.clone(),
+                kind,
+                mean: model.gobs[k],
+                error,
+                sigma_down: c.sigma_down,
+                sigma_up: c.sigma_up,
+                bounds,
+                constrained: true,
+            }
+        } else if model.poisson.contains(&k) {
+            let error = model.initial[k].max(1.0).sqrt();
+            PrefitNuisance {
+                name: name.clone(),
+                kind: NuisancePriorKind::Poisson,
+                mean: model.initial[k],
+                error,
+                sigma_down: error,
+                sigma_up: error,
+                bounds,
+                constrained: true,
+            }
+        } else if model.is_flat(k) {
+            let error = if bounds.0.is_finite() && bounds.1.is_finite() {
+                (bounds.1 - bounds.0) / 12.0_f64.sqrt()
+            } else {
+                0.0
+            };
+            PrefitNuisance {
+                name: name.clone(),
+                kind: NuisancePriorKind::Flat,
+                mean: model.initial[k],
+                error,
+                sigma_down: error,
+                sigma_up: error,
+                bounds,
+                constrained: false,
+            }
+        } else {
+            PrefitNuisance {
+                name: name.clone(),
+                kind: NuisancePriorKind::Unconstrained,
+                mean: model.initial[k],
+                error: 0.0,
+                sigma_down: 0.0,
+                sigma_up: 0.0,
+                bounds,
+                constrained: false,
+            }
+        };
+        params.push(entry);
+    }
+    // Include merged Barlow-Beeston-lite parameters (`prop_bin<ch>_bin<idx>`), matching Combine.
+    let mut bin_in_ch: HashMap<&str, usize> = HashMap::new();
+    for (b, ch) in model.channel_of.iter().enumerate() {
+        let local_idx = bin_in_ch.entry(ch.as_str()).or_insert(0);
+        let idx = *local_idx;
+        *local_idx += 1;
+        if model.bb[b] {
+            let bounds = model
+                .bb_range
+                .map_or((f64::NEG_INFINITY, f64::INFINITY), |top| (-top, top));
+            params.push(PrefitNuisance {
+                name: format!("prop_bin{ch}_bin{idx}"),
+                kind: NuisancePriorKind::Gaussian,
+                mean: model.bb_gobs[b],
+                error: 1.0,
+                sigma_down: 1.0,
+                sigma_up: 1.0,
+                bounds,
+                constrained: true,
+            });
+        }
+    }
+    let m = params.len();
+    let mut covariance = vec![vec![0.0; m]; m];
+    for (i, p) in params.iter().enumerate() {
+        covariance[i][i] = p.error * p.error;
+    }
+    NuisancesPrefitRes { params, covariance }
+}
+
+/// Detailed yield output shared between `diagnostics` and `postfit_shapes`.
+#[derive(Debug, Clone)]
+pub(crate) struct DetailedYields {
+    pub yields: Yields,
+    pub norms: Vec<NormEntry>,
+    pub process_covariances: Vec<ChannelProcessCovariance>,
+    pub toy_predictions: Vec<ToyPrediction>,
+}
+
+/// What extra summaries [`yields_detailed`] should compute alongside `Yields`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct YieldExtras {
+    pub norms: bool,
+    pub process_covariances: bool,
+    pub toy_predictions: bool,
+}
+
 /// Per cell and per bin (background, signal, total) yields with uncertainties at `params`, from `cov` (the full
 /// parameter covariance, zero rows for fixed parameters). `toys` > 0: errors from that many parameter draws (seeded
 /// with `seed`) instead of linear propagation. `prefit`: the MC-stat parameters at 0 with width 1, and with `toys`
@@ -185,6 +547,23 @@ fn yields_scaled(
     prefit: bool,
     scale: f64,
 ) -> Result<Yields, String> {
+    Ok(yields_detailed(model, params, cov, toys, seed, prefit, scale, YieldExtras::default())?.yields)
+}
+
+/// Compute `Yields` together with optional correlated per-(channel, process) normalizations,
+/// per-channel process-by-process covariance/correlation matrices, and per-toy predictions from
+/// the exact same Jacobian or single shared toy resampling loop.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn yields_detailed(
+    model: &Model,
+    params: &[f64],
+    cov: &DMatrix<f64>,
+    toys: usize,
+    seed: u64,
+    prefit: bool,
+    scale: f64,
+    extras: YieldExtras,
+) -> Result<DetailedYields, String> {
     let nb = model.bins.len();
     let nu = model.cell_yields(params);
     let nu_b = model.sum_by_bin(nu.iter().copied());
@@ -213,11 +592,48 @@ fn yields_scaled(
     };
     let shares: Vec<Vec<f64>> = Sum::ALL.iter().map(|&w| share_of(w)).collect();
     // the bins of each bin's channel, in order
-    let mut of_channel: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    let mut channel_order: Vec<String> = Vec::new();
+    let mut of_channel: HashMap<&str, Vec<usize>> = HashMap::new();
     for (k, c) in model.channel_of.iter().enumerate() {
-        of_channel.entry(c.as_str()).or_default().push(k);
+        let entry = of_channel.entry(c.as_str()).or_insert_with(|| {
+            channel_order.push(c.clone());
+            Vec::new()
+        });
+        entry.push(k);
     }
     let channel_bins: Vec<Vec<usize>> = model.channel_of.iter().map(|c| of_channel[c.as_str()].clone()).collect();
+    // channel -> (channel, process) layout for integrated normalizations and process-by-process covariance
+    let need_norms = extras.norms || extras.process_covariances || extras.toy_predictions;
+    let mut norm_keys: Vec<(String, String, bool)> = Vec::new();
+    let mut norm_lookup: HashMap<(String, String), usize> = HashMap::new();
+    let mut cell_norm_idx: Vec<usize> = Vec::with_capacity(nu.len());
+    let mut channel_norm_indices: Vec<Vec<usize>> = vec![Vec::new(); channel_order.len()];
+    let ch_to_idx: HashMap<&str, usize> = channel_order
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| (c.as_str(), idx))
+        .collect();
+    if need_norms {
+        for (i, (_, proc_name)) in model.cells.iter().enumerate() {
+            let ch = &model.channel_of[model.cell_bin[i]];
+            let key = (ch.clone(), proc_name.clone());
+            let idx = *norm_lookup.entry(key).or_insert_with(|| {
+                let next = norm_keys.len();
+                norm_keys.push((ch.clone(), proc_name.clone(), model.is_signal[i]));
+                channel_norm_indices[ch_to_idx[ch.as_str()]].push(next);
+                next
+            });
+            cell_norm_idx.push(idx);
+        }
+    }
+    let n_norms = norm_keys.len();
+    let mut norm_central = vec![0.0; n_norms];
+    if need_norms {
+        for i in 0..nu.len() {
+            let b = model.cell_bin[i];
+            norm_central[cell_norm_idx[i]] += nu[i] + share[i] * shift[b];
+        }
+    }
     // the width of each bin's MC-stat parameter
     let s_x: Vec<f64> = (0..nb)
         .map(|b| {
@@ -243,23 +659,87 @@ fn yields_scaled(
         out
     };
 
+    let mut norm_err = vec![0.0; n_norms];
+    let mut proc_cov_mats: Vec<Vec<Vec<f64>>> = if extras.process_covariances {
+        channel_norm_indices
+            .iter()
+            .map(|idxs| vec![vec![0.0; idxs.len()]; idxs.len()])
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut toy_predictions: Vec<ToyPrediction> = Vec::new();
+
     let (cell_err, bin_err, total_covariance): (Vec<f64>, Vec<Vec<f64>>, Vec<Vec<f64>>) = if toys > 0 {
         let free: Vec<usize> = (0..cov.nrows()).filter(|&k| cov[(k, k)] > 0.0).collect();
-        let sub = DMatrix::from_fn(free.len(), free.len(), |r, c| {
-            cov[(free[r], free[c])] + if r == c { 1e-12 } else { 0.0 }
-        });
-        let l = sub
-            .cholesky()
-            .ok_or("toys: the covariance is not positive definite")?
-            .l();
+        let (l, is_lower) = if free.is_empty() {
+            (DMatrix::zeros(0, 0), true)
+        } else {
+            let sub = DMatrix::from_fn(free.len(), free.len(), |r, c| {
+                cov[(free[r], free[c])] + if r == c { 1e-12 } else { 0.0 }
+            });
+            if let Some(chol) = sub.clone().cholesky() {
+                (chol.l(), true)
+            } else {
+                // PSD eigendecomposition fallback for rank-deficient (e.g. Schur-conditioned) covariances.
+                let sym = (&sub + sub.transpose()) * 0.5;
+                let eig = sym.symmetric_eigen();
+                let max_ev = eig
+                    .eigenvalues
+                    .iter()
+                    .copied()
+                    .fold(0.0_f64, f64::max);
+                let min_ev = eig
+                    .eigenvalues
+                    .iter()
+                    .copied()
+                    .fold(f64::INFINITY, f64::min);
+                if min_ev < -1e-6 * max_ev.max(1.0) {
+                    return Err("toys: the covariance is not positive definite".into());
+                }
+                let m = free.len();
+                let mut factor = DMatrix::zeros(m, m);
+                for c in 0..m {
+                    let s = eig.eigenvalues[c].max(0.0).sqrt();
+                    for r in 0..m {
+                        factor[(r, c)] = eig.eigenvectors[(r, c)] * s;
+                    }
+                }
+                (factor, false)
+            }
+        };
         // Every draw has its own stream, and the draws are added up in a fixed order: in runs of `RUN` draws, each
         // run summed in order (the runs in parallel), then the runs one after the other. So the result depends neither
         // on the number of threads nor on how the work happens to be split among them.
         use rayon::prelude::*;
         const RUN: usize = 64;
-        // squared deviations per cell and per bin sum, and the products of the totals' deviations within each channel
-        type Squares = (Vec<f64>, Vec<Vec<f64>>, Vec<Vec<f64>>);
-        let zero = || -> Squares { (vec![0.0; nu.len()], vec![vec![0.0; nb]; 3], channel_bins.iter().map(|c| vec![0.0; c.len()]).collect()) };
+        // squared deviations per cell and per bin sum, bin-total covariance products,
+        // optional per-norm squared deviations, process-by-process covariance products, and toy predictions
+        type Squares = (
+            Vec<f64>,
+            Vec<Vec<f64>>,
+            Vec<Vec<f64>>,
+            Vec<f64>,
+            Vec<Vec<Vec<f64>>>,
+            Vec<ToyPrediction>,
+        );
+        let zero = || -> Squares {
+            (
+                vec![0.0; nu.len()],
+                vec![vec![0.0; nb]; 3],
+                channel_bins.iter().map(|c| vec![0.0; c.len()]).collect(),
+                if need_norms { vec![0.0; n_norms] } else { Vec::new() },
+                if extras.process_covariances {
+                    channel_norm_indices
+                        .iter()
+                        .map(|idxs| vec![vec![0.0; idxs.len()]; idxs.len()])
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+                Vec::new(),
+            )
+        };
         let add = |a: &mut Squares, b: &Squares| {
             a.0.iter_mut().zip(&b.0).for_each(|(x, y)| *x += y);
             for s in 0..3 {
@@ -268,6 +748,13 @@ fn yields_scaled(
             for (x, y) in a.2.iter_mut().zip(&b.2) {
                 x.iter_mut().zip(y).for_each(|(x, y)| *x += y);
             }
+            a.3.iter_mut().zip(&b.3).for_each(|(x, y)| *x += y);
+            for (cm_a, cm_b) in a.4.iter_mut().zip(&b.4) {
+                for (row_a, row_b) in cm_a.iter_mut().zip(cm_b) {
+                    row_a.iter_mut().zip(row_b).for_each(|(x, y)| *x += y);
+                }
+            }
+            a.5.extend(b.5.iter().cloned());
         };
         // Pre-fit, Combine draws each parameter from its constraint taken as a density of the parameter
         // (`FitDiagnostics::ToySampler`, the nuisance pdf's `generate`). For a Gaussian constraint that is the normal
@@ -315,7 +802,11 @@ fn yields_scaled(
             let mut p = params.to_vec();
             let mut deviation = vec![0.0; free.len()];
             for (r, &k) in free.iter().enumerate() {
-                deviation[r] = (0..=r).map(|c| l[(r, c)] * z[c]).sum::<f64>();
+                deviation[r] = if is_lower {
+                    (0..=r).map(|c| l[(r, c)] * z[c]).sum::<f64>()
+                } else {
+                    (0..free.len()).map(|c| l[(r, c)] * z[c]).sum::<f64>()
+                };
                 let (lo, hi) = model.bounds[k];
                 p[k] = (centre[k] + deviation[r]).clamp(lo, hi);
             }
@@ -354,12 +845,13 @@ fn yields_scaled(
                 let b = model.cell_bin[i];
                 if model.bb[b] && t_t[b] > 0.0 { (model.rel_err[i] * coeff_t[i] / t_t[b]).powi(2) } else { 0.0 }
             };
-            let (mut one_cell, mut one, mut products) = zero();
+            let (mut one_cell, mut one, mut products, mut one_norm_sq, mut one_proc_cov, mut one_preds) = zero();
             for i in 0..nu.len() {
                 let b = model.cell_bin[i];
                 one_cell[i] = (nt[i] + share_t(i) * shift_t[b] - nu[i] - share[i] * shift[b]).powi(2);
             }
             let mut total_dev = vec![0.0; nb];
+            let mut total_toy_vals = if extras.toy_predictions { vec![0.0; nb] } else { Vec::new() };
             for (s, which) in Sum::ALL.iter().enumerate() {
                 let (mut toy_sum, mut central, mut toy_share) = (vec![0.0; nb], vec![0.0; nb], vec![0.0; nb]);
                 for i in 0..nu.len() {
@@ -370,10 +862,14 @@ fn yields_scaled(
                     }
                 }
                 for b in 0..nb {
-                    let dev = toy_sum[b] + toy_share[b] * shift_t[b] - central[b] - shares[s][b] * shift[b];
+                    let toy_val = toy_sum[b] + toy_share[b] * shift_t[b];
+                    let dev = toy_val - central[b] - shares[s][b] * shift[b];
                     one[s][b] = dev.powi(2);
                     if *which == Sum::Total {
                         total_dev[b] = dev;
+                        if extras.toy_predictions {
+                            total_toy_vals[b] = toy_val;
+                        }
                     }
                 }
             }
@@ -384,7 +880,43 @@ fn yields_scaled(
                     products[b][k] = total_dev[b] * total_dev[c];
                 }
             }
-            (one_cell, one, products)
+            if need_norms {
+                let mut toy_norm = vec![0.0; n_norms];
+                for i in 0..nu.len() {
+                    let b = model.cell_bin[i];
+                    toy_norm[cell_norm_idx[i]] += nt[i] + share_t(i) * shift_t[b];
+                }
+                let norm_dev: Vec<f64> = toy_norm
+                    .iter()
+                    .zip(&norm_central)
+                    .map(|(v, c)| v - c)
+                    .collect();
+                for m in 0..n_norms {
+                    one_norm_sq[m] = norm_dev[m].powi(2);
+                }
+                if extras.process_covariances {
+                    for (ci, idxs) in channel_norm_indices.iter().enumerate() {
+                        for (a, &m1) in idxs.iter().enumerate() {
+                            for (b, &m2) in idxs.iter().enumerate() {
+                                one_proc_cov[ci][a][b] = norm_dev[m1] * norm_dev[m2];
+                            }
+                        }
+                    }
+                }
+                if extras.toy_predictions {
+                    let process_norms = norm_keys
+                        .iter()
+                        .zip(&toy_norm)
+                        .map(|((ch, proc_name, _), &val)| (ch.clone(), proc_name.clone(), val))
+                        .collect();
+                    one_preds.push(ToyPrediction {
+                        toy,
+                        bin_totals: total_toy_vals,
+                        process_norms,
+                    });
+                }
+            }
+            (one_cell, one, products, one_norm_sq, one_proc_cov, one_preds)
         };
         let runs: Vec<Squares> = (0..toys.div_ceil(RUN))
             .into_par_iter()
@@ -398,8 +930,20 @@ fn yields_scaled(
             .collect();
         let mut sum = zero();
         runs.iter().for_each(|run| add(&mut sum, run));
-        let (dev_cell, dev, products) = sum;
+        let (dev_cell, dev, products, dev_norm, dev_proc_cov, preds) = sum;
         let n = toys as f64;
+        if need_norms {
+            norm_err = dev_norm.iter().map(|d| (d / n).sqrt()).collect();
+        }
+        if extras.process_covariances {
+            proc_cov_mats = dev_proc_cov
+                .iter()
+                .map(|cm| cm.iter().map(|row| row.iter().map(|d| d / n).collect()).collect())
+                .collect();
+        }
+        if extras.toy_predictions {
+            toy_predictions = preds;
+        }
         (
             dev_cell.iter().map(|d| (d / n).sqrt()).collect(),
             dev.iter()
@@ -413,7 +957,9 @@ fn yields_scaled(
         let cell_err = (0..nu.len())
             .map(|i| {
                 let b = model.cell_bin[i];
-                (jc.row(i).dot(&j.row(i)) + (share[i] * t[b] * s_x[b]).powi(2)).sqrt()
+                (jc.row(i).dot(&j.row(i)) + (share[i] * t[b] * s_x[b]).powi(2))
+                    .max(0.0)
+                    .sqrt()
             })
             .collect();
         let mut total_covariance = Vec::new();
@@ -440,11 +986,71 @@ fn yields_scaled(
                 (0..nb)
                     .map(|b| {
                         let var = jbc.row(b).dot(&jb.row(b)) + mc(b);
-                        var.sqrt()
+                        var.max(0.0).sqrt()
                     })
                     .collect()
             })
             .collect();
+        if need_norms {
+            // Jacobian of each integrated (channel, process) yield across all bins of its channel
+            let mut jn = DMatrix::zeros(n_norms, model.names.len());
+            let mut bin_shares: Vec<Vec<(usize, f64)>> = vec![Vec::new(); nb];
+            for i in 0..nu.len() {
+                let m = cell_norm_idx[i];
+                let mut row = jn.row_mut(m);
+                row += j.row(i);
+                let b = model.cell_bin[i];
+                if model.bb[b] && share[i] > 0.0 && t[b] > 0.0 && s_x[b] > 0.0 {
+                    bin_shares[b].push((m, share[i]));
+                }
+            }
+            let jnc = &jn * cov;
+            if extras.process_covariances {
+                for (ci, idxs) in channel_norm_indices.iter().enumerate() {
+                    let k = idxs.len();
+                    let mut mat = vec![vec![0.0; k]; k];
+                    let mut pos_in_ch: HashMap<usize, usize> = HashMap::with_capacity(k);
+                    for (a, &m1) in idxs.iter().enumerate() {
+                        pos_in_ch.insert(m1, a);
+                        for (b, &m2) in idxs.iter().enumerate() {
+                            mat[a][b] = jnc.row(m1).dot(&jn.row(m2));
+                        }
+                    }
+                    // Shared per-bin BB-lite MC-stat variance across processes in the same bin
+                    for &bin in &of_channel[channel_order[ci].as_str()] {
+                        if model.bb[bin] && t[bin] > 0.0 && s_x[bin] > 0.0 {
+                            let mc_var = (t[bin] * s_x[bin]).powi(2);
+                            for &(m1, s1) in &bin_shares[bin] {
+                                let a = pos_in_ch[&m1];
+                                for &(m2, s2) in &bin_shares[bin] {
+                                    let b = pos_in_ch[&m2];
+                                    mat[a][b] += s1 * s2 * mc_var;
+                                }
+                            }
+                        }
+                    }
+                    for (a, &m1) in idxs.iter().enumerate() {
+                        norm_err[m1] = mat[a][a].max(0.0).sqrt();
+                    }
+                    proc_cov_mats[ci] = mat;
+                }
+            } else {
+                let mut mc_var_norm = vec![0.0; n_norms];
+                for b in 0..nb {
+                    if model.bb[b] && t[b] > 0.0 && s_x[b] > 0.0 {
+                        let mc_var = (t[b] * s_x[b]).powi(2);
+                        for &(m, s_share) in &bin_shares[b] {
+                            mc_var_norm[m] += s_share * s_share * mc_var;
+                        }
+                    }
+                }
+                for m in 0..n_norms {
+                    norm_err[m] = (jnc.row(m).dot(&jn.row(m)) + mc_var_norm[m])
+                        .max(0.0)
+                        .sqrt();
+                }
+            }
+        }
         (cell_err, bin_err, total_covariance)
     };
 
@@ -467,10 +1073,60 @@ fn yields_scaled(
             total: [values[2][b], bin_err[2][b]],
         })
         .collect();
-    Ok(Yields {
-        cells: nu.iter().zip(&cell_err).map(|(v, e)| [*v, *e]).collect(),
-        bins,
-        total_covariance,
+    let norms = if extras.norms || extras.process_covariances {
+        norm_keys
+            .iter()
+            .enumerate()
+            .map(|(m, (ch, proc_name, is_signal))| NormEntry {
+                channel: ch.clone(),
+                process: proc_name.clone(),
+                is_signal: *is_signal,
+                value: norm_central[m],
+                error: norm_err[m],
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let process_covariances = if extras.process_covariances {
+        channel_order
+            .iter()
+            .enumerate()
+            .map(|(ci, ch)| {
+                let idxs = &channel_norm_indices[ci];
+                let processes: Vec<String> = idxs.iter().map(|&m| norm_keys[m].1.clone()).collect();
+                let covariance = proc_cov_mats[ci].clone();
+                let k = processes.len();
+                let mut correlation = vec![vec![0.0; k]; k];
+                for a in 0..k {
+                    for b in 0..k {
+                        let va = covariance[a][a];
+                        let vb = covariance[b][b];
+                        if va > 0.0 && vb > 0.0 {
+                            correlation[a][b] = (covariance[a][b] / (va * vb).sqrt()).clamp(-1.0, 1.0);
+                        }
+                    }
+                }
+                ChannelProcessCovariance {
+                    channel: ch.clone(),
+                    processes,
+                    covariance,
+                    correlation,
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(DetailedYields {
+        yields: Yields {
+            cells: nu.iter().zip(&cell_err).map(|(v, e)| [*v, *e]).collect(),
+            bins,
+            total_covariance,
+        },
+        norms,
+        process_covariances,
+        toy_predictions,
     })
 }
 
@@ -543,6 +1199,45 @@ pub struct FitEntry {
     pub yields: Yields,
 }
 
+/// Configuration for [`fit_diagnostics_options`].
+#[derive(Debug, Clone)]
+pub struct FitDiagnosticsOptions {
+    /// Number of parameter draws for yield uncertainties (`0` = deterministic linear propagation).
+    pub toys: usize,
+    /// RNG seed for toy draws.
+    pub seed: u64,
+    /// Skip the signal-plus-background fit (`--skipSBFit`).
+    pub skip_sb: bool,
+    /// Apply RobustHesse covariance repair (`--robustHesse`).
+    pub robust_hesse: bool,
+    /// Scale factor applied to post-fit covariances (default `1.0`).
+    pub cov_scale: f64,
+    /// Compute 68% and 95% CL profile-likelihood intervals on the POI (`--do95`).
+    pub do95: bool,
+    /// Compute per-(channel, process) `norm_prefit`, `norm_fit_b`, `norm_fit_s` tables (`--saveNormalizations`).
+    pub save_normalizations: bool,
+    /// Record per-toy predicted bin totals and process normalizations (`--savePredictionsPerToy`).
+    pub save_predictions_per_toy: bool,
+    /// Initialize the S+B fit from the B-only best-fit nuisance parameters (`--initFromBonly`).
+    pub init_from_bonly: bool,
+}
+
+impl Default for FitDiagnosticsOptions {
+    fn default() -> Self {
+        Self {
+            toys: 0,
+            seed: 1,
+            skip_sb: false,
+            robust_hesse: false,
+            cov_scale: 1.0,
+            do95: false,
+            save_normalizations: false,
+            save_predictions_per_toy: false,
+            init_from_bonly: false,
+        }
+    }
+}
+
 /// Pre-fit, background-only and signal-plus-background results.
 #[derive(Debug, Clone)]
 pub struct Diagnostics {
@@ -558,6 +1253,26 @@ pub struct Diagnostics {
     pub fit_b: FitEntry,
     /// The signal-plus-background fit (r free, >= 0), unless skipped.
     pub fit_s: Option<FitEntry>,
+    /// 68% CL profile-likelihood lower error on the POI (`r_hat - r_lo_68`), when `do95` is enabled.
+    pub r_err_68_lo: Option<f64>,
+    /// 68% CL profile-likelihood upper error on the POI (`r_hi_68 - r_hat`), when `do95` is enabled.
+    pub r_err_68_hi: Option<f64>,
+    /// 95% CL profile-likelihood lower error on the POI (`r_hat - r_lo_95`), when `do95` is enabled.
+    pub r_err_95_lo: Option<f64>,
+    /// 95% CL profile-likelihood upper error on the POI (`r_hi_95 - r_hat`), when `do95` is enabled.
+    pub r_err_95_hi: Option<f64>,
+    /// Pre-fit per-(channel, process) integrated normalizations (`--saveNormalizations`).
+    pub norm_prefit: Option<Vec<NormEntry>>,
+    /// B-only post-fit per-(channel, process) integrated normalizations (`--saveNormalizations`).
+    pub norm_fit_b: Option<Vec<NormEntry>>,
+    /// S+B post-fit per-(channel, process) integrated normalizations (`--saveNormalizations`).
+    pub norm_fit_s: Option<Vec<NormEntry>>,
+    /// Per-toy predicted yields and normalizations (`--savePredictionsPerToy`).
+    pub predictions_per_toy: Option<ToyPredictions>,
+    /// Structured pre-fit nuisance means, uncertainties, and prior covariance (`nuisances_prefit_res`).
+    pub nuisances_prefit_res: Option<NuisancesPrefitRes>,
+    /// Whether the S+B fit was initialized from the B-only best-fit nuisance parameters (`--initFromBonly`).
+    pub initialized_from_bonly: bool,
 }
 
 impl Diagnostics {
@@ -587,6 +1302,32 @@ impl Diagnostics {
         out.insert("fit_b".into(), self.entry_json(&self.fit_b));
         if let Some(fs) = &self.fit_s {
             out.insert("fit_s".into(), self.entry_json(fs));
+        }
+        if let (Some(lo68), Some(hi68)) = (self.r_err_68_lo, self.r_err_68_hi) {
+            out.insert("r_err_68_lo".into(), json!(lo68));
+            out.insert("r_err_68_hi".into(), json!(hi68));
+        }
+        if let (Some(lo95), Some(hi95)) = (self.r_err_95_lo, self.r_err_95_hi) {
+            out.insert("r_err_95_lo".into(), json!(lo95));
+            out.insert("r_err_95_hi".into(), json!(hi95));
+        }
+        if let Some(norms) = &self.norm_prefit {
+            out.insert("norm_prefit".into(), norms_json(norms));
+        }
+        if let Some(norms) = &self.norm_fit_b {
+            out.insert("norm_fit_b".into(), norms_json(norms));
+        }
+        if let Some(norms) = &self.norm_fit_s {
+            out.insert("norm_fit_s".into(), norms_json(norms));
+        }
+        if let Some(preds) = &self.predictions_per_toy {
+            out.insert("predictions_per_toy".into(), preds.to_json());
+        }
+        if let Some(prefit_res) = &self.nuisances_prefit_res {
+            out.insert("nuisances_prefit_res".into(), prefit_res.to_json());
+        }
+        if self.initialized_from_bonly {
+            out.insert("initialized_from_bonly".into(), json!(true));
         }
         Value::Object(out)
     }
@@ -637,6 +1378,14 @@ impl Diagnostics {
     }
 }
 
+fn norms_json(norms: &[NormEntry]) -> Value {
+    let mut map = Map::new();
+    for entry in norms {
+        map.insert(format!("{}/{}", entry.channel, entry.process), entry.to_json());
+    }
+    Value::Object(map)
+}
+
 /// The fit's correlation matrix, rounded to 6 decimals: `{"names": [..], "matrix": [[..], ..]}`.
 fn correlation(res: &FitResult) -> Value {
     let n = res.names.len();
@@ -656,10 +1405,156 @@ fn correlation(res: &FitResult) -> Value {
     json!({"names": res.names, "matrix": matrix})
 }
 
-fn fit_entry(model: &Model, result: FitResult, toys: usize, seed: u64, scale: f64) -> Result<FitEntry, String> {
+/// Profile-likelihood crossing search in the POI (`Model::poi`) at a given `rise` in NLL
+/// (`DELTA_NLL_68 = 0.5` for 68% CL, `delta_nll_95() ≈ 1.92072941` for 95% CL).
+///
+/// Returns `(err_lo, err_hi)` — both non-negative magnitudes (`r_hat - r_lo`, `r_hi - r_hat`) —
+/// clamped to `model.bounds[poi]` if a bound is reached before the profile NLL rises by `rise`.
+pub fn profile_poi_interval(model: &Model, best: &FitResult, rise: f64) -> Result<(f64, f64), String> {
+    if !(rise.is_finite() && rise > 0.0) {
+        return Err(format!("profile_poi_interval: rise must be finite and positive, got {rise}"));
+    }
+    let poi = model.poi.clone();
+    if !best.names.iter().any(|n| n == &poi) {
+        return Ok((0.0, 0.0));
+    }
+    let k = model.index(&poi);
+    let x0 = best.point[k];
+    let (lo_bound, hi_bound) = model.bounds[k];
+    let mut scan = PoiProfile {
+        model,
+        name: poi,
+        k,
+        best,
+        solutions: vec![(x0, best.point.clone())],
+    };
+    let r_lo = scan.crossing(-1.0, rise, lo_bound, hi_bound)?;
+    let r_hi = scan.crossing(1.0, rise, lo_bound, hi_bound)?;
+    Ok(((x0 - r_lo).max(0.0), (r_hi - x0).max(0.0)))
+}
+
+struct PoiProfile<'a> {
+    model: &'a Model,
+    name: String,
+    k: usize,
+    best: &'a FitResult,
+    solutions: Vec<(f64, Vec<f64>)>,
+}
+
+impl<'a> PoiProfile<'a> {
+    fn at(&mut self, value: f64) -> FitResult {
+        let mut near = 0;
+        for (i, (x, _)) in self.solutions.iter().enumerate() {
+            if (x - value).abs() < (self.solutions[near].0 - value).abs() {
+                near = i;
+            }
+        }
+        let fixed = [(self.name.clone(), value)];
+        let mut res = fit(
+            self.model,
+            &fixed,
+            Some(&self.solutions[near].1),
+            &crate::quiet,
+        )
+        .expect("the POI exists in the model");
+        if self.solutions[near].0 != self.best.point[self.k] {
+            let alt = fit(self.model, &fixed, Some(&self.best.point), &crate::quiet)
+                .expect("the POI exists in the model");
+            if alt.nll < res.nll {
+                res = alt;
+            }
+        }
+        if res.nll.is_finite() {
+            match self.solutions.iter_mut().find(|(x, _)| *x == value) {
+                Some(entry) => entry.1 = res.point.clone(),
+                None => self.solutions.push((value, res.point.clone())),
+            }
+        }
+        res
+    }
+
+    fn crossing(&mut self, direction: f64, rise: f64, lo: f64, hi: f64) -> Result<f64, String> {
+        let x0 = self.best.point[self.k];
+        if direction < 0.0 && x0 <= lo + 1e-12 {
+            return Ok(lo);
+        }
+        if direction > 0.0 && x0 >= hi - 1e-12 {
+            return Ok(hi);
+        }
+        let min_nll = self.best.nll;
+        let sigma = self
+            .best
+            .names
+            .iter()
+            .position(|n| n == &self.name)
+            .map(|i| self.best.errors[i])
+            .filter(|e| e.is_finite() && *e > 1e-6)
+            .unwrap_or(0.5);
+        let mut step = sigma * (2.0 * rise).sqrt().max(0.25);
+        let mut a = x0;
+        for _ in 0..50 {
+            let b = (x0 + direction * step).clamp(lo, hi);
+            let nll_b = self.at(b).nll;
+            if !nll_b.is_finite() {
+                // Stepped outside the finite-NLL domain: bisect back to a finite bracket.
+                let (mut fin, mut inf_pt) = (a, b);
+                let mut hi_fin = None;
+                for _ in 0..40 {
+                    let mid = 0.5 * (fin + inf_pt);
+                    let nm = self.at(mid).nll;
+                    if !nm.is_finite() {
+                        inf_pt = mid;
+                    } else if nm - min_nll - rise > 0.0 {
+                        hi_fin = Some(mid);
+                        break;
+                    } else {
+                        fin = mid;
+                    }
+                    if (inf_pt - fin).abs() <= 1e-7 * (1.0 + fin.abs()) {
+                        return Ok(fin);
+                    }
+                }
+                if let Some(end) = hi_fin {
+                    let mut f = |v: f64| {
+                        let n = self.at(v).nll;
+                        if n.is_finite() { n - min_nll - rise } else { 1e30 }
+                    };
+                    return brentq(&mut f, fin.min(end), fin.max(end), 1e-6, 1e-6, 100);
+                }
+                return Ok(fin);
+            }
+            if nll_b - min_nll - rise > 0.0 {
+                let mut f = |v: f64| {
+                    let n = self.at(v).nll;
+                    if n.is_finite() { n - min_nll - rise } else { 1e30 }
+                };
+                return brentq(&mut f, a.min(b), a.max(b), 1e-6, 1e-6, 100);
+            }
+            if (direction < 0.0 && b <= lo) || (direction > 0.0 && b >= hi) {
+                return Ok(b);
+            }
+            a = b;
+            step *= 2.0;
+        }
+        Ok(a)
+    }
+}
+
+fn fit_entry_detailed(
+    model: &Model,
+    result: FitResult,
+    toys: usize,
+    seed: u64,
+    scale: f64,
+    extras: YieldExtras,
+) -> Result<(FitEntry, DetailedYields), String> {
     let cov = full_covariance(model, &result) * scale;
-    let yields = yields_scaled(model, &result.point, &cov, toys, seed, false, scale)?;
-    Ok(FitEntry { result, yields })
+    let detail = yields_detailed(model, &result.point, &cov, toys, seed, false, scale, extras)?;
+    let entry = FitEntry {
+        result,
+        yields: detail.yields.clone(),
+    };
+    Ok((entry, detail))
 }
 
 /// Pre-fit, background-only and (unless `skip_sb`) signal-plus-background results. `toys` > 0: yield errors from
@@ -686,6 +1581,131 @@ pub fn fit_diagnostics_with(
     fit_diagnostics_scaled(model, toys, seed, skip_sb, robust, 1.0, log)
 }
 
+/// Full-featured `FitDiagnostics` supporting `--do95`, `--saveNormalizations`,
+/// `--savePredictionsPerToy`, `--initFromBonly`, `--robustHesse`, and structured
+/// `nuisances_prefit_res`.
+pub fn fit_diagnostics_options(
+    model: &Model,
+    options: &FitDiagnosticsOptions,
+    log: &dyn Fn(&str),
+) -> Result<Diagnostics, String> {
+    let poi = model.poi.clone();
+    let prior = prior_covariance(model);
+    let nuisances_prefit_res = Some(prefit_nuisance_summary(model));
+    let extras = YieldExtras {
+        norms: options.save_normalizations,
+        process_covariances: false,
+        toy_predictions: options.save_predictions_per_toy,
+    };
+    // pre-fit: the parameters where the model starts, r = 1 (Combine's `preFitValue`)
+    let prefit_detail = yields_detailed(
+        model,
+        &model.with_value(&model.initial, &poi, 1.0),
+        &prior,
+        options.toys,
+        options.seed,
+        true,
+        1.0,
+        extras,
+    )?;
+    log("background-only fit (r = 0):");
+    let mut fb = fit(model, &[(poi.clone(), 0.0)], None, log)?;
+    if options.robust_hesse {
+        crate::robust_hesse::apply(model, &mut fb, log);
+    }
+    let fb_point = fb.point.clone();
+    let (fit_b, fit_b_detail) = fit_entry_detailed(
+        model,
+        fb,
+        options.toys,
+        options.seed,
+        options.cov_scale,
+        extras,
+    )?;
+    let (fit_s, fit_s_detail) = if options.skip_sb {
+        (None, None)
+    } else {
+        let mut fs = if options.init_from_bonly {
+            log("signal-plus-background fit (r free, >= 0, initialized from B-only):");
+            let poi_idx = model.index(&poi);
+            let (lo, hi) = model.bounds[poi_idx];
+            let r_init = model.initial[poi_idx].clamp(lo, hi);
+            let start = model.with_value(&fb_point, &poi, r_init);
+            let first = fit(model, &[], Some(&start), log)?;
+            let alt = fit(model, &[], Some(&fb_point), &crate::quiet)?;
+            if alt.nll < first.nll { alt } else { first }
+        } else {
+            log("signal-plus-background fit (r free, >= 0):");
+            let fs = fit(model, &[], None, log)?;
+            let alt = fit(model, &[], Some(&fb_point), &crate::quiet)?;
+            if alt.nll < fs.nll { alt } else { fs }
+        };
+        if options.robust_hesse {
+            crate::robust_hesse::apply(model, &mut fs, log);
+        }
+        let (entry, detail) = fit_entry_detailed(
+            model,
+            fs,
+            options.toys,
+            options.seed,
+            options.cov_scale,
+            extras,
+        )?;
+        (Some(entry), Some(detail))
+    };
+
+    let (r_err_68_lo, r_err_68_hi, r_err_95_lo, r_err_95_hi) = if options.do95 {
+        if let Some(fs) = &fit_s {
+            let (lo68, hi68) = profile_poi_interval(model, &fs.result, DELTA_NLL_68)?;
+            let (lo95, hi95) = profile_poi_interval(model, &fs.result, delta_nll_95())?;
+            (Some(lo68), Some(hi68), Some(lo95), Some(hi95))
+        } else {
+            (None, None, None, None)
+        }
+    } else {
+        (None, None, None, None)
+    };
+
+    let (norm_prefit, norm_fit_b, norm_fit_s) = if options.save_normalizations {
+        (
+            Some(prefit_detail.norms),
+            Some(fit_b_detail.norms),
+            fit_s_detail.as_ref().map(|d| d.norms.clone()),
+        )
+    } else {
+        (None, None, None)
+    };
+
+    let predictions_per_toy = if options.save_predictions_per_toy {
+        Some(ToyPredictions {
+            prefit: prefit_detail.toy_predictions,
+            fit_b: fit_b_detail.toy_predictions,
+            fit_s: fit_s_detail.map(|d| d.toy_predictions),
+        })
+    } else {
+        None
+    };
+
+    Ok(Diagnostics {
+        bins: model.bins.clone(),
+        data: model.n_obs.clone(),
+        names: model.names.clone(),
+        prefit: prefit_detail.yields,
+        fit_b,
+        fit_s,
+        r_err_68_lo,
+        r_err_68_hi,
+        r_err_95_lo,
+        r_err_95_hi,
+        norm_prefit,
+        norm_fit_b,
+        norm_fit_s,
+        predictions_per_toy,
+        nuisances_prefit_res,
+        initialized_from_bonly: options.init_from_bonly,
+    })
+}
+
 /// `fit_diagnostics_with`, the uncertainties of the post-fit yields from each fit's covariance times `scale`. The
 /// covariance Combine draws from is Minuit's, the inverse of the Hessian times twice Minuit's error level: that
 /// level is 0.5 for a likelihood, and another where Combine's fit keeps the one `FitterAlgoBase` asks for
@@ -699,50 +1719,18 @@ pub(crate) fn fit_diagnostics_scaled(
     scale: f64,
     log: &dyn Fn(&str),
 ) -> Result<Diagnostics, String> {
-    let poi = model.poi.clone();
-    let n = model.names.len();
-    let mut prior = DMatrix::zeros(n, n);
-    for c in &model.constraints {
-        prior[(c.index, c.index)] = (0.5 * (c.sigma_down + c.sigma_up)).powi(2);
-    }
-    // a Poisson constraint's prior width: the square root of its mean
-    for &k in &model.poisson {
-        prior[(k, k)] = model.initial[k].max(1.0);
-    }
-    // a flat nuisance (lnU, shapeU) is uniform over its range: a twelfth of the range squared
-    for k in (0..n).filter(|&k| model.is_flat(k)) {
-        let (lo, hi) = model.bounds[k];
-        prior[(k, k)] = (hi - lo).powi(2) / 12.0;
-    }
-    // pre-fit: the parameters where the model starts, r = 1 (Combine's `preFitValue`)
-    let prefit = yields(model, &model.with_value(&model.initial, &poi, 1.0), &prior, toys, seed, true)?;
-    log("background-only fit (r = 0):");
-    let mut fb = fit(model, &[(poi.clone(), 0.0)], None, log)?;
-    if robust {
-        crate::robust_hesse::apply(model, &mut fb, log);
-    }
-    let fb_point = fb.point.clone();
-    let fit_b = fit_entry(model, fb, toys, seed, scale)?;
-    let fit_s = if skip_sb {
-        None
-    } else {
-        log("signal-plus-background fit (r free, >= 0):");
-        let fs = fit(model, &[], None, log)?;
-        let alt = fit(model, &[], Some(&fb_point), &crate::quiet)?;
-        let mut fs = if alt.nll < fs.nll { alt } else { fs };
-        if robust {
-            crate::robust_hesse::apply(model, &mut fs, log);
-        }
-        Some(fit_entry(model, fs, toys, seed, scale)?)
-    };
-    Ok(Diagnostics {
-        bins: model.bins.clone(),
-        data: model.n_obs.clone(),
-        names: model.names.clone(),
-        prefit,
-        fit_b,
-        fit_s,
-    })
+    fit_diagnostics_options(
+        model,
+        &FitDiagnosticsOptions {
+            toys,
+            seed,
+            skip_sb,
+            robust_hesse: robust,
+            cov_scale: scale,
+            ..FitDiagnosticsOptions::default()
+        },
+        log,
+    )
 }
 
 /// The pre/post-fit CSV files from the `which` fit (usually "fit_b"): `path`, and

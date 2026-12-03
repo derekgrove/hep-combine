@@ -1,20 +1,145 @@
-//! Read the histograms a datacard's `shapes` lines point to, for one-bin (counting) channels.
+//! Read the histograms a datacard's `shapes` lines point to: both 1D (`TH1*`) and 2D (`TH2*`) templates.
 //!
-//! Used for what the text card does not carry: the MC statistical error of each (bin, process), which
-//! autoMCStats needs.
+//! Used for template shapes, shape systematics (`shape`, `shapeN`, `shapeU`, `shape?`), physical bin-edge
+//! preservation, and the MC statistical error of each (bin, process) needed by `autoMCStats`.
 //!
 //! Rule matching follows Combine (`ShapeTools.py` `getShape`): an exact (process, channel) rule beats
 //! (*, channel), which beats (process, *), which beats (*, *). `$PROCESS`, `$CHANNEL` and `$MASS` are substituted.
-//! Multi-bin histograms are refused for now: the model here is one number per (bin, process).
+//! 2D histograms (`TH2*`) are flattened in Combine's deterministic `FastHisto2D` / `FastVerticalInterpHistPdf2D2`
+//! bin order (`ix` outer in `0..nx`, `iy` inner in `0..ny`, flat index `ix * ny + iy`), while preserving exact
+//! physical `x` and `y` bin edges in [`Expanded::bin_edges`].
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use hep_root::file::{latest_cycles, Key};
-use hep_root::{LocalFile, RootFile};
+use hep_root::{AnyHistogram, LocalFile, RootFile};
 
 use crate::datacard::{Datacard, ShapesLine};
 use crate::model::McErrors;
+
+/// Physical bin edges of a channel's histogram, preserved from the input ROOT file.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BinEdges {
+    /// 1D x-axis bin edges (`nbins + 1` monotonically increasing values).
+    OneD(Vec<f64>),
+    /// 2D x- and y-axis bin edges (`nx + 1` and `ny + 1` monotonically increasing values).
+    ///
+    /// Flattened bins follow Combine's `FastHisto2D` / `FastVerticalInterpHistPdf2D2` order:
+    /// outer `ix` in `0..nx`, inner `iy` in `0..ny` (`flat = ix * ny + iy`), reading ROOT bin `(ix + 1, iy + 1)`.
+    TwoD { x: Vec<f64>, y: Vec<f64> },
+}
+
+impl BinEdges {
+    /// Unit-width fallback edges `[0.0, 1.0, ..., nbins as f64]` for pure counting / `FAKE` channels.
+    pub fn counting(nbins: usize) -> Self {
+        let n = nbins.max(1);
+        BinEdges::OneD((0..=n).map(|i| i as f64).collect())
+    }
+
+    /// Total number of flattened bins (`nx` for 1D, `nx * ny` for 2D).
+    pub fn nbins(&self) -> usize {
+        match self {
+            BinEdges::OneD(x) => x.len().saturating_sub(1),
+            BinEdges::TwoD { x, y } => x.len().saturating_sub(1) * y.len().saturating_sub(1),
+        }
+    }
+
+    /// Bin counts along each axis: `(nx, None)` for 1D, `(nx, Some(ny))` for 2D.
+    pub fn dims(&self) -> (usize, Option<usize>) {
+        match self {
+            BinEdges::OneD(x) => (x.len().saturating_sub(1), None),
+            BinEdges::TwoD { x, y } => (x.len().saturating_sub(1), Some(y.len().saturating_sub(1))),
+        }
+    }
+
+    /// Whether these edges describe a 2D (`TH2*`) channel.
+    pub fn is_2d(&self) -> bool {
+        matches!(self, BinEdges::TwoD { .. })
+    }
+
+    /// The x-axis bin edges.
+    pub fn x_edges(&self) -> &[f64] {
+        match self {
+            BinEdges::OneD(x) | BinEdges::TwoD { x, .. } => x,
+        }
+    }
+
+    /// The y-axis bin edges for a 2D channel (`None` for 1D).
+    pub fn y_edges(&self) -> Option<&[f64]> {
+        match self {
+            BinEdges::OneD(_) => None,
+            BinEdges::TwoD { y, .. } => Some(y),
+        }
+    }
+
+    /// Flattened 0-based bin index for 2D coordinates `(ix, iy)` in `FastHisto2D` order (`ix * ny + iy`).
+    pub fn flat_index_2d(&self, ix: usize, iy: usize) -> Option<usize> {
+        let (nx, Some(ny)) = self.dims() else { return None };
+        (ix < nx && iy < ny).then_some(ix * ny + iy)
+    }
+
+    /// Convert an edge array (`nbins + 1` values) to a `hep_root::write::Axis`, using `Axis::Fixed`
+    /// when uniform edges reproduce every edge bit-for-bit and `Axis::Variable` otherwise.
+    pub fn to_hep_axis(edges: &[f64]) -> hep_root::write::Axis {
+        let n = edges.len().saturating_sub(1);
+        if n >= 1 {
+            let (min, max) = (edges[0], edges[n]);
+            let width = (max - min) / n as f64;
+            if (0..=n).all(|i| min + i as f64 * width == edges[i]) {
+                return hep_root::write::Axis::Fixed { bins: n, min, max };
+            }
+        }
+        hep_root::write::Axis::Variable(edges.to_vec())
+    }
+}
+
+/// Contents, errors and physical bin edges decoded from one 1D or 2D ROOT histogram.
+#[derive(Debug, Clone)]
+struct ReadHist {
+    values: Vec<f64>,
+    errors: Vec<f64>,
+    edges: BinEdges,
+}
+
+/// Extract flattened bin values, bin errors (`sqrt(fSumw2)` or `sqrt(|content|)`), and exact physical bin edges
+/// from a 1D (`TH1*`) or 2D (`TH2*`) histogram.
+fn extract_histogram(hist: AnyHistogram, path: &Path, key: &str) -> Result<ReadHist, String> {
+    match hist {
+        AnyHistogram::One(h) => {
+            let values = h.values().to_vec();
+            let errors = h.variances().iter().map(|v| v.sqrt()).collect();
+            let edges = BinEdges::OneD(h.x_axis.bin_edges());
+            Ok(ReadHist { values, errors, edges })
+        }
+        AnyHistogram::Two(h) => {
+            let (nx, ny) = (h.x_axis.bins, h.y_axis.bins);
+            let mut values = Vec::with_capacity(nx * ny);
+            let mut errors = Vec::with_capacity(nx * ny);
+            // Combine `FastTemplate::CopyValues(const TH2&)` / `FastHisto2D` order:
+            // outer ix in 0..nx, inner iy in 0..ny, flat index = ix * ny + iy.
+            for ix in 0..nx {
+                for iy in 0..ny {
+                    let cell = h
+                        .cell(ix + 1, iy + 1)
+                        .ok_or_else(|| format!("{}:{key}: out-of-range 2D bin ({}, {})", path.display(), ix + 1, iy + 1))?;
+                    values.push(h.contents[cell]);
+                    errors.push(h.variance(cell).sqrt());
+                }
+            }
+            let edges = BinEdges::TwoD {
+                x: h.x_axis.bin_edges(),
+                y: h.y_axis.bin_edges(),
+            };
+            Ok(ReadHist { values, errors, edges })
+        }
+        AnyHistogram::Three(h) => Err(format!(
+            "{}:{key}: 3D histograms ({}) are not supported yet",
+            path.display(),
+            h.class_name
+        )),
+    }
+}
 
 /// The shapes line that covers `process` in `channel`, by Combine's precedence.
 pub fn rule<'a>(card: &'a Datacard, process: &str, channel: &str) -> Option<&'a ShapesLine> {
@@ -103,16 +228,17 @@ pub fn read_cells(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<McE
         };
         let h = opened
             .file
-            .histogram(k)
+            .any_histogram(k)
             .map_err(|e| format!("{}:{key}: {e}", path.display()))?;
-        if h.bins != 1 {
+        let rh = extract_histogram(h, &path, &key)?;
+        if rh.values.len() != 1 {
             return Err(format!(
-                "{}:{key} has {} bins; only one-bin channels are supported yet",
+                "{}:{key} has {} bins; only one-bin channels are supported in read_cells (use shapes::expand for multi-bin/2D channels)",
                 path.display(),
-                h.bins
+                rh.values.len()
             ));
         }
-        out[i] = (h.values()[0], h.variances()[0].sqrt());
+        out[i] = (rh.values[0], rh.errors[0]);
     }
     if !missing.is_empty() {
         return Err(format!(
@@ -124,7 +250,7 @@ pub fn read_cells(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<McE
     Ok(out)
 }
 
-// ---- shape channels: multi-bin histograms and shape systematics ----
+// ---- shape channels: multi-bin (1D & 2D) histograms and shape systematics ----
 
 /// What a card with templates adds to the plain model.
 #[derive(Debug, Clone, Default)]
@@ -133,9 +259,18 @@ pub struct Expanded {
     pub templates: Vec<crate::model::Template>,
     /// Name of the card's channel for each internal bin.
     pub channel_of: Vec<String>,
+    /// Physical bin edges for each original channel (in `card.bins` order).
+    pub bin_edges: Vec<(String, BinEdges)>,
 }
 
-/// Opens each shapes file once and fetches histograms.
+impl Expanded {
+    /// Physical bin edges recorded for original channel `channel`, if present.
+    pub fn edges_of(&self, channel: &str) -> Option<&BinEdges> {
+        self.bin_edges.iter().find(|(c, _)| c == channel).map(|(_, e)| e)
+    }
+}
+
+/// Opens each shapes file once and fetches 1D or 2D histograms.
 struct Reader<'c> {
     rules: HashMap<(&'c str, &'c str), &'c ShapesLine>,
     mass: String,
@@ -146,7 +281,7 @@ struct Reader<'c> {
 
 impl Reader<'_> {
     /// The rule's histogram with `$SYSTEMATIC` filled: `Ok(None)` when absent (or FAKE).
-    fn get(&mut self, process: &str, channel: &str, syst: Option<&str>) -> Result<Option<(Vec<f64>, Vec<f64>)>, String> {
+    fn get(&mut self, process: &str, channel: &str, syst: Option<&str>) -> Result<Option<ReadHist>, String> {
         let found = [(process, channel), ("*", channel), (process, "*"), ("*", "*")].iter().find_map(|k| self.rules.get(k).copied());
         let Some(line) = found else { return Ok(None) };
         if line.file == "FAKE" {
@@ -180,26 +315,58 @@ impl Reader<'_> {
             opened.directories.insert(dir.to_string(), keys);
         }
         let Some(k) = opened.directories[dir].get(hist) else { return Ok(None) };
-        let h = opened.file.histogram(k).map_err(|e| format!("{}:{key}: {e}", path.display()))?;
-        Ok(Some((h.values().to_vec(), h.errors_or_sqrt())))
+        let h = opened.file.any_histogram(k).map_err(|e| format!("{}:{key}: {e}", path.display()))?;
+        Ok(Some(extract_histogram(h, &path, &key)?))
     }
 }
 
-trait Errors {
-    fn errors_or_sqrt(&self) -> Vec<f64>;
-}
-impl Errors for hep_root::Histogram1D {
-    fn errors_or_sqrt(&self) -> Vec<f64> {
-        self.variances().iter().map(|v| v.sqrt()).collect()
+/// Read the physical bin edges for every original channel of `card` (`card.bins` order).
+///
+/// For counting or `FAKE` channels without ROOT histograms, falls back to unit edges `[0.0, 1.0]`.
+pub fn read_bin_edges(card: &Datacard, mass: &str) -> Result<Vec<(String, BinEdges)>, String> {
+    if card.shapes.is_empty() {
+        return Ok(card.bins.iter().map(|ch| (ch.clone(), BinEdges::counting(1))).collect());
     }
+    let base = Path::new(&card.path).parent().unwrap_or(Path::new("")).to_path_buf();
+    let mut rules = HashMap::new();
+    for l in &card.shapes {
+        rules.entry((l.process.as_str(), l.channel.as_str())).or_insert(l);
+    }
+    let quiet = crate::quiet;
+    let mut reader = Reader { rules, mass: mass.into(), base, files: HashMap::new(), log: &quiet };
+    let mut out = Vec::with_capacity(card.bins.len());
+    for ch in &card.bins {
+        let mut found: Option<BinEdges> = None;
+        if let Ok(Some(h)) = reader.get("data_obs", ch, None) {
+            found = Some(h.edges);
+        }
+        if found.is_none() {
+            for (b, p) in &card.cells {
+                if b == ch {
+                    match reader.get(p, ch, None) {
+                        Ok(Some(h)) => {
+                            found = Some(h.edges);
+                            break;
+                        }
+                        Ok(None) => continue,
+                        Err(e) if e.contains("No such file") => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+        out.push((ch.clone(), found.unwrap_or_else(|| BinEdges::counting(1))));
+    }
+    Ok(out)
 }
 
 fn six_decimals(x: f64) -> f64 {
     (x * 1e6).round() / 1e6 // Combine writes these with %f
 }
 
-/// A card whose channels hold histograms into a plain card of one-bin channels plus templates: each (channel, process)
-/// bin becomes a cell. Returns `None` when the card needs none of it, so the plain path applies.
+/// A card whose channels hold 1D (`TH1*`) or 2D (`TH2*`) histograms into a plain card of one-bin channels plus
+/// templates: each (channel, process) bin becomes a cell, and every original channel's physical bin edges are
+/// preserved in [`Expanded::bin_edges`]. Returns `None` when the card needs none of it, so the plain path applies.
 pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<(Datacard, McErrors, Expanded)>, String> {
     use crate::model::{Morph, Template, TemplateMode};
     if card.shapes.is_empty() {
@@ -230,10 +397,24 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
         }
     }
     let mut width_map: HashMap<&str, usize> = HashMap::new();
+    let mut edge_map: HashMap<&str, BinEdges> = HashMap::new();
     for (h, c) in nominal.iter().zip(&card.cells) {
         if let Some(h) = h {
             let w = width_map.entry(c.0.as_str()).or_insert(1);
-            *w = (*w).max(h.0.len());
+            *w = (*w).max(h.values.len());
+            if let Some(existing) = edge_map.get(c.0.as_str()) {
+                if existing.dims() != h.edges.dims() {
+                    return Err(format!(
+                        "{} in {} has binning {:?}, the channel {:?}",
+                        c.1,
+                        c.0,
+                        h.edges.dims(),
+                        existing.dims()
+                    ));
+                }
+            } else {
+                edge_map.insert(c.0.as_str(), h.edges.clone());
+            }
         }
     }
     let widths: Vec<usize> = card.bins.iter().map(|b| width_map.get(b.as_str()).copied().unwrap_or(1)).collect();
@@ -247,8 +428,19 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
     for (j, ch) in card.bins.iter().enumerate() {
         let data = reader.get("data_obs", ch, None)?;
         if let Some(d) = &data {
-            if (widths[j] > 1 || card.observation[j] < 0.0) && d.0.len() != widths[j] {
-                return Err(format!("channel {ch}: data_obs has {} bins, its templates {}", d.0.len(), widths[j]));
+            if (widths[j] > 1 || card.observation[j] < 0.0) && d.values.len() != widths[j] {
+                return Err(format!("channel {ch}: data_obs has {} bins, its templates {}", d.values.len(), widths[j]));
+            }
+            if let Some(existing) = edge_map.get(ch.as_str()) {
+                if (widths[j] > 1 || card.observation[j] < 0.0) && d.edges.dims() != existing.dims() {
+                    return Err(format!(
+                        "channel {ch}: data_obs has binning {:?}, its templates {:?}",
+                        d.edges.dims(),
+                        existing.dims()
+                    ));
+                }
+            } else {
+                edge_map.insert(ch.as_str(), d.edges.clone());
             }
         }
         for k in 0..widths[j] {
@@ -256,12 +448,24 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
             channel_of.push(ch.clone());
             let line = card.observation[j];
             observation.push(match &data {
-                Some(d) if widths[j] > 1 || line < 0.0 => d.0[k],
+                Some(d) if widths[j] > 1 || line < 0.0 => d.values[k],
                 None if widths[j] > 1 => return Err(format!("channel {ch}: no data_obs histogram")),
                 _ => line,
             });
         }
     }
+    let bin_edges: Vec<(String, BinEdges)> = card
+        .bins
+        .iter()
+        .enumerate()
+        .map(|(j, ch)| {
+            let edges = edge_map
+                .get(ch.as_str())
+                .cloned()
+                .unwrap_or_else(|| BinEdges::counting(widths[j]));
+            (ch.clone(), edges)
+        })
+        .collect();
     let mut cells = Vec::new();
     let mut rates = Vec::new();
     let mut mc: McErrors = Vec::new();
@@ -274,7 +478,7 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
         first_cell.push(cells.len());
         let name_in = |k: usize| if width == 1 { ch.clone() } else { format!("{ch}__b{}", k + 1) };
         let (h0, e0) = match &nominal[i] {
-            Some(h) => h.clone(),
+            Some(h) => (h.values.clone(), h.errors.clone()),
             None if card.rates[i] == 0.0 => (vec![0.0; width], vec![0.0; width]),
             None if width == 1 && reader.rules.values().any(|l| l.file == "FAKE") && rule(card, p, ch).is_some_and(|l| l.file == "FAKE") => (vec![card.rates[i]], vec![0.0]),
             None => return Err(format!("no histogram for process {p} in channel {ch}")),
@@ -331,7 +535,26 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
                 }
                 return Err(format!("{}: no Up/Down histograms for {p} in {ch}", syst.name));
             };
-            let (iu, id): (f64, f64) = (up.0.iter().sum(), down.0.iter().sum());
+            if up.values.len() != width || down.values.len() != width {
+                return Err(format!(
+                    "{}: Up/Down templates for {p} in {ch} have {}/{} bins, expected {width}",
+                    syst.name,
+                    up.values.len(),
+                    down.values.len()
+                ));
+            }
+            if let Some(expected_edges) = edge_map.get(ch.as_str()) {
+                if up.edges.dims() != expected_edges.dims() || down.edges.dims() != expected_edges.dims() {
+                    return Err(format!(
+                        "{}: Up/Down templates for {p} in {ch} have binning {:?}/{:?}, expected {:?}",
+                        syst.name,
+                        up.edges.dims(),
+                        down.edges.dims(),
+                        expected_edges.dims()
+                    ));
+                }
+            }
+            let (iu, id): (f64, f64) = (up.values.iter().sum(), down.values.iter().sum());
             if integral > 0.0 && (iu <= 0.0 || id <= 0.0) {
                 return Err(format!("{}: non-positive integral for {p} in {ch}", syst.name));
             }
@@ -345,7 +568,7 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
                     });
                 }
             }
-            let log_morph = syst.kind == "shapeN";
+            let log_morph = syst.kind.starts_with("shapeN");
             if !t.morphs.is_empty() && t.log != log_morph {
                 return Err(format!("{p} in {ch}: {} asks for another morphing algorithm than the others of this process; Combine allows one", syst.name));
             }
@@ -358,7 +581,7 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
                 };
                 values.iter().map(|v| v * f).collect()
             };
-            let (u, d) = (unit(&up.0, iu), unit(&down.0, id));
+            let (u, d) = (unit(&up.values, iu), unit(&down.values, id));
             let (mut diff, mut sum) = (vec![0.0; width], vec![0.0; width]);
             for k in 0..width {
                 let (hi, lo) = if log_morph {
@@ -404,7 +627,7 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
     }).collect();
     out.rates = rates;
     // a template's cells carry coefficient only: the unit shape is the template's
-    let mut extra = Expanded { templates: Vec::new(), channel_of };
+    let mut extra = Expanded { templates: Vec::new(), channel_of, bin_edges };
     for (i, t) in templates.into_iter().enumerate() {
         if let Some(t) = t {
             for c in span(i) {
