@@ -2135,7 +2135,10 @@ fn apply_flip(
                     || (eff.kappa_up <= 1.0 && eff.kappa_down > 1.0);
                 let should_flip = unconditional || (p2n && is_pos) || (n2p && is_neg);
                 if should_flip {
-                    std::mem::swap(&mut eff.kappa_down, &mut eff.kappa_up);
+                    // Matches Combine `NuisanceModifier.py::doFlipNuisance`: inverts both factors
+                    // (`1/kd`, `1/ku`) so f(theta) -> 1/f(theta) (identical to swapping for symmetric lnN).
+                    eff.kappa_down = 1.0 / eff.kappa_down;
+                    eff.kappa_up = 1.0 / eff.kappa_up;
                 }
             }
         }

@@ -521,14 +521,14 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
             let Some(&(_, scale)) = syst.scales.iter().find(|(c, _)| *c == i) else { continue };
             let hist_syst = card
                 .shape_rename_map
-                .get(&(ch.clone(), p.clone(), syst.name.clone()))
+                .get(&(syst.name.clone(), ch.clone(), p.clone()))
                 .map(String::as_str)
                 .unwrap_or(syst.name.as_str());
             let (mut up, mut down) = (
                 reader.get(p, ch, Some(&format!("{hist_syst}Up")))?,
                 reader.get(p, ch, Some(&format!("{hist_syst}Down")))?,
             );
-            if card.flipped_shapes.contains(&(ch.clone(), p.clone(), syst.name.clone())) {
+            if card.flipped_shapes.contains(&(syst.name.clone(), ch.clone(), p.clone())) {
                 std::mem::swap(&mut up, &mut down);
             }
             let at = lognormals.iter().position(|l| l.name == syst.name).unwrap_or_else(|| {
@@ -537,8 +537,13 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
             });
             let (Some(up), Some(down)) = (up, down) else {
                 if syst.kind.contains('?') {
-                    // no histograms: an lnN of that size, on every bin (remapped below with the others)
-                    lognormals[at].effects.push(crate::datacard::Effect { cell: i, kappa_down: 1.0 / scale, kappa_up: scale });
+                    // no histograms: an lnN of that size (or asymmetric fallback recorded in shape_opt_asym), on every bin
+                    let (kappa_down, kappa_up) = card
+                        .shape_opt_asym
+                        .get(&(syst.name.clone(), i))
+                        .copied()
+                        .unwrap_or((1.0 / scale, scale));
+                    lognormals[at].effects.push(crate::datacard::Effect { cell: i, kappa_down, kappa_up });
                     continue;
                 }
                 return Err(format!("{}: no Up/Down histograms for {p} in {ch}", syst.name));

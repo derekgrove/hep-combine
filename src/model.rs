@@ -875,7 +875,8 @@ impl Model {
             }
         }
         for c in &card.constrs {
-            let expr = crate::formula::parse(&c.formula)
+            let rewritten = rewrite_named_formula(&c.formula, &c.args);
+            let expr = crate::formula::parse(&rewritten)
                 .map_err(|e| format!("constr {}: {e}", c.name))?;
             let mut arg_indices = Vec::with_capacity(c.args.len());
             for a in &c.args {
@@ -2008,4 +2009,47 @@ impl Model {
         }
         (nll, grad)
     }
+}
+
+/// Rewrite named parameter identifiers in a `constr` formula (e.g. `nu0-2*nu1+nu2` with
+/// `args = ["nu0", "nu1", "nu2"]`) into `@0`, `@1`, `@2` for `formula::parse`, leaving
+/// function calls (`exp(...)`, `TMath::Sqrt(...)`) and existing `@i` tokens untouched.
+fn rewrite_named_formula(formula: &str, args: &[String]) -> String {
+    if args.is_empty() || formula.contains('@') {
+        return formula.to_string();
+    }
+    let bytes = formula.as_bytes();
+    let mut out = String::with_capacity(formula.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b':')
+            {
+                i += 1;
+            }
+            let ident = &formula[start..i];
+            // Check whether next non-whitespace byte is '(' (a function call)
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let is_call = j < bytes.len() && bytes[j] == b'(';
+            if !is_call {
+                if let Some(pos) = args.iter().position(|a| a == ident) {
+                    out.push('@');
+                    out.push_str(&pos.to_string());
+                    continue;
+                }
+            }
+            out.push_str(ident);
+        } else {
+            out.push(c as char);
+            i += 1;
+        }
+    }
+    out
 }

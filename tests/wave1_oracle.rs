@@ -1439,7 +1439,6 @@ asym_p       param 1.0 -0.10/+0.20 [0.2,3.0]
 /// `shape_rename_map` is keyed by `(syst_name, bin, process)` in `datacard.rs`/`nuisance_edit.rs`,
 /// but looked up as `(ch, p, syst.name)` in `shapes.rs:524`.
 #[test]
-#[ignore = "Stage 1A Bug #1A: src/shapes.rs:524 swapped tuple key (ch, p, syst) vs (syst, bin, proc)"]
 fn oracle_reg_shape_rename_map_matches_combine() {
     let tmp = TempDir::new("reg_ren");
     write_1d_nonuniform_shapes(&tmp.path().join("shapes_1d.root"));
@@ -1477,7 +1476,6 @@ nuisance edit rename bkg ch1 jes jes_bkg
 /// `flipped_shapes` is keyed by `(syst_name, bin, process)` in `datacard.rs`/`nuisance_edit.rs`,
 /// but checked as `(ch, p, syst.name)` in `shapes.rs:531`.
 #[test]
-#[ignore = "Stage 1A Bug #1B: src/shapes.rs:531 swapped tuple key (ch, p, syst) vs (syst, bin, proc)"]
 fn oracle_reg_flipped_shapes_matches_combine() {
     let tmp = TempDir::new("reg_flip");
     write_1d_nonuniform_shapes(&tmp.path().join("shapes_1d.root"));
@@ -1516,7 +1514,6 @@ nuisance edit flip bkg ch1 jes
 /// `shape?` asymmetric lnN fallback stored in `card.shape_opt_asym` is ignored by `shapes::expand`,
 /// which pushes `(1/scale, scale) = (1.0, 1.0)` instead of `(kd, ku)`.
 #[test]
-#[ignore = "Stage 1A Bug #2: src/shapes.rs:541 ignores card.shape_opt_asym on shape? fallback"]
 fn oracle_reg_shape_opt_asym_fallback_matches_combine() {
     let tmp = TempDir::new("reg_asym");
     write_1d_nonuniform_shapes(&tmp.path().join("shapes_1d.root"));
@@ -1551,7 +1548,6 @@ jes shape? 1.0 1.0 - 0.85/1.2
 /// (`reg1 constr nu0-2*nu1+nu2 0.35`), but `Model::build` passes the raw named formula directly
 /// to `formula::parse` without rewriting `c.args[i]` -> `@i`.
 #[test]
-#[ignore = "Stage 1A Bug #3: src/model.rs:878 does not rewrite named constr args to @i before formula::parse"]
 fn oracle_reg_constr_named_vars_matches_combine() {
     let tmp = TempDir::new("reg_constr");
     let p_named = tmp.path().join("card_constr_named.txt");

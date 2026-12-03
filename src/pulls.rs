@@ -415,30 +415,32 @@ pub struct ParameterPrior {
 
 /// Extract the prior metadata for parameter `k` of `model`.
 pub fn prior_of(model: &Model, k: usize) -> ParameterPrior {
-    if let Some(c) = model.constraints.iter().find(|c| c.index == k) {
-        let kind = if (c.sigma_down - c.sigma_up).abs() <= 1e-12 * c.sigma_up.max(1.0) {
-            PriorKind::Gaussian
-        } else {
-            PriorKind::AsymmetricGaussian
-        };
-        return ParameterPrior {
-            value: model.gobs[k],
-            sigma_lo: c.sigma_down,
-            sigma_hi: c.sigma_up,
-            constrained: true,
-            kind,
-        };
-    }
-    if model.poisson.contains(&k) {
-        let gobs = model.gobs[k];
-        let sigma = gobs.max(1.0).sqrt();
-        return ParameterPrior {
-            value: gobs,
-            sigma_lo: sigma,
-            sigma_hi: sigma,
-            constrained: true,
-            kind: PriorKind::Poisson,
-        };
+    if !model.is_constraint_ignored(k) {
+        if let Some(c) = model.constraints.iter().find(|c| c.index == k) {
+            let kind = if (c.sigma_down - c.sigma_up).abs() <= 1e-12 * c.sigma_up.max(1.0) {
+                PriorKind::Gaussian
+            } else {
+                PriorKind::AsymmetricGaussian
+            };
+            return ParameterPrior {
+                value: model.gobs[k],
+                sigma_lo: c.sigma_down,
+                sigma_hi: c.sigma_up,
+                constrained: true,
+                kind,
+            };
+        }
+        if model.poisson.contains(&k) {
+            let gobs = model.gobs[k];
+            let sigma = gobs.max(1.0).sqrt();
+            return ParameterPrior {
+                value: gobs,
+                sigma_lo: sigma,
+                sigma_hi: sigma,
+                constrained: true,
+                kind: PriorKind::Poisson,
+            };
+        }
     }
     if model.is_flat(k) {
         return ParameterPrior {

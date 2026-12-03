@@ -469,12 +469,12 @@ nuisance edit flip bkg ch1 fl_shape
     assert!(card.constants.contains(&"bkg_sf".to_string()));
     assert!(card.constants.contains(&"bkg_lnn".to_string()));
 
-    // 6. flip: swaps kappa_down <-> kappa_up and flags shape flip
+    // 6. flip: inverts kappa_down & kappa_up (matching Combine NuisanceModifier.py::doFlipNuisance) and flags shape flip
     let fl = card.lognormals.iter().find(|l| l.name == "fl_asym").unwrap();
     let (d0, u0) = fl.effect(0).unwrap();
-    assert!(close(d0, 1.15, 1e-12) && close(u0, 0.90, 1e-12));
+    assert!(close(d0, 1.0 / 0.90, 1e-12) && close(u0, 1.0 / 1.15, 1e-12));
     let (d1, u1) = fl.effect(1).unwrap();
-    assert!(close(d1, 0.85, 1e-12) && close(u1, 1.20, 1e-12));
+    assert!(close(d1, 1.0 / 1.20, 1e-12) && close(u1, 1.0 / 0.85, 1e-12));
     assert!(card
         .flipped_shapes
         .contains(&("fl_shape".into(), "ch1".into(), "bkg".into())));
