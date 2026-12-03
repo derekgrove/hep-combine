@@ -1,27 +1,48 @@
 //! combine-fit command line.
 //!
 //! ```text
-//! combine-fit summary        <card>
-//! combine-fit lint           <card> [--max-kappa 3]
-//! combine-fit validate       <card> [--json FILE] [--official-json FILE] [--print-level 1] [thresholds]
-//! combine-fit fit            <card> [--fix r=0] [--freeze SEL] [--freeze-groups GRP] [--starts N] [--json out.json]
-//! combine-fit limits         <card> [<card> ...] [--json limits.json] [--blind] [--cl 0.95]
-//! combine-fit significance   <card> [<card> ...] [--expected [--expect-signal 1]] [--json out.json]
-//! combine-fit diagnostics    <card> --out DIR [--toys 200] [--groups groups.toml] [--skip-sb] [--robust-hesse]
-//!                            [--freeze SEL] [--freeze-groups GRP] [--do95] [--init-from-bonly] [--save-norms] [--no-plots]
-//! combine-fit impacts        <card> --out DIR [--r-min 0] [--expected [--expect-signal 1]] [--top 30]
-//! combine-fit combine-cards  [label=]card1.txt [label=]card2.txt ... [--out FILE] [--no-prune] [--xc REGEX] [--ic REGEX]
-//! combine-fit breakdown      <card> [--groups g1,g2,...] [--mass M] [--json FILE]
-//! combine-fit fast-scan      <card> [--points 51] [--n-sigma 3] [--match PAT] [--exclude PAT] [--fix p=v] [--mass M] [--json FILE]
-//! combine-fit postfit-shapes <card> --out shapes.root [--toys N] [--covariance] [--freeze p1,p2] [--json summary.json] [--mass M]
-//! combine-fit pulls          <card> [--pull-def relDiffAsymErrs|diffPullAsym|unconstPullAsym|compatAsym]
-//!                            [--sort abs_pull|constraint|impact|name] [--format text|markdown|latex|json] [--top N] [--mass M]
-//! combine-fit scan           <card> [--points 50] [--r-min X] [--r-max Y] [--breakdown grp1,grp2,...] [--out scan.pdf] [--json scan.json] [--mass M]
-//! combine-fit plot-scan      <scan.json> --out FILE [--breakdown label=file.json] [--title TEXT]
-//! combine-fit gof            <card> [--toys 200] [--seed 1] [--mass M] [--json gof.json] [--plot gof.pdf]
-//! combine-fit plot-gof       <gof.json> --out FILE [--mass M] [--title TEXT]
-//! combine-fit plot-limits    <limits.json> --out FILE [--xsec xsec.csv] [--process TChiWZ] [--bands] [--expected-only]
-//! combine-fit combine        -M <method> <card> [combine's flags]
+//! combine-fit summary         <card>
+//! combine-fit lint            <card> [--max-kappa 3]
+//! combine-fit validate        <card> [--json FILE] [--official-json FILE] [--print-level 1] [thresholds]
+//! combine-fit fit             <card> [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R] [--r-max R]
+//!                             [--fix r=0] [--freeze SEL] [--freeze-groups GRP] [--starts N] [--json out.json]
+//! combine-fit limits          <card> [<card> ...] [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R]
+//!                             [--qtilde 0|1] [--rule CLs|Pmu] [--signal-for-expected R] [--single-point R]
+//!                             [--json limits.json] [--blind] [--cl 0.95]
+//! combine-fit significance    <card> [<card> ...] [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R]
+//!                             [--uncapped] [--pvalue] [--null-signal R] [--expected [--expect-signal 1]] [--json out.json]
+//! combine-fit diagnostics     <card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R]
+//!                             [--toys 200] [--groups groups.toml] [--skip-sb] [--robust-hesse]
+//!                             [--freeze SEL] [--freeze-groups GRP] [--do95] [--init-from-bonly] [--save-norms] [--no-plots]
+//! combine-fit impacts         <card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC]
+//!                             [--r-min 0] [--expected [--expect-signal 1]] [--top 30]
+//! combine-fit combine-cards   [label=]card1.txt [label=]card2.txt ... [--out FILE] [--no-prune] [--xc REGEX] [--ic REGEX]
+//! combine-fit breakdown       <card> [--groups g1,g2,...] [--mass M] [--json FILE]
+//! combine-fit fast-scan       <card> [--points 51] [--n-sigma 3] [--match PAT] [--exclude PAT] [--fix p=v] [--mass M] [--json FILE]
+//! combine-fit postfit-shapes  <card> --out shapes.root [--toys N] [--covariance] [--freeze p1,p2] [--json summary.json] [--mass M]
+//! combine-fit pulls           <card> [--pull-def relDiffAsymErrs|diffPullAsym|unconstPullAsym|compatAsym]
+//!                             [--sort abs_pull|constraint|impact|name] [--format text|markdown|latex|json] [--top N] [--mass M]
+//! combine-fit scan            <card> [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC]
+//!                             [--points 50] [--r-min X] [--r-max Y] [--breakdown grp1,grp2,...] [--out scan.pdf] [--json scan.json] [--mass M]
+//! combine-fit plot-scan       <scan.json> --out FILE [--breakdown label=file.json] [--title TEXT]
+//! combine-fit gof             <card> [--toys 200] [--seed 1] [--mass M] [--json gof.json] [--plot gof.pdf]
+//! combine-fit plot-gof        <gof.json> --out FILE [--mass M] [--title TEXT]
+//! combine-fit plot-limits     <limits.json> --out FILE [--xsec xsec.csv] [--process TChiWZ] [--bands] [--expected-only]
+//! combine-fit unfold          <card> --pois p1,p2,... [--order 0|1|2] [--delta D] [--scan-deltas d1,d2,...]
+//!                             [--widths w1,w2,...] [--bias-truth v1,v2,...] [--allow-negative] [--mass M] [--json FILE]
+//! combine-fit hybrid-limits   <card> [--test-stat LHC|LEP|TEV|LHCFC|Profile|MLZ] [--mode frequentist|prior|no-syst]
+//!                             [--rule CLs|Pmu] [--toys 500] [--cl 0.95] [--expected] [--r-min X] [--r-max Y] [--seed S]
+//!                             [--grid-out FILE] [--from-grid FILE] [--plot FILE] [--mass M] [--json FILE]
+//! combine-fit feldman-cousins <card> [--cl 0.90] [--toys 500] [--points 25] [--r-min X] [--r-max Y]
+//!                             [--mode frequentist|prior|no-syst] [--seed S] [--mass M] [--json FILE]
+//! combine-fit lee             <scan.json> [--c0 1.0] [--z-max Z] [--json FILE]
+//! combine-fit contour         <card> [--pois p1,p2] [--model SPEC] [--po OPT] [--model-file FILE]
+//!                             [--algo contour2d|grid|cross|fixed|random] [--points N] [--sm X,Y]
+//!                             [--float-other-pois] [--fast-scan] [--out FILE] [--mass M] [--json FILE]
+//! combine-fit toys            <card> --toys N [--r 1.0] [--mode frequentist|prior|no-syst] [--seed S] [--mass M] --out FILE
+//! combine-fit abcd            <card> --spec FILE [--mass M] [--json FILE]
+//! combine-fit batch-script    --backend condor|slurm --command CMD --grid-points r1,r2,... --out DIR [--name NAME]
+//! combine-fit combine         -M <method> <card> [combine's flags]
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -32,33 +53,58 @@ use serde_json::{json, Map, Value};
 const USAGE: &str = "\
 usage: combine-fit <command> <card> [options]
 
-  combine-fit summary        <card>
-  combine-fit lint           <card> [--max-kappa 3]
-  combine-fit validate       <card> [--json FILE] [--official-json FILE] [--print-level 1] [--check-uncert-over 0.1]
-                             [--report-sig-under 0.001] [--report-bin-err-over 2] [--max-kappa 3]
-  combine-fit fit            <card> [--fix r=0] [--freeze SEL] [--freeze-groups GRP] [--starts N] [--json out.json]
-  combine-fit limits         <card> [<card> ...] [--json limits.json] [--blind] [--cl 0.95]
-  combine-fit significance   <card> [<card> ...] [--expected [--expect-signal 1]] [--json out.json]
-  combine-fit combine        -M <method> <card> [combine's flags]   (also: a link to combine-fit named combine)
-  combine-fit diagnostics    <card> --out DIR [--toys 200] [--groups groups.toml] [--skip-sb] [--robust-hesse]
-                             [--freeze SEL] [--freeze-groups GRP] [--do95] [--init-from-bonly] [--save-norms] [--no-plots]
-  combine-fit impacts        <card> --out DIR [--r-min 0] [--expected [--expect-signal 1]] [--top 30]
-  combine-fit combine-cards  [label=]card1.txt [label=]card2.txt ... [--out FILE] [--no-prune] [--xc REGEX] [--ic REGEX]
-  combine-fit breakdown      <card> [--groups g1,g2,...] [--mass M] [--json FILE]
-  combine-fit fast-scan      <card> [--points 51] [--n-sigma 3] [--match PAT] [--exclude PAT] [--fix p=v] [--mass M] [--json FILE]
-  combine-fit postfit-shapes <card> --out shapes.root [--toys N] [--covariance] [--freeze p1,p2] [--json summary.json] [--mass M]
-  combine-fit pulls          <card> [--pull-def relDiffAsymErrs|diffPullAsym|unconstPullAsym|compatAsym]
-                             [--sort abs_pull|constraint|impact|name] [--format text|markdown|latex|json] [--top N] [--mass M]
-  combine-fit scan           <card> [--points 50] [--r-min X] [--r-max Y] [--breakdown grp1,grp2,...]
-                             [--out scan.pdf] [--json scan.json] [--mass M]
-  combine-fit plot-scan      <scan.json> --out FILE [--breakdown label=file.json] [--title TEXT]
-  combine-fit gof            <card> [--toys 200] [--seed 1] [--mass M] [--json gof.json] [--plot gof.pdf]
-  combine-fit plot-gof       <gof.json> --out FILE [--mass M] [--title TEXT]
-  combine-fit plot-limits    <limits.json> --out FILE [--xsec xsec.csv] [--br 1] [--process TChiWZ] [--bands]
-                             [--expected-only] [--lumi TEXT] [--note TEXT]
+  combine-fit summary         <card>
+  combine-fit lint            <card> [--max-kappa 3]
+  combine-fit validate        <card> [--json FILE] [--official-json FILE] [--print-level 1] [--check-uncert-over 0.1]
+                              [--report-sig-under 0.001] [--report-bin-err-over 2] [--max-kappa 3]
+  combine-fit fit             <card> [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R] [--r-max R]
+                              [--fix r=0] [--freeze SEL] [--freeze-groups GRP] [--starts N] [--json out.json]
+  combine-fit limits          <card> [<card> ...] [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R]
+                              [--qtilde 0|1] [--rule CLs|Pmu] [--signal-for-expected R] [--single-point R]
+                              [--json limits.json] [--blind] [--cl 0.95]
+  combine-fit significance    <card> [<card> ...] [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R]
+                              [--uncapped] [--pvalue] [--null-signal R] [--expected [--expect-signal 1]] [--json out.json]
+  combine-fit combine         -M <method> <card> [combine's flags]   (also: a link to combine-fit named combine)
+  combine-fit diagnostics     <card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R]
+                              [--toys 200] [--groups groups.toml] [--skip-sb] [--robust-hesse]
+                              [--freeze SEL] [--freeze-groups GRP] [--do95] [--init-from-bonly] [--save-norms] [--no-plots]
+  combine-fit impacts         <card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC]
+                              [--r-min 0] [--expected [--expect-signal 1]] [--top 30]
+  combine-fit combine-cards   [label=]card1.txt [label=]card2.txt ... [--out FILE] [--no-prune] [--xc REGEX] [--ic REGEX]
+  combine-fit breakdown       <card> [--groups g1,g2,...] [--mass M] [--json FILE]
+  combine-fit fast-scan       <card> [--points 51] [--n-sigma 3] [--match PAT] [--exclude PAT] [--fix p=v] [--mass M] [--json FILE]
+  combine-fit postfit-shapes  <card> --out shapes.root [--toys N] [--covariance] [--freeze p1,p2] [--json summary.json] [--mass M]
+  combine-fit pulls           <card> [--pull-def relDiffAsymErrs|diffPullAsym|unconstPullAsym|compatAsym]
+                              [--sort abs_pull|constraint|impact|name] [--format text|markdown|latex|json] [--top N] [--mass M]
+  combine-fit scan            <card> [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC]
+                              [--points 50] [--r-min X] [--r-max Y] [--breakdown grp1,grp2,...]
+                              [--out scan.pdf] [--json scan.json] [--mass M]
+  combine-fit plot-scan       <scan.json> --out FILE [--breakdown label=file.json] [--title TEXT]
+  combine-fit gof             <card> [--toys 200] [--seed 1] [--mass M] [--json gof.json] [--plot gof.pdf]
+  combine-fit plot-gof        <gof.json> --out FILE [--mass M] [--title TEXT]
+  combine-fit plot-limits     <limits.json> --out FILE [--xsec xsec.csv] [--br 1] [--process TChiWZ] [--bands]
+                              [--expected-only] [--lumi TEXT] [--note TEXT]
+  combine-fit unfold          <card> --pois p1,p2,... [--order 0|1|2] [--delta D] [--scan-deltas d1,d2,...]
+                              [--widths w1,w2,...] [--bias-truth v1,v2,...] [--allow-negative] [--mass M] [--json FILE]
+  combine-fit hybrid-limits   <card> [--test-stat LHC|LEP|TEV|LHCFC|Profile|MLZ] [--mode frequentist|prior|no-syst]
+                              [--rule CLs|Pmu] [--toys 500] [--cl 0.95] [--expected] [--r-min X] [--r-max Y] [--seed S]
+                              [--grid-out FILE] [--from-grid FILE] [--plot FILE] [--mass M] [--json FILE]
+  combine-fit feldman-cousins <card> [--cl 0.90] [--toys 500] [--points 25] [--r-min X] [--r-max Y]
+                              [--mode frequentist|prior|no-syst] [--seed S] [--mass M] [--json FILE]
+  combine-fit lee             <scan.json> [--c0 1.0] [--z-max Z] [--json FILE]
+  combine-fit contour         <card> [--pois p1,p2] [--model SPEC] [--po OPT] [--model-file FILE]
+                              [--algo contour2d|grid|cross|fixed|random] [--points N] [--sm X,Y]
+                              [--float-other-pois] [--fast-scan] [--out FILE] [--mass M] [--json FILE]
+  combine-fit toys            <card> --toys N [--r 1.0] [--mode frequentist|prior|no-syst] [--seed S] [--mass M] --out FILE
+  combine-fit abcd            <card> --spec FILE [--mass M] [--json FILE]
+  combine-fit batch-script    --backend condor|slurm --command CMD --grid-points r1,r2,... --out DIR [--name NAME]
 
 options:
   --mass M            value of $MASS in shapes lines (default 120; also mass key for plot-gof)
+  --model SPEC        built-in Combine PhysicsModel name (e.g. multiSignalModel, cVcF, interferenceModel, stxs_eft)
+  --po OPT            physics option passed to --model (repeatable, as text2workspace --PO)
+  --model-file FILE   declarative TOML/JSON physics model file
+  --mask SPEC         mask channels via mask_<ch>=1 or ch1,ch2 (repeatable)
   --max-kappa K       lint, validate: report lnN factors beyond xK (default 3)
   --fix name=value    fit, fast-scan: hold/set a parameter, e.g. r=0 (repeatable)
   --freeze SEL        fit, diagnostics, postfit-shapes: freeze parameters (supports rgx{}, allConstrainedNuisances, prop_bin*)
@@ -70,13 +116,20 @@ options:
   --check-uncert-over X    validate: largeNormEff above this fraction (default 0.1, as --checkUncertOver)
   --report-sig-under X     validate: smallSignalProc below this fraction (default 0.001, as --reportSigUnder)
   --report-bin-err-over X  validate: largeBinError above this relative error (default 2, as --reportBinErrOver)
-  --cl CL             limits: confidence level (default 0.95)
+  --cl CL             limits, hybrid-limits, feldman-cousins, contour: confidence level
   --blind             limits: expected only, from the pre-fit Asimov (Combine's --run blind)
-  --expected          significance, impacts: on the Asimov dataset with r = --expect-signal (Combine's -t -1)
+  --qtilde 0|1        limits: bounded LHC q_tilde_mu (1, default) or unbounded ATLAS q_mu (0)
+  --rule CLs|Pmu      limits, hybrid-limits: exclusion rule (CLs default, or Pmu; CLsplusb refused per IR-06)
+  --signal-for-expected R  limits: signal strength of expected-limit Asimov dataset (default 0)
+  --single-point R    limits: evaluate CLs/Pmu at a single signal strength R
+  --uncapped          significance: signed significance allowing negative Z for deficits
+  --pvalue            significance: highlight one-sided p-value alongside Z
+  --null-signal R     significance: null-hypothesis signal strength mu0 (default 0)
+  --expected          significance, impacts, hybrid-limits: compute expected sensitivity / quantile bands
   --expect-signal R   the r of that Asimov dataset (default 1)
-  --out DIR|FILE      output directory (diagnostics, impacts) or file (combine-cards, postfit-shapes, scan, plot-*)
-  --toys N            diagnostics, postfit-shapes, gof: number of toys/draws (gof default 200)
-  --seed S            gof: RNG seed (default 1)
+  --out DIR|FILE      output directory (diagnostics, impacts, batch-script) or file (combine-cards, postfit-shapes, scan, contour, toys, plot-*)
+  --toys N            diagnostics, postfit-shapes, gof, hybrid-limits, feldman-cousins, toys: number of toys/draws
+  --seed S            gof, hybrid-limits, feldman-cousins, contour, toys, batch-script: RNG seed
   --groups SPEC       diagnostics: TOML file; breakdown: comma-separated nuisance group list
   --skip-sb           diagnostics: background-only fit only
   --do95              diagnostics: compute 95% CL POI profile-likelihood interval in addition to 68%
@@ -84,9 +137,9 @@ options:
   --save-norms        diagnostics: include correlated per-(channel, process) normalizations in diagnostics.json
   --no-plots          diagnostics: no stack or pull plots
   --format F          diagnostics, impacts: pdf (default), png, svg; pulls: text (default), markdown, latex, json
-  --r-min R           impacts, scan: lower bound of POI
-  --r-max R           scan: upper bound of POI
-  --points N          scan (default 50), fast-scan (default 51): number of grid points
+  --r-min R           fit, limits, significance, diagnostics, impacts, scan, hybrid-limits, feldman-cousins, contour, abcd: lower bound of POI
+  --r-max R           fit, scan, hybrid-limits, feldman-cousins, contour: upper bound of POI
+  --points N          scan (50), fast-scan (51), feldman-cousins (25), contour (50): number of scan points
   --n-sigma S         fast-scan: scan half-width in prior standard deviations (default 3)
   --match PAT         fast-scan: regex filter of parameters to scan (repeatable)
   --exclude PAT       fast-scan: regex filter of parameters to exclude (repeatable)
@@ -98,18 +151,41 @@ options:
   --xc REGEX          combine-cards: exclude channels matching regex (repeatable)
   --ic REGEX          combine-cards: include only channels matching regex (repeatable)
   --breakdown SPEC    scan: comma-separated nuisance groups; plot-scan: label=file.json overlay (repeatable)
-  --plot FILE         gof: render GoF toy distribution plot (.pdf, .svg, .png)
-  --title TEXT        plot-scan, plot-gof: optional plot title/subtitle
+  --plot FILE         gof, hybrid-limits: render distribution plot (.pdf, .svg, .png)
+  --title TEXT        plot-scan, plot-gof, contour: optional plot title/subtitle
   --xsec FILE         plot-limits: CSV of mass,xsec [fb] for the parent (exponential interpolation, as XsecTool)
   --br B              plot-limits: branching fraction applied to the cross-section (default 1)
   --process P         plot-limits: axis labels and ranges: TChiWZ (default), TSlepSlep, generic
   --bands             plot-limits: 1D plot of the bands against dM instead of the 2D map
   --expected-only     plot-limits: no observed limit
   --lumi TEXT         plot-limits: e.g. \"138 fb$^{-1}$ (13 TeV)\"
-  --note TEXT         plot-limits: small red note in the corner (e.g. 'demonstration')";
+  --note TEXT         plot-limits: small red note in the corner (e.g. 'demonstration')
+  --pois p1,p2,...    unfold, contour: comma-separated POI names
+  --order 0|1|2       unfold: Tikhonov derivative order (default 2)
+  --delta D           unfold: Tikhonov Gaussian regularization width delta (tau = 1/delta^2)
+  --scan-deltas LIST  unfold: comma-separated delta grid for parallel regularization & L-curve scan
+  --widths LIST       unfold: comma-separated physical truth bin widths
+  --bias-truth LIST   unfold: comma-separated injected truth POI values for Asimov bias closure test
+  --allow-negative    unfold: allow truth POIs to float negative
+  --test-stat STAT    hybrid-limits, batch-script: LHC (default), LEP, TEV, LHCFC, Profile, MLZ
+  --mode MODE         hybrid-limits, feldman-cousins, toys, batch-script: frequentist (default), prior, no-syst
+  --grid-out FILE     hybrid-limits: save HybridNewGrid JSON here
+  --from-grid FILE    hybrid-limits: load and merge saved HybridNewGrid JSON file(s) (repeatable)
+  --c0 VAL            lee: Gross-Vitells reference upcrossing threshold c0 (default 1.0)
+  --z-max Z           lee: override peak local significance Z_max
+  --algo ALGO         contour: contour2d (default), grid, cross, fixed, random, none, singles, mus
+  --sm X,Y            contour: reference Standard Model (or fixed-point) coordinates
+  --float-other-pois  contour: float non-scanned model POIs
+  --fast-scan         contour: hold nuisances fixed at global best fit during scan
+  --r R               toys: signal strength at which to generate toys (default 1.0)
+  --spec FILE         abcd: TOML/JSON ABCD or transfer-factor specification file
+  --backend B         batch-script: condor or slurm
+  --command CMD       batch-script: worker command template
+  --grid-points LIST  batch-script: comma-separated signal-strength grid points
+  --name NAME         batch-script: campaign / job name (default hybrid_grid)";
 
 /// The commands, and the options each takes: (name, takes a value).
-const COMMANDS: [(&str, &[(&str, bool)]); 18] = [
+const COMMANDS: [(&str, &[(&str, bool)]); 26] = [
     ("summary", &[("--mass", true)]),
     ("lint", &[("--mass", true), ("--max-kappa", true)]),
     (
@@ -129,6 +205,12 @@ const COMMANDS: [(&str, &[(&str, bool)]); 18] = [
         "fit",
         &[
             ("--mass", true),
+            ("--model", true),
+            ("--po", true),
+            ("--model-file", true),
+            ("--mask", true),
+            ("--r-min", true),
+            ("--r-max", true),
             ("--fix", true),
             ("--freeze", true),
             ("--freeze-groups", true),
@@ -140,8 +222,17 @@ const COMMANDS: [(&str, &[(&str, bool)]); 18] = [
         "limits",
         &[
             ("--mass", true),
+            ("--model", true),
+            ("--po", true),
+            ("--model-file", true),
+            ("--mask", true),
+            ("--r-min", true),
             ("--cl", true),
             ("--blind", false),
+            ("--qtilde", true),
+            ("--rule", true),
+            ("--signal-for-expected", true),
+            ("--single-point", true),
             ("--json", true),
         ],
     ),
@@ -149,6 +240,14 @@ const COMMANDS: [(&str, &[(&str, bool)]); 18] = [
         "significance",
         &[
             ("--mass", true),
+            ("--model", true),
+            ("--po", true),
+            ("--model-file", true),
+            ("--mask", true),
+            ("--r-min", true),
+            ("--uncapped", false),
+            ("--pvalue", false),
+            ("--null-signal", true),
             ("--expected", false),
             ("--expect-signal", true),
             ("--json", true),
@@ -158,6 +257,11 @@ const COMMANDS: [(&str, &[(&str, bool)]); 18] = [
         "diagnostics",
         &[
             ("--mass", true),
+            ("--model", true),
+            ("--po", true),
+            ("--model-file", true),
+            ("--mask", true),
+            ("--r-min", true),
             ("--out", true),
             ("--toys", true),
             ("--groups", true),
@@ -176,6 +280,10 @@ const COMMANDS: [(&str, &[(&str, bool)]); 18] = [
         "impacts",
         &[
             ("--mass", true),
+            ("--model", true),
+            ("--po", true),
+            ("--model-file", true),
+            ("--mask", true),
             ("--out", true),
             ("--r-min", true),
             ("--expected", false),
@@ -246,6 +354,10 @@ const COMMANDS: [(&str, &[(&str, bool)]); 18] = [
     (
         "scan",
         &[
+            ("--model", true),
+            ("--po", true),
+            ("--model-file", true),
+            ("--mask", true),
             ("--points", true),
             ("--r-min", true),
             ("--r-max", true),
@@ -272,6 +384,141 @@ const COMMANDS: [(&str, &[(&str, bool)]); 18] = [
     (
         "plot-gof",
         &[("--out", true), ("--mass", true), ("--title", true)],
+    ),
+    (
+        "unfold",
+        &[
+            ("--pois", true),
+            ("--order", true),
+            ("--delta", true),
+            ("--scan-deltas", true),
+            ("--widths", true),
+            ("--bias-truth", true),
+            ("--allow-negative", false),
+            ("--model", true),
+            ("--po", true),
+            ("--model-file", true),
+            ("--mask", true),
+            ("--mass", true),
+            ("--json", true),
+        ],
+    ),
+    (
+        "hybrid-limits",
+        &[
+            ("--test-stat", true),
+            ("--mode", true),
+            ("--rule", true),
+            ("--toys", true),
+            ("--cl", true),
+            ("--expected", false),
+            ("--r-min", true),
+            ("--r-max", true),
+            ("--seed", true),
+            ("--grid-out", true),
+            ("--from-grid", true),
+            ("--plot", true),
+            ("--model", true),
+            ("--po", true),
+            ("--model-file", true),
+            ("--mask", true),
+            ("--mass", true),
+            ("--json", true),
+        ],
+    ),
+    (
+        "feldman-cousins",
+        &[
+            ("--cl", true),
+            ("--toys", true),
+            ("--points", true),
+            ("--r-min", true),
+            ("--r-max", true),
+            ("--mode", true),
+            ("--seed", true),
+            ("--model", true),
+            ("--po", true),
+            ("--model-file", true),
+            ("--mask", true),
+            ("--mass", true),
+            ("--json", true),
+        ],
+    ),
+    (
+        "lee",
+        &[("--c0", true), ("--z-max", true), ("--json", true)],
+    ),
+    (
+        "contour",
+        &[
+            ("--pois", true),
+            ("--model", true),
+            ("--po", true),
+            ("--model-file", true),
+            ("--mask", true),
+            ("--algo", true),
+            ("--points", true),
+            ("--sm", true),
+            ("--float-other-pois", false),
+            ("--fast-scan", false),
+            ("--r-min", true),
+            ("--r-max", true),
+            ("--cl", true),
+            ("--seed", true),
+            ("--title", true),
+            ("--out", true),
+            ("--mass", true),
+            ("--json", true),
+        ],
+    ),
+    (
+        "toys",
+        &[
+            ("--toys", true),
+            ("--r", true),
+            ("--mode", true),
+            ("--seed", true),
+            ("--model", true),
+            ("--po", true),
+            ("--model-file", true),
+            ("--mask", true),
+            ("--mass", true),
+            ("--out", true),
+        ],
+    ),
+    (
+        "abcd",
+        &[
+            ("--spec", true),
+            ("--model", true),
+            ("--po", true),
+            ("--model-file", true),
+            ("--mask", true),
+            ("--r-min", true),
+            ("--mass", true),
+            ("--json", true),
+        ],
+    ),
+    (
+        "batch-script",
+        &[
+            ("--backend", true),
+            ("--command", true),
+            ("--grid-points", true),
+            ("--out", true),
+            ("--name", true),
+            ("--toys", true),
+            ("--jobs-per-point", true),
+            ("--seed", true),
+            ("--test-stat", true),
+            ("--mode", true),
+            ("--rule", true),
+            ("--cl", true),
+            ("--threads", true),
+            ("--walltime", true),
+            ("--partition", true),
+            ("--memory-mb", true),
+        ],
     ),
 ];
 
@@ -370,9 +617,12 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         args.options.push((name, value));
     }
     let many = matches!(command.as_str(), "limits" | "significance" | "combine-cards");
-    match (args.positional.len(), many) {
-        (0, _) => return Err(format!("{command}: expected a card")),
-        (1, _) | (_, true) => {}
+    let zero_ok = command == "batch-script"
+        || (command == "hybrid-limits" && !args.all("--from-grid").is_empty());
+    match (args.positional.len(), many, zero_ok) {
+        (0, _, true) => {}
+        (0, _, false) => return Err(format!("{command}: expected a card")),
+        (1, _, _) | (_, true, _) => {}
         _ => return Err(format!("{command}: expected one card")),
     }
     for required in [
@@ -382,9 +632,28 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         "postfit-shapes",
         "plot-scan",
         "plot-gof",
+        "toys",
+        "batch-script",
     ] {
         if command == required && args.get("--out").is_none() {
             return Err(format!("{command}: --out is required"));
+        }
+    }
+    if command == "unfold" && args.all("--pois").is_empty() {
+        return Err("unfold: --pois is required".into());
+    }
+    if command == "toys" && args.get("--toys").is_none() {
+        return Err("toys: --toys is required".into());
+    }
+    if command == "abcd" && args.get("--spec").is_none() {
+        return Err("abcd: --spec is required".into());
+    }
+    if command == "batch-script" {
+        if args.get("--backend").is_none() {
+            return Err("batch-script: --backend is required".into());
+        }
+        if args.get("--grid-points").is_none() {
+            return Err("batch-script: --grid-points is required".into());
         }
     }
     Ok(args)
@@ -548,8 +817,114 @@ fn run(args: &Args) -> Result<u8, String> {
         "plot-scan" => plot_scan_cmd(args),
         "gof" => gof_cmd(args),
         "plot-gof" => plot_gof_cmd(args),
+        "unfold" => unfold_cmd(args),
+        "hybrid-limits" => hybrid_limits_cmd(args),
+        "feldman-cousins" => feldman_cousins_cmd(args),
+        "lee" => lee_cmd(args),
+        "contour" => contour_cmd(args),
+        "toys" => toys_cmd(args),
+        "abcd" => abcd_cmd(args),
+        "batch-script" => batch_script_cmd(args),
         _ => fit(args),
     }
+}
+
+/// Apply native `--model`, `--po`, `--model-file`, and `--mask` options onto `model`.
+fn apply_native_physics_and_masks(model: &mut combine_fit::Model, args: &Args) -> Result<(), String> {
+    let model_name = args.get("--model");
+    let model_file = args.get("--model-file");
+    let pos: Vec<String> = args.all("--po").into_iter().map(String::from).collect();
+    if model_name.is_some() && model_file.is_some() {
+        return Err("cannot specify both --model and --model-file".into());
+    }
+    if let Some(file) = model_file {
+        let decl = combine_fit::physics_model::declarative::DeclarativeModel::load(Path::new(file))?;
+        let summary = decl.apply(model)?;
+        println!(
+            "physics model '{}': POIs = [{}]",
+            summary.model_name,
+            summary.pois.join(", ")
+        );
+    } else if let Some(name) = model_name {
+        let spec = combine_fit::physics_model::PhysicsModelSpec::new(name, pos);
+        let summary = combine_fit::physics_model::apply_physics_model(model, &spec)?;
+        println!(
+            "physics model '{}': POIs = [{}]",
+            summary.model_name,
+            summary.pois.join(", ")
+        );
+    } else if !pos.is_empty() {
+        let spec = combine_fit::physics_model::PhysicsModelSpec::new("default", pos);
+        let summary = combine_fit::physics_model::apply_physics_model(model, &spec)?;
+        println!(
+            "physics model '{}': POIs = [{}]",
+            summary.model_name,
+            summary.pois.join(", ")
+        );
+    }
+    for mask_spec in args.all("--mask") {
+        let pairs = combine_fit::transfer::parse_channel_masks(mask_spec)?;
+        combine_fit::transfer::apply_channel_masks(model, &pairs)?;
+    }
+    Ok(())
+}
+
+/// Apply optional `--r-min` and `--r-max` bounds onto `model`'s primary POI.
+fn apply_native_poi_bounds(model: &mut combine_fit::Model, args: &Args) -> Result<(), String> {
+    let r_min = match args.get("--r-min") {
+        Some(_) => Some(args.number("--r-min", 0.0f64)?),
+        None => None,
+    };
+    let r_max = match args.get("--r-max") {
+        Some(_) => Some(args.number("--r-max", f64::INFINITY)?),
+        None => None,
+    };
+    if r_min.is_some() || r_max.is_some() {
+        let poi_idx = model.primary_poi();
+        let lo = r_min.unwrap_or(model.bounds[poi_idx].0);
+        let hi = r_max.unwrap_or(model.bounds[poi_idx].1);
+        if lo.is_nan() || hi.is_nan() || lo > hi {
+            return Err(format!("invalid POI bounds [{lo}, {hi}]"));
+        }
+        model.bounds[poi_idx] = (lo, hi);
+        model.initial[poi_idx] = model.initial[poi_idx].clamp(lo, hi);
+    }
+    Ok(())
+}
+
+/// Parse a boolean flag value (`0|1|true|false|on|off|yes|no`).
+fn parse_bool_opt(name: &str, raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(format!("{name}: expected 0/1/true/false, got '{raw}'")),
+    }
+}
+
+/// Parse a toy generation mode (`frequentist|prior|no-syst` and aliases).
+fn parse_native_toy_mode(raw: &str) -> Result<combine_fit::toys::ToyMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "no-syst" | "nosyst" | "no-systematics" => Ok(combine_fit::toys::ToyMode::NoSystematics),
+        other => combine_fit::toys::ToyMode::parse(other),
+    }
+}
+
+/// Parse comma-separated finite `f64` values from an option string.
+fn parse_csv_f64(flag: &str, raw: &str) -> Result<Vec<f64>, String> {
+    let mut out = Vec::new();
+    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let v: f64 = part
+            .parse()
+            .map_err(|_| format!("{flag}: not a valid number: '{part}'"))?;
+        if !v.is_finite() {
+            return Err(format!("{flag}: value must be finite: '{part}'"));
+        }
+        out.push(v);
+    }
+    if out.is_empty() {
+        return Err(format!("{flag}: expected at least one number"));
+    }
+    Ok(out)
 }
 
 /// Apply native `--freeze` and `--freeze-groups` selectors onto `model` using the Combine v11 selector engine.
@@ -617,27 +992,59 @@ fn validate(args: &Args) -> Result<u8, String> {
 fn limits_or_significance(args: &Args) -> Result<u8, String> {
     let mut results = Map::new();
     for path in &args.positional {
-        let (card, model) = combine_fit::load(path, args.mass(), &combine_fit::print)?;
+        let (card, mut model) = combine_fit::load(path, args.mass(), &combine_fit::print)?;
+        apply_native_physics_and_masks(&mut model, args)?;
+        apply_native_poi_bounds(&mut model, args)?;
         let key = signal_key(&card, &model, path);
         println!("{key} ({path})");
         let value = if args.command == "limits" {
             let blind = args.flag("--blind");
-            combine_fit::stats::limits(
-                &model,
-                args.number("--cl", 0.95)?,
+            let cl = args.number("--cl", 0.95)?;
+            let qtilde = match args.get("--qtilde") {
+                Some(raw) => parse_bool_opt("--qtilde", raw)?,
+                None => true,
+            };
+            let rule = match args.get("--rule") {
+                None => combine_fit::stats::LimitRule::Cls,
+                Some(raw) => match combine_fit::toys::HybridRule::parse(raw)? {
+                    combine_fit::toys::HybridRule::Cls => combine_fit::stats::LimitRule::Cls,
+                    combine_fit::toys::HybridRule::Pmu => combine_fit::stats::LimitRule::Pmu,
+                },
+            };
+            let signal_for_expected = args.number("--signal-for-expected", 0.0)?;
+            let opts = combine_fit::stats::LimitsOptions {
+                cl,
                 blind,
-                !blind,
-                &combine_fit::print,
-            )?
-            .to_json()
+                qtilde,
+                rule,
+                signal_for_expected,
+                expected_only: false,
+                observed_only: false,
+            };
+            if args.get("--single-point").is_some() {
+                let r_pt = args.number("--single-point", 1.0)?;
+                combine_fit::stats::single_point(&model, r_pt, &opts, &combine_fit::print)?
+                    .to_json()
+            } else {
+                combine_fit::stats::limits_with(&model, &opts, &combine_fit::print)?.to_json()
+            }
         } else {
-            combine_fit::stats::significance(
-                &model,
-                args.flag("--expected"),
-                args.number("--expect-signal", 1.0)?,
-                &combine_fit::print,
-            )
-            .to_json()
+            let opts = combine_fit::stats::SignificanceOptions {
+                expected: args.flag("--expected"),
+                expect_signal: args.number("--expect-signal", 1.0)?,
+                uncapped: args.flag("--uncapped"),
+                signal_for_significance: args.number("--null-signal", 0.0)?,
+                use_minos: true,
+            };
+            let sig = combine_fit::stats::significance_with(&model, &opts, &combine_fit::print)?;
+            if args.flag("--pvalue") {
+                println!(
+                    "  p-value = {} (Z = {})",
+                    combine_fit::pyfmt::g(sig.pvalue, 6),
+                    combine_fit::pyfmt::g(sig.significance, 6)
+                );
+            }
+            sig.to_json()
         };
         results.insert(key, value);
     }
@@ -660,6 +1067,8 @@ fn format(args: &Args) -> Result<String, String> {
 fn diagnostics(args: &Args) -> Result<u8, String> {
     let ext = format(args)?;
     let (_, mut model) = combine_fit::load(args.card(), args.mass(), &combine_fit::print)?;
+    apply_native_physics_and_masks(&mut model, args)?;
+    apply_native_poi_bounds(&mut model, args)?;
     apply_native_freezes(&mut model, args)?;
     let out = PathBuf::from(args.get("--out").expect("checked"));
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -735,7 +1144,8 @@ fn diagnostics(args: &Args) -> Result<u8, String> {
 
 fn impacts(args: &Args) -> Result<u8, String> {
     let ext = format(args)?;
-    let (_, model) = combine_fit::load(args.card(), args.mass(), &combine_fit::print)?;
+    let (_, mut model) = combine_fit::load(args.card(), args.mass(), &combine_fit::print)?;
+    apply_native_physics_and_masks(&mut model, args)?;
     let out = PathBuf::from(args.get("--out").expect("checked"));
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let expect_signal = if args.flag("--expected") {
@@ -924,9 +1334,23 @@ fn pulls_cmd(args: &Args) -> Result<u8, String> {
     Ok(0)
 }
 
-/// `combine-fit scan <card> [--points 50] [--r-min X] [--r-max Y] [--breakdown grp1,grp2,...] [--out scan.pdf] [--json scan.json] [--mass M]`
+/// `combine-fit scan <card> [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--points 50] [--r-min X] [--r-max Y] [--breakdown grp1,grp2,...] [--out scan.pdf] [--json scan.json] [--mass M]`
 fn scan_cmd(args: &Args) -> Result<u8, String> {
-    let (_, model) = combine_fit::load(args.card(), args.mass(), &combine_fit::print)?;
+    let (_, mut model) = combine_fit::load(args.card(), args.mass(), &combine_fit::print)?;
+    apply_native_physics_and_masks(&mut model, args)?;
+    let poi_idx = model.primary_poi();
+    if args.get("--r-min").is_some() {
+        let req_lo = args.number("--r-min", 0.0f64)?;
+        if req_lo < model.bounds[poi_idx].0 {
+            model.bounds[poi_idx].0 = req_lo;
+        }
+    }
+    if args.get("--r-max").is_some() {
+        let req_hi = args.number("--r-max", f64::INFINITY)?;
+        if req_hi > model.bounds[poi_idx].1 {
+            model.bounds[poi_idx].1 = req_hi;
+        }
+    }
     let points: usize = args.number("--points", 50usize)?;
     if points < 2 {
         return Err(format!("scan: --points must be at least 2, got {points}"));
@@ -934,7 +1358,6 @@ fn scan_cmd(args: &Args) -> Result<u8, String> {
     let mut prof = combine_fit::stats::Profile::new(&model);
     let poi = model.poi.clone();
     let best_r = prof.best_r;
-    let poi_idx = model.primary_poi();
     let (lo_b, hi_b) = model.bounds[poi_idx];
     let sigma = prof
         .best
@@ -1267,8 +1690,817 @@ fn plot_limits(_: &Args) -> Result<u8, String> {
     Err("plot-limits: combine-fit was built without the plots feature".into())
 }
 
+/// `combine-fit unfold <card> --pois p1,p2,... [--order 0|1|2] [--delta D] [--scan-deltas d1,d2,...] [--widths w1,w2,...] [--bias-truth v1,v2,...] [--allow-negative] [--mass M] [--json FILE]`
+fn unfold_cmd(args: &Args) -> Result<u8, String> {
+    let (_, mut model) = combine_fit::load(args.card(), args.mass(), &combine_fit::print)?;
+    apply_native_physics_and_masks(&mut model, args)?;
+    let truth_pois = split_csv_options(&args.all("--pois"))?;
+    if truth_pois.is_empty() {
+        return Err("unfold: --pois must list at least one POI".into());
+    }
+    let reg_order = combine_fit::unfolding::RegOrder::parse(args.get("--order").unwrap_or("2"))?;
+    let delta = match args.get("--delta") {
+        Some(_) => Some(args.number("--delta", 1.0f64)?),
+        None => None,
+    };
+    let bin_widths = match args.get("--widths") {
+        Some(raw) => Some(parse_csv_f64("--widths", raw)?),
+        None => None,
+    };
+    let cfg = combine_fit::unfolding::UnfoldConfig {
+        truth_pois: truth_pois.clone(),
+        reg_order,
+        delta,
+        allow_negative: args.flag("--allow-negative"),
+        bin_widths,
+    };
+    let scan_deltas = match args.get("--scan-deltas") {
+        Some(raw) => Some(parse_csv_f64("--scan-deltas", raw)?),
+        None => None,
+    };
+    let bias_truth = match args.get("--bias-truth") {
+        Some(raw) => Some(parse_csv_f64("--bias-truth", raw)?),
+        None => None,
+    };
+
+    let json_payload = if let Some(deltas) = scan_deltas {
+        let scan = combine_fit::unfolding::scan_regularization(
+            &model,
+            &cfg,
+            &deltas,
+            &combine_fit::print,
+        )?;
+        println!("\nregularization scan ({} points):", scan.points.len());
+        println!(
+            "  {:>10} {:>12} {:>14} {:>14} {:>14}",
+            "delta", "tau", "mean_rho_glob", "data_dev", "reg_norm_sq"
+        );
+        for p in &scan.points {
+            println!(
+                "  {:>10} {:>12} {:>14.5} {:>14.5} {:>14.5}",
+                combine_fit::pyfmt::g(p.delta, 5),
+                combine_fit::pyfmt::g(p.tau, 5),
+                p.mean_global_corr,
+                p.data_deviance,
+                p.reg_norm_sq
+            );
+        }
+        println!(
+            "optimal delta = {} (min mean_rho_global = {:.5}, unregularized = {:.5})",
+            combine_fit::pyfmt::g(scan.optimal_delta, 5),
+            scan.min_mean_global_corr,
+            scan.unregularized.mean_global_corr
+        );
+        if let Some(corner) = scan.l_curve_corner_delta {
+            println!(
+                "L-curve corner delta = {}",
+                combine_fit::pyfmt::g(corner, 5)
+            );
+        }
+        let mut obj = scan.to_json();
+        if let Some(truth) = &bias_truth {
+            let mut bcfg = cfg.clone();
+            if bcfg.delta.is_none() {
+                bcfg.delta = Some(scan.optimal_delta);
+            }
+            let bias = combine_fit::unfolding::bias_test(&model, &bcfg, truth, &combine_fit::print)?;
+            println!(
+                "bias test (delta = {}): max |bias| = {:.5}, rms bias = {:.5}, max |pull| = {:.4}, chi2_bias = {:.4}",
+                bcfg.delta.map(|d| combine_fit::pyfmt::g(d, 5)).unwrap_or_else(|| "none".into()),
+                bias.max_abs_bias,
+                bias.rms_bias,
+                bias.max_abs_pull,
+                bias.chi2_bias
+            );
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("bias_test".into(), bias.to_json());
+            }
+        }
+        obj
+    } else if let Some(truth) = &bias_truth {
+        let bias = combine_fit::unfolding::bias_test(&model, &cfg, truth, &combine_fit::print)?;
+        println!("\nunfolding bias closure test:");
+        println!(
+            "  {:20} {:>10} {:>10} {:>10} {:>10} {:>10}",
+            "poi", "injected", "fitted", "error", "bias", "pull"
+        );
+        for i in 0..bias.poi_names.len() {
+            println!(
+                "  {:20} {:>10.4} {:>10.4} {:>10.4} {:>+10.4} {:>+10.4}",
+                bias.poi_names[i],
+                bias.injected[i],
+                bias.fitted[i],
+                bias.errors[i],
+                bias.bias[i],
+                bias.pull[i]
+            );
+        }
+        println!(
+            "summary: max |bias| = {:.5}, rms bias = {:.5}, max |pull| = {:.4}, chi2_bias = {:.4}",
+            bias.max_abs_bias, bias.rms_bias, bias.max_abs_pull, bias.chi2_bias
+        );
+        bias.to_json()
+    } else {
+        let res = combine_fit::unfolding::unfold(&model, &cfg, &combine_fit::print)?;
+        println!("\nunfolded spectrum ({} bins, tau = {}):", res.poi_names.len(), combine_fit::pyfmt::g(res.tau, 5));
+        println!("  {:20} {:>12} {:>12} {:>12}", "poi", "value", "error", "rho_global");
+        for i in 0..res.poi_names.len() {
+            println!(
+                "  {:20} {:>+12.5} {:>12.5} {:>12.5}",
+                res.poi_names[i], res.values[i], res.errors[i], res.global_correlations[i]
+            );
+        }
+        println!(
+            "mean global correlation = {:.5}, max = {:.5}, data_deviance = {:.4}, reg_penalty = {:.4}",
+            res.mean_global_corr, res.max_global_corr, res.data_deviance, res.reg_penalty
+        );
+        res.to_json()
+    };
+
+    if let Some(path) = args.get("--json") {
+        write_json(Path::new(path), &json_payload)?;
+        println!("wrote {path}");
+    }
+    Ok(0)
+}
+
+/// `combine-fit hybrid-limits <card> [--test-stat ...] [--mode ...] [--rule CLs|Pmu] [--toys 500] [--cl 0.95] [--expected] [--r-min X] [--r-max Y] [--seed S] [--grid-out FILE] [--from-grid FILE] [--plot FILE] [--mass M] [--json FILE]`
+fn hybrid_limits_cmd(args: &Args) -> Result<u8, String> {
+    let test_stat = combine_fit::toys::TestStatKind::parse(args.get("--test-stat").unwrap_or("LHC"))?;
+    let toy_mode = parse_native_toy_mode(args.get("--mode").unwrap_or("frequentist"))?;
+    let rule = combine_fit::toys::HybridRule::parse(args.get("--rule").unwrap_or("CLs"))?;
+    let cl: f64 = args.number("--cl", 0.95)?;
+    let want_expected = args.flag("--expected");
+    let quantiles: Vec<f64> = if want_expected {
+        vec![0.025, 0.16, 0.5, 0.84, 0.975]
+    } else {
+        Vec::new()
+    };
+
+    let from_grids = split_csv_options(&args.all("--from-grid"))?;
+    let (observed, observed_err, expected, grid, iterations, converged, total_toys, eff_ts) =
+        if !from_grids.is_empty() {
+            let mut loaded = Vec::with_capacity(from_grids.len());
+            for p in &from_grids {
+                loaded.push(combine_fit::toys::load_grid(Path::new(p))?);
+            }
+            let merged = combine_fit::toys::merge_grids(&loaded);
+            let (obs, obs_err) = combine_fit::toys::limit_from_grid(&merged, cl, rule, None)?;
+            let mut exp_out = Vec::new();
+            for &q in &quantiles {
+                if let Ok((lim, err)) =
+                    combine_fit::toys::limit_from_grid(&merged, cl, rule, Some(q))
+                {
+                    exp_out.push((q, lim, err));
+                }
+            }
+            let total = merged.total_toys();
+            let ts = merged.test_stat;
+            (obs, obs_err, exp_out, merged, 0usize, true, total, ts)
+        } else {
+            let (_, mut model) = combine_fit::load(args.card(), args.mass(), &combine_fit::print)?;
+            apply_native_physics_and_masks(&mut model, args)?;
+            let r_min: f64 = args.number("--r-min", 0.0)?;
+            let r_max: f64 = args.number("--r-max", 20.0)?;
+            let toys_per_point: usize = args.number("--toys", 500)?;
+            let seed: u64 = args.number("--seed", 123456)?;
+            let opts = combine_fit::toys::HybridNewOptions {
+                test_stat,
+                toy_mode,
+                rule,
+                cl,
+                toys_per_point,
+                seed,
+                full_b_toys: want_expected,
+                expected_quantiles: quantiles,
+                r_min,
+                r_max,
+                ..combine_fit::toys::HybridNewOptions::default()
+            };
+            let res = combine_fit::toys::hybrid_new_limit(&model, &opts, &combine_fit::print)?;
+            (
+                res.observed,
+                res.observed_err,
+                res.expected,
+                res.grid,
+                res.iterations,
+                res.converged,
+                res.total_toys,
+                test_stat,
+            )
+        };
+
+    println!(
+        "HybridNew ({}, {}): observed r < {} +/- {} @ {:.1}% CL ({} grid pts, {} toys)",
+        eff_ts.as_str(),
+        rule.as_str(),
+        combine_fit::pyfmt::g(observed, 6),
+        combine_fit::pyfmt::g(observed_err, 4),
+        100.0 * cl,
+        grid.points.len(),
+        total_toys
+    );
+    for &(q, lim, err) in &expected {
+        println!(
+            "  Expected {:4.1}%: r < {} +/- {}",
+            q * 100.0,
+            combine_fit::pyfmt::g(lim, 6),
+            combine_fit::pyfmt::g(err, 4)
+        );
+    }
+
+    if let Some(grid_out) = args.get("--grid-out") {
+        combine_fit::toys::save_grid(&grid, Path::new(grid_out))?;
+        println!("wrote {grid_out}");
+    }
+
+    if let Some(plot_path) = args.get("--plot") {
+        let best_pt = grid
+            .points
+            .iter()
+            .min_by(|a, b| (a.r - observed).abs().total_cmp(&(b.r - observed).abs()))
+            .ok_or_else(|| "hybrid-limits --plot: grid has no points to plot".to_string())?;
+        #[cfg(feature = "plots")]
+        {
+            let popts = combine_fit::plots::ToyPlotOptions {
+                test_stat: Some(eff_ts),
+                ..Default::default()
+            };
+            combine_fit::plots::plot_hypo_test(best_pt, Path::new(plot_path), &popts)?;
+            println!("wrote {plot_path} (r = {})", combine_fit::pyfmt::g(best_pt.r, 5));
+        }
+        #[cfg(not(feature = "plots"))]
+        {
+            let _ = (best_pt, plot_path);
+            return Err("hybrid-limits --plot: combine-fit was built without the plots feature".into());
+        }
+    }
+
+    if let Some(path) = args.get("--json") {
+        let exp_json: Vec<Value> = expected
+            .iter()
+            .map(|&(q, lim, err)| json!({"quantile": q, "limit": lim, "limit_err": err}))
+            .collect();
+        let payload = json!({
+            "test_stat": eff_ts.as_str(),
+            "toy_mode": grid.toy_mode.as_str(),
+            "rule": rule.as_str(),
+            "cl": cl,
+            "observed": observed,
+            "observed_err": observed_err,
+            "expected": exp_json,
+            "iterations": iterations,
+            "converged": converged,
+            "total_toys": total_toys,
+            "n_grid_points": grid.points.len(),
+        });
+        write_json(Path::new(path), &payload)?;
+        println!("wrote {path}");
+    }
+    Ok(0)
+}
+
+/// `combine-fit feldman-cousins <card> [--cl 0.90] [--toys 500] [--points 25] [--r-min X] [--r-max Y] [--mode frequentist|prior|no-syst] [--seed S] [--mass M] [--json FILE]`
+fn feldman_cousins_cmd(args: &Args) -> Result<u8, String> {
+    let (_, mut model) = combine_fit::load(args.card(), args.mass(), &combine_fit::print)?;
+    apply_native_physics_and_masks(&mut model, args)?;
+    let opts = combine_fit::toys::FeldmanCousinsOptions {
+        cl: args.number("--cl", 0.90)?,
+        toys_per_point: args.number("--toys", 500)?,
+        toy_mode: parse_native_toy_mode(args.get("--mode").unwrap_or("frequentist"))?,
+        seed: args.number("--seed", 123456)?,
+        points: args.number("--points", 25)?,
+        r_min: args.number("--r-min", 0.0)?,
+        r_max: args.number("--r-max", 5.0)?,
+    };
+    let res = combine_fit::toys::feldman_cousins_1d(&model, &opts, &combine_fit::print)?;
+    println!(
+        "Feldman-Cousins {:.1}% CL interval on {}: [{}, {}] (+/- {}, +/- {})",
+        100.0 * res.cl,
+        model.poi,
+        combine_fit::pyfmt::g(res.lower, 6),
+        combine_fit::pyfmt::g(res.upper, 6),
+        combine_fit::pyfmt::g(res.lower_err, 4),
+        combine_fit::pyfmt::g(res.upper_err, 4),
+    );
+    if let Some(path) = args.get("--json") {
+        let scan_json: Vec<Value> = res
+            .scan
+            .iter()
+            .map(|pt| {
+                json!({
+                    "r": pt.poi_vals.first().map(|(_, v)| *v).unwrap_or(f64::NAN),
+                    "q_obs": pt.q_obs,
+                    "q_crit": pt.q_crit,
+                    "p_value": pt.p_value,
+                    "p_value_err": pt.p_value_err,
+                    "in_belt": pt.in_belt,
+                })
+            })
+            .collect();
+        let payload = json!({
+            "poi": model.poi,
+            "cl": res.cl,
+            "lower": res.lower,
+            "lower_err": res.lower_err,
+            "upper": res.upper,
+            "upper_err": res.upper_err,
+            "at_lower_boundary": res.at_lower_boundary,
+            "at_upper_boundary": res.at_upper_boundary,
+            "scan": scan_json,
+        });
+        write_json(Path::new(path), &payload)?;
+        println!("wrote {path}");
+    }
+    Ok(0)
+}
+
+/// Parse one [`combine_fit::toys::LeeInput`] from a JSON object supporting `(masses, q0|q0_values|z0|z_local|significance)` or `points`.
+fn parse_lee_scan_object(val: &Value, ctx: &str) -> Result<combine_fit::toys::LeeInput, String> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| format!("{ctx}: expected JSON object"))?;
+    let read_vec = |key: &str| -> Result<Option<Vec<f64>>, String> {
+        let Some(v) = obj.get(key) else {
+            return Ok(None);
+        };
+        let arr = v
+            .as_array()
+            .ok_or_else(|| format!("{ctx}: '{key}' must be a JSON array"))?;
+        let mut out = Vec::with_capacity(arr.len());
+        for (i, item) in arr.iter().enumerate() {
+            let x = item
+                .as_f64()
+                .ok_or_else(|| format!("{ctx}: '{key}[{i}]' must be a finite number"))?;
+            out.push(x);
+        }
+        Ok(Some(out))
+    };
+
+    if let Some(masses) = read_vec("masses")? {
+        if let Some(q0) = read_vec("q0")?.or(read_vec("q0_values")?) {
+            return combine_fit::toys::LeeInput::new(masses, q0);
+        }
+        if let Some(z0) = read_vec("z0")?
+            .or(read_vec("z_local")?)
+            .or(read_vec("significance")?)
+        {
+            return combine_fit::toys::LeeInput::from_z0(masses, z0);
+        }
+        return Err(format!(
+            "{ctx}: missing 'q0'/'q0_values' or 'z0'/'significance' array alongside 'masses'"
+        ));
+    }
+    if let Some(pts) = obj.get("points").and_then(Value::as_array) {
+        let mut masses = Vec::with_capacity(pts.len());
+        let mut q0 = Vec::with_capacity(pts.len());
+        let mut z0 = Vec::with_capacity(pts.len());
+        let mut has_q0 = false;
+        let mut has_z0 = false;
+        for (i, p) in pts.iter().enumerate() {
+            let po = p
+                .as_object()
+                .ok_or_else(|| format!("{ctx}.points[{i}]: expected object"))?;
+            let m = po
+                .get("mass")
+                .or_else(|| po.get("m"))
+                .and_then(Value::as_f64)
+                .ok_or_else(|| format!("{ctx}.points[{i}]: missing numeric 'mass'"))?;
+            masses.push(m);
+            if let Some(q) = po.get("q0").and_then(Value::as_f64) {
+                has_q0 = true;
+                q0.push(q);
+            } else if let Some(z) = po
+                .get("z0")
+                .or_else(|| po.get("z_local"))
+                .or_else(|| po.get("significance"))
+                .and_then(Value::as_f64)
+            {
+                has_z0 = true;
+                z0.push(z);
+            } else {
+                return Err(format!(
+                    "{ctx}.points[{i}]: missing numeric 'q0' or 'z0'/'significance'"
+                ));
+            }
+        }
+        if has_q0 && !has_z0 {
+            return combine_fit::toys::LeeInput::new(masses, q0);
+        }
+        if has_z0 && !has_q0 {
+            return combine_fit::toys::LeeInput::from_z0(masses, z0);
+        }
+        return Err(format!(
+            "{ctx}.points: cannot mix 'q0' and 'z0' across points"
+        ));
+    }
+    Err(format!(
+        "{ctx}: expected 'masses' + 'q0'/'z0' arrays or 'points' array"
+    ))
+}
+
+/// `combine-fit lee <scan.json> [--c0 1.0] [--z-max Z] [--json FILE]`
+fn lee_cmd(args: &Args) -> Result<u8, String> {
+    let path = args.card();
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let val: Value = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
+    let c0: f64 = args.number("--c0", 1.0)?;
+    let cli_z_max = match args.get("--z-max") {
+        Some(_) => Some(args.number("--z-max", 0.0f64)?),
+        None => None,
+    };
+
+    let res = if let Some(toy_arr) = val.get("toy_scans").and_then(Value::as_array) {
+        let mut toy_scans = Vec::with_capacity(toy_arr.len());
+        for (i, item) in toy_arr.iter().enumerate() {
+            toy_scans.push(parse_lee_scan_object(item, &format!("{path}.toy_scans[{i}]"))?);
+        }
+        let z_max = cli_z_max
+            .or_else(|| val.get("z_max").and_then(Value::as_f64))
+            .ok_or_else(|| format!("{path}: toy_scans mode requires --z-max or JSON 'z_max'"))?;
+        combine_fit::toys::lee_from_toy_scans(z_max, &toy_scans, c0)?
+    } else {
+        let scan = parse_lee_scan_object(&val, path)?;
+        let z_override = cli_z_max.or_else(|| val.get("z_max").and_then(Value::as_f64));
+        match z_override {
+            Some(z_max) => combine_fit::toys::lee_from_toy_scans(z_max, &[scan], c0)?,
+            None => combine_fit::toys::lee_from_observed_scan(&scan, c0)?,
+        }
+    };
+
+    println!(
+        "Look-Elsewhere Effect (Gross-Vitells, c0 = {}):",
+        combine_fit::pyfmt::g(res.c0, 5)
+    );
+    println!(
+        "  Z_local       = {}  (p_local  = {})",
+        combine_fit::pyfmt::g(res.z_local, 6),
+        combine_fit::pyfmt::g(res.p_local, 6)
+    );
+    println!(
+        "  <N(c0)>       = {} +/- {}",
+        combine_fit::pyfmt::g(res.n_upcrossings, 5),
+        combine_fit::pyfmt::g(res.n_upcrossings_err, 4)
+    );
+    println!(
+        "  Z_global      = {}  -{}/+{}  (p_global = {} +/- {})",
+        combine_fit::pyfmt::g(res.z_global, 6),
+        combine_fit::pyfmt::g(res.z_global_err_down, 4),
+        combine_fit::pyfmt::g(res.z_global_err_up, 4),
+        combine_fit::pyfmt::g(res.p_global, 6),
+        combine_fit::pyfmt::g(res.p_global_err, 4)
+    );
+    println!("  trial_factor  = {}", combine_fit::pyfmt::g(res.trial_factor, 5));
+
+    if let Some(out) = args.get("--json") {
+        let payload = json!({
+            "z_local": res.z_local,
+            "p_local": res.p_local,
+            "c0": res.c0,
+            "n_upcrossings": res.n_upcrossings,
+            "n_upcrossings_err": res.n_upcrossings_err,
+            "p_global": res.p_global,
+            "p_global_err": res.p_global_err,
+            "z_global": res.z_global,
+            "z_global_err_down": res.z_global_err_down,
+            "z_global_err_up": res.z_global_err_up,
+            "trial_factor": res.trial_factor,
+        });
+        write_json(Path::new(out), &payload)?;
+        println!("wrote {out}");
+    }
+    Ok(0)
+}
+
+/// `combine-fit contour <card> [--pois p1,p2] [--model SPEC] [--po OPT] [--model-file FILE] [--algo contour2d|grid|cross|fixed|random] [--points N] [--sm X,Y] [--float-other-pois] [--fast-scan] [--out FILE] [--mass M] [--json FILE]`
+fn contour_cmd(args: &Args) -> Result<u8, String> {
+    let (_, mut model) = combine_fit::load(args.card(), args.mass(), &combine_fit::print)?;
+    apply_native_physics_and_masks(&mut model, args)?;
+    let pois = split_csv_options(&args.all("--pois"))?;
+    let algo_name = args.get("--algo").unwrap_or("contour2d");
+    let algo = match algo_name {
+        "contour2d" => combine_fit::multidim::MultiDimAlgo::Contour2D,
+        "grid" => combine_fit::multidim::MultiDimAlgo::Grid,
+        "cross" => combine_fit::multidim::MultiDimAlgo::Cross,
+        "fixed" => combine_fit::multidim::MultiDimAlgo::Fixed,
+        "random" => combine_fit::multidim::MultiDimAlgo::Random,
+        "none" => combine_fit::multidim::MultiDimAlgo::None,
+        "singles" => combine_fit::multidim::MultiDimAlgo::Singles,
+        "mus" => combine_fit::multidim::MultiDimAlgo::Mus,
+        other => {
+            return Err(format!(
+                "contour: unknown --algo '{other}' (expected contour2d, grid, cross, fixed, random, none, singles, or mus)"
+            ));
+        }
+    };
+
+    // Determine target POI indices and ensure finite scan windows when needed for grid/random/contour2d.
+    let target_indices: Vec<usize> = if pois.is_empty() {
+        model.pois.clone()
+    } else {
+        let mut idxs = Vec::with_capacity(pois.len());
+        for p in &pois {
+            let idx = model
+                .names
+                .iter()
+                .position(|n| n == p)
+                .ok_or_else(|| format!("contour: unknown POI '{p}'"))?;
+            if !idxs.contains(&idx) {
+                idxs.push(idx);
+            }
+        }
+        idxs
+    };
+
+    let req_min = match args.get("--r-min") {
+        Some(_) => Some(args.number("--r-min", 0.0f64)?),
+        None => None,
+    };
+    let req_max = match args.get("--r-max") {
+        Some(_) => Some(args.number("--r-max", f64::INFINITY)?),
+        None => None,
+    };
+    for &idx in &target_indices {
+        if let Some(lo) = req_min {
+            model.bounds[idx].0 = lo;
+        }
+        if let Some(hi) = req_max {
+            model.bounds[idx].1 = hi;
+        }
+    }
+    let needs_finite = matches!(
+        algo,
+        combine_fit::multidim::MultiDimAlgo::Grid
+            | combine_fit::multidim::MultiDimAlgo::Random
+            | combine_fit::multidim::MultiDimAlgo::Contour2D
+    );
+    if needs_finite
+        && target_indices
+            .iter()
+            .any(|&idx| !model.bounds[idx].0.is_finite() || !model.bounds[idx].1.is_finite())
+    {
+        let init_fit = combine_fit::fit(&model, &[], None, &combine_fit::quiet)?;
+        for &idx in &target_indices {
+            let (mut lo, mut hi) = model.bounds[idx];
+            let best = init_fit.point[idx];
+            let sigma = init_fit
+                .names
+                .iter()
+                .position(|n| n == &model.names[idx])
+                .map(|p| init_fit.errors[p])
+                .filter(|e| e.is_finite() && *e > 1e-3)
+                .unwrap_or(1.0);
+            if !lo.is_finite() {
+                lo = best - 4.0 * sigma;
+            }
+            if !hi.is_finite() {
+                hi = (best + 4.0 * sigma).max(lo + 1.0);
+            }
+            model.bounds[idx] = (lo, hi);
+            model.initial[idx] = model.initial[idx].clamp(lo, hi);
+        }
+    }
+
+    let sm_point: Option<(f64, f64)> = match args.get("--sm") {
+        Some(raw) => {
+            let vals = parse_csv_f64("--sm", raw)?;
+            if vals.len() != 2 {
+                return Err(format!("--sm: expected X,Y (2 numbers), got '{raw}'"));
+            }
+            Some((vals[0], vals[1]))
+        }
+        None => None,
+    };
+    let fixed_point: Vec<(String, f64)> = if matches!(algo, combine_fit::multidim::MultiDimAlgo::Fixed) {
+        if let Some((sx, sy)) = sm_point {
+            if target_indices.len() >= 2 {
+                vec![
+                    (model.names[target_indices[0]].clone(), sx),
+                    (model.names[target_indices[1]].clone(), sy),
+                ]
+            } else if target_indices.len() == 1 {
+                vec![(model.names[target_indices[0]].clone(), sx)]
+            } else {
+                Vec::new()
+            }
+        } else {
+            target_indices
+                .iter()
+                .map(|&idx| (model.names[idx].clone(), 1.0))
+                .collect()
+        }
+    } else {
+        Vec::new()
+    };
+
+    let mut opts = combine_fit::multidim::MultiDimOptions {
+        algo,
+        parameters: pois,
+        float_other_pois: args.flag("--float-other-pois"),
+        fast_scan: args.flag("--fast-scan"),
+        points: args.number("--points", 50usize)?,
+        fixed_point,
+        seed: args.number("--seed", 123456u64)?,
+        ..combine_fit::multidim::MultiDimOptions::default()
+    };
+    if args.get("--cl").is_some() {
+        let cl: f64 = args.number("--cl", combine_fit::multidim::CL_1SIGMA)?;
+        opts.cl = cl;
+        if matches!(opts.algo, combine_fit::multidim::MultiDimAlgo::Contour2D) {
+            opts.contour_cls = vec![cl];
+        }
+    }
+
+    let res = combine_fit::multidim::multi_dim_fit(&model, &opts, &combine_fit::print)?;
+    print!("{}", res.table());
+
+    if let Some(path) = args.get("--json") {
+        write_json(Path::new(path), &res.to_json())?;
+        println!("wrote {path}");
+    }
+
+    if let Some(out) = args.get("--out") {
+        #[cfg(feature = "plots")]
+        {
+            let popts = combine_fit::plots::ContourPlotOptions {
+                title: args.get("--title").map(String::from),
+                sm_point,
+                ..Default::default()
+            };
+            let plotted = combine_fit::plots::plot_contour_2d(&res, Path::new(out), &popts)?;
+            println!(
+                "wrote {out} ({} vs {}, best fit = ({}, {}))",
+                plotted.x_name,
+                plotted.y_name,
+                combine_fit::pyfmt::g(plotted.best_fit.0, 5),
+                combine_fit::pyfmt::g(plotted.best_fit.1, 5)
+            );
+        }
+        #[cfg(not(feature = "plots"))]
+        {
+            let _ = (out, sm_point);
+            return Err("contour --out: combine-fit was built without the plots feature".into());
+        }
+    }
+    Ok(0)
+}
+
+/// `combine-fit toys <card> --toys N [--r 1.0] [--mode frequentist|prior|no-syst] [--seed S] [--mass M] --out FILE`
+fn toys_cmd(args: &Args) -> Result<u8, String> {
+    let (_, mut model) = combine_fit::load(args.card(), args.mass(), &combine_fit::print)?;
+    apply_native_physics_and_masks(&mut model, args)?;
+    let n_toys: usize = args.number("--toys", 0)?;
+    if n_toys == 0 {
+        return Err("toys: --toys must be >= 1".into());
+    }
+    let r: f64 = args.number("--r", 1.0)?;
+    let mode = parse_native_toy_mode(args.get("--mode").unwrap_or("frequentist"))?;
+    let seed: u64 = args.number("--seed", 123456)?;
+    let out = args.get("--out").expect("checked");
+    let generated = combine_fit::toys::generate_toys(&model, n_toys, r, mode, seed)?;
+    combine_fit::toys::save_toys(&generated, Path::new(out))?;
+    println!(
+        "generated {} toys ({}, {} = {}, seed = {}) -> {out}",
+        generated.len(),
+        mode.as_str(),
+        model.poi,
+        combine_fit::pyfmt::g(r, 6),
+        seed
+    );
+    Ok(0)
+}
+
+/// `combine-fit abcd <card> --spec FILE [--mass M] [--json FILE]`
+fn abcd_cmd(args: &Args) -> Result<u8, String> {
+    let (_, mut model) = combine_fit::load(args.card(), args.mass(), &combine_fit::print)?;
+    apply_native_physics_and_masks(&mut model, args)?;
+    apply_native_poi_bounds(&mut model, args)?;
+    let spec_path = Path::new(args.get("--spec").expect("checked"));
+    let (mode_kind, summary) = match combine_fit::transfer::AbcdSpec::load(spec_path) {
+        Ok(spec) => ("abcd", combine_fit::transfer::apply_abcd(&mut model, &spec)?),
+        Err(abcd_err) => match combine_fit::transfer::TransferRegionSpec::load(spec_path) {
+            Ok(tf_spec) => (
+                "transfer",
+                combine_fit::transfer::apply_transfer_factors(&mut model, &tf_spec)?,
+            ),
+            Err(_) => return Err(abcd_err),
+        },
+    };
+    println!(
+        "{mode_kind} wiring applied: {} bins, {} floating CR bin params, {} linked target/SR cells",
+        summary.n_bins,
+        summary.bin_params.len(),
+        summary.linked_cells
+    );
+    let res = combine_fit::fit(&model, &[], None, &combine_fit::print)?;
+    println!("\nparameters:\n{}", res.table(None));
+    let (postfit_bins, _) = model.expected(&res.point);
+    if let Some(path) = args.get("--json") {
+        let mut parameters = Map::new();
+        for (i, name) in res.names.iter().enumerate() {
+            parameters.insert(
+                name.clone(),
+                json!({"value": res.values[i], "error": res.errors[i]}),
+            );
+        }
+        let mut bin_yields = Map::new();
+        for (b, name) in model.bins.iter().enumerate() {
+            bin_yields.insert(
+                name.clone(),
+                json!({"observed": model.n_obs[b], "expected": postfit_bins[b]}),
+            );
+        }
+        let payload = json!({
+            "kind": mode_kind,
+            "card": args.card(),
+            "spec": spec_path.display().to_string(),
+            "n_bins": summary.n_bins,
+            "bin_params": summary.bin_params,
+            "extra_params": summary.extra_params,
+            "linked_cells": summary.linked_cells,
+            "converged": res.converged,
+            "nll": res.nll,
+            "edm": res.edm,
+            "parameters": parameters,
+            "bin_yields": bin_yields,
+        });
+        write_json(Path::new(path), &payload)?;
+        println!("wrote {path}");
+    }
+    Ok(if res.converged { 0 } else { 2 })
+}
+
+/// `combine-fit batch-script --backend condor|slurm --command CMD --grid-points r1,r2,... --out DIR [--name NAME]`
+fn batch_script_cmd(args: &Args) -> Result<u8, String> {
+    let backend =
+        combine_fit::toys::BatchBackend::parse(args.get("--backend").expect("checked"))?;
+    let r_values = parse_csv_f64("--grid-points", args.get("--grid-points").expect("checked"))?;
+    let out_dir = args.get("--out").expect("checked");
+    let custom_cmd = args.get("--command");
+
+    let mut cfg = combine_fit::toys::BatchConfig {
+        job_name: args.get("--name").unwrap_or("hybrid_grid").to_string(),
+        output_dir: out_dir.to_string(),
+        r_values,
+        toys_per_job: args.number("--toys", 1000)?,
+        jobs_per_point: args.number("--jobs-per-point", 5)?,
+        base_seed: args.number("--seed", 100001)?,
+        test_stat: combine_fit::toys::TestStatKind::parse(
+            args.get("--test-stat").unwrap_or("LHC"),
+        )?,
+        toy_mode: parse_native_toy_mode(args.get("--mode").unwrap_or("frequentist"))?,
+        rule: combine_fit::toys::HybridRule::parse(args.get("--rule").unwrap_or("CLs"))?,
+        cl: args.number("--cl", 0.95)?,
+        threads_per_job: args.number("--threads", 4)?,
+        walltime: args.get("--walltime").map(String::from),
+        partition: args.get("--partition").map(String::from),
+        memory_mb: Some(args.number("--memory-mb", 2000usize)?),
+        ..combine_fit::toys::BatchConfig::default()
+    };
+    if let Some(card) = args.positional.first() {
+        cfg.datacard = card.clone();
+    } else if let Some(cmd) = custom_cmd {
+        if let Some(tok) = cmd.split_whitespace().find(|t| t.ends_with(".txt")) {
+            cfg.datacard = tok.to_string();
+        }
+    }
+
+    let mut bundle = combine_fit::toys::generate_batch_script(backend, &cfg)?;
+    if let Some(cmd) = custom_cmd {
+        let trimmed = cmd.trim();
+        if !trimmed.is_empty() {
+            bundle.worker_script = format!(
+                "#!/usr/bin/env bash\n\
+                 set -euo pipefail\n\
+                 R_VAL=\"$1\"\n\
+                 SEED=\"$2\"\n\
+                 GRID_OUT=\"$3\"\n\
+                 mkdir -p \"$(dirname \"$GRID_OUT\")\"\n\
+                 export RAYON_NUM_THREADS={threads}\n\
+                 {trimmed} --singlePoint \"$R_VAL\" -s \"$SEED\" --saveGrid \"$GRID_OUT\"\n",
+                threads = cfg.threads_per_job,
+            );
+        }
+    }
+    let out_path = Path::new(out_dir);
+    bundle.write_to_dir(out_path)?;
+    println!(
+        "generated {} batch bundle ({} jobs) in {}:",
+        bundle.backend.as_str(),
+        bundle.total_jobs,
+        out_path.display()
+    );
+    println!("  submit:   {}", out_path.join(&bundle.submit_filename).display());
+    println!("  worker:   {}", out_path.join(&bundle.worker_filename).display());
+    println!("  manifest: {}", out_path.join(&bundle.manifest_filename).display());
+    println!("  merge:    {}", bundle.merge_command);
+    Ok(0)
+}
+
 fn fit(args: &Args) -> Result<u8, String> {
     let (_, mut model) = combine_fit::load(args.card(), args.mass(), &combine_fit::print)?;
+    apply_native_physics_and_masks(&mut model, args)?;
+    apply_native_poi_bounds(&mut model, args)?;
     apply_native_freezes(&mut model, args)?;
     let mut fixed = Vec::new();
     for item in args.all("--fix") {
@@ -1435,5 +2667,23 @@ mod tests {
         assert!(parse_args(&argv("gof a.txt --toys 50 --seed 7 --json g.json --plot g.pdf")).is_ok());
         assert!(parse_args(&argv("plot-gof g.json")).is_err()); // --out is required
         assert!(parse_args(&argv("plot-gof g.json --out g.pdf --mass 125 --title GoF")).is_ok());
+        // Wave 2 enhancements & flagship subcommands
+        assert!(parse_args(&argv("fit a.txt --model multiSignalModel --po map=.*/sig:r1 --mask SR --r-min -5")).is_ok());
+        assert!(parse_args(&argv("limits a.txt --qtilde 0 --rule Pmu --r-min -5 --signal-for-expected 1 --single-point 1.5")).is_ok());
+        assert!(parse_args(&argv("significance a.txt --uncapped --pvalue --null-signal 1.0 --r-min -5")).is_ok());
+        assert!(parse_args(&argv("unfold a.txt")).is_err()); // --pois is required
+        assert!(parse_args(&argv("unfold a.txt --pois r1,r2,r3 --order 2 --delta 0.5 --scan-deltas 0.1,0.5,1.0 --widths 10,20,30 --bias-truth 1,1.2,0.8 --allow-negative --json u.json")).is_ok());
+        assert!(parse_args(&argv("hybrid-limits a.txt --test-stat LHC --mode frequentist --rule CLs --toys 200 --cl 0.95 --expected --r-min 0 --r-max 5 --seed 7 --grid-out g.json --plot h.png --json hl.json")).is_ok());
+        assert!(parse_args(&argv("hybrid-limits --from-grid g.json --cl 0.95 --rule Pmu")).is_ok());
+        assert!(parse_args(&argv("feldman-cousins a.txt --cl 0.90 --toys 200 --points 11 --r-min 0 --r-max 4 --mode no-syst --seed 3 --json fc.json")).is_ok());
+        assert!(parse_args(&argv("lee scan.json --c0 1.0 --z-max 3.5 --json lee.json")).is_ok());
+        assert!(parse_args(&argv("contour a.txt --pois r1,r2 --model multiSignalModel --po map=.*/s1:r1 --algo contour2d --points 25 --sm 1,1 --float-other-pois --fast-scan --out c.png --json c.json")).is_ok());
+        assert!(parse_args(&argv("toys a.txt --toys 50")).is_err()); // --out is required
+        assert!(parse_args(&argv("toys a.txt --out t.json")).is_err()); // --toys is required
+        assert!(parse_args(&argv("toys a.txt --toys 50 --r 1.0 --mode prior --seed 9 --out t.json")).is_ok());
+        assert!(parse_args(&argv("abcd a.txt")).is_err()); // --spec is required
+        assert!(parse_args(&argv("abcd a.txt --spec abcd.toml --json abcd.json")).is_ok());
+        assert!(parse_args(&argv("batch-script --backend condor --grid-points 0.5,1.0")).is_err()); // --out required
+        assert!(parse_args(&argv("batch-script --backend slurm --command combine-fit --grid-points 0.5,1.0,1.5 --out jobs --name run1")).is_ok());
     }
 }
