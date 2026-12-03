@@ -60,7 +60,7 @@ impl<'a> Scan<'a> {
             // also from the best fit; the lower is kept (as in stats::Profile)
             let alt = fit(self.model, &fixed, Some(&self.best.point), &crate::quiet)
                 .expect("the scanned parameter exists");
-            if alt.nll < res.nll {
+            if alt.nll.is_finite() && (!res.nll.is_finite() || alt.nll < res.nll) {
                 res = alt;
             }
         }
@@ -232,14 +232,25 @@ pub fn impacts(
         None => model.clone(),
     };
     let k_r = m.index(&poi);
+    if r_min.is_nan() || r_min > m.bounds[k_r].1 {
+        return Err(format!(
+            "impacts: invalid r_min {r_min} for {poi} (upper bound {})",
+            m.bounds[k_r].1
+        ));
+    }
     if r_min != 0.0 {
         m.bounds[k_r] = (r_min, m.bounds[k_r].1);
     }
     let m = &m;
     let best = fit(m, &[], None, &crate::quiet)?;
-    let start = m.with_value(&m.initial, &poi, 0.0);
+    let (r_lo_bound, r_hi_bound) = m.bounds[k_r];
+    let start = m.with_value(&m.initial, &poi, 0.0_f64.clamp(r_lo_bound, r_hi_bound));
     let alt = fit(m, &[], Some(&start), &crate::quiet)?;
-    let best = if alt.nll < best.nll { alt } else { best };
+    let best = if alt.nll.is_finite() && (!best.nll.is_finite() || alt.nll < best.nll) {
+        alt
+    } else {
+        best
+    };
     let r_hat = best.point[k_r];
     let error_of = |name: &str| {
         let i = best

@@ -1177,6 +1177,48 @@ impl Model {
             .unwrap_or_else(|| self.index(&self.poi))
     }
 
+    /// Clone this model with the primary POI's bounds set to `(lo, hi)`.
+    ///
+    /// Panics if `lo` or `hi` is `NaN` or `lo > hi`.
+    pub fn with_poi_bounds(&self, lo: f64, hi: f64) -> Model {
+        assert!(
+            !lo.is_nan() && !hi.is_nan() && lo <= hi,
+            "with_poi_bounds: invalid bounds [{lo}, {hi}]"
+        );
+        let mut m = self.clone();
+        let poi_idx = m.primary_poi();
+        m.bounds[poi_idx] = (lo, hi);
+        m
+    }
+
+    /// Clone this model with the primary POI's lower bound opened to `-infinity`
+    /// (preserving its upper bound), enabling negative best-fit signal strengths.
+    pub fn allow_negative_poi(&self) -> Model {
+        let mut m = self.clone();
+        let poi_idx = m.primary_poi();
+        m.bounds[poi_idx].0 = f64::NEG_INFINITY;
+        m
+    }
+
+    /// Set the `(lo, hi)` bounds of a named POI in `self.pois`.
+    pub fn set_poi_bounds(&mut self, name: &str, lo: f64, hi: f64) -> Result<(), String> {
+        if lo.is_nan() || hi.is_nan() || lo > hi {
+            return Err(format!(
+                "set_poi_bounds: invalid bounds [{lo}, {hi}] for '{name}'"
+            ));
+        }
+        let idx = self
+            .names
+            .iter()
+            .position(|n| n == name)
+            .ok_or_else(|| format!("set_poi_bounds: unknown parameter '{name}'"))?;
+        if !self.pois.contains(&idx) {
+            return Err(format!("set_poi_bounds: '{name}' is not a POI"));
+        }
+        self.bounds[idx] = (lo, hi);
+        Ok(())
+    }
+
     /// Add a new unconstrained parameter (e.g. an additional POI for multi-POI physics models) to the model,
     /// returning its index in `Model::names`. Existing parameter indices are not shifted.
     pub fn add_parameter(
@@ -1652,8 +1694,13 @@ impl Model {
                 let (v, tj, n, g) = (nu_b[j], t[j], self.n_obs[j], self.bb_gobs[j]);
                 let b = tj + v / tj - g;
                 let c = v - n - (v / tj) * g;
-                let tmp = -0.5 * (b + 1f64.copysign(b) * (b * b - 4.0 * c).sqrt());
-                x[j] = np_maximum(tmp, c / tmp);
+                let disc = (b * b - 4.0 * c).max(0.0);
+                let tmp = -0.5 * (b + 1f64.copysign(b) * disc.sqrt());
+                x[j] = if tmp == 0.0 {
+                    0.0
+                } else {
+                    np_maximum(tmp, c / tmp)
+                };
                 // the bin's term is convex in x: within a range, its minimum is the nearest point to the free one
                 let (lo, hi) = self.bb_effective_bounds(j);
                 if lo.is_finite() || hi.is_finite() {
@@ -1701,7 +1748,11 @@ impl Model {
             if !self.channel_mask[j] {
                 let mu = nu[j] + t[j] * x_j;
                 let n = self.n_obs[j];
-                mu_nll += mu - if n > 0.0 { n * mu.max(1e-9).ln() } else { 0.0 };
+                mu_nll += if n > 0.0 {
+                    mu - n * mu.max(1e-9).ln()
+                } else {
+                    mu.max(0.0)
+                };
             }
             if self.bb[j] {
                 mu_nll += 0.5 * (x_j - self.bb_gobs[j]).powi(2);
@@ -1787,12 +1838,37 @@ impl Model {
             .collect();
         let empty: Vec<bool> = self.n_obs.iter().map(|&n| n == 0.0).collect();
         let mut clamped_zero = vec![false; self.bins.len()];
+        let mut bb_pinned_zero = vec![false; self.bins.len()];
         for j in 0..self.bins.len() {
             if self.channel_mask[j] {
                 continue;
             }
+            if !mu_b[j].is_finite() {
+                return (f64::INFINITY, vec![0.0; params.len()]);
+            }
             if empty[j] {
-                if self.bb_frozen[j].is_some() && mu_b[j] < 0.0 {
+                // For an unfrozen BB-lite bin observing n_b = 0 whose raw bin yield V_b crossed
+                // strictly below 0 (e.g. negative r / interference), the analytic root x_b = -V_b / T_b
+                // pulls expectation back to 0 and the bin NLL is 0.5 * (-V_b / T_b - g_b)^2,
+                // whose exact derivative wrt V_b and T_b uses effective pull -(x_b - g_b) / T_b.
+                // (For V_b >= 0, keep Combine/Python-reference pull = 1.0 for backwards compatibility.)
+                if self.bb[j] && self.bb_frozen[j].is_none() && t[j] > 0.0 && nu_b[j] < 0.0 {
+                    let (lo, hi) = self.bb_effective_bounds(j);
+                    let x_pin = -nu_b[j] / t[j];
+                    let x_int = self.bb_gobs[j] - t[j];
+                    if x_pin > x_int && x_pin >= lo && x_pin <= hi {
+                        bb_pinned_zero[j] = true;
+                        mu_b[j] = 0.0;
+                        continue;
+                    }
+                }
+                // Otherwise, if mu_b < 0 (e.g. negative r / interference or frozen/bound-clamped BB),
+                // floor the Poisson expectation at 0 with zero pull so NLL and gradient stay consistent.
+                let bb_unfrozen_roundoff = self.bb[j]
+                    && self.bb_frozen[j].is_none()
+                    && nu_b[j] >= 0.0
+                    && mu_b[j] >= -1e-12 * (nu_b[j].abs() + t[j] * x[j].abs()).max(1.0);
+                if mu_b[j] < 0.0 && !bb_unfrozen_roundoff {
                     clamped_zero[j] = true;
                 }
                 mu_b[j] = np_maximum(mu_b[j], 0.0);
@@ -1823,11 +1899,14 @@ impl Model {
             }
         }
 
-        // dNLL/dnu_c: through V_b, and through T_b (x_b is at its optimum or frozen, so dx_b/dtheta drops out)
+        // dNLL/dnu_c: through V_b, and through T_b (x_b is at its optimum or frozen, so dx_b/dtheta drops out;
+        // when an unfrozen zero-count BB bin is pinned at x_b = -V_b / T_b, the exact effective pull is -(x_b - g_b)/T_b)
         let pull: Vec<f64> = (0..self.bins.len())
             .map(|j| {
                 if self.channel_mask[j] || clamped_zero[j] {
                     0.0
+                } else if bb_pinned_zero[j] {
+                    -(x[j] - self.bb_gobs[j]) / t[j]
                 } else {
                     1.0 - self.n_obs[j] / mu_b[j]
                 }
@@ -2006,6 +2085,9 @@ impl Model {
             for (&k, &d) in fc.args.iter().zip(&df) {
                 grad[k] += scale * d;
             }
+        }
+        if !nll.is_finite() || grad.iter().any(|g| !g.is_finite()) {
+            return (f64::INFINITY, vec![0.0; params.len()]);
         }
         (nll, grad)
     }
