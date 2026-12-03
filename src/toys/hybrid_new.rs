@@ -487,20 +487,25 @@ fn eval_point_adaptive(
     let (mut q_sb, mut q_b) = eval_toy_batch(model, r, &state_sb, &state_b, n_sb, n_b, opts, 0)?;
     let mut pt = HypoTestPoint::from_samples(r, q_obs, q_sb.clone(), q_b.clone(), tail);
 
-    if opts.cls_acc > 0.0 {
-        let max_extra_batches = 8u64;
-        for batch in 1..=max_extra_batches {
-            let (val, err) = pt.metric(opts.rule);
-            // Only refine when the point is statistically close to the crossing and still too noisy.
-            if err <= opts.cls_acc || (val - alpha).abs() >= 3.0 * err.max(opts.cls_acc) {
-                break;
-            }
-            let (more_sb, more_b) =
-                eval_toy_batch(model, r, &state_sb, &state_b, n_sb, n_b, opts, batch)?;
-            q_sb.extend(more_sb);
-            q_b.extend(more_b);
-            pt = HypoTestPoint::from_samples(r, q_obs, q_sb.clone(), q_b.clone(), tail);
+    // Guard adaptive bisection against locking onto Monte Carlo noise:
+    // - when cls_acc > 0, refine near alpha until err <= cls_acc or |val - alpha| >= 3 * err;
+    // - even when cls_acc == 0, refine ambiguous sign flips (|val - alpha| < 1.5 * err and err > 0.1 * alpha)
+    //   up to 4 extra batches so a 1-sigma MC fluctuation cannot permanently lock the bracket on the wrong side.
+    let (max_extra_batches, target_err, z_sep) = if opts.cls_acc > 0.0 {
+        (8u64, opts.cls_acc, 3.0)
+    } else {
+        (4u64, 0.1 * alpha, 1.5)
+    };
+    for batch in 1..=max_extra_batches {
+        let (val, err) = pt.metric(opts.rule);
+        if err <= target_err || (val - alpha).abs() >= z_sep * err.max(target_err) {
+            break;
         }
+        let (more_sb, more_b) =
+            eval_toy_batch(model, r, &state_sb, &state_b, n_sb, n_b, opts, batch)?;
+        q_sb.extend(more_sb);
+        q_b.extend(more_b);
+        pt = HypoTestPoint::from_samples(r, q_obs, q_sb.clone(), q_b.clone(), tail);
     }
 
     Ok(pt)
