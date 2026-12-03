@@ -34,6 +34,7 @@ pub mod lint;
 pub mod model;
 pub mod multidim;
 pub mod names;
+pub mod pdfs;
 pub mod physics_model;
 #[cfg(feature = "plots")]
 pub mod plots;
@@ -51,6 +52,7 @@ pub mod toys;
 pub mod transfer;
 pub mod unfolding;
 pub mod validate;
+pub mod workspace;
 pub mod zscore;
 
 pub use datacard::{read, Datacard, DatacardError};
