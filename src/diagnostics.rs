@@ -1273,6 +1273,12 @@ pub struct Diagnostics {
     pub nuisances_prefit_res: Option<NuisancesPrefitRes>,
     /// Whether the S+B fit was initialized from the B-only best-fit nuisance parameters (`--initFromBonly`).
     pub initialized_from_bonly: bool,
+    /// Names of signal processes in the model (process index <= 0), used by stack plots to separate signal from background.
+    pub signal_processes: Vec<String>,
+    /// Per-bin mask flags (`true` = masked channel excluded from the fit and saturated chi2).
+    pub masked_bins: Vec<bool>,
+    /// Gaussian-constrained nuisance parameters as `(name, prior_mean, prior_sigma)` for pull plots.
+    pub gaussian_nuisances: Vec<(String, f64, f64)>,
 }
 
 impl Diagnostics {
@@ -1686,6 +1692,24 @@ pub fn fit_diagnostics_options(
         None
     };
 
+    let mut signal_processes: Vec<String> = Vec::new();
+    for (i, (_, proc_name)) in model.cells.iter().enumerate() {
+        if model.is_signal[i] && !signal_processes.iter().any(|s| s == proc_name) {
+            signal_processes.push(proc_name.clone());
+        }
+    }
+    let gaussian_nuisances: Vec<(String, f64, f64)> = model
+        .constraints
+        .iter()
+        .map(|c| {
+            (
+                model.names[c.index].clone(),
+                c.mean,
+                0.5 * (c.sigma_down + c.sigma_up),
+            )
+        })
+        .collect();
+
     Ok(Diagnostics {
         bins: model.bins.clone(),
         data: model.n_obs.clone(),
@@ -1703,6 +1727,9 @@ pub fn fit_diagnostics_options(
         predictions_per_toy,
         nuisances_prefit_res,
         initialized_from_bonly: options.init_from_bonly,
+        signal_processes,
+        masked_bins: model.channel_mask.clone(),
+        gaussian_nuisances,
     })
 }
 

@@ -327,6 +327,9 @@ pub struct LimitsOptions {
     pub expected_only: bool,
     /// Compute only the observed limit (`--run observed`; `expected` is `[NaN; 5]`, default `false`).
     pub observed_only: bool,
+    /// When `true`, reproduce Combine's legacy `--rule Pmu` branch that squares negative `s_q`
+    /// (`AsymptoticLimits.cc:467`); native commands default to `false` (strictly correct `0.0`).
+    pub legacy_pmu_compat: bool,
 }
 
 impl Default for LimitsOptions {
@@ -339,6 +342,7 @@ impl Default for LimitsOptions {
             signal_for_expected: 0.0,
             expected_only: false,
             observed_only: false,
+            legacy_pmu_compat: false,
         }
     }
 }

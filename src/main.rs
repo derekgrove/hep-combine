@@ -1303,8 +1303,7 @@ fn limits_or_significance(args: &Args) -> Result<u8, String> {
                     qtilde,
                     rule,
                     signal_for_expected,
-                    expected_only: false,
-                    observed_only: false,
+                    ..combine_fit::stats::LimitsOptions::default()
                 };
                 let lim = if floating_discrete {
                     combine_fit::discrete::envelope_limits(
@@ -1384,8 +1383,7 @@ fn limits_or_significance(args: &Args) -> Result<u8, String> {
                 qtilde,
                 rule,
                 signal_for_expected,
-                expected_only: false,
-                observed_only: false,
+                ..combine_fit::stats::LimitsOptions::default()
             };
             if args.get("--single-point").is_some() {
                 let r_pt = args.number("--single-point", 1.0)?;

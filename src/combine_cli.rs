@@ -2129,6 +2129,7 @@ fn asymptotic(model: &Model, o: &Options, card_path: &str) -> Result<(), String>
             signal_for_expected: o.signal_for_expected,
             expected_only: o.run == "expected",
             observed_only: o.run == "observed",
+            ..LimitsOptions::default()
         };
         let sp = stats::single_point(model, r_pt, &sp_opts, &crate::quiet)?;
         println!("\n -- AsymptoticLimits ( {rule_label} ) --");
@@ -2181,8 +2182,7 @@ fn asymptotic(model: &Model, o: &Options, card_path: &str) -> Result<(), String>
             qtilde: o.qtilde,
             rule,
             signal_for_expected: o.signal_for_expected,
-            expected_only: false,
-            observed_only: false,
+            ..LimitsOptions::default()
         };
         let exp_lim = stats::limits_with(model, &exp_opts, &crate::quiet)?;
         let obs_opts = LimitsOptions {
@@ -2191,8 +2191,8 @@ fn asymptotic(model: &Model, o: &Options, card_path: &str) -> Result<(), String>
             qtilde: o.qtilde,
             rule,
             signal_for_expected: 0.0,
-            expected_only: false,
             observed_only: true,
+            ..LimitsOptions::default()
         };
         let obs_lim = stats::limits_with(model, &obs_opts, &crate::quiet)?;
         stats::Limits {
@@ -2208,6 +2208,7 @@ fn asymptotic(model: &Model, o: &Options, card_path: &str) -> Result<(), String>
             signal_for_expected: o.signal_for_expected,
             expected_only: !observed && !prefit,
             observed_only: !expected,
+            ..LimitsOptions::default()
         };
         stats::limits_with(model, &lim_opts, &crate::quiet)?
     };
@@ -6219,8 +6220,7 @@ fn wave3_asymptotic_limits(dm: &DiscreteModel, o: &Options) -> Result<(), String
             qtilde: o.qtilde,
             rule,
             signal_for_expected: o.signal_for_expected,
-            expected_only: false,
-            observed_only: false,
+            ..LimitsOptions::default()
         })?;
         let obs_lim = run_limits(&LimitsOptions {
             cl: o.cl,
@@ -6228,8 +6228,8 @@ fn wave3_asymptotic_limits(dm: &DiscreteModel, o: &Options) -> Result<(), String
             qtilde: o.qtilde,
             rule,
             signal_for_expected: 0.0,
-            expected_only: false,
             observed_only: true,
+            ..LimitsOptions::default()
         })?;
         Limits {
             expected: exp_lim.expected,
@@ -6244,6 +6244,7 @@ fn wave3_asymptotic_limits(dm: &DiscreteModel, o: &Options) -> Result<(), String
             signal_for_expected: o.signal_for_expected,
             expected_only: !observed && !prefit,
             observed_only: !expected,
+            ..LimitsOptions::default()
         })?
     };
 
