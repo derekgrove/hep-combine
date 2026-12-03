@@ -45,6 +45,7 @@ pub mod selector;
 pub mod shapes;
 pub mod snapshot;
 pub mod stats;
+pub mod toys;
 pub mod validate;
 pub mod zscore;
 
