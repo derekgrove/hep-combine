@@ -88,7 +88,7 @@ pub struct Card {
 /// The pdf types and directives Combine knows (`parseCard`).
 const KNOWN: &[&str] = &["lnN", "lnU", "gmM", "trG", "gmN", "unif", "dFD", "dFD2", "constr", "param", "flatParam", "extArg", "rateParam", "discrete", "edit", "group", "autoMCStats"];
 /// Those `datacard.rs` stops on.
-const NOT_IN_COMBINE_FIT: &[&str] = &["gmM", "trG", "unif", "dFD", "dFD2", "constr", "discrete", "edit"];
+const NOT_IN_COMBINE_FIT: &[&str] = &["gmM", "trG", "unif", "dFD", "dFD2"];
 
 fn is_entry_pdf(pdf: &str) -> bool {
     matches!(pdf, "lnN" | "lnU" | "gmM" | "trG" | "gmN" | "unif" | "dFD" | "dFD2") || pdf.starts_with("shape")
@@ -437,9 +437,49 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
         }
         match pdf {
             p if is_entry_pdf(p) => {}
-            "constr" | "discrete" => {
-                if pdf == "constr" {
-                    kmax_count += 1;
+            "constr" => {
+                kmax_count += 1;
+                if words.len() < 4 || words.len() > 5 {
+                    out.at(
+                        "badSyntax",
+                        Severity::Error,
+                        n,
+                        Some(&words[1]),
+                        format!("constr {name}: expected '<name> constr <formula> [<args>] <delta>'"),
+                    );
+                } else {
+                    let delta_word = words.last().unwrap();
+                    let raw_delta = if let Some((_, rest)) = delta_word.text.split_once('[') {
+                        rest.strip_suffix(']').unwrap_or(rest)
+                    } else {
+                        delta_word.text.as_str()
+                    };
+                    match raw_delta.parse::<f64>() {
+                        Ok(v) if !v.is_finite() => {
+                            out.at("nonFinite", Severity::Error, n, Some(delta_word), format!("constr {name}: delta is {}", delta_word.text));
+                        }
+                        Ok(v) if v <= 0.0 => {
+                            out.at("badNumber", Severity::Error, n, Some(delta_word), format!("constr {name}: delta must be > 0, got {}", delta_word.text));
+                        }
+                        Err(_) => {
+                            out.at("badNumber", Severity::Error, n, Some(delta_word), format!("constr {name}: '{}' is not a valid positive delta", delta_word.text));
+                        }
+                        Ok(_) => {}
+                    }
+                }
+                existing.insert(name.clone());
+                card.names.push((name, n));
+                continue;
+            }
+            "discrete" => {
+                if words.len() != 2 {
+                    out.at(
+                        "badSyntax",
+                        Severity::Error,
+                        n,
+                        Some(&words[2]),
+                        format!("discrete {name}: expected '<name> discrete' with no extra arguments"),
+                    );
                 }
                 existing.insert(name.clone());
                 card.names.push((name, n));
@@ -447,6 +487,18 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
             }
             "edit" => {
                 kmax_unknown = true;
+                let word_strs: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+                let place = format!("{path}:{n}");
+                match crate::cards::nuisance_edit::parse_edit_words(&word_strs, &place) {
+                    Ok(edit) => {
+                        for created in edit.created_names() {
+                            existing.insert(created.to_string());
+                        }
+                    }
+                    Err(e) => {
+                        out.at("badSyntax", Severity::Error, n, words.get(2).or(Some(&words[1])), e.0);
+                    }
+                }
                 continue;
             }
             "param" => {
