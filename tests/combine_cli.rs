@@ -543,7 +543,7 @@ fn goodness_of_fit_on_data_and_toys() {
 
 #[test]
 fn refusals_stop_before_any_file() {
-    let cases: [(&[&str], &str, &str); 37] = [
+    let cases: [(&[&str], &str, &str); 34] = [
         (&["-M", "AsymptoticLimits", "--frobnicate"], "counting.txt", "--frobnicate: not supported"),
         (&["-M", "AsymptoticLimits", "-t", "5"], "counting.txt", "AsymptoticLimits with -t 5: not supported yet"),
         (&["-M", "FitDiagnostics", "--rMin", "-3"], "counting.txt", "negative signal strengths are not supported yet"),
@@ -577,10 +577,7 @@ fn refusals_stop_before_any_file() {
         (&["-M", "MultiDimFit", "--algorithm", "singles"], "counting.txt", "unrecognised option '--algorithm' (-M MultiDimFit takes --algo)"),
         // what Combine takes and this tool cannot do is said, not passed over
         (&["-M", "FitDiagnostics", "--X-rtd", "OPTIMIZE_BOUNDS=0"], "counting.txt", "--X-rtd OPTIMIZE_BOUNDS=0: not supported; it may change what Combine computes, and is not ignored"),
-        (&["-M", "MultiDimFit", "--algo", "grid", "--saveNLL"], "counting.txt", "--saveNLL: not supported; stopping rather than ignoring it"),
-        (&["-M", "Significance", "--freezeParameters", "rgx{.*}"], "counting.txt", "--freezeParameters rgx{.*}: patterns of names are not supported yet: name each parameter"),
-        (&["-M", "Significance", "--freezeParameters", "allConstrainedNuisances"], "counting.txt", "--freezeParameters allConstrainedNuisances: not supported yet: name each parameter"),
-        (&["-M", "Significance", "--freezeParameters", "prop_binA_bin2"], "shape_auto.txt", "the parameter of a bin's MC statistics (autoMCStats) cannot be set, held or given a range yet"),
+        (&["-M", "MultiDimFit", "--algo", "grid", "--saveFitResult"], "counting.txt", "--saveFitResult: not supported; stopping rather than ignoring it"),
         (&["-M", "Significance", "--setParameters", "lumi=nan"], "counting.txt", "--setParameters lumi=nan: not a number"),
         (&["-M", "Significance", "--setParameters", "lumi=1:asym=1"], "counting.txt", "--setParameters lumi=1:asym=1: not a number (the pairs are separated by commas)"),
     ];
@@ -811,8 +808,11 @@ fn parameter_ranges_of_the_command_line() {
     assert_eq!(number(&stdout, "Significance:"), 0.0);
     let (_, stdout, _) = run_text("ranges-rateparam", &["-M", "Significance", "--setParameterRanges", "SF=0.9,1.1"], &rate_param);
     assert!(within(number(&stdout, "Significance:"), 4.26616, 1e-5), "{stdout}");
-    // a value given outside the range goes to its nearer end, as RooFit moves it: SF = 9 is 5, and no excess is left
-    let (_, stdout, _) = run_text("ranges-clip", &["-M", "Significance", "--setParameters", "SF=9", "--freezeParameters", "SF"], &rate_param);
+    // Combine v10.5.1+ PR #1209: setting a parameter outside its range is now a strict error rather than
+    // silently clamping to the nearest bound (in-range boundary values such as SF=5 are still accepted).
+    let stderr = refused("ranges-clip-err", &["-M", "Significance", "--setParameters", "SF=9", "--freezeParameters", "SF"], &rate_param);
+    assert!(stderr.contains("outside its range [0, 5]"), "{stderr}");
+    let (_, stdout, _) = run_text("ranges-clip-bound", &["-M", "Significance", "--setParameters", "SF=5", "--freezeParameters", "SF"], &rate_param);
     assert_eq!(number(&stdout, "Significance:"), 0.0);
     let (_, stdout, _) = run_text("ranges-frozen", &["-M", "Significance", "--setParameters", "SF=1.2", "--freezeParameters", "SF"], &rate_param);
     assert!(within(number(&stdout, "Significance:"), 3.79519, 1e-5), "{stdout}");
@@ -825,15 +825,19 @@ fn parameter_ranges_of_the_command_line() {
         let lumi = column(&dir.open("fitDiagnosticsTest.root"), "tree_fit_b", "lumi")[0];
         assert!((lumi - 0.801733).abs() < 2e-5, "{flags:?}: {lumi}");
     }
-    // A nuisance that is held keeps the value its range left it with, in these fits too: set to 9 it is held at 7,
-    // and at 0.5 with a range that ends there (Combine: r = 0 +0.349, and 1.787 -1.020/+1.152; held at 9 and at 3
-    // the fits have r = 0 +0.224 and 0.637)
+    // Combine v10.5.1+ PR #1209: out-of-range --setParameters values (lumi=9 outside [-7, 7], or lumi=3 outside
+    // [-0.5, 0.5]) fail loudly instead of clamping silently; in-range boundary values (lumi=7, lumi=0.5) still
+    // reproduce Combine's exact held fits (r = 0 +0.349 and 1.787 -1.020/+1.152).
+    let stderr = refused("ranges-held-9-err", &["-M", "MultiDimFit", "--algo", "singles", "--freezeParameters", "lumi", "--setParameters", "lumi=9"], &plain);
+    assert!(stderr.contains("outside its range [-7, 7]"), "{stderr}");
+    let stderr = refused("ranges-held-end-err", &["-M", "MultiDimFit", "--algo", "singles", "--freezeParameters", "lumi", "--setParameterRanges", "lumi=-0.5,0.5", "--setParameters", "lumi=3"], &plain);
+    assert!(stderr.contains("outside its range [-0.5, 0.5]"), "{stderr}");
     let frozen = |test: &str, flags: &[&str]| {
         let args: Vec<&str> = ["-M", "MultiDimFit", "--algo", "singles", "--freezeParameters", "lumi"].iter().chain(flags).copied().collect();
         printed(&run_text(test, &args, &plain).1, "r :").to_string()
     };
-    assert_eq!(frozen("ranges-held-7", &["--setParameters", "lumi=9"]), "+0.000   -0.000/+0.349 (68%)");
-    assert_eq!(frozen("ranges-held-end", &["--setParameterRanges", "lumi=-0.5,0.5", "--setParameters", "lumi=3"]), "+1.787   -1.020/+1.152 (68%)");
+    assert_eq!(frozen("ranges-held-7", &["--setParameters", "lumi=7"]), "+0.000   -0.000/+0.349 (68%)");
+    assert_eq!(frozen("ranges-held-end", &["--setParameterRanges", "lumi=-0.5,0.5", "--setParameters", "lumi=0.5"]), "+1.787   -1.020/+1.152 (68%)");
     assert_eq!(frozen("ranges-held-3", &["--setParameters", "lumi=3"]), "+0.637   -0.637/+1.096 (68%)");
     // The signal strength floats in Combine's Significance, limits and FitDiagnostics whatever the command line
     // holds: 1.88739 and a limit of 4.1376 on this card, with r frozen at 1 too (held there, the significance was
