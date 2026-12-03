@@ -40,6 +40,14 @@ combine-fit inspect-workspace ws.root --export-hs3 ws.hs3.json                  
 combine-fit parametric-fit ws.root --sumw2 --json fit.json --plot fit.pdf              # unbinned/binned parametric EML fit
 combine-fit envelope-scan ws.root --poi r --points 41 --strategy bnb --plot env.pdf    # RooMultiPdf discrete envelope scan
 combine-fit bias-study   ws.root --toys 200 --inject 0,1 --fit-fixed --plot bias.pdf   # M×M discrete profiling bias study
+combine-fit krylov-fit   card.txt --tol 1e-6 --json krylov.json                        # mega-scale matrix-free Newton-CG
+combine-fit global-impacts card.txt --krylov --json gimpacts.json                      # orthogonal RABBIT global-obs impacts
+combine-fit hs3          card.txt --to-hs3 model.hs3.json --to-pyhf model.pyhf.json    # bidirectional HS3 v0.2 & pyhf JSON
+combine-fit simplified   card.txt --toys 500 --json sl.json                            # SLv1/SLv2 (overall_total_M3) export
+combine-fit bayesian     card.txt --method hmc --prior flat --cl 0.95 --json bayes.json # BayesianSimple/ToyMC/MCMC/HMC
+combine-fit ccc          card.txt --json ccc.json                                      # ChannelCompatibilityCheck
+combine-fit html-report  card.txt --out report.html                                    # zero-CDN interactive HTML5 dashboard
+combine-fit prune-card   card.txt --out pruned.txt --min-lnn 0.005                     # pruneUncerts + CSV/JSON export
 ```
 
 As a library:
@@ -76,14 +84,17 @@ ln -s "$(which combine-fit)" combine
 ./combine -M HybridNew --LHCmode LHC-limits -T 2000 [--expectedFromGrid 0.5] card.txt
 ./combine -M FeldmanCousins --cl 0.90 -T 1000 card.txt
 ./combine -M GenerateOnly -t 500 --saveToys card.txt
-./combine -M GoodnessOfFit --algo saturated card.txt [-t 500 --toysFrequentist]
+./combine -M GoodnessOfFit --algo saturated|KS|AD card.txt [-t 500 --toysFrequentist]
+./combine -M ChannelCompatibilityCheck card.txt [--group ee=ch_ee --fixedSignalStrength 1]
+./combine -M BayesianSimple|BayesianToyMC|MarkovChainMC card.txt [--cl 0.95 --proposal hmc]
 ```
 
 The files are real ROOT files, written uncompressed without ROOT by `hep-root`'s writer, and read by ROOT and uproot.
 Built-in and declarative TOML/JSON physics models (`--physics-model` / `--PO`), `--channel-masks`, negative `--rMin`,
-multi-POI workflows, and binary `.root` `RooWorkspace` / declarative TOML / HS3 `v0.2` parametric, unbinned EML, and
-`RooMultiPdf` discrete-profiling inputs work end-to-end without ROOT or `text2workspace.py`. A flag it does not know
-stops the run, and `-h` prints the ones it takes. Not yet: `Bayesian*`/MCMC and `KS`/`AD` goodness-of-fit (Wave 4).
+multi-POI workflows, binary `.root` `RooWorkspace` / declarative TOML / HS3 `v0.2` / `pyhf` inputs, unbinned EML,
+`RooMultiPdf` discrete profiling, `Bayesian*`/MCMC+HMC, `ChannelCompatibilityCheck`, `KS`/`AD` GoF, and semantic
+`--X-rtd` controls all work end-to-end without ROOT or `text2workspace.py`. Standalone PyO3 Python bindings live in
+`bindings/python/`. A flag it does not know stops the run, and `-h` prints the ones it takes.
 
 **The command line** is read as Combine's is, by the rules of boost's parser: an option is given once (`--X-rtd`
 and `--cminFallbackAlgo` any number of times), a flag takes no value (`--toysFrequentist=0` is an error), and
