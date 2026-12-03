@@ -24,6 +24,7 @@
 pub mod combine_cli;
 pub mod datacard;
 pub mod diagnostics;
+pub mod fast_scan;
 pub mod fit;
 pub mod formula;
 pub mod impacts;
@@ -33,6 +34,7 @@ pub mod model;
 pub mod names;
 #[cfg(feature = "plots")]
 pub mod plots;
+pub mod pulls;
 pub mod pyfmt;
 pub mod robust_hesse;
 pub mod root_math;
