@@ -33,6 +33,7 @@ pub mod model;
 pub mod names;
 #[cfg(feature = "plots")]
 pub mod plots;
+pub mod postfit_shapes;
 pub mod pyfmt;
 pub mod robust_hesse;
 pub mod root_math;

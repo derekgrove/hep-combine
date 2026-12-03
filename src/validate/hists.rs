@@ -16,7 +16,7 @@ use hep_root::file::{latest_cycles, Key};
 use hep_root::streamer_info::ElementKind;
 use hep_root::{BinErrorOption, Dataset, LocalFile, Node, RootFile, Workspace};
 
-/// The class of a one-dimensional histogram, by what a cell holds.
+/// The class of a one- or two-dimensional histogram, by what a cell holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
     /// `TH1C`: whole numbers.
@@ -31,10 +31,22 @@ pub enum Class {
     F,
     /// `TH1D`: doubles.
     D,
+    /// `TH2C`: 2D whole numbers.
+    C2,
+    /// `TH2S`: 2D whole numbers.
+    S2,
+    /// `TH2I`: 2D whole numbers.
+    I2,
+    /// `TH2L`: 2D whole numbers.
+    L2,
+    /// `TH2F`: 2D 32-bit floats.
+    F2,
+    /// `TH2D`: 2D doubles.
+    D2,
 }
 
 impl Class {
-    /// The class called `name`, if it is a one-dimensional histogram class.
+    /// The class called `name`, if it is a one- or two-dimensional histogram class.
     pub fn of(name: &str) -> Option<Class> {
         Some(match name {
             "TH1C" => Class::C,
@@ -43,6 +55,12 @@ impl Class {
             "TH1L" => Class::L,
             "TH1F" => Class::F,
             "TH1D" => Class::D,
+            "TH2C" => Class::C2,
+            "TH2S" => Class::S2,
+            "TH2I" => Class::I2,
+            "TH2L" => Class::L2,
+            "TH2F" => Class::F2,
+            "TH2D" => Class::D2,
             _ => return None,
         })
     }
@@ -56,20 +74,35 @@ impl Class {
             Class::L => "TH1L",
             Class::F => "TH1F",
             Class::D => "TH1D",
+            Class::C2 => "TH2C",
+            Class::S2 => "TH2S",
+            Class::I2 => "TH2I",
+            Class::L2 => "TH2L",
+            Class::F2 => "TH2F",
+            Class::D2 => "TH2D",
         }
     }
 
-    /// A `TH1F` or `TH1D`: the classes CombineHarvester can sum (`Process::ShapeAsTH1F` throws on the others).
+    /// 1 for `TH1*`, 2 for `TH2*`.
+    pub fn dimension(self) -> usize {
+        match self {
+            Class::C | Class::S | Class::I | Class::L | Class::F | Class::D => 1,
+            Class::C2 | Class::S2 | Class::I2 | Class::L2 | Class::F2 | Class::D2 => 2,
+        }
+    }
+
+    /// A `TH1F`, `TH1D`, `TH2F` or `TH2D`: floating-point histogram classes that can be normalised and summed.
     pub fn real(self) -> bool {
-        matches!(self, Class::F | Class::D)
+        matches!(self, Class::F | Class::D | Class::F2 | Class::D2)
     }
 }
 
-/// A one-dimensional histogram as ROOT holds it: every cell (underflow, the bins, overflow), the sums of squared
-/// weights if it keeps them, and `fEntries`.
+/// A one- or two-dimensional histogram as ROOT holds it: every cell (underflow, the bins, overflow; 2D histograms
+/// flattened in Combine's `FastHisto2D` order `ix` outer `0..nx`, `iy` inner `0..ny` between zero flow cells), the
+/// sums of squared weights if it keeps them, and `fEntries`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct H {
-    /// What a cell holds: a `TH1F` rounds its contents to 32-bit floats, an integer class cuts them to whole numbers.
+    /// What a cell holds: a `TH1F`/`TH2F` rounds its contents to 32-bit floats, an integer class cuts them to whole numbers.
     pub class: Class,
     /// The `bins + 2` cells.
     pub cells: Vec<f64>,
@@ -80,12 +113,56 @@ pub struct H {
     /// `GetBinErrorOption()`: the errors the histogram is set to give (`kNormal`, or Poisson intervals). It stays
     /// with the histogram through `Clone`, `Scale` and `Copy`.
     pub error_option: BinErrorOption,
+    /// For 2D histograms (`TH2*`), the `(nx, ny)` bin counts; `None` for 1D histograms.
+    pub dims_2d: Option<(usize, usize)>,
 }
 
 impl H {
-    /// The histogram of class `class` as read from a file.
+    /// The one-dimensional histogram of class `class` as read from a file.
     pub fn from_root(class: Class, h: &hep_root::Histogram1D) -> H {
-        H { class, cells: h.contents.clone(), sumw2: (!h.sumw2.is_empty()).then(|| h.sumw2.clone()), entries: h.entries, error_option: h.bin_error_option }
+        H {
+            class,
+            cells: h.contents.clone(),
+            sumw2: (!h.sumw2.is_empty()).then(|| h.sumw2.clone()),
+            entries: h.entries,
+            error_option: h.bin_error_option,
+            dims_2d: None,
+        }
+    }
+
+    /// The two-dimensional histogram of class `class` as read from a file, flattened in Combine's deterministic
+    /// `FastHisto2D` / `FastVerticalInterpHistPdf2D2` order (`ix` in `0..nx`, `iy` in `0..ny`).
+    pub fn from_root_2d(class: Class, h: &hep_root::Histogram2D) -> H {
+        let (nx, ny) = (h.x_axis.bins, h.y_axis.bins);
+        let mut cells = Vec::with_capacity(nx * ny + 2);
+        cells.push(0.0);
+        let has_sumw2 = !h.sumw2.is_empty();
+        let mut sumw2 = has_sumw2.then(|| {
+            let mut v = Vec::with_capacity(nx * ny + 2);
+            v.push(0.0);
+            v
+        });
+        for ix in 0..nx {
+            for iy in 0..ny {
+                let cell = h.cell(ix + 1, iy + 1).expect("in-range 2D bin");
+                cells.push(h.contents[cell]);
+                if let Some(ref mut s) = sumw2 {
+                    s.push(h.sumw2[cell]);
+                }
+            }
+        }
+        cells.push(0.0);
+        if let Some(ref mut s) = sumw2 {
+            s.push(0.0);
+        }
+        H {
+            class,
+            cells,
+            sumw2,
+            entries: h.entries,
+            error_option: h.bin_error_option,
+            dims_2d: Some((nx, ny)),
+        }
     }
 
     /// A histogram with these bin contents (no underflow or overflow), with or without sums of squared weights.
@@ -99,7 +176,14 @@ impl H {
             v.push(0.0);
             v
         });
-        let mut h = H { class, cells, sumw2, entries: bins.len() as f64, error_option: BinErrorOption::Normal };
+        let mut h = H {
+            class,
+            cells,
+            sumw2,
+            entries: bins.len() as f64,
+            error_option: BinErrorOption::Normal,
+            dims_2d: None,
+        };
         h.cells = h.cells.iter().map(|&v| h.store(v)).collect();
         h
     }
@@ -133,9 +217,9 @@ impl H {
     /// fraction. The ranges of the integer types are not modelled.
     fn store(&self, v: f64) -> f64 {
         match self.class {
-            Class::F => v as f32 as f64,
-            Class::D => v,
-            Class::C | Class::S | Class::I | Class::L => v.trunc(),
+            Class::F | Class::F2 => v as f32 as f64,
+            Class::D | Class::D2 => v,
+            Class::C | Class::S | Class::I | Class::L | Class::C2 | Class::S2 | Class::I2 | Class::L2 => v.trunc(),
         }
     }
 
@@ -183,10 +267,10 @@ impl H {
         self.entries = 0.0;
     }
 
-    /// `TH1::Add(other)` of a `TH1F` or `TH1D`: cell by cell, squared errors added; ROOT refuses (and changes
-    /// nothing) when the bin counts differ, which is returned as `false`.
+    /// `TH1::Add(other)` of a `TH1F`/`TH1D` (or flattened `TH2F`/`TH2D`): cell by cell, squared errors added; ROOT
+    /// refuses (and changes nothing) when the bin counts (or 2D dimensions) differ, which is returned as `false`.
     pub fn add(&mut self, other: &H) -> bool {
-        if other.cells.len() != self.cells.len() {
+        if other.cells.len() != self.cells.len() || other.dims_2d != self.dims_2d {
             return false;
         }
         if self.sumw2.is_none() && other.sumw2.is_some() {
@@ -346,10 +430,12 @@ impl Files {
             Err(e) => return Fetched::Unreadable(e),
         };
         let Some(class) = Class::of(&k.class_name) else {
-            return Fetched::Unreadable(format!("a {}, not a one-dimensional histogram (TH1F, TH1D, ...)", k.class_name));
+            return Fetched::Unreadable(format!("a {}, not a one- or two-dimensional histogram (TH1F, TH1D, TH2F, TH2D, ...)", k.class_name));
         };
-        match opened.file.histogram(&k) {
-            Ok(h) => Fetched::Hist(H::from_root(class, &h)),
+        match opened.file.any_histogram(&k) {
+            Ok(hep_root::AnyHistogram::One(h)) => Fetched::Hist(H::from_root(class, &h)),
+            Ok(hep_root::AnyHistogram::Two(h)) => Fetched::Hist(H::from_root_2d(class, &h)),
+            Ok(hep_root::AnyHistogram::Three(_)) => Fetched::Unreadable(format!("a {}, not a one- or two-dimensional histogram", k.class_name)),
             Err(e) => Fetched::Unreadable(e.to_string()),
         }
     }
@@ -473,7 +559,10 @@ mod tests {
             }
         }
         assert_eq!(Class::of("TH1I").map(Class::name), Some("TH1I"));
-        assert_eq!((Class::of("TH2F"), Class::of("TProfile")), (None, None));
+        assert_eq!(Class::of("TH2F"), Some(Class::F2));
+        assert_eq!(Class::of("TH2D").map(Class::name), Some("TH2D"));
+        assert_eq!((Class::F2.dimension(), Class::F2.real()), (2, true));
+        assert_eq!((Class::of("TH3F"), Class::of("TProfile")), (None, None));
     }
 
     #[test]
