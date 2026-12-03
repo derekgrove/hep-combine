@@ -8,11 +8,13 @@
 
 mod axes;
 mod canvas;
+pub mod contour;
 pub mod gof;
 mod grid;
 pub mod scan;
 mod viridis;
 
+pub use contour::{plot_contour_2d, ContourPlotOptions, ContourPlotResult, PlottedContour};
 pub use gof::{plot_gof, GofPlotOptions, GofPlotResult};
 pub use scan::{
     analyze_scan, plot_scan, BreakdownComponent, Crossing, LevelInterval, LineStyle, ScanCurve,

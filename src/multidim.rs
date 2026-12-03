@@ -1,0 +1,2846 @@
+//! Multi-POI `MultiDimFit` profile-likelihood engine (CMS Combine `-M MultiDimFit`, `G2.02` & `G2.09`).
+//!
+//! Operates over arbitrary active Parameters of Interest (`model.pois`, 1D, 2D, ..., $K$-D, or an explicit
+//! `-P` / `parameters` subset) and implements all ten `MultiDimFit` algorithms:
+//! - [`MultiDimAlgo::None`]: global ML fit across active POIs.
+//! - [`MultiDimAlgo::Singles`]: 1D profile-likelihood 68% (and optional 95%) intervals for every active POI,
+//!   honoring `float_other_pois`, `robust_fit`, and Combine's `0.494473` vs `0.5` error-level split.
+//! - [`MultiDimAlgo::Grid`]: 1D, 2D, and $N$-D Cartesian profile-likelihood grids with `points` / `grid_points`,
+//!   `align_edges`, `square_dist_poi_step`, `first_point` / `last_point` slicing, `float_other_pois`, `fast_scan`,
+//!   `auto_bounds_pois` / `auto_max_pois`, parallelized via `rayon`.
+//! - [`MultiDimAlgo::Cross`]: exact axis-aligned (`doBox`) and diagonal boundary crossings where
+//!   $2\Delta\mathrm{NLL} = F^{-1}_{\chi^2_K}(\mathrm{CL})$.
+//! - [`MultiDimAlgo::Contour2D`]: smooth 2D confidence contours at requested CLs (default 68% [$2\Delta\mathrm{NLL} = 2.2957$]
+//!   and 95% [$2\Delta\mathrm{NLL} = 5.9915$]) combining exact radial Brent root-finding with marching squares over
+//!   a refined 2D profile grid.
+//! - [`MultiDimAlgo::Random`]: deterministic seeded uniform or Latin Hypercube sampling inside the $K$-D POI box,
+//!   parallelized via `rayon`.
+//! - [`MultiDimAlgo::Fixed`]: profiled $2\Delta\mathrm{NLL}$, $\chi^2_K$ $p$-value, and conditional fit at a
+//!   fixed POI point (e.g. SM `(1.0, 1.0)`).
+//! - [`MultiDimAlgo::FromFile`]: parallel profiled evaluation across an arbitrary table of POI points parsed via
+//!   [`parse_points_csv`] (`--fromfile pts.csv`).
+//! - [`MultiDimAlgo::Impact`]: single-nuisance impact mode refitting active POIs at $\hat\theta \pm \sigma_\theta$.
+//! - [`MultiDimAlgo::Mus`]: multi-signal strength summary mode across all active POIs.
+//!
+//! All NLL differences are strictly referenced to the global minimum (`delta_nll = nll - best_nll >= 0`). If any
+//! scanned point uncovers a strictly deeper minimum than the initial fit, the global minimum is polished and updated,
+//! a warning is recorded, and all `delta_nll` / `quantile_expected` entries are re-zeroed relative to the true minimum.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+use nalgebra::DMatrix;
+use rayon::prelude::*;
+use serde_json::{json, Map, Value};
+use statrs::distribution::{ChiSquared, ContinuousCDF};
+
+use crate::fit::{fit_with, FitResult, Rng};
+use crate::model::Model;
+use crate::pyfmt::g;
+use crate::roots::brentq;
+use crate::stats::{norm_isf, norm_sf};
+
+/// Exact $1\sigma$ (68.2689% CL) 1D profile-likelihood NLL rise ($\Delta\mathrm{NLL} = 0.5$).
+pub const DELTA_NLL_1SIGMA: f64 = 0.5;
+
+/// Combine's `FitterAlgoBase` 68.00% CL 1D NLL rise: $\frac{1}{2} F^{-1}_{\chi^2_1}(0.68) \approx 0.4944732407$.
+/// Used by Combine's `--robustFit 1` and `--X-rtd MINIMIZER_no_analytic`.
+pub const DELTA_NLL_68_COMBINE: f64 = 0.494_473_240_739_011_4;
+
+/// 1D 95.00% CL NLL rise: $\frac{1}{2} F^{-1}_{\chi^2_1}(0.95) \approx 1.92072941$.
+pub const DELTA_NLL_95_1D: f64 = 1.920_729_410_347_062;
+
+/// Standard $1\sigma$ confidence level $\operatorname{erf}(1/\sqrt{2}) \approx 0.68268949$.
+/// In 2D, $F^{-1}_{\chi^2_2}(\mathrm{CL}_{1\sigma}) = -2\ln(1 - \mathrm{CL}_{1\sigma}) \approx 2.2957489$.
+pub const CL_1SIGMA: f64 = 0.682_689_492_137_085_9;
+
+/// Standard 2D 68.27% CL ($1\sigma$) contour level in $2\Delta\mathrm{NLL}$: $2.2957489\ldots$
+pub const TWO_DELTA_NLL_2D_68: f64 = 2.295_748_928_898_636;
+
+/// Standard 2D 95.00% CL contour level in $2\Delta\mathrm{NLL}$: $F^{-1}_{\chi^2_2}(0.95) = 5.9914645\ldots$
+pub const TWO_DELTA_NLL_2D_95: f64 = 5.991_464_547_107_982;
+
+/// Relative NLL improvement threshold beyond which a scanned point triggers a deeper-minimum update.
+const DEEPER_MIN_TOL: f64 = 1e-5;
+
+/// Chi-squared upper-tail quantile $F^{-1}_{\chi^2_k}(\mathrm{cl})$ for $k \ge 1$ degrees of freedom and
+/// $\mathrm{cl} \in (0, 1)$.
+pub fn chi2_quantile(cl: f64, ndof: usize) -> Result<f64, String> {
+    if ndof == 0 {
+        return Err("chi2_quantile: degrees of freedom must be >= 1".into());
+    }
+    if !(cl > 0.0 && cl < 1.0 && cl.is_finite()) {
+        return Err(format!("chi2_quantile: cl must lie in (0, 1), got {cl}"));
+    }
+    let q = match ndof {
+        1 => {
+            let z = norm_isf(0.5 * (1.0 - cl));
+            z * z
+        }
+        2 => -2.0 * (1.0 - cl).ln(),
+        k => {
+            let dist = ChiSquared::new(k as f64).map_err(|e| format!("chi2_quantile: {e}"))?;
+            dist.inverse_cdf(cl)
+        }
+    };
+    Ok(q)
+}
+
+/// Chi-squared upper-tail probability $p = 1 - F_{\chi^2_k}(2\Delta\mathrm{NLL})$ (Combine's
+/// `ROOT::Math::chisquared_cdf_c(q, k)`). Returns `1.0` for `two_delta_nll <= 0` and `0.0` for non-finite values.
+pub fn chi2_pvalue(two_delta_nll: f64, ndof: usize) -> f64 {
+    if ndof == 0 || !two_delta_nll.is_finite() {
+        return 0.0;
+    }
+    if two_delta_nll <= 0.0 {
+        return 1.0;
+    }
+    match ndof {
+        1 => (2.0 * norm_sf(two_delta_nll.sqrt())).clamp(0.0, 1.0),
+        2 => (-0.5 * two_delta_nll).exp().clamp(0.0, 1.0),
+        k => ChiSquared::new(k as f64)
+            .map(|d| d.sf(two_delta_nll).clamp(0.0, 1.0))
+            .unwrap_or(0.0),
+    }
+}
+
+/// Algorithm executed by [`multi_dim_fit`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum MultiDimAlgo {
+    /// Global best fit across all active POIs (`--algo none`).
+    None,
+    /// 1D 68% (and optional 95%) profile-likelihood interval for every active POI (`--algo singles`).
+    Singles,
+    /// 1D, 2D, or $N$-D Cartesian profile-likelihood grid (`--algo grid`).
+    Grid,
+    /// Exact axis-aligned (`doBox`) and diagonal confidence-region boundary points where
+    /// $2\Delta\mathrm{NLL} = F^{-1}_{\chi^2_K}(\mathrm{cl})$ (`--algo cross`).
+    Cross,
+    /// Smooth 2D confidence contour curves at requested CLs via radial root-finding + marching squares
+    /// over a refined 2D profile grid (`--algo contour2d`).
+    Contour2D,
+    /// Deterministic seeded uniform or Latin Hypercube sampling of `points` coordinates inside the $K$-D POI box
+    /// (`--algo random`).
+    Random,
+    /// Evaluate profiled $2\Delta\mathrm{NLL}$, $\chi^2_K$ $p$-value, and conditional fit at `opts.fixed_point`
+    /// (`--algo fixed`).
+    Fixed,
+    /// Evaluate profiled $2\Delta\mathrm{NLL}$ across an arbitrary list of `(name, value)` POI points
+    /// (`--fromfile pts.csv`).
+    FromFile(Vec<Vec<(String, f64)>>),
+    /// Single-nuisance impact mode: find $\pm 1\sigma$ interval of the named nuisance and refit all active POIs
+    /// (`--algo impact`).
+    Impact(String),
+    /// Multi-signal strength summary mode across all active POIs (`--algo mus`).
+    Mus,
+}
+
+impl MultiDimAlgo {
+    /// Short Combine-style algorithm name.
+    pub fn name(&self) -> &'static str {
+        match self {
+            MultiDimAlgo::None => "none",
+            MultiDimAlgo::Singles => "singles",
+            MultiDimAlgo::Grid => "grid",
+            MultiDimAlgo::Cross => "cross",
+            MultiDimAlgo::Contour2D => "contour2d",
+            MultiDimAlgo::Random => "random",
+            MultiDimAlgo::Fixed => "fixed",
+            MultiDimAlgo::FromFile(_) => "fromfile",
+            MultiDimAlgo::Impact(_) => "impact",
+            MultiDimAlgo::Mus => "mus",
+        }
+    }
+}
+
+/// Configuration for [`multi_dim_fit`].
+#[derive(Debug, Clone)]
+pub struct MultiDimOptions {
+    /// Algorithm to execute (default: [`MultiDimAlgo::None`]).
+    pub algo: MultiDimAlgo,
+    /// Explicit subset of parameters to scan/fit (`-P p1 -P p2`). Empty = all active `model.pois`.
+    pub parameters: Vec<String>,
+    /// Keep non-selected model POIs floating (`true`, `--floatOtherPOIs 1`) or frozen at initial values (`false`, default).
+    pub float_other_pois: bool,
+    /// Confidence level for `Cross` (and single-CL helpers); default `0.68268949...` ($1\sigma$).
+    pub cl: f64,
+    /// Use Combine's exact 68.00% CL threshold (`0.494473...`) instead of $1\sigma$ (`0.5`) in `Singles` / `Impact`.
+    pub combine_exact_68: bool,
+    /// Enable Combine's `--robustFit 1` mode (uses `DELTA_NLL_68_COMBINE` unless overridden by `delta_nll`).
+    pub robust_fit: bool,
+    /// Also compute 95% CL intervals in `Singles` and `Mus` (`--do95`).
+    pub do_95: bool,
+    /// Explicit $\Delta\mathrm{NLL}$ crossing level override for `Singles` / `Impact` (e.g. `Some(0.5)` or
+    /// `Some(0.4944731145)`). When `None`, uses `0.494473...` if `robust_fit || combine_exact_68`, else `0.5`.
+    pub delta_nll: Option<f64>,
+    /// Target total point count for `Grid`, `Random`, and `Contour2D` (default: `50`).
+    pub points: usize,
+    /// Optional explicit per-axis point counts for `Grid` (`--gridPoints n1,n2,...`); overrides `points` if non-empty.
+    pub grid_points: Vec<usize>,
+    /// Align grid points onto exact `[min, max]` edges (`--alignEdges 1`; default `false` = cell-centered).
+    pub align_edges: bool,
+    /// Use Combine's `--squareDistPoiStep` spacing (denser near range midpoint).
+    pub square_dist_poi_step: bool,
+    /// Optional 0-based inclusive start index for splitting a grid scan (`--firstPoint`).
+    pub first_point: Option<usize>,
+    /// Optional 0-based inclusive end index for splitting a grid scan (`--lastPoint`).
+    pub last_point: Option<usize>,
+    /// Hold all non-scanned nuisances (including BB-lite bins) fixed at global best-fit values without profiling
+    /// (`--fastScan`).
+    pub fast_scan: bool,
+    /// Skip the initial global fit and reference `delta_nll` to `model.initial` (`--skipInitialFit`).
+    pub skip_initial_fit: bool,
+    /// Auto-expand both lower and upper bounds of named POIs (or `"*"` for all active POIs) when fitted within
+    /// 10% of a finite boundary (`--autoBoundsPOIs`).
+    pub auto_bounds_pois: Vec<String>,
+    /// Auto-expand upper bound of named POIs (or `"*"` for all active POIs) when fitted within 10% of a finite
+    /// upper boundary (`--autoMaxPOIs`).
+    pub auto_max_pois: Vec<String>,
+    /// Fixed coordinates for [`MultiDimAlgo::Fixed`] (`--fixedPointPOIs k1=v1,k2=v2`).
+    pub fixed_point: Vec<(String, f64)>,
+    /// Confidence levels for [`MultiDimAlgo::Contour2D`]. Default: `[CL_1SIGMA, 0.95]`
+    /// (giving $2\Delta\mathrm{NLL} = 2.2957$ and $5.9915$ in 2D).
+    pub contour_cls: Vec<f64>,
+    /// Per-axis resolution for `Contour2D`'s refined 2D profile grid (`None` => `21`, or `ceil(sqrt(points))` if larger).
+    pub contour_grid_points: Option<usize>,
+    /// Number of radial rays for `Contour2D`'s exact radial Brent root-finding (default: `72`).
+    pub contour_radial_rays: usize,
+    /// Deterministic RNG seed for [`MultiDimAlgo::Random`] (default: `123456`).
+    pub seed: u64,
+    /// Use stratified Latin Hypercube Sampling instead of uniform sampling in [`MultiDimAlgo::Random`].
+    pub latin_hypercube: bool,
+    /// Extra parameter names (including `prop_bin*`) to record at every evaluated point (`--trackParameters`).
+    pub track_parameters: Vec<String>,
+    /// Extra parameter names whose Hesse errors to record at every evaluated point (`--trackErrors`).
+    pub track_errors: Vec<String>,
+    /// EDM tolerance forwarded to [`fit_with`] (default: `1e-6`).
+    pub tolerance: f64,
+    /// Maximum Newton iterations forwarded to [`fit_with`] (default: `50`).
+    pub max_newton: usize,
+}
+
+impl Default for MultiDimOptions {
+    fn default() -> Self {
+        MultiDimOptions {
+            algo: MultiDimAlgo::None,
+            parameters: Vec::new(),
+            float_other_pois: false,
+            cl: CL_1SIGMA,
+            combine_exact_68: false,
+            robust_fit: false,
+            do_95: false,
+            delta_nll: None,
+            points: 50,
+            grid_points: Vec::new(),
+            align_edges: false,
+            square_dist_poi_step: false,
+            first_point: None,
+            last_point: None,
+            fast_scan: false,
+            skip_initial_fit: false,
+            auto_bounds_pois: Vec::new(),
+            auto_max_pois: Vec::new(),
+            fixed_point: Vec::new(),
+            contour_cls: vec![CL_1SIGMA, 0.95],
+            contour_grid_points: None,
+            contour_radial_rays: 72,
+            seed: 123_456,
+            latin_hypercube: false,
+            track_parameters: Vec::new(),
+            track_errors: Vec::new(),
+            tolerance: 1e-6,
+            max_newton: 50,
+        }
+    }
+}
+
+impl MultiDimOptions {
+    /// Effective 68% $\Delta\mathrm{NLL}$ target for `Singles`, `Impact`, and `Mus`.
+    pub fn effective_delta_nll_68(&self) -> f64 {
+        self.delta_nll.unwrap_or(if self.robust_fit || self.combine_exact_68 {
+            DELTA_NLL_68_COMBINE
+        } else {
+            DELTA_NLL_1SIGMA
+        })
+    }
+}
+
+/// One evaluated row of a `MultiDimFit` run (mirrors one entry of Combine's `limit` TTree).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MultiDimPoint {
+    /// Values of the active POIs in the order of [`MultiDimResult::poi_names`].
+    pub poi_values: Vec<f64>,
+    /// $\Delta\mathrm{NLL} = \mathrm{NLL} - \mathrm{NLL}_{\mathrm{best}} \ge 0$ (no factor of 2).
+    pub delta_nll: f64,
+    /// Absolute NLL at this point (same convention as `FitResult::nll`).
+    pub nll: f64,
+    /// Combine `quantileExpected` value (`-1.0` best fit; `-0.32`/`+0.32` singles 68%; `-0.05`/`+0.05` singles 95%;
+    /// `+0.32` impact; $1 - F_{\chi^2_K}(2\Delta\mathrm{NLL})$ for grid/fixed/random/fromfile; $1 - \mathrm{cl}$ for cross).
+    pub quantile_expected: f64,
+    /// Whether the underlying conditional fit converged (always `true` for finite `fast_scan` evaluations).
+    pub converged: bool,
+    /// Tracked parameter values (`--trackParameters`).
+    pub tracked_params: Vec<(String, f64)>,
+    /// Tracked parameter Hesse errors (`--trackErrors`).
+    pub tracked_errors: Vec<(String, f64)>,
+}
+
+/// 1D profile-likelihood interval for one active POI (populated by `Singles` and `Mus`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SinglesInterval {
+    /// Parameter name.
+    pub name: String,
+    /// Best-fit value $\hat\mu$.
+    pub best: f64,
+    /// Lower 68% endpoint.
+    pub lo_68: f64,
+    /// Upper 68% endpoint.
+    pub hi_68: f64,
+    /// Lower 68% uncertainty magnitude $\hat\mu - \mu_{\mathrm{lo}} \ge 0$.
+    pub err_lo_68: f64,
+    /// Upper 68% uncertainty magnitude $\mu_{\mathrm{hi}} - \hat\mu \ge 0$.
+    pub err_hi_68: f64,
+    /// Symmetric Hesse error from the global fit covariance matrix (NaN if singular).
+    pub hesse_err: f64,
+    /// Optional 95% CL interval `(lo_95, hi_95)` when `do_95` is enabled.
+    pub interval_95: Option<(f64, f64)>,
+    /// Whether the lower 68% search hit a parameter bound before reaching `delta_nll`.
+    pub hit_lo_bound: bool,
+    /// Whether the upper 68% search hit a parameter bound before reaching `delta_nll`.
+    pub hit_hi_bound: bool,
+}
+
+/// One 2D confidence contour level computed by [`MultiDimAlgo::Contour2D`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Contour2DLevel {
+    /// Confidence level (e.g. `CL_1SIGMA` or `0.95`).
+    pub cl: f64,
+    /// Target $2\Delta\mathrm{NLL}$ threshold $F^{-1}_{\chi^2_K}(\mathrm{cl})$ (e.g. `2.2957` or `5.9915`).
+    pub level: f64,
+    /// Display label (e.g. `"68% CL"`, `"95% CL"`).
+    pub label: String,
+    /// Smooth contour polylines `(x, y)` (closed loops repeat the first point at the end).
+    pub loops: Vec<Vec<(f64, f64)>>,
+    /// Exact radial Brent root-found boundary points `(x, y)` around the best fit.
+    pub radial_points: Vec<(f64, f64)>,
+}
+
+/// Shift of one active POI induced by varying a nuisance parameter to its $\pm 1\sigma$ endpoints.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PoiImpact {
+    pub poi: String,
+    pub best: f64,
+    pub at_lo: f64,
+    pub at_hi: f64,
+    pub shift_lo: f64,
+    pub shift_hi: f64,
+    pub impact: f64,
+}
+
+/// Single-nuisance impact summary populated by [`MultiDimAlgo::Impact`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImpactEntry {
+    pub nuisance: String,
+    /// 68% profile-likelihood interval `[lo, best, hi]` of the nuisance.
+    pub nuisance_fit: [f64; 3],
+    /// Per-POI shifts induced by holding the nuisance at `lo` and `hi`.
+    pub poi_impacts: Vec<PoiImpact>,
+}
+
+/// Structured axis coordinates of a regular Cartesian grid scan (`Grid` or `Contour2D`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GridShape {
+    /// Coordinate array along each active POI dimension (`axes.len() == poi_names.len()`).
+    pub axes: Vec<Vec<f64>>,
+    /// Whether every point in the full Cartesian product is present in `points[1..]` (no partial slice).
+    pub complete: bool,
+}
+
+/// Complete output of [`multi_dim_fit`].
+#[derive(Debug, Clone)]
+pub struct MultiDimResult {
+    /// Algorithm that produced this result.
+    pub algo: MultiDimAlgo,
+    /// Unconditional global best fit (updated if a deeper minimum was discovered during scanning).
+    pub best_fit: FitResult,
+    /// Pre-fit NLL (`model.nll_prefit(&model.initial)`), matching Combine's `--saveNLL` `nll0`.
+    pub nll0: f64,
+    /// Global minimum NLL to which all `delta_nll` entries are referenced.
+    pub best_nll: f64,
+    /// Active scanned/fitted POI names (length $K$).
+    pub poi_names: Vec<String>,
+    /// Global best-fit coordinates of the active POIs (length $K$).
+    pub best_poi_values: Vec<f64>,
+    /// Number of extra floating POIs (`--floatOtherPOIs 1`), so $\mathrm{ndof} = K + n_{\text{other}}$.
+    pub n_other_floating_pois: usize,
+    /// All evaluated points; `points[0]` is always the global best-fit row (`quantile_expected == -1.0`, `delta_nll == 0.0`).
+    pub points: Vec<MultiDimPoint>,
+    /// 1D profile-likelihood intervals populated by `Singles` and `Mus`.
+    pub singles_intervals: Vec<SinglesInterval>,
+    /// 2D confidence contours populated by `Contour2D`.
+    pub contours: Vec<Contour2DLevel>,
+    /// Single-nuisance impact summary populated by `Impact`.
+    pub impact: Option<ImpactEntry>,
+    /// Structured grid metadata when `Grid` or `Contour2D` evaluated a regular grid.
+    pub grid: Option<GridShape>,
+    /// Diagnostic warnings (e.g. deeper minimum discovered, auto-expanded bounds, non-converged points).
+    pub warnings: Vec<String>,
+}
+
+impl MultiDimResult {
+    /// Effective $\chi^2$ degrees of freedom: $K + n_{\text{otherFloatingPOI}}$.
+    pub fn ndof(&self) -> usize {
+        self.poi_names.len() + self.n_other_floating_pois
+    }
+
+    /// Global best-fit `(x, y)` coordinates when at least 2 active POIs are present.
+    pub fn best_point_2d(&self) -> Option<(f64, f64)> {
+        if self.best_poi_values.len() >= 2 {
+            Some((self.best_poi_values[0], self.best_poi_values[1]))
+        } else {
+            None
+        }
+    }
+
+    /// Serialize the complete `MultiDimResult` as structured JSON.
+    pub fn to_json(&self) -> Value {
+        let mut root = Map::new();
+        root.insert("algo".into(), json!(self.algo.name()));
+        root.insert("poi_names".into(), json!(self.poi_names));
+        root.insert("best_poi_values".into(), json!(self.best_poi_values));
+        root.insert("nll0".into(), json!(self.nll0));
+        root.insert("best_nll".into(), json!(self.best_nll));
+        root.insert("ndof".into(), json!(self.ndof()));
+        root.insert(
+            "n_other_floating_pois".into(),
+            json!(self.n_other_floating_pois),
+        );
+        root.insert("converged".into(), json!(self.best_fit.converged));
+        root.insert("warnings".into(), json!(self.warnings));
+
+        let pts: Vec<Value> = self
+            .points
+            .iter()
+            .map(|p| {
+                let mut m = Map::new();
+                m.insert("poi_values".into(), json!(p.poi_values));
+                for (name, &val) in self.poi_names.iter().zip(&p.poi_values) {
+                    m.insert(name.clone(), json!(val));
+                }
+                m.insert("delta_nll".into(), json!(p.delta_nll));
+                m.insert("two_delta_nll".into(), json!(2.0 * p.delta_nll));
+                m.insert("nll".into(), json!(p.nll));
+                m.insert("quantile_expected".into(), json!(p.quantile_expected));
+                m.insert("converged".into(), json!(p.converged));
+                if !p.tracked_params.is_empty() {
+                    let tp: Map<String, Value> = p
+                        .tracked_params
+                        .iter()
+                        .map(|(k, v)| (k.clone(), json!(v)))
+                        .collect();
+                    m.insert("tracked_params".into(), Value::Object(tp));
+                }
+                if !p.tracked_errors.is_empty() {
+                    let te: Map<String, Value> = p
+                        .tracked_errors
+                        .iter()
+                        .map(|(k, v)| (k.clone(), json!(v)))
+                        .collect();
+                    m.insert("tracked_errors".into(), Value::Object(te));
+                }
+                Value::Object(m)
+            })
+            .collect();
+        root.insert("points".into(), Value::Array(pts));
+
+        if !self.singles_intervals.is_empty() {
+            let s: Vec<Value> = self
+                .singles_intervals
+                .iter()
+                .map(|iv| {
+                    let mut m = Map::new();
+                    m.insert("name".into(), json!(iv.name));
+                    m.insert("best".into(), json!(iv.best));
+                    m.insert("lo_68".into(), json!(iv.lo_68));
+                    m.insert("hi_68".into(), json!(iv.hi_68));
+                    m.insert("err_lo_68".into(), json!(iv.err_lo_68));
+                    m.insert("err_hi_68".into(), json!(iv.err_hi_68));
+                    m.insert("hesse_err".into(), json!(iv.hesse_err));
+                    if let Some((lo95, hi95)) = iv.interval_95 {
+                        m.insert("lo_95".into(), json!(lo95));
+                        m.insert("hi_95".into(), json!(hi95));
+                    }
+                    m.insert("hit_lo_bound".into(), json!(iv.hit_lo_bound));
+                    m.insert("hit_hi_bound".into(), json!(iv.hit_hi_bound));
+                    Value::Object(m)
+                })
+                .collect();
+            root.insert("singles_intervals".into(), Value::Array(s));
+        }
+
+        if !self.contours.is_empty() {
+            let c: Vec<Value> = self
+                .contours
+                .iter()
+                .map(|lv| {
+                    let loops: Vec<Value> = lv
+                        .loops
+                        .iter()
+                        .map(|poly| {
+                            Value::Array(poly.iter().map(|&(x, y)| json!([x, y])).collect())
+                        })
+                        .collect();
+                    let rad: Vec<Value> = lv
+                        .radial_points
+                        .iter()
+                        .map(|&(x, y)| json!([x, y]))
+                        .collect();
+                    json!({
+                        "cl": lv.cl,
+                        "level": lv.level,
+                        "label": lv.label,
+                        "loops": loops,
+                        "radial_points": rad,
+                    })
+                })
+                .collect();
+            root.insert("contours".into(), Value::Array(c));
+        }
+
+        if let Some(imp) = &self.impact {
+            let pis: Vec<Value> = imp
+                .poi_impacts
+                .iter()
+                .map(|pi| {
+                    json!({
+                        "poi": pi.poi,
+                        "best": pi.best,
+                        "at_lo": pi.at_lo,
+                        "at_hi": pi.at_hi,
+                        "shift_lo": pi.shift_lo,
+                        "shift_hi": pi.shift_hi,
+                        "impact": pi.impact,
+                    })
+                })
+                .collect();
+            root.insert(
+                "impact".into(),
+                json!({
+                    "nuisance": imp.nuisance,
+                    "nuisance_fit": imp.nuisance_fit,
+                    "poi_impacts": pis,
+                }),
+            );
+        }
+
+        if let Some(grid) = &self.grid {
+            root.insert(
+                "grid".into(),
+                json!({
+                    "axes": grid.axes,
+                    "complete": grid.complete,
+                }),
+            );
+        }
+
+        Value::Object(root)
+    }
+
+    /// Format a concise human-readable summary table of this `MultiDimFit` run.
+    pub fn table(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "MultiDimFit ({}, ndof={}, best_nll={:.6}, nll0={:.6}):",
+            self.algo.name(),
+            self.ndof(),
+            self.best_nll,
+            self.nll0
+        );
+        if !self.singles_intervals.is_empty() {
+            for iv in &self.singles_intervals {
+                let _ = write!(
+                    out,
+                    "  {:24} : {:+9.4}  -{:.4}/+{:.4} (68%)",
+                    iv.name, iv.best, iv.err_lo_68, iv.err_hi_68
+                );
+                if let Some((lo95, hi95)) = iv.interval_95 {
+                    let _ = write!(
+                        out,
+                        "   -{:.4}/+{:.4} (95%)",
+                        (iv.best - lo95).max(0.0),
+                        (hi95 - iv.best).max(0.0)
+                    );
+                }
+                if iv.hesse_err.is_finite() {
+                    let _ = write!(out, "   [Hesse +/-{:.4}]", iv.hesse_err);
+                }
+                let _ = writeln!(out);
+            }
+        } else {
+            for (name, &val) in self.poi_names.iter().zip(&self.best_poi_values) {
+                let _ = writeln!(out, "  {:24} : {:+9.4}", name, val);
+            }
+        }
+        if let Some(imp) = &self.impact {
+            let _ = writeln!(
+                out,
+                "  Impact of {} ({:+.4} [{:+.4}, {:+.4}]):",
+                imp.nuisance, imp.nuisance_fit[1], imp.nuisance_fit[0], imp.nuisance_fit[2]
+            );
+            for pi in &imp.poi_impacts {
+                let _ = writeln!(
+                    out,
+                    "    {:22} : {:+.4} / {:+.4}  (max {:.4})",
+                    pi.poi, pi.shift_lo, pi.shift_hi, pi.impact
+                );
+            }
+        }
+        if !self.contours.is_empty() {
+            for c in &self.contours {
+                let _ = writeln!(
+                    out,
+                    "  Contour {:10} (2*dNLL={:.4}): {} loop(s), {} radial pts",
+                    c.label,
+                    c.level,
+                    c.loops.len(),
+                    c.radial_points.len()
+                );
+            }
+        }
+        if self.points.len() > 1 && self.singles_intervals.is_empty() && self.impact.is_none() {
+            let n_conv = self.points.iter().filter(|p| p.converged).count();
+            let _ = writeln!(
+                out,
+                "  Points evaluated: {} ({} converged)",
+                self.points.len(),
+                n_conv
+            );
+            let show = self.points.len().min(12);
+            for (idx, pt) in self.points.iter().take(show).enumerate() {
+                let coords: Vec<String> = self
+                    .poi_names
+                    .iter()
+                    .zip(&pt.poi_values)
+                    .map(|(n, &v)| format!("{n}={}", g(v, 5)))
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "    [{idx:3}] {}  2*dNLL={:.4}  q={:.4}{}",
+                    coords.join(", "),
+                    2.0 * pt.delta_nll,
+                    pt.quantile_expected,
+                    if pt.converged { "" } else { "  (not converged)" }
+                );
+            }
+            if self.points.len() > show {
+                let _ = writeln!(out, "    ... ({} more points)", self.points.len() - show);
+            }
+        }
+        for w in &self.warnings {
+            let _ = writeln!(out, "  WARNING: {w}");
+        }
+        out
+    }
+}
+
+/// Parse a CSV table of POI coordinates (`--fromfile pts.csv`, `G2.09`).
+///
+/// The first non-empty, non-comment (`#`) line supplies comma-separated parameter names (e.g. `r_ggH,r_VBF`).
+/// Each subsequent non-empty, non-comment line supplies comma-separated finite floating-point values for those
+/// parameters.
+pub fn parse_points_csv(text: &str) -> Result<Vec<Vec<(String, f64)>>, String> {
+    let mut header: Option<Vec<String>> = None;
+    let mut rows: Vec<Vec<(String, f64)>> = Vec::new();
+    for (line_no, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+        match &header {
+            None => {
+                if cols.is_empty() || cols.iter().any(|c| c.is_empty()) {
+                    return Err(format!(
+                        "parse_points_csv: line {}: invalid header '{line}'",
+                        line_no + 1
+                    ));
+                }
+                let names: Vec<String> = cols.into_iter().map(String::from).collect();
+                for (i, n) in names.iter().enumerate() {
+                    if names[..i].contains(n) {
+                        return Err(format!(
+                            "parse_points_csv: line {}: duplicate column '{n}'",
+                            line_no + 1
+                        ));
+                    }
+                }
+                header = Some(names);
+            }
+            Some(names) => {
+                if cols.len() != names.len() {
+                    return Err(format!(
+                        "parse_points_csv: line {}: expected {} columns ({:?}), got {}",
+                        line_no + 1,
+                        names.len(),
+                        names,
+                        cols.len()
+                    ));
+                }
+                let mut row = Vec::with_capacity(names.len());
+                for (name, field) in names.iter().zip(cols) {
+                    let v: f64 = field.parse().map_err(|_| {
+                        format!(
+                            "parse_points_csv: line {}: column '{name}' is not a number: '{field}'",
+                            line_no + 1
+                        )
+                    })?;
+                    if !v.is_finite() {
+                        return Err(format!(
+                            "parse_points_csv: line {}: column '{name}' is not finite: '{field}'",
+                            line_no + 1
+                        ));
+                    }
+                    row.push((name.clone(), v));
+                }
+                rows.push(row);
+            }
+        }
+    }
+    if header.is_none() {
+        return Err("parse_points_csv: empty CSV (no header line found)".into());
+    }
+    Ok(rows)
+}
+
+/// Extract marching-squares iso-contours where `two_delta_nll` (row-major `j * xs.len() + i`) equals `level`.
+///
+/// Works with zero plotting-feature dependencies so [`MultiDimAlgo::Contour2D`] runs identically with
+/// `--no-default-features`. Cells with any non-finite corner are skipped; saddle cells are disambiguated
+/// by the 4-corner mean. Closed contours repeat their starting vertex at the end.
+pub fn extract_contours_from_grid(
+    xs: &[f64],
+    ys: &[f64],
+    two_delta_nll: &[f64],
+    level: f64,
+) -> Vec<Vec<(f64, f64)>> {
+    let nx = xs.len();
+    let ny = ys.len();
+    if nx < 2 || ny < 2 || two_delta_nll.len() != nx * ny || !level.is_finite() {
+        return Vec::new();
+    }
+    let at = |i: usize, j: usize| two_delta_nll[j * nx + i];
+    // (horizontal?, lower-left i, lower-left j)
+    type Edge = (bool, usize, usize);
+    let point = |e: Edge| -> (f64, f64) {
+        let (horizontal, i, j) = e;
+        let (i2, j2) = if horizontal { (i + 1, j) } else { (i, j + 1) };
+        let (a, b) = (at(i, j), at(i2, j2));
+        let denom = b - a;
+        let t = if denom.abs() <= 1e-30 {
+            0.5
+        } else {
+            ((level - a) / denom).clamp(0.0, 1.0)
+        };
+        (xs[i] + t * (xs[i2] - xs[i]), ys[j] + t * (ys[j2] - ys[j]))
+    };
+
+    let mut segments: Vec<(Edge, Edge)> = Vec::new();
+    for j in 0..ny - 1 {
+        for i in 0..nx - 1 {
+            let v = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
+            if v.iter().any(|z| !z.is_finite()) {
+                continue;
+            }
+            let above = [
+                v[0] >= level,
+                v[1] >= level,
+                v[2] >= level,
+                v[3] >= level,
+            ];
+            let edges: [Edge; 4] = [
+                (true, i, j),
+                (false, i + 1, j),
+                (true, i, j + 1),
+                (false, i, j),
+            ];
+            let mut crossed = [0usize; 4];
+            let mut n_crossed = 0usize;
+            for k in 0..4 {
+                if above[k] != above[(k + 1) % 4] {
+                    crossed[n_crossed] = k;
+                    n_crossed += 1;
+                }
+            }
+            match n_crossed {
+                2 => segments.push((edges[crossed[0]], edges[crossed[1]])),
+                4 => {
+                    let centre_above = 0.25 * (v[0] + v[1] + v[2] + v[3]) >= level;
+                    if centre_above == above[0] {
+                        segments.push((edges[0], edges[1]));
+                        segments.push((edges[2], edges[3]));
+                    } else {
+                        segments.push((edges[3], edges[0]));
+                        segments.push((edges[1], edges[2]));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut by_edge: HashMap<Edge, Vec<usize>> = HashMap::new();
+    for (k, &(a, b)) in segments.iter().enumerate() {
+        by_edge.entry(a).or_default().push(k);
+        by_edge.entry(b).or_default().push(k);
+    }
+    let mut used = vec![false; segments.len()];
+    let mut lines = Vec::new();
+    for start in 0..segments.len() {
+        if used[start] {
+            continue;
+        }
+        used[start] = true;
+        let mut chain = vec![segments[start].0, segments[start].1];
+        for forward in [true, false] {
+            loop {
+                let end = if forward {
+                    chain[chain.len() - 1]
+                } else {
+                    chain[0]
+                };
+                let next = by_edge
+                    .get(&end)
+                    .and_then(|v| v.iter().copied().find(|&k| !used[k]));
+                let Some(k) = next else { break };
+                used[k] = true;
+                let (a, b) = segments[k];
+                let other = if a == end { b } else { a };
+                if forward {
+                    chain.push(other);
+                } else {
+                    chain.insert(0, other);
+                }
+            }
+        }
+        lines.push(chain.into_iter().map(point).collect());
+    }
+    lines
+}
+
+/// Run the full multi-POI `MultiDimFit` engine on `model`.
+pub fn multi_dim_fit(
+    model: &Model,
+    opts: &MultiDimOptions,
+    log: &dyn Fn(&str),
+) -> Result<MultiDimResult, String> {
+    // Validate basic numeric options
+    if !(opts.tolerance > 0.0 && opts.tolerance.is_finite()) {
+        return Err(format!(
+            "multi_dim_fit: tolerance must be finite and > 0, got {}",
+            opts.tolerance
+        ));
+    }
+    if let Some(dnll) = opts.delta_nll {
+        if !(dnll > 0.0 && dnll.is_finite()) {
+            return Err(format!(
+                "multi_dim_fit: delta_nll must be finite and > 0, got {dnll}"
+            ));
+        }
+    }
+    if matches!(opts.algo, MultiDimAlgo::Cross) && !(opts.cl > 0.0 && opts.cl < 1.0) {
+        return Err(format!(
+            "multi_dim_fit: cl must lie in (0, 1), got {}",
+            opts.cl
+        ));
+    }
+
+    // Validate tracked parameter & error names upfront
+    for name in opts
+        .track_parameters
+        .iter()
+        .chain(opts.track_errors.iter())
+    {
+        if !model.names.iter().any(|n| n == name) && model.bb_index(name).is_none() {
+            return Err(format!(
+                "multi_dim_fit: unknown tracked parameter '{name}'"
+            ));
+        }
+    }
+
+    // Resolve active POIs
+    let poi_indices = resolve_active_pois(model, &opts.parameters)?;
+    let poi_names: Vec<String> = poi_indices
+        .iter()
+        .map(|&k| model.names[k].clone())
+        .collect();
+
+    // Handle inactive model POIs according to --floatOtherPOIs
+    let mut base_fixed: Vec<(String, f64)> = Vec::new();
+    let mut n_other_floating_pois = 0usize;
+    for &k in &model.pois {
+        if !poi_indices.contains(&k) {
+            if opts.float_other_pois {
+                if !model.constant.contains(&k) {
+                    n_other_floating_pois += 1;
+                }
+            } else {
+                base_fixed.push((model.names[k].clone(), model.initial[k]));
+            }
+        }
+    }
+
+    let mut work_model = model.clone();
+    let mut warnings: Vec<String> = Vec::new();
+    let nll0 = work_model.nll_prefit(&work_model.initial);
+
+    // Initial global fit (with optional --autoBoundsPOIs / --autoMaxPOIs expansion)
+    let mut best_fit = initial_global_fit(
+        &mut work_model,
+        &poi_indices,
+        &base_fixed,
+        opts,
+        &mut warnings,
+        log,
+    )?;
+
+    // Build fast_scan model holding ALL nuisances (and BB bins) frozen at global best-fit values
+    let fast_model = if opts.fast_scan {
+        Some(build_fast_scan_model(&work_model, &best_fit))
+    } else {
+        None
+    };
+
+    let ctx = EvalContext {
+        model: &work_model,
+        fast_model: fast_model.as_ref(),
+        poi_indices: &poi_indices,
+        poi_names: &poi_names,
+        base_fixed: &base_fixed,
+        opts,
+        n_other_floating_pois,
+    };
+
+    let best_poi_values: Vec<f64> = poi_indices.iter().map(|&k| best_fit.point[k]).collect();
+    let best_point0 = make_point(
+        &work_model,
+        &best_fit,
+        best_poi_values.clone(),
+        0.0,
+        -1.0,
+        opts,
+    );
+    let mut points = vec![best_point0];
+    let mut singles_intervals = Vec::new();
+    let mut contours = Vec::new();
+    let mut impact = None;
+    let mut grid_shape = None;
+    let mut candidate_deepest: Option<(f64, Vec<f64>)> = None;
+
+    match &opts.algo {
+        MultiDimAlgo::None => {}
+        MultiDimAlgo::Singles | MultiDimAlgo::Mus => {
+            let (ivs, extra_pts, deepest) = run_singles(&ctx, &best_fit, log)?;
+            singles_intervals = ivs;
+            points.extend(extra_pts);
+            candidate_deepest = deepest;
+        }
+        MultiDimAlgo::Grid => {
+            let (shape, extra_pts, deepest) = run_grid(&ctx, &best_fit, log)?;
+            grid_shape = Some(shape);
+            points.extend(extra_pts);
+            candidate_deepest = deepest;
+        }
+        MultiDimAlgo::Cross => {
+            let (extra_pts, deepest) = run_cross(&ctx, &best_fit, log)?;
+            points.extend(extra_pts);
+            candidate_deepest = deepest;
+        }
+        MultiDimAlgo::Contour2D => {
+            let (shape, lvls, extra_pts, deepest) = run_contour2d(&ctx, &best_fit, log)?;
+            grid_shape = Some(shape);
+            contours = lvls;
+            points.extend(extra_pts);
+            candidate_deepest = deepest;
+        }
+        MultiDimAlgo::Random => {
+            let (extra_pts, deepest) = run_random(&ctx, &best_fit, log)?;
+            points.extend(extra_pts);
+            candidate_deepest = deepest;
+        }
+        MultiDimAlgo::Fixed => {
+            let (pt, deepest) = run_fixed(&ctx, &best_fit, &opts.fixed_point)?;
+            points.push(pt);
+            candidate_deepest = deepest;
+        }
+        MultiDimAlgo::FromFile(rows) => {
+            let (extra_pts, deepest) = run_from_file(&ctx, &best_fit, rows)?;
+            points.extend(extra_pts);
+            candidate_deepest = deepest;
+        }
+        MultiDimAlgo::Impact(nuis_name) => {
+            let (imp_entry, extra_pts, deepest) = run_impact(&ctx, &best_fit, nuis_name, log)?;
+            impact = Some(imp_entry);
+            points.extend(extra_pts);
+            candidate_deepest = deepest;
+        }
+    }
+
+    // Check whether any scanned point discovered a strictly deeper minimum than the initial global fit
+    let mut best_nll = best_fit.nll;
+    let mut final_best_pois = best_poi_values;
+    if let Some((deep_nll, deep_full_point)) = candidate_deepest {
+        if deep_nll.is_finite() && deep_nll < best_nll - DEEPER_MIN_TOL {
+            let init_nll = best_nll;
+            let deep_pois: Vec<f64> = poi_indices.iter().map(|&k| deep_full_point[k]).collect();
+            let mut updated_fit: Option<FitResult> = None;
+            if !opts.skip_initial_fit && !opts.fast_scan {
+                if let Ok(polished) = fit_with(
+                    &work_model,
+                    &base_fixed,
+                    Some(&deep_full_point),
+                    opts.tolerance,
+                    opts.max_newton,
+                    &crate::quiet,
+                ) {
+                    if polished.nll.is_finite() && polished.nll <= deep_nll + 1e-7 {
+                        updated_fit = Some(polished);
+                    }
+                }
+            }
+            if let Some(polished) = updated_fit {
+                best_nll = polished.nll;
+                final_best_pois = poi_indices.iter().map(|&k| polished.point[k]).collect();
+                best_fit = polished;
+            } else {
+                best_nll = deep_nll;
+                final_best_pois = deep_pois;
+                best_fit.nll = deep_nll;
+                best_fit.point = deep_full_point;
+            }
+            let msg = format!(
+                "deeper minimum found during {} scan (NLL {:.6} vs initial {:.6}, improvement {:.6}); updated global minimum and re-zeroed delta_nll",
+                opts.algo.name(),
+                best_nll,
+                init_nll,
+                init_nll - best_nll
+            );
+            log(&format!("WARNING: {msg}"));
+            warnings.push(msg);
+
+            // Refresh row 0 and re-zero all subsequent delta_nll / quantile_expected values
+            points[0] = make_point(
+                &work_model,
+                &best_fit,
+                final_best_pois.clone(),
+                0.0,
+                -1.0,
+                opts,
+            );
+            let ndof = poi_names.len() + n_other_floating_pois;
+            let is_chi2_p_algo = matches!(
+                opts.algo,
+                MultiDimAlgo::Grid
+                    | MultiDimAlgo::Random
+                    | MultiDimAlgo::Fixed
+                    | MultiDimAlgo::FromFile(_)
+                    | MultiDimAlgo::Contour2D
+            );
+            for pt in points.iter_mut().skip(1) {
+                if pt.nll.is_finite() {
+                    pt.delta_nll = (pt.nll - best_nll).max(0.0);
+                    if is_chi2_p_algo && pt.converged {
+                        pt.quantile_expected = chi2_pvalue(2.0 * pt.delta_nll, ndof);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(MultiDimResult {
+        algo: opts.algo.clone(),
+        best_fit,
+        nll0,
+        best_nll,
+        poi_names,
+        best_poi_values: final_best_pois,
+        n_other_floating_pois,
+        points,
+        singles_intervals,
+        contours,
+        impact,
+        grid: grid_shape,
+        warnings,
+    })
+}
+
+/// Shared evaluation context passed to algorithm workers.
+struct EvalContext<'a> {
+    model: &'a Model,
+    fast_model: Option<&'a Model>,
+    poi_indices: &'a [usize],
+    poi_names: &'a [String],
+    base_fixed: &'a [(String, f64)],
+    opts: &'a MultiDimOptions,
+    n_other_floating_pois: usize,
+}
+
+impl<'a> EvalContext<'a> {
+    fn ndof(&self) -> usize {
+        self.poi_indices.len() + self.n_other_floating_pois
+    }
+
+    /// Evaluate the model with `extra_fixed` parameters fixed (either via `fast_scan` or full conditional fit).
+    /// Returns `(nll, converged, full_point, optional_fit_result)`.
+    fn eval_fixed(
+        &self,
+        extra_fixed: &[(String, f64)],
+        start: &[f64],
+        best_point: &[f64],
+    ) -> Result<(f64, bool, Vec<f64>, Option<FitResult>), String> {
+        if let Some(fm) = self.fast_model {
+            let mut p = best_point.to_vec();
+            for (name, val) in self.base_fixed.iter().chain(extra_fixed.iter()) {
+                let k = fm
+                    .names
+                    .iter()
+                    .position(|n| n == name)
+                    .ok_or_else(|| format!("fast_scan: unknown parameter '{name}'"))?;
+                p[k] = *val;
+            }
+            let nll = fm.nll(&p);
+            return Ok((nll, nll.is_finite(), p, None));
+        }
+
+        let mut fixed: Vec<(String, f64)> =
+            Vec::with_capacity(self.base_fixed.len() + extra_fixed.len());
+        for (name, val) in self.base_fixed {
+            if !extra_fixed.iter().any(|(en, _)| en == name) {
+                fixed.push((name.clone(), *val));
+            }
+        }
+        fixed.extend(extra_fixed.iter().cloned());
+
+        let mut res = fit_with(
+            self.model,
+            &fixed,
+            Some(start),
+            self.opts.tolerance,
+            self.opts.max_newton,
+            &crate::quiet,
+        )?;
+        // Fallback from global best fit (and model.initial) if warm start failed or diverged
+        if (!res.converged || !res.nll.is_finite()) && start != best_point {
+            let alt = fit_with(
+                self.model,
+                &fixed,
+                Some(best_point),
+                self.opts.tolerance,
+                self.opts.max_newton,
+                &crate::quiet,
+            )?;
+            if alt.nll.is_finite() && (!res.nll.is_finite() || alt.nll < res.nll) {
+                res = alt;
+            }
+        }
+        if !res.converged || !res.nll.is_finite() {
+            let alt = fit_with(
+                self.model,
+                &fixed,
+                Some(&self.model.initial),
+                self.opts.tolerance,
+                self.opts.max_newton,
+                &crate::quiet,
+            )?;
+            if alt.nll.is_finite() && (!res.nll.is_finite() || alt.nll < res.nll) {
+                res = alt;
+            }
+        }
+        let nll = res.nll;
+        let conv = res.converged && nll.is_finite();
+        let point = res.point.clone();
+        Ok((nll, conv, point, Some(res)))
+    }
+}
+
+/// Resolve active POI indices from `parameters` (or `model.pois` when empty).
+fn resolve_active_pois(model: &Model, parameters: &[String]) -> Result<Vec<usize>, String> {
+    if parameters.is_empty() {
+        if model.pois.is_empty() {
+            return Err("multi_dim_fit: model has no active POIs".into());
+        }
+        return Ok(model.pois.clone());
+    }
+    let mut out = Vec::with_capacity(parameters.len());
+    for name in parameters {
+        let idx = model
+            .names
+            .iter()
+            .position(|n| n == name)
+            .ok_or_else(|| format!("multi_dim_fit: unknown parameter '{name}'"))?;
+        if !out.contains(&idx) {
+            out.push(idx);
+        }
+    }
+    Ok(out)
+}
+
+/// Check whether `name` is matched by an auto-bound list (`"*"` matches all active POIs).
+fn matches_auto_list(list: &[String], name: &str) -> bool {
+    list.iter().any(|pat| pat == "*" || pat == name)
+}
+
+/// Run the initial global fit, optionally expanding bounds for `--autoBoundsPOIs` / `--autoMaxPOIs`.
+fn initial_global_fit(
+    model: &mut Model,
+    poi_indices: &[usize],
+    base_fixed: &[(String, f64)],
+    opts: &MultiDimOptions,
+    warnings: &mut Vec<String>,
+    log: &dyn Fn(&str),
+) -> Result<FitResult, String> {
+    if opts.skip_initial_fit {
+        let mut p = model.initial.clone();
+        for (name, val) in base_fixed {
+            if let Some(k) = model.names.iter().position(|n| n == name) {
+                p[k] = *val;
+            }
+        }
+        let nll = model.nll(&p);
+        return Ok(FitResult {
+            names: Vec::new(),
+            values: Vec::new(),
+            errors: Vec::new(),
+            covariance: DMatrix::zeros(0, 0),
+            nll,
+            edm: 0.0,
+            converged: nll.is_finite(),
+            message: "skipped initial fit".into(),
+            seconds: 0.0,
+            eigenvalues: Vec::new(),
+            eigenvectors: DMatrix::zeros(0, 0),
+            warnings: model.warnings(&p),
+            point: p,
+            at_bound: Vec::new(),
+        });
+    }
+
+    let mut best = fit_with(
+        model,
+        base_fixed,
+        None,
+        opts.tolerance,
+        opts.max_newton,
+        &crate::quiet,
+    )?;
+
+    // Also try starting all active POIs at 0.0 (when 0 lies inside their bounds) to guard against secondary minima
+    let zero_valid = poi_indices
+        .iter()
+        .all(|&k| model.bounds[k].0 <= 0.0 && 0.0 <= model.bounds[k].1);
+    let differs_from_zero = poi_indices
+        .iter()
+        .any(|&k| model.initial[k].abs() > 1e-12);
+    if zero_valid && differs_from_zero {
+        let mut start_zero = model.initial.clone();
+        for &k in poi_indices {
+            start_zero = model.with_value(&start_zero, &model.names[k], 0.0);
+        }
+        if let Ok(alt) = fit_with(
+            model,
+            base_fixed,
+            Some(&start_zero),
+            opts.tolerance,
+            opts.max_newton,
+            &crate::quiet,
+        ) {
+            if alt.nll.is_finite() && (!best.nll.is_finite() || alt.nll < best.nll - 1e-7) {
+                best = alt;
+            }
+        }
+    }
+
+    // Auto-expand bounds when --autoBoundsPOIs / --autoMaxPOIs is configured
+    if !opts.auto_bounds_pois.is_empty() || !opts.auto_max_pois.is_empty() {
+        for _iter in 0..8 {
+            let mut expanded = false;
+            let saved_bounds = model.bounds.clone();
+            let mut changes: Vec<String> = Vec::new();
+            for &k in poi_indices {
+                let name = &model.names[k];
+                let can_both = matches_auto_list(&opts.auto_bounds_pois, name);
+                let can_max = can_both || matches_auto_list(&opts.auto_max_pois, name);
+                if !can_max {
+                    continue;
+                }
+                let (mut lo, mut hi) = model.bounds[k];
+                let val = best.point[k];
+                let span = if lo.is_finite() && hi.is_finite() && hi > lo {
+                    hi - lo
+                } else {
+                    val.abs().max(1.0)
+                };
+                if hi.is_finite() && (hi - val) < 0.1 * span {
+                    let new_hi = hi + 0.5 * span.max(1.0);
+                    changes.push(format!("{name} max {hi} -> {new_hi}"));
+                    hi = new_hi;
+                    expanded = true;
+                }
+                if can_both && lo.is_finite() && (val - lo) < 0.1 * span {
+                    let new_lo = lo - 0.5 * span.max(1.0);
+                    changes.push(format!("{name} min {lo} -> {new_lo}"));
+                    lo = new_lo;
+                    expanded = true;
+                }
+                model.bounds[k] = (lo, hi);
+            }
+            if !expanded {
+                break;
+            }
+            let next = fit_with(
+                model,
+                base_fixed,
+                Some(&best.point),
+                opts.tolerance,
+                opts.max_newton,
+                &crate::quiet,
+            )?;
+            if next.nll.is_finite() && next.nll <= best.nll + 1e-6 {
+                let msg = format!("auto-expanded POI bounds: {}", changes.join(", "));
+                log(&msg);
+                warnings.push(msg);
+                best = next;
+            } else {
+                // Revert if expansion pushed into a non-finite likelihood domain
+                model.bounds = saved_bounds;
+                break;
+            }
+        }
+    }
+
+    Ok(best)
+}
+
+/// Build a model clone with all active analytic BB bins frozen at their global best-fit values (for `--fastScan`).
+fn build_fast_scan_model(model: &Model, best: &FitResult) -> Model {
+    let mut fm = model.clone();
+    if fm.bb.iter().any(|&b| b) {
+        let (_, bb_best) = fm.expected(&best.point);
+        for ((&active, frozen), &val) in fm.bb.iter().zip(fm.bb_frozen.iter_mut()).zip(&bb_best) {
+            if active && frozen.is_none() {
+                *frozen = Some(val);
+            }
+        }
+    }
+    fm
+}
+
+type DeepestCandidate = Option<(f64, Vec<f64>)>;
+type PointOutcome = (MultiDimPoint, DeepestCandidate);
+type PointsOutcome = (Vec<MultiDimPoint>, DeepestCandidate);
+type SinglesItemOutcome = (SinglesInterval, Vec<MultiDimPoint>, DeepestCandidate);
+type SinglesOutcome = (Vec<SinglesInterval>, Vec<MultiDimPoint>, DeepestCandidate);
+type GridOutcome = (GridShape, Vec<MultiDimPoint>, DeepestCandidate);
+type Contour2DOutcome = (
+    GridShape,
+    Vec<Contour2DLevel>,
+    Vec<MultiDimPoint>,
+    DeepestCandidate,
+);
+type ImpactOutcome = (ImpactEntry, Vec<MultiDimPoint>, DeepestCandidate);
+
+struct TrackedValues {
+    params: Vec<(String, f64)>,
+    errors: Vec<(String, f64)>,
+}
+
+/// Extract tracked parameter values and errors from a fit result or parameter vector.
+fn extract_tracked(
+    model: &Model,
+    full_point: &[f64],
+    fit_res: Option<&FitResult>,
+    opts: &MultiDimOptions,
+) -> TrackedValues {
+    let mut tp = Vec::with_capacity(opts.track_parameters.len());
+    let mut te = Vec::with_capacity(opts.track_errors.len());
+    let bb_vals = if opts
+        .track_parameters
+        .iter()
+        .any(|n| model.bb_index(n).is_some())
+    {
+        Some(model.expected(full_point).1)
+    } else {
+        None
+    };
+    for name in &opts.track_parameters {
+        if let Some(k) = model.names.iter().position(|n| n == name) {
+            tp.push((name.clone(), full_point[k]));
+        } else if let Some(b) = model.bb_index(name) {
+            let v = bb_vals.as_ref().map_or(0.0, |xs| xs[b]);
+            tp.push((name.clone(), v));
+        }
+    }
+    for name in &opts.track_errors {
+        let err = fit_res
+            .and_then(|r| {
+                r.names
+                    .iter()
+                    .position(|n| n == name)
+                    .map(|pos| r.errors[pos])
+            })
+            .unwrap_or(0.0);
+        te.push((name.clone(), err));
+    }
+    TrackedValues {
+        params: tp,
+        errors: te,
+    }
+}
+
+/// Construct a [`MultiDimPoint`] from a [`FitResult`].
+fn make_point(
+    model: &Model,
+    fit_res: &FitResult,
+    poi_values: Vec<f64>,
+    delta_nll: f64,
+    quantile_expected: f64,
+    opts: &MultiDimOptions,
+) -> MultiDimPoint {
+    let tracked = extract_tracked(model, &fit_res.point, Some(fit_res), opts);
+    MultiDimPoint {
+        poi_values,
+        delta_nll,
+        nll: fit_res.nll,
+        quantile_expected,
+        converged: fit_res.converged,
+        tracked_params: tracked.params,
+        tracked_errors: tracked.errors,
+    }
+}
+
+/// Bundled raw evaluation outcome passed to [`make_point_from_eval`].
+struct PointEval<'a> {
+    poi_values: Vec<f64>,
+    nll: f64,
+    best_nll: f64,
+    converged: bool,
+    quantile_expected: f64,
+    full_point: &'a [f64],
+    fit_res: Option<&'a FitResult>,
+}
+
+/// Construct a [`MultiDimPoint`] from a [`PointEval`].
+fn make_point_from_eval(ctx: &EvalContext<'_>, ev: PointEval<'_>) -> MultiDimPoint {
+    let tracked = extract_tracked(ctx.model, ev.full_point, ev.fit_res, ctx.opts);
+    let delta_nll = if ev.nll.is_finite() {
+        (ev.nll - ev.best_nll).max(0.0)
+    } else {
+        f64::NAN
+    };
+    MultiDimPoint {
+        poi_values: ev.poi_values,
+        delta_nll,
+        nll: ev.nll,
+        quantile_expected: ev.quantile_expected,
+        converged: ev.converged,
+        tracked_params: tracked.params,
+        tracked_errors: tracked.errors,
+    }
+}
+
+/// Record the deepest `(nll, full_point)` seen so far.
+fn update_deepest(best_seen: &mut DeepestCandidate, nll: f64, converged: bool, pt: &[f64]) {
+    if !converged || !nll.is_finite() {
+        return;
+    }
+    let replace = match best_seen {
+        None => true,
+        Some((cur, _)) => nll < *cur,
+    };
+    if replace {
+        *best_seen = Some((nll, pt.to_vec()));
+    }
+}
+
+/// Initial outward step size for 1D crossing searches on parameter `k`.
+fn initial_step_for(model: &Model, best: &FitResult, k: usize) -> f64 {
+    let name = &model.names[k];
+    if let Some(pos) = best.names.iter().position(|n| n == name) {
+        let e = best.errors[pos];
+        if e.is_finite() && e > 1e-9 {
+            return e;
+        }
+    }
+    let (lo, hi) = model.bounds[k];
+    if lo.is_finite() && hi.is_finite() && hi > lo {
+        0.1 * (hi - lo)
+    } else {
+        best.point[k].abs().max(1.0) * 0.25
+    }
+}
+
+/// 1D profile-likelihood crossing search along parameter `param_idx` in `direction` (`-1.0` or `+1.0`)
+/// targeting `NLL(val) - best.nll == target_delta_nll`.
+///
+/// Returns `(crossing_val, hit_bound, nll_at_crossing, converged, full_point, opt_fit_res, deepest_seen)`.
+struct Crossing1D {
+    value: f64,
+    hit_bound: bool,
+    nll: f64,
+    converged: bool,
+    point: Vec<f64>,
+    fit_res: Option<FitResult>,
+    deepest: Option<(f64, Vec<f64>)>,
+}
+
+fn find_crossing_1d(
+    ctx: &EvalContext<'_>,
+    best: &FitResult,
+    param_idx: usize,
+    direction: f64,
+    target_delta_nll: f64,
+    extra_fixed: &[(String, f64)],
+) -> Result<Crossing1D, String> {
+    let param_name = ctx.model.names[param_idx].clone();
+    let x0 = best.point[param_idx];
+    let min_nll = best.nll;
+    let (lo_b, hi_b) = ctx.model.bounds[param_idx];
+
+    // If already sitting on the boundary in this direction, return immediately
+    if (direction < 0.0 && lo_b.is_finite() && x0 <= lo_b + 1e-12)
+        || (direction > 0.0 && hi_b.is_finite() && x0 >= hi_b - 1e-12)
+    {
+        let bound_val = if direction < 0.0 { lo_b } else { hi_b };
+        let mut fx = extra_fixed.to_vec();
+        fx.push((param_name, bound_val));
+        let (nll, conv, pt, fr) = ctx.eval_fixed(&fx, &best.point, &best.point)?;
+        return Ok(Crossing1D {
+            value: bound_val,
+            hit_bound: true,
+            nll,
+            converged: conv,
+            point: pt,
+            fit_res: fr,
+            deepest: None,
+        });
+    }
+
+    let step = initial_step_for(ctx.model, best, param_idx)
+        * (2.0 * target_delta_nll).sqrt().max(0.5);
+    let mut cache: Vec<(f64, Vec<f64>)> = vec![(x0, best.point.clone())];
+    let mut deepest: Option<(f64, Vec<f64>)> = None;
+
+    let mut eval_at = |val: f64| -> Result<(f64, bool, Vec<f64>, Option<FitResult>), String> {
+        let near = cache
+            .iter()
+            .enumerate()
+            .min_by(|(_, (a, _)), (_, (b, _))| (a - val).abs().total_cmp(&(b - val).abs()))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let mut fx = extra_fixed.to_vec();
+        fx.push((param_name.clone(), val));
+        let (nll, conv, pt, fr) = ctx.eval_fixed(&fx, &cache[near].1, &best.point)?;
+        update_deepest(&mut deepest, nll, conv, &pt);
+        if nll.is_finite() {
+            match cache.iter_mut().find(|(x, _)| (*x - val).abs() <= 1e-14) {
+                Some(entry) => entry.1 = pt.clone(),
+                None => cache.push((val, pt.clone())),
+            }
+        }
+        Ok((nll, conv, pt, fr))
+    };
+
+    let mut a = x0;
+    let mut b = x0 + direction * step;
+    let mut bracket: Option<(f64, f64)> = None;
+    let mut hit_bound = false;
+
+    for _ in 0..48 {
+        b = b.clamp(lo_b, hi_b);
+        let (nll_b, _, _, _) = eval_at(b)?;
+        if !nll_b.is_finite() || (nll_b - min_nll) >= target_delta_nll {
+            if !nll_b.is_finite() {
+                // Shrink toward `a` until finite before Brent
+                let (mut fin_end, mut inf_end) = (a, b);
+                let mut found_above = None;
+                for _ in 0..48 {
+                    let mid = 0.5 * (fin_end + inf_end);
+                    let (nm, _, _, _) = eval_at(mid)?;
+                    if nm.is_finite() {
+                        if nm - min_nll >= target_delta_nll {
+                            found_above = Some(mid);
+                            break;
+                        }
+                        fin_end = mid;
+                    } else {
+                        inf_end = mid;
+                    }
+                }
+                if let Some(hi_fin) = found_above {
+                    bracket = Some((fin_end, hi_fin));
+                } else {
+                    // Domain wall reached below target_delta_nll
+                    hit_bound = true;
+                    b = fin_end;
+                }
+            } else {
+                bracket = Some((a, b));
+            }
+            break;
+        }
+        if (direction < 0.0 && lo_b.is_finite() && b <= lo_b + 1e-12)
+            || (direction > 0.0 && hi_b.is_finite() && b >= hi_b - 1e-12)
+        {
+            hit_bound = true;
+            break;
+        }
+        a = b;
+        b = x0 + 2.0 * (b - x0);
+    }
+
+    let crossing = if let Some((x_lo, x_hi)) = bracket {
+        let mut err_holder: Option<String> = None;
+        let mut f = |v: f64| -> f64 {
+            match eval_at(v) {
+                Ok((nll, _, _, _)) => nll - min_nll - target_delta_nll,
+                Err(e) => {
+                    err_holder = Some(e);
+                    f64::NAN
+                }
+            }
+        };
+        let root = brentq(&mut f, x_lo.min(x_hi), x_lo.max(x_hi), 1e-7, 1e-7, 100);
+        if let Some(e) = err_holder {
+            return Err(e);
+        }
+        root.unwrap_or(0.5 * (x_lo + x_hi))
+    } else {
+        b
+    };
+
+    let (nll, conv, pt, fr) = eval_at(crossing)?;
+    Ok(Crossing1D {
+        value: crossing,
+        hit_bound,
+        nll,
+        converged: conv,
+        point: pt,
+        fit_res: fr,
+        deepest,
+    })
+}
+
+/// Ray crossing search in $K$-D POI space along `p(t) = p0 + t * dir` (`t >= 0`)
+/// targeting `NLL(p(t)) - best.nll == target_delta_nll`.
+struct RayCrossing {
+    t: f64,
+    coords: Vec<f64>,
+    hit_bound: bool,
+    nll: f64,
+    converged: bool,
+    point: Vec<f64>,
+    fit_res: Option<FitResult>,
+    deepest: Option<(f64, Vec<f64>)>,
+}
+
+fn find_ray_crossing(
+    ctx: &EvalContext<'_>,
+    best: &FitResult,
+    p0: &[f64],
+    dir: &[f64],
+    target_delta_nll: f64,
+) -> Result<RayCrossing, String> {
+    let k_dim = ctx.poi_indices.len();
+    let min_nll = best.nll;
+
+    // Maximum t before the ray exits any active POI's [lo, hi] box
+    let mut t_max = f64::INFINITY;
+    for d in 0..k_dim {
+        let (lo, hi) = ctx.model.bounds[ctx.poi_indices[d]];
+        if dir[d] > 1e-15 && hi.is_finite() {
+            t_max = t_max.min(((hi - p0[d]) / dir[d]).max(0.0));
+        } else if dir[d] < -1e-15 && lo.is_finite() {
+            t_max = t_max.min(((lo - p0[d]) / dir[d]).max(0.0));
+        }
+    }
+
+    let coords_at = |t: f64| -> Vec<f64> {
+        (0..k_dim)
+            .map(|d| {
+                let (lo, hi) = ctx.model.bounds[ctx.poi_indices[d]];
+                (p0[d] + t * dir[d]).clamp(lo, hi)
+            })
+            .collect()
+    };
+
+    if t_max <= 1e-12 {
+        let coords = coords_at(0.0);
+        let fx: Vec<(String, f64)> = ctx
+            .poi_names
+            .iter()
+            .cloned()
+            .zip(coords.iter().copied())
+            .collect();
+        let (nll, conv, pt, fr) = ctx.eval_fixed(&fx, &best.point, &best.point)?;
+        return Ok(RayCrossing {
+            t: 0.0,
+            coords,
+            hit_bound: true,
+            nll,
+            converged: conv,
+            point: pt,
+            fit_res: fr,
+            deepest: None,
+        });
+    }
+
+    let mut cache: Vec<(f64, Vec<f64>)> = vec![(0.0, best.point.clone())];
+    let mut deepest: Option<(f64, Vec<f64>)> = None;
+
+    let mut eval_t = |t: f64| -> Result<(f64, bool, Vec<f64>, Option<FitResult>), String> {
+        let near = cache
+            .iter()
+            .enumerate()
+            .min_by(|(_, (a, _)), (_, (b, _))| (a - t).abs().total_cmp(&(b - t).abs()))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let coords = coords_at(t);
+        let fx: Vec<(String, f64)> = ctx
+            .poi_names
+            .iter()
+            .cloned()
+            .zip(coords)
+            .collect();
+        let (nll, conv, pt, fr) = ctx.eval_fixed(&fx, &cache[near].1, &best.point)?;
+        update_deepest(&mut deepest, nll, conv, &pt);
+        if nll.is_finite() {
+            match cache.iter_mut().find(|(x, _)| (*x - t).abs() <= 1e-14) {
+                Some(entry) => entry.1 = pt.clone(),
+                None => cache.push((t, pt.clone())),
+            }
+        }
+        Ok((nll, conv, pt, fr))
+    };
+
+    // Since dir is already scaled by per-axis sigma, t ~ sqrt(2 * target_delta_nll) is near the crossing
+    let mut a = 0.0;
+    let mut b = (2.0 * target_delta_nll).sqrt().max(0.5);
+    let mut bracket: Option<(f64, f64)> = None;
+    let mut hit_bound = false;
+
+    for _ in 0..48 {
+        if b > t_max {
+            b = t_max;
+        }
+        let (nll_b, _, _, _) = eval_t(b)?;
+        if !nll_b.is_finite() || (nll_b - min_nll) >= target_delta_nll {
+            if !nll_b.is_finite() {
+                let (mut fin_end, mut inf_end) = (a, b);
+                let mut found_above = None;
+                for _ in 0..48 {
+                    let mid = 0.5 * (fin_end + inf_end);
+                    let (nm, _, _, _) = eval_t(mid)?;
+                    if nm.is_finite() {
+                        if nm - min_nll >= target_delta_nll {
+                            found_above = Some(mid);
+                            break;
+                        }
+                        fin_end = mid;
+                    } else {
+                        inf_end = mid;
+                    }
+                }
+                if let Some(hi_fin) = found_above {
+                    bracket = Some((fin_end, hi_fin));
+                } else {
+                    hit_bound = true;
+                    b = fin_end;
+                }
+            } else {
+                bracket = Some((a, b));
+            }
+            break;
+        }
+        if t_max.is_finite() && b >= t_max - 1e-12 {
+            hit_bound = true;
+            break;
+        }
+        a = b;
+        b *= 2.0;
+    }
+
+    let t_star = if let Some((t_lo, t_hi)) = bracket {
+        let mut err_holder: Option<String> = None;
+        let mut f = |t: f64| -> f64 {
+            match eval_t(t) {
+                Ok((nll, _, _, _)) => nll - min_nll - target_delta_nll,
+                Err(e) => {
+                    err_holder = Some(e);
+                    f64::NAN
+                }
+            }
+        };
+        let root = brentq(&mut f, t_lo, t_hi, 1e-7, 1e-7, 100);
+        if let Some(e) = err_holder {
+            return Err(e);
+        }
+        root.unwrap_or(0.5 * (t_lo + t_hi))
+    } else {
+        b
+    };
+
+    let (nll, conv, pt, fr) = eval_t(t_star)?;
+    Ok(RayCrossing {
+        t: t_star,
+        coords: coords_at(t_star),
+        hit_bound,
+        nll,
+        converged: conv,
+        point: pt,
+        fit_res: fr,
+        deepest,
+    })
+}
+
+/// `--algo singles` & `--algo mus`: 1D 68% (and optional 95%) profile-likelihood intervals for every active POI.
+fn run_singles(
+    ctx: &EvalContext<'_>,
+    best: &FitResult,
+    log: &dyn Fn(&str),
+) -> Result<SinglesOutcome, String> {
+    let level_68 = ctx.opts.effective_delta_nll_68();
+    let best_pois: Vec<f64> = ctx.poi_indices.iter().map(|&k| best.point[k]).collect();
+
+    // Each POI's 1D interval search is independent -> run in parallel across active POIs
+    let per_poi: Vec<Result<SinglesItemOutcome, String>> = ctx
+        .poi_indices
+        .par_iter()
+        .enumerate()
+        .map(|(i, &k)| {
+            let name = &ctx.model.names[k];
+            let x0 = best.point[k];
+            let hesse_err = best
+                .names
+                .iter()
+                .position(|n| n == name)
+                .map(|pos| best.errors[pos])
+                .unwrap_or(f64::NAN);
+
+            let lo = find_crossing_1d(ctx, best, k, -1.0, level_68, &[])?;
+            let hi = find_crossing_1d(ctx, best, k, 1.0, level_68, &[])?;
+
+            let mut deepest: DeepestCandidate = None;
+            if let Some((dn, dp)) = &lo.deepest {
+                update_deepest(&mut deepest, *dn, true, dp);
+            }
+            if let Some((dn, dp)) = &hi.deepest {
+                update_deepest(&mut deepest, *dn, true, dp);
+            }
+
+            let mut pts = Vec::new();
+            // Low 68% row (`quantileExpected = -0.32`)
+            let mut pv_lo = best_pois.clone();
+            pv_lo[i] = lo.value;
+            pts.push(make_point_from_eval(
+                ctx,
+                PointEval {
+                    poi_values: pv_lo,
+                    nll: lo.nll,
+                    best_nll: best.nll,
+                    converged: lo.converged,
+                    quantile_expected: -0.32,
+                    full_point: &lo.point,
+                    fit_res: lo.fit_res.as_ref(),
+                },
+            ));
+            // High 68% row (`quantileExpected = +0.32`)
+            let mut pv_hi = best_pois.clone();
+            pv_hi[i] = hi.value;
+            pts.push(make_point_from_eval(
+                ctx,
+                PointEval {
+                    poi_values: pv_hi,
+                    nll: hi.nll,
+                    best_nll: best.nll,
+                    converged: hi.converged,
+                    quantile_expected: 0.32,
+                    full_point: &hi.point,
+                    fit_res: hi.fit_res.as_ref(),
+                },
+            ));
+
+            let interval_95 = if ctx.opts.do_95 {
+                let lo95 = find_crossing_1d(ctx, best, k, -1.0, DELTA_NLL_95_1D, &[])?;
+                let hi95 = find_crossing_1d(ctx, best, k, 1.0, DELTA_NLL_95_1D, &[])?;
+                if let Some((dn, dp)) = &lo95.deepest {
+                    update_deepest(&mut deepest, *dn, true, dp);
+                }
+                if let Some((dn, dp)) = &hi95.deepest {
+                    update_deepest(&mut deepest, *dn, true, dp);
+                }
+                let mut pv_lo95 = best_pois.clone();
+                pv_lo95[i] = lo95.value;
+                pts.push(make_point_from_eval(
+                    ctx,
+                    PointEval {
+                        poi_values: pv_lo95,
+                        nll: lo95.nll,
+                        best_nll: best.nll,
+                        converged: lo95.converged,
+                        quantile_expected: -0.05,
+                        full_point: &lo95.point,
+                        fit_res: lo95.fit_res.as_ref(),
+                    },
+                ));
+                let mut pv_hi95 = best_pois.clone();
+                pv_hi95[i] = hi95.value;
+                pts.push(make_point_from_eval(
+                    ctx,
+                    PointEval {
+                        poi_values: pv_hi95,
+                        nll: hi95.nll,
+                        best_nll: best.nll,
+                        converged: hi95.converged,
+                        quantile_expected: 0.05,
+                        full_point: &hi95.point,
+                        fit_res: hi95.fit_res.as_ref(),
+                    },
+                ));
+                Some((lo95.value, hi95.value))
+            } else {
+                None
+            };
+
+            let iv = SinglesInterval {
+                name: name.clone(),
+                best: x0,
+                lo_68: lo.value,
+                hi_68: hi.value,
+                err_lo_68: (x0 - lo.value).max(0.0),
+                err_hi_68: (hi.value - x0).max(0.0),
+                hesse_err,
+                interval_95,
+                hit_lo_bound: lo.hit_bound,
+                hit_hi_bound: hi.hit_bound,
+            };
+            Ok((iv, pts, deepest))
+        })
+        .collect();
+
+    let mut intervals = Vec::with_capacity(ctx.poi_indices.len());
+    let mut points = Vec::new();
+    let mut deepest: DeepestCandidate = None;
+    for item in per_poi {
+        let (iv, pts, d) = item?;
+        log(&format!(
+            "  {} : {:+.4}  -{:.4}/+{:.4} (68%)",
+            iv.name, iv.best, iv.err_lo_68, iv.err_hi_68
+        ));
+        if let Some((dn, dp)) = d {
+            update_deepest(&mut deepest, dn, true, &dp);
+        }
+        intervals.push(iv);
+        points.extend(pts);
+    }
+    Ok((intervals, points, deepest))
+}
+
+/// Generate one axis of grid coordinates honoring `align_edges` and Combine's `squareDistPoiStep`.
+fn grid_axis_coords(
+    lo: f64,
+    hi: f64,
+    n: usize,
+    align_edges: bool,
+    square_dist: bool,
+) -> Vec<f64> {
+    let mut coords = Vec::with_capacity(n);
+    let half = 0.5 * (hi - lo);
+    for i in 0..n {
+        let mut x = if align_edges {
+            if n <= 1 {
+                lo
+            } else if i + 1 == n {
+                hi
+            } else {
+                lo + (hi - lo) * (i as f64 / (n - 1) as f64)
+            }
+        } else {
+            lo + (hi - lo) * ((i as f64 + 0.5) / n as f64)
+        };
+        if square_dist && half > 0.0 {
+            if x < lo + half {
+                x = lo + ((x - lo) / half).max(0.0).sqrt() * half;
+            } else {
+                x = hi - ((hi - x) / half).max(0.0).sqrt() * half;
+            }
+        }
+        coords.push(x);
+    }
+    coords
+}
+
+/// `--algo grid`: 1D, 2D, and $N$-D Cartesian profile-likelihood grid scan parallelized via `rayon`.
+fn run_grid(
+    ctx: &EvalContext<'_>,
+    best: &FitResult,
+    log: &dyn Fn(&str),
+) -> Result<GridOutcome, String> {
+    let k_dim = ctx.poi_indices.len();
+    let mut bounds = Vec::with_capacity(k_dim);
+    for &k in ctx.poi_indices {
+        let (lo, hi) = ctx.model.bounds[k];
+        if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+            return Err(format!(
+                "MultiDimFit --algo grid requires finite bounds with lo < hi on POI '{}' (got [{lo}, {hi}])",
+                ctx.model.names[k]
+            ));
+        }
+        bounds.push((lo, hi));
+    }
+
+    let axis_counts: Vec<usize> = if !ctx.opts.grid_points.is_empty() {
+        if ctx.opts.grid_points.len() != k_dim {
+            return Err(format!(
+                "MultiDimFit --algo grid: grid_points has {} entries but there are {} active POIs",
+                ctx.opts.grid_points.len(),
+                k_dim
+            ));
+        }
+        if ctx.opts.grid_points.contains(&0) {
+            return Err("MultiDimFit --algo grid: every grid_points entry must be >= 1".into());
+        }
+        ctx.opts.grid_points.clone()
+    } else {
+        let n_total = ctx.opts.points.max(1);
+        if k_dim == 1 {
+            vec![n_total]
+        } else {
+            let n_per = (n_total as f64)
+                .powf(1.0 / k_dim as f64)
+                .ceil()
+                .max(1.0) as usize;
+            vec![n_per; k_dim]
+        }
+    };
+
+    let axes: Vec<Vec<f64>> = (0..k_dim)
+        .map(|d| {
+            grid_axis_coords(
+                bounds[d].0,
+                bounds[d].1,
+                axis_counts[d],
+                ctx.opts.align_edges,
+                ctx.opts.square_dist_poi_step,
+            )
+        })
+        .collect();
+
+    let total: usize = axis_counts.iter().product();
+    let start = ctx.opts.first_point.unwrap_or(0);
+    let end = ctx
+        .opts
+        .last_point
+        .map_or(total.saturating_sub(1), |last| last.min(total.saturating_sub(1)));
+    let complete = total > 0 && start == 0 && end + 1 == total;
+
+    if total == 0 || start > end {
+        return Ok((GridShape { axes, complete: false }, Vec::new(), None));
+    }
+
+    // Build flat coordinates in lexicographical order (dim 0 outer, dim K-1 inner), matching Combine
+    let mut strides = vec![1usize; k_dim];
+    for d in (0..k_dim.saturating_sub(1)).rev() {
+        strides[d] = strides[d + 1] * axis_counts[d + 1];
+    }
+    let slice_coords: Vec<Vec<f64>> = (start..=end)
+        .map(|flat| {
+            (0..k_dim)
+                .map(|d| axes[d][(flat / strides[d]) % axis_counts[d]])
+                .collect()
+        })
+        .collect();
+
+    log(&format!(
+        "MultiDimFit grid: {}D ({:?}), evaluating {} of {} points",
+        k_dim,
+        axis_counts,
+        slice_coords.len(),
+        total
+    ));
+
+    let ndof = ctx.ndof();
+    let evaluated: Vec<Result<PointOutcome, String>> = slice_coords
+        .into_par_iter()
+        .map(|coords| {
+            let fx: Vec<(String, f64)> = ctx
+                .poi_names
+                .iter()
+                .cloned()
+                .zip(coords.iter().copied())
+                .collect();
+            let (nll, conv, full_pt, fr) = ctx.eval_fixed(&fx, &best.point, &best.point)?;
+            let dnll = if nll.is_finite() {
+                (nll - best.nll).max(0.0)
+            } else {
+                f64::NAN
+            };
+            let q = if conv {
+                chi2_pvalue(2.0 * dnll, ndof)
+            } else {
+                0.0
+            };
+            let pt = make_point_from_eval(
+                ctx,
+                PointEval {
+                    poi_values: coords,
+                    nll,
+                    best_nll: best.nll,
+                    converged: conv,
+                    quantile_expected: q,
+                    full_point: &full_pt,
+                    fit_res: fr.as_ref(),
+                },
+            );
+            let deep = if conv && nll.is_finite() {
+                Some((nll, full_pt))
+            } else {
+                None
+            };
+            Ok((pt, deep))
+        })
+        .collect();
+
+    let mut points = Vec::with_capacity(evaluated.len());
+    let mut deepest: Option<(f64, Vec<f64>)> = None;
+    for item in evaluated {
+        let (pt, d) = item?;
+        if let Some((dn, dp)) = d {
+            update_deepest(&mut deepest, dn, true, &dp);
+        }
+        points.push(pt);
+    }
+
+    Ok((GridShape { axes, complete }, points, deepest))
+}
+
+/// `--algo cross`: exact axis-aligned (`doBox`) and diagonal confidence-region boundary points where
+/// $2\Delta\mathrm{NLL} = F^{-1}_{\chi^2_K}(\mathrm{cl})$.
+fn run_cross(
+    ctx: &EvalContext<'_>,
+    best: &FitResult,
+    log: &dyn Fn(&str),
+) -> Result<PointsOutcome, String> {
+    let k_dim = ctx.poi_indices.len();
+    let ndof = ctx.ndof();
+    let target_2dnll = chi2_quantile(ctx.opts.cl, ndof)?;
+    let target_dnll = 0.5 * target_2dnll;
+    let p0: Vec<f64> = ctx.poi_indices.iter().map(|&k| best.point[k]).collect();
+    let sigmas: Vec<f64> = ctx
+        .poi_indices
+        .iter()
+        .map(|&k| initial_step_for(ctx.model, best, k))
+        .collect();
+
+    log(&format!(
+        "MultiDimFit cross: {}D, cl={:.4}, ndof={}, target 2*dNLL={:.4}",
+        k_dim, ctx.opts.cl, ndof, target_2dnll
+    ));
+
+    // Part A: Axis-aligned profiled extrema (Combine doBox: min/max of each POI with other POIs profiled)
+    let axis_jobs: Vec<(usize, f64)> = (0..k_dim)
+        .flat_map(|d| [(d, -1.0), (d, 1.0)])
+        .collect();
+    let axis_results: Vec<Result<PointOutcome, String>> = axis_jobs
+        .into_par_iter()
+        .map(|(d, dir)| {
+            let k = ctx.poi_indices[d];
+            let cross = find_crossing_1d(ctx, best, k, dir, target_dnll, &[])?;
+            let coords: Vec<f64> = ctx.poi_indices.iter().map(|&idx| cross.point[idx]).collect();
+            let dnll = if cross.nll.is_finite() {
+                (cross.nll - best.nll).max(0.0)
+            } else {
+                f64::NAN
+            };
+            let q = if cross.hit_bound {
+                chi2_pvalue(2.0 * dnll, ndof)
+            } else {
+                1.0 - ctx.opts.cl
+            };
+            let pt = make_point_from_eval(
+                ctx,
+                PointEval {
+                    poi_values: coords,
+                    nll: cross.nll,
+                    best_nll: best.nll,
+                    converged: cross.converged,
+                    quantile_expected: q,
+                    full_point: &cross.point,
+                    fit_res: cross.fit_res.as_ref(),
+                },
+            );
+            Ok((pt, cross.deepest))
+        })
+        .collect();
+
+    // Part B: Diagonal rays in every (a, b) pair plane (for K >= 2)
+    let mut diag_dirs: Vec<Vec<f64>> = Vec::new();
+    for a in 0..k_dim {
+        for b in (a + 1)..k_dim {
+            for &(sa, sb) in &[(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+                let mut dir = vec![0.0; k_dim];
+                dir[a] = sa * sigmas[a];
+                dir[b] = sb * sigmas[b];
+                diag_dirs.push(dir);
+            }
+        }
+    }
+
+    let diag_results: Vec<Result<PointOutcome, String>> = diag_dirs
+        .into_par_iter()
+        .map(|dir| {
+            let rc = find_ray_crossing(ctx, best, &p0, &dir, target_dnll)?;
+            let dnll = if rc.nll.is_finite() {
+                (rc.nll - best.nll).max(0.0)
+            } else {
+                f64::NAN
+            };
+            let q = if rc.hit_bound {
+                chi2_pvalue(2.0 * dnll, ndof)
+            } else {
+                1.0 - ctx.opts.cl
+            };
+            let pt = make_point_from_eval(
+                ctx,
+                PointEval {
+                    poi_values: rc.coords,
+                    nll: rc.nll,
+                    best_nll: best.nll,
+                    converged: rc.converged,
+                    quantile_expected: q,
+                    full_point: &rc.point,
+                    fit_res: rc.fit_res.as_ref(),
+                },
+            );
+            Ok((pt, rc.deepest))
+        })
+        .collect();
+
+    let mut points = Vec::with_capacity(axis_results.len() + diag_results.len());
+    let mut deepest: Option<(f64, Vec<f64>)> = None;
+    for item in axis_results.into_iter().chain(diag_results) {
+        let (pt, d) = item?;
+        if let Some((dn, dp)) = d {
+            update_deepest(&mut deepest, dn, true, &dp);
+        }
+        points.push(pt);
+    }
+    Ok((points, deepest))
+}
+
+/// Format a human-readable confidence-level label (e.g. `"68% CL"`, `"95% CL"`).
+fn format_cl_label(cl: f64) -> String {
+    let pct = cl * 100.0;
+    if (cl - CL_1SIGMA).abs() < 5e-3 || (cl - 0.68).abs() < 1e-4 {
+        "68% CL".to_string()
+    } else if (cl - 0.95).abs() < 1e-4 {
+        "95% CL".to_string()
+    } else if (pct - pct.round()).abs() < 1e-2 {
+        format!("{:.0}% CL", pct.round())
+    } else {
+        format!("{pct:.1}% CL")
+    }
+}
+
+/// `--algo contour2d`: smooth 2D confidence contours at requested CLs via radial Brent root-finding +
+/// marching squares over a refined 2D profile grid.
+fn run_contour2d(
+    ctx: &EvalContext<'_>,
+    best: &FitResult,
+    log: &dyn Fn(&str),
+) -> Result<Contour2DOutcome, String> {
+    if ctx.poi_indices.len() != 2 {
+        return Err(format!(
+            "MultiDimFit --algo contour2d requires exactly 2 active POIs, got {} ({:?})",
+            ctx.poi_indices.len(),
+            ctx.poi_names
+        ));
+    }
+    let ndof = ctx.ndof();
+    let cls: Vec<f64> = if ctx.opts.contour_cls.is_empty() {
+        vec![CL_1SIGMA, 0.95]
+    } else {
+        ctx.opts.contour_cls.clone()
+    };
+    let mut levels: Vec<(f64, f64, String)> = Vec::with_capacity(cls.len());
+    for cl in cls {
+        let lvl = chi2_quantile(cl, ndof)?;
+        levels.push((cl, lvl, format_cl_label(cl)));
+    }
+    let max_level = levels
+        .iter()
+        .map(|&(_, lvl, _)| lvl)
+        .fold(0.0_f64, f64::max);
+
+    let (kx, ky) = (ctx.poi_indices[0], ctx.poi_indices[1]);
+    let (x0, y0) = (best.point[kx], best.point[ky]);
+    let (bx_lo, bx_hi) = ctx.model.bounds[kx];
+    let (by_lo, by_hi) = ctx.model.bounds[ky];
+
+    // Step 1: Bounding box via axis-aligned crossings at max_level (doBox)
+    let x_lo_c = find_crossing_1d(ctx, best, kx, -1.0, 0.5 * max_level, &[])?;
+    let x_hi_c = find_crossing_1d(ctx, best, kx, 1.0, 0.5 * max_level, &[])?;
+    let y_lo_c = find_crossing_1d(ctx, best, ky, -1.0, 0.5 * max_level, &[])?;
+    let y_hi_c = find_crossing_1d(ctx, best, ky, 1.0, 0.5 * max_level, &[])?;
+
+    let mut deepest: Option<(f64, Vec<f64>)> = None;
+    for c in [&x_lo_c, &x_hi_c, &y_lo_c, &y_hi_c] {
+        if let Some((dn, dp)) = &c.deepest {
+            update_deepest(&mut deepest, *dn, true, dp);
+        }
+    }
+
+    let x_span = (x_hi_c.value - x_lo_c.value).abs().max(initial_step_for(ctx.model, best, kx));
+    let y_span = (y_hi_c.value - y_lo_c.value).abs().max(initial_step_for(ctx.model, best, ky));
+    let gx_lo = (x_lo_c.value - 0.25 * x_span).max(bx_lo);
+    let gx_hi = (x_hi_c.value + 0.25 * x_span).min(bx_hi);
+    let gy_lo = (y_lo_c.value - 0.25 * y_span).max(by_lo);
+    let gy_hi = (y_hi_c.value + 0.25 * y_span).min(by_hi);
+
+    // Step 2: Refined 2D profile grid (evaluated in parallel via rayon)
+    let ng = ctx.opts.contour_grid_points.unwrap_or_else(|| {
+        let from_pts = (ctx.opts.points as f64).sqrt().ceil() as usize;
+        from_pts.max(21)
+    });
+    let xs = grid_axis_coords(gx_lo, gx_hi, ng, true, false);
+    let ys = grid_axis_coords(gy_lo, gy_hi, ng, true, false);
+
+    log(&format!(
+        "MultiDimFit contour2d: {}x{} refined grid over [{:.3}, {:.3}] x [{:.3}, {:.3}]",
+        ng, ng, gx_lo, gx_hi, gy_lo, gy_hi
+    ));
+
+    let grid_coords: Vec<(f64, f64)> = xs
+        .iter()
+        .flat_map(|&x| ys.iter().map(move |&y| (x, y)))
+        .collect();
+
+    let grid_evals: Vec<Result<PointOutcome, String>> = grid_coords
+        .into_par_iter()
+        .map(|(x, y)| {
+            let fx = vec![(ctx.poi_names[0].clone(), x), (ctx.poi_names[1].clone(), y)];
+            let (nll, conv, full_pt, fr) = ctx.eval_fixed(&fx, &best.point, &best.point)?;
+            let dnll = if nll.is_finite() {
+                (nll - best.nll).max(0.0)
+            } else {
+                f64::NAN
+            };
+            let q = if conv {
+                chi2_pvalue(2.0 * dnll, ndof)
+            } else {
+                0.0
+            };
+            let pt = make_point_from_eval(
+                ctx,
+                PointEval {
+                    poi_values: vec![x, y],
+                    nll,
+                    best_nll: best.nll,
+                    converged: conv,
+                    quantile_expected: q,
+                    full_point: &full_pt,
+                    fit_res: fr.as_ref(),
+                },
+            );
+            let deep = if conv && nll.is_finite() {
+                Some((nll, full_pt))
+            } else {
+                None
+            };
+            Ok((pt, deep))
+        })
+        .collect();
+
+    let mut points = Vec::with_capacity(grid_evals.len());
+    // Marching squares expects row-major z[j * nx + i] (y outer, x inner)
+    let mut z_row_major = vec![f64::NAN; ng * ng];
+    for (idx, item) in grid_evals.into_iter().enumerate() {
+        let (pt, d) = item?;
+        if let Some((dn, dp)) = d {
+            update_deepest(&mut deepest, dn, true, &dp);
+        }
+        let ix = idx / ng;
+        let iy = idx % ng;
+        if pt.converged && pt.delta_nll.is_finite() {
+            z_row_major[iy * ng + ix] = 2.0 * pt.delta_nll;
+        }
+        points.push(pt);
+    }
+
+    // Step 3: Exact radial Brent root-finding + marching-squares contour extraction per level
+    let n_rays = ctx.opts.contour_radial_rays.max(8);
+    let sx = (0.5 * x_span).max(1e-6);
+    let sy = (0.5 * y_span).max(1e-6);
+    let p0 = [x0, y0];
+
+    let mut contour_levels = Vec::with_capacity(levels.len());
+    for (cl, level, label) in levels {
+        let ms_loops = extract_contours_from_grid(&xs, &ys, &z_row_major, level);
+        let ray_results: Vec<Result<RayCrossing, String>> = (0..n_rays)
+            .into_par_iter()
+            .map(|m| {
+                let theta = 2.0 * std::f64::consts::PI * (m as f64) / (n_rays as f64);
+                let dir = [sx * theta.cos(), sy * theta.sin()];
+                find_ray_crossing(ctx, best, &p0, &dir, 0.5 * level)
+            })
+            .collect();
+
+        let mut radial_points = Vec::with_capacity(n_rays);
+        let mut all_rays_interior = true;
+        for rr in ray_results {
+            let rc = rr?;
+            if let Some((dn, dp)) = &rc.deepest {
+                update_deepest(&mut deepest, *dn, true, dp);
+            }
+            if rc.hit_bound || !rc.converged || rc.t <= 1e-12 {
+                all_rays_interior = false;
+            }
+            if rc.converged && rc.t > 1e-12 && !rc.hit_bound {
+                radial_points.push((rc.coords[0], rc.coords[1]));
+            }
+        }
+
+        // For a single closed interior star-shaped contour, use the exact radial-root-found closed loop
+        // (machine-accurate to < 1e-6 on smooth ellipses!); for multi-island, non-convex, or boundary-clipped
+        // contours, keep the marching-squares polylines so topology and boundary intersections stay exact!
+        let ms_single_closed = ms_loops.len() == 1
+            && ms_loops[0].len() >= 4
+            && {
+                let first = ms_loops[0][0];
+                let last = *ms_loops[0].last().unwrap();
+                (first.0 - last.0).hypot(first.1 - last.1) <= 1e-6 * x_span.hypot(y_span)
+            };
+
+        let loops = if all_rays_interior && ms_single_closed && radial_points.len() == n_rays {
+            let mut closed = radial_points.clone();
+            closed.push(radial_points[0]);
+            vec![closed]
+        } else if !ms_loops.is_empty() {
+            ms_loops
+        } else if radial_points.len() >= 3 {
+            let mut closed = radial_points.clone();
+            closed.push(radial_points[0]);
+            vec![closed]
+        } else {
+            Vec::new()
+        };
+
+        contour_levels.push(Contour2DLevel {
+            cl,
+            level,
+            label,
+            loops,
+            radial_points,
+        });
+    }
+
+    Ok((
+        GridShape {
+            axes: vec![xs, ys],
+            complete: true,
+        },
+        contour_levels,
+        points,
+        deepest,
+    ))
+}
+
+/// `--algo random`: deterministic seeded uniform or Latin Hypercube sampling inside the $K$-D POI box,
+/// parallelized via `rayon`.
+fn run_random(
+    ctx: &EvalContext<'_>,
+    best: &FitResult,
+    log: &dyn Fn(&str),
+) -> Result<PointsOutcome, String> {
+    let k_dim = ctx.poi_indices.len();
+    let mut bounds = Vec::with_capacity(k_dim);
+    for &k in ctx.poi_indices {
+        let (lo, hi) = ctx.model.bounds[k];
+        if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+            return Err(format!(
+                "MultiDimFit --algo random requires finite bounds with lo < hi on POI '{}' (got [{lo}, {hi}])",
+                ctx.model.names[k]
+            ));
+        }
+        bounds.push((lo, hi));
+    }
+
+    let n_pts = ctx.opts.points;
+    let mut rng = Rng::new(ctx.opts.seed);
+    let coords_list: Vec<Vec<f64>> = if ctx.opts.latin_hypercube && n_pts > 0 {
+        let perms: Vec<Vec<usize>> = (0..k_dim)
+            .map(|_| {
+                let mut p: Vec<usize> = (0..n_pts).collect();
+                // Fisher-Yates shuffle
+                for i in (1..n_pts).rev() {
+                    let j = (rng.uniform() * (i + 1) as f64).floor() as usize;
+                    p.swap(i, j.min(i));
+                }
+                p
+            })
+            .collect();
+        (0..n_pts)
+            .map(|i| {
+                bounds
+                    .iter()
+                    .zip(&perms)
+                    .map(|(&(lo, hi), perm)| {
+                        let u = (perm[i] as f64 + rng.uniform()) / n_pts as f64;
+                        lo + u * (hi - lo)
+                    })
+                    .collect()
+            })
+            .collect()
+    } else {
+        (0..n_pts)
+            .map(|_| {
+                bounds
+                    .iter()
+                    .map(|&(lo, hi)| lo + rng.uniform() * (hi - lo))
+                    .collect()
+            })
+            .collect()
+    };
+
+    log(&format!(
+        "MultiDimFit random: {} {} points in {}D (seed={})",
+        n_pts,
+        if ctx.opts.latin_hypercube {
+            "Latin-hypercube"
+        } else {
+            "uniform"
+        },
+        k_dim,
+        ctx.opts.seed
+    ));
+
+    let ndof = ctx.ndof();
+    let evaluated: Vec<Result<PointOutcome, String>> = coords_list
+        .into_par_iter()
+        .map(|coords| {
+            let fx: Vec<(String, f64)> = ctx
+                .poi_names
+                .iter()
+                .cloned()
+                .zip(coords.iter().copied())
+                .collect();
+            let (nll, conv, full_pt, fr) = ctx.eval_fixed(&fx, &best.point, &best.point)?;
+            let dnll = if nll.is_finite() {
+                (nll - best.nll).max(0.0)
+            } else {
+                f64::NAN
+            };
+            let q = if conv {
+                chi2_pvalue(2.0 * dnll, ndof)
+            } else {
+                0.0
+            };
+            let pt = make_point_from_eval(
+                ctx,
+                PointEval {
+                    poi_values: coords,
+                    nll,
+                    best_nll: best.nll,
+                    converged: conv,
+                    quantile_expected: q,
+                    full_point: &full_pt,
+                    fit_res: fr.as_ref(),
+                },
+            );
+            let deep = if conv && nll.is_finite() {
+                Some((nll, full_pt))
+            } else {
+                None
+            };
+            Ok((pt, deep))
+        })
+        .collect();
+
+    let mut points = Vec::with_capacity(evaluated.len());
+    let mut deepest: DeepestCandidate = None;
+    for item in evaluated {
+        let (pt, d) = item?;
+        if let Some((dn, dp)) = d {
+            update_deepest(&mut deepest, dn, true, &dp);
+        }
+        points.push(pt);
+    }
+    Ok((points, deepest))
+}
+
+/// Evaluate one fixed-point specification (used by both `Fixed` and `FromFile`).
+fn eval_fixed_spec(
+    ctx: &EvalContext<'_>,
+    best: &FitResult,
+    spec: &[(String, f64)],
+) -> Result<PointOutcome, String> {
+    let mut fx: Vec<(String, f64)> = Vec::new();
+    for (name, val) in spec {
+        if !ctx.model.names.iter().any(|n| n == name) {
+            return Err(format!("MultiDimFit fixed point: unknown parameter '{name}'"));
+        }
+        if !val.is_finite() {
+            return Err(format!(
+                "MultiDimFit fixed point: non-finite value {val} for '{name}'"
+            ));
+        }
+        fx.push((name.clone(), *val));
+    }
+    // Ensure every active POI is fixed (falling back to model.initial[k] when omitted, matching Combine)
+    for (&k, name) in ctx.poi_indices.iter().zip(ctx.poi_names.iter()) {
+        if !fx.iter().any(|(n, _)| n == name) {
+            fx.push((name.clone(), ctx.model.initial[k]));
+        }
+    }
+
+    let (nll, conv, full_pt, fr) = ctx.eval_fixed(&fx, &best.point, &best.point)?;
+    let coords: Vec<f64> = ctx.poi_indices.iter().map(|&k| full_pt[k]).collect();
+    let dnll = if nll.is_finite() {
+        (nll - best.nll).max(0.0)
+    } else {
+        f64::NAN
+    };
+    let q = if conv {
+        chi2_pvalue(2.0 * dnll, ctx.ndof())
+    } else {
+        0.0
+    };
+    let pt = make_point_from_eval(
+        ctx,
+        PointEval {
+            poi_values: coords,
+            nll,
+            best_nll: best.nll,
+            converged: conv,
+            quantile_expected: q,
+            full_point: &full_pt,
+            fit_res: fr.as_ref(),
+        },
+    );
+    let deep = if conv && nll.is_finite() {
+        Some((nll, full_pt))
+    } else {
+        None
+    };
+    Ok((pt, deep))
+}
+
+/// `--algo fixed`: evaluate profiled $2\Delta\mathrm{NLL}$ and $\chi^2_K$ $p$-value at `fixed_point`.
+fn run_fixed(
+    ctx: &EvalContext<'_>,
+    best: &FitResult,
+    fixed_point: &[(String, f64)],
+) -> Result<PointOutcome, String> {
+    eval_fixed_spec(ctx, best, fixed_point)
+}
+
+/// `--fromfile`: parallel evaluation across an arbitrary list of fixed POI points.
+fn run_from_file(
+    ctx: &EvalContext<'_>,
+    best: &FitResult,
+    rows: &[Vec<(String, f64)>],
+) -> Result<PointsOutcome, String> {
+    let evaluated: Vec<Result<PointOutcome, String>> = rows
+        .par_iter()
+        .map(|spec| eval_fixed_spec(ctx, best, spec))
+        .collect();
+
+    let mut points = Vec::with_capacity(evaluated.len());
+    let mut deepest: DeepestCandidate = None;
+    for item in evaluated {
+        let (pt, d) = item?;
+        if let Some((dn, dp)) = d {
+            update_deepest(&mut deepest, dn, true, &dp);
+        }
+        points.push(pt);
+    }
+    Ok((points, deepest))
+}
+
+/// `--algo impact`: compute 68% profile-likelihood interval of `nuis_name` and refit all active POIs at
+/// its lower and upper endpoints (`quantileExpected = +0.32`).
+fn run_impact(
+    ctx: &EvalContext<'_>,
+    best: &FitResult,
+    nuis_name: &str,
+    log: &dyn Fn(&str),
+) -> Result<ImpactOutcome, String> {
+    let nuis_idx = ctx
+        .model
+        .names
+        .iter()
+        .position(|n| n == nuis_name)
+        .ok_or_else(|| format!("MultiDimFit --algo impact: unknown parameter '{nuis_name}'"))?;
+    if ctx.model.constant.contains(&nuis_idx) {
+        return Err(format!(
+            "MultiDimFit --algo impact: parameter '{nuis_name}' is constant/frozen"
+        ));
+    }
+
+    let level_68 = ctx.opts.effective_delta_nll_68();
+    let lo = find_crossing_1d(ctx, best, nuis_idx, -1.0, level_68, &[])?;
+    let hi = find_crossing_1d(ctx, best, nuis_idx, 1.0, level_68, &[])?;
+
+    let mut deepest: DeepestCandidate = None;
+    if let Some((dn, dp)) = &lo.deepest {
+        update_deepest(&mut deepest, *dn, true, dp);
+    }
+    if let Some((dn, dp)) = &hi.deepest {
+        update_deepest(&mut deepest, *dn, true, dp);
+    }
+
+    let nuis_best = best.point[nuis_idx];
+    let pois_lo: Vec<f64> = ctx.poi_indices.iter().map(|&k| lo.point[k]).collect();
+    let pois_hi: Vec<f64> = ctx.poi_indices.iter().map(|&k| hi.point[k]).collect();
+
+    let pt_lo = make_point_from_eval(
+        ctx,
+        PointEval {
+            poi_values: pois_lo.clone(),
+            nll: lo.nll,
+            best_nll: best.nll,
+            converged: lo.converged,
+            quantile_expected: 0.32,
+            full_point: &lo.point,
+            fit_res: lo.fit_res.as_ref(),
+        },
+    );
+    let pt_hi = make_point_from_eval(
+        ctx,
+        PointEval {
+            poi_values: pois_hi.clone(),
+            nll: hi.nll,
+            best_nll: best.nll,
+            converged: hi.converged,
+            quantile_expected: 0.32,
+            full_point: &hi.point,
+            fit_res: hi.fit_res.as_ref(),
+        },
+    );
+
+    let poi_impacts: Vec<PoiImpact> = ctx
+        .poi_indices
+        .iter()
+        .enumerate()
+        .map(|(i, &k)| {
+            let best_v = best.point[k];
+            let at_lo = pois_lo[i];
+            let at_hi = pois_hi[i];
+            let shift_lo = at_lo - best_v;
+            let shift_hi = at_hi - best_v;
+            PoiImpact {
+                poi: ctx.model.names[k].clone(),
+                best: best_v,
+                at_lo,
+                at_hi,
+                shift_lo,
+                shift_hi,
+                impact: shift_lo.abs().max(shift_hi.abs()),
+            }
+        })
+        .collect();
+
+    log(&format!(
+        "  impact of {} ({:+.4} [{:+.4}, {:+.4}]): {}",
+        nuis_name,
+        nuis_best,
+        lo.value,
+        hi.value,
+        poi_impacts
+            .iter()
+            .map(|p| format!("d{}={:+.4}/{:+.4}", p.poi, p.shift_lo, p.shift_hi))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+
+    Ok((
+        ImpactEntry {
+            nuisance: nuis_name.to_string(),
+            nuisance_fit: [lo.value, nuis_best, hi.value],
+            poi_impacts,
+        },
+        vec![pt_lo, pt_hi],
+        deepest,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chi2_quantiles_and_pvalues_match_exact_values() {
+        // 1D 68.00% CL (Combine) vs 1-sigma (68.27%) vs 95%
+        assert!((0.5 * chi2_quantile(0.68, 1).unwrap() - DELTA_NLL_68_COMBINE).abs() < 1e-10);
+        assert!((0.5 * chi2_quantile(CL_1SIGMA, 1).unwrap() - 0.5).abs() < 1e-10);
+        assert!((0.5 * chi2_quantile(0.95, 1).unwrap() - DELTA_NLL_95_1D).abs() < 1e-10);
+
+        // 2D 68.27% CL (2.2957) & 95% CL (5.9915)
+        assert!((chi2_quantile(CL_1SIGMA, 2).unwrap() - TWO_DELTA_NLL_2D_68).abs() < 1e-10);
+        assert!((chi2_quantile(0.95, 2).unwrap() - TWO_DELTA_NLL_2D_95).abs() < 1e-10);
+
+        // Round-trip chi2_pvalue(chi2_quantile(cl, k), k) == 1 - cl for k = 1, 2, 3, 5
+        for k in [1, 2, 3, 5] {
+            for cl in [0.68, CL_1SIGMA, 0.90, 0.95, 0.99] {
+                let q = chi2_quantile(cl, k).unwrap();
+                let p = chi2_pvalue(q, k);
+                assert!(
+                    (p - (1.0 - cl)).abs() < 1e-10,
+                    "k={k}, cl={cl}: q={q}, p={p}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parse_points_csv_handles_comments_whitespace_and_errors() {
+        let csv = "\
+# 2-POI test scan points
+r_ggH, r_VBF
+
+1.0, 1.0
+0.5, 1.5
+# another comment
+0.0, 2.0
+";
+        let pts = parse_points_csv(csv).unwrap();
+        assert_eq!(pts.len(), 3);
+        assert_eq!(pts[0], vec![("r_ggH".into(), 1.0), ("r_VBF".into(), 1.0)]);
+        assert_eq!(pts[1], vec![("r_ggH".into(), 0.5), ("r_VBF".into(), 1.5)]);
+        assert_eq!(pts[2], vec![("r_ggH".into(), 0.0), ("r_VBF".into(), 2.0)]);
+
+        assert!(parse_points_csv("").is_err());
+        assert!(parse_points_csv("r1,r2\n1.0\n").is_err());
+        assert!(parse_points_csv("r1,r2\n1.0,nan\n").is_err());
+        assert!(parse_points_csv("r1,r1\n1.0,2.0\n").is_err());
+    }
+
+    #[test]
+    fn marching_squares_recovers_circle() {
+        let n = 41;
+        let xs: Vec<f64> = (0..n).map(|i| -2.0 + 4.0 * i as f64 / (n - 1) as f64).collect();
+        let ys = xs.clone();
+        let mut z = vec![0.0; n * n];
+        for j in 0..n {
+            for i in 0..n {
+                z[j * n + i] = xs[i] * xs[i] + ys[j] * ys[j];
+            }
+        }
+        let loops = extract_contours_from_grid(&xs, &ys, &z, 1.0);
+        assert_eq!(loops.len(), 1);
+        assert!(loops[0].len() > 20);
+        for &(x, y) in &loops[0] {
+            let r = (x * x + y * y).sqrt();
+            assert!((r - 1.0).abs() < 0.01, "expected unit circle, got r={r}");
+        }
+    }
+}

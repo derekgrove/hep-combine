@@ -32,6 +32,7 @@ pub mod impacts;
 pub mod lbfgs;
 pub mod lint;
 pub mod model;
+pub mod multidim;
 pub mod names;
 #[cfg(feature = "plots")]
 pub mod plots;
