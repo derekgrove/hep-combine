@@ -362,7 +362,7 @@ fn expected_blinding_never_prints_or_writes_observed_in_any_mode() {
         "HybridNew --expectedFromGrid leaked observed Limit line:\n{hn_out}"
     );
     assert!(hn_out.contains("Expected 50.0%:"), "{hn_out}");
-    let f_hn = dir.open("higgsCombineBlindSearch.HybridNew.mH120.11.quant0.500.root");
+    let f_hn = dir.open("hepCombineBlindSearch.HybridNew.mH120.11.quant0.500.root");
     let q_hn = column_f64(&f_hn, "limit", "quantileExpected");
     assert_eq!(q_hn.len(), 1, "must write ONLY expected row, got quantiles {q_hn:?}");
     assert!((q_hn[0] - 0.5).abs() < 1e-5, "quantiles={q_hn:?}");
@@ -389,7 +389,7 @@ fn expected_blinding_never_prints_or_writes_observed_in_any_mode() {
         ],
     );
     assert!(sp_out.contains("Expected 50.0%"), "{sp_out}");
-    let f_sp = dir.open("higgsCombineBlindSingle.HybridNew.mH120.12.quant0.500.root");
+    let f_sp = dir.open("hepCombineBlindSingle.HybridNew.mH120.12.quant0.500.root");
     let q_sp = column_f64(&f_sp, "limit", "quantileExpected");
     assert_eq!(q_sp.len(), 1, "singlePoint --expectedFromGrid must have 1 row: {q_sp:?}");
     assert!((q_sp[0] - 0.5).abs() < 1e-5);
@@ -414,7 +414,7 @@ fn expected_blinding_never_prints_or_writes_observed_in_any_mode() {
             !a_out.contains("Observed Limit:"),
             "AsymptoticLimits --run {run_mode} leaked observed:\n{a_out}"
         );
-        let f_a = dir.open(&format!("higgsCombine{tag}.AsymptoticLimits.mH120.root"));
+        let f_a = dir.open(&format!("hepCombine{tag}.AsymptoticLimits.mH120.root"));
         let q_a = column_f64(&f_a, "limit", "quantileExpected");
         assert_eq!(q_a.len(), 5, "--run {run_mode} must emit 5 expected rows only: {q_a:?}");
         assert!(q_a.iter().all(|&q| q > 0.0), "found observed row (-1) in {q_a:?}");
@@ -1225,8 +1225,8 @@ rate         5     10    5     10
             ],
         );
     }
-    let t_lo = column_f64(&dir.open("higgsCombineM2Lo.GoodnessOfFit.mH120.77.root"), "limit", "limit");
-    let t_hi = column_f64(&dir.open("higgsCombineM2Hi.GoodnessOfFit.mH120.77.root"), "limit", "limit");
+    let t_lo = column_f64(&dir.open("hepCombineM2Lo.GoodnessOfFit.mH120.77.root"), "limit", "limit");
+    let t_hi = column_f64(&dir.open("hepCombineM2Hi.GoodnessOfFit.mH120.77.root"), "limit", "limit");
     assert_eq!(t_lo.len(), 15);
     assert_eq!(t_hi.len(), 15);
     for (i, (a, b)) in t_lo.iter().zip(&t_hi).enumerate() {

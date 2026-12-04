@@ -351,7 +351,7 @@ fn combine_bayesian_simple_toymc_and_mcmc_hmc_end_to_end() {
         ],
     );
     assert!(out_flat.contains("-- BayesianSimple ( flat ) --"), "{out_flat}");
-    let f_flat = dir.open("higgsCombine.flat.BayesianSimple.mH120.root");
+    let f_flat = dir.open("hepCombine.flat.BayesianSimple.mH120.root");
     let lim_flat = column_f64(&f_flat, "limit", "limit");
     assert_eq!(lim_flat.len(), 1);
     assert!(lim_flat[0] > 1.0 && lim_flat[0] < 6.0, "flat limit = {}", lim_flat[0]);
@@ -378,7 +378,7 @@ fn combine_bayesian_simple_toymc_and_mcmc_hmc_end_to_end() {
     );
     assert!(out_jeff.contains("-- BayesianSimple ( jeffreys ) --"), "{out_jeff}");
     let lim_jeff = column_f64(
-        &dir.open("higgsCombine.jeff.BayesianSimple.mH120.root"),
+        &dir.open("hepCombine.jeff.BayesianSimple.mH120.root"),
         "limit",
         "limit",
     )[0];
@@ -405,7 +405,7 @@ fn combine_bayesian_simple_toymc_and_mcmc_hmc_end_to_end() {
         ],
     );
     let lim_logu = column_f64(
-        &dir.open("higgsCombine.logu.BayesianSimple.mH120.root"),
+        &dir.open("hepCombine.logu.BayesianSimple.mH120.root"),
         "limit",
         "limit",
     )[0];
@@ -437,7 +437,7 @@ fn combine_bayesian_simple_toymc_and_mcmc_hmc_end_to_end() {
         ],
     );
     assert!(out_mc.contains("-- BayesianToyMC ( flat ) --"), "{out_mc}");
-    let f_mc = dir.open("higgsCombine.mc.BayesianToyMC.mH120.42.root");
+    let f_mc = dir.open("hepCombine.mc.BayesianToyMC.mH120.42.root");
     let lim_mc = column_f64(&f_mc, "limit", "limit")[0];
     let err_mc = column_f64(&f_mc, "limit", "limitErr")[0];
     assert_close("BayesianToyMC vs BayesianSimple", lim_mc, lim_flat[0], 0.06, 0.05);
@@ -474,13 +474,13 @@ fn combine_bayesian_simple_toymc_and_mcmc_hmc_end_to_end() {
         ],
     );
     assert!(out_hmc.contains("-- MarkovChainMC ( preconditioned_hmc, flat ) --"), "{out_hmc}");
-    let f_hmc = dir.open("higgsCombine.hmc.MarkovChainMC.mH120.42.root");
+    let f_hmc = dir.open("hepCombine.hmc.MarkovChainMC.mH120.42.root");
     let lim_hmc = column_f64(&f_hmc, "limit", "limit")[0];
     let err_hmc = column_f64(&f_hmc, "limit", "limitErr")[0];
     assert_close("MarkovChainMC HMC vs BayesianSimple", lim_hmc, lim_flat[0], 0.12, 0.15);
     assert!(err_hmc > 0.0 && err_hmc.is_finite(), "MCMC limitErr = {err_hmc}");
 
-    let chains_json = read_json(&dir.path("higgsCombine.hmc.MarkovChainMC.mH120.42.root.chains.json"));
+    let chains_json = read_json(&dir.path("hepCombine.hmc.MarkovChainMC.mH120.42.root.chains.json"));
     assert_eq!(chains_json["proposal"], "preconditioned_hmc");
     assert_eq!(chains_json["n_chains"], 2);
     assert_eq!(chains_json["chains"].as_array().unwrap().len(), 2);
@@ -514,7 +514,7 @@ fn combine_bayesian_simple_toymc_and_mcmc_hmc_end_to_end() {
     );
     assert!(out_mh.contains("-- MarkovChainMC ( metropolis_hastings, flat ) --"), "{out_mh}");
     let lim_mh = column_f64(
-        &dir.open("higgsCombine.mh.MarkovChainMC.mH120.7.root"),
+        &dir.open("hepCombine.mh.MarkovChainMC.mH120.7.root"),
         "limit",
         "limit",
     )[0];
@@ -561,7 +561,7 @@ fn combine_channel_compatibility_check_and_gof_ks_ad() {
     assert!(out_cons.contains("--- ChannelCompatibilityCheck ---"), "{out_cons}");
     assert!(out_cons.contains("grpA") && out_cons.contains("grpB"), "{out_cons}");
     let chi2_cons = column_f64(
-        &dir.open("higgsCombine.cons.ChannelCompatibilityCheck.mH120.root"),
+        &dir.open("hepCombine.cons.ChannelCompatibilityCheck.mH120.root"),
         "limit",
         "limit",
     )[0];
@@ -587,7 +587,7 @@ fn combine_channel_compatibility_check_and_gof_ks_ad() {
     );
     assert!(out_tens.contains("r fixed at +1.0000"), "{out_tens}");
     let chi2_tens = column_f64(
-        &dir.open("higgsCombine.tens.ChannelCompatibilityCheck.mH120.root"),
+        &dir.open("hepCombine.tens.ChannelCompatibilityCheck.mH120.root"),
         "limit",
         "limit",
     )[0];
@@ -616,7 +616,7 @@ fn combine_channel_compatibility_check_and_gof_ks_ad() {
             ],
         );
         assert!(stdout.contains("Best fit test statistic:"), "{stdout}");
-        let f = dir.open(&format!("higgsCombine{tag}.GoodnessOfFit.mH120.root"));
+        let f = dir.open(&format!("hepCombine{tag}.GoodnessOfFit.mH120.root"));
         let vals = column_f64(&f, "limit", "limit");
         assert_eq!(vals.len(), 1);
         assert!(vals[0].is_finite() && vals[0] >= 0.0);
@@ -644,7 +644,7 @@ fn combine_channel_compatibility_check_and_gof_ks_ad() {
             ],
         );
         assert!(stdout.contains("12 toys; mean test statistic"), "{stdout}");
-        let f = dir.open(&format!("higgsCombine{tag}.GoodnessOfFit.mH120.17.root"));
+        let f = dir.open(&format!("hepCombine{tag}.GoodnessOfFit.mH120.17.root"));
         let vals = column_f64(&f, "limit", "limit");
         let itoys = column_f64(&f, "limit", "iToy");
         assert_eq!(vals.len(), 12);
@@ -683,7 +683,7 @@ bscale rateParam B bkg 1 [0,5]
         &["combine", "-M", "FitDiagnostics", "-d", pcard_s, "-n", ".clamped"],
     );
     let bscale_clamped = column_f64(
-        &dir.open("fitDiagnostics.clamped.root"),
+        &dir.open("hepFitDiagnostics.clamped.root"),
         "tree_fit_b",
         "bscale",
     )[0];
@@ -704,7 +704,7 @@ bscale rateParam B bkg 1 [0,5]
         ],
     );
     let bscale_unbound = column_f64(
-        &dir.open("fitDiagnostics.unbound.root"),
+        &dir.open("hepFitDiagnostics.unbound.root"),
         "tree_fit_b",
         "bscale",
     )[0];
@@ -746,7 +746,7 @@ bnorm lnN - 1.20
             "bnorm=-0.5,0.5",
         ],
     );
-    let bnorm_stripped = column_f64(&dir.open("fitDiagnostics.opt1.root"), "tree_fit_b", "bnorm")[0];
+    let bnorm_stripped = column_f64(&dir.open("hepFitDiagnostics.opt1.root"), "tree_fit_b", "bnorm")[0];
     assert!(
         bnorm_stripped > 1.0,
         "OPTIMIZE_BOUNDS=1 should strip bnorm bound, got {bnorm_stripped}"
@@ -768,7 +768,7 @@ bnorm lnN - 1.20
             "OPTIMIZE_BOUNDS=0",
         ],
     );
-    let bnorm_kept = column_f64(&dir.open("fitDiagnostics.opt0.root"), "tree_fit_b", "bnorm")[0];
+    let bnorm_kept = column_f64(&dir.open("hepFitDiagnostics.opt0.root"), "tree_fit_b", "bnorm")[0];
     assert_close("OPTIMIZE_BOUNDS=0 keeps bnorm <= 0.5", bnorm_kept, 0.5, 1e-4, 1e-4);
 
     // 3. REMOVE_CONSTANT_ZERO_POINT=1 sets nll0 = 0.0 in MultiDimFit --saveNLL
@@ -788,7 +788,7 @@ bnorm lnN - 1.20
         ],
     );
     let nll0_nozp = column_f64(
-        &dir.open("higgsCombine.nozp.MultiDimFit.mH120.root"),
+        &dir.open("hepCombine.nozp.MultiDimFit.mH120.root"),
         "limit",
         "nll0",
     )[0];
@@ -809,8 +809,8 @@ bnorm lnN - 1.20
     );
     assert!(err_lee.contains("GENTLE_LEE=1"), "{err_lee}");
 
-    // 4. longName=1 preserves the main `higgsCombine...root` filename and only extends the
-    // FitDiagnostics companion file (`fitDiagnostics<name>.mH<mass>.root`, `EXT-40`).
+    // 4. longName=1 preserves the main `hepCombine...root` filename and only extends the
+    // FitDiagnostics companion file (`hepFitDiagnostics<name>.mH<mass>.root`, `EXT-40`).
     run_ok(
         &dir,
         &[
@@ -829,7 +829,7 @@ bnorm lnN - 1.20
             "longName=1",
         ],
     );
-    let expected_main = "higgsCombine.ln.MultiDimFit.mH120.root";
+    let expected_main = "hepCombine.ln.MultiDimFit.mH120.root";
     assert!(
         dir.path(expected_main).is_file(),
         "expected {expected_main}, got {:?}",
@@ -850,12 +850,12 @@ bnorm lnN - 1.20
         ],
     );
     assert!(
-        dir.path("higgsCombine.fdln.FitDiagnostics.mH120.root").is_file(),
+        dir.path("hepCombine.fdln.FitDiagnostics.mH120.root").is_file(),
         "main FitDiagnostics output must keep standard name; got {:?}",
         dir.files()
     );
     assert!(
-        dir.path("fitDiagnostics.fdln.mH120.root").is_file(),
+        dir.path("hepFitDiagnostics.fdln.mH120.root").is_file(),
         "companion FitDiagnostics file must include mH tag under longName=1; got {:?}",
         dir.files()
     );
@@ -870,7 +870,7 @@ bnorm lnN - 1.20
     );
     assert!(out_pyhf_lim.contains("Observed Limit: mu <"), "{out_pyhf_lim}");
     let pyhf_limits = column_f64(
-        &dir.open("higgsCombine.pyhf.AsymptoticLimits.mH120.root"),
+        &dir.open("hepCombine.pyhf.AsymptoticLimits.mH120.root"),
         "limit",
         "limit",
     );
@@ -913,12 +913,12 @@ bnorm lnN - 1.20
         ],
     );
     let lim_card = column_f64(
-        &dir.open("higgsCombine.card.AsymptoticLimits.mH120.root"),
+        &dir.open("hepCombine.card.AsymptoticLimits.mH120.root"),
         "limit",
         "limit",
     );
     let lim_hs3 = column_f64(
-        &dir.open("higgsCombine.hs3.AsymptoticLimits.mH120.root"),
+        &dir.open("hepCombine.hs3.AsymptoticLimits.mH120.root"),
         "limit",
         "limit",
     );

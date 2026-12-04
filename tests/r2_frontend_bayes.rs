@@ -355,7 +355,7 @@ fn ext28_multidimfit_1poi_grid_unclamped_negative_deltanll() {
         ],
     );
 
-    let f = dir.open("higgsCombine.f7.MultiDimFit.mH120.root");
+    let f = dir.open("hepCombine.f7.MultiDimFit.mH120.root");
     let rs = column_f64(&f, "limit", "r");
     let dnlls = column_f64(&f, "limit", "deltaNLL");
     assert_eq!(rs.len(), 22, "best-fit row + 21 grid points");
@@ -742,7 +742,7 @@ fn ext30_hybrid_new_limit_uncertainty_from_cls_slope() {
                 &tag,
             ],
         );
-        let f = dir.open(&format!("higgsCombine{tag}.HybridNew.mH120.{seed}.root"));
+        let f = dir.open(&format!("hepCombine{tag}.HybridNew.mH120.{seed}.root"));
         let lim = column_f64(&f, "limit", "limit")[0];
         let err = column_f64(&f, "limit", "limitErr")[0];
         assert!(
@@ -774,7 +774,7 @@ fn ext31_bayesian_rmax_doubling_toymc_flags_and_mcmc_err() {
         &["combine", "-M", "BayesianSimple", "-d", c100_s, "-n", ".auto"],
     );
     let lim_auto = column_f64(
-        &dir.open("higgsCombine.auto.BayesianSimple.mH120.root"),
+        &dir.open("hepCombine.auto.BayesianSimple.mH120.root"),
         "limit",
         "limit",
     )[0];
@@ -803,7 +803,7 @@ fn ext31_bayesian_rmax_doubling_toymc_flags_and_mcmc_err() {
         ],
     );
     let lim_locked = column_f64(
-        &dir.open("higgsCombine.locked.BayesianSimple.mH120.root"),
+        &dir.open("hepCombine.locked.BayesianSimple.mH120.root"),
         "limit",
         "limit",
     )[0];
@@ -834,7 +834,7 @@ fn ext31_bayesian_rmax_doubling_toymc_flags_and_mcmc_err() {
         ],
     );
     let lim_tmc_auto = column_f64(
-        &dir.open("higgsCombine.tmcauto.BayesianToyMC.mH120.1.root"),
+        &dir.open("hepCombine.tmcauto.BayesianToyMC.mH120.1.root"),
         "limit",
         "limit",
     )[0];
@@ -878,8 +878,8 @@ fn ext31_bayesian_rmax_doubling_toymc_flags_and_mcmc_err() {
     );
     assert!(out_500.contains("500 draws"), "{out_500}");
     assert!(out_50k.contains("50000 draws"), "{out_50k}");
-    let f_500 = dir.open("higgsCombine.i500.BayesianToyMC.mH120.1.root");
-    let f_50k = dir.open("higgsCombine.i50k.BayesianToyMC.mH120.1.root");
+    let f_500 = dir.open("hepCombine.i500.BayesianToyMC.mH120.1.root");
+    let f_50k = dir.open("hepCombine.i50k.BayesianToyMC.mH120.1.root");
     let lim_500 = column_f64(&f_500, "limit", "limit")[0];
     let err_500 = column_f64(&f_500, "limit", "limitErr")[0];
     let lim_50k = column_f64(&f_50k, "limit", "limit")[0];
@@ -910,7 +910,7 @@ fn ext31_bayesian_rmax_doubling_toymc_flags_and_mcmc_err() {
             ".toys3",
         ],
     );
-    let f_toys = dir.open("higgsCombine.toys3.BayesianToyMC.mH120.7.root");
+    let f_toys = dir.open("hepCombine.toys3.BayesianToyMC.mH120.7.root");
     let lim_toys = column_f64(&f_toys, "limit", "limit");
     let itoy_toys = column_f64(&f_toys, "limit", "iToy");
     assert_eq!(lim_toys.len(), 3, "expected 3 toy rows, got {lim_toys:?}");
@@ -969,7 +969,7 @@ fn ext31_bayesian_rmax_doubling_toymc_flags_and_mcmc_err() {
     );
     assert!(out_mcmc.contains("+/-"), "{out_mcmc}");
     assert!(err_mcmc.contains("--tries 2"), "{err_mcmc}");
-    let f_mcmc = dir.open("higgsCombine.mcmcerr.MarkovChainMC.mH120.42.root");
+    let f_mcmc = dir.open("hepCombine.mcmcerr.MarkovChainMC.mH120.42.root");
     let mcmc_err = column_f64(&f_mcmc, "limit", "limitErr")[0];
     assert!(
         mcmc_err > 0.0 && mcmc_err.is_finite(),
@@ -1006,7 +1006,7 @@ fn ext32_ccc_default_bounds_group_ranges_zero_match_and_ndof() {
         "expected chB clamped at +0.0000 by default [0, 20]:\n{out1}"
     );
     let chi2_1 = column_f64(
-        &dir.open("higgsCombine.c1def.ChannelCompatibilityCheck.mH120.root"),
+        &dir.open("hepCombine.c1def.ChannelCompatibilityCheck.mH120.root"),
         "limit",
         "limit",
     )[0];
@@ -1032,7 +1032,7 @@ fn ext32_ccc_default_bounds_group_ranges_zero_match_and_ndof() {
     );
     assert!(out1_neg.contains("-0.5000"), "{out1_neg}");
     let chi2_1_neg = column_f64(
-        &dir.open("higgsCombine.c1neg.ChannelCompatibilityCheck.mH120.root"),
+        &dir.open("hepCombine.c1neg.ChannelCompatibilityCheck.mH120.root"),
         "limit",
         "limit",
     )[0];
@@ -1065,7 +1065,7 @@ fn ext32_ccc_default_bounds_group_ranges_zero_match_and_ndof() {
         );
         let chi2_5 = column_f64(
             &dir.open(&format!(
-                "higgsCombine{tag}.ChannelCompatibilityCheck.mH120.root"
+                "hepCombine{tag}.ChannelCompatibilityCheck.mH120.root"
             )),
             "limit",
             "limit",
@@ -1304,7 +1304,7 @@ fn ext39_ext40_ext43_x_rtd_gof_branches_and_banner() {
         "expected FITTER_* no-op warning on stderr, got:\n{err_fit}"
     );
 
-    // EXT-40: `longName=1` preserves main `higgsCombine...root` and only adds mass tag to companion
+    // EXT-40: `longName=1` preserves main `hepCombine...root` and only adds mass tag to companion
     run_ok(
         &dir,
         &[
@@ -1322,13 +1322,13 @@ fn ext39_ext40_ext43_x_rtd_gof_branches_and_banner() {
         ],
     );
     assert!(
-        dir.path("higgsCombine.lncheck.FitDiagnostics.mH125.root").is_file(),
-        "main higgsCombine file must not be renamed by longName=1; files = {:?}",
+        dir.path("hepCombine.lncheck.FitDiagnostics.mH125.root").is_file(),
+        "main hepCombine file must not be renamed by longName=1; files = {:?}",
         dir.files()
     );
     assert!(
-        dir.path("fitDiagnostics.lncheck.mH125.root").is_file(),
-        "companion fitDiagnostics file must carry mH125 tag under longName=1; files = {:?}",
+        dir.path("hepFitDiagnostics.lncheck.mH125.root").is_file(),
+        "companion hepFitDiagnostics file must carry mH125 tag under longName=1; files = {:?}",
         dir.files()
     );
 
@@ -1348,7 +1348,7 @@ fn ext39_ext40_ext43_x_rtd_gof_branches_and_banner() {
                 tag,
             ],
         );
-        let f = dir.open(&format!("higgsCombine{tag}.GoodnessOfFit.mH120.root"));
+        let f = dir.open(&format!("hepCombine{tag}.GoodnessOfFit.mH120.root"));
         let tot = column_f64(&f, "limit", "limit")[0];
         let ch_a = column_f64(&f, "limit", "chA_b1")[0];
         assert!(tot.is_finite() && tot >= 0.0, "{algo} total = {tot}");
@@ -1477,7 +1477,7 @@ fn rev_stat_03_pmu_cl09_strict_vs_safe_parity() {
         ],
     );
     let lim_strict = column_f64(
-        &dir.open("higgsCombine.strict.AsymptoticLimits.mH120.root"),
+        &dir.open("hepCombine.strict.AsymptoticLimits.mH120.root"),
         "limit",
         "limit",
     );
@@ -1519,7 +1519,7 @@ fn rev_stat_03_pmu_cl09_strict_vs_safe_parity() {
         ],
     );
     let lim_safe = column_f64(
-        &dir.open("higgsCombine.safe.AsymptoticLimits.mH120.root"),
+        &dir.open("hepCombine.safe.AsymptoticLimits.mH120.root"),
         "limit",
         "limit",
     );

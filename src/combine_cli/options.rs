@@ -1462,7 +1462,7 @@ fn read_snapshot_with_datacard(path: &Path) -> Result<(Snapshot, Option<String>)
 }
 
 /// Locate and load any requested snapshot (`--snapshotName` / `--snapshotFile` / `-d *.snapshot.json` /
-/// `-d higgsCombine*.root` with companion `.snapshot.json`), returning `(datacard_path, Option<Snapshot>)`.
+/// `-d hepCombine*.root` with companion `.snapshot.json`), returning `(datacard_path, Option<Snapshot>)`.
 pub(super) fn resolve_snapshot_and_card(o: &Options) -> Result<(String, Option<Snapshot>), String> {
     let want_snapshot = o.snapshot_file.is_some()
         || !o.snapshot_name.is_empty()

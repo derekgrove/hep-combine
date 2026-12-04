@@ -52,20 +52,20 @@ ln -s "$(which hep-combine)" combine
 
 ### Drop-in `combine -M <Method>` modes
 
-All methods below run via `hep-combine combine -M <Method>` (or a `combine` symlink), accept datacards or workspaces directly without `text2workspace.py`, support `--physicsModel`/`--PO`, `--channel-masks`, negative `--rMin`, semantic `--X-rtd`, and `--quirks strict|safe|list`, and write ROOT- and `uproot`-readable files:
+All methods below run via `hep-combine combine -M <Method>` (or a `combine` symlink), accept datacards or workspaces directly without `text2workspace.py`, support `--physicsModel`/`--PO`, `--channel-masks`, negative `--rMin`, semantic `--X-rtd`, and `--quirks strict|safe|list`, and write ROOT- and `uproot`-readable files prefixed with `hepCombine` / `hepFitDiagnostics` (distinct from official CMS Combine's `higgsCombine*.root` / `fitDiagnostics*.root`):
 
 | Method (`-M`) | Supported algorithms & key flags | Output files |
 |---|---|---|
-| `FitDiagnostics` *(alias `MaxLikelihoodFit`)* | B-only + S+B fits, `--saveShapes`, `--saveWithUncertainties`, `--robustFit 1`, `--robustHesse 1`, `--do95` | `fitDiagnostics*.root`, `higgsCombine*.root` |
-| `AsymptoticLimits` | `--cl`, `--qtilde 0\|1`, `--rule CLs\|Pmu`, `--run blind\|observed\|expected`, `--noFitAsimov` | `higgsCombine*.root` (`limit` tree) |
-| `Significance` *(alias `ProfileLikelihood`)* | Observed & `-t -1 --expectSignal`, `--uncapped 1`, `--pvalue`, `--signalForSignificance` | `higgsCombine*.root` (`limit` tree) |
-| `MultiDimFit` | `--algo none\|singles\|grid\|contour2d\|cross\|random\|fixed\|impact\|mus`, `--saveNLL`, `--fastScan`, `--floatOtherPOIs` | `higgsCombine*.root` (`limit` tree) |
-| `HybridNew` | `--LHCmode LHC-limits\|LHC-significance\|LHC-feldman-cousins`, `--testStat`, `-T`, `--saveGrid`, `--readHybridResults`, `--expectedFromGrid` | `higgsCombine*.root` (+ JSON grids) |
-| `FeldmanCousins` | 1D/2D unified intervals, `--cl`, `-T`, `--points`, `--toysFrequentist` | `higgsCombine*.root` (`limit` tree) |
-| `GoodnessOfFit` | `--algo saturated\|KS\|AD`, `-t N --toysFrequentist`, `--fixedSignalStrength` | `higgsCombine*.root` (`limit` tree) |
-| `BayesianSimple`, `BayesianToyMC`, `MarkovChainMC` | `--cl`, `--prior flat\|jeffreys\|log-uniform`, `--proposal mh\|hmc`, parallel chains & diagnostics | `higgsCombine*.root` (`limit` tree) |
-| `ChannelCompatibilityCheck` | `--group NAME=PAT`, `--fixedSignalStrength`, shared correlated nuisances | `higgsCombine*.root` (`limit` tree) |
-| `GenerateOnly` | `-t N` / `-t -1`, `--saveToys`, `--toysFrequentist`, `--expectSignal`, `-s` | `higgsCombine*.root` (+ `.toys.json`) |
+| `FitDiagnostics` *(alias `MaxLikelihoodFit`)* | B-only + S+B fits, `--saveShapes`, `--saveWithUncertainties`, `--robustFit 1`, `--robustHesse 1`, `--do95` | `hepFitDiagnostics*.root`, `hepCombine*.root` |
+| `AsymptoticLimits` | `--cl`, `--qtilde 0\|1`, `--rule CLs\|Pmu`, `--run blind\|observed\|expected`, `--noFitAsimov` | `hepCombine*.root` (`limit` tree) |
+| `Significance` *(alias `ProfileLikelihood`)* | Observed & `-t -1 --expectSignal`, `--uncapped 1`, `--pvalue`, `--signalForSignificance` | `hepCombine*.root` (`limit` tree) |
+| `MultiDimFit` | `--algo none\|singles\|grid\|contour2d\|cross\|random\|fixed\|impact\|mus`, `--saveNLL`, `--fastScan`, `--floatOtherPOIs` | `hepCombine*.root` (`limit` tree) |
+| `HybridNew` | `--LHCmode LHC-limits\|LHC-significance\|LHC-feldman-cousins`, `--testStat`, `-T`, `--saveGrid`, `--readHybridResults`, `--expectedFromGrid` | `hepCombine*.root` (+ JSON grids) |
+| `FeldmanCousins` | 1D/2D unified intervals, `--cl`, `-T`, `--points`, `--toysFrequentist` | `hepCombine*.root` (`limit` tree) |
+| `GoodnessOfFit` | `--algo saturated\|KS\|AD`, `-t N --toysFrequentist`, `--fixedSignalStrength` | `hepCombine*.root` (`limit` tree) |
+| `BayesianSimple`, `BayesianToyMC`, `MarkovChainMC` | `--cl`, `--prior flat\|jeffreys\|log-uniform`, `--proposal mh\|hmc`, parallel chains & diagnostics | `hepCombine*.root` (`limit` tree) |
+| `ChannelCompatibilityCheck` | `--group NAME=PAT`, `--fixedSignalStrength`, shared correlated nuisances | `hepCombine*.root` (`limit` tree) |
+| `GenerateOnly` | `-t N` / `-t -1`, `--saveToys`, `--toysFrequentist`, `--expectSignal`, `-s` | `hepCombine*.root` (+ `.toys.json`) |
 
 ## 3. Rust library API
 

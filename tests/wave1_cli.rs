@@ -157,7 +157,7 @@ fn combine_v11_selector_dsl_and_precedence() {
 
     // Baseline MultiDimFit singles
     run_ok(&dir, &["combine", "-M", "MultiDimFit", "--algo", "singles", "-n", "Base", card_s]);
-    let base_r = column_f64(&dir.open("higgsCombineBase.MultiDimFit.mH120.root"), "limit", "r");
+    let base_r = column_f64(&dir.open("hepCombineBase.MultiDimFit.mH120.root"), "limit", "r");
     let base_width = base_r[2] - base_r[1];
 
     // Freeze allConstrainedNuisances -> strictly narrower stat-only interval
@@ -176,7 +176,7 @@ fn combine_v11_selector_dsl_and_precedence() {
             card_s,
         ],
     );
-    let stat_r = column_f64(&dir.open("higgsCombineStat.MultiDimFit.mH120.root"), "limit", "r");
+    let stat_r = column_f64(&dir.open("hepCombineStat.MultiDimFit.mH120.root"), "limit", "r");
     let stat_width = stat_r[2] - stat_r[1];
     assert!(stat_width < base_width - 1e-3, "stat={stat_width} base={base_width}");
 
@@ -194,7 +194,7 @@ fn combine_v11_selector_dsl_and_precedence() {
             card_s,
         ],
     );
-    let rgx_branches = branch_names(&dir.open("fitDiagnosticsRgx.root"), "tree_fit_sb");
+    let rgx_branches = branch_names(&dir.open("hepFitDiagnosticsRgx.root"), "tree_fit_sb");
     assert!(rgx_branches.contains(&"lumi".to_string()), "{rgx_branches:?}");
     assert!(rgx_branches.contains(&"sig_th".to_string()), "{rgx_branches:?}");
     assert!(!rgx_branches.contains(&"bkg_norm".to_string()), "{rgx_branches:?}");
@@ -214,7 +214,7 @@ fn combine_v11_selector_dsl_and_precedence() {
             card_s,
         ],
     );
-    let comp_branches = branch_names(&dir.open("fitDiagnosticsComp.root"), "tree_fit_sb");
+    let comp_branches = branch_names(&dir.open("hepFitDiagnosticsComp.root"), "tree_fit_sb");
     assert!(comp_branches.contains(&"sig_th".to_string()), "{comp_branches:?}");
     assert!(comp_branches.contains(&"bkg_shape".to_string()), "{comp_branches:?}");
     assert!(!comp_branches.contains(&"lumi".to_string()), "{comp_branches:?}");
@@ -236,7 +236,7 @@ fn combine_v11_selector_dsl_and_precedence() {
             card_s,
         ],
     );
-    let attr_branches = branch_names(&dir.open("fitDiagnosticsAttr.root"), "tree_fit_sb");
+    let attr_branches = branch_names(&dir.open("hepFitDiagnosticsAttr.root"), "tree_fit_sb");
     assert!(attr_branches.contains(&"lumi".to_string()), "{attr_branches:?}");
     assert!(!attr_branches.contains(&"sig_th".to_string()), "{attr_branches:?}");
     assert!(!attr_branches.contains(&"bkg_shape".to_string()), "{attr_branches:?}");
@@ -288,7 +288,7 @@ fn combine_v11_selector_dsl_and_precedence() {
             shape_s,
         ],
     );
-    let bb_branches = branch_names(&dir.open("fitDiagnosticsAutoBB.root"), "tree_fit_sb");
+    let bb_branches = branch_names(&dir.open("hepFitDiagnosticsAutoBB.root"), "tree_fit_sb");
     assert!(!bb_branches.contains(&"prop_binA_bin0".to_string()), "{bb_branches:?}");
     assert!(bb_branches.contains(&"prop_binA_bin0_In".to_string()), "{bb_branches:?}");
 }
@@ -342,7 +342,7 @@ SF rateParam a bkg 1 [0.2,3.0]
         ],
     );
     let _ = stdout;
-    let f = dir.open("higgsCombinePoiSF.MultiDimFit.mH120.root");
+    let f = dir.open("hepCombinePoiSF.MultiDimFit.mH120.root");
     let branches = branch_names(&f, "limit");
     assert!(branches.contains(&"SF".to_string()), "{branches:?}");
     let sf_vals = column_f64(&f, "limit", "SF");
@@ -373,7 +373,7 @@ SF rateParam a bkg 1 [0.2,3.0]
         ],
     );
     assert!(stdout.contains("lumi :"), "{stdout}");
-    let lumi_vals = column_f64(&dir.open("higgsCombinePoiLumi.MultiDimFit.mH120.root"), "limit", "lumi");
+    let lumi_vals = column_f64(&dir.open("hepCombinePoiLumi.MultiDimFit.mH120.root"), "limit", "lumi");
     // Without Gaussian penalty on lumi, 5*1.05^theta + 20*1.10^theta = 35 -> theta ~ 4.05 (well above constrained pull)
     assert!(lumi_vals[0] > 3.5, "expected unconstrained lumi > 3.5, got {}", lumi_vals[0]);
 
@@ -391,7 +391,7 @@ SF rateParam a bkg 1 [0.2,3.0]
             card_s,
         ],
     );
-    let mf = dir.open("higgsCombineMultiPoiWave2.MultiDimFit.mH120.root");
+    let mf = dir.open("hepCombineMultiPoiWave2.MultiDimFit.mH120.root");
     let mbranches = branch_names(&mf, "limit");
     assert!(
         mbranches.contains(&"r".to_string()) && mbranches.contains(&"SF".to_string()),
@@ -461,16 +461,16 @@ fn combine_v11_snapshot_save_and_reload_roundtrip() {
         ],
     );
     assert!(stdout.contains("Saved workspace snapshot 'MultiDimFit'"), "{stdout}");
-    let root_snap = dir.path("higgsCombineFull.MultiDimFit.mH125.root");
-    let json_snap = dir.path("higgsCombineFull.MultiDimFit.mH125.root.snapshot.json");
+    let root_snap = dir.path("hepCombineFull.MultiDimFit.mH125.root");
+    let json_snap = dir.path("hepCombineFull.MultiDimFit.mH125.root.snapshot.json");
     assert!(root_snap.is_file());
     assert!(json_snap.is_file());
     let loaded = hep_combine::snapshot::Snapshot::load(&json_snap).unwrap();
     assert_eq!(loaded.label, "MultiDimFit");
     assert_eq!(loaded.mass, Some(125.0));
-    let full_r = column_f64(&dir.open("higgsCombineFull.MultiDimFit.mH125.root"), "limit", "r");
+    let full_r = column_f64(&dir.open("hepCombineFull.MultiDimFit.mH125.root"), "limit", "r");
 
-    // 2. Reload via Combine's `-d higgsCombine...root --snapshotName MultiDimFit` + freeze allConstrainedNuisances
+    // 2. Reload via Combine's `-d hepCombine...root --snapshotName MultiDimFit` + freeze allConstrainedNuisances
     run_ok(
         &dir,
         &[
@@ -490,7 +490,7 @@ fn combine_v11_snapshot_save_and_reload_roundtrip() {
         ],
     );
     // Snapshot mass (125) is inherited when --overrideSnapshotMass is omitted
-    let stat_f = dir.open("higgsCombineStatFromSnap.MultiDimFit.mH125.root");
+    let stat_f = dir.open("hepCombineStatFromSnap.MultiDimFit.mH125.root");
     let stat_r = column_f64(&stat_f, "limit", "r");
     // Best-fit r at post-fit frozen nuisances must match the full-fit best-fit r closely, with narrower errors
     assert!((stat_r[0] - full_r[0]).abs() < 1e-3, "full={} stat={}", full_r[0], stat_r[0]);
@@ -514,7 +514,7 @@ fn combine_v11_snapshot_save_and_reload_roundtrip() {
             "OverMass",
         ],
     );
-    let over_f = dir.open("higgsCombineOverMass.MultiDimFit.mH130.root");
+    let over_f = dir.open("hepCombineOverMass.MultiDimFit.mH130.root");
     assert_eq!(column_f64(&over_f, "limit", "mh"), [130.0]);
 
     // 4. Mismatched --snapshotName errors cleanly
@@ -567,7 +567,7 @@ fn combine_v11_fit_diagnostics_new_flags() {
     );
 
     // Check limit TTree contains 68% and 95% quantiles + nll/nll0
-    let lim_f = dir.open("higgsCombineFD95.FitDiagnostics.mH120.root");
+    let lim_f = dir.open("hepCombineFD95.FitDiagnostics.mH120.root");
     let q = column_f64(&lim_f, "limit", "quantileExpected");
     let lim = column_f64(&lim_f, "limit", "limit");
     assert_eq!(q.len(), 6, "{q:?}");
@@ -583,21 +583,21 @@ fn combine_v11_fit_diagnostics_new_flags() {
 
     // Check norms JSON and predictions_per_toy JSON and workspace snapshot
     let norms: Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.path("fitDiagnosticsFD95.norms.json")).unwrap())
+        serde_json::from_str(&std::fs::read_to_string(dir.path("hepFitDiagnosticsFD95.norms.json")).unwrap())
             .unwrap();
     assert!(norms["norm_prefit"]["ch1/bkg"]["value"].as_f64().unwrap() > 19.0);
     assert!(norms["norm_fit_b"]["ch1/bkg"]["value"].as_f64().is_some());
     assert!(norms["norm_fit_s"]["ch1/sig"]["value"].as_f64().is_some());
 
     let preds: Value = serde_json::from_str(
-        &std::fs::read_to_string(dir.path("fitDiagnosticsFD95.predictions_per_toy.json")).unwrap(),
+        &std::fs::read_to_string(dir.path("hepFitDiagnosticsFD95.predictions_per_toy.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(preds["prefit"].as_array().unwrap().len(), 20);
     assert_eq!(preds["fit_b"].as_array().unwrap().len(), 20);
     assert_eq!(preds["fit_s"].as_array().unwrap().len(), 20);
 
-    assert!(dir.path("higgsCombineFD95.FitDiagnostics.mH120.root.snapshot.json").is_file());
+    assert!(dir.path("hepCombineFD95.FitDiagnostics.mH120.root.snapshot.json").is_file());
 }
 
 #[test]
@@ -641,7 +641,7 @@ fn combine_v11_multidimfit_grid_ergonomics_keywords_and_tracking() {
         ],
     );
     assert!(stdout.contains("nll0 ="), "{stdout}");
-    let f = dir.open("higgsCombineGridFull.MultiDimFit.mH120.OBS138.ERARun2.root");
+    let f = dir.open("hepCombineGridFull.MultiDimFit.mH120.OBS138.ERARun2.root");
     let bnames = branch_names(&f, "limit");
     assert!(bnames.contains(&"nll".to_string()), "{bnames:?}");
     assert!(bnames.contains(&"nll0".to_string()), "{bnames:?}");
@@ -698,7 +698,7 @@ fn combine_v11_multidimfit_grid_ergonomics_keywords_and_tracking() {
             card_s,
         ],
     );
-    let slice_f = dir.open("higgsCombineGridSlice.MultiDimFit.mH120.OBS138.root");
+    let slice_f = dir.open("hepCombineGridSlice.MultiDimFit.mH120.OBS138.root");
     let r_slice = column_f64(&slice_f, "limit", "r");
     let dnll_slice = column_f64(&slice_f, "limit", "deltaNLL");
     assert_eq!(r_slice.len(), 5); // row 0 (best fit) + 4 grid points (indices 2, 3, 4, 5)
@@ -732,7 +732,7 @@ fn combine_v11_multidimfit_grid_ergonomics_keywords_and_tracking() {
             card_s,
         ],
     );
-    let sq_r = column_f64(&dir.open("higgsCombineGridSq.MultiDimFit.mH120.OBS138.root"), "limit", "r");
+    let sq_r = column_f64(&dir.open("hepCombineGridSq.MultiDimFit.mH120.OBS138.root"), "limit", "r");
     assert_eq!(sq_r.len(), 12);
     assert!((sq_r[1] - 0.0).abs() < 1e-6 && (sq_r[11] - 6.0).abs() < 1e-6, "{sq_r:?}");
     let grid_pts = &sq_r[1..];

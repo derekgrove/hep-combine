@@ -4,7 +4,7 @@
 //! 1. Drop-in `hep-combine combine` on binary `.root` `RooWorkspace` fixtures
 //!    (`t2w_parametric_ws.root` and `hgg_multipdf_ws.root`):
 //!    - `-M FitDiagnostics` (locked vs floating `RooMultiPdf`, `--do95`, `--saveNLL`,
-//!      `--cminDiscreteMinTol`, `fitDiagnostics*.root` + `higgsCombine*.root`, live Combine parity!)
+//!      `--cminDiscreteMinTol`, `hepFitDiagnostics*.root` + `hepCombine*.root`, live Combine parity!)
 //!    - `-M Significance` (observed, `--uncapped 1`, `--pvalue`, `--signalForSignificance`,
 //!      `-t -1 --expectSignal 1`, live Combine parity!)
 //!    - `-M AsymptoticLimits` (`--cl`, `--qtilde`, `--rule CLs|Pmu`, `--run blind|observed`,
@@ -318,7 +318,7 @@ fn combine_t2w_fit_diagnostics_significance_limits_match_oracle() {
     assert!(stdout.contains("(68% CL)"), "{stdout}");
     assert!(stdout.contains("(95% CL)"), "{stdout}");
 
-    let f_diag = dir_fd.open("fitDiagnosticsTest.root");
+    let f_diag = dir_fd.open("hepFitDiagnosticsTest.root");
     assert_eq!(column_f64(&f_diag, "tree_fit_sb", "fit_status"), vec![0.0]);
     let r_hat = column_f64(&f_diag, "tree_fit_sb", "r")[0];
     let r_err = column_f64(&f_diag, "tree_fit_sb", "rErr")[0];
@@ -329,7 +329,7 @@ fn combine_t2w_fit_diagnostics_significance_limits_match_oracle() {
     assert!(branch_names(&f_diag, "tree_fit_b").contains(&"r".to_string()));
     assert!(branch_names(&f_diag, "tree_prefit").contains(&"lumi_In".to_string()));
 
-    let f_hc = dir_fd.open("higgsCombineTest.FitDiagnostics.mH120.root");
+    let f_hc = dir_fd.open("hepCombineTest.FitDiagnostics.mH120.root");
     let lim_q = column_f64(&f_hc, "limit", "quantileExpected");
     assert_eq!(lim_q.len(), 6); // 0.5, 0.16, 0.84, 0.025, 0.975, -1.0
     assert!(branch_names(&f_hc, "limit").contains(&"pdfindex_ch1".to_string()));
@@ -351,7 +351,7 @@ fn combine_t2w_fit_diagnostics_significance_limits_match_oracle() {
         ],
     );
     assert!(stdout_stat.contains("Best discrete PDF:"), "{stdout_stat}");
-    let f_stat = dir_fd_stat.open("fitDiagnosticsTest.root");
+    let f_stat = dir_fd_stat.open("hepFitDiagnosticsTest.root");
     let stat_branches = branch_names(&f_stat, "tree_fit_sb");
     assert!(!stat_branches.contains(&"lumi".to_string()), "lumi should be frozen: {stat_branches:?}");
     assert!(!stat_branches.contains(&"asym_sys".to_string()), "asym_sys should be frozen: {stat_branches:?}");
@@ -375,7 +375,7 @@ fn combine_t2w_fit_diagnostics_significance_limits_match_oracle() {
         ],
     );
     assert!(sig_out.contains("Significance:"), "{sig_out}");
-    let f_sig = dir_sig.open("higgsCombineTest.Significance.mH120.root");
+    let f_sig = dir_sig.open("hepCombineTest.Significance.mH120.root");
     let z_obs = column_f64(&f_sig, "limit", "limit")[0];
     assert_close("t2w Significance Z_obs", z_obs, 2.32348, 1e-3, 1e-3);
 
@@ -398,7 +398,7 @@ fn combine_t2w_fit_diagnostics_significance_limits_match_oracle() {
         ],
     );
     assert!(pval_out.contains("p-value of background:"), "{pval_out}");
-    let f_sig_p = dir_sig_p.open("higgsCombineTest.Significance.mH120.root");
+    let f_sig_p = dir_sig_p.open("hepCombineTest.Significance.mH120.root");
     let p_obs = column_f64(&f_sig_p, "limit", "limit")[0];
     assert!(p_obs > 0.0 && p_obs < 0.02, "expected p ~ 0.01, got {p_obs}");
 
@@ -417,7 +417,7 @@ fn combine_t2w_fit_diagnostics_significance_limits_match_oracle() {
             "1",
         ],
     );
-    let f_sig_exp = dir_sig_exp.open("higgsCombineTest.Significance.mH120.root");
+    let f_sig_exp = dir_sig_exp.open("hepCombineTest.Significance.mH120.root");
     let z_exp = column_f64(&f_sig_exp, "limit", "limit")[0];
     let i_toy = column_f64(&f_sig_exp, "limit", "iToy")[0];
     assert_eq!(i_toy, -1.0);
@@ -439,7 +439,7 @@ fn combine_t2w_fit_diagnostics_significance_limits_match_oracle() {
             "--toysFrequentist",
         ],
     );
-    let f_sig_freq = dir_sig_freq.open("higgsCombineTest.Significance.mH120.root");
+    let f_sig_freq = dir_sig_freq.open("hepCombineTest.Significance.mH120.root");
     let z_freq = column_f64(&f_sig_freq, "limit", "limit")[0];
     assert!(z_freq > 5.0, "expected post-fit frequentist Asimov Z > 5, got {z_freq}");
 
@@ -465,7 +465,7 @@ fn combine_t2w_fit_diagnostics_significance_limits_match_oracle() {
         ],
     );
     assert!(lim_out.contains("AsymptoticLimits ( CLs )"), "{lim_out}");
-    let f_lim = dir_lim.open("higgsCombineTest.AsymptoticLimits.mH120.root");
+    let f_lim = dir_lim.open("hepCombineTest.AsymptoticLimits.mH120.root");
     let lim_vals = column_f64(&f_lim, "limit", "limit");
     let lim_qs = column_f64(&f_lim, "limit", "quantileExpected");
     assert_eq!(lim_vals.len(), 6);
@@ -495,7 +495,7 @@ fn combine_t2w_fit_diagnostics_significance_limits_match_oracle() {
             "observed",
         ],
     );
-    let f_pmu = dir_pmu.open("higgsCombineTest.AsymptoticLimits.mH120.root");
+    let f_pmu = dir_pmu.open("hepCombineTest.AsymptoticLimits.mH120.root");
     let pmu_obs = column_f64(&f_pmu, "limit", "limit");
     assert_eq!(pmu_obs.len(), 1);
     assert_close("t2w Pmu obs", pmu_obs[0], 0.6502, 2e-3, 2e-3);
@@ -506,7 +506,7 @@ fn combine_t2w_fit_diagnostics_significance_limits_match_oracle() {
         &dir_lim_env,
         &["combine", "-M", "AsymptoticLimits", &ws, "--run", "both"],
     );
-    let f_lim_env = dir_lim_env.open("higgsCombineTest.AsymptoticLimits.mH120.root");
+    let f_lim_env = dir_lim_env.open("hepCombineTest.AsymptoticLimits.mH120.root");
     let env_vals = column_f64(&f_lim_env, "limit", "limit");
     assert_eq!(env_vals.len(), 6);
     assert!(env_vals.iter().all(|v| v.is_finite() && *v > 0.0));
@@ -540,7 +540,7 @@ fn combine_t2w_multidimfit_and_generate_only() {
     );
     assert!(out_s.contains("--- MultiDimFit ---"), "{out_s}");
     assert!(out_s.contains("(68%)") && out_s.contains("(95%)"), "{out_s}");
-    let f_s = dir_singles.open("higgsCombineTest.MultiDimFit.mH120.root");
+    let f_s = dir_singles.open("hepCombineTest.MultiDimFit.mH120.root");
     let r_s = column_f64(&f_s, "limit", "r");
     let q_s = column_f64(&f_s, "limit", "quantileExpected");
     let idx_s = column_f64(&f_s, "limit", "pdfindex_ch1");
@@ -570,7 +570,7 @@ fn combine_t2w_multidimfit_and_generate_only() {
             "--saveNLL",
         ],
     );
-    let f_g = dir_grid.open("higgsCombineTest.MultiDimFit.mH120.root");
+    let f_g = dir_grid.open("hepCombineTest.MultiDimFit.mH120.root");
     let r_g = column_f64(&f_g, "limit", "r");
     let dnll_g = column_f64(&f_g, "limit", "deltaNLL");
     let idx_g = column_f64(&f_g, "limit", "pdfindex_ch1");
@@ -600,7 +600,7 @@ fn combine_t2w_multidimfit_and_generate_only() {
             "allConstrainedNuisances",
         ],
     );
-    let f_gs = dir_grid_stat.open("higgsCombineTest.MultiDimFit.mH120.root");
+    let f_gs = dir_grid_stat.open("hepCombineTest.MultiDimFit.mH120.root");
     assert_eq!(column_f64(&f_gs, "limit", "r").len(), 8);
     assert!(branch_names(&f_gs, "limit").contains(&"pdfindex_ch1".to_string()));
 
@@ -623,9 +623,9 @@ fn combine_t2w_multidimfit_and_generate_only() {
         ],
     );
     assert!(gen_out.contains("Generated 4 parametric toy(s)"), "{gen_out}");
-    let f_gen = dir_gen.open("higgsCombineTest.GenerateOnly.mH120.77.root");
+    let f_gen = dir_gen.open("hepCombineTest.GenerateOnly.mH120.77.root");
     assert_eq!(column_f64(&f_gen, "limit", "iToy"), vec![1.0, 2.0, 3.0, 4.0]);
-    let toys_json = read_json(&dir_gen.path("higgsCombineTest.GenerateOnly.mH120.77.root.toys.json"));
+    let toys_json = read_json(&dir_gen.path("hepCombineTest.GenerateOnly.mH120.77.root.toys.json"));
     assert_eq!(toys_json["n_toys"].as_u64(), Some(4));
     assert_eq!(toys_json["toys"].as_array().unwrap().len(), 4);
 }
@@ -658,7 +658,7 @@ fn combine_hgg_multipdf_and_parametric_datacard() {
             "pdf_index,MH,sig_sigma,sig_a1,sig_n1,sig_a2,sig_n2",
         ],
     );
-    let f0 = dir0.open("fitDiagnosticsTest.root");
+    let f0 = dir0.open("hepFitDiagnosticsTest.root");
     assert_close(
         "hgg idx=0 nsig",
         column_f64(&f0, "tree_fit_sb", "nsig")[0],
@@ -693,7 +693,7 @@ fn combine_hgg_multipdf_and_parametric_datacard() {
             "pdf_index,MH,sig_sigma,sig_a1,sig_n1,sig_a2,sig_n2",
         ],
     );
-    let f3 = dir3.open("fitDiagnosticsTest.root");
+    let f3 = dir3.open("hepFitDiagnosticsTest.root");
     assert_close(
         "hgg idx=3 nsig",
         column_f64(&f3, "tree_fit_sb", "nsig")[0],
@@ -730,7 +730,7 @@ fn combine_hgg_multipdf_and_parametric_datacard() {
             "7",
         ],
     );
-    let f_mdf = dir_mdf.open("higgsCombineTest.MultiDimFit.mH125.root");
+    let f_mdf = dir_mdf.open("hepCombineTest.MultiDimFit.mH125.root");
     assert_eq!(column_f64(&f_mdf, "limit", "nsig").len(), 8);
     assert!(branch_names(&f_mdf, "limit").contains(&"pdf_index".to_string()));
 
@@ -776,7 +776,7 @@ pdf_index    discrete
         ],
     );
     assert!(fd_out.contains("Best fit r:"), "{fd_out}");
-    let f_card = dir_card.open("fitDiagnosticsTest.root");
+    let f_card = dir_card.open("hepFitDiagnosticsTest.root");
     assert_eq!(column_f64(&f_card, "tree_fit_sb", "fit_status"), vec![0.0]);
     assert!(branch_names(&f_card, "tree_fit_sb").contains(&"pdf_index".to_string()));
 }
@@ -1158,7 +1158,7 @@ fn native_limits_and_significance_on_root_and_toml_workspaces() {
         &dir_c,
         &["combine", "-M", "Significance", toml_s, "--uncapped", "1"],
     );
-    let f_c = dir_c.open("higgsCombineTest.Significance.mH120.root");
+    let f_c = dir_c.open("hepCombineTest.Significance.mH120.root");
     assert_close(
         "combine vs native Significance on .toml",
         column_f64(&f_c, "limit", "limit")[0],

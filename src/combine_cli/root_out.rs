@@ -1,5 +1,5 @@
-//! ROOT output builders for `combine`: `limit` TTrees, `fitDiagnostics` ROOT trees & shapes,
-//! histogram/graph helpers, and Combine output filename / companion-path formatting.
+//! ROOT output builders for `hep-combine combine`: `limit` TTrees, `hepFitDiagnostics` ROOT trees & shapes,
+//! histogram/graph helpers, and output filename / companion-path formatting.
 
 use std::path::{Path, PathBuf};
 
@@ -45,13 +45,14 @@ pub(super) fn active_i_toy(o: &Options) -> i32 {
     }
 }
 
-/// Combine's result file: `mH` with the mass as C's `%g` writes the float, any `--keyword-value` pairs, the
-/// seed when the run has toys, a non-default seed, or `--saveToys` (`bin/combine.cpp:211`), and `quant%.3f.`
-/// when `--expectedFromGrid` is set (`bin/combine.cpp:219-220`).
+/// Result ROOT file: prefixed with `hepCombine` (distinct from official CMS Combine's `higgsCombine*.root`
+/// so R&D outputs are never confused with official collaboration files), followed by `mH` with the mass as C's
+/// `%g` writes the float, any `--keyword-value` pairs, the seed when the run has toys, a non-default seed, or
+/// `--saveToys` (`bin/combine.cpp:211`), and `quant%.3f.` when `--expectedFromGrid` is set (`bin/combine.cpp:219-220`).
 ///
 /// Per Combine (`FitDiagnostics.cc:148-153`, `MultiDimFit.cc:1184-1189`, `EXT-40`), `--X-rtd longName`
-/// appends mass/extra tags ONLY to companion files (e.g. `fitDiagnostics<name>.mH<mass>.root`), never
-/// renaming the main `higgsCombine<name>.<Method>.mH<mass>.root` file.
+/// appends mass/extra tags ONLY to companion files (e.g. `hepFitDiagnostics<name>.mH<mass>.root`), never
+/// renaming the main `hepCombine<name>.<Method>.mH<mass>.root` file.
 pub(super) fn file_name(o: &Options, method: &str) -> PathBuf {
     let include_seed = o.toys > 0 || o.seed != 123456 || o.save_toys;
     let quant = o
@@ -68,27 +69,29 @@ pub(super) fn file_name(o: &Options, method: &str) -> PathBuf {
         String::new()
     };
     PathBuf::from(format!(
-        "higgsCombine{}.{method}.mH{}.{kws}{seed}{quant}root",
+        "hepCombine{}.{method}.mH{}.{kws}{seed}{quant}root",
         o.name,
         g(o.mass as f64, 6)
     ))
 }
 
-/// Companion `fitDiagnostics` file stem (without `.root` / `.norms.json`), appending `.mH<mass>`
-/// (and any `--keyword-value` tags) when `--X-rtd longName` is enabled (`FitDiagnostics.cc:148-153`, `EXT-40`).
+/// Companion `hepFitDiagnostics` file stem (without `.root` / `.norms.json`), prefixed with
+/// `hepFitDiagnostics` so R&D outputs stay distinct from official Combine's `fitDiagnostics*.root`.
+/// Appends `.mH<mass>` (and any `--keyword-value` tags) when `--X-rtd longName` is enabled
+/// (`FitDiagnostics.cc:148-153`, `EXT-40`).
 pub(super) fn fit_diagnostics_stem(o: &Options) -> String {
     if o.rtd.long_name {
         let mut kws = String::new();
         for (k, v) in &o.keyword_values {
             kws.push_str(&format!(".{k}{v}"));
         }
-        format!("fitDiagnostics{}.mH{}{kws}", o.name, g(o.mass as f64, 6))
+        format!("hepFitDiagnostics{}.mH{}{kws}", o.name, g(o.mass as f64, 6))
     } else {
-        format!("fitDiagnostics{}", o.name)
+        format!("hepFitDiagnostics{}", o.name)
     }
 }
 
-/// Companion workspace snapshot path for a `higgsCombine*.root` output file.
+/// Companion workspace snapshot path for a `hepCombine*.root` output file.
 pub(super) fn snapshot_companion_path(root_path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.snapshot.json", root_path.display()))
 }

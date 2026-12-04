@@ -131,8 +131,8 @@ fn asymptotic_limits_hold_the_quantiles_in_order_with_the_printed_limits() {
         ("observed", vec![-1.0]),
     ] {
         let (dir, stdout) = run(&format!("asymptotic-{run_mode}"), &["-M", "AsymptoticLimits", "--run", run_mode], "counting.txt");
-        assert_eq!(dir.files(), ["higgsCombineTest.AsymptoticLimits.mH120.root"]);
-        let (limit, toy, q) = limit_tree(&dir, "higgsCombineTest.AsymptoticLimits.mH120.root", &[], 120.0, 123456.0);
+        assert_eq!(dir.files(), ["hepCombineTest.AsymptoticLimits.mH120.root"]);
+        let (limit, toy, q) = limit_tree(&dir, "hepCombineTest.AsymptoticLimits.mH120.root", &[], 120.0, 123456.0);
         assert_eq!(q, f32s(&quantiles), "{run_mode}");
         assert_eq!(toy, vec![0.0; q.len()]);
         for (k, (&v, &q)) in limit.iter().zip(&q).enumerate() {
@@ -146,12 +146,12 @@ fn asymptotic_limits_hold_the_quantiles_in_order_with_the_printed_limits() {
 #[test]
 fn file_names_carry_name_mass_and_the_seed_only_when_it_matters() {
     let cases: [(&[&str], &str, f64, f64); 6] = [
-        (&["-M", "AsymptoticLimits", "-n", ".x", "-m", "125", "-s", "7"], "higgsCombine.x.AsymptoticLimits.mH125.7.root", 125.0, 7.0),
-        (&["-M", "AsymptoticLimits", "-s", "123456"], "higgsCombineTest.AsymptoticLimits.mH120.root", 120.0, 123456.0),
-        (&["-M", "Significance", "-m", "125.5"], "higgsCombineTest.Significance.mH125.5.root", 125.5, 123456.0),
-        (&["-M", "Significance", "-t", "-1", "--expectSignal", "1"], "higgsCombineTest.Significance.mH120.root", 120.0, 123456.0),
-        (&["-M", "GoodnessOfFit", "--algo", "saturated", "-t", "3", "--toysFrequentist"], "higgsCombineTest.GoodnessOfFit.mH120.123456.root", 120.0, 123456.0),
-        (&["-M", "MultiDimFit", "-n", "_scan", "-s", "42"], "higgsCombine_scan.MultiDimFit.mH120.42.root", 120.0, 42.0),
+        (&["-M", "AsymptoticLimits", "-n", ".x", "-m", "125", "-s", "7"], "hepCombine.x.AsymptoticLimits.mH125.7.root", 125.0, 7.0),
+        (&["-M", "AsymptoticLimits", "-s", "123456"], "hepCombineTest.AsymptoticLimits.mH120.root", 120.0, 123456.0),
+        (&["-M", "Significance", "-m", "125.5"], "hepCombineTest.Significance.mH125.5.root", 125.5, 123456.0),
+        (&["-M", "Significance", "-t", "-1", "--expectSignal", "1"], "hepCombineTest.Significance.mH120.root", 120.0, 123456.0),
+        (&["-M", "GoodnessOfFit", "--algo", "saturated", "-t", "3", "--toysFrequentist"], "hepCombineTest.GoodnessOfFit.mH120.123456.root", 120.0, 123456.0),
+        (&["-M", "MultiDimFit", "-n", "_scan", "-s", "42"], "hepCombine_scan.MultiDimFit.mH120.42.root", 120.0, 42.0),
     ];
     for (i, (args, name, mh, seed)) in cases.iter().enumerate() {
         let (dir, _) = run(&format!("names-{i}"), args, "counting.txt");
@@ -160,14 +160,14 @@ fn file_names_carry_name_mass_and_the_seed_only_when_it_matters() {
         limit_tree(&dir, name, extra, *mh, *seed);
     }
     let (dir, _) = run("names-fitdiagnostics", &["-M", "FitDiagnostics", "-n", ".y", "-m", "125"], "counting.txt");
-    assert_eq!(dir.files(), ["fitDiagnostics.y.root", "higgsCombine.y.FitDiagnostics.mH125.root"]);
+    assert_eq!(dir.files(), ["hepCombine.y.FitDiagnostics.mH125.root", "hepFitDiagnostics.y.root"]);
 }
 
 #[test]
 fn significance_is_the_printed_one_observed_and_on_asimov() {
     for (args, toy) in [(&["-M", "Significance"][..], 0.0), (&["-M", "Significance", "-t", "-1", "--expectSignal", "1"][..], -1.0)] {
         let (dir, stdout) = run(&format!("significance{}", -toy as i32), args, "shape_plain.txt");
-        let (limit, toys, q) = limit_tree(&dir, "higgsCombineTest.Significance.mH120.root", &[], 120.0, 123456.0);
+        let (limit, toys, q) = limit_tree(&dir, "hepCombineTest.Significance.mH120.root", &[], 120.0, 123456.0);
         assert_eq!((toys, q), (vec![toy], vec![-1.0]));
         assert_eq!(g(limit[0], 6), printed(&stdout, "Significance:"));
         assert!(limit[0] > 0.0);
@@ -223,8 +223,8 @@ const SHAPE_AUTO_NUISANCES: [&str; 12] =
 #[test]
 fn fit_diagnostics_fit_trees_and_limit_rows() {
     let (dir, stdout) = run("fitdiagnostics", &["-M", "FitDiagnostics"], "shape_auto.txt");
-    assert_eq!(dir.files(), ["fitDiagnosticsTest.root", "higgsCombineTest.FitDiagnostics.mH120.root"]);
-    let f = dir.open("fitDiagnosticsTest.root");
+    assert_eq!(dir.files(), ["hepCombineTest.FitDiagnostics.mH120.root", "hepFitDiagnosticsTest.root"]);
+    let f = dir.open("hepFitDiagnosticsTest.root");
     // Combine's order of the keys
     assert_eq!(key_names(&f, ""), ["tree_fit_sb", "tree_fit_b", "tree_prefit"]);
     let (params, constrained) = fit_tree(&f, "tree_fit_b", false);
@@ -241,7 +241,7 @@ fn fit_diagnostics_fit_trees_and_limit_rows() {
     assert_eq!(printed(&stdout, "Best fit r:"), format!("{}  {}/+{}  (68% CL)", g(r, 6), g(-lo, 6), g(hi, 6)));
     assert!(column(&f, "tree_fit_sb", "nll_nll0")[0] <= 0.0);
 
-    let (limit, toy, q) = limit_tree(&dir, "higgsCombineTest.FitDiagnostics.mH120.root", &[], 120.0, 123456.0);
+    let (limit, toy, q) = limit_tree(&dir, "hepCombineTest.FitDiagnostics.mH120.root", &[], 120.0, 123456.0);
     assert_eq!((toy, q), (vec![0.0; 4], f32s(&[0.5, 0.16, 0.84, -1.0])));
     assert_eq!(limit, [r, r - lo, r + hi, r]);
 }
@@ -254,7 +254,7 @@ fn fit_diagnostics_fit_trees_and_limit_rows() {
 fn fit_diagnostics_skipped_fits_hold_combines_placeholders() {
     for (flag, skipped, r) in [("--skipBOnlyFit", "tree_fit_b", 0.0), ("--skipSBFit", "tree_fit_sb", 1.0)] {
         let (dir, _) = run(&format!("skip{flag}"), &["-M", "FitDiagnostics", "--saveShapes", flag], "shape_auto.txt");
-        let f = dir.open("fitDiagnosticsTest.root");
+        let f = dir.open("hepFitDiagnosticsTest.root");
         let (shapes, ran) = if skipped == "tree_fit_b" { ("shapes_fit_s", "tree_fit_sb") } else { ("shapes_fit_b", "tree_fit_b") };
         assert_eq!(key_names(&f, ""), ["shapes_prefit", shapes, "tree_fit_sb", "tree_fit_b", "tree_prefit"], "{flag}");
         let sb = skipped == "tree_fit_sb";
@@ -289,7 +289,7 @@ fn fit_diagnostics_skipped_fits_hold_combines_placeholders() {
 #[test]
 fn fit_diagnostics_prefit_tree_holds_the_starting_values() {
     let (dir, _) = run("prefit-counting", &["-M", "FitDiagnostics"], "counting.txt");
-    let f = dir.open("fitDiagnosticsTest.root");
+    let f = dir.open("hepFitDiagnosticsTest.root");
     let b = branches(&f, "tree_prefit");
     let (params, constrained) = nuisance_branches(&b, "tree_prefit");
     assert_eq!((params, constrained), (vec!["lumi".to_string(), "asym".into(), "cr".into(), "sc".into()], vec!["lumi".to_string(), "asym".into(), "cr".into()]));
@@ -300,7 +300,7 @@ fn fit_diagnostics_prefit_tree_holds_the_starting_values() {
     assert_eq!(nuisance_branches(&branches(&f, "tree_fit_b")[7..], "tree_fit_b"), nuisance_branches(&b, ""));
 
     let (dir, _) = run("prefit-lowstat", &["-M", "FitDiagnostics"], "lowstat.txt");
-    let f = dir.open("fitDiagnosticsTest.root");
+    let f = dir.open("hepFitDiagnosticsTest.root");
     let (params, _) = nuisance_branches(&branches(&f, "tree_prefit"), "tree_prefit");
     let mut want = vec!["lumi".to_string(), "jes".into()];
     for bin in 0..4 {
@@ -355,7 +355,7 @@ fn fit_diagnostics_shapes_hold_the_yields_with_errors_only_when_asked() {
             args.push("--saveWithUncertainties");
         }
         let (dir, _) = run(&format!("shapes-{uncertainties}"), &args, "shape_plain.txt");
-        let f = dir.open("fitDiagnosticsTest.root");
+        let f = dir.open("hepFitDiagnosticsTest.root");
         assert_eq!(key_names(&f, ""), ["shapes_prefit", "shapes_fit_b", "shapes_fit_s", "tree_fit_sb", "tree_fit_b", "tree_prefit"]);
         let fit_s = diag.fit_s.as_ref().unwrap();
         let fit_s_toys = with_toys.fit_s.as_ref().unwrap();
@@ -465,7 +465,7 @@ fn fit_diagnostics_leaves_out_what_combine_leaves_out() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let f = dir.open("fitDiagnosticsTest.root");
+    let f = dir.open("hepFitDiagnosticsTest.root");
     for shapes in ["shapes_prefit", "shapes_fit_b", "shapes_fit_s"] {
         assert_eq!(key_names(&f, &format!("{shapes}/B")), ["data", "bkg", "total", "total_background", "total_covar"], "{shapes}");
         assert_eq!(f.graph_at(&format!("{shapes}/B/data")).unwrap().title, "bkg in B");
@@ -476,7 +476,7 @@ fn fit_diagnostics_leaves_out_what_combine_leaves_out() {
     assert_eq!(constrained, ["lumi", "bnorm", "jes", "res"]);
 
     let (dir, _) = run("counting-shapes", &["-M", "FitDiagnostics", "--saveShapes", "--saveWithUncertainties"], "counting.txt");
-    let f = dir.open("fitDiagnosticsTest.root");
+    let f = dir.open("hepFitDiagnosticsTest.root");
     for shapes in ["shapes_prefit", "shapes_fit_b", "shapes_fit_s"] {
         assert!(key_names(&f, shapes).is_empty(), "{shapes}");
     }
@@ -485,7 +485,7 @@ fn fit_diagnostics_leaves_out_what_combine_leaves_out() {
 #[test]
 fn multidimfit_rows_for_none_singles_and_grid() {
     let extra = [("r", "TLeafF"), ("deltaNLL", "TLeafF")];
-    let file = "higgsCombineTest.MultiDimFit.mH120.root";
+    let file = "hepCombineTest.MultiDimFit.mH120.root";
     let (dir, _) = run("mdf-none", &["-M", "MultiDimFit", "--algo", "none"], "shape_plain.txt");
     let (_, toy, q) = limit_tree(&dir, file, &extra, 120.0, 123456.0);
     assert_eq!((toy, q), (vec![0.0], vec![-1.0]));
@@ -531,12 +531,12 @@ fn multidimfit_rows_for_none_singles_and_grid() {
 #[test]
 fn goodness_of_fit_on_data_and_toys() {
     let (dir, stdout) = run("gof", &["-M", "GoodnessOfFit", "--algo", "saturated"], "counting.txt");
-    let (limit, toy, q) = limit_tree(&dir, "higgsCombineTest.GoodnessOfFit.mH120.root", &[], 120.0, 123456.0);
+    let (limit, toy, q) = limit_tree(&dir, "hepCombineTest.GoodnessOfFit.mH120.root", &[], 120.0, 123456.0);
     assert_eq!((toy, q), (vec![0.0], vec![-1.0]));
     assert_eq!(g(limit[0], 6), printed(&stdout, "Best fit test statistic:"));
 
     let (dir, stdout) = run("gof-toys", &["-M", "GoodnessOfFit", "--algo", "saturated", "-t", "20", "--toysFrequentist", "-s", "7"], "counting.txt");
-    let (limit, toy, q) = limit_tree(&dir, "higgsCombineTest.GoodnessOfFit.mH120.7.root", &[], 120.0, 7.0);
+    let (limit, toy, q) = limit_tree(&dir, "hepCombineTest.GoodnessOfFit.mH120.7.root", &[], 120.0, 7.0);
     assert_eq!(toy, (1..=20).map(f64::from).collect::<Vec<_>>());
     assert_eq!(q, vec![-1.0; 20]);
     let mean = limit.iter().sum::<f64>() / 20.0;
@@ -595,12 +595,12 @@ fn refusals_stop_before_any_file() {
 
 #[test]
 fn a_file_that_cannot_be_written_is_an_error_naming_it() {
-    // `-n /x` puts the file in a directory `higgsCombine` that does not exist
+    // `-n /x` puts the file in a directory `hepCombine` that does not exist
     let dir = Scratch::new("unwritable");
     let out = run_in(&dir, &["-M", "Significance", "-n", "/x"], "counting.txt");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr.starts_with("combine: higgsCombine/x.Significance.mH120.root: "), "{stderr}");
+    assert!(stderr.starts_with("combine: hepCombine/x.Significance.mH120.root: "), "{stderr}");
     assert!(dir.files().is_empty());
 }
 
@@ -623,24 +623,24 @@ fn run_text(test: &str, args: &[&str], text: &str) -> (Scratch, String, String) 
 #[test]
 fn fit_diagnostics_r_error_is_minuits() {
     let (dir, _) = run("rerr-inside", &["-M", "FitDiagnostics"], "counting.txt");
-    let f = dir.open("fitDiagnosticsTest.root");
+    let f = dir.open("hepFitDiagnosticsTest.root");
     let get = |f: &RootFile<LocalFile>, b: &str| column(f, "tree_fit_sb", b)[0];
     let (r, err, lo, hi) = (get(&f, "r"), get(&f, "rErr"), get(&f, "rLoErr"), get(&f, "rHiErr"));
     for (got, combine) in [(r, 1.04416), (err, 1.10715), (lo, 1.03189), (hi, 1.19583)] {
         assert!((got / combine - 1.0).abs() < 5e-4, "{got} vs Combine's {combine}");
     }
-    let last = column(&dir.open("higgsCombineTest.FitDiagnostics.mH120.root"), "limit", "limitErr");
+    let last = column(&dir.open("hepCombineTest.FitDiagnostics.mH120.root"), "limit", "limitErr");
     assert_eq!(last, [0.0, 0.0, 0.0, hi.max(lo).max(err)]);
     assert_eq!(column(&f, "tree_fit_b", "rErr"), [0.0]);
 
     let deficit = "imax *\njmax *\nkmax *\n---\nshapes * * FAKE\n---\nbin a b\nobservation 14 40\n---\nbin a a b b\nprocess sig bkg sig bkg\nprocess 0 1 0 1\nrate 6 20 3 45\n---\nlumi lnN 1.02 1.02 1.02 1.02\nbnorm lnN - 1.15 - 1.10\neff lnN 1.08 - 1.08 -\n";
     let (dir, stdout, _) = run_text("rerr-bound", &["-M", "FitDiagnostics"], deficit);
-    let f = dir.open("fitDiagnosticsTest.root");
+    let f = dir.open("hepFitDiagnosticsTest.root");
     let (r, err, lo, hi) = (get(&f, "r"), get(&f, "rErr"), get(&f, "rLoErr"), get(&f, "rHiErr"));
     assert_eq!((r, lo), (0.0, 0.0));
     assert!((err / 0.33969 - 1.0).abs() < 5e-4 && (hi / 0.30411 - 1.0).abs() < 5e-4, "{err} {hi}");
     assert_eq!(printed(&stdout, "Best fit r:"), format!("0  -0/+{}  (68% CL)", g(hi, 6)));
-    let last = column(&dir.open("higgsCombineTest.FitDiagnostics.mH120.root"), "limit", "limitErr");
+    let last = column(&dir.open("hepCombineTest.FitDiagnostics.mH120.root"), "limit", "limitErr");
     assert_eq!(last, [0.0, 0.0, 0.0, err]);
 }
 
@@ -652,7 +652,7 @@ fn fit_diagnostics_r_error_is_minuits() {
 fn the_r_interval_is_quoted_from_the_best_fit_it_is_printed_with() {
     let text = "imax 2\njmax 1\nkmax *\n---\nbin A B\nobservation 45 150\n---\nbin A A B B\nprocess sig bkg sig bkg\nprocess 0 1 0 1\nrate 5 25 0.5 100\n---\nlumi lnN 1.02 1.02 1.02 1.02\nnorm rateParam B bkg 1 [0,10]\nSF rateParam A bkg 1\nSF rateParam B bkg 1 [0.9,1.1]\n";
     let (dir, stdout, _) = run_text("flat-valley", &["-M", "FitDiagnostics"], text);
-    let f = dir.open("fitDiagnosticsTest.root");
+    let f = dir.open("hepFitDiagnosticsTest.root");
     let get = |b: &str| column(&f, "tree_fit_sb", b)[0];
     let (r, lo, hi) = (get("r"), get("rLoErr"), get("rHiErr"));
     assert!((3.5..=4.5).contains(&r), "{r}");
@@ -665,7 +665,7 @@ fn the_r_interval_is_quoted_from_the_best_fit_it_is_printed_with() {
 #[test]
 fn fit_diagnostics_totals_count_the_entries_of_their_processes() {
     let (dir, _) = run("entries", &["-M", "FitDiagnostics", "--saveShapes"], "shape_plain.txt");
-    let f = dir.open("fitDiagnosticsTest.root");
+    let f = dir.open("hepFitDiagnosticsTest.root");
     for shapes in ["shapes_prefit", "shapes_fit_b", "shapes_fit_s"] {
         // A has sig, bkg and other; B's other has rate 0 and is left out
         for (channel, signals, backgrounds) in [("A", 1.0, 2.0), ("B", 1.0, 1.0)] {
@@ -696,7 +696,7 @@ fn a_counting_card_says_why_its_shapes_are_empty() {
     let text = std::fs::read_to_string(card("counting.txt")).unwrap().replacen("---", "---\nshapes * * FAKE\n---", 1);
     let (dir, _, stderr) = run_text("counting-fake", &["-M", "FitDiagnostics", "--saveShapes"], &text);
     assert!(!stderr.contains(note), "{stderr}");
-    let f = dir.open("fitDiagnosticsTest.root");
+    let f = dir.open("hepFitDiagnosticsTest.root");
     for shapes in ["shapes_prefit", "shapes_fit_b", "shapes_fit_s"] {
         assert_eq!(key_names(&f, shapes), ["a", "b", "c"], "{shapes}");
         let h = f.histogram_at(&format!("{shapes}/a/bg1")).unwrap();
@@ -720,7 +720,7 @@ fn one_bin(observation: u32, background: u32, lumi: &str, lines: &str) -> String
 fn asymptotic_limits_on_the_asimov_dataset() {
     let text = one_bin(30, 20, "1.02 1.1", "");
     let (dir, stdout, _) = run_text("asimov-limits", &["-M", "AsymptoticLimits", "-t", "-1"], &text);
-    let (limit, toy, quantile) = limit_tree(&dir, "higgsCombineTest.AsymptoticLimits.mH120.root", &[], 120.0, 123456.0);
+    let (limit, toy, quantile) = limit_tree(&dir, "hepCombineTest.AsymptoticLimits.mH120.root", &[], 120.0, 123456.0);
     assert_eq!(toy, [-1.0; 6]);
     assert_eq!(f32s(&[0.025, 0.16, 0.5, 0.84, 0.975, -1.0]), quantile);
     for (got, combine) in limit.iter().zip([1.1034, 1.5064, 2.1562, 3.1447, 4.4109, 2.1602]) {
@@ -731,7 +731,7 @@ fn asymptotic_limits_on_the_asimov_dataset() {
     assert_eq!(printed(&stdout, "Observed Limit: r <"), format!("{:6.4}", limit[5]));
 
     let (dir, _, _) = run_text("asimov-limits-signal", &["-M", "AsymptoticLimits", "-t", "-1", "--expectSignal", "1"], &text);
-    let (limit, _, _) = limit_tree(&dir, "higgsCombineTest.AsymptoticLimits.mH120.root", &[], 120.0, 123456.0);
+    let (limit, _, _) = limit_tree(&dir, "hepCombineTest.AsymptoticLimits.mH120.root", &[], 120.0, 123456.0);
     assert!((limit[5] / 3.0777 - 1.0).abs() < 5e-3 && (limit[2] / 2.1797 - 1.0).abs() < 5e-3, "{limit:?}");
 }
 
@@ -743,7 +743,7 @@ fn asymptotic_limits_on_the_asimov_dataset() {
 fn r_stays_in_the_range_its_param_line_gives() {
     let get = |f: &RootFile<LocalFile>, b: &str| column(f, "tree_fit_sb", b)[0];
     let (dir, _, _) = run_text("rparam-inside", &["-M", "FitDiagnostics"], &one_bin(12, 10, "1.05 1.05", "r param 1 0.5 [0,3]\n"));
-    let f = dir.open("fitDiagnosticsTest.root");
+    let f = dir.open("hepFitDiagnosticsTest.root");
     for (branch, combine) in [("r", 0.81989), ("rErr", 0.420986), ("rLoErr", 0.421775), ("rHiErr", 0.433832)] {
         assert!((get(&f, branch) / combine - 1.0).abs() < 5e-4, "{branch}: {} vs Combine's {combine}", get(&f, branch));
     }
@@ -754,7 +754,7 @@ fn r_stays_in_the_range_its_param_line_gives() {
 
     let top = one_bin(100, 20, "1.02 1.1", "r param 1 0.5 [0,3]\n");
     let (dir, _, _) = run_text("rparam-top", &["-M", "FitDiagnostics"], &top);
-    let f = dir.open("fitDiagnosticsTest.root");
+    let f = dir.open("hepFitDiagnosticsTest.root");
     let (r, err, hi) = (get(&f, "r"), get(&f, "rErr"), get(&f, "rHiErr"));
     assert!((r / 2.73167 - 1.0).abs() < 5e-4 && (err / 0.424989 - 1.0).abs() < 5e-4, "{r} {err}");
     assert!((hi - (3.0 - r)).abs() < 1e-6 && (hi - 0.268335).abs() < 1e-3, "{hi}");
@@ -762,7 +762,7 @@ fn r_stays_in_the_range_its_param_line_gives() {
     assert_eq!(printed(&stdout, "r :"), "+2.731   -0.444/+0.269 (68%)");
     // --rMax counts before the card's range
     let (dir, _, _) = run_text("rparam-rmax", &["-M", "FitDiagnostics", "--rMax", "2"], &top);
-    assert_eq!(get(&dir.open("fitDiagnosticsTest.root"), "r"), 2.0);
+    assert_eq!(get(&dir.open("hepFitDiagnosticsTest.root"), "r"), 2.0);
 }
 
 /// A parameter that nothing depends on is none of Combine's fit: with `k extArg 2` and no formula of k, r = 2
@@ -773,7 +773,7 @@ fn r_stays_in_the_range_its_param_line_gives() {
 fn a_parameter_nothing_depends_on_leaves_the_errors_alone() {
     let get = |f: &RootFile<LocalFile>, b: &str| column(f, "tree_fit_sb", b)[0];
     let (dir, _, _) = run_text("unused-extarg", &["-M", "FitDiagnostics", "--saveShapes", "--saveWithUncertainties"], &one_bin(30, 20, "1.02 1.1", "k extArg 2\n"));
-    let f = dir.open("fitDiagnosticsTest.root");
+    let f = dir.open("hepFitDiagnosticsTest.root");
     for (branch, combine) in [("r", 1.99999), ("rErr", 1.16604), ("rLoErr", 1.11126), ("rHiErr", 1.23939)] {
         assert!((get(&f, branch) / combine - 1.0).abs() < 5e-4, "{branch}: {} vs Combine's {combine}", get(&f, branch));
     }
@@ -783,7 +783,7 @@ fn a_parameter_nothing_depends_on_leaves_the_errors_alone() {
 
     let two = "imax 2\njmax 2\nkmax *\n---\nshapes * * FAKE\n---\nbin a b\nobservation 60 45\n---\nbin a a a b b\nprocess sig bkg qcd sig bkg\nprocess 0 1 2 0 1\nrate 5 20 10 4 30\n---\nlumi lnN 1.02 1.02 1.02 1.02 1.02\nSF rateParam b qcd 1 [0,5]\n";
     let (dir, _, _) = run_text("unused-rateparam", &["-M", "FitDiagnostics"], two);
-    let f = dir.open("fitDiagnosticsTest.root");
+    let f = dir.open("hepFitDiagnosticsTest.root");
     for (branch, combine) in [("r", 5.07288), ("rErr", 1.15627), ("rLoErr", 1.11992), ("rHiErr", 1.20038)] {
         assert!((get(&f, branch) / combine - 1.0).abs() < 5e-4, "{branch}: {} vs Combine's {combine}", get(&f, branch));
     }
@@ -824,7 +824,7 @@ fn parameter_ranges_of_the_command_line() {
     assert!(within(number(&stdout, "Significance:"), 1.91597, 1e-5), "{stdout}");
     for (test, flags) in [("ranges-fd", &["-M", "FitDiagnostics", "--setParameterRanges", "lumi=-0.5,0.5"][..]), ("ranges-fd-plain", &["-M", "FitDiagnostics"][..])] {
         let (dir, _, _) = run_text(test, flags, &plain);
-        let lumi = column(&dir.open("fitDiagnosticsTest.root"), "tree_fit_b", "lumi")[0];
+        let lumi = column(&dir.open("hepFitDiagnosticsTest.root"), "tree_fit_b", "lumi")[0];
         assert!((lumi - 0.801733).abs() < 2e-5, "{flags:?}: {lumi}");
     }
     // Combine v10.5.1+ PR #1209: out-of-range --setParameters values (lumi=9 outside [-7, 7], or lumi=3 outside
@@ -905,7 +905,7 @@ fn the_frequentist_asimov_dataset() {
 
     let (dir, stdout) = run("freq-limits", &["-M", "AsymptoticLimits", "-t", "-1", "--toysFrequentist"], "counting.txt");
     assert!(within(number(&stdout, "Observed Limit: r <"), 2.2611, 5e-3) && within(number(&stdout, "Expected 50.0%: r <"), 2.2578, 5e-3), "{stdout}");
-    assert_eq!(limit_tree(&dir, "higgsCombineTest.AsymptoticLimits.mH120.root", &[], 120.0, 123456.0).1, [-1.0; 6]);
+    assert_eq!(limit_tree(&dir, "hepCombineTest.AsymptoticLimits.mH120.root", &[], 120.0, 123456.0).1, [-1.0; 6]);
     let (_, stdout) = run("freq-mdf", &["-M", "MultiDimFit", "--algo", "singles", "-t", "-1", "--toysFrequentist", "--expectSignal", "1"], "counting.txt");
     assert_eq!(printed(&stdout, "r :"), "+1.000   -0.992/+1.173 (68%)");
 }
@@ -948,7 +948,7 @@ fn goodness_of_fit_toys_are_generated_at_the_expected_signal() {
     let above = |test: &str, flags: &[&str]| {
         let args: Vec<&str> = ["-M", "GoodnessOfFit", "--algo", "saturated", "-t", "400", "--toysFrequentist", "-s", "7"].iter().chain(flags).copied().collect();
         let (dir, _, _) = run_text(test, &args, &text);
-        let (limit, _, _) = limit_tree(&dir, "higgsCombineTest.GoodnessOfFit.mH120.7.root", &[], 120.0, 7.0);
+        let (limit, _, _) = limit_tree(&dir, "hepCombineTest.GoodnessOfFit.mH120.7.root", &[], 120.0, 7.0);
         assert_eq!(limit.len(), 400);
         limit.iter().filter(|t| **t > 1e-3).count()
     };
@@ -997,13 +997,13 @@ fn the_range_of_r_is_set_by_set_parameter_ranges_last() {
     for (i, flags) in orders.iter().enumerate() {
         let args: Vec<&str> = ["-M", "FitDiagnostics"].iter().chain(*flags).copied().collect();
         let (dir, _, _) = run_text(&format!("r-range-{i}"), &args, &text);
-        let f = dir.open("fitDiagnosticsTest.root");
+        let f = dir.open("hepFitDiagnosticsTest.root");
         for (branch, combine) in [("r", 4.40015), ("rLoErr", 1.22802), ("rHiErr", 1.39707)] {
             assert!(within(value(&f, "tree_fit_sb", branch), combine, 5e-4), "{flags:?}: {branch}");
         }
     }
     let (dir, _, _) = run_text("r-range-last", &["-M", "FitDiagnostics", "--setParameterRanges", "r=0,10:r=0,3"], &text);
-    assert_eq!(value(&dir.open("fitDiagnosticsTest.root"), "tree_fit_sb", "r"), 3.0);
+    assert_eq!(value(&dir.open("hepFitDiagnosticsTest.root"), "tree_fit_sb", "r"), 3.0);
 
     let significance = |test: &str, flags: &[&str]| {
         let args: Vec<&str> = ["-M", "Significance", "-t", "-1", "--expectSignal", "6"].iter().chain(flags).copied().collect();
@@ -1032,7 +1032,7 @@ fn a_grid_scan_can_start_above_zero() {
     let scan = |test: &str, flags: &[&str]| {
         let args: Vec<&str> = ["-M", "MultiDimFit", "--algo", "grid", "--points", "4"].iter().chain(flags).copied().collect();
         let (dir, _, stderr) = run_text(test, &args, &text);
-        let f = dir.open("higgsCombineTest.MultiDimFit.mH120.root");
+        let f = dir.open("hepCombineTest.MultiDimFit.mH120.root");
         (column(&f, "limit", "r"), column(&f, "limit", "deltaNLL"), stderr)
     };
     let close = |got: &[f64], combine: [f64; 4], tolerance: f64| got[0] == 0.0 && got[1..].iter().zip(combine).all(|(g, c)| (g - c).abs() < tolerance);
@@ -1080,7 +1080,7 @@ fn the_saturated_statistic_with_nuisances_held() {
     let toys = |test: &str, flags: &[&str], text: &str| {
         let args: Vec<&str> = ["-t", "500", "-s", "11", "--toysFrequentist"].iter().chain(flags).copied().collect();
         let (dir, _, _) = test_of(test, &args, text);
-        let (limit, _, _) = limit_tree(&dir, "higgsCombineTest.GoodnessOfFit.mH120.11.root", &[], 120.0, 11.0);
+        let (limit, _, _) = limit_tree(&dir, "hepCombineTest.GoodnessOfFit.mH120.11.root", &[], 120.0, 11.0);
         assert_eq!(limit.len(), 500);
         limit
     };
@@ -1107,13 +1107,13 @@ fn fit_diagnostics_with_nuisances_set_or_held() {
     let all = ["shapes_prefit", "shapes_fit_b", "shapes_fit_s", "tree_fit_sb", "tree_fit_b", "tree_prefit"];
 
     let dir = fd("fd-plain", &[]);
-    let f = dir.open("fitDiagnosticsTest.root");
+    let f = dir.open("hepFitDiagnosticsTest.root");
     for (tree, branch, combine) in [("tree_fit_b", "nll_min", -0.374633), ("tree_fit_sb", "nll_min", -0.865581), ("tree_fit_sb", "nll_nll0", -0.490948)] {
         assert!((value(&f, tree, branch) - combine).abs() < 2e-6, "{tree} {branch}");
     }
 
     let dir = fd("fd-set", &["--setParameters", "bk=1"]);
-    let f = dir.open("fitDiagnosticsTest.root");
+    let f = dir.open("hepFitDiagnosticsTest.root");
     assert_eq!(key_names(&f, ""), all);
     for (tree, branch, combine) in [("tree_fit_b", "nll_min", -0.126262), ("tree_fit_sb", "nll_min", -0.61721), ("tree_fit_sb", "nll_nll0", -0.490948), ("tree_fit_b", "bk", 0.622918)] {
         assert!((value(&f, tree, branch) - combine).abs() < 2e-5, "{tree} {branch}: {}", value(&f, tree, branch));
@@ -1125,7 +1125,7 @@ fn fit_diagnostics_with_nuisances_set_or_held() {
     }
 
     let dir = fd("fd-set-held", &["--setParameters", "bk=1", "--freezeParameters", "bk"]);
-    let f = dir.open("fitDiagnosticsTest.root");
+    let f = dir.open("hepFitDiagnosticsTest.root");
     assert_eq!(key_names(&f, ""), all);
     for (tree, branch, combine) in [("tree_fit_b", "nll_min", -0.0106198), ("tree_fit_sb", "nll_min", -0.11721), ("tree_fit_sb", "nll_nll0", -0.10659), ("tree_fit_b", "lumi", 0.139253)] {
         assert!((value(&f, tree, branch) - combine).abs() < 2e-5, "{tree} {branch}: {}", value(&f, tree, branch));
@@ -1137,7 +1137,7 @@ fn fit_diagnostics_with_nuisances_set_or_held() {
     }
 
     let dir = fd("fd-all-held", &["--freezeParameters", "lumi,bk"]);
-    let f = dir.open("fitDiagnosticsTest.root");
+    let f = dir.open("hepFitDiagnosticsTest.root");
     assert_eq!(key_names(&f, ""), ["shapes_prefit", "shapes_fit_s", "tree_fit_sb", "tree_fit_b", "tree_prefit"]);
     assert_eq!(branch_names(&f, "tree_prefit"), ["lumi_In", "bk_In"]);
     assert_eq!(branch_names(&f, "tree_fit_b")[FIT_FIXED.len()..], ["lumi_In", "bk_In"]);
@@ -1164,7 +1164,7 @@ fn fit_diagnostics_without_a_nuisance_to_fit() {
 
     let none = "imax 1\njmax 1\nkmax 0\n---\nshapes * * FAKE\n---\nbin a\nobservation 30\n---\nbin a a\nprocess sig bkg\nprocess 0 1\nrate 5 20\n---\n";
     let (dir, _, stderr) = run_text("fd-no-nuisance", &args, none);
-    let f = dir.open("fitDiagnosticsTest.root");
+    let f = dir.open("hepFitDiagnosticsTest.root");
     assert_eq!(key_names(&f, ""), ["shapes_fit_s", "tree_fit_sb", "tree_fit_b"]);
     assert!(stderr.contains("no nuisance parameter: Combine's tree_prefit has no branch then, and is not written"), "{stderr}");
     assert_eq!(branch_names(&f, "tree_fit_b").len(), FIT_FIXED.len());
@@ -1177,7 +1177,7 @@ fn fit_diagnostics_without_a_nuisance_to_fit() {
 
     let rate_param = "imax 2\njmax 1\nkmax *\n---\nshapes * * FAKE\n---\nbin A B\nobservation 30 25\n---\nbin A A B\nprocess sig bkg bkg\nprocess 0 1 1\nrate 5 8 20\n---\nSF rateParam * bkg 1\n";
     let (dir, _, _) = run_text("fd-rateparam-only", &args, rate_param);
-    let f = dir.open("fitDiagnosticsTest.root");
+    let f = dir.open("hepFitDiagnosticsTest.root");
     assert_eq!(key_names(&f, ""), ["shapes_fit_b", "shapes_fit_s", "tree_fit_sb", "tree_fit_b"]);
     assert_eq!(branch_names(&f, "tree_fit_b").len(), FIT_FIXED.len());
     assert_eq!((value(&f, "tree_fit_b", "fit_status"), value(&f, "tree_fit_b", "numbadnll")), (0.0, 0.0));
@@ -1188,7 +1188,7 @@ fn fit_diagnostics_without_a_nuisance_to_fit() {
     let systematics = ["lumi ", "bnorm ", "jes ", "res "];
     let bins_only: String = vector_text("shape_auto.txt").lines().filter(|l| !systematics.iter().any(|s| l.starts_with(s))).map(|l| format!("{l}\n")).collect();
     let (dir, _, _) = run_text("fd-bins-only", &args, &bins_only);
-    let f = dir.open("fitDiagnosticsTest.root");
+    let f = dir.open("hepFitDiagnosticsTest.root");
     assert_eq!(key_names(&f, ""), ["shapes_prefit", "shapes_fit_s", "tree_fit_sb", "tree_fit_b", "tree_prefit"]);
     for (branch, combine) in failed {
         assert_eq!(value(&f, "tree_fit_b", branch), combine, "{branch}");
@@ -1210,7 +1210,7 @@ fn fit_diagnostics_without_a_nuisance_to_fit() {
         run_text(test, &[&args[..], &flags[..]].concat(), &bins_only).0
     };
     let dir = minuit("fd-bins-only-minuit", &["MINIMIZER_no_analytic"]);
-    let f = dir.open("fitDiagnosticsTest.root");
+    let f = dir.open("hepFitDiagnosticsTest.root");
     assert_eq!(key_names(&f, ""), ["shapes_prefit", "shapes_fit_b", "shapes_fit_s", "tree_fit_sb", "tree_fit_b", "tree_prefit"]);
     assert_eq!((value(&f, "tree_fit_b", "fit_status"), value(&f, "tree_fit_b", "numbadnll")), (0.0, 0.0));
     assert!((value(&f, "tree_fit_b", "nll_min") - -0.586855).abs() < 2e-6, "{}", value(&f, "tree_fit_b", "nll_min"));
@@ -1219,7 +1219,7 @@ fn fit_diagnostics_without_a_nuisance_to_fit() {
         assert!((fitted - combine).abs() < 1e-3 && observable == 0.0, "{p}: {fitted} {observable}");
     }
     for (test, defines) in [("fd-bins-only-off", &["MINIMIZER_no_analytic=0"][..]), ("fd-bins-only-off-last", &["MINIMIZER_no_analytic", "MINIMIZER_no_analytic=0"][..])] {
-        let f = minuit(test, defines).open("fitDiagnosticsTest.root");
+        let f = minuit(test, defines).open("hepFitDiagnosticsTest.root");
         assert_eq!((value(&f, "tree_fit_b", "fit_status"), value(&f, "tree_fit_b", SHAPE_AUTO_NUISANCES[4])), (-1.0, -999.0), "{test}");
     }
 }
@@ -1235,25 +1235,25 @@ fn robust_hesse_gives_r_its_own_error_and_its_range_for_an_interval() {
     let text = two_nuisances(30);
     for word in ["1", "yes", ""] {
         let (dir, stdout, stderr) = run_text(&format!("robust-{word}"), &["-M", "FitDiagnostics", "--robustHesse", word], &text);
-        let f = dir.open("fitDiagnosticsTest.root");
+        let f = dir.open("hepFitDiagnosticsTest.root");
         let (r, err) = (value(&f, "tree_fit_sb", "r"), value(&f, "tree_fit_sb", "rErr"));
         assert!(within(r, 4.40014, 5e-4) && within(err, 1.30737, 5e-4), "{r} {err}");
         assert_eq!((value(&f, "tree_fit_sb", "rLoErr"), value(&f, "tree_fit_sb", "rHiErr")), (r, 20.0 - r));
         assert_eq!(printed(&stdout, "Best fit r:"), format!("{}  {}/+{}  (68% CL)", g(r, 6), g(-r, 6), g(20.0 - r, 6)));
         assert!(stderr.contains("--robustHesse: r's interval is the distance to each end of its range"), "{stderr}");
-        let limits = dir.open("higgsCombineTest.FitDiagnostics.mH120.root");
+        let limits = dir.open("hepCombineTest.FitDiagnostics.mH120.root");
         let rows = column(&limits, "limit", "limit");
         assert!(rows.iter().zip([r, 0.0, 20.0, r]).all(|(got, want)| (got - want).abs() < 1e-12), "{rows:?}");
         assert_eq!(column(&limits, "limit", "limitErr"), [0.0, 0.0, 0.0, err]);
     }
     for word in ["0", "false", "off", "no"] {
         let (dir, _, stderr) = run_text(&format!("robust-{word}"), &["-M", "FitDiagnostics", "--robustHesse", word], &text);
-        let f = dir.open("fitDiagnosticsTest.root");
+        let f = dir.open("hepFitDiagnosticsTest.root");
         assert!(within(value(&f, "tree_fit_sb", "rErr"), 1.29979, 5e-4) && within(value(&f, "tree_fit_sb", "rHiErr"), 1.39704, 5e-4), "{word}");
         assert!(!stderr.contains("robustHesse"), "{stderr}");
     }
     let (dir, stdout, _) = run_text("robust-at-0", &["-M", "FitDiagnostics", "--robustHesse", "1"], &two_nuisances(6));
-    let f = dir.open("fitDiagnosticsTest.root");
+    let f = dir.open("hepFitDiagnosticsTest.root");
     assert_eq!((value(&f, "tree_fit_sb", "r"), value(&f, "tree_fit_sb", "rLoErr"), value(&f, "tree_fit_sb", "rHiErr")), (0.0, 0.0, 20.0));
     assert!(within(value(&f, "tree_fit_sb", "rErr"), 0.760372, 2e-3), "{}", value(&f, "tree_fit_sb", "rErr"));
     assert_eq!(printed(&stdout, "Best fit r:"), "0  -0/+20  (68% CL)");
@@ -1264,7 +1264,7 @@ fn robust_hesse_gives_r_its_own_error_and_its_range_for_an_interval() {
     for (test, flags, card, r) in [("robust-alone", &[][..], NO_NUISANCE.to_string(), 2.0), ("robust-held", &["--freezeParameters", "lumi,bk"][..], text.clone(), 4.4)] {
         let args: Vec<&str> = ["-M", "FitDiagnostics", "--robustHesse", "1"].iter().chain(flags).copied().collect();
         let (dir, stdout, _) = run_text(test, &args, &card);
-        let f = dir.open("fitDiagnosticsTest.root");
+        let f = dir.open("hepFitDiagnosticsTest.root");
         let (got, err) = (value(&f, "tree_fit_sb", "r"), value(&f, "tree_fit_sb", "rErr"));
         assert!(within(got, r, 1e-4) && within(err, 1.09567, 2e-3), "{test}: {got} {err}");
         assert_eq!(printed(&stdout, "Best fit r:"), format!("{}  {}/+{}  (68% CL)", g(got, 6), g(-got, 6), g(20.0 - got, 6)));
@@ -1286,7 +1286,7 @@ fn the_robust_fit_looks_for_another_rise() {
     let interval = |test: &str, flags: &[&str], text: &str| {
         let args: Vec<&str> = ["-M", "FitDiagnostics"].iter().chain(flags).copied().collect();
         let (dir, stdout, _) = run_text(test, &args, text);
-        let f = dir.open("fitDiagnosticsTest.root");
+        let f = dir.open("hepFitDiagnosticsTest.root");
         let (r, lo, hi) = (value(&f, "tree_fit_sb", "r"), value(&f, "tree_fit_sb", "rLoErr"), value(&f, "tree_fit_sb", "rHiErr"));
         assert_eq!(printed(&stdout, "Best fit r:"), format!("{}  {}/+{}  (68% CL)", g(r, 6), g(-lo, 6), g(hi, 6)), "{flags:?}");
         (lo, hi)
@@ -1321,7 +1321,7 @@ fn without_the_analytic_minimisation_minuit_keeps_combines_error_level() {
     let fit = |test: &str, flags: &[&str], text: &str| {
         let args: Vec<&str> = ["-M", "FitDiagnostics"].iter().chain(flags).copied().collect();
         let (dir, stdout, _) = run_text(test, &args, text);
-        let f = dir.open("fitDiagnosticsTest.root");
+        let f = dir.open("hepFitDiagnosticsTest.root");
         let (r, err, lo, hi) = (value(&f, "tree_fit_sb", "r"), value(&f, "tree_fit_sb", "rErr"), value(&f, "tree_fit_sb", "rLoErr"), value(&f, "tree_fit_sb", "rHiErr"));
         assert_eq!(printed(&stdout, "Best fit r:"), format!("{}  {}/+{}  (68% CL)", g(r, 6), g(-lo, 6), g(hi, 6)), "{flags:?}");
         (err, lo, hi)
@@ -1357,7 +1357,7 @@ fn without_the_analytic_minimisation_the_shapes_are_drawn_at_combines_error_leve
         run(test, &args, "shape_plain.txt").0
     };
     let (kept_dir, anew_dir) = (shapes("level-shapes-kept", &["--X-rtd", "MINIMIZER_no_analytic"]), shapes("level-shapes-anew", &[]));
-    let (kept, anew) = (kept_dir.open("fitDiagnosticsTest.root"), anew_dir.open("fitDiagnosticsTest.root"));
+    let (kept, anew) = (kept_dir.open("hepFitDiagnosticsTest.root"), anew_dir.open("hepFitDiagnosticsTest.root"));
     let scale = (2.0 * 0.494473f64).sqrt();
     let mut scaled = 0;
     for (channel, bins) in [("A", 5), ("B", 3)] {
@@ -1395,7 +1395,7 @@ fn a_defines_value_is_what_atoi_reads() {
     let upper = |test: &str, flags: &[&str]| {
         let args: Vec<&str> = ["-M", "FitDiagnostics"].iter().chain(flags).copied().collect();
         let (dir, _, _) = run_text(test, &args, &text);
-        value(&dir.open("fitDiagnosticsTest.root"), "tree_fit_sb", "rHiErr")
+        value(&dir.open("hepFitDiagnosticsTest.root"), "tree_fit_sb", "rHiErr")
     };
     let (on, off) = (upper("atoi-on", &["--X-rtd", "MINIMIZER_no_analytic"]), upper("atoi-off", &[]));
     assert!(within(on, 1.38871, 1e-5) && within(off, 1.397, 1e-5), "{on} {off}");
@@ -1516,17 +1516,17 @@ fn a_float_is_read_straight_from_its_text() {
     let stderr = refused("float-cl-above", &["-M", "AsymptoticLimits", "--cl", "0.9999999701976776123046876"], &text);
     assert!(stderr.contains("--cl 1: a limit has a confidence level above 0 and below 1"), "{stderr}");
     let (dir, _, _) = run_text("float-mass", &["-M", "Significance", "-m", "125.0000038146972656251"], &text);
-    assert_eq!(column(&dir.open("higgsCombineTest.Significance.mH125.root"), "limit", "mh"), [125.00000762939453]);
+    assert_eq!(column(&dir.open("hepCombineTest.Significance.mH125.root"), "limit", "mh"), [125.00000762939453]);
     let (dir, _, _) = run_text("float-mass-below", &["-M", "Significance", "-m", "125.0000038146972656249"], &text);
-    assert_eq!(column(&dir.open("higgsCombineTest.Significance.mH125.root"), "limit", "mh"), [125.0]);
+    assert_eq!(column(&dir.open("hepCombineTest.Significance.mH125.root"), "limit", "mh"), [125.0]);
     for (i, (top, point)) in [("20.0000028610229492187", 10.000000953674316), ("20.0000028610229492188", 10.000001907348633)].iter().enumerate() {
         let (dir, _, _) = run_text(&format!("float-rmax-{i}"), &["-M", "MultiDimFit", "--algo", "grid", "--points", "1", "--rMax", top], &text);
-        assert_eq!(column(&dir.open("higgsCombineTest.MultiDimFit.mH120.root"), "limit", "r")[1], *point, "--rMax {top}");
+        assert_eq!(column(&dir.open("hepCombineTest.MultiDimFit.mH120.root"), "limit", "r")[1], *point, "--rMax {top}");
     }
     let (dir, _, _) = run_text("float-below-normal", &["-M", "Significance", "-m", "1e-40"], &text);
-    assert_eq!(column(&dir.open("higgsCombineTest.Significance.mH9.99995e-41.root"), "limit", "mh"), [f64::from(1e-40f32)]);
+    assert_eq!(column(&dir.open("hepCombineTest.Significance.mH9.99995e-41.root"), "limit", "mh"), [f64::from(1e-40f32)]);
     let (dir, _, _) = run_text("float-below-all", &["-M", "Significance", "-m", "1e-46"], &text);
-    assert_eq!(column(&dir.open("higgsCombineTest.Significance.mH0.root"), "limit", "mh"), [0.0]);
+    assert_eq!(column(&dir.open("hepCombineTest.Significance.mH0.root"), "limit", "mh"), [0.0]);
     let stderr = refused("float-hex", &["-M", "Significance", "-m", "0x1p3"], &text);
     assert!(stderr.contains("the argument ('0x1p3') for option '--mass' is invalid"), "{stderr}");
 }
@@ -1553,21 +1553,21 @@ fn the_robust_fit_finds_no_interval_with_nothing_but_r_to_fit() {
         let args: Vec<&str> = ["-M", "FitDiagnostics", "--robustFit", "1"].iter().chain(flags).copied().collect();
         let (dir, stdout, stderr) = run_text(&format!("robust-fit-{test}"), &args, &text);
         assert!(stderr.contains(said), "{test}: {stderr}");
-        let f = dir.open("fitDiagnosticsTest.root");
+        let f = dir.open("hepFitDiagnosticsTest.root");
         let (got, lo, hi, err) = (value(&f, "tree_fit_sb", "r"), value(&f, "tree_fit_sb", "rLoErr"), value(&f, "tree_fit_sb", "rHiErr"), value(&f, "tree_fit_sb", "rErr"));
         assert!(within(got, r, 1e-4) && (lo - got).abs() < 1e-12 && (hi - (top - got)).abs() < 1e-12, "{test}: {got} {lo} {hi}");
         assert_eq!(printed(&stdout, "Best fit r:"), format!("{}  {}/+{}  (68% CL)", g(got, 6), g(-lo, 6), g(hi, 6)), "{test}");
         if test == "alone" {
             assert!(within(err, 1.08939, 5e-4), "{err}");
         }
-        let limits = dir.open("higgsCombineTest.FitDiagnostics.mH120.root");
+        let limits = dir.open("hepCombineTest.FitDiagnostics.mH120.root");
         assert_eq!(column(&limits, "limit", "limitErr"), [0.0, 0.0, 0.0, err], "{test}");
     }
     let singles = ["-M", "MultiDimFit", "--algo", "singles"];
     let (dir, stdout, stderr) = run_text("robust-fit-alone-singles", &[&singles[..], &["--robustFit", "1"]].concat(), NO_NUISANCE);
     assert_eq!(printed(&stdout, "r :"), "+2.000   -2.000/+18.000 (68%)");
     assert!(stderr.contains(said), "{stderr}");
-    let rows = column(&dir.open("higgsCombineTest.MultiDimFit.mH120.root"), "limit", "r");
+    let rows = column(&dir.open("hepCombineTest.MultiDimFit.mH120.root"), "limit", "r");
     assert!(rows.iter().zip([2.0, 0.0, 20.0]).all(|(got, want)| (got - want).abs() < 1e-4), "{rows:?}");
 
     // Minos without the option, and the robust fit's own search where something else is fitted
@@ -1575,7 +1575,7 @@ fn the_robust_fit_finds_no_interval_with_nothing_but_r_to_fit() {
     assert_eq!(printed(&stdout, "Best fit r:"), "4.4  -1.02982/+1.1631  (68% CL)");
     assert!(!stderr.contains("robustFit"), "{stderr}");
     let (dir, _, stderr) = run_text("robust-fit-rate", &["-M", "FitDiagnostics", "--robustFit", "1"], SCALED);
-    let f = dir.open("fitDiagnosticsTest.root");
+    let f = dir.open("hepFitDiagnosticsTest.root");
     let (lo, hi) = (value(&f, "tree_fit_sb", "rLoErr"), value(&f, "tree_fit_sb", "rHiErr"));
     assert!(within(lo, 1.10743, 5e-4) && within(hi, 1.21706, 5e-4), "{lo} {hi}");
     assert!(!stderr.contains(said), "{stderr}");
@@ -1590,7 +1590,7 @@ fn the_robust_fit_finds_no_interval_with_nothing_but_r_to_fit() {
     assert_eq!(printed(&stdout, "Best fit r:"), "1.90927  -1.90927/+18.0907  (68% CL)");
     assert!(stderr.contains(said), "{stderr}");
     let (dir, _, stderr) = run_text("robust-fit-bins-minuit", &["-M", "FitDiagnostics", "--robustFit", "1", "--X-rtd", "MINIMIZER_no_analytic"], &bins_only);
-    let f = dir.open("fitDiagnosticsTest.root");
+    let f = dir.open("hepFitDiagnosticsTest.root");
     let (r, lo, hi) = (value(&f, "tree_fit_sb", "r"), value(&f, "tree_fit_sb", "rLoErr"), value(&f, "tree_fit_sb", "rHiErr"));
     assert!((r - lo - (1.9079 - 0.77168)).abs() < 1e-3 && (r + hi - (1.9079 + 0.853217)).abs() < 1e-3, "{r} {lo} {hi}");
     assert!(!stderr.contains(said), "{stderr}");
@@ -1697,9 +1697,9 @@ fn options_that_change_no_number() {
     assert!(stderr.contains("--saveNormalizations: the norm_prefit, norm_fit_b and norm_fit_s sets are RooFit objects and are not written"), "{stderr}");
 
     let (dir, stdout, _) = run_text("options-seed", &["-M", "Significance", "-s", "-1"], &text);
-    let files: Vec<String> = dir.files().into_iter().filter(|f| f.starts_with("higgsCombine")).collect();
+    let files: Vec<String> = dir.files().into_iter().filter(|f| f.starts_with("hepCombine")).collect();
     assert_eq!(files.len(), 1, "{files:?}");
-    let seed: i32 = files[0].strip_prefix("higgsCombineTest.Significance.mH120.").and_then(|f| f.strip_suffix(".root")).unwrap_or_else(|| panic!("{files:?}")).parse().unwrap();
+    let seed: i32 = files[0].strip_prefix("hepCombineTest.Significance.mH120.").and_then(|f| f.strip_suffix(".root")).unwrap_or_else(|| panic!("{files:?}")).parse().unwrap();
     assert_eq!(column(&dir.open(&files[0]), "limit", "iSeed"), [seed as f64]);
     assert!(stdout.contains(&format!(">>> Random number generator seed is {seed}\n")), "{stdout}");
 }
@@ -1733,17 +1733,17 @@ fn the_mass_is_a_number() {
     for (mass, name, r, lo, hi) in cases {
         let (ok, _, stderr) = run(mass);
         assert!(ok, "-m {mass}: {stderr}");
-        let f = open("fitDiagnosticsTest.root");
+        let f = open("hepFitDiagnosticsTest.root");
         for (branch, combine) in [("r", r), ("rLoErr", lo), ("rHiErr", hi)] {
             assert!(within(value(&f, "tree_fit_sb", branch), combine, 5e-4), "-m {mass}: {branch} {}", value(&f, "tree_fit_sb", branch));
         }
-        let limits = open(&format!("higgsCombineTest.FitDiagnostics.{name}.root"));
+        let limits = open(&format!("hepCombineTest.FitDiagnostics.{name}.root"));
         assert_eq!(column(&limits, "limit", "mh"), [mass.parse::<f64>().unwrap(); 4], "-m {mass}");
     }
     let (ok, _, stderr) = run("125.09");
     assert!(!ok && stderr.contains("no histogram for process sig in channel a"), "{stderr}");
     let (scratch, _, _) = run_text("mass-float", &["-M", "Significance", "-m", "125.09"], &two_nuisances(12));
-    assert_eq!(column(&scratch.open("higgsCombineTest.Significance.mH125.09.root"), "limit", "mh"), [125.08999633789062]);
+    assert_eq!(column(&scratch.open("hepCombineTest.Significance.mH125.09.root"), "limit", "mh"), [125.08999633789062]);
 }
 
 /// `hep-combine combine <args> card.txt` where it stops: what it says, having written nothing.
@@ -1881,7 +1881,7 @@ fn a_range_moves_no_value() {
     let trees = |test: &str, flags: &[&str]| {
         let args: Vec<&str> = ["-M", "FitDiagnostics"].iter().chain(flags).copied().collect();
         let (dir, _, _) = run_text(test, &args, &text);
-        let f = dir.open("fitDiagnosticsTest.root");
+        let f = dir.open("hepFitDiagnosticsTest.root");
         [("tree_prefit", "bk"), ("tree_fit_b", "nll_min"), ("tree_fit_b", "bk"), ("tree_fit_sb", "nll_min"), ("tree_fit_sb", "nll_nll0"), ("tree_fit_sb", "r")].map(|(tree, branch)| value(&f, tree, branch))
     };
     let (ranged, plain) = (trees("range-trees", &range), trees("range-trees-plain", &[]));
@@ -1925,7 +1925,7 @@ fn a_floating_parameter_outside_its_range_is_refused_without_a_constraint() {
     let saturated = number(&with("stranded-set-gof", methods[4], "SF=2").1, "Best fit test statistic:");
     assert!(within(saturated, 0.883923, 1e-4), "{saturated}");
     let (dir, _, _) = with("stranded-set-fd", methods[2], "SF=2");
-    let f = dir.open("fitDiagnosticsTest.root");
+    let f = dir.open("hepFitDiagnosticsTest.root");
     for (tree, branch, combine) in [("tree_fit_b", "nll_min", -0.0089822), ("tree_fit_sb", "nll_min", -7.66621), ("tree_fit_sb", "r", 3.6), ("tree_fit_sb", "rLoErr", 1.02995), ("tree_fit_sb", "rHiErr", 1.16361)] {
         assert!(within(value(&f, tree, branch), combine, 1e-3), "{tree}/{branch}: {}", value(&f, tree, branch));
     }
@@ -1940,7 +1940,7 @@ fn a_floating_parameter_outside_its_range_is_refused_without_a_constraint() {
     let (_, stdout, _) = run_text("outside-param-z", &["-M", "Significance", "--setParameterRanges", "alpha=1.2,2"], &constrained);
     assert!(within(number(&stdout, "Significance:"), 4.63735, 1e-5), "{stdout}");
     let (dir, _, _) = run_text("outside-param-fd", &["-M", "FitDiagnostics", "--setParameterRanges", "alpha=1.2,2"], &constrained);
-    let f = dir.open("fitDiagnosticsTest.root");
+    let f = dir.open("hepFitDiagnosticsTest.root");
     assert_eq!(value(&f, "tree_prefit", "alpha"), 1.0);
     let combine = [("tree_fit_b", "nll_min", -6.40021), ("tree_fit_sb", "nll_min", -17.1527), ("tree_fit_sb", "alpha", 1.2), ("tree_fit_sb", "r", 4.08042), ("tree_fit_sb", "rLoErr", 1.13932), ("tree_fit_sb", "rHiErr", 1.34085)];
     for (tree, branch, combine) in combine {
@@ -1981,7 +1981,7 @@ fn r_is_fitted_from_where_combine_has_it() {
         assert!(stderr.contains(message) && (i > 5 || stderr.contains("--setParameters r=<value>")), "{args:?}: {stderr}");
     }
     let (dir, _, _) = run_text("r-start-top", &["-M", "MultiDimFit", "--algo", "grid", "--points", "5", "--rMin", "20", "--rMax", "30"], &text);
-    let f = dir.open("higgsCombineTest.MultiDimFit.mH120.root");
+    let f = dir.open("hepCombineTest.MultiDimFit.mH120.root");
     assert_eq!(column(&f, "limit", "r"), [20.0, 21.0, 23.0, 25.0, 27.0, 29.0]);
     let nll = column(&f, "limit", "deltaNLL");
     assert!(nll[0] == 0.0 && nll[1..].iter().zip([1.99313, 5.97668, 9.94309, 13.8807, 17.7816]).all(|(got, c)| (got - c).abs() < 1e-4), "{nll:?}");
@@ -1989,7 +1989,7 @@ fn r_is_fitted_from_where_combine_has_it() {
     let singles = |test: &str, flags: &[&str], combine: [f64; 3], tolerance: f64| {
         let args: Vec<&str> = ["-M", "MultiDimFit", "--algo", "singles"].iter().chain(flags).copied().collect();
         let (dir, _, _) = run_text(test, &args, &text);
-        let r = column(&dir.open("higgsCombineTest.MultiDimFit.mH120.root"), "limit", "r");
+        let r = column(&dir.open("hepCombineTest.MultiDimFit.mH120.root"), "limit", "r");
         assert!(r.len() == 3 && r.iter().zip(combine).all(|(got, c)| (got - c).abs() < tolerance), "{flags:?}: {r:?}");
     };
     singles("r-start-set", &["--rMax", "20", "--setParameterRanges", "r=0,8", "--setParameters", "r=1"], [4.39944, 3.1721, 5.797], 2e-3);
@@ -2004,7 +2004,7 @@ fn r_is_fitted_from_where_combine_has_it() {
 
     let scan = ["-M", "MultiDimFit", "--algo", "grid", "--points", "4", "--setParameterRanges", "r=2,6", "--setParameters", "r=3"];
     let (dir, _, _) = run_text("r-start-grid", &scan, &two_nuisances(12));
-    let f = dir.open("higgsCombineTest.MultiDimFit.mH120.root");
+    let f = dir.open("hepCombineTest.MultiDimFit.mH120.root");
     assert_eq!(column(&f, "limit", "r"), [2.0, 2.5, 3.5, 4.5, 5.5]);
     let nll = column(&f, "limit", "deltaNLL");
     assert!(nll[0] == 0.0 && nll[1..].iter().zip([0.73151, 2.60189, 4.82609, 7.26371]).all(|(got, c)| (got - c).abs() < 1e-4), "{nll:?}");
@@ -2188,7 +2188,7 @@ fn a_range_of_one_value() {
     assert!(within(set, 5.10266, 1e-5) && set == z("point-held", &["--setParameters", "bk=0.5", "--freezeParameters", "bk"], &text), "{set}");
     assert!(within(z("point-where-it-is", &["--setParameterRanges", "bk=0,0"], &text), 5.58788, 1e-5));
     let (dir, _, _) = run_text("point-fd", &["-M", "FitDiagnostics", point[0], point[1]], &text);
-    let f = dir.open("fitDiagnosticsTest.root");
+    let f = dir.open("hepFitDiagnosticsTest.root");
     for (branch, combine) in [("r", 4.40014), ("rLoErr", 1.22798), ("rHiErr", 1.39704), ("nll_min", -17.6527)] {
         assert!(within(value(&f, "tree_fit_sb", branch), combine, 2e-4), "{branch}");
     }
@@ -2200,7 +2200,7 @@ fn a_range_of_one_value() {
     let (_, stdout, _) = run_text("point-free-gof", &["-M", "GoodnessOfFit", "--algo", "saturated", point[0], point[1]], SCALED);
     assert!(within(number(&stdout, "Best fit test statistic:"), 6.49982, 1e-5), "{stdout}");
     let (dir, _, _) = run_text("point-free-mdf", &["-M", "MultiDimFit", "--algo", "singles", point[0], point[1]], SCALED);
-    let r = column(&dir.open("higgsCombineTest.MultiDimFit.mH120.root"), "limit", "r");
+    let r = column(&dir.open("hepCombineTest.MultiDimFit.mH120.root"), "limit", "r");
     assert!(r.len() == 3 && r.iter().zip([2.8, 1.77, 3.963]).all(|(got, c)| (got - c).abs() < 2e-3), "{r:?}");
 
     let constrained = one_bin(30, 8, "1.1 1.1", "alpha param 1.0 0.2\nscale rateParam a bkg (@0) alpha\n");
@@ -2218,7 +2218,7 @@ fn a_range_of_one_value() {
         assert!(stderr.contains("alpha has a constraint and a range of one value, 1") && stderr.contains(&format!("the fit of Combine's {} fails with it", args[1])) && stderr.contains("--freezeParameters alpha"), "{args:?}: {stderr}");
     }
     let (dir, _, _) = run_text("point-param-held", &["-M", "FitDiagnostics", "--setParameters", "alpha=1.5", "--freezeParameters", "alpha", "--setParameterRanges", "alpha=1.5,1.5"], &constrained);
-    let f = dir.open("fitDiagnosticsTest.root");
+    let f = dir.open("hepFitDiagnosticsTest.root");
     for (branch, combine) in [("r", 3.60036), ("rLoErr", 1.13925), ("rHiErr", 1.34091)] {
         assert!(within(value(&f, "tree_fit_sb", branch), combine, 5e-4), "{branch}");
     }
@@ -2227,7 +2227,7 @@ fn a_range_of_one_value() {
 /// Combine reads its command line with boost: a short option takes the rest of its word for its value, an `=`
 /// included, and a bare `--` ends the options. `-MSignificance`, `-m125`, `-v0` and `-t-1` are `-M Significance`,
 /// `-m 125`, `-v 0` and `-t -1` (Combine 10.3.1 on 12 events on 5 + 8: 0.990907, and 1.20814 for the Asimov dataset
-/// of r = 1 on 30); `-n=x` names the file `higgsCombine=x...`; `-m=125` is the mass "=125", which is no number; and
+/// of r = 1 on 30); `-n=x` names the file `hepCombine=x...`; `-m=125` is the mass "=125", which is no number; and
 /// the datacard is the option `-d` wherever it stands, and is given once. (Here `-m125` was an option that is not
 /// supported, `-m=125` the mass 125, `--` not known, and a second datacard an argument that was not expected.)
 #[test]
@@ -2239,12 +2239,12 @@ fn a_short_option_takes_the_rest_of_its_word() {
     };
     let (plain, files) = z("glued-plain", &["-M", "Significance"]);
     assert!(within(plain, 0.990907, 1e-5), "{plain}");
-    assert_eq!(files, ["card.txt", "higgsCombineTest.Significance.mH120.root"]);
+    assert_eq!(files, ["card.txt", "hepCombineTest.Significance.mH120.root"]);
     for (test, args) in [("glued-method", &["-MSignificance"][..]), ("glued-verbose", &["-M", "Significance", "-v0"]), ("glued-end", &["-M", "Significance", "--"])] {
         assert_eq!(z(test, args), (plain, files.clone()), "{args:?}");
     }
-    assert_eq!(z("glued-mass", &["-M", "Significance", "-m125"]), (plain, vec!["card.txt".to_string(), "higgsCombineTest.Significance.mH125.root".to_string()]));
-    assert_eq!(z("glued-name", &["-M", "Significance", "-n=x"]), (plain, vec!["card.txt".to_string(), "higgsCombine=x.Significance.mH120.root".to_string()]));
+    assert_eq!(z("glued-mass", &["-M", "Significance", "-m125"]), (plain, vec!["card.txt".to_string(), "hepCombineTest.Significance.mH125.root".to_string()]));
+    assert_eq!(z("glued-name", &["-M", "Significance", "-n=x"]), (plain, vec!["card.txt".to_string(), "hepCombine=x.Significance.mH120.root".to_string()]));
 
     let asimov = |test: &str, toys: &[&str]| {
         let args: Vec<&str> = ["-M", "Significance", "--expectSignal", "1"].iter().chain(toys).copied().collect();
@@ -2264,7 +2264,7 @@ fn a_short_option_takes_the_rest_of_its_word() {
 /// What boost takes for an option's value. A word that is one of Combine's short options is not one: `-n -m` and
 /// `--setParameters -t` stop Combine 10.3.1 ("the required argument for option '--name' is missing"), and `-n -P`
 /// stops MultiDimFit, which has a `-P`, and names the file in Significance, which has none. Any other word is a
-/// value: `-n --rMax` and `-n -m125` name the files `higgsCombine--rMax...` and `higgsCombine-m125...`. And the value
+/// value: `-n --rMax` and `-n -m125` name the files `hepCombine--rMax...` and `hepCombine-m125...`. And the value
 /// of an option that changes nothing here is still read as Combine reads it: `-vv` is `-v v`, which is no whole
 /// number, and `--robustFit 2` no bool. (Every one of these ran here: the word after an option was its value
 /// whatever it was, and the values of these options were not looked at.)
@@ -2354,12 +2354,12 @@ fn what_is_an_options_value() {
         assert_eq!(printed(&stdout, "Best fit r:"), format!("0.8  -0.8/{interval}  (68% CL)"), "{flags:?}");
     }
     let runs: [(&[&str], &str); 6] = [
-        (&["-n", "--rMax"], "higgsCombine--rMax.Significance.mH120.root"),
-        (&["-n", "-m125"], "higgsCombine-m125.Significance.mH120.root"),
-        (&["-n", "-P"], "higgsCombine-P.Significance.mH120.root"),
-        (&["-n", "-1"], "higgsCombine-1.Significance.mH120.root"),
-        (&["-v", "-1"], "higgsCombineTest.Significance.mH120.root"),
-        (&["--cminDefaultMinimizerStrategy", "1", "--stepSize", "0.1", "--robustFit", "on", "--setRobustFitTolerance", "1e-2"], "higgsCombineTest.Significance.mH120.root"),
+        (&["-n", "--rMax"], "hepCombine--rMax.Significance.mH120.root"),
+        (&["-n", "-m125"], "hepCombine-m125.Significance.mH120.root"),
+        (&["-n", "-P"], "hepCombine-P.Significance.mH120.root"),
+        (&["-n", "-1"], "hepCombine-1.Significance.mH120.root"),
+        (&["-v", "-1"], "hepCombineTest.Significance.mH120.root"),
+        (&["--cminDefaultMinimizerStrategy", "1", "--stepSize", "0.1", "--robustFit", "on", "--setRobustFitTolerance", "1e-2"], "hepCombineTest.Significance.mH120.root"),
     ];
     for (i, (flags, file)) in runs.iter().enumerate() {
         let args: Vec<&str> = ["-M", "Significance"].iter().chain(*flags).copied().collect();

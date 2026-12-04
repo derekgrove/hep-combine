@@ -92,13 +92,13 @@ Existing CMS Combine / `CombineHarvester` scripts run unchanged by symlinking `c
 ```sh
 ln -s "$(which hep-combine)" combine
 
-# Asymptotic CLs upper limits -> higgsCombine.demo.AsymptoticLimits.mH125.root
+# Asymptotic CLs upper limits -> hepCombine.demo.AsymptoticLimits.mH125.root
 ./combine -M AsymptoticLimits card.txt -m 125 -n .demo
 
 # Pre-fit Asimov expected discovery significance
 ./combine -M Significance card.txt -m 125 -t -1 --expectSignal 1 --pvalue
 
-# FitDiagnostics with shapes & uncertainties -> fitDiagnostics.demo.root
+# FitDiagnostics with shapes & uncertainties -> hepFitDiagnostics.demo.root
 ./combine -M FitDiagnostics card.txt -m 125 -n .demo --saveShapes --saveWithUncertainties
 
 # MultiDimFit 1D profile-likelihood 68% intervals & 2D grid/contour

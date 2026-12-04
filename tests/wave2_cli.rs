@@ -289,7 +289,7 @@ fn combine_negative_rmin_and_significance_wave2() {
             card_s,
         ],
     );
-    let fd = dir.open("higgsCombineNegFD.FitDiagnostics.mH120.root");
+    let fd = dir.open("hepCombineNegFD.FitDiagnostics.mH120.root");
     let lim = column_f64(&fd, "limit", "limit");
     assert!(
         lim[0] < -1.0 && lim[0] > -2.5,
@@ -310,7 +310,7 @@ fn combine_negative_rmin_and_significance_wave2() {
             card_s,
         ],
     );
-    let fdr = dir.open("higgsCombineNegRange.FitDiagnostics.mH120.root");
+    let fdr = dir.open("hepCombineNegRange.FitDiagnostics.mH120.root");
     let lim_r = column_f64(&fdr, "limit", "limit");
     assert!(lim_r[0] < -1.0, "expected negative r_hat, got {lim_r:?}");
 
@@ -332,7 +332,7 @@ fn combine_negative_rmin_and_significance_wave2() {
             card_s,
         ],
     );
-    let mdf = dir.open("higgsCombineNegMDF.MultiDimFit.mH120.root");
+    let mdf = dir.open("hepCombineNegMDF.MultiDimFit.mH120.root");
     let r_vals = column_f64(&mdf, "limit", "r");
     assert!(r_vals[0] < -1.0, "expected negative best-fit r, got {r_vals:?}");
 
@@ -354,7 +354,7 @@ fn combine_negative_rmin_and_significance_wave2() {
     );
     assert!(sig_out.contains("Significance:"), "{sig_out}");
     let z_vals = column_f64(
-        &dir.open("higgsCombineUncappedZ.Significance.mH120.root"),
+        &dir.open("hepCombineUncappedZ.Significance.mH120.root"),
         "limit",
         "limit",
     );
@@ -381,7 +381,7 @@ fn combine_negative_rmin_and_significance_wave2() {
         ],
     );
     let p_vals = column_f64(
-        &dir.open("higgsCombineUncappedP.Significance.mH120.root"),
+        &dir.open("hepCombineUncappedP.Significance.mH120.root"),
         "limit",
         "limit",
     );
@@ -420,12 +420,12 @@ fn combine_negative_rmin_and_significance_wave2() {
         ],
     );
     let z0 = column_f64(
-        &dir.open("higgsCombineSigNull0.Significance.mH120.root"),
+        &dir.open("hepCombineSigNull0.Significance.mH120.root"),
         "limit",
         "limit",
     )[0];
     let z1 = column_f64(
-        &dir.open("higgsCombineSigNull1.Significance.mH120.root"),
+        &dir.open("hepCombineSigNull1.Significance.mH120.root"),
         "limit",
         "limit",
     )[0];
@@ -477,12 +477,12 @@ fn combine_asymptotic_wave2_options_and_grid() {
         ],
     );
     let qt1 = column_f64(
-        &dir.open("higgsCombineQT1.AsymptoticLimits.mH120.root"),
+        &dir.open("hepCombineQT1.AsymptoticLimits.mH120.root"),
         "limit",
         "limit",
     );
     let qt0 = column_f64(
-        &dir.open("higgsCombineQT0.AsymptoticLimits.mH120.root"),
+        &dir.open("hepCombineQT0.AsymptoticLimits.mH120.root"),
         "limit",
         "limit",
     );
@@ -526,12 +526,12 @@ fn combine_asymptotic_wave2_options_and_grid() {
         ],
     );
     let lim_cls = column_f64(
-        &dir.open("higgsCombineRuleCLs.AsymptoticLimits.mH120.root"),
+        &dir.open("hepCombineRuleCLs.AsymptoticLimits.mH120.root"),
         "limit",
         "limit",
     );
     let lim_pmu = column_f64(
-        &dir.open("higgsCombineRulePmu.AsymptoticLimits.mH120.root"),
+        &dir.open("hepCombineRulePmu.AsymptoticLimits.mH120.root"),
         "limit",
         "limit",
     );
@@ -571,7 +571,7 @@ fn combine_asymptotic_wave2_options_and_grid() {
         ],
     );
     let lim_sig1 = column_f64(
-        &dir.open("higgsCombineSigExp1.AsymptoticLimits.mH120.root"),
+        &dir.open("hepCombineSigExp1.AsymptoticLimits.mH120.root"),
         "limit",
         "limit",
     );
@@ -599,7 +599,7 @@ fn combine_asymptotic_wave2_options_and_grid() {
                 ccard_s,
             ],
         );
-        let root_name = format!("higgsCombine{tag}.AsymptoticLimits.mH120.root");
+        let root_name = format!("hepCombine{tag}.AsymptoticLimits.mH120.root");
         let comp_path = dir.path(&format!("{root_name}.grid.json"));
         assert!(comp_path.is_file(), "missing companion {}", comp_path.display());
         grid_paths.push(root_name);
@@ -620,7 +620,7 @@ fn combine_asymptotic_wave2_options_and_grid() {
         ],
     );
     let interp = column_f64(
-        &dir.open("higgsCombineFromGridNoCard.AsymptoticLimits.mH120.root"),
+        &dir.open("hepCombineFromGridNoCard.AsymptoticLimits.mH120.root"),
         "limit",
         "limit",
     );
@@ -662,7 +662,7 @@ fn combine_physics_models_and_channel_masks() {
             two_s,
         ],
     );
-    let mf = dir.open("higgsCombineMultiSig.MultiDimFit.mH120.root");
+    let mf = dir.open("hepCombineMultiSig.MultiDimFit.mH120.root");
     let branches = branch_names(&mf, "limit");
     assert!(
         branches.contains(&"rA".to_string()) && branches.contains(&"rB".to_string()),
@@ -703,7 +703,7 @@ expr = "2.0 * mu_scale"
             two_s,
         ],
     );
-    let cf = dir.open("higgsCombineCustomModel.FitDiagnostics.mH120.root");
+    let cf = dir.open("hepCombineCustomModel.FitDiagnostics.mH120.root");
     let c_lim = column_f64(&cf, "limit", "limit");
     // Scaling signal rates by 2x halves the fitted signal strength relative to r ~ 1.25
     assert!(
@@ -730,7 +730,7 @@ expr = "2.0 * mu_scale"
             mask_s,
         ],
     );
-    let diag_masked = dir.open("fitDiagnosticsMaskSR.root");
+    let diag_masked = dir.open("hepFitDiagnosticsMaskSR.root");
     let bkg_masked = column_f64(&diag_masked, "tree_fit_b", "bkg_norm");
     // In CR_a and CR_b, obs=40 matches bkg=40 exactly => bkg_norm pull ~ 0 when SR (obs=80) is masked!
     assert!(
@@ -754,7 +754,7 @@ expr = "2.0 * mu_scale"
             mask_s,
         ],
     );
-    let diag_unmasked = dir.open("fitDiagnosticsUnmasked.root");
+    let diag_unmasked = dir.open("hepFitDiagnosticsUnmasked.root");
     let bkg_unmasked = column_f64(&diag_unmasked, "tree_fit_b", "bkg_norm");
     assert!(
         bkg_unmasked[0] > 0.5,
@@ -776,7 +776,7 @@ expr = "2.0 * mu_scale"
             mask_s,
         ],
     );
-    assert!(dir.path("higgsCombineMaskCRGlob.FitDiagnostics.mH120.root").is_file());
+    assert!(dir.path("hepCombineMaskCRGlob.FitDiagnostics.mH120.root").is_file());
 }
 
 // ============================================================================
@@ -803,7 +803,7 @@ fn combine_multidimfit_all_ten_algos_and_multipoi() {
     args.extend_from_slice(&model_flags);
     args.extend_from_slice(&["-n", "AlgoNone", card_s]);
     run_ok(&dir, &args);
-    let f = dir.open("higgsCombineAlgoNone.MultiDimFit.mH120.root");
+    let f = dir.open("hepCombineAlgoNone.MultiDimFit.mH120.root");
     assert_eq!(column_f64(&f, "limit", "r1").len(), 1);
     assert_eq!(column_f64(&f, "limit", "r2").len(), 1);
 
@@ -822,7 +822,7 @@ fn combine_multidimfit_all_ten_algos_and_multipoi() {
     args.extend_from_slice(&model_flags);
     args.extend_from_slice(&["-n", "AlgoSingles", card_s]);
     run_ok(&dir, &args);
-    let f = dir.open("higgsCombineAlgoSingles.MultiDimFit.mH120.root");
+    let f = dir.open("hepCombineAlgoSingles.MultiDimFit.mH120.root");
     assert!(column_f64(&f, "limit", "r1").len() >= 5);
 
     // 3. grid with --floatOtherPOIs 1 and --points 9
@@ -840,7 +840,7 @@ fn combine_multidimfit_all_ten_algos_and_multipoi() {
     args.extend_from_slice(&model_flags);
     args.extend_from_slice(&["-n", "AlgoGrid", card_s]);
     run_ok(&dir, &args);
-    let f = dir.open("higgsCombineAlgoGrid.MultiDimFit.mH120.root");
+    let f = dir.open("hepCombineAlgoGrid.MultiDimFit.mH120.root");
     assert!(column_f64(&f, "limit", "deltaNLL").len() >= 10);
 
     // 3b. grid with --fastScan
@@ -857,7 +857,7 @@ fn combine_multidimfit_all_ten_algos_and_multipoi() {
     args.extend_from_slice(&model_flags);
     args.extend_from_slice(&["-n", "AlgoFast", card_s]);
     run_ok(&dir, &args);
-    let f = dir.open("higgsCombineAlgoFast.MultiDimFit.mH120.root");
+    let f = dir.open("hepCombineAlgoFast.MultiDimFit.mH120.root");
     assert!(column_f64(&f, "limit", "deltaNLL").len() >= 10);
 
     // 4. cross
@@ -865,7 +865,7 @@ fn combine_multidimfit_all_ten_algos_and_multipoi() {
     args.extend_from_slice(&model_flags);
     args.extend_from_slice(&["-n", "AlgoCross", card_s]);
     run_ok(&dir, &args);
-    let f = dir.open("higgsCombineAlgoCross.MultiDimFit.mH120.root");
+    let f = dir.open("hepCombineAlgoCross.MultiDimFit.mH120.root");
     assert!(column_f64(&f, "limit", "r1").len() >= 5);
 
     // 5. contour2d
@@ -881,7 +881,7 @@ fn combine_multidimfit_all_ten_algos_and_multipoi() {
     args.extend_from_slice(&model_flags);
     args.extend_from_slice(&["-n", "AlgoContour", card_s]);
     run_ok(&dir, &args);
-    let f = dir.open("higgsCombineAlgoContour.MultiDimFit.mH120.root");
+    let f = dir.open("hepCombineAlgoContour.MultiDimFit.mH120.root");
     assert!(column_f64(&f, "limit", "r1").len() >= 5);
     assert!(branch_names(&f, "limit").contains(&"r2".to_string()));
 
@@ -900,7 +900,7 @@ fn combine_multidimfit_all_ten_algos_and_multipoi() {
     args.extend_from_slice(&model_flags);
     args.extend_from_slice(&["-n", "AlgoRandom", card_s]);
     run_ok(&dir, &args);
-    let f = dir.open("higgsCombineAlgoRandom.MultiDimFit.mH120.42.root");
+    let f = dir.open("hepCombineAlgoRandom.MultiDimFit.mH120.42.root");
     assert_eq!(column_f64(&f, "limit", "r1").len(), 7);
 
     // 7. fixed --fixedPointPOIs
@@ -916,7 +916,7 @@ fn combine_multidimfit_all_ten_algos_and_multipoi() {
     args.extend_from_slice(&model_flags);
     args.extend_from_slice(&["-n", "AlgoFixed", card_s]);
     run_ok(&dir, &args);
-    let f = dir.open("higgsCombineAlgoFixed.MultiDimFit.mH120.root");
+    let f = dir.open("hepCombineAlgoFixed.MultiDimFit.mH120.root");
     let dnll = column_f64(&f, "limit", "deltaNLL");
     assert_eq!(dnll.len(), 2);
     assert!(dnll[1] >= -1e-6, "expected deltaNLL >= 0, got {dnll:?}");
@@ -935,7 +935,7 @@ fn combine_multidimfit_all_ten_algos_and_multipoi() {
     args.extend_from_slice(&model_flags);
     args.extend_from_slice(&["-n", "AlgoFromFile", card_s]);
     run_ok(&dir, &args);
-    let f = dir.open("higgsCombineAlgoFromFile.MultiDimFit.mH120.root");
+    let f = dir.open("hepCombineAlgoFromFile.MultiDimFit.mH120.root");
     assert_eq!(column_f64(&f, "limit", "r1").len(), 4);
 
     // 9. impact -P lumi (disambiguating -P POI/nuisance vs physics model)
@@ -956,7 +956,7 @@ fn combine_multidimfit_all_ten_algos_and_multipoi() {
             ccard_s,
         ],
     );
-    let f = dir.open("higgsCombineAlgoImpact.MultiDimFit.mH120.root");
+    let f = dir.open("hepCombineAlgoImpact.MultiDimFit.mH120.root");
     assert!(column_f64(&f, "limit", "r").len() >= 3);
 
     // 10. mus
@@ -964,7 +964,7 @@ fn combine_multidimfit_all_ten_algos_and_multipoi() {
     args.extend_from_slice(&model_flags);
     args.extend_from_slice(&["-n", "AlgoMus", card_s]);
     run_ok(&dir, &args);
-    let f = dir.open("higgsCombineAlgoMus.MultiDimFit.mH120.root");
+    let f = dir.open("hepCombineAlgoMus.MultiDimFit.mH120.root");
     assert!(column_f64(&f, "limit", "r1").len() >= 2);
 }
 
@@ -1004,11 +1004,11 @@ fn combine_hybridnew_all_modes_and_grid_merge() {
             card_s,
         ],
     );
-    let f = dir.open("higgsCombineHNLhc.HybridNew.mH120.101.root");
+    let f = dir.open("hepCombineHNLhc.HybridNew.mH120.101.root");
     let lim = column_f64(&f, "limit", "limit");
     assert!(lim[0] > 0.5 && lim[0] < 8.0, "unexpected HybridNew limit: {lim:?}");
     assert!(
-        dir.path("higgsCombineHNLhc.HybridNew.mH120.101.root.grid.json")
+        dir.path("hepCombineHNLhc.HybridNew.mH120.101.root.grid.json")
             .is_file()
     );
 
@@ -1037,7 +1037,7 @@ fn combine_hybridnew_all_modes_and_grid_merge() {
             card_s,
         ],
     );
-    let f_lep = dir.open("higgsCombineHNLepPmu.HybridNew.mH120.102.root");
+    let f_lep = dir.open("hepCombineHNLepPmu.HybridNew.mH120.102.root");
     let lim_lep = column_f64(&f_lep, "limit", "limit");
     assert!(lim_lep[0] > 0.5 && lim_lep[0] < 8.0, "{lim_lep:?}");
 
@@ -1070,7 +1070,7 @@ fn combine_hybridnew_all_modes_and_grid_merge() {
         ],
     );
     let z = column_f64(
-        &dir.open("higgsCombineHNSig.HybridNew.mH120.103.root"),
+        &dir.open("hepCombineHNSig.HybridNew.mH120.103.root"),
         "limit",
         "limit",
     )[0];
@@ -1096,7 +1096,7 @@ fn combine_hybridnew_all_modes_and_grid_merge() {
         ],
     );
     let p = column_f64(
-        &dir.open("higgsCombineHNSigP.HybridNew.mH120.103.root"),
+        &dir.open("hepCombineHNSigP.HybridNew.mH120.103.root"),
         "limit",
         "limit",
     )[0];
@@ -1151,7 +1151,7 @@ fn combine_hybridnew_all_modes_and_grid_merge() {
             "HNMergeExp",
         ],
     );
-    let fm = dir.open("higgsCombineHNMergeExp.HybridNew.mH120.quant0.500.root");
+    let fm = dir.open("hepCombineHNMergeExp.HybridNew.mH120.quant0.500.root");
     let m_lim = column_f64(&fm, "limit", "limit");
     let m_q = column_f64(&fm, "limit", "quantileExpected");
     assert!(m_lim[0] > 0.5 && m_lim[0] < 6.0, "merged median limit={m_lim:?}");
@@ -1193,7 +1193,7 @@ fn combine_feldman_cousins_and_generate_only_replay() {
             card_s,
         ],
     );
-    let fc = dir.open("higgsCombineFC1D.FeldmanCousins.mH120.201.root");
+    let fc = dir.open("hepCombineFC1D.FeldmanCousins.mH120.201.root");
     let bounds = column_f64(&fc, "limit", "limit");
     assert_eq!(bounds.len(), 2);
     assert!(
@@ -1222,7 +1222,7 @@ fn combine_feldman_cousins_and_generate_only_replay() {
             card_s,
         ],
     );
-    let fc_sp = dir.open("higgsCombineFCSP.FeldmanCousins.mH120.202.root");
+    let fc_sp = dir.open("hepCombineFCSP.FeldmanCousins.mH120.202.root");
     let pv = column_f64(&fc_sp, "limit", "limit");
     let r_col = column_f64(&fc_sp, "limit", "r");
     assert_eq!(pv.len(), 1);
@@ -1249,8 +1249,8 @@ fn combine_feldman_cousins_and_generate_only_replay() {
             card_s,
         ],
     );
-    let gen_root = dir.path("higgsCombineGen4.GenerateOnly.mH120.301.root");
-    let gen_toys = dir.path("higgsCombineGen4.GenerateOnly.mH120.301.root.toys.json");
+    let gen_root = dir.path("hepCombineGen4.GenerateOnly.mH120.301.root");
+    let gen_toys = dir.path("hepCombineGen4.GenerateOnly.mH120.301.root.toys.json");
     assert!(gen_root.is_file());
     assert!(gen_toys.is_file());
     let loaded_toys = hep_combine::toys::load_toys(&gen_toys).unwrap();
@@ -1277,7 +1277,7 @@ fn combine_feldman_cousins_and_generate_only_replay() {
                 card_s,
             ],
         );
-        let f = dir.open(&format!("higgsCombine{tag}.{method}.mH120.root"));
+        let f = dir.open(&format!("hepCombine{tag}.{method}.mH120.root"));
         let itoy = column_f64(&f, "limit", "iToy");
         assert!(itoy.iter().all(|&t| (t - 2.0).abs() < 1e-6), "{method}: {itoy:?}");
     }

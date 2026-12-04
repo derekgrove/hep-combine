@@ -22,7 +22,7 @@ ln -s "$(which hep-combine)" combine
 ./combine -M MultiDimFit --algo singles --rMin -2 --rMax 5 card.txt
 ```
 
-The drop-in front end follows Combine's Boost `program_options` parsing rules (including unambiguous long-option prefix matching such as `--toysFreq` or `--rMa`), accepts datacards directly without a `text2workspace.py` step, and writes uncompressed ROOT files (`higgsCombine*.root`, `fitDiagnostics*.root`) readable by ROOT and `uproot`.
+The drop-in front end follows Combine's Boost `program_options` parsing rules (including unambiguous long-option prefix matching such as `--toysFreq` or `--rMa`), accepts datacards directly without a `text2workspace.py` step, and writes uncompressed ROOT files prefixed with `hepCombine*.root` and `hepFitDiagnostics*.root` (distinct from official CMS Combine's `higgsCombine*.root` / `fitDiagnostics*.root` so R&D outputs are never confused with official collaboration files), readable by ROOT and `uproot`.
 
 ### Option B: Native `hep-combine` Subcommands (Recommended for New Workflows)
 

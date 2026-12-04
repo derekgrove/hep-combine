@@ -1,7 +1,8 @@
-//! `combine`'s command line on hep-combine's machinery: the same flags, file names, trees and printed lines for the binned,
-//! parametric, and discrete-profiling methods. Run it as `hep-combine combine ...`, or through a link named `combine`.
-//! A flag it does not know stops the run: silently ignoring one could change the answer. The output files are written
-//! uncompressed with hep-root's writer ([`hep_root::write`]), without ROOT.
+//! `combine`-compatible CLI mode on `hep-combine`'s machinery: accepts Combine's `-M Method` flags and writes
+//! `hepCombine*.root` / `hepFitDiagnostics*.root` files (distinct from official CMS Combine's `higgsCombine*.root` /
+//! `fitDiagnostics*.root` so R&D outputs are never confused with official collaboration files) uncompressed with
+//! `hep-root`'s writer ([`hep_root::write`]), without ROOT. Run it as `hep-combine combine ...`, or through a link
+//! named `combine`. A flag it does not know stops the run: silently ignoring one could change the answer.
 //!
 //! Submodule layout (`REV-ARCH-09`):
 //! - [`options`]: Boost-compatible option parser, typed selector error mapping, snapshot & card loading.

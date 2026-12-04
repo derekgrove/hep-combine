@@ -320,7 +320,7 @@ fn unified_asymptotic_limits_binned_parametric_and_discrete() {
         ],
     );
     assert!(out_b.contains("Observed Limit: r <"), "{out_b}");
-    let f_b = dir.open("higgsCombineBinnedLim.AsymptoticLimits.mH120.root");
+    let f_b = dir.open("hepCombineBinnedLim.AsymptoticLimits.mH120.root");
     let lim_b = column_f64(&f_b, "limit", "limit");
     let q_b = column_f64(&f_b, "limit", "quantileExpected");
     assert_eq!(lim_b.len(), 6);
@@ -351,7 +351,7 @@ fn unified_asymptotic_limits_binned_parametric_and_discrete() {
         "expected deduplicated [quirk Q003]: {err_b_strict}"
     );
     let lim_b_strict = column_f64(
-        &dir.open("higgsCombineBinnedPmuStrict.AsymptoticLimits.mH120.root"),
+        &dir.open("hepCombineBinnedPmuStrict.AsymptoticLimits.mH120.root"),
         "limit",
         "limit",
     );
@@ -382,7 +382,7 @@ fn unified_asymptotic_limits_binned_parametric_and_discrete() {
         "safe mode must not emit Q003 strict quirk: {err_b_safe}"
     );
     let lim_b_safe = column_f64(
-        &dir.open("higgsCombineBinnedPmuSafe.AsymptoticLimits.mH120.root"),
+        &dir.open("hepCombineBinnedPmuSafe.AsymptoticLimits.mH120.root"),
         "limit",
         "limit",
     );
@@ -403,7 +403,7 @@ fn unified_asymptotic_limits_binned_parametric_and_discrete() {
         ],
     );
     assert!(out_p.contains("Observed Limit:"), "{out_p}");
-    let f_p = dir.open("higgsCombineParamLim.AsymptoticLimits.mH120.root");
+    let f_p = dir.open("hepCombineParamLim.AsymptoticLimits.mH120.root");
     let lim_p = column_f64(&f_p, "limit", "limit");
     assert_eq!(lim_p.len(), 6);
     assert!(lim_p[..5].windows(2).all(|w| w[0] < w[1]), "{lim_p:?}");
@@ -447,7 +447,7 @@ fn unified_asymptotic_limits_binned_parametric_and_discrete() {
     );
     assert_eq!(err_p_strict.matches("[quirk Q003]").count(), 1, "{err_p_strict}");
     let lim_p_strict = column_f64(
-        &dir.open("higgsCombineParamPmuStrict.AsymptoticLimits.mH120.root"),
+        &dir.open("hepCombineParamPmuStrict.AsymptoticLimits.mH120.root"),
         "limit",
         "limit",
     );
@@ -472,7 +472,7 @@ fn unified_asymptotic_limits_binned_parametric_and_discrete() {
     );
     assert!(!err_p_safe.contains("[quirk Q003]"), "{err_p_safe}");
     let lim_p_safe = column_f64(
-        &dir.open("higgsCombineParamPmuSafe.AsymptoticLimits.mH120.root"),
+        &dir.open("hepCombineParamPmuSafe.AsymptoticLimits.mH120.root"),
         "limit",
         "limit",
     );
@@ -494,7 +494,7 @@ fn unified_asymptotic_limits_binned_parametric_and_discrete() {
         ],
     );
     assert!(out_sp.contains("Single point"), "{out_sp}");
-    let sp_grid = dir.path("higgsCombineParamSP.AsymptoticLimits.mH120.root.grid.json");
+    let sp_grid = dir.path("hepCombineParamSP.AsymptoticLimits.mH120.root.grid.json");
     assert!(sp_grid.is_file(), "expected companion .grid.json for parametric --singlePoint");
     let sp_json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&sp_grid).unwrap()).unwrap();
@@ -521,7 +521,7 @@ fn unified_asymptotic_limits_binned_parametric_and_discrete() {
     );
     assert!(out_d.contains("AsymptoticLimits ( Pmu )"), "{out_d}");
     assert_eq!(err_d_strict.matches("[quirk Q003]").count(), 1, "{err_d_strict}");
-    let f_ds = dir.open("higgsCombineDiscPmuStrict.AsymptoticLimits.mH120.root");
+    let f_ds = dir.open("hepCombineDiscPmuStrict.AsymptoticLimits.mH120.root");
     let lim_d_strict = column_f64(&f_ds, "limit", "limit");
     assert_eq!(lim_d_strict.len(), 5);
     assert!(lim_d_strict[0] > 0.0, "discrete strict Pmu -2sigma should be > 0: {lim_d_strict:?}");
@@ -552,7 +552,7 @@ fn unified_asymptotic_limits_binned_parametric_and_discrete() {
     );
     assert!(!err_d_safe.contains("[quirk Q003]"), "{err_d_safe}");
     let lim_d_safe = column_f64(
-        &dir.open("higgsCombineDiscPmuSafe.AsymptoticLimits.mH120.root"),
+        &dir.open("hepCombineDiscPmuSafe.AsymptoticLimits.mH120.root"),
         "limit",
         "limit",
     );
@@ -602,7 +602,7 @@ fn unified_significance_binned_parametric_and_discrete() {
     );
     assert!(out_b.contains("Significance:"), "{out_b}");
     let z_b = column_f64(
-        &dir.open("higgsCombineBinnedSig.Significance.mH120.root"),
+        &dir.open("hepCombineBinnedSig.Significance.mH120.root"),
         "limit",
         "limit",
     );
@@ -628,7 +628,7 @@ fn unified_significance_binned_parametric_and_discrete() {
     );
     assert!(out_bp.contains("p-value of background:"), "{out_bp}");
     let p_b = column_f64(
-        &dir.open("higgsCombineBinnedPval.Significance.mH120.root"),
+        &dir.open("hepCombineBinnedPval.Significance.mH120.root"),
         "limit",
         "limit",
     );
@@ -642,7 +642,7 @@ fn unified_significance_binned_parametric_and_discrete() {
     );
     assert!(out_p.contains("Significance:"), "{out_p}");
     let z_p = column_f64(
-        &dir.open("higgsCombineParamSig.Significance.mH120.root"),
+        &dir.open("hepCombineParamSig.Significance.mH120.root"),
         "limit",
         "limit",
     );
@@ -680,7 +680,7 @@ fn unified_significance_binned_parametric_and_discrete() {
         ],
     );
     assert!(out_d.contains("Significance:"), "{out_d}");
-    let f_d = dir.open("higgsCombineDiscSig.Significance.mH120.root");
+    let f_d = dir.open("hepCombineDiscSig.Significance.mH120.root");
     let z_d = column_f64(&f_d, "limit", "limit");
     let toy_d = column_f64(&f_d, "limit", "iToy");
     assert_eq!(z_d.len(), 1);

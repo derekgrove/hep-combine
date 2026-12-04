@@ -986,7 +986,7 @@ pub const COMBINE_OPTIONS: &[CombineOptionSpec] = &[
         kind: OptionKind::Flag,
         value_name: "",
         methods: &["FitDiagnostics"],
-        help: "Write pre-fit and post-fit shape histograms into fitDiagnostics*.root",
+        help: "Write pre-fit and post-fit shape histograms into hepFitDiagnostics*.root",
         aliases: &[],
     },
     CombineOptionSpec {

@@ -248,7 +248,7 @@ fn q003_asymptotic_pmu_strict_vs_safe() {
             1,
             "expected deduplicated [quirk Q003] on stderr:\n{stderr}"
         );
-        let f = dir.open(&format!("higgsCombine{tag}.AsymptoticLimits.mH120.root"));
+        let f = dir.open(&format!("hepCombine{tag}.AsymptoticLimits.mH120.root"));
         let lim = column_f64(&f, "limit", "limit");
         let q = column_f64(&f, "limit", "quantileExpected");
         assert_eq!(lim.len(), 5);
@@ -283,7 +283,7 @@ fn q003_asymptotic_pmu_strict_vs_safe() {
         !safe_err.contains("[quirk Q003]"),
         "safe mode must not emit strict Q003 notice:\n{safe_err}"
     );
-    let f_safe = dir.open("higgsCombineSafePmu.AsymptoticLimits.mH120.root");
+    let f_safe = dir.open("hepCombineSafePmu.AsymptoticLimits.mH120.root");
     let lim_safe = column_f64(&f_safe, "limit", "limit");
     assert_eq!(lim_safe.len(), 5);
     assert!(
@@ -318,7 +318,7 @@ fn q003_asymptotic_pmu_strict_vs_safe() {
         ],
     );
     let lim90_strict = column_f64(
-        &dir.open("higgsCombineStrictPmu90.AsymptoticLimits.mH120.root"),
+        &dir.open("hepCombineStrictPmu90.AsymptoticLimits.mH120.root"),
         "limit",
         "limit",
     );
@@ -348,7 +348,7 @@ fn q003_asymptotic_pmu_strict_vs_safe() {
             "SafePmu90",
         ],
     );
-    let f_safe90 = dir.open("higgsCombineSafePmu90.AsymptoticLimits.mH120.root");
+    let f_safe90 = dir.open("hepCombineSafePmu90.AsymptoticLimits.mH120.root");
     let lim90 = column_f64(&f_safe90, "limit", "limit");
     assert!(lim90[0].abs() < 1e-9 && lim90[1] > 0.1, "{lim90:?}");
     assert!(lim90.windows(2).all(|w| w[0] <= w[1] + 1e-9), "{lim90:?}");
@@ -434,8 +434,8 @@ fn q012_multidimfit_float_other_pois_strict_vs_safe() {
     );
     assert!(safe_out.contains("ndof=1"), "safe must report exact ndof=1:\n{safe_out}");
 
-    let f_strict = dir.open("higgsCombineQ012Strict.MultiDimFit.mH120.root");
-    let f_safe = dir.open("higgsCombineQ012Safe.MultiDimFit.mH120.root");
+    let f_strict = dir.open("hepCombineQ012Strict.MultiDimFit.mH120.root");
+    let f_safe = dir.open("hepCombineQ012Safe.MultiDimFit.mH120.root");
     let dnll_s = column_f64(&f_strict, "limit", "deltaNLL");
     let q_s = column_f64(&f_strict, "limit", "quantileExpected");
     let dnll_safe = column_f64(&f_safe, "limit", "deltaNLL");
@@ -516,8 +516,8 @@ fn q012_multidimfit_float_other_pois_strict_vs_safe() {
             "CrossSafe",
         ],
     );
-    let fc_strict = dir.open("higgsCombineCrossStrict.MultiDimFit.mH120.root");
-    let fc_safe = dir.open("higgsCombineCrossSafe.MultiDimFit.mH120.root");
+    let fc_strict = dir.open("hepCombineCrossStrict.MultiDimFit.mH120.root");
+    let fc_safe = dir.open("hepCombineCrossSafe.MultiDimFit.mH120.root");
     let r1_strict = column_f64(&fc_strict, "limit", "r1");
     let r1_safe = column_f64(&fc_safe, "limit", "r1");
     let width_strict = (r1_strict[2] - r1_strict[1]).abs();
@@ -561,7 +561,7 @@ lumi           lnN  1.05 1.05
         &["combine", "-M", "FitDiagnostics", nf_s, "-n", "NFStrict"],
     );
     assert!(nf_strict_err.contains("[quirk Q004]"), "{nf_strict_err}");
-    let f_nf_strict = dir.open("fitDiagnosticsNFStrict.root");
+    let f_nf_strict = dir.open("hepFitDiagnosticsNFStrict.root");
     assert!(
         branch_names(&f_nf_strict, "tree_fit_sb").contains(&"bsys".to_string()),
         "strict mode must float [nofloat] nuisance bsys"
@@ -581,7 +581,7 @@ lumi           lnN  1.05 1.05
         ],
     );
     assert!(nf_safe_err.contains("[quirk Q004 (safe)]"), "{nf_safe_err}");
-    let f_nf_safe = dir.open("fitDiagnosticsNFSafe.root");
+    let f_nf_safe = dir.open("hepFitDiagnosticsNFSafe.root");
     assert!(
         !branch_names(&f_nf_safe, "tree_fit_sb").contains(&"bsys".to_string()),
         "safe mode must freeze [nofloat] nuisance bsys"
@@ -621,7 +621,7 @@ flat_u  lnU  -     1.50  -     1.50
         ],
     );
     assert!(lnu_strict_err.contains("[quirk Q005]"), "{lnu_strict_err}");
-    let b_strict = branch_names(&dir.open("fitDiagnosticsLnuStrict.root"), "tree_fit_sb");
+    let b_strict = branch_names(&dir.open("hepFitDiagnosticsLnuStrict.root"), "tree_fit_sb");
     assert!(!b_strict.contains(&"flat_u".to_string()), "strict freezes flat_u: {b_strict:?}");
     assert!(!b_strict.contains(&"lumi".to_string()), "strict freezes lumi: {b_strict:?}");
 
@@ -641,7 +641,7 @@ flat_u  lnU  -     1.50  -     1.50
         ],
     );
     assert!(!lnu_safe_err.contains("[quirk Q005]"), "{lnu_safe_err}");
-    let b_safe = branch_names(&dir.open("fitDiagnosticsLnuSafe.root"), "tree_fit_sb");
+    let b_safe = branch_names(&dir.open("hepFitDiagnosticsLnuSafe.root"), "tree_fit_sb");
     assert!(!b_safe.contains(&"lumi".to_string()), "safe freezes constrained lumi: {b_safe:?}");
     assert!(b_safe.contains(&"flat_u".to_string()), "safe keeps unconstrained lnU floating: {b_safe:?}");
 
@@ -757,8 +757,8 @@ fn q007_multipdf_penalty_and_q006_disjoint_singles() {
     );
     assert!(q7_safe_err.contains("[quirk Q007 (safe)]"), "{q7_safe_err}");
     // Strict retains construction-time penalty (+0.5 higher penalized NLL than safe when b_lam is frozen!)
-    let nll_strict = column_f64(&dir.open("higgsCombineQ7Strict.MultiDimFit.mH120.root"), "limit", "nll")[0];
-    let nll_safe = column_f64(&dir.open("higgsCombineQ7Safe.MultiDimFit.mH120.root"), "limit", "nll")[0];
+    let nll_strict = column_f64(&dir.open("hepCombineQ7Strict.MultiDimFit.mH120.root"), "limit", "nll")[0];
+    let nll_safe = column_f64(&dir.open("hepCombineQ7Safe.MultiDimFit.mH120.root"), "limit", "nll")[0];
     assert!(
         ((nll_strict - nll_safe) - 0.5).abs() < 1e-3,
         "expected strict NLL ({nll_strict}) - safe NLL ({nll_safe}) == 0.5 penalty difference"
@@ -830,8 +830,8 @@ scale   rateParam b1 sig (1.0+5.0*(@0-2.0)*(@0-2.0)-2.95*(@0-2.0)) r
     assert!(bi_strict_err.contains("[quirk Q006]"), "strict must emit Q006:\n{bi_strict_err}");
     assert!(bi_safe_err.contains("[quirk Q006 (safe)]"), "safe must emit Q006 safe notice:\n{bi_safe_err}");
 
-    let r_strict = column_f64(&dir.open("higgsCombineQ6Strict.MultiDimFit.mH120.root"), "limit", "r");
-    let r_safe = column_f64(&dir.open("higgsCombineQ6Safe.MultiDimFit.mH120.root"), "limit", "r");
+    let r_strict = column_f64(&dir.open("hepCombineQ6Strict.MultiDimFit.mH120.root"), "limit", "r");
+    let r_safe = column_f64(&dir.open("hepCombineQ6Safe.MultiDimFit.mH120.root"), "limit", "r");
     // Row 0 = best (~3.0), row 1 = lower 68% crossing: strict reports nearest (> 2.0), safe reports outermost (< 2.0)!
     assert!(
         r_strict[1] > 2.0 && r_safe[1] < 2.0,
@@ -906,7 +906,7 @@ fn boost_prefix_resolution_and_bool_flag_semantics() {
             card_s,
         ],
     );
-    let f = dir.open("higgsCombinePrefixTest.AsymptoticLimits.mH125.root");
+    let f = dir.open("hepCombinePrefixTest.AsymptoticLimits.mH125.root");
     assert_eq!(column_f64(&f, "limit", "limit").len(), 6);
 
     // Method-scoped prefix `--alg` works for BOTH MultiDimFit (`--algo`) and GoodnessOfFit (`--algorithm`)
@@ -923,7 +923,7 @@ fn boost_prefix_resolution_and_bool_flag_semantics() {
             card_s,
         ],
     );
-    assert!(dir.path("higgsCombineAlgMdf.MultiDimFit.mH120.root").is_file());
+    assert!(dir.path("hepCombineAlgMdf.MultiDimFit.mH120.root").is_file());
     run_ok(
         &dir,
         &[
@@ -937,7 +937,7 @@ fn boost_prefix_resolution_and_bool_flag_semantics() {
             card_s,
         ],
     );
-    assert!(dir.path("higgsCombineAlgGof.GoodnessOfFit.mH120.root").is_file());
+    assert!(dir.path("hepCombineAlgGof.GoodnessOfFit.mH120.root").is_file());
 
     // Ambiguous prefixes fail with Boost-style error listing matching candidates
     let (code, _, err_rm) = run_err(&dir, &["combine", "-M", "AsymptoticLimits", "--rM", "2", card_s]);
@@ -1047,7 +1047,7 @@ fn method_filtered_help_and_filename_parity() {
             "QuantDef",
         ],
     );
-    let f_qdef = dir.open("higgsCombineQuantDef.HybridNew.mH120.quant0.500.root");
+    let f_qdef = dir.open("hepCombineQuantDef.HybridNew.mH120.quant0.500.root");
     assert_eq!(column_f64(&f_qdef, "limit", "limit").len(), 1);
 
     // Prefix `--expected 0.16` with explicit seed `-s 77` -> `.77.quant0.160.root`
@@ -1071,7 +1071,7 @@ fn method_filtered_help_and_filename_parity() {
             "QuantSeed",
         ],
     );
-    let f_qseed = dir.open("higgsCombineQuantSeed.HybridNew.mH120.77.quant0.160.root");
+    let f_qseed = dir.open("hepCombineQuantSeed.HybridNew.mH120.77.quant0.160.root");
     let q_col = column_f64(&f_qseed, "limit", "quantileExpected");
     assert!((q_col[0] - 0.16).abs() < 1e-5, "{q_col:?}");
 
@@ -1088,6 +1088,6 @@ fn method_filtered_help_and_filename_parity() {
             "SaveSeed",
         ],
     );
-    let f_save = dir.open("higgsCombineSaveSeed.AsymptoticLimits.mH120.123456.root");
+    let f_save = dir.open("hepCombineSaveSeed.AsymptoticLimits.mH120.123456.root");
     assert_eq!(column_f64(&f_save, "limit", "iSeed")[0], 123456.0);
 }

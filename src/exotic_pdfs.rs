@@ -1323,7 +1323,7 @@ impl SemanticRtdConfig {
         penalty
     }
 
-    /// Format a Combine-style output tag respecting `self.long_name`.
+    /// Format a `hep-combine` output tag respecting `self.long_name`.
     pub fn format_output_tag(
         &self,
         method: &str,
@@ -1332,9 +1332,9 @@ impl SemanticRtdConfig {
         extras: &[(&str, &str)],
     ) -> String {
         let base = if name.is_empty() {
-            format!("higgsCombineTest.{method}.mH{mass}")
+            format!("hepCombineTest.{method}.mH{mass}")
         } else {
-            format!("higgsCombine{name}.{method}.mH{mass}")
+            format!("hepCombine{name}.{method}.mH{mass}")
         };
         if !self.long_name || extras.is_empty() {
             return base;
