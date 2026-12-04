@@ -1539,6 +1539,206 @@ fn parse_decl_pdf(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<(), 
                 per_pdf_corrections,
             }
         }
+        "fft_conv" | "fft_conv_pdf" | "roofftconv" => {
+            let x = req_arg_field(obj, &["x", "observable"], &name, "x", graph)?;
+            let pdf1 = opt_string(obj, "pdf1")?
+                .or_else(|| opt_string(obj, "physics").ok().flatten())
+                .ok_or_else(|| format!("fft_conv pdf '{name}' missing 'pdf1' (or 'physics')"))?;
+            let pdf2 = opt_string(obj, "pdf2")?
+                .or_else(|| opt_string(obj, "resolution").ok().flatten())
+                .ok_or_else(|| format!("fft_conv pdf '{name}' missing 'pdf2' (or 'resolution')"))?;
+            let buffer_fraction = match obj
+                .get("buffer_fraction")
+                .or_else(|| obj.get("buf_frac"))
+            {
+                Some(v) => parse_finite_f64(v, &format!("fft_conv '{name}'.buffer_fraction"))?,
+                None => crate::pdfs::DEFAULT_BUFFER_FRACTION,
+            };
+            let buffer_strategy = match obj
+                .get("buffer_strategy")
+                .or_else(|| obj.get("buf_strat"))
+            {
+                Some(v) => parse_i32(v, &format!("fft_conv '{name}'.buffer_strategy"))?,
+                None => 0,
+            };
+            let n_bins = match obj.get("n_bins").or_else(|| obj.get("bins")) {
+                Some(v) if !v.is_null() => {
+                    let raw = parse_i32(v, &format!("fft_conv '{name}'.n_bins"))?;
+                    let nb = usize::try_from(raw)
+                        .map_err(|_| format!("fft_conv '{name}'.n_bins must be >= 0"))?;
+                    Some(crate::pdfs::normalize_fft_bins(nb)?)
+                }
+                _ => None,
+            };
+            let shift1 = match obj.get("shift1") {
+                Some(v) => parse_finite_f64(v, &format!("fft_conv '{name}'.shift1"))?,
+                None => 0.0,
+            };
+            let shift2 = match obj.get("shift2") {
+                Some(v) => parse_finite_f64(v, &format!("fft_conv '{name}'.shift2"))?,
+                None => 0.0,
+            };
+            let cache_obs = match obj.get("cache_obs") {
+                Some(v) => parse_string_list(v, &format!("fft_conv '{name}'.cache_obs"))?,
+                None => Vec::new(),
+            };
+            RooPdfDef::FftConv {
+                x,
+                pdf1,
+                pdf2,
+                buffer_fraction,
+                buffer_strategy,
+                n_bins,
+                shift1,
+                shift2,
+                cache_obs,
+            }
+        }
+        "fast_vertical_interp_hist_2d" | "fast_vertical_interp_hist_pdf_2d" | "morph_hist_2d" => {
+            let x = req_arg_field(obj, &["x"], &name, "x", graph)?;
+            let y = req_arg_field(obj, &["y"], &name, "y", graph)?;
+            let coefs = match obj.get("coefs").or_else(|| obj.get("coeffs")) {
+                Some(v) => resolve_real_ref_list(v, &format!("{name}_c"), graph)?,
+                None => Vec::new(),
+            };
+            let funcs = match obj.get("funcs").or_else(|| obj.get("pdfs")) {
+                Some(v) => parse_string_list(v, &format!("fast_vertical_interp_hist_2d '{name}'.funcs"))?,
+                None => Vec::new(),
+            };
+            let smooth_region = match obj.get("smooth_region") {
+                Some(v) => parse_finite_f64(
+                    v,
+                    &format!("fast_vertical_interp_hist_2d '{name}'.smooth_region"),
+                )?,
+                None => 1.0,
+            };
+            let smooth_algo = match obj.get("smooth_algo") {
+                Some(v) => parse_i32(
+                    v,
+                    &format!("fast_vertical_interp_hist_2d '{name}'.smooth_algo"),
+                )?,
+                None => 1,
+            };
+            let conditional = match obj.get("conditional") {
+                Some(v) => parse_bool(
+                    v,
+                    &format!("fast_vertical_interp_hist_2d '{name}'.conditional"),
+                )?,
+                None => false,
+            };
+            let inline_x_edges = match obj.get("x_edges") {
+                Some(v) => parse_f64_list(v, &format!("fast_vertical_interp_hist_2d '{name}'.x_edges"))?,
+                None => Vec::new(),
+            };
+            let inline_y_edges = match obj.get("y_edges") {
+                Some(v) => parse_f64_list(v, &format!("fast_vertical_interp_hist_2d '{name}'.y_edges"))?,
+                None => Vec::new(),
+            };
+            let inline_nominal = match obj.get("nominal") {
+                Some(v) => parse_f64_list(v, &format!("fast_vertical_interp_hist_2d '{name}'.nominal"))?,
+                None => Vec::new(),
+            };
+            let parse_nested_f64 = |key: &str| -> Result<Vec<Vec<f64>>, String> {
+                match obj.get(key) {
+                    Some(JsonValue::Array(rows)) => {
+                        let mut out = Vec::with_capacity(rows.len());
+                        for (i, row) in rows.iter().enumerate() {
+                            out.push(parse_f64_list(
+                                row,
+                                &format!("fast_vertical_interp_hist_2d '{name}'.{key}[{i}]"),
+                            )?);
+                        }
+                        Ok(out)
+                    }
+                    None => Ok(Vec::new()),
+                    _ => Err(format!(
+                        "fast_vertical_interp_hist_2d '{name}'.{key} must be an array of float arrays"
+                    )),
+                }
+            };
+            let inline_morph_diffs = parse_nested_f64("morph_diffs")?;
+            let inline_morph_sums = parse_nested_f64("morph_sums")?;
+            RooPdfDef::FastVerticalInterpHistPdf2D {
+                x,
+                y,
+                coefs,
+                funcs,
+                smooth_region,
+                smooth_algo,
+                conditional,
+                inline_x_edges,
+                inline_y_edges,
+                inline_nominal,
+                inline_morph_diffs,
+                inline_morph_sums,
+            }
+        }
+        "mod_z" | "modz" | "roomodz" | "bwz" | "bwz_redux" => {
+            let x = req_arg_field(obj, &["x"], &name, "x", graph)?;
+            let a = req_arg_field(obj, &["a"], &name, "a", graph)?;
+            let opt_arg = |key: &str, graph: &mut RooWorkspaceGraph| -> Result<Option<String>, String> {
+                match obj.get(key) {
+                    Some(v) if !v.is_null() => {
+                        Ok(Some(resolve_real_ref(v, &format!("{name}_{key}"), graph)?))
+                    }
+                    _ => Ok(None),
+                }
+            };
+            let b = opt_arg("b", graph)?;
+            let c = opt_arg("c", graph)?;
+            let m = opt_arg("m", graph)?;
+            let w = opt_arg("w", graph)?;
+            let bern_coeffs = match obj
+                .get("bern_coeffs")
+                .or_else(|| obj.get("coefficients"))
+            {
+                Some(v) => resolve_real_ref_list(v, &format!("{name}_bc"), graph)?,
+                None => Vec::new(),
+            };
+            let xmin = match obj.get("xmin") {
+                Some(v) if !v.is_null() => Some(parse_finite_f64(v, &format!("mod_z '{name}'.xmin"))?),
+                _ => None,
+            };
+            let xmax = match obj.get("xmax") {
+                Some(v) if !v.is_null() => Some(parse_finite_f64(v, &format!("mod_z '{name}'.xmax"))?),
+                _ => None,
+            };
+            RooPdfDef::ModZ {
+                x,
+                a,
+                b,
+                c,
+                m,
+                w,
+                bern_coeffs,
+                xmin,
+                xmax,
+            }
+        }
+        "sum_two_exp" | "sum_two_exp_pdf" | "roosumtwoexp" => {
+            let x = req_arg_field(obj, &["x"], &name, "x", graph)?;
+            let a1 = req_arg_field(obj, &["a1"], &name, "a1", graph)?;
+            let a2 = req_arg_field(obj, &["a2"], &name, "a2", graph)?;
+            let f = req_arg_field(obj, &["f", "frac", "fraction"], &name, "f", graph)?;
+            let m = match obj.get("m") {
+                Some(v) if !v.is_null() => {
+                    Some(resolve_real_ref(v, &format!("{name}_m"), graph)?)
+                }
+                _ => None,
+            };
+            let offset = match obj.get("offset") {
+                Some(v) => parse_bool(v, &format!("sum_two_exp '{name}'.offset"))?,
+                None => true,
+            };
+            RooPdfDef::SumTwoExp {
+                x,
+                a1,
+                a2,
+                f,
+                m,
+                offset,
+            }
+        }
         other => {
             return Err(format!("pdf '{name}': unsupported pdf kind '{other}'"));
         }
@@ -3704,6 +3904,198 @@ fn parse_hs3_distribution(
                 per_pdf_corrections,
             }
         }
+        "fft_conv_dist" => {
+            let x = req_arg_field(obj, &["x", "observable"], &name, "x", graph)?;
+            let pdf1 = opt_string(obj, "pdf1")?
+                .or_else(|| opt_string(obj, "physics").ok().flatten())
+                .ok_or_else(|| format!("HS3 fft_conv_dist '{name}' missing 'pdf1'"))?;
+            let pdf2 = opt_string(obj, "pdf2")?
+                .or_else(|| opt_string(obj, "resolution").ok().flatten())
+                .ok_or_else(|| format!("HS3 fft_conv_dist '{name}' missing 'pdf2'"))?;
+            let buffer_fraction = match obj.get("buffer_fraction") {
+                Some(v) => parse_finite_f64(v, &format!("HS3 fft_conv_dist '{name}'.buffer_fraction"))?,
+                None => crate::pdfs::DEFAULT_BUFFER_FRACTION,
+            };
+            let buffer_strategy = match obj.get("buffer_strategy") {
+                Some(v) => parse_i32(v, &format!("HS3 fft_conv_dist '{name}'.buffer_strategy"))?,
+                None => 0,
+            };
+            let n_bins = match obj.get("n_bins") {
+                Some(v) if !v.is_null() => {
+                    let raw = parse_i32(v, &format!("HS3 fft_conv_dist '{name}'.n_bins"))?;
+                    let nb = usize::try_from(raw)
+                        .map_err(|_| format!("HS3 fft_conv_dist '{name}'.n_bins must be >= 0"))?;
+                    Some(crate::pdfs::normalize_fft_bins(nb)?)
+                }
+                _ => None,
+            };
+            let shift1 = match obj.get("shift1") {
+                Some(v) => parse_finite_f64(v, &format!("HS3 fft_conv_dist '{name}'.shift1"))?,
+                None => 0.0,
+            };
+            let shift2 = match obj.get("shift2") {
+                Some(v) => parse_finite_f64(v, &format!("HS3 fft_conv_dist '{name}'.shift2"))?,
+                None => 0.0,
+            };
+            let cache_obs = match obj.get("cache_obs") {
+                Some(v) => parse_string_list(v, &format!("HS3 fft_conv_dist '{name}'.cache_obs"))?,
+                None => Vec::new(),
+            };
+            RooPdfDef::FftConv {
+                x,
+                pdf1,
+                pdf2,
+                buffer_fraction,
+                buffer_strategy,
+                n_bins,
+                shift1,
+                shift2,
+                cache_obs,
+            }
+        }
+        "fast_vertical_interp_hist_2d_dist" => {
+            let x = req_arg_field(obj, &["x"], &name, "x", graph)?;
+            let y = req_arg_field(obj, &["y"], &name, "y", graph)?;
+            let coefs = match obj.get("coefs").or_else(|| obj.get("coefficients")) {
+                Some(v) => resolve_real_ref_list(v, &format!("{name}_c"), graph)?,
+                None => Vec::new(),
+            };
+            let funcs = match obj.get("funcs").or_else(|| obj.get("pdfs")) {
+                Some(v) => parse_string_list(
+                    v,
+                    &format!("HS3 fast_vertical_interp_hist_2d_dist '{name}'.funcs"),
+                )?,
+                None => Vec::new(),
+            };
+            let smooth_region = match obj.get("smooth_region") {
+                Some(v) => parse_finite_f64(
+                    v,
+                    &format!("HS3 fast_vertical_interp_hist_2d_dist '{name}'.smooth_region"),
+                )?,
+                None => 1.0,
+            };
+            let smooth_algo = match obj.get("smooth_algo") {
+                Some(v) => parse_i32(
+                    v,
+                    &format!("HS3 fast_vertical_interp_hist_2d_dist '{name}'.smooth_algo"),
+                )?,
+                None => 1,
+            };
+            let conditional = match obj.get("conditional") {
+                Some(v) => parse_bool(
+                    v,
+                    &format!("HS3 fast_vertical_interp_hist_2d_dist '{name}'.conditional"),
+                )?,
+                None => false,
+            };
+            let inline_x_edges = match obj.get("x_edges") {
+                Some(v) => parse_f64_list(v, &format!("HS3 '{name}'.x_edges"))?,
+                None => Vec::new(),
+            };
+            let inline_y_edges = match obj.get("y_edges") {
+                Some(v) => parse_f64_list(v, &format!("HS3 '{name}'.y_edges"))?,
+                None => Vec::new(),
+            };
+            let inline_nominal = match obj.get("nominal") {
+                Some(v) => parse_f64_list(v, &format!("HS3 '{name}'.nominal"))?,
+                None => Vec::new(),
+            };
+            let parse_nested_f64 = |key: &str| -> Result<Vec<Vec<f64>>, String> {
+                match obj.get(key) {
+                    Some(JsonValue::Array(rows)) => {
+                        let mut out = Vec::with_capacity(rows.len());
+                        for (i, row) in rows.iter().enumerate() {
+                            out.push(parse_f64_list(row, &format!("HS3 '{name}'.{key}[{i}]"))?);
+                        }
+                        Ok(out)
+                    }
+                    None => Ok(Vec::new()),
+                    _ => Err(format!("HS3 '{name}'.{key} must be an array of float arrays")),
+                }
+            };
+            let inline_morph_diffs = parse_nested_f64("morph_diffs")?;
+            let inline_morph_sums = parse_nested_f64("morph_sums")?;
+            RooPdfDef::FastVerticalInterpHistPdf2D {
+                x,
+                y,
+                coefs,
+                funcs,
+                smooth_region,
+                smooth_algo,
+                conditional,
+                inline_x_edges,
+                inline_y_edges,
+                inline_nominal,
+                inline_morph_diffs,
+                inline_morph_sums,
+            }
+        }
+        "mod_z_dist" => {
+            let x = req_arg_field(obj, &["x"], &name, "x", graph)?;
+            let a = req_arg_field(obj, &["a"], &name, "a", graph)?;
+            let opt_arg = |key: &str, graph: &mut RooWorkspaceGraph| -> Result<Option<String>, String> {
+                match obj.get(key) {
+                    Some(v) if !v.is_null() => {
+                        Ok(Some(resolve_real_ref(v, &format!("{name}_{key}"), graph)?))
+                    }
+                    _ => Ok(None),
+                }
+            };
+            let b = opt_arg("b", graph)?;
+            let c = opt_arg("c", graph)?;
+            let m = opt_arg("m", graph)?;
+            let w = opt_arg("w", graph)?;
+            let bern_coeffs = match obj
+                .get("bern_coeffs")
+                .or_else(|| obj.get("coefficients"))
+            {
+                Some(v) => resolve_real_ref_list(v, &format!("{name}_bc"), graph)?,
+                None => Vec::new(),
+            };
+            let xmin = match obj.get("xmin") {
+                Some(v) if !v.is_null() => Some(parse_finite_f64(v, &format!("HS3 mod_z_dist '{name}'.xmin"))?),
+                _ => None,
+            };
+            let xmax = match obj.get("xmax") {
+                Some(v) if !v.is_null() => Some(parse_finite_f64(v, &format!("HS3 mod_z_dist '{name}'.xmax"))?),
+                _ => None,
+            };
+            RooPdfDef::ModZ {
+                x,
+                a,
+                b,
+                c,
+                m,
+                w,
+                bern_coeffs,
+                xmin,
+                xmax,
+            }
+        }
+        "sum_two_exp_dist" => {
+            let x = req_arg_field(obj, &["x"], &name, "x", graph)?;
+            let a1 = req_arg_field(obj, &["a1"], &name, "a1", graph)?;
+            let a2 = req_arg_field(obj, &["a2"], &name, "a2", graph)?;
+            let f = req_arg_field(obj, &["f", "fraction"], &name, "f", graph)?;
+            let m = match obj.get("m") {
+                Some(v) if !v.is_null() => {
+                    Some(resolve_real_ref(v, &format!("{name}_m"), graph)?)
+                }
+                _ => None,
+            };
+            let offset = match obj.get("offset") {
+                Some(v) => parse_bool(v, &format!("HS3 sum_two_exp_dist '{name}'.offset"))?,
+                None => true,
+            };
+            RooPdfDef::SumTwoExp {
+                x,
+                a1,
+                a2,
+                f,
+                m,
+                offset,
+            }
+        }
         "unsupported_dist" => {
             let class_name = req_nonempty_string(
                 obj,
@@ -4884,6 +5276,156 @@ fn export_hs3_pdf(name: &str, pdef: &RooPdfDef) -> Result<JsonValue, String> {
             o.insert("extended".to_string(), JsonValue::Bool(*extended));
             o.insert("do_floor".to_string(), JsonValue::Bool(*do_floor));
         }
+        RooPdfDef::FftConv {
+            x,
+            pdf1,
+            pdf2,
+            buffer_fraction,
+            buffer_strategy,
+            n_bins,
+            shift1,
+            shift2,
+            cache_obs,
+        } => {
+            o.insert(
+                "type".to_string(),
+                JsonValue::String("fft_conv_dist".to_string()),
+            );
+            o.insert("x".to_string(), JsonValue::String(x.clone()));
+            o.insert("pdf1".to_string(), JsonValue::String(pdf1.clone()));
+            o.insert("pdf2".to_string(), JsonValue::String(pdf2.clone()));
+            o.insert(
+                "buffer_fraction".to_string(),
+                json_f64(*buffer_fraction)?,
+            );
+            if *buffer_strategy != 0 {
+                o.insert(
+                    "buffer_strategy".to_string(),
+                    JsonValue::Number(serde_json::Number::from(*buffer_strategy)),
+                );
+            }
+            if let Some(nb) = n_bins {
+                o.insert(
+                    "n_bins".to_string(),
+                    JsonValue::Number(serde_json::Number::from(*nb as u64)),
+                );
+            }
+            if *shift1 != 0.0 {
+                o.insert("shift1".to_string(), json_f64(*shift1)?);
+            }
+            if *shift2 != 0.0 {
+                o.insert("shift2".to_string(), json_f64(*shift2)?);
+            }
+            if !cache_obs.is_empty() {
+                o.insert("cache_obs".to_string(), json_string_vec(cache_obs));
+            }
+        }
+        RooPdfDef::FastVerticalInterpHistPdf2D {
+            x,
+            y,
+            coefs,
+            funcs,
+            smooth_region,
+            smooth_algo,
+            conditional,
+            inline_x_edges,
+            inline_y_edges,
+            inline_nominal,
+            inline_morph_diffs,
+            inline_morph_sums,
+        } => {
+            o.insert(
+                "type".to_string(),
+                JsonValue::String("fast_vertical_interp_hist_2d_dist".to_string()),
+            );
+            o.insert("x".to_string(), JsonValue::String(x.clone()));
+            o.insert("y".to_string(), JsonValue::String(y.clone()));
+            o.insert("coefs".to_string(), json_string_vec(coefs));
+            if !funcs.is_empty() {
+                o.insert("funcs".to_string(), json_string_vec(funcs));
+            }
+            o.insert("smooth_region".to_string(), json_f64(*smooth_region)?);
+            o.insert(
+                "smooth_algo".to_string(),
+                JsonValue::Number(serde_json::Number::from(*smooth_algo)),
+            );
+            o.insert("conditional".to_string(), JsonValue::Bool(*conditional));
+            if !inline_nominal.is_empty() {
+                o.insert("x_edges".to_string(), json_f64_vec(inline_x_edges)?);
+                o.insert("y_edges".to_string(), json_f64_vec(inline_y_edges)?);
+                o.insert("nominal".to_string(), json_f64_vec(inline_nominal)?);
+                let mut diffs_arr = Vec::with_capacity(inline_morph_diffs.len());
+                for d in inline_morph_diffs {
+                    diffs_arr.push(json_f64_vec(d)?);
+                }
+                let mut sums_arr = Vec::with_capacity(inline_morph_sums.len());
+                for s in inline_morph_sums {
+                    sums_arr.push(json_f64_vec(s)?);
+                }
+                o.insert("morph_diffs".to_string(), JsonValue::Array(diffs_arr));
+                o.insert("morph_sums".to_string(), JsonValue::Array(sums_arr));
+            }
+        }
+        RooPdfDef::ModZ {
+            x,
+            a,
+            b,
+            c,
+            m,
+            w,
+            bern_coeffs,
+            xmin,
+            xmax,
+        } => {
+            o.insert(
+                "type".to_string(),
+                JsonValue::String("mod_z_dist".to_string()),
+            );
+            o.insert("x".to_string(), JsonValue::String(x.clone()));
+            o.insert("a".to_string(), JsonValue::String(a.clone()));
+            if let Some(bv) = b {
+                o.insert("b".to_string(), JsonValue::String(bv.clone()));
+            }
+            if let Some(cv) = c {
+                o.insert("c".to_string(), JsonValue::String(cv.clone()));
+            }
+            if let Some(mv) = m {
+                o.insert("m".to_string(), JsonValue::String(mv.clone()));
+            }
+            if let Some(wv) = w {
+                o.insert("w".to_string(), JsonValue::String(wv.clone()));
+            }
+            if !bern_coeffs.is_empty() {
+                o.insert("bern_coeffs".to_string(), json_string_vec(bern_coeffs));
+            }
+            if let Some(lo) = xmin {
+                o.insert("xmin".to_string(), json_f64(*lo)?);
+            }
+            if let Some(hi) = xmax {
+                o.insert("xmax".to_string(), json_f64(*hi)?);
+            }
+        }
+        RooPdfDef::SumTwoExp {
+            x,
+            a1,
+            a2,
+            f,
+            m,
+            offset,
+        } => {
+            o.insert(
+                "type".to_string(),
+                JsonValue::String("sum_two_exp_dist".to_string()),
+            );
+            o.insert("x".to_string(), JsonValue::String(x.clone()));
+            o.insert("a1".to_string(), JsonValue::String(a1.clone()));
+            o.insert("a2".to_string(), JsonValue::String(a2.clone()));
+            o.insert("f".to_string(), JsonValue::String(f.clone()));
+            if let Some(mv) = m {
+                o.insert("m".to_string(), JsonValue::String(mv.clone()));
+            }
+            o.insert("offset".to_string(), JsonValue::Bool(*offset));
+        }
         RooPdfDef::Unsupported {
             class_name,
             servers,
@@ -5594,6 +6136,122 @@ pub fn validate_workspace(graph: &RooWorkspaceGraph) -> Result<(), String> {
                     check_real(pname, "coeffs", c)?;
                 }
             }
+            RooPdfDef::FftConv {
+                x,
+                pdf1,
+                pdf2,
+                buffer_fraction,
+                n_bins,
+                shift1,
+                shift2,
+                cache_obs,
+                ..
+            } => {
+                check_real(pname, "x", x)?;
+                check_pdf(pname, "pdf1", pdf1)?;
+                check_pdf(pname, "pdf2", pdf2)?;
+                for co in cache_obs {
+                    check_real(pname, "cache_obs", co)?;
+                }
+                if !buffer_fraction.is_finite()
+                    || *buffer_fraction < 0.0
+                    || *buffer_fraction > crate::pdfs::MAX_BUFFER_FRACTION
+                {
+                    return Err(format!(
+                        "fft_conv pdf '{pname}': invalid buffer_fraction {buffer_fraction}"
+                    ));
+                }
+                if !shift1.is_finite() || !shift2.is_finite() {
+                    return Err(format!(
+                        "fft_conv pdf '{pname}': non-finite shifts ({shift1}, {shift2})"
+                    ));
+                }
+                if let Some(nb) = n_bins {
+                    let _ = crate::pdfs::normalize_fft_bins(*nb)?;
+                }
+            }
+            RooPdfDef::FastVerticalInterpHistPdf2D {
+                x,
+                y,
+                coefs,
+                funcs,
+                smooth_region,
+                inline_x_edges,
+                inline_y_edges,
+                inline_nominal,
+                ..
+            } => {
+                check_real(pname, "x", x)?;
+                check_real(pname, "y", y)?;
+                for c in coefs {
+                    check_real(pname, "coefs", c)?;
+                }
+                if !smooth_region.is_finite() {
+                    return Err(format!(
+                        "fast_vertical_interp_hist_2d '{pname}': non-finite smooth_region"
+                    ));
+                }
+                if !inline_nominal.is_empty() {
+                    validate_strictly_increasing(
+                        inline_x_edges,
+                        &format!("fast_vertical_interp_hist_2d '{pname}'.x_edges"),
+                    )?;
+                    validate_strictly_increasing(
+                        inline_y_edges,
+                        &format!("fast_vertical_interp_hist_2d '{pname}'.y_edges"),
+                    )?;
+                } else {
+                    if funcs.len() != 2 * coefs.len() + 1 {
+                        return Err(format!(
+                            "fast_vertical_interp_hist_2d '{pname}': funcs length ({}) != 1 + 2 * coefs ({})",
+                            funcs.len(),
+                            2 * coefs.len() + 1
+                        ));
+                    }
+                    for f in funcs {
+                        check_pdf(pname, "funcs", f)?;
+                    }
+                }
+            }
+            RooPdfDef::ModZ {
+                x,
+                a,
+                b,
+                c,
+                m,
+                w,
+                bern_coeffs,
+                ..
+            } => {
+                check_real(pname, "x", x)?;
+                check_real(pname, "a", a)?;
+                if let Some(bv) = b {
+                    check_real(pname, "b", bv)?;
+                }
+                if let Some(cv) = c {
+                    check_real(pname, "c", cv)?;
+                }
+                if let Some(mv) = m {
+                    check_real(pname, "m", mv)?;
+                }
+                if let Some(wv) = w {
+                    check_real(pname, "w", wv)?;
+                }
+                for bc in bern_coeffs {
+                    check_real(pname, "bern_coeffs", bc)?;
+                }
+            }
+            RooPdfDef::SumTwoExp {
+                x, a1, a2, f, m, ..
+            } => {
+                check_real(pname, "x", x)?;
+                check_real(pname, "a1", a1)?;
+                check_real(pname, "a2", a2)?;
+                check_real(pname, "f", f)?;
+                if let Some(mv) = m {
+                    check_real(pname, "m", mv)?;
+                }
+            }
             RooPdfDef::Unsupported { .. } => {}
         }
     }
@@ -5748,6 +6406,10 @@ fn pdf_children(pdef: &RooPdfDef) -> Vec<&str> {
             channel_pdfs.iter().map(|(_, p)| p.as_str()).collect()
         }
         RooPdfDef::RealSumPdf { funcs, .. } => funcs.iter().map(String::as_str).collect(),
+        RooPdfDef::FftConv { pdf1, pdf2, .. } => vec![pdf1.as_str(), pdf2.as_str()],
+        RooPdfDef::FastVerticalInterpHistPdf2D { funcs, .. } => {
+            funcs.iter().map(String::as_str).collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -6316,6 +6978,52 @@ fn describe_pdf(pdef: &RooPdfDef) -> String {
             funcs.join(", "),
             coeffs.join(", ")
         ),
+        RooPdfDef::FftConv {
+            x,
+            pdf1,
+            pdf2,
+            buffer_fraction,
+            n_bins,
+            ..
+        } => format!(
+            "FftConv(x={x}, pdf1={pdf1}, pdf2={pdf2}, bufFrac={buffer_fraction}, nBins={:?})",
+            n_bins
+        ),
+        RooPdfDef::FastVerticalInterpHistPdf2D {
+            x,
+            y,
+            coefs,
+            funcs,
+            smooth_region,
+            smooth_algo,
+            conditional,
+            ..
+        } => format!(
+            "FastVerticalInterpHistPdf2D(x={x}, y={y}, morphs={}, funcs={}, smooth={smooth_region}, algo={smooth_algo}, cond={conditional})",
+            coefs.len(),
+            funcs.len()
+        ),
+        RooPdfDef::ModZ {
+            x,
+            a,
+            b,
+            c,
+            bern_coeffs,
+            ..
+        } => format!(
+            "ModZ(x={x}, a={a}, b={:?}, c={:?}, bern={})",
+            b,
+            c,
+            bern_coeffs.len()
+        ),
+        RooPdfDef::SumTwoExp {
+            x,
+            a1,
+            a2,
+            f,
+            offset,
+            ..
+        } => format!("SumTwoExp(x={x}, a1={a1}, a2={a2}, f={f}, offset={offset})"),
         RooPdfDef::Unsupported {
             class_name,
             servers,
