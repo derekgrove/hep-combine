@@ -1,6 +1,6 @@
 [package]
 name = "combine-fit"
-version = "1.0.0"
+version = "1.0.1"
 description = "Read a CMS Combine datacard and fit it: the same likelihood as Combine (asymmetric log-normals, rateParams, autoMCStats), with every step visible"
 keywords = ["cms", "combine", "datacard", "likelihood", "hep"]
 categories = ["science", "mathematics", "command-line-utilities"]
@@ -42,3 +42,10 @@ opt-level = 2
 # The tests fit 456-bin cards hundreds of times (when those cards are on the machine): optimized.
 [profile.test]
 opt-level = 2
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }

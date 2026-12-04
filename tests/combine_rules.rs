@@ -250,7 +250,17 @@ fn a_hessian_without_an_inverse_still_gives_the_yields_their_errors() {
     let m = model("zero_obs", text);
     let fs = fit(&m, &[], None, &quiet).unwrap();
     assert_eq!(fs.at_bound, ["r"]);
-    assert!(fs.covariance.iter().any(|v| !v.is_finite()), "the whole Hessian has an inverse: {}", fs.covariance);
+    // EXT-16: full Hessian is singular (zero curvature along bound-held r), so fit() inverts only the free block
+    // and zeroes held rows/cols instead of returning NaN covariance for free parameters like bnorm.
+    assert!(
+        fs.covariance.iter().all(|v| v.is_finite()),
+        "free-block inverse must stay finite: {}",
+        fs.covariance
+    );
+    let r_i = fs.names.iter().position(|n| n == "r").unwrap();
+    let b_i = fs.names.iter().position(|n| n == "bnorm").unwrap();
+    assert_eq!(fs.covariance[(r_i, r_i)], 0.0);
+    assert!(fs.covariance[(b_i, b_i)] > 0.0);
     let d = fit_diagnostics_with(&m, 20_000, 123456, false, false, &quiet).unwrap();
     let (s, b) = (&d.fit_s.as_ref().unwrap().yields, &d.fit_b.yields);
     for (bin, (value, error)) in [(0usize, (0.44736, 0.103)), (1, (43.218, 3.48))] {

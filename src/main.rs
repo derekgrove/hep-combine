@@ -1523,53 +1523,52 @@ fn format_zscores_table(
         .filter(|(i, _)| diag.masked_bins.get(*i).copied().unwrap_or(false))
         .map(|(_, name)| name.as_str())
         .collect();
-    let mut unmasked_rows = Vec::new();
-    let mut masked_rows = Vec::new();
-    for r in &z.rows {
-        if masked_set.contains(r.bin.as_str()) {
-            masked_rows.push(r);
-        } else {
-            unmasked_rows.push(r);
-        }
-    }
+    let unmasked_rows: Vec<&combine_fit::zscore::ZRow> = z
+        .rows
+        .iter()
+        .filter(|r| !masked_set.contains(r.bin.as_str()))
+        .collect();
+    let masked_entries: Vec<(&str, f64, f64)> = diag
+        .bins
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| diag.masked_bins.get(*i).copied().unwrap_or(false))
+        .map(|(i, name)| {
+            let [b, b_err] = diag.fit_b.yields.bins[i].total_background;
+            (name.as_str(), b, b_err)
+        })
+        .collect();
     let unmasked_chi2: f64 = unmasked_rows.iter().map(|r| r.sat_chi2).sum();
     let unmasked_count = unmasked_rows.len();
-    let masked_count = masked_rows.len();
+    let masked_count = masked_entries.len();
 
-    let mut ordered = Vec::with_capacity(z.rows.len());
-    ordered.extend(unmasked_rows.into_iter().map(|r| (r, false)));
-    ordered.extend(masked_rows.into_iter().map(|r| (r, true)));
-
+    let total_rows = unmasked_count + masked_count;
+    let shown = top.unwrap_or(total_rows).min(total_rows);
     let mut lines = vec![format!(
         "{:>4} {:55} {:>7} {:>10} {:>9} {:>7} {:>9}",
         "rank", "bin", "n", "b", "b err", "z", "sat chi2"
     )];
-    let shown = top.unwrap_or(ordered.len()).min(ordered.len());
-    for (i, (r, is_masked)) in ordered[..shown].iter().enumerate() {
-        if *is_masked {
-            let label = format!("{} [MASKED]", r.bin);
-            lines.push(format!(
-                "{:4} {:55} {:>7} {:10.3} {:9.3} {:>7} {:>9}",
-                i + 1,
-                label,
-                "-",
-                r.b,
-                r.b_err,
-                "-",
-                "-"
-            ));
-        } else {
-            lines.push(format!(
-                "{:4} {:55} {:7.0} {:10.3} {:9.3} {:+7.2} {:9.3}",
-                i + 1,
-                r.bin,
-                r.n,
-                r.b,
-                r.b_err,
-                r.z,
-                r.sat_chi2
-            ));
+    let mut rank = 0usize;
+    for r in &unmasked_rows {
+        if rank >= shown {
+            break;
         }
+        rank += 1;
+        lines.push(format!(
+            "{:4} {:55} {:7.0} {:10.3} {:9.3} {:+7.2} {:9.3}",
+            rank, r.bin, r.n, r.b, r.b_err, r.z, r.sat_chi2
+        ));
+    }
+    for (bin_name, b, b_err) in &masked_entries {
+        if rank >= shown {
+            break;
+        }
+        rank += 1;
+        let label = format!("{bin_name} [MASKED]");
+        lines.push(format!(
+            "{:4} {:55} {:>7} {:10.3} {:9.3} {:>7} {:>9}",
+            rank, label, "-", b, b_err, "-", "-"
+        ));
     }
     lines.push(format!(
         "saturated chi-square total {:.2} over {} unmasked bins ({} masked bin(s) excluded)",
