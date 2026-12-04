@@ -13,16 +13,17 @@ use crate::parametric::{
     BinnedParametricData, ParamComponent, ParametricChannel, ParametricModel, UnbinnedDataset,
 };
 use crate::pdfs::{
-    AddMode, AddPdf, Argus, Bernstein, BifurGauss, BreitWigner, Chebychev, CrystalBall, Dijet,
-    DoubleCrystalBall, Exponential, Gamma, Gaussian, GenericArg, GenericPdf, HistInterpolation,
-    HistPdf, Landau, Laurent, ParamRef, ParametricHistPdf, ParametricShapeBinPdf, Pdf, Poisson,
-    PowerLaw, ProdFactor, ProdPdf, Spline1DCurve, SumExp, Uniform, VarBinding, VerticalMorphBin,
-    Voigtian,
+    normalize_fft_bins, AddMode, AddPdf, Argus, Bernstein, BifurGauss, BreitWigner, BufferStrategy,
+    Chebychev, CrystalBall, Dijet, DoubleCrystalBall, Exponential, FastVerticalInterpHist2DPdf,
+    FftConvPdf, Gamma, Gaussian, GenericArg, GenericPdf, HistInterpolation, HistPdf, Landau,
+    Laurent, ModZPdf, ParamRef, ParametricHistPdf, ParametricShapeBinPdf, Pdf, Poisson, PowerLaw,
+    ProdFactor, ProdPdf, Spline1DCurve, SumExp, SumTwoExpPdf, Uniform, VarBinding,
+    VerticalMorphBin, Voigtian, DEFAULT_FFT_BINS,
 };
 use crate::workspace::declarative::load_workspace_any;
 use crate::workspace::graph::{
     RooDataHistDef, RooDataSetDef, RooFuncDef, RooModelConfigDef, RooPdfDef, RooVarDef,
-    RooWorkspaceGraph,
+    RooWorkspaceGraph, MAX_2D_TEMPLATE_BINS,
 };
 use crate::workspace::read_rooworkspace;
 
@@ -1234,6 +1235,15 @@ fn collect_child_pdf_names(def: &RooPdfDef, out: &mut HashSet<String>) {
                 out.insert(p.clone());
             }
         }
+        RooPdfDef::FftConv { pdf1, pdf2, .. } => {
+            out.insert(pdf1.clone());
+            out.insert(pdf2.clone());
+        }
+        RooPdfDef::FastVerticalInterpHistPdf2D { funcs, .. } => {
+            for f in funcs {
+                out.insert(f.clone());
+            }
+        }
         _ => {}
     }
 }
@@ -1400,8 +1410,28 @@ fn collect_pdf_obs_candidates(
         | RooPdfDef::BifurGauss { x, .. }
         | RooPdfDef::Gamma { x, .. }
         | RooPdfDef::Poisson { x, .. }
-        | RooPdfDef::ParametricHist { x, .. } => {
+        | RooPdfDef::ParametricHist { x, .. }
+        | RooPdfDef::ModZ { x, .. }
+        | RooPdfDef::SumTwoExp { x, .. } => {
             obs.insert(x.clone());
+        }
+        RooPdfDef::FftConv {
+            x,
+            pdf1,
+            pdf2,
+            cache_obs,
+            ..
+        } => {
+            obs.insert(x.clone());
+            for c in cache_obs {
+                obs.insert(c.clone());
+            }
+            collect_pdf_obs_candidates(graph, pdf1, obs, sim_cat, visited);
+            collect_pdf_obs_candidates(graph, pdf2, obs, sim_cat, visited);
+        }
+        RooPdfDef::FastVerticalInterpHistPdf2D { x, y, .. } => {
+            obs.insert(x.clone());
+            obs.insert(y.clone());
         }
         RooPdfDef::GenericPdf { dependents, .. } => {
             for d in dependents {
@@ -1682,6 +1712,61 @@ fn collect_used_observables(
                 } else {
                     check_real(f, out, visited_funcs);
                 }
+            }
+        }
+        RooPdfDef::FftConv {
+            x,
+            pdf1,
+            pdf2,
+            cache_obs,
+            ..
+        } => {
+            check_real(x, out, visited_funcs);
+            for c in cache_obs {
+                check_real(c, out, visited_funcs);
+            }
+            collect_used_observables(graph, pdf1, candidate_obs, out, visited_pdfs, visited_funcs);
+            collect_used_observables(graph, pdf2, candidate_obs, out, visited_pdfs, visited_funcs);
+        }
+        RooPdfDef::FastVerticalInterpHistPdf2D {
+            x, y, coefs, funcs, ..
+        } => {
+            check_real(x, out, visited_funcs);
+            check_real(y, out, visited_funcs);
+            for c in coefs {
+                check_real(c, out, visited_funcs);
+            }
+            for f in funcs {
+                collect_used_observables(graph, f, candidate_obs, out, visited_pdfs, visited_funcs);
+            }
+        }
+        RooPdfDef::ModZ {
+            x,
+            a,
+            b,
+            c,
+            m,
+            w,
+            bern_coeffs,
+            ..
+        } => {
+            check_real(x, out, visited_funcs);
+            check_real(a, out, visited_funcs);
+            for opt in [b, c, m, w].into_iter().flatten() {
+                check_real(opt, out, visited_funcs);
+            }
+            for bc in bern_coeffs {
+                check_real(bc, out, visited_funcs);
+            }
+        }
+        RooPdfDef::SumTwoExp {
+            x, a1, a2, f, m, ..
+        } => {
+            for s in [x, a1, a2, f] {
+                check_real(s, out, visited_funcs);
+            }
+            if let Some(mv) = m {
+                check_real(mv, out, visited_funcs);
             }
         }
         RooPdfDef::Unsupported { servers, .. } => {
@@ -4301,6 +4386,127 @@ impl<'a> LowerCtx<'a> {
                     self.lower_real_sum_pdf(pdf_name, funcs, coeffs, *extended, *do_floor, obs_ctx)?;
                 Ok(pdf)
             }
+            RooPdfDef::FftConv {
+                x,
+                pdf1,
+                pdf2,
+                buffer_fraction,
+                buffer_strategy,
+                n_bins,
+                shift1,
+                shift2,
+                ..
+            } => {
+                let obs_idx = self.obs_idx_of(x, obs_ctx, pdf_name)?;
+                let phys = self.lower_pdf_node(pdf1, obs_ctx, visiting_pdfs)?;
+                let res = self.lower_pdf_node(pdf2, obs_ctx, visiting_pdfs)?;
+                let resolved_bins = match n_bins {
+                    Some(req) => normalize_fft_bins(*req)?,
+                    None => DEFAULT_FFT_BINS,
+                };
+                let mut fc = FftConvPdf::new(obs_idx, phys, res)
+                    .with_buffer_fraction(*buffer_fraction)
+                    .with_n_bins(resolved_bins)
+                    .with_buffer_strategy(BufferStrategy::from_i32(*buffer_strategy))
+                    .with_shifts(*shift1, *shift2);
+                if let Some(&(lo, hi)) = obs_ctx.obs_bounds.get(obs_idx) {
+                    fc = fc.with_norm_domain(lo, hi);
+                }
+                fc.validate()?;
+                Ok(Pdf::FftConv(Box::new(fc)))
+            }
+            RooPdfDef::FastVerticalInterpHistPdf2D {
+                x,
+                y,
+                coefs,
+                funcs,
+                smooth_region,
+                smooth_algo,
+                conditional,
+                inline_x_edges,
+                inline_y_edges,
+                inline_nominal,
+                inline_morph_diffs,
+                inline_morph_sums,
+            } => self.lower_fast_vertical_interp_2d(
+                pdf_name,
+                x,
+                y,
+                coefs,
+                funcs,
+                *smooth_region,
+                *smooth_algo,
+                *conditional,
+                inline_x_edges,
+                inline_y_edges,
+                inline_nominal,
+                inline_morph_diffs,
+                inline_morph_sums,
+                obs_ctx,
+                visiting_pdfs,
+            ),
+            RooPdfDef::ModZ {
+                x,
+                a,
+                b,
+                c,
+                m,
+                w,
+                bern_coeffs,
+                xmin,
+                xmax,
+            } => {
+                let obs_idx = self.obs_idx_of(x, obs_ctx, pdf_name)?;
+                let a_ref = self.resolve_param_ref(a, obs_ctx, &mut vf)?;
+                let b_ref = match b {
+                    Some(s) => self.resolve_param_ref(s, obs_ctx, &mut vf)?,
+                    None => ParamRef::Const(0.0),
+                };
+                let c_ref = match c {
+                    Some(s) => self.resolve_param_ref(s, obs_ctx, &mut vf)?,
+                    None => ParamRef::Const(2.0),
+                };
+                let m_ref = match m {
+                    Some(s) => self.resolve_param_ref(s, obs_ctx, &mut vf)?,
+                    None => ParamRef::Const(91.2),
+                };
+                let w_ref = match w {
+                    Some(s) => self.resolve_param_ref(s, obs_ctx, &mut vf)?,
+                    None => ParamRef::Const(2.5),
+                };
+                let mut bc_refs = Vec::with_capacity(bern_coeffs.len());
+                for bc in bern_coeffs {
+                    bc_refs.push(self.resolve_param_ref(bc, obs_ctx, &mut vf)?);
+                }
+                let dom_bounds = obs_ctx.obs_bounds.get(obs_idx).copied();
+                let lo = xmin.or_else(|| dom_bounds.map(|d| d.0));
+                let hi = xmax.or_else(|| dom_bounds.map(|d| d.1));
+                Ok(Pdf::ModZ(ModZPdf {
+                    obs_idx,
+                    a: a_ref,
+                    b: b_ref,
+                    c: c_ref,
+                    m: m_ref,
+                    w: w_ref,
+                    bern_coeffs: bc_refs,
+                    xmin: lo,
+                    xmax: hi,
+                }))
+            }
+            RooPdfDef::SumTwoExp { x, a1, a2, f, .. } => {
+                let obs_idx = self.obs_idx_of(x, obs_ctx, pdf_name)?;
+                let a1_ref = self.resolve_param_ref(a1, obs_ctx, &mut vf)?;
+                let a2_ref = self.resolve_param_ref(a2, obs_ctx, &mut vf)?;
+                let f_ref = self.resolve_param_ref(f, obs_ctx, &mut vf)?;
+                let norm_domain = obs_ctx.obs_bounds.get(obs_idx).copied();
+                Ok(Pdf::SumTwoExp(SumTwoExpPdf {
+                    obs_idx,
+                    a1: a1_ref,
+                    a2: a2_ref,
+                    f: f_ref,
+                    norm_domain,
+                }))
+            }
             RooPdfDef::Simultaneous { .. } => Err(format!(
                 "nested RooSimultaneous '{pdf_name}' inside a channel PDF is not supported"
             )),
@@ -4317,6 +4523,239 @@ impl<'a> LowerCtx<'a> {
     // -------------------------------------------------------------------------
     // Binned Template & CMS autoMCStats Lowering Helpers
     // -------------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_fast_vertical_interp_2d(
+        &mut self,
+        pdf_name: &str,
+        x: &str,
+        y: &str,
+        coefs: &[String],
+        funcs: &[String],
+        smooth_region: f64,
+        smooth_algo: i32,
+        conditional: bool,
+        inline_x_edges: &[f64],
+        inline_y_edges: &[f64],
+        inline_nominal: &[f64],
+        inline_morph_diffs: &[Vec<f64>],
+        inline_morph_sums: &[Vec<f64>],
+        obs_ctx: &ChannelObsContext,
+        visiting_pdfs: &mut Vec<String>,
+    ) -> Result<Pdf, String> {
+        let obs_x = self.obs_idx_of(x, obs_ctx, pdf_name)?;
+        let obs_y = self.obs_idx_of(y, obs_ctx, pdf_name)?;
+        let mut vf = Vec::new();
+        let mut morph_params = Vec::with_capacity(coefs.len());
+        for c in coefs {
+            morph_params.push(self.resolve_param_ref(c, obs_ctx, &mut vf)?);
+        }
+
+        // Case A: Inline serialized 2D template (`FastVerticalInterpHistPdf2D2` or declarative).
+        if !inline_nominal.is_empty() {
+            if inline_x_edges.len() < 2 || inline_y_edges.len() < 2 {
+                return Err(format!(
+                    "FastVerticalInterpHistPdf2D '{pdf_name}' inline template requires >= 2 x_edges and y_edges"
+                ));
+            }
+            let nx = inline_x_edges.len() - 1;
+            let ny = inline_y_edges.len() - 1;
+            let n_bins = nx
+                .checked_mul(ny)
+                .ok_or_else(|| format!("FastVerticalInterpHistPdf2D '{pdf_name}' bin count overflow"))?;
+            if n_bins > MAX_2D_TEMPLATE_BINS {
+                return Err(format!(
+                    "FastVerticalInterpHistPdf2D '{pdf_name}' 2D bin count {n_bins} exceeds limit {MAX_2D_TEMPLATE_BINS}"
+                ));
+            }
+            let pdf = FastVerticalInterpHist2DPdf {
+                obs_x,
+                obs_y,
+                x_edges: inline_x_edges.to_vec(),
+                y_edges: inline_y_edges.to_vec(),
+                nominal: inline_nominal.to_vec(),
+                morph_params,
+                morph_diffs: inline_morph_diffs.to_vec(),
+                morph_sums: inline_morph_sums.to_vec(),
+                smooth_region,
+                smooth_algo,
+                conditional,
+                min_bin_density: 1e-9,
+            };
+            pdf.validate()?;
+            return Ok(Pdf::FastVerticalInterpHist2D(pdf));
+        }
+
+        // Case B: Component PDFs in `_funcList` (`[nom, up_0, dn_0, ...]`).
+        let expected_funcs = coefs
+            .len()
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(1))
+            .ok_or_else(|| format!("FastVerticalInterpHistPdf2D '{pdf_name}' func count overflow"))?;
+        if funcs.len() != expected_funcs {
+            return Err(format!(
+                "FastVerticalInterpHistPdf2D '{pdf_name}': _funcList length ({}) != 1 + 2 * _coefList length ({expected_funcs})",
+                funcs.len()
+            ));
+        }
+
+        let (x_edges, y_edges, nom_dens) =
+            self.extract_2d_template_densities(pdf_name, &funcs[0], x, y, obs_ctx, visiting_pdfs)?;
+        let nx = x_edges.len() - 1;
+        let ny = y_edges.len() - 1;
+        let mut morph_up_dn = Vec::with_capacity(coefs.len());
+        for k in 0..coefs.len() {
+            let (ux, uy, up_dens) = self.extract_2d_template_densities(
+                pdf_name,
+                &funcs[2 * k + 1],
+                x,
+                y,
+                obs_ctx,
+                visiting_pdfs,
+            )?;
+            let (dx_e, dy_e, dn_dens) = self.extract_2d_template_densities(
+                pdf_name,
+                &funcs[2 * k + 2],
+                x,
+                y,
+                obs_ctx,
+                visiting_pdfs,
+            )?;
+            if ux.len() != nx + 1
+                || uy.len() != ny + 1
+                || dx_e.len() != nx + 1
+                || dy_e.len() != ny + 1
+            {
+                return Err(format!(
+                    "FastVerticalInterpHistPdf2D '{pdf_name}' morph {k} template binning ({}x{} / {}x{}) does not match nominal ({nx}x{ny})",
+                    ux.len().saturating_sub(1),
+                    uy.len().saturating_sub(1),
+                    dx_e.len().saturating_sub(1),
+                    dy_e.len().saturating_sub(1),
+                ));
+            }
+            morph_up_dn.push((up_dens, dn_dens));
+        }
+
+        let pdf = FastVerticalInterpHist2DPdf::from_densities(
+            obs_x,
+            obs_y,
+            x_edges,
+            y_edges,
+            nom_dens,
+            morph_params,
+            morph_up_dn,
+            smooth_region,
+            smooth_algo,
+            conditional,
+        )?;
+        Ok(Pdf::FastVerticalInterpHist2D(pdf))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn extract_2d_template_densities(
+        &mut self,
+        parent_name: &str,
+        func_name: &str,
+        x: &str,
+        y: &str,
+        obs_ctx: &ChannelObsContext,
+        visiting_pdfs: &mut Vec<String>,
+    ) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>), String> {
+        // Fast path: 2D RooHistPdf backed by a 2D RooDataHist.
+        if let Some(RooPdfDef::HistPdf { data_hist, .. }) = self.graph.pdf(func_name) {
+            let dh = self.graph.datahist(data_hist).ok_or_else(|| {
+                format!(
+                    "FastVerticalInterpHistPdf2D '{parent_name}': template '{func_name}' references missing RooDataHist '{data_hist}'"
+                )
+            })?;
+            if dh.observables.len() != 2 || dh.bin_edges.len() != 2 {
+                return Err(format!(
+                    "FastVerticalInterpHistPdf2D '{parent_name}': template '{func_name}' RooDataHist '{data_hist}' has {} observables (expected 2)",
+                    dh.observables.len()
+                ));
+            }
+            let (x_edges, y_edges, transposed) = if dh.observables[0] == x && dh.observables[1] == y
+            {
+                (dh.bin_edges[0].clone(), dh.bin_edges[1].clone(), false)
+            } else if dh.observables[0] == y && dh.observables[1] == x {
+                (dh.bin_edges[1].clone(), dh.bin_edges[0].clone(), true)
+            } else {
+                return Err(format!(
+                    "FastVerticalInterpHistPdf2D '{parent_name}': template '{func_name}' RooDataHist '{data_hist}' observables {:?} do not match ({x}, {y})",
+                    dh.observables
+                ));
+            };
+            let nx = x_edges.len().saturating_sub(1);
+            let ny = y_edges.len().saturating_sub(1);
+            let n_bins = nx
+                .checked_mul(ny)
+                .ok_or_else(|| format!("FastVerticalInterpHistPdf2D '{parent_name}' bin count overflow"))?;
+            if n_bins == 0 || n_bins > MAX_2D_TEMPLATE_BINS {
+                return Err(format!(
+                    "FastVerticalInterpHistPdf2D '{parent_name}': invalid 2D template bin count {n_bins}"
+                ));
+            }
+            if dh.weights.len() != n_bins {
+                return Err(format!(
+                    "FastVerticalInterpHistPdf2D '{parent_name}': RooDataHist '{data_hist}' weight length {} != {nx}*{ny}",
+                    dh.weights.len()
+                ));
+            }
+            let mut densities = vec![0.0_f64; n_bins];
+            for ix in 0..nx {
+                let dx = x_edges[ix + 1] - x_edges[ix];
+                for iy in 0..ny {
+                    let dy = y_edges[iy + 1] - y_edges[iy];
+                    let src = if transposed { iy * nx + ix } else { ix * ny + iy };
+                    densities[ix * ny + iy] = dh.weights[src].max(0.0) / (dx * dy);
+                }
+            }
+            return Ok((x_edges, y_edges, densities));
+        }
+
+        // General fallback: sample an arbitrary 2D PDF at bin centers on `(x, y)` binning.
+        let x_edges = self
+            .vars
+            .get(x)
+            .and_then(|v| v.bins.as_ref())
+            .map(|b| b.checked_edges())
+            .transpose()?
+            .unwrap_or_default();
+        let y_edges = self
+            .vars
+            .get(y)
+            .and_then(|v| v.bins.as_ref())
+            .map(|b| b.checked_edges())
+            .transpose()?
+            .unwrap_or_default();
+        let nx = x_edges.len().saturating_sub(1);
+        let ny = y_edges.len().saturating_sub(1);
+        let n_bins = nx
+            .checked_mul(ny)
+            .ok_or_else(|| format!("FastVerticalInterpHistPdf2D '{parent_name}' bin count overflow"))?;
+        if n_bins == 0 || n_bins > MAX_2D_TEMPLATE_BINS {
+            return Err(format!(
+                "FastVerticalInterpHistPdf2D '{parent_name}': template '{func_name}' requires valid 2D binning on ({x}, {y}) (got {nx}x{ny})"
+            ));
+        }
+        let child_pdf = self.lower_pdf_node(func_name, obs_ctx, visiting_pdfs)?;
+        let obs_x = self.obs_idx_of(x, obs_ctx, parent_name)?;
+        let obs_y = self.obs_idx_of(y, obs_ctx, parent_name)?;
+        let mut x_buf = vec![0.0_f64; obs_ctx.obs_bounds.len().max(obs_x.max(obs_y) + 1)];
+        let mut densities = vec![0.0_f64; n_bins];
+        for ix in 0..nx {
+            x_buf[obs_x] = 0.5 * (x_edges[ix] + x_edges[ix + 1]);
+            for iy in 0..ny {
+                x_buf[obs_y] = 0.5 * (y_edges[iy] + y_edges[iy + 1]);
+                let v = child_pdf
+                    .eval_norm(&x_buf, &obs_ctx.obs_bounds, &self.model.initial)
+                    .unwrap_or(0.0);
+                densities[ix * ny + iy] = if v.is_finite() && v > 0.0 { v } else { 0.0 };
+            }
+        }
+        Ok((x_edges, y_edges, densities))
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn lower_parametric_hist_template(

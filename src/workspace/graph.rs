@@ -27,6 +27,12 @@ pub const MAX_SPLINE_KNOTS: usize = 1_000_000;
 /// Maximum allowed vertical morph / component count decoded for a single template object (`EXT-06`).
 pub const MAX_MORPH_PARAMS: usize = 100_000;
 
+/// Maximum allowed FFT grid size decoded for a single `RooFFTConvPdf` (`EXT-06`).
+pub const MAX_FFT_BINS: usize = crate::pdfs::MAX_FFT_BINS;
+
+/// Maximum allowed total 2D bin count (`nx * ny`) decoded for `FastVerticalInterpHistPdf2D` (`EXT-06`).
+pub const MAX_2D_TEMPLATE_BINS: usize = 1_000_000;
+
 /// Validate an unsigned count against a hard cap and an optional payload-capacity hint before
 /// allocating or iterating (`EXT-06`).
 fn checked_count_usize(
@@ -350,6 +356,73 @@ pub enum RooPdfDef {
         extended: bool,
         do_floor: bool,
     },
+    /// RooFit `RooFFTConvPdf`: 1D numerical FFT convolution of `pdf1` (physics) with `pdf2` (resolution).
+    FftConv {
+        x: String,
+        pdf1: String,
+        pdf2: String,
+        /// Per-side domain buffer fraction (`_bufFrac`, default `0.1`).
+        buffer_fraction: f64,
+        /// Buffer filling strategy (`_bufStrat`: `0 = Extend`, `1 = Mirror`, `2 = Flat`).
+        buffer_strategy: i32,
+        /// Optional explicit FFT bin count (e.g. from `_x`'s `"cache"` binning).
+        n_bins: Option<usize>,
+        /// Optional coordinate shift applied to `pdf1` (`_shift1`).
+        shift1: f64,
+        /// Optional coordinate shift applied to `pdf2` (`_shift2`).
+        shift2: f64,
+        /// Optional non-convolution cached observables (`_cacheObs`).
+        cache_obs: Vec<String>,
+    },
+    /// CMS Combine `FastVerticalInterpHistPdf2D` / `FastVerticalInterpHistPdf2D2`: 2D binned
+    /// vertically-morphed histogram PDF over `(x, y)`.
+    FastVerticalInterpHistPdf2D {
+        x: String,
+        y: String,
+        /// Ordered morphing nuisance parameter names (`_coefList`, length `M`).
+        coefs: Vec<String>,
+        /// Component 2D template PDF names (`_funcList`, length `1 + 2*M`: `[nom, up_0, dn_0, ...]`).
+        /// Empty when inline 2D template arrays are embedded directly (`FastVerticalInterpHistPdf2D2`).
+        funcs: Vec<String>,
+        /// Smooth transition half-width (`_smoothRegion`, default `1.0`).
+        smooth_region: f64,
+        /// Morphing algorithm (`_smoothAlgo`: `>= 0` additive, `< 0` log-additive; default `1`).
+        smooth_algo: i32,
+        /// If `true`, normalize along `y` separately for each `x` bin (`_conditional`).
+        conditional: bool,
+        /// Optional inline 2D X bin edges (`FastVerticalInterpHistPdf2D2` or declarative).
+        inline_x_edges: Vec<f64>,
+        /// Optional inline 2D Y bin edges (`FastVerticalInterpHistPdf2D2` or declarative).
+        inline_y_edges: Vec<f64>,
+        /// Optional inline normalized nominal 2D densities (`nx * ny`, `ix * ny + iy`).
+        inline_nominal: Vec<f64>,
+        /// Optional inline per-morph `(diff, sum)` arrays (`M x (nx * ny)`).
+        inline_morph_diffs: Vec<Vec<f64>>,
+        inline_morph_sums: Vec<Vec<f64>>,
+    },
+    /// CMS Combine `RooModZPdf` (`HMuMuRooPdfs.h`): modified Breit–Wigner continuum shape
+    /// (BWZ, BWZRedux, BWZ(Redux) x Bernstein).
+    ModZ {
+        x: String,
+        a: String,
+        b: Option<String>,
+        c: Option<String>,
+        m: Option<String>,
+        w: Option<String>,
+        bern_coeffs: Vec<String>,
+        xmin: Option<f64>,
+        xmax: Option<f64>,
+    },
+    /// CMS Combine `RooSumTwoExpPdf` (`HMuMuRooPdfs.h`): self-normalized mixture of two
+    /// individually normalized exponentials on `[xmin, xmax]`.
+    SumTwoExp {
+        x: String,
+        a1: String,
+        a2: String,
+        f: String,
+        m: Option<String>,
+        offset: bool,
+    },
     Unsupported {
         class_name: String,
         servers: Vec<String>,
@@ -389,6 +462,10 @@ impl RooPdfDef {
             Self::Poisson { .. } => "RooPoisson",
             Self::ParametricHist { .. } => "RooParametricHist",
             Self::RealSumPdf { .. } => "RooRealSumPdf",
+            Self::FftConv { .. } => "RooFFTConvPdf",
+            Self::FastVerticalInterpHistPdf2D { .. } => "FastVerticalInterpHistPdf2D",
+            Self::ModZ { .. } => "RooModZPdf",
+            Self::SumTwoExp { .. } => "RooSumTwoExpPdf",
             Self::Unsupported { class_name, .. } => class_name.as_str(),
         }
     }
@@ -991,6 +1068,46 @@ fn extract_named_range(r: &Reader, var: &Object, range_name: &str) -> DecodeResu
     Ok(None)
 }
 
+fn extract_named_binning_nbins(
+    r: &Reader,
+    var: &Object,
+    binning_name: &str,
+    max_cap: usize,
+    context: &str,
+) -> DecodeResult<Option<usize>> {
+    if binning_name.is_empty() {
+        return Ok(None);
+    }
+    let Some(shared_val) = var.get("_sharedProp") else {
+        return Ok(None);
+    };
+    let Some(shared) = r.pointee(shared_val, "RooRealVar::_sharedProp")? else {
+        return Ok(None);
+    };
+    if let Some(Value::Array(pairs)) = shared.get("_altBinning") {
+        for p in pairs {
+            if let Value::Object(pair) = p {
+                if pair.get_str("first") == Some(binning_name) {
+                    if let Some(bin_val) = pair.get("second") {
+                        if let Some(bin_obj) = r.pointee(bin_val, "_altBinning")? {
+                            if let Some(raw) = bin_obj.get_i64("_nbins") {
+                                let nb = checked_count(raw, max_cap, None, context)?;
+                                return Ok(Some(nb));
+                            }
+                            let (_, _, bin) = extract_binning(r, bin_obj)?;
+                            if let Some(b) = bin {
+                                let nb = checked_count_usize(b.nbins(), max_cap, None, context)?;
+                                return Ok(Some(nb));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn extract_cat(r: &Reader, o: &Object) -> DecodeResult<RooCatDef> {
     let name = req_str(o, "fName")?;
     if let Some(Value::Array(pairs)) = o.get("_stateNames") {
@@ -1545,6 +1662,262 @@ fn extract_pdf<'r>(
                 morph_sums,
             })
         }
+        "RooFFTConvPdf" => {
+            let x_obj = match opt_proxy_obj(r, o, "_x")? {
+                Some(obj) => obj,
+                None => req_proxy_obj(r, o, "_xprime")?,
+            };
+            let x = record_arg_name(x_obj, aux_consts);
+            let pdf1 = req_proxy_name(r, o, "_pdf1", aux_consts)?;
+            let pdf2 = req_proxy_name(r, o, "_pdf2", aux_consts)?;
+            let buffer_fraction = o
+                .get_f64("_bufFrac")
+                .unwrap_or(crate::pdfs::DEFAULT_BUFFER_FRACTION);
+            if !buffer_fraction.is_finite()
+                || !(0.0..=crate::pdfs::MAX_BUFFER_FRACTION).contains(&buffer_fraction)
+            {
+                return Err(format!(
+                    "RooFFTConvPdf {}: invalid _bufFrac {buffer_fraction}",
+                    obj_name(o)
+                ));
+            }
+            let buffer_strategy = o.get_i64("_bufStrat").unwrap_or(0) as i32;
+            let shift1 = o.get_f64("_shift1").unwrap_or(0.0);
+            // RooFit's RooFFTConvPdf constructor initializes `_shift2 = 0.5 * (x.min + x.max)`
+            // to compensate for scanning `pdf2` on `[a_buf, b_buf]` centered at `x_mid` instead of
+            // around 0. Convert ROOT's stored `_shift2` to a pure shift relative to zero:
+            //   effective_shift2 = 2 * (_shift2_root - x_mid),
+            // which is identically 0.0 for default RooFFTConvPdf instances and matches
+            // `RooFFTConvPdf::setShift(s1, s2)` when overridden.
+            let raw_shift2 = o.get_f64("_shift2");
+            let shift2 = match raw_shift2 {
+                None => 0.0,
+                Some(s2_root) => {
+                    if !s2_root.is_finite() {
+                        s2_root
+                    } else if x_obj.class == "RooRealVar" {
+                        if let Ok(xv) = extract_var(r, x_obj) {
+                            if xv.min.is_finite()
+                                && xv.max.is_finite()
+                                && xv.min > -1e29
+                                && xv.max < 1e29
+                            {
+                                let x_mid = 0.5 * (xv.min + xv.max);
+                                let eff = 2.0 * (s2_root - x_mid);
+                                if eff.abs() < 1e-12 * x_mid.abs().max(1.0) {
+                                    0.0
+                                } else {
+                                    eff
+                                }
+                            } else {
+                                s2_root
+                            }
+                        } else {
+                            s2_root
+                        }
+                    } else {
+                        s2_root
+                    }
+                }
+            };
+            if !shift1.is_finite() || !shift2.is_finite() {
+                return Err(format!(
+                    "RooFFTConvPdf {}: non-finite shifts ({shift1}, {shift2})",
+                    obj_name(o)
+                ));
+            }
+            let cache_obs = proxy_list_names(r, o, "_cacheObs", aux_consts)?;
+            checked_count_usize(
+                cache_obs.len(),
+                MAX_MORPH_PARAMS,
+                None,
+                "RooFFTConvPdf::_cacheObs",
+            )?;
+            let n_bins = if let Some(raw) = o.get_i64("_nBins") {
+                Some(checked_count(
+                    raw,
+                    MAX_FFT_BINS,
+                    None,
+                    "RooFFTConvPdf::_nBins",
+                )?)
+            } else if x_obj.class == "RooRealVar" {
+                extract_named_binning_nbins(
+                    r,
+                    x_obj,
+                    "cache",
+                    MAX_FFT_BINS,
+                    "RooFFTConvPdf::cache_binning",
+                )?
+            } else {
+                None
+            };
+            Ok(RooPdfDef::FftConv {
+                x,
+                pdf1,
+                pdf2,
+                buffer_fraction,
+                buffer_strategy,
+                n_bins,
+                shift1,
+                shift2,
+                cache_obs,
+            })
+        }
+        "FastVerticalInterpHistPdf2D" => {
+            let x = req_proxy_name(r, o, "_x", aux_consts)?;
+            let y = req_proxy_name(r, o, "_y", aux_consts)?;
+            let coefs = proxy_list_names(r, o, "_coefList", aux_consts)?;
+            let funcs = proxy_list_names(r, o, "_funcList", aux_consts)?;
+            checked_count_usize(
+                coefs.len(),
+                MAX_MORPH_PARAMS,
+                None,
+                "FastVerticalInterpHistPdf2D::_coefList",
+            )?;
+            let max_funcs = MAX_MORPH_PARAMS.saturating_mul(2).saturating_add(1);
+            checked_count_usize(
+                funcs.len(),
+                max_funcs,
+                None,
+                "FastVerticalInterpHistPdf2D::_funcList",
+            )?;
+            let expected_funcs = coefs
+                .len()
+                .checked_mul(2)
+                .and_then(|v| v.checked_add(1))
+                .ok_or_else(|| {
+                    format!(
+                        "FastVerticalInterpHistPdf2D {}: _funcList count overflow",
+                        obj_name(o)
+                    )
+                })?;
+            if funcs.len() != expected_funcs {
+                return Err(format!(
+                    "FastVerticalInterpHistPdf2D {}: _funcList length ({}) != 1 + 2 * _coefList length ({})",
+                    obj_name(o),
+                    funcs.len(),
+                    expected_funcs
+                ));
+            }
+            let smooth_region = o.get_f64("_smoothRegion").unwrap_or(1.0);
+            if !smooth_region.is_finite() {
+                return Err(format!(
+                    "FastVerticalInterpHistPdf2D {}: non-finite _smoothRegion {smooth_region}",
+                    obj_name(o)
+                ));
+            }
+            let smooth_algo = o.get_i64("_smoothAlgo").unwrap_or(1) as i32;
+            let conditional = o.get_bool("_conditional").unwrap_or(false);
+            Ok(RooPdfDef::FastVerticalInterpHistPdf2D {
+                x,
+                y,
+                coefs,
+                funcs,
+                smooth_region,
+                smooth_algo,
+                conditional,
+                inline_x_edges: Vec::new(),
+                inline_y_edges: Vec::new(),
+                inline_nominal: Vec::new(),
+                inline_morph_diffs: Vec::new(),
+                inline_morph_sums: Vec::new(),
+            })
+        }
+        "FastVerticalInterpHistPdf2D2" => {
+            let x = req_proxy_name(r, o, "_x", aux_consts)?;
+            let y = req_proxy_name(r, o, "_y", aux_consts)?;
+            let coefs = proxy_list_names(r, o, "_coefList", aux_consts)?;
+            checked_count_usize(
+                coefs.len(),
+                MAX_MORPH_PARAMS,
+                None,
+                "FastVerticalInterpHistPdf2D2::_coefList",
+            )?;
+            let smooth_region = o.get_f64("_smoothRegion").unwrap_or(1.0);
+            if !smooth_region.is_finite() {
+                return Err(format!(
+                    "FastVerticalInterpHistPdf2D2 {}: non-finite _smoothRegion {smooth_region}",
+                    obj_name(o)
+                ));
+            }
+            let smooth_algo = o.get_i64("_smoothAlgo").unwrap_or(1) as i32;
+            let conditional = o.get_bool("_conditional").unwrap_or(false);
+            let (inline_x_edges, inline_y_edges, inline_nominal) =
+                extract_fast_histo_2d(r, o.get("_cacheNominal"), "FastVerticalInterpHistPdf2D2::_cacheNominal")?;
+            let (inline_morph_diffs, inline_morph_sums) =
+                extract_fast_morphs(r, o.get("_morphs"), "FastVerticalInterpHistPdf2D2::_morphs")?;
+            if inline_morph_diffs.len() != coefs.len() {
+                return Err(format!(
+                    "FastVerticalInterpHistPdf2D2 {}: _morphs length ({}) != _coefList length ({})",
+                    obj_name(o),
+                    inline_morph_diffs.len(),
+                    coefs.len()
+                ));
+            }
+            Ok(RooPdfDef::FastVerticalInterpHistPdf2D {
+                x,
+                y,
+                coefs,
+                funcs: Vec::new(),
+                smooth_region,
+                smooth_algo,
+                conditional,
+                inline_x_edges,
+                inline_y_edges,
+                inline_nominal,
+                inline_morph_diffs,
+                inline_morph_sums,
+            })
+        }
+        "RooModZPdf" => {
+            let x_obj = req_proxy_obj(r, o, "x")?;
+            let x = record_arg_name(x_obj, aux_consts);
+            let a = req_proxy_name(r, o, "a", aux_consts)?;
+            let b = opt_proxy_name(r, o, "b", aux_consts)?;
+            let c = opt_proxy_name(r, o, "c", aux_consts)?;
+            let m = opt_proxy_name(r, o, "m", aux_consts)?;
+            let w = opt_proxy_name(r, o, "w", aux_consts)?;
+            let bern_coeffs = proxy_list_names(r, o, "bernCoef", aux_consts)?;
+            checked_count_usize(
+                bern_coeffs.len(),
+                MAX_MORPH_PARAMS,
+                None,
+                "RooModZPdf::bernCoef",
+            )?;
+            let (xmin, xmax) = if x_obj.class == "RooRealVar" {
+                let var = extract_var(r, x_obj)?;
+                (Some(var.min), Some(var.max))
+            } else {
+                (None, None)
+            };
+            Ok(RooPdfDef::ModZ {
+                x,
+                a,
+                b,
+                c,
+                m,
+                w,
+                bern_coeffs,
+                xmin,
+                xmax,
+            })
+        }
+        "RooSumTwoExpPdf" => {
+            let x = req_proxy_name(r, o, "x", aux_consts)?;
+            let a1 = req_proxy_name(r, o, "a1", aux_consts)?;
+            let a2 = req_proxy_name(r, o, "a2", aux_consts)?;
+            let f = req_proxy_name(r, o, "f", aux_consts)?;
+            let m = opt_proxy_name(r, o, "m", aux_consts)?;
+            let offset = o.get_bool("offset").unwrap_or(true);
+            Ok(RooPdfDef::SumTwoExp {
+                x,
+                a1,
+                a2,
+                f,
+                m,
+                offset,
+            })
+        }
         _ => {
             let servers = extract_server_names(r, o, aux_consts)?;
             Ok(RooPdfDef::Unsupported {
@@ -1797,6 +2170,74 @@ fn extract_fast_histo(
         bin_edges,
         bin_widths,
     })
+}
+
+fn extract_fast_histo_2d(
+    r: &Reader,
+    val: Option<&Value>,
+    context: &str,
+) -> DecodeResult<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+    let Some(v) = val else {
+        return Err(format!("{context}: missing FastHisto2D"));
+    };
+    let Some(obj) = r.pointee(v, context)? else {
+        return Err(format!("{context}: null FastHisto2D"));
+    };
+    let nx_decl = obj.get_i64("binX_");
+    let ny_decl = obj.get_i64("binY_");
+    let x_edges = extract_f64_vec(obj.get("binEdgesX_"), MAX_BINNING_BINS + 1, context)?;
+    let y_edges = extract_f64_vec(obj.get("binEdgesY_"), MAX_BINNING_BINS + 1, context)?;
+    let nx = match nx_decl {
+        Some(raw) => checked_count(raw, MAX_BINNING_BINS, None, context)?,
+        None => x_edges.len().saturating_sub(1),
+    };
+    let ny = match ny_decl {
+        Some(raw) => checked_count(raw, MAX_BINNING_BINS, None, context)?,
+        None => y_edges.len().saturating_sub(1),
+    };
+    let n_bins = nx
+        .checked_mul(ny)
+        .ok_or_else(|| format!("{context}: 2D bin count overflow ({nx} * {ny})"))?;
+    checked_count_usize(n_bins, MAX_2D_TEMPLATE_BINS, None, context)?;
+    let values = extract_fast_template(r, Some(v), context)?;
+    checked_count_usize(values.len(), MAX_2D_TEMPLATE_BINS, None, context)?;
+    if n_bins > 0 && values.len() != n_bins {
+        return Err(format!(
+            "{context}: values length ({}) != binX*binY ({nx}*{ny} = {n_bins})",
+            values.len()
+        ));
+    }
+    Ok((x_edges, y_edges, values))
+}
+
+type FastMorphDiffSum = (Vec<Vec<f64>>, Vec<Vec<f64>>);
+
+fn extract_fast_morphs(
+    r: &Reader,
+    val: Option<&Value>,
+    context: &str,
+) -> DecodeResult<FastMorphDiffSum> {
+    let Some(v) = val else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let Value::Array(items) = v else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    checked_count_usize(items.len(), MAX_MORPH_PARAMS, None, context)?;
+    let mut diffs = Vec::with_capacity(items.len());
+    let mut sums = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(m_obj) = r.pointee(item, context)? else {
+            return Err(format!("{context}: null Morph element"));
+        };
+        let d = extract_fast_template(r, m_obj.get("diff"), context)?;
+        let s = extract_fast_template(r, m_obj.get("sum"), context)?;
+        checked_count_usize(d.len(), MAX_2D_TEMPLATE_BINS, None, context)?;
+        checked_count_usize(s.len(), MAX_2D_TEMPLATE_BINS, None, context)?;
+        diffs.push(d);
+        sums.push(s);
+    }
+    Ok((diffs, sums))
 }
 
 fn apply_cms_rebin(

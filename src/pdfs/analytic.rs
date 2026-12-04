@@ -10,7 +10,7 @@ use super::special::{
     gauss_legendre_32, graded_mesh_edges_params, landau_pdf_and_deriv, landau_pdf_deriv_cdf,
     QuadConfig, INV_SQRT_2, SQRT_2PI, SQRT_PI, SQRT_PI_OVER_2,
 };
-use super::ParamRef;
+use super::{ParamRef, validate_batch_columns};
 use crate::fit::Rng;
 
 /// Helper to read `domain[obs_idx]` and validate `lo < hi` with finite bounds.
@@ -2812,5 +2812,1767 @@ impl Poisson {
         let mu = self.mean.eval_at(cond_x, params).max(0.0);
         let s = mu.sqrt().max(1.0);
         vec![(mu - 3.0 * s).max(0.0), (mu - s).max(0.0), mu, mu + s, mu + 3.0 * s]
+    }
+}
+
+// ============================================================================
+// 19. FastVerticalInterpHist2DPdf (CMS Combine FastVerticalInterpHistPdf2D / 2D2)
+// ============================================================================
+
+/// Smooth $C^2$ vertical-morphing step function $h(\theta; s)$ and derivative
+/// $\frac{d}{d\theta}[\theta\,h(\theta; s)]$ matching CMS Combine
+/// `FastVerticalInterpHistPdfBase::smoothStepFunc`:
+/// $$h(\theta; s) = \begin{cases}
+///   \operatorname{sgn}(\theta), & s \le 0 \text{ or } |\theta| \ge s, \\
+///   \tfrac{1}{8} u (3 u^4 - 10 u^2 + 15), & u = \theta / s,\; |u| < 1.
+/// \end{cases}$$
+#[inline]
+fn fast_interp_smooth_step_and_theta_deriv(theta: f64, smooth_region: f64) -> (f64, f64) {
+    if smooth_region <= 0.0 || theta.abs() >= smooth_region {
+        let sgn = if theta > 0.0 {
+            1.0
+        } else if theta < 0.0 {
+            -1.0
+        } else {
+            0.0
+        };
+        (sgn, sgn)
+    } else {
+        let u = theta / smooth_region;
+        let u2 = u * u;
+        let h = 0.125 * u * (u2 * (3.0 * u2 - 10.0) + 15.0);
+        let dh = 0.125 * (15.0 * u2 * u2 - 30.0 * u2 + 15.0);
+        (h, h + u * dh)
+    }
+}
+
+/// 2D binned vertically-morphed histogram PDF matching CMS Combine
+/// `FastVerticalInterpHistPdf2D` and `FastVerticalInterpHistPdf2D2`.
+///
+/// Bins are flattened in Combine's `FastHisto2D` row-major order `idx = ix * ny + iy`
+/// (`ix in 0..nx`, `iy in 0..ny`), where `nx = x_edges.len() - 1` and `ny = y_edges.len() - 1`.
+///
+/// - `smooth_algo >= 0`: additive smooth-quadratic/linear morphing with floor `min_bin_density`
+///   (default `1e-9`, matching `FastTemplate::CropUnderflows`).
+/// - `smooth_algo < 0`: log-additive (multiplicative) smooth-quadratic/linear morphing.
+/// - `conditional == false`: normalized jointly over `(x, y)` ($\sum_{ix,iy} p_{ix,iy}\,\Delta x_{ix}\Delta y_{iy} = 1$).
+/// - `conditional == true`: normalized along `y` separately for each `x` bin ($\sum_{iy} p_{ix,iy}\,\Delta y_{iy} = 1$).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FastVerticalInterpHist2DPdf {
+    pub obs_x: usize,
+    pub obs_y: usize,
+    /// Strictly increasing X bin edges (`len == nx + 1`).
+    pub x_edges: Vec<f64>,
+    /// Strictly increasing Y bin edges (`len == ny + 1`).
+    pub y_edges: Vec<f64>,
+    /// Normalized nominal 2D bin densities (`len == nx * ny`, `idx = ix * ny + iy`).
+    pub nominal: Vec<f64>,
+    /// Morphing nuisance parameters $\theta_0, \dots, \theta_{M-1}$.
+    pub morph_params: Vec<ParamRef>,
+    /// Per-nuisance `(d_hi - d_lo)` arrays (`morph_diffs[m][idx]`).
+    pub morph_diffs: Vec<Vec<f64>>,
+    /// Per-nuisance `(d_hi + d_lo)` arrays (`morph_sums[m][idx]`).
+    pub morph_sums: Vec<Vec<f64>>,
+    /// Smooth transition half-width (`_smoothRegion`, default `1.0`).
+    pub smooth_region: f64,
+    /// Interpolation mode (`>= 0` additive, `< 0` multiplicative / log; default `1`).
+    pub smooth_algo: i32,
+    /// If `true`, normalize along `y` independently for each `x` bin ($p(y \mid x)$).
+    pub conditional: bool,
+    /// Lower crop floor for additive morphing (default `1e-9`, matching `CropUnderflows`).
+    pub min_bin_density: f64,
+}
+
+impl FastVerticalInterpHist2DPdf {
+    /// Normalize a 2D density grid in place over `(x, y)` (when `!conditional`) or over `y`
+    /// independently for each `x` slice (when `conditional`).
+    fn normalize_density_grid(
+        vals: &mut [f64],
+        x_edges: &[f64],
+        y_edges: &[f64],
+        conditional: bool,
+    ) -> Result<(), String> {
+        let nx = x_edges.len().saturating_sub(1);
+        let ny = y_edges.len().saturating_sub(1);
+        if vals.len() != nx.saturating_mul(ny) {
+            return Err(format!(
+                "FastVerticalInterpHist2DPdf template length ({}) != nx*ny ({nx}*{ny})",
+                vals.len()
+            ));
+        }
+        for (i, &v) in vals.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(format!(
+                    "FastVerticalInterpHist2DPdf template bin {i} is non-finite: {v}"
+                ));
+            }
+        }
+        if conditional {
+            for ix in 0..nx {
+                let offs = ix * ny;
+                let mut total = 0.0_f64;
+                for iy in 0..ny {
+                    let dy = y_edges[iy + 1] - y_edges[iy];
+                    total += vals[offs + iy].max(0.0) * dy;
+                }
+                if total > 0.0 && total.is_finite() {
+                    let inv = 1.0 / total;
+                    for iy in 0..ny {
+                        vals[offs + iy] = vals[offs + iy].max(0.0) * inv;
+                    }
+                }
+            }
+        } else {
+            let mut total = 0.0_f64;
+            for ix in 0..nx {
+                let dx = x_edges[ix + 1] - x_edges[ix];
+                let offs = ix * ny;
+                for iy in 0..ny {
+                    let dy = y_edges[iy + 1] - y_edges[iy];
+                    total += vals[offs + iy].max(0.0) * dx * dy;
+                }
+            }
+            if !total.is_finite() || total <= 0.0 {
+                return Err(format!(
+                    "FastVerticalInterpHist2DPdf template has non-positive integral {total}"
+                ));
+            }
+            let inv = 1.0 / total;
+            for v in vals.iter_mut() {
+                *v = v.max(0.0) * inv;
+            }
+        }
+        Ok(())
+    }
+
+    /// Construct from raw 2D bin **counts** (converting each bin count $w_{ix,iy}$ into bin
+    /// density $w_{ix,iy} / (\Delta x_{ix}\Delta y_{iy})$ before normalizing and computing morph
+    /// differences), matching `RooDataHist` / `RooHistPdf` inputs to `FastVerticalInterpHistPdf2D`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_counts(
+        obs_x: usize,
+        obs_y: usize,
+        x_edges: Vec<f64>,
+        y_edges: Vec<f64>,
+        nominal_counts: &[f64],
+        morph_params: Vec<ParamRef>,
+        morph_up_down_counts: &[(Vec<f64>, Vec<f64>)],
+        smooth_region: f64,
+        smooth_algo: i32,
+        conditional: bool,
+    ) -> Result<Self, String> {
+        Self::validate_axes(&x_edges, &y_edges)?;
+        let nx = x_edges.len() - 1;
+        let ny = y_edges.len() - 1;
+        let to_densities = |counts: &[f64]| -> Result<Vec<f64>, String> {
+            if counts.len() != nx * ny {
+                return Err(format!(
+                    "FastVerticalInterpHist2DPdf counts length ({}) != nx*ny ({})",
+                    counts.len(),
+                    nx * ny
+                ));
+            }
+            let mut out = Vec::with_capacity(nx * ny);
+            for ix in 0..nx {
+                let dx = x_edges[ix + 1] - x_edges[ix];
+                let offs = ix * ny;
+                for iy in 0..ny {
+                    let dy = y_edges[iy + 1] - y_edges[iy];
+                    out.push(counts[offs + iy] / (dx * dy));
+                }
+            }
+            Ok(out)
+        };
+        let nom_d = to_densities(nominal_counts)?;
+        let mut morph_d = Vec::with_capacity(morph_up_down_counts.len());
+        for (up, dn) in morph_up_down_counts {
+            morph_d.push((to_densities(up)?, to_densities(dn)?));
+        }
+        Self::from_densities(
+            obs_x,
+            obs_y,
+            x_edges,
+            y_edges,
+            nom_d,
+            morph_params,
+            morph_d,
+            smooth_region,
+            smooth_algo,
+            conditional,
+        )
+    }
+
+    /// Construct from 2D bin **densities** (normalizing nominal and each `(up, down)` pair and
+    /// precomputing Combine's `diff` and `sum` morph templates).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_densities(
+        obs_x: usize,
+        obs_y: usize,
+        x_edges: Vec<f64>,
+        y_edges: Vec<f64>,
+        mut nominal: Vec<f64>,
+        morph_params: Vec<ParamRef>,
+        morph_up_down: Vec<(Vec<f64>, Vec<f64>)>,
+        smooth_region: f64,
+        smooth_algo: i32,
+        conditional: bool,
+    ) -> Result<Self, String> {
+        Self::validate_axes(&x_edges, &y_edges)?;
+        if morph_params.len() != morph_up_down.len() {
+            return Err(format!(
+                "FastVerticalInterpHist2DPdf morph_params length ({}) != morph_up_down length ({})",
+                morph_params.len(),
+                morph_up_down.len()
+            ));
+        }
+        if !smooth_region.is_finite() {
+            return Err(format!(
+                "FastVerticalInterpHist2DPdf smooth_region must be finite, got {smooth_region}"
+            ));
+        }
+        Self::normalize_density_grid(&mut nominal, &x_edges, &y_edges, conditional)?;
+        let n_bins = nominal.len();
+        let mut morph_diffs = Vec::with_capacity(morph_up_down.len());
+        let mut morph_sums = Vec::with_capacity(morph_up_down.len());
+
+        for (mut up, mut dn) in morph_up_down {
+            Self::normalize_density_grid(&mut up, &x_edges, &y_edges, conditional)?;
+            Self::normalize_density_grid(&mut dn, &x_edges, &y_edges, conditional)?;
+            let mut diff = Vec::with_capacity(n_bins);
+            let mut sum = Vec::with_capacity(n_bins);
+            for b in 0..n_bins {
+                let (d_hi, d_lo) = if smooth_algo < 0 {
+                    let n0 = nominal[b];
+                    let r_hi = if up[b] > 0.0 && n0 > 0.0 {
+                        (up[b] / n0).ln()
+                    } else {
+                        0.0
+                    };
+                    let r_lo = if dn[b] > 0.0 && n0 > 0.0 {
+                        (dn[b] / n0).ln()
+                    } else {
+                        0.0
+                    };
+                    (r_hi, r_lo)
+                } else {
+                    (up[b] - nominal[b], dn[b] - nominal[b])
+                };
+                sum.push(d_hi + d_lo);
+                diff.push(d_hi - d_lo);
+            }
+            morph_diffs.push(diff);
+            morph_sums.push(sum);
+        }
+
+        let pdf = Self {
+            obs_x,
+            obs_y,
+            x_edges,
+            y_edges,
+            nominal,
+            morph_params,
+            morph_diffs,
+            morph_sums,
+            smooth_region,
+            smooth_algo,
+            conditional,
+            min_bin_density: 1e-9,
+        };
+        pdf.validate()?;
+        Ok(pdf)
+    }
+
+    fn validate_axes(x_edges: &[f64], y_edges: &[f64]) -> Result<(), String> {
+        if x_edges.len() < 2 || y_edges.len() < 2 {
+            return Err(
+                "FastVerticalInterpHist2DPdf requires at least 2 x_edges and 2 y_edges".into(),
+            );
+        }
+        for (axis, edges) in [("x", x_edges), ("y", y_edges)] {
+            for w in edges.windows(2) {
+                if !w[0].is_finite() || !w[1].is_finite() || w[1] <= w[0] {
+                    return Err(format!(
+                        "FastVerticalInterpHist2DPdf {axis}_edges must be finite and strictly increasing, got {}..{}",
+                        w[0], w[1]
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate structural invariants.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.obs_x == self.obs_y {
+            return Err(format!(
+                "FastVerticalInterpHist2DPdf obs_x and obs_y must be distinct (both {})",
+                self.obs_x
+            ));
+        }
+        Self::validate_axes(&self.x_edges, &self.y_edges)?;
+        let nx = self.x_edges.len() - 1;
+        let ny = self.y_edges.len() - 1;
+        let n_bins = nx
+            .checked_mul(ny)
+            .ok_or_else(|| "FastVerticalInterpHist2DPdf bin count overflow".to_string())?;
+        if self.nominal.len() != n_bins {
+            return Err(format!(
+                "FastVerticalInterpHist2DPdf nominal length ({}) != nx*ny ({n_bins})",
+                self.nominal.len()
+            ));
+        }
+        let m = self.morph_params.len();
+        if self.morph_diffs.len() != m || self.morph_sums.len() != m {
+            return Err(format!(
+                "FastVerticalInterpHist2DPdf morph array count mismatch (params={m}, diffs={}, sums={})",
+                self.morph_diffs.len(),
+                self.morph_sums.len()
+            ));
+        }
+        for k in 0..m {
+            if self.morph_diffs[k].len() != n_bins || self.morph_sums[k].len() != n_bins {
+                return Err(format!(
+                    "FastVerticalInterpHist2DPdf morph {k} bin length mismatch (expected {n_bins})"
+                ));
+            }
+        }
+        if !self.smooth_region.is_finite() {
+            return Err(format!(
+                "FastVerticalInterpHist2DPdf smooth_region must be finite, got {}",
+                self.smooth_region
+            ));
+        }
+        if !self.min_bin_density.is_finite() || self.min_bin_density < 0.0 {
+            return Err(format!(
+                "FastVerticalInterpHist2DPdf min_bin_density must be finite >= 0, got {}",
+                self.min_bin_density
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn nx(&self) -> usize {
+        self.x_edges.len().saturating_sub(1)
+    }
+
+    #[inline]
+    pub fn ny(&self) -> usize {
+        self.y_edges.len().saturating_sub(1)
+    }
+
+    #[inline]
+    fn find_axis_bin(edges: &[f64], v: f64) -> Option<usize> {
+        let nb = edges.len().saturating_sub(1);
+        if nb == 0 || !v.is_finite() || v < edges[0] || v > edges[nb] {
+            return None;
+        }
+        if v == edges[nb] {
+            return Some(nb - 1);
+        }
+        let pos = edges.partition_point(|&e| e <= v);
+        Some(pos.saturating_sub(1).min(nb - 1))
+    }
+
+    #[inline]
+    fn eval_morph_factors(&self, x: &[f64], params: &[f64]) -> Vec<(f64, f64, f64)> {
+        // Returns `(0.5 * th, h(th/s), 0.5 * d(th * h(th/s))/dth)` per morph nuisance.
+        let mut out = Vec::with_capacity(self.morph_params.len());
+        for p in &self.morph_params {
+            let th = p.eval_at(x, params);
+            let (h, d_th_h) = fast_interp_smooth_step_and_theta_deriv(th, self.smooth_region);
+            out.push((0.5 * th, h, d_th_h));
+        }
+        out
+    }
+
+    /// Evaluate unnormalized morphed bin value `u_b(theta)` and accumulate
+    /// `adjoint * grad_theta u_b(theta)` into `grad_out`.
+    #[inline]
+    fn eval_bin_unnorm_and_accum(
+        &self,
+        bin_idx: usize,
+        x: &[f64],
+        params: &[f64],
+        factors: &[(f64, f64, f64)],
+        adjoint: f64,
+        grad_out: &mut [f64],
+    ) -> f64 {
+        let n0 = self.nominal[bin_idx];
+        if self.smooth_algo < 0 {
+            let mut log_v = if n0 > 0.0 { n0.ln() } else { -999.0 };
+            for (k, &(half_th, h, _)) in factors.iter().enumerate() {
+                log_v += half_th * (self.morph_diffs[k][bin_idx] + h * self.morph_sums[k][bin_idx]);
+            }
+            let val = if log_v < -745.0 {
+                0.0
+            } else {
+                log_v.min(700.0).exp()
+            };
+            if !grad_out.is_empty() && adjoint != 0.0 && val > 0.0 && val.is_finite() {
+                let adj_v = adjoint * val;
+                for (k, &(_, _, d_th_h)) in factors.iter().enumerate() {
+                    let dl_dth = 0.5
+                        * (self.morph_diffs[k][bin_idx] + d_th_h * self.morph_sums[k][bin_idx]);
+                    if dl_dth != 0.0 && dl_dth.is_finite() {
+                        self.morph_params[k].accum_grad_at(x, params, adj_v * dl_dth, grad_out);
+                    }
+                }
+            }
+            val
+        } else {
+            let mut raw = n0;
+            for (k, &(half_th, h, _)) in factors.iter().enumerate() {
+                raw += half_th * (self.morph_diffs[k][bin_idx] + h * self.morph_sums[k][bin_idx]);
+            }
+            let floor = self.min_bin_density;
+            let val = if raw.is_finite() { raw.max(floor) } else { floor };
+            if !grad_out.is_empty() && adjoint != 0.0 && raw.is_finite() && raw > floor {
+                for (k, &(_, _, d_th_h)) in factors.iter().enumerate() {
+                    let dv_dth = 0.5
+                        * (self.morph_diffs[k][bin_idx] + d_th_h * self.morph_sums[k][bin_idx]);
+                    if dv_dth != 0.0 && dv_dth.is_finite() {
+                        self.morph_params[k].accum_grad_at(x, params, adjoint * dv_dth, grad_out);
+                    }
+                }
+            }
+            val
+        }
+    }
+
+    pub fn eval_unnorm_and_grad(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> f64 {
+        let xv = obs_val(x, self.obs_x);
+        let yv = obs_val(x, self.obs_y);
+        let (Some(ix), Some(iy)) = (
+            Self::find_axis_bin(&self.x_edges, xv),
+            Self::find_axis_bin(&self.y_edges, yv),
+        ) else {
+            return 0.0;
+        };
+        let factors = self.eval_morph_factors(x, params);
+        let bin_idx = ix * self.ny() + iy;
+        self.eval_bin_unnorm_and_accum(bin_idx, x, params, &factors, 1.0, grad_out)
+    }
+
+    /// Exact 2D normalization integral over `domain[obs_x] x domain[obs_y]` and exact analytic
+    /// gradient wrt morphing parameters.
+    pub fn integral_and_grad_at(
+        &self,
+        cond_x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        self.validate()?;
+        let (x_lo, x_hi) = domain_1d(domain, self.obs_x)?;
+        let (y_lo, y_hi) = domain_1d(domain, self.obs_y)?;
+        let nx = self.nx();
+        let ny = self.ny();
+        let factors = self.eval_morph_factors(cond_x, params);
+        let mut total = 0.0_f64;
+
+        for ix in 0..nx {
+            let ox = (self.x_edges[ix + 1].min(x_hi) - self.x_edges[ix].max(x_lo)).max(0.0);
+            if ox <= 0.0 {
+                continue;
+            }
+            let offs = ix * ny;
+            for iy in 0..ny {
+                let oy = (self.y_edges[iy + 1].min(y_hi) - self.y_edges[iy].max(y_lo)).max(0.0);
+                if oy <= 0.0 {
+                    continue;
+                }
+                let area = ox * oy;
+                let u = self.eval_bin_unnorm_and_accum(
+                    offs + iy,
+                    cond_x,
+                    params,
+                    &factors,
+                    area,
+                    grad_out,
+                );
+                total += u * area;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Exact normalized density $p(x, y; \theta)$ (or conditional $p(y \mid x; \theta)$ when
+    /// `self.conditional == true`) and exact analytic gradient accumulated into `grad_out`.
+    pub fn eval_norm_and_grad(
+        &self,
+        x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        self.validate()?;
+        if self.conditional {
+            return self.eval_x_slice_norm_and_grad(x, domain, params, grad_out);
+        }
+        let want_grad = !grad_out.is_empty();
+        let mut gx = if want_grad {
+            vec![0.0_f64; grad_out.len()]
+        } else {
+            Vec::new()
+        };
+        let mut gz = if want_grad {
+            vec![0.0_f64; grad_out.len()]
+        } else {
+            Vec::new()
+        };
+        let val = self.eval_unnorm_and_grad(x, params, &mut gx);
+        let z = self.integral_and_grad_at(x, domain, params, &mut gz)?;
+        if !z.is_finite() || z <= 0.0 {
+            return Err(format!(
+                "FastVerticalInterpHist2DPdf has non-positive 2D normalization integral {z}"
+            ));
+        }
+        let prob = val / z;
+        if want_grad {
+            let inv_z = 1.0 / z;
+            for i in 0..grad_out.len() {
+                grad_out[i] += (gx[i] - prob * gz[i]) * inv_z;
+            }
+        }
+        Ok(prob)
+    }
+
+    /// Conditional $p(y \mid x; \theta)$ normalized along `y` over `domain[obs_y]` for the `x`-bin
+    /// containing `x[obs_x]`, with exact analytic gradient.
+    pub fn eval_x_slice_norm_and_grad(
+        &self,
+        x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        self.validate()?;
+        let (y_lo, y_hi) = domain_1d(domain, self.obs_y)?;
+        let xv = obs_val(x, self.obs_x);
+        let yv = obs_val(x, self.obs_y);
+        let (Some(ix), Some(iy)) = (
+            Self::find_axis_bin(&self.x_edges, xv),
+            Self::find_axis_bin(&self.y_edges, yv),
+        ) else {
+            return Ok(0.0);
+        };
+        let ny = self.ny();
+        let offs = ix * ny;
+        let factors = self.eval_morph_factors(x, params);
+        let want_grad = !grad_out.is_empty();
+        let mut gx = if want_grad {
+            vec![0.0_f64; grad_out.len()]
+        } else {
+            Vec::new()
+        };
+        let mut gz = if want_grad {
+            vec![0.0_f64; grad_out.len()]
+        } else {
+            Vec::new()
+        };
+        let val = self.eval_bin_unnorm_and_accum(offs + iy, x, params, &factors, 1.0, &mut gx);
+        let mut z_slice = 0.0_f64;
+        for jy in 0..ny {
+            let oy = (self.y_edges[jy + 1].min(y_hi) - self.y_edges[jy].max(y_lo)).max(0.0);
+            if oy <= 0.0 {
+                continue;
+            }
+            let uj = self.eval_bin_unnorm_and_accum(offs + jy, x, params, &factors, oy, &mut gz);
+            z_slice += uj * oy;
+        }
+        if !z_slice.is_finite() || z_slice <= 0.0 {
+            return Err(format!(
+                "FastVerticalInterpHist2DPdf conditional x-slice {ix} has non-positive integral {z_slice}"
+            ));
+        }
+        let prob = val / z_slice;
+        if want_grad {
+            let inv_z = 1.0 / z_slice;
+            for i in 0..grad_out.len() {
+                grad_out[i] += (gx[i] - prob * gz[i]) * inv_z;
+            }
+        }
+        Ok(prob)
+    }
+
+    /// Fast batch log-likelihood evaluation computing morphed 2D bin densities & normalizations
+    /// ONCE outside the event loop when morphing parameters are observable-independent.
+    pub fn eval_log_norm_batch(
+        &self,
+        columns: &[&[f64]],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        weights: Option<&[f64]>,
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        self.validate()?;
+        let n_events = validate_batch_columns(columns, weights)?;
+        if n_events == 0 {
+            return Ok(0.0);
+        }
+        let want_grad = !grad_out.is_empty();
+        if !self.conditional && self.morph_params.iter().all(|r| !r.uses_obs()) {
+            let (x_lo, x_hi) = domain_1d(domain, self.obs_x)?;
+            let (y_lo, y_hi) = domain_1d(domain, self.obs_y)?;
+            let col_x = columns.get(self.obs_x).ok_or_else(|| {
+                format!(
+                    "FastVerticalInterpHist2DPdf obs_x {} out of bounds",
+                    self.obs_x
+                )
+            })?;
+            let col_y = columns.get(self.obs_y).ok_or_else(|| {
+                format!(
+                    "FastVerticalInterpHist2DPdf obs_y {} out of bounds",
+                    self.obs_y
+                )
+            })?;
+            let nx = self.nx();
+            let ny = self.ny();
+            let n_bins = nx * ny;
+            let factors = self.eval_morph_factors(&[], params);
+            let mut u_bins = vec![0.0_f64; n_bins];
+            let mut z = 0.0_f64;
+            let mut gz = if want_grad {
+                vec![0.0_f64; grad_out.len()]
+            } else {
+                Vec::new()
+            };
+            for ix in 0..nx {
+                let ox = (self.x_edges[ix + 1].min(x_hi) - self.x_edges[ix].max(x_lo)).max(0.0);
+                let offs = ix * ny;
+                for iy in 0..ny {
+                    let oy = (self.y_edges[iy + 1].min(y_hi) - self.y_edges[iy].max(y_lo)).max(0.0);
+                    let area = ox * oy;
+                    let b = offs + iy;
+                    let ub = self.eval_bin_unnorm_and_accum(b, &[], params, &factors, area, &mut gz);
+                    u_bins[b] = ub;
+                    z += ub * area;
+                }
+            }
+            if !z.is_finite() || z <= 0.0 {
+                return Err(format!(
+                    "FastVerticalInterpHist2DPdf has non-positive 2D integral {z}"
+                ));
+            }
+            let ln_z = z.ln();
+            let mut total_ll = 0.0_f64;
+            let mut sum_w = 0.0_f64;
+            let mut bin_adj = if want_grad {
+                vec![0.0_f64; n_bins]
+            } else {
+                Vec::new()
+            };
+            for e in 0..n_events {
+                let we = weights.map_or(1.0, |w| w[e]);
+                let (Some(ix), Some(iy)) = (
+                    Self::find_axis_bin(&self.x_edges, col_x[e]),
+                    Self::find_axis_bin(&self.y_edges, col_y[e]),
+                ) else {
+                    return Err(format!(
+                        "event {e} ({}, {}) outside FastVerticalInterpHist2DPdf bounds",
+                        col_x[e], col_y[e]
+                    ));
+                };
+                let b = ix * ny + iy;
+                let ub = u_bins[b];
+                if !ub.is_finite() || ub <= 0.0 {
+                    return Err(format!(
+                        "non-positive FastVerticalInterpHist2DPdf density {ub} at bin ({ix}, {iy})"
+                    ));
+                }
+                total_ll += we * (ub.ln() - ln_z);
+                sum_w += we;
+                if want_grad && we != 0.0 {
+                    bin_adj[b] += we / ub;
+                }
+            }
+            if want_grad {
+                for (b, &adj) in bin_adj.iter().enumerate() {
+                    if adj != 0.0 {
+                        let _ = self.eval_bin_unnorm_and_accum(
+                            b, &[], params, &factors, adj, grad_out,
+                        );
+                    }
+                }
+                let fac = sum_w / z;
+                for (dst, &zg) in grad_out.iter_mut().zip(&gz) {
+                    *dst -= fac * zg;
+                }
+            }
+            return Ok(total_ll);
+        }
+
+        // Conditional or obs-dependent fallback.
+        let mut total_ll = 0.0_f64;
+        let mut x_buf = vec![0.0_f64; columns.len()];
+        let mut g_scratch = if want_grad {
+            vec![0.0_f64; grad_out.len()]
+        } else {
+            Vec::new()
+        };
+        for e in 0..n_events {
+            let we = weights.map_or(1.0, |w| w[e]);
+            for (c, col) in columns.iter().enumerate() {
+                x_buf[c] = col[e];
+            }
+            g_scratch.fill(0.0);
+            let p = self.eval_norm_and_grad(&x_buf, domain, params, &mut g_scratch)?;
+            if !p.is_finite() || p <= 0.0 {
+                return Err(format!(
+                    "non-positive FastVerticalInterpHist2DPdf density {p} at event {e}"
+                ));
+            }
+            total_ll += we * p.ln();
+            if want_grad && we != 0.0 {
+                let fac = we / p;
+                for (dst, &src) in grad_out.iter_mut().zip(&g_scratch) {
+                    *dst += fac * src;
+                }
+            }
+        }
+        Ok(total_ll)
+    }
+
+    /// Exact normalized 2D per-bin probabilities $P_{ix,iy}(\theta)$ (in `ix * ny + iy` order)
+    /// and their exact analytic parameter gradients $\partial P_{ix,iy} / \partial\theta_j$.
+    ///
+    /// When `conditional == false`, $\sum_{ix,iy} P_{ix,iy} = 1$.
+    /// When `conditional == true`, $\sum_{iy} P_{ix,iy} = 1$ for every `ix`.
+    pub fn bin_integrals_2d_and_grad(
+        &self,
+        params: &[f64],
+    ) -> Result<(Vec<f64>, Vec<Vec<f64>>), String> {
+        self.validate()?;
+        let nx = self.nx();
+        let ny = self.ny();
+        let n_bins = nx * ny;
+        let n_params = params.len();
+        let factors = self.eval_morph_factors(&[], params);
+
+        let mut probs = vec![0.0_f64; n_bins];
+        let mut grads = vec![vec![0.0_f64; n_params]; n_bins];
+
+        if self.conditional {
+            for ix in 0..nx {
+                let offs = ix * ny;
+                let mut z_s = 0.0_f64;
+                let mut gz_s = vec![0.0_f64; n_params];
+                let mut raw = vec![0.0_f64; ny];
+                let mut graw = vec![vec![0.0_f64; n_params]; ny];
+                for iy in 0..ny {
+                    let dy = self.y_edges[iy + 1] - self.y_edges[iy];
+                    let u = self.eval_bin_unnorm_and_accum(
+                        offs + iy,
+                        &[],
+                        params,
+                        &factors,
+                        dy,
+                        &mut graw[iy],
+                    );
+                    raw[iy] = u * dy;
+                    z_s += raw[iy];
+                    for j in 0..n_params {
+                        gz_s[j] += graw[iy][j];
+                    }
+                }
+                if !z_s.is_finite() || z_s <= 0.0 {
+                    return Err(format!(
+                        "FastVerticalInterpHist2DPdf conditional x-slice {ix} has non-positive integral {z_s}"
+                    ));
+                }
+                let inv_z = 1.0 / z_s;
+                for iy in 0..ny {
+                    let pb = raw[iy] * inv_z;
+                    probs[offs + iy] = pb;
+                    for j in 0..n_params {
+                        grads[offs + iy][j] = (graw[iy][j] - pb * gz_s[j]) * inv_z;
+                    }
+                }
+            }
+        } else {
+            let mut z = 0.0_f64;
+            let mut gz = vec![0.0_f64; n_params];
+            let mut raw = vec![0.0_f64; n_bins];
+            let mut graw = vec![vec![0.0_f64; n_params]; n_bins];
+            for ix in 0..nx {
+                let dx = self.x_edges[ix + 1] - self.x_edges[ix];
+                let offs = ix * ny;
+                for iy in 0..ny {
+                    let dy = self.y_edges[iy + 1] - self.y_edges[iy];
+                    let area = dx * dy;
+                    let b = offs + iy;
+                    let u = self.eval_bin_unnorm_and_accum(
+                        b,
+                        &[],
+                        params,
+                        &factors,
+                        area,
+                        &mut graw[b],
+                    );
+                    raw[b] = u * area;
+                    z += raw[b];
+                    for j in 0..n_params {
+                        gz[j] += graw[b][j];
+                    }
+                }
+            }
+            if !z.is_finite() || z <= 0.0 {
+                return Err(format!(
+                    "FastVerticalInterpHist2DPdf has non-positive 2D integral {z}"
+                ));
+            }
+            let inv_z = 1.0 / z;
+            for b in 0..n_bins {
+                let pb = raw[b] * inv_z;
+                probs[b] = pb;
+                for j in 0..n_params {
+                    grads[b][j] = (graw[b][j] - pb * gz[j]) * inv_z;
+                }
+            }
+        }
+        Ok((probs, grads))
+    }
+
+    /// Exact deterministic 2D sampling on `domain`.
+    pub fn sample(
+        &self,
+        domain: &[(f64, f64)],
+        params: &[f64],
+        n: usize,
+        rng: &mut Rng,
+    ) -> Result<Vec<Vec<f64>>, String> {
+        self.validate()?;
+        let (x_lo, x_hi) = domain_1d(domain, self.obs_x)?;
+        let (y_lo, y_hi) = domain_1d(domain, self.obs_y)?;
+        let nx = self.nx();
+        let ny = self.ny();
+        let factors = self.eval_morph_factors(&[], params);
+
+        let mut cells: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
+        let mut total = 0.0_f64;
+        for ix in 0..nx {
+            let xa = self.x_edges[ix].max(x_lo);
+            let xb = self.x_edges[ix + 1].min(x_hi);
+            if xb <= xa {
+                continue;
+            }
+            let offs = ix * ny;
+            for iy in 0..ny {
+                let ya = self.y_edges[iy].max(y_lo);
+                let yb = self.y_edges[iy + 1].min(y_hi);
+                if yb <= ya {
+                    continue;
+                }
+                let u =
+                    self.eval_bin_unnorm_and_accum(offs + iy, &[], params, &factors, 0.0, &mut []);
+                let mass = u * (xb - xa) * (yb - ya);
+                if mass > 0.0 && mass.is_finite() {
+                    total += mass;
+                    cells.push((xa, xb, ya, yb, total));
+                }
+            }
+        }
+        if total <= 0.0 {
+            return Err("FastVerticalInterpHist2DPdf has zero probability mass on domain".into());
+        }
+        let mut xs = Vec::with_capacity(n);
+        let mut ys = Vec::with_capacity(n);
+        for _ in 0..n {
+            let target = rng.uniform() * total;
+            let idx = cells
+                .partition_point(|&(_, _, _, _, cum)| cum < target)
+                .min(cells.len() - 1);
+            let (xa, xb, ya, yb, _) = cells[idx];
+            xs.push(xa + rng.uniform() * (xb - xa));
+            ys.push(ya + rng.uniform() * (yb - ya));
+        }
+        let mut out = vec![vec![0.0_f64; n]; domain.len()];
+        out[self.obs_x] = xs;
+        out[self.obs_y] = ys;
+        Ok(out)
+    }
+
+    /// Peak feature hints `(bin_center, bin_width)` along `obs_x` or `obs_y` for local peaks
+    /// of the 1D marginal projection.
+    pub fn features_at(&self, obs_idx: usize, cond_x: &[f64], params: &[f64]) -> Vec<(f64, f64)> {
+        if obs_idx != self.obs_x && obs_idx != self.obs_y {
+            return Vec::new();
+        }
+        let nx = self.nx();
+        let ny = self.ny();
+        if nx == 0 || ny == 0 {
+            return Vec::new();
+        }
+        let factors = self.eval_morph_factors(cond_x, params);
+        let (edges, profile): (&[f64], Vec<f64>) = if obs_idx == self.obs_x {
+            let mut prof = vec![0.0_f64; nx];
+            for (ix, slot) in prof.iter_mut().enumerate() {
+                let offs = ix * ny;
+                let mut s = 0.0_f64;
+                for iy in 0..ny {
+                    let dy = self.y_edges[iy + 1] - self.y_edges[iy];
+                    let u = self.eval_bin_unnorm_and_accum(
+                        offs + iy,
+                        cond_x,
+                        params,
+                        &factors,
+                        0.0,
+                        &mut [],
+                    );
+                    s += u * dy;
+                }
+                *slot = s;
+            }
+            (&self.x_edges, prof)
+        } else {
+            let mut prof = vec![0.0_f64; ny];
+            for ix in 0..nx {
+                let dx = self.x_edges[ix + 1] - self.x_edges[ix];
+                let offs = ix * ny;
+                for (iy, slot) in prof.iter_mut().enumerate() {
+                    let u = self.eval_bin_unnorm_and_accum(
+                        offs + iy,
+                        cond_x,
+                        params,
+                        &factors,
+                        0.0,
+                        &mut [],
+                    );
+                    *slot += u * dx;
+                }
+            }
+            (&self.y_edges, prof)
+        };
+        let nb = profile.len();
+        let max_d = profile.iter().copied().fold(0.0_f64, f64::max);
+        if max_d <= 0.0 || !max_d.is_finite() {
+            return Vec::new();
+        }
+        let mut feats = Vec::new();
+        for b in 0..nb {
+            let d = profile[b];
+            let is_local_peak =
+                (b == 0 || d >= profile[b - 1]) && (b + 1 == nb || d >= profile[b + 1]);
+            if is_local_peak && d >= 0.1 * max_d {
+                let w = edges[b + 1] - edges[b];
+                feats.push((0.5 * (edges[b] + edges[b + 1]), w));
+            }
+        }
+        feats
+    }
+
+    pub fn breakpoints_at(&self, obs_idx: usize) -> Vec<f64> {
+        if obs_idx == self.obs_x {
+            self.x_edges.clone()
+        } else if obs_idx == self.obs_y {
+            self.y_edges.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn collect_params(&self, out: &mut Vec<usize>) {
+        for p in &self.morph_params {
+            p.collect_params(out);
+        }
+    }
+
+    pub fn collect_obs(&self, out: &mut Vec<usize>) {
+        out.push(self.obs_x);
+        out.push(self.obs_y);
+        for p in &self.morph_params {
+            p.collect_obs(out);
+        }
+    }
+}
+
+// ============================================================================
+// 20. ModZPdf (CMS Combine RooModZPdf: BWZ, BWZRedux, BWZ x Bernstein)
+// ============================================================================
+
+/// Exact binomial coefficient $\binom{n}{k}$ as `f64`.
+#[inline]
+fn modz_binomial(n: usize, k: usize) -> f64 {
+    if k > n {
+        return 0.0;
+    }
+    let k = k.min(n - k);
+    let mut res = 1.0_f64;
+    for i in 0..k {
+        res = res * ((n - i) as f64) / ((i + 1) as f64);
+    }
+    res
+}
+
+/// CMS Combine `RooModZPdf` ($H \to \mu\mu$ / modified Breit–Wigner continuum shape:
+/// BWZ, BWZRedux, and BWZ(Redux) $\times$ Bernstein):
+/// $$g(x; a, b, c, m, w, \{\beta_i\}) = \frac{\exp(a x + b x^2)}{(x^2 - m^2)^c + (w m)^c}
+///   \cdot B(x; \{\beta_i\}),$$
+/// with defaults $b = 0$, $c = 2$, $m = 91.2$, $w = 2.5$, and optional Bernstein multiplier
+/// $B(x) = 1 + \sum_{i=0}^{d-1} \beta_i \left[(d+1)\binom{d}{i} u^{d-i}(1-u)^i - (1-u)^d\right]$
+/// where $u = (x - x_{\min}) / (x_{\max} - x_{\min})$.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModZPdf {
+    pub obs_idx: usize,
+    pub a: ParamRef,
+    pub b: ParamRef,
+    pub c: ParamRef,
+    pub m: ParamRef,
+    pub w: ParamRef,
+    pub bern_coeffs: Vec<ParamRef>,
+    /// Optional explicit `[xmin, xmax]` for the Bernstein multiplier (falls back to `domain[obs_idx]`).
+    pub xmin: Option<f64>,
+    pub xmax: Option<f64>,
+}
+
+impl ModZPdf {
+    /// Construct standard CMS BWZRedux (`RooModZPdf(x, a, b, c)`) with default $m_Z = 91.2$, $\Gamma_Z = 2.5$.
+    pub fn bwz_redux(obs_idx: usize, a: ParamRef, b: ParamRef, c: ParamRef) -> Self {
+        Self {
+            obs_idx,
+            a,
+            b,
+            c,
+            m: ParamRef::Const(91.2),
+            w: ParamRef::Const(2.5),
+            bern_coeffs: Vec::new(),
+            xmin: None,
+            xmax: None,
+        }
+    }
+
+    /// Evaluate `(val, dg_da, dg_db, dg_dc, dg_dm, dg_dw, bern_basis_times_base)` at scalar `xv`.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_core(
+        xv: f64,
+        a: f64,
+        b: f64,
+        c: f64,
+        m: f64,
+        w: f64,
+        bern_vals: &[f64],
+        bern_range: Option<(f64, f64)>,
+        want_grad: bool,
+        bern_grad_out: &mut [f64],
+    ) -> (f64, [f64; 5]) {
+        let zero = (0.0, [0.0; 5]);
+        if !xv.is_finite()
+            || !a.is_finite()
+            || !b.is_finite()
+            || !c.is_finite()
+            || !m.is_finite()
+            || !w.is_finite()
+        {
+            return zero;
+        }
+        let wm = w * m;
+        if !wm.is_finite() || wm <= 0.0 {
+            return zero;
+        }
+        let diff = xv * xv - m * m;
+        let (t1, dt1_dc, dt1_dm) = if diff > 0.0 {
+            let ln_d = diff.ln();
+            let t = (c * ln_d).exp();
+            if !t.is_finite() {
+                return zero;
+            }
+            (t, t * ln_d, -2.0 * m * c * (t / diff))
+        } else if diff == 0.0 {
+            if c > 0.0 {
+                (0.0, 0.0, 0.0)
+            } else if c == 0.0 {
+                (1.0, 0.0, 0.0)
+            } else {
+                return zero;
+            }
+        } else if (c - c.round()).abs() <= 1e-12 && c.abs() <= 100.0 {
+            let ci = c.round() as i32;
+            let t = diff.powi(ci);
+            let dm = if ci == 0 {
+                0.0
+            } else {
+                -2.0 * m * (ci as f64) * diff.powi(ci - 1)
+            };
+            (t, 0.0, dm)
+        } else {
+            return zero;
+        };
+
+        let ln_wm = wm.ln();
+        let t2 = (c * ln_wm).exp();
+        if !t2.is_finite() {
+            return zero;
+        }
+        let dt2_dc = t2 * ln_wm;
+        let t2_over_wm = t2 / wm;
+        let dt2_dm = c * w * t2_over_wm;
+        let dt2_dw = c * m * t2_over_wm;
+
+        let denom = t1 + t2;
+        if !denom.is_finite() || denom <= 0.0 {
+            return zero;
+        }
+
+        let exp_arg = a * xv + b * xv * xv;
+        if !exp_arg.is_finite() || exp_arg < -745.0 {
+            return zero;
+        }
+        let exp_val = exp_arg.exp();
+        if !exp_val.is_finite() {
+            return zero;
+        }
+        let base = exp_val / denom;
+        if !base.is_finite() {
+            return zero;
+        }
+
+        let bern_val = if bern_vals.is_empty() {
+            1.0
+        } else {
+            let Some((lo, hi)) = bern_range else {
+                return zero;
+            };
+            if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+                return zero;
+            }
+            let d = bern_vals.len();
+            let u = (xv - lo) / (hi - lo);
+            let one_m_u = 1.0 - u;
+            let base_tail = one_m_u.powi(d as i32);
+            let mut bv = 1.0_f64;
+            for (i, &ci) in bern_vals.iter().enumerate() {
+                if !ci.is_finite() {
+                    return zero;
+                }
+                let basis = ((d + 1) as f64)
+                    * modz_binomial(d, i)
+                    * u.powi((d - i) as i32)
+                    * one_m_u.powi(i as i32)
+                    - base_tail;
+                bv += ci * basis;
+                if want_grad {
+                    bern_grad_out[i] = base * basis;
+                }
+            }
+            bv
+        };
+
+        let g = base * bern_val;
+        if !g.is_finite() {
+            return zero;
+        }
+        if !want_grad {
+            return (g, [0.0; 5]);
+        }
+        let inv_denom = 1.0 / denom;
+        let dg_da = g * xv;
+        let dg_db = g * xv * xv;
+        let dg_dc = -g * (dt1_dc + dt2_dc) * inv_denom;
+        let dg_dm = -g * (dt1_dm + dt2_dm) * inv_denom;
+        let dg_dw = -g * dt2_dw * inv_denom;
+        (g, [dg_da, dg_db, dg_dc, dg_dm, dg_dw])
+    }
+
+    pub(crate) fn eval_at_range(
+        &self,
+        x: &[f64],
+        params: &[f64],
+        bern_range: Option<(f64, f64)>,
+        grad_out: &mut [f64],
+    ) -> f64 {
+        let xv = obs_val(x, self.obs_idx);
+        let a = self.a.eval_at(x, params);
+        let b = self.b.eval_at(x, params);
+        let c = self.c.eval_at(x, params);
+        let m = self.m.eval_at(x, params);
+        let w = self.w.eval_at(x, params);
+        let bern_vals: Vec<f64> = self
+            .bern_coeffs
+            .iter()
+            .map(|r| r.eval_at(x, params))
+            .collect();
+        let want_grad = !grad_out.is_empty();
+        let mut bg = if want_grad {
+            vec![0.0_f64; bern_vals.len()]
+        } else {
+            Vec::new()
+        };
+        let (val, [da, db, dc, dm, dw]) =
+            Self::eval_core(xv, a, b, c, m, w, &bern_vals, bern_range, want_grad, &mut bg);
+        if want_grad {
+            self.a.accum_grad_at(x, params, da, grad_out);
+            self.b.accum_grad_at(x, params, db, grad_out);
+            self.c.accum_grad_at(x, params, dc, grad_out);
+            self.m.accum_grad_at(x, params, dm, grad_out);
+            self.w.accum_grad_at(x, params, dw, grad_out);
+            for (cr, &dbi) in self.bern_coeffs.iter().zip(&bg) {
+                cr.accum_grad_at(x, params, dbi, grad_out);
+            }
+        }
+        val
+    }
+
+    pub fn eval_unnorm_and_grad(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> f64 {
+        let bern_range = match (self.xmin, self.xmax) {
+            (Some(lo), Some(hi)) => Some((lo, hi)),
+            _ => None,
+        };
+        self.eval_at_range(x, params, bern_range, grad_out)
+    }
+
+    /// Feature hints `(centre, scale)` on `[lo, hi]` capturing the Z resonance and/or steep
+    /// lower-edge Breit–Wigner falloff.
+    pub fn features_on(
+        &self,
+        cond_x: &[f64],
+        lo: f64,
+        hi: f64,
+        params: &[f64],
+    ) -> Vec<(f64, f64)> {
+        let a = self.a.eval_at(cond_x, params);
+        let b = self.b.eval_at(cond_x, params);
+        let c = self.c.eval_at(cond_x, params);
+        let m = self.m.eval_at(cond_x, params);
+        let w = self.w.eval_at(cond_x, params).abs();
+        let range = hi - lo;
+        let mut feats = Vec::new();
+        if m.is_finite() && w.is_finite() && w > 0.0 && range > 0.0 {
+            if m >= lo - 6.0 * w && m <= hi + 6.0 * w {
+                feats.push((m, w.max(1e-4 * range)));
+            } else if lo > m && c.is_finite() {
+                let s_lo = (lo * lo - m * m) / (2.0 * lo * c.abs().max(1.0));
+                if s_lo.is_finite() && s_lo > 0.0 && s_lo < 0.25 * range {
+                    feats.push((lo, s_lo));
+                }
+            }
+        }
+        if a.is_finite() && b.is_finite() && range > 0.0 {
+            for edge in [lo, hi] {
+                let slope = a + 2.0 * b * edge;
+                if slope != 0.0 {
+                    let s = 1.0 / slope.abs();
+                    if s < 0.05 * range {
+                        feats.push((edge, s));
+                    }
+                }
+            }
+        }
+        feats
+    }
+
+    /// Adaptive graded Gauss–Kronrod normalization integral and exact analytic gradient.
+    pub fn integral_and_grad_at(
+        &self,
+        cond_x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        let (lo, hi) = domain_1d(domain, self.obs_idx)?;
+        let a = self.a.eval_at(cond_x, params);
+        let b = self.b.eval_at(cond_x, params);
+        let c = self.c.eval_at(cond_x, params);
+        let m = self.m.eval_at(cond_x, params);
+        let w = self.w.eval_at(cond_x, params);
+        if !a.is_finite() || !b.is_finite() || !c.is_finite() || !m.is_finite() || !w.is_finite() {
+            return Err("ModZPdf has non-finite shape parameter".into());
+        }
+        if w * m <= 0.0 {
+            return Err(format!("ModZPdf requires w*m > 0, got m={m}, w={w}"));
+        }
+        let bern_vals: Vec<f64> = self
+            .bern_coeffs
+            .iter()
+            .map(|r| r.eval_at(cond_x, params))
+            .collect();
+        if bern_vals.iter().any(|v| !v.is_finite()) {
+            return Err("ModZPdf has non-finite Bernstein coefficient".into());
+        }
+        let bern_range = match (self.xmin, self.xmax) {
+            (Some(xlo), Some(xhi)) => Some((xlo, xhi)),
+            _ => Some((lo, hi)),
+        };
+
+        let feats = self.features_on(cond_x, lo, hi, params);
+        let edges = graded_mesh_edges_params(lo, hi, 16, &feats, &[], 0.5, 10.0, 1.5);
+        let want_grad = !grad_out.is_empty();
+        let n_bern = bern_vals.len();
+        let n_extra = if want_grad { 5 + n_bern } else { 0 };
+        let cfg = QuadConfig {
+            rtol: 1e-13,
+            atol: 0.0,
+            max_depth: 16,
+        };
+        let mut bg_buf = vec![0.0_f64; n_bern];
+        let (z, ext) = adaptive_integrate_vec(lo, hi, n_extra, cfg, &edges, |xv, out| {
+            let (val, d5) = Self::eval_core(
+                xv,
+                a,
+                b,
+                c,
+                m,
+                w,
+                &bern_vals,
+                bern_range,
+                want_grad,
+                &mut bg_buf,
+            );
+            if want_grad {
+                out[0..5].copy_from_slice(&d5);
+                out[5..(5 + n_bern)].copy_from_slice(&bg_buf);
+            }
+            val
+        })?;
+        if want_grad {
+            self.a.accum_grad_at(cond_x, params, ext[0], grad_out);
+            self.b.accum_grad_at(cond_x, params, ext[1], grad_out);
+            self.c.accum_grad_at(cond_x, params, ext[2], grad_out);
+            self.m.accum_grad_at(cond_x, params, ext[3], grad_out);
+            self.w.accum_grad_at(cond_x, params, ext[4], grad_out);
+            for (i, cr) in self.bern_coeffs.iter().enumerate() {
+                cr.accum_grad_at(cond_x, params, ext[5 + i], grad_out);
+            }
+        }
+        Ok(z)
+    }
+
+    pub fn eval_norm_and_grad(
+        &self,
+        x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        let (lo, hi) = domain_1d(domain, self.obs_idx)?;
+        let bern_range = match (self.xmin, self.xmax) {
+            (Some(xlo), Some(xhi)) => Some((xlo, xhi)),
+            _ => Some((lo, hi)),
+        };
+        let want_grad = !grad_out.is_empty();
+        let mut gx = if want_grad {
+            vec![0.0_f64; grad_out.len()]
+        } else {
+            Vec::new()
+        };
+        let mut gz = if want_grad {
+            vec![0.0_f64; grad_out.len()]
+        } else {
+            Vec::new()
+        };
+        let val = self.eval_at_range(x, params, bern_range, &mut gx);
+        let z = self.integral_and_grad_at(x, domain, params, &mut gz)?;
+        if !z.is_finite() || z <= 0.0 {
+            return Err(format!("ModZPdf has non-positive normalization integral {z}"));
+        }
+        let prob = val / z;
+        if want_grad {
+            let inv_z = 1.0 / z;
+            for i in 0..grad_out.len() {
+                grad_out[i] += (gx[i] - prob * gz[i]) * inv_z;
+            }
+        }
+        Ok(prob)
+    }
+
+    pub fn has_constant_norm(&self) -> bool {
+        let range_known = self.bern_coeffs.is_empty()
+            || (self.xmin.is_some() && self.xmax.is_some());
+        range_known
+            && !self.a.uses_obs()
+            && !self.b.uses_obs()
+            && !self.c.uses_obs()
+            && !self.m.uses_obs()
+            && !self.w.uses_obs()
+            && self.bern_coeffs.iter().all(|r| !r.uses_obs())
+    }
+
+    pub fn collect_params(&self, out: &mut Vec<usize>) {
+        self.a.collect_params(out);
+        self.b.collect_params(out);
+        self.c.collect_params(out);
+        self.m.collect_params(out);
+        self.w.collect_params(out);
+        for cr in &self.bern_coeffs {
+            cr.collect_params(out);
+        }
+    }
+
+    pub fn collect_obs(&self, out: &mut Vec<usize>) {
+        out.push(self.obs_idx);
+        self.a.collect_obs(out);
+        self.b.collect_obs(out);
+        self.c.collect_obs(out);
+        self.m.collect_obs(out);
+        self.w.collect_obs(out);
+        for cr in &self.bern_coeffs {
+            cr.collect_obs(out);
+        }
+    }
+
+    pub fn hints(&self, cond_x: &[f64], params: &[f64]) -> Vec<f64> {
+        let m = self.m.eval_at(cond_x, params);
+        let w = self.w.eval_at(cond_x, params).abs();
+        vec![m - 4.0 * w, m - w, m, m + w, m + 4.0 * w]
+    }
+}
+
+// ============================================================================
+// 21. SumTwoExpPdf (CMS Combine RooSumTwoExpPdf)
+// ============================================================================
+
+/// Overflow-free normalized 1-exponential density $p(x; a, [lo, hi]) = \frac{e^{a x}}{\int_{lo}^{hi} e^{a t}\,dt}$
+/// and exact derivative $\partial p / \partial a$, $C^\infty$-smooth through $a = 0$.
+#[inline]
+fn norm_exp_density_and_deriv(x: f64, a: f64, lo: f64, hi: f64) -> (f64, f64) {
+    let anchor = if a >= 0.0 { hi } else { lo };
+    let (int_v, dint_v) = exp_integral_and_deriv(a, lo - anchor, hi - anchor);
+    let t = x - anchor;
+    let e = (a * t).exp();
+    let p = e / int_v;
+    let dp = p * (t - dint_v / int_v);
+    (p, dp)
+}
+
+/// Overflow-free normalized 1-exponential sub-interval probability
+/// $F([sub\_lo, sub\_hi]; a, [lo, hi]) = \frac{\int_{sub\_lo}^{sub\_hi} e^{a t}\,dt}{\int_{lo}^{hi} e^{a t}\,dt}$
+/// and exact derivative $\partial F / \partial a$, $C^\infty$-smooth through $a = 0$.
+#[inline]
+fn norm_exp_subintegral_and_deriv(
+    sub_lo: f64,
+    sub_hi: f64,
+    a: f64,
+    lo: f64,
+    hi: f64,
+) -> (f64, f64) {
+    if sub_hi <= sub_lo {
+        return (0.0, 0.0);
+    }
+    let anchor = if a >= 0.0 { hi } else { lo };
+    let (int_full, dint_full) = exp_integral_and_deriv(a, lo - anchor, hi - anchor);
+    let (int_sub, dint_sub) = exp_integral_and_deriv(a, sub_lo - anchor, sub_hi - anchor);
+    let frac = int_sub / int_full;
+    let dfrac = (dint_sub - frac * dint_full) / int_full;
+    (frac, dfrac)
+}
+
+/// CMS Combine `RooSumTwoExpPdf` (`HMuMuRooPdfs.cc`): self-normalized mixture of two
+/// individually normalized exponentials on `[lo, hi]`:
+/// `p(x; a1, a2, f) = f * a1*exp(a1*x)/(exp(a1*hi) - exp(a1*lo)) + (1 - f) * a2*exp(a2*x)/(exp(a2*hi) - exp(a2*lo))`.
+/// Smooth ($C^\infty$) through $a_1 = 0$ and $a_2 = 0$, with closed-form analytic normalization
+/// and exact analytic parameter gradients.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SumTwoExpPdf {
+    pub obs_idx: usize,
+    pub a1: ParamRef,
+    pub a2: ParamRef,
+    pub f: ParamRef,
+    /// Optional fixed normalization domain `[lo, hi]` (from `RooRealVar` range when compiled;
+    /// falls back to the passed `domain[obs_idx]` when `None`).
+    pub norm_domain: Option<(f64, f64)>,
+}
+
+impl SumTwoExpPdf {
+    pub fn new(obs_idx: usize, a1: ParamRef, a2: ParamRef, f: ParamRef) -> Self {
+        Self {
+            obs_idx,
+            a1,
+            a2,
+            f,
+            norm_domain: None,
+        }
+    }
+
+    pub fn with_norm_domain(mut self, lo: f64, hi: f64) -> Self {
+        self.norm_domain = Some((lo, hi));
+        self
+    }
+
+    #[inline]
+    fn eval_on_domain(
+        &self,
+        x: &[f64],
+        lo: f64,
+        hi: f64,
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        let xv = obs_val(x, self.obs_idx);
+        let a1 = self.a1.eval_at(x, params);
+        let a2 = self.a2.eval_at(x, params);
+        let fv = self.f.eval_at(x, params);
+        if !xv.is_finite() || !a1.is_finite() || !a2.is_finite() || !fv.is_finite() {
+            return Err("SumTwoExpPdf encountered non-finite observable or parameter".into());
+        }
+        let (p1, dp1) = norm_exp_density_and_deriv(xv, a1, lo, hi);
+        let (p2, dp2) = norm_exp_density_and_deriv(xv, a2, lo, hi);
+        let val = fv * p1 + (1.0 - fv) * p2;
+        if !grad_out.is_empty() {
+            self.a1.accum_grad_at(x, params, fv * dp1, grad_out);
+            self.a2
+                .accum_grad_at(x, params, (1.0 - fv) * dp2, grad_out);
+            self.f.accum_grad_at(x, params, p1 - p2, grad_out);
+        }
+        Ok(val)
+    }
+
+    pub fn eval_unnorm_and_grad(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> f64 {
+        if let Some((lo, hi)) = self.norm_domain {
+            return self
+                .eval_on_domain(x, lo, hi, params, grad_out)
+                .unwrap_or(0.0);
+        }
+        let xv = obs_val(x, self.obs_idx);
+        let a1 = self.a1.eval_at(x, params);
+        let a2 = self.a2.eval_at(x, params);
+        let fv = self.f.eval_at(x, params);
+        if !xv.is_finite() || !a1.is_finite() || !a2.is_finite() || !fv.is_finite() {
+            return 0.0;
+        }
+        let e1 = (a1 * xv).exp();
+        let e2 = (a2 * xv).exp();
+        if !grad_out.is_empty() {
+            self.a1.accum_grad_at(x, params, fv * xv * e1, grad_out);
+            self.a2
+                .accum_grad_at(x, params, (1.0 - fv) * xv * e2, grad_out);
+            self.f.accum_grad_at(x, params, e1 - e2, grad_out);
+        }
+        fv * e1 + (1.0 - fv) * e2
+    }
+
+    /// Closed-form integral over `domain[obs_idx]` and exact analytic gradient.
+    ///
+    /// When `norm_domain` is `None` or equals `domain[obs_idx]`, returns `1.0` with zero gradient
+    /// (since `RooSumTwoExpPdf` is analytically self-normalized on its full domain).
+    pub fn integral_and_grad_at(
+        &self,
+        cond_x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        let (a, b) = domain_1d(domain, self.obs_idx)?;
+        let (nlo, nhi) = self.norm_domain.unwrap_or((a, b));
+        if !nlo.is_finite() || !nhi.is_finite() || nhi <= nlo {
+            return Err(format!("SumTwoExpPdf invalid norm_domain [{nlo}, {nhi}]"));
+        }
+        let a1 = self.a1.eval_at(cond_x, params);
+        let a2 = self.a2.eval_at(cond_x, params);
+        let fv = self.f.eval_at(cond_x, params);
+        if !a1.is_finite() || !a2.is_finite() || !fv.is_finite() {
+            return Err("SumTwoExpPdf has non-finite parameter".into());
+        }
+        let (f1, df1) = norm_exp_subintegral_and_deriv(a, b, a1, nlo, nhi);
+        let (f2, df2) = norm_exp_subintegral_and_deriv(a, b, a2, nlo, nhi);
+        let total = fv * f1 + (1.0 - fv) * f2;
+        if !grad_out.is_empty() {
+            self.a1.accum_grad_at(cond_x, params, fv * df1, grad_out);
+            self.a2
+                .accum_grad_at(cond_x, params, (1.0 - fv) * df2, grad_out);
+            self.f.accum_grad_at(cond_x, params, f1 - f2, grad_out);
+        }
+        Ok(total)
+    }
+
+    /// Exact normalized density on `domain[obs_idx]` and exact analytic gradient.
+    pub fn eval_norm_and_grad(
+        &self,
+        x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        let (lo, hi) = domain_1d(domain, self.obs_idx)?;
+        self.eval_on_domain(x, lo, hi, params, grad_out)
+    }
+
+    /// Fast vectorized batch log-likelihood computing the exponential normalizers ONCE outside
+    /// the event loop.
+    pub fn eval_log_norm_batch(
+        &self,
+        columns: &[&[f64]],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        weights: Option<&[f64]>,
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        let n_events = validate_batch_columns(columns, weights)?;
+        if n_events == 0 {
+            return Ok(0.0);
+        }
+        let (lo, hi) = domain_1d(domain, self.obs_idx)?;
+        let want_grad = !grad_out.is_empty();
+        if !self.a1.uses_obs() && !self.a2.uses_obs() && !self.f.uses_obs() {
+            let col = columns.get(self.obs_idx).ok_or_else(|| {
+                format!(
+                    "SumTwoExpPdf obs_idx {} out of bounds for {} columns",
+                    self.obs_idx,
+                    columns.len()
+                )
+            })?;
+            let a1 = self.a1.eval(params);
+            let a2 = self.a2.eval(params);
+            let fv = self.f.eval(params);
+            if !a1.is_finite() || !a2.is_finite() || !fv.is_finite() {
+                return Err("SumTwoExpPdf has non-finite parameter".into());
+            }
+            let anch1 = if a1 >= 0.0 { hi } else { lo };
+            let anch2 = if a2 >= 0.0 { hi } else { lo };
+            let (i1, di1) = exp_integral_and_deriv(a1, lo - anch1, hi - anch1);
+            let (i2, di2) = exp_integral_and_deriv(a2, lo - anch2, hi - anch2);
+            let ratio1 = di1 / i1;
+            let ratio2 = di2 / i2;
+            let inv_i1 = 1.0 / i1;
+            let inv_i2 = 1.0 / i2;
+
+            let mut total_ll = 0.0_f64;
+            let mut acc_a1 = 0.0_f64;
+            let mut acc_a2 = 0.0_f64;
+            let mut acc_f = 0.0_f64;
+            for (e, &xv) in col.iter().enumerate() {
+                let we = weights.map_or(1.0, |w| w[e]);
+                let t1 = xv - anch1;
+                let t2 = xv - anch2;
+                let p1 = (a1 * t1).exp() * inv_i1;
+                let p2 = (a2 * t2).exp() * inv_i2;
+                let p = fv * p1 + (1.0 - fv) * p2;
+                if !p.is_finite() || p <= 0.0 {
+                    return Err(format!(
+                        "non-positive SumTwoExpPdf density {p} at event {e} (x={xv})"
+                    ));
+                }
+                total_ll += we * p.ln();
+                if want_grad && we != 0.0 {
+                    let fac = we / p;
+                    acc_a1 += fac * fv * p1 * (t1 - ratio1);
+                    acc_a2 += fac * (1.0 - fv) * p2 * (t2 - ratio2);
+                    acc_f += fac * (p1 - p2);
+                }
+            }
+            if want_grad {
+                self.a1.accum_grad_at(&[], params, acc_a1, grad_out);
+                self.a2.accum_grad_at(&[], params, acc_a2, grad_out);
+                self.f.accum_grad_at(&[], params, acc_f, grad_out);
+            }
+            return Ok(total_ll);
+        }
+
+        // Observable-dependent fallback.
+        let mut total_ll = 0.0_f64;
+        let mut x_buf = vec![0.0_f64; columns.len()];
+        let mut g_scratch = if want_grad {
+            vec![0.0_f64; grad_out.len()]
+        } else {
+            Vec::new()
+        };
+        for e in 0..n_events {
+            let we = weights.map_or(1.0, |w| w[e]);
+            for (c, col) in columns.iter().enumerate() {
+                x_buf[c] = col[e];
+            }
+            g_scratch.fill(0.0);
+            let p = self.eval_on_domain(&x_buf, lo, hi, params, &mut g_scratch)?;
+            if !p.is_finite() || p <= 0.0 {
+                return Err(format!(
+                    "non-positive SumTwoExpPdf density {p} at event {e}"
+                ));
+            }
+            total_ll += we * p.ln();
+            if want_grad && we != 0.0 {
+                let fac = we / p;
+                for (dst, &src) in grad_out.iter_mut().zip(&g_scratch) {
+                    *dst += fac * src;
+                }
+            }
+        }
+        Ok(total_ll)
+    }
+
+    /// Exact closed-form per-bin probabilities and analytic gradients over `edges`.
+    pub fn bin_integrals_and_grad(
+        &self,
+        edges: &[f64],
+        params: &[f64],
+    ) -> Result<(Vec<f64>, Vec<Vec<f64>>), String> {
+        let n_bins = edges.len().saturating_sub(1);
+        if n_bins == 0 {
+            return Err("SumTwoExpPdf bin_integrals_and_grad requires at least 2 edges".into());
+        }
+        let lo = edges[0];
+        let hi = edges[n_bins];
+        let a1 = self.a1.eval(params);
+        let a2 = self.a2.eval(params);
+        let fv = self.f.eval(params);
+        if !a1.is_finite() || !a2.is_finite() || !fv.is_finite() {
+            return Err("SumTwoExpPdf has non-finite parameter".into());
+        }
+        let n_params = params.len();
+        let mut probs = Vec::with_capacity(n_bins);
+        let mut grads = Vec::with_capacity(n_bins);
+        for b in 0..n_bins {
+            let (f1, df1) = norm_exp_subintegral_and_deriv(edges[b], edges[b + 1], a1, lo, hi);
+            let (f2, df2) = norm_exp_subintegral_and_deriv(edges[b], edges[b + 1], a2, lo, hi);
+            probs.push(fv * f1 + (1.0 - fv) * f2);
+            let mut gb = vec![0.0_f64; n_params];
+            if n_params > 0 {
+                self.a1.accum_grad_at(&[], params, fv * df1, &mut gb);
+                self.a2
+                    .accum_grad_at(&[], params, (1.0 - fv) * df2, &mut gb);
+                self.f.accum_grad_at(&[], params, f1 - f2, &mut gb);
+            }
+            grads.push(gb);
+        }
+        Ok((probs, grads))
+    }
+
+    /// Exact deterministic inverse-CDF sampling on `[lo, hi]`.
+    pub fn sample_1d(
+        &self,
+        cond_x: &[f64],
+        lo: f64,
+        hi: f64,
+        params: &[f64],
+        n: usize,
+        rng: &mut Rng,
+    ) -> Result<Vec<f64>, String> {
+        let a1 = self.a1.eval_at(cond_x, params);
+        let a2 = self.a2.eval_at(cond_x, params);
+        let fv = self.f.eval_at(cond_x, params);
+        if !a1.is_finite() || !a2.is_finite() || !fv.is_finite() {
+            return Err("SumTwoExpPdf has non-finite parameter".into());
+        }
+        if !(0.0..=1.0).contains(&fv) {
+            return Err(format!(
+                "SumTwoExpPdf fraction f must be in [0, 1] for direct mixture sampling, got {fv}"
+            ));
+        }
+        let mut n1 = 0usize;
+        for _ in 0..n {
+            if rng.uniform() < fv {
+                n1 += 1;
+            }
+        }
+        let n2 = n - n1;
+        let mut draws = sample_exponential_1d(a1, lo, hi, n1, rng);
+        let mut draws2 = sample_exponential_1d(a2, lo, hi, n2, rng);
+        draws.append(&mut draws2);
+        for i in (1..draws.len()).rev() {
+            let j = ((rng.uniform() * ((i + 1) as f64)) as usize).min(i);
+            draws.swap(i, j);
+        }
+        Ok(draws)
+    }
+
+    pub fn collect_params(&self, out: &mut Vec<usize>) {
+        self.a1.collect_params(out);
+        self.a2.collect_params(out);
+        self.f.collect_params(out);
+    }
+
+    pub fn collect_obs(&self, out: &mut Vec<usize>) {
+        out.push(self.obs_idx);
+        self.a1.collect_obs(out);
+        self.a2.collect_obs(out);
+        self.f.collect_obs(out);
     }
 }

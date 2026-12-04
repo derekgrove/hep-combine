@@ -61,6 +61,71 @@ fn np_maximum(a: f64, b: f64) -> f64 {
     }
 }
 
+/// Numerically stable computation of $\phi(u) = u - \ln(1 + u)$ for $u > -1$.
+///
+/// Uses a 12-term Horner Taylor series when $|u| < 0.05$ so small deviations $|u| \ll 1$
+/// (large $m_b$ in Gamma Barlow–Beeston or $n_b \sim 10^8$ in saturated Poisson NLL) retain
+/// full 53-bit precision with zero catastrophic cancellation.
+pub(crate) fn phi_u(u: f64) -> f64 {
+    if u.abs() < 0.05 {
+        let p = 1.0 / 2.0
+            + u * (-1.0 / 3.0
+                + u * (1.0 / 4.0
+                    + u * (-1.0 / 5.0
+                        + u * (1.0 / 6.0
+                            + u * (-1.0 / 7.0
+                                + u * (1.0 / 8.0
+                                    + u * (-1.0 / 9.0
+                                        + u * (1.0 / 10.0
+                                            + u * (-1.0 / 11.0
+                                                + u * (1.0 / 12.0 - u / 13.0))))))))));
+        u * u * p
+    } else {
+        u - u.ln_1p()
+    }
+}
+
+/// Cancellation-free Gamma/Poisson KL term $\beta - \beta_g - \beta_g \ln(\beta / \beta_g)$
+/// for $\beta > 0$, $\beta_g > 0$, given $\delta = \beta - \beta_g$.
+#[inline]
+pub(crate) fn gamma_kl(beta: f64, beta_g: f64, delta: f64) -> f64 {
+    let u = delta / beta_g;
+    if u.abs() < 0.05 {
+        beta_g * phi_u(u)
+    } else {
+        delta - beta_g * (beta / beta_g).ln()
+    }
+}
+
+/// Cancellation-free $\ln(\beta / \beta_g)$ for $\beta > 0$, $\beta_g > 0$, given $\delta = \beta - \beta_g$.
+#[inline]
+pub(crate) fn safe_ln_ratio(beta: f64, beta_g: f64, delta: f64) -> f64 {
+    let u = delta / beta_g;
+    if u.abs() < 0.05 {
+        u.ln_1p()
+    } else {
+        (beta / beta_g).ln()
+    }
+}
+
+/// Per-bin Poisson data NLL: raw $\mu - n \ln \mu$ when `saturated = false`, or exact
+/// cancellation-free deviance $(\mu - n) - n \ln(\mu / n)$ when `saturated = true`.
+#[inline]
+fn data_bin_nll(mu: f64, n: f64, saturated: bool) -> f64 {
+    if n == 0.0 {
+        mu
+    } else if saturated {
+        let u = (mu - n) / n;
+        if u.abs() < 0.05 {
+            n * phi_u(u)
+        } else {
+            (mu - n) - n * (mu / n).ln()
+        }
+    } else {
+        mu - n * mu.ln()
+    }
+}
+
 /// One lnN nuisance's effects: the cells it touches and, for each, log kappa_up, -log kappa_down, and their mean
 /// and half-difference (one array per quantity, so a pass over the cells reads only what it uses).
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -256,6 +321,24 @@ pub struct FormulaConstraint {
     pub sigma: f64,
 }
 
+/// Merged per-bin MC statistical uncertainty model for `autoMCStats` (`REV-STAT-08`).
+///
+/// - [`McStatModel::GaussianBbLite`] (default): CMS Combine's exact Gaussian Barlow–Beeston-lite
+///   (`CMSHistErrorPropagator`), with additive shift $\mu_b = V_b + T_b x_b$ and Gaussian
+///   constraint $\tfrac{1}{2}(x_b - g_b)^2$.
+/// - [`McStatModel::GammaBbLite`]: multiplicative Gamma/Poisson Barlow–Beeston-lite with
+///   effective MC count $m_b = V_b^2 / T_b^2$, strictly positive expected yield
+///   $\mu_b = V_b \beta_b$, and exact Poisson/Gamma constraint
+///   $m_b(\beta_b - \beta_{g,b} - \beta_{g,b} \ln(\beta_b / \beta_{g,b}))$ (reducing to
+///   $m_b(\beta_b - 1 - \ln \beta_b)$ at $g_b = 0$). Smooth everywhere (no kink at $n_b = 0$
+///   or large $T_b / V_b$), converging asymptotically to `GaussianBbLite` as $m_b \to \infty$.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum McStatModel {
+    #[default]
+    GaussianBbLite,
+    GammaBbLite,
+}
+
 /// The likelihood of one datacard.
 #[derive(Debug, Clone)]
 pub struct Model {
@@ -357,6 +440,9 @@ pub struct Model {
     /// Optional custom RooFit-style attributes per parameter (parallel to `names`), queried by `--freezeWithAttributes`
     /// in addition to built-in attributes (`group_*`, `flatParam`, `optimizeBounds`, etc.).
     pub param_attributes: Vec<Vec<String>>,
+    /// Merged per-bin `autoMCStats` statistical model (`GaussianBbLite` by default for Combine parity;
+    /// `GammaBbLite` for exact multiplicative Gamma/Poisson Barlow–Beeston, `REV-STAT-08`).
+    pub mc_stat_model: McStatModel,
 }
 
 /// How a template's bins relate to its rate: Combine's binned evaluation paths.
@@ -967,6 +1053,7 @@ impl Model {
             ignored_constraints: Vec::new(),
             flat_param_prior: false,
             param_attributes: vec![Vec::new(); n_params],
+            mc_stat_model: McStatModel::GaussianBbLite,
         };
         model.setup_mc_stats(card, mc_errors)?;
         if !card.discretes.is_empty() {
@@ -1305,6 +1392,13 @@ impl Model {
         let mut m = self.clone();
         let poi_idx = m.primary_poi();
         m.bounds[poi_idx].0 = f64::NEG_INFINITY;
+        m
+    }
+
+    /// Clone this model with its merged MC-statistics likelihood model set to `mode` (`REV-STAT-08`).
+    pub fn with_mc_stat_model(&self, mode: McStatModel) -> Self {
+        let mut m = self.clone();
+        m.mc_stat_model = mode;
         m
     }
 
@@ -1783,7 +1877,11 @@ impl Model {
 
     /// The best x_b of each Barlow-Beeston-lite bin (0 elsewhere), and T_b, for cell yields `nu_c` and bin yields
     /// `nu_b`. Frozen BB bins (`bb_frozen[j] == Some(val)`) bypass analytic profiling and hold `val`; masked bins
-    /// minimize only their Gaussian constraint (`bb_gobs[j]` clamped to bounds).
+    /// minimize only their constraint (`bb_gobs[j]` clamped to bounds).
+    ///
+    /// Under [`McStatModel::GammaBbLite`], returns the equivalent standardized pull
+    /// $x_b = \sqrt{m_b}(\hat\beta_b - 1) = (V_b / T_b)(\hat\beta_b - 1)$ so
+    /// $V_b + T_b x_b = V_b \hat\beta_b = \mu_b$ identically.
     pub fn bb_profile(&self, nu_c: &[f64], nu_b: &[f64]) -> (Vec<f64>, Vec<f64>) {
         let t = self.mc_error(nu_c);
         let mut x = vec![0.0; self.bins.len()];
@@ -1802,15 +1900,35 @@ impl Model {
             }
             if t[j] > 0.0 {
                 let (v, tj, n, g) = (nu_b[j], t[j], self.n_obs[j], self.bb_gobs[j]);
-                let b = tj + v / tj - g;
-                let c = v - n - (v / tj) * g;
-                let disc = (b * b - 4.0 * c).max(0.0);
-                let tmp = -0.5 * (b + 1f64.copysign(b) * disc.sqrt());
-                x[j] = if tmp == 0.0 {
-                    0.0
-                } else {
-                    np_maximum(tmp, c / tmp)
-                };
+                match self.mc_stat_model {
+                    McStatModel::GaussianBbLite => {
+                        let b = tj + v / tj - g;
+                        let c = v - n - (v / tj) * g;
+                        let disc = (b * b - 4.0 * c).max(0.0);
+                        let tmp = -0.5 * (b + 1f64.copysign(b) * disc.sqrt());
+                        x[j] = if tmp == 0.0 {
+                            0.0
+                        } else {
+                            np_maximum(tmp, c / tmp)
+                        };
+                    }
+                    McStatModel::GammaBbLite => {
+                        if v > 0.0 {
+                            let s = v / tj;
+                            let m = s * s;
+                            let beta_g = 1.0 + g / s;
+                            x[j] = if beta_g > 0.0 {
+                                let delta = (n - v * beta_g) / (v + m);
+                                s * delta + g
+                            } else {
+                                let beta = n / (v + m);
+                                s * (beta - 1.0)
+                            };
+                        } else {
+                            x[j] = 0.0;
+                        }
+                    }
+                }
                 // the bin's term is convex in x: within a range, its minimum is the nearest point to the free one
                 let (lo, hi) = self.bb_effective_bounds(j);
                 if lo.is_finite() || hi.is_finite() {
@@ -1823,23 +1941,25 @@ impl Model {
 
     /// Conditions at a point that make Hessian-based errors unreliable, as readable sentences.
     pub fn warnings(&self, params: &[f64]) -> Vec<String> {
-        let nu_c = self.cell_coeffs(params);
-        let nu_b = self.sum_by_bin(self.cell_yields(params).into_iter());
-        let (_, t) = self.bb_profile(&nu_c, &nu_b);
         let mut out = Vec::new();
-        for j in 0..self.bins.len() {
-            if self.bb[j]
-                && self.bb_frozen[j].is_none()
-                && !self.channel_mask[j]
-                && self.n_obs[j] == 0.0
-                && t[j] * t[j] >= nu_b[j]
-            {
-                out.push(format!(
-                    "bin {} observes 0 and its MC error ({}) exceeds sqrt(yield) ({}): its expectation is pinned at 0, a kink in the likelihood",
-                    self.bins[j],
-                    crate::pyfmt::g(t[j], 3),
-                    crate::pyfmt::g(nu_b[j].max(0.0).sqrt(), 3)
-                ));
+        if self.mc_stat_model == McStatModel::GaussianBbLite {
+            let nu_c = self.cell_coeffs(params);
+            let nu_b = self.sum_by_bin(self.cell_yields(params).into_iter());
+            let (_, t) = self.bb_profile(&nu_c, &nu_b);
+            for j in 0..self.bins.len() {
+                if self.bb[j]
+                    && self.bb_frozen[j].is_none()
+                    && !self.channel_mask[j]
+                    && self.n_obs[j] == 0.0
+                    && t[j] * t[j] >= nu_b[j]
+                {
+                    out.push(format!(
+                        "bin {} observes 0 and its MC error ({}) exceeds sqrt(yield) ({}): its expectation is pinned at 0, a kink in the likelihood",
+                        self.bins[j],
+                        crate::pyfmt::g(t[j], 3),
+                        crate::pyfmt::g(nu_b[j].max(0.0).sqrt(), 3)
+                    ));
+                }
             }
         }
         out
@@ -1865,7 +1985,29 @@ impl Model {
                 };
             }
             if self.bb[j] {
-                mu_nll += 0.5 * (x_j - self.bb_gobs[j]).powi(2);
+                match self.mc_stat_model {
+                    McStatModel::GaussianBbLite => {
+                        mu_nll += 0.5 * (x_j - self.bb_gobs[j]).powi(2);
+                    }
+                    McStatModel::GammaBbLite => {
+                        if t[j] > 0.0 && nu[j] > 0.0 {
+                            let s = nu[j] / t[j];
+                            let m = s * s;
+                            let g = self.bb_gobs[j];
+                            let beta_g = 1.0 + g / s;
+                            let beta = 1.0 + x_j / s;
+                            if beta > 0.0 {
+                                mu_nll += if beta_g > 0.0 {
+                                    m * gamma_kl(beta, beta_g, (x_j - g) / s)
+                                } else {
+                                    m * beta
+                                };
+                            } else if !(beta == 0.0 && beta_g <= 0.0) {
+                                mu_nll = f64::INFINITY;
+                            }
+                        }
+                    }
+                }
             }
         }
         let saved = self.with_mc_stats_off();
@@ -1894,14 +2036,46 @@ impl Model {
             .sum()
     }
 
+    /// Sum of per-bin saturated Poisson offsets $\sum_{b \text{ unmasked},\, n_b > 0} (n_b - n_b \ln n_b)$
+    /// (`REV-NUM-01`).
+    ///
+    /// Subtracting this constant from raw Poisson NLL yields the exact Poisson deviance (minimum `0.0`
+    /// at $\mu_b = n_b$). Use [`Model::nll_saturated`] to compute the deviance per bin directly without
+    /// catastrophic floating-point cancellation at $n_b \sim 10^8$.
+    pub fn saturated_nll_offset(&self) -> f64 {
+        (0..self.bins.len())
+            .filter(|&j| !self.channel_mask[j] && self.n_obs[j] > 0.0)
+            .map(|j| {
+                let n = self.n_obs[j];
+                n - n * n.ln()
+            })
+            .sum()
+    }
+
+    /// Saturated Poisson NLL at `params` (`REV-NUM-01`): mathematically equal to
+    /// `self.nll(params) - self.saturated_nll_offset()`, evaluated per bin via the cancellation-free
+    /// deviance $n_b\,\phi((\mu_b - n_b)/n_b)$ so high-count bins ($n_b \sim 10^8$) retain full precision.
+    pub fn nll_saturated(&self, params: &[f64]) -> f64 {
+        self.nll_and_grad_inner(params, true).0
+    }
+
+    /// Saturated Poisson NLL and exact analytic gradient at `params` (`REV-NUM-01`).
+    pub fn nll_and_grad_saturated(&self, params: &[f64]) -> (f64, Vec<f64>) {
+        self.nll_and_grad_inner(params, true)
+    }
+
     /// The negative log-likelihood at `params`.
     pub fn nll(&self, params: &[f64]) -> f64 {
-        self.nll_and_grad(params).0
+        self.nll_and_grad_inner(params, false).0
     }
 
     /// The negative log-likelihood at `params` and its gradient. A point where an unmasked bin that observes events
     /// expects none (or fewer) gives an infinite NLL and a zero gradient.
     pub fn nll_and_grad(&self, params: &[f64]) -> (f64, Vec<f64>) {
+        self.nll_and_grad_inner(params, false)
+    }
+
+    fn nll_and_grad_inner(&self, params: &[f64], saturated: bool) -> (f64, Vec<f64>) {
         let n_cells = self.cells.len();
         let (f, coefficients) = self.log_factor(params);
         let base: Vec<f64> = (0..n_cells)
@@ -1964,102 +2138,237 @@ impl Model {
             }
         }
         let nu_b = self.sum_by_bin(nu_c.iter().zip(&shape).map(|(c, f)| c * f));
-        let (x, t) = self.bb_profile(&nu_c, &nu_b);
+        let n_bins = self.bins.len();
+        let t: Vec<f64>;
+        let mut nll = 0.0;
+        let mut d_nll_dv = vec![0.0; n_bins];
+        let mut d_nll_dt = vec![0.0; n_bins];
 
-        // expected count with the MC-stat shift; a bin observing 0 may reach expectation 0: its term is mu, no log
-        let mut mu_b: Vec<f64> = (0..self.bins.len())
-            .map(|j| nu_b[j] + t[j] * x[j])
-            .collect();
-        let empty: Vec<bool> = self.n_obs.iter().map(|&n| n == 0.0).collect();
-        let mut clamped_zero = vec![false; self.bins.len()];
-        let mut bb_pinned_zero = vec![false; self.bins.len()];
-        for j in 0..self.bins.len() {
-            if self.channel_mask[j] {
-                continue;
-            }
-            if !mu_b[j].is_finite() {
-                return (f64::INFINITY, vec![0.0; params.len()]);
-            }
-            if empty[j] {
-                // For any unfrozen BB-lite bin observing n_b = 0 where the pinned root
-                // x_pin = -V_b / T_b exceeds the interior root x_int = g_b - T_b (and stays
-                // within effective BB bounds), the profiled expectation is pinned at mu_b = 0
-                // and the bin NLL is 0.5 * (-V_b / T_b - g_b)^2. Its exact derivative with
-                // respect to V_b and T_b uses effective pull -(x_b - g_b) / T_b (= V_b / T_b^2
-                // when g_b = 0).
-                if self.bb[j] && self.bb_frozen[j].is_none() && t[j] > 0.0 {
-                    let (lo, hi) = self.bb_effective_bounds(j);
-                    let x_pin = -nu_b[j] / t[j];
-                    let x_int = self.bb_gobs[j] - t[j];
-                    if x_pin > x_int && x_pin >= lo && x_pin <= hi {
-                        bb_pinned_zero[j] = true;
-                        mu_b[j] = 0.0;
+        match self.mc_stat_model {
+            McStatModel::GaussianBbLite => {
+                let (x, t_vec) = self.bb_profile(&nu_c, &nu_b);
+                t = t_vec;
+
+                // expected count with the MC-stat shift; a bin observing 0 may reach expectation 0: its term is mu, no log
+                let mut mu_b: Vec<f64> = (0..n_bins).map(|j| nu_b[j] + t[j] * x[j]).collect();
+                let empty: Vec<bool> = self.n_obs.iter().map(|&n| n == 0.0).collect();
+                let mut clamped_zero = vec![false; n_bins];
+                let mut bb_pinned_zero = vec![false; n_bins];
+                for j in 0..n_bins {
+                    if self.channel_mask[j] {
                         continue;
                     }
+                    if !mu_b[j].is_finite() {
+                        return (f64::INFINITY, vec![0.0; params.len()]);
+                    }
+                    if empty[j] {
+                        // For any unfrozen BB-lite bin observing n_b = 0 where the pinned root
+                        // x_pin = -V_b / T_b exceeds the interior root x_int = g_b - T_b (and stays
+                        // within effective BB bounds), the profiled expectation is pinned at mu_b = 0
+                        // and the bin NLL is 0.5 * (-V_b / T_b - g_b)^2. Its exact derivative with
+                        // respect to V_b and T_b uses effective pull -(x_b - g_b) / T_b (= V_b / T_b^2
+                        // when g_b = 0).
+                        if self.bb[j] && self.bb_frozen[j].is_none() && t[j] > 0.0 {
+                            let (lo, hi) = self.bb_effective_bounds(j);
+                            let x_pin = -nu_b[j] / t[j];
+                            let x_int = self.bb_gobs[j] - t[j];
+                            if x_pin > x_int && x_pin >= lo && x_pin <= hi {
+                                bb_pinned_zero[j] = true;
+                                mu_b[j] = 0.0;
+                                continue;
+                            }
+                        }
+                        // Otherwise, if mu_b < 0 (e.g. negative r / interference or frozen/bound-clamped BB),
+                        // floor the Poisson expectation at 0 with zero pull so NLL and gradient stay consistent.
+                        let bb_unfrozen_roundoff = self.bb[j]
+                            && self.bb_frozen[j].is_none()
+                            && nu_b[j] >= 0.0
+                            && mu_b[j] >= -1e-12 * (nu_b[j].abs() + t[j] * x[j].abs()).max(1.0);
+                        if mu_b[j] < 0.0 && !bb_unfrozen_roundoff {
+                            clamped_zero[j] = true;
+                        }
+                        mu_b[j] = np_maximum(mu_b[j], 0.0);
+                    } else if mu_b[j] <= 0.0 {
+                        return (f64::INFINITY, vec![0.0; params.len()]);
+                    }
                 }
-                // Otherwise, if mu_b < 0 (e.g. negative r / interference or frozen/bound-clamped BB),
-                // floor the Poisson expectation at 0 with zero pull so NLL and gradient stay consistent.
-                let bb_unfrozen_roundoff = self.bb[j]
-                    && self.bb_frozen[j].is_none()
-                    && nu_b[j] >= 0.0
-                    && mu_b[j] >= -1e-12 * (nu_b[j].abs() + t[j] * x[j].abs()).max(1.0);
-                if mu_b[j] < 0.0 && !bb_unfrozen_roundoff {
-                    clamped_zero[j] = true;
+                for (j, &mu) in mu_b.iter().enumerate() {
+                    if self.channel_mask[j] {
+                        continue;
+                    }
+                    nll += data_bin_nll(mu, self.n_obs[j], saturated);
                 }
-                mu_b[j] = np_maximum(mu_b[j], 0.0);
-            } else if mu_b[j] <= 0.0 {
-                return (f64::INFINITY, vec![0.0; params.len()]);
+                nll += 0.5
+                    * (0..n_bins)
+                        .filter(|&j| self.bb[j])
+                        .map(|j| (x[j] - self.bb_gobs[j]).powi(2))
+                        .sum::<f64>();
+                for j in 0..n_bins {
+                    if empty[j] || self.channel_mask[j] {
+                        mu_b[j] = 1.0; // only n/mu is used below; n = 0 or masked there
+                    }
+                }
+
+                // dNLL/dnu_c: through V_b, and through T_b (x_b is at its optimum or frozen, so dx_b/dtheta drops out;
+                // when an unfrozen zero-count BB bin is pinned at x_b = -V_b / T_b, the exact effective pull is -(x_b - g_b)/T_b)
+                for j in 0..n_bins {
+                    let p = if self.channel_mask[j] || clamped_zero[j] {
+                        0.0
+                    } else if bb_pinned_zero[j] {
+                        -(x[j] - self.bb_gobs[j]) / t[j]
+                    } else {
+                        1.0 - self.n_obs[j] / mu_b[j]
+                    };
+                    d_nll_dv[j] = p;
+                    d_nll_dt[j] = p * x[j];
+                }
             }
-        }
-        let mut nll = 0.0;
-        for j in 0..self.bins.len() {
-            if self.channel_mask[j] {
-                continue;
-            }
-            let log_term = if empty[j] {
-                0.0
-            } else {
-                self.n_obs[j] * mu_b[j].ln()
-            };
-            nll += mu_b[j] - log_term;
-        }
-        nll += 0.5
-            * (0..self.bins.len())
-                .filter(|&j| self.bb[j])
-                .map(|j| (x[j] - self.bb_gobs[j]).powi(2))
-                .sum::<f64>();
-        for j in 0..self.bins.len() {
-            if empty[j] || self.channel_mask[j] {
-                mu_b[j] = 1.0; // only n/mu is used below; n = 0 or masked there
+            McStatModel::GammaBbLite => {
+                t = self.mc_error(&nu_c);
+                for j in 0..n_bins {
+                    let v = nu_b[j];
+                    let tj = t[j];
+                    let n = self.n_obs[j];
+                    let masked = self.channel_mask[j];
+
+                    if !self.bb[j] || tj <= 0.0 {
+                        if masked {
+                            continue;
+                        }
+                        if !v.is_finite() {
+                            return (f64::INFINITY, vec![0.0; params.len()]);
+                        }
+                        if n == 0.0 {
+                            if v > 0.0 {
+                                nll += v;
+                                d_nll_dv[j] = 1.0;
+                            }
+                        } else if v <= 0.0 {
+                            return (f64::INFINITY, vec![0.0; params.len()]);
+                        } else {
+                            nll += data_bin_nll(v, n, saturated);
+                            d_nll_dv[j] = 1.0 - n / v;
+                        }
+                        continue;
+                    }
+
+                    if !v.is_finite() || !tj.is_finite() {
+                        return (f64::INFINITY, vec![0.0; params.len()]);
+                    }
+                    if v <= 0.0 {
+                        if !masked && n > 0.0 {
+                            return (f64::INFINITY, vec![0.0; params.len()]);
+                        }
+                        continue;
+                    }
+
+                    let s = v / tj;
+                    let m = s * s;
+                    let g = self.bb_gobs[j];
+                    let beta_g = 1.0 + g / s;
+
+                    let (beta, delta, fixed_x_opt) = if let Some(x_f) = self.bb_frozen[j] {
+                        (1.0 + x_f / s, (x_f - g) / s, Some(x_f))
+                    } else if masked {
+                        let (lo, hi) = self.bb_effective_bounds(j);
+                        let clamped = (lo.is_finite() && g < lo) || (hi.is_finite() && g > hi);
+                        if clamped {
+                            let x_c = g.clamp(lo, hi);
+                            (1.0 + x_c / s, (x_c - g) / s, Some(x_c))
+                        } else {
+                            // Unconstrained masked optimum: beta = beta_g (or 0+ if beta_g <= 0) => NLL_MC = 0, ds = 0
+                            continue;
+                        }
+                    } else {
+                        let (lo, hi) = self.bb_effective_bounds(j);
+                        if beta_g > 0.0 {
+                            let delta_free = (n - v * beta_g) / (v + m);
+                            let x_free = s * delta_free + g;
+                            let clamped =
+                                (lo.is_finite() && x_free < lo) || (hi.is_finite() && x_free > hi);
+                            if clamped {
+                                let x_c = x_free.clamp(lo, hi);
+                                (1.0 + x_c / s, (x_c - g) / s, Some(x_c))
+                            } else {
+                                (beta_g + delta_free, delta_free, None)
+                            }
+                        } else {
+                            let beta_free = n / (v + m);
+                            let x_free = s * (beta_free - 1.0);
+                            let clamped =
+                                (lo.is_finite() && x_free < lo) || (hi.is_finite() && x_free > hi);
+                            if clamped {
+                                let x_c = x_free.clamp(lo, hi);
+                                (1.0 + x_c / s, (x_c - g) / s, Some(x_c))
+                            } else {
+                                (beta_free, 0.0, None)
+                            }
+                        }
+                    };
+
+                    if !beta.is_finite() {
+                        return (f64::INFINITY, vec![0.0; params.len()]);
+                    }
+                    if beta <= 0.0 {
+                        if (!masked && n > 0.0) || beta_g > 0.0 || beta < 0.0 {
+                            return (f64::INFINITY, vec![0.0; params.len()]);
+                        }
+                        continue;
+                    }
+
+                    let d_data_dv = if masked {
+                        0.0
+                    } else {
+                        let mu = v * beta;
+                        nll += data_bin_nll(mu, n, saturated);
+                        if n > 0.0 {
+                            beta - n / v
+                        } else {
+                            beta
+                        }
+                    };
+
+                    let ds_mc = if beta_g > 0.0 {
+                        let kl = gamma_kl(beta, beta_g, delta);
+                        nll += m * kl;
+                        2.0 * s * kl + g * safe_ln_ratio(beta, beta_g, delta)
+                    } else {
+                        nll += m * beta;
+                        2.0 * s * beta
+                    };
+
+                    let ds_tot = if let Some(x_fix) = fixed_x_opt {
+                        let m_obs = if beta_g > 0.0 { m * beta_g } else { 0.0 };
+                        let dl_dbeta = if masked {
+                            m - m_obs / beta
+                        } else {
+                            (v + m) - (n + m_obs) / beta
+                        };
+                        ds_mc - dl_dbeta * (x_fix / m)
+                    } else {
+                        ds_mc
+                    };
+
+                    d_nll_dv[j] = d_data_dv + ds_tot / tj;
+                    d_nll_dt[j] = -(s * ds_tot) / tj;
+                }
             }
         }
 
-        // dNLL/dnu_c: through V_b, and through T_b (x_b is at its optimum or frozen, so dx_b/dtheta drops out;
-        // when an unfrozen zero-count BB bin is pinned at x_b = -V_b / T_b, the exact effective pull is -(x_b - g_b)/T_b)
-        let pull: Vec<f64> = (0..self.bins.len())
-            .map(|j| {
-                if self.channel_mask[j] || clamped_zero[j] {
-                    0.0
-                } else if bb_pinned_zero[j] {
-                    -(x[j] - self.bb_gobs[j]) / t[j]
-                } else {
-                    1.0 - self.n_obs[j] / mu_b[j]
-                }
-            })
-            .collect();
         let g_nu: Vec<f64> = (0..n_cells)
             .map(|i| {
                 let b = self.cell_bin[i];
-                if pull[b] == 0.0 {
+                let dv = d_nll_dv[b];
+                let dt = d_nll_dt[b];
+                if dv == 0.0 && dt == 0.0 {
                     return 0.0;
                 }
-                let safe_t = if t[b] > 0.0 { t[b] } else { 1.0 };
-                let d_t = if self.bb[b] {
-                    self.rel_err[i].powi(2) * nu_c[i] / safe_t
+                let d_t = if dt != 0.0 && self.bb[b] && t[b] > 0.0 && self.rel_err[i] != 0.0 {
+                    self.rel_err[i].powi(2) * nu_c[i] / t[b]
                 } else {
                     0.0
                 };
-                pull[b] * (shape[i] + x[b] * d_t)
+                dv * shape[i] + dt * d_t
             })
             .collect();
         // dNLL/dlog(nu_c)
@@ -2189,7 +2498,7 @@ impl Model {
                 } else {
                     stat_factor[c]
                 };
-                let wb = pull[self.cell_bin[c]] * nu_c[c] * sf;
+                let wb = d_nll_dv[self.cell_bin[c]] * nu_c[c] * sf;
                 if wb != 0.0 {
                     any_nonzero = true;
                 }
@@ -2217,7 +2526,7 @@ impl Model {
             }
         }
         for s in &self.cell_stats {
-            let (pb, c) = (pull[self.cell_bin[s.cell]], nu_c[s.cell]);
+            let (pb, c) = (d_nll_dv[self.cell_bin[s.cell]], nu_c[s.cell]);
             grad[s.param] += match s.poisson {
                 Some(n) => pb * c * (shape[s.cell] / params[s.param].max(f64::MIN_POSITIVE)).max(0.0) * if n > 0.0 { 1.0 } else { 0.0 },
                 None => pb * c * self.rel_err[s.cell],

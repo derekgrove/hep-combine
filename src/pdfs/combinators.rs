@@ -1358,11 +1358,11 @@ impl AddPdf {
             return Ok(0.0);
         }
 
-        // Check if all children are simple (non-Add, non-conditional Prod) so we can cache Z_k once.
+        // Check if all children have constant domain-independent normalization so we can cache Z_k once.
         let all_cacheable = self
             .pdfs
             .iter()
-            .all(|p| !matches!(p, Pdf::Add(_) | Pdf::Prod(_)));
+            .all(|p| p.has_constant_norm(domain.len()));
 
         let want_grad = !grad_out.is_empty();
         let n_grad = grad_out.len();
@@ -1706,6 +1706,19 @@ impl ProdPdf {
                 Pdf::Poisson(p) => vec![p.obs_idx],
                 Pdf::Hist(p) => vec![p.obs_idx],
                 Pdf::ParametricHist(p) => vec![p.obs_idx],
+                Pdf::FftConv(p) => vec![p.obs_idx],
+                Pdf::ModZ(p) => vec![p.obs_idx],
+                Pdf::SumTwoExp(p) => vec![p.obs_idx],
+                Pdf::FastVerticalInterpHist2D(p) => {
+                    if p.conditional {
+                        vec![p.obs_y]
+                    } else {
+                        let mut v = cobs.to_vec();
+                        v.sort_unstable();
+                        v.dedup();
+                        v
+                    }
+                }
                 Pdf::ParametricShapeBin(p) => cond_norm_obs(&p.pdf, cobs),
                 Pdf::Add(a) => {
                     let mut v = Vec::new();
@@ -1726,7 +1739,10 @@ impl ProdPdf {
         }
         match &f.conditional_obs {
             Some(cobs) => cond_norm_obs(&f.pdf, cobs),
-            None => f.pdf.observables(),
+            None => match &f.pdf {
+                Pdf::FastVerticalInterpHist2D(p) if p.conditional => vec![p.obs_y],
+                _ => f.pdf.observables(),
+            },
         }
     }
 
@@ -1869,7 +1885,12 @@ impl ProdPdf {
             for &fi in &g.factor_indices {
                 let f = &self.factors[fi];
                 let v = match &f.pdf {
-                    Pdf::Add(_) | Pdf::Prod(_) | Pdf::ParametricShapeBin(_) => {
+                    Pdf::Add(_)
+                    | Pdf::Prod(_)
+                    | Pdf::ParametricShapeBin(_)
+                    | Pdf::FftConv(_)
+                    | Pdf::SumTwoExp(_)
+                    | Pdf::FastVerticalInterpHist2D(_) => {
                         match &f.conditional_obs {
                             None => f.pdf.eval_norm_and_grad(x, domain, params, &mut [])?,
                             Some(cobs) => f.pdf.eval_norm_conditional_and_grad(
@@ -1893,7 +1914,12 @@ impl ProdPdf {
             let f = &self.factors[fi];
             let mut fg = vec![0.0_f64; grad_out.len()];
             let v = match &f.pdf {
-                Pdf::Add(_) | Pdf::Prod(_) | Pdf::ParametricShapeBin(_) => {
+                Pdf::Add(_)
+                | Pdf::Prod(_)
+                | Pdf::ParametricShapeBin(_)
+                | Pdf::FftConv(_)
+                | Pdf::SumTwoExp(_)
+                | Pdf::FastVerticalInterpHist2D(_) => {
                     match &f.conditional_obs {
                         None => f.pdf.eval_norm_and_grad(x, domain, params, &mut fg)?,
                         Some(cobs) => f.pdf.eval_norm_conditional_and_grad(

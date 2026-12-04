@@ -18,15 +18,21 @@
 
 pub mod analytic;
 pub mod combinators;
+pub mod fft_conv;
 pub mod special;
 
 pub use analytic::{
     Argus, Bernstein, BifurGauss, BreitWigner, Chebychev, CrystalBall, Dijet, DoubleCrystalBall,
-    Exponential, Gamma, Gaussian, Landau, Laurent, Poisson, PowerLaw, SumExp, Uniform, Voigtian,
+    Exponential, FastVerticalInterpHist2DPdf, Gamma, Gaussian, Landau, Laurent, ModZPdf, Poisson,
+    PowerLaw, SumExp, SumTwoExpPdf, Uniform, Voigtian,
 };
 pub use combinators::{
     AddMode, AddPdf, GenericArg, GenericPdf, HistInterpolation, HistPdf, ParametricHistPdf,
     ParametricShapeBinPdf, ProdFactor, ProdPdf,
+};
+pub use fft_conv::{
+    fft_radix2, ifft_radix2, normalize_fft_bins, BufferStrategy, Complex, FftConvPdf,
+    DEFAULT_BUFFER_FRACTION, DEFAULT_FFT_BINS, MAX_BUFFER_FRACTION, MAX_FFT_BINS, MIN_FFT_BINS,
 };
 
 use crate::fit::Rng;
@@ -650,6 +656,10 @@ pub enum Pdf {
     Prod(ProdPdf),
     ParametricShapeBin(ParametricShapeBinPdf),
     ParametricHist(ParametricHistPdf),
+    FftConv(Box<FftConvPdf>),
+    FastVerticalInterpHist2D(FastVerticalInterpHist2DPdf),
+    ModZ(ModZPdf),
+    SumTwoExp(SumTwoExpPdf),
 }
 
 impl Pdf {
@@ -681,6 +691,10 @@ impl Pdf {
             Self::Prod(p) => p.eval_unnorm_and_grad(x, params, grad_out),
             Self::ParametricShapeBin(p) => p.eval_unnorm_and_grad(x, params, grad_out),
             Self::ParametricHist(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::FftConv(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::FastVerticalInterpHist2D(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::ModZ(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::SumTwoExp(p) => p.eval_unnorm_and_grad(x, params, grad_out),
         }
     }
 
@@ -724,6 +738,12 @@ impl Pdf {
             Self::Prod(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
             Self::ParametricShapeBin(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
             Self::ParametricHist(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::FftConv(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::FastVerticalInterpHist2D(p) => {
+                p.integral_and_grad_at(cond_x, domain, params, grad_out)
+            }
+            Self::ModZ(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::SumTwoExp(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
         }
     }
 
@@ -761,6 +781,10 @@ impl Pdf {
             Self::Prod(p) => p.eval_norm_and_grad(x, domain, params, grad_out),
             Self::ParametricShapeBin(p) => p.eval_norm_and_grad(x, domain, params, grad_out),
             Self::ParametricHist(p) => p.eval_norm_and_grad(x, domain, params, grad_out),
+            Self::FftConv(p) => p.eval_norm_and_grad(x, domain, params, grad_out),
+            Self::FastVerticalInterpHist2D(p) => p.eval_norm_and_grad(x, domain, params, grad_out),
+            Self::ModZ(p) => p.eval_norm_and_grad(x, domain, params, grad_out),
+            Self::SumTwoExp(p) => p.eval_norm_and_grad(x, domain, params, grad_out),
             _ => self.eval_leaf_norm_and_grad(x, domain, params, grad_out),
         }
     }
@@ -846,6 +870,16 @@ impl Pdf {
                 }
                 Ok(total)
             }
+            Self::FastVerticalInterpHist2D(p) => {
+                if p.conditional || (cond_obs.len() == 1 && cond_obs[0] == p.obs_y) {
+                    p.eval_x_slice_norm_and_grad(x, domain, params, grad_out)
+                } else {
+                    p.eval_norm_and_grad(x, domain, params, grad_out)
+                }
+            }
+            Self::FftConv(p) => p.eval_norm_and_grad(x, domain, params, grad_out),
+            Self::ModZ(p) => p.eval_norm_and_grad(x, domain, params, grad_out),
+            Self::SumTwoExp(p) => p.eval_norm_and_grad(x, domain, params, grad_out),
             _ => {
                 // For any 1D analytic PDF whose parameters reference conditioning obs via ParamRef::Obs,
                 // `integral_and_grad_at(x, domain, ...)` integrates ONLY over self.obs_idx while keeping x fixed!
@@ -920,6 +954,63 @@ impl Pdf {
             }
             Self::ParametricHist(p) => {
                 p.eval_log_norm_batch(columns, domain, params, weights, grad_out)
+            }
+            Self::FftConv(p) => p.eval_log_norm_batch(columns, domain, params, weights, grad_out),
+            Self::FastVerticalInterpHist2D(p) => {
+                p.eval_log_norm_batch(columns, domain, params, weights, grad_out)
+            }
+            Self::SumTwoExp(p) => p.eval_log_norm_batch(columns, domain, params, weights, grad_out),
+            Self::ModZ(p) if !p.bern_coeffs.is_empty() && (p.xmin.is_none() || p.xmax.is_none()) => {
+                let n_events = validate_batch_columns(columns, weights)?;
+                if n_events == 0 {
+                    return Ok(0.0);
+                }
+                let (lo, hi) = domain_1d(domain, p.obs_idx)?;
+                let want_grad = !grad_out.is_empty();
+                let mut z_grad = if want_grad {
+                    vec![0.0_f64; grad_out.len()]
+                } else {
+                    Vec::new()
+                };
+                let z = p.integral_and_grad_at(&[], domain, params, &mut z_grad)?;
+                if !z.is_finite() || z <= 0.0 {
+                    return Err(format!("ModZPdf has non-positive normalization integral {z}"));
+                }
+                let ln_z = z.ln();
+                let mut total_ll = 0.0_f64;
+                let mut sum_w = 0.0_f64;
+                let mut x_buf = vec![0.0_f64; columns.len()];
+                let mut g_scratch = if want_grad {
+                    vec![0.0_f64; grad_out.len()]
+                } else {
+                    Vec::new()
+                };
+                for e in 0..n_events {
+                    let we = weights.map_or(1.0, |w| w[e]);
+                    for (c, col) in columns.iter().enumerate() {
+                        x_buf[c] = col[e];
+                    }
+                    g_scratch.fill(0.0);
+                    let g = p.eval_at_range(&x_buf, params, Some((lo, hi)), &mut g_scratch);
+                    if !g.is_finite() || g <= 0.0 {
+                        return Err(format!("non-positive ModZPdf value {g} at event {e}"));
+                    }
+                    total_ll += we * (g.ln() - ln_z);
+                    sum_w += we;
+                    if want_grad {
+                        let fac = we / g;
+                        for (dst, &src) in grad_out.iter_mut().zip(&g_scratch) {
+                            *dst += fac * src;
+                        }
+                    }
+                }
+                if want_grad {
+                    let fac = sum_w / z;
+                    for (dst, &zg) in grad_out.iter_mut().zip(&z_grad) {
+                        *dst -= fac * zg;
+                    }
+                }
+                Ok(total_ll)
             }
             _ => {
                 let n_events = validate_batch_columns(columns, weights)?;
@@ -1012,6 +1103,12 @@ impl Pdf {
         if let Self::ParametricHist(ph) = self {
             return ph.bin_integrals_and_grad(edges, params);
         }
+        if let Self::FftConv(fc) = self {
+            return fc.bin_integrals_and_grad(edges, params);
+        }
+        if let Self::SumTwoExp(s2e) = self {
+            return s2e.bin_integrals_and_grad(edges, params);
+        }
 
         let obs = self.observables();
         if obs.len() != 1 {
@@ -1079,6 +1176,7 @@ impl Pdf {
             Self::Uniform(p) => p.sample(domain, n, rng),
             Self::ParametricShapeBin(p) => p.sample(domain, params, n, rng),
             Self::ParametricHist(p) => p.sample(domain, params, n, rng),
+            Self::FastVerticalInterpHist2D(p) => p.sample(domain, params, n, rng),
             _ => {
                 let obs = self.observables();
                 if obs.len() != 1 {
@@ -1119,6 +1217,25 @@ impl Pdf {
             Self::PowerLaw(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
             Self::Hist(p) => p.sample_1d(lo, hi, n, rng),
             Self::ParametricHist(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
+            Self::FftConv(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
+            Self::SumTwoExp(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
+            Self::ModZ(p) => {
+                let oi = p.obs_idx;
+                let max_obs = cond_x.len().max(oi + 1);
+                let mut x_buf = vec![0.0_f64; max_obs];
+                for (i, &v) in cond_x.iter().enumerate() {
+                    x_buf[i] = v;
+                }
+                let hints = p.hints(cond_x, params);
+                let bern_range = match (p.xmin, p.xmax) {
+                    (Some(xlo), Some(xhi)) => Some((xlo, xhi)),
+                    _ => Some((lo, hi)),
+                };
+                sample_1d_rejection(lo, hi, &hints, n, rng, |xv| {
+                    x_buf[oi] = xv;
+                    p.eval_at_range(&x_buf, params, bern_range, &mut [])
+                })
+            }
             _ => {
                 let oi = self.primary_1d_obs()?;
                 let max_obs = cond_x.len().max(oi + 1);
@@ -1162,6 +1279,13 @@ impl Pdf {
             Self::Poisson(p) => Ok(p.obs_idx),
             Self::Hist(p) => Ok(p.obs_idx),
             Self::ParametricHist(p) => Ok(p.obs_idx),
+            Self::FftConv(p) => Ok(p.obs_idx),
+            Self::ModZ(p) => Ok(p.obs_idx),
+            Self::SumTwoExp(p) => Ok(p.obs_idx),
+            Self::FastVerticalInterpHist2D(_) => Err(
+                "FastVerticalInterpHist2DPdf is 2D and does not have a single primary observable"
+                    .into(),
+            ),
             Self::Generic(p) => {
                 for b in &p.bindings {
                     if let GenericArg::Obs(oi) = b {
@@ -1200,6 +1324,13 @@ impl Pdf {
             Self::Hist(p) => p.breakpoints_at(p.obs_idx),
             Self::ParametricHist(p) => p.bin_edges.clone(),
             Self::ParametricShapeBin(p) => p.bin_edges.clone(),
+            Self::FftConv(p) => p.hints(cond_x, &[], params),
+            Self::ModZ(p) => p.hints(cond_x, params),
+            Self::FastVerticalInterpHist2D(p) => {
+                let mut h = p.x_edges.clone();
+                h.extend_from_slice(&p.y_edges);
+                h
+            }
             Self::Add(p) => p
                 .pdfs
                 .iter()
@@ -1392,6 +1523,38 @@ impl Pdf {
             Self::ParametricHist(p) => {
                 out.extend(p.features_at(obs_idx, cond_x, params));
             }
+            Self::FftConv(p) => {
+                out.extend(p.features_at(obs_idx, cond_x, domain, params));
+            }
+            Self::FastVerticalInterpHist2D(p) => {
+                out.extend(p.features_at(obs_idx, cond_x, params));
+            }
+            Self::ModZ(p) if p.obs_idx == obs_idx => {
+                if let Some((lo, hi)) = dom_range {
+                    out.extend(p.features_on(cond_x, lo, hi, params));
+                } else {
+                    let m = p.m.eval_at(cond_x, params);
+                    let w = p.w.eval_at(cond_x, params).abs();
+                    if m.is_finite() && w.is_finite() && w > 0.0 {
+                        out.push((m, w));
+                    }
+                }
+            }
+            Self::SumTwoExp(p) if p.obs_idx == obs_idx => {
+                if let Some((lo, hi)) = dom_range {
+                    let range = hi - lo;
+                    for lam_ref in [&p.a1, &p.a2] {
+                        let lam = lam_ref.eval_at(cond_x, params);
+                        if lam.is_finite() && lam != 0.0 {
+                            let s = 1.0 / lam.abs();
+                            if s < 0.05 * range {
+                                let edge = if lam < 0.0 { lo } else { hi };
+                                out.push((edge, s));
+                            }
+                        }
+                    }
+                }
+            }
             Self::Generic(p) => {
                 let (feats, _) = p.features_and_breakpoints_at(obs_idx, cond_x, domain, params);
                 out.extend(feats);
@@ -1489,6 +1652,9 @@ impl Pdf {
                 out.extend(p.breakpoints_at(obs_idx));
             }
             Self::ParametricHist(p) => {
+                out.extend(p.breakpoints_at(obs_idx));
+            }
+            Self::FastVerticalInterpHist2D(p) => {
                 out.extend(p.breakpoints_at(obs_idx));
             }
             Self::ParametricShapeBin(p) => {
@@ -1614,6 +1780,11 @@ impl Pdf {
             Self::Chebychev(p) => p.coeffs.iter().all(|r| !r.uses_obs()),
             Self::Laurent(p) => p.coeffs.iter().all(|r| !r.uses_obs()),
             Self::Dijet(p) => p.params.iter().all(|r| !r.uses_obs()),
+            Self::FftConv(_) | Self::SumTwoExp(_) => false,
+            Self::FastVerticalInterpHist2D(p) => {
+                !p.conditional && p.morph_params.iter().all(|r| !r.uses_obs())
+            }
+            Self::ModZ(p) => p.has_constant_norm(),
         }
     }
 
@@ -1643,6 +1814,10 @@ impl Pdf {
             Self::Prod(p) => p.collect_params(out),
             Self::ParametricShapeBin(p) => p.collect_params(out),
             Self::ParametricHist(p) => p.collect_params(out),
+            Self::FftConv(p) => p.collect_params(out),
+            Self::FastVerticalInterpHist2D(p) => p.collect_params(out),
+            Self::ModZ(p) => p.collect_params(out),
+            Self::SumTwoExp(p) => p.collect_params(out),
         }
     }
 
@@ -1672,6 +1847,10 @@ impl Pdf {
             Self::Prod(p) => p.collect_obs(out),
             Self::ParametricShapeBin(p) => p.collect_obs(out),
             Self::ParametricHist(p) => p.collect_obs(out),
+            Self::FftConv(p) => p.collect_obs(out),
+            Self::FastVerticalInterpHist2D(p) => p.collect_obs(out),
+            Self::ModZ(p) => p.collect_obs(out),
+            Self::SumTwoExp(p) => p.collect_obs(out),
         }
     }
 }

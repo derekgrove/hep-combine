@@ -2494,6 +2494,7 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
         ignored_constraints,
         flat_param_prior,
         param_attributes,
+        mc_stat_model: Default::default(),
     })
 }
 
@@ -3222,6 +3223,7 @@ pub fn import_pyhf_json(json_str: &str) -> Result<Model, String> {
         ignored_constraints: Vec::new(),
         flat_param_prior: false,
         param_attributes: vec![Vec::new(); n_params],
+        mc_stat_model: Default::default(),
     })
 }
 
