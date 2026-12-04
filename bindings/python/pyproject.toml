@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "hep-combine"
-version = "1.2.0"
+version = "1.2.1"
 description = "Python bindings for hep-combine: pure-Rust CMS Combine statistical fitting engine"
 readme = "README.md"
 requires-python = ">=3.9"

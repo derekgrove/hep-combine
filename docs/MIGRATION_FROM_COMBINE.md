@@ -1,5 +1,7 @@
 # Migrating from CMS Combine to `hep-combine`
 
+> [Documentation Hub](README.md) · [CLI Reference](CLI_REFERENCE.md) · [Examples](EXAMPLES.md) · [Statistical Methods](STATISTICAL_METHODS.md) · **Migration Guide** · [Validation & Benchmarks](VALIDATION_AND_BENCHMARKS.md)
+
 `hep-combine` is a standalone, zero-ROOT, zero-CMSSW statistical fitting engine written in pure Rust (`#![forbid(unsafe_code)]`) that implements the CMS Combine likelihood, statistical methods, and ROOT output formats. You can adopt it incrementally: start with a zero-change drop-in `combine` symlink, or switch to the single-command native `hep-combine` workflows and Python/Rust API facade.
 
 > Tip: Run `hep-combine migrate` (or `hep-combine migrate --json`) at any time in your terminal for a quick interactive cheat-sheet.
@@ -197,3 +199,7 @@ hep-combine hs3          card.txt --to-hs3 model.hs3.json --to-pyhf model.pyhf.j
 - **Scale to 1,000+ nuisances**: Use `hep-combine krylov-fit` (matrix-free trust-region Newton-CG) and `hep-combine global-impacts --krylov` instead of dense $O(N^3)$ Hessians.
 - **Parallel toys & scans**: `impacts`, `scan`, `gof`, `hybrid-limits`, `feldman-cousins`, and `envelope-scan` parallelize automatically across CPU cores with bit-reproducible SplitMix64 per-toy seeds.
 - **Catch bad cards in milliseconds**: Run `hep-combine lint card.txt` and `hep-combine validate card.txt` before launching multi-hour batch grids.
+
+---
+
+[Documentation Hub](README.md) · [CLI Reference](CLI_REFERENCE.md) · [Examples](EXAMPLES.md) · [Statistical Methods](STATISTICAL_METHODS.md) · [Validation & Benchmarks](VALIDATION_AND_BENCHMARKS.md)
