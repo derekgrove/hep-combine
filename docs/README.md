@@ -2,6 +2,8 @@
 
 Welcome to the documentation hub for **`hep-combine`** — a pure safe Rust (`#![forbid(unsafe_code)]`) statistical analysis and combination engine implementing the CMS Combine likelihood, statistical methods, parametric/`RooMultiPdf` workspaces, and ROOT output formats with zero ROOT or CMSSW installation.
 
+> **Unofficial Implementation (R&D Use Only):** `hep-combine` is an independent, unofficial implementation of CMS Combine and is not affiliated with or endorsed by the CMS Collaboration. Results are not certified for direct publication: use `hep-combine` for ultra-fast R&D, iteration, and datacard debugging, then run finalized datacards through official [CMS Combine](https://cms-analysis.github.io/HiggsAnalysis-CombinedLimit/) for final published numbers. See [Validation, Benchmarks & Security](VALIDATION_AND_BENCHMARKS.md) for measured agreement against CMS Combine `v10.3.1`.
+
 ## Documentation Index
 
 | Guide | Audience & Contents |

@@ -2,9 +2,13 @@
 
 Pure safe Rust (`#![forbid(unsafe_code)]`) CMS Combine statistical analysis and combination engine: maximum-likelihood fits, pulls, pre/post-fit yields, profile-likelihood impacts, `AsymptoticLimits`, parallel `HybridNew`, discovery significances, goodness-of-fit, Bayesian & HMC credible intervals, `RooMultiPdf` discrete profiling, HS3 `v0.2` / `pyhf` interoperability, CMS Simplified Likelihoods (`SLv1`/`SLv2`), and publication-ready plots — with **zero ROOT or CMSSW installation**. Binary ROOT shape histograms and `RooWorkspace` files are read and written directly via [`hep-root`](https://crates.io/crates/hep-root).
 
-`hep-combine` builds the exact CMS Combine likelihood (`v10.3.1` / `v11.1.0`), fits a 456-bin analysis datacard in under a second, and scales to 1,000+ nuisances via matrix-free Krylov Newton-CG. It provides a drop-in `combine` CLI mode, 40 native single-step subcommands, a stable `1.x` Rust library facade (`hep_combine::api`) with FIPS 180-4 SHA-256 run provenance, GIL-released Python bindings (`bindings/python/`), and a pure-Python reference (`python/`).
+`hep-combine` implements the CMS Combine likelihood (validated directly against `v10.3.1`, with CLI and algorithmic behavior aligned through `v11.1.0`), fits a 456-bin analysis datacard in under a second, and scales to 1,000+ nuisances via matrix-free Krylov Newton-CG. It provides a drop-in `combine` CLI mode, 40 native single-step subcommands, a stable `1.x` Rust library facade (`hep_combine::api`) with FIPS 180-4 SHA-256 run provenance, GIL-released Python bindings (`bindings/python/`), and a pure-Python reference (`python/`).
 
 Minimum Rust version: `1.91`. The `plots` feature (vector PDF/SVG and PNG rendering) is enabled by default; pass `--no-default-features` for a leaner headless build. *(Previously published as `cardfit` through `0.3.0` and `combine-fit` through `0.3.2`.)*
+
+> **Disclaimer — Unofficial Implementation (R&D Use Only):** `hep-combine` is an **independent, unofficial** implementation of CMS Combine and is not affiliated with or endorsed by the CMS Collaboration or the official Combine development team. **Results computed with `hep-combine` are not certified for published analyses** and should not be used directly as final collaboration results. Its intended role is as an ultra-fast R&D, iteration, and datacard-debugging tool — letting you explore fits, limits, pulls, impacts, and datacard health in a fraction of the time — before running your finalized datacards through official [CMS Combine](https://cms-analysis.github.io/HiggsAnalysis-CombinedLimit/) to produce final published numbers.
+>
+> For confidence during R&D, `hep-combine` has been extensively cross-checked directly against **CMS Combine `v10.3.1`** (and `CombineHarvester` `ValidateDatacards.py` on ROOT `6.34.10`); see Section 5 below for measured agreement across methods.
 
 ## 1. Quickstart & installation
 
@@ -123,7 +127,25 @@ env = ws.envelope_scan(n_points=25, strategy="auto")        # RooMultiPdf envelo
 
 The repository also includes the pure-Python validation reference (`python/`, `python -m hep_combine`) against which the core Rust likelihood was cross-checked to `1e-15`.
 
-## 5. Documentation
+## 5. Validation & parity with CMS Combine `v10.3.1`
+
+Cross-checked directly against standalone **CMS Combine `v10.3.1`** containers (and `CombineHarvester` `ValidateDatacards.py` commit `54fbb7a` on ROOT `6.34.10`) across synthetic probe suites, 144-bin, 456-bin, and 1,786-bin analysis cards, and 684 validation datacards:
+
+| Quantity / Workflow | Measured Agreement vs CMS Combine `v10.3.1` | Notes |
+|---|---|---|
+| Pre- & post-fit yields (`FitDiagnostics`) | `<= 1e-7` (post-fit nuisance values & errors to `4` decimal places) | Counting, shape, `rateParam`, and `autoMCStats` cards |
+| `AsymptoticLimits` (obs & all 5 expected quantiles) | `5` significant digits | Matched once Combine's search/minimizer tolerances are tightened |
+| `Significance` (observed & Asimov expected) | `<= 1e-6` | Profile-likelihood `q0` / `Z` (capped and `--uncapped`) |
+| `MultiDimFit` 1D scans & `1,786`-bin `singles` | `<= 4e-5` on `1,786`-bin endpoints; `<= 2e-5` on `deltaNLL` | Verified for both dense `fit` and matrix-free `krylov-fit` |
+| `FitDiagnostics` ROOT shapes & `total_covar` | Garwood errors bit-for-bit (`2,213` counts); toy bin errors `<= 1.7%` | At `20k` toys; files read identically by ROOT `6.34`/`6.38` and `uproot` |
+| Profile-likelihood `impacts` | `<= 1%` on intervals and Δr | `hep-combine` solves exact `ΔNLL = 0.5`; Combine stops near `~0.494` |
+| `GoodnessOfFit` toys (`saturated` / `KS` / `AD`) | Two-sample KS `p ∈ [0.09, 1.0]` across 9 comparisons | Toy distributions statistically indistinguishable from Combine |
+| `ValidateDatacards.py` (`--official-json`) | **524 / 684** cards byte-for-byte identical (`3,307` numbers) | `155` accurate tool-stop matches (0 false positives); `5` documented gaps |
+| Pure-Python reference (`python/`) | `<= 1e-15` in the core likelihood | Independent cross-check without ROOT |
+
+See the full [Validation, Benchmarks & Security](https://gitlab.cern.ch/dgrove/hep-combine/-/blob/main/docs/VALIDATION_AND_BENCHMARKS.md) report for detailed numbers, edge cases, multi-minima behavior, and trust boundaries.
+
+## 6. Documentation
 
 Full guides, CLI flags, Boost compatibility details, validation numbers, and copy-pasteable cookbooks live in [`docs/`](https://gitlab.cern.ch/dgrove/hep-combine/-/blob/main/docs/README.md):
 

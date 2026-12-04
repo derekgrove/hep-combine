@@ -2,7 +2,11 @@
 
 Native Python bindings (`hep_combine`) for the pure safe Rust [`hep-combine`](https://gitlab.cern.ch/dgrove/hep-combine) CMS Combine statistical analysis and combination engine — with **zero ROOT, CMSSW, or third-party Python runtime dependencies**.
 
-- **Exact CMS Combine likelihood:** Reads text datacards, ROOT shape histograms, and binary `RooWorkspace` files directly via [`hep-root`](https://crates.io/crates/hep-root) (`v10.3.1` / `v11.1.0` parity).
+> **Disclaimer — Unofficial Implementation (R&D Use Only):** `hep-combine` is an **independent, unofficial** implementation of CMS Combine and is not affiliated with or endorsed by the CMS Collaboration or the official Combine development team. **Results computed with `hep-combine` are not certified for published analyses** and should not be used directly as final collaboration results. Use `hep-combine` as an ultra-fast R&D, iteration, and datacard-debugging engine to get your datacards and studies in order in a fraction of the time, then run your finalized datacards through official [CMS Combine](https://cms-analysis.github.io/HiggsAnalysis-CombinedLimit/) for final published numbers.
+>
+> The underlying Rust engine has been extensively cross-checked directly against **CMS Combine `v10.3.1`** (and `CombineHarvester` `ValidateDatacards.py` on ROOT `6.34.10`); see the parity summary below.
+
+- **Exact CMS Combine likelihood:** Reads text datacards, ROOT shape histograms, and binary `RooWorkspace` files directly via [`hep-root`](https://crates.io/crates/hep-root) (validated against `v10.3.1`, aligned through `v11.1.0`).
 - **GIL-free multi-core Rust:** Every compute-heavy method (`fit`, `limits`, `significance`, `impacts`, `profile_scan`, `multidim_singles`, `parametric_fit`, `envelope_scan`, `bias_study`) releases the Python GIL while Rayon optimizes across CPU cores.
 - **Typed API & provenance:** One-shot `api_fit`, `api_limits`, and `api_significance` helpers stamp FIPS 180-4 SHA-256 input digests and crate versions into returned dicts, and structured Rust errors map directly to Python `OSError`, `ValueError`, `NotImplementedError`, and `RuntimeError`.
 - **Full PEP 561 type annotations:** Ships `py.typed` and `__init__.pyi` stubs for IDE autocompletion and `mypy` / `pyright`.
@@ -96,6 +100,19 @@ sig_rebinned = hep_combine.apply_rebin_map(
     rebinned["merge_map"],
 )
 ```
+
+## Validation & Parity with CMS Combine `v10.3.1`
+
+Cross-checked directly against standalone **CMS Combine `v10.3.1`** containers (and `CombineHarvester` `ValidateDatacards.py` on ROOT `6.34.10`):
+
+| Quantity / Workflow | Measured Agreement vs CMS Combine `v10.3.1` |
+|---|---|
+| Pre- & post-fit yields (`FitDiagnostics`) | `<= 1e-7` (post-fit nuisance values & errors to `4` decimal places) |
+| `AsymptoticLimits` (obs & all 5 expected quantiles) | `5` significant digits (at tightened Combine tolerances) |
+| `Significance` (observed & Asimov expected) | `<= 1e-6` |
+| `MultiDimFit` 1D scans & `1,786`-bin `singles` | `<= 4e-5` on `1,786`-bin endpoints; `<= 2e-5` on `deltaNLL` |
+| Profile-likelihood `impacts` | `<= 1%` on intervals and Δr (`hep-combine` solves exact `ΔNLL = 0.5`) |
+| `ValidateDatacards.py` (`--official-json`) | **524 / 684** cards byte-for-byte identical (`3,307` numbers; `155` stop matches) |
 
 ## Documentation & CLI
 
