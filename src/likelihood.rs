@@ -8,11 +8,12 @@
 //! model-independent interface above all three kernels so statistical inference procedures live
 //! once.
 
+use serde::Serialize;
 use statrs::distribution::{ContinuousCDF, Normal};
 
 use crate::discrete::{fit_discrete_with, DiscreteModel, EnvelopeStrategy};
 use crate::fit::{fit, FitResult};
-use crate::model::Model;
+use crate::model::{Model, YieldScale};
 use crate::parametric::{
     fit_parametric_with, generate_asimov_parametric, generate_asimov_parametric_at,
     ParametricFitOptions, ParametricModel,
@@ -64,6 +65,15 @@ pub trait Likelihood {
     /// Returns `None` by default; kernels with analytic/exact directional HVP (such as [`Model`])
     /// override it.
     fn hvp(&self, _params: &[f64], _v: &[f64]) -> Option<Vec<f64>> {
+        None
+    }
+
+    /// Optional low-count regime summary for asymptotics-validity diagnostics (`REV-STAT-09`):
+    /// `(min_expected, n_low_bins_under_5, total_expected, signal_weighted_expected)` across
+    /// unmasked signal-sensitive bins.
+    ///
+    /// Binned [`Model`] overrides this; unbinned/other kernels default to `None`.
+    fn low_count_regime_summary(&self, _params: &[f64]) -> Option<(f64, usize, f64, f64)> {
         None
     }
 
@@ -245,6 +255,48 @@ impl Likelihood for Model {
 
     fn hvp(&self, params: &[f64], v: &[f64]) -> Option<Vec<f64>> {
         Some(crate::krylov::hvp(self, params, v))
+    }
+
+    fn low_count_regime_summary(&self, params: &[f64]) -> Option<(f64, usize, f64, f64)> {
+        if self.bins.is_empty() || params.len() != self.names.len() {
+            return None;
+        }
+        let poi_idx = self.primary_poi();
+        let mut sig_weight = vec![0.0_f64; self.bins.len()];
+        for i in 0..self.cells.len() {
+            let is_sig = self.is_signal[i]
+                || matches!(self.cell_yield_scale[i], YieldScale::Param(k) if k == poi_idx)
+                || matches!(self.cell_yield_scale[i], YieldScale::Expr(_));
+            if is_sig && self.rate[i].abs() > 0.0 {
+                sig_weight[self.cell_bin[i]] += self.rate[i].abs();
+            }
+        }
+        let (expected_bins, _) = self.expected(params);
+        let mut min_exp = f64::INFINITY;
+        let mut total_exp = 0.0;
+        let mut weighted_num = 0.0;
+        let mut weighted_den = 0.0;
+        let mut n_low = 0usize;
+        for j in 0..self.bins.len() {
+            if self.channel_mask[j] || sig_weight[j] <= 0.0 {
+                continue;
+            }
+            let mu = expected_bins[j].max(0.0);
+            if mu < min_exp {
+                min_exp = mu;
+            }
+            total_exp += mu;
+            weighted_num += sig_weight[j] * mu;
+            weighted_den += sig_weight[j];
+            if mu < 5.0 {
+                n_low += 1;
+            }
+        }
+        if weighted_den > 0.0 && min_exp.is_finite() {
+            Some((min_exp, n_low, total_exp, weighted_num / weighted_den))
+        } else {
+            None
+        }
     }
 }
 
@@ -1908,5 +1960,431 @@ pub fn significance_generic<L: ProfileableLikelihood>(
         pvalue,
         uncapped: opts.uncapped,
         null_signal: mu0,
+    })
+}
+
+// ============================================================================
+// 6. Asymptotics-Breakdown Diagnostic (`REV-STAT-09`)
+// ============================================================================
+
+/// Diagnostic report assessing whether the asymptotic Cowan–Cranmer–Gross–Vitells (CCGV)
+/// Wilks / Wald profile-likelihood approximations are reliable for a likelihood model, or whether
+/// frequentist toys (`HybridNew`) should be run instead (`REV-STAT-09`).
+#[derive(Debug, Clone, Serialize)]
+pub struct AsymptoticValidityReport {
+    /// Primary POI name inspected.
+    pub poi_name: String,
+    /// Confidence level at which tail quadraticity was evaluated.
+    pub cl: f64,
+    /// `true` when all asymptotic validity checks pass (`severity == "ok"`).
+    pub reliable: bool,
+    /// Overall severity classification: `"ok"`, `"caution"`, or `"breakdown"`.
+    pub severity: &'static str,
+    /// Best-fit primary POI value $\hat{r}$.
+    pub best_r: f64,
+    /// Observed $1\sigma$ uncertainty $\sigma_{\mathrm{obs}}$ on the primary POI (Hesse error when
+    /// well-conditioned, otherwise 1-sigma profile half-width).
+    pub sigma_obs: f64,
+    /// Background-only Asimov uncertainty $\sigma_A$ on the primary POI.
+    pub sigma_asimov: f64,
+    /// Ratio $\sigma_A / \sigma_{\mathrm{obs}}$ (`1.0` in the constant-variance Gaussian limit).
+    pub asimov_curvature_ratio: f64,
+    /// Distance from $\hat{r}$ to the nearest finite POI boundary in units of $\sigma_{\mathrm{obs}}$
+    /// (`None` if the POI is unbounded on both sides).
+    pub boundary_distance_sigma: Option<f64>,
+    /// Profile test statistic $q(\hat{r} + \sigma_{\mathrm{obs}})$ (`1.0` for an exact quadratic NLL).
+    pub q_plus_1sigma: f64,
+    /// Profile test statistic $q(\hat{r} - \sigma_{\mathrm{obs}})$ (`None` if outside the valid domain).
+    pub q_minus_1sigma: Option<f64>,
+    /// Normalized tail profile statistic $q(\hat{r} + z_{\mathrm{cl}}\sigma_{\mathrm{obs}}) / z_{\mathrm{cl}}^2$
+    /// (`1.0` for an exact quadratic NLL).
+    pub q_cl_ratio: Option<f64>,
+    /// Maximum fractional deviation from quadraticity across the probed points.
+    pub non_quadraticity: f64,
+    /// Profile asymmetry $|q_+ - q_-| / (q_+ + q_-)$ (`0.0` for a symmetric quadratic NLL).
+    pub skewness: f64,
+    /// Whether the observed Hesse curvature on the primary POI at $\hat{r}$ was strictly positive
+    /// and well-conditioned.
+    pub wald_hesse_valid: bool,
+    /// Minimum expected count among unmasked signal-sensitive bins (binned [`Model`] only).
+    pub min_expected_signal_bin: Option<f64>,
+    /// Total expected count summed across unmasked signal-sensitive bins (binned [`Model`] only).
+    pub total_expected_signal_bins: Option<f64>,
+    /// Number of unmasked signal-sensitive bins with expected count `< 5.0` (binned [`Model`] only).
+    pub low_count_signal_bins: Option<usize>,
+    /// Actionable human-readable diagnostic warnings advising when to run `HybridNew` toys.
+    pub warnings: Vec<String>,
+}
+
+/// Estimate the 1-sigma profile half-width ($q(\hat{r} \pm \sigma) = 1$) when Hesse curvature is
+/// unavailable or singular (e.g. boundary-pinned zero-count fits or covariance-free profiles).
+fn estimate_profile_1sigma<L: ProfileableLikelihood>(
+    cache: &mut ProfileCache<'_, L>,
+    r0: f64,
+    r_lo: f64,
+    r_hi: f64,
+) -> Option<f64> {
+    // Prefer stepping upward from r0 (always valid on standard r >= 0 models)
+    if r_hi > r0 + 1e-9 {
+        let mut step = r0.abs().max(1.0) * 0.1;
+        if r_hi.is_finite() {
+            step = step.min(0.25 * (r_hi - r0));
+        }
+        step = step.max(1e-6);
+        let mut a = r0;
+        for _ in 0..48 {
+            let b = (r0 + step).min(r_hi);
+            let qb = cache.q(b);
+            if qb.is_finite() && qb >= 1.0 {
+                let mut f = |r: f64| cache.q(r) - 1.0;
+                if let Ok(root) = brentq(&mut f, a, b, 1e-6, 1e-6, 64) {
+                    let dr = (root - r0).abs();
+                    if dr.is_finite() && dr > 1e-12 {
+                        return Some(dr);
+                    }
+                }
+                return Some((b - r0) / qb.sqrt());
+            }
+            if r_hi.is_finite() && b >= r_hi - 1e-12 {
+                if qb.is_finite() && qb > 1e-12 {
+                    return Some((b - r0) / qb.sqrt());
+                }
+                break;
+            }
+            a = b;
+            step *= 2.0;
+        }
+    }
+    // Fall back to stepping downward if pinned at the upper bound
+    if r_lo < r0 - 1e-9 {
+        let mut step = r0.abs().max(1.0) * 0.1;
+        if r_lo.is_finite() {
+            step = step.min(0.25 * (r0 - r_lo));
+        }
+        step = step.max(1e-6);
+        let mut a = r0;
+        for _ in 0..48 {
+            let b = (r0 - step).max(r_lo);
+            let qb = cache.q(b);
+            if qb.is_finite() && qb >= 1.0 {
+                let mut f = |r: f64| cache.q(r) - 1.0;
+                if let Ok(root) = brentq(&mut f, b, a, 1e-6, 1e-6, 64) {
+                    let dr = (r0 - root).abs();
+                    if dr.is_finite() && dr > 1e-12 {
+                        return Some(dr);
+                    }
+                }
+                return Some((r0 - b) / qb.sqrt());
+            }
+            if r_lo.is_finite() && b <= r_lo + 1e-12 {
+                if qb.is_finite() && qb > 1e-12 {
+                    return Some((r0 - b) / qb.sqrt());
+                }
+                break;
+            }
+            a = b;
+            step *= 2.0;
+        }
+    }
+    None
+}
+
+/// Diagnose whether asymptotic profile-likelihood formulas (Wilks / Wald / CCGV) are trustworthy
+/// for `like` at confidence level `cl`, or whether frequentist `HybridNew` toys are advised
+/// (`REV-STAT-09`).
+///
+/// Evaluates four independent checks:
+/// 1. **Boundary proximity**: $|\hat{r} - r_{\mathrm{bound}}| / \sigma_{\mathrm{obs}} < 1.0$.
+/// 2. **Likelihood non-quadraticity & skewness**: compares $q(\hat{r} + \sigma_{\mathrm{obs}})$,
+///    $q(\hat{r} - \sigma_{\mathrm{obs}})$, and $q(\hat{r} + z_{\mathrm{cl}}\sigma_{\mathrm{obs}}) / z_{\mathrm{cl}}^2$
+///    against `1.0` (Wald vs exact profile likelihood).
+/// 3. **Asimov vs observed curvature ratio**: compares $\sigma_A / \sigma_{\mathrm{obs}}$ against `1.0`.
+/// 4. **Low-count Poisson regime** (for binned [`Model`]): checks expected yields in unmasked
+///    signal-sensitive bins against the `< 5` threshold.
+pub fn check_asymptotic_validity<L: ProfileableLikelihood>(
+    like: &L,
+    cl: f64,
+    log: &dyn Fn(&str),
+) -> Result<AsymptoticValidityReport, String> {
+    like.validate_likelihood()?;
+    let alpha = validate_cl(cl)?;
+
+    let poi_idx = like.primary_poi_index();
+    let poi_name = like.primary_poi_name().to_string();
+    let (r_lo, r_hi) = like.param_bounds()[poi_idx];
+
+    let mut obs = ProfileCache::new(like)?;
+    let best_r = obs.best_r();
+    if !best_r.is_finite() || !obs.min_nll().is_finite() {
+        return Err(format!(
+            "check_asymptotic_validity: non-finite best fit for '{poi_name}'"
+        ));
+    }
+
+    // Extract observed Hesse sigma (if well-conditioned and free)
+    let hesse_sigma = obs
+        .best_fit()
+        .result
+        .names
+        .iter()
+        .position(|n| n == &poi_name)
+        .map(|pos| obs.best_fit().result.errors[pos])
+        .unwrap_or(f64::NAN);
+    let wald_hesse_valid =
+        hesse_sigma.is_finite() && hesse_sigma > 1e-12 && hesse_sigma < 1e12;
+
+    let sigma_obs = if wald_hesse_valid {
+        hesse_sigma
+    } else {
+        estimate_profile_1sigma(&mut obs, best_r, r_lo, r_hi).ok_or_else(|| {
+            format!("check_asymptotic_validity: could not determine uncertainty scale for '{poi_name}'")
+        })?
+    };
+
+    let mut sev_level: u8 = 0; // 0 = "ok", 1 = "caution", 2 = "breakdown"
+    let mut warnings: Vec<String> = Vec::new();
+    let mut escalate = |lvl: u8, msg: String| {
+        if lvl > sev_level {
+            sev_level = lvl;
+        }
+        warnings.push(msg);
+    };
+
+    // (a) Boundary proximity check: |r_hat - r_bound| / sigma_obs < 1.0
+    let dist_lo = if r_lo.is_finite() {
+        Some((best_r - r_lo).abs() / sigma_obs)
+    } else {
+        None
+    };
+    let dist_hi = if r_hi.is_finite() {
+        Some((r_hi - best_r).abs() / sigma_obs)
+    } else {
+        None
+    };
+    let boundary_distance_sigma = match (dist_lo, dist_hi) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    if let Some(d) = boundary_distance_sigma {
+        if d < 1.0 {
+            let lvl = if d < 0.25 && !wald_hesse_valid { 2 } else { 1 };
+            escalate(
+                lvl,
+                format!(
+                    "boundary proximity: best-fit {poi_name} = {} lies {:.2}σ from a parameter bound (< 1.0σ); boundary truncation alters asymptotic distributions — cross-check with HybridNew toys",
+                    g(best_r, 4),
+                    d
+                ),
+            );
+        }
+    }
+
+    // (b) Likelihood non-quadraticity & skewness check
+    let q_plus_1sigma = if best_r + sigma_obs <= r_hi {
+        obs.q(best_r + sigma_obs)
+    } else {
+        f64::NAN
+    };
+    let q_minus_1sigma = if best_r - sigma_obs >= r_lo {
+        let qm = obs.q(best_r - sigma_obs);
+        qm.is_finite().then_some(qm)
+    } else {
+        None
+    };
+
+    let z_cl = norm_isf(0.5 * alpha);
+    let z_tail = if z_cl < 1.25 && (!wald_hesse_valid || q_minus_1sigma.is_none()) {
+        2.0
+    } else {
+        z_cl
+    };
+    let q_cl_ratio = if best_r + z_tail * sigma_obs <= r_hi {
+        let qt = obs.q(best_r + z_tail * sigma_obs);
+        qt.is_finite().then_some(qt / (z_tail * z_tail))
+    } else if best_r - z_tail * sigma_obs >= r_lo {
+        let qt = obs.q(best_r - z_tail * sigma_obs);
+        qt.is_finite().then_some(qt / (z_tail * z_tail))
+    } else {
+        None
+    };
+
+    let mut non_quadraticity = 0.0_f64;
+    if q_plus_1sigma.is_finite() {
+        non_quadraticity = non_quadraticity.max((q_plus_1sigma - 1.0).abs());
+    }
+    if let Some(qm) = q_minus_1sigma {
+        non_quadraticity = non_quadraticity.max((qm - 1.0).abs());
+    }
+    if let Some(qr) = q_cl_ratio {
+        non_quadraticity = non_quadraticity.max((qr - 1.0).abs());
+    }
+
+    let skewness = if let (true, Some(qm)) = (q_plus_1sigma.is_finite(), q_minus_1sigma) {
+        (q_plus_1sigma - qm).abs() / (q_plus_1sigma + qm).max(1e-12)
+    } else if let Some(qr) = q_cl_ratio {
+        (qr - 1.0).abs()
+    } else {
+        0.0
+    };
+
+    if !wald_hesse_valid {
+        escalate(
+            2,
+            format!(
+                "singular or boundary-pinned Hessian curvature at {poi_name} = {}; Wald quadratic approximation breaks down — run HybridNew frequentist toys",
+                g(best_r, 4)
+            ),
+        );
+    }
+    if non_quadraticity > 0.35 {
+        escalate(
+            2,
+            format!(
+                "strong likelihood non-quadraticity ({:.0}% deviation from Wald parabola: q(+1σ)={}, q(-1σ)={}, tail ratio={}); run HybridNew frequentist toys",
+                100.0 * non_quadraticity,
+                if q_plus_1sigma.is_finite() { g(q_plus_1sigma, 3) } else { "n/a".into() },
+                q_minus_1sigma.map_or_else(|| "n/a".into(), |v| g(v, 3)),
+                q_cl_ratio.map_or_else(|| "n/a".into(), |v| g(v, 3)),
+            ),
+        );
+    } else if non_quadraticity > 0.15 || skewness > 0.15 {
+        escalate(
+            1,
+            format!(
+                "moderate profile-likelihood skewness/non-quadraticity (dev={:.0}%, skew={:.0}%, q(+1σ)={}, q(-1σ)={}); consider verifying with HybridNew toys",
+                100.0 * non_quadraticity,
+                100.0 * skewness,
+                if q_plus_1sigma.is_finite() { g(q_plus_1sigma, 3) } else { "n/a".into() },
+                q_minus_1sigma.map_or_else(|| "n/a".into(), |v| g(v, 3)),
+            ),
+        );
+    }
+
+    // (c) Asimov vs observed curvature ratio (sigma_A / sigma_obs)
+    let asimov_raw = like
+        .generate_asimov_at(0.0, false, &crate::quiet)
+        .or_else(|_| like.generate_asimov_at(0.0, true, &crate::quiet))?;
+    let asimov_work = prepare_asimov_model(&asimov_raw, 0.0, true)?;
+    let mut asim = ProfileCache::new(&asimov_work)?;
+    let asim_r = asim.best_r();
+    let (_, asim_hi) = asimov_work.param_bounds()[poi_idx];
+    let asim_probe_step = (0.25 * sigma_obs)
+        .max(1e-5)
+        .min(if asim_hi.is_finite() {
+            0.5 * (asim_hi - asim_r).max(1e-5)
+        } else {
+            f64::INFINITY
+        });
+    let qa_probe = asim.q(asim_r + asim_probe_step);
+    let sigma_asimov = if qa_probe.is_finite() && qa_probe > 1e-12 {
+        asim_probe_step / qa_probe.sqrt()
+    } else {
+        let asim_hesse = asim
+            .best_fit()
+            .result
+            .names
+            .iter()
+            .position(|n| n == &poi_name)
+            .map(|pos| asim.best_fit().result.errors[pos])
+            .unwrap_or(f64::NAN);
+        if asim_hesse.is_finite() && asim_hesse > 1e-12 {
+            asim_hesse
+        } else {
+            estimate_profile_1sigma(&mut asim, asim_r, 0.0, asim_hi).unwrap_or(f64::NAN)
+        }
+    };
+
+    let asimov_curvature_ratio = sigma_asimov / sigma_obs;
+    if !asimov_curvature_ratio.is_finite() || !(0.5..=2.0).contains(&asimov_curvature_ratio) {
+        escalate(
+            2,
+            format!(
+                "large Asimov-vs-observed curvature discrepancy (σ_A / σ_obs = {:.3}, σ_A = {}, σ_obs = {}); constant-variance Wald approximation breaks down — run HybridNew frequentist toys",
+                asimov_curvature_ratio,
+                g(sigma_asimov, 4),
+                g(sigma_obs, 4),
+            ),
+        );
+    } else if !(0.7..=1.43).contains(&asimov_curvature_ratio) {
+        escalate(
+            1,
+            format!(
+                "noticeable Asimov-vs-observed curvature shift (σ_A / σ_obs = {:.3}, σ_A = {}, σ_obs = {}); consider verifying asymptotic intervals with HybridNew toys",
+                asimov_curvature_ratio,
+                g(sigma_asimov, 4),
+                g(sigma_obs, 4),
+            ),
+        );
+    }
+
+    // (d) Low-count Poisson regime indicator (binned Models)
+    let (min_expected_signal_bin, total_expected_signal_bins, low_count_signal_bins) =
+        if let Some((min_exp, n_low, total_exp, weighted_exp)) =
+            like.low_count_regime_summary(&obs.best_fit().point)
+        {
+            if total_exp < 5.0 || weighted_exp < 5.0 {
+                escalate(
+                    2,
+                    format!(
+                        "low-count Poisson regime: signal-sensitive bins have total expected yield {:.2} (min bin {:.2}, {n_low} bin(s) < 5); discrete Poisson fluctuations invalidate Wilks/Wald asymptotics — run HybridNew frequentist toys",
+                        total_exp, min_exp
+                    ),
+                );
+            } else if min_exp < 5.0 && total_exp < 25.0 {
+                escalate(
+                    1,
+                    format!(
+                        "sparse signal-sensitive bin(s): minimum expected yield {:.2} < 5 ({n_low} low-count bin(s), total {:.2}); verify asymptotic limits with HybridNew toys",
+                        min_exp, total_exp
+                    ),
+                );
+            }
+            (Some(min_exp), Some(total_exp), Some(n_low))
+        } else {
+            (None, None, None)
+        };
+
+    let severity = match sev_level {
+        0 => "ok",
+        1 => "caution",
+        _ => "breakdown",
+    };
+    let reliable = sev_level == 0;
+
+    log(&format!(
+        "Asymptotic validity ({poi_name}, CL={:.1}%): {severity} (r̂={}, σ_obs={}, σ_A={}, σ_A/σ_obs={:.3}, non-quad={:.1}%)",
+        100.0 * cl,
+        g(best_r, 4),
+        g(sigma_obs, 4),
+        g(sigma_asimov, 4),
+        asimov_curvature_ratio,
+        100.0 * non_quadraticity
+    ));
+    for w in &warnings {
+        log(&format!("  WARNING: {w}"));
+    }
+
+    Ok(AsymptoticValidityReport {
+        poi_name,
+        cl,
+        reliable,
+        severity,
+        best_r,
+        sigma_obs,
+        sigma_asimov,
+        asimov_curvature_ratio,
+        boundary_distance_sigma,
+        q_plus_1sigma,
+        q_minus_1sigma,
+        q_cl_ratio,
+        non_quadraticity,
+        skewness,
+        wald_hesse_valid,
+        min_expected_signal_bin,
+        total_expected_signal_bins,
+        low_count_signal_bins,
+        warnings,
     })
 }

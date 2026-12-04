@@ -217,6 +217,11 @@ pub struct MultiDimOptions {
     pub tolerance: f64,
     /// Maximum Newton iterations forwarded to [`fit_with`] (default: `50`).
     pub max_newton: usize,
+    /// Enable bidirectional warm-started continuation sweeps for 1D and 2D profile grid scans
+    /// (`REV-STAT-14`, default: `true`): sweeps outward from the global best fit in both
+    /// directions and back from the outer edges (serpentine in 2D), retaining the strictly lowest
+    /// NLL at every grid point to avoid hysteresis or missed branches on multimodal likelihoods.
+    pub continuation: bool,
 }
 
 impl Default for MultiDimOptions {
@@ -250,6 +255,7 @@ impl Default for MultiDimOptions {
             track_errors: Vec::new(),
             tolerance: 1e-6,
             max_newton: 50,
+            continuation: true,
         }
     }
 }
@@ -826,6 +832,18 @@ pub fn extract_contours_from_grid(
         lines.push(chain.into_iter().map(point).collect());
     }
     lines
+}
+
+/// Run [`multi_dim_fit`] with bidirectional warm-started continuation explicitly enabled
+/// (`opts.continuation = true`, `REV-STAT-14`).
+pub fn multi_dim_fit_continuation(
+    model: &Model,
+    opts: &MultiDimOptions,
+    log: &dyn Fn(&str),
+) -> Result<MultiDimResult, String> {
+    let mut cont_opts = opts.clone();
+    cont_opts.continuation = true;
+    multi_dim_fit(model, &cont_opts, log)
 }
 
 /// Run the full multi-POI `MultiDimFit` engine on `model`.
@@ -2025,7 +2043,443 @@ fn grid_axis_coords(
     coords
 }
 
-/// `--algo grid`: 1D, 2D, and $N$-D Cartesian profile-likelihood grid scan parallelized via `rayon`.
+/// Best conditional fit recorded at a single grid cell during continuation sweeps.
+#[derive(Clone)]
+struct GridSlot {
+    nll: f64,
+    converged: bool,
+    full_point: Vec<f64>,
+    fit_res: Option<FitResult>,
+}
+
+/// Decide whether candidate `cand` improves on `cur` (preferring finite, converged, strictly lower NLL).
+fn is_better_slot(cand: &GridSlot, cur: &GridSlot) -> bool {
+    if !cand.nll.is_finite() {
+        return false;
+    }
+    if !cur.nll.is_finite() {
+        return true;
+    }
+    if cand.converged && !cur.converged && cand.nll <= cur.nll + 1e-6 {
+        return true;
+    }
+    if !cand.converged && cur.converged && cand.nll >= cur.nll - 1e-6 {
+        return false;
+    }
+    cand.nll < cur.nll - 1e-12
+}
+
+/// Evaluate one grid coordinate vector starting from `start`, keeping `best_point` as fallback.
+fn eval_grid_slot(
+    ctx: &EvalContext<'_>,
+    coords: &[f64],
+    start: &[f64],
+    best_point: &[f64],
+) -> Result<GridSlot, String> {
+    let fx: Vec<(String, f64)> = ctx
+        .poi_names
+        .iter()
+        .cloned()
+        .zip(coords.iter().copied())
+        .collect();
+    let (nll, converged, full_point, fit_res) = ctx.eval_fixed(&fx, start, best_point)?;
+    Ok(GridSlot {
+        nll,
+        converged,
+        full_point,
+        fit_res,
+    })
+}
+
+/// Convert a evaluated `GridSlot` into a `(MultiDimPoint, DeepestCandidate)` pair.
+fn slot_to_point_outcome(
+    ctx: &EvalContext<'_>,
+    best: &FitResult,
+    coords: Vec<f64>,
+    slot: GridSlot,
+    ndof: usize,
+) -> PointOutcome {
+    let dnll = if slot.nll.is_finite() {
+        (slot.nll - best.nll).max(0.0)
+    } else {
+        f64::NAN
+    };
+    let q = if slot.converged {
+        chi2_pvalue(2.0 * dnll, ndof)
+    } else {
+        0.0
+    };
+    let pt = make_point_from_eval(
+        ctx,
+        PointEval {
+            poi_values: coords,
+            nll: slot.nll,
+            best_nll: best.nll,
+            converged: slot.converged,
+            quantile_expected: q,
+            full_point: &slot.full_point,
+            fit_res: slot.fit_res.as_ref(),
+        },
+    );
+    let deep = if slot.converged && slot.nll.is_finite() {
+        Some((slot.nll, slot.full_point))
+    } else {
+        None
+    };
+    (pt, deep)
+}
+
+/// 1D bidirectional warm-started continuation sweep (`REV-STAT-14`):
+/// 1. Sweeps outward in both `+` and `-` directions from the grid point closest to `best`.
+/// 2. Probes outer edges from `model.initial` when distinct from `best.point`.
+/// 3. Sweeps back from both outer edges (`n-1 -> 0` and `0 -> n-1`), keeping the strictly
+///    lower NLL at every grid point so bimodal / interference branches always yield the exact
+///    lower envelope.
+fn run_grid_1d_continuation(
+    ctx: &EvalContext<'_>,
+    best: &FitResult,
+    slice_coords: &[Vec<f64>],
+) -> Result<Vec<GridSlot>, String> {
+    let n = slice_coords.len();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let best_r = best.point[ctx.poi_indices[0]];
+    let center = slice_coords
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            (a[0] - best_r)
+                .abs()
+                .total_cmp(&(b[0] - best_r).abs())
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+
+    let center_slot = eval_grid_slot(ctx, &slice_coords[center], &best.point, &best.point)?;
+    let center_seed = if center_slot.converged && center_slot.nll.is_finite() {
+        center_slot.full_point.clone()
+    } else {
+        best.point.clone()
+    };
+
+    // Pass 1: outward `+` (center+1..n) and `-` (center-1..=0) sweeps in parallel
+    let (right_res, left_res) = rayon::join(
+        || -> Result<Vec<GridSlot>, String> {
+            let mut out = Vec::with_capacity(n - center - 1);
+            let mut carry = center_seed.clone();
+            for coords in &slice_coords[center + 1..] {
+                let slot = eval_grid_slot(ctx, coords, &carry, &best.point)?;
+                if slot.converged && slot.nll.is_finite() {
+                    carry = slot.full_point.clone();
+                }
+                out.push(slot);
+            }
+            Ok(out)
+        },
+        || -> Result<Vec<GridSlot>, String> {
+            let mut out = Vec::with_capacity(center);
+            let mut carry = center_seed.clone();
+            for coords in slice_coords[..center].iter().rev() {
+                let slot = eval_grid_slot(ctx, coords, &carry, &best.point)?;
+                if slot.converged && slot.nll.is_finite() {
+                    carry = slot.full_point.clone();
+                }
+                out.push(slot);
+            }
+            out.reverse();
+            Ok(out)
+        },
+    );
+
+    let mut slots: Vec<GridSlot> = Vec::with_capacity(n);
+    slots.extend(left_res?);
+    slots.push(center_slot);
+    slots.extend(right_res?);
+
+    if n <= 1 {
+        return Ok(slots);
+    }
+
+    // Probe outer edges from `model.initial` if it differs meaningfully from `best.point`
+    let init_differs = ctx
+        .model
+        .initial
+        .iter()
+        .zip(&best.point)
+        .any(|(a, b)| (a - b).abs() > 1e-6);
+    if init_differs {
+        for edge in [0usize, n - 1] {
+            let alt = eval_grid_slot(ctx, &slice_coords[edge], &ctx.model.initial, &best.point)?;
+            if is_better_slot(&alt, &slots[edge]) {
+                slots[edge] = alt;
+            }
+        }
+    }
+
+    // Pass 2: reverse sweeps from both outer edges (`n-1 -> 0` and `0 -> n-1`) in parallel,
+    // propagating any branch entered near either edge back across the full scan range.
+    let right_edge_seed = if slots[n - 1].converged && slots[n - 1].nll.is_finite() {
+        slots[n - 1].full_point.clone()
+    } else {
+        best.point.clone()
+    };
+    let left_edge_seed = if slots[0].converged && slots[0].nll.is_finite() {
+        slots[0].full_point.clone()
+    } else {
+        best.point.clone()
+    };
+
+    let (rtl_res, ltr_res) = rayon::join(
+        || -> Result<Vec<(usize, GridSlot)>, String> {
+            let mut out = Vec::with_capacity(n - 1);
+            let mut carry = right_edge_seed;
+            for i in (0..n - 1).rev() {
+                let cand = eval_grid_slot(ctx, &slice_coords[i], &carry, &best.point)?;
+                if cand.converged && cand.nll.is_finite() {
+                    carry = cand.full_point.clone();
+                }
+                out.push((i, cand));
+            }
+            Ok(out)
+        },
+        || -> Result<Vec<(usize, GridSlot)>, String> {
+            let mut out = Vec::with_capacity(n - 1);
+            let mut carry = left_edge_seed;
+            for (i, coords) in slice_coords.iter().enumerate().skip(1) {
+                let cand = eval_grid_slot(ctx, coords, &carry, &best.point)?;
+                if cand.converged && cand.nll.is_finite() {
+                    carry = cand.full_point.clone();
+                }
+                out.push((i, cand));
+            }
+            Ok(out)
+        },
+    );
+
+    for (i, cand) in rtl_res? {
+        if is_better_slot(&cand, &slots[i]) {
+            slots[i] = cand;
+        }
+    }
+    for (i, cand) in ltr_res? {
+        if is_better_slot(&cand, &slots[i]) {
+            slots[i] = cand;
+        }
+    }
+
+    Ok(slots)
+}
+
+/// Select the lowest-NLL already-converged 4-neighbor seed for 2D cell `(ix, iy)`.
+fn best_neighbor_seed<'a>(
+    board: &'a [Option<GridSlot>],
+    nx: usize,
+    ny: usize,
+    ix: usize,
+    iy: usize,
+    fallback: &'a [f64],
+) -> &'a [f64] {
+    let mut best_ref: Option<&GridSlot> = None;
+    let neighbors = [
+        ix.checked_sub(1).map(|x| (x, iy)),
+        (ix + 1 < nx).then_some((ix + 1, iy)),
+        iy.checked_sub(1).map(|y| (ix, y)),
+        (iy + 1 < ny).then_some((ix, iy + 1)),
+    ];
+    for nb in neighbors.into_iter().flatten() {
+        if let Some(slot) = board[nb.0 * ny + nb.1].as_ref() {
+            if slot.converged && slot.nll.is_finite() {
+                let better = match best_ref {
+                    None => true,
+                    Some(cur) => slot.nll < cur.nll - 1e-12,
+                };
+                if better {
+                    best_ref = Some(slot);
+                }
+            }
+        }
+    }
+    best_ref.map_or(fallback, |s| s.full_point.as_slice())
+}
+
+/// Run one 2D serpentine continuation sweep over `order`, warm-starting every cell from the best
+/// already-converged 4-neighbor visited during this sweep (or the serpentine predecessor).
+fn run_2d_serpentine_pass(
+    ctx: &EvalContext<'_>,
+    xs: &[f64],
+    ys: &[f64],
+    best: &FitResult,
+    base_slots: &[GridSlot],
+    order: &[(usize, usize)],
+) -> Result<Vec<Option<GridSlot>>, String> {
+    let (nx, ny) = (xs.len(), ys.len());
+    let mut pass_board: Vec<Option<GridSlot>> = vec![None; nx * ny];
+    if order.is_empty() {
+        return Ok(pass_board);
+    }
+    let first = order[0];
+    let first_idx = first.0 * ny + first.1;
+    let mut carry = if base_slots[first_idx].converged && base_slots[first_idx].nll.is_finite() {
+        base_slots[first_idx].full_point.clone()
+    } else {
+        best.point.clone()
+    };
+    pass_board[first_idx] = Some(base_slots[first_idx].clone());
+
+    for &(ix, iy) in &order[1..] {
+        let idx = ix * ny + iy;
+        let seed = best_neighbor_seed(&pass_board, nx, ny, ix, iy, &carry);
+        let coords = [xs[ix], ys[iy]];
+        let cand = eval_grid_slot(ctx, &coords, seed, &best.point)?;
+        if cand.converged && cand.nll.is_finite() {
+            carry = cand.full_point.clone();
+        }
+        pass_board[idx] = Some(cand);
+    }
+    Ok(pass_board)
+}
+
+/// 2D bidirectional warm-started continuation scan (`REV-STAT-14`):
+/// 1. Expands outward from the grid cell `(cx, cy)` closest to `best`, warm-starting each cell
+///    from its best already-converged 4-neighbor.
+/// 2. Runs forward AND reverse serpentine sweeps across the entire 2D grid (in parallel),
+///    warm-starting every cell from the best already-converged neighbor, and retains the lowest
+///    NLL at every `(ix, iy)` in lexicographical order `ix * ny + iy`.
+fn run_grid_2d_continuation(
+    ctx: &EvalContext<'_>,
+    best: &FitResult,
+    xs: &[f64],
+    ys: &[f64],
+) -> Result<Vec<GridSlot>, String> {
+    let (nx, ny) = (xs.len(), ys.len());
+    let total = nx * ny;
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let best_x = best.point[ctx.poi_indices[0]];
+    let best_y = best.point[ctx.poi_indices[1]];
+    let cx = xs
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (*a - best_x).abs().total_cmp(&(*b - best_x).abs()))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let cy = ys
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (*a - best_y).abs().total_cmp(&(*b - best_y).abs()))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+
+    // Pass 1: Center-outward expansion from (cx, cy) along cross axes then 4 quadrants
+    let mut board: Vec<Option<GridSlot>> = vec![None; total];
+    let center_slot = eval_grid_slot(ctx, &[xs[cx], ys[cy]], &best.point, &best.point)?;
+    board[cx * ny + cy] = Some(center_slot);
+
+    let eval_cell = |board: &mut [Option<GridSlot>], ix: usize, iy: usize| -> Result<(), String> {
+        let seed = best_neighbor_seed(board, nx, ny, ix, iy, &best.point).to_vec();
+        let slot = eval_grid_slot(ctx, &[xs[ix], ys[iy]], &seed, &best.point)?;
+        board[ix * ny + iy] = Some(slot);
+        Ok(())
+    };
+
+    for ix in (cx + 1)..nx {
+        eval_cell(&mut board, ix, cy)?;
+    }
+    for ix in (0..cx).rev() {
+        eval_cell(&mut board, ix, cy)?;
+    }
+    for iy in (cy + 1)..ny {
+        eval_cell(&mut board, cx, iy)?;
+    }
+    for iy in (0..cy).rev() {
+        eval_cell(&mut board, cx, iy)?;
+    }
+    for ix in (cx + 1)..nx {
+        for iy in (cy + 1)..ny {
+            eval_cell(&mut board, ix, iy)?;
+        }
+        for iy in (0..cy).rev() {
+            eval_cell(&mut board, ix, iy)?;
+        }
+    }
+    for ix in (0..cx).rev() {
+        for iy in (cy + 1)..ny {
+            eval_cell(&mut board, ix, iy)?;
+        }
+        for iy in (0..cy).rev() {
+            eval_cell(&mut board, ix, iy)?;
+        }
+    }
+
+    let mut slots: Vec<GridSlot> = board
+        .into_iter()
+        .map(|opt| opt.expect("every 2D grid cell visited in Pass 1"))
+        .collect();
+
+    if total <= 1 {
+        return Ok(slots);
+    }
+
+    // Probe the 4 outer corners from `model.initial` if distinct from `best.point`
+    let init_differs = ctx
+        .model
+        .initial
+        .iter()
+        .zip(&best.point)
+        .any(|(a, b)| (a - b).abs() > 1e-6);
+    if init_differs {
+        for &(ix, iy) in &[(0, 0), (0, ny - 1), (nx - 1, 0), (nx - 1, ny - 1)] {
+            let idx = ix * ny + iy;
+            let alt = eval_grid_slot(ctx, &[xs[ix], ys[iy]], &ctx.model.initial, &best.point)?;
+            if is_better_slot(&alt, &slots[idx]) {
+                slots[idx] = alt;
+            }
+        }
+    }
+
+    // Pass 2: Forward and reverse serpentine sweeps in parallel
+    let mut serp_fwd: Vec<(usize, usize)> = Vec::with_capacity(total);
+    for ix in 0..nx {
+        if ix % 2 == 0 {
+            for iy in 0..ny {
+                serp_fwd.push((ix, iy));
+            }
+        } else {
+            for iy in (0..ny).rev() {
+                serp_fwd.push((ix, iy));
+            }
+        }
+    }
+    let mut serp_rev = serp_fwd.clone();
+    serp_rev.reverse();
+
+    let (fwd_res, rev_res) = rayon::join(
+        || run_2d_serpentine_pass(ctx, xs, ys, best, &slots, &serp_fwd),
+        || run_2d_serpentine_pass(ctx, xs, ys, best, &slots, &serp_rev),
+    );
+    for (idx, opt) in fwd_res?.into_iter().enumerate() {
+        if let Some(cand) = opt {
+            if is_better_slot(&cand, &slots[idx]) {
+                slots[idx] = cand;
+            }
+        }
+    }
+    for (idx, opt) in rev_res?.into_iter().enumerate() {
+        if let Some(cand) = opt {
+            if is_better_slot(&cand, &slots[idx]) {
+                slots[idx] = cand;
+            }
+        }
+    }
+
+    Ok(slots)
+}
+
+/// `--algo grid`: 1D, 2D, and $N$-D Cartesian profile-likelihood grid scan (using bidirectional
+/// warm-started continuation for 1D and 2D scans when `opts.continuation` is enabled, or parallel
+/// evaluation via `rayon` otherwise).
 fn run_grid(
     ctx: &EvalContext<'_>,
     best: &FitResult,
@@ -2106,55 +2560,46 @@ fn run_grid(
         })
         .collect();
 
+    let use_cont_1d = k_dim == 1 && ctx.opts.continuation && ctx.fast_model.is_none();
+    let use_cont_2d = k_dim == 2 && complete && ctx.opts.continuation && ctx.fast_model.is_none();
+
     log(&format!(
-        "MultiDimFit grid: {}D ({:?}), evaluating {} of {} points",
+        "MultiDimFit grid: {}D ({:?}), evaluating {} of {} points{}",
         k_dim,
         axis_counts,
         slice_coords.len(),
-        total
+        total,
+        if use_cont_1d || use_cont_2d {
+            " (bidirectional continuation)"
+        } else {
+            ""
+        }
     ));
 
     let ndof = ctx.ndof();
-    let evaluated: Vec<Result<PointOutcome, String>> = slice_coords
-        .into_par_iter()
-        .map(|coords| {
-            let fx: Vec<(String, f64)> = ctx
-                .poi_names
-                .iter()
-                .cloned()
-                .zip(coords.iter().copied())
-                .collect();
-            let (nll, conv, full_pt, fr) = ctx.eval_fixed(&fx, &best.point, &best.point)?;
-            let dnll = if nll.is_finite() {
-                (nll - best.nll).max(0.0)
-            } else {
-                f64::NAN
-            };
-            let q = if conv {
-                chi2_pvalue(2.0 * dnll, ndof)
-            } else {
-                0.0
-            };
-            let pt = make_point_from_eval(
-                ctx,
-                PointEval {
-                    poi_values: coords,
-                    nll,
-                    best_nll: best.nll,
-                    converged: conv,
-                    quantile_expected: q,
-                    full_point: &full_pt,
-                    fit_res: fr.as_ref(),
-                },
-            );
-            let deep = if conv && nll.is_finite() {
-                Some((nll, full_pt))
-            } else {
-                None
-            };
-            Ok((pt, deep))
-        })
-        .collect();
+    let evaluated: Vec<Result<PointOutcome, String>> = if use_cont_1d {
+        let slots = run_grid_1d_continuation(ctx, best, &slice_coords)?;
+        slice_coords
+            .into_iter()
+            .zip(slots)
+            .map(|(coords, slot)| Ok(slot_to_point_outcome(ctx, best, coords, slot, ndof)))
+            .collect()
+    } else if use_cont_2d {
+        let slots = run_grid_2d_continuation(ctx, best, &axes[0], &axes[1])?;
+        slice_coords
+            .into_iter()
+            .zip(slots)
+            .map(|(coords, slot)| Ok(slot_to_point_outcome(ctx, best, coords, slot, ndof)))
+            .collect()
+    } else {
+        slice_coords
+            .into_par_iter()
+            .map(|coords| {
+                let slot = eval_grid_slot(ctx, &coords, &best.point, &best.point)?;
+                Ok(slot_to_point_outcome(ctx, best, coords, slot, ndof))
+            })
+            .collect()
+    };
 
     let mut points = Vec::with_capacity(evaluated.len());
     let mut deepest: Option<(f64, Vec<f64>)> = None;
@@ -2370,41 +2815,25 @@ fn run_contour2d(
         .flat_map(|&x| ys.iter().map(move |&y| (x, y)))
         .collect();
 
-    let grid_evals: Vec<Result<PointOutcome, String>> = grid_coords
-        .into_par_iter()
-        .map(|(x, y)| {
-            let fx = vec![(ctx.poi_names[0].clone(), x), (ctx.poi_names[1].clone(), y)];
-            let (nll, conv, full_pt, fr) = ctx.eval_fixed(&fx, &best.point, &best.point)?;
-            let dnll = if nll.is_finite() {
-                (nll - best.nll).max(0.0)
-            } else {
-                f64::NAN
-            };
-            let q = if conv {
-                chi2_pvalue(2.0 * dnll, ndof)
-            } else {
-                0.0
-            };
-            let pt = make_point_from_eval(
-                ctx,
-                PointEval {
-                    poi_values: vec![x, y],
-                    nll,
-                    best_nll: best.nll,
-                    converged: conv,
-                    quantile_expected: q,
-                    full_point: &full_pt,
-                    fit_res: fr.as_ref(),
-                },
-            );
-            let deep = if conv && nll.is_finite() {
-                Some((nll, full_pt))
-            } else {
-                None
-            };
-            Ok((pt, deep))
-        })
-        .collect();
+    let grid_evals: Vec<Result<PointOutcome, String>> =
+        if ctx.opts.continuation && ctx.fast_model.is_none() {
+            let slots = run_grid_2d_continuation(ctx, best, &xs, &ys)?;
+            grid_coords
+                .into_iter()
+                .zip(slots)
+                .map(|((x, y), slot)| {
+                    Ok(slot_to_point_outcome(ctx, best, vec![x, y], slot, ndof))
+                })
+                .collect()
+        } else {
+            grid_coords
+                .into_par_iter()
+                .map(|(x, y)| {
+                    let slot = eval_grid_slot(ctx, &[x, y], &best.point, &best.point)?;
+                    Ok(slot_to_point_outcome(ctx, best, vec![x, y], slot, ndof))
+                })
+                .collect()
+        };
 
     let mut points = Vec::with_capacity(grid_evals.len());
     // Marching squares expects row-major z[j * nx + i] (y outer, x inner)

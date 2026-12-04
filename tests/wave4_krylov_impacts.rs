@@ -842,6 +842,7 @@ fn build_mega_scale_model(n_bins: usize, n_nuis: usize) -> Model {
         ignored_constraints: Vec::new(),
         flat_param_prior: false,
         param_attributes: vec![Vec::new(); n_params],
+        mc_stat_model: Default::default(),
     }
 }
 

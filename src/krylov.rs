@@ -16,7 +16,9 @@ use rayon::prelude::*;
 
 use crate::formula::{CmpOp, Expr, LogicOp};
 use crate::lbfgs;
-use crate::model::{dh, h, Model, TemplateMode, YieldScale};
+use crate::model::{
+    dh, gamma_kl, h, safe_ln_ratio, McStatModel, Model, TemplateMode, YieldScale,
+};
 use crate::pyfmt::g;
 
 // ============================================================================
@@ -77,6 +79,24 @@ impl Dual {
             d: 2.0 * self.v * self.d,
         }
     }
+}
+
+/// Cancellation-free Dual version of $\beta - \beta_g - \beta_g \ln(\beta / \beta_g)$
+/// for $\beta > 0$, $\beta_g > 0$, given `delta = beta - beta_g`.
+#[inline]
+fn gamma_kl_dual(beta: Dual, beta_g: Dual, delta: Dual) -> Dual {
+    let val = gamma_kl(beta.v, beta_g.v, delta.v);
+    let ln_rat = safe_ln_ratio(beta.v, beta_g.v, delta.v);
+    let d = (delta.v / beta.v) * beta.d - ln_rat * beta_g.d;
+    Dual::new(val, d)
+}
+
+/// Cancellation-free Dual version of $\ln(\beta / \beta_g)$ given `delta = beta - beta_g`.
+#[inline]
+fn safe_ln_ratio_dual(beta: Dual, beta_g: Dual, delta: Dual) -> Dual {
+    let val = safe_ln_ratio(beta.v, beta_g.v, delta.v);
+    let d = (beta_g.v * delta.d - delta.v * beta_g.d) / (beta.v * beta_g.v);
+    Dual::new(val, d)
 }
 
 impl Add for Dual {
@@ -867,160 +887,329 @@ pub fn directional_decomposition(
         }
     }
 
-    // 6. Barlow-Beeston-lite profiling + exact Implicit-Function-Theorem tangent dx_b/dtheta . v
+    // 6 & 7. Barlow-Beeston-lite (Gaussian or Gamma) profiling, data NLL, and per-bin Dual adjoints
     let mut t_b = vec![Dual::ZERO; n_bins];
-    let mut x_b = vec![Dual::ZERO; n_bins];
-    let mut bb_active = vec![false; n_bins];
-    let mut bb_clamped = vec![false; n_bins];
     for j in 0..n_bins {
-        if !model.bb[j] {
-            continue;
-        }
-        if t2_b[j].v > 0.0 {
+        if model.bb[j] && t2_b[j].v > 0.0 {
             t_b[j] = t2_b[j].sqrt();
         }
-        if let Some(val) = model.bb_frozen[j] {
-            x_b[j] = Dual::constant(val);
-            continue;
-        }
-        if model.channel_mask[j] {
-            let (lo, hi) = model.bb_effective_bounds(j);
-            x_b[j] = Dual::constant(model.bb_gobs[j].clamp(lo, hi));
-            continue;
-        }
-        let tj = t_b[j].v;
-        if tj > 0.0 {
-            let (vv, n, g_obs) = (nu_b[j].v, model.n_obs[j], model.bb_gobs[j]);
-            let bq = tj + vv / tj - g_obs;
-            let cq = vv - n - (vv / tj) * g_obs;
-            let disc = (bq * bq - 4.0 * cq).max(0.0);
-            let tmp = -0.5 * (bq + 1.0_f64.copysign(bq) * disc.sqrt());
-            let x_free = if tmp == 0.0 {
-                0.0
-            } else {
-                let r2 = cq / tmp;
-                if tmp.is_nan() || r2.is_nan() {
-                    f64::NAN
-                } else {
-                    tmp.max(r2)
-                }
-            };
-            let (lo, hi) = model.bb_effective_bounds(j);
-            let clamped = (lo.is_finite() && x_free < lo) || (hi.is_finite() && x_free > hi);
-            let xv = if lo.is_finite() || hi.is_finite() {
-                x_free.clamp(lo, hi)
-            } else {
-                x_free
-            };
-            bb_clamped[j] = clamped;
-            let xd = if clamped || !xv.is_finite() {
-                0.0
-            } else if n == 0.0 {
-                let x_pin = -vv / tj;
-                let x_int = g_obs - tj;
-                if x_pin > x_int {
-                    // Pinned at mu = 0: V + T x = 0 => dx = -(dV + x dT) / T
-                    -(nu_b[j].d + xv * t_b[j].d) / tj
-                } else {
-                    // Interior zero-count optimum: x = g - T => dx = -dT
-                    bb_active[j] = true;
-                    -t_b[j].d
-                }
-            } else {
-                let mu_v = vv + tj * xv;
-                if mu_v > 0.0 {
-                    bb_active[j] = true;
-                    let w = n / (mu_v * mu_v);
-                    let denom = 1.0 + w * tj * tj;
-                    let num = (w * tj) * nu_b[j].d + (1.0 - n / mu_v + w * tj * xv) * t_b[j].d;
-                    -num / denom
-                } else {
-                    0.0
-                }
-            };
-            x_b[j] = Dual::new(xv, xd);
-        }
     }
-
-    // 7. Data NLL and per-bin Dual pulls
-    let mut mu_b: Vec<Dual> = (0..n_bins).map(|j| nu_b[j] + t_b[j] * x_b[j]).collect();
-    let empty: Vec<bool> = model.n_obs.iter().map(|&n| n == 0.0).collect();
-    let mut clamped_zero = vec![false; n_bins];
-    let mut bb_pinned_zero = vec![false; n_bins];
-    for j in 0..n_bins {
-        if model.channel_mask[j] {
-            continue;
-        }
-        if !mu_b[j].v.is_finite() {
-            return zero_decomp(f64::INFINITY);
-        }
-        if empty[j] {
-            if model.bb[j] && model.bb_frozen[j].is_none() && t_b[j].v > 0.0 {
-                let (lo, hi) = model.bb_effective_bounds(j);
-                let x_pin = -nu_b[j].v / t_b[j].v;
-                let x_int = model.bb_gobs[j] - t_b[j].v;
-                if x_pin > x_int && x_pin >= lo && x_pin <= hi {
-                    bb_pinned_zero[j] = true;
-                    mu_b[j] = Dual::ZERO;
-                    continue;
-                }
-            }
-            let bb_unfrozen_roundoff = model.bb[j]
-                && model.bb_frozen[j].is_none()
-                && nu_b[j].v >= 0.0
-                && mu_b[j].v >= -1e-12 * (nu_b[j].v.abs() + t_b[j].v * x_b[j].v.abs()).max(1.0);
-            if mu_b[j].v < 0.0 && !bb_unfrozen_roundoff {
-                clamped_zero[j] = true;
-            }
-            if mu_b[j].v < 0.0 {
-                mu_b[j] = Dual::ZERO;
-            }
-        } else if mu_b[j].v <= 0.0 {
-            return zero_decomp(f64::INFINITY);
-        }
-    }
-
+    let mut x_b = vec![Dual::ZERO; n_bins];
+    let mut bb_active = vec![false; n_bins];
     let mut nll = 0.0;
     let mut data_fisher_var = 0.0;
-    for j in 0..n_bins {
-        if model.channel_mask[j] {
-            continue;
-        }
-        let log_term = if empty[j] {
-            0.0
-        } else {
-            model.n_obs[j] * mu_b[j].v.ln()
-        };
-        nll += mu_b[j].v - log_term;
-        if !clamped_zero[j] && !bb_pinned_zero[j] && mu_b[j].v > 0.0 {
-            data_fisher_var += (mu_b[j].d * mu_b[j].d) / mu_b[j].v;
-        }
-    }
-    for ((&is_bb, &xb), &g_obs) in model.bb.iter().zip(&x_b).zip(&model.bb_gobs) {
-        if is_bb {
-            nll += 0.5 * (xb.v - g_obs).powi(2);
-        }
-    }
+    let mut gamma_mc_quad = 0.0;
+    let mut d_nll_dv = vec![Dual::ZERO; n_bins];
+    let mut d_nll_dt = vec![Dual::ZERO; n_bins];
 
-    let pull: Vec<Dual> = (0..n_bins)
-        .map(|j| {
-            if model.channel_mask[j] || clamped_zero[j] {
-                Dual::ZERO
-            } else if bb_pinned_zero[j] {
-                -(x_b[j] - Dual::constant(model.bb_gobs[j])) / t_b[j]
-            } else if empty[j] {
-                Dual::ONE
-            } else {
-                Dual::ONE - Dual::constant(model.n_obs[j]) / mu_b[j]
+    match model.mc_stat_model {
+        McStatModel::GaussianBbLite => {
+            for j in 0..n_bins {
+                if !model.bb[j] {
+                    continue;
+                }
+                if let Some(val) = model.bb_frozen[j] {
+                    x_b[j] = Dual::constant(val);
+                    continue;
+                }
+                if model.channel_mask[j] {
+                    let (lo, hi) = model.bb_effective_bounds(j);
+                    x_b[j] = Dual::constant(model.bb_gobs[j].clamp(lo, hi));
+                    continue;
+                }
+                let tj = t_b[j].v;
+                if tj > 0.0 {
+                    let (vv, n, g_obs) = (nu_b[j].v, model.n_obs[j], model.bb_gobs[j]);
+                    let bq = tj + vv / tj - g_obs;
+                    let cq = vv - n - (vv / tj) * g_obs;
+                    let disc = (bq * bq - 4.0 * cq).max(0.0);
+                    let tmp = -0.5 * (bq + 1.0_f64.copysign(bq) * disc.sqrt());
+                    let x_free = if tmp == 0.0 {
+                        0.0
+                    } else {
+                        let r2 = cq / tmp;
+                        if tmp.is_nan() || r2.is_nan() {
+                            f64::NAN
+                        } else {
+                            tmp.max(r2)
+                        }
+                    };
+                    let (lo, hi) = model.bb_effective_bounds(j);
+                    let clamped = (lo.is_finite() && x_free < lo) || (hi.is_finite() && x_free > hi);
+                    let xv = if lo.is_finite() || hi.is_finite() {
+                        x_free.clamp(lo, hi)
+                    } else {
+                        x_free
+                    };
+                    let xd = if clamped || !xv.is_finite() {
+                        0.0
+                    } else if n == 0.0 {
+                        let x_pin = -vv / tj;
+                        let x_int = g_obs - tj;
+                        if x_pin > x_int {
+                            // Pinned at mu = 0: V + T x = 0 => dx = -(dV + x dT) / T
+                            -(nu_b[j].d + xv * t_b[j].d) / tj
+                        } else {
+                            // Interior zero-count optimum: x = g - T => dx = -dT
+                            bb_active[j] = true;
+                            -t_b[j].d
+                        }
+                    } else {
+                        let mu_v = vv + tj * xv;
+                        if mu_v > 0.0 {
+                            bb_active[j] = true;
+                            let w = n / (mu_v * mu_v);
+                            let denom = 1.0 + w * tj * tj;
+                            let num = (w * tj) * nu_b[j].d
+                                + (1.0 - n / mu_v + w * tj * xv) * t_b[j].d;
+                            -num / denom
+                        } else {
+                            0.0
+                        }
+                    };
+                    x_b[j] = Dual::new(xv, xd);
+                }
             }
-        })
-        .collect();
+
+            let mut mu_b: Vec<Dual> = (0..n_bins).map(|j| nu_b[j] + t_b[j] * x_b[j]).collect();
+            let empty: Vec<bool> = model.n_obs.iter().map(|&n| n == 0.0).collect();
+            let mut clamped_zero = vec![false; n_bins];
+            let mut bb_pinned_zero = vec![false; n_bins];
+            for j in 0..n_bins {
+                if model.channel_mask[j] {
+                    continue;
+                }
+                if !mu_b[j].v.is_finite() {
+                    return zero_decomp(f64::INFINITY);
+                }
+                if empty[j] {
+                    if model.bb[j] && model.bb_frozen[j].is_none() && t_b[j].v > 0.0 {
+                        let (lo, hi) = model.bb_effective_bounds(j);
+                        let x_pin = -nu_b[j].v / t_b[j].v;
+                        let x_int = model.bb_gobs[j] - t_b[j].v;
+                        if x_pin > x_int && x_pin >= lo && x_pin <= hi {
+                            bb_pinned_zero[j] = true;
+                            mu_b[j] = Dual::ZERO;
+                            continue;
+                        }
+                    }
+                    let bb_unfrozen_roundoff = model.bb[j]
+                        && model.bb_frozen[j].is_none()
+                        && nu_b[j].v >= 0.0
+                        && mu_b[j].v
+                            >= -1e-12 * (nu_b[j].v.abs() + t_b[j].v * x_b[j].v.abs()).max(1.0);
+                    if mu_b[j].v < 0.0 && !bb_unfrozen_roundoff {
+                        clamped_zero[j] = true;
+                    }
+                    if mu_b[j].v < 0.0 {
+                        mu_b[j] = Dual::ZERO;
+                    }
+                } else if mu_b[j].v <= 0.0 {
+                    return zero_decomp(f64::INFINITY);
+                }
+            }
+
+            for j in 0..n_bins {
+                if model.channel_mask[j] {
+                    continue;
+                }
+                let log_term = if empty[j] {
+                    0.0
+                } else {
+                    model.n_obs[j] * mu_b[j].v.ln()
+                };
+                nll += mu_b[j].v - log_term;
+                if !clamped_zero[j] && !bb_pinned_zero[j] && mu_b[j].v > 0.0 {
+                    data_fisher_var += (mu_b[j].d * mu_b[j].d) / mu_b[j].v;
+                }
+            }
+            for ((&is_bb, &xb), &g_obs) in model.bb.iter().zip(&x_b).zip(&model.bb_gobs) {
+                if is_bb {
+                    nll += 0.5 * (xb.v - g_obs).powi(2);
+                }
+            }
+
+            for j in 0..n_bins {
+                let p = if model.channel_mask[j] || clamped_zero[j] {
+                    Dual::ZERO
+                } else if bb_pinned_zero[j] {
+                    -(x_b[j] - Dual::constant(model.bb_gobs[j])) / t_b[j]
+                } else if empty[j] {
+                    Dual::ONE
+                } else {
+                    Dual::ONE - Dual::constant(model.n_obs[j]) / mu_b[j]
+                };
+                d_nll_dv[j] = p;
+                d_nll_dt[j] = p * x_b[j];
+            }
+        }
+        McStatModel::GammaBbLite => {
+            for j in 0..n_bins {
+                let v_d = nu_b[j];
+                let t_d = t_b[j];
+                let n = model.n_obs[j];
+                let masked = model.channel_mask[j];
+
+                if !model.bb[j] || t_d.v <= 0.0 {
+                    if masked {
+                        continue;
+                    }
+                    if !v_d.v.is_finite() {
+                        return zero_decomp(f64::INFINITY);
+                    }
+                    if n == 0.0 {
+                        if v_d.v > 0.0 {
+                            nll += v_d.v;
+                            data_fisher_var += (v_d.d * v_d.d) / v_d.v;
+                            d_nll_dv[j] = Dual::ONE;
+                        }
+                    } else if v_d.v <= 0.0 {
+                        return zero_decomp(f64::INFINITY);
+                    } else {
+                        nll += v_d.v - n * v_d.v.ln();
+                        data_fisher_var += (v_d.d * v_d.d) / v_d.v;
+                        d_nll_dv[j] = Dual::ONE - Dual::constant(n) / v_d;
+                    }
+                    continue;
+                }
+
+                if !v_d.v.is_finite() || !t_d.v.is_finite() {
+                    return zero_decomp(f64::INFINITY);
+                }
+                if v_d.v <= 0.0 {
+                    if !masked && n > 0.0 {
+                        return zero_decomp(f64::INFINITY);
+                    }
+                    continue;
+                }
+
+                let s = v_d / t_d;
+                let m = s.sq();
+                let g_val = model.bb_gobs[j];
+                let g_d = Dual::constant(g_val);
+                let beta_g = Dual::ONE + g_d / s;
+
+                let (beta, delta, fixed_x_opt) = if let Some(x_f) = model.bb_frozen[j] {
+                    let xf = Dual::constant(x_f);
+                    x_b[j] = xf;
+                    (Dual::ONE + xf / s, Dual::constant(x_f - g_val) / s, Some(x_f))
+                } else if masked {
+                    let (lo, hi) = model.bb_effective_bounds(j);
+                    let clamped = (lo.is_finite() && g_val < lo) || (hi.is_finite() && g_val > hi);
+                    if clamped {
+                        let x_c = g_val.clamp(lo, hi);
+                        let xc = Dual::constant(x_c);
+                        x_b[j] = xc;
+                        (Dual::ONE + xc / s, Dual::constant(x_c - g_val) / s, Some(x_c))
+                    } else {
+                        x_b[j] = g_d;
+                        continue;
+                    }
+                } else {
+                    let (lo, hi) = model.bb_effective_bounds(j);
+                    if beta_g.v > 0.0 {
+                        let delta_free = (Dual::constant(n) - v_d * beta_g) / (v_d + m);
+                        let x_free = s * delta_free + g_d;
+                        let clamped = (lo.is_finite() && x_free.v < lo)
+                            || (hi.is_finite() && x_free.v > hi);
+                        if clamped {
+                            let x_c = x_free.v.clamp(lo, hi);
+                            let xc = Dual::constant(x_c);
+                            x_b[j] = xc;
+                            (Dual::ONE + xc / s, Dual::constant(x_c - g_val) / s, Some(x_c))
+                        } else {
+                            x_b[j] = x_free;
+                            bb_active[j] = true;
+                            (beta_g + delta_free, delta_free, None)
+                        }
+                    } else {
+                        let beta_free = Dual::constant(n) / (v_d + m);
+                        let x_free = s * (beta_free - Dual::ONE);
+                        let clamped = (lo.is_finite() && x_free.v < lo)
+                            || (hi.is_finite() && x_free.v > hi);
+                        if clamped {
+                            let x_c = x_free.v.clamp(lo, hi);
+                            let xc = Dual::constant(x_c);
+                            x_b[j] = xc;
+                            (Dual::ONE + xc / s, Dual::constant(x_c - g_val) / s, Some(x_c))
+                        } else {
+                            x_b[j] = x_free;
+                            bb_active[j] = n > 0.0;
+                            (beta_free, Dual::ZERO, None)
+                        }
+                    }
+                };
+
+                if !beta.v.is_finite() {
+                    return zero_decomp(f64::INFINITY);
+                }
+                if beta.v <= 0.0 {
+                    if (!masked && n > 0.0) || beta_g.v > 0.0 || beta.v < 0.0 {
+                        return zero_decomp(f64::INFINITY);
+                    }
+                    continue;
+                }
+
+                let d_data_dv = if masked {
+                    Dual::ZERO
+                } else {
+                    let mu = v_d * beta;
+                    nll += if n > 0.0 {
+                        mu.v - n * mu.v.ln()
+                    } else {
+                        mu.v
+                    };
+                    if mu.v > 0.0 {
+                        data_fisher_var += (mu.d * mu.d) / mu.v;
+                    }
+                    if n > 0.0 {
+                        beta - Dual::constant(n) / v_d
+                    } else {
+                        beta
+                    }
+                };
+
+                let ds_mc = if beta_g.v > 0.0 {
+                    let kl = gamma_kl_dual(beta, beta_g, delta);
+                    nll += m.v * kl.v;
+                    if bb_active[j] {
+                        gamma_mc_quad += m.v * beta_g.v * (beta.d * beta.d) / (beta.v * beta.v);
+                    }
+                    Dual::constant(2.0) * s * kl + g_d * safe_ln_ratio_dual(beta, beta_g, delta)
+                } else {
+                    nll += m.v * beta.v;
+                    Dual::constant(2.0) * s * beta
+                };
+
+                let ds_tot = if let Some(x_fix) = fixed_x_opt {
+                    let m_obs = if beta_g.v > 0.0 {
+                        m * beta_g
+                    } else {
+                        Dual::ZERO
+                    };
+                    let dl_dbeta = if masked {
+                        m - m_obs / beta
+                    } else {
+                        (v_d + m) - (Dual::constant(n) + m_obs) / beta
+                    };
+                    ds_mc - dl_dbeta * (Dual::constant(x_fix) / m)
+                } else {
+                    ds_mc
+                };
+
+                d_nll_dv[j] = d_data_dv + ds_tot / t_d;
+                d_nll_dt[j] = -(s * ds_tot) / t_d;
+            }
+        }
+    }
 
     // 8. Reverse pass (in Dual!) over data + BB-lite terms
     let g_nu: Vec<Dual> = (0..n_cells)
         .map(|i| {
             let b = model.cell_bin[i];
-            if pull[b].v == 0.0 && pull[b].d == 0.0 {
+            let dv = d_nll_dv[b];
+            let dt = d_nll_dt[b];
+            if dv.v == 0.0 && dv.d == 0.0 && dt.v == 0.0 && dt.d == 0.0 {
                 return Dual::ZERO;
             }
             let d_t = if model.bb[b] && t_b[b].v > 0.0 && model.rel_err[i] != 0.0 {
@@ -1028,7 +1217,7 @@ pub fn directional_decomposition(
             } else {
                 Dual::ZERO
             };
-            pull[b] * (shape[i] + x_b[b] * d_t)
+            dv * shape[i] + dt * d_t
         })
         .collect();
 
@@ -1139,7 +1328,7 @@ pub fn directional_decomposition(
         let adj_f: Vec<Dual> = t
             .cells
             .iter()
-            .map(|&c| pull[model.cell_bin[c]] * nu_c[c] * stat_factor[c])
+            .map(|&c| d_nll_dv[model.cell_bin[c]] * nu_c[c] * stat_factor[c])
             .collect();
         if adj_f.iter().all(|a| a.v == 0.0 && a.d == 0.0) {
             continue;
@@ -1175,7 +1364,7 @@ pub fn directional_decomposition(
 
     // Per-process cell_stats reverse pass
     for s in &model.cell_stats {
-        let pb = pull[model.cell_bin[s.cell]];
+        let pb = d_nll_dv[model.cell_bin[s.cell]];
         let nc = nu_c[s.cell];
         match s.poisson {
             Some(n) => {
@@ -1191,14 +1380,23 @@ pub fn directional_decomposition(
 
     // Compute exact data-only Hessian quadratic form v_full^T H_data v_full BEFORE adding
     // auxiliary parameter constraints!
-    // For active interior BB bins: d(NLL_data)/dx_b = pull_b * T_b, whose tangent is (pull_b * T_b).d.
+    // For Gaussian BB-lite active interior bins: d(NLL_data)/dx_b = pull_b * T_b, whose tangent
+    // is (pull_b * T_b).d. For Gamma BB-lite, the MC-stat term is already inside grad_dual, so
+    // subtracting gamma_mc_quad isolates the data Fisher/Hessian part cleanly.
     let mut data_hessian_quad: f64 = (0..n_params)
         .map(|k| if v[k] != 0.0 { v[k] * grad_dual[k].d } else { 0.0 })
         .sum();
-    for j in 0..n_bins {
-        if bb_active[j] {
-            let g_data_x_dot = (pull[j] * t_b[j]).d;
-            data_hessian_quad += x_b[j].d * g_data_x_dot;
+    match model.mc_stat_model {
+        McStatModel::GaussianBbLite => {
+            for j in 0..n_bins {
+                if bb_active[j] {
+                    let g_data_x_dot = (d_nll_dv[j] * t_b[j]).d;
+                    data_hessian_quad += x_b[j].d * g_data_x_dot;
+                }
+            }
+        }
+        McStatModel::GammaBbLite => {
+            data_hessian_quad -= gamma_mc_quad;
         }
     }
 
@@ -1614,14 +1812,23 @@ pub fn hessian_diag(model: &Model, params: &[f64]) -> Vec<f64> {
         if at_bb_bound {
             continue;
         }
-        if model.n_obs[j] == 0.0 {
-            let x_pin = -nu_b[j] / t[j];
-            let x_int = model.bb_gobs[j] - t[j];
-            if x_pin > x_int {
-                bb_pinned_zero[j] = true;
+        match model.mc_stat_model {
+            McStatModel::GaussianBbLite => {
+                if model.n_obs[j] == 0.0 {
+                    let x_pin = -nu_b[j] / t[j];
+                    let x_int = model.bb_gobs[j] - t[j];
+                    if x_pin > x_int {
+                        bb_pinned_zero[j] = true;
+                    }
+                } else if mu_b[j] > 0.0 {
+                    bb_interior[j] = true;
+                }
             }
-        } else if mu_b[j] > 0.0 {
-            bb_interior[j] = true;
+            McStatModel::GammaBbLite => {
+                if nu_b[j] > 0.0 && mu_b[j] > 0.0 {
+                    bb_interior[j] = true;
+                }
+            }
         }
     }
 
@@ -1651,20 +1858,63 @@ pub fn hessian_diag(model: &Model, params: &[f64]) -> Vec<f64> {
         for &b in &touched {
             let dv = dv_bin[b];
             let dt = dt_bin[b];
-            if bb_pinned_zero[b] && t[b] > 0.0 {
-                let dx = -(dv + x[b] * dt) / t[b];
-                d_k += dx * dx;
-            } else if model.n_obs[b] > 0.0 && mu_b[b] > 0.0 {
-                let w = model.n_obs[b] / (mu_b[b] * mu_b[b]);
-                if bb_interior[b] {
-                    let denom = 1.0 + w * t[b] * t[b];
-                    let num = (w * t[b]) * dv + (1.0 - model.n_obs[b] / mu_b[b] + w * t[b] * x[b]) * dt;
-                    let dx = -num / denom;
-                    let dmu = dv + x[b] * dt + t[b] * dx;
-                    d_k += w * dmu * dmu + dx * dx;
-                } else {
-                    let dmu = dv + x[b] * dt;
-                    d_k += w * dmu * dmu;
+            match model.mc_stat_model {
+                McStatModel::GaussianBbLite => {
+                    if bb_pinned_zero[b] && t[b] > 0.0 {
+                        let dx = -(dv + x[b] * dt) / t[b];
+                        d_k += dx * dx;
+                    } else if model.n_obs[b] > 0.0 && mu_b[b] > 0.0 {
+                        let w = model.n_obs[b] / (mu_b[b] * mu_b[b]);
+                        if bb_interior[b] {
+                            let denom = 1.0 + w * t[b] * t[b];
+                            let num = (w * t[b]) * dv
+                                + (1.0 - model.n_obs[b] / mu_b[b] + w * t[b] * x[b]) * dt;
+                            let dx = -num / denom;
+                            let dmu = dv + x[b] * dt + t[b] * dx;
+                            d_k += w * dmu * dmu + dx * dx;
+                        } else {
+                            let dmu = dv + x[b] * dt;
+                            d_k += w * dmu * dmu;
+                        }
+                    }
+                }
+                McStatModel::GammaBbLite => {
+                    if model.bb[b] && t[b] > 0.0 && nu_b[b] > 0.0 {
+                        let v = nu_b[b];
+                        let tj = t[b];
+                        let s = v / tj;
+                        let m = s * s;
+                        let g_obs = model.bb_gobs[b];
+                        let beta_g = 1.0 + g_obs / s;
+                        let beta = 1.0 + x[b] / s;
+                        if beta > 0.0 {
+                            let ds = (dv - s * dt) / tj;
+                            let dm = 2.0 * s * ds;
+                            let (m_obs, dbeta) = if bb_interior[b] {
+                                if beta_g > 0.0 {
+                                    let m_o = m * beta_g;
+                                    let dbeta_g = -g_obs * ds / m;
+                                    let dm_o = dm * beta_g + m * dbeta_g;
+                                    (m_o, (dm_o - beta * (dv + dm)) / (v + m))
+                                } else {
+                                    (0.0, -beta * (dv + dm) / (v + m))
+                                }
+                            } else {
+                                let m_o = if beta_g > 0.0 { m * beta_g } else { 0.0 };
+                                (m_o, -x[b] * ds / m)
+                            };
+                            let mu = v * beta;
+                            let dmu = beta * dv + v * dbeta;
+                            if model.n_obs[b] > 0.0 && mu > 0.0 {
+                                d_k += (model.n_obs[b] / (mu * mu)) * dmu * dmu;
+                            }
+                            if m_obs > 0.0 {
+                                d_k += (m_obs / (beta * beta)) * dbeta * dbeta;
+                            }
+                        }
+                    } else if model.n_obs[b] > 0.0 && nu_b[b] > 0.0 {
+                        d_k += (model.n_obs[b] / (nu_b[b] * nu_b[b])) * dv * dv;
+                    }
                 }
             }
             dv_bin[b] = 0.0;
