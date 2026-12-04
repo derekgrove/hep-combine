@@ -1986,6 +1986,523 @@ fn collect_counters(base: &Object, counters: &mut Counters) {
     }
 }
 
+/// Hard per-record allocation ceiling enforced before `hep_root` allocates any ROOT header,
+/// directory key list, `TStreamerInfo` block, `TKey` payload, or `TTree` basket buffer (`EXT-35`).
+pub const MAX_ROOT_HEADER_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Bounded `hep_root::source::ByteSource` wrapper around [`hep_root::source::LocalFile`] that
+/// validates every file header, directory, key list, and coalesced read range against the real
+/// file length and [`MAX_ROOT_HEADER_ALLOC_BYTES`] (256 MiB) BEFORE any buffer is allocated
+/// (`EXT-35`, preventing `hep-root 0.4.0` OOM bombs at `file.rs:211`, `file.rs:264`,
+/// `streamer_info.rs:396`, and `source.rs:25`).
+pub struct BoundedFile {
+    inner: hep_root::source::LocalFile,
+}
+
+impl BoundedFile {
+    /// Validate the ROOT binary header/directory/key-list byte counts and open `path`.
+    pub fn open(path: &std::path::Path) -> Result<Self, String> {
+        validate_root_file_header(path)?;
+        let inner = hep_root::source::LocalFile::open(path)
+            .map_err(|e| format!("failed to open ROOT file {}: {e}", path.display()))?;
+        Ok(Self { inner })
+    }
+}
+
+impl hep_root::source::ByteSource for BoundedFile {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> hep_root::error::Result<()> {
+        let len = buf.len() as u64;
+        if len > MAX_ROOT_HEADER_ALLOC_BYTES {
+            return Err(hep_root::error::Error::format(
+                offset,
+                format!(
+                    "corrupted ROOT header: read request of {len} bytes exceeds 256 MiB safety cap ({MAX_ROOT_HEADER_ALLOC_BYTES})"
+                ),
+            ));
+        }
+        let end = offset.checked_add(len).ok_or_else(|| {
+            hep_root::error::Error::format(offset, "corrupted ROOT header: read offset + length overflow")
+        })?;
+        if end > self.inner.len() {
+            return Err(hep_root::error::Error::format(
+                offset,
+                format!(
+                    "corrupted ROOT header: read [{offset}..{end}) exceeds file size ({} bytes)",
+                    self.inner.len()
+                ),
+            ));
+        }
+        self.inner.read_at(offset, buf)
+    }
+
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+
+    fn read_ranges(&self, ranges: &[(u64, usize)]) -> hep_root::error::Result<Vec<Vec<u8>>> {
+        let file_len = self.inner.len();
+        let mut total_bytes = 0u64;
+        for &(offset, len) in ranges {
+            let len_u64 = len as u64;
+            if len_u64 > MAX_ROOT_HEADER_ALLOC_BYTES {
+                return Err(hep_root::error::Error::format(
+                    offset,
+                    format!(
+                        "corrupted ROOT header: range read of {len_u64} bytes exceeds 256 MiB safety cap ({MAX_ROOT_HEADER_ALLOC_BYTES})"
+                    ),
+                ));
+            }
+            let end = offset.checked_add(len_u64).ok_or_else(|| {
+                hep_root::error::Error::format(
+                    offset,
+                    "corrupted ROOT header: range offset + length overflow",
+                )
+            })?;
+            if end > file_len {
+                return Err(hep_root::error::Error::format(
+                    offset,
+                    format!(
+                        "corrupted ROOT header: range [{offset}..{end}) exceeds file size ({file_len} bytes)"
+                    ),
+                ));
+            }
+            total_bytes = total_bytes.saturating_add(len_u64);
+            if total_bytes > MAX_ROOT_HEADER_ALLOC_BYTES {
+                return Err(hep_root::error::Error::format(
+                    offset,
+                    format!(
+                        "corrupted ROOT header: cumulative range read ({total_bytes} bytes) exceeds 256 MiB safety cap ({MAX_ROOT_HEADER_ALLOC_BYTES})"
+                    ),
+                ));
+            }
+        }
+        let mut out = Vec::with_capacity(ranges.len());
+        for &(offset, len) in ranges {
+            let mut buf = vec![0u8; len];
+            self.inner.read_at(offset, &mut buf)?;
+            out.push(buf);
+        }
+        Ok(out)
+    }
+}
+
+/// Pure-Rust pre-open ROOT binary header validator (`EXT-35`).
+///
+/// Parses the ROOT file header (`magic == b"root"`, `fVersion`, `fBEGIN`, `fEND`, `fSeekInfo`,
+/// `fNbytesInfo`), the top `TDirectory` header at `fBEGIN + fNbytesName` (`fNbytesKeys`,
+/// `fSeekKeys`), the `TStreamerInfo` key header at `fSeekInfo`, and every key in the top-level
+/// (and uncompressed subdirectory) key lists before `hep_root::RootFile::open` is called.
+/// Immediately returns a clean `Err("corrupted ROOT header: ...")` if any byte-count or span
+/// field is negative, exceeds the actual file size on disk, or exceeds 256 MiB.
+pub fn validate_root_file_header(path: &std::path::Path) -> Result<(), String> {
+    use std::collections::HashSet;
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("failed to open ROOT file {}: {e}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("failed to stat ROOT file {}: {e}", path.display()))?
+        .len();
+
+    if file_len < 64 {
+        return Err(format!(
+            "corrupted ROOT header: file {} is only {file_len} bytes (< 64-byte ROOT header minimum)",
+            path.display()
+        ));
+    }
+
+    let read_exact_at =
+        |f: &mut std::fs::File, offset: u64, len: usize| -> Result<Vec<u8>, String> {
+            let len_u64 = len as u64;
+            if len_u64 > MAX_ROOT_HEADER_ALLOC_BYTES {
+                return Err(format!(
+                    "corrupted ROOT header: refusing to read {len_u64} bytes (> 256 MiB cap)"
+                ));
+            }
+            let end = offset.checked_add(len_u64).ok_or_else(|| {
+                format!("corrupted ROOT header: offset {offset} + len {len_u64} overflows u64")
+            })?;
+            if end > file_len {
+                return Err(format!(
+                    "corrupted ROOT header: span [{offset}..{end}) exceeds file size ({file_len} bytes)"
+                ));
+            }
+            f.seek(SeekFrom::Start(offset))
+                .map_err(|e| format!("corrupted ROOT header: seek to {offset} failed: {e}"))?;
+            let mut buf = vec![0u8; len];
+            f.read_exact(&mut buf).map_err(|e| {
+                format!("corrupted ROOT header: failed to read {len} bytes at {offset}: {e}")
+            })?;
+            Ok(buf)
+        };
+
+    let read_u8 = |b: &[u8], pos: &mut usize, what: &str| -> Result<u8, String> {
+        let v = *b
+            .get(*pos)
+            .ok_or_else(|| format!("corrupted ROOT header: truncated while reading {what}"))?;
+        *pos += 1;
+        Ok(v)
+    };
+    let read_u16 = |b: &[u8], pos: &mut usize, what: &str| -> Result<u16, String> {
+        let s = b
+            .get(*pos..*pos + 2)
+            .ok_or_else(|| format!("corrupted ROOT header: truncated while reading {what}"))?;
+        *pos += 2;
+        Ok(u16::from_be_bytes([s[0], s[1]]))
+    };
+    let read_u32 = |b: &[u8], pos: &mut usize, what: &str| -> Result<u32, String> {
+        let s = b
+            .get(*pos..*pos + 4)
+            .ok_or_else(|| format!("corrupted ROOT header: truncated while reading {what}"))?;
+        *pos += 4;
+        Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let read_i32 = |b: &[u8], pos: &mut usize, what: &str| -> Result<i32, String> {
+        Ok(read_u32(b, pos, what)? as i32)
+    };
+    let read_i64 = |b: &[u8], pos: &mut usize, what: &str| -> Result<i64, String> {
+        let s = b
+            .get(*pos..*pos + 8)
+            .ok_or_else(|| format!("corrupted ROOT header: truncated while reading {what}"))?;
+        *pos += 8;
+        Ok(i64::from_be_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    };
+    let read_tstring = |b: &[u8], pos: &mut usize, what: &str| -> Result<String, String> {
+        let tag = read_u8(b, pos, what)? as usize;
+        let len = if tag == 255 {
+            let n = read_i32(b, pos, what)?;
+            if n < 0 || (n as usize) > LONGEST_TYPE_NAME {
+                return Err(format!(
+                    "corrupted ROOT header: invalid string length {n} for {what}"
+                ));
+            }
+            n as usize
+        } else {
+            tag
+        };
+        let bytes = b
+            .get(*pos..*pos + len)
+            .ok_or_else(|| format!("corrupted ROOT header: truncated string {what}"))?;
+        *pos += len;
+        Ok(String::from_utf8_lossy(bytes).into_owned())
+    };
+
+    let check_byte_count = |raw_u32: u32, field: &str, check_vs_file: bool| -> Result<u64, String> {
+        let signed = raw_u32 as i32;
+        if signed < 0 {
+            return Err(format!(
+                "corrupted ROOT header: {field} is negative ({signed}, raw u32 {raw_u32})"
+            ));
+        }
+        let n = raw_u32 as u64;
+        if n > MAX_ROOT_HEADER_ALLOC_BYTES {
+            return Err(format!(
+                "corrupted ROOT header: {field} ({n} bytes) exceeds 256 MiB cap ({MAX_ROOT_HEADER_ALLOC_BYTES})"
+            ));
+        }
+        if check_vs_file && n > file_len {
+            return Err(format!(
+                "corrupted ROOT header: {field} ({n} bytes) exceeds file size ({file_len} bytes)"
+            ));
+        }
+        Ok(n)
+    };
+
+    let check_nonneg_offset = |val: i64, field: &str| -> Result<u64, String> {
+        if val < 0 {
+            return Err(format!("corrupted ROOT header: {field} is negative ({val})"));
+        }
+        let u = val as u64;
+        if u > file_len {
+            return Err(format!(
+                "corrupted ROOT header: {field} ({u}) exceeds file size ({file_len} bytes)"
+            ));
+        }
+        Ok(u)
+    };
+
+    let check_span = |offset: u64, len: u64, off_name: &str, len_name: &str| -> Result<(), String> {
+        let end = offset.checked_add(len).ok_or_else(|| {
+            format!("corrupted ROOT header: {off_name} ({offset}) + {len_name} ({len}) overflows u64")
+        })?;
+        if end > file_len {
+            return Err(format!(
+                "corrupted ROOT header: {off_name} ({offset}) + {len_name} ({len}) = {end} exceeds file size ({file_len} bytes)"
+            ));
+        }
+        Ok(())
+    };
+
+    struct RawKey {
+        nbytes: u64,
+        obj_len: u64,
+        key_len: u16,
+        seek_key: u64,
+        class_name: String,
+    }
+
+    let parse_raw_key = |b: &[u8], pos: &mut usize, ctx: &str| -> Result<RawKey, String> {
+        let raw_nbytes = read_u32(b, pos, &format!("{ctx}.fNbytes"))?;
+        let nbytes = check_byte_count(raw_nbytes, &format!("{ctx}.fNbytes"), true)?;
+        let version = read_u16(b, pos, &format!("{ctx}.fVersion"))?;
+        let raw_obj_len = read_u32(b, pos, &format!("{ctx}.fObjlen"))?;
+        let obj_len = check_byte_count(raw_obj_len, &format!("{ctx}.fObjlen"), false)?;
+        let _datime = read_u32(b, pos, &format!("{ctx}.fDatime"))?;
+        let key_len = read_u16(b, pos, &format!("{ctx}.fKeylen"))?;
+        let _cycle = read_u16(b, pos, &format!("{ctx}.fCycle"))?;
+        let (seek_key_i64, seek_pdir_i64) = if version > 1000 {
+            (
+                read_i64(b, pos, &format!("{ctx}.fSeekKey"))?,
+                read_i64(b, pos, &format!("{ctx}.fSeekPdir"))?,
+            )
+        } else {
+            (
+                read_i32(b, pos, &format!("{ctx}.fSeekKey"))? as i64,
+                read_i32(b, pos, &format!("{ctx}.fSeekPdir"))? as i64,
+            )
+        };
+        let seek_key = check_nonneg_offset(seek_key_i64, &format!("{ctx}.fSeekKey"))?;
+        let _seek_pdir = check_nonneg_offset(seek_pdir_i64, &format!("{ctx}.fSeekPdir"))?;
+        let class_name = read_tstring(b, pos, &format!("{ctx}.fClassName"))?;
+        let _name = read_tstring(b, pos, &format!("{ctx}.fName"))?;
+        let _title = read_tstring(b, pos, &format!("{ctx}.fTitle"))?;
+        if nbytes > 0 && (key_len as u64) > nbytes {
+            return Err(format!(
+                "corrupted ROOT header: {ctx}.fKeylen ({key_len}) exceeds fNbytes ({nbytes})"
+            ));
+        }
+        Ok(RawKey {
+            nbytes,
+            obj_len,
+            key_len,
+            seek_key,
+            class_name,
+        })
+    };
+
+    // 1. Parse and validate the TFile header.
+    let first_len = file_len.min(2048) as usize;
+    let head = read_exact_at(&mut file, 0, first_len)?;
+    if &head[0..4] != b"root" {
+        return Err(format!(
+            "corrupted ROOT header: {} is not a ROOT file (missing 'root' magic)",
+            path.display()
+        ));
+    }
+    let mut pos = 4usize;
+    let version_i32 = read_i32(&head, &mut pos, "fVersion")?;
+    if version_i32 <= 0 {
+        return Err(format!(
+            "corrupted ROOT header: invalid fVersion ({version_i32})"
+        ));
+    }
+    let large = (version_i32 as u32) >= 1_000_000;
+    let begin_i32 = read_i32(&head, &mut pos, "fBEGIN")?;
+    if begin_i32 < 32 {
+        return Err(format!(
+            "corrupted ROOT header: invalid fBEGIN ({begin_i32})"
+        ));
+    }
+    let begin = check_nonneg_offset(begin_i32 as i64, "fBEGIN")?;
+    let (end_raw, seek_free_raw) = if large {
+        (
+            read_i64(&head, &mut pos, "fEND")?,
+            read_i64(&head, &mut pos, "fSeekFree")?,
+        )
+    } else {
+        (
+            read_i32(&head, &mut pos, "fEND")? as i64,
+            read_i32(&head, &mut pos, "fSeekFree")? as i64,
+        )
+    };
+    let end = check_nonneg_offset(end_raw, "fEND")?;
+    if end < begin {
+        return Err(format!(
+            "corrupted ROOT header: fEND ({end}) < fBEGIN ({begin})"
+        ));
+    }
+    let seek_free = check_nonneg_offset(seek_free_raw, "fSeekFree")?;
+    let nbytes_free = check_byte_count(read_u32(&head, &mut pos, "fNbytesFree")?, "fNbytesFree", true)?;
+    if nbytes_free > 0 && seek_free > 0 {
+        check_span(seek_free, nbytes_free, "fSeekFree", "fNbytesFree")?;
+    }
+    let nfree = read_i32(&head, &mut pos, "fNfree")?;
+    if nfree < 0 {
+        return Err(format!(
+            "corrupted ROOT header: negative fNfree ({nfree})"
+        ));
+    }
+    let nbytes_name = check_byte_count(read_u32(&head, &mut pos, "fNbytesName")?, "fNbytesName", true)?;
+    check_span(begin, nbytes_name, "fBEGIN", "fNbytesName")?;
+    let _units = read_u8(&head, &mut pos, "fUnits")?;
+    let compress = read_i32(&head, &mut pos, "fCompress")?;
+    if compress < 0 {
+        return Err(format!(
+            "corrupted ROOT header: negative fCompress ({compress})"
+        ));
+    }
+    let seek_info_raw = if large {
+        read_i64(&head, &mut pos, "fSeekInfo")?
+    } else {
+        read_i32(&head, &mut pos, "fSeekInfo")? as i64
+    };
+    let seek_info = check_nonneg_offset(seek_info_raw, "fSeekInfo")?;
+    let nbytes_info = check_byte_count(read_u32(&head, &mut pos, "fNbytesInfo")?, "fNbytesInfo", true)?;
+    if nbytes_info > 0 {
+        if seek_info == 0 {
+            return Err(format!(
+                "corrupted ROOT header: fNbytesInfo ({nbytes_info}) > 0 with fSeekInfo == 0"
+            ));
+        }
+        check_span(seek_info, nbytes_info, "fSeekInfo", "fNbytesInfo")?;
+        // Peek the TStreamerInfo TKey header at fSeekInfo to guard decompression obj_len too.
+        let peek_len = (nbytes_info as usize).min(256);
+        let info_head = read_exact_at(&mut file, seek_info, peek_len)?;
+        let mut ipos = 0usize;
+        let info_key = parse_raw_key(&info_head, &mut ipos, "TStreamerInfo")?;
+        if info_key.nbytes > 0 {
+            check_span(seek_info, info_key.nbytes, "fSeekInfo", "TStreamerInfo.fNbytes")?;
+        }
+    }
+
+    // 2. Parse and validate the top TDirectory header at fBEGIN + fNbytesName, then recursively
+    //    check its key list and any uncompressed subdirectory key lists (depth <= 8).
+    let dir_start = begin
+        .checked_add(nbytes_name)
+        .ok_or_else(|| "corrupted ROOT header: fBEGIN + fNbytesName overflow".to_string())?;
+    let mut visited_dirs: HashSet<u64> = HashSet::new();
+    let mut pending_dirs: Vec<(u64, usize)> = vec![(dir_start, 0)];
+
+    while let Some((d_off, depth)) = pending_dirs.pop() {
+        if depth > 8 || !visited_dirs.insert(d_off) {
+            continue;
+        }
+        if d_off >= file_len {
+            return Err(format!(
+                "corrupted ROOT header: TDirectory offset ({d_off}) exceeds file size ({file_len} bytes)"
+            ));
+        }
+        let d_len = (file_len - d_off).min(64) as usize;
+        if d_len < 22 {
+            return Err(format!(
+                "corrupted ROOT header: truncated TDirectory at {d_off} ({d_len} bytes left)"
+            ));
+        }
+        let dir_bytes = read_exact_at(&mut file, d_off, d_len)?;
+        let mut dpos = 0usize;
+        let dir_ver = read_u16(&dir_bytes, &mut dpos, "TDirectory.fVersion")?;
+        let _dc = read_u32(&dir_bytes, &mut dpos, "TDirectory.fDatimeC")?;
+        let _dm = read_u32(&dir_bytes, &mut dpos, "TDirectory.fDatimeM")?;
+        let nbytes_keys = check_byte_count(
+            read_u32(&dir_bytes, &mut dpos, "TDirectory.fNbytesKeys")?,
+            "fNbytesKeys",
+            true,
+        )?;
+        let _dir_nbytes_name = check_byte_count(
+            read_u32(&dir_bytes, &mut dpos, "TDirectory.fNbytesName")?,
+            "TDirectory.fNbytesName",
+            true,
+        )?;
+        let (seek_dir_raw, seek_parent_raw, seek_keys_raw) = if dir_ver > 1000 {
+            (
+                read_i64(&dir_bytes, &mut dpos, "TDirectory.fSeekDir")?,
+                read_i64(&dir_bytes, &mut dpos, "TDirectory.fSeekParent")?,
+                read_i64(&dir_bytes, &mut dpos, "TDirectory.fSeekKeys")?,
+            )
+        } else {
+            (
+                read_i32(&dir_bytes, &mut dpos, "TDirectory.fSeekDir")? as i64,
+                read_i32(&dir_bytes, &mut dpos, "TDirectory.fSeekParent")? as i64,
+                read_i32(&dir_bytes, &mut dpos, "TDirectory.fSeekKeys")? as i64,
+            )
+        };
+        let _seek_dir = check_nonneg_offset(seek_dir_raw, "fSeekDir")?;
+        let _seek_parent = check_nonneg_offset(seek_parent_raw, "fSeekParent")?;
+        let seek_keys = check_nonneg_offset(seek_keys_raw, "fSeekKeys")?;
+
+        if nbytes_keys == 0 {
+            continue;
+        }
+        if seek_keys == 0 {
+            return Err(format!(
+                "corrupted ROOT header: fNbytesKeys ({nbytes_keys}) > 0 with fSeekKeys == 0"
+            ));
+        }
+        check_span(seek_keys, nbytes_keys, "fSeekKeys", "fNbytesKeys")?;
+
+        // 3. Validate the key list at fSeekKeys and every top-level TKey fNbytes / fObjlen / fSeekKey.
+        let list_bytes = read_exact_at(&mut file, seek_keys, nbytes_keys as usize)?;
+        let mut lpos = 0usize;
+        let list_key = parse_raw_key(&list_bytes, &mut lpos, "KeyList")?;
+        if list_key.nbytes > 0 {
+            check_span(seek_keys, list_key.nbytes, "fSeekKeys", "KeyList.fNbytes")?;
+        }
+        let body_start = list_key.key_len as usize;
+        if body_start + 4 > list_bytes.len() {
+            return Err(format!(
+                "corrupted ROOT header: key list body start ({body_start}) exceeds fNbytesKeys ({nbytes_keys})"
+            ));
+        }
+        let mut kpos = body_start;
+        let n_keys_i32 = read_i32(&list_bytes, &mut kpos, "KeyList.nKeys")?;
+        if n_keys_i32 < 0 {
+            return Err(format!(
+                "corrupted ROOT header: negative key list count ({n_keys_i32})"
+            ));
+        }
+        let n_keys = n_keys_i32 as usize;
+        let remaining = list_bytes.len().saturating_sub(kpos);
+        // Minimum serialized TKey header is 29 bytes (26 fixed + 3 single-byte string lengths).
+        if n_keys.saturating_mul(20) > remaining {
+            return Err(format!(
+                "corrupted ROOT header: key count ({n_keys}) impossible for {remaining} remaining bytes in key list"
+            ));
+        }
+
+        for ki in 0..n_keys {
+            let ctx = format!("TKey[{ki}]");
+            let key = parse_raw_key(&list_bytes, &mut kpos, &ctx)?;
+            if key.nbytes == 0 {
+                return Err(format!(
+                    "corrupted ROOT header: {ctx}.fNbytes is zero"
+                ));
+            }
+            check_span(key.seek_key, key.nbytes, &format!("{ctx}.fSeekKey"), &format!("{ctx}.fNbytes"))?;
+            // Also verify the on-disk TKey header at key.seek_key is bounded.
+            let peek_len = (key.nbytes as usize).min(256);
+            let on_disk_bytes = read_exact_at(&mut file, key.seek_key, peek_len)?;
+            let mut opos = 0usize;
+            let on_disk = parse_raw_key(&on_disk_bytes, &mut opos, &format!("{ctx}@disk"))?;
+            if on_disk.nbytes > 0 {
+                check_span(
+                    key.seek_key,
+                    on_disk.nbytes,
+                    &format!("{ctx}.fSeekKey"),
+                    &format!("{ctx}@disk.fNbytes"),
+                )?;
+            }
+            // If this key is an uncompressed subdirectory, validate its directory record & keys too.
+            if key.class_name.starts_with("TDirectory")
+                && key.nbytes >= (key.key_len as u64).saturating_add(key.obj_len)
+                && key.obj_len >= 22
+            {
+                if let Some(sub_off) = key.seek_key.checked_add(key.key_len as u64) {
+                    pending_dirs.push((sub_off, depth + 1));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

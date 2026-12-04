@@ -29,12 +29,14 @@ pub use graph::{
     RooBinning, RooCatDef, RooDataHistDef, RooDataSetDef, RooFormulaDef, RooFuncDef,
     RooModelConfigDef, RooPdfDef, RooVarDef, RooWorkspaceGraph,
 };
+pub use streamer::{
+    validate_root_file_header, BoundedFile, MAX_ROOT_HEADER_ALLOC_BYTES,
+};
 use streamer::{on_deep_stack, Infos, Reader};
 
 /// List the names (or `dir/name` paths) of all `RooWorkspace` keys in a ROOT file.
 pub fn list_rooworkspaces(path: &Path) -> Result<Vec<String>, String> {
-    let source = LocalFile::open(path)
-        .map_err(|e| format!("failed to open ROOT file {}: {e}", path.display()))?;
+    let source = BoundedFile::open(path)?;
     let file = RootFile::open(source)
         .map_err(|e| format!("failed to parse ROOT file {}: {e}", path.display()))?;
     list_rooworkspaces_in_file(&file)
@@ -68,8 +70,7 @@ pub fn read_rooworkspace(
     path: &Path,
     ws_name: Option<&str>,
 ) -> Result<RooWorkspaceGraph, String> {
-    let source = LocalFile::open(path)
-        .map_err(|e| format!("failed to open ROOT file {}: {e}", path.display()))?;
+    let source = BoundedFile::open(path)?;
     let file = RootFile::open(source)
         .map_err(|e| format!("failed to parse ROOT file {}: {e}", path.display()))?;
     read_rooworkspace_from_file(&file, ws_name)
@@ -80,6 +81,23 @@ pub fn read_rooworkspace_from_file<S: ByteSource + Sync>(
     file: &RootFile<S>,
     ws_name: Option<&str>,
 ) -> Result<RooWorkspaceGraph, String> {
+    let file_len = file.source().len();
+    let hdr = file.header();
+    let nbytes_info_i32 = hdr.nbytes_info as i32;
+    if nbytes_info_i32 < 0
+        || (hdr.nbytes_info as u64) > MAX_ROOT_HEADER_ALLOC_BYTES
+        || (hdr.nbytes_info > 0
+            && hdr
+                .seek_info
+                .checked_add(hdr.nbytes_info as u64)
+                .is_none_or(|e| e > file_len))
+    {
+        return Err(format!(
+            "corrupted ROOT header: fNbytesInfo ({}) / fSeekInfo ({}) out of bounds for {file_len}-byte file",
+            hdr.nbytes_info, hdr.seek_info
+        ));
+    }
+
     let target_path = match ws_name {
         Some(name) => name.trim_matches('/').to_string(),
         None => {
@@ -104,6 +122,20 @@ pub fn read_rooworkspace_from_file<S: ByteSource + Sync>(
         return Err(format!(
             "key '{target_path}' has class '{}', expected 'RooWorkspace'",
             key.class_name
+        ));
+    }
+    if (key.nbytes as i32) < 0
+        || (key.nbytes as u64) > MAX_ROOT_HEADER_ALLOC_BYTES
+        || (key.obj_len as i32) < 0
+        || (key.obj_len as u64) > MAX_ROOT_HEADER_ALLOC_BYTES
+        || key
+            .seek_key
+            .checked_add(key.nbytes as u64)
+            .is_none_or(|e| e > file_len)
+    {
+        return Err(format!(
+            "corrupted ROOT header: key '{target_path}' fNbytes ({}) / fObjlen ({}) out of bounds for {file_len}-byte file",
+            key.nbytes, key.obj_len
         ));
     }
 

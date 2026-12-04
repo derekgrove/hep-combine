@@ -3324,13 +3324,26 @@ impl<'a> LowerCtx<'a> {
 
         self.model.add_channel(ParametricChannel::Unbinned {
             name: ch_name.to_string(),
-            observables: obs_names,
+            observables: obs_names.clone(),
             domain,
             components,
             data,
             masked: false,
             extended,
         })?;
+        // Propagate declared RooFit observable binning (`nbins`) so `asimov_binning_warnings`
+        // reflects the workspace's actual binning rather than assuming 100 default bins (`EXT-39`).
+        for obs_name in &obs_names {
+            if let Some(nbins) = self
+                .vars
+                .get(obs_name)
+                .and_then(|v| v.bins.as_ref())
+                .map(|b| b.nbins())
+                .filter(|&n| n > 0)
+            {
+                self.model.set_observable_nbins(ch_name, obs_name, nbins);
+            }
+        }
         Ok(())
     }
 
@@ -6340,6 +6353,7 @@ pub fn compile_parametric_datacard(
                 data: UnbinnedDataset,
                 obs_names: Vec<String>,
                 obs_ctx: ChannelObsContext,
+                obs_nbins: Vec<(String, usize)>,
             },
             Binned {
                 data: BinnedParametricData,
@@ -6363,6 +6377,7 @@ pub fn compile_parametric_datacard(
             let obs_names = unb.observable_names.clone();
             let mut obs_map = HashMap::with_capacity(obs_names.len());
             let mut obs_bounds = Vec::with_capacity(obs_names.len());
+            let mut obs_nbins = Vec::new();
             for (oi, oname) in obs_names.iter().enumerate() {
                 obs_map.insert(oname.clone(), oi);
                 let var = data_vars.get(oname).ok_or_else(|| {
@@ -6378,6 +6393,9 @@ pub fn compile_parametric_datacard(
                     ));
                 }
                 obs_bounds.push((var.min, var.max));
+                if let Some(nbins) = var.bins.as_ref().map(|b| b.nbins()).filter(|&n| n > 0) {
+                    obs_nbins.push((oname.clone(), nbins));
+                }
             }
             CardChData::Unbinned {
                 data: unb,
@@ -6386,6 +6404,7 @@ pub fn compile_parametric_datacard(
                     obs_map,
                     obs_bounds,
                 },
+                obs_nbins,
             }
         } else if let Some(dh) = data_graph.datahist(&data_obj_name) {
             let binned = datahist_def_to_binned(dh)?;
@@ -6624,6 +6643,7 @@ pub fn compile_parametric_datacard(
                 data,
                 obs_names,
                 obs_ctx,
+                obs_nbins,
             } => {
                 model.add_channel(ParametricChannel::Unbinned {
                     name: ch_name.clone(),
@@ -6634,6 +6654,10 @@ pub fn compile_parametric_datacard(
                     masked: false,
                     extended: true,
                 })?;
+                // Propagate declared RooFit observable binning (`nbins`) from the workspace (`EXT-39`).
+                for (obs_name, nbins) in obs_nbins {
+                    model.set_observable_nbins(ch_name, obs_name, nbins);
+                }
             }
             CardChData::Binned {
                 data,

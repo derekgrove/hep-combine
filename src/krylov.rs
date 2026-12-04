@@ -657,6 +657,13 @@ pub struct DirectionalDecomposition {
     pub bb_x: Vec<f64>,
     /// Whether bin `b` has an active unfrozen interior BB-lite parameter contributing to the Schur complement.
     pub bb_active: Vec<bool>,
+    /// Whether bin `b` is an unfrozen unmasked zero-count Gaussian BB-lite bin pinned at $\mu_b = 0$
+    /// ($x_{\text{pin},b} = -V_b / T_b > g_b - T_b$ within bounds), whose global observable $g_b$
+    /// carries exact tangent sensitivity `bb_dx[b]`.
+    pub bb_pinned_zero: Vec<bool>,
+    /// Exact signed second-order curvature remainder $\sum_{b \in \text{pinned}} (x_{\text{pin},b} - g_b)(v^\top \nabla^2 x_{\text{pin},b} v)$
+    /// of pinned zero-count BB-lite bins (`0.0` when no bins are pinned).
+    pub bb_pinned_curvature_remainder: f64,
     /// Primal formula-constraint values `f_c(params)`.
     pub fc_values: Vec<f64>,
     /// Directional derivatives `(grad f_c) . v`.
@@ -685,6 +692,8 @@ pub fn directional_decomposition(
         bb_dx: vec![0.0; n_bins],
         bb_x: vec![0.0; n_bins],
         bb_active: vec![false; n_bins],
+        bb_pinned_zero: vec![false; n_bins],
+        bb_pinned_curvature_remainder: 0.0,
         fc_values: vec![0.0; model.formula_constraints.len()],
         fc_directional_derivs: vec![0.0; model.formula_constraints.len()],
         fc_hessian_quads: vec![0.0; model.formula_constraints.len()],
@@ -896,6 +905,7 @@ pub fn directional_decomposition(
     }
     let mut x_b = vec![Dual::ZERO; n_bins];
     let mut bb_active = vec![false; n_bins];
+    let mut bb_pinned_zero = vec![false; n_bins];
     let mut nll = 0.0;
     let mut data_fisher_var = 0.0;
     let mut gamma_mc_quad = 0.0;
@@ -948,6 +958,7 @@ pub fn directional_decomposition(
                         let x_int = g_obs - tj;
                         if x_pin > x_int {
                             // Pinned at mu = 0: V + T x = 0 => dx = -(dV + x dT) / T
+                            bb_pinned_zero[j] = true;
                             -(nu_b[j].d + xv * t_b[j].d) / tj
                         } else {
                             // Interior zero-count optimum: x = g - T => dx = -dT
@@ -974,7 +985,6 @@ pub fn directional_decomposition(
             let mut mu_b: Vec<Dual> = (0..n_bins).map(|j| nu_b[j] + t_b[j] * x_b[j]).collect();
             let empty: Vec<bool> = model.n_obs.iter().map(|&n| n == 0.0).collect();
             let mut clamped_zero = vec![false; n_bins];
-            let mut bb_pinned_zero = vec![false; n_bins];
             for j in 0..n_bins {
                 if model.channel_mask[j] {
                     continue;
@@ -983,15 +993,9 @@ pub fn directional_decomposition(
                     return zero_decomp(f64::INFINITY);
                 }
                 if empty[j] {
-                    if model.bb[j] && model.bb_frozen[j].is_none() && t_b[j].v > 0.0 {
-                        let (lo, hi) = model.bb_effective_bounds(j);
-                        let x_pin = -nu_b[j].v / t_b[j].v;
-                        let x_int = model.bb_gobs[j] - t_b[j].v;
-                        if x_pin > x_int && x_pin >= lo && x_pin <= hi {
-                            bb_pinned_zero[j] = true;
-                            mu_b[j] = Dual::ZERO;
-                            continue;
-                        }
+                    if bb_pinned_zero[j] {
+                        mu_b[j] = Dual::ZERO;
+                        continue;
                     }
                     let bb_unfrozen_roundoff = model.bb[j]
                         && model.bb_frozen[j].is_none()
@@ -1204,188 +1208,219 @@ pub fn directional_decomposition(
     }
 
     // 8. Reverse pass (in Dual!) over data + BB-lite terms
-    let g_nu: Vec<Dual> = (0..n_cells)
-        .map(|i| {
-            let b = model.cell_bin[i];
-            let dv = d_nll_dv[b];
-            let dt = d_nll_dt[b];
-            if dv.v == 0.0 && dv.d == 0.0 && dt.v == 0.0 && dt.d == 0.0 {
-                return Dual::ZERO;
-            }
-            let d_t = if model.bb[b] && t_b[b].v > 0.0 && model.rel_err[i] != 0.0 {
-                Dual::constant(model.rel_err[i] * model.rel_err[i]) * nu_c[i] / t_b[b]
-            } else {
-                Dual::ZERO
-            };
-            dv * shape[i] + dt * d_t
-        })
-        .collect();
-
-    let w_cell: Vec<Dual> = (0..n_cells).map(|i| g_nu[i] * nu_c[i]).collect();
-
-    let mut grad_dual = vec![Dual::ZERO; n_params];
-
-    // lnN gradients & HVPs
-    for (k, (col, c)) in model.lnn.iter().zip(&coeffs).enumerate() {
-        if c.interior {
-            let mut avg_w = Dual::ZERO;
-            let mut hd_w = Dual::ZERO;
-            for ((&cell, &avg), &hd) in col.cells.iter().zip(&col.avg).zip(&col.halfdiff) {
-                let wc = w_cell[cell as usize];
-                avg_w += Dual::new(avg * wc.v, avg * wc.d);
-                hd_w += Dual::new(hd * wc.v, hd * wc.d);
-            }
-            grad_dual[k] += avg_w * c.da + hd_w * c.db;
-        } else if c.upper {
-            let mut acc = Dual::ZERO;
-            for (&cell, &lk) in col.cells.iter().zip(&col.log_hi) {
-                let wc = w_cell[cell as usize];
-                acc += Dual::new(lk * wc.v, lk * wc.d);
-            }
-            grad_dual[k] += acc * c.dc;
-        } else {
-            let mut acc = Dual::ZERO;
-            for (&cell, &lk) in col.cells.iter().zip(&col.log_lo) {
-                let wc = w_cell[cell as usize];
-                acc += Dual::new(lk * wc.v, lk * wc.d);
-            }
-            grad_dual[k] += acc * c.dd;
-        }
-    }
-
-    // rateParam gradients & HVPs (zero-safe when rp[j] == 0)
-    for (j, cells) in model.rate_param_cells.iter().enumerate() {
-        let mut sum = Dual::ZERO;
-        for &i in cells {
-            let others = model.cell_rate_params[i]
-                .iter()
-                .filter(|&&k| k != j)
-                .fold(Dual::ONE, |acc, &k| acc * rp_dual[k]);
-            let f_prod = if cell_formulas.is_empty() {
-                Dual::ONE
-            } else {
-                cell_formulas[i]
-                    .iter()
-                    .fold(Dual::ONE, |acc, &fi| acc * formula_evals[fi].0)
-            };
-            sum += g_nu[i] * base[i] * scale_vec[i] * others * f_prod;
-        }
-        grad_dual[model.n_lnn + j] += sum;
-    }
-
-    // Physics-model yield scales (POIs and yield_exprs)
-    let mut ye_adjoint = vec![Dual::ZERO; model.yield_exprs.len()];
-    for i in 0..n_cells {
-        match model.cell_yield_scale[i] {
-            YieldScale::One => {}
-            YieldScale::Param(k) => {
-                grad_dual[k] += g_nu[i] * base[i] * rp_factor[i];
-            }
-            YieldScale::Expr(e) => {
-                ye_adjoint[e] += g_nu[i] * base[i] * rp_factor[i];
-            }
-        }
-    }
-    for (e, &adj) in ye_adjoint.iter().enumerate() {
-        if adj.v == 0.0 && adj.d == 0.0 {
-            continue;
-        }
-        for (&k, &d) in model.yield_exprs[e].args.iter().zip(&ye_evals[e].1) {
-            grad_dual[k] += adj * d;
-        }
-    }
-
-    // Formula rateParam chain rule
-    for (fi, fm) in model.formulas.iter().enumerate() {
-        let (fval, ref df) = formula_evals[fi];
-        let mut d_f = Dual::ZERO;
-        for &i in &fm.cells {
-            let others = if fval.v != 0.0 {
-                rp_factor[i] / fval
-            } else {
-                let rp_prod = model.cell_rate_params[i]
-                    .iter()
-                    .fold(Dual::ONE, |acc, &k| acc * rp_dual[k]);
-                let other_f = cell_formulas[i]
-                    .iter()
-                    .filter(|&&oj| oj != fi)
-                    .fold(Dual::ONE, |acc, &oj| acc * formula_evals[oj].0);
-                rp_prod * other_f
-            };
-            d_f += g_nu[i] * base[i] * scale_vec[i] * others;
-        }
-        for (&k, &d) in fm.args.iter().zip(df) {
-            grad_dual[k] += d_f * d;
-        }
-    }
-
-    // Template morphing reverse pass (single O(M_t B_t) pass!)
-    for (t, state) in model.templates.iter().zip(&tmpl_states) {
-        if t.morphs.is_empty() {
-            continue;
-        }
-        let nb_t = t.h0.len();
-        let adj_f: Vec<Dual> = t
-            .cells
-            .iter()
-            .map(|&c| d_nll_dv[model.cell_bin[c]] * nu_c[c] * stat_factor[c])
+    let reverse_pass = |dv_bins: &[Dual], dt_bins: &[Dual]| -> Vec<Dual> {
+        let g_nu: Vec<Dual> = (0..n_cells)
+            .map(|i| {
+                let b = model.cell_bin[i];
+                let dv = dv_bins[b];
+                let dt = dt_bins[b];
+                if dv.v == 0.0 && dv.d == 0.0 && dt.v == 0.0 && dt.d == 0.0 {
+                    return Dual::ZERO;
+                }
+                let d_t = if model.bb[b] && t_b[b].v > 0.0 && model.rel_err[i] != 0.0 {
+                    Dual::constant(model.rel_err[i] * model.rel_err[i]) * nu_c[i] / t_b[b]
+                } else {
+                    Dual::ZERO
+                };
+                dv * shape[i] + dt * d_t
+            })
             .collect();
-        if adj_f.iter().all(|a| a.v == 0.0 && a.d == 0.0) {
-            continue;
-        }
-        let adj_hraw: Vec<Dual> = if state.renormalise {
-            let dot = adj_f
-                .iter()
-                .zip(&state.f)
-                .fold(Dual::ZERO, |acc, (&a, &f)| acc + a * f);
-            (0..nb_t)
-                .map(|b| ((adj_f[b] - dot) / state.total) * state.dh_dhraw[b])
-                .collect()
-        } else {
-            let inv_i = Dual::constant(1.0 / t.integral);
-            (0..nb_t)
-                .map(|b| (adj_f[b] * inv_i) * state.dh_dhraw[b])
-                .collect()
-        };
-        for (k, m) in t.morphs.iter().enumerate() {
-            let dc_diff = state.morph_dc_diff[k];
-            let dc_sum = state.morph_dc_sum[k];
-            let mut acc = Dual::ZERO;
-            for ((&ah, &d_b), &s_b) in adj_hraw.iter().zip(&m.diff).zip(&m.sum) {
-                let dm = Dual::new(
-                    dc_diff.v * d_b + dc_sum.v * s_b,
-                    dc_diff.d * d_b + dc_sum.d * s_b,
-                );
-                acc += ah * dm;
-            }
-            grad_dual[m.param] += acc;
-        }
-    }
 
-    // Per-process cell_stats reverse pass
-    for s in &model.cell_stats {
-        let pb = d_nll_dv[model.cell_bin[s.cell]];
-        let nc = nu_c[s.cell];
-        match s.poisson {
-            Some(n) => {
-                if n > 0.0 && params[s.param] > 0.0 {
-                    grad_dual[s.param] += pb * nc * (shape_tmpl[s.cell] / Dual::constant(n));
+        let w_cell: Vec<Dual> = (0..n_cells).map(|i| g_nu[i] * nu_c[i]).collect();
+
+        let mut grad_out = vec![Dual::ZERO; n_params];
+
+        // lnN gradients & HVPs
+        for (k, (col, c)) in model.lnn.iter().zip(&coeffs).enumerate() {
+            if c.interior {
+                let mut avg_w = Dual::ZERO;
+                let mut hd_w = Dual::ZERO;
+                for ((&cell, &avg), &hd) in col.cells.iter().zip(&col.avg).zip(&col.halfdiff) {
+                    let wc = w_cell[cell as usize];
+                    avg_w += Dual::new(avg * wc.v, avg * wc.d);
+                    hd_w += Dual::new(hd * wc.v, hd * wc.d);
+                }
+                grad_out[k] += avg_w * c.da + hd_w * c.db;
+            } else if c.upper {
+                let mut acc = Dual::ZERO;
+                for (&cell, &lk) in col.cells.iter().zip(&col.log_hi) {
+                    let wc = w_cell[cell as usize];
+                    acc += Dual::new(lk * wc.v, lk * wc.d);
+                }
+                grad_out[k] += acc * c.dc;
+            } else {
+                let mut acc = Dual::ZERO;
+                for (&cell, &lk) in col.cells.iter().zip(&col.log_lo) {
+                    let wc = w_cell[cell as usize];
+                    acc += Dual::new(lk * wc.v, lk * wc.d);
+                }
+                grad_out[k] += acc * c.dd;
+            }
+        }
+
+        // rateParam gradients & HVPs (zero-safe when rp[j] == 0)
+        for (j, cells) in model.rate_param_cells.iter().enumerate() {
+            let mut sum = Dual::ZERO;
+            for &i in cells {
+                let others = model.cell_rate_params[i]
+                    .iter()
+                    .filter(|&&k| k != j)
+                    .fold(Dual::ONE, |acc, &k| acc * rp_dual[k]);
+                let f_prod = if cell_formulas.is_empty() {
+                    Dual::ONE
+                } else {
+                    cell_formulas[i]
+                        .iter()
+                        .fold(Dual::ONE, |acc, &fi| acc * formula_evals[fi].0)
+                };
+                sum += g_nu[i] * base[i] * scale_vec[i] * others * f_prod;
+            }
+            grad_out[model.n_lnn + j] += sum;
+        }
+
+        // Physics-model yield scales (POIs and yield_exprs)
+        let mut ye_adjoint = vec![Dual::ZERO; model.yield_exprs.len()];
+        for i in 0..n_cells {
+            match model.cell_yield_scale[i] {
+                YieldScale::One => {}
+                YieldScale::Param(k) => {
+                    grad_out[k] += g_nu[i] * base[i] * rp_factor[i];
+                }
+                YieldScale::Expr(e) => {
+                    ye_adjoint[e] += g_nu[i] * base[i] * rp_factor[i];
                 }
             }
-            None => {
-                grad_dual[s.param] += pb * nc * Dual::constant(model.rel_err[s.cell]);
+        }
+        for (e, &adj) in ye_adjoint.iter().enumerate() {
+            if adj.v == 0.0 && adj.d == 0.0 {
+                continue;
+            }
+            for (&k, &d) in model.yield_exprs[e].args.iter().zip(&ye_evals[e].1) {
+                grad_out[k] += adj * d;
             }
         }
-    }
+
+        // Formula rateParam chain rule
+        for (fi, fm) in model.formulas.iter().enumerate() {
+            let (fval, ref df) = formula_evals[fi];
+            let mut d_f = Dual::ZERO;
+            for &i in &fm.cells {
+                let others = if fval.v != 0.0 {
+                    rp_factor[i] / fval
+                } else {
+                    let rp_prod = model.cell_rate_params[i]
+                        .iter()
+                        .fold(Dual::ONE, |acc, &k| acc * rp_dual[k]);
+                    let other_f = cell_formulas[i]
+                        .iter()
+                        .filter(|&&oj| oj != fi)
+                        .fold(Dual::ONE, |acc, &oj| acc * formula_evals[oj].0);
+                    rp_prod * other_f
+                };
+                d_f += g_nu[i] * base[i] * scale_vec[i] * others;
+            }
+            for (&k, &d) in fm.args.iter().zip(df) {
+                grad_out[k] += d_f * d;
+            }
+        }
+
+        // Template morphing reverse pass (single O(M_t B_t) pass!)
+        for (t, state) in model.templates.iter().zip(&tmpl_states) {
+            if t.morphs.is_empty() {
+                continue;
+            }
+            let nb_t = t.h0.len();
+            let adj_f: Vec<Dual> = t
+                .cells
+                .iter()
+                .map(|&c| dv_bins[model.cell_bin[c]] * nu_c[c] * stat_factor[c])
+                .collect();
+            if adj_f.iter().all(|a| a.v == 0.0 && a.d == 0.0) {
+                continue;
+            }
+            let adj_hraw: Vec<Dual> = if state.renormalise {
+                let dot = adj_f
+                    .iter()
+                    .zip(&state.f)
+                    .fold(Dual::ZERO, |acc, (&a, &f)| acc + a * f);
+                (0..nb_t)
+                    .map(|b| ((adj_f[b] - dot) / state.total) * state.dh_dhraw[b])
+                    .collect()
+            } else {
+                let inv_i = Dual::constant(1.0 / t.integral);
+                (0..nb_t)
+                    .map(|b| (adj_f[b] * inv_i) * state.dh_dhraw[b])
+                    .collect()
+            };
+            for (k, m) in t.morphs.iter().enumerate() {
+                let dc_diff = state.morph_dc_diff[k];
+                let dc_sum = state.morph_dc_sum[k];
+                let mut acc = Dual::ZERO;
+                for ((&ah, &d_b), &s_b) in adj_hraw.iter().zip(&m.diff).zip(&m.sum) {
+                    let dm = Dual::new(
+                        dc_diff.v * d_b + dc_sum.v * s_b,
+                        dc_diff.d * d_b + dc_sum.d * s_b,
+                    );
+                    acc += ah * dm;
+                }
+                grad_out[m.param] += acc;
+            }
+        }
+
+        // Per-process cell_stats reverse pass
+        for s in &model.cell_stats {
+            let pb = dv_bins[model.cell_bin[s.cell]];
+            let nc = nu_c[s.cell];
+            match s.poisson {
+                Some(n) => {
+                    if n > 0.0 && params[s.param] > 0.0 {
+                        grad_out[s.param] += pb * nc * (shape_tmpl[s.cell] / Dual::constant(n));
+                    }
+                }
+                None => {
+                    grad_out[s.param] += pb * nc * Dual::constant(model.rel_err[s.cell]);
+                }
+            }
+        }
+
+        grad_out
+    };
+
+    let mut grad_dual = reverse_pass(&d_nll_dv, &d_nll_dt);
 
     // Compute exact data-only Hessian quadratic form v_full^T H_data v_full BEFORE adding
     // auxiliary parameter constraints!
     // For Gaussian BB-lite active interior bins: d(NLL_data)/dx_b = pull_b * T_b, whose tangent
-    // is (pull_b * T_b).d. For Gamma BB-lite, the MC-stat term is already inside grad_dual, so
-    // subtracting gamma_mc_quad isolates the data Fisher/Hessian part cleanly.
-    let mut data_hessian_quad: f64 = (0..n_params)
-        .map(|k| if v[k] != 0.0 { v[k] * grad_dual[k].d } else { 0.0 })
-        .sum();
+    // is (pull_b * T_b).d. For pinned zero-count BB-lite bins (EXT-25), separate out the full
+    // pinned-bin Hessian contribution into rank-1 `(x_b.d)^2` (booked into BB-MC) plus its exact
+    // signed 2nd-order remainder `(x_pin - g) (v^T nabla^2 x_pin v)`, leaving `data_hessian_quad`
+    // purely for unpinned data bins!
+    let any_pinned = bb_pinned_zero.iter().any(|&p| p);
+    let (mut data_hessian_quad, bb_pinned_curvature_remainder) = if any_pinned {
+        let mut d_pin_dv = vec![Dual::ZERO; n_bins];
+        let mut d_pin_dt = vec![Dual::ZERO; n_bins];
+        let mut pinned_gn_quad = 0.0;
+        for j in 0..n_bins {
+            if bb_pinned_zero[j] {
+                d_pin_dv[j] = d_nll_dv[j];
+                d_pin_dt[j] = d_nll_dt[j];
+                pinned_gn_quad += x_b[j].d * x_b[j].d;
+            }
+        }
+        let grad_pin_dual = reverse_pass(&d_pin_dv, &d_pin_dt);
+        let full_quad: f64 = (0..n_params)
+            .map(|k| if v[k] != 0.0 { v[k] * grad_dual[k].d } else { 0.0 })
+            .sum();
+        let pinned_hess_quad: f64 = (0..n_params)
+            .map(|k| if v[k] != 0.0 { v[k] * grad_pin_dual[k].d } else { 0.0 })
+            .sum();
+        (full_quad - pinned_hess_quad, pinned_hess_quad - pinned_gn_quad)
+    } else {
+        let quad: f64 = (0..n_params)
+            .map(|k| if v[k] != 0.0 { v[k] * grad_dual[k].d } else { 0.0 })
+            .sum();
+        (quad, 0.0)
+    };
     match model.mc_stat_model {
         McStatModel::GaussianBbLite => {
             for j in 0..n_bins {
@@ -1485,6 +1520,8 @@ pub fn directional_decomposition(
         bb_dx,
         bb_x,
         bb_active,
+        bb_pinned_zero,
+        bb_pinned_curvature_remainder,
         fc_values,
         fc_directional_derivs,
         fc_hessian_quads,
@@ -1532,11 +1569,15 @@ pub fn hvp_free(model: &Model, params: &[f64], fixed: &[usize], v: &[f64]) -> Ve
     out
 }
 
-/// Exact Gauss–Newton + Barlow–Beeston-lite Schur + prior curvature diagonal of $H(\theta)$
-/// computed in $O(\text{nnz})$ time with zero $N\times N$ allocation.
+/// Gauss–Newton + Barlow–Beeston-lite Schur + prior curvature diagonal preconditioner computed in
+/// $O(\text{nnz})$ time with zero $N\times N$ allocation.
 ///
-/// Always non-negative, making it a guaranteed SPD Jacobi preconditioner for [`hinv_solve`]
-/// and [`fit_krylov`], while agreeing with `diag(H)` at the MLE (and exactly on Asimov data).
+/// This is a guaranteed non-negative SPD Jacobi preconditioner for [`hinv_solve`] and
+/// [`fit_krylov`], **not** the exact Hessian diagonal `diag(H)`: it omits second-order
+/// data-residual curvature $\frac{\partial^2 \mu_b}{\partial \theta_k^2}(1 - n_b/\mu_b)$ and
+/// pinned-BB curvature $(x_{\text{pin},b} - g_b)\frac{\partial^2 x_{\text{pin},b}}{\partial \theta_k^2}$.
+/// It matches `diag(H)` identically on exact Asimov data (where all residuals vanish), and may
+/// differ from exact `diag(H)` on observed data with strong residuals or zero-count/pinned bins.
 pub fn hessian_diag(model: &Model, params: &[f64]) -> Vec<f64> {
     let n_params = model.names.len();
     let n_cells = model.cells.len();
@@ -1981,7 +2022,8 @@ pub struct PcgResult {
     pub solution: Vec<f64>,
     /// True Euclidean residual norm `||H_free * u - rhs_free||_2`.
     pub residual_norm: f64,
-    /// Relative residual norm `||r||_2 / ||rhs_free||_2`.
+    /// Scale-invariant preconditioned relative residual norm
+    /// `||r||_{M^-1} / ||rhs_free||_{M^-1} = sqrt(r^T M^-1 r) / sqrt(b^T M^-1 b)`.
     pub relative_residual: f64,
     /// Number of PCG iterations (HVP evaluations during iteration).
     pub iterations: usize,
@@ -2063,19 +2105,41 @@ pub fn hinv_solve(
     }
 
     let diag = hessian_diag(model, params);
-    let inv_m: Vec<f64> = free
+    let m_diag: Vec<f64> = free
         .iter()
-        .map(|&k| 1.0 / diag[k].max(1e-8))
+        .map(|&k| {
+            let d = diag[k];
+            if d.is_finite() && d > 1e-30 {
+                d
+            } else {
+                1.0
+            }
+        })
         .collect();
+    let inv_m: Vec<f64> = m_diag.iter().map(|&d| 1.0 / d).collect();
 
     let mut x = vec![0.0; n];
     let mut r: Vec<f64> = free.iter().map(|&k| rhs[k]).collect();
     let mut z: Vec<f64> = r.iter().zip(&inv_m).map(|(&ri, &mi)| ri * mi).collect();
     let mut p = z.clone();
     let mut rz: f64 = r.iter().zip(&z).map(|(&a, &b)| a * b).sum();
+    let b_m_norm = rz.max(0.0).sqrt();
+    if !b_m_norm.is_finite() || b_m_norm == 0.0 {
+        return Ok(PcgResult {
+            solution: vec![0.0; n],
+            residual_norm: 0.0,
+            relative_residual: 0.0,
+            iterations: 0,
+            converged: true,
+            negative_curvature: false,
+        });
+    }
     let mut p_full = vec![0.0; n];
 
-    let target = (tol * b_norm).max(1e-15);
+    // EXT-27: test convergence in the scale-invariant preconditioned norm
+    // sqrt(r^T M^-1 r) <= tol * sqrt(b^T M^-1 b) instead of raw unscaled ||r||_2, so correlated
+    // parameters differing by >= 1e9 in physical units never stop prematurely after 1 iteration.
+    let target_m = tol * b_m_norm;
     let mut iterations = 0;
     let mut negative_curvature = false;
     let mut converged = false;
@@ -2088,49 +2152,49 @@ pub fn hinv_solve(
         iterations += 1;
 
         let mut pap = 0.0;
-        let mut pp = 0.0;
-        for (&idx, &pi) in free.iter().zip(&p) {
+        let mut p_m_p = 0.0;
+        for (j, &idx) in free.iter().enumerate() {
+            let pi = p[j];
             pap += pi * ap_full[idx];
-            pp += pi * pi;
+            p_m_p += m_diag[j] * pi * pi;
         }
-        if !pap.is_finite() || pap <= 1e-18 * pp.max(1e-30) {
+        if !pap.is_finite() || pap <= 1e-14 * p_m_p.max(f64::MIN_POSITIVE) {
             negative_curvature = true;
             break;
         }
         let alpha = rz / pap;
-        let mut r_norm2 = 0.0;
+        let mut rz_new = 0.0;
         for (j, &idx) in free.iter().enumerate() {
             x[idx] += alpha * p[j];
             r[j] -= alpha * ap_full[idx];
-            r_norm2 += r[j] * r[j];
-        }
-        let r_norm = r_norm2.sqrt();
-        if r_norm <= target {
-            // Certify true residual to prevent drift on ill-conditioned systems
-            let ax_full = hvp(model, params, &x);
-            let mut true_r2 = 0.0;
-            for (j, &idx) in free.iter().enumerate() {
-                r[j] = rhs[idx] - ax_full[idx];
-                true_r2 += r[j] * r[j];
-            }
-            if true_r2.sqrt() <= target * 2.0 {
-                converged = true;
-                break;
-            }
-            // Restart direction from true residual if recurrence drifted
-            for j in 0..free.len() {
-                z[j] = r[j] * inv_m[j];
-                p[j] = z[j];
-            }
-            rz = r.iter().zip(&z).map(|(&a, &b)| a * b).sum();
-            continue;
-        }
-        let mut rz_new = 0.0;
-        for j in 0..free.len() {
             z[j] = r[j] * inv_m[j];
             rz_new += r[j] * z[j];
         }
-        if !rz_new.is_finite() || rz_new <= 0.0 {
+        if !rz_new.is_finite() {
+            break;
+        }
+        if rz_new.max(0.0).sqrt() <= target_m {
+            // Certify true preconditioned residual to prevent recurrence drift on ill-conditioned systems
+            let ax_full = hvp(model, params, &x);
+            let mut true_rz = 0.0;
+            for (j, &idx) in free.iter().enumerate() {
+                r[j] = rhs[idx] - ax_full[idx];
+                z[j] = r[j] * inv_m[j];
+                true_rz += r[j] * z[j];
+            }
+            if true_rz.is_finite() && true_rz.max(0.0).sqrt() <= target_m * 2.0 {
+                converged = true;
+                break;
+            }
+            if !true_rz.is_finite() || true_rz <= 0.0 {
+                break;
+            }
+            // Restart direction from true residual if recurrence drifted
+            p.copy_from_slice(&z);
+            rz = true_rz;
+            continue;
+        }
+        if rz_new <= 0.0 {
             break;
         }
         let beta = rz_new / rz;
@@ -2141,13 +2205,16 @@ pub fn hinv_solve(
     }
 
     let final_ax = hvp(model, params, &x);
-    let residual_norm = free
-        .iter()
-        .map(|&idx| (rhs[idx] - final_ax[idx]).powi(2))
-        .sum::<f64>()
-        .sqrt();
-    let relative_residual = residual_norm / b_norm;
-    if !negative_curvature && relative_residual <= tol * 2.0 {
+    let mut residual_norm2 = 0.0;
+    let mut precond_res2 = 0.0;
+    for (j, &idx) in free.iter().enumerate() {
+        let rj = rhs[idx] - final_ax[idx];
+        residual_norm2 += rj * rj;
+        precond_res2 += rj * rj * inv_m[j];
+    }
+    let residual_norm = residual_norm2.sqrt();
+    let relative_residual = precond_res2.max(0.0).sqrt() / b_m_norm;
+    if !negative_curvature && relative_residual.is_finite() && relative_residual <= tol * 2.0 {
         converged = true;
     }
 
@@ -2205,6 +2272,12 @@ pub fn poi_covariance_matrix_free(
                 return Err(format!(
                     "poi_covariance_matrix_free: Hessian is not positive definite along POI '{}'",
                     model.names[p]
+                ));
+            }
+            if !res.converged {
+                return Err(format!(
+                    "poi_covariance_matrix_free: PCG did not converge for POI '{}' (iters={}, rel_res={:.3e})",
+                    model.names[p], res.iterations, res.relative_residual
                 ));
             }
             Ok(res.solution)
@@ -2646,7 +2719,13 @@ pub fn fit_krylov(
     let (mut f_cur, mut g_cur) = fg(&x);
     let mut full_cur = expand(&x);
     let mut diag_full = hessian_diag(model, &full_cur);
-    let mut m_diag_free: Vec<f64> = free.iter().map(|&k| diag_full[k].max(1e-6)).collect();
+    let mut m_diag_free: Vec<f64> = free
+        .iter()
+        .map(|&k| {
+            let d = diag_full[k];
+            if d.is_finite() && d > 1e-30 { d } else { 1.0 }
+        })
+        .collect();
 
     let mut delta = opts.initial_trust_radius.max(1e-2);
     let mut outer_iters = 0;
@@ -2790,7 +2869,8 @@ pub fn fit_krylov(
                 full_cur = expand(&x);
                 diag_full = hessian_diag(model, &full_cur);
                 for (i, &k) in free.iter().enumerate() {
-                    m_diag_free[i] = diag_full[k].max(1e-6);
+                    let d = diag_full[k];
+                    m_diag_free[i] = if d.is_finite() && d > 1e-30 { d } else { 1.0 };
                 }
             }
 
@@ -2801,8 +2881,18 @@ pub fn fit_krylov(
                 && edm.is_finite()
                 && edm < opts.tolerance
             {
+                let pg_tol = (opts.tolerance.sqrt() * 10.0).max(1e-5);
                 let pg_after = projected_grad_inf_norm(&x, &g_cur, &bounds);
-                if pg_after <= (opts.tolerance.sqrt() * 10.0).max(1e-5) {
+                let pg_m_after = x
+                    .iter()
+                    .zip(&g_cur)
+                    .zip(&bounds)
+                    .zip(&m_diag_free)
+                    .map(|(((&xi, &gi), &(lo, hi)), &mi)| {
+                        (((xi - gi / mi).clamp(lo, hi) - xi) * mi.sqrt()).abs()
+                    })
+                    .fold(0.0_f64, f64::max);
+                if pg_after <= pg_tol || pg_m_after <= pg_tol {
                     converged = true;
                     break;
                 }
@@ -2835,6 +2925,7 @@ pub fn fit_krylov(
 
     // Exact matrix-free POI errors (only K PCG solves!)
     let mut poi_errors = Vec::new();
+    let mut pcg_failed = false;
     if opts.compute_poi_errors && f_cur.is_finite() {
         let mut fixed_indices: Vec<usize> = held_params.iter().map(|&(idx, _)| idx).collect();
         // Condition out non-POI parameters held at a bound, matching Minuit's active-set covariance
@@ -2854,7 +2945,13 @@ pub fn fit_krylov(
             match hinv_solve(model, &full_cur, &fixed_indices, &rhs, 1e-8, max_pcg_iter) {
                 Ok(pcg) => {
                     total_hvps += pcg.iterations;
-                    let err = if pcg.negative_curvature {
+                    let err = if pcg.negative_curvature || !pcg.converged {
+                        converged = false;
+                        if pcg.negative_curvature {
+                            last_neg_curv = true;
+                        } else {
+                            pcg_failed = true;
+                        }
                         f64::NAN
                     } else {
                         pcg.solution[poi_idx].max(0.0).sqrt()
@@ -2862,6 +2959,8 @@ pub fn fit_krylov(
                     poi_errors.push((model.names[poi_idx].clone(), err));
                 }
                 Err(_) => {
+                    converged = false;
+                    pcg_failed = true;
                     poi_errors.push((model.names[poi_idx].clone(), f64::NAN));
                 }
             }
@@ -2874,6 +2973,8 @@ pub fn fit_krylov(
         "NLL is not finite".to_string()
     } else if last_neg_curv {
         "encountered negative curvature".to_string()
+    } else if pcg_failed {
+        "PCG covariance solve did not converge".to_string()
     } else {
         "EDM above tolerance".to_string()
     };

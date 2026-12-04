@@ -55,7 +55,7 @@ const ROBUST_FIT_UNFOUND: &str = "combine: --robustFit: nothing but r is fitted,
 fn preamble(o: &Options) {
     println!(" <<< Combine >>> ");
     println!(
-        " <<< combine-fit {}, Combine v11.1.0 command line >>>",
+        " <<< combine-fit {}, Combine v10.3.1 / v11.1.0 command line >>>",
         env!("CARGO_PKG_VERSION")
     );
     println!(">>> Random number generator seed is {}", o.seed);
@@ -76,7 +76,7 @@ fn split_path_list(items: &[String]) -> Vec<String> {
     out
 }
 
-/// Whether a log message emitted by the optimizer/fitter carries a fit-quality warning (`EXT-15`).
+/// Whether a log message emitted by the optimizer/fitter carries a fit-quality warning (`EXT-15`, `EXT-39`).
 fn is_fit_quality_warning(msg: &str) -> bool {
     msg.contains("LINE SEARCH FAILED")
         || msg.contains("ABNORMAL:")
@@ -86,7 +86,7 @@ fn is_fit_quality_warning(msg: &str) -> bool {
         || msg.contains("NLL is not finite")
         || msg.contains("did not converge")
         || msg.contains("deeper minimum")
-        || msg.contains("WARNING:")
+        || msg.to_ascii_lowercase().contains("warning:")
 }
 
 thread_local! {
@@ -125,8 +125,12 @@ fn combine_warn_log(msg: &str) {
 /// Returns true only when `!res.converged` is caused solely by an exact rank-deficient flat
 /// direction at a stationary KKT minimum (finite NLL, zero projected gradient, positive
 /// semidefinite Hessian with no negative curvature, and no model warnings — e.g. two collinear
-/// unconstrained scale parameters in a 1-bin card, matching Minuit2 status 2).
-fn is_stationary_flat_valley(model: &Model, res: &FitResult) -> bool {
+/// unconstrained scale parameters in a 1-bin card, or decoupled signal shape parameters at
+/// `nsig = 0` in a parametric workspace, matching Minuit2 status 2).
+fn is_stationary_flat_valley<L: crate::likelihood::Likelihood + ?Sized>(
+    like: &L,
+    res: &FitResult,
+) -> bool {
     if !res.nll.is_finite() || !res.warnings.is_empty() {
         return false;
     }
@@ -146,19 +150,21 @@ fn is_stationary_flat_valley(model: &Model, res: &FitResult) -> bool {
             return false;
         }
     }
-    let (nll_eval, grad) = model.nll_and_grad(&res.point);
+    let (nll_eval, grad) = like.nll_and_grad(&res.point);
     if !nll_eval.is_finite() {
         return false;
     }
+    let names = like.param_names();
+    let bounds = like.param_bounds();
     for (k, name) in res.names.iter().enumerate() {
-        let Some(idx) = model.names.iter().position(|n| n == name) else {
+        let Some(idx) = names.iter().position(|n| n == name) else {
             continue;
         };
         let g_i = grad[idx];
         if !g_i.is_finite() {
             return false;
         }
-        let (lo, hi) = model.bounds[idx];
+        let (lo, hi) = bounds[idx];
         let x_i = res.values[k];
         let held_lo = x_i <= lo + 1e-9 && g_i >= 0.0;
         let held_hi = x_i >= hi - 1e-9 && g_i <= 0.0;
@@ -170,18 +176,18 @@ fn is_stationary_flat_valley(model: &Model, res: &FitResult) -> bool {
 }
 
 /// Emit fit-quality warnings from `res` to `stderr` and return `Err` if `res` did not converge
-/// (unless `allow_unconverged` is true, or `res` reached an exact stationary flat valley).
-fn check_fit_quality(
+/// (unless `allow_unconverged` is true, or `res` reached an exact stationary flat valley on `like`).
+fn check_likelihood_fit_quality<L: crate::likelihood::Likelihood + ?Sized>(
     context: &str,
     res: &FitResult,
-    model: Option<&Model>,
+    like: Option<&L>,
     allow_unconverged: bool,
 ) -> Result<(), String> {
     for w in &res.warnings {
         eprintln!("combine: warning ({context}): {w}");
     }
     if !res.converged {
-        if model.is_some_and(|m| is_stationary_flat_valley(m, res)) {
+        if like.is_some_and(|l| is_stationary_flat_valley(l, res)) {
             eprintln!(
                 "combine: warning ({context}): flat/singular Hessian at stationary minimum ({}; EDM = {}, NLL = {})",
                 res.message,
@@ -205,6 +211,17 @@ fn check_fit_quality(
         }
     }
     Ok(())
+}
+
+/// Emit fit-quality warnings from `res` to `stderr` and return `Err` if `res` did not converge
+/// (unless `allow_unconverged` is true, or `res` reached an exact stationary flat valley).
+fn check_fit_quality(
+    context: &str,
+    res: &FitResult,
+    model: Option<&Model>,
+    allow_unconverged: bool,
+) -> Result<(), String> {
+    check_likelihood_fit_quality(context, res, model, allow_unconverged)
 }
 
 /// Run `fit` capturing any optimizer warning lines so callers can flush warnings only when the
@@ -254,7 +271,7 @@ fn check_profile_best_fit(
     if !best.converged || !best.warnings.is_empty() {
         for line in &best_logs {
             // Avoid duplicating `res.warnings` lines already emitted by `check_fit_quality`.
-            if !line.starts_with("WARNING:") {
+            if !line.to_ascii_lowercase().starts_with("warning:") {
                 eprintln!("combine: warning ({context}): {line}");
             }
         }
@@ -272,12 +289,29 @@ fn param_index(model: &Model, name: &str) -> Result<usize, String> {
         .ok_or_else(|| format!("unknown parameter '{name}'"))
 }
 
+/// Validate that every parameter in `model` has non-NaN, non-inverted bounds (`lo <= hi`, `EXT-37`).
+fn validate_model_bounds(model: &Model) -> Result<(), String> {
+    for (idx, &(lo, hi)) in model.bounds.iter().enumerate() {
+        if lo.is_nan() || hi.is_nan() || lo > hi {
+            return Err(format!(
+                "parameter '{}' has invalid/inverted bounds [{}, {}]",
+                model.names[idx],
+                g(lo, 6),
+                g(hi, 6)
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Ensure every active POI starts inside its effective range (`prepared` has already set `bounds`).
 fn with_r_range(model: &mut Model, _o: &Options) {
     let pois = model.pois.clone();
     for poi_idx in pois {
         let (lo, hi) = model.bounds[poi_idx];
-        model.initial[poi_idx] = model.initial[poi_idx].clamp(lo, hi);
+        if lo <= hi {
+            model.initial[poi_idx] = model.initial[poi_idx].clamp(lo, hi);
+        }
     }
 }
 
@@ -498,6 +532,7 @@ fn dataset(model: &Model, o: &Options) -> Result<Model, String> {
                 return Ok(model.with_data(Some(model.bin_yields(&at, true)), gobs, None));
             }
             let (mut asimov, fitted) = stats::asimov_fitted(model, r)?;
+            check_fit_quality("Asimov frequentist fit", &fitted, Some(model), false)?;
             for k in 0..asimov.names.len() {
                 if !asimov.pois.contains(&k) {
                     asimov.initial[k] = fitted.point[k];
@@ -557,6 +592,9 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     }
     if let Some(what) = &o.refused {
         return Err(what.clone());
+    }
+    for warn in &o.rtd_warnings {
+        eprintln!("{warn}");
     }
 
     // Pure grid interpolation runs (no datacard required)
@@ -656,6 +694,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     // Combine makes the dataset before the method runs, with the nuisances in the ranges they are made with; the
     // fits of FitDiagnostics and MultiDimFit then take the ranges away. The goodness of fit draws its own toys
     let ranged = prepared(card.as_ref(), &model, &o, snapshot.as_ref(), false)?;
+    validate_model_bounds(&ranged)?;
     let (lo, hi) = ranged.bounds[ranged.primary_poi()];
     if lo == hi {
         return Err(format!(

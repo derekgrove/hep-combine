@@ -411,7 +411,7 @@ fn combine_bayesian_simple_toymc_and_mcmc_hmc_end_to_end() {
     )[0];
     assert!(lim_logu > 0.05 && lim_logu < lim_flat[0], "log-uniform = {lim_logu}");
 
-    // 1B. BayesianToyMC (agrees closely with BayesianSimple on flat prior)
+    // 1B. BayesianToyMC (agrees closely with BayesianSimple on flat prior; `-i` controls nuisance draws)
     let (out_mc, _) = run_ok(
         &dir,
         &[
@@ -426,7 +426,7 @@ fn combine_bayesian_simple_toymc_and_mcmc_hmc_end_to_end() {
             "0.95",
             "--tries",
             "5",
-            "-t",
+            "-i",
             "500",
             "-s",
             "42",
@@ -441,7 +441,7 @@ fn combine_bayesian_simple_toymc_and_mcmc_hmc_end_to_end() {
     let lim_mc = column_f64(&f_mc, "limit", "limit")[0];
     let err_mc = column_f64(&f_mc, "limit", "limitErr")[0];
     assert_close("BayesianToyMC vs BayesianSimple", lim_mc, lim_flat[0], 0.06, 0.05);
-    assert!(err_mc >= 0.0 && err_mc.is_finite());
+    assert!(err_mc > 0.0 && err_mc.is_finite());
 
     // 1C. MarkovChainMC with HMC + --saveChain
     let (out_hmc, _) = run_ok(
@@ -457,11 +457,11 @@ fn combine_bayesian_simple_toymc_and_mcmc_hmc_end_to_end() {
             "--cl",
             "0.95",
             "-i",
-            "400",
+            "500",
             "--tries",
             "2",
             "--burnInSteps",
-            "120",
+            "150",
             "--proposal",
             "hmc",
             "-s",
@@ -476,7 +476,9 @@ fn combine_bayesian_simple_toymc_and_mcmc_hmc_end_to_end() {
     assert!(out_hmc.contains("-- MarkovChainMC ( preconditioned_hmc, flat ) --"), "{out_hmc}");
     let f_hmc = dir.open("higgsCombine.hmc.MarkovChainMC.mH120.42.root");
     let lim_hmc = column_f64(&f_hmc, "limit", "limit")[0];
+    let err_hmc = column_f64(&f_hmc, "limit", "limitErr")[0];
     assert_close("MarkovChainMC HMC vs BayesianSimple", lim_hmc, lim_flat[0], 0.12, 0.15);
+    assert!(err_hmc > 0.0 && err_hmc.is_finite(), "MCMC limitErr = {err_hmc}");
 
     let chains_json = read_json(&dir.path("higgsCombine.hmc.MarkovChainMC.mH120.42.root.chains.json"));
     assert_eq!(chains_json["proposal"], "preconditioned_hmc");
@@ -484,7 +486,7 @@ fn combine_bayesian_simple_toymc_and_mcmc_hmc_end_to_end() {
     assert_eq!(chains_json["chains"].as_array().unwrap().len(), 2);
     assert_eq!(
         chains_json["chains"][0]["poi_trace"].as_array().unwrap().len(),
-        400
+        500
     );
 
     // 1D. MarkovChainMC with --proposal ortho (Metropolis-Hastings)
@@ -499,11 +501,11 @@ fn combine_bayesian_simple_toymc_and_mcmc_hmc_end_to_end() {
             "-n",
             ".mh",
             "-i",
-            "300",
+            "1500",
             "--tries",
             "2",
             "--burnInSteps",
-            "100",
+            "200",
             "--proposal",
             "ortho",
             "-s",
@@ -783,8 +785,6 @@ bnorm lnN - 1.20
             "--saveNLL",
             "--X-rtd",
             "REMOVE_CONSTANT_ZERO_POINT=1",
-            "--X-rtd",
-            "GENTLE_LEE=1",
         ],
     );
     let nll0_nozp = column_f64(
@@ -794,7 +794,23 @@ bnorm lnN - 1.20
     )[0];
     assert_eq!(nll0_nozp, 0.0);
 
-    // 4. longName=1 includes extra tags in output filename
+    // 3b. GENTLE_LEE=1 is refused loudly (`EXT-40`: unimplemented no-op must not silently succeed)
+    let err_lee = run_err(
+        &dir,
+        &[
+            "combine",
+            "-M",
+            "MultiDimFit",
+            "-d",
+            bcard_s,
+            "--X-rtd",
+            "GENTLE_LEE=1",
+        ],
+    );
+    assert!(err_lee.contains("GENTLE_LEE=1"), "{err_lee}");
+
+    // 4. longName=1 preserves the main `higgsCombine...root` filename and only extends the
+    // FitDiagnostics companion file (`fitDiagnostics<name>.mH<mass>.root`, `EXT-40`).
     run_ok(
         &dir,
         &[
@@ -813,10 +829,34 @@ bnorm lnN - 1.20
             "longName=1",
         ],
     );
-    let expected_long = "higgsCombine.ln.MultiDimFit.mH120.algo_singles.rMax_10.root";
+    let expected_main = "higgsCombine.ln.MultiDimFit.mH120.root";
     assert!(
-        dir.path(expected_long).is_file(),
-        "expected {expected_long}, got {:?}",
+        dir.path(expected_main).is_file(),
+        "expected {expected_main}, got {:?}",
+        dir.files()
+    );
+    run_ok(
+        &dir,
+        &[
+            "combine",
+            "-M",
+            "FitDiagnostics",
+            "-d",
+            bcard_s,
+            "-n",
+            ".fdln",
+            "--X-rtd",
+            "longName=1",
+        ],
+    );
+    assert!(
+        dir.path("higgsCombine.fdln.FitDiagnostics.mH120.root").is_file(),
+        "main FitDiagnostics output must keep standard name; got {:?}",
+        dir.files()
+    );
+    assert!(
+        dir.path("fitDiagnostics.fdln.mH120.root").is_file(),
+        "companion FitDiagnostics file must include mH tag under longName=1; got {:?}",
         dir.files()
     );
 
@@ -1062,9 +1102,11 @@ fn native_hs3_export_import_patchset_and_simplified_sl1_sl2() {
     let card = input_card("counting.txt");
 
     // 1. `hs3`: datacard -> HS3 & pyhf export -> import + --fit + --limits
+    // (counting.txt has gmN, so use a pure-lnN card for --to-pyhf per EXT-21)
     let hs3_file = dir.path("out.hs3.json");
     let pyhf_file = dir.path("out.pyhf.json");
     let rt_json = dir.path("rt.json");
+    let pyhf_lnn_card = dir.write("pyhf_lnn.txt", SMALL_COUNTING_CARD);
 
     run_ok(
         &dir,
@@ -1075,6 +1117,15 @@ fn native_hs3_export_import_patchset_and_simplified_sl1_sl2() {
             "counting_demo",
             "--to-hs3",
             hs3_file.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &dir,
+        &[
+            "hs3",
+            pyhf_lnn_card.to_str().unwrap(),
+            "--name",
+            "lnn_demo",
             "--to-pyhf",
             pyhf_file.to_str().unwrap(),
         ],

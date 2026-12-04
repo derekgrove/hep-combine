@@ -475,10 +475,10 @@ pub fn prior_covariance(model: &Model) -> DMatrix<f64> {
 /// retain their exact uniform width `(hi - lo) / sqrt(12)` without zeroing any constrained
 /// nuisance's uncertainty.
 pub fn prefit_nuisance_summary(model: &Model) -> NuisancesPrefitRes {
-    let poi_idx = model.index(&model.poi);
+    let poi_idx = model.names.iter().position(|n| n == &model.poi);
     let mut params = Vec::new();
     for (k, name) in model.names.iter().enumerate() {
-        if k == poi_idx || model.constant.contains(&k) {
+        if model.pois.contains(&k) || poi_idx == Some(k) || model.constant.contains(&k) {
             continue;
         }
         let bounds = model.bounds[k];

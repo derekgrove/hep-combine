@@ -1439,15 +1439,14 @@ fn a_define_is_taken_where_it_leaves_combine_as_it_is() {
         number(&run_text(test, &args, &text).1, "Significance:")
     };
     let plain = significance("define-plain", &[]);
-    let taken: [&[&str]; 17] = [
+    // `EXT-40`: unknown defines (even `FOO=0` / `FOO=x`) are rejected loudly; known off-by-default
+    // defines (`UNBOUND_GAUSSIANS=0`, `GENTLE_LEE=0`, `NO_INITIAL_SNAP=-0`) remain accepted when 0.
+    let taken: [&[&str]; 14] = [
         &["UNBOUND_GAUSSIANS=0"],
-        &["FOO=0"],
-        &["FOO=x"],
         &["GENTLE_LEE=0"],
         &["NO_INITIAL_SNAP=-0"],
         &["OPTIMIZE_BOUNDS=0", "OPTIMIZE_BOUNDS=1"],
         &["UNBOUND_GAUSSIANS", "UNBOUND_GAUSSIANS=0"],
-        &["FOO=7", "MINIMIZER_analytic", "FOO=0"],
         &["ADDNLL_ROOREALSUM_BASICINT=2"],
         &["ADDNLL_ROOREALSUM_BASICINT=1x"],
         &["ADDNLL_ROOREALSUM_BASICINT=0", "ADDNLL_ROOREALSUM_BASICINT"],
@@ -1461,8 +1460,12 @@ fn a_define_is_taken_where_it_leaves_combine_as_it_is() {
     for (i, defines) in taken.iter().enumerate() {
         assert_eq!(significance(&format!("define-taken-{i}"), defines), plain, "{defines:?}");
     }
-    // Wave 4 supports semantic `OPTIMIZE_BOUNDS=0` and `UNBOUND_GAUSSIANS=1`; unknown/unsupported defines still stop.
-    let stops: [(&[&str], &str); 9] = [
+    // Wave 4 supports semantic `OPTIMIZE_BOUNDS=0` and `UNBOUND_GAUSSIANS=1`; unknown/unsupported defines still stop
+    // (including unknown `FOO=0` / `FOO=x` per `EXT-40`).
+    let stops: [(&[&str], &str); 12] = [
+        (&["FOO=0"], "FOO=0"),
+        (&["FOO=x"], "FOO=x"),
+        (&["FOO=7", "MINIMIZER_analytic", "FOO=0"], "FOO=0"),
         (&["FOO=0", "FOO=1"], "FOO=1"),
         (&["FOO=1", "MINIMIZER_analytic", "FOO=2"], "FOO=2"),
         (&["ADDNLL_ROOREALSUM_BASICINT=0"], "ADDNLL_ROOREALSUM_BASICINT=0"),
@@ -1479,12 +1482,12 @@ fn a_define_is_taken_where_it_leaves_combine_as_it_is() {
         assert_eq!(stderr.trim_end(), format!("combine: --X-rtd {said}: not supported; it may change what Combine computes, and is not ignored"), "{defines:?}");
     }
     // of two refusals the one that stands first on the line is said, and a define stands where it was last given
-    // (Wave 4: uses unknown define `FOO` alongside `--cl nan` since `UNBOUND_GAUSSIANS` is now supported)
+    // (using known off-by-default define `NO_INITIAL_SNAP` alongside `--cl nan` so `=0` overrides an earlier `=1`)
     let first: [(&[&str], &str); 4] = [
         (&["--X-rtd", "FOO", "--cl", "nan"], "--X-rtd FOO: not supported"),
         (&["--cl", "nan", "--X-rtd", "FOO"], "--cl nan: not a number"),
-        (&["--X-rtd", "FOO=0", "--cl", "nan", "--X-rtd", "FOO"], "--cl nan: not a number"),
-        (&["--X-rtd", "FOO", "--cl", "nan", "--X-rtd", "FOO=0"], "--cl nan: not a number"),
+        (&["--X-rtd", "NO_INITIAL_SNAP=0", "--cl", "nan", "--X-rtd", "NO_INITIAL_SNAP"], "--cl nan: not a number"),
+        (&["--X-rtd", "NO_INITIAL_SNAP", "--cl", "nan", "--X-rtd", "NO_INITIAL_SNAP=0"], "--cl nan: not a number"),
     ];
     for (i, (flags, said)) in first.iter().enumerate() {
         let args: Vec<&str> = ["-M", "Significance"].iter().chain(*flags).copied().collect();

@@ -179,7 +179,7 @@ pub fn robust_hesse(
         h[(b, a)] = v;
     }
 
-    // as Combine: a negative eigenvalue removes the parameter most aligned with it, up to 20 times
+    // as Combine: a non-positive/singular eigenvalue removes the parameter most aligned with it, up to 20 times
     let mut alive: Vec<usize> = (0..m).collect();
     let mut removed: Vec<usize> = (0..n).filter(|i| found[*i].0.is_none()).collect();
     for _ in 0..20 {
@@ -189,8 +189,17 @@ pub fn robust_hesse(
         }
         let sub = DMatrix::from_fn(alive.len(), alive.len(), |r, c| h[(alive[r], alive[c])]);
         let eig = sub.symmetric_eigen();
-        let (idx, val) = eig.eigenvalues.iter().enumerate().fold((0, f64::INFINITY), |b, (i, &v)| if v < b.1 { (i, v) } else { b });
-        if val >= 0.0 {
+        let max_ev = eig
+            .eigenvalues
+            .iter()
+            .copied()
+            .fold(0.0_f64, |a, b| a.max(b.abs()));
+        let (idx, val) = eig
+            .eigenvalues
+            .iter()
+            .enumerate()
+            .fold((0, f64::INFINITY), |b, (i, &v)| if v < b.1 { (i, v) } else { b });
+        if val.is_finite() && val > 1e-12 * max_ev.max(1.0) {
             break;
         }
         let col = eig.eigenvectors.column(idx);
@@ -218,17 +227,75 @@ pub fn apply(model: &crate::model::Model, result: &mut crate::fit::FitResult, lo
     }
     let free: Vec<usize> = result.names.iter().map(|n| model.index(n)).collect();
     let bounds: Vec<(f64, f64)> = free.iter().map(|&i| model.bounds[i]).collect();
+    // EXT-26: exclude non-POI parameters held at an active bound (matching fit()'s free-block
+    // inverse and Combine Hesse on bound-held correlated nuisances like B1/B1b, while preserving
+    // Combine's `--robustHesse 1` one-sided POI error when a POI itself sits on its bound).
+    let active_idx: Vec<usize> = (0..result.names.len())
+        .filter(|&k| {
+            let name = &result.names[k];
+            let model_idx = free[k];
+            let is_poi = model.pois.contains(&model_idx) || name == &model.poi;
+            is_poi || !result.at_bound.contains(name)
+        })
+        .collect();
+    let held_removed = result.names.len() - active_idx.len();
+    if active_idx.is_empty() {
+        result.covariance = DMatrix::zeros(result.names.len(), result.names.len());
+        result.errors = vec![0.0; result.names.len()];
+        log(&format!(
+            "  robust Hessian: 0 NLL evaluations, {held_removed} parameters removed"
+        ));
+        return 0;
+    }
+    let active_model: Vec<usize> = active_idx.iter().map(|&k| free[k]).collect();
+    let active_values: Vec<f64> = active_idx.iter().map(|&k| result.values[k]).collect();
+    let diag_fallback = active_idx
+        .iter()
+        .any(|&k| !(result.errors[k] > 0.0 && result.errors[k].is_finite()))
+        .then(|| crate::krylov::hessian_diag(model, &result.point));
+    let active_errors: Vec<f64> = active_idx
+        .iter()
+        .map(|&k| {
+            let e = result.errors[k];
+            if e > 0.0 && e.is_finite() {
+                e
+            } else if let Some(ref d) = diag_fallback {
+                let dk = d[free[k]];
+                if dk > 0.0 && dk.is_finite() {
+                    1.0 / dk.sqrt()
+                } else {
+                    1e-3
+                }
+            } else {
+                1e-3
+            }
+        })
+        .collect();
+    let active_bounds: Vec<(f64, f64)> = active_idx.iter().map(|&k| bounds[k]).collect();
     let point = result.point.clone();
     let nll = move |x: &[f64]| {
         let mut p = point.clone();
-        for (k, &i) in free.iter().enumerate() {
+        for (k, &i) in active_model.iter().enumerate() {
             p[i] = x[k];
         }
         model.nll(&p)
     };
-    let r = robust_hesse(&nll, &result.values, &result.errors, &bounds);
-    log(&format!("  robust Hessian: {} NLL evaluations, {} parameters removed", r.evaluations, r.removed.len()));
-    result.covariance = r.covariance;
-    result.errors = r.errors;
+    let r = robust_hesse(&nll, &active_values, &active_errors, &active_bounds);
+    let mut full_cov = DMatrix::zeros(result.names.len(), result.names.len());
+    for (ra, &ia) in active_idx.iter().enumerate() {
+        for (rb, &ib) in active_idx.iter().enumerate() {
+            full_cov[(ia, ib)] = r.covariance[(ra, rb)];
+        }
+    }
+    let full_errors: Vec<f64> = (0..result.names.len())
+        .map(|i| full_cov[(i, i)].max(0.0).sqrt())
+        .collect();
+    log(&format!(
+        "  robust Hessian: {} NLL evaluations, {} parameters removed",
+        r.evaluations,
+        r.removed.len() + held_removed
+    ));
+    result.covariance = full_cov;
+    result.errors = full_errors;
     r.evaluations
 }

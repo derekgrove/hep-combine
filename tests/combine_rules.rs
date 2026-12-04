@@ -210,8 +210,20 @@ fn a_signal_strength_at_zero_has_no_variance_in_the_yields() {
             assert!((cs[(i, k)] - cb[(i, k)]).abs() < 1e-5, "{} {}: {} vs {}", m.names[i], m.names[k], cs[(i, k)], cb[(i, k)]);
         }
     }
-    // the fit's own errors are still the whole Hessian's
-    assert!(fs.covariance[(fs.names.len() - 1, fs.names.len() - 1)] > 0.01);
+    // EXT-26: fit() consistently inverts only the free (!held) Hessian block whenever any
+    // parameter is held at an active bound, zeroing held rows/cols to match Combine Hesse
+    // and krylov-fit regardless of whether unrelated bound-held parameters have curvature.
+    let r_i = fs.names.iter().position(|n| n == "r").unwrap();
+    assert_eq!(fs.covariance[(r_i, r_i)], 0.0);
+    assert_eq!(fs.errors[r_i], 0.0);
+    for (a, name) in fs.names.iter().enumerate() {
+        if a != r_i {
+            assert!(
+                fs.covariance[(a, a)] > 0.0,
+                "free nuisance {name} must retain positive variance"
+            );
+        }
+    }
 }
 
 /// The MC-statistics parameter of a bin is, in Combine, a parameter of the fit, and the bin's error and each

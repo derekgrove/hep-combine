@@ -1951,14 +1951,32 @@ impl Model {
                     && self.bb_frozen[j].is_none()
                     && !self.channel_mask[j]
                     && self.n_obs[j] == 0.0
-                    && t[j] * t[j] >= nu_b[j]
+                    && t[j] > 0.0
                 {
-                    out.push(format!(
-                        "bin {} observes 0 and its MC error ({}) exceeds sqrt(yield) ({}): its expectation is pinned at 0, a kink in the likelihood",
-                        self.bins[j],
-                        crate::pyfmt::g(t[j], 3),
-                        crate::pyfmt::g(nu_b[j].max(0.0).sqrt(), 3)
-                    ));
+                    let (lo, hi) = self.bb_effective_bounds(j);
+                    let x_pin = -nu_b[j] / t[j];
+                    let x_int = self.bb_gobs[j] - t[j];
+                    if x_pin > x_int && x_pin >= lo && x_pin <= hi {
+                        let sqrt_v = crate::pyfmt::g(nu_b[j].max(0.0).sqrt(), 3);
+                        if self.bb_gobs[j] == 0.0 {
+                            out.push(format!(
+                                "bin {} observes 0 and its MC error ({}) exceeds sqrt(yield) ({}): its expectation is pinned at 0, a kink in the likelihood",
+                                self.bins[j],
+                                crate::pyfmt::g(t[j], 3),
+                                sqrt_v
+                            ));
+                        } else {
+                            out.push(format!(
+                                "bin {} observes 0 and its MC error ({}) with g_obs={} pins its expectation at 0 (sqrt(yield) ({}), x_pin={} > x_int={}): a kink in the likelihood",
+                                self.bins[j],
+                                crate::pyfmt::g(t[j], 3),
+                                crate::pyfmt::g(self.bb_gobs[j], 3),
+                                sqrt_v,
+                                crate::pyfmt::g(x_pin, 3),
+                                crate::pyfmt::g(x_int, 3)
+                            ));
+                        }
+                    }
                 }
             }
         }

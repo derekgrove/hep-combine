@@ -21,7 +21,8 @@ use super::multidim::discrete_poi_interval;
 use super::options::{save_workspace_snapshot, Options};
 use super::root_out::{
     active_i_toy, append_wave3_extra_branches, data_graph, file_name, finalize_limit_tree,
-    fit_header, limit_tree, mh, th1f, wave3_fit_tree, with_header, write, write_result,
+    fit_diagnostics_stem, fit_header, limit_tree, mh, th1f, wave3_fit_tree, with_header, write,
+    write_result,
 };
 use super::wave4::{has_floating_discrete, materialize_locked};
 use super::{
@@ -760,8 +761,9 @@ pub(super) fn fit_diagnostics(
             Some(-1.0),
         ));
     }
+    let fd_stem = fit_diagnostics_stem(o);
     if o.save_normalizations {
-        let norms_path = PathBuf::from(format!("fitDiagnostics{}.norms.json", o.name));
+        let norms_path = PathBuf::from(format!("{fd_stem}.norms.json"));
         let to_obj = |entries: &[diagnostics::NormEntry]| {
             let mut map = serde_json::Map::new();
             for e in entries {
@@ -790,8 +792,7 @@ pub(super) fn fit_diagnostics(
     }
     if o.save_predictions_per_toy {
         if let Some(preds) = &diag.predictions_per_toy {
-            let preds_path =
-                PathBuf::from(format!("fitDiagnostics{}.predictions_per_toy.json", o.name));
+            let preds_path = PathBuf::from(format!("{fd_stem}.predictions_per_toy.json"));
             let text = serde_json::to_string_pretty(&preds.to_json())
                 .map_err(|e| format!("{}: {e}", preds_path.display()))?;
             std::fs::write(&preds_path, text + "\n")
@@ -845,7 +846,7 @@ pub(super) fn fit_diagnostics(
     }
     // Combine's order: the directories, then the trees, the s+b fit's first
     trees.swap(0, 1);
-    write(&PathBuf::from(format!("fitDiagnostics{}.root", o.name)), dirs, trees)?;
+    write(&PathBuf::from(format!("{fd_stem}.root")), dirs, trees)?;
     let best_fit_ref = diag.fit_s.as_ref().map(|f| &f.result).unwrap_or(fb);
     let mut lim_tree = limit_tree(&rows, mh(o), o.seed);
     if o.save_nll {
@@ -1094,7 +1095,7 @@ pub(super) fn wave3_fit_diagnostics(dm: &DiscreteModel, o: &Options) -> Result<(
     }
 
     write(
-        &PathBuf::from(format!("fitDiagnostics{}.root", o.name)),
+        &PathBuf::from(format!("{}.root", fit_diagnostics_stem(o))),
         Vec::new(),
         trees,
     )?;

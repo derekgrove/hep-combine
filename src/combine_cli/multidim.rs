@@ -244,6 +244,9 @@ pub(super) fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result
                 }
                 let xs = build_1d_grid_points(a, b, best, o.points, o);
                 let mut prev_pt = p.best.point.clone();
+                let mut neg_count = 0usize;
+                let mut min_dnll = 0.0_f64;
+                let mut min_dnll_x = best;
                 for x in xs {
                     let d = if need_track {
                         let fixed = [(poi_name.clone(), x)];
@@ -252,7 +255,7 @@ pub(super) fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result
                         if alt.nll < res.nll {
                             res = alt;
                         }
-                        let d = (res.nll - p.min_nll).max(0.0);
+                        let d = res.nll - p.min_nll;
                         param_rows.push(
                             eval_tracked(&m, &res, &tracked_params)
                                 .into_iter()
@@ -268,13 +271,28 @@ pub(super) fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result
                         prev_pt = res.point;
                         d
                     } else {
-                        0.5 * p.q(x)
+                        p.nll(x) - p.min_nll
                     };
+                    if d.is_finite() && d < -1e-6 {
+                        neg_count += 1;
+                        if d < min_dnll {
+                            min_dnll = d;
+                            min_dnll_x = x;
+                        }
+                    }
                     rows.push((
                         x as f32,
                         d as f32,
                         (2.0 * norm_sf((2.0 * d).max(0.0).sqrt())) as f32,
                     ));
+                }
+                if neg_count > 0 {
+                    eprintln!(
+                        "combine: warning (MultiDimFit): {neg_count} grid point(s) dropped below the reported global minimum (min deltaNLL = {:.6} at {poi_name} = {}); best fit at {poi_name} = {} may be a local minimum",
+                        min_dnll,
+                        g(min_dnll_x, 6),
+                        g(best, 6)
+                    );
                 }
             }
             _ => unreachable!(),
@@ -728,8 +746,14 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
                     .collect();
                 (res.nll, vals, dm.default_combo())
             };
-            let dnll = (pt_nll - best_nll).max(0.0);
-            let q = 2.0 * norm_sf((2.0 * dnll).sqrt());
+            let dnll = pt_nll - best_nll;
+            if dnll.is_finite() && dnll < -1e-6 {
+                eprintln!(
+                    "combine: warning (MultiDimFit): fixed point dropped below the reported global minimum (deltaNLL = {:.6}); best fit may be a local minimum",
+                    dnll
+                );
+            }
+            let q = 2.0 * norm_sf((2.0 * dnll).max(0.0).sqrt());
             println!(
                 "fixed point deltaNLL = {} (2*deltaNLL = {})",
                 g(dnll, 6),

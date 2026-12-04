@@ -136,7 +136,10 @@ pub struct GlobalObservableImpacts {
     pub total_bb_mc_stat: f64,
     /// Total formula-constraint (`constr`) impact $\sqrt{\sum_{c} \Delta_{p,c}^2}$.
     pub total_formula_constr: f64,
-    /// Quadrature closure residual $|\Delta_{\text{stat}}^2 + \sum \Delta_{\text{nuis}}^2 + \sum \Delta_{\text{BB}}^2 + \sum \Delta_{\text{fc}}^2 - \sigma_{p,\text{total}}^2|$.
+    /// Exact signed second-order curvature remainder $\sum_{b \in \text{pinned}} (x_{\text{pin},b} - g_b)(u_p^\top \nabla^2 x_{\text{pin},b} u_p)$
+    /// from zero-count pinned Barlow–Beeston-lite bins (`0.0` when no BB-lite bins are pinned).
+    pub bb_pinned_curvature_remainder: f64,
+    /// Quadrature closure residual $|\Delta_{\text{stat}}^2 + \sum \Delta_{\text{nuis}}^2 + \sum \Delta_{\text{BB}}^2 + \sum \Delta_{\text{fc}}^2 + R_{\text{BB,pin}} - \sigma_{p,\text{total}}^2|$.
     pub closure_residual: f64,
     /// Individual constrained nuisance impacts (Gaussian, bifurcated Gaussian, Poisson), sorted by `abs_impact` descending.
     pub nuisances: Vec<GlobalImpactEntry>,
@@ -148,6 +151,8 @@ pub struct GlobalObservableImpacts {
     pub groups: Vec<GroupImpact>,
     /// Adjoint vector $\mathbf{u}_p = H_{\text{free}}^{-1} \mathbf{e}_p$ (length `Model::names.len()`).
     pub adjoint: Vec<f64>,
+    /// Diagnostic warnings (e.g. when the target POI sits on an active box bound at the best fit).
+    pub warnings: Vec<String>,
 }
 
 impl GlobalObservableImpacts {
@@ -188,7 +193,9 @@ impl GlobalObservableImpacts {
             "total_nuisance_syst": self.total_nuisance_syst,
             "total_bb_mc_stat": self.total_bb_mc_stat,
             "total_formula_constr": self.total_formula_constr,
+            "bb_pinned_curvature_remainder": self.bb_pinned_curvature_remainder,
             "closure_residual": self.closure_residual,
+            "warnings": self.warnings,
             "groups": self.groups.iter().map(GroupImpact::to_json).collect::<Vec<_>>(),
             "nuisances": self.nuisances.iter().map(GlobalImpactEntry::to_json).collect::<Vec<_>>(),
             "bb_impacts": self.bb_impacts.iter().map(GlobalImpactEntry::to_json).collect::<Vec<_>>(),
@@ -200,6 +207,9 @@ impl GlobalObservableImpacts {
     /// group impacts, and the `top` largest individual global-observable impacts (`None` = all).
     pub fn summary_table(&self, top: Option<usize>) -> String {
         let mut lines = Vec::new();
+        for w in &self.warnings {
+            lines.push(format!("WARNING: {w}"));
+        }
         lines.push(format!(
             "Global-Observable Impacts on {}: {} ± {} (stat {}, nuis {}, BB-MC {}, closure {})",
             self.poi,
@@ -210,6 +220,12 @@ impl GlobalObservableImpacts {
             g(self.total_bb_mc_stat, 4),
             g(self.closure_residual, 3),
         ));
+        if self.bb_pinned_curvature_remainder.abs() > 1e-12 {
+            lines.push(format!(
+                "  (pinned BB-lite 2nd-order curvature remainder: {:+.5})",
+                self.bb_pinned_curvature_remainder
+            ));
+        }
         if !self.groups.is_empty() {
             lines.push("Groups (exact quadrature):".into());
             for gr in &self.groups {
@@ -276,7 +292,10 @@ fn solve_adjoint(
 ) -> Result<(Vec<f64>, Option<Vec<f64>>), String> {
     let n = model.names.len();
     if is_fixed[poi_idx] {
-        return Ok((vec![0.0; n], None));
+        return Err(format!(
+            "global_observable_impacts: target POI '{}' is fixed/constant",
+            model.names[poi_idx]
+        ));
     }
     if let Some(cov) = covariance {
         if cov.nrows() == n && cov.ncols() == n {
@@ -334,6 +353,12 @@ fn solve_adjoint(
             model.names[poi_idx]
         ));
     }
+    if !pcg.converged {
+        return Err(format!(
+            "global_observable_impacts: PCG adjoint solve did not converge for POI '{}' (iters={}, rel_res={:.3e})",
+            model.names[poi_idx], pcg.iterations, pcg.relative_residual
+        ));
+    }
     Ok((pcg.solution, None))
 }
 
@@ -365,6 +390,41 @@ pub fn global_observable_impacts(
         .position(|name| name == poi)
         .ok_or_else(|| format!("global_observable_impacts: unknown parameter '{poi}'"))?;
 
+    // EXT-43.10: validate every user-specified group member name against the model's parameters,
+    // active BB-lite bin parameters, and formula constraints so typos never produce silent empty groups.
+    if !model.groups.is_empty() {
+        let mut known_members: HashSet<&str> = HashSet::new();
+        for name in &model.names {
+            known_members.insert(name.as_str());
+        }
+        for (b, &has_bb) in model.bb.iter().enumerate() {
+            if has_bb {
+                if let Some(bb_name) = model.bb_names.get(b) {
+                    if !bb_name.is_empty() {
+                        known_members.insert(bb_name.as_str());
+                    }
+                }
+            }
+        }
+        for fc in &model.formula_constraints {
+            known_members.insert(fc.name.as_str());
+        }
+        for (gname, members) in &model.groups {
+            if members.is_empty() {
+                return Err(format!(
+                    "global_observable_impacts: nuisance group '{gname}' matched no parameters"
+                ));
+            }
+            for member in members {
+                if !known_members.contains(member.as_str()) {
+                    return Err(format!(
+                        "global_observable_impacts: nuisance group '{gname}' references unknown member '{member}'"
+                    ));
+                }
+            }
+        }
+    }
+
     let is_fixed = build_fixed_mask(model, fixed);
     let free: Vec<usize> = (0..n).filter(|&k| !is_fixed[k]).collect();
     let (u_p, postfit_diag) =
@@ -377,9 +437,22 @@ pub fn global_observable_impacts(
     // Single O(nnz) forward-over-reverse pass along u_p gives:
     //  - exact data-Hessian quadratic form v_p^T H_data v_p
     //  - RABBIT expected-Fisher data variance v_p^T J_data v_p
-    //  - exact BB-lite impacts dx_b = (d x_hat_b / d theta) . u_p for every bin b
+    //  - exact BB-lite impacts dx_b = (d x_hat_b / d theta) . u_p for every bin b (active & pinned)
     //  - exact formula-constraint directional derivatives
     let decomp = directional_decomposition(model, params, &u_p);
+
+    let mut warnings = Vec::new();
+    let (poi_lo, poi_hi) = model.bounds[poi_idx];
+    let poi_val = params[poi_idx];
+    let poi_grad = decomp.grad[poi_idx];
+    if (poi_lo.is_finite() && poi_val <= poi_lo + 1e-12 && poi_grad > 0.0)
+        || (poi_hi.is_finite() && poi_val >= poi_hi - 1e-12 && poi_grad < 0.0)
+    {
+        warnings.push(format!(
+            "POI '{poi}' sits on its bound ({}) at the best fit; impacts are evaluated along the unconstrained local Hessian tangent",
+            g(poi_val, 6)
+        ));
+    }
 
     let groups_of = |name: &str| -> Vec<String> {
         model
@@ -461,14 +534,14 @@ pub fn global_observable_impacts(
         });
     }
 
-    // 3. Profiled Barlow–Beeston-lite bin parameters
+    // 3. Profiled Barlow–Beeston-lite bin parameters (both interior active bins and zero-count pinned bins, EXT-25)
     let mut bb_impacts = Vec::new();
     let mut bb_var_sum = 0.0;
     for b in 0..model.bins.len() {
         if !model.bb[b] {
             continue;
         }
-        let impact = if decomp.bb_active[b] {
+        let impact = if decomp.bb_active[b] || decomp.bb_pinned_zero[b] {
             decomp.bb_dx[b]
         } else {
             0.0
@@ -524,8 +597,13 @@ pub fn global_observable_impacts(
     let total_nuisance_syst = nuis_var_sum.sqrt();
     let total_bb_mc_stat = bb_var_sum.sqrt();
     let total_formula_constr = fc_var_sum.sqrt();
+    let bb_pinned_curvature_remainder = decomp.bb_pinned_curvature_remainder;
 
-    let sum_var = data_stat_variance + nuis_var_sum + bb_var_sum + fc_var_sum;
+    let sum_var = data_stat_variance
+        + nuis_var_sum
+        + bb_var_sum
+        + fc_var_sum
+        + bb_pinned_curvature_remainder;
     let closure_residual = (sum_var - total_var).abs();
     let poi_error_sandwich = (decomp.data_fisher_var + nuis_var_sum + bb_var_sum + fc_var_sum)
         .max(0.0)
@@ -580,48 +658,113 @@ pub fn global_observable_impacts(
         total_nuisance_syst,
         total_bb_mc_stat,
         total_formula_constr,
+        bb_pinned_curvature_remainder,
         closure_residual,
         nuisances,
         bb_impacts,
         formula_constraints,
         groups,
         adjoint: u_p,
+        warnings,
     })
 }
 
 /// Convenience wrapper computing [`global_observable_impacts`] directly from a dense [`FitResult`].
-/// Automatically conditions out parameters held at a bound (`fit.at_bound`) and falls back to
-/// matrix-free PCG if `fit.covariance` is non-finite.
+/// Conditions out non-POI parameters held at a bound (`fit.at_bound`) while keeping the target POI
+/// active along its unconstrained local Hessian tangent when the POI sits on its bound (`EXT-24`),
+/// refusing non-converged fits loudly and falling back to matrix-free PCG if `fit.covariance` is
+/// zeroed on the target POI or non-finite.
 pub fn global_observable_impacts_from_fit(
     model: &Model,
     fit: &FitResult,
     poi: &str,
 ) -> Result<GlobalObservableImpacts, String> {
+    if !fit.converged {
+        return Err(format!(
+            "global_observable_impacts_from_fit: fit did not converge ({})",
+            fit.message
+        ));
+    }
+    let poi_idx = model
+        .names
+        .iter()
+        .position(|name| name == poi)
+        .ok_or_else(|| format!("global_observable_impacts: unknown parameter '{poi}'"))?;
+    if !fit.names.iter().any(|n| n == poi) {
+        return Err(format!(
+            "global_observable_impacts: target POI '{poi}' is fixed/constant in the fit"
+        ));
+    }
+    let poi_at_bound = fit.at_bound.iter().any(|n| n == poi);
     let mut fixed = Vec::new();
     for (k, name) in model.names.iter().enumerate() {
+        if k == poi_idx {
+            continue;
+        }
         if !fit.names.contains(name) || fit.at_bound.contains(name) {
             fixed.push(k);
         }
     }
     let cov = full_covariance(model, fit);
-    let cov_opt = cov.iter().all(|v| v.is_finite()).then_some(&cov);
-    global_observable_impacts(model, &fit.point, &fixed, cov_opt, poi)
+    // When `poi` sits at a bound, `fit.covariance` and `full_covariance` zero the POI row/col
+    // (`EXT-26`); fall back to a matrix-free PCG solve with `poi` kept active so we compute the
+    // exact unconstrained local Hessian tangent rather than all-zero impacts (`EXT-24`).
+    let cov_opt = (!poi_at_bound
+        && cov.iter().all(|v| v.is_finite())
+        && cov[(poi_idx, poi_idx)] > 0.0)
+        .then_some(&cov);
+    let mut res = global_observable_impacts(model, &fit.point, &fixed, cov_opt, poi)?;
+    if poi_at_bound && res.warnings.is_empty() {
+        res.warnings.push(format!(
+            "POI '{poi}' sits on its bound ({}) at the best fit; impacts are evaluated along the unconstrained local Hessian tangent",
+            g(fit.point[poi_idx], 6)
+        ));
+    }
+    Ok(res)
 }
 
 /// Convenience wrapper computing [`global_observable_impacts`] matrix-free directly from a
-/// [`KrylovFitResult`] (using a single PCG solve, zero $N \times N$ allocation).
+/// [`KrylovFitResult`] (using a single PCG solve, zero $N \times N$ allocation). Refuses
+/// non-converged fits loudly and keeps the target POI active even when it sits on its bound (`EXT-24`).
 pub fn global_observable_impacts_from_krylov(
     model: &Model,
     fit: &KrylovFitResult,
     poi: &str,
 ) -> Result<GlobalObservableImpacts, String> {
+    if !fit.converged {
+        return Err(format!(
+            "global_observable_impacts_from_krylov: Krylov fit did not converge ({})",
+            fit.message
+        ));
+    }
+    let poi_idx = model
+        .names
+        .iter()
+        .position(|name| name == poi)
+        .ok_or_else(|| format!("global_observable_impacts: unknown parameter '{poi}'"))?;
+    if !fit.names.iter().any(|n| n == poi) {
+        return Err(format!(
+            "global_observable_impacts: target POI '{poi}' is fixed/constant in the fit"
+        ));
+    }
+    let poi_at_bound = fit.at_bound.iter().any(|n| n == poi);
     let mut fixed = Vec::new();
     for (k, name) in model.names.iter().enumerate() {
+        if k == poi_idx {
+            continue;
+        }
         if !fit.names.contains(name) || fit.at_bound.contains(name) {
             fixed.push(k);
         }
     }
-    global_observable_impacts(model, &fit.point, &fixed, None, poi)
+    let mut res = global_observable_impacts(model, &fit.point, &fixed, None, poi)?;
+    if poi_at_bound && res.warnings.is_empty() {
+        res.warnings.push(format!(
+            "POI '{poi}' sits on its bound ({}) at the best fit; impacts are evaluated along the unconstrained local Hessian tangent",
+            g(fit.point[poi_idx], 6)
+        ));
+    }
+    Ok(res)
 }
 
 // ============================================================================
@@ -1646,6 +1789,12 @@ pub fn propagate_masked_observables(
                     "propagate_masked_observables: Hessian is not positive definite during matrix-free propagation"
                         .into(),
                 );
+            }
+            if !pcg.converged {
+                return Err(format!(
+                    "propagate_masked_observables: PCG did not converge during matrix-free propagation (iters={}, rel_res={:.3e})",
+                    pcg.iterations, pcg.relative_residual
+                ));
             }
             out.push(pcg.solution);
         }

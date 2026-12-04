@@ -844,7 +844,7 @@ cr autoMCStats 0 1 1
         observed: vec![24.0, 36.0, 18.0],
         background: vec![20.0, 30.0, 15.0],
         covariance: rank1_cov,
-        third_moments: Some(vec![1.5, 4.0, 0.7]),
+        third_moments: Some(vec![1.6, 5.4, 0.675]),
         signal_nominal: vec![5.0, 7.0, 3.0],
     };
     let r1_sl1 = rank1_sl.to_slv1().expect("rank-1 SLv1");
@@ -1748,7 +1748,7 @@ fn oracle_w4_o4_ks_ad_gof_exotic_pdfs_and_semantic_rtd() {
                 width: 0.25,
             },
             vec![0.1, 0.8, 1.2, 1.9],
-            (0.0, 6.0),
+            (-5.0, 7.0),
         ),
         (
             ExoticConstraint::DoubleFermiDirac {
@@ -1778,15 +1778,14 @@ fn oracle_w4_o4_ks_ad_gof_exotic_pdfs_and_semantic_rtd() {
                 ex.kind_str()
             );
         }
-        // Exact normalization integral == 1 via composite Simpson rule
-        let n_int = 4000usize;
+        // Exact normalization integral == 1 via midpoint quadrature (avoids jump-boundary bias)
+        let n_int = 6000usize;
         let dx = (b - a) / n_int as f64;
-        let mut integral = ex.pdf(*a) + ex.pdf(*b);
-        for i in 1..n_int {
-            let w = if i % 2 == 0 { 2.0 } else { 4.0 };
-            integral += w * ex.pdf(a + i as f64 * dx);
+        let mut integral = 0.0;
+        for i in 0..n_int {
+            integral += ex.pdf(a + (i as f64 + 0.5) * dx);
         }
-        integral *= dx / 3.0;
+        integral *= dx;
         assert!(
             (integral - 1.0).abs() < 1e-4,
             "{} PDF normalization failed: integral = {integral:.8}",

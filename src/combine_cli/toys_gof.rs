@@ -26,8 +26,8 @@ use super::root_out::{
 };
 use super::wave4::{has_floating_discrete, materialize_locked, wave3_generated_signal};
 use super::{
-    check_fit_quality, combine_warn_log, generated_signal, param_index, split_path_list,
-    with_r_range,
+    check_fit_quality, check_profile_best_fit, combine_warn_log, fit_capturing_warnings,
+    generated_signal, param_index, split_path_list, with_r_range,
 };
 
 /// Evaluate the minimum constraint NLL of the saturated model (where bin expectations match `n_obs`
@@ -336,6 +336,21 @@ pub(super) fn goodness_of_fit(model: &Model, o: &Options, card_path: &str) -> Re
         }
         let mut m = model.clone();
         with_r_range(&mut m, o);
+        // Verify observed-data fit quality honestly (`EXT-29`).
+        let (obs_fit, obs_logs) = fit_capturing_warnings(&m, &fixed, None)?;
+        if !obs_fit.converged || !obs_fit.warnings.is_empty() {
+            for line in &obs_logs {
+                if !line.to_ascii_lowercase().starts_with("warning:") {
+                    eprintln!("combine: warning (GoodnessOfFit {}): {line}", algo.as_str());
+                }
+            }
+        }
+        check_fit_quality(
+            &format!("GoodnessOfFit ({})", algo.as_str()),
+            &obs_fit,
+            Some(&m),
+            false,
+        )?;
         let toy_mode = resolve_toy_mode(o, ToyMode::PriorPredictive);
         let opts = GofExtraOptions {
             n_toys: o.toys as usize,
@@ -345,7 +360,15 @@ pub(super) fn goodness_of_fit(model: &Model, o: &Options, card_path: &str) -> Re
             fit_toys: true,
             mass: mh(o),
         };
-        let res = gof_extra::run_gof_extra(&m, algo, &opts, &crate::quiet)?;
+        let res = gof_extra::run_gof_extra(&m, algo, &opts, &combine_warn_log)?;
+        if res.n_dropped > 0 {
+            eprintln!(
+                "combine: warning (GoodnessOfFit {}): {} of {} toy fit(s) failed and were dropped",
+                algo.as_str(),
+                res.n_dropped,
+                res.n_toys_requested
+            );
+        }
         println!("\n --- GoodnessOfFit ({}) --- ", algo.as_str());
         println!("Best fit test statistic: {}", g(res.observed.combined, 6));
         for ch in &res.observed.channels {
@@ -387,15 +410,26 @@ pub(super) fn goodness_of_fit(model: &Model, o: &Options, card_path: &str) -> Re
                 .collect()
         };
         let root_path = file_name(o, "GoodnessOfFit");
-        let tree = finalize_limit_tree(limit_tree(&rows, mh(o), o.seed), &m, o, None)?;
+        let mut tree =
+            finalize_limit_tree(limit_tree(&rows, mh(o), o.seed), &m, o, Some(&obs_fit))?;
+        // Per-channel KS/AD branches on observed runs (`EXT-43.1`, matching Combine `GoodnessOfFit.cc:117`).
+        if o.toys == 0 {
+            for ch in &res.observed.channels {
+                if !tree.columns.iter().any(|(name, _)| name == &ch.channel) {
+                    tree.columns.push((
+                        ch.channel.clone(),
+                        Column::F32(vec![ch.statistic as f32]),
+                    ));
+                }
+            }
+        }
         write_result(&root_path, tree)?;
         if o.save_workspace {
-            let best_fit = fit(&m, &fixed, None, &crate::quiet).ok();
             save_workspace_snapshot(
                 &root_path,
                 card_path,
                 &m,
-                best_fit.as_ref(),
+                Some(&obs_fit),
                 "GoodnessOfFit",
                 mh(o),
             )?;
@@ -496,7 +530,7 @@ pub(super) fn goodness_of_fit(model: &Model, o: &Options, card_path: &str) -> Re
         let (mu, x) = model.expected(&base.point);
         (base.point, mu, x)
     };
-    let rows: Vec<Option<(f64, f64, i32, f32)>> = (0..o.toys)
+    let toy_outcomes: Vec<_> = (0..o.toys)
         .into_par_iter()
         .map(|i| {
             let toy = draw_saturated_toy(
@@ -507,12 +541,27 @@ pub(super) fn goodness_of_fit(model: &Model, o: &Options, card_path: &str) -> Re
                 &held,
                 ((o.seed as u64) << 20) ^ (i as u64 + 1),
             );
-            saturated(&toy, &fixed)
-                .ok()
-                .map(|t| (t, 0.0, i as i32 + 1, -1.0f32))
+            match saturated_with_fit(&toy, &fixed, &crate::quiet) {
+                Ok((t, f)) if t.is_finite() => (Some((t, 0.0, i as i32 + 1, -1.0f32)), !f.converged),
+                _ => (None, true),
+            }
         })
         .collect();
-    let rows: Vec<_> = rows.into_iter().flatten().collect();
+    let n_failed_toys = toy_outcomes.iter().filter(|(row, _)| row.is_none()).count();
+    let n_unconverged_toys = toy_outcomes
+        .iter()
+        .filter(|(row, unconv)| row.is_some() && *unconv)
+        .count();
+    if n_failed_toys > 0 || n_unconverged_toys > 0 {
+        eprintln!(
+            "combine: warning (GoodnessOfFit saturated): {} of {} toy fit(s) failed ({} dropped, {} did not converge)",
+            n_failed_toys + n_unconverged_toys,
+            o.toys,
+            n_failed_toys,
+            n_unconverged_toys
+        );
+    }
+    let rows: Vec<_> = toy_outcomes.into_iter().filter_map(|(r, _)| r).collect();
     let values: Vec<f64> = rows.iter().map(|r| r.0).collect();
     println!("\n --- GoodnessOfFit --- ");
     println!(
@@ -655,7 +704,7 @@ fn hybrid_interp_crossing(
             let t0 = ((log_t - log1) * (e0 / v0)).abs();
             let t1 = ((log_t - log0) * (e1 / v1)).abs();
             let prop = t0.hypot(t1) * dr / (dlog * dlog);
-            prop.max(0.1 * dr).min(0.5 * dr)
+            prop.max(0.1 * dr)
         } else {
             0.5 * dr
         };
@@ -670,7 +719,7 @@ fn hybrid_interp_crossing(
         let r_est = r0 + (r1 - r0) * frac;
         let err = if dv.abs() > 1e-15 && (e0 > 0.0 || e1 > 0.0) {
             let prop = ((1.0 - frac) * e0).hypot(frac * e1) * dr / dv.abs();
-            prop.max(0.1 * dr).min(0.5 * dr)
+            prop.max(0.1 * dr)
         } else {
             0.5 * dr
         };
@@ -943,7 +992,7 @@ pub fn hybrid_new_expected_search(
             Err(_) => {
                 let (r_est, err) =
                     hybrid_interp_crossing(r_lo, val_lo, err_lo, r_hi, val_hi, err_hi, alpha);
-                (r_est, err.min(0.5 * (r_hi - r_lo)).max(1e-12))
+                (r_est, err.max(1e-12))
             }
         };
         log(&format!(
@@ -1006,6 +1055,67 @@ pub(super) fn hybrid_new(model: &Model, o: &Options, card_path: &str) -> Result<
     let (r_min, r_max) = m.bounds[m.primary_poi()];
     let r_min = if r_min.is_finite() { r_min } else { 0.0 };
     let r_max = if r_max.is_finite() { r_max } else { 20.0 };
+    if r_min.is_nan() || r_max.is_nan() || r_min > r_max {
+        return Err(format!(
+            "HybridNew: invalid/inverted POI range [{}, {}]",
+            g(r_min, 6),
+            g(r_max, 6)
+        ));
+    }
+    if matches!(test_stat, TestStatKind::Lhc | TestStatKind::Mlz) && r_max < 0.0 {
+        return Err(format!(
+            "HybridNew: --rMax ({}) must be >= 0 when using testStat {}",
+            g(r_max, 6),
+            test_stat.as_str()
+        ));
+    }
+    if o.single_point.is_none()
+        && !is_sig_mode
+        && test_stat == TestStatKind::Lhc
+        && r_max <= 0.0
+    {
+        return Err(format!(
+            "HybridNew: --rMax ({}) must be > 0 for upper-limit search with testStat LHC",
+            g(r_max, 6)
+        ));
+    }
+    if let Some(r_pt) = o.single_point {
+        if test_stat == TestStatKind::Lhc && r_pt < 0.0 {
+            return Err(format!(
+                "HybridNew: --singlePoint {} must be >= 0 for testStat LHC",
+                g(r_pt, 6)
+            ));
+        }
+        if (o.r_min.is_some() || o.r_max.is_some()) && (r_pt < r_min || r_pt > r_max) {
+            return Err(format!(
+                "HybridNew: --singlePoint {} lies outside POI range [{}, {}]",
+                g(r_pt, 6),
+                g(r_min, 6),
+                g(r_max, 6)
+            ));
+        }
+    }
+
+    // Verify primary data fit convergence honestly (`EXT-29`) without touching observed data when
+    // strictly blinded (`--expectedFromGrid` with non-frequentist toys).
+    if o.expected_from_grid.is_none() {
+        let mut m_check = m.clone();
+        let poi_idx = m_check.primary_poi();
+        if test_stat == TestStatKind::Lhc && m_check.bounds[poi_idx].0 < 0.0 {
+            m_check.bounds[poi_idx].0 = 0.0;
+        }
+        let _ = check_profile_best_fit("HybridNew", &m_check, o.single_point)?;
+    } else if toy_mode == ToyMode::Frequentist {
+        let (b_fit, b_logs) = fit_capturing_warnings(&m, &[(m.poi.clone(), 0.0)], None)?;
+        if !b_fit.converged || !b_fit.warnings.is_empty() {
+            for line in &b_logs {
+                if !line.to_ascii_lowercase().starts_with("warning:") {
+                    eprintln!("combine: warning (HybridNew B-only fit): {line}");
+                }
+            }
+        }
+        check_fit_quality("HybridNew (B-only fit)", &b_fit, Some(&m), false)?;
+    }
 
     let mut opts = HybridNewOptions {
         test_stat,
@@ -1246,7 +1356,17 @@ pub(super) fn feldman_cousins(model: &Model, o: &Options, card_path: &str) -> Re
     let (r_min, r_max) = m.bounds[m.primary_poi()];
     let r_min = if r_min.is_finite() { r_min } else { 0.0 };
     let r_max = if r_max.is_finite() { r_max } else { 5.0 };
+    if r_min.is_nan() || r_max.is_nan() || r_min >= r_max {
+        return Err(format!(
+            "FeldmanCousins: invalid POI range [{}, {}]",
+            g(r_min, 6),
+            g(r_max, 6)
+        ));
+    }
     let points = if o.points_given { o.points } else { 21 };
+
+    // Verify primary data fit convergence honestly (`EXT-29`).
+    let _ = check_profile_best_fit("FeldmanCousins", &m, o.single_point)?;
 
     let opts = FeldmanCousinsOptions {
         cl: o.cl,
@@ -1344,6 +1464,20 @@ pub(super) fn generate_only(model: &Model, o: &Options, card_path: &str) -> Resu
         (vec![toy], vec![(r, 0.0, -1, -1.0f32)])
     } else if o.toys > 0 {
         let mode = resolve_toy_mode(o, ToyMode::PriorPredictive);
+        // Verify model fit quality honestly (`EXT-29`).
+        let _ = check_profile_best_fit("GenerateOnly", &m, Some(r))?;
+        if mode == ToyMode::Frequentist {
+            let (base_fit, base_logs) =
+                fit_capturing_warnings(&m, &[(m.poi.clone(), r)], None)?;
+            if !base_fit.converged || !base_fit.warnings.is_empty() {
+                for line in &base_logs {
+                    if !line.to_ascii_lowercase().starts_with("warning:") {
+                        eprintln!("combine: warning (GenerateOnly frequentist fit): {line}");
+                    }
+                }
+            }
+            check_fit_quality("GenerateOnly (frequentist fit)", &base_fit, Some(&m), false)?;
+        }
         let generated = toys::generate_toys(&m, o.toys as usize, r, mode, o.seed as u64)?;
         let rows: Vec<(f64, f64, i32, f32)> = (0..generated.len())
             .map(|i| (r, 0.0, i as i32 + 1, -1.0f32))
@@ -1434,8 +1568,9 @@ pub(super) fn wave3_generate_only(dm: &DiscreteModel, o: &Options) -> Result<(),
                 None,
                 &fast_opts,
                 EnvelopeStrategy::Auto,
-                &crate::quiet,
+                &combine_warn_log,
             )?;
+            check_fit_quality("GenerateOnly (frequentist fit)", &cond.best_fit, None, false)?;
             (cond.best_combo, cond.best_fit.point)
         } else {
             let mat = materialize_locked(dm)?;
@@ -1444,8 +1579,9 @@ pub(super) fn wave3_generate_only(dm: &DiscreteModel, o: &Options) -> Result<(),
                 &[(poi_name.clone(), r)],
                 None,
                 &fast_opts,
-                &crate::quiet,
+                &combine_warn_log,
             )?;
+            check_fit_quality("GenerateOnly (frequentist fit)", &cond, None, false)?;
             (dm.default_combo(), cond.point)
         }
     } else {

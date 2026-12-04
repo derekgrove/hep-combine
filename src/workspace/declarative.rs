@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use hep_root::bulk::Values;
 use hep_root::columns::Kind;
 use hep_root::file::RootFile;
-use hep_root::source::LocalFile;
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 
 use crate::workspace::graph::{
@@ -2435,12 +2434,8 @@ fn load_root_tree_dataset(
     };
     let weight_branch = opt_string(obj, "weight_branch")?;
 
-    let source = LocalFile::open(&path).map_err(|e| {
-        format!(
-            "dataset '{ds_name}': failed to open ROOT file {}: {e}",
-            path.display()
-        )
-    })?;
+    let source = crate::workspace::streamer::BoundedFile::open(&path)
+        .map_err(|e| format!("dataset '{ds_name}': {e}"))?;
     let root_file = RootFile::open(source).map_err(|e| {
         format!(
             "dataset '{ds_name}': failed to parse ROOT file {}: {e}",

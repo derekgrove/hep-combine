@@ -10,11 +10,13 @@
 //! - [`ExoticConstraint::TruncatedGauss`] (`trG`): truncated Gaussian on $[a, b]$ with exact
 //!   `erf`/`erfc`-stabilized normalization.
 //! - [`ExoticConstraint::Uniform`] (`unif`): bounded uniform prior on $[a, b]$.
-//! - [`ExoticConstraint::FermiDirac`] (`dFD`): single-sided Fermi–Dirac step on $[0, \infty)$ with
-//!   exact closed-form normalization $Z = w\,\mathrm{softplus}(c/w)$ and exact inverse-CDF sampler.
-//! - [`ExoticConstraint::DoubleFermiDirac`] (`dFD2`): double-sided Fermi–Dirac flat-top window on
-//!   $(-\infty, \infty)$ with exact closed-form normalization
-//!   $Z = (hi - lo)/(1 - e^{-(hi - lo)/w})$ and exact inverse-CDF sampler.
+//! - [`ExoticConstraint::FermiDirac`] (`dFD`): Combine's two-sided double-Fermi–Dirac flat-top
+//!   window centered on global observable `center` spanning `[center - 1, center + 1]` on
+//!   $(-\infty, \infty)$ with edge width $w = 1/k$, exact normalization
+//!   $Z = 2/(1 - e^{-2/w})$, and exact inverse-CDF sampler (`ModelTools.py`).
+//! - [`ExoticConstraint::DoubleFermiDirac`] (`dFD2`): general two-sided Fermi–Dirac flat-top
+//!   window on `[lo, hi]` with edge width $w$, exact closed-form normalization
+//!   $Z = (hi - lo)/(1 - e^{-(hi - lo)/w})$, and exact inverse-CDF sampler.
 //!
 //! # Semantic `--X-rtd` Runtime Controls (`G3.07`)
 //! [`SemanticRtdConfig`] parses and applies Combine's semantic `--X-rtd` defines:
@@ -79,6 +81,196 @@ fn normal_interval_mass(a: f64, b: f64) -> f64 {
     } else {
         (0.5 * (erf(b * FRAC_1_SQRT_2) - erf(a * FRAC_1_SQRT_2))).max(0.0)
     }
+}
+
+/// Positive half of the 16-point Gauss–Legendre rule on `[-1, 1]` for overflow/cancellation-free
+/// truncated-Gaussian and sharp-edge double-Fermi–Dirac moments & normalization.
+#[allow(clippy::excessive_precision)]
+const GL16_HALF: [(f64, f64); 8] = [
+    (0.095_012_509_837_637_44, 0.189_450_610_455_068_50),
+    (0.281_603_550_779_258_91, 0.182_603_415_044_923_59),
+    (0.458_016_777_657_227_39, 0.169_156_519_395_002_54),
+    (0.617_876_244_402_643_75, 0.149_595_988_816_576_73),
+    (0.755_404_408_355_003_03, 0.124_628_971_255_533_87),
+    (0.865_631_202_387_831_74, 0.095_158_511_682_492_78),
+    (0.944_575_023_073_232_58, 0.062_253_523_938_647_89),
+    (0.989_400_934_991_649_93, 0.027_152_459_411_754_09),
+];
+
+/// Standard-normal Mills ratio $M(z) = (1 - \Phi(z)) / \phi(z) = \sqrt{\pi/2}\,\mathrm{erfcx}(z/\sqrt{2})$
+/// for $z > 0$, evaluated without underflow for arbitrarily large $z$ via Laplace's continued fraction.
+fn mills_ratio(z: f64) -> f64 {
+    if z < 6.0 {
+        let phi = (-0.5 * z * z).exp() / (2.0 * PI).sqrt();
+        return norm_sf(z) / phi;
+    }
+    let mut cf = 0.0_f64;
+    for k in (1..=40).rev() {
+        cf = (k as f64) / (z + cf);
+    }
+    1.0 / (z + cf)
+}
+
+/// Integrate `f` on `[a, b]` using `n_panels` composite 16-point Gauss–Legendre panels.
+fn gl16_integrate(a: f64, b: f64, n_panels: usize, f: impl Fn(f64) -> f64) -> f64 {
+    if n_panels == 0 || b <= a {
+        return 0.0;
+    }
+    let h = (b - a) / n_panels as f64;
+    let mut total = 0.0_f64;
+    for p in 0..n_panels {
+        let x0 = a + p as f64 * h;
+        let mid = x0 + 0.5 * h;
+        let half = 0.5 * h;
+        let mut s = 0.0_f64;
+        for &(xi, wi) in &GL16_HALF {
+            s += wi * (f(mid - half * xi) + f(mid + half * xi));
+        }
+        total += s * half;
+    }
+    total
+}
+
+/// Overflow- and underflow-free normalized NLL $-\ln p_{\text{trG}}(x)$ for `TruncatedGauss`
+/// inside its valid support `lo <= val <= hi`, using the exact Mills-ratio log form in the far
+/// tails (`a >= 5` or `b <= -5`) and mode-shifted GL16 for ultra-narrow windows (`EXT-41`).
+fn trunc_gauss_nll(mean: f64, sigma: f64, lo: f64, hi: f64, val: f64) -> f64 {
+    let a = (lo - mean) / sigma;
+    let b = (hi - mean) / sigma;
+    let d = (val - mean) / sigma;
+
+    // Right tail `5 <= a < b`: factor out `phi(a)` so `-0.5*a^2` cancels with `0.5*d^2` exactly.
+    if a >= 5.0 {
+        let delta = 0.5 * (b - a) * (b + a);
+        let log_z_rel = if delta < 1e-4 {
+            gl16_integrate(a, b, 2, |z| (-0.5 * (z - a) * (z + a)).exp()).ln()
+        } else {
+            let ma = mills_ratio(a);
+            let mb = mills_ratio(b);
+            (ma - (-delta).exp() * mb).max(f64::MIN_POSITIVE).ln()
+        };
+        return 0.5 * (d - a) * (d + a) + sigma.ln() + log_z_rel;
+    }
+    // Left tail `a < b <= -5`: reflect `z -> -z` into the positive tail.
+    if b <= -5.0 {
+        let a2 = -b;
+        let b2 = -a;
+        let d2 = -d;
+        let delta = 0.5 * (b2 - a2) * (b2 + a2);
+        let log_z_rel = if delta < 1e-4 {
+            gl16_integrate(a2, b2, 2, |z| (-0.5 * (z - a2) * (z + a2)).exp()).ln()
+        } else {
+            let ma = mills_ratio(a2);
+            let mb = mills_ratio(b2);
+            (ma - (-delta).exp() * mb).max(f64::MIN_POSITIVE).ln()
+        };
+        return 0.5 * (d2 - a2) * (d2 + a2) + sigma.ln() + log_z_rel;
+    }
+    // Ultra-narrow window in the central region (e.g. `sigma = 1e8` on `[-1, 1]`): avoid erf cancellation.
+    if b - a < 1e-3 {
+        let z0 = 0.0_f64.clamp(a, b);
+        let log_z_rel = gl16_integrate(a, b, 2, |z| (-0.5 * (z - z0) * (z + z0)).exp()).ln();
+        return 0.5 * (d - z0) * (d + z0) + sigma.ln() + log_z_rel;
+    }
+    let z_mass = normal_interval_mass(a, b);
+    if !(z_mass > 0.0 && z_mass.is_finite()) {
+        return f64::INFINITY;
+    }
+    0.5 * d * d + 0.5 * (2.0 * PI).ln() + sigma.ln() + z_mass.ln()
+}
+
+/// Exact overflow- and cancellation-free `(mean, variance)` of standard normal truncated to `[a, b]`.
+fn std_trunc_gauss_mean_var(a: f64, b: f64) -> (f64, f64) {
+    // Shift by the mode `z0 = 0.clamp(a, b)` so `g(z) = exp(-0.5*(z - z0)*(z + z0))` peaks at 1.0
+    // and never underflows even at `a = 1000`, while avoiding catastrophic cancellation when `b - a << 1`.
+    let z0 = 0.0_f64.clamp(a, b);
+    let (eff_lo, eff_hi) = if a > 0.0 {
+        let span = 84.0 / (a + (a * a + 84.0).sqrt());
+        (a, b.min(a + span))
+    } else if b < 0.0 {
+        let ab = -b;
+        let span = 84.0 / (ab + (ab * ab + 84.0).sqrt());
+        (a.max(b - span), b)
+    } else {
+        (a.max(-10.0), b.min(10.0))
+    };
+    let n_pan = 4usize;
+    let m0 = gl16_integrate(eff_lo, eff_hi, n_pan, |z| {
+        (-0.5 * (z - z0) * (z + z0)).exp()
+    });
+    let m1 = gl16_integrate(eff_lo, eff_hi, n_pan, |z| {
+        (z - z0) * (-0.5 * (z - z0) * (z + z0)).exp()
+    });
+    let dz_mean = m1 / m0;
+    let m2 = gl16_integrate(eff_lo, eff_hi, n_pan, |z| {
+        let t = (z - z0) - dz_mean;
+        t * t * (-0.5 * (z - z0) * (z + z0)).exp()
+    });
+    (z0 + dz_mean, (m2 / m0).max(0.0))
+}
+
+/// Exact normalized NLL, analytic gradient, inverse-CDF sampler, and variance shared by
+/// Combine's two-sided double-Fermi–Dirac windows (`dFD` and `dFD2`).
+fn double_fd_nll_and_grad(lo: f64, hi: f64, width: f64, val: f64) -> (f64, f64) {
+    if !(lo.is_finite() && hi.is_finite() && hi >= lo && width > 0.0 && width.is_finite()) {
+        return (f64::INFINITY, 0.0);
+    }
+    let delta = (hi - lo) / width;
+    let log_z = if delta < 1e-8 {
+        width.ln() + (1.0 + 0.5 * delta + delta * delta / 12.0).ln()
+    } else {
+        (hi - lo).ln() - (-(-delta).exp_m1()).ln()
+    };
+    let t_lo = (lo - val) / width;
+    let t_hi = (val - hi) / width;
+    let nll = softplus(t_lo) + softplus(t_hi) + log_z;
+    let grad = (sigmoid(t_hi) - sigmoid(t_lo)) / width;
+    (nll, grad)
+}
+
+fn double_fd_sample(lo: f64, hi: f64, width: f64, rng: &mut Rng) -> f64 {
+    if !(width > 0.0 && hi >= lo && lo.is_finite() && hi.is_finite()) {
+        return f64::NAN;
+    }
+    let u = rng.uniform().clamp(1e-15, 1.0 - 1e-15);
+    let delta = (hi - lo) / width;
+    if delta < 1e-8 {
+        return 0.5 * (lo + hi) + width * (u / (1.0 - u)).ln();
+    }
+    let log_num = log_expm1(u * delta);
+    let log_den = (-(-((1.0 - u) * delta)).exp_m1())
+        .max(f64::MIN_POSITIVE)
+        .ln();
+    lo + width * (log_num - log_den)
+}
+
+fn double_fd_variance(lo: f64, hi: f64, width: f64) -> f64 {
+    let half_w = 0.5 * (hi - lo);
+    let mu = 0.5 * (lo + hi);
+    if half_w <= 1e-12 * width {
+        // Pure logistic limit: Var = (pi^2 / 3) * width^2
+        return (PI * PI / 3.0) * width * width;
+    }
+    // Split `[0, half_w + 40*width]` around the sharp transition `y = half_w` so even ultra-sharp
+    // windows (`width = 1e-6`, `half_w = 1.0`) achieve 15-digit exact variance (exact 1/3).
+    let edge_span = 40.0 * width;
+    let inner = (half_w - edge_span).max(0.0);
+    let outer = half_w + edge_span;
+    let pdf_sym = |y: f64| {
+        let (nll, _) = double_fd_nll_and_grad(lo, hi, width, mu + y);
+        if nll.is_finite() {
+            (-nll).exp()
+        } else {
+            0.0
+        }
+    };
+    let mut half_var = 0.0_f64;
+    if inner > 0.0 {
+        half_var += gl16_integrate(0.0, inner, 2, |y| y * y * pdf_sym(y));
+    }
+    half_var += gl16_integrate(inner, half_w, 4, |y| y * y * pdf_sym(y));
+    half_var += gl16_integrate(half_w, outer, 4, |y| y * y * pdf_sym(y));
+    2.0 * half_var
 }
 
 /// Exact standard-normal tail sampler on `[a, b]` using Robert (1995) exponential rejection
@@ -151,15 +343,18 @@ pub enum ExoticConstraint {
         lo: f64,
         hi: f64,
     },
-    /// Single-sided Fermi–Dirac step (`dFD`) on $[0, \infty)$:
-    /// $p(x) = \frac{1}{w\,\mathrm{softplus}(c/w)} \cdot \frac{1}{1 + e^{(x - c)/w}}$.
+    /// Combine's two-sided double-Fermi–Dirac window (`dFD`) centered on global observable
+    /// `center` ($\theta_{\text{In}}$) spanning `[center - 1, center + 1]` on $(-\infty, \infty)$
+    /// with edge width $w = 1/k$:
+    /// $p(x) = \frac{1 - e^{-2/w}}{2} \cdot \frac{1}{(1 + e^{(x - c - 1)/w})(1 + e^{((c - 1) - x)/w})}$
+    /// (matching CMS Combine `ModelTools.py`'s `dFD` specification).
     FermiDirac {
         name: String,
         param_idx: usize,
         center: f64,
         width: f64,
     },
-    /// Double-sided Fermi–Dirac flat-top window (`dFD2`) on $(-\infty, \infty)$:
+    /// General two-sided double-Fermi–Dirac flat-top window (`dFD2`) on $(-\infty, \infty)$:
     /// $p(x) = \frac{1 - e^{-(hi - lo)/w}}{hi - lo} \cdot \frac{1}{(1 + e^{(lo - x)/w})(1 + e^{(x - hi)/w})}$.
     DoubleFermiDirac {
         name: String,
@@ -187,6 +382,51 @@ impl ExoticConstraint {
             param_idx,
             shape_k: 1.0 / d2,
             scale_theta: d2,
+        })
+    }
+
+    /// Construct Combine's `dFD <k>` two-sided double-Fermi–Dirac window centered at global
+    /// observable `gobs` spanning `[gobs - 1, gobs + 1]` with edge width `1 / k`.
+    pub fn from_combine_dfd(
+        name: impl Into<String>,
+        param_idx: usize,
+        gobs: f64,
+        steepness_k: f64,
+    ) -> Result<Self, String> {
+        if !gobs.is_finite() {
+            return Err(format!("dFD gobs must be finite, got {gobs}"));
+        }
+        if !(steepness_k > 0.0 && steepness_k.is_finite()) {
+            return Err(format!(
+                "dFD steepness k must be finite and > 0, got {steepness_k}"
+            ));
+        }
+        Ok(ExoticConstraint::FermiDirac {
+            name: name.into(),
+            param_idx,
+            center: gobs,
+            width: 1.0 / steepness_k,
+        })
+    }
+
+    /// Construct Combine's `dFD2 <k>` two-sided double-Fermi–Dirac window on `[-1, 1]` with edge
+    /// width `1 / k`.
+    pub fn from_combine_dfd2(
+        name: impl Into<String>,
+        param_idx: usize,
+        steepness_k: f64,
+    ) -> Result<Self, String> {
+        if !(steepness_k > 0.0 && steepness_k.is_finite()) {
+            return Err(format!(
+                "dFD2 steepness k must be finite and > 0, got {steepness_k}"
+            ));
+        }
+        Ok(ExoticConstraint::DoubleFermiDirac {
+            name: name.into(),
+            param_idx,
+            lo: -1.0,
+            hi: 1.0,
+            width: 1.0 / steepness_k,
         })
     }
 
@@ -229,8 +469,9 @@ impl ExoticConstraint {
             ExoticConstraint::GammaMult { .. } => (0.0, f64::INFINITY),
             ExoticConstraint::TruncatedGauss { lo, hi, .. } => (lo, hi),
             ExoticConstraint::Uniform { lo, hi, .. } => (lo, hi),
-            ExoticConstraint::FermiDirac { .. } => (0.0, f64::INFINITY),
-            ExoticConstraint::DoubleFermiDirac { .. } => (f64::NEG_INFINITY, f64::INFINITY),
+            ExoticConstraint::FermiDirac { .. } | ExoticConstraint::DoubleFermiDirac { .. } => {
+                (f64::NEG_INFINITY, f64::INFINITY)
+            }
         }
     }
 
@@ -377,14 +618,10 @@ impl ExoticConstraint {
                 {
                     return (f64::INFINITY, 0.0);
                 }
-                let a = (lo - mean) / sigma;
-                let b = (hi - mean) / sigma;
-                let z_mass = normal_interval_mass(a, b);
-                if !(z_mass > 0.0 && z_mass.is_finite()) {
+                let nll = trunc_gauss_nll(mean, sigma, lo, hi, val);
+                if !nll.is_finite() {
                     return (f64::INFINITY, 0.0);
                 }
-                let d = (val - mean) / sigma;
-                let nll = 0.5 * d * d + 0.5 * (2.0 * PI).ln() + sigma.ln() + z_mass.ln();
                 let grad = (val - mean) / (sigma * sigma);
                 (nll, grad)
             }
@@ -395,35 +632,13 @@ impl ExoticConstraint {
                 ((hi - lo).ln(), 0.0)
             }
             ExoticConstraint::FermiDirac { center, width, .. } => {
-                if !(center.is_finite() && width > 0.0 && width.is_finite()) || val < 0.0 {
+                if !(center.is_finite() && width > 0.0 && width.is_finite()) {
                     return (f64::INFINITY, 0.0);
                 }
-                let sp0 = softplus(center / width);
-                if !(sp0 > 0.0 && sp0.is_finite()) {
-                    return (f64::INFINITY, 0.0);
-                }
-                let log_z = width.ln() + sp0.ln();
-                let t = (val - center) / width;
-                let nll = softplus(t) + log_z;
-                let grad = sigmoid(t) / width;
-                (nll, grad)
+                double_fd_nll_and_grad(center - 1.0, center + 1.0, width, val)
             }
             ExoticConstraint::DoubleFermiDirac { lo, hi, width, .. } => {
-                if !(lo.is_finite() && hi.is_finite() && hi >= lo && width > 0.0 && width.is_finite())
-                {
-                    return (f64::INFINITY, 0.0);
-                }
-                let delta = (hi - lo) / width;
-                let log_z = if delta < 1e-8 {
-                    width.ln() + (1.0 + 0.5 * delta + delta * delta / 12.0).ln()
-                } else {
-                    (hi - lo).ln() - (-(-delta).exp_m1()).ln()
-                };
-                let t_lo = (lo - val) / width;
-                let t_hi = (val - hi) / width;
-                let nll = softplus(t_lo) + softplus(t_hi) + log_z;
-                let grad = (sigmoid(t_hi) - sigmoid(t_lo)) / width;
-                (nll, grad)
+                double_fd_nll_and_grad(lo, hi, width, val)
             }
         }
     }
@@ -449,7 +664,7 @@ impl ExoticConstraint {
                 if !(shape_k > 0.0 && scale_theta > 0.0) {
                     return f64::NAN;
                 }
-                rng.gamma(shape_k) * scale_theta
+                (rng.gamma(shape_k) * scale_theta).max(f64::MIN_POSITIVE)
             }
             ExoticConstraint::TruncatedGauss {
                 mean,
@@ -475,30 +690,16 @@ impl ExoticConstraint {
                 if !(width > 0.0 && center.is_finite()) {
                     return f64::NAN;
                 }
-                let u = rng.uniform().clamp(1e-15, 1.0 - 1e-15);
-                let sp0 = softplus(center / width);
-                let s = (1.0 - u) * sp0;
-                (center - width * log_expm1(s)).max(0.0)
+                double_fd_sample(center - 1.0, center + 1.0, width, rng)
             }
             ExoticConstraint::DoubleFermiDirac { lo, hi, width, .. } => {
-                if !(width > 0.0 && hi >= lo) {
-                    return f64::NAN;
-                }
-                let u = rng.uniform().clamp(1e-15, 1.0 - 1e-15);
-                let delta = (hi - lo) / width;
-                if delta < 1e-8 {
-                    return 0.5 * (lo + hi) + width * (u / (1.0 - u)).ln();
-                }
-                let log_num = log_expm1(u * delta);
-                let log_den = (-(-((1.0 - u) * delta)).exp_m1())
-                    .max(f64::MIN_POSITIVE)
-                    .ln();
-                lo + width * (log_num - log_den)
+                double_fd_sample(lo, hi, width, rng)
             }
         }
     }
 
-    /// Exact theoretical mean $\mathbb{E}[X]$ (analytic where closed-form; high-order quadrature for `FermiDirac`).
+    /// Exact theoretical mean $\mathbb{E}[X]$ (analytic where closed-form; overflow- and
+    /// cancellation-free GL16 quadrature for `TruncatedGauss`).
     pub fn theoretical_mean(&self) -> f64 {
         match *self {
             ExoticConstraint::GammaMult {
@@ -515,16 +716,11 @@ impl ExoticConstraint {
             } => {
                 let a = (lo - mean) / sigma;
                 let b = (hi - mean) / sigma;
-                let z = normal_interval_mass(a, b);
-                let phi_a = (-0.5 * a * a).exp() / (2.0 * PI).sqrt();
-                let phi_b = (-0.5 * b * b).exp() / (2.0 * PI).sqrt();
-                mean + sigma * (phi_a - phi_b) / z
+                let (zm, _) = std_trunc_gauss_mean_var(a, b);
+                mean + sigma * zm
             }
             ExoticConstraint::Uniform { lo, hi, .. } => 0.5 * (lo + hi),
-            ExoticConstraint::FermiDirac { center, width, .. } => {
-                let upper = center.max(0.0) + 40.0 * width;
-                integrate_trapezoid(0.0, upper, 4000, |x| x * self.pdf(x))
-            }
+            ExoticConstraint::FermiDirac { center, .. } => center,
             ExoticConstraint::DoubleFermiDirac { lo, hi, .. } => 0.5 * (lo + hi),
         }
     }
@@ -546,40 +742,18 @@ impl ExoticConstraint {
             } => {
                 let a = (lo - mean) / sigma;
                 let b = (hi - mean) / sigma;
-                let z = normal_interval_mass(a, b);
-                let phi_a = (-0.5 * a * a).exp() / (2.0 * PI).sqrt();
-                let phi_b = (-0.5 * b * b).exp() / (2.0 * PI).sqrt();
-                let diff = (phi_a - phi_b) / z;
-                let term2 = (a * phi_a - b * phi_b) / z;
-                sigma * sigma * (1.0 + term2 - diff * diff)
+                let (_, zv) = std_trunc_gauss_mean_var(a, b);
+                sigma * sigma * zv
             }
             ExoticConstraint::Uniform { lo, hi, .. } => (hi - lo).powi(2) / 12.0,
             ExoticConstraint::FermiDirac { center, width, .. } => {
-                let mu = self.theoretical_mean();
-                let upper = center.max(0.0) + 40.0 * width;
-                integrate_trapezoid(0.0, upper, 4000, |x| (x - mu).powi(2) * self.pdf(x))
+                double_fd_variance(center - 1.0, center + 1.0, width)
             }
             ExoticConstraint::DoubleFermiDirac { lo, hi, width, .. } => {
-                let mu = 0.5 * (lo + hi);
-                let half_span = 0.5 * (hi - lo) + 40.0 * width;
-                integrate_trapezoid(mu - half_span, mu + half_span, 4000, |x| {
-                    (x - mu).powi(2) * self.pdf(x)
-                })
+                double_fd_variance(lo, hi, width)
             }
         }
     }
-}
-
-fn integrate_trapezoid(a: f64, b: f64, n: usize, f: impl Fn(f64) -> f64) -> f64 {
-    if n == 0 || b <= a {
-        return 0.0;
-    }
-    let h = (b - a) / n as f64;
-    let mut sum = 0.5 * (f(a) + f(b));
-    for i in 1..n {
-        sum += f(a + i as f64 * h);
-    }
-    sum * h
 }
 
 // ---------------------------------------------------------------------------
