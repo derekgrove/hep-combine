@@ -1343,14 +1343,15 @@ fn rev_stat_03_discrete_envelope_limits_pmu_and_injected_signal() {
         "legacy_pmu_compat=true must reproduce Combine's positive squared exp-2, got {}",
         lim_95_legacy.expected[0]
     );
-    // Median & upward quantiles (s_q > 0) must be identical between native and legacy!
+    // Median & upward quantiles (s_q > 0) must agree to brentq root tolerance (1e-7)
+    // between native and sequential-upward legacy search!
     for q in 1..5 {
         assert_close(
             &format!("Pmu 95% q={q} native vs legacy"),
             lim_95.expected[q],
             lim_95_legacy.expected[q],
-            1e-9,
-            1e-9,
+            1e-7,
+            1e-7,
         );
     }
 

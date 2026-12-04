@@ -53,7 +53,7 @@ use combine_fit::morph::{
 };
 use combine_fit::pulls::{PullDef, PullTable};
 use combine_fit::simplified::{
-    extract_simplified_likelihood, CompositeSlLikelihood, SimplifiedLikelihood,
+    extract_simplified_likelihood_prefit, CompositeSlLikelihood, SimplifiedLikelihood,
 };
 use combine_fit::stats::{limits, significance};
 use combine_fit::toys::ToyMode;
@@ -778,11 +778,11 @@ cr autoMCStats 0 1 1
     assert!((gi_orig.total_nuisance_syst - gi_rt.total_nuisance_syst).abs() < 1e-9);
     assert!((gi_orig.total_bb_mc_stat - gi_rt.total_bb_mc_stat).abs() < 1e-9);
 
-    // Simplified Likelihood extraction (SLv1 & SLv2) from HS3-imported model
+    // Simplified Likelihood extraction (SLv1 & SLv2) from HS3-imported model (pre-fit, EXT-22)
     let bonly_fit = fit(&rt_model, &[("r".to_string(), 0.0)], None, &quiet).expect("B-only fit");
     assert!(bonly_fit.converged);
-    let sl = extract_simplified_likelihood(&rt_model, &bonly_fit, 4000, 2026)
-        .expect("extract_simplified_likelihood");
+    let sl = extract_simplified_likelihood_prefit(&rt_model, 4000, 2026)
+        .expect("extract_simplified_likelihood_prefit");
     assert_eq!(sl.n_bins(), 6);
     assert!(sl.third_moments.is_some());
 
@@ -2162,6 +2162,14 @@ fn oracle_w4_o5_horizontal_moment_morph_and_splines_mass_scan() {
                 } else {
                     (2.0 / 3.0) * 110.0 + (1.0 / 3.0) * 120.0
                 }
+            } else if mode == MomentMorphMode::SineLinear {
+                // RooFit SineLinear uses s = sin(pi/2 * t) = sqrt(0.5) at midpoint t = 0.5 (EXT-41).
+                let s = std::f64::consts::FRAC_1_SQRT_2;
+                if (target_m - 112.5).abs() < 1e-9 {
+                    (1.0 - s) * 100.0 + s * 110.0
+                } else {
+                    (1.0 - s) * 110.0 + s * 120.0
+                }
             } else {
                 exp_norm
             };
@@ -2186,13 +2194,26 @@ fn oracle_w4_o5_horizontal_moment_morph_and_splines_mass_scan() {
                 "moment_morph_1d({mode:?}) must be single-peaked at m={target_m}"
             );
             let (m_mean, m_rms) = hist_mean_rms(&m_cnt);
+            let (mode_exp_mean, mode_exp_sig) = if mode == MomentMorphMode::SineLinear {
+                let s = std::f64::consts::FRAC_1_SQRT_2;
+                let (m_lo, m_hi) = if (target_m - 112.5).abs() < 1e-9 {
+                    (100.0, 125.0)
+                } else {
+                    (125.0, 150.0)
+                };
+                let em = (1.0 - s) * m_lo + s * m_hi;
+                let es = (1.0 - s) * true_sigma(m_lo) + s * true_sigma(m_hi);
+                (em, es)
+            } else {
+                (target_m, exp_sig)
+            };
             assert!(
-                (m_mean - target_m).abs() < 0.05,
-                "moment_morph_1d({mode:?}) mean {m_mean:.4} vs {target_m}"
+                (m_mean - mode_exp_mean).abs() < 0.05,
+                "moment_morph_1d({mode:?}) mean {m_mean:.4} vs {mode_exp_mean}"
             );
             assert!(
-                (m_rms - exp_sig).abs() < 0.15,
-                "moment_morph_1d({mode:?}) RMS {m_rms:.4} vs {exp_sig}"
+                (m_rms - mode_exp_sig).abs() < 0.15,
+                "moment_morph_1d({mode:?}) RMS {m_rms:.4} vs {mode_exp_sig}"
             );
             let mp = moment_morph_1d(&edges, &templates, &grid_masses, target_m + dm, mode)
                 .expect("+dm")

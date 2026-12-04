@@ -1006,14 +1006,21 @@ fn moment_morph_1d_shifts_mean_and_width_with_exact_deriv() {
         let integ: f64 = h.iter().sum();
         assert!(integ > 90.0 && integ < 160.0);
         let (mu, rms) = hist_mean_rms(&edges, &h);
-        // Expected linear mean = 112.5 and expected linear sigma = 7.0!
+        // RooFit's SineLinear uses s = sin(pi/2 * t) = sqrt(0.5) at t = 0.5 (EXT-41); linear modes use s = 0.5.
+        let s_expected = if mode == MomentMorphMode::SineLinear {
+            std::f64::consts::FRAC_1_SQRT_2
+        } else {
+            0.5
+        };
+        let mu_expected = 100.0 + s_expected * 25.0;
+        let rms_expected = 6.0 + s_expected * 2.0;
         assert!(
-            (mu - 112.5).abs() < 0.15,
-            "mode {mode:?}: mean {mu} != 112.5"
+            (mu - mu_expected).abs() < 0.15,
+            "mode {mode:?}: mean {mu} != {mu_expected}"
         );
         assert!(
-            (rms - 7.0).abs() < 0.15,
-            "mode {mode:?}: rms {rms} != 7.0 (sigma ratio must be linear, not variance)"
+            (rms - rms_expected).abs() < 0.15,
+            "mode {mode:?}: rms {rms} != {rms_expected}"
         );
 
         // Derivative check vs central FD at a smooth interior point

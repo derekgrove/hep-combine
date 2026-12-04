@@ -3667,7 +3667,7 @@ pub fn generate_asimov_parametric_at(
                     if worst_closure(&comp_ints).is_some() || mp_fail.is_some() {
                         // Targeted adaptive refinement pass: tighter bisection (including failing
                         // floating-shape parameter points) + corridor/uniform panel bisection up to budget.
-                        let max_rounds = if n_dom == 1 { 3 } else { 1 };
+                        let max_rounds = if n_dom == 1 { 12 } else { 1 };
                         for _round in 0..max_rounds {
                             if worst_closure(&comp_ints).is_none() && mp_fail.is_none() {
                                 break;
@@ -3675,11 +3675,34 @@ pub fn generate_asimov_parametric_at(
                             let mut refined_edges = axis_edges.clone();
                             if n_dom == 1 {
                                 let cur_panels = refined_edges[0].len().saturating_sub(1);
-                                // First run targeted adaptive panel bisection including the failing
-                                // floating-shape density (resolves endpoint algebraic cusps like
-                                // Gamma(gamma -> 1) and localized shifted peaks in a single pass),
-                                // then bisect corridor/uniform panels if closure still needs global
-                                // tightening across a moving-peak corridor.
+                                // First inject any shifted PDF breakpoints (e.g. CrystalBall/DCB kinks
+                                // at a floating width/alpha) for the failing probe point, then run
+                                // targeted adaptive panel bisection including that density.
+                                if let Some((bad_c, _, _, _, ref fail_p)) = mp_fail {
+                                    let (lo, hi) = domain[0];
+                                    let bps = components[bad_c]
+                                        .pdf
+                                        .breakpoints_at(0, &[], domain, fail_p);
+                                    if !bps.is_empty() {
+                                        let mut merged = refined_edges[0].clone();
+                                        for bp in bps {
+                                            if bp.is_finite() && bp > lo && bp < hi {
+                                                merged.push(bp);
+                                            }
+                                        }
+                                        merged.sort_by(f64::total_cmp);
+                                        let eps = (hi - lo) * 1e-12;
+                                        let mut dedup = Vec::with_capacity(merged.len());
+                                        for e in merged {
+                                            if dedup.last().is_none_or(|&prev| e - prev > eps) {
+                                                dedup.push(e);
+                                            }
+                                        }
+                                        if dedup.len().saturating_sub(1) <= max_1d_panels {
+                                            refined_edges[0] = dedup;
+                                        }
+                                    }
+                                }
                                 let mut dens: Vec<Box<dyn FnMut(f64) -> f64 + '_>> =
                                     Vec::with_capacity(comp_evals.len() + 1);
                                 for eval in &comp_evals {
@@ -3700,6 +3723,7 @@ pub fn generate_asimov_parametric_at(
                                             .unwrap_or(f64::NAN)
                                     }));
                                 }
+                                let added_bp = refined_edges[0].len() > axis_edges[0].len();
                                 let r1 = adapt_panel_edges_1d(
                                     &refined_edges[0],
                                     &mut dens,
@@ -3709,7 +3733,10 @@ pub fn generate_asimov_parametric_at(
                                 );
                                 if r1.len() > refined_edges[0].len() {
                                     refined_edges[0] = r1;
-                                } else if mp_fail.is_some() && !corridors_per_dim[0].is_empty() {
+                                } else if !added_bp
+                                    && mp_fail.is_some()
+                                    && !corridors_per_dim[0].is_empty()
+                                {
                                     let mut split_corr =
                                         Vec::with_capacity(refined_edges[0].len() * 2);
                                     split_corr.push(refined_edges[0][0]);
@@ -3727,7 +3754,7 @@ pub fn generate_asimov_parametric_at(
                                     if added > 0 {
                                         refined_edges[0] = split_corr;
                                     }
-                                } else if cur_panels * 2 <= max_1d_panels {
+                                } else if !added_bp && cur_panels * 2 <= max_1d_panels {
                                     let mut split_all =
                                         Vec::with_capacity(refined_edges[0].len() * 2);
                                     split_all.push(refined_edges[0][0]);

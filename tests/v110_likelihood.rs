@@ -466,7 +466,7 @@ fn run_inference<L: ProfileableLikelihood>(tag: &str, model: &L) -> PolymorphicS
             &format!("{tag} Pmu native vs legacy expected[{i}]"),
             lim_pmu_native.expected[i],
             lim_pmu_legacy.expected[i],
-            1e-12,
+            1e-7,
         );
     }
 
