@@ -1006,7 +1006,8 @@ pub fn multi_dim_fit(
                 candidate_deepest = deepest;
             }
             MultiDimAlgo::Impact(nuis_name) => {
-                let (imp_entry, extra_pts, deepest) = run_impact(&ctx, &best_fit, nuis_name, log)?;
+                let (imp_entry, extra_pts, deepest) =
+                    run_impact(&ctx, &best_fit, nuis_name, pass == 0, log)?;
                 impact = Some(imp_entry);
                 points.extend(extra_pts);
                 candidate_deepest = deepest;
@@ -3143,10 +3144,15 @@ fn run_from_file(
 
 /// `--algo impact`: compute 68% profile-likelihood interval of `nuis_name` and refit all active POIs at
 /// its lower and upper endpoints (`quantileExpected = +0.32`).
+///
+/// On the first pass (`probe_pois == true`), also probes active POIs across their finite bounds so
+/// two-minimum likelihoods (e.g. `REV-STAT-04` / `EXT-43.11`) discover the deeper global minimum
+/// and recompute impacts from it with a warning instead of staying at a stale local minimum.
 fn run_impact(
     ctx: &EvalContext<'_>,
     best: &FitResult,
     nuis_name: &str,
+    probe_pois: bool,
     log: &dyn Fn(&str),
 ) -> Result<ImpactOutcome, String> {
     let nuis_idx = ctx
@@ -3161,11 +3167,93 @@ fn run_impact(
         ));
     }
 
+    let mut deepest: DeepestCandidate = None;
+    if probe_pois && !ctx.opts.skip_initial_fit && !ctx.opts.fast_scan {
+        for &poi_k in ctx.poi_indices {
+            let (lo_b, hi_b) = ctx.model.bounds[poi_k];
+            if !(lo_b.is_finite() && hi_b.is_finite() && hi_b > lo_b) {
+                continue;
+            }
+            let span = hi_b - lo_b;
+            let best_v = best.point[poi_k];
+            let mut candidates: Vec<f64> = Vec::new();
+            // Cheap 17-point slice to spot any lower-NLL or secondary-minimum region along this POI
+            let mut slice_vals = [0.0_f64; 17];
+            let mut slice_nlls = [f64::INFINITY; 17];
+            let mut probe_pt = best.point.clone();
+            for i in 0..17 {
+                let v = lo_b + span * (i as f64 / 16.0);
+                slice_vals[i] = v;
+                probe_pt[poi_k] = v;
+                slice_nlls[i] = ctx.model.nll(&probe_pt);
+            }
+            for i in 0..17 {
+                let nll_i = slice_nlls[i];
+                if !nll_i.is_finite() {
+                    continue;
+                }
+                let is_lower = nll_i < best.nll - DEEPER_MIN_TOL;
+                let is_local_min = i > 0
+                    && i + 1 < 17
+                    && slice_nlls[i - 1].is_finite()
+                    && slice_nlls[i + 1].is_finite()
+                    && nll_i < slice_nlls[i - 1]
+                    && nll_i < slice_nlls[i + 1];
+                if is_lower || is_local_min {
+                    let v = slice_vals[i];
+                    if (v - best_v).abs() > 0.10 * span
+                        && candidates.iter().all(|&c| (c - v).abs() > 0.08 * span)
+                    {
+                        candidates.push(v);
+                    }
+                }
+            }
+            for frac in [0.2, 0.5, 0.8] {
+                let v = lo_b + frac * span;
+                if (v - best_v).abs() > 0.12 * span
+                    && candidates.iter().all(|&c| (c - v).abs() > 0.08 * span)
+                {
+                    candidates.push(v);
+                }
+            }
+            for r_try in candidates.into_iter().take(4) {
+                let mut start = best.point.clone();
+                start[poi_k] = r_try;
+                if let Ok(alt) = fit_with(
+                    ctx.model,
+                    ctx.base_fixed,
+                    Some(&start),
+                    ctx.opts.tolerance,
+                    ctx.opts.max_newton,
+                    &crate::quiet,
+                ) {
+                    if alt.nll.is_finite() && alt.nll < best.nll - DEEPER_MIN_TOL {
+                        update_deepest(&mut deepest, alt.nll, alt.converged, &alt.point);
+                    }
+                }
+            }
+        }
+        if let Some((dn, _)) = deepest {
+            if dn < best.nll - DEEPER_MIN_TOL {
+                // MultiDimFit's outer pass loop will polish this deeper global minimum, emit the
+                // deeper-minimum warning, and re-run `run_impact` from the true global minimum.
+                return Ok((
+                    ImpactEntry {
+                        nuisance: nuis_name.to_string(),
+                        nuisance_fit: [best.point[nuis_idx]; 3],
+                        poi_impacts: Vec::new(),
+                    },
+                    Vec::new(),
+                    deepest,
+                ));
+            }
+        }
+    }
+
     let level_68 = ctx.opts.effective_delta_nll_68();
     let lo = find_crossing_1d(ctx, best, nuis_idx, -1.0, level_68, &[])?;
     let hi = find_crossing_1d(ctx, best, nuis_idx, 1.0, level_68, &[])?;
 
-    let mut deepest: DeepestCandidate = None;
     if let Some((dn, dp)) = &lo.deepest {
         update_deepest(&mut deepest, *dn, true, dp);
     }

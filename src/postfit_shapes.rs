@@ -361,16 +361,33 @@ impl PostFitShapesSummary {
     }
 }
 
-/// Parse a frozen parameter specification `"name"` or `"name=value"`.
+/// Parse a frozen parameter specification `"selector"` or `"selector=value"`, splitting on `=`
+/// only at brace depth 0 so regex patterns inside `rgx{...}` / `var{...}` stay intact.
 fn parse_frozen_spec(spec: &str) -> Result<(&str, Option<f64>), String> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
         return Err("empty frozen parameter specification".into());
     }
-    if let Some((name, val_str)) = trimmed.split_once('=') {
-        let name = name.trim();
+    let mut depth: usize = 0;
+    let mut eq_pos = None;
+    for (idx, ch) in trimmed.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            '=' if depth == 0 => {
+                eq_pos = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    if let Some(pos) = eq_pos {
+        let name = trimmed[..pos].trim();
+        let val_str = trimmed[pos + 1..].trim();
+        if name.is_empty() {
+            return Err(format!("missing parameter selector before '=' in '{spec}'"));
+        }
         let val: f64 = val_str
-            .trim()
             .parse()
             .map_err(|_| format!("invalid frozen parameter value in '{spec}'"))?;
         if !val.is_finite() {
@@ -380,6 +397,63 @@ fn parse_frozen_spec(spec: &str) -> Result<(&str, Option<f64>), String> {
     } else {
         Ok((trimmed, None))
     }
+}
+
+/// Resolved freeze targets across regular model parameters (`Model::names`) and active
+/// merged Barlow–Beeston-lite bin parameters (`Model::bb_names`).
+struct ResolvedFreezes {
+    params: HashMap<usize, Option<f64>>,
+    bb_bins: HashMap<usize, Option<f64>>,
+}
+
+/// Expand comma-separated / regex / wildcard / keyword freeze selectors (`rgx{...}`, `var{...}`,
+/// `all`, `allConstrainedNuisances`, `prop_bin*`, literal names, and optional `=value` targets)
+/// via [`crate::selector`] (`EXT-43.2`).
+fn resolve_frozen_specs(model: &Model, specs: &[String]) -> Result<ResolvedFreezes, String> {
+    use crate::selector::{all_params, resolve_selector, split_top_level, ParamRef, SelectorScope};
+
+    let mut params: HashMap<usize, Option<f64>> = HashMap::new();
+    let mut bb_bins: HashMap<usize, Option<f64>> = HashMap::new();
+    let all_pool = all_params(model);
+
+    for raw_spec in specs {
+        for raw_token in split_top_level(raw_spec, ',')? {
+            let token = raw_token.trim();
+            if token.is_empty() {
+                continue;
+            }
+            let (sel, val) = parse_frozen_spec(token)?;
+            let matched: Vec<ParamRef> = if !sel.starts_with("rgx{")
+                && !sel.starts_with("var{")
+                && (sel.contains('*') || sel.contains('?'))
+            {
+                all_pool
+                    .iter()
+                    .copied()
+                    .filter(|p| crate::datacard::matches(sel, p.name(model)))
+                    .collect()
+            } else {
+                resolve_selector(model, sel, SelectorScope::Nuisances).map_err(|e| {
+                    if let Some(rest) = e.strip_prefix("unknown parameter ") {
+                        format!("unknown frozen parameter {rest}")
+                    } else {
+                        e
+                    }
+                })?
+            };
+            for p in matched {
+                match p {
+                    ParamRef::Param(idx) => {
+                        params.insert(idx, val);
+                    }
+                    ParamRef::BbBin(b) => {
+                        bb_bins.insert(b, val);
+                    }
+                }
+            }
+        }
+    }
+    Ok(ResolvedFreezes { params, bb_bins })
 }
 
 /// Compute the Moore-Penrose pseudoinverse of a symmetric matrix `m`, keeping eigenvalues above
@@ -485,7 +559,8 @@ pub fn schur_complement(cov: &DMatrix<f64>, frozen: &[usize]) -> Result<DMatrix<
     Ok(out)
 }
 
-/// Condition a full-model parameter covariance matrix on `frozen_params` (`"name"` or `"name=val"`)
+/// Condition a full-model parameter covariance matrix on `frozen_params` (`"name"`, `"name=val"`,
+/// `rgx{...}`, `var{...}`, `all`, `allConstrainedNuisances`, `prop_bin*`, or comma-separated lists)
 /// via exact Schur-complement conditioning ([`schur_complement`]).
 pub fn condition_covariance(
     model: &Model,
@@ -501,24 +576,17 @@ pub fn condition_covariance(
             cov.ncols()
         ));
     }
-    let mut indices = Vec::with_capacity(frozen_params.len());
-    for spec in frozen_params {
-        let (name, _) = parse_frozen_spec(spec)?;
-        let idx = model
-            .names
-            .iter()
-            .position(|n| n == name)
-            .ok_or_else(|| format!("unknown frozen parameter '{name}'"))?;
-        indices.push(idx);
-    }
+    let resolved = resolve_frozen_specs(model, frozen_params)?;
+    let indices: Vec<usize> = resolved.params.keys().copied().collect();
     schur_complement(cov, &indices)
 }
 
 /// Condition both the parameter vector `point` and covariance `cov` on `frozen_params`:
 ///
-/// - `"name"` freezes parameter `name` at its current `point` value and conditions `cov` via
+/// - `"name"` (or a selector such as `rgx{...}`, `var{...}`, `allConstrainedNuisances`, comma-separated
+///   lists) freezes matched parameters at their current `point` value and conditions `cov` via
 ///   [`schur_complement`].
-/// - `"name=value"` freezes parameter `name` at `value` (clamped to `model.bounds`), shifts the
+/// - `"name=value"` freezes matched parameters at `value` (clamped to `model.bounds`), shifts the
 ///   remaining free parameters to the exact Gaussian conditional mean
 ///   $\mu_{A \mid B} = \hat\theta_A + \Sigma_{AB} \Sigma_{BB}^{+} (v_B - \hat\theta_B)$
 ///   (clamped to `model.bounds`), and conditions `cov` via [`schur_complement`].
@@ -545,16 +613,19 @@ pub fn condition_covariance_and_point(
     if frozen_params.is_empty() {
         return Ok((point.to_vec(), cov.clone()));
     }
-    // Preserve last specification if a parameter is listed more than once.
-    let mut frozen_map: HashMap<usize, Option<f64>> = HashMap::new();
-    for spec in frozen_params {
-        let (name, val) = parse_frozen_spec(spec)?;
-        let idx = model
-            .names
-            .iter()
-            .position(|nm| nm == name)
-            .ok_or_else(|| format!("unknown frozen parameter '{name}'"))?;
-        frozen_map.insert(idx, val);
+    let resolved = resolve_frozen_specs(model, frozen_params)?;
+    condition_point_and_cov_map(model, point, cov, &resolved.params)
+}
+
+fn condition_point_and_cov_map(
+    model: &Model,
+    point: &[f64],
+    cov: &DMatrix<f64>,
+    frozen_map: &HashMap<usize, Option<f64>>,
+) -> Result<(Vec<f64>, DMatrix<f64>), String> {
+    let n = model.names.len();
+    if frozen_map.is_empty() {
+        return Ok((point.to_vec(), cov.clone()));
     }
     let mut b_idx: Vec<usize> = frozen_map.keys().copied().collect();
     b_idx.sort_unstable();
@@ -600,6 +671,218 @@ pub fn condition_covariance_and_point(
         }
     }
     Ok((new_point, cond_cov))
+}
+
+/// Result of Schur-conditioning a stage's model, parameter point, and covariance.
+struct ConditionedStage {
+    model: Option<Model>,
+    point: Vec<f64>,
+    cov: DMatrix<f64>,
+}
+
+/// Condition `model`, `point`, and `cov` on both regular parameters and merged Barlow–Beeston-lite
+/// bin parameters (`prop_bin*`). Post-fit, builds the exact joint `(theta, x_bb)` Schur covariance
+/// before conditioning so freezing a BB-lite bin narrows correlated nuisances identically to a refit.
+fn condition_model_point_and_cov(
+    model: &Model,
+    point: &[f64],
+    cov: &DMatrix<f64>,
+    prefit: bool,
+    frozen_params: &[String],
+) -> Result<ConditionedStage, String> {
+    if frozen_params.is_empty() {
+        return Ok(ConditionedStage {
+            model: None,
+            point: point.to_vec(),
+            cov: cov.clone(),
+        });
+    }
+    let resolved = resolve_frozen_specs(model, frozen_params)?;
+    if resolved.bb_bins.is_empty() {
+        let (pt, c) = condition_point_and_cov_map(model, point, cov, &resolved.params)?;
+        return Ok(ConditionedStage {
+            model: None,
+            point: pt,
+            cov: c,
+        });
+    }
+
+    let n = model.names.len();
+    let mut work_model = model.clone();
+    let mut bb_list: Vec<(usize, Option<f64>)> =
+        resolved.bb_bins.iter().map(|(&b, &v)| (b, v)).collect();
+    bb_list.sort_by_key(|&(b, _)| b);
+
+    if prefit {
+        let (pt, c) = condition_point_and_cov_map(model, point, cov, &resolved.params)?;
+        for &(b, val_opt) in &bb_list {
+            let (lo, hi) = work_model.bb_effective_bounds(b);
+            work_model.bb_frozen[b] = Some(val_opt.unwrap_or(work_model.bb_gobs[b]).clamp(lo, hi));
+        }
+        return Ok(ConditionedStage {
+            model: Some(work_model),
+            point: pt,
+            cov: c,
+        });
+    }
+
+    // Post-fit: compute profiled x_hat, conditional variances s_x^2, and exact dx_b/dtheta
+    // sensitivities for active unfrozen unmasked BB-lite bins being frozen.
+    let nu_c = model.cell_coeffs(point);
+    let nu_b = model.bin_yields(point, true);
+    let (x_hat, t_hat) = model.bb_profile(&nu_c, &nu_b);
+
+    let active_bb: Vec<(usize, Option<f64>)> = bb_list
+        .iter()
+        .copied()
+        .filter(|&(b, _)| model.bb[b] && model.bb_frozen[b].is_none() && !model.channel_mask[b])
+        .collect();
+
+    let (cond_point, cond_cov) = if active_bb.is_empty() {
+        condition_point_and_cov_map(model, point, cov, &resolved.params)?
+    } else {
+        let k_bb = active_bb.len();
+        let sym = (cov + cov.transpose()) * 0.5;
+        let mut j_x = DMatrix::zeros(k_bb, n);
+        let mut p_work = point.to_vec();
+        for k in 0..n {
+            if sym[(k, k)] <= 0.0 || !sym[(k, k)].is_finite() {
+                continue;
+            }
+            let (lo, hi) = model.bounds[k];
+            let step = 1e-6 * point[k].abs().max(1.0);
+            let hi_pt = (point[k] + step).min(hi);
+            let lo_pt = (point[k] - step).max(lo);
+            let denom = hi_pt - lo_pt;
+            if denom <= 0.0 {
+                continue;
+            }
+            p_work[k] = hi_pt;
+            let x_hi = model.bb_profile(&model.cell_coeffs(&p_work), &model.bin_yields(&p_work, true)).0;
+            p_work[k] = lo_pt;
+            let x_lo = model.bb_profile(&model.cell_coeffs(&p_work), &model.bin_yields(&p_work, true)).0;
+            p_work[k] = point[k];
+            for (r, &(b, _)) in active_bb.iter().enumerate() {
+                j_x[(r, k)] = (x_hi[b] - x_lo[b]) / denom;
+            }
+        }
+
+        let s_x_sq: Vec<f64> = active_bb
+            .iter()
+            .map(|&(b, _)| {
+                let mu = (nu_b[b] + t_hat[b] * x_hat[b]).max(1e-12);
+                let is_pinned = model.mc_stat_model == crate::model::McStatModel::GaussianBbLite
+                    && model.n_obs[b] == 0.0
+                    && t_hat[b] > 0.0
+                    && (-nu_b[b] / t_hat[b]) > (model.bb_gobs[b] - t_hat[b]);
+                if is_pinned {
+                    0.0
+                } else {
+                    1.0 / (1.0 + model.n_obs[b] * t_hat[b] * t_hat[b] / (mu * mu))
+                }
+            })
+            .collect();
+
+        let dim = n + k_bb;
+        let mut joint_cov = DMatrix::zeros(dim, dim);
+        for i in 0..n {
+            for j in 0..n {
+                joint_cov[(i, j)] = sym[(i, j)];
+            }
+        }
+        let cov_jx_t = &sym * j_x.transpose();
+        let jx_cov_jx_t = &j_x * &cov_jx_t;
+        for i in 0..n {
+            for r in 0..k_bb {
+                let v = cov_jx_t[(i, r)];
+                joint_cov[(i, n + r)] = v;
+                joint_cov[(n + r, i)] = v;
+            }
+        }
+        for r in 0..k_bb {
+            for c in 0..k_bb {
+                joint_cov[(n + r, n + c)] =
+                    jx_cov_jx_t[(r, c)] + if r == c { s_x_sq[r] } else { 0.0 };
+            }
+        }
+
+        let mut b_idx: Vec<usize> = resolved.params.keys().copied().collect();
+        b_idx.sort_unstable();
+        for r in 0..k_bb {
+            b_idx.push(n + r);
+        }
+        let a_idx: Vec<usize> = (0..n).filter(|i| !resolved.params.contains_key(i)).collect();
+
+        let mut new_point = point.to_vec();
+        let mut delta_b = DVector::zeros(b_idx.len());
+        let mut has_shift = false;
+        for (pos, &idx) in b_idx.iter().enumerate() {
+            if idx < n {
+                if let Some(target) = resolved.params[&idx] {
+                    let (lo, hi) = model.bounds[idx];
+                    let clamped = target.clamp(lo, hi);
+                    delta_b[pos] = clamped - point[idx];
+                    if delta_b[pos] != 0.0 {
+                        has_shift = true;
+                    }
+                    new_point[idx] = clamped;
+                }
+            } else {
+                let (b, val_opt) = active_bb[idx - n];
+                if let Some(target) = val_opt {
+                    let (lo, hi) = model.bb_effective_bounds(b);
+                    let clamped = target.clamp(lo, hi);
+                    delta_b[pos] = clamped - x_hat[b];
+                    if delta_b[pos] != 0.0 {
+                        has_shift = true;
+                    }
+                }
+            }
+        }
+
+        if a_idx.is_empty() {
+            (new_point, DMatrix::zeros(n, n))
+        } else {
+            let s_aa =
+                DMatrix::from_fn(a_idx.len(), a_idx.len(), |r, c| joint_cov[(a_idx[r], a_idx[c])]);
+            let s_ab =
+                DMatrix::from_fn(a_idx.len(), b_idx.len(), |r, c| joint_cov[(a_idx[r], b_idx[c])]);
+            let s_bb =
+                DMatrix::from_fn(b_idx.len(), b_idx.len(), |r, c| joint_cov[(b_idx[r], b_idx[c])]);
+            let s_bb_pinv = symmetric_pinv(&s_bb);
+            if has_shift {
+                let shift_a = &s_ab * &s_bb_pinv * delta_b;
+                for (r, &idx) in a_idx.iter().enumerate() {
+                    let (lo, hi) = model.bounds[idx];
+                    new_point[idx] = (point[idx] + shift_a[r]).clamp(lo, hi);
+                }
+            }
+            let cond_aa = psd_symmetrize(&(&s_aa - &s_ab * &s_bb_pinv * s_ab.transpose()));
+            let mut out_cov = DMatrix::zeros(n, n);
+            for (r, &i) in a_idx.iter().enumerate() {
+                for (c, &j) in a_idx.iter().enumerate() {
+                    out_cov[(i, j)] = cond_aa[(r, c)];
+                }
+            }
+            (new_point, out_cov)
+        }
+    };
+
+    for &(b, val_opt) in &bb_list {
+        let (lo, hi) = work_model.bb_effective_bounds(b);
+        let default_x = if model.channel_mask[b] {
+            model.bb_gobs[b]
+        } else {
+            x_hat[b]
+        };
+        work_model.bb_frozen[b] = Some(val_opt.unwrap_or(default_x).clamp(lo, hi));
+    }
+
+    Ok(ConditionedStage {
+        model: Some(work_model),
+        point: cond_point,
+        cov: cond_cov,
+    })
 }
 
 /// Loaded datacard, built [`Model`], and per-channel physical [`BinEdges`].
@@ -673,17 +956,17 @@ fn build_stage_shapes(
     prefit: bool,
     options: &PostFitShapesOptions,
 ) -> Result<StageShapes, String> {
-    let (cond_point, cond_cov) =
-        condition_covariance_and_point(model, params, cov, &options.frozen_params)?;
+    let cond = condition_model_point_and_cov(model, params, cov, prefit, &options.frozen_params)?;
+    let eff_model = cond.model.as_ref().unwrap_or(model);
     let extras = YieldExtras {
         norms: false,
         process_covariances: options.covariance,
         toy_predictions: false,
     };
     let detail = yields_detailed(
-        model,
-        &cond_point,
-        &cond_cov,
+        eff_model,
+        &cond.point,
+        &cond.cov,
         options.toys,
         options.seed,
         prefit,

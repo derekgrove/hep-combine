@@ -248,19 +248,29 @@ fn limit_map_and_bands() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-// ---- the Python reference's numbers on synthetic cards ----
+// ---- the Python reference's numbers on synthetic cards (references/oracle_stats.json-dependent) ----
+//
+// NOTE (EXT-42): The seven `*_equal_python*` tests below require `references/oracle_stats.json`,
+// which is present in the repository checkout and excluded from the published crates.io tarball.
+// If the `references/` directory exists in a checkout while `oracle_stats.json` is missing or
+// unreadable, `oracle()` panics rather than passing vacuously.
 
 fn oracle() -> Option<&'static Value> {
     static ORACLE: OnceLock<Option<Value>> = OnceLock::new();
     ORACLE
         .get_or_init(|| {
-            let path =
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("references/oracle_stats.json");
+            let refs_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("references");
+            let path = refs_dir.join("oracle_stats.json");
             match std::fs::read_to_string(&path) {
                 Ok(text) => Some(serde_json::from_str(&text).unwrap()),
-                Err(_) => {
+                Err(err) => {
+                    assert!(
+                        !refs_dir.is_dir(),
+                        "references/ directory exists but {} could not be read: {err}",
+                        path.display()
+                    );
                     eprintln!(
-                        "skipped: {} is not here (it is not in the published crate)",
+                        "[SKIPPED — references/ not packaged] {} is not present in published crate",
                         path.display()
                     );
                     None
@@ -315,6 +325,52 @@ fn same_limits(name: &str, got: &combine_fit::stats::Limits, want: &Value) {
     }
 }
 
+/// Independent closed-form linear post-fit bin-total uncertainty including exact profiled
+/// Barlow–Beeston-lite Schur cross-covariance (`J_eff^T cov J_eff + (T_b * s_x)^2`), used to
+/// cross-check `diagnostics` without relying on the pre-REV-STAT-02 Python oracle (`EXT-42`).
+fn exact_profiled_bin_total_err(m: &Model, point: &[f64], cov: &DMatrix<f64>, bin_idx: usize) -> f64 {
+    let n = m.names.len();
+    let mut grad = vec![0.0; n];
+    let mut work = point.to_vec();
+    for k in 0..n {
+        if cov[(k, k)] <= 0.0 || !cov[(k, k)].is_finite() {
+            continue;
+        }
+        let (lo, hi) = m.bounds[k];
+        let step = 1e-6 * point[k].abs().max(1.0);
+        let p_hi = (point[k] + step).min(hi);
+        let p_lo = (point[k] - step).max(lo);
+        let denom = p_hi - p_lo;
+        if denom <= 0.0 {
+            continue;
+        }
+        work[k] = p_hi;
+        let mu_hi = m.expected(&work).0[bin_idx];
+        work[k] = p_lo;
+        let mu_lo = m.expected(&work).0[bin_idx];
+        work[k] = point[k];
+        grad[k] = (mu_hi - mu_lo) / denom;
+    }
+    let mut param_var = 0.0;
+    for i in 0..n {
+        for j in 0..n {
+            param_var += grad[i] * cov[(i, j)] * grad[j];
+        }
+    }
+    let nu_c = m.cell_coeffs(point);
+    let nu_b = m.bin_yields(point, true);
+    let (x, t) = m.bb_profile(&nu_c, &nu_b);
+    let mc_var = if m.bb[bin_idx] && m.bb_frozen[bin_idx].is_none() {
+        let mu = (nu_b[bin_idx] + t[bin_idx] * x[bin_idx]).max(1e-12);
+        let s_x_sq = 1.0 / (1.0 + m.n_obs[bin_idx] * t[bin_idx] * t[bin_idx] / (mu * mu));
+        t[bin_idx] * t[bin_idx] * s_x_sq
+    } else {
+        0.0
+    };
+    (param_var.max(0.0) + mc_var).sqrt()
+}
+
+/// `[references/oracle_stats.json-dependent]`
 #[test]
 fn limits_equal_python() {
     for (name, entry, m) in cards() {
@@ -333,6 +389,7 @@ fn limits_equal_python() {
     }
 }
 
+/// `[references/oracle_stats.json-dependent]`
 #[test]
 fn significances_equal_python() {
     for (name, entry, m) in cards() {
@@ -396,6 +453,7 @@ fn matrix(v: &Value) -> DMatrix<f64> {
     DMatrix::from_fn(rows.len(), rows.len(), |r, c| rows[r][c])
 }
 
+/// `[references/oracle_stats.json-dependent]`
 #[test]
 fn yields_and_linear_errors_equal_python_at_the_same_point() {
     for (name, entry, m) in cards() {
@@ -420,12 +478,18 @@ fn yields_and_linear_errors_equal_python_at_the_same_point() {
     }
 }
 
+/// `[references/oracle_stats.json-dependent]`
 #[test]
 fn diagnostics_equal_python() {
     let dir = std::env::temp_dir().join(format!("combine_fit_diag_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for (name, entry, m) in cards() {
         let d = fit_diagnostics(&m, 0, 1, false, &quiet).unwrap();
+        let d_mc_toys = if name.contains("mcstats") {
+            Some(fit_diagnostics(&m, 20_000, 123456, false, &quiet).unwrap())
+        } else {
+            None
+        };
         let want = &entry["diagnostics"]["json"];
         let got = d.to_json();
         // A fit that ends with the signal strength on its bound, 0 (mcstats): the yields' errors are those with r held
@@ -443,10 +507,50 @@ fn diagnostics_equal_python() {
                     let (g, w) = (floats(&got[which]["bins"][bin][sum]), floats(&w[sum]));
                     assert!(close(g[0], w[0], 1e-6) || (g[0] - w[0]).abs() < 1e-9, "{name} {which} {bin} {sum}: {g:?} vs {w:?}");
                     if name.contains("mcstats") && which != "prefit" {
-                        // REV-STAT-02: post-fit linear errors now include the exact profiled BB-lite
-                        // cross-covariance (the old Python oracle dropped it and over-estimated).
-                        // Verify fit_s matches fit_b when r is held at 0, and stays strictly finite.
-                        assert!(g[1].is_finite() && g[1] >= 0.0, "{name} {which} {bin} {sum}: {g:?}");
+                        // REV-STAT-02 + EXT-42: post-fit linear errors include the exact profiled
+                        // BB-lite cross-covariance (the legacy Python oracle dropped it and over-estimated).
+                        // Assert exact parity against an independent Schur-profiled closed-form
+                        // calculation (< 1e-5 relative), Combine/toy parity on near-linear bin A,
+                        // and exact fit_s == fit_b equality when r is held on bound 0.
+                        let bin_idx = m.bins.iter().position(|b| b == bin).unwrap();
+                        let stage_res = if which == "fit_b" {
+                            &d.fit_b.result
+                        } else {
+                            &d.fit_s.as_ref().unwrap().result
+                        };
+                        let stage_cov = combine_fit::diagnostics::full_covariance(&m, stage_res);
+                        let exact_err =
+                            exact_profiled_bin_total_err(&m, &stage_res.point, &stage_cov, bin_idx);
+                        assert!(
+                            close(g[1], exact_err, 1e-5),
+                            "{name} {which} {bin} {sum}: linear {} vs independent Schur-profiled {exact_err}",
+                            g[1]
+                        );
+                        // Tighter than legacy uncoupled Python oracle that omitted negative theta-x_b correlation
+                        let legacy_err = if which == "fit_s" && s_on_bound {
+                            floats(&want["fit_b"]["bins"][bin][sum])[1]
+                        } else {
+                            w[1]
+                        };
+                        assert!(
+                            g[1] > 0.0 && g[1] < legacy_err,
+                            "{name} {which} {bin} {sum}: expected 0 < {} < legacy uncoupled {legacy_err}",
+                            g[1]
+                        );
+                        // Near-linear bin A: verify agreement with 20,000-toy Combine-style MC-stat draws
+                        if bin == "A" {
+                            let toy_diag = d_mc_toys.as_ref().unwrap();
+                            let toy_err = if which == "fit_b" {
+                                toy_diag.fit_b.yields.bins[bin_idx].total[1]
+                            } else {
+                                toy_diag.fit_s.as_ref().unwrap().yields.bins[bin_idx].total[1]
+                            };
+                            assert!(
+                                close(g[1], toy_err, 0.05),
+                                "{name} {which} {bin}: linear {} vs 20k toys {toy_err}",
+                                g[1]
+                            );
+                        }
                         if which == "fit_s" && s_on_bound {
                             let fb_err = floats(&got["fit_b"]["bins"][bin][sum])[1];
                             assert!(
@@ -515,6 +619,7 @@ fn diagnostics_equal_python() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// `[references/oracle_stats.json-dependent]`
 #[test]
 fn toy_errors_agree_with_python_statistically() {
     let Some(o) = oracle() else { return };
@@ -557,6 +662,7 @@ fn toy_errors_agree_with_python_statistically() {
     );
 }
 
+/// `[references/oracle_stats.json-dependent]`
 #[test]
 fn impacts_equal_python() {
     for (name, entry, m) in cards() {
@@ -599,6 +705,7 @@ fn impacts_equal_python() {
     }
 }
 
+/// `[references/oracle_stats.json-dependent]`
 #[test]
 fn zscores_and_garwood_equal_python() {
     let Some(o) = oracle() else { return };
@@ -676,4 +783,32 @@ fn rate_param_on_its_bound_has_a_gradient() {
     )
     .unwrap();
     assert_eq!(res.at_bound, ["norm"]);
+}
+
+/// Self-contained (no `references/` dependency) parity check of post-fit linear vs independent
+/// Schur-profiled closed-form and 20,000-toy MC-stat errors on `tests/vectors/mcstats.txt` (`EXT-42`).
+#[test]
+fn mcstats_postfit_linear_vs_closed_form_and_toy_parity() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/mcstats.txt");
+    let (_, m) = combine_fit::load(path.to_str().unwrap(), "120", &quiet).unwrap();
+    let d_lin = fit_diagnostics(&m, 0, 1, false, &quiet).unwrap();
+    let d_toy = fit_diagnostics(&m, 20_000, 123456, false, &quiet).unwrap();
+    let cov_b = combine_fit::diagnostics::full_covariance(&m, &d_lin.fit_b.result);
+    for bin_idx in 0..m.bins.len() {
+        let lin_err = d_lin.fit_b.yields.bins[bin_idx].total[1];
+        let exact_err = exact_profiled_bin_total_err(&m, &d_lin.fit_b.result.point, &cov_b, bin_idx);
+        assert!(
+            close(lin_err, exact_err, 1e-5),
+            "bin {}: linear {lin_err} vs exact Schur-profiled {exact_err}",
+            m.bins[bin_idx]
+        );
+    }
+    // Bin A is near-linear: 20,000-toy Combine-style MC-stat error must match linear propagation
+    let a_idx = m.bins.iter().position(|b| b == "A").unwrap();
+    let a_lin = d_lin.fit_b.yields.bins[a_idx].total[1];
+    let a_toy = d_toy.fit_b.yields.bins[a_idx].total[1];
+    assert!(
+        close(a_lin, a_toy, 0.05),
+        "bin A linear {a_lin} vs 20k toys {a_toy}"
+    );
 }

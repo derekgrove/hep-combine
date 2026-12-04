@@ -753,6 +753,151 @@ fn spd_equilibrated_inverse(m: &DMatrix<f64>, min_pivot: f64) -> Option<DMatrix<
     }
 }
 
+/// Check strict positive definiteness of the free-variable (`!held`) Hessian block `h_free`
+/// (rejecting negative curvature and numerically flat free directions, `EXT-16` / `EXT-26`)
+/// and return its diagonally equilibrated inverse when positive definite.
+fn check_spd_and_invert_free(
+    model: &Model,
+    point: &[f64],
+    free_model_idx: &[usize],
+    h_free: &DMatrix<f64>,
+) -> (bool, Option<DMatrix<f64>>) {
+    let m = h_free.nrows();
+    if m == 0 {
+        return (true, Some(DMatrix::zeros(0, 0)));
+    }
+    let mut max_diag = 0.0_f64;
+    for i in 0..m {
+        let d = h_free[(i, i)];
+        if !d.is_finite() || d <= 0.0 {
+            return (false, None);
+        }
+        max_diag = max_diag.max(d);
+    }
+    if !max_diag.is_finite() || max_diag <= 0.0 {
+        return (false, None);
+    }
+
+    // Reject a decoupled flat coordinate whose FD diagonal has only tiny roundoff noise,
+    // while keeping well-posed multi-scale parameters (where exact curvature is strictly positive
+    // and dimensionless curvature `scale^2 * H_ii` is well above 1e-14).
+    for (i, &model_k) in free_model_idx.iter().enumerate() {
+        if h_free[(i, i)] <= 1e-12 * max_diag {
+            let mut e_i = vec![0.0; model.names.len()];
+            e_i[model_k] = 1.0;
+            let hv = crate::krylov::hvp(model, point, &e_i);
+            let exact_diag = hv[model_k];
+            let scale = point[model_k].abs().max(1.0);
+            if !exact_diag.is_finite()
+                || exact_diag <= 0.0
+                || exact_diag * scale * scale <= 1e-14
+            {
+                return (false, None);
+            }
+        }
+    }
+
+    // Diagonally equilibrate `eq = D h_free D` (unit diagonal, scale-invariant inertia).
+    let Some((d, eq)) = equilibrate_spd(h_free) else {
+        return (false, None);
+    };
+    let eig = eq.clone().symmetric_eigen();
+    let mut min_j = 0usize;
+    let mut min_ev_eq = f64::INFINITY;
+    for j in 0..m {
+        let ev = eig.eigenvalues[j];
+        if !ev.is_finite() {
+            return (false, None);
+        }
+        if ev < min_ev_eq {
+            min_ev_eq = ev;
+            min_j = j;
+        }
+    }
+    if min_ev_eq <= 1e-12 {
+        return (false, None);
+    }
+
+    // When the FD Hessian looks near-singular (`min_ev_eq < 1e-6`), verify both the exact analytic
+    // Hessian curvature and the exact Fisher/Gauss-Newton information along the weakest equilibrated
+    // eigenvector via one exact O(nnz) `directional_decomposition` pass. On a nonlinear flat manifold
+    // (such as `R1 * R2 = const` in `B4_flat`), a tiny Newton stopping residual `g != 0` leaves
+    // `O(g) ~ 1e-10` residual curvature even in the exact Hessian while the Fisher + constraint
+    // information `gn_rq` vanishes identically (`<= 1e-12`), preventing bogus finite errors (`EXT-16`).
+    if min_ev_eq < 1e-6 {
+        let mut v_full = vec![0.0; model.names.len()];
+        for (r, &model_k) in free_model_idx.iter().enumerate() {
+            v_full[model_k] = d[r] * eig.eigenvectors[(r, min_j)];
+        }
+        let decomp = crate::krylov::directional_decomposition(model, point, &v_full);
+        let exact_rq: f64 = free_model_idx
+            .iter()
+            .map(|&k| v_full[k] * decomp.hvp[k])
+            .sum();
+        let mut gn_rq = decomp.data_fisher_var;
+        for c in &model.constraints {
+            if model.is_constraint_ignored(c.index) {
+                continue;
+            }
+            let s = if point[c.index] >= model.gobs[c.index] {
+                c.sigma_up
+            } else {
+                c.sigma_down
+            };
+            if s > 0.0 {
+                let t = v_full[c.index] / s;
+                gn_rq += t * t;
+            }
+        }
+        for &k in &model.poisson {
+            if model.is_constraint_ignored(k) {
+                continue;
+            }
+            if point[k] > 0.0 && model.gobs[k] > 0.0 {
+                gn_rq += model.gobs[k] * (v_full[k] / point[k]).powi(2);
+            }
+        }
+        for b in 0..model.bins.len() {
+            if decomp.bb_active[b] || decomp.bb_pinned_zero[b] {
+                gn_rq += decomp.bb_dx[b] * decomp.bb_dx[b];
+            }
+        }
+        for (fc, &df) in model
+            .formula_constraints
+            .iter()
+            .zip(&decomp.fc_directional_derivs)
+        {
+            if fc.sigma > 0.0 {
+                let t = df / fc.sigma;
+                gn_rq += t * t;
+            }
+        }
+        if !exact_rq.is_finite()
+            || exact_rq <= 1e-12
+            || (exact_rq <= 1e-8 && gn_rq.is_finite() && gn_rq <= 1e-12)
+        {
+            return (false, None);
+        }
+    }
+
+    let min_piv = if has_extreme_diag_spread(h_free) {
+        1e-7
+    } else {
+        1e-6
+    };
+    let cov_opt = spd_equilibrated_inverse(h_free, min_piv).or_else(|| {
+        spd_equilibrated_inverse(h_free, 0.0).or_else(|| {
+            h_free.clone().try_inverse().filter(|cov| {
+                cov.iter().all(|v| v.is_finite()) && (0..m).all(|i| cov[(i, i)] >= 0.0)
+            })
+        })
+    });
+    match cov_opt {
+        Some(cov) => (true, Some(cov)),
+        None => (false, None),
+    }
+}
+
 /// Fit `model` with the parameters in `fixed` held at their values, from `start` (a full parameter vector; the
 /// model's initial values if `None`). Every step is reported through `log`.
 pub fn fit(
@@ -1121,117 +1266,76 @@ pub fn fit_with(
     log(&format!("  Newton: {steps} step(s), EDM {}", g(edm, 3)));
 
     let (nll, final_grad) = fg(&x);
+    let point = expand(&x);
     let h_finite = nll.is_finite() && h.iter().all(|v| v.is_finite());
-    // eigenvalues ascending, with their eigenvectors
-    let (eigenvalues, eigenvectors, smallest, free_is_pd, held, at_bound) = if h_finite {
+    // Eigenvalues ascending (of the full free-parameter Hessian, for diagnostics), plus
+    // consistent free-block (`!held`) positive-definiteness and covariance (`EXT-16` / `EXT-26`).
+    let (eigenvalues, eigenvectors, smallest, free_is_pd, covariance, errors, at_bound) = if h_finite {
         let eigen = h.clone().symmetric_eigen();
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by(|&a, &b| eigen.eigenvalues[a].total_cmp(&eigen.eigenvalues[b]));
         let eigenvalues: Vec<f64> = order.iter().map(|&i| eigen.eigenvalues[i]).collect();
         let eigenvectors = DMatrix::from_fn(n, n, |r, c| eigen.eigenvectors[(r, order[c])]);
         let smallest = eigenvalues.first().copied().unwrap_or(f64::NAN);
-        // positive definiteness is asked of the variables not held at a bound
         let held = held_at_bound(&x, &final_grad, &bounds);
-        let free_is_pd = if held.iter().all(|&b| b) {
-            true
-        } else if !held.iter().any(|&b| b) {
-            if has_extreme_diag_spread(&h) {
-                spd_equilibrated_inverse(&h, 1e-7).is_some()
-            } else {
-                smallest > 0.0
-            }
-        } else {
-            let h_free = submatrix(&h, &held.iter().map(|b| !b).collect::<Vec<_>>());
-            if has_extreme_diag_spread(&h_free) {
-                spd_equilibrated_inverse(&h_free, 1e-7).is_some()
-            } else {
-                h_free
-                    .symmetric_eigen()
-                    .eigenvalues
-                    .iter()
-                    .fold(f64::INFINITY, |a, &b| {
-                        if a.is_nan() || b.is_nan() {
-                            f64::NAN
-                        } else {
-                            a.min(b)
-                        }
-                    })
-                    > 0.0
-            }
-        };
         let at_bound: Vec<String> = (0..n)
             .filter(|&i| held[i])
             .map(|i| names[i].clone())
             .collect();
-        (eigenvalues, eigenvectors, smallest, free_is_pd, held, at_bound)
+        let free_idx: Vec<usize> = (0..n).filter(|&i| !held[i]).collect();
+        let free_model_idx: Vec<usize> = free_idx.iter().map(|&i| free[i]).collect();
+        // EXT-26: ALWAYS invert ONLY the free (`!held`) Hessian block whenever any parameter is
+        // held at an active bound (zeroing held rows/cols), matching Combine Hesse and `krylov-fit`
+        // regardless of whether unrelated bound-held parameters happen to have positive curvature.
+        let (free_is_pd, cov, errs) = if free_idx.is_empty() {
+            (true, DMatrix::zeros(n, n), vec![0.0; n])
+        } else {
+            let h_free = DMatrix::from_fn(free_idx.len(), free_idx.len(), |r, c| {
+                h[(free_idx[r], free_idx[c])]
+            });
+            let (is_pd, cov_free_opt) =
+                check_spd_and_invert_free(model, &point, &free_model_idx, &h_free);
+            match (is_pd, cov_free_opt) {
+                (true, Some(cov_free)) => {
+                    let mut cov = DMatrix::zeros(n, n);
+                    for (r, &i) in free_idx.iter().enumerate() {
+                        for (c, &j) in free_idx.iter().enumerate() {
+                            cov[(i, j)] = cov_free[(r, c)];
+                        }
+                    }
+                    let errs = (0..n).map(|i| cov[(i, i)].max(0.0).sqrt()).collect();
+                    (true, cov, errs)
+                }
+                _ => (
+                    false,
+                    DMatrix::from_element(n, n, f64::NAN),
+                    vec![f64::NAN; n],
+                ),
+            }
+        };
+        (
+            eigenvalues,
+            eigenvectors,
+            smallest,
+            free_is_pd,
+            cov,
+            errs,
+            at_bound,
+        )
     } else {
         (
             vec![f64::NAN; n],
             DMatrix::from_element(n, n, f64::NAN),
             f64::NAN,
             false,
-            vec![false; n],
+            DMatrix::from_element(n, n, f64::NAN),
+            vec![f64::NAN; n],
             Vec::new(),
         )
     };
 
     let converged =
         nll.is_finite() && edm.is_finite() && edm >= 0.0 && edm < tolerance && free_is_pd;
-    // Invert the full Hessian when it is strictly positive definite and invertible (preserving
-    // Minuit-compatible Hessian errors for positive-curvature boundary hits); otherwise invert
-    // only the free-variable (`!held`) block and fill boundary-active rows/cols with 0.0 so a
-    // zero-curvature bounded parameter never poisons free parameters with NaN (`EXT-16`).
-    let (covariance, errors) = if h_finite {
-        let full_cov = if has_extreme_diag_spread(&h) {
-            spd_equilibrated_inverse(&h, 1e-7)
-        } else if smallest > 0.0 {
-            spd_equilibrated_inverse(&h, 0.0).or_else(|| {
-                h.clone().try_inverse().filter(|cov| {
-                    cov.iter().all(|v| v.is_finite()) && (0..n).all(|i| cov[(i, i)] >= 0.0)
-                })
-            })
-        } else {
-            None
-        };
-        if let Some(cov) = full_cov {
-            let errors = (0..n).map(|i| cov[(i, i)].max(0.0).sqrt()).collect();
-            (cov, errors)
-        } else {
-            let free_idx: Vec<usize> = (0..n).filter(|&i| !held[i]).collect();
-            if free_idx.is_empty() {
-                (DMatrix::zeros(n, n), vec![0.0; n])
-            } else {
-                let h_free = DMatrix::from_fn(free_idx.len(), free_idx.len(), |r, c| {
-                    h[(free_idx[r], free_idx[c])]
-                });
-                let min_piv = if has_extreme_diag_spread(&h_free) {
-                    1e-7
-                } else {
-                    0.0
-                };
-                let cov_free_opt = spd_equilibrated_inverse(&h_free, min_piv).or_else(|| {
-                    h_free
-                        .try_inverse()
-                        .filter(|cov_free| cov_free.iter().all(|v| v.is_finite()))
-                });
-                match cov_free_opt {
-                    Some(cov_free) => {
-                        let mut cov = DMatrix::zeros(n, n);
-                        for (r, &i) in free_idx.iter().enumerate() {
-                            for (c, &j) in free_idx.iter().enumerate() {
-                                cov[(i, j)] = cov_free[(r, c)];
-                            }
-                        }
-                        let errors = (0..n).map(|i| cov[(i, i)].max(0.0).sqrt()).collect();
-                        (cov, errors)
-                    }
-                    _ => (DMatrix::from_element(n, n, f64::NAN), vec![f64::NAN; n]),
-                }
-            }
-        }
-    } else {
-        (DMatrix::from_element(n, n, f64::NAN), vec![f64::NAN; n])
-    };
     let mut message = if converged {
         "converged".to_string()
     } else if !nll.is_finite() {
@@ -1249,7 +1353,6 @@ pub fn fit_with(
         "  {message}; NLL {nll:.6}; smallest Hessian eigenvalue {}; {seconds:.1} s",
         g(smallest, 3)
     ));
-    let point = expand(&x);
     let warnings = model.warnings(&point);
     for w in &warnings {
         log(&format!("  WARNING: {w}"));
