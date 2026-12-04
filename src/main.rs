@@ -5,12 +5,12 @@
 //! combine-fit lint            <card> [--max-kappa 3]
 //! combine-fit validate        <card> [--json FILE] [--official-json FILE] [--print-level 1] [thresholds]
 //! combine-fit fit             <card> [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R] [--r-max R]
-//!                             [--fix r=0] [--freeze SEL] [--freeze-groups GRP] [--starts N] [--json out.json]
+//!                             [--fix r=0] [--freeze SEL] [--freeze-groups GRP] [--starts N] [--json out.json] [--provenance]
 //! combine-fit limits          <card> [<card> ...] [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R]
 //!                             [--qtilde 0|1] [--rule CLs|Pmu] [--signal-for-expected R] [--single-point R]
-//!                             [--json limits.json] [--blind] [--cl 0.95]
+//!                             [--json limits.json] [--provenance] [--blind] [--cl 0.95]
 //! combine-fit significance    <card> [<card> ...] [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R]
-//!                             [--uncapped] [--pvalue] [--null-signal R] [--expected [--expect-signal 1]] [--json out.json]
+//!                             [--uncapped] [--pvalue] [--null-signal R] [--expected [--expect-signal 1]] [--json out.json] [--provenance]
 //! combine-fit diagnostics     <card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R]
 //!                             [--toys 200] [--groups groups.toml] [--skip-sb] [--robust-hesse]
 //!                             [--freeze SEL] [--freeze-groups GRP] [--do95] [--init-from-bonly] [--save-norms] [--no-plots]
@@ -78,12 +78,12 @@ usage: combine-fit <command> <card> [options]
   combine-fit validate        <card> [--json FILE] [--official-json FILE] [--print-level 1] [--check-uncert-over 0.1]
                               [--report-sig-under 0.001] [--report-bin-err-over 2] [--max-kappa 3]
   combine-fit fit             <card> [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R] [--r-max R]
-                              [--fix r=0] [--freeze SEL] [--freeze-groups GRP] [--starts N] [--json out.json]
+                              [--fix r=0] [--freeze SEL] [--freeze-groups GRP] [--starts N] [--json out.json] [--provenance]
   combine-fit limits          <card> [<card> ...] [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R]
                               [--qtilde 0|1] [--rule CLs|Pmu] [--signal-for-expected R] [--single-point R]
-                              [--json limits.json] [--blind] [--cl 0.95]
+                              [--json limits.json] [--provenance] [--blind] [--cl 0.95]
   combine-fit significance    <card> [<card> ...] [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R]
-                              [--uncapped] [--pvalue] [--null-signal R] [--expected [--expect-signal 1]] [--json out.json]
+                              [--uncapped] [--pvalue] [--null-signal R] [--expected [--expect-signal 1]] [--json out.json] [--provenance]
   combine-fit combine         -M <method> <card> [combine's flags]   (also: a link to combine-fit named combine)
   combine-fit diagnostics     <card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R]
                               [--toys 200] [--groups groups.toml] [--skip-sb] [--robust-hesse]
@@ -139,10 +139,12 @@ usage: combine-fit <command> <card> [options]
   combine-fit html-report     <card> --out report.html [--mode report|datacard|covariance] [--title T] [--mass M]
   combine-fit prune-card      <card> [--out pruned.txt] [--min-lnn 0.005] [--drop-zero-bkg] [--csv OUT] [--json OUT]
   combine-fit quirks          [--json]   list all documented CMS Combine compatibility quirks (`combine --quirks strict|safe|list`)
+  combine-fit migrate         [--json]   print a CMS Combine -> combine-fit migration cheat-sheet (flags, quirks, native commands)
 
 options:
   -V, --version       print combine-fit version and exit
   --quirks list       list all documented CMS Combine quirks and exit
+  --provenance        fit, limits, significance: attach SHA-256 run provenance metadata to output/JSON
   --mass M            value of $MASS in shapes lines (default 120; also mass key for plot-gof)
   --model SPEC        built-in Combine PhysicsModel name (e.g. multiSignalModel, cVcF, interferenceModel, stxs_eft)
   --po OPT            physics option passed to --model (repeatable, as text2workspace --PO)
@@ -266,7 +268,7 @@ options:
   --csv FILE          prune-card: write tidy per-(channel, process) CSV table";
 
 /// The commands, and the options each takes: (name, takes a value).
-const COMMANDS: [(&str, &[(&str, bool)]); 39] = [
+const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
     ("summary", &[("--mass", true)]),
     ("lint", &[("--mass", true), ("--max-kappa", true)]),
     (
@@ -297,6 +299,7 @@ const COMMANDS: [(&str, &[(&str, bool)]); 39] = [
             ("--freeze-groups", true),
             ("--starts", true),
             ("--json", true),
+            ("--provenance", false),
         ],
     ),
     (
@@ -317,6 +320,7 @@ const COMMANDS: [(&str, &[(&str, bool)]); 39] = [
             ("--signal-for-expected", true),
             ("--single-point", true),
             ("--json", true),
+            ("--provenance", false),
         ],
     ),
     (
@@ -336,6 +340,7 @@ const COMMANDS: [(&str, &[(&str, bool)]); 39] = [
             ("--expected", false),
             ("--expect-signal", true),
             ("--json", true),
+            ("--provenance", false),
         ],
     ),
     (
@@ -765,6 +770,7 @@ const COMMANDS: [(&str, &[(&str, bool)]); 39] = [
         ],
     ),
     ("quirks", &[("--json", false)]),
+    ("migrate", &[("--json", false)]),
 ];
 
 /// The command line, read: the command, its positional arguments, its options (in order) and its flags.
@@ -862,7 +868,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         args.options.push((name, value));
     }
     let many = matches!(command.as_str(), "limits" | "significance" | "combine-cards");
-    let zero_ok = matches!(command.as_str(), "batch-script" | "quirks")
+    let zero_ok = matches!(command.as_str(), "batch-script" | "quirks" | "migrate")
         || (command == "hybrid-limits" && !args.all("--from-grid").is_empty());
     match (args.positional.len(), many, zero_ok) {
         (0, _, true) => {}
@@ -1159,6 +1165,7 @@ fn run(args: &Args) -> Result<u8, String> {
         "html-report" => html_report_cmd(args),
         "prune-card" => prune_card_cmd(args),
         "quirks" => quirks_cmd(args),
+        "migrate" => migrate_cmd(args),
         _ => fit(args),
     }
 }
@@ -1184,6 +1191,168 @@ fn quirks_cmd(args: &Args) -> Result<u8, String> {
         print!("{}", combine_fit::quirks::format_registry_table());
     }
     Ok(0)
+}
+
+/// `combine-fit migrate [--json]`: print a CMS Combine -> `combine-fit` migration cheat-sheet.
+fn migrate_cmd(args: &Args) -> Result<u8, String> {
+    const COMMAND_MAP: &[(&str, &str, &str)] = &[
+        (
+            "combine -M AsymptoticLimits card.txt [--run blind]",
+            "combine-fit limits card.txt [--blind] [--json limits.json] [--provenance]",
+            "Asymptotic CLs/Pmu limits (single or multi-card batch)",
+        ),
+        (
+            "combine -M Significance card.txt [-t -1 --expectSignal 1]",
+            "combine-fit significance card.txt [--expected --expect-signal 1] [--provenance]",
+            "Observed or expected profile-likelihood significance",
+        ),
+        (
+            "combine -M FitDiagnostics card.txt --saveShapes --saveWithUncertainties",
+            "combine-fit diagnostics card.txt --out diag/ [--toys 200] [--do95]",
+            "Pre/post-fit yields, pulls, z-scores, CSV, and stack plots in one command",
+        ),
+        (
+            "combineTool.py -M Impacts ... && plotImpacts.py ...",
+            "combine-fit impacts card.txt --out impacts/ [--expected]",
+            "Single-command impacts.json + impacts.pdf (no 3-step loop)",
+        ),
+        (
+            "combine -M MultiDimFit --algo grid --points 50 card.txt",
+            "combine-fit scan card.txt --points 50 [--breakdown syst] --json scan.json",
+            "1D 2*DeltaNLL profile scan + nuisance breakdown",
+        ),
+        (
+            "combine -M MultiDimFit --algo contour2d card.txt",
+            "combine-fit contour card.txt --pois r1,r2 --out c2d.pdf",
+            "2D 68%/95% CL contour + heatmap",
+        ),
+        (
+            "combine -M GoodnessOfFit --algo saturated|KS|AD -t 500 card.txt",
+            "combine-fit gof card.txt --algo saturated|ks|ad --toys 500 --json gof.json",
+            "Parallel GoF + CollectGoodnessOfFit JSON + plot",
+        ),
+        (
+            "combine -M HybridNew --LHCmode LHC-limits -T 2000 card.txt",
+            "combine-fit hybrid-limits card.txt --test-stat LHC --toys 2000 --json hl.json",
+            "Parallel deterministic HybridNew with grid merge",
+        ),
+        (
+            "combineCards.py ch1=a.txt ch2=b.txt > comb.txt",
+            "combine-fit combine-cards ch1=a.txt ch2=b.txt --out comb.txt",
+            "Combine datacards with PR #1238 unused-systematic pruning",
+        ),
+        (
+            "ValidateDatacards.py card.txt --jsonFile v.json",
+            "combine-fit validate card.txt --official-json v.json",
+            "All 11 ValidateDatacards checks + model diagnostics",
+        ),
+        (
+            "PostFitShapesFromWorkspace -w ws.root -f fitDiagnostics.root:fit_s -o out.root",
+            "combine-fit postfit-shapes card.txt --out out.root --covariance",
+            "Physical-edge TH1/TH2 shapes + exact Schur freeze",
+        ),
+        (
+            "text2workspace.py card.txt -P ... --PO ... -o ws.root",
+            "Not required: pass --model SPEC --po OPT directly to any command",
+            "Zero ROOT/CMSSW workspace build step",
+        ),
+    ];
+
+    const FLAG_MAP: &[(&str, &str)] = &[
+        ("--rMin / --rMax", "--r-min / --r-max (negative rMin supported)"),
+        ("-t -1 --expectSignal R", "--expected --expect-signal R"),
+        ("--run blind", "--blind"),
+        ("--freezeParameters SPEC", "--freeze SPEC (rgx{}, var{}, allConstrainedNuisances, prop_bin*)"),
+        ("--freezeNuisanceGroups G", "--freeze-groups G (supports ^grp complement & autoMCStats)"),
+        ("--physicsModel M --PO OPT", "--model M --po OPT (or --model-file spec.toml)"),
+        ("--channel-masks --setParameters mask_SR=1", "--mask SR (or --mask mask_SR=1)"),
+        ("-m MASS", "--mass MASS (default 120)"),
+        ("(new) --provenance", "Stamp SHA-256 input hash + version into fit/limits/significance JSON"),
+        ("(new) --quirks strict|safe|list", "Control Combine quirk reproduction in `combine-fit combine`"),
+    ];
+
+    if args.flag("--json") {
+        let payload = json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "drop_in_symlink": "ln -s \"$(which combine-fit)\" combine",
+            "quirk_modes": {
+                "strict": "Default in `combine-fit combine`: reproduces documented CMS Combine quirks and logs `[quirk Qxxx]` notices.",
+                "safe": "Statistically exact behavior in `combine-fit combine` (matches native `combine-fit <cmd>`).",
+                "list": "Print all 7 documented CMS Combine quirks (`combine-fit quirks` or `combine-fit --quirks list`)."
+            },
+            "commands": COMMAND_MAP.iter().map(|(c, n, d)| json!({
+                "combine": c,
+                "combine_fit": n,
+                "notes": d,
+            })).collect::<Vec<_>>(),
+            "flags": FLAG_MAP.iter().map(|(c, n)| json!({
+                "combine_flag": c,
+                "native_flag": n,
+            })).collect::<Vec<_>>(),
+            "performance_tips": [
+                "No CMSSW/ROOT startup or text2workspace.py step needed: pass text cards directly.",
+                "Multi-core rayon parallelism is automatic for impacts, scans, GoF, HybridNew, and discrete envelopes.",
+                "For >500 nuisances, use `combine-fit krylov-fit` and `combine-fit global-impacts --krylov`.",
+                "Use `combine-fit lint` and `combine-fit validate` before launching large toy or scan campaigns.",
+                "Pass `--provenance` on `fit`, `limits`, and `significance` to record SHA-256 input digests."
+            ],
+            "doc_path": "docs/MIGRATION_FROM_COMBINE.md",
+        });
+        let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+        println!("{text}");
+        return Ok(0);
+    }
+
+    println!("CMS Combine -> combine-fit Migration Cheat-Sheet (v{})\n", env!("CARGO_PKG_VERSION"));
+    println!("1. Drop-In Mode (zero script changes):");
+    println!("   ln -s \"$(which combine-fit)\" combine");
+    println!("   ./combine -M AsymptoticLimits card.txt -m 125");
+    println!("   (or run `combine-fit combine -M <Method> ...` directly)\n");
+
+    println!("2. Quirk Policy (`--quirks strict|safe|list`):");
+    println!("   - `combine-fit combine` defaults to `--quirks strict` (exact Combine parity + `[quirk Qxxx]` stderr notices).");
+    println!("   - Pass `--quirks safe` for statistically exact behavior (e.g., exact Pmu -2sigma=0, exact profile dof).");
+    println!("   - Native `combine-fit <subcommand>` commands always use statistically exact behavior.");
+    println!("   - Inspect all 7 documented quirks: `combine-fit quirks` (or `combine-fit --quirks list`).\n");
+
+    println!("3. Native Subcommand Equivalents:");
+    for (comb, native, notes) in COMMAND_MAP {
+        println!("   Combine:     {comb}");
+        println!("   combine-fit: {native}");
+        println!("                -> {notes}");
+    }
+    println!();
+
+    println!("4. Flag Mapping (Combine -> Native combine-fit):");
+    for (cflag, nflag) in FLAG_MAP {
+        println!("   {:<42} -> {}", cflag, nflag);
+    }
+    println!();
+
+    println!("5. Performance & Reproducibility Tips:");
+    println!("   - Skip text2workspace.py: pass datacards, --model/--po, or binary .root workspaces directly.");
+    println!("   - Check cards early with `combine-fit lint <card>` and `combine-fit validate <card>`.");
+    println!("   - Use `combine-fit krylov-fit` and `combine-fit global-impacts --krylov` on 1,000+ nuisance cards.");
+    println!("   - Stamp SHA-256 run provenance into JSON outputs with `--provenance` on `fit`, `limits`, `significance`.");
+    println!("   - Full side-by-side guide: docs/MIGRATION_FROM_COMBINE.md");
+    Ok(0)
+}
+
+/// Build a deterministic [`combine_fit::provenance::RunProvenance`] stamp for a native CLI command.
+fn build_cli_provenance(
+    command: &str,
+    input_path: &str,
+    mass: &str,
+    seed: Option<u64>,
+) -> Result<combine_fit::provenance::RunProvenance, String> {
+    let mut prov = combine_fit::provenance::RunProvenance::for_file(command, input_path)
+        .map_err(|e| e.to_string())?
+        .with_quirk_mode("native")
+        .with_extra("mass", mass);
+    if let Some(s) = seed {
+        prov = prov.with_seed(s);
+    }
+    Ok(prov)
 }
 
 /// Apply native `--model`, `--po`, `--model-file`, and `--mask` options onto `model`.
@@ -1458,6 +1627,19 @@ fn limits_or_significance(args: &Args) -> Result<u8, String> {
                 }
                 sig.to_json()
             };
+            let mut value = value;
+            if args.flag("--provenance") {
+                let prov = build_cli_provenance(&args.command, path, args.mass(), None)?;
+                if let Some(sha) = &prov.input_sha256 {
+                    println!("  provenance: {} {} sha256={sha}", prov.crate_name, prov.crate_version);
+                }
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert(
+                        "provenance".into(),
+                        serde_json::to_value(&prov).map_err(|e| e.to_string())?,
+                    );
+                }
+            }
             results.insert(key, value);
             continue;
         }
@@ -1515,6 +1697,19 @@ fn limits_or_significance(args: &Args) -> Result<u8, String> {
             }
             sig.to_json()
         };
+        let mut value = value;
+        if args.flag("--provenance") {
+            let prov = build_cli_provenance(&args.command, path, args.mass(), None)?;
+            if let Some(sha) = &prov.input_sha256 {
+                println!("  provenance: {} {} sha256={sha}", prov.crate_name, prov.crate_version);
+            }
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert(
+                    "provenance".into(),
+                    serde_json::to_value(&prov).map_err(|e| e.to_string())?,
+                );
+            }
+        }
         results.insert(key, value);
     }
     if let Some(path) = args.get("--json") {
@@ -4998,6 +5193,19 @@ fn fit(args: &Args) -> Result<u8, String> {
         "\nleast-constrained directions:\n{}",
         res.weakest_directions(3, 4)
     );
+    let provenance = if args.flag("--provenance") {
+        let seed = (starts > 0).then_some(1u64);
+        let mut prov = build_cli_provenance("fit", args.card(), args.mass(), seed)?;
+        if starts > 0 {
+            prov = prov.with_extra("starts", starts.to_string());
+        }
+        if let Some(sha) = &prov.input_sha256 {
+            println!("provenance: {} {} sha256={sha}", prov.crate_name, prov.crate_version);
+        }
+        Some(prov)
+    } else {
+        None
+    };
     if let Some(path) = args.get("--json") {
         let mut parameters = Map::new();
         for (i, name) in res.names.iter().enumerate() {
@@ -5011,11 +5219,23 @@ fn fit(args: &Args) -> Result<u8, String> {
         let covariance: Vec<Vec<f64>> = (0..n)
             .map(|r| (0..n).map(|c| res.covariance[(r, c)]).collect())
             .collect();
-        let out = json!({
-            "card": args.card(), "fixed": fixed, "converged": res.converged, "message": res.message,
-            "nll": res.nll, "edm": res.edm, "warnings": res.warnings, "parameters": parameters, "covariance": covariance,
-        });
-        write_json(Path::new(path), &out)?;
+        let mut out_map = Map::new();
+        out_map.insert("card".into(), json!(args.card()));
+        out_map.insert("fixed".into(), Value::Object(fixed));
+        out_map.insert("converged".into(), json!(res.converged));
+        out_map.insert("message".into(), json!(res.message));
+        out_map.insert("nll".into(), json!(res.nll));
+        out_map.insert("edm".into(), json!(res.edm));
+        out_map.insert("warnings".into(), json!(res.warnings));
+        out_map.insert("parameters".into(), Value::Object(parameters));
+        out_map.insert("covariance".into(), json!(covariance));
+        if let Some(prov) = &provenance {
+            out_map.insert(
+                "provenance".into(),
+                serde_json::to_value(prov).map_err(|e| e.to_string())?,
+            );
+        }
+        write_json(Path::new(path), &Value::Object(out_map))?;
         println!("\nwrote {path}");
     }
     Ok(if res.converged { 0 } else { 2 })
@@ -5195,5 +5415,10 @@ mod tests {
         assert!(parse_args(&argv("prune-card a.txt --out p.txt --min-lnn 0.01 --drop-zero-bkg --csv t.csv --json t.json")).is_ok());
         assert!(parse_args(&argv("quirks")).is_ok());
         assert!(parse_args(&argv("quirks --json")).is_ok());
+        assert!(parse_args(&argv("migrate")).is_ok());
+        assert!(parse_args(&argv("migrate --json")).is_ok());
+        assert!(parse_args(&argv("fit a.txt --provenance --json f.json")).is_ok());
+        assert!(parse_args(&argv("limits a.txt --provenance --json l.json")).is_ok());
+        assert!(parse_args(&argv("significance a.txt --provenance --json s.json")).is_ok());
     }
 }

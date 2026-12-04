@@ -269,6 +269,22 @@ impl Expanded {
     }
 }
 
+/// Internal structured error for [`Reader::get`] so callers distinguish a missing shapes file
+/// from corrupt ROOT payloads or unsupported shapes without matching error-message substrings.
+#[derive(Debug, Clone)]
+enum ShapeReadError {
+    NotFound(String),
+    Other(String),
+}
+
+impl ShapeReadError {
+    fn into_string(self) -> String {
+        match self {
+            ShapeReadError::NotFound(msg) | ShapeReadError::Other(msg) => msg,
+        }
+    }
+}
+
 /// Opens each shapes file once and fetches 1D or 2D histograms.
 struct Reader<'c> {
     rules: HashMap<(&'c str, &'c str), &'c ShapesLine>,
@@ -280,7 +296,7 @@ struct Reader<'c> {
 
 impl Reader<'_> {
     /// The rule's histogram with `$SYSTEMATIC` filled: `Ok(None)` when absent (or FAKE).
-    fn get(&mut self, process: &str, channel: &str, syst: Option<&str>) -> Result<Option<ReadHist>, String> {
+    fn get(&mut self, process: &str, channel: &str, syst: Option<&str>) -> Result<Option<ReadHist>, ShapeReadError> {
         let found = [(process, channel), ("*", channel), (process, "*"), ("*", "*")].iter().find_map(|k| self.rules.get(k).copied());
         let Some(line) = found else { return Ok(None) };
         if line.file == "FAKE" {
@@ -304,7 +320,17 @@ impl Reader<'_> {
                 (self.log)(&format!("  reading histograms from {}", path.display()));
                 let file = LocalFile::open(&path)
                     .and_then(RootFile::open)
-                    .map_err(|err| format!("{}: {err}", path.display()))?;
+                    .map_err(|err| {
+                        let msg = format!("{}: {err}", path.display());
+                        match &err {
+                            hep_root::Error::Io(io_err)
+                                if io_err.kind() == std::io::ErrorKind::NotFound =>
+                            {
+                                ShapeReadError::NotFound(msg)
+                            }
+                            _ => ShapeReadError::Other(msg),
+                        }
+                    })?;
                 e.insert(Opened {
                     file,
                     directories: HashMap::new(),
@@ -313,20 +339,27 @@ impl Reader<'_> {
         };
         let key = name(&template, process, channel, &self.mass);
         if key.contains(':') {
-            return Err(format!("{key}: shapes from a RooWorkspace are not supported yet"));
+            return Err(ShapeReadError::Other(format!(
+                "{key}: shapes from a RooWorkspace are not supported yet"
+            )));
         }
         let (dir, hist) = key.trim_matches('/').rsplit_once('/').unwrap_or(("", key.trim_matches('/')));
         if !opened.directories.contains_key(dir) {
             let keys = match opened.file.directory_keys_at(dir) {
                 Ok(keys) => latest_cycles(&keys).into_iter().map(|k| (k.name.clone(), k.clone())).collect(),
                 Err(hep_root::Error::KeyNotFound(_)) => HashMap::new(),
-                Err(e) => return Err(format!("{}:{dir}: {e}", path.display())),
+                Err(e) => return Err(ShapeReadError::Other(format!("{}:{dir}: {e}", path.display()))),
             };
             opened.directories.insert(dir.to_string(), keys);
         }
         let Some(k) = opened.directories[dir].get(hist) else { return Ok(None) };
-        let h = opened.file.any_histogram(k).map_err(|e| format!("{}:{key}: {e}", path.display()))?;
-        Ok(Some(extract_histogram(h, &path, &key)?))
+        let h = opened
+            .file
+            .any_histogram(k)
+            .map_err(|e| ShapeReadError::Other(format!("{}:{key}: {e}", path.display())))?;
+        extract_histogram(h, &path, &key)
+            .map(Some)
+            .map_err(ShapeReadError::Other)
     }
 }
 
@@ -347,8 +380,10 @@ pub fn read_bin_edges(card: &Datacard, mass: &str) -> Result<Vec<(String, BinEdg
     let mut out = Vec::with_capacity(card.bins.len());
     for ch in &card.bins {
         let mut found: Option<BinEdges> = None;
-        if let Ok(Some(h)) = reader.get("data_obs", ch, None) {
-            found = Some(h.edges);
+        match reader.get("data_obs", ch, None) {
+            Ok(Some(h)) => found = Some(h.edges),
+            Ok(None) | Err(ShapeReadError::NotFound(_)) => {}
+            Err(e) => return Err(e.into_string()),
         }
         if found.is_none() {
             for (b, p) in &card.cells {
@@ -359,8 +394,8 @@ pub fn read_bin_edges(card: &Datacard, mass: &str) -> Result<Vec<(String, BinEdg
                             break;
                         }
                         Ok(None) => continue,
-                        Err(e) if e.contains("No such file") => break,
-                        Err(e) => return Err(e),
+                        Err(ShapeReadError::NotFound(_)) => break,
+                        Err(e) => return Err(e.into_string()),
                     }
                 }
             }
@@ -399,11 +434,11 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
     for (b, p) in &card.cells {
         match reader.get(p, b, None) {
             Ok(h) => nominal.push(h),
-            Err(e) if !needed && e.contains("No such file") => {
+            Err(ShapeReadError::NotFound(e)) if !needed => {
                 log(&format!("  {e}: treating the card as counting"));
                 return Ok(None);
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into_string()),
         }
     }
     let mut width_map: HashMap<&str, usize> = HashMap::new();
@@ -436,7 +471,9 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
     // the new bins and observation
     let (mut bins, mut observation, mut channel_of) = (Vec::new(), Vec::new(), Vec::new());
     for (j, ch) in card.bins.iter().enumerate() {
-        let data = reader.get("data_obs", ch, None)?;
+        let data = reader
+            .get("data_obs", ch, None)
+            .map_err(ShapeReadError::into_string)?;
         if let Some(d) = &data {
             if (widths[j] > 1 || card.observation[j] < 0.0) && d.values.len() != widths[j] {
                 return Err(format!("channel {ch}: data_obs has {} bins, its templates {}", d.values.len(), widths[j]));
@@ -577,8 +614,12 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
                 .map(String::as_str)
                 .unwrap_or(syst.name.as_str());
             let (mut up, mut down) = (
-                reader.get(p, ch, Some(&format!("{hist_syst}Up")))?,
-                reader.get(p, ch, Some(&format!("{hist_syst}Down")))?,
+                reader
+                    .get(p, ch, Some(&format!("{hist_syst}Up")))
+                    .map_err(ShapeReadError::into_string)?,
+                reader
+                    .get(p, ch, Some(&format!("{hist_syst}Down")))
+                    .map_err(ShapeReadError::into_string)?,
             );
             if card.flipped_shapes.contains(&(syst.name.clone(), ch.clone(), p.clone())) {
                 std::mem::swap(&mut up, &mut down);

@@ -3,28 +3,34 @@
 //! Kept in a standalone package (`bindings/python/`) so the core `combine-fit` crate remains
 //! 100% `#![forbid(unsafe_code)]` with zero Python/C FFI coupling.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyNotImplementedError, PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyType};
 
+use ::combine_fit::api::{
+    asymptotic_limits as rust_api_limits, fit as rust_api_fit, load_binned as rust_load_binned,
+    profile_scan as rust_api_profile_scan, significance as rust_api_significance, to_json_pretty,
+    ApiLimitRule, BinnedModel, FitOptions, LimitsConfig, ScanConfig, SignificanceConfig,
+};
 use ::combine_fit::cards::tools::{
     apply_rebin_map as rust_apply_rebin_map, auto_rebin_histogram as rust_auto_rebin,
     card_to_csv, card_to_records_json, prune_uncertainties, AutoRebinOptions, MergeDirection,
     PruneOptions, RebinnedHistogram,
 };
-use ::combine_fit::datacard::{self, Datacard};
 use ::combine_fit::discrete::{
     profile_envelope_1d, run_bias_study, BiasStudyConfig, DiscreteModel, EnvelopeStrategy,
 };
+use ::combine_fit::error::CombineError;
 use ::combine_fit::fit::{fit as rust_fit, FitResult};
 use ::combine_fit::html_viewer::{render_covariance_viewer_html, render_datacard_viewer_html};
 use ::combine_fit::impacts::impacts as rust_impacts;
 use ::combine_fit::model::Model;
 use ::combine_fit::multidim::{multi_dim_fit, MultiDimAlgo, MultiDimOptions};
 use ::combine_fit::parametric::fit_parametric;
+use ::combine_fit::provenance::sha256_file;
 use ::combine_fit::stats::{
     limits_with, significance_with, LimitRule, LimitsOptions, SignificanceOptions, QUANTILES,
 };
@@ -33,8 +39,32 @@ use ::combine_fit::workspace::{
     RooWorkspaceGraph,
 };
 
-fn to_py_runtime_err(msg: String) -> PyErr {
-    PyRuntimeError::new_err(msg)
+/// Map structured [`CombineError`] kinds to idiomatic Python exception classes.
+fn combine_err_to_py(err: CombineError) -> PyErr {
+    let msg = err.to_string();
+    match err {
+        CombineError::Io { .. } => PyOSError::new_err(msg),
+        CombineError::UnknownName { .. } | CombineError::Cli(_) | CombineError::Schema(_) => {
+            PyValueError::new_err(msg)
+        }
+        CombineError::Unsupported(_) => PyNotImplementedError::new_err(msg),
+        CombineError::Numerical(_)
+        | CombineError::RootData(_)
+        | CombineError::Datacard(_)
+        | CombineError::Other(_) => PyRuntimeError::new_err(msg),
+        _ => PyRuntimeError::new_err(msg),
+    }
+}
+
+/// Classify legacy internal `String` errors into structured [`CombineError`] variants before
+/// converting to Python exceptions.
+fn legacy_err_to_py(msg: String) -> PyErr {
+    combine_err_to_py(CombineError::classify(msg))
+}
+
+/// Convert a JSON string produced by `combine_fit::api` into a native Python dict/value via stdlib `json.loads`.
+fn json_str_to_py<'py>(py: Python<'py>, json_text: &str) -> PyResult<Bound<'py, PyAny>> {
+    py.import("json")?.call_method1("loads", (json_text,))
 }
 
 fn parse_fixed(fixed: Option<HashMap<String, f64>>) -> Vec<(String, f64)> {
@@ -45,6 +75,13 @@ fn parse_fixed(fixed: Option<HashMap<String, f64>>) -> Vec<(String, f64)> {
             pairs
         }
         None => Vec::new(),
+    }
+}
+
+fn parse_fixed_btree(fixed: Option<HashMap<String, f64>>) -> BTreeMap<String, f64> {
+    match fixed {
+        Some(map) => map.into_iter().collect(),
+        None => BTreeMap::new(),
     }
 }
 
@@ -227,8 +264,7 @@ impl PyFitResult {
 #[pyclass(name = "Model")]
 #[derive(Clone)]
 pub struct PyModel {
-    card: Datacard,
-    model: Model,
+    inner: BinnedModel,
 }
 
 #[pymethods]
@@ -239,10 +275,10 @@ impl PyModel {
     fn load(_cls: &Bound<'_, PyType>, py: Python<'_>, path: &str, mass: &str) -> PyResult<Self> {
         let path_owned = path.to_string();
         let mass_owned = mass.to_string();
-        let (card, model) = py
-            .detach(move || ::combine_fit::load(&path_owned, &mass_owned, &::combine_fit::quiet))
-            .map_err(to_py_runtime_err)?;
-        Ok(Self { card, model })
+        let inner = py
+            .detach(move || rust_load_binned(&path_owned, &mass_owned))
+            .map_err(combine_err_to_py)?;
+        Ok(Self { inner })
     }
 
     /// Parse an in-memory CMS Combine datacard string and build its counting likelihood model.
@@ -256,24 +292,28 @@ impl PyModel {
     ) -> PyResult<Self> {
         let text_owned = text.to_string();
         let name_owned = name.to_string();
-        let (card, model) = py
-            .detach(move || -> Result<(Datacard, Model), String> {
-                let card = datacard::parse(&name_owned, &text_owned).map_err(|e| e.to_string())?;
-                let model = Model::new(&card, None)?;
-                Ok((card, model))
-            })
-            .map_err(to_py_runtime_err)?;
-        Ok(Self { card, model })
+        let inner = py
+            .detach(move || BinnedModel::from_text(&name_owned, &text_owned))
+            .map_err(combine_err_to_py)?;
+        Ok(Self { inner })
     }
 
     /// Run a maximum-likelihood fit, optionally fixing parameters given as `{name: value}`.
     #[pyo3(signature = (fixed = None))]
     fn fit(&self, py: Python<'_>, fixed: Option<HashMap<String, f64>>) -> PyResult<PyFitResult> {
         let fixed_vec = parse_fixed(fixed);
-        let model = &self.model;
+        let model = self.inner.inner();
+        for (name, _) in &fixed_vec {
+            if !model.names.iter().any(|n| n == name) {
+                return Err(combine_err_to_py(CombineError::unknown_name(
+                    "parameter",
+                    name,
+                )));
+            }
+        }
         let res = py
             .detach(move || rust_fit(model, &fixed_vec, None, &::combine_fit::quiet))
-            .map_err(to_py_runtime_err)?;
+            .map_err(legacy_err_to_py)?;
         Ok(PyFitResult { inner: res })
     }
 
@@ -303,10 +343,10 @@ impl PyModel {
             rule: limit_rule,
             ..LimitsOptions::default()
         };
-        let model = &self.model;
+        let model = self.inner.inner();
         let lim = py
             .detach(move || limits_with(model, &opts, &::combine_fit::quiet))
-            .map_err(to_py_runtime_err)?;
+            .map_err(legacy_err_to_py)?;
 
         let d = PyDict::new(py);
         for (i, &(label, _)) in QUANTILES.iter().enumerate() {
@@ -337,10 +377,10 @@ impl PyModel {
             signal_for_significance,
             ..SignificanceOptions::default()
         };
-        let model = &self.model;
+        let model = self.inner.inner();
         let sig = py
             .detach(move || significance_with(model, &opts, &::combine_fit::quiet))
-            .map_err(to_py_runtime_err)?;
+            .map_err(legacy_err_to_py)?;
 
         let d = PyDict::new(py);
         d.set_item("significance", sig.significance)?;
@@ -362,11 +402,11 @@ impl PyModel {
         nuisances: Option<Vec<String>>,
         expect_signal: Option<f64>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let mut model = self.model.clone();
+        let mut model = self.inner.inner().clone();
         if let Some(poi_name) = poi {
             let Some(idx) = model.names.iter().position(|n| n == poi_name) else {
-                return Err(PyValueError::new_err(format!(
-                    "unknown POI '{poi_name}'"
+                return Err(combine_err_to_py(CombineError::unknown_name(
+                    "poi", poi_name,
                 )));
             };
             model.poi = poi_name.to_string();
@@ -376,9 +416,16 @@ impl PyModel {
             model.pois.insert(0, idx);
         }
         let nuis_list = nuisances.unwrap_or_default();
+        for n in &nuis_list {
+            if !model.names.iter().any(|name| name == n) {
+                return Err(combine_err_to_py(CombineError::unknown_name("nuisance", n)));
+            }
+        }
         let imp = py
-            .detach(move || rust_impacts(&model, r_min, &nuis_list, expect_signal, &::combine_fit::quiet))
-            .map_err(to_py_runtime_err)?;
+            .detach(move || {
+                rust_impacts(&model, r_min, &nuis_list, expect_signal, &::combine_fit::quiet)
+            })
+            .map_err(legacy_err_to_py)?;
 
         let d = PyDict::new(py);
         d.set_item("poi", &imp.poi)?;
@@ -400,6 +447,37 @@ impl PyModel {
         Ok(d)
     }
 
+    /// Compute a 1D profiled `2 * Delta NLL` scan on `poi` (default: primary POI), releasing the GIL.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (poi = None, points = 25, r_min = None, r_max = None, align_edges = true, fast_scan = false))]
+    fn profile_scan<'py>(
+        &self,
+        py: Python<'py>,
+        poi: Option<String>,
+        points: usize,
+        r_min: Option<f64>,
+        r_max: Option<f64>,
+        align_edges: bool,
+        fast_scan: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let cfg = ScanConfig {
+            poi,
+            points,
+            r_min,
+            r_max,
+            align_edges,
+            fast_scan,
+        };
+        let bm = &self.inner;
+        let json_str = py
+            .detach(move || {
+                let summary = rust_api_profile_scan(bm, &cfg)?;
+                to_json_pretty(&summary)
+            })
+            .map_err(combine_err_to_py)?;
+        json_str_to_py(py, &json_str)
+    }
+
     /// Compute 1D profile-likelihood 68% (and optional 95%) intervals (`MultiDimFit --algo singles`).
     #[pyo3(signature = (pois = None, do_95 = false, float_other_pois = false))]
     fn multidim_singles<'py>(
@@ -416,10 +494,10 @@ impl PyModel {
             float_other_pois,
             ..MultiDimOptions::default()
         };
-        let model = &self.model;
+        let model = self.inner.inner();
         let res = py
             .detach(move || multi_dim_fit(model, &opts, &::combine_fit::quiet))
-            .map_err(to_py_runtime_err)?;
+            .map_err(legacy_err_to_py)?;
 
         let d = PyDict::new(py);
         d.set_item("poi_names", res.poi_names.clone())?;
@@ -448,58 +526,54 @@ impl PyModel {
 
     /// Multi-line human-readable datacard and model summary.
     fn summary(&self) -> String {
-        format!(
-            "{}\n  model: {} parameters ({} POIs: {}), {} bins",
-            self.card.summary(),
-            self.model.names.len(),
-            self.model.pois.len(),
-            self.pois().join(", "),
-            self.model.bins.len(),
-        )
+        self.inner.summary()
     }
 
     /// All model parameter names.
     #[getter]
     fn names(&self) -> Vec<String> {
-        self.model.names.clone()
+        self.inner.parameter_names().to_vec()
     }
 
     /// Active Parameter of Interest (POI) names.
     #[getter]
     fn pois(&self) -> Vec<String> {
-        self.model
-            .pois
-            .iter()
-            .filter_map(|&idx| self.model.names.get(idx).cloned())
-            .collect()
+        self.inner.pois()
     }
 
     /// Channel/bin names in model order.
     #[getter]
     fn bins(&self) -> Vec<String> {
-        self.model.bins.clone()
+        self.inner.bins().to_vec()
+    }
+
+    /// SHA-256 provenance digest of the source datacard bytes, when available.
+    #[getter]
+    fn sha256(&self) -> Option<String> {
+        self.inner.source_sha256().map(String::from)
     }
 
     /// Render a standalone, zero-CDN offline HTML5 datacard inspector for this model.
     #[pyo3(signature = (title = "Datacard Inspector"))]
     fn datacard_html(&self, title: &str) -> String {
-        render_datacard_viewer_html(&self.card, Some(&self.model), title)
+        render_datacard_viewer_html(self.inner.card(), Some(self.inner.inner()), title)
     }
 
     /// Export the datacard as a tidy one-row-per-`(channel, process)` CSV string.
     fn to_csv(&self) -> String {
-        card_to_csv(&self.card)
+        card_to_csv(self.inner.card())
     }
 
     /// Export the datacard as a tidy JSON array of `(channel, process)` records.
     fn to_records_json(&self) -> String {
-        card_to_records_json(&self.card)
+        card_to_records_json(self.inner.card())
     }
 
     /// Prune small `lnN` uncertainties and optional zero-rate backgrounds, returning `(pruned_model, summary)`.
     #[pyo3(signature = (min_lnn_effect = 0.005, drop_empty_systematics = true, drop_zero_rate_backgrounds = false, min_rate = 0.0))]
     fn prune(
         &self,
+        py: Python<'_>,
         min_lnn_effect: f64,
         drop_empty_systematics: bool,
         drop_zero_rate_backgrounds: bool,
@@ -512,24 +586,31 @@ impl PyModel {
             min_rate,
             ..PruneOptions::default()
         };
-        let (pruned_card, report) = prune_uncertainties(&self.card, &opts);
-        let pruned_model = Model::new(&pruned_card, None).map_err(to_py_runtime_err)?;
-        Ok((
-            Self {
-                card: pruned_card,
-                model: pruned_model,
-            },
-            report.summary(),
-        ))
+        let card = self.inner.card().clone();
+        let src_path = self.inner.source_path().map(String::from);
+        let src_sha = self.inner.source_sha256().map(String::from);
+        let mass = self.inner.mass().to_string();
+        let (pruned_binned, summary) = py
+            .detach(move || -> Result<(BinnedModel, String), CombineError> {
+                let (pruned_card, report) = prune_uncertainties(&card, &opts);
+                let pruned_model =
+                    Model::new(&pruned_card, None).map_err(CombineError::classify)?;
+                Ok((
+                    BinnedModel::from_parts(pruned_card, pruned_model, src_path, src_sha, mass),
+                    report.summary(),
+                ))
+            })
+            .map_err(combine_err_to_py)?;
+        Ok((Self { inner: pruned_binned }, summary))
     }
 
     fn __repr__(&self) -> String {
         format!(
             "Model(path={:?}, bins={}, params={}, pois={:?})",
-            self.card.path,
-            self.model.bins.len(),
-            self.model.names.len(),
-            self.pois(),
+            self.inner.card().path,
+            self.inner.n_bins(),
+            self.inner.n_parameters(),
+            self.inner.pois(),
         )
     }
 }
@@ -560,8 +641,13 @@ impl PyWorkspace {
         let path_owned = path.to_string();
         let ws_owned = ws_name.map(String::from);
         let graph = py
-            .detach(move || load_workspace_any(Path::new(&path_owned), ws_owned.as_deref()))
-            .map_err(to_py_runtime_err)?;
+            .detach(move || -> Result<RooWorkspaceGraph, CombineError> {
+                let p = Path::new(&path_owned);
+                // Verify file readability first so missing paths map to OSError.
+                let _ = sha256_file(p)?;
+                load_workspace_any(p, ws_owned.as_deref()).map_err(CombineError::classify)
+            })
+            .map_err(combine_err_to_py)?;
         Ok(Self { graph })
     }
 
@@ -572,7 +658,7 @@ impl PyWorkspace {
 
     /// Export this workspace as lossless pretty-printed HS3 `v0.2` JSON.
     fn export_hs3_json(&self) -> PyResult<String> {
-        export_hs3_json(&self.graph).map_err(to_py_runtime_err)
+        export_hs3_json(&self.graph).map_err(legacy_err_to_py)
     }
 
     /// Compile and run an unbinned/binned/hybrid parametric maximum-likelihood fit.
@@ -596,11 +682,17 @@ impl PyWorkspace {
         let fixed_vec = parse_fixed(fixed);
         let graph = &self.graph;
         let res = py
-            .detach(move || -> Result<FitResult, String> {
-                let compiled = compile_workspace(graph, &opts)?;
+            .detach(move || -> Result<FitResult, CombineError> {
+                let compiled = compile_workspace(graph, &opts).map_err(CombineError::classify)?;
+                for (name, _) in &fixed_vec {
+                    if compiled.model.index(name).is_none() {
+                        return Err(CombineError::unknown_name("parameter", name));
+                    }
+                }
                 fit_parametric(&compiled.model, &fixed_vec, None, &::combine_fit::quiet)
+                    .map_err(CombineError::classify)
             })
-            .map_err(to_py_runtime_err)?;
+            .map_err(combine_err_to_py)?;
         Ok(PyFitResult { inner: res })
     }
 
@@ -633,27 +725,27 @@ impl PyWorkspace {
         let graph = &self.graph;
 
         let env = py
-            .detach(move || -> Result<::combine_fit::discrete::EnvelopeScanResult, String> {
-                let compiled = compile_workspace(graph, &opts)?;
+            .detach(move || -> Result<::combine_fit::discrete::EnvelopeScanResult, CombineError> {
+                let compiled = compile_workspace(graph, &opts).map_err(CombineError::classify)?;
                 if !compiled.has_multipdf() {
-                    return Err(
+                    return Err(CombineError::Unsupported(
                         "workspace has no RooMultiPdf discrete slots for envelope_scan".into(),
-                    );
+                    ));
                 }
-                let dm = DiscreteModel::from_compiled(&compiled)?;
+                let dm = DiscreteModel::from_compiled(&compiled).map_err(CombineError::classify)?;
                 let poi_idx = match &poi {
                     Some(name) => dm
                         .base
                         .index(name)
-                        .ok_or_else(|| format!("unknown POI '{name}'"))?,
-                    None => dm.base.primary_poi()?,
+                        .ok_or_else(|| CombineError::unknown_name("poi", name))?,
+                    None => dm.base.primary_poi().map_err(CombineError::classify)?,
                 };
                 let poi_name = dm
                     .base
                     .names
                     .get(poi_idx)
                     .cloned()
-                    .ok_or_else(|| "invalid POI index".to_string())?;
+                    .ok_or_else(|| CombineError::Schema("invalid POI index".to_string()))?;
                 let scan_pts = match points {
                     Some(p) if !p.is_empty() => p,
                     _ => {
@@ -671,9 +763,17 @@ impl PyWorkspace {
                             .collect()
                     }
                 };
-                profile_envelope_1d(&dm, &poi_name, &scan_pts, &fixed_vec, strat, &::combine_fit::quiet)
+                profile_envelope_1d(
+                    &dm,
+                    &poi_name,
+                    &scan_pts,
+                    &fixed_vec,
+                    strat,
+                    &::combine_fit::quiet,
+                )
+                .map_err(CombineError::classify)
             })
-            .map_err(to_py_runtime_err)?;
+            .map_err(combine_err_to_py)?;
 
         let d = PyDict::new(py);
         d.set_item("poi", &env.poi)?;
@@ -738,15 +838,17 @@ impl PyWorkspace {
         let graph = &self.graph;
 
         let res = py
-            .detach(move || -> Result<::combine_fit::discrete::BiasStudyResult, String> {
-                let compiled = compile_workspace(graph, &opts)?;
+            .detach(move || -> Result<::combine_fit::discrete::BiasStudyResult, CombineError> {
+                let compiled = compile_workspace(graph, &opts).map_err(CombineError::classify)?;
                 if !compiled.has_multipdf() {
-                    return Err("workspace has no RooMultiPdf discrete slots for bias_study".into());
+                    return Err(CombineError::Unsupported(
+                        "workspace has no RooMultiPdf discrete slots for bias_study".into(),
+                    ));
                 }
-                let dm = DiscreteModel::from_compiled(&compiled)?;
-                run_bias_study(&dm, &cfg, &::combine_fit::quiet)
+                let dm = DiscreteModel::from_compiled(&compiled).map_err(CombineError::classify)?;
+                run_bias_study(&dm, &cfg, &::combine_fit::quiet).map_err(CombineError::classify)
             })
-            .map_err(to_py_runtime_err)?;
+            .map_err(combine_err_to_py)?;
 
         let d = PyDict::new(py);
         d.set_item("poi", &res.poi)?;
@@ -787,7 +889,7 @@ impl PyWorkspace {
 }
 
 // ============================================================================
-// Top-Level Module Functions
+// Top-Level Module Functions & `combine_fit::api` Facade Helpers
 // ============================================================================
 
 /// Load any supported workspace file (`.root` `RooWorkspace`, `.toml`, `.json`, or HS3 `.hs3`).
@@ -797,9 +899,129 @@ fn load_workspace(py: Python<'_>, path: &str, ws_name: Option<&str>) -> PyResult
     let path_owned = path.to_string();
     let ws_owned = ws_name.map(String::from);
     let graph = py
-        .detach(move || load_workspace_any(Path::new(&path_owned), ws_owned.as_deref()))
-        .map_err(to_py_runtime_err)?;
+        .detach(move || -> Result<RooWorkspaceGraph, CombineError> {
+            let p = Path::new(&path_owned);
+            let _ = sha256_file(p)?;
+            load_workspace_any(p, ws_owned.as_deref()).map_err(CombineError::classify)
+        })
+        .map_err(combine_err_to_py)?;
     Ok(PyWorkspace { graph })
+}
+
+/// Run a maximum-likelihood fit via `combine_fit::api` and return a structured dict with provenance.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (path, mass = "120", fixed = None, r_min = None, r_max = None, starts = 0, seed = 1, include_covariance = true))]
+fn api_fit<'py>(
+    py: Python<'py>,
+    path: &str,
+    mass: &str,
+    fixed: Option<HashMap<String, f64>>,
+    r_min: Option<f64>,
+    r_max: Option<f64>,
+    starts: usize,
+    seed: u64,
+    include_covariance: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let path_owned = path.to_string();
+    let mass_owned = mass.to_string();
+    let opts = FitOptions {
+        fixed: parse_fixed_btree(fixed),
+        r_min,
+        r_max,
+        starts,
+        seed,
+        include_covariance,
+    };
+    let json_str = py
+        .detach(move || -> Result<String, CombineError> {
+            let model = rust_load_binned(&path_owned, &mass_owned)?;
+            let summary = rust_api_fit(&model, &opts)?;
+            to_json_pretty(&summary)
+        })
+        .map_err(combine_err_to_py)?;
+    json_str_to_py(py, &json_str)
+}
+
+/// Compute asymptotic CLs/Pmu upper limits via `combine_fit::api` and return a structured dict with provenance.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (path, mass = "120", cl = 0.95, qtilde = true, rule = "CLs", blind = false, expected_only = false, observed_only = false, signal_for_expected = 0.0, r_min = None))]
+fn api_limits<'py>(
+    py: Python<'py>,
+    path: &str,
+    mass: &str,
+    cl: f64,
+    qtilde: bool,
+    rule: &str,
+    blind: bool,
+    expected_only: bool,
+    observed_only: bool,
+    signal_for_expected: f64,
+    r_min: Option<f64>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let parsed_rule = ApiLimitRule::parse(rule).map_err(combine_err_to_py)?;
+    let path_owned = path.to_string();
+    let mass_owned = mass.to_string();
+    let cfg = LimitsConfig {
+        cl,
+        blind,
+        qtilde,
+        rule: parsed_rule,
+        signal_for_expected,
+        expected_only,
+        observed_only,
+        r_min,
+    };
+    let json_str = py
+        .detach(move || -> Result<String, CombineError> {
+            let model = rust_load_binned(&path_owned, &mass_owned)?;
+            let summary = rust_api_limits(&model, &cfg)?;
+            to_json_pretty(&summary)
+        })
+        .map_err(combine_err_to_py)?;
+    json_str_to_py(py, &json_str)
+}
+
+/// Compute profile-likelihood discovery significance via `combine_fit::api` and return a structured dict with provenance.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (path, mass = "120", expected = false, expect_signal = 1.0, uncapped = false, null_signal = 0.0, r_min = None))]
+fn api_significance<'py>(
+    py: Python<'py>,
+    path: &str,
+    mass: &str,
+    expected: bool,
+    expect_signal: f64,
+    uncapped: bool,
+    null_signal: f64,
+    r_min: Option<f64>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let path_owned = path.to_string();
+    let mass_owned = mass.to_string();
+    let cfg = SignificanceConfig {
+        expected,
+        expect_signal,
+        uncapped,
+        null_signal,
+        r_min,
+    };
+    let json_str = py
+        .detach(move || -> Result<String, CombineError> {
+            let model = rust_load_binned(&path_owned, &mass_owned)?;
+            let summary = rust_api_significance(&model, &cfg)?;
+            to_json_pretty(&summary)
+        })
+        .map_err(combine_err_to_py)?;
+    json_str_to_py(py, &json_str)
+}
+
+/// Compute the FIPS 180-4 lowercase hexadecimal SHA-256 provenance digest of the file at `path`.
+#[pyfunction]
+fn provenance_sha256(py: Python<'_>, path: &str) -> PyResult<String> {
+    let path_owned = path.to_string();
+    py.detach(move || sha256_file(&path_owned))
+        .map_err(combine_err_to_py)
 }
 
 /// Automatically rebin a histogram until every bin satisfies `count >= min_yield` and
@@ -853,6 +1075,10 @@ fn combine_fit(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("PyFitResult", m.getattr("FitResult")?)?;
     m.add("PyWorkspace", m.getattr("Workspace")?)?;
     m.add_function(wrap_pyfunction!(load_workspace, m)?)?;
+    m.add_function(wrap_pyfunction!(api_fit, m)?)?;
+    m.add_function(wrap_pyfunction!(api_limits, m)?)?;
+    m.add_function(wrap_pyfunction!(api_significance, m)?)?;
+    m.add_function(wrap_pyfunction!(provenance_sha256, m)?)?;
     m.add_function(wrap_pyfunction!(auto_rebin, m)?)?;
     m.add_function(wrap_pyfunction!(apply_rebin_map, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
