@@ -23,7 +23,7 @@ python:
     - apt-get update -qq && apt-get install -y -qq python3-pip > /dev/null
     - export PIP_BREAK_SYSTEM_PACKAGES=1 PIP_ROOT_USER_ACTION=ignore
     - pip install --quiet maturin==1.15.0
-    - cargo clippy --manifest-path bindings/python/Cargo.toml --locked -- -D warnings
+    - cargo clippy --manifest-path bindings/python/Cargo.toml --features pyo3/extension-module --locked -- -D warnings
     - maturin build --release --locked --out bindings/python/dist -m bindings/python/Cargo.toml
     - pip install --quiet bindings/python/dist/*.whl
     - python3 -m unittest discover -v bindings/python/tests

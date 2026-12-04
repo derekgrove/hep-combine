@@ -48,7 +48,7 @@ jobs:
           print(f"Release check OK: tag={tag}, crate version={py_ver}")
           PY
       - run: cargo clippy --lib --bins --locked -- -D warnings
-      - run: cargo clippy --manifest-path bindings/python/Cargo.toml --locked -- -D warnings
+      - run: cargo clippy --manifest-path bindings/python/Cargo.toml --features pyo3/extension-module --locked -- -D warnings
       - run: cargo test --all-targets --locked
       - run: cargo test --doc --locked
       - run: cargo test --no-default-features --lib --bins --locked
