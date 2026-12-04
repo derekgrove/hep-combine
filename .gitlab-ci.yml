@@ -7,8 +7,9 @@ test:
     # Full unit, integration, and doc test suites.
     - cargo test --all-targets --locked
     - cargo test --doc --locked
-    # Explicit v1.0.1 hardening & property-test tier.
+    # Explicit v1.0.1 hardening & v1.1.0 unification / oracle property-test tiers.
     - cargo test --locked --test hardening_core --test hardening_discrete --test hardening_parametric --test hardening_inputs --test hardening_cli_plots
+    - cargo test --locked --test v110_likelihood --test v110_quirks_cli --test v110_cms_workspaces --test v110_perf_adjoint --test v110_oracle_tiers
     # The plots are an optional feature: the library, the command and the tests build and pass without it.
     - cargo check --no-default-features --all-targets --locked
     - cargo test --no-default-features --lib --bins --locked
