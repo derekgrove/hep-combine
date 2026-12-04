@@ -7,7 +7,7 @@
 //!   reading the card. [`Report::to_official_json`] writes its `validation.json`.
 //! - structure: everything in the card text that `text2workspace.py` would stop on (`DatacardParser.py`,
 //!   `ShapeTools.py`), collected in one pass with line numbers, instead of one crash at a time; and what Combine
-//!   accepts but combine-fit's reader does not.
+//!   accepts but hep-combine's reader does not.
 //! - model: the likelihood itself: flat or weak directions of the Hessian before any fit, bins with data and no
 //!   background, autoMCStats bins with nothing to float and how many parameters autoMCStats will add, negative or
 //!   non-finite templates, nuisances that do nothing, duplicate or near-miss nuisances, and the findings of
@@ -95,7 +95,7 @@ pub const RULES: &[Rule] = &[
     rule("ignoredLine", Layer::Structure, "a line Combine does not read"),
     rule("inlineComment", Layer::Structure, "an inline comment on a line that a reader does not strip it from"),
     rule("unknownDirective", Layer::Structure, "an unknown directive or pdf type"),
-    rule("notSupportedByCombineFit", Layer::Structure, "valid for Combine, not supported by combine-fit"),
+    rule("notSupportedByHepCombine", Layer::Structure, "valid for Combine, not supported by hep-combine"),
     rule("badBinName", Layer::Structure, "a bin name Combine refuses"),
     rule("duplicateCell", Layer::Structure, "a (bin, process) pair listed twice"),
     rule("signalBackgroundConflict", Layer::Structure, "a process that is signal in one bin and background in another"),
@@ -133,7 +133,7 @@ pub const RULES: &[Rule] = &[
     rule("lintSameSidedKappa", Layer::Model, "lnN factors with both kappas on one side of 1"),
     rule("lintMcErrorAboveYield", Layer::Model, "cells whose MC error exceeds their yield"),
     rule("lintEmptyBinMcStat", Layer::Model, "a bin observing 0 whose MC-stat parameter can pin its expectation at 0"),
-    rule("modelNotBuilt", Layer::Model, "combine-fit could not build the model, so the model checks did not run"),
+    rule("modelNotBuilt", Layer::Model, "hep-combine could not build the model, so the model checks did not run"),
 ];
 
 /// The rule with this code.
@@ -277,7 +277,7 @@ pub struct Options {
     pub report_sig_under: f64,
     /// `largeBinError`: report background bins whose relative error exceeds this (`--reportBinErrOver`, 2).
     pub report_bin_err_over: f64,
-    /// The value of `$MASS` in shapes lines (combine-fit's default, 120, as Combine's; `ValidateDatacards.py` uses `*`).
+    /// The value of `$MASS` in shapes lines (hep-combine's default, 120, as Combine's; `ValidateDatacards.py` uses `*`).
     pub mass: String,
     /// `lintLargeKappa`: lnN factors beyond x this (lint's `--max-kappa`, 3).
     pub max_kappa: f64,
@@ -376,7 +376,7 @@ impl Report {
     }
 
     /// The text summary at `print_level` (as `ValidateDatacards.py --printLevel`): 0 nothing; 1 the official block
-    /// exactly as the Python tool prints it, then a count per combine-fit rule with its first finding; 2 also the
+    /// exactly as the Python tool prints it, then a count per hep-combine rule with its first finding; 2 also the
     /// uncertainties or processes affected (official) and up to ten findings per rule; 3 also the processes per
     /// bin (official) and every finding.
     pub fn summary(&self, print_level: u8) -> String {

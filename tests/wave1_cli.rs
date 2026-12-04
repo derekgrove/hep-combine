@@ -1,5 +1,5 @@
 //! Comprehensive Wave 1 CLI integration tests covering:
-//! 1. `combine-fit combine` Combine v11.1.0 (+ main PR #1209) parity:
+//! 1. `hep-combine combine` Combine v11.1.0 (+ main PR #1209) parity:
 //!    selector DSL (`rgx{}`, `var{}`, `all`, `allConstrainedNuisances`, `prop_bin*`, `--floatParameters`,
 //!    `--freezeNuisanceGroups` + `^grp` complement, `--freezeWithAttributes`, `--floatAllNuisances`),
 //!    PR #1209 strict out-of-range error, `--redefineSignalPOIs`, `--X-assign-flatParam-prior`,
@@ -17,7 +17,7 @@ use hep_root::columns::Kind;
 use hep_root::{LocalFile, RootFile};
 use serde_json::Value;
 
-const BIN: &str = env!("CARGO_BIN_EXE_combine-fit");
+const BIN: &str = env!("CARGO_BIN_EXE_hep-combine");
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -29,7 +29,7 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("combine-fit-wave1-cli-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hep-combine-wave1-cli-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Scratch(dir)
@@ -65,7 +65,7 @@ fn run_bin(dir: &Scratch, args: &[&str]) -> Output {
         .current_dir(&dir.0)
         .args(args)
         .output()
-        .expect("run combine-fit binary")
+        .expect("run hep-combine binary")
 }
 
 fn run_ok(dir: &Scratch, args: &[&str]) -> (String, String) {
@@ -465,7 +465,7 @@ fn combine_v11_snapshot_save_and_reload_roundtrip() {
     let json_snap = dir.path("higgsCombineFull.MultiDimFit.mH125.root.snapshot.json");
     assert!(root_snap.is_file());
     assert!(json_snap.is_file());
-    let loaded = combine_fit::snapshot::Snapshot::load(&json_snap).unwrap();
+    let loaded = hep_combine::snapshot::Snapshot::load(&json_snap).unwrap();
     assert_eq!(loaded.label, "MultiDimFit");
     assert_eq!(loaded.mass, Some(125.0));
     let full_r = column_f64(&dir.open("higgsCombineFull.MultiDimFit.mH125.root"), "limit", "r");
@@ -798,7 +798,7 @@ lumi lnN 1.05 1.05
     );
     assert!(stdout.contains("ch1") && stdout.contains("ch2"), "{stdout}");
     assert!(!stdout.contains("unused"), "default should prune unused systematic:\n{stdout}");
-    let parsed = combine_fit::datacard::parse("stdout.txt", &stdout).unwrap();
+    let parsed = hep_combine::datacard::parse("stdout.txt", &stdout).unwrap();
     assert_eq!(parsed.bins, ["ch1", "ch2"]);
 
     // --no-prune retains `unused`, --xc filters out ch2
@@ -834,7 +834,7 @@ lumi lnN 1.05 1.05
     assert!(out_card.is_file());
     let out_text = std::fs::read_to_string(&out_card).unwrap();
     assert!(out_text.contains("../../shapes.root"), "expected rebased path:\n{out_text}");
-    let (_, model) = combine_fit::load(out_card.to_str().unwrap(), "120", &combine_fit::quiet).unwrap();
+    let (_, model) = hep_combine::load(out_card.to_str().unwrap(), "120", &hep_combine::quiet).unwrap();
     assert!(!model.bins.is_empty());
 }
 
@@ -1082,7 +1082,7 @@ fn native_scan_plot_scan_gof_and_plot_gof() {
         ],
     );
     assert!(stdout.contains("saturated"), "{stdout}");
-    let summary = combine_fit::zscore::GofSummary::read_json(&gof_json, Some("125")).unwrap();
+    let summary = hep_combine::zscore::GofSummary::read_json(&gof_json, Some("125")).unwrap();
     assert_eq!(summary.toys.len(), 30);
     assert!(summary.p_value.is_some_and(|p| (0.0..=1.0).contains(&p)));
 

@@ -1,5 +1,5 @@
 //! Comprehensive Wave 2 CLI integration tests covering:
-//! 1. `combine-fit combine` Wave 2 upgrades:
+//! 1. `hep-combine combine` Wave 2 upgrades:
 //!    - Negative `--rMin` / `--setParameterRanges r=-...` across `FitDiagnostics`, `MultiDimFit`,
 //!      `Significance`, `AsymptoticLimits`, `HybridNew`, `FeldmanCousins`
 //!    - `-M Significance`: `--uncapped 1`, `--pvalue`, `--signalForSignificance`
@@ -34,14 +34,14 @@ use hep_root::columns::Kind;
 use hep_root::{LocalFile, RootFile};
 use serde_json::Value;
 
-const BIN: &str = env!("CARGO_BIN_EXE_combine-fit");
+const BIN: &str = env!("CARGO_BIN_EXE_hep-combine");
 
 struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
-            "combine-fit-wave2-cli-{}-{name}",
+            "hep-combine-wave2-cli-{}-{name}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -79,7 +79,7 @@ fn run_bin(dir: &Scratch, args: &[&str]) -> Output {
         .current_dir(&dir.0)
         .args(args)
         .output()
-        .expect("run combine-fit binary")
+        .expect("run hep-combine binary")
 }
 
 fn run_ok(dir: &Scratch, args: &[&str]) -> (String, String) {
@@ -264,7 +264,7 @@ rate    0.01 100  0.01 50   0.01 40   5    20
 ";
 
 // ============================================================================
-// 1. combine-fit combine: negative --rMin & Significance Wave 2 options
+// 1. hep-combine combine: negative --rMin & Significance Wave 2 options
 // ============================================================================
 
 #[test]
@@ -436,7 +436,7 @@ fn combine_negative_rmin_and_significance_wave2() {
 }
 
 // ============================================================================
-// 2. combine-fit combine: AsymptoticLimits Wave 2 options + grid interpolation
+// 2. hep-combine combine: AsymptoticLimits Wave 2 options + grid interpolation
 // ============================================================================
 
 #[test]
@@ -634,7 +634,7 @@ fn combine_asymptotic_wave2_options_and_grid() {
 }
 
 // ============================================================================
-// 3. combine-fit combine: Physics Models (`-P`, `--PO`, `--physics-model-file`)
+// 3. hep-combine combine: Physics Models (`-P`, `--PO`, `--physics-model-file`)
 //    & Channel Masks (`--channel-masks`)
 // ============================================================================
 
@@ -780,7 +780,7 @@ expr = "2.0 * mu_scale"
 }
 
 // ============================================================================
-// 4. combine-fit combine: MultiDimFit ALL 10 algorithms + multi-POI flags
+// 4. hep-combine combine: MultiDimFit ALL 10 algorithms + multi-POI flags
 // ============================================================================
 
 #[test]
@@ -969,7 +969,7 @@ fn combine_multidimfit_all_ten_algos_and_multipoi() {
 }
 
 // ============================================================================
-// 5. combine-fit combine: HybridNew (limits, significance, test stats, grid merge)
+// 5. hep-combine combine: HybridNew (limits, significance, test stats, grid merge)
 // ============================================================================
 
 #[test]
@@ -1159,7 +1159,7 @@ fn combine_hybridnew_all_modes_and_grid_merge() {
 }
 
 // ============================================================================
-// 6. combine-fit combine: FeldmanCousins & GenerateOnly + --toysFile/--pickToy
+// 6. hep-combine combine: FeldmanCousins & GenerateOnly + --toysFile/--pickToy
 // ============================================================================
 
 #[test]
@@ -1253,7 +1253,7 @@ fn combine_feldman_cousins_and_generate_only_replay() {
     let gen_toys = dir.path("higgsCombineGen4.GenerateOnly.mH120.301.root.toys.json");
     assert!(gen_root.is_file());
     assert!(gen_toys.is_file());
-    let loaded_toys = combine_fit::toys::load_toys(&gen_toys).unwrap();
+    let loaded_toys = hep_combine::toys::load_toys(&gen_toys).unwrap();
     assert_eq!(loaded_toys.len(), 4);
 
     // Replay toy #2 via --toysFile <root> --pickToy 2 in FitDiagnostics, Significance, AsymptoticLimits
@@ -1424,7 +1424,7 @@ sr_region = "D"
         "exact ABCD D=B*C/A=20 should give r ~ 0, got {r_fit}"
     );
 
-    // Transfer-factor TOML also works via `combine-fit abcd --spec`
+    // Transfer-factor TOML also works via `hep-combine abcd --spec`
     let tfspec = dir.write(
         "tf.toml",
         r#"
@@ -1643,7 +1643,7 @@ fn native_hybrid_fc_toys_lee_and_batch_script() {
             toys_out.to_str().unwrap(),
         ],
     );
-    let loaded = combine_fit::toys::load_toys(&toys_out).unwrap();
+    let loaded = hep_combine::toys::load_toys(&toys_out).unwrap();
     assert_eq!(loaded.len(), 5);
 
     // `lee` (observed scan with unsorted masses > 1 TeV + toy_scans mode)
@@ -1707,7 +1707,7 @@ fn native_hybrid_fc_toys_lee_and_batch_script() {
             "--backend",
             "condor",
             "--command",
-            "combine-fit combine -M HybridNew card.txt -T 200",
+            "hep-combine combine -M HybridNew card.txt -T 200",
             "--grid-points",
             "0.5,1.0,2.0",
             "--out",
@@ -1720,7 +1720,7 @@ fn native_hybrid_fc_toys_lee_and_batch_script() {
     assert!(condor_dir.join("run_camp1.sh").is_file());
     assert!(condor_dir.join("camp1_tasks.txt").is_file());
     let worker_txt = std::fs::read_to_string(condor_dir.join("run_camp1.sh")).unwrap();
-    assert!(worker_txt.contains("combine-fit combine -M HybridNew card.txt -T 200"));
+    assert!(worker_txt.contains("hep-combine combine -M HybridNew card.txt -T 200"));
 
     let slurm_dir = dir.path("slurm_bundle");
     run_ok(
@@ -1730,7 +1730,7 @@ fn native_hybrid_fc_toys_lee_and_batch_script() {
             "--backend",
             "slurm",
             "--command",
-            "combine-fit combine -M HybridNew card.txt -T 200",
+            "hep-combine combine -M HybridNew card.txt -T 200",
             "--grid-points",
             "0.5,1.5",
             "--out",

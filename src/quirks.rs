@@ -9,15 +9,15 @@ use std::sync::Mutex;
 // 1. Combine Quirk Registry (`EXT-11`, `--quirks strict|safe|list`)
 // ============================================================================
 
-/// Controls whether `combine-fit combine` reproduces documented CMS Combine statistical quirks
+/// Controls whether `hep-combine combine` reproduces documented CMS Combine statistical quirks
 /// (`Strict`, the default for drop-in parity) or uses statistically exact native behavior (`Safe`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QuirkMode {
-    /// Reproduce documented CMS Combine quirks (default in `combine-fit combine`), emitting a
+    /// Reproduce documented CMS Combine quirks (default in `hep-combine combine`), emitting a
     /// standardized single-line `[quirk Qxxx]` notice to `stderr` whenever a quirk triggers.
     #[default]
     Strict,
-    /// Use statistically exact / native `combine-fit` behavior instead of reproducing Combine quirks.
+    /// Use statistically exact / native `hep-combine` behavior instead of reproducing Combine quirks.
     Safe,
 }
 
@@ -63,7 +63,7 @@ pub struct QuirkDef {
     pub title: &'static str,
     /// CMS Combine version(s) and source site checked against.
     pub combine_version: &'static str,
-    /// Behavior reproduced under `--quirks strict` (default in `combine-fit combine`).
+    /// Behavior reproduced under `--quirks strict` (default in `hep-combine combine`).
     pub strict_behavior: &'static str,
     /// Statistically exact / native behavior under `--quirks safe`.
     pub safe_behavior: &'static str,
@@ -142,12 +142,12 @@ pub fn format_quirk_notice(id: &str, mode: QuirkMode) -> Option<String> {
     })
 }
 
-/// Render the full quirk registry table printed by `--quirks list` and `combine-fit quirks`.
+/// Render the full quirk registry table printed by `--quirks list` and `hep-combine quirks`.
 pub fn format_registry_table() -> String {
     let mut out = String::new();
-    out.push_str("CMS Combine Quirk Registry (`combine-fit combine --quirks strict|safe|list`)\n");
-    out.push_str("Default in `combine-fit combine`: strict (reproduces Combine and emits `[quirk Qxxx]` notices).\n");
-    out.push_str("Native `combine-fit <command>` subcommands always use statistically exact behavior.\n\n");
+    out.push_str("CMS Combine Quirk Registry (`hep-combine combine --quirks strict|safe|list`)\n");
+    out.push_str("Default in `hep-combine combine`: strict (reproduces Combine and emits `[quirk Qxxx]` notices).\n");
+    out.push_str("Native `hep-combine <command>` subcommands always use statistically exact behavior.\n\n");
     out.push_str(&format!(
         "{:<6} {:<44} {}\n",
         "ID", "Combine Version Checked", "Title"
@@ -341,7 +341,7 @@ impl fmt::Display for PrefixError {
     }
 }
 
-/// Canonical CMS Combine statistical method names supported by `combine-fit combine`.
+/// Canonical CMS Combine statistical method names supported by `hep-combine combine`.
 pub const CANONICAL_METHODS: &[&str] = &[
     "AsymptoticLimits",
     "Significance",
@@ -367,7 +367,7 @@ pub fn canonical_method_name(method: &str) -> Option<&'static str> {
     }
 }
 
-/// Complete table of CMS Combine front-end options supported by `combine-fit combine`.
+/// Complete table of CMS Combine front-end options supported by `hep-combine combine`.
 ///
 /// Drives Boost-compatible prefix resolution (`resolve_long_option`), repeatability checks,
 /// short-flag mapping, and method-filtered `-h` / `--help` rendering.
@@ -1085,7 +1085,7 @@ pub const COMBINE_OPTIONS: &[CombineOptionSpec] = &[
         kind: OptionKind::Flag,
         value_name: "",
         methods: &["FitDiagnostics"],
-        help: "combine-fit extension: multi-start search for deepest global minimum",
+        help: "hep-combine extension: multi-start search for deepest global minimum",
         aliases: &[],
     },
     CombineOptionSpec {
@@ -1094,7 +1094,7 @@ pub const COMBINE_OPTIONS: &[CombineOptionSpec] = &[
         kind: OptionKind::Flag,
         value_name: "",
         methods: &["FitDiagnostics"],
-        help: "combine-fit extension: disable runaway-minimum diagnostic scan",
+        help: "hep-combine extension: disable runaway-minimum diagnostic scan",
         aliases: &[],
     },
     // --- MultiDimFit Options ---
@@ -1547,7 +1547,7 @@ fn format_method_summary_line(method: &str, table: &[CombineOptionSpec]) -> Stri
     }
 }
 
-/// Dynamically render table-driven `-h` / `--help` output for `combine-fit combine`.
+/// Dynamically render table-driven `-h` / `--help` output for `hep-combine combine`.
 ///
 /// - When `method` resolves to a known Combine method (e.g. `Some("AsymptoticLimits")`,
 ///   `Some("MultiDimFit")`, `Some("HybridNew")`), prints a focused header, ONLY that method's
@@ -1558,7 +1558,7 @@ pub fn format_combine_help(method: Option<&str>, table: &[CombineOptionSpec]) ->
     let mut out = String::new();
     if let Some(canon) = method.and_then(canonical_method_name) {
         out.push_str(&format!(
-            "usage: combine -M {canon} <datacard> [options]      (combine-fit combine ..., or a link to combine-fit named combine)\n\n"
+            "usage: combine -M {canon} <datacard> [options]      (hep-combine combine ..., or a link to hep-combine named combine)\n\n"
         ));
         let method_opts: Vec<&CombineOptionSpec> = table
             .iter()
@@ -1584,7 +1584,7 @@ pub fn format_combine_help(method: Option<&str>, table: &[CombineOptionSpec]) ->
     }
 
     out.push_str(
-        "usage: combine -M <method> <datacard> [options]      (combine-fit combine ..., or a link to combine-fit named combine)\n\n",
+        "usage: combine -M <method> <datacard> [options]      (hep-combine combine ..., or a link to hep-combine named combine)\n\n",
     );
     out.push_str("Combine v11.1.0 (+ main PR #1209 & 684754e) command line, for twelve methods:\n");
     out.push_str("(Pass `-M <method> -h` for method-filtered option details.)\n\n");

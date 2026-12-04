@@ -9,20 +9,20 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use combine_fit::diagnostics::{
+use hep_combine::diagnostics::{
     delta_nll_95, fit_diagnostics, fit_diagnostics_options, full_covariance,
     prefit_nuisance_summary, profile_poi_interval, FitDiagnosticsOptions, NuisancePriorKind,
     DELTA_NLL_68,
 };
-use combine_fit::fit::fit;
-use combine_fit::postfit_shapes::{
+use hep_combine::fit::fit;
+use hep_combine::postfit_shapes::{
     compute_postfit_shapes, condition_covariance, condition_covariance_and_point,
     load_with_bin_edges, schur_complement, write_postfit_shapes, write_postfit_shapes_from_fits,
     PostFitShapesOptions,
 };
-use combine_fit::shapes::{self, BinEdges};
-use combine_fit::validate::{self, Options as ValidateOptions};
-use combine_fit::{datacard, quiet, Model};
+use hep_combine::shapes::{self, BinEdges};
+use hep_combine::validate::{self, Options as ValidateOptions};
+use hep_combine::{datacard, quiet, Model};
 use hep_root::histogram::BinErrorOption;
 use hep_root::write::{Axis, Directory, Histogram, HistogramClass, Options as WriteOptions};
 use hep_root::{AnyHistogram, LocalFile, RootFile};
@@ -33,7 +33,7 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 fn scratch_dir(tag: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "combine_fit_w1_{tag}_{}_{n}",
+        "hep_combine_w1_{tag}_{}_{n}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);

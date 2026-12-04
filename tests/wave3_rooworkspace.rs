@@ -5,9 +5,9 @@
 
 use std::path::{Path, PathBuf};
 
-use combine_fit::workspace::graph::extract_workspace;
-use combine_fit::workspace::streamer::{Infos, Object, Reader, Value};
-use combine_fit::workspace::{
+use hep_combine::workspace::graph::extract_workspace;
+use hep_combine::workspace::streamer::{Infos, Object, Reader, Value};
+use hep_combine::workspace::{
     list_rooworkspaces, parse_rooworkspace_bytes, read_rooworkspace, RooBinning, RooFuncDef,
     RooPdfDef,
 };

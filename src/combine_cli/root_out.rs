@@ -522,7 +522,7 @@ pub(super) fn write(path: &Path, dirs: Dirs, trees: Vec<Tree>) -> Result<(), Str
         .map_err(fail)
 }
 
-/// A result file, laid out as Combine's: the `toys` directory (empty: combine-fit writes toys to its JSON sidecar),
+/// A result file, laid out as Combine's: the `toys` directory (empty: hep-combine writes toys to its JSON sidecar),
 /// then the `limit` tree.
 pub(super) fn write_result(path: &Path, limit: Tree) -> Result<(), String> {
     write(path, vec![("toys", Ok(Directory::new()))], vec![limit])

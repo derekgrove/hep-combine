@@ -6,17 +6,17 @@
 //! - Parameter Selector DSL & Combine `v11.1.0` Precedence Engine (`src/selector.rs`)
 //! - Snapshot Persistence & Single-Command Stat/Syst Breakdown (`src/snapshot.rs`)
 
-use combine_fit::datacard;
-use combine_fit::fit::{fit, Rng};
-use combine_fit::formula;
-use combine_fit::model::{
+use hep_combine::datacard;
+use hep_combine::fit::{fit, Rng};
+use hep_combine::formula;
+use hep_combine::model::{
     sample_bifur_gauss, Constraint, Model, Morph, Template, TemplateMode, YieldScale,
 };
-use combine_fit::selector::{
+use hep_combine::selector::{
     active_nuisances, apply_combine_v11_config, param_attributes, resolve_group, resolve_selector,
     split_top_level, ParamConfig, ParamRef, SelectorScope,
 };
-use combine_fit::snapshot::{breakdown, breakdown_with, Snapshot, SNAPSHOT_FORMAT};
+use hep_combine::snapshot::{breakdown, breakdown_with, Snapshot, SNAPSHOT_FORMAT};
 
 fn parse_model(text: &str) -> (datacard::Datacard, Model) {
     let card = datacard::parse("test.txt", text).expect("valid card");
@@ -176,7 +176,7 @@ lumi lnN 1.05 1.05 1.05 1.05 1.05 1.05
     // ch1: 10*r_ggh + 2*r_vbf + 10 = 40  => 10*r_ggh + 2*r_vbf = 30
     // ch2: 2*r_ggh + 15*r_vbf + 10 = 55  => 2*r_ggh + 15*r_vbf = 45
     // Solution: r_ggh = (450 - 90)/146 = 360/146 = 2.4657534..., r_vbf = (450 - 60)/146 = 390/146 = 2.6712328...
-    let res = fit(&model, &[], None, &combine_fit::quiet).unwrap();
+    let res = fit(&model, &[], None, &hep_combine::quiet).unwrap();
     assert!(res.converged, "multi-POI fit failed: {}", res.message);
     assert!((res.point[k_ggh] - 360.0 / 146.0).abs() < 1e-5);
     assert!((res.point[k_vbf] - 390.0 / 146.0).abs() < 1e-5);
@@ -253,8 +253,8 @@ bkg_norm lnN - 1.15
     assert_grad_matches_fd(&masked_model, &pt, 1e-7);
 
     // Fit masked model with r fixed (CR-only fit) and check SR post-fit yield propagates bkg_norm pull!
-    let res_m = fit(&masked_model, &[("r".into(), 1.0)], None, &combine_fit::quiet).unwrap();
-    let res_c = fit(&cr_model, &[("r".into(), 1.0)], None, &combine_fit::quiet).unwrap();
+    let res_m = fit(&masked_model, &[("r".into(), 1.0)], None, &hep_combine::quiet).unwrap();
+    let res_c = fit(&cr_model, &[("r".into(), 1.0)], None, &hep_combine::quiet).unwrap();
     assert!((res_m.point[0] - res_c.point[0]).abs() < 1e-10);
     assert!(res_m.point[0] > 0.5); // CR observed 120 vs 100 pulls bkg_norm positive
     let sr_yields = masked_model.bin_yields(&res_m.point, true);
@@ -327,7 +327,7 @@ lumi lnN 1.05 1.05 1.05 1.05
         &model,
         &[("prop_binch2_bin0".into(), -0.2)],
         None,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert!(fit_res.converged);
@@ -480,7 +480,7 @@ rate 10 10 10
     model.redefine_pois(vec![p1, p2, p3]).unwrap();
 
     // Unregularized MLE is exact [1.2, 2.0, 1.4]
-    let unreg = fit(&model, &[], None, &combine_fit::quiet).unwrap();
+    let unreg = fit(&model, &[], None, &hep_combine::quiet).unwrap();
     assert!((unreg.point[p1] - 1.2).abs() < 1e-6);
     assert!((unreg.point[p2] - 2.0).abs() < 1e-6);
     assert!((unreg.point[p3] - 1.4).abs() < 1e-6);
@@ -492,7 +492,7 @@ rate 10 10 10
         .unwrap();
     assert_grad_matches_fd(&model, &[1.0, 1.3, 1.9, 1.5], 1e-7);
 
-    let reg = fit(&model, &[], None, &combine_fit::quiet).unwrap();
+    let reg = fit(&model, &[], None, &hep_combine::quiet).unwrap();
     assert!(reg.converged);
     // Second difference |mu1 - 2*mu2 + mu3| must shrink substantially under regularization!
     let curv_unreg = (unreg.point[p1] - 2.0 * unreg.point[p2] + unreg.point[p3]).abs();
@@ -780,7 +780,7 @@ g1 group = a
     // (1) rMin/rMax midpoint -> (2) snapshot -> (3) setParameterRanges (incl. rgx{...}=-inf,inf) ->
     // (4) setParameters (rgx) -> (5) redefineSignalPOIs -> (6) float -> freeze -> freezeGroups -> floatAllNuisances
     let mut m = base.with_combine_ranges(&card);
-    let fit0 = fit(&m, &[], None, &combine_fit::quiet).unwrap();
+    let fit0 = fit(&m, &[], None, &hep_combine::quiet).unwrap();
     let mut snap = Snapshot::capture_with_mass(&m, &fit0, "postfit", Some(125.0));
     // Freeze `c` in snapshot so we can test `--floatParameters` & `--floatAllNuisances`
     snap.frozen[m.index("c")] = true;
@@ -850,7 +850,7 @@ norm rateParam cr* bkg 1.0
     model.bb_bounds[0] = Some((-5.0, 5.0));
     model.set_channel_masked("sr", false);
 
-    let res = fit(&model, &[], None, &combine_fit::quiet).unwrap();
+    let res = fit(&model, &[], None, &hep_combine::quiet).unwrap();
     assert!(res.converged);
 
     let snap = Snapshot::capture_with_mass(&model, &res, "MultiDimFit", Some(125.38));
@@ -862,7 +862,7 @@ norm rateParam cr* bkg 1.0
 
     // File round-trip (verifying ±inf bounds survive JSON null serialization!)
     let path = std::env::temp_dir().join(format!(
-        "combine_fit_wave1_snap_{}.json",
+        "hep_combine_wave1_snap_{}.json",
         std::process::id()
     ));
     snap.save(&path).unwrap();
@@ -930,7 +930,7 @@ norm rateParam cr* bkg 1.0
 
     // Reject unknown snapshot format version cleanly
     let mut bad = snap.to_json();
-    bad["format"] = serde_json::json!("combine_fit_snapshot_v999");
+    bad["format"] = serde_json::json!("hep_combine_snapshot_v999");
     assert!(Snapshot::from_json(&bad).is_err());
 }
 
@@ -970,7 +970,7 @@ exp group = jes lumi
         "exp".to_string(),
         "autoMCStats".to_string(),
     ];
-    let bd = breakdown(&model, &groups, &combine_fit::quiet).unwrap();
+    let bd = breakdown(&model, &groups, &hep_combine::quiet).unwrap();
     assert_eq!(bd.poi, "r");
     assert_eq!(bd.components.len(), 4); // theory, exp, autoMCStats, rest
     assert_eq!(bd.components[0].name, "theory");
@@ -1009,7 +1009,7 @@ exp group = jes lumi
     }
 
     // 2) Pure stat-vs-syst breakdown (empty groups) agrees with the stat/syst above!
-    let bd_plain = breakdown(&model, &[], &combine_fit::quiet).unwrap();
+    let bd_plain = breakdown(&model, &[], &hep_combine::quiet).unwrap();
     assert!(bd_plain.components.is_empty());
     assert!((bd_plain.stat_err[0] - bd.stat_err[0]).abs() < 1e-5);
     assert!((bd_plain.stat_err[1] - bd.stat_err[1]).abs() < 1e-5);
@@ -1017,7 +1017,7 @@ exp group = jes lumi
     assert!((bd_plain.syst_err[1] - bd.syst_err[1]).abs() < 1e-5);
 
     // 3) Confirm Combine's 68.00% CL level (0.4944731145) produces slightly narrower intervals than 0.5
-    let bd_68 = breakdown_with(&model, &[], 0.4944731145, &combine_fit::quiet).unwrap();
+    let bd_68 = breakdown_with(&model, &[], 0.4944731145, &hep_combine::quiet).unwrap();
     assert!(bd_68.total_err[0] < bd.total_err[0]);
     assert!(bd_68.total_err[1] < bd.total_err[1]);
 
@@ -1052,7 +1052,7 @@ jes lnN 0.8/1.3 0.8/1.3
 ";
     let card = datacard::parse("hm2.txt", card_txt).unwrap();
     let mc = vec![(20.0, 2.0), (30.0, 3.0)];
-    let expanded = combine_fit::shapes::Expanded {
+    let expanded = hep_combine::shapes::Expanded {
         templates: vec![Template {
             cells: vec![0, 1],
             h0: vec![20.0, 30.0],

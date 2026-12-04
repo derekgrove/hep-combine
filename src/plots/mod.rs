@@ -144,7 +144,7 @@ impl XsecTable {
 /// One mass point's limits: its name and {"exp-2", ..., "obs"}.
 pub type LimitPoint = (String, HashMap<String, f64>);
 
-/// The points of a limits JSON (`{signal: {"exp-2": .., "obs": ..}}`, as `combine-fit limits` and CollectLimits write
+/// The points of a limits JSON (`{signal: {"exp-2": .., "obs": ..}}`, as `hep-combine limits` and CollectLimits write
 /// it), in the file's order.
 pub fn read_limits(text: &str) -> Result<Vec<LimitPoint>, String> {
     let value: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;

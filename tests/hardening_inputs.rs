@@ -7,25 +7,25 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use combine_fit::cards::combine_cards::{combine_datacards, CombineCardsOptions};
-use combine_fit::datacard;
-use combine_fit::fit::fit;
-use combine_fit::formula;
-use combine_fit::model::{CellStat, Model, Template, TemplateMode};
-use combine_fit::physics_model::{apply_physics_model, PhysicsModelSpec};
-use combine_fit::transfer::{
+use hep_combine::cards::combine_cards::{combine_datacards, CombineCardsOptions};
+use hep_combine::datacard;
+use hep_combine::fit::fit;
+use hep_combine::formula;
+use hep_combine::model::{CellStat, Model, Template, TemplateMode};
+use hep_combine::physics_model::{apply_physics_model, PhysicsModelSpec};
+use hep_combine::transfer::{
     apply_transfer_factors, RegionTarget, TransferRegionSpec, TransferTargetSpec,
 };
-use combine_fit::unfolding::{bias_test, unfold, unfold_with_reference, RegOrder, UnfoldConfig};
-use combine_fit::workspace::compile::{
+use hep_combine::unfolding::{bias_test, unfold, unfold_with_reference, RegOrder, UnfoldConfig};
+use hep_combine::workspace::compile::{
     compile_parametric_datacard, compile_workspace, compile_workspace_strict, CompileOptions,
 };
-use combine_fit::workspace::graph::{
+use hep_combine::workspace::graph::{
     extract_workspace, RooBinning, RooDataSetDef, RooPdfDef, RooVarDef, RooWorkspaceGraph,
     MAX_BINNING_BINS,
 };
-use combine_fit::workspace::streamer::{Infos, Object, Reader, Value};
-use combine_fit::workspace::parse_rooworkspace_bytes;
+use hep_combine::workspace::streamer::{Infos, Object, Reader, Value};
+use hep_combine::workspace::parse_rooworkspace_bytes;
 use hep_root::source::LocalFile;
 use hep_root::write::{Axis, Directory, Histogram, HistogramClass, Options as WriteOptions};
 
@@ -34,7 +34,7 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 fn scratch_dir(tag: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "combine_fit_hardening_inputs_{tag}_{}_{n}",
+        "hep_combine_hardening_inputs_{tag}_{}_{n}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -486,7 +486,7 @@ bsys[nofloat] lnN - 1.25
         &card_path,
         "125",
         &CompileOptions::default(),
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     let bsys_idx = cw.model.index("bsys").expect("bsys param exists");
@@ -587,7 +587,7 @@ sscale rateParam ch sig (sqrt(@0)) r
         grad0.iter().all(|x| x.is_finite()),
         "grad at r=0 must be finite, got {grad0:?}"
     );
-    let fit_b = fit(&model, &[("r".into(), 0.0)], None, &combine_fit::quiet).unwrap();
+    let fit_b = fit(&model, &[("r".into(), 0.0)], None, &hep_combine::quiet).unwrap();
     assert!(fit_b.converged && fit_b.nll.is_finite());
 
     // (-2)^2 with variable exponent: no NaN poisoning in d/dy!
@@ -661,7 +661,7 @@ rate -1 -1
 ",
     )
     .unwrap();
-    let err = combine_fit::load(card_neg.to_str().unwrap(), "125", &combine_fit::quiet).unwrap_err();
+    let err = hep_combine::load(card_neg.to_str().unwrap(), "125", &hep_combine::quiet).unwrap_err();
     assert!(
         err.contains("non-positive integral"),
         "expected hard error on negative-integral template, got: {err}"
@@ -685,7 +685,7 @@ rate 0 -1
 ",
     )
     .unwrap();
-    let (_, m_ok) = combine_fit::load(card_zero.to_str().unwrap(), "125", &combine_fit::quiet).unwrap();
+    let (_, m_ok) = hep_combine::load(card_zero.to_str().unwrap(), "125", &hep_combine::quiet).unwrap();
     assert_eq!(m_ok.bins.len(), 2);
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -723,7 +723,7 @@ cr gmN 10 - 2.0
 ",
     )
     .unwrap();
-    let (_, m) = combine_fit::load(card_m1.to_str().unwrap(), "125", &combine_fit::quiet).unwrap();
+    let (_, m) = hep_combine::load(card_m1.to_str().unwrap(), "125", &hep_combine::quiet).unwrap();
     // At nominal (cr = N+1 = 11): bkg = 2.0 * 11 * [1,2,3,4,10]/20 = [1.1, 2.2, 3.3, 4.4, 11.0]
     let y = m.cell_yields(&m.nominal(1.0));
     let bkg_yields: Vec<f64> = m
@@ -757,7 +757,7 @@ cr gmN 0 - 0.5
 ",
     )
     .unwrap();
-    let err0 = combine_fit::load(card_gmn0.to_str().unwrap(), "125", &combine_fit::quiet).unwrap_err();
+    let err0 = hep_combine::load(card_gmn0.to_str().unwrap(), "125", &hep_combine::quiet).unwrap_err();
     assert!(
         err0.contains("Mismatch in normalizations"),
         "expected normalization mismatch error for gmN 0 + non-empty template, got: {err0}"
@@ -848,9 +848,9 @@ lumi lnN 1.02 1.02 1.02 1.02
 ",
     )
     .unwrap();
-    let (_, m) = combine_fit::load(card_path.to_str().unwrap(), "125", &combine_fit::quiet).unwrap();
+    let (_, m) = hep_combine::load(card_path.to_str().unwrap(), "125", &hep_combine::quiet).unwrap();
     assert_eq!(m.bins.len(), 4);
-    let res = fit(&m, &[], None, &combine_fit::quiet).unwrap();
+    let res = fit(&m, &[], None, &hep_combine::quiet).unwrap();
     assert!(res.converged);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -889,7 +889,7 @@ nuisance edit split bkg ch jes jes_a jes_b 0.6 0.8
 ",
     )
     .unwrap();
-    let parsed_split = combine_fit::read(split_card.to_str().unwrap()).unwrap();
+    let parsed_split = hep_combine::read(split_card.to_str().unwrap()).unwrap();
     assert_eq!(
         parsed_split
             .shape_rename_map
@@ -905,8 +905,8 @@ nuisance edit split bkg ch jes jes_a jes_b 0.6 0.8
         Some("jes")
     );
     let (_, m_split) =
-        combine_fit::load(split_card.to_str().unwrap(), "125", &combine_fit::quiet).unwrap();
-    let fit_split = fit(&m_split, &[], None, &combine_fit::quiet).unwrap();
+        hep_combine::load(split_card.to_str().unwrap(), "125", &hep_combine::quiet).unwrap();
+    let fit_split = fit(&m_split, &[], None, &hep_combine::quiet).unwrap();
     assert!(fit_split.converged);
 
     // 2. `nuisance edit rename` updates `card.constrs[*].args`!
@@ -930,7 +930,7 @@ nuisance edit rename old_s new_s
     .unwrap();
     assert_eq!(constr_card.constrs[0].args, vec!["new_s".to_string()]);
     let m_constr = Model::new(&constr_card, None).unwrap();
-    assert!(fit(&m_constr, &[], None, &combine_fit::quiet).unwrap().converged);
+    assert!(fit(&m_constr, &[], None, &hep_combine::quiet).unwrap().converged);
 
     // 3. `r param` with negative lower bound accepted!
     let r_neg = datacard::parse(
@@ -1217,13 +1217,13 @@ rate 70 20 5 40 20 70 20 40 5 20 70 40
 
     // 1. Default RegOrder::Zeroth targets 1.0 -> SM truth [1, 1, 1] has ZERO bias & ZERO penalty!
     let cfg_z = UnfoldConfig::new(pois.clone(), RegOrder::Zeroth, Some(0.2));
-    let bt_sm = bias_test(&base, &cfg_z, &[1.0, 1.0, 1.0], &combine_fit::quiet).unwrap();
+    let bt_sm = bias_test(&base, &cfg_z, &[1.0, 1.0, 1.0], &hep_combine::quiet).unwrap();
     assert_close(bt_sm.max_abs_bias, 0.0, 1e-6, "zeroth-order ridge zero bias at SM=1");
     assert_close(bt_sm.result.reg_norm_sq, 0.0, 1e-10, "zeroth-order ridge zero norm at SM=1");
 
     // Configurable custom reference (e.g. 0.0) works via unfold_with_reference
-    let r_ref1 = unfold(&base, &cfg_z, &combine_fit::quiet).unwrap();
-    let r_ref0 = unfold_with_reference(&base, &cfg_z, 0.0, &combine_fit::quiet).unwrap();
+    let r_ref1 = unfold(&base, &cfg_z, &hep_combine::quiet).unwrap();
+    let r_ref0 = unfold_with_reference(&base, &cfg_z, 0.0, &hep_combine::quiet).unwrap();
     assert!(
         r_ref1.values.iter().sum::<f64>() > r_ref0.values.iter().sum::<f64>() + 0.1,
         "reference=1.0 sum ({}) should exceed reference=0.0 sum ({})",
@@ -1244,8 +1244,8 @@ rate 70 20 5 40 20 70 20 40 5 20 70 40
     let m_obs_a = base.with_data(Some(vec![10.0, 20.0, 30.0]), None, None);
     let m_obs_b = base.with_data(Some(vec![9999.0, 1.0, 5000.0]), None, None);
 
-    let bt_a = bias_test(&m_obs_a, &cfg_unreg, &truth, &combine_fit::quiet).unwrap();
-    let bt_b = bias_test(&m_obs_b, &cfg_unreg, &truth, &combine_fit::quiet).unwrap();
+    let bt_a = bias_test(&m_obs_a, &cfg_unreg, &truth, &hep_combine::quiet).unwrap();
+    let bt_b = bias_test(&m_obs_b, &cfg_unreg, &truth, &hep_combine::quiet).unwrap();
     assert_close(bt_a.max_abs_bias, 0.0, 1e-5, "BB-lite bias_test closure (obs A)");
     assert_close(bt_b.max_abs_bias, 0.0, 1e-5, "BB-lite bias_test closure (obs B)");
     for i in 0..3 {

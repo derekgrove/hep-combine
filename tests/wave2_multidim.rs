@@ -15,14 +15,14 @@
 //! 4. Native zero-ROOT vector 2D contour plotting (`plot_contour_2d`) to PNG, SVG, and PDF from `Contour2D`,
 //!    regular `Grid`, and scattered `Random` scans (gated behind `#[cfg(feature = "plots")]`).
 
-use combine_fit::datacard;
-use combine_fit::formula;
-use combine_fit::model::{Model, YieldScale};
-use combine_fit::multidim::{
+use hep_combine::datacard;
+use hep_combine::formula;
+use hep_combine::model::{Model, YieldScale};
+use hep_combine::multidim::{
     chi2_pvalue, chi2_quantile, multi_dim_fit, parse_points_csv, MultiDimAlgo, MultiDimOptions,
     CL_1SIGMA, DELTA_NLL_68_COMBINE, TWO_DELTA_NLL_2D_68, TWO_DELTA_NLL_2D_95,
 };
-use combine_fit::quiet;
+use hep_combine::quiet;
 
 /// 2-channel, 2-signal counting card matching the live `cascades-combine` 2-POI oracle.
 const CARD_2CH_2POI: &str = "\
@@ -1157,9 +1157,9 @@ fn edge_cases_boundary_clipped_contour_infinite_bounds_ndof3_bb_fastscan_and_err
 #[cfg(feature = "plots")]
 #[test]
 fn contour_2d_plots_png_svg_pdf_from_contour2d_grid_and_random() {
-    use combine_fit::plots::{plot_contour_2d, ContourPlotOptions};
+    use hep_combine::plots::{plot_contour_2d, ContourPlotOptions};
 
-    let dir = std::env::temp_dir().join(format!("combine_fit_wave2_contour_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("hep_combine_wave2_contour_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 

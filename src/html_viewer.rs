@@ -1725,7 +1725,7 @@ pub fn render_datacard_viewer_html_with_blind(
 <header class="topbar">
   <div class="brand">
     <h1>{escaped_title}</h1>
-    <div class="sub">combine-fit offline datacard viewer &middot; {escaped_path}</div>
+    <div class="sub">hep-combine offline datacard viewer &middot; {escaped_path}</div>
   </div>
   <div class="actions">
     <button class="btn" id="download-json">Download JSON</button>
@@ -1734,7 +1734,7 @@ pub fn render_datacard_viewer_html_with_blind(
 </header>
 <main class="container">
   <div id="datacard-root"></div>
-  <div class="footer">Generated offline by combine-fit &middot; zero external dependencies</div>
+  <div class="footer">Generated offline by hep-combine &middot; zero external dependencies</div>
 </main>
 <div class="tooltip" id="cf-tooltip"></div>
 <script>
@@ -1787,7 +1787,7 @@ pub fn render_covariance_viewer_html(
 <header class="topbar">
   <div class="brand">
     <h1>{escaped_title}</h1>
-    <div class="sub">combine-fit offline covariance &amp; correlation viewer</div>
+    <div class="sub">hep-combine offline covariance &amp; correlation viewer</div>
   </div>
   <div class="actions">
     <button class="btn" id="download-json">Download JSON</button>
@@ -1796,7 +1796,7 @@ pub fn render_covariance_viewer_html(
 </header>
 <main class="container">
   <div id="cov-root"></div>
-  <div class="footer">Generated offline by combine-fit &middot; zero external dependencies</div>
+  <div class="footer">Generated offline by hep-combine &middot; zero external dependencies</div>
 </main>
 <div class="tooltip" id="cf-tooltip"></div>
 <script>
@@ -1828,7 +1828,7 @@ renderCovarianceWidget("cov-root", COV_DATA, covState);
 /// and one-click JSON download) into one self-contained HTML5 file.
 pub fn render_analysis_report_html(report: &HtmlAnalysisReport) -> String {
     let title = if report.title.trim().is_empty() {
-        "combine-fit Analysis Report"
+        "hep-combine Analysis Report"
     } else {
         report.title.as_str()
     };
@@ -1836,7 +1836,7 @@ pub fn render_analysis_report_html(report: &HtmlAnalysisReport) -> String {
     let subtitle_str = report
         .subtitle
         .as_deref()
-        .unwrap_or("combine-fit CMS pre-approval interactive dashboard");
+        .unwrap_or("hep-combine CMS pre-approval interactive dashboard");
     let escaped_subtitle = escape_html(subtitle_str);
 
     let datacard_json = report
@@ -1876,7 +1876,7 @@ pub fn render_analysis_report_html(report: &HtmlAnalysisReport) -> String {
         .unwrap_or(Value::Null);
 
     let root_payload = json!({
-        "format": "combine_fit_html_report_v1",
+        "format": "hep_combine_html_report_v1",
         "title": title,
         "subtitle": subtitle_str,
         "blind": report.blind,
@@ -2377,7 +2377,7 @@ activateTab("overview");
   <section class="panel" id="panel-scans"></section>
   <section class="panel" id="panel-stats"></section>
   <section class="panel" id="panel-plots"><div class="svg-grid">{svg_cards_html}</div></section>
-  <div class="footer">Generated offline by combine-fit &middot; zero external dependencies</div>
+  <div class="footer">Generated offline by hep-combine &middot; zero external dependencies</div>
 </main>
 <div class="tooltip" id="cf-tooltip"></div>
 <script>

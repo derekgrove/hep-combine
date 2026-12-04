@@ -8,16 +8,16 @@
 //! (`--signalStrengthForExpected` / `IR-03` / `IR-04` / `IR-06` / `IR-08`) equations so all tests
 //! run deterministically offline.
 
-use combine_fit::datacard;
-use combine_fit::fit::{fit, hessian, hessian_fg};
-use combine_fit::impacts::{impacts, profile_interval};
-use combine_fit::model::{Model, YieldScale};
-use combine_fit::stats::{
+use hep_combine::datacard;
+use hep_combine::fit::{fit, hessian, hessian_fg};
+use hep_combine::impacts::{impacts, profile_interval};
+use hep_combine::model::{Model, YieldScale};
+use hep_combine::stats::{
     cls_with, limit_from_grid, limits, limits_with, norm_cdf, norm_isf, norm_ppf, norm_sf,
     significance, significance_with, single_point, LimitRule, LimitsOptions, Profile,
     SignificanceOptions, SinglePointResult, QUANTILES,
 };
-use combine_fit::quiet;
+use hep_combine::quiet;
 
 fn parse_model(text: &str) -> Model {
     let card = datacard::parse("card.txt", text).expect("valid card");
@@ -266,7 +266,7 @@ fn bb_profile_negative_r_and_zero_discriminant_edge() {
     // Verify autoMCStats BB-lite model with negative r has finite NLL, exact analytic gradient
     // when raw bin yield V_B < 0 in a zero-count BB bin, and clean converged fit on deficit data.
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/mcstats.txt");
-    let (_, m) = combine_fit::load(path, "120", &quiet).unwrap();
+    let (_, m) = hep_combine::load(path, "120", &quiet).unwrap();
     let m_neg = m.with_poi_bounds(-5.0, 20.0);
     // At r = -1.0, norm = 1.0: V_B = -1.0 + 0.5 = -0.5 < 0 with n_B = 0; analytic grad matches FD!
     let p_pin = [0.05, -0.1, 1.0, -1.0];
@@ -1095,7 +1095,7 @@ fn single_point_and_limit_from_grid_match_combine_oracle() {
     // Direct cls_with check: bounded q_tilde_mu (r >= 0) vs unbounded ATLAS q_mu (r free < 0),
     // plus piecewise q_tilde_mu branch vs standard branch on the same qmu > qA (AM-GM: (qmu+qA)/(2 sqrt(qA)) > sqrt(qmu)).
     let def_neg = def.allow_negative_poi();
-    let asimov_def = combine_fit::stats::asimov_background(&def, false, &quiet);
+    let asimov_def = hep_combine::stats::asimov_background(&def, false, &quiet);
     let mut pd_bdd = Profile::new(&def);
     let mut pd_unb = Profile::new(&def_neg);
     let mut pa = Profile::new(&asimov_def);
@@ -1108,8 +1108,8 @@ fn single_point_and_limit_from_grid_match_combine_oracle() {
 
 #[test]
 fn find_minima_explores_multimodal_pois_and_preserves_mirror_minima() {
-    use combine_fit::fit::find_minima;
-    use combine_fit::physics_model::declarative::DeclarativeModel;
+    use hep_combine::fit::find_minima;
+    use hep_combine::physics_model::declarative::DeclarativeModel;
 
     // 1. Exact mirror-degenerate quadratic model: mu(c) = c^2, bkg = 20, sig = 4, obs = 36
     //    -> exact global minima at c = +2.0 and c = -2.0 with identical NLL!

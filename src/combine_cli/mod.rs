@@ -1,5 +1,5 @@
-//! `combine`'s command line on combine-fit's machinery: the same flags, file names, trees and printed lines for the binned,
-//! parametric, and discrete-profiling methods. Run it as `combine-fit combine ...`, or through a link named `combine`.
+//! `combine`'s command line on hep-combine's machinery: the same flags, file names, trees and printed lines for the binned,
+//! parametric, and discrete-profiling methods. Run it as `hep-combine combine ...`, or through a link named `combine`.
 //! A flag it does not know stops the run: silently ignoring one could change the answer. The output files are written
 //! uncompressed with hep-root's writer ([`hep_root::write`]), without ROOT.
 //!
@@ -55,7 +55,7 @@ const ROBUST_FIT_UNFOUND: &str = "combine: --robustFit: nothing but r is fitted,
 fn preamble(o: &Options) {
     println!(" <<< Combine >>> ");
     println!(
-        " <<< combine-fit {}, Combine v10.3.1 / v11.1.0 command line >>>",
+        " <<< hep-combine {}, Combine v10.3.1 / v11.1.0 command line >>>",
         env!("CARGO_PKG_VERSION")
     );
     println!(">>> Random number generator seed is {}", o.seed);

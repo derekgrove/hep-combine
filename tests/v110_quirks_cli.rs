@@ -1,7 +1,7 @@
 //! Integration tests for `v1.1.0` Combine Quirk Registry (`--quirks strict|safe|list`, `EXT-11`)
 //! and Boost-compatible table-driven front-end option parser (`EXT-18`, `REV-UX-02` rescoped):
 //!
-//! 1. Centralized quirk registry (`--quirks list`, `combine-fit quirks`, `combine-fit --quirks list`,
+//! 1. Centralized quirk registry (`--quirks list`, `hep-combine quirks`, `hep-combine --quirks list`,
 //!    `QuirkMode`, `QuirkTracker` deduplication) covering all 7 documented quirks (`Q003`, `Q004`,
 //!    `Q005`, `Q006`, `Q007`, `Q008`, `Q012`).
 //! 2. `--quirks strict` (default) vs `--quirks safe` behavioral parity and `[quirk Qxxx]` notices:
@@ -22,14 +22,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use combine_fit::multidim;
-use combine_fit::quirks::{
+use hep_combine::multidim;
+use hep_combine::quirks::{
     self, OptionKind, PrefixError, QuirkMode, QuirkTracker, COMBINE_OPTIONS, REGISTRY,
 };
 use hep_root::columns::Kind;
 use hep_root::{LocalFile, RootFile};
 
-const BIN: &str = env!("CARGO_BIN_EXE_combine-fit");
+const BIN: &str = env!("CARGO_BIN_EXE_hep-combine");
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -73,7 +73,7 @@ fn run_bin(dir: &Scratch, args: &[&str]) -> Output {
         .current_dir(&dir.0)
         .args(args)
         .output()
-        .expect("run combine-fit")
+        .expect("run hep-combine")
 }
 
 fn run_ok(dir: &Scratch, args: &[&str]) -> (String, String) {
@@ -187,7 +187,7 @@ fn quirks_list_cli_and_registry_api() {
     assert!(!tracker.emit("Q003"), "duplicate emit must be suppressed");
     assert_eq!(tracker.emitted_ids(), vec!["Q003".to_string()]);
 
-    // `combine-fit combine --quirks list` (and prefix `--quirk list`) exits 0 without a datacard
+    // `hep-combine combine --quirks list` (and prefix `--quirk list`) exits 0 without a datacard
     for args in [
         &["combine", "--quirks", "list"][..],
         &["combine", "--quirk", "list"][..],
@@ -203,7 +203,7 @@ fn quirks_list_cli_and_registry_api() {
         assert!(stdout.contains("strict:") && stdout.contains("safe:"), "{stdout}");
     }
 
-    // `combine-fit quirks --json` returns structured JSON array of all 7 quirks
+    // `hep-combine quirks --json` returns structured JSON array of all 7 quirks
     let (json_out, _) = run_ok(&dir, &["quirks", "--json"]);
     let parsed: serde_json::Value = serde_json::from_str(&json_out).expect("valid quirks JSON");
     let arr = parsed.as_array().expect("JSON array");
@@ -253,7 +253,7 @@ fn q003_asymptotic_pmu_strict_vs_safe() {
         let q = column_f64(&f, "limit", "quantileExpected");
         assert_eq!(lim.len(), 5);
         assert!((q[0] - 0.025).abs() < 1e-5);
-        // Real Combine gives ~0.2441 (combine-fit strict gives ~0.2508 > 0.20)
+        // Real Combine gives ~0.2441 (hep-combine strict gives ~0.2508 > 0.20)
         assert!(
             lim[0] > 0.20 && lim[0] < 0.35,
             "strict Pmu -2sigma must reproduce Combine positive branch (~0.25), got {}",

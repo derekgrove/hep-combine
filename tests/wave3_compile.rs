@@ -23,23 +23,23 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use combine_fit::parametric::{
+use hep_combine::parametric::{
     asymptotic_limits_parametric, fit_parametric, significance_parametric, ParametricChannel,
     ParametricModel,
 };
-use combine_fit::quiet;
-use combine_fit::stats::{LimitRule, LimitsOptions, SignificanceOptions};
-use combine_fit::workspace::compile::{
+use hep_combine::quiet;
+use hep_combine::stats::{LimitRule, LimitsOptions, SignificanceOptions};
+use hep_combine::workspace::compile::{
     compile_parametric_datacard, compile_workspace, load_and_compile, CompileOptions,
 };
-use combine_fit::workspace::declarative::{
+use hep_combine::workspace::declarative::{
     export_hs3_json, parse_declarative_toml, parse_hs3_json,
 };
-use combine_fit::workspace::graph::{
+use hep_combine::workspace::graph::{
     RooBinning, RooDataHistDef, RooDataSetDef, RooFormulaDef, RooFuncDef, RooModelConfigDef,
     RooPdfDef, RooVarDef, RooWorkspaceGraph,
 };
-use combine_fit::workspace::read_rooworkspace;
+use hep_combine::workspace::read_rooworkspace;
 
 fn fixture_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -97,7 +97,7 @@ fn audit_gradient(label: &str, model: &ParametricModel, params: &[f64]) {
     }
 }
 
-fn fit_val(res: &combine_fit::fit::FitResult, name: &str) -> (f64, f64) {
+fn fit_val(res: &hep_combine::fit::FitResult, name: &str) -> (f64, f64) {
     let pos = res
         .names
         .iter()
@@ -444,7 +444,7 @@ fn compile_simul_2d_root_with_snapshot_and_match_live_roofit() {
 // =============================================================================
 
 #[test]
-fn compile_t2w_parametric_root_and_match_live_combine_fit_sig_limits() {
+fn compile_t2w_parametric_root_and_match_live_hep_combine_sig_limits() {
     let path = fixture_path("t2w_parametric_ws.root");
     let cw = load_and_compile(&path, None, &CompileOptions::default(), &quiet).unwrap();
 
@@ -946,7 +946,7 @@ fn compile_parametric_and_hybrid_combine_datacards() {
     let ws_abs = fixture_path("hgg_multipdf_ws.root");
     let ws_str = ws_abs.to_str().unwrap();
     let tmp_dir = std::env::temp_dir().join(format!(
-        "combine_fit_wave3_compile_test_{}",
+        "hep_combine_wave3_compile_test_{}",
         std::process::id()
     ));
     std::fs::create_dir_all(&tmp_dir).unwrap();
@@ -1442,7 +1442,7 @@ fn compile_binned_datahist_unwraps_parametric_shape_bin_pdf() {
         } => {
             assert_eq!(bin_edges, &vec![100.0, 115.0, 125.0, 135.0, 150.0]);
             assert!(
-                matches!(components[0].pdf, combine_fit::pdfs::Pdf::Gaussian(_)),
+                matches!(components[0].pdf, hep_combine::pdfs::Pdf::Gaussian(_)),
                 "expected ParametricShapeBinPdf to unwrap to Gaussian inside BinnedParametric"
             );
         }

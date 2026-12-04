@@ -10,23 +10,23 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use combine_fit::cards::{combine_cards, format_datacard, CombineCardsOptions};
-use combine_fit::diagnostics::{fit_diagnostics, full_covariance, profile_poi_interval};
-use combine_fit::fast_scan::{fast_scan, FastScanConfig};
-use combine_fit::fit::fit;
-use combine_fit::postfit_shapes::{
+use hep_combine::cards::{combine_cards, format_datacard, CombineCardsOptions};
+use hep_combine::diagnostics::{fit_diagnostics, full_covariance, profile_poi_interval};
+use hep_combine::fast_scan::{fast_scan, FastScanConfig};
+use hep_combine::fit::fit;
+use hep_combine::postfit_shapes::{
     compute_postfit_shapes, condition_covariance, condition_covariance_and_point,
     load_with_bin_edges, schur_complement, write_postfit_shapes, PostFitShapesOptions,
 };
-use combine_fit::pulls::{
+use hep_combine::pulls::{
     compat_asym, diff_pull_asym, linear_impact, PullDef, PullTable, PullValue,
 };
-use combine_fit::selector::{apply_combine_v11_config, ParamConfig};
-use combine_fit::shapes::BinEdges;
-use combine_fit::snapshot::{breakdown, breakdown_with, Snapshot};
-use combine_fit::stats;
-use combine_fit::zscore::GofSummary;
-use combine_fit::{datacard, quiet, Model};
+use hep_combine::selector::{apply_combine_v11_config, ParamConfig};
+use hep_combine::shapes::BinEdges;
+use hep_combine::snapshot::{breakdown, breakdown_with, Snapshot};
+use hep_combine::stats;
+use hep_combine::zscore::GofSummary;
+use hep_combine::{datacard, quiet, Model};
 use hep_root::histogram::BinErrorOption;
 use hep_root::write::{Axis, Directory, Histogram, HistogramClass, Options as WriteOptions};
 use hep_root::{AnyHistogram, LocalFile, RootFile};
@@ -41,7 +41,7 @@ impl TempDir {
     fn new(tag: &str) -> Self {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "combine_fit_w1_oracle_{tag}_{}_{n}",
+            "hep_combine_w1_oracle_{tag}_{}_{n}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

@@ -5,11 +5,11 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use combine_fit::diagnostics::{fit_diagnostics, garwood, prepost_csv, yields, Yields};
-use combine_fit::impacts::impacts;
-use combine_fit::stats::{limits, significance, QUANTILES};
-use combine_fit::zscore::{bin_z, table, zscores};
-use combine_fit::{fit, quiet, Model};
+use hep_combine::diagnostics::{fit_diagnostics, garwood, prepost_csv, yields, Yields};
+use hep_combine::impacts::impacts;
+use hep_combine::stats::{limits, significance, QUANTILES};
+use hep_combine::zscore::{bin_z, table, zscores};
+use hep_combine::{fit, quiet, Model};
 use nalgebra::DMatrix;
 use serde_json::Value;
 
@@ -18,7 +18,7 @@ fn one_bin(n: f64, s: f64, b: f64, lnn: Option<f64>) -> Model {
     let text = format!(
         "bin a\nobservation {n}\nbin a a\nprocess sig bkg\nprocess 0 1\nrate {s} {b}{syst}\n"
     );
-    Model::new(&combine_fit::datacard::parse("one.txt", &text).unwrap(), None).unwrap()
+    Model::new(&hep_combine::datacard::parse("one.txt", &text).unwrap(), None).unwrap()
 }
 
 /// Equal to `rel` relative (both NaN counts as equal).
@@ -84,7 +84,7 @@ fn median_expected_limit_without_systematics() {
     let (s, b) = (5.0, 20.0);
     let out = limits(&one_bin(20.0, s, b, None), 0.95, false, true, &quiet).unwrap();
     let q = |mu: f64| 2.0 * (mu * s - b * (1.0 + mu * s / b).ln());
-    let median = combine_fit::roots::brentq(
+    let median = hep_combine::roots::brentq(
         &mut |mu| q(mu) - 1.959963984540054f64.powi(2),
         1e-6,
         100.0,
@@ -126,7 +126,7 @@ fn diagnostics_and_csv() {
     assert!(close(pre[0], 20.0, 1e-12));
     assert!(close(pre[1], 20.0 * 1.2f64.ln(), 1e-6)); // linear: b x log(kappa)
     assert!(post[0] > 20.0); // pulled up towards 30
-    let dir = std::env::temp_dir().join(format!("combine_fit_csv_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("hep_combine_csv_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let csv = dir.join("out.csv");
     let z = prepost_csv(&d, &csv, "fit_b").unwrap();
@@ -185,7 +185,7 @@ fn fit_holds_r_at_its_bound_and_fits_nothing_when_all_is_fixed() {
 #[cfg(feature = "plots")]
 #[test]
 fn limit_map_and_bands() {
-    use combine_fit::plots;
+    use hep_combine::plots;
     let mut lim = Vec::new();
     for mp in [100, 200, 300, 400] {
         for dm in [10, 40, 80] {
@@ -205,7 +205,7 @@ fn limit_map_and_bands() {
             ));
         }
     }
-    let dir = std::env::temp_dir().join(format!("combine_fit_plots_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("hep_combine_plots_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for ext in ["png", "svg", "pdf"] {
         let map = dir.join(format!("map.{ext}"));
@@ -284,12 +284,12 @@ fn model(entry: &Value) -> Model {
     match entry["path"].as_str() {
         Some(p) => {
             let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(p);
-            combine_fit::load(path.to_str().unwrap(), "120", &quiet)
+            hep_combine::load(path.to_str().unwrap(), "120", &quiet)
                 .unwrap()
                 .1
         }
         None => Model::new(
-            &combine_fit::datacard::parse("card.txt", entry["card"].as_str().unwrap()).unwrap(),
+            &hep_combine::datacard::parse("card.txt", entry["card"].as_str().unwrap()).unwrap(),
             None,
         )
         .unwrap(),
@@ -316,7 +316,7 @@ fn cards() -> Vec<(String, &'static Value, Model)> {
         .collect()
 }
 
-fn same_limits(name: &str, got: &combine_fit::stats::Limits, want: &Value) {
+fn same_limits(name: &str, got: &hep_combine::stats::Limits, want: &Value) {
     for (key, _) in QUANTILES.iter().chain([("obs", 0.0)].iter()) {
         if let Some(w) = want.get(*key).and_then(|v| v.as_f64()) {
             let g = got.get(key).unwrap();
@@ -481,7 +481,7 @@ fn yields_and_linear_errors_equal_python_at_the_same_point() {
 /// `[references/oracle_stats.json-dependent]`
 #[test]
 fn diagnostics_equal_python() {
-    let dir = std::env::temp_dir().join(format!("combine_fit_diag_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("hep_combine_diag_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for (name, entry, m) in cards() {
         let d = fit_diagnostics(&m, 0, 1, false, &quiet).unwrap();
@@ -518,7 +518,7 @@ fn diagnostics_equal_python() {
                         } else {
                             &d.fit_s.as_ref().unwrap().result
                         };
-                        let stage_cov = combine_fit::diagnostics::full_covariance(&m, stage_res);
+                        let stage_cov = hep_combine::diagnostics::full_covariance(&m, stage_res);
                         let exact_err =
                             exact_profiled_bin_total_err(&m, &stage_res.point, &stage_cov, bin_idx);
                         assert!(
@@ -630,7 +630,7 @@ fn toy_errors_agree_with_python_statistically() {
         .unwrap();
     let _ = entry;
     let fb = fit(&m, &[("r".into(), 0.0)], None, &quiet).unwrap();
-    let cov = combine_fit::diagnostics::full_covariance(&m, &fb);
+    let cov = hep_combine::diagnostics::full_covariance(&m, &fb);
     let got = yields(
         &m,
         &fb.point,
@@ -733,14 +733,14 @@ fn zscores_and_garwood_equal_python() {
         } else {
             if n == 0.0 {
                 let exact_pd = (-b + 0.5 * s * s).exp()
-                    * combine_fit::stats::norm_cdf((b - s * s) / s)
-                    / combine_fit::stats::norm_cdf(b / s);
+                    * hep_combine::stats::norm_cdf((b - s * s) / s)
+                    / hep_combine::stats::norm_cdf(b / s);
                 assert!((pd - exact_pd).abs() < 1e-12, "{v:?}: pd={pd} vs exact={exact_pd}");
             } else if n == 1.0 {
                 let exact_pe = 1.0
                     - (-b + 0.5 * s * s).exp()
-                        * combine_fit::stats::norm_cdf((b - s * s) / s)
-                        / combine_fit::stats::norm_cdf(b / s);
+                        * hep_combine::stats::norm_cdf((b - s * s) / s)
+                        / hep_combine::stats::norm_cdf(b / s);
                 assert!((pe - exact_pe).abs() < 1e-12, "{v:?}: pe={pe} vs exact={exact_pe}");
             }
             assert!(
@@ -764,7 +764,7 @@ fn zscores_and_garwood_equal_python() {
 fn rate_param_on_its_bound_has_a_gradient() {
     // the analytic gradient at norm = 0 (its lower bound) is the limit of the gradient above it, not 0/0
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/mcstats.txt");
-    let (_, m) = combine_fit::load(path.to_str().unwrap(), "120", &quiet).unwrap();
+    let (_, m) = hep_combine::load(path.to_str().unwrap(), "120", &quiet).unwrap();
     let p = [-0.1, -0.3, 0.0, 16.0];
     let (_, g) = m.nll_and_grad(&p);
     let (_, above) = m.nll_and_grad(&[-0.1, -0.3, 1e-9, 16.0]);
@@ -790,10 +790,10 @@ fn rate_param_on_its_bound_has_a_gradient() {
 #[test]
 fn mcstats_postfit_linear_vs_closed_form_and_toy_parity() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/mcstats.txt");
-    let (_, m) = combine_fit::load(path.to_str().unwrap(), "120", &quiet).unwrap();
+    let (_, m) = hep_combine::load(path.to_str().unwrap(), "120", &quiet).unwrap();
     let d_lin = fit_diagnostics(&m, 0, 1, false, &quiet).unwrap();
     let d_toy = fit_diagnostics(&m, 20_000, 123456, false, &quiet).unwrap();
-    let cov_b = combine_fit::diagnostics::full_covariance(&m, &d_lin.fit_b.result);
+    let cov_b = hep_combine::diagnostics::full_covariance(&m, &d_lin.fit_b.result);
     for bin_idx in 0..m.bins.len() {
         let lin_err = d_lin.fit_b.yields.bins[bin_idx].total[1];
         let exact_err = exact_profiled_bin_total_err(&m, &d_lin.fit_b.result.point, &cov_b, bin_idx);

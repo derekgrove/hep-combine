@@ -10,54 +10,54 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use combine_fit::bayesian::{
+use hep_combine::bayesian::{
     bayesian_simple, bayesian_toy_mc, markov_chain_mc, BayesianOptions, IntervalKind, McmcOptions,
     PriorKind, ProposalKind,
 };
-use combine_fit::cards::tools::{
+use hep_combine::cards::tools::{
     apply_rebin_map, auto_rebin_histogram, card_to_csv, card_to_records_json, prune_uncertainties,
     AutoRebinOptions, MergeDirection, PruneOptions,
 };
-use combine_fit::ccc::{channel_compatibility_check, CccOptions};
-use combine_fit::datacard::{
+use hep_combine::ccc::{channel_compatibility_check, CccOptions};
+use hep_combine::datacard::{
     parse, AutoMcStats, Datacard, Effect, LogNormal, ShapesLine,
 };
-use combine_fit::exotic_pdfs::{
+use hep_combine::exotic_pdfs::{
     attach_linear_yield_scaling, evaluate_with_exotics, fit_with_exotics, linear_yield_scale,
     ExoticConstraint, SemanticRtdConfig,
 };
-use combine_fit::fit::{fit, FitResult, Rng};
-use combine_fit::formula;
-use combine_fit::global_impacts::{
+use hep_combine::fit::{fit, FitResult, Rng};
+use hep_combine::formula;
+use hep_combine::global_impacts::{
     global_observable_impacts_from_fit, global_observable_impacts_from_krylov,
     propagate_all_masked_channels, propagate_masked_observables_from_fit, DerivedObservableSpec,
     ObservableArg,
 };
-use combine_fit::gof_extra::{
+use hep_combine::gof_extra::{
     ad_statistic, ks_statistic, run_gof_extra, GofAlgorithm, GofExtraOptions,
 };
-use combine_fit::hs3::{
+use hep_combine::hs3::{
     apply_pyhf_patch, apply_pyhf_patchset, export_model_to_hs3_json, import_model_from_hs3_json,
     import_pyhf_json,
 };
-use combine_fit::html_viewer::{
+use hep_combine::html_viewer::{
     render_analysis_report_html, render_covariance_viewer_html, render_datacard_viewer_html,
     HtmlAnalysisReport, HtmlScanSeries, HtmlSvgPlot,
 };
-use combine_fit::impacts::impacts;
-use combine_fit::krylov::{fit_krylov, poi_covariance_matrix_free, KrylovOptions};
-use combine_fit::model::{McErrors, Model, YieldScale};
-use combine_fit::morph::{
+use hep_combine::impacts::impacts;
+use hep_combine::krylov::{fit_krylov, poi_covariance_matrix_free, KrylovOptions};
+use hep_combine::model::{McErrors, Model, YieldScale};
+use hep_combine::morph::{
     horizontal_morph_grid, moment_morph_1d, Extrapolation, MomentMorphMode, RbfKernel, Spline1D,
     Spline1DKind, SplineND, SplineNDOptions,
 };
-use combine_fit::pulls::{PullDef, PullTable};
-use combine_fit::simplified::{
+use hep_combine::pulls::{PullDef, PullTable};
+use hep_combine::simplified::{
     extract_simplified_likelihood_prefit, CompositeSlLikelihood, SimplifiedLikelihood,
 };
-use combine_fit::stats::{limits, significance};
-use combine_fit::toys::ToyMode;
-use combine_fit::{load, quiet};
+use hep_combine::stats::{limits, significance};
+use hep_combine::toys::ToyMode;
+use hep_combine::{load, quiet};
 use hep_root::write::{Axis, Directory, Histogram, HistogramClass, Options as WriteOptions};
 use nalgebra::{DMatrix, DVector};
 use serde_json::Value;
@@ -67,7 +67,7 @@ static SCRATCH_ID: AtomicUsize = AtomicUsize::new(0);
 fn scratch_dir(tag: &str) -> PathBuf {
     let id = SCRATCH_ID.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "combine_fit_w4_oracle_{tag}_{}_{id}",
+        "hep_combine_w4_oracle_{tag}_{}_{id}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);

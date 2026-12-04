@@ -2,26 +2,26 @@
 //! checks between the unified `crate::likelihood` engine and the existing `stats`, `parametric`,
 //! and `discrete` entry points (`v1.1.0` `REV-ARCH-03` / `EXT-08`).
 
-use combine_fit::datacard::parse;
-use combine_fit::discrete::{
+use hep_combine::datacard::parse;
+use hep_combine::discrete::{
     envelope_limits, envelope_significance, DiscreteCandidate, DiscreteModel, DiscreteSlot,
     EnvelopeStrategy,
 };
-use combine_fit::likelihood::{
+use hep_combine::likelihood::{
     asymptotic_limits_generic, cls_at_r, limit_from_grid, norm_cdf, norm_isf, norm_ppf, norm_sf,
     pmu_at_r, significance_generic, single_point_generic, DiscreteLikelihood, Likelihood,
     ProfileCache, ProfileableLikelihood,
 };
-use combine_fit::parametric::{
+use hep_combine::parametric::{
     asymptotic_limits_parametric, significance_parametric, BinnedParametricData, ParamComponent,
     ParametricChannel, ParametricModel,
 };
-use combine_fit::pdfs::{Exponential, Gaussian, ParamRef, Pdf, PowerLaw};
-use combine_fit::stats::{
+use hep_combine::pdfs::{Exponential, Gaussian, ParamRef, Pdf, PowerLaw};
+use hep_combine::stats::{
     cls_with, limits, limits_with, significance_with, single_point, LimitRule, Limits,
     LimitsOptions, Profile, Significance, SignificanceOptions, SinglePointResult,
 };
-use combine_fit::{quiet, Model};
+use hep_combine::{quiet, Model};
 
 // ============================================================================
 // Fixtures (Binned Model, ParametricModel, 1-Slot & 2-Slot DiscreteModel)
@@ -770,7 +770,7 @@ fn exact_parity_binned_stats_vs_generic_likelihood() {
     }
 
     // cls_with vs cls_at_r & pmu_at_r parity
-    let asimov = combine_fit::stats::asimov_background(&m_def, false, &quiet);
+    let asimov = hep_combine::stats::asimov_background(&m_def, false, &quiet);
     let m_def_neg = m_def.allow_negative_poi();
     let mut pd_s = Profile::new(&m_def_neg);
     let mut pa_s = Profile::new(&asimov);

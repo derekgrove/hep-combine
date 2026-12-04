@@ -6,8 +6,8 @@
 
 use std::path::PathBuf;
 
-use combine_fit::diagnostics::fit_diagnostics_with;
-use combine_fit::{fit, load, quiet, Model};
+use hep_combine::diagnostics::fit_diagnostics_with;
+use hep_combine::{fit, load, quiet, Model};
 use hep_root::write::{Axis, Directory, Histogram, HistogramClass, Options};
 
 /// Write `text` as `<tmp>/rules/<name>/card.txt`.
@@ -61,7 +61,7 @@ fn lines_that_are_not_the_cards_are_skipped_before_the_rate_line() {
 fn a_systematic_before_the_rate_line_is_an_error() {
     for (name, line) in [("lnn", "lumi lnN 1.02 1.02 1.02 1.02"), ("rateparam", "SF rateParam A bkg 1 [0,5]"), ("param", "tf param 1 0.1"), ("auto", "* autoMCStats 10")] {
         let text = two_channels("30 200", "5 25 0.5 190", "").replace("bin A A B B", &format!("{line}\nbin A A B B"));
-        let e = combine_fit::read(&card(&format!("early_{name}"), &text)).unwrap_err().to_string();
+        let e = hep_combine::read(&card(&format!("early_{name}"), &text)).unwrap_err().to_string();
         assert!(e.contains("card.txt:8:") && e.contains("comes before the rate line"), "{line}: {e}");
     }
 }
@@ -125,7 +125,7 @@ fn a_param_line_makes_its_parameter() {
     let m = model("param_range", &ranged);
     assert_eq!(m.bounds[m.index("tf")], (0.9, 1.3));
     let bad = two_channels("30 200", "5 25 0.5 190", "tf param 1 0.1 0.9,1.3\ntf rateParam A bkg 1.2 [0,5]\n");
-    let e = combine_fit::read(&card("param_bad_range", &bad)).unwrap_err().to_string();
+    let e = hep_combine::read(&card("param_bad_range", &bad)).unwrap_err().to_string();
     assert!(e.contains("param range should be [min,max]"), "{e}");
 }
 
@@ -146,7 +146,7 @@ fn a_formula_can_use_a_parameter_a_param_line_makes() {
     assert!(near(m.cell_yields(&p)[0], 4.4, 1e-12));
     let ((a, b), _) = background_fit(&m);
     assert!(near(a, 8.7523, 2e-5) && near(b, 97.2476, 2e-5), "{a} {b}");
-    let z = combine_fit::stats::significance(&m, false, 1.0, &quiet).significance;
+    let z = hep_combine::stats::significance(&m, false, 1.0, &quiet).significance;
     assert!(near(z, 2.31591, 2e-5), "{z}");
 }
 
@@ -201,7 +201,7 @@ fn a_signal_strength_at_zero_has_no_variance_in_the_yields() {
     // the covariance the yields take: nothing for r, and the others as the background-only fit has them
     let fs = fit(&m, &[], None, &quiet).unwrap();
     let fb = fit(&m, &[("r".into(), 0.0)], None, &quiet).unwrap();
-    let (cs, cb) = (combine_fit::diagnostics::full_covariance(&m, &fs), combine_fit::diagnostics::full_covariance(&m, &fb));
+    let (cs, cb) = (hep_combine::diagnostics::full_covariance(&m, &fs), hep_combine::diagnostics::full_covariance(&m, &fb));
     let r = m.index("r");
     for i in 0..m.names.len() {
         assert_eq!(cs[(i, r)], 0.0);
@@ -335,7 +335,7 @@ fn a_param_line_on_the_signal_strength_constrains_it() {
         ("r param 2 0.25", (1.0, 3.0)),
         ("r param 1 0.5 [0.5,3]", (0.5, 3.0)),
     ] {
-        let parsed = combine_fit::read(&card(
+        let parsed = hep_combine::read(&card(
             "param_r_range",
             &one_channel("12", "1.05", &format!("{line}\n")),
         ))
@@ -414,7 +414,7 @@ fn names_that_no_card_means_are_refused() {
 fn the_cards_keywords_are_read_before_the_rate_line_only() {
     let plain = two_channels("30 200", "5 25 0.5 190", "");
     for line in ["rate 50 100 50 100", "bin A A B B", "process sig bkg sig bkg", "observation 1 2", "shapes * * FAKE", "kmax 3"] {
-        let e = combine_fit::read(&card("keyword_after", &format!("{plain}{line}\n"))).unwrap_err().to_string();
+        let e = hep_combine::read(&card("keyword_after", &format!("{plain}{line}\n"))).unwrap_err().to_string();
         let key = line.split(' ').next().unwrap();
         assert!(e.contains("card.txt:14:") && e.contains(&format!("a {key} line after the rate line")), "{line}: {e}");
     }
@@ -424,7 +424,7 @@ fn the_cards_keywords_are_read_before_the_rate_line_only() {
         assert_eq!(m.names, model("title_plain", &plain).names, "{title}");
     }
     // a card without a rate line is told that, not that its systematics come before one
-    let e = combine_fit::read(&card("no_rate", &plain.replace("rate 5 25 0.5 190\n", ""))).unwrap_err().to_string();
+    let e = hep_combine::read(&card("no_rate", &plain.replace("rate 5 25 0.5 190\n", ""))).unwrap_err().to_string();
     assert!(e.contains("incomplete bin/process/process/rate block") && !e.contains("before the rate line"), "{e}");
 }
 
@@ -432,7 +432,7 @@ fn the_cards_keywords_are_read_before_the_rate_line_only() {
 /// (`DatacardParser.py`: Combine stops at `?` alone, "No such channel/process").
 #[test]
 fn rate_param_patterns_need_a_star() {
-    let e = combine_fit::read(&card("pattern_name", &two_channels("30 200", "5 25 0.5 190", "SF rateParam ? bkg 1\n"))).unwrap_err().to_string();
+    let e = hep_combine::read(&card("pattern_name", &two_channels("30 200", "5 25 0.5 190", "SF rateParam ? bkg 1\n"))).unwrap_err().to_string();
     assert!(e.contains("card.txt:14: rateParam SF: no such channel/process '?/bkg'"), "{e}");
     let m = model("pattern_star", &two_channels("30 200", "5 25 0.5 190", "SF rateParam ? bk* 2\n"));
     let y = m.cell_yields(&m.nominal(1.0));
@@ -446,7 +446,7 @@ fn a_group_is_named_once_and_added_to() {
     let (card_read, _) = load(&card("groups", &two_channels("30 200", "5 25 0.5 190", lines)), "120", &quiet).unwrap();
     assert_eq!(card_read.groups, [("exp".to_string(), vec!["lumi".to_string(), "jes".to_string()])]);
     for (bad, message) in [("exp group lumi", "needs = or +="), ("exp group = lumi\nexp group = lumi", "defined twice"), ("exp group += lumi", "before it is defined")] {
-        let e = combine_fit::read(&card("groups_bad", &two_channels("30 200", "5 25 0.5 190", &format!("{bad}\n")))).unwrap_err().to_string();
+        let e = hep_combine::read(&card("groups_bad", &two_channels("30 200", "5 25 0.5 190", &format!("{bad}\n")))).unwrap_err().to_string();
         assert!(e.contains(message), "{bad}: {e}");
     }
 }
@@ -490,7 +490,7 @@ fn an_ext_arg_can_be_constant() {
     // the range; `[5]` it reads as the range from the value to 5, and after `[10,0]` it goes on with a variable in an
     // empty range, which no card means.
     for bad in ["k extArg 2 const", "k extArg 2 [0,10] x", "k extArg 2 [5]", "k extArg 2 [10,0]"] {
-        let e = combine_fit::read(&card("extarg_bad", &one_channel("60", "1.02", &format!("{bad}\n")))).unwrap_err().to_string();
+        let e = hep_combine::read(&card("extarg_bad", &one_channel("60", "1.02", &format!("{bad}\n")))).unwrap_err().to_string();
         assert!(e.contains("extArg range should be [min,max] or [const], got"), "{bad}: {e}");
     }
 }
@@ -505,11 +505,11 @@ fn nan_and_inf_are_no_numbers_of_a_card() {
         "jes lnN 1.1/nan 1.1", "jes lnN inf 1.1", "g gmN 4 nan -",
     ];
     for line in lines {
-        let e = combine_fit::read(&card("nan", &one_channel("60", "1.02", &format!("{line}\n")))).unwrap_err().to_string();
+        let e = hep_combine::read(&card("nan", &one_channel("60", "1.02", &format!("{line}\n")))).unwrap_err().to_string();
         assert!(e.contains("card.txt:14") && (e.contains("expected a number, got") || e.contains("range should be [min,max]")), "{line}: {e}");
     }
     for (old, new) in [("observation 60", "observation nan"), ("rate 5 10", "rate 5 nan"), ("rate 5 10", "rate inf 10")] {
-        let e = combine_fit::read(&card("nan", &one_channel("60", "1.02", "").replace(old, new))).unwrap_err().to_string();
+        let e = hep_combine::read(&card("nan", &one_channel("60", "1.02", "").replace(old, new))).unwrap_err().to_string();
         assert!(e.contains("expected a number, got"), "{new}: {e}");
     }
     let m = model("open_range", &one_channel("60", "1.02", "k rateParam a bkg 1 [0,inf]\n"));
@@ -521,7 +521,7 @@ fn nan_and_inf_are_no_numbers_of_a_card() {
 #[test]
 fn a_param_line_needs_a_width_and_a_range_that_holds_something() {
     for (line, message) in [("x param 1 -0.1", "param x needs a sigma above 0, got -0.1"), ("x param 1 0", "param x needs a sigma above 0, got 0"), ("x param 1 0.1 [2,0]", "param range should be [min,max], got [2,0]")] {
-        let e = combine_fit::read(&card("param_bad", &one_channel("60", "1.02", &format!("{line}\nf rateParam a bkg (@0) x\n")))).unwrap_err().to_string();
+        let e = hep_combine::read(&card("param_bad", &one_channel("60", "1.02", &format!("{line}\nf rateParam a bkg (@0) x\n")))).unwrap_err().to_string();
         assert!(e.contains("card.txt:14") && e.contains(message), "{line}: {e}");
     }
     // the two widths of an asymmetric constraint are written with their signs
@@ -563,7 +563,7 @@ fn a_rate_param_pair_need_not_be_a_cell() {
         ("SF rateParam a qcd 1 [0,5] x", "rateParam takes a bin, a process and a value"),
     ];
     for (line, message) in cases {
-        let e = combine_fit::read(&card("noncell_bad", &format!("{head}{line}\n"))).unwrap_err().to_string();
+        let e = hep_combine::read(&card("noncell_bad", &format!("{head}{line}\n"))).unwrap_err().to_string();
         assert!(e.contains("card.txt:14: ") && e.contains(message), "{line}: {e}");
     }
 }
@@ -610,7 +610,7 @@ fn a_word_alone_and_a_dashed_line_are_skipped_after_the_rate_line() {
 #[test]
 fn a_rate_param_formula_comes_with_its_arguments() {
     for line in ["f rateParam a bkg (2.0)", "f rateParam a bkg (@0*2) [0,5]", "f rateParam a bkg two"] {
-        let e = combine_fit::read(&card("formula_alone", &one_channel("12", "1.05", &format!("{line}\n")))).unwrap_err().to_string();
+        let e = hep_combine::read(&card("formula_alone", &one_channel("12", "1.05", &format!("{line}\n")))).unwrap_err().to_string();
         assert!(e.contains("card.txt:14:") && e.contains("is not a number, and a formula needs its arguments after it"), "{line}: {e}");
     }
     let m = model("formula_args", &one_channel("12", "1.05", "k extArg 3\nf rateParam a bkg (@0*2.0) k\n"));
@@ -622,7 +622,7 @@ fn a_rate_param_formula_comes_with_its_arguments() {
 #[test]
 fn a_gmn_count_is_a_whole_number() {
     for (n, alpha) in [("2.5", "4"), ("2.0", "5"), ("-1", "2")] {
-        let e = combine_fit::read(&card("gmn_count", &one_channel("60", "1.02", &format!("cr gmN {n} - {alpha}\n")))).unwrap_err().to_string();
+        let e = hep_combine::read(&card("gmn_count", &one_channel("60", "1.02", &format!("cr gmN {n} - {alpha}\n")))).unwrap_err().to_string();
         assert!(e.contains("card.txt:14") && e.contains(&format!("gmN cr: N is a whole number, 0 or more, got {n}")), "{n}: {e}");
     }
     let m = model("gmn_whole", &one_channel("60", "1.02", "cr gmN 2 - 5\n"));
@@ -635,10 +635,10 @@ fn a_gmn_count_is_a_whole_number() {
 #[test]
 fn an_automcstats_line_names_a_channel_and_up_to_three_numbers() {
     for (line, message) in [("zz autoMCStats 25", "autoMCStats: no such channel 'zz'"), ("* autoMCStats 0 1 1 7", "autoMCStats takes a threshold, include-signal and hist-mode, got 0 1 1 7")] {
-        let e = combine_fit::read(&card("auto_line", &one_channel("60", "1.02", &format!("{line}\n")))).unwrap_err().to_string();
+        let e = hep_combine::read(&card("auto_line", &one_channel("60", "1.02", &format!("{line}\n")))).unwrap_err().to_string();
         assert!(e.contains("card.txt:14") && e.contains(message), "{line}: {e}");
     }
-    let read = combine_fit::read(&card("auto_pattern", &one_channel("60", "1.02", "z* autoMCStats 25\n"))).unwrap();
+    let read = hep_combine::read(&card("auto_pattern", &one_channel("60", "1.02", "z* autoMCStats 25\n"))).unwrap();
     assert_eq!(read.auto_mc_stats.len(), 1);
 }
 
@@ -654,7 +654,7 @@ fn which_channels_get_mc_statistics_parameters() {
     for (name, lines) in [("auto_counting", "* autoMCStats 0\n"), ("auto_counting_none", "")] {
         let m = model(name, &format!("{counting}{lines}"));
         assert!(m.bb.iter().all(|b| !b));
-        let z = combine_fit::stats::significance(&m, false, 0.0, &quiet).significance;
+        let z = hep_combine::stats::significance(&m, false, 0.0, &quiet).significance;
         assert!(near(z, 1.88739, 1e-5), "{name}: {z}");
     }
 
@@ -672,7 +672,7 @@ fn which_channels_get_mc_statistics_parameters() {
         let path = card(name, &shapes(lines));
         let (c, m) = load(&path, "120", &quiet).unwrap();
         assert_eq!(m.bb.iter().any(|&b| b), parameters, "{name}");
-        let z = combine_fit::stats::significance(&m.with_combine_ranges(&c), false, 0.0, &quiet).significance;
+        let z = hep_combine::stats::significance(&m.with_combine_ranges(&c), false, 0.0, &quiet).significance;
         assert!(near(z, combine, 2e-5), "{name}: {z}");
     }
 

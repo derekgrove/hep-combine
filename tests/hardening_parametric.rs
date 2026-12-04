@@ -17,17 +17,17 @@
 //! - `REV-STAT-03`: parametric `asymptotic_limits_parametric` `--rule Pmu` non-positive `s_q`
 //!   branch (`legacy_pmu_compat = false` vs `true`).
 
-use combine_fit::fit::Rng;
-use combine_fit::parametric::{
+use hep_combine::fit::Rng;
+use hep_combine::parametric::{
     asymptotic_limits_parametric, fit_parametric, generate_asimov_parametric_at, ParamComponent,
     ParametricChannel, ParametricModel, UnbinnedDataset,
 };
-use combine_fit::pdfs::{
+use hep_combine::pdfs::{
     AddMode, AddPdf, Argus, Bernstein, BreitWigner, CrystalBall, DoubleCrystalBall, Exponential,
     Gaussian, GenericArg, GenericPdf, HistInterpolation, HistPdf, Landau, ParamRef, Pdf,
     ProdFactor, ProdPdf, VarBinding, Voigtian,
 };
-use combine_fit::stats::{LimitRule, LimitsOptions};
+use hep_combine::stats::{LimitRule, LimitsOptions};
 
 const LO: f64 = 100.0;
 const HI: f64 = 1000.0;
@@ -352,7 +352,7 @@ fn ext03_ext04_median_limits_match_exact_and_combine() {
             blind: true,
             ..LimitsOptions::default()
         };
-        let lim = asymptotic_limits_parametric(&model, &opts, &combine_fit::quiet).unwrap();
+        let lim = asymptotic_limits_parametric(&model, &opts, &hep_combine::quiet).unwrap();
         let med = lim.expected[2];
         let rel_err = (med - expected_med).abs() / expected_med;
         assert!(
@@ -579,7 +579,7 @@ fn ext05_conditional_asimov_permutation_invariance() {
         ..LimitsOptions::default()
     };
     let ref_model = build_cond_model(base_m.clone(), base_sigma_m.clone());
-    let ref_lim = asymptotic_limits_parametric(&ref_model, &opts, &combine_fit::quiet)
+    let ref_lim = asymptotic_limits_parametric(&ref_model, &opts, &hep_combine::quiet)
         .unwrap()
         .expected;
 
@@ -605,7 +605,7 @@ fn ext05_conditional_asimov_permutation_invariance() {
         let m_perm: Vec<f64> = ord.iter().map(|&i| base_m[i]).collect();
         let sm_perm: Vec<f64> = ord.iter().map(|&i| base_sigma_m[i]).collect();
         let model = build_cond_model(m_perm, sm_perm);
-        let lim = asymptotic_limits_parametric(&model, &opts, &combine_fit::quiet)
+        let lim = asymptotic_limits_parametric(&model, &opts, &hep_combine::quiet)
             .unwrap()
             .expected;
         for q in 0..5 {
@@ -629,14 +629,14 @@ fn ext05_conditional_asimov_permutation_invariance() {
     let lim_a = asymptotic_limits_parametric(
         &build_cond_model(small_m, small_sm),
         &opts,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap()
     .expected;
     let lim_b = asymptotic_limits_parametric(
         &build_cond_model(rev_m, rev_sm),
         &opts,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap()
     .expected;
@@ -783,7 +783,7 @@ fn ext17_prod_pdf_conditional_overlap_and_same_obs_tails() {
         obs_idx: 0,
         mean: ParamRef::Param(0),
         sigma: ParamRef::MixedExpr(
-            combine_fit::formula::parse("@0 * @1").unwrap(),
+            hep_combine::formula::parse("@0 * @1").unwrap(),
             vec![VarBinding::Param(1), VarBinding::Obs(1)],
         ),
     });
@@ -837,7 +837,7 @@ fn ext17_prod_pdf_conditional_overlap_and_same_obs_tails() {
     // Verify int dm p_D(m, sigma_m) / q(sigma_m) == 1 and int dm p_E(m | sigma_m) == 1 for every sigma_m!
     for &sm in &[0.5_f64, 1.5, 5.0, 20.0] {
         let q_sm = exp_sigma.eval_norm(&[125.0, sm], &dom, &params).unwrap();
-        let int_d = combine_fit::pdfs::special::adaptive_integrate(
+        let int_d = hep_combine::pdfs::special::adaptive_integrate(
             100.0,
             150.0,
             1e-9,
@@ -851,7 +851,7 @@ fn ext17_prod_pdf_conditional_overlap_and_same_obs_tails() {
             "EXT-17 Case D mis-normalized at sigma_m={sm}: integral={int_d:.12}"
         );
 
-        let int_e = combine_fit::pdfs::special::adaptive_integrate(
+        let int_e = hep_combine::pdfs::special::adaptive_integrate(
             100.0,
             150.0,
             1e-9,
@@ -988,7 +988,7 @@ fn ext12_argus_endpoint_dcb_ln1p_and_voigtian_gradient_gap() {
     let z_dcb = dcb.integral_and_grad(&dom_dcb, &p_dcb, &mut g_dcb).unwrap();
     assert!(z_dcb.is_finite() && z_dcb > 0.0);
     // Cross-check integral against direct numerical quadrature of DCB unnorm density!
-    let z_num = combine_fit::pdfs::special::adaptive_integrate(
+    let z_num = hep_combine::pdfs::special::adaptive_integrate(
         124.9,
         125.1,
         1e-12,
@@ -1113,7 +1113,7 @@ fn rev_stat_03_parametric_pmu_negative_sq_branch() {
             legacy_pmu_compat: false,
             ..LimitsOptions::default()
         },
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert_eq!(lim_95.expected[0], 0.0, "Pmu 95% CL exp-2 must be 0.0 when s_q < 0");
@@ -1134,7 +1134,7 @@ fn rev_stat_03_parametric_pmu_negative_sq_branch() {
             legacy_pmu_compat: false,
             ..LimitsOptions::default()
         },
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert_eq!(lim_90.expected[0], 0.0, "Pmu 90% CL exp-2 must be 0.0");
@@ -1154,7 +1154,7 @@ fn rev_stat_03_parametric_pmu_negative_sq_branch() {
             legacy_pmu_compat: true,
             ..LimitsOptions::default()
         },
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert!(
@@ -1175,7 +1175,7 @@ fn rev_stat_03_parametric_pmu_negative_sq_branch() {
             legacy_pmu_compat: false,
             ..LimitsOptions::default()
         },
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert!(
@@ -1186,7 +1186,7 @@ fn rev_stat_03_parametric_pmu_negative_sq_branch() {
 
     // Also verify Asimov refit recovery at r = 1.0 on narrow Gaussian.
     let asi1 = generate_asimov_parametric_at(&model, &model.nominal(1.0)).unwrap();
-    let fit1 = fit_parametric(&asi1, &[], None, &combine_fit::quiet).unwrap();
+    let fit1 = fit_parametric(&asi1, &[], None, &hep_combine::quiet).unwrap();
     assert!(fit1.converged);
     assert!(
         (fit1.point[0] - 1.0).abs() < 1e-6,
@@ -1381,7 +1381,7 @@ fn ext23_floating_shape_asimov_closure_across_entire_mh_corridor() {
             blind: true,
             ..LimitsOptions::default()
         },
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     let med = lim.expected[2];

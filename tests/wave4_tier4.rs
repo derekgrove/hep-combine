@@ -6,24 +6,24 @@
 //! executes with zero Docker/ROOT dependencies.
 #![forbid(unsafe_code)]
 
-use combine_fit::bayesian::{
+use hep_combine::bayesian::{
     bayesian_simple, bayesian_toy_mc, jeffreys_fisher_info, markov_chain_mc, BayesianOptions,
     IntervalKind, McmcOptions, PriorKind, ProposalKind,
 };
-use combine_fit::ccc::{channel_compatibility_check, CccOptions};
-use combine_fit::datacard;
-use combine_fit::exotic_pdfs::{
+use hep_combine::ccc::{channel_compatibility_check, CccOptions};
+use hep_combine::datacard;
+use hep_combine::exotic_pdfs::{
     attach_linear_yield_scaling, evaluate_with_exotics, fit_with_exotics, linear_yield_scale,
     ExoticConstraint, SemanticRtdConfig,
 };
-use combine_fit::fit::Rng;
-use combine_fit::formula;
-use combine_fit::gof_extra::{
+use hep_combine::fit::Rng;
+use hep_combine::formula;
+use hep_combine::gof_extra::{
     ad_statistic, ks_statistic, run_gof_extra, GofAlgorithm, GofExtraOptions,
 };
-use combine_fit::model::YieldScale;
-use combine_fit::toys::ToyMode;
-use combine_fit::{quiet, Model};
+use hep_combine::model::YieldScale;
+use hep_combine::toys::ToyMode;
+use hep_combine::{quiet, Model};
 use statrs::distribution::{ContinuousCDF, Gamma};
 
 fn build_model(card_text: &str) -> (datacard::Datacard, Model) {

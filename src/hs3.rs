@@ -945,7 +945,7 @@ pub fn export_model_to_hs3_json(model: &Model, name: &str) -> Result<String, Str
         .collect();
     let likelihood_name = format!("{name}_likelihood");
 
-    // Non-normative Combine metadata in `misc.combine_fit`
+    // Non-normative Combine metadata in `misc.hep_combine`
     let groups_json: Vec<Value> = model
         .groups
         .iter()
@@ -960,7 +960,7 @@ pub fn export_model_to_hs3_json(model: &Model, name: &str) -> Result<String, Str
     let doc = json!({
         "metadata": {
             "hs3_version": HS3_VERSION,
-            "generator": "combine-fit",
+            "generator": "hep-combine",
             "name": name,
         },
         "distributions": distributions,
@@ -995,7 +995,7 @@ pub fn export_model_to_hs3_json(model: &Model, name: &str) -> Result<String, Str
             "init": "default_values",
         }],
         "misc": {
-            "combine_fit": {
+            "hep_combine": {
                 "n_lnn": model.n_lnn,
                 "n_rp": model.n_rp,
                 "lnn_names": model.lnn_names,
@@ -1018,7 +1018,7 @@ pub fn export_model_to_hs3_json(model: &Model, name: &str) -> Result<String, Str
 }
 
 // ============================================================================
-// HS3 v0.2 Import (works on both combine-fit exports AND pure external HS3 v0.2)
+// HS3 v0.2 Import (works on both hep-combine exports AND pure external HS3 v0.2)
 // ============================================================================
 
 /// Helper to read a `Vec<f64>` from a JSON array.
@@ -1101,7 +1101,7 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
 
     let combine_meta = obj
         .get("misc")
-        .and_then(|m| m.get("combine_fit"))
+        .and_then(|m| m.get("hep_combine").or_else(|| m.get("combine_fit")))
         .and_then(Value::as_object);
 
     // Index functions by name
@@ -1551,7 +1551,7 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
         }
     }
 
-    // Build cell list (preserving exact combine_fit cell_order when present)
+    // Build cell list (preserving exact hep_combine cell_order when present)
     let mut cells: Vec<(String, String)> = Vec::new();
     let mut cell_lookup: HashMap<(usize, String), usize> = HashMap::new();
     if let Some(order_arr) = combine_meta.and_then(|m| m.get("cell_order").and_then(Value::as_array))

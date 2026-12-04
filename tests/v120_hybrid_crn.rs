@@ -10,10 +10,10 @@
 //!   closed-form analytic Poisson tails and $3\sigma$ multi-bin `lnN` cards verified against
 //!   direct frequentist `HybridNew` toys and asymptotic significance.
 
-use combine_fit::datacard::parse;
-use combine_fit::model::{Model, YieldScale};
-use combine_fit::stats;
-use combine_fit::toys::{
+use hep_combine::datacard::parse;
+use hep_combine::model::{Model, YieldScale};
+use hep_combine::stats;
+use hep_combine::toys::{
     compare_crn_pair, compare_fc_crn_pair, eval_hypo_test, eval_hypo_test_crn,
     eval_hypo_test_crn_with_sequence, feldman_cousins_1d, feldman_cousins_1d_crn,
     feldman_cousins_2d_crn, generate_toys_crn, hybrid_new_limit, hybrid_new_limit_crn,
@@ -264,7 +264,7 @@ fn crn_reduces_cls_curve_jitter_and_limit_seed_variance() {
     assert!(pair_json.get("delta_cls_err").is_some());
 
     // Part B: 12 independent seeds at 160 toys/point comparing seed-to-seed limit SD!
-    let asym = stats::limits(&model, 0.95, false, true, &combine_fit::quiet).unwrap();
+    let asym = stats::limits(&model, 0.95, false, true, &hep_combine::quiet).unwrap();
     let asym_obs = asym.observed.unwrap();
 
     let mut std_limits = Vec::with_capacity(12);
@@ -290,7 +290,7 @@ fn crn_reduces_cls_curve_jitter_and_limit_seed_variance() {
             r_max: 10.0,
             ..HybridNewOptions::default()
         };
-        let res_std = hybrid_new_limit(&model, &opts_std, &combine_fit::quiet).unwrap();
+        let res_std = hybrid_new_limit(&model, &opts_std, &hep_combine::quiet).unwrap();
         std_limits.push(res_std.observed);
         std_toys_total += res_std.total_toys;
 
@@ -298,7 +298,7 @@ fn crn_reduces_cls_curve_jitter_and_limit_seed_variance() {
             &model,
             &opts_std,
             CrnSequence::Sobol,
-            &combine_fit::quiet,
+            &hep_combine::quiet,
         )
         .unwrap();
         crn_limits.push(res_crn.result.observed);
@@ -358,8 +358,8 @@ fn crn_exact_analytic_limit_recovery_and_with_crn_builder() {
     }
     .with_crn(true);
 
-    let via_builder = hybrid_new_limit(&model, &opts, &combine_fit::quiet).unwrap();
-    let via_direct = hybrid_new_limit_crn(&model, &opts, &combine_fit::quiet).unwrap();
+    let via_builder = hybrid_new_limit(&model, &opts, &hep_combine::quiet).unwrap();
+    let via_direct = hybrid_new_limit_crn(&model, &opts, &hep_combine::quiet).unwrap();
     assert_eq!(via_builder.observed.to_bits(), via_direct.observed.to_bits());
     assert!(
         (via_builder.observed - exact_r95).abs() < 0.025,
@@ -414,24 +414,24 @@ fn crn_and_is_are_bit_identical_across_thread_counts() {
     };
 
     let (lim1, pt1, fc1, is1) = pool1.install(|| {
-        let lim = hybrid_new_limit_crn(&model_lim, &crn_opts, &combine_fit::quiet).unwrap();
+        let lim = hybrid_new_limit_crn(&model_lim, &crn_opts, &hep_combine::quiet).unwrap();
         let pt =
             eval_hypo_test_crn_with_sequence(&model_lim, 2.0, &crn_opts, CrnSequence::PseudoRandom)
                 .unwrap();
-        let fc = feldman_cousins_1d_crn(&model_lim, &fc_opts, &combine_fit::quiet).unwrap();
+        let fc = feldman_cousins_1d_crn(&model_lim, &fc_opts, &hep_combine::quiet).unwrap();
         let is =
-            hybrid_new_significance_importance(&model_sig, &is_cfg, &combine_fit::quiet).unwrap();
+            hybrid_new_significance_importance(&model_sig, &is_cfg, &hep_combine::quiet).unwrap();
         (lim, pt, fc, is)
     });
 
     let (lim4, pt4, fc4, is4) = pool4.install(|| {
-        let lim = hybrid_new_limit_crn(&model_lim, &crn_opts, &combine_fit::quiet).unwrap();
+        let lim = hybrid_new_limit_crn(&model_lim, &crn_opts, &hep_combine::quiet).unwrap();
         let pt =
             eval_hypo_test_crn_with_sequence(&model_lim, 2.0, &crn_opts, CrnSequence::PseudoRandom)
                 .unwrap();
-        let fc = feldman_cousins_1d_crn(&model_lim, &fc_opts, &combine_fit::quiet).unwrap();
+        let fc = feldman_cousins_1d_crn(&model_lim, &fc_opts, &hep_combine::quiet).unwrap();
         let is =
-            hybrid_new_significance_importance(&model_sig, &is_cfg, &combine_fit::quiet).unwrap();
+            hybrid_new_significance_importance(&model_sig, &is_cfg, &hep_combine::quiet).unwrap();
         (lim, pt, fc, is)
     });
 
@@ -464,7 +464,7 @@ fn feldman_cousins_crn_recovers_exact_belt_and_smooths_scan() {
         r_min: 0.0,
         r_max: 0.8,
     };
-    let fc_bdy = feldman_cousins_1d_crn(&m_bdy, &opts_bdy, &combine_fit::quiet).unwrap();
+    let fc_bdy = feldman_cousins_1d_crn(&m_bdy, &opts_bdy, &hep_combine::quiet).unwrap();
     assert!(fc_bdy.at_lower_boundary);
     assert_eq!(fc_bdy.lower, 0.0);
     assert!(
@@ -491,9 +491,9 @@ fn feldman_cousins_crn_recovers_exact_belt_and_smooths_scan() {
         r_min: 0.0,
         r_max: 2.8,
     };
-    let std_fc = feldman_cousins_1d(&m_int, &opts_int, &combine_fit::quiet).unwrap();
-    let crn_fc = feldman_cousins_1d_crn(&m_int, &opts_int, &combine_fit::quiet).unwrap();
-    let tv = |res: &combine_fit::toys::FeldmanCousinsResult| -> f64 {
+    let std_fc = feldman_cousins_1d(&m_int, &opts_int, &hep_combine::quiet).unwrap();
+    let crn_fc = feldman_cousins_1d_crn(&m_int, &opts_int, &hep_combine::quiet).unwrap();
+    let tv = |res: &hep_combine::toys::FeldmanCousinsResult| -> f64 {
         res.scan
             .windows(2)
             .map(|w| (w[1].p_value - w[0].p_value).abs())
@@ -558,7 +558,7 @@ fn importance_sampling_exact_5sigma_and_6sigma_poisson() {
         seed: 202605,
         ..ImportanceSamplingConfig::default()
     };
-    let res5 = hybrid_new_significance_importance(&m5, &cfg5, &combine_fit::quiet).unwrap();
+    let res5 = hybrid_new_significance_importance(&m5, &cfg5, &hep_combine::quiet).unwrap();
 
     eprintln!(
         "[IS 5-sigma @ N=2000] exact p0={p0_exact:.4e} (Z={z_exact:.4}) | IS p0={:.4e} +/- {:.4e} (Z={:.4} +/- {:.4}) | k_tail={} ESS_tail={:.1} mean_w={:.4} +/- {:.4}",
@@ -616,7 +616,7 @@ fn importance_sampling_exact_5sigma_and_6sigma_poisson() {
         seed: 202606,
         ..ImportanceSamplingConfig::default()
     };
-    let res6 = hybrid_new_significance_importance(&m6, &cfg6, &combine_fit::quiet).unwrap();
+    let res6 = hybrid_new_significance_importance(&m6, &cfg6, &hep_combine::quiet).unwrap();
     eprintln!(
         "[IS 6-sigma @ N=2000] exact p0={p6_exact:.4e} (Z={z6_exact:.4}) | IS p0={:.4e} +/- {:.4e} (Z={:.4} +/- {:.4}) | k_tail={} ESS_tail={:.1} mean_w={:.4}",
         res6.p_value,
@@ -651,7 +651,7 @@ fn importance_sampling_multibin_lnn_matches_frequentist_and_asymptotic() {
     let model = model_from_card(CARD_3BIN_3SIGMA_LNN);
 
     // 1. Asymptotic significance
-    let asym = stats::try_significance(&model, false, 1.0, &combine_fit::quiet).unwrap();
+    let asym = stats::try_significance(&model, false, 1.0, &hep_combine::quiet).unwrap();
     assert!(
         asym.significance > 2.5 && asym.significance < 4.5,
         "unexpected asym Z = {}",
@@ -675,7 +675,7 @@ fn importance_sampling_multibin_lnn_matches_frequentist_and_asymptotic() {
         seed: 44444,
         ..ImportanceSamplingConfig::default()
     };
-    let is_res = hybrid_new_significance_importance(&model, &is_cfg, &combine_fit::quiet).unwrap();
+    let is_res = hybrid_new_significance_importance(&model, &is_cfg, &hep_combine::quiet).unwrap();
 
     eprintln!(
         "[IS 3-bin lnN @ N=2000] asym Z={:.3} | direct(12k) p0={:.4e}+/-{:.4e} Z={:.3}+/-{:.3} | IS(2k) p0={:.4e}+/-{:.4e} Z={:.3}+/-{:.3} k_tail={} ESS_tail={:.1} mean_w={:.4}",
@@ -727,7 +727,7 @@ fn importance_sampling_multibin_lnn_matches_frequentist_and_asymptotic() {
         ..ImportanceSamplingConfig::default()
     };
     let prior_res =
-        hybrid_new_significance_importance(&model, &prior_cfg, &combine_fit::quiet).unwrap();
+        hybrid_new_significance_importance(&model, &prior_cfg, &hep_combine::quiet).unwrap();
     assert!(prior_res.k_tail > 50);
     assert!(prior_res.ess_tail > 20.0);
     assert!((prior_res.mean_weight - 1.0).abs() < 0.20);
@@ -746,7 +746,7 @@ fn importance_sampling_guards_degeneracy_and_edge_cases() {
         mu_is: Some(0.01),
         ..ImportanceSamplingConfig::default()
     };
-    let bad_res = hybrid_new_significance_importance(&m5, &bad_cfg, &combine_fit::quiet).unwrap();
+    let bad_res = hybrid_new_significance_importance(&m5, &bad_cfg, &hep_combine::quiet).unwrap();
     assert_eq!(bad_res.k_tail, 0);
     assert!(bad_res.weight_degeneracy_warning);
     assert!(!bad_res.warnings.is_empty());
@@ -774,7 +774,7 @@ rate         1.0    10.0
             seed: 42,
             ..ImportanceSamplingConfig::default()
         },
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert_eq!(down_res.q0_obs, 0.0);
@@ -790,7 +790,7 @@ rate         1.0    10.0
             n_toys: 1,
             ..ImportanceSamplingConfig::default()
         },
-        &combine_fit::quiet
+        &hep_combine::quiet
     )
     .is_err());
     assert!(hybrid_new_significance_importance(
@@ -799,7 +799,7 @@ rate         1.0    10.0
             mu_is: Some(-1.0),
             ..ImportanceSamplingConfig::default()
         },
-        &combine_fit::quiet
+        &hep_combine::quiet
     )
     .is_err());
     assert!(hybrid_new_significance_importance(
@@ -808,7 +808,7 @@ rate         1.0    10.0
             defensive_fraction: 0.99,
             ..ImportanceSamplingConfig::default()
         },
-        &combine_fit::quiet
+        &hep_combine::quiet
     )
     .is_err());
 }
@@ -860,7 +860,7 @@ bkg_scale param 1.0 -0.10/+0.15
             seed: 8080,
             ..ImportanceSamplingConfig::default()
         },
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert!(

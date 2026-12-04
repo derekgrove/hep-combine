@@ -14,30 +14,30 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use combine_fit::discrete::{
+use hep_combine::discrete::{
     envelope_limits, envelope_significance, fit_discrete, profile_envelope_1d, run_bias_study,
     BiasStudyConfig, DiscreteModel, EnvelopeStrategy,
 };
-use combine_fit::fit::Rng;
-use combine_fit::parametric::{
+use hep_combine::fit::Rng;
+use hep_combine::parametric::{
     asymptotic_limits_parametric, fit_parametric, fit_parametric_with, significance_parametric,
     ParametricChannel, ParametricFitOptions, ParametricModel,
 };
 #[cfg(feature = "plots")]
-use combine_fit::plots::discrete::{
+use hep_combine::plots::discrete::{
     plot_bias_study, plot_envelope_scan, BiasPlotMode, BiasPlotOptions, EnvelopePlotOptions,
 };
 #[cfg(feature = "plots")]
-use combine_fit::plots::parametric::{plot_parametric_fit, ParametricPlotOptions};
-use combine_fit::quiet;
-use combine_fit::stats::{LimitsOptions, SignificanceOptions};
-use combine_fit::workspace::compile::{
+use hep_combine::plots::parametric::{plot_parametric_fit, ParametricPlotOptions};
+use hep_combine::quiet;
+use hep_combine::stats::{LimitsOptions, SignificanceOptions};
+use hep_combine::workspace::compile::{
     compile_parametric_datacard, compile_workspace, CompileOptions,
 };
-use combine_fit::workspace::declarative::{
+use hep_combine::workspace::declarative::{
     export_hs3_json, parse_declarative_toml, parse_hs3_json,
 };
-use combine_fit::workspace::read_rooworkspace;
+use hep_combine::workspace::read_rooworkspace;
 
 static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -50,7 +50,7 @@ fn fixture_path(rel: &str) -> PathBuf {
 fn unique_temp_dir(tag: &str) -> PathBuf {
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "combine_fit_wave3_oracle_{}_{}_{}",
+        "hep_combine_wave3_oracle_{}_{}_{}",
         tag,
         std::process::id(),
         n
@@ -72,7 +72,7 @@ fn assert_close(label: &str, got: f64, expected: f64, rtol: f64, atol: f64) {
     );
 }
 
-fn fit_val(res: &combine_fit::fit::FitResult, name: &str) -> (f64, f64) {
+fn fit_val(res: &hep_combine::fit::FitResult, name: &str) -> (f64, f64) {
     let pos = res
         .names
         .iter()
@@ -1220,7 +1220,7 @@ data = "data_obs"
             lumi_label: Some("138 fb$^{-1}$ (13 TeV)".into()),
             ..BiasPlotOptions::default()
         };
-        let single_study = combine_fit::discrete::BiasStudyResult {
+        let single_study = hep_combine::discrete::BiasStudyResult {
             poi: study.poi.clone(),
             pull_threshold: study.pull_threshold,
             cells: vec![study
@@ -1509,7 +1509,7 @@ data = "data_w"
     // different average weights, grad(NLL2) != 0 at the NLL1 MLE; RooFit's Minuit2::MnHesse takes
     // large ~1-sigma steps on NLL2 and incurs a ~3% finite-difference truncation bias on H2, while
     // exact differentiation of RooFit's own NLL1 & NLL2 (`applyWeightSquared(True)`) matches
-    // combine-fit's analytic-gradient H1^-1 H2 H1^-1 across all 9 entries to < 5e-6!
+    // hep-combine's analytic-gradient H1^-1 H2 H1^-1 across all 9 entries to < 5e-6!
     let sw2_opts = ParametricFitOptions {
         sumw2_error: true,
         ..ParametricFitOptions::default()
@@ -2146,7 +2146,7 @@ data = "data_obs"
     assert_close("O4 Dijet p1_hat vs Combine", p1_dj, 12.3825794893, 3e-3, 3e-2);
     // Note: p1 = 12.4 +/- 9.3 sits 1.3 sigma from bounds [0.1, 25.0], where Minuit2's internal
     // sin() transform compresses the reported error to 8.49; widening p1 bounds in live RooFit
-    // (Strategy 2 Hesse) gives 9.3118, matching combine-fit's exact observed Hessian (9.3437) to 0.3%!
+    // (Strategy 2 Hesse) gives 9.3118, matching hep-combine's exact observed Hessian (9.3437) to 0.3%!
     assert_close("O4 Dijet p1_err vs live RooFit exact Hesse", ep1_dj, 9.3117987843, 5e-3, 5e-2);
     assert_close("O4 Dijet p2_hat vs Combine", p2_dj, -3.5052815995, 2e-3, 5e-3);
     assert_close("O4 Dijet p2_err vs live RooFit exact Hesse", ep2_dj, 0.7676548610, 5e-3, 5e-3);
@@ -2175,7 +2175,7 @@ data = "data_obs"
     // 2. Laurent + DoubleCrystalBall MLE, Hesse, and Significance vs live Combine!
     // Note: Unscaled x^-4 ~ 1e-12 triggers RooRombergIntegrator's absolute tolerance (-2.5e-4
     // integral bias) in ROOT 6.30; scaling by 1e12 (cancels identically in normalized PDF) gives
-    // the exact live RooFit/Combine oracle below, matching combine-fit's closed-form Laurent
+    // the exact live RooFit/Combine oracle below, matching hep-combine's closed-form Laurent
     // integral to < 1e-6 on r_hat!
     let fit_laur = fit_parametric(&m_laurent, &[], None, &quiet).unwrap();
     assert!(fit_laur.converged, "O4 Laurent fit failed: {}", fit_laur.message);

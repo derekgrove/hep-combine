@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and strip fully static Linux musl release binaries for `combine-fit`,
+# Build and strip fully static Linux musl release binaries for `hep-combine`,
 # emit SHA-256 checksums, and report unstripped/stripped binary sizes.
 #
 # Uses the toolchain's built-in `rust-lld` (`RUSTFLAGS="-C linker=rust-lld"`)
@@ -33,7 +33,7 @@ usage() {
     cat <<'EOF'
 Usage: scripts/build_static_musl.sh [options]
 
-Build and strip fully static Linux musl binaries of `combine-fit` using the
+Build and strip fully static Linux musl binaries of `hep-combine` using the
 Rust toolchain's self-contained `rust-lld` linker (no C cross-compiler needed).
 
 Options:
@@ -183,7 +183,7 @@ if [[ "${DRY_RUN}" -eq 0 ]] && command -v rustup >/dev/null 2>&1; then
     fi
 fi
 
-echo "=== combine-fit static Linux musl release packaging ==="
+echo "=== hep-combine static Linux musl release packaging ==="
 echo "  Crate version : v${CRATE_VERSION}"
 echo "  Toolchain     : ${RUST_VERSION} (host ${RUST_HOST})"
 echo "  Linker        : rust-lld (-C linker=rust-lld)"
@@ -211,9 +211,9 @@ for target in "${TARGETS[@]}"; do
             feature_args=(--no-default-features)
         fi
 
-        artifact_name="combine-fit-v${CRATE_VERSION}-${target}${suffix}"
+        artifact_name="hep-combine-v${CRATE_VERSION}-${target}${suffix}"
         artifact_path="${OUT_DIR}/${artifact_name}"
-        built_bin="${TARGET_DIR}/${target}/release/combine-fit"
+        built_bin="${TARGET_DIR}/${target}/release/hep-combine"
 
         rustflags="-C linker=rust-lld"
         if [[ -z "${STRIP_TOOL}" ]]; then
@@ -229,7 +229,7 @@ for target in "${TARGETS[@]}"; do
         cmd+=(
             -j "${JOBS}"
             --target "${target}"
-            --bin combine-fit
+            --bin hep-combine
         )
         if [[ ${#feature_args[@]} -gt 0 ]]; then
             cmd+=("${feature_args[@]}")

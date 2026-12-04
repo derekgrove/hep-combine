@@ -1,5 +1,5 @@
 //! How far each bin's observed count is from its post-fit prediction, as a signed z-score, and the fit's
-//! saturated chi-square: combine-fit's own, stated definition.
+//! saturated chi-square: hep-combine's own, stated definition.
 //!
 //! For a bin with post-fit background b +- s and n observed events, the prediction is Poisson(n | mu) with mu drawn
 //! from a Gaussian(b, s) truncated at 0. Integrating over mu (Gauss-Hermite, 64 points; no toys, so no randomness):
@@ -348,7 +348,7 @@ impl GofQuantiles {
 /// }
 /// ```
 /// while [`GofSummary::from_json`] seamlessly reads both Combine's minimal `gof.json` (containing only `"obs"`,
-/// `"toy"`, and optionally `"p"`) and `combine-fit`'s enriched format.
+/// `"toy"`, and optionally `"p"`) and `hep-combine`'s enriched format.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GofSummary {
     /// Mass hypothesis (`mh`, Combine's default `120.0`).

@@ -222,9 +222,9 @@ pub fn sha256_file(path: impl AsRef<Path>) -> Result<String, CombineError> {
 /// (`REV-UX-05`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunProvenance {
-    /// Crate identifier (`env!("CARGO_PKG_NAME")`, i.e. `"combine-fit"`).
+    /// Crate identifier (`env!("CARGO_PKG_NAME")`, i.e. `"hep-combine"`).
     pub crate_name: String,
-    /// Semantic version of `combine-fit` (`env!("CARGO_PKG_VERSION")`).
+    /// Semantic version of `hep-combine` (`env!("CARGO_PKG_VERSION")`).
     pub crate_version: String,
     /// Logical operation or CLI subcommand that produced this result (e.g. `"fit"`, `"limits"`).
     pub command: String,
@@ -344,7 +344,7 @@ mod tests {
         assert_eq!(s1, s2);
         let back: RunProvenance = serde_json::from_str(&s1).unwrap();
         assert_eq!(back, p);
-        assert_eq!(back.crate_name, "combine-fit");
+        assert_eq!(back.crate_name, "hep-combine");
         assert_eq!(back.crate_version, env!("CARGO_PKG_VERSION"));
     }
 }

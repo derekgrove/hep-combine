@@ -1,6 +1,6 @@
-# `combine-fit` Python Bindings
+# `hep-combine` Python Bindings
 
-Native Python bindings (`combine_fit`) for the pure-Rust [`combine-fit`](../../README.md) statistical fitting engine, built with [PyO3](https://pyo3.rs/) and [maturin](https://www.maturin.rs/).
+Native Python bindings (`hep_combine`) for the pure-Rust [`hep-combine`](../../README.md) statistical fitting engine, built with [PyO3](https://pyo3.rs/) and [maturin](https://www.maturin.rs/).
 
 Keeping these bindings in `bindings/python/` preserves `#![forbid(unsafe_code)]` across the entire core Rust crate while giving Python/Jupyter/CMS analysis workflows direct, GIL-released access to Rust likelihoods, asymptotic limits, impacts, `MultiDimFit`, parametric/unbinned fits, `RooMultiPdf` discrete envelopes, bias studies, `AutoRebin`, and zero-CDN offline HTML5 reports.
 
@@ -28,9 +28,9 @@ maturin build --release
 ### Datacards (`Model` & `FitResult`)
 
 ```python
-import combine_fit
+import hep_combine
 
-model = combine_fit.Model.load("card.txt", mass="125")
+model = hep_combine.Model.load("card.txt", mass="125")
 print(model.summary())
 print("POIs:", model.pois, "Bins:", model.bins)
 
@@ -62,9 +62,9 @@ print(report)
 ### Parametric & `RooMultiPdf` Workspaces (`Workspace`)
 
 ```python
-import combine_fit
+import hep_combine
 
-ws = combine_fit.load_workspace("workspace.root")  # also supports .toml, .json, .hs3
+ws = hep_combine.load_workspace("workspace.root")  # also supports .toml, .json, .hs3
 print(ws.summarize())
 
 # Lossless HS3 v0.2 JSON export
@@ -85,12 +85,12 @@ print(bias["summary_table"])
 ### Histogram `AutoRebin`
 
 ```python
-import combine_fit
+import hep_combine
 
 edges = [0.0, 10.0, 20.0, 30.0, 40.0, 50.0]
 bkg = [50.0, 40.0, 20.0, 4.0, 1.0]
 bkg_w2 = [50.0, 40.0, 20.0, 4.0, 1.0]
 
-rebinned = combine_fit.auto_rebin(edges, bkg, bkg_w2, min_yield=5.0, max_rel_err=0.25)
-sig_rebinned = combine_fit.apply_rebin_map(edges, [2.0, 3.0, 5.0, 6.0, 4.0], [0.4, 0.6, 1.0, 1.2, 0.8], rebinned["merge_map"])
+rebinned = hep_combine.auto_rebin(edges, bkg, bkg_w2, min_yield=5.0, max_rel_err=0.25)
+sig_rebinned = hep_combine.apply_rebin_map(edges, [2.0, 3.0, 5.0, 6.0, 4.0], [0.4, 0.6, 1.0, 1.2, 0.8], rebinned["merge_map"])
 ```

@@ -9,18 +9,18 @@
 
 use std::path::PathBuf;
 
-use combine_fit::datacard;
-use combine_fit::diagnostics::fit_diagnostics;
-use combine_fit::fast_scan::{fast_scan, AnomalyKind, FastScanConfig};
-use combine_fit::fit::fit;
-use combine_fit::impacts::impacts;
-use combine_fit::model::{Morph, Template, TemplateMode};
-use combine_fit::pulls::{
+use hep_combine::datacard;
+use hep_combine::diagnostics::fit_diagnostics;
+use hep_combine::fast_scan::{fast_scan, AnomalyKind, FastScanConfig};
+use hep_combine::fit::fit;
+use hep_combine::impacts::impacts;
+use hep_combine::model::{Morph, Template, TemplateMode};
+use hep_combine::pulls::{
     compat_asym, diff_pull_asym, linear_impact, rel_diff_asym_errs, unconst_pull_asym, PullDef,
     PullSort, PullTable, PullValue,
 };
-use combine_fit::zscore::GofSummary;
-use combine_fit::{quiet, Model};
+use hep_combine::zscore::GofSummary;
+use hep_combine::{quiet, Model};
 
 const SMOOTH_CARD: &str = "\
 imax 2
@@ -43,7 +43,7 @@ bkg_norm     param 1.0 0.2
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "combine_fit_wave1_debug_plots_{tag}_{}",
+        "hep_combine_wave1_debug_plots_{tag}_{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -663,8 +663,8 @@ fn gof_summary_json_round_trip_and_combine_compat() {
 #[cfg(feature = "plots")]
 mod plot_tests {
     use super::*;
-    use combine_fit::fit::Rng;
-    use combine_fit::plots::{
+    use hep_combine::fit::Rng;
+    use hep_combine::plots::{
         analyze_scan, plot_gof, plot_scan, Crossing, GofPlotOptions, LineStyle, ScanCurve,
         ScanPlotOptions,
     };

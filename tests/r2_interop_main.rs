@@ -24,20 +24,20 @@ use hep_root::write::{Axis, Directory, Histogram, HistogramClass, Options as Wri
 use nalgebra::DMatrix;
 use serde_json::Value;
 
-use combine_fit::cards::tools::{prune_uncertainties, PruneOptions};
-use combine_fit::datacard::parse;
-use combine_fit::fit::fit;
-use combine_fit::hs3::{
+use hep_combine::cards::tools::{prune_uncertainties, PruneOptions};
+use hep_combine::datacard::parse;
+use hep_combine::fit::fit;
+use hep_combine::hs3::{
     export_model_to_hs3_json, export_pyhf_json, export_pyhf_json_with_warnings,
     import_model_from_hs3_json, import_pyhf_json,
 };
-use combine_fit::model::Model;
-use combine_fit::shapes;
-use combine_fit::simplified::{
+use hep_combine::model::Model;
+use hep_combine::shapes;
+use hep_combine::simplified::{
     extract_simplified_likelihood, extract_simplified_likelihood_prefit, SimplifiedLikelihood,
     Slv2Likelihood,
 };
-use combine_fit::stats::limits;
+use hep_combine::stats::limits;
 
 static SCRATCH_ID: AtomicUsize = AtomicUsize::new(0);
 
@@ -47,7 +47,7 @@ impl ScratchDir {
     fn new(tag: &str) -> Self {
         let id = SCRATCH_ID.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "combine_fit_r2_interop_main_{tag}_{}_{}",
+            "hep_combine_r2_interop_main_{tag}_{}_{}",
             std::process::id(),
             id
         ));
@@ -77,7 +77,7 @@ impl Drop for ScratchDir {
 }
 
 fn bin_path() -> &'static str {
-    env!("CARGO_BIN_EXE_combine-fit")
+    env!("CARGO_BIN_EXE_hep-combine")
 }
 
 fn run_cli(cwd: &Path, args: &[&str]) -> (i32, String, String) {
@@ -85,7 +85,7 @@ fn run_cli(cwd: &Path, args: &[&str]) -> (i32, String, String) {
         .current_dir(cwd)
         .args(args)
         .output()
-        .expect("spawn combine-fit");
+        .expect("spawn hep-combine");
     let code = out.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -222,7 +222,7 @@ rA rateParam SR bkg 1
 rB rateParam CR bkg (@0*@0) rA
 "#,
     );
-    let (_, m_s5) = combine_fit::load(s5_path.to_str().unwrap(), "125", &combine_fit::quiet)
+    let (_, m_s5) = hep_combine::load(s5_path.to_str().unwrap(), "125", &hep_combine::quiet)
         .expect("load s5");
     let err_s5 = export_pyhf_json(&m_s5).expect_err("non-linear formula must be refused in pyhf");
     assert!(
@@ -243,8 +243,8 @@ rB rateParam CR bkg (@0*@0) rA
     let hs3_s5 = export_model_to_hs3_json(&m_s5, "s5").expect("HS3 export of s5");
     assert_hs3_all_bounds_finite("s5", &hs3_s5);
     let hs3_s5_rt = import_model_from_hs3_json(&hs3_s5).expect("HS3 import of s5");
-    let lim_orig = limits(&m_s5, 0.95, false, true, &combine_fit::quiet).unwrap();
-    let lim_hs3 = limits(&hs3_s5_rt, 0.95, false, true, &combine_fit::quiet).unwrap();
+    let lim_orig = limits(&m_s5, 0.95, false, true, &hep_combine::quiet).unwrap();
+    let lim_hs3 = limits(&hs3_s5_rt, 0.95, false, true, &hep_combine::quiet).unwrap();
     assert!(
         (lim_orig.observed.unwrap() - lim_hs3.observed.unwrap()).abs() < 1e-6,
         "HS3 round-trip mismatch on s5"
@@ -271,7 +271,7 @@ flatu lnU - - 1.5
 lumi lnN 1.03 - 1.03
 "#,
     );
-    let (_, m_c4) = combine_fit::load(c4_path.to_str().unwrap(), "125", &combine_fit::quiet)
+    let (_, m_c4) = hep_combine::load(c4_path.to_str().unwrap(), "125", &hep_combine::quiet)
         .expect("load c4");
     let err_c4 = export_pyhf_json(&m_c4).expect_err("gmN must be refused in pyhf");
     assert!(
@@ -281,8 +281,8 @@ lumi lnN 1.03 - 1.03
     let hs3_c4 = export_model_to_hs3_json(&m_c4, "c4").expect("HS3 export of c4");
     assert_hs3_all_bounds_finite("c4", &hs3_c4);
     let hs3_c4_rt = import_model_from_hs3_json(&hs3_c4).expect("HS3 import of c4");
-    let l4_orig = limits(&m_c4, 0.95, false, true, &combine_fit::quiet).unwrap();
-    let l4_hs3 = limits(&hs3_c4_rt, 0.95, false, true, &combine_fit::quiet).unwrap();
+    let l4_orig = limits(&m_c4, 0.95, false, true, &hep_combine::quiet).unwrap();
+    let l4_hs3 = limits(&hs3_c4_rt, 0.95, false, true, &hep_combine::quiet).unwrap();
     assert!((l4_orig.observed.unwrap() - l4_hs3.observed.unwrap()).abs() < 1e-6);
 
     // 3. Poisson-regime per-process autoMCStats (`s6_mcstats_allpois.txt`)
@@ -309,7 +309,7 @@ shp shape -    1   -     -   1   -
 SR autoMCStats 1000 0 1
 "#,
     );
-    let (_, m_s6) = combine_fit::load(s6_path.to_str().unwrap(), "125", &combine_fit::quiet)
+    let (_, m_s6) = hep_combine::load(s6_path.to_str().unwrap(), "125", &hep_combine::quiet)
         .expect("load s6");
     let err_s6 =
         export_pyhf_json(&m_s6).expect_err("per-process Poisson autoMCStats must be refused");
@@ -341,7 +341,7 @@ basym lnN -    0.75/1.40
 bhilo lnN -    1.20/1.10
 "#,
     );
-    let (_, m_c2) = combine_fit::load(c2_path.to_str().unwrap(), "125", &combine_fit::quiet)
+    let (_, m_c2) = hep_combine::load(c2_path.to_str().unwrap(), "125", &hep_combine::quiet)
         .expect("load c2");
     let exp_c2 = export_pyhf_json_with_warnings(&m_c2).expect("c2 exports with warning");
     assert!(
@@ -386,7 +386,7 @@ lumi lnN 1.025 - 1.025 1.025 - 1.025
 SR autoMCStats 0
 "#,
     );
-    let (_, m_s3) = combine_fit::load(s3_path.to_str().unwrap(), "125", &combine_fit::quiet)
+    let (_, m_s3) = hep_combine::load(s3_path.to_str().unwrap(), "125", &hep_combine::quiet)
         .expect("load s3");
     let exp_s3 = export_pyhf_json_with_warnings(&m_s3).expect("s3 exports with warning");
     assert!(
@@ -428,7 +428,7 @@ k2 lnN -  1.03 - 0.97
     let model = Model::new(&card, None).unwrap();
 
     // Full-model observed limit ~ 3.6822
-    let full_lim = limits(&model, 0.95, false, true, &combine_fit::quiet).unwrap();
+    let full_lim = limits(&model, 0.95, false, true, &hep_combine::quiet).unwrap();
     let full_obs = full_lim.observed.unwrap();
     assert!(
         (full_obs - 3.6822).abs() < 0.01,
@@ -436,7 +436,7 @@ k2 lnN -  1.03 - 0.97
     );
 
     // Library: unmasked post-fit extraction MUST be refused
-    let bfit = fit(&model, &[("r".into(), 0.0)], None, &combine_fit::quiet).unwrap();
+    let bfit = fit(&model, &[("r".into(), 0.0)], None, &hep_combine::quiet).unwrap();
     let err = extract_simplified_likelihood(&model, &bfit, 1000, 7)
         .expect_err("unmasked post-fit extraction must fail loudly");
     assert!(
@@ -651,8 +651,8 @@ cr_stat     gmN 0 -     -     2.0
 "#;
     let gmn0_path = dir.write("prune_gmn0.txt", gmn0_text);
     let (_, orig_model) =
-        combine_fit::load(gmn0_path.to_str().unwrap(), "125", &combine_fit::quiet).unwrap();
-    let orig_lim = limits(&orig_model, 0.95, false, true, &combine_fit::quiet).unwrap();
+        hep_combine::load(gmn0_path.to_str().unwrap(), "125", &hep_combine::quiet).unwrap();
+    let orig_lim = limits(&orig_model, 0.95, false, true, &hep_combine::quiet).unwrap();
     assert!(
         (orig_lim.expected[2] - 4.5445).abs() < 0.01,
         "unexpected baseline gmN 0 median limit: {}",
@@ -677,8 +677,8 @@ cr_stat     gmN 0 -     -     2.0
         "pruned card must keep gmN 0 background ddbkg and cr_stat:\n{pruned_text}"
     );
     let (_, pruned_model) =
-        combine_fit::load(pruned_path.to_str().unwrap(), "125", &combine_fit::quiet).unwrap();
-    let pruned_lim = limits(&pruned_model, 0.95, false, true, &combine_fit::quiet).unwrap();
+        hep_combine::load(pruned_path.to_str().unwrap(), "125", &hep_combine::quiet).unwrap();
+    let pruned_lim = limits(&pruned_model, 0.95, false, true, &hep_combine::quiet).unwrap();
     assert!(
         (pruned_lim.expected[2] - orig_lim.expected[2]).abs() < 1e-5,
         "gmN 0 median limit shifted after --drop-zero-bkg: {} -> {}",
@@ -761,15 +761,15 @@ shp shape - 1 - 1
     );
     assert_eq!(code_mv, 0, "prune-card cross-dir failed: {stderr_mv}");
     let (_, m_orig_sh) =
-        combine_fit::load(shaped_card.to_str().unwrap(), "125", &combine_fit::quiet).unwrap();
-    let (_, m_moved_sh) = combine_fit::load(
+        hep_combine::load(shaped_card.to_str().unwrap(), "125", &hep_combine::quiet).unwrap();
+    let (_, m_moved_sh) = hep_combine::load(
         moved_out.to_str().unwrap(),
         "125",
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .expect("pruned card in different directory must load rebased shapes.root cleanly");
-    let f_orig = fit(&m_orig_sh, &[], None, &combine_fit::quiet).unwrap();
-    let f_moved = fit(&m_moved_sh, &[], None, &combine_fit::quiet).unwrap();
+    let f_orig = fit(&m_orig_sh, &[], None, &hep_combine::quiet).unwrap();
+    let f_moved = fit(&m_moved_sh, &[], None, &hep_combine::quiet).unwrap();
     assert!((f_orig.nll - f_moved.nll).abs() < 1e-9);
 }
 
@@ -834,7 +834,7 @@ fn ext35_shapes_root_header_guard_rejects_corrupted_allocation_fields() {
         "corrupted top key fNbytes must be rejected"
     );
 
-    // Also verify end-to-end `combine_fit::load` fails cleanly without OOM/panic on the mutant!
+    // Also verify end-to-end `hep_combine::load` fails cleanly without OOM/panic on the mutant!
     let mut_card = dir.write(
         "mut_card.txt",
         r#"
@@ -853,7 +853,7 @@ process 0    1
 rate    -1   -1
 "#,
     );
-    let err_load = combine_fit::load(mut_card.to_str().unwrap(), "125", &combine_fit::quiet)
+    let err_load = hep_combine::load(mut_card.to_str().unwrap(), "125", &hep_combine::quiet)
         .expect_err("load must reject corrupted ROOT file cleanly");
     assert!(
         err_load.contains("fNbytesInfo") || err_load.contains("corrupted"),

@@ -22,28 +22,28 @@
 
 use std::path::PathBuf;
 
-use combine_fit::datacard::parse;
-use combine_fit::diagnostics::{
+use hep_combine::datacard::parse;
+use hep_combine::diagnostics::{
     fit_diagnostics, fit_diagnostics_options, jacobian, FitDiagnosticsOptions,
 };
-use combine_fit::fit::{fit, Rng};
-use combine_fit::krylov::{fit_krylov, hvp, KrylovOptions};
-use combine_fit::model::Model;
-use combine_fit::multidim::{multi_dim_fit, MultiDimAlgo, MultiDimOptions};
-use combine_fit::physics_model::{apply_physics_model, PhysicsModelSpec};
-use combine_fit::postfit_shapes::{compute_postfit_shapes, PostFitShapesOptions};
-use combine_fit::root_math::poisson_errors;
-use combine_fit::roots::brentq;
-use combine_fit::stats::{
+use hep_combine::fit::{fit, Rng};
+use hep_combine::krylov::{fit_krylov, hvp, KrylovOptions};
+use hep_combine::model::Model;
+use hep_combine::multidim::{multi_dim_fit, MultiDimAlgo, MultiDimOptions};
+use hep_combine::physics_model::{apply_physics_model, PhysicsModelSpec};
+use hep_combine::postfit_shapes::{compute_postfit_shapes, PostFitShapesOptions};
+use hep_combine::root_math::poisson_errors;
+use hep_combine::roots::brentq;
+use hep_combine::stats::{
     limits_with, significance, try_significance, LimitRule, LimitsOptions,
 };
-use combine_fit::toys::{
+use hep_combine::toys::{
     evaluate_test_stat, evaluate_test_stat_multi_poi, feldman_cousins_1d, generate_batch_script,
     generate_toys, hybrid_new_significance, is_converged, BatchBackend, BatchConfig,
     FeldmanCousinsOptions, HybridNewOptions, HypoTestPoint, TailDirection, TestStatKind, ToyMode,
 };
-use combine_fit::zscore::{bin_z, table, zscores};
-use combine_fit::{load, quiet};
+use hep_combine::zscore::{bin_z, table, zscores};
+use hep_combine::{load, quiet};
 
 fn repo_path(rel: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel)

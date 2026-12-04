@@ -1,7 +1,7 @@
 //! Comprehensive Wave 3 end-to-end CLI integration tests (`G2.04`–`G2.06`), invoking the compiled
-//! `combine-fit` binary directly via `std::process::Command`:
+//! `hep-combine` binary directly via `std::process::Command`:
 //!
-//! 1. Drop-in `combine-fit combine` on binary `.root` `RooWorkspace` fixtures
+//! 1. Drop-in `hep-combine combine` on binary `.root` `RooWorkspace` fixtures
 //!    (`t2w_parametric_ws.root` and `hgg_multipdf_ws.root`):
 //!    - `-M FitDiagnostics` (locked vs floating `RooMultiPdf`, `--do95`, `--saveNLL`,
 //!      `--cminDiscreteMinTol`, `fitDiagnostics*.root` + `higgsCombine*.root`, live Combine parity!)
@@ -13,7 +13,7 @@
 //!      column `pdfindex_ch1` / `pdf_index` in `limit` tree, `--setParameters pdfindex=0 --freezeParameters pdfindex`,
 //!      and `--freezeParameters allConstrainedNuisances` keeping discrete indices floating!)
 //!    - `-M GenerateOnly` (`-t N`, `-s seed`, `--saveToys`, `-t -1` Asimov, `.toys.json` summary!)
-//! 2. Drop-in `combine-fit combine` on declarative `.toml` workspaces and parametric `.txt` datacards!
+//! 2. Drop-in `hep-combine combine` on declarative `.toml` workspaces and parametric `.txt` datacards!
 //! 3. Flagship native CLI subcommands:
 //!    - `inspect-workspace` (text summary, `--ws`, `--json`, `--export-hs3` lossless round-trip into `parametric-fit`!)
 //!    - `parametric-fit` (on `.root`, `.toml`, exported `.hs3` JSON, `--data data_wgt --sumw2`,
@@ -30,7 +30,7 @@ use hep_root::columns::Kind;
 use hep_root::{LocalFile, RootFile};
 use serde_json::Value;
 
-const BIN: &str = env!("CARGO_BIN_EXE_combine-fit");
+const BIN: &str = env!("CARGO_BIN_EXE_hep-combine");
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
 struct Scratch(PathBuf);
@@ -39,7 +39,7 @@ impl Scratch {
     fn new(name: &str) -> Self {
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "combine-fit-wave3-cli-{}-{id}-{name}",
+            "hep-combine-wave3-cli-{}-{id}-{name}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -85,7 +85,7 @@ fn run_bin(dir: &Scratch, args: &[&str]) -> Output {
         .current_dir(&dir.0)
         .args(args)
         .output()
-        .expect("run combine-fit binary")
+        .expect("run hep-combine binary")
 }
 
 fn run_ok(dir: &Scratch, args: &[&str]) -> (String, String) {
@@ -286,7 +286,7 @@ data = "data_obs"
 }
 
 // ============================================================================
-// 1. Drop-in `combine-fit combine` on t2w_parametric_ws.root (Live Combine Oracle!)
+// 1. Drop-in `hep-combine combine` on t2w_parametric_ws.root (Live Combine Oracle!)
 // ============================================================================
 
 #[test]
@@ -631,7 +631,7 @@ fn combine_t2w_multidimfit_and_generate_only() {
 }
 
 // ============================================================================
-// 2. Drop-in `combine-fit combine` on hgg_multipdf_ws.root + Parametric .txt Datacard
+// 2. Drop-in `hep-combine combine` on hgg_multipdf_ws.root + Parametric .txt Datacard
 // ============================================================================
 
 #[test]
@@ -1152,7 +1152,7 @@ fn native_limits_and_significance_on_root_and_toml_workspaces() {
     assert!(z_root > 1.5, "expected t2w Z > 1.5, got {z_root}");
     assert!(z_toml > 1.0, "expected toml Z > 1.0, got {z_toml}");
 
-    // 3. Also exercise `combine-fit combine` directly on `.toml` workspace!
+    // 3. Also exercise `hep-combine combine` directly on `.toml` workspace!
     let dir_c = Scratch::new("combine-on-toml");
     run_ok(
         &dir_c,

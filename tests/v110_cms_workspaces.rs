@@ -26,22 +26,22 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use combine_fit::parametric::{
+use hep_combine::parametric::{
     fit_parametric, generate_asimov_parametric_at, ParamComponent, ParametricChannel,
     ParametricModel, UnbinnedDataset,
 };
-use combine_fit::pdfs::{
+use hep_combine::pdfs::{
     BifurGauss, Gamma, ParamRef, ParametricHistPdf, Pdf, Poisson, Spline1DCurve, Uniform,
 };
-use combine_fit::quiet;
-use combine_fit::workspace::compile::{compile_workspace, CompileOptions};
-use combine_fit::workspace::declarative::{export_hs3_json, summarize_workspace, validate_workspace};
-use combine_fit::workspace::graph::{
+use hep_combine::quiet;
+use hep_combine::workspace::compile::{compile_workspace, CompileOptions};
+use hep_combine::workspace::declarative::{export_hs3_json, summarize_workspace, validate_workspace};
+use hep_combine::workspace::graph::{
     extract_workspace, RooBinning, RooDataHistDef, RooDataSetDef, RooFuncDef, RooModelConfigDef,
     RooPdfDef, RooVarDef, RooWorkspaceGraph, MAX_BINNING_BINS, MAX_MORPH_PARAMS, MAX_SPLINE_KNOTS,
 };
-use combine_fit::workspace::read_rooworkspace;
-use combine_fit::workspace::streamer::{Infos, Object, Reader, Value};
+use hep_combine::workspace::read_rooworkspace;
+use hep_combine::workspace::streamer::{Infos, Object, Reader, Value};
 use hep_root::source::LocalFile;
 
 static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -99,7 +99,7 @@ fn load_embedded_workspace(tag: &str, b64: &str, ws_name: Option<&str>) -> RooWo
     let bytes = decode_b64(b64);
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let path: PathBuf = std::env::temp_dir().join(format!(
-        "combine_fit_v110_{tag}_{}_{n}.root",
+        "hep_combine_v110_{tag}_{}_{n}.root",
         std::process::id()
     ));
     std::fs::write(&path, &bytes).expect("write temp root fixture");
@@ -485,7 +485,7 @@ fn leaf_pdfs_bifurgauss_uniform_gamma_poisson_paramhist_norm_grad_and_asimov() {
 // =============================================================================
 
 #[test]
-fn real_root_t2w_automcstats_decode_compile_nll_grad_and_combine_fit_parity() {
+fn real_root_t2w_automcstats_decode_compile_nll_grad_and_hep_combine_parity() {
     let graph = load_embedded_workspace("t2w_nonasimov", WS_T2W_NONASIMOV_B64, Some("w"));
 
     // 1. Verify zero Unsupported PDFs or functions in real text2workspace output!
@@ -1058,7 +1058,7 @@ fn parametric_hist_transfer_factor_and_vertical_morphs() {
     );
     g.categories.insert(
         "ch".into(),
-        combine_fit::workspace::graph::RooCatDef {
+        hep_combine::workspace::graph::RooCatDef {
             name: "ch".into(),
             states: vec![("cr".into(), 0), ("sr".into(), 1)],
             index: 0,

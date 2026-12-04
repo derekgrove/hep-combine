@@ -1,7 +1,7 @@
 //! Comprehensive Wave 4 end-to-end CLI integration tests (`G3.02`–`G3.07`, `G4.01`–`G4.05`),
-//! invoking the compiled `combine-fit` binary directly via `std::process::Command`:
+//! invoking the compiled `hep-combine` binary directly via `std::process::Command`:
 //!
-//! 1. Drop-in `combine-fit combine`:
+//! 1. Drop-in `hep-combine combine`:
 //!    - `-M BayesianSimple` (`--cl`, `--rMin`, `--rMax`, `--prior flat|jeffreys|log-uniform`, `limit` tree)
 //!    - `-M BayesianToyMC` (`--cl`, `--tries`, `-t`, `-s`, `limit` tree)
 //!    - `-M MarkovChainMC` (`--cl`, `-i`, `--tries`, `--burnInSteps`, `--proposal ortho|hmc`, `-s`, `--saveChain`)
@@ -29,7 +29,7 @@ use hep_root::columns::Kind;
 use hep_root::{LocalFile, RootFile};
 use serde_json::Value;
 
-const BIN: &str = env!("CARGO_BIN_EXE_combine-fit");
+const BIN: &str = env!("CARGO_BIN_EXE_hep-combine");
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
 struct Scratch(PathBuf);
@@ -38,7 +38,7 @@ impl Scratch {
     fn new(name: &str) -> Self {
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "combine-fit-wave4-cli-{}-{id}-{name}",
+            "hep-combine-wave4-cli-{}-{id}-{name}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -93,7 +93,7 @@ fn run_bin(dir: &Scratch, args: &[&str]) -> Output {
         .current_dir(&dir.0)
         .args(args)
         .output()
-        .expect("run combine-fit binary")
+        .expect("run hep-combine binary")
 }
 
 fn run_ok(dir: &Scratch, args: &[&str]) -> (String, String) {
@@ -320,7 +320,7 @@ fn sample_pyhf_bkgonly_and_patchset() -> (&'static str, &'static str) {
 }
 
 // ============================================================================
-// 1. Drop-In `combine-fit combine` Wave 4 Methods
+// 1. Drop-In `hep-combine combine` Wave 4 Methods
 // ============================================================================
 
 #[test]
@@ -860,7 +860,7 @@ bnorm lnN - 1.20
         dir.files()
     );
 
-    // 5. Seamless auto-loading of pyhf JSON in `combine-fit combine`
+    // 5. Seamless auto-loading of pyhf JSON in `hep-combine combine`
     let pyhf_path = dir.write("ws_pyhf.json", sample_pyhf_workspace_json());
     let pyhf_s = pyhf_path.to_str().unwrap();
 
@@ -889,7 +889,7 @@ bnorm lnN - 1.20
     );
     assert!(out_pyhf_fd.contains("Best fit mu:"), "{out_pyhf_fd}");
 
-    // 6. Seamless auto-loading of binned HS3 v0.2 JSON in `combine-fit combine` with exact parity
+    // 6. Seamless auto-loading of binned HS3 v0.2 JSON in `hep-combine combine` with exact parity
     let counting = input_card("counting.txt");
     let hs3_out = dir.path("counting.hs3.json");
     run_ok(
@@ -1512,7 +1512,7 @@ real lnN 1.05  1.10  1.05  1.05  1.10  1.05
     assert!(prune_out.contains("tiny"), "{prune_out}");
     assert!(prune_out.contains("empty"), "{prune_out}");
 
-    let parsed_pruned = combine_fit::read(pruned_p.to_str().unwrap()).unwrap();
+    let parsed_pruned = hep_combine::read(pruned_p.to_str().unwrap()).unwrap();
     assert_eq!(parsed_pruned.lognormals.len(), 1);
     assert_eq!(parsed_pruned.lognormals[0].name, "real");
     assert!(!parsed_pruned.processes().contains(&"empty"));
@@ -1556,7 +1556,7 @@ real lnN 1.05  1.10  1.05  1.05  1.10  1.05
         assert!((0.0..=1.0).contains(&p_val), "p={p_val}");
         assert!(gj["channel_p_values"].is_object());
         // Must also round-trip through GofSummary::read_json!
-        let summary = combine_fit::zscore::GofSummary::read_json(&gof_json, Some("125")).unwrap();
+        let summary = hep_combine::zscore::GofSummary::read_json(&gof_json, Some("125")).unwrap();
         assert_eq!(summary.algo, canon);
         assert_eq!(summary.toys.len(), 15);
         #[cfg(feature = "plots")]

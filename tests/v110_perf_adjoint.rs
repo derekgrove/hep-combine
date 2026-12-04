@@ -5,11 +5,11 @@
 
 use std::time::Instant;
 
-use combine_fit::datacard;
-use combine_fit::fit::{fit, Rng};
-use combine_fit::krylov::{fit_krylov, hvp, nll_grad_hvp, KrylovOptions};
-use combine_fit::model::{CellStat, Constraint, Model, Morph, Template, TemplateMode};
-use combine_fit::quiet;
+use hep_combine::datacard;
+use hep_combine::fit::{fit, Rng};
+use hep_combine::krylov::{fit_krylov, hvp, nll_grad_hvp, KrylovOptions};
+use hep_combine::model::{CellStat, Constraint, Model, Morph, Template, TemplateMode};
+use hep_combine::quiet;
 
 /// Build a synthetic multi-bin, multi-morph template model covering arbitrary `(n_bins, n_morphs)`,
 /// `TemplateMode`, vertical (`log = false`) vs `shapeN` log-vertical (`log = true`), optional

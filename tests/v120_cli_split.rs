@@ -1,30 +1,30 @@
 //! Integration tests for the `v1.2.0` `combine_cli` module decomposition (`REV-ARCH-09`),
 //! unified `ProfileableLikelihood` CLI dispatch for `AsymptoticLimits` & `Significance`,
 //! typed parameter-selector error mapping (`SelectorFlag` / `SelectorFlagError`), and
-//! preservation of 100% of `combine_fit::combine_cli::*` public exports.
+//! preservation of 100% of `hep_combine::combine_cli::*` public exports.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use combine_fit::combine_cli::{
+use hep_combine::combine_cli::{
     self, detect_binned_json, ensure_primary_poi, has_floating_discrete,
     hybrid_new_expected_search, is_workspace_or_parametric_path, main as combine_main,
     materialize_locked, run as combine_run, run_with_args, runaway_scan, saturated_gof,
     BinnedJsonKind, HybridExpectedResult, SelectorFlag, SelectorFlagError,
 };
-use combine_fit::discrete::DiscreteModel;
-use combine_fit::fit::fit;
-use combine_fit::likelihood::{asymptotic_limits_generic, significance_generic};
-use combine_fit::model::Model;
-use combine_fit::parametric::ParametricModel;
-use combine_fit::stats::{LimitRule, LimitsOptions, SignificanceOptions};
-use combine_fit::toys::HybridNewOptions;
-use combine_fit::workspace::{self, CompileOptions};
+use hep_combine::discrete::DiscreteModel;
+use hep_combine::fit::fit;
+use hep_combine::likelihood::{asymptotic_limits_generic, significance_generic};
+use hep_combine::model::Model;
+use hep_combine::parametric::ParametricModel;
+use hep_combine::stats::{LimitRule, LimitsOptions, SignificanceOptions};
+use hep_combine::toys::HybridNewOptions;
+use hep_combine::workspace::{self, CompileOptions};
 use hep_root::columns::Kind;
 use hep_root::{LocalFile, RootFile};
 
-const BIN: &str = env!("CARGO_BIN_EXE_combine-fit");
+const BIN: &str = env!("CARGO_BIN_EXE_hep-combine");
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
 struct Scratch(PathBuf);
@@ -85,7 +85,7 @@ fn run_bin(dir: &Scratch, args: &[&str]) -> Output {
         .current_dir(&dir.0)
         .args(args)
         .output()
-        .expect("run combine-fit binary")
+        .expect("run hep-combine binary")
 }
 
 fn run_ok(dir: &Scratch, args: &[&str]) -> (String, String) {
@@ -192,14 +192,14 @@ flatbg  lnU  -       1.50
 ";
 
 // ============================================================================
-// 1. All Public `combine_fit::combine_cli::*` Exports Intact
+// 1. All Public `hep_combine::combine_cli::*` Exports Intact
 // ============================================================================
 
 #[test]
 fn public_api_exports_intact() {
     let dir = Scratch::new("pub-exports");
     let card_path = dir.write("count.txt", COUNTING_CARD);
-    let card = combine_fit::read(card_path.to_str().unwrap()).expect("read card");
+    let card = hep_combine::read(card_path.to_str().unwrap()).expect("read card");
     let model = Model::new(&card, None).expect("build model");
 
     // 1. `detect_binned_json` & `BinnedJsonKind`
@@ -239,7 +239,7 @@ fn public_api_exports_intact() {
         Path::new(&wave3_fixture("hgg_multipdf_ws.root")),
         None,
         &CompileOptions::default(),
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .expect("compile multipdf workspace");
     let dm = DiscreteModel::from_compiled(&ws_disc).expect("build DiscreteModel");
@@ -248,7 +248,7 @@ fn public_api_exports_intact() {
     assert!(!mat.names.is_empty());
 
     // 4. `runaway_scan` & `saturated_gof`
-    let fit_res = fit(&model, &[], None, &combine_fit::quiet).expect("fit model");
+    let fit_res = fit(&model, &[], None, &hep_combine::quiet).expect("fit model");
     assert!(runaway_scan(&model, &[], &fit_res).is_none());
     let gof = saturated_gof(&model, 5, 42, 125.0).expect("saturated_gof");
     assert!(gof.obs.is_finite());
@@ -264,7 +264,7 @@ fn public_api_exports_intact() {
         ..HybridNewOptions::default()
     };
     let hn_res: HybridExpectedResult =
-        hybrid_new_expected_search(&model, &hn_opts, &[0.5], &combine_fit::quiet)
+        hybrid_new_expected_search(&model, &hn_opts, &[0.5], &hep_combine::quiet)
             .expect("hybrid_new_expected_search");
     assert_eq!(hn_res.expected.len(), 1);
     assert!(hn_res.expected[0].1.is_finite() && hn_res.expected[0].1 > 0.0);
@@ -413,13 +413,13 @@ fn unified_asymptotic_limits_binned_parametric_and_discrete() {
         Path::new(&param_ws),
         None,
         &CompileOptions::default(),
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .expect("compile parametric ws");
     let ref_p = asymptotic_limits_generic(
         &compiled_p.model,
         &LimitsOptions::default(),
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .expect("direct asymptotic_limits_generic");
     for (i, (&actual, &expected)) in lim_p.iter().zip(&ref_p.expected).enumerate() {
@@ -564,7 +564,7 @@ fn unified_asymptotic_limits_binned_parametric_and_discrete() {
         Path::new(&disc_ws),
         None,
         &CompileOptions::default(),
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .expect("compile multipdf ws");
     ensure_primary_poi(&mut compiled_d.model);
@@ -577,7 +577,7 @@ fn unified_asymptotic_limits_binned_parametric_and_discrete() {
             legacy_pmu_compat: false,
             ..LimitsOptions::default()
         },
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .expect("direct discrete asymptotic_limits_generic");
     for (i, (&actual, &expected)) in lim_d_safe.iter().zip(&ref_d.expected).enumerate() {
@@ -607,9 +607,9 @@ fn unified_significance_binned_parametric_and_discrete() {
         "limit",
     );
     assert_eq!(z_b.len(), 1);
-    let card = combine_fit::read(card_s).unwrap();
+    let card = hep_combine::read(card_s).unwrap();
     let model = Model::new(&card, None).unwrap();
-    let ref_b = significance_generic(&model, &SignificanceOptions::default(), &combine_fit::quiet)
+    let ref_b = significance_generic(&model, &SignificanceOptions::default(), &hep_combine::quiet)
         .expect("direct binned significance_generic");
     assert_close("binned significance", z_b[0], ref_b.significance, 1e-5, 1e-5);
 
@@ -651,13 +651,13 @@ fn unified_significance_binned_parametric_and_discrete() {
         Path::new(&param_ws),
         None,
         &CompileOptions::default(),
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     let ref_p = significance_generic(
         &compiled_p.model,
         &SignificanceOptions::default(),
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert_close("parametric significance", z_p[0], ref_p.significance, 1e-4, 1e-4);
@@ -690,7 +690,7 @@ fn unified_significance_binned_parametric_and_discrete() {
         Path::new(&disc_ws),
         None,
         &CompileOptions::default(),
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     ensure_primary_poi(&mut compiled_d.model);
@@ -702,7 +702,7 @@ fn unified_significance_binned_parametric_and_discrete() {
             expect_signal: 1.0,
             ..SignificanceOptions::default()
         },
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert_close("discrete Asimov significance", z_d[0], ref_d.significance, 1e-4, 1e-4);

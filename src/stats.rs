@@ -335,7 +335,7 @@ pub struct SignificanceOptions {
     pub uncapped: bool,
     /// Null-hypothesis signal strength `mu_0` (`--signalForSignificance`, default `0.0`).
     pub signal_for_significance: f64,
-    /// Mirrors Combine's `--useMinos` flag (default `true`, `IR-08`; `combine-fit` always computes the
+    /// Mirrors Combine's `--useMinos` flag (default `true`, `IR-08`; `hep-combine` always computes the
     /// exact profiled likelihood ratio without Combine's `ProfiledLikelihoodTestStatOpt` sign/zeroing bugs).
     pub use_minos: bool,
 }

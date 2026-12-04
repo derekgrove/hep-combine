@@ -20,24 +20,24 @@
 
 use std::path::PathBuf;
 
-use combine_fit::datacard;
-use combine_fit::diagnostics::{
+use hep_combine::datacard;
+use hep_combine::diagnostics::{
     fit_diagnostics_with, full_covariance, prefit_nuisance_summary,
 };
-use combine_fit::fit::fit_with;
-use combine_fit::global_impacts::{
+use hep_combine::fit::fit_with;
+use hep_combine::global_impacts::{
     global_observable_impacts, global_observable_impacts_from_fit,
     global_observable_impacts_from_krylov,
 };
-use combine_fit::krylov::{
+use hep_combine::krylov::{
     directional_decomposition, fit_krylov, hinv_solve, poi_covariance_matrix_free, KrylovOptions,
 };
-use combine_fit::multidim::{multi_dim_fit, MultiDimAlgo, MultiDimOptions};
-use combine_fit::physics_model::{apply_physics_model, PhysicsModelSpec};
-use combine_fit::postfit_shapes::{
+use hep_combine::multidim::{multi_dim_fit, MultiDimAlgo, MultiDimOptions};
+use hep_combine::physics_model::{apply_physics_model, PhysicsModelSpec};
+use hep_combine::postfit_shapes::{
     compute_postfit_shapes, condition_covariance, PostFitShapesOptions,
 };
-use combine_fit::{fit, quiet, Model};
+use hep_combine::{fit, quiet, Model};
 
 fn load_or_fallback(rel_path: &str, fallback: &str) -> Model {
     let full = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel_path);
@@ -122,7 +122,7 @@ fn ext26_free_block_covariance_matches_combine_on_b1_and_b1b_and_rejects_b4_flat
     assert!(f_b1b.at_bound.contains(&"R".to_string()));
     assert!(f_b1b.at_bound.contains(&"RE".to_string()));
 
-    let r_err = |res: &combine_fit::fit::FitResult| {
+    let r_err = |res: &hep_combine::fit::FitResult| {
         let i = res.names.iter().position(|n| n == "r").unwrap();
         res.errors[i]
     };

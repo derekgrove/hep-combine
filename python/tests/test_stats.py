@@ -5,18 +5,18 @@ import numpy as np
 import pytest
 from scipy.optimize import brentq
 
-import combine_fit
-from combine_fit.stats import limits, significance
-from combine_fit.diagnostics import fit_diagnostics, prepost_csv, garwood
-from combine_fit.impacts import impacts
-from combine_fit.zscore import bin_z
+import hep_combine
+from hep_combine.stats import limits, significance
+from hep_combine.diagnostics import fit_diagnostics, prepost_csv, garwood
+from hep_combine.impacts import impacts
+from hep_combine.zscore import bin_z
 
 
 def one_bin(tmp_path, n, s, b, lnn=None):
     syst = f"\nunc lnN {lnn} {lnn}" if lnn else ""
     path = tmp_path / "one.txt"
     path.write_text(f"bin a\nobservation {n}\nbin a a\nprocess sig bkg\nprocess 0 1\nrate {s} {b}{syst}\n")
-    return combine_fit.Model(combine_fit.read(str(path)))
+    return hep_combine.Model(hep_combine.read(str(path)))
 
 
 def test_expected_significance_matches_the_asimov_formula(tmp_path):
@@ -91,7 +91,7 @@ def test_impacts_shape(tmp_path):
 
 def test_limit_map_and_bands(tmp_path):
     pytest.importorskip("matplotlib")
-    from combine_fit import plots
+    from hep_combine import plots
     lim = {}
     for mp in (100, 200, 300, 400):
         for dm in (10, 40, 80):

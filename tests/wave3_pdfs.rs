@@ -15,13 +15,13 @@
 // Verbatim 17-digit oracle literals recorded from live ROOT 6.30.07 / RooFit.
 #![allow(clippy::excessive_precision)]
 
-use combine_fit::fit::Rng;
-use combine_fit::pdfs::special::{
+use hep_combine::fit::Rng;
+use hep_combine::pdfs::special::{
     adaptive_integrate, adaptive_integrate_vec, erfc, erfcx, exp_integral_and_deriv, faddeeva,
     faddeeva_and_deriv, gauss_legendre_32, gauss_legendre_64, landau_cdf, landau_pdf,
     landau_pdf_and_deriv, QuadConfig,
 };
-use combine_fit::pdfs::{
+use hep_combine::pdfs::{
     AddMode, AddPdf, Argus, Bernstein, BreitWigner, Chebychev, CrystalBall, Dijet,
     DoubleCrystalBall, Exponential, Gaussian, GenericArg, GenericPdf, HistInterpolation, HistPdf,
     Landau, Laurent, ParamRef, ParametricShapeBinPdf, Pdf, PowerLaw, ProdFactor, ProdPdf, SumExp,
@@ -1431,7 +1431,7 @@ fn gradient_audit_all_combinators() {
         obs_idx: 0,
         mean: ParamRef::Param(0),
         sigma: ParamRef::MixedExpr(
-            combine_fit::formula::parse("@0 * @1").unwrap(),
+            hep_combine::formula::parse("@0 * @1").unwrap(),
             vec![VarBinding::Param(1), VarBinding::Obs(1)],
         ),
     });

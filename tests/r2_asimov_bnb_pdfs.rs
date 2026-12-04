@@ -23,24 +23,24 @@
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use combine_fit::discrete::{
+use hep_combine::discrete::{
     fit_discrete_with, profile_envelope_1d, DiscreteCandidate, DiscreteModel, DiscreteSlot,
     EnvelopeStrategy,
 };
-use combine_fit::exotic_pdfs::ExoticConstraint;
-use combine_fit::fit::Rng;
-use combine_fit::morph::{
+use hep_combine::exotic_pdfs::ExoticConstraint;
+use hep_combine::fit::Rng;
+use hep_combine::morph::{
     moment_morph_1d, MomentMorphMode, RbfKernel, SplineND, SplineNDOptions,
 };
-use combine_fit::parametric::{
+use hep_combine::parametric::{
     asymptotic_limits_parametric, BinnedParametricData, ParamComponent, ParametricChannel,
     ParametricFitOptions, ParametricModel, UnbinnedDataset,
 };
-use combine_fit::pdfs::{
+use hep_combine::pdfs::{
     AddMode, AddPdf, Argus, Exponential, Gaussian, GenericArg, GenericPdf, ParamRef, Pdf, PowerLaw,
 };
-use combine_fit::stats::LimitsOptions;
-use combine_fit::workspace::{
+use hep_combine::stats::LimitsOptions;
+use hep_combine::workspace::{
     compile_parametric_datacard, compile_workspace, list_rooworkspaces, read_rooworkspace,
     validate_root_file_header, CompileOptions, RooBinning, RooDataSetDef, RooFormulaDef,
     RooModelConfigDef, RooPdfDef, RooVarDef, RooWorkspaceGraph,
@@ -72,7 +72,7 @@ fn unique_temp_path(tag: &str) -> TempFileGuard {
         .unwrap()
         .as_nanos();
     let pid = std::process::id();
-    TempFileGuard(std::env::temp_dir().join(format!("combine_fit_r2_{tag}_{pid}_{nanos}.root")))
+    TempFileGuard(std::env::temp_dir().join(format!("hep_combine_r2_{tag}_{pid}_{nanos}.root")))
 }
 
 // ============================================================================
@@ -83,13 +83,13 @@ fn unique_temp_path(tag: &str) -> TempFileGuard {
 fn ext23_card_f1_f2_narrow_hgg_mhcon_and_resnuis() {
     // 1. Live benchmark card_F1.txt (MH free +/- 50 GeV, sigma = 0.5 on [100, 1000], 3600 bins):
     //    Combine v10.3.1 median = 2.1797 [1.1750, 4.0490], exact continuum = 2.18089.
-    //    Previously combine-fit produced 26.2883 (x12 wrong)!
+    //    Previously hep-combine produced 26.2883 (x12 wrong)!
     let f1_path = repo_path("research/review/07_external_repro/live/pdf/inputs/card_F1.txt");
     let compiled_f1 = compile_parametric_datacard(
         &f1_path,
         "125",
         &CompileOptions::default(),
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .expect("compile card_F1.txt");
     let lim_f1 = asymptotic_limits_parametric(
@@ -98,7 +98,7 @@ fn ext23_card_f1_f2_narrow_hgg_mhcon_and_resnuis() {
             blind: true,
             ..LimitsOptions::default()
         },
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .expect("asymptotic limits card_F1.txt");
     assert_rel_close("EXT-23 card_F1 median vs exact 2.18089", lim_f1.expected[2], 2.18089, 2e-3);
@@ -117,7 +117,7 @@ fn ext23_card_f1_f2_narrow_hgg_mhcon_and_resnuis() {
         &f2_path,
         "125",
         &CompileOptions::default(),
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .expect("compile card_F2.txt");
     let lim_f2 = asymptotic_limits_parametric(
@@ -126,7 +126,7 @@ fn ext23_card_f1_f2_narrow_hgg_mhcon_and_resnuis() {
             blind: true,
             ..LimitsOptions::default()
         },
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .expect("asymptotic limits card_F2.txt");
     assert_rel_close("EXT-23 card_F2 median vs exact 2.01436", lim_f2.expected[2], 2.01436, 2e-3);
@@ -180,7 +180,7 @@ fn ext23_card_f1_f2_narrow_hgg_mhcon_and_resnuis() {
                 blind: true,
                 ..LimitsOptions::default()
             },
-            &combine_fit::quiet,
+            &hep_combine::quiet,
         )
         .unwrap();
         assert_rel_close("EXT-23 sigma=0.2 [100,180] median vs 2.837", lim.expected[2], 2.837, 5e-3);
@@ -238,7 +238,7 @@ fn ext23_card_f1_f2_narrow_hgg_mhcon_and_resnuis() {
                 blind: true,
                 ..LimitsOptions::default()
             },
-            &combine_fit::quiet,
+            &hep_combine::quiet,
         )
         .unwrap();
         assert_rel_close("EXT-23 mhcon sigma_MH=5 median", lim.expected[2], 1.97513, 2e-3);
@@ -302,7 +302,7 @@ fn ext23_card_f1_f2_narrow_hgg_mhcon_and_resnuis() {
                 blind: true,
                 ..LimitsOptions::default()
             },
-            &combine_fit::quiet,
+            &hep_combine::quiet,
         )
         .unwrap();
         assert_rel_close("EXT-23 resnuis median vs 2.009153", lim.expected[2], 2.009153, 2e-3);
@@ -446,7 +446,7 @@ fn ext33_bnb_constrained_multimodal_floating_mh_and_cold_leaf_start() {
         None,
         &opts,
         EnvelopeStrategy::Exhaustive,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     let bnb_con = fit_discrete_with(
@@ -455,7 +455,7 @@ fn ext33_bnb_constrained_multimodal_floating_mh_and_cold_leaf_start() {
         None,
         &opts,
         EnvelopeStrategy::BranchAndBound,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert!(
@@ -477,7 +477,7 @@ fn ext33_bnb_constrained_multimodal_floating_mh_and_cold_leaf_start() {
         None,
         &opts,
         EnvelopeStrategy::Exhaustive,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     let bnb_warm = fit_discrete_with(
@@ -486,7 +486,7 @@ fn ext33_bnb_constrained_multimodal_floating_mh_and_cold_leaf_start() {
         None,
         &opts,
         EnvelopeStrategy::BranchAndBound,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert!(
@@ -503,7 +503,7 @@ fn ext33_bnb_constrained_multimodal_floating_mh_and_cold_leaf_start() {
         &[0.0, 1.0],
         &[],
         EnvelopeStrategy::BranchAndBound,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert_eq!(scan.points.len(), 2);
@@ -723,10 +723,10 @@ fn ext38_generic_pdf_hidden_peaks_sum_and_zero_integral_err() {
             mode: AddMode::Fractions { recursive: false },
         });
         let lim_hid_q =
-            asymptotic_limits_parametric(&build_sum_model(hid_q_pdf), &lim_opts, &combine_fit::quiet)
+            asymptotic_limits_parametric(&build_sum_model(hid_q_pdf), &lim_opts, &hep_combine::quiet)
                 .unwrap();
         let lim_ref_q =
-            asymptotic_limits_parametric(&build_sum_model(ref_q), &lim_opts, &combine_fit::quiet)
+            asymptotic_limits_parametric(&build_sum_model(ref_q), &lim_opts, &hep_combine::quiet)
                 .unwrap();
         assert_rel_close(
             "EXT-38 wide+hidden expanded quad (sn=0.1) blind median vs AddPdf",
@@ -773,11 +773,11 @@ fn ext38_generic_pdf_hidden_peaks_sum_and_zero_integral_err() {
         let lim_hid_ln = asymptotic_limits_parametric(
             &build_sum_model(hid_ln_pdf),
             &lim_opts,
-            &combine_fit::quiet,
+            &hep_combine::quiet,
         )
         .unwrap();
         let lim_ref_001 =
-            asymptotic_limits_parametric(&build_sum_model(ref_001), &lim_opts, &combine_fit::quiet)
+            asymptotic_limits_parametric(&build_sum_model(ref_001), &lim_opts, &hep_combine::quiet)
                 .unwrap();
         assert_rel_close(
             "EXT-38 wide+hidden narrow (sn=0.01) blind median vs AddPdf (~0.19994)",
@@ -857,7 +857,7 @@ fn ext39_workspace_compiler_propagates_declared_nbins() {
         &f1_path,
         "125",
         &CompileOptions::default(),
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     let p0_f1 = compiled_f1.model.nominal(0.0);

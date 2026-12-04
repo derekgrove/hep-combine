@@ -28,43 +28,43 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use combine_fit::cards::{combine_cards, format_datacard, CombineCardsOptions};
-use combine_fit::diagnostics::{fit_diagnostics, profile_poi_interval};
-use combine_fit::fit::{find_minima, fit};
-use combine_fit::multidim::{
+use hep_combine::cards::{combine_cards, format_datacard, CombineCardsOptions};
+use hep_combine::diagnostics::{fit_diagnostics, profile_poi_interval};
+use hep_combine::fit::{find_minima, fit};
+use hep_combine::multidim::{
     chi2_pvalue, multi_dim_fit, MultiDimAlgo, MultiDimOptions, CL_1SIGMA,
 };
-use combine_fit::physics_model::declarative::DeclarativeModel;
-use combine_fit::physics_model::{apply_physics_model, PhysicsModelSpec};
-use combine_fit::postfit_shapes::{
+use hep_combine::physics_model::declarative::DeclarativeModel;
+use hep_combine::physics_model::{apply_physics_model, PhysicsModelSpec};
+use hep_combine::postfit_shapes::{
     compute_postfit_shapes_from_fits, load_with_bin_edges, PostFitShapesOptions,
 };
-use combine_fit::shapes::BinEdges;
-use combine_fit::stats::{
+use hep_combine::shapes::BinEdges;
+use hep_combine::stats::{
     limit_from_grid as asym_limit_from_grid, limits_with, norm_isf, norm_sf, significance_with,
     single_point, LimitRule, LimitsOptions, SignificanceOptions,
 };
-use combine_fit::toys::feldman_cousins::{
+use hep_combine::toys::feldman_cousins::{
     feldman_cousins_1d, feldman_cousins_point, FeldmanCousinsOptions,
 };
-use combine_fit::toys::hybrid_new::{
+use hep_combine::toys::hybrid_new::{
     eval_hypo_test, hybrid_new_limit, limit_from_grid as hybrid_limit_from_grid, load_grid,
     merge_grids, save_grid, HybridNewGrid, HybridNewOptions, HybridRule,
 };
-use combine_fit::toys::lee::{
+use hep_combine::toys::lee::{
     chi2_to_one_sided_upcrossings, count_upcrossings, global_significance,
     lee_from_observed_scan, lee_from_toy_scans, LeeInput,
 };
-use combine_fit::toys::test_stats::{evaluate_test_stat, TestStatKind};
-use combine_fit::toys::ToyMode;
-use combine_fit::transfer::{
+use hep_combine::toys::test_stats::{evaluate_test_stat, TestStatKind};
+use hep_combine::toys::ToyMode;
+use hep_combine::transfer::{
     apply_abcd, apply_channel_masks, apply_transfer_factors, masked_bin_count, masked_channels,
     parse_channel_masks, AbcdSpec, RegionTarget, TransferParamSpec, TransferRegionSpec,
 };
-use combine_fit::unfolding::{
+use hep_combine::unfolding::{
     bias_test, migration_matrix, scan_regularization, unfold, RegOrder, UnfoldConfig,
 };
-use combine_fit::{datacard, load, quiet, Model};
+use hep_combine::{datacard, load, quiet, Model};
 use hep_root::write::{Axis, Directory, Histogram, HistogramClass, Options as WriteOptions};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -75,7 +75,7 @@ impl TempDir {
     fn new(tag: &str) -> Self {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "combine_fit_w2_oracle_{tag}_{}_{n}",
+            "hep_combine_w2_oracle_{tag}_{}_{n}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1285,7 +1285,7 @@ ewk_norm     lnN    -      1.10   -      -      1.10
     };
     // Combine MultiDimFit sets Minuit ErrorDef = 0.5 * chi2_inv(0.68, 1) = 0.49447324, scaling all
     // Hesse errors by sqrt(2 * 0.49447324) = 0.9944579 relative to exact 1-sigma (ErrorDef = 0.5).
-    let combine_mdf_scale = (2.0 * combine_fit::multidim::DELTA_NLL_68_COMBINE).sqrt();
+    let combine_mdf_scale = (2.0 * hep_combine::multidim::DELTA_NLL_68_COMBINE).sqrt();
     assert_close("W2-O4 TF r val", tf_val("r").0, 1.20986310, 5e-4, 5e-4);
     assert_close("W2-O4 TF r err (scaled to MDF 68%)", tf_val("r").1 * combine_mdf_scale, 0.58076065, 1.5e-3, 3e-3);
     assert_close("W2-O4 TF bin0 val", tf_val("tf_bin_0").0, 399.94563355, 5e-2, 2e-4);
@@ -1721,7 +1721,7 @@ hzz_13TeV autoMCStats 0 0 1
 
     let fit_cvcf = fit(&m_cvcf, &[], None, &quiet).unwrap();
     assert!(fit_cvcf.converged);
-    let cv_val = |f: &combine_fit::FitResult, name: &str| {
+    let cv_val = |f: &hep_combine::FitResult, name: &str| {
         let p = f.names.iter().position(|n| n == name).unwrap();
         (f.values[p], f.errors[p])
     };
@@ -1791,7 +1791,7 @@ hzz_13TeV autoMCStats 0 0 1
 
     // --- Part B: interferenceModel HH kl (JSON scalingData + DeclarativeModel TOML + Lagrange) ---
     // Note: Combine's CMSHistSum::injectExternalMorph scales signal yields by CMSInterferenceFunc
-    // without scaling the signal's BB-lite bin error, whereas combine-fit's YieldScale::Expr scales
+    // without scaling the signal's BB-lite bin error, whereas hep-combine's YieldScale::Expr scales
     // signal yield and signal MC error proportionally. Setting signal MC err=0 (while keeping bkg
     // autoMCStats active at [1.8, 1.4]) verifies exact apples-to-apples CMSInterferenceFunc parity!
     let edges_hh = [250.0, 450.0, 800.0];
@@ -1860,7 +1860,7 @@ hh_sr autoMCStats 0 0 1
     let start_hi = m_hh.with_value(&m_hh.initial, "kl", 4.5);
     let fit_hh1 = fit(&m_hh, &[], Some(&start_low), &quiet).unwrap();
     let fit_hh2 = fit(&m_hh, &[], Some(&start_hi), &quiet).unwrap();
-    let combine_mdf_scale = (2.0 * combine_fit::multidim::DELTA_NLL_68_COMBINE).sqrt();
+    let combine_mdf_scale = (2.0 * hep_combine::multidim::DELTA_NLL_68_COMBINE).sqrt();
     assert_close("W2-O6 HH min1 kl", fit_hh1.point[idx_kl], 0.58276787, 5e-4, 5e-4);
     assert_close("W2-O6 HH min1 err (scaled to MDF 68%)", cv_val(&fit_hh1, "kl").1 * combine_mdf_scale, 0.40654373, 3e-3, 1e-2);
     assert_close("W2-O6 HH min2 kl", fit_hh2.point[idx_kl], 4.26424215, 5e-4, 5e-4);

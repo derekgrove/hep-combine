@@ -6,31 +6,31 @@
 use nalgebra::DMatrix;
 use serde_json::Value;
 
-use combine_fit::cards::combine_cards::format_datacard;
-use combine_fit::cards::tools::{
+use hep_combine::cards::combine_cards::format_datacard;
+use hep_combine::cards::tools::{
     apply_rebin_map, auto_rebin_histogram, card_to_csv, card_to_records, card_to_records_json,
     prune_uncertainties, AutoRebinOptions, MergeDirection, PruneOptions,
 };
-use combine_fit::datacard;
-use combine_fit::diagnostics::fit_diagnostics;
-use combine_fit::discrete::{
+use hep_combine::datacard;
+use hep_combine::diagnostics::fit_diagnostics;
+use hep_combine::discrete::{
     profile_envelope_1d, DiscreteCandidate, DiscreteModel, DiscreteSlot, EnvelopeStrategy,
 };
-use combine_fit::fit::fit;
-use combine_fit::html_viewer::{
+use hep_combine::fit::fit;
+use hep_combine::html_viewer::{
     escape_html, escape_json_for_script, render_analysis_report_html,
     render_covariance_viewer_html, render_datacard_viewer_html, HtmlAnalysisReport, HtmlScanSeries,
     HtmlSvgPlot,
 };
-use combine_fit::impacts::impacts;
-use combine_fit::model::Model;
-use combine_fit::parametric::{
+use hep_combine::impacts::impacts;
+use hep_combine::model::Model;
+use hep_combine::parametric::{
     ParamComponent, ParametricChannel, ParametricModel, UnbinnedDataset,
 };
-use combine_fit::pdfs::{Exponential, Gaussian, ParamRef, Pdf, PowerLaw};
-use combine_fit::pulls::{PullDef, PullTable};
-use combine_fit::stats::{limits, significance};
-use combine_fit::zscore::GofSummary;
+use hep_combine::pdfs::{Exponential, Gaussian, ParamRef, Pdf, PowerLaw};
+use hep_combine::pulls::{PullDef, PullTable};
+use hep_combine::stats::{limits, significance};
+use hep_combine::zscore::GofSummary;
 
 const RICH_CARD: &str = "\
 imax 2
@@ -228,13 +228,13 @@ bkg_syst     lnN  -    1.15 -    1.08
 ";
     let card = datacard::parse("analysis.txt", card_text).expect("card parses");
     let model = Model::new(&card, None).expect("model builds");
-    let fit_res = fit(&model, &[], None, &combine_fit::quiet).expect("fit succeeds");
+    let fit_res = fit(&model, &[], None, &hep_combine::quiet).expect("fit succeeds");
     let diag =
-        fit_diagnostics(&model, 0, 1, false, &combine_fit::quiet).expect("diagnostics succeeds");
+        fit_diagnostics(&model, 0, 1, false, &hep_combine::quiet).expect("diagnostics succeeds");
     let pull_table = PullTable::from_diagnostics(&model, &diag, PullDef::RelDiffAsymErrs);
-    let imp = impacts(&model, 0.0, &[], None, &combine_fit::quiet).expect("impacts succeeds");
-    let lim = limits(&model, 0.95, false, true, &combine_fit::quiet).expect("limits succeeds");
-    let sig = significance(&model, false, 1.0, &combine_fit::quiet);
+    let imp = impacts(&model, 0.0, &[], None, &hep_combine::quiet).expect("impacts succeeds");
+    let lim = limits(&model, 0.95, false, true, &hep_combine::quiet).expect("limits succeeds");
+    let sig = significance(&model, false, 1.0, &hep_combine::quiet);
     let gof = GofSummary::new(
         125.0,
         "saturated",
@@ -306,7 +306,7 @@ bkg_syst     lnN  -    1.15 -    1.08
         &[-0.5, 0.0, 0.5, 1.0, 1.5],
         &[],
         EnvelopeStrategy::Exhaustive,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .expect("envelope scan succeeds");
 
@@ -355,7 +355,7 @@ bkg_syst     lnN  -    1.15 -    1.08
     assert!(html.contains("Signal Region Stack"));
 
     let payload = extract_const_json(&html, "REPORT");
-    assert_eq!(payload["format"], "combine_fit_html_report_v1");
+    assert_eq!(payload["format"], "hep_combine_html_report_v1");
     assert_eq!(payload["fit"]["converged"], true);
     assert_eq!(payload["pulls_impacts"]["has_exact_impacts"], true);
     assert_eq!(payload["pulls_impacts"]["has_pulls"], true);
@@ -540,8 +540,8 @@ g_all group = tiny_all mixed_syst large_asym
     assert_eq!(m_direct.cells, m_reparsed.cells);
     assert_eq!(m_direct.rate, m_reparsed.rate);
 
-    let f_direct = fit(&m_direct, &[], None, &combine_fit::quiet).expect("direct fit");
-    let f_reparsed = fit(&m_reparsed, &[], None, &combine_fit::quiet).expect("reparsed fit");
+    let f_direct = fit(&m_direct, &[], None, &hep_combine::quiet).expect("direct fit");
+    let f_reparsed = fit(&m_reparsed, &[], None, &hep_combine::quiet).expect("reparsed fit");
     assert!((f_direct.nll - f_reparsed.nll).abs() < 1e-10);
     for (a, b) in f_direct.values.iter().zip(&f_reparsed.values) {
         assert!((a - b).abs() < 1e-8);

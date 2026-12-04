@@ -541,7 +541,7 @@ pub struct ParametricModel {
     pub discrete_indices: Vec<(String, usize)>,
     /// Optional declared RooFit observable bin counts `(channel_name, observable_name, nbins)` used
     /// to warn when a declared binning is coarser than the narrowest signal feature (where Combine's
-    /// binned Asimov would disagree with `combine-fit`'s continuous quadrature Asimov).
+    /// binned Asimov would disagree with `hep-combine`'s continuous quadrature Asimov).
     pub observable_nbins: Vec<(String, String, usize)>,
 }
 
@@ -593,7 +593,7 @@ impl ParametricModel {
 
     /// Check every unbinned channel for signal peak features narrower than the declared observable
     /// binning (or RooFit's default 100-bin grid if undeclared), returning human-readable warnings
-    /// explaining why CMS Combine's binned Asimov would disagree with `combine-fit`'s continuous
+    /// explaining why CMS Combine's binned Asimov would disagree with `hep-combine`'s continuous
     /// quadrature Asimov.
     pub fn asimov_binning_warnings(&self, params: &[f64]) -> Vec<String> {
         let mut warnings = Vec::new();
@@ -634,7 +634,7 @@ impl ParametricModel {
                         let bin_w = range / nbins as f64;
                         if bin_w > min_sig_scale {
                             warnings.push(format!(
-                                "warning: channel '{name}' observable '{obs_name}' declared binning ({nbins} bins, width {}) is coarser than narrowest signal feature scale ({}); combine-fit uses continuous graded-quadrature Asimov while CMS Combine's binned Asimov will disagree",
+                                "warning: channel '{name}' observable '{obs_name}' declared binning ({nbins} bins, width {}) is coarser than narrowest signal feature scale ({}); hep-combine uses continuous graded-quadrature Asimov while CMS Combine's binned Asimov will disagree",
                                 g(bin_w, 4),
                                 g(min_sig_scale, 4)
                             ));
@@ -644,7 +644,7 @@ impl ParametricModel {
                     let default_bin_w = range / 100.0;
                     if default_bin_w > min_sig_scale {
                         warnings.push(format!(
-                            "warning: channel '{name}' observable '{obs_name}' narrowest signal feature scale ({}) is finer than RooFit's default 100-bin width ({}); combine-fit uses continuous graded-quadrature Asimov while CMS Combine (without setBins) will disagree",
+                            "warning: channel '{name}' observable '{obs_name}' narrowest signal feature scale ({}) is finer than RooFit's default 100-bin width ({}); hep-combine uses continuous graded-quadrature Asimov while CMS Combine (without setBins) will disagree",
                             g(min_sig_scale, 4),
                             g(default_bin_w, 4)
                         ));

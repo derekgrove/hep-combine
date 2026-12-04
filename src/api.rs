@@ -1760,7 +1760,7 @@ pub fn profile_scan<'a>(
             };
             let poi_name = m.names[poi_idx].clone();
 
-            // Establish finite scan bounds matching `combine-fit scan`.
+            // Establish finite scan bounds matching `hep-combine scan`.
             let (cur_lo, cur_hi) = m.bounds[poi_idx];
             let need_auto = opts.r_min.is_none() && !cur_lo.is_finite()
                 || opts.r_max.is_none() && !cur_hi.is_finite();

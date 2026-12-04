@@ -1289,7 +1289,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                 o.no_analytic |= on && name == "MINIMIZER_no_analytic";
                 if on && name.starts_with("FITTER_") {
                     o.rtd_warnings.push(format!(
-                        "combine: warning: --X-rtd {text}: Combine fitter-tuning flag has no effect in combine-fit (intervals use exact profile crossings)"
+                        "combine: warning: --X-rtd {text}: Combine fitter-tuning flag has no effect in hep-combine (intervals use exact profile crossings)"
                     ));
                 }
             }
@@ -1418,7 +1418,7 @@ pub(super) fn unknown_to_the_method(o: &Options) -> Option<String> {
     }
 }
 
-/// Save a companion `combine_fit_snapshot_v1` JSON snapshot alongside `root_path` (`--saveWorkspace`).
+/// Save a companion `hep_combine_snapshot_v1` JSON snapshot alongside `root_path` (`--saveWorkspace`).
 pub(super) fn save_workspace_snapshot(
     root_path: &Path,
     card_path: &str,
@@ -1451,7 +1451,7 @@ pub(super) fn save_workspace_snapshot(
     Ok(snap_path)
 }
 
-/// Read a `combine_fit_snapshot_v1` JSON file together with its optional `"datacard"` metadata field.
+/// Read a `hep_combine_snapshot_v1` JSON file together with its optional `"datacard"` metadata field.
 fn read_snapshot_with_datacard(path: &Path) -> Result<(Snapshot, Option<String>), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let val: serde_json::Value =

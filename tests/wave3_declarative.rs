@@ -12,12 +12,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use combine_fit::formula;
-use combine_fit::workspace::declarative::{
+use hep_combine::formula;
+use hep_combine::workspace::declarative::{
     export_hs3_json, load_declarative_file, load_workspace_any, parse_declarative_json,
     parse_declarative_toml, parse_hs3_json, summarize_workspace, validate_workspace,
 };
-use combine_fit::workspace::{
+use hep_combine::workspace::{
     read_rooworkspace, RooBinning, RooFuncDef, RooPdfDef, RooWorkspaceGraph,
 };
 
@@ -32,7 +32,7 @@ fn fixture_path(name: &str) -> PathBuf {
 fn temp_dir_unique(tag: &str) -> PathBuf {
     let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "combine_fit_wave3_decl_{}_{}_{}",
+        "hep_combine_wave3_decl_{}_{}_{}",
         tag,
         std::process::id(),
         n

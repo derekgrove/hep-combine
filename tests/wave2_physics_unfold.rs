@@ -6,17 +6,17 @@
 
 use std::path::PathBuf;
 
-use combine_fit::datacard::parse;
-use combine_fit::fit::fit;
-use combine_fit::model::{Model, YieldScale};
-use combine_fit::physics_model::declarative::DeclarativeModel;
-use combine_fit::physics_model::{apply_physics_model, PhysicsModelSpec};
-use combine_fit::transfer::{
+use hep_combine::datacard::parse;
+use hep_combine::fit::fit;
+use hep_combine::model::{Model, YieldScale};
+use hep_combine::physics_model::declarative::DeclarativeModel;
+use hep_combine::physics_model::{apply_physics_model, PhysicsModelSpec};
+use hep_combine::transfer::{
     apply_abcd, apply_channel_masks, apply_transfer_factors, build_abcd_model, masked_bin_count,
     masked_channels, parse_channel_masks, AbcdSpec, RegionTarget, TransferParamSpec,
     TransferRegionSpec,
 };
-use combine_fit::unfolding::{
+use hep_combine::unfolding::{
     bias_test, build_unfolding_model, migration_matrix, scan_regularization, unfold, RegOrder,
     UnfoldConfig,
 };
@@ -65,7 +65,7 @@ fn assert_analytic_grad_matches_fd(model: &Model, params: &[f64], eps: f64, rel_
 
 fn temp_file(tag: &str, ext: &str, contents: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
-        "combine_fit_w2_{tag}_{}.{ext}",
+        "hep_combine_w2_{tag}_{}.{ext}",
         std::process::id()
     ));
     std::fs::write(&path, contents).expect("write temp file");
@@ -127,7 +127,7 @@ fn multi_signal_model_matches_live_combine_oracle() {
     assert_eq!(summary.unity_cells, 2);
     assert!(!summary.notes.is_empty());
 
-    let res = fit(&m, &[], None, &combine_fit::quiet).unwrap();
+    let res = fit(&m, &[], None, &hep_combine::quiet).unwrap();
     assert!(res.converged, "fit did not converge: {}", res.message);
     let get = |name: &str| {
         let i = res.names.iter().position(|n| n == name).unwrap();
@@ -262,7 +262,7 @@ fn interference_hh_diagrams_negative_weights_exact_gradients() {
     let m_asimov = m_fix.with_data(Some(asimov_obs), None, None);
     let mut start = m_asimov.initial.clone();
     start[m_asimov.index("kl")] = 1.8;
-    let res = fit(&m_asimov, &[], Some(&start), &combine_fit::quiet).unwrap();
+    let res = fit(&m_asimov, &[], Some(&start), &hep_combine::quiet).unwrap();
     assert!(res.converged);
     let kl_fit = res.values[res.names.iter().position(|n| n == "kl").unwrap()];
     assert_close(kl_fit, 2.0, 1e-4, "HH kl MLE closure");
@@ -461,7 +461,7 @@ fn sm_higgs_cvcf_c5_c7_exact_yr_scaling_and_gradients() {
     assert_analytic_grad_matches_fd(&m, &p, 1e-6, 1e-6);
 
     // Fit converges cleanly on observed data
-    let fit_cvcf = fit(&m, &[], None, &combine_fit::quiet).unwrap();
+    let fit_cvcf = fit(&m, &[], None, &hep_combine::quiet).unwrap();
     assert!(fit_cvcf.converged, "cVcF fit failed: {}", fit_cvcf.message);
 
     // --- c5 (K1: resolved loops) ---
@@ -525,9 +525,9 @@ fn sm_higgs_floating_xs_rvrf_rwzrz_match_live_combine_oracle() {
     )
     .unwrap();
     assert_eq!(s_fxs.pois, vec!["r_ggH", "r_qqH", "r_VH"]);
-    let res_fxs = fit(&m_fxs, &[], None, &combine_fit::quiet).unwrap();
+    let res_fxs = fit(&m_fxs, &[], None, &hep_combine::quiet).unwrap();
     assert!(res_fxs.converged);
-    let val_of = |r: &combine_fit::FitResult, nm: &str| {
+    let val_of = |r: &hep_combine::FitResult, nm: &str| {
         let i = r.names.iter().position(|n| n == nm).unwrap();
         (r.values[i], r.errors[i])
     };
@@ -560,7 +560,7 @@ fn sm_higgs_floating_xs_rvrf_rwzrz_match_live_combine_oracle() {
     // ORACLE_RVRF2 [('RF', 1.355745, 0.299022), ('RV', 1.125263, 0.229632), ('lumi', -0.002916, 0.994446)]
     let mut m_rvrf = model_from_card(CARD_HIGGS_XS);
     apply_physics_model(&mut m_rvrf, &PhysicsModelSpec::new("rVrF", vec![])).unwrap();
-    let res_rvrf = fit(&m_rvrf, &[], None, &combine_fit::quiet).unwrap();
+    let res_rvrf = fit(&m_rvrf, &[], None, &hep_combine::quiet).unwrap();
     assert!(res_rvrf.converged);
     let (rf, e_rf) = val_of(&res_rvrf, "RF");
     let (rv, e_rv) = val_of(&res_rvrf, "RV");
@@ -573,7 +573,7 @@ fn sm_higgs_floating_xs_rvrf_rwzrz_match_live_combine_oracle() {
     // ORACLE_RWZ2 [('Rhzz', 1.142918, 0.271323), ('Rwz', 0.999901, 0.363621), ('lumi', 0.001241, 0.994473)]
     let mut m_rwz = model_from_card(CARD_HIGGS_XS);
     apply_physics_model(&mut m_rwz, &PhysicsModelSpec::new("rWZrZ", vec![])).unwrap();
-    let res_rwz = fit(&m_rwz, &[], None, &combine_fit::quiet).unwrap();
+    let res_rwz = fit(&m_rwz, &[], None, &hep_combine::quiet).unwrap();
     assert!(res_rwz.converged);
     let (rhzz, e_rhzz) = val_of(&res_rwz, "Rhzz");
     let (rwz, e_rwz) = val_of(&res_rwz, "Rwz");
@@ -771,7 +771,7 @@ rate         40      5       100     5       25      100
     let mut m = model_from_card(card_bsm);
     let s = apply_physics_model(&mut m, &PhysicsModelSpec::new("HiggsPlusBSM", vec![])).unwrap();
     assert_eq!(s.pois, vec!["mu_SM", "mu_BSM"]);
-    let res = fit(&m, &[], None, &combine_fit::quiet).unwrap();
+    let res = fit(&m, &[], None, &hep_combine::quiet).unwrap();
     assert!(res.converged);
     let mu_sm = res.values[res.names.iter().position(|n| n == "mu_SM").unwrap()];
     let mu_bsm = res.values[res.names.iter().position(|n| n == "mu_BSM").unwrap()];
@@ -953,7 +953,7 @@ fn unfolding_matches_live_combine_oracle_unreg_and_tikhonov() {
     let pois = vec!["gen0".into(), "gen1".into(), "gen2".into(), "gen3".into()];
 
     let cfg_unreg = UnfoldConfig::new(pois.clone(), RegOrder::Second, None);
-    let res_unreg = unfold(&base, &cfg_unreg, &combine_fit::quiet).unwrap();
+    let res_unreg = unfold(&base, &cfg_unreg, &hep_combine::quiet).unwrap();
     assert!(res_unreg.fit.converged);
     let exp_unreg_v = [0.895472, 1.138332, 0.774568, 0.713286];
     let exp_unreg_e = [0.213678, 0.271404, 0.258429, 0.198875];
@@ -967,7 +967,7 @@ fn unfolding_matches_live_combine_oracle_unreg_and_tikhonov() {
     assert_close(res_unreg.reg_penalty, 0.0, 1e-12, "unreg penalty == 0");
 
     let cfg_reg = UnfoldConfig::new(pois, RegOrder::Second, Some(0.25));
-    let res_reg = unfold(&base, &cfg_reg, &combine_fit::quiet).unwrap();
+    let res_reg = unfold(&base, &cfg_reg, &hep_combine::quiet).unwrap();
     assert!(res_reg.fit.converged);
     let exp_reg_v = [1.013742, 0.970066, 0.854939, 0.707656];
     let exp_reg_e = [0.145506, 0.101479, 0.100836, 0.136117];
@@ -990,7 +990,7 @@ fn unfolding_scan_lcurve_gcc_nonuniform_widths_and_bias_closure() {
     // 1. Parallel regularization scan across 11 deltas spanning strong -> weak regularization
     let deltas = [0.02, 0.05, 0.1, 0.15, 0.2, 0.25, 0.35, 0.5, 1.0, 2.0, 10.0];
     let cfg = UnfoldConfig::new(pois.clone(), RegOrder::Second, None);
-    let scan = scan_regularization(&base, &cfg, &deltas, &combine_fit::quiet).unwrap();
+    let scan = scan_regularization(&base, &cfg, &deltas, &hep_combine::quiet).unwrap();
     assert_eq!(scan.points.len(), deltas.len());
 
     // Classic U-shape of mean_global_corr(delta): optimal delta strictly beats both extremes!
@@ -1026,18 +1026,18 @@ fn unfolding_scan_lcurve_gcc_nonuniform_widths_and_bias_closure() {
     // 2. Bias closure checks
     // (a) Unregularized: zero bias for arbitrary bumpy truth spectrum
     let bumpy = [0.8, 1.8, 0.6, 1.3];
-    let b_unreg = bias_test(&base, &cfg, &bumpy, &combine_fit::quiet).unwrap();
+    let b_unreg = bias_test(&base, &cfg, &bumpy, &hep_combine::quiet).unwrap();
     assert_close(b_unreg.max_abs_bias, 0.0, 1e-5, "unregularized Asimov bias == 0");
 
     // (b) 2nd-order regularized on LINEAR truth spectrum: zero curvature => zero bias!
     let linear_truth = [0.7, 0.9, 1.1, 1.3];
     let cfg_reg = UnfoldConfig::new(pois.clone(), RegOrder::Second, Some(0.2));
-    let b_lin = bias_test(&base, &cfg_reg, &linear_truth, &combine_fit::quiet).unwrap();
+    let b_lin = bias_test(&base, &cfg_reg, &linear_truth, &hep_combine::quiet).unwrap();
     assert_close(b_lin.max_abs_bias, 0.0, 1e-5, "2nd-order kernel linear truth bias == 0");
 
     // (c) 2nd-order regularized on bumpy truth: nonzero bias that shrinks as delta grows
-    let b_strong = bias_test(&base, &UnfoldConfig::new(pois.clone(), RegOrder::Second, Some(0.1)), &bumpy, &combine_fit::quiet).unwrap();
-    let b_weak = bias_test(&base, &UnfoldConfig::new(pois.clone(), RegOrder::Second, Some(0.5)), &bumpy, &combine_fit::quiet).unwrap();
+    let b_strong = bias_test(&base, &UnfoldConfig::new(pois.clone(), RegOrder::Second, Some(0.1)), &bumpy, &hep_combine::quiet).unwrap();
+    let b_weak = bias_test(&base, &UnfoldConfig::new(pois.clone(), RegOrder::Second, Some(0.5)), &bumpy, &hep_combine::quiet).unwrap();
     assert!(b_strong.rms_bias > b_weak.rms_bias && b_weak.rms_bias > 1e-4);
 
     // 3. Non-uniform bin widths: linear ramp in physical x-centers has ZERO 2nd-order penalty!
@@ -1052,13 +1052,13 @@ fn unfolding_scan_lcurve_gcc_nonuniform_widths_and_bias_closure() {
         allow_negative: true,
         bin_widths: Some(widths),
     };
-    let b_nu = bias_test(&base, &cfg_nu, &linear_in_x, &combine_fit::quiet).unwrap();
+    let b_nu = bias_test(&base, &cfg_nu, &linear_in_x, &hep_combine::quiet).unwrap();
     assert_close(b_nu.max_abs_bias, 0.0, 1e-5, "non-uniform 2nd-order linear ramp zero bias");
     assert_close(b_nu.result.reg_norm_sq, 0.0, 1e-10, "non-uniform 2nd-order linear ramp zero norm");
 
     // 4. Zeroth and First order regularization
-    let r0 = unfold(&base, &UnfoldConfig::new(pois.clone(), RegOrder::Zeroth, Some(0.5)), &combine_fit::quiet).unwrap();
-    let r1 = unfold(&base, &UnfoldConfig::new(pois.clone(), RegOrder::First, Some(0.3)), &combine_fit::quiet).unwrap();
+    let r0 = unfold(&base, &UnfoldConfig::new(pois.clone(), RegOrder::Zeroth, Some(0.5)), &hep_combine::quiet).unwrap();
+    let r1 = unfold(&base, &UnfoldConfig::new(pois.clone(), RegOrder::First, Some(0.3)), &hep_combine::quiet).unwrap();
     assert!(r0.fit.converged && r1.fit.converged);
     // `REV-PHYS-09.1`: Zeroth-order ridge pulls SM-normalized POIs toward 1.0 (not 0.0).
     let dist_unreg: f64 = scan.unregularized.values.iter().map(|v| (v - 1.0).powi(2)).sum();
@@ -1117,7 +1117,7 @@ norm_bkg lnN -    1.20 -    1.20
     assert_eq!(masked_bin_count(&m), 1);
     assert_eq!(masked_channels(&m), vec!["SR"]);
 
-    let res = fit(&m, &[("r".into(), 1.0)], None, &combine_fit::quiet).unwrap();
+    let res = fit(&m, &[("r".into(), 1.0)], None, &hep_combine::quiet).unwrap();
     assert!(res.converged);
     assert_close(res.values[0], 0.409584, 1e-3, "masked norm_bkg val vs Combine");
     assert_close(res.errors[0], 0.467115, 2e-3, "masked norm_bkg err vs Combine");
@@ -1160,7 +1160,7 @@ nc   lnN     -    -    -    -    -    -    -    1.05
     assert_eq!(summary.bin_params.len(), 3);
     assert_analytic_grad_matches_fd(&m, &m.initial, 1e-6, 1e-6);
 
-    let res = fit(&m, &[], None, &combine_fit::quiet).unwrap();
+    let res = fit(&m, &[], None, &hep_combine::quiet).unwrap();
     assert!(res.converged, "ABCD fit failed: {}", res.message);
     let get = |nm: &str| {
         let i = res.names.iter().position(|n| n == nm).unwrap();
@@ -1240,7 +1240,7 @@ sigma = 1.0
     p_mid[m.index("nc_syst")] = 0.2;
     assert_analytic_grad_matches_fd(&m, &p_mid, 1e-6, 1e-6);
 
-    let res = fit(&m, &[], Some(&p_mid), &combine_fit::quiet).unwrap();
+    let res = fit(&m, &[], Some(&p_mid), &hep_combine::quiet).unwrap();
     assert!(res.converged, "2-bin ABCD with 0-obs CR bin failed: {}", res.message);
 }
 
@@ -1318,7 +1318,7 @@ rate         0   100 0   200 0   150 20  50  35  100 10  75
     assert_analytic_grad_matches_fd(&m, &p_test, 1e-6, 1e-5);
 
     // Fit recovers exact truth (r = 1.0, zjets_bin = [100, 200, 150], tf_eff = 0, tf_acc = 0)
-    let res = fit(&m, &[], None, &combine_fit::quiet).unwrap();
+    let res = fit(&m, &[], None, &hep_combine::quiet).unwrap();
     assert!(res.converged, "CR->SR transfer + autoMCStats fit failed: {}", res.message);
     let r_hat = res.values[res.names.iter().position(|n| n == "r").unwrap()];
     let b0 = res.values[res.names.iter().position(|n| n == "zjets_bin_0").unwrap()];

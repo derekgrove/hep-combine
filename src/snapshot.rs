@@ -1,4 +1,4 @@
-//! Workspace-free JSON snapshot persistence (`combine_fit_snapshot_v1`) and single-command
+//! Workspace-free JSON snapshot persistence (`hep_combine_snapshot_v1`) and single-command
 //! exact stat-vs-syst uncertainty breakdown (`G1.02`).
 //!
 //! Snapshots capture the complete fit/model parameter state — values, bounds (preserving `±inf`),
@@ -24,12 +24,15 @@ use crate::selector::{
 };
 
 /// Schema identifier stored in `Snapshot::format`.
-pub const SNAPSHOT_FORMAT: &str = "combine_fit_snapshot_v1";
+/// Format identifier written into every snapshot JSON document.
+pub const SNAPSHOT_FORMAT: &str = "hep_combine_snapshot_v1";
+/// Legacy format identifier accepted on read for backward compatibility.
+const LEGACY_SNAPSHOT_FORMAT: &str = "combine_fit_snapshot_v1";
 
-/// Serializable model & fit snapshot (`combine_fit_snapshot_v1`).
+/// Serializable model & fit snapshot (`hep_combine_snapshot_v1`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
-    /// Schema tag (`"combine_fit_snapshot_v1"`).
+    /// Schema tag (`"hep_combine_snapshot_v1"`).
     pub format: String,
     /// User/method label (e.g. `"MultiDimFit"`, `"clean"`, `"postfit"`).
     pub label: String,
@@ -234,7 +237,7 @@ impl Snapshot {
         }
     }
 
-    /// Serialize to a structured `serde_json::Value` (`combine_fit_snapshot_v1`).
+    /// Serialize to a structured `serde_json::Value` (`hep_combine_snapshot_v1`).
     pub fn to_json(&self) -> Value {
         let bounds: Vec<Value> = self.bounds.iter().copied().map(bound_pair_to_json).collect();
         let bb_bounds: Vec<Value> = self
@@ -289,7 +292,7 @@ impl Snapshot {
             .get("format")
             .and_then(Value::as_str)
             .ok_or_else(|| "snapshot: missing 'format' field".to_string())?;
-        if format != SNAPSHOT_FORMAT {
+        if format != SNAPSHOT_FORMAT && format != LEGACY_SNAPSHOT_FORMAT {
             return Err(format!(
                 "snapshot: unsupported format '{format}' (expected '{SNAPSHOT_FORMAT}')"
             ));
@@ -415,7 +418,7 @@ impl Snapshot {
         std::fs::write(path, text + "\n").map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    /// Read and validate a `combine_fit_snapshot_v1` JSON file from `path`.
+    /// Read and validate a `hep_combine_snapshot_v1` JSON file from `path`.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref();
         let text =
@@ -431,7 +434,7 @@ impl Snapshot {
     /// Returns the snapshot's `mass` unless `override_mass` is `true` (in which case `Ok(None)` is returned,
     /// matching Combine's `--overrideSnapshotMass`).
     pub fn apply(&self, model: &mut Model, override_mass: bool) -> Result<Option<f64>, String> {
-        if self.format != SNAPSHOT_FORMAT {
+        if self.format != SNAPSHOT_FORMAT && self.format != LEGACY_SNAPSHOT_FORMAT {
             return Err(format!(
                 "snapshot: unsupported format '{}' (expected '{SNAPSHOT_FORMAT}')",
                 self.format

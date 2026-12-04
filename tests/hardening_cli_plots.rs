@@ -29,7 +29,7 @@ impl Scratch {
     fn new(tag: &str) -> Self {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "combine_fit_hardening_cli_{}_{}_{}",
+            "hep_combine_hardening_cli_{}_{}_{}",
             std::process::id(),
             id,
             tag
@@ -64,7 +64,7 @@ impl Drop for Scratch {
 }
 
 fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_combine-fit")
+    env!("CARGO_BIN_EXE_hep-combine")
 }
 
 fn run_raw(dir: &Path, args: &[&str]) -> Output {
@@ -72,7 +72,7 @@ fn run_raw(dir: &Path, args: &[&str]) -> Output {
         .current_dir(dir)
         .args(args)
         .output()
-        .expect("spawn combine-fit")
+        .expect("spawn hep-combine")
 }
 
 fn run_ok(dir: &Scratch, args: &[&str]) -> (String, String) {
@@ -146,7 +146,7 @@ lumi lnN     1.05 1.05
 #[test]
 fn cli_version_flags_exit_zero_and_print_crate_version() {
     let dir = Scratch::new("version");
-    let expected = format!("combine-fit {}", env!("CARGO_PKG_VERSION"));
+    let expected = format!("hep-combine {}", env!("CARGO_PKG_VERSION"));
     for flag in ["--version", "-V"] {
         let (stdout, stderr) = run_ok(&dir, &[flag]);
         assert_eq!(stdout.trim(), expected, "flag {flag}");
@@ -514,9 +514,9 @@ bnorm lnN    -    1.10  -    1.10
 #[cfg(feature = "plots")]
 #[test]
 fn rev_ux_10_all_five_plotting_fixes() {
-    use combine_fit::diagnostics::fit_diagnostics;
-    use combine_fit::impacts::{Impact, Impacts};
-    use combine_fit::plots;
+    use hep_combine::diagnostics::fit_diagnostics;
+    use hep_combine::impacts::{Impact, Impacts};
+    use hep_combine::plots;
 
     let dir = Scratch::new("ux10-plots");
 
@@ -770,13 +770,13 @@ big_norm rateParam CR bkg 500 [10,1000]
 ",
     );
     let (_, mut pull_model) =
-        combine_fit::load(pull_card.to_str().unwrap(), "125", &combine_fit::quiet).unwrap();
-    let spec = combine_fit::physics_model::PhysicsModelSpec::new(
+        hep_combine::load(pull_card.to_str().unwrap(), "125", &hep_combine::quiet).unwrap();
+    let spec = hep_combine::physics_model::PhysicsModelSpec::new(
         "multiSignalModel",
         vec!["map=.*/sig:mu_H[1,-5,20]".to_string()],
     );
-    combine_fit::physics_model::apply_physics_model(&mut pull_model, &spec).unwrap();
-    let diag_pull = fit_diagnostics(&pull_model, 0, 1, false, &combine_fit::quiet).unwrap();
+    hep_combine::physics_model::apply_physics_model(&mut pull_model, &spec).unwrap();
+    let diag_pull = fit_diagnostics(&pull_model, 0, 1, false, &hep_combine::quiet).unwrap();
     assert_eq!(
         diag_pull.gaussian_nuisances.len(),
         1,
@@ -1143,8 +1143,8 @@ scale rateParam * bkg (@0) nu
 ",
     );
     let (_, asym_model) =
-        combine_fit::load(asym_card.to_str().unwrap(), "125", &combine_fit::quiet).unwrap();
-    let asym_gof = combine_fit::combine_cli::saturated_gof(&asym_model, 25, 99, 125.0).unwrap();
+        hep_combine::load(asym_card.to_str().unwrap(), "125", &hep_combine::quiet).unwrap();
+    let asym_gof = hep_combine::combine_cli::saturated_gof(&asym_model, 25, 99, 125.0).unwrap();
     assert_eq!(asym_gof.toys.len(), 25);
     assert!(asym_gof.toys.iter().all(|v| v.is_finite() && *v >= -1e-6));
 
@@ -1172,21 +1172,21 @@ rate         5     10    5     10
     let c2_lo = dir.write("m2_lo.txt", &make_2poi(15));
     let c2_hi = dir.write("m2_hi.txt", &make_2poi(110));
     let load_2poi = |p: &Path| {
-        let (_, mut m) = combine_fit::load(p.to_str().unwrap(), "125", &combine_fit::quiet).unwrap();
-        let spec = combine_fit::physics_model::PhysicsModelSpec::new(
+        let (_, mut m) = hep_combine::load(p.to_str().unwrap(), "125", &hep_combine::quiet).unwrap();
+        let spec = hep_combine::physics_model::PhysicsModelSpec::new(
             "multiSignalModel",
             vec![
                 "map=.*/s1:r1[1,0,30]".to_string(),
                 "map=.*/s2:r2[1,0,30]".to_string(),
             ],
         );
-        combine_fit::physics_model::apply_physics_model(&mut m, &spec).unwrap();
+        hep_combine::physics_model::apply_physics_model(&mut m, &spec).unwrap();
         m
     };
     let m_lo = load_2poi(&c2_lo);
     let m_hi = load_2poi(&c2_hi);
-    let gof_lo = combine_fit::combine_cli::saturated_gof(&m_lo, 20, 42, 125.0).unwrap();
-    let gof_hi = combine_fit::combine_cli::saturated_gof(&m_hi, 20, 42, 125.0).unwrap();
+    let gof_lo = hep_combine::combine_cli::saturated_gof(&m_lo, 20, 42, 125.0).unwrap();
+    let gof_hi = hep_combine::combine_cli::saturated_gof(&m_hi, 20, 42, 125.0).unwrap();
     assert_eq!(gof_lo.toys.len(), 20);
     assert_eq!(gof_hi.toys.len(), 20);
     for (i, (a, b)) in gof_lo.toys.iter().zip(&gof_hi.toys).enumerate() {

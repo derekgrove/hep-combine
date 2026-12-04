@@ -60,7 +60,8 @@ pub use test_stats::{
 };
 
 /// Schema identifier stored in saved toy JSON files.
-pub const TOYS_FORMAT: &str = "combine_fit_toys_v1";
+pub const TOYS_FORMAT: &str = "hep_combine_toys_v1";
+const LEGACY_TOYS_FORMAT: &str = "combine_fit_toys_v1";
 
 /// Nuisance-parameter treatment during Monte Carlo pseudo-experiment generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -1209,7 +1210,7 @@ fn hash_poi_stream(poi_vals: &[(String, f64)], mode: ToyMode) -> u64 {
     h
 }
 
-/// Save a slice of toy datasets to `path` as pretty-printed JSON (`combine_fit_toys_v1`).
+/// Save a slice of toy datasets to `path` as pretty-printed JSON (`hep_combine_toys_v1`).
 pub fn save_toys(toys: &[ToyDataset], path: &Path) -> Result<(), String> {
     let payload = json!({
         "format": TOYS_FORMAT,
@@ -1238,7 +1239,7 @@ pub fn load_toys(path: &Path) -> Result<Vec<ToyDataset>, String> {
         arr
     } else if let Some(obj) = value.as_object() {
         if let Some(fmt) = obj.get("format").and_then(Value::as_str) {
-            if fmt != TOYS_FORMAT {
+            if fmt != TOYS_FORMAT && fmt != LEGACY_TOYS_FORMAT {
                 return Err(format!(
                     "load_toys: unsupported format '{fmt}' (expected '{TOYS_FORMAT}')"
                 ));

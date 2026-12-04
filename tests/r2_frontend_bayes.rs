@@ -7,14 +7,14 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use combine_fit::bayesian::{
+use hep_combine::bayesian::{
     self, BayesianOptions, IntervalKind, McmcOptions, PriorKind, ProposalKind,
 };
-use combine_fit::{datacard, model, quiet};
+use hep_combine::{datacard, model, quiet};
 use hep_root::columns::Kind;
 use hep_root::{LocalFile, RootFile};
 
-const BIN: &str = env!("CARGO_BIN_EXE_combine-fit");
+const BIN: &str = env!("CARGO_BIN_EXE_hep-combine");
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
 struct Scratch(PathBuf);
@@ -23,7 +23,7 @@ impl Scratch {
     fn new(name: &str) -> Self {
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "combine-fit-r2-fb-{}-{id}-{name}",
+            "hep-combine-r2-fb-{}-{id}-{name}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -70,7 +70,7 @@ fn run_bin(dir: &Scratch, args: &[&str]) -> Output {
         .current_dir(&dir.0)
         .args(args)
         .output()
-        .expect("run combine-fit binary")
+        .expect("run hep-combine binary")
 }
 
 fn run_ok(dir: &Scratch, args: &[&str]) -> (String, String) {
@@ -1356,7 +1356,7 @@ fn ext39_ext40_ext43_x_rtd_gof_branches_and_banner() {
     }
 
     // EXT-39: Lowercase `warning:` log lines (`asimov_binning_warnings`) are forwarded to stderr
-    // by `combine-fit combine` (case-insensitive filter).
+    // by `hep-combine combine` (case-insensitive filter).
     let narrow_ws = r#"
 [workspace]
 name = "w_narrow_ext39"

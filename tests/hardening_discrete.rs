@@ -12,18 +12,18 @@
 
 #![allow(clippy::excessive_precision, clippy::approx_constant)]
 
-use combine_fit::discrete::{
+use hep_combine::discrete::{
     envelope_limits, fit_discrete, fit_discrete_with, profile_envelope_1d, DiscreteCandidate,
     DiscreteModel, DiscreteSlot, EnvelopeStrategy,
 };
-use combine_fit::fit::Rng;
-use combine_fit::parametric::{
+use hep_combine::fit::Rng;
+use hep_combine::parametric::{
     BinnedParametricData, ParamComponent, ParametricChannel, ParametricFitOptions, ParametricModel,
 };
-use combine_fit::pdfs::{
+use hep_combine::pdfs::{
     Bernstein, Chebychev, Exponential, Gaussian, Laurent, ParamRef, Pdf, PowerLaw,
 };
-use combine_fit::stats::{LimitRule, LimitsOptions};
+use hep_combine::stats::{LimitRule, LimitsOptions};
 
 fn assert_close(label: &str, got: f64, want: f64, rtol: f64, atol: f64) {
     let diff = (got - want).abs();
@@ -297,8 +297,8 @@ impl TwoCh {
                 n + 1,
                 n
             );
-            let card = combine_fit::datacard::parse("hardening_cnt.txt", &card_text).unwrap();
-            let cnt_model = combine_fit::model::Model::new(&card, None).unwrap();
+            let card = hep_combine::datacard::parse("hardening_cnt.txt", &card_text).unwrap();
+            let cnt_model = hep_combine::model::Model::new(&card, None).unwrap();
             base.add_binned_template("cnt", cnt_model).unwrap();
             if self.mask_cnt {
                 assert!(base.set_channel_masked("cnt", true));
@@ -336,7 +336,7 @@ fn ext01_counterexample_7cat_gmn1_128_combos_exact_winner_and_profile() {
         None,
         &opts,
         EnvelopeStrategy::Exhaustive,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     let bnb = fit_discrete_with(
@@ -345,7 +345,7 @@ fn ext01_counterexample_7cat_gmn1_128_combos_exact_winner_and_profile() {
         None,
         &opts,
         EnvelopeStrategy::BranchAndBound,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     let auto = fit_discrete_with(
@@ -354,7 +354,7 @@ fn ext01_counterexample_7cat_gmn1_128_combos_exact_winner_and_profile() {
         None,
         &opts,
         EnvelopeStrategy::Auto,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
 
@@ -404,7 +404,7 @@ fn ext01_counterexample_7cat_gmn1_128_combos_exact_winner_and_profile() {
         &pts,
         &[],
         EnvelopeStrategy::BranchAndBound,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert_eq!(scan_bnb.best_fit.best_combo, exh.best_combo);
@@ -469,7 +469,7 @@ fn ext01_all_gmn_orders_and_pulled_lnn_masked_and_unmasked() {
             None,
             &opts,
             EnvelopeStrategy::Exhaustive,
-            &combine_fit::quiet,
+            &hep_combine::quiet,
         )
         .unwrap();
         let bnb = fit_discrete_with(
@@ -478,7 +478,7 @@ fn ext01_all_gmn_orders_and_pulled_lnn_masked_and_unmasked() {
             None,
             &opts,
             EnvelopeStrategy::BranchAndBound,
-            &combine_fit::quiet,
+            &hep_combine::quiet,
         )
         .unwrap();
 
@@ -534,7 +534,7 @@ fn ext02_counterexample_multimodal_floating_mh_exact_winner() {
         None,
         &opts,
         EnvelopeStrategy::Exhaustive,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     let bnb = fit_discrete_with(
@@ -543,7 +543,7 @@ fn ext02_counterexample_multimodal_floating_mh_exact_winner() {
         None,
         &opts,
         EnvelopeStrategy::BranchAndBound,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
 
@@ -586,7 +586,7 @@ fn ext02_counterexample_multimodal_floating_mh_exact_winner() {
         None,
         &opts,
         EnvelopeStrategy::Exhaustive,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     let bnb2 = fit_discrete_with(
@@ -595,7 +595,7 @@ fn ext02_counterexample_multimodal_floating_mh_exact_winner() {
         None,
         &opts,
         EnvelopeStrategy::BranchAndBound,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert!(
@@ -925,8 +925,8 @@ fn build_random_property_model(seed: u64) -> (DiscreteModel, Vec<(String, f64)>,
         let card_text = format!(
             "imax 1\njmax 2\nkmax 1\nbin cnt\nobservation 4\nbin cnt cnt cnt\nprocess sig zz fake0\nprocess 0 1 2\nrate 0.5 3.0 {rate}\n{nuis}"
         );
-        let card = combine_fit::datacard::parse("prop_cnt.txt", &card_text).unwrap();
-        let cnt = combine_fit::model::Model::new(&card, None).unwrap();
+        let card = hep_combine::datacard::parse("prop_cnt.txt", &card_text).unwrap();
+        let cnt = hep_combine::model::Model::new(&card, None).unwrap();
         base.add_binned_template("cnt", cnt).unwrap();
         if mask_cnt {
             assert!(base.set_channel_masked("cnt", true));
@@ -939,7 +939,7 @@ fn build_random_property_model(seed: u64) -> (DiscreteModel, Vec<(String, f64)>,
                 }
             }
             if let Some(l) = lumi_idx {
-                let expr = combine_fit::formula::parse("@0 - 0.6").unwrap();
+                let expr = hep_combine::formula::parse("@0 - 0.6").unwrap();
                 base.add_formula_constraint("fc_lumi", expr, vec![l], 0.8)
                     .unwrap();
             }
@@ -969,7 +969,7 @@ fn ext09_property_bnb_matches_exhaustive_on_36_randomized_models() {
             None,
             &opts,
             EnvelopeStrategy::Exhaustive,
-            &combine_fit::quiet,
+            &hep_combine::quiet,
         )
         .unwrap_or_else(|e| panic!("{label}: Exhaustive failed: {e}"));
         let bnb = fit_discrete_with(
@@ -978,7 +978,7 @@ fn ext09_property_bnb_matches_exhaustive_on_36_randomized_models() {
             None,
             &opts,
             EnvelopeStrategy::BranchAndBound,
-            &combine_fit::quiet,
+            &hep_combine::quiet,
         )
         .unwrap_or_else(|e| panic!("{label}: BranchAndBound failed: {e}"));
 
@@ -1035,10 +1035,10 @@ fn ext10_auto_threshold_and_bma_strategy_honesty() {
         compute_covariance: false,
         ..ParametricFitOptions::default()
     };
-    let auto = fit_discrete_with(&model, &[], None, &opts, EnvelopeStrategy::Auto, &combine_fit::quiet).unwrap();
-    let exh = fit_discrete_with(&model, &[], None, &opts, EnvelopeStrategy::Exhaustive, &combine_fit::quiet).unwrap();
-    let bnb = fit_discrete_with(&model, &[], None, &opts, EnvelopeStrategy::BranchAndBound, &combine_fit::quiet).unwrap();
-    let cd = fit_discrete_with(&model, &[], None, &opts, EnvelopeStrategy::CoordDescent, &combine_fit::quiet).unwrap();
+    let auto = fit_discrete_with(&model, &[], None, &opts, EnvelopeStrategy::Auto, &hep_combine::quiet).unwrap();
+    let exh = fit_discrete_with(&model, &[], None, &opts, EnvelopeStrategy::Exhaustive, &hep_combine::quiet).unwrap();
+    let bnb = fit_discrete_with(&model, &[], None, &opts, EnvelopeStrategy::BranchAndBound, &hep_combine::quiet).unwrap();
+    let cd = fit_discrete_with(&model, &[], None, &opts, EnvelopeStrategy::CoordDescent, &hep_combine::quiet).unwrap();
 
     // Auto (<= 2048) -> Exhaustive, exact BMA, zero warnings!
     assert_eq!(auto.resolved_strategy, EnvelopeStrategy::Exhaustive);
@@ -1093,7 +1093,7 @@ fn ext10_auto_threshold_and_bma_strategy_honesty() {
         &pts,
         &[],
         EnvelopeStrategy::Exhaustive,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert_eq!(scan_exh.resolved_strategy, EnvelopeStrategy::Exhaustive);
@@ -1106,7 +1106,7 @@ fn ext10_auto_threshold_and_bma_strategy_honesty() {
         &pts,
         &[],
         EnvelopeStrategy::BranchAndBound,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert_eq!(scan_bnb.resolved_strategy, EnvelopeStrategy::BranchAndBound);
@@ -1185,7 +1185,7 @@ fn ext10_auto_threshold_and_bma_strategy_honesty() {
     let big_model = DiscreteModel::new(big_base, big_slots).unwrap();
     assert_eq!(big_model.total_combinations(), 4096);
 
-    let big_res = fit_discrete(&big_model, &[], EnvelopeStrategy::Auto, &combine_fit::quiet).unwrap();
+    let big_res = fit_discrete(&big_model, &[], EnvelopeStrategy::Auto, &hep_combine::quiet).unwrap();
     assert_eq!(big_res.resolved_strategy, EnvelopeStrategy::CoordDescent);
     assert!(big_res.is_heuristic);
     assert!(!big_res.bma_is_exact);
@@ -1290,7 +1290,7 @@ fn rev_stat_03_discrete_envelope_limits_pmu_and_injected_signal() {
             ..LimitsOptions::default()
         },
         EnvelopeStrategy::Exhaustive,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert_close("Pmu 95% exp-2 == 0.0", lim_95.expected[0], 0.0, 0.0, 1e-12);
@@ -1312,7 +1312,7 @@ fn rev_stat_03_discrete_envelope_limits_pmu_and_injected_signal() {
             ..LimitsOptions::default()
         },
         EnvelopeStrategy::Exhaustive,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert_close("Pmu 90% exp-2 == 0.0", lim_90.expected[0], 0.0, 0.0, 1e-12);
@@ -1335,7 +1335,7 @@ fn rev_stat_03_discrete_envelope_limits_pmu_and_injected_signal() {
             ..LimitsOptions::default()
         },
         EnvelopeStrategy::Exhaustive,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert!(
@@ -1369,7 +1369,7 @@ fn rev_stat_03_discrete_envelope_limits_pmu_and_injected_signal() {
             ..LimitsOptions::default()
         },
         EnvelopeStrategy::Exhaustive,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert_close(
@@ -1399,7 +1399,7 @@ fn rev_stat_03_discrete_envelope_limits_pmu_and_injected_signal() {
             ..LimitsOptions::default()
         },
         EnvelopeStrategy::Exhaustive,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert!(
@@ -1426,7 +1426,7 @@ fn rev_stat_03_discrete_envelope_limits_pmu_and_injected_signal() {
             ..LimitsOptions::default()
         },
         EnvelopeStrategy::Exhaustive,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert!(
@@ -1579,7 +1579,7 @@ fn ext02_two_slots_on_same_channel_soundness() {
         None,
         &opts,
         EnvelopeStrategy::Exhaustive,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     let bnb = fit_discrete_with(
@@ -1588,7 +1588,7 @@ fn ext02_two_slots_on_same_channel_soundness() {
         None,
         &opts,
         EnvelopeStrategy::BranchAndBound,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
 
@@ -1794,7 +1794,7 @@ fn ext42_bnb_leaf_bound_violation_triggers_exhaustive_fallback() {
         None,
         &opts,
         EnvelopeStrategy::Exhaustive,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     let bnb = fit_discrete_with(
@@ -1803,7 +1803,7 @@ fn ext42_bnb_leaf_bound_violation_triggers_exhaustive_fallback() {
         None,
         &opts,
         EnvelopeStrategy::BranchAndBound,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
 

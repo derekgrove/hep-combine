@@ -7,8 +7,8 @@
 
 use std::path::PathBuf;
 
-use combine_fit::root_math::{gamma_parameter_range, poisson_observable_range, poisson_parameter_range, GMN_TAIL, MC_STAT_TAIL};
-use combine_fit::{fit, load, quiet, stats, Datacard, Model};
+use hep_combine::root_math::{gamma_parameter_range, poisson_observable_range, poisson_parameter_range, GMN_TAIL, MC_STAT_TAIL};
+use hep_combine::{fit, load, quiet, stats, Datacard, Model};
 use hep_root::write::{Axis, Directory, Histogram, HistogramClass, Options};
 
 const FREE: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);

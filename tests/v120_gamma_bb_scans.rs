@@ -2,18 +2,18 @@
 //! Bidirectional Warm-Started Continuation Scans, and Asymptotics-Breakdown Diagnostics track
 //! (`REV-STAT-08`, `REV-NUM-01`, `REV-STAT-14`, `REV-STAT-09`).
 
-use combine_fit::datacard::parse;
-use combine_fit::fit::fit;
-use combine_fit::krylov::{fit_krylov, hessian_diag, hvp, nll_grad_hvp, KrylovOptions};
-use combine_fit::likelihood::{check_asymptotic_validity, AsymptoticValidityReport};
-use combine_fit::model::{McStatModel, Model, Morph, Template, TemplateMode};
-use combine_fit::multidim::{multi_dim_fit, multi_dim_fit_continuation, MultiDimAlgo, MultiDimOptions};
-use combine_fit::parametric::{
+use hep_combine::datacard::parse;
+use hep_combine::fit::fit;
+use hep_combine::krylov::{fit_krylov, hessian_diag, hvp, nll_grad_hvp, KrylovOptions};
+use hep_combine::likelihood::{check_asymptotic_validity, AsymptoticValidityReport};
+use hep_combine::model::{McStatModel, Model, Morph, Template, TemplateMode};
+use hep_combine::multidim::{multi_dim_fit, multi_dim_fit_continuation, MultiDimAlgo, MultiDimOptions};
+use hep_combine::parametric::{
     BinnedParametricData, ParamComponent, ParametricChannel, ParametricModel,
 };
-use combine_fit::pdfs::{Exponential, Gaussian, ParamRef, Pdf};
-use combine_fit::quiet;
-use combine_fit::stats::asimov_fitted;
+use hep_combine::pdfs::{Exponential, Gaussian, ParamRef, Pdf};
+use hep_combine::quiet;
+use hep_combine::stats::asimov_fitted;
 
 /// Build a counting model with manually configured merged BB-lite MC errors (`bb` + `rel_err`),
 /// allowing arbitrary `n_obs`, raw yields, and `T_b / V_b` ratios without needing ROOT files.
@@ -363,7 +363,7 @@ fn gamma_bb_lite_asimov_closure_gobs_bounds_frozen_masked_and_templates() {
     let morph_idx = morphed
         .add_parameter("shape_nuis", 0.0, (-5.0, 5.0))
         .expect("add morph param");
-    morphed.constraints.push(combine_fit::model::Constraint {
+    morphed.constraints.push(hep_combine::model::Constraint {
         index: morph_idx,
         mean: 0.0,
         sigma_up: 1.0,

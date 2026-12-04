@@ -3,23 +3,23 @@
 //! 2. Simplified Likelihoods `SLv1` / `SLv2` (`overall_total_M3`) & `CompositeSlLikelihood` (`src/simplified.rs`)
 //! 3. Horizontal CDF-quantile morphing (`th1fmorph`), moment morphing, `Spline1D`, & `SplineND` (`src/morph.rs`)
 
-use combine_fit::datacard::parse;
-use combine_fit::fit::{fit, fit_with};
-use combine_fit::formula;
-use combine_fit::hs3::{
+use hep_combine::datacard::parse;
+use hep_combine::fit::{fit, fit_with};
+use hep_combine::formula;
+use hep_combine::hs3::{
     apply_pyhf_patch, apply_pyhf_patchset, export_model_to_hs3_json, export_pyhf_json,
     import_model_from_hs3_json, import_pyhf_json,
 };
-use combine_fit::model::{Model, Morph, Template, TemplateMode, YieldScale};
-use combine_fit::morph::{
+use hep_combine::model::{Model, Morph, Template, TemplateMode, YieldScale};
+use hep_combine::morph::{
     horizontal_morph_1d, horizontal_morph_grid, moment_morph_1d, Extrapolation, MomentMorphMode,
     RbfKernel, Spline1D, Spline1DKind, SplineND, SplineNDOptions,
 };
-use combine_fit::simplified::{
+use hep_combine::simplified::{
     extract_simplified_likelihood, extract_simplified_likelihood_prefit, CompositeSlLikelihood,
     SimplifiedLikelihood, Slv1Likelihood, Slv2Likelihood,
 };
-use combine_fit::stats::{limits, significance};
+use hep_combine::stats::{limits, significance};
 use nalgebra::DMatrix;
 use serde_json::Value;
 
@@ -216,8 +216,8 @@ fn hs3_v02_roundtrip_nll_grad_mle_limits_parity() {
 
     // Check MLE & asymptotic CLs limits round-trip on a single-POI slice (fixing r_eft = 0)
     let fixed_eft = vec![("r_eft".to_string(), 0.0)];
-    let fit_a = fit_with(&model, &fixed_eft, None, 1e-12, 50, &combine_fit::quiet).unwrap();
-    let fit_b = fit_with(&rt, &fixed_eft, None, 1e-12, 50, &combine_fit::quiet).unwrap();
+    let fit_a = fit_with(&model, &fixed_eft, None, 1e-12, 50, &hep_combine::quiet).unwrap();
+    let fit_b = fit_with(&rt, &fixed_eft, None, 1e-12, 50, &hep_combine::quiet).unwrap();
     assert!(fit_a.converged && fit_b.converged);
     assert!((fit_a.nll - fit_b.nll).abs() < 1e-11);
     for (va, vb) in fit_a.values.iter().zip(&fit_b.values) {
@@ -242,8 +242,8 @@ fn hs3_v02_roundtrip_nll_grad_mle_limits_parity() {
     m_1poi.pois = vec![m_1poi.index("r")];
     let m_1poi_rt =
         import_model_from_hs3_json(&export_model_to_hs3_json(&m_1poi, "one_poi").unwrap()).unwrap();
-    let lim_a = limits(&m_1poi, 0.95, false, true, &combine_fit::quiet).unwrap();
-    let lim_b = limits(&m_1poi_rt, 0.95, false, true, &combine_fit::quiet).unwrap();
+    let lim_a = limits(&m_1poi, 0.95, false, true, &hep_combine::quiet).unwrap();
+    let lim_b = limits(&m_1poi_rt, 0.95, false, true, &hep_combine::quiet).unwrap();
     assert!(
         (lim_a.observed.unwrap() - lim_b.observed.unwrap()).abs() < 1e-6,
         "obs limit mismatch: {:?} vs {:?}",
@@ -313,7 +313,7 @@ fn hs3_v02_pure_external_json_without_misc() {
     let m = import_model_from_hs3_json(ext_hs3).unwrap();
     assert_eq!(m.poi, "mu");
     assert_eq!(m.bins.len(), 2);
-    let res = fit(&m, &[], None, &combine_fit::quiet).unwrap();
+    let res = fit(&m, &[], None, &hep_combine::quiet).unwrap();
     assert!(res.converged);
     // Expected best-fit mu close to (56-50 + 50-40)/(8+12) = 16/20 = 0.8 (slightly shifted by bkg_sys)
     let mu_hat = res.point[m.index("mu")];
@@ -434,9 +434,9 @@ fn pyhf_atlas_workspace_and_patchset_analytic_match() {
     }
 
     // Verify fit & asymptotic CLs limits work cleanly
-    let res = fit(&model, &[], None, &combine_fit::quiet).unwrap();
+    let res = fit(&model, &[], None, &hep_combine::quiet).unwrap();
     assert!(res.converged, "pyhf fit failed: {}", res.message);
-    let lim = limits(&model, 0.95, false, true, &combine_fit::quiet).unwrap();
+    let lim = limits(&model, 0.95, false, true, &hep_combine::quiet).unwrap();
     assert!(lim.observed.unwrap() > 0.0 && lim.expected[2] > 0.0);
 
     // Verify exact closed-form single-bin pyhf counting likelihood (1 bin, no systematics)
@@ -453,7 +453,7 @@ fn pyhf_atlas_workspace_and_patchset_analytic_match() {
         "version": "1.0.0"
     }"#;
     let m_simple = import_pyhf_json(simple_pyhf).unwrap();
-    let f_simple = fit(&m_simple, &[], None, &combine_fit::quiet).unwrap();
+    let f_simple = fit(&m_simple, &[], None, &hep_combine::quiet).unwrap();
     // Analytic MLE: 20 + 10*mu = 25 -> mu_hat = 0.5, sigma = sqrt(25)/10 = 0.5
     assert!((f_simple.values[0] - 0.5).abs() < 1e-10);
     assert!((f_simple.errors[0] - 0.5).abs() < 1e-8);
@@ -461,7 +461,7 @@ fn pyhf_atlas_workspace_and_patchset_analytic_match() {
     // Export pyhf JSON and re-import to verify round-trip
     let re_exported = export_pyhf_json(&m_simple).unwrap();
     let re_imported = import_pyhf_json(&re_exported).unwrap();
-    let f_re = fit(&re_imported, &[], None, &combine_fit::quiet).unwrap();
+    let f_re = fit(&re_imported, &[], None, &hep_combine::quiet).unwrap();
     assert!((f_re.values[0] - f_simple.values[0]).abs() < 1e-12);
     assert!((f_re.nll - f_simple.nll).abs() < 1e-12);
 }
@@ -628,7 +628,7 @@ nb2          param 1.0 0.10
     };
     let slv1 = Slv1Likelihood::new(&sl_exact).unwrap();
 
-    let f_full = fit_with(&model, &[], None, 1e-12, 50, &combine_fit::quiet).unwrap();
+    let f_full = fit_with(&model, &[], None, 1e-12, 50, &hep_combine::quiet).unwrap();
     let f_sl = slv1.fit(None).unwrap();
     let r_full = f_full.point[model.index("r")];
     let r_sl = f_sl.point[slv1.n_nuisances()];
@@ -637,7 +637,7 @@ nb2          param 1.0 0.10
         "MLE r mismatch: full={r_full}, SLv1={r_sl}"
     );
 
-    let lim_full = limits(&model, 0.95, true, true, &combine_fit::quiet).unwrap();
+    let lim_full = limits(&model, 0.95, true, true, &hep_combine::quiet).unwrap();
     let lim_sl = slv1.limits(0.95, true, true).unwrap();
     assert!(
         (lim_full.observed.unwrap() - lim_sl.observed.unwrap()).abs() < 1e-5,
@@ -652,7 +652,7 @@ nb2          param 1.0 0.10
         lim_sl.expected[2]
     );
 
-    let sig_full = significance(&model, false, 1.0, &combine_fit::quiet);
+    let sig_full = significance(&model, false, 1.0, &hep_combine::quiet);
     let sig_sl = slv1.significance(false, 1.0).unwrap();
     assert!(
         (sig_full.significance - sig_sl.significance).abs() < 1e-5,
@@ -683,7 +683,7 @@ syst         lnN  -    1.45 -    1.35
     .unwrap();
     let ln_model = Model::new(&ln_card, None).unwrap();
     // Unmasked post-fit extraction must be refused loudly to prevent double-counting observed data (EXT-22).
-    let bfit = fit(&ln_model, &[("r".into(), 0.0)], None, &combine_fit::quiet).unwrap();
+    let bfit = fit(&ln_model, &[("r".into(), 0.0)], None, &hep_combine::quiet).unwrap();
     assert!(
         extract_simplified_likelihood(&ln_model, &bfit, 100, 42).is_err(),
         "unmasked post-fit SL extraction must be refused"
@@ -831,7 +831,7 @@ bkg_unc      lnN    - 1.05
     )
     .unwrap();
     let base_model = Model::new(&base_card, None).unwrap();
-    let base_fit = fit(&base_model, &[], None, &combine_fit::quiet).unwrap();
+    let base_fit = fit(&base_model, &[], None, &hep_combine::quiet).unwrap();
     let base_err_r = base_fit.errors[base_fit.names.iter().position(|n| n == "r").unwrap()];
 
     let ext_sl = SimplifiedLikelihood {
@@ -885,7 +885,7 @@ bkg_unc      lnN    - 1.05
 // ============================================================================
 
 fn gaussian_hist(edges: &[f64], mean: f64, sigma: f64, norm: f64) -> Vec<f64> {
-    use combine_fit::stats::norm_cdf;
+    use hep_combine::stats::norm_cdf;
     let mut h = Vec::with_capacity(edges.len() - 1);
     for w in edges.windows(2) {
         let p = norm_cdf((w[1] - mean) / sigma) - norm_cdf((w[0] - mean) / sigma);

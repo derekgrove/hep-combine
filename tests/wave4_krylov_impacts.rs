@@ -8,23 +8,23 @@
 
 use nalgebra::{DMatrix, DVector};
 
-use combine_fit::datacard;
-use combine_fit::diagnostics::full_covariance;
-use combine_fit::fit::{fit, hessian_fg, Rng};
-use combine_fit::formula;
-use combine_fit::global_impacts::{
+use hep_combine::datacard;
+use hep_combine::diagnostics::full_covariance;
+use hep_combine::fit::{fit, hessian_fg, Rng};
+use hep_combine::formula;
+use hep_combine::global_impacts::{
     global_observable_impacts, global_observable_impacts_from_fit,
     global_observable_impacts_from_krylov, propagate_all_masked_channels,
     propagate_masked_observables, propagate_masked_observables_from_fit, DerivedObservableSpec,
     ObservableArg,
 };
-use combine_fit::krylov::{
+use hep_combine::krylov::{
     fit_krylov, hessian_diag, hinv_solve, hvp, hvp_free, nll_grad_hvp, poi_covariance_matrix_free,
     KrylovOptions,
 };
-use combine_fit::model::{CellStat, Model, Morph, Template, TemplateMode, YieldScale};
-use combine_fit::physics_model::{apply_physics_model, PhysicsModelSpec};
-use combine_fit::stats::asimov_signal;
+use hep_combine::model::{CellStat, Model, Morph, Template, TemplateMode, YieldScale};
+use hep_combine::physics_model::{apply_physics_model, PhysicsModelSpec};
+use hep_combine::stats::asimov_signal;
 
 fn parse_model(text: &str) -> Model {
     let card = datacard::parse("wave4_test.txt", text).expect("valid test card");
@@ -221,7 +221,7 @@ sh2   lnN    -       1.04    -       1.04    -       1.04
         .add_parameter("prop_ch_b2_bkg", 0.15, (-7.0, 7.0))
         .expect("add gaussian cell_stat");
     model.rel_err[3] = 0.08;
-    model.constraints.push(combine_fit::model::Constraint {
+    model.constraints.push(hep_combine::model::Constraint {
         index: p_gaus,
         mean: 0.0,
         sigma_down: 1.0,
@@ -494,7 +494,7 @@ bkg_n  lnN   -     -     1.12  -     -     1.10  -     -     1.14
     )
     .expect("apply multiSignalModel");
 
-    let dense_fit = fit(&model, &[], None, &combine_fit::quiet).expect("dense fit");
+    let dense_fit = fit(&model, &[], None, &hep_combine::quiet).expect("dense fit");
     assert!(dense_fit.converged);
 
     let full_cov = full_covariance(&model, &dense_fit);
@@ -519,7 +519,7 @@ bkg_n  lnN   -     -     1.12  -     -     1.10  -     -     1.14
         &[],
         None,
         &KrylovOptions::default(),
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .expect("krylov fit");
     assert!(kfit.converged, "krylov fit failed: {}", kfit.message);
@@ -563,12 +563,12 @@ rate        25    100
 sys  lnN    1.05  1.10
 ";
     let m_def = parse_model(deficit_card);
-    let dense = fit(&m_def, &[], None, &combine_fit::quiet).expect("dense fit");
+    let dense = fit(&m_def, &[], None, &hep_combine::quiet).expect("dense fit");
     let opts = KrylovOptions {
         use_lbfgs_warmup: false,
         ..KrylovOptions::default()
     };
-    let kfit = fit_krylov(&m_def, &[], None, &opts, &combine_fit::quiet).expect("krylov fit");
+    let kfit = fit_krylov(&m_def, &[], None, &opts, &hep_combine::quiet).expect("krylov fit");
     assert!(kfit.converged, "krylov bound fit failed: {}", kfit.message);
     assert!((kfit.point[m_def.index("r")] - 0.0).abs() < 1e-9);
     assert!(kfit.at_bound.contains(&"r".to_string()));
@@ -606,7 +606,7 @@ sym  lnN    1.8/1.8
         &[("r".into(), 1.0)],
         Some(&start),
         &opts,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .expect("krylov saddle escape");
     assert!(
@@ -683,7 +683,7 @@ fn build_mega_scale_model(n_bins: usize, n_nuis: usize) -> Model {
     let mut lnn = Vec::with_capacity(n_lnn);
     for k in 0..n_lnn {
         lnn_names.push(format!("syst_{k:04}"));
-        let mut col = combine_fit::model::LnNColumn::default();
+        let mut col = hep_combine::model::LnNColumn::default();
         if k < 10 {
             // 10 global correlated systematics touching every 5th bin across all channels
             let kappa = 1.01 + 0.004 * (k as f64);
@@ -770,8 +770,8 @@ fn build_mega_scale_model(n_bins: usize, n_nuis: usize) -> Model {
     bounds.extend(vec![(0.1, 5.0); n_rp]);
     bounds.push((0.0, 20.0));
 
-    let constraints: Vec<combine_fit::model::Constraint> = (0..n_lnn)
-        .map(|k| combine_fit::model::Constraint {
+    let constraints: Vec<hep_combine::model::Constraint> = (0..n_lnn)
+        .map(|k| hep_combine::model::Constraint {
             index: k,
             mean: 0.0,
             sigma_down: 1.0,
@@ -858,7 +858,7 @@ fn mega_scale_1000_bins_600_nuisances_bb_lite_benchmark() {
         use_lbfgs_warmup: true,
         ..KrylovOptions::default()
     };
-    let res = fit_krylov(&model, &[], None, &opts, &combine_fit::quiet).expect("mega-scale fit");
+    let res = fit_krylov(&model, &[], None, &opts, &hep_combine::quiet).expect("mega-scale fit");
     eprintln!(
         "[mega-scale 1000-bin x 600-nuis BB-lite] converged={} outer={} hvps={} edm={:.2e} grad={:.2e} time={:.3}s r={:.4}±{:.4}",
         res.converged,
@@ -951,7 +951,7 @@ theo_grp  group = theory mcB scaleA
     ];
 
     // Check observed (non-Asimov) data, pre-fit Asimov, AND exact post-fit Asimov dataset
-    let dense_obs = fit(&model, &[], None, &combine_fit::quiet).expect("obs dense fit");
+    let dense_obs = fit(&model, &[], None, &hep_combine::quiet).expect("obs dense fit");
     let (obs_counts, obs_x) = model.expected(&dense_obs.point);
     let exact_postfit_asimov = model.with_data(
         Some(obs_counts),
@@ -963,7 +963,7 @@ theo_grp  group = theory mcB scaleA
         ("asimov_prefit", asimov_signal(&model, 1.0)),
         ("asimov_exact", exact_postfit_asimov),
     ] {
-        let dense = fit(&test_model, &[], None, &combine_fit::quiet).expect("dense fit");
+        let dense = fit(&test_model, &[], None, &hep_combine::quiet).expect("dense fit");
         assert!(dense.converged, "{tag}: dense fit failed");
         let full_cov = full_covariance(&test_model, &dense);
         let r_idx = test_model.index("r");
@@ -1094,7 +1094,7 @@ nf     param 1.0 -0.10/+0.20
 reg    constr (@0-@1) lumi,nf 0.6
 ";
     let m_fc = parse_model(fc_card);
-    let fit_fc = fit(&m_fc, &[], None, &combine_fit::quiet).expect("fit fc");
+    let fit_fc = fit(&m_fc, &[], None, &hep_combine::quiet).expect("fit fc");
     assert!(fit_fc.converged);
     let imp_fc =
         global_observable_impacts(&m_fc, &fit_fc.point, &[], None, "r").expect("fc impacts");
@@ -1179,7 +1179,7 @@ bkg_nf rateParam * bkg 1.0 [0.1,5.0]
     assert!(model.is_channel_masked("SR"));
     assert!(!model.is_channel_masked("CR"));
 
-    let fit_cr = fit(&model, &[("r".into(), 1.0)], None, &combine_fit::quiet).expect("CR fit");
+    let fit_cr = fit(&model, &[("r".into(), 1.0)], None, &hep_combine::quiet).expect("CR fit");
     assert!(fit_cr.converged);
 
     let specs = vec![
@@ -1340,7 +1340,7 @@ bkg_nf rateParam * bkg 1.0 [0.1,5.0]
         let mut mutated = model.clone();
         mutated.n_obs[1] = fake_sr_obs;
         let fit_mut =
-            fit(&mutated, &[("r".into(), 1.0)], None, &combine_fit::quiet).expect("mutated CR fit");
+            fit(&mutated, &[("r".into(), 1.0)], None, &hep_combine::quiet).expect("mutated CR fit");
         let prop_mut =
             propagate_masked_observables(&mutated, &fit_mut.point, &fixed_r, None, &specs)
                 .expect("mutated propagate");

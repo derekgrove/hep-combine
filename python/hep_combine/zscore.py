@@ -1,5 +1,5 @@
 """How far each bin's observed count is from its post-fit prediction, as a signed z-score, and the fit's
-saturated chi-square: combine-fit's own, stated definition.
+saturated chi-square: hep-combine's own, stated definition.
 
 For a bin with post-fit background b +- s and n observed events, the prediction is Poisson(n | mu) with mu drawn
 from a Gaussian(b, s) truncated at 0. Integrating over mu (Gauss-Hermite, 64 points; no toys, so no randomness):

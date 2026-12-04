@@ -1,4 +1,4 @@
-//! Regression tests for combine-fit's core, on the synthetic histograms of tests/vectors/validate/hists.root
+//! Regression tests for hep-combine's core, on the synthetic histograms of tests/vectors/validate/hists.root
 //! (written by tests/vectors/validate/make_validate_fixture.C).
 
 use std::path::PathBuf;
@@ -22,7 +22,7 @@ fn shapes_rule_precedence_is_combines() {
         "precedence",
         "imax 1\njmax 1\nkmax *\nshapes * sr hists.root sr/$PROCESS\nshapes bkg * hists.root sr/qcd\nbin sr\nobservation -1\nbin sr sr\nprocess sig bkg\nprocess 0 1\nrate -1 -1\n",
     );
-    let (_, m) = combine_fit::load(&p, "120", &combine_fit::quiet).unwrap();
+    let (_, m) = hep_combine::load(&p, "120", &hep_combine::quiet).unwrap();
     let b = m.bin_yields(&m.nominal(1.0), false);
     assert!((b[0] - 6.0).abs() < 1e-6 && (b[1] - 4.0).abs() < 1e-6, "{b:?}");
 }
@@ -32,8 +32,8 @@ fn shapes_rule_precedence_is_combines() {
 #[test]
 fn auto_mc_stats_by_channel_name() {
     let text = |pattern: &str| format!("imax 1\njmax 1\nkmax *\nshapes * * hists.root $CHANNEL/$PROCESS\nbin sr\nobservation -1\nbin sr sr\nprocess sig bkg\nprocess 0 1\nrate -1 -1\nlumi lnN 1.025 1.025\n{pattern} autoMCStats 200\n");
-    let (_, named) = combine_fit::load(&card("auto_named", &text("sr")), "120", &combine_fit::quiet).unwrap();
-    let (_, star) = combine_fit::load(&card("auto_star", &text("*")), "120", &combine_fit::quiet).unwrap();
+    let (_, named) = hep_combine::load(&card("auto_named", &text("sr")), "120", &hep_combine::quiet).unwrap();
+    let (_, star) = hep_combine::load(&card("auto_star", &text("*")), "120", &hep_combine::quiet).unwrap();
     // bin 1 (6 +- 0.5, 144 effective events) is below 200: per-process parameters; bin 2 (256) is above it
     assert!(named.names.iter().any(|n| n.starts_with("prop_binsr_bin0")), "{:?}", named.names);
     assert_eq!(named.names, star.names);
@@ -51,7 +51,7 @@ fn data_obs_bin_count() {
         "data_bins",
         "imax 1\njmax 0\nkmax *\nshapes * * hists.root $CHANNEL/$PROCESS\nshapes data_obs * hists.root odd/short\nbin odd\nobservation -1\nbin odd\nprocess sig\nprocess 0\nrate -1\n",
     );
-    let e = combine_fit::load(&p, "120", &combine_fit::quiet).unwrap_err();
+    let e = hep_combine::load(&p, "120", &hep_combine::quiet).unwrap_err();
     assert!(e.contains("channel odd") && e.contains("2 bins") && e.contains("3"), "{e}");
 }
 
@@ -61,11 +61,11 @@ fn data_obs_bin_count() {
 #[test]
 fn toy_errors_are_the_same_on_any_number_of_threads() {
     let path = format!("{}/tests/vectors/inputs/shape_auto.txt", env!("CARGO_MANIFEST_DIR"));
-    let (_, m) = combine_fit::load(&path, "120", &combine_fit::quiet).unwrap();
+    let (_, m) = hep_combine::load(&path, "120", &hep_combine::quiet).unwrap();
     for toys in [2000, 130] {
         let on = |threads: usize| {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
-            pool.install(|| combine_fit::diagnostics::fit_diagnostics_with(&m, toys, 123456, false, false, &combine_fit::quiet).unwrap())
+            pool.install(|| hep_combine::diagnostics::fit_diagnostics_with(&m, toys, 123456, false, false, &hep_combine::quiet).unwrap())
         };
         let one = on(1);
         for threads in [3, 8] {
@@ -83,7 +83,7 @@ fn toy_errors_are_the_same_on_any_number_of_threads() {
 #[test]
 fn gamma_draws_have_the_moments_of_a_gamma() {
     for shape in [0.5, 1.0, 2.0, 8.0, 41.0] {
-        let mut rng = combine_fit::fit::Rng::new(20261126);
+        let mut rng = hep_combine::fit::Rng::new(20261126);
         let n = 400_000;
         let draws: Vec<f64> = (0..n).map(|_| rng.gamma(shape)).collect();
         assert!(draws.iter().all(|&x| x > 0.0 && x.is_finite()));
@@ -110,8 +110,8 @@ fn prefit_toys_draw_poisson_parameters_from_their_gamma() {
         "imax 1\njmax 2\nkmax *\nshapes * * {shapes} $CHANNEL/$PROCESS\nbin C\nobservation -1\nbin C C C\nprocess sig bkg other\nprocess 0 1 2\nrate 2.8 10.4 3.25\n* autoMCStats 10\n"
     );
     std::fs::write(&path, text).unwrap();
-    let (_, m) = combine_fit::load(path.to_str().unwrap(), "120", &combine_fit::quiet).unwrap();
-    let prefit = combine_fit::diagnostics::fit_diagnostics_with(&m, 20_000, 123456, true, false, &combine_fit::quiet).unwrap().prefit;
+    let (_, m) = hep_combine::load(path.to_str().unwrap(), "120", &hep_combine::quiet).unwrap();
+    let prefit = hep_combine::diagnostics::fit_diagnostics_with(&m, 20_000, 123456, true, false, &hep_combine::quiet).unwrap().prefit;
     let mut checked = Vec::new();
     for s in &m.cell_stats {
         let Some(n) = s.poisson else { continue };

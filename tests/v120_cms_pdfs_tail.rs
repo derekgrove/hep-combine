@@ -36,28 +36,28 @@ use std::f64::consts::PI;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use combine_fit::fit::Rng;
-use combine_fit::parametric::{
+use hep_combine::fit::Rng;
+use hep_combine::parametric::{
     fit_parametric, generate_asimov_parametric_at, ParamComponent, ParametricChannel,
     ParametricModel, UnbinnedDataset,
 };
-use combine_fit::pdfs::{
+use hep_combine::pdfs::{
     fft_radix2, ifft_radix2, BreitWigner, BufferStrategy, Complex, Exponential,
     FastVerticalInterpHist2DPdf, FftConvPdf, Gaussian, ModZPdf, ParamRef, Pdf, ProdFactor, ProdPdf,
     SumTwoExpPdf, Voigtian, MAX_FFT_BINS,
 };
-use combine_fit::quiet;
-use combine_fit::workspace::compile::{compile_workspace, CompileOptions};
-use combine_fit::workspace::declarative::{
+use hep_combine::quiet;
+use hep_combine::workspace::compile::{compile_workspace, CompileOptions};
+use hep_combine::workspace::declarative::{
     export_hs3_json, parse_declarative_toml, parse_hs3_json, summarize_workspace,
     validate_workspace,
 };
-use combine_fit::workspace::graph::{
+use hep_combine::workspace::graph::{
     extract_workspace, RooDataHistDef, RooDataSetDef, RooModelConfigDef, RooPdfDef, RooVarDef,
     RooWorkspaceGraph, MAX_2D_TEMPLATE_BINS, MAX_MORPH_PARAMS,
 };
-use combine_fit::workspace::read_rooworkspace;
-use combine_fit::workspace::streamer::{Infos, Object, Reader, Value};
+use hep_combine::workspace::read_rooworkspace;
+use hep_combine::workspace::streamer::{Infos, Object, Reader, Value};
 use hep_root::source::LocalFile;
 
 static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -114,7 +114,7 @@ fn load_embedded_workspace(tag: &str, b64: &str, ws_name: Option<&str>) -> RooWo
     let bytes = decode_b64(b64);
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let path: PathBuf = std::env::temp_dir().join(format!(
-        "combine_fit_v120_{tag}_{}_{n}.root",
+        "hep_combine_v120_{tag}_{}_{n}.root",
         std::process::id()
     ));
     std::fs::write(&path, &bytes).expect("write temp root fixture");

@@ -1,11 +1,11 @@
-//! `combine-fit combine`: the built binary run on the synthetic cards of `tests/vectors/inputs/`, each run in a fresh
+//! `hep-combine combine`: the built binary run on the synthetic cards of `tests/vectors/inputs/`, each run in a fresh
 //! temporary directory, and its files read back with hep-root's readers: the file names, the trees' branches and
 //! rows, the `shapes_*` directories and their histograms, and the command lines it refuses.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-use combine_fit::pyfmt::g;
+use hep_combine::pyfmt::g;
 use hep_root::columns::Kind;
 use hep_root::write::{Axis, Directory, Histogram, HistogramClass, Options};
 use hep_root::{LocalFile, RootFile};
@@ -17,7 +17,7 @@ impl Scratch {
     fn new(test: &str) -> Self {
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("combine-fit-combine-{}-{id}-{test}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hep-combine-combine-{}-{id}-{test}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Scratch(dir)
@@ -45,9 +45,9 @@ fn card(name: &str) -> String {
     format!("{}/tests/vectors/inputs/{name}", env!("CARGO_MANIFEST_DIR"))
 }
 
-/// `combine-fit combine <args> <card>` in `dir`.
+/// `hep-combine combine <args> <card>` in `dir`.
 fn run_in(dir: &Scratch, args: &[&str], card_name: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_combine-fit")).arg("combine").args(args).arg(card(card_name)).current_dir(&dir.0).output().unwrap()
+    Command::new(env!("CARGO_BIN_EXE_hep-combine")).arg("combine").args(args).arg(card(card_name)).current_dir(&dir.0).output().unwrap()
 }
 
 /// A run that succeeds, with its scratch directory and printed lines.
@@ -100,7 +100,7 @@ const LIMIT_BRANCHES: [(&str, &str); 10] = [
 /// row holds the same in (`mh`, `syst`, `iSeed`, `iChannel`, the times), and returns (limit, iToy, quantileExpected).
 fn limit_tree(dir: &Scratch, name: &str, extra: &[(&str, &str)], mh: f64, seed: f64) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let f = dir.open(name);
-    // Combine's two keys: an empty `toys` directory (combine-fit saves no toys), then the tree
+    // Combine's two keys: an empty `toys` directory (hep-combine saves no toys), then the tree
     let top: Vec<(&str, &str)> = f.keys().iter().map(|k| (k.name.as_str(), k.class_name.as_str())).collect();
     assert_eq!(top, [("toys", "TDirectory"), ("limit", "TTree")], "{name}");
     assert!(f.directory_keys_at("toys").unwrap().is_empty(), "{name}");
@@ -341,12 +341,12 @@ const SHAPE_PLAIN: [ShapeDir; 2] = [
 
 #[test]
 fn fit_diagnostics_shapes_hold_the_yields_with_errors_only_when_asked() {
-    let (_, mut model) = combine_fit::load(&card("shape_plain.txt"), "120", &combine_fit::quiet).unwrap();
+    let (_, mut model) = hep_combine::load(&card("shape_plain.txt"), "120", &hep_combine::quiet).unwrap();
     let last = model.names.len() - 1;
     model.bounds[last] = (0.0, 20.0);
     model.initial[last] = model.initial[last].min(20.0);
-    let diag = combine_fit::diagnostics::fit_diagnostics_with(&model, 0, 123456, false, false, &combine_fit::quiet).unwrap();
-    let with_toys = combine_fit::diagnostics::fit_diagnostics_with(&model, 2000, 123456, false, false, &combine_fit::quiet).unwrap();
+    let diag = hep_combine::diagnostics::fit_diagnostics_with(&model, 0, 123456, false, false, &hep_combine::quiet).unwrap();
+    let with_toys = hep_combine::diagnostics::fit_diagnostics_with(&model, 2000, 123456, false, false, &hep_combine::quiet).unwrap();
     // Combine pads every channel to the widest: A has 5 bins, B 3
     let width = 5;
     for uncertainties in [false, true] {
@@ -373,7 +373,7 @@ fn fit_diagnostics_shapes_hold_the_yields_with_errors_only_when_asked() {
                 names.push("total_covar");
                 assert_eq!(key_names(&f, &format!("{shapes}/{ch}")), names, "{shapes}/{ch}");
                 let bins: Vec<usize> = (0..model.bins.len()).filter(|&j| model.channel_of[j] == ch).collect();
-                let pick = |y: &combine_fit::diagnostics::Yields, h: &str, k: usize| -> [f64; 2] {
+                let pick = |y: &hep_combine::diagnostics::Yields, h: &str, k: usize| -> [f64; 2] {
                     let j = bins[k];
                     let b = &y.bins[j];
                     match h {
@@ -413,7 +413,7 @@ fn fit_diagnostics_shapes_hold_the_yields_with_errors_only_when_asked() {
                 assert_eq!(data.x, (0..width).map(|k| k as f64 + 0.5).collect::<Vec<_>>());
                 assert_eq!(data.y, counts);
                 assert_eq!((data.ex_low.clone(), data.ex_high.clone()), (vec![0.5; width], vec![0.5; width]));
-                let (lo, hi): (Vec<f64>, Vec<f64>) = combine_fit::root_math::poisson_errors(&counts).into_iter().unzip();
+                let (lo, hi): (Vec<f64>, Vec<f64>) = hep_combine::root_math::poisson_errors(&counts).into_iter().unzip();
                 assert_eq!((data.ey_low.clone(), data.ey_high.clone()), (lo, hi));
                 // ROOT 6.34 and 6.38 (TH1::kPoisson, GetBinErrorLow/Up): 54 events -7.3256 +8.3938, 0 events -0 +1.8410.
                 // To the bit on macOS arm64, where these were taken; the last bit moves with the system's exp and log.
@@ -459,7 +459,7 @@ fn fit_diagnostics_leaves_out_what_combine_leaves_out() {
     let text = std::fs::read_to_string(card("shape_plain.txt")).unwrap().replace("rate 10 131 5.62 3 27.5 0", "rate 10 131 5.62 0 27.5 0")
         + "dead lnN - - - 1.1 - 1.2\none lnN 1.0 1.0 - - - -\nfree lnU - 1.5 - - - -\n";
     std::fs::write(dir.0.join("zr.txt"), text).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_combine-fit"))
+    let out = Command::new(env!("CARGO_BIN_EXE_hep-combine"))
         .args(["combine", "-M", "FitDiagnostics", "--saveShapes", "--saveWithUncertainties", "zr.txt"])
         .current_dir(&dir.0)
         .output()
@@ -604,12 +604,12 @@ fn a_file_that_cannot_be_written_is_an_error_naming_it() {
     assert!(dir.files().is_empty());
 }
 
-/// `combine-fit combine <args> card.txt` in a directory of its own that holds `text` as card.txt: the directory, and what
+/// `hep-combine combine <args> card.txt` in a directory of its own that holds `text` as card.txt: the directory, and what
 /// was printed on each stream.
 fn run_text(test: &str, args: &[&str], text: &str) -> (Scratch, String, String) {
     let dir = Scratch::new(test);
     std::fs::write(dir.0.join("card.txt"), text).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_combine-fit")).arg("combine").args(args).arg("card.txt").current_dir(&dir.0).output().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_hep-combine")).arg("combine").args(args).arg("card.txt").current_dir(&dir.0).output().unwrap();
     let (stdout, stderr) = (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap());
     assert!(out.status.success(), "{args:?}: {stderr}\n{stdout}");
     (dir, stdout, stderr)
@@ -1725,7 +1725,7 @@ fn the_mass_is_a_number() {
     let text = "imax 1\njmax 1\nkmax *\n---\nshapes * * shapes.root $CHANNEL/$PROCESS\nshapes sig * shapes.root $CHANNEL/$PROCESS_M$MASS\n---\nbin a\nobservation -1\n---\nbin a a\nprocess sig bkg\nprocess 0 1\nrate -1 -1\n---\nlumi lnN 1.02 1.1\n";
     std::fs::write(dir.join("card.txt"), text).unwrap();
     let run = |mass: &str| {
-        let out = Command::new(env!("CARGO_BIN_EXE_combine-fit")).args(["combine", "-M", "FitDiagnostics", "-m", mass, "card.txt"]).current_dir(&dir).output().unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_hep-combine")).args(["combine", "-M", "FitDiagnostics", "-m", mass, "card.txt"]).current_dir(&dir).output().unwrap();
         (out.status.success(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
     };
     let open = |file: &str| RootFile::open(LocalFile::open(dir.join(file)).unwrap()).unwrap();
@@ -1746,11 +1746,11 @@ fn the_mass_is_a_number() {
     assert_eq!(column(&scratch.open("higgsCombineTest.Significance.mH125.09.root"), "limit", "mh"), [125.08999633789062]);
 }
 
-/// `combine-fit combine <args> card.txt` where it stops: what it says, having written nothing.
+/// `hep-combine combine <args> card.txt` where it stops: what it says, having written nothing.
 fn refused(test: &str, args: &[&str], text: &str) -> String {
     let dir = Scratch::new(test);
     std::fs::write(dir.0.join("card.txt"), text).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_combine-fit")).arg("combine").args(args).arg("card.txt").current_dir(&dir.0).output().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_hep-combine")).arg("combine").args(args).arg("card.txt").current_dir(&dir.0).output().unwrap();
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
     assert!(stderr.starts_with("combine: "), "{args:?}: {stderr}");
@@ -1768,7 +1768,7 @@ fn refused(test: &str, args: &[&str], text: &str) -> String {
 fn help_prints_what_is_taken() {
     let dir = Scratch::new("help");
     let run = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_combine-fit")).arg("combine").args(args).current_dir(&dir.0).output().unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_hep-combine")).arg("combine").args(args).current_dir(&dir.0).output().unwrap();
         (out.status.code(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
     };
     let (code, usage, stderr) = run(&["-h"]);
@@ -1844,7 +1844,7 @@ fn combines_stops_come_in_its_order() {
     assert!(refused("order-grid3x3", &["-M", "MultiDimFit", "--algo", "grid3x3"], &text).contains("MultiDimFit --algo grid3x3: not supported yet (none, singles, grid, cross, contour2d, random, fixed, fromfile, impact, mus)"));
     // without a datacard: the method first, then the datacard, then the minimisers
     let no_card = |args: &[&str]| -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_combine-fit")).arg("combine").args(args).output().unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_hep-combine")).arg("combine").args(args).output().unwrap();
         assert_eq!(out.status.code(), Some(1), "{args:?}");
         String::from_utf8(out.stderr).unwrap()
     };

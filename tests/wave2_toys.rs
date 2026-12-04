@@ -1,4 +1,4 @@
-//! Comprehensive Wave 2 verification suite for `combine_fit::toys` and `combine_fit::plots::toys`:
+//! Comprehensive Wave 2 verification suite for `hep_combine::toys` and `hep_combine::plots::toys`:
 //! - Toy generation (`Frequentist`, `PriorPredictive`, `NoSystematics`), JSON persistence, safe OOB
 //!   `pick_toy`, and 100% bit-exact parallel determinism across varying `rayon` thread counts.
 //! - All 6 CMS Combine test statistics (`LHC`, `LHCFC`, `Profile`, `LEP`, `TEV`, `MLZ`) verified
@@ -14,9 +14,9 @@
 
 use std::path::PathBuf;
 
-use combine_fit::datacard::parse;
-use combine_fit::model::{Model, YieldScale};
-use combine_fit::toys::{
+use hep_combine::datacard::parse;
+use hep_combine::model::{Model, YieldScale};
+use hep_combine::toys::{
     chi2_to_one_sided_upcrossings, combine_half_scale, count_upcrossings, eval_hypo_test,
     evaluate_best_fit_poi, evaluate_test_stat, feldman_cousins_1d, feldman_cousins_2d,
     feldman_cousins_point, generate_batch_script, generate_toys, global_significance,
@@ -92,7 +92,7 @@ lumi lnN     1.05   1.05
 
 fn temp_path(name: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
-    p.push(format!("combine_fit_wave2_toys_{}_{name}", std::process::id()));
+    p.push(format!("hep_combine_wave2_toys_{}_{name}", std::process::id()));
     p
 }
 
@@ -166,7 +166,7 @@ lumi lnN     1.30  1.30
     assert!(prior.iter().all(|t| t.gobs[0] == 0.0));
     assert!(stat.iter().all(|t| t.gobs[0] == 0.0));
 
-    let var_of = |toys: &[combine_fit::toys::ToyDataset]| -> f64 {
+    let var_of = |toys: &[hep_combine::toys::ToyDataset]| -> f64 {
         let mean = toys.iter().map(|t| t.n_obs[0]).sum::<f64>() / toys.len() as f64;
         toys.iter().map(|t| (t.n_obs[0] - mean).powi(2)).sum::<f64>() / (toys.len() - 1) as f64
     };
@@ -353,7 +353,7 @@ fn hybrid_new_zero_count_stat_only_recovers_exact_rule_of_three() {
             full_b_toys: true,
             ..HybridNewOptions::default()
         };
-        let res = hybrid_new_limit(&model, &opts, &combine_fit::quiet).unwrap();
+        let res = hybrid_new_limit(&model, &opts, &hep_combine::quiet).unwrap();
         assert!(res.converged, "HybridNew({ts:?}) should converge");
         assert!(
             (res.observed - exact_r95).abs() < 0.035,
@@ -387,7 +387,7 @@ fn hybrid_new_matches_live_combine_oracle_for_lhc_pmu_lep_tev_and_n2() {
             full_b_toys: true,
             ..HybridNewOptions::default()
         },
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert!(
@@ -409,7 +409,7 @@ fn hybrid_new_matches_live_combine_oracle_for_lhc_pmu_lep_tev_and_n2() {
             cls_acc: 0.0,
             ..HybridNewOptions::default()
         },
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert!(
@@ -433,7 +433,7 @@ fn hybrid_new_matches_live_combine_oracle_for_lhc_pmu_lep_tev_and_n2() {
             full_b_toys: true,
             ..HybridNewOptions::default()
         },
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert!(
@@ -456,7 +456,7 @@ fn hybrid_new_matches_live_combine_oracle_for_lhc_pmu_lep_tev_and_n2() {
             full_b_toys: true,
             ..HybridNewOptions::default()
         },
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert!(
@@ -482,7 +482,7 @@ fn hybrid_new_matches_live_combine_oracle_for_lhc_pmu_lep_tev_and_n2() {
             full_b_toys: true,
             ..HybridNewOptions::default()
         },
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert!(
@@ -558,7 +558,7 @@ fn hybrid_new_and_convergence_handles_tiny_r_without_premature_stop() {
             max_iters: 25,
             ..HybridNewOptions::default()
         },
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert!(res.converged);
@@ -675,7 +675,7 @@ fn cluster_batch_script_generator_produces_valid_condor_and_slurm_bundles() {
         rule: HybridRule::Cls,
         cl: 0.95,
         threads_per_job: 8,
-        binary: "combine-fit".into(),
+        binary: "hep-combine".into(),
         walltime: Some("01:30:00".into()),
         partition: Some("cms".into()),
         memory_mb: Some(4096),
@@ -728,7 +728,7 @@ fn feldman_cousins_1d_boundary_n0_matches_prd57_table_iv() {
             r_min: 0.0,
             r_max: 0.8,
         },
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
 
@@ -767,7 +767,7 @@ lumi lnN     1.05  1.05
             r_min: 0.0,
             r_max: 5.0,
         },
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
 
@@ -914,7 +914,7 @@ fn gross_vitells_lee_exact_formula_unsorted_and_above_1tev() {
 #[cfg(feature = "plots")]
 #[test]
 fn plot_hypo_test_renders_png_svg_and_pdf_for_lhc_and_lep() {
-    use combine_fit::plots::{plot_hypo_test, ToyPlotOptions};
+    use hep_combine::plots::{plot_hypo_test, ToyPlotOptions};
 
     let model = model_from_card(CARD_N2_LUMI);
 

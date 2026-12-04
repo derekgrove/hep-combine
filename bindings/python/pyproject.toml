@@ -3,9 +3,9 @@ requires = ["maturin>=1.7,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "combine-fit"
+name = "hep-combine"
 version = "1.2.0"
-description = "Python bindings for combine-fit: pure-Rust CMS Combine statistical fitting engine"
+description = "Python bindings for hep-combine: pure-Rust CMS Combine statistical fitting engine"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
@@ -26,5 +26,5 @@ classifiers = [
 ]
 
 [tool.maturin]
-module-name = "combine_fit"
+module-name = "hep_combine"
 features = ["pyo3/extension-module"]

@@ -116,7 +116,7 @@ class Model:
         if not card.auto_mc_stats:
             return
         if mc_errors is None:
-            raise ValueError("the card has autoMCStats: pass mc_errors (combine_fit.shapes.read_cells)")
+            raise ValueError("the card has autoMCStats: pass mc_errors (hep_combine.shapes.read_cells)")
         flags = {}
         for a in card.auto_mc_stats:
             for b in self.bins:

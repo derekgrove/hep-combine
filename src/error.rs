@@ -10,7 +10,7 @@ use serde::{Serialize, Serializer};
 
 use crate::datacard::DatacardError;
 
-/// Structured error returned by public boundary APIs (`combine_fit::api`, provenance I/O, and
+/// Structured error returned by public boundary APIs (`hep_combine::api`, provenance I/O, and
 /// Python bindings).
 ///
 /// Marked `#[non_exhaustive]` so additional boundary error categories can be added in minor

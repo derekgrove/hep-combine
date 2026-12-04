@@ -8,21 +8,21 @@
 
 #![allow(clippy::excessive_precision, clippy::approx_constant)]
 
-use combine_fit::datacard;
-use combine_fit::fit::Rng;
-use combine_fit::model::Model;
-use combine_fit::parametric::{
+use hep_combine::datacard;
+use hep_combine::fit::Rng;
+use hep_combine::model::Model;
+use hep_combine::parametric::{
     asymptotic_limits_parametric, fit_parametric, fit_parametric_with, generate_asimov_parametric,
     generate_asimov_parametric_at, generate_toy_parametric, multidim_grid_parametric,
     profile_nll_1d_parametric, significance_parametric, singles_parametric, BinnedParametricData,
     ChannelData, ParamComponent, ParametricChannel, ParametricFitOptions, ParametricModel,
     ParametricPoiSpec, UnbinnedDataset,
 };
-use combine_fit::pdfs::{
+use hep_combine::pdfs::{
     DoubleCrystalBall, Exponential, Gaussian, Landau, ParamRef, Pdf, ProdFactor, ProdPdf,
     VarBinding,
 };
-use combine_fit::stats::{LimitRule, LimitsOptions, SignificanceOptions};
+use hep_combine::stats::{LimitRule, LimitsOptions, SignificanceOptions};
 
 fn assert_close(label: &str, got: f64, expected: f64, rtol: f64, atol: f64) {
     assert!(
@@ -168,7 +168,7 @@ fn oracle1_unbinned_hgg_dcb_exp_matches_live_roofit_and_combine() {
     audit_model_gradient("O1 H->gg EML", &m, &[1.2, 455.0, -0.032], false);
 
     // 2. Global MLE & Hesse errors vs live ROOT 6.30 RooFit fitTo(..., Extended=True, Strategy=2).
-    let fit = fit_parametric(&m, &[], None, &combine_fit::quiet).unwrap();
+    let fit = fit_parametric(&m, &[], None, &hep_combine::quiet).unwrap();
     assert!(fit.converged, "O1 fit did not converge: {}", fit.message);
     assert!(fit.edm >= 0.0 && fit.edm < 1e-6);
     let r_hat = fit.point[m.index("r").unwrap()];
@@ -186,7 +186,7 @@ fn oracle1_unbinned_hgg_dcb_exp_matches_live_roofit_and_combine() {
     assert_close("O1 lam_err vs RooFit", lam_err, 0.003175940387, 5e-4, 1e-6);
 
     // 3. Discovery Significance vs live Combine v10.3.1 (-M Significance).
-    let sig_obs = significance_parametric(&m, &SignificanceOptions::default(), &combine_fit::quiet)
+    let sig_obs = significance_parametric(&m, &SignificanceOptions::default(), &hep_combine::quiet)
         .unwrap();
     assert_close("O1 obs Z (capped) vs Combine", sig_obs.significance, 5.12007, 1e-3, 1e-4);
     assert_close("O1 obs q0 vs Z^2", sig_obs.q0, sig_obs.significance.powi(2), 1e-10, 1e-10);
@@ -197,7 +197,7 @@ fn oracle1_unbinned_hgg_dcb_exp_matches_live_roofit_and_combine() {
             uncapped: true,
             ..SignificanceOptions::default()
         },
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert_close("O1 obs Z (uncapped) vs Combine", sig_uncapped.significance, 5.12008, 1e-3, 1e-4);
@@ -209,13 +209,13 @@ fn oracle1_unbinned_hgg_dcb_exp_matches_live_roofit_and_combine() {
             expect_signal: 1.0,
             ..SignificanceOptions::default()
         },
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert_close("O1 exp Z (mu=1) vs Combine", sig_exp.significance, 4.20012, 1e-3, 1e-4);
 
     // 4. AsymptoticLimits vs live Combine v10.3.1 (qtilde=1 CLs, qtilde=1 Pmu, qtilde=0, blind).
-    let lim_cls = asymptotic_limits_parametric(&m, &LimitsOptions::default(), &combine_fit::quiet)
+    let lim_cls = asymptotic_limits_parametric(&m, &LimitsOptions::default(), &hep_combine::quiet)
         .unwrap();
     // Combine uses 0.5% binary-search precision; our brentq solves to 1e-7, matching Combine within < 1e-3.
     assert_close("O1 CLs obs vs Combine", lim_cls.observed.unwrap(), 1.7263, 2e-3, 5e-4);
@@ -231,7 +231,7 @@ fn oracle1_unbinned_hgg_dcb_exp_matches_live_roofit_and_combine() {
             rule: LimitRule::Pmu,
             ..LimitsOptions::default()
         },
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert_close("O1 Pmu obs vs Combine", lim_pmu.observed.unwrap(), 1.7263, 2e-3, 5e-4);
@@ -248,7 +248,7 @@ fn oracle1_unbinned_hgg_dcb_exp_matches_live_roofit_and_combine() {
             legacy_pmu_compat: true,
             ..LimitsOptions::default()
         },
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     for (k, &ora) in exp_pmu_oracle.iter().enumerate() {
@@ -269,7 +269,7 @@ fn oracle1_unbinned_hgg_dcb_exp_matches_live_roofit_and_combine() {
             qtilde: false,
             ..LimitsOptions::default()
         },
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert_close("O1 qtilde=0 obs vs Combine", lim_q0.observed.unwrap(), 1.7263, 2e-3, 5e-4);
@@ -281,7 +281,7 @@ fn oracle1_unbinned_hgg_dcb_exp_matches_live_roofit_and_combine() {
             blind: true,
             ..LimitsOptions::default()
         },
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert!(lim_blind.observed.is_none());
@@ -293,7 +293,7 @@ fn oracle1_unbinned_hgg_dcb_exp_matches_live_roofit_and_combine() {
         "r",
         &[0.0, 0.5, 1.0, r_hat, 1.5, 2.0],
         &[],
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert_eq!(scan.len(), 6);
@@ -318,7 +318,7 @@ fn oracle1_unbinned_hgg_dcb_exp_matches_live_roofit_and_combine() {
             },
         ],
         &[],
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert_eq!(mdf.points.len(), 20);
@@ -419,7 +419,7 @@ fn oracle2_weighted_unbinned_sumw2_matches_live_roofit() {
     audit_model_gradient("O2 weighted NLL(w^2)", &m, &[-0.041, 520.0, 85.0], true);
 
     // 1. Standard Hesse (sumw2_error = false) vs RooFit SumW2Error(False).
-    let res_no = fit_parametric(&m, &[], None, &combine_fit::quiet).unwrap();
+    let res_no = fit_parametric(&m, &[], None, &hep_combine::quiet).unwrap();
     assert!(res_no.converged);
     assert_close("O2 lam_hat", res_no.values[0], -0.041021813399, 1e-5, 1e-7);
     assert_close("O2 nbkg_hat", res_no.values[1], 521.615352743829, 1e-5, 1e-4);
@@ -433,7 +433,7 @@ fn oracle2_weighted_unbinned_sumw2_matches_live_roofit() {
         sumw2_error: true,
         ..ParametricFitOptions::default()
     };
-    let res_s2 = fit_parametric_with(&m, &[], None, &opts_s2, &combine_fit::quiet).unwrap();
+    let res_s2 = fit_parametric_with(&m, &[], None, &opts_s2, &hep_combine::quiet).unwrap();
     assert!(res_s2.converged);
     let oracle_cov_s2 = [
         [1.5191904302005373e-05, 0.007880489917588569, -0.007680321156111495],
@@ -540,7 +540,7 @@ fn oracle3_binned_parametric_variable_edges_matches_live_combine() {
     audit_model_gradient("O3 BinnedParametric", &m, &[1.8, 470.0, -0.037], false);
 
     // 2. MLE & Hesse errors vs live RooFit IntegrateBins / Combine RooBinSamplingPdf.
-    let fit = fit_parametric(&m, &[], None, &combine_fit::quiet).unwrap();
+    let fit = fit_parametric(&m, &[], None, &hep_combine::quiet).unwrap();
     assert!(fit.converged);
     assert_close("O3 r_hat vs Combine", fit.point[0], 2.106394830080, 1e-4, 1e-5);
     assert_close("O3 nbkg_hat vs Combine", fit.point[1], 461.359968946093, 3e-4, 1e-3);
@@ -550,12 +550,12 @@ fn oracle3_binned_parametric_variable_edges_matches_live_combine() {
     assert_close("O3 lam_err vs Combine", fit.errors[2], 0.003115399627, 1e-3, 1e-6);
 
     // 3. Singles 68% interval vs Combine MultiDimFit.
-    let singles = singles_parametric(&m, &["r".into()], &[], &combine_fit::quiet).unwrap();
+    let singles = singles_parametric(&m, &["r".into()], &[], &hep_combine::quiet).unwrap();
     assert_close("O3 singles err_lo vs Combine", singles[0].err_lo_68, 0.349, 5e-3, 2e-3);
     assert_close("O3 singles err_hi vs Combine", singles[0].err_hi_68, 0.368, 5e-3, 2e-3);
 
     // 4. Discovery Significance vs live Combine.
-    let sig = significance_parametric(&m, &SignificanceOptions::default(), &combine_fit::quiet)
+    let sig = significance_parametric(&m, &SignificanceOptions::default(), &hep_combine::quiet)
         .unwrap();
     assert_close("O3 Significance Z vs Combine", sig.significance, 7.15909, 1e-3, 1e-4);
 
@@ -563,7 +563,7 @@ fn oracle3_binned_parametric_variable_edges_matches_live_combine() {
     //    expected quantiles match live ROOT 6.30 RooFit exact variable-bin IntegrateBins(1e-8)
     //    Asimov limits to < 1e-4 (Combine v10.3.1's `RooBinSamplingPdf` Asimov builder has a known
     //    bug on variable-width bins that drops the last bin [145, 160] and yields 11 RooDataSet entries).
-    let lim = asymptotic_limits_parametric(&m, &LimitsOptions::default(), &combine_fit::quiet)
+    let lim = asymptotic_limits_parametric(&m, &LimitsOptions::default(), &hep_combine::quiet)
         .unwrap();
     assert_close("O3 obs limit vs Combine", lim.observed.unwrap(), 2.7192, 2e-3, 1e-3);
     let exp_oracle = [0.28998557, 0.39082514, 0.55264522, 0.78944780, 1.08342519];
@@ -653,7 +653,7 @@ bkg_syst  lnN   -      1.12     -      1.12
     audit_model_gradient("O4 Hybrid H->gg + H->bb", &comb, &test_pt, false);
 
     // 2. Fit combined model vs live Combine v10.3.1 (combineCards.py hgg + hbb).
-    let fit_comb = fit_parametric(&comb, &[], None, &combine_fit::quiet).unwrap();
+    let fit_comb = fit_parametric(&comb, &[], None, &hep_combine::quiet).unwrap();
     assert!(fit_comb.converged, "O4 hybrid fit failed: {}", fit_comb.message);
     let idx_r = comb.index("r").unwrap();
     let idx_lumi = comb.index("lumi").unwrap();
@@ -674,10 +674,10 @@ bkg_syst  lnN   -      1.12     -      1.12
     // 3. Combined uncertainty on `r` must be strictly tighter than either channel alone!
     let mut hgg_only = comb.clone();
     assert!(hgg_only.set_channel_masked("hbb", true));
-    let fit_hgg = fit_parametric(&hgg_only, &[], None, &combine_fit::quiet).unwrap();
+    let fit_hgg = fit_parametric(&hgg_only, &[], None, &hep_combine::quiet).unwrap();
     let r_err_hgg = fit_hgg.errors[fit_hgg.names.iter().position(|n| n == "r").unwrap()];
 
-    let fit_hbb = combine_fit::fit(&hbb_model, &[], None, &combine_fit::quiet).unwrap();
+    let fit_hbb = hep_combine::fit(&hbb_model, &[], None, &hep_combine::quiet).unwrap();
     let r_err_hbb = fit_hbb.errors[fit_hbb.names.iter().position(|n| n == "r").unwrap()];
 
     assert!(
@@ -693,7 +693,7 @@ bkg_syst  lnN   -      1.12     -      1.12
         &hbb_only,
         &[("nbkg".into(), 450.0), ("lam".into(), -0.035)],
         None,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert_close(
@@ -705,11 +705,11 @@ bkg_syst  lnN   -      1.12     -      1.12
     );
 
     // 4. Hybrid Significance & AsymptoticLimits vs live Combine.
-    let sig_comb = significance_parametric(&comb, &SignificanceOptions::default(), &combine_fit::quiet)
+    let sig_comb = significance_parametric(&comb, &SignificanceOptions::default(), &hep_combine::quiet)
         .unwrap();
     assert_close("O4 hybrid Z vs Combine", sig_comb.significance, 5.88448, 1e-3, 1e-4);
 
-    let lim_comb = asymptotic_limits_parametric(&comb, &LimitsOptions::default(), &combine_fit::quiet)
+    let lim_comb = asymptotic_limits_parametric(&comb, &LimitsOptions::default(), &hep_combine::quiet)
         .unwrap();
     assert_close("O4 hybrid obs limit vs Combine", lim_comb.observed.unwrap(), 1.5550, 2e-3, 1e-3);
     let exp_oracle = [0.1994, 0.2688, 0.3809, 0.5433, 0.7450];
@@ -734,7 +734,7 @@ fn conditional_2d_prod_pdf_and_3d_factorized_gradients_and_mle_recovery() {
 
     // Conditional signal width: sigma = scale * dm4l (obs 1)
     let cond_sigma = ParamRef::MixedExpr(
-        combine_fit::formula::parse("@0 * @1").unwrap(),
+        hep_combine::formula::parse("@0 * @1").unwrap(),
         vec![VarBinding::Param(scale_idx), VarBinding::Obs(1)],
     );
     let sig_m4l_given_dm = Pdf::Gaussian(Gaussian {
@@ -805,7 +805,7 @@ fn conditional_2d_prod_pdf_and_3d_factorized_gradients_and_mle_recovery() {
     let toy_2d = generate_toy_parametric(&m, &truth, &mut rng).unwrap();
     audit_model_gradient("2D conditional ProdPdf", &toy_2d, &[1.1, 124.8, 0.95, 980.0, -0.025], false);
 
-    let fit_2d = fit_parametric(&toy_2d, &[], None, &combine_fit::quiet).unwrap();
+    let fit_2d = fit_parametric(&toy_2d, &[], None, &hep_combine::quiet).unwrap();
     assert!(fit_2d.converged, "2D conditional fit failed: {}", fit_2d.message);
     for (k, name) in ["r", "mu", "scale", "nbkg", "lam"].iter().enumerate() {
         let pull = (fit_2d.point[k] - truth[k]).abs() / fit_2d.errors[k];
@@ -862,7 +862,7 @@ fn conditional_2d_prod_pdf_and_3d_factorized_gradients_and_mle_recovery() {
         })
         .unwrap();
     audit_model_gradient("Conditional-only obs", &m_cond_only, &[125.0, 195.0], false);
-    let fit_c = fit_parametric(&m_cond_only, &[], None, &combine_fit::quiet).unwrap();
+    let fit_c = fit_parametric(&m_cond_only, &[], None, &hep_combine::quiet).unwrap();
     assert!(fit_c.converged);
     assert!((fit_c.point[mu_c] - 125.2).abs() < 3.5 * fit_c.errors[0]);
     assert_close("Conditional-only extended N_hat == 200", fit_c.point[n_c], 200.0, 1e-6, 1e-6);
@@ -912,7 +912,7 @@ fn conditional_2d_prod_pdf_and_3d_factorized_gradients_and_mle_recovery() {
     let truth3 = vec![0.4, -0.7, -0.65, 500.0];
     let toy3 = generate_toy_parametric(&m3, &truth3, &mut Rng::new(314159)).unwrap();
     audit_model_gradient("3D factorized ProdPdf", &toy3, &[0.2, -0.5, -0.6, 480.0], false);
-    let fit3 = fit_parametric(&toy3, &[], None, &combine_fit::quiet).unwrap();
+    let fit3 = fit_parametric(&toy3, &[], None, &hep_combine::quiet).unwrap();
     assert!(fit3.converged);
     for (k, &truth_val) in truth3.iter().enumerate().take(3) {
         let pull = (fit3.point[k] - truth_val).abs() / fit3.errors[k];
@@ -993,7 +993,7 @@ fn large_dataset_parallel_rayon_determinism_and_non_extended_mode() {
     assert_eq!(v1, v2);
     assert_eq!(g1, g2);
 
-    let fit = fit_parametric(&m_ext, &[], None, &combine_fit::quiet).unwrap();
+    let fit = fit_parametric(&m_ext, &[], None, &hep_combine::quiet).unwrap();
     assert!(fit.converged);
     assert_close("4096-event N_tot == 4096", fit.point[ns] + fit.point[nb], 4096.0, 1e-8, 1e-6);
 
@@ -1024,16 +1024,16 @@ fn asimov_recovery_toys_helpers_and_saddle_guard() {
     // 1. Pre-fit Asimov at truth params recovers truth to < 1e-7!
     let truth = vec![1.5, 480.0, -0.033];
     let asimov = generate_asimov_parametric_at(&m, &truth).unwrap();
-    let fit_a = fit_parametric(&asimov, &[], None, &combine_fit::quiet).unwrap();
+    let fit_a = fit_parametric(&asimov, &[], None, &hep_combine::quiet).unwrap();
     assert!(fit_a.converged);
     assert_close("Asimov recovery r", fit_a.point[0], truth[0], 1e-7, 1e-7);
     assert_close("Asimov recovery nbkg", fit_a.point[1], truth[1], 1e-7, 1e-5);
     assert_close("Asimov recovery lam", fit_a.point[2], truth[2], 1e-7, 1e-8);
 
     // 2. Conditional post-fit Asimov at r = 0 recovers r_hat = 0 to < 1e-6!
-    let asimov_b = generate_asimov_parametric(&m, &[("r".into(), 0.0)], &combine_fit::quiet)
+    let asimov_b = generate_asimov_parametric(&m, &[("r".into(), 0.0)], &hep_combine::quiet)
         .unwrap();
-    let fit_ab = fit_parametric(&asimov_b, &[], None, &combine_fit::quiet).unwrap();
+    let fit_ab = fit_parametric(&asimov_b, &[], None, &hep_combine::quiet).unwrap();
     assert!(fit_ab.converged);
     assert_close("Post-fit B-only Asimov r_hat == 0", fit_ab.point[0], 0.0, 1e-6, 1e-6);
 
@@ -1042,7 +1042,7 @@ fn asimov_recovery_toys_helpers_and_saddle_guard() {
     let mut r_pulls = Vec::new();
     for _ in 0..20 {
         let toy = generate_toy_parametric(&m, &truth, &mut rng).unwrap();
-        let f = fit_parametric(&toy, &[], Some(&truth), &combine_fit::quiet).unwrap();
+        let f = fit_parametric(&toy, &[], Some(&truth), &hep_combine::quiet).unwrap();
         assert!(f.converged);
         let r_err = f.errors[f.names.iter().position(|n| n == "r").unwrap()];
         r_pulls.push((f.point[0] - truth[0]) / r_err);
@@ -1075,12 +1075,12 @@ fn asimov_recovery_toys_helpers_and_saddle_guard() {
     //    converged at a negative-curvature stationary point!).
     let mut m_saddle = ParametricModel::new();
     let x_idx = m_saddle.add_poi("x", 0.0, (-3.0, 3.0)).unwrap();
-    let expr = combine_fit::formula::parse("@0*@0 - 1.0").unwrap();
+    let expr = hep_combine::formula::parse("@0*@0 - 1.0").unwrap();
     m_saddle
         .add_formula_constraint("double_well", expr, vec![x_idx], 1.0)
         .unwrap();
     // At x = 0: grad = 0, H = -2 < 0 (exact stationary maximum / saddle).
-    let saddle_res = fit_parametric(&m_saddle, &[], Some(&[0.0]), &combine_fit::quiet).unwrap();
+    let saddle_res = fit_parametric(&m_saddle, &[], Some(&[0.0]), &hep_combine::quiet).unwrap();
     assert!(
         !saddle_res.converged || (saddle_res.point[0].abs() - 1.0).abs() < 1e-4,
         "strict saddle guard violated: reported converged={} at x={} with eig={:?}",
@@ -1092,7 +1092,7 @@ fn asimov_recovery_toys_helpers_and_saddle_guard() {
         assert!(saddle_res.eigenvalues[0] < 0.0);
     }
     // Starting slightly off x = 0 (at 0.05) escapes the negative-curvature region and converges to x = +1!
-    let escaped = fit_parametric(&m_saddle, &[], Some(&[0.05]), &combine_fit::quiet).unwrap();
+    let escaped = fit_parametric(&m_saddle, &[], Some(&[0.05]), &hep_combine::quiet).unwrap();
     assert!(escaped.converged);
     assert_close("escaped saddle to true min x=+1", escaped.point[0], 1.0, 1e-6, 1e-6);
     assert!(escaped.edm >= 0.0 && escaped.eigenvalues[0] > 0.0);
@@ -1105,13 +1105,13 @@ fn asimov_recovery_toys_helpers_and_saddle_guard() {
 #[cfg(feature = "plots")]
 #[test]
 fn plot_parametric_fit_renders_valid_svg_png_and_pdf() {
-    use combine_fit::plots::parametric::{plot_parametric_fit, ParametricPlotOptions};
+    use hep_combine::plots::parametric::{plot_parametric_fit, ParametricPlotOptions};
 
     let m = build_oracle1_hgg_model();
-    let fit_sb = fit_parametric(&m, &[], None, &combine_fit::quiet).unwrap();
-    let fit_b = fit_parametric(&m, &[("r".into(), 0.0)], None, &combine_fit::quiet).unwrap();
+    let fit_sb = fit_parametric(&m, &[], None, &hep_combine::quiet).unwrap();
+    let fit_b = fit_parametric(&m, &[("r".into(), 0.0)], None, &hep_combine::quiet).unwrap();
 
-    let dir = std::env::temp_dir().join("combine_fit_wave3_parametric_plots");
+    let dir = std::env::temp_dir().join("hep_combine_wave3_parametric_plots");
     std::fs::create_dir_all(&dir).unwrap();
 
     let opts = ParametricPlotOptions {
@@ -1191,7 +1191,7 @@ fn plot_parametric_fit_renders_valid_svg_png_and_pdf() {
         masked: false,
     })
     .unwrap();
-    let fb = fit_parametric(&mb, &[], None, &combine_fit::quiet).unwrap();
+    let fb = fit_parametric(&mb, &[], None, &hep_combine::quiet).unwrap();
     let varbin_svg = dir.join("varbin_fit.svg");
     plot_parametric_fit(
         &mb,

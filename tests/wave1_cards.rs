@@ -4,20 +4,20 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use combine_fit::cards::{
+use hep_combine::cards::{
     apply_edits, combine_cards, combine_datacards, format_datacard, CombineCardsOptions,
     NuisanceEdit,
 };
-use combine_fit::datacard::{self, Datacard};
-use combine_fit::model::Model;
-use combine_fit::validate::{self, Options as ValidateOptions};
+use hep_combine::datacard::{self, Datacard};
+use hep_combine::model::Model;
+use hep_combine::validate::{self, Options as ValidateOptions};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn temp_dir(tag: &str) -> PathBuf {
     let id = COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "combine_fit_wave1_cards_{}_{}_{}",
+        "hep_combine_wave1_cards_{}_{}_{}",
         std::process::id(),
         tag,
         id
@@ -126,7 +126,7 @@ g1 group = lumi_2018 extra
     let p_valid = write_card(&dir, "valid.txt", valid_text);
     let rep = validate::validate(p_valid.to_str().unwrap(), &ValidateOptions::default());
     assert_eq!(rep.of("unknownDirective").count(), 0, "{:#?}", rep.findings);
-    assert_eq!(rep.of("notSupportedByCombineFit").count(), 0, "{:#?}", rep.findings);
+    assert_eq!(rep.of("notSupportedByHepCombine").count(), 0, "{:#?}", rep.findings);
     assert_eq!(rep.of("officialToolStops").count(), 0, "{:#?}", rep.findings);
     assert_eq!(rep.of("unknownName").count(), 0, "{:#?}", rep.findings);
     assert!(!rep.has_errors(), "{:#?}", rep.findings);

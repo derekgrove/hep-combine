@@ -32,7 +32,8 @@ use super::{
 };
 
 /// Schema identifier stored in saved HybridNew grid JSON files.
-pub const GRID_FORMAT: &str = "combine_fit_hybrid_grid_v1";
+pub const GRID_FORMAT: &str = "hep_combine_hybrid_grid_v1";
+const LEGACY_GRID_FORMAT: &str = "combine_fit_hybrid_grid_v1";
 
 /// Discrete-model tie-breaking tolerance (matching Combine's `HybridNew::EPS` concept without
 /// distorting continuous distributions: toys with `q_toy == q_obs` within floating-point rounding
@@ -689,7 +690,7 @@ impl HybridNewGrid {
             .sum()
     }
 
-    /// Serialize to a JSON value (`combine_fit_hybrid_grid_v1`).
+    /// Serialize to a JSON value (`hep_combine_hybrid_grid_v1`).
     pub fn to_json(&self) -> Value {
         json!({
             "format": GRID_FORMAT,
@@ -705,7 +706,7 @@ impl HybridNewGrid {
             .as_object()
             .ok_or_else(|| "HybridNewGrid: expected JSON object".to_string())?;
         if let Some(fmt) = obj.get("format").and_then(Value::as_str) {
-            if fmt != GRID_FORMAT {
+            if fmt != GRID_FORMAT && fmt != LEGACY_GRID_FORMAT {
                 return Err(format!(
                     "HybridNewGrid: unsupported format '{fmt}' (expected '{GRID_FORMAT}')"
                 ));
@@ -2996,7 +2997,7 @@ pub struct BatchConfig {
     pub cl: f64,
     /// `RAYON_NUM_THREADS` / CPU cores requested per job.
     pub threads_per_job: usize,
-    /// Executable name or path (defaults to `"combine-fit"`).
+    /// Executable name or path (defaults to `"hep-combine"`).
     pub binary: String,
     /// Optional HTCondor `+JobFlavour` (e.g. `"workday"`) or Slurm `--time` (e.g. `"02:00:00"`).
     pub walltime: Option<String>,
@@ -3021,7 +3022,7 @@ impl Default for BatchConfig {
             rule: HybridRule::Cls,
             cl: 0.95,
             threads_per_job: 4,
-            binary: "combine-fit".into(),
+            binary: "hep-combine".into(),
             walltime: None,
             partition: None,
             memory_mb: Some(2000),
@@ -3202,7 +3203,7 @@ pub fn generate_batch_script(
             let flavour = cfg.walltime.as_deref().unwrap_or("workday");
             let submit_filename = format!("{safe_name}.sub");
             let submit_script = format!(
-                "# Auto-generated HTCondor submission file for combine-fit HybridNew ({total_jobs} jobs)\n\
+                "# Auto-generated HTCondor submission file for hep-combine HybridNew ({total_jobs} jobs)\n\
                  # Prerequisite (before condor_submit): mkdir -p \"{out}/logs\" && chmod +x \"{worker}\"\n\
                  universe                = vanilla\n\
                  executable              = {worker}\n\

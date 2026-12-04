@@ -1450,8 +1450,8 @@ mod tests {
     #[test]
     fn paths_expand_from_the_environment() {
         assert_eq!(expand("ws.root").as_deref(), Some("ws.root"));
-        assert_eq!(expand("$COMBINE_FIT_NO_SUCH_VARIABLE/ws.root"), None);
-        assert_eq!(expand("a/${COMBINE_FIT_NO_SUCH_VARIABLE}"), None);
+        assert_eq!(expand("$HEP_COMBINE_NO_SUCH_VARIABLE/ws.root"), None);
+        assert_eq!(expand("a/${HEP_COMBINE_NO_SUCH_VARIABLE}"), None);
         assert_eq!(expand("a/${PATH"), None, "an open brace");
         if let Ok(path) = std::env::var("PATH") {
             assert_eq!(expand("$PATH/ws.root"), Some(format!("{path}/ws.root")));

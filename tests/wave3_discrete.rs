@@ -8,16 +8,16 @@
 
 #![allow(clippy::excessive_precision, clippy::approx_constant)]
 
-use combine_fit::discrete::{
+use hep_combine::discrete::{
     envelope_limits, envelope_significance, fit_discrete, profile_envelope_1d, run_bias_study,
     BiasStudyConfig, DiscreteCandidate, DiscreteModel, DiscreteSlot, EnvelopeStrategy,
 };
-use combine_fit::fit::Rng;
-use combine_fit::parametric::{
+use hep_combine::fit::Rng;
+use hep_combine::parametric::{
     fit_parametric, ParamComponent, ParametricChannel, ParametricModel, UnbinnedDataset,
 };
-use combine_fit::pdfs::{Bernstein, Exponential, Gaussian, ParamRef, Pdf, PowerLaw};
-use combine_fit::stats::{LimitRule, LimitsOptions, SignificanceOptions};
+use hep_combine::pdfs::{Bernstein, Exponential, Gaussian, ParamRef, Pdf, PowerLaw};
+use hep_combine::stats::{LimitRule, LimitsOptions, SignificanceOptions};
 
 fn assert_close(label: &str, got: f64, expected: f64, rtol: f64, atol: f64) {
     assert!(
@@ -172,7 +172,7 @@ fn oracle_hgg_multipdf_matches_live_combine() {
     assert_close("pen(pow)", slot.penalty_for(2, &mask), 0.5, 1e-12, 1e-12);
 
     // 1. Global discrete envelope fit vs live Combine MultiDimFit.
-    let fit = fit_discrete(&model, &[], EnvelopeStrategy::Exhaustive, &combine_fit::quiet).unwrap();
+    let fit = fit_discrete(&model, &[], EnvelopeStrategy::Exhaustive, &hep_combine::quiet).unwrap();
     assert!(fit.best_fit.converged, "envelope fit failed: {}", fit.best_fit.message);
     assert_eq!(fit.best_combo, vec![2], "PowerLaw must win globally");
     assert_eq!(fit.best_labels, vec!["bkg_pow".to_string()]);
@@ -202,7 +202,7 @@ fn oracle_hgg_multipdf_matches_live_combine() {
         &scan_r,
         &[],
         EnvelopeStrategy::Exhaustive,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert_eq!(scan.points.len(), 7);
@@ -314,7 +314,7 @@ fn oracle_hgg_multipdf_matches_live_combine() {
         &model,
         &[("r".to_string(), lo68)],
         EnvelopeStrategy::Exhaustive,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert_close(
@@ -328,7 +328,7 @@ fn oracle_hgg_multipdf_matches_live_combine() {
         &model,
         &[("r".to_string(), hi95)],
         EnvelopeStrategy::Exhaustive,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert_close(
@@ -351,7 +351,7 @@ fn oracle_hgg_multipdf_matches_live_combine() {
         &model,
         &SignificanceOptions::default(),
         EnvelopeStrategy::Exhaustive,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert_close("obs Z vs Combine", sig_obs.significance, 3.37299, 1e-3, 1e-3);
@@ -364,7 +364,7 @@ fn oracle_hgg_multipdf_matches_live_combine() {
             ..SignificanceOptions::default()
         },
         EnvelopeStrategy::Exhaustive,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert_close("uncapped Z vs Combine", sig_uncapped.significance, 3.37299, 1e-3, 1e-3);
@@ -377,7 +377,7 @@ fn oracle_hgg_multipdf_matches_live_combine() {
             ..SignificanceOptions::default()
         },
         EnvelopeStrategy::Exhaustive,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert_close("expected Z (mu=1) vs Combine", sig_exp.significance, 3.78518, 2e-3, 2e-3);
@@ -387,7 +387,7 @@ fn oracle_hgg_multipdf_matches_live_combine() {
         &model,
         &LimitsOptions::default(),
         EnvelopeStrategy::Exhaustive,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert_close("CLs obs limit vs Combine", lim.observed.unwrap(), 1.4213, 3e-3, 2e-3);
@@ -411,7 +411,7 @@ fn oracle_hgg_multipdf_matches_live_combine() {
             ..LimitsOptions::default()
         },
         EnvelopeStrategy::Exhaustive,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert!(lim_q0.observed.unwrap().is_finite() && lim_q0.observed.unwrap() > 0.0);
@@ -432,7 +432,7 @@ fn oracle_hgg_multipdf_matches_live_combine() {
             ..LimitsOptions::default()
         },
         EnvelopeStrategy::Exhaustive,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert!(lim_q0_legacy.expected.windows(2).all(|w| w[0] > 0.0 && w[1] > w[0]));
@@ -444,7 +444,7 @@ fn oracle_hgg_multipdf_matches_live_combine() {
             ..LimitsOptions::default()
         },
         EnvelopeStrategy::Exhaustive,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
     assert!(lim_blind.observed.is_none());
@@ -605,12 +605,12 @@ fn multi_category_3x3_solver_parity_and_bnb_pruning() {
     let model = build_3cat_3pdf_model();
     assert_eq!(model.total_combinations(), 27);
 
-    let exh = fit_discrete(&model, &[], EnvelopeStrategy::Exhaustive, &combine_fit::quiet).unwrap();
+    let exh = fit_discrete(&model, &[], EnvelopeStrategy::Exhaustive, &hep_combine::quiet).unwrap();
     let bnb =
-        fit_discrete(&model, &[], EnvelopeStrategy::BranchAndBound, &combine_fit::quiet).unwrap();
+        fit_discrete(&model, &[], EnvelopeStrategy::BranchAndBound, &hep_combine::quiet).unwrap();
     let cd =
-        fit_discrete(&model, &[], EnvelopeStrategy::CoordDescent, &combine_fit::quiet).unwrap();
-    let auto = fit_discrete(&model, &[], EnvelopeStrategy::Auto, &combine_fit::quiet).unwrap();
+        fit_discrete(&model, &[], EnvelopeStrategy::CoordDescent, &hep_combine::quiet).unwrap();
+    let auto = fit_discrete(&model, &[], EnvelopeStrategy::Auto, &hep_combine::quiet).unwrap();
 
     assert_eq!(exh.candidates_evaluated, 27);
     assert_eq!(bnb.best_combo, exh.best_combo, "BranchAndBound must match Exhaustive winner");
@@ -635,9 +635,9 @@ fn multi_category_3x3_solver_parity_and_bnb_pruning() {
 
     // At fixed r = 1.0, BranchAndBound pruning is even tighter!
     let fixed_r = [("r".to_string(), 1.0)];
-    let exh_f = fit_discrete(&model, &fixed_r, EnvelopeStrategy::Exhaustive, &combine_fit::quiet).unwrap();
+    let exh_f = fit_discrete(&model, &fixed_r, EnvelopeStrategy::Exhaustive, &hep_combine::quiet).unwrap();
     let bnb_f =
-        fit_discrete(&model, &fixed_r, EnvelopeStrategy::BranchAndBound, &combine_fit::quiet)
+        fit_discrete(&model, &fixed_r, EnvelopeStrategy::BranchAndBound, &hep_combine::quiet)
             .unwrap();
     assert_eq!(bnb_f.best_combo, exh_f.best_combo);
     assert_close("Fixed-r BnB vs Exh", bnb_f.penalized_nll, exh_f.penalized_nll, 1e-7, 1e-6);
@@ -667,12 +667,12 @@ fn stat_only_discrete_floating_and_index_locking() {
     assert_close("frozen lumi value", frozen_stat_only[0].1, 0.0, 1e-12, 1e-12);
 
     let full_fit =
-        fit_discrete(&model, &[], EnvelopeStrategy::Exhaustive, &combine_fit::quiet).unwrap();
+        fit_discrete(&model, &[], EnvelopeStrategy::Exhaustive, &hep_combine::quiet).unwrap();
     let stat_fit = fit_discrete(
         &model,
         &frozen_stat_only,
         EnvelopeStrategy::Exhaustive,
-        &combine_fit::quiet,
+        &hep_combine::quiet,
     )
     .unwrap();
 
@@ -703,12 +703,12 @@ fn stat_only_discrete_floating_and_index_locking() {
         assert_eq!(locked.total_combinations(), 1);
 
         let locked_fit =
-            fit_discrete(&locked, &[], EnvelopeStrategy::Exhaustive, &combine_fit::quiet).unwrap();
+            fit_discrete(&locked, &[], EnvelopeStrategy::Exhaustive, &hep_combine::quiet).unwrap();
         assert_eq!(locked_fit.best_combo, vec![k]);
         assert_eq!(locked_fit.candidates_evaluated, 1);
 
         let (mat, inactive_fixed, pen) = model.materialize(&[k]).unwrap();
-        let single_fit = fit_parametric(&mat, &inactive_fixed, None, &combine_fit::quiet).unwrap();
+        let single_fit = fit_parametric(&mat, &inactive_fixed, None, &hep_combine::quiet).unwrap();
 
         assert_close(
             &format!("lock_index({k}) raw_nll == single_fit.nll"),
@@ -841,13 +841,13 @@ fn bias_study_closure_and_publication_plots() {
         pull_threshold: 0.14,
     };
 
-    let study = run_bias_study(&model, &cfg, &combine_fit::quiet).unwrap();
+    let study = run_bias_study(&model, &cfg, &hep_combine::quiet).unwrap();
     // 2 truths * 2 mu_inj * (1 envelope + 2 fixed fits) = 12 cells.
     assert_eq!(study.cells.len(), 12);
     assert_eq!(study.poi, "r");
 
     // 1. Bit-reproducibility across independent runs with the same seed!
-    let study_repeat = run_bias_study(&model, &cfg, &combine_fit::quiet).unwrap();
+    let study_repeat = run_bias_study(&model, &cfg, &hep_combine::quiet).unwrap();
     assert_eq!(study.cells.len(), study_repeat.cells.len());
     for (a, b) in study.cells.iter().zip(&study_repeat.cells) {
         assert_eq!(a.truth_label, b.truth_label);
@@ -928,12 +928,12 @@ fn bias_study_closure_and_publication_plots() {
     // 5. Publication-grade SVG / PNG / PDF rendering for BOTH plot_envelope_scan & plot_bias_study!
     #[cfg(feature = "plots")]
     {
-        use combine_fit::plots::discrete::{
+        use hep_combine::plots::discrete::{
             plot_bias_study, plot_envelope_scan, BiasPlotMode, BiasPlotOptions,
             EnvelopePlotOptions,
         };
 
-        let tmp_dir = std::env::temp_dir().join("combine_fit_wave3_discrete_plots");
+        let tmp_dir = std::env::temp_dir().join("hep_combine_wave3_discrete_plots");
         std::fs::create_dir_all(&tmp_dir).unwrap();
 
         // Envelope scan plot from the 3-PDF H->gg oracle model (shows 2 switches + BMA curve!).
@@ -945,7 +945,7 @@ fn bias_study_closure_and_publication_plots() {
             &scan_pts,
             &[],
             EnvelopeStrategy::Exhaustive,
-            &combine_fit::quiet,
+            &hep_combine::quiet,
         )
         .unwrap();
         let env_opts = EnvelopePlotOptions {
@@ -1002,7 +1002,7 @@ fn bias_study_closure_and_publication_plots() {
             strategy: EnvelopeStrategy::Exhaustive,
             pull_threshold: 0.14,
         };
-        let single_study = run_bias_study(&model, &single_cfg, &combine_fit::quiet).unwrap();
+        let single_study = run_bias_study(&model, &single_cfg, &hep_combine::quiet).unwrap();
         assert_eq!(single_study.cells.len(), 1);
         let hist_opts = BiasPlotOptions {
             title: Some("Envelope Pull Distribution".to_string()),
@@ -1045,7 +1045,7 @@ fn validation_and_error_handling() {
         &[0.0, 1.0],
         &[],
         EnvelopeStrategy::Auto,
-        &combine_fit::quiet
+        &hep_combine::quiet
     )
     .is_err());
 
@@ -1055,7 +1055,7 @@ fn validation_and_error_handling() {
             n_toys: 0,
             ..BiasStudyConfig::default()
         },
-        &combine_fit::quiet
+        &hep_combine::quiet
     )
     .is_err());
 

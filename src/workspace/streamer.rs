@@ -50,7 +50,7 @@ const LONGEST_TYPE_NAME: usize = 1024;
 pub fn on_deep_stack<T: Send>(f: impl FnOnce() -> DecodeResult<T> + Send) -> DecodeResult<T> {
     std::thread::scope(|scope| {
         let handle = std::thread::Builder::new()
-            .name("combine-fit-rooworkspace-reader".into())
+            .name("hep-combine-rooworkspace-reader".into())
             .stack_size(STACK_BYTES)
             .spawn_scoped(scope, f)
             .map_err(|e| format!("failed to spawn RooWorkspace reader thread: {e}"))?;

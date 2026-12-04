@@ -1,8 +1,8 @@
-//! `combine_fit::validate` on synthetic cards. The histograms are in tests/vectors/validate/hists.root, written by
+//! `hep_combine::validate` on synthetic cards. The histograms are in tests/vectors/validate/hists.root, written by
 //! tests/vectors/validate/make_validate_fixture.C; every content and error there is exact in float, so the expected
 //! numbers below are worked out by hand from what CombineHarvester's C++ does with them.
 
-use combine_fit::validate::{validate, Options, Report, Severity, Value};
+use hep_combine::validate::{validate, Options, Report, Severity, Value};
 use serde_json::json;
 use std::path::PathBuf;
 
@@ -265,8 +265,8 @@ fn structure_errors_on_the_text() {
     assert_eq!(lines("mixedNuisanceTypes"), [16]);
     assert_eq!(r.of("mixedNuisanceTypes").next().unwrap().at.columns, Some((5, 7)));
     assert_eq!(lines("unknownDirective"), [18, 24]);
-    assert_eq!(lines("notSupportedByCombineFit"), [19]);
-    assert!(r.of("notSupportedByCombineFit").all(|f| f.severity != Severity::Error));
+    assert_eq!(lines("notSupportedByHepCombine"), [19]);
+    assert!(r.of("notSupportedByHepCombine").all(|f| f.severity != Severity::Error));
     assert_eq!(lines("unknownName"), [20, 25, 22, 21]);
     assert_eq!(lines("badSyntax"), [22, 23]);
     assert_eq!(lines("badNumber"), [6, 25]);
@@ -315,8 +315,8 @@ fn structure_channels() {
     let r = run(&card("nobkg", "imax 1\njmax 1\nkmax 0\nbin a\nobservation 1\nbin a a\nprocess s b\nprocess 0 1\nrate 1 0\n"));
     assert_eq!(count(&r, "emptyChannel"), 1);
     let r = run(&card("noobs", "imax 1\njmax 1\nkmax 0\nbin a a\nprocess s b\nprocess 0 1\nrate 1 1\n"));
-    // no observation line: valid for Combine (toys and Asimov only), not for combine-fit
-    assert_eq!(count(&r, "notSupportedByCombineFit"), 1);
+    // no observation line: valid for Combine (toys and Asimov only), not for hep-combine
+    assert_eq!(count(&r, "notSupportedByHepCombine"), 1);
     assert_eq!(count(&r, "missingLine"), 0);
     let r = run(&card("norate", "imax 1\njmax 1\nkmax 0\nbin a\nobservation 1\nbin a a\nprocess s b\nprocess 0 1\n"));
     assert_eq!(count(&r, "missingLine"), 1);
@@ -528,10 +528,10 @@ fn model_mc_stats() {
     let preview = r.of("mcStatsPreview").next().unwrap();
     assert_eq!(preview.value("bins_at_or_below"), Some(&Value::Integer(0)));
     assert_eq!(preview.value("parameters"), Some(&Value::Integer(2)));
-    assert_eq!(count(&r, "notSupportedByCombineFit"), 0);
+    assert_eq!(count(&r, "notSupportedByHepCombine"), 0);
     // a named channel: the same as `*`
     let r = run(&card("mcnamed", &MC.replace("PATTERN", "sr").replace("THRESHOLD", "143")));
-    assert_eq!(count(&r, "notSupportedByCombineFit"), 0);
+    assert_eq!(count(&r, "notSupportedByHepCombine"), 0);
     assert_eq!(count(&r, "mcStatsPreview"), 2);
     assert_eq!(r.of("mcStatsPreview").next().unwrap().value("parameters"), Some(&Value::Integer(2)));
     // without autoMCStats: no preview
@@ -543,9 +543,9 @@ fn model_mc_stats() {
 #[test]
 fn lint_unchanged() {
     let path = format!("{}/tests/vectors/mcstats.txt", env!("CARGO_MANIFEST_DIR"));
-    let (_, m) = combine_fit::load(&path, "120", &combine_fit::quiet).unwrap();
-    let plain = combine_fit::lint::lint(&m, 3.0, 5);
-    let coded = combine_fit::lint::lint_coded(&m, 3.0, 5);
+    let (_, m) = hep_combine::load(&path, "120", &hep_combine::quiet).unwrap();
+    let plain = hep_combine::lint::lint(&m, 3.0, 5);
+    let coded = hep_combine::lint::lint_coded(&m, 3.0, 5);
     assert_eq!(plain, coded.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>());
     assert_eq!(
         plain,
@@ -743,16 +743,16 @@ fn a_missing_workspace_file_is_an_error() {
     let text = "imax 1\njmax 1\nkmax *\nshapes * * WSFILE w:$PROCESS_$CHANNEL\nbin ok\nobservation -1\nbin ok ok\nprocess sig bkg\nprocess 0 1\nrate 1 1\n";
     let missing = run(&card("ws_missing", &text.replace("WSFILE", "no_such_workspace.root")));
     assert_eq!(missing.of("missingFile").map(|f| (f.severity, f.at.line, f.at.columns)).collect::<Vec<_>>(), [(Severity::Error, Some(4), Some((12, 33)))]);
-    assert_eq!(count(&missing, "notSupportedByCombineFit"), 1);
+    assert_eq!(count(&missing, "notSupportedByHepCombine"), 1);
     // a file that is there: only the note that workspaces are not read (hists.root stands in for one)
     let present = run(&card("ws_present", &text.replace("WSFILE", "hists.root")));
     assert_eq!(count(&present, "missingFile"), 0);
-    assert_eq!(count(&present, "notSupportedByCombineFit"), 1);
+    assert_eq!(count(&present, "notSupportedByHepCombine"), 1);
 }
 
 /// Combine's `FileCache` (ShapeTools.py) takes a shapes file's name as given when that exists (so relative to the
 /// working directory) and only otherwise relative to the card. cargo runs the tests from the package root, where
-/// tests/vectors/validate/hists.root is; next to this card there is no such path. combine-fit's own reader looks next to
+/// tests/vectors/validate/hists.root is; next to this card there is no such path. hep-combine's own reader looks next to
 /// the card only, which the report says.
 #[test]
 fn a_shapes_file_is_looked_for_as_given_before_next_to_the_card() {

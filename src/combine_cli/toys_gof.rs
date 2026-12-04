@@ -1632,7 +1632,7 @@ pub(super) fn wave3_generate_only(dm: &DiscreteModel, o: &Options) -> Result<(),
     write_result(&root_path, tree)?;
     if o.save_toys || o.toys != 0 {
         let payload = serde_json::json!({
-            "format": "combine_fit_parametric_toys_v1",
+            "format": "hep_combine_parametric_toys_v1",
             "poi": poi_name,
             "signal_strength": r,
             "seed": o.seed,

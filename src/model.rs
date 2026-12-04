@@ -398,7 +398,7 @@ pub struct Model {
     /// depends on (an `extArg` no formula uses, a `rateParam` none of whose bins has its process), which are no
     /// parameters of Combine's likelihood. Every fit holds them at their initial values, and no draw moves them.
     pub constant: Vec<usize>,
-    /// The top of the range a `param` line on `r` gives the signal strength: `combine-fit combine` keeps r below it in
+    /// The top of the range a `param` line on `r` gives the signal strength: `hep-combine combine` keeps r below it in
     /// its fits, as Combine does (limits and significance widen r's range, there as here). `None` without the line.
     pub r_max: Option<f64>,
     /// Templates of channels with histograms; a cell in none has unit shape 1.

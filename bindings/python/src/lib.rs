@@ -1,6 +1,6 @@
-//! Python bindings for `combine-fit` built with PyO3 `0.30.1`.
+//! Python bindings for `hep-combine` built with PyO3 `0.30.1`.
 //!
-//! Kept in a standalone package (`bindings/python/`) so the core `combine-fit` crate remains
+//! Kept in a standalone package (`bindings/python/`) so the core `hep-combine` crate remains
 //! 100% `#![forbid(unsafe_code)]` with zero Python/C FFI coupling.
 
 use std::collections::{BTreeMap, HashMap};
@@ -10,31 +10,31 @@ use pyo3::exceptions::{PyNotImplementedError, PyOSError, PyRuntimeError, PyValue
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyType};
 
-use ::combine_fit::api::{
+use ::hep_combine::api::{
     asymptotic_limits as rust_api_limits, fit as rust_api_fit, load_binned as rust_load_binned,
     profile_scan as rust_api_profile_scan, significance as rust_api_significance, to_json_pretty,
     ApiLimitRule, BinnedModel, FitOptions, LimitsConfig, ScanConfig, SignificanceConfig,
 };
-use ::combine_fit::cards::tools::{
+use ::hep_combine::cards::tools::{
     apply_rebin_map as rust_apply_rebin_map, auto_rebin_histogram as rust_auto_rebin,
     card_to_csv, card_to_records_json, prune_uncertainties, AutoRebinOptions, MergeDirection,
     PruneOptions, RebinnedHistogram,
 };
-use ::combine_fit::discrete::{
+use ::hep_combine::discrete::{
     profile_envelope_1d, run_bias_study, BiasStudyConfig, DiscreteModel, EnvelopeStrategy,
 };
-use ::combine_fit::error::CombineError;
-use ::combine_fit::fit::{fit as rust_fit, FitResult};
-use ::combine_fit::html_viewer::{render_covariance_viewer_html, render_datacard_viewer_html};
-use ::combine_fit::impacts::impacts as rust_impacts;
-use ::combine_fit::model::Model;
-use ::combine_fit::multidim::{multi_dim_fit, MultiDimAlgo, MultiDimOptions};
-use ::combine_fit::parametric::fit_parametric;
-use ::combine_fit::provenance::sha256_file;
-use ::combine_fit::stats::{
+use ::hep_combine::error::CombineError;
+use ::hep_combine::fit::{fit as rust_fit, FitResult};
+use ::hep_combine::html_viewer::{render_covariance_viewer_html, render_datacard_viewer_html};
+use ::hep_combine::impacts::impacts as rust_impacts;
+use ::hep_combine::model::Model;
+use ::hep_combine::multidim::{multi_dim_fit, MultiDimAlgo, MultiDimOptions};
+use ::hep_combine::parametric::fit_parametric;
+use ::hep_combine::provenance::sha256_file;
+use ::hep_combine::stats::{
     limits_with, significance_with, LimitRule, LimitsOptions, SignificanceOptions, QUANTILES,
 };
-use ::combine_fit::workspace::{
+use ::hep_combine::workspace::{
     compile_workspace, export_hs3_json, load_workspace_any, summarize_workspace, CompileOptions,
     RooWorkspaceGraph,
 };
@@ -62,7 +62,7 @@ fn legacy_err_to_py(msg: String) -> PyErr {
     combine_err_to_py(CombineError::classify(msg))
 }
 
-/// Convert a JSON string produced by `combine_fit::api` into a native Python dict/value via stdlib `json.loads`.
+/// Convert a JSON string produced by `hep_combine::api` into a native Python dict/value via stdlib `json.loads`.
 fn json_str_to_py<'py>(py: Python<'py>, json_text: &str) -> PyResult<Bound<'py, PyAny>> {
     py.import("json")?.call_method1("loads", (json_text,))
 }
@@ -331,7 +331,7 @@ impl PyModel {
             }
         }
         let res = py
-            .detach(move || rust_fit(model, &fixed_vec, None, &::combine_fit::quiet))
+            .detach(move || rust_fit(model, &fixed_vec, None, &::hep_combine::quiet))
             .map_err(legacy_err_to_py)?;
         Ok(PyFitResult { inner: res })
     }
@@ -364,7 +364,7 @@ impl PyModel {
         };
         let model = self.inner.inner();
         let lim = py
-            .detach(move || limits_with(model, &opts, &::combine_fit::quiet))
+            .detach(move || limits_with(model, &opts, &::hep_combine::quiet))
             .map_err(legacy_err_to_py)?;
 
         let d = PyDict::new(py);
@@ -398,7 +398,7 @@ impl PyModel {
         };
         let model = self.inner.inner();
         let sig = py
-            .detach(move || significance_with(model, &opts, &::combine_fit::quiet))
+            .detach(move || significance_with(model, &opts, &::hep_combine::quiet))
             .map_err(legacy_err_to_py)?;
 
         let d = PyDict::new(py);
@@ -442,7 +442,7 @@ impl PyModel {
         }
         let imp = py
             .detach(move || {
-                rust_impacts(&model, r_min, &nuis_list, expect_signal, &::combine_fit::quiet)
+                rust_impacts(&model, r_min, &nuis_list, expect_signal, &::hep_combine::quiet)
             })
             .map_err(legacy_err_to_py)?;
 
@@ -515,7 +515,7 @@ impl PyModel {
         };
         let model = self.inner.inner();
         let res = py
-            .detach(move || multi_dim_fit(model, &opts, &::combine_fit::quiet))
+            .detach(move || multi_dim_fit(model, &opts, &::hep_combine::quiet))
             .map_err(legacy_err_to_py)?;
 
         let d = PyDict::new(py);
@@ -718,7 +718,7 @@ impl PyWorkspace {
                         return Err(CombineError::unknown_name("parameter", name));
                     }
                 }
-                fit_parametric(&compiled.model, &fixed_vec, None, &::combine_fit::quiet)
+                fit_parametric(&compiled.model, &fixed_vec, None, &::hep_combine::quiet)
                     .map_err(CombineError::classify)
             })
             .map_err(combine_err_to_py)?;
@@ -754,7 +754,7 @@ impl PyWorkspace {
         let graph = &self.graph;
 
         let env = py
-            .detach(move || -> Result<::combine_fit::discrete::EnvelopeScanResult, CombineError> {
+            .detach(move || -> Result<::hep_combine::discrete::EnvelopeScanResult, CombineError> {
                 let compiled = compile_workspace(graph, &opts).map_err(CombineError::classify)?;
                 if !compiled.has_multipdf() {
                     return Err(CombineError::Unsupported(
@@ -798,7 +798,7 @@ impl PyWorkspace {
                     &scan_pts,
                     &fixed_vec,
                     strat,
-                    &::combine_fit::quiet,
+                    &::hep_combine::quiet,
                 )
                 .map_err(CombineError::classify)
             })
@@ -867,7 +867,7 @@ impl PyWorkspace {
         let graph = &self.graph;
 
         let res = py
-            .detach(move || -> Result<::combine_fit::discrete::BiasStudyResult, CombineError> {
+            .detach(move || -> Result<::hep_combine::discrete::BiasStudyResult, CombineError> {
                 let compiled = compile_workspace(graph, &opts).map_err(CombineError::classify)?;
                 if !compiled.has_multipdf() {
                     return Err(CombineError::Unsupported(
@@ -875,7 +875,7 @@ impl PyWorkspace {
                     ));
                 }
                 let dm = DiscreteModel::from_compiled(&compiled).map_err(CombineError::classify)?;
-                run_bias_study(&dm, &cfg, &::combine_fit::quiet).map_err(CombineError::classify)
+                run_bias_study(&dm, &cfg, &::hep_combine::quiet).map_err(CombineError::classify)
             })
             .map_err(combine_err_to_py)?;
 
@@ -918,7 +918,7 @@ impl PyWorkspace {
 }
 
 // ============================================================================
-// Top-Level Module Functions & `combine_fit::api` Facade Helpers
+// Top-Level Module Functions & `hep_combine::api` Facade Helpers
 // ============================================================================
 
 /// Load any supported workspace file (`.root` `RooWorkspace`, `.toml`, `.json`, or HS3 `.hs3`).
@@ -937,7 +937,7 @@ fn load_workspace(py: Python<'_>, path: &str, ws_name: Option<&str>) -> PyResult
     Ok(PyWorkspace { graph })
 }
 
-/// Run a maximum-likelihood fit via `combine_fit::api` and return a structured dict with provenance.
+/// Run a maximum-likelihood fit via `hep_combine::api` and return a structured dict with provenance.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (path, mass = "120", fixed = None, r_min = None, r_max = None, starts = 0, seed = 1, include_covariance = true))]
@@ -972,7 +972,7 @@ fn api_fit<'py>(
     json_str_to_py(py, &json_str)
 }
 
-/// Compute asymptotic CLs/Pmu upper limits via `combine_fit::api` and return a structured dict with provenance.
+/// Compute asymptotic CLs/Pmu upper limits via `hep_combine::api` and return a structured dict with provenance.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (path, mass = "120", cl = 0.95, qtilde = true, rule = "CLs", blind = false, expected_only = false, observed_only = false, signal_for_expected = 0.0, r_min = None))]
@@ -1012,7 +1012,7 @@ fn api_limits<'py>(
     json_str_to_py(py, &json_str)
 }
 
-/// Compute profile-likelihood discovery significance via `combine_fit::api` and return a structured dict with provenance.
+/// Compute profile-likelihood discovery significance via `hep_combine::api` and return a structured dict with provenance.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (path, mass = "120", expected = false, expect_signal = 1.0, uncapped = false, null_signal = 0.0, r_min = None))]
@@ -1093,9 +1093,9 @@ fn apply_rebin_map<'py>(
     rebinned_to_dict(py, &res)
 }
 
-/// Python bindings module `combine_fit`.
+/// Python bindings module `hep_combine`.
 #[pymodule]
-fn combine_fit(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn hep_combine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyModel>()?;
     m.add_class::<PyFitResult>()?;
     m.add_class::<PyWorkspace>()?;

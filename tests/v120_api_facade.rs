@@ -1,8 +1,8 @@
 //! v1.2.0 Integration Tests for:
-//! - Structured boundary error (`combine_fit::error::CombineError`) & typed `shapes.rs` errors
-//! - Pure-Rust FIPS 180-4 SHA-256 & deterministic `RunProvenance` (`combine_fit::provenance`)
-//! - Narrow, stable, `#[derive(Serialize)]` 12-function facade (`combine_fit::api`)
-//! - Native `--provenance` stamp, `combine-fit migrate`, and CI-verified README CLI recipes (`REV-UX-15`).
+//! - Structured boundary error (`hep_combine::error::CombineError`) & typed `shapes.rs` errors
+//! - Pure-Rust FIPS 180-4 SHA-256 & deterministic `RunProvenance` (`hep_combine::provenance`)
+//! - Narrow, stable, `#[derive(Serialize)]` 12-function facade (`hep_combine::api`)
+//! - Native `--provenance` stamp, `hep-combine migrate`, and CI-verified README CLI recipes (`REV-UX-15`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -13,25 +13,25 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 
-use combine_fit::api::{
+use hep_combine::api::{
     asymptotic_limits, diagnostics, envelope_scan, export_pyhf, fit, goodness_of_fit,
     hybrid_limits, impacts, load_binned, load_workspace, profile_scan, significance,
     to_json_pretty, ApiEnvelopeStrategy, ApiGofAlgorithm, ApiLimitRule, ApiTestStat, ApiToyMode,
     DiagnosticsConfig, EnvelopeConfig, FitOptions, GofConfig, HybridConfig, ImpactsConfig,
     LimitsConfig, ScanConfig, SignificanceConfig, WorkspaceLoadOptions, WorkspaceModel,
 };
-use combine_fit::datacard::{self, DatacardError};
-use combine_fit::error::CombineError;
-use combine_fit::hs3::import_pyhf_json;
-use combine_fit::provenance::{sha256_bytes, sha256_file, sha256_hex, RunProvenance, Sha256};
-use combine_fit::shapes;
+use hep_combine::datacard::{self, DatacardError};
+use hep_combine::error::CombineError;
+use hep_combine::hs3::import_pyhf_json;
+use hep_combine::provenance::{sha256_bytes, sha256_file, sha256_hex, RunProvenance, Sha256};
+use hep_combine::shapes;
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn scratch_dir(tag: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "combine_fit_v120_api_{tag}_{}_{n}",
+        "hep_combine_v120_api_{tag}_{}_{n}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -216,7 +216,7 @@ where
     let prov = val
         .get("provenance")
         .unwrap_or_else(|| panic!("missing provenance block on {expected_cmd}"));
-    assert_eq!(prov["crate_name"], "combine-fit");
+    assert_eq!(prov["crate_name"], "hep-combine");
     assert_eq!(prov["crate_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(prov["command"], expected_cmd);
     if let Some(sha) = expected_sha {
@@ -388,7 +388,7 @@ rate    3.0 9.0
     let opt_path = dir.join("opt_missing.txt");
     std::fs::write(&opt_path, missing_opt_card_text).unwrap();
     let card_opt = datacard::read(opt_path.to_str().unwrap()).unwrap();
-    let expanded_opt = shapes::expand(&card_opt, "120", &combine_fit::quiet)
+    let expanded_opt = shapes::expand(&card_opt, "120", &hep_combine::quiet)
         .expect("missing optional shapes file should fall back cleanly to counting");
     assert!(expanded_opt.is_none());
     let edges_opt = shapes::read_bin_edges(&card_opt, "120")
@@ -403,7 +403,7 @@ rate    3.0 9.0
     std::fs::write(&req_path, &missing_req_card_text).unwrap();
     let card_req = datacard::read(req_path.to_str().unwrap()).unwrap();
     assert!(
-        shapes::expand(&card_req, "120", &combine_fit::quiet).is_err(),
+        shapes::expand(&card_req, "120", &hep_combine::quiet).is_err(),
         "missing required shapes file must return Err"
     );
 
@@ -417,7 +417,7 @@ rate    3.0 9.0
     std::fs::write(&corrupt_card_path, &corrupt_card_text).unwrap();
     let card_corrupt = datacard::read(corrupt_card_path.to_str().unwrap()).unwrap();
     assert!(
-        shapes::expand(&card_corrupt, "120", &combine_fit::quiet).is_err(),
+        shapes::expand(&card_corrupt, "120", &hep_combine::quiet).is_err(),
         "corrupt ROOT file must NOT fall back to counting"
     );
     assert!(
@@ -429,7 +429,7 @@ rate    3.0 9.0
 }
 
 // ============================================================================
-// 3. All 12 `combine_fit::api` Functions End-to-End + Serde Round-Trip
+// 3. All 12 `hep_combine::api` Functions End-to-End + Serde Round-Trip
 // ============================================================================
 
 #[test]
@@ -705,7 +705,7 @@ fn all_12_api_facade_functions_end_to_end() {
 // ============================================================================
 
 fn run_cli(args: &[&str]) -> (String, String) {
-    let bin = env!("CARGO_BIN_EXE_combine-fit");
+    let bin = env!("CARGO_BIN_EXE_hep-combine");
     let output = Command::new(bin)
         .args(args)
         .output()
@@ -714,7 +714,7 @@ fn run_cli(args: &[&str]) -> (String, String) {
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
         output.status.success(),
-        "command `combine-fit {}` failed (status {:?})\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
+        "command `hep-combine {}` failed (status {:?})\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
         args.join(" "),
         output.status.code()
     );
