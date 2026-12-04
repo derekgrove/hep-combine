@@ -4,6 +4,8 @@
 
 Practical, self-contained recipes covering every major `hep-combine` workflow: native CLI, drop-in `combine`, parametric & `RooMultiPdf` discrete profiling, mega-scale & reinterpretation formats, Rust library API, and Python bindings.
 
+> **Ready-to-run synthetic datacards:** The repository also includes two 100% synthetic shape datacards in [`examples/`](../examples/README.md) — `examples/quick_demo/` (40 bins, fast in both `hep-combine` and official Combine for quick parity checks) and `examples/scale_500bin/` (500 bins / 545 parameters, demonstrating sub-second fits and impacts).
+
 ---
 
 ## 1. Counting Datacard: End-to-End Workflow

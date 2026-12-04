@@ -1,0 +1,29 @@
+# Synthetic 4-channel, 40-bin shape datacard for fast Combine parity checks.
+# Completely made-up toy physics model (no private analysis data).
+imax 4  number of channels
+jmax 3  number of backgrounds
+kmax *  number of nuisance parameters
+--------------------------------------------------------------------------------
+shapes * * shapes.root $CHANNEL/$PROCESS $CHANNEL/$PROCESS_$SYSTEMATIC
+--------------------------------------------------------------------------------
+bin          sr_low     sr_high    cr_bkg1    cr_bkg2   
+observation  645        480        1342       1470      
+--------------------------------------------------------------------------------
+bin            sr_low   sr_low   sr_low   sr_low   sr_high  sr_high  sr_high  sr_high  cr_bkg1  cr_bkg1  cr_bkg1  cr_bkg1  cr_bkg2  cr_bkg2  cr_bkg2  cr_bkg2 
+process        sig      bkg1     bkg2     bkg3     sig      bkg1     bkg2     bkg3     sig      bkg1     bkg2     bkg3     sig      bkg1     bkg2     bkg3    
+process        0        1        2        3        0        1        2        3        0        1        2        3        0        1        2        3       
+rate           29.84    317.75   213.98   82.44    44.50    193.19   191.92   72.52    1.31     967.41   267.47   125.83   1.00     171.06   1183.88  106.79  
+--------------------------------------------------------------------------------
+lumi           lnN    1.018    1.018    1.018    1.018    1.018    1.018    1.018    1.018    1.018    1.018    1.018    1.018    1.018    1.018    1.018    1.018   
+lep_id         lnN    1.025    1.025    1.025    1.025    1.025    1.025    1.025    1.025    1.020    1.020    1.020    1.020    1.020    1.020    1.020    1.020   
+trig_eff       lnN    0.985/1.015 0.985/1.015 0.985/1.015 0.985/1.015 0.985/1.015 0.985/1.015 0.985/1.015 0.985/1.015 0.985/1.015 0.985/1.015 0.985/1.015 0.985/1.015 0.985/1.015 0.985/1.015 0.985/1.015 0.985/1.015
+btag_sf        lnN    0.96/1.05 -        0.97/1.04 -        0.96/1.05 0.95/1.06 0.97/1.04 -        0.96/1.05 -        0.97/1.04 -        0.96/1.05 -        0.97/1.04 -       
+sig_theory     lnN    0.93/1.08 -        -        -        0.93/1.08 -        -        -        0.93/1.08 -        -        -        0.93/1.08 -        -        -       
+bkg3_norm      lnN    -        -        -        1.20     -        -        -        1.20     -        -        -        1.20     -        -        -        1.20    
+jes_shape      shape  1.0      1.0      1.0      1.0      1.0      1.0      1.0      1.0      1.0      1.0      1.0      1.0      1.0      1.0      1.0      1.0     
+--------------------------------------------------------------------------------
+sf_bkg1  rateParam  *  bkg1  1.0  [0.2,3.0]
+sf_bkg2  rateParam  *  bkg2  1.0  [0.2,3.0]
+* autoMCStats 10 0 1
+exp    group = lumi lep_id trig_eff btag_sf jes_shape
+theory group = sig_theory bkg3_norm

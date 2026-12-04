@@ -153,6 +153,7 @@ Full guides, CLI flags, Boost compatibility details, validation numbers, and cop
 |---|---|
 | [Documentation Hub](https://gitlab.cern.ch/dgrove/hep-combine/-/blob/main/docs/README.md) | Overview, reading paths, build features, and version notes |
 | [Examples & Cookbook](https://gitlab.cern.ch/dgrove/hep-combine/-/blob/main/docs/EXAMPLES.md) | End-to-end counting card, drop-in `combine`, `RooMultiPdf` TOML/ROOT, Krylov/HS3/`pyhf`/SLv2, Rust & Python recipes |
+| [Synthetic Benchmark Datacards (`examples/`)](https://gitlab.cern.ch/dgrove/hep-combine/-/blob/main/examples/README.md) | Two ready-to-run synthetic shape datacards (`quick_demo` 40-bin parity check & `scale_500bin` 500-bin / 545-parameter benchmark) |
 | [CLI Reference](https://gitlab.cern.ch/dgrove/hep-combine/-/blob/main/docs/CLI_REFERENCE.md) | All 40 native subcommands, `groups.toml`, Boost `program_options` parsing rules, `--X-rtd`, ranges, and ROOT output schemas |
 | [Statistical Methods](https://gitlab.cern.ch/dgrove/hep-combine/-/blob/main/docs/STATISTICAL_METHODS.md) | Likelihood math, `autoMCStats`/BB-lite, datacard precedence, `HybridNew`, HMC, `RooMultiPdf`, Krylov/RABBIT, HS3/`pyhf`, physics models |
 | [Migrating from Combine](https://gitlab.cern.ch/dgrove/hep-combine/-/blob/main/docs/MIGRATION_FROM_COMBINE.md) | Side-by-side command & flag translation, `--quirks strict\|safe\|list` registry, `--provenance`, and performance tips |
