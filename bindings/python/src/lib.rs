@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Python bindings for `hep-combine` built with PyO3 `0.30.1`.
 //!
 //! Kept in a standalone package (`bindings/python/`) so the core `hep-combine` crate remains
@@ -148,7 +149,7 @@ fn rebinned_to_dict<'py>(py: Python<'py>, hist: &RebinnedHistogram) -> PyResult<
 // ============================================================================
 
 /// Result of a maximum-likelihood fit returned by `Model.fit` or `Workspace.parametric_fit`.
-#[pyclass(name = "FitResult")]
+#[pyclass(name = "FitResult", module = "hep_combine")]
 #[derive(Clone)]
 pub struct PyFitResult {
     inner: FitResult,
@@ -280,7 +281,7 @@ impl PyFitResult {
 // ============================================================================
 
 /// A CMS Combine datacard and compiled statistical likelihood model.
-#[pyclass(name = "Model")]
+#[pyclass(name = "Model", module = "hep_combine")]
 #[derive(Clone)]
 pub struct PyModel {
     inner: BinnedModel,
@@ -650,7 +651,7 @@ impl PyModel {
 
 /// A parametric / `RooMultiPdf` statistical workspace loaded from binary ROOT `.root`,
 /// declarative `.toml`/`.json`, or HS3 `v0.2` `.hs3` JSON.
-#[pyclass(name = "Workspace")]
+#[pyclass(name = "Workspace", module = "hep_combine")]
 #[derive(Clone)]
 pub struct PyWorkspace {
     graph: RooWorkspaceGraph,
@@ -1093,9 +1094,9 @@ fn apply_rebin_map<'py>(
     rebinned_to_dict(py, &res)
 }
 
-/// Python bindings module `hep_combine`.
+/// Native PyO3 extension module `_hep_combine` re-exported by `hep_combine`.
 #[pymodule]
-fn hep_combine(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn _hep_combine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyModel>()?;
     m.add_class::<PyFitResult>()?;
     m.add_class::<PyWorkspace>()?;

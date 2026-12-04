@@ -393,7 +393,13 @@ fn main() -> Result<(), String> {
 
 ### Native PyO3 Python bindings (`bindings/python/`)
 
-Build and install into a Python `>= 3.9` environment using `maturin`:
+Install pre-built `abi3` wheels from PyPI (Python `>= 3.9`, zero Python runtime dependencies):
+
+```sh
+pip install hep-combine
+```
+
+Or build from source in `bindings/python/` using `maturin`:
 
 ```sh
 cd bindings/python

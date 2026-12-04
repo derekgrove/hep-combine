@@ -1,0 +1,43 @@
+"""Pure-Rust CMS Combine statistical analysis and combination engine for Python.
+
+Wraps the Rust ``hep-combine`` engine via PyO3 (``abi3``) with zero ROOT, CMSSW, or third-party
+Python runtime dependencies. Every compute-heavy method releases the Python GIL so Rayon thread
+pools run unblocked, and structured Rust errors map cleanly to native Python exceptions
+(``OSError``, ``ValueError``, ``NotImplementedError``, ``RuntimeError``).
+"""
+
+from __future__ import annotations
+
+from ._hep_combine import (
+    FitResult,
+    Model,
+    PyFitResult,
+    PyModel,
+    PyWorkspace,
+    Workspace,
+    __version__,
+    api_fit,
+    api_limits,
+    api_significance,
+    apply_rebin_map,
+    auto_rebin,
+    load_workspace,
+    provenance_sha256,
+)
+
+__all__ = [
+    "FitResult",
+    "Model",
+    "PyFitResult",
+    "PyModel",
+    "PyWorkspace",
+    "Workspace",
+    "__version__",
+    "api_fit",
+    "api_limits",
+    "api_significance",
+    "apply_rebin_map",
+    "auto_rebin",
+    "load_workspace",
+    "provenance_sha256",
+]

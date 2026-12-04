@@ -7,7 +7,7 @@ test:
     # Full unit, integration, and doc test suites.
     - cargo test --all-targets --locked
     - cargo test --doc --locked
-    # Explicit v1.0.1 hardening & v1.1.0 unification / oracle property-test tiers.
+    # Explicit v1.0.1 hardening & v1.1.0 / v1.2.0 unification and oracle property-test tiers.
     - cargo test --locked --test hardening_core --test hardening_discrete --test hardening_parametric --test hardening_inputs --test hardening_cli_plots
     - cargo test --locked --test v110_likelihood --test v110_quirks_cli --test v110_cms_workspaces --test v110_perf_adjoint --test v110_oracle_tiers
     - cargo test --locked --test v120_cli_split --test v120_api_facade --test v120_gamma_bb_scans --test v120_hybrid_crn --test v120_cms_pdfs_tail
@@ -15,3 +15,15 @@ test:
     # The plots are an optional feature: the library, the command and the tests build and pass without it.
     - cargo check --no-default-features --all-targets --locked
     - cargo test --no-default-features --lib --bins --locked
+
+# Build the Python abi3 wheel with maturin and run its unittest suite.
+python:
+  image: registry.cern.ch/docker.io/library/rust:1.91
+  script:
+    - apt-get update -qq && apt-get install -y -qq python3-pip > /dev/null
+    - export PIP_BREAK_SYSTEM_PACKAGES=1 PIP_ROOT_USER_ACTION=ignore
+    - pip install --quiet maturin==1.15.0
+    - cargo clippy --manifest-path bindings/python/Cargo.toml --locked -- -D warnings
+    - maturin build --release --locked --out bindings/python/dist -m bindings/python/Cargo.toml
+    - pip install --quiet bindings/python/dist/*.whl
+    - python3 -m unittest discover -v bindings/python/tests

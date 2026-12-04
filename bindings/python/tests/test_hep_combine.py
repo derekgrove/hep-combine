@@ -1,0 +1,433 @@
+"""End-to-end test suite for the native Rust/PyO3 ``hep_combine`` package.
+
+Uses only the Python standard library (``unittest``, ``concurrent.futures``, ``json``,
+``hashlib``, ``tempfile``) so CI can validate every built wheel with zero external packages.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import hashlib
+import json
+import os
+import tempfile
+import unittest
+
+import hep_combine
+
+
+CLEAN_CARD = """\
+imax 2
+jmax 1
+kmax *
+---
+bin          sr1   sr2
+observation  42    18
+---
+bin          sr1   sr1   sr2   sr2
+process      sig   bkg   sig   bkg
+process      0     1     0     1
+rate         12.0  25.0  6.0   11.0
+---
+lumi         lnN   1.025     1.025     1.025     1.025
+jes          lnN   0.95/1.06 0.96/1.05 0.94/1.07 0.97/1.04
+bkg_norm     lnN   -         1.12      -         1.10
+tiny_syst    lnN   1.001     1.001     1.001     1.001
+syst group = lumi jes bkg_norm tiny_syst
+"""
+
+MULTIPDF_WS_TOML = """\
+[workspace]
+name = "hgg_py_test"
+title = "Minimal Diphoton RooMultiPdf Test"
+
+[[observable]]
+name = "mgg"
+min = 105.0
+max = 160.0
+bins = 13
+
+[[parameter]]
+name = "r"
+initial = 1.0
+bounds = [-2.0, 6.0]
+poi = true
+
+[[parameter]]
+name = "mu_h"
+initial = 125.0
+bounds = [120.0, 130.0]
+const = true
+
+[[parameter]]
+name = "sigma_h"
+initial = 2.0
+bounds = [0.5, 5.0]
+const = true
+
+[[parameter]]
+name = "nsig_unit"
+initial = 25.0
+bounds = [0.0, 1000.0]
+const = true
+
+[[parameter]]
+name = "nbkg"
+initial = 400.0
+bounds = [10.0, 5000.0]
+
+[[parameter]]
+name = "lam_exp"
+initial = -0.03
+bounds = [-0.2, -0.001]
+
+[[parameter]]
+name = "alpha_pow"
+initial = -3.5
+bounds = [-12.0, -0.1]
+
+[[formula]]
+name = "nsig"
+expr = "r * nsig_unit"
+
+[[category]]
+name = "pdf_index"
+states = ["exp", "pow"]
+index = 0
+
+[[pdf]]
+name = "sig_gaus"
+kind = "gaussian"
+x = "mgg"
+mean = "mu_h"
+sigma = "sigma_h"
+
+[[pdf]]
+name = "bkg_exp"
+kind = "exponential"
+x = "mgg"
+lambda = "lam_exp"
+
+[[pdf]]
+name = "bkg_pow"
+kind = "power_law"
+x = "mgg"
+alpha = "alpha_pow"
+
+[[pdf]]
+name = "bkg_multipdf"
+kind = "multi_pdf"
+cat = "pdf_index"
+pdfs = ["bkg_exp", "bkg_pow"]
+correction = 0.5
+
+[[pdf]]
+name = "sig_ext"
+kind = "extend"
+pdf = "sig_gaus"
+norm = "nsig"
+
+[[pdf]]
+name = "bkg_ext"
+kind = "extend"
+pdf = "bkg_multipdf"
+norm = "nbkg"
+
+[[pdf]]
+name = "model_s"
+kind = "add"
+pdfs = ["sig_ext", "bkg_ext"]
+
+[[data_hist]]
+name = "data_obs"
+observables = ["mgg"]
+edges = [105.0, 110.0, 115.0, 120.0, 122.5, 125.0, 127.5, 130.0, 135.0, 140.0, 145.0, 150.0, 155.0, 160.0]
+counts = [58.0, 49.0, 42.0, 21.0, 26.0, 29.0, 22.0, 27.0, 24.0, 20.0, 17.0, 14.0, 12.0]
+"""
+
+SIMPLE_WS_TOML = """\
+[workspace]
+name = "simple_py_test"
+
+[[observable]]
+name = "x"
+min = 100.0
+max = 160.0
+bins = 12
+
+[[parameter]]
+name = "r"
+initial = 1.0
+bounds = [0.0, 10.0]
+poi = true
+
+[[parameter]]
+name = "mu"
+initial = 125.0
+bounds = [120.0, 130.0]
+const = true
+
+[[parameter]]
+name = "sigma"
+initial = 2.0
+bounds = [0.5, 5.0]
+const = true
+
+[[parameter]]
+name = "lam"
+initial = -0.03
+bounds = [-0.2, -0.001]
+
+[[parameter]]
+name = "nsig_unit"
+initial = 20.0
+bounds = [0.0, 1000.0]
+const = true
+
+[[parameter]]
+name = "nbkg"
+initial = 200.0
+bounds = [10.0, 2000.0]
+
+[[formula]]
+name = "nsig"
+expr = "r * nsig_unit"
+
+[[pdf]]
+name = "sig_gaus"
+kind = "gaussian"
+x = "x"
+mean = "mu"
+sigma = "sigma"
+
+[[pdf]]
+name = "bkg_exp"
+kind = "exponential"
+x = "x"
+lambda = "lam"
+
+[[pdf]]
+name = "sig_ext"
+kind = "extend"
+pdf = "sig_gaus"
+norm = "nsig"
+
+[[pdf]]
+name = "bkg_ext"
+kind = "extend"
+pdf = "bkg_exp"
+norm = "nbkg"
+
+[[pdf]]
+name = "model_s"
+kind = "add"
+pdfs = ["sig_ext", "bkg_ext"]
+
+[[data_hist]]
+name = "data_obs"
+observables = ["x"]
+edges = [100.0, 105.0, 110.0, 115.0, 120.0, 125.0, 130.0, 135.0, 140.0, 145.0, 150.0, 155.0, 160.0]
+counts = [30.0, 26.0, 23.0, 20.0, 24.0, 26.0, 18.0, 15.0, 13.0, 11.0, 10.0, 9.0]
+"""
+
+
+class TestModuleMetadata(unittest.TestCase):
+    def test_version_and_exports(self) -> None:
+        self.assertIsInstance(hep_combine.__version__, str)
+        self.assertRegex(hep_combine.__version__, r"^\d+\.\d+\.\d+")
+        self.assertIs(hep_combine.PyModel, hep_combine.Model)
+        self.assertIs(hep_combine.PyFitResult, hep_combine.FitResult)
+        self.assertIs(hep_combine.PyWorkspace, hep_combine.Workspace)
+        self.assertEqual(hep_combine.Model.__module__, "hep_combine")
+        self.assertEqual(hep_combine.FitResult.__module__, "hep_combine")
+        self.assertEqual(hep_combine.Workspace.__module__, "hep_combine")
+
+
+class TestBinnedModel(unittest.TestCase):
+    def setUp(self) -> None:
+        self.model = hep_combine.Model.from_text(CLEAN_CARD, name="clean.txt")
+
+    def test_metadata_exports_and_html(self) -> None:
+        self.assertEqual(self.model.pois, ["r"])
+        self.assertEqual(self.model.bins, ["sr1", "sr2"])
+        self.assertIn("r", self.model.names)
+        self.assertIn("lumi", self.model.names)
+        expected_sha = hashlib.sha256(CLEAN_CARD.encode("utf-8")).hexdigest()
+        self.assertEqual(self.model.sha256, expected_sha)
+        self.assertIn("clean.txt", self.model.summary())
+        self.assertIn("2 bins", self.model.summary())
+        self.assertIn("Model(", repr(self.model))
+
+        csv_text = self.model.to_csv()
+        self.assertIn("sr1", csv_text)
+        records = json.loads(self.model.to_records_json())
+        self.assertEqual(len(records), 4)
+
+        html = self.model.datacard_html("Unit Test Card")
+        self.assertIn("<!DOCTYPE html>", html)
+        self.assertIn("Unit Test Card", html)
+
+    def test_fit_limits_significance_impacts_scan_and_singles(self) -> None:
+        fit = self.model.fit()
+        self.assertTrue(fit.converged)
+        self.assertGreaterEqual(fit.seconds, 0.0)
+        self.assertEqual(len(fit.names), len(fit.values))
+        self.assertEqual(len(fit.names), len(fit.errors))
+        self.assertEqual(len(fit.covariance), len(fit.names))
+        self.assertIn("FitResult(", repr(fit))
+        self.assertIn("r", fit.table())
+        self.assertIn("<!DOCTYPE html>", fit.covariance_html("Cov"))
+
+        fit_dict = fit.to_dict()
+        self.assertTrue(fit_dict["converged"])
+        self.assertIn("r", fit_dict["params"])
+        self.assertGreater(fit_dict["params"]["r"]["value"], 0.5)
+
+        b_only = self.model.fit(fixed={"r": 0.0})
+        self.assertTrue(b_only.converged)
+        self.assertNotIn("r", b_only.names)
+        self.assertGreater(b_only.nll, fit.nll)
+
+        lim = self.model.limits(cl=0.95, qtilde=True, rule="CLs", blind=False)
+        self.assertGreater(lim["obs"], 0.0)
+        self.assertLess(lim["exp-2"], lim["exp-1"])
+        self.assertLess(lim["exp-1"], lim["exp0"])
+        self.assertLess(lim["exp0"], lim["exp+1"])
+        self.assertLess(lim["exp+1"], lim["exp+2"])
+
+        lim_blind = self.model.limits(rule="Pmu", blind=True)
+        self.assertIsNone(lim_blind["obs"])
+        self.assertGreater(lim_blind["exp0"], 0.0)
+
+        sig_obs = self.model.significance()
+        self.assertGreater(sig_obs["significance"], 1.5)
+        self.assertGreater(sig_obs["q0"], 0.0)
+        self.assertLess(sig_obs["pvalue"], 0.1)
+
+        sig_exp = self.model.significance(expected=True, expect_signal=1.0, uncapped=True)
+        self.assertGreater(sig_exp["significance"], 1.0)
+
+        imp = self.model.impacts()
+        self.assertEqual(imp["poi"], "r")
+        self.assertEqual(len(imp["poi_fit"]), 3)
+        self.assertGreaterEqual(len(imp["params"]), 3)
+
+        scan = self.model.profile_scan(points=9, r_min=0.0, r_max=3.0)
+        self.assertEqual(scan["poi"], "r")
+        self.assertEqual(len(scan["points"]), 9)
+
+        singles = self.model.multidim_singles(do_95=True)
+        self.assertTrue(singles["converged"])
+        self.assertEqual(len(singles["intervals"]), 1)
+        self.assertIsNotNone(singles["intervals"][0]["interval_95"])
+
+    def test_prune(self) -> None:
+        pruned, summary = self.model.prune(min_lnn_effect=0.005)
+        self.assertNotIn("tiny_syst", pruned.names)
+        self.assertIn("lumi", pruned.names)
+        self.assertIsInstance(summary, str)
+
+    def test_gil_released_parallel_fits(self) -> None:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda _: self.model.fit().nll, range(8)))
+        self.assertEqual(len(results), 8)
+        for val in results:
+            self.assertAlmostEqual(val, results[0], places=12)
+
+    def test_error_mapping(self) -> None:
+        with self.assertRaises(OSError):
+            hep_combine.Model.load("/nonexistent/path/to/card.txt")
+        with self.assertRaises(ValueError):
+            self.model.fit(fixed={"does_not_exist": 1.0})
+        with self.assertRaises(ValueError):
+            self.model.fit(fixed={"r": float("nan")})
+        with self.assertRaises(ValueError):
+            self.model.limits(rule="invalid_rule")
+
+
+class TestApiFacadeAndProvenance(unittest.TestCase):
+    def test_disk_card_api_helpers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            card_path = os.path.join(tmp, "card.txt")
+            with open(card_path, "w", encoding="utf-8") as fh:
+                fh.write(CLEAN_CARD)
+
+            sha = hep_combine.provenance_sha256(card_path)
+            self.assertEqual(sha, hashlib.sha256(CLEAN_CARD.encode("utf-8")).hexdigest())
+
+            loaded = hep_combine.Model.load(card_path, mass="125")
+            self.assertEqual(loaded.sha256, sha)
+
+            fit_res = hep_combine.api_fit(card_path, mass="125")
+            self.assertTrue(fit_res["converged"])
+            self.assertEqual(fit_res["provenance"]["input_sha256"], sha)
+            self.assertEqual(fit_res["provenance"]["crate_version"], hep_combine.__version__)
+
+            lim_res = hep_combine.api_limits(card_path, mass="125", blind=True)
+            self.assertIsNone(lim_res["observed"])
+            self.assertGreater(lim_res["expected"]["median"], 0.0)
+            self.assertEqual(lim_res["provenance"]["input_sha256"], sha)
+
+            sig_res = hep_combine.api_significance(card_path, mass="125", expected=True)
+            self.assertGreater(sig_res["significance"], 1.0)
+            self.assertEqual(sig_res["provenance"]["input_sha256"], sha)
+
+
+class TestWorkspacesAndAutoRebin(unittest.TestCase):
+    def test_multipdf_workspace_workflows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_path = os.path.join(tmp, "hgg_multipdf.toml")
+            with open(ws_path, "w", encoding="utf-8") as fh:
+                fh.write(MULTIPDF_WS_TOML)
+
+            ws = hep_combine.load_workspace(ws_path)
+            self.assertIn("Workspace(", repr(ws))
+            self.assertIn("hgg_py_test", ws.summarize())
+
+            hs3 = json.loads(ws.export_hs3_json())
+            self.assertIn("metadata", hs3)
+
+            fit = ws.parametric_fit()
+            self.assertTrue(fit.converged)
+
+            env = ws.envelope_scan(n_points=7, min_val=-1.0, max_val=4.0, strategy="bnb")
+            self.assertEqual(env["poi"], "r")
+            self.assertEqual(len(env["points"]), 7)
+            self.assertIsNotNone(env["interval_68"])
+
+            bias = ws.bias_study(n_toys=4, injected_signals=[0.0], fit_fixed_combos=False, seed=7)
+            self.assertEqual(bias["poi"], "r")
+            self.assertGreaterEqual(len(bias["cells"]), 2)
+            self.assertIsInstance(bias["summary_table"], str)
+
+    def test_non_multipdf_envelope_raises_not_implemented(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_path = os.path.join(tmp, "simple.toml")
+            with open(ws_path, "w", encoding="utf-8") as fh:
+                fh.write(SIMPLE_WS_TOML)
+
+            ws = hep_combine.Workspace.load_workspace(ws_path)
+            fit = ws.parametric_fit()
+            self.assertTrue(fit.converged)
+
+            with self.assertRaises(NotImplementedError):
+                ws.envelope_scan(n_points=5)
+
+    def test_auto_rebin_and_apply_map(self) -> None:
+        edges = [0.0, 10.0, 20.0, 30.0, 40.0, 50.0]
+        bkg = [50.0, 40.0, 20.0, 4.0, 1.0]
+        bkg_w2 = [50.0, 40.0, 20.0, 4.0, 1.0]
+
+        res = hep_combine.auto_rebin(edges, bkg, bkg_w2, min_yield=5.0, max_rel_err=0.25)
+        self.assertLess(res["n_bins"], len(bkg))
+        self.assertAlmostEqual(sum(res["counts"]), sum(bkg), places=12)
+
+        sig = [2.0, 3.0, 5.0, 6.0, 4.0]
+        sig_w2 = [0.4, 0.6, 1.0, 1.2, 0.8]
+        sig_res = hep_combine.apply_rebin_map(edges, sig, sig_w2, res["merge_map"])
+        self.assertEqual(sig_res["n_bins"], res["n_bins"])
+        self.assertAlmostEqual(sum(sig_res["counts"]), sum(sig), places=12)
+
+
+if __name__ == "__main__":
+    unittest.main()

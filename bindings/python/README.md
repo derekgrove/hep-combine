@@ -1,62 +1,61 @@
-# `hep-combine` Python Bindings
+# hep-combine (Python)
 
-Native Python bindings (`hep_combine`) for the pure-Rust [`hep-combine`](../../README.md) statistical fitting engine, built with [PyO3](https://pyo3.rs/) and [maturin](https://www.maturin.rs/).
+Native Python bindings (`hep_combine`) for the pure safe Rust [`hep-combine`](https://gitlab.cern.ch/dgrove/hep-combine) CMS Combine statistical analysis and combination engine — with **zero ROOT, CMSSW, or third-party Python runtime dependencies**.
 
-Keeping these bindings in `bindings/python/` preserves `#![forbid(unsafe_code)]` across the entire core Rust crate while giving Python/Jupyter/CMS analysis workflows direct, GIL-released access to Rust likelihoods, asymptotic limits, impacts, `MultiDimFit`, parametric/unbinned fits, `RooMultiPdf` discrete envelopes, bias studies, `AutoRebin`, and zero-CDN offline HTML5 reports.
+- **Exact CMS Combine likelihood:** Reads text datacards, ROOT shape histograms, and binary `RooWorkspace` files directly via [`hep-root`](https://crates.io/crates/hep-root) (`v10.3.1` / `v11.1.0` parity).
+- **GIL-free multi-core Rust:** Every compute-heavy method (`fit`, `limits`, `significance`, `impacts`, `profile_scan`, `multidim_singles`, `parametric_fit`, `envelope_scan`, `bias_study`) releases the Python GIL while Rayon optimizes across CPU cores.
+- **Typed API & provenance:** One-shot `api_fit`, `api_limits`, and `api_significance` helpers stamp FIPS 180-4 SHA-256 input digests and crate versions into returned dicts, and structured Rust errors map directly to Python `OSError`, `ValueError`, `NotImplementedError`, and `RuntimeError`.
+- **Full PEP 561 type annotations:** Ships `py.typed` and `__init__.pyi` stubs for IDE autocompletion and `mypy` / `pyright`.
 
-## Build & Install
+## Installation
 
-Requires Rust `>= 1.91`, Python `>= 3.9`, and `maturin`:
+```bash
+pip install hep-combine
+```
+
+Requires Python 3.9 or later with zero external Python dependencies. Pre-built `abi3` wheels are published for Linux (`manylinux_2_28` `x86_64` and `aarch64`) and macOS (`universal2`).
+
+To build from source (requires Rust `>= 1.91` and `maturin`):
 
 ```bash
 cd bindings/python
-python3 -m venv .venv
-source .venv/bin/activate
 pip install maturin
 maturin develop --release
 ```
 
-To build a wheel for distribution:
+## Quick Start
 
-```bash
-cd bindings/python
-maturin build --release
-```
-
-## Quickstart
-
-### Datacards (`Model` & `FitResult`)
+### Datacards (`Model`, `FitResult`, and Provenance Helpers)
 
 ```python
 import hep_combine
 
+# One-shot helpers returning structured dicts with SHA-256 provenance
+fit_summary = hep_combine.api_fit("card.txt", mass="125")
+lim_summary = hep_combine.api_limits("card.txt", mass="125", blind=True)
+sig_summary = hep_combine.api_significance("card.txt", mass="125", expected=True)
+
+# Reusable compiled model (or load from a string with Model.from_text(...))
 model = hep_combine.Model.load("card.txt", mass="125")
 print(model.summary())
-print("POIs:", model.pois, "Bins:", model.bins)
 
-# Maximum-likelihood fit (releases the GIL while Rust optimizes)
 fit = model.fit()
 print(fit.converged, fit.nll, fit.edm)
-print(fit.to_dict()["params"])
+print(fit.table())
 
-# Asymptotic CLs upper limits (blinded pre-fit Asimov)
 lim = model.limits(cl=0.95, qtilde=True, rule="CLs", blind=True)
-print("Median expected limit:", lim["exp0"])
-
-# Discovery significance & exact profile-likelihood impacts
-sig = model.significance(uncapped=False, expected=True)
+sig = model.significance(expected=True)
 imp = model.impacts()
+scan = model.profile_scan(points=25)
 singles = model.multidim_singles(do_95=True)
 
-# Offline zero-CDN HTML5 inspection & tidy DataFrame export
+# Standalone offline HTML5 reports & uncertainty pruning
 with open("datacard.html", "w") as f:
-    f.write(model.datacard_html("My Analysis Datacard"))
+    f.write(model.datacard_html("Analysis Datacard"))
 with open("covariance.html", "w") as f:
     f.write(fit.covariance_html("Post-Fit Covariance"))
 
-# Prune negligible (<0.5%) lnN systematics
 pruned_model, report = model.prune(min_lnn_effect=0.005)
-print(report)
 ```
 
 ### Parametric & `RooMultiPdf` Workspaces (`Workspace`)
@@ -64,17 +63,15 @@ print(report)
 ```python
 import hep_combine
 
-ws = hep_combine.load_workspace("workspace.root")  # also supports .toml, .json, .hs3
+# Reads binary .root RooWorkspace, declarative .toml/.json, or HS3 v0.2 JSON
+ws = hep_combine.load_workspace("workspace.root")
 print(ws.summarize())
 
-# Lossless HS3 v0.2 JSON export
 hs3_json = ws.export_hs3_json()
-
-# Unbinned / binned parametric fit
 fit = ws.parametric_fit()
 print(fit.table())
 
-# Discrete-profiling envelope scan & bias study (for RooMultiPdf workspaces)
+# RooMultiPdf discrete-profiling envelope scan (+ Laplace-BMA) & M x M bias study
 env = ws.envelope_scan(n_points=25, strategy="auto")
 print("68% envelope interval:", env["interval_68"])
 
@@ -92,5 +89,24 @@ bkg = [50.0, 40.0, 20.0, 4.0, 1.0]
 bkg_w2 = [50.0, 40.0, 20.0, 4.0, 1.0]
 
 rebinned = hep_combine.auto_rebin(edges, bkg, bkg_w2, min_yield=5.0, max_rel_err=0.25)
-sig_rebinned = hep_combine.apply_rebin_map(edges, [2.0, 3.0, 5.0, 6.0, 4.0], [0.4, 0.6, 1.0, 1.2, 0.8], rebinned["merge_map"])
+sig_rebinned = hep_combine.apply_rebin_map(
+    edges,
+    [2.0, 3.0, 5.0, 6.0, 4.0],
+    [0.4, 0.6, 1.0, 1.2, 0.8],
+    rebinned["merge_map"],
+)
 ```
+
+## Documentation & CLI
+
+Full documentation, statistical method notes, validation comparisons, and CLI workflows (including the drop-in `combine` binary on [`crates.io`](https://crates.io/crates/hep-combine)) live in the repository [`docs/`](https://gitlab.cern.ch/dgrove/hep-combine/-/blob/main/docs/README.md).
+
+## References
+
+- CMS Collaboration, *The CMS statistical analysis and combination tool: COMBINE*, Comput. Softw. Big Sci. 8 (2024) 19 (`arXiv:2404.06614`). <https://cms-analysis.github.io/HiggsAnalysis-CombinedLimit/>
+- G. Cowan, K. Cranmer, E. Gross, O. Vitells, *Asymptotic formulae for likelihood-based tests of new physics*, Eur. Phys. J. C 71 (2011) 1554 (`arXiv:1007.1727`).
+- P. D. Dauncey, M. Kenzie, N. Wardle, G. J. Davies, *Handling uncertainties in background shapes: the discrete profiling method*, JINST 10 (2015) P04015 (`arXiv:1408.6865`).
+- R. Barlow, C. Beeston, *Fitting using finite Monte Carlo samples*, Comput. Phys. Commun. 77 (1993) 219; J. S. Conway (`arXiv:1103.0354`).
+- L. Heinrich, M. Feickert, G. Stark, K. Cranmer, *pyhf*, JOSS 6 (2021) 2823; HEP Statistics Serialization Standard (HS3).
+
+CMS Combine (HiggsAnalysis-CombinedLimit), CombineHarvester, RooFit/ROOT, and pyhf are independently developed open-source HEP tools; their behaviour was learned from their documentation, public sources, and by running them, with no source text copied here. Source: <https://gitlab.cern.ch/dgrove/hep-combine>. Licensed under the MIT license.

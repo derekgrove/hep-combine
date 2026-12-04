@@ -104,7 +104,11 @@ For datacards with ROOT shapes on disk, load with `hep_combine::api::load_binned
 
 ## 4. Python bindings & reference
 
-Native PyO3 bindings (`bindings/python/`, built with `maturin develop --release`) expose GIL-released Rust fits, limits, impacts, scans, `RooMultiPdf` envelopes, bias studies, HTML5 reports, and `auto_rebin`:
+Native PyO3 `abi3` bindings (`hep-combine` on PyPI, built from `bindings/python/` with zero Python runtime dependencies) expose GIL-released Rust fits, limits, impacts, scans, `RooMultiPdf` envelopes, bias studies, HTML5 reports, and `auto_rebin`:
+
+```sh
+pip install hep-combine
+```
 
 ```python
 import hep_combine
