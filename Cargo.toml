@@ -20,7 +20,7 @@ rayon = "1"
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
 nalgebra = { version = "0.35", default-features = false, features = ["std"] }
 resvg = { version = "0.45", default-features = false, features = ["text"], optional = true }
-serde = "1"
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 statrs = { version = "0.19", default-features = false, features = ["std"] }
 svg2pdf = { version = "0.13", default-features = false, features = ["text"], optional = true }

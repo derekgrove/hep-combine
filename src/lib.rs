@@ -21,6 +21,7 @@
 //! - [`root_math`]: ROOT's Poisson errors of a histogram bin, as Combine's data graphs take them.
 #![forbid(unsafe_code)]
 
+pub mod api;
 pub mod bayesian;
 pub mod cards;
 pub mod ccc;
@@ -28,6 +29,7 @@ pub mod combine_cli;
 pub mod datacard;
 pub mod diagnostics;
 pub mod discrete;
+pub mod error;
 pub mod exotic_pdfs;
 pub mod fast_scan;
 pub mod fit;
@@ -51,6 +53,7 @@ pub mod physics_model;
 #[cfg(feature = "plots")]
 pub mod plots;
 pub mod postfit_shapes;
+pub mod provenance;
 pub mod pulls;
 pub mod pyfmt;
 pub mod quirks;
