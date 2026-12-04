@@ -1478,62 +1478,7 @@ fn validate_component_params(comp: &ParamComponent, n_model_params: usize) -> Re
 /// Whether `pdf`'s normalization integral $Z(\theta)$ is independent of per-event coordinates `x`
 /// and satisfies `eval_norm(x) == eval_unnorm(x) / integral(domain)`.
 fn pdf_has_constant_norm(pdf: &Pdf, domain_len: usize) -> bool {
-    match pdf {
-        Pdf::Add(_) | Pdf::ParametricShapeBin(_) => false,
-        Pdf::Prod(p) => {
-            p.factors.iter().all(|f| {
-                f.conditional_obs.is_none() && pdf_has_constant_norm(&f.pdf, domain_len)
-            })
-        }
-        Pdf::Generic(p) => {
-            // GenericPdf integrates over all its observables in `integral_and_grad`; safe when all
-            // referenced observables lie inside `domain` and no ParamRef depends on observables.
-            let no_param_obs = p.bindings.iter().all(|b| match b {
-                crate::pdfs::GenericArg::Obs(oi) => *oi < domain_len,
-                crate::pdfs::GenericArg::Param(r) => !param_ref_uses_obs(r),
-            });
-            no_param_obs
-        }
-        Pdf::Hist(_) => true,
-        // All 1D analytic leaves have constant norm iff none of their parameters depend on an observable.
-        Pdf::Gaussian(p) => !param_ref_uses_obs(&p.mean) && !param_ref_uses_obs(&p.sigma),
-        Pdf::CrystalBall(p) => {
-            !param_ref_uses_obs(&p.mean)
-                && !param_ref_uses_obs(&p.sigma)
-                && !param_ref_uses_obs(&p.alpha)
-                && !param_ref_uses_obs(&p.n)
-        }
-        Pdf::DoubleCrystalBall(p) => {
-            !param_ref_uses_obs(&p.mean)
-                && !param_ref_uses_obs(&p.sigma)
-                && !param_ref_uses_obs(&p.alpha_l)
-                && !param_ref_uses_obs(&p.n_l)
-                && !param_ref_uses_obs(&p.alpha_r)
-                && !param_ref_uses_obs(&p.n_r)
-        }
-        Pdf::Voigtian(p) => {
-            !param_ref_uses_obs(&p.mean)
-                && !param_ref_uses_obs(&p.width)
-                && !param_ref_uses_obs(&p.sigma)
-        }
-        Pdf::BreitWigner(p) => !param_ref_uses_obs(&p.mean) && !param_ref_uses_obs(&p.width),
-        Pdf::Landau(p) => !param_ref_uses_obs(&p.mpv) && !param_ref_uses_obs(&p.sigma),
-        Pdf::Argus(p) => {
-            !param_ref_uses_obs(&p.m0)
-                && !param_ref_uses_obs(&p.c)
-                && !param_ref_uses_obs(&p.p)
-        }
-        Pdf::Exponential(p) => !param_ref_uses_obs(&p.lambda),
-        Pdf::SumExp(p) => p
-            .terms
-            .iter()
-            .all(|(c, l)| !param_ref_uses_obs(c) && !param_ref_uses_obs(l)),
-        Pdf::PowerLaw(p) => !param_ref_uses_obs(&p.alpha),
-        Pdf::Bernstein(p) => p.coeffs.iter().all(|r| !param_ref_uses_obs(r)),
-        Pdf::Chebychev(p) => p.coeffs.iter().all(|r| !param_ref_uses_obs(r)),
-        Pdf::Laurent(p) => p.coeffs.iter().all(|r| !param_ref_uses_obs(r)),
-        Pdf::Dijet(p) => p.params.iter().all(|r| !param_ref_uses_obs(r)),
-    }
+    pdf.has_constant_norm(domain_len)
 }
 
 fn param_ref_uses_obs(r: &ParamRef) -> bool {
