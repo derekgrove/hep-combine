@@ -1205,61 +1205,148 @@ impl Argus {
         if a >= b {
             return Ok(0.0);
         }
-        // Substitution s = sqrt(1 - (x/m0)^2) in [s_b, s_a]:
-        // Z = m0^2 * int_{s_b}^{s_a} s^{2p + 1} exp(c s^2) ds
+        // Substitution u = 1 - (x/m0)^2 in [u_b, u_a]:
+        // Z = (m0^2 / 2) * int_{u_b}^{u_a} u^p exp(c u) du
+        //   = m0^2 * int_{s_b}^{s_a} s^{2p + 1} exp(c s^2) ds  (s = sqrt(u)).
         let ua = (((m0 - a) / m0) * (1.0 + a / m0)).max(0.0);
         let ub = (((m0 - b) / m0) * (1.0 + b / m0)).max(0.0);
-        let sa = ua.sqrt();
-        let sb = ub.sqrt();
-        let exp_s = 2.0 * p + 1.0;
-
         let want_grad = !grad_out.is_empty();
-        // Smooth polynomial-in-s only when 2*p is an integer (e.g. standard p = 0.5) or bounded away from s = 0.
-        let smooth_gl32 = p >= 0.0
-            && c.abs() <= 50.0
-            && (sb > 0.0 || (2.0 * p - (2.0 * p).round()).abs() < 1e-12);
-        let (int_val, ext) = if smooth_gl32 {
-            // Smooth integrand on [sb, sa]: single 32-pt Gauss-Legendre achieves full double precision!
-            let mut sum_i = 0.0_f64;
-            let mut sum_c = 0.0_f64;
-            let mut sum_p = 0.0_f64;
-            let mid = 0.5 * (sb + sa);
-            let half = 0.5 * (sa - sb);
-            for &(xi, wi) in &super::special::GL32_HALF {
-                let d = half * xi;
-                for &s in &[mid - d, mid + d] {
-                    if s > 0.0 {
-                        let s2 = s * s;
-                        let ln_s = s.ln();
-                        let term = wi * (exp_s * ln_s + c * s2).exp();
-                        sum_i += term;
+
+        // For -1 < p < 0 (`EXT-43.15`), u^p has an integrable algebraic singularity at u = 0
+        // (x = m0). Handle it to machine precision by splitting at `u_cut` where |c|*u <= 1e-3:
+        // - on [u_b, u_cut]: integrate the 10-term Taylor expansion of exp(c u) analytically
+        //   (exact for all p > -1, even p = -0.999999, with exact d/dc and d/dp derivatives);
+        // - on [u_cut, u_a]: integrate smoothly in log space u = u_a * exp(-y), y in [0, ln(u_a/u_cut)].
+        let (int_val, ext) = if p < 0.0 {
+            let alpha = p + 1.0; // > 0
+            let u_cut = ua.min(ub.max(1e-3 / c.abs().max(1.0)));
+
+            // 1. Exact analytic Taylor series on [ub, u_cut].
+            let mut tail_i = 0.0_f64;
+            let mut tail_c = 0.0_f64;
+            let mut tail_p = 0.0_f64;
+            let mut ck_over_kfact = 1.0_f64;
+            let ln_ucut = if u_cut > 0.0 { u_cut.ln() } else { 0.0 };
+            let ln_ub = if ub > 0.0 { ub.ln() } else { 0.0 };
+            for k in 0..10usize {
+                let ak = alpha + k as f64;
+                let t_hi = if u_cut > 0.0 { u_cut.powf(ak) } else { 0.0 };
+                let t_lo = if ub > 0.0 { ub.powf(ak) } else { 0.0 };
+                let term = (t_hi - t_lo) / ak;
+                tail_i += ck_over_kfact * term;
+                if want_grad {
+                    let d_hi = if u_cut > 0.0 {
+                        t_hi * (ak * ln_ucut - 1.0) / (ak * ak)
+                    } else {
+                        0.0
+                    };
+                    let d_lo = if ub > 0.0 {
+                        t_lo * (ak * ln_ub - 1.0) / (ak * ak)
+                    } else {
+                        0.0
+                    };
+                    tail_p += ck_over_kfact * (d_hi - d_lo);
+                }
+                ck_over_kfact *= c / ((k + 1) as f64);
+            }
+            if want_grad {
+                // Compute tail_c cleanly with zero division by c (works identically when c == 0).
+                let mut coeff_c = 1.0_f64;
+                for k in 1..10usize {
+                    let ak = alpha + k as f64;
+                    let t_hi = if u_cut > 0.0 { u_cut.powf(ak) } else { 0.0 };
+                    let t_lo = if ub > 0.0 { ub.powf(ak) } else { 0.0 };
+                    tail_c += coeff_c * (t_hi - t_lo) / ak;
+                    coeff_c *= c / (k as f64);
+                }
+            }
+
+            // 2. Smooth log-space adaptive quadrature on [u_cut, ua].
+            let (bulk_i, bulk_c, bulk_p) = if ua > u_cut && u_cut > 0.0 {
+                let ymax = (ua / u_cut).ln();
+                let ln_ua = ua.ln();
+                let ua_alpha = ua.powf(alpha);
+                let n_extra = if want_grad { 2 } else { 0 };
+                let (bi, bext) =
+                    adaptive_integrate_vec(0.0, ymax, n_extra, QuadConfig::default(), &[], |y, out| {
+                        let u = ua * (-y).exp();
+                        let val = (-alpha * y + c * u).exp();
                         if want_grad {
-                            sum_c += term * s2;
-                            sum_p += term * 2.0 * ln_s;
+                            out[0] = val * u;
+                            out[1] = val * (ln_ua - y);
+                        }
+                        val
+                    })?;
+                if want_grad {
+                    (ua_alpha * bi, ua_alpha * bext[0], ua_alpha * bext[1])
+                } else {
+                    (ua_alpha * bi, 0.0, 0.0)
+                }
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+
+            // Convert from `int u^p exp(c u) du` to `2 * int s^{2p+1} exp(c s^2) ds` convention
+            // (`z = m0^2 * int_val`, so `int_val = 0.5 * int_u`).
+            (
+                0.5 * (tail_i + bulk_i),
+                if want_grad {
+                    vec![0.5 * (tail_c + bulk_c), 0.5 * (tail_p + bulk_p)]
+                } else {
+                    Vec::new()
+                },
+            )
+        } else {
+            let sa = ua.sqrt();
+            let sb = ub.sqrt();
+            let exp_s = 2.0 * p + 1.0;
+
+            // Smooth polynomial-in-s only when 2*p is an integer (e.g. standard p = 0.5) or bounded away from s = 0.
+            let smooth_gl32 = c.abs() <= 50.0
+                && (sb > 0.0 || (2.0 * p - (2.0 * p).round()).abs() < 1e-12);
+            if smooth_gl32 {
+                // Smooth integrand on [sb, sa]: single 32-pt Gauss-Legendre achieves full double precision!
+                let mut sum_i = 0.0_f64;
+                let mut sum_c = 0.0_f64;
+                let mut sum_p = 0.0_f64;
+                let mid = 0.5 * (sb + sa);
+                let half = 0.5 * (sa - sb);
+                for &(xi, wi) in &super::special::GL32_HALF {
+                    let d = half * xi;
+                    for &s in &[mid - d, mid + d] {
+                        if s > 0.0 {
+                            let s2 = s * s;
+                            let ln_s = s.ln();
+                            let term = wi * (exp_s * ln_s + c * s2).exp();
+                            sum_i += term;
+                            if want_grad {
+                                sum_c += term * s2;
+                                sum_p += term * 2.0 * ln_s;
+                            }
                         }
                     }
                 }
-            }
-            (half * sum_i, vec![half * sum_c, half * sum_p])
-        } else {
-            let n_extra = if want_grad { 2 } else { 0 };
-            adaptive_integrate_vec(sb, sa, n_extra, QuadConfig::default(), &[], |s, out| {
-                if s <= 0.0 {
-                    if want_grad {
-                        out[0] = 0.0;
-                        out[1] = 0.0;
+                (half * sum_i, vec![half * sum_c, half * sum_p])
+            } else {
+                let n_extra = if want_grad { 2 } else { 0 };
+                adaptive_integrate_vec(sb, sa, n_extra, QuadConfig::default(), &[], |s, out| {
+                    if s <= 0.0 {
+                        if want_grad {
+                            out[0] = 0.0;
+                            out[1] = 0.0;
+                        }
+                        return 0.0;
                     }
-                    return 0.0;
-                }
-                let s2 = s * s;
-                let ln_s = s.ln();
-                let term = (exp_s * ln_s + c * s2).exp();
-                if want_grad {
-                    out[0] = term * s2;
-                    out[1] = term * 2.0 * ln_s;
-                }
-                term
-            })?
+                    let s2 = s * s;
+                    let ln_s = s.ln();
+                    let term = (exp_s * ln_s + c * s2).exp();
+                    if want_grad {
+                        out[0] = term * s2;
+                        out[1] = term * 2.0 * ln_s;
+                    }
+                    term
+                })?
+            }
         };
 
         let m02 = m0 * m0;

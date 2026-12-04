@@ -1598,3 +1598,247 @@ fn ext02_two_slots_on_same_channel_soundness() {
         exh.penalized_nll
     );
 }
+
+// ============================================================================
+// 8. EXT-42: Mutation-killing test forcing B&B leaf bound-violation fallback
+// ============================================================================
+
+#[test]
+fn ext42_bnb_leaf_bound_violation_triggers_exhaustive_fallback() {
+    // Construct a 2-channel, 4-combination model with a shared floating mass `MH` where:
+    // - Channel A has an ultra-narrow signal (`sigma = 0.08`) and a strong narrow bump at
+    //   `MH = 143.75` — dead midway between the 33-point 1D screening grid points (`142.5` and
+    //   `145.0`, >= 15.6 sigma away from every screening point and >= 196 sigma from `mh_init = 128`).
+    //   Its single-channel relaxation therefore misses the needle basin.
+    // - Channel B has a wide bump at `143.75` (`sigma = 8.0`) and two discrete candidates on
+    //   component 0: candidate 0 (default) is narrow (`sigma = 0.08`), so `default_combo = [0, 0]`
+    //   stays near `MH = 128` without leaking `143.75` into the incumbent hint; candidate 1 is
+    //   wide (`sigma = 8.0`), so on leaf `[0, 1]` Channel B smoothly pulls shared `MH` into
+    //   `143.75`, lighting up Channel A's needle and driving the joint NLL far below
+    //   `R_A + R_B`.
+    // The B&B leaf lower-bound invariant check MUST catch this violation, emit a warning, and
+    // fall back to `Exhaustive` to recover the exact winner (killing mutations that disable the
+    // leaf bound-violation check).
+    let lo = 100.0_f64;
+    let hi = 180.0_f64;
+    let nbins = 400usize;
+    let edges: Vec<f64> = (0..=nbins)
+        .map(|i| lo + (hi - lo) * (i as f64) / (nbins as f64))
+        .collect();
+    let m_anchor_a = 110.0_f64; // Exact 1D screening grid point (100 + 4*2.5) so R_A converges cleanly here.
+    let m_init = 136.0_f64; // Away from m_anchor_a, within 1.3 sigma_wide of m_needle (146.25).
+    let m_needle = 146.25_f64; // Dead midway between grid points 145.0 and 147.5 (>= 12.5 sigma away).
+    let sig_narrow = 0.10_f64;
+    let sig_wide = 8.0_f64;
+
+    let make_counts = |n_bkg: f64, f_exp: f64, bumps: &[(f64, f64, f64)]| -> Vec<f64> {
+        let e = Pdf::Exponential(Exponential {
+            obs_idx: 0,
+            lambda: ParamRef::Const(-0.03),
+        });
+        let p = Pdf::PowerLaw(PowerLaw {
+            obs_idx: 0,
+            alpha: ParamRef::Const(-4.0),
+        });
+        let (pe, _) = e.bin_integrals_and_grad(&edges, &[]).unwrap();
+        let (pp, _) = p.bin_integrals_and_grad(&edges, &[]).unwrap();
+        let mut c: Vec<f64> = (0..nbins)
+            .map(|b| n_bkg * (f_exp * pe[b] + (1.0 - f_exp) * pp[b]))
+            .collect();
+        for &(m, s, y) in bumps {
+            let g = Pdf::Gaussian(Gaussian {
+                obs_idx: 0,
+                mean: ParamRef::Const(m),
+                sigma: ParamRef::Const(s),
+            });
+            let (pg, _) = g.bin_integrals_and_grad(&edges, &[]).unwrap();
+            for b in 0..nbins {
+                c[b] += y * pg[b];
+            }
+        }
+        c
+    };
+
+    let mut base = ParametricModel::new();
+    let r_idx = base.add_poi("r", 1.0, (-5.0, 20.0)).unwrap();
+    let mh_idx = base.add_param("MH", m_init, (lo, hi)).unwrap();
+
+    // Channel A: narrow signal + discrete background [exp, pow].
+    // Anchor bump at 110.0 (on the 33-pt grid) ensures R_A converges cleanly (finite lower bound)
+    // at MH = 110.0 while missing the huge off-grid needle at 143.75, with zero trap at m_init = 136.
+    let nb_a = base.add_param("nbkg_A", 5000.0, (1.0, 50000.0)).unwrap();
+    let lam_a = base.add_param("lam_A", -0.03, (-0.5, -1e-4)).unwrap();
+    let alp_a = base.add_param("alp_A", -4.0, (-30.0, -0.05)).unwrap();
+    let exp_a = Pdf::Exponential(Exponential {
+        obs_idx: 0,
+        lambda: ParamRef::Param(lam_a),
+    });
+    let pow_a = Pdf::PowerLaw(PowerLaw {
+        obs_idx: 0,
+        alpha: ParamRef::Param(alp_a),
+    });
+    let sig_a = Pdf::Gaussian(Gaussian {
+        obs_idx: 0,
+        mean: ParamRef::Param(mh_idx),
+        sigma: ParamRef::Const(sig_narrow),
+    });
+    let counts_a = make_counts(
+        5000.0,
+        0.2,
+        &[(m_anchor_a, sig_narrow, 150.0), (m_needle, sig_narrow, 1200.0)],
+    );
+    base.add_channel(ParametricChannel::BinnedParametric {
+        name: "catA".into(),
+        observable: "m_A".into(),
+        bin_edges: edges.clone(),
+        components: vec![
+            ParamComponent {
+                name: "sig".into(),
+                pdf: sig_a,
+                yield_ref: ParamRef::from_expr_str("600.0 * @0", vec![r_idx]).unwrap(),
+                is_signal: true,
+            },
+            ParamComponent {
+                name: "bkg".into(),
+                pdf: exp_a.clone(),
+                yield_ref: ParamRef::Param(nb_a),
+                is_signal: false,
+            },
+        ],
+        data: BinnedParametricData::new("m_A", edges.clone(), counts_a).unwrap(),
+        masked: false,
+    })
+    .unwrap();
+
+    // Channel B: discrete signal [narrow (default), wide] + fixed-family exponential background.
+    // Small narrow bump at m_init = 136 anchors default_combo = [0, 0] at 136; huge wide bump
+    // at 143.75 slides leaf [0, 1] straight into Channel A's 143.75 needle!
+    let nb_b = base.add_param("nbkg_B", 5000.0, (1.0, 50000.0)).unwrap();
+    let lam_b = base.add_param("lam_B", -0.03, (-0.5, -1e-4)).unwrap();
+    let exp_b = Pdf::Exponential(Exponential {
+        obs_idx: 0,
+        lambda: ParamRef::Param(lam_b),
+    });
+    let sig_b_narrow = Pdf::Gaussian(Gaussian {
+        obs_idx: 0,
+        mean: ParamRef::Param(mh_idx),
+        sigma: ParamRef::Const(sig_narrow),
+    });
+    let sig_b_wide = Pdf::Gaussian(Gaussian {
+        obs_idx: 0,
+        mean: ParamRef::Param(mh_idx),
+        sigma: ParamRef::Const(sig_wide),
+    });
+    let counts_b = make_counts(
+        5000.0,
+        1.0,
+        &[(m_init, sig_narrow, 150.0), (m_needle, sig_wide, 3000.0)],
+    );
+    base.add_channel(ParametricChannel::BinnedParametric {
+        name: "catB".into(),
+        observable: "m_B".into(),
+        bin_edges: edges.clone(),
+        components: vec![
+            ParamComponent {
+                name: "sig".into(),
+                pdf: sig_b_narrow.clone(),
+                yield_ref: ParamRef::from_expr_str("500.0 * @0", vec![r_idx]).unwrap(),
+                is_signal: true,
+            },
+            ParamComponent {
+                name: "bkg".into(),
+                pdf: exp_b,
+                yield_ref: ParamRef::Param(nb_b),
+                is_signal: false,
+            },
+        ],
+        data: BinnedParametricData::new("m_B", edges, counts_b).unwrap(),
+        masked: false,
+    })
+    .unwrap();
+
+    let model = DiscreteModel::new(
+        base,
+        vec![
+            DiscreteSlot::new(
+                "idx_A",
+                0,
+                1,
+                vec![
+                    DiscreteCandidate::new("exp", exp_a),
+                    DiscreteCandidate::new("pow", pow_a),
+                ],
+            ),
+            DiscreteSlot::new(
+                "idx_B",
+                1,
+                0,
+                vec![
+                    DiscreteCandidate::new("sig_narrow", sig_b_narrow),
+                    DiscreteCandidate::new("sig_wide", sig_b_wide),
+                ],
+            ),
+        ],
+    )
+    .unwrap();
+    assert_eq!(model.total_combinations(), 4);
+
+    let opts = ParametricFitOptions {
+        compute_covariance: false,
+        ..ParametricFitOptions::default()
+    };
+    let exh = fit_discrete_with(
+        &model,
+        &[],
+        None,
+        &opts,
+        EnvelopeStrategy::Exhaustive,
+        &combine_fit::quiet,
+    )
+    .unwrap();
+    let bnb = fit_discrete_with(
+        &model,
+        &[],
+        None,
+        &opts,
+        EnvelopeStrategy::BranchAndBound,
+        &combine_fit::quiet,
+    )
+    .unwrap();
+
+    // Must detect the leaf lower-bound violation, warn loudly, and fall back to Exhaustive!
+    assert!(
+        bnb.warnings
+            .iter()
+            .any(|w| w.contains("lower-bound violation") && w.contains("falling back to Exhaustive")),
+        "EXT-42: expected B&B leaf lower-bound violation fallback warning, got warnings={:?}, resolved={:?}, evals={}/4, exh=({:?}, pen={:.4}, MH={:.4}, r={:.4}), bnb=({:?}, pen={:.4}, MH={:.4}, r={:.4})",
+        bnb.warnings,
+        bnb.resolved_strategy,
+        bnb.candidates_evaluated,
+        exh.best_combo,
+        exh.penalized_nll,
+        exh.best_fit.point[mh_idx],
+        exh.best_fit.point[r_idx],
+        bnb.best_combo,
+        bnb.penalized_nll,
+        bnb.best_fit.point[mh_idx],
+        bnb.best_fit.point[r_idx],
+    );
+    assert_eq!(
+        bnb.resolved_strategy,
+        EnvelopeStrategy::Exhaustive,
+        "EXT-42: B&B leaf violation must resolve to Exhaustive fallback"
+    );
+    assert_eq!(
+        bnb.best_combo, exh.best_combo,
+        "EXT-42: fallback must recover Exhaustive winner {:?}, got {:?}",
+        exh.best_combo, bnb.best_combo
+    );
+    assert_close(
+        "EXT-42 fallback pen_nll vs Exhaustive",
+        bnb.penalized_nll,
+        exh.penalized_nll,
+        1e-6,
+        1e-5,
+    );
+}

@@ -1194,3 +1194,200 @@ fn rev_stat_03_parametric_pmu_negative_sq_branch() {
         fit1.point[0]
     );
 }
+
+// ============================================================================
+// 9. EXT-42: Mutation-killing tests for BOTH Asimov closure checks (full & conditional)
+//    + EXT-23 floating-shape Asimov closure regression
+// ============================================================================
+
+#[test]
+fn ext42_asimov_closure_checks_reject_unresolvable_peaks_full_and_conditional() {
+    // 1. Full-domain closure check (`n_dom == n_obs == 2`):
+    //    A narrow diagonal ridge `exp(-0.5 * ((x - y) / 0.005)^2)` on [0, 1]^2 cannot be resolved
+    //    by a tensor-product grid refined only along axis-aligned features, yet stays well below
+    //    the 250k node budget and integrates cleanly via 2D adaptive GK15. The mandatory closure
+    //    check MUST reject it with `Err` naming both channel and component.
+    //    (Kills mutations disabling the full-domain `worst_closure` predicate!)
+    let mut m_full = ParametricModel::new();
+    let r_f = m_full.add_poi("r", 1.0, (0.0, 1e6)).unwrap();
+    let s_f = m_full.add_constant_param("S", 10.0).unwrap();
+    let b_f = m_full.add_constant_param("NB", 1e4).unwrap();
+    let ridge_full = Pdf::Generic(
+        GenericPdf::from_str(
+            "exp(-0.5 * ((@0 - @1) / 0.005) * ((@0 - @1) / 0.005))",
+            vec![GenericArg::Obs(0), GenericArg::Obs(1)],
+        )
+        .unwrap(),
+    );
+    let flat_2d = Pdf::Generic(GenericPdf::from_str("1.0", vec![]).unwrap());
+    m_full
+        .add_channel(ParametricChannel::Unbinned {
+            name: "ch_diag_full".into(),
+            observables: vec!["x".into(), "y".into()],
+            domain: vec![(0.0, 1.0), (0.0, 1.0)],
+            components: vec![
+                ParamComponent {
+                    name: "diag_ridge".into(),
+                    pdf: ridge_full,
+                    yield_ref: ParamRef::from_expr_str("@0 * @1", vec![r_f, s_f]).unwrap(),
+                    is_signal: true,
+                },
+                ParamComponent {
+                    name: "flat_bkg".into(),
+                    pdf: flat_2d.clone(),
+                    yield_ref: ParamRef::Param(b_f),
+                    is_signal: false,
+                },
+            ],
+            data: UnbinnedDataset::from_columns(
+                vec!["x".into(), "y".into()],
+                vec![vec![0.5], vec![0.5]],
+            )
+            .unwrap(),
+            masked: false,
+            extended: true,
+        })
+        .unwrap();
+    let err_full = generate_asimov_parametric_at(&m_full, &m_full.nominal(0.0))
+        .expect_err("EXT-42: unresolvable 2D diagonal ridge must fail full-domain Asimov closure");
+    assert!(
+        err_full.contains("ch_diag_full")
+            && err_full.contains("diag_ridge")
+            && err_full.contains("quadrature closure"),
+        "EXT-42 full-domain closure error must name channel, component, and closure failure; got: {err_full}"
+    );
+
+    // 2. Conditional closure check (`n_dom = 2 < n_obs = 3`):
+    //    Same narrow 2D diagonal ridge inside a 3-observable channel with `domain.len() == 2 < 3`,
+    //    taking the conditional Asimov branch with 2 conditioning events so total points stay well
+    //    below `ASIMOV_MAX_COND_POINTS`. The conditional closure check MUST reject it with `Err`
+    //    naming channel & component. (Kills mutations disabling conditional `worst_closure`!)
+    let mut m_cond = ParametricModel::new();
+    let r_c = m_cond.add_poi("r", 1.0, (0.0, 1e6)).unwrap();
+    let s_c = m_cond.add_constant_param("S", 10.0).unwrap();
+    let b_c = m_cond.add_constant_param("NB", 1e4).unwrap();
+    let ridge_cond = Pdf::Generic(
+        GenericPdf::from_str(
+            "exp(-0.5 * ((@0 - @1) / 0.005) * ((@0 - @1) / 0.005))",
+            vec![GenericArg::Obs(0), GenericArg::Obs(1)],
+        )
+        .unwrap(),
+    );
+    m_cond
+        .add_channel(ParametricChannel::Unbinned {
+            name: "ch_diag_cond".into(),
+            observables: vec!["x".into(), "y".into(), "z".into()],
+            domain: vec![(0.0, 1.0), (0.0, 1.0)],
+            components: vec![
+                ParamComponent {
+                    name: "diag_ridge_cond".into(),
+                    pdf: ridge_cond,
+                    yield_ref: ParamRef::from_expr_str("@0 * @1", vec![r_c, s_c]).unwrap(),
+                    is_signal: true,
+                },
+                ParamComponent {
+                    name: "flat_bkg".into(),
+                    pdf: flat_2d,
+                    yield_ref: ParamRef::Param(b_c),
+                    is_signal: false,
+                },
+            ],
+            data: UnbinnedDataset::from_columns(
+                vec!["x".into(), "y".into(), "z".into()],
+                vec![vec![0.5, 0.5], vec![0.5, 0.5], vec![1.0, 1.2]],
+            )
+            .unwrap(),
+            masked: false,
+            extended: true,
+        })
+        .unwrap();
+    let err_cond = generate_asimov_parametric_at(&m_cond, &m_cond.nominal(0.0))
+        .expect_err("EXT-42: unresolvable conditional 2D ridge must fail conditional Asimov closure");
+    assert!(
+        err_cond.contains("ch_diag_cond")
+            && err_cond.contains("diag_ridge_cond")
+            && err_cond.contains("quadrature closure"),
+        "EXT-42 conditional closure error must name channel, component, and closure failure; got: {err_cond}"
+    );
+}
+
+#[test]
+fn ext23_floating_shape_asimov_closure_across_entire_mh_corridor() {
+    // Narrow Gaussian signal (sigma = 0.5 GeV on [100, 1000]) with floating mean MH in
+    // [443.890625, 543.890625] (+/- 50 GeV). Quadrature closure |sum w_i f_sig(x_i; MH) - 1|
+    // must remain <= 1e-9 EVERYWHERE across the reachable MH range, and blind expected median
+    // limit must match the continuum reference (2.18089), NOT the unrefined-mesh artifact (26.29).
+    let mean0 = 493.890625_f64;
+    let sigma = 0.5_f64;
+    let beff = 1e4_f64;
+    let pb = LAM.abs() * (LAM * mean0).exp() / ((LAM * LO).exp() - (LAM * HI).exp());
+    let nb = beff / (2.0 * std::f64::consts::PI.sqrt() * sigma * pb);
+    let s = beff.sqrt();
+
+    let mut m = ParametricModel::new();
+    let r = m.add_poi("r", 1.0, (0.0, 1e9)).unwrap();
+    let mh = m.add_param("MH", mean0, (mean0 - 50.0, mean0 + 50.0)).unwrap();
+    let si = m.add_constant_param("S", s).unwrap();
+    let bi = m.add_constant_param("NB", nb).unwrap();
+    m.add_channel(ParametricChannel::Unbinned {
+        name: "ch".into(),
+        observables: vec!["m".into()],
+        domain: vec![(LO, HI)],
+        components: vec![
+            ParamComponent {
+                name: "sig".into(),
+                pdf: Pdf::Gaussian(Gaussian {
+                    obs_idx: 0,
+                    mean: ParamRef::Param(mh),
+                    sigma: ParamRef::Const(sigma),
+                }),
+                yield_ref: ParamRef::from_expr_str("@0 * @1", vec![r, si]).unwrap(),
+                is_signal: true,
+            },
+            ParamComponent {
+                name: "bkg".into(),
+                pdf: Pdf::Exponential(Exponential {
+                    obs_idx: 0,
+                    lambda: ParamRef::Const(LAM),
+                }),
+                yield_ref: ParamRef::Param(bi),
+                is_signal: false,
+            },
+        ],
+        data: UnbinnedDataset::from_1d("m", vec![500.0]).unwrap(),
+        masked: false,
+        extended: true,
+    })
+    .unwrap();
+
+    let p0 = m.nominal(0.0);
+    let asi = generate_asimov_parametric_at(&m, &p0).unwrap();
+    // Verify quadrature closure across 11 MH positions spanning the full +/-50 GeV range!
+    for k in 0..=10 {
+        let mh_val = (mean0 - 50.0) + 10.0 * (k as f64);
+        let mut p = asi.nominal(0.0);
+        p[mh] = mh_val;
+        let (_, g) = asi.nll_and_grad(&p);
+        let eps = (g[r] / s).abs();
+        assert!(
+            eps <= 1e-9,
+            "EXT-23 floating-MH closure exceeded 1e-9 at MH={mh_val:.4}: |eps|={eps:.3e}"
+        );
+    }
+
+    let lim = asymptotic_limits_parametric(
+        &m,
+        &LimitsOptions {
+            blind: true,
+            ..LimitsOptions::default()
+        },
+        &combine_fit::quiet,
+    )
+    .unwrap();
+    let med = lim.expected[2];
+    let rel_err = (med - 2.18089).abs() / 2.18089;
+    assert!(
+        rel_err < 2e-3,
+        "EXT-23 floating MH +/-50 median={med:.6} (want ~2.18089, rel_err={rel_err:.4e})"
+    );
+}

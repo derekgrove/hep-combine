@@ -912,9 +912,11 @@ pub enum EnvelopeStrategy {
     /// CMS Combine's `CascadeMinimizer` discrete coordinate descent (cyclic single-slot sweeps
     /// to a fixed point with deterministic lowest-index tie-breaking).
     CoordDescent,
-    /// Exact depth-first branch-and-bound pruning using provably sound per-channel uncoupled
-    /// lower bounds (`min_{k_s} [NLL_channel_s + pen_s(k_s)]`), finding the provably global
-    /// optimum in a fraction of exhaustive fits for multi-category models (*Beyond Combine*).
+    /// Depth-first branch-and-bound pruning using per-channel uncoupled lower bounds
+    /// (`min_{k_s} [NLL_channel_s + pen_s(k_s)]`), exact *given* globally solved relaxation
+    /// sub-fits (with multi-start 1D screening over unconstrained and constrained shared
+    /// parameters, dual warm+cold leaf fits, and automatic leaf bound-violation fallback to
+    /// [`EnvelopeStrategy::Exhaustive`]) (*Beyond Combine*).
     BranchAndBound,
     /// Automatic selection: `Exhaustive` when $\prod K_s \le 2048$ (guaranteeing exact envelope
     /// optima and exact Laplace-BMA weights), else `CoordDescent` (heuristic, explicitly flagged).
@@ -1665,11 +1667,13 @@ fn orphan_constraints_lb(
     total
 }
 
-/// Multi-start optimization for a single-channel relaxation sub-problem (`EXT-02`):
+/// Multi-start optimization for a single-channel relaxation sub-problem (`EXT-02`, `EXT-33`):
 /// 1. Nominal start (`relaxed.initial`);
 /// 2. Caller `start_hint` and incumbent full-model optimum `incumbent_hint` when provided;
-/// 3. Coarse 1D screening over floating shared unconstrained bounded parameters (e.g., floating
-///    signal mass `MH` with multiple narrow bumps) to localize deep global basins cheaply;
+/// 3. Coarse 1D screening over floating shared non-POI parameters — including **constrained**
+///    shared parameters screened over `[lo, hi] ∩ [mean - 5*sigma, mean + 5*sigma]` (e.g.,
+///    floating constrained/unconstrained signal mass `MH` with multiple narrow bumps) to localize
+///    deep global basins cheaply;
 /// 4. Three deterministic stratified diverse starts spanning all free parameters of `relaxed`.
 ///
 /// Soundness guard: if a non-converged start reaches a strictly deeper feasible point than the
@@ -1706,7 +1710,9 @@ fn fit_relaxation_multistart(
             return;
         }
         if cand.converged {
-            if !best.converged || cand.nll < best.nll {
+            // Never replace a strictly deeper non-converged feasible point by a shallower
+            // converged local minimum (which would turn an invalid bound back into converged).
+            if cand.nll < best.nll || (!best.converged && cand.nll <= best.nll + 1e-6) {
                 *best = cand;
             }
         } else if cand.nll < best.nll - 1e-6 {
@@ -1749,21 +1755,40 @@ fn fit_relaxation_multistart(
         }
     }
 
-    // 2. Coarse 1D screening over floating shared unconstrained non-POI bounded parameters (e.g. MH).
-    let scan_params: Vec<usize> = free_indices
+    // 2. Coarse 1D screening over floating shared non-POI parameters (both unconstrained bounded
+    //    AND Gaussian-constrained over `[lo, hi] ∩ [mean - 5*sigma, mean + 5*sigma]`, `EXT-33`).
+    let scan_params: Vec<(usize, f64, f64)> = free_indices
         .iter()
         .copied()
-        .filter(|&p| {
+        .filter_map(|p| {
             if !shared_params.contains(&p) || relaxed.pois.contains(&p) {
-                return false;
+                return None;
             }
-            if relaxed.constraints.iter().any(|c| c.index == p) {
-                return false;
-            }
-            let (lo, hi) = relaxed.bounds[p];
-            lo.is_finite() && hi.is_finite() && hi > lo
+            let (b_lo, b_hi) = relaxed.bounds[p];
+            let (lo, hi) = if let Some(c) = relaxed.constraints.iter().find(|c| c.index == p) {
+                let mean = relaxed.gobs[p];
+                if !mean.is_finite() {
+                    return None;
+                }
+                let s_dn = c.sigma_down.abs();
+                let s_up = c.sigma_up.abs();
+                let slo = if s_dn.is_finite() && s_dn > 0.0 {
+                    b_lo.max(mean - 5.0 * s_dn)
+                } else {
+                    b_lo
+                };
+                let shi = if s_up.is_finite() && s_up > 0.0 {
+                    b_hi.min(mean + 5.0 * s_up)
+                } else {
+                    b_hi
+                };
+                (slo, shi)
+            } else {
+                (b_lo, b_hi)
+            };
+            (lo.is_finite() && hi.is_finite() && hi > lo).then_some((p, lo, hi))
         })
-        .take(4)
+        .take(8)
         .collect();
 
     if !scan_params.is_empty() {
@@ -1806,10 +1831,10 @@ fn fit_relaxation_multistart(
             }
         }
 
-        const N_GRID: usize = 17;
-        for p in scan_params {
-            let (lo, hi) = relaxed.bounds[p];
-            let mut grid_best: Vec<(usize, f64, Vec<f64>)> = Vec::with_capacity(N_GRID);
+        const N_GRID: usize = 33;
+        for (p, lo, hi) in scan_params {
+            let mut grid_vals = vec![f64::INFINITY; N_GRID];
+            let mut grid_pts: Vec<Option<Vec<f64>>> = vec![None; N_GRID];
             for j in 0..N_GRID {
                 let x = lo + ((j as f64) + 0.5) / (N_GRID as f64) * (hi - lo);
                 let mut best_v = f64::INFINITY;
@@ -1823,21 +1848,37 @@ fn fit_relaxation_multistart(
                         best_vec = Some(probe);
                     }
                 }
-                if let Some(vec_j) = best_vec {
-                    grid_best.push((j, best_v, vec_j));
-                }
+                grid_vals[j] = best_v;
+                grid_pts[j] = best_vec;
             }
-            grid_best.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            // Rank local 1D minima ahead of non-minima so multiple distinct narrow bumps are all
+            // explored before adjacent slope points of the deepest basin.
+            let mut ranked: Vec<(bool, f64, usize)> = (0..N_GRID)
+                .filter(|&j| grid_pts[j].is_some() && grid_vals[j].is_finite())
+                .map(|j| {
+                    let v = grid_vals[j];
+                    let left_ok = j == 0 || v <= grid_vals[j - 1];
+                    let right_ok = j + 1 == N_GRID || v <= grid_vals[j + 1];
+                    (left_ok && right_ok, v, j)
+                })
+                .collect();
+            ranked.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.total_cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
 
             let mut chosen_j: Vec<usize> = Vec::new();
-            for (j, _, pt) in grid_best {
+            for (_, _, j) in ranked {
                 if chosen_j.iter().any(|&cj| cj.abs_diff(j) < 2) {
                     continue;
                 }
-                chosen_j.push(j);
-                try_start(&mut best, &pt);
-                if chosen_j.len() >= 3 {
-                    break;
+                if let Some(ref pt) = grid_pts[j] {
+                    chosen_j.push(j);
+                    try_start(&mut best, pt);
+                    if chosen_j.len() >= 4 {
+                        break;
+                    }
                 }
             }
         }
@@ -1895,9 +1936,11 @@ struct BnbOutcome {
     warnings: Vec<String>,
 }
 
-/// Solver 3 (*Beyond Combine*): Exact depth-first branch-and-bound pruning using provably sound
-/// per-channel uncoupled lower bounds (`EXT-01` exact partition + `EXT-02` multi-start sub-fits,
-/// adaptive pruning margin, and leaf lower-bound verification with automatic `Exhaustive` fallback).
+/// Solver 3 (*Beyond Combine*): Depth-first branch-and-bound pruning using per-channel uncoupled
+/// lower bounds, exact *given* globally solved relaxation sub-fits (`EXT-01` exact partition +
+/// `EXT-02`/`EXT-33` multi-start sub-fits with constrained shared-parameter 1D screening, dual
+/// warm+cold leaf evaluation, adaptive pruning margin, and automatic leaf lower-bound verification
+/// with fallback to `Exhaustive`).
 fn solve_branch_and_bound(
     model: &DiscreteModel,
     fixed: &[(String, f64)],
@@ -2202,8 +2245,35 @@ fn solve_branch_and_bound(
                 // Already evaluated and invariant-checked before DFS.
                 return Ok(());
             }
-            let hint = st.best_point.as_deref().or(st.start_hint);
-            let ev = evaluate_combo(st.model, combo, st.fixed, hint, st.fit_opts)?;
+            // Run both cold/caller start AND incumbent warm-start (when available), taking the
+            // strictly lower penalized NLL so leaves never get trapped in a worse local minimum
+            // due to warm-starting from an unrelated combination's incumbent (`EXT-33`).
+            let ev_cold = evaluate_combo(st.model, combo, st.fixed, st.start_hint, st.fit_opts)?;
+            let ev = if let Some(warm_pt) = st.best_point.as_deref() {
+                let same_as_hint = st.start_hint.is_some_and(|h| {
+                    h.len() == warm_pt.len()
+                        && h.iter().zip(warm_pt).all(|(a, b)| (a - b).abs() <= 1e-12)
+                });
+                if same_as_hint {
+                    ev_cold
+                } else {
+                    let ev_warm =
+                        evaluate_combo(st.model, combo, st.fixed, Some(warm_pt), st.fit_opts)?;
+                    let warm_better = ev_warm.penalized_nll.is_finite()
+                        && (!ev_cold.penalized_nll.is_finite()
+                            || ev_warm.penalized_nll < ev_cold.penalized_nll - 1e-9
+                            || ((ev_warm.penalized_nll - ev_cold.penalized_nll).abs() <= 1e-9
+                                && ev_warm.fit.converged
+                                && !ev_cold.fit.converged));
+                    if warm_better {
+                        ev_warm
+                    } else {
+                        ev_cold
+                    }
+                }
+            } else {
+                ev_cold
+            };
             let leaf_margin = bnb_prune_margin(
                 st.fit_opts.tolerance,
                 st.n_subproblems,
@@ -2614,6 +2684,13 @@ pub fn profile_envelope_1d(
     let resolved_strategy = best_fit.resolved_strategy;
     let bma_is_exact = best_fit.bma_is_exact && raw_results.iter().all(|r| r.bma_is_exact);
     let mut warnings = best_fit.warnings.clone();
+    for res in &raw_results {
+        for w in &res.warnings {
+            if !warnings.contains(w) {
+                warnings.push(w.clone());
+            }
+        }
+    }
     if !bma_is_exact
         && !warnings
             .iter()

@@ -196,8 +196,10 @@ fn eval_morphed_cdf(knots: &[CdfKnot], x: f64) -> (f64, f64) {
 /// defined on bin edges `edges` (length `n_bins + 1`), returning `(morphed_counts, d_counts_d_param)`.
 ///
 /// - Conserves exact linearly interpolated integral $I(m) = (1 - w) I_{\text{lo}} + w I_{\text{hi}}$.
-/// - Clamps to endpoint templates outside `[min(param_lo, param_hi), max(param_lo, param_hi)]`
-///   (with zero derivative strictly outside).
+/// - Matches CMS Combine's C++ `th1fmorph` to machine precision ($\le 6\times 10^{-14}$) inside
+///   `[min(param_lo, param_hi), max(param_lo, param_hi)]`. Strictly outside the template range,
+///   intentionally clamps to the endpoint template (with zero derivative) rather than linearly
+///   extrapolating like Combine's `th1fmorph` (which can produce unphysical negative bin yields).
 /// - Smoothly shifts resonance peaks in $x$ while preserving peak width (avoiding the double-peak
 ///   artifact of vertical morphing).
 pub fn horizontal_morph_1d(
@@ -429,7 +431,8 @@ pub enum MomentMorphMode {
     NonLinearPosFractions,
     /// Piecewise linear template mixture fractions with global polynomial target moments.
     NonLinearLinFractions,
-    /// Smooth cosine/sine-blended piecewise interpolation between bracketing templates.
+    /// RooFit `RooMomentMorph::Setting::SineLinear` piecewise sine weighting between bracketing
+    /// templates: $s(t) = \sin(\tfrac{\pi}{2} t)$, $w_k = 1 - s(t)$, $w_{k+1} = s(t)$.
     SineLinear,
 }
 
@@ -553,21 +556,28 @@ fn piecewise_sine_weights(xs: &[f64], x: f64) -> (Vec<f64>, Vec<f64>) {
     let m = xs.len();
     let mut w = vec![0.0; m];
     let mut dw = vec![0.0; m];
+    let half_pi = std::f64::consts::FRAC_PI_2;
     if x <= xs[0] {
         w[0] = 1.0;
+        if x == xs[0] && m >= 2 {
+            let d = half_pi / (xs[1] - xs[0]);
+            dw[0] = -d;
+            dw[1] = d;
+        }
         return (w, dw);
     }
     if x >= xs[m - 1] {
         w[m - 1] = 1.0;
         return (w, dw);
     }
-    let pi = std::f64::consts::PI;
+    // Exact RooFit `RooMomentMorph::Setting::SineLinear` weighting (`EXT-41`):
+    // w_hi = sin(pi/2 * t), w_lo = 1 - sin(pi/2 * t), dw_hi/dx = (pi/2) * cos(pi/2 * t) / h.
     for k in 0..(m - 1) {
         if x >= xs[k] && x <= xs[k + 1] {
             let h = xs[k + 1] - xs[k];
             let t = (x - xs[k]) / h;
-            let s = 0.5 * (1.0 - (pi * t).cos());
-            let ds = 0.5 * pi * (pi * t).sin() / h;
+            let s = (half_pi * t).sin();
+            let ds = half_pi * (half_pi * t).cos() / h;
             w[k] = 1.0 - s;
             w[k + 1] = s;
             dw[k] = -ds;
@@ -1330,6 +1340,28 @@ impl SplineND {
             .map(|pt| (0..ndim).map(|d| scale[d] * (pt[d] - center[d])).collect())
             .collect();
 
+        // Guard against duplicate or near-duplicate nodes when unregularized (`EXT-41`):
+        // nodes closer than 1e-6 in scaled coordinates make the unregularized RBF Gram matrix
+        // severely ill-conditioned (producing O(1e6) blowups on O(1) data).
+        if opts.regularization == 0.0 {
+            const MIN_SCALED_DIST_SQ: f64 = 1e-12; // scaled distance 1e-6
+            for i in 0..m {
+                for j in (i + 1)..m {
+                    let r2: f64 = scaled_pts[i]
+                        .iter()
+                        .zip(&scaled_pts[j])
+                        .map(|(&a, &b)| (a - b) * (a - b))
+                        .sum();
+                    if r2 < MIN_SCALED_DIST_SQ {
+                        return Err(format!(
+                            "SplineND: points {i} and {j} are duplicate or nearly coincident (scaled distance {:.3e} < 1e-6); remove near-duplicate nodes or set SplineNDOptions::regularization > 0",
+                            r2.sqrt()
+                        ));
+                    }
+                }
+            }
+        }
+
         // Build M x M kernel matrix Phi + lambda I
         let mut phi = DMatrix::zeros(m, m);
         for i in 0..m {
@@ -1345,6 +1377,11 @@ impl SplineND {
             }
             phi[(i, i)] += opts.regularization;
         }
+
+        let val_scale = values
+            .iter()
+            .map(|v| v.abs())
+            .fold(1.0_f64, f64::max);
 
         let (weights, poly) = if opts.linear_polynomial {
             let p_dim = ndim + 1;
@@ -1366,31 +1403,94 @@ impl SplineND {
             for i in 0..m {
                 rhs[i] = values[i];
             }
-            let svd = a.svd(true, true);
+            let svd = a.clone().svd(true, true);
             let max_sv = svd.singular_values.iter().copied().fold(0.0_f64, f64::max);
+            let min_sv = svd
+                .singular_values
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min);
             let tol = 1e-12 * max_sv.max(1.0);
             let sol = svd
                 .solve(&rhs, tol)
                 .map_err(|e| format!("SplineND: SVD solve failed: {e}"))?;
+            if sol.iter().any(|v| !v.is_finite()) {
+                return Err("SplineND: SVD solve produced non-finite weights".into());
+            }
+            if opts.regularization == 0.0 && min_sv < tol {
+                let resid = (&a * &sol - &rhs)
+                    .rows(0, m)
+                    .iter()
+                    .map(|v| v.abs())
+                    .fold(0.0_f64, f64::max);
+                if resid > 1e-5 * val_scale {
+                    return Err(format!(
+                        "SplineND: ill-conditioned RBF system (min/max singular value = {:.3e}, max node residual = {:.3e}); set SplineNDOptions::regularization > 0 or adjust kernel shape parameter",
+                        min_sv / max_sv.max(f64::MIN_POSITIVE),
+                        resid
+                    ));
+                }
+            }
             let w: Vec<f64> = (0..m).map(|i| sol[i]).collect();
             let p: Vec<f64> = (0..p_dim).map(|k| sol[m + k]).collect();
             (w, Some(p))
         } else {
             let rhs = DVector::from_column_slice(values);
-            // Try regularized Cholesky first for SPD Gaussian kernels; fallback to SVD
+            // Try regularized Cholesky first for SPD Gaussian kernels; verify conditioning and
+            // residual before accepting (falling back to SVD or failing loudly on blowup).
             let sol_opt = if matches!(kernel, RbfKernel::Gaussian(_)) {
-                phi.clone().cholesky().map(|chol| chol.solve(&rhs))
+                phi.clone().cholesky().and_then(|chol| {
+                    let s = chol.solve(&rhs);
+                    if !s.iter().all(|v| v.is_finite()) {
+                        return None;
+                    }
+                    let resid = (&phi * &s - &rhs)
+                        .iter()
+                        .map(|v| v.abs())
+                        .fold(0.0_f64, f64::max);
+                    let max_w = s.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+                    if resid > 1e-6 * val_scale
+                        || (opts.regularization == 0.0 && max_w > 1e9 * val_scale)
+                    {
+                        None
+                    } else {
+                        Some(s)
+                    }
+                })
             } else {
                 None
             };
             let sol = match sol_opt {
-                Some(s) if s.iter().all(|v| v.is_finite()) => s,
-                _ => {
-                    let svd = phi.svd(true, true);
+                Some(s) => s,
+                None => {
+                    let svd = phi.clone().svd(true, true);
                     let max_sv = svd.singular_values.iter().copied().fold(0.0_f64, f64::max);
+                    let min_sv = svd
+                        .singular_values
+                        .iter()
+                        .copied()
+                        .fold(f64::INFINITY, f64::min);
                     let tol = 1e-12 * max_sv.max(1.0);
-                    svd.solve(&rhs, tol)
-                        .map_err(|e| format!("SplineND: SVD solve failed: {e}"))?
+                    let s = svd
+                        .solve(&rhs, tol)
+                        .map_err(|e| format!("SplineND: SVD solve failed: {e}"))?;
+                    if s.iter().any(|v| !v.is_finite()) {
+                        return Err("SplineND: SVD solve produced non-finite weights".into());
+                    }
+                    if opts.regularization == 0.0 && min_sv < tol {
+                        let resid = (&phi * &s - &rhs)
+                            .iter()
+                            .map(|v| v.abs())
+                            .fold(0.0_f64, f64::max);
+                        if resid > 1e-5 * val_scale {
+                            return Err(format!(
+                                "SplineND: ill-conditioned RBF system (min/max singular value = {:.3e}, max node residual = {:.3e}); set SplineNDOptions::regularization > 0 or adjust kernel shape parameter",
+                                min_sv / max_sv.max(f64::MIN_POSITIVE),
+                                resid
+                            ));
+                        }
+                    }
+                    s
                 }
             };
             let w: Vec<f64> = (0..m).map(|i| sol[i]).collect();

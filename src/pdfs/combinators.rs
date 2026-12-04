@@ -185,59 +185,138 @@ impl GenericPdf {
                 }
             }
 
-            // If AST inspection found no features inside [lo, hi] (e.g. expanded polynomial),
-            // run a fast 128-point scan to localize any sharp peak numerically.
-            let has_interior_feat = features
-                .iter()
-                .any(|&(c, s)| c >= lo - 12.0 * s && c <= hi + 12.0 * s && s < 0.2 * range);
-            if !has_interior_feat {
-                let n_scan = 128usize;
-                let mut best_x = lo;
-                let mut best_v = 0.0_f64;
-                let mut best_i = 0usize;
-                let mut sum_v = 0.0_f64;
-                for i in 0..=n_scan {
-                    let xv = lo + range * (i as f64 / n_scan as f64);
-                    let v = eval_at(xv);
-                    if v.is_finite() && v > 0.0 {
-                        sum_v += v;
-                        if v > best_v {
-                            best_v = v;
-                            best_x = xv;
-                            best_i = i;
+            // Always run a dense numeric multi-peak scan across [lo, hi] (not only when AST
+            // walking finds nothing!) and retain every distinct local maximum with its estimated
+            // half-width (`EXT-38`), so hidden narrow bumps alongside visible wide features or
+            // opaque formulas cannot be missed.
+            let n_scan = if domain.len() <= 1 { 4096usize } else { 256usize };
+            let mut vals = Vec::with_capacity(n_scan + 1);
+            for i in 0..=n_scan {
+                let xv = lo + range * (i as f64 / n_scan as f64);
+                let v = eval_at(xv);
+                vals.push(if v.is_finite() { v } else { 0.0 });
+            }
+
+            // Collect all distinct local maxima (interior + sharp boundary spikes).
+            let mut peaks: Vec<(f64, usize, usize, usize)> = Vec::new();
+            let mut i = 1usize;
+            while i < n_scan {
+                let v = vals[i];
+                if v > 0.0 && v > vals[i - 1] {
+                    let mut j = i;
+                    while j + 1 < n_scan && vals[j + 1] == v {
+                        j += 1;
+                    }
+                    let v_left = vals[i - 1];
+                    let v_right = vals[j + 1];
+                    if v > v_right {
+                        let base = v_left.min(v_right).max(0.0);
+                        let prom = v - base;
+                        if prom > 1e-6 * v || base == 0.0 {
+                            let center_i = (i + j) / 2;
+                            peaks.push((prom, center_i, i - 1, j + 1));
                         }
                     }
+                    i = j + 1;
+                } else {
+                    i += 1;
                 }
-                let avg_v = sum_v / (n_scan + 1) as f64;
-                if best_v > 0.0 && best_v > 4.0 * avg_v {
-                    // Golden-section refinement on the bracket around best_i.
-                    let mut a = lo + range * (best_i.saturating_sub(1) as f64 / n_scan as f64);
-                    let mut b = lo + range * ((best_i + 1).min(n_scan) as f64 / n_scan as f64);
-                    let phi = 0.618_033_988_749_894_9_f64;
+            }
+            if vals[0] > 0.0 && vals[0] > 4.0 * vals[1].max(0.0) {
+                peaks.push((vals[0] - vals[1].max(0.0), 0, 0, 1));
+            }
+            if vals[n_scan] > 0.0 && vals[n_scan] > 4.0 * vals[n_scan - 1].max(0.0) {
+                peaks.push((
+                    vals[n_scan] - vals[n_scan - 1].max(0.0),
+                    n_scan,
+                    n_scan - 1,
+                    n_scan,
+                ));
+            }
+
+            // Retain up to 32 most prominent local maxima to prevent oscillating functions
+            // from flooding the quadrature mesh while keeping every distinct physical peak.
+            peaks.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            peaks.truncate(32);
+
+            let phi = 0.618_033_988_749_894_9_f64;
+            for &(_, idx_mid, idx_l, idx_r) in &peaks {
+                let mut a = lo + range * (idx_l as f64 / n_scan as f64);
+                let mut b = lo + range * (idx_r as f64 / n_scan as f64);
+                let mut best_x = lo + range * (idx_mid as f64 / n_scan as f64);
+                let mut best_v = vals[idx_mid];
+                let base_v = vals[idx_l].min(vals[idx_r]).max(0.0);
+
+                if idx_l < idx_r && idx_mid > idx_l && idx_mid < idx_r {
                     let mut x1 = b - phi * (b - a);
                     let mut x2 = a + phi * (b - a);
                     let mut f1 = eval_at(x1);
                     let mut f2 = eval_at(x2);
-                    for _ in 0..20 {
-                        if f1 > f2 {
+                    if !f1.is_finite() {
+                        f1 = 0.0;
+                    }
+                    if !f2.is_finite() {
+                        f2 = 0.0;
+                    }
+                    for _ in 0..30 {
+                        if f1 > best_v {
+                            best_v = f1;
+                            best_x = x1;
+                        }
+                        if f2 > best_v {
+                            best_v = f2;
+                            best_x = x2;
+                        }
+                        if f1 <= base_v && f2 <= base_v && best_v > base_v {
+                            // Both golden probes landed in the zero/baseline tail of an ultra-narrow
+                            // peak: shrink the bracket symmetrically around `best_x`.
+                            a = 0.5 * (a + best_x);
+                            b = 0.5 * (b + best_x);
+                            x1 = b - phi * (b - a);
+                            x2 = a + phi * (b - a);
+                            f1 = eval_at(x1);
+                            f2 = eval_at(x2);
+                            if !f1.is_finite() {
+                                f1 = 0.0;
+                            }
+                            if !f2.is_finite() {
+                                f2 = 0.0;
+                            }
+                        } else if f1 > f2 {
                             b = x2;
                             x2 = x1;
                             f2 = f1;
                             x1 = b - phi * (b - a);
                             f1 = eval_at(x1);
+                            if !f1.is_finite() {
+                                f1 = 0.0;
+                            }
                         } else {
                             a = x1;
                             x1 = x2;
                             f1 = f2;
                             x2 = a + phi * (b - a);
                             f2 = eval_at(x2);
+                            if !f2.is_finite() {
+                                f2 = 0.0;
+                            }
                         }
                     }
-                    let c_peak = if f1 > f2 { x1 } else { x2 };
-                    let f_peak = f1.max(f2).max(best_v);
-                    let c_use = if f1.max(f2) >= best_v { c_peak } else { best_x };
-                    if let Some(hw) = probe_half_width(c_use, lo, hi, f_peak, &mut eval_at) {
-                        features.push((c_use, hw));
+                }
+                if best_v > base_v {
+                    if let Some(hw) =
+                        probe_half_width_above(best_x, lo, hi, best_v, base_v, &mut eval_at)
+                    {
+                        // If an AST-extracted feature already sits on this exact peak, keep the
+                        // exact AST centre and tighten its scale instead of emitting a duplicate.
+                        if let Some((_, s_existing)) = features
+                            .iter_mut()
+                            .find(|(c, s)| (best_x - *c).abs() <= 0.25 * (*s).max(hw))
+                        {
+                            *s_existing = (*s_existing).min(hw);
+                        } else {
+                            features.push((best_x, hw));
+                        }
                     }
                 }
             }
@@ -278,7 +357,13 @@ impl GenericPdf {
         match integrate_obs.len() {
             0 => {
                 // Constant over observables -> evaluate directly at cond_x
-                Ok(self.eval_unnorm_and_grad(cond_x, params, grad_out))
+                let z = self.eval_unnorm_and_grad(cond_x, params, grad_out);
+                if !z.is_finite() || z <= 0.0 {
+                    return Err(format!(
+                        "GenericPdf normalization integral is non-positive or non-finite ({z})"
+                    ));
+                }
+                Ok(z)
             }
             1 => {
                 let oi = integrate_obs[0];
@@ -297,27 +382,67 @@ impl GenericPdf {
                 // invariant under rescaling the formula by any positive constant.
                 let (feats, bps) = self.features_and_breakpoints_at(oi, cond_x, domain, params);
                 let edges = graded_mesh_edges_params(lo, hi, 64, &feats, &bps, 0.5, 12.0, 1.4);
-                let cfg = QuadConfig {
-                    rtol: 1e-10,
-                    atol: 0.0,
-                    max_depth: 20,
-                };
-                let (z, ext) =
-                    adaptive_integrate_vec(lo, hi, n_active, cfg, &edges, |xv, out| {
-                        x_buf[oi] = xv;
-                        if want_grad {
-                            for &idx in &active {
-                                full_grad[idx] = 0.0;
-                            }
-                            let v = self.eval_unnorm_and_grad(&x_buf, params, &mut full_grad);
-                            for (slot, &idx) in active.iter().enumerate() {
-                                out[slot] = full_grad[idx];
-                            }
-                            v
-                        } else {
-                            self.eval_unnorm_and_grad(&x_buf, params, &mut [])
+                let mut eval_1d = |xv: f64, out: &mut [f64]| -> f64 {
+                    x_buf[oi] = xv;
+                    if want_grad {
+                        for &idx in &active {
+                            full_grad[idx] = 0.0;
                         }
-                    })?;
+                        let v = self.eval_unnorm_and_grad(&x_buf, params, &mut full_grad);
+                        for (slot, &idx) in active.iter().enumerate() {
+                            out[slot] = full_grad[idx];
+                        }
+                        v
+                    } else {
+                        self.eval_unnorm_and_grad(&x_buf, params, &mut [])
+                    }
+                };
+                // Try tight relative tolerance first (1e-10); if an algebraically expanded formula
+                // has irreducible IEEE-754 cancellation jitter (e.g. exp(a*x^2 + b*x + c) with
+                // sigma/range ~ 1e-5..1e-6), relax gracefully on the already feature-graded mesh
+                // instead of failing on subinterval limit (`EXT-38`).
+                let mut last_res = adaptive_integrate_vec(
+                    lo,
+                    hi,
+                    n_active,
+                    QuadConfig {
+                        rtol: 1e-10,
+                        atol: 0.0,
+                        max_depth: 20,
+                    },
+                    &edges,
+                    &mut eval_1d,
+                );
+                for &(rtol, max_depth) in &[
+                    (1e-9_f64, 18usize),
+                    (1e-8_f64, 18usize),
+                    (1e-6_f64, 16usize),
+                    (1e-4_f64, 14usize),
+                ] {
+                    match &last_res {
+                        Err(e) if e.contains("subinterval limit") => {
+                            last_res = adaptive_integrate_vec(
+                                lo,
+                                hi,
+                                n_active,
+                                QuadConfig {
+                                    rtol,
+                                    atol: 0.0,
+                                    max_depth,
+                                },
+                                &edges,
+                                &mut eval_1d,
+                            );
+                        }
+                        _ => break,
+                    }
+                }
+                let (z, ext) = last_res?;
+                if !z.is_finite() || z <= 0.0 {
+                    return Err(format!(
+                        "GenericPdf 1D normalization integral is non-positive or non-finite ({z}) on [{lo}, {hi}]"
+                    ));
+                }
                 if want_grad {
                     for (slot, &idx) in active.iter().enumerate() {
                         grad_out[idx] += ext[slot];
@@ -409,6 +534,11 @@ impl GenericPdf {
                     return Err(e);
                 }
                 let (total_z, total_g) = res?;
+                if !total_z.is_finite() || total_z <= 0.0 {
+                    return Err(format!(
+                        "GenericPdf 2D normalization integral is non-positive or non-finite ({total_z}) on [{lo0}, {hi0}] x [{lo1}, {hi1}]"
+                    ));
+                }
                 if want_grad {
                     for (slot, &idx) in active.iter().enumerate() {
                         grad_out[idx] += total_g[slot];
@@ -578,6 +708,182 @@ fn quadratic_in_obs(expr: &Expr, target_slots: &[usize], base_args: &[f64]) -> O
     }
 }
 
+/// If `expr` is a polynomial of degree <= 2 in the observable slots `target_slots`,
+/// `a * x^2 + b * x + c`, returns `Some((a, b, c))`.
+fn poly2_in_obs(expr: &Expr, target_slots: &[usize], base_args: &[f64]) -> Option<(f64, f64, f64)> {
+    if !expr_uses_slots(expr, target_slots) {
+        let v = expr.eval_value(base_args);
+        return v.is_finite().then_some((0.0, 0.0, v));
+    }
+    match expr {
+        Expr::Arg(k) if target_slots.contains(k) => Some((0.0, 1.0, 0.0)),
+        Expr::Neg(a) => poly2_in_obs(a, target_slots, base_args).map(|(p, q, r)| (-p, -q, -r)),
+        Expr::Binary('+', a, b) => {
+            let (a1, b1, c1) = poly2_in_obs(a, target_slots, base_args)?;
+            let (a2, b2, c2) = poly2_in_obs(b, target_slots, base_args)?;
+            Some((a1 + a2, b1 + b2, c1 + c2))
+        }
+        Expr::Binary('-', a, b) => {
+            let (a1, b1, c1) = poly2_in_obs(a, target_slots, base_args)?;
+            let (a2, b2, c2) = poly2_in_obs(b, target_slots, base_args)?;
+            Some((a1 - a2, b1 - b2, c1 - c2))
+        }
+        Expr::Binary('*', a, b) => {
+            let (a1, b1, c1) = poly2_in_obs(a, target_slots, base_args)?;
+            let (a2, b2, c2) = poly2_in_obs(b, target_slots, base_args)?;
+            if a1 == 0.0 && a2 == 0.0 {
+                Some((b1 * b2, b1 * c2 + c1 * b2, c1 * c2))
+            } else if a1 == 0.0 && b1 == 0.0 {
+                Some((c1 * a2, c1 * b2, c1 * c2))
+            } else if a2 == 0.0 && b2 == 0.0 {
+                Some((a1 * c2, b1 * c2, c1 * c2))
+            } else {
+                None
+            }
+        }
+        Expr::Binary('/', a, b) => {
+            let (a1, b1, c1) = poly2_in_obs(a, target_slots, base_args)?;
+            let (a2, b2, c2) = poly2_in_obs(b, target_slots, base_args)?;
+            if a2 == 0.0 && b2 == 0.0 && c2 != 0.0 {
+                Some((a1 / c2, b1 / c2, c1 / c2))
+            } else {
+                None
+            }
+        }
+        Expr::Binary('^', base, exp) => {
+            if !expr_uses_slots(exp, target_slots) {
+                let p = exp.eval_value(base_args);
+                if (p - 2.0).abs() <= 1e-12 {
+                    let (a1, b1, c1) = poly2_in_obs(base, target_slots, base_args)?;
+                    if a1 == 0.0 {
+                        return Some((b1 * b1, 2.0 * b1 * c1, c1 * c1));
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Match `slope * f(lin(x)) + intercept` where `f` is `log`/`ln` or `sqrt` and `lin(x)` is
+/// affine in `target_slots`, returning localized `(centre, local_scale)` where the expression
+/// crosses zero (e.g. log-normal `(log(x) - log(mu)) / sigma` or sqrt-Gaussian `(sqrt(x) - c) / s`).
+fn transformed_linear_feature(
+    expr: &Expr,
+    target_slots: &[usize],
+    base_args: &[f64],
+) -> Option<(f64, f64)> {
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Log,
+        Sqrt,
+    }
+    fn decompose(
+        expr: &Expr,
+        target_slots: &[usize],
+        base_args: &[f64],
+    ) -> Option<(Kind, f64, f64, f64, f64)> {
+        // Returns (kind, slope, intercept, inner_s, inner_b) representing
+        // `slope * kind(inner_s * x + inner_b) + intercept`.
+        match expr {
+            Expr::Call(name, args) if args.len() == 1 => {
+                let kind = match name.as_str() {
+                    "log" | "ln" => Kind::Log,
+                    "sqrt" => Kind::Sqrt,
+                    _ => return None,
+                };
+                let (is, ib) = linear_in_obs(&args[0], target_slots, base_args)?;
+                if is != 0.0 && is.is_finite() && ib.is_finite() {
+                    Some((kind, 1.0, 0.0, is, ib))
+                } else {
+                    None
+                }
+            }
+            Expr::Neg(a) => {
+                let (k, s, b, is, ib) = decompose(a, target_slots, base_args)?;
+                Some((k, -s, -b, is, ib))
+            }
+            Expr::Binary('+', a, b) => {
+                if !expr_uses_slots(a, target_slots) {
+                    let v = a.eval_value(base_args);
+                    let (k, s, bi, is, ib) = decompose(b, target_slots, base_args)?;
+                    Some((k, s, bi + v, is, ib))
+                } else if !expr_uses_slots(b, target_slots) {
+                    let v = b.eval_value(base_args);
+                    let (k, s, bi, is, ib) = decompose(a, target_slots, base_args)?;
+                    Some((k, s, bi + v, is, ib))
+                } else {
+                    None
+                }
+            }
+            Expr::Binary('-', a, b) => {
+                if !expr_uses_slots(a, target_slots) {
+                    let v = a.eval_value(base_args);
+                    let (k, s, bi, is, ib) = decompose(b, target_slots, base_args)?;
+                    Some((k, -s, v - bi, is, ib))
+                } else if !expr_uses_slots(b, target_slots) {
+                    let v = b.eval_value(base_args);
+                    let (k, s, bi, is, ib) = decompose(a, target_slots, base_args)?;
+                    Some((k, s, bi - v, is, ib))
+                } else {
+                    None
+                }
+            }
+            Expr::Binary('*', a, b) => {
+                if !expr_uses_slots(a, target_slots) {
+                    let v = a.eval_value(base_args);
+                    let (k, s, bi, is, ib) = decompose(b, target_slots, base_args)?;
+                    Some((k, s * v, bi * v, is, ib))
+                } else if !expr_uses_slots(b, target_slots) {
+                    let v = b.eval_value(base_args);
+                    let (k, s, bi, is, ib) = decompose(a, target_slots, base_args)?;
+                    Some((k, s * v, bi * v, is, ib))
+                } else {
+                    None
+                }
+            }
+            Expr::Binary('/', a, b) => {
+                if !expr_uses_slots(b, target_slots) {
+                    let v = b.eval_value(base_args);
+                    if v != 0.0 && v.is_finite() {
+                        let (k, s, bi, is, ib) = decompose(a, target_slots, base_args)?;
+                        return Some((k, s / v, bi / v, is, ib));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    let (kind, slope, intercept, is, ib) = decompose(expr, target_slots, base_args)?;
+    if !slope.is_finite() || !intercept.is_finite() || slope == 0.0 {
+        return None;
+    }
+    let target_f = -intercept / slope;
+    match kind {
+        Kind::Log => {
+            if !target_f.is_finite() || target_f.abs() > 700.0 {
+                return None;
+            }
+            let u = target_f.exp();
+            let c = (u - ib) / is;
+            let scale = (u / (is * slope)).abs();
+            (c.is_finite() && scale.is_finite() && scale > 0.0).then_some((c, scale))
+        }
+        Kind::Sqrt => {
+            if !target_f.is_finite() || target_f < 0.0 {
+                return None;
+            }
+            let u = target_f * target_f;
+            let c = (u - ib) / is;
+            let scale = (2.0 * target_f / (is * slope)).abs().max(1e-12);
+            (c.is_finite() && scale.is_finite() && scale > 0.0).then_some((c, scale))
+        }
+    }
+}
+
 /// Recursively walk `expr` extracting `(centre, scale)` peak features and comparison breakpoints.
 fn extract_expr_features(
     expr: &Expr,
@@ -611,6 +917,32 @@ fn extract_expr_features(
             }
         }
     }
+    // General expanded quadratic `a*x^2 + b*x + c` (e.g. expanded Gaussian exponent or
+    // relativistic Breit-Wigner `x^2 - M^2`, `EXT-38`).
+    if let Some((a, b, c)) = poly2_in_obs(expr, target_slots, base_args) {
+        if a.is_finite() && b.is_finite() && c.is_finite() && a != 0.0 {
+            let vert = -b / (2.0 * a);
+            let s_vert = 1.0 / a.abs().sqrt();
+            if vert.is_finite() && s_vert.is_finite() && s_vert > 0.0 {
+                features.push((vert, s_vert));
+            }
+            let disc = b * b - 4.0 * a * c;
+            if disc >= 0.0 && disc.is_finite() {
+                let sd = disc.sqrt();
+                for root in [(-b - sd) / (2.0 * a), (-b + sd) / (2.0 * a)] {
+                    let slope = (2.0 * a * root + b).abs();
+                    if root.is_finite() && slope > 0.0 && slope.is_finite() {
+                        features.push((root, 1.0 / slope));
+                    }
+                }
+            }
+            return;
+        }
+    }
+    if let Some((c, s)) = transformed_linear_feature(expr, target_slots, base_args) {
+        features.push((c, s));
+        return;
+    }
     match expr {
         Expr::Compare(_, a, b) => {
             if let (Some((sa, ba)), Some((sb, bb))) = (
@@ -620,6 +952,27 @@ fn extract_expr_features(
                 let ds = sa - sb;
                 if ds.abs() > 0.0 {
                     let bp = (bb - ba) / ds;
+                    if bp.is_finite() {
+                        breakpoints.push(bp);
+                    }
+                }
+            } else if let (Some((a1, b1, c1)), Some((a2, b2, c2))) = (
+                poly2_in_obs(a, target_slots, base_args),
+                poly2_in_obs(b, target_slots, base_args),
+            ) {
+                let (da, db, dc) = (a1 - a2, b1 - b2, c1 - c2);
+                if da.abs() > 0.0 {
+                    let disc = db * db - 4.0 * da * dc;
+                    if disc >= 0.0 && disc.is_finite() {
+                        let sd = disc.sqrt();
+                        for bp in [(-db - sd) / (2.0 * da), (-db + sd) / (2.0 * da)] {
+                            if bp.is_finite() {
+                                breakpoints.push(bp);
+                            }
+                        }
+                    }
+                } else if db.abs() > 0.0 {
+                    let bp = -dc / db;
                     if bp.is_finite() {
                         breakpoints.push(bp);
                     }
@@ -650,28 +1003,30 @@ fn extract_expr_features(
     }
 }
 
-/// Geometrically probe outward from a positive peak `f(c) = fc` to find its approximate half-width.
-fn probe_half_width<F: FnMut(f64) -> f64>(
+/// Geometrically probe outward from a positive peak `f(c) = fc` above local baseline `base_v`
+/// to find its approximate half-width.
+fn probe_half_width_above<F: FnMut(f64) -> f64>(
     c: f64,
     lo: f64,
     hi: f64,
     fc: f64,
+    base_v: f64,
     eval_at: &mut F,
 ) -> Option<f64> {
     let range = hi - lo;
-    let mut delta = 1e-8 * range;
+    let mut delta = 1e-10 * range;
     let max_delta = 0.25 * range;
-    let thresh = 0.5 * fc;
+    let thresh = base_v + 0.5 * (fc - base_v);
     while delta <= max_delta {
         let vl = if c - delta >= lo {
             eval_at(c - delta)
         } else {
-            0.0
+            base_v
         };
         let vr = if c + delta <= hi {
             eval_at(c + delta)
         } else {
-            0.0
+            base_v
         };
         let vmax = vl.max(vr);
         if vmax.is_finite() && vmax <= thresh {
@@ -680,6 +1035,17 @@ fn probe_half_width<F: FnMut(f64) -> f64>(
         delta *= 2.0;
     }
     None
+}
+
+/// Geometrically probe outward from a positive peak `f(c) = fc` to find its approximate half-width.
+fn probe_half_width<F: FnMut(f64) -> f64>(
+    c: f64,
+    lo: f64,
+    hi: f64,
+    fc: f64,
+    eval_at: &mut F,
+) -> Option<f64> {
+    probe_half_width_above(c, lo, hi, fc, 0.0, eval_at)
 }
 
 /// Deduplicate `(centre, scale)` feature pairs by merging near-identical centres (keeping the
