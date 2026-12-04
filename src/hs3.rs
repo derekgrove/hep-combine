@@ -118,19 +118,60 @@ fn rewrite_named_to_positional(expr_text: &str, param_names: &[String]) -> Strin
     out
 }
 
-fn bound_to_json(v: f64) -> Value {
-    if v.is_finite() {
-        json!(v)
+/// Default finite bound magnitude emitted when a `Model` parameter has an infinite bound,
+/// because both the official `pyhf` `v1.0.0` schema and ROOT's HS3 `RooJSONFactoryWSTool`
+/// require finite numeric bounds (never `null`).
+const FINITE_JSON_DEFAULT_BOUND: f64 = 1e6;
+
+/// Convert a `(lo, hi)` bound pair into strictly finite JSON-safe bounds containing `init`.
+fn finite_json_bounds(lo: f64, hi: f64, init: f64) -> (f64, f64) {
+    let mut flo = if lo.is_finite() {
+        lo
     } else {
-        Value::Null
+        (-FINITE_JSON_DEFAULT_BOUND).min(if init.is_finite() { init - 1.0 } else { -1.0 })
+    };
+    let mut fhi = if hi.is_finite() {
+        hi
+    } else {
+        FINITE_JSON_DEFAULT_BOUND.max(if init.is_finite() { init + 1.0 } else { 1.0 })
+    };
+    if flo > fhi {
+        std::mem::swap(&mut flo, &mut fhi);
+    }
+    if init.is_finite() {
+        if init < flo {
+            flo = init;
+        }
+        if init > fhi {
+            fhi = init;
+        }
+    }
+    (flo, fhi)
+}
+
+fn parse_optional_bound(v: Option<&Value>, default: f64, ctx: &str) -> Result<f64, String> {
+    match v {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Number(n)) => {
+            let x = n
+                .as_f64()
+                .ok_or_else(|| format!("{ctx}: bound is not representable as a finite f64"))?;
+            if !x.is_finite() {
+                return Err(format!("{ctx}: bound must be finite"));
+            }
+            Ok(x)
+        }
+        Some(other) => Err(format!("{ctx}: expected numeric bound, got {other}")),
     }
 }
 
-fn json_to_bound(v: Option<&Value>, default: f64) -> f64 {
-    match v {
-        Some(Value::Number(n)) => n.as_f64().unwrap_or(default),
-        _ => default,
+fn validate_bound_pair(lo: f64, hi: f64, ctx: &str) -> Result<(f64, f64), String> {
+    if lo.is_nan() || hi.is_nan() || lo > hi {
+        return Err(format!(
+            "{ctx}: invalid bounds [{lo}, {hi}] (expected lo <= hi)"
+        ));
     }
+    Ok((lo, hi))
 }
 
 fn template_mode_str(mode: TemplateMode) -> &'static str {
@@ -763,7 +804,10 @@ pub fn export_model_to_hs3_json(model: &Model, name: &str) -> Result<String, Str
 
         // Per-bin channel metadata (bin names, channel_mask, BB-lite state)
         for &b in ch_bins {
-            let bb_b = model.bb_bounds[b].map(|(lo, hi)| json!([bound_to_json(lo), bound_to_json(hi)]));
+            let bb_b = model.bb_bounds[b].map(|(lo, hi)| {
+                let (flo, fhi) = finite_json_bounds(lo, hi, model.bb_initial[b]);
+                json!([flo, fhi])
+            });
             channel_bin_meta.push(json!({
                 "bin": model.bins[b],
                 "channel": ch_name,
@@ -849,16 +893,18 @@ pub fn export_model_to_hs3_json(model: &Model, name: &str) -> Result<String, Str
         aux_dist_names.push(cname);
     }
 
-    // Domains (parameter bounds)
+    // Domains (parameter bounds — always finite numbers, never `null`, for ROOT RooJSONFactoryWSTool)
     let domain_axes: Vec<Value> = model
         .names
         .iter()
-        .zip(&model.bounds)
-        .map(|(pname, &(lo, hi))| {
+        .enumerate()
+        .map(|(k, pname)| {
+            let (lo, hi) = model.bounds[k];
+            let (flo, fhi) = finite_json_bounds(lo, hi, model.initial[k]);
             json!({
                 "name": pname,
-                "min": bound_to_json(lo),
-                "max": bound_to_json(hi),
+                "min": flo,
+                "max": fhi,
             })
         })
         .collect();
@@ -881,11 +927,13 @@ pub fn export_model_to_hs3_json(model: &Model, name: &str) -> Result<String, Str
         .iter()
         .enumerate()
         .map(|(k, pname)| {
+            let (glo, ghi) =
+                finite_json_bounds(model.gobs_bounds[k].0, model.gobs_bounds[k].1, model.gobs[k]);
             json!({
                 "name": format!("{pname}_obs"),
                 "parameter": pname,
                 "value": model.gobs[k],
-                "bounds": [bound_to_json(model.gobs_bounds[k].0), bound_to_json(model.gobs_bounds[k].1)],
+                "bounds": [glo, ghi],
             })
         })
         .collect();
@@ -1128,15 +1176,28 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
         );
     }
 
-    // Parse domain bounds
+    // Parse domain bounds (strictly validating finiteness & lo <= hi)
     let mut domain_bounds: HashMap<String, (f64, f64)> = HashMap::new();
     for dom in domains_arr {
         if let Some(axes) = dom.get("axes").and_then(Value::as_array) {
             for ax in axes {
                 if let Some(pname) = ax.get("name").and_then(Value::as_str) {
-                    let lo = json_to_bound(ax.get("min"), f64::NEG_INFINITY);
-                    let hi = json_to_bound(ax.get("max"), f64::INFINITY);
-                    domain_bounds.insert(pname.to_string(), (lo, hi));
+                    let lo = parse_optional_bound(
+                        ax.get("min"),
+                        f64::NEG_INFINITY,
+                        &format!("import_model_from_hs3_json: domain axis '{pname}'.min"),
+                    )?;
+                    let hi = parse_optional_bound(
+                        ax.get("max"),
+                        f64::INFINITY,
+                        &format!("import_model_from_hs3_json: domain axis '{pname}'.max"),
+                    )?;
+                    let pair = validate_bound_pair(
+                        lo,
+                        hi,
+                        &format!("import_model_from_hs3_json: domain axis '{pname}'"),
+                    )?;
+                    domain_bounds.insert(pname.to_string(), pair);
                 }
             }
         }
@@ -1190,9 +1251,22 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
                         gobs_values.insert(pname.to_string(), v);
                     }
                     if let Some(b_arr) = p.get("bounds").and_then(Value::as_array) {
-                        let lo = json_to_bound(b_arr.first(), f64::NEG_INFINITY);
-                        let hi = json_to_bound(b_arr.get(1), f64::INFINITY);
-                        gobs_bounds_map.insert(pname.to_string(), (lo, hi));
+                        let lo = parse_optional_bound(
+                            b_arr.first(),
+                            f64::NEG_INFINITY,
+                            &format!("import_model_from_hs3_json: global_observables '{pname}'.bounds[0]"),
+                        )?;
+                        let hi = parse_optional_bound(
+                            b_arr.get(1),
+                            f64::INFINITY,
+                            &format!("import_model_from_hs3_json: global_observables '{pname}'.bounds[1]"),
+                        )?;
+                        let pair = validate_bound_pair(
+                            lo,
+                            hi,
+                            &format!("import_model_from_hs3_json: global_observables '{pname}'"),
+                        )?;
+                        gobs_bounds_map.insert(pname.to_string(), pair);
                     }
                 }
             }
@@ -1338,15 +1412,26 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
             let binit = bm
                 .and_then(|m| m.get("bb_initial").and_then(Value::as_f64))
                 .unwrap_or(0.0);
-            let bbounds = bm
-                .and_then(|m| m.get("bb_bounds"))
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    (
-                        json_to_bound(arr.first(), f64::NEG_INFINITY),
-                        json_to_bound(arr.get(1), f64::INFINITY),
-                    )
-                });
+            let bbounds = match bm.and_then(|m| m.get("bb_bounds")).and_then(Value::as_array) {
+                Some(arr) => {
+                    let lo = parse_optional_bound(
+                        arr.first(),
+                        f64::NEG_INFINITY,
+                        &format!("import_model_from_hs3_json: bin '{bname}'.bb_bounds[0]"),
+                    )?;
+                    let hi = parse_optional_bound(
+                        arr.get(1),
+                        f64::INFINITY,
+                        &format!("import_model_from_hs3_json: bin '{bname}'.bb_bounds[1]"),
+                    )?;
+                    Some(validate_bound_pair(
+                        lo,
+                        hi,
+                        &format!("import_model_from_hs3_json: bin '{bname}'.bb_bounds"),
+                    )?)
+                }
+                None => None,
+            };
             let bfrozen = bm.and_then(|m| m.get("bb_frozen").and_then(Value::as_f64));
 
             bins.push(bname);
@@ -2557,49 +2642,120 @@ pub fn import_pyhf_json(json_str: &str) -> Result<Model, String> {
         sigmas: Option<Vec<f64>>,
     }
 
-    let mut poi_name = String::new();
     let mut param_cfgs: HashMap<String, PyhfParamCfg> = HashMap::new();
-    if let Some(meas0) = obj
+    let measurements = obj
         .get("measurements")
         .and_then(Value::as_array)
-        .and_then(|a| a.first())
-    {
-        if let Some(cfg) = meas0.get("config").and_then(Value::as_object) {
-            if let Some(p) = cfg.get("poi").and_then(Value::as_str) {
-                poi_name = p.to_string();
+        .ok_or_else(|| "import_pyhf_json: missing 'measurements' array".to_string())?;
+    let meas0 = measurements
+        .first()
+        .ok_or_else(|| "import_pyhf_json: 'measurements' array is empty".to_string())?;
+    let cfg = meas0
+        .get("config")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "import_pyhf_json: measurements[0] missing 'config' object".to_string())?;
+    let poi_name = match cfg.get("poi") {
+        Some(Value::String(p)) if !p.trim().is_empty() => p.clone(),
+        Some(other) => {
+            return Err(format!(
+                "import_pyhf_json: measurements[0].config.poi must be a non-empty string, got {other}"
+            ));
+        }
+        None => {
+            return Err(
+                "import_pyhf_json: measurements[0].config missing required 'poi' parameter name"
+                    .into(),
+            );
+        }
+    };
+    if let Some(plist_val) = cfg.get("parameters") {
+        let plist = plist_val.as_array().ok_or_else(|| {
+            "import_pyhf_json: measurements[0].config.parameters must be an array".to_string()
+        })?;
+        for (pi, p) in plist.iter().enumerate() {
+            let pobj = p.as_object().ok_or_else(|| {
+                format!("import_pyhf_json: measurements[0].config.parameters[{pi}] must be an object")
+            })?;
+            let pname = pobj
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    format!(
+                        "import_pyhf_json: measurements[0].config.parameters[{pi}] missing non-empty string 'name'"
+                    )
+                })?;
+            let mut pc = PyhfParamCfg::default();
+            if let Some(v) = pobj.get("inits") {
+                pc.inits = Some(parse_f64_vec(
+                    v,
+                    &format!("import_pyhf_json: parameter '{pname}'.inits"),
+                )?);
             }
-            if let Some(plist) = cfg.get("parameters").and_then(Value::as_array) {
-                for p in plist {
-                    let Some(pname) = p.get("name").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let mut pc = PyhfParamCfg::default();
-                    if let Some(v) = p.get("inits") {
-                        pc.inits = parse_f64_vec(v, "measurements.parameters.inits").ok();
+            if let Some(b_val) = pobj.get("bounds") {
+                let arr = b_val.as_array().ok_or_else(|| {
+                    format!("import_pyhf_json: parameter '{pname}'.bounds must be an array of [lo, hi] pairs")
+                })?;
+                let mut bs = Vec::with_capacity(arr.len());
+                for (bi, pair) in arr.iter().enumerate() {
+                    let pa = pair.as_array().ok_or_else(|| {
+                        format!(
+                            "import_pyhf_json: parameter '{pname}'.bounds[{bi}] must be a [lo, hi] array"
+                        )
+                    })?;
+                    if pa.len() != 2 {
+                        return Err(format!(
+                            "import_pyhf_json: parameter '{pname}'.bounds[{bi}] must have length 2, got {}",
+                            pa.len()
+                        ));
                     }
-                    if let Some(arr) = p.get("bounds").and_then(Value::as_array) {
-                        let mut bs = Vec::with_capacity(arr.len());
-                        for pair in arr {
-                            if let Some(pa) = pair.as_array() {
-                                let lo = json_to_bound(pa.first(), f64::NEG_INFINITY);
-                                let hi = json_to_bound(pa.get(1), f64::INFINITY);
-                                bs.push((lo, hi));
-                            }
-                        }
-                        if !bs.is_empty() {
-                            pc.bounds = Some(bs);
-                        }
-                    }
-                    pc.fixed = p.get("fixed").and_then(Value::as_bool);
-                    if let Some(v) = p.get("auxdata") {
-                        pc.auxdata = parse_f64_vec(v, "measurements.parameters.auxdata").ok();
-                    }
-                    if let Some(v) = p.get("sigmas") {
-                        pc.sigmas = parse_f64_vec(v, "measurements.parameters.sigmas").ok();
-                    }
-                    param_cfgs.insert(pname.to_string(), pc);
+                    let lo = pa[0].as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                        format!(
+                            "import_pyhf_json: parameter '{pname}'.bounds[{bi}][0] must be a finite number"
+                        )
+                    })?;
+                    let hi = pa[1].as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                        format!(
+                            "import_pyhf_json: parameter '{pname}'.bounds[{bi}][1] must be a finite number"
+                        )
+                    })?;
+                    bs.push(validate_bound_pair(
+                        lo,
+                        hi,
+                        &format!("import_pyhf_json: parameter '{pname}'.bounds[{bi}]"),
+                    )?);
+                }
+                if !bs.is_empty() {
+                    pc.bounds = Some(bs);
                 }
             }
+            if let Some(f_val) = pobj.get("fixed") {
+                let fixed_bool = f_val.as_bool().ok_or_else(|| {
+                    format!("import_pyhf_json: parameter '{pname}'.fixed must be a boolean")
+                })?;
+                pc.fixed = Some(fixed_bool);
+            }
+            if let Some(v) = pobj.get("auxdata") {
+                pc.auxdata = Some(parse_f64_vec(
+                    v,
+                    &format!("import_pyhf_json: parameter '{pname}'.auxdata"),
+                )?);
+            }
+            if let Some(v) = pobj.get("sigmas") {
+                let sigs = parse_f64_vec(
+                    v,
+                    &format!("import_pyhf_json: parameter '{pname}'.sigmas"),
+                )?;
+                for (si, &sv) in sigs.iter().enumerate() {
+                    if !(sv.is_finite() && sv > 0.0) {
+                        return Err(format!(
+                            "import_pyhf_json: parameter '{pname}'.sigmas[{si}] must be finite and > 0, got {sv}"
+                        ));
+                    }
+                }
+                pc.sigmas = Some(sigs);
+            }
+            param_cfgs.insert(pname.to_string(), pc);
         }
     }
 
@@ -2677,36 +2833,57 @@ pub fn import_pyhf_json(json_str: &str) -> Result<Model, String> {
                     sdata.len()
                 ));
             }
-            let modifiers = s
-                .get("modifiers")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+            let modifiers: &[Value] = match s.get("modifiers") {
+                None => &[],
+                Some(v) => v.as_array().map(Vec::as_slice).ok_or_else(|| {
+                    format!(
+                        "import_pyhf_json: sample '{sname}' in '{ch_name}' field 'modifiers' must be an array"
+                    )
+                })?,
+            };
 
             // Check if sample is scaled by the POI
             let mut sample_has_poi = false;
-            for m in modifiers {
-                let mtype = m.get("type").and_then(Value::as_str).unwrap_or("");
-                let mname = m.get("name").and_then(Value::as_str).unwrap_or("");
+            for (mi, m) in modifiers.iter().enumerate() {
+                let mobj = m.as_object().ok_or_else(|| {
+                    format!(
+                        "import_pyhf_json: modifier[{mi}] on sample '{sname}' in '{ch_name}' must be an object"
+                    )
+                })?;
+                let mtype = mobj
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        format!(
+                            "import_pyhf_json: modifier[{mi}] on sample '{sname}' in '{ch_name}' missing string 'type'"
+                        )
+                    })?;
+                let mname = mobj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        format!(
+                            "import_pyhf_json: modifier[{mi}] ('{mtype}') on sample '{sname}' in '{ch_name}' missing non-empty string 'name'"
+                        )
+                    })?;
                 match mtype {
                     "normsys" | "histosys" => {
-                        if !mname.is_empty() && !lnn_names.contains(&mname.to_string()) {
+                        if !lnn_names.contains(&mname.to_string()) {
                             lnn_names.push(mname.to_string());
                         }
                     }
                     "normfactor" => {
-                        if !poi_name.is_empty() && mname == poi_name {
+                        if mname == poi_name {
                             sample_has_poi = true;
-                        } else if !mname.is_empty()
-                            && !lnn_names.contains(&mname.to_string())
+                        } else if !lnn_names.contains(&mname.to_string())
                             && !rp_names.contains(&mname.to_string())
                         {
                             rp_names.push(mname.to_string());
                         }
                     }
                     "lumi" => {
-                        if !mname.is_empty()
-                            && !lnn_names.contains(&mname.to_string())
+                        if !lnn_names.contains(&mname.to_string())
                             && !rp_names.contains(&mname.to_string())
                         {
                             rp_names.push(mname.to_string());
@@ -2721,16 +2898,17 @@ pub fn import_pyhf_json(json_str: &str) -> Result<Model, String> {
                         }
                     }
                     "shapesys" => {
-                        if let Some(dv) = m
-                            .get("data")
-                            .and_then(|v| parse_f64_vec(v, "shapesys.data").ok())
-                        {
-                            for (loc, &delta) in dv.iter().enumerate() {
-                                if delta > 0.0 && sdata.get(loc).copied().unwrap_or(0.0) > 0.0 {
-                                    let pname = format!("{mname}_bin{loc}");
-                                    if !shapesys_names.contains(&pname) {
-                                        shapesys_names.push(pname);
-                                    }
+                        let dv = parse_f64_vec(
+                            mobj.get("data").ok_or_else(|| {
+                                format!("import_pyhf_json: shapesys '{mname}' missing 'data'")
+                            })?,
+                            &format!("shapesys[{mname}].data"),
+                        )?;
+                        for (loc, &delta) in dv.iter().enumerate() {
+                            if delta > 0.0 && sdata.get(loc).copied().unwrap_or(0.0) > 0.0 {
+                                let pname = format!("{mname}_bin{loc}");
+                                if !shapesys_names.contains(&pname) {
+                                    shapesys_names.push(pname);
                                 }
                             }
                         }
@@ -2763,8 +2941,11 @@ pub fn import_pyhf_json(json_str: &str) -> Result<Model, String> {
         }
     }
 
-    if poi_name.is_empty() {
-        poi_name = "mu".to_string();
+    let poi_in_model = is_signal.iter().any(|&s| s);
+    if !poi_in_model {
+        return Err(format!(
+            "import_pyhf_json: POI '{poi_name}' is not referenced as a 'normfactor' modifier on any sample in the workspace"
+        ));
     }
     // Ensure poi_name is not duplicated in rp_names or lnn_names
     rp_names.retain(|n| n != &poi_name);
@@ -2816,36 +2997,49 @@ pub fn import_pyhf_json(json_str: &str) -> Result<Model, String> {
     bounds[poi_idx] = (0.0, f64::INFINITY);
 
     // Apply measurement parameter configurations in deterministic `names` order (REV-ARCH-15).
+    // Supports both scalar parameter names and per-bin vector configs (`<base>_bin<loc>`).
     for (k, pname) in names.iter().enumerate() {
-        let Some(pc) = param_cfgs.get(pname) else {
+        let (pc, slot) = if let Some(pc) = param_cfgs.get(pname) {
+            (pc, 0usize)
+        } else if let Some((base, suffix)) = pname.rsplit_once("_bin") {
+            if let (Ok(loc), Some(pc)) = (suffix.parse::<usize>(), param_cfgs.get(base)) {
+                (pc, loc)
+            } else {
+                continue;
+            }
+        } else {
             continue;
         };
         if let Some(inits) = &pc.inits {
-            if let Some(&v) = inits.first() {
+            if let Some(&v) = inits.get(slot).or_else(|| inits.first()) {
                 initial[k] = v;
             }
         }
         if let Some(bs) = &pc.bounds {
-            if let Some(&b) = bs.first() {
-                bounds[k] = b;
+            if let Some(&b) = bs.get(slot).or_else(|| bs.first()) {
+                bounds[k] = validate_bound_pair(
+                    b.0,
+                    b.1,
+                    &format!("import_pyhf_json: parameter '{pname}'"),
+                )?;
             }
         }
         if pc.fixed == Some(true) && !constant.contains(&k) {
             constant.push(k);
         }
         if let Some(aux) = &pc.auxdata {
-            if let Some(&a0) = aux.first() {
+            if let Some(&a0) = aux.get(slot).or_else(|| aux.first()) {
                 gobs[k] = a0;
             }
         }
         // Gaussian constraint on lumi (or constrained normfactor) when sigmas is specified
         if let Some(sigs) = &pc.sigmas {
-            if let Some(&sig0) = sigs.first() {
+            if let Some(&sig0) = sigs.get(slot).or_else(|| sigs.first()) {
                 if sig0 > 0.0 {
                     let mean = pc
                         .auxdata
                         .as_ref()
-                        .and_then(|a| a.first().copied())
+                        .and_then(|a| a.get(slot).or_else(|| a.first()).copied())
                         .unwrap_or(1.0);
                     gobs[k] = mean;
                     let c = Constraint {
@@ -2910,17 +3104,16 @@ pub fn import_pyhf_json(json_str: &str) -> Result<Model, String> {
                                     rate_param_cells[rp_j].push(c);
                                 }
                             }
-                            // Ensure lumi has a Gaussian constraint (default 1.0 +/- 0.017 if not specified in measurements)
-                            if !constraints.iter().any(|c| c.index == p_idx) {
-                                let mean = gobs[p_idx];
-                                let mean = if mean > 0.0 { mean } else { 1.0 };
-                                gobs[p_idx] = mean;
-                                constraints.push(Constraint {
-                                    index: p_idx,
-                                    mean,
-                                    sigma_down: 0.017,
-                                    sigma_up: 0.017,
-                                });
+                            // Require explicit lumi constraint configuration (sigmas & auxdata) in measurements;
+                            // never silently invent a default 0.017 uncertainty (EXT-37).
+                            let has_lumi_cfg = param_cfgs.get(mname).is_some_and(|pc| {
+                                pc.sigmas.as_ref().is_some_and(|s| !s.is_empty())
+                                    && pc.auxdata.as_ref().is_some_and(|a| !a.is_empty())
+                            });
+                            if !has_lumi_cfg || !constraints.iter().any(|c| c.index == p_idx) {
+                                return Err(format!(
+                                    "import_pyhf_json: 'lumi' modifier '{mname}' requires explicit 'sigmas' and 'auxdata' in measurements[0].config.parameters"
+                                ));
                             }
                         }
                     }
@@ -3227,54 +3420,38 @@ pub fn import_pyhf_json(json_str: &str) -> Result<Model, String> {
     })
 }
 
-/// Default finite bound magnitude emitted when a `Model` parameter has an infinite bound,
-/// because the official `pyhf` `v1.0.0` JSON schema requires finite `[number, number]` pairs
-/// in `measurements[].config.parameters[].bounds` (never `null`).
-const PYHF_DEFAULT_BOUND: f64 = 1e6;
-
-/// Convert a `(lo, hi)` bound pair into finite `pyhf` `v1.0.0` schema-valid bounds containing `init`.
-fn pyhf_finite_bounds(lo: f64, hi: f64, init: f64) -> (f64, f64) {
-    let mut flo = if lo.is_finite() {
-        lo
-    } else {
-        (-PYHF_DEFAULT_BOUND).min(init - 1.0)
-    };
-    let mut fhi = if hi.is_finite() {
-        hi
-    } else {
-        PYHF_DEFAULT_BOUND.max(init + 1.0)
-    };
-    if flo > fhi {
-        std::mem::swap(&mut flo, &mut fhi);
-    }
-    if init.is_finite() {
-        if init < flo {
-            flo = init;
-        }
-        if init > fhi {
-            fhi = init;
-        }
-    }
-    (flo, fhi)
+/// Result of exporting a binned [`Model`] to a `pyhf` `v1.0.0` JSON workspace, including any
+/// explicit likelihood-approximation warnings (`EXT-21`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PyhfExport {
+    /// Pretty-printed, schema-valid `pyhf` `v1.0.0` JSON string.
+    pub json: String,
+    /// Human-readable warnings describing constructs exported with known `pyhf` approximations
+    /// (e.g. asymmetric `lnN` `normsys` code4 vs Combine AsymPow, Gaussian `autoMCStats` -> `staterror`).
+    pub warnings: Vec<String>,
 }
 
-/// Decompose a pure multiplicative `Expr` (`c`, `@i`, `a * b`, `a / c`) into `(const_scale, param_indices)`.
+/// Decompose a pure linear single-parameter scaling `Expr` (`c`, `@i`, `c * @i`, `@i * c`, `@i / c`)
+/// into `(const_scale, Option<param_idx>)`.
 ///
-/// Returns `None` for non-multiplicative formulas (e.g. `0.8 + 0.2*@0`).
-fn extract_product_formula(expr: &Expr, args: &[usize]) -> Option<(f64, Vec<usize>)> {
+/// Returns `None` for ANY general, non-linear, or multi-parameter formula (such as `(@0*@0)`,
+/// `(@0*@1)`, or `0.8 + 0.2*@0`) that `pyhf` `v1.0.0` cannot represent faithfully (`EXT-21`).
+fn extract_linear_single_param_formula(expr: &Expr, args: &[usize]) -> Option<(f64, Option<usize>)> {
     match expr {
-        Expr::Number(v) if v.is_finite() => Some((*v, Vec::new())),
-        Expr::Arg(i) => args.get(*i).copied().map(|p| (1.0, vec![p])),
+        Expr::Number(v) if v.is_finite() => Some((*v, None)),
+        Expr::Arg(i) => args.get(*i).copied().map(|p| (1.0, Some(p))),
         Expr::Binary('*', a, b) => {
-            let (ca, mut pa) = extract_product_formula(a, args)?;
-            let (cb, pb) = extract_product_formula(b, args)?;
-            pa.extend(pb);
-            Some((ca * cb, pa))
+            let (ca, pa) = extract_linear_single_param_formula(a, args)?;
+            let (cb, pb) = extract_linear_single_param_formula(b, args)?;
+            match (pa, pb) {
+                (None, p) | (p, None) => Some((ca * cb, p)),
+                (Some(_), Some(_)) => None,
+            }
         }
         Expr::Binary('/', a, b) => {
-            let (ca, pa) = extract_product_formula(a, args)?;
-            let (cb, pb) = extract_product_formula(b, args)?;
-            if pb.is_empty() && cb != 0.0 && cb.is_finite() {
+            let (ca, pa) = extract_linear_single_param_formula(a, args)?;
+            let (cb, pb) = extract_linear_single_param_formula(b, args)?;
+            if pb.is_none() && cb != 0.0 && cb.is_finite() {
                 Some((ca / cb, pa))
             } else {
                 None
@@ -3284,11 +3461,7 @@ fn extract_product_formula(expr: &Expr, args: &[usize]) -> Option<(f64, Vec<usiz
     }
 }
 
-/// Extract a `pyhf` `shapesys` base name from a per-process Poisson `CellStat` parameter name.
-///
-/// Preserves `<base>_bin<digits>` names imported from `pyhf` workspaces, while giving Combine's
-/// `prop_bin<ch>_bin<k>_<proc>` names a per-(channel, process) base name so different processes
-/// in the same channel never collide on re-import.
+/// Extract a `pyhf` `shapesys` base name from an imported `pyhf` `shapesys` `CellStat` parameter name.
 fn pyhf_shapesys_base_name(full: &str, ch_name: &str, proc_name: &str) -> String {
     if let Some((prefix, suffix)) = full.rsplit_once("_bin") {
         if !prefix.is_empty()
@@ -3302,16 +3475,21 @@ fn pyhf_shapesys_base_name(full: &str, ch_name: &str, proc_name: &str) -> String
 }
 
 /// Export a binned [`Model`] to a standard, deterministic, schema-valid `pyhf` `v1.0.0` JSON
-/// workspace string.
+/// workspace together with explicit approximation warnings (`EXT-21`).
 ///
-/// Handles counting and multi-bin shape models, symmetric and asymmetric `lnN` (`normsys`),
-/// flat uniform `lnU` (exact bounded `normfactor` when uniform across affected cells),
-/// `shape`/`shapeN` morphing (`histosys` cleanly separated from `normsys`, honoring `Morph::scale`),
-/// `rateParam` and multiplicative formula `rateParam` (`normfactor` / `lumi`), `gmN` and
-/// per-process `autoMCStats` (`shapesys` / additive `histosys`), and merged Barlow-Beeston-lite
-/// `autoMCStats` (`staterror`). Output modifier and parameter ordering is strictly deterministic
-/// (`REV-ARCH-15`).
-pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
+/// Refuses loudly (`Err`) naming the offending construct/parameter for anything `pyhf` `v1.0.0`
+/// cannot represent faithfully:
+/// - Non-trivial / non-linear / multi-parameter `rateParam` formulas (e.g. `(@0*@0)`),
+///   `YieldScale::Expr` physics-model formulas, and `constr` formula constraints;
+/// - Combine `gmN` Poisson systematics;
+/// - Combine per-process `autoMCStats` (`CellStat` Poisson/Gaussian below threshold);
+/// - Non-uniform flat `lnU` nuisances that cannot map to a bounded `normfactor`;
+/// - Asymmetric (bifurcated Gaussian) `param` constraints and masked channels.
+///
+/// Records explicit warnings in [`PyhfExport::warnings`] whenever an exported construct uses an
+/// approximate `pyhf` counterpart (asymmetric `lnN` `normsys`, Gaussian `autoMCStats` `staterror`,
+/// or `shape` morphing with `scale != 1` / `log` morphing). All emitted bounds are strictly finite.
+pub fn export_pyhf_json_with_warnings(model: &Model) -> Result<PyhfExport, String> {
     if model.bins.is_empty() {
         return Err("export_pyhf_json: model has no bins".into());
     }
@@ -3319,6 +3497,92 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
     let (nom_shapes, cell_template) = nominal_template_shapes(model);
     let poisson_set: HashSet<usize> = model.poisson.iter().copied().collect();
     let const_set: HashSet<usize> = model.constant.iter().copied().collect();
+
+    // -------------------------------------------------------------------------
+    // Pre-flight exactness validation (`EXT-21`): refuse constructs pyhf cannot represent
+    // -------------------------------------------------------------------------
+    if let Some(ye) = model.yield_exprs.first() {
+        return Err(format!(
+            "export_pyhf_json: cannot represent yield formula '{}' ({}) in pyhf v1.0.0 (pyhf has no formula modifier); use HS3 v0.2 (--to-hs3) for exact export",
+            ye.name,
+            expr_to_string(&ye.expr)
+        ));
+    }
+    if let Some(fc) = model.formula_constraints.first() {
+        return Err(format!(
+            "export_pyhf_json: cannot represent formula constraint '{}' ({}) in pyhf v1.0.0 (pyhf has no formula constraint); use HS3 v0.2 (--to-hs3) for exact export",
+            fc.name,
+            expr_to_string(&fc.expr)
+        ));
+    }
+    if model.channel_mask.iter().any(|&m| m) {
+        let masked_chs: Vec<String> = channels
+            .iter()
+            .filter(|(_, bins)| bins.iter().any(|&b| model.channel_mask[b]))
+            .map(|(ch, _)| ch.clone())
+            .collect();
+        return Err(format!(
+            "export_pyhf_json: cannot represent masked channel(s) [{}] in pyhf v1.0.0; use HS3 v0.2 (--to-hs3) for exact export",
+            masked_chs.join(", ")
+        ));
+    }
+    for c in &model.constraints {
+        if c.is_asymmetric() {
+            let pname = model
+                .names
+                .get(c.index)
+                .map(String::as_str)
+                .unwrap_or("<unknown>");
+            return Err(format!(
+                "export_pyhf_json: cannot represent asymmetric bifurcated Gaussian constraint on parameter '{pname}' (sigma_down={}, sigma_up={}) in pyhf v1.0.0; use HS3 v0.2 (--to-hs3) for exact export",
+                c.sigma_down, c.sigma_up
+            ));
+        }
+    }
+    if !model.ignored_constraints.is_empty() {
+        let ignored_names: Vec<&str> = model
+            .ignored_constraints
+            .iter()
+            .filter_map(|&k| model.names.get(k).map(String::as_str))
+            .collect();
+        return Err(format!(
+            "export_pyhf_json: cannot represent ignored constraint(s) [{}] in pyhf v1.0.0; use HS3 v0.2 (--to-hs3) for exact export",
+            ignored_names.join(", ")
+        ));
+    }
+    // Refuse Combine `gmN` systematics (`rateParam` with Poisson constraint)
+    for rp_j in 0..model.n_rp {
+        let p_idx = model.n_lnn + rp_j;
+        if poisson_set.contains(&p_idx) {
+            let rp_name = model
+                .rp_names
+                .get(rp_j)
+                .map(String::as_str)
+                .unwrap_or("<gmN>");
+            let n_gmn = model.gobs.get(p_idx).copied().unwrap_or(0.0);
+            return Err(format!(
+                "export_pyhf_json: cannot faithfully represent Combine 'gmN' systematic '{rp_name}' (N={n_gmn}) in pyhf v1.0.0 (pyhf has no exact equivalent for Combine gmN event-count/cross-channel Poisson systematics); use HS3 v0.2 (--to-hs3) for exact export"
+            ));
+        }
+    }
+    // Refuse Combine per-process `autoMCStats` (`CellStat` Gaussian below-threshold OR Combine `prop_bin*` Poisson)
+    for cs in &model.cell_stats {
+        let pname = model
+            .names
+            .get(cs.param)
+            .map(String::as_str)
+            .unwrap_or("<cell_stat>");
+        if cs.poisson.is_none() {
+            return Err(format!(
+                "export_pyhf_json: cannot faithfully represent Combine per-process Gaussian autoMCStats parameter '{pname}' in pyhf v1.0.0; use HS3 v0.2 (--to-hs3) for exact export"
+            ));
+        }
+        if pname.starts_with("prop_bin") {
+            return Err(format!(
+                "export_pyhf_json: cannot faithfully represent Combine Poisson-regime per-process autoMCStats parameter '{pname}' in pyhf v1.0.0 (pyhf shapesys semantics differ and collide across processes); use HS3 v0.2 (--to-hs3) for exact export"
+            ));
+        }
+    }
 
     let lnn_maps: Vec<HashMap<usize, (f64, f64)>> = model
         .lnn
@@ -3341,14 +3605,25 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
 
     // Detect uniform flat `lnU` nuisances that map EXACTLY to a bounded `pyhf` `normfactor`
     // (`inits = [1.0]`, `bounds = [[lo, hi]]`) with zero likelihood distortion.
+    // Refuse any non-uniform/morphed flat `lnU` rather than silently adding a Gaussian constraint!
     let mut flat_lnu_bounds: HashMap<usize, (f64, f64)> = HashMap::new();
     for k in 0..model.n_lnn {
-        if !model.is_flat(k) || morph_params.contains(&k) {
+        if !model.is_flat(k) {
             continue;
         }
         let col = &model.lnn[k];
         if col.cells.is_empty() {
             continue;
+        }
+        let lnn_name = model
+            .lnn_names
+            .get(k)
+            .map(String::as_str)
+            .unwrap_or("<lnU>");
+        if morph_params.contains(&k) {
+            return Err(format!(
+                "export_pyhf_json: cannot faithfully represent flat shape nuisance '{lnn_name}' (`shapeU`) in pyhf v1.0.0 (pyhf histosys always adds a unit Gaussian constraint); use HS3 v0.2 (--to-hs3) for exact export"
+            ));
         }
         let (lhi0, llo0) = (col.log_hi[0], col.log_lo[0]);
         if lhi0.abs() < 1e-15 && llo0.abs() < 1e-15 {
@@ -3368,20 +3643,65 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
                 (hi_val, lo_val)
             };
             flat_lnu_bounds.insert(k, (lo, hi));
+        } else {
+            return Err(format!(
+                "export_pyhf_json: cannot faithfully represent non-uniform flat 'lnU' systematic '{lnn_name}' in pyhf v1.0.0 (pyhf normsys adds a unit Gaussian constraint); use HS3 v0.2 (--to-hs3) for exact export"
+            ));
         }
     }
 
-    // Pre-decompose simple multiplicative rateParam formulas (e.g. `(@0)` in `rate_formula.txt`)
-    let formula_products: Vec<Option<(f64, Vec<usize>)>> = model
-        .formulas
-        .iter()
-        .map(|fm| extract_product_formula(&fm.expr, &fm.args))
-        .collect();
+    // Validate `rateParam` formulas: allow ONLY exact pure constant / linear single-parameter scaling
+    // (`c` or `c * @0` with `c > 0`, non-Poisson), refusing all general/nonlinear formulas (`EXT-21`).
+    let mut formula_linear: Vec<Option<(f64, Option<usize>)>> =
+        Vec::with_capacity(model.formulas.len());
+    for fm in &model.formulas {
+        if fm.cells.is_empty() {
+            formula_linear.push(None);
+            continue;
+        }
+        let Some((cscale, param_opt)) = extract_linear_single_param_formula(&fm.expr, &fm.args)
+        else {
+            let arg_names: Vec<&str> = fm
+                .args
+                .iter()
+                .filter_map(|&k| model.names.get(k).map(String::as_str))
+                .collect();
+            return Err(format!(
+                "export_pyhf_json: cannot represent rateParam formula '{}' = '{}' (args: [{}]) in pyhf v1.0.0 (pyhf has no formula modifier); use HS3 v0.2 (--to-hs3) for exact export",
+                fm.name,
+                expr_to_string(&fm.expr),
+                arg_names.join(", ")
+            ));
+        };
+        if !(cscale.is_finite() && cscale > 0.0) {
+            return Err(format!(
+                "export_pyhf_json: cannot represent rateParam formula '{}' = '{}' with non-positive scale {cscale} in pyhf v1.0.0; use HS3 v0.2 (--to-hs3) for exact export",
+                fm.name,
+                expr_to_string(&fm.expr)
+            ));
+        }
+        if let Some(pk) = param_opt {
+            if poisson_set.contains(&pk) {
+                let pname = model.names.get(pk).map(String::as_str).unwrap_or("<param>");
+                return Err(format!(
+                    "export_pyhf_json: cannot represent rateParam formula '{}' referencing Poisson parameter '{pname}' in pyhf v1.0.0; use HS3 v0.2 (--to-hs3) for exact export",
+                    fm.name
+                ));
+            }
+        }
+        formula_linear.push(Some((cscale, param_opt)));
+    }
 
     let mut ch_json: Vec<Value> = Vec::with_capacity(channels.len());
     let mut obs_json: Vec<Value> = Vec::with_capacity(channels.len());
     let mut emitted_params: HashSet<String> = HashSet::new();
     emitted_params.insert(model.poi.clone());
+    // Track shapesys modifier names globally so collisions across channels/samples fail loudly
+    let mut shapesys_owner: HashMap<String, (String, String)> = HashMap::new();
+    // Collect explicit approximation warnings deterministically
+    let mut asym_lnn_warned: Vec<String> = Vec::new();
+    let mut staterror_channels_warned: Vec<String> = Vec::new();
+    let mut shape_interp_warned: Vec<String> = Vec::new();
 
     for (ch_name, ch_bins) in &channels {
         let nb = ch_bins.len();
@@ -3409,31 +3729,49 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
                 .get(proc_name)
                 .cloned()
                 .unwrap_or_else(|| vec![None; nb]);
+            let present_cells: Vec<usize> = slots.iter().filter_map(|&oc| oc).collect();
 
-            // Collect per-bin gmN scales and multiplicative formula constant scales + param indices
-            let mut gmn_scales = vec![1.0; nb];
+            // Validate linear formula uniformity & non-duplication across this sample's cells
             let mut formula_const_scales = vec![1.0; nb];
             let mut formula_nf_params: Vec<usize> = Vec::new();
-            for (loc, &opt_c) in slots.iter().enumerate() {
-                if let Some(c) = opt_c {
-                    for &rp_j in &model.cell_rate_params[c] {
-                        let p_idx = model.n_lnn + rp_j;
-                        if poisson_set.contains(&p_idx) {
-                            gmn_scales[loc] *= model.gobs[p_idx];
-                        }
-                    }
-                    for (fi, fm) in model.formulas.iter().enumerate() {
+            for (fi, fm) in model.formulas.iter().enumerate() {
+                let Some((cscale, param_opt)) = formula_linear[fi] else {
+                    continue;
+                };
+                let touched = present_cells.iter().filter(|c| fm.cells.contains(c)).count();
+                if touched == 0 {
+                    continue;
+                }
+                if param_opt.is_some() && touched != present_cells.len() {
+                    return Err(format!(
+                        "export_pyhf_json: rateParam formula '{}' applies to only {touched}/{} bins of sample '{proc_name}' in channel '{ch_name}' (pyhf normfactor scales all bins equally); use HS3 v0.2 (--to-hs3) for exact export",
+                        fm.name,
+                        present_cells.len()
+                    ));
+                }
+                for (loc, &opt_c) in slots.iter().enumerate() {
+                    if let Some(c) = opt_c {
                         if fm.cells.contains(&c) {
-                            if let Some((cscale, ref fparams)) = formula_products[fi] {
-                                formula_const_scales[loc] *= cscale;
-                                for &pk in fparams {
-                                    if !formula_nf_params.contains(&pk) {
-                                        formula_nf_params.push(pk);
-                                    }
-                                }
-                            }
+                            formula_const_scales[loc] *= cscale;
                         }
                     }
+                }
+                if let Some(pk) = param_opt {
+                    let already_on_sample = formula_nf_params.contains(&pk)
+                        || present_cells.iter().any(|&c| {
+                            matches!(model.cell_yield_scale[c], YieldScale::Param(k) if k == pk)
+                                || model.cell_rate_params[c]
+                                    .iter()
+                                    .any(|&rp_j| model.n_lnn + rp_j == pk)
+                        });
+                    if already_on_sample {
+                        let pname = model.names.get(pk).map(String::as_str).unwrap_or("<param>");
+                        return Err(format!(
+                            "export_pyhf_json: rateParam formula '{}' multiplies sample '{proc_name}' in '{ch_name}' by parameter '{pname}' which already scales that sample (quadratic scaling is not representable in pyhf v1.0.0); use HS3 v0.2 (--to-hs3) for exact export",
+                            fm.name
+                        ));
+                    }
+                    formula_nf_params.push(pk);
                 }
             }
 
@@ -3441,7 +3779,7 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
             let mut errors = vec![0.0; nb];
             for (loc, &opt_c) in slots.iter().enumerate() {
                 if let Some(c) = opt_c {
-                    let scale_loc = gmn_scales[loc] * formula_const_scales[loc];
+                    let scale_loc = formula_const_scales[loc];
                     data[loc] = model.rate[c] * nom_shapes[c] * scale_loc;
                     errors[loc] = model.rel_err[c] * model.rate[c] * scale_loc;
                 }
@@ -3475,30 +3813,23 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
                 }
             }
 
-            // 2. Non-gmN rateParams + multiplicative formula params -> normfactor (or lumi if named "lumi")
+            // 2. Non-gmN rateParams + linear single-param formula params -> normfactor (or lumi)
             let mut seen_rps: Vec<usize> = Vec::new();
-            let mut gmn_rps: Vec<usize> = Vec::new();
             for &opt_c in &slots {
                 if let Some(c) = opt_c {
                     for &rp_j in &model.cell_rate_params[c] {
-                        let p_idx = model.n_lnn + rp_j;
-                        if poisson_set.contains(&p_idx) {
-                            if !gmn_rps.contains(&rp_j) {
-                                gmn_rps.push(rp_j);
-                            }
-                        } else if !seen_rps.contains(&rp_j) {
+                        if !seen_rps.contains(&rp_j) {
                             seen_rps.push(rp_j);
                         }
                     }
                 }
             }
             seen_rps.sort_unstable();
-            gmn_rps.sort_unstable();
 
             let mut nf_param_indices: Vec<usize> =
                 seen_rps.iter().map(|&rp_j| model.n_lnn + rp_j).collect();
             for pk in formula_nf_params {
-                if !poisson_set.contains(&pk) && !nf_param_indices.contains(&pk) {
+                if !nf_param_indices.contains(&pk) {
                     nf_param_indices.push(pk);
                 }
             }
@@ -3597,6 +3928,9 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
                     let hi = lhi.exp();
                     let lo = (-llo).exp();
                     if (hi - 1.0).abs() > 1e-14 || (lo - 1.0).abs() > 1e-14 {
+                        if (lhi - llo).abs() > 1e-9 && !asym_lnn_warned.contains(lnn_name) {
+                            asym_lnn_warned.push(lnn_name.clone());
+                        }
                         emitted_params.insert(lnn_name.clone());
                         modifiers.push(json!({
                             "name": lnn_name,
@@ -3605,8 +3939,6 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
                         }));
                     }
                 } else {
-                    // Bin-varying lnN within one multi-bin channel: factor overall norm into normsys
-                    // and pure shape variation into histosys (when no Template morph already owns k).
                     let nom_sum: f64 = data.iter().sum();
                     let mut hi_b = vec![0.0; nb];
                     let mut lo_b = vec![0.0; nb];
@@ -3621,6 +3953,11 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
                         let hi_norm = hi_sum / nom_sum;
                         let lo_norm = lo_sum / nom_sum;
                         if (hi_norm - 1.0).abs() > 1e-14 || (lo_norm - 1.0).abs() > 1e-14 {
+                            if (hi_norm.ln() + lo_norm.ln()).abs() > 1e-9
+                                && !asym_lnn_warned.contains(lnn_name)
+                            {
+                                asym_lnn_warned.push(lnn_name.clone());
+                            }
                             emitted_params.insert(lnn_name.clone());
                             modifiers.push(json!({
                                 "name": lnn_name,
@@ -3642,9 +3979,15 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
                                 extra_histosys.push((k, lnn_name.clone(), hi_shape, lo_shape));
                             }
                         }
-                    } else if let Some((lhi, llo)) =
-                        per_bin.iter().flatten().find(|&&(a, b)| a.abs() > 1e-15 || b.abs() > 1e-15).copied()
+                    } else if let Some((lhi, llo)) = per_bin
+                        .iter()
+                        .flatten()
+                        .find(|&&(a, b)| a.abs() > 1e-15 || b.abs() > 1e-15)
+                        .copied()
                     {
+                        if (lhi - llo).abs() > 1e-9 && !asym_lnn_warned.contains(lnn_name) {
+                            asym_lnn_warned.push(lnn_name.clone());
+                        }
                         emitted_params.insert(lnn_name.clone());
                         modifiers.push(json!({
                             "name": lnn_name,
@@ -3655,8 +3998,7 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
                 }
             }
 
-            // 5. Template morphs -> histosys (sorted deterministically, aligned to channel bins `nb`,
-            //    honoring `m.scale`, `gmn_scales`, and renormalizing density/log shapes cleanly).
+            // 5. Template morphs -> histosys
             let mut histosys_entries: Vec<(usize, String, Vec<f64>, Vec<f64>)> = Vec::new();
             if let Some(ti) = sample_ti {
                 let t = &model.templates[ti];
@@ -3718,8 +4060,7 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
                     for (loc, &opt_c) in slots.iter().enumerate() {
                         if let Some(c) = opt_c {
                             if let Some(&tb) = cell_to_tb.get(&c) {
-                                let coeff =
-                                    model.rate[c] * gmn_scales[loc] * formula_const_scales[loc];
+                                let coeff = model.rate[c] * formula_const_scales[loc];
                                 hi_d[loc] = hi_raw[tb] * coeff / hi_denom;
                                 lo_d[loc] = lo_raw[tb] * coeff / lo_denom;
                             }
@@ -3730,35 +4071,16 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
                         .get(m.param)
                         .cloned()
                         .unwrap_or_else(|| m.name.clone());
+                    if ((m.scale - 1.0).abs() > 1e-9 || t.log)
+                        && !shape_interp_warned.contains(&mname)
+                    {
+                        shape_interp_warned.push(mname.clone());
+                    }
                     emitted_params.insert(mname.clone());
                     histosys_entries.push((m.param, mname, hi_d, lo_d));
                 }
             }
             histosys_entries.extend(extra_histosys);
-
-            // Per-process Gaussian CellStats (`autoMCStats` below threshold, `poisson: None`)
-            // -> symmetric additive `histosys` preserving exact Gaussian N(0,1) shift.
-            for cs in &model.cell_stats {
-                if cs.poisson.is_some() {
-                    continue;
-                }
-                if let Some(loc) = slots.iter().position(|&oc| oc == Some(cs.cell)) {
-                    let err_loc = errors[loc];
-                    if err_loc > 0.0 {
-                        let mut hi_d = data.clone();
-                        let mut lo_d = data.clone();
-                        hi_d[loc] = data[loc] + err_loc;
-                        lo_d[loc] = (data[loc] - err_loc).max(0.0);
-                        let pname = model
-                            .names
-                            .get(cs.param)
-                            .cloned()
-                            .unwrap_or_else(|| format!("prop_bin{ch_name}_bin{loc}_{proc_name}"));
-                        emitted_params.insert(pname.clone());
-                        histosys_entries.push((cs.param, pname, hi_d, lo_d));
-                    }
-                }
-            }
 
             histosys_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             for (_, mname, hi_d, lo_d) in histosys_entries {
@@ -3769,31 +4091,7 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
                 }));
             }
 
-            // 6. shapesys: gmN Poisson rateParams (deterministic `rp_j` order)
-            for rp_j in gmn_rps {
-                let p_idx = model.n_lnn + rp_j;
-                let rp_name = &model.rp_names[rp_j];
-                let n_gmn = model.gobs[p_idx];
-                let mut vals = vec![0.0; nb];
-                for (loc, &opt_c) in slots.iter().enumerate() {
-                    if let Some(c) = opt_c {
-                        if model.cell_rate_params[c].contains(&rp_j) {
-                            vals[loc] = model.rate[c]
-                                * nom_shapes[c]
-                                * formula_const_scales[loc]
-                                * n_gmn.max(0.0).sqrt();
-                        }
-                    }
-                }
-                emitted_params.insert(rp_name.clone());
-                modifiers.push(json!({
-                    "name": rp_name,
-                    "type": "shapesys",
-                    "data": vals,
-                }));
-            }
-
-            // 7. shapesys: per-process Poisson CellStats (deterministic `BTreeMap` by base name)
+            // 6. shapesys: imported pyhf shapesys `CellStat`s (non-Combine, checked for name collisions)
             let mut cs_groups: BTreeMap<String, Vec<f64>> = BTreeMap::new();
             for cs in &model.cell_stats {
                 if let Some(n_eff) = cs.poisson {
@@ -3810,6 +4108,12 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
                 }
             }
             for (base_name, cs_vals) in cs_groups {
+                if let Some((prev_ch, prev_proc)) = shapesys_owner.get(&base_name) {
+                    return Err(format!(
+                        "export_pyhf_json: shapesys modifier '{base_name}' collides between ({prev_ch}, {prev_proc}) and ({ch_name}, {proc_name}); pyhf forbids duplicate shapesys names"
+                    ));
+                }
+                shapesys_owner.insert(base_name.clone(), (ch_name.clone(), proc_name.clone()));
                 emitted_params.insert(base_name.clone());
                 modifiers.push(json!({
                     "name": base_name,
@@ -3818,12 +4122,15 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
                 }));
             }
 
-            // 8. staterror: merged BB-lite (`autoMCStats`)
+            // 7. staterror: merged BB-lite (`autoMCStats` Gaussian regime — approximate in pyhf)
             let has_bb = ch_bins
                 .iter()
                 .enumerate()
                 .any(|(loc, &b)| model.bb[b] && errors[loc] > 0.0);
             if has_bb {
+                if !staterror_channels_warned.contains(ch_name) {
+                    staterror_channels_warned.push(ch_name.clone());
+                }
                 let unc: Vec<f64> = ch_bins
                     .iter()
                     .enumerate()
@@ -3856,15 +4163,37 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
         }));
     }
 
+    // Assemble explicit approximation warnings in deterministic order
+    let mut warnings: Vec<String> = Vec::new();
+    if !asym_lnn_warned.is_empty() {
+        warnings.push(format!(
+            "pyhf approximation: asymmetric lnN systematic(s) [{}] exported as 'normsys' (pyhf uses code4 polynomial interpolation in |alpha|<1 vs Combine's AsymPow log-normal smoothstep in |theta|<0.5)",
+            asym_lnn_warned.join(", ")
+        ));
+    }
+    if !staterror_channels_warned.is_empty() {
+        warnings.push(format!(
+            "pyhf approximation: Gaussian autoMCStats (Barlow-Beeston-lite) in channel(s) [{}] exported as 'staterror' (pyhf fixes relative MC error at nominal yields whereas Combine recomputes T_b(r) dynamically)",
+            staterror_channels_warned.join(", ")
+        ));
+    }
+    if !shape_interp_warned.is_empty() {
+        warnings.push(format!(
+            "pyhf approximation: shape systematic(s) [{}] with non-unit morph scale or log-morphing exported as standard 'histosys' (pyhf uses fixed interpcode region 1.0 and additive morphing)",
+            shape_interp_warned.join(", ")
+        ));
+    }
+
     // Measurement parameter overrides in deterministic `model.names` order:
-    // ONLY parameters present in the exported pyhf model, with strictly finite JSON bounds.
+    // ONLY parameters present in the exported pyhf model, NEVER Poisson/shapesys params,
+    // and ALWAYS strictly finite JSON bounds.
     let mut meas_params: Vec<Value> = Vec::new();
     for (k, pname) in model.names.iter().enumerate() {
-        if !emitted_params.contains(pname) {
+        if !emitted_params.contains(pname) || poisson_set.contains(&k) {
             continue;
         }
         let is_poi = model.pois.contains(&k);
-        let is_rp = k >= model.n_lnn && k < model.n_lnn + model.n_rp && !poisson_set.contains(&k);
+        let is_rp = k >= model.n_lnn && k < model.n_lnn + model.n_rp;
         let is_const = const_set.contains(&k);
         let flat_bounds = flat_lnu_bounds.get(&k).copied();
         let has_model_bounds = model.bounds[k].0.is_finite() || model.bounds[k].1.is_finite();
@@ -3873,8 +4202,10 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
         } else {
             None
         };
-        let lnn_gobs_nonzero = k < model.n_lnn && flat_bounds.is_none() && model.gobs[k].abs() > 0.0;
-        let lnn_init_nonzero = k < model.n_lnn && flat_bounds.is_none() && model.initial[k].abs() > 0.0;
+        let lnn_gobs_nonzero =
+            k < model.n_lnn && flat_bounds.is_none() && model.gobs[k].abs() > 0.0;
+        let lnn_init_nonzero =
+            k < model.n_lnn && flat_bounds.is_none() && model.initial[k].abs() > 0.0;
 
         if is_poi
             || is_rp
@@ -3891,18 +4222,22 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
                 let init = if is_const {
                     let (lhi, llo) = (model.lnn[k].log_hi[0], model.lnn[k].log_lo[0]);
                     let t = model.initial[k];
-                    if t >= 0.0 { (t * lhi).exp() } else { (t * llo).exp() }
+                    if t >= 0.0 {
+                        (t * lhi).exp()
+                    } else {
+                        (t * llo).exp()
+                    }
                 } else {
                     1.0
                 };
-                let (blo, bhi) = pyhf_finite_bounds(flo, fhi, init);
+                let (blo, bhi) = finite_json_bounds(flo, fhi, init);
                 p_obj.insert("inits".into(), json!([init]));
                 p_obj.insert("bounds".into(), json!([[blo, bhi]]));
             } else {
                 let init = model.initial[k];
                 p_obj.insert("inits".into(), json!([init]));
                 if is_poi || is_rp || has_model_bounds {
-                    let (blo, bhi) = pyhf_finite_bounds(model.bounds[k].0, model.bounds[k].1, init);
+                    let (blo, bhi) = finite_json_bounds(model.bounds[k].0, model.bounds[k].1, init);
                     p_obj.insert("bounds".into(), json!([[blo, bhi]]));
                 }
             }
@@ -3932,8 +4267,22 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
         "version": PYHF_VERSION,
     });
 
-    serde_json::to_string_pretty(&doc)
-        .map_err(|e| format!("export_pyhf_json: failed to serialize JSON: {e}"))
+    let json_str = serde_json::to_string_pretty(&doc)
+        .map_err(|e| format!("export_pyhf_json: failed to serialize JSON: {e}"))?;
+    Ok(PyhfExport {
+        json: json_str,
+        warnings,
+    })
+}
+
+/// Export a binned [`Model`] to a standard, deterministic, schema-valid `pyhf` `v1.0.0` JSON
+/// workspace string.
+///
+/// Wraps [`export_pyhf_json_with_warnings`]; callers that also want explicit approximation
+/// warnings (asymmetric `lnN`, Gaussian `autoMCStats` -> `staterror`) should call
+/// [`export_pyhf_json_with_warnings`] directly.
+pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
+    export_pyhf_json_with_warnings(model).map(|e| e.json)
 }
 
 // ============================================================================

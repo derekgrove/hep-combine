@@ -129,14 +129,14 @@ usage: combine-fit <command> <card> [options]
                               [--truth LIST] [--fit-fixed] [--fix p=v] [--strategy auto|exhaustive|coord|bnb]
                               [--seed S] [--threshold 0.14] [--mass M] [--json OUT] [--plot OUT]
   combine-fit krylov-fit      <card> [--fix p=v] [--tol T] [--max-iter N] [--r-min X] [--r-max X] [--mass M] [--json OUT]
-  combine-fit global-impacts  <card> [--poi NAME] [--groups groups.toml] [--krylov] [--mass M] [--json OUT]
+  combine-fit global-impacts  <card> [--poi NAME] [--groups groups.toml] [--r-min X] [--r-max X] [--mask SPEC] [--krylov] [--mass M] [--json OUT]
   combine-fit hs3             <input> [--to-hs3 OUT] [--to-pyhf OUT] [--patch FILE] [--name NAME] [--fit] [--limits] [--mass M] [--json OUT]
-  combine-fit simplified      <input> [--toys N] [--seed S] [--json OUT] [--mode sl1|sl2] [--fit] [--limits] [--significance] [--mass M]
+  combine-fit simplified      <input> [--toys N] [--seed S] [--mask SPEC] [--allow-clamp] [--json OUT] [--mode sl1|sl2] [--fit] [--limits] [--significance] [--mass M]
   combine-fit bayesian        <card> [--method simple|toymc|mcmc|hmc] [--prior flat|jeffreys|log-uniform]
                               [--interval upper|central|hpd] [--cl 0.95] [--chains N] [--samples N] [--burn-in N]
                               [--toys N] [--seed S] [--r-min X] [--r-max X] [--mass M] [--json OUT] [--chains-json OUT]
   combine-fit ccc             <card> [--group NAME=PAT] [--r-min X] [--r-max X] [--fixed-r X] [--mass M] [--json OUT]
-  combine-fit html-report     <card> --out report.html [--mode report|datacard|covariance] [--title T] [--mass M]
+  combine-fit html-report     <card> --out report.html [--mode report|datacard|covariance] [--blind] [--mask SPEC] [--title T] [--mass M]
   combine-fit prune-card      <card> [--out pruned.txt] [--min-lnn 0.005] [--drop-zero-bkg] [--csv OUT] [--json OUT]
   combine-fit quirks          [--json]   list all documented CMS Combine compatibility quirks (`combine --quirks strict|safe|list`)
   combine-fit migrate         [--json]   print a CMS Combine -> combine-fit migration cheat-sheet (flags, quirks, native commands)
@@ -254,6 +254,7 @@ options:
   --fit               hs3, simplified: run maximum-likelihood fit
   --limits            hs3, simplified: compute asymptotic CLs upper limits
   --significance      simplified: compute asymptotic discovery significance
+  --allow-clamp       simplified: opt into SLv2 clamping of unrepresentable skewness/correlations (emits warnings)
   --method M          bayesian: simple, toymc, mcmc (MH), or hmc (preconditioned HMC, default)
   --prior P           bayesian: flat (default), jeffreys, or log-uniform
   --interval I        bayesian: upper (default), central, or hpd
@@ -689,6 +690,9 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
         &[
             ("--poi", true),
             ("--groups", true),
+            ("--r-min", true),
+            ("--r-max", true),
+            ("--mask", true),
             ("--krylov", false),
             ("--mass", true),
             ("--json", true),
@@ -712,6 +716,8 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
         &[
             ("--toys", true),
             ("--seed", true),
+            ("--mask", true),
+            ("--allow-clamp", false),
             ("--json", true),
             ("--mode", true),
             ("--fit", false),
@@ -755,6 +761,8 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
         &[
             ("--out", true),
             ("--mode", true),
+            ("--blind", false),
+            ("--mask", true),
             ("--title", true),
             ("--mass", true),
         ],
@@ -1644,10 +1652,33 @@ fn limits_or_significance(args: &Args) -> Result<u8, String> {
             continue;
         }
 
-        let (card, mut model) = combine_fit::load(path, args.mass(), &combine_fit::print)?;
+        let (key, mut model) = match detect_or_error_binned_json(p)? {
+            Some(combine_fit::combine_cli::BinnedJsonKind::Pyhf) => {
+                let text = std::fs::read_to_string(p).map_err(|e| format!("{path}: {e}"))?;
+                let m = combine_fit::hs3::import_pyhf_json(&text)?;
+                let k = p
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.to_string());
+                (k, m)
+            }
+            Some(combine_fit::combine_cli::BinnedJsonKind::BinnedHs3) => {
+                let text = std::fs::read_to_string(p).map_err(|e| format!("{path}: {e}"))?;
+                let m = combine_fit::hs3::import_model_from_hs3_json(&text)?;
+                let k = p
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.to_string());
+                (k, m)
+            }
+            None => {
+                let (card, m) = combine_fit::load(path, args.mass(), &combine_fit::print)?;
+                let k = signal_key(&card, &m, path);
+                (k, m)
+            }
+        };
         apply_native_physics_and_masks(&mut model, args)?;
         apply_native_poi_bounds(&mut model, args)?;
-        let key = signal_key(&card, &model, path);
         println!("{key} ({path})");
         let value = if args.command == "limits" {
             let blind = args.flag("--blind");
@@ -3280,11 +3311,15 @@ fn batch_script_cmd(args: &Args) -> Result<u8, String> {
         combine_fit::toys::BatchBackend::parse(args.get("--backend").expect("checked"))?;
     let r_values = parse_csv_f64("--grid-points", args.get("--grid-points").expect("checked"))?;
     let out_dir = args.get("--out").expect("checked");
+    let out_path = Path::new(out_dir);
     let custom_cmd = args.get("--command");
 
+    // Use paths relative to `<out>` inside the generated submit/worker/manifest files so
+    // `BatchBundle::write_to_dir(out_path)` creates ONLY `<out>/logs` (never `<out>/<out>/logs`)
+    // and every relative path in the submit file resolves consistently from `<out>` (`REV-UX-01` / `EXT-43.5`).
     let mut cfg = combine_fit::toys::BatchConfig {
         job_name: args.get("--name").unwrap_or("hybrid_grid").to_string(),
-        output_dir: out_dir.to_string(),
+        output_dir: ".".to_string(),
         r_values,
         toys_per_job: args.number("--toys", 1000)?,
         jobs_per_point: args.number("--jobs-per-point", 5)?,
@@ -3302,7 +3337,14 @@ fn batch_script_cmd(args: &Args) -> Result<u8, String> {
         ..combine_fit::toys::BatchConfig::default()
     };
     if let Some(card) = args.positional.first() {
-        cfg.datacard = card.clone();
+        let card_p = Path::new(card);
+        cfg.datacard = if card_p.is_absolute() {
+            card.clone()
+        } else {
+            relative_path_to(&normalize_rel_path(card_p), out_path)
+                .to_string_lossy()
+                .replace('\\', "/")
+        };
     } else if let Some(cmd) = custom_cmd {
         if let Some(tok) = cmd.split_whitespace().find(|t| t.ends_with(".txt")) {
             cfg.datacard = tok.to_string();
@@ -3310,6 +3352,20 @@ fn batch_script_cmd(args: &Args) -> Result<u8, String> {
     }
 
     let mut bundle = combine_fit::toys::generate_batch_script(backend, &cfg)?;
+    // Strip redundant `./` prefixes so submit/manifest paths cleanly reference `logs/...` and `<name>_r*.json`
+    // relative to `<out>` (and keep `merge_command` pointing at `out_dir` for the caller's cwd).
+    bundle.submit_script = bundle.submit_script.replace("./logs/", "logs/");
+    bundle.manifest = bundle
+        .manifest
+        .lines()
+        .map(|line| line.replace(" ./", " "))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let clean_out = out_dir.trim_end_matches('/');
+    bundle.merge_command = bundle
+        .merge_command
+        .replace("\"./", &format!("\"{clean_out}/"));
     if let Some(cmd) = custom_cmd {
         let trimmed = cmd.trim();
         if !trimmed.is_empty() {
@@ -3326,9 +3382,8 @@ fn batch_script_cmd(args: &Args) -> Result<u8, String> {
             );
         }
     }
-    let out_path = Path::new(out_dir);
     bundle.write_to_dir(out_path)?;
-    // Create `<out>/logs/` upfront so Slurm/HTCondor submission never fails before the job starts (`REV-UX-01`).
+    // Ensure `<out>/logs/` exists upfront (`REV-UX-01`).
     let logs_dir = out_path.join("logs");
     std::fs::create_dir_all(&logs_dir)
         .map_err(|e| format!("{}: {e}", logs_dir.display()))?;
@@ -4191,10 +4246,132 @@ fn write_text_with_dirs(path: &Path, text: &str) -> Result<(), String> {
     std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Lexically normalize a path (removing `.` and collapsing `a/..` segments without touching disk).
+fn normalize_rel_path(path: &Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match stack.last() {
+                Some(Component::Normal(_)) => {
+                    stack.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => stack.push(comp),
+            },
+            other => stack.push(other),
+        }
+    }
+    if stack.is_empty() {
+        PathBuf::from(".")
+    } else {
+        stack.into_iter().collect()
+    }
+}
+
+/// Compute a relative path from `base_dir` to `target` without requiring either path to exist on disk.
+fn relative_path_to(target: &Path, base_dir: &Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+    let (t_abs, b_abs) = match (target.is_absolute(), base_dir.is_absolute()) {
+        (true, true) | (false, false) => (normalize_rel_path(target), normalize_rel_path(base_dir)),
+        (true, false) => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            (normalize_rel_path(target), normalize_rel_path(&cwd.join(base_dir)))
+        }
+        (false, true) => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            (normalize_rel_path(&cwd.join(target)), normalize_rel_path(base_dir))
+        }
+    };
+    let t_comps: Vec<Component<'_>> = t_abs.components().collect();
+    let b_comps: Vec<Component<'_>> = b_abs.components().collect();
+    if t_comps.first() != b_comps.first()
+        && matches!(t_comps.first(), Some(Component::RootDir | Component::Prefix(_)))
+    {
+        return t_abs;
+    }
+    let mut common = 0;
+    while common < t_comps.len() && common < b_comps.len() && t_comps[common] == b_comps[common] {
+        common += 1;
+    }
+    let mut rel = PathBuf::new();
+    for comp in &b_comps[common..] {
+        if matches!(comp, Component::Normal(_)) {
+            rel.push("..");
+        } else if matches!(comp, Component::ParentDir) {
+            return t_abs;
+        }
+    }
+    for comp in &t_comps[common..] {
+        rel.push(comp.as_os_str());
+    }
+    if rel.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        rel
+    }
+}
+
+/// Rebase relative `shapes` file paths in `card` from `card.path`'s directory to `out_file`'s directory (`EXT-34`).
+fn rebase_datacard_shapes_for_out(card: &mut combine_fit::Datacard, out_file: &Path) {
+    let out_dir = out_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let card_dir = Path::new(&card.path)
+        .parent()
+        .unwrap_or_else(|| Path::new(""));
+    for s in &mut card.shapes {
+        if s.file == "FAKE" || Path::new(&s.file).is_absolute() {
+            continue;
+        }
+        let joined = if card_dir.as_os_str().is_empty() || card_dir == Path::new(".") {
+            normalize_rel_path(Path::new(&s.file))
+        } else {
+            normalize_rel_path(&card_dir.join(&s.file))
+        };
+        s.file = relative_path_to(&joined, out_dir)
+            .to_string_lossy()
+            .replace('\\', "/");
+    }
+}
+
+/// Detect binned JSON (`pyhf` or HS3 `v0.2`) and refuse invalid `.json`/`.hs3` files directly
+/// rather than letting them fall through to the text datacard parser (`EXT-37`).
+fn detect_or_error_binned_json(
+    p: &Path,
+) -> Result<Option<combine_fit::combine_cli::BinnedJsonKind>, String> {
+    if let Some(kind) = combine_fit::combine_cli::detect_binned_json(p) {
+        return Ok(Some(kind));
+    }
+    let s = p.to_string_lossy();
+    let is_json_ext = !s.ends_with(".snapshot.json")
+        && p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "json" | "hs3"));
+    if !is_json_ext {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let val: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("{}: invalid JSON: {e}", p.display()))?;
+    if !val.is_object() {
+        return Err(format!(
+            "{}: expected top-level JSON object for pyhf or HS3 v0.2 workspace",
+            p.display()
+        ));
+    }
+    Err(format!(
+        "{}: unrecognized JSON workspace (expected pyhf v1.0.0 with 'channels'+'observations' or binned HS3 v0.2 with 'distributions')",
+        p.display()
+    ))
+}
+
 /// Load a binned [`combine_fit::Model`] from a datacard `.txt`, `pyhf` JSON, or binned HS3 `v0.2` JSON.
 fn load_binned_model(path: &str, mass: &str, log: &dyn Fn(&str)) -> Result<combine_fit::Model, String> {
     let p = Path::new(path);
-    match combine_fit::combine_cli::detect_binned_json(p) {
+    match detect_or_error_binned_json(p)? {
         Some(combine_fit::combine_cli::BinnedJsonKind::Pyhf) => {
             let text = std::fs::read_to_string(p).map_err(|e| format!("{path}: {e}"))?;
             combine_fit::hs3::import_pyhf_json(&text)
@@ -4236,29 +4413,49 @@ fn load_nuisance_groups_toml(
     for b in 0..model.bins.len() {
         if model.bb[b] {
             if let Some(bb_name) = model.bb_names.get(b) {
-                if !bb_name.is_empty() {
+                if !bb_name.is_empty() && !all_candidates.contains(bb_name) {
                     all_candidates.push(bb_name.clone());
                 }
             }
         }
     }
+    for fc in &model.formula_constraints {
+        if !fc.name.is_empty() && !all_candidates.contains(&fc.name) {
+            all_candidates.push(fc.name.clone());
+        }
+    }
 
-    let expand = |patterns: &[String], excludes: &[String]| -> Vec<String> {
+    let expand = |gname: &str, patterns: &[String], excludes: &[String]| -> Result<Vec<String>, String> {
         let mut out = Vec::new();
-        for cand in &all_candidates {
-            let inc = patterns.iter().any(|p| combine_fit::datacard::matches(p, cand));
-            let exc = excludes.iter().any(|p| combine_fit::datacard::matches(p, cand));
-            if inc && !exc && !out.contains(cand) {
-                out.push(cand.clone());
-            }
-        }
-        // Keep literal names even if not matched above (e.g. formula constraints).
         for p in patterns {
-            if !p.contains('*') && !p.contains('?') && !out.contains(p) {
-                out.push(p.clone());
+            let is_glob = p.contains('*') || p.contains('?');
+            let mut matched_any = false;
+            for cand in &all_candidates {
+                if combine_fit::datacard::matches(p, cand) {
+                    matched_any = true;
+                    let exc = excludes.iter().any(|e| combine_fit::datacard::matches(e, cand));
+                    if !exc && !out.contains(cand) {
+                        out.push(cand.clone());
+                    }
+                }
+            }
+            if !matched_any {
+                if !is_glob {
+                    return Err(format!(
+                        "{path}: group '{gname}' references unknown parameter '{p}'"
+                    ));
+                }
+                eprintln!(
+                    "warning: {path}: group '{gname}' pattern '{p}' matched 0 parameters"
+                );
             }
         }
-        out
+        if out.is_empty() {
+            return Err(format!(
+                "{path}: group '{gname}' matched 0 parameters"
+            ));
+        }
+        Ok(out)
     };
 
     let mut parsed: Vec<(String, Vec<String>)> = Vec::new();
@@ -4281,7 +4478,7 @@ fn load_nuisance_groups_toml(
             };
             let include = read_arr(&["members", "nuisances", "params", "include"]);
             let exclude = read_arr(&["exclude"]);
-            parsed.push((name.to_string(), expand(&include, &exclude)));
+            parsed.push((name.to_string(), expand(name, &include, &exclude)?));
         }
     } else if let Some(sub) = table.get("groups").and_then(|v| v.as_table()) {
         for (gname, val) in sub {
@@ -4292,7 +4489,7 @@ fn load_nuisance_groups_toml(
                 .iter()
                 .filter_map(|x| x.as_str().map(String::from))
                 .collect();
-            parsed.push((gname.clone(), expand(&patterns, &[])));
+            parsed.push((gname.clone(), expand(gname, &patterns, &[])?));
         }
     } else {
         for (gname, val) in &table {
@@ -4301,7 +4498,7 @@ fn load_nuisance_groups_toml(
                     .iter()
                     .filter_map(|x| x.as_str().map(String::from))
                     .collect();
-                parsed.push((gname.clone(), expand(&patterns, &[])));
+                parsed.push((gname.clone(), expand(gname, &patterns, &[])?));
             }
         }
     }
@@ -4407,9 +4604,13 @@ fn krylov_fit_cmd(args: &Args) -> Result<u8, String> {
     Ok(if res.converged { 0 } else { 2 })
 }
 
-/// `combine-fit global-impacts <card> [--poi NAME] [--groups groups.toml] [--krylov] [--mass M] [--json OUT]`
+/// `combine-fit global-impacts <card> [--poi NAME] [--groups groups.toml] [--r-min X] [--r-max X] [--mask SPEC] [--krylov] [--mass M] [--json OUT]`
 fn global_impacts_cmd(args: &Args) -> Result<u8, String> {
     let mut model = load_binned_model(args.card(), args.mass(), &combine_fit::print)?;
+    for mask_spec in args.all("--mask") {
+        let pairs = combine_fit::transfer::parse_channel_masks(mask_spec)?;
+        combine_fit::transfer::apply_channel_masks(&mut model, &pairs)?;
+    }
     if let Some(groups_file) = args.get("--groups") {
         load_nuisance_groups_toml(groups_file, &mut model)?;
     }
@@ -4417,9 +4618,32 @@ fn global_impacts_cmd(args: &Args) -> Result<u8, String> {
         .get("--poi")
         .map(String::from)
         .unwrap_or_else(|| model.poi.clone());
+    // Apply optional `--r-min` / `--r-max` bounds onto the requested POI (`EXT-24`).
+    let r_min = match args.get("--r-min") {
+        Some(_) => Some(args.number("--r-min", 0.0f64)?),
+        None => None,
+    };
+    let r_max = match args.get("--r-max") {
+        Some(_) => Some(args.number("--r-max", f64::INFINITY)?),
+        None => None,
+    };
+    if r_min.is_some() || r_max.is_some() {
+        let poi_idx = model
+            .names
+            .iter()
+            .position(|n| n == &poi)
+            .ok_or_else(|| format!("global-impacts: unknown POI '{poi}'"))?;
+        let lo = r_min.unwrap_or(model.bounds[poi_idx].0);
+        let hi = r_max.unwrap_or(model.bounds[poi_idx].1);
+        if lo.is_nan() || hi.is_nan() || lo > hi {
+            return Err(format!("global-impacts: invalid POI bounds [{lo}, {hi}]"));
+        }
+        model.bounds[poi_idx] = (lo, hi);
+        model.initial[poi_idx] = model.initial[poi_idx].clamp(lo, hi);
+    }
     let has_masked = model.channel_mask.iter().any(|&m| m);
 
-    let (impacts, masked_prop) = if args.flag("--krylov") {
+    let (impacts, masked_prop, poi_at_bound) = if args.flag("--krylov") {
         let kfit = combine_fit::krylov::fit_krylov(
             &model,
             &[],
@@ -4427,6 +4651,12 @@ fn global_impacts_cmd(args: &Args) -> Result<u8, String> {
             &combine_fit::krylov::KrylovOptions::default(),
             &combine_fit::print,
         )?;
+        if !kfit.converged || !kfit.nll.is_finite() {
+            return Err(format!(
+                "global-impacts: Krylov fit did not converge ({})",
+                kfit.message
+            ));
+        }
         let imp = combine_fit::global_impacts::global_observable_impacts_from_krylov(
             &model, &kfit, &poi,
         )?;
@@ -4446,9 +4676,16 @@ fn global_impacts_cmd(args: &Args) -> Result<u8, String> {
         } else {
             None
         };
-        (imp, mp)
+        let at_b = kfit.at_bound.contains(&poi);
+        (imp, mp, at_b)
     } else {
         let fres = combine_fit::fit(&model, &[], None, &combine_fit::print)?;
+        if !fres.converged || !fres.nll.is_finite() {
+            return Err(format!(
+                "global-impacts: fit did not converge ({})",
+                fres.message
+            ));
+        }
         let imp = combine_fit::global_impacts::global_observable_impacts_from_fit(
             &model, &fres, &poi,
         )?;
@@ -4470,8 +4707,22 @@ fn global_impacts_cmd(args: &Args) -> Result<u8, String> {
         } else {
             None
         };
-        (imp, mp)
+        let at_b = fres.at_bound.contains(&poi);
+        (imp, mp, at_b)
     };
+
+    if !impacts.poi_error.is_finite() || impacts.poi_error <= 0.0 {
+        return Err(format!(
+            "global-impacts: requested POI '{poi}' has zero/non-finite variance ({} +/- {}); it was dropped or sits on an active bound — pass --r-min / --r-max to release the bound",
+            impacts.poi_value, impacts.poi_error
+        ));
+    }
+    if poi_at_bound {
+        eprintln!(
+            "warning: global-impacts: POI '{poi}' best fit ({}) sits on an active bound; pass --r-min / --r-max for an unconstrained fit",
+            combine_fit::pyfmt::g(impacts.poi_value, 6)
+        );
+    }
 
     println!("\n{}", impacts.summary_table(Some(30)));
     if let Some(mp) = &masked_prop {
@@ -4495,7 +4746,7 @@ fn global_impacts_cmd(args: &Args) -> Result<u8, String> {
 fn hs3_cmd(args: &Args) -> Result<u8, String> {
     let input = args.card();
     let input_path = Path::new(input);
-    let detected = combine_fit::combine_cli::detect_binned_json(input_path);
+    let detected = detect_or_error_binned_json(input_path)?;
     let patch_file = args.get("--patch");
     let explicit_name = args.get("--name");
 
@@ -4566,15 +4817,25 @@ fn hs3_cmd(args: &Args) -> Result<u8, String> {
         write_text_with_dirs(Path::new(hs3_out), &(hs3_json + "\n"))?;
         println!("wrote {hs3_out}");
     }
+    let mut pyhf_warnings: Vec<String> = Vec::new();
     if let Some(pyhf_out) = args.get("--to-pyhf") {
-        let pyhf_json = combine_fit::hs3::export_pyhf_json(&model)?;
-        write_text_with_dirs(Path::new(pyhf_out), &(pyhf_json + "\n"))?;
+        let exported = combine_fit::hs3::export_pyhf_json_with_warnings(&model)?;
+        for w in &exported.warnings {
+            eprintln!("warning: {w}");
+        }
+        pyhf_warnings = exported.warnings;
+        write_text_with_dirs(Path::new(pyhf_out), &(exported.json + "\n"))?;
         println!("wrote {pyhf_out}");
     }
 
+    let mut exit_code: u8 = 0;
     let mut fit_json = None;
     if args.flag("--fit") {
         let res = combine_fit::fit(&model, &[], None, &combine_fit::print)?;
+        let fit_ok = res.converged && res.nll.is_finite();
+        if !fit_ok {
+            exit_code = 2;
+        }
         let poi_idx = model.primary_poi();
         let poi_val = res.point[poi_idx];
         let poi_err = res
@@ -4585,14 +4846,14 @@ fn hs3_cmd(args: &Args) -> Result<u8, String> {
             .unwrap_or(0.0);
         println!(
             "\nFit ({}): {} = {} +/- {}, NLL = {}",
-            if res.converged { "converged" } else { "not converged" },
+            if fit_ok { "converged" } else { "not converged" },
             model.poi,
             combine_fit::pyfmt::g(poi_val, 6),
             combine_fit::pyfmt::g(poi_err, 5),
             combine_fit::pyfmt::g(res.nll, 8),
         );
         fit_json = Some(json!({
-            "converged": res.converged,
+            "converged": fit_ok,
             "nll": res.nll,
             "edm": res.edm,
             "poi": model.poi,
@@ -4622,6 +4883,9 @@ fn hs3_cmd(args: &Args) -> Result<u8, String> {
         payload.insert("n_channels".into(), json!(channels.len()));
         payload.insert("n_bins".into(), json!(model.bins.len()));
         payload.insert("n_params".into(), json!(model.names.len()));
+        if !pyhf_warnings.is_empty() {
+            payload.insert("pyhf_warnings".into(), json!(pyhf_warnings));
+        }
         if let Some(fj) = fit_json {
             payload.insert("fit".into(), fj);
         }
@@ -4631,10 +4895,10 @@ fn hs3_cmd(args: &Args) -> Result<u8, String> {
         write_json_with_dirs(Path::new(json_out), &Value::Object(payload))?;
         println!("wrote {json_out}");
     }
-    Ok(0)
+    Ok(exit_code)
 }
 
-/// `combine-fit simplified <input> [--toys N] [--seed S] [--json OUT] [--mode sl1|sl2] [--fit] [--limits] [--significance] [--mass M]`
+/// `combine-fit simplified <input> [--toys N] [--seed S] [--mask SPEC] [--allow-clamp] [--json OUT] [--mode sl1|sl2] [--fit] [--limits] [--significance] [--mass M]`
 fn simplified_cmd(args: &Args) -> Result<u8, String> {
     let input = args.card();
     let input_path = Path::new(input);
@@ -4644,20 +4908,63 @@ fn simplified_cmd(args: &Args) -> Result<u8, String> {
         .is_some_and(|e| e.eq_ignore_ascii_case("json"))
         && combine_fit::combine_cli::detect_binned_json(input_path).is_none();
 
-    let sl = if is_existing_sl {
+    let (sl, moments_source) = if is_existing_sl {
+        if !args.all("--mask").is_empty() {
+            return Err("simplified: --mask cannot be used when loading a pre-extracted SL JSON".into());
+        }
         let text = std::fs::read_to_string(input_path).map_err(|e| format!("{input}: {e}"))?;
-        combine_fit::simplified::SimplifiedLikelihood::from_json(&text)?
+        let sl = combine_fit::simplified::SimplifiedLikelihood::from_json(&text)?;
+        (sl, "loaded from JSON".to_string())
     } else {
-        let model = load_binned_model(input, args.mass(), &combine_fit::print)?;
+        let mut model = load_binned_model(input, args.mass(), &combine_fit::print)?;
         let toys: usize = args.number("--toys", 2000usize)?;
         let seed: u64 = args.number("--seed", 12345u64)?;
-        let b_fit = combine_fit::fit(
-            &model,
-            &[(model.poi.clone(), 0.0)],
-            None,
-            &combine_fit::print,
-        )?;
-        combine_fit::simplified::extract_simplified_likelihood(&model, &b_fit, toys, seed)?
+        let mask_specs = args.all("--mask");
+        if mask_specs.is_empty() {
+            // Pre-fit moments by default (NEVER double-count observed data — `EXT-22`).
+            let sl = combine_fit::simplified::extract_simplified_likelihood_prefit(&model, toys, seed)?;
+            (sl, "pre-fit".to_string())
+        } else {
+            for spec in mask_specs {
+                let pairs = combine_fit::transfer::parse_channel_masks(spec)?;
+                combine_fit::transfer::apply_channel_masks(&mut model, &pairs)?;
+            }
+            let mut masked_chs: Vec<String> = Vec::new();
+            let mut n_masked_bins = 0usize;
+            for (b, &is_m) in model.channel_mask.iter().enumerate() {
+                if is_m {
+                    n_masked_bins += 1;
+                    let ch = &model.channel_of[b];
+                    if !masked_chs.contains(ch) {
+                        masked_chs.push(ch.clone());
+                    }
+                }
+            }
+            if n_masked_bins == 0 {
+                return Err(
+                    "simplified --mask: no signal-region channel was masked (cannot run post-fit extraction without masking signal regions, as it would double-count observed data)"
+                        .into(),
+                );
+            }
+            if n_masked_bins == model.bins.len() {
+                return Err(
+                    "simplified --mask: all channels are masked (no control regions remain to fit); omit --mask for pre-fit moments"
+                        .into(),
+                );
+            }
+            let b_fit = combine_fit::fit(
+                &model,
+                &[(model.poi.clone(), 0.0)],
+                None,
+                &combine_fit::print,
+            )?;
+            let sl =
+                combine_fit::simplified::extract_simplified_likelihood(&model, &b_fit, toys, seed)?;
+            (
+                sl,
+                format!("control-region fit (masked SRs: {})", masked_chs.join(", ")),
+            )
+        }
     };
 
     let mode_raw = args.get("--mode").unwrap_or_else(|| {
@@ -4688,15 +4995,30 @@ fn simplified_cmd(args: &Args) -> Result<u8, String> {
         combine_fit::pyfmt::g(sig_sum, 6),
         if sl.third_moments.is_some() { "present" } else { "none" },
     );
+    println!("  moments source: {moments_source}");
 
     let mut fit_json = None;
     let mut limits_json = None;
     let mut sig_json = None;
+    let mut sl_warnings: Vec<String> = Vec::new();
+    let mut exit_code: u8 = 0;
 
     if use_sl2 {
-        let lik = sl.to_slv2()?;
+        let lik = if args.flag("--allow-clamp") {
+            let (l, ws) = sl.to_slv2_clamped()?;
+            for w in &ws {
+                eprintln!("warning: {w}");
+            }
+            sl_warnings = ws;
+            l
+        } else {
+            sl.to_slv2()?
+        };
         if args.flag("--fit") {
             let res = lik.fit(None)?;
+            if !res.converged || !res.nll.is_finite() {
+                exit_code = 2;
+            }
             let r_val = res.point[lik.n_nuisances()];
             let r_err = res
                 .names
@@ -4749,6 +5071,9 @@ fn simplified_cmd(args: &Args) -> Result<u8, String> {
         let lik = sl.to_slv1()?;
         if args.flag("--fit") {
             let res = lik.fit(None)?;
+            if !res.converged || !res.nll.is_finite() {
+                exit_code = 2;
+            }
             let r_val = res.point[lik.n_nuisances()];
             let r_err = res
                 .names
@@ -4803,6 +5128,10 @@ fn simplified_cmd(args: &Args) -> Result<u8, String> {
         let mut payload = sl.to_json_value();
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("mode".into(), json!(mode_str));
+            obj.insert("moments_source".into(), json!(moments_source));
+            if !sl_warnings.is_empty() {
+                obj.insert("warnings".into(), json!(sl_warnings));
+            }
             if let Some(fj) = fit_json {
                 obj.insert("fit".into(), fj);
             }
@@ -4816,7 +5145,7 @@ fn simplified_cmd(args: &Args) -> Result<u8, String> {
         write_json_with_dirs(Path::new(json_out), &payload)?;
         println!("wrote {json_out}");
     }
-    Ok(0)
+    Ok(exit_code)
 }
 
 /// `combine-fit bayesian <card> [--method simple|toymc|mcmc|hmc] [--prior flat|jeffreys|log-uniform] [--interval upper|central|hpd] [--cl 0.95] [--chains N] [--samples N] [--burn-in N] [--toys N] [--seed S] [--r-min X] [--r-max X] [--mass M] [--json OUT] [--chains-json OUT]`
@@ -5012,15 +5341,20 @@ fn ccc_cmd(args: &Args) -> Result<u8, String> {
     Ok(0)
 }
 
-/// `combine-fit html-report <card> --out report.html [--mode report|datacard|covariance] [--title T] [--mass M]`
+/// `combine-fit html-report <card> --out report.html [--mode report|datacard|covariance] [--blind] [--mask SPEC] [--title T] [--mass M]`
 fn html_report_cmd(args: &Args) -> Result<u8, String> {
     let out = args.get("--out").expect("checked in parse_args");
+    let blind = args.flag("--blind");
     let mode = args
         .get("--mode")
         .unwrap_or("report")
         .trim()
         .to_ascii_lowercase();
-    let (card, model) = combine_fit::load(args.card(), args.mass(), &combine_fit::print)?;
+    let (card, mut model) = combine_fit::load(args.card(), args.mass(), &combine_fit::print)?;
+    for mask_spec in args.all("--mask") {
+        let pairs = combine_fit::transfer::parse_channel_masks(mask_spec)?;
+        combine_fit::transfer::apply_channel_masks(&mut model, &pairs)?;
+    }
     let default_title = format!(
         "combine-fit: {}",
         Path::new(args.card())
@@ -5031,12 +5365,19 @@ fn html_report_cmd(args: &Args) -> Result<u8, String> {
     let title = args.get("--title").unwrap_or(&default_title);
 
     let html = match mode.as_str() {
-        "datacard" => combine_fit::html_viewer::render_datacard_viewer_html(
+        "datacard" => combine_fit::html_viewer::render_datacard_viewer_html_with_blind(
             &card,
             Some(&model),
             title,
+            blind,
         ),
         "covariance" => {
+            if blind {
+                return Err(
+                    "html-report: --mode covariance cannot be used with --blind (post-fit covariance on observed data would unblind observations); use --mode report --blind or --mode datacard --blind"
+                        .into(),
+                );
+            }
             let fres = combine_fit::fit(&model, &[], None, &combine_fit::print)?;
             combine_fit::html_viewer::render_covariance_viewer_html(
                 &fres.names,
@@ -5045,66 +5386,81 @@ fn html_report_cmd(args: &Args) -> Result<u8, String> {
             )
         }
         "report" => {
-            let fres = combine_fit::fit(&model, &[], None, &combine_fit::print).ok();
-            let pulls = fres.as_ref().map(|f| {
-                combine_fit::pulls::PullTable::from_fit(
+            let (fres, pulls, impacts, limits, significance, scans) = if blind {
+                // Blinded report: omit observed fits/pulls/impacts/scans, run expected-only limits &
+                // expected significance, and redact all observed counts from embedded JSON (`EXT-43.4`).
+                let lim =
+                    combine_fit::stats::limits(&model, 0.95, true, true, &combine_fit::quiet).ok();
+                let sig = Some(combine_fit::stats::significance(
                     &model,
-                    f,
-                    combine_fit::pulls::PullDef::RelDiffAsymErrs,
-                    Some(&model.poi),
-                )
-            });
-            let impacts = if model.names.len() <= 100 {
-                combine_fit::impacts::impacts(&model, 0.0, &[], None, &combine_fit::quiet).ok()
+                    true,
+                    1.0,
+                    &combine_fit::quiet,
+                ));
+                (None, None, None, lim, sig, Vec::new())
             } else {
-                None
-            };
-            let limits =
-                combine_fit::stats::limits(&model, 0.95, false, true, &combine_fit::quiet).ok();
-            let significance = Some(combine_fit::stats::significance(
-                &model,
-                false,
-                1.0,
-                &combine_fit::quiet,
-            ));
-            let mut scans = Vec::new();
-            if let Some(f) = &fres {
-                let poi_idx = model.primary_poi();
-                let best_r = f.point[poi_idx];
-                let sigma = f
-                    .names
-                    .iter()
-                    .position(|n| n == &model.poi)
-                    .map(|i| f.errors[i])
-                    .filter(|e| e.is_finite() && *e > 1e-4)
-                    .unwrap_or(1.0);
-                let (b_lo, b_hi) = model.bounds[poi_idx];
-                let lo = (best_r - 2.5 * sigma).max(if b_lo.is_finite() { b_lo } else { 0.0 });
-                let hi = (best_r + 2.5 * sigma)
-                    .max(lo + 1.0)
-                    .min(if b_hi.is_finite() { b_hi } else { best_r + 10.0 * sigma });
-                if hi > lo && lo.is_finite() && hi.is_finite() {
-                    let mut prof = combine_fit::stats::Profile::new(&model);
-                    let n_pts = 25usize;
-                    let pts: Vec<(f64, f64)> = (0..n_pts)
-                        .map(|i| {
-                            let x = lo + (hi - lo) * (i as f64) / ((n_pts - 1) as f64);
-                            (x, prof.q(x))
-                        })
-                        .collect();
-                    scans.push(combine_fit::html_viewer::HtmlScanSeries {
-                        label: "Total".into(),
-                        poi_name: model.poi.clone(),
-                        points: pts,
-                        interval_68: None,
-                        interval_95: None,
-                    });
+                let fres = combine_fit::fit(&model, &[], None, &combine_fit::print).ok();
+                let pulls = fres.as_ref().map(|f| {
+                    combine_fit::pulls::PullTable::from_fit(
+                        &model,
+                        f,
+                        combine_fit::pulls::PullDef::RelDiffAsymErrs,
+                        Some(&model.poi),
+                    )
+                });
+                let impacts = if model.names.len() <= 100 {
+                    combine_fit::impacts::impacts(&model, 0.0, &[], None, &combine_fit::quiet).ok()
+                } else {
+                    None
+                };
+                let limits =
+                    combine_fit::stats::limits(&model, 0.95, false, true, &combine_fit::quiet).ok();
+                let significance = Some(combine_fit::stats::significance(
+                    &model,
+                    false,
+                    1.0,
+                    &combine_fit::quiet,
+                ));
+                let mut scans = Vec::new();
+                if let Some(f) = &fres {
+                    let poi_idx = model.primary_poi();
+                    let best_r = f.point[poi_idx];
+                    let sigma = f
+                        .names
+                        .iter()
+                        .position(|n| n == &model.poi)
+                        .map(|i| f.errors[i])
+                        .filter(|e| e.is_finite() && *e > 1e-4)
+                        .unwrap_or(1.0);
+                    let (b_lo, b_hi) = model.bounds[poi_idx];
+                    let lo = (best_r - 2.5 * sigma).max(if b_lo.is_finite() { b_lo } else { 0.0 });
+                    let hi = (best_r + 2.5 * sigma)
+                        .max(lo + 1.0)
+                        .min(if b_hi.is_finite() { b_hi } else { best_r + 10.0 * sigma });
+                    if hi > lo && lo.is_finite() && hi.is_finite() {
+                        let mut prof = combine_fit::stats::Profile::new(&model);
+                        let n_pts = 25usize;
+                        let pts: Vec<(f64, f64)> = (0..n_pts)
+                            .map(|i| {
+                                let x = lo + (hi - lo) * (i as f64) / ((n_pts - 1) as f64);
+                                (x, prof.q(x))
+                            })
+                            .collect();
+                        scans.push(combine_fit::html_viewer::HtmlScanSeries {
+                            label: "Total".into(),
+                            poi_name: model.poi.clone(),
+                            points: pts,
+                            interval_68: None,
+                            interval_95: None,
+                        });
+                    }
                 }
-            }
+                (fres, pulls, impacts, limits, significance, scans)
+            };
             let report = combine_fit::html_viewer::HtmlAnalysisReport {
                 title: title.to_string(),
                 subtitle: Some(format!("{} · mH = {}", args.card(), args.mass())),
-                blind: false,
+                blind,
                 card: Some(card),
                 model: Some(model),
                 fit: fres,
@@ -5125,7 +5481,7 @@ fn html_report_cmd(args: &Args) -> Result<u8, String> {
     };
 
     write_text_with_dirs(Path::new(out), &html)?;
-    println!("wrote {out} ({} bytes, mode={mode})", html.len());
+    println!("wrote {out} ({} bytes, mode={mode}, blind={blind})", html.len());
     Ok(0)
 }
 
@@ -5143,11 +5499,13 @@ fn prune_card_cmd(args: &Args) -> Result<u8, String> {
         drop_zero_rate_backgrounds: args.flag("--drop-zero-bkg"),
         ..combine_fit::cards::tools::PruneOptions::default()
     };
-    let (pruned, report) = combine_fit::cards::tools::prune_uncertainties(&card, &opts);
+    let (mut pruned, report) = combine_fit::cards::tools::prune_uncertainties(&card, &opts);
     print!("{}", report.summary());
     if let Some(out) = args.get("--out") {
+        let out_path = Path::new(out);
+        rebase_datacard_shapes_for_out(&mut pruned, out_path);
         let formatted = combine_fit::cards::format_datacard(&pruned);
-        write_text_with_dirs(Path::new(out), &formatted)?;
+        write_text_with_dirs(out_path, &formatted)?;
         println!("wrote {out}");
     }
     if let Some(csv_out) = args.get("--csv") {
@@ -5164,7 +5522,7 @@ fn prune_card_cmd(args: &Args) -> Result<u8, String> {
 }
 
 fn fit(args: &Args) -> Result<u8, String> {
-    let (_, mut model) = combine_fit::load(args.card(), args.mass(), &combine_fit::print)?;
+    let mut model = load_binned_model(args.card(), args.mass(), &combine_fit::print)?;
     apply_native_physics_and_masks(&mut model, args)?;
     apply_native_poi_bounds(&mut model, args)?;
     apply_native_freezes(&mut model, args)?;
@@ -5176,6 +5534,9 @@ fn fit(args: &Args) -> Result<u8, String> {
         let v: f64 = v
             .parse()
             .map_err(|_| format!("--fix {n}: not a number: {v}"))?;
+        if !v.is_finite() {
+            return Err(format!("--fix {n}: value must be finite, got {v}"));
+        }
         fixed.push((n.to_string(), v));
     }
     let mut res = combine_fit::fit(&model, &fixed, None, &combine_fit::print)?;
@@ -5187,6 +5548,16 @@ fn fit(args: &Args) -> Result<u8, String> {
             .next()
             .expect("at least the default start")
             .result;
+    }
+    let fit_ok = res.converged
+        && res.nll.is_finite()
+        && res.values.iter().all(|v| v.is_finite())
+        && res.errors.iter().all(|e| e.is_finite());
+    if !fit_ok {
+        eprintln!(
+            "fit: did not converge or infeasible starting point (converged={}, nll={}, message={})",
+            res.converged, res.nll, res.message
+        );
     }
     println!("\nparameters:\n{}", res.table(None));
     println!(
@@ -5222,7 +5593,7 @@ fn fit(args: &Args) -> Result<u8, String> {
         let mut out_map = Map::new();
         out_map.insert("card".into(), json!(args.card()));
         out_map.insert("fixed".into(), Value::Object(fixed));
-        out_map.insert("converged".into(), json!(res.converged));
+        out_map.insert("converged".into(), json!(fit_ok));
         out_map.insert("message".into(), json!(res.message));
         out_map.insert("nll".into(), json!(res.nll));
         out_map.insert("edm".into(), json!(res.edm));
@@ -5238,7 +5609,7 @@ fn fit(args: &Args) -> Result<u8, String> {
         write_json(Path::new(path), &Value::Object(out_map))?;
         println!("\nwrote {path}");
     }
-    Ok(if res.converged { 0 } else { 2 })
+    Ok(if fit_ok { 0 } else { 2 })
 }
 
 fn main() -> ExitCode {

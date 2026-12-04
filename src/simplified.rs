@@ -28,7 +28,7 @@ use nalgebra::{DMatrix, DVector};
 use rayon::prelude::*;
 use serde_json::{json, Map, Value};
 
-use crate::diagnostics::{full_covariance, jacobian};
+use crate::diagnostics::{full_covariance, jacobian, prior_covariance};
 use crate::fit::{hessian_fg, FitResult, Rng};
 use crate::lbfgs;
 use crate::model::Model;
@@ -138,9 +138,17 @@ impl SimplifiedLikelihood {
         Slv1Likelihood::new(self)
     }
 
-    /// Construct an [`Slv2Likelihood`] from this payload (requires `third_moments` or treats `None` as zeros).
+    /// Construct a strict [`Slv2Likelihood`] from this payload (requires `third_moments` or treats
+    /// `None` as zeros). Returns `Err` if moments or correlations lie outside the representable SLv2
+    /// domain or if the covariance is not positive semi-definite (`EXT-36`).
     pub fn to_slv2(&self) -> Result<Slv2Likelihood, String> {
         Slv2Likelihood::new(self)
+    }
+
+    /// Construct an [`Slv2Likelihood`] with opt-in clamping of unrepresentable skewness/correlations,
+    /// returning both the likelihood and explicit warnings describing every clamped entry (`EXT-36`).
+    pub fn to_slv2_clamped(&self) -> Result<(Slv2Likelihood, Vec<String>), String> {
+        Slv2Likelihood::new_clamped(self)
     }
 
     /// Serialize to a JSON [`Value`] matching CMS HEPData / `Spey` conventions.
@@ -384,15 +392,56 @@ impl MomentBatch {
     }
 }
 
-/// Extract a [`SimplifiedLikelihood`] (expected backgrounds, `overall_total_covar`, and
-/// `overall_total_M3`) from a [`Model`] and its [`FitResult`] (typically a background-only fit).
+/// Extract a CMS Simplified Likelihood (`SLv1` + `SLv2` `overall_total_M3`) from a [`Model`]'s
+/// **pre-fit** background priors (NEVER fitting the same observed data — `EXT-22`).
 ///
-/// - When `n_toys > 0`, draws `n_toys` deterministic correlated parameter samples from the post-fit
-///   parameter covariance (plus Barlow-Beeston-lite MC-stat fluctuations if `model.bb` is active)
-///   using `rayon` parallel chunks merged via Pébay's exact central-moment merge formulas so the
-///   result is bit-for-bit independent of thread count and free of catastrophic cancellation.
-/// - When `n_toys == 0`, computes analytical first-order covariance $J_b C J_b^\top + \text{diag}(\sigma_{\text{MC}}^2)$
-///   with `third_moments = None`.
+/// - Central parameters are `model.initial` with the primary POI fixed at `0.0` (and Gaussian
+///   constraints centered at `model.gobs`); nominal signal is evaluated at `r = 1.0`.
+/// - When `n_toys > 0`, draws `n_toys` deterministic independent pre-fit prior samples (Gaussian /
+///   bifurcated-Gaussian constraints, Gamma(`gobs + 1`) for `gmN`/Poisson constraints, uniform
+///   `lnU`, and unit-normal pre-fit Barlow–Beeston-lite shifts) using `rayon` parallel chunks merged
+///   via Pébay's exact central-moment formulas.
+/// - When `n_toys == 0`, computes analytical first-order covariance
+///   $J_b C_{\text{prior}} J_b^\top + \text{diag}(\sigma_{\text{MC}}^2)$ with `third_moments = None`.
+pub fn extract_simplified_likelihood_prefit(
+    model: &Model,
+    n_toys: usize,
+    seed: u64,
+) -> Result<SimplifiedLikelihood, String> {
+    let nb = model.bins.len();
+    if nb == 0 {
+        return Err("extract_simplified_likelihood_prefit: model has no bins".into());
+    }
+    let poi_idx = model.primary_poi();
+    let mut params = model.initial.clone();
+    params[poi_idx] = 0.0;
+    for c in &model.constraints {
+        if !model.constant.contains(&c.index) && !model.ignored_constraints.contains(&c.index) {
+            params[c.index] = model.gobs[c.index];
+        }
+    }
+    let mut cov = prior_covariance(model);
+    for &p in &model.pois {
+        if p < cov.nrows() {
+            for j in 0..cov.ncols() {
+                cov[(p, j)] = 0.0;
+                cov[(j, p)] = 0.0;
+            }
+        }
+    }
+    let all_bins: Vec<usize> = (0..nb).collect();
+    extract_simplified_internal(model, &params, &cov, &all_bins, true, n_toys, seed)
+}
+
+/// Extract a CMS Simplified Likelihood (`SLv1` + `SLv2` `overall_total_M3`) from a **control-region
+/// background-only fit** (`fit`) evaluated on a [`Model`] whose signal-region channels are masked
+/// (`model.channel_mask[b] == true`).
+///
+/// **Anti-double-counting guard (`EXT-22`):** Refuses loudly (`Err`) if NO channels are masked
+/// (which would reuse observed data already fitted into `fit`!), and outputs simplified-likelihood
+/// bins **exclusively** for the masked signal-region bins (never including unmasked control-region
+/// bins). For unmasked / all-bin extraction without double-counting, call
+/// [`extract_simplified_likelihood_prefit`].
 pub fn extract_simplified_likelihood(
     model: &Model,
     fit: &FitResult,
@@ -410,31 +459,80 @@ pub fn extract_simplified_likelihood(
             model.names.len()
         ));
     }
+    if !fit.converged || !fit.nll.is_finite() {
+        return Err(format!(
+            "extract_simplified_likelihood: control-region fit did not converge ({})",
+            fit.message
+        ));
+    }
 
-    let params = &fit.point;
+    let masked_bins: Vec<usize> = (0..nb).filter(|&b| model.channel_mask[b]).collect();
+    if masked_bins.is_empty() {
+        return Err(
+            "extract_simplified_likelihood: refusing post-fit extraction when no signal-region channels are masked (would double-count observed data in the simplified likelihood); use extract_simplified_likelihood_prefit for pre-fit moments, or mask signal regions (--mask mask_<SR>=1) before fitting control regions only"
+                .into(),
+        );
+    }
+    if masked_bins.len() == nb {
+        return Err(
+            "extract_simplified_likelihood: all channels are masked (no unmasked control regions were fitted); use extract_simplified_likelihood_prefit for pre-fit moments"
+                .into(),
+        );
+    }
+
     let cov = full_covariance(model, fit);
+    extract_simplified_internal(model, &fit.point, &cov, &masked_bins, false, n_toys, seed)
+}
 
-    // Nominal signal at r = 1 with fitted nuisances
+fn extract_simplified_internal(
+    model: &Model,
+    params: &[f64],
+    cov: &DMatrix<f64>,
+    target_bins: &[usize],
+    prefit: bool,
+    n_toys: usize,
+    seed: u64,
+) -> Result<SimplifiedLikelihood, String> {
+    let nb_all = model.bins.len();
+    let nb = target_bins.len();
+    let mut bin_to_out = vec![None; nb_all];
+    for (out_i, &b) in target_bins.iter().enumerate() {
+        bin_to_out[b] = Some(out_i);
+    }
+
+    // Nominal signal at r = 1 with central nuisances
     let poi_idx = model.primary_poi();
-    let mut point_r1 = params.clone();
+    let mut point_r1 = params.to_vec();
     point_r1[poi_idx] = 1.0;
     let yields_r1 = model.cell_yields(&point_r1);
     let mut signal_nominal = vec![0.0; nb];
     for (c, &y) in yields_r1.iter().enumerate() {
         if model.is_signal[c] {
-            signal_nominal[model.cell_bin[c]] += y;
+            if let Some(out_i) = bin_to_out[model.cell_bin[c]] {
+                signal_nominal[out_i] += y;
+            }
         }
     }
 
-    // Central background yields + BB-lite shift
+    // Central background yields + pre-fit/masked BB-lite shift (never touching target bin n_obs!)
     let nu_all = model.cell_yields(params);
-    let nu_b_all = model.sum_by_bin(nu_all.iter().copied());
     let coeffs = model.cell_coeffs(params);
-    let (x_bb, t_bb) = model.bb_profile(&coeffs, &nu_b_all);
-    let shift: Vec<f64> = (0..nb).map(|b| t_bb[b] * x_bb[b]).collect();
+    let t_bb = model.mc_error(&coeffs);
+    let x_bb: Vec<f64> = (0..nb_all)
+        .map(|b| {
+            if !model.bb[b] {
+                0.0
+            } else if let Some(val) = model.bb_frozen[b] {
+                val
+            } else {
+                model.bb_gobs[b]
+            }
+        })
+        .collect();
+    let shift: Vec<f64> = (0..nb_all).map(|b| t_bb[b] * x_bb[b]).collect();
 
     let bkg_share: Vec<f64> = {
-        let mut s = vec![0.0; nb];
+        let mut s = vec![0.0; nb_all];
         for (c, &coeff_c) in coeffs.iter().enumerate() {
             if !model.is_signal[c] {
                 let b = model.cell_bin[c];
@@ -449,23 +547,30 @@ pub fn extract_simplified_likelihood(
     let mut bkg_central = vec![0.0; nb];
     for (c, &y) in nu_all.iter().enumerate() {
         if !model.is_signal[c] {
-            bkg_central[model.cell_bin[c]] += y;
+            if let Some(out_i) = bin_to_out[model.cell_bin[c]] {
+                bkg_central[out_i] += y;
+            }
         }
     }
-    for b in 0..nb {
-        bkg_central[b] += bkg_share[b] * shift[b];
+    for (out_i, &b) in target_bins.iter().enumerate() {
+        bkg_central[out_i] += bkg_share[b] * shift[b];
     }
 
-    let s_x: Vec<f64> = (0..nb)
-        .map(|b| {
+    // For both pre-fit bins and masked SR bins, the BB-lite parameter is NOT constrained by target n_obs:
+    // its prior width is 1.0 (0.0 if frozen or no autoMCStats).
+    let s_x: Vec<f64> = target_bins
+        .iter()
+        .map(|&b| {
             if !model.bb[b] || model.bb_frozen[b].is_some() {
                 0.0
             } else {
-                let mu = (nu_b_all[b] + shift[b]).max(1e-12);
-                1.0 / (1.0 + model.n_obs[b] * t_bb[b] * t_bb[b] / (mu * mu)).sqrt()
+                1.0
             }
         })
         .collect();
+
+    let out_bin_names: Vec<String> = target_bins.iter().map(|&b| model.bins[b].clone()).collect();
+    let out_observed: Vec<f64> = target_bins.iter().map(|&b| model.n_obs[b]).collect();
 
     // Linear propagation path when n_toys == 0
     if n_toys == 0 {
@@ -473,19 +578,21 @@ pub fn extract_simplified_likelihood(
         let mut jb = DMatrix::zeros(nb, model.names.len());
         for c in 0..model.cells.len() {
             if !model.is_signal[c] {
-                let mut row = jb.row_mut(model.cell_bin[c]);
-                row += j.row(c);
+                if let Some(out_i) = bin_to_out[model.cell_bin[c]] {
+                    let mut row = jb.row_mut(out_i);
+                    row += j.row(c);
+                }
             }
         }
-        let mut bkg_cov = &jb * &cov * jb.transpose();
-        for b in 0..nb {
-            let mc_var = (bkg_share[b] * t_bb[b] * s_x[b]).powi(2);
-            bkg_cov[(b, b)] += mc_var;
+        let mut bkg_cov = &jb * cov * jb.transpose();
+        for (out_i, &b) in target_bins.iter().enumerate() {
+            let mc_var = (bkg_share[b] * t_bb[b] * s_x[out_i]).powi(2);
+            bkg_cov[(out_i, out_i)] += mc_var;
         }
         bkg_cov = (&bkg_cov + bkg_cov.transpose()) * 0.5;
         return Ok(SimplifiedLikelihood {
-            bin_names: model.bins.clone(),
-            observed: model.n_obs.clone(),
+            bin_names: out_bin_names,
+            observed: out_observed,
             background: bkg_central,
             covariance: bkg_cov,
             third_moments: None,
@@ -512,7 +619,7 @@ pub fn extract_simplified_likelihood(
             let min_ev = eig.eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
             if min_ev < -1e-6 * max_ev.max(1.0) {
                 return Err(
-                    "extract_simplified_likelihood: fit covariance is not positive semi-definite"
+                    "extract_simplified_likelihood: parameter covariance is not positive semi-definite"
                         .into(),
                 );
             }
@@ -528,29 +635,36 @@ pub fn extract_simplified_likelihood(
         }
     };
 
-    // BB-lite parameter slopes dx_b / dtheta_k
-    let any_bb = model.bb.iter().any(|&b| b);
-    let slopes: Vec<Vec<f64>> = if any_bb {
+    // Pre-fit non-Gaussian priors: Gamma(gobs + 1) for Poisson/gmN, Uniform(lo, hi) for flat lnU,
+    // and bifurcated Gaussian for asymmetric `param` constraints.
+    let gamma_drawn: Vec<usize> = if prefit {
         free.iter()
-            .map(|&k| {
-                let h = 1e-3 * cov[(k, k)].sqrt();
-                let (lo, hi) = model.bounds[k];
-                let best_at = |val: f64| {
-                    let mut q = params.clone();
-                    q[k] = val.clamp(lo, hi);
-                    let qc = model.cell_coeffs(&q);
-                    let qb = model.sum_by_bin(model.cell_yields(&q).into_iter());
-                    (q[k], model.bb_profile(&qc, &qb).0)
-                };
-                let ((a, xa), (b, xb)) = (best_at(params[k] - h), best_at(params[k] + h));
-                (0..nb)
-                    .map(|bin| if b > a { (xb[bin] - xa[bin]) / (b - a) } else { 0.0 })
-                    .collect()
-            })
+            .copied()
+            .filter(|k| model.poisson.contains(k))
             .collect()
     } else {
         Vec::new()
     };
+    let flat_drawn: Vec<usize> = if prefit {
+        free.iter()
+            .copied()
+            .filter(|&k| model.is_flat(k))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let asym_drawn: Vec<(usize, f64, f64, f64)> = if prefit {
+        model
+            .constraints
+            .iter()
+            .filter(|c| c.is_asymmetric() && free.contains(&c.index))
+            .map(|c| (c.index, model.gobs[c.index], c.sigma_down, c.sigma_up))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let any_bb = target_bins.iter().any(|&b| model.bb[b]);
 
     // Deterministic parallel chunked toys (order-preserving merge via Pébay)
     const CHUNK: usize = 64;
@@ -562,7 +676,6 @@ pub fn extract_simplified_likelihood(
             let start = chunk_idx * CHUNK;
             let end = (start + CHUNK).min(n_toys);
             let mut z = vec![0.0; free.len()];
-            let mut deviation = vec![0.0; free.len()];
             let mut bkg_toy = vec![0.0; nb];
             for toy in start..end {
                 let stream = seed.wrapping_mul(1_000_003).wrapping_add(toy as u64 + 1);
@@ -570,23 +683,54 @@ pub fn extract_simplified_likelihood(
                 for zi in &mut z {
                     *zi = rng.normal(0.0, 1.0);
                 }
-                let mut p = params.clone();
+                let mut p = params.to_vec();
                 for (r, &k) in free.iter().enumerate() {
                     let dev = if is_lower {
                         (0..=r).map(|c| factor[(r, c)] * z[c]).sum::<f64>()
                     } else {
                         (0..free.len()).map(|c| factor[(r, c)] * z[c]).sum::<f64>()
                     };
-                    deviation[r] = dev;
                     let (lo, hi) = model.bounds[k];
                     p[k] = (params[k] + dev).clamp(lo, hi);
+                }
+                if !gamma_drawn.is_empty() {
+                    let mut grng = Rng::new(stream ^ 0x5851_F42D_4C95_7F2D);
+                    for &k in &gamma_drawn {
+                        let (lo, hi) = model.bounds[k];
+                        p[k] = grng.gamma(model.gobs[k] + 1.0).clamp(lo, hi);
+                    }
+                }
+                if !flat_drawn.is_empty() {
+                    let mut frng = Rng::new(stream ^ 0x2545_F491_4F6C_DD1D);
+                    for &k in &flat_drawn {
+                        let (lo, hi) = model.bounds[k];
+                        if lo.is_finite() && hi.is_finite() {
+                            p[k] = lo + (hi - lo) * frng.uniform();
+                        }
+                    }
+                }
+                if !asym_drawn.is_empty() {
+                    let mut arng = Rng::new(stream ^ 0x9E37_79B9_7F4A_7C15);
+                    for &(k, mean, sd, su) in &asym_drawn {
+                        let (lo, hi) = model.bounds[k];
+                        let p_left = sd / (sd + su);
+                        let mag = arng.normal(0.0, 1.0).abs();
+                        let draw = if arng.uniform() < p_left {
+                            mean - sd * mag
+                        } else {
+                            mean + su * mag
+                        };
+                        p[k] = draw.clamp(lo, hi);
+                    }
                 }
 
                 let nt = model.cell_yields(&p);
                 bkg_toy.fill(0.0);
                 for (c, &y) in nt.iter().enumerate() {
                     if !model.is_signal[c] {
-                        bkg_toy[model.cell_bin[c]] += y;
+                        if let Some(out_i) = bin_to_out[model.cell_bin[c]] {
+                            bkg_toy[out_i] += y;
+                        }
                     }
                 }
 
@@ -597,21 +741,18 @@ pub fn extract_simplified_likelihood(
                     for (c, &ct_c) in ct.iter().enumerate() {
                         if !model.is_signal[c] {
                             let b = model.cell_bin[c];
-                            if model.bb[b] && tt[b] > 0.0 {
-                                bkg_share_t[b] += (model.rel_err[c] * ct_c / tt[b]).powi(2);
+                            if let Some(out_i) = bin_to_out[b] {
+                                if model.bb[b] && tt[b] > 0.0 {
+                                    bkg_share_t[out_i] += (model.rel_err[c] * ct_c / tt[b]).powi(2);
+                                }
                             }
                         }
                     }
-                    for b in 0..nb {
+                    for (out_i, &b) in target_bins.iter().enumerate() {
                         if model.bb[b] && tt[b] > 0.0 {
-                            let zb = rng.normal(0.0, 1.0) * s_x[b];
-                            let slope_shift: f64 = slopes
-                                .iter()
-                                .zip(&deviation)
-                                .map(|(s, d)| s[b] * d)
-                                .sum();
-                            let shift_b = tt[b] * (x_bb[b] + slope_shift + zb);
-                            bkg_toy[b] += bkg_share_t[b] * shift_b;
+                            let zb = rng.normal(0.0, 1.0) * s_x[out_i];
+                            let shift_b = tt[b] * (x_bb[b] + zb);
+                            bkg_toy[out_i] += bkg_share_t[out_i] * shift_b;
                         }
                     }
                 }
@@ -633,8 +774,8 @@ pub fn extract_simplified_likelihood(
     let m3: Vec<f64> = total.s3.iter().map(|&v| v * inv_n).collect();
 
     Ok(SimplifiedLikelihood {
-        bin_names: model.bins.clone(),
-        observed: model.n_obs.clone(),
+        bin_names: out_bin_names,
+        observed: out_observed,
         background: total.mean,
         covariance: bkg_cov,
         third_moments: Some(m3),
@@ -1147,14 +1288,14 @@ impl GaussianPrior {
         let max_ev = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
         let min_ev = eig.eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
         if max_ev <= 0.0 {
-            if min_ev < -1e-9 {
+            if min_ev < -1e-10 {
                 return Err(format!("{label}: covariance has negative eigenvalue {min_ev}"));
             }
             return Ok(GaussianPrior::Whitened {
                 factor: DMatrix::zeros(p, 0),
             });
         }
-        if min_ev < -1e-6 * max_ev {
+        if min_ev < -1e-10 * max_ev.max(1.0) {
             return Err(format!(
                 "{label}: covariance is not positive semi-definite (min eigenvalue {min_ev}, max {max_ev})"
             ));
@@ -1529,11 +1670,30 @@ pub struct Slv2Likelihood {
 }
 
 impl Slv2Likelihood {
-    /// Construct an `SLv2` likelihood from a [`SimplifiedLikelihood`] solving exact
+    /// Construct a strict `SLv2` likelihood from a [`SimplifiedLikelihood`] solving exact
     /// `arXiv:1809.05548` Eqs. (2.6)–(2.9) / (6)–(12).
+    ///
+    /// Returns `Err` whenever the input covariance is not positive semi-definite (eigenvalue
+    /// `< -1e-10`), any bin has unrepresentable skewness ($|m_{3,i}|^2 > 8 m_{2,ii}^3$), any bin
+    /// pair requires $|\rho_{ij}| > 1$ or an imaginary correlation, or the resulting $\rho$ matrix
+    /// is not positive semi-definite (`EXT-36`). Never silently clamps moments!
     ///
     /// If `sl.third_moments` is `None`, all $m_{3,i} = 0$ (recovering `SLv1` smoothly).
     pub fn new(sl: &SimplifiedLikelihood) -> Result<Self, String> {
+        Self::build_internal(sl, false).map(|(lik, _)| lik)
+    }
+
+    /// Construct an `SLv2` likelihood with opt-in clamping of unrepresentable skewness/correlations,
+    /// returning `(likelihood, warnings)` so callers can surface every clamped moment on stderr and
+    /// in JSON output (`EXT-36`). Still refuses non-PSD input covariances.
+    pub fn new_clamped(sl: &SimplifiedLikelihood) -> Result<(Self, Vec<String>), String> {
+        Self::build_internal(sl, true)
+    }
+
+    fn build_internal(
+        sl: &SimplifiedLikelihood,
+        allow_clamp: bool,
+    ) -> Result<(Self, Vec<String>), String> {
         sl.validate()?;
         let p = sl.n_bins();
         let m3_slice: Vec<f64> = sl
@@ -1542,20 +1702,45 @@ impl Slv2Likelihood {
             .unwrap_or_else(|| vec![0.0; p]);
 
         let sym_cov = (&sl.covariance + sl.covariance.transpose()) * 0.5;
+
+        // Validate input covariance is positive semi-definite BEFORE solving SLv2 coefficients (`EXT-36`).
+        {
+            let eig = sym_cov.clone().symmetric_eigen();
+            let max_ev = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
+            let min_ev = eig.eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
+            if min_ev < -1e-10 * max_ev.max(1.0) {
+                return Err(format!(
+                    "Slv2Likelihood: input covariance is not positive semi-definite (min eigenvalue {min_ev:.3e}, max {max_ev:.3e})"
+                ));
+            }
+        }
+
         let mut a = vec![0.0; p];
         let mut b = vec![0.0; p];
         let mut c = vec![0.0; p];
         let mut active_bins: Vec<usize> = Vec::with_capacity(p);
+        let mut warnings: Vec<String> = Vec::new();
 
         let two_sqrt2 = 2.0 * std::f64::consts::SQRT_2;
         for i in 0..p {
             let v_i = sym_cov[(i, i)];
-            if v_i < -1e-12 {
+            if v_i < -1e-10 {
                 return Err(format!(
-                    "Slv2Likelihood: negative diagonal variance {v_i} in bin {i}"
+                    "Slv2Likelihood: negative diagonal variance {v_i} in bin {i} ('{}')",
+                    sl.bin_names[i]
                 ));
             }
             if v_i <= 0.0 {
+                if m3_slice[i].abs() > 1e-12 {
+                    let msg = format!(
+                        "Slv2Likelihood: bin {i} ('{}') has zero variance ({v_i}) with non-zero third moment m3 = {:.6}",
+                        sl.bin_names[i], m3_slice[i]
+                    );
+                    if !allow_clamp {
+                        return Err(msg);
+                    }
+                    warnings.push(format!("{msg}; clamped third moment to 0.0"));
+                }
                 a[i] = sl.background[i];
                 b[i] = 0.0;
                 c[i] = 0.0;
@@ -1565,8 +1750,20 @@ impl Slv2Likelihood {
             let denom = two_sqrt2 * v_i * v_i.sqrt();
             // Exact trigonometric root of 6 V_i C_i - 4 C_i^3 = m_{3,i}, smooth at m3 = 0:
             // C_i = sqrt(2 V_i) * sin(asin(m3 / (2 sqrt(2) V^{3/2})) / 3).
-            // Clamp normalized skewness strictly inside (-1, 1) only if data exceeds 2*sqrt(2).
             let ratio_raw = m3_slice[i] / denom;
+            if ratio_raw.abs() > 1.0 + 1e-12 {
+                let bound = denom * ratio_raw.signum();
+                let msg = format!(
+                    "Slv2Likelihood: bin {i} ('{}') third moment m3 = {:.6} exceeds representable bound ±{denom:.6} (|m3|^2 > 8 m2^3)",
+                    sl.bin_names[i], m3_slice[i]
+                );
+                if !allow_clamp {
+                    return Err(format!(
+                        "{msg}; pass --allow-clamp or use Slv2Likelihood::new_clamped to clamp with warnings"
+                    ));
+                }
+                warnings.push(format!("{msg}; clamped to {bound:.6}"));
+            }
             let ratio = ratio_raw.clamp(-(1.0 - 1e-12), 1.0 - 1e-12);
             let psi = ratio.asin() / 3.0;
             let c_i = (2.0 * v_i).sqrt() * psi.sin();
@@ -1586,14 +1783,76 @@ impl Slv2Likelihood {
                 let cc_ij = c[i] * c[j];
                 let m2_ij = sym_cov[(i, j)];
                 let r_ij = if bb_ij == 0.0 && cc_ij == 0.0 {
+                    if m2_ij.abs() > 1e-12 {
+                        let msg = format!(
+                            "Slv2Likelihood: bins ({i}, {j}) have non-zero covariance {m2_ij:.6} with zero active variance"
+                        );
+                        if !allow_clamp {
+                            return Err(msg);
+                        }
+                        warnings.push(format!("{msg}; clamped rho to 0.0"));
+                    }
                     0.0
                 } else {
-                    let disc = (bb_ij * bb_ij + 8.0 * cc_ij * m2_ij).max(0.0);
-                    let denom = bb_ij + disc.sqrt();
-                    if denom > 0.0 {
-                        (2.0 * m2_ij / denom).clamp(-1.0, 1.0)
+                    let disc_raw = bb_ij * bb_ij + 8.0 * cc_ij * m2_ij;
+                    let disc_tol = 1e-12 * (bb_ij * bb_ij + 8.0 * (cc_ij * m2_ij).abs()).max(1.0);
+                    if disc_raw < -disc_tol {
+                        let msg = format!(
+                            "Slv2Likelihood: bins ({i}, {j}) covariance {m2_ij:.6} cannot be represented with third moments ({:.6}, {:.6}) (negative discriminant {disc_raw:.3e})",
+                            m3_slice[i], m3_slice[j]
+                        );
+                        if !allow_clamp {
+                            return Err(format!(
+                                "{msg}; pass --allow-clamp or use Slv2Likelihood::new_clamped to clamp with warnings"
+                            ));
+                        }
+                        let r_clamped = if bb_ij > 0.0 {
+                            (2.0 * m2_ij / bb_ij).clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let m2_rep = bb_ij * r_clamped + 2.0 * cc_ij * r_clamped * r_clamped;
+                        warnings.push(format!(
+                            "{msg}; clamped rho={r_clamped:.6} (reproduced m2={m2_rep:.6})"
+                        ));
+                        r_clamped
                     } else {
-                        0.0
+                        let disc = disc_raw.max(0.0);
+                        let denom = bb_ij + disc.sqrt();
+                        if denom <= 0.0 {
+                            if m2_ij.abs() > 1e-12 {
+                                let msg = format!(
+                                    "Slv2Likelihood: bins ({i}, {j}) covariance {m2_ij:.6} cannot be represented with third moments ({:.6}, {:.6})",
+                                    m3_slice[i], m3_slice[j]
+                                );
+                                if !allow_clamp {
+                                    return Err(msg);
+                                }
+                                warnings.push(format!("{msg}; clamped rho=0.0"));
+                            }
+                            0.0
+                        } else {
+                            let r_raw = 2.0 * m2_ij / denom;
+                            if r_raw.abs() > 1.0 + 1e-10 {
+                                let r_clamped = r_raw.clamp(-1.0, 1.0);
+                                let m2_rep =
+                                    bb_ij * r_clamped + 2.0 * cc_ij * r_clamped * r_clamped;
+                                let msg = format!(
+                                    "Slv2Likelihood: bins ({i}, {j}) implied correlation rho = {r_raw:.6} exceeds [-1, 1] for covariance {m2_ij:.6}"
+                                );
+                                if !allow_clamp {
+                                    return Err(format!(
+                                        "{msg}; pass --allow-clamp or use Slv2Likelihood::new_clamped to clamp with warnings"
+                                    ));
+                                }
+                                warnings.push(format!(
+                                    "{msg}; clamped rho={r_clamped:.6} (reproduced m2={m2_rep:.6})"
+                                ));
+                                r_clamped
+                            } else {
+                                r_raw.clamp(-1.0, 1.0)
+                            }
+                        }
                     }
                 };
                 rho[(i, j)] = r_ij;
@@ -1614,21 +1873,24 @@ impl Slv2Likelihood {
         let mut bounds = vec![(f64::NEG_INFINITY, f64::INFINITY); k + 1];
         bounds[k] = (0.0, f64::INFINITY);
 
-        Ok(Self {
-            bin_names: sl.bin_names.clone(),
-            observed: sl.observed.clone(),
-            signal_nominal: sl.signal_nominal.clone(),
-            a,
-            b,
-            c,
-            rho,
-            active_bins,
-            prior,
-            gobs: vec![0.0; k],
-            names,
-            initial,
-            bounds,
-        })
+        Ok((
+            Self {
+                bin_names: sl.bin_names.clone(),
+                observed: sl.observed.clone(),
+                signal_nominal: sl.signal_nominal.clone(),
+                a,
+                b,
+                c,
+                rho,
+                active_bins,
+                prior,
+                gobs: vec![0.0; k],
+                names,
+                initial,
+                bounds,
+            },
+            warnings,
+        ))
     }
 
     /// Compute the exact analytical background moments `(m1, m2, m3)` implied by `(A, B, C, rho)`

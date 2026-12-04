@@ -10,6 +10,7 @@
 //! physical `x` and `y` bin edges in [`Expanded::bin_edges`].
 
 use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use hep_root::file::{latest_cycles, Key};
@@ -17,6 +18,217 @@ use hep_root::{AnyHistogram, LocalFile, RootFile};
 
 use crate::datacard::{Datacard, ShapesLine};
 use crate::model::McErrors;
+
+/// Maximum byte allocation permitted for any single ROOT header/directory/key payload (`EXT-35`).
+const MAX_ROOT_HEADER_ALLOC: u64 = 256 * 1024 * 1024;
+
+fn read_exact_at(
+    file: &mut std::fs::File,
+    offset: u64,
+    buf: &mut [u8],
+    path: &Path,
+) -> Result<(), ShapeReadError> {
+    file.seek(SeekFrom::Start(offset))
+        .and_then(|_| file.read_exact(buf))
+        .map_err(|err| ShapeReadError::Other(format!("{}: truncated ROOT header at offset {offset}: {err}", path.display())))
+}
+
+/// Pre-open binary sanity check for ROOT `.root` files (`EXT-35`).
+///
+/// Validates the `TFile` header (`magic == "root"`, `fBEGIN`, `fEND`, `fSeekInfo`/`fNbytesInfo`,
+/// `fSeekFree`/`fNbytesFree`, `fNbytesName`), the top-level key `fNbytes`, the top `TDirectory`
+/// (`fNbytesKeys`, `fSeekKeys`), and the key-list `TKey` (`fNbytes`, `fObjlen`) against both the
+/// actual file size on disk and [`MAX_ROOT_HEADER_ALLOC`] (`256 MiB`) BEFORE calling
+/// `hep_root::RootFile::open`, preventing multi-gigabyte OOM allocations on corrupted/crafted files.
+pub fn validate_root_header(path: &Path) -> Result<u64, String> {
+    validate_root_header_inner(path).map_err(ShapeReadError::into_string)
+}
+
+fn validate_root_header_inner(path: &Path) -> Result<u64, ShapeReadError> {
+    let mut file = std::fs::File::open(path).map_err(|err| {
+        let msg = format!("{}: {err}", path.display());
+        if err.kind() == std::io::ErrorKind::NotFound {
+            ShapeReadError::NotFound(msg)
+        } else {
+            ShapeReadError::Other(msg)
+        }
+    })?;
+    let file_len = file
+        .metadata()
+        .map_err(|err| ShapeReadError::Other(format!("{}: {err}", path.display())))?
+        .len();
+    if file_len < 64 {
+        return Err(ShapeReadError::Other(format!(
+            "{}: corrupted ROOT header: file too small ({file_len} bytes)",
+            path.display()
+        )));
+    }
+    let head_len = (file_len as usize).min(2048);
+    let mut head = vec![0u8; head_len];
+    read_exact_at(&mut file, 0, &mut head, path)?;
+    if &head[0..4] != b"root" {
+        return Err(ShapeReadError::Other(format!(
+            "{}: invalid ROOT file magic (expected 'root')",
+            path.display()
+        )));
+    }
+    let version = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
+    let begin = u32::from_be_bytes([head[8], head[9], head[10], head[11]]) as u64;
+    let large = version >= 1_000_000;
+    let (end, seek_free, nbytes_free, nbytes_name, seek_info, nbytes_info) = if large {
+        if head_len < 57 {
+            return Err(ShapeReadError::Other(format!(
+                "{}: truncated 64-bit ROOT file header",
+                path.display()
+            )));
+        }
+        (
+            u64::from_be_bytes(head[12..20].try_into().unwrap()),
+            u64::from_be_bytes(head[20..28].try_into().unwrap()),
+            u32::from_be_bytes(head[28..32].try_into().unwrap()) as u64,
+            u32::from_be_bytes(head[36..40].try_into().unwrap()) as u64,
+            u64::from_be_bytes(head[45..53].try_into().unwrap()),
+            u32::from_be_bytes(head[53..57].try_into().unwrap()) as u64,
+        )
+    } else {
+        (
+            u32::from_be_bytes(head[12..16].try_into().unwrap()) as u64,
+            u32::from_be_bytes(head[16..20].try_into().unwrap()) as u64,
+            u32::from_be_bytes(head[20..24].try_into().unwrap()) as u64,
+            u32::from_be_bytes(head[28..32].try_into().unwrap()) as u64,
+            u32::from_be_bytes(head[37..41].try_into().unwrap()) as u64,
+            u32::from_be_bytes(head[41..45].try_into().unwrap()) as u64,
+        )
+    };
+
+    if begin < 32 || begin > file_len {
+        return Err(ShapeReadError::Other(format!(
+            "{}: corrupted ROOT header: fBEGIN ({begin}) out of file range ({file_len} bytes)",
+            path.display()
+        )));
+    }
+    if end > file_len {
+        return Err(ShapeReadError::Other(format!(
+            "{}: corrupted ROOT header: fEND ({end}) exceeds file size ({file_len} bytes)",
+            path.display()
+        )));
+    }
+    if nbytes_info > MAX_ROOT_HEADER_ALLOC
+        || nbytes_info > file_len
+        || (seek_info > 0 && seek_info.saturating_add(nbytes_info) > file_len)
+    {
+        return Err(ShapeReadError::Other(format!(
+            "{}: corrupted ROOT header: fNbytesInfo ({nbytes_info}) at fSeekInfo ({seek_info}) exceeds file size ({file_len} bytes) or 256 MiB limit",
+            path.display()
+        )));
+    }
+    if nbytes_free > MAX_ROOT_HEADER_ALLOC
+        || nbytes_free > file_len
+        || (seek_free > 0 && seek_free.saturating_add(nbytes_free) > file_len)
+    {
+        return Err(ShapeReadError::Other(format!(
+            "{}: corrupted ROOT header: fNbytesFree ({nbytes_free}) at fSeekFree ({seek_free}) exceeds file size ({file_len} bytes) or 256 MiB limit",
+            path.display()
+        )));
+    }
+    if nbytes_name > MAX_ROOT_HEADER_ALLOC || begin.saturating_add(nbytes_name) > file_len {
+        return Err(ShapeReadError::Other(format!(
+            "{}: corrupted ROOT header: fNbytesName ({nbytes_name}) at fBEGIN ({begin}) exceeds file size ({file_len} bytes)",
+            path.display()
+        )));
+    }
+
+    // Validate top key header at fBEGIN
+    if begin.saturating_add(4) <= file_len {
+        let mut top_nbytes_raw = [0u8; 4];
+        read_exact_at(&mut file, begin, &mut top_nbytes_raw, path)?;
+        let top_nbytes = i32::from_be_bytes(top_nbytes_raw);
+        if top_nbytes <= 0
+            || (top_nbytes as u64) > MAX_ROOT_HEADER_ALLOC
+            || (top_nbytes as u64) > file_len
+            || begin.saturating_add(top_nbytes as u64) > file_len
+        {
+            return Err(ShapeReadError::Other(format!(
+                "{}: corrupted ROOT header: top key fNbytes ({top_nbytes}) exceeds file size ({file_len} bytes) or 256 MiB limit",
+                path.display()
+            )));
+        }
+    }
+
+    // Validate top TDirectory record (`fNbytesKeys`, `fSeekKeys`)
+    let dir_start = begin + nbytes_name;
+    let avail_dir = file_len.saturating_sub(dir_start);
+    if avail_dir < 30 {
+        return Err(ShapeReadError::Other(format!(
+            "{}: corrupted ROOT header: top directory at offset {dir_start} truncated ({avail_dir} bytes left)",
+            path.display()
+        )));
+    }
+    let dir_read_len = (avail_dir as usize).min(42);
+    let mut dir_buf = vec![0u8; dir_read_len];
+    read_exact_at(&mut file, dir_start, &mut dir_buf, path)?;
+    let dir_version = u16::from_be_bytes([dir_buf[0], dir_buf[1]]);
+    let nbytes_keys = u32::from_be_bytes([dir_buf[10], dir_buf[11], dir_buf[12], dir_buf[13]]) as u64;
+    let seek_keys = if dir_version > 1000 {
+        if dir_read_len < 42 {
+            return Err(ShapeReadError::Other(format!(
+                "{}: corrupted ROOT header: 64-bit top directory truncated",
+                path.display()
+            )));
+        }
+        u64::from_be_bytes(dir_buf[34..42].try_into().unwrap())
+    } else {
+        u32::from_be_bytes([dir_buf[26], dir_buf[27], dir_buf[28], dir_buf[29]]) as u64
+    };
+
+    if nbytes_keys > MAX_ROOT_HEADER_ALLOC
+        || nbytes_keys > file_len
+        || seek_keys.saturating_add(nbytes_keys) > file_len
+    {
+        return Err(ShapeReadError::Other(format!(
+            "{}: corrupted ROOT header: fNbytesKeys ({nbytes_keys}) at fSeekKeys ({seek_keys}) exceeds file size ({file_len} bytes) or 256 MiB limit",
+            path.display()
+        )));
+    }
+
+    // Validate key-list TKey header at fSeekKeys (`fNbytes`, `fObjlen`)
+    if seek_keys > 0 && nbytes_keys >= 18 {
+        let mut kl_buf = [0u8; 18];
+        read_exact_at(&mut file, seek_keys, &mut kl_buf, path)?;
+        let kl_nbytes = i32::from_be_bytes([kl_buf[0], kl_buf[1], kl_buf[2], kl_buf[3]]);
+        let kl_obj_len = u32::from_be_bytes([kl_buf[6], kl_buf[7], kl_buf[8], kl_buf[9]]) as u64;
+        if kl_nbytes <= 0
+            || (kl_nbytes as u64) > MAX_ROOT_HEADER_ALLOC
+            || (kl_nbytes as u64) > file_len
+            || seek_keys.saturating_add(kl_nbytes as u64) > file_len
+            || kl_obj_len > MAX_ROOT_HEADER_ALLOC
+        {
+            return Err(ShapeReadError::Other(format!(
+                "{}: corrupted ROOT header: key-list TKey fNbytes ({kl_nbytes}) / fObjlen ({kl_obj_len}) exceeds file size ({file_len} bytes) or 256 MiB limit",
+                path.display()
+            )));
+        }
+    }
+
+    Ok(file_len)
+}
+
+fn validate_key_bounds(k: &Key, file_len: u64, path: &Path, key_label: &str) -> Result<(), ShapeReadError> {
+    let nbytes = k.nbytes as u64;
+    let obj_len = k.obj_len as u64;
+    if nbytes > MAX_ROOT_HEADER_ALLOC
+        || obj_len > MAX_ROOT_HEADER_ALLOC
+        || nbytes > file_len
+        || k.seek_key.saturating_add(nbytes) > file_len
+    {
+        return Err(ShapeReadError::Other(format!(
+            "{}:{key_label}: corrupted ROOT key (fNbytes={nbytes}, fObjlen={obj_len}, fSeekKey={}, file_len={file_len})",
+            path.display(),
+            k.seek_key
+        )));
+    }
+    Ok(())
+}
 
 /// Physical bin edges of a channel's histogram, preserved from the input ROOT file.
 #[derive(Debug, Clone, PartialEq)]
@@ -174,6 +386,7 @@ pub fn name(template: &str, process: &str, channel: &str, mass: &str) -> String 
 /// One opened shapes file, and the keys of each of its directories read so far (highest cycle of each name).
 struct Opened {
     file: RootFile<LocalFile>,
+    file_len: u64,
     directories: HashMap<String, HashMap<String, Key>>,
 }
 
@@ -196,11 +409,13 @@ pub fn read_cells(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<McE
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
                 log(&format!("  reading histograms from {}", path.display()));
+                let file_len = validate_root_header(&path)?;
                 let file = LocalFile::open(&path)
                     .and_then(RootFile::open)
                     .map_err(|err| format!("{}: {err}", path.display()))?;
                 e.insert(Opened {
                     file,
+                    file_len,
                     directories: HashMap::new(),
                 })
             }
@@ -225,6 +440,7 @@ pub fn read_cells(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<McE
             missing.push(key);
             continue;
         };
+        validate_key_bounds(k, opened.file_len, &path, &key).map_err(ShapeReadError::into_string)?;
         let h = opened
             .file
             .any_histogram(k)
@@ -318,6 +534,7 @@ impl Reader<'_> {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
                 (self.log)(&format!("  reading histograms from {}", path.display()));
+                let file_len = validate_root_header_inner(&path)?;
                 let file = LocalFile::open(&path)
                     .and_then(RootFile::open)
                     .map_err(|err| {
@@ -333,6 +550,7 @@ impl Reader<'_> {
                     })?;
                 e.insert(Opened {
                     file,
+                    file_len,
                     directories: HashMap::new(),
                 })
             }
@@ -353,6 +571,7 @@ impl Reader<'_> {
             opened.directories.insert(dir.to_string(), keys);
         }
         let Some(k) = opened.directories[dir].get(hist) else { return Ok(None) };
+        validate_key_bounds(k, opened.file_len, &path, &key)?;
         let h = opened
             .file
             .any_histogram(k)

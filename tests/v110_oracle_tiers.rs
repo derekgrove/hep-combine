@@ -1005,13 +1005,15 @@ fn hs3_v02_and_pyhf_v100_roundtrip_parity_and_determinism() {
     // Full corpus of standard binned datacards covering counting, asymmetric lnN, lnU, gmN,
     // rateParam + param + formula, multi-bin shapes, shape morphing (scale 1.0 & 0.5),
     // autoMCStats threshold 0 & 10, and pinned zero-count BB-lite!
-    let cards: &[(&str, &str, &str, f64, bool)] = &[
+    // (tag, path, mass, pyhf_tol, check_pyhf_to_datacard, expected_pyhf_refusal_substring)
+    let cards: &[(&str, &str, &str, f64, bool, Option<&str>)] = &[
         (
             "count",
             "research/review/06_external_repro/live/inputs/count.txt",
             "125",
             1e-6,
             true,
+            None,
         ),
         (
             "counting_gmn_lnu",
@@ -1019,6 +1021,8 @@ fn hs3_v02_and_pyhf_v100_roundtrip_parity_and_determinism() {
             "120",
             1e-6,
             true,
+            // Combine `gmN` has no faithful pyhf v1.0.0 representation (EXT-21); HS3 v0.2 stays exact.
+            Some("gmN"),
         ),
         (
             "rate_formula",
@@ -1026,6 +1030,7 @@ fn hs3_v02_and_pyhf_v100_roundtrip_parity_and_determinism() {
             "120",
             1e-6,
             true,
+            None,
         ),
         (
             "shape_plain",
@@ -1035,6 +1040,7 @@ fn hs3_v02_and_pyhf_v100_roundtrip_parity_and_determinism() {
             // whereas pyhf histosys uses fixed region=1.0; parity stays < 3e-3 across all quantiles.
             3e-3,
             false,
+            None,
         ),
         (
             "shape_auto_high",
@@ -1042,6 +1048,7 @@ fn hs3_v02_and_pyhf_v100_roundtrip_parity_and_determinism() {
             "120",
             3e-3,
             false,
+            None,
         ),
         (
             "shape_auto",
@@ -1049,6 +1056,7 @@ fn hs3_v02_and_pyhf_v100_roundtrip_parity_and_determinism() {
             "120",
             3e-3,
             false,
+            None,
         ),
         (
             "stat01c_pinned_bb",
@@ -1056,19 +1064,20 @@ fn hs3_v02_and_pyhf_v100_roundtrip_parity_and_determinism() {
             "125",
             1e-6,
             false,
+            None,
         ),
         (
             "lowstat_mcstats",
             "tests/vectors/inputs/lowstat.txt",
             "120",
-            // Below-threshold Gaussian CellStat bins with err > yield clamp lo_data at 0 in pyhf;
-            // parity remains < 1e-2 (while HS3 v0.2 stays exact < 1e-6).
             1e-2,
             false,
+            // Per-process Poisson-regime autoMCStats has no faithful pyhf v1.0.0 mapping (EXT-21); HS3 stays exact.
+            Some("autoMCStats"),
         ),
     ];
 
-    for &(tag, rel, mass, pyhf_tol, check_pyhf_to_datacard) in cards {
+    for &(tag, rel, mass, pyhf_tol, check_pyhf_to_datacard, expect_pyhf_err) in cards {
         let abs = repo_path(rel);
         let abs_str = abs.to_str().unwrap();
         let raw_card = read(abs_str).unwrap_or_else(|e| panic!("{tag}: read failed: {e}"));
@@ -1088,6 +1097,24 @@ fn hs3_v02_and_pyhf_v100_roundtrip_parity_and_determinism() {
             hs3_a, hs3_from_model,
             "{tag}: datacard_to_hs3 and export_model_to_hs3_json must match byte-for-byte"
         );
+        // EXT-21: verify HS3 v0.2 domains never contain null bounds
+        let hs3_doc: Value = serde_json::from_str(&hs3_a).expect("valid HS3 JSON");
+        if let Some(domains) = hs3_doc.get("domains").and_then(Value::as_array) {
+            for dom in domains {
+                if let Some(axes) = dom.get("axes").and_then(Value::as_array) {
+                    for ax in axes {
+                        assert!(
+                            ax.get("min").and_then(Value::as_f64).is_some_and(f64::is_finite),
+                            "{tag}: HS3 domain axis min must be finite number, got {ax}"
+                        );
+                        assert!(
+                            ax.get("max").and_then(Value::as_f64).is_some_and(f64::is_finite),
+                            "{tag}: HS3 domain axis max must be finite number, got {ax}"
+                        );
+                    }
+                }
+            }
+        }
         let hs3_rt = import_model_from_hs3_json(&hs3_a)
             .unwrap_or_else(|e| panic!("{tag}: import_model_from_hs3_json failed: {e}"));
         // NLL & analytic gradient at initial point (< 1e-11)
@@ -1100,6 +1127,17 @@ fn hs3_v02_and_pyhf_v100_roundtrip_parity_and_determinism() {
         verify_model_inference_parity(&format!("{tag} HS3"), &orig_model, &hs3_rt, 1e-6);
 
         // --- B. pyhf v1.0.0 direct export, schema validation, determinism, & round-trip parity ---
+        if let Some(needle) = expect_pyhf_err {
+            let e1 = datacard_to_pyhf(&raw_card, mass)
+                .expect_err(&format!("{tag}: expected loud pyhf Err mentioning '{needle}'"));
+            let e2 = model_to_pyhf(&orig_model)
+                .expect_err(&format!("{tag}: expected loud model_to_pyhf Err mentioning '{needle}'"));
+            assert!(
+                e1.contains(needle) && e2.contains(needle),
+                "{tag}: expected pyhf Err mentioning '{needle}', got '{e1}' / '{e2}'"
+            );
+            continue;
+        }
         let pyhf_a = datacard_to_pyhf(&raw_card, mass)
             .unwrap_or_else(|e| panic!("{tag}: datacard_to_pyhf failed: {e}"));
         let pyhf_b = datacard_to_pyhf(&raw_card, mass).unwrap();

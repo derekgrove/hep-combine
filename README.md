@@ -934,4 +934,9 @@ same-sided lnN factors.
 FitDiagnostics file into JSON, and `compare_with_combine.py` compares. `references/validate_datacards/` holds how
 `ValidateDatacards.py` itself is built and run for the comparison above.
 
+## Security and trust boundaries
+
+- **Binary ROOT files (`hep-root 0.4.0`):** `combine-fit` is `#![forbid(unsafe_code)]` and validates ROOT file headers, directory/key byte counts (`fNbytesInfo`, `fNbytesKeys`, key `fNbytes`/`fObjlen`), and decoded `RooWorkspace` collection sizes before opening or allocating (`256 MiB` header cap). Because `hep-root 0.4.0` parses binary ROOT streams directly, untrusted or crafted `.root` files should still be validated or processed in an isolated/memory-bounded environment.
+- **Interchange formats (`pyhf` vs HS3 `v0.2`):** `hs3 --to-hs3` preserves full Combine semantics losslessly (with finite numeric bounds for ROOT `RooJSONFactoryWSTool`). `hs3 --to-pyhf` refuses constructs `pyhf v1.0.0` cannot represent faithfully (nonlinear/general `rateParam` formulas, `gmN`, Combine per-process `autoMCStats`, masked channels, bifurcated Gaussian `param`s) and prints explicit warnings to `stderr` for approximate mappings (asymmetric `lnN` `normsys`, Gaussian `autoMCStats` `staterror`).
+
 Licensed under the MIT license. Source: <https://gitlab.cern.ch/dgrove/combine-fit>.

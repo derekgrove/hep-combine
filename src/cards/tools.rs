@@ -211,6 +211,43 @@ pub fn prune_uncertainties(card: &Datacard, opts: &PruneOptions) -> (Datacard, P
     // Step 1: Optionally drop zero-rate (or <= min_rate) background cells
     // -------------------------------------------------------------------------
     if opts.drop_zero_rate_backgrounds && opts.min_rate.is_finite() {
+        // Protect cells that carry any gmN, shape systematic, rateParam, or formula rateParam
+        // (`EXT-34`): e.g. a `gmN 0` cell has nominal card rate 0 by construction (`alpha * 0`),
+        // yet its yield `alpha * n` floats with a Gamma-constrained control-region count!
+        let mut protected_cell = vec![false; card.cells.len()];
+        for gm in &card.gammas {
+            for &(c, _) in &gm.alphas {
+                if c < protected_cell.len() {
+                    protected_cell[c] = true;
+                }
+            }
+        }
+        for sh in &card.shape_systs {
+            for &(c, _) in &sh.scales {
+                if c < protected_cell.len() {
+                    protected_cell[c] = true;
+                }
+            }
+        }
+        for (i, (bin, proc_name)) in card.cells.iter().enumerate() {
+            if protected_cell[i] {
+                continue;
+            }
+            let has_rate_param = card.rate_params.iter().any(|rp| {
+                rp.targets
+                    .iter()
+                    .any(|(bp, pp)| glob_matches(bp, bin) && glob_matches(pp, proc_name))
+            });
+            let has_formula = card.formulas.iter().any(|fm| {
+                fm.targets
+                    .iter()
+                    .any(|(bp, pp)| glob_matches(bp, bin) && glob_matches(pp, proc_name))
+            });
+            if has_rate_param || has_formula {
+                protected_cell[i] = true;
+            }
+        }
+
         let mut remaining_per_bin: HashMap<&str, usize> = HashMap::new();
         for (bin, _) in &card.cells {
             *remaining_per_bin.entry(bin.as_str()).or_insert(0) += 1;
@@ -226,6 +263,7 @@ pub fn prune_uncertainties(card: &Datacard, opts: &PruneOptions) -> (Datacard, P
             let is_signal = card.signals.contains(proc_name);
             let bin_rem = remaining_per_bin.get(bin.as_str()).copied().unwrap_or(0);
             let should_drop = !is_signal
+                && !protected_cell[i]
                 && rate.is_finite()
                 && rate >= 0.0
                 && rate <= opts.min_rate

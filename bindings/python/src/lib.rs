@@ -67,21 +67,40 @@ fn json_str_to_py<'py>(py: Python<'py>, json_text: &str) -> PyResult<Bound<'py, 
     py.import("json")?.call_method1("loads", (json_text,))
 }
 
-fn parse_fixed(fixed: Option<HashMap<String, f64>>) -> Vec<(String, f64)> {
+fn parse_fixed(fixed: Option<HashMap<String, f64>>) -> PyResult<Vec<(String, f64)>> {
     match fixed {
         Some(map) => {
-            let mut pairs: Vec<(String, f64)> = map.into_iter().collect();
+            let mut pairs: Vec<(String, f64)> = Vec::with_capacity(map.len());
+            for (name, val) in map {
+                if !val.is_finite() {
+                    return Err(PyValueError::new_err(format!(
+                        "fixed parameter '{name}' must be finite, got {val}"
+                    )));
+                }
+                pairs.push((name, val));
+            }
             pairs.sort_by(|a, b| a.0.cmp(&b.0));
-            pairs
+            Ok(pairs)
         }
-        None => Vec::new(),
+        None => Ok(Vec::new()),
     }
 }
 
-fn parse_fixed_btree(fixed: Option<HashMap<String, f64>>) -> BTreeMap<String, f64> {
+fn parse_fixed_btree(fixed: Option<HashMap<String, f64>>) -> PyResult<BTreeMap<String, f64>> {
     match fixed {
-        Some(map) => map.into_iter().collect(),
-        None => BTreeMap::new(),
+        Some(map) => {
+            let mut out = BTreeMap::new();
+            for (name, val) in map {
+                if !val.is_finite() {
+                    return Err(PyValueError::new_err(format!(
+                        "fixed parameter '{name}' must be finite, got {val}"
+                    )));
+                }
+                out.insert(name, val);
+            }
+            Ok(out)
+        }
+        None => Ok(BTreeMap::new()),
     }
 }
 
@@ -301,7 +320,7 @@ impl PyModel {
     /// Run a maximum-likelihood fit, optionally fixing parameters given as `{name: value}`.
     #[pyo3(signature = (fixed = None))]
     fn fit(&self, py: Python<'_>, fixed: Option<HashMap<String, f64>>) -> PyResult<PyFitResult> {
-        let fixed_vec = parse_fixed(fixed);
+        let fixed_vec = parse_fixed(fixed)?;
         let model = self.inner.inner();
         for (name, _) in &fixed_vec {
             if !model.names.iter().any(|n| n == name) {
@@ -579,6 +598,16 @@ impl PyModel {
         drop_zero_rate_backgrounds: bool,
         min_rate: f64,
     ) -> PyResult<(Self, String)> {
+        if !min_lnn_effect.is_finite() || min_lnn_effect < 0.0 {
+            return Err(PyValueError::new_err(format!(
+                "min_lnn_effect must be finite and >= 0, got {min_lnn_effect}"
+            )));
+        }
+        if !min_rate.is_finite() {
+            return Err(PyValueError::new_err(format!(
+                "min_rate must be finite, got {min_rate}"
+            )));
+        }
         let opts = PruneOptions {
             min_lnn_effect,
             drop_empty_systematics,
@@ -679,7 +708,7 @@ impl PyWorkspace {
             mass,
             apply_snapshot: None,
         };
-        let fixed_vec = parse_fixed(fixed);
+        let fixed_vec = parse_fixed(fixed)?;
         let graph = &self.graph;
         let res = py
             .detach(move || -> Result<FitResult, CombineError> {
@@ -721,7 +750,7 @@ impl PyWorkspace {
             mass,
             apply_snapshot: None,
         };
-        let fixed_vec = parse_fixed(fixed);
+        let fixed_vec = parse_fixed(fixed)?;
         let graph = &self.graph;
 
         let env = py
@@ -926,7 +955,7 @@ fn api_fit<'py>(
     let path_owned = path.to_string();
     let mass_owned = mass.to_string();
     let opts = FitOptions {
-        fixed: parse_fixed_btree(fixed),
+        fixed: parse_fixed_btree(fixed)?,
         r_min,
         r_max,
         starts,

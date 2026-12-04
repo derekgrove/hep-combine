@@ -260,7 +260,7 @@ fn build_datacard_payload(card: &Datacard, model: Option<&Model>, title: &str, b
 
         channels_json.push(json!({
             "name": bin,
-            "observation": json_num(obs),
+            "observation": if blind { Value::Null } else { json_num(obs) },
             "rates": proc_rates,
             "total_signal": json_num(ch_sig),
             "total_background": json_num(ch_bkg),
@@ -538,7 +538,8 @@ fn build_datacard_payload(card: &Datacard, model: Option<&Model>, title: &str, b
                 .filter_map(|&idx| m.names.get(idx).cloned())
                 .collect();
             let bb_count = m.bb.iter().filter(|&&b| b).count();
-            let prefit_nll = m.nll(&m.initial);
+            let prefit_nll = if blind { Value::Null } else { json_num(m.nll(&m.initial)) };
+            let warnings = if blind { Vec::new() } else { m.warnings(&m.initial) };
             json!({
                 "n_params": m.names.len(),
                 "n_free": m.names.len().saturating_sub(m.constant.len()),
@@ -548,8 +549,8 @@ fn build_datacard_payload(card: &Datacard, model: Option<&Model>, title: &str, b
                 "n_bb_bins": bb_count,
                 "n_templates": m.templates.len(),
                 "pois": poi_names,
-                "prefit_nll": json_num(prefit_nll),
-                "warnings": m.warnings(&m.initial),
+                "prefit_nll": prefit_nll,
+                "warnings": warnings,
             })
         }
         None => Value::Null,
@@ -565,7 +566,7 @@ fn build_datacard_payload(card: &Datacard, model: Option<&Model>, title: &str, b
             "n_signals": proc_is_signal.iter().filter(|&&s| s).count(),
             "n_backgrounds": proc_is_signal.iter().filter(|&&s| !s).count(),
             "n_cells": card.cells.len(),
-            "total_observation": json_num(total_obs),
+            "total_observation": if blind { Value::Null } else { json_num(total_obs) },
             "total_background": json_num(total_bkg),
             "total_signal": json_num(total_sig),
             "n_lnn": card.lognormals.iter().filter(|l| !l.flat).count(),
@@ -980,7 +981,7 @@ fn build_scans_payload(
     })
 }
 
-fn build_limits_payload(limits: &Limits) -> Value {
+fn build_limits_payload(limits: &Limits, blind: bool) -> Value {
     let mut map = Map::new();
     for (i, &(label, q)) in QUANTILES.iter().enumerate() {
         map.insert(
@@ -993,7 +994,7 @@ fn build_limits_payload(limits: &Limits) -> Value {
     }
     json!({
         "expected": Value::Object(map),
-        "observed": limits.observed.map(json_num).unwrap_or(Value::Null),
+        "observed": if blind { Value::Null } else { limits.observed.map(json_num).unwrap_or(Value::Null) },
     })
 }
 
@@ -1329,8 +1330,8 @@ function renderDatacardWidget(mountId, data, state) {
   const root = document.getElementById(mountId);
   if (!root || !data) return;
   const k = data.kpis;
-  const revealed = !!state.unblinded;
-  const obsDisplay = revealed ? fmt(k.total_observation, 1) : "BLINDED";
+  const revealed = !!state.unblinded && !data.blind;
+  const obsDisplay = (revealed && k.total_observation !== null) ? fmt(k.total_observation, 1) : "BLINDED";
   let html = "";
   html += '<div class="kpi-grid">';
   html += '<div class="kpi"><div class="label">Channels</div><div class="val">' + esc(k.n_channels) + '</div><div class="hint">' + esc(k.n_cells) + ' (bin, proc) cells</div></div>';
@@ -1377,7 +1378,7 @@ function renderDatacardWidget(mountId, data, state) {
     const amc = ch.auto_mc_stats;
     const amcBadge = amc && amc.active ? '<span class="pill good">thr=' + esc(fmt(amc.threshold, 1)) + '</span>' : '<span class="cell-muted">-</span>';
     html += '<tr><td><strong>' + esc(ch.name) + '</strong></td>';
-    html += '<td class="num">' + (revealed ? esc(fmt(ch.observation, 2)) : '<span class="pill">BLIND</span>') + '</td>';
+    html += '<td class="num">' + (revealed && ch.observation !== null ? esc(fmt(ch.observation, 2)) : '<span class="pill">BLIND</span>') + '</td>';
     ch.rates.forEach(function(r) {
       html += '<td class="num">' + (r === null ? '<span class="cell-muted">-</span>' : esc(fmt(r, 3))) + '</td>';
     });
@@ -1691,10 +1692,23 @@ pub fn render_datacard_viewer_html(
     model: Option<&Model>,
     title: &str,
 ) -> String {
-    let payload = build_datacard_payload(card, model, title, true);
+    render_datacard_viewer_html_with_blind(card, model, title, true)
+}
+
+/// Render a standalone, zero-CDN offline interactive HTML5 datacard inspector with explicit
+/// blinding control (`EXT-43.4`). When `blind` is `true`, observed counts and pre-fit NLL are
+/// redacted from the embedded JSON payload (never written to the HTML file).
+pub fn render_datacard_viewer_html_with_blind(
+    card: &Datacard,
+    model: Option<&Model>,
+    title: &str,
+    blind: bool,
+) -> String {
+    let payload = build_datacard_payload(card, model, title, blind);
     let json_script = escape_json_for_script(&payload);
     let escaped_title = escape_html(title);
     let escaped_path = escape_html(&card.path);
+    let init_unblinded = if blind { "false" } else { "true" };
 
     let mut html = String::with_capacity(16 * 1024);
     let _ = write!(
@@ -1726,7 +1740,7 @@ pub fn render_datacard_viewer_html(
 <script>
 const DATACARD_DATA = {json_script};
 {SHARED_JS}
-const dcState = {{ unblinded: false, chSearch: "", systSearch: "", systFilter: "ALL" }};
+const dcState = {{ unblinded: {init_unblinded}, chSearch: "", systSearch: "", systFilter: "ALL" }};
 document.getElementById("theme-toggle").onclick = toggleTheme;
 document.getElementById("download-json").onclick = function() {{
   downloadText("datacard_summary.json", JSON.stringify(DATACARD_DATA, null, 2));
@@ -1848,7 +1862,7 @@ pub fn render_analysis_report_html(report: &HtmlAnalysisReport) -> String {
     let limits_json = report
         .limits
         .as_ref()
-        .map(build_limits_payload)
+        .map(|l| build_limits_payload(l, report.blind))
         .unwrap_or(Value::Null);
     let significance_json = report
         .significance
@@ -2323,13 +2337,10 @@ activateTab("overview");
         tabs_html.push_str(r#"<button class="tab-btn" data-tab="plots">Plots</button>"#);
     }
 
-    let blind_btn_html = if report.card.is_some() || report.limits.is_some() {
-        let lbl = if report.blind {
-            "Reveal Observed"
-        } else {
-            "Re-blind Data"
-        };
-        format!(r#"<button class="btn" id="global-blind-toggle">{lbl}</button>"#)
+    let blind_btn_html = if report.blind {
+        String::from(r#"<span class="pill">BLINDED (observed data redacted)</span>"#)
+    } else if report.card.is_some() || report.limits.is_some() {
+        String::from(r#"<button class="btn" id="global-blind-toggle">Re-blind Data</button>"#)
     } else {
         String::new()
     };

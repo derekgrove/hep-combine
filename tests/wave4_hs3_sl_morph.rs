@@ -16,8 +16,8 @@ use combine_fit::morph::{
     RbfKernel, Spline1D, Spline1DKind, SplineND, SplineNDOptions,
 };
 use combine_fit::simplified::{
-    extract_simplified_likelihood, CompositeSlLikelihood, SimplifiedLikelihood, Slv1Likelihood,
-    Slv2Likelihood,
+    extract_simplified_likelihood, extract_simplified_likelihood_prefit, CompositeSlLikelihood,
+    SimplifiedLikelihood, Slv1Likelihood, Slv2Likelihood,
 };
 use combine_fit::stats::{limits, significance};
 use nalgebra::DMatrix;
@@ -682,9 +682,14 @@ syst         lnN  -    1.45 -    1.35
     )
     .unwrap();
     let ln_model = Model::new(&ln_card, None).unwrap();
+    // Unmasked post-fit extraction must be refused loudly to prevent double-counting observed data (EXT-22).
     let bfit = fit(&ln_model, &[("r".into(), 0.0)], None, &combine_fit::quiet).unwrap();
-    let extracted_a = extract_simplified_likelihood(&ln_model, &bfit, 4000, 42).unwrap();
-    let extracted_b = extract_simplified_likelihood(&ln_model, &bfit, 4000, 42).unwrap();
+    assert!(
+        extract_simplified_likelihood(&ln_model, &bfit, 100, 42).is_err(),
+        "unmasked post-fit SL extraction must be refused"
+    );
+    let extracted_a = extract_simplified_likelihood_prefit(&ln_model, 4000, 42).unwrap();
+    let extracted_b = extract_simplified_likelihood_prefit(&ln_model, 4000, 42).unwrap();
     assert_eq!(extracted_a, extracted_b, "toy extraction must be deterministic");
     let m3 = extracted_a.third_moments.as_ref().unwrap();
     assert!(
@@ -692,15 +697,18 @@ syst         lnN  -    1.45 -    1.35
         "log-normal background must yield strictly positive M3: {m3:?}"
     );
     // Linear-propagation extraction (n_toys = 0) yields exact rank-1 covariance (1 systematic across 2 bins)
-    let extracted_lin = extract_simplified_likelihood(&ln_model, &bfit, 0, 0).unwrap();
+    let extracted_lin = extract_simplified_likelihood_prefit(&ln_model, 0, 0).unwrap();
     let rank1_slv1 = extracted_lin.to_slv1().unwrap();
     assert_eq!(rank1_slv1.n_nuisances(), 1);
     let f_rank1 = rank1_slv1.fit(None).unwrap();
     assert!(f_rank1.converged);
 
-    // Toy-extracted curved lnN covariance + positive M3 fits cleanly in both SLv1 & SLv2
+    // Toy-extracted curved lnN covariance + positive M3 fits cleanly in SLv1 & clamped SLv2
+    // (a single lnN with different kappas 1.45 vs 1.35 overshoots exact rank-1 quadratic rho=1 by ~0.09%,
+    // which strict to_slv2() reports and to_slv2_clamped() handles with an explicit warning: EXT-36).
     let toy_slv1 = extracted_a.to_slv1().unwrap();
-    let toy_slv2 = extracted_a.to_slv2().unwrap();
+    let (toy_slv2, slv2_warns) = extracted_a.to_slv2_clamped().unwrap();
+    assert!(!slv2_warns.is_empty(), "expected boundary warning on rank-1 asymmetric lnN");
     assert!(toy_slv1.fit(None).unwrap().converged);
     assert!(toy_slv2.fit(None).unwrap().converged);
 }
