@@ -16,15 +16,20 @@
 use std::path::Path;
 
 use rayon::prelude::*;
+use serde::Serialize;
 use serde_json::{json, Value};
 use statrs::distribution::{Beta, ContinuousCDF};
 
+use crate::fit::Rng;
 use crate::model::Model;
 use crate::pyfmt::g;
 use crate::stats::{self, norm_isf};
 
-use super::test_stats::{evaluate_test_stat, TailDirection, TestStatKind};
-use super::{derive_toy_seed, parse_f64_vec, ToyGeneratorState, ToyMode};
+use super::test_stats::{evaluate_best_fit_poi, evaluate_test_stat, TailDirection, TestStatKind};
+use super::{
+    bifur_gauss_log_pdf_ratio, derive_toy_seed, parse_f64_vec, poisson_log_pmf_ratio, CrnSequence,
+    CrnShiftTable, CrnSlotMap, ToyDataset, ToyGeneratorState, ToyMode,
+};
 
 /// Schema identifier stored in saved HybridNew grid JSON files.
 pub const GRID_FORMAT: &str = "combine_fit_hybrid_grid_v1";
@@ -104,6 +109,10 @@ pub struct HybridNewOptions {
     pub r_max: f64,
     /// Maximum adaptive root-finding iterations (default `30`).
     pub max_iters: usize,
+    /// Use Common Random Numbers (CRN) coupled toy generation keyed only by `(seed, toy_index)`
+    /// across candidate signal strengths (`REV-NUM-15`; default `false` for exact backward
+    /// compatibility).
+    pub use_crn: bool,
 }
 
 impl Default for HybridNewOptions {
@@ -123,7 +132,16 @@ impl Default for HybridNewOptions {
             r_min: 0.0,
             r_max: 20.0,
             max_iters: 30,
+            use_crn: false,
         }
+    }
+}
+
+impl HybridNewOptions {
+    /// Enable or disable Common Random Numbers (CRN) coupled toy generation (`REV-NUM-15`).
+    pub fn with_crn(mut self, use_crn: bool) -> Self {
+        self.use_crn = use_crn;
+        self
     }
 }
 
@@ -418,11 +436,17 @@ pub fn is_converged(
 
 /// Evaluate a single hypothesis-test point at signal strength `r` by generating and evaluating
 /// S+B and B-only toys in parallel with `rayon`.
+///
+/// When `opts.use_crn` is `true`, dispatches to [`eval_hypo_test_crn`] using Common Random Numbers
+/// coupled across `r`.
 pub fn eval_hypo_test(
     model: &Model,
     r: f64,
     opts: &HybridNewOptions,
 ) -> Result<HypoTestPoint, String> {
+    if opts.use_crn {
+        return eval_hypo_test_crn(model, r, opts);
+    }
     validate_eval_opts(r, opts)?;
     let q_obs = evaluate_test_stat(model, opts.test_stat, r)?;
     let n_sb = opts.toys_per_point;
@@ -834,11 +858,17 @@ pub struct HybridNewResult {
 /// Compute exact toy-based upper limit (and optional expected bands) via `HybridNew`:
 /// asymptotic hint $\to$ bracketing $\to$ safeguarded `logSecant` / bisection with Combine `main`
 /// (`684754e`) AND-convergence.
+///
+/// When `opts.use_crn` is `true`, dispatches to [`hybrid_new_limit_crn`] using Common Random
+/// Numbers coupled across all candidate signal strengths.
 pub fn hybrid_new_limit(
     model: &Model,
     opts: &HybridNewOptions,
     log: &dyn Fn(&str),
 ) -> Result<HybridNewResult, String> {
+    if opts.use_crn {
+        return hybrid_new_limit_crn(model, opts, log);
+    }
     if !(opts.cl > 0.0 && opts.cl < 1.0) {
         return Err(format!("HybridNew: cl must be in (0, 1), got {}", opts.cl));
     }
@@ -1210,6 +1240,1401 @@ pub fn hybrid_new_significance(
         significance,
         significance_err,
         q0_toys,
+    })
+}
+
+// ---- Common Random Numbers (CRN) Coupled HybridNew Engine (REV-NUM-15) ----
+
+/// Paired Common-Random-Numbers comparison between two hypothesis-test points evaluated with the
+/// same latent toy stream `(seed, toy_index)`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CrnPairSummary {
+    /// Lower / first tested signal strength `r1`.
+    pub r1: f64,
+    /// Upper / second tested signal strength `r2`.
+    pub r2: f64,
+    /// Exclusion metric (`CLs` or `Pmu`) at `r1`.
+    pub metric1: f64,
+    /// Exclusion metric (`CLs` or `Pmu`) at `r2`.
+    pub metric2: f64,
+    /// Difference `metric2 - metric1`.
+    pub delta_cls: f64,
+    /// Exact paired CRN standard error on `metric2 - metric1` accounting for positive covariance
+    /// between coupled toys (dramatically smaller than `unpaired_delta_err` when `r1 ≈ r2`).
+    pub delta_cls_err: f64,
+    /// Baseline unpaired standard error `hypot(err1, err2)` assuming independent toys at `r1`, `r2`.
+    pub unpaired_delta_err: f64,
+    /// Variance reduction factor `(unpaired_delta_err / delta_cls_err)^2` (capped at `1e12` for
+    /// JSON finiteness when `delta_cls_err == 0`).
+    pub variance_reduction: f64,
+    /// Empirical paired correlation $\rho \in [-1, 1]$ between the toy exclusion estimators at
+    /// `r1` and `r2`.
+    pub correlation: f64,
+    /// Number of paired S+B toys shared by `r1` and `r2`.
+    pub paired_sb_toys: usize,
+    /// Number of paired B-only toys shared by `r1` and `r2`.
+    pub paired_b_toys: usize,
+}
+
+/// Summary diagnostics for a CRN-evaluated [`HybridNewGrid`] (`REV-NUM-15`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CrnSummary {
+    /// Latent sequence family used (`Sobol` or `PseudoRandom`).
+    pub sequence: CrnSequence,
+    /// Number of adjacent sorted grid pairs `r_i < r_{i+1}` with an upward jump
+    /// `metric(r_{i+1}) > metric(r_i) + 1e-12` (zero for a perfectly monotone curve).
+    pub monotonicity_violations: usize,
+    /// Largest upward inversion $\max_i \max(0, \mathrm{metric}(r_{i+1}) - \mathrm{metric}(r_i))$.
+    pub max_inversion: f64,
+    /// Total variation $\sum_i |\mathrm{metric}(r_{i+1}) - \mathrm{metric}(r_i)|$ along the sorted grid.
+    pub total_variation: f64,
+    /// Mean paired CRN difference error `delta_cls_err` across adjacent grid points.
+    pub mean_paired_delta_err: f64,
+    /// Mean unpaired difference error `hypot(err_i, err_{i+1})` across adjacent grid points.
+    pub mean_unpaired_delta_err: f64,
+    /// Mean variance reduction factor across adjacent grid points.
+    pub mean_variance_reduction: f64,
+    /// Detailed pairwise comparison for every adjacent grid pair `(points[i], points[i+1])`.
+    pub adjacent_pairs: Vec<CrnPairSummary>,
+}
+
+/// Combined output of [`hybrid_new_limit_crn_detailed`]: standard [`HybridNewResult`] plus
+/// [`CrnSummary`] curve-smoothness and paired variance-reduction diagnostics.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CrnHybridNewResult {
+    /// Standard `HybridNew` limit and grid output.
+    pub result: HybridNewResult,
+    /// CRN smoothness and paired uncertainty diagnostics over `result.grid`.
+    pub crn: CrnSummary,
+}
+
+fn tail_indicators(samples: &[f64], q_obs: f64, tail: TailDirection) -> Vec<f64> {
+    samples
+        .iter()
+        .map(|&q| {
+            let hit = match tail {
+                TailDirection::Right => q >= q_obs - TAIL_EPS,
+                TailDirection::Left => q <= q_obs + TAIL_EPS,
+            };
+            if hit {
+                1.0
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
+/// Exact sample covariance $\widehat{\mathrm{Cov}}(\bar{x}, \bar{y})$ between two sample means
+/// whose first `m = min(x.len(), y.len())` observations are paired on identical toy indices.
+fn paired_cov_of_means(x: &[f64], y: &[f64]) -> f64 {
+    let nx = x.len();
+    let ny = y.len();
+    let m = nx.min(ny);
+    if m < 2 {
+        return 0.0;
+    }
+    let mf = m as f64;
+    let mx: f64 = x[..m].iter().sum::<f64>() / mf;
+    let my: f64 = y[..m].iter().sum::<f64>() / mf;
+    let sxy: f64 = x[..m]
+        .iter()
+        .zip(&y[..m])
+        .map(|(&a, &b)| (a - mx) * (b - my))
+        .sum::<f64>()
+        / (mf - 1.0);
+    sxy * (mf / ((nx as f64) * (ny as f64)))
+}
+
+/// Compute exact paired CRN uncertainty `delta_cls_err`, correlation, and variance-reduction factor
+/// between two [`HypoTestPoint`]s evaluated on the same `(seed, toy_index)` latent stream.
+pub fn compare_crn_pair(
+    pt1: &HypoTestPoint,
+    pt2: &HypoTestPoint,
+    rule: HybridRule,
+    tail: TailDirection,
+) -> CrnPairSummary {
+    let (metric1, err1) = pt1.metric(rule);
+    let (metric2, err2) = pt2.metric(rule);
+    let delta_cls = metric2 - metric1;
+    let unpaired_delta_err = err1.hypot(err2);
+    let paired_sb_toys = pt1.q_sb.len().min(pt2.q_sb.len());
+    let paired_b_toys = pt1.q_b.len().min(pt2.q_b.len());
+
+    let (delta_cls_err, correlation) = match rule {
+        HybridRule::Pmu => {
+            let i1 = tail_indicators(&pt1.q_sb, pt1.q_obs, tail);
+            let i2 = tail_indicators(&pt2.q_sb, pt2.q_obs, tail);
+            let v1 = paired_cov_of_means(&i1, &i1);
+            let v2 = paired_cov_of_means(&i2, &i2);
+            let c12 = paired_cov_of_means(&i1, &i2);
+            let var_diff = (v1 + v2 - 2.0 * c12).max(0.0);
+            let corr = if v1 > 0.0 && v2 > 0.0 {
+                (c12 / (v1 * v2).sqrt()).clamp(-1.0, 1.0)
+            } else if delta_cls.abs() <= 1e-12 {
+                1.0
+            } else {
+                0.0
+            };
+            (var_diff.sqrt(), corr)
+        }
+        HybridRule::Cls => {
+            if pt1.clb > 0.0 && pt2.clb > 0.0 {
+                let isb1 = tail_indicators(&pt1.q_sb, pt1.q_obs, tail);
+                let isb2 = tail_indicators(&pt2.q_sb, pt2.q_obs, tail);
+                let ib1 = tail_indicators(&pt1.q_b, pt1.q_obs, tail);
+                let ib2 = tail_indicators(&pt2.q_b, pt2.q_obs, tail);
+
+                let a1: Vec<f64> = isb1.into_iter().map(|v| v / pt1.clb).collect();
+                let a2: Vec<f64> = isb2.into_iter().map(|v| v / pt2.clb).collect();
+                let b1: Vec<f64> = ib1.into_iter().map(|v| -(pt1.cls / pt1.clb) * v).collect();
+                let b2: Vec<f64> = ib2.into_iter().map(|v| -(pt2.cls / pt2.clb) * v).collect();
+
+                let v1 = (paired_cov_of_means(&a1, &a1)
+                    + paired_cov_of_means(&b1, &b1)
+                    + 2.0 * paired_cov_of_means(&a1, &b1))
+                .max(0.0);
+                let v2 = (paired_cov_of_means(&a2, &a2)
+                    + paired_cov_of_means(&b2, &b2)
+                    + 2.0 * paired_cov_of_means(&a2, &b2))
+                .max(0.0);
+                let c12 = paired_cov_of_means(&a1, &a2)
+                    + paired_cov_of_means(&b1, &b2)
+                    + paired_cov_of_means(&a1, &b2)
+                    + paired_cov_of_means(&b1, &a2);
+                let var_diff = (v1 + v2 - 2.0 * c12).max(0.0);
+                let corr = if v1 > 0.0 && v2 > 0.0 {
+                    (c12 / (v1 * v2).sqrt()).clamp(-1.0, 1.0)
+                } else if delta_cls.abs() <= 1e-12 {
+                    1.0
+                } else {
+                    0.0
+                };
+                (var_diff.sqrt(), corr)
+            } else {
+                (unpaired_delta_err, 0.0)
+            }
+        }
+    };
+
+    let variance_reduction = if delta_cls_err > 1e-15 {
+        ((unpaired_delta_err / delta_cls_err).powi(2)).min(1e12)
+    } else if unpaired_delta_err > 0.0 {
+        1e12
+    } else {
+        1.0
+    };
+
+    CrnPairSummary {
+        r1: pt1.r,
+        r2: pt2.r,
+        metric1,
+        metric2,
+        delta_cls,
+        delta_cls_err,
+        unpaired_delta_err,
+        variance_reduction,
+        correlation,
+        paired_sb_toys,
+        paired_b_toys,
+    }
+}
+
+/// Summarize monotonicity, total variation, and paired CRN variance reduction across a
+/// [`HybridNewGrid`].
+pub fn summarize_crn_grid(
+    grid: &HybridNewGrid,
+    rule: HybridRule,
+    sequence: CrnSequence,
+) -> CrnSummary {
+    let tail = grid.test_stat.tail_direction();
+    let mut monotonicity_violations = 0usize;
+    let mut max_inversion = 0.0f64;
+    let mut total_variation = 0.0f64;
+    let mut adjacent_pairs = Vec::new();
+
+    if grid.points.len() >= 2 {
+        adjacent_pairs.reserve(grid.points.len() - 1);
+        for w in grid.points.windows(2) {
+            let pair = compare_crn_pair(&w[0], &w[1], rule, tail);
+            total_variation += pair.delta_cls.abs();
+            if pair.delta_cls > 1e-12 {
+                monotonicity_violations += 1;
+                max_inversion = max_inversion.max(pair.delta_cls);
+            }
+            adjacent_pairs.push(pair);
+        }
+    }
+
+    let n_pairs = adjacent_pairs.len() as f64;
+    let (mean_paired_delta_err, mean_unpaired_delta_err, mean_variance_reduction) =
+        if adjacent_pairs.is_empty() {
+            (0.0, 0.0, 1.0)
+        } else {
+            let mp = adjacent_pairs.iter().map(|p| p.delta_cls_err).sum::<f64>() / n_pairs;
+            let mu = adjacent_pairs
+                .iter()
+                .map(|p| p.unpaired_delta_err)
+                .sum::<f64>()
+                / n_pairs;
+            let mv = adjacent_pairs
+                .iter()
+                .map(|p| p.variance_reduction)
+                .sum::<f64>()
+                / n_pairs;
+            (mp, mu, mv)
+        };
+
+    CrnSummary {
+        sequence,
+        monotonicity_violations,
+        max_inversion,
+        total_variation,
+        mean_paired_delta_err,
+        mean_unpaired_delta_err,
+        mean_variance_reduction,
+        adjacent_pairs,
+    }
+}
+
+/// Evaluate a single hypothesis-test point at signal strength `r` using Common Random Numbers
+/// (CRN) with the default digitally-shifted Sobol sequence (`REV-NUM-15`).
+///
+/// Toy index `t in 0..toys_per_point` draws its latent uniform vector keyed strictly by
+/// `(opts.seed, t)` (independent of `r`), mapped through exact inverse CDFs so `CLs(r)` varies
+/// smoothly and monotonically across candidate signal strengths.
+pub fn eval_hypo_test_crn(
+    model: &Model,
+    r: f64,
+    opts: &HybridNewOptions,
+) -> Result<HypoTestPoint, String> {
+    eval_hypo_test_crn_with_sequence(model, r, opts, CrnSequence::Sobol)
+}
+
+/// Evaluate a single hypothesis-test point at signal strength `r` using CRN with an explicit
+/// [`CrnSequence`] (`Sobol` or `PseudoRandom`).
+pub fn eval_hypo_test_crn_with_sequence(
+    model: &Model,
+    r: f64,
+    opts: &HybridNewOptions,
+    sequence: CrnSequence,
+) -> Result<HypoTestPoint, String> {
+    validate_eval_opts(r, opts)?;
+    let q_obs = evaluate_test_stat(model, opts.test_stat, r)?;
+    let n_sb = opts.toys_per_point;
+    let n_b = n_b_toys_for_point(opts);
+    let poi_name = model.names[model.primary_poi()].clone();
+
+    let state_sb = ToyGeneratorState::prepare(model, &[(poi_name.clone(), r)], opts.toy_mode)?;
+    let state_b = ToyGeneratorState::prepare(model, &[(poi_name, 0.0)], opts.toy_mode)?;
+    let slots = CrnSlotMap::from_model(model);
+    let shifts = CrnShiftTable::new(opts.seed, slots.total_dims, sequence);
+
+    let (q_sb, q_b) = eval_toy_batch_crn(
+        model, r, &state_sb, &state_b, &slots, &shifts, n_sb, n_b, opts, 0, None,
+    )?;
+    Ok(HypoTestPoint::from_samples(
+        r,
+        q_obs,
+        q_sb,
+        q_b,
+        opts.test_stat.tail_direction(),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_toy_batch_crn(
+    model: &Model,
+    r: f64,
+    state_sb: &ToyGeneratorState,
+    state_b: &ToyGeneratorState,
+    slots: &CrnSlotMap,
+    shifts: &CrnShiftTable,
+    n_sb: usize,
+    n_b: usize,
+    opts: &HybridNewOptions,
+    batch_idx: usize,
+    cached_b_toys: Option<&[ToyDataset]>,
+) -> Result<(Vec<f64>, Vec<f64>), String> {
+    let sb_offset = batch_idx * n_sb;
+    let b_offset = batch_idx * n_b;
+
+    let q_sb: Vec<f64> = (sb_offset..sb_offset + n_sb)
+        .into_par_iter()
+        .map(|idx| {
+            let toy = state_sb.sample_one_crn(model, idx, shifts, slots);
+            let toy_model = toy.to_model(model);
+            evaluate_test_stat(&toy_model, opts.test_stat, r)
+        })
+        .collect::<Result<Vec<f64>, String>>()?;
+
+    let q_b: Vec<f64> = if let Some(cache) = cached_b_toys {
+        cache[b_offset..b_offset + n_b]
+            .par_iter()
+            .map(|toy| {
+                let toy_model = toy.to_model(model);
+                evaluate_test_stat(&toy_model, opts.test_stat, r)
+            })
+            .collect::<Result<Vec<f64>, String>>()?
+    } else {
+        (b_offset..b_offset + n_b)
+            .into_par_iter()
+            .map(|idx| {
+                let toy = state_b.sample_one_crn(model, idx, shifts, slots);
+                let toy_model = toy.to_model(model);
+                evaluate_test_stat(&toy_model, opts.test_stat, r)
+            })
+            .collect::<Result<Vec<f64>, String>>()?
+    };
+
+    Ok((q_sb, q_b))
+}
+
+fn ensure_b_toy_cache(
+    cache: &mut Vec<ToyDataset>,
+    needed: usize,
+    model: &Model,
+    state_b: &ToyGeneratorState,
+    slots: &CrnSlotMap,
+    shifts: &CrnShiftTable,
+) {
+    if cache.len() >= needed {
+        return;
+    }
+    let start = cache.len();
+    let more: Vec<ToyDataset> = (start..needed)
+        .into_par_iter()
+        .map(|idx| state_b.sample_one_crn(model, idx, shifts, slots))
+        .collect();
+    cache.extend(more);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_point_adaptive_crn(
+    model: &Model,
+    r: f64,
+    alpha: f64,
+    opts: &HybridNewOptions,
+    poi_name: &str,
+    state_b: &ToyGeneratorState,
+    slots: &CrnSlotMap,
+    shifts: &CrnShiftTable,
+    b_cache: &mut Vec<ToyDataset>,
+) -> Result<HypoTestPoint, String> {
+    validate_eval_opts(r, opts)?;
+    let q_obs = evaluate_test_stat(model, opts.test_stat, r)?;
+    let n_sb = opts.toys_per_point;
+    let n_b = n_b_toys_for_point(opts);
+    let state_sb =
+        ToyGeneratorState::prepare(model, &[(poi_name.to_string(), r)], opts.toy_mode)?;
+    let tail = opts.test_stat.tail_direction();
+
+    ensure_b_toy_cache(b_cache, n_b, model, state_b, slots, shifts);
+    let (mut q_sb, mut q_b) = eval_toy_batch_crn(
+        model,
+        r,
+        &state_sb,
+        state_b,
+        slots,
+        shifts,
+        n_sb,
+        n_b,
+        opts,
+        0,
+        Some(b_cache.as_slice()),
+    )?;
+    let mut pt = HypoTestPoint::from_samples(r, q_obs, q_sb.clone(), q_b.clone(), tail);
+
+    // Use the exact same adaptive batch budget as standard `eval_point_adaptive` so CRN and
+    // standard `HybridNew` remain apples-to-apples for any `cls_acc` setting; because CRN
+    // extends the Sobol sequence contiguously (`batch * n .. (batch + 1) * n`), every extra
+    // batch further tightens digital-net stratification while preserving full pairing on prefix
+    // indices across candidate `r` values.
+    let (max_extra_batches, target_err, z_sep) = if opts.cls_acc > 0.0 {
+        (8usize, opts.cls_acc, 3.0)
+    } else {
+        (4usize, 0.1 * alpha, 1.5)
+    };
+    for batch in 1..=max_extra_batches {
+        let (val, err) = pt.metric(opts.rule);
+        if err <= target_err || (val - alpha).abs() >= z_sep * err.max(target_err) {
+            break;
+        }
+        ensure_b_toy_cache(b_cache, (batch + 1) * n_b, model, state_b, slots, shifts);
+        let (more_sb, more_b) = eval_toy_batch_crn(
+            model,
+            r,
+            &state_sb,
+            state_b,
+            slots,
+            shifts,
+            n_sb,
+            n_b,
+            opts,
+            batch,
+            Some(b_cache.as_slice()),
+        )?;
+        q_sb.extend(more_sb);
+        q_b.extend(more_b);
+        pt = HypoTestPoint::from_samples(r, q_obs, q_sb.clone(), q_b.clone(), tail);
+    }
+
+    Ok(pt)
+}
+
+/// Compute a toy-based upper limit using Common Random Numbers (`REV-NUM-15`), sharing exact
+/// inverse-CDF latent draws keyed strictly by `(opts.seed, toy_index)` across all candidate `r`
+/// values.
+pub fn hybrid_new_limit_crn(
+    model: &Model,
+    opts: &HybridNewOptions,
+    log: &dyn Fn(&str),
+) -> Result<HybridNewResult, String> {
+    Ok(hybrid_new_limit_crn_detailed(model, opts, CrnSequence::Sobol, log)?.result)
+}
+
+/// Compute a CRN `HybridNew` upper limit with explicit [`CrnSequence`] and full [`CrnSummary`]
+/// diagnostics (`monotonicity_violations`, `total_variation`, paired `delta_cls_err`, and
+/// variance-reduction factors).
+pub fn hybrid_new_limit_crn_detailed(
+    model: &Model,
+    opts: &HybridNewOptions,
+    sequence: CrnSequence,
+    log: &dyn Fn(&str),
+) -> Result<CrnHybridNewResult, String> {
+    if !(opts.cl > 0.0 && opts.cl < 1.0) {
+        return Err(format!("HybridNew(CRN): cl must be in (0, 1), got {}", opts.cl));
+    }
+    if opts.toys_per_point == 0 {
+        return Err("HybridNew(CRN): toys_per_point must be >= 1".into());
+    }
+    if !(opts.r_min.is_finite() && opts.r_max.is_finite() && opts.r_min < opts.r_max) {
+        return Err(format!(
+            "HybridNew(CRN): invalid search range [{}, {}]",
+            opts.r_min, opts.r_max
+        ));
+    }
+    if opts.max_iters == 0 {
+        return Err("HybridNew(CRN): max_iters must be >= 1".into());
+    }
+    limit_accuracy(1.0, opts.r_abs_acc, opts.r_rel_acc)?;
+
+    let alpha = 1.0 - opts.cl;
+    let mut grid = HybridNewGrid::new(opts.test_stat, opts.toy_mode);
+    let poi_name = model.names[model.primary_poi()].clone();
+    let state_b = ToyGeneratorState::prepare(model, &[(poi_name.clone(), 0.0)], opts.toy_mode)?;
+    let slots = CrnSlotMap::from_model(model);
+    let shifts = CrnShiftTable::new(opts.seed, slots.total_dims, sequence);
+    let mut b_cache: Vec<ToyDataset> = Vec::new();
+
+    let asym = stats::limits(model, opts.cl, false, true, &crate::quiet)
+        .or_else(|_| stats::limits(model, opts.cl, true, true, &crate::quiet))
+        .ok();
+    let hint = asym
+        .and_then(|l| l.observed.or(Some(l.expected[2])))
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.0)
+        .clamp(opts.r_min + 1e-9 * (opts.r_max - opts.r_min), opts.r_max);
+    log(&format!(
+        "HybridNew-CRN ({}, {}, {}): target = {}, asymptotic hint r = {}",
+        opts.test_stat.as_str(),
+        opts.toy_mode.as_str(),
+        opts.rule.as_str(),
+        g(alpha, 4),
+        g(hint, 5)
+    ));
+
+    let mut r_lo = opts.r_min;
+    let (mut val_lo, mut err_lo) = if opts.rule == HybridRule::Cls && opts.r_min == 0.0 {
+        (1.0, 0.0)
+    } else {
+        let pt = eval_point_adaptive_crn(
+            model,
+            opts.r_min,
+            alpha,
+            opts,
+            &poi_name,
+            &state_b,
+            &slots,
+            &shifts,
+            &mut b_cache,
+        )?;
+        let (v, e) = pt.metric(opts.rule);
+        grid.insert(pt);
+        (v, e)
+    };
+    if val_lo < alpha {
+        return Err(format!(
+            "HybridNew(CRN): {} = {} at r_min = {} is already below target {}",
+            opts.rule.as_str(),
+            g(val_lo, 4),
+            g(opts.r_min, 5),
+            g(alpha, 4)
+        ));
+    }
+
+    let first_pt = eval_point_adaptive_crn(
+        model,
+        hint,
+        alpha,
+        opts,
+        &poi_name,
+        &state_b,
+        &slots,
+        &shifts,
+        &mut b_cache,
+    )?;
+    let (v_hint, e_hint) = first_pt.metric(opts.rule);
+    grid.insert(first_pt);
+    log(&format!(
+        "  r = {:>10}: {} = {:.4} +/- {:.4}",
+        g(hint, 5),
+        opts.rule.as_str(),
+        v_hint,
+        e_hint
+    ));
+
+    let (mut r_hi, mut val_hi, mut err_hi);
+    if v_hint > alpha {
+        r_lo = hint;
+        val_lo = v_hint;
+        err_lo = e_hint;
+        let mut r_try = (hint * 1.5).min(opts.r_max);
+        let mut found = None;
+        for step in 0..20 {
+            if r_try <= r_lo {
+                break;
+            }
+            let pt = eval_point_adaptive_crn(
+                model,
+                r_try,
+                alpha,
+                opts,
+                &poi_name,
+                &state_b,
+                &slots,
+                &shifts,
+                &mut b_cache,
+            )?;
+            let (v, e) = pt.metric(opts.rule);
+            grid.insert(pt);
+            log(&format!(
+                "  bracket up #{}: r = {:>10}, {} = {:.4} +/- {:.4}",
+                step + 1,
+                g(r_try, 5),
+                opts.rule.as_str(),
+                v,
+                e
+            ));
+            if v <= alpha {
+                found = Some((r_try, v, e));
+                break;
+            }
+            r_lo = r_try;
+            val_lo = v;
+            err_lo = e;
+            if (r_try - opts.r_max).abs() <= 1e-12 * opts.r_max.abs().max(1.0) {
+                break;
+            }
+            r_try = (r_try * 2.0).min(opts.r_max);
+        }
+        let Some((rh, vh, eh)) = found else {
+            return Err(format!(
+                "HybridNew(CRN): could not bracket upper limit below r_max = {} ({} = {})",
+                g(opts.r_max, 5),
+                opts.rule.as_str(),
+                g(val_lo, 4)
+            ));
+        };
+        r_hi = rh;
+        val_hi = vh;
+        err_hi = eh;
+    } else {
+        r_hi = hint;
+        val_hi = v_hint;
+        err_hi = e_hint;
+        let mut r_try = 0.5 * (r_lo + r_hi);
+        for _ in 0..16 {
+            if r_try <= r_lo + 1e-12 * r_hi.abs().max(1.0) {
+                break;
+            }
+            let pt = eval_point_adaptive_crn(
+                model,
+                r_try,
+                alpha,
+                opts,
+                &poi_name,
+                &state_b,
+                &slots,
+                &shifts,
+                &mut b_cache,
+            )?;
+            let (v, e) = pt.metric(opts.rule);
+            grid.insert(pt);
+            if v > alpha {
+                r_lo = r_try;
+                val_lo = v;
+                err_lo = e;
+                break;
+            }
+            r_hi = r_try;
+            val_hi = v;
+            err_hi = e;
+            r_try = 0.5 * (r_lo + r_hi);
+        }
+    }
+
+    let mut iterations = 0usize;
+    let mut converged = false;
+    let mut last_cls_err = err_lo.max(err_hi);
+
+    for iter in 1..=opts.max_iters {
+        let (r_est, _) = interpolate_crossing(r_lo, val_lo, err_lo, r_hi, val_hi, err_hi, alpha);
+        let half_bracket = 0.5 * (r_hi - r_lo);
+        if is_converged(r_est, half_bracket, last_cls_err, opts)? {
+            converged = true;
+            break;
+        }
+        let dr_req = limit_accuracy(r_est, opts.r_abs_acc, opts.r_rel_acc)?;
+        if half_bracket <= 0.25 * dr_req {
+            // Bracket is already 4x tighter than required in r; avoid collapsing dr to 1e-12
+            // when cls_acc cannot be reached at fixed toy budget.
+            break;
+        }
+        iterations = iter;
+
+        let dr = r_hi - r_lo;
+        let r_mid = if val_lo > 0.0 && val_hi > 0.0 && val_lo > val_hi {
+            let log_lo = val_lo.ln();
+            let log_hi = val_hi.ln();
+            let frac = ((alpha.ln() - log_lo) / (log_hi - log_lo)).clamp(0.15, 0.85);
+            r_lo + dr * frac
+        } else {
+            0.5 * (r_lo + r_hi)
+        };
+
+        let pt = eval_point_adaptive_crn(
+            model,
+            r_mid,
+            alpha,
+            opts,
+            &poi_name,
+            &state_b,
+            &slots,
+            &shifts,
+            &mut b_cache,
+        )?;
+        let (v_mid, e_mid) = pt.metric(opts.rule);
+        grid.insert(pt);
+        last_cls_err = e_mid;
+        log(&format!(
+            "  iter {:2}: r = {:>10} [{}, {}]  {} = {:.4} +/- {:.4}",
+            iter,
+            g(r_mid, 5),
+            g(r_lo, 5),
+            g(r_hi, 5),
+            opts.rule.as_str(),
+            v_mid,
+            e_mid
+        ));
+
+        if v_mid > alpha {
+            r_lo = r_mid;
+            val_lo = v_mid;
+            err_lo = e_mid;
+        } else {
+            r_hi = r_mid;
+            val_hi = v_mid;
+            err_hi = e_mid;
+        }
+
+        let (r_est_after, _) =
+            interpolate_crossing(r_lo, val_lo, err_lo, r_hi, val_hi, err_hi, alpha);
+        let half_after = 0.5 * (r_hi - r_lo);
+        if is_converged(r_est_after, half_after, e_mid, opts)? {
+            converged = true;
+            break;
+        }
+    }
+
+    let (mut observed, mut observed_err) =
+        interpolate_crossing(r_lo, val_lo, err_lo, r_hi, val_hi, err_hi, alpha);
+    observed_err = observed_err.max(1e-12);
+
+    let mut expected = Vec::with_capacity(opts.expected_quantiles.len());
+    if !opts.expected_quantiles.is_empty() {
+        ensure_expected_grid_coverage_crn(
+            model,
+            &mut grid,
+            asym,
+            observed,
+            opts,
+            &poi_name,
+            &state_b,
+            &slots,
+            &shifts,
+            &mut b_cache,
+        )?;
+        for &q in &opts.expected_quantiles {
+            if let Ok((lim, err)) = limit_from_grid(&grid, opts.cl, opts.rule, Some(q)) {
+                expected.push((q, lim, err));
+            }
+        }
+    }
+
+    if let Ok((grid_obs, grid_err)) = limit_from_grid(&grid, opts.cl, opts.rule, None) {
+        observed = grid_obs;
+        observed_err = grid_err.max(1e-12);
+    }
+
+    let crn = summarize_crn_grid(&grid, opts.rule, sequence);
+    log(&format!(
+        "  HybridNew-CRN observed limit: r < {} +/- {} @ {:.1}% CL ({}, inversions={})",
+        g(observed, 5),
+        g(observed_err, 4),
+        100.0 * opts.cl,
+        if converged { "converged" } else { "max_iters" },
+        crn.monotonicity_violations
+    ));
+
+    let total_toys = grid.total_toys();
+    Ok(CrnHybridNewResult {
+        result: HybridNewResult {
+            observed,
+            observed_err,
+            expected,
+            grid,
+            iterations,
+            converged,
+            total_toys,
+        },
+        crn,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_expected_grid_coverage_crn(
+    model: &Model,
+    grid: &mut HybridNewGrid,
+    asym: Option<stats::Limits>,
+    observed: f64,
+    opts: &HybridNewOptions,
+    poi_name: &str,
+    state_b: &ToyGeneratorState,
+    slots: &CrnSlotMap,
+    shifts: &CrnShiftTable,
+    b_cache: &mut Vec<ToyDataset>,
+) -> Result<(), String> {
+    let (lo_target, hi_target) = if let Some(a) = asym {
+        (
+            (0.65 * a.expected[0]).max(opts.r_min + 1e-6),
+            (1.35 * a.expected[4]).min(opts.r_max),
+        )
+    } else {
+        (
+            (0.35 * observed).max(opts.r_min + 1e-6),
+            (2.5 * observed).min(opts.r_max),
+        )
+    };
+    if hi_target <= lo_target {
+        return Ok(());
+    }
+    let n_sb = opts.toys_per_point;
+    let n_b = n_b_toys_for_point(opts);
+    ensure_b_toy_cache(b_cache, n_b, model, state_b, slots, shifts);
+    let tail = opts.test_stat.tail_direction();
+    let probes = 6usize;
+    let step = (hi_target - lo_target) / (probes as f64);
+    for k in 0..=probes {
+        let r_probe = lo_target + step * k as f64;
+        let already_close = grid
+            .points
+            .iter()
+            .any(|p| (p.r - r_probe).abs() < 0.25 * step);
+        if !already_close {
+            let q_obs = evaluate_test_stat(model, opts.test_stat, r_probe)?;
+            let state_sb = ToyGeneratorState::prepare(
+                model,
+                &[(poi_name.to_string(), r_probe)],
+                opts.toy_mode,
+            )?;
+            let (q_sb, q_b) = eval_toy_batch_crn(
+                model,
+                r_probe,
+                &state_sb,
+                state_b,
+                slots,
+                shifts,
+                n_sb,
+                n_b,
+                opts,
+                0,
+                Some(b_cache.as_slice()),
+            )?;
+            grid.insert(HypoTestPoint::from_samples(r_probe, q_obs, q_sb, q_b, tail));
+        }
+    }
+    Ok(())
+}
+
+// ---- Importance-Sampled 5-Sigma Discovery Significance (REV-NUM-15) ----
+
+const IS_STREAM_TAG: u64 = 0x15A1_5160_D15C_5EED;
+
+/// Configuration for [`hybrid_new_significance_importance`] (`REV-NUM-15`).
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportanceSamplingConfig {
+    /// Total number of importance-sampled pseudo-experiments (default `2000`).
+    pub n_toys: usize,
+    /// Toy generation prescription (`Frequentist`, `PriorPredictive`, `NoSystematics`).
+    pub toy_mode: ToyMode,
+    /// Master deterministic RNG seed (default `123456`).
+    pub seed: u64,
+    /// Optional explicit tilted proposal signal strength $\mu_{\mathrm{IS}} \ge 0$.
+    /// When `None` (recommended default), automatically selects the saddle-point / MLE
+    /// proposal $\mu_{\mathrm{IS}} = \max(0, \hat{r}_{\mathrm{obs}})$.
+    pub mu_is: Option<f64>,
+    /// Owen–Zhou defensive null mixture weight $\alpha \in [0, 0.9]$ (default `0.15`): draws
+    /// $\lfloor \alpha N \rfloor$ stratified toys from the background-only null $P_0$ and the
+    /// remainder from the tilted proposal $P_{\mathrm{tilt}}$, weighting every toy by the exact
+    /// balance-heuristic ratio $w(\mathbf{x}) = P_0(\mathbf{x}) / [(1-\alpha)P_{\mathrm{tilt}}(\mathbf{x}) + \alpha P_0(\mathbf{x})]$.
+    /// Bounds all weights by $1/\alpha$ so `mean_weight ≈ 1.0` with tiny variance even at $6\sigma$.
+    /// Set to `0.0` for pure single-component tilted IS.
+    pub defensive_fraction: f64,
+    /// Minimum Kish effective sample size among tail hits below which `weight_degeneracy_warning`
+    /// is raised (default `20.0`).
+    pub ess_min_warning: f64,
+}
+
+impl Default for ImportanceSamplingConfig {
+    fn default() -> Self {
+        ImportanceSamplingConfig {
+            n_toys: 2000,
+            toy_mode: ToyMode::Frequentist,
+            seed: 123456,
+            mu_is: None,
+            defensive_fraction: 0.15,
+            ess_min_warning: 20.0,
+        }
+    }
+}
+
+/// Result of [`hybrid_new_significance_importance`] (`REV-NUM-15`), enabling exact $4\sigma$–$6\sigma$
+/// frequentist discovery significance with $O(10^3)$ toys instead of $O(10^8)$.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ImportanceSampledSignificance {
+    /// Observed one-sided discovery test statistic $q_{0,\mathrm{obs}}$.
+    pub q0_obs: f64,
+    /// Observed best-fit primary POI $\hat{r}_{\mathrm{obs}}$.
+    pub r_hat_obs: f64,
+    /// Proposal signal strength $\mu_{\mathrm{IS}}$ actually used for the tilted component.
+    pub mu_is: f64,
+    /// Effective defensive null mixture weight $\alpha = N_0 / N$ actually used.
+    pub defensive_fraction: f64,
+    /// Total number of IS toys evaluated.
+    pub n_toys: usize,
+    /// Number of toys landing in the extreme discovery tail $q_0^{(i)} \ge q_{0,\mathrm{obs}}$.
+    pub k_tail: usize,
+    /// Unbiased importance-sampled background-only $p$-value $\hat{p}_0$.
+    pub p_value: f64,
+    /// Exact IS standard error $\sqrt{\widehat{\mathrm{Var}}(\hat{p}_0)}$.
+    pub p_value_err: f64,
+    /// One-sided Gaussian significance $Z = \Phi^{-1}(1 - \hat{p}_0)$.
+    pub significance: f64,
+    /// Propagated uncertainty $\sigma_Z$ on `significance`.
+    pub significance_err: f64,
+    /// Kish effective sample size among tail hits: $(\sum_{i \in \mathrm{tail}} w_i)^2 / \sum_{i \in \mathrm{tail}} w_i^2$.
+    pub ess_tail: f64,
+    /// Kish effective sample size across all toys: $(\sum_i w_i)^2 / \sum_i w_i^2$.
+    pub ess_total: f64,
+    /// Normalization self-check $\frac{1}{N} \sum_{i=1}^N w_i$ (exact expectation is `1.0`).
+    pub mean_weight: f64,
+    /// Standard error on `mean_weight`.
+    pub mean_weight_err: f64,
+    /// Maximum individual toy importance weight $\max_i w_i$.
+    pub max_weight: f64,
+    /// `true` if `k_tail == 0`, `ess_tail < cfg.ess_min_warning`, or `mean_weight` deviates
+    /// significantly from `1.0`.
+    pub weight_degeneracy_warning: bool,
+    /// Human-readable diagnostic warnings (empty when healthy).
+    pub warnings: Vec<String>,
+}
+
+/// Numerically stable balance-heuristic mixture importance weight
+/// $w = \frac{1}{(1 - \alpha) e^{-\Delta\ell} + \alpha}$ where $\Delta\ell = \ln P_0 - \ln P_{\mathrm{tilt}}$.
+fn mixture_weight(delta_ell: f64, alpha: f64) -> f64 {
+    if delta_ell.is_nan() {
+        return 0.0;
+    }
+    if delta_ell == f64::NEG_INFINITY {
+        return 0.0;
+    }
+    if alpha <= 0.0 {
+        return delta_ell.exp();
+    }
+    if delta_ell == f64::INFINITY || delta_ell > 700.0 {
+        return 1.0 / alpha;
+    }
+    let neg_d = -delta_ell;
+    if neg_d > 700.0 {
+        // Underflow-safe log-domain tail: (1 - alpha) * exp(neg_d) >> alpha.
+        return (delta_ell - (1.0 - alpha).ln()).exp();
+    }
+    let denom = (1.0 - alpha) * neg_d.exp() + alpha;
+    if denom > 0.0 && denom.is_finite() {
+        1.0 / denom
+    } else {
+        0.0
+    }
+}
+
+fn sample_mean_and_var(xs: &[f64]) -> (f64, f64) {
+    let n = xs.len();
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    let nf = n as f64;
+    let mean = xs.iter().sum::<f64>() / nf;
+    if n < 2 {
+        return (mean, 0.0);
+    }
+    let var = xs.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / (nf - 1.0);
+    (mean, var)
+}
+
+/// Exact log-likelihood ratio $\ln P_0(\mathrm{toy}) - \ln P_{\mathrm{tilt}}(\mathrm{toy})$ for
+/// `Frequentist` and `NoSystematics` toys.
+fn frequentist_or_stat_log_weight(
+    model: &Model,
+    toy: &ToyDataset,
+    state_0: &ToyGeneratorState,
+    state_q: &ToyGeneratorState,
+    mode: ToyMode,
+) -> f64 {
+    let mut delta = 0.0;
+    let mu0 = state_0.expected_counts();
+    let muq = state_q.expected_counts();
+    for j in 0..model.bins.len() {
+        if model.channel_mask[j] {
+            continue;
+        }
+        delta += poisson_log_pmf_ratio(
+            toy.n_obs[j],
+            mu0[j],
+            muq[j],
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+        );
+        if !delta.is_finite() {
+            return delta;
+        }
+    }
+
+    if mode == ToyMode::Frequentist {
+        let p0 = state_0.base_params();
+        let pq = state_q.base_params();
+        for c in &model.constraints {
+            if model.is_constraint_ignored(c.index) || model.constant.contains(&c.index) {
+                continue;
+            }
+            let (lo, hi) = model.gobs_bounds[c.index];
+            // Matches Combine's RooBifurGauss sigma_down / sigma_up swap when drawing gobs.
+            delta += bifur_gauss_log_pdf_ratio(
+                toy.gobs[c.index],
+                p0[c.index],
+                pq[c.index],
+                c.sigma_up,
+                c.sigma_down,
+                lo,
+                hi,
+            );
+        }
+        for &k in &model.poisson {
+            if model.is_constraint_ignored(k) || model.constant.contains(&k) {
+                continue;
+            }
+            let (lo, hi) = model.gobs_bounds[k];
+            delta += poisson_log_pmf_ratio(toy.gobs[k], p0[k], pq[k], lo, hi);
+            if !delta.is_finite() {
+                return delta;
+            }
+        }
+        let bb0 = state_0.bb_x_hat();
+        let bbq = state_q.bb_x_hat();
+        for j in 0..model.bins.len() {
+            if model.bb[j] && model.bb_frozen[j].is_none() {
+                let (lo, hi) = model.bb_effective_bounds(j);
+                delta += bifur_gauss_log_pdf_ratio(
+                    toy.bb_gobs[j],
+                    bb0[j],
+                    bbq[j],
+                    1.0,
+                    1.0,
+                    lo,
+                    hi,
+                );
+            }
+        }
+    }
+
+    delta
+}
+
+/// Draw one augmented `(toy, delta_ell)` under `ToyMode::PriorPredictive`, sharing the nuisance
+/// prior draw between $P_0$ and $P_{\mathrm{tilt}}$ so the prior cancels identically in the
+/// likelihood ratio.
+fn sample_prior_predictive_is_toy(
+    model: &Model,
+    poi_idx: usize,
+    mu_is: f64,
+    is_defensive: bool,
+    index: usize,
+    toy_seed: u64,
+) -> (ToyDataset, f64) {
+    let mut rng = Rng::new(toy_seed);
+    let mut params_0 = model.nominal(0.0);
+    for (k, val) in params_0.iter_mut().enumerate().take(model.names.len()) {
+        if k == poi_idx {
+            continue;
+        }
+        if let Some(drawn) = model.sample_prior_param(k, &mut rng) {
+            *val = drawn;
+        }
+    }
+    let mut params_q = params_0.clone();
+    params_0[poi_idx] = 0.0;
+    params_q[poi_idx] = mu_is;
+
+    let nu_b0 = model.bin_yields(&params_0, true);
+    let t0 = model.mc_error(&model.cell_coeffs(&params_0));
+    let nu_bq = model.bin_yields(&params_q, true);
+    let tq = model.mc_error(&model.cell_coeffs(&params_q));
+
+    let mut n_obs = Vec::with_capacity(model.bins.len());
+    let mut delta_ell = 0.0_f64;
+    for j in 0..model.bins.len() {
+        if model.channel_mask[j] {
+            n_obs.push(model.n_obs[j]);
+            continue;
+        }
+        let x_j = if model.bb[j] {
+            match model.bb_frozen[j] {
+                Some(v) => v,
+                None => {
+                    let (lo, hi) = model.bb_effective_bounds(j);
+                    crate::model::sample_within(lo, hi, || rng.normal(model.bb_gobs[j], 1.0))
+                }
+            }
+        } else {
+            0.0
+        };
+        let mu0 = (nu_b0[j] + t0[j] * x_j).max(0.0);
+        let muq = (nu_bq[j] + tq[j] * x_j).max(0.0);
+        let lam_draw = if is_defensive { mu0 } else { muq };
+        let n_j = rng.poisson(lam_draw);
+        n_obs.push(n_j);
+        if delta_ell.is_finite() {
+            delta_ell +=
+                poisson_log_pmf_ratio(n_j, mu0, muq, f64::NEG_INFINITY, f64::INFINITY);
+        }
+    }
+
+    let toy = ToyDataset {
+        seed: toy_seed,
+        index,
+        n_obs,
+        gobs: model.gobs.clone(),
+        bb_gobs: model.bb_gobs.clone(),
+        signal_strength: if is_defensive { 0.0 } else { mu_is },
+    };
+    (toy, delta_ell)
+}
+
+/// Compute exact Importance-Sampled frequentist / hybrid discovery significance (`REV-NUM-15`),
+/// accurately resolving ultra-rare $4\sigma$–$6\sigma$ tails ($p_0 \sim 10^{-5}$ to $10^{-9}$) with
+/// only $O(10^3)$ toys in parallel across `rayon` threads with deterministic per-toy seeds.
+pub fn hybrid_new_significance_importance(
+    model: &Model,
+    cfg: &ImportanceSamplingConfig,
+    log: &dyn Fn(&str),
+) -> Result<ImportanceSampledSignificance, String> {
+    if cfg.n_toys < 2 {
+        return Err("hybrid_new_significance_importance: n_toys must be >= 2".into());
+    }
+    if !cfg.defensive_fraction.is_finite() || !(0.0..=0.9).contains(&cfg.defensive_fraction) {
+        return Err(format!(
+            "hybrid_new_significance_importance: defensive_fraction must be in [0, 0.9], got {}",
+            cfg.defensive_fraction
+        ));
+    }
+    if !cfg.ess_min_warning.is_finite() || cfg.ess_min_warning < 0.0 {
+        return Err(format!(
+            "hybrid_new_significance_importance: ess_min_warning must be finite and >= 0, got {}",
+            cfg.ess_min_warning
+        ));
+    }
+    if let Some(mu) = cfg.mu_is {
+        if !mu.is_finite() || mu < 0.0 {
+            return Err(format!(
+                "hybrid_new_significance_importance: mu_is must be finite and >= 0, got {mu}"
+            ));
+        }
+    }
+
+    let q0_obs = evaluate_test_stat(model, TestStatKind::Mlz, 0.0)?;
+    let r_hat_obs = evaluate_best_fit_poi(model)?;
+    let mu_is = match cfg.mu_is {
+        Some(mu) => mu,
+        None => {
+            if q0_obs > 0.0 && r_hat_obs > 0.0 {
+                r_hat_obs
+            } else {
+                0.0
+            }
+        }
+    };
+
+    let poi_idx = model.primary_poi();
+    let poi_name = model.names[poi_idx].clone();
+    let state_0 = ToyGeneratorState::prepare(model, &[(poi_name.clone(), 0.0)], cfg.toy_mode)?;
+    let state_q = if mu_is == 0.0 {
+        state_0.clone()
+    } else {
+        ToyGeneratorState::prepare(model, &[(poi_name, mu_is)], cfg.toy_mode)?
+    };
+
+    // Stratified deterministic Owen–Zhou defensive mixture allocation.
+    let (n_tilt, n_defensive, alpha_eff) = if mu_is == 0.0 || cfg.defensive_fraction == 0.0 {
+        (cfg.n_toys, 0usize, 0.0)
+    } else {
+        let nd = ((cfg.n_toys as f64) * cfg.defensive_fraction)
+            .round()
+            .clamp(1.0, (cfg.n_toys - 1) as f64) as usize;
+        (cfg.n_toys - nd, nd, (nd as f64) / (cfg.n_toys as f64))
+    };
+
+    // Guard support coverage when pure single-component proposal (alpha == 0) is requested.
+    if alpha_eff == 0.0 && cfg.toy_mode != ToyMode::PriorPredictive && mu_is > 0.0 {
+        for j in 0..model.bins.len() {
+            if !model.channel_mask[j]
+                && state_0.expected_counts()[j] > 0.0
+                && state_q.expected_counts()[j] <= 0.0
+            {
+                return Err(format!(
+                    "hybrid_new_significance_importance: pure proposal (defensive_fraction=0) has zero expected count in bin '{}' where null expectation is > 0; set defensive_fraction > 0",
+                    model.bins[j]
+                ));
+            }
+        }
+        if cfg.toy_mode == ToyMode::Frequentist {
+            for &k in &model.poisson {
+                if !model.is_constraint_ignored(k)
+                    && !model.constant.contains(&k)
+                    && state_0.base_params()[k] > 0.0
+                    && state_q.base_params()[k] <= 0.0
+                {
+                    return Err(format!(
+                        "hybrid_new_significance_importance: pure proposal (defensive_fraction=0) has zero Poisson constraint mean for '{}' where null mean is > 0; set defensive_fraction > 0",
+                        model.names[k]
+                    ));
+                }
+            }
+        }
+    }
+
+    log(&format!(
+        "HybridNew-IS ({}, N={}, mu_IS={}, defensive={:.2}): q0_obs = {:.4}, r_hat = {:.4}",
+        cfg.toy_mode.as_str(),
+        cfg.n_toys,
+        g(mu_is, 5),
+        alpha_eff,
+        q0_obs,
+        r_hat_obs
+    ));
+
+    // Deterministic parallel per-toy evaluation across rayon threads (REV-ARCH-15).
+    let samples: Vec<(f64, bool)> = (0..cfg.n_toys)
+        .into_par_iter()
+        .map(|i| {
+            let is_defensive = i >= n_tilt;
+            let toy_seed = derive_toy_seed(cfg.seed, IS_STREAM_TAG, i);
+            let (toy, delta_ell) = match cfg.toy_mode {
+                ToyMode::Frequentist | ToyMode::NoSystematics => {
+                    let toy = if is_defensive {
+                        state_0.sample_one(model, i, toy_seed)
+                    } else {
+                        state_q.sample_one(model, i, toy_seed)
+                    };
+                    let dl = if mu_is == 0.0 {
+                        0.0
+                    } else {
+                        frequentist_or_stat_log_weight(model, &toy, &state_0, &state_q, cfg.toy_mode)
+                    };
+                    (toy, dl)
+                }
+                ToyMode::PriorPredictive => {
+                    if mu_is == 0.0 {
+                        let toy = state_0.sample_one(model, i, toy_seed);
+                        (toy, 0.0)
+                    } else {
+                        sample_prior_predictive_is_toy(
+                            model,
+                            poi_idx,
+                            mu_is,
+                            is_defensive,
+                            i,
+                            toy_seed,
+                        )
+                    }
+                }
+            };
+            let w = mixture_weight(delta_ell, alpha_eff);
+            let toy_model = toy.to_model(model);
+            let q0 = evaluate_test_stat(&toy_model, TestStatKind::Mlz, 0.0)?;
+            let in_tail = q0 >= q0_obs - TAIL_EPS;
+            Ok((w, in_tail))
+        })
+        .collect::<Result<Vec<(f64, bool)>, String>>()?;
+
+    let nf = cfg.n_toys as f64;
+    let mut k_tail = 0usize;
+    let mut sum_w_all = 0.0;
+    let mut sum_w2_all = 0.0;
+    let mut sum_w_tail = 0.0;
+    let mut sum_w2_tail = 0.0;
+    let mut max_weight = 0.0f64;
+
+    let mut y_all = Vec::with_capacity(cfg.n_toys);
+    let mut w_all = Vec::with_capacity(cfg.n_toys);
+    for &(w, in_tail) in &samples {
+        let y = if in_tail { w } else { 0.0 };
+        y_all.push(y);
+        w_all.push(w);
+        sum_w_all += w;
+        sum_w2_all += w * w;
+        if w > max_weight {
+            max_weight = w;
+        }
+        if in_tail {
+            k_tail += 1;
+            sum_w_tail += w;
+            sum_w2_tail += w * w;
+        }
+    }
+
+    let p_value = (sum_w_tail / nf).min(1.0);
+    let mean_weight = sum_w_all / nf;
+
+    let (var_p, var_w) = if n_defensive >= 2 && n_tilt >= 2 {
+        let (_, var_y_tilt) = sample_mean_and_var(&y_all[..n_tilt]);
+        let (_, var_y_def) = sample_mean_and_var(&y_all[n_tilt..]);
+        let (_, var_w_tilt) = sample_mean_and_var(&w_all[..n_tilt]);
+        let (_, var_w_def) = sample_mean_and_var(&w_all[n_tilt..]);
+        let a1 = 1.0 - alpha_eff;
+        let vp = a1 * a1 * var_y_tilt / (n_tilt as f64)
+            + alpha_eff * alpha_eff * var_y_def / (n_defensive as f64);
+        let vw = a1 * a1 * var_w_tilt / (n_tilt as f64)
+            + alpha_eff * alpha_eff * var_w_def / (n_defensive as f64);
+        (vp.max(0.0), vw.max(0.0))
+    } else {
+        let (_, vy) = sample_mean_and_var(&y_all);
+        let (_, vw) = sample_mean_and_var(&w_all);
+        ((vy / nf).max(0.0), (vw / nf).max(0.0))
+    };
+
+    let p_value_err = var_p.sqrt();
+    let mean_weight_err = var_w.sqrt();
+
+    let ess_tail = if sum_w2_tail > 0.0 {
+        (sum_w_tail * sum_w_tail) / sum_w2_tail
+    } else {
+        0.0
+    };
+    let ess_total = if sum_w2_all > 0.0 {
+        (sum_w_all * sum_w_all) / sum_w2_all
+    } else {
+        0.0
+    };
+
+    let p_to_z = |p: f64| -> f64 {
+        if p <= 0.0 || p >= 0.5 {
+            0.0
+        } else {
+            norm_isf(p)
+        }
+    };
+
+    let (significance, significance_err) = if k_tail == 0 || p_value <= 0.0 {
+        (0.0, 0.0)
+    } else if p_value >= 0.5 {
+        let p_lo = (p_value - p_value_err).max(1e-300);
+        (0.0, p_to_z(p_lo))
+    } else {
+        let z = p_to_z(p_value);
+        let p_hi = (p_value + p_value_err).min(1.0);
+        let p_lo = p_value - p_value_err;
+        let z_err = if p_lo > 0.0 {
+            let z_hi = p_to_z(p_lo);
+            let z_lo = p_to_z(p_hi);
+            0.5 * (z_hi - z_lo).abs()
+        } else {
+            let delta_z = p_value_err * (2.0 * std::f64::consts::PI).sqrt() * (0.5 * z * z).exp();
+            let one_sided = (z - p_to_z(p_hi)).abs();
+            if delta_z.is_finite() {
+                delta_z.max(one_sided)
+            } else {
+                one_sided
+            }
+        };
+        (z, z_err)
+    };
+
+    let mut warnings = Vec::new();
+    if k_tail == 0 {
+        warnings.push(format!(
+            "importance sampling produced 0 tail hits out of {} toys (mu_IS = {}); increase mu_IS closer to r_hat = {}",
+            cfg.n_toys,
+            g(mu_is, 5),
+            g(r_hat_obs, 5)
+        ));
+    } else if ess_tail < cfg.ess_min_warning {
+        warnings.push(format!(
+            "low tail effective sample size: ESS_tail = {:.1} < {:.1} ({} tail hits); consider increasing n_toys or adjusting mu_IS",
+            ess_tail, cfg.ess_min_warning, k_tail
+        ));
+    }
+    let mean_w_tol = 4.0 * mean_weight_err.max(0.05);
+    if (mean_weight - 1.0).abs() > mean_w_tol {
+        warnings.push(format!(
+            "importance weight self-check deviation: mean_weight = {:.4} +/- {:.4} (expected 1.0); enable defensive_fraction > 0 or increase n_toys",
+            mean_weight, mean_weight_err
+        ));
+    }
+    let weight_degeneracy_warning = !warnings.is_empty();
+
+    log(&format!(
+        "  HybridNew-IS: p0 = {:.4e} +/- {:.4e}, Z = {:.3} +/- {:.3} sigma (k_tail={}, ESS_tail={:.1}, mean_w={:.4})",
+        p_value, p_value_err, significance, significance_err, k_tail, ess_tail, mean_weight
+    ));
+
+    Ok(ImportanceSampledSignificance {
+        q0_obs,
+        r_hat_obs,
+        mu_is,
+        defensive_fraction: alpha_eff,
+        n_toys: cfg.n_toys,
+        k_tail,
+        p_value,
+        p_value_err,
+        significance,
+        significance_err,
+        ess_tail,
+        ess_total,
+        mean_weight,
+        mean_weight_err,
+        max_weight,
+        weight_degeneracy_warning,
+        warnings,
     })
 }
 
