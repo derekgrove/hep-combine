@@ -610,6 +610,149 @@ fn submatrix(h: &DMatrix<f64>, keep: &[bool]) -> DMatrix<f64> {
     DMatrix::from_fn(idx.len(), idx.len(), |r, c| h[(idx[r], idx[c])])
 }
 
+/// Compute a positive diagonal coordinate scale `s_k` for each free parameter `k` so L-BFGS-B
+/// runs on dimensionless variables `u_k = x_k / s_k`, gradients `g_u = s_k * g_x`, and bounds
+/// `[lo_k / s_k, hi_k / s_k]` (`REV-NUM-16`).
+///
+/// Unit-scale parameters (`lnN`/`shape` nuisances, Gaussian `cell_stats`, and any parameter whose
+/// natural scale lies in `[0.05, 20.0]`) receive exact `1.0` so standard fits take the unscaled
+/// fast path bit-for-bit identically.
+fn compute_lbfgs_scales(
+    model: &Model,
+    free: &[usize],
+    x0: &[f64],
+    bounds: &[(f64, f64)],
+) -> Vec<f64> {
+    const UNIT_LO: f64 = 0.05;
+    const UNIT_HI: f64 = 20.0;
+    const MIN_SCALE: f64 = 1e-15;
+    const MAX_SCALE: f64 = 1e15;
+
+    let snap = |raw: f64| -> f64 {
+        if !raw.is_finite() || raw <= 0.0 || (UNIT_LO..=UNIT_HI).contains(&raw) {
+            1.0
+        } else {
+            raw.clamp(MIN_SCALE, MAX_SCALE)
+        }
+    };
+
+    free.iter()
+        .enumerate()
+        .map(|(k, &idx)| {
+            if idx < model.n_lnn
+                || model
+                    .cell_stats
+                    .iter()
+                    .any(|s| s.param == idx && s.poisson.is_none())
+            {
+                return 1.0;
+            }
+            if !model.ignored_constraints.contains(&idx) {
+                if let Some(c) = model.constraints.iter().find(|c| c.index == idx) {
+                    let sigma = 0.5 * (c.sigma_up + c.sigma_down);
+                    if sigma.is_finite() && sigma > 0.0 {
+                        return snap(sigma);
+                    }
+                }
+                if model.poisson.contains(&idx) {
+                    return snap(model.gobs[idx].max(1.0).sqrt());
+                }
+            }
+            let (lo, hi) = bounds[k];
+            let x_clamped = x0[k].clamp(lo, hi);
+            let mag = x_clamped.abs().max(model.initial[idx].abs());
+            if mag > 0.0 && mag.is_finite() {
+                snap(mag)
+            } else if lo.is_finite() && hi.is_finite() && hi > lo {
+                snap(0.1 * (hi - lo))
+            } else {
+                1.0
+            }
+        })
+        .collect()
+}
+
+/// Diagonally equilibrate a symmetric matrix `m` with strictly positive finite diagonal:
+/// returns `Some((d, m_eq))` where `d[i] = 1 / sqrt(m[(i, i)])` and `m_eq = D m D` has unit
+/// diagonal (preserving positive definiteness by Sylvester's law of inertia).
+fn equilibrate_spd(m: &DMatrix<f64>) -> Option<(Vec<f64>, DMatrix<f64>)> {
+    let n = m.nrows();
+    let mut d = Vec::with_capacity(n);
+    for i in 0..n {
+        let diag = m[(i, i)];
+        if !diag.is_finite() || diag <= 0.0 {
+            return None;
+        }
+        d.push(1.0 / diag.sqrt());
+    }
+    let mut eq = DMatrix::zeros(n, n);
+    for i in 0..n {
+        eq[(i, i)] = 1.0;
+        for j in (i + 1)..n {
+            let v = 0.5 * (m[(i, j)] + m[(j, i)]) * d[i] * d[j];
+            eq[(i, j)] = v;
+            eq[(j, i)] = v;
+        }
+    }
+    Some((d, eq))
+}
+
+/// Whether `m` has all positive finite diagonal entries spanning at least 10 orders of magnitude,
+/// where unscaled eigendecomposition/LU loses precision on the smallest-curvature entries.
+fn has_extreme_diag_spread(m: &DMatrix<f64>) -> bool {
+    let n = m.nrows();
+    if n < 2 {
+        return false;
+    }
+    let mut min_d = f64::INFINITY;
+    let mut max_d = 0.0_f64;
+    for i in 0..n {
+        let d = m[(i, i)];
+        if !d.is_finite() || d <= 0.0 {
+            return false;
+        }
+        min_d = min_d.min(d);
+        max_d = max_d.max(d);
+    }
+    max_d / min_d >= 1e10
+}
+
+/// Compute `m^{-1} = D (D m D)^{-1} D` via Cholesky on the unit-diagonal equilibrated matrix,
+/// returning `None` if `m` is not strictly positive definite or any equilibrated Cholesky pivot
+/// is `<= min_pivot`.
+fn spd_equilibrated_inverse(m: &DMatrix<f64>, min_pivot: f64) -> Option<DMatrix<f64>> {
+    let n = m.nrows();
+    if n == 0 {
+        return Some(DMatrix::zeros(0, 0));
+    }
+    let (d, eq) = equilibrate_spd(m)?;
+    let chol = eq.cholesky()?;
+    let l = chol.l();
+    for i in 0..n {
+        let pivot = l[(i, i)];
+        if !pivot.is_finite() || pivot <= min_pivot {
+            return None;
+        }
+    }
+    let inv_eq = chol.inverse();
+    let mut cov = DMatrix::zeros(n, n);
+    for i in 0..n {
+        for j in 0..n {
+            let v = d[i] * inv_eq[(i, j)] * d[j];
+            if !v.is_finite() {
+                return None;
+            }
+            cov[(i, j)] = v;
+        }
+    }
+    let cov = (&cov + cov.transpose()) * 0.5;
+    if (0..n).all(|i| cov[(i, i)] >= 0.0) {
+        Some(cov)
+    } else {
+        None
+    }
+}
+
 /// Fit `model` with the parameters in `fixed` held at their values, from `start` (a full parameter vector; the
 /// model's initial values if `None`). Every step is reported through `log`.
 pub fn fit(
@@ -743,13 +886,71 @@ pub fn fit_with(
             x0 = alt_x0;
         }
     }
-    let res = lbfgs::minimize(
-        &mut |x: &[f64]| fg(x),
-        &x0,
-        &bounds,
-        &lbfgs::Options::default(),
-    );
-    let mut x = res.x;
+    let lbfgs_scales = compute_lbfgs_scales(model, &free, &x0, &bounds);
+    let run_lbfgs = |start_x: &[f64], scales: &[f64]| -> (Vec<f64>, lbfgs::Outcome) {
+        if scales.iter().all(|&s| s == 1.0) {
+            let out = lbfgs::minimize(
+                &mut |p: &[f64]| fg(p),
+                start_x,
+                &bounds,
+                &lbfgs::Options::default(),
+            );
+            (out.x.clone(), out)
+        } else {
+            let n_loc = start_x.len();
+            let u0: Vec<f64> = (0..n_loc)
+                .map(|i| start_x[i].clamp(bounds[i].0, bounds[i].1) / scales[i])
+                .collect();
+            let u_bounds: Vec<(f64, f64)> = (0..n_loc)
+                .map(|i| (bounds[i].0 / scales[i], bounds[i].1 / scales[i]))
+                .collect();
+            let mut fg_scaled = |u: &[f64]| -> (f64, Vec<f64>) {
+                let xp: Vec<f64> = (0..n_loc)
+                    .map(|i| (u[i] * scales[i]).clamp(bounds[i].0, bounds[i].1))
+                    .collect();
+                let (v, gr) = fg(&xp);
+                let gu: Vec<f64> = (0..n_loc).map(|i| gr[i] * scales[i]).collect();
+                (v, gu)
+            };
+            let out = lbfgs::minimize(&mut fg_scaled, &u0, &u_bounds, &lbfgs::Options::default());
+            let x_phys: Vec<f64> = (0..n_loc)
+                .map(|i| (out.x[i] * scales[i]).clamp(bounds[i].0, bounds[i].1))
+                .collect();
+            (x_phys, out)
+        }
+    };
+    let (mut x, mut res) = run_lbfgs(&x0, &lbfgs_scales);
+    // If L-BFGS-B stopped abnormally (e.g. an unconstrained parameter started many orders of
+    // magnitude away from its local curvature scale), retry once with exact Gauss-Newton
+    // diagonal curvature preconditioning `s_k = 1 / sqrt(H_diag_k)`.
+    if !res.message.starts_with("CONVERGENCE") && res.f.is_finite() {
+        let diag = crate::krylov::hessian_diag(model, &expand(&x));
+        let curv_scales: Vec<f64> = free
+            .iter()
+            .enumerate()
+            .map(|(k, &idx)| {
+                let d = diag[idx];
+                if d.is_finite() && d > 0.0 {
+                    let s = (1.0 / d.sqrt()).clamp(1e-15, 1e15);
+                    if (0.05..=20.0).contains(&s) { 1.0 } else { s }
+                } else {
+                    lbfgs_scales[k]
+                }
+            })
+            .collect();
+        let max_ratio = curv_scales
+            .iter()
+            .zip(&lbfgs_scales)
+            .map(|(&a, &b)| (a / b).max(b / a))
+            .fold(1.0_f64, f64::max);
+        if max_ratio > 10.0 {
+            let (x2, res2) = run_lbfgs(&x, &curv_scales);
+            if res2.f.is_finite() && res2.f <= res.f {
+                x = x2;
+                res = res2;
+            }
+        }
+    }
     log(&format!(
         "  L-BFGS-B: {} iterations, NLL {:.6}, {}",
         res.iterations, res.f, res.message
@@ -792,6 +993,21 @@ pub fn fit_with(
             let h_move = submatrix(&h, &held.iter().map(|b| !b).collect::<Vec<_>>());
             let solved = if moving.is_empty() {
                 Some(DVector::zeros(0))
+            } else if let Some((d, h_eq)) = equilibrate_spd(&h_move) {
+                if let Some(chol) = h_eq.cholesky() {
+                    let l = chol.l();
+                    let well_cond = (0..moving.len())
+                        .all(|r| l[(r, r)].is_finite() && l[(r, r)] > 1e-12);
+                    if well_cond {
+                        let g_eq = DVector::from_fn(moving.len(), |r, _| d[r] * g_move[r]);
+                        let s_eq = chol.solve(&g_eq);
+                        Some(DVector::from_fn(moving.len(), |r, _| d[r] * s_eq[r]))
+                    } else {
+                        h_move.clone().lu().solve(&g_move)
+                    }
+                } else {
+                    h_move.clone().lu().solve(&g_move)
+                }
             } else {
                 h_move.clone().lu().solve(&g_move)
             };
@@ -805,11 +1021,24 @@ pub fn fit_with(
                     sm
                 }
                 (_, opt_e) => {
-                    // Saddle (edm < 0) or singular/indefinite Hessian: take a shifted-Hessian
-                    // descent step rather than breaking early on negative EDM.
+                    // Saddle (edm < 0) or singular/indefinite Hessian: take a diagonally-equilibrated
+                    // shifted-Hessian descent step rather than breaking early on negative EDM.
                     edm = opt_e.unwrap_or(f64::INFINITY);
-                    let sym = (&h_move + h_move.transpose()) * 0.5;
-                    let eig = sym.symmetric_eigen();
+                    let m_len = moving.len();
+                    let d_eq: Vec<f64> = (0..m_len)
+                        .map(|r| {
+                            let diag = h_move[(r, r)].abs();
+                            if diag.is_finite() && diag > 0.0 {
+                                1.0 / diag.sqrt()
+                            } else {
+                                1.0
+                            }
+                        })
+                        .collect();
+                    let sym_eq = DMatrix::from_fn(m_len, m_len, |r, c| {
+                        0.5 * (h_move[(r, c)] + h_move[(c, r)]) * d_eq[r] * d_eq[c]
+                    });
+                    let eig = sym_eq.symmetric_eigen();
                     let min_ev = eig
                         .eigenvalues
                         .iter()
@@ -825,18 +1054,19 @@ pub fn fit_with(
                         break;
                     }
                     if g_move.norm() > 0.0 {
+                        let g_eq = DVector::from_fn(m_len, |r, _| d_eq[r] * g_move[r]);
                         let shift = if min_ev <= 0.0 {
                             (-min_ev) + 1e-3 * max_ev.max(1.0)
                         } else {
                             1e-3 * max_ev.max(1.0)
                         };
-                        let mut sm = DVector::zeros(moving.len());
-                        for j in 0..moving.len() {
+                        let mut sm_eq = DVector::zeros(m_len);
+                        for j in 0..m_len {
                             let q = eig.eigenvectors.column(j);
-                            let coeff = q.dot(&g_move) / (eig.eigenvalues[j] + shift);
-                            sm += q * coeff;
+                            let coeff = q.dot(&g_eq) / (eig.eigenvalues[j] + shift);
+                            sm_eq += q * coeff;
                         }
-                        sm
+                        DVector::from_fn(m_len, |r, _| d_eq[r] * sm_eq[r])
                     } else if min_ev < 0.0 {
                         // Exact stationary saddle (grad == 0, negative curvature): escape along min eigenvector.
                         let min_j = eig
@@ -847,16 +1077,17 @@ pub fn fit_with(
                             .map(|(j, _)| j)
                             .unwrap_or(0);
                         let q = eig.eigenvectors.column(min_j);
+                        let q_phys = DVector::from_fn(m_len, |r, _| d_eq[r] * q[r]);
                         let mut sp = vec![0.0; n];
                         let mut sm_v = vec![0.0; n];
                         for (r, &i) in moving.iter().enumerate() {
-                            sp[i] = 1e-3 * q[r];
-                            sm_v[i] = -1e-3 * q[r];
+                            sp[i] = 1e-3 * q_phys[r];
+                            sm_v[i] = -1e-3 * q_phys[r];
                         }
                         let fp = fg(&clip((0..n).map(|i| x[i] - sp[i]).collect())).0;
                         let fm = fg(&clip((0..n).map(|i| x[i] - sm_v[i]).collect())).0;
                         let sign = if fm < fp { -1.0 } else { 1.0 };
-                        q * (sign * 1e-3)
+                        q_phys * (sign * 1e-3)
                     } else {
                         log("  Newton: singular Hessian, stopping");
                         break;
@@ -892,7 +1123,7 @@ pub fn fit_with(
     let (nll, final_grad) = fg(&x);
     let h_finite = nll.is_finite() && h.iter().all(|v| v.is_finite());
     // eigenvalues ascending, with their eigenvectors
-    let (eigenvalues, eigenvectors, smallest, free_smallest, held, at_bound) = if h_finite {
+    let (eigenvalues, eigenvectors, smallest, free_is_pd, held, at_bound) = if h_finite {
         let eigen = h.clone().symmetric_eigen();
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by(|&a, &b| eigen.eigenvalues[a].total_cmp(&eigen.eigenvalues[b]));
@@ -901,48 +1132,64 @@ pub fn fit_with(
         let smallest = eigenvalues.first().copied().unwrap_or(f64::NAN);
         // positive definiteness is asked of the variables not held at a bound
         let held = held_at_bound(&x, &final_grad, &bounds);
-        let free_smallest = if held.iter().all(|&b| b) {
-            1.0
+        let free_is_pd = if held.iter().all(|&b| b) {
+            true
+        } else if !held.iter().any(|&b| b) {
+            if has_extreme_diag_spread(&h) {
+                spd_equilibrated_inverse(&h, 1e-7).is_some()
+            } else {
+                smallest > 0.0
+            }
         } else {
-            submatrix(&h, &held.iter().map(|b| !b).collect::<Vec<_>>())
-                .symmetric_eigen()
-                .eigenvalues
-                .iter()
-                .fold(f64::INFINITY, |a, &b| {
-                    if a.is_nan() || b.is_nan() {
-                        f64::NAN
-                    } else {
-                        a.min(b)
-                    }
-                })
+            let h_free = submatrix(&h, &held.iter().map(|b| !b).collect::<Vec<_>>());
+            if has_extreme_diag_spread(&h_free) {
+                spd_equilibrated_inverse(&h_free, 1e-7).is_some()
+            } else {
+                h_free
+                    .symmetric_eigen()
+                    .eigenvalues
+                    .iter()
+                    .fold(f64::INFINITY, |a, &b| {
+                        if a.is_nan() || b.is_nan() {
+                            f64::NAN
+                        } else {
+                            a.min(b)
+                        }
+                    })
+                    > 0.0
+            }
         };
         let at_bound: Vec<String> = (0..n)
             .filter(|&i| held[i])
             .map(|i| names[i].clone())
             .collect();
-        (eigenvalues, eigenvectors, smallest, free_smallest, held, at_bound)
+        (eigenvalues, eigenvectors, smallest, free_is_pd, held, at_bound)
     } else {
         (
             vec![f64::NAN; n],
             DMatrix::from_element(n, n, f64::NAN),
             f64::NAN,
-            f64::NAN,
+            false,
             vec![false; n],
             Vec::new(),
         )
     };
 
     let converged =
-        nll.is_finite() && edm.is_finite() && edm >= 0.0 && edm < tolerance && free_smallest > 0.0;
+        nll.is_finite() && edm.is_finite() && edm >= 0.0 && edm < tolerance && free_is_pd;
     // Invert the full Hessian when it is strictly positive definite and invertible (preserving
     // Minuit-compatible Hessian errors for positive-curvature boundary hits); otherwise invert
     // only the free-variable (`!held`) block and fill boundary-active rows/cols with 0.0 so a
     // zero-curvature bounded parameter never poisons free parameters with NaN (`EXT-16`).
     let (covariance, errors) = if h_finite {
-        let full_cov = if smallest > 0.0 {
-            h.clone()
-                .try_inverse()
-                .filter(|cov| cov.iter().all(|v| v.is_finite()) && (0..n).all(|i| cov[(i, i)] >= 0.0))
+        let full_cov = if has_extreme_diag_spread(&h) {
+            spd_equilibrated_inverse(&h, 1e-7)
+        } else if smallest > 0.0 {
+            spd_equilibrated_inverse(&h, 0.0).or_else(|| {
+                h.clone().try_inverse().filter(|cov| {
+                    cov.iter().all(|v| v.is_finite()) && (0..n).all(|i| cov[(i, i)] >= 0.0)
+                })
+            })
         } else {
             None
         };
@@ -957,8 +1204,18 @@ pub fn fit_with(
                 let h_free = DMatrix::from_fn(free_idx.len(), free_idx.len(), |r, c| {
                     h[(free_idx[r], free_idx[c])]
                 });
-                match h_free.try_inverse() {
-                    Some(cov_free) if cov_free.iter().all(|v| v.is_finite()) => {
+                let min_piv = if has_extreme_diag_spread(&h_free) {
+                    1e-7
+                } else {
+                    0.0
+                };
+                let cov_free_opt = spd_equilibrated_inverse(&h_free, min_piv).or_else(|| {
+                    h_free
+                        .try_inverse()
+                        .filter(|cov_free| cov_free.iter().all(|v| v.is_finite()))
+                });
+                match cov_free_opt {
+                    Some(cov_free) => {
                         let mut cov = DMatrix::zeros(n, n);
                         for (r, &i) in free_idx.iter().enumerate() {
                             for (c, &j) in free_idx.iter().enumerate() {
@@ -979,7 +1236,7 @@ pub fn fit_with(
         "converged".to_string()
     } else if !nll.is_finite() {
         "NLL is not finite".to_string()
-    } else if free_smallest <= 0.0 || free_smallest.is_nan() {
+    } else if !free_is_pd {
         "Hessian not positive definite".to_string()
     } else {
         "EDM above tolerance".to_string()

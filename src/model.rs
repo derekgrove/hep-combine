@@ -412,10 +412,28 @@ fn smooth(x: f64, r: f64) -> (f64, f64) {
     }
 }
 
+/// Compact forward state of a [`Template`] cached during [`Model::nll_and_grad`] so all `M`
+/// shape-morph gradients are computed in a single $O(M B)$ reverse-mode adjoint pass.
+struct TemplateAdjoint {
+    /// Unit shape per bin `f_b` (length `B`).
+    f: Vec<f64>,
+    /// Local derivative `dv_b / d(h_raw_b)` per bin (length `B`):
+    /// - `log` (`shapeN`): `v_b` (`h0[b] * exp(h_raw[b])` when `h0[b] > 0`, else `0.0`)
+    /// - vertical (`!log`): `0.0` when cropped (`h0[b] + h_raw[b] < 1e-9`), else `1.0`
+    dv_dhraw: Vec<f64>,
+    /// Effective smooth weight `s_k + x_k * ds_k` per morph `k` (length `M`), so
+    /// `d(h_raw_b) / d(theta_{m_k}) = 0.5 * m_k.scale * (m_k.diff[b] + s_eff_k * m_k.sum[b])`.
+    morph_s_eff: Vec<f64>,
+    /// Normalization denominator (`sum_b v_b` when `renormalise`, else `self.integral`).
+    denom: f64,
+    /// Whether `f` is renormalized by `sum_b v_b`.
+    renormalise: bool,
+}
+
 impl Template {
     /// The unit shape f per bin (ν = coefficient x f) at `params`, and with `seed` = Some(morph) its derivative in
     /// that morph's nuisance.
-    fn shape(&self, params: &[f64], seed: Option<usize>) -> (Vec<f64>, Vec<f64>) {
+    pub fn shape(&self, params: &[f64], seed: Option<usize>) -> (Vec<f64>, Vec<f64>) {
         let n = self.h0.len();
         let mut h = vec![0.0; n];
         let mut dh = vec![0.0; n];
@@ -453,6 +471,96 @@ impl Template {
         } else {
             let i = self.integral;
             (h.iter().map(|v| v / i).collect(), dh.iter().map(|v| v / i).collect())
+        }
+    }
+
+    /// Evaluate the unit shape per bin directly into `out[c]` in one $O(M B)$ pass without
+    /// allocating derivative buffers.
+    fn eval_shape_into(&self, params: &[f64], out: &mut [f64]) {
+        let n = self.h0.len();
+        let mut h = vec![0.0; n];
+        for m in &self.morphs {
+            let x = m.scale * params[m.param];
+            let (s, _) = smooth(x, m.region);
+            let half_x = 0.5 * x;
+            for ((hb, &d_b), &s_b) in h.iter_mut().zip(&m.diff).zip(&m.sum) {
+                *hb += half_x * (d_b + s * s_b);
+            }
+        }
+        if self.log {
+            for (hb, &h0b) in h.iter_mut().zip(&self.h0) {
+                *hb = if h0b > 0.0 { h0b * hb.exp() } else { 0.0 };
+            }
+        } else {
+            for (hb, &h0b) in h.iter_mut().zip(&self.h0) {
+                let v = *hb + h0b;
+                *hb = if v < 1e-9 { 1e-9 } else { v };
+            }
+        }
+        let renormalise = self.mode == TemplateMode::Density
+            || (self.log && self.mode != TemplateMode::Unnormalized);
+        let denom = if renormalise {
+            h.iter().sum()
+        } else {
+            self.integral
+        };
+        for (&c, &hb) in self.cells.iter().zip(&h) {
+            out[c] = hb / denom;
+        }
+    }
+
+    /// Single $O(M B)$ forward pass writing unit shapes into `out[c]` and returning the compact
+    /// [`TemplateAdjoint`] state needed to accumulate all `M` morph gradients in one $O(M B)$ pass.
+    fn forward_adjoint(&self, params: &[f64], out: &mut [f64]) -> TemplateAdjoint {
+        let n = self.h0.len();
+        let mut h = vec![0.0; n];
+        let mut morph_s_eff = Vec::with_capacity(self.morphs.len());
+        for m in &self.morphs {
+            let x = m.scale * params[m.param];
+            let (s, ds) = smooth(x, m.region);
+            morph_s_eff.push(if ds == 0.0 { s } else { s + x * ds });
+            let half_x = 0.5 * x;
+            for ((hb, &d_b), &s_b) in h.iter_mut().zip(&m.diff).zip(&m.sum) {
+                *hb += half_x * (d_b + s * s_b);
+            }
+        }
+        let mut dv_dhraw = Vec::with_capacity(n);
+        if self.log {
+            for (hb, &h0b) in h.iter_mut().zip(&self.h0) {
+                let v = if h0b > 0.0 { h0b * hb.exp() } else { 0.0 };
+                *hb = v;
+                dv_dhraw.push(v);
+            }
+        } else {
+            for (hb, &h0b) in h.iter_mut().zip(&self.h0) {
+                let v = *hb + h0b;
+                if v < 1e-9 {
+                    *hb = 1e-9;
+                    dv_dhraw.push(0.0);
+                } else {
+                    *hb = v;
+                    dv_dhraw.push(1.0);
+                }
+            }
+        }
+        let renormalise = self.mode == TemplateMode::Density
+            || (self.log && self.mode != TemplateMode::Unnormalized);
+        let denom = if renormalise {
+            h.iter().sum()
+        } else {
+            self.integral
+        };
+        for (&c, hb) in self.cells.iter().zip(h.iter_mut()) {
+            let fb = *hb / denom;
+            *hb = fb;
+            out[c] = fb;
+        }
+        TemplateAdjoint {
+            f: h,
+            dv_dhraw,
+            morph_s_eff,
+            denom,
+            renormalise,
         }
     }
 }
@@ -1605,10 +1713,7 @@ impl Model {
     fn cell_shapes(&self, params: &[f64]) -> Vec<f64> {
         let mut f = vec![1.0; self.cells.len()];
         for t in &self.templates {
-            let (s, _) = t.shape(params, None);
-            for (b, &c) in t.cells.iter().enumerate() {
-                f[c] = s[b];
-            }
+            t.eval_shape_into(params, &mut f);
         }
         for s in &self.cell_stats {
             match s.poisson {
@@ -1841,7 +1946,23 @@ impl Model {
         let nu_c: Vec<f64> = (0..n_cells)
             .map(|i| base[i] * rp_factor[i] * scale_vec[i])
             .collect();
-        let shape = self.cell_shapes(params);
+        let mut shape = vec![1.0; n_cells];
+        let mut tmpl_adjoints: Vec<Option<TemplateAdjoint>> =
+            Vec::with_capacity(self.templates.len());
+        for t in &self.templates {
+            if t.morphs.is_empty() {
+                t.eval_shape_into(params, &mut shape);
+                tmpl_adjoints.push(None);
+            } else {
+                tmpl_adjoints.push(Some(t.forward_adjoint(params, &mut shape)));
+            }
+        }
+        for s in &self.cell_stats {
+            match s.poisson {
+                Some(n) => shape[s.cell] *= params[s.param] / n,
+                None => shape[s.cell] += params[s.param] * self.rel_err[s.cell],
+            }
+        }
         let nu_b = self.sum_by_bin(nu_c.iter().zip(&shape).map(|(c, f)| c * f));
         let (x, t) = self.bb_profile(&nu_c, &nu_b);
 
@@ -2042,22 +2163,57 @@ impl Model {
                 grad[k] += d_f * d;
             }
         }
-        // shape systematics: through the unit shape, with the coefficient fixed
-        let stat_factor: Vec<f64> = {
+        // shape systematics: exact O(M B) reverse-mode adjoint through normalization, floor clamp/exp, and morphs
+        let stat_factor: Vec<f64> = if self.cell_stats.is_empty() {
+            Vec::new()
+        } else {
             let mut v = vec![1.0; n_cells];
             for s in &self.cell_stats {
                 if let Some(n) = s.poisson {
-                    v[s.cell] = params[s.param] / n;
+                    v[s.cell] *= params[s.param] / n;
                 }
             }
             v
         };
-        for t in &self.templates {
-            for (k, m) in t.morphs.iter().enumerate() {
-                let (_, df) = t.shape(params, Some(k));
-                for (b, &c) in t.cells.iter().enumerate() {
-                    grad[m.param] += pull[self.cell_bin[c]] * nu_c[c] * stat_factor[c] * df[b];
+        let mut hbar = Vec::new();
+        for (t, state_opt) in self.templates.iter().zip(&tmpl_adjoints) {
+            let Some(state) = state_opt else {
+                continue;
+            };
+            hbar.clear();
+            hbar.reserve(t.h0.len());
+            let mut any_nonzero = false;
+            for &c in &t.cells {
+                let sf = if stat_factor.is_empty() {
+                    1.0
+                } else {
+                    stat_factor[c]
+                };
+                let wb = pull[self.cell_bin[c]] * nu_c[c] * sf;
+                if wb != 0.0 {
+                    any_nonzero = true;
                 }
+                hbar.push(wb);
+            }
+            if !any_nonzero {
+                continue;
+            }
+            if state.renormalise {
+                let wf: f64 = hbar.iter().zip(&state.f).map(|(&w, &f)| w * f).sum();
+                for (ah, &dv) in hbar.iter_mut().zip(&state.dv_dhraw) {
+                    *ah = ((*ah - wf) / state.denom) * dv;
+                }
+            } else {
+                for (ah, &dv) in hbar.iter_mut().zip(&state.dv_dhraw) {
+                    *ah = (*ah / state.denom) * dv;
+                }
+            }
+            for (m, &s_eff) in t.morphs.iter().zip(&state.morph_s_eff) {
+                let mut acc = 0.0;
+                for ((&ah, &d_b), &s_b) in hbar.iter().zip(&m.diff).zip(&m.sum) {
+                    acc += ah * (d_b + s_eff * s_b);
+                }
+                grad[m.param] += 0.5 * m.scale * acc;
             }
         }
         for s in &self.cell_stats {

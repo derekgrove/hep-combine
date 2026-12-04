@@ -700,7 +700,13 @@ pub fn directional_decomposition(
     }
 
     let base: Vec<Dual> = (0..n_cells)
-        .map(|i| Dual::constant(model.rate[i]) * f_log[i].exp())
+        .map(|i| {
+            if model.rate[i] == 0.0 {
+                Dual::ZERO
+            } else {
+                Dual::constant(model.rate[i]) * f_log[i].exp()
+            }
+        })
         .collect();
 
     // 2. Formula rateParams (exact Dual forward-over-reverse)
@@ -1126,12 +1132,18 @@ pub fn directional_decomposition(
 
     // Template morphing reverse pass (single O(M_t B_t) pass!)
     for (t, state) in model.templates.iter().zip(&tmpl_states) {
+        if t.morphs.is_empty() {
+            continue;
+        }
         let nb_t = t.h0.len();
         let adj_f: Vec<Dual> = t
             .cells
             .iter()
             .map(|&c| pull[model.cell_bin[c]] * nu_c[c] * stat_factor[c])
             .collect();
+        if adj_f.iter().all(|a| a.v == 0.0 && a.d == 0.0) {
+            continue;
+        }
         let adj_hraw: Vec<Dual> = if state.renormalise {
             let dot = adj_f
                 .iter()
@@ -1355,7 +1367,15 @@ pub fn hessian_diag(model: &Model, params: &[f64]) -> Vec<f64> {
             }
         }
     }
-    let base: Vec<f64> = (0..n_cells).map(|i| model.rate[i] * f_log[i].exp()).collect();
+    let base: Vec<f64> = (0..n_cells)
+        .map(|i| {
+            if model.rate[i] == 0.0 {
+                0.0
+            } else {
+                model.rate[i] * f_log[i].exp()
+            }
+        })
+        .collect();
 
     let formula_evals: Vec<(f64, Vec<f64>)> = model
         .formulas
