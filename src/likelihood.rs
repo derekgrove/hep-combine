@@ -123,6 +123,16 @@ pub trait Likelihood {
         if poi >= n {
             return Err(format!("primary POI index {poi} out of bounds (n={n})"));
         }
+        for (idx, &(lo, hi)) in self.param_bounds().iter().enumerate() {
+            if lo.is_nan() || hi.is_nan() || lo > hi {
+                return Err(format!(
+                    "parameter '{}' has invalid/inverted bounds [{}, {}]",
+                    self.param_names()[idx],
+                    g(lo, 6),
+                    g(hi, 6)
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -1153,6 +1163,14 @@ fn prepare_asimov_model<L: ProfileableLikelihood>(
     } else {
         cur_hi
     };
+    if new_lo > new_hi {
+        return Err(format!(
+            "AsymptoticLimits: --rMax ({}) must be >= {} when qtilde={}",
+            g(cur_hi, 6),
+            g(new_lo, 6),
+            if qtilde { 1 } else { 0 }
+        ));
+    }
     asimov.with_poi_bounds(new_lo, new_hi)
 }
 
@@ -1171,6 +1189,14 @@ fn prepare_data_model<L: ProfileableLikelihood>(model: &L, qtilde: bool) -> Resu
     } else {
         cur_hi
     };
+    if new_lo > new_hi {
+        return Err(format!(
+            "AsymptoticLimits: --rMax ({}) must be >= {} when qtilde={}",
+            g(cur_hi, 6),
+            g(new_lo, 6),
+            if qtilde { 1 } else { 0 }
+        ));
+    }
     model.with_poi_bounds(new_lo, new_hi)
 }
 
@@ -1308,18 +1334,41 @@ pub fn compute_expected_limits<B: ProfileableLikelihood>(
 
         let mut f = |r: f64| target - pa_exp.q(r);
         if mu0 == 0.0 {
+            // Combine `AsymptoticLimits.cc:436-437` (`REV-STAT-03`, quirk Q003): in legacy Pmu
+            // compatibility mode, search each expected quantile upward starting from the previous
+            // quantile's limit. When a prior quantile with negative `s_q` squared onto the positive
+            // branch (`--rule Pmu --cl 0.9`, where `2.5%` lands at `0.5662`), the next quantile
+            // (`16.0%`, target `0.0824`) starts at `r_min = 0.5662` where `q_A >= target` already
+            // holds, so Combine's bisection collapses to `prev_lo = 0.5662` instead of a non-monotone
+            // `0.2277`. Native mode (`legacy_pmu_compat = false`) handles `s_q <= 0` above and stays
+            // exact (`0.0` at `-2σ`, `0.2277` at `-1σ`).
+            let lo_search = if opts.legacy_pmu_compat
+                && opts.rule == LimitRule::Pmu
+                && i > 0
+                && expected[i - 1].is_finite()
+                && expected[i - 1] > 0.0
+            {
+                expected[i - 1]
+            } else {
+                0.0
+            };
+            if lo_search > 0.0 && f(lo_search) <= 0.0 {
+                expected[i] = lo_search;
+                continue;
+            }
             let start = if i > 2 && expected[2].is_finite() {
                 expected[2]
             } else {
                 1.0
             };
-            let hi = bracket_above(&mut f, 0.0, start.max(1e-3))?;
-            expected[i] = match brentq(&mut f, 0.0, hi, 1e-9, 1e-7, 100) {
+            let hi = bracket_above(&mut f, lo_search, start.max(1e-3))?;
+            expected[i] = match brentq(&mut f, lo_search, hi, 1e-9, 1e-7, 100) {
                 Ok(limit) => limit,
-                // The Asimov dataset's own best fit is above 0 and q at 0 is already past the
-                // target (constrained global observables or discrete AIC switching): q falls from
-                // 0 to best_r and rises after it, so the limit is the crossing above best_r.
-                Err(_) if best_r > 0.0 => {
+                // The Asimov dataset's own best fit is above `lo_search` and q at `lo_search` is
+                // already past the target (constrained global observables or discrete AIC
+                // switching): q falls from `lo_search` to `best_r` and rises after it, so the
+                // limit is the crossing above `best_r`.
+                Err(_) if best_r > lo_search => {
                     let hi2 = if hi > best_r {
                         hi
                     } else {

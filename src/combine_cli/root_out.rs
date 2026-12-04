@@ -47,56 +47,17 @@ pub(super) fn active_i_toy(o: &Options) -> i32 {
 
 /// Combine's result file: `mH` with the mass as C's `%g` writes the float, any `--keyword-value` pairs, the
 /// seed when the run has toys, a non-default seed, or `--saveToys` (`bin/combine.cpp:211`), and `quant%.3f.`
-/// when `--expectedFromGrid` is set (`bin/combine.cpp:219-220`). When `--X-rtd longName=1` is active, formats
-/// extra method/bound tags via [`crate::exotic_pdfs::SemanticRtdConfig::format_output_tag`].
+/// when `--expectedFromGrid` is set (`bin/combine.cpp:219-220`).
+///
+/// Per Combine (`FitDiagnostics.cc:148-153`, `MultiDimFit.cc:1184-1189`, `EXT-40`), `--X-rtd longName`
+/// appends mass/extra tags ONLY to companion files (e.g. `fitDiagnostics<name>.mH<mass>.root`), never
+/// renaming the main `higgsCombine<name>.<Method>.mH<mass>.root` file.
 pub(super) fn file_name(o: &Options, method: &str) -> PathBuf {
     let include_seed = o.toys > 0 || o.seed != 123456 || o.save_toys;
     let quant = o
         .expected_from_grid
         .map(|q| format!("quant{q:.3}."))
         .unwrap_or_default();
-    if o.rtd.long_name {
-        let mut extras_owned: Vec<(String, String)> = Vec::new();
-        if !o.algo.is_empty() {
-            extras_owned.push(("algo".into(), o.algo.clone()));
-        }
-        if !o.prior.is_empty() {
-            extras_owned.push(("prior".into(), o.prior.clone()));
-        }
-        if !o.proposal.is_empty() {
-            extras_owned.push(("proposal".into(), o.proposal.clone()));
-        }
-        if let Some(lo) = o.r_min {
-            extras_owned.push(("rMin".into(), g(lo, 6)));
-        }
-        if let Some(hi) = o.r_max {
-            extras_owned.push(("rMax".into(), g(hi, 6)));
-        }
-        if o.cl_given {
-            extras_owned.push(("cl".into(), g(o.cl, 4)));
-        }
-        for (k, v) in &o.keyword_values {
-            extras_owned.push((k.clone(), v.clone()));
-        }
-        let extras_ref: Vec<(&str, &str)> = extras_owned
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        let mass_val: f64 = g(o.mass as f64, 6).parse().unwrap_or(o.mass as f64);
-        let tag = o
-            .rtd
-            .format_output_tag(method, &o.name, mass_val, &extras_ref);
-        let seed = if include_seed {
-            format!(".{}", o.seed)
-        } else {
-            String::new()
-        };
-        let quant_dot = o
-            .expected_from_grid
-            .map(|q| format!(".quant{q:.3}"))
-            .unwrap_or_default();
-        return PathBuf::from(format!("{tag}{seed}{quant_dot}.root"));
-    }
     let mut kws = String::new();
     for (k, v) in &o.keyword_values {
         kws.push_str(&format!("{k}{v}."));
@@ -111,6 +72,20 @@ pub(super) fn file_name(o: &Options, method: &str) -> PathBuf {
         o.name,
         g(o.mass as f64, 6)
     ))
+}
+
+/// Companion `fitDiagnostics` file stem (without `.root` / `.norms.json`), appending `.mH<mass>`
+/// (and any `--keyword-value` tags) when `--X-rtd longName` is enabled (`FitDiagnostics.cc:148-153`, `EXT-40`).
+pub(super) fn fit_diagnostics_stem(o: &Options) -> String {
+    if o.rtd.long_name {
+        let mut kws = String::new();
+        for (k, v) in &o.keyword_values {
+            kws.push_str(&format!(".{k}{v}"));
+        }
+        format!("fitDiagnostics{}.mH{}{kws}", o.name, g(o.mass as f64, 6))
+    } else {
+        format!("fitDiagnostics{}", o.name)
+    }
 }
 
 /// Companion workspace snapshot path for a `higgsCombine*.root` output file.

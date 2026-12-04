@@ -282,6 +282,8 @@ pub(super) struct Options {
     pub(super) ccc_groups: Vec<String>,
     /// Wave 4 semantic `--X-rtd` runtime configuration (`G3.07`).
     pub(super) rtd: SemanticRtdConfig,
+    /// Non-fatal `--X-rtd` warnings (e.g. `FITTER_*` no-ops) emitted to `stderr` when run starts.
+    pub(super) rtd_warnings: Vec<String>,
     /// What Combine says of the names of its minimisers, where it does not know one.
     pub(super) unknown_minimizer: Option<String>,
     /// The first thing on the line that Combine reads and this tool refuses (`Refused`).
@@ -544,7 +546,7 @@ fn prescan_method(args: &[String]) -> Option<String> {
                 }
             }
         } else if word.starts_with('-') && word.len() == 2 {
-            if word == "-P" {
+            if word == "-P" || word == "-g" {
                 k += 2;
                 continue;
             }
@@ -790,6 +792,8 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
         };
         let (name, repeatable): (&str, bool) = if flag == "-P" {
             ("-P", true)
+        } else if flag == "-g" && detected_method.as_deref() == Some("ChannelCompatibilityCheck") {
+            ("--group", true)
         } else if flag.starts_with("--") {
             let spec = quirks::resolve_long_option_for_method(
                 &flag,
@@ -1266,13 +1270,29 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
     let mut semantic_rtd_flags: Vec<String> = Vec::new();
     for (name, value, at, text) in &defines {
         if is_semantic_rtd_key(name) {
+            if name.eq_ignore_ascii_case("GENTLE_LEE") && *value != 0 {
+                refused.say_at(
+                    *at,
+                    format!(
+                        "--X-rtd {text}: GENTLE_LEE is not yet wired into the likelihood; stopping rather than silently ignoring it"
+                    ),
+                );
+                continue;
+            }
             semantic_rtd_flags.push(format!("{name}={}", if *value != 0 { "1" } else { "0" }));
             continue;
         }
         match runtime_define(name, *value) {
             // One of the defines that choose how Combine minimises decides what its minimiser has: without the
             // analytic minimisation the bins' MC-statistics parameters are Minuit's
-            Some(on) => o.no_analytic |= on && name == "MINIMIZER_no_analytic",
+            Some(on) => {
+                o.no_analytic |= on && name == "MINIMIZER_no_analytic";
+                if on && name.starts_with("FITTER_") {
+                    o.rtd_warnings.push(format!(
+                        "combine: warning: --X-rtd {text}: Combine fitter-tuning flag has no effect in combine-fit (intervals use exact profile crossings)"
+                    ));
+                }
+            }
             None => refused.say_at(
                 *at,
                 format!(
@@ -2473,11 +2493,28 @@ pub(super) fn apply_wave3_combine_options(
     }
 
     let (lo, hi) = dm.base.bounds[poi_idx];
+    if lo.is_nan() || hi.is_nan() || lo > hi {
+        return Err(format!(
+            "{poi_name}'s range [{}, {}] is inverted (min > max)",
+            g(lo, 6),
+            g(hi, 6)
+        ));
+    }
     if lo == hi {
         return Err(format!(
             "{poi_name}'s range holds one value, {}: there is nothing to fit or to scan",
             g(lo, 6)
         ));
+    }
+    for (idx, &(blo, bhi)) in dm.base.bounds.iter().enumerate() {
+        if blo.is_nan() || bhi.is_nan() || blo > bhi {
+            return Err(format!(
+                "parameter '{}' has invalid/inverted bounds [{}, {}]",
+                dm.base.names[idx],
+                g(blo, 6),
+                g(bhi, 6)
+            ));
+        }
     }
     Ok(())
 }

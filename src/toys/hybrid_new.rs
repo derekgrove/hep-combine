@@ -447,7 +447,7 @@ pub fn eval_hypo_test(
     if opts.use_crn {
         return eval_hypo_test_crn(model, r, opts);
     }
-    validate_eval_opts(r, opts)?;
+    validate_eval_opts(model, r, opts)?;
     let q_obs = evaluate_test_stat(model, opts.test_stat, r)?;
     let n_sb = opts.toys_per_point;
     let n_b = n_b_toys_for_point(opts);
@@ -477,12 +477,28 @@ fn n_b_toys_for_point(opts: &HybridNewOptions) -> usize {
     }
 }
 
-fn validate_eval_opts(r: f64, opts: &HybridNewOptions) -> Result<(), String> {
+fn validate_eval_opts(model: &Model, r: f64, opts: &HybridNewOptions) -> Result<(), String> {
     if !r.is_finite() {
         return Err(format!("eval_hypo_test: r must be finite, got {r}"));
     }
     if opts.toys_per_point == 0 {
         return Err("eval_hypo_test: toys_per_point must be >= 1".into());
+    }
+    let poi_idx = model.primary_poi();
+    let (lo, hi) = model.bounds[poi_idx];
+    if lo.is_nan() || hi.is_nan() || lo > hi {
+        return Err(format!(
+            "HybridNew: invalid/inverted POI bounds [{}, {}]",
+            g(lo, 6),
+            g(hi, 6)
+        ));
+    }
+    if matches!(opts.test_stat, TestStatKind::Lhc | TestStatKind::Mlz) && hi < 0.0 {
+        return Err(format!(
+            "HybridNew: POI upper bound ({}) must be >= 0 for testStat {}",
+            g(hi, 6),
+            opts.test_stat.as_str()
+        ));
     }
     Ok(())
 }
@@ -502,7 +518,7 @@ fn eval_toy_batch(
     let stream_sb = r_bits ^ (batch_idx.wrapping_mul(0xD1B5_4A32_D192_ED03)) ^ 0x5B5B_5B5B_5B5B_5B5B;
     let stream_b = r_bits ^ (batch_idx.wrapping_mul(0x94D0_49BB_1331_11EB)) ^ 0xB0B0_B0B0_B0B0_B0B0;
 
-    let q_sb: Vec<f64> = (0..n_sb)
+    let sb_results: Vec<Result<f64, String>> = (0..n_sb)
         .into_par_iter()
         .map(|i| {
             let toy_seed = derive_toy_seed(opts.seed, stream_sb, i);
@@ -510,9 +526,24 @@ fn eval_toy_batch(
             let toy_model = toy.to_model(model);
             evaluate_test_stat(&toy_model, opts.test_stat, r)
         })
-        .collect::<Result<Vec<f64>, String>>()?;
+        .collect();
+    let mut q_sb = Vec::with_capacity(n_sb);
+    let mut failed_sb = 0usize;
+    let mut first_sb_err: Option<String> = None;
+    for res in sb_results {
+        match res {
+            Ok(q) if q.is_finite() => q_sb.push(q),
+            Ok(_) => failed_sb += 1,
+            Err(e) => {
+                failed_sb += 1;
+                if first_sb_err.is_none() {
+                    first_sb_err = Some(e);
+                }
+            }
+        }
+    }
 
-    let q_b: Vec<f64> = (0..n_b)
+    let b_results: Vec<Result<f64, String>> = (0..n_b)
         .into_par_iter()
         .map(|i| {
             let toy_seed = derive_toy_seed(opts.seed, stream_b, i);
@@ -520,7 +551,41 @@ fn eval_toy_batch(
             let toy_model = toy.to_model(model);
             evaluate_test_stat(&toy_model, opts.test_stat, r)
         })
-        .collect::<Result<Vec<f64>, String>>()?;
+        .collect();
+    let mut q_b = Vec::with_capacity(n_b);
+    let mut failed_b = 0usize;
+    let mut first_b_err: Option<String> = None;
+    for res in b_results {
+        match res {
+            Ok(q) if q.is_finite() => q_b.push(q),
+            Ok(_) => failed_b += 1,
+            Err(e) => {
+                failed_b += 1;
+                if first_b_err.is_none() {
+                    first_b_err = Some(e);
+                }
+            }
+        }
+    }
+
+    let total_failed = failed_sb + failed_b;
+    if total_failed > 0 {
+        eprintln!(
+            "combine: warning (HybridNew): {total_failed} of {} toy fit(s) failed at r = {} ({failed_sb}/{n_sb} S+B, {failed_b}/{n_b} B-only)",
+            n_sb + n_b,
+            g(r, 6)
+        );
+    }
+    if q_sb.is_empty() {
+        return Err(first_sb_err.unwrap_or_else(|| {
+            format!("HybridNew: all {n_sb} S+B toy fits failed at r = {}", g(r, 6))
+        }));
+    }
+    if q_b.is_empty() {
+        return Err(first_b_err.unwrap_or_else(|| {
+            format!("HybridNew: all {n_b} B-only toy fits failed at r = {}", g(r, 6))
+        }));
+    }
 
     Ok((q_sb, q_b))
 }
@@ -533,7 +598,7 @@ fn eval_point_adaptive(
     alpha: f64,
     opts: &HybridNewOptions,
 ) -> Result<HypoTestPoint, String> {
-    validate_eval_opts(r, opts)?;
+    validate_eval_opts(model, r, opts)?;
     let q_obs = evaluate_test_stat(model, opts.test_stat, r)?;
     let n_sb = opts.toys_per_point;
     let n_b = n_b_toys_for_point(opts);
@@ -779,9 +844,176 @@ pub fn limit_from_grid(
         ));
     };
 
+    Ok(interpolate_crossing_with_curve(&curve, i, alpha))
+}
+
+/// Weighted linear regression slope `dy/dx` for points `(x, y, sigma_y)`.
+/// Returns `None` if fewer than 2 distinct `x` points or degenerate denominator.
+fn weighted_slope(pts: &[(f64, f64, f64)]) -> Option<f64> {
+    if pts.len() < 2 {
+        return None;
+    }
+    let mut sum_w = 0.0;
+    let mut sum_wx = 0.0;
+    let mut sum_wy = 0.0;
+    for &(x, y, sy) in pts {
+        if !x.is_finite() || !y.is_finite() {
+            continue;
+        }
+        let s = if sy.is_finite() && sy > 0.0 {
+            sy.max(1e-3)
+        } else {
+            0.25
+        };
+        let w = 1.0 / (s * s);
+        sum_w += w;
+        sum_wx += w * x;
+        sum_wy += w * y;
+    }
+    if sum_w <= 0.0 {
+        return None;
+    }
+    let x_bar = sum_wx / sum_w;
+    let y_bar = sum_wy / sum_w;
+    let mut s_xx = 0.0;
+    let mut s_xy = 0.0;
+    for &(x, y, sy) in pts {
+        if !x.is_finite() || !y.is_finite() {
+            continue;
+        }
+        let s = if sy.is_finite() && sy > 0.0 {
+            sy.max(1e-3)
+        } else {
+            0.25
+        };
+        let w = 1.0 / (s * s);
+        let dx = x - x_bar;
+        s_xx += w * dx * dx;
+        s_xy += w * dx * (y - y_bar);
+    }
+    if s_xx <= 1e-24 {
+        return None;
+    }
+    let slope = s_xy / s_xx;
+    slope.is_finite().then_some(slope)
+}
+
+/// Estimate the local log-linear slope `|d(ln CLs)/dr|` (or linear `|dCLs/dr|` fallback) across
+/// grid points in `curve` bracketing crossing index `i`, and compute the true statistical limit
+/// uncertainty `sigma_r = sigma_CLs / |dCLs/dr|` without capping at the bisection bracket (`EXT-30`).
+fn interpolate_crossing_with_curve(
+    curve: &[(f64, f64, f64)],
+    i: usize,
+    alpha: f64,
+) -> (f64, f64) {
     let (r0, v0, e0) = curve[i];
     let (r1, v1, e1) = curve[i + 1];
-    Ok(interpolate_crossing(r0, v0, e0, r1, v1, e1, alpha))
+    let dr = (r1 - r0).abs();
+
+    // 1. Local crossing point `r_est` and bracket weight `frac`.
+    let (r_est, frac, use_log) = if (v0 - alpha).abs() <= 1e-12 {
+        (r0, 0.0, v0 > 0.0 && v1 > 0.0)
+    } else if (v1 - alpha).abs() <= 1e-12 {
+        (r1, 1.0, v0 > 0.0 && v1 > 0.0)
+    } else if v0 > 0.0 && v1 > 0.0 && v0 > v1 {
+        let log0 = v0.ln();
+        let log1 = v1.ln();
+        let log_t = alpha.ln();
+        let dlog = log1 - log0;
+        let f = ((log_t - log0) / dlog).clamp(0.0, 1.0);
+        (r0 + (r1 - r0) * f, f, true)
+    } else {
+        let dv = v1 - v0;
+        let f = if dv.abs() > 1e-15 {
+            ((alpha - v0) / dv).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        (r0 + (r1 - r0) * f, f, false)
+    };
+
+    // If neither bracketing point carries a positive statistical uncertainty (e.g., noiseless
+    // synthetic curve), fall back conservatively to half the bracket.
+    if e0 <= 0.0 && e1 <= 0.0 {
+        return (r_est, 0.5 * dr);
+    }
+
+    // 2. Estimate local slope over a statistically well-separated neighborhood around `[i, i+1]`,
+    // avoiding finite-difference division by a tiny collapsed bisection bracket `dr`.
+    let has_significant_drop = |pts: &[(f64, f64, f64)]| -> bool {
+        if pts.len() < 2 {
+            return false;
+        }
+        let Some(&(ra, va, ea)) = pts.first() else {
+            return false;
+        };
+        let Some(&(rb, vb, eb)) = pts.last() else {
+            return false;
+        };
+        (rb - ra).abs() > 1e-12 && (va - vb) >= 2.0 * ea.hypot(eb).max(1e-6)
+    };
+
+    if use_log {
+        // Prefer real evaluated points in the transition band around `alpha` (excluding synthetic
+        // zero-error `(0, 1, 0)` anchor unless needed).
+        let lo_v = (0.02 * alpha).max(1e-6);
+        let hi_v = (15.0 * alpha).min(0.98);
+        let mut win: Vec<(f64, f64, f64)> = curve
+            .iter()
+            .copied()
+            .filter(|&(r, v, e)| {
+                v >= lo_v && v <= hi_v && (e > 0.0 || (r - r0).abs() <= 1e-12 || (r - r1).abs() <= 1e-12)
+            })
+            .collect();
+        if !has_significant_drop(&win) {
+            // Expand to all positive evaluated points with v < 1.0 (or all positive points if needed).
+            win = curve
+                .iter()
+                .copied()
+                .filter(|&(_, v, e)| v > 0.0 && v < 1.0 && e > 0.0)
+                .collect();
+            if !has_significant_drop(&win) {
+                win = curve.iter().copied().filter(|&(_, v, _)| v > 0.0).collect();
+            }
+        }
+        let log_pts: Vec<(f64, f64, f64)> = win
+            .iter()
+            .map(|&(r, v, e)| (r, v.ln(), if e > 0.0 { e / v } else { 0.0 }))
+            .collect();
+        let sigma_ln_cls = ((1.0 - frac) * (e0 / v0)).hypot(frac * (e1 / v1));
+        if let Some(b) = weighted_slope(&log_pts) {
+            if b < -1e-12 {
+                let sigma_r = sigma_ln_cls / b.abs();
+                if sigma_r.is_finite() && sigma_r > 0.0 {
+                    return (r_est, sigma_r.max(1e-12));
+                }
+            }
+        }
+    }
+
+    // Linear slope fallback (when `v1 == 0.0` or log-linear slope is unavailable).
+    let hi_v = (15.0 * alpha).min(0.98);
+    let mut lin_win: Vec<(f64, f64, f64)> = curve
+        .iter()
+        .copied()
+        .filter(|&(r, v, e)| {
+            v <= hi_v && (e > 0.0 || (r - r0).abs() <= 1e-12 || (r - r1).abs() <= 1e-12)
+        })
+        .collect();
+    if !has_significant_drop(&lin_win) {
+        lin_win = curve.to_vec();
+    }
+    let sigma_cls = ((1.0 - frac) * e0).hypot(frac * e1);
+    if let Some(b_lin) = weighted_slope(&lin_win) {
+        if b_lin < -1e-12 {
+            let sigma_r = sigma_cls / b_lin.abs();
+            if sigma_r.is_finite() && sigma_r > 0.0 {
+                return (r_est, sigma_r.max(1e-12));
+            }
+        }
+    }
+
+    interpolate_crossing(r0, v0, e0, r1, v1, e1, alpha)
 }
 
 fn interpolate_crossing(
@@ -793,25 +1025,28 @@ fn interpolate_crossing(
     e1: f64,
     alpha: f64,
 ) -> (f64, f64) {
-    if (v0 - alpha).abs() <= 1e-12 {
-        return (r0, 0.5 * (r1 - r0));
-    }
-    if (v1 - alpha).abs() <= 1e-12 {
-        return (r1, 0.5 * (r1 - r0));
-    }
-    let dr = r1 - r0;
+    let dr = (r1 - r0).abs();
     if v0 > 0.0 && v1 > 0.0 && v0 > v1 {
         let log0 = v0.ln();
         let log1 = v1.ln();
         let log_t = alpha.ln();
         let dlog = log1 - log0;
-        let frac = ((log_t - log0) / dlog).clamp(0.0, 1.0);
-        let r_est = r0 + dr * frac;
+        let frac = if (v0 - alpha).abs() <= 1e-12 {
+            0.0
+        } else if (v1 - alpha).abs() <= 1e-12 {
+            1.0
+        } else {
+            ((log_t - log0) / dlog).clamp(0.0, 1.0)
+        };
+        let r_est = r0 + (r1 - r0) * frac;
         let err = if e0 > 0.0 || e1 > 0.0 {
-            let t0 = ((log_t - log1) * (e0 / v0)).abs();
-            let t1 = ((log_t - log0) * (e1 / v1)).abs();
-            let prop = t0.hypot(t1) * dr / (dlog * dlog);
-            prop.max(0.1 * dr).min(0.5 * dr)
+            let sigma_ln = ((1.0 - frac) * (e0 / v0)).hypot(frac * (e1 / v1));
+            let slope = dlog.abs() / dr.max(1e-15);
+            if slope > 1e-12 {
+                (sigma_ln / slope).max(1e-12)
+            } else {
+                0.5 * dr
+            }
         } else {
             0.5 * dr
         };
@@ -819,15 +1054,19 @@ fn interpolate_crossing(
     } else {
         // Linear fallback when v1 == 0.0 (zero toys survived in the upper tail).
         let dv = v1 - v0;
-        let frac = if dv.abs() > 1e-15 {
+        let frac = if (v0 - alpha).abs() <= 1e-12 {
+            0.0
+        } else if (v1 - alpha).abs() <= 1e-12 {
+            1.0
+        } else if dv.abs() > 1e-15 {
             ((alpha - v0) / dv).clamp(0.0, 1.0)
         } else {
             0.5
         };
-        let r_est = r0 + dr * frac;
+        let r_est = r0 + (r1 - r0) * frac;
         let err = if dv.abs() > 1e-15 && (e0 > 0.0 || e1 > 0.0) {
             let prop = ((1.0 - frac) * e0).hypot(frac * e1) * dr / dv.abs();
-            prop.max(0.1 * dr).min(0.5 * dr)
+            prop.max(1e-12)
         } else {
             0.5 * dr
         };
@@ -881,6 +1120,14 @@ pub fn hybrid_new_limit(
             opts.r_min, opts.r_max
         ));
     }
+    if matches!(opts.test_stat, TestStatKind::Lhc | TestStatKind::Mlz) && opts.r_max <= 0.0 {
+        return Err(format!(
+            "HybridNew: r_max ({}) must be > 0 for testStat {}",
+            opts.r_max,
+            opts.test_stat.as_str()
+        ));
+    }
+    validate_eval_opts(model, opts.r_max, opts)?;
     if opts.max_iters == 0 {
         return Err("HybridNew: max_iters must be >= 1".into());
     }
@@ -1022,6 +1269,12 @@ pub fn hybrid_new_limit(
             converged = true;
             break;
         }
+        let dr_req = limit_accuracy(r_est, opts.r_abs_acc, opts.r_rel_acc)?;
+        if half_bracket <= 0.25 * dr_req {
+            // Bracket is already 4x tighter than required in r; avoid collapsing dr to 1e-12
+            // when cls_acc cannot be reached at fixed toy budget (`EXT-30`).
+            break;
+        }
         iterations = iter;
 
         // Safeguarded logSecant proposal inside [r_lo + 0.15*dr, r_hi - 0.15*dr] (guarantees contraction).
@@ -1071,7 +1324,7 @@ pub fn hybrid_new_limit(
 
     let (mut observed, mut observed_err) =
         interpolate_crossing(r_lo, val_lo, err_lo, r_hi, val_hi, err_hi, alpha);
-    observed_err = observed_err.min(0.5 * (r_hi - r_lo)).max(1e-12);
+    observed_err = observed_err.max(1e-12);
 
     // Step 4: optional expected quantiles from the grid (extending grid coverage if needed).
     let mut expected = Vec::with_capacity(opts.expected_quantiles.len());
@@ -1183,12 +1436,21 @@ pub fn hybrid_new_significance(
     if opts.toys_per_point == 0 {
         return Err("hybrid_new_significance: toys_per_point must be >= 1".into());
     }
+    let poi_idx = model.primary_poi();
+    let (lo, hi) = model.bounds[poi_idx];
+    if lo.is_nan() || hi.is_nan() || lo > hi || hi < 0.0 {
+        return Err(format!(
+            "hybrid_new_significance: invalid POI bounds [{}, {}]",
+            g(lo, 6),
+            g(hi, 6)
+        ));
+    }
     let q0_obs = evaluate_test_stat(model, TestStatKind::Mlz, 0.0)?;
-    let poi_name = model.names[model.primary_poi()].clone();
+    let poi_name = model.names[poi_idx].clone();
     let state_b = ToyGeneratorState::prepare(model, &[(poi_name, 0.0)], opts.toy_mode)?;
     let stream_tag = 0x5160_5160_D15C_07E5u64;
 
-    let q0_toys: Vec<f64> = (0..opts.toys_per_point)
+    let raw_q0: Vec<Result<f64, String>> = (0..opts.toys_per_point)
         .into_par_iter()
         .map(|i| {
             let toy_seed = derive_toy_seed(opts.seed, stream_tag, i);
@@ -1196,7 +1458,36 @@ pub fn hybrid_new_significance(
             let toy_model = toy.to_model(model);
             evaluate_test_stat(&toy_model, TestStatKind::Mlz, 0.0)
         })
-        .collect::<Result<Vec<f64>, String>>()?;
+        .collect();
+    let mut q0_toys = Vec::with_capacity(opts.toys_per_point);
+    let mut n_failed = 0usize;
+    let mut first_err: Option<String> = None;
+    for res in raw_q0 {
+        match res {
+            Ok(q) if q.is_finite() => q0_toys.push(q),
+            Ok(_) => n_failed += 1,
+            Err(e) => {
+                n_failed += 1;
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+    if n_failed > 0 {
+        eprintln!(
+            "combine: warning (HybridNew significance): {n_failed} of {} B-only toy fit(s) failed",
+            opts.toys_per_point
+        );
+    }
+    if q0_toys.is_empty() {
+        return Err(first_err.unwrap_or_else(|| {
+            format!(
+                "hybrid_new_significance: all {} B-only toy fits failed",
+                opts.toys_per_point
+            )
+        }));
+    }
 
     let n_usize = q0_toys.len();
     let k_usize = q0_toys.iter().filter(|&&q| q >= q0_obs - TAIL_EPS).count();
@@ -1519,7 +1810,7 @@ pub fn eval_hypo_test_crn_with_sequence(
     opts: &HybridNewOptions,
     sequence: CrnSequence,
 ) -> Result<HypoTestPoint, String> {
-    validate_eval_opts(r, opts)?;
+    validate_eval_opts(model, r, opts)?;
     let q_obs = evaluate_test_stat(model, opts.test_stat, r)?;
     let n_sb = opts.toys_per_point;
     let n_b = n_b_toys_for_point(opts);
@@ -1621,7 +1912,7 @@ fn eval_point_adaptive_crn(
     shifts: &CrnShiftTable,
     b_cache: &mut Vec<ToyDataset>,
 ) -> Result<HypoTestPoint, String> {
-    validate_eval_opts(r, opts)?;
+    validate_eval_opts(model, r, opts)?;
     let q_obs = evaluate_test_stat(model, opts.test_stat, r)?;
     let n_sb = opts.toys_per_point;
     let n_b = n_b_toys_for_point(opts);
@@ -1714,6 +2005,14 @@ pub fn hybrid_new_limit_crn_detailed(
             opts.r_min, opts.r_max
         ));
     }
+    if matches!(opts.test_stat, TestStatKind::Lhc | TestStatKind::Mlz) && opts.r_max <= 0.0 {
+        return Err(format!(
+            "HybridNew(CRN): r_max ({}) must be > 0 for testStat {}",
+            opts.r_max,
+            opts.test_stat.as_str()
+        ));
+    }
+    validate_eval_opts(model, opts.r_max, opts)?;
     if opts.max_iters == 0 {
         return Err("HybridNew(CRN): max_iters must be >= 1".into());
     }

@@ -36,6 +36,8 @@ pub struct CccOptions {
     /// When non-empty, channels matching a pattern share `r_<group_name>`, and unmatched
     /// signal-bearing channels retain their individual `r_<channel>`.
     pub groups: Vec<(String, String)>,
+    /// Optional per-group `(group_name, r_min, r_max)` bounds overrides (`--group NAME=MIN,MAX`, `EXT-32b`).
+    pub group_ranges: Vec<(String, f64, f64)>,
     /// Lower bound applied to nominal `r` and all per-channel/group signal strengths (default: `-20.0`).
     pub r_min: f64,
     /// Upper bound applied to nominal `r` and all per-channel/group signal strengths (default: `20.0`).
@@ -50,6 +52,7 @@ impl Default for CccOptions {
     fn default() -> Self {
         Self {
             groups: Vec::new(),
+            group_ranges: Vec::new(),
             r_min: -20.0,
             r_max: 20.0,
             fixed_signal_strength: None,
@@ -475,14 +478,33 @@ pub fn channel_compatibility_check(
         }
     }
 
+    // Validate optional per-group bounds overrides (`--group NAME=MIN,MAX`, `EXT-32b`).
+    let mut group_range_map: HashMap<String, (f64, f64)> = HashMap::new();
+    for (gname, lo, hi) in &opts.group_ranges {
+        let trimmed = gname.trim();
+        if trimmed.is_empty() {
+            return Err("ccc: empty group name in opts.group_ranges".into());
+        }
+        if !(lo.is_finite() && hi.is_finite() && hi > lo) {
+            return Err(format!(
+                "ccc: invalid per-group range [{lo}, {hi}] for group '{trimmed}' (require finite r_min < r_max)"
+            ));
+        }
+        group_range_map.insert(trimmed.to_string(), (*lo, *hi));
+    }
+
     // Compile explicit group matchers (if any).
-    let mut matchers: Vec<(String, ChannelMatcher)> = Vec::with_capacity(opts.groups.len());
+    let mut matchers: Vec<(String, String, ChannelMatcher)> = Vec::with_capacity(opts.groups.len());
     for (gname, pat) in &opts.groups {
         let trimmed = gname.trim();
         if trimmed.is_empty() {
             return Err("ccc: empty group name in opts.groups".into());
         }
-        matchers.push((trimmed.to_string(), ChannelMatcher::compile(pat)?));
+        matchers.push((
+            trimmed.to_string(),
+            pat.trim().to_string(),
+            ChannelMatcher::compile(pat)?,
+        ));
     }
 
     let orig_poi_idx = model.primary_poi();
@@ -541,13 +563,16 @@ pub fn channel_compatibility_check(
     let mut group_order: Vec<String> = Vec::new();
     let mut group_channels: HashMap<String, Vec<String>> = HashMap::new();
     let mut channel_to_group: HashMap<String, usize> = HashMap::new();
+    let mut matcher_hits: Vec<usize> = vec![0; matchers.len()];
 
     for ch in &signal_channels {
-        let gname = matchers
-            .iter()
-            .find(|(_, m)| m.is_match(ch))
-            .map(|(name, _)| name.clone())
-            .unwrap_or_else(|| ch.clone());
+        let gname = match matchers.iter().enumerate().find(|(_, (_, _, m))| m.is_match(ch)) {
+            Some((m_idx, (name, _, _))) => {
+                matcher_hits[m_idx] += 1;
+                name.clone()
+            }
+            None => ch.clone(),
+        };
         let g_idx = match group_order.iter().position(|g| g == &gname) {
             Some(pos) => pos,
             None => {
@@ -558,6 +583,16 @@ pub fn channel_compatibility_check(
         };
         group_channels.entry(gname).or_default().push(ch.clone());
         channel_to_group.insert(ch.clone(), g_idx);
+    }
+
+    // Refuse zero-match `--group` specs instead of silently leaving channels ungrouped (`EXT-32b`).
+    for ((gname, pat, _), &hits) in matchers.iter().zip(&matcher_hits) {
+        if hits == 0 {
+            return Err(format!(
+                "ccc: --group '{gname}' (pattern '{pat}') matched no signal channels (available: {})",
+                signal_channels.join(", ")
+            ));
+        }
     }
 
     // 1. Nominal fit (common r or fixed r).
@@ -610,9 +645,9 @@ pub fn channel_compatibility_check(
 
     // 2. Build alternate split-r_c model via YieldScale::Param.
     let mut alt_model = model.clone();
-    let r_init = r_nominal.clamp(opts.r_min, opts.r_max);
     let mut group_param_names = Vec::with_capacity(group_order.len());
     let mut group_param_indices = Vec::with_capacity(group_order.len());
+    let mut group_bounds: Vec<(f64, f64)> = Vec::with_capacity(group_order.len());
 
     for gname in &group_order {
         let mut pname = format!("{orig_poi_name}_{gname}");
@@ -621,9 +656,15 @@ pub fn channel_compatibility_check(
             pname = format!("{orig_poi_name}_{gname}_{suffix}");
             suffix += 1;
         }
-        let pidx = alt_model.add_parameter(pname.clone(), r_init, (opts.r_min, opts.r_max))?;
+        let (g_lo, g_hi) = group_range_map
+            .get(gname)
+            .copied()
+            .unwrap_or((opts.r_min, opts.r_max));
+        let r_init = r_nominal.clamp(g_lo, g_hi);
+        let pidx = alt_model.add_parameter(pname.clone(), r_init, (g_lo, g_hi))?;
         group_param_names.push(pname);
         group_param_indices.push(pidx);
+        group_bounds.push((g_lo, g_hi));
     }
 
     for i in 0..alt_model.cells.len() {
@@ -657,13 +698,13 @@ pub fn channel_compatibility_check(
             warm_start[k] = val.clamp(lo, hi);
         }
     }
-    for &pidx in &group_param_indices {
-        warm_start[pidx] = r_init;
+    for (&pidx, &(g_lo, g_hi)) in group_param_indices.iter().zip(&group_bounds) {
+        warm_start[pidx] = r_nominal.clamp(g_lo, g_hi);
     }
 
     let mut alt_start_1 = alt_model.initial.clone();
-    for &pidx in &group_param_indices {
-        alt_start_1[pidx] = 1.0_f64.clamp(opts.r_min, opts.r_max);
+    for (&pidx, &(g_lo, g_hi)) in group_param_indices.iter().zip(&group_bounds) {
+        alt_start_1[pidx] = 1.0_f64.clamp(g_lo, g_hi);
     }
     let alt_starts = vec![warm_start.clone(), alt_start_1];
     let mut alternate_fit = best_fit_multi_start(&alt_model, &[], &alt_starts, opts.tolerance, log)?;
@@ -691,16 +732,6 @@ pub fn channel_compatibility_check(
     let nll_alternate = alternate_fit.nll;
     let chi2 = (2.0 * (nll_nominal - nll_alternate)).max(0.0);
     let n_groups = group_order.len();
-    let ndof = if opts.fixed_signal_strength.is_some() {
-        n_groups
-    } else {
-        n_groups.saturating_sub(1)
-    };
-    let p_value = if ndof == 0 {
-        1.0
-    } else {
-        chi2_pvalue(chi2, ndof)
-    };
 
     // 4. Parallel per-group asymmetric 1-sigma profile (Minos) intervals.
     let profile_intervals: Vec<((f64, bool), (f64, bool))> = (0..n_groups)
@@ -718,10 +749,12 @@ pub fn channel_compatibility_check(
         .collect();
 
     let mut channels = Vec::with_capacity(n_groups);
+    let mut n_informative = 0usize;
     for g_idx in 0..n_groups {
         let gname = &group_order[g_idx];
         let pname = &group_param_names[g_idx];
         let pidx = group_param_indices[g_idx];
+        let (g_lo, g_hi) = group_bounds[g_idx];
         let r_hat = alternate_fit.point[pidx];
         let sigma = alternate_fit
             .names
@@ -735,6 +768,16 @@ pub fn channel_compatibility_check(
         } else {
             0.0
         };
+        // Exclude channels/groups with effectively zero signal sensitivity across their allowed
+        // range (both 1-sigma profile crossings hit the box bounds, or Hesse uncertainty vastly
+        // exceeds the range width) from `ndof` so the compatibility `p-value` is not diluted
+        // (`EXT-32c`).
+        let uninformative = (lo_at_bound && hi_at_bound)
+            || !sigma.is_finite()
+            || sigma > 2.0 * (g_hi - g_lo);
+        if !uninformative {
+            n_informative += 1;
+        }
         let ch_list = group_channels.get(gname).cloned().unwrap_or_default();
         channels.push(CccChannelResult {
             group: gname.clone(),
@@ -749,6 +792,17 @@ pub fn channel_compatibility_check(
             pull_vs_nominal,
         });
     }
+
+    let ndof = if opts.fixed_signal_strength.is_some() {
+        n_informative
+    } else {
+        n_informative.saturating_sub(1)
+    };
+    let p_value = if ndof == 0 {
+        1.0
+    } else {
+        chi2_pvalue(chi2, ndof)
+    };
 
     log(&format!(
         "ChannelCompatibilityCheck: chi2 = {:.4} (ndof = {}, p = {:.6}) across {} group(s)",

@@ -327,6 +327,8 @@ pub struct McmcResult {
     pub lower: f64,
     /// Credible interval upper endpoint.
     pub upper: f64,
+    /// Estimated Monte Carlo / cross-chain standard error on `upper` (`EXT-31c`).
+    pub limit_err: f64,
     /// Posterior mean of the primary POI.
     pub posterior_mean: f64,
     /// Posterior median of the primary POI.
@@ -401,6 +403,7 @@ impl McmcResult {
         root.insert("cl".into(), json!(self.cl));
         root.insert("lower".into(), json_num(self.lower));
         root.insert("upper".into(), json_num(self.upper));
+        root.insert("limit_err".into(), json_num(self.limit_err));
         root.insert("posterior_mean".into(), json_num(self.posterior_mean));
         root.insert("posterior_median".into(), json_num(self.posterior_median));
         root.insert("posterior_std".into(), json_num(self.posterior_std));
@@ -1243,10 +1246,19 @@ fn build_posterior_grid(
 
     // Optional left-endpoint clustering (for Jeffreys/LogUniform steep density near r_min).
     if cluster_left {
-        let span = (p_hi - r_min).max((r_max - r_min) * 0.05);
-        for i in 1..=16 {
-            let u = i as f64 / 16.0;
-            pts.push(r_min + span * u * u * u);
+        if r_min > 0.0 && r_max > r_min {
+            let n_log = 96usize;
+            let log_ratio = (r_max / r_min).ln();
+            for i in 1..n_log {
+                let u = i as f64 / n_log as f64;
+                pts.push(r_min * (u * log_ratio).exp());
+            }
+        } else {
+            let span = (p_hi - r_min).max((r_max - r_min) * 0.05);
+            for i in 1..=16 {
+                let u = i as f64 / 16.0;
+                pts.push(r_min + span * u * u * u);
+            }
         }
     }
 
@@ -1419,57 +1431,208 @@ struct TabulatedSummary {
     cdf: Vec<f64>,
 }
 
-/// Summarize a tabulated unnormalized log-posterior `(r_grid, log_post)` via trapezoidal
-/// integration (used by `bayesian_toy_mc` and batch SEM computation).
-fn summarize_tabulated_posterior(
+/// Summarize a tabulated marginalized log-likelihood `(r_grid, log_lik)` paired with exact prior
+/// `prior_eval` via cubic-Hermite spline interpolation of `log_lik` + 15-point Gauss–Kronrod
+/// quadrature per cell (integrating in `u = ln r` for `LogUniform` so `(1/r) dr = du` eliminates
+/// all left-endpoint `1/r` grid bias, `EXT-43.13`).
+fn summarize_spline_posterior(
+    model: &Model,
     r_grid: &[f64],
-    log_post: &[f64],
+    log_lik: &[f64],
+    prior_kind: PriorKind,
+    prior_eval: &PoiPriorEval,
     cl: f64,
     interval_kind: IntervalKind,
 ) -> Result<TabulatedSummary, String> {
-    if r_grid.len() < 2 || r_grid.len() != log_post.len() {
+    if r_grid.len() < 2 || r_grid.len() != log_lik.len() {
         return Err("bayesian: invalid posterior grid".into());
     }
-    let max_lp = log_post.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if !max_lp.is_finite() {
+    let has_finite = log_lik
+        .iter()
+        .zip(r_grid)
+        .any(|(&ll, &r)| ll.is_finite() && prior_eval.log_prior_exact(model, r).is_finite());
+    if !has_finite {
         return Err("bayesian: posterior is zero everywhere on [r_min, r_max]".into());
     }
-    let unnorm: Vec<f64> = log_post
-        .iter()
-        .map(|&lp| if lp.is_finite() { (lp - max_lp).exp() } else { 0.0 })
-        .collect();
+
+    let spline = LogPostSpline::new(r_grid, log_lik);
+    let eval_log_post = |mu: f64| -> f64 {
+        let lp = prior_eval.log_prior_exact(model, mu);
+        if !lp.is_finite() {
+            return f64::NEG_INFINITY;
+        }
+        let ll = spline.eval(mu);
+        if ll.is_finite() {
+            lp + ll
+        } else {
+            f64::NEG_INFINITY
+        }
+    };
+    let use_log_u = prior_kind == PriorKind::LogUniform && r_grid[0] > 0.0;
+    let eval_seg_log_area = |a: f64, b: f64| -> f64 {
+        if use_log_u {
+            let (lv, _) = gk15_panel_log(a.ln(), b.ln(), &|u| spline.eval(u.exp()));
+            lv
+        } else {
+            let (lv, _) = gk15_panel_log(a, b, &eval_log_post);
+            lv
+        }
+    };
 
     let n = r_grid.len();
-    let mut cum = vec![0.0; n];
-    for i in 1..n {
-        let dx = r_grid[i] - r_grid[i - 1];
-        cum[i] = cum[i - 1] + 0.5 * (unnorm[i - 1] + unnorm[i]) * dx;
-    }
-    let area = cum[n - 1];
-    if !(area > 0.0 && area.is_finite()) {
+    let n_seg = n - 1;
+    let seg_log_areas: Vec<f64> = (0..n_seg)
+        .map(|i| eval_seg_log_area(r_grid[i], r_grid[i + 1]))
+        .collect();
+    let log_evidence = log_sum_exp(&seg_log_areas);
+    if !log_evidence.is_finite() {
         return Err("bayesian: integrated posterior normalization is zero or non-finite".into());
     }
-    let log_evidence = max_lp + area.ln();
-    let pdf: Vec<f64> = unnorm.iter().map(|&v| v / area).collect();
-    let cdf: Vec<f64> = cum.iter().map(|&v| (v / area).clamp(0.0, 1.0)).collect();
 
-    // Exact moments of the piecewise-linear normalized density on r_grid.
-    let mut mean = 0.0;
-    let mut second = 0.0;
-    for i in 1..n {
-        let x0 = r_grid[i - 1];
-        let x1 = r_grid[i];
-        let dx = x1 - x0;
-        let p0 = pdf[i - 1];
-        let p1 = pdf[i];
-        // Integral of x * (p0 + (p1-p0)*(x-x0)/dx) dx over [x0, x1]
-        mean += dx * (p0 * (2.0 * x0 + x1) + p1 * (x0 + 2.0 * x1)) / 6.0;
-        // Integral of x^2 * linear(p0, p1) dx over [x0, x1]
-        second += dx
-            * (p0 * (3.0 * x0 * x0 + 2.0 * x0 * x1 + x1 * x1)
-                + p1 * (x0 * x0 + 2.0 * x0 * x1 + 3.0 * x1 * x1))
-            / 12.0;
+    let pdf: Vec<f64> = r_grid
+        .iter()
+        .zip(log_lik)
+        .map(|(&r, &ll)| {
+            let lp = prior_eval.log_prior_exact(model, r);
+            if lp.is_finite() && ll.is_finite() {
+                (lp + ll - log_evidence).exp()
+            } else {
+                0.0
+            }
+        })
+        .collect();
+
+    let mut cdf = vec![0.0; n];
+    let mut acc = 0.0;
+    for i in 0..n_seg {
+        let seg_prob = if seg_log_areas[i].is_finite() {
+            (seg_log_areas[i] - log_evidence).exp()
+        } else {
+            0.0
+        };
+        acc += seg_prob;
+        cdf[i + 1] = acc;
     }
+    let total_prob = cdf[n_seg];
+    if !(total_prob > 0.0 && total_prob.is_finite()) {
+        return Err("bayesian: integrated posterior normalization is zero or non-finite".into());
+    }
+    for c in &mut cdf {
+        *c = (*c / total_prob).clamp(0.0, 1.0);
+    }
+    cdf[0] = 0.0;
+    cdf[n_seg] = 1.0;
+
+    // Exact quantile inversion inside the bracketed cell using the same GK15 quadrature.
+    let q_fn = |q: f64| -> f64 {
+        if q <= 0.0 {
+            return r_grid[0];
+        }
+        if q >= 1.0 {
+            return r_grid[n_seg];
+        }
+        let mut hi = 0usize;
+        while hi < n_seg && cdf[hi] < q {
+            hi += 1;
+        }
+        if hi == 0 {
+            return r_grid[0];
+        }
+        let lo = hi - 1;
+        let x0 = r_grid[lo];
+        let x1 = r_grid[hi];
+        let c0 = cdf[lo];
+        let c1 = cdf[hi];
+        if (c1 - c0) <= 1e-15 || (x1 - x0) <= 1e-14 {
+            return 0.5 * (x0 + x1);
+        }
+        let target_in_seg = (q - c0) * total_prob;
+        let solved = brentq(
+            &mut |x| {
+                if x <= x0 {
+                    return -target_in_seg;
+                }
+                let log_part = eval_seg_log_area(x0, x);
+                let part = if log_part.is_finite() {
+                    (log_part - log_evidence).exp()
+                } else {
+                    0.0
+                };
+                part - target_in_seg
+            },
+            x0,
+            x1,
+            1e-9,
+            1e-9,
+            50,
+        );
+        match solved {
+            Ok(val) => val.clamp(x0, x1),
+            Err(_) => invert_grid_cdf(r_grid, &pdf, &cdf, q),
+        }
+    };
+
+    // Moments via 15-point GK15 per cell (in u = ln r for LogUniform).
+    let mut m1 = 0.0;
+    let mut m2 = 0.0;
+    for i in 0..n_seg {
+        if use_log_u {
+            let ua = r_grid[i].ln();
+            let ub = r_grid[i + 1].ln();
+            let mid = 0.5 * (ua + ub);
+            let half = 0.5 * (ub - ua);
+            let eval_u = |u: f64| -> (f64, f64) {
+                let r = u.exp();
+                let ll = spline.eval(r);
+                let w = if ll.is_finite() {
+                    (ll - log_evidence).exp()
+                } else {
+                    0.0
+                };
+                (r * w, r * r * w)
+            };
+            let (s1, s2) = eval_u(mid);
+            let mut c1 = GK15_WK[0] * s1;
+            let mut c2 = GK15_WK[0] * s2;
+            for k in 1..8 {
+                let du = half * GK15_X[k];
+                let (a1, a2) = eval_u(mid + du);
+                let (b1, b2) = eval_u(mid - du);
+                c1 += GK15_WK[k] * (a1 + b1);
+                c2 += GK15_WK[k] * (a2 + b2);
+            }
+            m1 += half * c1;
+            m2 += half * c2;
+        } else {
+            let a = r_grid[i];
+            let b = r_grid[i + 1];
+            let mid = 0.5 * (a + b);
+            let half = 0.5 * (b - a);
+            let eval_r = |r: f64| -> (f64, f64) {
+                let lp = eval_log_post(r);
+                let p = if lp.is_finite() {
+                    (lp - log_evidence).exp()
+                } else {
+                    0.0
+                };
+                (r * p, r * r * p)
+            };
+            let (s1, s2) = eval_r(mid);
+            let mut c1 = GK15_WK[0] * s1;
+            let mut c2 = GK15_WK[0] * s2;
+            for k in 1..8 {
+                let dx = half * GK15_X[k];
+                let (a1, a2) = eval_r(mid + dx);
+                let (b1, b2) = eval_r(mid - dx);
+                c1 += GK15_WK[k] * (a1 + b1);
+                c2 += GK15_WK[k] * (a2 + b2);
+            }
+            m1 += half * c1;
+            m2 += half * c2;
+        }
+    }
+    let mean = m1 / total_prob;
+    let second = m2 / total_prob;
     let std = (second - mean * mean).max(0.0).sqrt();
 
     let mut mode_idx = 0usize;
@@ -1479,7 +1642,6 @@ fn summarize_tabulated_posterior(
         }
     }
     let mode = r_grid[mode_idx];
-    let q_fn = |q: f64| invert_grid_cdf(r_grid, &pdf, &cdf, q);
     let median = q_fn(0.5);
     let (lower, upper) = interval_from_quantile(interval_kind, cl, r_grid[0], &q_fn);
 
@@ -1557,14 +1719,10 @@ pub fn bayesian_simple(
         .collect();
 
     let prior_eval = PoiPriorEval::new(model, opts.prior, opts.r_min, opts.r_max);
-    let log_post_fn = |mu: f64| -> f64 {
-        let lp = prior_eval.log_prior_exact(model, mu);
-        if !lp.is_finite() {
-            return f64::NEG_INFINITY;
-        }
+    let log_lik_fn = |mu: f64| -> f64 {
         let mut p = mle_point.clone();
         p[poi_idx] = mu;
-        let log_lik = marginalize_nuisances_log(
+        marginalize_nuisances_log(
             model,
             &p,
             &free_nuis,
@@ -1572,7 +1730,14 @@ pub fn bayesian_simple(
             0,
             opts.tolerance,
             48,
-        );
+        )
+    };
+    let log_post_fn = |mu: f64| -> f64 {
+        let lp = prior_eval.log_prior_exact(model, mu);
+        if !lp.is_finite() {
+            return f64::NEG_INFINITY;
+        }
+        let log_lik = log_lik_fn(mu);
         if log_lik.is_finite() {
             lp + log_lik
         } else {
@@ -1590,20 +1755,43 @@ pub fn bayesian_simple(
         cluster_left,
     );
 
-    // Evaluate log-posterior across the peak-refined grid in parallel.
-    let log_post_grid: Vec<f64> = r_grid.par_iter().map(|&r| log_post_fn(r)).collect();
+    // Evaluate marginalized log-likelihood across the peak-refined grid in parallel.
+    let log_lik_grid: Vec<f64> = r_grid.par_iter().map(|&r| log_lik_fn(r)).collect();
+    let log_post_grid: Vec<f64> = r_grid
+        .iter()
+        .zip(&log_lik_grid)
+        .map(|(&r, &ll)| {
+            let lp = prior_eval.log_prior_exact(model, r);
+            if lp.is_finite() && ll.is_finite() {
+                lp + ll
+            } else {
+                f64::NEG_INFINITY
+            }
+        })
+        .collect();
 
-    // For d == 0 evaluate exact G7–K15 directly on log_post_fn; for d >= 1 integrate the smooth
-    // cubic-Hermite log-posterior interpolant built from the exact marginalized grid points so
-    // 1–3 nuisance marginalization runs in milliseconds without redundant nested evaluations!
+    // For d == 0 evaluate exact G7–K15 directly on log_post_fn; for d >= 1 interpolate the smooth
+    // marginalized `log_lik` with a cubic-Hermite spline and add exact analytical `log_prior` so
+    // steep `1/r` (LogUniform) or `sqrt(I(r))` (Jeffreys) priors are never blurred by spline knots!
     let spline = if free_nuis.is_empty() {
         None
     } else {
-        Some(LogPostSpline::new(&r_grid, &log_post_grid))
+        Some(LogPostSpline::new(&r_grid, &log_lik_grid))
     };
     let fast_log_post = |mu: f64| -> f64 {
         match &spline {
-            Some(sp) => sp.eval(mu),
+            Some(sp) => {
+                let lp = prior_eval.log_prior_exact(model, mu);
+                if !lp.is_finite() {
+                    return f64::NEG_INFINITY;
+                }
+                let ll = sp.eval(mu);
+                if ll.is_finite() {
+                    lp + ll
+                } else {
+                    f64::NEG_INFINITY
+                }
+            }
             None => log_post_fn(mu),
         }
     };
@@ -1931,13 +2119,17 @@ pub fn bayesian_toy_mc(
         cluster_left,
     );
     let prior_eval = PoiPriorEval::new(model, opts.prior, opts.r_min, opts.r_max);
-    let log_prior_grid: Vec<f64> = r_grid
-        .iter()
-        .map(|&r| prior_eval.log_prior_exact(model, r))
-        .collect();
 
     let n_grid = r_grid.len();
-    let n_batches = opts.n_tries.clamp(1, opts.n_toys);
+    // Always use multiple sub-batches internally when nuisances float and enough draws exist so
+    // MC SEM is never falsely 0.0 when `n_tries == 1` (`EXT-43.13`).
+    let n_batches = if opts.n_tries >= 2 {
+        opts.n_tries.min(opts.n_toys)
+    } else if !free_nuis.is_empty() && opts.n_toys >= 20 {
+        10usize.min(opts.n_toys / 2)
+    } else {
+        1
+    };
     let base_per_batch = opts.n_toys / n_batches;
     let extra = opts.n_toys % n_batches;
 
@@ -1972,14 +2164,10 @@ pub fn bayesian_toy_mc(
         })
         .collect();
 
-    // Combine all batches with exact weighted log-sum-exp for the full-statistics posterior.
+    // Combine all batches with exact weighted log-sum-exp for the full-statistics log-likelihood.
     let total_n = opts.n_toys as f64;
-    let mut full_log_post = vec![f64::NEG_INFINITY; n_grid];
+    let mut full_log_lik = vec![f64::NEG_INFINITY; n_grid];
     for g_idx in 0..n_grid {
-        let lp = log_prior_grid[g_idx];
-        if !lp.is_finite() {
-            continue;
-        }
         let mut combined = f64::NEG_INFINITY;
         for (bl, count) in &batch_log_liks {
             if bl[g_idx].is_finite() {
@@ -1987,7 +2175,7 @@ pub fn bayesian_toy_mc(
             }
         }
         if combined.is_finite() {
-            full_log_post[g_idx] = lp + combined - total_n.ln();
+            full_log_lik[g_idx] = combined - total_n.ln();
         }
     }
 
@@ -2001,24 +2189,31 @@ pub fn bayesian_toy_mc(
         log_evidence,
         pdf: posterior_density,
         cdf: posterior_cdf,
-    } = summarize_tabulated_posterior(&r_grid, &full_log_post, opts.cl, opts.interval)?;
+    } = summarize_spline_posterior(
+        model,
+        &r_grid,
+        &full_log_lik,
+        opts.prior,
+        &prior_eval,
+        opts.cl,
+        opts.interval,
+    )?;
 
     // Exact MC standard error across independent batches: SEM = s_batch / sqrt(K) (single division!).
+    // When there are no floating nuisances, estimate numerical grid-discretization error by
+    // comparing the full grid against the half-density subgrid (`EXT-43.13`).
     let limit_err = if n_batches >= 2 && !free_nuis.is_empty() {
         let mut batch_uppers = Vec::with_capacity(n_batches);
         for (bl, _) in &batch_log_liks {
-            let batch_lp: Vec<f64> = (0..n_grid)
-                .map(|g_idx| {
-                    if log_prior_grid[g_idx].is_finite() && bl[g_idx].is_finite() {
-                        log_prior_grid[g_idx] + bl[g_idx]
-                    } else {
-                        f64::NEG_INFINITY
-                    }
-                })
-                .collect();
-            if let Ok(b_sum) =
-                summarize_tabulated_posterior(&r_grid, &batch_lp, opts.cl, opts.interval)
-            {
+            if let Ok(b_sum) = summarize_spline_posterior(
+                model,
+                &r_grid,
+                bl,
+                opts.prior,
+                &prior_eval,
+                opts.cl,
+                opts.interval,
+            ) {
                 if b_sum.upper.is_finite() {
                     batch_uppers.push(b_sum.upper);
                 }
@@ -2029,6 +2224,27 @@ pub fn bayesian_toy_mc(
             sd / (batch_uppers.len() as f64).sqrt()
         } else {
             0.0
+        }
+    } else if r_grid.len() >= 8 {
+        let mut coarse_r = Vec::with_capacity(r_grid.len() / 2 + 2);
+        let mut coarse_ll = Vec::with_capacity(r_grid.len() / 2 + 2);
+        for (idx, (&r, &ll)) in r_grid.iter().zip(&full_log_lik).enumerate() {
+            if idx % 2 == 0 || idx + 1 == r_grid.len() {
+                coarse_r.push(r);
+                coarse_ll.push(ll);
+            }
+        }
+        match summarize_spline_posterior(
+            model,
+            &coarse_r,
+            &coarse_ll,
+            opts.prior,
+            &prior_eval,
+            opts.cl,
+            opts.interval,
+        ) {
+            Ok(c_sum) if c_sum.upper.is_finite() => (upper - c_sum.upper).abs(),
+            _ => 0.0,
         }
     } else {
         0.0
@@ -2658,19 +2874,27 @@ pub fn split_rhat_and_ess(chains: &[Vec<f64>]) -> (f64, f64) {
     let mut means = Vec::with_capacity(m);
     let mut vars = Vec::with_capacity(m);
     for sc in &split_chains {
-        let mean = sc.iter().sum::<f64>() / nf;
-        let var = sc.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / (nf - 1.0);
-        means.push(mean);
-        vars.push(var);
+        let first = sc[0];
+        if sc.iter().all(|&x| x == first) {
+            means.push(first);
+            vars.push(0.0);
+        } else {
+            let mean = sc.iter().sum::<f64>() / nf;
+            let var = sc.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / (nf - 1.0);
+            means.push(mean);
+            vars.push(var);
+        }
     }
 
     let grand_mean = means.iter().sum::<f64>() / mf;
     let w = vars.iter().sum::<f64>() / mf;
     let b = nf * means.iter().map(|&mu| (mu - grand_mean).powi(2)).sum::<f64>() / (mf - 1.0);
 
-    if w <= 0.0 || !w.is_finite() {
-        let rhat = if b <= 1e-30 { 1.0 } else { f64::INFINITY };
-        return (rhat, (m * n) as f64);
+    // Constant / zero-variance chains have undefined split-Rhat and zero effective sample size
+    // (ArviZ / Stan convention, `EXT-29`; never report Rhat = 1.0 or sqrt((N-1)/N), ESS = m * n!).
+    let scale = grand_mean.abs().max(1.0);
+    if w <= 1e-24 * scale * scale || !w.is_finite() {
+        return (f64::NAN, 0.0);
     }
 
     let var_plus = ((nf - 1.0) / nf) * w + (1.0 / nf) * b;
@@ -2857,7 +3081,9 @@ pub fn markov_chain_mc(
             poi_chains = per_chain.clone();
         }
         let (rhat, ess) = split_rhat_and_ess(&per_chain);
-        if rhat.is_finite() && rhat > max_split_rhat {
+        if !rhat.is_finite() {
+            max_split_rhat = f64::NAN;
+        } else if max_split_rhat.is_finite() && rhat > max_split_rhat {
             max_split_rhat = rhat;
         }
         if ess.is_finite() && ess < min_ess {
@@ -2895,14 +3121,76 @@ pub fn markov_chain_mc(
     let poi_summary = &param_summaries[0];
     let total_samples = opts.n_chains * opts.n_samples;
 
+    // Cross-chain / split-chain Monte Carlo standard error on `upper` (`EXT-31c`).
+    let limit_err = if acceptance_rate <= 0.0
+        || !poi_summary.split_rhat.is_finite()
+        || poi_summary.ess <= 0.0
+    {
+        f64::NAN
+    } else {
+        // Split each chain into two half-chains (or 8 batches when `n_chains == 1`) so
+        // `sd(u_sub) / sqrt(M)` captures both between-chain and within-chain MC scatter.
+        let mut sub_uppers = Vec::new();
+        if poi_chains.len() >= 2 {
+            for ch in &poi_chains {
+                let half = ch.len() / 2;
+                if half >= 4 {
+                    for slice in [&ch[..half], &ch[half..2 * half]] {
+                        let mut s = slice.to_vec();
+                        s.sort_by(f64::total_cmp);
+                        let q_s = |q: f64| quantile_sorted(&s, q);
+                        let (_, u_s) = interval_from_quantile(opts.interval, opts.cl, opts.r_min, &q_s);
+                        if u_s.is_finite() {
+                            sub_uppers.push(u_s);
+                        }
+                    }
+                }
+            }
+        } else if let Some(ch) = poi_chains.first() {
+            let n_sub = 8usize.min(ch.len() / 4);
+            if n_sub >= 2 {
+                let chunk = ch.len() / n_sub;
+                for b in 0..n_sub {
+                    let mut s = ch[b * chunk..(b + 1) * chunk].to_vec();
+                    s.sort_by(f64::total_cmp);
+                    let q_s = |q: f64| quantile_sorted(&s, q);
+                    let (_, u_s) = interval_from_quantile(opts.interval, opts.cl, opts.r_min, &q_s);
+                    if u_s.is_finite() {
+                        sub_uppers.push(u_s);
+                    }
+                }
+            }
+        }
+        let sem_sub = if sub_uppers.len() >= 2 {
+            let (_, sd) = mean_and_std(&sub_uppers);
+            sd / (sub_uppers.len() as f64).sqrt()
+        } else {
+            0.0
+        };
+        if sem_sub > 0.0 && sem_sub.is_finite() {
+            sem_sub
+        } else if poi_summary.ess > 0.0 && poi_summary.ess.is_finite() {
+            // Asymptotic quantile MCSE fallback: sqrt(p*(1-p)/ESS) / f_hat(q_p).
+            let dq = 0.02_f64.min(0.5 * (1.0 - opts.cl)).max(1e-4);
+            let q_lo = (opts.cl - dq).max(0.0);
+            let q_hi = (opts.cl + dq).min(1.0);
+            let dr = (q_fn(q_hi) - q_fn(q_lo)).abs();
+            let dp = (q_hi - q_lo).max(1e-6);
+            ((opts.cl * (1.0 - opts.cl) / poi_summary.ess).sqrt() * (dr / dp)).max(0.0)
+        } else {
+            0.0
+        }
+    };
+
     log(&format!(
-        "MarkovChainMC ({}, {}, {}x{} draws): [{:.5}, {:.5}] @ {:.1}% CL | split-Rhat = {:.4}, ESS = {:.0}, acc = {:.1}%, div = {}",
+        "MarkovChainMC ({}, {}, {}x{} draws): [{:.5}, {:.5}] +/- {:.5} @ {:.1}% CL | split-Rhat = {:.4}, ESS = {:.0}, acc = {:.1}%, div = {}",
         opts.proposal.as_str(),
         opts.prior.as_str(),
         opts.n_chains,
         opts.n_samples,
         lower,
         upper,
+        limit_err,
         opts.cl * 100.0,
         poi_summary.split_rhat,
         poi_summary.ess,
@@ -2918,6 +3206,7 @@ pub fn markov_chain_mc(
         proposal: opts.proposal,
         lower,
         upper,
+        limit_err,
         posterior_mean: poi_summary.mean,
         posterior_median: poi_summary.median,
         posterior_std: poi_summary.std,

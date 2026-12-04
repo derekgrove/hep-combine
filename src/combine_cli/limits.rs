@@ -6,13 +6,14 @@ use std::path::PathBuf;
 
 use hep_root::write::Tree;
 
-use crate::discrete::DiscreteModel;
+use crate::discrete::{self, DiscreteModel, EnvelopeStrategy};
 use crate::fit::fit;
 use crate::likelihood::{
     self, asymptotic_limits_with_flags, significance_generic, single_point_generic,
     ProfileableLikelihood,
 };
 use crate::model::Model;
+use crate::parametric;
 use crate::pyfmt::g;
 use crate::stats::{
     self, LimitRule, Limits, LimitsOptions, SignificanceOptions, SinglePointResult, QUANTILES,
@@ -25,8 +26,8 @@ use super::root_out::{
 };
 use super::wave4::{has_floating_discrete, materialize_locked};
 use super::{
-    check_fit_quality, check_profile_best_fit, combine_warn_log, fit_capturing_warnings,
-    split_path_list, with_r_range,
+    check_fit_quality, check_likelihood_fit_quality, check_profile_best_fit, combine_warn_log,
+    fit_capturing_warnings, split_path_list, with_r_range,
 };
 
 /// Parse one or more `SinglePointResult` objects from a JSON value (single object, array, or `{"points": [...]}`).
@@ -486,6 +487,21 @@ pub(super) fn asymptotic(model: &Model, o: &Options, card_path: &str) -> Result<
     // further out than with a range that holds it
     let mut m = model.clone();
     with_r_range(&mut m, o);
+    let poi_idx = m.primary_poi();
+    let (r_lo, r_hi) = m.bounds[poi_idx];
+    if r_lo.is_nan() || r_hi.is_nan() || r_lo > r_hi {
+        return Err(format!(
+            "AsymptoticLimits: invalid/inverted POI bounds [{}, {}]",
+            g(r_lo, 6),
+            g(r_hi, 6)
+        ));
+    }
+    if o.qtilde && r_hi < 0.0 {
+        return Err(format!(
+            "--rMax ({}) must be >= 0 when qtilde=1",
+            g(r_hi, 6)
+        ));
+    }
     let model = &m;
 
     if plan.prefit {
@@ -515,7 +531,7 @@ pub(super) fn asymptotic(model: &Model, o: &Options, card_path: &str) -> Result<
         let (b_fit, b_logs) = fit_capturing_warnings(model, &[(model.poi.clone(), 0.0)], None)?;
         if !b_fit.converged || !b_fit.warnings.is_empty() {
             for line in &b_logs {
-                if !line.starts_with("WARNING:") {
+                if !line.to_ascii_lowercase().starts_with("warning:") {
                     eprintln!("combine: warning (AsymptoticLimits B-only fit): {line}");
                 }
             }
@@ -708,6 +724,13 @@ pub(super) fn significance(model: &Model, o: &Options, card_path: &str) -> Resul
                 m_check.bounds[poi_idx].0 = f64::NEG_INFINITY;
             }
         } else {
+            if mu0 > m_check.bounds[poi_idx].1 {
+                return Err(format!(
+                    "Significance: --rMax ({}) must be >= --signalForSignificance ({})",
+                    g(m_check.bounds[poi_idx].1, 6),
+                    g(mu0, 6)
+                ));
+            }
             m_check.bounds[poi_idx].0 = mu0;
         }
         let hint = (mu0 != 0.0).then_some(mu0);
@@ -716,7 +739,7 @@ pub(super) fn significance(model: &Model, o: &Options, card_path: &str) -> Resul
             fit_capturing_warnings(&m_check, &[(m_check.poi.clone(), mu0)], Some(&best_fit.point))?;
         if !null_fit.converged || !null_fit.warnings.is_empty() {
             for line in &null_logs {
-                if !line.starts_with("WARNING:") {
+                if !line.to_ascii_lowercase().starts_with("warning:") {
                     eprintln!("combine: warning (Significance null fit): {line}");
                 }
             }
@@ -743,6 +766,62 @@ pub(super) fn significance(model: &Model, o: &Options, card_path: &str) -> Resul
 /// Parametric & discrete-profiling `Significance` CLI entry point, dispatching cleanly through
 /// [`run_significance_generic`] over [`ProfileableLikelihood`].
 pub(super) fn wave3_significance(dm: &DiscreteModel, o: &Options) -> Result<(), String> {
+    // Verify primary free and null fits converged honestly (`EXT-29`).
+    {
+        let poi_idx = dm.base.primary_poi()?;
+        let poi_name = dm.base.names[poi_idx].clone();
+        let mu0 = o.signal_for_significance;
+        let mut dm_check = dm.clone();
+        if o.uncapped {
+            if dm_check.base.bounds[poi_idx].0 >= mu0 || dm_check.base.bounds[poi_idx].0 == 0.0 {
+                dm_check.base.bounds[poi_idx].0 = f64::NEG_INFINITY;
+            }
+        } else {
+            if mu0 > dm_check.base.bounds[poi_idx].1 {
+                return Err(format!(
+                    "Significance: --rMax ({}) must be >= --signalForSignificance ({})",
+                    g(dm_check.base.bounds[poi_idx].1, 6),
+                    g(mu0, 6)
+                ));
+            }
+            dm_check.base.bounds[poi_idx].0 = mu0;
+        }
+        if has_floating_discrete(&dm_check) {
+            let free = discrete::fit_discrete(&dm_check, &[], EnvelopeStrategy::Auto, &combine_warn_log)?;
+            let (win_free, _, _) = dm_check.materialize(&free.best_combo)?;
+            check_likelihood_fit_quality(
+                "Significance (free fit)",
+                &free.best_fit,
+                Some(&win_free),
+                false,
+            )?;
+            let null = discrete::fit_discrete(
+                &dm_check,
+                &[(poi_name, mu0)],
+                EnvelopeStrategy::Auto,
+                &combine_warn_log,
+            )?;
+            let (win_null, _, _) = dm_check.materialize(&null.best_combo)?;
+            check_likelihood_fit_quality(
+                "Significance (null fit)",
+                &null.best_fit,
+                Some(&win_null),
+                false,
+            )?;
+        } else {
+            let mat = materialize_locked(&dm_check)?;
+            let free = parametric::fit_parametric(&mat, &[], None, &combine_warn_log)?;
+            check_likelihood_fit_quality("Significance (free fit)", &free, Some(&mat), false)?;
+            let null = parametric::fit_parametric(
+                &mat,
+                &[(poi_name, mu0)],
+                Some(&free.point),
+                &combine_warn_log,
+            )?;
+            check_likelihood_fit_quality("Significance (null fit)", &null, Some(&mat), false)?;
+        }
+    }
+
     let finalize = |mut tree: Tree| -> Result<Tree, String> {
         let def_rows = vec![dm.default_combo()];
         append_wave3_extra_branches(
@@ -770,6 +849,84 @@ pub(super) fn wave3_asymptotic_limits(dm: &DiscreteModel, o: &Options) -> Result
         return asymptotic_from_grid(o, None);
     }
     let plan = AsymptoticPlan::from_options(o)?;
+    let poi_idx = dm.base.primary_poi()?;
+    let poi_name = dm.base.names[poi_idx].clone();
+    let (r_lo, r_hi) = dm.base.bounds[poi_idx];
+    if r_lo.is_nan() || r_hi.is_nan() || r_lo > r_hi {
+        return Err(format!(
+            "AsymptoticLimits: invalid/inverted POI bounds [{}, {}]",
+            g(r_lo, 6),
+            g(r_hi, 6)
+        ));
+    }
+    if o.qtilde && r_hi < 0.0 {
+        return Err(format!(
+            "--rMax ({}) must be >= 0 when qtilde=1",
+            g(r_hi, 6)
+        ));
+    }
+
+    // Verify primary B-only and observed data fits converged honestly (`EXT-29`) without touching
+    // observed data when strictly blinded.
+    if !plan.prefit {
+        if has_floating_discrete(dm) {
+            let b_fit = discrete::fit_discrete(
+                dm,
+                &[(poi_name.clone(), 0.0)],
+                EnvelopeStrategy::Auto,
+                &combine_warn_log,
+            )?;
+            let (win_b, _, _) = dm.materialize(&b_fit.best_combo)?;
+            check_likelihood_fit_quality(
+                "AsymptoticLimits (B-only fit)",
+                &b_fit.best_fit,
+                Some(&win_b),
+                false,
+            )?;
+        } else {
+            let mat = materialize_locked(dm)?;
+            let b_fit = parametric::fit_parametric(
+                &mat,
+                &[(poi_name.clone(), 0.0)],
+                None,
+                &combine_warn_log,
+            )?;
+            check_likelihood_fit_quality("AsymptoticLimits (B-only fit)", &b_fit, Some(&mat), false)?;
+        }
+    }
+    if plan.observed {
+        let mut dm_check = dm.clone();
+        if o.qtilde {
+            dm_check.base.bounds[poi_idx].0 = 0.0;
+        } else if dm_check.base.bounds[poi_idx].0 >= 0.0 {
+            dm_check.base.bounds[poi_idx].0 = f64::NEG_INFINITY;
+        }
+        if has_floating_discrete(&dm_check) {
+            let data_fit = discrete::fit_discrete(
+                &dm_check,
+                &[],
+                EnvelopeStrategy::Auto,
+                &combine_warn_log,
+            )?;
+            let (win_d, _, _) = dm_check.materialize(&data_fit.best_combo)?;
+            check_likelihood_fit_quality(
+                "AsymptoticLimits (data fit)",
+                &data_fit.best_fit,
+                Some(&win_d),
+                false,
+            )?;
+        } else {
+            let mat = materialize_locked(&dm_check)?;
+            let data_fit = parametric::fit_parametric(&mat, &[], None, &combine_warn_log)?;
+            check_likelihood_fit_quality(
+                "AsymptoticLimits (data fit)",
+                &data_fit,
+                Some(&mat),
+                false,
+            )?;
+        }
+    }
+
     let finalize = |mut tree: Tree, n_rows: usize| -> Result<Tree, String> {
         let def_rows = vec![dm.default_combo(); n_rows];
         append_wave3_extra_branches(

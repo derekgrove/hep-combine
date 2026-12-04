@@ -738,6 +738,7 @@ fn ccc_matches_live_combine_oracle_default_fixed_and_grouped() {
         r_max: 5.0,
         fixed_signal_strength: None,
         tolerance: 1e-7,
+        ..CccOptions::default()
     };
     let res = channel_compatibility_check(&model, &opts_default, &quiet).expect("CCC default");
 
@@ -860,6 +861,7 @@ bkg3      lnN  -     -     -     -     -     1.15  -
             r_max: 5.0,
             fixed_signal_strength: None,
             tolerance: 1e-7,
+            ..CccOptions::default()
         },
         &quiet,
     )
@@ -911,7 +913,7 @@ fn exotic_pdfs_analytic_gradients_normalization_and_sampler_closure() {
                 width: 0.4,
             },
             vec![0.2, 1.0, 2.0, 3.0, 5.0],
-            (0.0, 12.0),
+            (-8.0, 12.0),
         ),
         (
             ExoticConstraint::DoubleFermiDirac {
@@ -948,12 +950,12 @@ fn exotic_pdfs_analytic_gradients_normalization_and_sampler_closure() {
             );
         }
 
-        // 2. Exact normalization integral == 1.0
-        let n_steps = 4000usize;
+        // 2. Exact normalization integral == 1.0 (midpoint quadrature avoids jump-boundary bias)
+        let n_steps = 6000usize;
         let h = (int_hi - int_lo) / n_steps as f64;
-        let mut area = 0.5 * (ex.pdf(*int_lo) + ex.pdf(*int_hi));
-        for i in 1..n_steps {
-            area += ex.pdf(int_lo + i as f64 * h);
+        let mut area = 0.0;
+        for i in 0..n_steps {
+            area += ex.pdf(int_lo + (i as f64 + 0.5) * h);
         }
         area *= h;
         assert!(

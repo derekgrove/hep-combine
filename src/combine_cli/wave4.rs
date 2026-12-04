@@ -12,6 +12,7 @@ use crate::fit::fit;
 use crate::model::Model;
 use crate::parametric::{self, ParametricChannel, ParametricFitOptions, ParametricModel};
 use crate::pyfmt::g;
+use crate::toys::{self, ToyMode};
 use crate::workspace::{self, CompileOptions, CompiledWorkspace};
 
 use super::diagnostics::wave3_fit_diagnostics;
@@ -25,7 +26,10 @@ use super::root_out::{
     snapshot_companion_path, write_result,
 };
 use super::toys_gof::wave3_generate_only;
-use super::{check_fit_quality, combine_warn_log};
+use super::{
+    check_fit_quality, check_profile_best_fit, combine_warn_log, fit_capturing_warnings,
+    generated_signal,
+};
 
 /// Combine's runtime defines (`--X-rtd NAME[=value]`) that change nothing this tool computes, on or off: how Combine
 /// evaluates, caches and minimises its likelihood, how it looks for a crossing, and what it prints. A name ending in
@@ -77,9 +81,18 @@ pub(super) fn parse_semantic_rtd_int(raw: &str) -> i32 {
     }
 }
 
-/// Whether a non-semantic runtime define is on, where it changes nothing this tool computes; `None` where it may
-/// change what Combine computes, and the run stops. A define that is 0 is the same to Combine as one that was not
-/// given (`runtimedef::get`), so one that is off without the option is taken off, whatever it is.
+/// Known Combine runtime defines that are off by default in Combine and are accepted ONLY when
+/// explicitly set to `0` (`=0` / `=-0`); enabling them (`!= 0`) is refused.
+const KNOWN_OFF_BY_DEFAULT_DEFINES: [&str; 4] = [
+    "NO_INITIAL_SNAP",
+    "SETPARAMETERS_AFTER_NLL",
+    "PLTSO_FULL_RESCAN",
+    "ADD_DISCRETE_FALLBACK",
+];
+
+/// Whether a non-semantic runtime define is on, where it changes nothing this tool computes; `None` where it is
+/// unknown or may change what Combine computes, and the run stops (`EXT-40`: unknown defines such as `FOO=0`
+/// are rejected loudly instead of silently accepted).
 pub(super) fn runtime_define(name: &str, value: i32) -> Option<bool> {
     let on = value != 0;
     let taken = match name {
@@ -88,13 +101,14 @@ pub(super) fn runtime_define(name: &str, value: i32) -> Option<bool> {
         // (on in Combine, and a number that the toys of methods this tool does not have are made by)
         "TMCSO_AdaptivePseudoAsimov" => false,
         _ => {
-            !on || HARMLESS_DEFINES.iter().any(|h| {
-                if h.ends_with('_') {
-                    name.starts_with(h)
-                } else {
-                    name == *h
-                }
-            })
+            (!on && KNOWN_OFF_BY_DEFAULT_DEFINES.contains(&name))
+                || HARMLESS_DEFINES.iter().any(|h| {
+                    if h.ends_with('_') {
+                        name.starts_with(h)
+                    } else {
+                        name == *h
+                    }
+                })
         }
     };
     taken.then_some(on)
@@ -123,20 +137,36 @@ pub(super) fn parse_proposal_kind(raw: &str) -> Result<ProposalKind, String> {
     }
 }
 
-pub(super) fn parse_ccc_group_spec(raw: &str) -> Result<(String, String), String> {
+pub(super) type CccGroupSpec = (String, String, Option<(f64, f64)>);
+
+pub(super) fn parse_ccc_group_spec(raw: &str) -> Result<CccGroupSpec, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("--group: group specification must not be empty".into());
     }
-    if let Some((name, pat)) = trimmed.split_once('=') {
+    if let Some((name, rhs)) = trimmed.split_once('=') {
         let name = name.trim();
-        let pat = pat.trim();
-        if name.is_empty() || pat.is_empty() {
-            return Err(format!("--group {raw}: expected NAME=PATTERN or PATTERN"));
+        let rhs = rhs.trim();
+        if name.is_empty() || rhs.is_empty() {
+            return Err(format!(
+                "--group {raw}: expected NAME=MIN,MAX, NAME=PATTERN, or PATTERN"
+            ));
         }
-        Ok((name.to_string(), pat.to_string()))
+        // Combine's `--group NAME=MIN,MAX` syntax: match channels containing `NAME` and apply
+        // per-group bounds `[MIN, MAX]` (`EXT-32b`).
+        if let Some((lo_s, hi_s)) = rhs.split_once(',') {
+            if let (Ok(lo), Ok(hi)) = (lo_s.trim().parse::<f64>(), hi_s.trim().parse::<f64>()) {
+                if !(lo.is_finite() && hi.is_finite() && lo < hi) {
+                    return Err(format!(
+                        "--group {raw}: invalid per-group range [{lo}, {hi}] (require finite min < max)"
+                    ));
+                }
+                return Ok((name.to_string(), name.to_string(), Some((lo, hi))));
+            }
+        }
+        Ok((name.to_string(), rhs.to_string(), None))
     } else {
-        Ok((trimmed.to_string(), trimmed.to_string()))
+        Ok((trimmed.to_string(), trimmed.to_string(), None))
     }
 }
 
@@ -145,6 +175,35 @@ fn effective_poi_bounds(model: &Model, default_lo: f64, default_hi: f64) -> (f64
     let r_min = if lo.is_finite() { lo } else { default_lo };
     let r_max = if hi.is_finite() { hi } else { default_hi };
     (r_min, r_max)
+}
+
+/// Whether the user explicitly fixed the upper bound of the primary POI via `--rMax` or
+/// `--setParameterRanges` (in which case Combine's Bayesian `rMax` auto-doubling is disabled).
+fn poi_rmax_explicit(model: &Model, o: &Options) -> bool {
+    if o.r_max.is_some() {
+        return true;
+    }
+    o.ranges.iter().any(|(k, _, _)| {
+        if k == &model.poi {
+            return true;
+        }
+        if let Some(inner) = k.strip_prefix("rgx{").and_then(|s| s.strip_suffix('}')) {
+            return regex::Regex::new(inner).is_ok_and(|re| re.is_match(&model.poi));
+        }
+        crate::datacard::matches(k, &model.poi)
+    })
+}
+
+/// Maximum number of Combine-style `rMax *= 2` auto-extensions when the Bayesian upper limit
+/// exceeds `0.5 * rMax` (`EXT-31a`).
+const MAX_BAYESIAN_RMAX_DOUBLINGS: usize = 6;
+
+fn bayesian_check_model(model: &Model, r_min: f64, r_max: f64) -> Model {
+    let mut m = model.clone();
+    let poi_idx = m.primary_poi();
+    m.bounds[poi_idx] = (r_min, r_max);
+    m.initial[poi_idx] = m.initial[poi_idx].clamp(r_min, r_max);
+    m
 }
 
 /// Binned `BayesianSimple` CLI entry point.
@@ -161,7 +220,19 @@ pub(super) fn bayesian_simple_method(
     }
     let prior = parse_prior_kind(&o.prior)?;
     let (r_min, r_max) = effective_poi_bounds(model, 0.0, 20.0);
-    let opts = BayesianOptions {
+    if !(r_min.is_finite() && r_max.is_finite() && r_min < r_max) {
+        return Err(format!(
+            "BayesianSimple: invalid POI range [{}, {}] (require finite r_min < r_max)",
+            g(r_min, 6),
+            g(r_max, 6)
+        ));
+    }
+    // Check primary fit quality honestly before marginalizing (`EXT-29`).
+    let m_check = bayesian_check_model(model, r_min, r_max);
+    let _ = check_profile_best_fit("BayesianSimple", &m_check, None)?;
+
+    let r_max_explicit = poi_rmax_explicit(model, o);
+    let mut opts = BayesianOptions {
         cl: o.cl,
         r_min,
         r_max,
@@ -169,7 +240,25 @@ pub(super) fn bayesian_simple_method(
         interval: IntervalKind::UpperLimit,
         ..BayesianOptions::default()
     };
-    let res = bayesian::bayesian_simple(model, &opts, &crate::quiet)?;
+    let mut res = bayesian::bayesian_simple(model, &opts, &combine_warn_log)?;
+    // Combine auto-doubling loop (`EXT-31a`): when `--rMax` is not explicitly locked and the
+    // upper limit exceeds `0.5 * rMax`, double `rMax` so the posterior tail is not truncated.
+    if !r_max_explicit && opts.r_max > 0.0 {
+        for _ in 0..MAX_BAYESIAN_RMAX_DOUBLINGS {
+            if res.upper <= 0.5 * opts.r_max {
+                break;
+            }
+            let next_r_max = opts.r_max * 2.0;
+            eprintln!(
+                "combine: note (BayesianSimple): limit {} > 0.5 * rMax ({}); extending rMax to {}",
+                g(res.upper, 6),
+                g(opts.r_max, 6),
+                g(next_r_max, 6)
+            );
+            opts.r_max = next_r_max;
+            res = bayesian::bayesian_simple(model, &opts, &combine_warn_log)?;
+        }
+    }
     println!("\n -- BayesianSimple ( {} ) --", res.prior.as_str());
     println!(
         "Limit: {} < {} @ {:.1}% CL",
@@ -207,6 +296,34 @@ pub(super) fn bayesian_simple_method(
     Ok(())
 }
 
+fn run_bayesian_toy_mc_with_doubling(
+    model: &Model,
+    opts: &mut BayesianOptions,
+    r_max_explicit: bool,
+    log_extensions: bool,
+) -> Result<bayesian::BayesianResult, String> {
+    let mut res = bayesian::bayesian_toy_mc(model, opts, &combine_warn_log)?;
+    if !r_max_explicit && opts.r_max > 0.0 {
+        for _ in 0..MAX_BAYESIAN_RMAX_DOUBLINGS {
+            if res.upper <= 0.5 * opts.r_max {
+                break;
+            }
+            let next_r_max = opts.r_max * 2.0;
+            if log_extensions {
+                eprintln!(
+                    "combine: note (BayesianToyMC): limit {} > 0.5 * rMax ({}); extending rMax to {}",
+                    g(res.upper, 6),
+                    g(opts.r_max, 6),
+                    g(next_r_max, 6)
+                );
+            }
+            opts.r_max = next_r_max;
+            res = bayesian::bayesian_toy_mc(model, opts, &combine_warn_log)?;
+        }
+    }
+    Ok(res)
+}
+
 /// Binned `BayesianToyMC` CLI entry point.
 pub(super) fn bayesian_toy_mc_method(
     model: &Model,
@@ -221,50 +338,118 @@ pub(super) fn bayesian_toy_mc_method(
     }
     let prior = parse_prior_kind(&o.prior)?;
     let (r_min, r_max) = effective_poi_bounds(model, 0.0, 20.0);
+    if !(r_min.is_finite() && r_max.is_finite() && r_min < r_max) {
+        return Err(format!(
+            "BayesianToyMC: invalid POI range [{}, {}] (require finite r_min < r_max)",
+            g(r_min, 6),
+            g(r_max, 6)
+        ));
+    }
+    // Check primary fit quality honestly (`EXT-29`).
+    let m_check = bayesian_check_model(model, r_min, r_max);
+    let _ = check_profile_best_fit("BayesianToyMC", &m_check, None)?;
+
+    let r_max_explicit = poi_rmax_explicit(model, o);
     let defaults = BayesianOptions::default();
-    let n_toys = if o.toys > 0 && o.toys_file.is_none() {
-        o.toys as usize
-    } else {
-        defaults.n_toys
-    };
+    // Combine contract (`EXT-31b`): `-i` / `--iterations` controls the number of nuisance MC draws
+    // per integration (`opts.n_toys`), whereas `-t N` generates `N` independent toy datasets.
+    let n_draws = o.iterations.unwrap_or(defaults.n_toys);
     let n_tries = o.tries.unwrap_or(defaults.n_tries);
-    let opts = BayesianOptions {
+    let base_opts = BayesianOptions {
         cl: o.cl,
         r_min,
         r_max,
         prior,
         interval: IntervalKind::UpperLimit,
-        n_toys,
+        n_toys: n_draws,
         n_tries,
         seed: o.seed as u64,
         ..defaults
     };
-    let res = bayesian::bayesian_toy_mc(model, &opts, &crate::quiet)?;
-    println!("\n -- BayesianToyMC ( {} ) --", res.prior.as_str());
-    println!(
-        "Limit: {} < {} +/- {} @ {:.1}% CL",
-        res.poi,
-        g(res.upper, 6),
-        g(res.limit_err, 5),
-        100.0 * res.cl
-    );
-    println!(
-        "Posterior summary: mean = {}, median = {}, std = {} ({} toys, {} tries)",
-        g(res.posterior_mean, 6),
-        g(res.posterior_median, 6),
-        g(res.posterior_std, 6),
-        opts.n_toys,
-        opts.n_tries
-    );
-    let toy = active_i_toy(o);
+
     let root_path = file_name(o, "BayesianToyMC");
-    let tree = finalize_limit_tree(
-        limit_tree(&[(res.upper, res.limit_err, toy, -1.0)], mh(o), o.seed),
-        model,
-        o,
-        None,
-    )?;
-    write_result(&root_path, tree)?;
+    if o.toys > 0 && o.toys_file.is_none() {
+        let r_gen = generated_signal(model, o);
+        let toy_mode = if o.toys_frequentist {
+            ToyMode::Frequentist
+        } else if o.toys_no_systematics {
+            ToyMode::NoSystematics
+        } else {
+            ToyMode::PriorPredictive
+        };
+        let generated = toys::generate_toys(model, o.toys as usize, r_gen, toy_mode, o.seed as u64)?;
+        let mut rows = Vec::with_capacity(generated.len());
+        let mut sum_upper = 0.0;
+        let mut n_failed = 0usize;
+        for (idx, toy_data) in generated.iter().enumerate() {
+            let toy_model = toy_data.to_model(model);
+            let mut toy_opts = base_opts.clone();
+            toy_opts.seed = (o.seed as u64)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(((idx as u64) + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+            match run_bayesian_toy_mc_with_doubling(&toy_model, &mut toy_opts, r_max_explicit, false)
+            {
+                Ok(res) if res.upper.is_finite() => {
+                    sum_upper += res.upper;
+                    rows.push((res.upper, res.limit_err, (idx as i32) + 1, -1.0f32));
+                }
+                _ => {
+                    n_failed += 1;
+                }
+            }
+        }
+        if n_failed > 0 {
+            eprintln!(
+                "combine: warning (BayesianToyMC): {} of {} toy dataset(s) failed to produce a finite limit",
+                n_failed,
+                generated.len()
+            );
+        }
+        if rows.is_empty() {
+            return Err("BayesianToyMC: all toy datasets failed to produce a finite limit".into());
+        }
+        let mean_upper = sum_upper / rows.len() as f64;
+        println!("\n -- BayesianToyMC ( {} ) --", prior.as_str());
+        println!(
+            "Toys: {} dataset(s); mean limit {} < {} @ {:.1}% CL ({} nuisance draws, {} tries)",
+            rows.len(),
+            model.poi,
+            g(mean_upper, 6),
+            100.0 * o.cl,
+            n_draws,
+            n_tries
+        );
+        let tree = finalize_limit_tree(limit_tree(&rows, mh(o), o.seed), model, o, None)?;
+        write_result(&root_path, tree)?;
+    } else {
+        let mut opts = base_opts;
+        let res = run_bayesian_toy_mc_with_doubling(model, &mut opts, r_max_explicit, true)?;
+        println!("\n -- BayesianToyMC ( {} ) --", res.prior.as_str());
+        println!(
+            "Limit: {} < {} +/- {} @ {:.1}% CL",
+            res.poi,
+            g(res.upper, 6),
+            g(res.limit_err, 5),
+            100.0 * res.cl
+        );
+        println!(
+            "Posterior summary: mean = {}, median = {}, std = {} ({} draws, {} tries)",
+            g(res.posterior_mean, 6),
+            g(res.posterior_median, 6),
+            g(res.posterior_std, 6),
+            opts.n_toys,
+            opts.n_tries
+        );
+        let toy = active_i_toy(o);
+        let tree = finalize_limit_tree(
+            limit_tree(&[(res.upper, res.limit_err, toy, -1.0)], mh(o), o.seed),
+            model,
+            o,
+            None,
+        )?;
+        write_result(&root_path, tree)?;
+    }
+
     if o.save_workspace {
         let best_fit = fit(model, &[], None, &crate::quiet).ok();
         save_workspace_snapshot(
@@ -294,6 +479,51 @@ pub(super) fn markov_chain_mc_method(
     let prior = parse_prior_kind(&o.prior)?;
     let proposal = parse_proposal_kind(&o.proposal)?;
     let (r_min, r_max) = effective_poi_bounds(model, 0.0, 20.0);
+    if !(r_min.is_finite() && r_max.is_finite() && r_min < r_max) {
+        return Err(format!(
+            "MarkovChainMC: invalid POI range [{}, {}] (require finite r_min < r_max)",
+            g(r_min, 6),
+            g(r_max, 6)
+        ));
+    }
+    // Honest CLI contract notes for `--tries` and `--proposal ortho` (`EXT-31c`).
+    if let Some(n_tries) = o.tries {
+        eprintln!(
+            "combine: note (MarkovChainMC): --tries {n_tries} runs {n_tries} parallel MCMC chain(s) for split-Rhat/ESS diagnostics"
+        );
+    }
+    if o.proposal.eq_ignore_ascii_case("ortho") {
+        eprintln!(
+            "combine: note (MarkovChainMC): --proposal ortho uses Hessian-preconditioned Metropolis-Hastings (instead of Combine's RooStats TestProposal)"
+        );
+    }
+
+    // Check primary fit quality (`EXT-29`). When the NLL is finite but the fit fails to converge
+    // (e.g. pathological cliff), abort immediately. When the NLL is non-finite across the domain
+    // (e.g. zero posterior on a negative r range), proceed to run the sampler so exact `split-Rhat
+    // = NaN, ESS = 0, accept = 0.000` diagnostics are reported before failing.
+    let m_check = bayesian_check_model(model, r_min, r_max);
+    let poi_idx = m_check.primary_poi();
+    let (lo_c, hi_c) = m_check.bounds[poi_idx];
+    let (mut best_fit, mut best_logs) = fit_capturing_warnings(&m_check, &[], None)?;
+    let start0 = m_check.with_value(&m_check.initial, &m_check.poi, 0.0_f64.clamp(lo_c, hi_c));
+    let (alt0, alt0_logs) = fit_capturing_warnings(&m_check, &[], Some(&start0))?;
+    if alt0.nll.is_finite() && (!best_fit.nll.is_finite() || alt0.nll < best_fit.nll) {
+        best_fit = alt0;
+        best_logs = alt0_logs;
+    }
+    let posterior_finite = best_fit.nll.is_finite();
+    if posterior_finite {
+        if !best_fit.converged || !best_fit.warnings.is_empty() {
+            for line in &best_logs {
+                if !line.to_ascii_lowercase().starts_with("warning:") {
+                    eprintln!("combine: warning (MarkovChainMC): {line}");
+                }
+            }
+        }
+        check_fit_quality("MarkovChainMC", &best_fit, Some(&m_check), false)?;
+    }
+
     let defaults = McmcOptions::default();
     let opts = McmcOptions {
         cl: o.cl,
@@ -308,16 +538,45 @@ pub(super) fn markov_chain_mc_method(
         seed: o.seed as u64,
         ..defaults
     };
-    let res = bayesian::markov_chain_mc(model, &opts, &crate::quiet)?;
+    let res = bayesian::markov_chain_mc(model, &opts, &combine_warn_log)?;
+
+    // Sampler quality gate (`EXT-29`): refuse to emit a bogus limit when chains fail to mix,
+    // accept zero proposals, have non-finite/elevated split-Rhat, low ESS, or zero posterior.
+    let min_ess_req = 100.0 * (res.n_chains as f64);
+    let accept_bad = !(res.acceptance_rate > 0.0 && res.acceptance_rate.is_finite());
+    let rhat_bad = !res.split_rhat.is_finite()
+        || !res.max_split_rhat.is_finite()
+        || res.split_rhat > 1.01
+        || res.max_split_rhat > 1.01;
+    let ess_bad = !res.ess.is_finite()
+        || !res.min_ess.is_finite()
+        || res.ess < min_ess_req
+        || res.min_ess < min_ess_req;
+    let upper_bad = !res.upper.is_finite();
+    if !posterior_finite || accept_bad || rhat_bad || ess_bad || upper_bad {
+        let msg = format!(
+            "MarkovChainMC sampler quality check failed (split-Rhat = {}, max-Rhat = {}, ESS = {}, min-ESS = {}, accept = {:.3}, posterior_finite = {})",
+            g(res.split_rhat, 5),
+            g(res.max_split_rhat, 5),
+            g(res.ess, 5),
+            g(res.min_ess, 5),
+            res.acceptance_rate,
+            posterior_finite
+        );
+        eprintln!("combine: warning: {msg}");
+        return Err(msg);
+    }
+
     println!(
         "\n -- MarkovChainMC ( {}, {} ) --",
         res.proposal.as_str(),
         res.prior.as_str()
     );
     println!(
-        "Limit: {} < {} @ {:.1}% CL",
+        "Limit: {} < {} +/- {} @ {:.1}% CL",
         res.poi,
         g(res.upper, 6),
+        g(res.limit_err, 5),
         100.0 * res.cl
     );
     println!(
@@ -332,7 +591,7 @@ pub(super) fn markov_chain_mc_method(
     let toy = active_i_toy(o);
     let root_path = file_name(o, "MarkovChainMC");
     let tree = finalize_limit_tree(
-        limit_tree(&[(res.upper, 0.0, toy, -1.0)], mh(o), o.seed),
+        limit_tree(&[(res.upper, res.limit_err, toy, -1.0)], mh(o), o.seed),
         model,
         o,
         None,
@@ -366,25 +625,24 @@ pub(super) fn channel_compatibility_check_method(
     o: &Options,
     card_path: &str,
 ) -> Result<(), String> {
-    let groups: Vec<(String, String)> = o
-        .ccc_groups
-        .iter()
-        .map(|s| parse_ccc_group_spec(s))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut groups: Vec<(String, String)> = Vec::with_capacity(o.ccc_groups.len());
+    let mut group_ranges: Vec<(String, f64, f64)> = Vec::new();
+    for s in &o.ccc_groups {
+        let (name, pat, range) = parse_ccc_group_spec(s)?;
+        if let Some((lo, hi)) = range {
+            group_ranges.push((name.clone(), lo, hi));
+        }
+        groups.push((name, pat));
+    }
+    // Default per-channel POI bounds to the model's own POI range (e.g. `[0, 20]` for datacards,
+    // matching Combine, unless `--rMin` / `--rMax` / `--setParameterRanges` were specified; `EXT-32a`).
     let poi_idx = model.primary_poi();
-    let poi_range_explicit = o.r_min.is_some()
-        || o.ranges
-            .iter()
-            .any(|(k, _, _)| k == &model.poi || k.contains('*') || k.starts_with("rgx{"));
     let (lo, hi) = model.bounds[poi_idx];
-    let r_min = if poi_range_explicit && lo.is_finite() {
-        lo
-    } else {
-        -20.0
-    };
+    let r_min = if lo.is_finite() { lo } else { 0.0 };
     let r_max = if hi.is_finite() { hi } else { 20.0 };
     let opts = CccOptions {
         groups,
+        group_ranges,
         r_min,
         r_max,
         fixed_signal_strength: o.fixed_signal,
@@ -392,6 +650,12 @@ pub(super) fn channel_compatibility_check_method(
     };
     let res = ccc::channel_compatibility_check(model, &opts, &combine_warn_log)?;
     check_fit_quality("ChannelCompatibilityCheck", &res.nominal_fit, Some(model), false)?;
+    check_fit_quality(
+        "ChannelCompatibilityCheck (alternate fit)",
+        &res.alternate_fit,
+        None,
+        false,
+    )?;
     println!("\n{}", res.summary_table());
     let toy = active_i_toy(o);
     let root_path = file_name(o, "ChannelCompatibilityCheck");
@@ -725,11 +989,14 @@ fn compile_wave3_input(
     let ws_name = (!o.workspace_name.is_empty()).then_some(o.workspace_name.as_str());
     let mut compiled = match kind {
         InputKind::Workspace => {
-            workspace::load_and_compile(path, ws_name, &compile_opts, &crate::quiet)?
+            workspace::load_and_compile(path, ws_name, &compile_opts, &combine_warn_log)?
         }
-        InputKind::ParametricDatacard => {
-            workspace::compile_parametric_datacard(path, &mass_text(o), &compile_opts, &crate::quiet)?
-        }
+        InputKind::ParametricDatacard => workspace::compile_parametric_datacard(
+            path,
+            &mass_text(o),
+            &compile_opts,
+            &combine_warn_log,
+        )?,
         InputKind::Binned | InputKind::BinnedJson(_) => unreachable!(),
     };
     ensure_primary_poi(&mut compiled.model);

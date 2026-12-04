@@ -296,8 +296,10 @@ fn q003_asymptotic_pmu_strict_vs_safe() {
         "safe Pmu quantiles must be non-decreasing: {lim_safe:?}"
     );
 
-    // At 90% CL (`--cl 0.9`), strict reproduces Combine's inverted -2sigma > -1sigma, while safe
-    // produces exact 0.0 at -2sigma and strictly non-decreasing bands!
+    // At 90% CL (`--cl 0.9`), strict reproduces Combine's `AsymptoticLimits.cc:436-437` upward
+    // sequential search (`-2sigma` squared onto the positive branch at ~0.567 and `-1sigma`
+    // clamped upward at that previous limit, `REV-STAT-03`), while safe produces exact 0.0 at
+    // -2sigma and exact ~0.228 at -1sigma!
     run_ok(
         &dir,
         &[
@@ -321,8 +323,10 @@ fn q003_asymptotic_pmu_strict_vs_safe() {
         "limit",
     );
     assert!(
-        lim90_strict[0] > lim90_strict[1],
-        "strict 90% Pmu reproduces Combine squared-negative-s_q inversion: {lim90_strict:?}"
+        lim90_strict[0] > 0.5
+            && (lim90_strict[0] - lim90_strict[1]).abs() < 1e-6
+            && lim90_strict.windows(2).all(|w| w[0] <= w[1] + 1e-9),
+        "strict 90% Pmu reproduces Combine sequential upward search (16% clamped to 2.5% ~0.567): {lim90_strict:?}"
     );
 
     run_ok(
