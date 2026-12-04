@@ -1,0 +1,15 @@
+imax 1
+jmax 1
+kmax 3
+------------
+bin ch1
+observation 12
+------------
+bin      ch1   ch1
+process  sig   bkg
+process  0     1
+rate     4.0   9.0
+------------
+ssys lnN 1.10  -
+basym lnN -    0.75/1.40
+bhilo lnN -    1.20/1.10

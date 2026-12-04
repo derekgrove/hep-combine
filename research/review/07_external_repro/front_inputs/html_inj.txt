@@ -1,0 +1,15 @@
+imax 2
+jmax 1
+kmax *
+---
+bin ch</script><script>document.title='PWN1'</script> b2<!--"'\
+observation 10 7
+---
+bin ch</script><script>document.title='PWN1'</script> ch</script><script>document.title='PWN1'</script> b2<!--"'\ b2<!--"'\
+process sig<img/src=x/onerror=document.documentElement.setAttribute('data-pwn','P2')> bkg]]>&amp;  sig<img/src=x/onerror=document.documentElement.setAttribute('data-pwn','P2')> bkg]]>&amp; 
+process 0 1 0 1
+rate 2 8 1 6
+---
+n<svg/onload=document.documentElement.setAttribute('data-pwn3','P3')> lnN 1.1 1.05 1.1 1.05
+javascript:alert(1) lnN - 1.2 - 1.2
+grp<script>x</script> group = n<svg/onload=document.documentElement.setAttribute('data-pwn3','P3')> javascript:alert(1)

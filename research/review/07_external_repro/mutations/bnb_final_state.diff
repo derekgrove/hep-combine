@@ -1,0 +1,20 @@
+--- b58cd41/src/discrete.rs	2026-12-03 18:06:06
++++ mutated/src/discrete.rs	2026-12-03 20:05:55
+@@ -2134,7 +2134,7 @@
+     );
+     if default_eval.penalized_nll.is_finite()
+         && default_lb.is_finite()
+-        && default_lb > default_eval.penalized_nll + default_margin
++        && default_lb > default_eval.penalized_nll + default_margin && std::env::var("BNB_MUT_NOOP").is_ok() // bnb MUTATION (ii)
+     {
+         let warn = format!(
+             "BranchAndBound detected lower-bound violation on default combo {:?} (lower_bound={:.6} > achieved={:.6} + margin={:.3e}); falling back to Exhaustive",
+@@ -2209,7 +2209,7 @@
+             );
+             if ev.penalized_nll.is_finite()
+                 && lower_bound.is_finite()
+-                && lower_bound > ev.penalized_nll + leaf_margin
++                && lower_bound > ev.penalized_nll + leaf_margin && std::env::var("BNB_MUT_NOOP").is_ok() // bnb MUTATION (ii)
+             {
+                 st.violation = Some((combo.to_vec(), lower_bound, ev.penalized_nll, leaf_margin));
+                 return Ok(());

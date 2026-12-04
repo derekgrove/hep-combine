@@ -1,0 +1,17 @@
+imax 2  number of channels
+jmax 2  number of backgrounds
+kmax 4  number of nuisance parameters
+----------------------------------------------------------------------------------------------------
+bin           a      b    
+observation   12     3    
+----------------------------------------------------------------------------------------------------
+bin                a     a           a     b     b     b   
+process            sig   bkg         fake  sig   bkg   fake
+process            0     1           2     0     1     2   
+rate               2     10          0     1.5   2     0   
+----------------------------------------------------------------------------------------------------
+sym_edge  lnN      -     0.995       -     -     -     -   
+asym_mixed  lnN    -     0.99/1.004  -     -     -     -   
+fake_stat  gmN  0  -     -           0.8   -     -     0.5 
+lumi  lnN          1.02  -           -     1.02  -     -   
+grp group = lumi

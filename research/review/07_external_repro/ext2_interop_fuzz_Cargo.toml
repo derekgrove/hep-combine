@@ -1,0 +1,9 @@
+[package]
+name = "ext2_interop_fuzz"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+combine-fit = { path = "/private/tmp/claude-501/s/838206675021/scratchpad/r2/cf", default-features = false }
+hep-root = "0.4"
+[profile.release]
+debug = 1

@@ -1,0 +1,44 @@
+## B1_boundcorr: exact MLE (scipy) r=4.8440636175e+00, R=0.0000000000e+00
+   gradient r=-7.1263e-07, R=+4.9034e+01 | held at bound: ['R']
+   exact Hessian eigenvalues [ 1.16269921 14.43850504]
+   sigma (inverse of FREE block, held removed): r=4.078259e-01
+   sigma (inverse of FULL Hessian): r=7.557647e-01, R=5.984535e-01
+## B2_r_on_bound: exact MLE (scipy) r=0.0000000000e+00
+   gradient r=+4.0000e+00 | held at bound: ['r']
+   exact Hessian eigenvalues [3.2]
+   sigma (inverse of FREE block, held removed): 
+   sigma (inverse of FULL Hessian): r=5.590170e-01
+## B3_multi: exact MLE (scipy) r=4.8441785643e+00, R=0.0000000000e+00, R0=0.0000000000e+00, R1=0.0000000000e+00, R3=9.9919649368e-01
+   gradient r=-1.3015e-05, R=+4.9035e+01, R0=+1.0000e+00, R1=+1.0000e+00, R3=-8.6949e-08 | held at bound: ['R', 'R0', 'R1']
+   exact Hessian eigenvalues [  0.           0.           1.1615996   14.43719473 401.08325833]
+   sigma (inverse of FREE block, held removed): r=4.078912e-01, R3=4.994049e-02
+   full Hessian singular
+## B4_flat: exact MLE (scipy) r=4.0000001580e+00, R1=6.3245540289e-01, R2=6.3245540289e-01
+   gradient r=-6.0680e-07, R1=-1.5838e-06, R2=-1.5838e-06 | held at bound: []
+   exact Hessian eigenvalues [2.50427180e-06 2.04453177e+00 2.44554598e+01]
+   sigma (inverse of FREE block, held removed): r=6.324556e-01, R1=4.468321e+02, R2=4.468321e+02
+   sigma (inverse of FULL Hessian): r=6.324556e-01, R1=4.468321e+02, R2=4.468321e+02
+   correlations (full): r/R1=-0.000448, r/R2=-0.000448, R1/R2=-0.999999
+## N1_twoscales: exact MLE (scipy) r=1.0000000000e+00, Rs=1.6547868438e-08, Rl=1.0088677576e+12
+   gradient r=+0.0000e+00, Rs=+9.3957e+14, Rl=+8.7898e-03 | held at bound: []
+   exact Hessian eigenvalues [9.82497637e-13 1.00000000e+01 3.65187481e+21]
+   sigma (inverse of FREE block, held removed): r=3.162278e-01, Rs=1.654787e-11, Rl=1.008868e+06
+   sigma (inverse of FULL Hessian): r=3.162278e-01, Rs=1.654787e-11, Rl=1.008868e+06
+   correlations (full): r/Rs=+0.000000, r/Rl=+0.000000, Rs/Rl=+0.000000
+## N2_tinyrange: exact MLE (scipy) r=1.0000000000e+00, Rt=9.0000000000e-07
+   gradient r=+0.0000e+00, Rt=+8.8889e+11 | held at bound: []
+   exact Hessian eigenvalues [1.0000000e+01 1.2345679e+18]
+   sigma (inverse of FREE block, held removed): r=3.162278e-01, Rt=9.000000e-10
+   sigma (inverse of FULL Hessian): r=3.162278e-01, Rt=9.000000e-10
+## N3_corrscales: exact MLE (scipy) r=1.0000000000e+00, Rs=1.0000000751e-06, Rb=1.0000000751e+06
+   gradient r=+0.0000e+00, Rs=+7.5824e+01, Rb=+7.5824e-11 | held at bound: []
+   exact Hessian eigenvalues [1.98039186e-11 1.00000000e+01 5.09999923e+14]
+   sigma (inverse of FREE block, held removed): r=3.162278e-01, Rs=2.247111e-07, Rb=2.247111e+05
+   sigma (inverse of FULL Hessian): r=3.162278e-01, Rs=2.247111e-07, Rb=2.247111e+05
+   correlations (full): r/Rs=+0.000000, r/Rb=+0.000000, Rs/Rb=-0.980392
+## N4_corrscales2: exact MLE (scipy) r=1.0000000000e+00, Rs=1.0000001700e-09, Rb=1.0000001700e+09
+   gradient r=+0.0000e+00, Rs=+1.7007e+06, Rb=+1.7007e-12 | held at bound: []
+   exact Hessian eigenvalues [7.99679984e-18 1.00000000e+01 5.00399830e+21]
+   sigma (inverse of FREE block, held removed): r=3.162278e-01, Rs=3.536241e-10, Rb=3.536241e+08
+   sigma (inverse of FULL Hessian): r=3.162278e-01, Rs=3.536241e-10, Rb=3.536241e+08
+   correlations (full): r/Rs=+0.000000, r/Rb=+0.000000, Rs/Rb=-0.999201

@@ -1,0 +1,11 @@
+imax 3
+jmax 1
+kmax 2
+bin chA chB chC
+observation 22 19 30
+bin chA chA chB chB chC chC
+process sig bkg sig bkg sig bkg
+process 0 1 0 1 0 1
+rate 5 10 6 12 0.01 25
+lumi lnN 1.05 1.05 1.05 1.05 1.05 1.05
+bkgall lnN - 1.10 - 1.10 - 1.10

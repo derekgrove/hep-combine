@@ -1,0 +1,21 @@
+Fri Dec  4 01:42:53 UTC 2026
+/usr/bin/bash: line 3: 78557 Killed                  combine -M GoodnessOfFit g1.root --algo AD -t 100 -s 11 -n .g1ADtoys > gof_g1ADtoys.log 2>&1
+rc=137
+Fri Dec  4 01:43:12 UTC 2026
+Generate toy 1/100
+
+ *** Break *** segmentation violation
+Traceback (most recent call last):
+  File "<string>", line 3, in <module>
+  File "/cvmfs/cms.cern.ch/el9_amd64_gcc12/external/py3-uproot/5.3.3-090d464d9d84bc5c4d4faf1753ccef3c/lib/python3.9/site-packages/uproot/reading.py", line 2116, in __getitem__
+    return self.key(where).get()
+  File "/cvmfs/cms.cern.ch/el9_amd64_gcc12/external/py3-uproot/5.3.3-090d464d9d84bc5c4d4faf1753ccef3c/lib/python3.9/site-packages/uproot/reading.py", line 2064, in key
+    raise uproot.KeyInFileError(
+uproot.exceptions.KeyInFileError: not found: 'limit' (with any cycle number)
+
+    Available keys: (none!)
+
+in file higgsCombine.g1ADtoys.GoodnessOfFit.mH120.11.root
+### crash-tolerant batches: loop combine -M GoodnessOfFit g1.root --algo AD -t 3 -s <101..> -n .g1ADt for 780 s; failed (segfault) runs discarded
+runs ok=56 failed=19
+ntoys 168 mean 0.6303113822026977 n>=4.75496 0 quantiles16/50/84 [0.15886937 0.41166656 1.04397301]

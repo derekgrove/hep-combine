@@ -1,0 +1,65 @@
+######## FE g1KS
+rc=0
+Best fit test statistic: 0.0574361
+  channel A                   : KS = 0.0574361 (n_obs = 487, n_exp = 484.968)
+######## FE g1AD
+rc=0
+Best fit test statistic: 4.76581
+  channel A                   : AD = 4.76581 (n_obs = 487, n_exp = 484.968)
+######## FE g2KS
+rc=0
+Best fit test statistic: 0.109289
+  channel A                   : KS = 0.0574711 (n_obs = 487, n_exp = 481.685)
+  channel B                   : KS = 0.0230283 (n_obs = 191, n_exp = 191.631)
+  channel C                   : KS = 0.02879 (n_obs = 520, n_exp = 523.582)
+######## FE g2AD
+rc=0
+Best fit test statistic: 5.89516
+  channel A                   : AD = 4.76921 (n_obs = 487, n_exp = 481.685)
+  channel B                   : AD = 0.213339 (n_obs = 191, n_exp = 191.631)
+  channel C                   : AD = 0.91261 (n_obs = 520, n_exp = 523.582)
+######## FE g3KS
+rc=0
+Best fit test statistic: 0.233627
+  channel A                   : KS = 0.0574372 (n_obs = 487, n_exp = 484.871)
+  channel L                   : KS = 0.17619 (n_obs = 6, n_exp = 6.12489)
+######## FE g3AD
+rc=0
+Best fit test statistic: 5.0196
+  channel A                   : AD = 4.76591 (n_obs = 487, n_exp = 484.871)
+  channel L                   : AD = 0.25369 (n_obs = 6, n_exp = 6.12489)
+######## FE g5KS
+rc=0
+Best fit test statistic: 0.057397
+  channel O                   : KS = 0 (n_obs = 57, n_exp = 52.3511)
+  channel A                   : KS = 0.057397 (n_obs = 487, n_exp = 488.594)
+######## FE g5AD
+rc=0
+Best fit test statistic: 4.76201
+  channel O                   : AD = 0 (n_obs = 57, n_exp = 52.3511)
+  channel A                   : AD = 4.76201 (n_obs = 487, n_exp = 488.594)
+######## FE g6KS
+rc=0
+Best fit test statistic: 0.0804709
+  channel A                   : KS = 0.0574551 (n_obs = 487, n_exp = 483.19)
+  channel B                   : KS = 0.0230158 (n_obs = 191, n_exp = 192.297)
+  channel E                   : empty (0 events)
+######## FE g6AD
+rc=0
+Best fit test statistic: 4.98068
+  channel A                   : AD = 4.76765 (n_obs = 487, n_exp = 483.19)
+  channel B                   : AD = 0.213022 (n_obs = 191, n_exp = 192.297)
+  channel E                   : empty (0 events)
+# frozen (--fixedSignalStrength 1 --freezeParameters allConstrainedNuisances) vs ext2_diag_gofref.py
+g2KS: Best fit test statistic: 0.14631 channel A : KS = 0.0835113 (n_obs = 487, n_exp = 503) channel B : KS = 0.0228991 (n_obs = 191, n_exp = 198) channel C : KS = 0.0398994 (n_obs = 520, n_exp = 535) 
+g2AD: Best fit test statistic: 12.2967 channel A : AD = 10.2657 (n_obs = 487, n_exp = 503) channel B : AD = 0.221591 (n_obs = 191, n_exp = 198) channel C : AD = 1.80936 (n_obs = 520, n_exp = 535) 
+g3KS: Best fit test statistic: 0.288639 channel A : KS = 0.0835113 (n_obs = 487, n_exp = 503) channel L : KS = 0.205128 (n_obs = 6, n_exp = 7.8) 
+g3AD: Best fit test statistic: 10.7553 channel A : AD = 10.2657 (n_obs = 487, n_exp = 503) channel L : AD = 0.48957 (n_obs = 6, n_exp = 7.8) 
+g5KS: Best fit test statistic: 0.0835113 channel O : KS = 0 (n_obs = 57, n_exp = 54) channel A : KS = 0.0835113 (n_obs = 487, n_exp = 503) 
+g5AD: Best fit test statistic: 10.2657 channel O : AD = 0 (n_obs = 57, n_exp = 54) channel A : AD = 10.2657 (n_obs = 487, n_exp = 503) 
+# fe_g2KSfix: Best fit test statistic: 0.113481 channel A : KS = 0.0637989 (n_obs = 487, n_exp = 489.789) channel B : KS = 0.0193254 (n_obs = 191, n_exp = 192.392) channel C : KS = 0.030357 (n_obs = 520, n_exp = 520.198) 
+# fe_g2ADfix: Best fit test statistic: 7.24404 channel A : AD = 6.03292 (n_obs = 487, n_exp = 489.789) channel B : AD = 0.159672 (n_obs = 191, n_exp = 192.392) channel C : AD = 1.05145 (n_obs = 520, n_exp = 520.198) 
+# fe_g2KSmask: Best fit test statistic: 0.08046 channel A : KS = 0.057449 (n_obs = 487, n_exp = 483.76) channel B : KS = 0.023011 (n_obs = 191, n_exp = 192.549) 
+# fe_g1ADtoys: Best fit test statistic: 4.76581 channel A : AD = 4.76581 (n_obs = 487, n_exp = 484.968) 1000 toys; mean test statistic 0.641572 (p-value = 0.003) 
+# fe_g1ADtoysF: Best fit test statistic: 4.76581 channel A : AD = 4.76581 (n_obs = 487, n_exp = 484.968) 1000 toys; mean test statistic 0.628391 (p-value = 0.001) 
+# fe_g1KStoys: Best fit test statistic: 0.0574361 channel A : KS = 0.0574361 (n_obs = 487, n_exp = 484.968) 1000 toys; mean test statistic 0.0239517 (p-value = 0.008) 

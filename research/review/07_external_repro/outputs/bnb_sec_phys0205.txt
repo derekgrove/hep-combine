@@ -1,0 +1,39 @@
+### eft stage1_2
+  note: STXS/EFT: ch1/ggH_0J_hgg -> (1.0 + (1.960000000000000e-1)*cHG + (-1.250000000000000e-1)*cuH + (1.200000000000000e-1)*cHbox + (9.599999999999999e-3)*cHG*cHG) * (1.0 + (-2.100000000000000e-1)*cHW + (-7.050000000000001e-1)*cHB + (1.200000000000000e-1)*cHbox + (1.150000000000000e-2)*cHW*cHW + (7.400000000000001e-2)*cHW*cHB + (1.250000000000000e-1)*cHB*cHB) / (1.0 + (1.610000000000000e-2)*cHG + (-1.400000000000000e-2)*cHW + (-2.000000000000000e-3)*cHB + (-2.800000000000000e0)*cdH + (1.200000000000000e-1)*cHbox + (7.860000000000000e-4)*cHG*cHG + (3.350000000000000e0)*cdH*cdH)
+  note: STXS/EFT: ch1/ggH_hgg -> (1.0 + (1.960000000000000e-1)*cHG + (1.200000000000000e-1)*cHbox + (-1.250000000000000e-1)*cuH + (9.599999999999999e-3)*cHG*cHG + (-1.220000000000000e-2)*cHG*cuH + (4.000000000000000e-3)*cuH*cuH) * (1.0 + (-2.100000000000000e-1)*cHW + (-7.050000000000001e-1)*cHB + (1.200000000000000e-1)*cHbox + (1.150000000000000e-2)*cHW*cHW + (7.400000000000001e-2)*cHW*cHB + (1.250000000000000e-1)*cHB*cHB) / (1.0 + (1.610000000000000e-2)*cHG + (-1.400000000000000e-2)*cHW + (-2.000000000000000e-3)*cHB + (-2.800000000000000e0)*cdH + (1.200000000000000e-1)*cHbox + (7.860000000000000e-4)*cHG*cHG + (3.350000000000000e0)*cdH*cdH)
+--- point []
+  ch1            ggH_0J_hgg                 yield = 10.0000000000
+  ch1            ggH_hgg                    yield = 10.0000000000
+--- point [cHW=1]
+  ch1            ggH_0J_hgg                 yield = 8.1288032454
+  ch1            ggH_hgg                    yield = 8.1288032454
+--- point [cHB=1]
+  ch1            ggH_0J_hgg                 yield = 4.2084168337
+  ch1            ggH_hgg                    yield = 4.2084168337
+--- point [cHG=1]
+  ch1            ggH_0J_hgg                 yield = 11.8558029120
+  ch1            ggH_hgg                    yield = 11.8558029120
+### STXStoEFTModel alias
+model=STXStoEFTModel PO=["verbose"]
+ERROR: STXStoEFTModel (HEL basis: cG, cA, cu, cd, cl, cHW, cHB, cWW) is distinct from STXStoSMEFTModel (Warsaw basis: cHG, cHW, cHB, cHbox, cuH, cdH) and has no built-in HEL preset; supply an explicit HEL parameterization via 'paramFile=<file.toml|json>' or use 'STXStoSMEFTModel' for the Warsaw-basis SMEFT presets
+### vh c7
+  note: ch1/WH_hbb (WH, hbb, 13TeV) -> xs_WH * pw_hbb / kappa_H2
+  note: ch1/ZH_hbb (ZH, hbb, 13TeV) -> xs_ZH * pw_hbb / kappa_H2
+  note: ch1/VH_hbb (VH, hbb, 13TeV) -> xs_VH * pw_hbb / kappa_H2
+--- point []
+  ch1            WH_hbb                     yield = 10.0000000000
+  ch1            ZH_hbb                     yield = 10.0000000000
+  ch1            VH_hbb                     yield = 10.0000000000
+--- point [kappa_Z=2]
+  ch1            WH_hbb                     yield = 9.2715952944
+  ch1            ZH_hbb                     yield = 37.0863811775
+  ch1            VH_hbb                     yield = 20.1468039040
+--- point [kappa_W=2]
+  ch1            WH_hbb                     yield = 24.3013591280
+  ch1            ZH_hbb                     yield = 6.0753397820
+  ch1            VH_hbb                     yield = 17.1752297613
+### MH dead POI
+warning: c7: floating POI 'MH' in [120, 130] has no yield or BR dependence (dNLL/dMH == 0 identically; built-in SM Higgs tables are evaluated at fixed mass); fits will report a flat interval over [120, 130]
+warning: c7: floating POI 'MH' in [120, 130] has no yield or BR dependence (dNLL/dMH == 0 identically; built-in SM Higgs tables are evaluated at fixed mass); fits will report a flat interval over [120, 130]
+combine: warning (MultiDimFit): flat/singular Hessian at stationary minimum (Hessian not positive definite; EDM = inf, NLL = -144.444)
+   MH :  +125.000   -5.000/+5.000 (68%)

@@ -1,0 +1,16 @@
+== RAYON_NUM_THREADS=1 cx3
+Exhaustive     : winner [0,0,1] pen_nll = 98.462501 evaluated 8/8 resolved=Exhaustive heuristic=false bma_exact=true fallback=false unsound_prunes=0 (max 0.0000) d_vs_exh=+0.000000
+BranchAndBound : winner [1,1,0] pen_nll = 118.723461 evaluated 4/8 resolved=BranchAndBound heuristic=false bma_exact=false fallback=false unsound_prunes=1 (max 20.2610) d_vs_exh=+20.260961
+== RAYON_NUM_THREADS=3 cx3
+Exhaustive     : winner [0,0,1] pen_nll = 98.462501 evaluated 8/8 resolved=Exhaustive heuristic=false bma_exact=true fallback=false unsound_prunes=0 (max 0.0000) d_vs_exh=+0.000000
+BranchAndBound : winner [1,1,0] pen_nll = 118.723461 evaluated 4/8 resolved=BranchAndBound heuristic=false bma_exact=false fallback=false unsound_prunes=1 (max 20.2610) d_vs_exh=+20.260961
+== RAYON_NUM_THREADS=1 cx3
+Exhaustive     : winner [0,0,1] pen_nll = 98.462501 evaluated 8/8 resolved=Exhaustive heuristic=false bma_exact=true fallback=false unsound_prunes=0 (max 0.0000) d_vs_exh=+0.000000
+BranchAndBound : winner [1,1,0] pen_nll = 118.723461 evaluated 4/8 resolved=BranchAndBound heuristic=false bma_exact=false fallback=false unsound_prunes=1 (max 20.2610) d_vs_exh=+20.260961
+== RAYON_NUM_THREADS=3 cx3
+Exhaustive     : winner [0,0,1] pen_nll = 98.462501 evaluated 8/8 resolved=Exhaustive heuristic=false bma_exact=true fallback=false unsound_prunes=0 (max 0.0000) d_vs_exh=+0.000000
+BranchAndBound : winner [1,1,0] pen_nll = 118.723461 evaluated 4/8 resolved=BranchAndBound heuristic=false bma_exact=false fallback=false unsound_prunes=1 (max 20.2610) d_vs_exh=+20.260961
+== RAYON_NUM_THREADS=1 cx1
+BranchAndBound : winner [0,0,0,0,0,0,0] pen_nll = 22.110735 evaluated 2/128 resolved=BranchAndBound heuristic=false bma_exact=false fallback=false unsound_prunes=0 (max 0.0000) d_vs_exh=+0.000000
+== RAYON_NUM_THREADS=3 cx1
+BranchAndBound : winner [0,0,0,0,0,0,0] pen_nll = 22.110735 evaluated 2/128 resolved=BranchAndBound heuristic=false bma_exact=false fallback=false unsound_prunes=0 (max 0.0000) d_vs_exh=+0.000000

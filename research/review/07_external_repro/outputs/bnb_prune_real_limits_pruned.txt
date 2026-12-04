@@ -1,0 +1,5 @@
+  reading histograms from TChiWZ_genHT50_SMS_30000_25000_shapes.root
+TChiWZ_genHT50_SMS_30000_25000 (pruned.txt)
+  Asimov best fit r = 0 (should be ~0)
+  expected: exp-2 0.47823, exp-1 0.64092, exp0 0.89872, exp+1 1.2697, exp+2 1.7218
+$X limits pruned.txt --blind  141.46s user 2.90s system 71% cpu 3:23.08 total

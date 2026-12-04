@@ -1,0 +1,11 @@
+imax 2
+jmax 1
+kmax 0
+bin a d
+observation 100 40
+bin a a d
+process sig bkg sig
+process 0 1 0
+rate 20 50 10
+R1 rateParam a bkg 1 [0,5]
+R2 rateParam a bkg 1 [0,5]

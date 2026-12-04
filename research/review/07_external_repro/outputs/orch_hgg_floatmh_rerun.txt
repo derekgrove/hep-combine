@@ -1,0 +1,9 @@
+# my re-run (orchestrator) of T4's H->gamma-gamma-like floating-mass cases at b58cd41
+# command: LO=100 HI=180 LAM=-0.03 MHLO=100 MHHI=180 RAYON_NUM_THREADS=2 pdf_attack mhfree <sigma> 125 1e4   (harness: ext2_pdf_attack.rs)
+# references (ext2_pdf_attack_ref.py, outputs/pdf_hgg_floatmh_ref.txt): sigma 1.5 -> 2.69410246, 0.3 -> 2.82445551, 0.2 -> 2.83738498
+ATTACK mode=mhfree sigma=1.5 mean=125 beff=1e4 arg=0 S=1.0000000000e2 NB=1.2067075553e5 nodes=Ok(664) exp=[1.458038,1.941317,2.69410253,3.750052,4.994831]
+MESH nodes=664 max_spacing_in_MH_range=0.4586 at x=153.521 (sigma=1.5) max_spacing_within_1sigma_of_nominal=0.1376
+ATTACK mode=mhfree sigma=0.3 mean=125 beff=1e4 arg=0 S=1.0000000000e2 NB=6.0335377765e5 nodes=Ok(784) exp=[1.584983,2.068037,2.70623725,4.144639,5.424422]
+MESH nodes=784 max_spacing_in_MH_range=0.4586 at x=101.021 (sigma=0.3) max_spacing_within_1sigma_of_nominal=0.0275
+ATTACK mode=mhfree sigma=0.2 mean=125 beff=1e4 arg=0 S=1.0000000000e2 NB=9.0503066648e5 nodes=Ok(800) exp=[9.853056,10.324275,11.05833524,12.088142,13.302291]
+MESH nodes=800 max_spacing_in_MH_range=0.4586 at x=101.021 (sigma=0.2) max_spacing_within_1sigma_of_nominal=0.0183

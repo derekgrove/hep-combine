@@ -1,0 +1,16 @@
+imax 1
+jmax 1
+kmax 0
+----------
+shapes sig      ch ws_F2.root w:sig
+shapes bkg      ch ws_F2.root w:bkg
+shapes data_obs ch ws_F2.root w:data_obs
+----------
+bin ch
+observation -1
+----------
+bin      ch   ch
+process  sig  bkg
+process  0    1
+rate     100  6631190.372
+----------

@@ -1,0 +1,14 @@
+test ext02_two_slots_on_same_channel_soundness ... ok
+test ext02_counterexample_multimodal_floating_mh_exact_winner ... ok
+test rev_stat_03_discrete_envelope_limits_pmu_and_injected_signal ... ok
+test ext01_all_gmn_orders_and_pulled_lnn_masked_and_unmasked ... ok
+test ext10_auto_threshold_and_bma_strategy_honesty ... ok
+test ext09_property_bnb_matches_exhaustive_on_36_randomized_models ... ok
+test ext01_counterexample_7cat_gmn1_128_combos_exact_winner_and_profile ... ok
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.02s
+exit=0
+test discrete::tests::bnb_prune_margin_scales_with_tolerance_and_objective_scale ... ok
+test discrete::tests::ext01_relaxation_sum_equals_full_objective_identically ... ok
+test discrete::tests::ext01_and_ext02_zero_leaf_bound_violations_across_all_combos ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 1.67s
+exit=0

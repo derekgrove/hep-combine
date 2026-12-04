@@ -1,0 +1,103 @@
+######## g1KS: combine -M GoodnessOfFit g1.root -n .g1KS --algo KS
+environment: line 2: 74948 Killed                  combine -M GoodnessOfFit $ws.root -n .$tag "$@" > gof_$tag.log 2>&1
+rc=137
+######## g1AD: combine -M GoodnessOfFit g1.root -n .g1AD --algo AD
+rc=0
+Anderson-Darling test statistic: 4.75496
+######## g2KS: combine -M GoodnessOfFit g2.root -n .g2KS --algo KS
+rc=0
+Kolmogorov-Smirnov test statistic: 0.109179
+######## g2AD: combine -M GoodnessOfFit g2.root -n .g2AD --algo AD
+rc=0
+Anderson-Darling test statistic: 5.8772
+######## g3KS: combine -M GoodnessOfFit g3.root -n .g3KS --algo KS
+environment: line 2: 75587 Killed                  combine -M GoodnessOfFit $ws.root -n .$tag "$@" > gof_$tag.log 2>&1
+rc=137
+######## g3AD: combine -M GoodnessOfFit g3.root -n .g3AD --algo AD
+environment: line 2: 75816 Killed                  combine -M GoodnessOfFit $ws.root -n .$tag "$@" > gof_$tag.log 2>&1
+rc=137
+######## g1KS (attempt 1 rc=0): combine -M GoodnessOfFit g1.root -n .g1KS --algo KS
+Kolmogorov-Smirnov test statistic: 0.0573864
+environment: line 2: 77500 Killed                  combine -M GoodnessOfFit $ws.root -n .$tag "$@" > gof_$tag.log 2>&1
+environment: line 2: 77576 Killed                  combine -M GoodnessOfFit $ws.root -n .$tag "$@" > gof_$tag.log 2>&1
+######## g3KS (attempt 3 rc=0): combine -M GoodnessOfFit g3.root -n .g3KS --algo KS
+Kolmogorov-Smirnov test statistic: 0.23363
+environment: line 2: 77671 Killed                  combine -M GoodnessOfFit $ws.root -n .$tag "$@" > gof_$tag.log 2>&1
+######## g3AD (attempt 2 rc=0): combine -M GoodnessOfFit g3.root -n .g3AD --algo AD
+Anderson-Darling test statistic: 5.00877
+######## g5KS (attempt 1 rc=0): combine -M GoodnessOfFit g5.root -n .g5KS --algo KS
+Kolmogorov-Smirnov test statistic: 1.50797
+######## g6KS (attempt 1 rc=0): combine -M GoodnessOfFit g6.root -n .g6KS --algo KS
+Warning, KS statistic not well defined in absence of data events. Setting test statistic to -1
+Kolmogorov-Smirnov test statistic: -0.919517
+environment: line 2: 77815 Killed                  combine -M GoodnessOfFit $ws.root -n .$tag "$@" > gof_$tag.log 2>&1
+######## g5AD (attempt 2 rc=0): combine -M GoodnessOfFit g5.root -n .g5AD --algo AD
+Anderson-Darling test statistic: 69.1891
+environment: line 2: 77914 Killed                  combine -M GoodnessOfFit $ws.root -n .$tag "$@" > gof_$tag.log 2>&1
+######## g6AD (attempt 2 rc=0): combine -M GoodnessOfFit g6.root -n .g6AD --algo AD
+Warning, AD statistic not well defined in absence of data events. Setting test statistic to -1
+Anderson-Darling test statistic: 3.97074
+######## g2KSfrz (attempt 1 rc=0): combine -M GoodnessOfFit g2.root -n .g2KSfrz --algo KS --fixedSignalStrength 1 --freezeParameters allConstrainedNuisances
+Kolmogorov-Smirnov test statistic: 0.1462
+######## g2ADfrz (attempt 1 rc=0): combine -M GoodnessOfFit g2.root -n .g2ADfrz --algo AD --fixedSignalStrength 1 --freezeParameters allConstrainedNuisances
+Anderson-Darling test statistic: 12.2711
+######## g3KSfrz (attempt 1 rc=0): combine -M GoodnessOfFit g3.root -n .g3KSfrz --algo KS --fixedSignalStrength 1 --freezeParameters allConstrainedNuisances
+Kolmogorov-Smirnov test statistic: 0.28863
+######## g3ADfrz (attempt 1 rc=0): combine -M GoodnessOfFit g3.root -n .g3ADfrz --algo AD --fixedSignalStrength 1 --freezeParameters allConstrainedNuisances
+Anderson-Darling test statistic: 10.7398
+######## g5KSfrz (attempt 1 rc=0): combine -M GoodnessOfFit g5.root -n .g5KSfrz --algo KS --fixedSignalStrength 1 --freezeParameters allConstrainedNuisances
+Kolmogorov-Smirnov test statistic: 1.53026
+######## g5ADfrz (attempt 1 rc=0): combine -M GoodnessOfFit g5.root -n .g5ADfrz --algo AD --fixedSignalStrength 1 --freezeParameters allConstrainedNuisances
+Anderson-Darling test statistic: 73.2629
+######## g2KSfix (attempt 1 rc=0): combine -M GoodnessOfFit g2.root -n .g2KSfix --algo KS --fixedSignalStrength 1
+Kolmogorov-Smirnov test statistic: 0.11337
+environment: line 2: 78260 Killed                  combine -M GoodnessOfFit $ws.root -n .$tag "$@" > gof_$tag.log 2>&1
+environment: line 2: 78302 Killed                  combine -M GoodnessOfFit $ws.root -n .$tag "$@" > gof_$tag.log 2>&1
+######## g2ADfix (attempt 3 rc=0): combine -M GoodnessOfFit g2.root -n .g2ADfix --algo AD --fixedSignalStrength 1
+Anderson-Darling test statistic: 7.22401
+######## g2KSmask (attempt 1 rc=0): combine -M GoodnessOfFit g2m.root -n .g2KSmask --algo KS --setParameters mask_C=1
+Kolmogorov-Smirnov test statistic: 0.118812
+## higgsCombine.g2KSfrz.GoodnessOfFit.mH120.root keys: ['toys;1', 'limit;1']
+   branches: [('limit', 'double'), ('limitErr', 'double'), ('mh', 'double'), ('syst', 'int32_t'), ('iToy', 'int32_t'), ('iSeed', 'int32_t'), ('iChannel', 'int32_t'), ('t_cpu', 'float'), ('t_real', 'float'), ('quantileExpected', 'float'), ('A', 'float'), ('B', 'float'), ('C', 'float')]
+   limit                [0.14620029740035534]
+   limitErr             [0.0]
+   mh                   [120.0]
+   syst                 [1]
+   iToy                 [0]
+   iSeed                [123456]
+   iChannel             [0]
+   t_cpu                [0.0]
+   t_real               [0.0]
+   quantileExpected     [-1.0]
+   A                    [0.08346021920442581]
+   B                    [0.022961752489209175]
+   C                    [0.03977832570672035]
+## higgsCombine.g3ADfrz.GoodnessOfFit.mH120.root keys: ['toys;1', 'limit;1']
+   branches: [('limit', 'double'), ('limitErr', 'double'), ('mh', 'double'), ('syst', 'int32_t'), ('iToy', 'int32_t'), ('iSeed', 'int32_t'), ('iChannel', 'int32_t'), ('t_cpu', 'float'), ('t_real', 'float'), ('quantileExpected', 'float'), ('A', 'float'), ('L', 'float')]
+   limit                [10.73975220322609]
+   limitErr             [0.0]
+   mh                   [120.0]
+   syst                 [1]
+   iToy                 [0]
+   iSeed                [123456]
+   iChannel             [0]
+   t_cpu                [0.0]
+   t_real               [0.0]
+   quantileExpected     [-1.0]
+   A                    [10.250191688537598]
+   L                    [0.4895605146884918]
+## higgsCombine.g2KSmask.GoodnessOfFit.mH120.root keys: ['toys;1', 'limit;1']
+   branches: [('limit', 'double'), ('limitErr', 'double'), ('mh', 'double'), ('syst', 'int32_t'), ('iToy', 'int32_t'), ('iSeed', 'int32_t'), ('iChannel', 'int32_t'), ('t_cpu', 'float'), ('t_real', 'float'), ('quantileExpected', 'float'), ('A', 'float'), ('B', 'float'), ('C', 'float')]
+   limit                [0.11881214380264282]
+   limitErr             [0.0]
+   mh                   [120.0]
+   syst                 [1]
+   iToy                 [0]
+   iSeed                [123456]
+   iChannel             [0]
+   t_cpu                [0.0]
+   t_real               [0.0]
+   quantileExpected     [-1.0]
+   A                    [0.057399407029151917]
+   B                    [0.02307286113500595]
+   C                    [0.038339875638484955]

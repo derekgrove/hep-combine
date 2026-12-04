@@ -1,0 +1,244 @@
+RAW {"t":"mm_unsorted","r":"Some("moment_morph_1d: grid_vals must be strictly increasing (1 >= 0)")"}
+RAW {"t":"mm_dup","r":"Some("moment_morph_1d: grid_vals must be strictly increasing (1 >= 1)")"}
+RAW {"t":"spline_dup","r":"Some("Spline1D::new: xs must be strictly increasing (1 >= 1)")"}
+HMORPH gauss      p=0     max|c-ref|/max(c)=2.23e-14  integral rel=4.3e-16  min(c)=0.00e+00  deriv vs FD (rel to max|d|)=5.1e-01 max|c-gauss(mu,sig interp)|/max=1.07e-06
+HMORPH gauss      p=0.3   max|c-ref|/max(c)=2.17e-14  integral rel=7.1e-16  min(c)=0.00e+00  deriv vs FD (rel to max|d|)=7.7e-08 max|c-gauss(mu,sig interp)|/max=4.90e-03
+HMORPH gauss      p=0.5   max|c-ref|/max(c)=3.34e-14  integral rel=5.7e-16  min(c)=0.00e+00  deriv vs FD (rel to max|d|)=6.2e-08 max|c-gauss(mu,sig interp)|/max=5.07e-03
+HMORPH gauss      p=0.77  max|c-ref|/max(c)=2.42e-14  integral rel=5.6e-16  min(c)=0.00e+00  deriv vs FD (rel to max|d|)=2.8e-09 max|c-gauss(mu,sig interp)|/max=2.71e-03
+HMORPH gauss      p=1     max|c-ref|/max(c)=2.23e-14  integral rel=5.7e-16  min(c)=1.06e-07  deriv vs FD (rel to max|d|)=5.0e-01 max|c-gauss(mu,sig interp)|/max=2.81e-06
+HMORPH gauss      p=-0.5  max|c-ref|/max(c)=2.23e-14  integral rel=4.3e-16  min(c)=0.00e+00  deriv vs FD (rel to max|d|)=0.0e+00 max|c-gauss(mu,sig interp)|/max=1.07e-06
+HMORPH gauss      p=1.5   max|c-ref|/max(c)=2.23e-14  integral rel=5.7e-16  min(c)=1.06e-07  deriv vs FD (rel to max|d|)=0.0e+00 max|c-gauss(mu,sig interp)|/max=2.81e-06
+HMORPH gauss_rev  p=0.3   max|c-ref|/max(c)=1.89e-14  integral rel=5.9e-16  min(c)=0.00e+00  deriv vs FD (rel to max|d|)=5.2e-03
+HMORPH gaps       p=0.25  max|c-ref|/max(c)=2.04e-14  integral rel=5.9e-16  min(c)=0.00e+00  deriv vs FD (rel to max|d|)=5.5e-09
+HMORPH gaps       p=0.6   max|c-ref|/max(c)=2.58e-14  integral rel=6.4e-16  min(c)=0.00e+00  deriv vs FD (rel to max|d|)=9.7e-10
+HMORPH zero_lo    p=0.4   max|c-ref|/max(c)=0.00e+00  integral rel=1.2e-16  min(c)=4.25e-08  deriv vs FD (rel to max|d|)=4.0e-11
+HMORPH zero_both  p=0.4   max|c-ref|/max(c)=0.00e+00  integral rel=0.0e+00  min(c)=0.00e+00  deriv vs FD (rel to max|d|)=0.0e+00
+HMORPH identical  p=0.4   max|c-ref|/max(c)=2.23e-14  integral rel=7.1e-16  min(c)=0.00e+00  deriv vs FD (rel to max|d|)=0.0e+00
+HMORPH varbins    p=0.35  max|c-ref|/max(c)=6.11e-16  integral rel=0.0e+00  min(c)=0.00e+00  deriv vs FD (rel to max|d|)=3.0e-10
+HMORPH spike      p=0.5   max|c-ref|/max(c)=1.14e-14  integral rel=5.5e-16  min(c)=0.00e+00  deriv vs FD (rel to max|d|)=1.6e-03
+HGRID p=-1   max|c-ref|/max=0.00e+00
+HGRID p=0    max|c-ref|/max=2.23e-14
+HGRID p=0.5  max|c-ref|/max=3.34e-14
+HGRID p=1    max|c-ref|/max=2.23e-14
+HGRID p=1.5  max|c-ref|/max=1.76e-14
+HGRID p=2    max|c-ref|/max=6.71e-15
+HGRID p=3    max|c-ref|/max=0.00e+00
+MMORPH Linear                 nt=2 p=-0.5 integral=100.000000 mean=3.00000 sigma=0.50042 min(c)=-1.11e-13 dFD=0.0e+00
+MMORPH Linear                 nt=3 p=-0.5 integral=100.000000 mean=3.00000 sigma=0.50042 min(c)=-1.11e-13 dFD=0.0e+00
+MMORPH Linear                 nt=2 p=0    integral=100.000000 mean=3.00000 sigma=0.50042 min(c)=-1.11e-13 dFD=5.2e-01 anchor max|c-tpl|/max=2.79e-14 mean-lin=-4.9e-15 sigma-lin=-4.6e-14 integral-lin=-4.3e-14
+MMORPH Linear                 nt=3 p=0    integral=100.000000 mean=3.00000 sigma=0.50042 min(c)=-1.11e-13 dFD=5.2e-01 anchor max|c-tpl|/max=2.79e-14 mean-lin=-4.9e-15 sigma-lin=-4.6e-14 integral-lin=-4.3e-14
+MMORPH Linear                 nt=2 p=0.25 integral=149.997625 mean=3.74997 sigma=0.62562 min(c)=+0.00e+00 dFD=1.2e-09 mean-lin=2.2e-07 sigma-lin=3.2e-04 integral-lin=-8.5e-14
+MMORPH Linear                 nt=3 p=0.25 integral=149.997625 mean=3.74997 sigma=0.62562 min(c)=+0.00e+00 dFD=1.2e-09 mean-lin=2.2e-07 sigma-lin=3.2e-04 integral-lin=-8.5e-14
+MMORPH Linear                 nt=2 p=0.5  integral=199.995249 mean=4.49993 sigma=0.75042 min(c)=+7.42e-12 dFD=1.3e-09 mean-lin=5.1e-07 sigma-lin=2.4e-04 integral-lin=-1.1e-13
+MMORPH Linear                 nt=3 p=0.5  integral=199.995249 mean=4.49993 sigma=0.75042 min(c)=+7.42e-12 dFD=1.3e-09 mean-lin=5.1e-07 sigma-lin=2.4e-04 integral-lin=-1.1e-13
+MMORPH Linear                 nt=2 p=1    integral=299.990498 mean=5.99987 sigma=0.99994 min(c)=+1.06e-07 dFD=5.0e-01 anchor max|c-tpl|/max=4.08e-14 mean-lin=-1.8e-15 sigma-lin=-4.7e-15 integral-lin=-1.7e-13
+MMORPH Linear                 nt=3 p=1    integral=299.990498 mean=5.99987 sigma=0.99994 min(c)=+1.06e-07 dFD=3.0e-01 anchor max|c-tpl|/max=4.08e-14 mean-lin=-1.8e-15 sigma-lin=-4.7e-15 integral-lin=-1.7e-13
+MMORPH Linear                 nt=2 p=1.4  integral=299.990498 mean=5.99987 sigma=0.99994 min(c)=+1.06e-07 dFD=0.0e+00
+MMORPH Linear                 nt=3 p=1.4  integral=259.994299 mean=6.79991 sigma=0.72052 min(c)=+0.00e+00 dFD=5.7e-09 mean-lin=-5.9e-06 sigma-lin=2.8e-04 integral-lin=-3.4e-13
+MMORPH Linear                 nt=2 p=2    integral=299.990498 mean=5.99987 sigma=0.99994 min(c)=+1.06e-07 dFD=0.0e+00
+MMORPH Linear                 nt=3 p=2    integral=200.000000 mean=8.00000 sigma=0.30069 min(c)=+0.00e+00 dFD=5.0e-01 anchor max|c-tpl|/max=5.87e-15 mean-lin=-1.8e-15 sigma-lin=-1.7e-15 integral-lin=-5.7e-14
+MMORPH Linear                 nt=2 p=2.5  integral=299.990498 mean=5.99987 sigma=0.99994 min(c)=+1.06e-07 dFD=0.0e+00
+MMORPH Linear                 nt=3 p=2.5  integral=200.000000 mean=8.00000 sigma=0.30069 min(c)=+0.00e+00 dFD=0.0e+00
+MMORPH Linear                 nt=2 p=4    integral=299.990498 mean=5.99987 sigma=0.99994 min(c)=+1.06e-07 dFD=0.0e+00
+MMORPH Linear                 nt=3 p=4    integral=200.000000 mean=8.00000 sigma=0.30069 min(c)=+0.00e+00 dFD=0.0e+00
+MMORPH NonLinear              nt=2 p=-0.5 integral=0.004751 mean=1.50007 sigma=0.25124 min(c)=-7.91e-18 dFD=1.8e-11
+MMORPH NonLinear              nt=3 p=-0.5 ERR moment_morph_1d: interpolated standard deviation is non-positive (-0.19888463023638228)
+MMORPH NonLinear              nt=2 p=0    integral=100.000000 mean=3.00000 sigma=0.50042 min(c)=-1.11e-13 dFD=6.2e-02 anchor max|c-tpl|/max=2.79e-14
+MMORPH NonLinear              nt=3 p=0    integral=100.000000 mean=3.00000 sigma=0.50042 min(c)=-1.11e-13 dFD=5.8e-02 anchor max|c-tpl|/max=2.79e-14
+MMORPH NonLinear              nt=2 p=0.25 integral=149.997625 mean=3.74997 sigma=0.62562 min(c)=+0.00e+00 dFD=1.8e-09
+MMORPH NonLinear              nt=3 p=0.25 integral=178.120843 mean=3.84369 sigma=0.73796 min(c)=+0.00e+00 dFD=1.3e-09
+MMORPH NonLinear              nt=2 p=0.5  integral=199.995249 mean=4.49993 sigma=0.75042 min(c)=+7.42e-12 dFD=1.3e-09
+MMORPH NonLinear              nt=3 p=0.5  integral=237.492874 mean=4.62490 sigma=0.90024 min(c)=+2.40e-08 dFD=4.6e-02
+MMORPH NonLinear              nt=2 p=1    integral=299.990498 mean=5.99987 sigma=0.99994 min(c)=+1.06e-07 dFD=3.4e-02 anchor max|c-tpl|/max=4.08e-14
+MMORPH NonLinear              nt=3 p=1    integral=299.990498 mean=5.99987 sigma=0.99994 min(c)=+1.06e-07 dFD=3.8e-02 anchor max|c-tpl|/max=4.08e-14
+MMORPH NonLinear              nt=2 p=1.4  integral=379.986698 mean=7.16822 sigma=1.16223 min(c)=+1.10e-07 dFD=5.7e-09
+MMORPH NonLinear              nt=3 p=1.4  integral=295.992019 mean=6.91938 sigma=0.86345 min(c)=+3.35e-14 dFD=6.1e-09
+MMORPH NonLinear              nt=2 p=2    integral=499.980997 mean=8.35882 sigma=1.09484 min(c)=+1.53e-07 dFD=8.8e-09
+MMORPH NonLinear              nt=3 p=2    integral=200.000000 mean=8.00000 sigma=0.30069 min(c)=+0.00e+00 dFD=1.2e-01 anchor max|c-tpl|/max=5.87e-15
+MMORPH NonLinear              nt=2 p=2.5  integral=599.976246 mean=8.77041 sigma=0.96796 min(c)=+2.78e-07 dFD=1.6e-08
+MMORPH NonLinear              nt=3 p=2.5  ERR moment_morph_1d: interpolated standard deviation is non-positive (-0.4984688909775147)
+MMORPH NonLinear              nt=2 p=4    integral=899.961994 mean=9.07221 sigma=0.84625 min(c)=+2.65e-06 dFD=2.5e-09
+MMORPH NonLinear              nt=3 p=4    ERR moment_morph_1d: interpolated standard deviation is non-positive (-4.694112859141562)
+MMORPH NonLinearPosFractions  nt=2 p=-0.5 integral=100.000000 mean=1.50007 sigma=0.25131 min(c)=-1.11e-13 dFD=3.2e-10
+MMORPH NonLinearPosFractions  nt=3 p=-0.5 ERR moment_morph_1d: interpolated standard deviation is non-positive (-0.19888463023638228)
+MMORPH NonLinearPosFractions  nt=2 p=0    integral=100.000000 mean=3.00000 sigma=0.50042 min(c)=-1.11e-13 dFD=2.0e-01 anchor max|c-tpl|/max=2.79e-14
+MMORPH NonLinearPosFractions  nt=3 p=0    integral=100.000000 mean=3.00000 sigma=0.50042 min(c)=-1.11e-13 dFD=3.1e-01 anchor max|c-tpl|/max=2.79e-14
+MMORPH NonLinearPosFractions  nt=2 p=0.25 integral=149.997625 mean=3.74997 sigma=0.62562 min(c)=+0.00e+00 dFD=1.7e-09
+MMORPH NonLinearPosFractions  nt=3 p=0.25 integral=179.996199 mean=3.84369 sigma=0.73796 min(c)=+0.00e+00 dFD=1.2e-09
+MMORPH NonLinearPosFractions  nt=2 p=0.5  integral=199.995249 mean=4.49993 sigma=0.75042 min(c)=+7.42e-12 dFD=1.3e-09
+MMORPH NonLinearPosFractions  nt=3 p=0.5  integral=233.326999 mean=4.62490 sigma=0.90025 min(c)=+3.59e-08 dFD=4.6e-02
+MMORPH NonLinearPosFractions  nt=2 p=1    integral=299.990498 mean=5.99987 sigma=0.99994 min(c)=+1.06e-07 dFD=1.4e-01 anchor max|c-tpl|/max=4.08e-14
+MMORPH NonLinearPosFractions  nt=3 p=1    integral=299.990498 mean=5.99987 sigma=0.99994 min(c)=+1.06e-07 dFD=4.2e-02 anchor max|c-tpl|/max=4.08e-14
+MMORPH NonLinearPosFractions  nt=2 p=1.4  integral=299.990498 mean=7.16817 sigma=1.16211 min(c)=+8.76e-08 dFD=6.0e-09
+MMORPH NonLinearPosFractions  nt=3 p=1.4  integral=274.992874 mean=6.91937 sigma=0.86343 min(c)=+2.78e-14 dFD=5.2e-09
+MMORPH NonLinearPosFractions  nt=2 p=2    integral=299.990498 mean=8.35896 sigma=1.09456 min(c)=+8.98e-08 dFD=7.1e-09
+MMORPH NonLinearPosFractions  nt=3 p=2    integral=200.000000 mean=8.00000 sigma=0.30069 min(c)=+0.00e+00 dFD=2.2e-01 anchor max|c-tpl|/max=5.87e-15
+MMORPH NonLinearPosFractions  nt=2 p=2.5  integral=299.990498 mean=8.77071 sigma=0.96756 min(c)=+1.44e-07 dFD=1.6e-08
+MMORPH NonLinearPosFractions  nt=3 p=2.5  ERR moment_morph_1d: interpolated standard deviation is non-positive (-0.4984688909775147)
+MMORPH NonLinearPosFractions  nt=2 p=4    integral=299.990498 mean=9.06643 sigma=0.84467 min(c)=+1.58e-06 dFD=3.2e-09
+MMORPH NonLinearPosFractions  nt=3 p=4    ERR moment_morph_1d: interpolated standard deviation is non-positive (-4.694112859141562)
+MMORPH NonLinearLinFractions  nt=2 p=-0.5 integral=100.000000 mean=1.50007 sigma=0.25131 min(c)=-1.11e-13 dFD=3.2e-10
+MMORPH NonLinearLinFractions  nt=3 p=-0.5 ERR moment_morph_1d: interpolated standard deviation is non-positive (-0.19888463023638228)
+MMORPH NonLinearLinFractions  nt=2 p=0    integral=100.000000 mean=3.00000 sigma=0.50042 min(c)=-1.11e-13 dFD=2.7e-01 anchor max|c-tpl|/max=2.79e-14
+MMORPH NonLinearLinFractions  nt=3 p=0    integral=100.000000 mean=3.00000 sigma=0.50042 min(c)=-1.11e-13 dFD=2.5e-01 anchor max|c-tpl|/max=2.79e-14
+MMORPH NonLinearLinFractions  nt=2 p=0.25 integral=149.997625 mean=3.74997 sigma=0.62562 min(c)=+0.00e+00 dFD=1.8e-09
+MMORPH NonLinearLinFractions  nt=3 p=0.25 integral=149.997625 mean=3.84369 sigma=0.73796 min(c)=+0.00e+00 dFD=1.3e-09
+MMORPH NonLinearLinFractions  nt=2 p=0.5  integral=199.995249 mean=4.49993 sigma=0.75042 min(c)=+7.42e-12 dFD=1.3e-09
+MMORPH NonLinearLinFractions  nt=3 p=0.5  integral=199.995249 mean=4.62490 sigma=0.90026 min(c)=+4.62e-08 dFD=3.4e-02
+MMORPH NonLinearLinFractions  nt=2 p=1    integral=299.990498 mean=5.99987 sigma=0.99994 min(c)=+1.06e-07 dFD=1.8e-01 anchor max|c-tpl|/max=4.08e-14
+MMORPH NonLinearLinFractions  nt=3 p=1    integral=299.990498 mean=5.99987 sigma=0.99994 min(c)=+1.06e-07 dFD=2.8e-01 anchor max|c-tpl|/max=4.08e-14
+MMORPH NonLinearLinFractions  nt=2 p=1.4  integral=299.990498 mean=7.16817 sigma=1.16211 min(c)=+8.76e-08 dFD=6.0e-09
+MMORPH NonLinearLinFractions  nt=3 p=1.4  integral=259.994299 mean=6.91935 sigma=0.86339 min(c)=+4.20e-14 dFD=7.1e-09
+MMORPH NonLinearLinFractions  nt=2 p=2    integral=299.990498 mean=8.35896 sigma=1.09456 min(c)=+8.98e-08 dFD=7.1e-09
+MMORPH NonLinearLinFractions  nt=3 p=2    integral=200.000000 mean=8.00000 sigma=0.30069 min(c)=+0.00e+00 dFD=8.3e-02 anchor max|c-tpl|/max=5.87e-15
+MMORPH NonLinearLinFractions  nt=2 p=2.5  integral=299.990498 mean=8.77071 sigma=0.96756 min(c)=+1.44e-07 dFD=1.6e-08
+MMORPH NonLinearLinFractions  nt=3 p=2.5  ERR moment_morph_1d: interpolated standard deviation is non-positive (-0.4984688909775147)
+MMORPH NonLinearLinFractions  nt=2 p=4    integral=299.990498 mean=9.06643 sigma=0.84467 min(c)=+1.58e-06 dFD=3.2e-09
+MMORPH NonLinearLinFractions  nt=3 p=4    ERR moment_morph_1d: interpolated standard deviation is non-positive (-4.694112859141562)
+MMORPH SineLinear             nt=2 p=-0.5 integral=100.000000 mean=3.00000 sigma=0.50042 min(c)=-1.11e-13 dFD=0.0e+00
+MMORPH SineLinear             nt=3 p=-0.5 integral=100.000000 mean=3.00000 sigma=0.50042 min(c)=-1.11e-13 dFD=0.0e+00
+MMORPH SineLinear             nt=2 p=0    integral=100.000000 mean=3.00000 sigma=0.50042 min(c)=-1.11e-13 dFD=2.4e+295 anchor max|c-tpl|/max=2.79e-14
+MMORPH SineLinear             nt=3 p=0    integral=100.000000 mean=3.00000 sigma=0.50042 min(c)=-1.11e-13 dFD=2.4e+295 anchor max|c-tpl|/max=2.79e-14
+MMORPH SineLinear             nt=2 p=0.25 integral=129.287930 mean=3.43932 sigma=0.57393 min(c)=+0.00e+00 dFD=9.4e-10
+MMORPH SineLinear             nt=3 p=0.25 integral=129.287930 mean=3.43932 sigma=0.57393 min(c)=+0.00e+00 dFD=9.4e-10
+MMORPH SineLinear             nt=2 p=0.5  integral=199.995249 mean=4.49993 sigma=0.75042 min(c)=+7.42e-12 dFD=1.0e-09
+MMORPH SineLinear             nt=3 p=0.5  integral=199.995249 mean=4.49993 sigma=0.75042 min(c)=+7.42e-12 dFD=1.0e-09
+MMORPH SineLinear             nt=2 p=1    integral=299.990498 mean=5.99987 sigma=0.99994 min(c)=+1.06e-07 dFD=1.7e+295 anchor max|c-tpl|/max=4.08e-14
+MMORPH SineLinear             nt=3 p=1    integral=299.990498 mean=5.99987 sigma=0.99994 min(c)=+1.06e-07 dFD=9.4e+09 anchor max|c-tpl|/max=4.08e-14
+MMORPH SineLinear             nt=2 p=1.4  integral=299.990498 mean=5.99987 sigma=0.99994 min(c)=+1.06e-07 dFD=0.0e+00
+MMORPH SineLinear             nt=3 p=1.4  integral=265.444631 mean=6.69088 sigma=0.75861 min(c)=+0.00e+00 dFD=2.2e-09
+MMORPH SineLinear             nt=2 p=2    integral=299.990498 mean=5.99987 sigma=0.99994 min(c)=+1.06e-07 dFD=0.0e+00
+MMORPH SineLinear             nt=3 p=2    integral=200.000000 mean=8.00000 sigma=0.30069 min(c)=+0.00e+00 dFD=7.7e+295 anchor max|c-tpl|/max=5.87e-15
+MMORPH SineLinear             nt=2 p=2.5  integral=299.990498 mean=5.99987 sigma=0.99994 min(c)=+1.06e-07 dFD=0.0e+00
+MMORPH SineLinear             nt=3 p=2.5  integral=200.000000 mean=8.00000 sigma=0.30069 min(c)=+0.00e+00 dFD=0.0e+00
+MMORPH SineLinear             nt=2 p=4    integral=299.990498 mean=5.99987 sigma=0.99994 min(c)=+1.06e-07 dFD=0.0e+00
+MMORPH SineLinear             nt=3 p=4    integral=200.000000 mean=8.00000 sigma=0.30069 min(c)=+0.00e+00 dFD=0.0e+00
+SPLINE smooth         natural   max|v-scipy|/scale=5.6e-16 max|dv-scipy'|/scale=4.5e-16 C1 jump=5.5e-06 C2 jump=5.2e-08 ext lin=8.9e-16 clamp=8.9e-16 poly=3.6e-15
+SPLINE smooth         clamped   max|v-scipy|/scale=5.6e-16 max|dv-scipy'|/scale=1.7e-15 C1 jump=7.5e-06 C2 jump=6.0e-08 ext lin=3.8e-15 clamp=2.2e-15 poly=8.9e-15
+SPLINE smooth         notaknot  max|v-scipy|/scale=4.5e-16 max|dv-scipy'|/scale=2.5e-15 C1 jump=4.6e-06 C2 jump=5.3e-08 ext lin=1.3e-15 clamp=1.3e-15 poly=3.1e-15
+SPLINE smooth         akima     max|v-scipy|/scale=4.5e-16 max|dv-scipy'|/scale=9.0e-16 C1 jump=5.7e-06 C2 jump=5.0e+00 ext lin=8.9e-16 clamp=0.0e+00 poly=6.2e-15
+SPLINE smooth         pchip     max|v-scipy|/scale=5.6e-16 max|dv-scipy'|/scale=1.3e-15 C1 jump=5.9e-06 C2 jump=8.9e+00 ext lin=1.3e-15 clamp=4.4e-16 poly=8.9e-16
+SPLINE monotone_steps natural   max|v-scipy|/scale=3.9e-16 max|dv-scipy'|/scale=3.0e-16 C1 jump=5.4e-06 C2 jump=8.8e-08 monotone_violation=2.5e-02 ext lin=8.9e-16 clamp=0.0e+00 poly=1.8e-15
+SPLINE monotone_steps clamped   max|v-scipy|/scale=3.9e-16 max|dv-scipy'|/scale=4.4e-16 C1 jump=6.1e-06 C2 jump=8.9e-08 monotone_violation=2.5e-02 ext lin=0.0e+00 clamp=0.0e+00 poly=2.2e-16
+SPLINE monotone_steps notaknot  max|v-scipy|/scale=3.0e-16 max|dv-scipy'|/scale=3.0e-16 C1 jump=5.8e-06 C2 jump=1.5e-07 monotone_violation=9.4e-02 ext lin=1.8e-15 clamp=0.0e+00 poly=7.1e-15
+SPLINE monotone_steps akima     max|v-scipy|/scale=2.0e-16 max|dv-scipy'|/scale=6.9e-16 C1 jump=6.8e-06 C2 jump=2.8e+01 monotone_violation=3.4e-02 ext lin=6.9e-18 clamp=0.0e+00 poly=2.8e-17
+SPLINE monotone_steps pchip     max|v-scipy|/scale=2.0e-16 max|dv-scipy'|/scale=5.9e-16 C1 jump=8.2e-06 C2 jump=2.8e+01 monotone_violation=0.0e+00 ext lin=0.0e+00 clamp=0.0e+00 poly=0.0e+00
+SPLINE two            natural   max|v-scipy|/scale=0.0e+00 max|dv-scipy'|/scale=0.0e+00 C1 jump=2.2e-09 C2 jump=0.0e+00 ext lin=0.0e+00 clamp=0.0e+00 poly=0.0e+00
+SPLINE two            clamped   max|v-scipy|/scale=5.9e-16 max|dv-scipy'|/scale=1.8e-15 C1 jump=3.6e-06 C2 jump=0.0e+00 ext lin=0.0e+00 clamp=0.0e+00 poly=2.7e-15
+SPLINE two            notaknot  max|v-scipy|/scale=0.0e+00 max|dv-scipy'|/scale=0.0e+00 C1 jump=2.2e-09 C2 jump=0.0e+00 ext lin=0.0e+00 clamp=0.0e+00 poly=0.0e+00
+SPLINE two            akima     max|v-scipy|/scale=0.0e+00 max|dv-scipy'|/scale=0.0e+00 C1 jump=2.2e-09 C2 jump=0.0e+00 
+SPLINE two            pchip     max|v-scipy|/scale=0.0e+00 max|dv-scipy'|/scale=0.0e+00 C1 jump=2.2e-09 C2 jump=0.0e+00 ext lin=0.0e+00 clamp=0.0e+00 poly=0.0e+00
+SPLINE three          natural   max|v-scipy|/scale=4.4e-16 max|dv-scipy'|/scale=4.4e-16 C1 jump=4.0e-07 C2 jump=2.0e-09 ext lin=8.9e-16 clamp=4.4e-16 poly=8.9e-16
+SPLINE three          clamped   max|v-scipy|/scale=5.6e-16 max|dv-scipy'|/scale=7.2e-16 C1 jump=7.0e-07 C2 jump=7.1e-09 ext lin=0.0e+00 clamp=0.0e+00 poly=4.4e-16
+SPLINE three          notaknot  max|v-scipy|/scale=3.3e-16 max|dv-scipy'|/scale=2.2e-16 C1 jump=2.7e-07 C2 jump=0.0e+00 ext lin=4.4e-16 clamp=0.0e+00 poly=1.8e-15
+SPLINE three          akima     max|v-scipy|/scale=2.2e-16 max|dv-scipy'|/scale=0.0e+00 C1 jump=3.0e-07 C2 jump=1.0e+00 ext lin=0.0e+00 clamp=0.0e+00 poly=0.0e+00
+SPLINE three          pchip     max|v-scipy|/scale=2.2e-16 max|dv-scipy'|/scale=2.2e-16 C1 jump=3.3e-07 C2 jump=2.0e+00 ext lin=0.0e+00 clamp=0.0e+00 poly=4.4e-16
+SPLINE outlier        natural   max|v-scipy|/scale=3.6e-16 max|dv-scipy'|/scale=8.0e-16 C1 jump=1.6e-05 C2 jump=1.7e-07 ext lin=8.9e-16 clamp=2.2e-16 poly=1.8e-15
+SPLINE outlier        clamped   max|v-scipy|/scale=3.6e-16 max|dv-scipy'|/scale=5.3e-16 C1 jump=1.6e-05 C2 jump=1.6e-07 ext lin=6.7e-16 clamp=2.2e-16 poly=8.9e-16
+SPLINE outlier        notaknot  max|v-scipy|/scale=3.6e-16 max|dv-scipy'|/scale=5.3e-16 C1 jump=1.5e-05 C2 jump=2.8e-07 ext lin=1.8e-15 clamp=4.4e-16 poly=7.1e-15
+SPLINE outlier        akima     max|v-scipy|/scale=3.6e-16 max|dv-scipy'|/scale=1.1e-15 C1 jump=2.2e-05 C2 jump=5.4e+01 ext lin=0.0e+00 clamp=0.0e+00 poly=0.0e+00
+SPLINE outlier        pchip     max|v-scipy|/scale=3.6e-16 max|dv-scipy'|/scale=1.1e-15 C1 jump=2.2e-05 C2 jump=5.4e+01 ext lin=0.0e+00 clamp=0.0e+00 poly=0.0e+00
+RBF ndim=1 thin_plate_spline poly=True  rescale=False node_resid=8.9e-16 grad_fd=1.7e-10 max|f-scipy|=8.9e-16
+RBF ndim=1 thin_plate_spline poly=False rescale=False node_resid=1.8e-15 grad_fd=3.2e-10 max|f-scipy|=3.8e-15
+RBF ndim=1 thin_plate_spline poly=True  rescale=True  node_resid=1.1e-14 grad_fd=2.2e-10
+RBF ndim=1 cubic             poly=True  rescale=False node_resid=2.4e-15 grad_fd=2.1e-10 max|f-scipy|=5.8e-15
+RBF ndim=1 cubic             poly=False rescale=False node_resid=5.3e-15 grad_fd=6.7e-10 max|f-scipy|=9.5e-15
+RBF ndim=1 cubic             poly=True  rescale=True  node_resid=2.6e-14 grad_fd=1.2e-10
+RBF ndim=1 gaussian          poly=True  rescale=False node_resid=9.6e-08 grad_fd=1.4e-06 max|f-scipy|=1.5e-04
+RBF ndim=1 gaussian          poly=False rescale=False node_resid=5.6e-10 grad_fd=1.9e-04 max|f-scipy|=3.2e-07
+RBF ndim=1 gaussian          poly=True  rescale=True  node_resid=2.0e-15 grad_fd=3.5e-10
+RBF ndim=1 multiquadric      poly=True  rescale=False node_resid=8.3e-14 grad_fd=3.2e-08 max|f-scipy|=3.6e-12
+RBF ndim=1 multiquadric      poly=False rescale=False node_resid=3.3e-14 grad_fd=6.9e-08 max|f-scipy|=1.3e-12
+RBF ndim=1 multiquadric      poly=True  rescale=True  node_resid=1.6e-15 grad_fd=2.3e-10
+RBF ndim=2 thin_plate_spline poly=True  rescale=False node_resid=5.8e-15 grad_fd=6.2e-10 max|f-scipy|=3.6e-15
+RBF ndim=2 thin_plate_spline poly=False rescale=False node_resid=1.1e-14 grad_fd=1.6e-09 max|f-scipy|=2.2e-14
+RBF ndim=2 thin_plate_spline poly=True  rescale=True  node_resid=3.7e-14 grad_fd=1.4e-09
+RBF ndim=2 cubic             poly=True  rescale=False node_resid=2.6e-14 grad_fd=5.9e-09 max|f-scipy|=1.7e-14
+RBF ndim=2 cubic             poly=False rescale=False node_resid=1.4e-13 grad_fd=1.1e-08 max|f-scipy|=1.1e-13
+RBF ndim=2 cubic             poly=True  rescale=True  node_resid=4.9e-14 grad_fd=5.8e-09
+RBF ndim=2 gaussian          poly=True  rescale=False node_resid=3.9e-12 grad_fd=3.0e-07 max|f-scipy|=2.1e-11
+RBF ndim=2 gaussian          poly=False rescale=False node_resid=8.5e-12 grad_fd=3.5e-06 max|f-scipy|=8.4e-11
+RBF ndim=2 gaussian          poly=True  rescale=True  node_resid=6.9e-15 grad_fd=1.2e-09
+RBF ndim=2 multiquadric      poly=True  rescale=False node_resid=6.9e-14 grad_fd=3.6e-08 max|f-scipy|=1.5e-13
+RBF ndim=2 multiquadric      poly=False rescale=False node_resid=6.1e-14 grad_fd=1.9e-08 max|f-scipy|=3.1e-13
+RBF ndim=2 multiquadric      poly=True  rescale=True  node_resid=9.3e-15 grad_fd=1.1e-09
+RBF ndim=3 thin_plate_spline poly=True  rescale=False node_resid=4.0e-14 grad_fd=5.6e-09 max|f-scipy|=1.5e-14
+RBF ndim=3 thin_plate_spline poly=False rescale=False node_resid=2.4e-14 grad_fd=7.7e-09 max|f-scipy|=8.9e-15
+RBF ndim=3 thin_plate_spline poly=True  rescale=True  node_resid=8.5e-14 grad_fd=1.1e-08
+RBF ndim=3 cubic             poly=True  rescale=False node_resid=1.5e-13 grad_fd=1.7e-08 max|f-scipy|=1.3e-13
+RBF ndim=3 cubic             poly=False rescale=False node_resid=7.8e-14 grad_fd=2.7e-08 max|f-scipy|=5.5e-14
+RBF ndim=3 cubic             poly=True  rescale=True  node_resid=7.6e-14 grad_fd=2.2e-08
+RBF ndim=3 gaussian          poly=True  rescale=False node_resid=1.3e-12 grad_fd=4.7e-07 max|f-scipy|=3.0e-12
+RBF ndim=3 gaussian          poly=False rescale=False node_resid=5.2e-13 grad_fd=2.5e-07 max|f-scipy|=5.4e-13
+RBF ndim=3 gaussian          poly=True  rescale=True  node_resid=1.4e-14 grad_fd=1.5e-09
+RBF ndim=3 multiquadric      poly=True  rescale=False node_resid=1.9e-13 grad_fd=2.8e-08 max|f-scipy|=2.0e-13
+RBF ndim=3 multiquadric      poly=False rescale=False node_resid=2.2e-13 grad_fd=3.0e-08 max|f-scipy|=1.3e-13
+RBF ndim=3 multiquadric      poly=True  rescale=True  node_resid=2.2e-14 grad_fd=7.2e-09
+RBF ndim=4 thin_plate_spline poly=True  rescale=False node_resid=1.2e-13 grad_fd=6.7e-09 max|f-scipy|=8.0e-14
+RBF ndim=4 thin_plate_spline poly=False rescale=False node_resid=4.4e-14 grad_fd=6.9e-09 max|f-scipy|=3.1e-14
+RBF ndim=4 thin_plate_spline poly=True  rescale=True  node_resid=9.9e-14 grad_fd=1.2e-08
+RBF ndim=4 cubic             poly=True  rescale=False node_resid=2.3e-13 grad_fd=3.6e-08 max|f-scipy|=2.2e-13
+RBF ndim=4 cubic             poly=False rescale=False node_resid=8.3e-13 grad_fd=3.4e-08 max|f-scipy|=4.0e-13
+RBF ndim=4 cubic             poly=True  rescale=True  node_resid=3.5e-13 grad_fd=3.0e-08
+RBF ndim=4 gaussian          poly=True  rescale=False node_resid=1.6e-12 grad_fd=2.5e-07 max|f-scipy|=2.4e-12
+RBF ndim=4 gaussian          poly=False rescale=False node_resid=9.0e-13 grad_fd=3.3e-07 max|f-scipy|=1.2e-12
+RBF ndim=4 gaussian          poly=True  rescale=True  node_resid=3.1e-14 grad_fd=3.9e-09
+RBF ndim=4 multiquadric      poly=True  rescale=False node_resid=1.1e-13 grad_fd=2.1e-08 max|f-scipy|=1.7e-13
+RBF ndim=4 multiquadric      poly=False rescale=False node_resid=2.0e-13 grad_fd=2.9e-08 max|f-scipy|=1.6e-13
+RBF ndim=4 multiquadric      poly=True  rescale=True  node_resid=8.0e-14 grad_fd=1.2e-08
+RBF_SING dup_same        thin_plate_spline poly=True  max|node resid|=5.00e-15 resid(dup pair)=[3.11e-15, 3.11e-15] f(0.45,0.5)=1.41
+RBF_SING dup_same        thin_plate_spline poly=False max|node resid|=4.67e-14 resid(dup pair)=[1.78e-15, 1.78e-15] f(0.45,0.5)=5.038
+RBF_SING dup_same        cubic             poly=True  max|node resid|=3.04e-14 resid(dup pair)=[7.33e-15, 7.33e-15] f(0.45,0.5)=1.462
+RBF_SING dup_same        cubic             poly=False max|node resid|=2.79e-14 resid(dup pair)=[0.00e+00, 0.00e+00] f(0.45,0.5)=2.956
+RBF_SING dup_same        gaussian          poly=True  max|node resid|=2.44e-15 resid(dup pair)=[-1.11e-15, -1.11e-15] f(0.45,0.5)=1.405
+RBF_SING dup_same        gaussian          poly=False max|node resid|=1.53e-15 resid(dup pair)=[2.22e-16, 2.22e-16] f(0.45,0.5)=1.622
+RBF_SING dup_same        multiquadric      poly=True  max|node resid|=3.22e-15 resid(dup pair)=[-2.22e-16, -2.22e-16] f(0.45,0.5)=1.399
+RBF_SING dup_same        multiquadric      poly=False max|node resid|=2.22e-15 resid(dup pair)=[8.88e-16, 8.88e-16] f(0.45,0.5)=1.412
+RBF_SING dup_diff        thin_plate_spline poly=True  max|node resid|=5.00e-01 resid(dup pair)=[5.00e-01, -5.00e-01] f(0.45,0.5)=1.324
+RBF_SING dup_diff        thin_plate_spline poly=False max|node resid|=5.00e-01 resid(dup pair)=[5.00e-01, -5.00e-01] f(0.45,0.5)=3.469
+RBF_SING dup_diff        cubic             poly=True  max|node resid|=5.00e-01 resid(dup pair)=[5.00e-01, -5.00e-01] f(0.45,0.5)=1.299
+RBF_SING dup_diff        cubic             poly=False max|node resid|=5.00e-01 resid(dup pair)=[5.00e-01, -5.00e-01] f(0.45,0.5)=1.234
+RBF_SING dup_diff        gaussian          poly=True  max|node resid|=5.00e-01 resid(dup pair)=[5.00e-01, -5.00e-01] f(0.45,0.5)=1.331
+RBF_SING dup_diff        gaussian          poly=False max|node resid|=5.00e-01 resid(dup pair)=[5.00e-01, -5.00e-01] f(0.45,0.5)=1.784
+RBF_SING dup_diff        multiquadric      poly=True  max|node resid|=5.00e-01 resid(dup pair)=[5.00e-01, -5.00e-01] f(0.45,0.5)=1.323
+RBF_SING dup_diff        multiquadric      poly=False max|node resid|=5.00e-01 resid(dup pair)=[5.00e-01, -5.00e-01] f(0.45,0.5)=1.329
+RBF_SING near1e-8_diff   thin_plate_spline poly=True  max|node resid|=5.00e-01 resid(dup pair)=[5.00e-01, -5.00e-01] f(0.45,0.5)=1.324
+RBF_SING near1e-8_diff   thin_plate_spline poly=False max|node resid|=5.00e-01 resid(dup pair)=[5.00e-01, -5.00e-01] f(0.45,0.5)=3.469
+RBF_SING near1e-8_diff   cubic             poly=True  max|node resid|=5.00e-01 resid(dup pair)=[5.00e-01, -5.00e-01] f(0.45,0.5)=1.299
+RBF_SING near1e-8_diff   cubic             poly=False max|node resid|=5.00e-01 resid(dup pair)=[5.00e-01, -5.00e-01] f(0.45,0.5)=1.234
+RBF_SING near1e-8_diff   gaussian          poly=True  max|node resid|=5.00e-01 resid(dup pair)=[5.00e-01, -5.00e-01] f(0.45,0.5)=1.331
+RBF_SING near1e-8_diff   gaussian          poly=False max|node resid|=1.42e+00 resid(dup pair)=[-4.22e-01, -1.42e+00] f(0.45,0.5)=3.878e+06
+RBF_SING near1e-8_diff   multiquadric      poly=True  max|node resid|=5.00e-01 resid(dup pair)=[5.00e-01, -5.00e-01] f(0.45,0.5)=1.323
+RBF_SING near1e-8_diff   multiquadric      poly=False max|node resid|=5.00e-01 resid(dup pair)=[5.00e-01, -5.00e-01] f(0.45,0.5)=1.329
+RBF_SING near1e-12_diff  thin_plate_spline poly=True  max|node resid|=5.00e-01 resid(dup pair)=[5.00e-01, -5.00e-01] f(0.45,0.5)=1.324
+RBF_SING near1e-12_diff  thin_plate_spline poly=False max|node resid|=5.00e-01 resid(dup pair)=[5.00e-01, -5.00e-01] f(0.45,0.5)=3.469
+RBF_SING near1e-12_diff  cubic             poly=True  max|node resid|=5.00e-01 resid(dup pair)=[5.00e-01, -5.00e-01] f(0.45,0.5)=1.299
+RBF_SING near1e-12_diff  cubic             poly=False max|node resid|=5.00e-01 resid(dup pair)=[5.00e-01, -5.00e-01] f(0.45,0.5)=1.234
+RBF_SING near1e-12_diff  gaussian          poly=True  max|node resid|=5.00e-01 resid(dup pair)=[5.00e-01, -5.00e-01] f(0.45,0.5)=1.331
+RBF_SING near1e-12_diff  gaussian          poly=False max|node resid|=5.00e-01 resid(dup pair)=[5.00e-01, -5.00e-01] f(0.45,0.5)=1.784
+RBF_SING near1e-12_diff  multiquadric      poly=True  max|node resid|=5.00e-01 resid(dup pair)=[5.00e-01, -5.00e-01] f(0.45,0.5)=1.323
+RBF_SING near1e-12_diff  multiquadric      poly=False max|node resid|=5.00e-01 resid(dup pair)=[5.00e-01, -5.00e-01] f(0.45,0.5)=1.329
+RBF_SING near1e-8_same   thin_plate_spline poly=True  max|node resid|=5.28e-09 resid(dup pair)=[-5.28e-09, 5.28e-09] f(0.45,0.5)=1.41
+RBF_SING near1e-8_same   thin_plate_spline poly=False max|node resid|=3.11e-08 resid(dup pair)=[-3.11e-08, 3.11e-08] f(0.45,0.5)=5.038
+RBF_SING near1e-8_same   cubic             poly=True  max|node resid|=5.89e-09 resid(dup pair)=[-5.89e-09, 5.89e-09] f(0.45,0.5)=1.462
+RBF_SING near1e-8_same   cubic             poly=False max|node resid|=1.54e-08 resid(dup pair)=[-1.54e-08, 1.54e-08] f(0.45,0.5)=2.956
+RBF_SING near1e-8_same   gaussian          poly=True  max|node resid|=5.46e-09 resid(dup pair)=[-5.46e-09, 5.46e-09] f(0.45,0.5)=1.405
+RBF_SING near1e-8_same   gaussian          poly=False max|node resid|=1.91e-08 resid(dup pair)=[1.17e-08, 1.91e-08] f(0.45,0.5)=1.565
+RBF_SING near1e-8_same   multiquadric      poly=True  max|node resid|=5.24e-09 resid(dup pair)=[-5.24e-09, 5.24e-09] f(0.45,0.5)=1.399
+RBF_SING near1e-8_same   multiquadric      poly=False max|node resid|=5.41e-09 resid(dup pair)=[-5.41e-09, 5.41e-09] f(0.45,0.5)=1.412
+RBF_COND m=10   thin_plate_spline worst_node=2.7e-15 worst_mid=2.4e-02
+RBF_COND m=10   cubic             worst_node=7.1e-15 worst_mid=6.2e-03
+RBF_COND m=10   gaussian          worst_node=2.9e-03 worst_mid=5.6e-03
+RBF_COND m=10   multiquadric      worst_node=1.8e-11 worst_mid=7.7e-04
+RBF_COND m=40   thin_plate_spline worst_node=5.6e-15 worst_mid=2.6e-03
+RBF_COND m=40   cubic             worst_node=2.9e-14 worst_mid=3.0e-04
+RBF_COND m=40   gaussian          worst_node=4.4e-03 worst_mid=3.6e-03
+RBF_COND m=40   multiquadric      worst_node=3.3e-06 worst_mid=4.8e-06
+RBF_COND m=160  thin_plate_spline worst_node=2.6e-14 worst_mid=3.2e-04
+RBF_COND m=160  cubic             worst_node=1.5e-13 worst_mid=1.8e-05
+RBF_COND m=160  gaussian          worst_node=6.7e-03 worst_mid=5.5e-03
+RBF_COND m=160  multiquadric      worst_node=5.2e-06 worst_mid=3.6e-06
+RBF_COND m=640  thin_plate_spline worst_node=2.1e-13 worst_mid=4.0e-05
+RBF_COND m=640  cubic             worst_node=1.7e-12 worst_mid=1.1e-06
+RBF_COND m=640  gaussian          worst_node=7.4e-03 worst_mid=7.1e-03
+RBF_COND m=640  multiquadric      worst_node=7.5e-06 worst_mid=6.5e-06

@@ -1,0 +1,23 @@
+dense : r +0.000030 ± 0.439753 stat 0.407161 nuis 0.060106 BB 0.154885 closure 3.75e-12 | fit conv true at_bound [] | 3.0s (under load)
+krylov: r -0.000004 ± 0.439748 stat 0.407157 nuis 0.060105 BB 0.154883 closure 1.83e-14 | kfit conv true at_bound [] | 4.0s (under load)
+entries 1874 / 1874; max rel diff (entries > 1e-3 sigma) 2.972e-4; top-20 same rank 20/20
+ 1 scale_triboson                     -0.044748 | scale_triboson                     -0.044748
+ 2 prop_binbin_Run3_2L1SJ_Gold_OS_ee_PTISR350toinf_RISR0p8to0p9_lephad_E_ratio0p3to0p7_Mperp30to70_bin0 -0.034496 | prop_binbin_Run3_2L1SJ_Gold_OS_ee_PTISR350toinf_RISR0p8to0p9_lephad_E_ratio0p3to0p7_Mperp30to70_bin0 -0.034496
+ 3 prop_binbin_Run3_2L1SJ_Gold_OS_mumu_PTISR350toinf_RISR0p8to0p9_lephad_E_ratio0p3to0p7_Mperp30to70_bin0 -0.030271 | prop_binbin_Run3_2L1SJ_Gold_OS_mumu_PTISR350toinf_RISR0p8to0p9_lephad_E_ratio0p3to0p7_Mperp30to70_bin0 -0.030271
+ 4 prop_binbin_Run3_2L1SJ_Gold_OS_ee_PTISR350toinf_RISR0p7to0p8_lephad_E_ratio0to0p5_Mperp30to90_bin0 -0.029684 | prop_binbin_Run3_2L1SJ_Gold_OS_ee_PTISR350toinf_RISR0p7to0p8_lephad_E_ratio0to0p5_Mperp30to90_bin0 -0.029684
+ 5 prop_binbin_Run3_2L1SJ_Gold_OS_mumu_PTISR350toinf_RISR0p8to0p9_lephad_E_ratio0to0p3_Mperp45toinf_bin0 -0.029250 | prop_binbin_Run3_2L1SJ_Gold_OS_mumu_PTISR350toinf_RISR0p8to0p9_lephad_E_ratio0to0p3_Mperp45toinf_bin0 -0.029250
+ 6 prop_binbin_Run3_3L0SJ_Gold_minMll_OSSF_PTISR300toinf_RISR0p8to0p9_Mperp35toinf_bin0 -0.024592 | prop_binbin_Run3_3L0SJ_Gold_minMll_OSSF_PTISR300toinf_RISR0p8to0p9_Mperp35toinf_bin0 -0.024592
+ 7 prop_binbin_Run3_2L1SJ_Gold_OS_mumu_PTISR350toinf_RISR0p7to0p8_lephad_E_ratio0to0p5_Mperp30to90_bin0 -0.024071 | prop_binbin_Run3_2L1SJ_Gold_OS_mumu_PTISR350toinf_RISR0p7to0p8_lephad_E_ratio0to0p5_Mperp30to90_bin0 -0.024071
+ 8 prop_binbin_Run3_2L0SJ_Gold_OS_mumu_PTISR350toinf_RISR0p95to1_Mperp15toinf_bin0 -0.022482 | prop_binbin_Run3_2L0SJ_Gold_OS_mumu_PTISR350toinf_RISR0p95to1_Mperp15toinf_bin0 -0.022482
+ 9 prop_binbin_Run2_3L0SJ_Gold_minMll_OSSF_PTISR300toinf_RISR0p8to0p9_Mperp35toinf_bin0 -0.021793 | prop_binbin_Run2_3L0SJ_Gold_minMll_OSSF_PTISR300toinf_RISR0p8to0p9_Mperp35toinf_bin0 -0.021793
+10 Run3_PTISR_3L_0J                   -0.020572 | Run3_PTISR_3L_0J                   -0.020572
+11 prop_binbin_Run3_3L0SJ_Gold_minMll_OSSF_PTISR300toinf_RISR0p9to1_Mperp30toinf_bin0 -0.020087 | prop_binbin_Run3_3L0SJ_Gold_minMll_OSSF_PTISR300toinf_RISR0p9to1_Mperp30toinf_bin0 -0.020087
+12 prop_binbin_Run3_2L1SJ_Gold_OS_ee_PTISR350toinf_RISR0p8to0p9_lephad_E_ratio0to0p3_Mperp45toinf_bin0 -0.020008 | prop_binbin_Run3_2L1SJ_Gold_OS_ee_PTISR350toinf_RISR0p8to0p9_lephad_E_ratio0to0p3_Mperp45toinf_bin0 -0.020007
+13 prop_binbin_Run3_2L1SJ_Gold_OS_mumu_PTISR200to350_RISR0p7to0p8_lephad_E_ratio0to0p5_Mperp30to90_bin0 -0.019300 | prop_binbin_Run3_2L1SJ_Gold_OS_mumu_PTISR200to350_RISR0p7to0p8_lephad_E_ratio0to0p5_Mperp30to90_bin0 -0.019300
+14 prop_binbin_Run3_3L0SJ_Gold_minMll_OSSF_PTISR200to300_RISR0p9to1_Mperp30toinf_bin0 -0.018457 | prop_binbin_Run3_3L0SJ_Gold_minMll_OSSF_PTISR200to300_RISR0p9to1_Mperp30toinf_bin0 -0.018457
+15 prop_binbin_Run3_2L1SJ_Gold_OS_mumu_PTISR200to350_RISR0p8to0p9_lephad_E_ratio0p3to0p7_Mperp30to70_bin0 -0.018120 | prop_binbin_Run3_2L1SJ_Gold_OS_mumu_PTISR200to350_RISR0p8to0p9_lephad_E_ratio0p3to0p7_Mperp30to70_bin0 -0.018120
+16 prop_binbin_Run2_3L0SJ_Gold_minMll_OSSF_PTISR200to300_RISR0p9to1_Mperp30toinf_bin0 -0.017449 | prop_binbin_Run2_3L0SJ_Gold_minMll_OSSF_PTISR200to300_RISR0p9to1_Mperp30toinf_bin0 -0.017449
+17 prop_binbin_Run2_3L0SJ_Gold_minMll_OSSF_PTISR200to300_RISR0p8to0p9_Mperp35toinf_bin0 -0.016623 | prop_binbin_Run2_3L0SJ_Gold_minMll_OSSF_PTISR200to300_RISR0p8to0p9_Mperp35toinf_bin0 -0.016623
+18 prop_binbin_Run3_3L1SJ_Gold_minMll_OSSF_PTISR200to300_RISR0p9to1_bin0 -0.016584 | prop_binbin_Run3_3L1SJ_Gold_minMll_OSSF_PTISR200to300_RISR0p9to1_bin0 -0.016584
+19 prop_binbin_Run3_3L1SJ_Gold_minMll_OSSF_PTISR300toinf_RISR0p7to0p9_bin0 -0.015646 | prop_binbin_Run3_3L1SJ_Gold_minMll_OSSF_PTISR300toinf_RISR0p7to0p9_bin0 -0.015646
+20 prop_binbin_Run3_3L0SJ_Bronze_minMll_OSSF_PTISR300toinf_RISR0p7to0p8_Mperp0to40_bin0 +0.015637 | prop_binbin_Run3_3L0SJ_Bronze_minMll_OSSF_PTISR300toinf_RISR0p7to0p8_Mperp0to40_bin0 +0.015637

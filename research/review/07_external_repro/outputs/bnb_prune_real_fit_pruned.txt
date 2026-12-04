@@ -1,0 +1,89 @@
+  reading histograms from TChiWZ_genHT50_SMS_30000_25000_shapes.root
+fit: 74 free parameters, 0 fixed ()
+  L-BFGS-B: 462 iterations, NLL -1877571.029792, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  Newton: 1 step(s), EDM 6.38e-07
+  converged; NLL -1877571.029792; smallest Hessian eigenvalue 1; 8.1 s
+
+parameters:
+BtagHF_2016                                 +0.0001 ± 0.9438
+BtagHF_2017                                 -0.0000 ± 0.8364
+BtagHF_2018                                 +0.0000 ± 0.8565
+BtagLF_2016                                 -0.0000 ± 0.9775
+BtagLF_2018                                 -0.0002 ± 0.9279
+Prefire                                     +0.0001 ± 0.9969
+MuF                                         -0.0000 ± 0.9689
+MuR                                         -0.0001 ± 0.8168
+PDF                                         +0.0000 ± 0.9988
+METtrig                                     +0.0000 ± 0.9970
+tnp_elBLP_over_COL                          -0.0000 ± 0.9523
+tnp_elID_over_BLP                           -0.0000 ± 0.9918
+tnp_elNOT_Prompt_ISOID                      -0.0000 ± 0.9800
+tnp_elNOT_ID_nor_ISO                        +0.0000 ± 0.9596
+tnp_elBLP_over_COL_fs                       -0.0001 ± 1.0000
+tnp_elID_over_BLP_fs                        -0.0001 ± 1.0000
+tnp_elNOT_Prompt_ISOID_fs                   -0.0004 ± 1.0000
+tnp_elNOT_ID_nor_ISO_fs                     -0.0003 ± 1.0000
+tnp_muBLP_over_COL                          -0.0000 ± 0.9907
+tnp_muNOT_Prompt_ISOID                      -0.0000 ± 0.9881
+tnp_muNOT_ID_nor_ISO                        +0.0000 ± 0.9446
+tnp_muNOT_Prompt_ISOID_fs                   -0.0004 ± 1.0000
+tnp_muNOT_ID_nor_ISO_fs                     -0.0002 ± 1.0000
+scale_top                                   -0.0000 ± 0.2844
+scale_boson                                 -0.0000 ± 0.2828
+scale_diboson                               -0.0001 ± 0.2935
+scale_triboson                              +0.0004 ± 0.8051
+BtagHF_2022                                 +0.0002 ± 0.9496
+BtagHF_2023                                 +0.0001 ± 0.9236
+BtagHF_2024                                 +0.0003 ± 0.7754
+BtagHF_2025                                 +0.0000 ± 0.8887
+Run2_IDISO_Muon                             -0.0000 ± 0.2848
+Run2_IDISO_Elec                             +0.0000 ± 0.1952
+Run2_PTISR_2L_0J                            +0.0000 ± 0.1248
+Run2_PTISR_2L_1J                            -0.0000 ± 0.1317
+Run2_PTISR_3L_0J                            +0.0000 ± 0.4383
+Run2_PTISR_3L_1J                            +0.0000 ± 0.3805
+Run2_PTISR                                  -0.0000 ± 0.1087
+Run2_SameSign_2L                            -0.0000 ± 0.1092
+Run2_SameSign_3L                            -0.0000 ± 0.3911
+Run2_OSOF_2L                                +0.0000 ± 0.1076
+Run2_OSOF_3L                                +0.0000 ± 0.4571
+Run2_LepHemi_4L                             +0.0000 ± 0.9145
+Run2_Btag_2L_0J_PTISR                       -0.0000 ± 0.1027
+Run2_Btag_2L_1J_PTISR                       +0.0000 ± 0.0837
+Run2_Btag_3L_0J_PTISR                       +0.0000 ± 0.2320
+Run2_Btag_3L_1J_PTISR                       +0.0000 ± 0.2007
+Run2_Btag_4L                                -0.0000 ± 0.6639
+Run3_IDISO_Muon                             -0.0000 ± 0.2067
+Run3_IDISO_Elec                             +0.0000 ± 0.3078
+Run3_PTISR_2L_0J                            -0.0000 ± 0.1206
+Run3_PTISR_2L_1J                            +0.0000 ± 0.1477
+Run3_PTISR_3L_0J                            +0.0000 ± 0.3883
+Run3_PTISR_3L_1J                            -0.0000 ± 0.3642
+Run3_PTISR                                  +0.0000 ± 0.1084
+Run3_SameSign_2L                            -0.0000 ± 0.1334
+Run3_SameSign_3L                            +0.0000 ± 0.3782
+Run3_OSOF_2L                                -0.0000 ± 0.1223
+Run3_OSOF_3L                                -0.0001 ± 0.4349
+Run3_LepHemi_4L                             -0.0000 ± 0.9237
+Run3_Btag_2L_0J_PTISR                       -0.0000 ± 0.0847
+Run3_Btag_2L_1J_PTISR                       +0.0000 ± 0.0823
+Run3_Btag_3L_0J_PTISR                       -0.0000 ± 0.1812
+Run3_Btag_3L_1J_PTISR                       +0.0000 ± 0.1813
+Run3_Btag_4L                                -0.0000 ± 0.6215
+Run2_scale_fake_HF_electron                 +1.0000 ± 0.0669
+Run2_scale_fake_HF_muon                     +1.0000 ± 0.0842
+Run2_scale_fake_LF_electron                 +1.0000 ± 0.0690
+Run2_scale_fake_LF_muon                     +1.0000 ± 0.1132
+Run3_scale_fake_HF_electron                 +1.0000 ± 0.0838
+Run3_scale_fake_HF_muon                     +1.0000 ± 0.0517
+Run3_scale_fake_LF_electron                 +1.0000 ± 0.1109
+Run3_scale_fake_LF_muon                     +1.0000 ± 0.0877
+r                                           +0.0000 ± 0.4400
+
+least-constrained directions:
+eigenvalue 1: +0.61 tnp_elNOT_Prompt_ISOID_fs, +0.58 tnp_muNOT_Prompt_ISOID_fs, +0.45 tnp_elNOT_ID_nor_ISO_fs, +0.26 tnp_muNOT_ID_nor_ISO_fs
+eigenvalue 1: +0.73 tnp_elNOT_ID_nor_ISO_fs, +0.36 tnp_elBLP_over_COL_fs, -0.34 tnp_muNOT_Prompt_ISOID_fs, +0.30 tnp_elID_over_BLP
+eigenvalue 1: +0.61 tnp_muNOT_Prompt_ISOID_fs, +0.49 tnp_elBLP_over_COL_fs, -0.39 tnp_muNOT_ID_nor_ISO_fs, -0.39 tnp_elNOT_Prompt_ISOID_fs
+
+wrote /private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/bnb/real/fit_pruned.json
+$X fit pruned.txt --json $T/fit_pruned.json  3.17s user 0.13s system 24% cpu 13.582 total

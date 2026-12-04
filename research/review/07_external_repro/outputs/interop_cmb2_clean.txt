@@ -1,0 +1,25 @@
+[cmb2_clean] /tmp now:
+catvec_test.root
+extreview2_diag
+extreview2_eng
+extreview2_front
+extreview2_pdf
+hsperfdata_root
+[cmb2_clean] live (non-zombie) processes:
+    PID STAT     ELAPSED COMMAND
+  67194 Ss         32:30 /usr/bin/bash -c mkdir -p /tmp/extreview2_eng && cd /cmssw/CMSSW_14_1_0_pre4/src && source /cvmfs/cms.cern.ch/cmsse
+  67361 S          32:28 /usr/bin/coreutils --coreutils-prog-shebang=timeout /usr/bin/timeout -k 10 3000 nice -n 5 bash -c bash card1_cmd1.s
+  67362 SN         32:28 /usr/bin/bash card1_cmd1.sh
+  70407 RN         24:49 /cmssw/CMSSW_14_1_0_pre4/bin/el9_amd64_gcc12/combine -M MultiDimFit -m 120 -d ws_card1_opt.root --algo singles -P r
+  76867 Ss         08:16 /usr/bin/bash -c mkdir -p /tmp/extreview2_pdf && cd /cmssw/CMSSW_14_1_0_pre4/src && source /cvmfs/cms.cern.ch/cmsse
+  77368 S          08:08 /usr/bin/coreutils --coreutils-prog-shebang=timeout /usr/bin/timeout -k 10 600 nice -n 5 bash -c python3 ext2_pdf_r
+  77369 SN         08:08 /usr/bin/bash -c python3 ext2_pdf_root_morph.py > root_morph.jsonl 2> root_morph.err; echo rc=$?; wc -l root_morph.
+  77374 RN         08:08 /cvmfs/cms.cern.ch/el9_amd64_gcc12/cms/cmssw/CMSSW_14_1_0_pre4/external/el9_amd64_gcc12/bin/python3 ext2_pdf_root_m
+  78603 Ss         02:57 /usr/bin/bash -c mkdir -p /tmp/extreview2_diag && cd /cmssw/CMSSW_14_1_0_pre4/src && source /cvmfs/cms.cern.ch/cmss
+  78770 S          02:50 /usr/bin/coreutils --coreutils-prog-shebang=timeout /usr/bin/timeout -k 10 880 nice -n 5 bash -c cd gof; rm -f higg
+  78771 SN         02:50 /usr/bin/bash -c cd gof; rm -f higgsCombine.g1ADt.*; ok=0; fail=0; end=$((SECONDS+780)); s=100; while [ $SECONDS -l
+  79704 Ss         00:03 /usr/bin/bash -lc find / -name "*ModZ*" -o -name "*SumTwoExp*" -o -name "*FastVerticalInterpHistPdf*" -o -name "*Ro
+  79710 SN         00:03 /cmssw/CMSSW_14_1_0_pre4/bin/el9_amd64_gcc12/combine -M GoodnessOfFit g1.root --algo AD -t 3 -s 121 -n .g1ADt
+  79840 D          00:01 /usr/bin/find / -name *ModZ* -o -name *SumTwoExp* -o -name *FastVerticalInterpHistPdf* -o -name *RooFFTConvPdf*
+  79841 S          00:01 /usr/bin/coreutils --coreutils-prog-shebang=head /usr/bin/head -n 60
+  79895 R          00:00 /usr/bin/coreutils --coreutils-prog-shebang=cut /usr/bin/cut -c1-140

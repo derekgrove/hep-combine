@@ -1,0 +1,64 @@
+## H1
+exit=0
+Expected  2.5%: r < 1.0675
+Expected 16.0%: r < 1.4218
+Expected 50.0%: r < 1.9743
+Expected 84.0%: r < 2.7503
+Expected 97.5%: r < 3.6666
+wall 0.05 s
+## N1
+exit=0
+Expected  2.5%: r < 1.0677
+Expected 16.0%: r < 1.4222
+Expected 50.0%: r < 1.9748
+Expected 84.0%: r < 2.7510
+Expected 97.5%: r < 3.6675
+wall 0.04 s
+## N2
+exit=0
+Expected  2.5%: r < 1.0677
+Expected 16.0%: r < 1.4222
+Expected 50.0%: r < 1.9748
+Expected 84.0%: r < 2.7510
+Expected 97.5%: r < 3.6675
+wall 0.04 s
+## N3
+exit=0
+Expected  2.5%: r < 1.0677
+Expected 16.0%: r < 1.4222
+Expected 50.0%: r < 1.9748
+Expected 84.0%: r < 2.7510
+Expected 97.5%: r < 3.6675
+wall 0.05 s
+## N4
+exit=0
+Expected  2.5%: r < 1.0638
+Expected 16.0%: r < 1.4152
+Expected 50.0%: r < 1.9614
+Expected 84.0%: r < 2.7252
+Expected 97.5%: r < 3.6221
+wall 0.04 s
+## C1
+exit=0
+Expected  2.5%: r < 1.0682
+Expected 16.0%: r < 1.4230
+Expected 50.0%: r < 1.9763
+Expected 84.0%: r < 2.7540
+Expected 97.5%: r < 3.6728
+wall 0.06 s
+## C2
+exit=0
+Expected  2.5%: r < 1.0682
+Expected 16.0%: r < 1.4230
+Expected 50.0%: r < 1.9763
+Expected 84.0%: r < 2.7540
+Expected 97.5%: r < 3.6728
+wall 0.06 s
+## C3
+exit=0
+Expected  2.5%: r < 1.0682
+Expected 16.0%: r < 1.4230
+Expected 50.0%: r < 1.9763
+Expected 84.0%: r < 2.7540
+Expected 97.5%: r < 3.6728
+wall 0.06 s

@@ -1,0 +1,24 @@
+th1fmorph p=0.0   max|cf-root|/max=1.95e-14  root min=0 root sum=100.000000 cf sum=100.000000
+th1fmorph p=0.3   max|cf-root|/max=2.17e-14  root min=0 root sum=159.997149 cf sum=159.997149
+th1fmorph p=0.5   max|cf-root|/max=2.51e-14  root min=0 root sum=199.995249 cf sum=199.995249
+th1fmorph p=0.77  max|cf-root|/max=5.91e-14  root min=0 root sum=253.992684 cf sum=253.992684
+th1fmorph p=1.0   max|cf-root|/max=5.57e-14  root min=1.06e-07 root sum=299.990498 cf sum=299.990498
+th1fmorph p=-0.5  max|cf-root|/max=9.95e-01  root min=-1.3e-05 root sum=100.000000 cf sum=100.000000
+th1fmorph p=1.5   max|cf-root|/max=8.54e-01  root min=-1.19 root sum=293.945336 cf sum=299.990498
+RooMomentMorph Linear     nt=2 p=-0.5  max|cf-root|/max=2.79e-14  mean root=3.0000 cf=3.0000
+RooMomentMorph Linear     nt=2 p=0.25  max|cf-root|/max=3.61e-04  mean root=3.7500 cf=3.7500
+RooMomentMorph Linear     nt=2 p=0.5   max|cf-root|/max=2.52e-04  mean root=4.4999 cf=4.4999
+RooMomentMorph SineLinear nt=2 p=-0.5  max|cf-root|/max=2.79e-14  mean root=3.0000 cf=3.0000
+RooMomentMorph SineLinear nt=2 p=0.25  max|cf-root|/max=7.22e-01  mean root=4.1480 cf=3.4393
+RooMomentMorph SineLinear nt=2 p=0.5   max|cf-root|/max=5.07e-01  mean root=5.1212 cf=4.4999
+RooMomentMorph NonLinear  nt=2 p=-0.5  max|cf-root|/max=9.39e-04  mean root=1.5000 cf=1.5001
+RooMomentMorph NonLinear  nt=2 p=0.25  max|cf-root|/max=3.61e-04  mean root=3.7500 cf=3.7500
+RooMomentMorph NonLinear  nt=2 p=0.5   max|cf-root|/max=2.52e-04  mean root=4.4999 cf=4.4999
+RooMomentMorph Linear     nt=3 p=0.25  max|cf-root|/max=3.61e-04  mean root=3.7500 cf=3.7500
+RooMomentMorph Linear     nt=3 p=1.4   max|cf-root|/max=1.38e-03  mean root=6.7999 cf=6.7999
+RooMomentMorph Linear     nt=3 p=2.5   max|cf-root|/max=nan  mean root=nan cf=8.0000
+RooMomentMorph SineLinear nt=3 p=0.25  max|cf-root|/max=7.22e-01  mean root=4.1480 cf=3.4393
+RooMomentMorph SineLinear nt=3 p=1.4   max|cf-root|/max=4.31e-01  mean root=7.1755 cf=6.6909
+RooMomentMorph SineLinear nt=3 p=2.5   max|cf-root|/max=nan  mean root=nan cf=8.0000
+RooMomentMorph NonLinear  nt=3 p=0.25  max|cf-root|/max=4.84e-04  mean root=3.8437 cf=3.8437
+RooMomentMorph NonLinear  nt=3 p=1.4   max|cf-root|/max=1.46e-03  mean root=6.9194 cf=6.9194

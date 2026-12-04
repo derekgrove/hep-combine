@@ -1,0 +1,17 @@
+--- b58cd41/src/workspace/graph.rs	2026-12-03 18:06:06
++++ mutated/src/workspace/graph.rs	2026-12-03 19:45:39
+@@ -701,12 +701,8 @@
+         "RooUniformBinning" => {
+             let lo = req_f64(b, "_xlo")?;
+             let hi = req_f64(b, "_xhi")?;
+-            let nbins = checked_count(
+-                req_i64(b, "_nbins")?,
+-                MAX_BINNING_BINS,
+-                None,
+-                "RooUniformBinning::_nbins",
+-            )?;
++            let nbins = usize::try_from(req_i64(b, "_nbins")?)
++                .map_err(|_| "RooUniformBinning negative _nbins".to_string())?; // MUTATION: checked_count removed
+             Ok((lo, hi, Some(RooBinning::Uniform { nbins, lo, hi })))
+         }
+         "RooBinning" => {

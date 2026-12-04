@@ -1,0 +1,12 @@
+## COMBINE-FIT F1
+Expected  2.5%: r < 25.3476
+Expected 16.0%: r < 25.7153
+Expected 50.0%: r < 26.2883
+Expected 84.0%: r < 27.0926
+Expected 97.5%: r < 28.0415
+## COMBINE-FIT F2
+Expected  2.5%: r < 1.0892
+Expected 16.0%: r < 1.4507
+Expected 50.0%: r < 2.0144
+Expected 84.0%: r < 2.8059
+Expected 97.5%: r < 3.7406

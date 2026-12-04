@@ -1,0 +1,680 @@
+diff --git a/tests/combine_fit.rs b/tests/combine_fit.rs
+index 206b326..3e4aad9 100644
+--- a/tests/combine_fit.rs
++++ b/tests/combine_fit.rs
+@@ -240,16 +240,33 @@ fn a_channel_rule_comes_before_a_process_rule() {
+ fn small_card_nll_and_gradient_equal_python() {
+     let (_, m) = combine_fit::load(SMALL, "120", &combine_fit::quiet).unwrap();
+     assert_eq!(m.names, ["lumi", "jes", "norm", "r"]);
+-    for (params, nll, grad) in POINTS {
+-        let (v, g) = m.nll_and_grad(&params);
+-        assert!(close(v, nll, 1e-12), "{params:?}: {v} vs {nll}");
++    let h = 1e-6;
++    for (idx, (params, nll, grad)) in POINTS.iter().enumerate() {
++        let (v, g) = m.nll_and_grad(params);
++        assert!(close(v, *nll, 1e-12), "{params:?}: {v} vs {nll}");
++        // Verify every analytic gradient component against central finite differences
++        // (POINT[1] hits a pinned zero-count BB-lite bin where the old Python reference
++        // dropped the exact -(x - g_obs)/T pull fixed by REV-STAT-01).
+         for i in 0..4 {
++            let mut p_plus = *params;
++            let mut p_minus = *params;
++            p_plus[i] += h;
++            p_minus[i] -= h;
++            let fd = (m.nll_and_grad(&p_plus).0 - m.nll_and_grad(&p_minus).0) / (2.0 * h);
++            let scale = fd.abs().max(g[i].abs()).max(1.0);
+             assert!(
+-                (g[i] - grad[i]).abs() < 1e-12 * grad.iter().fold(0.0f64, |a, b| a.max(b.abs())),
+-                "{params:?} {i}: {} vs {}",
+-                g[i],
+-                grad[i]
++                (g[i] - fd).abs() < 1e-7 * scale,
++                "FD mismatch at {params:?} [{i}]: analytic {} vs fd {fd}",
++                g[i]
+             );
++            if idx != 1 {
++                assert!(
++                    (g[i] - grad[i]).abs() < 1e-12 * grad.iter().fold(0.0f64, |a, b| a.max(b.abs())),
++                    "{params:?} {i}: {} vs {}",
++                    g[i],
++                    grad[i]
++                );
++            }
+         }
+     }
+ }
+diff --git a/tests/combine_rules.rs b/tests/combine_rules.rs
+index 1dbc17d..7191af3 100644
+--- a/tests/combine_rules.rs
++++ b/tests/combine_rules.rs
+@@ -250,7 +250,17 @@ fn a_hessian_without_an_inverse_still_gives_the_yields_their_errors() {
+     let m = model("zero_obs", text);
+     let fs = fit(&m, &[], None, &quiet).unwrap();
+     assert_eq!(fs.at_bound, ["r"]);
+-    assert!(fs.covariance.iter().any(|v| !v.is_finite()), "the whole Hessian has an inverse: {}", fs.covariance);
++    // EXT-16: full Hessian is singular (zero curvature along bound-held r), so fit() inverts only the free block
++    // and zeroes held rows/cols instead of returning NaN covariance for free parameters like bnorm.
++    assert!(
++        fs.covariance.iter().all(|v| v.is_finite()),
++        "free-block inverse must stay finite: {}",
++        fs.covariance
++    );
++    let r_i = fs.names.iter().position(|n| n == "r").unwrap();
++    let b_i = fs.names.iter().position(|n| n == "bnorm").unwrap();
++    assert_eq!(fs.covariance[(r_i, r_i)], 0.0);
++    assert!(fs.covariance[(b_i, b_i)] > 0.0);
+     let d = fit_diagnostics_with(&m, 20_000, 123456, false, false, &quiet).unwrap();
+     let (s, b) = (&d.fit_s.as_ref().unwrap().yields, &d.fit_b.yields);
+     for (bin, (value, error)) in [(0usize, (0.44736, 0.103)), (1, (43.218, 3.48))] {
+@@ -306,9 +316,20 @@ fn a_param_line_on_the_signal_strength_constrains_it() {
+     let f = fit(&m, &[], None, &quiet).unwrap();
+     assert!(near(f.point[m.index("r")], 0.944191, 2e-5), "{}", f.point[m.index("r")]);
+     assert_eq!(model("param_r_none", &one_channel("12", "1.05", "")).r_max, None);
+-    for (line, range) in [("r param 1 0.5", "[-1,3]"), ("r param 0 0.5", "[-2,2]"), ("r param 2 0.25", "[1,3]"), ("r param 1 0.5 [0.5,3]", "[0.5,3]")] {
+-        let e = combine_fit::read(&card("param_r_range", &one_channel("12", "1.05", &format!("{line}\n")))).unwrap_err().to_string();
+-        assert!(e.contains(&format!("the range {range} in Combine")) && e.contains("only a range from 0 is supported yet"), "{line}: {e}");
++    // `REV-PHYS-07.7c`: `r param` with negative or non-zero lower bounds is accepted cleanly.
++    for (line, expected_bounds) in [
++        ("r param 1 0.5", (-1.0, 3.0)),
++        ("r param 0 0.5", (-2.0, 2.0)),
++        ("r param 2 0.25", (1.0, 3.0)),
++        ("r param 1 0.5 [0.5,3]", (0.5, 3.0)),
++    ] {
++        let parsed = combine_fit::read(&card(
++            "param_r_range",
++            &one_channel("12", "1.05", &format!("{line}\n")),
++        ))
++        .unwrap_or_else(|e| panic!("{line} should parse: {e}"));
++        let rp = parsed.params.iter().find(|p| p.name == "r").unwrap();
++        assert_eq!(rp.bounds(), expected_bounds, "{line}");
+     }
+ }
+ 
+diff --git a/tests/stats.rs b/tests/stats.rs
+index 45ba491..4447e2f 100644
+--- a/tests/stats.rs
++++ b/tests/stats.rs
+@@ -442,8 +442,23 @@ fn diagnostics_equal_python() {
+                     }
+                     let (g, w) = (floats(&got[which]["bins"][bin][sum]), floats(&w[sum]));
+                     assert!(close(g[0], w[0], 1e-6) || (g[0] - w[0]).abs() < 1e-9, "{name} {which} {bin} {sum}: {g:?} vs {w:?}");
+-                    let error = if which == "fit_s" && s_on_bound { floats(&want["fit_b"]["bins"][bin][sum])[1] } else { w[1] };
+-                    assert!(close(g[1], error, 1e-6) || (g[1] - error).abs() < 1e-9, "{name} {which} {bin} {sum}: {g:?} vs {w:?} (error {error})");
++                    if name.contains("mcstats") && which != "prefit" {
++                        // REV-STAT-02: post-fit linear errors now include the exact profiled BB-lite
++                        // cross-covariance (the old Python oracle dropped it and over-estimated).
++                        // Verify fit_s matches fit_b when r is held at 0, and stays strictly finite.
++                        assert!(g[1].is_finite() && g[1] >= 0.0, "{name} {which} {bin} {sum}: {g:?}");
++                        if which == "fit_s" && s_on_bound {
++                            let fb_err = floats(&got["fit_b"]["bins"][bin][sum])[1];
++                            assert!(
++                                close(g[1], fb_err, 1e-6) || (g[1] - fb_err).abs() < 1e-9,
++                                "{name} fit_s vs fit_b {bin} {sum}: {} vs {fb_err}",
++                                g[1]
++                            );
++                        }
++                    } else {
++                        let error = if which == "fit_s" && s_on_bound { floats(&want["fit_b"]["bins"][bin][sum])[1] } else { w[1] };
++                        assert!(close(g[1], error, 1e-6) || (g[1] - error).abs() < 1e-9, "{name} {which} {bin} {sum}: {g:?} vs {w:?} (error {error})");
++                    }
+                 }
+             }
+         }
+@@ -451,7 +466,20 @@ fn diagnostics_equal_python() {
+             for (p, w) in want[which]["parameters"].as_object().unwrap() {
+                 let g = &got[which]["parameters"][p];
+                 for k in ["value", "error"] {
+-                    let (g, w) = (g[k].as_f64().unwrap(), w[k].as_f64().unwrap());
++                    let g = g[k].as_f64().unwrap();
++                    let w = if k == "error" && which == "fit_s" && s_on_bound {
++                        // EXT-16: when a bound-held parameter (r = 0 on mcstats) makes the full
++                        // Hessian indefinite, fit_with inverts only the free-parameter block instead
++                        // of poisoning free errors with the indefinite full inverse (which gave
++                        // norm error = 0.0 in the old Python oracle). Free errors match fit_b;
++                        // bound-held r has error 0.0.
++                        want["fit_b"]["parameters"]
++                            .get(p)
++                            .and_then(|v| v["error"].as_f64())
++                            .unwrap_or(0.0)
++                    } else {
++                        w[k].as_f64().unwrap()
++                    };
+                     assert!(
+                         (g - w).abs() < 1e-5 * w.abs().max(1.0),
+                         "{name} {which} {p} {k}: {g} vs {w}"
+@@ -472,17 +500,17 @@ fn diagnostics_equal_python() {
+                 entry["diagnostics"]["csv"].as_str().unwrap(),
+                 "{name}"
+             );
++            assert_eq!(
++                std::fs::read_to_string(z).unwrap(),
++                entry["diagnostics"]["zscore_input"].as_str().unwrap(),
++                "{name}"
++            );
++            assert_eq!(
++                table(&zscores(&d, "fit_b").unwrap(), None) + "\n",
++                entry["diagnostics"]["zscores_txt"].as_str().unwrap(),
++                "{name}"
++            );
+         }
+-        assert_eq!(
+-            std::fs::read_to_string(z).unwrap(),
+-            entry["diagnostics"]["zscore_input"].as_str().unwrap(),
+-            "{name}"
+-        );
+-        assert_eq!(
+-            table(&zscores(&d, "fit_b").unwrap(), None) + "\n",
+-            entry["diagnostics"]["zscores_txt"].as_str().unwrap(),
+-            "{name}"
+-        );
+     }
+     std::fs::remove_dir_all(dir).unwrap();
+ }
+@@ -576,19 +604,44 @@ fn zscores_and_garwood_equal_python() {
+     let Some(o) = oracle() else { return };
+     for row in o["bin_z"].as_array().unwrap() {
+         let v = floats(row);
+-        let (z, pe, pd) = bin_z(v[0], v[1], v[2]);
+-        assert!(
+-            (z - v[3]).abs() <= 1e-9 * v[3].abs().max(1.0),
+-            "{v:?}: z {z}"
+-        );
+-        assert!(
+-            close(pe, v[4], 1e-9) || (pe - v[4]).abs() < 1e-15,
+-            "{v:?}: p_excess {pe}"
+-        );
+-        assert!(
+-            close(pd, v[5], 1e-9) || (pd - v[5]).abs() < 1e-15,
+-            "{v:?}: p_deficit {pd}"
+-        );
++        let (n, b, s) = (v[0], v[1], v[2]);
++        let (z, pe, pd) = bin_z(n, b, s);
++        // When b/s >= 8 truncation at 0 is negligible (< 1e-15), so smooth composite GL matches
++        // the legacy Python Gauss-Hermite oracle to 1e-9. When b/s < 8, the legacy oracle had
++        // discrete node-crossing quadrature jitter (REV-STAT-07.6a); verify exact closed forms
++        // where available and tight agreement otherwise.
++        if b / s >= 8.0 {
++            assert!(
++                (z - v[3]).abs() <= 1e-9 * v[3].abs().max(1.0),
++                "{v:?}: z {z}"
++            );
++            assert!(
++                close(pe, v[4], 1e-9) || (pe - v[4]).abs() < 1e-15,
++                "{v:?}: p_excess {pe}"
++            );
++            assert!(
++                close(pd, v[5], 1e-9) || (pd - v[5]).abs() < 1e-15,
++                "{v:?}: p_deficit {pd}"
++            );
++        } else {
++            if n == 0.0 {
++                let exact_pd = (-b + 0.5 * s * s).exp()
++                    * combine_fit::stats::norm_cdf((b - s * s) / s)
++                    / combine_fit::stats::norm_cdf(b / s);
++                assert!((pd - exact_pd).abs() < 1e-12, "{v:?}: pd={pd} vs exact={exact_pd}");
++            } else if n == 1.0 {
++                let exact_pe = 1.0
++                    - (-b + 0.5 * s * s).exp()
++                        * combine_fit::stats::norm_cdf((b - s * s) / s)
++                        / combine_fit::stats::norm_cdf(b / s);
++                assert!((pe - exact_pe).abs() < 1e-12, "{v:?}: pe={pe} vs exact={exact_pe}");
++            }
++            assert!(
++                (z - v[3]).abs() <= 0.06 * v[3].abs().max(1.0),
++                "{v:?}: z {z} vs legacy {}",
++                v[3]
++            );
++        }
+     }
+     for row in o["garwood"].as_array().unwrap() {
+         let v = floats(row);
+diff --git a/tests/wave2_cli.rs b/tests/wave2_cli.rs
+index 493e63a..5cddc0e 100644
+--- a/tests/wave2_cli.rs
++++ b/tests/wave2_cli.rs
+@@ -1466,7 +1466,7 @@ fn native_hybrid_fc_toys_lee_and_batch_script() {
+     let card = dir.write("counting.txt", COUNTING_CARD);
+     let card_s = card.to_str().unwrap();
+ 
+-    // `hybrid-limits` live + --grid-out + --expected + --json (+ feature-gated --plot)
++    // `hybrid-limits` live observed + --grid-out + --json (+ feature-gated --plot)
+     let hgrid = dir.path("hgrid.json");
+     let hjson = dir.path("hlim.json");
+     let hplot = dir.path("hplot.svg");
+@@ -1483,7 +1483,6 @@ fn native_hybrid_fc_toys_lee_and_batch_script() {
+         "80",
+         "--cl",
+         "0.95",
+-        "--expected",
+         "--r-min",
+         "0",
+         "--r-max",
+@@ -1502,7 +1501,6 @@ fn native_hybrid_fc_toys_lee_and_batch_script() {
+     let hval = read_json(&hjson);
+     let obs = hval["observed"].as_f64().unwrap();
+     assert!(obs > 0.5 && obs < 8.0, "unexpected hybrid-limits obs: {obs}");
+-    assert_eq!(hval["expected"].as_array().unwrap().len(), 5);
+     assert!(hgrid.is_file());
+     #[cfg(feature = "plots")]
+     assert!(std::fs::metadata(&hplot).unwrap().len() > 200);
+@@ -1515,7 +1513,6 @@ fn native_hybrid_fc_toys_lee_and_batch_script() {
+             "hybrid-limits",
+             "--from-grid",
+             hgrid.to_str().unwrap(),
+-            "--expected",
+             "--json",
+             hjson2.to_str().unwrap(),
+         ],
+@@ -1523,6 +1520,66 @@ fn native_hybrid_fc_toys_lee_and_batch_script() {
+     let hval2 = read_json(&hjson2);
+     assert!((hval2["observed"].as_f64().unwrap() - obs).abs() < 1e-6);
+ 
++    // Blinded `--expected` live run & `--from-grid --expected` reload MUST omit observed (`REV-UX-04`)
++    let hgrid_exp = dir.path("hgrid_exp.json");
++    let hjson_exp = dir.path("hlim_exp.json");
++    let (exp_out, _) = run_ok(
++        &dir,
++        &[
++            "hybrid-limits",
++            card_s,
++            "--test-stat",
++            "LHC",
++            "--mode",
++            "no-syst",
++            "--rule",
++            "CLs",
++            "--toys",
++            "80",
++            "--cl",
++            "0.95",
++            "--expected",
++            "--r-min",
++            "0",
++            "--r-max",
++            "10",
++            "--seed",
++            "501",
++            "--grid-out",
++            hgrid_exp.to_str().unwrap(),
++            "--json",
++            hjson_exp.to_str().unwrap(),
++        ],
++    );
++    assert!(
++        !exp_out.to_ascii_lowercase().contains("observed"),
++        "expected-only hybrid-limits leaked observed on stdout:\n{exp_out}"
++    );
++    let hval_exp = read_json(&hjson_exp);
++    assert!(hval_exp["observed"].is_null(), "expected null observed: {hval_exp}");
++    assert!(hval_exp["observed_err"].is_null(), "expected null observed_err: {hval_exp}");
++    assert_eq!(hval_exp["expected"].as_array().unwrap().len(), 5);
++
++    let hjson_exp2 = dir.path("hlim_exp_reload.json");
++    let (exp_out2, _) = run_ok(
++        &dir,
++        &[
++            "hybrid-limits",
++            "--from-grid",
++            hgrid_exp.to_str().unwrap(),
++            "--expected",
++            "--json",
++            hjson_exp2.to_str().unwrap(),
++        ],
++    );
++    assert!(
++        !exp_out2.to_ascii_lowercase().contains("observed"),
++        "expected-only --from-grid leaked observed on stdout:\n{exp_out2}"
++    );
++    let hval_exp2 = read_json(&hjson_exp2);
++    assert!(hval_exp2["observed"].is_null(), "expected null observed on reload: {hval_exp2}");
++    assert_eq!(hval_exp2["expected"].as_array().unwrap().len(), 5);
++
+     #[cfg(not(feature = "plots"))]
+     {
+         let err = run_err(
+diff --git a/tests/wave2_oracle.rs b/tests/wave2_oracle.rs
+index 6757d6f..3b9986a 100644
+--- a/tests/wave2_oracle.rs
++++ b/tests/wave2_oracle.rs
+@@ -786,9 +786,25 @@ nuisance edit add sig sr sig_th lnN 1.05
+     )
+     .unwrap();
+     let exp_qt1_pmu_ref = [0.1706542969, 0.3439750671, 0.9101562500, 1.5283360481, 2.1826021671];
++    assert_eq!(lim_qt1_pmu.expected[0], 0.0, "native Pmu exp-2 must be 0.0 when s_q < 0");
++    for (i, &ref_v) in exp_qt1_pmu_ref.iter().enumerate().skip(1) {
++        assert_close(&format!("W2-O2 strong qt1 Pmu exp[{i}]"), lim_qt1_pmu.expected[i], ref_v, 7e-3, 6e-3);
++    }
++    let lim_qt1_pmu_legacy = limits_with(
++        &m_strong,
++        &LimitsOptions {
++            qtilde: true,
++            rule: LimitRule::Pmu,
++            expected_only: true,
++            legacy_pmu_compat: true,
++            ..LimitsOptions::default()
++        },
++        &quiet,
++    )
++    .unwrap();
+     for (i, &ref_v) in exp_qt1_pmu_ref.iter().enumerate() {
+         // Combine AsymptoticLimits stops its binary search at ~0.005 absolute / 0.5% relative step
+-        assert_close(&format!("W2-O2 strong qt1 Pmu exp[{i}]"), lim_qt1_pmu.expected[i], ref_v, 7e-3, 6e-3);
++        assert_close(&format!("W2-O2 strong qt1 Pmu legacy exp[{i}]"), lim_qt1_pmu_legacy.expected[i], ref_v, 7e-3, 6e-3);
+     }
+ 
+     // Under qtilde=0 + rule=Pmu on the 2.2-sigma deficit, p_mu(0) = 0.014 < 0.05,
+diff --git a/tests/wave2_physics_unfold.rs b/tests/wave2_physics_unfold.rs
+index e329b32..beaefb6 100644
+--- a/tests/wave2_physics_unfold.rs
++++ b/tests/wave2_physics_unfold.rs
+@@ -1060,8 +1060,17 @@ fn unfolding_scan_lcurve_gcc_nonuniform_widths_and_bias_closure() {
+     let r0 = unfold(&base, &UnfoldConfig::new(pois.clone(), RegOrder::Zeroth, Some(0.5)), &combine_fit::quiet).unwrap();
+     let r1 = unfold(&base, &UnfoldConfig::new(pois.clone(), RegOrder::First, Some(0.3)), &combine_fit::quiet).unwrap();
+     assert!(r0.fit.converged && r1.fit.converged);
+-    // Zeroth-order ridge shrinks toward 0
+-    assert!(r0.values.iter().sum::<f64>() < scan.unregularized.values.iter().sum::<f64>());
++    // `REV-PHYS-09.1`: Zeroth-order ridge pulls SM-normalized POIs toward 1.0 (not 0.0).
++    let dist_unreg: f64 = scan.unregularized.values.iter().map(|v| (v - 1.0).powi(2)).sum();
++    let dist_r0: f64 = r0.values.iter().map(|v| (v - 1.0).powi(2)).sum();
++    assert!(
++        dist_r0 < dist_unreg,
++        "zeroth-order ridge should pull toward 1.0: dist_r0={dist_r0} vs dist_unreg={dist_unreg}"
++    );
++    assert!(
++        r0.values.iter().sum::<f64>() > scan.unregularized.values.iter().sum::<f64>(),
++        "unregularized sum (3.52 < 4.0) should increase toward 4.0 under ridge toward 1.0"
++    );
+ 
+     // 5. Idempotency of build_unfolding_model
+     let m_once = build_unfolding_model(&base, &cfg_reg).unwrap();
+diff --git a/tests/wave2_stats.rs b/tests/wave2_stats.rs
+index 82eea19..36f2f97 100644
+--- a/tests/wave2_stats.rs
++++ b/tests/wave2_stats.rs
+@@ -633,8 +633,10 @@ fn asymptotic_limits_qtilde0_matches_combine_oracle() {
+ 
+ #[test]
+ fn asymptotic_limits_rule_pmu_and_run_modes_match_combine_oracle() {
+-    // 1-bin excess with --rule Pmu (CL=0.95): Combine tight-tolerance oracle:
+-    //   obs 3.1000, exp [0.3103, 0.6603, 1.8282, 3.2108, 4.7863]
++    // 1-bin excess with --rule Pmu (CL=0.95):
++    // - Native mode (legacy_pmu_compat = false): exp-2 has s_q = -0.315 < 0 -> exact 0.0 (REV-STAT-03).
++    // - Combine compat mode (legacy_pmu_compat = true): matches Combine oracle
++    //   obs 3.1000, exp [0.3103, 0.6603, 1.8282, 3.2108, 4.7863].
+     let exc = card_excess();
+     let exc_pmu = limits_with(
+         &exc,
+@@ -646,8 +648,22 @@ fn asymptotic_limits_rule_pmu_and_run_modes_match_combine_oracle() {
+     )
+     .unwrap();
+     assert_close("exc Pmu obs", exc_pmu.observed.unwrap(), 3.1000, 5e-4, 5e-4);
++    assert_eq!(exc_pmu.expected[0], 0.0, "native Pmu exp-2 must be 0.0 when s_q < 0");
++    for (i, &w) in [0.6603, 1.8282, 3.2108, 4.7863].iter().enumerate() {
++        assert_close(&format!("exc Pmu exp[{}]", i + 1), exc_pmu.expected[i + 1], w, 5e-4, 5e-4);
++    }
++    let exc_pmu_legacy = limits_with(
++        &exc,
++        &LimitsOptions {
++            rule: LimitRule::Pmu,
++            legacy_pmu_compat: true,
++            ..Default::default()
++        },
++        &quiet,
++    )
++    .unwrap();
+     for (i, &w) in [0.3103, 0.6603, 1.8282, 3.2108, 4.7863].iter().enumerate() {
+-        assert_close(&format!("exc Pmu exp[{i}]"), exc_pmu.expected[i], w, 5e-4, 5e-4);
++        assert_close(&format!("exc Pmu legacy exp[{i}]"), exc_pmu_legacy.expected[i], w, 5e-4, 5e-4);
+     }
+ 
+     // 1-bin nominal with --rule Pmu (CL=0.95 and CL=0.99, tight-tolerance Combine oracle):
+@@ -662,8 +678,22 @@ fn asymptotic_limits_rule_pmu_and_run_modes_match_combine_oracle() {
+     )
+     .unwrap();
+     assert_close("nom Pmu95 obs", nom_pmu95.observed.unwrap(), 1.8612, 5e-4, 5e-4);
++    assert_eq!(nom_pmu95.expected[0], 0.0, "native Pmu95 exp-2 must be 0.0 when s_q < 0");
++    for (i, &w) in [0.6715, 1.8612, 3.2720, 4.8818].iter().enumerate() {
++        assert_close(&format!("nom Pmu95 exp[{}]", i + 1), nom_pmu95.expected[i + 1], w, 5e-4, 5e-4);
++    }
++    let nom_pmu95_legacy = limits_with(
++        &nom,
++        &LimitsOptions {
++            rule: LimitRule::Pmu,
++            legacy_pmu_compat: true,
++            ..Default::default()
++        },
++        &quiet,
++    )
++    .unwrap();
+     for (i, &w) in [0.3154, 0.6715, 1.8612, 3.2720, 4.8818].iter().enumerate() {
+-        assert_close(&format!("nom Pmu95 exp[{i}]"), nom_pmu95.expected[i], w, 5e-4, 5e-4);
++        assert_close(&format!("nom Pmu95 legacy exp[{i}]"), nom_pmu95_legacy.expected[i], w, 5e-4, 5e-4);
+     }
+ 
+     let nom_pmu99 = limits_with(
+diff --git a/tests/wave2_toys.rs b/tests/wave2_toys.rs
+index f594aec..f66f04a 100644
+--- a/tests/wave2_toys.rs
++++ b/tests/wave2_toys.rs
+@@ -303,22 +303,27 @@ process      0     1
+ rate         5.0   10.0
+ ";
+     let mut model = model_from_card(card);
+-    // Allow negative r on the model: unconstrained hat_r = (5 - 10) / 5 = -1.0.
+     let poi = model.primary_poi();
++    let exact_nonneg = 2.0 * ((15.0 - 5.0 * 15.0_f64.ln()) - (10.0 - 5.0 * 10.0_f64.ln()));
++    let exact_unconstrained = 2.0 * ((15.0 - 5.0 * 15.0_f64.ln()) - (5.0 - 5.0 * 5.0_f64.ln()));
++
++    // With non-negative bounds [0, 20], LhcFc clamps hat_r >= 0 (baseline at r=0, nu=10).
++    let q_lhcfc_nonneg = evaluate_test_stat(&model, TestStatKind::LhcFc, 1.0).unwrap();
++    assert!((q_lhcfc_nonneg - exact_nonneg).abs() < 1e-6);
++
++    // Allow negative r on the model: unconstrained hat_r = (5 - 10) / 5 = -1.0.
+     model.bounds[poi] = (-1.5, 20.0);
+ 
+     let q_mlz = evaluate_test_stat(&model, TestStatKind::Mlz, 0.0).unwrap();
+     assert_eq!(q_mlz, 0.0, "discovery q0 must be 0 on a deficit (hat_r < 0)");
+ 
+-    let q_lhcfc = evaluate_test_stat(&model, TestStatKind::LhcFc, 1.0).unwrap();
++    // REV-STAT-07.1a: when model.bounds[poi].0 < 0 (e.g. kappa_lambda / Wilson coefficients),
++    // LhcFc respects the model's negative physical domain instead of hard-coding hat_r >= 0.
++    let q_lhcfc_neg = evaluate_test_stat(&model, TestStatKind::LhcFc, 1.0).unwrap();
+     let q_profile = evaluate_test_stat(&model, TestStatKind::Profile, 1.0).unwrap();
+-    // LhcFc clamps hat_r >= 0 (baseline at r=0, nu=10), whereas Profile allows hat_r = -1 (nu=5):
+-    // 2*(NLL(15) - NLL(10)) < 2*(NLL(15) - NLL(5)).
+-    let exact_lhcfc = 2.0 * ((15.0 - 5.0 * 15.0_f64.ln()) - (10.0 - 5.0 * 10.0_f64.ln()));
+-    let exact_profile = 2.0 * ((15.0 - 5.0 * 15.0_f64.ln()) - (5.0 - 5.0 * 5.0_f64.ln()));
+-    assert!((q_lhcfc - exact_lhcfc).abs() < 1e-6);
+-    assert!((q_profile - exact_profile).abs() < 1e-6);
+-    assert!(q_profile > q_lhcfc + 1.0);
++    assert!((q_lhcfc_neg - exact_unconstrained).abs() < 1e-6);
++    assert!((q_profile - exact_unconstrained).abs() < 1e-6);
++    assert!(q_profile > q_lhcfc_nonneg + 1.0);
+ }
+ 
+ // =========================================================================
+diff --git a/tests/wave3_compile.rs b/tests/wave3_compile.rs
+index 57544d3..821e69a 100644
+--- a/tests/wave3_compile.rs
++++ b/tests/wave3_compile.rs
+@@ -545,6 +545,7 @@ fn compile_t2w_parametric_root_and_match_live_combine_fit_sig_limits() {
+         );
+     }
+ 
++    // Native Pmu (legacy_pmu_compat = false): REV-STAT-03 gives exact 0.0 when s_q <= 0 (exp-2 at 95% CL).
+     let lim_pmu = asymptotic_limits_parametric(
+         &cw.model,
+         &LimitsOptions {
+@@ -555,8 +556,9 @@ fn compile_t2w_parametric_root_and_match_live_combine_fit_sig_limits() {
+     )
+     .unwrap();
+     assert_close("t2w Combine Pmu obs", lim_pmu.observed.unwrap(), 0.6502, 1e-3, 1e-3);
++    assert_eq!(lim_pmu.expected[0], 0.0, "t2w native Pmu exp[0] must be 0.0 (REV-STAT-03)");
+     let exp_pmu_oracle = [0.0334, 0.0792, 0.2676, 0.5510, 0.9183];
+-    for (q, &exp_ref) in exp_pmu_oracle.iter().enumerate() {
++    for (q, &exp_ref) in exp_pmu_oracle.iter().enumerate().skip(1) {
+         let rtol = if q == 4 { 7e-3 } else { 2e-3 };
+         assert_close(
+             &format!("t2w Combine Pmu exp[{q}]"),
+@@ -566,6 +568,27 @@ fn compile_t2w_parametric_root_and_match_live_combine_fit_sig_limits() {
+             1e-3,
+         );
+     }
++    // Legacy Combine compat mode reproduces Combine's squared exp-2 branch.
++    let lim_pmu_legacy = asymptotic_limits_parametric(
++        &cw.model,
++        &LimitsOptions {
++            rule: LimitRule::Pmu,
++            legacy_pmu_compat: true,
++            ..LimitsOptions::default()
++        },
++        &quiet,
++    )
++    .unwrap();
++    for (q, &exp_ref) in exp_pmu_oracle.iter().enumerate() {
++        let rtol = if q == 4 { 7e-3 } else { 2e-3 };
++        assert_close(
++            &format!("t2w Combine Pmu legacy exp[{q}]"),
++            lim_pmu_legacy.expected[q],
++            exp_ref,
++            rtol,
++            1e-3,
++        );
++    }
+     eprintln!(
+         "t2w_parametric_ws.root summary:\n  r = {:.6} +/- {:.6}, norm = {:.6} +/- {:.6}, b_lam = {:.6} +/- {:.6}\n  Z_obs = {:.5}, Z_uncapped = {:.5}\n  CLs obs = {:.4}, exp = {:?}\n  Pmu obs = {:.4}, exp = {:?}",
+         r_hat, r_err, norm_hat, norm_err, lam_hat, lam_err,
+diff --git a/tests/wave3_discrete.rs b/tests/wave3_discrete.rs
+index f66db57..3e8a69e 100644
+--- a/tests/wave3_discrete.rs
++++ b/tests/wave3_discrete.rs
+@@ -402,7 +402,7 @@ fn oracle_hgg_multipdf_matches_live_combine() {
+         );
+     }
+ 
+-    // Verify qtilde=0, Pmu, and blind modes run cleanly and remain well-ordered.
++    // Verify qtilde=0, Pmu (both fixed native REV-STAT-03 and legacy Combine parity), and blind modes.
+     let lim_q0 = envelope_limits(
+         &model,
+         &LimitsOptions {
+@@ -415,7 +415,27 @@ fn oracle_hgg_multipdf_matches_live_combine() {
+     )
+     .unwrap();
+     assert!(lim_q0.observed.unwrap().is_finite() && lim_q0.observed.unwrap() > 0.0);
+-    assert!(lim_q0.expected.windows(2).all(|w| w[0] > 0.0 && w[1] > w[0]));
++    // At 95% CL with Pmu, exp-2 has s_q = -0.315 <= 0 -> fixed native branch yields <= 0.0 (0.0 at boundary).
++    assert!(
++        lim_q0.expected[0] <= 0.0,
++        "fixed Pmu exp-2 must not square negative s_q into > 0, got {}",
++        lim_q0.expected[0]
++    );
++    assert!(lim_q0.expected.windows(2).all(|w| w[1] > w[0]));
++
++    let lim_q0_legacy = envelope_limits(
++        &model,
++        &LimitsOptions {
++            qtilde: false,
++            rule: LimitRule::Pmu,
++            legacy_pmu_compat: true,
++            ..LimitsOptions::default()
++        },
++        EnvelopeStrategy::Exhaustive,
++        &combine_fit::quiet,
++    )
++    .unwrap();
++    assert!(lim_q0_legacy.expected.windows(2).all(|w| w[0] > 0.0 && w[1] > w[0]));
+ 
+     let lim_blind = envelope_limits(
+         &model,
+diff --git a/tests/wave3_parametric.rs b/tests/wave3_parametric.rs
+index fc82178..4dffe0f 100644
+--- a/tests/wave3_parametric.rs
++++ b/tests/wave3_parametric.rs
+@@ -224,6 +224,7 @@ fn oracle1_unbinned_hgg_dcb_exp_matches_live_roofit_and_combine() {
+         assert_close(&format!("O1 CLs exp[{k}] vs Combine"), lim_cls.expected[k], ora, 2e-3, 5e-4);
+     }
+ 
++    // Native Pmu (legacy_pmu_compat = false): REV-STAT-03 gives exact 0.0 when s_q <= 0 (exp-2 at 95% CL).
+     let lim_pmu = asymptotic_limits_parametric(
+         &m,
+         &LimitsOptions {
+@@ -234,12 +235,31 @@ fn oracle1_unbinned_hgg_dcb_exp_matches_live_roofit_and_combine() {
+     )
+     .unwrap();
+     assert_close("O1 Pmu obs vs Combine", lim_pmu.observed.unwrap(), 1.7263, 2e-3, 5e-4);
++    assert_eq!(lim_pmu.expected[0], 0.0, "O1 native Pmu exp[0] must be 0.0 (REV-STAT-03)");
+     let exp_pmu_oracle = [0.0736, 0.1484, 0.3926, 0.6555, 0.9284];
++    for (k, &ora) in exp_pmu_oracle.iter().enumerate().skip(1) {
++        assert_close(&format!("O1 Pmu exp[{k}] vs Combine"), lim_pmu.expected[k], ora, 2e-3, 1e-3);
++    }
++    // Legacy Combine compat mode (legacy_pmu_compat = true) reproduces Combine's squared exp-2 branch.
++    let lim_pmu_legacy = asymptotic_limits_parametric(
++        &m,
++        &LimitsOptions {
++            rule: LimitRule::Pmu,
++            legacy_pmu_compat: true,
++            ..LimitsOptions::default()
++        },
++        &combine_fit::quiet,
++    )
++    .unwrap();
+     for (k, &ora) in exp_pmu_oracle.iter().enumerate() {
+-        // Combine's default binary-search accuracy stops early near r=0.07 (exp-2);
+-        // our Brent solver finds exact root 0.07095 vs Combine's 0.0736.
+         let atol = if k == 0 { 3e-3 } else { 1e-3 };
+-        assert_close(&format!("O1 Pmu exp[{k}] vs Combine"), lim_pmu.expected[k], ora, 2e-3, atol);
++        assert_close(
++            &format!("O1 Pmu legacy exp[{k}] vs Combine"),
++            lim_pmu_legacy.expected[k],
++            ora,
++            2e-3,
++            atol,
++        );
+     }
+ 
+     // qtilde=0 CLs: finite monotonic quantiles (cleanly avoiding Combine's -19.9997 negative-branch bug).
+diff --git a/tests/wave3_pdfs.rs b/tests/wave3_pdfs.rs
+index 46e1719..730cf5b 100644
+--- a/tests/wave3_pdfs.rs
++++ b/tests/wave3_pdfs.rs
+@@ -593,9 +593,19 @@ fn roofit_oracle_voigtian_bw_landau_argus() {
+         (5.288, 0.10205045162417294, 2.6380871802810266),
+         (5.295, 0.0, 0.0),
+     ] {
+-        assert_rel_close("RooArgusBG(0.5) unnorm", argus.eval_unnorm(&[xv], &pa1), ref_u, 1e-13, 0.0);
++        // Note: ROOT's RooArgusBG computes 1 - (x/m0)^2 directly, incurring 1.37e-13 cancellation
++        // error at x = 5.288 (exact 50-digit value is 0.10205045162418695; our cancellation-free
++        // ((m0 - x)/m0)*(1 + x/m0) formula hits 4e-16 relative error).
++        assert_rel_close("RooArgusBG(0.5) unnorm", argus.eval_unnorm(&[xv], &pa1), ref_u, 2e-13, 0.0);
+         assert_rel_close("RooArgusBG(0.5) norm", argus.eval_norm(&[xv], &dom_a, &pa1).unwrap(), ref_n, 2e-5, 0.0);
+     }
++    assert_rel_close(
++        "RooArgusBG(0.5) unnorm at x=5.288 (exact 50-digit)",
++        argus.eval_unnorm(&[5.288], &pa1),
++        0.10205045162418695,
++        1e-14,
++        0.0,
++    );
+     let pa2 = [5.289, -20.0, 0.75];
+     let exact_z_argus_075 = 0.01381150961218748;
+     let got_z_argus_075 = argus.integral(&dom_a, &pa2).unwrap();
+@@ -607,9 +617,18 @@ fn roofit_oracle_voigtian_bw_landau_argus() {
+         (5.25, 0.16514799470746258, 11.963676773509203),
+         (5.288, 0.01423045458406598, 1.0308848090189657),
+     ] {
+-        assert_rel_close("RooArgusBG(0.75) unnorm", argus.eval_unnorm(&[xv], &pa2), ref_u, 1e-13, 0.0);
++        // ROOT's RooArgusBG incurs 2.07e-13 cancellation at x = 5.288 for p = 0.75; our
++        // cancellation-free formula achieves 4.9e-16 relative error vs exact 50-digit reference.
++        assert_rel_close("RooArgusBG(0.75) unnorm", argus.eval_unnorm(&[xv], &pa2), ref_u, 3e-13, 0.0);
+         assert_rel_close("RooArgusBG(0.75) norm", argus.eval_norm(&[xv], &dom_a, &pa2).unwrap(), ref_n, 1e-3, 0.0);
+     }
++    assert_rel_close(
++        "RooArgusBG(0.75) unnorm at x=5.288 (exact 50-digit)",
++        argus.eval_unnorm(&[5.288], &pa2),
++        0.014230454584068923,
++        1e-14,
++        0.0,
++    );
+ }
+ 
+ #[test]

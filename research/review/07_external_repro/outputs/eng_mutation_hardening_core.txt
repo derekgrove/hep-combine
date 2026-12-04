@@ -1,0 +1,159 @@
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling libm v0.2.16
+   Compiling version_check v0.9.5
+   Compiling autocfg v1.5.1
+   Compiling libc v0.2.191
+   Compiling cfg-if v1.0.5
+   Compiling simd-adler32 v0.3.10
+   Compiling arrayvec v0.7.8
+   Compiling log v0.4.34
+   Compiling smallvec v1.16.3
+   Compiling adler2 v2.0.1
+   Compiling num-traits v0.2.19
+   Compiling crc32fast v1.5.2
+   Compiling serde_core v1.0.229
+   Compiling generic-array v0.14.7
+   Compiling typenum v1.20.1
+   Compiling miniz_oxide v0.9.1
+   Compiling zlib-rs v0.6.8
+   Compiling memchr v2.8.3
+   Compiling slotmap v1.1.1
+   Compiling float-cmp v0.9.0
+   Compiling hashbrown v0.17.1
+   Compiling crossbeam-utils v0.8.23
+   Compiling syn v3.0.9
+   Compiling equivalent v1.0.3
+   Compiling strict-num v0.1.1
+   Compiling arrayref v0.3.9
+   Compiling crossbeam-epoch v0.9.21
+   Compiling bitflags v2.13.2
+   Compiling memmap2 v0.9.11
+   Compiling core_maths v0.1.1
+   Compiling indexmap v2.14.2
+   Compiling ttf-parser v0.25.1
+   Compiling crypto-common v0.1.7
+   Compiling block-buffer v0.10.4
+   Compiling kurbo v0.11.3
+   Compiling polycool v0.4.0
+   Compiling miniz_oxide v0.8.9
+   Compiling fdeflate v0.3.7
+   Compiling siphasher v1.0.4
+   Compiling unicode-bidi-mirroring v0.4.0
+   Compiling unicode-properties v0.1.4
+   Compiling bitflags v1.3.2
+   Compiling unicode-ccc v0.4.0
+   Compiling thiserror v2.0.21
+   Compiling itoa v1.0.18
+   Compiling tinyvec v1.13.3
+   Compiling crossbeam-deque v0.8.8
+   Compiling bytemuck_derive v1.12.1
+   Compiling zmij v1.0.23
+   Compiling unicode-script v0.5.8
+   Compiling thiserror-impl v2.0.21
+   Compiling svgtypes v0.15.3
+   Compiling approx v0.5.1
+   Compiling kurbo v0.13.1
+   Compiling digest v0.10.7
+   Compiling cpufeatures v0.2.17
+   Compiling flate2 v1.1.10
+   Compiling bytemuck v1.25.2
+   Compiling matrixmultiply v0.3.11
+   Compiling png v0.17.16
+   Compiling font-types v0.11.3
+   Compiling tiny-skia-path v0.11.4
+   Compiling simplecss v0.2.2
+   Compiling serde_json v1.0.154
+   Compiling roxmltree v0.20.0
+   Compiling read-fonts v0.39.2
+   Compiling data-url v0.3.2
+   Compiling fontdb v0.23.0
+   Compiling rustybuzz v0.20.1
+   Compiling base64 v0.22.1
+   Compiling unicode-bidi v0.3.18
+   Compiling unicode-vo v0.1.0
+   Compiling imagesize v0.13.0
+   Compiling pico-args v0.5.0
+   Compiling xmlwriter v0.1.0
+   Compiling rayon-core v1.13.0
+   Compiling tiny-skia v0.11.4
+   Compiling wide v1.7.1
+   Compiling rgb v0.8.53
+   Compiling sha2 v0.10.9
+   Compiling num-integer v0.1.47
+   Compiling num-complex v0.4.6
+   Compiling aho-corasick v1.1.5
+   Compiling rustc-hash v2.1.3
+   Compiling rawpointer v0.2.1
+   Compiling foldhash v0.2.0
+   Compiling twox-hash v2.1.5
+   Compiling serde v1.0.229
+   Compiling winnow v1.0.4
+   Compiling ryu v1.0.23
+   Compiling regex-syntax v0.8.11
+   Compiling toml_parser v1.1.5+spec-1.1.0
+   Compiling pdf-writer v0.12.1
+   Compiling usvg v0.45.1
+   Compiling ruzstd v0.8.3
+   Compiling resvg v0.45.1
+   Compiling regex-automata v0.4.18
+   Compiling num-rational v0.4.2
+   Compiling write-fonts v0.48.1
+   Compiling skrifa v0.42.1
+   Compiling xz4rust v0.2.3
+   Compiling simba v0.10.2
+   Compiling toml_datetime v0.7.5+spec-1.1.0
+   Compiling serde_spanned v1.1.2
+   Compiling robust v1.2.0
+   Compiling lz4_flex v0.11.6
+   Compiling xxhash-rust v0.8.19
+   Compiling winnow v0.7.15
+   Compiling once_cell v1.21.4
+   Compiling either v1.19.0
+   Compiling rayon v1.12.0
+   Compiling hep-root v0.4.0
+   Compiling toml v0.9.12+spec-1.1.0
+   Compiling delaunator v1.1.0
+   Compiling regex v1.13.1
+   Compiling statrs v0.19.1
+   Compiling nalgebra v0.35.0
+   Compiling subsetter v0.2.6
+   Compiling svg2pdf v0.13.0
+   Compiling combine-fit v1.0.1 (/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/cf-mut)
+    Finished `release` profile [optimized + debuginfo] target(s) in 4m 21s
+     Running tests/hardening_core.rs (target/release/deps/hardening_core-e19a42b6c3742383)
+
+running 16 tests
+test rev_num05_brentq_nan_error_and_poisson_errors_nan_no_hang ... ok
+test rev_stat01_pinned_bb_gradient_hvp_and_cards_abc_match_combine ... FAILED
+test ext16_zero_curvature_bound_held_param_never_poisons_free_poi_with_nan ... ok
+test ext09_property_grad_and_hvp_across_diverse_models ... ok
+test rev_stat06_toy_sampling_resamples_within_bounds_without_dirac_spike ... ok
+test rev_stat06_3_and_num05_6_saddle_escape_and_poisson_rng ... ok
+test rev_num05_sqrt_at_fixed_zero_and_pow_fixed_exponent_converge ... ok
+test rev_stat05_clopper_pearson_zero_surviving_toys_never_inf_pm_zero ... ok
+test rev_phys08_3_postfit_shapes_respects_initial_pois_and_fixes_all_pois_in_fit_b ... ok
+test rev_stat07_6a_bin_z_finite_at_zero_and_strictly_monotone_in_b ... ok
+test rev_num03_scale_relative_fd_step_across_21_orders_of_magnitude ... ok
+test rev_stat03_pmu_negative_sq_and_ext20_try_significance ... ok
+test rev_stat07_feldman_cousins_negative_domain_strict_bounds_and_disjoint_islands ... ok
+test ext13_masked_channel_invariance_and_chi2_exclusion ... ok
+test rev_stat02_linear_matches_toy_and_exact_on_bb_card_and_multi_poi_jacobian ... ok
+test rev_stat04_and_ext15_multidim_refreshes_singles_and_preserves_signed_negative_dnll ... ok
+
+failures:
+
+---- rev_stat01_pinned_bb_gradient_hvp_and_cards_abc_match_combine stdout ----
+
+thread 'rev_stat01_pinned_bb_gradient_hvp_and_cards_abc_match_combine' (7312078) panicked at tests/hardening_core.rs:83:9:
+Card A r=-1.5: grad[1] (r) mismatch: analytic=0.2189493611840581 vs fd=0.0225111317736511 (diff=0.196438229410407)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    rev_stat01_pinned_bb_gradient_hvp_and_cards_abc_match_combine
+
+test result: FAILED. 15 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
+
+error: test failed, to rerun pass `--test hardening_core`

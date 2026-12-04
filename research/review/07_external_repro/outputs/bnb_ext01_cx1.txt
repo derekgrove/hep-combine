@@ -1,0 +1,10 @@
+config: b_bumps=125:-160 count=gmn1 n_a=6 dfa=0.05
+combinations = 128; Auto.resolve = Exhaustive
+Exhaustive     : winner [0,0,0,0,0,0,0] pen_nll = 22.110735 evaluated 128/128 resolved=Exhaustive heuristic=false bma_exact=true fallback=false unsound_prunes=0 (max 0.0000) d_vs_exh=+0.000000 t=2.67s
+    warnings: 
+BranchAndBound : winner [0,0,0,0,0,0,0] pen_nll = 22.110735 evaluated 2/128 resolved=BranchAndBound heuristic=false bma_exact=false fallback=false unsound_prunes=0 (max 0.0000) d_vs_exh=+0.000000 t=0.16s
+    warnings: 
+Auto           : winner [0,0,0,0,0,0,0] pen_nll = 22.110735 evaluated 128/128 resolved=Exhaustive heuristic=false bma_exact=true fallback=false unsound_prunes=0 (max 0.0000) d_vs_exh=+0.000000 t=3.43s
+    warnings: 
+CoordDescent   : winner [0,0,0,0,0,0,0] pen_nll = 22.110735 evaluated 8/128 resolved=CoordDescent heuristic=true bma_exact=false fallback=false unsound_prunes=0 (max 0.0000) d_vs_exh=+0.000000 t=0.24s
+    warnings: CoordDescent is a heuristic local search; returned winner is not guaranteed to be the global envelope minimum

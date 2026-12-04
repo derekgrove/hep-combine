@@ -1,0 +1,66 @@
+
+thread 'combine-fit-rooworkspace-reader' (7339653) panicked at /Users/derekgrove/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/hep-root-0.4.0/src/tree.rs:314:24:
+range start index 65380 out of range for slice of length 132
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+version 1.0.1 exports ['FitResult', 'Model', 'PyFitResult', 'PyModel', 'PyWorkspace', 'Workspace', 'apply_rebin_map', 'auto_rebin', 'load_workspace']
+[OK]   Model.load(c1_count): Model(path="$D/interop_inputs/cards/c1_count.txt", bins=1, params=3, pois=["r"])
+[OK]   fit(): {'nll': -17.818879797456006, 'edm': 1.968307111440957e-23, 'converged': True, 'message': 'converged', 'seconds': 0.000342708, 'names': ['lumi', 'bsys', 'r'], 'values': [9.194550559027113e-13, 2.497190399538612e-12, 0.7499999999942264], 'errors': [0.99999999999
+[OK]   limits(): {'exp-2': 0.9737461384598641, 'exp-1': 1.3345200983084553, 'exp0': 1.9373495552320388, 'exp+1': 2.8709886064292456, 'exp+2': 4.110160835801245, 'obs': 2.6253265864224757, 'cl': 0.95, 'qtilde': True, 'rule': 'CLs', 'blind': False}
+[OK]   significance(): {'significance': 0.86678003254467, 'q0': 0.7513076248181392, 'best_r': 0.7499999999942264, 'pvalue': 0.19303127230110292, 'uncapped': False, 'null_signal': 0.0}
+[OK]   significance(expected=True): {'significance': 1.135330636202798, 'q0': 1.2889756535006498, 'best_r': 1.0, 'pvalue': 0.1281184052573158, 'uncapped': False, 'null_signal': 0.0}
+[OK]   impacts(): {'poi': 'r', 'poi_fit': [0.0, 0.7499999999942264, 1.750573529577296], 'params': [{'name': 'bsys', 'fit': [-0.9999999999976147, 2.497190399538612e-12, 1.000000000002609], 'prefit': [-1.0, 0.0, 1.0], 'constrained': True, 'groups': [], 'r': [1.0434782560481213, 0
+[OK]   multidim_singles(): {'poi_names': ['r'], 'best_poi_values': [0.7499999999942264], 'best_nll': -17.818879797456006, 'converged': True, 'intervals': [{'name': 'r', 'best': 0.7499999999942264, 'lo_68': 0.0, 'hi_68': 1.7505735295772844, 'err_lo_68': 0.7499999999942264, 'err_hi_68': 1
+[OK]   summary(): '$D/interop_inputs/cards/c1_count.txt\n  1 bins, 2 processes (1 signal), 2 (bin, process) cells\n  2 lnN nuisances (3 entries), 0 rateParams, 0 param constraints, autoMCStats: no\n  model: 3 par
+[OK]   names/pois/bins: (['lumi', 'bsys', 'r'], ['r'], ['ch1'])
+[OK]   to_csv(): 'channel,process,process_id,is_signal,rate,observation,lumi,bsys,rate_params,auto_mc_stats\nch1,sig,0,true,4,12,1.025,-,,false\nch1,bkg,1,false,9,12,1.025,1.15,,false\n'
+[OK]   prune(): (Model(path="$D/interop_inputs/cards/c1_count.txt", bins=1, params=2, pois=["r"]), 'PruneReport: dropped 2 lnN entries, 1 systematics, 0 cells (0 processes)\n  dimensions: cells 2 -> 2, jmax 1 -
+[OK]   Model.load(s1_shape): Model(path="$D/interop_inputs/cards/s1_shape.txt", bins=7, params=4, pois=["r"])
+[OK]   s1 limits(): {'exp-2': 0.42318097448973135, 'exp-1': 0.5888270089556634, 'exp0': 0.8718921779750706, 'exp+1': 1.3199384680083883, 'exp+2': 1.9237563727246165, 'obs': 1.4242285237261876, 'cl': 0.95, 'qtilde': True, 'rule': 'CLs', 'blind': False}
+---- bad input
+[RuntimeError] load(missing): /nonexistent/card.txt: No such file or directory (os error 2)
+[TypeError] load(123): 'int' object is not an instance of 'str'
+[RuntimeError] from_text(garbage): card.txt:5: expected a number, got 'x'
+[RuntimeError] from_text(''): card.txt: no bin/observation lines
+[RuntimeError] fit(fixed={'nope': 1}): cannot fix nope: no such parameter
+[OK]   fit(fixed={'r': nan}): {'nll': inf, 'edm': inf, 'converged': False, 'message': 'NLL is not finite', 'seconds': 2.9542e-05, 'names': ['lumi', 'bsys'], 'values': [0.0, 0.0], 'errors': [nan, nan], 'at_bound': [], 'warnings': [], 'covariance': [[nan, nan], [nan, nan]], 'params': {'lumi'
+[OK]   fit(fixed={'r': -5}): {'nll': inf, 'edm': inf, 'converged': False, 'message': 'NLL is not finite', 'seconds': 6.333e-06, 'names': ['lumi', 'bsys'], 'values': [0.0, 0.0], 'errors': [nan, nan], 'at_bound': [], 'warnings': [], 'covariance': [[nan, nan], [nan, nan]], 'params': {'lumi':
+[OK]   fit(fixed={'r': inf}): {'nll': inf, 'edm': inf, 'converged': False, 'message': 'NLL is not finite', 'seconds': 6.5e-06, 'names': ['lumi', 'bsys'], 'values': [0.0, 0.0], 'errors': [nan, nan], 'at_bound': [], 'warnings': [], 'covariance': [[nan, nan], [nan, nan]], 'params': {'lumi': {
+[TypeError] fit(fixed={'r': 'a'}): must be real number, not str
+[RuntimeError] limits(cl=nan): a confidence level of nan: a limit has one above 0 and below 1
+[RuntimeError] limits(cl=1.5): a confidence level of 1.5: a limit has one above 0 and below 1
+[RuntimeError] limits(cl=0): a confidence level of 0: a limit has one above 0 and below 1
+[ValueError] limits(rule='foo'): unknown limit rule 'foo' (expected 'CLs' or 'Pmu')
+[RuntimeError] significance(expect_signal=nan, expected=True): significance_with: expect_signal must be finite, got NaN
+[RuntimeError] significance(signal_for_significance=nan): significance_with: signal_for_significance must be finite, got NaN
+[ValueError] impacts(poi='nope'): unknown POI 'nope'
+[RuntimeError] impacts(nuisances=['nope']): nope is not a floating parameter of the fit
+[RuntimeError] impacts(r_min=nan): impacts: invalid r_min NaN for r (upper bound inf)
+[RuntimeError] multidim_singles(pois=['nope']): multi_dim_fit: unknown parameter 'nope'
+[OK]   prune(min_lnn_effect=nan): (Model(path="$D/interop_inputs/cards/c1_count.txt", bins=1, params=3, pois=["r"]), 'PruneReport: dropped 0 lnN entries, 0 systematics, 0 cells (0 processes)\n  dimensions: cells 2 -> 2, jmax 1 -
+[OK]   auto_rebin ok: {'edges': [0.0, 3.0], 'counts': [10.0], 'sumw2': [10.0], 'rel_errors': [0.31622776601683794], 'merge_map': [0, 0, 0], 'groups': [(0, 3)], 'n_bins': 1}
+[ValueError] auto_rebin len mismatch: edges length (3) must equal counts length + 1 (4)
+[ValueError] auto_rebin nan: non-finite bin content at index 1: NaN
+[ValueError] auto_rebin min_bins=0: auto_rebin_histogram: min_bins must be >= 1
+[ValueError] auto_rebin empty: histogram must contain at least one bin
+[ValueError] apply_rebin_map out-of-range: merge_map must be contiguous and non-decreasing without gaps (at index 1: jumped from 0 to 7)
+[ValueError] apply_rebin_map short map: merge_map length (1) must equal counts length (3)
+[ValueError] apply_rebin_map decreasing: merge_map must start at bin index 0, got 1
+[OverflowError] apply_rebin_map negative: can't convert negative int to unsigned
+[RuntimeError] load_workspace(missing): failed to open ROOT file /nonexistent.root: I/O error: No such file or directory (os error 2)
+[RuntimeError] load_workspace(panic mutant): RooWorkspace reader thread panicked unexpectedly
+[RuntimeError] load_workspace(datacard as ws): failed to parse declarative workspace TOML: TOML parse error at line 1, column 6
+  |
+1 | imax 1
+  |      ^
+key with no value, expected `=`
+
+---- workspace
+[OK]   load_workspace(t2w_parametric_ws): Workspace(name="w", vars=13, pdfs=14, datasets=1)
+[OK]   summarize: "=== RooWorkspace 'w' (w) ===\nCounts: 13 variables | 2 categories | 5 functions | 14 PDFs | 1 datasets | 0 data_hists | 2"
+[OK]   export_hs3_json: 10295
+[OK]   parametric_fit: {'lumi': {'value': -1.055006084277839e-06, 'error': 0.9999999999962559}, 'asym_sys': {'value': 5.616989872340159e-07, 'error': 0.9999999999946511}, 'r': {'value': 0.25586185381297255, 'error': 0.17668369787869864}, 'shapeBkg_bkg_ch1__norm': {'value': 7.4413814
+[RuntimeError] parametric_fit(fixed={'nope':1}): cannot fix 'nope': no such parameter
+[RuntimeError] parametric_fit(pdf_name='nope'): requested pdf_name 'nope' not found in workspace 'w' (available PDFs: ["asym_sys_Pdf", "bkg_bern", "bkg_exp", "lumi_Pdf", "model_b", "model_s", "nuisancePdf", "pdf_binch1", "pdf_binch1_bonly", "pdf_binch1_bonly_nuis", "pdf_binch1_nuis", "pdfbins_binch1", "shap
+[OK]   envelope_scan (no multipdf): {'poi': 'r', 'best_combo': [0], 'best_labels': ['bkg_exp'], 'penalized_nll': 28.498469404189127, 'raw_nll': 27.498469404189127, 'penalty': 1.0, 'interval_68': (0.11164329065603416, 0.4695427468375096), 'interval_95': (0.02403367742369546, 0.7518428289056067), 
+[ValueError] bias_study(strategy='x'): unknown envelope strategy 'x' (expected 'auto', 'exhaustive', 'coord_descent', or 'branch_and_bound')
+[rsscap] exit=0 peak_rss_MB=16 wall_s=0

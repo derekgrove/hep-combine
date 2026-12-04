@@ -1,0 +1,313 @@
+{
+  "metadata": {
+    "hs3_version": "0.2",
+    "generator": "combine-fit",
+    "name": "c1_count"
+  },
+  "distributions": [
+    {
+      "name": "model_ch1",
+      "type": "histfactory_dist",
+      "channel": "ch1",
+      "axes": [
+        {
+          "name": "obs_ch1",
+          "min": 0.0,
+          "max": 1.0,
+          "nbins": 1
+        }
+      ],
+      "samples": [
+        {
+          "name": "sig",
+          "data": {
+            "contents": [
+              4.0
+            ],
+            "errors": [
+              0.0
+            ]
+          },
+          "modifiers": [
+            {
+              "name": "lumi",
+              "type": "normsys",
+              "parameter": "lumi",
+              "constraint": "Gauss",
+              "interpolation": "AsymPow",
+              "data": {
+                "hi": 1.025,
+                "lo": 0.9756097560975611,
+                "log_hi": 0.024692612590371414,
+                "log_lo": 0.02469261259037141
+              }
+            },
+            {
+              "name": "r",
+              "type": "normfactor",
+              "parameter": "r",
+              "combine_role": "yield_scale_param"
+            }
+          ],
+          "combine_sample": {
+            "present": [
+              true
+            ],
+            "raw_rates": [
+              4.0
+            ],
+            "rel_err": [
+              0.0
+            ],
+            "is_signal": [
+              true
+            ],
+            "template": null
+          }
+        },
+        {
+          "name": "bkg",
+          "data": {
+            "contents": [
+              9.0
+            ],
+            "errors": [
+              0.0
+            ]
+          },
+          "modifiers": [
+            {
+              "name": "lumi",
+              "type": "normsys",
+              "parameter": "lumi",
+              "constraint": "Gauss",
+              "interpolation": "AsymPow",
+              "data": {
+                "hi": 1.025,
+                "lo": 0.9756097560975611,
+                "log_hi": 0.024692612590371414,
+                "log_lo": 0.02469261259037141
+              }
+            },
+            {
+              "name": "bsys",
+              "type": "normsys",
+              "parameter": "bsys",
+              "constraint": "Gauss",
+              "interpolation": "AsymPow",
+              "data": {
+                "hi": 1.15,
+                "lo": 0.8695652173913044,
+                "log_hi": 0.13976194237515863,
+                "log_lo": 0.1397619423751586
+              }
+            }
+          ],
+          "combine_sample": {
+            "present": [
+              true
+            ],
+            "raw_rates": [
+              9.0
+            ],
+            "rel_err": [
+              0.0
+            ],
+            "is_signal": [
+              false
+            ],
+            "template": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "constr_lumi",
+      "type": "gaussian_dist",
+      "x": "lumi_obs",
+      "mean": "lumi",
+      "sigma": 1.0,
+      "nominal_mean": 0.0
+    },
+    {
+      "name": "constr_bsys",
+      "type": "gaussian_dist",
+      "x": "bsys_obs",
+      "mean": "bsys",
+      "sigma": 1.0,
+      "nominal_mean": 0.0
+    }
+  ],
+  "functions": [],
+  "data": [
+    {
+      "name": "data_ch1",
+      "type": "binned",
+      "axes": [
+        {
+          "name": "obs_ch1",
+          "min": 0.0,
+          "max": 1.0,
+          "nbins": 1
+        }
+      ],
+      "contents": [
+        12.0
+      ]
+    }
+  ],
+  "likelihoods": [
+    {
+      "name": "c1_count_likelihood",
+      "distributions": [
+        "model_ch1"
+      ],
+      "data": [
+        "data_ch1"
+      ],
+      "aux_distributions": [
+        "constr_lumi",
+        "constr_bsys"
+      ]
+    }
+  ],
+  "domains": [
+    {
+      "name": "default_domain",
+      "type": "product_domain",
+      "axes": [
+        {
+          "name": "lumi",
+          "min": null,
+          "max": null
+        },
+        {
+          "name": "bsys",
+          "min": null,
+          "max": null
+        },
+        {
+          "name": "r",
+          "min": 0.0,
+          "max": null
+        }
+      ]
+    }
+  ],
+  "parameter_points": [
+    {
+      "name": "default_values",
+      "parameters": [
+        {
+          "name": "lumi",
+          "value": 0.0,
+          "const": false
+        },
+        {
+          "name": "bsys",
+          "value": 0.0,
+          "const": false
+        },
+        {
+          "name": "r",
+          "value": 1.0,
+          "const": false
+        }
+      ]
+    },
+    {
+      "name": "global_observables",
+      "parameters": [
+        {
+          "name": "lumi_obs",
+          "parameter": "lumi",
+          "value": 0.0,
+          "bounds": [
+            null,
+            null
+          ]
+        },
+        {
+          "name": "bsys_obs",
+          "parameter": "bsys",
+          "value": 0.0,
+          "bounds": [
+            null,
+            null
+          ]
+        },
+        {
+          "name": "r_obs",
+          "parameter": "r",
+          "value": 0.0,
+          "bounds": [
+            null,
+            null
+          ]
+        }
+      ]
+    }
+  ],
+  "analyses": [
+    {
+      "name": "c1_count",
+      "likelihood": "c1_count_likelihood",
+      "domains": [
+        "default_domain"
+      ],
+      "parameters_of_interest": [
+        "r"
+      ],
+      "init": "default_values"
+    }
+  ],
+  "misc": {
+    "combine_fit": {
+      "n_lnn": 2,
+      "n_rp": 0,
+      "lnn_names": [
+        "lumi",
+        "bsys"
+      ],
+      "rp_names": [],
+      "param_names": [
+        "lumi",
+        "bsys",
+        "r"
+      ],
+      "cell_order": [
+        [
+          "ch1",
+          "sig"
+        ],
+        [
+          "ch1",
+          "bkg"
+        ]
+      ],
+      "bin_meta": [
+        {
+          "bin": "ch1",
+          "channel": "ch1",
+          "masked": false,
+          "bb": false,
+          "bb_name": "prop_binch1_bin0",
+          "bb_gobs": 0.0,
+          "bb_initial": 0.0,
+          "bb_bounds": null,
+          "bb_frozen": null
+        }
+      ],
+      "bb_range": null,
+      "r_max": null,
+      "groups": [],
+      "flat_param_prior": false,
+      "param_attributes": [
+        [],
+        [],
+        []
+      ],
+      "ignored_constraints": []
+    }
+  }
+}

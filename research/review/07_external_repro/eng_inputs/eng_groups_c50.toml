@@ -1,0 +1,5 @@
+[groups]
+bkgstat = ["prop_binch0_bin*_bkg1"]
+sigstat = ["prop_binch0_bin*_sig"]
+overlap = ["lumi", "prop_binch0_bin3_sig"]
+typo = ["lumii"]

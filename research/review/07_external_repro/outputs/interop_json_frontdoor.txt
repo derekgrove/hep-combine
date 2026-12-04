@@ -1,0 +1,137 @@
+### combine-fit hs3 deep_nest.json --fit
+combine-fit: deep_nest.json: no bin/observation lines
+[rsscap] exit=1 peak_rss_MB=0 wall_s=0
+### combine-fit hs3 big_1e7.json --fit
+[rsscap] KILLED: rss 3017 MB > 3000 MB
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/interop/rsscap.sh: line 11: 99096 Killed: 9               "$@"
+[rsscap] exit=137 peak_rss_MB=3017 wall_s=4
+### combine-fit hs3 nan_yield.json --fit
+combine-fit: nan_yield.json: no bin/observation lines
+[rsscap] exit=1 peak_rss_MB=0 wall_s=0
+### combine-fit hs3 inf_yield.json --fit
+combine-fit: inf_yield.json: no bin/observation lines
+[rsscap] exit=1 peak_rss_MB=0 wall_s=0
+### combine-fit hs3 neg_yield.json --fit
+  Newton: 1 step(s), EDM 1.32e-13
+  converged (sf_bin0 at a bound); NLL -422.052867; smallest Hessian eigenvalue 0.0319; 0.0 s
+Fit (converged): mu = 0.819484 +/- 1.8266, NLL = -422.05287
+[rsscap] exit=0 peak_rss_MB=4 wall_s=0
+### combine-fit hs3 huge_yield.json --fit
+  Newton: 0 step(s), EDM inf
+  NLL is not finite; NLL inf; smallest Hessian eigenvalue nan; 0.0 s
+Fit (not converged): mu = 1 +/- nan, NLL = inf
+[rsscap] exit=0 peak_rss_MB=0 wall_s=0
+### combine-fit hs3 neg_obs.json --fit
+  Newton: 1 step(s), EDM 6.76e-14
+  converged (kb at a bound); NLL -350.215146; smallest Hessian eigenvalue -2.74; 0.0 s
+Fit (converged): mu = 2.22222 +/- 0.50918, NLL = -350.21515
+[rsscap] exit=0 peak_rss_MB=0 wall_s=0
+### combine-fit hs3 frac_obs.json --fit
+  Newton: 1 step(s), EDM 7.99e-14
+  converged (kb at a bound); NLL -359.114375; smallest Hessian eigenvalue 0.147; 0.0 s
+Fit (converged): mu = 2.83333 +/- 1.0147, NLL = -359.11438
+[rsscap] exit=0 peak_rss_MB=0 wall_s=0
+### combine-fit hs3 dup_channel.json --fit
+  Newton: 1 step(s), EDM 1.16e-14
+  converged (sf_bin0 at a bound); NLL -517.943007; smallest Hessian eigenvalue 0.219; 0.0 s
+Fit (converged): mu = 0.415425 +/- 1.0462, NLL = -517.94301
+[rsscap] exit=0 peak_rss_MB=0 wall_s=0
+### combine-fit hs3 dup_sample.json --fit
+  Newton: 1 step(s), EDM 1.85e-16
+  converged; NLL -422.550246; smallest Hessian eigenvalue 0.232; 0.0 s
+Fit (converged): mu = 0.0163062 +/- 1.4479, NLL = -422.55025
+[rsscap] exit=0 peak_rss_MB=0 wall_s=0
+### combine-fit hs3 dup_obs.json --fit
+  Newton: 1 step(s), EDM 8.41e-15
+  converged; NLL -323.992563; smallest Hessian eigenvalue 0.263; 0.0 s
+Fit (converged): mu = 0.226722 +/- 0.3105, NLL = -323.99256
+[rsscap] exit=0 peak_rss_MB=0 wall_s=0
+### combine-fit hs3 type_conf_data_str.json --fit
+combine-fit: channels[SR].samples[bkg].data: expected JSON array of numbers
+[rsscap] exit=1 peak_rss_MB=0 wall_s=1
+### combine-fit hs3 type_conf_mod_obj.json --fit
+  Newton: 1 step(s), EDM 1.2e-13
+  converged; NLL -422.078702; smallest Hessian eigenvalue 3.4e-16; 0.0 s
+Fit (converged): mu = 0.978463 +/- 0.68805, NLL = -422.0787
+[rsscap] exit=0 peak_rss_MB=0 wall_s=0
+### combine-fit hs3 type_conf_poi_num.json --fit
+  Newton: 1 step(s), EDM 6.74e-15
+  converged (sf_bin0 at a bound); NLL -422.470325; smallest Hessian eigenvalue 0.134; 0.0 s
+Fit (converged): mu = 0.436364 +/- 1.3326, NLL = -422.47033
+[rsscap] exit=0 peak_rss_MB=0 wall_s=0
+### combine-fit hs3 normsys_neg.json --fit
+combine-fit: import_pyhf_json: normsys 'jes' requires hi > 0 and lo > 0
+[rsscap] exit=1 peak_rss_MB=0 wall_s=0
+### combine-fit hs3 histosys_neg.json --fit
+  Newton: 1 step(s), EDM 6.14e-13
+  converged; NLL -422.587791; smallest Hessian eigenvalue 0.0656; 0.0 s
+Fit (converged): mu = 0.377278 +/- 1.4291, NLL = -422.58779
+[rsscap] exit=0 peak_rss_MB=0 wall_s=0
+### combine-fit hs3 bounds_inverted.json --fit
+thread 'main' (7293482) panicked at /Users/derekgrove/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/src/rust/library/core/src/num/f64.rs:1413:9:
+min > max, or either was NaN. min = 5.0, max = 1.0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+[rsscap] exit=101 peak_rss_MB=0 wall_s=0
+### combine-fit hs3 poi_missing_in_model.json --fit
+  Newton: 50 step(s), EDM inf
+  Hessian not positive definite (sf_bin0 at a bound); NLL -422.470325; smallest Hessian eigenvalue 0; 0.0 s
+Fit (not converged): nonexistent = 1 +/- nan, NLL = -422.47033
+[rsscap] exit=0 peak_rss_MB=4 wall_s=0
+### combine-fit hs3 unknown_param_cfg.json --fit
+  Newton: 1 step(s), EDM 6.74e-15
+  converged (sf_bin0 at a bound); NLL -422.470325; smallest Hessian eigenvalue 0.134; 0.0 s
+Fit (converged): mu = 0.436364 +/- 1.3326, NLL = -422.47033
+[rsscap] exit=0 peak_rss_MB=0 wall_s=0
+### combine-fit hs3 two_measurements.json --fit
+  Newton: 1 step(s), EDM 5.8e-14
+  converged (sf_bin0 at a bound); NLL -422.470325; smallest Hessian eigenvalue 0.134; 0.0 s
+Fit (converged): kb = 1.19251 +/- 0.31849, NLL = -422.47033
+[rsscap] exit=0 peak_rss_MB=0 wall_s=0
+### combine-fit hs3 bad_name.json --fit
+  Newton: 1 step(s), EDM 1.81e-13
+  converged (sf_bin0 at a bound); NLL -422.490854; smallest Hessian eigenvalue 0.108; 0.0 s
+Fit (converged): mu = 0.388129 +/- 1.305, NLL = -422.49085
+[rsscap] exit=0 peak_rss_MB=0 wall_s=0
+### combine-fit hs3 p1_plain.json --patch patch_outside.json --fit
+combine-fit: JSON pointer array index 7 out of bounds
+[rsscap] exit=1 peak_rss_MB=0 wall_s=1
+### combine-fit hs3 p1_plain.json --patch patch_replace_root.json --fit
+combine-fit: import_pyhf_json: missing 'channels' array
+[rsscap] exit=1 peak_rss_MB=2 wall_s=0
+### combine-fit hs3 p1_plain.json --patch patch_remove_obs.json --fit
+combine-fit: import_pyhf_json: missing 'observations' array
+[rsscap] exit=1 peak_rss_MB=0 wall_s=0
+### combine-fit hs3 p1_plain.json --patch patch_badptr.json --fit
+combine-fit: JSON pointer 'channels/0' must be empty or start with '/'
+[rsscap] exit=1 peak_rss_MB=0 wall_s=0
+### combine-fit hs3 p1_plain.json --patch patch_test_op.json --fit
+combine-fit: apply_pyhf_patch: op[0] test failed at '/version'
+[rsscap] exit=1 peak_rss_MB=0 wall_s=0
+### combine-fit hs3 p1_plain.json --patch patch_huge_index.json --fit
+combine-fit: patch add: invalid array index '99999999999999999999'
+[rsscap] exit=1 peak_rss_MB=0 wall_s=0
+### combine-fit hs3 p1_plain.json --patch patch_move.json --fit
+combine-fit: import_pyhf_json: sample 'SR' in 'CR' missing 'data'
+[rsscap] exit=1 peak_rss_MB=0 wall_s=0
+### combine-fit hs3 p1_plain.json --patch patchset_noname.json --fit
+combine-fit: apply_pyhf_patch: patchset contains 2 patches; use apply_pyhf_patchset to select one by name
+[rsscap] exit=1 peak_rss_MB=2 wall_s=1
+### patchset with --name zzz
+combine-fit: apply_pyhf_patchset: patch 'zzz' not found in patchset
+[rsscap] exit=1 peak_rss_MB=0 wall_s=0
+== pyhf dup_channel
+accepted; mu= 0.43475662104860646
+== pyhf dup_obs
+accepted; mu= 0.22663635433066875
+== pyhf unknown_param_cfg
+accepted; mu= 0.43475662104860646
+== pyhf poi_missing_in_model
+REFUSED InvalidModel The parameter of interest 'nonexistent' cannot be fit as it is not declared in the model specification.
+== pyhf bounds_inverted
+To correct this adjust the initialization parameter values in t
+== pyhf neg_obs
+REFUSED FailedMinimization Optimization failed. Estimated distance to minimum too large.
+== pyhf type_conf_poi_num
+	Instance: 3 Schema: workspace.json
+== pyhf type_conf_mod_obj
+	Instance: {'a': 1} Schema: workspace.json

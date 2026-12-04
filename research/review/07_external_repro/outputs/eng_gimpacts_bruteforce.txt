@@ -1,0 +1,113 @@
+rc/c26/card.txt: fit conv=true at_bound=[] r = 1.82569802 | reported poi_error 3.192704 data_stat 1.525117 (var 2.325982e0) data_stat_fisher 1.525117 nuis 0.155305 BB 2.800582 closure 1.044e-9 | fit error Some(3.1927042007147923) | pinned-bin warnings 0
+entry                      kind                     reported        brute     ratio
+lumi                       Gaussian                -0.155273    -0.155273    1.0000
+jes                        Gaussian                +0.003163    +0.003180    0.9946
+prop_binch0_bin0           BarlowBeeston           -2.800582    -2.801737    0.9996
+data: brute sqrt(sum_b (dr/dn_b)^2 n_b) = 1.525117  [with mu_b instead of n_b: 1.525117] | reported data_stat 1.525117, data_stat_fisher 1.525117
+sum check: brute nuis+BB 2.806038 | reported sqrt(nuis^2+BB^2) 2.804885 | sqrt(brute data(n)^2 + brute nuis^2) 3.193717 vs poi_error 3.192704
+
+rc/c6/card.txt: fit conv=true at_bound=[] r = -0.91162449 | reported poi_error 0.894411 data_stat 0.248695 (var 6.184935e-2) data_stat_fisher 0.811534 nuis 0.039738 BB 0.858220 closure 2.232e-11 | fit error Some(0.8944105285402899) | pinned-bin warnings 0
+entry                      kind                     reported        brute     ratio
+lumi                       Gaussian                -0.039738    -0.039739    1.0000
+prop_binch0_bin2           BarlowBeeston           -0.855932    -0.855990    0.9999
+prop_binch0_bin1           BarlowBeeston           +0.061425    +0.061426    1.0000
+prop_binch0_bin0           BarlowBeeston           +0.012196    +0.012190    1.0005
+data: brute sqrt(sum_b (dr/dn_b)^2 n_b) = 0.382102  [with mu_b instead of n_b: 0.870963] | reported data_stat 0.248695, data_stat_fisher 0.811534
+sum check: brute nuis+BB 0.859198 | reported sqrt(nuis^2+BB^2) 0.859140 | sqrt(brute data(n)^2 + brute nuis^2) 0.940331 vs poi_error 0.894411
+
+rc/c52/card.txt: fit conv=true at_bound=[] r = -0.13429068 | reported poi_error 0.149239 data_stat 0.133116 (var 1.771995e-2) data_stat_fisher 0.265796 nuis 0.055990 BB 0.037649 closure 9.755e-12 | fit error Some(0.1492389241990745) | pinned-bin warnings 2
+  BB bin prop_binch0_bin0 not active (pinned/clamped) but u.dx_b/dtheta = -0.145762 (reported impact 0)
+  BB bin prop_binch0_bin1 not active (pinned/clamped) but u.dx_b/dtheta = -0.002485 (reported impact 0)
+entry                      kind                     reported        brute     ratio
+asym                       Gaussian                -0.040175    -0.040191    0.9996
+asym2                      Gaussian                -0.038990    -0.039373    0.9903
+lumi                       Gaussian                -0.000774    -0.000774    1.0000
+prop_binch0_bin2           BarlowBeeston           +0.029690    +0.029694    0.9999
+prop_binch0_bin4           BarlowBeeston           -0.016889    -0.016888    1.0000
+prop_binch0_bin3           BarlowBeeston           +0.015834    +0.015836    0.9999
+prop_binch0_bin0           BarlowBeeston           +0.000000    -0.145807   -0.0000
+prop_binch0_bin1           BarlowBeeston           +0.000000    -0.002485   -0.0000
+data: brute sqrt(sum_b (dr/dn_b)^2 n_b) = 0.022453  [with mu_b instead of n_b: 0.723706] | reported data_stat 0.133116, data_stat_fisher 0.265796
+sum check: brute nuis+BB 0.160779 | reported sqrt(nuis^2+BB^2) 0.067471 | sqrt(brute data(n)^2 + brute nuis^2) 0.162339 vs poi_error 0.149239
+
+rc/c2/card.txt: fit conv=true at_bound=[] r = -4.08948060 | reported poi_error 2.276783 data_stat 0.719197 (var 5.172449e-1) data_stat_fisher 4.626408 nuis 2.160207 BB 0.000000 closure 2.579e-9 | fit error Some(2.276782986921184) | pinned-bin warnings 0
+entry                      kind                     reported        brute     ratio
+cr                         Poisson                 -2.145600    -2.145601    1.0000
+lumi                       Gaussian                -0.250789    -0.250791    1.0000
+data: brute sqrt(sum_b (dr/dn_b)^2 n_b) = 0.784778  [with mu_b instead of n_b: 4.624025] | reported data_stat 0.719197, data_stat_fisher 4.626408
+sum check: brute nuis+BB 2.160208 | reported sqrt(nuis^2+BB^2) 2.160207 | sqrt(brute data(n)^2 + brute nuis^2) 2.298342 vs poi_error 2.276783
+
+rc/c14/card.txt: fit conv=true at_bound=[] r = -0.77379901 | reported poi_error 1.051021 data_stat 0.886467 (var 7.858238e-1) data_stat_fisher 0.829711 nuis 0.564643 BB 0.000000 closure 6.884e-11 | fit error Some(1.0510210704043632) | pinned-bin warnings 0
+entry                      kind                     reported        brute     ratio
+asym                       Gaussian                -0.556427    -0.556943    0.9991
+lumi                       Gaussian                -0.089094    -0.089094    1.0000
+cr                         Poisson                 +0.035671    +0.035672    1.0000
+data: brute sqrt(sum_b (dr/dn_b)^2 n_b) = 0.872415  [with mu_b instead of n_b: 0.829697] | reported data_stat 0.886467, data_stat_fisher 0.829711
+sum check: brute nuis+BB 0.565151 | reported sqrt(nuis^2+BB^2) 0.564643 | sqrt(brute data(n)^2 + brute nuis^2) 1.039473 vs poi_error 1.051021
+
+rc/c50/card.txt: fit conv=true at_bound=[] r = 1.11662926 | reported poi_error 1.276551 data_stat 0.900221 (var 8.103986e-1) data_stat_fisher 1.093363 nuis 0.905088 BB 0.000000 closure 5.891e-10 | fit error Some(1.2765509607845542) | pinned-bin warnings 0
+entry                      kind                     reported        brute     ratio
+prop_binch0_bin3_sig       Poisson                 -0.800581    -0.801513    0.9988
+prop_binch0_bin1_bkg1      Gaussian                +0.245933    +0.246332    0.9984
+prop_binch0_bin2_bkg1      Gaussian                -0.210161    -0.210449    0.9986
+prop_binch0_bin0_bkg1      Poisson                 +0.191397    +0.191452    0.9997
+prop_binch0_bin2_sig       Gaussian                +0.183921    +0.183841    1.0004
+prop_binch0_bin3_bkg1      Gaussian                -0.047393    -0.047393    1.0000
+lumi                       Gaussian                -0.027572    -0.027572    1.0000
+prop_binch0_bin1_sig       Gaussian                +0.008731    +0.008722    1.0010
+prop_binch0_bin0_sig       Poisson                 -0.007788    -0.007827    0.9950
+data: brute sqrt(sum_b (dr/dn_b)^2 n_b) = 1.065311  [with mu_b instead of n_b: 1.093221] | reported data_stat 0.900221, data_stat_fisher 1.093363
+sum check: brute nuis+BB 0.906083 | reported sqrt(nuis^2+BB^2) 0.905088 | sqrt(brute data(n)^2 + brute nuis^2) 1.398526 vs poi_error 1.276551
+
+rc/c13/card.txt: fit conv=true at_bound=[] r = -0.17917672 | reported poi_error 0.217269 data_stat 0.146290 (var 2.140084e-2) data_stat_fisher 0.402412 nuis 0.065927 BB 0.146488 closure 3.175e-10 | fit error Some(0.21726891894879413) | pinned-bin warnings 3
+  BB bin prop_binch1_bin1 not active (pinned/clamped) but u.dx_b/dtheta = -0.016662 (reported impact 0)
+  BB bin prop_binch1_bin4 not active (pinned/clamped) but u.dx_b/dtheta = -0.185187 (reported impact 0)
+  BB bin prop_binch1_bin6 not active (pinned/clamped) but u.dx_b/dtheta = -0.002525 (reported impact 0)
+entry                      kind                     reported        brute     ratio
+prop_binch1_bin0_bkg1      Gaussian                +0.065760    +0.040864    1.6093
+lumi                       Gaussian                +0.004424    +0.004424    1.0000
+prop_binch1_bin0_sig       Gaussian                -0.001549    -0.001549    1.0000
+asym                       Gaussian                -0.000000    +0.000000   -0.0078
+asym2                      Gaussian                -0.000000    -0.000000    0.1086
+prop_binch1_bin5           BarlowBeeston           +0.082407    +0.082377    1.0004
+prop_binch0_bin1           BarlowBeeston           +0.072338    +0.072360    0.9997
+prop_binch0_bin3           BarlowBeeston           +0.069155    +0.069165    0.9999
+prop_binch1_bin2           BarlowBeeston           -0.052779    -0.052789    0.9998
+prop_binch0_bin0           BarlowBeeston           +0.034125    +0.034142    0.9995
+prop_binch0_bin2           BarlowBeeston           +0.021972    +0.021967    1.0002
+prop_binch1_bin3           BarlowBeeston           +0.014815    +0.014816    0.9999
+prop_binch1_bin1           BarlowBeeston           +0.000000    -0.016663   -0.0000
+prop_binch1_bin4           BarlowBeeston           +0.000000    -0.185562   -0.0000
+prop_binch1_bin6           BarlowBeeston           +0.000000    -0.002525   -0.0000
+data: brute sqrt(sum_b (dr/dn_b)^2 n_b) = 0.120623  [with mu_b instead of n_b: 0.457783] | reported data_stat 0.146290, data_stat_fisher 0.402412
+sum check: brute nuis+BB 0.240560 | reported sqrt(nuis^2+BB^2) 0.160639 | sqrt(brute data(n)^2 + brute nuis^2) 0.269108 vs poi_error 0.217269
+
+rc/c39/card.txt: fit conv=true at_bound=[] r = -2.19360298 | reported poi_error 1.992245 data_stat 1.644256 (var 2.703579e0) data_stat_fisher 0.656953 nuis 0.639148 BB 0.925716 closure 3.385e-9 | fit error Some(1.9922447879407805) | pinned-bin warnings 4
+  BB bin prop_binch1_bin0 not active (pinned/clamped) but u.dx_b/dtheta = -0.174034 (reported impact 0)
+  BB bin prop_binch1_bin1 not active (pinned/clamped) but u.dx_b/dtheta = -0.010551 (reported impact 0)
+  BB bin prop_binch1_bin4 not active (pinned/clamped) but u.dx_b/dtheta = -1.724411 (reported impact 0)
+  BB bin prop_binch1_bin6 not active (pinned/clamped) but u.dx_b/dtheta = -0.056440 (reported impact 0)
+entry                      kind                     reported        brute     ratio
+asym2                      Gaussian                -0.638672    -0.618066    1.0333
+lumi                       Gaussian                +0.024662    +0.024662    1.0000
+asym                       Gaussian                -0.000000    -0.000000    0.0405
+prop_binch1_bin3           BarlowBeeston           +0.768636    +0.769206    0.9993
+prop_binch0_bin0           BarlowBeeston           -0.512954    -0.513971    0.9980
+prop_binch1_bin2           BarlowBeeston           +0.046953    +0.047245    0.9938
+prop_binch1_bin5           BarlowBeeston           -0.028677    -0.028735    0.9980
+prop_binch1_bin0           BarlowBeeston           +0.000000    -0.174051   -0.0000
+prop_binch1_bin1           BarlowBeeston           +0.000000    -0.010551   -0.0000
+prop_binch1_bin4           BarlowBeeston           +0.000000    -1.724464   -0.0000
+prop_binch1_bin6           BarlowBeeston           +0.000000    -0.056441   -0.0000
+data: brute sqrt(sum_b (dr/dn_b)^2 n_b) = 0.742285  [with mu_b instead of n_b: 0.420416] | reported data_stat 1.644256, data_stat_fisher 0.656953
+sum check: brute nuis+BB 2.061282 | reported sqrt(nuis^2+BB^2) 1.124927 | sqrt(brute data(n)^2 + brute nuis^2) 2.190860 vs poi_error 1.992245
+
+rc/c54/card.txt: fit conv=true at_bound=[] r = -0.43088836 | reported poi_error 0.360266 data_stat 0.247305 (var 6.115964e-2) data_stat_fisher 0.153880 nuis 0.002950 BB 0.261960 closure 1.229e-11 | fit error Some(0.3602657211056784) | pinned-bin warnings 1
+  BB bin prop_binch0_bin1 not active (pinned/clamped) but u.dx_b/dtheta = -0.167435 (reported impact 0)
+entry                      kind                     reported        brute     ratio
+lumi                       Gaussian                -0.002950    -0.002950    1.0000
+prop_binch0_bin0           BarlowBeeston           -0.261960    -0.261967    1.0000
+prop_binch0_bin1           BarlowBeeston           +0.000000    -0.167442   -0.0000
+data: brute sqrt(sum_b (dr/dn_b)^2 n_b) = 0.198242  [with mu_b instead of n_b: 0.272003] | reported data_stat 0.247305, data_stat_fisher 0.153880
+sum check: brute nuis+BB 0.310922 | reported sqrt(nuis^2+BB^2) 0.261977 | sqrt(brute data(n)^2 + brute nuis^2) 0.368744 vs poi_error 0.360266
+

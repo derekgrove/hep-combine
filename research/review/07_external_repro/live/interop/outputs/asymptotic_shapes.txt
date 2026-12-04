@@ -1,0 +1,44 @@
+### combine -M AsymptoticLimits s1_shape.txt
+Observed Limit: r < 1.4222
+Expected  2.5%: r < 0.4219
+Expected 16.0%: r < 0.5904
+Expected 50.0%: r < 0.8711
+Expected 84.0%: r < 1.3190
+Expected 97.5%: r < 1.9268
+### combine -M AsymptoticLimits s3_mcstats_sig.txt
+Analyzing bin errors for: prop_binSR
+Bin        Contents        Error           Notes                         
+Analyzing bin errors for: prop_binCR
+Bin        Contents        Error           Notes                         
+Observed Limit: r < 1.4980
+Expected  2.5%: r < 0.4883
+Expected 16.0%: r < 0.6714
+Expected 50.0%: r < 0.9766
+Expected 84.0%: r < 1.4554
+Expected 97.5%: r < 2.1001
+### combine -M AsymptoticLimits s5_rateformula.txt
+Observed Limit: r < 1.4262
+Expected  2.5%: r < 0.4349
+Expected 16.0%: r < 0.6022
+Expected 50.0%: r < 0.8906
+Expected 84.0%: r < 1.3486
+Expected 97.5%: r < 1.9594
+### combine -M AsymptoticLimits c4_gmn_lnu.txt
+Observed Limit: r < 3.2977
+Expected  2.5%: r < 1.4576
+Expected 16.0%: r < 1.8895
+Expected 50.0%: r < 2.6094
+Expected 84.0%: r < 3.7431
+Expected 97.5%: r < 5.2658
+### combine -M AsymptoticLimits s2_mcstats.txt
+Analyzing bin errors for: prop_binSR
+Bin        Contents        Error           Notes                         
+      => Error is zero, ignore      
+Analyzing bin errors for: prop_binCR
+Bin        Contents        Error           Notes                         
+Observed Limit: r < 1.4985
+Expected  2.5%: r < 0.4980
+Expected 16.0%: r < 0.6848
+Expected 50.0%: r < 0.9961
+Expected 84.0%: r < 1.4805
+Expected 97.5%: r < 2.1277

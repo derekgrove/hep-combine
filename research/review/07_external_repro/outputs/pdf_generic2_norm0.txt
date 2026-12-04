@@ -1,0 +1,3 @@
+NORM0 integral = Ok(0.0)
+NORM0 eval_norm(mu) = Err("PDF has non-positive normalization integral 0")
+NORM0 eval_norm(0.3) = Err("PDF has non-positive normalization integral 0")

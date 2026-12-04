@@ -1,0 +1,14 @@
+imax 1
+jmax 2
+kmax *
+---------------
+bin         a
+observation 3
+---------------
+bin         a     a     a
+process     sig   bkg   ddbkg
+process     0     1     2
+rate        1.0   1.0   0.0
+---------------
+lumi        lnN   1.02  1.02  -
+cr_stat     gmN 0 -     -     2.0

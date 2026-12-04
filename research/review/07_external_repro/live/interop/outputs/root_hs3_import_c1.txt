@@ -1,0 +1,8 @@
+Traceback (most recent call last):
+  File "/tmp/extreview2_interop/root_hs3_import.py", line 5, in <module>
+    ok = tool.importJSON(sys.argv[1])
+TypeError: none of the 2 overloaded methods succeeded. Full details:
+  bool RooJSONFactoryWSTool::importJSON(basic_istream<char,char_traits<char> >& os) =>
+    TypeError: could not convert argument 1
+  bool RooJSONFactoryWSTool::importJSON(const string& filename) =>
+    type_error: [json.exception.type_error.302] type must be number, but is null

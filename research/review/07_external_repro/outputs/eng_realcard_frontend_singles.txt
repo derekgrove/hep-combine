@@ -1,0 +1,9 @@
+best fit parameter values and profile-likelihood uncertainties: 
+   r :    +0.000   -0.431/+0.449 (68%)
+real 15.90
+user 20.21
+sys 0.42
+exit=0
+quantileExpected=-1 r=0.00000000 deltaNLL=0
+quantileExpected=-0.32 r=-0.43141341 deltaNLL=0.50000006
+quantileExpected=0.32 r=0.44892630 deltaNLL=0.50000006

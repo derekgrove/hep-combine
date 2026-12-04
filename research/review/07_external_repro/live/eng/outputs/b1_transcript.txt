@@ -1,0 +1,21 @@
+=================== B1_boundcorr
+t2w exit=0
+Doing initial fit: 
+ --- MultiDimFit ---
+best fit parameter values: 
+   r :    +4.844
+status 0 covQual 3 edm 1.0009959781084823e-06 minNll -114.44933699692893
+  R      2.0392314e-08 +- 0.010077487  (lo 0 hi 5)
+  r      4.8440449 +- 0.40541299  (lo 0 hi 20)
+   r :    +4.844   -0.395/+0.417 (68%)
+=================== B1b_boundcorr_plus_empty
+t2w exit=0
+Doing initial fit: 
+ --- MultiDimFit ---
+best fit parameter values: 
+   r :    +4.844
+status 0 covQual 3 edm 1.2920617574219073e-11 minNll -115.44933799790687
+  R      1.8710212e-14 +- 0.010077459  (lo 0 hi 5)
+  RE     4.0194356e-14 +- 0.47838645  (lo 0 hi 5)
+  r      4.8440657 +- 0.40541424  (lo 0 hi 20)
+   r :    +4.844   -0.395/+0.417 (68%)

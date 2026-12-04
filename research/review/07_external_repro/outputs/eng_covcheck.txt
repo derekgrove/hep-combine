@@ -1,0 +1,43 @@
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/cov/B1_boundcorr.txt: fit converged=true msg="converged (R at a bound)" edm=1.71e-15 nll=-505.9552863981 | FD-H min eigenvalue 1.0641e0 | held at bound: ["R"] | fit_krylov: conv=true msg="converged (R at a bound)" nll=-505.9552863981 poi_errors=[("r", 0.4078258868653479)]
+param                    value           fit   robustHesse   FDfreeBlock     FDfullInv    pcmf(none)    pcmf(held)
+R                 0.00000000e0   5.984544e-1   6.018708e-1           NaN   6.292321e-1   5.984535e-1   5.984535e-1
+r                 4.84406376e0   7.557647e-1   7.601833e-1   4.078259e-1   7.835156e-1   7.557647e-1   4.078259e-1
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/cov/B1b_boundcorr_plus_empty.txt: fit converged=true msg="converged (R, RE at a bound)" edm=1.81e-13 nll=-505.9552863981 | FD-H min eigenvalue -2.2737e-1 | held at bound: ["R", "RE"] | fit_krylov: conv=true msg="converged (R, RE at a bound)" nll=-505.9552863981 poi_errors=[("r", 0.4078258898941025)]
+param                    value           fit   robustHesse   FDfreeBlock     FDfullInv    pcmf(none)    pcmf(held)
+R                 0.00000000e0    0.000000e0   3.230376e-1           NaN   5.906605e-1   5.984535e-1   5.984535e-1
+RE                0.00000000e0    0.000000e0    0.000000e0           NaN           NaN           NaN           NaN
+r                 4.84406398e0   4.078259e-1    0.000000e0   4.078259e-1   7.488198e-1   7.557648e-1   4.078259e-1
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/cov/B2_r_on_bound.txt: fit converged=true msg="converged (r at a bound)" edm=0.00e0 nll=-268.4136148790 | FD-H min eigenvalue 3.0127e0 | held at bound: ["r"] | fit_krylov: conv=true msg="converged (r at a bound)" nll=-268.4136148790 poi_errors=[("r", 0.5590169943749475)]
+param                    value           fit   robustHesse   FDfreeBlock     FDfullInv    pcmf(none)    pcmf(held)
+r                 0.00000000e0   5.590176e-1   5.603590e-1           NaN   5.761320e-1   5.590170e-1   5.590170e-1
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/cov/B3_multi.txt: fit converged=true msg="converged (R, R0, R1 at a bound)" edm=1.33e-14 nll=-2502.5412346059 | FD-H min eigenvalue -1.3642e0 | held at bound: ["R", "R0", "R1"] | fit_krylov: conv=true msg="converged (R, R0, R1 at a bound)" nll=-2502.5412346059 poi_errors=[("r", 0.40789136947666815)]
+param                    value           fit   robustHesse   FDfreeBlock     FDfullInv    pcmf(none)    pcmf(held)
+R                 0.00000000e0    0.000000e0   6.015126e-1           NaN   7.366875e-1   5.986668e-1   5.986668e-1
+R0                0.00000000e0    0.000000e0    0.000000e0           NaN           NaN           NaN           NaN
+R1                0.00000000e0    0.000000e0    0.000000e0           NaN           NaN           NaN           NaN
+R3               9.99196489e-1   4.994049e-2   4.996696e-2   4.994049e-2   4.996968e-2   4.995982e-2   4.994049e-2
+r                 4.84418080e0   4.078914e-1   7.595677e-1   4.078914e-1   8.832624e-1   7.561372e-1   4.078914e-1
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/cov/B4_flat.txt: fit converged=true msg="converged" edm=8.45e-21 nll=-468.0721967634 | FD-H min eigenvalue -4.7370e-8 | held at bound: [] | fit_krylov: conv=true msg="converged" nll=-468.0721967634 poi_errors=[("r", 0.6324555168569203)]
+param                    value           fit   robustHesse   FDfreeBlock     FDfullInv    pcmf(none)    pcmf(held)
+R1               6.32455532e-1    2.664837e4    1.807773e0           NaN           NaN    4.949618e4    4.949618e4
+R2               6.32455532e-1    2.664837e4    1.807773e0           NaN           NaN    4.949618e4    4.949618e4
+r                 4.00000000e0   6.324556e-1   6.400754e-1   6.324555e-1   6.324555e-1   6.324555e-1   6.324555e-1
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/cov/N1_twoscales.txt: fit converged=true msg="converged" edm=2.10e-18 nll=-26631033931452.1289062500 | FD-H min eigenvalue 0.0000e0 | held at bound: [] | fit_krylov: conv=false msg="EDM above tolerance" nll=-26630184022120.2890625000 poi_errors=[("r", 0.31622776601683794)]
+param                    value           fit   robustHesse   FDfreeBlock     FDfullInv    pcmf(none)    pcmf(held)
+Rs               1.00000000e-9  9.999500e-13  1.005344e-12           NaN           NaN  1.000000e-12  1.000000e-12
+Rl               1.00000000e12    1.000000e6    1.005394e6           NaN           NaN    1.000000e6    1.000000e6
+r                 1.00000000e0   3.162278e-1   3.181981e-1           NaN           NaN   3.162278e-1   3.162278e-1
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/cov/N2_tinyrange.txt: fit converged=true msg="converged" edm=5.91e-16 nll=-12815523.5838152021 | FD-H min eigenvalue 9.9987e0 | held at bound: [] | fit_krylov: conv=true msg="converged" nll=-12815523.5838152040 poi_errors=[("r", 0.31622776601683794)]
+param                    value           fit   robustHesse   FDfreeBlock     FDfullInv    pcmf(none)    pcmf(held)
+Rt               5.00000000e-7  5.000000e-10  5.000000e-10  5.000014e-10  5.000014e-10  5.000000e-10  5.000000e-10
+r                 1.00000000e0   3.162278e-1   3.162260e-1   3.162487e-1   3.162487e-1   3.162278e-1   3.162278e-1
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/cov/N3_corrscales.txt: fit converged=false msg="Hessian not positive definite" edm=1.79e-13 nll=-13240.8824718740 | FD-H min eigenvalue 0.0000e0 | held at bound: [] | fit_krylov: conv=true msg="converged" nll=-13240.8824718740 poi_errors=[("r", 0.31622776601683794)]
+param                    value           fit   robustHesse   FDfreeBlock     FDfullInv    pcmf(none)    pcmf(held)
+Rs               9.99999919e-7   2.247040e-7   2.272372e-7   2.247126e-7   2.247126e-7   4.428074e-8   4.428074e-8
+Rb                1.00000006e6    2.247069e5    2.272372e5    2.247124e5    2.247124e5    2.247110e5    2.247110e5
+r                 1.00000000e0   3.162278e-1   3.162260e-1   3.162277e-1   3.162277e-1   3.162278e-1   3.162278e-1
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/cov/N4_corrscales2.txt: fit converged=true msg="converged" edm=1.20e-11 nll=-178085.8672565414 | FD-H min eigenvalue 5.0040e-15 | held at bound: [] | fit_krylov: conv=true msg="converged" nll=-178085.8672565414 poi_errors=[("r", 0.31622776601683794)]
+param                    value           fit   robustHesse   FDfreeBlock     FDfullInv    pcmf(none)    pcmf(held)
+Rs              9.99998373e-10  3.536130e-10  3.568659e-10  3.536994e-10  3.536994e-10  1.413648e-11  1.413648e-11
+Rb                1.00000160e9    3.536175e8    3.568659e8    3.536991e8    3.536991e8    3.536241e8    3.536241e8
+r                 1.00000000e0   3.162278e-1   3.162260e-1   3.162286e-1   3.162286e-1   3.162278e-1   3.162278e-1

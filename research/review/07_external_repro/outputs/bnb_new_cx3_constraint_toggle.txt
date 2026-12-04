@@ -1,0 +1,12 @@
+== mh_con=0
+Exhaustive     : winner [1,1,0] pen_nll = 117.599690 evaluated 8/8 resolved=Exhaustive heuristic=false bma_exact=true fallback=false unsound_prunes=0 (max 0.0000) d_vs_exh=+0.000000 t=0
+BranchAndBound : winner [1,1,0] pen_nll = 115.821117 evaluated 8/8 resolved=BranchAndBound heuristic=false bma_exact=false fallback=false unsound_prunes=0 (max 0.0000) d_vs_exh=-1.77857
+== mh_con=10 mh_con_mean=129.74
+Exhaustive     : winner [0,0,1] pen_nll = 98.462501 evaluated 8/8 resolved=Exhaustive heuristic=false bma_exact=true fallback=false unsound_prunes=0 (max 0.0000) d_vs_exh=+0.000000 t=0.
+BranchAndBound : winner [1,1,0] pen_nll = 118.723461 evaluated 4/8 resolved=BranchAndBound heuristic=false bma_exact=false fallback=false unsound_prunes=1 (max 20.2610) d_vs_exh=+20.260
+== mh_con=30 mh_con_mean=129.74
+Exhaustive     : winner [1,1,0] pen_nll = 117.738828 evaluated 8/8 resolved=Exhaustive heuristic=false bma_exact=true fallback=false unsound_prunes=0 (max 0.0000) d_vs_exh=+0.000000 t=0
+BranchAndBound : winner [1,1,0] pen_nll = 116.037599 evaluated 4/8 resolved=BranchAndBound heuristic=false bma_exact=false fallback=false unsound_prunes=0 (max 0.0000) d_vs_exh=-1.70122
+== mh_con=100 mh_con_mean=129.74
+Exhaustive     : winner [1,1,0] pen_nll = 117.328442 evaluated 8/8 resolved=Exhaustive heuristic=false bma_exact=true fallback=false unsound_prunes=0 (max 0.0000) d_vs_exh=+0.000000 t=0
+BranchAndBound : winner [1,1,0] pen_nll = 115.840600 evaluated 4/8 resolved=BranchAndBound heuristic=false bma_exact=false fallback=false unsound_prunes=0 (max 0.0000) d_vs_exh=-1.48784

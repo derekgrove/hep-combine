@@ -1,0 +1,8 @@
+r~1e-0 R~1e0: exact sigma_r 2.247110e-01 | krylov-fit conv=True sigma_r 2.247110e-01 (ratio 1.0000) | fit conv=True sigma_r 0.22471103555503932 (ratio 1.0000)
+r~1e-3 R~1e0: exact sigma_r 2.247110e-04 | krylov-fit conv=True sigma_r 2.247110e-04 (ratio 1.0000) | fit conv=True sigma_r 0.00022470397135847652 (ratio 1.0000)
+r~1e-3 R~1e3: exact sigma_r 2.247110e-04 | krylov-fit conv=True sigma_r 2.247110e-04 (ratio 1.0000) | fit conv=True sigma_r 0.0002247039743866929 (ratio 1.0000)
+r~1e-6 R~1e0: exact sigma_r 2.247110e-07 | krylov-fit conv=True sigma_r 2.247110e-07 (ratio 1.0000) | fit conv=True sigma_r 2.2470397446757178e-07 (ratio 1.0000)
+r~1e-3 R~1e6: exact sigma_r 2.247110e-04 | krylov-fit conv=True sigma_r 4.428074e-05 (ratio 0.1971) | fit conv=False sigma_r 0.00022470397179140771 (ratio 1.0000)
+r~1e-6 R~1e3: exact sigma_r 2.247110e-07 | krylov-fit conv=True sigma_r 4.428074e-08 (ratio 0.1971) | fit conv=False sigma_r 2.2470397195230059e-07 (ratio 1.0000)
+r~1e-6 R~1e6: exact sigma_r 2.247110e-07 | krylov-fit conv=True sigma_r 4.428074e-08 (ratio 0.1971) | fit conv=False sigma_r 2.24703971898195e-07 (ratio 1.0000)
+r~1e-9 R~1e3: exact sigma_r 2.247110e-10 | krylov-fit conv=True sigma_r 4.428074e-11 (ratio 0.1971) | fit conv=False sigma_r 2.2470360212892627e-10 (ratio 1.0000)

@@ -1,0 +1,19 @@
+### combine-fit inspect-workspace mut/L1_hgg_373.root
+combine-fit: failed to parse ROOT file mut/L1_hgg_373.root: malformed ROOT data at byte 1544885656069251439: cannot read 3194877869 bytes: failed to fill whole buffer
+             3686400  maximum resident set size
+             1753376  peak memory footprint
+### combine-fit inspect-workspace mut/L1_hgg_483.root
+combine-fit: failed to read TStreamerInfo list: malformed ROOT data at byte 8388607: cannot read 4278202393 bytes: failed to fill whole buffer
+             3702784  maximum resident set size
+             1769760  peak memory footprint
+### combine-fit inspect-workspace mut/L1_hgg_83919.root
+combine-fit: failed to read RooWorkspace 'w' bytes: malformed ROOT data at byte 421: cannot read 2147483647 bytes: failed to fill whole buffer
+             3702784  maximum resident set size
+             1736992  peak memory footprint
+### combine-fit inspect-workspace mut/L1_simul_2005.root
+thread 'combine-fit-rooworkspace-reader' (6548204) panicked at /Users/derekgrove/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/hep-root-0.4.0/src/tree.rs:314:24:
+range start index 65380 out of range for slice of length 132
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+combine-fit: RooWorkspace reader thread panicked unexpectedly
+             6291456  maximum resident set size
+             1769760  peak memory footprint

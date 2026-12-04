@@ -1,0 +1,13 @@
+imax 4
+jmax 2
+kmax 0
+bin a x y z
+observation 10 20000 4 4
+bin a x x y z
+process sig pA pB pA pB
+process 0 1 2 1 2
+rate 10 10000000000000 1.0000000000000001e-05 4000000000 4.0000000000000002e-09
+Rs rateParam x pA 8.9999999999999999e-10 [0,1]
+Rs rateParam y pA 8.9999999999999999e-10 [0,1]
+Rb rateParam x pB 900000000 [0,1000000000000]
+Rb rateParam z pB 900000000 [0,1000000000000]

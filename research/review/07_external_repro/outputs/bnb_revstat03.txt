@@ -1,0 +1,20 @@
+== native limits --rule Pmu --blind
+count (research/review/06_external_repro/live/inputs/count.txt)
+  Asimov best fit r = 2.518e-12 (should be ~0)
+  expected: exp-2 0, exp-1 0.54189, exp0 1.5611, exp+1 2.8295, exp+2 4.3144
+== native limits --rule Pmu --blind --cl 0.9
+count (research/review/06_external_repro/live/inputs/count.txt)
+  Asimov best fit r = 2.518e-12 (should be ~0)
+  expected: exp-2 0, exp-1 0.22765, exp0 1.1609, exp+1 2.3361, exp+2 3.7256
+== front end
+Expected  2.5%: r < 0.2508
+Expected 16.0%: r < 0.5419
+Expected 50.0%: r < 1.5611
+Expected 84.0%: r < 2.8295
+Expected 97.5%: r < 4.3144
+== front end --cl 0.9
+Expected  2.5%: r < 0.5674
+Expected 16.0%: r < 0.2277
+Expected 50.0%: r < 1.1609
+Expected 84.0%: r < 2.3361
+Expected 97.5%: r < 3.7256

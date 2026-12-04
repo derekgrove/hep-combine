@@ -1,0 +1,177 @@
+=== OPTIMIZE_BOUNDS
+/cmssw/CMSSW_14_1_0_pre4/src/HiggsAnalysis/CombinedLimit/src/FitterAlgoBase.cc:701:    if (runtimedef::get("OPTIMIZE_BOUNDS") && mc->GetNuisanceParameters() != 0) {
+/cmssw/CMSSW_14_1_0_pre4/src/HiggsAnalysis/CombinedLimit/src/FitterAlgoBase.cc:715:    if (runtimedef::get("OPTIMIZE_BOUNDS") && mc->GetNuisanceParameters() != 0) {
+/cmssw/CMSSW_14_1_0_pre4/src/HiggsAnalysis/CombinedLimit/bin/PerfTest.cpp:18:		runtimedef::set("OPTIMIZE_BOUNDS", 1);
+/cmssw/CMSSW_14_1_0_pre4/src/HiggsAnalysis/CombinedLimit/bin/combine.cpp:304:  runtimedef::set("OPTIMIZE_BOUNDS", 1);
+=== UNBOUND_GAUSSIANS
+/cmssw/CMSSW_14_1_0_pre4/src/HiggsAnalysis/CombinedLimit/src/FitterAlgoBase.cc:689:    if (runtimedef::get("UNBOUND_GAUSSIANS") && mc->GetNuisanceParameters() != 0) {
+=== REMOVE_CONSTANT_ZERO_POINT
+/cmssw/CMSSW_14_1_0_pre4/src/HiggsAnalysis/CombinedLimit/src/CachingNLL.cc:646:    if (runtimedef::get("REMOVE_CONSTANT_ZERO_POINT") ) ret = 0; 
+=== GENTLE_LEE
+/cmssw/CMSSW_14_1_0_pre4/src/HiggsAnalysis/CombinedLimit/src/CachingNLL.cc:644:    static bool gentleNegativePenalty_ = runtimedef::get("GENTLE_LEE");
+/cmssw/CMSSW_14_1_0_pre4/src/HiggsAnalysis/CombinedLimit/src/CachingNLL.cc:1013:    static bool gentleNegativePenalty_ = runtimedef::get("GENTLE_LEE");
+=== longName
+/cmssw/CMSSW_14_1_0_pre4/src/HiggsAnalysis/CombinedLimit/src/MultiDimFit.cc:1184:    const bool longName = runtimedef::get(std::string("longName"));
+/cmssw/CMSSW_14_1_0_pre4/src/HiggsAnalysis/CombinedLimit/src/MultiDimFit.cc:1186:    if (longName)
+/cmssw/CMSSW_14_1_0_pre4/src/HiggsAnalysis/CombinedLimit/src/FitDiagnostics.cc:148:		const bool longName = runtimedef::get(std::string("longName"));
+/cmssw/CMSSW_14_1_0_pre4/src/HiggsAnalysis/CombinedLimit/src/FitDiagnostics.cc:150:		if (longName)
+        //         *its += coeff * (*itv); // sum (n_i * pdf_i)
+        //    }
+        // vectorize to make it faster
+        vectorized::mul_add(pdfvals.size(), coeff, pdfvals.data(), partialSum_.data());
+    }
+    // if all basic integrals evaluated ok, use them
+    if (allBasicIntegralsOk) basicIntegrals_ = 2;
+    // then get the final nll
+    static bool gentleNegativePenalty_ = runtimedef::get("GENTLE_LEE");
+    double ret = constantZeroPoint_;
+    if (runtimedef::get("REMOVE_CONSTANT_ZERO_POINT") ) ret = 0; 
+    for (std::size_t i = 0; i < partialSum_.size(); ++i) {
+        if (!std::isnormal(partialSum_[i]) || partialSum_[i] <= 0) {
+            if ((weights_[i] == 0) && (partialSum_[i] == 0)) {
+                // this special case we don't care, as zero is fine and it will be multiplied by zero afterwards,
+                // we just need to protect it for the logarithm
+                partialSum_[i] = 1.0; // arbitrary number, to avoid log(0)
+                continue;
+            } else if (weights_[i] == 0) {
+                // this is a special case we should in principle care, even if it does not alter the likelihood
+                // since it's multiplied by zero. However, normally RooFit ignores errors in zero-weight bins,
+                // so we comply to his policy (but we issue a warning, and we protect the logarithm)
+                static int nwarn = 0;
+                if (++nwarn < 100) {
+                    std::cout << "WARNING: underflow to " << partialSum_[i] << " in " << pdf_->GetName() << " for zero-entry bin " << i << std::endl;
+    // LAUNCH_FUNCTION_TIMER(__timer__, __token__)
+    TRACE_POINT(params_)
+#ifdef TRACE_NLL_EVAL_COUNT
+    ::CachingSimNLLEvalCount++;
+#endif
+#ifdef DEBUG_CACHE
+    PerfCounter::add("CachingSimNLL::evaluate called");
+#endif
+    static bool gentleNegativePenalty_ = runtimedef::get("GENTLE_LEE");
+    DefaultAccumulator<double> ret = 0;
+    for (std::size_t idx = 0; idx < pdfs_.size(); ++idx) {
+        if (pdfs_[idx]) {
+            if (!channelMasks_.empty() && channelMasks_[idx]->getVal() != 0.) {
+                // std::cout << "Channel " << pdfs_[idx]->GetName() << " will be masked as " 
+                //     << channelMasks_[idx]->GetName() << " evalutes to " 
+                //     << channelMasks_[idx]->getVal() << "\n";
+                continue;
+            }
+            if (!internalMasks_.empty() && !internalMasks_[idx]) {
+                continue;
+            }
+            double nllval = pdfs_[idx]->getVal();
+            // what sanity check could I put here?
+            ret += nllval;
+        }
+    }
+                    std::cout << "WARNING: underflow to " << partialSum_[i] << " in " << pdf_->GetName() << " for zero-entry bin " << i << std::endl;
+                }
+                partialSum_[i] = 1.0; // arbitrary number, to avoid bad logs
+                continue;
+            }
+            if (gentleNegativePenalty_ && std::abs(weights_[i]) < 1e-2) {
+              std::cout << "WARNING: gentle underflow to " << partialSum_[i] << " in " << pdf_->GetName() << " for bin "
+                        << i << ", weight " << weights_[i] << '\n';
+              partialSum_[i] = 1.0;  // skip the log
+              ret -= 25;   // add a penalty (negative since we flip 'ret' afterwards)
+              continue;
+            }
+            std::cout << "WARNING: underflow to " << partialSum_[i] << " in " << pdf_->GetName() << " for bin " << i << ", weight " << weights_[i] << std::endl; 
+            if (!CachingSimNLL::noDeepLEE_) logEvalError("Number of events is negative or error"); else CachingSimNLL::hasError_ = true;
+            if (fastExit_) { std::cout << "FASTEXIT from " << pdf_->GetName() << std::endl; return 9e9; }
+            else {
+              partialSum_[i] = 1;
+            }
+        }
+    }
+    // Do the reduction 
+    //      for ( its = bgs, itw = bgw ; its != eds ; ++its, ++itw ) {
+    //         ret -= (*itw) * log( ((*its) / sumCoeff) );
+    //      }
+    ret -= vectorized::nll_reduce(partialSum_.size(), partialSum_.data(), weights_.data(), sumCoeff, workingArea_.data());
+    // std::cout << "AddNLL for " << pdf_->GetName() << ": " << ret << std::endl;
+    // and add extended term: expected - observed*log(expected);
+    static bool expEventsNoNorm = runtimedef::get("ADDNLL_ROOREALSUM_NONORM");
+    double expectedEvents = (isRooRealSum_ && !expEventsNoNorm ? pdf_->getNorm(data_->get()) : sumCoeff);
+    if (expectedEvents <= 0) {
+        //std::cout << "WARNING: underflow in total event yield for " << pdf_->GetName() << ", expected yield = " << expectedEvents << " (observed: " << sumWeights_ << ")" << std::endl;
+644:    static bool gentleNegativePenalty_ = runtimedef::get("GENTLE_LEE");
+665:            if (gentleNegativePenalty_ && std::abs(weights_[i]) < 1e-2) {
+1013:    static bool gentleNegativePenalty_ = runtimedef::get("GENTLE_LEE");
+1039:                if (gentleNegativePenalty_) { ret += 25; continue; }
+    verbose++; // restore verbosity 
+}
+
+void MultiDimFit::saveResult(RooFitResult &res) {
+    if (verbose>2) res.Print();
+    if (out_ == "none") return;
+    const bool longName = runtimedef::get(std::string("longName"));
+    std::string mdname(out_+"/multidimfit"+name_);
+    if (longName)
+        mdname += "."+massName_+toyName_+"root";
+    else
+        mdname += ".root";
+    fitOut.reset(TFile::Open(mdname.c_str(), "RECREATE"));
+    fitOut->WriteTObject(&res,"fit_mdf");
+    fitOut->cd();
+    fitOut.release()->Close();
+}
+
+  }
+
+  if (!justFit_ && out_ != "none"){
+	if (currentToy_ < 1){
+		const bool longName = runtimedef::get(std::string("longName"));
+		std::string fdname(out_+"/fitDiagnostics"+name_);
+		if (longName)
+			fdname += "."+massName_+toyName_+"root";
+		else
+			fdname += ".root";
+		fitOut.reset(TFile::Open(fdname.c_str(), "RECREATE")); 
+		createFitResultTrees(*mc_s,withSystematics,savePredictionsPerToy_);
+	}
+  }
+
+  RooRealVar *r = dynamic_cast<RooRealVar *>(mc_s->GetParametersOfInterest()->first());
+  TCanvas *c1 = 0;
+    return rVal;
+}
+
+void FitterAlgoBase::optimizeBounds(const RooWorkspace *w, const RooStats::ModelConfig *mc) {
+    if (runtimedef::get("UNBOUND_GAUSSIANS") && mc->GetNuisanceParameters() != 0) {
+        for (RooAbsArg *a : *mc->GetNuisanceParameters()) {
+            RooRealVar *rrv = dynamic_cast<RooRealVar *>(a);
+            if (rrv != 0) {
+                RooAbsPdf *pdf = w->pdf((std::string(a->GetName())+"_Pdf").c_str());
+                if (pdf != 0 && dynamic_cast<RooGaussian *>(pdf) != 0) {
+                    rrv->removeMin();
+                    rrv->removeMax();
+                }
+            }
+        } 
+    }
+    if (runtimedef::get("OPTIMIZE_BOUNDS") && mc->GetNuisanceParameters() != 0) {
+        for (RooAbsArg *a : *mc->GetNuisanceParameters()) {
+            RooRealVar *rrv = dynamic_cast<RooRealVar *>(a);
+            //std::cout << (rrv ? "Var" : "Arg") << ": " << a->GetName()  << ": " << a->getAttribute("optimizeBounds") << std::endl;
+            if (rrv != 0 && rrv->getAttribute("optimizeBounds")) {
+                //std::cout << "Unboud " << rrv->GetName() << std::endl;
+                rrv->setRange("optimizeBoundRange", rrv->getMin(), rrv->getMax());
+                rrv->removeMin();
+                rrv->removeMax();
+            }
+        } 
+    } 
+}
+void FitterAlgoBase::restoreBounds(const RooWorkspace *w, const RooStats::ModelConfig *mc) {
+    if (runtimedef::get("OPTIMIZE_BOUNDS") && mc->GetNuisanceParameters() != 0) {
+        for (RooAbsArg *a : *mc->GetNuisanceParameters()) {
+            RooRealVar *rrv = dynamic_cast<RooRealVar *>(a);
+            if (rrv != 0 && rrv->getAttribute("optimizeBounds")) {
+                rrv->setRange(rrv->getMin("optimizeBoundRange"), rrv->getMax("optimizeBoundRange"));
+            }
+        } 
+    } 
+}

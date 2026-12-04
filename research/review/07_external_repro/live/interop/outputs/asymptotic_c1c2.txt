@@ -1,0 +1,14 @@
+### combine -M AsymptoticLimits c1_count.txt
+Observed Limit: r < 2.6267
+Expected  2.5%: r < 0.9763
+Expected 16.0%: r < 1.3368
+Expected 50.0%: r < 1.9375
+Expected 84.0%: r < 2.8720
+Expected 97.5%: r < 4.1105
+### combine -M AsymptoticLimits c2_asym.txt
+Observed Limit: r < 2.9216
+Expected  2.5%: r < 1.3362
+Expected 16.0%: r < 1.7580
+Expected 50.0%: r < 2.4609
+Expected 84.0%: r < 3.5302
+Expected 97.5%: r < 4.9663

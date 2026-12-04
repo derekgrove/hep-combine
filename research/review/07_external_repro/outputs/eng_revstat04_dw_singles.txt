@@ -1,0 +1,33 @@
+== --setParameters r=1
+Doing initial fit: 
+combine: warning: WARNING: deeper minimum found during singles scan (NLL -43.255608 vs initial -42.943116, improvement 0.312492); updated global minimum and re-zeroed delta_nll
+combine: warning (MultiDimFit): deeper minimum found during singles scan (NLL -43.255608 vs initial -42.943116, improvement 0.312492); updated global minimum and re-zeroed delta_nll
+ --- MultiDimFit ---
+best fit parameter values and profile-likelihood uncertainties: 
+   r :    +3.021   -0.997/+0.520 (68%)
+exit=0
+== --setParameters r=0.5
+Doing initial fit: 
+combine: warning: WARNING: deeper minimum found during singles scan (NLL -43.255608 vs initial -42.943116, improvement 0.312492); updated global minimum and re-zeroed delta_nll
+combine: warning (MultiDimFit): deeper minimum found during singles scan (NLL -43.255608 vs initial -42.943116, improvement 0.312492); updated global minimum and re-zeroed delta_nll
+ --- MultiDimFit ---
+best fit parameter values and profile-likelihood uncertainties: 
+   r :    +3.021   -0.997/+0.520 (68%)
+exit=0
+== --setParameters r=1.1
+Doing initial fit: 
+combine: warning: WARNING: deeper minimum found during singles scan (NLL -43.255608 vs initial -42.943116, improvement 0.312492); updated global minimum and re-zeroed delta_nll
+combine: warning (MultiDimFit): deeper minimum found during singles scan (NLL -43.255608 vs initial -42.943116, improvement 0.312492); updated global minimum and re-zeroed delta_nll
+ --- MultiDimFit ---
+best fit parameter values and profile-likelihood uncertainties: 
+   r :    +3.021   -0.997/+0.520 (68%)
+exit=0
+== library
+===== Impact("bkgsys") =====
+best_poi_values=[1.1218941681849581] best_nll=-42.943116 ndof=1
+impact: nuis_fit=[-0.8181359280554433, 0.1645874333732612, 1.1465108410221045]
+  r best=1.1219 at_lo=1.0304 at_hi=1.2174 impact=0.0956
+points: 3 ; min delta_nll over points = 0.0000; row0 poi=[1.1218941681849581]
+
+===== Contour2D =====
+ERR multi_dim_fit: unknown parameter 'm'

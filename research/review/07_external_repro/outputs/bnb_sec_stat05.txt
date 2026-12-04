@@ -1,0 +1,4 @@
+Significance: 2.27633 +/- 0.38833
+../../../../target/release/combine-fit combine -M HybridNew sig13.txt  MLZ -T  0.01s user 0.01s system 36% cpu 0.048 total
+grep -iE "significance|error|warn"  0.00s user 0.01s system 20% cpu 0.051 total
+head -5  0.00s user 0.00s system 4% cpu 0.050 total

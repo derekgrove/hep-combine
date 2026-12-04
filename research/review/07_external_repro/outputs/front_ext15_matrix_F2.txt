@@ -1,0 +1,25 @@
+-M AsymptoticLimits --run both                               | rc=  1 | warn(err/out)=4/0 |  |  | 
+-M AsymptoticLimits --run observed                           | rc=  1 | warn(err/out)=4/0 |  |  | 
+-M AsymptoticLimits --run expected                           | rc=  1 | warn(err/out)=4/0 |  |  | 
+-M AsymptoticLimits --run blind                              | rc=  0 | warn(err/out)=0/0 | Expected 50.0%: r < 20.6899| | higgsCombineTest.AsymptoticLimits.mH120.root  | rows=5 lim=[np.float64(11.189634376722756), np.float64(14.90178843390608), np.float64(20.689854022558904)] q=[np.float32(0.025), np.float32(0.16), np.float32(0.5)]
+-M Significance                                              | rc=  1 | warn(err/out)=4/0 |  |  | 
+-M FitDiagnostics                                            | rc=  1 | warn(err/out)=6/0 |  |  | 
+-M MultiDimFit --algo none                                   | rc=  1 | warn(err/out)=4/0 |  |  | 
+-M MultiDimFit --algo singles                                | rc=  1 | warn(err/out)=4/0 |  |  | 
+-M MultiDimFit --algo grid --points 11                       | rc=  1 | warn(err/out)=4/0 |  |  | 
+-M MultiDimFit --algo cross                                  | rc=  1 | warn(err/out)=2/0 |  |  | 
+-M MultiDimFit --algo random --points 5                      | rc=  1 | warn(err/out)=2/0 |  |  | 
+-M MultiDimFit --algo fixed --fixedPointPOIs r=1             | rc=  1 | warn(err/out)=2/0 |  |  | 
+-M MultiDimFit --algo impact -P lumi                         | rc=  1 | warn(err/out)=0/0 |  |  | 
+-M GoodnessOfFit --algo saturated                            | rc=  1 | warn(err/out)=4/0 |  |  | 
+-M GoodnessOfFit --algo KS                                   | rc=  0 | warn(err/out)=0/0 | Best fit test statistic: 0| | higgsCombineTest.GoodnessOfFit.mH120.root  | rows=1 lim=[np.float64(0.0)] q=[np.float32(-1.0)]
+-M GoodnessOfFit --algo AD                                   | rc=  0 | warn(err/out)=0/0 | Best fit test statistic: 0| | higgsCombineTest.GoodnessOfFit.mH120.root  | rows=1 lim=[np.float64(0.0)] q=[np.float32(-1.0)]
+-M HybridNew -T 50 --rRelAcc 0.2                             | rc=  0 | warn(err/out)=0/0 | Limit: r < 13.939 +/- 3.0341e-08 @ 95.0% CL| | higgsCombineTest.HybridNew.mH120.root  | rows=1 lim=[np.float64(13.939019535353511)] q=[np.float32(-1.0)]
+-M HybridNew -T 50 --singlePoint 1                           | rc=  0 | warn(err/out)=0/0 | r = 1: CLs = 0.42 +/- 0.2762  (CLs = 0.42 +/- 0.2762, CLs+b = 0.14 +/- 0.0587, CLb = 0.33333 +/- 0.1689)| | higgsCombineTest.HybridNew.mH120.root  | rows=1 lim=[np.float64(0.42000000000000004)] q=[np.float32(-1.0)]
+-M FeldmanCousins -T 50 --points 5                           | rc=  0 | warn(err/out)=0/0 |  | higgsCombineTest.FeldmanCousins.mH120.root  | rows=2 lim=[np.float64(0.0), np.float64(4.846938714689138)] q=[np.float32(-1.0), np.float32(-1.0)]
+-M GenerateOnly -t 3                                         | rc=  0 | warn(err/out)=0/0 | Generated 3 toy(s) at r = 0 (seed = 123456)| | higgsCombineTest.GenerateOnly.mH120.123456.root  | rows=3 lim=[np.float64(0.0), np.float64(0.0), np.float64(0.0)] q=[np.float32(-1.0), np.float32(-1.0), np.float32(-1.0)]
+-M BayesianSimple                                            | rc=  0 | warn(err/out)=0/0 | Limit: r < 12.6362 @ 95.0% CL| | higgsCombineTest.BayesianSimple.mH120.root  | rows=1 lim=[np.float64(12.636230651592822)] q=[np.float32(-1.0)]
+-M BayesianToyMC --tries 2 -t 20                             | rc=  0 | warn(err/out)=0/0 | Limit: r < 11.9755 +/- 4.5169 @ 95.0% CL| | higgsCombineTest.BayesianToyMC.mH120.123456.root  | rows=1 lim=[np.float64(11.975539530852314)] q=[np.float32(-1.0)]
+-M MarkovChainMC -i 2000 --tries 2                           | rc=  0 | warn(err/out)=0/0 | Limit: r < 12.8799 @ 95.0% CL| | higgsCombineTest.MarkovChainMC.mH120.root  | rows=1 lim=[np.float64(12.879870020592085)] q=[np.float32(-1.0)]
+-M MarkovChainMC -i 1000 --tries 2 --proposal hmc            | rc=  0 | warn(err/out)=0/0 | Limit: r < 12.6693 @ 95.0% CL| | higgsCombineTest.MarkovChainMC.mH120.root  | rows=1 lim=[np.float64(12.669252888015183)] q=[np.float32(-1.0)]
+-M ChannelCompatibilityCheck                                 | rc=  1 | warn(err/out)=6/0 |  |  | 

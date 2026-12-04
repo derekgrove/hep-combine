@@ -1,0 +1,23 @@
+[] rc=0 |    r :    +1.600   -0.502/+0.636 (68%)  | files: higgsCombineR.MultiDimFit.mH120.root 
+[--X-rtd GENTLE_LEE=1] rc=0 |    r :    +1.600   -0.502/+0.636 (68%)  | files: higgsCombineR.MultiDimFit.mH120.root 
+[--X-rtd GENTLE_LEE=0] rc=0 |    r :    +1.600   -0.502/+0.636 (68%)  | files: higgsCombineR.MultiDimFit.mH120.root 
+[--X-rtd FOO=1] rc=1 | combine: --X-rtd FOO=1: not supported; it may change what Combine computes, and is not ignored  | files: 
+[--X-rtd FOO=0] rc=0 |    r :    +1.600   -0.502/+0.636 (68%)  | files: higgsCombineR.MultiDimFit.mH120.root 
+[--X-rtd FOO] rc=1 | combine: --X-rtd FOO: not supported; it may change what Combine computes, and is not ignored  | files: 
+[--X-rtd MINIMIZER_analytic=1] rc=0 |    r :    +1.600   -0.502/+0.636 (68%)  | files: higgsCombineR.MultiDimFit.mH120.root 
+[--X-rtd MINIMIZER_freezeDisassociatedParams] rc=0 |    r :    +1.600   -0.502/+0.636 (68%)  | files: higgsCombineR.MultiDimFit.mH120.root 
+[--X-rtd FITTER_NEW_CROSSING_ALGO] rc=0 |    r :    +1.600   -0.502/+0.636 (68%)  | files: higgsCombineR.MultiDimFit.mH120.root 
+[--X-rtd FITTER_NEVER_GIVE_UP] rc=0 |    r :    +1.600   -0.502/+0.636 (68%)  | files: higgsCombineR.MultiDimFit.mH120.root 
+[--X-rtd FITTER_BOUND] rc=0 |    r :    +1.600   -0.502/+0.636 (68%)  | files: higgsCombineR.MultiDimFit.mH120.root 
+[--X-rtd ADDNLL_RECURSIVE=0] rc=0 |    r :    +1.600   -0.502/+0.636 (68%)  | files: higgsCombineR.MultiDimFit.mH120.root 
+[--X-rtd ADDNLL_CBNLL=0] rc=0 |    r :    +1.600   -0.502/+0.636 (68%)  | files: higgsCombineR.MultiDimFit.mH120.root 
+[--X-rtd MINIMIZER_MaxCalls=99999999] rc=0 |    r :    +1.600   -0.502/+0.636 (68%)  | files: higgsCombineR.MultiDimFit.mH120.root 
+[--X-rtd TMCSO_AdaptivePseudoAsimov=1] rc=1 | combine: --X-rtd TMCSO_AdaptivePseudoAsimov=1: not supported; it may change what Combine computes, and is not ignored  | files: 
+[--X-rtd TMCSO_PseudoAsimov=5] rc=1 | combine: --X-rtd TMCSO_PseudoAsimov=5: not supported; it may change what Combine computes, and is not ignored  | files: 
+[--X-rtd OPTIMIZE_BOUNDS=0] rc=0 |    r :    +1.600   -0.502/+0.636 (68%)  | files: higgsCombineR.MultiDimFit.mH120.root 
+[--X-rtd UNBOUND_GAUSSIANS=1] rc=0 |    r :    +1.600   -0.502/+0.636 (68%)  | files: higgsCombineR.MultiDimFit.mH120.root 
+[--X-rtd REMOVE_CONSTANT_ZERO_POINT=1] rc=0 |    r :    +1.600   -0.502/+0.636 (68%)  | files: higgsCombineR.MultiDimFit.mH120.root 
+[--X-rtd longName] rc=0 |    r :    +1.600   -0.502/+0.636 (68%)  | files: higgsCombineR.MultiDimFit.mH120.algo_singles.root 
+[--X-rtd GENTLE_LEE=2] rc=0 |    r :    +1.600   -0.502/+0.636 (68%)  | files: higgsCombineR.MultiDimFit.mH120.root 
+[--X-rtd GENTLE_LEE=yes] rc=0 |    r :    +1.600   -0.502/+0.636 (68%)  | files: higgsCombineR.MultiDimFit.mH120.root 
+[--X-rtd OPTIMIZE_BOUNDS=0,UNBOUND_GAUSSIANS=1] rc=0 |    r :    +1.600   -0.502/+0.636 (68%)  | files: higgsCombineR.MultiDimFit.mH120.root 

@@ -1,0 +1,51 @@
+t2w=0
+free rc=0
+Best fit r: 0.16723  -0.16723/+16.8073  (68% CL)
+frzbb rc=0
+Best fit r: 0.0567962  -0.0567962/+14.033  (68% CL)
+frzlnk rc=0
+Best fit r: 0.0228145  -0.0228145/+14.2937  (68% CL)
+## fitDiagnostics.free.root
+shapes_prefit  ch   total_background  100.0000+-14.1079
+shapes_prefit  ch   total             101.0000+-14.1079
+shapes_prefit  ch   total_signal      1.0000+-0.0000
+shapes_prefit  ch   bkg               100.0000+-14.1079
+shapes_prefit  ch   sig               1.0000+-0.0000
+shapes_fit_b   ch   total_background  100.0000+-8.0804
+shapes_fit_b   ch   total             100.0000+-8.0804
+shapes_fit_b   ch   total_signal      0.0000+-0.0000
+shapes_fit_b   ch   bkg               100.0000+-8.0804
+shapes_fit_b   ch   sig               0.0000+-0.0000
+shapes_fit_s   ch   total_background  99.8485+-14.1344
+shapes_fit_s   ch   total             100.0157+-12.4094
+shapes_fit_s   ch   total_signal      0.1672+-9.1907
+shapes_fit_s   ch   bkg               99.8485+-14.1344
+shapes_fit_s   ch   sig               0.1672+-9.1907
+## fitDiagnostics.frzbb.root
+shapes_prefit  ch   total_background  100.0000+-10.1358
+shapes_prefit  ch   total             101.0000+-10.1358
+shapes_prefit  ch   total_signal      1.0000+-0.0000
+shapes_prefit  ch   bkg               100.0000+-10.1358
+shapes_prefit  ch   sig               1.0000+-0.0000
+shapes_fit_b   ch   total_background  100.0000+-6.9866
+shapes_fit_b   ch   total             100.0000+-6.9866
+shapes_fit_b   ch   total_signal      0.0000+-0.0000
+shapes_fit_b   ch   bkg               100.0000+-6.9866
+shapes_fit_b   ch   sig               0.0000+-0.0000
+shapes_fit_s   ch   total_background  99.9870+-9.0937
+shapes_fit_s   ch   total             100.0438+-9.1315
+shapes_fit_s   ch   total_signal      0.0568+-7.3425
+shapes_fit_s   ch   bkg               99.9870+-9.0937
+shapes_fit_s   ch   sig               0.0568+-7.3425
+## fitDiagnostics.frzlnk.root
+shapes_prefit  ch   total_background  100.0000+-10.0171
+shapes_prefit  ch   total             101.0000+-10.0171
+shapes_prefit  ch   total_signal      1.0000+-0.0000
+shapes_prefit  ch   bkg               100.0000+-10.0171
+shapes_prefit  ch   sig               1.0000+-0.0000
+shapes_fit_b missing
+shapes_fit_s   ch   total_background  99.9791+-9.8366
+shapes_fit_s   ch   total             100.0019+-9.4403
+shapes_fit_s   ch   total_signal      0.0228+-8.4915
+shapes_fit_s   ch   bkg               99.9791+-9.8366
+shapes_fit_s   ch   sig               0.0228+-8.4915

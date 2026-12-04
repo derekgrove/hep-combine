@@ -1,0 +1,27 @@
+config: mh_float=1 mh_init=129.94 siga=1 sigb=1 a_bumps=140.58:119,115.11:257,131.84:59 b_bumps=146.20:1341 sa=114 sb=601 fa=0.51 fb=0.89 b_bern=3 mh_con=10 mh_con_mean=124.24 n_a=3 dfa=0.1 count=lnn mask_cnt=1
+combinations = 16; Auto.resolve = Exhaustive
+  combo        exh_pen(cold)   bnb_pen(evaluated)   truth(multistart, n_basins)
+  [0,0,0,0]    843.434015(nc)        843.434015(nc)  194.928162 (6)
+  [0,0,0,1]    192.763757(nc)                pruned  192.763757 (6)
+  [0,0,1,0]    868.750900(nc)        866.092111(nc)  213.873571 (6)
+  [0,0,1,1]    211.718423(nc)                pruned  211.718423 (6)
+  [0,1,0,0]    864.195392(nc)        861.538900(nc)  209.276471 (7)
+  [0,1,0,1]    207.121406(nc)                pruned  207.121406 (6)
+  [0,1,1,0]    887.301265(nc)        884.155835(nc)  228.208336 (6)
+  [0,1,1,1]    226.062804(nc)                pruned  226.062804 (6)
+  [1,0,0,0]    859.610220(nc)        856.955979(nc)  204.649941 (6)
+  [1,0,0,1]    202.494958(nc)                pruned  202.494958 (6)
+  [1,0,1,0]    882.716166(nc)        879.573065(nc)  223.581687 (6)
+  [1,0,1,1]    221.436240(nc)                pruned  221.436240 (6)
+  [1,1,0,0]    875.020008(nc)        875.020008(nc)  218.984465 (6)
+  [1,1,0,1]    216.839103(nc)                pruned  216.839103 (5)
+  [1,1,1,0]    901.262564(nc)        897.595483(nc)  237.902671 (6)
+  [1,1,1,1]    235.767119(nc)                pruned  235.767119 (5)
+Exhaustive     : winner [0,0,0,1] pen_nll = 192.763757 evaluated 16/16 resolved=Exhaustive heuristic=false bma_exact=true fallback=false unsound_prunes=0 (max 0.0000) d_vs_exh=+0.000000 t=0.70s
+    warnings: 
+BranchAndBound : winner [0,0,0,0] pen_nll = 843.434015 evaluated 8/16 resolved=BranchAndBound heuristic=false bma_exact=false fallback=false unsound_prunes=8 (max 650.6703) d_vs_exh=+650.670259 t=0.88s
+    warnings: 
+Auto           : winner [0,0,0,1] pen_nll = 192.763757 evaluated 16/16 resolved=Exhaustive heuristic=false bma_exact=true fallback=false unsound_prunes=0 (max 0.0000) d_vs_exh=+0.000000 t=0.75s
+    warnings: 
+CoordDescent   : winner [0,0,0,1] pen_nll = 192.763757 evaluated 8/16 resolved=CoordDescent heuristic=true bma_exact=false fallback=false unsound_prunes=0 (max 0.0000) d_vs_exh=+0.000000 t=0.60s
+    warnings: CoordDescent is a heuristic local search; returned winner is not guaranteed to be the global envelope minimum

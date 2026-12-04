@@ -1,0 +1,44 @@
+fit: 3 free parameters, 0 fixed ()
+  L-BFGS-B: 0 iterations, NLL -177978.614059, ABNORMAL: LINE SEARCH FAILED
+  Newton: 4 step(s), EDM 1.2e-11
+  converged; NLL -178085.867257; smallest Hessian eigenvalue 5e-15; 0.0 s
+
+Global-Observable Impacts on r: 1 ± 0.3162 (stat 0.3162, nuis 0, BB-MC 0, closure 9.43e-12)
+Groups (exact quadrature):
+  data_stat                           0.31623  (100.0% var, 4 terms)
+exit=0
+fit_krylov: 3 free parameters, 0 fixed
+  L-BFGS-B warmup: 0 iters, NLL -177978.614059
+  Krylov TRON: 20 outer iter(s), 35 HVPs, EDM 3.59e-23, NLL -178085.867257, 0.001 s (converged)
+
+Global-Observable Impacts on r: 1 ± 0.3162 (stat 0.3162, nuis 0, BB-MC 0, closure 0)
+Groups (exact quadrature):
+  data_stat                           0.31623  (100.0% var, 4 terms)
+exit=0
+fit_krylov: 3 free parameters, 0 fixed
+  L-BFGS-B warmup: 0 iters, NLL -177978.614059
+  Krylov TRON: 20 outer iter(s), 35 HVPs, EDM 3.59e-23, NLL -178085.867257, 0.000 s (converged)
+
+Krylov TRON Newton-CG fit: converged (NLL = -178085.87, EDM = 3.588e-23, |g_proj| = 0.5993, iters = 20, HVPs = 35, 0.000s)
+POIs (matrix-free PCG errors):
+  r                           +1.000000 +/- 0.316228
+Free parameters (showing 3 of 3):
+  Rs                                  +0.000000
+  Rb                               +999999999.999816
+  r                                   +1.000000
+exit=0
+fit: 3 free parameters, 0 fixed ()
+  L-BFGS-B: 0 iterations, NLL -177978.614059, ABNORMAL: LINE SEARCH FAILED
+  Newton: 4 step(s), EDM 1.2e-11
+  converged; NLL -178085.867257; smallest Hessian eigenvalue 5e-15; 0.0 s
+
+parameters:
+Rs                                          +0.0000 ± 0.0000
+Rb                                       +1000001602.5103 ± 353617456.2345
+r                                           +1.0000 ± 0.3162
+
+least-constrained directions:
+eigenvalue 5e-15: +1.00 Rb, +0.00 Rs, +0.00 r
+eigenvalue 10: +1.00 r, -0.00 Rs, -0.00 Rb
+eigenvalue 5e+21: +1.00 Rs, +0.00 Rb, +0.00 r
+exit=0

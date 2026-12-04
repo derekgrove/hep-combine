@@ -1,0 +1,76 @@
+t2w=0
+free rc=0
+Best fit r: 0.144414  -0.144414/+19.8556  (68% CL)
+frzbb rc=0
+Best fit r: 0.154258  -0.154258/+19.8457  (68% CL)
+frzsrbb rc=0
+Best fit r: 0.144102  -0.144102/+19.8559  (68% CL)
+frzgrp rc=0
+Best fit r: 0.154258  -0.154258/+19.8457  (68% CL)
+frzbnorm rc=0
+Best fit r: 0.106012  -0.106012/+17.8945  (68% CL)
+## fitDiagnostics.free.root
+shapes_prefit  CR   total_background  100.0000+-16.7686 80.0000+-13.6815
+shapes_prefit  CR   bkg               100.0000+-16.7686 80.0000+-13.6815
+shapes_prefit  SR   total_background  50.0000+-10.1508 30.0000+-6.6342
+shapes_prefit  SR   bkg               50.0000+-10.1508 30.0000+-6.6342
+shapes_fit_b   CR   total_background  100.0000+-7.8961 80.0000+-6.8257
+shapes_fit_b   CR   bkg               100.0000+-7.8961 80.0000+-6.8257
+shapes_fit_b   SR   total_background  50.0000+-8.0089 30.0000+-5.3792
+shapes_fit_b   SR   bkg               50.0000+-8.0089 30.0000+-5.3792
+shapes_fit_s   CR   total_background  99.9281+-14.5877 79.9361+-12.9553
+shapes_fit_s   CR   bkg               99.9281+-14.5877 79.9361+-12.9553
+shapes_fit_s   SR   total_background  49.9742+-9.1806 29.9845+-5.7505
+shapes_fit_s   SR   bkg               49.9742+-9.1806 29.9845+-5.7505
+## fitDiagnostics.frzbb.root
+shapes_prefit  CR   total_background  100.0000+-14.5037 80.0000+-11.6029
+shapes_prefit  CR   bkg               100.0000+-14.5037 80.0000+-11.6029
+shapes_prefit  SR   total_background  50.0000+-7.2518 30.0000+-4.3511
+shapes_prefit  SR   bkg               50.0000+-7.2518 30.0000+-4.3511
+shapes_fit_b   CR   total_background  100.0000+-6.6340 80.0000+-5.3072
+shapes_fit_b   CR   bkg               100.0000+-6.6340 80.0000+-5.3072
+shapes_fit_b   SR   total_background  50.0000+-3.3170 30.0000+-1.9902
+shapes_fit_b   SR   bkg               50.0000+-3.3170 30.0000+-1.9902
+shapes_fit_s   CR   total_background  99.9241+-13.2471 79.9393+-10.5976
+shapes_fit_s   CR   bkg               99.9241+-13.2471 79.9393+-10.5976
+shapes_fit_s   SR   total_background  49.9620+-6.6235 29.9772+-3.9741
+shapes_fit_s   SR   bkg               49.9620+-6.6235 29.9772+-3.9741
+## fitDiagnostics.frzbnorm.root
+shapes_prefit  CR   total_background  100.0000+-8.2285 80.0000+-7.2229
+shapes_prefit  CR   bkg               100.0000+-8.2285 80.0000+-7.2229
+shapes_prefit  SR   total_background  50.0000+-7.3246 30.0000+-5.0004
+shapes_prefit  SR   bkg               50.0000+-7.3246 30.0000+-5.0004
+shapes_fit_b   CR   total_background  100.0000+-6.5278 80.0000+-5.6635
+shapes_fit_b   CR   bkg               100.0000+-6.5278 80.0000+-5.6635
+shapes_fit_b   SR   total_background  50.0000+-7.0450 30.0000+-4.9418
+shapes_fit_b   SR   bkg               50.0000+-7.0450 30.0000+-4.9418
+shapes_fit_s   CR   total_background  99.9586+-7.2575 79.9608+-6.5014
+shapes_fit_s   CR   bkg               99.9586+-7.2575 79.9608+-6.5014
+shapes_fit_s   SR   total_background  49.9970+-6.0472 29.9982+-4.0730
+shapes_fit_s   SR   bkg               49.9970+-6.0472 29.9982+-4.0730
+## fitDiagnostics.frzgrp.root
+shapes_prefit  CR   total_background  100.0000+-14.5037 80.0000+-11.6029
+shapes_prefit  CR   bkg               100.0000+-14.5037 80.0000+-11.6029
+shapes_prefit  SR   total_background  50.0000+-7.2518 30.0000+-4.3511
+shapes_prefit  SR   bkg               50.0000+-7.2518 30.0000+-4.3511
+shapes_fit_b   CR   total_background  100.0000+-6.6340 80.0000+-5.3072
+shapes_fit_b   CR   bkg               100.0000+-6.6340 80.0000+-5.3072
+shapes_fit_b   SR   total_background  50.0000+-3.3170 30.0000+-1.9902
+shapes_fit_b   SR   bkg               50.0000+-3.3170 30.0000+-1.9902
+shapes_fit_s   CR   total_background  99.9241+-13.2471 79.9393+-10.5976
+shapes_fit_s   CR   bkg               99.9241+-13.2471 79.9393+-10.5976
+shapes_fit_s   SR   total_background  49.9620+-6.6235 29.9772+-3.9741
+shapes_fit_s   SR   bkg               49.9620+-6.6235 29.9772+-3.9741
+## fitDiagnostics.frzsrbb.root
+shapes_prefit  CR   total_background  100.0000+-16.6497 80.0000+-13.6829
+shapes_prefit  CR   bkg               100.0000+-16.6497 80.0000+-13.6829
+shapes_prefit  SR   total_background  50.0000+-7.2463 30.0000+-4.3478
+shapes_prefit  SR   bkg               50.0000+-7.2463 30.0000+-4.3478
+shapes_fit_b   CR   total_background  100.0004+-8.2472 80.0003+-6.9601
+shapes_fit_b   CR   bkg               100.0004+-8.2472 80.0003+-6.9601
+shapes_fit_b   SR   total_background  50.0005+-4.0075 30.0003+-2.4045
+shapes_fit_b   SR   bkg               50.0005+-4.0075 30.0003+-2.4045
+shapes_fit_s   CR   total_background  99.9280+-14.3259 79.9360+-12.6441
+shapes_fit_s   CR   bkg               99.9280+-14.3259 79.9360+-12.6441
+shapes_fit_s   SR   total_background  49.9742+-6.7683 29.9845+-4.0610
+shapes_fit_s   SR   bkg               49.9742+-6.7683 29.9845+-4.0610

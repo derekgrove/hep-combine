@@ -1,0 +1,89 @@
+== krylov-fit
+  tnp_elNOT_ID_nor_ISO_fs             -0.000000
+  tnp_muBLP_over_COL                  -0.000002
+  tnp_muID_over_BLP                   -0.000000
+  tnp_muISO_over_ID                   -0.000000
+  tnp_muPrompt_ISOID                  -0.000000
+wrote /private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/rc1/k.json
+real 4.02
+user 3.28
+sys 0.12
+exit=0
+== global-impacts dense
+exit=0
+Global-Observable Impacts on r: 0 ± 0 (stat 0, nuis 0, BB-MC 0, closure 0)
+Groups (exact quadrature):
+  data_stat                           0.00000  (  0.0% var, 1786 terms)
+  autoMCStats                         0.00000  (  0.0% var, 1786 terms)
+Top 30 global-observable impacts:
+  PileUp_2016                            +0.00000  (  0.0% var)  [Gaussian]
+  PileUp_2017                            +0.00000  (  0.0% var)  [Gaussian]
+  PileUp_2018                            +0.00000  (  0.0% var)  [Gaussian]
+  BtagHF_2016                            +0.00000  (  0.0% var)  [Gaussian]
+  BtagHF_2017                            +0.00000  (  0.0% var)  [Gaussian]
+  BtagHF_2018                            +0.00000  (  0.0% var)  [Gaussian]
+  BtagLF_2016                            +0.00000  (  0.0% var)  [Gaussian]
+  BtagLF_2017                            +0.00000  (  0.0% var)  [Gaussian]
+  BtagLF_2018                            +0.00000  (  0.0% var)  [Gaussian]
+  Prefire                                +0.00000  (  0.0% var)  [Gaussian]
+  MuF                                    +0.00000  (  0.0% var)  [Gaussian]
+  MuR                                    +0.00000  (  0.0% var)  [Gaussian]
+  PDF                                    +0.00000  (  0.0% var)  [Gaussian]
+  METtrig                                +0.00000  (  0.0% var)  [Gaussian]
+  tnp_elBLP_over_COL                     +0.00000  (  0.0% var)  [Gaussian]
+  tnp_elID_over_BLP                      +0.00000  (  0.0% var)  [Gaussian]
+  tnp_elISO_over_ID                      +0.00000  (  0.0% var)  [Gaussian]
+  tnp_elPrompt_ISOID                     +0.00000  (  0.0% var)  [Gaussian]
+  tnp_elNOT_Prompt_ISOID                 +0.00000  (  0.0% var)  [Gaussian]
+  tnp_elNOT_ID_nor_ISO                   +0.00000  (  0.0% var)  [Gaussian]
+  tnp_elBLP_over_COL_fs                  +0.00000  (  0.0% var)  [Gaussian]
+  tnp_elID_over_BLP_fs                   +0.00000  (  0.0% var)  [Gaussian]
+  tnp_elISO_over_ID_fs                   +0.00000  (  0.0% var)  [Gaussian]
+  tnp_elPrompt_ISOID_fs                  +0.00000  (  0.0% var)  [Gaussian]
+  tnp_elNOT_Prompt_ISOID_fs              +0.00000  (  0.0% var)  [Gaussian]
+  tnp_elNOT_ID_nor_ISO_fs                +0.00000  (  0.0% var)  [Gaussian]
+  tnp_muBLP_over_COL                     +0.00000  (  0.0% var)  [Gaussian]
+  tnp_muID_over_BLP                      +0.00000  (  0.0% var)  [Gaussian]
+  tnp_muISO_over_ID                      +0.00000  (  0.0% var)  [Gaussian]
+real 3.91
+user 3.76
+sys 0.10
+== global-impacts --krylov
+exit=0
+Global-Observable Impacts on r: 0 ± 0 (stat 0, nuis 0, BB-MC 0, closure 0)
+Groups (exact quadrature):
+  data_stat                           0.00000  (  0.0% var, 1786 terms)
+  autoMCStats                         0.00000  (  0.0% var, 1786 terms)
+Top 30 global-observable impacts:
+  PileUp_2016                            +0.00000  (  0.0% var)  [Gaussian]
+  PileUp_2017                            +0.00000  (  0.0% var)  [Gaussian]
+  PileUp_2018                            +0.00000  (  0.0% var)  [Gaussian]
+  BtagHF_2016                            +0.00000  (  0.0% var)  [Gaussian]
+  BtagHF_2017                            +0.00000  (  0.0% var)  [Gaussian]
+  BtagHF_2018                            +0.00000  (  0.0% var)  [Gaussian]
+  BtagLF_2016                            +0.00000  (  0.0% var)  [Gaussian]
+  BtagLF_2017                            +0.00000  (  0.0% var)  [Gaussian]
+  BtagLF_2018                            +0.00000  (  0.0% var)  [Gaussian]
+  Prefire                                +0.00000  (  0.0% var)  [Gaussian]
+  MuF                                    +0.00000  (  0.0% var)  [Gaussian]
+  MuR                                    +0.00000  (  0.0% var)  [Gaussian]
+  PDF                                    +0.00000  (  0.0% var)  [Gaussian]
+  METtrig                                +0.00000  (  0.0% var)  [Gaussian]
+  tnp_elBLP_over_COL                     +0.00000  (  0.0% var)  [Gaussian]
+  tnp_elID_over_BLP                      +0.00000  (  0.0% var)  [Gaussian]
+  tnp_elISO_over_ID                      +0.00000  (  0.0% var)  [Gaussian]
+  tnp_elPrompt_ISOID                     +0.00000  (  0.0% var)  [Gaussian]
+  tnp_elNOT_Prompt_ISOID                 +0.00000  (  0.0% var)  [Gaussian]
+  tnp_elNOT_ID_nor_ISO                   +0.00000  (  0.0% var)  [Gaussian]
+  tnp_elBLP_over_COL_fs                  +0.00000  (  0.0% var)  [Gaussian]
+  tnp_elID_over_BLP_fs                   +0.00000  (  0.0% var)  [Gaussian]
+  tnp_elISO_over_ID_fs                   +0.00000  (  0.0% var)  [Gaussian]
+  tnp_elPrompt_ISOID_fs                  +0.00000  (  0.0% var)  [Gaussian]
+  tnp_elNOT_Prompt_ISOID_fs              +0.00000  (  0.0% var)  [Gaussian]
+  tnp_elNOT_ID_nor_ISO_fs                +0.00000  (  0.0% var)  [Gaussian]
+  tnp_muBLP_over_COL                     +0.00000  (  0.0% var)  [Gaussian]
+  tnp_muID_over_BLP                      +0.00000  (  0.0% var)  [Gaussian]
+  tnp_muISO_over_ID                      +0.00000  (  0.0% var)  [Gaussian]
+real 3.48
+user 3.12
+sys 0.09

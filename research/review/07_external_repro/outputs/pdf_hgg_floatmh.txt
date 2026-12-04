@@ -1,0 +1,48 @@
+MESH nodes=664 max_spacing_in_MH_range=0.1376 at x=120.806 (sigma=1.5) max_spacing_within_1sigma_of_nominal=0.1376
+ATTACK mode=mhfree sigma=1.5 mean=125 beff=1e4 arg=0 nodes=Ok(664) t_gen=3.82e-4s t_lim=5.24e-2s exp=[1.150263,1.531943,2.12688190,2.962248,3.948233]
+MESH nodes=664 max_spacing_in_MH_range=0.1376 at x=120.806 (sigma=1.5) max_spacing_within_1sigma_of_nominal=0.1376
+SCAN r=2 min 2dNLL=3.399602 at MH=120.00000
+SCAN r=2 at nominal MH 2dNLL=3.941470
+MESH nodes=664 max_spacing_in_MH_range=0.4586 at x=153.521 (sigma=1.5) max_spacing_within_1sigma_of_nominal=0.1376
+ATTACK mode=mhfree sigma=1.5 mean=125 beff=1e4 arg=0 nodes=Ok(664) t_gen=3.87e-4s t_lim=6.83e-2s exp=[1.335710,1.778616,2.46868705,3.437014,4.579018]
+MESH nodes=664 max_spacing_in_MH_range=0.4586 at x=153.521 (sigma=1.5) max_spacing_within_1sigma_of_nominal=0.1376
+SCAN r=2 min 2dNLL=2.527022 at MH=110.00000
+SCAN r=2 at nominal MH 2dNLL=3.941470
+MESH nodes=664 max_spacing_in_MH_range=0.4586 at x=153.521 (sigma=1.5) max_spacing_within_1sigma_of_nominal=0.1376
+ATTACK mode=mhfree sigma=1.5 mean=125 beff=1e4 arg=0 nodes=Ok(664) t_gen=1.91e-4s t_lim=2.40e-1s exp=[1.458038,1.941317,2.69410253,3.750052,4.994831]
+MESH nodes=664 max_spacing_in_MH_range=0.4586 at x=153.521 (sigma=1.5) max_spacing_within_1sigma_of_nominal=0.1376
+SCAN r=2 min 2dNLL=2.122972 at MH=103.58000
+SCAN r=2 at nominal MH 2dNLL=3.941470
+MESH nodes=888 max_spacing_in_MH_range=2.5999 at x=444.945 (sigma=0.5) max_spacing_within_1sigma_of_nominal=0.0459
+SCAN r=2.2 min 2dNLL=-450.993040 at MH=444.94563
+SCAN r=2.2 at nominal MH 2dNLL=4.759657
+== hgg sigma=1.0
+MESH nodes=656 max_spacing_in_MH_range=0.4586 at x=101.021 (sigma=1) max_spacing_within_1sigma_of_nominal=0.0917
+ATTACK mode=mhfree sigma=1 mean=125 beff=1e4 arg=0 nodes=Ok(656) t_gen=1.50e-4s t_lim=2.81e-1s exp=[1.485394,1.977708,2.74453984,3.820131,5.087972]
+MESH nodes=656 max_spacing_in_MH_range=0.4586 at x=101.021 (sigma=1) max_spacing_within_1sigma_of_nominal=0.0917
+SCAN r=2 min 2dNLL=2.045868 at MH=102.55600
+SCAN r=2 at nominal MH 2dNLL=3.940389
+== hgg sigma=0.7
+MESH nodes=736 max_spacing_in_MH_range=0.4586 at x=101.021 (sigma=0.7) max_spacing_within_1sigma_of_nominal=0.0642
+ATTACK mode=mhfree sigma=0.7 mean=125 beff=1e4 arg=0 nodes=Ok(736) t_gen=1.59e-4s t_lim=2.76e-1s exp=[1.503052,2.001199,2.77709501,3.865361,5.148084]
+MESH nodes=736 max_spacing_in_MH_range=0.4586 at x=101.021 (sigma=0.7) max_spacing_within_1sigma_of_nominal=0.0642
+SCAN r=2 min 2dNLL=1.998304 at MH=101.88400
+SCAN r=2 at nominal MH 2dNLL=3.939948
+== hgg sigma=0.5
+MESH nodes=720 max_spacing_in_MH_range=0.4586 at x=101.021 (sigma=0.5) max_spacing_within_1sigma_of_nominal=0.0459
+ATTACK mode=mhfree sigma=0.5 mean=125 beff=1e4 arg=0 nodes=Ok(720) t_gen=1.64e-4s t_lim=3.59e-1s exp=[1.515339,2.017595,2.79988730,3.897105,5.190342]
+MESH nodes=720 max_spacing_in_MH_range=0.4586 at x=101.021 (sigma=0.5) max_spacing_within_1sigma_of_nominal=0.0459
+SCAN r=2 min 2dNLL=1.966081 at MH=101.41600
+SCAN r=2 at nominal MH 2dNLL=3.939741
+== hgg sigma=0.3
+MESH nodes=784 max_spacing_in_MH_range=0.4586 at x=101.021 (sigma=0.3) max_spacing_within_1sigma_of_nominal=0.0275
+ATTACK mode=mhfree sigma=0.3 mean=125 beff=1e4 arg=0 nodes=Ok(784) t_gen=1.84e-4s t_lim=8.11e-1s exp=[1.584983,2.068037,2.70623725,4.144639,5.424422]
+MESH nodes=784 max_spacing_in_MH_range=0.4586 at x=101.021 (sigma=0.3) max_spacing_within_1sigma_of_nominal=0.0275
+SCAN r=2 min 2dNLL=1.401670 at MH=100.96000
+SCAN r=2 at nominal MH 2dNLL=3.939603
+== hgg sigma=0.2
+MESH nodes=800 max_spacing_in_MH_range=0.4586 at x=101.021 (sigma=0.2) max_spacing_within_1sigma_of_nominal=0.0183
+ATTACK mode=mhfree sigma=0.2 mean=125 beff=1e4 arg=0 nodes=Ok(800) t_gen=2.54e-4s t_lim=7.07e-1s exp=[9.853056,10.324275,11.05833524,12.088142,13.302291]
+MESH nodes=800 max_spacing_in_MH_range=0.4586 at x=101.021 (sigma=0.2) max_spacing_within_1sigma_of_nominal=0.0183
+SCAN r=2 min 2dNLL=-17.589303 at MH=101.00800
+SCAN r=2 at nominal MH 2dNLL=3.939559

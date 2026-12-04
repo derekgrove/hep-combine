@@ -1,0 +1,11 @@
+rc=0
+combine_logger.out
+higgsCombineR.MultiDimFit.mH120.root
+ln.log
+multidimfitR.mH120.root
+   r :    +1.598   -0.497/+0.633 (68%)
+rc=0
+combine_logger.out
+fd.log
+fitDiagnosticsR.mH120.root
+higgsCombineR.FitDiagnostics.mH120.root

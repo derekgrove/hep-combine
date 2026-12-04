@@ -1,0 +1,24 @@
+##### stat01 -2 2
+parameters: ["lumi", "r"]
+value-only minimum : r = -1.646445  nll = -2.929165349  all = [0.01534, -1.64645]
+library fit        : r = -1.646445  nll = -2.929165349  all = [0.01534, -1.64645]  (edm 3.746e-22, converged true)
+nll(library fit) - nll(value-only minimum) = -8.881784e-16
+q0 from value-only profile = 0.403952  (Z = 0.63557);  q0 using the library's best fit = 0.403952  (Z = 0.63557)
+gradient at value-only minimum:  d/dlumi analytic -0.00000 vs finite-diff -0.00000;  d/dr analytic +0.00000 vs finite-diff +0.00000;
+gradient at library fit       :  d/dlumi analytic +0.00000 vs finite-diff +0.00000;  d/dr analytic -0.00000 vs finite-diff -0.00000;
+##### stat01b -1 3
+parameters: ["lumi", "bkgnorm", "r"]
+value-only minimum : r = -0.805598  nll = -145.600977257  all = [0.00085, 0.01747, -0.80560]
+library fit        : r = -0.805598  nll = -145.600977257  all = [0.00085, 0.01747, -0.80560]  (edm 2.473e-18, converged true)
+nll(library fit) - nll(value-only minimum) = -5.684342e-14
+q0 from value-only profile = 3.199654  (Z = 1.78876);  q0 using the library's best fit = 3.199654  (Z = 1.78876)
+gradient at value-only minimum:  d/dlumi analytic -0.00000 vs finite-diff -0.00000;  d/dbkgnorm analytic +0.00000 vs finite-diff +0.00000;  d/dr analytic +0.00000 vs finite-diff +0.00000;
+gradient at library fit       :  d/dlumi analytic -0.00000 vs finite-diff +0.00000;  d/dbkgnorm analytic +0.00000 vs finite-diff +0.00000;  d/dr analytic +0.00000 vs finite-diff +0.00000;
+##### stat01c 0 20
+parameters: ["lumi", "bkgnorm", "r"]
+value-only minimum : r = +0.651190  nll = -11.794371495  all = [0.03372, 0.44675, 0.65119]
+library fit        : r = +0.651190  nll = -11.794371495  all = [0.03372, 0.44675, 0.65119]  (edm 1.283e-16, converged true)
+nll(library fit) - nll(value-only minimum) = -5.329071e-15
+q0 from value-only profile = 1.023526  (Z = 1.01169);  q0 using the library's best fit = 1.023526  (Z = 1.01169)
+gradient at value-only minimum:  d/dlumi analytic +0.00000 vs finite-diff +0.00000;  d/dbkgnorm analytic +0.00000 vs finite-diff +0.00000;  d/dr analytic -0.00000 vs finite-diff -0.00000;
+gradient at library fit       :  d/dlumi analytic +0.00000 vs finite-diff +0.00000;  d/dbkgnorm analytic -0.00000 vs finite-diff -0.00000;  d/dr analytic -0.00000 vs finite-diff -0.00000;

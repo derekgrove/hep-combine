@@ -1,0 +1,10 @@
+imax 2
+jmax 1
+kmax 0
+bin a b
+observation 10 1000000
+bin a b
+process sig p
+process 0 1
+rate 10 2000000000000
+Rt rateParam b p 8.9999999999999996e-07 [0,9.9999999999999995e-07]

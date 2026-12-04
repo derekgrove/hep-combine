@@ -1,0 +1,3 @@
+rc=0
+Limit: r < 12.0495 +/- 0.0587757 @ 95% credibility (10 tries)
+higgsCombineMClnN.MarkovChainMC.mH120.1.root 1 {'limit': [12.04949913330668], 'limitErr': [0.05877569727747683], 'mh': [120.0], 'syst': [1], 'iToy': [0], 'iSeed': [1], 'iChannel': [0], 't_cpu': [0.0], 't_real': [0.0], 'quantileExpected': [-1.0]}

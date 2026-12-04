@@ -1,0 +1,27 @@
+# REV-ARCH-05 runs (combine-fit-noplots, RAYON_NUM_THREADS=2)
+
+## (i) wildcard matcher: `rp rateParam ch <pattern> 1 [0,5]`, process name = 40 x 'a', pattern = ('*a' x k) + '*b'
+## command: combine-fit-noplots summary wc<k>.txt   (wall time includes ~0.4 s start-up)
+k=6: 0.52 s; combine-fit: wc6.txt:11: rateParam rp with process '*a*a*a*a*a*a*b' bin 'ch' doesn't match anything
+k=8: 1.54 s; ... doesn't match anything
+k=10: 11.27 s; ... doesn't match anything
+k=12: >30 s, killed
+
+## (ii) formula nesting: rateParam formula, command combine-fit-noplots summary deep.txt (mk_deep_formula.py <depth> <kind>)
+paren (bisection 1000..100000): depth 3125 exit 0; depth 3319 exit 134 "fatal runtime error: stack overflow, aborting"
+neg ('-' x d '@0'): 3000 exit 0; 20000 exit 134; 100000 exit 134
+
+### b58cd41 wildcard_k10: real 0.00 s, clean error 'doesn't match anything'
+### b58cd41 deep formula (mk_deep_formula.py <d> paren; combine-fit summary):
+### depth 3125
+combine-fit: deep3125.txt:11: formula nesting depth exceeded maximum limit (256)
+exit=0
+### depth 3319
+combine-fit: deep3319.txt:11: formula nesting depth exceeded maximum limit (256)
+exit=0
+### depth 100000
+combine-fit: deep100000.txt:11: formula nesting depth exceeded maximum limit (256)
+exit=0
+### depth 1000000
+combine-fit: deep1000000.txt:11: formula nesting depth exceeded maximum limit (256)
+exit=0

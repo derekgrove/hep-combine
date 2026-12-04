@@ -1,0 +1,11 @@
+--- b58cd41/src/model.rs	2026-12-03 18:06:06
++++ mutated/src/model.rs	2026-12-03 19:34:12
+@@ -1920,7 +1920,7 @@
+                 if self.channel_mask[j] || clamped_zero[j] {
+                     0.0
+                 } else if bb_pinned_zero[j] {
+-                    -(x[j] - self.bb_gobs[j]) / t[j]
++                    1.0 // MUTATION (T1/eng): old REV-NUM-02 behaviour
+                 } else {
+                     1.0 - self.n_obs[j] / mu_b[j]
+                 }

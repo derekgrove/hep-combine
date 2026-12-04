@@ -1,0 +1,5 @@
+Limit: r < 4.47736 @ 95.0% CL Posterior summary: mean = 3.2066, median = 3.646, std = 1.29502 (split-Rhat = 1.0242, ESS = 176.68, accept = 0.471) 
+Limit: r < 4.42827 @ 95.0% CL Posterior summary: mean = 3.16908, median = 3.5788, std = 1.24962 (split-Rhat = 1.0603, ESS = 61.09, accept = 0.294) 
+Limit: r < 4.51332 @ 95.0% CL Posterior summary: mean = 3.10241, median = 3.62132, std = 1.38272 (split-Rhat = 1.0097, ESS = 172.37, accept = 0.508) 
+Limit: r < 4.45225 @ 95.0% CL Posterior summary: mean = 3.11128, median = 3.54844, std = 1.30638 (split-Rhat = 1.0097, ESS = 171.76, accept = 0.536) 
+Limit: r < 4.46839 @ 95.0% CL Posterior summary: mean = 3.09999, median = 3.61249, std = 1.35818 (split-Rhat = 1.0232, ESS = 129.84, accept = 0.584) 

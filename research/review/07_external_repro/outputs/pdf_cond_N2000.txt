@@ -1,0 +1,7 @@
+COND N=2000 stride=31 n_sel=65 S=30 NB=10000 lib_nodes=268288 replica_nodes=16640 | median: TRUE(all ev, fine)=1.85037237 (98.8s) all-ev+lib-quad=1.85037219 (-9.644e-8) lib(random order)=1.85030126 (-3.843e-5) replica-vs-lib=5.7e-3
+COND order=ascending lib median=1.85030126 rel_to_true=-3.8430e-5 all5=[0.53509, 0.71563, 0.99996, 1.40508, 1.8919]
+COND order=descending lib median=1.85030126 rel_to_true=-3.8430e-5 all5=[0.53509, 0.71563, 0.99996, 1.40508, 1.8919]
+COND perm=0 lib median=1.85030126 rel_to_true=-3.8430e-5
+COND perm=1 lib median=1.85030126 rel_to_true=-3.8430e-5
+COND perm=2 lib median=1.85030126 rel_to_true=-3.8430e-5
+COND random perms n=40: rel(median lib / true - 1) mean=-3.8430e-5 sd=0.0000e0 max|.|=3.8430e-5

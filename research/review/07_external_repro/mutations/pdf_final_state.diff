@@ -1,0 +1,20 @@
+--- b58cd41/src/parametric.rs	2026-12-03 18:06:06
++++ mutated/src/parametric.rs	2026-12-03 20:11:09
+@@ -3194,7 +3194,7 @@
+                                 } else {
+                                     f64::INFINITY
+                                 };
+-                                (err > ASIMOV_CLOSURE_TOL).then_some((c, err))
++                                (false && err > ASIMOV_CLOSURE_TOL).then_some((c, err))
+                             })
+                             .max_by(|a, b| a.1.total_cmp(&b.1))
+                     };
+@@ -3539,7 +3539,7 @@
+                                 } else {
+                                     f64::INFINITY
+                                 };
+-                                (err > ASIMOV_CLOSURE_TOL).then_some((c, err))
++                                (false && err > ASIMOV_CLOSURE_TOL).then_some((c, err))
+                             })
+                             .max_by(|a, b| a.1.total_cmp(&b.1))
+                     };

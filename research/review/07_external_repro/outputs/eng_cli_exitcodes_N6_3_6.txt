@@ -1,0 +1,240 @@
+== fit
+fit: 2 free parameters, 0 fixed ()
+  L-BFGS-B: 10 iterations, NLL -13227.856621, CONVERGENCE: NORM OF PROJECTED GRADIENT <= PGTOL
+  Newton: 1 step(s), EDM 5.53e-29
+  Hessian not positive definite; NLL -13227.856621; smallest Hessian eigenvalue 0; 0.0 s
+
+parameters:
+R                                        +1000000.0000 ± 224706.9459
+r                                           +0.0010 ± 0.0002
+
+least-constrained directions:
+eigenvalue 0: +1.00 R, -0.00 r
+eigenvalue 5.1e+08: +1.00 r, +0.00 R
+exit=2
+== global-impacts
+fit: 2 free parameters, 0 fixed ()
+  L-BFGS-B: 10 iterations, NLL -13227.856621, CONVERGENCE: NORM OF PROJECTED GRADIENT <= PGTOL
+  Newton: 1 step(s), EDM 5.53e-29
+  Hessian not positive definite; NLL -13227.856621; smallest Hessian eigenvalue 0; 0.0 s
+
+Global-Observable Impacts on r: 0.001 ± 0.0002247 (stat 0.0002247, nuis 0, BB-MC 0, closure 3.17e-12)
+Groups (exact quadrature):
+  data_stat                           0.00022  (100.0% var, 3 terms)
+exit=0
+== global-impacts --krylov
+combine-fit: unknown command global-impacts --krylov
+
+usage: combine-fit <command> <card> [options]
+
+  combine-fit summary         <card>
+  combine-fit lint            <card> [--max-kappa 3]
+  combine-fit validate        <card> [--json FILE] [--official-json FILE] [--print-level 1] [--check-uncert-over 0.1]
+                              [--report-sig-under 0.001] [--report-bin-err-over 2] [--max-kappa 3]
+  combine-fit fit             <card> [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R] [--r-max R]
+                              [--fix r=0] [--freeze SEL] [--freeze-groups GRP] [--starts N] [--json out.json]
+  combine-fit limits          <card> [<card> ...] [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R]
+                              [--qtilde 0|1] [--rule CLs|Pmu] [--signal-for-expected R] [--single-point R]
+                              [--json limits.json] [--blind] [--cl 0.95]
+  combine-fit significance    <card> [<card> ...] [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R]
+                              [--uncapped] [--pvalue] [--null-signal R] [--expected [--expect-signal 1]] [--json out.json]
+  combine-fit combine         -M <method> <card> [combine's flags]   (also: a link to combine-fit named combine)
+  combine-fit diagnostics     <card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R]
+                              [--toys 200] [--groups groups.toml] [--skip-sb] [--robust-hesse]
+                              [--freeze SEL] [--freeze-groups GRP] [--do95] [--init-from-bonly] [--save-norms] [--no-plots]
+  combine-fit impacts         <card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC]
+                              [--r-min 0] [--expected [--expect-signal 1]] [--top 30]
+  combine-fit combine-cards   [label=]card1.txt [label=]card2.txt ... [--out FILE] [--no-prune] [--xc REGEX] [--ic REGEX]
+  combine-fit breakdown       <card> [--groups g1,g2,...] [--mass M] [--json FILE]
+  combine-fit fast-scan       <card> [--points 51] [--n-sigma 3] [--match PAT] [--exclude PAT] [--fix p=v] [--mass M] [--json FILE]
+  combine-fit postfit-shapes  <card> --out shapes.root [--toys N] [--covariance] [--freeze p1,p2] [--json summary.json] [--mass M]
+  combine-fit pulls           <card> [--pull-def relDiffAsymErrs|diffPullAsym|unconstPullAsym|compatAsym]
+                              [--sort abs_pull|constraint|impact|name] [--format text|markdown|latex|json] [--top N] [--mass M]
+  combine-fit scan            <card> [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC]
+                              [--points 50] [--r-min X] [--r-max Y] [--breakdown grp1,grp2,...]
+                              [--out scan.pdf] [--json scan.json] [--mass M]
+  combine-fit plot-scan       <scan.json> --out FILE [--breakdown label=file.json] [--title TEXT]
+  combine-fit gof             <card> [--algo saturated|ks|ad] [--toys 200] [--seed 1] [--mass M] [--json gof.json] [--plot gof.pdf]
+  combine-fit plot-gof        <gof.json> --out FILE [--mass M] [--title TEXT]
+  combine-fit plot-limits     <limits.json> --out FILE [--xsec xsec.csv] [--br 1] [--process TChiWZ] [--bands]
+                              [--expected-only] [--lumi TEXT] [--note TEXT]
+  combine-fit unfold          <card> --pois p1,p2,... [--order 0|1|2] [--delta D] [--scan-deltas d1,d2,...]
+                              [--widths w1,w2,...] [--bias-truth v1,v2,...] [--no-negative] [--allow-negative] [--mass M] [--json FILE]
+  combine-fit hybrid-limits   <card> [--test-stat LHC|LEP|TEV|LHCFC|Profile|MLZ] [--mode frequentist|prior|no-syst]
+                              [--rule CLs|Pmu] [--toys 500] [--cl 0.95] [--expected] [--r-min X] [--r-max Y] [--seed S]
+                              [--grid-out FILE] [--from-grid FILE] [--plot FILE] [--mass M] [--json FILE]
+  combine-fit feldman-cousins <card> [--cl 0.90] [--toys 500] [--points 25] [--r-min X] [--r-max Y]
+                              [--mode frequentist|prior|no-syst] [--seed S] [--mass M] [--json FILE]
+  combine-fit lee             <scan.json> [--c0 1.0] [--z-max Z] [--json FILE]
+  combine-fit contour         <card> [--pois p1,p2] [--model SPEC] [--po OPT] [--model-file FILE]
+                              [--algo contour2d|grid|cross|fixed|random] [--points N] [--sm X,Y]
+                              [--float-other-pois] [--fast-scan] [--out FILE] [--mass M] [--json FILE]
+  combine-fit toys            <card> --toys N [--r 1.0] [--mode frequentist|prior|no-syst] [--seed S] [--mass M] --out FILE
+  combine-fit abcd            <card> --spec FILE [--mass M] [--json FILE]
+  combine-fit batch-script    --backend condor|slurm --command CMD --grid-points r1,r2,... --out DIR [--name NAME]
+  combine-fit inspect-workspace <file> [--ws NAME] [--export-hs3 OUT.json] [--json]
+  combine-fit parametric-fit  <file> [--ws NAME] [--data NAME] [--pois LIST] [--fix p=v] [--r-min X] [--r-max X]
+                              [--mass M] [--snapshot NAME] [--sumw2] [--strategy auto|exhaustive|coord|bnb]
+                              [--json OUT] [--plot OUT] [--channel CH] [--bins N] [--log-y]
+  combine-fit envelope-scan   <file> [--ws NAME] [--data NAME] [--poi NAME] [--min LO] [--max HI] [--points N]
+                              [--strategy auto|exhaustive|coord|bnb] [--fix p=v] [--stat-only] [--mass M]
+                              [--json OUT] [--plot OUT]
+  combine-fit bias-study      <file> [--ws NAME] [--data NAME] [--poi NAME] [--toys N] [--inject 0,1]
+                              [--truth LIST] [--fit-fixed] [--fix p=v] [--strategy auto|exhaustive|coord|bnb]
+                              [--seed S] [--threshold 0.14] [--mass M] [--json OUT] [--plot OUT]
+  combine-fit krylov-fit      <card> [--fix p=v] [--tol T] [--max-iter N] [--r-min X] [--r-max X] [--mass M] [--json OUT]
+  combine-fit global-impacts  <card> [--poi NAME] [--groups groups.toml] [--krylov] [--mass M] [--json OUT]
+  combine-fit hs3             <input> [--to-hs3 OUT] [--to-pyhf OUT] [--patch FILE] [--name NAME] [--fit] [--limits] [--mass M] [--json OUT]
+  combine-fit simplified      <input> [--toys N] [--seed S] [--json OUT] [--mode sl1|sl2] [--fit] [--limits] [--significance] [--mass M]
+  combine-fit bayesian        <card> [--method simple|toymc|mcmc|hmc] [--prior flat|jeffreys|log-uniform]
+                              [--interval upper|central|hpd] [--cl 0.95] [--chains N] [--samples N] [--burn-in N]
+                              [--toys N] [--seed S] [--r-min X] [--r-max X] [--mass M] [--json OUT] [--chains-json OUT]
+  combine-fit ccc             <card> [--group NAME=PAT] [--r-min X] [--r-max X] [--fixed-r X] [--mass M] [--json OUT]
+  combine-fit html-report     <card> --out report.html [--mode report|datacard|covariance] [--title T] [--mass M]
+  combine-fit prune-card      <card> [--out pruned.txt] [--min-lnn 0.005] [--drop-zero-bkg] [--csv OUT] [--json OUT]
+
+options:
+  -V, --version       print combine-fit version and exit
+  --mass M            value of $MASS in shapes lines (default 120; also mass key for plot-gof)
+  --model SPEC        built-in Combine PhysicsModel name (e.g. multiSignalModel, cVcF, interferenceModel, stxs_eft)
+  --po OPT            physics option passed to --model (repeatable, as text2workspace --PO)
+  --model-file FILE   declarative TOML/JSON physics model file
+  --mask SPEC         mask channels via mask_<ch>=1 or ch1,ch2 (repeatable)
+  --max-kappa K       lint, validate: report lnN factors beyond xK (default 3)
+  --fix name=value    fit, fast-scan: hold/set a parameter, e.g. r=0 (repeatable)
+  --freeze SEL        fit, diagnostics, postfit-shapes: freeze parameters (supports rgx{}, allConstrainedNuisances, prop_bin*)
+  --freeze-groups G   fit, diagnostics: freeze nuisance groups (supports ^grp complement, autoMCStats)
+  --starts N          fit: also fit from N random starting points and list every distinct minimum
+  --json FILE         write structured JSON output here
+  --official-json F   validate: write ValidateDatacards.py's validation.json (its eleven checks) here
+  --print-level N     validate: 0 nothing, 1 counts (default), 2 and 3 more detail, as ValidateDatacards.py
+  --check-uncert-over X    validate: largeNormEff above this fraction (default 0.1, as --checkUncertOver)
+  --report-sig-under X     validate: smallSignalProc below this fraction (default 0.001, as --reportSigUnder)
+  --report-bin-err-over X  validate: largeBinError above this relative error (default 2, as --reportBinErrOver)
+  --cl CL             limits, hybrid-limits, feldman-cousins, contour: confidence level
+  --blind             limits: expected only, from the pre-fit Asimov (Combine's --run blind)
+  --qtilde 0|1        limits: bounded LHC q_tilde_mu (1, default) or unbounded ATLAS q_mu (0)
+  --rule CLs|Pmu      limits, hybrid-limits: exclusion rule (CLs default, or Pmu; CLsplusb refused per IR-06)
+  --signal-for-expected R  limits: signal strength of expected-limit Asimov dataset (default 0)
+  --single-point R    limits: evaluate CLs/Pmu at a single signal strength R
+  --uncapped          significance: signed significance allowing negative Z for deficits
+  --pvalue            significance: highlight one-sided p-value alongside Z
+  --null-signal R     significance: null-hypothesis signal strength mu0 (default 0)
+  --expected          significance, impacts, hybrid-limits: compute expected sensitivity / quantile bands
+  --expect-signal R   the r of that Asimov dataset (default 1)
+  --out DIR|FILE      output directory (diagnostics, impacts, batch-script) or file (combine-cards, postfit-shapes, scan, contour, toys, plot-*)
+  --toys N            diagnostics, postfit-shapes, gof, hybrid-limits, feldman-cousins, toys: number of toys/draws
+  --seed S            gof, hybrid-limits, feldman-cousins, contour, toys, batch-script: RNG seed
+  --groups SPEC       diagnostics: TOML file; breakdown: comma-separated nuisance group list
+  --skip-sb           diagnostics: background-only fit only
+  --do95              diagnostics: compute 95% CL POI profile-likelihood interval in addition to 68%
+  --init-from-bonly   diagnostics: initialize S+B fit from B-only nuisance parameters
+  --save-norms        diagnostics: include correlated per-(channel, process) normalizations in diagnostics.json
+  --no-plots          diagnostics: no stack or pull plots
+  --format F          diagnostics, impacts: pdf (default), png, svg; pulls: text (default), markdown, latex, json
+  --r-min R           fit, limits, significance, diagnostics, impacts, scan, hybrid-limits, feldman-cousins, contour, abcd: lower bound of POI
+  --r-max R           fit, scan, hybrid-limits, feldman-cousins, contour: upper bound of POI
+  --points N          scan (50), fast-scan (51), feldman-cousins (25), contour (50): number of scan points
+  --n-sigma S         fast-scan: scan half-width in prior standard deviations (default 3)
+  --match PAT         fast-scan: regex filter of parameters to scan (repeatable)
+  --exclude PAT       fast-scan: regex filter of parameters to exclude (repeatable)
+  --covariance        postfit-shapes: write bin-by-bin and process-by-process covariance/correlation matrices
+  --pull-def DEF      pulls: relDiffAsymErrs (default), diffPullAsym, unconstPullAsym, compatAsym
+  --sort KEY          pulls: abs_pull (default), constraint, impact, name
+  --top N             impacts (default 30), pulls: number of parameters to show
+  --no-prune          combine-cards: keep zero-effect systematics instead of pruning them
+  --xc REGEX          combine-cards: exclude channels matching regex (repeatable)
+  --ic REGEX          combine-cards: include only channels matching regex (repeatable)
+  --breakdown SPEC    scan: comma-separated nuisance groups; plot-scan: label=file.json overlay (repeatable)
+  --plot FILE         gof, hybrid-limits: render distribution plot (.pdf, .svg, .png)
+  --title TEXT        plot-scan, plot-gof, contour: optional plot title/subtitle
+  --xsec FILE         plot-limits: CSV of mass,xsec [fb] for the parent (exponential interpolation, as XsecTool)
+  --br B              plot-limits: branching fraction applied to the cross-section (default 1)
+  --process P         plot-limits: axis labels and ranges: TChiWZ (default), TSlepSlep, generic
+  --bands             plot-limits: 1D plot of the bands against dM instead of the 2D map
+  --expected-only     plot-limits: no observed limit
+  --lumi TEXT         plot-limits: e.g. "138 fb$^{-1}$ (13 TeV)"
+  --note TEXT         plot-limits: small red note in the corner (e.g. 'demonstration')
+  --pois p1,p2,...    unfold, contour: comma-separated POI names
+  --order 0|1|2       unfold: Tikhonov derivative order (default 2)
+  --delta D           unfold: Tikhonov Gaussian regularization width delta (tau = 1/delta^2)
+  --scan-deltas LIST  unfold: comma-separated delta grid for parallel regularization & L-curve scan
+  --widths LIST       unfold: comma-separated physical truth bin widths
+  --bias-truth LIST   unfold: comma-separated injected truth POI values for Asimov bias closure test
+  --no-negative       unfold: constrain truth POIs >= 0 (default allows negative POIs, matching library)
+  --allow-negative    unfold: allow truth POIs to float negative (default; kept for compatibility)
+  --test-stat STAT    hybrid-limits, batch-script: LHC (default), LEP, TEV, LHCFC, Profile, MLZ
+  --mode MODE         hybrid-limits, feldman-cousins, toys, batch-script: frequentist (default), prior, no-syst
+  --grid-out FILE     hybrid-limits: save HybridNewGrid JSON here
+  --from-grid FILE    hybrid-limits: load and merge saved HybridNewGrid JSON file(s) (repeatable)
+  --c0 VAL            lee: Gross-Vitells reference upcrossing threshold c0 (default 1.0)
+  --z-max Z           lee: override peak local significance Z_max
+  --algo ALGO         contour: contour2d (default), grid, cross, fixed, random, none, singles, mus
+  --sm X,Y            contour: reference Standard Model (or fixed-point) coordinates
+  --float-other-pois  contour: float non-scanned model POIs
+  --fast-scan         contour: hold nuisances fixed at global best fit during scan
+  --r R               toys: signal strength at which to generate toys (default 1.0)
+  --spec FILE         abcd: TOML/JSON ABCD or transfer-factor specification file
+  --backend B         batch-script: condor or slurm
+  --command CMD       batch-script: worker command template
+  --grid-points LIST  batch-script: comma-separated signal-strength grid points
+  --name NAME         batch-script: campaign / job name (default hybrid_grid)
+  --ws NAME           inspect-workspace, parametric-fit, envelope-scan, bias-study, limits, significance: RooWorkspace key
+  --export-hs3 FILE   inspect-workspace: write HS3 v0.2 JSON representation of workspace
+  --data NAME         parametric-fit, envelope-scan, bias-study, limits, significance: dataset override in workspace
+  --snapshot NAME     parametric-fit: apply named snapshot stored in workspace before fitting
+  --sumw2             parametric-fit: compute RooFit-compatible SumW2Error(true) sandwich covariance
+  --strategy STRAT    parametric-fit, envelope-scan, bias-study: auto (default), exhaustive, coord, bnb
+  --channel CH        parametric-fit --plot: channel name or 0-based index to plot
+  --bins N            parametric-fit --plot: histogram bin count for unbinned channels (default 40)
+  --log-y             parametric-fit --plot: use logarithmic y-axis on upper fit panel
+  --poi NAME          envelope-scan, bias-study: target parameter of interest
+  --min LO  --max HI  envelope-scan: explicit scan window bounds
+  --stat-only         envelope-scan: freeze constrained nuisances while keeping discrete indices floating
+  --inject LIST       bias-study: comma-separated injected signal strengths (default 0,1)
+  --truth LIST        bias-study: comma-separated truth PDF indices or names (default: all active combos)
+  --fit-fixed         bias-study: also fit every fixed candidate combo alongside the discrete envelope
+  --threshold VAL     bias-study: |median pull| pass threshold (default 0.14)
+  --tol T             krylov-fit: stopping EDM tolerance (default 1e-6)
+  --max-iter N        krylov-fit: maximum outer trust-region Newton-CG iterations (default 100)
+  --krylov            global-impacts: use matrix-free Krylov fit & single PCG adjoint solve
+  --to-hs3 FILE       hs3: export model to binned HS3 v0.2 JSON
+  --to-pyhf FILE      hs3: export model to ATLAS/HEPData pyhf v1.0.0 JSON
+  --patch FILE        hs3: apply RFC 6902 JSON patch or patchset to a pyhf workspace
+  --fit               hs3, simplified: run maximum-likelihood fit
+  --limits            hs3, simplified: compute asymptotic CLs upper limits
+  --significance      simplified: compute asymptotic discovery significance
+  --method M          bayesian: simple, toymc, mcmc (MH), or hmc (preconditioned HMC, default)
+  --prior P           bayesian: flat (default), jeffreys, or log-uniform
+  --interval I        bayesian: upper (default), central, or hpd
+  --chains N          bayesian: number of parallel MCMC/HMC chains (default 4)
+  --samples N         bayesian: retained samples per chain (default 2000)
+  --burn-in N         bayesian: warmup/burn-in steps per chain (default 500)
+  --chains-json FILE  bayesian: write per-chain diagnostic JSON (debugChains.py replacement)
+  --group SPEC        ccc: channel grouping NAME=PATTERN or PATTERN (repeatable)
+  --fixed-r X         ccc: hold nominal common signal strength fixed at X
+  --min-lnn X         prune-card: drop lnN entries with max(|kappa - 1|) < X (default 0.005)
+  --drop-zero-bkg     prune-card: drop zero-rate background cells
+  --csv FILE          prune-card: write tidy per-(channel, process) CSV table
+exit=2
+== krylov-fit
+fit_krylov: 2 free parameters, 0 fixed
+  L-BFGS-B warmup: 2 iters, NLL -9333.836846
+  Krylov TRON: 9 outer iter(s), 13 HVPs, EDM 5.89e-15, NLL -13227.856621, 0.000 s (converged)
+
+Krylov TRON Newton-CG fit: converged (NLL = -13227.857, EDM = 5.893e-15, |g_proj| = 0.002334, iters = 9, HVPs = 13, 0.000s)
+POIs (matrix-free PCG errors):
+  r                           +0.001000 +/- 0.000044
+Free parameters (showing 2 of 2):
+  R                                +999999.992523
+  r                                   +0.001000
+exit=0
+== global-impacts --krylov
+fit_krylov: 2 free parameters, 0 fixed
+  L-BFGS-B warmup: 2 iters, NLL -9333.836846
+  Krylov TRON: 9 outer iter(s), 13 HVPs, EDM 5.89e-15, NLL -13227.856621, 0.000 s (converged)
+
+Global-Observable Impacts on r: 0.001 ± 0.0002247 (stat 0.0002247, nuis 0, BB-MC 0, closure 1.32e-23)
+Groups (exact quadrature):
+  data_stat                           0.00022  (100.0% var, 3 terms)
+exit=0

@@ -1,0 +1,19 @@
+config: mh_float=1 mh_init=131.45 siga=2 sigb=4 a_bumps=114.16:165,144.43:298,122.00:129 b_bumps=144.66:977 sa=199 sb=379 fa=0.37 fb=0.95 b_bern=5 mh_con=2 mh_con_mean=127.91 n_a=2 dfa=0
+combinations = 8; Auto.resolve = Exhaustive
+  combo        exh_pen(cold)   bnb_pen(evaluated)   truth(multistart, n_basins)
+  [0,0,0]      106.095186(nc)        106.095186(nc)  
+  [0,0,1]      70.216729(nc)         70.216729(nc)  
+  [0,1,0]      127.674335(nc)                pruned  
+  [0,1,1]      70.278740(nc)         70.278740(nc)  
+  [1,0,0]      127.674335(nc)                pruned  
+  [1,0,1]      70.278740(nc)                pruned  
+  [1,1,0]      146.804100(nc)                pruned  
+  [1,1,1]      69.979088(nc)                pruned  
+Exhaustive     : winner [1,1,1] pen_nll = 69.979088 evaluated 8/8 resolved=Exhaustive heuristic=false bma_exact=true fallback=false unsound_prunes=0 (max 0.0000) d_vs_exh=+0.000000 t=0.33s
+    warnings: 
+BranchAndBound : winner [0,0,1] pen_nll = 70.216729 evaluated 3/8 resolved=BranchAndBound heuristic=false bma_exact=false fallback=false unsound_prunes=1 (max 0.2376) d_vs_exh=+0.237641 t=0.46s
+    warnings: 
+Auto           : winner [1,1,1] pen_nll = 69.979088 evaluated 8/8 resolved=Exhaustive heuristic=false bma_exact=true fallback=false unsound_prunes=0 (max 0.0000) d_vs_exh=+0.000000 t=0.39s
+    warnings: 
+CoordDescent   : winner [0,0,1] pen_nll = 70.216729 evaluated 6/8 resolved=CoordDescent heuristic=true bma_exact=false fallback=false unsound_prunes=1 (max 0.2376) d_vs_exh=+0.237641 t=0.50s
+    warnings: CoordDescent is a heuristic local search; returned winner is not guaranteed to be the global envelope minimum

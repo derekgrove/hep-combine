@@ -1,0 +1,13 @@
+imax 3
+jmax 1
+kmax 3
+shapes * * FAKE
+bin chA chB chC
+observation 22 9 17
+bin chA chA chB chB chC chC
+process sig bkg sig bkg sig bkg
+process 0 1 0 1 0 1
+rate 5 10 6 12 4 8
+lumi lnN 1.05 1.05 1.05 1.05 1.05 1.05
+bkgA lnN - 1.10 - - - -
+bkgBC lnN - - - 1.08 - 1.12

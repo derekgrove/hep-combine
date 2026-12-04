@@ -1,0 +1,20 @@
+# mutation: cf-mut = rsync of cf-pristine; removed 'else if model.channel_mask[b] { scale.sqrt() }' from s_x in src/diagnostics.rs (:726-727); cargo test --offline -j 3 --test hardening_core
+test rev_num05_brentq_nan_error_and_poisson_errors_nan_no_hang ... ok
+test ext09_property_grad_and_hvp_across_diverse_models ... ok
+test ext16_zero_curvature_bound_held_param_never_poisons_free_poi_with_nan ... ok
+test rev_phys08_3_postfit_shapes_respects_initial_pois_and_fixes_all_pois_in_fit_b ... ok
+test rev_num05_sqrt_at_fixed_zero_and_pow_fixed_exponent_converge ... ok
+test rev_stat05_clopper_pearson_zero_surviving_toys_never_inf_pm_zero ... ok
+test rev_stat07_6a_bin_z_finite_at_zero_and_strictly_monotone_in_b ... ok
+test rev_stat06_3_and_num05_6_saddle_escape_and_poisson_rng ... ok
+test rev_stat06_toy_sampling_resamples_within_bounds_without_dirac_spike ... ok
+test rev_num03_scale_relative_fd_step_across_21_orders_of_magnitude ... ok
+test rev_stat07_feldman_cousins_negative_domain_strict_bounds_and_disjoint_islands ... ok
+test rev_stat01_pinned_bb_gradient_hvp_and_cards_abc_match_combine ... ok
+test ext13_masked_channel_invariance_and_chi2_exclusion ... FAILED
+test rev_stat02_linear_matches_toy_and_exact_on_bb_card_and_multi_poi_jacobian ... ok
+test rev_stat03_pmu_negative_sq_and_ext20_try_significance ... ok
+test rev_stat04_and_ext15_multidim_refreshes_singles_and_preserves_signed_negative_dnll ... ok
+thread 'ext13_masked_channel_invariance_and_chi2_exclusion' (7367343) panicked at tests/hardening_core.rs:523:13:
+test result: FAILED. 15 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.53s
+rc=101

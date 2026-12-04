@@ -1,0 +1,5 @@
+fit --fix r=3.3333
+  converged; NLL -15.668100; smallest Hessian eigenvalue 1.01; 0.0 s
+fit --fix r=4.2857
+  converged; NLL -15.891163; smallest Hessian eigenvalue 1.01; 0.0 s
+  converged; NLL -14.944972; smallest Hessian eigenvalue 1; 0.0 s

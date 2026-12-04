@@ -1,0 +1,217 @@
+=== worst relative error per (check, class); n = points; >1e-4 = count; kinks = FD kink detections, kink_fail = analytic not a subgradient / hvp matches no side ===
+D ALL                                    n=1655  worst=5.700e-7 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c46 pt1 transition(bin2,off0e0)
+D asymlnN                                n=930   worst=5.700e-7 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c46 pt1 transition(bin2,off0e0)
+D bblite                                 n=930   worst=5.700e-7 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c46 pt1 transition(bin2,off0e0)
+D formula                                n=130   worst=1.668e-10 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c38 pt4 transition(bin0,off1e-7)
+D gmN                                    n=150   worst=2.709e-14 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c51 pt6 
+D gmN_N16                                n=30    worst=3.527e-16 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c24 pt20 
+D gmN_N18                                n=30    worst=2.709e-14 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c51 pt6 
+D gmN_N19                                n=30    worst=3.895e-15 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c43 pt26 
+D gmN_N21                                n=30    worst=1.871e-15 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c14 pt9 
+D gmN_N6                                 n=30    worst=7.373e-16 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c2 pt28 
+D inclsig                                n=607   worst=5.700e-7 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c46 pt1 transition(bin2,off0e0)
+D morph                                  n=732   worst=5.700e-7 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c46 pt1 transition(bin2,off0e0)
+D perproc_thr1000                        n=112   worst=9.471e-14 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c41 pt1 
+D perproc_thr5                           n=200   worst=4.276e-13 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c50 pt17 
+D perproc_thr50                          n=263   worst=1.721e-12 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c28 pt13 
+D pt:asym_lnN_near0                      n=265   worst=9.492e-9 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c36 pt16 transition(bin5,off0e0)
+D pt:bb_gobs_nonzero                     n=559   worst=4.276e-13 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c50 pt17 
+D pt:morph_near1                         n=204   worst=5.700e-7 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c46 pt1 transition(bin2,off0e0)
+D pt:morph_outside1                      n=351   worst=7.729e-9 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c36 pt4 transition(bin5,off1e-7)
+D pt:near_transition                     n=182   worst=5.700e-7 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c46 pt1 transition(bin2,off0e0)
+D pt:neg_bin_yield                       n=192   worst=7.729e-9 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c36 pt4 transition(bin5,off1e-7)
+D pt:pinned                              n=772   worst=5.700e-7 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c46 pt1 transition(bin2,off0e0)
+D pt:placed_on_transition                n=188   worst=5.700e-7 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c46 pt1 transition(bin2,off0e0)
+D rateParam                              n=631   worst=2.915e-9 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c39 pt7 transition(bin5,off-1e-7)
+D zerobins                               n=1304  worst=5.700e-7 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c46 pt1 transition(bin2,off0e0)
+G ALL                                    n=1655  worst=1.030e-4 >1e-4=1    kinks=28   kink_fail=4   @ $E/rc/c4 pt16 transition(bin2,off0e0) d/dlumi analytic +1.9923628927e-4 fd +3.0229982073e-4
+G asymlnN                                n=930   worst=7.762e-5 >1e-4=0    kinks=11   kink_fail=2   @ $E/rc/c20 pt16 transition(bin0,off0e0) d/dlumi analytic +2.0460999024e-1 fd +2.0451649798e-1
+G bblite                                 n=930   worst=1.030e-4 >1e-4=1    kinks=23   kink_fail=4   @ $E/rc/c4 pt16 transition(bin2,off0e0) d/dlumi analytic +1.9923628927e-4 fd +3.0229982073e-4
+G formula                                n=130   worst=9.194e-6 >1e-4=0    kinks=1    kink_fail=0   @ $E/rc/c23 pt22 transition(bin7,off-1e-7) d/dR2 analytic +1.0333404309e0 fd +1.0333591264e0
+G gmN                                    n=150   worst=3.040e-7 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c51 pt14  d/dr analytic +1.1202082529e0 fd +1.1202088975e0
+G gmN_N16                                n=30    worst=9.123e-8 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c24 pt9  d/dr analytic +1.2014639708e0 fd +1.2014637700e0
+G gmN_N18                                n=30    worst=3.040e-7 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c51 pt14  d/dr analytic +1.1202082529e0 fd +1.1202088975e0
+G gmN_N19                                n=30    worst=1.964e-7 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c43 pt3  d/dr analytic +1.7566507148e0 fd +1.7566501735e0
+G gmN_N21                                n=30    worst=2.819e-7 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c14 pt24  d/dr analytic +8.0578600366e-1 fd +8.0578549462e-1
+G gmN_N6                                 n=30    worst=6.638e-8 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c2 pt5  d/dr analytic +1.5167457914e0 fd +1.5167459585e0
+G inclsig                                n=607   worst=8.651e-5 >1e-4=0    kinks=6    kink_fail=1   @ $E/rc/c22 pt16 transition(bin5,off0e0) d/dlumi analytic +8.8236205758e-4 fd +7.9578527915e-4
+G morph                                  n=732   worst=8.651e-5 >1e-4=0    kinks=12   kink_fail=1   @ $E/rc/c22 pt16 transition(bin5,off0e0) d/dlumi analytic +8.8236205758e-4 fd +7.9578527915e-4
+G perproc_thr1000                        n=112   worst=4.960e-6 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c7 pt28  d/dr analytic +2.1086185663e-1 fd +2.1086786243e-1
+G perproc_thr5                           n=200   worst=9.194e-6 >1e-4=0    kinks=1    kink_fail=0   @ $E/rc/c23 pt22 transition(bin7,off-1e-7) d/dR2 analytic +1.0333404309e0 fd +1.0333591264e0
+G perproc_thr50                          n=263   worst=1.403e-5 >1e-4=0    kinks=4    kink_fail=0   @ $E/rc/c25 pt16 transition(bin9,off0e0) d/dr analytic -2.5494185741e1 fd -2.5494557579e1
+G pt:asym_lnN_near0                      n=265   worst=7.762e-5 >1e-4=0    kinks=3    kink_fail=0   @ $E/rc/c20 pt16 transition(bin0,off0e0) d/dlumi analytic +2.0460999024e-1 fd +2.0451649798e-1
+G pt:bb_gobs_nonzero                     n=559   worst=1.134e-6 >1e-4=0    kinks=2    kink_fail=2   @ $E/rc/c35 pt5  d/dr analytic +7.0938090104e0 fd +7.0937998350e0
+G pt:morph_near1                         n=204   worst=1.698e-5 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c36 pt1 transition(bin5,off0e0) d/dlumi analytic -9.4989137519e-1 fd -9.4992447975e-1
+G pt:morph_outside1                      n=351   worst=4.421e-5 >1e-4=0    kinks=6    kink_fail=0   @ $E/rc/c44 pt19 transition(bin2,off1e-7) d/dasym2 analytic -9.0940736707e-1 fd -9.0949178788e-1
+G pt:near_transition                     n=182   worst=1.030e-4 >1e-4=1    kinks=25   kink_fail=2   @ $E/rc/c4 pt16 transition(bin2,off0e0) d/dlumi analytic +1.9923628927e-4 fd +3.0229982073e-4
+G pt:neg_bin_yield                       n=192   worst=1.030e-4 >1e-4=1    kinks=18   kink_fail=0   @ $E/rc/c4 pt16 transition(bin2,off0e0) d/dlumi analytic +1.9923628927e-4 fd +3.0229982073e-4
+G pt:pinned                              n=772   worst=1.030e-4 >1e-4=1    kinks=26   kink_fail=4   @ $E/rc/c4 pt16 transition(bin2,off0e0) d/dlumi analytic +1.9923628927e-4 fd +3.0229982073e-4
+G pt:placed_on_transition                n=188   worst=1.030e-4 >1e-4=1    kinks=25   kink_fail=2   @ $E/rc/c4 pt16 transition(bin2,off0e0) d/dlumi analytic +1.9923628927e-4 fd +3.0229982073e-4
+G rateParam                              n=631   worst=8.101e-5 >1e-4=0    kinks=17   kink_fail=3   @ $E/rc/c42 pt1 transition(bin3,off0e0) d/dlumi analytic -1.0118887728e0 fd -1.0120517704e0
+G zerobins                               n=1304  worst=1.030e-4 >1e-4=1    kinks=28   kink_fail=4   @ $E/rc/c4 pt16 transition(bin2,off0e0) d/dlumi analytic +1.9923628927e-4 fd +3.0229982073e-4
+H ALL                                    n=1553  worst=1.010e0 >1e-4=7    kinks=102  kink_fail=26  @ $E/rc/c33 pt1 transition(bin0,off0e0)
+H asymlnN                                n=865   worst=9.860e-1 >1e-4=4    kinks=65   kink_fail=16  @ $E/rc/c39 pt16 transition(bin2,off0e0)
+H bblite                                 n=833   worst=1.010e0 >1e-4=6    kinks=97   kink_fail=26  @ $E/rc/c33 pt1 transition(bin0,off0e0)
+H formula                                n=128   worst=1.403e-7 >1e-4=0    kinks=2    kink_fail=0   @ $E/rc/c38 pt28 transition(bin0,off-1e-3)
+H gmN                                    n=150   worst=7.985e-9 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c51 pt18 
+H gmN_N16                                n=30    worst=3.756e-9 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c24 pt13 
+H gmN_N18                                n=30    worst=7.985e-9 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c51 pt18 
+H gmN_N19                                n=30    worst=2.309e-9 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c43 pt16 
+H gmN_N21                                n=30    worst=2.378e-9 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c14 pt1 
+H gmN_N6                                 n=30    worst=4.394e-9 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c2 pt3 
+H inclsig                                n=563   worst=9.860e-1 >1e-4=3    kinks=44   kink_fail=13  @ $E/rc/c39 pt16 transition(bin2,off0e0)
+H morph                                  n=686   worst=6.667e-1 >1e-4=2    kinks=46   kink_fail=12  @ $E/rc/c25 pt16 transition(bin9,off0e0)
+H perproc_thr1000                        n=112   worst=2.217e-9 >1e-4=0    kinks=0    kink_fail=0   @ $E/rc/c15 pt23 
+H perproc_thr5                           n=199   worst=2.190e-8 >1e-4=0    kinks=1    kink_fail=0   @ $E/rc/c57 pt14 
+H perproc_thr50                          n=259   worst=6.667e-1 >1e-4=1    kinks=4    kink_fail=0   @ $E/rc/c25 pt16 transition(bin9,off0e0)
+H pt:asym_lnN_near0                      n=241   worst=9.860e-1 >1e-4=2    kinks=24   kink_fail=5   @ $E/rc/c39 pt16 transition(bin2,off0e0)
+H pt:bb_gobs_nonzero                     n=558   worst=1.840e-6 >1e-4=0    kinks=1    kink_fail=0   @ $E/rc/c52 pt8 
+H pt:morph_near1                         n=198   worst=2.219e-1 >1e-4=1    kinks=6    kink_fail=3   @ $E/rc/c48 pt1 transition(bin3,off0e0)
+H pt:morph_outside1                      n=327   worst=6.667e-1 >1e-4=2    kinks=24   kink_fail=3   @ $E/rc/c25 pt16 transition(bin9,off0e0)
+H pt:near_transition                     n=82    worst=1.010e0 >1e-4=7    kinks=100  kink_fail=26  @ $E/rc/c33 pt1 transition(bin0,off0e0)
+H pt:neg_bin_yield                       n=131   worst=1.010e0 >1e-4=6    kinks=61   kink_fail=15  @ $E/rc/c33 pt1 transition(bin0,off0e0)
+H pt:pinned                              n=679   worst=1.010e0 >1e-4=6    kinks=93   kink_fail=26  @ $E/rc/c33 pt1 transition(bin0,off0e0)
+H pt:placed_on_transition                n=88    worst=1.010e0 >1e-4=7    kinks=100  kink_fail=26  @ $E/rc/c33 pt1 transition(bin0,off0e0)
+H rateParam                              n=591   worst=1.010e0 >1e-4=5    kinks=40   kink_fail=10  @ $E/rc/c33 pt1 transition(bin0,off0e0)
+H zerobins                               n=1207  worst=1.010e0 >1e-4=7    kinks=97   kink_fail=25  @ $E/rc/c33 pt1 transition(bin0,off0e0)
+skipped_infinite                         n=145   worst=0.000e0 >1e-4=0    kinks=0    kink_fail=0   @ 
+=== failures (78) ===
+H kink mismatch 2.948e-3 $E/rc/c1 pt1 transition(bin5,off0e0): hvp matches neither one-sided derivative (fw-bw diff 8.969e-2)
+G 2.121e-5 $E/rc/c1 pt4 transition(bin5,off1e-7) d/dasym analytic -4.9347622802e-1 fd -4.9350790698e-1
+G 4.225e-5 $E/rc/c1 pt16 transition(bin5,off0e0) d/dasym2 analytic -3.0130741837e-1 fd -3.0125244117e-1
+H kink mismatch 1.421e-3 $E/rc/c1 pt16 transition(bin5,off0e0): hvp matches neither one-sided derivative (fw-bw diff 6.269e-3)
+G kink NOT subgradient $E/rc/c1 pt22 transition(bin6,off-1e-7) d/dlumi: analytic +6.390388038e-1 one-sided [+6.775017596e-1, +6.660641077e-1]
+G 4.361e-5 $E/rc/c1 pt22 transition(bin6,off-1e-7) d/dasym analytic -1.3213145226e-1 fd -1.3218082572e-1
+H kink mismatch 1.473e-2 $E/rc/c1 pt22 transition(bin6,off-1e-7): hvp matches neither one-sided derivative (fw-bw diff 1.077e-1)
+H kink mismatch 1.712e-3 $E/rc/c4 pt1 transition(bin2,off0e0): hvp matches neither one-sided derivative (fw-bw diff 6.491e-1)
+G 1.580e-5 $E/rc/c4 pt4 transition(bin2,off1e-7) d/dlumi analytic -2.0322896254e-2 fd -2.0339017652e-2
+G 4.251e-5 $E/rc/c4 pt7 transition(bin2,off-1e-7) d/dlumi analytic -4.5089428046e-1 fd -4.5083260902e-1
+H kink mismatch 7.520e-3 $E/rc/c4 pt7 transition(bin2,off-1e-7): hvp matches neither one-sided derivative (fw-bw diff 6.142e-3)
+G 1.030e-4 $E/rc/c4 pt16 transition(bin2,off0e0) d/dlumi analytic +1.9923628927e-4 fd +3.0229982073e-4
+G 1.333e-5 $E/rc/c4 pt19 transition(bin2,off1e-7) d/dlumi analytic +6.2273444687e-1 fd +6.2271281413e-1
+H kink mismatch 1.829e-3 $E/rc/c4 pt22 transition(bin2,off-1e-7): hvp matches neither one-sided derivative (fw-bw diff 2.288e-1)
+G 1.080e-5 $E/rc/c6 pt16 transition(bin1,off0e0) d/dlumi analytic +4.7910161627e-2 fd +4.7898848787e-2
+H 5.080e-1 $E/rc/c6 pt16 transition(bin1,off0e0) worst comp r: hvp +8.049687697e0 fd +5.337861729e0
+G 1.075e-5 $E/rc/c10 pt1 transition(bin1,off0e0) d/dlumi analytic -9.3576682630e-1 fd -9.3574601000e-1
+G 1.325e-5 $E/rc/c10 pt4 transition(bin1,off1e-7) d/dasym analytic +7.5241931235e-1 fd +7.5244253967e-1
+G 2.416e-5 $E/rc/c10 pt7 transition(bin1,off-1e-7) d/dr analytic +1.3687724113e1 fd +1.3687369288e1
+H kink mismatch 1.415e-3 $E/rc/c10 pt7 transition(bin1,off-1e-7): hvp matches neither one-sided derivative (fw-bw diff 7.285e-2)
+G 1.251e-5 $E/rc/c10 pt16 transition(bin1,off0e0) d/dlumi analytic +4.3624899701e-2 fd +4.3611842890e-2
+G 1.164e-5 $E/rc/c11 pt1 transition(bin0,off0e0) d/dlumi analytic +1.0245180340e0 fd +1.0245416079e0
+G 1.498e-5 $E/rc/c11 pt7 transition(bin0,off-1e-7) d/dlumi analytic +1.6668586845e-1 fd +1.6666838799e-1
+H kink mismatch 2.083e-3 $E/rc/c11 pt7 transition(bin0,off-1e-7): hvp matches neither one-sided derivative (fw-bw diff 1.753e-3)
+H kink mismatch 8.567e-3 $E/rc/c11 pt16 transition(bin0,off0e0): hvp matches neither one-sided derivative (fw-bw diff 9.538e-2)
+H 6.703e-1 $E/rc/c13 pt1 transition(bin0,off0e0) worst comp r: hvp -3.733663828e0 fd -1.132416017e1
+G 1.181e-5 $E/rc/c13 pt16 transition(bin0,off0e0) d/dr analytic +7.5882801975e-1 fd +7.5880724355e-1
+H kink mismatch 4.345e-3 $E/rc/c13 pt16 transition(bin0,off0e0): hvp matches neither one-sided derivative (fw-bw diff 9.233e-1)
+H kink mismatch 2.527e-3 $E/rc/c18 pt1 transition(bin1,off0e0): hvp matches neither one-sided derivative (fw-bw diff 1.456e-2)
+G 3.168e-5 $E/rc/c18 pt7 transition(bin1,off-1e-7) d/dlumi analytic -4.3520078114e-1 fd -4.3515530926e-1
+H 4.211e-2 $E/rc/c18 pt16 transition(bin1,off0e0) worst comp R1: hvp -3.062981572e1 fd -2.939221422e1
+H kink mismatch 3.399e-3 $E/rc/c20 pt1 transition(bin0,off0e0): hvp matches neither one-sided derivative (fw-bw diff 1.385e-2)
+G 1.719e-5 $E/rc/c20 pt4 transition(bin0,off1e-7) d/dasym2 analytic +2.9506879363e-1 fd +2.9509105436e-1
+G 7.762e-5 $E/rc/c20 pt16 transition(bin0,off0e0) d/dlumi analytic +2.0460999024e-1 fd +2.0451649798e-1
+G 2.625e-5 $E/rc/c20 pt22 transition(bin0,off-1e-7) d/dlumi analytic -2.3631212695e-1 fd -2.3627967579e-1
+H kink mismatch 7.975e-3 $E/rc/c20 pt22 transition(bin0,off-1e-7): hvp matches neither one-sided derivative (fw-bw diff 2.657e-2)
+G 1.205e-5 $E/rc/c22 pt1 transition(bin5,off0e0) d/dlumi analytic -1.0149409578e0 fd -1.0149652333e0
+H kink mismatch 2.948e-2 $E/rc/c22 pt1 transition(bin5,off0e0): hvp matches neither one-sided derivative (fw-bw diff 3.560e-2)
+G 1.869e-5 $E/rc/c22 pt4 transition(bin5,off1e-7) d/djes analytic -1.5484604818e-1 fd -1.5482446680e-1
+H kink mismatch 3.904e-3 $E/rc/c22 pt4 transition(bin5,off1e-7): hvp matches neither one-sided derivative (fw-bw diff 7.440e-1)
+G 8.651e-5 $E/rc/c22 pt16 transition(bin5,off0e0) d/dlumi analytic +8.8236205758e-4 fd +7.9578527915e-4
+H kink mismatch 5.799e-2 $E/rc/c22 pt16 transition(bin5,off0e0): hvp matches neither one-sided derivative (fw-bw diff 3.082e-1)
+G 2.063e-5 $E/rc/c22 pt22 transition(bin5,off-1e-7) d/dlumi analytic +1.9509269431e0 fd +1.9508660628e0
+H kink mismatch 5.148e-3 $E/rc/c22 pt22 transition(bin5,off-1e-7): hvp matches neither one-sided derivative (fw-bw diff 5.980e-2)
+G 1.403e-5 $E/rc/c25 pt16 transition(bin9,off0e0) d/dr analytic -2.5494185741e1 fd -2.5494557579e1
+H 6.667e-1 $E/rc/c25 pt16 transition(bin9,off0e0) worst comp r: hvp +7.017534193e1 fd +2.105187962e2
+H 1.010e0 $E/rc/c33 pt1 transition(bin0,off0e0) worst comp r: hvp -2.892056419e-1 fd +2.935571276e1
+G kink NOT subgradient $E/rc/c33 pt2  d/dR1: analytic -5.979851253e7 one-sided [-5.979670985e7, -5.979676319e7]
+G kink NOT subgradient $E/rc/c33 pt2  d/dr: analytic -5.269386553e7 one-sided [-5.269831924e7, -5.269696069e7]
+G 1.698e-5 $E/rc/c36 pt1 transition(bin5,off0e0) d/dlumi analytic -9.4989137519e-1 fd -9.4992447975e-1
+H kink mismatch 2.869e-2 $E/rc/c36 pt1 transition(bin5,off0e0): hvp matches neither one-sided derivative (fw-bw diff 7.314e-2)
+G 1.424e-5 $E/rc/c36 pt7 transition(bin5,off-1e-7) d/dlumi analytic -1.6045068900e0 fd -1.6045439866e0
+G 5.881e-5 $E/rc/c36 pt16 transition(bin5,off0e0) d/dlumi analytic -2.9873303547e-2 fd -2.9812741455e-2
+H kink mismatch 4.350e-2 $E/rc/c36 pt16 transition(bin5,off0e0): hvp matches neither one-sided derivative (fw-bw diff 4.934e-3)
+G 1.088e-5 $E/rc/c36 pt19 transition(bin5,off1e-7) d/djes analytic -6.7685342780e-1 fd -6.7683518630e-1
+G 2.791e-5 $E/rc/c36 pt22 transition(bin5,off-1e-7) d/dasym2 analytic -5.7612844960e-1 fd -5.7617243383e-1
+H kink mismatch 1.566e-3 $E/rc/c36 pt22 transition(bin5,off-1e-7): hvp matches neither one-sided derivative (fw-bw diff 5.093e-3)
+G 1.300e-5 $E/rc/c39 pt1 transition(bin5,off0e0) d/dlumi analytic +1.0106579338e0 fd +1.0106317910e0
+G 1.643e-5 $E/rc/c39 pt7 transition(bin5,off-1e-7) d/dlumi analytic -4.9120001620e-1 fd -4.9122451670e-1
+H kink mismatch 4.618e-3 $E/rc/c39 pt7 transition(bin5,off-1e-7): hvp matches neither one-sided derivative (fw-bw diff 1.278e-3)
+H 9.860e-1 $E/rc/c39 pt16 transition(bin2,off0e0) worst comp R1: hvp -2.410783670e0 fd -1.724234143e2
+G 8.101e-5 $E/rc/c42 pt1 transition(bin3,off0e0) d/dlumi analytic -1.0118887728e0 fd -1.0120517704e0
+H kink mismatch 5.735e-3 $E/rc/c42 pt16 transition(bin3,off0e0): hvp matches neither one-sided derivative (fw-bw diff 1.918e-1)
+G 1.639e-5 $E/rc/c44 pt1 transition(bin2,off0e0) d/dr analytic -5.0706037981e-1 fd -5.0703567841e-1
+G 1.252e-5 $E/rc/c44 pt4 transition(bin2,off1e-7) d/dasym2 analytic +5.9258502704e-2 fd +5.9245239944e-2
+G kink NOT subgradient $E/rc/c44 pt7 transition(bin2,off-1e-7) d/dr: analytic +6.224151468e-1 one-sided [+6.210428604e-1, +5.784311825e-1]
+G 2.764e-5 $E/rc/c44 pt7 transition(bin2,off-1e-7) d/djes analytic -1.6007567197e0 fd -1.6006848415e0
+G 3.725e-5 $E/rc/c44 pt16 transition(bin2,off0e0) d/dasym analytic +7.7884206392e-1 fd +7.7890832169e-1
+G 4.421e-5 $E/rc/c44 pt19 transition(bin2,off1e-7) d/dasym2 analytic -9.0940736707e-1 fd -9.0949178788e-1
+G 2.368e-5 $E/rc/c44 pt22 transition(bin2,off-1e-7) d/djes analytic -2.4551102972e0 fd -2.4551921333e0
+H kink mismatch 1.727e-3 $E/rc/c44 pt22 transition(bin2,off-1e-7): hvp matches neither one-sided derivative (fw-bw diff 3.369e-3)
+D mismatch 5.700e-7 at $E/rc/c46 pt1 transition(bin2,off0e0): nll -30.94404844608283 vs -30.94404844501166
+H kink mismatch 2.837e-2 $E/rc/c46 pt1 transition(bin2,off0e0): hvp matches neither one-sided derivative (fw-bw diff 2.210e-1)
+G 2.121e-5 $E/rc/c46 pt16 transition(bin2,off0e0) d/dlumi analytic -3.6096318672e-2 fd -3.6118292617e-2
+H 2.219e-1 $E/rc/c48 pt1 transition(bin3,off0e0) worst comp r: hvp +3.801088256e1 fd +3.110902808e1
+G 1.814e-5 $E/rc/c48 pt16 transition(bin3,off0e0) d/dasym2 analytic +7.3733313398e-2 fd +7.3713833485e-2
+H kink mismatch 5.703e-3 $E/rc/c48 pt16 transition(bin3,off0e0): hvp matches neither one-sided derivative (fw-bw diff 2.841e-2)
+H kink mismatch 2.580e-3 $E/rc/c52 pt16 transition(bin0,off0e0): hvp matches neither one-sided derivative (fw-bw diff 7.480e-1)
+=== at the fit minimum ===
+Q $E/rc/c0 [zerobins,asymlnN,morph,perproc_thr50,inclsig] conv=false at_bound=["r"] pinned_warn=0 | sigma_r: FD-free-block None  fit Some(0.0)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 1.000e0
+Q $E/rc/c1 [zerobins,zerobins,asymlnN,rateParam,bblite,inclsig] conv=true at_bound=["r"] pinned_warn=1 | sigma_r: FD-free-block None  fit Some(0.0)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 3.351e0
+Q $E/rc/c2 [gmN,gmN_N6] conv=true at_bound=["r"] pinned_warn=0 | sigma_r: FD-free-block None  fit Some(2.249417125284495)  krylov(all) Some(2.249412848824663)  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 1.175e-2
+Q $E/rc/c3 [zerobins,asymlnN,rateParam,formula,perproc_thr50] conv=false at_bound=["R1", "r"] pinned_warn=0 | sigma_r: FD-free-block None  fit Some(NaN)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 5.613e-1
+Q $E/rc/c4 [zerobins,zerobins,bblite] conv=true at_bound=["r"] pinned_warn=3 | sigma_r: FD-free-block None  fit Some(0.0)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 1.255e0
+Q $E/rc/c5 [zerobins,zerobins,rateParam,bblite] conv=true at_bound=["R1"] pinned_warn=2 | sigma_r: FD-free-block Some(3.422741121449073)  fit Some(3.422741121452665)  krylov(all) None  krylov(held fixed) Some(3.422741121615913) | hessian_diag worst rel dev from FD diag 2.820e0
+Q $E/rc/c6 [zerobins,bblite,inclsig] conv=true at_bound=["r"] pinned_warn=0 | sigma_r: FD-free-block None  fit Some(0.9332079262649249)  krylov(all) Some(0.933206822513323)  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 8.393e-2
+Q $E/rc/c7 [zerobins,zerobins,asymlnN,perproc_thr1000] conv=false at_bound=["r"] pinned_warn=0 | sigma_r: FD-free-block None  fit Some(0.0)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 1.000e0
+Q $E/rc/c8 [asymlnN,morph,rateParam,formula,perproc_thr50,inclsig] conv=true at_bound=["R2", "r"] pinned_warn=0 | sigma_r: FD-free-block None  fit Some(0.0)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 2.387e-1
+Q $E/rc/c9 [zerobins,asymlnN,perproc_thr5] conv=false at_bound=["r"] pinned_warn=0 | sigma_r: FD-free-block None  fit Some(0.0)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 1.000e0
+Q $E/rc/c10 [zerobins,zerobins,asymlnN,bblite] conv=true at_bound=["r"] pinned_warn=2 | sigma_r: FD-free-block None  fit Some(0.0)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 1.093e0
+Q $E/rc/c11 [zerobins,morph,bblite] conv=true at_bound=["r"] pinned_warn=1 | sigma_r: FD-free-block None  fit Some(0.0)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 4.620e0
+Q $E/rc/c12 [zerobins,asymlnN,morph,rateParam,bblite] conv=true at_bound=["R1", "r"] pinned_warn=2 | sigma_r: FD-free-block None  fit Some(0.0)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 1.000e0
+Q $E/rc/c13 [zerobins,asymlnN,rateParam,bblite] conv=true at_bound=["r"] pinned_warn=1 | sigma_r: FD-free-block None  fit Some(0.6697843775614635)  krylov(all) Some(0.6697933786228177)  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 1.894e-1
+Q $E/rc/c14 [asymlnN,gmN,gmN_N21] conv=true at_bound=["r"] pinned_warn=0 | sigma_r: FD-free-block None  fit Some(1.2846022825719101)  krylov(all) Some(1.2845996490528993)  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 6.757e-3
+Q $E/rc/c15 [zerobins,asymlnN,morph,rateParam,perproc_thr1000,inclsig] conv=false at_bound=["r"] pinned_warn=0 | sigma_r: FD-free-block None  fit Some(0.0)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 1.000e0
+Q $E/rc/c16 [morph,perproc_thr5,inclsig] conv=true at_bound=["r"] pinned_warn=0 | sigma_r: FD-free-block None  fit Some(0.4902253862214962)  krylov(all) Some(0.4902254596318836)  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 4.614e-1
+Q $E/rc/c17 [zerobins,morph,perproc_thr5] conv=false at_bound=["r"] pinned_warn=0 | sigma_r: FD-free-block None  fit Some(0.0)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 1.000e0
+Q $E/rc/c18 [zerobins,zerobins,asymlnN,rateParam,bblite,inclsig] conv=true at_bound=["R1"] pinned_warn=1 | sigma_r: FD-free-block Some(0.7322301697853092)  fit Some(0.7322301697280885)  krylov(all) None  krylov(held fixed) Some(0.7322301698878718) | hessian_diag worst rel dev from FD diag 1.446e0
+Q $E/rc/c19 [zerobins,zerobins,morph,perproc_thr50,inclsig] conv=false at_bound=["r"] pinned_warn=0 | sigma_r: FD-free-block None  fit Some(0.0)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 1.000e0
+Q $E/rc/c20 [zerobins,zerobins,asymlnN,rateParam,bblite,inclsig] conv=true at_bound=["r"] pinned_warn=1 | sigma_r: FD-free-block None  fit Some(0.0)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 1.596e1
+Q $E/rc/c21 [zerobins,asymlnN,morph,rateParam,bblite,inclsig] conv=true at_bound=["R1"] pinned_warn=1 | sigma_r: FD-free-block Some(8.964016601992391)  fit Some(14.80690265747626)  krylov(all) Some(14.807093678479319)  krylov(held fixed) Some(8.9640166043466) | hessian_diag worst rel dev from FD diag 6.505e-3
+Q $E/rc/c22 [zerobins,morph,bblite,inclsig] conv=true at_bound=["r"] pinned_warn=1 | sigma_r: FD-free-block None  fit Some(0.0)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 2.074e0
+Q $E/rc/c23 [zerobins,rateParam,formula,perproc_thr5] conv=true at_bound=["R2"] pinned_warn=0 | sigma_r: FD-free-block Some(0.7617198676971073)  fit Some(0.7617198676562156)  krylov(all) None  krylov(held fixed) Some(0.7617198677355435) | hessian_diag worst rel dev from FD diag 3.480e-2
+Q $E/rc/c24 [gmN,gmN_N16] conv=true at_bound=["r"] pinned_warn=0 | sigma_r: FD-free-block None  fit Some(1.2852450901544508)  krylov(all) Some(1.2852427263853146)  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 5.598e-4
+Q $E/rc/c25 [zerobins,zerobins,morph,perproc_thr50] conv=false at_bound=["r"] pinned_warn=0 | sigma_r: FD-free-block None  fit Some(0.0)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 1.000e0
+Q $E/rc/c26 [morph,bblite,inclsig] conv=true at_bound=[] pinned_warn=0 | sigma_r: FD-free-block Some(3.1927042007186173)  fit Some(3.1927042007147923)  krylov(all) Some(3.1927042008783317)  krylov(held fixed) Some(3.1927042008783317) | hessian_diag worst rel dev from FD diag 5.526e-11
+Q $E/rc/c27 [zerobins,rateParam,perproc_thr50] conv=false at_bound=[] pinned_warn=0 | sigma_r: FD-free-block Some(NaN)  fit Some(0.0)  krylov(all) None  krylov(held fixed) None | hessian_diag worst rel dev from FD diag 2.056e-4
+Q $E/rc/c28 [zerobins,perproc_thr50] conv=false at_bound=["r"] pinned_warn=0 | sigma_r: FD-free-block None  fit Some(0.0)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 1.000e0
+Q $E/rc/c29 [zerobins,zerobins,asymlnN,perproc_thr5] conv=false at_bound=["r"] pinned_warn=0 | sigma_r: FD-free-block None  fit Some(0.0)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 1.000e0
+Q $E/rc/c30 [zerobins,asymlnN,bblite] conv=true at_bound=["r"] pinned_warn=3 | sigma_r: FD-free-block None  fit Some(0.0)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 4.246e0
+Q $E/rc/c31 [zerobins,zerobins,morph,perproc_thr50,inclsig] conv=true at_bound=["r"] pinned_warn=0 | sigma_r: FD-free-block None  fit Some(0.0)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 1.291e-1
+Q $E/rc/c32 [zerobins,asymlnN,morph,perproc_thr50] conv=false at_bound=[] pinned_warn=0 | sigma_r: FD-free-block Some(5.415672644553787)  fit Some(5.415672644556102)  krylov(all) None  krylov(held fixed) None | hessian_diag worst rel dev from FD diag 1.000e0
+Q $E/rc/c33 [zerobins,rateParam,bblite] conv=true at_bound=["r"] pinned_warn=2 | sigma_r: FD-free-block None  fit Some(0.0)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 2.613e0
+Q $E/rc/c34 [zerobins,asymlnN,bblite] conv=true at_bound=["r"] pinned_warn=2 | sigma_r: FD-free-block None  fit Some(0.0)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 1.833e0
+Q $E/rc/c35 [zerobins,zerobins,morph,bblite] conv=true at_bound=["r"] pinned_warn=2 | sigma_r: FD-free-block None  fit Some(0.0)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 2.130e0
+Q $E/rc/c36 [zerobins,zerobins,asymlnN,morph,bblite] conv=true at_bound=["r"] pinned_warn=1 | sigma_r: FD-free-block None  fit Some(0.0)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 1.105e0
+Q $E/rc/c37 [zerobins,morph,perproc_thr1000] conv=true at_bound=["r"] pinned_warn=0 | sigma_r: FD-free-block None  fit Some(0.0)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 2.464e-2
+Q $E/rc/c38 [zerobins,zerobins,asymlnN,morph,rateParam,formula,bblite] conv=true at_bound=["R1", "R2"] pinned_warn=0 | sigma_r: FD-free-block Some(0.06856330876370863)  fit Some(0.06856330786372579)  krylov(all) None  krylov(held fixed) Some(0.06856330876689225) | hessian_diag worst rel dev from FD diag 1.106e0
+Q $E/rc/c39 [zerobins,asymlnN,rateParam,bblite,inclsig] conv=true at_bound=["r"] pinned_warn=3 | sigma_r: FD-free-block None  fit Some(0.7886491556609371)  krylov(all) Some(0.7886550405046334)  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 4.956e-1
+Q $E/rc/c40 [morph,bblite,inclsig] conv=true at_bound=["r"] pinned_warn=0 | sigma_r: FD-free-block None  fit Some(0.3805083068504157)  krylov(all) Some(0.38050387238405226)  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 2.914e-1
+Q $E/rc/c41 [asymlnN,perproc_thr1000] conv=false at_bound=["r"] pinned_warn=0 | sigma_r: FD-free-block None  fit Some(0.0)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 1.000e0
+Q $E/rc/c42 [zerobins,zerobins,rateParam,bblite] conv=true at_bound=["r"] pinned_warn=1 | sigma_r: FD-free-block None  fit Some(0.9463584606478577)  krylov(all) Some(0.946350710662329)  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 3.233e-1
+Q $E/rc/c43 [asymlnN,gmN,gmN_N19] conv=true at_bound=["r"] pinned_warn=0 | sigma_r: FD-free-block None  fit Some(2.071060180460431)  krylov(all) Some(2.071055985968444)  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 1.533e-1
+Q $E/rc/c44 [zerobins,zerobins,asymlnN,morph,bblite] conv=true at_bound=["r"] pinned_warn=1 | sigma_r: FD-free-block None  fit Some(0.23997719465902018)  krylov(all) Some(0.23997439723360423)  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 4.006e-1
+Q $E/rc/c45 [zerobins,rateParam,bblite,inclsig] conv=true at_bound=[] pinned_warn=2 | sigma_r: FD-free-block Some(3.13809570080307)  fit Some(3.1380957002529395)  krylov(all) Some(3.138095701575922)  krylov(held fixed) Some(3.138095701575922) | hessian_diag worst rel dev from FD diag 8.411e-2
+Q $E/rc/c46 [zerobins,zerobins,asymlnN,morph,bblite,inclsig] conv=true at_bound=["r"] pinned_warn=2 | sigma_r: FD-free-block None  fit Some(0.6849609038576402)  krylov(all) Some(0.684954447611201)  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 1.521e0
+Q $E/rc/c47 [zerobins,asymlnN,bblite,inclsig] conv=true at_bound=["r"] pinned_warn=1 | sigma_r: FD-free-block None  fit Some(1.0991924270873972)  krylov(all) Some(1.0991913509262563)  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 4.636e-1
+Q $E/rc/c48 [zerobins,asymlnN,morph,rateParam,bblite] conv=true at_bound=["r"] pinned_warn=1 | sigma_r: FD-free-block None  fit Some(0.0)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 1.114e0
+Q $E/rc/c49 [zerobins,morph,rateParam,perproc_thr5] conv=false at_bound=[] pinned_warn=0 | sigma_r: FD-free-block Some(0.3258044269381364)  fit Some(0.325804426936374)  krylov(all) Some(1.0469008843564207)  krylov(held fixed) Some(1.0469008843564207) | hessian_diag worst rel dev from FD diag 1.000e0
+Q $E/rc/c50 [rateParam,perproc_thr5,inclsig] conv=true at_bound=[] pinned_warn=0 | sigma_r: FD-free-block Some(1.2765510747073958)  fit Some(1.2765510747134146)  krylov(all) Some(1.27655107494196)  krylov(held fixed) Some(1.27655107494196) | hessian_diag worst rel dev from FD diag 1.284e-10
+Q $E/rc/c51 [gmN,gmN_N18] conv=true at_bound=["r"] pinned_warn=0 | sigma_r: FD-free-block None  fit Some(0.5544799510802492)  krylov(all) Some(0.5544778336857115)  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 4.652e-3
+Q $E/rc/c52 [asymlnN,bblite,inclsig] conv=true at_bound=["r"] pinned_warn=1 | sigma_r: FD-free-block None  fit Some(0.0)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 3.936e0
+Q $E/rc/c53 [zerobins,bblite] conv=true at_bound=["r"] pinned_warn=0 | sigma_r: FD-free-block None  fit Some(0.0)  krylov(all) None  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 1.358e0
+Q $E/rc/c54 [zerobins,bblite] conv=true at_bound=["r"] pinned_warn=1 | sigma_r: FD-free-block None  fit Some(0.5455250174318865)  krylov(all) Some(0.5455203754576761)  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 3.352e-1
+Q $E/rc/c55 [asymlnN,morph,rateParam,perproc_thr5] conv=true at_bound=[] pinned_warn=0 | sigma_r: FD-free-block Some(NaN)  fit Some(23377743.15940901)  krylov(all) None  krylov(held fixed) None | hessian_diag worst rel dev from FD diag 1.563e-9
+Q $E/rc/c56 [zerobins,asymlnN,morph,bblite] conv=true at_bound=["r"] pinned_warn=1 | sigma_r: FD-free-block None  fit Some(4.254927528612388)  krylov(all) Some(4.255234926717084)  krylov(held fixed) Some(0.0) | hessian_diag worst rel dev from FD diag 4.982e-1
+Q $E/rc/c57 [zerobins,asymlnN,morph,perproc_thr5,inclsig] conv=false at_bound=[] pinned_warn=0 | sigma_r: FD-free-block Some(0.06166117067173688)  fit Some(0.18843563411107855)  krylov(all) Some(0.2941967835976202)  krylov(held fixed) Some(0.2941967835976202) | hessian_diag worst rel dev from FD diag 1.000e0
+Q $E/rc/c58 [zerobins,zerobins,asymlnN,morph,rateParam,perproc_thr1000] conv=true at_bound=["R1"] pinned_warn=0 | sigma_r: FD-free-block Some(0.12357446724940173)  fit Some(0.1235744665498366)  krylov(all) None  krylov(held fixed) Some(0.12357446725747825) | hessian_diag worst rel dev from FD diag 5.493e-8
+Q $E/rc/c59 [zerobins,asymlnN,rateParam,formula,perproc_thr50,inclsig] conv=false at_bound=["R1"] pinned_warn=0 | sigma_r: FD-free-block Some(NaN)  fit Some(0.0)  krylov(all) None  krylov(held fixed) None | hessian_diag worst rel dev from FD diag 1.000e0

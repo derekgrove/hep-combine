@@ -1,0 +1,65 @@
+  log: fit: 2 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 6 iterations, NLL -12815523.583815, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  log:   Newton: 1 step(s), EDM 8.35e-12
+  log:   converged; NLL -12815523.583815; smallest Hessian eigenvalue 1e-06; 0.0 s
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/scale/big1e6.txt: converged=true msg="converged" R_hat=9.9999999591e5 R_exact=n/s err_R=1.000000e3 exact_sigma=1.000000e3 ratio=1.000000 | H_RR: lib(1e-5)=1.000000e-6 richardson=1.000000e-6 exact=1.000000e-6 sigma_rich=1.000000e3 edm=8.35e-12 min_eig=1.000e-6
+  log: fit: 2 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 5 iterations, NLL -19723265849.972267, CONVERGENCE: NORM OF PROJECTED GRADIENT <= PGTOL
+  log:   Newton: 1 step(s), EDM 7.97e-09
+  log:   converged; NLL -19723265849.972267; smallest Hessian eigenvalue 1e-09; 0.0 s
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/scale/big1e9.txt: converged=true msg="converged" R_hat=9.9999999601e8 R_exact=n/s err_R=3.162278e4 exact_sigma=3.162278e4 ratio=1.000000 | H_RR: lib(1e-5)=1.000000e-9 richardson=1.000000e-9 exact=1.000000e-9 sigma_rich=3.162278e4 edm=7.97e-9 min_eig=1.000e-9
+  log: fit: 2 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 5 iterations, NLL -220258509312.430420, CONVERGENCE: NORM OF PROJECTED GRADIENT <= PGTOL
+  log:   Newton: 1 step(s), EDM 2.2e-08
+  log:   converged; NLL -220258509312.430420; smallest Hessian eigenvalue 1e-10; 0.0 s
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/scale/big1e10.txt: converged=true msg="converged" R_hat=9.9999999790e9 R_exact=n/s err_R=1.000000e5 exact_sigma=1.000000e5 ratio=1.000000 | H_RR: lib(1e-5)=1.000000e-10 richardson=1.000000e-10 exact=1.000000e-10 sigma_rich=1.000000e5 edm=2.20e-8 min_eig=1.000e-10
+  log: fit: 2 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 4 iterations, NLL -2432843602303.946777, CONVERGENCE: NORM OF PROJECTED GRADIENT <= PGTOL
+  log:   Newton: 2 step(s), EDM 1.28e-10
+  log:   converged; NLL -2432843602306.476074; smallest Hessian eigenvalue 1e-11; 0.0 s
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/scale/big1e11.txt: converged=true msg="converged" R_hat=9.9999999995e10 R_exact=n/s err_R=3.162278e5 exact_sigma=3.162278e5 ratio=1.000000 | H_RR: lib(1e-5)=1.000000e-11 richardson=1.000000e-11 exact=1.000000e-11 sigma_rich=3.162278e5 edm=1.28e-10 min_eig=1.000e-11
+  log: fit: 2 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 4 iterations, NLL -26631021115925.441406, CONVERGENCE: NORM OF PROJECTED GRADIENT <= PGTOL
+  log:   Newton: 2 step(s), EDM 5.21e-10
+  log:   converged; NLL -26631021115941.578125; smallest Hessian eigenvalue 1e-12; 0.0 s
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/scale/big1e12.txt: converged=true msg="converged" R_hat=9.9999999997e11 R_exact=n/s err_R=1.000000e6 exact_sigma=1.000000e6 ratio=1.000000 | H_RR: lib(1e-5)=1.000000e-12 richardson=1.000000e-12 exact=1.000000e-12 sigma_rich=1.000000e6 edm=5.21e-10 min_eig=1.000e-12
+  log: fit: 2 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 5 iterations, NLL -12815523.583815, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  log:   Newton: 1 step(s), EDM 3.33e-19
+  log:   converged; NLL -12815523.583815; smallest Hessian eigenvalue 10; 0.0 s
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/scale/ctrl1.txt: converged=true msg="converged" R_hat=1.0000000000e0 R_exact=n/s err_R=1.000000e-3 exact_sigma=1.000000e-3 ratio=1.000000 | H_RR: lib(1e-5)=1.000000e6 richardson=1.000000e6 exact=1.000000e6 sigma_rich=1.000000e-3 edm=3.33e-19 min_eig=1.000e1
+  log: fit: 2 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 5 iterations, NLL -12815523.583815, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  log:   Newton: 1 step(s), EDM 2.49e-12
+  log:   converged; NLL -12815523.583815; smallest Hessian eigenvalue 10; 0.0 s
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/scale/small1e4.txt: converged=true msg="converged" R_hat=1.0000000022e-4 R_exact=n/s err_R=9.999500e-8 exact_sigma=1.000000e-7 ratio=0.999950 | H_RR: lib(1e-5)=1.000100e14 richardson=1.000000e14 exact=1.000000e14 sigma_rich=1.000000e-7 edm=2.49e-12 min_eig=1.000e1
+  log: fit: 2 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 2 iterations, NLL -12815523.583742, ABNORMAL: LINE SEARCH FAILED
+  log:   Newton: 2 step(s), EDM 9.21e-13
+  log:   converged; NLL -12815523.583815; smallest Hessian eigenvalue 10; 0.0 s
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/scale/small1e5.txt: converged=true msg="converged" R_hat=9.9999999864e-6 R_exact=n/s err_R=9.999500e-9 exact_sigma=1.000000e-8 ratio=0.999950 | H_RR: lib(1e-5)=1.000100e16 richardson=1.000000e16 exact=1.000000e16 sigma_rich=1.000000e-8 edm=9.21e-13 min_eig=1.000e1
+  log: fit: 2 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 0 iterations, NLL -12810163.068157, ABNORMAL: LINE SEARCH FAILED
+  log:   Newton: 4 step(s), EDM 2.07e-10
+  log:   converged; NLL -12815523.583815; smallest Hessian eigenvalue 10; 0.0 s
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/scale/small1e6.txt: converged=true msg="converged" R_hat=9.9999997965e-7 R_exact=n/s err_R=9.999500e-10 exact_sigma=1.000000e-9 ratio=0.999950 | H_RR: lib(1e-5)=1.000100e18 richardson=1.000000e18 exact=1.000000e18 sigma_rich=1.000000e-9 edm=2.07e-10 min_eig=1.000e1
+  log: fit: 2 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 0 iterations, NLL -12810163.068157, ABNORMAL: LINE SEARCH FAILED
+  log:   Newton: 4 step(s), EDM 1.3e-09
+  log:   converged; NLL -12815523.583815; smallest Hessian eigenvalue 10; 0.0 s
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/scale/small1e6sym.txt: converged=true msg="converged" R_hat=9.9999994908e-7 R_exact=n/s err_R=9.998092e-10 exact_sigma=9.999999e-10 ratio=0.999809 | H_RR: lib(1e-5)=1.000382e18 richardson=1.000000e18 exact=1.000000e18 sigma_rich=9.999999e-10 edm=1.30e-9 min_eig=1.000e1
+  log: fit: 2 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 0 iterations, NLL -12810163.068157, ABNORMAL: LINE SEARCH FAILED
+  log:   Newton: 4 step(s), EDM 2.07e-10
+  log:   converged; NLL -12815523.583815; smallest Hessian eigenvalue 10; 0.0 s
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/scale/small1e7.txt: converged=true msg="converged" R_hat=9.9999997965e-8 R_exact=n/s err_R=9.999500e-11 exact_sigma=1.000000e-10 ratio=0.999950 | H_RR: lib(1e-5)=1.000100e20 richardson=1.000000e20 exact=1.000000e20 sigma_rich=1.000000e-10 edm=2.07e-10 min_eig=1.000e1
+  log: fit: 2 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 0 iterations, NLL -12810163.068157, ABNORMAL: LINE SEARCH FAILED
+  log:   Newton: 4 step(s), EDM 2.07e-10
+  log:   converged; NLL -12815523.583815; smallest Hessian eigenvalue 10; 0.0 s
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/scale/small1e9.txt: converged=true msg="converged" R_hat=9.9999997965e-10 R_exact=n/s err_R=9.999500e-13 exact_sigma=1.000000e-12 ratio=0.999950 | H_RR: lib(1e-5)=1.000100e24 richardson=1.000000e24 exact=1.000000e24 sigma_rich=1.000000e-12 edm=2.07e-10 min_eig=1.000e1
+  log: fit: 2 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 37 iterations, NLL -12815523.583815, CONVERGENCE: NORM OF PROJECTED GRADIENT <= PGTOL
+  log:   Newton: 1 step(s), EDM 2.37e-19
+  log:   converged; NLL -12815523.583815; smallest Hessian eigenvalue 1e-06; 0.0 s
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/scale/far.txt: converged=true msg="converged" R_hat=1.0000000000e6 R_exact=n/s err_R=1.000000e3 exact_sigma=1.000000e3 ratio=1.000000 | H_RR: lib(1e-5)=1.000000e-6 richardson=1.000000e-6 exact=1.000000e-6 sigma_rich=1.000000e3 edm=2.37e-19 min_eig=1.000e-6

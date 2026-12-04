@@ -1,0 +1,51 @@
+card $E/rc/c6/card.txt bin 1 (ch0__b2) n_obs 0, bb_gobs 0, transition at r* = -1.476950794884555  (V, T there: (0.0, 0.1275633927676572, 0.3571601780261305))
+r*-1e-2: pinned=true nll=-18.379541748616 dNLL/dr analytic -0.6609692344 fd -0.6609692349 | H_rr hvp +2.92514416 fd-fwd +2.92514457 fd-bwd +2.92514395 | hessian_diag +2.91015154
+r*-1e-3: pinned=true nll=-18.385371567732 dNLL/dr analytic -0.6344976591 fd -0.6344976597 | H_rr hvp +2.95745451 fd-fwd +2.95745233 fd-bwd +2.95745345 | hessian_diag +2.93076553
+r*-1e-5: pinned=true nll=-18.385998270532 dNLL/dr analytic -0.6315680152 fd -0.6315679215 | H_rr hvp +2.96101825 fd-fwd +2.96161463 fd-bwd +2.96116961 | hessian_diag +2.93303946
+r*-1e-7: pinned=true nll=-18.386004522837 dNLL/dr analytic -0.6315387007 fd -0.6315426209 | H_rr hvp +2.96105390 fd-fwd +2.92699650 fd-bwd +2.99380182 | hessian_diag +2.93306221
+r*+0e0: pinned=false nll=-18.386004586064 dNLL/dr analytic -0.6315384048 fd -0.6315402796 | H_rr hvp +0.96227521 fd-fwd +0.98133881 fd-bwd +3.01501399 | hessian_diag +1.22243642
+r*+1e-7: pinned=false nll=-18.386004649218 dNLL/dr analytic -0.6315383086 fd -0.6315416261 | H_rr hvp +0.96227527 fd-fwd +0.96001771 fd-bwd +0.96504829 | hessian_diag +1.22243645
+r*+1e-5: pinned=false nll=-18.386010901400 dNLL/dr analytic -0.6315287821 fd -0.6315287813 | H_rr hvp +0.96228174 fd-fwd +0.96227151 fd-bwd +0.96227977 | hessian_diag +1.22244016
+r*+1e-3: pinned=false nll=-18.386635643222 dNLL/dr analytic -0.6305758028 fd -0.6305758014 | H_rr hvp +0.96292884 fd-fwd +0.96292859 fd-bwd +0.96292913 | hessian_diag +1.22281094
+r*+1e-2: pinned=false nll=-18.392271747519 dNLL/dr analytic -0.6218830162 fd -0.6218830162 | H_rr hvp +0.96879717 fd-fwd +0.96879724 fd-bwd +0.96879661 | hessian_diag +1.22617010
+card $E/rc/c6/card.txt bin 1 (ch0__b2) n_obs 0, bb_gobs 0.7, transition at r* = -2.046977442148290  (V, T there: (4.440892098500626e-16, -0.11716014646621709, 0.42307430145942604))
+r*-1e-2: pinned=true nll=-17.583018851471 dNLL/dr analytic -1.1715450201 fd -1.1715450210 | H_rr hvp +1.67620039 fd-fwd +1.67620084 fd-bwd +1.67620016 | hessian_diag +1.83975344
+r*-1e-3: pinned=true nll=-17.593494578610 dNLL/dr analytic -1.1563618356 fd -1.1563618330 | H_rr hvp +1.69787278 fd-fwd +1.69787227 fd-bwd +1.69787475 | hessian_diag +1.85312380
+r*-1e-5: pinned=true nll=-17.594638544393 dNLL/dr analytic -1.1546797558 fd -1.1546793868 | H_rr hvp +1.70026854 fd-fwd +1.70020238 fd-bwd +1.70033707 | hessian_diag +1.85460086
+r*-1e-7: pinned=true nll=-17.594649975613 dNLL/dr analytic -1.1546629230 fd -1.1546697376 | H_rr hvp +1.70029251 fd-fwd +1.69669852 fd-bwd +1.68432825 | hessian_diag +1.85461563
+r*+0e0: pinned=true nll=-17.594650091106 dNLL/dr analytic -1.1546627530 fd -1.1546619625 | H_rr hvp +1.70029275 fd-fwd +0.60123013 fd-bwd +1.82345794 | hessian_diag +1.85461578
+r*+1e-7: pinned=false nll=-17.594650206572 dNLL/dr analytic -1.1546626949 fd -1.1546646697 | H_rr hvp +0.58187502 fd-fwd +0.58699134 fd-bwd +0.57904921 | hessian_diag +0.98285859
+r*+1e-5: pinned=false nll=-17.594661637704 dNLL/dr analytic -1.1546569342 fd -1.1546569283 | H_rr hvp +0.58188208 fd-fwd +0.58193956 fd-bwd +0.58184213 | hessian_diag +0.98286297
+r*+1e-3: pinned=false nll=-17.595804462803 dNLL/dr analytic -1.1540805215 fd -1.1540805218 | H_rr hvp +0.58258811 fd-fwd +0.58258776 fd-bwd +0.58258744 | hessian_diag +0.98330055
+r*+1e-2: pinned=false nll=-17.606167505983 dNLL/dr analytic -1.1488083261 fd -1.1488083249 | H_rr hvp +0.58901273 fd-fwd +0.58901277 fd-bwd +0.58901279 | hessian_diag +0.98727839
+card $E/rc/c52/card.txt bin 0 (ch0__b1) n_obs 0, bb_gobs 0, transition at r* = -0.090980805770635  (V, T there: (-5.551115123125783e-17, 0.021612322732166067, 0.14701130137566315))
+r*-1e-2: pinned=true nll=1.184858086449 dNLL/dr analytic +0.5904405026 fd +0.5904405043 | H_rr hvp +82.63918638 fd-fwd +82.63918860 fd-bwd +82.63918430 | hessian_diag +86.90752925
+r*-1e-3: pinned=true nll=1.193569040009 dNLL/dr analytic +1.3506995156 fd +1.3506995157 | H_rr hvp +86.21936333 fd-fwd +86.21936440 fd-bwd +86.21936196 | hessian_diag +89.28435183
+r*-1e-5: pinned=true nll=1.194948543499 dNLL/dr analytic +1.4362357038 fd +1.4362357031 | H_rr hvp +86.57985122 fd-fwd +86.57980053 fd-bwd +86.57994919 | hessian_diag +89.53034080
+r*-1e-7: pinned=true nll=1.194962766476 dNLL/dr analytic +1.4370928620 fd +1.4370756202 | H_rr hvp +86.58342068 fd-fwd +86.58412907 fd-bwd +86.58503716 | hessian_diag +89.53278430
+r*+0e0: pinned=false nll=1.194962910185 dNLL/dr analytic +1.4371015203 fd +1.4370802532 | H_rr hvp +1.53546649 fd-fwd +1.53585371 fd-bwd +86.58916679 | hessian_diag +6.74015988
+r*+1e-7: pinned=false nll=1.194963053895 dNLL/dr analytic +1.4371016738 fd +1.4370844794 | H_rr hvp +1.53546730 fd-fwd +1.53549642 fd-bwd +1.53546802 | hessian_diag +6.74015911
+r*+1e-5: pinned=false nll=1.194977281277 dNLL/dr analytic +1.4371168754 fd +1.4371168716 | H_rr hvp +1.53554740 fd-fwd +1.53554709 fd-bwd +1.53554791 | hessian_diag +6.74008230
+r*+1e-3: pinned=false nll=1.196400780780 dNLL/dr analytic +1.4386410018 fd +1.4386410040 | H_rr hvp +1.54346544 fd-fwd +1.54346547 fd-bwd +1.54346542 | hessian_diag +6.73236191
+r*+1e-2: pinned=false nll=1.209411970098 dNLL/dr analytic +1.4528299249 fd +1.4528299261 | H_rr hvp +1.60715596 fd-fwd +1.60715619 fd-bwd +1.60715579 | hessian_diag +6.65870475
+card $E/rc/c52/card.txt bin 0 (ch0__b1) n_obs 0, bb_gobs 0.7, transition at r* = -0.173128619490067  (V, T there: (0.0, -0.08678710416607596, 0.1610214408089531))
+r*-1e-2: pinned=true nll=1.206502188256 dNLL/dr analytic -0.3875716763 fd -0.3875716749 | H_rr hvp +75.84026440 fd-fwd +75.84026758 fd-bwd +75.84026034 | hessian_diag +72.25589453
+r*-1e-3: pinned=true nll=1.206172248632 dNLL/dr analytic +0.3239244769 fd +0.3239244765 | H_rr hvp +82.28749513 fd-fwd +82.28749868 fd-bwd +82.28748647 | hessian_diag +76.39760289
+r*-1e-5: pinned=true nll=1.206533375558 dNLL/dr analytic +0.4057427873 fd +0.4057429837 | H_rr hvp +83.00214429 fd-fwd +83.00256673 fd-bwd +83.00183714 | hessian_diag +76.85949025
+r*-1e-7: pinned=true nll=1.206537396472 dNLL/dr analytic +0.4065645435 fd +0.4065523203 | H_rr hvp +83.00929443 fd-fwd +82.97983745 fd-bwd +82.96973451 | hessian_diag +76.86411481
+r*+0e0: pinned=false nll=1.206537437137 dNLL/dr analytic +0.4065728449 fd +0.4065585133 | H_rr hvp +23.82760275 fd-fwd +23.85352311 fd-bwd +83.20131091 | hessian_diag +20.92720867
+r*+1e-7: pinned=false nll=1.206537477794 dNLL/dr analytic +0.4065752276 fd +0.4065641924 | H_rr hvp +23.82762397 fd-fwd +23.82718183 fd-bwd +23.82484086 | hessian_diag +20.92722090
+r*+1e-5: pinned=false nll=1.206541504056 dNLL/dr analytic +0.4068111315 fd +0.4068111320 | H_rr hvp +23.82972467 fd-fwd +23.82974342 fd-bwd +23.82972122 | hessian_diag +20.92843194
+r*+1e-3: pinned=false nll=1.206955959156 dNLL/dr analytic +0.4305065763 fd +0.4305065788 | H_rr hvp +24.03989114 fd-fwd +24.03989221 fd-bwd +24.03988981 | hessian_diag +21.04977661
+r*+1e-2: pinned=false nll=1.211829957424 dNLL/dr analytic +0.6554727059 fd +0.6554727077 | H_rr hvp +25.95158745 fd-fwd +25.95158861 fd-bwd +25.95158635 | hessian_diag +22.17278126
+no transition in [-5,5] for bin 0: s(-5) = 6.330255692227364, s(5) = 0.5745068383621614
+card $E/rc/c13/card.txt bin 0 (ch0__b1) n_obs 0, bb_gobs 0.7, transition at r* = -0.382127541919723  (V, T there: (-3.885780586188048e-16, -0.1183042095061212, 0.28522507820245024))
+r*-1e-2: pinned=true nll=6.947693963590 dNLL/dr analytic -5.9831922003 fd -5.9831922004 | H_rr hvp +39.02945586 fd-fwd +39.02945922 fd-bwd +39.02945229 | hessian_diag +53.81441776
+r*-1e-3: pinned=true nll=6.895505321682 dNLL/dr analytic -5.6051820648 fd -5.6051820638 | H_rr hvp +45.09901198 fd-fwd +45.09901013 fd-bwd +45.09900666 | hessian_diag +57.92472053
+r*-1e-5: pinned=true nll=6.889978408635 dNLL/dr analytic -5.5601808292 fd -5.5601808189 | H_rr hvp +45.81422392 fd-fwd +45.81428970 fd-bwd +45.81377464 | hessian_diag +58.40270747
+r*-1e-7: pinned=true nll=6.889923365080 dNLL/dr analytic -5.5597272330 fd -5.5597369450 | H_rr hvp +45.82142613 fd-fwd +45.84937345 fd-bwd +45.77254957 | hessian_diag +58.40751443
+r*+0e0: pinned=false nll=6.889922809118 dNLL/dr analytic -5.5597226506 fd -5.5597348707 | H_rr hvp -3.49636179 fd-fwd -3.51253471 fd-bwd +45.70420487 | hessian_diag +18.55472504
+r*+1e-7: pinned=false nll=6.889922253145 dNLL/dr analytic -5.5597230002 fd -5.5597325770 | H_rr hvp -3.49635531 fd-fwd -3.49396325 fd-bwd -3.50229508 | hessian_diag +18.55473377
+r*+1e-5: pinned=false nll=6.889867211716 dNLL/dr analytic -5.5597576110 fd -5.5597576107 | H_rr hvp -3.49571420 fd-fwd -3.49566989 fd-bwd -3.49572282 | hessian_diag +18.55559732
+r*+1e-3: pinned=false nll=6.884361349110 dNLL/dr analytic -5.5631865095 fd -5.5631865088 | H_rr hvp -3.43123036 fd-fwd -3.43123094 fd-bwd -3.43123050 | hessian_diag +18.64225022
+r*+1e-2: pinned=false nll=6.834161877336 dNLL/dr analytic -5.5913195701 fd -5.5913195696 | H_rr hvp -2.80971077 fd-fwd -2.80971086 fd-bwd -2.80971033 | hessian_diag +19.45801813

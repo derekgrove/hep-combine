@@ -1,0 +1,25 @@
+== c0_3 BayesianSimple
+rc=0
+Limit: r < 2.99569 @ 95% credibility
+== c3_3 BayesianSimple
+rc=0
+Limit: r < 5.39545 @ 95% credibility
+== c10_5 BayesianSimple
+rc=0
+Limit r < 11.9677; r max < 20
+Limit: r < 11.9918 @ 95% credibility
+== c100_80 BayesianSimple
+rc=0
+Limit r < 19.4223; r max < 20
+Limit r < 35.2593; r max < 40
+Limit: r < 38.1509 @ 95% credibility
+== c10_5_lnN BayesianSimple
+rc=0
+Limit r < 12.1832; r max < 20
+Limit: r < 12.2134 @ 95% credibility
+== c10_5_gmN BayesianSimple
+rc=0
+Limit r < 12.0571; r max < 20
+Limit: r < 12.0861 @ 95% credibility
+
+[exited with code 0]

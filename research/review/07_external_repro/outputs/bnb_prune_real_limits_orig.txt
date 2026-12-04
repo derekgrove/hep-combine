@@ -1,0 +1,5 @@
+  reading histograms from TChiWZ_genHT50_SMS_30000_25000_shapes.root
+TChiWZ_genHT50_SMS_30000_25000 (TChiWZ_1786bin_88lnN_autoMCStats.txt)
+  Asimov best fit r = 0 (should be ~0)
+  expected: exp-2 0.47803, exp-1 0.64067, exp0 0.89844, exp+1 1.2695, exp+2 1.7219
+$X limits TChiWZ_1786bin_88lnN_autoMCStats.txt --blind  196.72s user 3.44s system 49% cpu 6:43.62 total

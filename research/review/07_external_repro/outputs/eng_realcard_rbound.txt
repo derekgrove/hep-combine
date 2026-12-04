@@ -1,0 +1,7 @@
+== fit
+  converged (r at a bound); NLL -1877571.029792; smallest Hessian eigenvalue 1; 3.2 s
+r                                           +0.0000 ± 0.4398
+exit=0
+== global-impacts with --r-min -5 ?
+combine-fit: global-impacts: unknown option --r-min
+exit=2

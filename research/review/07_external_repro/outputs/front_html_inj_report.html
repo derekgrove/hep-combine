@@ -1,0 +1,1066 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>T&lt;/title&gt;&lt;script&gt;document.title=&#39;PWN4&#39;&lt;/script&gt;&lt;!--  ]]&gt;&quot;&#39;\ &lt;img src=x onerror=alert(5)&gt;</title>
+<style>
+:root {
+  --bg: #f6f8fb;
+  --surface: #ffffff;
+  --surface-2: #f0f3f8;
+  --border: #d8dee9;
+  --text: #1b2430;
+  --muted: #596577;
+  --accent: #1d5fd6;
+  --accent-soft: rgba(29, 95, 214, 0.12);
+  --good: #17803d;
+  --warn: #b45309;
+  --bad: #c02626;
+  --sig-bg: rgba(29, 95, 214, 0.10);
+  --asym-bg: rgba(180, 83, 9, 0.14);
+  --large-bg: rgba(192, 38, 38, 0.14);
+  --shadow: 0 2px 10px rgba(15, 23, 42, 0.06);
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+[data-theme="dark"] {
+  --bg: #0e141b;
+  --surface: #161f2b;
+  --surface-2: #1d2838;
+  --border: #2c3a4f;
+  --text: #e6edf5;
+  --muted: #93a4bc;
+  --accent: #58a6ff;
+  --accent-soft: rgba(88, 166, 255, 0.15);
+  --good: #3fb950;
+  --warn: #e3a008;
+  --bad: #f85149;
+  --sig-bg: rgba(88, 166, 255, 0.15);
+  --asym-bg: rgba(227, 160, 8, 0.18);
+  --large-bg: rgba(248, 81, 73, 0.22);
+  --shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1.45;
+}
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 20px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  box-shadow: var(--shadow);
+}
+.brand h1 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.brand .sub {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  padding: 6px 12px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+.btn:hover { border-color: var(--accent); background: var(--accent-soft); }
+.btn.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+.btn.warn { border-color: var(--warn); color: var(--warn); }
+.container { max-width: 1480px; margin: 0 auto; padding: 18px 20px 40px; }
+.tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 10px;
+}
+.tab-btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  padding: 7px 14px;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.tab-btn.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+.panel { display: none; }
+.panel.active { display: block; }
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+  gap: 12px;
+  margin-bottom: 18px;
+}
+.kpi {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  box-shadow: var(--shadow);
+}
+.kpi .label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+.kpi .val { font-size: 20px; font-weight: 700; margin-top: 4px; font-family: var(--mono); }
+.kpi .hint { font-size: 11px; color: var(--muted); margin-top: 2px; }
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px;
+  margin-bottom: 18px;
+  box-shadow: var(--shadow);
+}
+.card h2 {
+  margin: 0 0 12px;
+  font-size: 15px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.input {
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 10px;
+  font-size: 13px;
+  min-width: 210px;
+}
+.input:focus { outline: none; border-color: var(--accent); }
+.pill {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  font-family: var(--mono);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+.pill.sig { background: var(--sig-bg); border-color: var(--accent); color: var(--accent); }
+.pill.good { color: var(--good); border-color: var(--good); }
+.pill.warn { background: var(--asym-bg); color: var(--warn); border-color: var(--warn); }
+.pill.bad { background: var(--large-bg); color: var(--bad); border-color: var(--bad); }
+.table-wrap { overflow-x: auto; max-height: 540px; border: 1px solid var(--border); border-radius: 8px; }
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+th, td { padding: 6px 10px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
+thead th {
+  position: sticky;
+  top: 0;
+  background: var(--surface-2);
+  font-weight: 700;
+  z-index: 2;
+  cursor: pointer;
+  user-select: none;
+}
+tbody tr:hover { background: var(--accent-soft); }
+.num { text-align: right; font-family: var(--mono); }
+.cell-asym { background: var(--asym-bg); font-weight: 600; }
+.cell-large { background: var(--large-bg); color: var(--bad); font-weight: 700; }
+.cell-shape { background: var(--sig-bg); color: var(--accent); font-weight: 600; }
+.cell-muted { color: var(--muted); text-align: center; }
+.heatmap-layout {
+  display: grid;
+  grid-template-columns: minmax(320px, 1.25fr) minmax(300px, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+@media (max-width: 980px) { .heatmap-layout { grid-template-columns: 1fr; } }
+.canvas-box {
+  position: relative;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  padding: 10px;
+}
+.tooltip {
+  position: fixed;
+  pointer-events: none;
+  z-index: 100;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 12px;
+  font-family: var(--mono);
+  box-shadow: var(--shadow);
+  display: none;
+  max-width: 360px;
+}
+.svg-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; }
+.svg-card svg { width: 100%; height: auto; display: block; }
+.slider-group { display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; }
+.slider-group input[type="range"] { width: 140px; }
+.note-list { margin: 0; padding-left: 18px; }
+.note-list li { margin-bottom: 4px; }
+.footer { text-align: center; font-size: 11.5px; color: var(--muted); margin-top: 24px; }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <h1>T&lt;/title&gt;&lt;script&gt;document.title=&#39;PWN4&#39;&lt;/script&gt;&lt;!--  ]]&gt;&quot;&#39;\ &lt;img src=x onerror=alert(5)&gt;</h1>
+    <div class="sub">inj.txt · mH = 120</div>
+  </div>
+  <div class="actions">
+    <button class="btn" id="global-blind-toggle">Re-blind Data</button>
+    <button class="btn" id="download-json">Download JSON</button>
+    <button class="btn" id="theme-toggle">Dark Theme</button>
+  </div>
+</header>
+<main class="container">
+  <nav class="tabs"><button class="tab-btn active" data-tab="overview">Overview</button><button class="tab-btn" data-tab="datacard">Datacard</button><button class="tab-btn" data-tab="fit">Fit &amp; Covariance</button><button class="tab-btn" data-tab="pulls">Pulls &amp; Impacts</button><button class="tab-btn" data-tab="scans">Scans &amp; Envelope</button><button class="tab-btn" data-tab="stats">Limits &amp; GoF</button></nav>
+  <section class="panel active" id="panel-overview"></section>
+  <section class="panel" id="panel-datacard"></section>
+  <section class="panel" id="panel-fit"></section>
+  <section class="panel" id="panel-pulls"></section>
+  <section class="panel" id="panel-scans"></section>
+  <section class="panel" id="panel-stats"></section>
+  <section class="panel" id="panel-plots"><div class="svg-grid"></div></section>
+  <div class="footer">Generated offline by combine-fit &middot; zero external dependencies</div>
+</main>
+<div class="tooltip" id="cf-tooltip"></div>
+<script>
+const REPORT = {"format":"combine_fit_html_report_v1","title":"T\u003c/title\u003e\u003cscript\u003edocument.title='PWN4'\u003c/script\u003e\u003c!--\u2028\u2029]]\u003e\"'\\ \u003cimg src=x onerror=alert(5)\u003e","subtitle":"inj.txt · mH = 120","blind":false,"notes":[],"datacard":{"title":"T\u003c/title\u003e\u003cscript\u003edocument.title='PWN4'\u003c/script\u003e\u003c!--\u2028\u2029]]\u003e\"'\\ \u003cimg src=x onerror=alert(5)\u003e","path":"inj.txt","blind":false,"kpis":{"n_channels":2,"n_processes":2,"n_signals":1,"n_backgrounds":1,"n_cells":4,"total_observation":17.0,"total_background":14.0,"total_signal":3.0,"n_lnn":2,"n_lnu":0,"n_shape":0,"n_gmn":0,"n_rate_params":0,"n_params":0,"n_auto_mc_stats":0,"n_constrs":0,"n_discretes":0,"n_asymmetric_systs":0,"n_large_systs":0},"processes":["sig\u003cimg/src=x/onerror=document.documentElement.setAttribute('data-pwn','P2')\u003e","bkg]]\u003e\u0026amp;"],"process_is_signal":[true,false],"channels":[{"name":"ch\u003c/script\u003e\u003cscript\u003edocument.title='PWN1'\u003c/script\u003e","observation":10.0,"rates":[2.0,8.0],"total_signal":2.0,"total_background":8.0,"total_expected":10.0,"auto_mc_stats":null},{"name":"b2\u003c!--\"'\\","observation":7.0,"rates":[1.0,6.0],"total_signal":1.0,"total_background":6.0,"total_expected":7.0,"auto_mc_stats":null}],"cells":[{"index":0,"bin":"ch\u003c/script\u003e\u003cscript\u003edocument.title='PWN1'\u003c/script\u003e","process":"sig\u003cimg/src=x/onerror=document.documentElement.setAttribute('data-pwn','P2')\u003e","is_signal":true,"rate":2.0},{"index":1,"bin":"ch\u003c/script\u003e\u003cscript\u003edocument.title='PWN1'\u003c/script\u003e","process":"bkg]]\u003e\u0026amp;","is_signal":false,"rate":8.0},{"index":2,"bin":"b2\u003c!--\"'\\","process":"sig\u003cimg/src=x/onerror=document.documentElement.setAttribute('data-pwn','P2')\u003e","is_signal":true,"rate":1.0},{"index":3,"bin":"b2\u003c!--\"'\\","process":"bkg]]\u003e\u0026amp;","is_signal":false,"rate":6.0}],"systematics":[{"name":"n\u003csvg/onload=document.documentElement.setAttribute('data-pwn3','P3')\u003e","kind":"lnN","n_cells":4,"max_dev":0.10000000000000009,"asymmetric":false,"large":false,"groups":["grp\u003cscript\u003ex\u003c/script\u003e"],"entries":{"0":{"display":"1.1","kappa_down":0.9090909090909091,"kappa_up":1.1,"dev":0.10000000000000009,"asymmetric":false,"large":false},"1":{"display":"1.05","kappa_down":0.9523809523809523,"kappa_up":1.05,"dev":0.050000000000000044,"asymmetric":false,"large":false},"2":{"display":"1.1","kappa_down":0.9090909090909091,"kappa_up":1.1,"dev":0.10000000000000009,"asymmetric":false,"large":false},"3":{"display":"1.05","kappa_down":0.9523809523809523,"kappa_up":1.05,"dev":0.050000000000000044,"asymmetric":false,"large":false}}},{"name":"javascript:alert(1)","kind":"lnN","n_cells":2,"max_dev":0.19999999999999996,"asymmetric":false,"large":false,"groups":["grp\u003cscript\u003ex\u003c/script\u003e"],"entries":{"1":{"display":"1.2","kappa_down":0.8333333333333334,"kappa_up":1.2,"dev":0.19999999999999996,"asymmetric":false,"large":false},"3":{"display":"1.2","kappa_down":0.8333333333333334,"kappa_up":1.2,"dev":0.19999999999999996,"asymmetric":false,"large":false}}}],"param_constraints":[],"groups":[{"name":"grp\u003cscript\u003ex\u003c/script\u003e","members":["n\u003csvg/onload=document.documentElement.setAttribute('data-pwn3','P3')\u003e","javascript:alert(1)"]}],"model":{"n_params":3,"n_free":3,"n_constant":0,"n_constraints":2,"n_poisson":0,"n_bb_bins":0,"n_templates":0,"pois":["r"],"prefit_nll":-19.647221973327653,"warnings":[]}},"fit":{"nll":-19.647221973327653,"edm":0.0,"converged":true,"message":"converged","seconds":0.009597917,"n_free":3,"at_bound":[],"warnings":[],"params":[{"index":0,"name":"n\u003csvg/onload=document.documentElement.setAttribute('data-pwn3','P3')\u003e","value":0.0,"error":0.9995061298589442,"at_bound":false},{"index":1,"name":"javascript:alert(1)","value":0.0,"error":0.9930813403210444,"at_bound":false},{"index":2,"name":"r","value":1.0,"error":1.6160662055013137,"at_bound":false}],"weakest_eigenvalues":[{"eigenvalue":0.33445220615581667,"components":[{"name":"r","weight":0.91719367905589},{"name":"javascript:alert(1)","weight":-0.3717388062130561},{"name":"n\u003csvg/onload=document.documentElement.setAttribute('data-pwn3','P3')\u003e","weight":-0.14340855990913945}]},{"eigenvalue":1.0001602345758103,"components":[{"name":"n\u003csvg/onload=document.documentElement.setAttribute('data-pwn3','P3')\u003e","weight":0.9344070643746646},{"name":"javascript:alert(1)","weight":-0.3562028102873046},{"name":"r","weight":0.0017308928759660058}]},{"eigenvalue":1.64720382946903,"components":[{"name":"javascript:alert(1)","weight":0.8572804779643117},{"name":"r","weight":0.39843789868657475},{"name":"n\u003csvg/onload=document.documentElement.setAttribute('data-pwn3','P3')\u003e","weight":0.3260635260060657}]}],"covariance":{"title":"Post-Fit Covariance","n_params":3,"names":["n\u003csvg/onload=document.documentElement.setAttribute('data-pwn3','P3')\u003e","javascript:alert(1)","r"],"sigmas":[0.9995061298589442,0.9930813403210444,1.6160662055013137],"covariance":[[0.9990125036256046,-0.0036901264701867846,-0.31279241520923223],[-0.0036901264701867846,0.9862105484938422,-0.8126986331989076],[-0.31279241520923223,-0.8126986331989076,2.6116699805634145]],"correlation":[[1.0,-0.003717671115206575,-0.19364736995818532],[-0.003717671115206575,1.0,-0.5063905110082932],[-0.19364736995818532,-0.5063905110082932,1.0]],"pairs":[{"i":1,"j":2,"param_i":"javascript:alert(1)","param_j":"r","corr":-0.5063905110082932,"abs_corr":0.5063905110082932,"cov":-0.8126986331989076},{"i":0,"j":2,"param_i":"n\u003csvg/onload=document.documentElement.setAttribute('data-pwn3','P3')\u003e","param_j":"r","corr":-0.19364736995818532,"abs_corr":0.19364736995818532,"cov":-0.31279241520923223},{"i":0,"j":1,"param_i":"n\u003csvg/onload=document.documentElement.setAttribute('data-pwn3','P3')\u003e","param_j":"javascript:alert(1)","corr":-0.003717671115206575,"abs_corr":0.003717671115206575,"cov":-0.0036901264701867846}],"params":[{"index":0,"name":"n\u003csvg/onload=document.documentElement.setAttribute('data-pwn3','P3')\u003e","variance":0.9990125036256046,"sigma":0.9995061298589442},{"index":1,"name":"javascript:alert(1)","variance":0.9862105484938422,"sigma":0.9930813403210444},{"index":2,"name":"r","variance":2.6116699805634145,"sigma":1.6160662055013137}],"kpis":{"n_params":3,"n_pairs":3,"max_abs_corr":0.5063905110082932,"n_pairs_ge_05":1,"n_pairs_ge_08":0,"min_variance":0.9862105484938422}}},"pulls_impacts":{"poi":"r","poi_fit":[0.0,1.0,2.7204518227560217],"has_exact_impacts":true,"has_pulls":true,"rows":[{"name":"javascript:alert(1)","constrained":true,"groups":["grp\u003cscript\u003ex\u003c/script\u003e"],"prefit":[-1.0,0.0,1.0],"fit":[-0.994120457627965,0.0,0.9918463047395909],"pull":0.0,"constraint":0.9929833811837779,"impact_lo":0.7527660845263657,"impact_hi":-0.89123221131911,"impact":0.89123221131911,"poi_at_lo":1.7527660845263657,"poi_hat":1.0,"poi_at_hi":0.10876778868089004,"value":0.0,"err_lo":0.9930813403210444,"err_hi":0.9930813403210444,"diff_pull":0.0,"unconst_pull":0.0,"compat_pull":0.0,"compat_data_only_val":0.0,"compat_data_only_err":8.456902541972513,"rho_poi":-0.5063905110082932,"approx_impact":-0.8183605916270437},{"name":"n\u003csvg/onload=document.documentElement.setAttribute('data-pwn3','P3')\u003e","constrained":true,"groups":["grp\u003cscript\u003ex\u003c/script\u003e"],"prefit":[-1.0,0.0,1.0],"fit":[-0.9995270728319227,0.0,0.9994842245892616],"pull":0.0,"constraint":0.9995056487105921,"impact_lo":0.3342315113014296,"impact_hi":-0.293137405924055,"impact":0.3342315113014296,"poi_at_lo":1.3342315113014296,"poi_hat":1.0,"poi_at_hi":0.706862594075945,"value":0.0,"err_lo":0.9995061298589442,"err_hi":0.9995061298589442,"diff_pull":null,"unconst_pull":0.0,"compat_pull":null,"compat_data_only_val":null,"compat_data_only_err":null,"rho_poi":-0.19364736995818532,"approx_impact":-0.31294697037363367}]},"scans":{"series":[{"label":"Total","poi_name":"r","points":[[0.0,0.40875740384275616],[0.21000689640638684,0.25182920146544774],[0.4200137928127737,0.1339296947797024],[0.6300206892191605,0.053751730572862755],[0.8400275856255474,0.009907460619807296],[1.0500344820319343,0.0009552285340390654],[1.260041378438321,0.02542336489653252],[1.470048274844708,0.08183063731340923],[1.6800551712510947,0.16870334123927933],[1.8900620676574817,0.28458918995571736],[2.1000689640638686,0.42806827382033674],[2.3100758604702554,0.5977614202504924],[2.520082756876642,0.792336308776342],[2.730089653283029,1.0105116911909207],[2.940096549689416,1.2510600449532774],[3.150103446095803,1.51280895610617],[3.3601103425021894,1.7946414915822118],[3.5701172389085762,2.0954957836785724],[3.7801241353149635,2.4143640140881715],[3.9901310317213503,2.7502909525603627],[4.200137928127737,3.102372176675857],[4.410144824534124,3.469752074526312],[4.620151720940511,3.8516217111542232],[4.830158617346897,4.2472166221293435],[5.040165513753284,4.655814583230068]],"interval_68":null,"interval_95":null}],"envelope":null},"limits":{"expected":{"exp-2":{"quantile":0.025,"value":1.7430629036933425},"exp-1":{"quantile":0.16,"value":2.3733140869281883},"exp0":{"quantile":0.5,"value":3.4187269649712833},"exp+1":{"quantile":0.84,"value":5.033799027313199},"exp+2":{"quantile":0.975,"value":7.193912442277222}},"observed":4.280268998632539},"significance":{"significance":0.639341382864238,"q0":0.40875740384275616,"best_r":1.0,"pvalue":0.2613004363824366,"uncapped":false,"null_signal":0.0},"gof":null,"n_svg_plots":0};
+
+function esc(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+function fmt(v, d) {
+  if (v === null || v === undefined || Number.isNaN(v)) return "-";
+  const n = Number(v);
+  if (!Number.isFinite(n)) return "-";
+  if (d !== undefined) return n.toFixed(d);
+  if (Math.abs(n) >= 1e5 || (Math.abs(n) > 0 && Math.abs(n) < 1e-3)) return n.toExponential(3);
+  return Number(n.toPrecision(5)).toString();
+}
+function downloadText(filename, content, mime) {
+  const blob = new Blob([content], { type: mime || "application/json;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(function() { document.body.removeChild(a); URL.revokeObjectURL(url); }, 100);
+}
+function toggleTheme() {
+  const root = document.documentElement;
+  const cur = root.getAttribute("data-theme") || "light";
+  const next = cur === "dark" ? "light" : "dark";
+  root.setAttribute("data-theme", next);
+  const btn = document.getElementById("theme-toggle");
+  if (btn) btn.textContent = next === "dark" ? "Light Theme" : "Dark Theme";
+  document.dispatchEvent(new CustomEvent("cf-theme-change", { detail: next }));
+}
+function corrColor(rho) {
+  if (rho === null || rho === undefined || !Number.isFinite(rho)) return "rgb(140,140,140)";
+  const v = Math.max(-1, Math.min(1, rho));
+  const dark = (document.documentElement.getAttribute("data-theme") || "light") === "dark";
+  const mid = dark ? 28 : 248;
+  if (v >= 0) {
+    const r = Math.round(mid + (214 - mid) * v);
+    const g = Math.round(mid + (48 - mid) * v);
+    const b = Math.round(mid + (49 - mid) * v);
+    return "rgb(" + r + "," + g + "," + b + ")";
+  } else {
+    const t = -v;
+    const r = Math.round(mid + (36 - mid) * t);
+    const g = Math.round(mid + (113 - mid) * t);
+    const b = Math.round(mid + (218 - mid) * t);
+    return "rgb(" + r + "," + g + "," + b + ")";
+  }
+}
+function renderDatacardWidget(mountId, data, state) {
+  const root = document.getElementById(mountId);
+  if (!root || !data) return;
+  const k = data.kpis;
+  const revealed = !!state.unblinded;
+  const obsDisplay = revealed ? fmt(k.total_observation, 1) : "BLINDED";
+  let html = "";
+  html += '<div class="kpi-grid">';
+  html += '<div class="kpi"><div class="label">Channels</div><div class="val">' + esc(k.n_channels) + '</div><div class="hint">' + esc(k.n_cells) + ' (bin, proc) cells</div></div>';
+  html += '<div class="kpi"><div class="label">Processes</div><div class="val">' + esc(k.n_processes) + '</div><div class="hint">' + esc(k.n_signals) + ' sig / ' + esc(k.n_backgrounds) + ' bkg</div></div>';
+  html += '<div class="kpi"><div class="label">Total Observed</div><div class="val">' + esc(obsDisplay) + '</div><div class="hint">' + (revealed ? 'unblinded' : 'blind-by-default') + '</div></div>';
+  html += '<div class="kpi"><div class="label">Expected Bkg / Sig</div><div class="val">' + esc(fmt(k.total_background, 2)) + '</div><div class="hint">signal: ' + esc(fmt(k.total_signal, 2)) + '</div></div>';
+  html += '<div class="kpi"><div class="label">Systematics</div><div class="val">' + esc(data.systematics.length) + '</div><div class="hint">' + esc(k.n_lnn) + ' lnN · ' + esc(k.n_shape) + ' shape · ' + esc(k.n_gmn) + ' gmN · ' + esc(k.n_rate_params) + ' rateP</div></div>';
+  html += '<div class="kpi"><div class="label">Flags</div><div class="val">' + esc(k.n_asymmetric_systs) + ' / ' + esc(k.n_large_systs) + '</div><div class="hint">asym / large (&ge;20%) lnN · ' + esc(k.n_auto_mc_stats) + ' autoMC</div></div>';
+  html += '</div>';
+
+  if (data.model) {
+    const m = data.model;
+    html += '<div class="card"><h2>Compiled Model Summary <span class="pill">' + esc((m.pois || []).join(", ")) + '</span></h2>';
+    html += '<div class="controls">';
+    html += '<span class="pill">Params: ' + esc(m.n_params) + ' (' + esc(m.n_free) + ' free)</span>';
+    html += '<span class="pill">Constraints: ' + esc(m.n_constraints) + ' Gauss · ' + esc(m.n_poisson) + ' Pois</span>';
+    html += '<span class="pill">BB-lite bins: ' + esc(m.n_bb_bins) + '</span>';
+    html += '<span class="pill">Pre-fit NLL: ' + esc(fmt(m.prefit_nll, 4)) + '</span>';
+    html += '</div>';
+    if (m.warnings && m.warnings.length) {
+      html += '<ul class="note-list">' + m.warnings.map(function(w) { return '<li>' + esc(w) + '</li>'; }).join("") + '</ul>';
+    }
+    html += '</div>';
+  }
+
+  // Channel x Process Yield Matrix
+  const chQuery = (state.chSearch || "").toLowerCase();
+  const filteredCh = data.channels.filter(function(ch) {
+    return !chQuery || ch.name.toLowerCase().indexOf(chQuery) !== -1;
+  });
+  html += '<div class="card"><h2>Channel &times; Process Yield Matrix <span class="pill">' + filteredCh.length + ' / ' + data.channels.length + ' channels</span></h2>';
+  html += '<div class="controls">';
+  html += '<input class="input" id="' + esc(mountId) + '-ch-search" placeholder="Filter channels..." value="' + esc(state.chSearch || "") + '">';
+  html += '<button class="btn ' + (revealed ? 'warn' : '') + '" id="' + esc(mountId) + '-blind-btn">' + (revealed ? 'Re-blind Observed Data' : 'Reveal Observed Data') + '</button>';
+  html += '</div>';
+  html += '<div class="table-wrap"><table><thead><tr><th>Channel</th><th class="num">Observed</th>';
+  data.processes.forEach(function(p, idx) {
+    const isSig = data.process_is_signal[idx];
+    html += '<th class="num">' + esc(p) + (isSig ? ' <span class="pill sig">sig</span>' : '') + '</th>';
+  });
+  html += '<th class="num">Total Bkg</th><th class="num">Total Sig</th><th class="num">S/&radic;B</th><th>autoMCStats</th></tr></thead><tbody>';
+  filteredCh.forEach(function(ch) {
+    const sOverSqrtB = ch.total_background > 0 ? ch.total_signal / Math.sqrt(ch.total_background) : null;
+    const amc = ch.auto_mc_stats;
+    const amcBadge = amc && amc.active ? '<span class="pill good">thr=' + esc(fmt(amc.threshold, 1)) + '</span>' : '<span class="cell-muted">-</span>';
+    html += '<tr><td><strong>' + esc(ch.name) + '</strong></td>';
+    html += '<td class="num">' + (revealed ? esc(fmt(ch.observation, 2)) : '<span class="pill">BLIND</span>') + '</td>';
+    ch.rates.forEach(function(r) {
+      html += '<td class="num">' + (r === null ? '<span class="cell-muted">-</span>' : esc(fmt(r, 3))) + '</td>';
+    });
+    html += '<td class="num">' + esc(fmt(ch.total_background, 3)) + '</td>';
+    html += '<td class="num">' + esc(fmt(ch.total_signal, 3)) + '</td>';
+    html += '<td class="num">' + (sOverSqrtB === null ? '-' : esc(fmt(sOverSqrtB, 3))) + '</td>';
+    html += '<td>' + amcBadge + '</td></tr>';
+  });
+  html += '</tbody></table></div></div>';
+
+  // Systematic Effect Matrix
+  const sQuery = (state.systSearch || "").toLowerCase();
+  const sFilter = state.systFilter || "ALL";
+  const filteredSysts = data.systematics.filter(function(s) {
+    if (sQuery && s.name.toLowerCase().indexOf(sQuery) === -1 && s.kind.toLowerCase().indexOf(sQuery) === -1) return false;
+    if (sFilter === "ALL") return true;
+    if (sFilter === "ASYM") return !!s.asymmetric;
+    if (sFilter === "LARGE") return !!s.large;
+    if (sFilter === "SHAPE") return s.kind.indexOf("shape") === 0;
+    return s.kind === sFilter;
+  });
+
+  const filters = [
+    ["ALL", "All"], ["lnN", "lnN"], ["lnU", "lnU"], ["SHAPE", "shape*"],
+    ["gmN", "gmN"], ["rateParam", "rateParam"], ["autoMCStats", "autoMCStats"],
+    ["ASYM", "Asymmetric"], ["LARGE", "Large >=20%"]
+  ];
+  html += '<div class="card"><h2>Systematic Effect Matrix <span class="pill">' + filteredSysts.length + ' / ' + data.systematics.length + ' rows</span></h2>';
+  html += '<div class="controls">';
+  html += '<input class="input" id="' + esc(mountId) + '-syst-search" placeholder="Search systematics (name or type)..." value="' + esc(state.systSearch || "") + '">';
+  filters.forEach(function(f) {
+    html += '<button class="btn ' + (sFilter === f[0] ? 'active' : '') + '" data-sfilter="' + esc(f[0]) + '">' + esc(f[1]) + '</button>';
+  });
+  html += '</div>';
+  html += '<div class="table-wrap"><table><thead><tr><th>Systematic</th><th>Type</th><th class="num">Cells</th><th class="num">Max |&delta;|</th>';
+  data.cells.forEach(function(c) {
+    html += '<th class="num">' + esc(c.bin) + '<br><span style="font-weight:400;color:var(--muted)">' + esc(c.process) + '</span></th>';
+  });
+  html += '</tr></thead><tbody>';
+  filteredSysts.forEach(function(s) {
+    let flags = "";
+    if (s.asymmetric) flags += ' <span class="pill warn">asym</span>';
+    if (s.large) flags += ' <span class="pill bad">&ge;20%</span>';
+    html += '<tr><td><strong>' + esc(s.name) + '</strong>' + flags + '</td>';
+    html += '<td><span class="pill">' + esc(s.kind) + '</span></td>';
+    html += '<td class="num">' + esc(s.n_cells) + '</td>';
+    html += '<td class="num">' + (s.max_dev === null ? '-' : esc((s.max_dev * 100).toFixed(1) + '%')) + '</td>';
+    data.cells.forEach(function(c) {
+      const e = s.entries[String(c.index)];
+      if (!e) {
+        html += '<td class="cell-muted">-</td>';
+      } else {
+        let cls = "num";
+        if (e.large) cls += " cell-large";
+        else if (e.asymmetric) cls += " cell-asym";
+        else if (s.kind.indexOf("shape") === 0 || s.kind === "rateParam" || s.kind === "autoMCStats") cls += " cell-shape";
+        html += '<td class="' + cls + '">' + esc(e.display) + '</td>';
+      }
+    });
+    html += '</tr>';
+  });
+  html += '</tbody></table></div></div>';
+
+  root.innerHTML = html;
+
+  const chInput = document.getElementById(mountId + "-ch-search");
+  if (chInput) {
+    chInput.oninput = function(ev) {
+      state.chSearch = ev.target.value;
+      renderDatacardWidget(mountId, data, state);
+      const el = document.getElementById(mountId + "-ch-search");
+      if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+    };
+  }
+  const blindBtn = document.getElementById(mountId + "-blind-btn");
+  if (blindBtn) {
+    blindBtn.onclick = function() {
+      state.unblinded = !state.unblinded;
+      renderDatacardWidget(mountId, data, state);
+    };
+  }
+  const sInput = document.getElementById(mountId + "-syst-search");
+  if (sInput) {
+    sInput.oninput = function(ev) {
+      state.systSearch = ev.target.value;
+      renderDatacardWidget(mountId, data, state);
+      const el = document.getElementById(mountId + "-syst-search");
+      if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+    };
+  }
+  root.querySelectorAll("[data-sfilter]").forEach(function(btn) {
+    btn.onclick = function() {
+      state.systFilter = btn.getAttribute("data-sfilter");
+      renderDatacardWidget(mountId, data, state);
+    };
+  });
+}
+
+function renderCovarianceWidget(mountId, data, state) {
+  const root = document.getElementById(mountId);
+  if (!root || !data) return;
+  const thr = state.threshold !== undefined ? state.threshold : 0.0;
+  const query = (state.search || "").toLowerCase();
+  const mode = state.mode || "corr";
+  const sortKey = state.sortKey || "abs_corr";
+  const sortAsc = !!state.sortAsc;
+
+  const activeIdx = [];
+  for (let i = 0; i < data.names.length; i++) {
+    if (!query || data.names[i].toLowerCase().indexOf(query) !== -1) activeIdx.push(i);
+  }
+  const filteredPairs = data.pairs.filter(function(p) {
+    if (Math.abs(p.corr) < thr) return false;
+    if (!query) return true;
+    return p.param_i.toLowerCase().indexOf(query) !== -1 || p.param_j.toLowerCase().indexOf(query) !== -1;
+  });
+  filteredPairs.sort(function(a, b) {
+    let cmp = 0;
+    if (sortKey === "param_i") cmp = a.param_i.localeCompare(b.param_i);
+    else if (sortKey === "param_j") cmp = a.param_j.localeCompare(b.param_j);
+    else if (sortKey === "corr") cmp = a.corr - b.corr;
+    else if (sortKey === "cov") cmp = a.cov - b.cov;
+    else cmp = a.abs_corr - b.abs_corr;
+    return sortAsc ? cmp : -cmp;
+  });
+
+  const k = data.kpis;
+  let html = "";
+  html += '<div class="kpi-grid">';
+  html += '<div class="kpi"><div class="label">Parameters</div><div class="val">' + esc(k.n_params) + '</div><div class="hint">' + esc(activeIdx.length) + ' shown</div></div>';
+  html += '<div class="kpi"><div class="label">Max Off-Diag |&rho;|</div><div class="val">' + esc(fmt(k.max_abs_corr, 3)) + '</div><div class="hint">' + esc(k.n_pairs) + ' unique pairs</div></div>';
+  html += '<div class="kpi"><div class="label">Strong Pairs (|&rho;|&ge;0.5)</div><div class="val">' + esc(k.n_pairs_ge_05) + '</div><div class="hint">&ge;0.8: ' + esc(k.n_pairs_ge_08) + '</div></div>';
+  html += '<div class="kpi"><div class="label">Min Variance</div><div class="val">' + esc(fmt(k.min_variance)) + '</div><div class="hint">diagonal C<sub>ii</sub></div></div>';
+  html += '</div>';
+
+  html += '<div class="card"><h2>Correlation &amp; Covariance Matrix Explorer</h2>';
+  html += '<div class="controls">';
+  html += '<input class="input" id="' + esc(mountId) + '-search" placeholder="Filter parameters..." value="' + esc(state.search || "") + '">';
+  html += '<label class="slider-group">|&rho;| &ge; <input type="range" id="' + esc(mountId) + '-thr" min="0" max="0.99" step="0.01" value="' + esc(thr.toFixed(2)) + '"><span class="pill" id="' + esc(mountId) + '-thr-val">' + esc(thr.toFixed(2)) + '</span></label>';
+  html += '<button class="btn ' + (mode === "corr" ? "active" : "") + '" id="' + esc(mountId) + '-mode-corr">Correlation (&rho;)</button>';
+  html += '<button class="btn ' + (mode === "cov" ? "active" : "") + '" id="' + esc(mountId) + '-mode-cov">Covariance (C)</button>';
+  html += '</div>';
+
+  html += '<div class="heatmap-layout">';
+  html += '<div class="canvas-box"><canvas id="' + esc(mountId) + '-canvas"></canvas><div style="margin-top:6px;font-size:11.5px;color:var(--muted)">Hover cells for exact (&rho;, cov, &sigma;). Blue = &minus;1, neutral = 0, red = +1.</div></div>';
+
+  html += '<div>';
+  html += '<div style="margin-bottom:8px;font-weight:700;font-size:13px">Top Correlated Pairs <span class="pill">' + filteredPairs.length + '</span></div>';
+  html += '<div class="table-wrap" style="max-height:460px"><table><thead><tr>';
+  html += '<th data-csort="param_i">Param i</th><th data-csort="param_j">Param j</th><th class="num" data-csort="corr">&rho;</th><th data-csort="abs_corr">Bar</th><th class="num" data-csort="cov">Cov</th>';
+  html += '</tr></thead><tbody>';
+  filteredPairs.slice(0, 250).forEach(function(p) {
+    const w = Math.round(Math.min(1, Math.abs(p.corr)) * 45);
+    const barX = p.corr >= 0 ? 50 : 50 - w;
+    const barFill = p.corr >= 0 ? "#d63031" : "#2471da";
+    const svg = '<svg width="100" height="12" viewBox="0 0 100 12"><line x1="50" y1="0" x2="50" y2="12" stroke="currentColor" stroke-opacity="0.3"/><rect x="' + barX + '" y="2" width="' + w + '" height="8" rx="2" fill="' + barFill + '"/></svg>';
+    html += '<tr><td>' + esc(p.param_i) + '</td><td>' + esc(p.param_j) + '</td><td class="num">' + esc(fmt(p.corr, 4)) + '</td><td>' + svg + '</td><td class="num">' + esc(fmt(p.cov)) + '</td></tr>';
+  });
+  if (!filteredPairs.length) {
+    html += '<tr><td colspan="5" class="cell-muted">No pairs match filter &amp; threshold</td></tr>';
+  }
+  html += '</tbody></table></div></div></div></div>';
+
+  root.innerHTML = html;
+
+  // Draw HiDPI canvas heatmap
+  const canvas = document.getElementById(mountId + "-canvas");
+  if (canvas) {
+    const m = activeIdx.length;
+    const labelPad = Math.min(160, Math.max(70, m > 0 ? 115 : 40));
+    const cell = m <= 12 ? 32 : m <= 25 ? 22 : m <= 50 ? 14 : Math.max(5, Math.floor(520 / Math.max(1, m)));
+    const gridW = m * cell;
+    const width = labelPad + gridW + 24;
+    const height = labelPad + gridW + 24;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.max(1, Math.floor(width * dpr));
+    canvas.height = Math.max(1, Math.floor(height * dpr));
+    canvas.style.width = width + "px";
+    canvas.style.height = height + "px";
+    const ctx = canvas.getContext("2d");
+    if (ctx) {
+      ctx.scale(dpr, dpr);
+      const dark = (document.documentElement.getAttribute("data-theme") || "light") === "dark";
+      ctx.fillStyle = dark ? "#161f2b" : "#ffffff";
+      ctx.fillRect(0, 0, width, height);
+
+      let maxCov = 0;
+      if (mode === "cov") {
+        for (let r = 0; r < m; r++) {
+          for (let c = 0; c < m; c++) {
+            const v = Math.abs(data.covariance[activeIdx[r]][activeIdx[c]] || 0);
+            if (Number.isFinite(v) && v > maxCov) maxCov = v;
+          }
+        }
+      }
+
+      for (let r = 0; r < m; r++) {
+        const gi = activeIdx[r];
+        for (let c = 0; c < m; c++) {
+          const gj = activeIdx[c];
+          const rho = data.correlation[gi][gj];
+          const cov = data.covariance[gi][gj];
+          const pass = gi === gj || (rho !== null && Math.abs(rho) >= thr);
+          let valNorm = mode === "cov" ? (maxCov > 0 && cov !== null ? cov / maxCov : 0) : rho;
+          ctx.fillStyle = pass ? corrColor(valNorm) : (dark ? "#1d2838" : "#f1f4f9");
+          ctx.fillRect(labelPad + c * cell, labelPad + r * cell, cell - 0.5, cell - 0.5);
+          if (cell >= 24 && pass && rho !== null) {
+            ctx.fillStyle = Math.abs(valNorm || 0) > 0.55 ? "#ffffff" : (dark ? "#e6edf5" : "#1b2430");
+            ctx.font = "10px monospace";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText((mode === "cov" ? fmt(cov, 2) : rho.toFixed(2)), labelPad + c * cell + cell / 2, labelPad + r * cell + cell / 2);
+          }
+        }
+      }
+
+      if (cell >= 10) {
+        ctx.fillStyle = dark ? "#c9d6e5" : "#223042";
+        ctx.font = Math.min(11, Math.max(8, cell - 3)) + "px monospace";
+        for (let r = 0; r < m; r++) {
+          const lbl = data.names[activeIdx[r]].slice(0, 18);
+          ctx.textAlign = "right";
+          ctx.textBaseline = "middle";
+          ctx.fillText(lbl, labelPad - 6, labelPad + r * cell + cell / 2);
+          ctx.save();
+          ctx.translate(labelPad + r * cell + cell / 2, labelPad - 6);
+          ctx.rotate(-Math.PI / 3);
+          ctx.textAlign = "left";
+          ctx.fillText(lbl, 0, 0);
+          ctx.restore();
+        }
+      }
+
+      const tip = document.getElementById("cf-tooltip");
+      canvas.onmousemove = function(ev) {
+        if (!tip) return;
+        const rect = canvas.getBoundingClientRect();
+        const x = ev.clientX - rect.left - labelPad;
+        const y = ev.clientY - rect.top - labelPad;
+        const c = Math.floor(x / cell);
+        const r = Math.floor(y / cell);
+        if (r >= 0 && r < m && c >= 0 && c < m) {
+          const gi = activeIdx[r];
+          const gj = activeIdx[c];
+          tip.style.display = "block";
+          tip.style.left = (ev.clientX + 14) + "px";
+          tip.style.top = (ev.clientY + 14) + "px";
+          tip.innerHTML =
+            "<strong>" + esc(data.names[gi]) + "</strong> &times; <strong>" + esc(data.names[gj]) + "</strong><br>" +
+            "corr &rho; = " + esc(fmt(data.correlation[gi][gj], 5)) + "<br>" +
+            "cov C<sub>ij</sub> = " + esc(fmt(data.covariance[gi][gj])) + "<br>" +
+            "&sigma;<sub>i</sub> = " + esc(fmt(data.sigmas[gi])) + ", &sigma;<sub>j</sub> = " + esc(fmt(data.sigmas[gj]));
+        } else {
+          tip.style.display = "none";
+        }
+      };
+      canvas.onmouseleave = function() {
+        const tipEl = document.getElementById("cf-tooltip");
+        if (tipEl) tipEl.style.display = "none";
+      };
+    }
+  }
+
+  const sInput = document.getElementById(mountId + "-search");
+  if (sInput) {
+    sInput.oninput = function(ev) {
+      state.search = ev.target.value;
+      renderCovarianceWidget(mountId, data, state);
+      const el = document.getElementById(mountId + "-search");
+      if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+    };
+  }
+  const thrInput = document.getElementById(mountId + "-thr");
+  if (thrInput) {
+    thrInput.oninput = function(ev) {
+      state.threshold = parseFloat(ev.target.value) || 0;
+      renderCovarianceWidget(mountId, data, state);
+    };
+  }
+  const mCorr = document.getElementById(mountId + "-mode-corr");
+  if (mCorr) mCorr.onclick = function() { state.mode = "corr"; renderCovarianceWidget(mountId, data, state); };
+  const mCov = document.getElementById(mountId + "-mode-cov");
+  if (mCov) mCov.onclick = function() { state.mode = "cov"; renderCovarianceWidget(mountId, data, state); };
+  root.querySelectorAll("[data-csort]").forEach(function(th) {
+    th.onclick = function() {
+      const kName = th.getAttribute("data-csort");
+      if (state.sortKey === kName) state.sortAsc = !state.sortAsc;
+      else { state.sortKey = kName; state.sortAsc = (kName === "param_i" || kName === "param_j"); }
+      renderCovarianceWidget(mountId, data, state);
+    };
+  });
+}
+
+
+const rState = {
+  activeTab: "overview",
+  unblinded: !REPORT.blind,
+  dc: { unblinded: !REPORT.blind, chSearch: "", systSearch: "", systFilter: "ALL" },
+  cov: { threshold: 0.0, search: "", mode: "corr", sortKey: "abs_corr", sortAsc: false },
+  piSearch: "",
+  piSort: "impact",
+  piAsc: false,
+  fitSearch: ""
+};
+
+function renderOverview() {
+  const el = document.getElementById("panel-overview");
+  if (!el) return;
+  let html = '<div class="kpi-grid">';
+  if (REPORT.fit) {
+    const f = REPORT.fit;
+    const convBadge = f.converged ? '<span class="pill good">CONVERGED</span>' : '<span class="pill bad">NOT CONVERGED</span>';
+    html += '<div class="kpi"><div class="label">Fit Status</div><div class="val">' + convBadge + '</div><div class="hint">EDM = ' + esc(fmt(f.edm)) + ' · ' + esc(fmt(f.seconds, 2)) + 's</div></div>';
+    html += '<div class="kpi"><div class="label">Best-Fit NLL</div><div class="val">' + esc(fmt(f.nll, 4)) + '</div><div class="hint">' + esc(f.n_free) + ' free params</div></div>';
+  }
+  if (REPORT.pulls_impacts && REPORT.pulls_impacts.poi_fit) {
+    const pf = REPORT.pulls_impacts.poi_fit;
+    html += '<div class="kpi"><div class="label">POI (' + esc(REPORT.pulls_impacts.poi) + ')</div><div class="val">' + esc(fmt(pf[1], 3)) + '</div><div class="hint">[' + esc(fmt(pf[0], 3)) + ', ' + esc(fmt(pf[2], 3)) + ']</div></div>';
+  }
+  if (REPORT.limits) {
+    const exp0 = REPORT.limits.expected && REPORT.limits.expected.exp0 ? REPORT.limits.expected.exp0.value : null;
+    const obs = REPORT.limits.observed;
+    html += '<div class="kpi"><div class="label">Median Exp Limit</div><div class="val">' + esc(fmt(exp0, 3)) + '</div><div class="hint">Obs: ' + (rState.unblinded ? esc(fmt(obs, 3)) : 'BLINDED') + '</div></div>';
+  }
+  if (REPORT.significance) {
+    html += '<div class="kpi"><div class="label">Significance Z</div><div class="val">' + esc(fmt(REPORT.significance.significance, 3)) + '&sigma;</div><div class="hint">p<sub>0</sub> = ' + esc(fmt(REPORT.significance.pvalue)) + '</div></div>';
+  }
+  if (REPORT.gof) {
+    html += '<div class="kpi"><div class="label">GoF (' + esc(REPORT.gof.algo) + ')</div><div class="val">p = ' + esc(fmt(REPORT.gof.p_value, 3)) + '</div><div class="hint">t<sub>obs</sub> = ' + esc(fmt(REPORT.gof.obs, 2)) + ' (' + esc(REPORT.gof.n_toys) + ' toys)</div></div>';
+  }
+  if (REPORT.datacard) {
+    const k = REPORT.datacard.kpis;
+    html += '<div class="kpi"><div class="label">Datacard Scope</div><div class="val">' + esc(k.n_channels) + ' ch &times; ' + esc(k.n_processes) + ' pr</div><div class="hint">' + esc(REPORT.datacard.systematics.length) + ' systematics</div></div>';
+  }
+  html += '</div>';
+
+  if (REPORT.notes && REPORT.notes.length) {
+    html += '<div class="card"><h2>Pre-Approval Notes &amp; Checklist</h2><ul class="note-list">';
+    REPORT.notes.forEach(function(n) { html += '<li>' + esc(n) + '</li>'; });
+    html += '</ul></div>';
+  }
+  if (REPORT.fit && REPORT.fit.warnings && REPORT.fit.warnings.length) {
+    html += '<div class="card"><h2>Fit Warnings</h2><ul class="note-list">';
+    REPORT.fit.warnings.forEach(function(w) { html += '<li>' + esc(w) + '</li>'; });
+    html += '</ul></div>';
+  }
+  el.innerHTML = html;
+}
+
+function renderFitPanel() {
+  const el = document.getElementById("panel-fit");
+  if (!el || !REPORT.fit) return;
+  const f = REPORT.fit;
+  const q = (rState.fitSearch || "").toLowerCase();
+  const rows = f.params.filter(function(p) { return !q || p.name.toLowerCase().indexOf(q) !== -1; });
+  let html = '<div class="card"><h2>Post-Fit Parameters <span class="pill">' + rows.length + ' / ' + f.params.length + '</span></h2>';
+  html += '<div class="controls"><input class="input" id="fit-param-search" placeholder="Search parameters..." value="' + esc(rState.fitSearch || "") + '"></div>';
+  html += '<div class="table-wrap" style="max-height:360px"><table><thead><tr><th>Parameter</th><th class="num">Value</th><th class="num">&plusmn; Error</th><th>Status</th></tr></thead><tbody>';
+  rows.forEach(function(p) {
+    const st = p.at_bound ? '<span class="pill warn">at bound</span>' : '<span class="pill good">interior</span>';
+    html += '<tr><td><strong>' + esc(p.name) + '</strong></td><td class="num">' + esc(fmt(p.value, 4)) + '</td><td class="num">' + esc(fmt(p.error, 4)) + '</td><td>' + st + '</td></tr>';
+  });
+  html += '</tbody></table></div></div>';
+
+  if (f.weakest_eigenvalues && f.weakest_eigenvalues.length) {
+    html += '<div class="card"><h2>Weakest Hessian Directions</h2><div class="table-wrap"><table><thead><tr><th class="num">Eigenvalue</th><th>Dominant Components</th></tr></thead><tbody>';
+    f.weakest_eigenvalues.forEach(function(ev) {
+      const desc = ev.components.map(function(c) { return (c.weight >= 0 ? "+" : "") + fmt(c.weight, 2) + " " + c.name; }).join(", ");
+      html += '<tr><td class="num">' + esc(fmt(ev.eigenvalue)) + '</td><td style="font-family:var(--mono)">' + esc(desc) + '</td></tr>';
+    });
+    html += '</tbody></table></div></div>';
+  }
+  html += '<div id="report-cov-mount"></div>';
+  el.innerHTML = html;
+
+  const sEl = document.getElementById("fit-param-search");
+  if (sEl) {
+    sEl.oninput = function(ev) {
+      rState.fitSearch = ev.target.value;
+      renderFitPanel();
+      const inp = document.getElementById("fit-param-search");
+      if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+    };
+  }
+  if (f.covariance) {
+    renderCovarianceWidget("report-cov-mount", f.covariance, rState.cov);
+  }
+}
+
+function renderPullsImpacts() {
+  const el = document.getElementById("panel-pulls");
+  if (!el || !REPORT.pulls_impacts) return;
+  const pi = REPORT.pulls_impacts;
+  const q = (rState.piSearch || "").toLowerCase();
+  const rows = pi.rows.filter(function(r) {
+    if (!q) return true;
+    const gStr = (r.groups || []).join(" ").toLowerCase();
+    return r.name.toLowerCase().indexOf(q) !== -1 || gStr.indexOf(q) !== -1;
+  });
+  rows.sort(function(a, b) {
+    const val = function(x, k) {
+      if (k === "name") return x.name;
+      if (k === "pull") return Math.abs(x.pull == null ? -1 : x.pull);
+      if (k === "constraint") return x.constraint == null ? 999 : x.constraint;
+      return Math.abs(x.impact == null ? -1 : x.impact);
+    };
+    const av = val(a, rState.piSort), bv = val(b, rState.piSort);
+    let cmp = typeof av === "string" ? av.localeCompare(bv) : av - bv;
+    return rState.piAsc ? cmp : -cmp;
+  });
+
+  let maxImp = 0;
+  pi.rows.forEach(function(r) {
+    if (r.impact != null && Math.abs(r.impact) > maxImp) maxImp = Math.abs(r.impact);
+  });
+  if (maxImp <= 0) maxImp = 1;
+
+  let html = '<div class="card"><h2>Pulls &amp; Impacts on ' + esc(pi.poi) + ' <span class="pill">' + rows.length + ' / ' + pi.rows.length + '</span></h2>';
+  html += '<div class="controls">';
+  html += '<input class="input" id="pi-search" placeholder="Search nuisance or group..." value="' + esc(rState.piSearch || "") + '">';
+  html += '<button class="btn ' + (rState.piSort === "impact" ? "active" : "") + '" data-pisort="impact">Sort: |Impact|</button>';
+  html += '<button class="btn ' + (rState.piSort === "pull" ? "active" : "") + '" data-pisort="pull">Sort: |Pull|</button>';
+  html += '<button class="btn ' + (rState.piSort === "constraint" ? "active" : "") + '" data-pisort="constraint">Sort: Constraint</button>';
+  html += '<button class="btn ' + (rState.piSort === "name" ? "active" : "") + '" data-pisort="name">Sort: Name</button>';
+  html += '</div>';
+
+  html += '<div class="table-wrap"><table><thead><tr>';
+  html += '<th>Nuisance</th><th>Pull Whisker (&plusmn;2&sigma;)</th><th class="num">Pull</th><th class="num">&sigma;/&sigma;<sub>0</sub></th><th class="num">diffPull</th><th class="num">&Delta;' + esc(pi.poi) + ' (&minus;/&plus;)</th><th>Tornado Impact</th><th class="num">|Impact|</th>';
+  html += '</tr></thead><tbody>';
+
+  rows.forEach(function(r) {
+    // Inline SVG Pull Whisker (-2.5 to +2.5 sigma mapped to 0..120)
+    const mapX = function(z) { return 60 + Math.max(-2.4, Math.min(2.4, z)) * 22; };
+    let pullSvg = '<svg width="120" height="18" viewBox="0 0 120 18">';
+    pullSvg += '<rect x="16" y="2" width="88" height="14" fill="#e3a008" fill-opacity="0.16"/>';
+    pullSvg += '<rect x="38" y="2" width="44" height="14" fill="#17803d" fill-opacity="0.18"/>';
+    pullSvg += '<line x1="60" y1="0" x2="60" y2="18" stroke="currentColor" stroke-opacity="0.35" stroke-dasharray="2,2"/>';
+    if (r.pull !== null && r.pull !== undefined) {
+      const cx = mapX(r.pull);
+      const halfW = (r.constraint != null ? r.constraint : 1.0) * 22;
+      const x1 = Math.max(4, cx - halfW), x2 = Math.min(116, cx + halfW);
+      pullSvg += '<line x1="' + x1.toFixed(1) + '" y1="9" x2="' + x2.toFixed(1) + '" y2="9" stroke="currentColor" stroke-width="1.6"/>';
+      pullSvg += '<circle cx="' + cx.toFixed(1) + '" cy="9" r="3.2" fill="var(--accent)"/>';
+    }
+    pullSvg += '</svg>';
+
+    // Inline SVG Tornado Bar (center 70, range +/- 64)
+    const impLo = r.impact_lo != null ? r.impact_lo : 0;
+    const impHi = r.impact_hi != null ? r.impact_hi : 0;
+    const scale = 64 / maxImp;
+    const drawBar = function(val, color) {
+      const w = Math.abs(val) * scale;
+      const x = val >= 0 ? 70 : 70 - w;
+      return '<rect x="' + x.toFixed(1) + '" y="3" width="' + w.toFixed(1) + '" height="12" rx="2" fill="' + color + '" fill-opacity="0.82"/>';
+    };
+    let tornSvg = '<svg width="140" height="18" viewBox="0 0 140 18">';
+    tornSvg += '<line x1="70" y1="0" x2="70" y2="18" stroke="currentColor" stroke-opacity="0.35"/>';
+    tornSvg += drawBar(impLo, "#2471da") + drawBar(impHi, "#e05a2b");
+    tornSvg += '</svg>';
+
+    const grp = (r.groups && r.groups.length) ? ' <span class="pill">' + esc(r.groups.join(",")) + '</span>' : '';
+    const dStr = (r.impact_lo != null || r.impact_hi != null)
+      ? (fmt(r.impact_lo, 4) + " / " + fmt(r.impact_hi, 4))
+      : "-";
+    html += '<tr><td><strong>' + esc(r.name) + '</strong>' + grp + '</td>';
+    html += '<td>' + pullSvg + '</td>';
+    html += '<td class="num">' + esc(fmt(r.pull, 3)) + '</td>';
+    html += '<td class="num">' + esc(fmt(r.constraint, 3)) + '</td>';
+    html += '<td class="num">' + esc(fmt(r.diff_pull, 3)) + '</td>';
+    html += '<td class="num">' + esc(dStr) + '</td>';
+    html += '<td>' + tornSvg + '</td>';
+    html += '<td class="num"><strong>' + esc(fmt(r.impact, 4)) + '</strong></td></tr>';
+  });
+  html += '</tbody></table></div></div>';
+  el.innerHTML = html;
+
+  const sEl = document.getElementById("pi-search");
+  if (sEl) {
+    sEl.oninput = function(ev) {
+      rState.piSearch = ev.target.value;
+      renderPullsImpacts();
+      const inp = document.getElementById("pi-search");
+      if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+    };
+  }
+  el.querySelectorAll("[data-pisort]").forEach(function(btn) {
+    btn.onclick = function() {
+      const k = btn.getAttribute("data-pisort");
+      if (rState.piSort === k) rState.piAsc = !rState.piAsc;
+      else { rState.piSort = k; rState.piAsc = (k === "name" || k === "constraint"); }
+      renderPullsImpacts();
+    };
+  });
+}
+
+function renderScansPanel() {
+  const el = document.getElementById("panel-scans");
+  if (!el || !REPORT.scans) return;
+  const curves = [];
+  (REPORT.scans.series || []).forEach(function(s) {
+    curves.push({ label: s.label, poi: s.poi_name, pts: s.points, dash: "" });
+  });
+  if (REPORT.scans.envelope) {
+    const env = REPORT.scans.envelope;
+    curves.push({
+      label: "Discrete Envelope (" + env.poi + ")",
+      poi: env.poi,
+      pts: env.points.filter(function(p) { return p.poi_val != null && p.delta_2nll != null; }).map(function(p) { return [p.poi_val, p.delta_2nll]; }),
+      dash: ""
+    });
+    curves.push({
+      label: "Laplace-BMA",
+      poi: env.poi,
+      pts: env.points.filter(function(p) { return p.poi_val != null && p.bma_delta_2nll != null; }).map(function(p) { return [p.poi_val, p.bma_delta_2nll]; }),
+      dash: "5,3"
+    });
+  }
+
+  let xmin = Infinity, xmax = -Infinity, ymax = 5.0;
+  curves.forEach(function(c) {
+    c.pts.forEach(function(pt) {
+      if (pt[0] < xmin) xmin = pt[0];
+      if (pt[0] > xmax) xmax = pt[0];
+      if (pt[1] > ymax && pt[1] <= 25) ymax = pt[1];
+    });
+  });
+  if (!Number.isFinite(xmin) || xmax <= xmin) { xmin = 0; xmax = 1; }
+  ymax = Math.max(4.5, Math.min(25, ymax * 1.1));
+
+  const W = 720, H = 300, padL = 54, padR = 24, padT = 20, padB = 36;
+  const sx = function(x) { return padL + (x - xmin) / (xmax - xmin) * (W - padL - padR); };
+  const sy = function(y) { return H - padB - Math.min(y, ymax) / ymax * (H - padT - padB); };
+  const colors = ["#1d5fd6", "#d63031", "#17803d", "#b45309", "#7c3aed"];
+
+  let svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" style="max-width:780px;width:100%;height:auto">';
+  svg += '<rect x="' + padL + '" y="' + padT + '" width="' + (W - padL - padR) + '" height="' + (H - padT - padB) + '" fill="none" stroke="currentColor" stroke-opacity="0.25"/>';
+  [1.0, 3.8415].forEach(function(lvl, i) {
+    const yy = sy(lvl);
+    svg += '<line x1="' + padL + '" y1="' + yy.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + yy.toFixed(1) + '" stroke="currentColor" stroke-opacity="0.35" stroke-dasharray="4,4"/>';
+    svg += '<text x="' + (W - padR - 4) + '" y="' + (yy - 4).toFixed(1) + '" text-anchor="end" font-size="10" fill="currentColor">' + (i === 0 ? "68% CL (1.0)" : "95% CL (3.84)") + '</text>';
+  });
+  curves.forEach(function(c, idx) {
+    if (!c.pts.length) return;
+    const d = c.pts.map(function(pt, i) { return (i === 0 ? "M" : "L") + sx(pt[0]).toFixed(1) + "," + sy(pt[1]).toFixed(1); }).join(" ");
+    svg += '<path d="' + d + '" fill="none" stroke="' + colors[idx % colors.length] + '" stroke-width="2.2"' + (c.dash ? ' stroke-dasharray="' + c.dash + '"' : '') + '/>';
+  });
+  svg += '<text x="' + ((padL + W - padR) / 2) + '" y="' + (H - 8) + '" text-anchor="middle" font-size="11" fill="currentColor">' + esc(curves[0] ? curves[0].poi : "POI") + '</text>';
+  svg += '<text x="16" y="' + ((padT + H - padB) / 2) + '" text-anchor="middle" font-size="11" fill="currentColor" transform="rotate(-90 16 ' + ((padT + H - padB) / 2) + ')">2&Delta;NLL</text>';
+  svg += '</svg>';
+
+  let html = '<div class="card"><h2>1D Profile Likelihood &amp; Envelope Scan</h2>' + svg;
+  html += '<div class="controls" style="margin-top:8px">';
+  curves.forEach(function(c, idx) {
+    html += '<span class="pill" style="border-color:' + colors[idx % colors.length] + ';color:' + colors[idx % colors.length] + '">' + esc(c.label) + '</span>';
+  });
+  html += '</div></div>';
+
+  if (REPORT.scans.envelope) {
+    const env = REPORT.scans.envelope;
+    html += '<div class="card"><h2>Discrete Envelope Table <span class="pill">' + esc(env.poi) + '</span></h2>';
+    html += '<div class="table-wrap" style="max-height:320px"><table><thead><tr><th class="num">' + esc(env.poi) + '</th><th class="num">2&Delta;NLL (Env)</th><th class="num">2&Delta;NLL (BMA)</th><th>Winning PDF</th></tr></thead><tbody>';
+    env.points.forEach(function(p) {
+      html += '<tr><td class="num">' + esc(fmt(p.poi_val, 4)) + '</td><td class="num">' + esc(fmt(p.delta_2nll, 4)) + '</td><td class="num">' + esc(fmt(p.bma_delta_2nll, 4)) + '</td><td>' + esc(p.winning_label) + '</td></tr>';
+    });
+    html += '</tbody></table></div></div>';
+  }
+  el.innerHTML = html;
+}
+
+function renderLimitsGofPanel() {
+  const el = document.getElementById("panel-stats");
+  if (!el) return;
+  let html = "";
+  if (REPORT.limits) {
+    const L = REPORT.limits;
+    const e = L.expected;
+    const vals = ["exp-2", "exp-1", "exp0", "exp+1", "exp+2"].map(function(k) { return e[k] ? e[k].value : null; });
+    const obs = rState.unblinded ? L.observed : null;
+    const finiteVals = vals.concat(obs != null ? [obs] : []).filter(function(v) { return v != null && Number.isFinite(v); });
+    const vmin = finiteVals.length ? Math.min.apply(null, finiteVals) * 0.85 : 0;
+    const vmax = finiteVals.length ? Math.max.apply(null, finiteVals) * 1.15 : 1;
+    const span = vmax > vmin ? vmax - vmin : 1;
+    const bx = function(v) { return 30 + ((v - vmin) / span) * 460; };
+    let bSvg = '<svg viewBox="0 0 520 72" style="max-width:560px;width:100%;height:auto">';
+    if (vals[0] != null && vals[4] != null) bSvg += '<rect x="' + bx(vals[0]).toFixed(1) + '" y="16" width="' + Math.max(1, bx(vals[4]) - bx(vals[0])).toFixed(1) + '" height="28" rx="3" fill="#facc15"/>';
+    if (vals[1] != null && vals[3] != null) bSvg += '<rect x="' + bx(vals[1]).toFixed(1) + '" y="16" width="' + Math.max(1, bx(vals[3]) - bx(vals[1])).toFixed(1) + '" height="28" rx="3" fill="#22c55e"/>';
+    if (vals[2] != null) bSvg += '<line x1="' + bx(vals[2]).toFixed(1) + '" y1="12" x2="' + bx(vals[2]).toFixed(1) + '" y2="48" stroke="#111" stroke-width="2" stroke-dasharray="4,3"/>';
+    if (obs != null) bSvg += '<circle cx="' + bx(obs).toFixed(1) + '" cy="30" r="5" fill="#c02626"/>';
+    bSvg += '<text x="30" y="64" font-size="10" fill="currentColor">' + esc(fmt(vmin, 3)) + '</text>';
+    bSvg += '<text x="490" y="64" text-anchor="end" font-size="10" fill="currentColor">' + esc(fmt(vmax, 3)) + '</text></svg>';
+
+    html += '<div class="card"><h2>Asymptotic Upper Limits (Brazil Band)</h2>' + bSvg;
+    html += '<div class="table-wrap" style="margin-top:10px"><table><thead><tr><th>Quantile</th><th class="num">Upper Limit</th></tr></thead><tbody>';
+    ["exp-2", "exp-1", "exp0", "exp+1", "exp+2"].forEach(function(k) {
+      html += '<tr><td>' + esc(k) + '</td><td class="num">' + esc(fmt(e[k] ? e[k].value : null, 4)) + '</td></tr>';
+    });
+    html += '<tr><td><strong>observed</strong></td><td class="num">' + (rState.unblinded ? esc(fmt(L.observed, 4)) : '<span class="pill">BLINDED</span>') + '</td></tr>';
+    html += '</tbody></table></div></div>';
+  }
+  if (REPORT.significance) {
+    const s = REPORT.significance;
+    html += '<div class="card"><h2>Discovery Significance</h2><div class="kpi-grid">';
+    html += '<div class="kpi"><div class="label">Z</div><div class="val">' + esc(fmt(s.significance, 4)) + '&sigma;</div></div>';
+    html += '<div class="kpi"><div class="label">q<sub>0</sub></div><div class="val">' + esc(fmt(s.q0, 4)) + '</div></div>';
+    html += '<div class="kpi"><div class="label">p<sub>0</sub></div><div class="val">' + esc(fmt(s.pvalue)) + '</div></div>';
+    html += '<div class="kpi"><div class="label">Best-fit &mu;</div><div class="val">' + esc(fmt(s.best_r, 4)) + '</div></div>';
+    html += '</div></div>';
+  }
+  if (REPORT.gof) {
+    const g = REPORT.gof;
+    const toys = (g.toys || []).filter(function(v) { return v != null && Number.isFinite(v); });
+    let hSvg = "";
+    if (toys.length) {
+      const lo = Math.min.apply(null, toys.concat(g.obs != null ? [g.obs] : []));
+      const hi = Math.max.apply(null, toys.concat(g.obs != null ? [g.obs] : []));
+      const nb = Math.min(24, Math.max(8, Math.round(Math.sqrt(toys.length))));
+      const bins = new Array(nb).fill(0);
+      const sp = hi > lo ? hi - lo : 1;
+      toys.forEach(function(t) {
+        const bi = Math.min(nb - 1, Math.max(0, Math.floor(((t - lo) / sp) * nb)));
+        bins[bi] += 1;
+      });
+      const maxC = Math.max.apply(null, bins) || 1;
+      const W = 520, H = 180, pL = 36, pR = 16, pT = 16, pB = 28;
+      const bw = (W - pL - pR) / nb;
+      hSvg = '<svg viewBox="0 0 ' + W + ' ' + H + '" style="max-width:560px;width:100%;height:auto">';
+      bins.forEach(function(cnt, i) {
+        const bh = (cnt / maxC) * (H - pT - pB);
+        hSvg += '<rect x="' + (pL + i * bw).toFixed(1) + '" y="' + (H - pB - bh).toFixed(1) + '" width="' + Math.max(1, bw - 1).toFixed(1) + '" height="' + bh.toFixed(1) + '" fill="#1d5fd6" fill-opacity="0.65"/>';
+      });
+      if (g.obs != null) {
+        const ox = pL + ((g.obs - lo) / sp) * (W - pL - pR);
+        hSvg += '<line x1="' + ox.toFixed(1) + '" y1="' + pT + '" x2="' + ox.toFixed(1) + '" y2="' + (H - pB) + '" stroke="#c02626" stroke-width="2.4"/>';
+      }
+      hSvg += '<text x="' + pL + '" y="' + (H - 8) + '" font-size="10" fill="currentColor">' + esc(fmt(lo, 2)) + '</text>';
+      hSvg += '<text x="' + (W - pR) + '" y="' + (H - 8) + '" text-anchor="end" font-size="10" fill="currentColor">' + esc(fmt(hi, 2)) + '</text></svg>';
+    }
+    html += '<div class="card"><h2>Goodness-of-Fit (' + esc(g.algo) + ')</h2>' + hSvg;
+    html += '<div class="controls" style="margin-top:8px"><span class="pill">t<sub>obs</sub> = ' + esc(fmt(g.obs, 3)) + '</span><span class="pill">p-value = ' + esc(fmt(g.p_value, 4)) + ' &plusmn; ' + esc(fmt(g.p_value_err, 4)) + '</span><span class="pill">toys = ' + esc(g.n_toys) + '</span></div></div>';
+  }
+  el.innerHTML = html;
+}
+
+function activateTab(tabId) {
+  rState.activeTab = tabId;
+  document.querySelectorAll(".tab-btn").forEach(function(b) {
+    b.classList.toggle("active", b.getAttribute("data-tab") === tabId);
+  });
+  document.querySelectorAll(".panel").forEach(function(p) {
+    p.classList.toggle("active", p.id === "panel-" + tabId);
+  });
+  if (tabId === "fit" && REPORT.fit && REPORT.fit.covariance) {
+    renderCovarianceWidget("report-cov-mount", REPORT.fit.covariance, rState.cov);
+  }
+}
+
+document.getElementById("theme-toggle").onclick = toggleTheme;
+document.getElementById("download-json").onclick = function() {
+  downloadText("analysis_report.json", JSON.stringify(REPORT, null, 2));
+};
+const topBlindBtn = document.getElementById("global-blind-toggle");
+if (topBlindBtn) {
+  topBlindBtn.onclick = function() {
+    rState.unblinded = !rState.unblinded;
+    rState.dc.unblinded = rState.unblinded;
+    topBlindBtn.textContent = rState.unblinded ? "Re-blind Data" : "Reveal Observed";
+    renderOverview();
+    if (REPORT.datacard) renderDatacardWidget("panel-datacard", REPORT.datacard, rState.dc);
+    renderLimitsGofPanel();
+  };
+}
+document.querySelectorAll(".tab-btn").forEach(function(b) {
+  b.onclick = function() { activateTab(b.getAttribute("data-tab")); };
+});
+document.addEventListener("cf-theme-change", function() {
+  if (REPORT.fit && REPORT.fit.covariance) {
+    renderCovarianceWidget("report-cov-mount", REPORT.fit.covariance, rState.cov);
+  }
+});
+
+renderOverview();
+if (REPORT.datacard) renderDatacardWidget("panel-datacard", REPORT.datacard, rState.dc);
+if (REPORT.fit) renderFitPanel();
+if (REPORT.pulls_impacts) renderPullsImpacts();
+if (REPORT.scans) renderScansPanel();
+if (REPORT.limits || REPORT.significance || REPORT.gof) renderLimitsGofPanel();
+activateTab("overview");
+
+</script>
+</body>
+</html>

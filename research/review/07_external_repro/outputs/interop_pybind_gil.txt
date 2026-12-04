@@ -1,0 +1,11 @@
+---- GIL release / interrupt on /private/tmp/claude-501/s/838206675021/scratchpad/r2/cf/cms_combine_showcase/card1_cms_susy_1786bin_88lnN/TChiWZ_1786bin_88lnN_autoMCStats.txt
+load 1.0s
+main thread ticks while fit ran: 245 over 3.2s wall; fit converged=True nll=-1877571.029792
+SIGINT during main-thread fit: no KeyboardInterrupt raised by the call (3.2s)
+[rsscap] exit=0 peak_rss_MB=202 wall_s=7
+c1_count (c1_count.txt)
+  Asimov dataset: background-only fit to the data (NLL -17.4432, converged)
+  Asimov best fit r = 0 (should be ~0)
+  expected: exp-2 0.97375, exp-1 1.3345, exp0 1.9373, exp+1 2.871, exp+2 4.1102
+  data best fit r = 0.75
+  observed: 2.6253

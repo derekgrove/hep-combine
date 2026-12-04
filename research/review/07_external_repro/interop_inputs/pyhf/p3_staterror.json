@@ -1,0 +1,190 @@
+{
+ "channels": [
+  {
+   "name": "SR",
+   "samples": [
+    {
+     "name": "sig",
+     "data": [
+      2.0,
+      4.0,
+      3.0
+     ],
+     "modifiers": [
+      {
+       "name": "mu",
+       "type": "normfactor",
+       "data": null
+      },
+      {
+       "name": "lumi",
+       "type": "lumi",
+       "data": null
+      },
+      {
+       "name": "staterror_SR",
+       "type": "staterror",
+       "data": [
+        0.3,
+        0.5,
+        0.4
+       ]
+      }
+     ]
+    },
+    {
+     "name": "bkg",
+     "data": [
+      20.0,
+      12.0,
+      6.0
+     ],
+     "modifiers": [
+      {
+       "name": "jes",
+       "type": "normsys",
+       "data": {
+        "hi": 0.92,
+        "lo": 1.12
+       }
+      },
+      {
+       "name": "jes",
+       "type": "histosys",
+       "data": {
+        "hi_data": [
+         21.0,
+         11.0,
+         5.0
+        ],
+        "lo_data": [
+         18.5,
+         12.8,
+         7.2
+        ]
+       }
+      },
+      {
+       "name": "kb",
+       "type": "normfactor",
+       "data": null
+      },
+      {
+       "name": "staterror_SR",
+       "type": "staterror",
+       "data": [
+        1.0,
+        0.9,
+        0.8
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "CR",
+   "samples": [
+    {
+     "name": "bkg",
+     "data": [
+      50.0,
+      40.0
+     ],
+     "modifiers": [
+      {
+       "name": "jes",
+       "type": "normsys",
+       "data": {
+        "hi": 0.95,
+        "lo": 1.07
+       }
+      },
+      {
+       "name": "kb",
+       "type": "normfactor",
+       "data": null
+      }
+     ]
+    },
+    {
+     "name": "bkg2",
+     "data": [
+      10.0,
+      8.0
+     ],
+     "modifiers": [
+      {
+       "name": "sf",
+       "type": "shapefactor",
+       "data": null
+      },
+      {
+       "name": "xs2",
+       "type": "normsys",
+       "data": {
+        "hi": 1.2,
+        "lo": 0.85
+       }
+      }
+     ]
+    }
+   ]
+  }
+ ],
+ "observations": [
+  {
+   "name": "SR",
+   "data": [
+    27,
+    14,
+    9
+   ]
+  },
+  {
+   "name": "CR",
+   "data": [
+    58,
+    51
+   ]
+  }
+ ],
+ "measurements": [
+  {
+   "name": "meas",
+   "config": {
+    "poi": "mu",
+    "parameters": [
+     {
+      "name": "mu",
+      "bounds": [
+       [
+        0,
+        10
+       ]
+      ]
+     },
+     {
+      "name": "lumi",
+      "auxdata": [
+       1.0
+      ],
+      "sigmas": [
+       0.05
+      ],
+      "bounds": [
+       [
+        0.5,
+        1.5
+       ]
+      ],
+      "inits": [
+       1.0
+      ]
+     }
+    ]
+   }
+  }
+ ],
+ "version": "1.0.0"
+}

@@ -1,0 +1,25 @@
+  reading histograms from /private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/rc/c50/shapes.root
+fit: 11 free parameters, 0 fixed ()
+  L-BFGS-B: 25 iterations, NLL -12.252488, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  Newton: 1 step(s), EDM 1.27e-14
+  converged; NLL -12.252488; smallest Hessian eigenvalue 0.216; 0.0 s
+
+Global-Observable Impacts on r: 1.117 ± 1.277 (stat 0.9002, nuis 0.9051, BB-MC 0, closure 5.84e-10)
+Groups (exact quadrature):
+  data_stat                           0.90022  ( 49.7% var, 4 terms)
+  bkgstat                             0.37885  (  8.8% var, 4 terms)
+  overlap                             0.80106  ( 39.4% var, 2 terms)
+  sigstat                             0.82152  ( 41.4% var, 4 terms)
+  typo                                0.00000  (  0.0% var, 0 terms)
+Top 9 global-observable impacts:
+  prop_binch0_bin3_sig                   -0.80058  ( 39.3% var)  [Poisson]
+  prop_binch0_bin1_bkg1                  +0.24593  (  3.7% var)  [Gaussian]
+  prop_binch0_bin2_bkg1                  -0.21016  (  2.7% var)  [Gaussian]
+  prop_binch0_bin0_bkg1                  +0.19140  (  2.2% var)  [Poisson]
+  prop_binch0_bin2_sig                   +0.18392  (  2.1% var)  [Gaussian]
+  prop_binch0_bin3_bkg1                  -0.04739  (  0.1% var)  [Gaussian]
+  lumi                                   -0.02757  (  0.0% var)  [Gaussian]
+  prop_binch0_bin1_sig                   +0.00873  (  0.0% var)  [Gaussian]
+  prop_binch0_bin0_sig                   -0.00779  (  0.0% var)  [Poisson]
+wrote /private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/grp/c50.json
+exit=0

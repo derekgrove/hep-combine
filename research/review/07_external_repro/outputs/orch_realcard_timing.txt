@@ -1,0 +1,30 @@
+# real 1,786-bin card: wall time of the whole command (read card and shapes + fit + errors), seconds, /usr/bin/time -p
+# host: Apple M5, 10 cores; load averages before: 10.01 19.05 24.40
+threads=default cmd=fit run=1 real=4.57
+threads=default cmd=krylov-fit run=1 real=5.05
+threads=default cmd=fit run=2 real=4.49
+threads=default cmd=krylov-fit run=2 real=4.98
+threads=default cmd=fit run=3 real=4.35
+threads=default cmd=krylov-fit run=3 real=4.92
+threads=default cmd=fit run=4 real=2.88
+threads=default cmd=krylov-fit run=4 real=2.63
+threads=default cmd=fit run=5 real=2.46
+threads=default cmd=krylov-fit run=5 real=2.56
+threads=1 cmd=fit run=1 real=4.97
+threads=1 cmd=krylov-fit run=1 real=5.10
+threads=1 cmd=fit run=2 real=5.11
+threads=1 cmd=krylov-fit run=2 real=5.20
+threads=1 cmd=fit run=3 real=5.54
+threads=1 cmd=krylov-fit run=3 real=5.15
+threads=1 cmd=fit run=4 real=5.66
+threads=1 cmd=krylov-fit run=4 real=3.17
+threads=1 cmd=fit run=5 real=3.34
+threads=1 cmd=krylov-fit run=5 real=2.48
+# load averages after: 20.34 20.30 24.38
+# solver-internal times printed by the commands (default threads):
+#   fit:   converged (r at a bound); NLL -1877571.029792; smallest Hessian eigenvalue 1; 1.7 s
+#   krylov-fit:   Krylov TRON: 4 outer iter(s), 387 HVPs, EDM 2.81e-08, NLL -1877571.029793, 1.834 s (converged (r at a bound))
+# summary threads=1       fit        n=5 min=3.34 median=5.11 max=5.66
+# summary threads=1       krylov-fit n=5 min=2.48 median=5.10 max=5.20
+# summary threads=default fit        n=5 min=2.46 median=4.35 max=4.57
+# summary threads=default krylov-fit n=5 min=2.56 median=4.92 max=5.05

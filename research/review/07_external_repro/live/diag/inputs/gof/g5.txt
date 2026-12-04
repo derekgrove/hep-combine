@@ -1,0 +1,13 @@
+imax 2
+jmax 1
+kmax *
+shapes * * gof_shapes.root $CHANNEL/$PROCESS
+bin O A
+observation -1 -1
+bin O O A A
+process sig bkg sig bkg
+process 0 1 0 1
+rate -1 -1 -1 -1
+lumi lnN 1.025 1.025 1.025 1.025
+bnorm lnN - 1.10 - 1.10
+* autoMCStats 0

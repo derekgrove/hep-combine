@@ -1,0 +1,48 @@
+  log: fit: 6 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 13 iterations, NLL -12815510.557964, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  log:   Newton: 1 step(s), EDM 1.05e-16
+  log:   converged (R0, R1, R2, R3, R4 at a bound); NLL -12815510.557964; smallest Hessian eigenvalue 0; 0.0 s
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/bound/K5_d1e-10.txt: converged=true msg="converged (R0, R1, R2, R3, R4 at a bound)" edm=1.05e-16 nll=-12815510.557964275 nll_opt=-12815510.557964273 dNLL=-1.863e-9 proj_grad_inf=1.451e-6
+    R0=0.000000e0+-0.00e0 R1=0.000000e0+-0.00e0 R2=0.000000e0+-0.00e0 R3=0.000000e0+-0.00e0 R4=0.000000e0+-0.00e0 r=1.000000e1+-1.00e-2
+  log: fit: 6 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 13 iterations, NLL -12815510.557964, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  log:   Newton: 1 step(s), EDM 2.29e-16
+  log:   converged (R0, R1, R2, R3, R4 at a bound); NLL -12815510.557964; smallest Hessian eigenvalue 0; 0.0 s
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/bound/K5_d1e-11.txt: converged=true msg="converged (R0, R1, R2, R3, R4 at a bound)" edm=2.29e-16 nll=-12815510.557964275 nll_opt=-12815510.557964273 dNLL=-1.863e-9 proj_grad_inf=2.141e-6
+    R0=0.000000e0+-0.00e0 R1=0.000000e0+-0.00e0 R2=0.000000e0+-0.00e0 R3=0.000000e0+-0.00e0 R4=0.000000e0+-0.00e0 r=1.000000e1+-1.00e-2
+  log: fit: 6 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 11 iterations, NLL -12815510.557964, ABNORMAL: LINE SEARCH FAILED
+  log:   Newton: 1 step(s), EDM 2.38e-16
+  log:   converged (R0, R1, R2, R3, R4 at a bound); NLL -12815510.557964; smallest Hessian eigenvalue 0; 0.0 s
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/bound/K5_d1e-6.txt: converged=true msg="converged (R0, R1, R2, R3, R4 at a bound)" edm=2.38e-16 nll=-12815510.557964275 nll_opt=-12815510.557964273 dNLL=-1.863e-9 proj_grad_inf=2.180e-6
+    R0=0.000000e0+-0.00e0 R1=0.000000e0+-0.00e0 R2=0.000000e0+-0.00e0 R3=0.000000e0+-0.00e0 R4=0.000000e0+-0.00e0 r=1.000000e1+-1.00e-2
+  log: fit: 6 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 13 iterations, NLL -12815510.557964, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  log:   Newton: 1 step(s), EDM 7.92e-17
+  log:   converged (R0, R1, R2, R3, R4 at a bound); NLL -12815510.557964; smallest Hessian eigenvalue 0; 0.0 s
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/bound/K5_d1e-8.txt: converged=true msg="converged (R0, R1, R2, R3, R4 at a bound)" edm=7.92e-17 nll=-12815510.557964275 nll_opt=-12815510.557964273 dNLL=-1.863e-9 proj_grad_inf=1.258e-6
+    R0=0.000000e0+-0.00e0 R1=0.000000e0+-0.00e0 R2=0.000000e0+-0.00e0 R3=0.000000e0+-0.00e0 R4=0.000000e0+-0.00e0 r=1.000000e1+-1.00e-2
+  log: fit: 6 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 16 iterations, NLL -12815510.557964, ABNORMAL: LINE SEARCH FAILED
+  log:   Newton: 1 step(s), EDM 2.35e-16
+  log:   converged (R0, R1, R2, R3, R4 at a bound); NLL -12815510.557964; smallest Hessian eigenvalue 0; 0.0 s
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/bound/K5s_d1e-10.txt: converged=true msg="converged (R0, R1, R2, R3, R4 at a bound)" edm=2.35e-16 nll=-12815510.557964275 nll_opt=-12815510.557964273 dNLL=-1.863e-9 proj_grad_inf=2.169e-6
+    R0=0.000000e0+-0.00e0 R1=0.000000e0+-0.00e0 R2=0.000000e0+-0.00e0 R3=0.000000e0+-0.00e0 R4=0.000000e0+-0.00e0 r=1.000000e1+-1.00e-2
+  log: fit: 6 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 1 iterations, NLL -12815648.709070, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  log:   Newton: 3 step(s), EDM 5.08e-17
+  log:   converged (R0, R1, R2, R3, R4 at a bound); NLL -12815648.713120; smallest Hessian eigenvalue 0; 0.0 s
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/bound/L1.txt: converged=true msg="converged (R0, R1, R2, R3, R4 at a bound)" edm=5.08e-17 nll=-12815648.713119855 nll_opt=-6118256.831914829 dNLL=-6.697e6 proj_grad_inf=1.008e-5
+    R0=0.000000e0+-0.00e0 R1=0.000000e0+-0.00e0 R2=0.000000e0+-0.00e0 R3=0.000000e0+-0.00e0 R4=0.000000e0+-0.00e0 r=1.000010e0+-1.00e-3
+  log: fit: 6 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 1 iterations, NLL -12815648.711959, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  log:   Newton: 3 step(s), EDM 5.08e-17
+  log:   converged (R0, R1, R2, R3, R4 at a bound); NLL -12815648.713120; smallest Hessian eigenvalue 0; 0.0 s
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/bound/L2.txt: converged=true msg="converged (R0, R1, R2, R3, R4 at a bound)" edm=5.08e-17 nll=-12815648.713119855 nll_opt=-6118256.831914829 dNLL=-6.697e6 proj_grad_inf=1.008e-5
+    R0=0.000000e0+-0.00e0 R1=0.000000e0+-0.00e0 R2=0.000000e0+-0.00e0 R3=0.000000e0+-0.00e0 R4=0.000000e0+-0.00e0 r=1.000010e0+-1.00e-3
+  log: fit: 6 free parameters, 0 fixed ()
+  log:   L-BFGS-B: 10 iterations, NLL -14201902.811545, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  log:   Newton: 1 step(s), EDM 1.18e-12
+  log:   converged (R0, R1, R2, R3, R4 at a bound); NLL -14201902.811545; smallest Hessian eigenvalue 0; 0.0 s
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/eng/bound/L3.txt: converged=true msg="converged (R0, R1, R2, R3, R4 at a bound)" edm=1.18e-12 nll=-14201902.811545460 nll_opt=-7729905.216054153 dNLL=-6.472e6 proj_grad_inf=1.462e-3
+    R0=0.000000e0+-0.00e0 R1=0.000000e0+-0.00e0 R2=0.000000e0+-0.00e0 R3=0.000000e0+-0.00e0 R4=0.000000e0+-0.00e0 r=1.100000e0+-1.05e-3

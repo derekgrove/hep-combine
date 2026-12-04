@@ -1,0 +1,63 @@
+=== fz_r6/L1_hgg_multipdf_ws_auto.summary.txt
+=== L1_hgg_multipdf_ws_auto
+  pristine: ok 2560 us peak=1160043 biggest=51758
+  plan: 86819 trunc=331 random=2000 sweep=84488 base_len=21125
+  inputs=86819 ok_same=2820 ok_diff_values=0 ok_diff_structure=0 ok_where_pristine_errs=0 clean_err=83968 (same text as pristine: 0) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=31 live_cap=0 died_other=0 worker_restarts=31
+  GIANT x1 first index 2457: request of 796352886 bytes
+  GIANT x3 first index 2497: request of 1073741824 bytes
+  GIANT x1 first index 2453: request of 1373821811 bytes
+=== fz_r6/L1_simul_2d_ws_auto.summary.txt
+=== L1_simul_2d_ws_auto
+  pristine: ok 1741 us peak=775570 biggest=53113
+  plan: 81177 trunc=309 random=2000 sweep=78868 base_len=19720
+  inputs=81177 ok_same=3595 ok_diff_values=325 ok_diff_structure=0 ok_where_pristine_errs=0 clean_err=77185 (same text as pristine: 0) panic_contained=31 panic_propagated=0 hang=0 giant_alloc=41 live_cap=0 died_other=0 worker_restarts=41
+  GIANT x4 first index 2475: request of 1073741824 bytes
+  GIANT x1 first index 2351: request of 1145197745 bytes
+  GIANT x1 first index 2431: request of 1420894817 bytes
+=== fz_r6/L1_t2w_parametric_ws_auto.summary.txt
+=== L1_t2w_parametric_ws_auto
+  pristine: ok 1604 us peak=718860 biggest=47488
+  plan: 71860 trunc=272 random=2000 sweep=69588 base_len=17400
+  inputs=71860 ok_same=2693 ok_diff_values=0 ok_diff_structure=0 ok_where_pristine_errs=0 clean_err=69135 (same text as pristine: 0) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=32 live_cap=0 died_other=0 worker_restarts=32
+  GIANT x1 first index 560: request of 779251567 bytes
+  GIANT x3 first index 2438: request of 1073741824 bytes
+  GIANT x1 first index 2399: request of 1121714177 bytes
+=== fz_r6/L1_ws_auto.summary.txt
+=== L1_ws_auto
+  pristine: ok 581 us peak=258536 biggest=47488
+  plan: 40378 trunc=150 random=2000 sweep=38228 base_len=9560
+  inputs=40378 ok_same=2259 ok_diff_values=0 ok_diff_structure=0 ok_where_pristine_errs=0 clean_err=38087 (same text as pristine: 0) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=32 live_cap=0 died_other=0 worker_restarts=32
+  GIANT x1 first index 1481: request of 755394055 bytes
+  GIANT x3 first index 2316: request of 1073741824 bytes
+  GIANT x1 first index 987: request of 1099173183 bytes
+=== fz_r6/L3_hgg_multipdf_ws_auto.summary.txt
+=== L3_hgg_multipdf_ws_auto
+  pristine: ok 1538 us peak=1010738 biggest=18432
+  plan: 162023 trunc=623 random=2000 sweep=159400 base_len=39853
+  inputs=162023 ok_same=47670 ok_diff_values=6818 ok_diff_structure=1546 ok_where_pristine_errs=0 clean_err=105989 (same text as pristine: 0) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=0 live_cap=0 died_other=0 worker_restarts=0
+=== fz_r6/L3_simul_2d_ws_auto.summary.txt
+=== L3_simul_2d_ws_auto
+  pristine: err 562 us || RooDataSet data_tree: RooTreeDataStore requires RootFile handle to read tree RooTreeDataStore_data_tree_Tree_data
+  plan: 73021 trunc=277 random=2000 sweep=70744 base_len=17689
+  inputs=73021 ok_same=0 ok_diff_values=0 ok_diff_structure=0 ok_where_pristine_errs=0 clean_err=73021 (same text as pristine: 24507) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=0 live_cap=0 died_other=0 worker_restarts=0
+=== fz_r6/L3_t2w_parametric_ws_auto.summary.txt
+=== L3_t2w_parametric_ws_auto
+  pristine: ok 594 us peak=609130 biggest=9216
+  plan: 91545 trunc=349 random=2000 sweep=89196 base_len=22302
+  inputs=91545 ok_same=24991 ok_diff_values=3522 ok_diff_structure=1972 ok_where_pristine_errs=0 clean_err=61060 (same text as pristine: 0) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=0 live_cap=0 died_other=0 worker_restarts=0
+=== fz_r6/L3_ws_auto.summary.txt
+=== L3_ws_auto
+  pristine: ok 276 us peak=196545 biggest=4168
+  plan: 22918 trunc=82 random=2000 sweep=20836 base_len=5212
+  inputs=22918 ok_same=6287 ok_diff_values=1622 ok_diff_structure=46 ok_where_pristine_errs=0 clean_err=14963 (same text as pristine: 0) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=0 live_cap=0 died_other=0 worker_restarts=0
+=== fz_r5/L3_simple-shapes-UnbinnedParam_auto.summary.txt
+=== L3_simple-shapes-UnbinnedParam_auto
+  pristine: ok 2229 us peak=336116 biggest=7888
+  plan: 35005 trunc=137 random=0 sweep=34868 base_len=8720
+  inputs=35005 ok_same=12047 ok_diff_values=6573 ok_diff_structure=96 ok_where_pristine_errs=0 clean_err=16289 (same text as pristine: 0) panic_contained=0 panic_propagated=0 hang=0 giant_alloc=0 live_cap=0 died_other=0 worker_restarts=0
+=== fz_r5/L3_toy-ZZ-mh140 (stopped by the 420 s wall-clock cap; no summary written): log line kinds:
+13777 E
+   1 P
+   1 T
+E 236698 d 2831 2262919 36864 values || sweep32@58897=0x8000
+=== GRAND TOTAL inputs=629741 ok_same=90315 ok_diff_values=12287 ok_diff_structure=3564 ok_where_pristine_errs=0 clean_err=523408 panic_contained=31 panic_propagated=0 hang=0 giant_alloc=136 live_cap=0 died_other=0

@@ -1,0 +1,10 @@
+[cmb2_clean] /tmp now:
+catvec_test.root
+extreview2_orch
+hsperfdata_root
+v120_fft.root
+v120_hmumu.root
+v120_morph2d.root
+[cmb2_clean] live (non-zombie) processes:
+    PID STAT     ELAPSED COMMAND
+  85620 S          00:00 /usr/bin/coreutils --coreutils-prog-shebang=cut /usr/bin/cut -c1-140

@@ -1,0 +1,6 @@
+## N1
+warning: channel 'ch' observable 'x' narrowest signal feature scale (0.5) is finer than RooFit's default 100-bin width (9); combine-fit uses continuous graded-quadrature Asimov while CMS Combine (without setBins) will disagree
+## N3
+warning: channel 'ch' observable 'x' narrowest signal feature scale (0.5) is finer than RooFit's default 100-bin width (9); combine-fit uses continuous graded-quadrature Asimov while CMS Combine (without setBins) will disagree
+## H1
+  expected: exp-2 1.0675, exp-1 1.4218, exp0 1.9743, exp+1 2.7503, exp+2 3.6666

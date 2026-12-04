@@ -1,0 +1,14 @@
+made F1 half 50.0 S 100.0 NB 6631190.371529226
+made F2 half 10.0 S 100.0 NB 6631190.371529226
+## COMBINE F1
+Expected  2.5%: r < 1.1750
+Expected 16.0%: r < 1.5674
+Expected 50.0%: r < 2.1797
+Expected 84.0%: r < 3.0398
+Expected 97.5%: r < 4.0490
+## COMBINE F2
+Expected  2.5%: r < 1.0865
+Expected 16.0%: r < 1.4495
+Expected 50.0%: r < 2.0156
+Expected 84.0%: r < 2.8110
+Expected 97.5%: r < 3.7313

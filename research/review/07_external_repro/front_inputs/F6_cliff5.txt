@@ -1,0 +1,14 @@
+imax 1
+jmax 1
+kmax *
+---
+bin ch
+observation 5
+---
+bin ch ch
+process sig bkg
+process 0 1
+rate 1 10
+---
+alpha param 0.0 1.0 [-5,5]
+cl rateParam ch bkg (1-@0) alpha

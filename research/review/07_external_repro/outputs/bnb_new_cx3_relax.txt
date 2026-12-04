@@ -1,0 +1,18 @@
+combo [0, 0, 1]: cold full fit pen = 98.462501 (raw 96.962501+1.5) conv=true MH=Some(122.50015861608372) r=1.0079
+default combo: pen = 126.868380 conv=true MH=Some(113.99624279640584) r=-0.1519
+  channel 0 'catA0': R(theta*) = 22.474993; min over starts = 22.451906
+      init                   51.679436 MH=Some(114.02406605866517)
+      default-combo-opt      50.632396 MH=Some(128.99529814071647)
+      this-combo-opt         22.451906 MH=Some(122.46964120601388)
+      MH-grid(483 starts)    22.451906 MH=Some(122.4696412063111)
+  channel 1 'catA1': R(theta*) = 22.474993; min over starts = 22.451906
+      init                   51.679436 MH=Some(114.02406605866517)
+      default-combo-opt      50.632396 MH=Some(128.99529814071647)
+      this-combo-opt         22.451906 MH=Some(122.46964120601388)
+      MH-grid(483 starts)    22.451906 MH=Some(122.4696412063111)
+  channel 2 'catB': R(theta*) = 52.012515; min over starts = 31.420114
+      init                   31.420114 MH=Some(135.10017172812334)
+      default-combo-opt      78.740597 MH=Some(110.0)
+      this-combo-opt         31.420114 MH=Some(135.10017172636563)
+      MH-grid(483 starts)    31.420114 MH=Some(135.100171724409)
+sum_c R_c(theta*) = 96.962501 (full raw nll 96.962501); sum of per-channel minima = 76.323925 ; + penalty 1.5 = 77.8239250

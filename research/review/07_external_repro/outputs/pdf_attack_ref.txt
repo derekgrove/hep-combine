@@ -1,0 +1,15 @@
+REF mode=mhfree sigma=0.5 mean=493.891 beff=10000 arg=5 median=1.99445925
+REF mode=mhfree sigma=0.5 mean=493.891 beff=10000 arg=15 median=2.03445081
+REF mode=mhfree sigma=0.5 mean=493.891 beff=10000 arg=20 median=2.05474853
+REF mode=mhfree sigma=0.5 mean=493.891 beff=10000 arg=30 median=2.09595803
+# earlier run of the same script (py/ext2_pdf_attack_ref.py), copied from the terminal:
+REF mode=fixed sigma=0.5 mean=493.891 beff=10000 arg=0 median=1.97476142
+REF mode=fixed sigma=0.5 mean=493.891 beff=1e+06 arg=0 median=1.96144171
+REF mode=fixed sigma=0.5 mean=493.891 beff=1e+08 arg=0 median=1.96011086
+REF mode=fixed sigma=0.5 mean=493.891 beff=1e+10 arg=0 median=1.95997779
+REF mode=mhfree sigma=0.5 mean=493.891 beff=10000 arg=2 median=1.98261692
+REF mode=mhfree sigma=0.5 mean=493.891 beff=10000 arg=10 median=2.01435505
+REF mode=mhfree sigma=0.5 mean=493.891 beff=10000 arg=50 median=2.18089133
+REF mode=mhcon sigma=0.5 mean=493.891 beff=10000 arg=5 median=1.97513224
+REF mode=lamfree sigma=0.5 mean=493.891 beff=10000 arg=0 median=1.97583422
+REF mode=resnuis sigma=0.5 mean=493.891 beff=10000 arg=0.2 median=2.00915260

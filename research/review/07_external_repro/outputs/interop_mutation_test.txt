@@ -1,0 +1,158 @@
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling libm v0.2.16
+   Compiling version_check v0.9.5
+   Compiling autocfg v1.5.1
+   Compiling libc v0.2.191
+   Compiling syn v3.0.9
+   Compiling arrayvec v0.7.8
+   Compiling simd-adler32 v0.3.10
+   Compiling cfg-if v1.0.5
+   Compiling num-traits v0.2.19
+   Compiling adler2 v2.0.1
+   Compiling log v0.4.34
+   Compiling smallvec v1.16.3
+   Compiling crc32fast v1.5.2
+   Compiling generic-array v0.14.7
+   Compiling typenum v1.20.1
+   Compiling serde_core v1.0.229
+   Compiling bytemuck_derive v1.12.1
+   Compiling miniz_oxide v0.9.1
+   Compiling bytemuck v1.25.2
+   Compiling zlib-rs v0.6.8
+   Compiling memchr v2.8.3
+   Compiling core_maths v0.1.1
+   Compiling slotmap v1.1.1
+   Compiling float-cmp v0.9.0
+   Compiling hashbrown v0.17.1
+   Compiling crossbeam-utils v0.8.23
+   Compiling equivalent v1.0.3
+   Compiling indexmap v2.14.2
+   Compiling strict-num v0.1.1
+   Compiling ttf-parser v0.25.1
+   Compiling font-types v0.11.3
+   Compiling arrayref v0.3.9
+   Compiling bitflags v2.13.2
+   Compiling flate2 v1.1.10
+   Compiling crossbeam-epoch v0.9.21
+   Compiling tiny-skia-path v0.11.4
+   Compiling read-fonts v0.39.2
+   Compiling crypto-common v0.1.7
+   Compiling block-buffer v0.10.4
+   Compiling kurbo v0.11.3
+   Compiling miniz_oxide v0.8.9
+   Compiling memmap2 v0.9.11
+   Compiling fdeflate v0.3.7
+   Compiling polycool v0.4.0
+   Compiling zmij v1.0.23
+   Compiling siphasher v1.0.4
+   Compiling unicode-script v0.5.8
+   Compiling unicode-bidi-mirroring v0.4.0
+   Compiling unicode-ccc v0.4.0
+   Compiling itoa v1.0.18
+   Compiling thiserror v2.0.21
+   Compiling crossbeam-deque v0.8.8
+   Compiling bitflags v1.3.2
+   Compiling tinyvec v1.13.3
+   Compiling unicode-properties v0.1.4
+   Compiling rustybuzz v0.20.1
+   Compiling fontdb v0.23.0
+   Compiling png v0.17.16
+   Compiling svgtypes v0.15.3
+   Compiling kurbo v0.13.1
+   Compiling digest v0.10.7
+   Compiling approx v0.5.1
+   Compiling thiserror-impl v2.0.21
+   Compiling simplecss v0.2.2
+   Compiling cpufeatures v0.2.17
+   Compiling matrixmultiply v0.3.11
+   Compiling imagesize v0.13.0
+   Compiling roxmltree v0.20.0
+   Compiling unicode-bidi v0.3.18
+   Compiling xmlwriter v0.1.0
+   Compiling pico-args v0.5.0
+   Compiling unicode-vo v0.1.0
+   Compiling rayon-core v1.13.0
+   Compiling data-url v0.3.2
+   Compiling serde_json v1.0.154
+   Compiling base64 v0.22.1
+   Compiling usvg v0.45.1
+   Compiling sha2 v0.10.9
+   Compiling write-fonts v0.48.1
+   Compiling skrifa v0.42.1
+   Compiling tiny-skia v0.11.4
+   Compiling aho-corasick v1.1.5
+   Compiling rgb v0.8.53
+   Compiling wide v1.7.1
+   Compiling num-integer v0.1.47
+   Compiling num-complex v0.4.6
+   Compiling rustc-hash v2.1.3
+   Compiling rawpointer v0.2.1
+   Compiling ryu v1.0.23
+   Compiling regex-syntax v0.8.11
+   Compiling foldhash v0.2.0
+   Compiling twox-hash v2.1.5
+   Compiling winnow v1.0.4
+   Compiling serde v1.0.229
+   Compiling toml_parser v1.1.5+spec-1.1.0
+   Compiling regex-automata v0.4.18
+   Compiling ruzstd v0.8.3
+   Compiling pdf-writer v0.12.1
+   Compiling subsetter v0.2.6
+   Compiling simba v0.10.2
+   Compiling num-rational v0.4.2
+   Compiling resvg v0.45.1
+   Compiling xz4rust v0.2.3
+   Compiling serde_spanned v1.1.2
+   Compiling toml_datetime v0.7.5+spec-1.1.0
+   Compiling either v1.19.0
+   Compiling xxhash-rust v0.8.19
+   Compiling robust v1.2.0
+   Compiling lz4_flex v0.11.6
+   Compiling once_cell v1.21.4
+   Compiling winnow v0.7.15
+   Compiling svg2pdf v0.13.0
+   Compiling toml v0.9.12+spec-1.1.0
+   Compiling hep-root v0.4.0
+   Compiling delaunator v1.1.0
+   Compiling rayon v1.12.0
+   Compiling nalgebra v0.35.0
+   Compiling regex v1.13.1
+   Compiling statrs v0.19.1
+   Compiling combine-fit v1.0.1 (/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/interop/cf-mut)
+    Finished `release` profile [optimized + debuginfo] target(s) in 6m 13s
+     Running tests/hardening_inputs.rs (target/release/deps/hardening_inputs-f284a1ccd895b71e)
+
+running 15 tests
+test ext06_composite_store_huge_entries_returns_clean_err ... ok
+test rev_arch_05_formula_depth_limit_and_linear_glob ... ok
+test ext06_inline_tree_huge_fentries_and_truncated_columns_return_clean_err ... ok
+test ext06_huge_binning_counts_return_clean_err_without_oom ... FAILED
+test ext19_missing_model_config_warns_strict_rejects_and_nonfinite_nll_warns ... ok
+test rev_phys_08_transfer_multibin_density_zero_drift_and_stale_cell_stats_cleared ... ok
+test rev_phys_05_dead_mh_warning_and_vh_weighting_0642 ... ok
+test rev_num_05_sqrt_zero_and_negative_base_integer_pow ... ok
+test rev_phys_01_negative_integral_template_hard_error_and_zero_rate_ok ... ok
+test rev_phys_03_gmn_rate_minus1_gmn0_mismatch_and_combine_cards_keep_zero_rate_lnn ... ok
+test rev_phys_02_stxs_smeft_bin_rules_include_decay_and_hel_is_rejected ... ok
+test rev_phys_04_parametric_datacard_does_not_freeze_nofloat ... ok
+test rev_phys_06_channel_and_mass_substituted_in_shapes_file_path ... ok
+test rev_phys_09_zeroth_ridge_targets_one_and_bias_test_independent_of_n_obs ... ok
+test rev_phys_07_constr_rename_shape_split_r_param_and_anchored_turnoff ... ok
+
+failures:
+
+---- ext06_huge_binning_counts_return_clean_err_without_oom stdout ----
+
+thread 'ext06_huge_binning_counts_return_clean_err_without_oom' (7368179) panicked at tests/hardening_inputs.rs:116:74:
+called `Result::unwrap_err()` on an `Ok` value: RooWorkspaceGraph { name: "w_oom_bin", title: "", variables: {"x": RooVarDef { name: "x", title: "", value: 1.0, min: 0.0, max: 4.0, error: 0.0, constant: false, bins: Some(Uniform { nbins: 2147483647, lo: 0.0, hi: 4.0 }) }}, categories: {}, formulas: {}, pdfs: {}, functions: {}, datasets: {}, data_hists: {}, model_configs: [], snapshots: {}, named_sets: {}, discrete_params: [] }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    ext06_huge_binning_counts_return_clean_err_without_oom
+
+test result: FAILED. 14 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `--test hardening_inputs`

@@ -1,0 +1,123 @@
+##### stat01
+$ fit --r-min -2 --r-max 2
+  reading histograms from stat01/shapes.root
+fit: 2 free parameters, 0 fixed ()
+  L-BFGS-B: 8 iterations, NLL -2.929165, CONVERGENCE: NORM OF PROJECTED GRADIENT <= PGTOL
+  Newton: 1 step(s), EDM 3.75e-22
+  converged; NLL -2.929165; smallest Hessian eigenvalue 0.155; 0.0 s
+
+parameters:
+lumi                                        +0.0153 ± 0.9995
+r                                           -1.6464 ± 2.5363
+
+least-constrained directions:
+eigenvalue 0.155: +1.00 r, -0.01 lumi
+eigenvalue 1: +1.00 lumi, +0.01 r
+$ limits
+  reading histograms from stat01/shapes.root
+card (stat01/card.txt)
+  Asimov dataset: background-only fit to the data (NLL -2.7272, converged)
+  Asimov best fit r = 0 (should be ~0)
+  expected: exp-2 2.99, exp-1 4.0735, exp0 6.1689, exp+1 9.9186, exp+2 15.514
+  data best fit r = 0
+  observed: 5.4271
+$ significance
+  reading histograms from stat01/shapes.root
+card (stat01/card.txt)
+  significance: best fit r = 0, q0 = 0, Z = 0, p = 0.5
+$ krylov-fit
+  reading histograms from stat01/shapes.root
+fit_krylov: 2 free parameters, 0 fixed
+  L-BFGS-B warmup: 4 iters, NLL -2.929156
+  Krylov TRON: 2 outer iter(s), 5 HVPs, EDM 4.99e-09, NLL -2.929165, 0.000 s (converged)
+
+Krylov TRON Newton-CG fit: converged (NLL = -2.9291653, EDM = 4.992e-09, |g_proj| = 3.678e-12, iters = 2, HVPs = 5, 0.000s)
+POIs (matrix-free PCG errors):
+  r                           -1.646445 +/- 2.536266
+Free parameters (showing 2 of 2):
+  lumi                                +0.015344
+  r                                   -1.646445
+##### stat01b
+$ fit --r-min -1 --r-max 3
+  reading histograms from stat01b/shapes.root
+fit: 3 free parameters, 0 fixed ()
+  L-BFGS-B: 10 iterations, NLL -145.600977, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  Newton: 1 step(s), EDM 2.47e-18
+  converged; NLL -145.600977; smallest Hessian eigenvalue 1; 0.0 s
+
+parameters:
+lumi                                        +0.0009 ± 0.9989
+bkgnorm                                     +0.0175 ± 0.3439
+r                                           -0.8056 ± 0.4676
+
+least-constrained directions:
+eigenvalue 1: +1.00 lumi, -0.05 bkgnorm, +0.02 r
+eigenvalue 4.28: +0.94 r, -0.34 bkgnorm, -0.04 lumi
+eigenvalue 9.91: +0.94 bkgnorm, +0.34 r, +0.04 lumi
+$ limits
+  reading histograms from stat01b/shapes.root
+card (stat01b/card.txt)
+  Asimov dataset: background-only fit to the data (NLL -144.0012, converged)
+  Asimov best fit r = 0 (should be ~0)
+  expected: exp-2 0.47906, exp-1 0.64177, exp0 0.90285, exp+1 1.2911, exp+2 1.8581
+  data best fit r = 0
+  observed: 0.53585
+$ significance
+  reading histograms from stat01b/shapes.root
+card (stat01b/card.txt)
+  significance: best fit r = 0, q0 = 0, Z = 0, p = 0.5
+$ krylov-fit
+  reading histograms from stat01b/shapes.root
+fit_krylov: 3 free parameters, 0 fixed
+  L-BFGS-B warmup: 5 iters, NLL -145.600964
+  Krylov TRON: 2 outer iter(s), 8 HVPs, EDM 6.74e-11, NLL -145.600977, 0.000 s (converged)
+
+Krylov TRON Newton-CG fit: converged (NLL = -145.60098, EDM = 6.737e-11, |g_proj| = 1.807e-12, iters = 2, HVPs = 8, 0.000s)
+POIs (matrix-free PCG errors):
+  r                           -0.805598 +/- 0.467616
+Free parameters (showing 3 of 3):
+  lumi                                +0.000853
+  bkgnorm                             +0.017467
+  r                                   -0.805598
+##### stat01c
+$ fit --r-min 0 --r-max 20
+  reading histograms from stat01c/shapes.root
+fit: 3 free parameters, 0 fixed ()
+  L-BFGS-B: 8 iterations, NLL -11.794371, CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH
+  Newton: 1 step(s), EDM 1.28e-16
+  converged; NLL -11.794371; smallest Hessian eigenvalue 0.999; 0.0 s
+
+parameters:
+lumi                                        +0.0337 ± 0.9996
+bkgnorm                                     +0.4468 ± 0.9290
+r                                           +0.6512 ± 0.6560
+
+least-constrained directions:
+eigenvalue 0.999: +1.00 lumi, -0.04 r, -0.02 bkgnorm
+eigenvalue 1.07: +0.94 bkgnorm, -0.35 r, +0.00 lumi
+eigenvalue 2.79: +0.94 r, +0.35 bkgnorm, +0.05 lumi
+$ limits
+  reading histograms from stat01c/shapes.root
+card (stat01c/card.txt)
+  Asimov dataset: background-only fit to the data (NLL -11.2826, converged)
+  Asimov best fit r = 0 (should be ~0)
+  expected: exp-2 0.7958, exp-1 1.0734, exp0 1.5245, exp+1 2.2018, exp+2 3.0777
+  data best fit r = 0.6512
+  observed: 1.9283
+$ significance
+  reading histograms from stat01c/shapes.root
+card (stat01c/card.txt)
+  significance: best fit r = 0.6512, q0 = 1.0235, Z = 1.0117, p = 0.15584
+$ krylov-fit
+  reading histograms from stat01c/shapes.root
+fit_krylov: 3 free parameters, 0 fixed
+  L-BFGS-B warmup: 3 iters, NLL -11.794370
+  Krylov TRON: 2 outer iter(s), 8 HVPs, EDM 2.96e-09, NLL -11.794371, 0.000 s (converged)
+
+Krylov TRON Newton-CG fit: converged (NLL = -11.794371, EDM = 2.96e-09, |g_proj| = 8.665e-10, iters = 2, HVPs = 8, 0.000s)
+POIs (matrix-free PCG errors):
+  r                           +0.651190 +/- 0.655981
+Free parameters (showing 3 of 3):
+  lumi                                +0.033720
+  bkgnorm                             +0.446752
+  r                                   +0.651190

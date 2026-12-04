@@ -1,0 +1,105 @@
+# REV-STAT-02(a): cd p0diag_inputs/a; combine-fit diagnostics bb.txt --out out_lin --no-plots ; --toys 4000 ; expl.txt
+# diagnostics bb.txt (linear)
+wrote:
+diagnostics.json
+fitDiagnosticsCSV.csv
+fitDiagnosticsCSV_zscore.txt
+zscores.txt
+# toys 4000
+# expl.txt
+== out_lin/fitDiagnosticsCSV.csv
+RegionName BinNumber bprefit bprefit_err bpostfit bpostfit_err data data_err
+ch 1 100 14.1421 100 8.16497 100 10.5214
+== out_toy/fitDiagnosticsCSV.csv
+RegionName BinNumber bprefit bprefit_err bpostfit bpostfit_err data data_err
+ch 1 100 14.1722 100 8.15839 100 10.5214
+== out_expl/fitDiagnosticsCSV.csv
+RegionName BinNumber bprefit bprefit_err bpostfit bpostfit_err data data_err
+ch 1 100 14.1659 100 8.16953 100 10.5214
+out_lin fit_b total [100.0, 8.164965809446352] fit_s total [100.0, 10.000002224450554] r {'value': 0.0, 'error': 17.320508065849314}
+out_toy fit_b total [100.0, 8.158389505598178] fit_s total [100.0, 12.768709373039053] r {'value': 0.0, 'error': 17.320508065849314}
+
+# REV-STAT-02(b)/REV-ARCH-01: combine-fit diagnostics count2poi.txt --model multiSignalModel --po 'map=.*/sigA:rA[1,0,10]' --po 'map=.*/sigB:rB[1,0,10]' --out out_lin --no-plots  (and --toys 4000)
+out_lin {'lumi': (0.0, 1.0), 'bnorm': (0.0, 1.0), 'rA': (1.25, 1.6877), 'rB': (1.25, 1.1449)}
+  A total [30.000000073634723, 5.477225588370408] {'sigA': [6.2499999804660735, 8.405379311782124], 'sigB': [3.750000030634217, 3.4185546141645435], 'bkg': [20.000000062534433, 3.774738684789774]}
+  B total [25.0000000803159, 5.0000000160752105] {'sigA': [2.4999999921864293, 3.362151724710432], 'sigB': [7.500000061268434, 6.837109228329087], 'bkg': [15.000000026861034, 1.6060868178363417]}
+out_toy {'lumi': (0.0, 1.0), 'bnorm': (0.0, 1.0), 'rA': (1.25, 1.6877), 'rB': (1.25, 1.1449)}
+  A total [30.000000073634723, 5.132471613034846] {'sigA': [6.2499999804660735, 6.812227508774244], 'sigB': [3.750000030634217, 3.0733695895158752], 'bkg': [20.000000062534433, 3.8602780078913375]}
+  B total [25.0000000803159, 4.947530937526137] {'sigA': [2.4999999921864293, 2.724891003509698], 'sigB': [7.500000061268434, 6.1467391790317505], 'bkg': [15.000000026861034, 1.6114273333062195]}
+
+# EXT-13: c_<v>/: combine-fit diagnostics card.txt --out nat --mask mask_SR=1 --save-norms --no-plots ; same --toys 4000 ; combine -M FitDiagnostics card.txt --setParameters mask_SR=1 --saveShapes --saveWithUncertainties
+rank bin                                                           n          b     b err       z  sat chi2
+   1 CR__b1                                                      100    100.000     7.888   +0.00     0.000
+   2 CR__b2                                                       80     80.000     6.764   +0.00     0.000
+   3 SR__b1 [MASKED]                                               -     50.000     8.038       -         -
+   4 SR__b2 [MASKED]                                               -     30.000     5.533       -         -
+saturated chi-square total 0.00 over 2 unmasked bins (2 masked bin(s) excluded)
+## full tree diff (ext2_diag_treediff.py c_61_37/out c_347_263/out)
+[fe.log] identical
+[fitDiagnosticsTest.root] 18 difference(s)
+    /shapes_fit_b/SR/data/fEYhigh[0]: 8.852952336023748 -> 19.645844464187576
+    /shapes_fit_b/SR/data/fEYhigh[1]: 7.137555079257133 -> 17.237846256973455
+    /shapes_fit_b/SR/data/fEYlow[0]: 7.788779413508266 -> 18.618966843009105
+    /shapes_fit_b/SR/data/fEYlow[1]: 6.05514266036603 -> 16.206968431771998
+    /shapes_fit_b/SR/data/fY[0]: 61.0 -> 347.0
+    /shapes_fit_b/SR/data/fY[1]: 37.0 -> 263.0
+    /shapes_fit_s/SR/data/fEYhigh[0]: 8.852952336023748 -> 19.645844464187576
+    /shapes_fit_s/SR/data/fEYhigh[1]: 7.137555079257133 -> 17.237846256973455
+    /shapes_fit_s/SR/data/fEYlow[0]: 7.788779413508266 -> 18.618966843009105
+    /shapes_fit_s/SR/data/fEYlow[1]: 6.05514266036603 -> 16.206968431771998
+    /shapes_fit_s/SR/data/fY[0]: 61.0 -> 347.0
+    /shapes_fit_s/SR/data/fY[1]: 37.0 -> 263.0
+    /shapes_prefit/SR/data/fEYhigh[0]: 8.852952336023748 -> 19.645844464187576
+    /shapes_prefit/SR/data/fEYhigh[1]: 7.137555079257133 -> 17.237846256973455
+    /shapes_prefit/SR/data/fEYlow[0]: 7.788779413508266 -> 18.618966843009105
+    /shapes_prefit/SR/data/fEYlow[1]: 6.05514266036603 -> 16.206968431771998
+    /shapes_prefit/SR/data/fY[0]: 61.0 -> 347.0
+    /shapes_prefit/SR/data/fY[1]: 37.0 -> 263.0
+[higgsCombineTest.FitDiagnostics.mH120.root] identical
+[nat.log] identical
+[nat/diagnostics.json] 2 difference(s)
+    /data/SR__b1: 61.0 -> 347.0
+    /data/SR__b2: 37.0 -> 263.0
+[nat/fitDiagnosticsCSV.csv] 2 difference(s)
+    line 4:
+    A: SR__b1 1 50 9.91856 50 8.03756 61 8.33787
+    B: SR__b1 1 50 9.91856 50 8.03756 347 19.1393
+    line 5:
+    A: SR__b2 1 30 6.49363 30 5.53325 37 6.61852
+    B: SR__b2 1 30 6.49363 30 5.53325 263 16.7304
+[nat/fitDiagnosticsCSV_zscore.txt] 2 difference(s)
+    line 3:
+    A: 3 SR__b1 50 8.03756 61
+    B: 3 SR__b1 50 8.03756 347
+    line 4:
+    A: 4 SR__b2 30 5.53325 37
+    B: 4 SR__b2 30 5.53325 263
+[nat/zscores.txt] identical
+[nattoy.log] identical
+[nattoy/diagnostics.json] 2 difference(s)
+    /data/SR__b1: 61.0 -> 347.0
+    /data/SR__b2: 37.0 -> 263.0
+[nattoy/fitDiagnosticsCSV.csv] 2 difference(s)
+    line 4:
+    A: SR__b1 1 50 10.0998 50 8.11619 61 8.33787
+    B: SR__b1 1 50 10.0998 50 8.11619 347 19.1393
+    line 5:
+    A: SR__b2 1 30 6.59404 30 5.54331 37 6.61852
+    B: SR__b2 1 30 6.59404 30 5.54331 263 16.7304
+[nattoy/fitDiagnosticsCSV_zscore.txt] 2 difference(s)
+    line 3:
+    A: 3 SR__b1 50 8.11619 61
+    B: 3 SR__b1 50 8.11619 347
+    line 4:
+    A: 4 SR__b2 30 5.54331 37
+    B: 4 SR__b2 30 5.54331 263
+[nattoy/zscores.txt] identical
+SUMMARY: 7 file(s) differ out of 13
+## second tree diff: impacts --mask, front-end GoodnessOfFit/MultiDimFit with mask_SR=1
+[femdf.log] identical
+[higgsCombineTest.GoodnessOfFit.mH120.root] identical
+[higgsCombineTest.MultiDimFit.mH120.root] identical
+[imp.log] identical
+[imp/impacts.json] identical
+[imp/impacts.pdf] identical
+SUMMARY: 0 file(s) differ out of 14

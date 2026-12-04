@@ -1,0 +1,7 @@
+$ combine-fit hs3 c1_count.txt --to-pyhf c1_count.json
+Loaded datacard model '/Users/derekgrove/Code/combine-fit/research/review/07_external_repro/interop_inputs/cards/c1_count.txt': 1 channels, 1 bins, 2 cells, 3 parameters (POI = r)
+wrote px/c1_count.json
+$ python -c "pyhf.Workspace(json.load(open(\"c1_count.json\")))"
+pyhf.exceptions.InvalidSpecification: None is not of type 'number'.
+	Path: measurements[0].config.parameters[0].bounds[0][1]
+	Instance: None Schema: workspace.json

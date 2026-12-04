@@ -1,0 +1,4 @@
+rc=0
+Limit r < 12.2081; r max < 20
+Limit: r < 12.2119 +/- 0.00287299 @ 95% credibility
+higgsCombineBTlnN.BayesianToyMC.mH120.1.root 1 {'limit': [12.211864689687555], 'limitErr': [0.0028729902418044005], 'mh': [120.0], 'syst': [1], 'iToy': [0], 'iSeed': [1], 'iChannel': [0], 't_cpu': [0.0], 't_real': [0.0], 'quantileExpected': [-1.0]}

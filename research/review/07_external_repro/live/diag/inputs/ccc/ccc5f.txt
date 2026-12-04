@@ -1,0 +1,12 @@
+imax 4
+jmax 1
+kmax 2
+shapes * * FAKE
+bin ee_1 ee_2 mm_1 mm_2
+observation 20 14 25 9
+bin ee_1 ee_1 ee_2 ee_2 mm_1 mm_1 mm_2 mm_2
+process sig bkg sig bkg sig bkg sig bkg
+process 0 1 0 1 0 1 0 1
+rate 4 12 3 9 6 14 2 8
+lumi lnN 1.05 1.05 1.05 1.05 1.05 1.05 1.05 1.05
+bkgsys lnN - 1.10 - 1.10 - 1.10 - 1.10

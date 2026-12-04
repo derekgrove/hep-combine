@@ -1,0 +1,19 @@
+models: 360 ok, 0 errors
+Auto resolves: Counter({'Exhaustive': 360})
+Auto == Exhaustive value in 360 / 360
+ALL        n=360 BnB worse 1 better 7 | maxgap +0.3378 | fallback fired 0 | models with unsound prune 0 | CD worse 9 better 5 max +2.385
+      BnB worse: twoslot:s326 total=12 d=+0.337800 eval=7 res=BranchAndBound fb=0 unsound=0
+count      n= 96 BnB worse 0 better 0 | maxgap +0.0000 | fallback fired 0 | models with unsound prune 0 | CD worse 0 better 0 max +0.000
+formula    n= 41 BnB worse 0 better 0 | maxgap +0.0000 | fallback fired 0 | models with unsound prune 0 | CD worse 0 better 0 max +0.000
+hard       n= 43 BnB worse 0 better 0 | maxgap +0.0000 | fallback fired 0 | models with unsound prune 0 | CD worse 0 better 0 max +0.000
+negpoi     n= 56 BnB worse 0 better 0 | maxgap +0.0000 | fallback fired 0 | models with unsound prune 0 | CD worse 0 better 0 max +0.000
+nuis       n= 39 BnB worse 0 better 0 | maxgap +0.0000 | fallback fired 0 | models with unsound prune 0 | CD worse 0 better 0 max +0.000
+plain      n= 36 BnB worse 0 better 0 | maxgap +0.0000 | fallback fired 0 | models with unsound prune 0 | CD worse 0 better 0 max +0.000
+twoslot    n= 49 BnB worse 1 better 7 | maxgap +0.3378 | fallback fired 0 | models with unsound prune 0 | CD worse 9 better 5 max +2.385
+      BnB worse: twoslot:s326 total=12 d=+0.337800 eval=7 res=BranchAndBound fb=0 unsound=0
+with-count n= 96 BnB worse 0 better 0 | maxgap +0.0000 | fallback fired 0 | models with unsound prune 0 | CD worse 0 better 0 max +0.000
+
+cost (models where BnB did not fall back):
+  1-16: n=148 fallback=0 evaluated 613/1520 = 0.40 | wall exh 10.3s bnb 17.8s ratio 1.72 | median per-model ratio 1.92 | CD wall 7.5s
+  17-64: n=155 fallback=0 evaluated 1546/5427 = 0.28 | wall exh 99.8s bnb 72.8s ratio 0.73 | median per-model ratio 0.64 | CD wall 24.5s
+  65-256: n=57 fallback=0 evaluated 1895/7000 = 0.27 | wall exh 170.0s bnb 283.9s ratio 1.67 | median per-model ratio 0.33 | CD wall 50.9s

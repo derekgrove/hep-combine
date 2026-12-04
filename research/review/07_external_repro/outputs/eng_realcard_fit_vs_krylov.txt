@@ -1,0 +1,27 @@
+card cms_combine_showcase/card1_cms_susy_1786bin_88lnN/TChiWZ_1786bin_88lnN_autoMCStats.txt: 1786 bins, 97 parameters, r range (-5.0, 20.0)
+OBS fit:    r = +0.00003000 +- 0.439753  conv=true msg="converged" edm=2.93e-7 nll=-1877571.029792371 median wall 5.80s (n=1) at_bound=[]
+OBS krylov: r = -0.00000380 +- 0.439748  conv=true msg="converged" edm=2.81e-8 nll=-1877571.029792665 median wall 4.05s outer=4 hvps=387 at_bound=[]
+OBS nll(krylov) - nll(fit) = -2.941e-7; max |dtheta|/sigma_fit = 2.151e-4 (tnp_elNOT_Prompt_ISOID_fs)
+OBS r=0 fixed: fit nll -1877571.029792641 conv=true | krylov nll -1877571.029792665 conv=true | q(fit) = -0.000001  q(krylov) = -0.000000  [q with min over both: -0.000000]
+OBS r=1 fixed: fit nll -1877568.672553232 conv=true | krylov nll -1877568.672553425 conv=true | q(fit) = 4.714478  q(krylov) = 4.714478  [q with min over both: 4.714478]
+toy | zeros | pinned(fit) | r_fit (conv) | r_kry (conv, msg) | nll_kry - nll_fit | worse-with-conv? | t_fit t_kry
+  0 |   27 |   0 | -1.24465 (true) | -1.24465 (true, converged) | -4.775e-7 |  | 4.7 4.9
+  1 |   38 |   1 | -1.46731 (true) | -1.46728 (true, converged) | -3.763e-7 |  | 4.4 4.5
+  2 |   24 |   0 | +0.71462 (true) | +0.71454 (true, converged) | -4.745e-7 |  | 4.0 4.0
+  3 |   23 |   0 | -1.08188 (true) | -1.08178 (true, converged) | -2.552e-7 |  | 4.6 4.9
+  4 |   31 |   0 | +0.11892 (true) | +0.11878 (true, converged) | -3.693e-7 |  | 4.8 3.9
+  5 |   20 |   0 | -0.29378 (true) | -0.29378 (true, converged) | -6.312e-7 |  | 5.1 5.7
+  6 |   33 |   1 | -0.19071 (true) | -0.19062 (true, converged) | -9.155e-7 |  | 6.2 5.5
+  7 |   26 |   0 | -1.03611 (true) | -1.03596 (true, converged) | -5.825e-7 |  | 6.2 7.5
+  8 |   28 |   1 | -0.99312 (true) | -0.99294 (true, converged) | -5.495e-7 |  | 8.3 7.5
+  9 |   26 |   0 | -0.62416 (true) | -0.62416 (true, converged) | -2.328e-9 |  | 9.6 9.1
+ 10 |   29 |   0 | -0.53874 (true) | -0.53869 (true, converged) | -1.534e-7 |  | 8.5 7.6
+ 11 |   17 |   0 | -0.41191 (true) | -0.41198 (true, converged) | -8.927e-7 |  | 6.2 4.5
+ 12 |   30 |   0 | -0.34353 (true) | -0.34357 (true, converged) | -2.242e-7 |  | 4.7 4.8
+ 13 |   25 |   0 | -0.33305 (true) | -0.33299 (true, converged) | -5.621e-7 |  | 5.1 6.5
+ 14 |   25 |   0 | -0.72906 (true) | -0.72890 (true, converged) | -2.920e-7 |  | 5.3 4.8
+ 15 |   26 |   0 | -0.75307 (true) | -0.75317 (true, converged) | -4.862e-7 |  | 5.5 4.8
+ 16 |   26 |   0 | -0.05985 (true) | -0.05988 (true, converged) | -4.673e-7 |  | 6.5 7.8
+ 17 |   28 |   0 | -0.82452 (true) | -0.82457 (true, converged) | -2.196e-7 |  | 9.5 9.7
+ 18 |   27 |   0 | -1.23170 (true) | -1.23157 (true, converged) | -9.018e-7 |  | 8.3 7.6
+ 19 |   26 |   0 | -0.54600 (true) | -0.54614 (true, converged) | -4.610e-7 |  | 9.8 8.1

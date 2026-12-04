@@ -1,0 +1,44 @@
+total 24
+drwxr-xr-x@ 7 derekgrove  wheel  224 Dec  3 19:40 .
+drwxr-xr-x@ 8 derekgrove  wheel  256 Dec  3 19:40 ..
+drwxr-xr-x@ 3 derekgrove  wheel   96 Dec  3 19:40 bs
+-rw-r--r--@ 1 derekgrove  wheel  726 Dec  3 19:40 hybrid_grid.sub
+-rw-r--r--@ 1 derekgrove  wheel  560 Dec  3 19:40 hybrid_grid_tasks.txt
+drwxr-xr-x@ 2 derekgrove  wheel   64 Dec  3 19:40 logs
+-rwxr-xr-x@ 1 derekgrove  wheel  221 Dec  3 19:40 run_hybrid_grid.sh
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/front/ux/bs
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/front/ux/bs/bs
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/front/ux/bs/bs/logs
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/front/ux/bs/hybrid_grid.sub
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/front/ux/bs/hybrid_grid_tasks.txt
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/front/ux/bs/logs
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/front/ux/bs/run_hybrid_grid.sh
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/front/ux/bs2
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/front/ux/bs2/bs2
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/front/ux/bs2/bs2/logs
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/front/ux/bs2/hybrid_grid.sbatch
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/front/ux/bs2/hybrid_grid_tasks.txt
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/front/ux/bs2/logs
+/private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/front/ux/bs2/run_hybrid_grid.sh
+# Auto-generated HTCondor submission file for combine-fit HybridNew (10 jobs)
+# Prerequisite (before condor_submit): mkdir -p "bs/logs" && chmod +x "run_hybrid_grid.sh"
+universe                = vanilla
+executable              = run_hybrid_grid.sh
+arguments               = $(R_VAL) $(SEED) $(GRID_OUT)
+output                  = bs/logs/hybrid_grid_$(ClusterId)_$(ProcId).out
+error                   = bs/logs/hybrid_grid_$(ClusterId)_$(ProcId).err
+log                     = bs/logs/hybrid_grid_$(ClusterId).log
+request_cpus            = 4
+request_memory          = 2000MB
++JobFlavour             = "workday"
+should_transfer_files   = YES
+when_to_transfer_output = ON_EXIT
+queue R_VAL,SEED,GRID_OUT from hybrid_grid_tasks.txt
+#!/usr/bin/env bash
+set -euo pipefail
+R_VAL="$1"
+SEED="$2"
+GRID_OUT="$3"
+mkdir -p "$(dirname "$GRID_OUT")"
+export RAYON_NUM_THREADS=4
+combine -M HybridNew card.txt --singlePoint "$R_VAL" -s "$SEED" --saveGrid "$GRID_OUT"

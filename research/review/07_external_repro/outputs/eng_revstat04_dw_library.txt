@@ -1,0 +1,22 @@
+pois: ["r"]
+TRUTH profile scan (step 0.005): global min r=3.0200 nll=-43.255606; 68% interval [2.0200, 3.5450]
+TRUTH set 2dNLL<1: r in [0.7600, 3.5400] (profiled over all other params incl. m)
+TRUTH set 2dNLL<2.2957: r in [0.4250, 3.7750] (profiled over all other params incl. m)
+TRUTH set 2dNLL<5.9915: r in [-0.0350, 4.1800] (profiled over all other params incl. m)
+TRUTH local min near start: r=1.1200 nll=-42.943112 (dNLL vs global 0.3125)
+plain fit from start: r=1.1219 nll=-42.943116
+
+===== Singles =====
+best_poi_values=[3.021235274352433] best_nll=-43.255608 ndof=1
+warning: deeper minimum found during singles scan (NLL -43.255608 vs initial -42.943116, improvement 0.312492); updated global minimum and re-zeroed delta_nll
+singles: r best=3.0212 lo68=2.0238 hi68=3.5410
+points: 3 ; min delta_nll over points = 0.0000; row0 poi=[3.021235274352433]
+
+===== Impact("bkgsys") =====
+best_poi_values=[1.1218941681849581] best_nll=-42.943116 ndof=1
+impact: nuis_fit=[-0.8181359280554433, 0.1645874333732612, 1.1465108410221045]
+  r best=1.1219 at_lo=1.0304 at_hi=1.2174 impact=0.0956
+points: 3 ; min delta_nll over points = 0.0000; row0 poi=[1.1218941681849581]
+
+===== Contour2D =====
+ERR multi_dim_fit: unknown parameter 'm'

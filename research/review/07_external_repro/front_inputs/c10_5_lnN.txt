@@ -1,0 +1,13 @@
+imax 1
+jmax 1
+kmax *
+---
+bin ch
+observation 10
+---
+bin ch ch
+process sig bkg
+process 0 1
+rate 1 5
+---
+bunc lnN - 1.3

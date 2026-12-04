@@ -1,0 +1,28 @@
+BayesianFlatPrior.cc
+BayesianToyMC.cc
+MarkovChainMC.cc
+Significance.cc
+117:  std::vector<double> limits; double rMax = r->getMax();  
+122:        r->setMax(rMax*(0.5+RooRandom::uniform()));
+123:        r->setVal((0.1+0.5*RooRandom::uniform())*r->getMax()); 
+190:  double rMax = r->getMax();
+215:    if (limit >= 0.75*r->getMax()) { 
+216:      std::cout << "Limit " << r->GetName() << " < " << limit << "; " << r->GetName() << " max < " << r->getMax() << std::endl;
+217:      if (r->getMax()/rMax > 20) break;
+218:      r->setMax(r->getMax()*2); 
+252:  if (!uncapped_) r->setMin(signalForSignificance_);
+339:    double rval = poi.getVal() + (lowerLimit_ ? -3 : +3)*poi.getError(), rlow = poi.getVal(), rhigh = lowerLimit_ ? poi.getMin() : poi.getMax();
+395:        } while (rval < poi.getMax() && rval > poi.getMin());
+396:        return std::pair<double,double>(poi.getMax(), 0);
+405:    //poi.setMin(0); 
+406:    poi.setVal(0.05*poi.getMax());
+436:    while (std::abs(rval) >= tolerance * std::abs(rval > 0 ? poi.getMax() : poi.getMin())) {
+483:    double maxScan = poi.getMax()*0.7;
+487:    poi.setVal(0.05*poi.getMax());
+513:    TF1    *fit    = new TF1("fit","[0]*pow(abs(x-[1]), [2])+[3]",0,poi.getMax());
+rMax[] rc=0
+Significance: 11.3036
+rMax[--rMax 1] rc=0
+Significance: 11.3036
+rMax[--rMax 0.5] rc=0
+Significance: 11.3036

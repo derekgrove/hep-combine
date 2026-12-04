@@ -1,0 +1,20 @@
+## gmM
+>>> Method used is MultiDimFit
+combine: card_gmM.txt:14: 'gmM' (th) is not supported yet
+combine-fit: card_gmM.txt:14: 'gmM' (th) is not supported yet
+## trG
+>>> Method used is MultiDimFit
+combine: card_trG.txt:14: 'trG' (th) is not supported yet
+combine-fit: card_trG.txt:14: 'trG' (th) is not supported yet
+## unif
+>>> Method used is MultiDimFit
+combine: card_unif.txt:14: 'unif' (th) is not supported yet
+combine-fit: card_unif.txt:14: 'unif' (th) is not supported yet
+## dFD
+>>> Method used is MultiDimFit
+combine: card_dFD.txt:14: 'dFD' (th) is not supported yet
+combine-fit: card_dFD.txt:14: 'dFD' (th) is not supported yet
+## dFD2
+>>> Method used is MultiDimFit
+combine: card_dFD2.txt:14: 'dFD2' (th) is not supported yet
+combine-fit: card_dFD2.txt:14: 'dFD2' (th) is not supported yet

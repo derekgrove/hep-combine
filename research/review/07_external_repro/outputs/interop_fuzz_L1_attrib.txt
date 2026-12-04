@@ -1,0 +1,33 @@
+## L1 hgg_multipdf_ws 2457
+target=L1_hgg_multipdf_ws_auto base_len=21125 index=2457 mutation: sweep32@31=0x40000000  mutant_len=21125
+G 796352886
+  15: hep_root::file::RootFile<S>::open
+  16: combine_fit::workspace::read_rooworkspace
+## L1 hgg_multipdf_ws 2378
+target=L1_hgg_multipdf_ws_auto base_len=21125 index=2378 mutation: sweep32@11=0x80000000  mutant_len=21125
+outcome: Err(failed to parse ROOT file tmp/L1_hgg_multipdf_ws_auto.94385.root: malformed ROOT data at byte 43628638570020934: cannot read 301055952 bytes: failed to fill whole buffer)
+## L1 t2w_parametric_ws 560
+target=L1_t2w_parametric_ws_auto base_len=17400 index=560 mutation: arith16@30-16  mutant_len=17400
+G 779251567
+  15: hep_root::file::RootFile<S>::open
+  16: combine_fit::workspace::read_rooworkspace
+## L1 t2w_parametric_ws 1263
+target=L1_t2w_parametric_ws_auto base_len=17400 index=1263 mutation: splice[14015+100]->over@149  mutant_len=17400
+G 1827782971
+  15: hep_root::file::RootFile<S>::open
+  16: combine_fit::workspace::read_rooworkspace
+## L1 ws 1481
+target=L1_ws_auto base_len=9560 index=1481 mutation: dup[6382+135]->ins@68  mutant_len=9695
+G 755394055
+  15: hep_root::file::RootFile<S>::open
+  16: combine_fit::workspace::read_rooworkspace
+## L1 ws 987
+target=L1_ws_auto base_len=9560 index=987 mutation: dup[3759+133]->ins@149  mutant_len=9693
+G 1099173183
+  15: hep_root::file::RootFile<S>::open
+  16: combine_fit::workspace::read_rooworkspace
+## L1 ws 1011
+target=L1_ws_auto base_len=9560 index=1011 mutation: dup[4997+189]->ins@150  mutant_len=9749
+G 2083637497
+  15: hep_root::file::RootFile<S>::open
+  16: combine_fit::workspace::read_rooworkspace

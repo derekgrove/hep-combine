@@ -1,0 +1,11 @@
+test ext02_counterexample_multimodal_floating_mh_exact_winner ... FAILED
+test ext02_two_slots_on_same_channel_soundness ... ok
+test ext01_all_gmn_orders_and_pulled_lnn_masked_and_unmasked ... ok
+test rev_stat_03_discrete_envelope_limits_pmu_and_injected_signal ... ok
+test ext10_auto_threshold_and_bma_strategy_honesty ... ok
+test ext09_property_bnb_matches_exhaustive_on_36_randomized_models ... ok
+test ext01_counterexample_7cat_gmn1_128_combos_exact_winner_and_profile ... ok
+thread 'ext02_counterexample_multimodal_floating_mh_exact_winner' (7425137) panicked at tests/hardening_discrete.rs:563:5:
+EXT-02 multi-start should find global sub-fit minimum without violation: ["BranchAndBound detected lower-bound violation on default combo [0, 0] (lower_bound=15.576560 > achieved=11.390020 + margin=1.000e-4); falling back to Exhaustive"]
+test result: FAILED. 6 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.56s
+exit=101

@@ -1,0 +1,6 @@
+### parametric-fit tests/vectors/validate/ws.root
+combine-fit: workspace 'w' contains no PDFs
+### parametric-fit tests/vectors/validate/ws_pdf.root
+### parametric-fit tests/vectors/validate/ws_unread.root
+### parametric-fit research/review/06_external_repro/live/inputs/asimov/ws_N1.root
+warning: workspace 'w' has no ModelConfig; heuristically selected PDF 'bkg' and dataset 'data_obs' (specify CompileOptions::pdf_name/data_name or use compile_workspace_strict to disable heuristic selection)

@@ -1,0 +1,8 @@
+rc=0
+Limit: r < 12.182 @ 95% credibility
+Generate toy 2/2
+Limit: r < 6.64496 @ 95% credibility
+mean   expected limit: r < 9.41347 +/- 2.76851 @ 95%CL (2 toyMC)
+median expected limit: r < 9.41347 @ 95%CL (2 toyMC)
+higgsCombineBTt2.BayesianToyMC.mH120.7.root
+higgsCombineBTt2.BayesianToyMC.mH120.7.root 2 {'limit': [12.181977469216056, 6.644962697821287], 'limitErr': [0.0, 0.0], 'mh': [120.0, 120.0], 'syst': [1, 1], 'iToy': [1, 2], 'iSeed': [7, 7], 'iChannel': [0, 0], 't_cpu': [0.0, 0.0], 't_real': [0.0, 0.0], 'quantileExpected': [-1.0, -1.0]}

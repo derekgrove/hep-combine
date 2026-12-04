@@ -1,0 +1,21 @@
+imax 2
+jmax 2
+kmax *
+---------------
+bin         a     b
+observation 12    3
+---------------
+bin         a     a     a     b     b     b
+process     sig   bkg   fake  sig   bkg   fake
+process     0     1     2     0     1     2
+rate        2.0   10.0  0.0   1.5   2.0   0.0
+---------------
+sym_small   lnN   -     1.004 -     -     1.004 -
+sym_below   lnN   -     0.996 -     -     -     -
+sym_edge    lnN   -     0.995 -     -     -     -
+asym_small  lnN   -     0.996/1.003 - -   -     -
+asym_mixed  lnN   -     0.990/1.004 - -   -     -
+coh         lnN   1.004 1.004 -     1.004 1.004 -
+fake_stat   gmN 0 -     -     0.8   -     -     0.5
+lumi        lnN   1.02  -     -     1.02  -     -
+grp group = sym_small lumi coh

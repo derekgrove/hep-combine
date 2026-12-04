@@ -1,0 +1,27 @@
+== sl_gauss  m1 [101.5307, 80.6887] m3 [13.7688, 6.1933] c [0.0926, 0.0785]
+  full  obs 3.6822 exp [1.695, 2.2652, 3.1624, 4.4403, 5.9776] rhat 0.7089
+  slv1  obs 3.4376 exp [1.6467, 2.204, 3.0835, 4.3413, 5.8608] rhat 0.4858
+  slv2  obs 3.4428 exp [1.6454, 2.2011, 3.0775, 4.3296, 5.8406] rhat 0.5028
+== sl_skew  m1 [2.5037, 1.0607] m3 [2.9117, 0.0626] c [0.332, 0.0719]
+  full  obs 1.9111 exp [0.7791, 1.071, 1.569, 2.3671, 3.4707] rhat 0.3828
+  slv1  obs 1.6873 exp [0.7839, 1.0899, 1.6142, 2.4514, 3.5986] rhat 0.0550
+  slv2  obs 1.7197 exp [0.7641, 1.058, 1.5622, 2.3721, 3.4914] rhat 0.1520
+## CLI sl_gauss
+SimplifiedLikelihood (SLv2): 2 bins, sum(obs) = 187, sum(bkg) = 182.219, sum(sig) = 10, M3 = present
+SLv2 asymptotic CLs limits (95% CL):
+  Observed      : r < 3.4428
+  Expected exp-2: r < 1.6454
+  Expected exp-1: r < 2.2011
+  Expected  exp0: r < 3.0775
+  Expected exp+1: r < 4.3296
+  Expected exp+2: r < 5.8406
+## CLI sl_skew
+SimplifiedLikelihood (SLv2): 2 bins, sum(obs) = 4, sum(bkg) = 3.56436, sum(sig) = 3.5, M3 = present
+SLv2 asymptotic CLs limits (95% CL):
+  Observed      : r < 1.7197
+  Expected exp-2: r < 0.7641
+  Expected exp-1: r < 1.0580
+  Expected  exp0: r < 1.5622
+  Expected exp+1: r < 2.3721
+  Expected exp+2: r < 3.4914
+prefit-moment SLv1 obs 3.6951 exp0 3.1700 rhat 0.7089

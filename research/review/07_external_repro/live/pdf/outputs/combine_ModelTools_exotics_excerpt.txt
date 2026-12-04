@@ -1,0 +1,215 @@
+                    nuisances -= 1
+                continue
+            if re.match("[0-9]+", lsyst):
+                lsyst = "theta" + lsyst
+            if pdf == "lnN" or pdf == "lnU" or pdf == "gmM" or pdf == "trG" or pdf.startswith("shape"):
+                pass  # nothing special to do
+            elif pdf == "gmN":
+                args = [int(f[2])]
+                numbers = f[3:]
+            elif pdf == "unif":
+                args = [float(f[2]), float(f[3])]
+                numbers = f[4:]
+            elif pdf == "dFD" or pdf == "dFD2":
+                args = [float(f[2])]
+                numbers = f[3:]
+            elif pdf == "constr":
+                args = f[2:]
+                ret.systs.append([lsyst, nofloat, pdf, args, []])
+                ret.add_syst_id(lsyst)
+                continue
+            elif pdf == "param":
+=====
+                self.globalobs.append("%s_In" % n)
+                if self.options.bin:
+                    self.out.var("%s_In" % n).setConstant(True)
+                if self.options.optimizeBoundNuisances and not is_func_scaled:
+                    self.out.var(n).setAttribute("optimizeBounds")
+            elif pdf == "gmM":
+                val = 0
+                for c in errline.values():  # list channels
+                    for v in c.values():  # list effects in each channel
+                        if v != 0:
+                            if val != 0 and v != val:
+                                raise RuntimeError(f"Error: line {n} contains two different uncertainties {v:g}, {val:g}, which is not supported for gmM")
+                            val = v
+                if val == 0:
+                    raise RuntimeError("Error: line %s contains all zeroes")
+                theta = val * val
+                kappa = 1 / theta
+                self.doObj(
+                    "%s_Pdf" % n,
+                    "Gamma",
+                    "%s[1,%f,%f], %s_In[%g,%g,%g], %s_scaling[%g], 0"
+                    % (
+                        n,
+                        max(0.01, 1 - 5 * val),
+                        1 + 5 * val,
+                        n,
+                        kappa,
+                        1,
+                        2 * kappa + 4,
+                        n,
+                        theta,
+                    ),
+                )
+                self.globalobs.append("%s_In" % n)
+                if self.options.bin:
+                    self.out.var("%s_In" % n).setConstant(True)
+            elif pdf == "gmN":
+                if False:
+                    # old version, that creates a poisson with a very large range
+                    self.doObj(
+                        "%s_Pdf" % n,
+                        "Poisson",
+                        "%s_In[%d,0,%d], %s[0,%d], 1" % (n, args[0], 2 * args[0] + 5, n, 2 * args[0] + 5),
+                    )
+                else:
+                    # new version, that creates a poisson with a narrower range (but still +/- 7 sigmas)
+                    # print "Searching for bounds for",n,"poisson with obs",args[0]
+                    minExp = args[0] + 1 if args[0] > 0 else 0
+                    while (ROOT.TMath.Poisson(args[0], minExp) > 1e-12) and minExp > 0:
+                        # print "Poisson(%d, minExp = %f) = %g > 1e-12" % (args[0], minExp, ROOT.TMath.Poisson(args[0], minExp))
+                        minExp *= 0.8
+                    maxExp = args[0] + 1
+                    while ROOT.TMath.Poisson(args[0], maxExp) > 1e-12:
+                        # print "Poisson(%d, maxExp = %f) = %g > 1e-12" % (args[0], maxExp, ROOT.TMath.Poisson(args[0], maxExp))
+                        maxExp *= 1.2
+                    minObs = args[0]
+                    while minObs > 0 and (ROOT.TMath.Poisson(minObs, args[0] + 1) > 1e-12):
+                        # print "Poisson(minObs = %d, %f) = %g > 1e-12" % (minObs, args[0]+1, ROOT.TMath.Poisson(minObs, args[0]+1))
+                        minObs -= sqrt(args[0]) if args[0] > 10 else 1
+                    maxObs = args[0] + 2
+                    while ROOT.TMath.Poisson(maxObs, args[0] + 1) > 1e-12:
+                        # print "Poisson(maxObs = %d, %f) = %g > 1e-12" % (maxObs, args[0]+1, ROOT.TMath.Poisson(maxObs, args[0]+1))
+                        maxObs += sqrt(args[0]) if args[0] > 10 else 2
+                    self.doObj(
+                        "%s_Pdf" % n,
+                        "Poisson",
+                        "%s_In[%d,%f,%f], %s[%f,%f,%f], 1" % (n, args[0], minObs, maxObs, n, args[0] + 1, minExp, maxExp),
+                    )
+                self.globalobs.append("%s_In" % n)
+                if self.options.bin:
+                    self.out.var("%s_In" % n).setConstant(True)
+            elif pdf == "trG":
+                trG_min = -7
+                trG_max = +7
+                for b in errline.keys():
+                    for v in errline[b].values():
+                        if v > 0 and 1.0 + trG_min * v < 0:
+                            trG_min = -1.0 / v
+                        if v < 0 and 1.0 + trG_max * v < 0:
+                            trG_max = -1.0 / v
+                r = f"{trG_min:f},{trG_max:f}"
+                self.doObj("%s_Pdf" % n, "Gaussian", f"{n}[0,{r}], {n}_In[0,{r}], 1")
+                self.globalobs.append("%s_In" % n)
+                if self.options.bin:
+                    self.out.var("%s_In" % n).setConstant(True)
+            elif pdf == "lnU" or pdf == "shapeU":
+                self.doObj("%s_Pdf" % n, "Uniform", "%s[-1,1]" % n)
+            elif pdf == "unif":
+                self.doObj("%s_Pdf" % n, "Uniform", f"{n}[{args[0]:f},{args[1]:f}]")
+            elif pdf == "flatParam" and self.options.flatParamPrior:
+                c_param_name = self.getSafeNormName(n)
+                if self.out.var(c_param_name):
+                    v, x1, x2 = self.out.var(c_param_name).getVal(), self.out.var(c_param_name).getMin(), self.out.var(c_param_name).getMax()
+                    self.DC.toCreateFlatParam[c_param_name] = [v, x1, x2]
+                else:
+                    # have to assume the rest of the line is given to specify
+                    if not len(args):
+                        print(
+                            "ERROR in flatParam - you need to include nominal value (v) and range  - name flatParam v [x1,x2] when including flat prior for parameter",
+                            c_param_name,
+                        )
+                        exit(0)
+                    v = float(args[0])
+                    try:
+                        x1, x2 = args[1].strip("[]").split(",")
+                    except Exception:
+                        print(
+                            "ERROR in flatParam - you need to include nominal value (v) and range  - name flatParam v [x1,x2] when including flat prior for parameter",
+                            c_param_name,
+                        )
+                        exit(0)
+                    self.DC.toCreateFlatParam[c_param_name] = [v, float(x1), float(x2)]
+
+            elif pdf == "dFD" or pdf == "dFD2":
+                dFD_min = -(1 + 8 / args[0])
+                dFD_max = +(1 + 8 / args[0])
+                for b in errline.keys():
+                    for v in errline[b].values():
+                        if v > 0 and 1.0 + dFD_min * v < 0:
+                            dFD_min = -1.0 / v
+                        if v < 0 and 1.0 + dFD_max * v < 0:
+                            dFD_max = -1.0 / v
+                r = f"{dFD_min:f},{dFD_max:f}"
+                # r = "%f,%f" % (-(1+8/args[0]), +(1+8/args[0]));
+                # r = "-1,1"
+                if pdf == "dFD":
+                    self.doObj(
+                        "%s_Pdf" % n,
+                        ROOFIT_EXPR_PDF,
+                        f"'1/(2*(1+exp({args[0]:f}*((@0-@1)-1)))*(1+exp(-{args[0]:f}*((@0-@1)+1))))', {n}[0,{r}], {n}_In[0,{r}]",
+                    )
+                else:
+                    self.doObj(
+                        "%s_Pdf" % n,
+                        ROOFIT_EXPR_PDF,
+                        f"'1/(2*(1+exp({args[0]:f}*(@0-1)))*(1+exp(-{args[0]:f}*(@0+1))))', {n}[0,{r}], {n}_In[0,{r}]",
+                    )
+                self.globalobs.append("%s_In" % n)
+                if self.options.bin:
+                    self.out.var("%s_In" % n).setConstant(True)
+            elif pdf == "constr":
+                print("-------------- WARNING, constraint found --> make sure that you know what you are doing!")
+                ## I want to construct this line
+                ## constr1_In[0.],RooFormulaVar::fconstr1("r_Bin0+r_Bin2-2*r_Bin1",{r_Bin0,r_Bin1,r_Bin2}),constr1_S[0.001000]
+                ##  Assuming args=
+                ##   r_Bin0+r_Bin2-2*r_Bin1 0.001
+                ## or r_Bin0+r_Bin2-2*r_Bin1 {r_Bin0,r_Bin1,r_Bin2} 0.001000
+                ## the parameter can be a number or a variable
+                d = {
+                    "pdf": "%s_Pdf" % n,
+                    "name": n,
+                    "function": "%s_Func" % n,
+                    "in": "%s_In" % n,
+                    "sigma": "%s_S" % n,
+                    "formula": args[0],
+                    "param": args[-1],
+=====
+                    if errline[b][p] == 0.0:
+                        continue
+                    if pdf.startswith("shape") and pdf.endswith("?"):  # might be a lnN in disguise
+                        if not self.isShapeSystematic(b, p, n):
+                            pdf = "lnN"
+                    if pdf.startswith("shape"):
+                        continue
+                    if pdf == "lnN" and errline[b][p] == 1.0:
+                        continue
+                    if pdf == "lnN" or pdf == "lnU":
+                        if isinstance(errline[b][p], list):
+                            elow, ehigh = errline[b][p]
+                            alogNorms.append((elow, ehigh, n))
+                        else:
+                            logNorms.append((errline[b][p], n))
+                    elif pdf == "gmM":
+                        factors.append(n)
+                    # elif pdf == "trG" or pdf == "unif" or pdf == "flatParam" or pdf == "dFD" or pdf == "dFD2":
+                    elif pdf == "trG" or pdf == "unif" or pdf == "dFD" or pdf == "dFD2":
+                        myname = f"n_exp_shift_bin{b}_proc_{p}_{n}"
+                        self.doObj(myname, ROOFIT_EXPR, f"'1+{errline[b][p]:f}*@0', {n}")
+                        factors.append(myname)
+                    elif pdf == "gmN":
+                        factors.append(n)
+                        if abs(errline[b][p] * args[0] - self.DC.exp[b][p]) > max(0.05 * max(self.DC.exp[b][p], 1), errline[b][p]):
+                            raise RuntimeError(
+                                "Values of N = %d, alpha = %g don't match with expected rate %g for systematics %s "
+                                % (args[0], errline[b][p], self.DC.exp[b][p], n)
+                            )
+                        if gamma != None:
+                            raise RuntimeError("More than one gmN uncertainty for the same bin and process (second one is %s)" % n)
+                        gamma = n
+                        nominal = errline[b][p]
+                        # The case with N=0 isn't relevant if the process provides its own normalisation,
+                        # so we don't need to do anything special to handle it here.
+                        if args[0] > 0:

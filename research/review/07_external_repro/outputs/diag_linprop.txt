@@ -1,0 +1,127 @@
+card00 fit_s pois=1 ch=3 procs=3 lnN=1 shape=2 mask=None frozenBB=False: max|lin/ref-1| = 2.57e-10  max toy-vs-lin pull = -1.65  -> OK
+    ch0__b1    total             ref    26.5566 lin    26.5566 (+2.69e-11) toy    26.9022 (pull +1.16)
+    ch0__b1    total_background  ref    32.9932 lin    32.9932 (+1.54e-11) toy    33.1513 (pull +0.43)
+    ch0__b1    sig               ref    27.2062 lin    27.2062 (+1.84e-11) toy    27.0601 (pull -0.48)
+    ch0__b1    bkg0              ref    26.8028 lin    26.8028 (+3.04e-11) toy    26.9231 (pull +0.40)
+    ch0__b1    bkg1              ref    12.3559 lin    12.3559 (+1.99e-10) toy    12.3062 (pull -0.36)
+    ch0__b2    total             ref    34.2127 lin    34.2127 (+3.70e-11) toy    33.9967 (pull -0.56)
+    ch0__b2    total_background  ref    37.0714 lin    37.0714 (+2.16e-11) toy    36.7146 (pull -0.86)
+    ch0__b2    sig               ref    16.5380 lin    16.5380 (+1.80e-11) toy    16.4498 (pull -0.48)
+    ch0__b2    bkg0              ref    14.3723 lin    14.3723 (+7.71e-11) toy    14.2587 (pull -0.71)
+    ch0__b2    bkg1              ref    31.6583 lin    31.6583 (+7.51e-11) toy    31.3674 (pull -0.82)
+    ch0__b3    total             ref    23.4783 lin    23.4783 (+1.87e-11) toy    23.0706 (pull -1.55)
+    ch0__b3    total_background  ref    26.4816 lin    26.4816 (+8.51e-11) toy    25.9928 (pull -1.65)
+    ch0__b3    sig               ref    16.3699 lin    16.3699 (+1.60e-11) toy    16.2826 (pull -0.48)
+    ch0__b3    bkg0              ref    12.7587 lin    12.7587 (+1.23e-10) toy    12.5933 (pull -1.16)
+    ch0__b3    bkg1              ref    19.9130 lin    19.9130 (+1.14e-11) toy    19.6103 (pull -1.36)
+    ch1__b1    total             ref    32.1774 lin    32.1774 (+1.91e-11) toy    32.6911 (pull +1.43)
+    ch1__b1    total_background  ref    40.7996 lin    40.7996 (+1.30e-11) toy    40.3757 (pull -0.93)
+    ch1__b1    sig               ref    29.7102 lin    29.7102 (+3.44e-11) toy    29.6384 (pull -0.22)
+    ch1__b1    bkg0              ref    22.0302 lin    22.0302 (+1.05e-11) toy    21.8331 (pull -0.80)
+    ch1__b1    bkg1              ref    28.7106 lin    28.7106 (+6.58e-12) toy    28.3084 (pull -1.25)
+    ch1__b2    total             ref    34.1020 lin    34.1020 (+2.07e-12) toy    34.1733 (pull +0.19)
+    ch1__b2    total_background  ref    56.9566 lin    56.9566 (+1.03e-10) toy    57.5998 (pull +1.01)
+    ch1__b2    sig               ref    56.0012 lin    56.0012 (+3.50e-11) toy    55.8623 (pull -0.22)
+    ch1__b2    bkg0              ref    25.4108 lin    25.4108 (+1.54e-10) toy    25.4876 (pull +0.27)
+    ch1__b2    bkg1              ref    38.7814 lin    38.7814 (+2.86e-11) toy    38.9899 (pull +0.48)
+    ch1__b3    total             ref    29.4882 lin    29.4882 (+1.26e-12) toy    29.4120 (pull -0.23)
+    ch1__b3    total_background  ref    37.4139 lin    37.4139 (+1.75e-11) toy    37.0480 (pull -0.87)
+    ch1__b3    sig               ref    29.0018 lin    29.0018 (+3.05e-11) toy    28.9312 (pull -0.22)
+    ch1__b3    bkg0              ref    18.5548 lin    18.5548 (+9.02e-11) toy    18.4101 (pull -0.70)
+    ch1__b3    bkg1              ref    32.0912 lin    32.0912 (+8.52e-12) toy    31.8576 (pull -0.65)
+    ch2__b1    total             ref    24.5384 lin    24.5384 (+1.36e-11) toy    24.6102 (pull +0.26)
+    ch2__b1    total_background  ref    32.8629 lin    32.8629 (+4.27e-12) toy    32.8582 (pull -0.01)
+    ch2__b1    sig               ref    24.9575 lin    24.9575 (+5.90e-12) toy    24.8242 (pull -0.48)
+    ch2__b1    bkg0              ref    14.0524 lin    14.0524 (+5.77e-11) toy    13.9621 (pull -0.57)
+    ch2__b1    bkg1              ref    30.8346 lin    30.8346 (+3.34e-11) toy    30.7316 (pull -0.30)
+    ch2__b2    total             ref    31.8159 lin    31.8159 (+1.64e-11) toy    32.2839 (pull +1.32)
+    ch2__b2    total_background  ref    36.2717 lin    36.2717 (+3.28e-11) toy    36.8977 (pull +1.54)
+    ch2__b2    sig               ref    15.6539 lin    15.6539 (+1.05e-11) toy    15.5704 (pull -0.48)
+    ch2__b2    bkg0              ref    13.9222 lin    13.9222 (+2.57e-10) toy    13.8301 (pull -0.59)
+    ch2__b2    bkg1              ref    34.3067 lin    34.3067 (+2.94e-11) toy    34.6443 (pull +0.88)
+card00 fit_b pois=1 ch=3 procs=3 lnN=1 shape=2 mask=None frozenBB=False: max|lin/ref-1| = 3.86e-10  max toy-vs-lin pull = -1.55  -> OK
+    ch0__b1    total             ref    24.5622 lin    24.5622 (+1.66e-11) toy    24.4966 (pull -0.24)
+    ch0__b1    total_background  ref    24.5622 lin    24.5622 (+1.66e-11) toy    24.4966 (pull -0.24)
+    ch0__b1    bkg0              ref    19.8635 lin    19.8635 (+6.09e-12) toy    19.6687 (pull -0.88)
+    ch0__b1    bkg1              ref    11.6401 lin    11.6401 (+3.02e-10) toy    11.6420 (pull +0.01)
+    ch0__b2    total             ref    33.3858 lin    33.3858 (+2.33e-11) toy    33.7846 (pull +1.07)
+    ch0__b2    total_background  ref    33.3858 lin    33.3858 (+2.33e-11) toy    33.7846 (pull +1.07)
+    ch0__b2    bkg0              ref    12.8887 lin    12.8887 (+1.61e-12) toy    12.7994 (pull -0.62)
+    ch0__b2    bkg1              ref    30.0042 lin    30.0042 (+1.19e-11) toy    30.3820 (pull +1.13)
+    ch0__b3    total             ref    22.5879 lin    22.5879 (+6.78e-11) toy    22.3324 (pull -1.01)
+    ch0__b3    total_background  ref    22.5879 lin    22.5879 (+6.78e-11) toy    22.3324 (pull -1.01)
+    ch0__b3    bkg0              ref    10.3857 lin    10.3857 (+3.01e-10) toy    10.2571 (pull -1.11)
+    ch0__b3    bkg1              ref    18.7883 lin    18.7883 (+1.13e-11) toy    18.7043 (pull -0.40)
+    ch1__b1    total             ref    30.4887 lin    30.4887 (+4.39e-12) toy    30.1298 (pull -1.05)
+    ch1__b1    total_background  ref    30.4887 lin    30.4887 (+4.39e-12) toy    30.1298 (pull -1.05)
+    ch1__b1    bkg0              ref    15.1221 lin    15.1221 (+2.12e-10) toy    14.8599 (pull -1.55)
+    ch1__b1    bkg1              ref    25.8082 lin    25.8082 (+5.45e-12) toy    25.6361 (pull -0.60)
+    ch1__b2    total             ref    30.0914 lin    30.0914 (+4.90e-11) toy    30.2925 (pull +0.60)
+    ch1__b2    total_background  ref    30.0914 lin    30.0914 (+4.90e-11) toy    30.2925 (pull +0.60)
+    ch1__b2    bkg0              ref    15.6656 lin    15.6656 (+9.27e-11) toy    15.5090 (pull -0.89)
+    ch1__b2    bkg1              ref    25.7412 lin    25.7412 (+2.79e-11) toy    25.8471 (pull +0.37)
+    ch1__b3    total             ref    27.5519 lin    27.5519 (+7.06e-12) toy    27.7995 (pull +0.80)
+    ch1__b3    total_background  ref    27.5519 lin    27.5519 (+7.06e-12) toy    27.7995 (pull +0.80)
+    ch1__b3    bkg0              ref    15.8076 lin    15.8076 (+3.86e-10) toy    15.7631 (pull -0.25)
+    ch1__b3    bkg1              ref    27.4206 lin    27.4206 (+1.11e-10) toy    27.1916 (pull -0.75)
+    ch2__b1    total             ref    23.1136 lin    23.1136 (+1.40e-11) toy    22.9948 (pull -0.46)
+    ch2__b1    total_background  ref    23.1136 lin    23.1136 (+1.40e-11) toy    22.9948 (pull -0.46)
+    ch2__b1    bkg0              ref    13.4467 lin    13.4467 (+6.18e-11) toy    13.3087 (pull -0.92)
+    ch2__b1    bkg1              ref    23.9488 lin    23.9488 (+3.43e-11) toy    23.9249 (pull -0.09)
+    ch2__b2    total             ref    30.9445 lin    30.9445 (+1.07e-11) toy    30.9797 (pull +0.10)
+    ch2__b2    total_background  ref    30.9445 lin    30.9445 (+1.07e-11) toy    30.9797 (pull +0.10)
+    ch2__b2    bkg0              ref    13.2347 lin    13.2347 (+3.03e-10) toy    13.0531 (pull -1.23)
+    ch2__b2    bkg1              ref    30.9223 lin    30.9223 (+1.45e-10) toy    31.1059 (pull +0.53)
+card01 fit_s pois=2 ch=3 procs=3 lnN=3 shape=1 mask=None frozenBB=False: max|lin/ref-1| = 2.75e-10  max toy-vs-lin pull = +3.00  -> OK
+card01 fit_b pois=2 ch=3 procs=3 lnN=3 shape=1 mask=None frozenBB=False: max|lin/ref-1| = 1.41e-09  max toy-vs-lin pull = +2.01  -> OK
+card02 fit_s pois=1 ch=2 procs=3 lnN=1 shape=1 mask=ch1 frozenBB=False: max|lin/ref-1| = 1.49e-10  max toy-vs-lin pull = -0.98  -> OK
+card02 fit_b pois=1 ch=2 procs=3 lnN=1 shape=1 mask=ch1 frozenBB=False: max|lin/ref-1| = 1.49e-10  max toy-vs-lin pull = +1.24  -> OK
+card03 fit_s pois=2 ch=2 procs=4 lnN=3 shape=0 mask=None frozenBB=True: max|lin/ref-1| = 1.17e-10  max toy-vs-lin pull = +1.50  -> OK
+card03 fit_b pois=2 ch=2 procs=4 lnN=3 shape=0 mask=None frozenBB=True: max|lin/ref-1| = 2.04e-08  max toy-vs-lin pull = -1.10  -> OK
+card04 fit_s pois=1 ch=3 procs=3 lnN=1 shape=2 mask=None frozenBB=False: max|lin/ref-1| = 4.70e-10  max toy-vs-lin pull = +2.20  -> OK
+card04 fit_b pois=1 ch=3 procs=3 lnN=1 shape=2 mask=None frozenBB=False: max|lin/ref-1| = 3.06e-10  max toy-vs-lin pull = -1.34  -> OK
+card05 fit_s pois=2 ch=3 procs=4 lnN=2 shape=2 mask=ch2 frozenBB=False: max|lin/ref-1| = 2.13e-10  max toy-vs-lin pull = +1.56  -> OK
+card05 fit_b pois=2 ch=3 procs=4 lnN=2 shape=2 mask=ch2 frozenBB=False: max|lin/ref-1| = 3.16e-08  max toy-vs-lin pull = +1.61  -> OK
+card06 fit_s pois=1 ch=2 procs=2 lnN=3 shape=1 mask=None frozenBB=False: max|lin/ref-1| = 8.68e-11  max toy-vs-lin pull = +1.73  -> OK
+card06 fit_b pois=1 ch=2 procs=2 lnN=3 shape=1 mask=None frozenBB=False: max|lin/ref-1| = 5.87e-11  max toy-vs-lin pull = +1.44  -> OK
+card07 fit_s pois=2 ch=3 procs=3 lnN=2 shape=2 mask=None frozenBB=True: max|lin/ref-1| = 2.39e-10  max toy-vs-lin pull = +1.99  -> OK
+card07 fit_b pois=2 ch=3 procs=3 lnN=2 shape=2 mask=None frozenBB=True: max|lin/ref-1| = 1.92e-08  max toy-vs-lin pull = +1.08  -> OK
+card08 fit_s pois=1 ch=2 procs=3 lnN=1 shape=1 mask=ch1 frozenBB=False: max|lin/ref-1| = 2.52e-10  max toy-vs-lin pull = +1.17  -> OK
+card08 fit_b pois=1 ch=2 procs=3 lnN=1 shape=1 mask=ch1 frozenBB=False: max|lin/ref-1| = 6.71e-11  max toy-vs-lin pull = -1.15  -> OK
+card09 fit_s pois=2 ch=2 procs=3 lnN=2 shape=2 mask=None frozenBB=False: max|lin/ref-1| = 1.40e-08  max toy-vs-lin pull = +3.30  -> OK
+card09 fit_b pois=2 ch=2 procs=3 lnN=2 shape=2 mask=None frozenBB=False: max|lin/ref-1| = 2.35e-08  max toy-vs-lin pull = +2.27  -> OK
+card10 fit_s pois=1 ch=2 procs=3 lnN=3 shape=2 mask=None frozenBB=False: max|lin/ref-1| = 2.90e-10  max toy-vs-lin pull = +1.65  -> OK
+card10 fit_b pois=1 ch=2 procs=3 lnN=3 shape=2 mask=None frozenBB=False: max|lin/ref-1| = 1.78e-10  max toy-vs-lin pull = -1.78  -> OK
+card11 fit_s pois=2 ch=2 procs=3 lnN=2 shape=2 mask=ch1 frozenBB=True: max|lin/ref-1| = 2.84e-10  max toy-vs-lin pull = +5.29  -> MISMATCH
+    ch0__b1    total             ref    22.4660 lin    22.4660 (+1.74e-10) toy    23.0424 (pull +2.29)
+    ch0__b1    total_background  ref    20.2787 lin    20.2787 (+9.29e-11) toy    20.3206 (pull +0.18)
+    ch0__b1    sigA              ref    73.4875 lin    73.4875 (+1.34e-10) toy    74.4486 (pull +1.17)
+    ch0__b1    sigB              ref    88.5889 lin    88.5889 (+1.80e-10) toy    89.3443 (pull +0.76)
+    ch0__b1    bkg0              ref    20.2787 lin    20.2787 (+9.29e-11) toy    20.3206 (pull +0.18)
+    ch0__b2    total             ref    19.6915 lin    19.6915 (+2.75e-11) toy    20.8094 (pull +5.08)
+    ch0__b2    total_background  ref    22.6680 lin    22.6680 (+5.72e-11) toy    22.5849 (pull -0.33)
+    ch0__b2    sigA              ref    79.9110 lin    79.9110 (+1.35e-10) toy    80.9561 (pull +1.17)
+    ch0__b2    sigB              ref    60.9820 lin    60.9820 (+1.68e-10) toy    61.5020 (pull +0.76)
+    ch0__b2    bkg0              ref    22.6680 lin    22.6680 (+5.72e-11) toy    22.5849 (pull -0.33)
+    ch0__b3    total             ref    17.4353 lin    17.4353 (+4.13e-12) toy    18.4658 (pull +5.29)
+    ch0__b3    total_background  ref    26.4989 lin    26.4989 (+6.39e-11) toy    26.5012 (pull +0.01)
+    ch0__b3    sigA              ref    81.0625 lin    81.0625 (+1.35e-10) toy    82.1227 (pull +1.17)
+    ch0__b3    sigB              ref    71.7748 lin    71.7748 (+1.79e-10) toy    72.3868 (pull +0.76)
+    ch0__b3    bkg0              ref    26.4989 lin    26.4989 (+6.39e-11) toy    26.5012 (pull +0.01)
+    ch1__b1    total             ref    78.1451 lin    78.1451 (+1.02e-10) toy    78.8035 (pull +0.75)
+    ch1__b1    total_background  ref    11.7350 lin    11.7350 (+2.84e-10) toy    11.6928 (pull -0.32)
+    ch1__b1    sigA              ref    96.9338 lin    96.9338 (+1.30e-10) toy    97.8625 (pull +0.86)
+    ch1__b1    sigB              ref    22.8631 lin    22.8631 (+1.72e-10) toy    23.0652 (pull +0.79)
+    ch1__b1    bkg0              ref    11.7350 lin    11.7350 (+2.84e-10) toy    11.6928 (pull -0.32)
+    ch1__b2    total             ref    57.7216 lin    57.7216 (+8.42e-11) toy    57.8704 (pull +0.23)
+    ch1__b2    total_background  ref    17.8937 lin    17.8937 (+7.48e-11) toy    17.8856 (pull -0.04)
+    ch1__b2    sigA              ref    91.0343 lin    91.0343 (+1.37e-10) toy    91.9065 (pull +0.86)
+    ch1__b2    sigB              ref    46.4569 lin    46.4569 (+1.69e-10) toy    46.8676 (pull +0.79)
+    ch1__b2    bkg0              ref    17.8937 lin    17.8937 (+7.48e-11) toy    17.8856 (pull -0.04)
+    ch1__b3    total             ref    31.7868 lin    31.7868 (+7.49e-11) toy    32.1632 (pull +1.06)
+    ch1__b3    total_background  ref    23.1240 lin    23.1240 (+2.76e-10) toy    22.9840 (pull -0.54)
+    ch1__b3    sigA              ref    52.0986 lin    52.0986 (+1.27e-10) toy    52.5978 (pull +0.86)
+    ch1__b3    sigB              ref    26.6273 lin    26.6273 (+1.69e-10) toy    26.8627 (pull +0.79)
+    ch1__b3    bkg0              ref    23.1240 lin    23.1240 (+2.76e-10) toy    22.9840 (pull -0.54)
+card11 fit_b pois=2 ch=2 procs=3 lnN=2 shape=2 mask=ch1 frozenBB=True: max|lin/ref-1| = 1.90e-09  max toy-vs-lin pull = +1.60  -> OK
+SUMMARY: worst |lin/ref-1| = 3.16e-08; worst |toy-lin| pull (sigma of 4000-toy estimate) = 5.29; failures 0

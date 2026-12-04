@@ -1,0 +1,11 @@
+imax 2
+jmax 1
+kmax *
+shapes * * edge.root $CHANNEL/$PROCESS
+bin A Z
+observation -1 -1
+bin A A Z Z
+process sig bkg sig bkg
+process 0 1 0 1
+rate -1 -1 -1 -1
+lumi lnN 1.02 1.02 1.02 1.02

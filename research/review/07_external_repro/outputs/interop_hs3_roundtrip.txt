@@ -1,0 +1,14 @@
+c1_count: names_equal=True metadata_diffs=[] max_rel_dNLL(20 random pts)=4.240e-16 fit_dNLL=0.000e+00 fit_r: 0.7499999999942264 vs 0.7499999999942264
+c2_asym: names_equal=True metadata_diffs=[] max_rel_dNLL(20 random pts)=2.433e-16 fit_dNLL=0.000e+00 fit_r: 0.7499999996240742 vs 0.7499999996240742
+c3_gmn_lnu_param: names_equal=True metadata_diffs=[] max_rel_dNLL(20 random pts)=0.000e+00 fit_dNLL=1.421e-14 fit_r: 0.0 vs 0.0
+c4_gmn_lnu: names_equal=True metadata_diffs=[] max_rel_dNLL(20 random pts)=0.000e+00 fit_dNLL=0.000e+00 fit_r: 0.935136121958225 vs 0.9351361219582249
+s1_shape: names_equal=True metadata_diffs=[] max_rel_dNLL(20 random pts)=0.000e+00 fit_dNLL=0.000e+00 fit_r: 0.5378162195270401 vs 0.5378162195270401
+s2_mcstats: names_equal=True metadata_diffs=[] max_rel_dNLL(20 random pts)=2.175e-16 fit_dNLL=0.000e+00 fit_r: 0.5389387577026672 vs 0.5389387577026672
+s3_mcstats_sig: names_equal=True metadata_diffs=[] max_rel_dNLL(20 random pts)=0.000e+00 fit_dNLL=0.000e+00 fit_r: 0.5386470624633107 vs 0.5386470624633107
+s4_rateparam: names_equal=True metadata_diffs=[] max_rel_dNLL(20 random pts)=0.000e+00 fit_dNLL=0.000e+00 fit_r: 0.5238055812992894 vs 0.5238055812992894
+s6_mcstats_allpois: names_equal=True metadata_diffs=['bounds'] max_rel_dNLL(20 random pts)=0.000e+00 fit_dNLL=0.000e+00 fit_r: 0.5393636419969638 vs 0.5393632304763872
+p1_plain: names_equal=True metadata_diffs=[] max_rel_dNLL(20 random pts)=0.000e+00 fit_dNLL=0.000e+00 fit_r: 0.43636410590769537 vs 0.4363641059076841
+p2_shapesys: names_equal=True metadata_diffs=[] max_rel_dNLL(20 random pts)=0.000e+00 fit_dNLL=1.364e-12 fit_r: 0.4222582969563119 vs 0.42225873158799043
+p3_staterror: names_equal=True metadata_diffs=[] max_rel_dNLL(20 random pts)=1.521e-16 fit_dNLL=0.000e+00 fit_r: 0.4317615900710709 vs 0.43176159007107645
+p5_config: names_equal=True metadata_diffs=[] max_rel_dNLL(20 random pts)=0.000e+00 fit_dNLL=2.274e-13 fit_r: 0.420763788976225 vs 0.42076426848695975
+s5_rateformula: names_equal=True metadata_diffs=[] max_rel_dNLL(20 random pts)=1.449e-16 fit_dNLL=0.000e+00 fit_r: 0.5291703620713669 vs 0.5291703620713669

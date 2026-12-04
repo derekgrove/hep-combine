@@ -1,0 +1,115 @@
+combine-fit 1.0.1
+
+================ Part A: fixes that hold (regression guards) ================
+
+### REV-STAT-01 card A, MultiDimFit singles
+    audit: r : -1.646 -0.354/+2.637   [Combine -1.645 -0.355/+2.636; 8c8e2ba gave -2.000]
+   r :    -1.646   -0.354/+2.637 (68%)
+
+### REV-STAT-02(a) post-fit band, free and with frozen autoMCStats
+    audit: bpostfit_err 8.16497 [exact 8.1650; was 10.8012] and 7.07107 [exact 7.0711]
+ch 1 100 14.1421 100 8.16497 100 10.5214
+ch 1 100 10 100 7.07107 100 10.5214
+
+### EXT-13 masked-channel band, two different hidden SR count files
+    audit: 8.038 and 5.533 in both [exact 8.038 / 5.533; was 6.16/4.24 vs 4.68/2.94]
+    hidden 347_263: SR__b1 8.038
+    hidden 347_263: SR__b2 5.533
+    hidden 61_37: SR__b1 8.038
+    hidden 61_37: SR__b2 5.533
+
+================ Part A: remnants ================
+
+### REV-STAT-03 front end, --rule Pmu --cl 0.9
+    audit: Expected 16.0%: r < 0.2277   [Combine 0.5662]
+Expected 16.0%: r < 0.2277
+
+### EXT-23 (EXT-03/04 remnant) floating signal mass +-50, blind median
+    audit: Expected 50.0%: r < 26.2883   [Combine 2.1797]
+Expected 50.0%: r < 26.2883
+
+### EXT-26 (EXT-16 remnant) sigma_r with a bound-held parameter: B1, then B1 plus an unrelated empty bin
+    audit: 0.7558 then 0.4078   [Combine 0.4054 on both]
+r                                           +4.8441 ± 0.7558
+r                                           +4.8441 ± 0.4078
+
+### EXT-28 (EXT-15 remnant) 1-POI grid scan on a two-minimum card
+    audit: deltaNLL 0.0 at r=3.3333 and r=4.2857, no warning   [Combine -0.72320 / -0.94619]
+    rc=0 warnings=0
+    [(3.3333, 0.0), (4.2857, 0.0)]
+
+### EXT-29 (EXT-15 remnant) HybridNew on a card whose fit fails (native fit: Hessian not positive definite)
+    audit: Limit: r < 13.939 +/- 3.0341e-08, rc 0, nothing on stderr
+    rc=0 stderr_lines=0
+Limit: r < 13.939 +/- 3.0341e-08 @ 95.0% CL
+
+### EXT-33 / EXT-35: library harnesses only
+    audit: see the comments at the end of this script
+
+================ Part B: Wave 4 ================
+
+### EXT-21 pyhf export of a card with a rateParam formula: observed limit on the card, then on its own re-imported export
+    audit: 1.4283 then 1.6788, no warning   [Combine 1.4262; real pyhf on the export 1.6788]
+  observed: 1.4283
+    warning lines on export: 0
+  observed: 1.6788
+  Observed      : r < 1.6788
+
+### EXT-22 simplified likelihood: full-model observed limit, then SLv2 from the same data
+    audit: 3.6822 then 3.4428   [pre-fit moments give 3.6951]
+  observed: 3.6822
+  Observed      : r < 3.4428
+
+### EXT-24 global-impacts on the 1,786-bin card with the default r range (needs cms_combine_showcase/)
+    audit: Global-Observable Impacts on r: 0 +- 0 (...), rc 0; fit gives r +0.0000 +- 0.4398
+Global-Observable Impacts on r: 0 ± 0 (stat 0, nuis 0, BB-MC 0, closure 0)
+r                                           +0.0000 ± 0.4398
+
+### EXT-27 krylov-fit error on a card with parameter scales 1e-3 and 1e6
+    audit: r +0.001000 +/- 0.000044, converged   [exact 0.0002247]
+  r                           +0.001000 +/- 0.000044
+
+### EXT-30 HybridNew limit uncertainty (-T 50)
+    audit: Limit: r < 2.72816 +/- 1.7731e-07   [Combine 2.78811 +/- 0.125; seed-to-seed sd 0.047]
+Limit: r < 2.72816 +/- 1.7731e-07 @ 95.0% CL
+
+### EXT-31a BayesianSimple, n=100 b=80, default range
+    audit: Limit: r < 19.4223   [Combine 38.1509 after extending rMax to 80]
+Limit: r < 19.4223 @ 95.0% CL
+
+### EXT-31b BayesianToyMC -i 500 vs -i 50000
+    audit: identical: r < 12.1707 +/- 0.023165 twice (-i ignored)
+Limit: r < 12.1707 +/- 0.023165 @ 95.0% CL
+Limit: r < 12.1707 +/- 0.023165 @ 95.0% CL
+
+### EXT-29b MarkovChainMC where the posterior is zero everywhere
+    audit: Limit: r < -5.5 ... split-Rhat = 1, ESS = 4000, accept = 0.000, rc 0
+Limit: r < -5.5 @ 95.0% CL
+Posterior summary: mean = -5.5, median = -5.5, std = 0 (split-Rhat = 1, ESS = 4000, accept = 0.000)
+
+### EXT-32a ChannelCompatibilityCheck, default command
+    audit: chB -0.5000, Chi2 9.8652   [Combine: chB 0.0000, 9.11151]
+chB                         -0.5000     0.5283    -0.4788/+0.5835     -3.19
+Chi2 compatibility = 9.8652  (ndof = 2, p-value = 0.007208)
+
+### EXT-32b ChannelCompatibilityCheck --group ee=0,5 --group mm
+    audit: groups ee_1, ee_2, mm; Chi2 0.1038   [Combine: groups ee, mm; 0.0644448]
+ee_1                        +2.0249     1.1800    -1.0980/+1.2684     
+ee_2                        +1.6910     1.3005    -1.1927/+1.4172     
+mm                          +1.6019     0.7889    -0.7470/+0.8342     
+Chi2 compatibility = 0.1038  (ndof = 2, p-value = 0.949426)
+
+### EXT-34 prune-card --drop-zero-bkg on a gmN 0 background: median limit before, after
+    audit: exp0 4.5445 then 3.404   [Combine 4.5469 then 3.4062]
+  expected: exp-2 2.1995, exp-1 3.0486, exp0 4.5445, exp+1 7.0315, exp
+  expected: exp-2 1.4693, exp-1 2.1469, exp0 3.404, exp+1 5.5953, exp+
+
+### EXT-37 inverted bounds: pyhf JSON, and --rMax < 0
+    audit: two panics (exit 101): min > max, or either was NaN
+    rc=101 1 panic line(s)
+    rc=101 1 panic line(s)
+
+### EXT-39 narrow-peak binning warning on a workspace declared with 3600 bins
+    audit: native limits: warns about RooFit's default 100-bin width; front end: prints nothing on the 100-bin card either
+    (cards live in the audit scratch; see findings/pdf.md, pdf-1)
+

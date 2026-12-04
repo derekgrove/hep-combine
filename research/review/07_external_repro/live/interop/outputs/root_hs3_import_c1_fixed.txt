@@ -1,0 +1,13 @@
+[#1] INFO:ObjectHandling -- RooWorkspace::import(w) importing RooRealVar::bsys
+[#1] INFO:ObjectHandling -- RooWorkspace::import(w) importing RooRealVar::lumi
+[#1] INFO:ObjectHandling -- RooWorkspace::import(w) importing RooRealVar::r
+[#1] INFO:ObjectHandling -- RooWorkspace::import(w) importing dataset model_ch1_sig_dataHist
+[#1] INFO:ObjectHandling -- RooWorkspace::import(w) importing dataset model_ch1_bkg_dataHist
+Traceback (most recent call last):
+  File "/tmp/extreview2_interop/root_hs3_import2.py", line 15, in <module>
+    print("importJSON returned", tool.importJSON("fixed.json"))
+TypeError: none of the 2 overloaded methods succeeded. Full details:
+  bool RooJSONFactoryWSTool::importJSON(basic_istream<char,char_traits<char> >& os) =>
+    TypeError: could not convert argument 1
+  bool RooJSONFactoryWSTool::importJSON(const string& filename) =>
+    DependencyMissingError: object 'constr_lumi' is missing dependency 'lumi_obs' of type 'RooAbsReal'

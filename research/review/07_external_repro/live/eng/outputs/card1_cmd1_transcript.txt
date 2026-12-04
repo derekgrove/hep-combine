@@ -1,0 +1,15 @@
+t2w exit=0 elapsed=456s
+-rw-r--r-- 1 root root 11551210 Dec  4 01:21 ws_card1_opt.root
+ <<< Combine >>> 
+ <<< v10.3.1 >>>
+>>> Random number generator seed is 123456
+>>> Method used is MultiDimFit
+Doing initial fit: 
+
+ --- MultiDimFit ---
+best fit parameter values and profile-likelihood uncertainties: 
+   r :    +0.001   -0.432/+0.448 (68%)
+multidimfit singles exit=0 elapsed=2313s
+quantileExpected=-1 r=0.00082160 deltaNLL=0 nll0=0 nll=-233.2186284
+quantileExpected=-0.32 r=-0.43143839 deltaNLL=0 nll0=0 nll=-233.2186284
+quantileExpected=0.32 r=0.44896582 deltaNLL=0 nll0=0 nll=-233.2186284

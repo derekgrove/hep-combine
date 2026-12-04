@@ -1,0 +1,37 @@
+=== -M Significance --rMin -10 --rMax -1
+rc=0
+ <<< Combine >>> 
+ <<< v10.3.1 >>>
+>>> Random number generator seed is 123456
+>>> Method used is Significance
+[#0] WARNING:InputArguments -- RooRealVar::setMin(r): Proposed new fit min. larger than max., setting min. to max.
+ -- Significance -- 
+Significance: 0
+=== -M AsymptoticLimits --run expected --rMin -10 --rMax -1
+rc=0
+ origin       : RooProdPdf::model_s[ modelObs_s * nuisancePdf ]
+ message      : p.d.f value is Not-a-Number
+ server values: !pdfs=(modelObs_s = 0/1,nuisancePdf = 1)
+ origin       : RooProdPdf::model_s[ modelObs_s * nuisancePdf ]
+ server values: !pdfs=(modelObs_s = 0/1,nuisancePdf = 1)
+ origin       : RooNLLVar::nll_model_s__Asymptotic_asimovDataset_[ paramSet=(lumi,lumi_In,r) ]
+ message      : function value is NAN
+ server values: paramSet=(lumi = -7 +/- 1.80286,lumi_In = -7,r = -1 +/- 0)
+ origin       : RooAddition::nll_model_s__Asymptotic_asimovDataset__with_constr[ nll_model_s__Asymptotic_asimovDataset_ + nll_model_s__Asymptotic_asimovDataset__constr ]
+ message      : function value is NAN
+ server values: !set=(nll_model_s__Asymptotic_asimovDataset_ = nan,nll_model_s__Asymptotic_asimovDataset__constr = 7.77156e-16)
+ -- AsymptoticLimits ( CLs ) --
+=== -M AsymptoticLimits --rMin -10 --rMax -1
+rc=0
+ origin       : RooProdPdf::model_s[ modelObs_s * nuisancePdf ]
+ server values: !pdfs=(modelObs_s = 0/1,nuisancePdf = 1)
+ origin       : RooNLLVar::nll_model_s__Asymptotic_asimovDataset_[ paramSet=(lumi,lumi_In,r) ]
+ message      : function value is NAN
+ server values: paramSet=(lumi = -7 +/- 1.80286,lumi_In = -7,r = -1 +/- 0)
+ origin       : RooAddition::nll_model_s__Asymptotic_asimovDataset__with_constr[ nll_model_s__Asymptotic_asimovDataset_ + nll_model_s__Asymptotic_asimovDataset__constr ]
+ message      : function value is NAN
+ server values: !set=(nll_model_s__Asymptotic_asimovDataset_ = nan,nll_model_s__Asymptotic_asimovDataset__constr = 7.77156e-16)
+[#0] WARNING:InputArguments -- RooRealVar::setMin(r): Proposed new fit min. larger than max., setting min. to max.
+[#0] WARNING:InputArguments -- RooRealVar::setMin(r): Proposed new fit min. larger than max., setting min. to max.
+ -- AsymptoticLimits ( CLs ) --
+Observed Limit: r < 0.0000

@@ -1,0 +1,59 @@
+eval_grad sqrt(@0) at [0.0]: value = 0, grad = [0.0]
+eval_grad @0^-2 at [-2.0]: value = 0.25, grad = [0.25]
+eval_grad @0^(1+1) at [-2.0]: value = 4, grad = [-4.0]
+eval_grad @0^@1 at [-2.0, 2.0]: value = 4, grad = [-4.0, 0.0]
+
+thread 'main' (7287781) panicked at examples/eng_sweepbugs_num.rs:20:40:
+card
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+exit=101
+== fit
+
+least-constrained directions:
+eigenvalue 1.6e-06: +1.00 r, -0.00 lumi
+eigenvalue 1: +1.00 lumi, +0.00 r
+exit=0
+== significance
+sqrt_card (research/review/06_external_repro/sweepbugs_inputs/sqrt_card.txt)
+  significance: best fit r = 0, q0 = 0, Z = 0, p = 0.5
+exit=0
+== limits
+  Asimov best fit r = 0 (should be ~0)
+  expected: exp-2 2.4179, exp-1 2.9932, exp0 3.8537, exp+1 5.031, exp+2 6.4128
+  data best fit r = 0
+  observed: 3.8537
+exit=0
+== harness (cwd 06_external_repro)
+eval_grad sqrt(@0) at [0.0]: value = 0, grad = [0.0]
+eval_grad @0^-2 at [-2.0]: value = 0.25, grad = [0.25]
+eval_grad @0^(1+1) at [-2.0]: value = 4, grad = [-4.0]
+eval_grad @0^@1 at [-2.0, 2.0]: value = 4, grad = [-4.0, 0.0]
+
+thread 'main' (7288037) panicked at examples/eng_sweepbugs_num.rs:20:40:
+card
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+exit=101
+== harness with card arg
+eval_grad sqrt(@0) at [0.0]: value = 0, grad = [0.0]
+eval_grad @0^-2 at [-2.0]: value = 0.25, grad = [0.25]
+eval_grad @0^(1+1) at [-2.0]: value = 4, grad = [-4.0]
+eval_grad @0^@1 at [-2.0, 2.0]: value = 4, grad = [-4.0, 0.0]
+sqrt(r) card: r = 0: nll_and_grad -> nll = -13.02585092994046, grad = [0.0, 0.0]; nll() = -13.02585092994046
+sqrt(r) card: r = 0.000000000001: nll_and_grad -> nll = -13.02585092994046, grad = [0.0, 0.0]; nll() = -13.02585092994046
+sqrt(r) card: r = 0.5: nll_and_grad -> nll = -13.019744444929117, grad = [0.00700128602321924, 0.036219449096645914]; nll() = -13.019744444929117
+fit with r fixed at 0: nll = -13.02585092994046, converged = true
+brentq(NaN after 2 calls) on [0,1] -> Err("brentq: NaN evaluation f(0.3) = NaN")
+poisson_errors(&[NaN]): [(NaN, NaN)]
+poisson_observable_range(NaN, 1e-12): (NaN, NaN)
+gamma_parameter_range(NaN): (0.0, NaN)
+bin_z(5, 0, 0) = (16.685655472727547, 8.333333333326447e-63, 1.0)
+bin_z(3, 0.9, 1.0) = (0.9984020011157351, 0.15904223182740548, 0.9312389510168565)
+bin_z(3, 0.95, 1.0) = (0.9729862649449765, 0.16528006426545175, 0.9277700470300396)
+bin_z(3, 1, 1.0) = (0.9473887340878439, 0.17172036485642225, 0.9241462921233031)
+bin_z(3, 1.05, 1.0) = (0.9216162968527811, 0.17836437740674196, 0.9203635989292447)
+bin_z(3, 1.1, 1.0) = (0.8956762288194287, 0.18521285490145828, 0.9164180571405998)
+norm_sf(37) = 5.72557122224431e-300
+norm_sf(38) = 2.88542835e-316
+norm_sf(38.5) = 0e0
+norm_sf(39) = 0e0
+exit=0

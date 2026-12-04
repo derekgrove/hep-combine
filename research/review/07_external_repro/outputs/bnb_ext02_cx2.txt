@@ -1,0 +1,10 @@
+config: mh_float=1 mh_init=122 siga=1 sa=150 a_bumps=121:80,130:150 sigb=4 sb=600 b_bumps=130:600 fa=0.34
+combinations = 4; Auto.resolve = Exhaustive
+Exhaustive     : winner [1,0] pen_nll = 6.964881 evaluated 4/4 resolved=Exhaustive heuristic=false bma_exact=true fallback=false unsound_prunes=0 (max 0.0000) d_vs_exh=+0.000000 t=0.04s
+    warnings: 
+BranchAndBound : winner [1,0] pen_nll = 6.964881 evaluated 2/4 resolved=BranchAndBound heuristic=false bma_exact=false fallback=false unsound_prunes=0 (max 0.0000) d_vs_exh=-0.000000 t=0.16s
+    warnings: 
+Auto           : winner [1,0] pen_nll = 6.964881 evaluated 4/4 resolved=Exhaustive heuristic=false bma_exact=true fallback=false unsound_prunes=0 (max 0.0000) d_vs_exh=+0.000000 t=0.01s
+    warnings: 
+CoordDescent   : winner [1,0] pen_nll = 6.964881 evaluated 3/4 resolved=CoordDescent heuristic=true bma_exact=false fallback=false unsound_prunes=0 (max 0.0000) d_vs_exh=-0.000000 t=0.01s
+    warnings: CoordDescent is a heuristic local search; returned winner is not guaranteed to be the global envelope minimum

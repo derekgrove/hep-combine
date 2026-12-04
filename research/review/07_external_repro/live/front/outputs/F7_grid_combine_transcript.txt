@@ -1,0 +1,21 @@
+rc=0
+r=0.4909 deltaNLL=0.00000 q=-1.00000
+r=0.4762 deltaNLL=0.00036 q=0.97855
+r=1.4286 deltaNLL=1.49568 q=0.08371
+r=2.3810 deltaNLL=1.61793 q=0.07204
+r=3.3333 deltaNLL=-0.72320 q=1.00000
+r=4.2857 deltaNLL=-0.94619 q=1.00000
+r=5.2381 deltaNLL=12.50153 q=0.00000
+r=6.1905 deltaNLL=86.66467 q=0.00000
+r=7.1429 deltaNLL=262.43048 q=0.00000
+r=8.0952 deltaNLL=570.30035 q=0.00000
+[#0] ERROR:Eval -- RooAbsReal::logEvalError(model_s) evaluation error, 
+[#0] ERROR:Eval -- RooAbsReal::logEvalError(nll_model_s_data_obs) evaluation error, 
+[#0] ERROR:Eval -- RooAbsReal::logEvalError(nll_model_s_data_obs_with_constr) evaluation error, 
+RooAbsMinimizerFcn: Minimized function has error status.
+Returning maximum FCN so far (644.734) to force MIGRAD to back out of this region. Error log follows.
+RooAbsMinimizerFcn: Minimized function has error status.
+Returning maximum FCN so far (644.734) to force MIGRAD to back out of this region. Error log follows.
+RooAbsMinimizerFcn: Minimized function has error status.
+Returning maximum FCN so far (644.734) to force MIGRAD to back out of this region. Error log follows.
+RooAbsMinimizerFcn: Minimized function has error status.

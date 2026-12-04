@@ -1,0 +1,3 @@
+checked 20000 random histograms: ok 20000, failures 0
+  (of the ok ones, 7549 differ from apply_rebin_map only by floating-point rounding <= 1e-12 relative)
+map [0, 0, 0] applied to a template with DIFFERENT edges [0.0, 5.0, 6.0, 100.0]: Ok(([0.0, 100.0], [6.0]))

@@ -1,0 +1,9 @@
+combos = 27
+Exhaustive     : winner [0,1,1] pen -542.648904 eval 27 resolved=Exhaustive heuristic=false bma_exact=true free_energy=-544.4937 w_winner=0.158 w_max=0.158 t=0.14s
+    warnings: []
+BranchAndBound : winner [0,1,1] pen -542.648904 eval 3 resolved=BranchAndBound heuristic=false bma_exact=false free_energy=-543.2823 w_winner=0.531 w_max=0.531 t=0.12s
+    warnings: ["BMA weights and free energy were computed over the 3/27 combinations evaluated by BranchAndBound and are not exact over the full discrete space; use EnvelopeStrategy::Exhaustive for exact BMA"]
+Auto           : winner [0,1,1] pen -542.648904 eval 27 resolved=Exhaustive heuristic=false bma_exact=true free_energy=-544.4937 w_winner=0.158 w_max=0.158 t=0.23s
+    warnings: []
+CoordDescent   : winner [0,1,1] pen -542.648904 eval 11 resolved=CoordDescent heuristic=true bma_exact=false free_energy=-544.0467 w_winner=0.247 w_max=0.247 t=0.05s
+    warnings: ["CoordDescent is a heuristic local search; returned winner is not guaranteed to be the global envelope minimum", "BMA weights and free energy were computed over the 11/27 combinations evaluated by CoordDescent and are not exact over the full discrete space; use EnvelopeStrategy::Exhaustive for exact BMA"]

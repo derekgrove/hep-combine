@@ -1,0 +1,6 @@
+PruneReport: dropped 437063 lnN entries, 23 systematics, 0 cells (0 processes)
+  dimensions: cells 28824 -> 28824, jmax 20 -> 20, kmax 88 -> 65
+  dropped systematics: PileUp_2016, PileUp_2017, PileUp_2018, BtagLF_2017, tnp_elISO_over_ID, tnp_elPrompt_ISOID, tnp_elISO_over_ID_fs, tnp_elPrompt_ISOID_fs, tnp_muID_over_BLP, tnp_muISO_over_ID, tnp_muPrompt_ISOID, tnp_muBLP_over_COL_fs, tnp_muID_over_BLP_fs, tnp_muISO_over_ID_fs, tnp_muPrompt_ISOID_fs, PileUp_2022, PileUp_2023, PileUp_2024, PileUp_2025, BtagLF_2022, BtagLF_2023, BtagLF_2024, BtagLF_2025
+wrote /private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/bnb/real/pruned.txt
+wrote /private/tmp/claude-501/s/838206675021/scratchpad/r2/tracks/bnb/real/pruned.json
+target/release/combine-fit prune-card $C --out $T/real/pruned.txt --json   1.48s user 0.24s system 56% cpu 3.071 total

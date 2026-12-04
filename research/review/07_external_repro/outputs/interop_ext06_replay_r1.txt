@@ -1,0 +1,50 @@
+### replay L3 $R2/tracks/interop/fixtures/ws.root - 2842 6158 $R2/tracks/interop/tmp
+target=L3_ws_auto base_len=5212 index=6158 mutation: sweep32@1519=0x7fffffff  mutant_len=5212
+elapsed=214 us heap_growth=194334 bytes largest_single_alloc=4168 bytes
+outcome: Err(RooUniformBinning::_nbins: count 2147483647 exceeds maximum allowed limit 1000000)
+             3653632  maximum resident set size
+            14528527  cycles elapsed
+### replay L3 $R2/tracks/interop/fixtures/ws.root - 2842 6160 $R2/tracks/interop/tmp
+target=L3_ws_auto base_len=5212 index=6160 mutation: sweep32@1519=0x40000000  mutant_len=5212
+elapsed=209 us heap_growth=194334 bytes largest_single_alloc=4168 bytes
+outcome: Err(RooUniformBinning::_nbins: count 1073741824 exceeds maximum allowed limit 1000000)
+             3686400  maximum resident set size
+            13890721  cycles elapsed
+### replay L1 $R2/tracks/interop/fixtures/hgg_multipdf_ws.root - 2842 373 $R2/tracks/interop/tmp
+target=L1_hgg_multipdf_ws_auto base_len=21125 index=373 mutation: sweep32@10=0x40000000  mutant_len=21125
+G 3194877869
+memory allocation of 3194877869 bytes failed
+             4325376  maximum resident set size
+            14321892  cycles elapsed
+### replay L1 $R2/tracks/interop/fixtures/hgg_multipdf_ws.root - 2842 483 $R2/tracks/interop/tmp
+target=L1_hgg_multipdf_ws_auto base_len=21125 index=483 mutation: sweep32@38=0x7fffffff  mutant_len=21125
+G 4278202393
+memory allocation of 4278202393 bytes failed
+             4325376  maximum resident set size
+            14523473  cycles elapsed
+### replay L1 $R2/tracks/interop/fixtures/hgg_multipdf_ws.root - 2842 83919 $R2/tracks/interop/tmp
+target=L1_hgg_multipdf_ws_auto base_len=21125 index=83919 mutation: sweep32@20897=0x7fffffff  mutant_len=21125
+G 2147483647
+memory allocation of 2147483647 bytes failed
+             4341760  maximum resident set size
+            15326845  cycles elapsed
+### replay L2 $R2/tracks/interop/fixtures/simul_2d_ws.root - 2842 79799 $R2/tracks/interop/tmp
+target=L2_simul_2d_ws_auto base_len=92598 index=79799 mutation: sweep32@38118=0x7fffffff  mutant_len=92598
+G 2147483647
+memory allocation of 2147483647 bytes failed
+             4440064  maximum resident set size
+            15243958  cycles elapsed
+### replay L1 $R2/tracks/interop/fixtures/simul_2d_ws.root - 2842 2005 $R2/tracks/interop/tmp
+target=L1_simul_2d_ws_auto base_len=19720 index=2005 mutation: sweep32@424=0x7fffffff  mutant_len=19720
+elapsed=1041 us heap_growth=775512 bytes largest_single_alloc=53113 bytes
+panic: hep-root-0.4.0/src/tree.rs:314:24 || range start index 65380 out of range for slice of length 132 || thread=combine-fit-rooworkspace-reader
+outcome: Err(RooWorkspace reader thread panicked unexpectedly)
+             4390912  maximum resident set size
+            14073792  cycles elapsed
+### replay L2 $R2/tracks/interop/fixtures/simul_2d_ws.root - 2842 79951 $R2/tracks/interop/tmp
+target=L2_simul_2d_ws_auto base_len=92598 index=79951 mutation: sweep32@38156=0x7fffffff  mutant_len=92598
+elapsed=770 us heap_growth=697293 bytes largest_single_alloc=53177 bytes
+panic: hep-root-0.4.0/src/bulk.rs:99:47 || range start index 576460752303423488 out of range for slice of length 32 || thread=combine-fit-rooworkspace-reader
+outcome: Err(RooWorkspace reader thread panicked unexpectedly)
+             4669440  maximum resident set size
+            15294406  cycles elapsed

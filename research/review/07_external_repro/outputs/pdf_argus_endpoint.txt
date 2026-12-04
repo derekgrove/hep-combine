@@ -1,0 +1,6 @@
+AR c=-20 p=0.5 int_rel=3.09e-16  m=5.0 rel=1.80e-16  m=5.28 rel=2.39e-16  m=m0(1-1e-9) rel=1.12e-15  m=m0(1-1e-15) rel=2.89e-15
+AR c=-1e-06 p=0.5 int_rel=2.35e-16  m=5.0 rel=2.49e-17  m=5.28 rel=1.09e-16  m=m0(1-1e-9) rel=9.28e-16  m=m0(1-1e-15) rel=1.72e-15
+AR c=-200 p=0.5 int_rel=1.10e-16  m=5.0 rel=6.78e-16  m=5.28 rel=2.38e-16  m=m0(1-1e-9) rel=8.41e-16  m=m0(1-1e-15) rel=3.25e-15
+AR c=-20 p=1.5 int_rel=2.79e-16  m=5.0 rel=2.75e-16  m=5.28 rel=4.55e-16  m=m0(1-1e-9) rel=2.68e-15  m=m0(1-1e-15) rel=2.52e-15
+AR c=-20 p=0.1 int_rel=9.89e-14  m=5.0 rel=7.09e-17  m=5.28 rel=1.17e-16  m=m0(1-1e-9) rel=2.40e-16  m=m0(1-1e-15) rel=1.13e-16
+AR c=5 p=0.5 int_rel=8.90e-17  m=5.0 rel=4.36e-17  m=5.28 rel=2.66e-16  m=m0(1-1e-9) rel=6.80e-16  m=m0(1-1e-15) rel=2.24e-15

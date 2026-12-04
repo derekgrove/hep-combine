@@ -1,0 +1,14 @@
+imax 2
+jmax 1
+kmax 2
+------------
+bin A B
+observation 105 82
+------------
+bin      A    A    B   B
+process  sig  bkg  sig bkg
+process  0    1    0   1
+rate     6.0  100  4.0 80
+------------
+k1 lnN -  1.05 - 1.04
+k2 lnN -  1.03 - 0.97

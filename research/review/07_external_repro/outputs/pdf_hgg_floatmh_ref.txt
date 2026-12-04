@@ -1,0 +1,14 @@
+q_A(r=2)=3.399602
+REF mode=mhfree sigma=1.5 mean=125 beff=10000 arg=0 median=2.12688190
+q_A(r=2)=2.527022
+REF mode=mhfree sigma=1.5 mean=125 beff=10000 arg=0 median=2.46868705
+q_A(r=2)=2.122971
+REF mode=mhfree sigma=1.5 mean=125 beff=10000 arg=0 median=2.69410246
+q_A(r=2)=2.045868
+REF mode=mhfree sigma=1 mean=125 beff=10000 arg=0 median=2.74453987
+q_A(r=2)=1.965724
+REF mode=mhfree sigma=0.5 mean=125 beff=10000 arg=0 median=2.80007264
+q_A(r=2)=1.932011
+REF mode=mhfree sigma=0.3 mean=125 beff=10000 arg=0 median=2.82445551
+q_A(r=2)=1.914484
+REF mode=mhfree sigma=0.2 mean=125 beff=10000 arg=0 median=2.83738498

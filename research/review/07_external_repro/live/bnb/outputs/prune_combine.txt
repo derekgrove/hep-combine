@@ -1,0 +1,40 @@
++ for c in prune_gmn0 prune_gmn0_pruned
++ combine -M AsymptoticLimits prune_gmn0.txt -n _prune_gmn0
++ grep -E 'Expected|Observed'
+Observed Limit: r < 6.2114
+Expected  2.5%: r < 2.2024
+Expected 16.0%: r < 3.0449
+Expected 50.0%: r < 4.5469
+Expected 84.0%: r < 7.0299
+Expected 97.5%: r < 10.5874
++ for c in prune_gmn0 prune_gmn0_pruned
++ combine -M AsymptoticLimits prune_gmn0_pruned.txt -n _prune_gmn0_pruned
++ grep -E 'Expected|Observed'
+Observed Limit: r < 6.0207
+Expected  2.5%: r < 1.4636
+Expected 16.0%: r < 2.1466
+Expected 50.0%: r < 3.4062
+Expected 84.0%: r < 5.6058
+Expected 97.5%: r < 8.8357
++ tail -3
++ text2workspace.py prune_sem_pruned.txt -o prune_sem_pruned.root
+t2w exit=0
++ echo 't2w exit=0'
++ combine -M AsymptoticLimits prune_sem_pruned.txt -n _sem_pruned
++ grep -E 'Expected|Observed'
+Observed Limit: r < 2.8789
+Expected  2.5%: r < 1.0066
+Expected 16.0%: r < 1.4084
+Expected 50.0%: r < 2.0781
+Expected 84.0%: r < 3.1467
+Expected 97.5%: r < 4.5843
++ grep -E 'Expected|Observed'
++ combine -M AsymptoticLimits prune_sem.txt -n _sem
+Observed Limit: r < 2.8794
+Expected  2.5%: r < 1.0104
+Expected 16.0%: r < 1.4053
+Expected 50.0%: r < 2.0859
+Expected 84.0%: r < 3.1502
+Expected 97.5%: r < 4.5845
+
+[exited with code 0]
