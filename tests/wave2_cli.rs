@@ -1151,7 +1151,7 @@ fn combine_hybridnew_all_modes_and_grid_merge() {
             "HNMergeExp",
         ],
     );
-    let fm = dir.open("higgsCombineHNMergeExp.HybridNew.mH120.root");
+    let fm = dir.open("higgsCombineHNMergeExp.HybridNew.mH120.quant0.500.root");
     let m_lim = column_f64(&fm, "limit", "limit");
     let m_q = column_f64(&fm, "limit", "quantileExpected");
     assert!(m_lim[0] > 0.5 && m_lim[0] < 6.0, "merged median limit={m_lim:?}");

@@ -24,6 +24,7 @@ use crate::parametric::{
 };
 use crate::physics_model::{self, declarative::DeclarativeModel, PhysicsModelSpec};
 use crate::pyfmt::g;
+use crate::quirks::{self, QuirkCliAction, QuirkTracker, COMBINE_OPTIONS};
 use crate::roots::brentq;
 use crate::selector::{
     self, apply_combine_v11_config, split_top_level, ParamConfig, ParamRef, SelectorScope,
@@ -78,131 +79,12 @@ const NUMBERS_OF_EVERY_METHOD: [&str; 11] = [
     "--cminDefaultMinimizerTolerance",
     "--cminDiscreteMinTol",
 ];
-/// The options whose value is any text: the word after one of them is its value, `-MMultiDimFit` too.
-const TEXT_OPTIONS: [&str; 48] = [
-    "-n",
-    "--name",
-    "-d",
-    "--datacard",
-    "-D",
-    "--dataset",
-    "-w",
-    "--workspaceName",
-    "-P",
-    "--physicsModel",
-    "--physics-model-file",
-    "--PO",
-    "--parameters",
-    "--run",
-    "--rule",
-    "--getLimitFromGrid",
-    "--algo",
-    "--algorithm",
-    "--fixedPointPOIs",
-    "--fromfile",
-    "--fromFile",
-    "--autoBoundsPOIs",
-    "--autoMaxPOIs",
-    "--gridPoints",
-    "--LHCmode",
-    "--testStat",
-    "--grid",
-    "--saveGrid",
-    "--toysFile",
-    "--setParameters",
-    "--freezeParameters",
-    "--floatParameters",
-    "--freezeNuisanceGroups",
-    "--freezeWithAttributes",
-    "--redefineSignalPOIs",
-    "--setParameterRanges",
-    "--snapshotName",
-    "--snapshotFile",
-    "--keyword-value",
-    "--trackParameters",
-    "--trackErrors",
-    "--X-rtd",
-    "--cminDefaultMinimizerType",
-    "--cminDefaultMinimizerAlgo",
-    "--cminFallbackAlgo",
-    "--prior",
-    "--proposal",
-    "--group",
-];
-/// What `-h` prints: the part of Combine's command line that is taken here. (Combine prints its own options and
-/// those of the method that is given, and stops there, before it looks at its method or at anything else on the
-/// line that boost can read.)
-const USAGE: &str = "\
-usage: combine -M <method> <datacard> [options]      (combine-fit combine ..., or a link to combine-fit named combine)
-
-Combine v11.1.0 (+ main PR #1209 & 684754e) command line and files, for twelve methods:
-  -M AsymptoticLimits  [--run both|observed|expected|blind] [--cl 0.95] [--noFitAsimov] [--rAbsAcc A] [--rRelAcc A]
-                       [--qtilde 0|1] [--rule CLs|Pmu] [--signalStrengthForExpected R] [--singlePoint R]
-                       [--getLimitFromGrid FILE[,FILE...]]
-  -M Significance      [--uncapped 0|1] [--pvalue] [--signalForSignificance R] [--useMinos 0|1]
-  -M FitDiagnostics    [--saveShapes] [--saveWithUncertainties] [--numToysForShapes 2000] [--skipSBFit]
-                       [--skipBOnlyFit] [--robustFit 1] [--robustHesse 1] [--do95 1] [--saveNormalizations]
-                       [--savePredictionsPerToy] [--initFromBonly]
-                       and two options of combine-fit's own: [--deepest] [--noRunawayScan]
-  -M MultiDimFit       [--algo none|singles|grid|cross|contour2d|random|fixed|fromfile|impact|mus]
-                       [-P|--parameters POI] [--points 50] [--gridPoints N1,N2] [--alignEdges 1]
-                       [--squareDistPoiStep] [--firstPoint N] [--lastPoint M] [--floatOtherPOIs 0|1] [--fastScan]
-                       [--skipInitialFit] [--fixedPointPOIs p1=v1,p2=v2] [--fromfile FILE]
-                       [--autoBoundsPOIs POIS] [--autoMaxPOIs POIS] [--saveNLL] [--robustFit 1] [--do95 1]
-  -M GoodnessOfFit     --algo saturated|KS|AD [-t N --toysFrequentist] [--fixedSignalStrength R]
-  -M HybridNew         [--LHCmode LHC-limits|LHC-significance|LHC-feldman-cousins]
-                       [--testStat LHC|LHCFC|Profile|LEP|TEV|MLZ] [--rule CLs|Pmu] [-T|--toysH 500]
-                       [--toysFrequentist|--toysNoSystematics|--toysPriorPredictive] [--rAbsAcc 0] [--rRelAcc 0.05]
-                       [--clsAcc 0.005] [--fullBToys] [--singlePoint R] [--saveHybridResult] [--saveGrid FILE]
-                       [--readHybridResults] [--grid FILE] [--expectedFromGrid Q]
-  -M FeldmanCousins    [--cl 0.95] [-T|--toysH 500] [--points 21] [--toysFrequentist|--toysNoSystematics]
-                       [--singlePoint R] [--rMin LO] [--rMax HI]
-  -M GenerateOnly      -t N [--expectSignal R] [--toysFrequentist|--toysNoSystematics] [--saveToys]
-  -M BayesianSimple    [--cl 0.95] [--rMin LO] [--rMax HI] [--prior flat|jeffreys|log-uniform]
-  -M BayesianToyMC     [--cl 0.95] [--tries N] [-t|--toys N] [-s SEED] [--rMin LO] [--rMax HI] [--prior flat|jeffreys|log-uniform]
-  -M MarkovChainMC     [--cl 0.95] [-i|--iterations N] [--tries N] [--burnInSteps N] [--proposal ortho|mh|hmc]
-                       [-s SEED] [--saveChain] [--rMin LO] [--rMax HI] [--prior flat|jeffreys|log-uniform]
-  -M ChannelCompatibilityCheck  [--group NAME=PATTERN]... [--rMin LO] [--rMax HI] [--fixedSignalStrength R]
-
-with every method:
-  -d FILE                                   datacard (.txt, binned or parametric/hybrid), pyhf/binned HS3 (.json), or workspace (.root/.toml/.json/.hs3)
-  -w|--workspaceName NAME  -D|--dataset D   workspace key and dataset override for .root/.toml/.json/.hs3 inputs
-  -n NAME  -m MASS  -s SEED                 the name and the mass in the names of the files, and the seed
-  -t -1 [--expectSignal R]                  the Asimov dataset (or --toysFile FILE [--pickToy K] for saved toys)
-  --toysFrequentist [--bypassFrequentistFit]
-  -P|--physicsModel MODEL [--PO OPT]...     built-in Combine PhysicsModel or --physics-model-file FILE (TOML/JSON)
-  --channel-masks                           honor mask_<channel>=0|1 (and globs) in --setParameters
-  --rMin R  --rMax R                        the range of r (negative --rMin supported!)
-  --setParameters a=1,rgx{b.*}=2            strict out-of-range error per Combine v10.5.1+ PR #1209 (supports discrete pdfindex=i)
-  --setParameterRanges a=0,2:rgx{b.*}=-1,1  parameter ranges (supports rgx{...}, var{...}, prop_bin*)
-  --freezeParameters a,allConstrainedNuisances,rgx{...},var{...},prop_bin*   (supports discrete pdfindex locking)
-  --floatParameters a,all,rgx{...}  --freezeNuisanceGroups grp,^grp  --freezeWithAttributes attr  --floatAllNuisances 1
-  --redefineSignalPOIs p1[,p2,...]          promote one or more parameters to POIs (ignores their constraints)
-  --saveWorkspace  --snapshotName NAME [--snapshotFile FILE] [--overrideSnapshotMass]
-  --trackParameters a,rgx{...}  --trackErrors a,rgx{...}  --keyword-value KEY=VAL
-  --cminDiscreteMinTol TOL  --X-rtd NAME[=value]  --X-assign-flatParam-prior
-  Semantic --X-rtd controls: OPTIMIZE_BOUNDS=0|1, UNBOUND_GAUSSIANS=0|1, REMOVE_CONSTANT_ZERO_POINT=0|1, GENTLE_LEE=0|1, longName=0|1
-
-The options of Combine's minimiser are read and change nothing here. What is not supported stops the run and
-says so. The README says what is read, what is refused and how each number compares with Combine's.";
 /// Combine's minimisers, a type and the algorithms it has (`CascadeMinimizer::minimizerAlgoMap_`). Which of them
 /// minimises changes nothing here; a pair that is not in the table stops Combine before it fits, and this tool.
 const MINIMIZERS: [(&str, &[&str]); 3] =
     [("Minuit", &["Migrad", "Simplex", "Combined", "Scan"]), ("Minuit2", &["Migrad", "Simplex", "Combined", "Scan"]), ("GSLMultiMin", &["ConjugateFR", "ConjugatePR", "BFGS", "BFGS2", "SteepestDescent"])];
 /// Flags without a value that change nothing here.
 const IGNORED_FLAGS: [&str; 2] = ["--keepFailures", "--cminPreScan"];
-/// The options Combine takes more than once; any other given twice stops it, and this tool.
-const REPEATABLE: [&str; 9] = [
-    "--X-rtd",
-    "--cminFallbackAlgo",
-    "--keyword-value",
-    "--PO",
-    "-P",
-    "--parameters",
-    "--grid",
-    "--getLimitFromGrid",
-    "--group",
-];
 /// Combine's runtime defines (`--X-rtd NAME[=value]`) that change nothing this tool computes, on or off: how Combine
 /// evaluates, caches and minimises its likelihood, how it looks for a crossing, and what it prints. A name ending in
 /// `_` stands for every define that starts with it. (Combine's own numbers follow some of them, as they follow the
@@ -216,6 +98,12 @@ const HARMLESS_DEFINES: [&str; 11] = [
 struct Options {
     /// `-h`: print what is taken, and stop.
     help: bool,
+    /// Whether `-M` / `--method` was explicitly specified on the command line (for `-h` filtering).
+    method_given: bool,
+    /// `--quirks list`: print the centralized Combine quirk registry and exit 0.
+    list_quirks: bool,
+    /// Quirk policy (`--quirks strict|safe`, default `Strict`) and deduplicated notice tracker.
+    quirks: QuirkTracker,
     method: String,
     card: String,
     name: String,
@@ -528,28 +416,75 @@ fn pairs(text: &str) -> Result<Vec<(String, f64)>, String> {
         .collect()
 }
 
-/// The long name of an option, by which its uses are counted.
-fn long_name(flag: &str) -> &str {
-    match flag {
-        "-M" => "--method",
-        "-d" => "--datacard",
-        "-D" => "--dataset",
-        "-n" => "--name",
-        "-m" => "--mass",
-        "-t" => "--toys",
-        "-T" => "--toysH",
-        "-s" => "--seed",
-        "-v" => "--verbose",
-        "-h" => "--help",
-        "-C" => "--cl",
-        "-w" => "--workspaceName",
-        "-i" => "--iterations",
-        "--toysFreq" => "--toysFrequentist",
-        "--algorithm" => "--algo",
-        "--fromFile" => "--fromfile",
-        "--channelMasks" => "--channel-masks",
-        f => f,
+/// Pre-scan `args` to identify the active `-M` / `--method` (including unambiguous prefixes such as
+/// `--meth`) before full option parsing, skipping option values so e.g. `-n -MMultiDimFit` is not
+/// mistaken for `-M MultiDimFit`.
+fn prescan_method(args: &[String]) -> Option<String> {
+    let mut k = 0;
+    while k < args.len() {
+        let word = args[k].as_str();
+        if word == "--" {
+            break;
+        }
+        if let Some(rest) = word.strip_prefix("-M") {
+            if !rest.is_empty() {
+                return Some(rest.to_string());
+            }
+            return args.get(k + 1).cloned();
+        }
+        if word.starts_with("--") {
+            let (flag, has_eq) = match word.split_once('=') {
+                Some((f, v)) => (f, Some(v)),
+                None => (word, None),
+            };
+            if let Ok(spec) = quirks::resolve_long_option(flag, COMBINE_OPTIONS) {
+                if spec.long == "--method" {
+                    return match has_eq {
+                        Some(v) => Some(v.to_string()),
+                        None => args.get(k + 1).cloned(),
+                    };
+                }
+                if has_eq.is_none() && spec.takes_value() {
+                    if spec.long == "--do95" {
+                        if args.get(k + 1).is_some_and(|next| {
+                            matches!(
+                                next.to_ascii_lowercase().as_str(),
+                                "1" | "0" | "on" | "off" | "yes" | "no" | "true" | "false"
+                            )
+                        }) {
+                            k += 2;
+                            continue;
+                        }
+                    } else if spec.long == "--getLimitFromGrid" {
+                        if args.get(k + 1).is_some_and(|next| {
+                            !next.starts_with('-')
+                                && (next.contains(',')
+                                    || next.contains(' ')
+                                    || next.ends_with(".json")
+                                    || next.ends_with(".root"))
+                        }) {
+                            k += 2;
+                            continue;
+                        }
+                    } else {
+                        k += 2;
+                        continue;
+                    }
+                }
+            }
+        } else if word.starts_with('-') && word.len() == 2 {
+            if word == "-P" {
+                k += 2;
+                continue;
+            }
+            if quirks::resolve_short_option(word, COMBINE_OPTIONS).is_some_and(|s| s.takes_value()) {
+                k += 2;
+                continue;
+            }
+        }
+        k += 1;
     }
+    None
 }
 
 /// Whether a `-P <arg>` value names a Combine/declarative `PhysicsModel` (as opposed to a `MultiDimFit` POI name).
@@ -759,20 +694,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut defines: Vec<(String, i32, usize, String)> = Vec::new();
     let (mut minimizer, mut algorithm, mut fallbacks) = (String::from("Minuit2"), String::from("Migrad"), Vec::new());
     // MultiDimFit has an option `-P` of its own. Combine knows its method before it reads that method's options,
-    // from a first reading of the command line with the options every method has
-    let multi = {
-        let (mut k, mut found) = (0, false);
-        while k < args.len() && !found {
-            let word = args[k].as_str();
-            if TEXT_OPTIONS.contains(&word) {
-                k += 2;
-                continue;
-            }
-            found = matches!(word, "-MMultiDimFit" | "--method=MultiDimFit") || (matches!(word, "-M" | "--method") && args.get(k + 1).is_some_and(|m| m == "MultiDimFit"));
-            k += 1;
-        }
-        found
-    };
+    // from a first reading of the command line with the options every method has.
+    let detected_method = prescan_method(args);
+    let multi = detected_method.as_deref() == Some("MultiDimFit");
     let missing = |name: &str| format!("the required argument for option '{name}' is missing");
     // The word after an option that takes a value. boost tries it as an option first: a long one that ends in its
     // `=` stops it there, under the name of the option before; one of the short options is no value; any other
@@ -812,8 +736,23 @@ fn parse(args: &[String]) -> Result<Options, String> {
             let rest: String = letters.collect();
             (short, (!rest.is_empty()).then_some(rest))
         };
-        let name = long_name(&flag);
-        if seen.iter().any(|s| s == name) && !REPEATABLE.contains(&name) {
+        let (name, repeatable): (&str, bool) = if flag == "-P" {
+            ("-P", true)
+        } else if flag.starts_with("--") {
+            let spec = quirks::resolve_long_option_for_method(
+                &flag,
+                detected_method.as_deref(),
+                COMBINE_OPTIONS,
+            )
+            .map_err(|e| e.to_string())?;
+            (spec.long, spec.is_repeatable())
+        } else {
+            match quirks::resolve_short_option(&flag, COMBINE_OPTIONS) {
+                Some(spec) => (spec.long, spec.is_repeatable()),
+                None => return Err(format!("{flag}: not supported; stopping rather than ignoring it")),
+            }
+        };
+        if seen.iter().any(|s| s == name) && !repeatable {
             return Err(format!("option '{name}' cannot be specified more than once"));
         }
         seen.push(name.to_string());
@@ -822,7 +761,17 @@ fn parse(args: &[String]) -> Result<Options, String> {
         let bare = || if inline.is_some() { Err(format!("option '{name}' does not take any arguments")) } else { Ok(true) };
         match name {
             "--help" => o.help = bare()?,
-            "--method" => o.method = val(&mut i)?,
+            "--method" => {
+                o.method = val(&mut i)?;
+                o.method_given = true;
+            }
+            "--quirks" => {
+                let text = val(&mut i)?;
+                match QuirkCliAction::parse(&text)? {
+                    QuirkCliAction::Mode(mode) => o.quirks = QuirkTracker::new(mode),
+                    QuirkCliAction::List => o.list_quirks = true,
+                }
+            }
             "--datacard" => o.card = val(&mut i)?,
             "--dataset" => o.dataset_name = Some(val(&mut i)?),
             "--name" => o.name = val(&mut i)?,
@@ -861,14 +810,14 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 }
             }
             "--channel-masks" => o.channel_masks = bare()?,
-            "--uncapped" => o.uncapped = optional_truth(args, &mut i, name, &inline)?,
+            "--uncapped" => o.uncapped = truth(name, &val(&mut i)?)?,
             "--pvalue" => o.pvalue = bare()?,
             "--signalForSignificance" => {
                 o.signal_for_significance = refused.keep(single(name, &val(&mut i)?)?);
                 o.signal_for_significance_given = true;
             }
-            "--useMinos" => o.use_minos = optional_truth(args, &mut i, name, &inline)?,
-            "--qtilde" => o.qtilde = optional_truth(args, &mut i, name, &inline)?,
+            "--useMinos" => o.use_minos = bare()?,
+            "--qtilde" => o.qtilde = truth(name, &val(&mut i)?)?,
             "--rule" => o.rule = val(&mut i)?,
             "--signalStrengthForExpected" => {
                 o.signal_for_expected = refused.keep(single(name, &val(&mut i)?)?);
@@ -890,7 +839,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     }
                 }
             }
-            "--floatOtherPOIs" => o.float_other_pois = optional_truth(args, &mut i, name, &inline)?,
+            "--floatOtherPOIs" => o.float_other_pois = truth(name, &val(&mut i)?)?,
             "--fastScan" => o.fast_scan = bare()?,
             "--skipInitialFit" => o.skip_initial_fit = bare()?,
             "--fixedPointPOIs" => {
@@ -961,7 +910,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--floatParameters" => o.float_parameters.push(val(&mut i)?),
             "--freezeNuisanceGroups" => o.freeze_nuisance_groups.push(val(&mut i)?),
             "--freezeWithAttributes" => o.freeze_with_attributes.push(val(&mut i)?),
-            "--floatAllNuisances" => o.float_all_nuisances = optional_truth(args, &mut i, name, &inline)?,
+            "--floatAllNuisances" => o.float_all_nuisances = truth(name, &val(&mut i)?)?,
             "--redefineSignalPOIs" => o.redefine_signal_pois.push(val(&mut i)?),
             "--X-assign-flatParam-prior" => o.assign_flat_param_prior = bare()?,
             "--setParameterRanges" => {
@@ -997,7 +946,12 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--algo" => {
                 o.algo = val(&mut i)?;
                 o.algo_given = true;
-                o.algo_long = flag == "--algorithm";
+                o.algo_long = false;
+            }
+            "--algorithm" => {
+                o.algo = val(&mut i)?;
+                o.algo_given = true;
+                o.algo_long = true;
             }
             "--points" => {
                 // (an `unsigned int`, into which boost reads `-1` as 4294967295, and `-0` as 0)
@@ -1009,7 +963,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     _ => o.points = whole::<u32>(name, &text)? as usize,
                 }
             }
-            "--alignEdges" => o.align_edges = optional_truth(args, &mut i, name, &inline)?,
+            "--alignEdges" => o.align_edges = truth(name, &val(&mut i)?)?,
             "--squareDistPoiStep" => o.square_dist_poi_step = bare()?,
             "--firstPoint" => {
                 let text = val(&mut i)?;
@@ -1033,10 +987,11 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--skipBOnlyFit" => o.skip_b = bare()?,
             "--saveShapes" => o.save_shapes = bare()?,
             "--saveWithUncertainties" => o.with_uncertainties = bare()?,
+            // Keep `--do95` accepting both bare and `0|1` for backward compatibility with existing Wave 3 CLI invocations.
             "--do95" => o.do95 = optional_truth(args, &mut i, name, &inline)?,
             "--saveNormalizations" => o.save_normalizations = bare()?,
-            "--savePredictionsPerToy" => o.save_predictions_per_toy = optional_truth(args, &mut i, name, &inline)?,
-            "--initFromBonly" => o.init_from_bonly = optional_truth(args, &mut i, name, &inline)?,
+            "--savePredictionsPerToy" => o.save_predictions_per_toy = bare()?,
+            "--initFromBonly" => o.init_from_bonly = bare()?,
             "--numToysForShapes" => {
                 // (an `int` in Combine, which makes no toy at all for a negative one)
                 let text = val(&mut i)?;
@@ -1485,6 +1440,56 @@ fn prepared(
         }
     }
 
+    // Quirk Q005: `lnU`/`shapeU` membership in `allConstrainedNuisances`.
+    // In `strict` mode, Combine includes flat `lnU`/`shapeU` nuisances in `allConstrainedNuisances`
+    // (we reproduce it and emit `[quirk Q005]`). In `safe` mode, we exclude flat unconstrained
+    // nuisances from `allConstrainedNuisances` while preserving explicit literal/regex freezes.
+    let has_flat_nuisance = (0..m.names.len()).any(|k| m.is_flat(k));
+    let has_all_constrained_freeze = o.freeze.iter().any(|t| t == "allConstrainedNuisances");
+    let freeze_params_effective = if has_all_constrained_freeze && has_flat_nuisance {
+        if o.quirks.is_strict() {
+            o.quirks.emit("Q005");
+            o.freeze_parameters_raw.clone()
+        } else {
+            let safe_constrained: Vec<String> =
+                selector::resolve_selector(&m, "allConstrainedNuisances", SelectorScope::Nuisances)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|p| match p {
+                        ParamRef::Param(k) => !m.is_flat(*k),
+                        ParamRef::BbBin(_) => true,
+                    })
+                    .map(|p| p.name(&m).to_string())
+                    .collect();
+            let expanded_safe = safe_constrained.join(",");
+            o.freeze_parameters_raw
+                .iter()
+                .map(|raw| {
+                    split_top_level(raw, ',')
+                        .map(|parts| {
+                            parts
+                                .into_iter()
+                                .map(|tok| {
+                                    let t = tok.trim();
+                                    if t == "allConstrainedNuisances" {
+                                        expanded_safe.as_str()
+                                    } else {
+                                        t
+                                    }
+                                })
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        })
+                        .unwrap_or_else(|_| raw.clone())
+                })
+                .filter(|s| !s.is_empty())
+                .collect()
+        }
+    } else {
+        o.freeze_parameters_raw.clone()
+    };
+
     let cfg = ParamConfig {
         r_min: o.r_min,
         r_max: o.r_max,
@@ -1496,12 +1501,47 @@ fn prepared(
         clamp_v10_3: false, // Combine v10.5.1+ PR #1209: strict error on out-of-range --setParameters
         redefine_signal_pois: o.redefine_signal_pois.clone(),
         float_parameters: o.float_parameters.clone(),
-        freeze_parameters: o.freeze_parameters_raw.clone(),
+        freeze_parameters: freeze_params_effective,
         freeze_nuisance_groups: o.freeze_nuisance_groups.clone(),
         freeze_with_attributes: o.freeze_with_attributes.clone(),
         float_all_nuisances: o.float_all_nuisances,
     };
     apply_combine_v11_config(&mut m, &cfg).map_err(|e| map_selector_err(e, o))?;
+
+    // Quirk Q004: `[nofloat]` nuisance attribute in fits.
+    // In `strict` mode, `[nofloat]` nuisances float in fits (pinned only in LHC HybridNew, matching
+    // Combine v10.3.1) and emit `[quirk Q004]`. In `safe` mode, we freeze `[nofloat]` nuisances
+    // (unless explicitly floated) and report their status explicitly.
+    if let Some(c) = card {
+        if !c.nofloat.is_empty() {
+            if o.quirks.is_strict() {
+                o.quirks.emit("Q004");
+            } else {
+                let mut frozen_names = Vec::new();
+                for k in 0..m.names.len() {
+                    if m.pois.contains(&k) || !c.nofloat.contains(&m.names[k]) {
+                        continue;
+                    }
+                    let explicitly_floated = o.float_all_nuisances
+                        || o.float_parameters
+                            .iter()
+                            .any(|expr| expr.split(',').any(|t| t.trim() == m.names[k]));
+                    if !explicitly_floated {
+                        if !m.constant.contains(&k) {
+                            m.constant.push(k);
+                        }
+                        frozen_names.push(m.names[k].as_str());
+                    }
+                }
+                if !frozen_names.is_empty() {
+                    o.quirks.emit_with_detail(
+                        "Q004",
+                        &format!("froze [nofloat] nuisance(s): {}", frozen_names.join(", ")),
+                    );
+                }
+            }
+        }
+    }
 
     if !deferred_channel_masks.is_empty() {
         transfer::apply_channel_masks(&mut m, &deferred_channel_masks)?;
@@ -1640,10 +1680,16 @@ fn r_stranded(model: &Model, o: &Options) -> Result<(), String> {
     ))
 }
 
-/// Combine's result file: `mH` with the mass as C's `%g` writes the float, any `--keyword-value` pairs, and the
-/// seed when the run has toys or a seed of its own. When `--X-rtd longName=1` is active, formats extra method/bound
-/// tags via [`SemanticRtdConfig::format_output_tag`].
+/// Combine's result file: `mH` with the mass as C's `%g` writes the float, any `--keyword-value` pairs, the
+/// seed when the run has toys, a non-default seed, or `--saveToys` (`bin/combine.cpp:211`), and `quant%.3f.`
+/// when `--expectedFromGrid` is set (`bin/combine.cpp:219-220`). When `--X-rtd longName=1` is active, formats
+/// extra method/bound tags via [`SemanticRtdConfig::format_output_tag`].
 fn file_name(o: &Options, method: &str) -> PathBuf {
+    let include_seed = o.toys > 0 || o.seed != 123456 || o.save_toys;
+    let quant = o
+        .expected_from_grid
+        .map(|q| format!("quant{q:.3}."))
+        .unwrap_or_default();
     if o.rtd.long_name {
         let mut extras_owned: Vec<(String, String)> = Vec::new();
         if !o.algo.is_empty() {
@@ -1673,19 +1719,23 @@ fn file_name(o: &Options, method: &str) -> PathBuf {
             .collect();
         let mass_val: f64 = g(o.mass as f64, 6).parse().unwrap_or(o.mass as f64);
         let tag = o.rtd.format_output_tag(method, &o.name, mass_val, &extras_ref);
-        let seed = if o.toys > 0 || o.seed != 123456 {
+        let seed = if include_seed {
             format!(".{}", o.seed)
         } else {
             String::new()
         };
-        return PathBuf::from(format!("{tag}{seed}.root"));
+        let quant_dot = o
+            .expected_from_grid
+            .map(|q| format!(".quant{q:.3}"))
+            .unwrap_or_default();
+        return PathBuf::from(format!("{tag}{seed}{quant_dot}.root"));
     }
     let mut kws = String::new();
     for (k, v) in &o.keyword_values {
         kws.push_str(&format!("{k}{v}."));
     }
-    let seed = if o.toys > 0 || o.seed != 123456 { format!("{}.", o.seed) } else { String::new() };
-    PathBuf::from(format!("higgsCombine{}.{method}.mH{}.{kws}{seed}root", o.name, g(o.mass as f64, 6)))
+    let seed = if include_seed { format!("{}.", o.seed) } else { String::new() };
+    PathBuf::from(format!("higgsCombine{}.{method}.mH{}.{kws}{seed}{quant}root", o.name, g(o.mass as f64, 6)))
 }
 
 /// Resolve `--trackParameters` / `--trackErrors` expressions via `selector`.
@@ -2322,11 +2372,9 @@ fn asymptotic(model: &Model, o: &Options, card_path: &str) -> Result<(), String>
     }
     let observed = observed && o.run != "blind";
     let toy = active_i_toy(o);
-    let legacy_pmu_compat = rule == LimitRule::Pmu;
+    let legacy_pmu_compat = rule == LimitRule::Pmu && o.quirks.is_strict();
     if legacy_pmu_compat {
-        eprintln!(
-            "[quirk Q003] --rule Pmu negative quantile branch reproduces Combine (native CLI uses exact 0.0)"
-        );
+        o.quirks.emit("Q003");
     }
 
     // Check primary fit quality honestly (`EXT-15`) without ever touching observed data when blinded.
@@ -2953,6 +3001,72 @@ fn r_interval(model: &Model, r_hat: f64, rise: f64) -> Result<(f64, f64), String
     }
     let up = brentq(&mut f, best, hi, 1e-6, 1e-6, 100)?;
     Ok((below(lo), above(up)))
+}
+
+/// Like [`r_interval`], with explicit `Q006` disjoint-68%-interval detection on the lower side for
+/// `MultiDimFit --algo singles`:
+/// - `Strict`: reports the nearest lower crossing to `best` (matching Combine) and emits `[quirk Q006]`.
+/// - `Safe`: reports the outermost lower crossing with an explicit `[quirk Q006 (safe)]` notice.
+fn r_interval_singles(
+    model: &Model,
+    r_hat: f64,
+    rise: f64,
+    quirks: &QuirkTracker,
+) -> Result<(f64, f64), String> {
+    let (lo_dist, hi_dist) = r_interval(model, r_hat, rise)?;
+    let (bottom, _) = model.bounds[model.primary_poi()];
+    let mut p = stats::Profile::new(model);
+    let best = p.best_r;
+    let target = 2.0 * rise;
+    let search_lo = if bottom.is_finite() {
+        bottom
+    } else {
+        (r_hat - lo_dist).min(best - 1.0)
+    };
+    if best - search_lo <= 1e-4 {
+        return Ok((lo_dist, hi_dist));
+    }
+    // Sample a 32-segment grid on [search_lo, best] to detect any disjoint lower island where
+    // `q(r) - target` crosses downward (> 0 -> <= 0) more than once.
+    const N_GRID: usize = 32;
+    let mut xs = Vec::with_capacity(N_GRID + 1);
+    let mut fs = Vec::with_capacity(N_GRID + 1);
+    for k in 0..=N_GRID {
+        let x = search_lo + (k as f64 / N_GRID as f64) * (best - search_lo);
+        xs.push(x);
+        fs.push(p.q(x) - target);
+    }
+    let mut downward_brackets: Vec<(f64, f64)> = Vec::new();
+    for k in 0..N_GRID {
+        if fs[k] > 1e-4 && fs[k + 1] <= 0.0 {
+            downward_brackets.push((xs[k], xs[k + 1]));
+        }
+    }
+    if downward_brackets.len() >= 2 {
+        let (outer_a, outer_b) = downward_brackets[0];
+        let (near_a, near_b) = *downward_brackets.last().unwrap();
+        let mut f_root = |r: f64| p.q(r) - target;
+        let lo_outer = brentq(&mut f_root, outer_a, outer_b, 1e-6, 1e-6, 100).unwrap_or(r_hat - lo_dist);
+        let lo_nearest = brentq(&mut f_root, near_a, near_b, 1e-6, 1e-6, 100).unwrap_or(r_hat - lo_dist);
+        if (lo_nearest - lo_outer).abs() > 1e-4 {
+            if quirks.is_strict() {
+                quirks.emit("Q006");
+                return Ok(((r_hat - lo_nearest).max(0.0), hi_dist));
+            } else {
+                quirks.emit_with_detail(
+                    "Q006",
+                    &format!(
+                        "disjoint 68% set on {} (nearest lower crossing {}, outermost {}); reporting outermost",
+                        model.poi,
+                        g(lo_nearest, 5),
+                        g(lo_outer, 5)
+                    ),
+                );
+                return Ok(((r_hat - lo_outer).max(0.0), hi_dist));
+            }
+        }
+    }
+    Ok((lo_dist, hi_dist))
 }
 
 /// A nuisance parameter of Combine's trees: the model's parameter, or the Barlow-Beeston-lite parameter of a bin.
@@ -3612,8 +3726,8 @@ fn mdf_tree_multi(res: &MultiDimResult, o: &Options, toy: i32) -> Tree {
 }
 
 fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result<(), String> {
-    if o.float_other_pois {
-        eprintln!("[quirk Q012] dof = K + floating POIs reproduces Combine");
+    if o.float_other_pois && o.quirks.is_strict() {
+        o.quirks.emit("Q012");
     }
     r_stranded(model, o)?;
     let mut m = model.clone();
@@ -3682,7 +3796,7 @@ fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result<(), String
                     let (bottom, top) = m.bounds[m.primary_poi()];
                     (best - bottom, top - best)
                 } else {
-                    r_interval(&m, best, interval_rise(o))?
+                    r_interval_singles(&m, best, interval_rise(o), &o.quirks)?
                 };
                 println!("\n --- MultiDimFit ---\nbest fit parameter values and profile-likelihood uncertainties: ");
                 println!("   {poi_name} :  {:+8.3}   {:+6.3}/{:+6.3} (68%)", best, -lo, hi);
@@ -3822,8 +3936,78 @@ fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result<(), String
         opts.contour_cls = vec![o.cl];
     }
 
+    // Quirk Q012 (`--quirks safe`): when `--floatOtherPOIs 1` is active with other floating POIs,
+    // use statistically exact profile-likelihood degrees of freedom `K` instead of Combine's
+    // `K + nOtherFloatingPOI` for `chi2_quantile` contour/cross levels and `chi2_pvalue` branches.
+    let safe_exact_dof_ctx = if o.float_other_pois && o.quirks.is_safe() {
+        let active_names: Vec<String> = if opts.parameters.is_empty() {
+            m.pois.iter().map(|&idx| m.names[idx].clone()).collect()
+        } else {
+            opts.parameters.clone()
+        };
+        let k_dim = active_names.len();
+        let n_other = m
+            .pois
+            .iter()
+            .filter(|&&idx| {
+                !m.constant.contains(&idx) && !active_names.iter().any(|n| n == &m.names[idx])
+            })
+            .count();
+        if k_dim > 0 && n_other > 0 {
+            let orig_cl = opts.cl;
+            let orig_contour_cls = opts.contour_cls.clone();
+            let map_cl = |cl: f64| -> f64 {
+                multidim::chi2_quantile(cl, k_dim)
+                    .map(|q_k| (1.0 - multidim::chi2_pvalue(q_k, k_dim + n_other)).clamp(1e-12, 1.0 - 1e-12))
+                    .unwrap_or(cl)
+            };
+            if matches!(opts.algo, MultiDimAlgo::Cross) {
+                opts.cl = map_cl(orig_cl);
+            } else if matches!(opts.algo, MultiDimAlgo::Contour2D) {
+                opts.contour_cls = orig_contour_cls.iter().map(|&c| map_cl(c)).collect();
+            }
+            Some((k_dim, orig_contour_cls))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     println!("Doing initial fit: ");
-    let res = multidim::multi_dim_fit(&m, &opts, &combine_warn_log)?;
+    let mut res = multidim::multi_dim_fit(&m, &opts, &combine_warn_log)?;
+    if let Some((k_dim, orig_contour_cls)) = safe_exact_dof_ctx {
+        res.n_other_floating_pois = 0;
+        let is_chi2_p_algo = matches!(
+            res.algo,
+            MultiDimAlgo::Grid
+                | MultiDimAlgo::Random
+                | MultiDimAlgo::Fixed
+                | MultiDimAlgo::FromFile(_)
+                | MultiDimAlgo::Contour2D
+                | MultiDimAlgo::Cross
+        );
+        if is_chi2_p_algo {
+            for pt in res.points.iter_mut().skip(1) {
+                if pt.converged && pt.delta_nll.is_finite() {
+                    pt.quantile_expected = multidim::chi2_pvalue(2.0 * pt.delta_nll.max(0.0), k_dim);
+                }
+            }
+        }
+        for (contour, orig_cl) in res.contours.iter_mut().zip(orig_contour_cls.iter()) {
+            contour.cl = *orig_cl;
+            let pct = orig_cl * 100.0;
+            contour.label = if (orig_cl - multidim::CL_1SIGMA).abs() < 5e-3 || (orig_cl - 0.68).abs() < 1e-4 {
+                "68% CL".to_string()
+            } else if (orig_cl - 0.95).abs() < 1e-4 {
+                "95% CL".to_string()
+            } else if (pct - pct.round()).abs() < 1e-2 {
+                format!("{:.0}% CL", pct.round())
+            } else {
+                format!("{pct:.1}% CL")
+            };
+        }
+    }
     for w in &res.warnings {
         eprintln!("combine: warning (MultiDimFit): {w}");
     }
@@ -4255,6 +4439,21 @@ fn goodness_of_fit(model: &Model, o: &Options, card_path: &str) -> Result<(), St
     // nuisance of Combine's then, and its observable is not drawn. Every toy has its own stream, so the
     // result does not depend on threads
     let held: Vec<bool> = (0..model.names.len()).map(|k| model.constant.contains(&k)).collect();
+    let explicit_r = o.expect_signal.is_some()
+        || o.set.iter().any(|(k, _)| k == &model.poi);
+    if !explicit_r {
+        if o.quirks.is_strict() {
+            o.quirks.emit("Q008");
+        } else {
+            o.quirks.emit_with_detail(
+                "Q008",
+                &format!(
+                    "no --expectSignal given; generating toys at {} = 0 (pass --expectSignal R to override)",
+                    model.poi
+                ),
+            );
+        }
+    }
     let signal = generated_signal(model, o);
     let primary_poi = model.primary_poi();
     let mut base_fixed: Vec<(String, f64)> = Vec::with_capacity(model.pois.len());
@@ -5898,6 +6097,34 @@ fn apply_wave3_combine_options(
         }
     }
 
+    // Snapshot construction-time effective and free-shape candidate parameter counts before
+    // `--freezeParameters` for Quirk Q007 (`RooMultiPdf` discrete-profiling penalty count).
+    let q007_pre_freeze_counts: Vec<Vec<(f64, usize)>> = if !dm.slots.is_empty() && !o.freeze.is_empty() {
+        let mut const_before = vec![false; dm.base.names.len()];
+        for &c in &dm.base.constant {
+            if c < const_before.len() {
+                const_before[c] = true;
+            }
+        }
+        dm.slots
+            .iter()
+            .map(|slot| {
+                slot.candidates
+                    .iter()
+                    .enumerate()
+                    .map(|(ci, cand)| {
+                        (
+                            slot.effective_n_params(ci, &const_before),
+                            cand.pdf.n_free_shape_params(Some(&const_before)),
+                        )
+                    })
+                    .collect()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     // 6. Apply `--freezeParameters` (supporting discrete index locking AND `allConstrainedNuisances`
     //    keeping discrete indices floating!).
     for token in &o.freeze {
@@ -5933,6 +6160,49 @@ fn apply_wave3_combine_options(
         for idx in cont_hits {
             if !dm.base.constant.contains(&idx) {
                 dm.base.constant.push(idx);
+            }
+        }
+    }
+
+    // Quirk Q007: check if fit-time `--freezeParameters` froze shape parameter(s) inside any
+    // `RooMultiPdf` candidate. Combine (`CachingMultiPdf.cc:31-35`) retains construction-time
+    // parameter counts in the 0.5*N penalty (`strict`), whereas `--quirks safe` uses fit-time
+    // active free counts and reports the discrepancy.
+    if !q007_pre_freeze_counts.is_empty() {
+        let mut const_after = vec![false; dm.base.names.len()];
+        for &c in &dm.base.constant {
+            if c < const_after.len() {
+                const_after[c] = true;
+            }
+        }
+        let mut affected = false;
+        let mut reduced_total = 0usize;
+        for (s_idx, slot) in dm.slots.iter_mut().enumerate() {
+            for (c_idx, cand) in slot.candidates.iter_mut().enumerate() {
+                let (eff_before, free_before) = q007_pre_freeze_counts[s_idx][c_idx];
+                let free_after = cand.pdf.n_free_shape_params(Some(&const_after));
+                let delta_frozen = free_before.saturating_sub(free_after);
+                if delta_frozen > 0 {
+                    affected = true;
+                    reduced_total += delta_frozen;
+                    if o.quirks.is_strict() {
+                        cand.n_params = Some(eff_before);
+                    } else {
+                        cand.n_params = Some((eff_before - delta_frozen as f64).max(0.0));
+                    }
+                }
+            }
+        }
+        if affected {
+            if o.quirks.is_strict() {
+                o.quirks.emit("Q007");
+            } else {
+                o.quirks.emit_with_detail(
+                    "Q007",
+                    &format!(
+                        "excluded {reduced_total} fit-time frozen candidate parameter(s) from RooMultiPdf 0.5 penalty (Combine retains construction-time count)"
+                    ),
+                );
             }
         }
     }
@@ -6540,8 +6810,8 @@ fn wave3_fit_diagnostics(dm: &DiscreteModel, o: &Options) -> Result<(), String> 
 }
 
 fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), String> {
-    if o.float_other_pois {
-        eprintln!("[quirk Q012] dof = K + floating POIs reproduces Combine");
+    if o.float_other_pois && o.quirks.is_strict() {
+        o.quirks.emit("Q012");
     }
     let algo_str = if o.algo.is_empty() {
         "none"
@@ -7046,11 +7316,9 @@ fn wave3_asymptotic_limits(dm: &DiscreteModel, o: &Options) -> Result<(), String
     let observed = matches!(o.run.as_str(), "both" | "observed") && o.run != "blind";
     let expected = matches!(o.run.as_str(), "both" | "blind" | "expected");
     let floating_discrete = has_floating_discrete(dm);
-    let legacy_pmu_compat = rule == LimitRule::Pmu;
+    let legacy_pmu_compat = rule == LimitRule::Pmu && o.quirks.is_strict();
     if legacy_pmu_compat {
-        eprintln!(
-            "[quirk Q003] --rule Pmu negative quantile branch reproduces Combine (native CLI uses exact 0.0)"
-        );
+        o.quirks.emit("Q003");
     }
 
     let run_limits = |opts: &LimitsOptions| -> Result<Limits, String> {
@@ -7328,8 +7596,13 @@ fn run_wave3_combine(o: &Options, kind: InputKind, unique_redefined: &[String]) 
 /// Run a `combine` command line; returns the exit code.
 pub fn main(args: &[String]) -> Result<u8, String> {
     let mut o = parse(args)?;
+    if o.list_quirks {
+        print!("{}", quirks::format_registry_table());
+        return Ok(0);
+    }
     if o.help {
-        println!("{USAGE}");
+        let method_opt = o.method_given.then_some(o.method.as_str());
+        print!("{}", quirks::format_combine_help(method_opt, COMBINE_OPTIONS));
         return Ok(0);
     }
     preamble(&o);

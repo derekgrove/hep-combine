@@ -362,7 +362,7 @@ fn expected_blinding_never_prints_or_writes_observed_in_any_mode() {
         "HybridNew --expectedFromGrid leaked observed Limit line:\n{hn_out}"
     );
     assert!(hn_out.contains("Expected 50.0%:"), "{hn_out}");
-    let f_hn = dir.open("higgsCombineBlindSearch.HybridNew.mH120.11.root");
+    let f_hn = dir.open("higgsCombineBlindSearch.HybridNew.mH120.11.quant0.500.root");
     let q_hn = column_f64(&f_hn, "limit", "quantileExpected");
     assert_eq!(q_hn.len(), 1, "must write ONLY expected row, got quantiles {q_hn:?}");
     assert!((q_hn[0] - 0.5).abs() < 1e-5, "quantiles={q_hn:?}");
@@ -389,7 +389,7 @@ fn expected_blinding_never_prints_or_writes_observed_in_any_mode() {
         ],
     );
     assert!(sp_out.contains("Expected 50.0%"), "{sp_out}");
-    let f_sp = dir.open("higgsCombineBlindSingle.HybridNew.mH120.12.root");
+    let f_sp = dir.open("higgsCombineBlindSingle.HybridNew.mH120.12.quant0.500.root");
     let q_sp = column_f64(&f_sp, "limit", "quantileExpected");
     assert_eq!(q_sp.len(), 1, "singlePoint --expectedFromGrid must have 1 row: {q_sp:?}");
     assert!((q_sp[0] - 0.5).abs() < 1e-5);
