@@ -8,7 +8,7 @@ Minimum Rust version: `1.91`. The `plots` feature (vector PDF/SVG and PNG render
 
 > **Disclaimer — Unofficial Implementation (R&D Use Only):** `hep-combine` is an **independent, unofficial** implementation of CMS Combine and is not affiliated with or endorsed by the CMS Collaboration or the official Combine development team. **Results computed with `hep-combine` are not certified for published analyses** and should not be used directly as final collaboration results. Its intended role is as an ultra-fast R&D, iteration, and datacard-debugging tool — letting you explore fits, limits, pulls, impacts, and datacard health in a fraction of the time — before running your finalized datacards through official [CMS Combine](https://cms-analysis.github.io/HiggsAnalysis-CombinedLimit/) to produce final published numbers.
 >
-> For confidence during R&D, `hep-combine` has been extensively cross-checked directly against **CMS Combine `v10.3.1`** (and `CombineHarvester` `ValidateDatacards.py` on ROOT `6.34.10`); see Section 5 below for measured agreement across methods.
+> For confidence during R&D, `hep-combine` has been extensively cross-checked directly against **CMS Combine `v10.3.1`** (and `CombineHarvester` `ValidateDatacards.py` on ROOT `6.34.10`); see Section 5 below for measured agreement across methods. If you observe any unexpected behavior or discrepancy relative to official Combine, please report it to the developer by opening an issue on [GitLab](https://gitlab.cern.ch/dgrove/hep-combine/-/issues) or [GitHub](https://github.com/derekgrove/hep-combine/issues).
 
 ## 1. Quickstart & installation
 
