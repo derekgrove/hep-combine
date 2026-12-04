@@ -7,13 +7,16 @@
 //! - [`import_pyhf_json`] / [`export_pyhf_json`]: ATLAS/HEPData `pyhf` `v1.0.0` JSON workspaces
 //!   (`channels`, `samples`, `modifiers` [`normfactor`, `normsys`, `histosys`, `staterror`,
 //!   `shapesys`, `lumi`, `shapefactor`], `observations`, `measurements`).
+//! - [`datacard_to_pyhf`] / [`model_to_pyhf`] / [`datacard_to_hs3`] / [`pyhf_to_datacard`]:
+//!   direct datacard-to-`pyhf`/HS3 open-oracle conversion helpers (`REV-PHYS-16`).
 //! - [`apply_pyhf_patch`] / [`apply_pyhf_patchset`]: RFC 6902 JSON Patch and HEPData `pyhf`
 //!   patchset application for CMS+ATLAS cross-combinations.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
 
+use crate::datacard::{AutoMcStats, Datacard, Effect, Gamma, LogNormal, Param, RateParam};
 use crate::formula::{CmpOp, Expr, LogicOp};
 use crate::model::{
     CellStat, Constraint, Formula, FormulaConstraint, LnNColumn, Model, Morph, Template,
@@ -439,29 +442,43 @@ pub fn export_model_to_hs3_json(model: &Model, name: &str) -> Result<String, Str
                     "integral": t.integral,
                     "err": t.err,
                 }));
+                let renormalise = t.mode == TemplateMode::Density
+                    || (t.log && t.mode != TemplateMode::Unnormalized);
                 for m in &t.morphs {
                     let m_len = t.h0.len();
-                    let mut hi_c = vec![0.0; m_len];
-                    let mut lo_c = vec![0.0; m_len];
+                    let mut hi_raw = vec![0.0; m_len];
+                    let mut lo_raw = vec![0.0; m_len];
                     for b in 0..m_len {
-                        let hi_delta = 0.5 * (m.sum[b] + m.diff[b]);
-                        let lo_delta = 0.5 * (m.sum[b] - m.diff[b]);
+                        let hi_delta = m.scale * 0.5 * (m.sum[b] + m.diff[b]);
+                        let lo_delta = m.scale * 0.5 * (m.sum[b] - m.diff[b]);
                         if t.log {
-                            hi_c[b] = if t.h0[b] > 0.0 {
-                                t.h0[b] * hi_delta.exp() * scale_to_events
+                            hi_raw[b] = if t.h0[b] > 0.0 {
+                                t.h0[b] * hi_delta.exp()
                             } else {
                                 0.0
                             };
-                            lo_c[b] = if t.h0[b] > 0.0 {
-                                t.h0[b] * lo_delta.exp() * scale_to_events
+                            lo_raw[b] = if t.h0[b] > 0.0 {
+                                t.h0[b] * lo_delta.exp()
                             } else {
                                 0.0
                             };
                         } else {
-                            hi_c[b] = (t.h0[b] + hi_delta) * scale_to_events;
-                            lo_c[b] = (t.h0[b] + lo_delta) * scale_to_events;
+                            hi_raw[b] = (t.h0[b] + hi_delta).max(0.0);
+                            lo_raw[b] = (t.h0[b] + lo_delta).max(0.0);
                         }
                     }
+                    let (hi_scale, lo_scale) = if renormalise {
+                        let hs: f64 = hi_raw.iter().sum();
+                        let ls: f64 = lo_raw.iter().sum();
+                        (
+                            if hs > 0.0 { rate0 / hs } else { scale_to_events },
+                            if ls > 0.0 { rate0 / ls } else { scale_to_events },
+                        )
+                    } else {
+                        (scale_to_events, scale_to_events)
+                    };
+                    let hi_c: Vec<f64> = hi_raw.iter().map(|&v| v * hi_scale).collect();
+                    let lo_c: Vec<f64> = lo_raw.iter().map(|&v| v * lo_scale).collect();
                     let constraint = if model.is_flat(m.param) {
                         "Uniform"
                     } else {
@@ -2797,47 +2814,48 @@ pub fn import_pyhf_json(json_str: &str) -> Result<Model, String> {
     initial[poi_idx] = 1.0;
     bounds[poi_idx] = (0.0, f64::INFINITY);
 
-    // Apply measurement parameter configurations
-    for (pname, pc) in &param_cfgs {
-        if let Some(&k) = param_index.get(pname) {
-            if let Some(inits) = &pc.inits {
-                if let Some(&v) = inits.first() {
-                    initial[k] = v;
-                }
+    // Apply measurement parameter configurations in deterministic `names` order (REV-ARCH-15).
+    for (k, pname) in names.iter().enumerate() {
+        let Some(pc) = param_cfgs.get(pname) else {
+            continue;
+        };
+        if let Some(inits) = &pc.inits {
+            if let Some(&v) = inits.first() {
+                initial[k] = v;
             }
-            if let Some(bs) = &pc.bounds {
-                if let Some(&b) = bs.first() {
-                    bounds[k] = b;
-                }
+        }
+        if let Some(bs) = &pc.bounds {
+            if let Some(&b) = bs.first() {
+                bounds[k] = b;
             }
-            if pc.fixed == Some(true) && !constant.contains(&k) {
-                constant.push(k);
+        }
+        if pc.fixed == Some(true) && !constant.contains(&k) {
+            constant.push(k);
+        }
+        if let Some(aux) = &pc.auxdata {
+            if let Some(&a0) = aux.first() {
+                gobs[k] = a0;
             }
-            if let Some(aux) = &pc.auxdata {
-                if let Some(&a0) = aux.first() {
-                    gobs[k] = a0;
-                }
-            }
-            // Gaussian constraint on lumi (or constrained normfactor) when sigmas is specified
-            if let Some(sigs) = &pc.sigmas {
-                if let Some(&sig0) = sigs.first() {
-                    if sig0 > 0.0 {
-                        let mean = pc
-                            .auxdata
-                            .as_ref()
-                            .and_then(|a| a.first().copied())
-                            .unwrap_or(1.0);
-                        gobs[k] = mean;
-                        let c = Constraint {
-                            index: k,
-                            mean,
-                            sigma_down: sig0,
-                            sigma_up: sig0,
-                        };
-                        match constraints.iter_mut().find(|x| x.index == k) {
-                            Some(existing) => *existing = c,
-                            None => constraints.push(c),
-                        }
+        }
+        // Gaussian constraint on lumi (or constrained normfactor) when sigmas is specified
+        if let Some(sigs) = &pc.sigmas {
+            if let Some(&sig0) = sigs.first() {
+                if sig0 > 0.0 {
+                    let mean = pc
+                        .auxdata
+                        .as_ref()
+                        .and_then(|a| a.first().copied())
+                        .unwrap_or(1.0);
+                    gobs[k] = mean;
+                    let c = Constraint {
+                        index: k,
+                        mean,
+                        sigma_down: sig0,
+                        sigma_up: sig0,
+                    };
+                    match constraints.iter_mut().find(|x| x.index == k) {
+                        Some(existing) => *existing = c,
+                        None => constraints.push(c),
                     }
                 }
             }
@@ -3076,12 +3094,42 @@ pub fn import_pyhf_json(json_str: &str) -> Result<Model, String> {
                 err: t_err,
             });
         } else if let Some(ref unc) = staterror_vals {
-            for (loc, &u) in unc.iter().enumerate() {
-                if u > 0.0 {
-                    bb[rec.ch_bins[loc]] = true;
-                    let c = rec.cell_indices[loc];
-                    if rate[c] > 0.0 {
-                        rel_err[c] = u / rate[c];
+            let needs_zero_bin_template = unc
+                .iter()
+                .enumerate()
+                .any(|(loc, &u)| u > 0.0 && rec.data[loc] <= 0.0);
+            let raw_int: f64 = rec.data.iter().sum();
+            if needs_zero_bin_template && raw_int > 0.0 {
+                // Preserve MC error on zero-yield bins via an unmorphed Template carrying total integral
+                for &c in &rec.cell_indices {
+                    rate[c] = raw_int;
+                }
+                let mut t_err = vec![0.0; nb];
+                for (loc, &u) in unc.iter().enumerate() {
+                    if u > 0.0 {
+                        bb[rec.ch_bins[loc]] = true;
+                        let r_e = u / raw_int;
+                        rel_err[rec.cell_indices[loc]] = r_e;
+                        t_err[loc] = r_e;
+                    }
+                }
+                templates.push(Template {
+                    cells: rec.cell_indices.clone(),
+                    h0: rec.data.clone(),
+                    morphs: Vec::new(),
+                    mode: TemplateMode::Unnormalized,
+                    log: false,
+                    integral: raw_int,
+                    err: t_err,
+                });
+            } else {
+                for (loc, &u) in unc.iter().enumerate() {
+                    if u > 0.0 {
+                        bb[rec.ch_bins[loc]] = true;
+                        let c = rec.cell_indices[loc];
+                        if rate[c] > 0.0 {
+                            rel_err[c] = u / rate[c];
+                        }
                     }
                 }
             }
@@ -3177,7 +3225,90 @@ pub fn import_pyhf_json(json_str: &str) -> Result<Model, String> {
     })
 }
 
-/// Export a binned [`Model`] to a standard `pyhf` `v1.0.0` JSON workspace string.
+/// Default finite bound magnitude emitted when a `Model` parameter has an infinite bound,
+/// because the official `pyhf` `v1.0.0` JSON schema requires finite `[number, number]` pairs
+/// in `measurements[].config.parameters[].bounds` (never `null`).
+const PYHF_DEFAULT_BOUND: f64 = 1e6;
+
+/// Convert a `(lo, hi)` bound pair into finite `pyhf` `v1.0.0` schema-valid bounds containing `init`.
+fn pyhf_finite_bounds(lo: f64, hi: f64, init: f64) -> (f64, f64) {
+    let mut flo = if lo.is_finite() {
+        lo
+    } else {
+        (-PYHF_DEFAULT_BOUND).min(init - 1.0)
+    };
+    let mut fhi = if hi.is_finite() {
+        hi
+    } else {
+        PYHF_DEFAULT_BOUND.max(init + 1.0)
+    };
+    if flo > fhi {
+        std::mem::swap(&mut flo, &mut fhi);
+    }
+    if init.is_finite() {
+        if init < flo {
+            flo = init;
+        }
+        if init > fhi {
+            fhi = init;
+        }
+    }
+    (flo, fhi)
+}
+
+/// Decompose a pure multiplicative `Expr` (`c`, `@i`, `a * b`, `a / c`) into `(const_scale, param_indices)`.
+///
+/// Returns `None` for non-multiplicative formulas (e.g. `0.8 + 0.2*@0`).
+fn extract_product_formula(expr: &Expr, args: &[usize]) -> Option<(f64, Vec<usize>)> {
+    match expr {
+        Expr::Number(v) if v.is_finite() => Some((*v, Vec::new())),
+        Expr::Arg(i) => args.get(*i).copied().map(|p| (1.0, vec![p])),
+        Expr::Binary('*', a, b) => {
+            let (ca, mut pa) = extract_product_formula(a, args)?;
+            let (cb, pb) = extract_product_formula(b, args)?;
+            pa.extend(pb);
+            Some((ca * cb, pa))
+        }
+        Expr::Binary('/', a, b) => {
+            let (ca, pa) = extract_product_formula(a, args)?;
+            let (cb, pb) = extract_product_formula(b, args)?;
+            if pb.is_empty() && cb != 0.0 && cb.is_finite() {
+                Some((ca / cb, pa))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Extract a `pyhf` `shapesys` base name from a per-process Poisson `CellStat` parameter name.
+///
+/// Preserves `<base>_bin<digits>` names imported from `pyhf` workspaces, while giving Combine's
+/// `prop_bin<ch>_bin<k>_<proc>` names a per-(channel, process) base name so different processes
+/// in the same channel never collide on re-import.
+fn pyhf_shapesys_base_name(full: &str, ch_name: &str, proc_name: &str) -> String {
+    if let Some((prefix, suffix)) = full.rsplit_once("_bin") {
+        if !prefix.is_empty()
+            && !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_digit())
+        {
+            return prefix.to_string();
+        }
+    }
+    format!("shapesys_{ch_name}_{proc_name}")
+}
+
+/// Export a binned [`Model`] to a standard, deterministic, schema-valid `pyhf` `v1.0.0` JSON
+/// workspace string.
+///
+/// Handles counting and multi-bin shape models, symmetric and asymmetric `lnN` (`normsys`),
+/// flat uniform `lnU` (exact bounded `normfactor` when uniform across affected cells),
+/// `shape`/`shapeN` morphing (`histosys` cleanly separated from `normsys`, honoring `Morph::scale`),
+/// `rateParam` and multiplicative formula `rateParam` (`normfactor` / `lumi`), `gmN` and
+/// per-process `autoMCStats` (`shapesys` / additive `histosys`), and merged Barlow-Beeston-lite
+/// `autoMCStats` (`staterror`). Output modifier and parameter ordering is strictly deterministic
+/// (`REV-ARCH-15`).
 pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
     if model.bins.is_empty() {
         return Err("export_pyhf_json: model has no bins".into());
@@ -3199,8 +3330,56 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
         })
         .collect();
 
+    // Parameters referenced by any Template morph (cannot be promoted to a flat normfactor)
+    let morph_params: HashSet<usize> = model
+        .templates
+        .iter()
+        .flat_map(|t| t.morphs.iter().map(|m| m.param))
+        .collect();
+
+    // Detect uniform flat `lnU` nuisances that map EXACTLY to a bounded `pyhf` `normfactor`
+    // (`inits = [1.0]`, `bounds = [[lo, hi]]`) with zero likelihood distortion.
+    let mut flat_lnu_bounds: HashMap<usize, (f64, f64)> = HashMap::new();
+    for k in 0..model.n_lnn {
+        if !model.is_flat(k) || morph_params.contains(&k) {
+            continue;
+        }
+        let col = &model.lnn[k];
+        if col.cells.is_empty() {
+            continue;
+        }
+        let (lhi0, llo0) = (col.log_hi[0], col.log_lo[0]);
+        if lhi0.abs() < 1e-15 && llo0.abs() < 1e-15 {
+            continue;
+        }
+        let uniform_globally = col
+            .log_hi
+            .iter()
+            .zip(&col.log_lo)
+            .all(|(&a, &b)| (a - lhi0).abs() < 1e-14 && (b - llo0).abs() < 1e-14);
+        if uniform_globally {
+            let hi_val = lhi0.exp();
+            let lo_val = (-llo0).exp();
+            let (lo, hi) = if lo_val <= hi_val {
+                (lo_val, hi_val)
+            } else {
+                (hi_val, lo_val)
+            };
+            flat_lnu_bounds.insert(k, (lo, hi));
+        }
+    }
+
+    // Pre-decompose simple multiplicative rateParam formulas (e.g. `(@0)` in `rate_formula.txt`)
+    let formula_products: Vec<Option<(f64, Vec<usize>)>> = model
+        .formulas
+        .iter()
+        .map(|fm| extract_product_formula(&fm.expr, &fm.args))
+        .collect();
+
     let mut ch_json: Vec<Value> = Vec::with_capacity(channels.len());
     let mut obs_json: Vec<Value> = Vec::with_capacity(channels.len());
+    let mut emitted_params: HashSet<String> = HashSet::new();
+    emitted_params.insert(model.poi.clone());
 
     for (ch_name, ch_bins) in &channels {
         let nb = ch_bins.len();
@@ -3228,25 +3407,47 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
                 .get(proc_name)
                 .cloned()
                 .unwrap_or_else(|| vec![None; nb]);
+
+            // Collect per-bin gmN scales and multiplicative formula constant scales + param indices
+            let mut gmn_scales = vec![1.0; nb];
+            let mut formula_const_scales = vec![1.0; nb];
+            let mut formula_nf_params: Vec<usize> = Vec::new();
+            for (loc, &opt_c) in slots.iter().enumerate() {
+                if let Some(c) = opt_c {
+                    for &rp_j in &model.cell_rate_params[c] {
+                        let p_idx = model.n_lnn + rp_j;
+                        if poisson_set.contains(&p_idx) {
+                            gmn_scales[loc] *= model.gobs[p_idx];
+                        }
+                    }
+                    for (fi, fm) in model.formulas.iter().enumerate() {
+                        if fm.cells.contains(&c) {
+                            if let Some((cscale, ref fparams)) = formula_products[fi] {
+                                formula_const_scales[loc] *= cscale;
+                                for &pk in fparams {
+                                    if !formula_nf_params.contains(&pk) {
+                                        formula_nf_params.push(pk);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             let mut data = vec![0.0; nb];
             let mut errors = vec![0.0; nb];
             for (loc, &opt_c) in slots.iter().enumerate() {
                 if let Some(c) = opt_c {
-                    let mut gmn_scale = 1.0;
-                    for &rp_j in &model.cell_rate_params[c] {
-                        let p_idx = model.n_lnn + rp_j;
-                        if poisson_set.contains(&p_idx) {
-                            gmn_scale *= model.gobs[p_idx];
-                        }
-                    }
-                    data[loc] = model.rate[c] * nom_shapes[c] * gmn_scale;
-                    errors[loc] = model.rel_err[c] * model.rate[c] * gmn_scale;
+                    let scale_loc = gmn_scales[loc] * formula_const_scales[loc];
+                    data[loc] = model.rate[c] * nom_shapes[c] * scale_loc;
+                    errors[loc] = model.rel_err[c] * model.rate[c] * scale_loc;
                 }
             }
 
             let mut modifiers: Vec<Value> = Vec::new();
 
-            // YieldScale::Param (POI) -> normfactor
+            // 1. YieldScale::Param (POI) -> normfactor (deterministic parameter-index order)
             let mut ys_params: Vec<usize> = Vec::new();
             for &opt_c in &slots {
                 if let Some(c) = opt_c {
@@ -3257,82 +3458,93 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
                     }
                 }
             }
+            ys_params.sort_unstable();
+            let mut emitted_nf_for_sample: HashSet<String> = HashSet::new();
             for k in ys_params {
                 if let Some(pname) = model.names.get(k) {
-                    modifiers.push(json!({
-                        "name": pname,
-                        "type": "normfactor",
-                        "data": null,
-                    }));
+                    emitted_params.insert(pname.clone());
+                    if emitted_nf_for_sample.insert(pname.clone()) {
+                        modifiers.push(json!({
+                            "name": pname,
+                            "type": "normfactor",
+                            "data": null,
+                        }));
+                    }
                 }
             }
 
-            // rateParams -> normfactor (or lumi if Gaussian-constrained, or shapesys if gmN Poisson)
+            // 2. Non-gmN rateParams + multiplicative formula params -> normfactor (or lumi if named "lumi")
             let mut seen_rps: Vec<usize> = Vec::new();
+            let mut gmn_rps: Vec<usize> = Vec::new();
             for &opt_c in &slots {
                 if let Some(c) = opt_c {
                     for &rp_j in &model.cell_rate_params[c] {
-                        if !seen_rps.contains(&rp_j) {
+                        let p_idx = model.n_lnn + rp_j;
+                        if poisson_set.contains(&p_idx) {
+                            if !gmn_rps.contains(&rp_j) {
+                                gmn_rps.push(rp_j);
+                            }
+                        } else if !seen_rps.contains(&rp_j) {
                             seen_rps.push(rp_j);
                         }
                     }
                 }
             }
-            for rp_j in seen_rps {
-                let p_idx = model.n_lnn + rp_j;
-                let rp_name = &model.rp_names[rp_j];
-                if poisson_set.contains(&p_idx) {
-                    let n_gmn = model.gobs[p_idx];
-                    let mut vals = vec![0.0; nb];
-                    for (loc, &opt_c) in slots.iter().enumerate() {
-                        if let Some(c) = opt_c {
-                            if model.cell_rate_params[c].contains(&rp_j) {
-                                vals[loc] = model.rate[c] * nom_shapes[c] * n_gmn.max(0.0).sqrt();
-                            }
-                        }
-                    }
-                    modifiers.push(json!({
-                        "name": rp_name,
-                        "type": "shapesys",
-                        "data": vals,
-                    }));
-                } else if model.constraints.iter().any(|c| c.index == p_idx) {
-                    modifiers.push(json!({
-                        "name": rp_name,
-                        "type": "lumi",
-                        "data": null,
-                    }));
+            seen_rps.sort_unstable();
+            gmn_rps.sort_unstable();
+
+            let mut nf_param_indices: Vec<usize> =
+                seen_rps.iter().map(|&rp_j| model.n_lnn + rp_j).collect();
+            for pk in formula_nf_params {
+                if !poisson_set.contains(&pk) && !nf_param_indices.contains(&pk) {
+                    nf_param_indices.push(pk);
+                }
+            }
+            nf_param_indices.sort_unstable();
+
+            for p_idx in nf_param_indices {
+                let Some(pname) = model.names.get(p_idx) else {
+                    continue;
+                };
+                if !emitted_nf_for_sample.insert(pname.clone()) {
+                    continue;
+                }
+                emitted_params.insert(pname.clone());
+                let is_lumi_constrained =
+                    pname == "lumi" && model.constraints.iter().any(|c| c.index == p_idx);
+                let mtype = if is_lumi_constrained {
+                    "lumi"
                 } else {
+                    "normfactor"
+                };
+                modifiers.push(json!({
+                    "name": pname,
+                    "type": mtype,
+                    "data": null,
+                }));
+            }
+
+            // 3. Promoted uniform flat `lnU` -> bounded `normfactor` (exact likelihood parity)
+            for (k, lnn_name) in model.lnn_names.iter().enumerate() {
+                if !flat_lnu_bounds.contains_key(&k) {
+                    continue;
+                }
+                let lmap = &lnn_maps[k];
+                let touches = slots
+                    .iter()
+                    .filter_map(|&oc| oc)
+                    .any(|c| lmap.contains_key(&c));
+                if touches && emitted_nf_for_sample.insert(lnn_name.clone()) {
+                    emitted_params.insert(lnn_name.clone());
                     modifiers.push(json!({
-                        "name": rp_name,
+                        "name": lnn_name,
                         "type": "normfactor",
                         "data": null,
                     }));
                 }
             }
 
-            // lnN -> normsys
-            for (k, lnn_name) in model.lnn_names.iter().enumerate() {
-                let lmap = &lnn_maps[k];
-                let mut found: Option<(f64, f64)> = None;
-                for &opt_c in &slots {
-                    if let Some(c) = opt_c {
-                        if let Some(&(lhi, llo)) = lmap.get(&c) {
-                            found = Some((lhi.exp(), (-llo).exp()));
-                            break;
-                        }
-                    }
-                }
-                if let Some((hi, lo)) = found {
-                    modifiers.push(json!({
-                        "name": lnn_name,
-                        "type": "normsys",
-                        "data": { "hi": hi, "lo": lo },
-                    }));
-                }
-            }
-
-            // Template morphs -> histosys
+            // Track sample template (if any) and which nuisance names already have Template morphs
             let mut sample_ti: Option<usize> = None;
             for &opt_c in &slots {
                 if let Some(c) = opt_c {
@@ -3342,80 +3554,269 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
                     }
                 }
             }
-            if let Some(ti) = sample_ti {
-                let t = &model.templates[ti];
-                let rate0 = t
-                    .cells
-                    .first()
-                    .and_then(|&c| model.rate.get(c).copied())
-                    .unwrap_or(1.0);
-                let scale = if t.mode == TemplateMode::Density {
-                    rate0
-                } else if t.integral > 0.0 {
-                    rate0 / t.integral
-                } else {
-                    1.0
-                };
-                for m in &t.morphs {
-                    let mut hi_d = vec![0.0; t.h0.len()];
-                    let mut lo_d = vec![0.0; t.h0.len()];
-                    for b in 0..t.h0.len() {
-                        let hd = 0.5 * (m.sum[b] + m.diff[b]);
-                        let ld = 0.5 * (m.sum[b] - m.diff[b]);
-                        if t.log {
-                            hi_d[b] = if t.h0[b] > 0.0 {
-                                t.h0[b] * hd.exp() * scale
-                            } else {
-                                0.0
-                            };
-                            lo_d[b] = if t.h0[b] > 0.0 {
-                                t.h0[b] * ld.exp() * scale
-                            } else {
-                                0.0
-                            };
-                        } else {
-                            hi_d[b] = (t.h0[b] + hd) * scale;
-                            lo_d[b] = (t.h0[b] + ld) * scale;
-                        }
-                    }
-                    modifiers.push(json!({
-                        "name": model.names.get(m.param).cloned().unwrap_or_else(|| m.name.clone()),
-                        "type": "histosys",
-                        "data": { "hi_data": hi_d, "lo_data": lo_d },
-                    }));
-                }
-            }
+            let template_morph_param_set: HashSet<usize> = sample_ti
+                .map(|ti| model.templates[ti].morphs.iter().map(|m| m.param).collect())
+                .unwrap_or_default();
 
-            // Per-process Poisson CellStats -> shapesys
-            let mut cs_vals = vec![0.0; nb];
-            let mut has_cs_pois = false;
-            let mut cs_base_name = String::new();
-            for cs in &model.cell_stats {
-                if let Some(n_eff) = cs.poisson {
-                    if let Some(loc) = slots.iter().position(|&oc| oc == Some(cs.cell)) {
-                        if n_eff > 0.0 {
-                            cs_vals[loc] = data[loc] / n_eff.sqrt();
-                            has_cs_pois = true;
-                            if cs_base_name.is_empty() {
-                                let full = model.names.get(cs.param).cloned().unwrap_or_default();
-                                cs_base_name = full
-                                    .rsplit_once("_bin")
-                                    .map(|(p, _)| p.to_string())
-                                    .unwrap_or_else(|| format!("shapesys_{ch_name}_{proc_name}"));
+            // 4. lnN -> normsys (uniform across present bins) or normsys + histosys (bin-varying)
+            let mut extra_histosys: Vec<(usize, String, Vec<f64>, Vec<f64>)> = Vec::new();
+            for (k, lnn_name) in model.lnn_names.iter().enumerate() {
+                if flat_lnu_bounds.contains_key(&k) {
+                    continue;
+                }
+                let lmap = &lnn_maps[k];
+                let mut per_bin: Vec<Option<(f64, f64)>> = vec![None; nb];
+                let mut any_nonzero = false;
+                let mut first_present: Option<(f64, f64)> = None;
+                let mut uniform = true;
+
+                for (loc, &opt_c) in slots.iter().enumerate() {
+                    let Some(c) = opt_c else { continue };
+                    let pair = lmap.get(&c).copied().unwrap_or((0.0, 0.0));
+                    per_bin[loc] = Some(pair);
+                    if pair.0.abs() > 1e-15 || pair.1.abs() > 1e-15 {
+                        any_nonzero = true;
+                    }
+                    match first_present {
+                        None => first_present = Some(pair),
+                        Some((r0, r1)) => {
+                            if (pair.0 - r0).abs() > 1e-14 || (pair.1 - r1).abs() > 1e-14 {
+                                uniform = false;
                             }
                         }
                     }
                 }
+                if !any_nonzero {
+                    continue;
+                }
+
+                if uniform {
+                    let (lhi, llo) = first_present.unwrap_or((0.0, 0.0));
+                    let hi = lhi.exp();
+                    let lo = (-llo).exp();
+                    if (hi - 1.0).abs() > 1e-14 || (lo - 1.0).abs() > 1e-14 {
+                        emitted_params.insert(lnn_name.clone());
+                        modifiers.push(json!({
+                            "name": lnn_name,
+                            "type": "normsys",
+                            "data": { "hi": hi, "lo": lo },
+                        }));
+                    }
+                } else {
+                    // Bin-varying lnN within one multi-bin channel: factor overall norm into normsys
+                    // and pure shape variation into histosys (when no Template morph already owns k).
+                    let nom_sum: f64 = data.iter().sum();
+                    let mut hi_b = vec![0.0; nb];
+                    let mut lo_b = vec![0.0; nb];
+                    for loc in 0..nb {
+                        let (lhi, llo) = per_bin[loc].unwrap_or((0.0, 0.0));
+                        hi_b[loc] = data[loc] * lhi.exp();
+                        lo_b[loc] = data[loc] * (-llo).exp();
+                    }
+                    let hi_sum: f64 = hi_b.iter().sum();
+                    let lo_sum: f64 = lo_b.iter().sum();
+                    if nom_sum > 0.0 && hi_sum > 0.0 && lo_sum > 0.0 {
+                        let hi_norm = hi_sum / nom_sum;
+                        let lo_norm = lo_sum / nom_sum;
+                        if (hi_norm - 1.0).abs() > 1e-14 || (lo_norm - 1.0).abs() > 1e-14 {
+                            emitted_params.insert(lnn_name.clone());
+                            modifiers.push(json!({
+                                "name": lnn_name,
+                                "type": "normsys",
+                                "data": { "hi": hi_norm, "lo": lo_norm },
+                            }));
+                        }
+                        if !template_morph_param_set.contains(&k) {
+                            let hi_shape: Vec<f64> =
+                                hi_b.iter().map(|&v| v / hi_norm).collect();
+                            let lo_shape: Vec<f64> =
+                                lo_b.iter().map(|&v| v / lo_norm).collect();
+                            let has_shape = (0..nb).any(|loc| {
+                                (hi_shape[loc] - data[loc]).abs() > 1e-12
+                                    || (lo_shape[loc] - data[loc]).abs() > 1e-12
+                            });
+                            if has_shape {
+                                emitted_params.insert(lnn_name.clone());
+                                extra_histosys.push((k, lnn_name.clone(), hi_shape, lo_shape));
+                            }
+                        }
+                    } else if let Some((lhi, llo)) =
+                        per_bin.iter().flatten().find(|&&(a, b)| a.abs() > 1e-15 || b.abs() > 1e-15).copied()
+                    {
+                        emitted_params.insert(lnn_name.clone());
+                        modifiers.push(json!({
+                            "name": lnn_name,
+                            "type": "normsys",
+                            "data": { "hi": lhi.exp(), "lo": (-llo).exp() },
+                        }));
+                    }
+                }
             }
-            if has_cs_pois {
+
+            // 5. Template morphs -> histosys (sorted deterministically, aligned to channel bins `nb`,
+            //    honoring `m.scale`, `gmn_scales`, and renormalizing density/log shapes cleanly).
+            let mut histosys_entries: Vec<(usize, String, Vec<f64>, Vec<f64>)> = Vec::new();
+            if let Some(ti) = sample_ti {
+                let t = &model.templates[ti];
+                let cell_to_tb: HashMap<usize, usize> = t
+                    .cells
+                    .iter()
+                    .enumerate()
+                    .map(|(tb, &c)| (c, tb))
+                    .collect();
+                let renormalise = t.mode == TemplateMode::Density
+                    || (t.log && t.mode != TemplateMode::Unnormalized);
+                let h0_denom = if renormalise {
+                    let s: f64 = t.h0.iter().sum();
+                    if s > 0.0 { s } else { 1.0 }
+                } else if t.integral > 0.0 {
+                    t.integral
+                } else {
+                    1.0
+                };
+
+                for m in &t.morphs {
+                    let m_len = t.h0.len();
+                    let mut hi_raw = vec![0.0; m_len];
+                    let mut lo_raw = vec![0.0; m_len];
+                    for tb in 0..m_len {
+                        let hd = m.scale * 0.5 * (m.sum[tb] + m.diff[tb]);
+                        let ld = m.scale * 0.5 * (m.sum[tb] - m.diff[tb]);
+                        if t.log {
+                            hi_raw[tb] = if t.h0[tb] > 0.0 {
+                                t.h0[tb] * hd.exp()
+                            } else {
+                                0.0
+                            };
+                            lo_raw[tb] = if t.h0[tb] > 0.0 {
+                                t.h0[tb] * ld.exp()
+                            } else {
+                                0.0
+                            };
+                        } else {
+                            hi_raw[tb] = (t.h0[tb] + hd).max(0.0);
+                            lo_raw[tb] = (t.h0[tb] + ld).max(0.0);
+                        }
+                    }
+                    let hi_denom = if renormalise {
+                        let s: f64 = hi_raw.iter().sum();
+                        if s > 0.0 { s } else { h0_denom }
+                    } else {
+                        h0_denom
+                    };
+                    let lo_denom = if renormalise {
+                        let s: f64 = lo_raw.iter().sum();
+                        if s > 0.0 { s } else { h0_denom }
+                    } else {
+                        h0_denom
+                    };
+
+                    let mut hi_d = vec![0.0; nb];
+                    let mut lo_d = vec![0.0; nb];
+                    for (loc, &opt_c) in slots.iter().enumerate() {
+                        if let Some(c) = opt_c {
+                            if let Some(&tb) = cell_to_tb.get(&c) {
+                                let coeff =
+                                    model.rate[c] * gmn_scales[loc] * formula_const_scales[loc];
+                                hi_d[loc] = hi_raw[tb] * coeff / hi_denom;
+                                lo_d[loc] = lo_raw[tb] * coeff / lo_denom;
+                            }
+                        }
+                    }
+                    let mname = model
+                        .names
+                        .get(m.param)
+                        .cloned()
+                        .unwrap_or_else(|| m.name.clone());
+                    emitted_params.insert(mname.clone());
+                    histosys_entries.push((m.param, mname, hi_d, lo_d));
+                }
+            }
+            histosys_entries.extend(extra_histosys);
+
+            // Per-process Gaussian CellStats (`autoMCStats` below threshold, `poisson: None`)
+            // -> symmetric additive `histosys` preserving exact Gaussian N(0,1) shift.
+            for cs in &model.cell_stats {
+                if cs.poisson.is_some() {
+                    continue;
+                }
+                if let Some(loc) = slots.iter().position(|&oc| oc == Some(cs.cell)) {
+                    let err_loc = errors[loc];
+                    if err_loc > 0.0 {
+                        let mut hi_d = data.clone();
+                        let mut lo_d = data.clone();
+                        hi_d[loc] = data[loc] + err_loc;
+                        lo_d[loc] = (data[loc] - err_loc).max(0.0);
+                        let pname = model
+                            .names
+                            .get(cs.param)
+                            .cloned()
+                            .unwrap_or_else(|| format!("prop_bin{ch_name}_bin{loc}_{proc_name}"));
+                        emitted_params.insert(pname.clone());
+                        histosys_entries.push((cs.param, pname, hi_d, lo_d));
+                    }
+                }
+            }
+
+            histosys_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, mname, hi_d, lo_d) in histosys_entries {
                 modifiers.push(json!({
-                    "name": cs_base_name,
+                    "name": mname,
+                    "type": "histosys",
+                    "data": { "hi_data": hi_d, "lo_data": lo_d },
+                }));
+            }
+
+            // 6. shapesys: gmN Poisson rateParams (deterministic `rp_j` order)
+            for rp_j in gmn_rps {
+                let p_idx = model.n_lnn + rp_j;
+                let rp_name = &model.rp_names[rp_j];
+                let n_gmn = model.gobs[p_idx];
+                let mut vals = vec![0.0; nb];
+                for (loc, &opt_c) in slots.iter().enumerate() {
+                    if let Some(c) = opt_c {
+                        if model.cell_rate_params[c].contains(&rp_j) {
+                            vals[loc] = model.rate[c]
+                                * nom_shapes[c]
+                                * formula_const_scales[loc]
+                                * n_gmn.max(0.0).sqrt();
+                        }
+                    }
+                }
+                emitted_params.insert(rp_name.clone());
+                modifiers.push(json!({
+                    "name": rp_name,
+                    "type": "shapesys",
+                    "data": vals,
+                }));
+            }
+
+            // 7. shapesys: per-process Poisson CellStats (deterministic `BTreeMap` by base name)
+            let mut cs_groups: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+            for cs in &model.cell_stats {
+                if let Some(n_eff) = cs.poisson {
+                    if let Some(loc) = slots.iter().position(|&oc| oc == Some(cs.cell)) {
+                        if n_eff > 0.0 && data[loc] > 0.0 {
+                            let full = model.names.get(cs.param).map(String::as_str).unwrap_or("");
+                            let base_name = pyhf_shapesys_base_name(full, ch_name, proc_name);
+                            let entry = cs_groups
+                                .entry(base_name)
+                                .or_insert_with(|| vec![0.0; nb]);
+                            entry[loc] = data[loc] / n_eff.sqrt();
+                        }
+                    }
+                }
+            }
+            for (base_name, cs_vals) in cs_groups {
+                emitted_params.insert(base_name.clone());
+                modifiers.push(json!({
+                    "name": base_name,
                     "type": "shapesys",
                     "data": cs_vals,
                 }));
             }
 
-            // Merged BB-lite -> staterror
+            // 8. staterror: merged BB-lite (`autoMCStats`)
             let has_bb = ch_bins
                 .iter()
                 .enumerate()
@@ -3426,8 +3827,10 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
                     .enumerate()
                     .map(|(loc, &b)| if model.bb[b] { errors[loc] } else { 0.0 })
                     .collect();
+                let st_name = format!("staterror_{ch_name}");
+                emitted_params.insert(st_name.clone());
                 modifiers.push(json!({
-                    "name": format!("staterror_{ch_name}"),
+                    "name": st_name,
                     "type": "staterror",
                     "data": unc,
                 }));
@@ -3451,27 +3854,55 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
         }));
     }
 
-    // Measurement parameter overrides (POI, lumi/constrained rateParams, bounds, fixed)
+    // Measurement parameter overrides in deterministic `model.names` order:
+    // ONLY parameters present in the exported pyhf model, with strictly finite JSON bounds.
     let mut meas_params: Vec<Value> = Vec::new();
     for (k, pname) in model.names.iter().enumerate() {
+        if !emitted_params.contains(pname) {
+            continue;
+        }
         let is_poi = model.pois.contains(&k);
         let is_rp = k >= model.n_lnn && k < model.n_lnn + model.n_rp && !poisson_set.contains(&k);
         let is_const = const_set.contains(&k);
-        let has_bounds = model.bounds[k].0.is_finite() || model.bounds[k].1.is_finite();
+        let flat_bounds = flat_lnu_bounds.get(&k).copied();
+        let has_model_bounds = model.bounds[k].0.is_finite() || model.bounds[k].1.is_finite();
         let rp_constr = if is_rp {
             model.constraints.iter().find(|c| c.index == k)
         } else {
             None
         };
-        if is_poi || is_rp || is_const || has_bounds || rp_constr.is_some() {
+        let lnn_gobs_nonzero = k < model.n_lnn && flat_bounds.is_none() && model.gobs[k].abs() > 0.0;
+        let lnn_init_nonzero = k < model.n_lnn && flat_bounds.is_none() && model.initial[k].abs() > 0.0;
+
+        if is_poi
+            || is_rp
+            || is_const
+            || flat_bounds.is_some()
+            || has_model_bounds
+            || rp_constr.is_some()
+            || lnn_gobs_nonzero
+            || lnn_init_nonzero
+        {
             let mut p_obj = Map::new();
             p_obj.insert("name".into(), json!(pname));
-            p_obj.insert("inits".into(), json!([model.initial[k]]));
-            if has_bounds {
-                p_obj.insert(
-                    "bounds".into(),
-                    json!([[bound_to_json(model.bounds[k].0), bound_to_json(model.bounds[k].1)]]),
-                );
+            if let Some((flo, fhi)) = flat_bounds {
+                let init = if is_const {
+                    let (lhi, llo) = (model.lnn[k].log_hi[0], model.lnn[k].log_lo[0]);
+                    let t = model.initial[k];
+                    if t >= 0.0 { (t * lhi).exp() } else { (t * llo).exp() }
+                } else {
+                    1.0
+                };
+                let (blo, bhi) = pyhf_finite_bounds(flo, fhi, init);
+                p_obj.insert("inits".into(), json!([init]));
+                p_obj.insert("bounds".into(), json!([[blo, bhi]]));
+            } else {
+                let init = model.initial[k];
+                p_obj.insert("inits".into(), json!([init]));
+                if is_poi || is_rp || has_model_bounds {
+                    let (blo, bhi) = pyhf_finite_bounds(model.bounds[k].0, model.bounds[k].1, init);
+                    p_obj.insert("bounds".into(), json!([[blo, bhi]]));
+                }
             }
             if is_const {
                 p_obj.insert("fixed".into(), json!(true));
@@ -3479,6 +3910,8 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
             if let Some(c) = rp_constr {
                 p_obj.insert("auxdata".into(), json!([model.gobs[k]]));
                 p_obj.insert("sigmas".into(), json!([0.5 * (c.sigma_down + c.sigma_up)]));
+            } else if lnn_gobs_nonzero {
+                p_obj.insert("auxdata".into(), json!([model.gobs[k]]));
             }
             meas_params.push(Value::Object(p_obj));
         }
@@ -3499,6 +3932,250 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
 
     serde_json::to_string_pretty(&doc)
         .map_err(|e| format!("export_pyhf_json: failed to serialize JSON: {e}"))
+}
+
+// ============================================================================
+// Direct Datacard <-> pyhf / HS3 Open-Oracle Codec Helpers (REV-PHYS-16)
+// ============================================================================
+
+/// Build a binned [`Model`] from a [`Datacard`], expanding `shapes` histograms when present.
+fn build_model_from_datacard(card: &Datacard, mass: &str) -> Result<Model, String> {
+    if let Some((expanded, mc, extra)) = crate::shapes::expand(card, mass, &crate::quiet)? {
+        Model::build(&expanded, Some(&mc), Some(extra))
+    } else {
+        Model::new(card, None)
+    }
+}
+
+/// Export a binned [`Model`] directly to a schema-valid `pyhf` `v1.0.0` JSON workspace string.
+///
+/// Alias for [`export_pyhf_json`] completing the `REV-PHYS-16` open-oracle codec API.
+pub fn model_to_pyhf(model: &Model) -> Result<String, String> {
+    export_pyhf_json(model)
+}
+
+/// Export a Combine [`Datacard`] (counting or multi-bin shapes with `lnN`, `lnU`, `shape*`,
+/// `autoMCStats`, `gmN`, `rateParam`) directly to a schema-valid `pyhf` `v1.0.0` JSON string.
+///
+/// `mass` substitutes `$MASS` in any `shapes` line (Combine's default is `"120"`).
+pub fn datacard_to_pyhf(card: &Datacard, mass: &str) -> Result<String, String> {
+    let model = build_model_from_datacard(card, mass)?;
+    export_pyhf_json(&model)
+}
+
+/// Export a Combine [`Datacard`] directly to an official HS3 `v0.2` JSON string.
+///
+/// `mass` substitutes `$MASS` in any `shapes` line and `name` sets the HS3 analysis/model name.
+pub fn datacard_to_hs3(card: &Datacard, mass: &str, name: &str) -> Result<String, String> {
+    let model = build_model_from_datacard(card, mass)?;
+    export_model_to_hs3_json(&model, name)
+}
+
+/// Convert an ATLAS/HEPData `pyhf` `v1.0.0` JSON workspace into a Combine [`Datacard`].
+///
+/// Preserves bins, observations, processes, yields, signal designations, `lnN` (`normsys`),
+/// `rateParam` (`normfactor`/`shapefactor`/`lumi`), Gaussian `param` constraints, `gmN`
+/// (`shapesys`), `autoMCStats` declarations (`staterror`), and `constants` (`fixed`).
+///
+/// For `pyhf` workspaces with `histosys` or `staterror` modifiers (which require in-memory
+/// histogram templates / MC errors beyond plain counting text cards), use [`import_pyhf_json`]
+/// directly to obtain the exact full [`Model`].
+pub fn pyhf_to_datacard(json_str: &str) -> Result<Datacard, String> {
+    let model = import_pyhf_json(json_str)?;
+    let (nom_shapes, _) = nominal_template_shapes(&model);
+
+    let rates: Vec<f64> = (0..model.cells.len())
+        .map(|c| model.rate[c] * nom_shapes[c])
+        .collect();
+
+    let mut signals: HashSet<String> = HashSet::new();
+    for (c, (_, proc_name)) in model.cells.iter().enumerate() {
+        if model.is_signal[c] {
+            signals.insert(proc_name.clone());
+        }
+    }
+
+    // Assign Combine process IDs: <= 0 for signals (0, -1, ...), >= 1 for backgrounds (1, 2, ...)
+    let mut proc_id_map: HashMap<String, i64> = HashMap::new();
+    let mut next_sig_id: i64 = 0;
+    let mut next_bkg_id: i64 = 1;
+    let mut process_ids: Vec<i64> = Vec::with_capacity(model.cells.len());
+    for (_, proc_name) in &model.cells {
+        let id = *proc_id_map.entry(proc_name.clone()).or_insert_with(|| {
+            if signals.contains(proc_name) {
+                let v = next_sig_id;
+                next_sig_id -= 1;
+                v
+            } else {
+                let v = next_bkg_id;
+                next_bkg_id += 1;
+                v
+            }
+        });
+        process_ids.push(id);
+    }
+
+    let mut systematics: Vec<String> = Vec::new();
+    let mut first_kinds: Vec<String> = Vec::new();
+
+    // 1. Log-normal systematics (`normsys`)
+    let mut lognormals: Vec<LogNormal> = Vec::new();
+    for (k, name) in model.lnn_names.iter().enumerate() {
+        let col = &model.lnn[k];
+        if col.cells.is_empty() {
+            continue;
+        }
+        let effects: Vec<Effect> = col
+            .cells
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| Effect {
+                cell: c as usize,
+                kappa_down: (-col.log_lo[i]).exp(),
+                kappa_up: col.log_hi[i].exp(),
+            })
+            .collect();
+        let flat = model.is_flat(k);
+        lognormals.push(LogNormal {
+            name: name.clone(),
+            effects,
+            flat,
+        });
+        systematics.push(name.clone());
+        first_kinds.push(if flat { "lnU" } else { "lnN" }.to_string());
+    }
+
+    // 2. Rate parameters & Gaussian constraints (`normfactor`, `shapefactor`, `lumi`)
+    let mut rate_params: Vec<RateParam> = Vec::new();
+    let mut params: Vec<Param> = Vec::new();
+    for (j, rp_name) in model.rp_names.iter().enumerate() {
+        let p_idx = model.n_lnn + j;
+        let targets: Vec<(String, String)> = model.rate_param_cells[j]
+            .iter()
+            .map(|&c| {
+                (
+                    model.bins[model.cell_bin[c]].clone(),
+                    model.cells[c].1.clone(),
+                )
+            })
+            .collect();
+        let (lo, hi) = model.bounds[p_idx];
+        let bounds = if lo.is_finite() || hi.is_finite() {
+            Some((lo, hi))
+        } else {
+            None
+        };
+        rate_params.push(RateParam {
+            name: rp_name.clone(),
+            targets,
+            initial: model.initial[p_idx],
+            bounds,
+        });
+        if let Some(c) = model.constraints.iter().find(|c| c.index == p_idx) {
+            params.push(Param {
+                name: rp_name.clone(),
+                mean: c.mean,
+                sigma_down: c.sigma_down,
+                sigma_up: c.sigma_up,
+                range: bounds,
+            });
+            systematics.push(rp_name.clone());
+            first_kinds.push("param".to_string());
+        }
+    }
+
+    // 3. Poisson MC-stat / shapesys -> gmN
+    let mut gammas: Vec<Gamma> = Vec::new();
+    for &p_idx in &model.poisson {
+        let cs_hits: Vec<(usize, f64)> = model
+            .cell_stats
+            .iter()
+            .filter_map(|cs| {
+                if cs.param == p_idx {
+                    cs.poisson.map(|n_eff| (cs.cell, n_eff))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if cs_hits.is_empty() {
+            continue;
+        }
+        let n_eff = cs_hits[0].1;
+        if n_eff <= 0.0 {
+            continue;
+        }
+        let alphas: Vec<(usize, f64)> = cs_hits
+            .iter()
+            .map(|&(cell, _)| (cell, rates[cell] / n_eff))
+            .collect();
+        let gname = model.names[p_idx].clone();
+        gammas.push(Gamma {
+            name: gname.clone(),
+            n: n_eff,
+            alphas,
+        });
+        systematics.push(gname);
+        first_kinds.push("gmN".to_string());
+    }
+
+    // 4. Merged BB-lite staterror -> autoMCStats declarations
+    let mut auto_mc_stats: Vec<AutoMcStats> = Vec::new();
+    let mut seen_bb_ch: HashSet<String> = HashSet::new();
+    for (j, &is_bb) in model.bb.iter().enumerate() {
+        if is_bb {
+            let ch = &model.channel_of[j];
+            if seen_bb_ch.insert(ch.clone()) {
+                auto_mc_stats.push(AutoMcStats {
+                    channel: ch.clone(),
+                    threshold: 0.0,
+                    include_signal: true,
+                    hist_mode: 1,
+                });
+            }
+        }
+    }
+
+    // 5. Fixed/constant parameters
+    let constants: Vec<String> = model
+        .constant
+        .iter()
+        .filter_map(|&k| model.names.get(k).cloned())
+        .collect();
+
+    Ok(Datacard {
+        path: "pyhf.json".to_string(),
+        bins: model.bins,
+        observation: model.n_obs,
+        cells: model.cells,
+        rates,
+        signals,
+        shapes: Vec::new(),
+        lognormals,
+        rate_params,
+        params,
+        auto_mc_stats,
+        gammas,
+        shape_systs: Vec::new(),
+        formulas: Vec::new(),
+        ext_args: Vec::new(),
+        constants,
+        groups: Vec::new(),
+        systematics,
+        first_kinds,
+        constrs: Vec::new(),
+        discretes: Vec::new(),
+        nuisance_edits: Vec::new(),
+        frozen_nuisances: Vec::new(),
+        shape_rename_map: HashMap::new(),
+        param_rename_map: HashMap::new(),
+        flipped_shapes: HashSet::new(),
+        shape_opt_asym: HashMap::new(),
+        process_ids,
+        flat_params: Vec::new(),
+        nofloat: HashSet::new(),
+        edits_applied: false,
+    })
 }
 
 // ============================================================================
