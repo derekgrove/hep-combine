@@ -1,0 +1,729 @@
+{
+  "schema_version": "1.0.0",
+  "provenance": {
+    "combine_version": "v10.3.1",
+    "cmssw_release": "CMSSW_14_1_0_pre4",
+    "root_version": "6.30.07",
+    "container_name": "cascades-combine",
+    "container_image": "cascades-combine:el9",
+    "container_image_id": "sha256:a784d8870f835af0656e882300fa2025b2a40ca26280195e04d7458a6b18732b",
+    "container_os": "AlmaLinux release 9.8 (Olive Jaguar)",
+    "generator_script": "scripts/refresh_combine_oracles.sh",
+    "generated_utc": "2026-12-04T00:33:43Z"
+  },
+  "oracles": [
+    {
+      "id": "core_count",
+      "tier": "core_binned",
+      "audit_refs": [
+        "06_META_\u00a78_row1",
+        "06_META_\u00a77.6"
+      ],
+      "card": "research/review/06_external_repro/live/inputs/count.txt",
+      "auxiliary_files": [],
+      "mass": "125",
+      "commands": {
+        "asymptotic_limits": "combine -M AsymptoticLimits count.txt -m 125 -n .count_lim",
+        "significance": "combine -M Significance count.txt -m 125 -n .count_sig",
+        "multidim_singles": "combine -M MultiDimFit count.txt --algo singles --rMin -2 --rMax 10 -m 125 -n .count_mdf",
+        "fit_diagnostics": "combine -M FitDiagnostics count.txt --forceRecreateNLL --rMin -2 --rMax 10 -m 125 -n .count_fd"
+      },
+      "reference": {
+        "asymptotic_limits": {
+          "observed": 4.5682,
+          "expected": [
+            0.9612,
+            1.3369,
+            1.9844,
+            3.0126,
+            4.4172
+          ]
+        },
+        "significance": {
+          "z": 2.56629
+        },
+        "multidim_singles": {
+          "r_min": -2.0,
+          "r_max": 10.0,
+          "pois": [
+            {
+              "name": "r",
+              "best_fit": 2.339,
+              "err_lo": -1.06,
+              "err_hi": 1.264
+            }
+          ]
+        },
+        "fit_diagnostics": {
+          "best_fit_r": 2.33329,
+          "err_lo": -1.05452,
+          "err_hi": 1.26971
+        }
+      },
+      "tolerances": {
+        "limits_rel": 0.005,
+        "sig_abs": 0.005,
+        "best_fit_abs": 0.02,
+        "err_rel": 0.03
+      }
+    },
+    {
+      "id": "core_counting_gmn_lnu",
+      "tier": "core_binned",
+      "audit_refs": [
+        "06_META_\u00a78",
+        "REV-PHYS-16"
+      ],
+      "card": "tests/vectors/inputs/counting.txt",
+      "auxiliary_files": [],
+      "mass": "120",
+      "commands": {
+        "asymptotic_limits": "combine -M AsymptoticLimits counting.txt -m 120 -n .counting_lim",
+        "significance": "combine -M Significance counting.txt -m 120 -n .counting_sig",
+        "multidim_singles": "combine -M MultiDimFit counting.txt --algo singles --rMin -5 --rMax 10 -m 120 -n .counting_mdf"
+      },
+      "reference": {
+        "asymptotic_limits": {
+          "observed": 3.1368,
+          "expected": [
+            1.1377,
+            1.5665,
+            2.2578,
+            3.2478,
+            4.4773
+          ]
+        },
+        "significance": {
+          "z": 1.01322
+        },
+        "multidim_singles": {
+          "r_min": -5.0,
+          "r_max": 10.0,
+          "pois": [
+            {
+              "name": "r",
+              "best_fit": 1.043,
+              "err_lo": -1.026,
+              "err_hi": 1.19
+            }
+          ]
+        }
+      },
+      "tolerances": {
+        "limits_rel": 0.005,
+        "sig_abs": 0.005,
+        "best_fit_abs": 0.01,
+        "err_rel": 0.03
+      }
+    },
+    {
+      "id": "core_shape_plain",
+      "tier": "core_binned",
+      "audit_refs": [
+        "06_META_\u00a78",
+        "REV-PHYS-16"
+      ],
+      "card": "tests/vectors/inputs/shape_plain.txt",
+      "auxiliary_files": [
+        "tests/vectors/inputs/shapes.root"
+      ],
+      "mass": "120",
+      "commands": {
+        "asymptotic_limits": "combine -M AsymptoticLimits shape_plain.txt -m 120 -n .sp_lim",
+        "significance": "combine -M Significance shape_plain.txt -m 120 -n .sp_sig",
+        "multidim_singles": "combine -M MultiDimFit shape_plain.txt --algo singles --rMin -5 --rMax 10 -m 120 -n .sp_mdf",
+        "fit_diagnostics": "combine -M FitDiagnostics shape_plain.txt --rMin -5 --rMax 10 -m 120 -n .sp_fd"
+      },
+      "reference": {
+        "asymptotic_limits": {
+          "observed": 3.5997,
+          "expected": [
+            0.9386,
+            1.2761,
+            1.8203,
+            2.6257,
+            3.6259
+          ]
+        },
+        "significance": {
+          "z": 2.1414
+        },
+        "multidim_singles": {
+          "r_min": -5.0,
+          "r_max": 10.0,
+          "pois": [
+            {
+              "name": "r",
+              "best_fit": 1.897,
+              "err_lo": -0.938,
+              "err_hi": 1.003
+            }
+          ]
+        },
+        "fit_diagnostics": {
+          "best_fit_r": 1.89818,
+          "err_lo": -0.938718,
+          "err_hi": 1.00242
+        }
+      },
+      "tolerances": {
+        "limits_rel": 0.005,
+        "sig_abs": 0.005,
+        "best_fit_abs": 0.01,
+        "err_rel": 0.03
+      }
+    },
+    {
+      "id": "core_shape_auto",
+      "tier": "core_binned",
+      "audit_refs": [
+        "06_META_\u00a78",
+        "REV-PHYS-16"
+      ],
+      "card": "tests/vectors/inputs/shape_auto.txt",
+      "auxiliary_files": [
+        "tests/vectors/inputs/shapes.root"
+      ],
+      "mass": "120",
+      "commands": {
+        "asymptotic_limits": "combine -M AsymptoticLimits shape_auto.txt -m 120 -n .shape_auto_lim",
+        "significance": "combine -M Significance shape_auto.txt -m 120 -n .shape_auto_sig",
+        "multidim_singles": "combine -M MultiDimFit shape_auto.txt --algo singles --rMin -5 --rMax 10 -m 120 -n .shape_auto_mdf",
+        "fit_diagnostics": "combine -M FitDiagnostics shape_auto.txt --rMin -5 --rMax 10 -m 120 -n .shape_auto_fd"
+      },
+      "reference": {
+        "asymptotic_limits": {
+          "observed": 3.6532,
+          "expected": [
+            0.9782,
+            1.3245,
+            1.8828,
+            2.7159,
+            3.7386
+          ]
+        },
+        "significance": {
+          "z": 2.06548
+        },
+        "multidim_singles": {
+          "r_min": -5.0,
+          "r_max": 10.0,
+          "pois": [
+            {
+              "name": "r",
+              "best_fit": 1.896,
+              "err_lo": -0.964,
+              "err_hi": 1.033
+            }
+          ]
+        },
+        "fit_diagnostics": {
+          "best_fit_r": 1.89684,
+          "err_lo": -0.964587,
+          "err_hi": 1.03181
+        }
+      },
+      "tolerances": {
+        "limits_rel": 0.005,
+        "sig_abs": 0.005,
+        "best_fit_abs": 0.01,
+        "err_rel": 0.03
+      }
+    },
+    {
+      "id": "pinned_bb_stat01",
+      "tier": "pinned_bb_lite",
+      "audit_refs": [
+        "REV-STAT-01",
+        "REV-NUM-02",
+        "06_META_\u00a72.1",
+        "06_META_\u00a78_row2"
+      ],
+      "card": "research/review/06_external_repro/live/inputs/stat01/card.txt",
+      "auxiliary_files": [
+        "research/review/06_external_repro/live/inputs/stat01/shapes.root"
+      ],
+      "mass": "125",
+      "commands": {
+        "multidim_singles": "combine -M MultiDimFit card.txt --algo singles -m 125 -n .single --rMin -2 --rMax 2",
+        "asymptotic_limits": "combine -M AsymptoticLimits card.txt -m 125 -n .lim",
+        "significance": "combine -M Significance card.txt -m 125 -n .sig"
+      },
+      "reference": {
+        "multidim_singles": {
+          "r_min": -2.0,
+          "r_max": 2.0,
+          "pois": [
+            {
+              "name": "r",
+              "best_fit": -1.645,
+              "err_lo": -0.355,
+              "err_hi": 2.636
+            }
+          ]
+        },
+        "asymptotic_limits": {
+          "observed": 5.432,
+          "expected": [
+            2.9895,
+            4.0834,
+            6.1719,
+            9.9113,
+            15.5158
+          ]
+        },
+        "significance": {
+          "z": 0.0
+        }
+      },
+      "tolerances": {
+        "limits_rel": 0.005,
+        "sig_abs": 0.0001,
+        "best_fit_abs": 0.02,
+        "err_rel": 0.05
+      }
+    },
+    {
+      "id": "pinned_bb_stat01c",
+      "tier": "pinned_bb_lite",
+      "audit_refs": [
+        "REV-STAT-01",
+        "REV-NUM-02",
+        "06_META_\u00a72.1",
+        "06_META_\u00a78_row5"
+      ],
+      "card": "research/review/06_external_repro/live/inputs/stat01c/card.txt",
+      "auxiliary_files": [
+        "research/review/06_external_repro/live/inputs/stat01c/shapes.root"
+      ],
+      "mass": "125",
+      "commands": {
+        "multidim_singles": "combine -M MultiDimFit card.txt --algo singles -m 125 -n .single --rMin 0 --rMax 20",
+        "asymptotic_limits": "combine -M AsymptoticLimits card.txt -m 125 -n .lim",
+        "significance": "combine -M Significance card.txt -m 125 -n .sig"
+      },
+      "reference": {
+        "multidim_singles": {
+          "r_min": 0.0,
+          "r_max": 20.0,
+          "pois": [
+            {
+              "name": "r",
+              "best_fit": 0.651,
+              "err_lo": -0.644,
+              "err_hi": 0.684
+            }
+          ]
+        },
+        "asymptotic_limits": {
+          "observed": 1.9298,
+          "expected": [
+            0.7974,
+            1.0754,
+            1.5234,
+            2.1975,
+            3.0821
+          ]
+        },
+        "significance": {
+          "z": 1.01114
+        }
+      },
+      "tolerances": {
+        "limits_rel": 0.005,
+        "sig_abs": 0.005,
+        "best_fit_abs": 0.015,
+        "err_rel": 0.05
+      }
+    },
+    {
+      "id": "postfit_bb_rev_stat_02",
+      "tier": "postfit_diagnostics",
+      "audit_refs": [
+        "REV-STAT-02",
+        "06_META_\u00a72.2",
+        "06_META_\u00a78_row6"
+      ],
+      "card": "research/review/06_external_repro/p0diag_inputs/a/bb.txt",
+      "auxiliary_files": [
+        "research/review/06_external_repro/p0diag_inputs/a/shapes.root"
+      ],
+      "mass": "125",
+      "commands": {
+        "fit_diagnostics": "combine -M FitDiagnostics bb.txt --saveShapes --saveWithUncertainties --numToysForShapes 2000 -m 125 -n .bb_fd"
+      },
+      "reference": {
+        "fit_diagnostics": {
+          "shapes_prefit": {
+            "ch": {
+              "total_background": [
+                100.0
+              ],
+              "total_background_err": [
+                14.1079
+              ]
+            }
+          },
+          "shapes_fit_b": {
+            "ch": {
+              "total_background": [
+                100.0
+              ],
+              "total_background_err": [
+                8.0804
+              ]
+            }
+          },
+          "analytic_linear_fit_b_err": 8.165
+        }
+      },
+      "tolerances": {
+        "yield_rel": 0.005,
+        "yield_err_rel": 0.025
+      }
+    },
+    {
+      "id": "masked_sr_fit_diagnostics_ext13",
+      "tier": "masked_channel_diagnostics",
+      "audit_refs": [
+        "EXT-13",
+        "REV-STAT-02",
+        "06_META_\u00a72.2",
+        "06_META_\u00a78_row7"
+      ],
+      "card": "research/review/06_external_repro/p0diag_inputs/c/card.txt",
+      "auxiliary_files": [
+        "research/review/06_external_repro/p0diag_inputs/c/shapes_sr61_37.root",
+        "research/review/06_external_repro/p0diag_inputs/c/shapes_sr347_263.root"
+      ],
+      "mass": "125",
+      "commands": {
+        "text2workspace": "text2workspace.py card.txt --channel-masks -o ws.root",
+        "fit_diagnostics_sr61_37": "combine -M FitDiagnostics ws.root --setParameters mask_SR=1 --saveShapes --saveWithUncertainties --numToysForShapes 2000 -m 125 -n .sr61_37",
+        "fit_diagnostics_sr347_263": "combine -M FitDiagnostics ws.root --setParameters mask_SR=1 --saveShapes --saveWithUncertainties --numToysForShapes 2000 -m 125 -n .sr347_263"
+      },
+      "reference": {
+        "masked_channel": "SR",
+        "fit_b_cr_total_background": [
+          100.0,
+          80.0
+        ],
+        "fit_b_cr_total_background_err": [
+          7.8961,
+          6.8257
+        ],
+        "fit_b_sr_total_background": [
+          50.0,
+          30.0
+        ],
+        "fit_b_sr_total_background_err": [
+          8.0089,
+          5.3792
+        ],
+        "analytic_linear_fit_b_sr_err": [
+          8.038,
+          5.533
+        ],
+        "invariant_across_hidden_sr_data": true
+      },
+      "tolerances": {
+        "yield_rel": 0.005,
+        "yield_err_rel": 0.04,
+        "invariance_abs": 1e-10
+      }
+    },
+    {
+      "id": "asimov_narrow_H1",
+      "tier": "unbinned_asimov",
+      "audit_refs": [
+        "EXT-03",
+        "EXT-04",
+        "06_META_\u00a77.2",
+        "06_META_\u00a78_row11"
+      ],
+      "card": "research/review/06_external_repro/live/inputs/asimov/card_H1.txt",
+      "auxiliary_files": [
+        "research/review/06_external_repro/live/inputs/asimov/ws_H1.root"
+      ],
+      "mass": "125",
+      "commands": {
+        "asymptotic_limits": "combine -M AsymptoticLimits card_H1.txt --run blind -m 125 -n .H1"
+      },
+      "reference": {
+        "asymptotic_limits": {
+          "observed": null,
+          "expected": [
+            1.0655,
+            1.4214,
+            1.9766,
+            2.7487,
+            3.666
+          ]
+        }
+      },
+      "tolerances": {
+        "limits_rel": 0.01
+      }
+    },
+    {
+      "id": "asimov_narrow_N1",
+      "tier": "unbinned_asimov",
+      "audit_refs": [
+        "EXT-04",
+        "06_META_\u00a77.2",
+        "06_META_\u00a78_row11"
+      ],
+      "card": "research/review/06_external_repro/live/inputs/asimov/card_N1.txt",
+      "auxiliary_files": [
+        "research/review/06_external_repro/live/inputs/asimov/ws_N1.root"
+      ],
+      "mass": "125",
+      "commands": {
+        "asymptotic_limits": "combine -M AsymptoticLimits card_N1.txt --run blind -m 125 -n .N1"
+      },
+      "reference": {
+        "asymptotic_limits": {
+          "observed": null,
+          "expected": [
+            1.0655,
+            1.4214,
+            1.9766,
+            2.7526,
+            3.6689
+          ]
+        }
+      },
+      "tolerances": {
+        "limits_rel": 0.01
+      }
+    },
+    {
+      "id": "asimov_narrow_N4",
+      "tier": "unbinned_asimov",
+      "audit_refs": [
+        "EXT-04",
+        "06_META_\u00a77.2",
+        "06_META_\u00a78_row11"
+      ],
+      "card": "research/review/06_external_repro/live/inputs/asimov/card_N4.txt",
+      "auxiliary_files": [
+        "research/review/06_external_repro/live/inputs/asimov/ws_N4.root"
+      ],
+      "mass": "125",
+      "commands": {
+        "asymptotic_limits": "combine -M AsymptoticLimits card_N4.txt --run blind -m 125 -n .N4"
+      },
+      "reference": {
+        "asymptotic_limits": {
+          "observed": null,
+          "expected": [
+            1.0647,
+            1.4148,
+            1.9609,
+            2.7269,
+            3.6213
+          ]
+        }
+      },
+      "tolerances": {
+        "limits_rel": 0.01
+      }
+    },
+    {
+      "id": "asimov_narrow_C1",
+      "tier": "unbinned_asimov",
+      "audit_refs": [
+        "EXT-03",
+        "06_META_\u00a77.2",
+        "06_META_\u00a78_row11"
+      ],
+      "card": "research/review/06_external_repro/live/inputs/asimov/card_C1.txt",
+      "auxiliary_files": [
+        "research/review/06_external_repro/live/inputs/asimov/ws_C1.root"
+      ],
+      "mass": "125",
+      "commands": {
+        "asymptotic_limits": "combine -M AsymptoticLimits card_C1.txt --run blind -m 125 -n .C1"
+      },
+      "reference": {
+        "asymptotic_limits": {
+          "observed": null,
+          "expected": [
+            1.0655,
+            1.4214,
+            1.9766,
+            2.7526,
+            3.6721
+          ]
+        }
+      },
+      "tolerances": {
+        "limits_rel": 0.01
+      }
+    },
+    {
+      "id": "asimov_narrow_C3",
+      "tier": "unbinned_asimov",
+      "audit_refs": [
+        "EXT-03",
+        "06_META_\u00a77.2",
+        "06_META_\u00a78_row11"
+      ],
+      "card": "research/review/06_external_repro/live/inputs/asimov/card_C3.txt",
+      "auxiliary_files": [
+        "research/review/06_external_repro/live/inputs/asimov/ws_C3.root"
+      ],
+      "mass": "125",
+      "commands": {
+        "asymptotic_limits": "combine -M AsymptoticLimits card_C3.txt --run blind -m 125 -n .C3"
+      },
+      "reference": {
+        "asymptotic_limits": {
+          "observed": null,
+          "expected": [
+            1.0655,
+            1.4214,
+            1.9766,
+            2.7526,
+            3.6721
+          ]
+        }
+      },
+      "tolerances": {
+        "limits_rel": 0.01
+      }
+    },
+    {
+      "id": "hybrid_new_count",
+      "tier": "hybrid_new",
+      "audit_refs": [
+        "06_META_\u00a70",
+        "06_META_\u00a78",
+        "REV-STAT-05"
+      ],
+      "card": "research/review/06_external_repro/live/inputs/count.txt",
+      "auxiliary_files": [],
+      "mass": "125",
+      "commands": {
+        "hybrid_new_single_point": "combine -M HybridNew count.txt --LHCmode LHC-limits --singlePoint 4.5682 -T 1000 -s 123456 -m 125 -n .hn_sp",
+        "hybrid_new_observed_limit": "combine -M HybridNew count.txt --LHCmode LHC-limits -T 400 --rAbsAcc 0.05 --rRelAcc 0.02 -s 123456 -m 125 -n .hn_obs"
+      },
+      "reference": {
+        "hybrid_new": {
+          "single_point_r": 4.5682,
+          "single_point_cls": 0.050601,
+          "single_point_cls_err": 0.00490725,
+          "observed_limit": 4.67632,
+          "observed_limit_err": 0.0272278,
+          "asymptotic_observed_limit": 4.5682
+        }
+      },
+      "tolerances": {
+        "cls_abs": 0.025,
+        "limit_rel": 0.06
+      }
+    },
+    {
+      "id": "multi_signal_model_2poi",
+      "tier": "physics_model",
+      "audit_refs": [
+        "06_META_\u00a70",
+        "06_META_\u00a78",
+        "REV-PHYS-02",
+        "REV-ARCH-01"
+      ],
+      "card": "research/review/06_external_repro/p0diag_inputs/b/count2poi.txt",
+      "auxiliary_files": [],
+      "mass": "125",
+      "commands": {
+        "text2workspace": "text2workspace.py count2poi.txt -P HiggsAnalysis.CombinedLimit.PhysicsModel:multiSignalModel --PO 'map=.*/sigA:r_A[1,-5,10]' --PO 'map=.*/sigB:r_B[1,-5,10]' -o ws_2poi.root",
+        "multidim_singles": "combine -M MultiDimFit ws_2poi.root --algo singles --redefineSignalPOIs r_A,r_B --floatOtherPOIs 1 -m 125 -n .2poi_mdf"
+      },
+      "reference": {
+        "physics_model": {
+          "name": "multiSignalModel",
+          "options": [
+            "map=.*/sigA:r_A[1,-5,10]",
+            "map=.*/sigB:r_B[1,-5,10]"
+          ]
+        },
+        "multidim_singles": {
+          "pois": [
+            {
+              "name": "r_A",
+              "best_fit": 1.254,
+              "err_lo": -1.648,
+              "err_hi": 1.725
+            },
+            {
+              "name": "r_B",
+              "best_fit": 1.248,
+              "err_lo": -1.082,
+              "err_hi": 1.203
+            }
+          ]
+        }
+      },
+      "tolerances": {
+        "best_fit_abs": 0.015,
+        "err_rel": 0.03
+      }
+    },
+    {
+      "id": "discrete_multipdf_t2w",
+      "tier": "discrete_profiling",
+      "audit_refs": [
+        "06_META_\u00a70",
+        "06_META_\u00a78",
+        "EXT-01",
+        "EXT-02"
+      ],
+      "card": "tests/vectors/wave3/t2w_parametric_ws.root",
+      "auxiliary_files": [],
+      "mass": "125",
+      "commands": {
+        "multidim_singles": "combine -M MultiDimFit t2w_parametric_ws.root --algo singles --cminDefaultMinimizerStrategy 0 -m 125 -n .mpdf_mdf",
+        "fit_diagnostics": "combine -M FitDiagnostics t2w_parametric_ws.root --cminDefaultMinimizerStrategy 0 -m 125 -n .mpdf_fd",
+        "significance": "combine -M Significance t2w_parametric_ws.root -m 125 -n .mpdf_sig",
+        "asymptotic_limits": "combine -M AsymptoticLimits t2w_parametric_ws.root -m 125 -n .mpdf_lim"
+      },
+      "reference": {
+        "multidim_singles": {
+          "pois": [
+            {
+              "name": "r",
+              "best_fit": 0.256,
+              "err_lo": -0.144,
+              "err_hi": 0.214
+            }
+          ]
+        },
+        "fit_diagnostics": {
+          "best_fit_r": 0.25586,
+          "err_lo": -0.144217,
+          "err_hi": 0.213683
+        },
+        "significance": {
+          "z": 2.32348
+        },
+        "asymptotic_limits": {
+          "observed": 0.6664,
+          "expected": [
+            0.1352,
+            0.2106,
+            0.3496,
+            0.5921,
+            0.949
+          ]
+        }
+      },
+      "tolerances": {
+        "best_fit_abs": 0.005,
+        "sig_abs": 0.005,
+        "limits_rel": 0.015,
+        "limits_exp_2sigma_rel": 0.09,
+        "limits_exp_plus2sigma_rel": 0.025
+      }
+    }
+  ]
+}

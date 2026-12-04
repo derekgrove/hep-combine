@@ -1,3 +1,1912 @@
-//! Unified `Likelihood` trait and shared statistical inference procedures (profile cache,
-//! bracketing, CLs/Pmu evaluation, asymptotic limits, and significance) across the binned
-//! (`Model`), parametric (`ParametricModel`), and discrete (`DiscreteModel`) kernels.
+//! Unified [`Likelihood`] & [`ProfileableLikelihood`] traits and shared statistical inference
+//! procedures (memoized [`ProfileCache`], normal/CLs/Pmu math, bracketing, expected & observed
+//! asymptotic limits, single-point evaluation, grid interpolation, and discovery significance)
+//! across the binned ([`Model`]), parametric ([`ParametricModel`]), and discrete-profiling
+//! ([`DiscreteModel`]) kernels (`REV-ARCH-03`, `EXT-08`).
+//!
+//! The binned [`Model`] remains intact as the fast specialized kernel; this module defines a thin
+//! model-independent interface above all three kernels so statistical inference procedures live
+//! once.
+
+use statrs::distribution::{ContinuousCDF, Normal};
+
+use crate::discrete::{fit_discrete_with, DiscreteModel, EnvelopeStrategy};
+use crate::fit::{fit, FitResult};
+use crate::model::Model;
+use crate::parametric::{
+    fit_parametric_with, generate_asimov_parametric, generate_asimov_parametric_at,
+    ParametricFitOptions, ParametricModel,
+};
+use crate::pyfmt::g;
+use crate::roots::brentq;
+
+pub use crate::stats::{
+    LimitRule, Limits, LimitsOptions, Significance, SignificanceOptions, SinglePointResult,
+    QUANTILES,
+};
+
+// ============================================================================
+// 1. Core `Likelihood` and `ProfileableLikelihood` Traits
+// ============================================================================
+
+/// Thin model-independent likelihood interface shared across the binned ([`Model`]), parametric
+/// ([`ParametricModel`]), and discrete-profiling ([`DiscreteModel`]) kernels.
+///
+/// Exposes parameter metadata and NLL/gradient evaluation without imposing any specific internal
+/// representation on the underlying kernel.
+pub trait Likelihood {
+    /// Names of all model parameters in canonical index order.
+    fn param_names(&self) -> &[String];
+
+    /// Box bounds `(min, max)` for each parameter (`±inf` where unbounded).
+    fn param_bounds(&self) -> &[(f64, f64)];
+
+    /// Initial / default parameter values.
+    fn param_initial(&self) -> &[f64];
+
+    /// Index of the primary Parameter of Interest (POI) in [`Self::param_names`].
+    fn primary_poi_index(&self) -> usize;
+
+    /// Name of the primary POI.
+    fn primary_poi_name(&self) -> &str;
+
+    /// Indices of all declared POIs.
+    fn poi_indices(&self) -> Vec<usize>;
+
+    /// Evaluate the negative log-likelihood $\mathrm{NLL}(\theta)$ at `params`.
+    fn nll(&self, params: &[f64]) -> f64;
+
+    /// Evaluate $(\mathrm{NLL}(\theta), \nabla_\theta \mathrm{NLL}(\theta))$ at `params`.
+    fn nll_and_grad(&self, params: &[f64]) -> (f64, Vec<f64>);
+
+    /// Optional exact Hessian-vector product $H(\theta)\,v$.
+    ///
+    /// Returns `None` by default; kernels with analytic/exact directional HVP (such as [`Model`])
+    /// override it.
+    fn hvp(&self, _params: &[f64], _v: &[f64]) -> Option<Vec<f64>> {
+        None
+    }
+
+    /// Number of parameters in this likelihood.
+    fn n_params(&self) -> usize {
+        self.param_names().len()
+    }
+
+    /// Look up a parameter's index by name.
+    fn param_index(&self, name: &str) -> Option<usize> {
+        self.param_names().iter().position(|n| n == name)
+    }
+
+    /// Return a copy of `params` with parameter `name` set to `value`.
+    fn with_param_value(
+        &self,
+        params: &[f64],
+        name: &str,
+        value: f64,
+    ) -> Result<Vec<f64>, String> {
+        if params.len() != self.param_names().len() {
+            return Err(format!(
+                "parameter vector length ({}) does not match model ({})",
+                params.len(),
+                self.param_names().len()
+            ));
+        }
+        let idx = self
+            .param_index(name)
+            .ok_or_else(|| format!("unknown parameter '{name}'"))?;
+        let mut out = params.to_vec();
+        out[idx] = value;
+        Ok(out)
+    }
+
+    /// Validate structural invariants (including existence of a valid primary POI) before inference.
+    fn validate_likelihood(&self) -> Result<(), String> {
+        let n = self.param_names().len();
+        if self.param_bounds().len() != n || self.param_initial().len() != n {
+            return Err(format!(
+                "likelihood metadata length mismatch: names={n}, bounds={}, initial={}",
+                self.param_bounds().len(),
+                self.param_initial().len()
+            ));
+        }
+        let poi = self.primary_poi_index();
+        if poi >= n {
+            return Err(format!("primary POI index {poi} out of bounds (n={n})"));
+        }
+        Ok(())
+    }
+}
+
+/// Outcome of a free or fixed-POI profile fit returned by [`ProfileableLikelihood`].
+#[derive(Debug, Clone)]
+pub struct ProfileFit {
+    /// Objective value minimized by the kernel (`nll` for binned/parametric models,
+    /// `penalized_nll` for discrete-profiling envelopes).
+    pub nll: f64,
+    /// Best-fit parameter vector in the likelihood's canonical parameter order.
+    pub point: Vec<f64>,
+    /// Underlying [`FitResult`] carrying covariance/errors, convergence status, and diagnostics.
+    pub result: FitResult,
+    /// Optional human-readable label (e.g. winning discrete candidate combination for logging).
+    pub label: Option<String>,
+}
+
+impl ProfileFit {
+    /// Wrap a standard [`FitResult`] (using `res.nll` as the profile objective).
+    pub fn from_fit(result: FitResult) -> Self {
+        Self {
+            nll: result.nll,
+            point: result.point.clone(),
+            result,
+            label: None,
+        }
+    }
+}
+
+fn append_fixed(extra_fixed: &[(String, f64)], poi_name: &str, r: f64) -> Vec<(String, f64)> {
+    let mut fixed = Vec::with_capacity(extra_fixed.len() + 1);
+    fixed.extend_from_slice(extra_fixed);
+    fixed.push((poi_name.to_string(), r));
+    fixed
+}
+
+/// Companion profiling & Asimov-generation interface extending [`Likelihood`] so the full
+/// profile-likelihood statistical inference stack (limits, single-point, significance, and
+/// memoized 1D profiling) works polymorphically over [`Model`], [`ParametricModel`],
+/// [`DiscreteModel`], and [`DiscreteLikelihood`].
+pub trait ProfileableLikelihood: Likelihood + Sized {
+    /// Minimize the likelihood over all non-fixed parameters, optionally starting from `start`.
+    fn fit_free(
+        &self,
+        extra_fixed: &[(String, f64)],
+        start: Option<&[f64]>,
+    ) -> Result<ProfileFit, String>;
+
+    /// Minimize the likelihood with parameter `poi_name` fixed at `r` (plus any `extra_fixed`),
+    /// optionally starting from `start`.
+    fn fit_fixed_poi(
+        &self,
+        poi_name: &str,
+        r: f64,
+        extra_fixed: &[(String, f64)],
+        start: Option<&[f64]>,
+    ) -> Result<ProfileFit, String>;
+
+    /// Return a copy of `self` with the primary POI's bounds set to `(lower, upper)`.
+    fn with_poi_bounds(&self, lower: f64, upper: f64) -> Result<Self, String>;
+
+    /// Return a copy of `self` with the primary POI's lower bound set to `lower` (preserving its
+    /// upper bound).
+    fn with_poi_lower_bound(&self, lower: f64) -> Result<Self, String> {
+        self.validate_likelihood()?;
+        let upper = self.param_bounds()[self.primary_poi_index()].1;
+        self.with_poi_bounds(lower, upper)
+    }
+
+    /// Generate an Asimov dataset copy of `self` at primary POI value `mu0` (pre-fit when
+    /// `prefit = true`, or post-fit conditional on `POI = mu0` when `prefit = false`).
+    fn generate_asimov_at(
+        &self,
+        mu0: f64,
+        prefit: bool,
+        log: &dyn Fn(&str),
+    ) -> Result<Self, String>;
+
+    /// Whether asymptotic limit searches should widen a finite POI upper bound to `+∞` so Brent
+    /// bracketing is not blocked by a workspace's default plotting range.
+    ///
+    /// Defaults to `false` (preserving explicit `--rMax` / `with_combine_ranges` on binned
+    /// [`Model`]s); [`ParametricModel`] and [`DiscreteModel`] override this to `true`.
+    fn widen_upper_bound_for_limits(&self) -> bool {
+        false
+    }
+}
+
+// ============================================================================
+// 2. Kernel Implementations (`Model`, `ParametricModel`, `DiscreteModel`)
+// ============================================================================
+
+impl Likelihood for Model {
+    fn param_names(&self) -> &[String] {
+        &self.names
+    }
+
+    fn param_bounds(&self) -> &[(f64, f64)] {
+        &self.bounds
+    }
+
+    fn param_initial(&self) -> &[f64] {
+        &self.initial
+    }
+
+    fn primary_poi_index(&self) -> usize {
+        self.primary_poi()
+    }
+
+    fn primary_poi_name(&self) -> &str {
+        &self.poi
+    }
+
+    fn poi_indices(&self) -> Vec<usize> {
+        if self.pois.is_empty() {
+            vec![self.primary_poi()]
+        } else {
+            self.pois.clone()
+        }
+    }
+
+    fn nll(&self, params: &[f64]) -> f64 {
+        Model::nll(self, params)
+    }
+
+    fn nll_and_grad(&self, params: &[f64]) -> (f64, Vec<f64>) {
+        Model::nll_and_grad(self, params)
+    }
+
+    fn hvp(&self, params: &[f64], v: &[f64]) -> Option<Vec<f64>> {
+        Some(crate::krylov::hvp(self, params, v))
+    }
+}
+
+impl ProfileableLikelihood for Model {
+    fn fit_free(
+        &self,
+        extra_fixed: &[(String, f64)],
+        start: Option<&[f64]>,
+    ) -> Result<ProfileFit, String> {
+        Ok(ProfileFit::from_fit(fit(self, extra_fixed, start, &crate::quiet)?))
+    }
+
+    fn fit_fixed_poi(
+        &self,
+        poi_name: &str,
+        r: f64,
+        extra_fixed: &[(String, f64)],
+        start: Option<&[f64]>,
+    ) -> Result<ProfileFit, String> {
+        let fixed = append_fixed(extra_fixed, poi_name, r);
+        Ok(ProfileFit::from_fit(fit(self, &fixed, start, &crate::quiet)?))
+    }
+
+    fn with_poi_bounds(&self, lower: f64, upper: f64) -> Result<Self, String> {
+        let mut m = self.clone();
+        let idx = m.primary_poi();
+        m.bounds[idx] = (lower, upper);
+        Ok(m)
+    }
+
+    fn generate_asimov_at(
+        &self,
+        mu0: f64,
+        prefit: bool,
+        log: &dyn Fn(&str),
+    ) -> Result<Self, String> {
+        if prefit {
+            return Ok(crate::stats::asimov_signal(self, mu0));
+        }
+        let (asimov, b) = crate::stats::asimov_fitted(self, mu0)?;
+        if mu0 == 0.0 {
+            log(&format!(
+                "  Asimov dataset: background-only fit to the data (NLL {:.4}, {})",
+                b.nll, b.message
+            ));
+        } else {
+            log(&format!(
+                "  Asimov dataset (r = {}): conditional fit to the data (NLL {:.4}, {})",
+                g(mu0, 4),
+                b.nll,
+                b.message
+            ));
+        }
+        Ok(asimov)
+    }
+}
+
+impl Likelihood for ParametricModel {
+    fn param_names(&self) -> &[String] {
+        &self.names
+    }
+
+    fn param_bounds(&self) -> &[(f64, f64)] {
+        &self.bounds
+    }
+
+    fn param_initial(&self) -> &[f64] {
+        &self.initial
+    }
+
+    fn primary_poi_index(&self) -> usize {
+        self.pois.first().copied().unwrap_or(0)
+    }
+
+    fn primary_poi_name(&self) -> &str {
+        self.pois
+            .first()
+            .and_then(|&idx| self.names.get(idx))
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    fn poi_indices(&self) -> Vec<usize> {
+        self.pois.clone()
+    }
+
+    fn nll(&self, params: &[f64]) -> f64 {
+        ParametricModel::nll(self, params)
+    }
+
+    fn nll_and_grad(&self, params: &[f64]) -> (f64, Vec<f64>) {
+        ParametricModel::nll_and_grad(self, params)
+    }
+
+    fn validate_likelihood(&self) -> Result<(), String> {
+        self.validate()?;
+        self.primary_poi()?;
+        self.primary_poi_name()?;
+        Ok(())
+    }
+}
+
+impl ProfileableLikelihood for ParametricModel {
+    fn fit_free(
+        &self,
+        extra_fixed: &[(String, f64)],
+        start: Option<&[f64]>,
+    ) -> Result<ProfileFit, String> {
+        let fit_opts = ParametricFitOptions {
+            compute_covariance: true,
+            ..ParametricFitOptions::default()
+        };
+        Ok(ProfileFit::from_fit(fit_parametric_with(
+            self,
+            extra_fixed,
+            start,
+            &fit_opts,
+            &crate::quiet,
+        )?))
+    }
+
+    fn fit_fixed_poi(
+        &self,
+        poi_name: &str,
+        r: f64,
+        extra_fixed: &[(String, f64)],
+        start: Option<&[f64]>,
+    ) -> Result<ProfileFit, String> {
+        let fit_opts = ParametricFitOptions {
+            compute_covariance: false,
+            ..ParametricFitOptions::default()
+        };
+        let fixed = append_fixed(extra_fixed, poi_name, r);
+        Ok(ProfileFit::from_fit(fit_parametric_with(
+            self,
+            &fixed,
+            start,
+            &fit_opts,
+            &crate::quiet,
+        )?))
+    }
+
+    fn with_poi_bounds(&self, lower: f64, upper: f64) -> Result<Self, String> {
+        let mut m = self.clone();
+        let idx = m.primary_poi()?;
+        m.bounds[idx] = (lower, upper);
+        Ok(m)
+    }
+
+    fn generate_asimov_at(
+        &self,
+        mu0: f64,
+        prefit: bool,
+        log: &dyn Fn(&str),
+    ) -> Result<Self, String> {
+        if prefit {
+            let nom = self.nominal(mu0);
+            for w in self.asimov_binning_warnings(&nom) {
+                log(&w);
+            }
+            return generate_asimov_parametric_at(self, &nom);
+        }
+        let poi_name = self.primary_poi_name()?.to_string();
+        generate_asimov_parametric(self, &[(poi_name, mu0)], log)
+    }
+
+    fn widen_upper_bound_for_limits(&self) -> bool {
+        true
+    }
+}
+
+/// Evaluate the pointwise discrete-profiling envelope penalized NLL (and optional analytic
+/// gradient of the winning combination) for a [`DiscreteModel`] at fixed continuous `params`.
+fn discrete_envelope_eval(
+    model: &DiscreteModel,
+    params: &[f64],
+    want_grad: bool,
+) -> (f64, Vec<f64>) {
+    if model.slots.is_empty() {
+        return if want_grad {
+            model.base.nll_and_grad(params)
+        } else {
+            (model.base.nll(params), Vec::new())
+        };
+    }
+
+    let combos: Vec<Vec<usize>> = if model.total_combinations() <= 2048 {
+        model.enumerate_combinations()
+    } else {
+        vec![model.default_combo()]
+    };
+
+    let mut best_pen = f64::INFINITY;
+    let mut best_grad = vec![0.0; params.len()];
+
+    for combo in combos {
+        let Ok((mat, _, penalty)) = model.materialize(&combo) else {
+            continue;
+        };
+        let (raw, grad) = if want_grad {
+            mat.nll_and_grad(params)
+        } else {
+            (mat.nll(params), Vec::new())
+        };
+        if !raw.is_finite() {
+            continue;
+        }
+        let pen = raw + penalty;
+        // `enumerate_combinations` is lexicographic, so strict improvement (`< best_pen - 1e-12`)
+        // preserves deterministic lowest-index tie-breaking matching `fit_discrete_with`.
+        if !best_pen.is_finite() || pen < best_pen - 1e-12 {
+            best_pen = pen;
+            if want_grad {
+                best_grad = grad;
+            }
+        }
+    }
+
+    (best_pen, best_grad)
+}
+
+fn fit_discrete_profile(
+    model: &DiscreteModel,
+    strategy: EnvelopeStrategy,
+    fixed: &[(String, f64)],
+    start: Option<&[f64]>,
+) -> Result<ProfileFit, String> {
+    let fast_opts = ParametricFitOptions {
+        compute_covariance: false,
+        ..ParametricFitOptions::default()
+    };
+    let res = fit_discrete_with(model, fixed, start, &fast_opts, strategy, &crate::quiet)?;
+    let label = if res.best_labels.is_empty() {
+        None
+    } else {
+        Some(res.best_labels.join(" / "))
+    };
+    Ok(ProfileFit {
+        nll: res.penalized_nll,
+        point: res.best_fit.point.clone(),
+        result: res.best_fit,
+        label,
+    })
+}
+
+fn generate_discrete_asimov(
+    model: &DiscreteModel,
+    strategy: EnvelopeStrategy,
+    mu0: f64,
+    prefit: bool,
+    log: &dyn Fn(&str),
+) -> Result<DiscreteModel, String> {
+    if prefit {
+        let def = model.default_combo();
+        let nom = model.base.nominal(mu0);
+        return model.with_asimov_from(&def, &nom);
+    }
+    let poi_name = model.base.primary_poi_name()?.to_string();
+    let fast_opts = ParametricFitOptions {
+        compute_covariance: false,
+        ..ParametricFitOptions::default()
+    };
+    let cond = fit_discrete_with(
+        model,
+        &[(poi_name, mu0)],
+        None,
+        &fast_opts,
+        strategy,
+        log,
+    )?;
+    if !cond.penalized_nll.is_finite() {
+        return Err(format!(
+            "discrete Asimov conditional fit at r = {} failed ({})",
+            g(mu0, 6),
+            cond.best_fit.message
+        ));
+    }
+    if mu0 == 0.0 {
+        log(&format!(
+            "  Asimov B-only generator: winner [{}] pen_nll={:.6}",
+            cond.best_labels.join(" / "),
+            cond.penalized_nll
+        ));
+    }
+    model.with_asimov_from(&cond.best_combo, &cond.best_fit.point)
+}
+
+impl Likelihood for DiscreteModel {
+    fn param_names(&self) -> &[String] {
+        self.base.param_names()
+    }
+
+    fn param_bounds(&self) -> &[(f64, f64)] {
+        self.base.param_bounds()
+    }
+
+    fn param_initial(&self) -> &[f64] {
+        self.base.param_initial()
+    }
+
+    fn primary_poi_index(&self) -> usize {
+        self.base.primary_poi_index()
+    }
+
+    fn primary_poi_name(&self) -> &str {
+        <ParametricModel as Likelihood>::primary_poi_name(&self.base)
+    }
+
+    fn poi_indices(&self) -> Vec<usize> {
+        self.base.poi_indices()
+    }
+
+    fn nll(&self, params: &[f64]) -> f64 {
+        discrete_envelope_eval(self, params, false).0
+    }
+
+    fn nll_and_grad(&self, params: &[f64]) -> (f64, Vec<f64>) {
+        discrete_envelope_eval(self, params, true)
+    }
+
+    fn validate_likelihood(&self) -> Result<(), String> {
+        self.validate()?;
+        self.base.primary_poi()?;
+        self.base.primary_poi_name()?;
+        Ok(())
+    }
+}
+
+impl ProfileableLikelihood for DiscreteModel {
+    fn fit_free(
+        &self,
+        extra_fixed: &[(String, f64)],
+        start: Option<&[f64]>,
+    ) -> Result<ProfileFit, String> {
+        fit_discrete_profile(self, EnvelopeStrategy::Auto, extra_fixed, start)
+    }
+
+    fn fit_fixed_poi(
+        &self,
+        poi_name: &str,
+        r: f64,
+        extra_fixed: &[(String, f64)],
+        start: Option<&[f64]>,
+    ) -> Result<ProfileFit, String> {
+        let fixed = append_fixed(extra_fixed, poi_name, r);
+        fit_discrete_profile(self, EnvelopeStrategy::Auto, &fixed, start)
+    }
+
+    fn with_poi_bounds(&self, lower: f64, upper: f64) -> Result<Self, String> {
+        let mut m = self.clone();
+        let idx = m.base.primary_poi()?;
+        m.base.bounds[idx] = (lower, upper);
+        Ok(m)
+    }
+
+    fn generate_asimov_at(
+        &self,
+        mu0: f64,
+        prefit: bool,
+        log: &dyn Fn(&str),
+    ) -> Result<Self, String> {
+        generate_discrete_asimov(self, EnvelopeStrategy::Auto, mu0, prefit, log)
+    }
+
+    fn widen_upper_bound_for_limits(&self) -> bool {
+        true
+    }
+}
+
+/// Wrapper pairing a [`DiscreteModel`] with an explicit [`EnvelopeStrategy`] (`Exhaustive`,
+/// `BranchAndBound`, `CoordDescent`, or `Auto`) for polymorphic use through
+/// [`ProfileableLikelihood`].
+#[derive(Debug, Clone)]
+pub struct DiscreteLikelihood {
+    /// Underlying discrete-profiling model.
+    pub model: DiscreteModel,
+    /// Envelope optimization strategy used for every free and fixed-POI fit.
+    pub strategy: EnvelopeStrategy,
+}
+
+impl DiscreteLikelihood {
+    /// Construct a [`DiscreteLikelihood`] wrapping `model` with explicit `strategy`.
+    pub fn new(model: DiscreteModel, strategy: EnvelopeStrategy) -> Self {
+        Self { model, strategy }
+    }
+}
+
+impl Likelihood for DiscreteLikelihood {
+    fn param_names(&self) -> &[String] {
+        self.model.param_names()
+    }
+
+    fn param_bounds(&self) -> &[(f64, f64)] {
+        self.model.param_bounds()
+    }
+
+    fn param_initial(&self) -> &[f64] {
+        self.model.param_initial()
+    }
+
+    fn primary_poi_index(&self) -> usize {
+        self.model.primary_poi_index()
+    }
+
+    fn primary_poi_name(&self) -> &str {
+        self.model.primary_poi_name()
+    }
+
+    fn poi_indices(&self) -> Vec<usize> {
+        self.model.poi_indices()
+    }
+
+    fn nll(&self, params: &[f64]) -> f64 {
+        self.model.nll(params)
+    }
+
+    fn nll_and_grad(&self, params: &[f64]) -> (f64, Vec<f64>) {
+        self.model.nll_and_grad(params)
+    }
+
+    fn validate_likelihood(&self) -> Result<(), String> {
+        self.model.validate_likelihood()
+    }
+}
+
+impl ProfileableLikelihood for DiscreteLikelihood {
+    fn fit_free(
+        &self,
+        extra_fixed: &[(String, f64)],
+        start: Option<&[f64]>,
+    ) -> Result<ProfileFit, String> {
+        fit_discrete_profile(&self.model, self.strategy, extra_fixed, start)
+    }
+
+    fn fit_fixed_poi(
+        &self,
+        poi_name: &str,
+        r: f64,
+        extra_fixed: &[(String, f64)],
+        start: Option<&[f64]>,
+    ) -> Result<ProfileFit, String> {
+        let fixed = append_fixed(extra_fixed, poi_name, r);
+        fit_discrete_profile(&self.model, self.strategy, &fixed, start)
+    }
+
+    fn with_poi_bounds(&self, lower: f64, upper: f64) -> Result<Self, String> {
+        Ok(Self {
+            model: self.model.with_poi_bounds(lower, upper)?,
+            strategy: self.strategy,
+        })
+    }
+
+    fn generate_asimov_at(
+        &self,
+        mu0: f64,
+        prefit: bool,
+        log: &dyn Fn(&str),
+    ) -> Result<Self, String> {
+        Ok(Self {
+            model: generate_discrete_asimov(&self.model, self.strategy, mu0, prefit, log)?,
+            strategy: self.strategy,
+        })
+    }
+
+    fn widen_upper_bound_for_limits(&self) -> bool {
+        true
+    }
+}
+
+// ============================================================================
+// 3. Normal Distribution, CLs/Pmu, and Bracketing Primitives
+// ============================================================================
+
+fn standard_normal() -> Normal {
+    Normal::new(0.0, 1.0).expect("a valid normal distribution")
+}
+
+/// $\Phi(x)$, the standard normal CDF.
+pub fn norm_cdf(x: f64) -> f64 {
+    standard_normal().cdf(x)
+}
+
+/// $1 - \Phi(x)$, accurate in the upper tail.
+pub fn norm_sf(x: f64) -> f64 {
+    standard_normal().sf(x)
+}
+
+/// $\Phi^{-1}(p)$, the standard normal quantile function.
+pub fn norm_ppf(p: f64) -> f64 {
+    standard_normal().inverse_cdf(p)
+}
+
+/// $\Phi^{-1}(1 - p)$, accurate for small $p$.
+pub fn norm_isf(p: f64) -> f64 {
+    -norm_ppf(p)
+}
+
+/// Pure asymptotic formula mapping `(q_mu, q_A, qtilde)` to `(CLs, p_mu, 1 - p_b)`.
+pub fn cls_from_q(qmu: f64, qa: f64, qtilde: bool) -> (f64, f64, f64) {
+    let mut pmu = norm_sf(qmu.sqrt());
+    let mut one_minus_pb = norm_cdf(qa.sqrt() - qmu.sqrt());
+    if qtilde && qmu > qa && qa > 0.0 {
+        let mos = qa.sqrt();
+        pmu = norm_sf((qmu + qa) / (2.0 * mos));
+        one_minus_pb = norm_sf((qmu - qa) / (2.0 * mos));
+    }
+    let cls = if one_minus_pb > 0.0 {
+        pmu / one_minus_pb
+    } else {
+        0.0
+    };
+    (cls, pmu, one_minus_pb)
+}
+
+/// Evaluate `(CLs, p_mu, 1 - p_b)` at `r` from the data and background-only Asimov profiles
+/// using either the bounded LHC test statistic $\tilde{q}_\mu$ (`qtilde = true`) or the unbounded
+/// ATLAS $q_\mu$ (`qtilde = false`, Combine `--qtilde 0`).
+///
+/// One-sided upper-limit convention: $q_\mu = 0$ whenever $r < \hat{r}_{\text{data}}$
+/// (`AsymptoticLimits.cc:300`).
+pub fn cls_at_r<D: ProfileableLikelihood, A: ProfileableLikelihood>(
+    data: &mut ProfileCache<'_, D>,
+    asimov: &mut ProfileCache<'_, A>,
+    r: f64,
+    qtilde: bool,
+) -> (f64, f64, f64) {
+    let qmu = data.q_tilde(r);
+    let qa = asimov.q(r);
+    cls_from_q(qmu, qa, qtilde)
+}
+
+/// Evaluate the frequentist signal-plus-background p-value $p_\mu(r)$ at `r`.
+///
+/// - When `qtilde = false` (unbounded ATLAS $q_\mu$), $p_\mu = 1 - \Phi(\sqrt{q_\mu})$ depends
+///   solely on `data` (no Asimov evaluation required; safe even for $r < 0$ where a B-only Asimov
+///   might hit a negative-yield wall).
+/// - When `qtilde = true` (bounded LHC $\tilde{q}_\mu$) and `asimov` is supplied, uses the
+///   piecewise boundary branch $p_\mu = 1 - \Phi((\tilde{q}_\mu + q_A) / (2\sqrt{q_A}))$ when
+///   $\tilde{q}_\mu > q_A > 0$.
+pub fn pmu_at_r<D: ProfileableLikelihood, A: ProfileableLikelihood>(
+    data: &mut ProfileCache<'_, D>,
+    asimov: Option<&mut ProfileCache<'_, A>>,
+    r: f64,
+    qtilde: bool,
+) -> f64 {
+    if !qtilde {
+        norm_sf(data.q_tilde(r).sqrt())
+    } else if let Some(pa) = asimov {
+        cls_at_r(data, pa, r, true).1
+    } else {
+        norm_sf(data.q_tilde(r).sqrt())
+    }
+}
+
+/// Find an `r > origin` where `f(r) < 0` (given `f > 0` below the crossing and `< 0` above),
+/// doubling the upward offset from `step`.
+pub fn bracket_above(
+    f: &mut dyn FnMut(f64) -> f64,
+    origin: f64,
+    step: f64,
+) -> Result<f64, String> {
+    let mut offset = step.max(1e-6);
+    for _ in 0..60 {
+        let hi = origin + offset;
+        if f(hi) < 0.0 {
+            return Ok(hi);
+        }
+        offset *= 2.0;
+    }
+    Err(format!(
+        "no upper limit below r = {}",
+        g(origin + offset, 6)
+    ))
+}
+
+/// Find an `r < origin` where `f(r) < 0`, doubling the downward offset from `step` and bisecting
+/// back inside the finite domain if a negative-yield wall (`f = -inf` / `NaN`) is crossed.
+pub fn bracket_below(
+    f: &mut dyn FnMut(f64) -> f64,
+    origin: f64,
+    step: f64,
+    lo_limit: f64,
+) -> Result<f64, String> {
+    let mut prev = origin;
+    let mut offset = step.max(1e-6);
+    for _ in 0..60 {
+        let probe = (origin - offset).max(lo_limit);
+        let val = f(probe);
+        if val < 0.0 || !val.is_finite() {
+            if val.is_finite() {
+                return Ok(probe);
+            }
+            let (mut finite_end, mut bad_end) = (prev, probe);
+            for _ in 0..50 {
+                let mid = 0.5 * (finite_end + bad_end);
+                let vm = f(mid);
+                if vm.is_finite() {
+                    if vm < 0.0 {
+                        return Ok(mid);
+                    }
+                    finite_end = mid;
+                } else {
+                    bad_end = mid;
+                }
+            }
+            return Ok(finite_end);
+        }
+        if probe <= lo_limit {
+            return Err(format!("no limit crossing above r = {}", g(lo_limit, 6)));
+        }
+        prev = probe;
+        offset *= 2.0;
+    }
+    Err(format!(
+        "no limit crossing above r = {}",
+        g(origin - offset, 6)
+    ))
+}
+
+// ============================================================================
+// 4. Generic Single-POI Memoized Profile Cache (`ProfileCache<B>`)
+// ============================================================================
+
+/// Generic single-POI memoized profile-NLL cache with multi-start best-fit tracking and
+/// monotonic `q(r)` / one-sided `q_tilde(r)` evaluation across any [`ProfileableLikelihood`].
+///
+/// Each newly requested POI value `r` is fitted twice — from the nearest earlier solution and from
+/// the global best fit — keeping the deeper minimum so the profiled curve is independent of
+/// visitation order. Exact repeated evaluations at the same `r` are served directly from the
+/// memoization table.
+#[derive(Debug, Clone)]
+pub struct ProfileCache<'a, B: ProfileableLikelihood> {
+    backend: &'a B,
+    poi_name: String,
+    poi_idx: usize,
+    extra_fixed: Vec<(String, f64)>,
+    best: ProfileFit,
+    best_r: f64,
+    min_nll: f64,
+    /// Warm-start seed points `(r, full_parameter_vec)` including the global best fit and every
+    /// finite fixed-POI evaluation.
+    solutions: Vec<(f64, Vec<f64>)>,
+    /// Memoized finite fixed-POI evaluations `(r, profiled_nll)`.
+    memo: Vec<(f64, f64)>,
+}
+
+impl<'a, B: ProfileableLikelihood> ProfileCache<'a, B> {
+    /// Construct a profile cache for `backend`'s primary POI using multi-start global optimization
+    /// (from `param_initial` and from `POI = 0` clamped to bounds).
+    pub fn new(backend: &'a B) -> Result<Self, String> {
+        let poi_name = backend.primary_poi_name().to_string();
+        Self::new_with_hint(backend, &poi_name, Vec::new(), None)
+    }
+
+    /// Construct a profile cache for named `poi_name` with optional `extra_fixed` parameters and
+    /// an optional starting-point `hint_r`.
+    pub fn new_with_hint(
+        backend: &'a B,
+        poi_name: &str,
+        extra_fixed: Vec<(String, f64)>,
+        hint_r: Option<f64>,
+    ) -> Result<Self, String> {
+        backend.validate_likelihood()?;
+        let poi_idx = backend
+            .param_index(poi_name)
+            .ok_or_else(|| format!("ProfileCache: unknown POI '{poi_name}'"))?;
+        let (lo, hi) = backend.param_bounds()[poi_idx];
+
+        let mut best = backend.fit_free(&extra_fixed, None)?;
+
+        let zero_clamped = 0.0_f64.clamp(lo, hi);
+        let start0 = backend.with_param_value(backend.param_initial(), poi_name, zero_clamped)?;
+        let alt0 = backend.fit_free(&extra_fixed, Some(&start0))?;
+        if alt0.nll.is_finite() && (!best.nll.is_finite() || alt0.nll < best.nll) {
+            best = alt0;
+        }
+
+        if let Some(hr) = hint_r {
+            let hr_clamped = hr.clamp(lo, hi);
+            if hr_clamped != zero_clamped {
+                let start_h =
+                    backend.with_param_value(backend.param_initial(), poi_name, hr_clamped)?;
+                let alt_h = backend.fit_free(&extra_fixed, Some(&start_h))?;
+                if alt_h.nll.is_finite() && (!best.nll.is_finite() || alt_h.nll < best.nll) {
+                    best = alt_h;
+                }
+            }
+        }
+
+        let best_r = best.point[poi_idx];
+        let min_nll = best.nll;
+        let solutions = vec![(best_r, best.point.clone())];
+        Ok(Self {
+            backend,
+            poi_name: poi_name.to_string(),
+            poi_idx,
+            extra_fixed,
+            best,
+            best_r,
+            min_nll,
+            solutions,
+            memo: Vec::new(),
+        })
+    }
+
+    /// The underlying likelihood backend.
+    pub fn backend(&self) -> &'a B {
+        self.backend
+    }
+
+    /// Name of the profiled POI.
+    pub fn poi_name(&self) -> &str {
+        &self.poi_name
+    }
+
+    /// Parameter index of the profiled POI.
+    pub fn poi_index(&self) -> usize {
+        self.poi_idx
+    }
+
+    /// Unconstrained best-fit outcome.
+    pub fn best_fit(&self) -> &ProfileFit {
+        &self.best
+    }
+
+    /// Best-fit POI coordinate $\hat{r}$.
+    pub fn best_r(&self) -> f64 {
+        self.best_r
+    }
+
+    /// Global minimum objective value $\mathrm{NLL}(\hat{r}, \hat{\theta})$.
+    pub fn min_nll(&self) -> f64 {
+        self.min_nll
+    }
+
+    /// Number of memoized finite fixed-POI evaluations currently stored in the cache.
+    pub fn cached_len(&self) -> usize {
+        self.memo.len()
+    }
+
+    /// Profiled NLL with the POI fixed at `r` and all other non-fixed parameters profiled.
+    ///
+    /// Returns `NaN` if the fixed-POI optimization fails. Exact repeated queries at the same `r`
+    /// are returned directly from the memoization cache.
+    pub fn nll(&mut self, r: f64) -> f64 {
+        if let Some(&(_, cached)) = self.memo.iter().find(|&&(x, _)| x == r) {
+            return cached;
+        }
+
+        // Nearest warm-start solution so far (first found on ties).
+        let mut near = 0usize;
+        for (i, &(x, _)) in self.solutions.iter().enumerate() {
+            if (x - r).abs() < (self.solutions[near].0 - r).abs() {
+                near = i;
+            }
+        }
+
+        let Ok(mut res) = self.backend.fit_fixed_poi(
+            &self.poi_name,
+            r,
+            &self.extra_fixed,
+            Some(&self.solutions[near].1),
+        ) else {
+            return f64::NAN;
+        };
+
+        if (self.solutions[near].0 - self.best_r).abs() > 0.0 {
+            if let Ok(alt) = self.backend.fit_fixed_poi(
+                &self.poi_name,
+                r,
+                &self.extra_fixed,
+                Some(&self.best.point),
+            ) {
+                if alt.nll.is_finite() && (!res.nll.is_finite() || alt.nll < res.nll) {
+                    res = alt;
+                }
+            }
+        }
+
+        if res.nll.is_finite() {
+            match self.solutions.iter_mut().find(|(x, _)| *x == r) {
+                Some(entry) => entry.1 = res.point,
+                None => self.solutions.push((r, res.point)),
+            }
+            self.memo.push((r, res.nll));
+        }
+        res.nll
+    }
+
+    /// Two-sided profile test statistic $q(r) = \max(0,\, 2(\mathrm{NLL}(r) - \mathrm{NLL}(\hat{r})))$,
+    /// preserving `NaN` if the fixed-POI fit fails.
+    pub fn q(&mut self, r: f64) -> f64 {
+        let q = 2.0 * (self.nll(r) - self.min_nll);
+        if q.is_nan() {
+            q
+        } else {
+            q.max(0.0)
+        }
+    }
+
+    /// One-sided upper-limit profile test statistic ($q_\mu(r)$ / $\tilde{q}_\mu(r)$): `0.0`
+    /// whenever $r < \hat{r}$ (`AsymptoticLimits.cc:300`), and [`Self::q`] for $r \ge \hat{r}$.
+    pub fn q_tilde(&mut self, r: f64) -> f64 {
+        if r < self.best_r {
+            0.0
+        } else {
+            self.q(r)
+        }
+    }
+}
+
+// ============================================================================
+// 5. Shared Asymptotic Limits, Single-Point, Grid Interpolation & Significance
+// ============================================================================
+
+/// Validate confidence level `cl` in `(0, 1)` and return `alpha = 1 - cl`.
+pub fn validate_cl(cl: f64) -> Result<f64, String> {
+    if !(cl > 0.0 && cl < 1.0) {
+        return Err(format!(
+            "a confidence level of {}: a limit has one above 0 and below 1",
+            g(cl, 6)
+        ));
+    }
+    let alpha = 1.0 - cl;
+    if alpha >= 1.0 {
+        return Err(format!(
+            "a confidence level of {}: too near 0 for a limit (one minus the level is 1)",
+            g(cl, 6)
+        ));
+    }
+    Ok(alpha)
+}
+
+fn prepare_asimov_model<L: ProfileableLikelihood>(
+    asimov: &L,
+    mu0: f64,
+    qtilde: bool,
+) -> Result<L, String> {
+    let poi_idx = asimov.primary_poi_index();
+    let (cur_lo, cur_hi) = asimov.param_bounds()[poi_idx];
+    let new_lo = if mu0 == 0.0 {
+        // Keep the background-only Asimov lower bound at 0 so expected crossings search r >= 0
+        // cleanly (avoiding Combine's --qtilde 0 `-19.9997` negative-branch bisection bug).
+        0.0
+    } else if qtilde {
+        0.0_f64.min(mu0)
+    } else if cur_lo > 0.0_f64.min(mu0) {
+        f64::NEG_INFINITY
+    } else {
+        cur_lo
+    };
+    let new_hi = if cur_hi < mu0 || (asimov.widen_upper_bound_for_limits() && cur_hi.is_finite()) {
+        f64::INFINITY
+    } else {
+        cur_hi
+    };
+    asimov.with_poi_bounds(new_lo, new_hi)
+}
+
+fn prepare_data_model<L: ProfileableLikelihood>(model: &L, qtilde: bool) -> Result<L, String> {
+    let poi_idx = model.primary_poi_index();
+    let (cur_lo, cur_hi) = model.param_bounds()[poi_idx];
+    let new_lo = if qtilde {
+        0.0
+    } else if cur_lo >= 0.0 {
+        f64::NEG_INFINITY
+    } else {
+        cur_lo
+    };
+    let new_hi = if model.widen_upper_bound_for_limits() && cur_hi.is_finite() {
+        f64::INFINITY
+    } else {
+        cur_hi
+    };
+    model.with_poi_bounds(new_lo, new_hi)
+}
+
+/// Compute $z_{\text{shift}} = \operatorname{sign}(\mu_0)\sqrt{q_{0,A}}$ on the $\mu_0$-Asimov
+/// profile (`0.0` when $\mu_0 = 0$).
+pub fn signal_expectation_shift<B: ProfileableLikelihood>(
+    pa: &mut ProfileCache<'_, B>,
+    mu0: f64,
+) -> Result<f64, String> {
+    if mu0 == 0.0 {
+        return Ok(0.0);
+    }
+    let nll_zero = pa.nll(0.0);
+    if !nll_zero.is_finite() || !pa.min_nll().is_finite() {
+        return Err(format!(
+            "cannot evaluate background-only NLL on Asimov dataset generated at r = {}",
+            g(mu0, 6)
+        ));
+    }
+    let q0_a = (2.0 * (nll_zero - pa.min_nll())).max(0.0);
+    Ok(if mu0 >= 0.0 {
+        q0_a.sqrt()
+    } else {
+        -q0_a.sqrt()
+    })
+}
+
+/// Compute the 5 expected-limit quantile crossings (`exp-2`, `exp-1`, `exp0`, `exp+1`, `exp+2`)
+/// on `pa_exp` (which holds the Asimov dataset at `opts.signal_for_expected`), using the unified
+/// `v1.0.1` `REV-STAT-03` negative-$s_q$ rule and honoring `opts.legacy_pmu_compat`.
+pub fn compute_expected_limits<B: ProfileableLikelihood>(
+    pa_exp: &mut ProfileCache<'_, B>,
+    opts: &LimitsOptions,
+    alpha: f64,
+    log: &dyn Fn(&str),
+) -> Result<[f64; 5], String> {
+    let mu0 = opts.signal_for_expected;
+    let z_shift = signal_expectation_shift(pa_exp, mu0)?;
+    let best_r = pa_exp.best_r();
+    let poi_lo = pa_exp.backend().param_bounds()[pa_exp.poi_index()].0;
+    let mut expected = [f64::NAN; 5];
+
+    for (i, &(_, p)) in QUANTILES.iter().enumerate() {
+        let n_q = norm_ppf(p);
+        let pb_exp = if mu0 == 0.0 {
+            p
+        } else {
+            norm_cdf(n_q + z_shift)
+        };
+        let w_q = match opts.rule {
+            LimitRule::Cls => pb_exp,
+            LimitRule::Pmu => 1.0,
+        };
+        let s_q = n_q + norm_isf(alpha * w_q);
+        let target = s_q * s_q;
+
+        if !opts.legacy_pmu_compat && s_q <= 0.0 {
+            // Unified v1.0.1 REV-STAT-03 rule: never square a non-positive s_q onto the
+            // right-hand branch and never fall through above best_r.
+            let left_anchor = if opts.qtilde {
+                0.0_f64.min(best_r)
+            } else {
+                poi_lo
+            };
+            if mu0 == 0.0 && left_anchor >= 0.0 {
+                // Under the B-only hypothesis (mu0 == 0) on r >= 0, a downward fluctuation with
+                // s_q <= 0 saturates strictly at 0.0 (even if discrete AIC penalty switching
+                // nudges the Asimov unconstrained best_r slightly above 0).
+                expected[i] = 0.0;
+                continue;
+            }
+            if s_q == 0.0 || best_r <= left_anchor {
+                expected[i] = best_r.max(left_anchor);
+                continue;
+            }
+            let mut f = |r: f64| target - pa_exp.q(r);
+            let solve_left = |f: &mut dyn FnMut(f64) -> f64,
+                              step: f64,
+                              lo_lim: f64,
+                              fallback: f64|
+             -> Result<f64, String> {
+                match bracket_below(f, best_r, step, lo_lim) {
+                    Ok(lo_cross) => {
+                        let f_lo = f(lo_cross);
+                        if f_lo.is_finite() && f_lo <= 0.0 {
+                            brentq(f, lo_cross, best_r, 1e-9, 1e-7, 100)
+                        } else {
+                            Ok(lo_cross)
+                        }
+                    }
+                    Err(_) => Ok(fallback),
+                }
+            };
+            expected[i] = if left_anchor.is_finite() {
+                let fl = f(left_anchor);
+                if fl.is_finite() {
+                    if fl <= 0.0 {
+                        brentq(&mut f, left_anchor, best_r, 1e-9, 1e-7, 100)?
+                    } else {
+                        left_anchor
+                    }
+                } else {
+                    let step = (best_r - left_anchor).abs().max(1e-6) * 0.5;
+                    solve_left(&mut f, step, left_anchor, left_anchor)?
+                }
+            } else {
+                let step = best_r.abs().max(1.0) * 0.5;
+                solve_left(&mut f, step, poi_lo, 0.0_f64.min(best_r))?
+            };
+            continue;
+        }
+
+        if opts.legacy_pmu_compat && mu0 != 0.0 && s_q < 0.0 {
+            // Legacy Combine parity path when legacy_pmu_compat == true.
+            let mut f = |r: f64| target - pa_exp.q(r);
+            let left_anchor = if opts.qtilde {
+                0.0_f64.min(best_r)
+            } else {
+                poi_lo
+            };
+            if best_r > left_anchor && left_anchor.is_finite() && f(left_anchor) < 0.0 {
+                expected[i] = brentq(&mut f, left_anchor, best_r, 1e-9, 1e-7, 100)?;
+                continue;
+            }
+            if !opts.qtilde {
+                let step = best_r.abs().max(1.0) * 0.5;
+                if let Ok(lo_cross) = bracket_below(&mut f, best_r, step, poi_lo) {
+                    if f(lo_cross) <= 0.0 {
+                        expected[i] = brentq(&mut f, lo_cross, best_r, 1e-9, 1e-7, 100)?;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let mut f = |r: f64| target - pa_exp.q(r);
+        if mu0 == 0.0 {
+            let start = if i > 2 && expected[2].is_finite() {
+                expected[2]
+            } else {
+                1.0
+            };
+            let hi = bracket_above(&mut f, 0.0, start.max(1e-3))?;
+            expected[i] = match brentq(&mut f, 0.0, hi, 1e-9, 1e-7, 100) {
+                Ok(limit) => limit,
+                // The Asimov dataset's own best fit is above 0 and q at 0 is already past the
+                // target (constrained global observables or discrete AIC switching): q falls from
+                // 0 to best_r and rises after it, so the limit is the crossing above best_r.
+                Err(_) if best_r > 0.0 => {
+                    let hi2 = if hi > best_r {
+                        hi
+                    } else {
+                        bracket_above(&mut f, best_r, best_r.max(1e-3))?
+                    };
+                    brentq(&mut f, best_r, hi2, 1e-9, 1e-7, 100)?
+                }
+                Err(e) => return Err(e),
+            };
+        } else {
+            let start_step = if i > 2 && expected[2].is_finite() && expected[2] > best_r {
+                expected[2] - best_r
+            } else {
+                best_r.abs().max(1.0)
+            };
+            let hi = bracket_above(&mut f, best_r, start_step.max(1e-3))?;
+            expected[i] = brentq(&mut f, best_r, hi, 1e-9, 1e-7, 100)?;
+        }
+    }
+
+    let text: Vec<String> = QUANTILES
+        .iter()
+        .zip(&expected)
+        .map(|((k, _), v)| format!("{k} {}", g(*v, 5)))
+        .collect();
+    log(&format!("  expected: {}", text.join(", ")));
+    Ok(expected)
+}
+
+/// Compute the observed asymptotic upper limit from the data profile `pd` and background-only
+/// Asimov profile `pa_bkg`.
+pub fn compute_observed_limit<D: ProfileableLikelihood, A: ProfileableLikelihood>(
+    pd: &mut ProfileCache<'_, D>,
+    pa_bkg: &mut ProfileCache<'_, A>,
+    opts: &LimitsOptions,
+    alpha: f64,
+    median_hint: f64,
+    log: &dyn Fn(&str),
+) -> Result<f64, String> {
+    let best = pd.best_r();
+    let poi_name = pd.poi_name().to_string();
+    let scale = if median_hint.is_finite() && median_hint > 0.0 {
+        median_hint
+    } else {
+        pd.best_fit()
+            .result
+            .names
+            .iter()
+            .position(|n| n == &poi_name)
+            .and_then(|i| pd.best_fit().result.errors.get(i).copied())
+            .filter(|e| e.is_finite() && *e > 0.0)
+            .unwrap_or(1.0)
+    };
+
+    let metric_name = match opts.rule {
+        LimitRule::Cls => "CLs",
+        LimitRule::Pmu => "Pmu",
+    };
+    let rule = opts.rule;
+    let qtilde = opts.qtilde;
+    let mut eval_tails = |r: f64| -> (f64, f64, f64) {
+        if !qtilde && rule == LimitRule::Pmu {
+            let pmu = pmu_at_r::<D, A>(pd, None, r, false);
+            (pmu, pmu, 1.0)
+        } else {
+            cls_at_r(pd, pa_bkg, r, qtilde)
+        }
+    };
+    let pick = |(cls_v, pmu_v, _): (f64, f64, f64)| -> f64 {
+        match rule {
+            LimitRule::Cls => cls_v,
+            LimitRule::Pmu => pmu_v,
+        }
+    };
+
+    let mut lo = best.max(0.0) + 1e-4 * scale;
+    // Under unbounded ATLAS q_mu with rule Pmu and a strong downward fluctuation (best < 0),
+    // p_mu(0) may already be <= alpha, so the exact crossing lies in (best, 0).
+    if !qtilde && rule == LimitRule::Pmu && best < 0.0 && pick(eval_tails(lo)) <= alpha {
+        let lo_neg = best + 1e-4 * scale.min((0.0 - best).abs().max(1e-6));
+        let mut f_neg = |r: f64| pick(eval_tails(r)) - alpha;
+        if f_neg(lo_neg) > 0.0 && f_neg(lo) <= 0.0 {
+            let obs = brentq(&mut f_neg, lo_neg, lo, 1e-9, 1e-7, 100)?;
+            log(&format!("  observed: {}", g(obs, 5)));
+            return Ok(obs);
+        }
+        lo = lo_neg;
+    }
+
+    let mut f = |r: f64| pick(eval_tails(r)) - alpha;
+    let start_offset = scale.max(lo.abs()).max(1e-3);
+    let hi = bracket_above(&mut f, lo, start_offset)?;
+    let obs = match brentq(&mut f, lo, hi, 1e-9, 1e-7, 100) {
+        Ok(obs) => obs,
+        Err(e) => {
+            let tails_lo = eval_tails(lo);
+            let just_above = pick(tails_lo);
+            let one_minus_pb = tails_lo.2;
+            if rule == LimitRule::Cls && one_minus_pb == 0.0 {
+                return Err(format!(
+                    "no observed limit: the data are so far below the expectation that the tail probabilities CLs is the ratio of are both 0 to machine precision just above the best fit, {}",
+                    g(best, 6)
+                ));
+            }
+            if just_above <= alpha {
+                let below = if g(alpha, 6) == "1" {
+                    format!("1 - {}", g(opts.cl, 6))
+                } else {
+                    g(alpha, 6)
+                };
+                return Err(format!(
+                    "no observed limit at a confidence level of {}: every r above the best fit, {}, has a {metric_name} below {below}",
+                    g(opts.cl, 6),
+                    g(best, 6)
+                ));
+            }
+            return Err(e);
+        }
+    };
+    log(&format!("  observed: {}", g(obs, 5)));
+    Ok(obs)
+}
+
+/// Core asymptotic limits driver with explicit `(prefit_asimov, compute_expected, compute_observed)`
+/// flags, supporting both [`asymptotic_limits_generic`] and legacy [`crate::stats::limits`]
+/// (`prefit_asimov = true, observed = true`).
+pub fn asymptotic_limits_with_flags<L: ProfileableLikelihood>(
+    model: &L,
+    opts: &LimitsOptions,
+    prefit_asimov: bool,
+    compute_expected: bool,
+    compute_observed: bool,
+    log: &dyn Fn(&str),
+) -> Result<Limits, String> {
+    model.validate_likelihood()?;
+    let alpha = validate_cl(opts.cl)?;
+    if !opts.signal_for_expected.is_finite() {
+        return Err(format!(
+            "signal_for_expected must be finite, got {}",
+            opts.signal_for_expected
+        ));
+    }
+
+    let poi_name = model.primary_poi_name().to_string();
+    let mu0 = opts.signal_for_expected;
+    let need_bkg_asimov = (compute_expected && mu0 == 0.0) || compute_observed;
+
+    let asimov_bkg = if need_bkg_asimov {
+        let raw = model.generate_asimov_at(0.0, prefit_asimov, log)?;
+        Some(prepare_asimov_model(&raw, 0.0, opts.qtilde)?)
+    } else {
+        None
+    };
+
+    let mut pa_bkg = match asimov_bkg.as_ref() {
+        Some(m_bkg) => {
+            let pa = ProfileCache::new_with_hint(m_bkg, &poi_name, Vec::new(), None)?;
+            if let Some(lbl) = &pa.best_fit().label {
+                log(&format!(
+                    "  Asimov best fit {} = {} (winner [{}])",
+                    poi_name,
+                    g(pa.best_r(), 4),
+                    lbl
+                ));
+            } else {
+                log(&format!(
+                    "  Asimov best fit {} = {} (should be ~0)",
+                    poi_name,
+                    g(pa.best_r(), 4)
+                ));
+            }
+            Some(pa)
+        }
+        None => None,
+    };
+
+    let expected = if compute_expected {
+        if mu0 == 0.0 {
+            let pa = pa_bkg
+                .as_mut()
+                .expect("background Asimov profile constructed when mu0 == 0");
+            compute_expected_limits(pa, opts, alpha, log)?
+        } else {
+            let raw_exp = model.generate_asimov_at(mu0, prefit_asimov, log)?;
+            let asimov_exp = prepare_asimov_model(&raw_exp, mu0, opts.qtilde)?;
+            let mut pa_exp =
+                ProfileCache::new_with_hint(&asimov_exp, &poi_name, Vec::new(), Some(mu0))?;
+            compute_expected_limits(&mut pa_exp, opts, alpha, log)?
+        }
+    } else {
+        [f64::NAN; 5]
+    };
+
+    let observed = if compute_observed {
+        let data_model = prepare_data_model(model, opts.qtilde)?;
+        let mut pd = ProfileCache::new_with_hint(&data_model, &poi_name, Vec::new(), None)?;
+        if let Some(lbl) = &pd.best_fit().label {
+            log(&format!(
+                "  data best fit {} = {} (winner [{}])",
+                poi_name,
+                g(pd.best_r(), 4),
+                lbl
+            ));
+        } else {
+            log(&format!("  data best fit {} = {}", poi_name, g(pd.best_r(), 4)));
+        }
+        let pa = pa_bkg
+            .as_mut()
+            .expect("background Asimov profile constructed when compute_observed");
+        Some(compute_observed_limit(
+            &mut pd,
+            pa,
+            opts,
+            alpha,
+            expected[2],
+            log,
+        )?)
+    } else {
+        None
+    };
+
+    Ok(Limits { expected, observed })
+}
+
+/// Polymorphic asymptotic upper limits (`Combine -M AsymptoticLimits`) for any
+/// [`ProfileableLikelihood`] (`Model`, `ParametricModel`, `DiscreteModel`, `DiscreteLikelihood`),
+/// supporting `qtilde=1/0`, `CLs`/`Pmu`, `blind`, `expected_only`, `observed_only`,
+/// `signal_for_expected`, and `legacy_pmu_compat`.
+pub fn asymptotic_limits_generic<L: ProfileableLikelihood>(
+    model: &L,
+    opts: &LimitsOptions,
+    log: &dyn Fn(&str),
+) -> Result<Limits, String> {
+    if opts.expected_only && opts.observed_only {
+        return Err(
+            "asymptotic_limits: expected_only and observed_only cannot both be true".into(),
+        );
+    }
+    if opts.blind && opts.observed_only {
+        return Err("asymptotic_limits: blind and observed_only cannot both be true".into());
+    }
+    let compute_expected = !opts.observed_only;
+    let compute_observed = !opts.blind && !opts.expected_only;
+    asymptotic_limits_with_flags(
+        model,
+        opts,
+        opts.blind,
+        compute_expected,
+        compute_observed,
+        log,
+    )
+}
+
+/// Compute the 5 expected quantile metrics at a fixed `r` on `pa_exp`.
+fn compute_single_point_expected<B: ProfileableLikelihood>(
+    pa_exp: &mut ProfileCache<'_, B>,
+    r: f64,
+    opts: &LimitsOptions,
+) -> Result<[f64; 5], String> {
+    let mu0 = opts.signal_for_expected;
+    let z_shift = signal_expectation_shift(pa_exp, mu0)?;
+    let qa_raw = pa_exp.q(r);
+    if !qa_raw.is_finite() {
+        return Err(format!(
+            "single_point: non-finite Asimov profile at r = {}",
+            g(r, 6)
+        ));
+    }
+    let sqrt_qa = if r < pa_exp.best_r() && mu0 != 0.0 {
+        -qa_raw.sqrt()
+    } else {
+        qa_raw.sqrt()
+    };
+    let mut expected = [f64::NAN; 5];
+    for (i, &(_, q)) in QUANTILES.iter().enumerate() {
+        let n_q = norm_ppf(q);
+        let pb = if mu0 == 0.0 {
+            q
+        } else {
+            norm_cdf(n_q + z_shift)
+        };
+        let pmu_exp = norm_sf(sqrt_qa - n_q);
+        expected[i] = match opts.rule {
+            LimitRule::Cls => {
+                if pb > 0.0 {
+                    pmu_exp / pb
+                } else {
+                    0.0
+                }
+            }
+            LimitRule::Pmu => pmu_exp,
+        };
+    }
+    Ok(expected)
+}
+
+/// Polymorphic asymptotic CLs, CLs+b (`p_mu`), CLb (`1 - p_b`), and 5 expected quantile metrics
+/// at a single signal strength `r` (`Combine -M AsymptoticLimits --singlePoint`) for any
+/// [`ProfileableLikelihood`].
+pub fn single_point_generic<L: ProfileableLikelihood>(
+    model: &L,
+    r: f64,
+    opts: &LimitsOptions,
+    log: &dyn Fn(&str),
+) -> Result<SinglePointResult, String> {
+    model.validate_likelihood()?;
+    if !r.is_finite() {
+        return Err(format!("single_point: r must be finite, got {r}"));
+    }
+    if opts.expected_only && opts.observed_only {
+        return Err("single_point: expected_only and observed_only cannot both be true".into());
+    }
+    if opts.blind && opts.observed_only {
+        return Err("single_point: blind and observed_only cannot both be true".into());
+    }
+    if !opts.signal_for_expected.is_finite() {
+        return Err(format!(
+            "single_point: signal_for_expected must be finite, got {}",
+            opts.signal_for_expected
+        ));
+    }
+
+    let poi_name = model.primary_poi_name().to_string();
+    let mu0 = opts.signal_for_expected;
+    let compute_expected = !opts.observed_only;
+    let compute_observed = !opts.blind && !opts.expected_only;
+    let need_bkg_asimov = (compute_expected && mu0 == 0.0) || compute_observed;
+
+    let asimov_bkg = if need_bkg_asimov {
+        let raw = model.generate_asimov_at(0.0, opts.blind, log)?;
+        Some(prepare_asimov_model(&raw, 0.0, opts.qtilde)?)
+    } else {
+        None
+    };
+    let mut pa_bkg = match asimov_bkg.as_ref() {
+        Some(m_bkg) => Some(ProfileCache::new_with_hint(
+            m_bkg,
+            &poi_name,
+            Vec::new(),
+            None,
+        )?),
+        None => None,
+    };
+
+    let expected = if compute_expected {
+        if mu0 == 0.0 {
+            let pa = pa_bkg
+                .as_mut()
+                .expect("background Asimov profile constructed when mu0 == 0");
+            compute_single_point_expected(pa, r, opts)?
+        } else {
+            let raw_exp = model.generate_asimov_at(mu0, opts.blind, log)?;
+            let asimov_exp = prepare_asimov_model(&raw_exp, mu0, opts.qtilde)?;
+            let mut pa_exp =
+                ProfileCache::new_with_hint(&asimov_exp, &poi_name, Vec::new(), Some(mu0))?;
+            compute_single_point_expected(&mut pa_exp, r, opts)?
+        }
+    } else {
+        [f64::NAN; 5]
+    };
+
+    let (cls_val, cls_obs, clsb, clb) = if compute_observed {
+        let data_model = prepare_data_model(model, opts.qtilde)?;
+        let mut pd = ProfileCache::new_with_hint(&data_model, &poi_name, Vec::new(), None)?;
+        let pa = pa_bkg
+            .as_mut()
+            .expect("background Asimov profile constructed when compute_observed");
+        let (c, pmu, onempb) = cls_at_r(&mut pd, pa, r, opts.qtilde);
+        if !c.is_finite() || !pmu.is_finite() || !onempb.is_finite() {
+            return Err(format!(
+                "single_point: non-finite data profile at r = {}",
+                g(r, 6)
+            ));
+        }
+        let obs_metric = match opts.rule {
+            LimitRule::Cls => c,
+            LimitRule::Pmu => pmu,
+        };
+        log(&format!(
+            "  singlePoint r = {}: CLs = {}, CLs+b = {}, CLb = {}",
+            g(r, 5),
+            g(c, 5),
+            g(pmu, 5),
+            g(onempb, 5)
+        ));
+        (c, obs_metric, pmu, onempb)
+    } else {
+        (f64::NAN, f64::NAN, f64::NAN, f64::NAN)
+    };
+
+    Ok(SinglePointResult {
+        r,
+        cls: cls_val,
+        cls_obs,
+        clsb,
+        clb,
+        expected,
+    })
+}
+
+/// Interpolate a single crossing `val(r) = alpha` across sorted `(r, val)` grid points using
+/// Combine's log-linear rule (`AsymptoticLimits.cc:729`), falling back to linear interpolation
+/// when `cl_lo <= 0`.
+fn interpolate_grid_crossing(
+    mut pairs: Vec<(f64, f64)>,
+    alpha: f64,
+    label: &str,
+) -> Result<f64, String> {
+    pairs.retain(|(r, v)| r.is_finite() && v.is_finite());
+    if pairs.is_empty() {
+        return Err(format!("limit_from_grid: no finite grid points for {label}"));
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut r_lo = f64::NAN;
+    let mut cl_hi = f64::NAN;
+    let mut found_lo = false;
+    let mut r_hi = f64::NAN;
+    let mut cl_lo = f64::NAN;
+    let mut found_hi = false;
+
+    for &(r, v) in &pairs {
+        if v > alpha {
+            r_lo = r;
+            cl_hi = v;
+            found_lo = true;
+        } else if found_lo {
+            r_hi = r;
+            cl_lo = v;
+            found_hi = true;
+            break;
+        }
+    }
+
+    if !found_lo {
+        return Err(format!(
+            "limit_from_grid: cannot find grid point above alpha = {} for {label} (lowest r = {})",
+            g(alpha, 6),
+            g(pairs[0].0, 6)
+        ));
+    }
+    if !found_hi {
+        return Err(format!(
+            "limit_from_grid: cannot find grid point at or below alpha = {} for {label} (highest r = {})",
+            g(alpha, 6),
+            g(pairs.last().unwrap().0, 6)
+        ));
+    }
+    if (cl_lo - alpha).abs() == 0.0 {
+        return Ok(r_hi);
+    }
+    if cl_lo > 0.0 && cl_hi > cl_lo {
+        Ok(r_hi + (r_lo - r_hi) * (alpha / cl_lo).ln() / (cl_hi / cl_lo).ln())
+    } else {
+        Ok(r_lo + (r_hi - r_lo) * (cl_hi - alpha) / (cl_hi - cl_lo))
+    }
+}
+
+/// Interpolate observed and expected upper limits at confidence level `cl` from a grid of
+/// [`SinglePointResult`] points (`Combine -M AsymptoticLimits --getLimitFromGrid`).
+pub fn limit_from_grid(
+    points: &[SinglePointResult],
+    cl: f64,
+    rule: LimitRule,
+) -> Result<Limits, String> {
+    let alpha = validate_cl(cl)?;
+    if points.is_empty() {
+        return Err("limit_from_grid: empty point grid".into());
+    }
+
+    let mut expected = [f64::NAN; 5];
+    let has_any_expected = points
+        .iter()
+        .any(|p| p.expected.iter().any(|v| v.is_finite()));
+    if has_any_expected {
+        for (i, &(label, _)) in QUANTILES.iter().enumerate() {
+            let pairs: Vec<(f64, f64)> = points.iter().map(|p| (p.r, p.expected[i])).collect();
+            expected[i] = interpolate_grid_crossing(pairs, alpha, label)?;
+        }
+    }
+
+    let obs_pairs: Vec<(f64, f64)> = points
+        .iter()
+        .filter_map(|p| {
+            let v = match rule {
+                LimitRule::Cls => {
+                    if p.cls.is_finite() {
+                        p.cls
+                    } else {
+                        p.cls_obs
+                    }
+                }
+                LimitRule::Pmu => {
+                    if p.clsb.is_finite() {
+                        p.clsb
+                    } else {
+                        p.cls_obs
+                    }
+                }
+            };
+            (p.r.is_finite() && v.is_finite()).then_some((p.r, v))
+        })
+        .collect();
+    let observed = if obs_pairs.is_empty() {
+        None
+    } else {
+        Some(interpolate_grid_crossing(obs_pairs, alpha, "observed")?)
+    };
+
+    if !has_any_expected && observed.is_none() {
+        return Err(
+            "limit_from_grid: grid contains neither finite expected nor observed values".into(),
+        );
+    }
+
+    Ok(Limits { expected, observed })
+}
+
+/// Polymorphic profile-likelihood discovery significance (`Combine -M Significance`) for any
+/// [`ProfileableLikelihood`], supporting capped ($Z \ge 0$), uncapped signed (`--uncapped 1`),
+/// expected (`-t -1 --expectSignal`), and arbitrary null signal (`--signalForSignificance`),
+/// protected by an IEEE-754 ULP subtraction guard (`8 * f64::EPSILON`).
+pub fn significance_generic<L: ProfileableLikelihood>(
+    model: &L,
+    opts: &SignificanceOptions,
+    log: &dyn Fn(&str),
+) -> Result<Significance, String> {
+    model.validate_likelihood()?;
+    let mu0 = opts.signal_for_significance;
+    if !mu0.is_finite() {
+        return Err(format!(
+            "significance: signal_for_significance must be finite, got {mu0}"
+        ));
+    }
+    if opts.expected && !opts.expect_signal.is_finite() {
+        return Err(format!(
+            "significance: expect_signal must be finite, got {}",
+            opts.expect_signal
+        ));
+    }
+
+    let base_work = if opts.expected {
+        Some(model.generate_asimov_at(opts.expect_signal, true, log)?)
+    } else {
+        None
+    };
+    let target: &L = base_work.as_ref().unwrap_or(model);
+
+    let poi_idx = target.primary_poi_index();
+    let poi_name = target.primary_poi_name().to_string();
+    let (cur_lo, cur_hi) = target.param_bounds()[poi_idx];
+    if cur_hi < mu0 {
+        return Err(format!(
+            "significance: null signal {} exceeds upper bound {} of '{}'",
+            g(mu0, 6),
+            g(cur_hi, 6),
+            poi_name
+        ));
+    }
+
+    let new_lo = if opts.uncapped {
+        // Lift the default non-negative floor (or any floor >= mu0) so deficits float freely below
+        // mu0, while preserving an explicit lower bound below mu0 (e.g. `--rMin -5`).
+        if cur_lo >= mu0 || cur_lo == 0.0 {
+            f64::NEG_INFINITY
+        } else {
+            cur_lo
+        }
+    } else {
+        mu0
+    };
+    let work = target.with_poi_lower_bound(new_lo)?;
+
+    let hint = if opts.expected {
+        Some(opts.expect_signal)
+    } else if mu0 != 0.0 {
+        Some(mu0)
+    } else {
+        None
+    };
+
+    let mut prof = ProfileCache::new_with_hint(&work, &poi_name, Vec::new(), hint)?;
+    let null = prof.nll(mu0);
+    if !null.is_finite() || !prof.min_nll().is_finite() {
+        return Err(format!(
+            "significance: non-finite NLL (min = {}, null at {} = {})",
+            prof.min_nll(),
+            g(mu0, 6),
+            null
+        ));
+    }
+
+    // IEEE-754 ULP subtraction guard: suppress sub-1e-15 floating-point cancellation noise at
+    // null == min_nll so exact deficits/nulls yield Z = 0.0 and p = 0.5 cleanly.
+    let nll_tol = 8.0 * f64::EPSILON * null.abs().max(prof.min_nll().abs()).max(1.0);
+    let diff = null - prof.min_nll();
+    let raw_q = if diff > nll_tol { 2.0 * diff } else { 0.0 };
+
+    let (q0, z) = if opts.uncapped {
+        if raw_q > 0.0 {
+            let sign = if prof.best_r() < mu0 { -1.0 } else { 1.0 };
+            (sign * raw_q, sign * raw_q.sqrt())
+        } else {
+            (0.0, 0.0)
+        }
+    } else if raw_q > 0.0 && prof.best_r() > mu0 {
+        (raw_q, raw_q.sqrt())
+    } else {
+        (0.0, 0.0)
+    };
+    let pvalue = norm_sf(z);
+
+    if let Some(lbl) = &prof.best_fit().label {
+        log(&format!(
+            "  significance: best fit {} = {} (winner {}), q0 = {}, Z = {}, p = {}",
+            poi_name,
+            g(prof.best_r(), 4),
+            lbl,
+            g(q0, 5),
+            g(z, 5),
+            g(pvalue, 5)
+        ));
+    } else {
+        log(&format!(
+            "  significance: best fit {} = {}, q0 = {}, Z = {}, p = {}",
+            poi_name,
+            g(prof.best_r(), 4),
+            g(q0, 5),
+            g(z, 5),
+            g(pvalue, 5)
+        ));
+    }
+
+    Ok(Significance {
+        significance: z,
+        q0,
+        best_r: prof.best_r(),
+        pvalue,
+        uncapped: opts.uncapped,
+        null_signal: mu0,
+    })
+}

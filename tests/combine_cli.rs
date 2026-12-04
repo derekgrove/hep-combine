@@ -15,7 +15,9 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(test: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("combine-fit-combine-{}-{test}", std::process::id()));
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("combine-fit-combine-{}-{id}-{test}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Scratch(dir)
@@ -1766,18 +1768,24 @@ fn help_prints_what_is_taken() {
         let out = Command::new(env!("CARGO_BIN_EXE_combine-fit")).arg("combine").args(args).current_dir(&dir.0).output().unwrap();
         (out.status.code(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
     };
-    let (_, usage, _) = run(&["-h"]);
-    assert!(usage.starts_with("usage: combine -M <method> <datacard> [options]") && usage.contains("-M GoodnessOfFit     --algo saturated"), "{usage}");
-    let helps: [&[&str]; 6] = [
-        &["--help"],
-        &["-M", "Foo", "-h"],
-        &["-M", "MultiDimFit", "--help"],
-        &["-M", "Significance", "-h", "--cminDefaultMinimizerAlgo", "migrad"],
-        &["-M", "Significance", "--rMin", "-1", "-h"],
-        &["-h", "-M", "AsymptoticLimits", "--run", "bogus", "card.txt"],
-    ];
-    for args in helps {
+    let (code, usage, stderr) = run(&["-h"]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""), "{usage}");
+    assert!(usage.starts_with("usage: combine -M <method> <datacard> [options]") && usage.contains("-M GoodnessOfFit"), "{usage}");
+    for args in [&["--help"][..], &["-M", "Foo", "-h"][..]] {
         assert_eq!(run(args), (Some(0), usage.clone(), String::new()), "{args:?}");
+    }
+    // Method-filtered `-h` / `--help` (EXT-18): stops before checking minimizers / bad method args / datacard
+    // and dynamically prints the requested method's options from the option table.
+    let method_helps: [(&[&str], &str, &str); 4] = [
+        (&["-M", "MultiDimFit", "--help"], "MultiDimFit options:", "--floatOtherPOIs"),
+        (&["-M", "Significance", "-h", "--cminDefaultMinimizerAlgo", "migrad"], "Significance options:", "--uncapped"),
+        (&["-M", "Significance", "--rMin", "-1", "-h"], "Significance options:", "--signalForSignificance"),
+        (&["-h", "-M", "AsymptoticLimits", "--run", "bogus", "card.txt"], "AsymptoticLimits options:", "--noFitAsimov"),
+    ];
+    for (args, section, flag) in method_helps {
+        let (c, out, err) = run(args);
+        assert_eq!((c, err.as_str()), (Some(0), ""), "{args:?}: {out}");
+        assert!(out.contains(section) && out.contains(flag) && out.contains("Common options"), "{args:?}:\n{out}");
     }
     let stops: [(&[&str], &str); 6] = [
         (&["--cl", "x", "-h"], "the argument ('x') for option '--cl' is invalid"),

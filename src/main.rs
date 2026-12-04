@@ -138,9 +138,11 @@ usage: combine-fit <command> <card> [options]
   combine-fit ccc             <card> [--group NAME=PAT] [--r-min X] [--r-max X] [--fixed-r X] [--mass M] [--json OUT]
   combine-fit html-report     <card> --out report.html [--mode report|datacard|covariance] [--title T] [--mass M]
   combine-fit prune-card      <card> [--out pruned.txt] [--min-lnn 0.005] [--drop-zero-bkg] [--csv OUT] [--json OUT]
+  combine-fit quirks          [--json]   list all documented CMS Combine compatibility quirks (`combine --quirks strict|safe|list`)
 
 options:
   -V, --version       print combine-fit version and exit
+  --quirks list       list all documented CMS Combine quirks and exit
   --mass M            value of $MASS in shapes lines (default 120; also mass key for plot-gof)
   --model SPEC        built-in Combine PhysicsModel name (e.g. multiSignalModel, cVcF, interferenceModel, stxs_eft)
   --po OPT            physics option passed to --model (repeatable, as text2workspace --PO)
@@ -264,7 +266,7 @@ options:
   --csv FILE          prune-card: write tidy per-(channel, process) CSV table";
 
 /// The commands, and the options each takes: (name, takes a value).
-const COMMANDS: [(&str, &[(&str, bool)]); 38] = [
+const COMMANDS: [(&str, &[(&str, bool)]); 39] = [
     ("summary", &[("--mass", true)]),
     ("lint", &[("--mass", true), ("--max-kappa", true)]),
     (
@@ -762,6 +764,7 @@ const COMMANDS: [(&str, &[(&str, bool)]); 38] = [
             ("--json", true),
         ],
     ),
+    ("quirks", &[("--json", false)]),
 ];
 
 /// The command line, read: the command, its positional arguments, its options (in order) and its flags.
@@ -859,7 +862,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         args.options.push((name, value));
     }
     let many = matches!(command.as_str(), "limits" | "significance" | "combine-cards");
-    let zero_ok = command == "batch-script"
+    let zero_ok = matches!(command.as_str(), "batch-script" | "quirks")
         || (command == "hybrid-limits" && !args.all("--from-grid").is_empty());
     match (args.positional.len(), many, zero_ok) {
         (0, _, true) => {}
@@ -1155,8 +1158,32 @@ fn run(args: &Args) -> Result<u8, String> {
         "ccc" => ccc_cmd(args),
         "html-report" => html_report_cmd(args),
         "prune-card" => prune_card_cmd(args),
+        "quirks" => quirks_cmd(args),
         _ => fit(args),
     }
+}
+
+/// `combine-fit quirks [--json]`: print the centralized CMS Combine quirk registry.
+fn quirks_cmd(args: &Args) -> Result<u8, String> {
+    if args.flag("--json") {
+        let items: Vec<Value> = combine_fit::quirks::REGISTRY
+            .iter()
+            .map(|q| {
+                json!({
+                    "id": q.id,
+                    "title": q.title,
+                    "combine_version": q.combine_version,
+                    "strict_behavior": q.strict_behavior,
+                    "safe_behavior": q.safe_behavior,
+                })
+            })
+            .collect();
+        let text = serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?;
+        println!("{text}");
+    } else {
+        print!("{}", combine_fit::quirks::format_registry_table());
+    }
+    Ok(0)
 }
 
 /// Apply native `--model`, `--po`, `--model-file`, and `--mask` options onto `model`.
@@ -5039,6 +5066,12 @@ fn main() -> ExitCode {
         println!("combine-fit {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::from(0);
     }
+    if (argv.len() == 1 && argv[0].eq_ignore_ascii_case("--quirks=list"))
+        || (argv.len() == 2 && argv[0] == "--quirks" && argv[1].eq_ignore_ascii_case("list"))
+    {
+        print!("{}", combine_fit::quirks::format_registry_table());
+        return ExitCode::from(0);
+    }
     if argv.is_empty() || argv.iter().any(|a| a == "-h" || a == "--help") {
         println!("{USAGE}");
         return ExitCode::from(if argv.is_empty() { 2 } else { 0 });
@@ -5186,5 +5219,7 @@ mod tests {
         assert!(parse_args(&argv("html-report a.txt")).is_err()); // --out is required
         assert!(parse_args(&argv("html-report a.txt --out rep.html --mode report --title Test --mass 125")).is_ok());
         assert!(parse_args(&argv("prune-card a.txt --out p.txt --min-lnn 0.01 --drop-zero-bkg --csv t.csv --json t.json")).is_ok());
+        assert!(parse_args(&argv("quirks")).is_ok());
+        assert!(parse_args(&argv("quirks --json")).is_ok());
     }
 }
