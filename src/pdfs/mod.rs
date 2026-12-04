@@ -21,18 +21,210 @@ pub mod combinators;
 pub mod special;
 
 pub use analytic::{
-    Argus, Bernstein, BreitWigner, Chebychev, CrystalBall, Dijet, DoubleCrystalBall, Exponential,
-    Gaussian, Landau, Laurent, PowerLaw, SumExp, Voigtian,
+    Argus, Bernstein, BifurGauss, BreitWigner, Chebychev, CrystalBall, Dijet, DoubleCrystalBall,
+    Exponential, Gamma, Gaussian, Landau, Laurent, Poisson, PowerLaw, SumExp, Uniform, Voigtian,
 };
 pub use combinators::{
-    AddMode, AddPdf, GenericArg, GenericPdf, HistInterpolation, HistPdf, ParametricShapeBinPdf,
-    ProdFactor, ProdPdf,
+    AddMode, AddPdf, GenericArg, GenericPdf, HistInterpolation, HistPdf, ParametricHistPdf,
+    ParametricShapeBinPdf, ProdFactor, ProdPdf,
 };
 
 use crate::fit::Rng;
 use crate::formula::Expr;
+use crate::morph::{Extrapolation, Spline1D, Spline1DKind};
 
 use analytic::domain_1d;
+
+/// Differentiable 1D interpolation curve backing [`ParamRef::Spline1D`] (`RooSpline1D`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Spline1DCurve {
+    /// Smooth cubic / Akima / PCHIP spline backed by [`crate::morph::Spline1D`].
+    Spline(Spline1D),
+    /// Piecewise-linear interpolation (`RooSpline1D` with `type_ == "LINEAR"`), with $C^0$ linear
+    /// tangent extrapolation outside `[xs[0], xs[n - 1]]`.
+    Linear { xs: Vec<f64>, ys: Vec<f64> },
+}
+
+impl Spline1DCurve {
+    /// Construct a 1D interpolation curve matching ROOT/Combine `RooSpline1D` algorithm names
+    /// (`"CSPLINE"`, `"LINEAR"`, `"AKIMA"`, `"PCHIP"`, `"NOTAKNOT"`, `"POLYNOMIAL"`, etc.).
+    pub fn new(xs: &[f64], ys: &[f64], algo: &str) -> Result<Self, String> {
+        let n = xs.len();
+        if n < 2 || ys.len() != n {
+            return Err(format!(
+                "Spline1DCurve::new: need >= 2 knots with matching lengths ({n} vs {})",
+                ys.len()
+            ));
+        }
+        if xs.iter().any(|v| !v.is_finite()) || ys.iter().any(|v| !v.is_finite()) {
+            return Err("Spline1DCurve::new: knots and values must be finite".into());
+        }
+        for w in xs.windows(2) {
+            if w[1] <= w[0] {
+                return Err(format!(
+                    "Spline1DCurve::new: x-knots must be strictly increasing ({} >= {})",
+                    w[0], w[1]
+                ));
+            }
+        }
+        let kind_upper = algo.trim().to_ascii_uppercase();
+        match kind_upper.as_str() {
+            "LINEAR" => Ok(Self::Linear {
+                xs: xs.to_vec(),
+                ys: ys.to_vec(),
+            }),
+            "" | "CSPLINE" | "CSPLINE_PERIODIC" | "CUBIC" | "CUBIC_NATURAL" => Ok(Self::Spline(
+                Spline1D::new(xs, ys, Spline1DKind::CubicNatural)?
+                    .with_extrapolation(Extrapolation::Linear),
+            )),
+            "AKIMA" | "AKIMA_PERIODIC" => Ok(Self::Spline(
+                Spline1D::new(xs, ys, Spline1DKind::Akima)?
+                    .with_extrapolation(Extrapolation::Linear),
+            )),
+            "PCHIP" | "MONOTONE" => Ok(Self::Spline(
+                Spline1D::new(xs, ys, Spline1DKind::Pchip)?
+                    .with_extrapolation(Extrapolation::Linear),
+            )),
+            "NOTAKNOT" | "CUBIC_NOT_A_KNOT" | "POLYNOMIAL" => Ok(Self::Spline(
+                Spline1D::new(xs, ys, Spline1DKind::CubicNotAKnot)?
+                    .with_extrapolation(Extrapolation::Linear),
+            )),
+            other => Err(format!(
+                "unsupported RooSpline1D interpolation type '{other}'"
+            )),
+        }
+    }
+
+    /// Evaluate value $S(x)$.
+    #[inline]
+    pub fn eval(&self, x: f64) -> f64 {
+        self.eval_and_deriv(x).0
+    }
+
+    /// Evaluate both value and exact first derivative `(S(x), S'(x))`.
+    pub fn eval_and_deriv(&self, x: f64) -> (f64, f64) {
+        if !x.is_finite() {
+            return (f64::NAN, f64::NAN);
+        }
+        match self {
+            Self::Spline(s) => s.eval_and_deriv(x),
+            Self::Linear { xs, ys } => {
+                let n = xs.len();
+                if n < 2 {
+                    return (ys.first().copied().unwrap_or(0.0), 0.0);
+                }
+                let seg = if x <= xs[0] {
+                    0
+                } else if x >= xs[n - 1] {
+                    n - 2
+                } else {
+                    let pos = xs.partition_point(|&xk| xk <= x);
+                    pos.saturating_sub(1).min(n - 2)
+                };
+                let h = xs[seg + 1] - xs[seg];
+                let slope = (ys[seg + 1] - ys[seg]) / h;
+                (ys[seg] + slope * (x - xs[seg]), slope)
+            }
+        }
+    }
+
+    /// Knot domain `(x_min, x_max)`.
+    pub fn domain(&self) -> (f64, f64) {
+        match self {
+            Self::Spline(s) => s.domain(),
+            Self::Linear { xs, .. } => (
+                xs.first().copied().unwrap_or(0.0),
+                xs.last().copied().unwrap_or(0.0),
+            ),
+        }
+    }
+}
+
+/// Smooth $C^2$ vertical-morphing bin expression matching CMS Combine `CMSHistFunc` (`QuadLinear`)
+/// and `RooParametricHist` morphing:
+/// $$v(\theta) = \text{scale} \cdot \max\!\left(\text{floor},\; v_0 + \sum_k \frac{\theta_k}{2}\bigl(\Delta_k + h(\theta_k / s)\,\Sigma_k\bigr)\right)$$
+/// where $h(u) = \frac{1}{8} u (3 u^4 - 10 u^2 + 15)$ for $|u| < 1$ and $\operatorname{sgn}(u)$ for $|u| \ge 1$.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerticalMorphBin {
+    pub nominal: f64,
+    /// `(theta_ref, diff = up - down, sum = up + down - 2*nominal)` per active morphing nuisance.
+    pub morphs: Vec<(ParamRef, f64, f64)>,
+    /// Smooth transition half-width (`vsmooth_par_`, typically `1.0`).
+    pub smooth_region: f64,
+    /// Lower crop floor before scaling (`1e-9` for `CMSHistFunc`, `0.0` or `-inf` for log-morph).
+    pub floor: f64,
+    /// Constant multiplier converting density to bin integral (e.g. bin width or `1.0`).
+    pub scale: f64,
+}
+
+impl VerticalMorphBin {
+    #[inline]
+    fn smooth_step_and_theta_deriv(theta: f64, smooth_region: f64) -> (f64, f64) {
+        if smooth_region <= 0.0 || theta.abs() >= smooth_region {
+            let sgn = if theta > 0.0 {
+                1.0
+            } else if theta < 0.0 {
+                -1.0
+            } else {
+                0.0
+            };
+            (sgn, sgn)
+        } else {
+            let u = theta / smooth_region;
+            let u2 = u * u;
+            let h = 0.125 * u * (u2 * (3.0 * u2 - 10.0) + 15.0);
+            let dh = 0.125 * (15.0 * u2 * u2 - 30.0 * u2 + 15.0);
+            // d/dtheta [theta * h(theta / s)] = h(u) + u * h'(u).
+            (h, h + u * dh)
+        }
+    }
+
+    pub fn eval_at(&self, x: &[f64], params: &[f64]) -> f64 {
+        let mut v = self.nominal;
+        for (theta_ref, diff, sum) in &self.morphs {
+            let th = theta_ref.eval_at(x, params);
+            let (h, _) = Self::smooth_step_and_theta_deriv(th, self.smooth_region);
+            v += 0.5 * th * (diff + h * sum);
+        }
+        v.max(self.floor) * self.scale
+    }
+
+    pub fn accum_grad_at(&self, x: &[f64], params: &[f64], adjoint: f64, grad_out: &mut [f64]) {
+        if adjoint == 0.0 || grad_out.is_empty() {
+            return;
+        }
+        let mut v = self.nominal;
+        for (theta_ref, diff, sum) in &self.morphs {
+            let th = theta_ref.eval_at(x, params);
+            let (h, _) = Self::smooth_step_and_theta_deriv(th, self.smooth_region);
+            v += 0.5 * th * (diff + h * sum);
+        }
+        if !v.is_finite() || v <= self.floor {
+            return;
+        }
+        let adj = adjoint * self.scale;
+        for (theta_ref, diff, sum) in &self.morphs {
+            let th = theta_ref.eval_at(x, params);
+            let (_, d_th_h) = Self::smooth_step_and_theta_deriv(th, self.smooth_region);
+            let dv_dth = 0.5 * (diff + d_th_h * sum);
+            if dv_dth != 0.0 && dv_dth.is_finite() {
+                theta_ref.accum_grad_at(x, params, adj * dv_dth, grad_out);
+            }
+        }
+    }
+
+    pub fn collect_params(&self, out: &mut Vec<usize>) {
+        for (theta_ref, _, _) in &self.morphs {
+            theta_ref.collect_params(out);
+        }
+    }
+
+    pub fn collect_obs(&self, out: &mut Vec<usize>) {
+        for (theta_ref, _, _) in &self.morphs {
+            theta_ref.collect_obs(out);
+        }
+    }
+}
 
 /// Binding for a variable slot `@k` inside [`ParamRef::MixedExpr`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +251,19 @@ pub enum ParamRef {
     Obs(usize),
     /// Expression combining parameters and conditioning observables.
     MixedExpr(Expr, Vec<VarBinding>),
+    /// Smooth 1D spline $S(\text{arg})$ backed by [`Spline1DCurve`] (`RooSpline1D`).
+    Spline1D(Box<Spline1DCurve>, Box<ParamRef>),
+    /// Differentiable `Expr` evaluated over arbitrary child [`ParamRef`]s (enables composing
+    /// `Spline1D`, vertical morphs, products, sums, and formulas to arbitrary depth).
+    CompositeExpr(Expr, Vec<ParamRef>),
+    /// Smooth $C^2$ vertical-morphing bin expression (`CMSHistFunc` / `RooParametricHist`).
+    VerticalMorph(Box<VerticalMorphBin>),
+    /// Flat clamped sum $\sum_k \max(t_k, \text{min\_val})$ (total bin yield matching
+    /// [`ParametricHistPdf`]'s per-bin underflow floor without deep AST nesting).
+    SumClamped { terms: Vec<ParamRef>, min_val: f64 },
+    /// Quadrature error sum $\sqrt{\sum_k (c_k e_k)^2}$ (`CMSHistErrorPropagator` Barlow-Beeston
+    /// total bin MC-stat error, `NaN`-free when all $c_k e_k = 0$).
+    QuadSum(Vec<(ParamRef, f64)>),
 }
 
 impl ParamRef {
@@ -75,6 +280,13 @@ impl ParamRef {
             }
         }
         Ok(Self::Expr(expr, param_indices))
+    }
+
+    /// Whether this parameter expression depends on any observable coordinate `x[...]`.
+    pub fn uses_obs(&self) -> bool {
+        let mut obs = Vec::new();
+        self.collect_obs(&mut obs);
+        !obs.is_empty()
     }
 
     /// Evaluate a non-observable-dependent parameter reference.
@@ -114,6 +326,24 @@ impl ParamRef {
                         VarBinding::Param(i) => Some((*i, d)),
                         VarBinding::Obs(_) => None,
                     })
+                    .collect();
+                (val, sparse)
+            }
+            Self::Spline1D(_, _)
+            | Self::CompositeExpr(_, _)
+            | Self::VerticalMorph(_)
+            | Self::SumClamped { .. }
+            | Self::QuadSum(_) => {
+                let val = self.eval_at(&[], params);
+                let mut active = Vec::new();
+                self.collect_params(&mut active);
+                active.sort_unstable();
+                active.dedup();
+                let mut dense = vec![0.0_f64; params.len()];
+                self.accum_grad_at(&[], params, 1.0, &mut dense);
+                let sparse = active
+                    .into_iter()
+                    .filter_map(|i| dense.get(i).copied().map(|g| (i, g)))
                     .collect();
                 (val, sparse)
             }
@@ -160,6 +390,45 @@ impl ParamRef {
                     };
                 }
                 expr.eval_value(args)
+            }
+            Self::Spline1D(curve, arg) => {
+                let xv = arg.eval_at(x, params);
+                curve.eval(xv)
+            }
+            Self::CompositeExpr(expr, children) => {
+                let n = children.len();
+                let mut stack_buf = [0.0_f64; 16];
+                let mut heap_buf;
+                let args: &mut [f64] = if n <= stack_buf.len() {
+                    &mut stack_buf[..n]
+                } else {
+                    heap_buf = vec![0.0_f64; n];
+                    &mut heap_buf
+                };
+                for (k, c) in children.iter().enumerate() {
+                    args[k] = c.eval_at(x, params);
+                }
+                expr.eval_value(args)
+            }
+            Self::VerticalMorph(vm) => vm.eval_at(x, params),
+            Self::SumClamped { terms, min_val } => {
+                let mut total = 0.0_f64;
+                for t in terms {
+                    total += t.eval_at(x, params);
+                }
+                if total.is_finite() {
+                    total.max(*min_val)
+                } else {
+                    *min_val
+                }
+            }
+            Self::QuadSum(terms) => {
+                let mut sum2 = 0.0_f64;
+                for (c_ref, err) in terms {
+                    let v = c_ref.eval_at(x, params) * (*err);
+                    sum2 += v * v;
+                }
+                sum2.max(0.0).sqrt()
             }
         }
     }
@@ -227,6 +496,64 @@ impl ParamRef {
                     }
                 }
             }
+            Self::Spline1D(curve, arg) => {
+                let xv = arg.eval_at(x, params);
+                let (_, deriv) = curve.eval_and_deriv(xv);
+                if deriv != 0.0 && deriv.is_finite() {
+                    arg.accum_grad_at(x, params, adjoint * deriv, grad_out);
+                }
+            }
+            Self::CompositeExpr(expr, children) => {
+                let n = children.len();
+                let mut stack_buf = [0.0_f64; 16];
+                let mut heap_buf;
+                let args: &mut [f64] = if n <= stack_buf.len() {
+                    &mut stack_buf[..n]
+                } else {
+                    heap_buf = vec![0.0_f64; n];
+                    &mut heap_buf
+                };
+                for (k, c) in children.iter().enumerate() {
+                    args[k] = c.eval_at(x, params);
+                }
+                let (_, local_grad) = expr.eval_grad(args);
+                for (c, &dg) in children.iter().zip(&local_grad) {
+                    if dg != 0.0 && dg.is_finite() {
+                        c.accum_grad_at(x, params, adjoint * dg, grad_out);
+                    }
+                }
+            }
+            Self::VerticalMorph(vm) => vm.accum_grad_at(x, params, adjoint, grad_out),
+            Self::SumClamped { terms, min_val } => {
+                let mut total = 0.0_f64;
+                for t in terms {
+                    total += t.eval_at(x, params);
+                }
+                if total.is_finite() && total > *min_val {
+                    for t in terms {
+                        t.accum_grad_at(x, params, adjoint, grad_out);
+                    }
+                }
+            }
+            Self::QuadSum(terms) => {
+                let mut vals = Vec::with_capacity(terms.len());
+                let mut sum2 = 0.0_f64;
+                for (c_ref, err) in terms {
+                    let c = c_ref.eval_at(x, params);
+                    let v = c * (*err);
+                    sum2 += v * v;
+                    vals.push(c);
+                }
+                if sum2 > 0.0 && sum2.is_finite() {
+                    let inv_s = adjoint / sum2.sqrt();
+                    for ((c_ref, err), c) in terms.iter().zip(vals) {
+                        let fac = inv_s * c * (*err) * (*err);
+                        if fac != 0.0 && fac.is_finite() {
+                            c_ref.accum_grad_at(x, params, fac, grad_out);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -243,6 +570,23 @@ impl ParamRef {
                     }
                 }
             }
+            Self::Spline1D(_, arg) => arg.collect_params(out),
+            Self::CompositeExpr(_, children) => {
+                for c in children {
+                    c.collect_params(out);
+                }
+            }
+            Self::VerticalMorph(vm) => vm.collect_params(out),
+            Self::SumClamped { terms, .. } => {
+                for t in terms {
+                    t.collect_params(out);
+                }
+            }
+            Self::QuadSum(terms) => {
+                for (c, _) in terms {
+                    c.collect_params(out);
+                }
+            }
         }
     }
 
@@ -256,6 +600,23 @@ impl ParamRef {
                     if let VarBinding::Obs(oi) = b {
                         out.push(*oi);
                     }
+                }
+            }
+            Self::Spline1D(_, arg) => arg.collect_obs(out),
+            Self::CompositeExpr(_, children) => {
+                for c in children {
+                    c.collect_obs(out);
+                }
+            }
+            Self::VerticalMorph(vm) => vm.collect_obs(out),
+            Self::SumClamped { terms, .. } => {
+                for t in terms {
+                    t.collect_obs(out);
+                }
+            }
+            Self::QuadSum(terms) => {
+                for (c, _) in terms {
+                    c.collect_obs(out);
                 }
             }
         }
@@ -279,11 +640,16 @@ pub enum Pdf {
     Chebychev(Chebychev),
     Laurent(Laurent),
     Dijet(Dijet),
+    BifurGauss(BifurGauss),
+    Uniform(Uniform),
+    Gamma(Gamma),
+    Poisson(Poisson),
     Generic(GenericPdf),
     Hist(HistPdf),
     Add(AddPdf),
     Prod(ProdPdf),
     ParametricShapeBin(ParametricShapeBinPdf),
+    ParametricHist(ParametricHistPdf),
 }
 
 impl Pdf {
@@ -305,11 +671,16 @@ impl Pdf {
             Self::Chebychev(p) => p.eval_unnorm_and_grad(x, params, grad_out),
             Self::Laurent(p) => p.eval_unnorm_and_grad(x, params, grad_out),
             Self::Dijet(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::BifurGauss(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::Uniform(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::Gamma(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::Poisson(p) => p.eval_unnorm_and_grad(x, params, grad_out),
             Self::Generic(p) => p.eval_unnorm_and_grad(x, params, grad_out),
             Self::Hist(p) => p.eval_unnorm(x),
             Self::Add(p) => p.eval_unnorm_and_grad(x, params, grad_out),
             Self::Prod(p) => p.eval_unnorm_and_grad(x, params, grad_out),
             Self::ParametricShapeBin(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::ParametricHist(p) => p.eval_unnorm_and_grad(x, params, grad_out),
         }
     }
 
@@ -343,11 +714,16 @@ impl Pdf {
             Self::Chebychev(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
             Self::Laurent(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
             Self::Dijet(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::BifurGauss(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::Uniform(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::Gamma(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::Poisson(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
             Self::Generic(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
             Self::Hist(p) => p.integral(domain),
             Self::Add(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
             Self::Prod(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
             Self::ParametricShapeBin(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::ParametricHist(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
         }
     }
 
@@ -384,6 +760,7 @@ impl Pdf {
             Self::Add(p) => p.eval_norm_and_grad(x, domain, params, grad_out),
             Self::Prod(p) => p.eval_norm_and_grad(x, domain, params, grad_out),
             Self::ParametricShapeBin(p) => p.eval_norm_and_grad(x, domain, params, grad_out),
+            Self::ParametricHist(p) => p.eval_norm_and_grad(x, domain, params, grad_out),
             _ => self.eval_leaf_norm_and_grad(x, domain, params, grad_out),
         }
     }
@@ -541,6 +918,9 @@ impl Pdf {
             Self::ParametricShapeBin(p) => {
                 p.eval_log_norm_batch(columns, domain, params, weights, grad_out)
             }
+            Self::ParametricHist(p) => {
+                p.eval_log_norm_batch(columns, domain, params, weights, grad_out)
+            }
             _ => {
                 let n_events = validate_batch_columns(columns, weights)?;
                 if n_events == 0 {
@@ -629,6 +1009,9 @@ impl Pdf {
         if let Self::Add(add) = self {
             return add.bin_integrals_and_grad(edges, params);
         }
+        if let Self::ParametricHist(ph) = self {
+            return ph.bin_integrals_and_grad(edges, params);
+        }
 
         let obs = self.observables();
         if obs.len() != 1 {
@@ -693,7 +1076,9 @@ impl Pdf {
         match self {
             Self::Add(p) => p.sample(domain, params, n, rng),
             Self::Prod(p) => p.sample(domain, params, n, rng),
+            Self::Uniform(p) => p.sample(domain, n, rng),
             Self::ParametricShapeBin(p) => p.sample(domain, params, n, rng),
+            Self::ParametricHist(p) => p.sample(domain, params, n, rng),
             _ => {
                 let obs = self.observables();
                 if obs.len() != 1 {
@@ -727,10 +1112,13 @@ impl Pdf {
         }
         match self {
             Self::Gaussian(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
+            Self::BifurGauss(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
+            Self::Uniform(p) => p.sample_1d(lo, hi, n, rng),
             Self::BreitWigner(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
             Self::Exponential(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
             Self::PowerLaw(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
             Self::Hist(p) => p.sample_1d(lo, hi, n, rng),
+            Self::ParametricHist(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
             _ => {
                 let oi = self.primary_1d_obs()?;
                 let max_obs = cond_x.len().max(oi + 1);
@@ -764,7 +1152,16 @@ impl Pdf {
             Self::Chebychev(p) => Ok(p.obs_idx),
             Self::Laurent(p) => Ok(p.obs_idx),
             Self::Dijet(p) => Ok(p.obs_idx),
+            Self::BifurGauss(p) => Ok(p.obs_idx),
+            Self::Uniform(p) => p
+                .obs_indices
+                .first()
+                .copied()
+                .ok_or_else(|| "Uniform has no observable indices".to_string()),
+            Self::Gamma(p) => Ok(p.obs_idx),
+            Self::Poisson(p) => Ok(p.obs_idx),
             Self::Hist(p) => Ok(p.obs_idx),
+            Self::ParametricHist(p) => Ok(p.obs_idx),
             Self::Generic(p) => {
                 for b in &p.bindings {
                     if let GenericArg::Obs(oi) = b {
@@ -787,6 +1184,9 @@ impl Pdf {
     pub(crate) fn sampling_hints(&self, cond_x: &[f64], params: &[f64]) -> Vec<f64> {
         match self {
             Self::Gaussian(p) => p.hints(cond_x, params),
+            Self::BifurGauss(p) => p.hints(cond_x, params),
+            Self::Gamma(p) => p.hints(cond_x, params),
+            Self::Poisson(p) => p.hints(cond_x, params),
             Self::CrystalBall(p) => p.hints(cond_x, params),
             Self::DoubleCrystalBall(p) => p.hints(cond_x, params),
             Self::Voigtian(p) => p.hints(cond_x, params),
@@ -798,6 +1198,7 @@ impl Pdf {
                 vec![mu - 4.0 * w, mu - w, mu, mu + w, mu + 4.0 * w]
             }
             Self::Hist(p) => p.breakpoints_at(p.obs_idx),
+            Self::ParametricHist(p) => p.bin_edges.clone(),
             Self::ParametricShapeBin(p) => p.bin_edges.clone(),
             Self::Add(p) => p
                 .pdfs
@@ -866,6 +1267,34 @@ impl Pdf {
                 let mu = p.mean.eval_at(cond_x, params);
                 let s = p.sigma.eval_at(cond_x, params).abs();
                 if mu.is_finite() && s.is_finite() && s > 0.0 {
+                    out.push((mu, s));
+                }
+            }
+            Self::BifurGauss(p) if p.obs_idx == obs_idx => {
+                let mu = p.mean.eval_at(cond_x, params);
+                let sl = p.sigma_l.eval_at(cond_x, params).abs();
+                let sr = p.sigma_r.eval_at(cond_x, params).abs();
+                let s = sl.min(sr);
+                if mu.is_finite() && s.is_finite() && s > 0.0 {
+                    out.push((mu, s));
+                }
+            }
+            Self::Gamma(p) if p.obs_idx == obs_idx => {
+                let gamma = p.gamma.eval_at(cond_x, params);
+                let beta = p.beta.eval_at(cond_x, params).abs();
+                let mu = p.mu.eval_at(cond_x, params);
+                if gamma.is_finite() && gamma > 0.0 && beta.is_finite() && beta > 0.0 && mu.is_finite() {
+                    let mode = mu + (gamma - 1.0).max(0.0) * beta;
+                    let s = beta * gamma.sqrt();
+                    if mode.is_finite() && s.is_finite() && s > 0.0 {
+                        out.push((mode, s));
+                    }
+                }
+            }
+            Self::Poisson(p) if p.obs_idx == obs_idx => {
+                let mu = p.mean.eval_at(cond_x, params);
+                if mu.is_finite() && mu >= 0.0 {
+                    let s = mu.sqrt().max(1.0);
                     out.push((mu, s));
                 }
             }
@@ -960,6 +1389,9 @@ impl Pdf {
             Self::Hist(p) => {
                 out.extend(p.features_at(obs_idx));
             }
+            Self::ParametricHist(p) => {
+                out.extend(p.features_at(obs_idx, cond_x, params));
+            }
             Self::Generic(p) => {
                 let (feats, _) = p.features_and_breakpoints_at(obs_idx, cond_x, domain, params);
                 out.extend(feats);
@@ -1034,7 +1466,29 @@ impl Pdf {
                 out.push(0.0);
                 out.push(m0);
             }
+            Self::BifurGauss(p) if p.obs_idx == obs_idx => {
+                out.push(p.mean.eval_at(cond_x, params));
+            }
+            Self::Gamma(p) if p.obs_idx == obs_idx => {
+                out.push(p.mu.eval_at(cond_x, params));
+            }
+            Self::Poisson(p) if p.obs_idx == obs_idx && !p.no_rounding => {
+                if let Some(&(lo, hi)) = domain.get(obs_idx) {
+                    if lo.is_finite() && hi.is_finite() && hi > lo {
+                        let k0 = lo.max(0.0).ceil() as i64;
+                        let k1 = hi.floor() as i64;
+                        if k1 >= k0 && (k1 - k0) <= 256 {
+                            for k in k0..=k1 {
+                                out.push(k as f64);
+                            }
+                        }
+                    }
+                }
+            }
             Self::Hist(p) => {
+                out.extend(p.breakpoints_at(obs_idx));
+            }
+            Self::ParametricHist(p) => {
                 out.extend(p.breakpoints_at(obs_idx));
             }
             Self::ParametricShapeBin(p) => {
@@ -1110,6 +1564,59 @@ impl Pdf {
         out
     }
 
+    /// Whether this PDF's normalization integral $Z(\theta)$ is independent of per-event
+    /// coordinates `x` and satisfies `eval_norm(x) == eval_unnorm(x) / integral(domain)`.
+    pub fn has_constant_norm(&self, domain_len: usize) -> bool {
+        match self {
+            Self::Add(_) | Self::ParametricShapeBin(_) => false,
+            Self::Prod(p) => p.factors.iter().all(|f| {
+                f.conditional_obs.is_none() && f.pdf.has_constant_norm(domain_len)
+            }),
+            Self::Generic(p) => p.bindings.iter().all(|b| match b {
+                GenericArg::Obs(oi) => *oi < domain_len,
+                GenericArg::Param(r) => !r.uses_obs(),
+            }),
+            Self::Hist(_) | Self::Uniform(_) => true,
+            Self::ParametricHist(p) => p.bin_yields.iter().all(|r| !r.uses_obs()),
+            Self::Gaussian(p) => !p.mean.uses_obs() && !p.sigma.uses_obs(),
+            Self::BifurGauss(p) => {
+                !p.mean.uses_obs() && !p.sigma_l.uses_obs() && !p.sigma_r.uses_obs()
+            }
+            Self::Gamma(p) => !p.gamma.uses_obs() && !p.beta.uses_obs() && !p.mu.uses_obs(),
+            Self::Poisson(p) => !p.mean.uses_obs(),
+            Self::CrystalBall(p) => {
+                !p.mean.uses_obs()
+                    && !p.sigma.uses_obs()
+                    && !p.alpha.uses_obs()
+                    && !p.n.uses_obs()
+            }
+            Self::DoubleCrystalBall(p) => {
+                !p.mean.uses_obs()
+                    && !p.sigma.uses_obs()
+                    && !p.alpha_l.uses_obs()
+                    && !p.n_l.uses_obs()
+                    && !p.alpha_r.uses_obs()
+                    && !p.n_r.uses_obs()
+            }
+            Self::Voigtian(p) => {
+                !p.mean.uses_obs() && !p.width.uses_obs() && !p.sigma.uses_obs()
+            }
+            Self::BreitWigner(p) => !p.mean.uses_obs() && !p.width.uses_obs(),
+            Self::Landau(p) => !p.mpv.uses_obs() && !p.sigma.uses_obs(),
+            Self::Argus(p) => !p.m0.uses_obs() && !p.c.uses_obs() && !p.p.uses_obs(),
+            Self::Exponential(p) => !p.lambda.uses_obs(),
+            Self::SumExp(p) => p
+                .terms
+                .iter()
+                .all(|(c, l)| !c.uses_obs() && !l.uses_obs()),
+            Self::PowerLaw(p) => !p.alpha.uses_obs(),
+            Self::Bernstein(p) => p.coeffs.iter().all(|r| !r.uses_obs()),
+            Self::Chebychev(p) => p.coeffs.iter().all(|r| !r.uses_obs()),
+            Self::Laurent(p) => p.coeffs.iter().all(|r| !r.uses_obs()),
+            Self::Dijet(p) => p.params.iter().all(|r| !r.uses_obs()),
+        }
+    }
+
     pub(crate) fn collect_params(&self, out: &mut Vec<usize>) {
         match self {
             Self::Gaussian(p) => p.collect_params(out),
@@ -1126,11 +1633,16 @@ impl Pdf {
             Self::Chebychev(p) => p.collect_params(out),
             Self::Laurent(p) => p.collect_params(out),
             Self::Dijet(p) => p.collect_params(out),
+            Self::BifurGauss(p) => p.collect_params(out),
+            Self::Uniform(_) => {}
+            Self::Gamma(p) => p.collect_params(out),
+            Self::Poisson(p) => p.collect_params(out),
             Self::Generic(p) => p.collect_params(out),
             Self::Hist(_) => {}
             Self::Add(p) => p.collect_params(out),
             Self::Prod(p) => p.collect_params(out),
             Self::ParametricShapeBin(p) => p.collect_params(out),
+            Self::ParametricHist(p) => p.collect_params(out),
         }
     }
 
@@ -1150,11 +1662,16 @@ impl Pdf {
             Self::Chebychev(p) => p.collect_obs(out),
             Self::Laurent(p) => p.collect_obs(out),
             Self::Dijet(p) => p.collect_obs(out),
+            Self::BifurGauss(p) => p.collect_obs(out),
+            Self::Uniform(p) => p.collect_obs(out),
+            Self::Gamma(p) => p.collect_obs(out),
+            Self::Poisson(p) => p.collect_obs(out),
             Self::Generic(p) => p.collect_obs(out),
             Self::Hist(p) => out.push(p.obs_idx),
             Self::Add(p) => p.collect_obs(out),
             Self::Prod(p) => p.collect_obs(out),
             Self::ParametricShapeBin(p) => p.collect_obs(out),
+            Self::ParametricHist(p) => p.collect_obs(out),
         }
     }
 }

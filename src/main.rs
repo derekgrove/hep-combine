@@ -3194,33 +3194,7 @@ fn parse_wave3_fixes(
 
 /// Human-readable PDF variant tag for `inspect-workspace --json`.
 fn pdf_kind_tag(pdf: &combine_fit::workspace::RooPdfDef) -> &str {
-    use combine_fit::workspace::RooPdfDef;
-    match pdf {
-        RooPdfDef::Gaussian { .. } => "RooGaussian",
-        RooPdfDef::Exponential { .. } => "RooExponential",
-        RooPdfDef::Chebychev { .. } => "RooChebychev",
-        RooPdfDef::Bernstein { .. } => "RooBernstein",
-        RooPdfDef::Polynomial { .. } => "RooPolynomial",
-        RooPdfDef::CrystalBall { .. } => "RooCrystalBall",
-        RooPdfDef::DoubleCrystalBall { .. } => "RooDoubleCrystalBall",
-        RooPdfDef::Voigtian { .. } => "RooVoigtian",
-        RooPdfDef::BreitWigner { .. } => "RooBreitWigner",
-        RooPdfDef::Landau { .. } => "RooLandau",
-        RooPdfDef::Argus { .. } => "RooArgusBG",
-        RooPdfDef::PowerLaw { .. } => "PowerLaw",
-        RooPdfDef::Laurent { .. } => "Laurent",
-        RooPdfDef::Dijet { .. } => "Dijet",
-        RooPdfDef::SumExp { .. } => "SumExp",
-        RooPdfDef::GenericPdf { .. } => "RooGenericPdf",
-        RooPdfDef::HistPdf { .. } => "RooHistPdf",
-        RooPdfDef::ParametricShapeBinPdf { .. } => "RooParametricShapeBinPdf",
-        RooPdfDef::AddPdf { .. } => "RooAddPdf",
-        RooPdfDef::ProdPdf { .. } => "RooProdPdf",
-        RooPdfDef::ExtendPdf { .. } => "RooExtendPdf",
-        RooPdfDef::Simultaneous { .. } => "RooSimultaneous",
-        RooPdfDef::MultiPdf { .. } => "RooMultiPdf",
-        RooPdfDef::Unsupported { class_name, .. } => class_name.as_str(),
-    }
+    pdf.kind_tag()
 }
 
 /// `combine-fit inspect-workspace <FILE> [--ws NAME] [--export-hs3 OUT.json] [--json]`

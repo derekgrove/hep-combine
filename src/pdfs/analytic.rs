@@ -3,10 +3,12 @@
 
 use std::f64::consts::PI;
 
+use statrs::function::gamma::{digamma, gamma_lr, gamma_ur, ln_gamma};
+
 use super::special::{
     adaptive_integrate_vec, erf_diff, erf_inv, exp_integral_and_deriv, faddeeva_and_deriv,
-    gauss_legendre_32, landau_pdf_and_deriv, landau_pdf_deriv_cdf, QuadConfig, INV_SQRT_2,
-    SQRT_2PI, SQRT_PI, SQRT_PI_OVER_2,
+    gauss_legendre_32, graded_mesh_edges_params, landau_pdf_and_deriv, landau_pdf_deriv_cdf,
+    QuadConfig, INV_SQRT_2, SQRT_2PI, SQRT_PI, SQRT_PI_OVER_2,
 };
 use super::ParamRef;
 use crate::fit::Rng;
@@ -2120,5 +2122,695 @@ impl Dijet {
         for p in &self.params {
             p.collect_obs(out);
         }
+    }
+}
+
+// ============================================================================
+// 15. BifurGauss (RooBifurGauss)
+// ============================================================================
+
+/// Asymmetric bifurcated Gaussian PDF (`RooBifurGauss`):
+/// $$g(x; \mu, \sigma_L, \sigma_R) = \begin{cases}
+///   \exp\!\bigl(-\tfrac{1}{2}((x - \mu)/\sigma_L)^2\bigr), & x < \mu, \\
+///   \exp\!\bigl(-\tfrac{1}{2}((x - \mu)/\sigma_R)^2\bigr), & x \ge \mu.
+/// \end{cases}$$
+#[derive(Debug, Clone, PartialEq)]
+pub struct BifurGauss {
+    pub obs_idx: usize,
+    pub mean: ParamRef,
+    pub sigma_l: ParamRef,
+    pub sigma_r: ParamRef,
+}
+
+impl BifurGauss {
+    pub fn eval_unnorm_and_grad(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> f64 {
+        let xv = obs_val(x, self.obs_idx);
+        let mu = self.mean.eval_at(x, params);
+        let sl = self.sigma_l.eval_at(x, params);
+        let sr = self.sigma_r.eval_at(x, params);
+        if !xv.is_finite()
+            || !mu.is_finite()
+            || !sl.is_finite()
+            || !sr.is_finite()
+            || sl <= 0.0
+            || sr <= 0.0
+        {
+            return 0.0;
+        }
+        if xv < mu {
+            let inv_s = 1.0 / sl;
+            let t = (xv - mu) * inv_s;
+            let val = (-0.5 * t * t).exp();
+            if !grad_out.is_empty() && val > 0.0 {
+                self.mean.accum_grad_at(x, params, val * t * inv_s, grad_out);
+                self.sigma_l
+                    .accum_grad_at(x, params, val * t * t * inv_s, grad_out);
+            }
+            val
+        } else {
+            let inv_s = 1.0 / sr;
+            let t = (xv - mu) * inv_s;
+            let val = (-0.5 * t * t).exp();
+            if !grad_out.is_empty() && val > 0.0 {
+                self.mean.accum_grad_at(x, params, val * t * inv_s, grad_out);
+                self.sigma_r
+                    .accum_grad_at(x, params, val * t * t * inv_s, grad_out);
+            }
+            val
+        }
+    }
+
+    pub fn integral_and_grad_at(
+        &self,
+        cond_x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        let (lo, hi) = domain_1d(domain, self.obs_idx)?;
+        let mu = self.mean.eval_at(cond_x, params);
+        let sl = self.sigma_l.eval_at(cond_x, params);
+        let sr = self.sigma_r.eval_at(cond_x, params);
+        if !sl.is_finite() || sl <= 0.0 || !sr.is_finite() || sr <= 0.0 {
+            return Err(format!(
+                "BifurGauss sigma_l/sigma_r must be > 0, got ({sl}, {sr})"
+            ));
+        }
+        if !mu.is_finite() {
+            return Err(format!("BifurGauss mean is non-finite: {mu}"));
+        }
+
+        let mut z = 0.0_f64;
+        let mut dsl = 0.0_f64;
+        let mut dsr = 0.0_f64;
+
+        if lo < mu {
+            let inv_sl = 1.0 / sl;
+            let hi_l = hi.min(mu);
+            let ta = (lo - mu) * inv_sl;
+            let tb = (hi_l - mu) * inv_sl;
+            let il = sl * SQRT_PI_OVER_2 * erf_diff(ta * INV_SQRT_2, tb * INV_SQRT_2);
+            z += il;
+            if !grad_out.is_empty() {
+                let ga = (-0.5 * ta * ta).exp();
+                let gb = (-0.5 * tb * tb).exp();
+                dsl = il * inv_sl + ta * ga - tb * gb;
+            }
+        }
+        if hi > mu {
+            let inv_sr = 1.0 / sr;
+            let lo_r = lo.max(mu);
+            let ta = (lo_r - mu) * inv_sr;
+            let tb = (hi - mu) * inv_sr;
+            let ir = sr * SQRT_PI_OVER_2 * erf_diff(ta * INV_SQRT_2, tb * INV_SQRT_2);
+            z += ir;
+            if !grad_out.is_empty() {
+                let ga = (-0.5 * ta * ta).exp();
+                let gb = (-0.5 * tb * tb).exp();
+                dsr = ir * inv_sr + ta * ga - tb * gb;
+            }
+        }
+
+        if !grad_out.is_empty() {
+            let g_at = |xv: f64| -> f64 {
+                let s = if xv < mu { sl } else { sr };
+                let t = (xv - mu) / s;
+                (-0.5 * t * t).exp()
+            };
+            // Leibniz boundary terms at x = mu cancel identically since g_L(mu) = g_R(mu) = 1.
+            let dmu = g_at(lo) - g_at(hi);
+            self.mean.accum_grad_at(cond_x, params, dmu, grad_out);
+            self.sigma_l.accum_grad_at(cond_x, params, dsl, grad_out);
+            self.sigma_r.accum_grad_at(cond_x, params, dsr, grad_out);
+        }
+        Ok(z)
+    }
+
+    pub fn sample_1d(
+        &self,
+        cond_x: &[f64],
+        lo: f64,
+        hi: f64,
+        params: &[f64],
+        n: usize,
+        rng: &mut Rng,
+    ) -> Result<Vec<f64>, String> {
+        let mu = self.mean.eval_at(cond_x, params);
+        let sl = self.sigma_l.eval_at(cond_x, params);
+        let sr = self.sigma_r.eval_at(cond_x, params);
+        if !mu.is_finite() || !sl.is_finite() || sl <= 0.0 || !sr.is_finite() || sr <= 0.0 {
+            return Err(format!(
+                "invalid BifurGauss parameters mu={mu}, sigma_l={sl}, sigma_r={sr}"
+            ));
+        }
+        let il = if lo < mu {
+            let ta = (lo - mu) / sl;
+            let tb = (hi.min(mu) - mu) / sl;
+            sl * SQRT_PI_OVER_2 * erf_diff(ta * INV_SQRT_2, tb * INV_SQRT_2)
+        } else {
+            0.0
+        };
+        let ir = if hi > mu {
+            let ta = (lo.max(mu) - mu) / sr;
+            let tb = (hi - mu) / sr;
+            sr * SQRT_PI_OVER_2 * erf_diff(ta * INV_SQRT_2, tb * INV_SQRT_2)
+        } else {
+            0.0
+        };
+        let total = il + ir;
+        if !(total > 0.0 && total.is_finite()) {
+            return Err(format!(
+                "BifurGauss has zero probability mass on [{lo}, {hi}]"
+            ));
+        }
+        let p_left = il / total;
+        let g_left = Gaussian {
+            obs_idx: self.obs_idx,
+            mean: ParamRef::Const(mu),
+            sigma: ParamRef::Const(sl),
+        };
+        let g_right = Gaussian {
+            obs_idx: self.obs_idx,
+            mean: ParamRef::Const(mu),
+            sigma: ParamRef::Const(sr),
+        };
+        let mut n_left = 0usize;
+        for _ in 0..n {
+            if rng.uniform() < p_left {
+                n_left += 1;
+            }
+        }
+        let n_right = n - n_left;
+        let mut left_draws = if n_left > 0 {
+            g_left.sample_1d(&[], lo, hi.min(mu), &[], n_left, rng)?
+        } else {
+            Vec::new()
+        };
+        let mut right_draws = if n_right > 0 {
+            g_right.sample_1d(&[], lo.max(mu), hi, &[], n_right, rng)?
+        } else {
+            Vec::new()
+        };
+        // Interleave deterministically by drawing a random Fisher-Yates shuffle.
+        left_draws.append(&mut right_draws);
+        for i in (1..left_draws.len()).rev() {
+            let j = (rng.uniform() * ((i + 1) as f64)) as usize;
+            let j = j.min(i);
+            left_draws.swap(i, j);
+        }
+        Ok(left_draws)
+    }
+
+    pub fn collect_params(&self, out: &mut Vec<usize>) {
+        self.mean.collect_params(out);
+        self.sigma_l.collect_params(out);
+        self.sigma_r.collect_params(out);
+    }
+
+    pub fn collect_obs(&self, out: &mut Vec<usize>) {
+        out.push(self.obs_idx);
+        self.mean.collect_obs(out);
+        self.sigma_l.collect_obs(out);
+        self.sigma_r.collect_obs(out);
+    }
+
+    pub fn hints(&self, cond_x: &[f64], params: &[f64]) -> Vec<f64> {
+        let mu = self.mean.eval_at(cond_x, params);
+        let sl = self.sigma_l.eval_at(cond_x, params).abs();
+        let sr = self.sigma_r.eval_at(cond_x, params).abs();
+        vec![mu - 3.0 * sl, mu - sl, mu, mu + sr, mu + 3.0 * sr]
+    }
+}
+
+// ============================================================================
+// 16. Uniform (RooUniform)
+// ============================================================================
+
+/// Flat normalized uniform PDF (`RooUniform`) over one or more observables.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Uniform {
+    pub obs_indices: Vec<usize>,
+}
+
+impl Uniform {
+    /// Convenience constructor for a 1D uniform PDF on `obs_idx`.
+    pub fn new_1d(obs_idx: usize) -> Self {
+        Self {
+            obs_indices: vec![obs_idx],
+        }
+    }
+
+    pub fn eval_unnorm_and_grad(&self, x: &[f64], _params: &[f64], _grad_out: &mut [f64]) -> f64 {
+        for &oi in &self.obs_indices {
+            if !obs_val(x, oi).is_finite() {
+                return 0.0;
+            }
+        }
+        1.0
+    }
+
+    pub fn integral_and_grad_at(
+        &self,
+        _cond_x: &[f64],
+        domain: &[(f64, f64)],
+        _params: &[f64],
+        _grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        let mut vol = 1.0_f64;
+        for &oi in &self.obs_indices {
+            let (lo, hi) = domain_1d(domain, oi)?;
+            vol *= hi - lo;
+        }
+        Ok(vol)
+    }
+
+    pub fn sample(
+        &self,
+        domain: &[(f64, f64)],
+        n: usize,
+        rng: &mut Rng,
+    ) -> Result<Vec<Vec<f64>>, String> {
+        let mut out = vec![vec![0.0; n]; domain.len()];
+        for &oi in &self.obs_indices {
+            let (lo, hi) = domain_1d(domain, oi)?;
+            let span = hi - lo;
+            for slot in &mut out[oi] {
+                *slot = lo + rng.uniform() * span;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn sample_1d(&self, lo: f64, hi: f64, n: usize, rng: &mut Rng) -> Result<Vec<f64>, String> {
+        if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+            return Err(format!("invalid Uniform sampling interval [{lo}, {hi}]"));
+        }
+        let span = hi - lo;
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push(lo + rng.uniform() * span);
+        }
+        Ok(out)
+    }
+
+    pub fn collect_obs(&self, out: &mut Vec<usize>) {
+        out.extend_from_slice(&self.obs_indices);
+    }
+}
+
+// ============================================================================
+// 17. Gamma (RooGamma)
+// ============================================================================
+
+/// Shifted Gamma PDF (`RooGamma`, matching `TMath::GammaDist(x, gamma, mu, beta)`):
+/// $$g(x; \gamma, \beta, \mu) = \frac{(x - \mu)^{\gamma - 1} \exp\!\bigl(-(x - \mu)/\beta\bigr)}{\beta^{\gamma}\,\Gamma(\gamma)},
+///   \qquad x > \mu,\; \gamma > 0,\; \beta > 0.$$
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gamma {
+    pub obs_idx: usize,
+    /// Shape parameter $\gamma > 0$.
+    pub gamma: ParamRef,
+    /// Scale parameter $\beta > 0$.
+    pub beta: ParamRef,
+    /// Location / shift parameter $\mu$.
+    pub mu: ParamRef,
+}
+
+#[inline]
+fn gamma_density_raw(x: f64, gamma: f64, beta: f64, mu: f64) -> f64 {
+    let y = x - mu;
+    if y < 0.0 {
+        return 0.0;
+    }
+    if y == 0.0 {
+        return if (gamma - 1.0).abs() == 0.0 {
+            1.0 / beta
+        } else {
+            0.0
+        };
+    }
+    let u = y / beta;
+    let log_u = u.ln();
+    let val = ((gamma - 1.0) * log_u - u - ln_gamma(gamma)).exp() / beta;
+    if val.is_finite() {
+        val
+    } else {
+        0.0
+    }
+}
+
+impl Gamma {
+    pub fn eval_unnorm_and_grad(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> f64 {
+        let xv = obs_val(x, self.obs_idx);
+        let gamma = self.gamma.eval_at(x, params);
+        let beta = self.beta.eval_at(x, params);
+        let mu = self.mu.eval_at(x, params);
+        if !xv.is_finite()
+            || !gamma.is_finite()
+            || !beta.is_finite()
+            || !mu.is_finite()
+            || gamma <= 0.0
+            || beta <= 0.0
+        {
+            return 0.0;
+        }
+        let y = xv - mu;
+        if y <= 0.0 {
+            if y == 0.0 && gamma == 1.0 {
+                let val = 1.0 / beta;
+                if !grad_out.is_empty() {
+                    self.beta
+                        .accum_grad_at(x, params, -val / beta, grad_out);
+                }
+                return val;
+            }
+            return 0.0;
+        }
+        let u = y / beta;
+        let ln_u = u.ln();
+        let val = ((gamma - 1.0) * ln_u - u - ln_gamma(gamma)).exp() / beta;
+        if !val.is_finite() {
+            return 0.0;
+        }
+        if !grad_out.is_empty() && val > 0.0 {
+            let d_gamma = val * (ln_u - digamma(gamma));
+            let d_beta = val * (u - gamma) / beta;
+            let d_mu = val * (1.0 / beta - (gamma - 1.0) / y);
+            self.gamma.accum_grad_at(x, params, d_gamma, grad_out);
+            self.beta.accum_grad_at(x, params, d_beta, grad_out);
+            self.mu.accum_grad_at(x, params, d_mu, grad_out);
+        }
+        val
+    }
+
+    pub fn integral_and_grad_at(
+        &self,
+        cond_x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        let (lo, hi) = domain_1d(domain, self.obs_idx)?;
+        let gamma = self.gamma.eval_at(cond_x, params);
+        let beta = self.beta.eval_at(cond_x, params);
+        let mu = self.mu.eval_at(cond_x, params);
+        if !gamma.is_finite() || gamma <= 0.0 {
+            return Err(format!("Gamma shape gamma must be > 0, got {gamma}"));
+        }
+        if !beta.is_finite() || beta <= 0.0 {
+            return Err(format!("Gamma scale beta must be > 0, got {beta}"));
+        }
+        if !mu.is_finite() {
+            return Err(format!("Gamma shift mu is non-finite: {mu}"));
+        }
+
+        let a = lo.max(mu);
+        let b = hi;
+        if b <= a {
+            return Ok(0.0);
+        }
+        let ua = ((a - mu) / beta).max(0.0);
+        let ub = (b - mu) / beta;
+        let z = if ub <= 0.0 {
+            0.0
+        } else if ua <= 0.0 {
+            gamma_lr(gamma, ub).max(0.0)
+        } else if ua > gamma {
+            (gamma_ur(gamma, ua) - gamma_ur(gamma, ub)).max(0.0)
+        } else {
+            (gamma_lr(gamma, ub) - gamma_lr(gamma, ua)).max(0.0)
+        };
+
+        if !grad_out.is_empty() {
+            let ga = if lo > mu {
+                gamma_density_raw(a, gamma, beta, mu)
+            } else {
+                0.0
+            };
+            let gb = gamma_density_raw(b, gamma, beta, mu);
+            let d_mu = ga - gb;
+            let d_beta = (if lo > mu { (a - mu) * ga / beta } else { 0.0 })
+                - (b - mu) * gb / beta;
+            self.mu.accum_grad_at(cond_x, params, d_mu, grad_out);
+            self.beta.accum_grad_at(cond_x, params, d_beta, grad_out);
+
+            if !matches!(self.gamma, ParamRef::Const(_) | ParamRef::Obs(_)) {
+                let u_cap = gamma + 40.0 * gamma.sqrt().max(1.0) + 60.0;
+                let ub_eff = ub.min(u_cap);
+                let d_gamma = if ub_eff > ua {
+                    // Use power substitution u = t^p near 0 when gamma < 1.5 so integrand is smooth.
+                    let p = if ua < 1e-3 && gamma < 1.5 {
+                        (2.0 / gamma).max(1.0)
+                    } else {
+                        1.0
+                    };
+                    let ta = ua.powf(1.0 / p);
+                    let tb = ub_eff.powf(1.0 / p);
+                    let u_mode = (gamma - 1.0).max(0.0);
+                    let t_mode = u_mode.powf(1.0 / p);
+                    let t_scale = (gamma.sqrt().max(0.25)
+                        / (p * u_mode.max(1e-2).powf(1.0 - 1.0 / p)))
+                    .max(1e-6 * (tb - ta));
+                    let edges = graded_mesh_edges_params(
+                        ta,
+                        tb,
+                        16,
+                        &[(t_mode, t_scale)],
+                        &[],
+                        0.5,
+                        10.0,
+                        1.5,
+                    );
+                    let psi_g = digamma(gamma);
+                    let lg_g = ln_gamma(gamma);
+                    let cfg = QuadConfig {
+                        rtol: 1e-10,
+                        atol: 1e-14,
+                        max_depth: 16,
+                    };
+                    let (dg, _) = adaptive_integrate_vec(ta, tb, 0, cfg, &edges, |t, _| {
+                        if t <= 0.0 {
+                            return 0.0;
+                        }
+                        let u = if p == 1.0 { t } else { t.powf(p) };
+                        let ln_u = p * t.ln();
+                        let jac = if p == 1.0 { 1.0 } else { p * t.powf(p - 1.0) };
+                        let log_pdf = (gamma - 1.0) * ln_u - u - lg_g;
+                        if log_pdf < -740.0 {
+                            0.0
+                        } else {
+                            log_pdf.exp() * (ln_u - psi_g) * jac
+                        }
+                    })?;
+                    dg
+                } else {
+                    0.0
+                };
+                self.gamma.accum_grad_at(cond_x, params, d_gamma, grad_out);
+            }
+        }
+        Ok(z)
+    }
+
+    pub fn collect_params(&self, out: &mut Vec<usize>) {
+        self.gamma.collect_params(out);
+        self.beta.collect_params(out);
+        self.mu.collect_params(out);
+    }
+
+    pub fn collect_obs(&self, out: &mut Vec<usize>) {
+        out.push(self.obs_idx);
+        self.gamma.collect_obs(out);
+        self.beta.collect_obs(out);
+        self.mu.collect_obs(out);
+    }
+
+    pub fn hints(&self, cond_x: &[f64], params: &[f64]) -> Vec<f64> {
+        let gamma = self.gamma.eval_at(cond_x, params);
+        let beta = self.beta.eval_at(cond_x, params).abs();
+        let mu = self.mu.eval_at(cond_x, params);
+        let mode = mu + (gamma - 1.0).max(0.0) * beta;
+        let sd = beta * gamma.max(1e-6).sqrt();
+        vec![mu, mode, mode + sd, mode + 3.0 * sd]
+    }
+}
+
+// ============================================================================
+// 18. Poisson (RooPoisson / SimplePoissonConstraint)
+// ============================================================================
+
+/// Poisson PDF (`RooPoisson`):
+/// $$g(x; \mu) = \frac{\mu^k e^{-\mu}}{\Gamma(k + 1)}, \qquad k = \begin{cases}
+///   x & \text{if } \text{no\_rounding}, \\
+///   \lfloor x \rfloor & \text{otherwise.}
+/// \end{cases}$$
+#[derive(Debug, Clone, PartialEq)]
+pub struct Poisson {
+    pub obs_idx: usize,
+    pub mean: ParamRef,
+    pub no_rounding: bool,
+    pub protect_negative: bool,
+}
+
+#[inline]
+fn poisson_pmf_and_dmu(k: f64, mu: f64) -> (f64, f64) {
+    if !k.is_finite() || !mu.is_finite() || k < 0.0 || mu < 0.0 {
+        return (0.0, 0.0);
+    }
+    if mu == 0.0 {
+        return if k == 0.0 {
+            (1.0, -1.0)
+        } else if (k - 1.0).abs() == 0.0 {
+            (0.0, 1.0)
+        } else {
+            (0.0, 0.0)
+        };
+    }
+    let log_p = k * mu.ln() - mu - ln_gamma(k + 1.0);
+    if log_p < -740.0 {
+        return (0.0, 0.0);
+    }
+    let val = log_p.exp();
+    (val, val * (k / mu - 1.0))
+}
+
+impl Poisson {
+    pub fn eval_unnorm_and_grad(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> f64 {
+        let xv = obs_val(x, self.obs_idx);
+        let mu = self.mean.eval_at(x, params);
+        if !xv.is_finite() || !mu.is_finite() {
+            return 0.0;
+        }
+        if mu < 0.0 && self.protect_negative {
+            return 0.0;
+        }
+        let k = if self.no_rounding { xv } else { xv.floor() };
+        if k < 0.0 || mu < 0.0 {
+            return 0.0;
+        }
+        let (val, dmu) = poisson_pmf_and_dmu(k, mu);
+        if !grad_out.is_empty() && dmu != 0.0 && dmu.is_finite() {
+            self.mean.accum_grad_at(x, params, dmu, grad_out);
+        }
+        val
+    }
+
+    pub fn integral_and_grad_at(
+        &self,
+        cond_x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        let (lo, hi) = domain_1d(domain, self.obs_idx)?;
+        let mu = self.mean.eval_at(cond_x, params);
+        if !mu.is_finite() || mu < 0.0 {
+            return Err(format!("Poisson mean must be finite >= 0, got {mu}"));
+        }
+        let a = lo.max(0.0);
+        let b = hi;
+        if b <= a {
+            return Ok(0.0);
+        }
+
+        if !self.no_rounding {
+            // Exact O(1) integral of piecewise-constant step function P(floor(x); mu) on [a, b].
+            let k0 = a.floor();
+            let k1 = b.floor();
+            let (z, dmu) = if k0 == k1 {
+                let (p, dp) = poisson_pmf_and_dmu(k0, mu);
+                let w = b - a;
+                (w * p, w * dp)
+            } else {
+                let w_l = (k0 + 1.0) - a;
+                let (p0, dp0) = poisson_pmf_and_dmu(k0, mu);
+                let mut sum_z = w_l * p0;
+                let mut sum_d = w_l * dp0;
+
+                if k1 >= k0 + 2.0 {
+                    let ka = k0 + 1.0;
+                    let kb = k1 - 1.0;
+                    let mid_z = if mu == 0.0 {
+                        0.0
+                    } else if ka == 0.0 {
+                        gamma_ur(kb + 1.0, mu)
+                    } else if ka > mu {
+                        (gamma_lr(ka, mu) - gamma_lr(kb + 1.0, mu)).max(0.0)
+                    } else {
+                        (gamma_ur(kb + 1.0, mu) - gamma_ur(ka, mu)).max(0.0)
+                    };
+                    // Exact telescoping derivative: d/dmu sum_{k=ka}^{kb} P(k; mu) = P(ka - 1; mu) - P(kb; mu).
+                    let mid_d = (if ka > 0.0 {
+                        poisson_pmf_and_dmu(ka - 1.0, mu).0
+                    } else {
+                        0.0
+                    }) - poisson_pmf_and_dmu(kb, mu).0;
+                    sum_z += mid_z;
+                    sum_d += mid_d;
+                }
+
+                let w_r = b - k1;
+                if w_r > 0.0 {
+                    let (p1, dp1) = poisson_pmf_and_dmu(k1, mu);
+                    sum_z += w_r * p1;
+                    sum_d += w_r * dp1;
+                }
+                (sum_z, sum_d)
+            };
+            if !grad_out.is_empty() && dmu != 0.0 && dmu.is_finite() {
+                self.mean.accum_grad_at(cond_x, params, dmu, grad_out);
+            }
+            return Ok(z);
+        }
+
+        // Continuous (no_rounding = true) integral via graded adaptive Gauss-Kronrod quadrature.
+        if mu == 0.0 {
+            return Ok(0.0);
+        }
+        let b_eff = b.min(mu + 40.0 * mu.sqrt().max(1.0) + 60.0);
+        if b_eff <= a {
+            return Ok(0.0);
+        }
+        let want_grad = !grad_out.is_empty();
+        let scale = mu.sqrt().max(1.0);
+        let edges = graded_mesh_edges_params(a, b_eff, 16, &[(mu, scale)], &[], 0.5, 10.0, 1.5);
+        let cfg = QuadConfig {
+            rtol: 1e-10,
+            atol: 1e-14,
+            max_depth: 16,
+        };
+        let (z, ext) = adaptive_integrate_vec(
+            a,
+            b_eff,
+            usize::from(want_grad),
+            cfg,
+            &edges,
+            |xv, out| {
+                let (v, dv) = poisson_pmf_and_dmu(xv, mu);
+                if want_grad {
+                    out[0] = dv;
+                }
+                v
+            },
+        )?;
+        if want_grad {
+            self.mean.accum_grad_at(cond_x, params, ext[0], grad_out);
+        }
+        Ok(z)
+    }
+
+    pub fn collect_params(&self, out: &mut Vec<usize>) {
+        self.mean.collect_params(out);
+    }
+
+    pub fn collect_obs(&self, out: &mut Vec<usize>) {
+        out.push(self.obs_idx);
+        self.mean.collect_obs(out);
+    }
+
+    pub fn hints(&self, cond_x: &[f64], params: &[f64]) -> Vec<f64> {
+        let mu = self.mean.eval_at(cond_x, params).max(0.0);
+        let s = mu.sqrt().max(1.0);
+        vec![(mu - 3.0 * s).max(0.0), (mu - s).max(0.0), mu, mu + s, mu + 3.0 * s]
     }
 }

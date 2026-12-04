@@ -21,6 +21,12 @@ pub const MAX_BINNING_BINS: usize = 1_000_000;
 /// Maximum allowed entry count decoded for a single `RooDataSet` / inline `TTree` (`EXT-06`).
 pub const MAX_DATASET_ENTRIES: usize = 50_000_000;
 
+/// Maximum allowed knot count decoded for a single `RooSpline1D` (`EXT-06`).
+pub const MAX_SPLINE_KNOTS: usize = 1_000_000;
+
+/// Maximum allowed vertical morph / component count decoded for a single template object (`EXT-06`).
+pub const MAX_MORPH_PARAMS: usize = 100_000;
+
 /// Validate an unsigned count against a hard cap and an optional payload-capacity hint before
 /// allocating or iterating (`EXT-06`).
 fn checked_count_usize(
@@ -295,10 +301,97 @@ pub enum RooPdfDef {
         /// Per-PDF effective parameter counts stored in `RooMultiPdf::corr` (`RooConstVar`s).
         per_pdf_corrections: Vec<f64>,
     },
+    /// RooFit `RooBifurGauss`: asymmetric bifurcated Gaussian PDF or constraint.
+    BifurGauss {
+        x: String,
+        mean: String,
+        sigma_l: String,
+        sigma_r: String,
+    },
+    /// RooFit `RooUniform`: flat normalized PDF over one or more observables.
+    Uniform {
+        observables: Vec<String>,
+    },
+    /// RooFit `RooGamma`: shifted Gamma PDF or constraint (`TMath::GammaDist`).
+    Gamma {
+        x: String,
+        gamma: String,
+        beta: String,
+        mu: String,
+    },
+    /// RooFit `RooPoisson` (and Combine `SimplePoissonConstraint`): Poisson observable PDF or constraint.
+    Poisson {
+        x: String,
+        mean: String,
+        no_rounding: bool,
+        protect_negative: bool,
+    },
+    /// CMS Combine `RooParametricHist`: bin-parameterized histogram PDF with optional vertical morphs.
+    ParametricHist {
+        x: String,
+        /// Ordered per-bin yield parameter/formula names (`pars`, length == `n_bins`).
+        pars: Vec<String>,
+        /// Strictly increasing bin edges (`bins`, length == `n_bins + 1`).
+        bin_edges: Vec<f64>,
+        /// Optional vertical morphing nuisance parameter names (`_coeffList`).
+        morph_coeffs: Vec<String>,
+        /// Smooth transition half-width (`_smoothRegion`).
+        smooth_region: f64,
+        /// Per-bin `(up - down)` morph arrays (`morph_diffs[bin][m]`) when `_hasMorphs` is true.
+        morph_diffs: Vec<Vec<f64>>,
+        /// Per-bin `(up + down - 2*nom)` morph arrays (`morph_sums[bin][m]`) when `_hasMorphs` is true.
+        morph_sums: Vec<Vec<f64>>,
+    },
+    /// RooFit `RooRealSumPdf`: weighted sum of arbitrary `RooAbsReal` functions (binned templates,
+    /// `CMSHistErrorPropagator`, `CMSHistFunc`, `CMSHistFuncWrapper`, `RooHistFunc`, or analytic funcs).
+    RealSumPdf {
+        funcs: Vec<String>,
+        coeffs: Vec<String>,
+        extended: bool,
+        do_floor: bool,
+    },
     Unsupported {
         class_name: String,
         servers: Vec<String>,
     },
+}
+
+impl RooPdfDef {
+    /// Human-readable canonical ROOT/Combine class tag for diagnostics and `inspect-workspace --json`.
+    pub fn kind_tag(&self) -> &str {
+        match self {
+            Self::Gaussian { .. } => "RooGaussian",
+            Self::Exponential { .. } => "RooExponential",
+            Self::Chebychev { .. } => "RooChebychev",
+            Self::Bernstein { .. } => "RooBernstein",
+            Self::Polynomial { .. } => "RooPolynomial",
+            Self::CrystalBall { .. } => "RooCrystalBall",
+            Self::DoubleCrystalBall { .. } => "RooDoubleCrystalBall",
+            Self::Voigtian { .. } => "RooVoigtian",
+            Self::BreitWigner { .. } => "RooBreitWigner",
+            Self::Landau { .. } => "RooLandau",
+            Self::Argus { .. } => "RooArgusBG",
+            Self::PowerLaw { .. } => "PowerLaw",
+            Self::Laurent { .. } => "Laurent",
+            Self::Dijet { .. } => "Dijet",
+            Self::SumExp { .. } => "SumExp",
+            Self::GenericPdf { .. } => "RooGenericPdf",
+            Self::HistPdf { .. } => "RooHistPdf",
+            Self::ParametricShapeBinPdf { .. } => "RooParametricShapeBinPdf",
+            Self::AddPdf { .. } => "RooAddPdf",
+            Self::ProdPdf { .. } => "RooProdPdf",
+            Self::ExtendPdf { .. } => "RooExtendPdf",
+            Self::Simultaneous { .. } => "RooSimultaneous",
+            Self::MultiPdf { .. } => "RooMultiPdf",
+            Self::BifurGauss { .. } => "RooBifurGauss",
+            Self::Uniform { .. } => "RooUniform",
+            Self::Gamma { .. } => "RooGamma",
+            Self::Poisson { .. } => "RooPoisson",
+            Self::ParametricHist { .. } => "RooParametricHist",
+            Self::RealSumPdf { .. } => "RooRealSumPdf",
+            Self::Unsupported { class_name, .. } => class_name.as_str(),
+        }
+    }
 }
 
 /// Decoded non-PDF `RooAbsReal` function node definition.
@@ -329,6 +422,63 @@ pub enum RooFuncDef {
         kappa_low: String,
         kappa_high: String,
         theta: String,
+    },
+    /// CMS Combine `RooSpline1D`: 1D smooth interpolation over `(xs, ys)` evaluated at `x`.
+    Spline1D {
+        x: String,
+        xs: Vec<f64>,
+        ys: Vec<f64>,
+        /// Interpolation algorithm (`"CSPLINE"`, `"LINEAR"`, `"AKIMA"`, `"PCHIP"`, `"POLYNOMIAL"`, ...).
+        interp_type: String,
+    },
+    /// RooFit `RooHistFunc`: histogram-backed real function over `RooDataHist`.
+    HistFunc {
+        observables: Vec<String>,
+        data_hist: String,
+        interpolation_order: i32,
+        cdf_boundaries: bool,
+    },
+    /// CMS Combine `CMSHistFunc`: binned template function with vertical morphing (`QuadLinear` /
+    /// `LogQuadLinear`) and per-bin MC-stat uncertainties (`binerrors_`).
+    CmsHistFunc {
+        x: String,
+        /// Strictly increasing bin edges (`bin_edges.len() == nominal.len() + 1`).
+        bin_edges: Vec<f64>,
+        /// Per-bin widths (`bin_widths.len() == nominal.len()`).
+        bin_widths: Vec<f64>,
+        /// Nominal template bin values (densities if `divide_by_width`, else raw counts).
+        nominal: Vec<f64>,
+        /// Per-bin MC-stat errors (`binerrors_`, same units as `nominal`).
+        bin_errors: Vec<f64>,
+        /// Ordered vertical morphing nuisance parameter names (`vmorphs_`).
+        vmorphs: Vec<String>,
+        /// Per-nuisance `(down, up)` variation templates matching `vmorphs`.
+        vmorph_templates: Vec<(Vec<f64>, Vec<f64>)>,
+        /// Vertical morphing mode (`0 = QuadLinear`, `1 = LogQuadLinear`).
+        vtype: i32,
+        /// Smooth transition half-width (`vsmooth_par_`, default `1.0`).
+        vsmooth_par: f64,
+        /// Whether stored bin values & errors are already divided by bin width (`divide_by_width_`).
+        divide_by_width: bool,
+    },
+    /// CMS Combine `CMSHistFuncWrapper`: process template wrapped with its share of MC-stat shifts
+    /// from a sibling `CMSHistErrorPropagator`.
+    CmsHistFuncWrapper {
+        x: String,
+        func: String,
+        err: String,
+        idx: usize,
+    },
+    /// CMS Combine `CMSHistErrorPropagator`: sums per-process `CMSHistFunc`s with coefficients and
+    /// applies Barlow-Beeston-lite or per-process MC-stat error propagation (`bintypes_`, `binpars_`).
+    CmsHistErrorPropagator {
+        x: String,
+        funcs: Vec<String>,
+        coeffs: Vec<String>,
+        binpars: Vec<String>,
+        /// Per-bin mode codes (`0 = none`, `1 = BB-lite Gaussian`, `2 = per-process Poisson`,
+        /// `3 = per-process Gaussian`, `4 = skip`).
+        bintypes: Vec<Vec<u32>>,
     },
     Unsupported {
         class_name: String,
@@ -523,8 +673,33 @@ pub fn extract_workspace<S: ByteSource>(
     let mut aux_consts: Vec<(String, f64)> = Vec::new();
     let mut aux_hists: Vec<&Object> = Vec::new();
 
-    for node in &owned {
+    // Traverse _allOwnedNodes plus any RooAbsArg::_ownedComponents (e.g. RooProduct
+    // Poisson multipliers owned by autoMCStats bin parameters in CMSHistErrorPropagator).
+    let mut seen_ptrs: HashSet<usize> = HashSet::with_capacity(owned.len());
+    let mut queue: Vec<&Object> = Vec::with_capacity(owned.len());
+    for node in owned {
+        let ptr = node as *const Object as usize;
+        if seen_ptrs.insert(ptr) {
+            queue.push(node);
+        }
+    }
+    let mut qi = 0;
+    while qi < queue.len() {
+        let node = queue[qi];
+        qi += 1;
         classify_node(r, node, &mut graph, &mut aux_consts, &mut aux_hists)?;
+        if let Some(oc_val) = node.get("_ownedComponents") {
+            if let Some(oc_set) = r.pointee(oc_val, "RooAbsArg::_ownedComponents")? {
+                if let Ok(children) = collection_objects(r, oc_set) {
+                    for child in children {
+                        let ptr = child as *const Object as usize;
+                        if seen_ptrs.insert(ptr) {
+                            queue.push(child);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // 3. Also scan all pointer-decoded objects in the buffer for any non-owned RooConstVars
@@ -624,7 +799,7 @@ fn classify_node<'r>(
     }
     if node.is("RooAbsReal") {
         let name = obj_name(node);
-        let func = extract_func(r, node, aux_consts)?;
+        let func = extract_func(r, node, aux_consts, aux_hists)?;
         if let RooFuncDef::Formula {
             ref expression,
             ref dependents,
@@ -967,6 +1142,32 @@ fn extract_pdf<'r>(
         });
     }
 
+    // Handle RooPoisson and subclasses (e.g. Combine's SimplePoissonConstraint).
+    if cls == "RooPoisson" || o.is("RooPoisson") {
+        return Ok(RooPdfDef::Poisson {
+            x: req_proxy_name(r, o, "x", aux_consts)?,
+            mean: req_proxy_name(r, o, "mean", aux_consts)?,
+            no_rounding: o.get_bool("_noRounding").unwrap_or(false),
+            protect_negative: o.get_bool("_protectNegative").unwrap_or(false),
+        });
+    }
+
+    // Handle RooRealSumPdf and any subclasses.
+    if cls == "RooRealSumPdf" || o.is("RooRealSumPdf") {
+        let funcs = proxy_list_names(r, o, "_funcList", aux_consts)?;
+        let coeffs = proxy_list_names(r, o, "_coefList", aux_consts)?;
+        checked_count_usize(funcs.len(), MAX_MORPH_PARAMS, None, "RooRealSumPdf::_funcList")?;
+        checked_count_usize(coeffs.len(), MAX_MORPH_PARAMS, None, "RooRealSumPdf::_coefList")?;
+        let extended = o.get_bool("_extended").unwrap_or(false);
+        let do_floor = o.get_bool("_doFloor").unwrap_or(false);
+        return Ok(RooPdfDef::RealSumPdf {
+            funcs,
+            coeffs,
+            extended,
+            do_floor,
+        });
+    }
+
     match cls {
         "RooCBShape" => Ok(RooPdfDef::CrystalBall {
             x: req_proxy_name(r, o, "m", aux_consts)?,
@@ -1223,6 +1424,127 @@ fn extract_pdf<'r>(
                 per_pdf_corrections,
             })
         }
+        "RooBifurGauss" => Ok(RooPdfDef::BifurGauss {
+            x: req_proxy_name(r, o, "x", aux_consts)?,
+            mean: req_proxy_name(r, o, "mean", aux_consts)?,
+            sigma_l: req_proxy_name(r, o, "sigmaL", aux_consts)?,
+            sigma_r: req_proxy_name(r, o, "sigmaR", aux_consts)?,
+        }),
+        "RooUniform" => {
+            let mut observables = proxy_list_names(r, o, "x", aux_consts)?;
+            if observables.is_empty() {
+                if let Some(single) = opt_proxy_name(r, o, "x", aux_consts)? {
+                    observables.push(single);
+                }
+            }
+            checked_count_usize(
+                observables.len(),
+                MAX_MORPH_PARAMS,
+                None,
+                "RooUniform::x",
+            )?;
+            Ok(RooPdfDef::Uniform { observables })
+        }
+        "RooGamma" => Ok(RooPdfDef::Gamma {
+            x: req_proxy_name(r, o, "x", aux_consts)?,
+            gamma: req_proxy_name(r, o, "gamma", aux_consts)?,
+            beta: req_proxy_name(r, o, "beta", aux_consts)?,
+            mu: req_proxy_name(r, o, "mu", aux_consts)?,
+        }),
+        "RooParametricHist" => {
+            let x_obj = req_proxy_obj(r, o, "x")?;
+            let x = record_arg_name(x_obj, aux_consts);
+            let pars = proxy_list_names(r, o, "pars", aux_consts)?;
+            let n_bins_decl = match o.get_i64("N_bins") {
+                Some(raw) if raw >= 0 => {
+                    Some(checked_count(raw, MAX_BINNING_BINS, None, "RooParametricHist::N_bins")?)
+                }
+                Some(raw) => {
+                    return Err(format!(
+                        "RooParametricHist {} has negative N_bins {raw}",
+                        obj_name(o)
+                    ))
+                }
+                None => None,
+            };
+            checked_count_usize(pars.len(), MAX_BINNING_BINS, None, "RooParametricHist::pars")?;
+
+            let mut bin_edges = extract_f64_vec(
+                o.get("bins"),
+                MAX_BINNING_BINS + 1,
+                "RooParametricHist::bins",
+            )?;
+            if bin_edges.len() < 2 {
+                let widths = extract_f64_vec(
+                    o.get("widths"),
+                    MAX_BINNING_BINS,
+                    "RooParametricHist::widths",
+                )?;
+                if !widths.is_empty() {
+                    let lo = if x_obj.class == "RooRealVar" {
+                        extract_var(r, x_obj).map(|v| v.min).unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
+                    let mut acc = lo;
+                    bin_edges = Vec::with_capacity(widths.len() + 1);
+                    bin_edges.push(acc);
+                    for w in widths {
+                        acc += w;
+                        bin_edges.push(acc);
+                    }
+                } else if x_obj.class == "RooRealVar" {
+                    bin_edges = extract_var(r, x_obj)?
+                        .bins
+                        .as_ref()
+                        .map(RooBinning::checked_edges)
+                        .transpose()?
+                        .unwrap_or_default();
+                }
+            }
+            if let Some(nb) = n_bins_decl {
+                if nb > 0 && bin_edges.len() > nb + 1 {
+                    bin_edges.truncate(nb + 1);
+                }
+            }
+
+            let has_morphs = o.get_bool("_hasMorphs").unwrap_or(false);
+            let smooth_region = o.get_f64("_smoothRegion").unwrap_or(1.0);
+            let (morph_coeffs, morph_diffs, morph_sums) = if has_morphs {
+                let coeffs = proxy_list_names(r, o, "_coeffList", aux_consts)?;
+                checked_count_usize(
+                    coeffs.len(),
+                    MAX_MORPH_PARAMS,
+                    None,
+                    "RooParametricHist::_coeffList",
+                )?;
+                let diffs = extract_vec_vec_f64(
+                    o.get("_diffs"),
+                    MAX_BINNING_BINS,
+                    MAX_MORPH_PARAMS,
+                    "RooParametricHist::_diffs",
+                )?;
+                let sums = extract_vec_vec_f64(
+                    o.get("_sums"),
+                    MAX_BINNING_BINS,
+                    MAX_MORPH_PARAMS,
+                    "RooParametricHist::_sums",
+                )?;
+                (coeffs, diffs, sums)
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            };
+
+            Ok(RooPdfDef::ParametricHist {
+                x,
+                pars,
+                bin_edges,
+                morph_coeffs,
+                smooth_region,
+                morph_diffs,
+                morph_sums,
+            })
+        }
         _ => {
             let servers = extract_server_names(r, o, aux_consts)?;
             Ok(RooPdfDef::Unsupported {
@@ -1233,10 +1555,11 @@ fn extract_pdf<'r>(
     }
 }
 
-fn extract_func(
-    r: &Reader,
-    o: &Object,
+fn extract_func<'r>(
+    r: &'r Reader,
+    o: &'r Object,
     aux_consts: &mut Vec<(String, f64)>,
+    aux_hists: &mut Vec<&'r Object>,
 ) -> DecodeResult<RooFuncDef> {
     match o.class.as_str() {
         "RooConstVar" => Ok(RooFuncDef::Const(req_f64(o, "_value")?)),
@@ -1307,6 +1630,105 @@ fn extract_func(
             kappa_high: req_proxy_name(r, o, "kappaHigh_", aux_consts)?,
             theta: req_proxy_name(r, o, "theta_", aux_consts)?,
         }),
+        "RooSpline1D" => {
+            let x = req_proxy_name(r, o, "xvar_", aux_consts)?;
+            let xs = extract_f64_vec(o.get("x_"), MAX_SPLINE_KNOTS, "RooSpline1D::x_")?;
+            let ys = extract_f64_vec(o.get("y_"), MAX_SPLINE_KNOTS, "RooSpline1D::y_")?;
+            if xs.len() != ys.len() {
+                return Err(format!(
+                    "RooSpline1D {}: x_ length ({}) != y_ length ({})",
+                    obj_name(o),
+                    xs.len(),
+                    ys.len()
+                ));
+            }
+            let interp_type = o
+                .get_str("type_")
+                .filter(|s| !s.is_empty())
+                .unwrap_or("CSPLINE")
+                .to_string();
+            Ok(RooFuncDef::Spline1D {
+                x,
+                xs,
+                ys,
+                interp_type,
+            })
+        }
+        "RooHistFunc" => {
+            let mut observables = proxy_list_names(r, o, "_depList", aux_consts)?;
+            if observables.is_empty() {
+                observables = proxy_list_names(r, o, "_histObsList", aux_consts)?;
+            }
+            let data_hist = match o.get("_dataHist") {
+                Some(v) => match r.pointee(v, "RooHistFunc::_dataHist")? {
+                    Some(dh) => {
+                        aux_hists.push(dh);
+                        obj_name(dh)
+                    }
+                    None => String::new(),
+                },
+                None => String::new(),
+            };
+            let interpolation_order = o.get_i64("_intOrder").unwrap_or(0) as i32;
+            let cdf_boundaries = o.get_bool("_cdfBoundaries").unwrap_or(false);
+            Ok(RooFuncDef::HistFunc {
+                observables,
+                data_hist,
+                interpolation_order,
+                cdf_boundaries,
+            })
+        }
+        "CMSHistFunc" => extract_cms_hist_func(r, o, aux_consts),
+        "CMSHistFuncWrapper" => {
+            let x = req_proxy_name(r, o, "x_", aux_consts)?;
+            let func = req_proxy_name(r, o, "func_", aux_consts)?;
+            let err = req_proxy_name(r, o, "err_", aux_consts)?;
+            let idx_raw = o.get_i64("idx_").unwrap_or(0);
+            let idx = checked_count(
+                idx_raw,
+                MAX_MORPH_PARAMS,
+                None,
+                "CMSHistFuncWrapper::idx_",
+            )?;
+            Ok(RooFuncDef::CmsHistFuncWrapper { x, func, err, idx })
+        }
+        "CMSHistErrorPropagator" => {
+            let x = req_proxy_name(r, o, "x_", aux_consts)?;
+            let funcs = proxy_list_names(r, o, "funcs_", aux_consts)?;
+            let coeffs = proxy_list_names(r, o, "coeffs_", aux_consts)?;
+            let binpars = proxy_list_names(r, o, "binpars_", aux_consts)?;
+            checked_count_usize(
+                funcs.len(),
+                MAX_MORPH_PARAMS,
+                None,
+                "CMSHistErrorPropagator::funcs_",
+            )?;
+            checked_count_usize(
+                coeffs.len(),
+                MAX_MORPH_PARAMS,
+                None,
+                "CMSHistErrorPropagator::coeffs_",
+            )?;
+            checked_count_usize(
+                binpars.len(),
+                MAX_BINNING_BINS,
+                None,
+                "CMSHistErrorPropagator::binpars_",
+            )?;
+            let bintypes = extract_vec_vec_u32(
+                o.get("bintypes_"),
+                MAX_BINNING_BINS,
+                MAX_MORPH_PARAMS,
+                "CMSHistErrorPropagator::bintypes_",
+            )?;
+            Ok(RooFuncDef::CmsHistErrorPropagator {
+                x,
+                funcs,
+                coeffs,
+                binpars,
+                bintypes,
+            })
+        }
         _ => {
             let servers = extract_server_names(r, o, aux_consts)?;
             Ok(RooFuncDef::Unsupported {
@@ -1314,6 +1736,337 @@ fn extract_func(
                 servers,
             })
         }
+    }
+}
+
+/// Decoded CMS Combine `FastHisto` (inherits `FastTemplate`).
+struct DecodedFastHisto {
+    values: Vec<f64>,
+    bin_edges: Vec<f64>,
+    bin_widths: Vec<f64>,
+}
+
+fn extract_fast_template(
+    r: &Reader,
+    val: Option<&Value>,
+    context: &str,
+) -> DecodeResult<Vec<f64>> {
+    let Some(v) = val else {
+        return Ok(Vec::new());
+    };
+    let Some(obj) = r.pointee(v, context)? else {
+        return Ok(Vec::new());
+    };
+    let mut vals = extract_f64_vec(obj.get("values_"), MAX_BINNING_BINS, context)?;
+    if let Some(sz) = obj.get_i64("size_") {
+        let n = checked_count(sz, MAX_BINNING_BINS, None, context)?;
+        if vals.len() > n {
+            vals.truncate(n);
+        }
+    }
+    Ok(vals)
+}
+
+fn extract_fast_histo(
+    r: &Reader,
+    val: Option<&Value>,
+    context: &str,
+) -> DecodeResult<DecodedFastHisto> {
+    let Some(v) = val else {
+        return Ok(DecodedFastHisto {
+            values: Vec::new(),
+            bin_edges: Vec::new(),
+            bin_widths: Vec::new(),
+        });
+    };
+    let Some(obj) = r.pointee(v, context)? else {
+        return Ok(DecodedFastHisto {
+            values: Vec::new(),
+            bin_edges: Vec::new(),
+            bin_widths: Vec::new(),
+        });
+    };
+    let values = extract_fast_template(r, Some(v), context)?;
+    let bin_edges = extract_f64_vec(obj.get("binEdges_"), MAX_BINNING_BINS + 1, context)?;
+    let mut bin_widths = extract_f64_vec(obj.get("binWidths_"), MAX_BINNING_BINS, context)?;
+    if bin_widths.is_empty() && bin_edges.len() >= 2 {
+        bin_widths = bin_edges.windows(2).map(|w| w[1] - w[0]).collect();
+    }
+    Ok(DecodedFastHisto {
+        values,
+        bin_edges,
+        bin_widths,
+    })
+}
+
+fn apply_cms_rebin(
+    raw: &[f64],
+    raw_widths: &[f64],
+    rebin_scheme: &[u32],
+    rebin_widths: &[f64],
+) -> DecodeResult<Vec<f64>> {
+    let n_reb = rebin_widths.len();
+    let mut out = vec![0.0_f64; n_reb];
+    for (i, &dst_u32) in rebin_scheme.iter().enumerate() {
+        let dst = dst_u32 as usize;
+        if dst >= n_reb {
+            return Err(format!(
+                "CMSHistFunc::rebin_scheme_ index {dst} out of range (rebinned bins = {n_reb})"
+            ));
+        }
+        let val = raw.get(i).copied().unwrap_or(0.0);
+        let rw = raw_widths.get(i).copied().unwrap_or(1.0);
+        out[dst] += val * rw;
+    }
+    for (o, &w) in out.iter_mut().zip(rebin_widths.iter()) {
+        if w > 0.0 {
+            *o /= w;
+        }
+    }
+    Ok(out)
+}
+
+fn extract_cms_hist_func(
+    r: &Reader,
+    o: &Object,
+    aux_consts: &mut Vec<(String, f64)>,
+) -> DecodeResult<RooFuncDef> {
+    let x_obj = req_proxy_obj(r, o, "x_")?;
+    let x = record_arg_name(x_obj, aux_consts);
+    let vmorphs = proxy_list_names(r, o, "vmorphs_", aux_consts)?;
+    checked_count_usize(
+        vmorphs.len(),
+        MAX_MORPH_PARAMS,
+        None,
+        "CMSHistFunc::vmorphs_",
+    )?;
+
+    let cache = extract_fast_histo(r, o.get("cache_"), "CMSHistFunc::cache_")?;
+    let rebin_cache = extract_fast_histo(r, o.get("rebin_cache_"), "CMSHistFunc::rebin_cache_")?;
+    let bin_errors = extract_fast_template(r, o.get("binerrors_"), "CMSHistFunc::binerrors_")?;
+
+    let mut storage: Vec<Vec<f64>> = Vec::new();
+    if let Some(Value::Array(items)) = o.get("storage_") {
+        checked_count_usize(
+            items.len(),
+            MAX_MORPH_PARAMS.saturating_mul(2).saturating_add(1),
+            None,
+            "CMSHistFunc::storage_",
+        )?;
+        storage.reserve(items.len());
+        for item in items {
+            storage.push(extract_fast_template(
+                r,
+                Some(item),
+                "CMSHistFunc::storage_[i]",
+            )?);
+        }
+    }
+
+    let rebin = o.get_bool("rebin_").unwrap_or(false);
+    let rebin_scheme = extract_u32_vec(
+        o.get("rebin_scheme_"),
+        MAX_BINNING_BINS,
+        "CMSHistFunc::rebin_scheme_",
+    )?;
+    let vtype = o.get_i64("vtype_").unwrap_or(0) as i32;
+    let divide_by_width = o.get_bool("divide_by_width_").unwrap_or(true);
+    let vsmooth_par = o.get_f64("vsmooth_par_").unwrap_or(1.0);
+
+    let use_rebin = rebin
+        && !rebin_scheme.is_empty()
+        && rebin_cache.bin_edges.len() >= 2
+        && !rebin_cache.bin_widths.is_empty();
+
+    let (bin_edges, bin_widths) = if use_rebin {
+        (rebin_cache.bin_edges, rebin_cache.bin_widths)
+    } else if cache.bin_edges.len() >= 2 {
+        (cache.bin_edges.clone(), cache.bin_widths.clone())
+    } else if x_obj.class == "RooRealVar" {
+        let edges = extract_var(r, x_obj)?
+            .bins
+            .as_ref()
+            .map(RooBinning::checked_edges)
+            .transpose()?
+            .unwrap_or_default();
+        let widths = edges.windows(2).map(|w| w[1] - w[0]).collect();
+        (edges, widths)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    let raw_nominal = if !storage.is_empty() {
+        storage[0].clone()
+    } else {
+        cache.values
+    };
+    let nominal = if use_rebin {
+        apply_cms_rebin(&raw_nominal, &cache.bin_widths, &rebin_scheme, &bin_widths)?
+    } else {
+        raw_nominal
+    };
+
+    let mut vmorph_templates = Vec::with_capacity(vmorphs.len());
+    for k in 0..vmorphs.len() {
+        let idx_dn = 2 * k + 1;
+        let idx_up = 2 * k + 2;
+        if idx_up < storage.len() {
+            let (dn, up) = if use_rebin {
+                (
+                    apply_cms_rebin(
+                        &storage[idx_dn],
+                        &cache.bin_widths,
+                        &rebin_scheme,
+                        &bin_widths,
+                    )?,
+                    apply_cms_rebin(
+                        &storage[idx_up],
+                        &cache.bin_widths,
+                        &rebin_scheme,
+                        &bin_widths,
+                    )?,
+                )
+            } else {
+                (storage[idx_dn].clone(), storage[idx_up].clone())
+            };
+            vmorph_templates.push((dn, up));
+        } else {
+            vmorph_templates.push((nominal.clone(), nominal.clone()));
+        }
+    }
+
+    Ok(RooFuncDef::CmsHistFunc {
+        x,
+        bin_edges,
+        bin_widths,
+        nominal,
+        bin_errors,
+        vmorphs,
+        vmorph_templates,
+        vtype,
+        vsmooth_par,
+        divide_by_width,
+    })
+}
+
+fn extract_f64_vec(
+    val: Option<&Value>,
+    max_cap: usize,
+    context: &str,
+) -> DecodeResult<Vec<f64>> {
+    match val {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Doubles(v)) => {
+            checked_count_usize(v.len(), max_cap, None, context)?;
+            Ok(v.clone())
+        }
+        Some(Value::Array(items)) => {
+            checked_count_usize(items.len(), max_cap, None, context)?;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::Float(x) => out.push(*x),
+                    Value::Int(x) => out.push(*x as f64),
+                    Value::UInt(x) => out.push(*x as f64),
+                    other => {
+                        return Err(format!(
+                            "{context}: expected numeric element, got {}",
+                            other.kind_name()
+                        ))
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Some(other) => Err(format!(
+            "{context}: expected numeric array, got {}",
+            other.kind_name()
+        )),
+    }
+}
+
+fn extract_u32_vec(
+    val: Option<&Value>,
+    max_cap: usize,
+    context: &str,
+) -> DecodeResult<Vec<u32>> {
+    match val {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            checked_count_usize(items.len(), max_cap, None, context)?;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::UInt(x) => {
+                        let v = u32::try_from(*x)
+                            .map_err(|_| format!("{context}: u32 value {x} out of range"))?;
+                        out.push(v);
+                    }
+                    Value::Int(x) => {
+                        let v = u32::try_from(*x)
+                            .map_err(|_| format!("{context}: negative or out-of-range u32 {x}"))?;
+                        out.push(v);
+                    }
+                    other => {
+                        return Err(format!(
+                            "{context}: expected integer element, got {}",
+                            other.kind_name()
+                        ))
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Some(other) => Err(format!(
+            "{context}: expected integer array, got {}",
+            other.kind_name()
+        )),
+    }
+}
+
+fn extract_vec_vec_f64(
+    val: Option<&Value>,
+    max_outer: usize,
+    max_inner: usize,
+    context: &str,
+) -> DecodeResult<Vec<Vec<f64>>> {
+    match val {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(rows)) => {
+            checked_count_usize(rows.len(), max_outer, None, context)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                out.push(extract_f64_vec(Some(row), max_inner, context)?);
+            }
+            Ok(out)
+        }
+        Some(other) => Err(format!(
+            "{context}: expected nested float array, got {}",
+            other.kind_name()
+        )),
+    }
+}
+
+fn extract_vec_vec_u32(
+    val: Option<&Value>,
+    max_outer: usize,
+    max_inner: usize,
+    context: &str,
+) -> DecodeResult<Vec<Vec<u32>>> {
+    match val {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(rows)) => {
+            checked_count_usize(rows.len(), max_outer, None, context)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                out.push(extract_u32_vec(Some(row), max_inner, context)?);
+            }
+            Ok(out)
+        }
+        Some(other) => Err(format!(
+            "{context}: expected nested integer array, got {}",
+            other.kind_name()
+        )),
     }
 }
 

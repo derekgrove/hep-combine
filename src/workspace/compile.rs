@@ -13,10 +13,11 @@ use crate::parametric::{
     BinnedParametricData, ParamComponent, ParametricChannel, ParametricModel, UnbinnedDataset,
 };
 use crate::pdfs::{
-    AddMode, AddPdf, Argus, Bernstein, BreitWigner, Chebychev, CrystalBall, Dijet,
-    DoubleCrystalBall, Exponential, Gaussian, GenericArg, GenericPdf, HistInterpolation, HistPdf,
-    Landau, Laurent, ParamRef, ParametricShapeBinPdf, Pdf, PowerLaw, ProdFactor, ProdPdf, SumExp,
-    VarBinding, Voigtian,
+    AddMode, AddPdf, Argus, Bernstein, BifurGauss, BreitWigner, Chebychev, CrystalBall, Dijet,
+    DoubleCrystalBall, Exponential, Gamma, Gaussian, GenericArg, GenericPdf, HistInterpolation,
+    HistPdf, Landau, Laurent, ParamRef, ParametricHistPdf, ParametricShapeBinPdf, Pdf, Poisson,
+    PowerLaw, ProdFactor, ProdPdf, Spline1DCurve, SumExp, Uniform, VarBinding, VerticalMorphBin,
+    Voigtian,
 };
 use crate::workspace::declarative::load_workspace_any;
 use crate::workspace::graph::{
@@ -276,6 +277,8 @@ fn compile_workspace_inner(
     let top_physics = ctx.strip_top_constraints(&top_pdf_name, &top_obs_names)?;
     let mut poisson_constraints: Vec<PoissonConstraintSpec> = Vec::new();
     std::mem::swap(&mut poisson_constraints, &mut ctx.pending_poisson);
+    let mut gamma_aux_constraints: Vec<GammaAuxSpec> = Vec::new();
+    std::mem::swap(&mut gamma_aux_constraints, &mut ctx.pending_gamma_aux);
 
     match top_physics.as_slice() {
         [] => {
@@ -308,10 +311,14 @@ fn compile_workspace_inner(
         }
     }
 
-    // Drain any Poisson constraints discovered inside per-channel ProdPdfs as well.
+    // Drain any Poisson & Gamma constraints discovered inside per-channel ProdPdfs as well.
     poisson_constraints.append(&mut ctx.pending_poisson);
     for pc in poisson_constraints {
         ctx.add_poisson_constraint_channel(pc)?;
+    }
+    gamma_aux_constraints.append(&mut ctx.pending_gamma_aux);
+    for gc in gamma_aux_constraints {
+        ctx.add_gamma_aux_channel(gc)?;
     }
 
     ctx.finalize_pois()?;
@@ -424,11 +431,29 @@ fn looks_like_combine_datacard(text: &str) -> bool {
 // 3. Expression Lowering, Formula Rewriting & Asymmetric Log-Normal
 // =============================================================================
 
-/// Intermediate lowered expression AST with deduplicated parameter/observable bindings.
+/// A single binding slot inside a [`LoweredExpr`].
+#[derive(Debug, Clone, PartialEq)]
+enum LoweredBinding {
+    Param(usize),
+    Obs(usize),
+    SubRef(ParamRef),
+}
+
+impl LoweredBinding {
+    fn into_param_ref(self) -> ParamRef {
+        match self {
+            Self::Param(i) => ParamRef::Param(i),
+            Self::Obs(oi) => ParamRef::Obs(oi),
+            Self::SubRef(pr) => pr,
+        }
+    }
+}
+
+/// Intermediate lowered expression AST with deduplicated parameter/observable/sub-ref bindings.
 #[derive(Debug, Clone)]
 struct LoweredExpr {
     expr: Expr,
-    bindings: Vec<VarBinding>,
+    bindings: Vec<LoweredBinding>,
 }
 
 impl LoweredExpr {
@@ -442,14 +467,40 @@ impl LoweredExpr {
     fn param(idx: usize) -> Self {
         Self {
             expr: Expr::Arg(0),
-            bindings: vec![VarBinding::Param(idx)],
+            bindings: vec![LoweredBinding::Param(idx)],
         }
     }
 
     fn obs(oi: usize) -> Self {
         Self {
             expr: Expr::Arg(0),
-            bindings: vec![VarBinding::Obs(oi)],
+            bindings: vec![LoweredBinding::Obs(oi)],
+        }
+    }
+
+    fn from_param_ref(pr: ParamRef) -> Self {
+        match pr {
+            ParamRef::Const(v) => Self::constant(v),
+            ParamRef::Param(i) => Self::param(i),
+            ParamRef::Obs(oi) => Self::obs(oi),
+            ParamRef::Expr(e, idx) => Self {
+                expr: e,
+                bindings: idx.into_iter().map(LoweredBinding::Param).collect(),
+            },
+            ParamRef::MixedExpr(e, vb) => Self {
+                expr: e,
+                bindings: vb
+                    .into_iter()
+                    .map(|b| match b {
+                        VarBinding::Param(i) => LoweredBinding::Param(i),
+                        VarBinding::Obs(oi) => LoweredBinding::Obs(oi),
+                    })
+                    .collect(),
+            },
+            other => Self {
+                expr: Expr::Arg(0),
+                bindings: vec![LoweredBinding::SubRef(other)],
+            },
         }
     }
 
@@ -459,11 +510,8 @@ impl LoweredExpr {
             return ParamRef::Const(v);
         }
         if let Expr::Arg(k) = folded {
-            if let Some(&b) = self.bindings.get(k) {
-                return match b {
-                    VarBinding::Param(i) => ParamRef::Param(i),
-                    VarBinding::Obs(oi) => ParamRef::Obs(oi),
-                };
+            if let Some(b) = self.bindings.get(k) {
+                return b.clone().into_param_ref();
             }
         }
         // Compact unused bindings so ParamRef only carries referenced slots.
@@ -478,35 +526,49 @@ impl LoweredExpr {
         let mut remap = HashMap::with_capacity(used.len());
         let mut compact_bindings = Vec::with_capacity(used.len());
         for old_k in used {
-            if let Some(&b) = self.bindings.get(old_k) {
+            if let Some(b) = self.bindings.get(old_k) {
                 let new_k = compact_bindings.len();
                 remap.insert(old_k, new_k);
-                compact_bindings.push(b);
+                compact_bindings.push(b.clone());
             }
         }
         let remapped = remap_expr_args(folded, &remap);
         if let Expr::Arg(0) = remapped {
             if compact_bindings.len() == 1 {
-                return match compact_bindings[0] {
-                    VarBinding::Param(i) => ParamRef::Param(i),
-                    VarBinding::Obs(oi) => ParamRef::Obs(oi),
-                };
+                return compact_bindings.remove(0).into_param_ref();
             }
         }
-        let all_params = compact_bindings
+        if compact_bindings
             .iter()
-            .all(|b| matches!(b, VarBinding::Param(_)));
-        if all_params {
+            .all(|b| matches!(b, LoweredBinding::Param(_)))
+        {
             let indices = compact_bindings
                 .into_iter()
                 .filter_map(|b| match b {
-                    VarBinding::Param(i) => Some(i),
-                    VarBinding::Obs(_) => None,
+                    LoweredBinding::Param(i) => Some(i),
+                    _ => None,
                 })
                 .collect();
             ParamRef::Expr(remapped, indices)
+        } else if compact_bindings
+            .iter()
+            .all(|b| matches!(b, LoweredBinding::Param(_) | LoweredBinding::Obs(_)))
+        {
+            let vbs = compact_bindings
+                .into_iter()
+                .filter_map(|b| match b {
+                    LoweredBinding::Param(i) => Some(VarBinding::Param(i)),
+                    LoweredBinding::Obs(oi) => Some(VarBinding::Obs(oi)),
+                    LoweredBinding::SubRef(_) => None,
+                })
+                .collect();
+            ParamRef::MixedExpr(remapped, vbs)
         } else {
-            ParamRef::MixedExpr(remapped, compact_bindings)
+            let refs = compact_bindings
+                .into_iter()
+                .map(LoweredBinding::into_param_ref)
+                .collect();
+            ParamRef::CompositeExpr(remapped, refs)
         }
     }
 }
@@ -567,9 +629,9 @@ fn remap_expr_args(e: Expr, remap: &HashMap<usize, usize>) -> Expr {
 }
 
 /// Compose an outer [`Expr`] referencing `@0..@m` with lowered child expressions,
-/// deduplicating shared `VarBinding`s cleanly.
+/// deduplicating shared bindings cleanly.
 fn compose_expr(outer: Expr, children: Vec<LoweredExpr>) -> LoweredExpr {
-    let mut bindings: Vec<VarBinding> = Vec::new();
+    let mut bindings: Vec<LoweredBinding> = Vec::new();
     let mut remapped_children: Vec<Expr> = Vec::with_capacity(children.len());
 
     for child in children {
@@ -758,6 +820,7 @@ fn negate_param_ref(pr: ParamRef) -> ParamRef {
             ParamRef::MixedExpr(Expr::Neg(Box::new(Expr::Arg(0))), vec![VarBinding::Obs(oi)])
         }
         ParamRef::MixedExpr(e, b) => ParamRef::MixedExpr(fold_expr(Expr::Neg(Box::new(e))), b),
+        other => ParamRef::CompositeExpr(Expr::Neg(Box::new(Expr::Arg(0))), vec![other]),
     }
 }
 
@@ -1124,13 +1187,16 @@ fn select_top_pdf(
         roots
     };
 
-    // Prefer Simultaneous > non-empty ProdPdf > extended AddPdf > AddPdf > ExtendPdf > any supported.
+    // Prefer Simultaneous > non-empty ProdPdf > extended AddPdf/RealSumPdf > AddPdf/RealSumPdf > ExtendPdf > any supported.
     let priority = |name: &str| -> u8 {
         match graph.pdfs.get(name) {
             Some(RooPdfDef::Simultaneous { .. }) => 0,
             Some(RooPdfDef::ProdPdf { pdfs, .. }) if !pdfs.is_empty() => 1,
-            Some(RooPdfDef::AddPdf { extended: true, .. }) => 2,
-            Some(RooPdfDef::AddPdf { .. }) => 3,
+            Some(
+                RooPdfDef::AddPdf { extended: true, .. }
+                | RooPdfDef::RealSumPdf { extended: true, .. },
+            ) => 2,
+            Some(RooPdfDef::AddPdf { .. } | RooPdfDef::RealSumPdf { .. }) => 3,
             Some(RooPdfDef::ExtendPdf { .. }) => 4,
             Some(RooPdfDef::Unsupported { .. }) => 9,
             Some(_) => 5,
@@ -1156,6 +1222,11 @@ fn collect_child_pdf_names(def: &RooPdfDef, out: &mut HashSet<String>) {
         | RooPdfDef::MultiPdf { pdfs, .. } => {
             for p in pdfs {
                 out.insert(p.clone());
+            }
+        }
+        RooPdfDef::RealSumPdf { funcs, .. } => {
+            for f in funcs {
+                out.insert(f.clone());
             }
         }
         RooPdfDef::Simultaneous { channel_pdfs, .. } => {
@@ -1227,10 +1298,15 @@ fn select_dataset<'a>(
         }
     }
 
-    // Embedded HistPdf data_hists should not beat real observed datasets.
+    // Embedded HistPdf / HistFunc data_hists should not beat real observed datasets.
     let mut embedded_hists = HashSet::new();
     for pdf in graph.pdfs.values() {
         if let RooPdfDef::HistPdf { data_hist, .. } = pdf {
+            embedded_hists.insert(data_hist.as_str());
+        }
+    }
+    for func in graph.functions.values() {
+        if let RooFuncDef::HistFunc { data_hist, .. } = func {
             embedded_hists.insert(data_hist.as_str());
         }
     }
@@ -1320,7 +1396,11 @@ fn collect_pdf_obs_candidates(
         | RooPdfDef::Dijet { x, .. }
         | RooPdfDef::Bernstein { x, .. }
         | RooPdfDef::Chebychev { x, .. }
-        | RooPdfDef::Polynomial { x, .. } => {
+        | RooPdfDef::Polynomial { x, .. }
+        | RooPdfDef::BifurGauss { x, .. }
+        | RooPdfDef::Gamma { x, .. }
+        | RooPdfDef::Poisson { x, .. }
+        | RooPdfDef::ParametricHist { x, .. } => {
             obs.insert(x.clone());
         }
         RooPdfDef::GenericPdf { dependents, .. } => {
@@ -1330,7 +1410,7 @@ fn collect_pdf_obs_candidates(
                 }
             }
         }
-        RooPdfDef::HistPdf { observables, .. } => {
+        RooPdfDef::HistPdf { observables, .. } | RooPdfDef::Uniform { observables } => {
             for o in observables {
                 obs.insert(o.clone());
             }
@@ -1349,6 +1429,17 @@ fn collect_pdf_obs_candidates(
         | RooPdfDef::MultiPdf { pdfs, .. } => {
             for p in pdfs {
                 collect_pdf_obs_candidates(graph, p, obs, sim_cat, visited);
+            }
+        }
+        RooPdfDef::RealSumPdf { funcs, .. } => {
+            for f in funcs {
+                if graph.pdfs.contains_key(f) {
+                    collect_pdf_obs_candidates(graph, f, obs, sim_cat, visited);
+                } else {
+                    let all_vars: HashSet<String> = graph.variables.keys().cloned().collect();
+                    let mut vf = HashSet::new();
+                    collect_used_obs_in_real(graph, f, &all_vars, obs, &mut vf);
+                }
             }
         }
         RooPdfDef::Simultaneous {
@@ -1536,6 +1627,63 @@ fn collect_used_observables(
                 collect_used_observables(graph, p, candidate_obs, out, visited_pdfs, visited_funcs);
             }
         }
+        RooPdfDef::BifurGauss {
+            x,
+            mean,
+            sigma_l,
+            sigma_r,
+        } => {
+            for s in [x, mean, sigma_l, sigma_r] {
+                check_real(s, out, visited_funcs);
+            }
+        }
+        RooPdfDef::Uniform { observables } => {
+            for o in observables {
+                check_real(o, out, visited_funcs);
+            }
+        }
+        RooPdfDef::Gamma { x, gamma, beta, mu } => {
+            for s in [x, gamma, beta, mu] {
+                check_real(s, out, visited_funcs);
+            }
+        }
+        RooPdfDef::Poisson { x, mean, .. } => {
+            check_real(x, out, visited_funcs);
+            check_real(mean, out, visited_funcs);
+        }
+        RooPdfDef::ParametricHist {
+            x,
+            pars,
+            morph_coeffs,
+            ..
+        } => {
+            check_real(x, out, visited_funcs);
+            for p in pars {
+                check_real(p, out, visited_funcs);
+            }
+            for m in morph_coeffs {
+                check_real(m, out, visited_funcs);
+            }
+        }
+        RooPdfDef::RealSumPdf { funcs, coeffs, .. } => {
+            for c in coeffs {
+                check_real(c, out, visited_funcs);
+            }
+            for f in funcs {
+                if graph.pdfs.contains_key(f) {
+                    collect_used_observables(
+                        graph,
+                        f,
+                        candidate_obs,
+                        out,
+                        visited_pdfs,
+                        visited_funcs,
+                    );
+                } else {
+                    check_real(f, out, visited_funcs);
+                }
+            }
+        }
         RooPdfDef::Unsupported { servers, .. } => {
             for s in servers {
                 if candidate_obs.contains(s) {
@@ -1605,6 +1753,37 @@ fn collect_used_obs_in_real(
                     collect_used_obs_in_real(graph, d, candidate_obs, out, visited);
                 }
             }
+            RooFuncDef::Spline1D { x, .. } => {
+                collect_used_obs_in_real(graph, x, candidate_obs, out, visited);
+            }
+            RooFuncDef::HistFunc { observables, .. } => {
+                for o in observables {
+                    collect_used_obs_in_real(graph, o, candidate_obs, out, visited);
+                }
+            }
+            RooFuncDef::CmsHistFunc { x, vmorphs, .. } => {
+                collect_used_obs_in_real(graph, x, candidate_obs, out, visited);
+                for m in vmorphs {
+                    collect_used_obs_in_real(graph, m, candidate_obs, out, visited);
+                }
+            }
+            RooFuncDef::CmsHistFuncWrapper { x, func, err, .. } => {
+                for d in [x, func, err] {
+                    collect_used_obs_in_real(graph, d, candidate_obs, out, visited);
+                }
+            }
+            RooFuncDef::CmsHistErrorPropagator {
+                x,
+                funcs,
+                coeffs,
+                binpars,
+                ..
+            } => {
+                collect_used_obs_in_real(graph, x, candidate_obs, out, visited);
+                for d in funcs.iter().chain(coeffs.iter()).chain(binpars.iter()) {
+                    collect_used_obs_in_real(graph, d, candidate_obs, out, visited);
+                }
+            }
             RooFuncDef::Unsupported { servers, .. } => {
                 for s in servers {
                     if candidate_obs.contains(s) {
@@ -1632,6 +1811,16 @@ struct PoissonConstraintSpec {
 }
 
 #[derive(Debug, Clone)]
+struct GammaAuxSpec {
+    name: String,
+    obs_val: f64,
+    domain: (f64, f64),
+    gamma: ParamRef,
+    beta: ParamRef,
+    mu: ParamRef,
+}
+
+#[derive(Debug, Clone)]
 struct ChannelObsContext {
     obs_map: HashMap<String, usize>,
     obs_bounds: Vec<(f64, f64)>,
@@ -1654,6 +1843,8 @@ struct LowerCtx<'a> {
     originally_constant: HashSet<usize>,
     /// Poisson auxiliary constraints lowered as 1-bin `BinnedParametric` channels.
     pending_poisson: Vec<PoissonConstraintSpec>,
+    /// General `RooGamma` auxiliary constraints lowered as 1-event `Unbinned` channels.
+    pending_gamma_aux: Vec<GammaAuxSpec>,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -1740,6 +1931,7 @@ impl<'a> LowerCtx<'a> {
             extracted_constraints: HashSet::new(),
             originally_constant: HashSet::new(),
             pending_poisson: Vec::new(),
+            pending_gamma_aux: Vec::new(),
         })
     }
 
@@ -1850,6 +2042,16 @@ impl<'a> LowerCtx<'a> {
                         vals.push(self.eval_const_ref(d, visiting)?);
                     }
                     Ok(expr.eval_value(&vals))
+                }
+                RooFuncDef::Spline1D {
+                    x,
+                    xs,
+                    ys,
+                    interp_type,
+                } => {
+                    let xv = self.eval_const_ref(x, visiting)?;
+                    let curve = Spline1DCurve::new(xs, ys, interp_type)?;
+                    Ok(curve.eval(xv))
                 }
                 RooFuncDef::Unsupported { class_name, .. } => Err(format!(
                     "unsupported RooFit function '{name}' of C++ class '{class_name}'"
@@ -2068,6 +2270,67 @@ impl<'a> LowerCtx<'a> {
                     vec![exponent],
                 ))
             }
+            RooFuncDef::Spline1D {
+                x,
+                xs,
+                ys,
+                interp_type,
+            } => {
+                let curve = Spline1DCurve::new(xs, ys, interp_type)
+                    .map_err(|e| format!("RooSpline1D '{name}': {e}"))?;
+                let arg = self.resolve_to_expr(x, obs_ctx, visiting)?.into_param_ref();
+                if let ParamRef::Const(xv) = arg {
+                    Ok(LoweredExpr::constant(curve.eval(xv)))
+                } else {
+                    Ok(LoweredExpr::from_param_ref(ParamRef::Spline1D(
+                        Box::new(curve),
+                        Box::new(arg),
+                    )))
+                }
+            }
+            RooFuncDef::HistFunc {
+                observables,
+                data_hist,
+                ..
+            } => {
+                if observables.len() != 1 {
+                    return Err(format!(
+                        "RooHistFunc '{name}' has {} observables; only 1D scalar HistFunc is supported",
+                        observables.len()
+                    ));
+                }
+                let dh = self.graph.datahist(data_hist).ok_or_else(|| {
+                    format!("RooHistFunc '{name}' references missing RooDataHist '{data_hist}'")
+                })?;
+                let edges = dh.bin_edges.first().ok_or_else(|| {
+                    format!("RooHistFunc '{name}' RooDataHist '{data_hist}' has no bin edges")
+                })?;
+                let x_expr = self.resolve_to_expr(&observables[0], obs_ctx, visiting)?;
+                if let Expr::Number(xv) = x_expr.expr {
+                    let val = lookup_hist_bin_value(edges, &dh.weights, xv);
+                    return Ok(LoweredExpr::constant(val));
+                }
+                if dh.weights.is_empty() || edges.len() != dh.weights.len() + 1 {
+                    return Err(format!(
+                        "RooHistFunc '{name}' has inconsistent bin_edges ({}) / weights ({})",
+                        edges.len(),
+                        dh.weights.len()
+                    ));
+                }
+                if dh.weights.len() > 128 {
+                    return Err(format!(
+                        "scalar RooHistFunc '{name}' has {} bins (> 128); wrap large histograms inside RooRealSumPdf or RooHistPdf",
+                        dh.weights.len()
+                    ));
+                }
+                let tree = build_piecewise_const_expr(edges, &dh.weights);
+                Ok(compose_expr(tree, vec![x_expr]))
+            }
+            RooFuncDef::CmsHistFunc { .. }
+            | RooFuncDef::CmsHistFuncWrapper { .. }
+            | RooFuncDef::CmsHistErrorPropagator { .. } => Err(format!(
+                "binned template function '{name}' must be used inside a RooRealSumPdf"
+            )),
             RooFuncDef::Unsupported {
                 class_name,
                 servers,
@@ -2214,12 +2477,30 @@ impl<'a> LowerCtx<'a> {
             RooPdfDef::ProdPdf { pdfs, .. } => {
                 pdfs.is_empty() || pdfs.iter().all(|p| self.is_constraint_pdf(p, physics_obs))
             }
-            RooPdfDef::Gaussian { x, mean, .. } => {
+            RooPdfDef::Gaussian { x, mean, .. } | RooPdfDef::BifurGauss { x, mean, .. } => {
                 let x_is_gobs = self.global_obs.contains(x) || self.is_constant_symbol(x);
                 let m_is_gobs = self.global_obs.contains(mean) || self.is_constant_symbol(mean);
                 let x_is_nuis = self.declared_nuisances.contains(x);
                 let m_is_nuis = self.declared_nuisances.contains(mean);
                 x_is_gobs || m_is_gobs || x_is_nuis || m_is_nuis
+            }
+            RooPdfDef::Poisson { x, mean, .. } => {
+                let x_is_gobs = self.global_obs.contains(x) || self.is_constant_symbol(x);
+                let m_is_gobs = self.global_obs.contains(mean) || self.is_constant_symbol(mean);
+                let x_is_nuis = self.declared_nuisances.contains(x);
+                let m_is_nuis = self.declared_nuisances.contains(mean);
+                x_is_gobs || m_is_gobs || x_is_nuis || m_is_nuis
+            }
+            RooPdfDef::Gamma { x, gamma, beta, mu } => {
+                [x, gamma, beta, mu].iter().any(|s| {
+                    self.global_obs.contains(s.as_str())
+                        || self.declared_nuisances.contains(s.as_str())
+                        || self.is_constant_symbol(s)
+                })
+            }
+            RooPdfDef::Uniform { observables } => {
+                !observables.is_empty()
+                    && observables.iter().all(|o| self.vars.contains_key(o))
             }
             RooPdfDef::GenericPdf {
                 formula,
@@ -2312,8 +2593,202 @@ impl<'a> LowerCtx<'a> {
                         ParamRef::Obs(_) | ParamRef::MixedExpr(_, _) => Err(format!(
                             "constraint '{pdf_name}' unexpectedly references an observable"
                         )),
+                        _ => Err(format!(
+                            "Gaussian constraint '{pdf_name}' with composite non-formula expression is not supported"
+                        )),
                     }
                 }
+            }
+            RooPdfDef::BifurGauss {
+                x,
+                mean,
+                sigma_l,
+                sigma_r,
+            } => {
+                let mut v = Vec::new();
+                let sl = self.eval_const_ref(sigma_l, &mut v)?;
+                let sr = self.eval_const_ref(sigma_r, &mut v)?;
+                if !sl.is_finite() || sl <= 0.0 || !sr.is_finite() || sr <= 0.0 {
+                    return Err(format!(
+                        "BifurGauss constraint '{pdf_name}' has invalid widths ({sl}, {sr})"
+                    ));
+                }
+                let x_is_gobs = self.global_obs.contains(x)
+                    || (self.is_constant_symbol(x) && !self.is_constant_symbol(mean));
+                let (param_side, center_side, sigma_down, sigma_up) = if x_is_gobs {
+                    // x = gobs, mean = theta => (theta < gobs) <=> (x > mean) => sigmaR applies on downward excursion!
+                    (mean.as_str(), x.as_str(), sr, sl)
+                } else {
+                    // x = theta, mean = gobs => (theta < gobs) <=> (x < mean) => sigmaL applies on downward excursion!
+                    (x.as_str(), mean.as_str(), sl, sr)
+                };
+                let mut vc = Vec::new();
+                let center_val = self.eval_const_ref(center_side, &mut vc)?;
+                if let Some(pvar) = self.vars.get(param_side) {
+                    if pvar.constant && !self.is_poi_name(param_side) {
+                        return Ok(());
+                    }
+                    let idx = self.ensure_param(param_side)?;
+                    self.model
+                        .add_asym_gaussian_constraint(idx, center_val, sigma_down, sigma_up)?;
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "BifurGauss constraint '{pdf_name}' expects parameter variable '{param_side}'"
+                    ))
+                }
+            }
+            RooPdfDef::Uniform { observables } => {
+                // Flat prior over parameters: register each free variable with its workspace bounds.
+                for name in observables {
+                    if let Some(v) = self.vars.get(name) {
+                        if !v.constant || self.is_poi_name(name) {
+                            let _ = self.ensure_param(name)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            RooPdfDef::Poisson { x, mean, .. } => {
+                let x_is_const = self.global_obs.contains(x) || self.is_constant_symbol(x);
+                let (obs_side, mean_side) = if x_is_const {
+                    (x.as_str(), mean.as_str())
+                } else if self.global_obs.contains(mean) || self.is_constant_symbol(mean) {
+                    (mean.as_str(), x.as_str())
+                } else {
+                    (x.as_str(), mean.as_str())
+                };
+                let mut v = Vec::new();
+                let obs_n = self.eval_const_ref(obs_side, &mut v)?;
+                if !obs_n.is_finite() || obs_n < 0.0 {
+                    return Err(format!(
+                        "Poisson constraint '{pdf_name}' has invalid observed count {obs_n}"
+                    ));
+                }
+                let empty_obs = ChannelObsContext {
+                    obs_map: HashMap::new(),
+                    obs_bounds: Vec::new(),
+                };
+                let yield_ref = self.resolve_param_ref(mean_side, &empty_obs, &mut v)?;
+                if matches!(yield_ref, ParamRef::Const(_)) {
+                    // Constant mean contributes a constant NLL offset only.
+                    return Ok(());
+                }
+                self.pending_poisson.push(PoissonConstraintSpec {
+                    name: format!("__constraint_poisson_{pdf_name}"),
+                    yield_ref,
+                    observed_n: obs_n,
+                });
+                Ok(())
+            }
+            RooPdfDef::Gamma { x, gamma, beta, mu } => {
+                let empty_obs = ChannelObsContext {
+                    obs_map: HashMap::new(),
+                    obs_bounds: Vec::new(),
+                };
+                let mut v = Vec::new();
+                let x_expr = self.resolve_to_expr(x, &empty_obs, &mut v)?;
+                let g_expr = self.resolve_to_expr(gamma, &empty_obs, &mut v)?;
+                let b_expr = self.resolve_to_expr(beta, &empty_obs, &mut v)?;
+                let m_expr = self.resolve_to_expr(mu, &empty_obs, &mut v)?;
+
+                let x_c = match &x_expr.expr {
+                    Expr::Number(val) => Some(*val),
+                    _ => None,
+                };
+                let g_c = match &g_expr.expr {
+                    Expr::Number(val) => Some(*val),
+                    _ => None,
+                };
+                let b_c = match &b_expr.expr {
+                    Expr::Number(val) => Some(*val),
+                    _ => None,
+                };
+                let m_c = match &m_expr.expr {
+                    Expr::Number(val) => Some(*val),
+                    _ => None,
+                };
+
+                // All constant -> constant NLL offset.
+                if x_c.is_some() && g_c.is_some() && b_c.is_some() && m_c.is_some() {
+                    return Ok(());
+                }
+
+                // Pattern 1 (Combine gmN / Gamma(theta; gamma >= 1, beta_const, mu_const)):
+                // -ln f(theta) = (x(theta) - mu)/beta - (gamma - 1)*ln((x(theta) - mu)/beta) + const.
+                if let (None, Some(gv), Some(bv), Some(mv)) = (x_c, g_c, b_c, m_c) {
+                    if gv >= 1.0 && bv > 0.0 {
+                        let shifted = compose_expr(
+                            Expr::Binary(
+                                '/',
+                                Box::new(Expr::Binary(
+                                    '-',
+                                    Box::new(Expr::Arg(0)),
+                                    Box::new(Expr::Number(mv)),
+                                )),
+                                Box::new(Expr::Number(bv)),
+                            ),
+                            vec![x_expr],
+                        );
+                        self.pending_poisson.push(PoissonConstraintSpec {
+                            name: format!("__constraint_gamma_{pdf_name}"),
+                            yield_ref: shifted.into_param_ref(),
+                            observed_n: gv - 1.0,
+                        });
+                        return Ok(());
+                    }
+                }
+
+                // Pattern 2 (Gamma(x_gobs; gamma_const, beta(theta), mu_const)):
+                // -ln f(theta) = (x0 - mu)/beta(theta) - gamma*ln((x0 - mu)/beta(theta)) + const.
+                if let (Some(xv), Some(gv), None, Some(mv)) = (x_c, g_c, b_c, m_c) {
+                    if xv > mv && gv > 0.0 {
+                        let ratio = compose_expr(
+                            Expr::Binary(
+                                '/',
+                                Box::new(Expr::Number(xv - mv)),
+                                Box::new(Expr::Arg(0)),
+                            ),
+                            vec![b_expr],
+                        );
+                        self.pending_poisson.push(PoissonConstraintSpec {
+                            name: format!("__constraint_gamma_{pdf_name}"),
+                            yield_ref: ratio.into_param_ref(),
+                            observed_n: gv,
+                        });
+                        return Ok(());
+                    }
+                }
+
+                // Pattern 3 (general RooGamma with constant x_gobs and variable gamma/beta/mu):
+                if let Some(xv) = x_c {
+                    let g_ref = g_expr.into_param_ref();
+                    let b_ref = b_expr.into_param_ref();
+                    let m_ref = m_expr.into_param_ref();
+                    let g_init = g_ref.eval_at(&self.model.initial, &[]).max(1.0);
+                    let b_init = b_ref.eval_at(&self.model.initial, &[]).abs().max(1.0);
+                    let m_init = m_ref.eval_at(&self.model.initial, &[]);
+                    let lo = if m_c.is_some() {
+                        m_init
+                    } else {
+                        m_init.min(xv - 1.0) - 50.0 * b_init
+                    };
+                    let hi = (m_init + (g_init + 40.0 * g_init.sqrt() + 100.0) * b_init)
+                        .max(xv + 100.0 * b_init);
+                    self.pending_gamma_aux.push(GammaAuxSpec {
+                        name: format!("__constraint_gamma_{pdf_name}"),
+                        obs_val: xv,
+                        domain: (lo, hi),
+                        gamma: g_ref,
+                        beta: b_ref,
+                        mu: m_ref,
+                    });
+                    return Ok(());
+                }
+
+                Err(format!(
+                    "Gamma constraint '{pdf_name}' with variable x and gamma < 1 or non-constant shape is unsupported"
+                ))
             }
             RooPdfDef::GenericPdf {
                 formula,
@@ -2413,6 +2888,35 @@ impl<'a> LowerCtx<'a> {
             components: vec![comp],
             data,
             masked: false,
+        })?;
+        Ok(())
+    }
+
+    fn add_gamma_aux_channel(&mut self, spec: GammaAuxSpec) -> Result<(), String> {
+        let data = UnbinnedDataset::from_columns(
+            vec!["__gamma_obs".to_string()],
+            vec![vec![spec.obs_val]],
+        )?;
+        let pdf = Pdf::Gamma(Gamma {
+            obs_idx: 0,
+            gamma: spec.gamma,
+            beta: spec.beta,
+            mu: spec.mu,
+        });
+        let comp = ParamComponent {
+            name: spec.name.clone(),
+            pdf,
+            yield_ref: ParamRef::Const(1.0),
+            is_signal: false,
+        };
+        self.model.add_channel(ParametricChannel::Unbinned {
+            name: spec.name,
+            observables: vec!["__gamma_obs".to_string()],
+            domain: vec![spec.domain],
+            components: vec![comp],
+            data,
+            masked: false,
+            extended: false,
         })?;
         Ok(())
     }
@@ -2658,6 +3162,68 @@ impl<'a> LowerCtx<'a> {
         physics_factors: &[String],
         data: UnbinnedDataset,
     ) -> Result<(), String> {
+        // Counting-channel RooPoisson fast path: single-event observation n_obs with mean
+        // independent of x lowers directly to an exact untruncated 1-bin Poisson channel.
+        if physics_factors.len() == 1
+            && data.num_events() == 1
+            && data
+                .weights
+                .as_ref()
+                .is_none_or(|w| (w[0] - 1.0).abs() <= 1e-12)
+        {
+            if let Some(RooPdfDef::Poisson {
+                x,
+                mean,
+                no_rounding,
+                ..
+            }) = self.graph.pdf(&physics_factors[0])
+            {
+                if let Some(x_col) = data.observable_names.iter().position(|n| n == x) {
+                    let mut x_set = HashSet::new();
+                    x_set.insert(x.clone());
+                    let mut used = HashSet::new();
+                    let mut vf = HashSet::new();
+                    collect_used_obs_in_real(self.graph, mean, &x_set, &mut used, &mut vf);
+                    let raw_obs = data.columns[x_col][0];
+                    if used.is_empty() && raw_obs.is_finite() && raw_obs >= 0.0 {
+                        let obs_count = if *no_rounding {
+                            raw_obs
+                        } else {
+                            raw_obs.floor()
+                        };
+                        let empty_obs = ChannelObsContext {
+                            obs_map: HashMap::new(),
+                            obs_bounds: Vec::new(),
+                        };
+                        let mut vis = Vec::new();
+                        let yield_ref = self.resolve_param_ref(mean, &empty_obs, &mut vis)?;
+                        let is_signal = self.infer_is_signal(&physics_factors[0], &yield_ref);
+                        let bdata =
+                            BinnedParametricData::new(x.clone(), vec![0.0, 1.0], vec![obs_count])?;
+                        let unit_pdf = Pdf::Exponential(Exponential {
+                            obs_idx: 0,
+                            lambda: ParamRef::Const(0.0),
+                        });
+                        let comp = ParamComponent {
+                            name: physics_factors[0].clone(),
+                            pdf: unit_pdf,
+                            yield_ref,
+                            is_signal,
+                        };
+                        self.model.add_channel(ParametricChannel::BinnedParametric {
+                            name: ch_name.to_string(),
+                            observable: x.clone(),
+                            bin_edges: vec![0.0, 1.0],
+                            components: vec![comp],
+                            data: bdata,
+                            masked: false,
+                        })?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
         let obs_names = data.observable_names.clone();
         let obs_ctx = self.build_obs_ctx(&obs_names)?;
         let domain = obs_ctx.obs_bounds.clone();
@@ -2838,6 +3404,29 @@ impl<'a> LowerCtx<'a> {
                     unwrap_shape_bin,
                 )?;
                 Ok((vec![comp], false))
+            }
+            RooPdfDef::RealSumPdf {
+                funcs,
+                coeffs,
+                extended,
+                do_floor,
+            } => {
+                let (pdf, opt_yield) =
+                    self.lower_real_sum_pdf(root_name, funcs, coeffs, *extended, *do_floor, obs_ctx)?;
+                let (yield_ref, is_ext) = match opt_yield {
+                    Some(y) if *extended => (y, true),
+                    _ => (ParamRef::Const(1.0), false),
+                };
+                let is_sig = self.infer_is_signal(root_name, &yield_ref);
+                Ok((
+                    vec![ParamComponent {
+                        name: root_name.clone(),
+                        pdf,
+                        yield_ref,
+                        is_signal: is_sig,
+                    }],
+                    is_ext,
+                ))
             }
             _ => {
                 let mut vp = Vec::new();
@@ -3619,6 +4208,99 @@ impl<'a> LowerCtx<'a> {
                 ));
                 self.lower_pdf_node(&pdfs[active_idx], obs_ctx, visiting_pdfs)
             }
+            RooPdfDef::BifurGauss {
+                x,
+                mean,
+                sigma_l,
+                sigma_r,
+            } => {
+                let obs_idx = self.obs_idx_of(x, obs_ctx, pdf_name)?;
+                let mean = self.resolve_param_ref(mean, obs_ctx, &mut vf)?;
+                let sigma_l = self.resolve_param_ref(sigma_l, obs_ctx, &mut vf)?;
+                let sigma_r = self.resolve_param_ref(sigma_r, obs_ctx, &mut vf)?;
+                Ok(Pdf::BifurGauss(BifurGauss {
+                    obs_idx,
+                    mean,
+                    sigma_l,
+                    sigma_r,
+                }))
+            }
+            RooPdfDef::Uniform { observables } => {
+                if observables.is_empty() {
+                    return Err(format!("RooUniform '{pdf_name}' has no observables"));
+                }
+                let mut obs_indices = Vec::with_capacity(observables.len());
+                for o in observables {
+                    obs_indices.push(self.obs_idx_of(o, obs_ctx, pdf_name)?);
+                }
+                Ok(Pdf::Uniform(Uniform { obs_indices }))
+            }
+            RooPdfDef::Gamma { x, gamma, beta, mu } => {
+                let obs_idx = self.obs_idx_of(x, obs_ctx, pdf_name)?;
+                let gamma = self.resolve_param_ref(gamma, obs_ctx, &mut vf)?;
+                let beta = self.resolve_param_ref(beta, obs_ctx, &mut vf)?;
+                let mu = self.resolve_param_ref(mu, obs_ctx, &mut vf)?;
+                Ok(Pdf::Gamma(Gamma {
+                    obs_idx,
+                    gamma,
+                    beta,
+                    mu,
+                }))
+            }
+            RooPdfDef::Poisson {
+                x,
+                mean,
+                no_rounding,
+                protect_negative,
+            } => {
+                let obs_idx = self.obs_idx_of(x, obs_ctx, pdf_name)?;
+                let mean = self.resolve_param_ref(mean, obs_ctx, &mut vf)?;
+                Ok(Pdf::Poisson(Poisson {
+                    obs_idx,
+                    mean,
+                    no_rounding: *no_rounding,
+                    protect_negative: *protect_negative,
+                }))
+            }
+            RooPdfDef::ParametricHist {
+                x,
+                pars,
+                bin_edges,
+                morph_coeffs,
+                smooth_region,
+                morph_diffs,
+                morph_sums,
+            } => {
+                let tpl = self.lower_parametric_hist_template(
+                    pdf_name,
+                    x,
+                    pars,
+                    bin_edges,
+                    morph_coeffs,
+                    *smooth_region,
+                    morph_diffs,
+                    morph_sums,
+                    obs_ctx,
+                )?;
+                let ph = ParametricHistPdf {
+                    obs_idx: tpl.obs_idx,
+                    bin_edges: tpl.bin_edges,
+                    bin_yields: tpl.bin_yields,
+                    min_bin_yield: tpl.min_bin_yield,
+                };
+                ph.validate()?;
+                Ok(Pdf::ParametricHist(ph))
+            }
+            RooPdfDef::RealSumPdf {
+                funcs,
+                coeffs,
+                extended,
+                do_floor,
+            } => {
+                let (pdf, _) =
+                    self.lower_real_sum_pdf(pdf_name, funcs, coeffs, *extended, *do_floor, obs_ctx)?;
+                Ok(pdf)
+            }
             RooPdfDef::Simultaneous { .. } => Err(format!(
                 "nested RooSimultaneous '{pdf_name}' inside a channel PDF is not supported"
             )),
@@ -3630,6 +4312,999 @@ impl<'a> LowerCtx<'a> {
                 servers
             )),
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Binned Template & CMS autoMCStats Lowering Helpers
+    // -------------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_parametric_hist_template(
+        &mut self,
+        pdf_name: &str,
+        x: &str,
+        pars: &[String],
+        bin_edges: &[f64],
+        morph_coeffs: &[String],
+        smooth_region: f64,
+        morph_diffs: &[Vec<f64>],
+        morph_sums: &[Vec<f64>],
+        obs_ctx: &ChannelObsContext,
+    ) -> Result<BinnedFuncTemplate, String> {
+        let obs_idx = self.obs_idx_of(x, obs_ctx, pdf_name)?;
+        if pars.is_empty() {
+            return Err(format!("RooParametricHist '{pdf_name}' has no bin parameters"));
+        }
+        let n_bins = pars.len();
+        let edges = if bin_edges.len() == n_bins + 1 {
+            bin_edges.to_vec()
+        } else if let Some(var) = self.vars.get(x) {
+            let from_var = var
+                .bins
+                .as_ref()
+                .map(|b| b.checked_edges())
+                .transpose()?
+                .unwrap_or_default();
+            if from_var.len() == n_bins + 1 {
+                from_var
+            } else {
+                let (lo, hi) = obs_ctx.obs_bounds[obs_idx];
+                uniform_edges(n_bins, lo, hi)
+            }
+        } else {
+            let (lo, hi) = obs_ctx.obs_bounds[obs_idx];
+            uniform_edges(n_bins, lo, hi)
+        };
+
+        let mut vf = Vec::new();
+        let mut base_yields = Vec::with_capacity(n_bins);
+        for p in pars {
+            base_yields.push(self.resolve_to_expr(p, obs_ctx, &mut vf)?);
+        }
+
+        let has_morphs = !morph_coeffs.is_empty()
+            && morph_diffs.len() == n_bins
+            && morph_sums.len() == n_bins;
+
+        let bin_yields: Vec<ParamRef> = if !has_morphs {
+            base_yields
+                .into_iter()
+                .map(LoweredExpr::into_param_ref)
+                .collect()
+        } else {
+            let mut m_refs = Vec::with_capacity(morph_coeffs.len());
+            for mc in morph_coeffs {
+                m_refs.push(self.resolve_param_ref(mc, obs_ctx, &mut vf)?);
+            }
+            let mut out = Vec::with_capacity(n_bins);
+            for (b, f0_expr) in base_yields.into_iter().enumerate() {
+                let diffs = &morph_diffs[b];
+                let sums = &morph_sums[b];
+                let active: Vec<(ParamRef, f64, f64)> = m_refs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(m, theta)| {
+                        let d = diffs.get(m).copied().unwrap_or(0.0);
+                        let s = sums.get(m).copied().unwrap_or(0.0);
+                        if d == 0.0 && s == 0.0 {
+                            None
+                        } else {
+                            Some((theta.clone(), d, s))
+                        }
+                    })
+                    .collect();
+                if active.is_empty() {
+                    out.push(f0_expr.into_param_ref());
+                } else if active.len() == 1 {
+                    // Exact algebra for M = 1: f0 * (1 + delta / f0) = f0 + delta.
+                    let (theta, d, s) = active.into_iter().next().unwrap();
+                    let delta = ParamRef::VerticalMorph(Box::new(VerticalMorphBin {
+                        nominal: 0.0,
+                        morphs: vec![(theta, d, s)],
+                        smooth_region,
+                        floor: f64::NEG_INFINITY,
+                        scale: 1.0,
+                    }));
+                    let sum = compose_expr(
+                        Expr::Binary('+', Box::new(Expr::Arg(0)), Box::new(Expr::Arg(1))),
+                        vec![f0_expr, LoweredExpr::from_param_ref(delta)],
+                    );
+                    out.push(sum.into_param_ref());
+                } else {
+                    // Combine RooParametricHist::evaluateMorphFunction: f0 * prod_m (1 + delta_m / f0).
+                    let mut factors = Vec::with_capacity(active.len() + 1);
+                    factors.push(f0_expr.clone());
+                    for (theta, d, s) in active {
+                        let delta = ParamRef::VerticalMorph(Box::new(VerticalMorphBin {
+                            nominal: 0.0,
+                            morphs: vec![(theta, d, s)],
+                            smooth_region,
+                            floor: f64::NEG_INFINITY,
+                            scale: 1.0,
+                        }));
+                        let scale_m = compose_expr(
+                            Expr::Binary(
+                                '+',
+                                Box::new(Expr::Number(1.0)),
+                                Box::new(Expr::Binary(
+                                    '/',
+                                    Box::new(Expr::Arg(0)),
+                                    Box::new(Expr::Arg(1)),
+                                )),
+                            ),
+                            vec![LoweredExpr::from_param_ref(delta), f0_expr.clone()],
+                        );
+                        factors.push(scale_m);
+                    }
+                    out.push(lower_product(factors).into_param_ref());
+                }
+            }
+            out
+        };
+
+        Ok(BinnedFuncTemplate {
+            obs_idx,
+            bin_edges: edges,
+            bin_yields,
+            min_bin_yield: 0.0,
+        })
+    }
+
+    /// Lower a `CMSHistFunc` into native `CMSHistFunc::cache_` density units plus `bin_errors`.
+    fn lower_cms_hist_func_densities(
+        &mut self,
+        func_name: &str,
+        obs_ctx: &ChannelObsContext,
+    ) -> Result<CmsHistFuncDensities, String> {
+        let Some(RooFuncDef::CmsHistFunc {
+            x,
+            bin_edges,
+            bin_widths,
+            nominal,
+            bin_errors,
+            vmorphs,
+            vmorph_templates,
+            vtype,
+            vsmooth_par,
+            ..
+        }) = self.graph.func(func_name)
+        else {
+            return Err(format!("expected CMSHistFunc at '{func_name}'"));
+        };
+        let obs_idx = self.obs_idx_of(x, obs_ctx, func_name)?;
+        let n_bins = nominal.len();
+        if n_bins == 0 {
+            return Err(format!("CMSHistFunc '{func_name}' has 0 bins"));
+        }
+        let edges = if bin_edges.len() == n_bins + 1 {
+            bin_edges.clone()
+        } else {
+            let (lo, hi) = obs_ctx.obs_bounds[obs_idx];
+            uniform_edges(n_bins, lo, hi)
+        };
+        let widths = if bin_widths.len() == n_bins {
+            bin_widths.clone()
+        } else {
+            edges.windows(2).map(|w| w[1] - w[0]).collect()
+        };
+
+        let mut vf = Vec::new();
+        let mut theta_refs = Vec::with_capacity(vmorphs.len());
+        for m in vmorphs {
+            theta_refs.push(self.resolve_param_ref(m, obs_ctx, &mut vf)?);
+        }
+
+        let densities: Vec<ParamRef> = if *vtype == 1 && !theta_refs.is_empty() {
+            // LogQuadLinear vertical morphing with integral conservation (CMSHistFunc::updateCache).
+            let nom_sum: f64 = nominal.iter().copied().sum();
+            let mut raw_exp_bins = Vec::with_capacity(n_bins);
+            for (b, &nom) in nominal.iter().enumerate() {
+                if nom <= 0.0 {
+                    raw_exp_bins.push(ParamRef::Const(0.0));
+                    continue;
+                }
+                let log_nom = nom.ln();
+                let mut terms = Vec::new();
+                for (k, theta) in theta_refs.iter().enumerate() {
+                    if let Some((dn, up)) = vmorph_templates.get(k) {
+                        let d_val = dn.get(b).copied().unwrap_or(nom);
+                        let u_val = up.get(b).copied().unwrap_or(nom);
+                        let hi = if u_val > 0.0 { (u_val / nom).ln() } else { 0.0 };
+                        let lo = if d_val > 0.0 { (d_val / nom).ln() } else { 0.0 };
+                        let diff = hi - lo;
+                        let sum = hi + lo;
+                        if diff != 0.0 || sum != 0.0 {
+                            terms.push((theta.clone(), diff, sum));
+                        }
+                    }
+                }
+                if terms.is_empty() {
+                    raw_exp_bins.push(ParamRef::Const(nom));
+                } else {
+                    let vm = ParamRef::VerticalMorph(Box::new(VerticalMorphBin {
+                        nominal: log_nom,
+                        morphs: terms,
+                        smooth_region: *vsmooth_par,
+                        floor: -700.0,
+                        scale: 1.0,
+                    }));
+                    let exp_b = compose_expr(
+                        Expr::Call("exp".to_string(), vec![Expr::Arg(0)]),
+                        vec![LoweredExpr::from_param_ref(vm)],
+                    );
+                    raw_exp_bins.push(exp_b.into_param_ref());
+                }
+            }
+            let total_raw = ParamRef::SumClamped {
+                terms: raw_exp_bins.clone(),
+                min_val: 1e-300,
+            };
+            let mut out = Vec::with_capacity(n_bins);
+            for raw_b in raw_exp_bins {
+                let scaled = compose_expr(
+                    Expr::Call(
+                        "max".to_string(),
+                        vec![
+                            Expr::Number(1e-9),
+                            Expr::Binary(
+                                '*',
+                                Box::new(Expr::Arg(0)),
+                                Box::new(Expr::Binary(
+                                    '/',
+                                    Box::new(Expr::Number(nom_sum)),
+                                    Box::new(Expr::Arg(1)),
+                                )),
+                            ),
+                        ],
+                    ),
+                    vec![
+                        LoweredExpr::from_param_ref(raw_b),
+                        LoweredExpr::from_param_ref(total_raw.clone()),
+                    ],
+                );
+                out.push(scaled.into_param_ref());
+            }
+            out
+        } else {
+            // QuadLinear vertical morphing (default CMSHistFunc vtype == 0) + CropUnderflows(1e-9).
+            let mut out = Vec::with_capacity(n_bins);
+            for (b, &nom) in nominal.iter().enumerate() {
+                let mut terms = Vec::new();
+                for (k, theta) in theta_refs.iter().enumerate() {
+                    if let Some((dn, up)) = vmorph_templates.get(k) {
+                        let d_val = dn.get(b).copied().unwrap_or(nom);
+                        let u_val = up.get(b).copied().unwrap_or(nom);
+                        let hi = u_val - nom;
+                        let lo = d_val - nom;
+                        let diff = hi - lo;
+                        let sum = hi + lo;
+                        if diff != 0.0 || sum != 0.0 {
+                            terms.push((theta.clone(), diff, sum));
+                        }
+                    }
+                }
+                if terms.is_empty() {
+                    out.push(ParamRef::Const(nom.max(1e-9)));
+                } else {
+                    out.push(ParamRef::VerticalMorph(Box::new(VerticalMorphBin {
+                        nominal: nom,
+                        morphs: terms,
+                        smooth_region: *vsmooth_par,
+                        floor: 1e-9,
+                        scale: 1.0,
+                    })));
+                }
+            }
+            out
+        };
+
+        let errors: Vec<f64> = (0..n_bins)
+            .map(|b| bin_errors.get(b).copied().unwrap_or(0.0).max(0.0))
+            .collect();
+        Ok(CmsHistFuncDensities {
+            obs_idx,
+            bin_edges: edges,
+            bin_widths: widths,
+            densities,
+            errors,
+        })
+    }
+
+    fn lower_cms_hist_error_propagator(
+        &mut self,
+        prop_name: &str,
+        obs_ctx: &ChannelObsContext,
+        visiting: &mut Vec<String>,
+    ) -> Result<BinnedFuncTemplate, String> {
+        let Some(RooFuncDef::CmsHistErrorPropagator {
+            x,
+            funcs,
+            coeffs,
+            binpars,
+            bintypes,
+        }) = self.graph.func(prop_name)
+        else {
+            return Err(format!("expected CMSHistErrorPropagator at '{prop_name}'"));
+        };
+        let obs_idx = self.obs_idx_of(x, obs_ctx, prop_name)?;
+        if funcs.is_empty() || funcs.len() != coeffs.len() {
+            return Err(format!(
+                "CMSHistErrorPropagator '{prop_name}' has {} funcs and {} coeffs",
+                funcs.len(),
+                coeffs.len()
+            ));
+        }
+
+        let mut proc_densities: Vec<Vec<ParamRef>> = Vec::with_capacity(funcs.len());
+        let mut proc_errors: Vec<Vec<f64>> = Vec::with_capacity(funcs.len());
+        let mut edges_opt: Option<Vec<f64>> = None;
+        let mut widths_opt: Option<Vec<f64>> = None;
+
+        for fname in funcs {
+            if matches!(self.graph.func(fname), Some(RooFuncDef::CmsHistFunc { .. })) {
+                let d = self.lower_cms_hist_func_densities(fname, obs_ctx)?;
+                if edges_opt.is_none() {
+                    edges_opt = Some(d.bin_edges);
+                    widths_opt = Some(d.bin_widths);
+                }
+                proc_densities.push(d.densities);
+                proc_errors.push(d.errors);
+            } else if let Some(tpl) = self.lower_binned_func_template(fname, obs_ctx, visiting)? {
+                let w: Vec<f64> = tpl.bin_edges.windows(2).map(|ab| ab[1] - ab[0]).collect();
+                let d: Vec<ParamRef> = tpl
+                    .bin_yields
+                    .into_iter()
+                    .zip(&w)
+                    .map(|(y, &wi)| scale_param_ref(y, if wi > 0.0 { 1.0 / wi } else { 1.0 }))
+                    .collect();
+                let n = d.len();
+                if edges_opt.is_none() {
+                    edges_opt = Some(tpl.bin_edges);
+                    widths_opt = Some(w);
+                }
+                proc_densities.push(d);
+                proc_errors.push(vec![0.0; n]);
+            } else {
+                return Err(format!(
+                    "CMSHistErrorPropagator '{prop_name}': component '{fname}' is not a binned template"
+                ));
+            }
+        }
+
+        let edges = edges_opt.unwrap_or_default();
+        let widths = widths_opt.unwrap_or_default();
+        let n_bins = widths.len();
+        let mut vf = Vec::new();
+        let mut coeff_refs = Vec::with_capacity(coeffs.len());
+        for c in coeffs {
+            coeff_refs.push(self.resolve_param_ref(c, obs_ctx, &mut vf)?);
+        }
+        let mut bp_refs = Vec::with_capacity(binpars.len());
+        for bp in binpars {
+            bp_refs.push(self.resolve_param_ref(bp, obs_ctx, &mut vf)?);
+        }
+
+        let mut bin_yields = Vec::with_capacity(n_bins);
+        let mut bp_cursor = 0usize;
+        for (j, &w) in widths.iter().enumerate() {
+            let bt_row = bintypes.get(j).map(Vec::as_slice).unwrap_or(&[]);
+            let mut row_bps: Vec<Option<ParamRef>> = Vec::with_capacity(bt_row.len());
+            for &code in bt_row {
+                if (1..4).contains(&code) {
+                    let bp = bp_refs.get(bp_cursor).cloned().ok_or_else(|| {
+                        format!(
+                            "CMSHistErrorPropagator '{prop_name}': bintypes references binpar #{bp_cursor} but only {} exist",
+                            bp_refs.len()
+                        )
+                    })?;
+                    bp_cursor += 1;
+                    row_bps.push(Some(bp));
+                } else {
+                    row_bps.push(None);
+                }
+            }
+
+            let mut terms: Vec<ParamRef> = Vec::with_capacity(funcs.len() + 1);
+            let first_code = bt_row.first().copied().unwrap_or(0);
+            if bt_row.is_empty() || first_code == 0 {
+                for p in 0..funcs.len() {
+                    let term = mul_param_refs_scaled(&coeff_refs[p], &proc_densities[p][j], w);
+                    if !is_exact_zero(&term) {
+                        terms.push(term);
+                    }
+                }
+            } else if first_code == 1 {
+                // Barlow-Beeston-lite Gaussian: valsum_j + sqrt(sum_p (c_p * e_{p,j})^2) * x_j.
+                for p in 0..funcs.len() {
+                    let term = mul_param_refs_scaled(&coeff_refs[p], &proc_densities[p][j], w);
+                    if !is_exact_zero(&term) {
+                        terms.push(term);
+                    }
+                }
+                let err_pairs: Vec<(ParamRef, f64)> = (0..funcs.len())
+                    .filter_map(|p| {
+                        let ep = proc_errors[p][j];
+                        if ep > 0.0 {
+                            Some((coeff_refs[p].clone(), ep * w))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if !err_pairs.is_empty() {
+                    if let Some(Some(xj)) = row_bps.first() {
+                        let toterr_w = ParamRef::QuadSum(err_pairs);
+                        let shift = compose_expr(
+                            Expr::Binary('*', Box::new(Expr::Arg(0)), Box::new(Expr::Arg(1))),
+                            vec![
+                                LoweredExpr::from_param_ref(toterr_w),
+                                LoweredExpr::from_param_ref(xj.clone()),
+                            ],
+                        )
+                        .into_param_ref();
+                        if !is_exact_zero(&shift) {
+                            terms.push(shift);
+                        }
+                    }
+                }
+            } else {
+                // Per-process MC-stat modes (2 = Poisson multiplier, 3 = Gaussian additive, 4 = skip).
+                for p in 0..funcs.len() {
+                    let code = bt_row.get(p).copied().unwrap_or(4);
+                    match code {
+                        2 => {
+                            if let Some(Some(gp)) = row_bps.get(p) {
+                                let prod = lower_product(vec![
+                                    LoweredExpr::from_param_ref(gp.clone()),
+                                    LoweredExpr::from_param_ref(coeff_refs[p].clone()),
+                                    LoweredExpr::from_param_ref(proc_densities[p][j].clone()),
+                                    LoweredExpr::constant(w),
+                                ])
+                                .into_param_ref();
+                                if !is_exact_zero(&prod) {
+                                    terms.push(prod);
+                                }
+                            } else {
+                                let term =
+                                    mul_param_refs_scaled(&coeff_refs[p], &proc_densities[p][j], w);
+                                if !is_exact_zero(&term) {
+                                    terms.push(term);
+                                }
+                            }
+                        }
+                        3 => {
+                            let base =
+                                mul_param_refs_scaled(&coeff_refs[p], &proc_densities[p][j], w);
+                            if !is_exact_zero(&base) {
+                                terms.push(base);
+                            }
+                            let ep = proc_errors[p][j];
+                            if ep > 0.0 {
+                                if let Some(Some(xp)) = row_bps.get(p) {
+                                    let shift = lower_product(vec![
+                                        LoweredExpr::from_param_ref(xp.clone()),
+                                        LoweredExpr::from_param_ref(coeff_refs[p].clone()),
+                                        LoweredExpr::constant(ep * w),
+                                    ])
+                                    .into_param_ref();
+                                    if !is_exact_zero(&shift) {
+                                        terms.push(shift);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            let term =
+                                mul_param_refs_scaled(&coeff_refs[p], &proc_densities[p][j], w);
+                            if !is_exact_zero(&term) {
+                                terms.push(term);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let min_val = 1e-9 * w;
+            let bin_y = if terms.is_empty() {
+                ParamRef::Const(min_val)
+            } else {
+                ParamRef::SumClamped { terms, min_val }
+            };
+            bin_yields.push(bin_y);
+        }
+
+        Ok(BinnedFuncTemplate {
+            obs_idx,
+            bin_edges: edges,
+            bin_yields,
+            min_bin_yield: 0.0,
+        })
+    }
+
+    fn lower_cms_hist_func_wrapper(
+        &mut self,
+        wrapper_name: &str,
+        obs_ctx: &ChannelObsContext,
+        visiting: &mut Vec<String>,
+    ) -> Result<BinnedFuncTemplate, String> {
+        let Some(RooFuncDef::CmsHistFuncWrapper { x, func, err, idx }) =
+            self.graph.func(wrapper_name)
+        else {
+            return Err(format!("expected CMSHistFuncWrapper at '{wrapper_name}'"));
+        };
+        let obs_idx = self.obs_idx_of(x, obs_ctx, wrapper_name)?;
+        let Some(RooFuncDef::CmsHistErrorPropagator {
+            funcs,
+            coeffs,
+            binpars,
+            bintypes,
+            ..
+        }) = self.graph.func(err)
+        else {
+            return self
+                .lower_binned_func_template(func, obs_ctx, visiting)?
+                .ok_or_else(|| {
+                    format!(
+                        "CMSHistFuncWrapper '{wrapper_name}': inner func '{func}' is not a binned template"
+                    )
+                });
+        };
+        if bintypes.is_empty() || *idx >= funcs.len() {
+            return self
+                .lower_binned_func_template(func, obs_ctx, visiting)?
+                .ok_or_else(|| {
+                    format!(
+                        "CMSHistFuncWrapper '{wrapper_name}': inner func '{func}' is not a binned template"
+                    )
+                });
+        }
+
+        let own = self.lower_cms_hist_func_densities(func, obs_ctx)?;
+        let edges = own.bin_edges;
+        let widths = own.bin_widths;
+        let own_densities = own.densities;
+        let own_errors = own.errors;
+        let n_bins = widths.len();
+        let mut all_errors: Vec<Vec<f64>> = Vec::with_capacity(funcs.len());
+        for fname in funcs {
+            if matches!(self.graph.func(fname), Some(RooFuncDef::CmsHistFunc { .. })) {
+                let d = self.lower_cms_hist_func_densities(fname, obs_ctx)?;
+                all_errors.push(d.errors);
+            } else {
+                all_errors.push(vec![0.0; n_bins]);
+            }
+        }
+        let mut vf = Vec::new();
+        let mut coeff_refs = Vec::with_capacity(coeffs.len());
+        for c in coeffs {
+            coeff_refs.push(self.resolve_param_ref(c, obs_ctx, &mut vf)?);
+        }
+        let mut bp_refs = Vec::with_capacity(binpars.len());
+        for bp in binpars {
+            bp_refs.push(self.resolve_param_ref(bp, obs_ctx, &mut vf)?);
+        }
+
+        let mut bin_yields = Vec::with_capacity(n_bins);
+        let mut bp_cursor = 0usize;
+        for (j, &w) in widths.iter().enumerate() {
+            let bt_row = bintypes.get(j).map(Vec::as_slice).unwrap_or(&[]);
+            let mut row_bps: Vec<Option<ParamRef>> = Vec::with_capacity(bt_row.len());
+            for &code in bt_row {
+                if (1..4).contains(&code) {
+                    let bp = bp_refs.get(bp_cursor).cloned();
+                    bp_cursor += 1;
+                    row_bps.push(bp);
+                } else {
+                    row_bps.push(None);
+                }
+            }
+            let min_val = 1e-9 * w;
+            let first_code = bt_row.first().copied().unwrap_or(0);
+            let f_j = own_densities[j].clone();
+            let e_j = own_errors[j];
+
+            let y_j = if first_code == 1 && e_j > 0.0 {
+                if let Some(Some(xj)) = row_bps.first() {
+                    let err_pairs: Vec<(ParamRef, f64)> = (0..funcs.len())
+                        .filter_map(|p| {
+                            let ep = all_errors[p][j];
+                            if ep > 0.0 {
+                                Some((coeff_refs[p].clone(), ep))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    let toterr = ParamRef::QuadSum(err_pairs);
+                    // scaledbinmod = (e_i^2 * c_i / toterr) * x_j
+                    let shift = compose_expr(
+                        Expr::Binary(
+                            '/',
+                            Box::new(Expr::Binary(
+                                '*',
+                                Box::new(Expr::Number(e_j * e_j * w)),
+                                Box::new(Expr::Binary(
+                                    '*',
+                                    Box::new(Expr::Arg(0)),
+                                    Box::new(Expr::Arg(1)),
+                                )),
+                            )),
+                            Box::new(Expr::Call(
+                                "max".to_string(),
+                                vec![Expr::Number(1e-300), Expr::Arg(2)],
+                            )),
+                        ),
+                        vec![
+                            LoweredExpr::from_param_ref(coeff_refs[*idx].clone()),
+                            LoweredExpr::from_param_ref(xj.clone()),
+                            LoweredExpr::from_param_ref(toterr),
+                        ],
+                    )
+                    .into_param_ref();
+                    ParamRef::SumClamped {
+                        terms: vec![scale_param_ref(f_j, w), shift],
+                        min_val,
+                    }
+                } else {
+                    ParamRef::SumClamped {
+                        terms: vec![scale_param_ref(f_j, w)],
+                        min_val,
+                    }
+                }
+            } else if first_code != 0 && first_code != 1 {
+                let code = bt_row.get(*idx).copied().unwrap_or(4);
+                match code {
+                    2 => {
+                        if let Some(Some(gp)) = row_bps.get(*idx) {
+                            let prod = lower_product(vec![
+                                LoweredExpr::from_param_ref(gp.clone()),
+                                LoweredExpr::from_param_ref(f_j),
+                                LoweredExpr::constant(w),
+                            ])
+                            .into_param_ref();
+                            ParamRef::SumClamped {
+                                terms: vec![prod],
+                                min_val,
+                            }
+                        } else {
+                            ParamRef::SumClamped {
+                                terms: vec![scale_param_ref(f_j, w)],
+                                min_val,
+                            }
+                        }
+                    }
+                    3 if e_j > 0.0 => {
+                        if let Some(Some(xp)) = row_bps.get(*idx) {
+                            let shift = scale_param_ref(xp.clone(), e_j * w);
+                            ParamRef::SumClamped {
+                                terms: vec![scale_param_ref(f_j, w), shift],
+                                min_val,
+                            }
+                        } else {
+                            ParamRef::SumClamped {
+                                terms: vec![scale_param_ref(f_j, w)],
+                                min_val,
+                            }
+                        }
+                    }
+                    _ => ParamRef::SumClamped {
+                        terms: vec![scale_param_ref(f_j, w)],
+                        min_val,
+                    },
+                }
+            } else {
+                ParamRef::SumClamped {
+                    terms: vec![scale_param_ref(f_j, w)],
+                    min_val,
+                }
+            };
+            bin_yields.push(y_j);
+        }
+
+        Ok(BinnedFuncTemplate {
+            obs_idx,
+            bin_edges: edges,
+            bin_yields,
+            min_bin_yield: 0.0,
+        })
+    }
+
+    fn lower_binned_func_template(
+        &mut self,
+        name: &str,
+        obs_ctx: &ChannelObsContext,
+        visiting: &mut Vec<String>,
+    ) -> Result<Option<BinnedFuncTemplate>, String> {
+        if visiting.iter().any(|v| v == name) {
+            return Err(format!("cyclic binned template reference at '{name}'"));
+        }
+        if let Some(RooPdfDef::ParametricHist {
+            x,
+            pars,
+            bin_edges,
+            morph_coeffs,
+            smooth_region,
+            morph_diffs,
+            morph_sums,
+        }) = self.graph.pdf(name)
+        {
+            return Ok(Some(self.lower_parametric_hist_template(
+                name,
+                x,
+                pars,
+                bin_edges,
+                morph_coeffs,
+                *smooth_region,
+                morph_diffs,
+                morph_sums,
+                obs_ctx,
+            )?));
+        }
+
+        let Some(func) = self.graph.func(name) else {
+            return Ok(None);
+        };
+        visiting.push(name.to_string());
+        let res = match func {
+            RooFuncDef::CmsHistErrorPropagator { .. } => {
+                self.lower_cms_hist_error_propagator(name, obs_ctx, visiting)
+                    .map(Some)
+            }
+            RooFuncDef::CmsHistFuncWrapper { .. } => {
+                self.lower_cms_hist_func_wrapper(name, obs_ctx, visiting)
+                    .map(Some)
+            }
+            RooFuncDef::CmsHistFunc { .. } => {
+                let d = self.lower_cms_hist_func_densities(name, obs_ctx)?;
+                let bin_yields = d
+                    .densities
+                    .into_iter()
+                    .zip(d.bin_widths)
+                    .map(|(den, w)| scale_param_ref(den, w))
+                    .collect();
+                Ok(Some(BinnedFuncTemplate {
+                    obs_idx: d.obs_idx,
+                    bin_edges: d.bin_edges,
+                    bin_yields,
+                    min_bin_yield: 0.0,
+                }))
+            }
+            RooFuncDef::HistFunc {
+                observables,
+                data_hist,
+                ..
+            } => {
+                if observables.len() != 1 {
+                    return Err(format!(
+                        "RooHistFunc '{name}' has {} observables; only 1D binned HistFunc is supported",
+                        observables.len()
+                    ));
+                }
+                let obs_idx = self.obs_idx_of(&observables[0], obs_ctx, name)?;
+                let dh = self.graph.datahist(data_hist).ok_or_else(|| {
+                    format!("RooHistFunc '{name}' references missing RooDataHist '{data_hist}'")
+                })?;
+                let edges = dh.bin_edges.first().ok_or_else(|| {
+                    format!("RooHistFunc '{name}' RooDataHist '{data_hist}' has no bin edges")
+                })?;
+                if edges.len() != dh.weights.len() + 1 {
+                    return Err(format!(
+                        "RooHistFunc '{name}' bin_edges ({}) / weights ({}) length mismatch",
+                        edges.len(),
+                        dh.weights.len()
+                    ));
+                }
+                // ROOT RooHistFunc::evaluate() returns raw bin weight w_b, so bin integral is w_b * width_b.
+                let bin_yields: Vec<ParamRef> = dh
+                    .weights
+                    .iter()
+                    .zip(edges.windows(2))
+                    .map(|(&val, ab)| ParamRef::Const(val * (ab[1] - ab[0])))
+                    .collect();
+                Ok(Some(BinnedFuncTemplate {
+                    obs_idx,
+                    bin_edges: edges.clone(),
+                    bin_yields,
+                    min_bin_yield: 0.0,
+                }))
+            }
+            RooFuncDef::Product(factors) => {
+                // Support RooProduct(scalar_1, ..., binned_template, ...) cleanly.
+                let mut binned_tpl: Option<BinnedFuncTemplate> = None;
+                let mut scalar_names: Vec<&String> = Vec::new();
+                for f in factors {
+                    if binned_tpl.is_none() {
+                        if let Some(tpl) = self.lower_binned_func_template(f, obs_ctx, visiting)? {
+                            binned_tpl = Some(tpl);
+                            continue;
+                        }
+                    }
+                    scalar_names.push(f);
+                }
+                if let Some(mut tpl) = binned_tpl {
+                    if !scalar_names.is_empty() {
+                        let mut vf = Vec::new();
+                        let mut s_exprs = Vec::with_capacity(scalar_names.len());
+                        for sn in scalar_names {
+                            s_exprs.push(self.resolve_to_expr(sn, obs_ctx, &mut vf)?);
+                        }
+                        let scale = lower_product(s_exprs).into_param_ref();
+                        tpl.bin_yields = tpl
+                            .bin_yields
+                            .into_iter()
+                            .map(|y| mul_param_refs_scaled(&scale, &y, 1.0))
+                            .collect();
+                    }
+                    Ok(Some(tpl))
+                } else {
+                    Ok(None)
+                }
+            }
+            _ => Ok(None),
+        };
+        visiting.pop();
+        res
+    }
+
+    fn lower_real_sum_pdf(
+        &mut self,
+        pdf_name: &str,
+        funcs: &[String],
+        coeffs: &[String],
+        extended: bool,
+        do_floor: bool,
+        obs_ctx: &ChannelObsContext,
+    ) -> Result<(Pdf, Option<ParamRef>), String> {
+        if funcs.is_empty() {
+            return Err(format!("RooRealSumPdf '{pdf_name}' has no functions"));
+        }
+
+        // Build per-term coefficient LoweredExprs (matching RooRealSumPdf's N, N-1, or 0-coeff rules).
+        let mut vf = Vec::new();
+        let coeff_exprs: Vec<LoweredExpr> = if coeffs.len() == funcs.len() {
+            let mut out = Vec::with_capacity(coeffs.len());
+            for c in coeffs {
+                out.push(self.resolve_to_expr(c, obs_ctx, &mut vf)?);
+            }
+            out
+        } else if coeffs.len() + 1 == funcs.len() {
+            let mut out = Vec::with_capacity(funcs.len());
+            for c in coeffs {
+                out.push(self.resolve_to_expr(c, obs_ctx, &mut vf)?);
+            }
+            let sum_prev = lower_addition(out.clone());
+            let last = compose_expr(
+                Expr::Binary('-', Box::new(Expr::Number(1.0)), Box::new(Expr::Arg(0))),
+                vec![sum_prev],
+            );
+            out.push(last);
+            out
+        } else if coeffs.is_empty() && funcs.len() == 1 {
+            vec![LoweredExpr::constant(1.0)]
+        } else {
+            return Err(format!(
+                "RooRealSumPdf '{pdf_name}' has {} funcs and {} coeffs",
+                funcs.len(),
+                coeffs.len()
+            ));
+        };
+
+        // Check if every summand lowers as a binned template over the same observable & binning.
+        let mut templates: Vec<BinnedFuncTemplate> = Vec::with_capacity(funcs.len());
+        let mut all_binned = true;
+        for f in funcs {
+            let mut vis = Vec::new();
+            match self.lower_binned_func_template(f, obs_ctx, &mut vis)? {
+                Some(tpl) => templates.push(tpl),
+                None => {
+                    all_binned = false;
+                    break;
+                }
+            }
+        }
+
+        if all_binned && !templates.is_empty() {
+            let obs_idx = templates[0].obs_idx;
+            let bin_edges = templates[0].bin_edges.clone();
+            let n_bins = templates[0].bin_yields.len();
+            for (k, tpl) in templates.iter().enumerate().skip(1) {
+                if tpl.obs_idx != obs_idx || tpl.bin_yields.len() != n_bins {
+                    return Err(format!(
+                        "RooRealSumPdf '{pdf_name}' component '{}' has incompatible binning ({} bins vs {})",
+                        funcs[k],
+                        tpl.bin_yields.len(),
+                        n_bins
+                    ));
+                }
+            }
+
+            let coeff_refs: Vec<ParamRef> = coeff_exprs
+                .into_iter()
+                .map(LoweredExpr::into_param_ref)
+                .collect();
+
+            let bin_yields: Vec<ParamRef> = if templates.len() == 1
+                && matches!(coeff_refs[0], ParamRef::Const(v) if (v - 1.0).abs() == 0.0)
+            {
+                // Fast path for Combine's canonical RooRealSumPdf([prop_bin<ch>], [ONE], extended=true).
+                templates.remove(0).bin_yields
+            } else {
+                let mut combined = Vec::with_capacity(n_bins);
+                for b in 0..n_bins {
+                    let mut terms = Vec::with_capacity(templates.len());
+                    for (k, tpl) in templates.iter().enumerate() {
+                        let term = mul_param_refs_scaled(&coeff_refs[k], &tpl.bin_yields[b], 1.0);
+                        if !is_exact_zero(&term) {
+                            terms.push(term);
+                        }
+                    }
+                    let y_b = match terms.len() {
+                        0 => ParamRef::Const(0.0),
+                        1 => terms.remove(0),
+                        _ => ParamRef::SumClamped {
+                            terms,
+                            min_val: 0.0,
+                        },
+                    };
+                    combined.push(y_b);
+                }
+                combined
+            };
+
+            let total_yield = if extended {
+                Some(ParamRef::SumClamped {
+                    terms: bin_yields.clone(),
+                    min_val: 1e-300,
+                })
+            } else {
+                None
+            };
+            let ph = ParametricHistPdf {
+                obs_idx,
+                bin_edges,
+                bin_yields,
+                min_bin_yield: 0.0,
+            };
+            ph.validate()?;
+            return Ok((Pdf::ParametricHist(ph), total_yield));
+        }
+
+        // Analytic fallback: lower sum_k c_k * f_k(x) into a differentiable GenericPdf.
+        let mut sum_terms = Vec::with_capacity(funcs.len());
+        for (f, c_expr) in funcs.iter().zip(coeff_exprs) {
+            let mut vis = Vec::new();
+            let f_expr = self.resolve_to_expr(f, obs_ctx, &mut vis)?;
+            sum_terms.push(lower_product(vec![c_expr, f_expr]));
+        }
+        let mut combined = lower_addition(sum_terms);
+        if do_floor {
+            combined = compose_expr(
+                Expr::Call("max".to_string(), vec![Expr::Number(0.0), Expr::Arg(0)]),
+                vec![combined],
+            );
+        }
+        let bindings: Vec<GenericArg> = combined
+            .bindings
+            .into_iter()
+            .map(|b| match b {
+                LoweredBinding::Obs(oi) => GenericArg::Obs(oi),
+                LoweredBinding::Param(pi) => GenericArg::Param(ParamRef::Param(pi)),
+                LoweredBinding::SubRef(pr) => GenericArg::Param(pr),
+            })
+            .collect();
+        combined.expr.check()?;
+        if extended {
+            self.warnings.push(format!(
+                "analytic RooRealSumPdf '{pdf_name}' with extended=true compiled in shape-normalized mode"
+            ));
+        }
+        Ok((
+            Pdf::Generic(GenericPdf {
+                expr: combined.expr,
+                bindings,
+            }),
+            None,
+        ))
     }
 
     // -------------------------------------------------------------------------
@@ -3770,6 +5445,122 @@ fn finalize_discrete_slots(
 // =============================================================================
 // 6. Helper Builders for Special PDFs & Constraint Recognition
 // =============================================================================
+
+struct CmsHistFuncDensities {
+    obs_idx: usize,
+    bin_edges: Vec<f64>,
+    bin_widths: Vec<f64>,
+    densities: Vec<ParamRef>,
+    errors: Vec<f64>,
+}
+
+struct BinnedFuncTemplate {
+    obs_idx: usize,
+    bin_edges: Vec<f64>,
+    bin_yields: Vec<ParamRef>,
+    min_bin_yield: f64,
+}
+
+fn uniform_edges(n_bins: usize, lo: f64, hi: f64) -> Vec<f64> {
+    let mut edges = Vec::with_capacity(n_bins + 1);
+    let step = (hi - lo) / (n_bins as f64);
+    for i in 0..n_bins {
+        edges.push(lo + (i as f64) * step);
+    }
+    edges.push(hi);
+    edges
+}
+
+fn is_exact_zero(pr: &ParamRef) -> bool {
+    matches!(pr, ParamRef::Const(v) if *v == 0.0)
+}
+
+fn scale_param_ref(pr: ParamRef, scale: f64) -> ParamRef {
+    if scale == 1.0 {
+        return pr;
+    }
+    if scale == 0.0 {
+        return ParamRef::Const(0.0);
+    }
+    match pr {
+        ParamRef::Const(v) => ParamRef::Const(v * scale),
+        ParamRef::VerticalMorph(mut vm) => {
+            vm.scale *= scale;
+            ParamRef::VerticalMorph(vm)
+        }
+        other => compose_expr(
+            Expr::Binary('*', Box::new(Expr::Number(scale)), Box::new(Expr::Arg(0))),
+            vec![LoweredExpr::from_param_ref(other)],
+        )
+        .into_param_ref(),
+    }
+}
+
+fn mul_param_refs_scaled(a: &ParamRef, b: &ParamRef, scale: f64) -> ParamRef {
+    if scale == 0.0 || is_exact_zero(a) || is_exact_zero(b) {
+        return ParamRef::Const(0.0);
+    }
+    if let ParamRef::Const(av) = a {
+        return scale_param_ref(b.clone(), av * scale);
+    }
+    if let ParamRef::Const(bv) = b {
+        return scale_param_ref(a.clone(), bv * scale);
+    }
+    let mut factors = vec![
+        LoweredExpr::from_param_ref(a.clone()),
+        LoweredExpr::from_param_ref(b.clone()),
+    ];
+    if scale != 1.0 {
+        factors.push(LoweredExpr::constant(scale));
+    }
+    lower_product(factors).into_param_ref()
+}
+
+fn lookup_hist_bin_value(edges: &[f64], weights: &[f64], x: f64) -> f64 {
+    let n = weights.len();
+    if n == 0 || edges.len() != n + 1 || x < edges[0] || x > edges[n] {
+        return 0.0;
+    }
+    let idx = if x == edges[n] {
+        n - 1
+    } else {
+        edges.partition_point(|&e| e <= x).saturating_sub(1).min(n - 1)
+    };
+    weights[idx]
+}
+
+fn build_piecewise_const_expr(edges: &[f64], weights: &[f64]) -> Expr {
+    fn build_range(edges: &[f64], weights: &[f64], lo: usize, hi: usize) -> Expr {
+        if lo + 1 >= hi {
+            return Expr::Number(weights[lo]);
+        }
+        let mid = lo + (hi - lo) / 2;
+        Expr::Ternary(
+            Box::new(Expr::Compare(
+                CmpOp::Lt,
+                Box::new(Expr::Arg(0)),
+                Box::new(Expr::Number(edges[mid])),
+            )),
+            Box::new(build_range(edges, weights, lo, mid)),
+            Box::new(build_range(edges, weights, mid, hi)),
+        )
+    }
+    let inner = build_range(edges, weights, 0, weights.len());
+    let in_bounds = Expr::Logic(
+        LogicOp::And,
+        Box::new(Expr::Compare(
+            CmpOp::Ge,
+            Box::new(Expr::Arg(0)),
+            Box::new(Expr::Number(edges[0])),
+        )),
+        Box::new(Expr::Compare(
+            CmpOp::Le,
+            Box::new(Expr::Arg(0)),
+            Box::new(Expr::Number(edges[weights.len()])),
+        )),
+    );
+    Expr::Ternary(Box::new(in_bounds), Box::new(inner), Box::new(Expr::Number(0.0)))
+}
 
 fn maybe_unwrap_psb(pdf: Pdf, unwrap: bool) -> Pdf {
     if unwrap {
@@ -4234,6 +6025,7 @@ pub fn compile_parametric_datacard(
                 extracted_constraints: HashSet::new(),
                 originally_constant: std::mem::take(&mut originally_constant),
                 pending_poisson: Vec::new(),
+                pending_gamma_aux: Vec::new(),
             };
 
             // Determine yield expression: base rate * optional <pdf>_norm * optional ExtendPdf norm * r * lnN * rateParams.

@@ -4363,6 +4363,99 @@ fn export_hs3_function(name: &str, fdef: &RooFuncDef) -> Result<JsonValue, Strin
             );
             o.insert("theta".to_string(), JsonValue::String(theta.clone()));
         }
+        RooFuncDef::Spline1D {
+            x,
+            xs,
+            ys,
+            interp_type,
+        } => {
+            o.insert("type".to_string(), JsonValue::String("spline_1d".to_string()));
+            o.insert("x".to_string(), JsonValue::String(x.clone()));
+            o.insert("xs".to_string(), json_f64_vec(xs)?);
+            o.insert("ys".to_string(), json_f64_vec(ys)?);
+            o.insert(
+                "interp_type".to_string(),
+                JsonValue::String(interp_type.clone()),
+            );
+        }
+        RooFuncDef::HistFunc {
+            observables,
+            data_hist,
+            interpolation_order,
+            cdf_boundaries,
+        } => {
+            o.insert("type".to_string(), JsonValue::String("hist_func".to_string()));
+            o.insert("observables".to_string(), json_string_vec(observables));
+            o.insert("data_hist".to_string(), JsonValue::String(data_hist.clone()));
+            o.insert(
+                "interpolation_order".to_string(),
+                JsonValue::from(*interpolation_order),
+            );
+            o.insert(
+                "cdf_boundaries".to_string(),
+                JsonValue::Bool(*cdf_boundaries),
+            );
+        }
+        RooFuncDef::CmsHistFunc {
+            x,
+            bin_edges,
+            bin_widths,
+            nominal,
+            bin_errors,
+            vmorphs,
+            vtype,
+            vsmooth_par,
+            divide_by_width,
+            ..
+        } => {
+            o.insert(
+                "type".to_string(),
+                JsonValue::String("cms_hist_func".to_string()),
+            );
+            o.insert("x".to_string(), JsonValue::String(x.clone()));
+            o.insert("bin_edges".to_string(), json_f64_vec(bin_edges)?);
+            o.insert("bin_widths".to_string(), json_f64_vec(bin_widths)?);
+            o.insert("nominal".to_string(), json_f64_vec(nominal)?);
+            o.insert("bin_errors".to_string(), json_f64_vec(bin_errors)?);
+            o.insert("vmorphs".to_string(), json_string_vec(vmorphs));
+            o.insert("vtype".to_string(), JsonValue::from(*vtype));
+            o.insert("vsmooth_par".to_string(), json_f64(*vsmooth_par)?);
+            o.insert(
+                "divide_by_width".to_string(),
+                JsonValue::Bool(*divide_by_width),
+            );
+        }
+        RooFuncDef::CmsHistFuncWrapper { x, func, err, idx } => {
+            o.insert(
+                "type".to_string(),
+                JsonValue::String("cms_hist_func_wrapper".to_string()),
+            );
+            o.insert("x".to_string(), JsonValue::String(x.clone()));
+            o.insert("func".to_string(), JsonValue::String(func.clone()));
+            o.insert("err".to_string(), JsonValue::String(err.clone()));
+            o.insert("idx".to_string(), JsonValue::from(*idx as u64));
+        }
+        RooFuncDef::CmsHistErrorPropagator {
+            x,
+            funcs,
+            coeffs,
+            binpars,
+            bintypes,
+        } => {
+            o.insert(
+                "type".to_string(),
+                JsonValue::String("cms_hist_error_propagator".to_string()),
+            );
+            o.insert("x".to_string(), JsonValue::String(x.clone()));
+            o.insert("funcs".to_string(), json_string_vec(funcs));
+            o.insert("coeffs".to_string(), json_string_vec(coeffs));
+            o.insert("binpars".to_string(), json_string_vec(binpars));
+            let bt = bintypes
+                .iter()
+                .map(|row| JsonValue::Array(row.iter().map(|&u| JsonValue::from(u as u64)).collect()))
+                .collect();
+            o.insert("bintypes".to_string(), JsonValue::Array(bt));
+        }
         RooFuncDef::Unsupported {
             class_name,
             servers,
@@ -4706,6 +4799,91 @@ fn export_hs3_pdf(name: &str, pdef: &RooPdfDef) -> Result<JsonValue, String> {
                 json_f64_vec(per_pdf_corrections)?,
             );
         }
+        RooPdfDef::BifurGauss {
+            x,
+            mean,
+            sigma_l,
+            sigma_r,
+        } => {
+            o.insert(
+                "type".to_string(),
+                JsonValue::String("bifur_gauss_dist".to_string()),
+            );
+            o.insert("x".to_string(), JsonValue::String(x.clone()));
+            o.insert("mean".to_string(), JsonValue::String(mean.clone()));
+            o.insert("sigma_l".to_string(), JsonValue::String(sigma_l.clone()));
+            o.insert("sigma_r".to_string(), JsonValue::String(sigma_r.clone()));
+        }
+        RooPdfDef::Uniform { observables } => {
+            o.insert(
+                "type".to_string(),
+                JsonValue::String("uniform_dist".to_string()),
+            );
+            o.insert("observables".to_string(), json_string_vec(observables));
+        }
+        RooPdfDef::Gamma { x, gamma, beta, mu } => {
+            o.insert(
+                "type".to_string(),
+                JsonValue::String("gamma_dist".to_string()),
+            );
+            o.insert("x".to_string(), JsonValue::String(x.clone()));
+            o.insert("gamma".to_string(), JsonValue::String(gamma.clone()));
+            o.insert("beta".to_string(), JsonValue::String(beta.clone()));
+            o.insert("mu".to_string(), JsonValue::String(mu.clone()));
+        }
+        RooPdfDef::Poisson {
+            x,
+            mean,
+            no_rounding,
+            protect_negative,
+        } => {
+            o.insert(
+                "type".to_string(),
+                JsonValue::String("poisson_dist".to_string()),
+            );
+            o.insert("x".to_string(), JsonValue::String(x.clone()));
+            o.insert("mean".to_string(), JsonValue::String(mean.clone()));
+            o.insert("no_rounding".to_string(), JsonValue::Bool(*no_rounding));
+            o.insert(
+                "protect_negative".to_string(),
+                JsonValue::Bool(*protect_negative),
+            );
+        }
+        RooPdfDef::ParametricHist {
+            x,
+            pars,
+            bin_edges,
+            morph_coeffs,
+            smooth_region,
+            ..
+        } => {
+            o.insert(
+                "type".to_string(),
+                JsonValue::String("parametric_hist_dist".to_string()),
+            );
+            o.insert("x".to_string(), JsonValue::String(x.clone()));
+            o.insert("pars".to_string(), json_string_vec(pars));
+            o.insert("bin_edges".to_string(), json_f64_vec(bin_edges)?);
+            if !morph_coeffs.is_empty() {
+                o.insert("morph_coeffs".to_string(), json_string_vec(morph_coeffs));
+                o.insert("smooth_region".to_string(), json_f64(*smooth_region)?);
+            }
+        }
+        RooPdfDef::RealSumPdf {
+            funcs,
+            coeffs,
+            extended,
+            do_floor,
+        } => {
+            o.insert(
+                "type".to_string(),
+                JsonValue::String("real_sum_dist".to_string()),
+            );
+            o.insert("funcs".to_string(), json_string_vec(funcs));
+            o.insert("coeffs".to_string(), json_string_vec(coeffs));
+            o.insert("extended".to_string(), JsonValue::Bool(*extended));
+            o.insert("do_floor".to_string(), JsonValue::Bool(*do_floor));
+        }
         RooPdfDef::Unsupported {
             class_name,
             servers,
@@ -4950,6 +5128,96 @@ pub fn validate_workspace(graph: &RooWorkspaceGraph) -> Result<(), String> {
                     if !is_real_arg(a) {
                         return Err(format!(
                             "asym_pow '{fname}': {lbl} references unknown variable/function '{a}'"
+                        ));
+                    }
+                }
+            }
+            RooFuncDef::Spline1D { x, xs, ys, .. } => {
+                if !is_real_arg(x) {
+                    return Err(format!(
+                        "spline_1d '{fname}': x references unknown variable/function '{x}'"
+                    ));
+                }
+                if xs.len() != ys.len() || xs.len() < 2 {
+                    return Err(format!(
+                        "spline_1d '{fname}': need matching knot arrays with >= 2 points (got {} and {})",
+                        xs.len(),
+                        ys.len()
+                    ));
+                }
+                if xs.iter().any(|v| !v.is_finite()) || ys.iter().any(|v| !v.is_finite()) {
+                    return Err(format!("spline_1d '{fname}': non-finite knot value"));
+                }
+            }
+            RooFuncDef::HistFunc {
+                observables,
+                data_hist,
+                ..
+            } => {
+                for obs in observables {
+                    if !is_any_arg(obs) {
+                        return Err(format!(
+                            "hist_func '{fname}': unknown observable '{obs}'"
+                        ));
+                    }
+                }
+                if !data_hist.is_empty() && !graph.data_hists.contains_key(data_hist) {
+                    return Err(format!(
+                        "hist_func '{fname}': unknown data_hist '{data_hist}'"
+                    ));
+                }
+            }
+            RooFuncDef::CmsHistFunc { x, vmorphs, .. } => {
+                if !is_real_arg(x) {
+                    return Err(format!("cms_hist_func '{fname}': unknown observable '{x}'"));
+                }
+                for m in vmorphs {
+                    if !is_real_arg(m) {
+                        return Err(format!(
+                            "cms_hist_func '{fname}': unknown vmorph parameter '{m}'"
+                        ));
+                    }
+                }
+            }
+            RooFuncDef::CmsHistFuncWrapper { x, func, err, .. } => {
+                for (lbl, a) in [("x", x), ("func", func), ("err", err)] {
+                    if !is_real_arg(a) {
+                        return Err(format!(
+                            "cms_hist_func_wrapper '{fname}': unknown {lbl} '{a}'"
+                        ));
+                    }
+                }
+            }
+            RooFuncDef::CmsHistErrorPropagator {
+                x,
+                funcs,
+                coeffs,
+                binpars,
+                ..
+            } => {
+                if !is_real_arg(x) {
+                    return Err(format!(
+                        "cms_hist_error_propagator '{fname}': unknown observable '{x}'"
+                    ));
+                }
+                for f in funcs {
+                    if !is_real_arg(f) {
+                        return Err(format!(
+                            "cms_hist_error_propagator '{fname}': unknown func '{f}'"
+                        ));
+                    }
+                }
+                for c in coeffs {
+                    if !is_real_arg(c) {
+                        return Err(format!(
+                            "cms_hist_error_propagator '{fname}': unknown coeff '{c}'"
+                        ));
+                    }
+                }
+                for bp in binpars {
+                    if !is_real_arg(bp) {
+                        return Err(format!(
+                            "cms_hist_error_propagator '{fname}': unknown binpar '{bp}'"
                         ));
                     }
                 }
@@ -5268,6 +5536,64 @@ pub fn validate_workspace(graph: &RooWorkspaceGraph) -> Result<(), String> {
                     check_pdf(pname, "pdfs", p)?;
                 }
             }
+            RooPdfDef::BifurGauss {
+                x,
+                mean,
+                sigma_l,
+                sigma_r,
+            } => {
+                check_real(pname, "x", x)?;
+                check_real(pname, "mean", mean)?;
+                check_real(pname, "sigma_l", sigma_l)?;
+                check_real(pname, "sigma_r", sigma_r)?;
+            }
+            RooPdfDef::Uniform { observables } => {
+                if observables.is_empty() {
+                    return Err(format!("uniform pdf '{pname}': empty observables list"));
+                }
+                for obs in observables {
+                    check_real(pname, "observables", obs)?;
+                }
+            }
+            RooPdfDef::Gamma { x, gamma, beta, mu } => {
+                check_real(pname, "x", x)?;
+                check_real(pname, "gamma", gamma)?;
+                check_real(pname, "beta", beta)?;
+                check_real(pname, "mu", mu)?;
+            }
+            RooPdfDef::Poisson { x, mean, .. } => {
+                check_real(pname, "x", x)?;
+                check_real(pname, "mean", mean)?;
+            }
+            RooPdfDef::ParametricHist {
+                x,
+                pars,
+                bin_edges,
+                morph_coeffs,
+                ..
+            } => {
+                check_real(pname, "x", x)?;
+                for p in pars {
+                    check_real(pname, "pars", p)?;
+                }
+                for m in morph_coeffs {
+                    check_real(pname, "morph_coeffs", m)?;
+                }
+                if !bin_edges.is_empty() {
+                    validate_strictly_increasing(bin_edges, &format!("parametric_hist '{pname}'.bin_edges"))?;
+                }
+            }
+            RooPdfDef::RealSumPdf { funcs, coeffs, .. } => {
+                if funcs.is_empty() {
+                    return Err(format!("real_sum pdf '{pname}': empty funcs list"));
+                }
+                for f in funcs {
+                    check_real(pname, "funcs", f)?;
+                }
+                for c in coeffs {
+                    check_real(pname, "coeffs", c)?;
+                }
+            }
             RooPdfDef::Unsupported { .. } => {}
         }
     }
@@ -5421,6 +5747,7 @@ fn pdf_children(pdef: &RooPdfDef) -> Vec<&str> {
         RooPdfDef::Simultaneous { channel_pdfs, .. } => {
             channel_pdfs.iter().map(|(_, p)| p.as_str()).collect()
         }
+        RooPdfDef::RealSumPdf { funcs, .. } => funcs.iter().map(String::as_str).collect(),
         _ => Vec::new(),
     }
 }
@@ -5951,6 +6278,44 @@ fn describe_pdf(pdef: &RooPdfDef) -> String {
             "MultiPdf(cat={cat}, cFactor={correction}, pdfs=[{}])",
             pdfs.join(", ")
         ),
+        RooPdfDef::BifurGauss {
+            x,
+            mean,
+            sigma_l,
+            sigma_r,
+        } => format!("BifurGauss(x={x}, mean={mean}, sigmaL={sigma_l}, sigmaR={sigma_r})"),
+        RooPdfDef::Uniform { observables } => {
+            format!("Uniform(x=[{}])", observables.join(", "))
+        }
+        RooPdfDef::Gamma { x, gamma, beta, mu } => {
+            format!("Gamma(x={x}, gamma={gamma}, beta={beta}, mu={mu})")
+        }
+        RooPdfDef::Poisson {
+            x,
+            mean,
+            no_rounding,
+            ..
+        } => format!("Poisson(x={x}, mean={mean}, no_rounding={no_rounding})"),
+        RooPdfDef::ParametricHist {
+            x,
+            pars,
+            morph_coeffs,
+            ..
+        } => format!(
+            "ParametricHist(x={x}, bins={}, morphs={})",
+            pars.len(),
+            morph_coeffs.len()
+        ),
+        RooPdfDef::RealSumPdf {
+            funcs,
+            coeffs,
+            extended,
+            ..
+        } => format!(
+            "RealSumPdf(funcs=[{}], coeffs=[{}], extended={extended})",
+            funcs.join(", "),
+            coeffs.join(", ")
+        ),
         RooPdfDef::Unsupported {
             class_name,
             servers,
@@ -5992,6 +6357,45 @@ fn describe_func(fdef: &RooFuncDef) -> String {
             kappa_high,
             theta,
         } => format!("AsymPow(lo={kappa_low}, hi={kappa_high}, theta={theta})"),
+        RooFuncDef::Spline1D {
+            x,
+            xs,
+            interp_type,
+            ..
+        } => format!("Spline1D(x={x}, knots={}, type={interp_type})", xs.len()),
+        RooFuncDef::HistFunc {
+            observables,
+            data_hist,
+            interpolation_order,
+            ..
+        } => format!(
+            "HistFunc(obs=[{}], hist={data_hist}, order={interpolation_order})",
+            observables.join(", ")
+        ),
+        RooFuncDef::CmsHistFunc {
+            x,
+            nominal,
+            vmorphs,
+            vtype,
+            ..
+        } => format!(
+            "CMSHistFunc(x={x}, bins={}, vmorphs={}, vtype={vtype})",
+            nominal.len(),
+            vmorphs.len()
+        ),
+        RooFuncDef::CmsHistFuncWrapper { x, func, err, idx } => {
+            format!("CMSHistFuncWrapper(x={x}, func={func}, err={err}, idx={idx})")
+        }
+        RooFuncDef::CmsHistErrorPropagator {
+            x,
+            funcs,
+            binpars,
+            ..
+        } => format!(
+            "CMSHistErrorPropagator(x={x}, funcs={}, binpars={})",
+            funcs.len(),
+            binpars.len()
+        ),
         RooFuncDef::Unsupported {
             class_name,
             servers,

@@ -1695,7 +1695,17 @@ impl ProdPdf {
                 Pdf::Chebychev(p) => vec![p.obs_idx],
                 Pdf::Laurent(p) => vec![p.obs_idx],
                 Pdf::Dijet(p) => vec![p.obs_idx],
+                Pdf::BifurGauss(p) => vec![p.obs_idx],
+                Pdf::Uniform(p) => {
+                    let mut v = p.obs_indices.clone();
+                    v.sort_unstable();
+                    v.dedup();
+                    v
+                }
+                Pdf::Gamma(p) => vec![p.obs_idx],
+                Pdf::Poisson(p) => vec![p.obs_idx],
                 Pdf::Hist(p) => vec![p.obs_idx],
+                Pdf::ParametricHist(p) => vec![p.obs_idx],
                 Pdf::ParametricShapeBin(p) => cond_norm_obs(&p.pdf, cobs),
                 Pdf::Add(a) => {
                     let mut v = Vec::new();
@@ -2920,5 +2930,505 @@ impl ParametricShapeBinPdf {
 
     pub fn collect_obs(&self, out: &mut Vec<usize>) {
         self.pdf.collect_obs(out);
+    }
+}
+
+// ============================================================================
+// 6. ParametricHistPdf (RooParametricHist / CMSHistFunc / CMSHistErrorPropagator / RooRealSumPdf)
+// ============================================================================
+
+/// Binned 1D histogram PDF with differentiable per-bin expected yields $Y_b(\theta)$
+/// (`RooParametricHist`, `CMSHistFunc`, `CMSHistFuncWrapper`, `CMSHistErrorPropagator`,
+/// and binned `RooRealSumPdf`).
+///
+/// For $x \in [e_b, e_{b+1})$, the unnormalized density is
+/// $$g(x; \theta) = \frac{\max(Y_b(\theta), \text{min\_bin\_yield})}{e_{b+1} - e_b},$$
+/// so the exact integral over bin $b$ is $\max(Y_b(\theta), \text{min\_bin\_yield})$ and the exact
+/// normalized bin probability is $p_b(\theta) = \tilde{Y}_b(\theta) / \sum_j \tilde{Y}_j(\theta)$.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParametricHistPdf {
+    pub obs_idx: usize,
+    /// Strictly increasing bin edges (length $B + 1$).
+    pub bin_edges: Vec<f64>,
+    /// Per-bin expected yield (integral over bin $b$) parameter expressions (length $B$).
+    pub bin_yields: Vec<ParamRef>,
+    /// Per-bin lower floor applied to each bin yield (`>= 0.0`, e.g. `1e-9` for `CMSHistFunc`).
+    pub min_bin_yield: f64,
+}
+
+impl ParametricHistPdf {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.bin_edges.len() < 2 {
+            return Err("ParametricHistPdf requires at least 2 bin edges".into());
+        }
+        if self.bin_yields.len() + 1 != self.bin_edges.len() {
+            return Err(format!(
+                "ParametricHistPdf bin_yields length ({}) must equal bin_edges.len() - 1 ({})",
+                self.bin_yields.len(),
+                self.bin_edges.len() - 1
+            ));
+        }
+        for w in self.bin_edges.windows(2) {
+            if !w[0].is_finite() || !w[1].is_finite() || w[1] <= w[0] {
+                return Err(format!(
+                    "ParametricHistPdf bin_edges must be finite and strictly increasing, got {}..{}",
+                    w[0], w[1]
+                ));
+            }
+        }
+        if !self.min_bin_yield.is_finite() || self.min_bin_yield < 0.0 {
+            return Err(format!(
+                "ParametricHistPdf min_bin_yield must be finite >= 0, got {}",
+                self.min_bin_yield
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn eval_bin_yield_and_accum(
+        &self,
+        b: usize,
+        x: &[f64],
+        params: &[f64],
+        scale: f64,
+        grad_out: &mut [f64],
+    ) -> f64 {
+        let floor = self.min_bin_yield.max(0.0);
+        let raw = self.bin_yields[b].eval_at(x, params);
+        if !raw.is_finite() || raw <= floor {
+            return floor * scale;
+        }
+        if !grad_out.is_empty() && scale != 0.0 {
+            self.bin_yields[b].accum_grad_at(x, params, scale, grad_out);
+        }
+        raw * scale
+    }
+
+    #[inline]
+    fn edges_match(&self, edges: &[f64]) -> bool {
+        self.bin_edges.len() == edges.len()
+            && self
+                .bin_edges
+                .iter()
+                .zip(edges)
+                .all(|(&a, &b)| (a - b).abs() <= 1e-12 * (1.0 + a.abs().max(b.abs())))
+    }
+
+    /// Evaluate unnormalized bin density $\tilde{Y}_b(\theta) / (e_{b+1} - e_b)$ and exact gradient.
+    pub fn eval_unnorm_and_grad(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> f64 {
+        let nb = self.bin_yields.len();
+        if nb == 0 || self.bin_edges.len() != nb + 1 {
+            return 0.0;
+        }
+        let xv = x.get(self.obs_idx).copied().unwrap_or(f64::NAN);
+        if !xv.is_finite() || xv < self.bin_edges[0] || xv > self.bin_edges[nb] {
+            return 0.0;
+        }
+        let idx = self.bin_edges.partition_point(|&e| e <= xv);
+        let b = if idx == 0 { 0 } else { (idx - 1).min(nb - 1) };
+        let width = self.bin_edges[b + 1] - self.bin_edges[b];
+        if width <= 0.0 || !width.is_finite() {
+            return 0.0;
+        }
+        self.eval_bin_yield_and_accum(b, x, params, 1.0 / width, grad_out)
+    }
+
+    /// Exact integral of [`Self::eval_unnorm_and_grad`] over `domain[self.obs_idx]` and gradient.
+    pub fn integral_and_grad_at(
+        &self,
+        cond_x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        self.validate()?;
+        let (lo, hi) = domain_1d(domain, self.obs_idx)?;
+        let nb = self.bin_yields.len();
+        let mut total = 0.0_f64;
+        for b in 0..nb {
+            let e0 = self.bin_edges[b];
+            let e1 = self.bin_edges[b + 1];
+            let a = lo.max(e0);
+            let c = hi.min(e1);
+            if c > a {
+                let frac = if a == e0 && c == e1 {
+                    1.0
+                } else {
+                    (c - a) / (e1 - e0)
+                };
+                total += self.eval_bin_yield_and_accum(b, cond_x, params, frac, grad_out);
+            }
+        }
+        Ok(total)
+    }
+
+    /// Exact normalized bin probabilities $p_b(\theta) = \tilde{Y}_b / \sum_j \tilde{Y}_j$ and
+    /// their exact Jacobians $\partial p_b / \partial\theta$ on `self.bin_edges`.
+    pub fn bin_probs_and_grad(
+        &self,
+        params: &[f64],
+    ) -> Result<(Vec<f64>, Vec<Vec<f64>>), String> {
+        self.validate()?;
+        let nb = self.bin_yields.len();
+        let n_params = params.len();
+        let mut raw_y = Vec::with_capacity(nb);
+        let mut raw_g = Vec::with_capacity(nb);
+        let mut total_y = 0.0_f64;
+        let mut total_g = vec![0.0_f64; n_params];
+        for b in 0..nb {
+            let mut gb = vec![0.0_f64; n_params];
+            let yb = self.eval_bin_yield_and_accum(b, &[], params, 1.0, &mut gb);
+            total_y += yb;
+            for j in 0..n_params {
+                total_g[j] += gb[j];
+            }
+            raw_y.push(yb);
+            raw_g.push(gb);
+        }
+        if !total_y.is_finite() || total_y <= 0.0 {
+            return Err(format!(
+                "ParametricHistPdf total yield must be > 0, got {total_y}"
+            ));
+        }
+        let inv_tot = 1.0 / total_y;
+        let mut probs = Vec::with_capacity(nb);
+        let mut grads = Vec::with_capacity(nb);
+        for b in 0..nb {
+            let pb = raw_y[b] * inv_tot;
+            let mut dpb = vec![0.0_f64; n_params];
+            for j in 0..n_params {
+                dpb[j] = (raw_g[b][j] - pb * total_g[j]) * inv_tot;
+            }
+            probs.push(pb);
+            grads.push(dpb);
+        }
+        Ok((probs, grads))
+    }
+
+    /// Exact normalized bin probabilities and Jacobians over arbitrary target `edges` (fast $O(B)$
+    /// path when `edges` matches `self.bin_edges`).
+    pub fn bin_integrals_and_grad(
+        &self,
+        edges: &[f64],
+        params: &[f64],
+    ) -> Result<(Vec<f64>, Vec<Vec<f64>>), String> {
+        self.validate()?;
+        if self.edges_match(edges) {
+            return self.bin_probs_and_grad(params);
+        }
+        let n_target = edges.len().saturating_sub(1);
+        let n_params = params.len();
+        let mut raw_i = Vec::with_capacity(n_target);
+        let mut raw_g = Vec::with_capacity(n_target);
+        let mut total_i = 0.0_f64;
+        let mut total_g = vec![0.0_f64; n_params];
+        let mut dom = vec![(0.0, 1.0); self.obs_idx + 1];
+        for b in 0..n_target {
+            dom[self.obs_idx] = (edges[b], edges[b + 1]);
+            let mut gb = vec![0.0_f64; n_params];
+            let ib = self.integral_and_grad_at(&[], &dom, params, &mut gb)?;
+            total_i += ib;
+            for j in 0..n_params {
+                total_g[j] += gb[j];
+            }
+            raw_i.push(ib);
+            raw_g.push(gb);
+        }
+        if !total_i.is_finite() || total_i <= 0.0 {
+            return Err(format!(
+                "ParametricHistPdf total integral over target edges must be > 0, got {total_i}"
+            ));
+        }
+        let inv_tot = 1.0 / total_i;
+        let mut probs = Vec::with_capacity(n_target);
+        let mut grads = Vec::with_capacity(n_target);
+        for b in 0..n_target {
+            let pb = raw_i[b] * inv_tot;
+            let mut dpb = vec![0.0_f64; n_params];
+            for j in 0..n_params {
+                dpb[j] = (raw_g[b][j] - pb * total_g[j]) * inv_tot;
+            }
+            probs.push(pb);
+            grads.push(dpb);
+        }
+        Ok((probs, grads))
+    }
+
+    /// Normalized density evaluation and exact parameter gradient.
+    pub fn eval_norm_and_grad(
+        &self,
+        x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        self.validate()?;
+        let want_grad = !grad_out.is_empty();
+        let mut gx = if want_grad {
+            vec![0.0_f64; grad_out.len()]
+        } else {
+            Vec::new()
+        };
+        let mut gz = if want_grad {
+            vec![0.0_f64; grad_out.len()]
+        } else {
+            Vec::new()
+        };
+        let val = self.eval_unnorm_and_grad(x, params, &mut gx);
+        let z = self.integral_and_grad_at(x, domain, params, &mut gz)?;
+        if !z.is_finite() || z <= 0.0 {
+            return Err(format!(
+                "ParametricHistPdf has non-positive normalization integral {z}"
+            ));
+        }
+        let p = val / z;
+        if want_grad {
+            let inv_z = 1.0 / z;
+            for i in 0..grad_out.len() {
+                grad_out[i] += (gx[i] - p * gz[i]) * inv_z;
+            }
+        }
+        Ok(p)
+    }
+
+    /// Fast batch evaluation for unbinned event tables: evaluates all $B$ bin probabilities ONCE,
+    /// then accumulates weighted bin counts in one $O(N \log B)$ pass.
+    pub fn eval_log_norm_batch(
+        &self,
+        columns: &[&[f64]],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        weights: Option<&[f64]>,
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        self.validate()?;
+        let n_events = super::validate_batch_columns(columns, weights)?;
+        if n_events == 0 {
+            return Ok(0.0);
+        }
+        let (lo, hi) = domain_1d(domain, self.obs_idx)?;
+        let nb = self.bin_yields.len();
+        let full = (lo - self.bin_edges[0]).abs() <= 1e-12
+            && (hi - self.bin_edges[nb]).abs() <= 1e-12;
+        let col = columns.get(self.obs_idx).ok_or_else(|| {
+            format!(
+                "observable {} out of bounds for columns of length {}",
+                self.obs_idx,
+                columns.len()
+            )
+        })?;
+        if full {
+            let (probs, grads) = self.bin_probs_and_grad(params)?;
+            let mut counts = vec![0.0_f64; nb];
+            let mut total_ll = 0.0_f64;
+            for (e, &xv) in col.iter().enumerate() {
+                let we = weights.map_or(1.0, |w| w[e]);
+                if !xv.is_finite() || xv < self.bin_edges[0] || xv > self.bin_edges[nb] {
+                    return Err(format!(
+                        "event {e} value {xv} outside ParametricHistPdf range [{}, {}]",
+                        self.bin_edges[0], self.bin_edges[nb]
+                    ));
+                }
+                let idx = self.bin_edges.partition_point(|&edge| edge <= xv);
+                let b = if idx == 0 { 0 } else { (idx - 1).min(nb - 1) };
+                let pb = probs[b];
+                let width = self.bin_edges[b + 1] - self.bin_edges[b];
+                if !pb.is_finite() || pb <= 0.0 {
+                    return Err(format!(
+                        "non-positive ParametricHistPdf probability {pb} in bin {b}"
+                    ));
+                }
+                total_ll += we * (pb / width).ln();
+                counts[b] += we;
+            }
+            if !grad_out.is_empty() {
+                for b in 0..nb {
+                    let nb_cnt = counts[b];
+                    if nb_cnt != 0.0 {
+                        let fac = nb_cnt / probs[b];
+                        for (dst, &src) in grad_out.iter_mut().zip(&grads[b]) {
+                            *dst += fac * src;
+                        }
+                    }
+                }
+            }
+            return Ok(total_ll);
+        }
+
+        // Subrange fallback.
+        let want_grad = !grad_out.is_empty();
+        let mut z_grad = if want_grad {
+            vec![0.0_f64; grad_out.len()]
+        } else {
+            Vec::new()
+        };
+        let z = self.integral_and_grad_at(&[], domain, params, &mut z_grad)?;
+        if !z.is_finite() || z <= 0.0 {
+            return Err(format!("ParametricHistPdf has non-positive integral {z}"));
+        }
+        let ln_z = z.ln();
+        let mut total_ll = 0.0_f64;
+        let mut sum_w = 0.0_f64;
+        let mut x_buf = vec![0.0_f64; columns.len()];
+        let mut g_scratch = if want_grad {
+            vec![0.0_f64; grad_out.len()]
+        } else {
+            Vec::new()
+        };
+        for e in 0..n_events {
+            let we = weights.map_or(1.0, |w| w[e]);
+            for (c, ccol) in columns.iter().enumerate() {
+                x_buf[c] = ccol[e];
+            }
+            if want_grad {
+                g_scratch.fill(0.0);
+                let g = self.eval_unnorm_and_grad(&x_buf, params, &mut g_scratch);
+                if !g.is_finite() || g <= 0.0 {
+                    return Err(format!(
+                        "non-positive ParametricHistPdf value {g} at event {e}"
+                    ));
+                }
+                total_ll += we * (g.ln() - ln_z);
+                sum_w += we;
+                let fac = we / g;
+                for (dst, &src) in grad_out.iter_mut().zip(&g_scratch) {
+                    *dst += fac * src;
+                }
+            } else {
+                let g = self.eval_unnorm_and_grad(&x_buf, params, &mut []);
+                if !g.is_finite() || g <= 0.0 {
+                    return Err(format!(
+                        "non-positive ParametricHistPdf value {g} at event {e}"
+                    ));
+                }
+                total_ll += we * (g.ln() - ln_z);
+            }
+        }
+        if want_grad {
+            let fac = sum_w / z;
+            for (dst, &zg) in grad_out.iter_mut().zip(&z_grad) {
+                *dst -= fac * zg;
+            }
+        }
+        Ok(total_ll)
+    }
+
+    /// Exact sampling on `domain[self.obs_idx]`: draw bin $b$ proportional to overlap yield, then
+    /// uniform within `[a, c]`.
+    pub fn sample(
+        &self,
+        domain: &[(f64, f64)],
+        params: &[f64],
+        n: usize,
+        rng: &mut Rng,
+    ) -> Result<Vec<Vec<f64>>, String> {
+        self.validate()?;
+        let (lo, hi) = domain_1d(domain, self.obs_idx)?;
+        let col = self.sample_1d(&[], lo, hi, params, n, rng)?;
+        let mut out = vec![vec![0.0; n]; domain.len()];
+        out[self.obs_idx] = col;
+        Ok(out)
+    }
+
+    pub fn sample_1d(
+        &self,
+        cond_x: &[f64],
+        lo: f64,
+        hi: f64,
+        params: &[f64],
+        n: usize,
+        rng: &mut Rng,
+    ) -> Result<Vec<f64>, String> {
+        self.validate()?;
+        let mut segs: Vec<(f64, f64, f64)> = Vec::new();
+        let mut total = 0.0_f64;
+        for b in 0..self.bin_yields.len() {
+            let e0 = self.bin_edges[b];
+            let e1 = self.bin_edges[b + 1];
+            let a = lo.max(e0);
+            let c = hi.min(e1);
+            if c > a {
+                let yb = self.eval_bin_yield_and_accum(b, cond_x, params, 1.0, &mut []);
+                let mass = yb * ((c - a) / (e1 - e0));
+                if mass > 0.0 {
+                    total += mass;
+                    segs.push((a, c, total));
+                }
+            }
+        }
+        if total <= 0.0 {
+            return Err("ParametricHistPdf has zero probability mass on domain".into());
+        }
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            let target = rng.uniform() * total;
+            let idx = segs
+                .partition_point(|&(_, _, cum)| cum < target)
+                .min(segs.len() - 1);
+            let (a, c, _) = segs[idx];
+            out.push(a + rng.uniform() * (c - a));
+        }
+        Ok(out)
+    }
+
+    /// Peak features `(bin_center, bin_width)` for bins carrying significant density.
+    pub(crate) fn features_at(
+        &self,
+        obs_idx: usize,
+        cond_x: &[f64],
+        params: &[f64],
+    ) -> Vec<(f64, f64)> {
+        if self.obs_idx != obs_idx || self.bin_yields.is_empty() {
+            return Vec::new();
+        }
+        let nb = self.bin_yields.len();
+        let mut dens = Vec::with_capacity(nb);
+        let mut max_d = 0.0_f64;
+        for b in 0..nb {
+            let w = self.bin_edges[b + 1] - self.bin_edges[b];
+            let yb = self.eval_bin_yield_and_accum(b, cond_x, params, 1.0, &mut []);
+            let d = if w > 0.0 { yb / w } else { 0.0 };
+            if d.is_finite() {
+                max_d = max_d.max(d);
+            }
+            dens.push(d);
+        }
+        if max_d <= 0.0 {
+            return Vec::new();
+        }
+        let range = self.bin_edges[nb] - self.bin_edges[0];
+        let mut feats = Vec::new();
+        for b in 0..nb {
+            let d = dens[b];
+            let w = self.bin_edges[b + 1] - self.bin_edges[b];
+            let is_local_peak =
+                (b == 0 || d >= dens[b - 1]) && (b + 1 == nb || d >= dens[b + 1]);
+            if d >= 0.1 * max_d && (is_local_peak || w < range / 16.0) {
+                feats.push((0.5 * (self.bin_edges[b] + self.bin_edges[b + 1]), w));
+            }
+        }
+        feats
+    }
+
+    pub(crate) fn breakpoints_at(&self, obs_idx: usize) -> Vec<f64> {
+        if self.obs_idx == obs_idx {
+            self.bin_edges.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn collect_params(&self, out: &mut Vec<usize>) {
+        for y in &self.bin_yields {
+            y.collect_params(out);
+        }
+    }
+
+    pub fn collect_obs(&self, out: &mut Vec<usize>) {
+        out.push(self.obs_idx);
+        for y in &self.bin_yields {
+            y.collect_obs(out);
+        }
     }
 }
