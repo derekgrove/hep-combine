@@ -1,6 +1,10 @@
 # Build, lint, and test on every push, with the Rust image from CERN's mirror of Docker Hub.
-test:
+default:
   image: registry.cern.ch/docker.io/library/rust:1.91
+  before_script:
+    - rustup component add clippy
+
+test:
   script:
     # Static analysis gate: zero warnings permitted in library and binary targets.
     - cargo clippy --lib --bins --locked -- -D warnings
@@ -18,7 +22,6 @@ test:
 
 # Build the Python abi3 wheel with maturin and run its unittest suite.
 python:
-  image: registry.cern.ch/docker.io/library/rust:1.91
   script:
     - apt-get update -qq && apt-get install -y -qq python3-pip > /dev/null
     - export PIP_BREAK_SYSTEM_PACKAGES=1 PIP_ROOT_USER_ACTION=ignore
