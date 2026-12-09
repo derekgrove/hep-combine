@@ -4,13 +4,15 @@
 //! (`G2.04`–`G2.06`).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::datacard::{matches as glob_matches, Datacard, ShapesLine};
 use crate::formula::{CmpOp, Expr, LogicOp};
 use crate::model::Model;
 use crate::parametric::{
-    BinnedParametricData, ParamComponent, ParametricChannel, ParametricModel, UnbinnedDataset,
+    BinnedParametricData, CountConstraint, ParamComponent, ParametricChannel, ParametricModel,
+    UnbinnedDataset,
 };
 use crate::pdfs::{
     normalize_fft_bins, AddMode, AddPdf, Argus, Bernstein, BifurGauss, BreitWigner, BufferStrategy,
@@ -266,7 +268,6 @@ fn compile_workspace_inner(
              (specify CompileOptions::pdf_name/data_name or use compile_workspace_strict to disable heuristic selection)",
             graph.name, top_pdf_name, selected_data_name
         );
-        eprintln!("warning: {warn}");
         ctx.warnings.push(warn);
     }
 
@@ -277,10 +278,6 @@ fn compile_workspace_inner(
 
     // Strip any top-level constraint factors (e.g. ProdPdf([sim_pdf, constr_1, ...])).
     let top_physics = ctx.strip_top_constraints(&top_pdf_name, &top_obs_names)?;
-    let mut poisson_constraints: Vec<PoissonConstraintSpec> = Vec::new();
-    std::mem::swap(&mut poisson_constraints, &mut ctx.pending_poisson);
-    let mut gamma_aux_constraints: Vec<GammaAuxSpec> = Vec::new();
-    std::mem::swap(&mut gamma_aux_constraints, &mut ctx.pending_gamma_aux);
 
     match top_physics.as_slice() {
         [] => {
@@ -313,16 +310,6 @@ fn compile_workspace_inner(
         }
     }
 
-    // Drain any Poisson & Gamma constraints discovered inside per-channel ProdPdfs as well.
-    poisson_constraints.append(&mut ctx.pending_poisson);
-    for pc in poisson_constraints {
-        ctx.add_poisson_constraint_channel(pc)?;
-    }
-    gamma_aux_constraints.append(&mut ctx.pending_gamma_aux);
-    for gc in gamma_aux_constraints {
-        ctx.add_gamma_aux_channel(gc)?;
-    }
-
     ctx.finalize_pois()?;
     let (model, discrete_slots, mut warnings) = ctx.finish()?;
     let init_nll = model.nll(&model.initial);
@@ -332,7 +319,6 @@ fn compile_workspace_inner(
              verify PDF/dataset selection, observable bounds, or initial parameter values",
             graph.name, top_pdf_name, selected_data_name
         );
-        eprintln!("warning: {warn}");
         warnings.push(warn);
     }
     Ok(CompiledWorkspace {
@@ -369,13 +355,25 @@ pub fn load_and_compile(
             compile_parametric_datacard(path, &mass_str, opts, log)?
         }
         _ => {
-            // Inspect content magic / structure when extension is absent or non-standard.
-            let raw = std::fs::read(path)
-                .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-            if raw.starts_with(b"root") {
+            // Inspect only the first 4 magic bytes before dispatching ROOT vs text (`WS-20`).
+            let mut f = std::fs::File::open(path)
+                .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+            let mut magic = [0u8; 4];
+            let mut got = 0usize;
+            while got < 4 {
+                match f.read(&mut magic[got..]) {
+                    Ok(0) => break,
+                    Ok(n) => got += n,
+                    Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
+                }
+            }
+            drop(f);
+            if got == 4 && &magic == b"root" {
                 let graph = read_rooworkspace(path, ws_name)?;
                 compile_workspace(&graph, opts)?
             } else {
+                let raw = std::fs::read(path)
+                    .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
                 let text = String::from_utf8(raw).map_err(|e| {
                     format!(
                         "{} is neither a ROOT file nor valid UTF-8 text: {e}",
@@ -1940,23 +1938,6 @@ fn collect_used_obs_in_real(
 // =============================================================================
 
 #[derive(Debug, Clone)]
-struct PoissonConstraintSpec {
-    name: String,
-    yield_ref: ParamRef,
-    observed_n: f64,
-}
-
-#[derive(Debug, Clone)]
-struct GammaAuxSpec {
-    name: String,
-    obs_val: f64,
-    domain: (f64, f64),
-    gamma: ParamRef,
-    beta: ParamRef,
-    mu: ParamRef,
-}
-
-#[derive(Debug, Clone)]
 struct ChannelObsContext {
     obs_map: HashMap<String, usize>,
     obs_bounds: Vec<(f64, f64)>,
@@ -1974,14 +1955,14 @@ struct LowerCtx<'a> {
     requested_pois: Vec<String>,
     /// Names of all known symbols (variables + functions + formulas) for formula rewriting.
     known_symbols: HashSet<String>,
+    /// Names of any symbol declared as an observable in the workspace (guarded out of cross-channel memoization).
+    potential_obs: HashSet<String>,
+    /// Node-name memoization cache for observable-independent `RooFuncDef`/`RooFormulaDef` nodes (`WS-20`).
+    param_expr_cache: HashMap<String, LoweredExpr>,
     /// Tracks constraint PDF names already extracted so shared constraints are never duplicated.
     extracted_constraints: HashSet<String>,
     /// Tracks parameter indices that were explicitly `constant: true` in the source graph.
     originally_constant: HashSet<usize>,
-    /// Poisson auxiliary constraints lowered as 1-bin `BinnedParametric` channels.
-    pending_poisson: Vec<PoissonConstraintSpec>,
-    /// General `RooGamma` auxiliary constraints lowered as 1-event `Unbinned` channels.
-    pending_gamma_aux: Vec<GammaAuxSpec>,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -2056,21 +2037,54 @@ impl<'a> LowerCtx<'a> {
             known_symbols.insert(k.clone());
         }
 
+        let mut potential_obs = HashSet::new();
+        if let Some(m) = mc {
+            for o in &m.observables {
+                potential_obs.insert(o.clone());
+            }
+        }
+        for set_name in ["observables", "ModelConfig_Observables"] {
+            if let Some(items) = graph.named_set(set_name) {
+                for o in items {
+                    potential_obs.insert(o.clone());
+                }
+            }
+        }
+        for ds in graph.datasets.values() {
+            for o in &ds.observables {
+                potential_obs.insert(o.clone());
+            }
+        }
+        for dh in graph.data_hists.values() {
+            for o in &dh.observables {
+                potential_obs.insert(o.clone());
+            }
+        }
+
+        let mut model = ParametricModel::new();
+        for (set_name, members) in &graph.named_sets {
+            if let Some(grp) = set_name.strip_prefix("group_") {
+                if !grp.is_empty() {
+                    model.groups.push((grp.to_string(), members.clone()));
+                }
+            }
+        }
+
         Ok(Self {
             graph,
             vars,
             cats,
-            model: ParametricModel::new(),
+            model,
             discrete_slots: Vec::new(),
             warnings: Vec::new(),
             global_obs,
             declared_nuisances,
             requested_pois,
             known_symbols,
+            potential_obs,
+            param_expr_cache: HashMap::new(),
             extracted_constraints: HashSet::new(),
             originally_constant: HashSet::new(),
-            pending_poisson: Vec::new(),
-            pending_gamma_aux: Vec::new(),
         })
     }
 
@@ -2212,15 +2226,26 @@ impl<'a> LowerCtx<'a> {
     }
 
     /// Recursively lower any `RooVarDef`, `RooFuncDef`, `RooFormulaDef`, or observable reference
-    /// into a [`LoweredExpr`], detecting cyclic references cleanly.
+    /// into a [`LoweredExpr`], detecting cyclic references cleanly and memoizing shared
+    /// observable-independent nodes across channels (`WS-20`).
     fn resolve_to_expr(
         &mut self,
         name: &str,
         obs_ctx: &ChannelObsContext,
         visiting: &mut Vec<String>,
     ) -> Result<LoweredExpr, String> {
+        let (expr, _) = self.resolve_to_expr_tracked(name, obs_ctx, visiting)?;
+        Ok(expr)
+    }
+
+    fn resolve_to_expr_tracked(
+        &mut self,
+        name: &str,
+        obs_ctx: &ChannelObsContext,
+        visiting: &mut Vec<String>,
+    ) -> Result<(LoweredExpr, bool), String> {
         if let Some(&oi) = obs_ctx.obs_map.get(name) {
-            return Ok(LoweredExpr::obs(oi));
+            return Ok((LoweredExpr::obs(oi), true));
         }
 
         if visiting.iter().any(|v| v == name) {
@@ -2234,18 +2259,27 @@ impl<'a> LowerCtx<'a> {
         }
 
         if let Some(var) = self.vars.get(name) {
+            let is_pot_obs = self.potential_obs.contains(name);
             if var.constant && !self.is_poi_name(name) {
-                return Ok(LoweredExpr::constant(var.value));
+                return Ok((LoweredExpr::constant(var.value), is_pot_obs));
             }
             let idx = self.ensure_param(name)?;
-            return Ok(LoweredExpr::param(idx));
+            return Ok((LoweredExpr::param(idx), is_pot_obs));
+        }
+
+        if let Some(cached) = self.param_expr_cache.get(name) {
+            return Ok((cached.clone(), false));
         }
 
         if let Some(func) = self.graph.func(name) {
             visiting.push(name.to_string());
             let res = self.lower_func_def(name, func, obs_ctx, visiting);
             visiting.pop();
-            return res;
+            let (expr, used_obs) = res?;
+            if !used_obs {
+                self.param_expr_cache.insert(name.to_string(), expr.clone());
+            }
+            return Ok((expr, used_obs));
         }
 
         if let Some(fdef) = self.graph.formula(name) {
@@ -2258,11 +2292,15 @@ impl<'a> LowerCtx<'a> {
                 visiting,
             );
             visiting.pop();
-            return res;
+            let (expr, used_obs) = res?;
+            if !used_obs {
+                self.param_expr_cache.insert(name.to_string(), expr.clone());
+            }
+            return Ok((expr, used_obs));
         }
 
         if let Ok(num) = name.trim().parse::<f64>() {
-            return Ok(LoweredExpr::constant(num));
+            return Ok((LoweredExpr::constant(num), false));
         }
 
         Err(format!(
@@ -2288,60 +2326,72 @@ impl<'a> LowerCtx<'a> {
         func: &RooFuncDef,
         obs_ctx: &ChannelObsContext,
         visiting: &mut Vec<String>,
-    ) -> Result<LoweredExpr, String> {
+    ) -> Result<(LoweredExpr, bool), String> {
         match func {
-            RooFuncDef::Const(v) => Ok(LoweredExpr::constant(*v)),
+            RooFuncDef::Const(v) => Ok((LoweredExpr::constant(*v), false)),
             RooFuncDef::Formula {
                 expression,
                 dependents,
             } => self.lower_formula_expr(name, expression, dependents, obs_ctx, visiting),
             RooFuncDef::Product(factors) => {
                 let mut lowered = Vec::with_capacity(factors.len());
+                let mut used_obs = false;
                 for f in factors {
-                    lowered.push(self.resolve_to_expr(f, obs_ctx, visiting)?);
+                    let (e, u) = self.resolve_to_expr_tracked(f, obs_ctx, visiting)?;
+                    used_obs |= u;
+                    lowered.push(e);
                 }
-                Ok(lower_product(lowered))
+                Ok((lower_product(lowered), used_obs))
             }
             RooFuncDef::Addition(terms) => {
                 let mut lowered = Vec::with_capacity(terms.len());
+                let mut used_obs = false;
                 for t in terms {
-                    lowered.push(self.resolve_to_expr(t, obs_ctx, visiting)?);
+                    let (e, u) = self.resolve_to_expr_tracked(t, obs_ctx, visiting)?;
+                    used_obs |= u;
+                    lowered.push(e);
                 }
-                Ok(lower_addition(lowered))
+                Ok((lower_addition(lowered), used_obs))
             }
             RooFuncDef::LinearVar { var, slope, offset } => {
-                let v = self.resolve_to_expr(var, obs_ctx, visiting)?;
-                let s = self.resolve_to_expr(slope, obs_ctx, visiting)?;
-                let o = self.resolve_to_expr(offset, obs_ctx, visiting)?;
-                Ok(compose_expr(
-                    Expr::Binary(
-                        '+',
-                        Box::new(Expr::Binary(
-                            '*',
-                            Box::new(Expr::Arg(0)),
-                            Box::new(Expr::Arg(1)),
-                        )),
-                        Box::new(Expr::Arg(2)),
+                let (v, u1) = self.resolve_to_expr_tracked(var, obs_ctx, visiting)?;
+                let (s, u2) = self.resolve_to_expr_tracked(slope, obs_ctx, visiting)?;
+                let (o, u3) = self.resolve_to_expr_tracked(offset, obs_ctx, visiting)?;
+                Ok((
+                    compose_expr(
+                        Expr::Binary(
+                            '+',
+                            Box::new(Expr::Binary(
+                                '*',
+                                Box::new(Expr::Arg(0)),
+                                Box::new(Expr::Arg(1)),
+                            )),
+                            Box::new(Expr::Arg(2)),
+                        ),
+                        vec![s, v, o],
                     ),
-                    vec![s, v, o],
+                    u1 || u2 || u3,
                 ))
             }
             RooFuncDef::RecursiveFraction(items) => {
                 // RooRecursiveFraction::evaluate() = items[0] * prod_{j >= 1} (1 - items[j]).
                 let Some((first, rest)) = items.split_first() else {
-                    return Ok(LoweredExpr::constant(1.0));
+                    return Ok((LoweredExpr::constant(1.0), false));
                 };
                 let mut factors = Vec::with_capacity(items.len());
-                factors.push(self.resolve_to_expr(first, obs_ctx, visiting)?);
+                let (first_e, mut used_obs) =
+                    self.resolve_to_expr_tracked(first, obs_ctx, visiting)?;
+                factors.push(first_e);
                 for item in rest {
-                    let sub = self.resolve_to_expr(item, obs_ctx, visiting)?;
+                    let (sub, u) = self.resolve_to_expr_tracked(item, obs_ctx, visiting)?;
+                    used_obs |= u;
                     let one_minus = compose_expr(
                         Expr::Binary('-', Box::new(Expr::Number(1.0)), Box::new(Expr::Arg(0))),
                         vec![sub],
                     );
                     factors.push(one_minus);
                 }
-                Ok(lower_product(factors))
+                Ok((lower_product(factors), used_obs))
             }
             RooFuncDef::ProcessNormalization {
                 nominal,
@@ -2350,11 +2400,14 @@ impl<'a> LowerCtx<'a> {
                 other_factors,
             } => {
                 let mut exp_terms: Vec<LoweredExpr> = Vec::new();
+                let mut used_obs = false;
                 for (theta_name, log_k) in sym_log_kappas {
                     if *log_k == 0.0 {
                         continue;
                     }
-                    let theta = self.resolve_to_expr(theta_name, obs_ctx, visiting)?;
+                    let (theta, u) =
+                        self.resolve_to_expr_tracked(theta_name, obs_ctx, visiting)?;
+                    used_obs |= u;
                     exp_terms.push(compose_expr(
                         Expr::Binary('*', Box::new(Expr::Number(*log_k)), Box::new(Expr::Arg(0))),
                         vec![theta],
@@ -2363,7 +2416,9 @@ impl<'a> LowerCtx<'a> {
                 for (theta_name, raw_log_lo, raw_log_hi) in asym_log_kappas {
                     // ProcessNormalization stores raw_log_lo = ln(kappa_down) (negative for kappa_down < 1)
                     // and raw_log_hi = ln(kappa_up); Combine's logKappaForX uses log_lo = -ln(kappa_down).
-                    let theta = self.resolve_to_expr(theta_name, obs_ctx, visiting)?;
+                    let (theta, u) =
+                        self.resolve_to_expr_tracked(theta_name, obs_ctx, visiting)?;
+                    used_obs |= u;
                     let log_lo = LoweredExpr::constant(-*raw_log_lo);
                     let log_hi = LoweredExpr::constant(*raw_log_hi);
                     exp_terms.push(lower_asym_log_kappa(theta, log_lo, log_hi));
@@ -2383,18 +2438,20 @@ impl<'a> LowerCtx<'a> {
                     prod_factors.push(exp_node);
                 }
                 for other in other_factors {
-                    prod_factors.push(self.resolve_to_expr(other, obs_ctx, visiting)?);
+                    let (e, u) = self.resolve_to_expr_tracked(other, obs_ctx, visiting)?;
+                    used_obs |= u;
+                    prod_factors.push(e);
                 }
-                Ok(lower_product(prod_factors))
+                Ok((lower_product(prod_factors), used_obs))
             }
             RooFuncDef::AsymPow {
                 kappa_low,
                 kappa_high,
                 theta,
             } => {
-                let th = self.resolve_to_expr(theta, obs_ctx, visiting)?;
-                let kl = self.resolve_to_expr(kappa_low, obs_ctx, visiting)?;
-                let kh = self.resolve_to_expr(kappa_high, obs_ctx, visiting)?;
+                let (th, u1) = self.resolve_to_expr_tracked(theta, obs_ctx, visiting)?;
+                let (kl, u2) = self.resolve_to_expr_tracked(kappa_low, obs_ctx, visiting)?;
+                let (kh, u3) = self.resolve_to_expr_tracked(kappa_high, obs_ctx, visiting)?;
                 let log_lo = compose_expr(
                     Expr::Neg(Box::new(Expr::Call("log".to_string(), vec![Expr::Arg(0)]))),
                     vec![kl],
@@ -2404,9 +2461,12 @@ impl<'a> LowerCtx<'a> {
                     vec![kh],
                 );
                 let exponent = lower_asym_log_kappa(th, log_lo, log_hi);
-                Ok(compose_expr(
-                    Expr::Call("exp".to_string(), vec![Expr::Arg(0)]),
-                    vec![exponent],
+                Ok((
+                    compose_expr(
+                        Expr::Call("exp".to_string(), vec![Expr::Arg(0)]),
+                        vec![exponent],
+                    ),
+                    u1 || u2 || u3,
                 ))
             }
             RooFuncDef::Spline1D {
@@ -2417,14 +2477,18 @@ impl<'a> LowerCtx<'a> {
             } => {
                 let curve = Spline1DCurve::new(xs, ys, interp_type)
                     .map_err(|e| format!("RooSpline1D '{name}': {e}"))?;
-                let arg = self.resolve_to_expr(x, obs_ctx, visiting)?.into_param_ref();
+                let (x_expr, used_obs) = self.resolve_to_expr_tracked(x, obs_ctx, visiting)?;
+                let arg = x_expr.into_param_ref();
                 if let ParamRef::Const(xv) = arg {
-                    Ok(LoweredExpr::constant(curve.eval(xv)))
+                    Ok((LoweredExpr::constant(curve.eval(xv)), used_obs))
                 } else {
-                    Ok(LoweredExpr::from_param_ref(ParamRef::Spline1D(
-                        Box::new(curve),
-                        Box::new(arg),
-                    )))
+                    Ok((
+                        LoweredExpr::from_param_ref(ParamRef::Spline1D(
+                            Box::new(curve),
+                            Box::new(arg),
+                        )),
+                        used_obs,
+                    ))
                 }
             }
             RooFuncDef::HistFunc {
@@ -2450,10 +2514,11 @@ impl<'a> LowerCtx<'a> {
                 let edges = dh.bin_edges.first().ok_or_else(|| {
                     format!("RooHistFunc '{name}' RooDataHist '{data_hist}' has no bin edges")
                 })?;
-                let x_expr = self.resolve_to_expr(&observables[0], obs_ctx, visiting)?;
+                let (x_expr, used_obs) =
+                    self.resolve_to_expr_tracked(&observables[0], obs_ctx, visiting)?;
                 if let Expr::Number(xv) = x_expr.expr {
                     let val = lookup_hist_bin_value(edges, &dh.weights, xv);
-                    return Ok(LoweredExpr::constant(val));
+                    return Ok((LoweredExpr::constant(val), used_obs));
                 }
                 if dh.weights.is_empty() || edges.len() != dh.weights.len() + 1 {
                     return Err(format!(
@@ -2469,7 +2534,7 @@ impl<'a> LowerCtx<'a> {
                     ));
                 }
                 let tree = build_piecewise_const_expr(edges, &dh.weights);
-                Ok(compose_expr(tree, vec![x_expr]))
+                Ok((compose_expr(tree, vec![x_expr]), used_obs))
             }
             RooFuncDef::CmsHistFunc { .. }
             | RooFuncDef::CmsHistFuncWrapper { .. }
@@ -2493,7 +2558,7 @@ impl<'a> LowerCtx<'a> {
         dependents: &[String],
         obs_ctx: &ChannelObsContext,
         visiting: &mut Vec<String>,
-    ) -> Result<LoweredExpr, String> {
+    ) -> Result<(LoweredExpr, bool), String> {
         let mut eff_deps = dependents.to_vec();
         let mut known = self.known_symbols.clone();
         for o in obs_ctx.obs_map.keys() {
@@ -2516,10 +2581,13 @@ impl<'a> LowerCtx<'a> {
             }
         }
         let mut child_exprs = Vec::with_capacity(eff_deps.len());
+        let mut used_obs = false;
         for dep in &eff_deps {
-            child_exprs.push(self.resolve_to_expr(dep, obs_ctx, visiting)?);
+            let (e, u) = self.resolve_to_expr_tracked(dep, obs_ctx, visiting)?;
+            used_obs |= u;
+            child_exprs.push(e);
         }
-        Ok(compose_expr(parsed, child_exprs))
+        Ok((compose_expr(parsed, child_exprs), used_obs))
     }
 
     // -------------------------------------------------------------------------
@@ -2812,11 +2880,8 @@ impl<'a> LowerCtx<'a> {
                     // Constant mean contributes a constant NLL offset only.
                     return Ok(());
                 }
-                self.pending_poisson.push(PoissonConstraintSpec {
-                    name: format!("__constraint_poisson_{pdf_name}"),
-                    yield_ref,
-                    observed_n: obs_n,
-                });
+                self.model
+                    .add_count_constraint(CountConstraint::poisson(pdf_name, yield_ref, obs_n))?;
                 Ok(())
             }
             RooPdfDef::Gamma { x, gamma, beta, mu } => {
@@ -2868,11 +2933,11 @@ impl<'a> LowerCtx<'a> {
                             ),
                             vec![x_expr],
                         );
-                        self.pending_poisson.push(PoissonConstraintSpec {
-                            name: format!("__constraint_gamma_{pdf_name}"),
-                            yield_ref: shifted.into_param_ref(),
-                            observed_n: gv - 1.0,
-                        });
+                        self.model.add_count_constraint(CountConstraint::poisson(
+                            pdf_name,
+                            shifted.into_param_ref(),
+                            gv - 1.0,
+                        ))?;
                         return Ok(());
                     }
                 }
@@ -2889,11 +2954,11 @@ impl<'a> LowerCtx<'a> {
                             ),
                             vec![b_expr],
                         );
-                        self.pending_poisson.push(PoissonConstraintSpec {
-                            name: format!("__constraint_gamma_{pdf_name}"),
-                            yield_ref: ratio.into_param_ref(),
-                            observed_n: gv,
-                        });
+                        self.model.add_count_constraint(CountConstraint::poisson(
+                            pdf_name,
+                            ratio.into_param_ref(),
+                            gv,
+                        ))?;
                         return Ok(());
                     }
                 }
@@ -2903,24 +2968,9 @@ impl<'a> LowerCtx<'a> {
                     let g_ref = g_expr.into_param_ref();
                     let b_ref = b_expr.into_param_ref();
                     let m_ref = m_expr.into_param_ref();
-                    let g_init = g_ref.eval_at(&self.model.initial, &[]).max(1.0);
-                    let b_init = b_ref.eval_at(&self.model.initial, &[]).abs().max(1.0);
-                    let m_init = m_ref.eval_at(&self.model.initial, &[]);
-                    let lo = if m_c.is_some() {
-                        m_init
-                    } else {
-                        m_init.min(xv - 1.0) - 50.0 * b_init
-                    };
-                    let hi = (m_init + (g_init + 40.0 * g_init.sqrt() + 100.0) * b_init)
-                        .max(xv + 100.0 * b_init);
-                    self.pending_gamma_aux.push(GammaAuxSpec {
-                        name: format!("__constraint_gamma_{pdf_name}"),
-                        obs_val: xv,
-                        domain: (lo, hi),
-                        gamma: g_ref,
-                        beta: b_ref,
-                        mu: m_ref,
-                    });
+                    self.model.add_count_constraint(CountConstraint::gamma(
+                        pdf_name, xv, g_ref, b_ref, m_ref,
+                    ))?;
                     return Ok(());
                 }
 
@@ -2944,73 +2994,14 @@ impl<'a> LowerCtx<'a> {
                     obs_bounds: Vec::new(),
                 };
                 let yield_ref = self.resolve_param_ref(mean_name, &empty_obs, &mut v)?;
-                self.pending_poisson.push(PoissonConstraintSpec {
-                    name: format!("__constraint_poisson_{pdf_name}"),
-                    yield_ref,
-                    observed_n: obs_n,
-                });
+                self.model
+                    .add_count_constraint(CountConstraint::poisson(pdf_name, yield_ref, obs_n))?;
                 Ok(())
             }
             _ => Err(format!(
                 "cannot extract auxiliary constraint from PDF '{pdf_name}'"
             )),
         }
-    }
-
-    fn add_poisson_constraint_channel(&mut self, spec: PoissonConstraintSpec) -> Result<(), String> {
-        let data = BinnedParametricData::new(
-            "__pois_obs",
-            vec![0.0, 1.0],
-            vec![spec.observed_n],
-        )?;
-        let unit_pdf = Pdf::Exponential(Exponential {
-            obs_idx: 0,
-            lambda: ParamRef::Const(0.0),
-        });
-        let comp = ParamComponent {
-            name: spec.name.clone(),
-            pdf: unit_pdf,
-            yield_ref: spec.yield_ref,
-            is_signal: false,
-        };
-        self.model.add_channel(ParametricChannel::BinnedParametric {
-            name: spec.name,
-            observable: "__pois_obs".to_string(),
-            bin_edges: vec![0.0, 1.0],
-            components: vec![comp],
-            data,
-            masked: false,
-        })?;
-        Ok(())
-    }
-
-    fn add_gamma_aux_channel(&mut self, spec: GammaAuxSpec) -> Result<(), String> {
-        let data = UnbinnedDataset::from_columns(
-            vec!["__gamma_obs".to_string()],
-            vec![vec![spec.obs_val]],
-        )?;
-        let pdf = Pdf::Gamma(Gamma {
-            obs_idx: 0,
-            gamma: spec.gamma,
-            beta: spec.beta,
-            mu: spec.mu,
-        });
-        let comp = ParamComponent {
-            name: spec.name.clone(),
-            pdf,
-            yield_ref: ParamRef::Const(1.0),
-            is_signal: false,
-        };
-        self.model.add_channel(ParametricChannel::Unbinned {
-            name: spec.name,
-            observables: vec!["__gamma_obs".to_string()],
-            domain: vec![spec.domain],
-            components: vec![comp],
-            data,
-            masked: false,
-            extended: false,
-        })?;
-        Ok(())
     }
 
     // -------------------------------------------------------------------------
@@ -6133,6 +6124,13 @@ fn finalize_discrete_slots(
             shared.insert(a);
         }
     }
+    for cc in &model.count_constraints {
+        let mut tmp = Vec::new();
+        cc.collect_params(&mut tmp);
+        for p in tmp {
+            shared.insert(p);
+        }
+    }
     for (ci, ch) in model.channels.iter().enumerate() {
         match ch {
             ParametricChannel::Unbinned { components, .. }
@@ -6658,8 +6656,7 @@ pub fn compile_parametric_datacard(
         }
     }
 
-    // Register datacard gmN nuisances touching parametric cells.
-    let mut param_gmn_channels: Vec<PoissonConstraintSpec> = Vec::new();
+    // Register datacard gmN nuisances touching parametric cells as dedicated count constraints (`WS-18`).
     for g in &card.gammas {
         if !g.alphas.iter().any(|(c, _)| is_param_cell(*c)) {
             continue;
@@ -6670,12 +6667,13 @@ pub fn compile_parametric_datacard(
         } else {
             model.add_param(&g.name, g.n + 1.0, bounds)?
         };
-        param_gmn_channels.push(PoissonConstraintSpec {
-            name: format!("__constraint_gmn_{}", g.name),
-            yield_ref: ParamRef::Param(idx),
-            observed_n: g.n,
-        });
+        model.add_count_constraint(CountConstraint::poisson(
+            g.name.clone(),
+            ParamRef::Param(idx),
+            g.n,
+        ))?;
     }
+    model.groups = card.groups.clone();
 
     // Register extArgs & rateParams targeting parametric channels (or referenced by formulas/constrs).
     for (name, val, range) in &card.ext_args {
@@ -6865,6 +6863,17 @@ pub fn compile_parametric_datacard(
                 ));
             }
 
+            let mut sub_potential_obs: HashSet<String> = obs_ctx.obs_map.keys().cloned().collect();
+            for ds in ws_graph.datasets.values() {
+                for o in &ds.observables {
+                    sub_potential_obs.insert(o.clone());
+                }
+            }
+            for dh in ws_graph.data_hists.values() {
+                for o in &dh.observables {
+                    sub_potential_obs.insert(o.clone());
+                }
+            }
             // Build a temporary lowering context attached to the shared `model`!
             let mut sub_ctx = LowerCtx {
                 graph: ws_graph,
@@ -6882,10 +6891,10 @@ pub fn compile_parametric_datacard(
                     .chain(ws_graph.formulas.keys())
                     .cloned()
                     .collect(),
+                potential_obs: sub_potential_obs,
+                param_expr_cache: HashMap::new(),
                 extracted_constraints: HashSet::new(),
                 originally_constant: std::mem::take(&mut originally_constant),
-                pending_poisson: Vec::new(),
-                pending_gamma_aux: Vec::new(),
             };
 
             // Determine yield expression: base rate * optional <pdf>_norm * r * lnN * rateParams.
@@ -7108,28 +7117,6 @@ pub fn compile_parametric_datacard(
         }
     }
 
-    // Add any gmN Poisson constraints for parametric channels.
-    for pc in param_gmn_channels {
-        let data = BinnedParametricData::new("__pois_obs", vec![0.0, 1.0], vec![pc.observed_n])?;
-        let unit_pdf = Pdf::Exponential(Exponential {
-            obs_idx: 0,
-            lambda: ParamRef::Const(0.0),
-        });
-        model.add_channel(ParametricChannel::BinnedParametric {
-            name: pc.name.clone(),
-            observable: "__pois_obs".to_string(),
-            bin_edges: vec![0.0, 1.0],
-            components: vec![ParamComponent {
-                name: pc.name,
-                pdf: unit_pdf,
-                yield_ref: pc.yield_ref,
-                is_signal: false,
-            }],
-            data,
-            masked: false,
-        })?;
-    }
-
     // 4. Wire datacard `param` constraints onto existing workspace/datacard parameters.
     for p in &card.params {
         if p.name == "r" {
@@ -7229,7 +7216,6 @@ pub fn compile_parametric_datacard(
             "compiled parametric datacard '{}' evaluates to non-finite initial NLL ({init_nll})",
             card.path
         );
-        eprintln!("warning: {warn}");
         warnings.push(warn);
     }
 

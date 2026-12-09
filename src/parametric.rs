@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use nalgebra::{DMatrix, DVector};
 use rayon::prelude::*;
+use statrs::function::gamma::{digamma, ln_gamma};
 
 use crate::fit::{hessian_fg, FitResult, Rng};
 use crate::lbfgs;
@@ -506,6 +507,95 @@ impl ParametricChannel {
     }
 }
 
+/// Functional form of an auxiliary counting / Gamma constraint term owned by
+/// [`ParametricModel::count_constraints`] (`WS-18`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CountConstraintKind {
+    /// Poisson auxiliary constraint (`RooPoisson`, datacard `gmN`, or constant-shape `RooGamma`
+    /// rewritten as exact saturated Poisson half-deviance
+    /// $\mu(\theta) - n_{\mathrm{obs}} - n_{\mathrm{obs}} \ln(\mu(\theta) / n_{\mathrm{obs}})$).
+    Poisson {
+        /// Expected count expression $\mu(\theta)$.
+        mean: ParamRef,
+        /// Observed auxiliary count $n_{\mathrm{obs}} \ge 0$ (global observable).
+        obs: f64,
+    },
+    /// General shifted `RooGamma` auxiliary constraint
+    /// $-\ln g(x_{\mathrm{obs}}; \gamma(\theta), \beta(\theta), \mu(\theta))$ on $x > \mu$.
+    Gamma {
+        /// Observed global observable value $x_{\mathrm{obs}}$.
+        obs: f64,
+        /// Shape parameter $\gamma(\theta) > 0$.
+        gamma: ParamRef,
+        /// Scale parameter $\beta(\theta) > 0$.
+        beta: ParamRef,
+        /// Shift / location parameter $\mu(\theta)$.
+        mu: ParamRef,
+    },
+}
+
+/// Dedicated auxiliary Poisson / Gamma / `gmN` constraint term owned by
+/// [`ParametricModel::count_constraints`] so auxiliary constraints never masquerade as
+/// fake likelihood channels (`WS-18`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CountConstraint {
+    /// Constraint identifier (e.g. RooFit PDF name or `gmN` nuisance name).
+    pub name: String,
+    /// Functional form and observed global observable.
+    pub kind: CountConstraintKind,
+    /// Multiplicative NLL weight (`1.0` in full models; `1 / k` in single-channel BnB relaxations).
+    pub weight: f64,
+}
+
+impl CountConstraint {
+    /// Construct a unit-weight Poisson auxiliary constraint with expected count `mean` and
+    /// observed global observable `obs`.
+    pub fn poisson(name: impl Into<String>, mean: ParamRef, obs: f64) -> Self {
+        Self {
+            name: name.into(),
+            kind: CountConstraintKind::Poisson { mean, obs },
+            weight: 1.0,
+        }
+    }
+
+    /// Construct a unit-weight shifted `RooGamma` auxiliary constraint with observed global
+    /// observable `obs` and `(gamma, beta, mu)` parameter expressions.
+    pub fn gamma(
+        name: impl Into<String>,
+        obs: f64,
+        gamma: ParamRef,
+        beta: ParamRef,
+        mu: ParamRef,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            kind: CountConstraintKind::Gamma {
+                obs,
+                gamma,
+                beta,
+                mu,
+            },
+            weight: 1.0,
+        }
+    }
+
+    /// Collect all model parameter indices referenced by this constraint's expressions.
+    pub fn collect_params(&self, out: &mut Vec<usize>) {
+        match &self.kind {
+            CountConstraintKind::Poisson { mean, .. } => {
+                mean.collect_params(out);
+            }
+            CountConstraintKind::Gamma {
+                gamma, beta, mu, ..
+            } => {
+                gamma.collect_params(out);
+                beta.collect_params(out);
+                mu.collect_params(out);
+            }
+        }
+    }
+}
+
 /// Simultaneous parametric, binned-parametric, and hybrid binned-template statistical model.
 ///
 /// All structural fields are `pub` and `Clone + Debug + Send + Sync` so Stage 3B-2 modules
@@ -534,6 +624,11 @@ pub struct ParametricModel {
     /// entries default to `0.0`). Fluctuated during frequentist toy generation (`PAR-15`) and set
     /// to `f(params)` during Asimov generation.
     pub formula_constraint_gobs: Vec<f64>,
+    /// Dedicated Poisson, `gmN`, and `RooGamma` auxiliary constraints (`WS-18`).
+    pub count_constraints: Vec<CountConstraint>,
+    /// Named nuisance groups (`(group_name, member_param_names)`), populated from workspace
+    /// `group_*` named sets or parametric datacard `group` lines (`ARCH-03`).
+    pub groups: Vec<(String, Vec<String>)>,
     /// Likelihood channels (unbinned, binned parametric, and/or embedded binned datacard templates).
     pub channels: Vec<ParametricChannel>,
     /// Optional metadata hook for Stage 3B-2 `discrete.rs` (`(category_name, active_pdf_index)`).
@@ -566,6 +661,8 @@ impl ParametricModel {
             gobs: Vec::new(),
             formula_constraints: Vec::new(),
             formula_constraint_gobs: Vec::new(),
+            count_constraints: Vec::new(),
+            groups: Vec::new(),
             channels: Vec::new(),
             discrete_indices: Vec::new(),
             observable_nbins: Vec::new(),
@@ -807,6 +904,14 @@ impl ParametricModel {
             self.formula_constraint_gobs
                 .resize(self.formula_constraints.len(), 0.0);
         }
+        Ok(idx)
+    }
+
+    /// Add a dedicated Poisson, `gmN`, or `RooGamma` auxiliary constraint (`WS-18`).
+    pub fn add_count_constraint(&mut self, constraint: CountConstraint) -> Result<usize, String> {
+        validate_count_constraint(&constraint, self.names.len())?;
+        let idx = self.count_constraints.len();
+        self.count_constraints.push(constraint);
         Ok(idx)
     }
 
@@ -1135,6 +1240,9 @@ impl ParametricModel {
                 ));
             }
         }
+        for cc in &self.count_constraints {
+            validate_count_constraint(cc, n)?;
+        }
         for ch in &self.channels {
             validate_channel(ch, n)?;
         }
@@ -1236,6 +1344,7 @@ impl ParametricModel {
         }
         let has_other = !non_unbinned.constraints.is_empty()
             || !non_unbinned.formula_constraints.is_empty()
+            || !non_unbinned.count_constraints.is_empty()
             || non_unbinned
                 .channels
                 .iter()
@@ -1386,6 +1495,75 @@ impl ParametricModel {
                 let val = fc.expr.eval_value(&args);
                 let resid = val - gobs;
                 total_nll += 0.5 * (resid / fc.sigma).powi(2);
+            }
+        }
+
+        // Dedicated Poisson, gmN, and RooGamma auxiliary constraints (unit weight in both normal & SumW2 modes).
+        for cc in &self.count_constraints {
+            if !cc.weight.is_finite() || cc.weight < 0.0 {
+                return (f64::INFINITY, vec![0.0; n_params]);
+            }
+            if cc.weight == 0.0 {
+                continue;
+            }
+            match &cc.kind {
+                CountConstraintKind::Poisson { mean, obs } => {
+                    let mu = mean.eval(params);
+                    match poisson_deviance_and_pull(mu, *obs) {
+                        Ok((dev, pull)) if dev.is_finite() => {
+                            total_nll += cc.weight * dev;
+                            if want_grad {
+                                mean.accum_grad_at(&[], params, cc.weight * pull, &mut grad);
+                            }
+                        }
+                        _ => return (f64::INFINITY, vec![0.0; n_params]),
+                    }
+                }
+                CountConstraintKind::Gamma {
+                    obs,
+                    gamma,
+                    beta,
+                    mu,
+                } => {
+                    let gv = gamma.eval(params);
+                    let bv = beta.eval(params);
+                    let mv = mu.eval(params);
+                    if !obs.is_finite()
+                        || !gv.is_finite()
+                        || !bv.is_finite()
+                        || !mv.is_finite()
+                        || gv <= 0.0
+                        || bv <= 0.0
+                    {
+                        return (f64::INFINITY, vec![0.0; n_params]);
+                    }
+                    let y = *obs - mv;
+                    if y <= 0.0 {
+                        if y == 0.0 && (gv - 1.0).abs() == 0.0 {
+                            total_nll += cc.weight * bv.ln();
+                            if want_grad {
+                                beta.accum_grad_at(&[], params, cc.weight / bv, &mut grad);
+                            }
+                            continue;
+                        }
+                        return (f64::INFINITY, vec![0.0; n_params]);
+                    }
+                    let u = y / bv;
+                    let ln_u = u.ln();
+                    let cnll = u - (gv - 1.0) * ln_u + ln_gamma(gv) + bv.ln();
+                    if !cnll.is_finite() {
+                        return (f64::INFINITY, vec![0.0; n_params]);
+                    }
+                    total_nll += cc.weight * cnll;
+                    if want_grad {
+                        let d_gamma = cc.weight * (digamma(gv) - ln_u);
+                        let d_beta = cc.weight * (gv - u) / bv;
+                        let d_mu = cc.weight * ((gv - 1.0) / y - 1.0 / bv);
+                        gamma.accum_grad_at(&[], params, d_gamma, &mut grad);
+                        beta.accum_grad_at(&[], params, d_beta, &mut grad);
+                        mu.accum_grad_at(&[], params, d_mu, &mut grad);
+                    }
+                }
             }
         }
 
@@ -1593,6 +1771,44 @@ fn validate_channel(ch: &ParametricChannel, n_model_params: usize) -> Result<(),
             Ok(())
         }
     }
+}
+
+fn validate_count_constraint(cc: &CountConstraint, n_model_params: usize) -> Result<(), String> {
+    if !cc.weight.is_finite() || cc.weight < 0.0 {
+        return Err(format!(
+            "count constraint '{}' has invalid weight {}",
+            cc.name, cc.weight
+        ));
+    }
+    match &cc.kind {
+        CountConstraintKind::Poisson { obs, .. } => {
+            if !obs.is_finite() || *obs < 0.0 {
+                return Err(format!(
+                    "Poisson count constraint '{}' has invalid observed count {obs}",
+                    cc.name
+                ));
+            }
+        }
+        CountConstraintKind::Gamma { obs, .. } => {
+            if !obs.is_finite() {
+                return Err(format!(
+                    "Gamma count constraint '{}' has non-finite observed value {obs}",
+                    cc.name
+                ));
+            }
+        }
+    }
+    let mut refs = Vec::new();
+    cc.collect_params(&mut refs);
+    for idx in refs {
+        if idx >= n_model_params {
+            return Err(format!(
+                "count constraint '{}' references parameter index {idx} out of range (n={n_model_params})",
+                cc.name
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_component_params(comp: &ParamComponent, n_model_params: usize) -> Result<(), String> {
@@ -3577,6 +3793,38 @@ pub fn generate_asimov_parametric_at(
             }
         }
     }
+    for cc in &mut asimov.count_constraints {
+        match &mut cc.kind {
+            CountConstraintKind::Poisson { mean, obs } => {
+                let mu_val = mean.eval(params);
+                if !mu_val.is_finite() || mu_val < 0.0 {
+                    return Err(format!(
+                        "generate_asimov_parametric_at: Poisson count constraint '{}' evaluated to invalid mean {mu_val}",
+                        cc.name
+                    ));
+                }
+                *obs = mu_val;
+            }
+            CountConstraintKind::Gamma {
+                obs,
+                gamma,
+                beta,
+                mu,
+            } => {
+                let gv = gamma.eval(params);
+                let bv = beta.eval(params);
+                let mv = mu.eval(params);
+                if !gv.is_finite() || !bv.is_finite() || !mv.is_finite() || gv <= 0.0 || bv <= 0.0
+                {
+                    return Err(format!(
+                        "generate_asimov_parametric_at: Gamma count constraint '{}' has invalid parameters (gamma={gv}, beta={bv}, mu={mv})",
+                        cc.name
+                    ));
+                }
+                *obs = mv + gv * bv;
+            }
+        }
+    }
 
     for ch in &mut asimov.channels {
         match ch {
@@ -4698,6 +4946,45 @@ pub fn generate_toy_parametric(
                 ));
             }
             toy.formula_constraint_gobs[fc_idx] = rng.normal(val0, fc.sigma);
+        }
+    }
+    // Fluctuate Poisson / Gamma / gmN auxiliary count-constraint global observables in frequentist mode (`WS-18`).
+    for cc in &mut toy.count_constraints {
+        let mut refs = Vec::new();
+        cc.collect_params(&mut refs);
+        if !refs.is_empty() && refs.iter().all(|k| toy.constant.contains(k)) {
+            continue;
+        }
+        match &mut cc.kind {
+            CountConstraintKind::Poisson { mean, obs } => {
+                let mu_val = mean.eval(params);
+                if !mu_val.is_finite() || mu_val < 0.0 {
+                    return Err(format!(
+                        "generate_toy_parametric: Poisson count constraint '{}' evaluated to invalid mean {mu_val}",
+                        cc.name
+                    ));
+                }
+                *obs = rng.poisson(mu_val.max(0.0));
+            }
+            CountConstraintKind::Gamma {
+                obs,
+                gamma,
+                beta,
+                mu,
+            } => {
+                let gv = gamma.eval(params);
+                let bv = beta.eval(params);
+                let mv = mu.eval(params);
+                if !gv.is_finite() || !bv.is_finite() || !mv.is_finite() || gv <= 0.0 || bv <= 0.0
+                {
+                    return Err(format!(
+                        "generate_toy_parametric: Gamma count constraint '{}' has invalid parameters (gamma={gv}, beta={bv}, mu={mv})",
+                        cc.name
+                    ));
+                }
+                let draw = rng.gamma(gv).max(1e-300);
+                *obs = mv + bv * draw;
+            }
         }
     }
 

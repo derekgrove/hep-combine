@@ -41,8 +41,8 @@ pub use wave4::{
 };
 
 use options::{
-    load_card_with_keywords, parse, prepared, resolve_snapshot_and_card, stranded,
-    unknown_to_the_method, Options,
+    apply_fit_bounds, load_card_with_keywords, parse, prepared, resolve_snapshot_and_card,
+    stranded, unknown_to_the_method, Options,
 };
 use root_out::{mass_text, toys_companion_path};
 use wave4::{classify_input, run_wave3_combine, InputKind};
@@ -775,7 +775,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     if !fits || fitted_asimov {
         stranded(&ranged)?;
     }
-    let data = if matches!(
+    let mut data = if matches!(
         o.method.as_str(),
         "GoodnessOfFit" | "GenerateOnly" | "HybridNew" | "FeldmanCousins" | "BayesianToyMC"
     ) && o.toys_file.is_none()
@@ -786,10 +786,9 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         dataset(&ranged, &o)?
     };
     let model = if fits {
-        let mut m = prepared(card.as_ref(), &model, &o, snapshot.as_ref(), true)?;
-        stranded(&m)?;
-        (m.n_obs, m.gobs, m.bb_gobs, m.initial) = (data.n_obs, data.gobs, data.bb_gobs, data.initial);
-        m
+        apply_fit_bounds(&mut data, &o)?;
+        stranded(&data)?;
+        data
     } else {
         data
     };

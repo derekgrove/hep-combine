@@ -1,69 +1,9 @@
-//! hep-combine command line.
+//! `hep-combine` command-line binary.
 //!
-//! ```text
-//! hep-combine summary         <card>
-//! hep-combine lint            <card> [--max-kappa 3]
-//! hep-combine validate        <card> [--json FILE] [--official-json FILE] [--print-level 1] [thresholds]
-//! hep-combine fit             <card> [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--r-min R] [--r-max R]
-//!                             [--fix r=0] [--freeze SEL] [--freeze-groups GRP] [--starts N] [--json out.json] [--provenance]
-//! hep-combine limits          <card> [<card> ...] [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--r-min R]
-//!                             [--qtilde 0|1] [--rule CLs|Pmu] [--signal-for-expected R] [--single-point R]
-//!                             [--json limits.json] [--provenance] [--blind] [--cl 0.95]
-//! hep-combine significance    <card> [<card> ...] [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--r-min R]
-//!                             [--uncapped] [--pvalue] [--null-signal R] [--expected [--expect-signal 1]] [--json out.json] [--provenance]
-//! hep-combine diagnostics     <card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--r-min R]
-//!                             [--toys N] [--seed S] [--groups groups.toml] [--skip-sb] [--robust-hesse]
-//!                             [--freeze SEL] [--freeze-groups GRP] [--do95] [--init-from-bonly] [--save-norms] [--no-plots]
-//! hep-combine impacts         <card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC]
-//!                             [--r-min 0] [--expected [--expect-signal 1]] [--top 30]
-//! hep-combine combine-cards   [label=]card1.txt [label=]card2.txt ... [--out FILE] [--no-prune] [--xc REGEX] [--ic REGEX]
-//! hep-combine breakdown       <card> [--groups g1,g2,...] [--mass M] [--json FILE]
-//! hep-combine fast-scan       <card> [--points 51] [--n-sigma 3] [--match PAT] [--exclude PAT] [--fix p=v] [--mass M] [--json FILE]
-//! hep-combine postfit-shapes  <card> --out shapes.root [--toys N] [--covariance] [--freeze p1,p2] [--json summary.json] [--mass M]
-//! hep-combine pulls           <card> [--pull-def relDiffAsymErrs|diffPullAsym|unconstPullAsym|compatAsym]
-//!                             [--sort abs_pull|constraint|impact|name] [--format text|markdown|latex|json] [--top N] [--mass M]
-//! hep-combine scan            <card> [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC]
-//!                             [--points 50] [--r-min X] [--r-max Y] [--breakdown grp1,grp2,...] [--out scan.pdf] [--json scan.json] [--mass M]
-//! hep-combine plot-scan       <scan.json> --out FILE [--breakdown label=file.json] [--title TEXT]
-//! hep-combine gof             <card> [--algo saturated|ks|ad] [--toys 200] [--seed 1] [--mass M] [--json gof.json] [--plot gof.pdf]
-//! hep-combine plot-gof        <gof.json> --out FILE [--mass M] [--title TEXT]
-//! hep-combine plot-limits     <limits.json> --out FILE [--xsec xsec.csv] [--process generic] [--bands] [--expected-only]
-//! hep-combine unfold          <card> --pois p1,p2,... [--order 0|1|2] [--delta D] [--scan-deltas d1,d2,...]
-//!                             [--widths w1,w2,...] [--bias-truth v1,v2,...] [--no-negative] [--allow-negative] [--mass M] [--json FILE]
-//! hep-combine hybrid-limits   <card> [--test-stat LHC|LEP|TEV|LHCFC|Profile|MLZ] [--mode frequentist|prior|no-syst]
-//!                             [--rule CLs|Pmu] [--toys 500] [--cl 0.95] [--expected] [--significance] [--pvalue] [--r-min X] [--r-max Y] [--seed S]
-//!                             [--grid-out FILE] [--from-grid FILE] [--plot FILE] [--mass M] [--json FILE]
-//! hep-combine feldman-cousins <card> [--cl 0.90] [--toys 500] [--points 25] [--r-min X] [--r-max Y]
-//!                             [--mode frequentist|prior|no-syst] [--seed S] [--mass M] [--json FILE]
-//! hep-combine lee             <scan.json> [--c0 1.0] [--z-max Z] [--json FILE]
-//! hep-combine contour         <card> [--pois p1,p2] [--model SPEC] [--po OPT] [--model-file FILE]
-//!                             [--algo contour2d|grid|cross|fixed|random] [--points N] [--sm X,Y]
-//!                             [--float-other-pois] [--fast-scan] [--out FILE] [--mass M] [--json FILE]
-//! hep-combine toys            <card> --toys N [--r 1.0] [--mode frequentist|prior|no-syst] [--seed S] [--mass M] --out FILE
-//! hep-combine abcd            <card> --spec FILE [--mass M] [--json FILE]
-//! hep-combine batch-script    --backend condor|slurm --command CMD --grid-points r1,r2,... --out DIR [--name NAME]
-//! hep-combine inspect-workspace <file> [--ws NAME] [--export-hs3 OUT.json] [--json]
-//! hep-combine parametric-fit  <file> [--ws NAME] [--data NAME] [--pois LIST] [--fix p=v] [--r-min X] [--r-max X]
-//!                             [--mass M] [--snapshot NAME] [--sumw2] [--asymptotic-error] [--strategy auto|exhaustive|coord|bnb]
-//!                             [--json OUT] [--plot OUT] [--channel CH] [--bins N] [--log-y]
-//! hep-combine envelope-scan   <file> [--ws NAME] [--data NAME] [--poi NAME] [--min LO] [--max HI] [--points N]
-//!                             [--strategy auto|exhaustive|coord|bnb] [--fix p=v] [--stat-only] [--mass M]
-//!                             [--json OUT] [--plot OUT]
-//! hep-combine bias-study      <file> [--ws NAME] [--data NAME] [--poi NAME] [--toys N] [--inject 0,1]
-//!                             [--truth LIST] [--fit-fixed] [--fix p=v] [--strategy auto|exhaustive|coord|bnb]
-//!                             [--seed S] [--threshold 0.14] [--mass M] [--json OUT] [--plot OUT]
-//! hep-combine krylov-fit      <card> [--fix p=v] [--tol T] [--max-iter N] [--r-min X] [--r-max X] [--mass M] [--json OUT]
-//! hep-combine global-impacts  <card> [--poi NAME] [--groups groups.toml] [--krylov] [--mass M] [--json OUT]
-//! hep-combine hs3             <input> [--to-hs3 OUT] [--to-pyhf OUT] [--patch FILE] [--name NAME] [--fit] [--limits] [--mass M] [--json OUT]
-//! hep-combine simplified      <input> [--toys N] [--seed S] [--json OUT] [--mode sl1|sl2] [--fit] [--limits] [--significance] [--mass M]
-//! hep-combine bayesian        <card> [--method simple|toymc|mcmc|hmc] [--prior flat|jeffreys|log-uniform]
-//!                             [--interval upper|central|hpd] [--cl 0.95] [--chains N] [--samples N] [--burn-in N]
-//!                             [--toys N] [--seed S] [--r-min X] [--r-max X] [--mass M] [--json OUT] [--chains-json OUT]
-//! hep-combine ccc             <card> [--group NAME=PAT] [--r-min X] [--r-max X] [--fixed-r X] [--mass M] [--json OUT]
-//! hep-combine html-report     <card> --out report.html [--mode report|datacard|covariance] [--title T] [--mass M]
-//! hep-combine prune-card      <card> [--out pruned.txt] [--min-lnn 0.005] [--drop-zero-bkg] [--csv OUT] [--json OUT]
-//! hep-combine combine         -M <method> <card|ws> [combine's flags]
-//! ```
+//! Subcommands, option schemas, required flags, positional arities, usage synopses, and dispatch
+//! handlers are defined in one single source of truth ([`COMMANDS`]) and rendered dynamically by
+//! [`render_usage`] (`ARCH-08`, `CLI-24`). CMS Combine drop-in CLI invocations (`hep-combine combine ...`
+//! or symlink `combine ...`) dispatch directly to [`hep_combine::combine_cli::main`].
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -73,77 +13,31 @@ use serde_json::{json, Map, Value};
 /// Distinct exit code for fit / numerical / interval non-convergence (CLI usage errors use exit 2; runtime/IO errors use exit 1).
 const EXIT_FIT_FAILED: u8 = 3;
 
-const USAGE: &str = "\
-usage: hep-combine <command> <card> [options]
+/// Positional argument count rules for a native subcommand in [`COMMANDS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PositionalArity {
+    /// Exactly one positional argument (`<card>` / `<file>`).
+    One,
+    /// One or more positional arguments (`<card> [<card> ...]`).
+    Many,
+    /// Zero or one positional arguments.
+    ZeroOrOne,
+    /// Exactly one positional argument, or zero when `flag` is provided (e.g. `hybrid-limits --from-grid`).
+    OneOrZeroIfOption(&'static str),
+}
 
-  hep-combine summary         <card>
-  hep-combine lint            <card> [--max-kappa 3]
-  hep-combine validate        <card> [--json FILE] [--official-json FILE] [--print-level 1] [--check-uncert-over 0.1]
-                              [--report-sig-under 0.001] [--report-bin-err-over 2] [--max-kappa 3]
-  hep-combine fit             <card> [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--r-min R] [--r-max R]
-                              [--fix r=0] [--freeze SEL] [--freeze-groups GRP] [--starts N] [--json out.json] [--provenance]
-  hep-combine limits          <card> [<card> ...] [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--r-min R]
-                              [--qtilde 0|1] [--rule CLs|Pmu] [--signal-for-expected R] [--single-point R]
-                              [--json limits.json] [--provenance] [--blind] [--cl 0.95]
-  hep-combine significance    <card> [<card> ...] [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--r-min R]
-                              [--uncapped] [--pvalue] [--null-signal R] [--expected [--expect-signal 1]] [--json out.json] [--provenance]
-  hep-combine combine         -M <method> <card> [combine's flags]   (also: a link to hep-combine named combine)
-  hep-combine diagnostics     <card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--r-min R]
-                              [--toys N] [--seed S] [--groups groups.toml] [--skip-sb] [--robust-hesse]
-                              [--freeze SEL] [--freeze-groups GRP] [--do95] [--init-from-bonly] [--save-norms] [--no-plots]
-  hep-combine impacts         <card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC]
-                              [--r-min 0] [--expected [--expect-signal 1]] [--top 30]
-  hep-combine combine-cards   [label=]card1.txt [label=]card2.txt ... [--out FILE] [--no-prune] [--xc REGEX] [--ic REGEX]
-  hep-combine breakdown       <card> [--groups g1,g2,...] [--mass M] [--json FILE]
-  hep-combine fast-scan       <card> [--points 51] [--n-sigma 3] [--match PAT] [--exclude PAT] [--fix p=v] [--mass M] [--json FILE]
-  hep-combine postfit-shapes  <card> --out shapes.root [--toys N] [--covariance] [--freeze p1,p2] [--json summary.json] [--mass M]
-  hep-combine pulls           <card> [--pull-def relDiffAsymErrs|diffPullAsym|unconstPullAsym|compatAsym]
-                              [--sort abs_pull|constraint|impact|name] [--format text|markdown|latex|json] [--top N] [--mass M]
-  hep-combine scan            <card> [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC]
-                              [--points 50] [--r-min X] [--r-max Y] [--breakdown grp1,grp2,...]
-                              [--out scan.pdf] [--json scan.json] [--mass M]
-  hep-combine plot-scan       <scan.json> --out FILE [--breakdown label=file.json] [--title TEXT]
-  hep-combine gof             <card> [--algo saturated|ks|ad] [--toys 200] [--seed 1] [--mass M] [--json gof.json] [--plot gof.pdf]
-  hep-combine plot-gof        <gof.json> --out FILE [--mass M] [--title TEXT]
-  hep-combine plot-limits     <limits.json> --out FILE [--xsec xsec.csv] [--br 1] [--process generic] [--bands]
-                              [--expected-only] [--lumi TEXT] [--note TEXT]
-  hep-combine unfold          <card> --pois p1,p2,... [--order 0|1|2] [--delta D] [--scan-deltas d1,d2,...]
-                              [--widths w1,w2,...] [--bias-truth v1,v2,...] [--no-negative] [--allow-negative] [--mass M] [--json FILE]
-  hep-combine hybrid-limits   <card> [--test-stat LHC|LEP|TEV|LHCFC|Profile|MLZ] [--mode frequentist|prior|no-syst]
-                              [--rule CLs|Pmu] [--toys 500] [--cl 0.95] [--expected] [--significance] [--pvalue] [--r-min X] [--r-max Y] [--seed S]
-                              [--grid-out FILE] [--from-grid FILE] [--plot FILE] [--mass M] [--json FILE]
-  hep-combine feldman-cousins <card> [--cl 0.90] [--toys 500] [--points 25] [--r-min X] [--r-max Y]
-                              [--mode frequentist|prior|no-syst] [--seed S] [--mass M] [--json FILE]
-  hep-combine lee             <scan.json> [--c0 1.0] [--z-max Z] [--json FILE]
-  hep-combine contour         <card> [--pois p1,p2] [--model SPEC] [--po OPT] [--model-file FILE]
-                              [--algo contour2d|grid|cross|fixed|random] [--points N] [--sm X,Y]
-                              [--float-other-pois] [--fast-scan] [--out FILE] [--mass M] [--json FILE]
-  hep-combine toys            <card> --toys N [--r 1.0] [--mode frequentist|prior|no-syst] [--seed S] [--mass M] --out FILE
-  hep-combine abcd            <card> --spec FILE [--mass M] [--json FILE]
-  hep-combine batch-script    --backend condor|slurm --command CMD --grid-points r1,r2,... --out DIR [--name NAME]
-  hep-combine inspect-workspace <file> [--ws NAME] [--export-hs3 OUT.json] [--json]
-  hep-combine parametric-fit  <file> [--ws NAME] [--data NAME] [--pois LIST] [--fix p=v] [--r-min X] [--r-max X]
-                              [--mass M] [--snapshot NAME] [--sumw2] [--asymptotic-error] [--strategy auto|exhaustive|coord|bnb]
-                              [--json OUT] [--plot OUT] [--channel CH] [--bins N] [--log-y]
-  hep-combine envelope-scan   <file> [--ws NAME] [--data NAME] [--poi NAME] [--min LO] [--max HI] [--points N]
-                              [--strategy auto|exhaustive|coord|bnb] [--fix p=v] [--stat-only] [--mass M]
-                              [--json OUT] [--plot OUT]
-  hep-combine bias-study      <file> [--ws NAME] [--data NAME] [--poi NAME] [--toys N] [--inject 0,1]
-                              [--truth LIST] [--fit-fixed] [--fix p=v] [--strategy auto|exhaustive|coord|bnb]
-                              [--seed S] [--threshold 0.14] [--mass M] [--json OUT] [--plot OUT]
-  hep-combine krylov-fit      <card> [--fix p=v] [--tol T] [--max-iter N] [--r-min X] [--r-max X] [--mass M] [--json OUT]
-  hep-combine global-impacts  <card> [--poi NAME] [--groups groups.toml] [--r-min X] [--r-max X] [--mask SPEC] [--krylov] [--mass M] [--json OUT]
-  hep-combine hs3             <input> [--to-hs3 OUT] [--to-pyhf OUT] [--patch FILE] [--name NAME] [--fit] [--limits] [--mass M] [--json OUT]
-  hep-combine simplified      <input> [--toys N] [--seed S] [--mask SPEC] [--allow-clamp] [--json OUT] [--mode sl1|sl2] [--fit] [--limits] [--significance] [--mass M]
-  hep-combine bayesian        <card> [--method simple|toymc|mcmc|hmc] [--prior flat|jeffreys|log-uniform]
-                              [--interval upper|central|hpd] [--cl 0.95] [--chains N] [--samples N] [--burn-in N]
-                              [--toys N] [--seed S] [--r-min X] [--r-max X] [--mass M] [--json OUT] [--chains-json OUT]
-  hep-combine ccc             <card> [--group NAME=PAT] [--r-min X] [--r-max X] [--fixed-r X] [--mass M] [--json OUT]
-  hep-combine html-report     <card> --out report.html [--mode report|datacard|covariance] [--blind] [--mask SPEC] [--title T] [--mass M]
-  hep-combine prune-card      <card> [--out pruned.txt] [--min-lnn 0.005] [--drop-zero-bkg] [--csv OUT] [--json OUT]
-  hep-combine quirks          [--json]   list all documented CMS Combine compatibility quirks (`combine --quirks strict|safe|list`)
-  hep-combine migrate         [--json]   print a CMS Combine -> hep-combine migration cheat-sheet (flags, quirks, native commands)
+/// Single source of truth describing one native `hep-combine` subcommand: name, usage synopsis,
+/// allowed options `(flag, takes_value)`, required options, positional arity, and handler (`ARCH-08`, `CLI-24`).
+struct CommandSpec {
+    name: &'static str,
+    synopsis: &'static str,
+    options: &'static [(&'static str, bool)],
+    required_options: &'static [&'static str],
+    arity: PositionalArity,
+    handler: fn(&Args) -> Result<u8, String>,
+}
 
+const OPTION_DOCS: &str = "\
 options:
   -V, --version       print hep-combine version and exit
   --quirks list       list all documented CMS Combine quirks and exit
@@ -274,13 +168,28 @@ options:
   --drop-zero-bkg     prune-card: drop zero-rate background cells
   --csv FILE          prune-card: write tidy per-(channel, process) CSV table";
 
-/// The commands, and the options each takes: (name, takes a value).
-const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
-    ("summary", &[("--mass", true)]),
-    ("lint", &[("--mass", true), ("--max-kappa", true)]),
-    (
-        "validate",
-        &[
+/// Authoritative registry of all 40 native `hep-combine` subcommands (`ARCH-08`, `CLI-24`).
+const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "summary",
+        synopsis: "<card>",
+        options: &[("--mass", true)],
+        required_options: &[],
+        arity: PositionalArity::One,
+        handler: summary_cmd,
+    },
+    CommandSpec {
+        name: "lint",
+        synopsis: "<card> [--max-kappa 3]",
+        options: &[("--mass", true), ("--max-kappa", true)],
+        required_options: &[],
+        arity: PositionalArity::One,
+        handler: lint_cmd,
+    },
+    CommandSpec {
+        name: "validate",
+        synopsis: "<card> [--json FILE] [--official-json FILE] [--print-level 1] [--check-uncert-over 0.1]\n                              [--report-sig-under 0.001] [--report-bin-err-over 2] [--max-kappa 3]",
+        options: &[
             ("--mass", true),
             ("--json", true),
             ("--official-json", true),
@@ -290,10 +199,14 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--report-bin-err-over", true),
             ("--max-kappa", true),
         ],
-    ),
-    (
-        "fit",
-        &[
+        required_options: &[],
+        arity: PositionalArity::One,
+        handler: validate,
+    },
+    CommandSpec {
+        name: "fit",
+        synopsis: "<card> [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--r-min R] [--r-max R]\n                              [--fix r=0] [--freeze SEL] [--freeze-groups GRP] [--starts N] [--json out.json] [--provenance]",
+        options: &[
             ("--mass", true),
             ("--model", true),
             ("--po", true),
@@ -310,10 +223,14 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--json", true),
             ("--provenance", false),
         ],
-    ),
-    (
-        "limits",
-        &[
+        required_options: &[],
+        arity: PositionalArity::One,
+        handler: fit,
+    },
+    CommandSpec {
+        name: "limits",
+        synopsis: "<card> [<card> ...] [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--r-min R]\n                              [--qtilde 0|1] [--rule CLs|Pmu] [--signal-for-expected R] [--single-point R]\n                              [--json limits.json] [--provenance] [--blind] [--cl 0.95]",
+        options: &[
             ("--mass", true),
             ("--ws", true),
             ("--data", true),
@@ -333,10 +250,14 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--json", true),
             ("--provenance", false),
         ],
-    ),
-    (
-        "significance",
-        &[
+        required_options: &[],
+        arity: PositionalArity::Many,
+        handler: limits_or_significance,
+    },
+    CommandSpec {
+        name: "significance",
+        synopsis: "<card> [<card> ...] [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--r-min R]\n                              [--uncapped] [--pvalue] [--null-signal R] [--expected [--expect-signal 1]] [--json out.json] [--provenance]",
+        options: &[
             ("--mass", true),
             ("--ws", true),
             ("--data", true),
@@ -355,10 +276,14 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--json", true),
             ("--provenance", false),
         ],
-    ),
-    (
-        "diagnostics",
-        &[
+        required_options: &[],
+        arity: PositionalArity::Many,
+        handler: limits_or_significance,
+    },
+    CommandSpec {
+        name: "diagnostics",
+        synopsis: "<card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--r-min R]\n                              [--toys N] [--seed S] [--groups groups.toml] [--skip-sb] [--robust-hesse]\n                              [--freeze SEL] [--freeze-groups GRP] [--do95] [--init-from-bonly] [--save-norms] [--no-plots]",
+        options: &[
             ("--mass", true),
             ("--model", true),
             ("--po", true),
@@ -381,10 +306,14 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--no-plots", false),
             ("--format", true),
         ],
-    ),
-    (
-        "impacts",
-        &[
+        required_options: &["--out"],
+        arity: PositionalArity::One,
+        handler: diagnostics,
+    },
+    CommandSpec {
+        name: "impacts",
+        synopsis: "<card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC]\n                              [--r-min 0] [--expected [--expect-signal 1]] [--top 30]",
+        options: &[
             ("--mass", true),
             ("--model", true),
             ("--po", true),
@@ -399,42 +328,41 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--top", true),
             ("--format", true),
         ],
-    ),
-    (
-        "plot-limits",
-        &[
-            ("--out", true),
-            ("--xsec", true),
-            ("--br", true),
-            ("--process", true),
-            ("--bands", false),
-            ("--expected-only", false),
-            ("--lumi", true),
-            ("--note", true),
-        ],
-    ),
-    (
-        "combine-cards",
-        &[
+        required_options: &["--out"],
+        arity: PositionalArity::One,
+        handler: impacts,
+    },
+    CommandSpec {
+        name: "combine-cards",
+        synopsis: "[label=]card1.txt [label=]card2.txt ... [--out FILE] [--no-prune] [--xc REGEX] [--ic REGEX]",
+        options: &[
             ("--out", true),
             ("--no-prune", false),
             ("--xc", true),
             ("--ic", true),
         ],
-    ),
-    (
-        "breakdown",
-        &[
+        required_options: &[],
+        arity: PositionalArity::Many,
+        handler: combine_cards_cmd,
+    },
+    CommandSpec {
+        name: "breakdown",
+        synopsis: "<card> [--groups g1,g2,...] [--mass M] [--json FILE]",
+        options: &[
             ("--groups", true),
             ("--abcd-spec", true),
             ("--unfold-pois", true),
             ("--mass", true),
             ("--json", true),
         ],
-    ),
-    (
-        "fast-scan",
-        &[
+        required_options: &[],
+        arity: PositionalArity::One,
+        handler: breakdown_cmd,
+    },
+    CommandSpec {
+        name: "fast-scan",
+        synopsis: "<card> [--points 51] [--n-sigma 3] [--match PAT] [--exclude PAT] [--fix p=v] [--mass M] [--json FILE]",
+        options: &[
             ("--points", true),
             ("--n-sigma", true),
             ("--match", true),
@@ -445,10 +373,14 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--mass", true),
             ("--json", true),
         ],
-    ),
-    (
-        "postfit-shapes",
-        &[
+        required_options: &[],
+        arity: PositionalArity::One,
+        handler: fast_scan_cmd,
+    },
+    CommandSpec {
+        name: "postfit-shapes",
+        synopsis: "<card> --out shapes.root [--toys N] [--covariance] [--freeze p1,p2] [--json summary.json] [--mass M]",
+        options: &[
             ("--out", true),
             ("--toys", true),
             ("--covariance", false),
@@ -458,10 +390,14 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--json", true),
             ("--mass", true),
         ],
-    ),
-    (
-        "pulls",
-        &[
+        required_options: &["--out"],
+        arity: PositionalArity::One,
+        handler: postfit_shapes_cmd,
+    },
+    CommandSpec {
+        name: "pulls",
+        synopsis: "<card> [--pull-def relDiffAsymErrs|diffPullAsym|unconstPullAsym|compatAsym]\n                              [--sort abs_pull|constraint|impact|name] [--format text|markdown|latex|json] [--top N] [--mass M]",
+        options: &[
             ("--pull-def", true),
             ("--sort", true),
             ("--format", true),
@@ -470,10 +406,14 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--unfold-pois", true),
             ("--mass", true),
         ],
-    ),
-    (
-        "scan",
-        &[
+        required_options: &[],
+        arity: PositionalArity::One,
+        handler: pulls_cmd,
+    },
+    CommandSpec {
+        name: "scan",
+        synopsis: "<card> [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC]\n                              [--points 50] [--r-min X] [--r-max Y] [--breakdown grp1,grp2,...]\n                              [--out scan.pdf] [--json scan.json] [--mass M]",
+        options: &[
             ("--model", true),
             ("--po", true),
             ("--model-file", true),
@@ -488,14 +428,22 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--json", true),
             ("--mass", true),
         ],
-    ),
-    (
-        "plot-scan",
-        &[("--out", true), ("--breakdown", true), ("--title", true)],
-    ),
-    (
-        "gof",
-        &[
+        required_options: &[],
+        arity: PositionalArity::One,
+        handler: scan_cmd,
+    },
+    CommandSpec {
+        name: "plot-scan",
+        synopsis: "<scan.json> --out FILE [--breakdown label=file.json] [--title TEXT]",
+        options: &[("--out", true), ("--breakdown", true), ("--title", true)],
+        required_options: &["--out"],
+        arity: PositionalArity::One,
+        handler: plot_scan_cmd,
+    },
+    CommandSpec {
+        name: "gof",
+        synopsis: "<card> [--algo saturated|ks|ad] [--toys 200] [--seed 1] [--mass M] [--json gof.json] [--plot gof.pdf]",
+        options: &[
             ("--algo", true),
             ("--toys", true),
             ("--seed", true),
@@ -506,14 +454,39 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--json", true),
             ("--plot", true),
         ],
-    ),
-    (
-        "plot-gof",
-        &[("--out", true), ("--mass", true), ("--title", true)],
-    ),
-    (
-        "unfold",
-        &[
+        required_options: &[],
+        arity: PositionalArity::One,
+        handler: gof_cmd,
+    },
+    CommandSpec {
+        name: "plot-gof",
+        synopsis: "<gof.json> --out FILE [--mass M] [--title TEXT]",
+        options: &[("--out", true), ("--mass", true), ("--title", true)],
+        required_options: &["--out"],
+        arity: PositionalArity::One,
+        handler: plot_gof_cmd,
+    },
+    CommandSpec {
+        name: "plot-limits",
+        synopsis: "<limits.json> --out FILE [--xsec xsec.csv] [--br 1] [--process generic] [--bands]\n                              [--expected-only] [--lumi TEXT] [--note TEXT]",
+        options: &[
+            ("--out", true),
+            ("--xsec", true),
+            ("--br", true),
+            ("--process", true),
+            ("--bands", false),
+            ("--expected-only", false),
+            ("--lumi", true),
+            ("--note", true),
+        ],
+        required_options: &["--out"],
+        arity: PositionalArity::One,
+        handler: plot_limits,
+    },
+    CommandSpec {
+        name: "unfold",
+        synopsis: "<card> --pois p1,p2,... [--order 0|1|2] [--delta D] [--scan-deltas d1,d2,...]\n                              [--widths w1,w2,...] [--bias-truth v1,v2,...] [--no-negative] [--allow-negative] [--mass M] [--json FILE]",
+        options: &[
             ("--pois", true),
             ("--order", true),
             ("--delta", true),
@@ -530,10 +503,14 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--mass", true),
             ("--json", true),
         ],
-    ),
-    (
-        "hybrid-limits",
-        &[
+        required_options: &["--pois"],
+        arity: PositionalArity::One,
+        handler: unfold_cmd,
+    },
+    CommandSpec {
+        name: "hybrid-limits",
+        synopsis: "<card> [--test-stat LHC|LEP|TEV|LHCFC|Profile|MLZ] [--mode frequentist|prior|no-syst]\n                              [--rule CLs|Pmu] [--toys 500] [--cl 0.95] [--expected] [--significance] [--pvalue] [--r-min X] [--r-max Y] [--seed S]\n                              [--grid-out FILE] [--from-grid FILE] [--plot FILE] [--mass M] [--json FILE]",
+        options: &[
             ("--test-stat", true),
             ("--mode", true),
             ("--rule", true),
@@ -557,10 +534,14 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--mass", true),
             ("--json", true),
         ],
-    ),
-    (
-        "feldman-cousins",
-        &[
+        required_options: &[],
+        arity: PositionalArity::OneOrZeroIfOption("--from-grid"),
+        handler: hybrid_limits_cmd,
+    },
+    CommandSpec {
+        name: "feldman-cousins",
+        synopsis: "<card> [--cl 0.90] [--toys 500] [--points 25] [--r-min X] [--r-max Y]\n                              [--mode frequentist|prior|no-syst] [--seed S] [--mass M] [--json FILE]",
+        options: &[
             ("--cl", true),
             ("--toys", true),
             ("--points", true),
@@ -577,14 +558,22 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--mass", true),
             ("--json", true),
         ],
-    ),
-    (
-        "lee",
-        &[("--c0", true), ("--z-max", true), ("--json", true)],
-    ),
-    (
-        "contour",
-        &[
+        required_options: &[],
+        arity: PositionalArity::One,
+        handler: feldman_cousins_cmd,
+    },
+    CommandSpec {
+        name: "lee",
+        synopsis: "<scan.json> [--c0 1.0] [--z-max Z] [--json FILE]",
+        options: &[("--c0", true), ("--z-max", true), ("--json", true)],
+        required_options: &[],
+        arity: PositionalArity::One,
+        handler: lee_cmd,
+    },
+    CommandSpec {
+        name: "contour",
+        synopsis: "<card> [--pois p1,p2] [--model SPEC] [--po OPT] [--model-file FILE]\n                              [--algo contour2d|grid|cross|fixed|random] [--points N] [--sm X,Y]\n                              [--float-other-pois] [--fast-scan] [--out FILE] [--mass M] [--json FILE]",
+        options: &[
             ("--pois", true),
             ("--model", true),
             ("--po", true),
@@ -606,10 +595,14 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--mass", true),
             ("--json", true),
         ],
-    ),
-    (
-        "toys",
-        &[
+        required_options: &[],
+        arity: PositionalArity::One,
+        handler: contour_cmd,
+    },
+    CommandSpec {
+        name: "toys",
+        synopsis: "<card> --toys N [--r 1.0] [--mode frequentist|prior|no-syst] [--seed S] [--mass M] --out FILE",
+        options: &[
             ("--toys", true),
             ("--r", true),
             ("--mode", true),
@@ -623,10 +616,14 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--mass", true),
             ("--out", true),
         ],
-    ),
-    (
-        "abcd",
-        &[
+        required_options: &["--out", "--toys"],
+        arity: PositionalArity::One,
+        handler: toys_cmd,
+    },
+    CommandSpec {
+        name: "abcd",
+        synopsis: "<card> --spec FILE [--mass M] [--json FILE]",
+        options: &[
             ("--spec", true),
             ("--model", true),
             ("--po", true),
@@ -637,10 +634,14 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--mass", true),
             ("--json", true),
         ],
-    ),
-    (
-        "batch-script",
-        &[
+        required_options: &["--spec"],
+        arity: PositionalArity::One,
+        handler: abcd_cmd,
+    },
+    CommandSpec {
+        name: "batch-script",
+        synopsis: "--backend condor|slurm --command CMD --grid-points r1,r2,... --out DIR [--name NAME]",
+        options: &[
             ("--backend", true),
             ("--command", true),
             ("--grid-points", true),
@@ -658,14 +659,22 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--partition", true),
             ("--memory-mb", true),
         ],
-    ),
-    (
-        "inspect-workspace",
-        &[("--ws", true), ("--export-hs3", true), ("--json", false)],
-    ),
-    (
-        "parametric-fit",
-        &[
+        required_options: &["--out", "--backend", "--grid-points"],
+        arity: PositionalArity::ZeroOrOne,
+        handler: batch_script_cmd,
+    },
+    CommandSpec {
+        name: "inspect-workspace",
+        synopsis: "<file> [--ws NAME] [--export-hs3 OUT.json] [--json]",
+        options: &[("--ws", true), ("--export-hs3", true), ("--json", false)],
+        required_options: &[],
+        arity: PositionalArity::One,
+        handler: inspect_workspace_cmd,
+    },
+    CommandSpec {
+        name: "parametric-fit",
+        synopsis: "<file> [--ws NAME] [--data NAME] [--pois LIST] [--fix p=v] [--r-min X] [--r-max X]\n                              [--mass M] [--snapshot NAME] [--sumw2] [--asymptotic-error] [--strategy auto|exhaustive|coord|bnb]\n                              [--json OUT] [--plot OUT] [--channel CH] [--bins N] [--log-y]",
+        options: &[
             ("--ws", true),
             ("--data", true),
             ("--pois", true),
@@ -683,10 +692,14 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--bins", true),
             ("--log-y", false),
         ],
-    ),
-    (
-        "envelope-scan",
-        &[
+        required_options: &[],
+        arity: PositionalArity::One,
+        handler: parametric_fit_cmd,
+    },
+    CommandSpec {
+        name: "envelope-scan",
+        synopsis: "<file> [--ws NAME] [--data NAME] [--poi NAME] [--min LO] [--max HI] [--points N]\n                              [--strategy auto|exhaustive|coord|bnb] [--fix p=v] [--stat-only] [--mass M]\n                              [--json OUT] [--plot OUT]",
+        options: &[
             ("--ws", true),
             ("--data", true),
             ("--poi", true),
@@ -700,10 +713,14 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--json", true),
             ("--plot", true),
         ],
-    ),
-    (
-        "bias-study",
-        &[
+        required_options: &[],
+        arity: PositionalArity::One,
+        handler: envelope_scan_cmd,
+    },
+    CommandSpec {
+        name: "bias-study",
+        synopsis: "<file> [--ws NAME] [--data NAME] [--poi NAME] [--toys N] [--inject 0,1]\n                              [--truth LIST] [--fit-fixed] [--fix p=v] [--strategy auto|exhaustive|coord|bnb]\n                              [--seed S] [--threshold 0.14] [--mass M] [--json OUT] [--plot OUT]",
+        options: &[
             ("--ws", true),
             ("--data", true),
             ("--poi", true),
@@ -719,10 +736,14 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--json", true),
             ("--plot", true),
         ],
-    ),
-    (
-        "krylov-fit",
-        &[
+        required_options: &[],
+        arity: PositionalArity::One,
+        handler: bias_study_cmd,
+    },
+    CommandSpec {
+        name: "krylov-fit",
+        synopsis: "<card> [--fix p=v] [--tol T] [--max-iter N] [--r-min X] [--r-max X] [--mass M] [--json OUT]",
+        options: &[
             ("--fix", true),
             ("--tol", true),
             ("--max-iter", true),
@@ -733,10 +754,14 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--mass", true),
             ("--json", true),
         ],
-    ),
-    (
-        "global-impacts",
-        &[
+        required_options: &[],
+        arity: PositionalArity::One,
+        handler: krylov_fit_cmd,
+    },
+    CommandSpec {
+        name: "global-impacts",
+        synopsis: "<card> [--poi NAME] [--groups groups.toml] [--r-min X] [--r-max X] [--mask SPEC] [--krylov] [--mass M] [--json OUT]",
+        options: &[
             ("--poi", true),
             ("--groups", true),
             ("--r-min", true),
@@ -748,10 +773,14 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--mass", true),
             ("--json", true),
         ],
-    ),
-    (
-        "hs3",
-        &[
+        required_options: &[],
+        arity: PositionalArity::One,
+        handler: global_impacts_cmd,
+    },
+    CommandSpec {
+        name: "hs3",
+        synopsis: "<input> [--to-hs3 OUT] [--to-pyhf OUT] [--patch FILE] [--name NAME] [--fit] [--limits] [--mass M] [--json OUT]",
+        options: &[
             ("--to-hs3", true),
             ("--to-pyhf", true),
             ("--patch", true),
@@ -761,10 +790,14 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--mass", true),
             ("--json", true),
         ],
-    ),
-    (
-        "simplified",
-        &[
+        required_options: &[],
+        arity: PositionalArity::One,
+        handler: hs3_cmd,
+    },
+    CommandSpec {
+        name: "simplified",
+        synopsis: "<input> [--toys N] [--seed S] [--mask SPEC] [--allow-clamp] [--json OUT] [--mode sl1|sl2] [--fit] [--limits] [--significance] [--mass M]",
+        options: &[
             ("--toys", true),
             ("--seed", true),
             ("--mask", true),
@@ -776,10 +809,14 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--significance", false),
             ("--mass", true),
         ],
-    ),
-    (
-        "bayesian",
-        &[
+        required_options: &[],
+        arity: PositionalArity::One,
+        handler: simplified_cmd,
+    },
+    CommandSpec {
+        name: "bayesian",
+        synopsis: "<card> [--method simple|toymc|mcmc|hmc] [--prior flat|jeffreys|log-uniform]\n                              [--interval upper|central|hpd] [--cl 0.95] [--chains N] [--samples N] [--burn-in N]\n                              [--toys N] [--seed S] [--r-min X] [--r-max X] [--mass M] [--json OUT] [--chains-json OUT]",
+        options: &[
             ("--method", true),
             ("--prior", true),
             ("--interval", true),
@@ -797,10 +834,14 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--json", true),
             ("--chains-json", true),
         ],
-    ),
-    (
-        "ccc",
-        &[
+        required_options: &[],
+        arity: PositionalArity::One,
+        handler: bayesian_cmd,
+    },
+    CommandSpec {
+        name: "ccc",
+        synopsis: "<card> [--group NAME=PAT] [--r-min X] [--r-max X] [--fixed-r X] [--mass M] [--json OUT]",
+        options: &[
             ("--group", true),
             ("--r-min", true),
             ("--r-max", true),
@@ -810,10 +851,14 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--mass", true),
             ("--json", true),
         ],
-    ),
-    (
-        "html-report",
-        &[
+        required_options: &[],
+        arity: PositionalArity::One,
+        handler: ccc_cmd,
+    },
+    CommandSpec {
+        name: "html-report",
+        synopsis: "<card> --out report.html [--mode report|datacard|covariance] [--blind] [--mask SPEC] [--title T] [--mass M]",
+        options: &[
             ("--out", true),
             ("--mode", true),
             ("--blind", false),
@@ -821,20 +866,59 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--title", true),
             ("--mass", true),
         ],
-    ),
-    (
-        "prune-card",
-        &[
+        required_options: &["--out"],
+        arity: PositionalArity::One,
+        handler: html_report_cmd,
+    },
+    CommandSpec {
+        name: "prune-card",
+        synopsis: "<card> [--out pruned.txt] [--min-lnn 0.005] [--drop-zero-bkg] [--csv OUT] [--json OUT]",
+        options: &[
             ("--out", true),
             ("--min-lnn", true),
             ("--drop-zero-bkg", false),
             ("--csv", true),
             ("--json", true),
         ],
-    ),
-    ("quirks", &[("--json", false)]),
-    ("migrate", &[("--json", false)]),
+        required_options: &[],
+        arity: PositionalArity::One,
+        handler: prune_card_cmd,
+    },
+    CommandSpec {
+        name: "quirks",
+        synopsis: "[--json]   list all documented CMS Combine compatibility quirks (`combine --quirks strict|safe|list`)",
+        options: &[("--json", false)],
+        required_options: &[],
+        arity: PositionalArity::ZeroOrOne,
+        handler: quirks_cmd,
+    },
+    CommandSpec {
+        name: "migrate",
+        synopsis: "[--json]   print a CMS Combine -> hep-combine migration cheat-sheet (flags, quirks, native commands)",
+        options: &[("--json", false)],
+        required_options: &[],
+        arity: PositionalArity::ZeroOrOne,
+        handler: migrate_cmd,
+    },
 ];
+
+/// Generate the top-level CLI usage text directly from [`COMMANDS`] so command registration,
+/// validation, dispatch, and help output can never drift (`ARCH-08`, `CLI-24`).
+fn render_usage() -> String {
+    let mut out = String::from("usage: hep-combine <command> <card> [options]\n\n");
+    for spec in COMMANDS {
+        out.push_str(&format!("  hep-combine {:<15} {}\n", spec.name, spec.synopsis));
+    }
+    out.push_str(
+        "  hep-combine combine         -M <method> <card> [combine's flags]   (also: a link to hep-combine named combine)\n\n",
+    );
+    out.push_str(OPTION_DOCS);
+    out
+}
+
+fn find_command_spec(name: &str) -> Option<&'static CommandSpec> {
+    COMMANDS.iter().find(|spec| spec.name == name)
+}
 
 /// The command line, read: the command, its positional arguments, its options (in order) and its flags.
 struct Args {
@@ -888,7 +972,7 @@ impl Args {
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
     let command = argv[0].clone();
-    let Some((_, allowed)) = COMMANDS.iter().find(|(c, _)| *c == command) else {
+    let Some(spec) = find_command_spec(&command) else {
         return Err(format!("unknown command {command}"));
     };
     let mut args = Args {
@@ -910,7 +994,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             Some((n, v)) => (n.to_string(), Some(v.to_string())),
             None => (word.clone(), None),
         };
-        let Some(&(_, takes_value)) = allowed.iter().find(|(n, _)| *n == name) else {
+        let Some(&(_, takes_value)) = spec.options.iter().find(|(n, _)| *n == name) else {
             return Err(format!("{command}: unknown option {name}"));
         };
         if !takes_value {
@@ -930,45 +1014,21 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         };
         args.options.push((name, value));
     }
-    let many = matches!(command.as_str(), "limits" | "significance" | "combine-cards");
-    let zero_ok = matches!(command.as_str(), "batch-script" | "quirks" | "migrate")
-        || (command == "hybrid-limits" && !args.all("--from-grid").is_empty());
+    let many = matches!(spec.arity, PositionalArity::Many);
+    let zero_ok = match spec.arity {
+        PositionalArity::ZeroOrOne => true,
+        PositionalArity::OneOrZeroIfOption(opt) => !args.all(opt).is_empty(),
+        PositionalArity::One | PositionalArity::Many => false,
+    };
     match (args.positional.len(), many, zero_ok) {
         (0, _, true) => {}
         (0, _, false) => return Err(format!("{command}: expected a card")),
         (1, _, _) | (_, true, _) => {}
         _ => return Err(format!("{command}: expected one card")),
     }
-    for required in [
-        "diagnostics",
-        "impacts",
-        "plot-limits",
-        "postfit-shapes",
-        "plot-scan",
-        "plot-gof",
-        "toys",
-        "batch-script",
-        "html-report",
-    ] {
-        if command == required && args.get("--out").is_none() {
-            return Err(format!("{command}: --out is required"));
-        }
-    }
-    if command == "unfold" && args.all("--pois").is_empty() {
-        return Err("unfold: --pois is required".into());
-    }
-    if command == "toys" && args.get("--toys").is_none() {
-        return Err("toys: --toys is required".into());
-    }
-    if command == "abcd" && args.get("--spec").is_none() {
-        return Err("abcd: --spec is required".into());
-    }
-    if command == "batch-script" {
-        if args.get("--backend").is_none() {
-            return Err("batch-script: --backend is required".into());
-        }
-        if args.get("--grid-points").is_none() {
-            return Err("batch-script: --grid-points is required".into());
+    for &req in spec.required_options {
+        if args.get(req).is_none() {
+            return Err(format!("{command}: {req} is required"));
         }
     }
     Ok(args)
@@ -1170,67 +1230,34 @@ impl Group {
     }
 }
 
-fn run(args: &Args) -> Result<u8, String> {
-    match args.command.as_str() {
-        "summary" => {
-            println!(
-                "{}",
-                hep_combine::read(args.card())
-                    .map_err(|e| e.to_string())?
-                    .summary()
-            );
-            Ok(0)
-        }
-        "plot-limits" => plot_limits(args),
-        "limits" | "significance" => limits_or_significance(args),
-        "lint" => {
-            let (card, model) = hep_combine::load(args.card(), args.mass(), &hep_combine::print)?;
-            let findings = hep_combine::lint::lint(&model, args.number("--max-kappa", 3.0)?, 5);
-            println!("{}", card.summary());
-            if findings.is_empty() {
-                println!("no findings");
-            } else {
-                let lines: Vec<String> = findings.iter().map(|f| format!("- {f}")).collect();
-                println!("{}", lines.join("\n"));
-            }
-            Ok(if findings.is_empty() { 0 } else { 1 })
-        }
-        "validate" => validate(args),
-        "diagnostics" => diagnostics(args),
-        "impacts" => impacts(args),
-        "combine-cards" => combine_cards_cmd(args),
-        "breakdown" => breakdown_cmd(args),
-        "fast-scan" => fast_scan_cmd(args),
-        "postfit-shapes" => postfit_shapes_cmd(args),
-        "pulls" => pulls_cmd(args),
-        "scan" => scan_cmd(args),
-        "plot-scan" => plot_scan_cmd(args),
-        "gof" => gof_cmd(args),
-        "plot-gof" => plot_gof_cmd(args),
-        "unfold" => unfold_cmd(args),
-        "hybrid-limits" => hybrid_limits_cmd(args),
-        "feldman-cousins" => feldman_cousins_cmd(args),
-        "lee" => lee_cmd(args),
-        "contour" => contour_cmd(args),
-        "toys" => toys_cmd(args),
-        "abcd" => abcd_cmd(args),
-        "batch-script" => batch_script_cmd(args),
-        "inspect-workspace" => inspect_workspace_cmd(args),
-        "parametric-fit" => parametric_fit_cmd(args),
-        "envelope-scan" => envelope_scan_cmd(args),
-        "bias-study" => bias_study_cmd(args),
-        "krylov-fit" => krylov_fit_cmd(args),
-        "global-impacts" => global_impacts_cmd(args),
-        "hs3" => hs3_cmd(args),
-        "simplified" => simplified_cmd(args),
-        "bayesian" => bayesian_cmd(args),
-        "ccc" => ccc_cmd(args),
-        "html-report" => html_report_cmd(args),
-        "prune-card" => prune_card_cmd(args),
-        "quirks" => quirks_cmd(args),
-        "migrate" => migrate_cmd(args),
-        _ => fit(args),
+fn summary_cmd(args: &Args) -> Result<u8, String> {
+    println!(
+        "{}",
+        hep_combine::read(args.card())
+            .map_err(|e| e.to_string())?
+            .summary()
+    );
+    Ok(0)
+}
+
+fn lint_cmd(args: &Args) -> Result<u8, String> {
+    let (card, model) = hep_combine::load(args.card(), args.mass(), &hep_combine::print)?;
+    let findings = hep_combine::lint::lint(&model, args.number("--max-kappa", 3.0)?, 5);
+    println!("{}", card.summary());
+    if findings.is_empty() {
+        println!("no findings");
+    } else {
+        let lines: Vec<String> = findings.iter().map(|f| format!("- {f}")).collect();
+        println!("{}", lines.join("\n"));
     }
+    Ok(if findings.is_empty() { 0 } else { 1 })
+}
+
+fn run(args: &Args) -> Result<u8, String> {
+    let Some(spec) = find_command_spec(&args.command) else {
+        return Err(format!("unknown command {}", args.command));
+    };
+    (spec.handler)(args)
 }
 
 /// `hep-combine quirks [--json]`: print the centralized CMS Combine quirk registry.
@@ -1833,243 +1860,297 @@ fn validate(args: &Args) -> Result<u8, String> {
     Ok(if report.has_errors() { 1 } else { 0 })
 }
 
-fn limits_or_significance(args: &Args) -> Result<u8, String> {
-    let mut results = Map::new();
-    for path in &args.positional {
-        let p = Path::new(path);
-        if hep_combine::combine_cli::is_workspace_or_parametric_path(p) {
-            reject_unsupported_workspace_options(args)?;
-            let mass_opt = match args.get("--mass") {
-                Some(_) => Some(args.number("--mass", 125.0f64)?),
-                None => None,
-            };
-            let compile_opts = hep_combine::workspace::CompileOptions {
-                data_name: args.get("--data").map(String::from),
-                mass: mass_opt,
-                ..hep_combine::workspace::CompileOptions::default()
-            };
-            let mut compiled = hep_combine::workspace::load_and_compile(
-                p,
-                args.get("--ws"),
-                &compile_opts,
-                &hep_combine::print,
-            )?;
-            let compile_warnings = collect_and_surface_compile_warnings(&compiled);
-            hep_combine::combine_cli::ensure_primary_poi(&mut compiled.model);
-            let mut dm = hep_combine::discrete::DiscreteModel::from_compiled(&compiled)?;
-            apply_parametric_channel_masks(&mut dm, &args.all("--mask"))?;
-            if args.get("--r-min").is_some() {
-                let lo = args.number("--r-min", 0.0f64)?;
-                let poi_idx = dm.base.primary_poi()?;
-                let hi = dm.base.bounds[poi_idx].1;
-                if lo.is_nan() || lo > hi {
-                    return Err(format!("invalid POI bounds [{lo}, {hi}]"));
-                }
-                dm.base.bounds[poi_idx].0 = lo;
-                dm.base.initial[poi_idx] = dm.base.initial[poi_idx].clamp(lo, hi);
-            }
-            let key = p
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.to_string());
-            println!("{key} ({path})");
-            let floating_discrete = hep_combine::combine_cli::has_floating_discrete(&dm);
-            let value = if args.command == "limits" {
-                if args.get("--single-point").is_some() {
-                    return Err("limits --single-point on workspace/parametric inputs is not supported yet".into());
-                }
-                let blind = args.flag("--blind");
-                let cl = args.number("--cl", 0.95)?;
-                let qtilde = match args.get("--qtilde") {
-                    Some(raw) => parse_bool_opt("--qtilde", raw)?,
-                    None => true,
-                };
-                let rule = match args.get("--rule") {
-                    None => hep_combine::stats::LimitRule::Cls,
-                    Some(raw) => match hep_combine::toys::HybridRule::parse(raw)? {
-                        hep_combine::toys::HybridRule::Cls => hep_combine::stats::LimitRule::Cls,
-                        hep_combine::toys::HybridRule::Pmu => hep_combine::stats::LimitRule::Pmu,
-                    },
-                };
-                let signal_for_expected = args.number("--signal-for-expected", 0.0)?;
-                let opts = hep_combine::stats::LimitsOptions {
-                    cl,
-                    blind,
-                    qtilde,
-                    rule,
-                    signal_for_expected,
-                    ..hep_combine::stats::LimitsOptions::default()
-                };
-                let lim = if floating_discrete {
-                    hep_combine::discrete::envelope_limits(
-                        &dm,
-                        &opts,
-                        hep_combine::discrete::EnvelopeStrategy::Auto,
-                        &hep_combine::print,
-                    )?
-                } else {
-                    let mat = hep_combine::combine_cli::materialize_locked(&dm)?;
-                    hep_combine::parametric::asymptotic_limits_parametric(
-                        &mat,
-                        &opts,
-                        &hep_combine::print,
-                    )?
-                };
-                lim.to_json()
-            } else {
-                let opts = hep_combine::stats::SignificanceOptions {
-                    expected: args.flag("--expected"),
-                    expect_signal: args.number("--expect-signal", 1.0)?,
-                    uncapped: args.flag("--uncapped"),
-                    signal_for_significance: args.number("--null-signal", 0.0)?,
-                    use_minos: true,
-                };
-                let sig = if floating_discrete {
-                    hep_combine::discrete::envelope_significance(
-                        &dm,
-                        &opts,
-                        hep_combine::discrete::EnvelopeStrategy::Auto,
-                        &hep_combine::print,
-                    )?
-                } else {
-                    let mat = hep_combine::combine_cli::materialize_locked(&dm)?;
-                    hep_combine::parametric::significance_parametric(
-                        &mat,
-                        &opts,
-                        &hep_combine::print,
-                    )?
-                };
-                if args.flag("--pvalue") {
-                    println!(
-                        "  p-value = {} (Z = {})",
-                        hep_combine::pyfmt::g(sig.pvalue, 6),
-                        hep_combine::pyfmt::g(sig.significance, 6)
-                    );
-                }
-                sig.to_json()
-            };
-            let mut value = value;
-            if let Some(obj) = value.as_object_mut() {
-                obj.insert("warnings".into(), json!(compile_warnings));
-            }
-            if args.flag("--provenance") {
-                let ws_shapes = workspace_datacard_shape_files(p);
-                let prov =
-                    build_cli_provenance(&args.command, path, args.mass(), None, &ws_shapes)?;
-                if let Some(sha) = &prov.input_sha256 {
-                    println!("  provenance: {} {} sha256={sha}", prov.crate_name, prov.crate_version);
-                }
-                if let Some(sf) = prov.extra.get("shape_files") {
-                    println!("  provenance shape_files: {sf}");
-                }
-                if let Some(obj) = value.as_object_mut() {
-                    obj.insert(
-                        "provenance".into(),
-                        serde_json::to_value(&prov).map_err(|e| e.to_string())?,
-                    );
-                }
-            }
-            results.insert(key, value);
-            continue;
-        }
+/// Parsed `limits` or `significance` mode shared identically across binned and workspace inputs (`ARCH-03`).
+enum LimitsSigMode {
+    Limits {
+        opts: hep_combine::stats::LimitsOptions,
+        single_point: Option<f64>,
+    },
+    Significance {
+        opts: hep_combine::stats::SignificanceOptions,
+        print_pvalue: bool,
+    },
+}
 
-        let (key, mut model, shape_files) = match detect_or_error_binned_json(p)? {
-            Some(hep_combine::combine_cli::BinnedJsonKind::Pyhf) => {
-                let text = std::fs::read_to_string(p).map_err(|e| format!("{path}: {e}"))?;
-                let (m, warns) = hep_combine::hs3::import_pyhf_json_with_warnings(&text)?;
-                for w in &warns {
-                    eprintln!("warning: {w}");
-                }
-                let k = p
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.to_string());
-                (k, m, Vec::new())
-            }
-            Some(hep_combine::combine_cli::BinnedJsonKind::BinnedHs3) => {
-                let text = std::fs::read_to_string(p).map_err(|e| format!("{path}: {e}"))?;
-                let m = hep_combine::hs3::import_model_from_hs3_json(&text)?;
-                let k = p
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.to_string());
-                (k, m, Vec::new())
-            }
-            None => {
-                let (card, m, shape_files) =
-                    load_datacard_with_shape_files(path, args.mass(), &hep_combine::print)?;
-                let k = signal_key(&card, &m, path);
-                (k, m, shape_files)
-            }
+/// Prepared model backend for `limits` / `significance` after unified option validation, masking,
+/// and POI bound application (`ARCH-03`, `CLI-03`).
+enum PreparedLimitsSigTarget {
+    Workspace {
+        dm: Box<hep_combine::discrete::DiscreteModel>,
+        compile_warnings: Vec<String>,
+        shape_files: Vec<PathBuf>,
+    },
+    Binned {
+        model: Box<hep_combine::Model>,
+        shape_files: Vec<PathBuf>,
+    },
+}
+
+fn parse_limits_or_significance_mode(args: &Args) -> Result<LimitsSigMode, String> {
+    if args.command == "limits" {
+        let blind = args.flag("--blind");
+        let cl = args.number("--cl", 0.95)?;
+        let qtilde = match args.get("--qtilde") {
+            Some(raw) => parse_bool_opt("--qtilde", raw)?,
+            None => true,
         };
-        apply_native_physics_and_masks(&mut model, args)?;
-        apply_native_poi_bounds(&mut model, args)?;
-        println!("{key} ({path})");
-        let value = if args.command == "limits" {
-            let blind = args.flag("--blind");
-            let cl = args.number("--cl", 0.95)?;
-            let qtilde = match args.get("--qtilde") {
-                Some(raw) => parse_bool_opt("--qtilde", raw)?,
-                None => true,
-            };
-            let rule = match args.get("--rule") {
-                None => hep_combine::stats::LimitRule::Cls,
-                Some(raw) => match hep_combine::toys::HybridRule::parse(raw)? {
-                    hep_combine::toys::HybridRule::Cls => hep_combine::stats::LimitRule::Cls,
-                    hep_combine::toys::HybridRule::Pmu => hep_combine::stats::LimitRule::Pmu,
-                },
-            };
-            let signal_for_expected = args.number("--signal-for-expected", 0.0)?;
-            let opts = hep_combine::stats::LimitsOptions {
+        let rule = match args.get("--rule") {
+            None => hep_combine::stats::LimitRule::Cls,
+            Some(raw) => match hep_combine::toys::HybridRule::parse(raw)? {
+                hep_combine::toys::HybridRule::Cls => hep_combine::stats::LimitRule::Cls,
+                hep_combine::toys::HybridRule::Pmu => hep_combine::stats::LimitRule::Pmu,
+            },
+        };
+        let signal_for_expected = args.number("--signal-for-expected", 0.0)?;
+        let single_point = match args.get("--single-point") {
+            Some(_) => Some(args.number("--single-point", 1.0)?),
+            None => None,
+        };
+        Ok(LimitsSigMode::Limits {
+            opts: hep_combine::stats::LimitsOptions {
                 cl,
                 blind,
                 qtilde,
                 rule,
                 signal_for_expected,
                 ..hep_combine::stats::LimitsOptions::default()
-            };
-            if args.get("--single-point").is_some() {
-                let r_pt = args.number("--single-point", 1.0)?;
-                hep_combine::stats::single_point(&model, r_pt, &opts, &hep_combine::print)?
-                    .to_json()
-            } else {
-                hep_combine::stats::limits_with(&model, &opts, &hep_combine::print)?.to_json()
-            }
-        } else {
-            let opts = hep_combine::stats::SignificanceOptions {
+            },
+            single_point,
+        })
+    } else {
+        Ok(LimitsSigMode::Significance {
+            opts: hep_combine::stats::SignificanceOptions {
                 expected: args.flag("--expected"),
                 expect_signal: args.number("--expect-signal", 1.0)?,
                 uncapped: args.flag("--uncapped"),
                 signal_for_significance: args.number("--null-signal", 0.0)?,
                 use_minos: true,
-            };
-            let sig = hep_combine::stats::significance_with(&model, &opts, &hep_combine::print)?;
-            if args.flag("--pvalue") {
-                println!(
-                    "  p-value = {} (Z = {})",
-                    hep_combine::pyfmt::g(sig.pvalue, 6),
-                    hep_combine::pyfmt::g(sig.significance, 6)
-                );
-            }
-            sig.to_json()
-        };
-        let mut value = value;
-        if args.flag("--provenance") {
-            let prov =
-                build_cli_provenance(&args.command, path, args.mass(), None, &shape_files)?;
-            if let Some(sha) = &prov.input_sha256 {
-                println!("  provenance: {} {} sha256={sha}", prov.crate_name, prov.crate_version);
-            }
-            if let Some(sf) = prov.extra.get("shape_files") {
-                println!("  provenance shape_files: {sf}");
-            }
-            if let Some(obj) = value.as_object_mut() {
-                obj.insert(
-                    "provenance".into(),
-                    serde_json::to_value(&prov).map_err(|e| e.to_string())?,
-                );
-            }
+            },
+            print_pvalue: args.flag("--pvalue"),
+        })
+    }
+}
+
+fn prepare_limits_or_significance_input(
+    path: &str,
+    args: &Args,
+    mode: &LimitsSigMode,
+) -> Result<(String, PreparedLimitsSigTarget), String> {
+    let p = Path::new(path);
+    if hep_combine::combine_cli::is_workspace_or_parametric_path(p) {
+        reject_unsupported_workspace_options(args)?;
+        if matches!(mode, LimitsSigMode::Limits { single_point: Some(_), .. }) {
+            return Err(
+                "limits --single-point on workspace/parametric inputs is not supported yet".into(),
+            );
         }
+        let mass_opt = match args.get("--mass") {
+            Some(_) => Some(args.number("--mass", 125.0f64)?),
+            None => None,
+        };
+        let compile_opts = hep_combine::workspace::CompileOptions {
+            data_name: args.get("--data").map(String::from),
+            mass: mass_opt,
+            ..hep_combine::workspace::CompileOptions::default()
+        };
+        let mut compiled = hep_combine::workspace::load_and_compile(
+            p,
+            args.get("--ws"),
+            &compile_opts,
+            &hep_combine::print,
+        )?;
+        let compile_warnings = collect_and_surface_compile_warnings(&compiled);
+        hep_combine::combine_cli::ensure_primary_poi(&mut compiled.model);
+        let mut dm = hep_combine::discrete::DiscreteModel::from_compiled(&compiled)?;
+        apply_parametric_channel_masks(&mut dm, &args.all("--mask"))?;
+        if args.get("--r-min").is_some() {
+            let lo = args.number("--r-min", 0.0f64)?;
+            let poi_idx = dm.base.primary_poi()?;
+            let hi = dm.base.bounds[poi_idx].1;
+            if lo.is_nan() || lo > hi {
+                return Err(format!("invalid POI bounds [{lo}, {hi}]"));
+            }
+            dm.base.bounds[poi_idx].0 = lo;
+            dm.base.initial[poi_idx] = dm.base.initial[poi_idx].clamp(lo, hi);
+        }
+        let key = p
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string());
+        let shape_files = workspace_datacard_shape_files(p);
+        return Ok((
+            key,
+            PreparedLimitsSigTarget::Workspace {
+                dm: Box::new(dm),
+                compile_warnings,
+                shape_files,
+            },
+        ));
+    }
+
+    let (key, mut model, shape_files) = match detect_or_error_binned_json(p)? {
+        Some(hep_combine::combine_cli::BinnedJsonKind::Pyhf) => {
+            let text = std::fs::read_to_string(p).map_err(|e| format!("{path}: {e}"))?;
+            let (m, warns) = hep_combine::hs3::import_pyhf_json_with_warnings(&text)?;
+            for w in &warns {
+                eprintln!("warning: {w}");
+            }
+            let k = p
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string());
+            (k, m, Vec::new())
+        }
+        Some(hep_combine::combine_cli::BinnedJsonKind::BinnedHs3) => {
+            let text = std::fs::read_to_string(p).map_err(|e| format!("{path}: {e}"))?;
+            let m = hep_combine::hs3::import_model_from_hs3_json(&text)?;
+            let k = p
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string());
+            (k, m, Vec::new())
+        }
+        None => {
+            let (card, m, shape_files) =
+                load_datacard_with_shape_files(path, args.mass(), &hep_combine::print)?;
+            let k = signal_key(&card, &m, path);
+            (k, m, shape_files)
+        }
+    };
+    apply_native_physics_and_masks(&mut model, args)?;
+    apply_native_poi_bounds(&mut model, args)?;
+    Ok((
+        key,
+        PreparedLimitsSigTarget::Binned {
+            model: Box::new(model),
+            shape_files,
+        },
+    ))
+}
+
+fn attach_cli_provenance(
+    value: &mut Value,
+    args: &Args,
+    path: &str,
+    shape_files: &[PathBuf],
+) -> Result<(), String> {
+    if !args.flag("--provenance") {
+        return Ok(());
+    }
+    let prov = build_cli_provenance(&args.command, path, args.mass(), None, shape_files)?;
+    if let Some(sha) = &prov.input_sha256 {
+        println!(
+            "  provenance: {} {} sha256={sha}",
+            prov.crate_name, prov.crate_version
+        );
+    }
+    if let Some(sf) = prov.extra.get("shape_files") {
+        println!("  provenance shape_files: {sf}");
+    }
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "provenance".into(),
+            serde_json::to_value(&prov).map_err(|e| e.to_string())?,
+        );
+    }
+    Ok(())
+}
+
+fn limits_or_significance(args: &Args) -> Result<u8, String> {
+    let mode = parse_limits_or_significance_mode(args)?;
+    let mut results = Map::new();
+    for path in &args.positional {
+        let (key, target) = prepare_limits_or_significance_input(path, args, &mode)?;
+        println!("{key} ({path})");
+        let (mut value, shape_files) = match target {
+            PreparedLimitsSigTarget::Workspace {
+                dm,
+                compile_warnings,
+                shape_files,
+            } => {
+                let floating_discrete = hep_combine::combine_cli::has_floating_discrete(&dm);
+                let mut val = match &mode {
+                    LimitsSigMode::Limits { opts, .. } => {
+                        let lim = if floating_discrete {
+                            hep_combine::discrete::envelope_limits(
+                                &dm,
+                                opts,
+                                hep_combine::discrete::EnvelopeStrategy::Auto,
+                                &hep_combine::print,
+                            )?
+                        } else {
+                            let mat = hep_combine::combine_cli::materialize_locked(&dm)?;
+                            hep_combine::parametric::asymptotic_limits_parametric(
+                                &mat,
+                                opts,
+                                &hep_combine::print,
+                            )?
+                        };
+                        lim.to_json()
+                    }
+                    LimitsSigMode::Significance { opts, print_pvalue } => {
+                        let sig = if floating_discrete {
+                            hep_combine::discrete::envelope_significance(
+                                &dm,
+                                opts,
+                                hep_combine::discrete::EnvelopeStrategy::Auto,
+                                &hep_combine::print,
+                            )?
+                        } else {
+                            let mat = hep_combine::combine_cli::materialize_locked(&dm)?;
+                            hep_combine::parametric::significance_parametric(
+                                &mat,
+                                opts,
+                                &hep_combine::print,
+                            )?
+                        };
+                        if *print_pvalue {
+                            println!(
+                                "  p-value = {} (Z = {})",
+                                hep_combine::pyfmt::g(sig.pvalue, 6),
+                                hep_combine::pyfmt::g(sig.significance, 6)
+                            );
+                        }
+                        sig.to_json()
+                    }
+                };
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("warnings".into(), json!(compile_warnings));
+                }
+                (val, shape_files)
+            }
+            PreparedLimitsSigTarget::Binned { model, shape_files } => {
+                let val = match &mode {
+                    LimitsSigMode::Limits {
+                        opts,
+                        single_point: Some(r_pt),
+                    } => hep_combine::stats::single_point(&model, *r_pt, opts, &hep_combine::print)?
+                        .to_json(),
+                    LimitsSigMode::Limits {
+                        opts,
+                        single_point: None,
+                    } => hep_combine::stats::limits_with(&model, opts, &hep_combine::print)?
+                        .to_json(),
+                    LimitsSigMode::Significance { opts, print_pvalue } => {
+                        let sig = hep_combine::stats::significance_with(
+                            &model,
+                            opts,
+                            &hep_combine::print,
+                        )?;
+                        if *print_pvalue {
+                            println!(
+                                "  p-value = {} (Z = {})",
+                                hep_combine::pyfmt::g(sig.pvalue, 6),
+                                hep_combine::pyfmt::g(sig.significance, 6)
+                            );
+                        }
+                        sig.to_json()
+                    }
+                };
+                (val, shape_files)
+            }
+        };
+        attach_cli_provenance(&mut value, args, path, &shape_files)?;
         results.insert(key, value);
     }
     if let Some(path) = args.get("--json") {
@@ -4068,12 +4149,7 @@ fn inspect_workspace_cmd(args: &Args) -> Result<u8, String> {
             eprintln!("warning: workspace validation note: {err}");
         }
         for w in &compile_warnings {
-            // `compile_workspace` already prints these two warnings directly to stderr.
-            if !w.contains("has no ModelConfig; heuristically selected PDF")
-                && !w.contains("evaluates to non-finite initial NLL")
-            {
-                eprintln!("warning: {w}");
-            }
+            eprintln!("warning: {w}");
         }
         if let Some(out) = exported_hs3 {
             println!("wrote HS3 v0.2 JSON to {out}");
@@ -6154,13 +6230,13 @@ fn main() -> ExitCode {
         return ExitCode::from(0);
     }
     if argv.is_empty() || argv.iter().any(|a| a == "-h" || a == "--help") {
-        println!("{USAGE}");
+        println!("{}", render_usage());
         return ExitCode::from(if argv.is_empty() { 2 } else { 0 });
     }
     let args = match parse_args(&argv) {
         Ok(args) => args,
         Err(e) => {
-            eprintln!("hep-combine: {e}\n\n{USAGE}");
+            eprintln!("hep-combine: {e}\n\n{}", render_usage());
             return ExitCode::from(2);
         }
     };
@@ -6314,5 +6390,54 @@ mod tests {
         assert!(parse_args(&argv("limits a.txt --abcd-spec abcd.toml --unfold-pois r0,r1")).is_ok());
         assert!(parse_args(&argv("fit a.txt --abcd-spec abcd.toml --unfold-pois r0,r1")).is_ok());
         assert!(parse_args(&argv("gof a.txt --abcd-spec abcd.toml --mask SR")).is_ok());
+    }
+
+    #[test]
+    fn command_registry_and_generated_usage_are_consistent() {
+        let usage = render_usage();
+        let mut seen_cmds = std::collections::HashSet::new();
+        for spec in COMMANDS {
+            assert!(
+                seen_cmds.insert(spec.name),
+                "duplicate command '{}' in COMMANDS registry",
+                spec.name
+            );
+            assert!(
+                usage.contains(&format!("hep-combine {}", spec.name)),
+                "command '{}' missing from generated usage:\n{usage}",
+                spec.name
+            );
+            assert!(
+                find_command_spec(spec.name).is_some(),
+                "find_command_spec('{}') failed",
+                spec.name
+            );
+            let mut seen_opts = std::collections::HashSet::new();
+            for &(opt, _) in spec.options {
+                assert!(
+                    seen_opts.insert(opt),
+                    "command '{}' has duplicate option '{opt}'",
+                    spec.name
+                );
+            }
+            for &req in spec.required_options {
+                assert!(
+                    spec.options.iter().any(|&(opt, _)| opt == req),
+                    "command '{}' requires undeclared option '{req}'",
+                    spec.name
+                );
+            }
+            if let PositionalArity::OneOrZeroIfOption(opt) = spec.arity {
+                assert!(
+                    spec.options.iter().any(|&(o, _)| o == opt),
+                    "command '{}' arity references undeclared option '{opt}'",
+                    spec.name
+                );
+            }
+        }
+        assert!(
+            usage.contains("hep-combine combine"),
+            "generated usage must list combine drop-in CLI"
+        );
     }
 }

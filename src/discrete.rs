@@ -40,7 +40,7 @@ use crate::likelihood::{asymptotic_limits_generic, significance_generic, Discret
 use crate::multidim::{DELTA_NLL_1SIGMA, DELTA_NLL_95_1D};
 use crate::parametric::{
     fit_parametric_with, generate_asimov_parametric_at, generate_toy_parametric,
-    ParametricChannel, ParametricFitOptions, ParametricModel,
+    CountConstraintKind, ParametricChannel, ParametricFitOptions, ParametricModel,
 };
 use crate::pdfs::{ParamRef, Pdf};
 use crate::roots::brentq;
@@ -635,6 +635,15 @@ impl DiscreteModel {
                 }
             }
         }
+        for cc in &self.base.count_constraints {
+            let mut tmp = Vec::new();
+            cc.collect_params(&mut tmp);
+            for k in tmp {
+                if !self.base.pois.contains(&k) {
+                    indices.insert(k);
+                }
+            }
+        }
         for ch in &self.base.channels {
             if let ParametricChannel::BinnedTemplate {
                 model, param_map, ..
@@ -743,6 +752,7 @@ impl DiscreteModel {
         let mut out = self.clone();
         out.base.gobs = src.gobs.clone();
         out.base.formula_constraint_gobs = src.formula_constraint_gobs.clone();
+        out.base.count_constraints = src.count_constraints.clone();
         for (dst_ch, src_ch) in out.base.channels.iter_mut().zip(&src.channels) {
             match (dst_ch, src_ch) {
                 (
@@ -886,6 +896,13 @@ fn collect_non_slot_params(base: &ParametricModel, slots: &[DiscreteSlot]) -> BT
     let mut used = BTreeSet::new();
     for &p in &base.pois {
         used.insert(p);
+    }
+    for cc in &base.count_constraints {
+        let mut tmp = Vec::new();
+        cc.collect_params(&mut tmp);
+        for p in tmp {
+            used.insert(p);
+        }
     }
     for (ch_idx, ch) in base.channels.iter().enumerate() {
         match ch {
@@ -1628,6 +1645,7 @@ fn build_single_channel_relaxation(
     target_ch: usize,
     constraint_shares: &[usize],
     formula_shares: &[usize],
+    count_shares: &[usize],
 ) -> (ParametricModel, Vec<(String, f64)>) {
     let used = channel_relaxation_params(base, target_ch);
 
@@ -1670,6 +1688,23 @@ fn build_single_channel_relaxation(
         })
         .collect();
 
+    relaxed.count_constraints = base
+        .count_constraints
+        .iter()
+        .enumerate()
+        .filter_map(|(i, cc)| {
+            let mut refs = Vec::new();
+            cc.collect_params(&mut refs);
+            if refs.is_empty() || !refs.iter().all(|a| used.contains(a)) {
+                return None;
+            }
+            let k = count_shares.get(i).copied().unwrap_or(1).max(1) as f64;
+            let mut scaled = cc.clone();
+            scaled.weight /= k;
+            Some(scaled)
+        })
+        .collect();
+
     let unused_fixed: Vec<(String, f64)> = (0..relaxed.names.len())
         .filter(|p| !used.contains(p))
         .map(|p| (relaxed.names[p].clone(), relaxed.initial[p]))
@@ -1681,8 +1716,10 @@ fn build_single_channel_relaxation(
 /// active discrete candidate), and collect the set of parameters shared across `>= 2` channels.
 ///
 /// Raw share counts may be `0` when a global constraint belongs exclusively to a masked channel
-/// (handled separately by [`orphan_constraints_lb`]).
-fn compute_constraint_shares(model: &DiscreteModel) -> (Vec<usize>, Vec<usize>, BTreeSet<usize>) {
+/// (handled separately by [`orphan_constraints_lb`] and orphan count-constraint relaxations).
+fn compute_constraint_shares(
+    model: &DiscreteModel,
+) -> (Vec<usize>, Vec<usize>, Vec<usize>, BTreeSet<usize>) {
     let n_ch = model.base.channels.len();
     let mut per_ch_union: Vec<BTreeSet<usize>> = (0..n_ch)
         .map(|ci| channel_relaxation_params(&model.base, ci))
@@ -1723,6 +1760,23 @@ fn compute_constraint_shares(model: &DiscreteModel) -> (Vec<usize>, Vec<usize>, 
                 .count()
         })
         .collect();
+    let cc_shares: Vec<usize> = model
+        .base
+        .count_constraints
+        .iter()
+        .map(|cc| {
+            let mut refs = Vec::new();
+            cc.collect_params(&mut refs);
+            if refs.is_empty() {
+                0
+            } else {
+                per_ch_union
+                    .iter()
+                    .filter(|s| refs.iter().all(|a| s.contains(a)))
+                    .count()
+            }
+        })
+        .collect();
 
     let mut shared_params = BTreeSet::new();
     for p in 0..model.base.names.len() {
@@ -1732,7 +1786,7 @@ fn compute_constraint_shares(model: &DiscreteModel) -> (Vec<usize>, Vec<usize>, 
         }
     }
 
-    (c_shares, fc_shares, shared_params)
+    (c_shares, fc_shares, cc_shares, shared_params)
 }
 
 /// Exact analytic lower bound contributed by any global Gaussian constraints in `base.constraints`
@@ -2061,7 +2115,8 @@ fn solve_branch_and_bound(
         });
     }
 
-    let (constraint_shares, formula_shares, shared_params) = compute_constraint_shares(model);
+    let (constraint_shares, formula_shares, count_shares, shared_params) =
+        compute_constraint_shares(model);
 
     // Group slots by their target channel_idx.
     let mut channel_slots: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -2107,6 +2162,7 @@ fn solve_branch_and_bound(
             ch_idx,
             &constraint_shares,
             &formula_shares,
+            &count_shares,
         );
         let merged = merge_fixed(fixed, &unused_fixed);
         let seed = splitmix64(0xF1ED_0001 ^ (ch_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
@@ -2135,6 +2191,49 @@ fn solve_branch_and_bound(
         n_subproblems += 1;
     }
     fixed_channels_lb += orphan_constraints_lb(&model.base, &constraint_shares, fixed);
+    for (cc_idx, cc) in model.base.count_constraints.iter().enumerate() {
+        if count_shares.get(cc_idx).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        let mut refs = Vec::new();
+        cc.collect_params(&mut refs);
+        let used: BTreeSet<usize> = refs.into_iter().collect();
+        let mut solo = model.base.clone();
+        solo.channels.clear();
+        solo.constraints.clear();
+        solo.formula_constraints.clear();
+        solo.count_constraints = vec![cc.clone()];
+        let unused_fixed: Vec<(String, f64)> = (0..solo.names.len())
+            .filter(|p| !used.contains(p))
+            .map(|p| (solo.names[p].clone(), solo.initial[p]))
+            .collect();
+        let merged = merge_fixed(fixed, &unused_fixed);
+        let seed =
+            splitmix64(0xCC01_0001 ^ (cc_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let res = fit_relaxation_multistart(
+            &solo,
+            &merged,
+            start_hint,
+            incumbent_hint,
+            &shared_params,
+            &relax_opts,
+            seed,
+        )?;
+        if res.converged && res.nll.is_finite() {
+            fixed_channels_lb += res.nll;
+            n_subproblems += 1;
+        } else if matches!(cc.kind, CountConstraintKind::Gamma { .. }) {
+            let warn = format!(
+                "BranchAndBound orphan Gamma count constraint {} ('{}') relaxation failed to converge; falling back to Exhaustive",
+                cc_idx, cc.name
+            );
+            return Ok(BnbOutcome {
+                evals: solve_exhaustive(model, fixed, start_hint, fit_opts)?,
+                fell_back_to_exhaustive: true,
+                warnings: vec![warn],
+            });
+        }
+    }
 
     // 2. Per-channel uncoupled lower bounds for every discrete channel group.
     struct GroupBounds {
@@ -2224,6 +2323,7 @@ fn solve_branch_and_bound(
                     ch_idx,
                     &constraint_shares,
                     &formula_shares,
+                    &count_shares,
                 );
                 let merged = merge_fixed(fixed, &unused_fixed);
 
@@ -4497,7 +4597,7 @@ mod tests {
                 assert!(base.set_channel_masked("cnt", true));
             }
             let dm = DiscreteModel::new(base, slots).unwrap();
-            let (cs, fs, _) = compute_constraint_shares(&dm);
+            let (cs, fs, ccs, _) = compute_constraint_shares(&dm);
 
             let combo = vec![0, 1, 0];
             let (mat, _, _) = dm.materialize(&combo).unwrap();
@@ -4524,7 +4624,7 @@ mod tests {
                 if ch.is_masked() && !masked_template_has_private_terms(ch) {
                     continue;
                 }
-                let (relaxed, _) = build_single_channel_relaxation(&mat, ci, &cs, &fs);
+                let (relaxed, _) = build_single_channel_relaxation(&mat, ci, &cs, &fs, &ccs);
                 sum_relax += relaxed.nll(&theta);
             }
             if fix_lnn_pull {
@@ -4611,7 +4711,7 @@ mod tests {
                 &crate::quiet,
             )
             .unwrap();
-            let (cs, fs, shared) = compute_constraint_shares(dm);
+            let (cs, fs, ccs, shared) = compute_constraint_shares(dm);
             let mut channel_slots: HashMap<usize, Vec<usize>> = HashMap::new();
             for (s, slot) in dm.slots.iter().enumerate() {
                 channel_slots.entry(slot.channel_idx).or_default().push(s);
@@ -4627,7 +4727,7 @@ mod tests {
                 {
                     continue;
                 }
-                let (relaxed, unused) = build_single_channel_relaxation(&dm.base, ci, &cs, &fs);
+                let (relaxed, unused) = build_single_channel_relaxation(&dm.base, ci, &cs, &fs, &ccs);
                 let res = fit_relaxation_multistart(
                     &relaxed,
                     &unused,
@@ -4658,7 +4758,7 @@ mod tests {
                     {
                         components[slot.component_idx].pdf = cand.pdf.clone();
                     }
-                    let (relaxed, unused) = build_single_channel_relaxation(&swapped, ci, &cs, &fs);
+                    let (relaxed, unused) = build_single_channel_relaxation(&swapped, ci, &cs, &fs, &ccs);
                     let res = fit_relaxation_multistart(
                         &relaxed,
                         &unused,

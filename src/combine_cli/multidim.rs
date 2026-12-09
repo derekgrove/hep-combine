@@ -5,9 +5,10 @@ use hep_root::write::Column;
 use rayon::prelude::*;
 
 use crate::discrete::{self, DiscreteFitResult, DiscreteModel, EnvelopeStrategy};
-use crate::fit::fit;
 use crate::model::Model;
-use crate::multidim::{self, MultiDimAlgo, MultiDimOptions, DELTA_NLL_1SIGMA, DELTA_NLL_95_1D};
+use crate::multidim::{
+    self, MultiDimAlgo, MultiDimOptions, MultiDimResult, DELTA_NLL_1SIGMA, DELTA_NLL_95_1D,
+};
 use crate::parametric::{self, ParametricFitOptions, ParametricPoiSpec};
 use crate::pyfmt::g;
 use crate::quirks::QuirkTracker;
@@ -15,17 +16,17 @@ use crate::roots::brentq;
 use crate::stats::{self, norm_sf};
 
 use super::options::{
-    eval_tracked, eval_wave3_tracked, r_stranded, resolve_tracked, resolve_wave3_tracked,
+    eval_wave3_tracked, r_stranded, resolve_tracked, resolve_wave3_tracked,
     save_workspace_snapshot, Options, SelectorFlag,
 };
 use super::root_out::{
     active_i_toy, append_extra_limit_branches, append_wave3_extra_branches_with_tracked, file_name,
-    limit_tree, mdf_tree, mdf_tree_multi, mh, write_result,
+    limit_tree, mdf_tree_multi, mh, write_result,
 };
 use super::wave4::{has_floating_discrete, materialize_locked};
 use super::{
-    check_fit_quality, check_profile_best_fit, combine_warn_log, interval_rise, only_r_floats,
-    r_interval, with_r_range, ROBUST_FIT_UNFOUND,
+    check_fit_quality, combine_warn_log, interval_rise, only_r_floats, with_r_range,
+    ROBUST_FIT_UNFOUND,
 };
 
 /// Build the 1D grid scan coordinates on `[a, b]` honoring `--alignEdges`, `--squareDistPoiStep`,
@@ -67,17 +68,18 @@ fn build_1d_grid_points(a: f64, b: f64, best: f64, n_pts: usize, o: &Options) ->
     xs
 }
 
-/// Like [`r_interval`], with explicit `Q006` disjoint-68%-interval detection on the lower side for
-/// `MultiDimFit --algo singles`:
+/// Check for a disjoint lower 68% island on 1D `MultiDimFit --algo singles` (Quirk `Q006`):
 /// - `Strict`: reports the nearest lower crossing to `best` (matching Combine) and emits `[quirk Q006]`.
 /// - `Safe`: reports the outermost lower crossing with an explicit `[quirk Q006 (safe)]` notice.
-fn r_interval_singles(
+fn apply_q006_disjoint_check(
     model: &Model,
-    r_hat: f64,
+    res: &mut MultiDimResult,
     rise: f64,
     quirks: &QuirkTracker,
-) -> Result<(f64, f64), String> {
-    let (lo_dist, hi_dist) = r_interval(model, r_hat, rise)?;
+) {
+    let Some(iv) = res.singles_intervals.first_mut() else {
+        return;
+    };
     let (bottom, _) = model.bounds[model.primary_poi()];
     let mut p = stats::Profile::new(model);
     let best = p.best_r;
@@ -85,13 +87,11 @@ fn r_interval_singles(
     let search_lo = if bottom.is_finite() {
         bottom
     } else {
-        (r_hat - lo_dist).min(best - 1.0)
+        iv.lo_68.min(best - 1.0)
     };
     if best - search_lo <= 1e-4 {
-        return Ok((lo_dist, hi_dist));
+        return;
     }
-    // Sample a 32-segment grid on [search_lo, best] to detect any disjoint lower island where
-    // `q(r) - target` crosses downward (> 0 -> <= 0) more than once.
     const N_GRID: usize = 32;
     let mut xs = Vec::with_capacity(N_GRID + 1);
     let mut fs = Vec::with_capacity(N_GRID + 1);
@@ -106,37 +106,51 @@ fn r_interval_singles(
             downward_brackets.push((xs[k], xs[k + 1]));
         }
     }
-    if downward_brackets.len() >= 2 {
-        let (outer_a, outer_b) = downward_brackets[0];
-        if let Some(&(near_a, near_b)) = downward_brackets.last() {
-            let mut f_root = |r: f64| p.q(r) - target;
-            let lo_outer =
-                brentq(&mut f_root, outer_a, outer_b, 1e-6, 1e-6, 100).unwrap_or(r_hat - lo_dist);
-            let lo_nearest =
-                brentq(&mut f_root, near_a, near_b, 1e-6, 1e-6, 100).unwrap_or(r_hat - lo_dist);
-            if (lo_nearest - lo_outer).abs() > 1e-4 {
-                if quirks.is_strict() {
-                    quirks.emit("Q006");
-                    return Ok(((r_hat - lo_nearest).max(0.0), hi_dist));
-                } else {
-                    quirks.emit_with_detail(
-                        "Q006",
-                        &format!(
-                            "disjoint 68% set on {} (nearest lower crossing {}, outermost {}); reporting outermost",
-                            model.poi,
-                            g(lo_nearest, 5),
-                            g(lo_outer, 5)
-                        ),
-                    );
-                    return Ok(((r_hat - lo_outer).max(0.0), hi_dist));
-                }
-            }
+    if downward_brackets.len() < 2 {
+        return;
+    }
+    let (outer_a, outer_b) = downward_brackets[0];
+    let Some(&(near_a, near_b)) = downward_brackets.last() else {
+        return;
+    };
+    let mut f_root = |r: f64| p.q(r) - target;
+    let lo_outer = brentq(&mut f_root, outer_a, outer_b, 1e-6, 1e-6, 100).unwrap_or(iv.lo_68);
+    let lo_nearest = brentq(&mut f_root, near_a, near_b, 1e-6, 1e-6, 100).unwrap_or(iv.lo_68);
+    if (lo_nearest - lo_outer).abs() <= 1e-4 {
+        return;
+    }
+    let chosen_lo = if quirks.is_strict() {
+        quirks.emit("Q006");
+        lo_nearest
+    } else {
+        quirks.emit_with_detail(
+            "Q006",
+            &format!(
+                "disjoint 68% set on {} (nearest lower crossing {}, outermost {}); reporting outermost",
+                model.poi,
+                g(lo_nearest, 5),
+                g(lo_outer, 5)
+            ),
+        );
+        lo_outer
+    };
+    iv.lo_68 = chosen_lo;
+    iv.err_lo_68 = (iv.best - chosen_lo).max(0.0);
+    if let Some(pt) = res
+        .points
+        .iter_mut()
+        .skip(1)
+        .find(|pt| (pt.quantile_expected + 0.32).abs() < 1e-3)
+    {
+        if let Some(first) = pt.poi_values.first_mut() {
+            *first = chosen_lo;
         }
     }
-    Ok((lo_dist, hi_dist))
 }
 
-/// Binned `MultiDimFit` CLI entry point (legacy 1D fast path + full 10-algorithm multi-POI engine).
+/// Unified binned `MultiDimFit` CLI entry point routing ALL algorithms (`none`, `singles`, `grid`,
+/// `cross`, `contour2d`, `random`, `fixed`, `fromfile`, `impact`, `mus`) through [`crate::multidim`]
+/// and one canonical ROOT tree builder [`mdf_tree_multi`] (`ARCH-03`, `CLI-09`).
 pub(super) fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result<(), String> {
     if o.float_other_pois && o.quirks.is_strict() {
         o.quirks.emit("Q012");
@@ -158,181 +172,41 @@ pub(super) fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result
         o.algo.as_str()
     };
 
-    // Preserve exact Combine 1D `none`/`singles`/`grid` edge-case behavior (`--points 0`, `ROBUST_FIT_UNFOUND`,
-    // `MINIMIZER_no_analytic` level split, `squareDistPoiStep` around `best`) on single-POI cards without Wave 2 flags.
-    let use_legacy_1d = m.pois.len() == 1
-        && o.mdf_parameters.is_empty()
-        && !o.fast_scan
-        && !o.float_other_pois
-        && !o.save_inactive_poi
-        && !o.skip_initial_fit
-        && !o.do95
-        && o.auto_bounds_pois.is_empty()
-        && o.auto_max_pois.is_empty()
-        && o.grid_points.is_empty()
-        && matches!(algo_str, "none" | "singles" | "grid");
-
-    if use_legacy_1d {
-        let nll0 = o.rtd.nll_zero_point(&m);
-        println!("Doing initial fit: ");
-        let mut p = stats::Profile::new(&m);
-        if !p.best.converged || !p.best.warnings.is_empty() {
-            let _ = check_profile_best_fit("MultiDimFit", &m, None)?;
-        }
-        check_fit_quality("MultiDimFit", &p.best, Some(&m), false)?;
-        let best = p.best_r;
-        let nll_best = p.min_nll - nll0;
-        let mut rows = vec![(best as f32, 0.0f32, -1.0f32)];
-        let mut param_rows: Vec<Vec<f32>> = Vec::new();
-        let mut error_rows: Vec<Vec<f32>> = Vec::new();
-        if need_track {
-            param_rows.push(
-                eval_tracked(&m, &p.best, &tracked_params)
-                    .into_iter()
-                    .map(|(v, _)| v)
-                    .collect(),
-            );
-            error_rows.push(
-                eval_tracked(&m, &p.best, &tracked_errors)
-                    .into_iter()
-                    .map(|(_, e)| e)
-                    .collect(),
-            );
-        }
-        let poi_name = m.poi.clone();
-        match algo_str {
-            "none" => {
-                println!("\n --- MultiDimFit ---\nbest fit parameter values: ");
-                println!("   {poi_name} :  {best:+8.3}");
-            }
-            "singles" => {
-                let (lo, hi) = if o.robust_fit && only_r_floats(&m, o, &p.best.names)? {
-                    eprintln!("{ROBUST_FIT_UNFOUND}");
-                    let (bottom, top) = m.bounds[m.primary_poi()];
-                    (best - bottom, top - best)
-                } else {
-                    r_interval_singles(&m, best, interval_rise(o), &o.quirks)?
-                };
-                println!(
-                    "\n --- MultiDimFit ---\nbest fit parameter values and profile-likelihood uncertainties: "
-                );
-                println!("   {poi_name} :  {:+8.3}   {:+6.3}/{:+6.3} (68%)", best, -lo, hi);
-                rows.push(((best - lo) as f32, 0.0, -0.32));
-                rows.push(((best + hi) as f32, 0.0, 0.32));
-                if need_track {
-                    for &x in &[best - lo, best + hi] {
-                        let res = fit(&m, &[(poi_name.clone(), x)], Some(&p.best.point), &crate::quiet)?;
-                        param_rows.push(
-                            eval_tracked(&m, &res, &tracked_params)
-                                .into_iter()
-                                .map(|(v, _)| v)
-                                .collect(),
-                        );
-                        error_rows.push(
-                            eval_tracked(&m, &res, &tracked_errors)
-                                .into_iter()
-                                .map(|(_, e)| e)
-                                .collect(),
-                        );
-                    }
-                }
-            }
-            "grid" => {
-                // the points are in the POI's range, and so is the best fit they are measured from
-                let (a, b) = m.bounds[m.primary_poi()];
-                if !a.is_finite() || !b.is_finite() {
-                    return Err(format!(
-                        "MultiDimFit --algo grid requires finite bounds on POI '{poi_name}' (use --setParameterRanges {poi_name}=lo,hi)"
-                    ));
-                }
-                let xs = build_1d_grid_points(a, b, best, o.points, o);
-                let mut prev_pt = p.best.point.clone();
-                let mut neg_count = 0usize;
-                let mut min_dnll = 0.0_f64;
-                let mut min_dnll_x = best;
-                for x in xs {
-                    let d = if need_track {
-                        let fixed = [(poi_name.clone(), x)];
-                        let mut res = fit(&m, &fixed, Some(&prev_pt), &crate::quiet)?;
-                        let alt = fit(&m, &fixed, Some(&p.best.point), &crate::quiet)?;
-                        if alt.nll < res.nll {
-                            res = alt;
-                        }
-                        let d = res.nll - p.min_nll;
-                        param_rows.push(
-                            eval_tracked(&m, &res, &tracked_params)
-                                .into_iter()
-                                .map(|(v, _)| v)
-                                .collect(),
-                        );
-                        error_rows.push(
-                            eval_tracked(&m, &res, &tracked_errors)
-                                .into_iter()
-                                .map(|(_, e)| e)
-                                .collect(),
-                        );
-                        prev_pt = res.point;
-                        d
-                    } else {
-                        p.nll(x) - p.min_nll
-                    };
-                    if d.is_finite() && d < -1e-6 {
-                        neg_count += 1;
-                        if d < min_dnll {
-                            min_dnll = d;
-                            min_dnll_x = x;
-                        }
-                    }
-                    rows.push((
-                        x as f32,
-                        d as f32,
-                        (2.0 * norm_sf((2.0 * d).max(0.0).sqrt())) as f32,
-                    ));
-                }
-                if neg_count > 0 {
-                    eprintln!(
-                        "combine: warning (MultiDimFit): {neg_count} grid point(s) dropped below the reported global minimum (min deltaNLL = {:.6} at {poi_name} = {}); best fit at {poi_name} = {} may be a local minimum",
-                        min_dnll,
-                        g(min_dnll_x, 6),
-                        g(best, 6)
-                    );
-                }
-            }
-            _ => unreachable!(),
-        }
-        if o.save_nll {
-            println!("   nll0 = {}, nll = {}", g(nll0, 6), g(nll_best, 6));
-        }
-        let mut tree = mdf_tree(
-            &rows,
-            &poi_name,
-            o,
-            toy,
-            o.save_nll.then_some((nll_best as f32, nll0 as f32)),
-        );
-        append_extra_limit_branches(
-            &mut tree,
-            o,
-            &m,
-            &tracked_params,
-            &tracked_errors,
-            &param_rows,
-            &error_rows,
-        );
-        let root_path = file_name(o, "MultiDimFit");
-        write_result(&root_path, tree)?;
-        if o.save_workspace {
-            save_workspace_snapshot(&root_path, card_path, &m, Some(&p.best), "MultiDimFit", mh(o))?;
-        }
-        return Ok(());
-    }
-
-    // Full Wave 2 MultiDimFit engine across all 10 algorithms & arbitrary multi-POI dimensions.
     let mut parameters = o.mdf_parameters.clone();
+    // Combine `--algo grid --points 0` emits ONLY the best-fit row (after validating finite grid bounds).
+    let zero_point_grid = algo_str == "grid" && o.points == 0 && o.grid_points.is_empty();
     let algo = match algo_str {
         "none" => MultiDimAlgo::None,
         "singles" => MultiDimAlgo::Singles,
-        "grid" => MultiDimAlgo::Grid,
+        "grid" => {
+            if zero_point_grid {
+                let active_poi_indices: Vec<usize> = if parameters.is_empty() {
+                    m.pois.clone()
+                } else {
+                    parameters
+                        .iter()
+                        .map(|name| {
+                            m.names
+                                .iter()
+                                .position(|n| n == name)
+                                .ok_or_else(|| format!("MultiDimFit: unknown parameter '{name}'"))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                for idx in active_poi_indices {
+                    let (a, b) = m.bounds[idx];
+                    if !a.is_finite() || !b.is_finite() || b <= a {
+                        return Err(format!(
+                            "MultiDimFit --algo grid requires finite bounds on POI '{}' (use --setParameterRanges {}=lo,hi)",
+                            m.names[idx], m.names[idx]
+                        ));
+                    }
+                }
+                MultiDimAlgo::None
+            } else {
+                MultiDimAlgo::Grid
+            }
+        }
         "cross" => MultiDimAlgo::Cross,
         "contour2d" => MultiDimAlgo::Contour2D,
         "random" => MultiDimAlgo::Random,
@@ -403,6 +277,7 @@ pub(super) fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result
         seed: o.seed as u64,
         track_parameters: track_param_names,
         track_errors: tracked_errors.iter().map(|p| p.name(&m).to_string()).collect(),
+        continuation: o.continuation,
         ..MultiDimOptions::default()
     };
     if o.cl_given && matches!(opts.algo, MultiDimAlgo::Contour2D) {
@@ -452,6 +327,37 @@ pub(super) fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result
 
     println!("Doing initial fit: ");
     let mut res = multidim::multi_dim_fit(&m, &opts, &combine_warn_log)?;
+    // Preserve Combine's `--robustFit 1` unfound-interval behavior when only `r` floats, and
+    // Quirk Q006 disjoint 68% lower-crossing detection on 1D `--algo singles`.
+    if matches!(res.algo, MultiDimAlgo::Singles)
+        && m.pois.len() == 1
+        && res.poi_names.len() == 1
+        && o.mdf_parameters.is_empty()
+    {
+        if o.robust_fit && only_r_floats(&m, o, &res.best_fit.names)? {
+            eprintln!("{ROBUST_FIT_UNFOUND}");
+            let (bottom, top) = m.bounds[m.primary_poi()];
+            if let Some(iv) = res.singles_intervals.first_mut() {
+                iv.lo_68 = bottom;
+                iv.hi_68 = top;
+                iv.err_lo_68 = (iv.best - bottom).max(0.0);
+                iv.err_hi_68 = (top - iv.best).max(0.0);
+            }
+            for pt in res.points.iter_mut().skip(1) {
+                if (pt.quantile_expected + 0.32).abs() < 1e-3 {
+                    if let Some(first) = pt.poi_values.first_mut() {
+                        *first = bottom;
+                    }
+                } else if (pt.quantile_expected - 0.32).abs() < 1e-3 {
+                    if let Some(first) = pt.poi_values.first_mut() {
+                        *first = top;
+                    }
+                }
+            }
+        } else if !o.fast_scan && !o.skip_initial_fit {
+            apply_q006_disjoint_check(&m, &mut res, interval_rise(o), &o.quirks);
+        }
+    }
     if let Some((k_dim, orig_contour_cls)) = safe_exact_dof_ctx {
         res.n_other_floating_pois = 0;
         let is_chi2_p_algo = matches!(
@@ -493,34 +399,36 @@ pub(super) fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result
     if !o.skip_initial_fit {
         check_fit_quality("MultiDimFit", &res.best_fit, Some(&m), false)?;
     }
-    println!("\n --- MultiDimFit ---");
-    match &res.algo {
-        MultiDimAlgo::None => {
-            println!("best fit parameter values: ");
-            for (name, &val) in res.poi_names.iter().zip(&res.best_poi_values) {
-                println!("   {name} :  {val:+8.3}");
-            }
-        }
-        MultiDimAlgo::Singles | MultiDimAlgo::Mus => {
-            println!("best fit parameter values and profile-likelihood uncertainties: ");
-            for iv in &res.singles_intervals {
-                println!(
-                    "   {} :  {:+8.3}   {:+6.3}/{:+6.3} (68%)",
-                    iv.name, iv.best, -iv.err_lo_68, iv.err_hi_68
-                );
-                if let Some((lo95, hi95)) = iv.interval_95 {
-                    println!(
-                        "   {} :  {:+8.3}   {:+6.3}/{:+6.3} (95%)",
-                        iv.name,
-                        iv.best,
-                        -(iv.best - lo95).max(0.0),
-                        (hi95 - iv.best).max(0.0)
-                    );
+    if !zero_point_grid {
+        println!("\n --- MultiDimFit ---");
+        match &res.algo {
+            MultiDimAlgo::None => {
+                println!("best fit parameter values: ");
+                for (name, &val) in res.poi_names.iter().zip(&res.best_poi_values) {
+                    println!("   {name} :  {val:+8.3}");
                 }
             }
-        }
-        _ => {
-            print!("{}", res.table());
+            MultiDimAlgo::Singles | MultiDimAlgo::Mus => {
+                println!("best fit parameter values and profile-likelihood uncertainties: ");
+                for iv in &res.singles_intervals {
+                    println!(
+                        "   {} :  {:+8.3}   {:+6.3}/{:+6.3} (68%)",
+                        iv.name, iv.best, -iv.err_lo_68, iv.err_hi_68
+                    );
+                    if let Some((lo95, hi95)) = iv.interval_95 {
+                        println!(
+                            "   {} :  {:+8.3}   {:+6.3}/{:+6.3} (95%)",
+                            iv.name,
+                            iv.best,
+                            -(iv.best - lo95).max(0.0),
+                            (hi95 - iv.best).max(0.0)
+                        );
+                    }
+                }
+            }
+            _ => {
+                print!("{}", res.table());
+            }
         }
     }
     if o.save_nll {

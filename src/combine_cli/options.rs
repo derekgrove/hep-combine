@@ -1,6 +1,7 @@
 //! Boost-compatible Combine command-line option parsing, typed selector error mapping,
 //! workspace snapshot resolution, datacard loading, and model preparation.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -264,6 +265,8 @@ pub(super) struct Options {
     pub(super) auto_bounds_pois: Vec<String>,
     pub(super) auto_max_pois: Vec<String>,
     pub(super) grid_points: Vec<usize>,
+    /// Parallel two-phase continuation sweeps for 1D/2D `MultiDimFit --algo grid` (`TOY-11`; default `true`).
+    pub(super) continuation: bool,
     /// HybridNew, FeldmanCousins & GenerateOnly Wave 2 flags.
     pub(super) lhc_mode: String,
     pub(super) test_stat: String,
@@ -745,6 +748,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
         qtilde: true,
         use_minos: true,
         cls_acc: 0.005,
+        continuation: true,
         ..Default::default()
     };
     let mut seen: Vec<String> = Vec::new();
@@ -814,6 +818,10 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             ("-P", true)
         } else if flag == "-g" && detected_method.as_deref() == Some("ChannelCompatibilityCheck") {
             ("--group", true)
+        } else if flag == "--no-continuation" {
+            ("--no-continuation", false)
+        } else if flag == "--continuation" {
+            ("--continuation", false)
         } else if flag.starts_with("--") {
             let spec = quirks::resolve_long_option_for_method(
                 &flag,
@@ -1104,6 +1112,8 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             }
             "--saveNLL" => o.save_nll = bare()?,
             "--saveInactivePOI" => o.save_inactive_poi = truth(name, &val(&mut i)?)?,
+            "--no-continuation" => o.continuation = !bare()?,
+            "--continuation" => o.continuation = truth(name, &val(&mut i)?)?,
             "--fixedSignalStrength" => {
                 o.fixed_signal = Some(refused.keep(single(name, &val(&mut i)?)?))
             }
@@ -1685,180 +1695,642 @@ pub(super) fn load_card_with_keywords(
     Ok((raw.clone(), raw, model))
 }
 
-/// Validate all literal parameter tokens in a selector expression against `model` via direct
-/// [`selector::lookup_literal`] lookup, returning a structured [`SelectorFlagError`] on failure
-/// without any substring matching on internal error prose.
-fn check_selector_literals(
-    model: &Model,
-    expr: &str,
-    flag: SelectorFlag,
-    allow_mask: bool,
-) -> Result<(), SelectorFlagError> {
-    let parts = split_top_level(expr, ',').map_err(|detail| SelectorFlagError::Syntax {
-        flag,
-        detail,
-    })?;
-    for raw in parts {
-        let token = raw.trim();
-        if token.is_empty()
-            || token == "all"
-            || token == "allConstrainedNuisances"
-            || token.starts_with("rgx{")
-            || token.starts_with("var{")
-        {
-            continue;
-        }
-        if allow_mask
-            && token.starts_with("mask_")
-            && selector::lookup_literal(model, token).is_none()
-        {
-            continue;
-        }
-        if selector::lookup_literal(model, token).is_none() {
-            return Err(SelectorFlagError::UnknownParameter {
-                flag,
-                name: token.to_string(),
-            });
-        }
-    }
-    Ok(())
+/// Unified parameter handle across binned [`Model`] and workspace [`DiscreteModel`] targets (`ARCH-03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum TargetParam {
+    /// Continuous model parameter (`Model::names` / `DiscreteModel::base.names`).
+    Param(usize),
+    /// Binned Barlow–Beeston-lite bin parameter (`Model` only).
+    BbBin(usize),
+    /// Discrete `RooMultiPdf` category index (`DiscreteModel` only).
+    DiscreteSlot(usize),
 }
 
-/// Apply Combine `v11.1.0` parameter configuration in exact staged precedence order (`Steps 1..6`),
-/// validating each CLI flag's literal parameter references directly against `model` so unknown
-/// parameters produce clean typed [`SelectorFlagError`] diagnostics with zero prose parsing.
-fn apply_staged_v11_config(
-    m: &mut Model,
+/// Shared option-application target implemented by BOTH binned [`Model`] and workspace
+/// [`DiscreteModel`] so `--rMin`/`--rMax`, `--setParameterRanges`, `--setParameters`, `mask_*=1`,
+/// `--redefineSignalPOIs`, `--floatParameters`, `--freezeParameters`, `--freezeNuisanceGroups`,
+/// `--freezeWithAttributes`, and `--floatAllNuisances` execute through ONE canonical precedence path
+/// (`ARCH-03`).
+trait CombineOptionTarget {
+    fn primary_poi(&self) -> Result<(usize, String), String>;
+    fn poi_indices(&self) -> Vec<usize>;
+    fn channel_names(&self) -> Vec<String>;
+    fn apply_channel_mask(
+        &mut self,
+        pattern: &str,
+        masked: bool,
+        raw_part: &str,
+    ) -> Result<(), String>;
+    fn has_literal_param(&self, name: &str) -> bool;
+    fn all_nuisances(&self) -> Vec<TargetParam>;
+    fn is_constant_param(&self, idx: usize) -> bool;
+    fn has_flat_nuisance(&self) -> bool {
+        false
+    }
+    fn apply_r_min_max(&mut self, r_min: Option<f64>, r_max: Option<f64>) -> Result<(), String>;
+    fn set_bounds(&mut self, p: TargetParam, lo: f64, hi: f64);
+    fn set_initial(&mut self, p: TargetParam, val: f64, raw_sel: &str) -> Result<(), String>;
+    fn redefine_pois(&mut self, names: &[String]) -> Result<(), String>;
+    fn resolve_selector(
+        &self,
+        token: &str,
+        active_nuis: Option<&[TargetParam]>,
+        scope_nuisances: bool,
+        safe_exclude_flat: bool,
+    ) -> Result<(Vec<TargetParam>, bool), String>;
+    fn freeze_param(&mut self, p: TargetParam) -> Result<(), String>;
+    fn float_param(&mut self, p: TargetParam) -> Result<(), String>;
+    fn resolve_nuisance_group(
+        &self,
+        token: &str,
+        active_nuis: &[TargetParam],
+    ) -> Result<Vec<TargetParam>, String>;
+    fn resolve_with_attributes(
+        &self,
+        expr: &str,
+        active_nuis: &[TargetParam],
+    ) -> Result<Vec<TargetParam>, String>;
+    fn before_freeze_hook(&mut self, _o: &Options) {}
+    fn after_freeze_hook(&mut self, _o: &Options) {}
+    fn validate_target_bounds(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn parse_bound_end(s: &str, context: &str) -> Result<f64, String> {
+    let t = s.trim();
+    match t.to_ascii_lowercase().as_str() {
+        "-inf" | "-infinity" => Ok(f64::NEG_INFINITY),
+        "inf" | "+inf" | "infinity" | "+infinity" => Ok(f64::INFINITY),
+        _ => match t.parse::<f64>() {
+            Ok(v) if !v.is_nan() => Ok(v),
+            _ => Err(format!("{context}: invalid bound '{t}'")),
+        },
+    }
+}
+
+fn parse_finite_param_val(s: &str, context: &str) -> Result<f64, String> {
+    let t = s.trim();
+    match t.parse::<f64>() {
+        Ok(v) if v.is_finite() => Ok(v),
+        _ => Err(format!("{context}: invalid number '{t}'")),
+    }
+}
+
+fn is_selector_pattern(token: &str) -> bool {
+    token == "all"
+        || token == "allConstrainedNuisances"
+        || token.starts_with("rgx{")
+        || token.starts_with("var{")
+        || token.contains('*')
+        || token.contains('?')
+}
+
+/// Apply all common Combine `v11.1.0` (+ PR `#1209`) options in exact canonical precedence order
+/// onto any [`CombineOptionTarget`] (shared across binned [`Model`] and workspace [`DiscreteModel`],
+/// `ARCH-03`).
+fn apply_common_combine_options<T: CombineOptionTarget>(
+    target: &mut T,
     o: &Options,
-    snapshot: Option<&Snapshot>,
-    filtered_set_params: Vec<String>,
-    freeze_params_effective: Vec<String>,
+    after_r_bounds: impl FnOnce(&mut T) -> Result<(), String>,
 ) -> Result<(), String> {
-    // Steps 1 & 2: `--rMin` / `--rMax` and optional `--snapshotName` reload.
-    if o.r_min.is_some() || o.r_max.is_some() || snapshot.is_some() {
-        apply_combine_v11_config(
-            m,
-            &ParamConfig {
-                r_min: o.r_min,
-                r_max: o.r_max,
-                mass: Some(mh(o)),
-                snapshot: snapshot.cloned(),
-                override_snapshot_mass: o.override_snapshot_mass,
-                ..ParamConfig::default()
-            },
-        )?;
+    // Step 1: `--rMin` / `--rMax` on primary POI.
+    if o.r_min.is_some() || o.r_max.is_some() {
+        target.apply_r_min_max(o.r_min, o.r_max)?;
     }
 
-    // Step 3: `--setParameterRanges` (per colon-separated item in exact left-to-right order).
+    // Step 2: Optional backend-specific snapshot reload (binned Model only).
+    after_r_bounds(target)?;
+
+    // Step 3: `--setParameterRanges` (colon-separated `selector=lo,hi` in exact left-to-right order).
     for expr in &o.set_parameter_ranges_raw {
         for part in split_top_level(expr, ':')? {
             let trimmed = part.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            if let Some((sel, _)) = trimmed.split_once('=') {
-                check_selector_literals(m, sel.trim(), SelectorFlag::SetParameterRanges, false)
-                    .map_err(|e| e.to_string())?;
+            let (sel_expr, rhs) = trimmed.split_once('=').ok_or_else(|| {
+                format!("--setParameterRanges '{trimmed}': expected selector=lo,hi")
+            })?;
+            let (lo_s, hi_s) = rhs.split_once(',').ok_or_else(|| {
+                format!("--setParameterRanges '{trimmed}': expected selector=lo,hi")
+            })?;
+            let lo = parse_bound_end(lo_s, "--setParameterRanges")?;
+            let hi = parse_bound_end(hi_s, "--setParameterRanges")?;
+            if lo > hi {
+                return Err(format!(
+                    "--setParameterRanges '{trimmed}': lower bound {lo} exceeds upper bound {hi}"
+                ));
             }
-            apply_combine_v11_config(
-                m,
-                &ParamConfig {
-                    set_parameter_ranges: vec![trimmed.to_string()],
-                    ..ParamConfig::default()
-                },
-            )?;
+            for raw_tok in split_top_level(sel_expr, ',')? {
+                let tok = raw_tok.trim();
+                if tok.is_empty() {
+                    continue;
+                }
+                let (hits, is_pat) = target.resolve_selector(tok, None, false, false)?;
+                if !is_pat && hits.is_empty() {
+                    return Err(SelectorFlagError::UnknownParameter {
+                        flag: SelectorFlag::SetParameterRanges,
+                        name: tok.to_string(),
+                    }
+                    .to_string());
+                }
+                for p in hits {
+                    target.set_bounds(p, lo, hi);
+                }
+            }
         }
     }
 
-    // Step 4: `--setParameters` (per comma-separated item, preserving PR #1209 range check order).
-    for expr in &filtered_set_params {
+    // Step 4: `--setParameters` (comma-separated `selector=value`, including `mask_<ch>=0|1`,
+    // glob `mask_CR_*=1`, regex `rgx{mask_...}=0|1`, discrete indices, and PR #1209 strict range checks).
+    let channel_names = target.channel_names();
+    for expr in &o.set_parameters_raw {
         for part in split_top_level(expr, ',')? {
             let trimmed = part.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            if let Some((sel, _)) = trimmed.split_once('=') {
-                check_selector_literals(m, sel.trim(), SelectorFlag::SetParameters, true)
-                    .map_err(|e| e.to_string())?;
-            }
-            apply_combine_v11_config(
-                m,
-                &ParamConfig {
-                    set_parameters: vec![trimmed.to_string()],
-                    clamp_v10_3: false, // Combine v10.5.1+ PR #1209 strict range error
-                    ..ParamConfig::default()
-                },
-            )?;
-        }
-    }
+            let (sel, val_s) = trimmed.split_once('=').ok_or_else(|| {
+                format!("--setParameters '{trimmed}': expected selector=value")
+            })?;
+            let sel = sel.trim();
+            let val = parse_finite_param_val(val_s, "--setParameters")?;
 
-    // Step 5: `--redefineSignalPOIs` (plus ensuring all active POIs are floating).
-    for item in &o.redefine_signal_pois {
-        for raw in item.split(',') {
-            let name = raw.trim();
-            if name.is_empty() {
+            let is_regex = sel.starts_with("rgx{") || sel.starts_with("var{");
+            if !is_regex && sel.starts_with("mask_") && !target.has_literal_param(sel) {
+                let pat = sel.strip_prefix("mask_").unwrap_or(sel);
+                target.apply_channel_mask(pat, val != 0.0, trimmed)?;
                 continue;
             }
-            if !m.names.iter().any(|n| n == name) {
+
+            if let Some(pat) =
+                unwrap_selector_braced(sel, "rgx")?.or(unwrap_selector_braced(sel, "var")?)
+            {
+                let anchored = format!("^(?:{pat})$");
+                let re = regex::Regex::new(&anchored)
+                    .map_err(|e| format!("--setParameters invalid regex '{pat}': {e}"))?;
+                for ch in &channel_names {
+                    let mask_name = format!("mask_{ch}");
+                    if re.is_match(&mask_name) {
+                        target.apply_channel_mask(ch, val != 0.0, trimmed)?;
+                    }
+                }
+            }
+
+            let (hits, is_pat) = target.resolve_selector(sel, None, false, false)?;
+            if !is_pat && hits.is_empty() {
                 return Err(SelectorFlagError::UnknownParameter {
-                    flag: SelectorFlag::RedefineSignalPois,
-                    name: name.to_string(),
+                    flag: SelectorFlag::SetParameters,
+                    name: sel.to_string(),
                 }
                 .to_string());
             }
+            for p in hits {
+                target.set_initial(p, val, sel)?;
+            }
         }
     }
-    apply_combine_v11_config(
-        m,
-        &ParamConfig {
-            redefine_signal_pois: o.redefine_signal_pois.clone(),
-            ..ParamConfig::default()
-        },
-    )?;
+
+    // Step 5: `--redefineSignalPOIs` + ensure all active POIs are floating (`Combine.cc:602-625`).
+    let mut redefined = Vec::new();
+    for item in &o.redefine_signal_pois {
+        for raw in item.split(',') {
+            let name = raw.trim();
+            if !name.is_empty() && !redefined.iter().any(|p| p == name) {
+                redefined.push(name.to_string());
+            }
+        }
+    }
+    if !redefined.is_empty() {
+        target.redefine_pois(&redefined)?;
+    }
+    for poi_idx in target.poi_indices() {
+        target.float_param(TargetParam::Param(poi_idx))?;
+    }
+
+    // Step 6: `--floatParameters` -> `--freezeParameters` -> `--freezeNuisanceGroups`
+    // -> `--freezeWithAttributes` -> `--floatAllNuisances`.
+    let mut active_nuis = target.all_nuisances();
 
     // Step 6a: `--floatParameters` (does not alter `active_nuis` for subsequent Steps 6b..6e).
     for expr in &o.float_parameters {
-        check_selector_literals(m, expr, SelectorFlag::FloatParameters, false)
-            .map_err(|e| e.to_string())?;
-        apply_combine_v11_config(
-            m,
-            &ParamConfig {
-                float_parameters: vec![expr.clone()],
-                ..ParamConfig::default()
-            },
-        )?;
+        for raw in split_top_level(expr, ',')? {
+            let tok = raw.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            let (hits, is_pat) = target.resolve_selector(tok, Some(&active_nuis), true, false)?;
+            if !is_pat && hits.is_empty() {
+                return Err(SelectorFlagError::UnknownParameter {
+                    flag: SelectorFlag::FloatParameters,
+                    name: tok.to_string(),
+                }
+                .to_string());
+            }
+            for p in hits {
+                target.float_param(p)?;
+            }
+        }
     }
 
-    // Steps 6b..6e: `--freezeParameters` -> `--freezeNuisanceGroups` -> `--freezeWithAttributes`
-    // -> `--floatAllNuisances` executed together in one `apply_combine_v11_config` call so
-    // `active_nuis` removal semantics are preserved exactly.
-    for expr in &freeze_params_effective {
-        check_selector_literals(m, expr, SelectorFlag::FreezeParameters, false)
-            .map_err(|e| e.to_string())?;
-    }
-    let has_step6_tail = !freeze_params_effective.is_empty()
-        || !o.freeze_nuisance_groups.is_empty()
-        || !o.freeze_with_attributes.is_empty()
-        || o.float_all_nuisances;
-    if has_step6_tail {
-        apply_combine_v11_config(
-            m,
-            &ParamConfig {
-                freeze_parameters: freeze_params_effective,
-                freeze_nuisance_groups: o.freeze_nuisance_groups.clone(),
-                freeze_with_attributes: o.freeze_with_attributes.clone(),
-                float_all_nuisances: o.float_all_nuisances,
-                ..ParamConfig::default()
-            },
-        )?;
+    // Quirk Q005: `lnU`/`shapeU` membership in `allConstrainedNuisances`.
+    let has_all_constrained_freeze = o.freeze_parameters_raw.iter().any(|raw| {
+        split_top_level(raw, ',')
+            .map(|parts| parts.iter().any(|t| t.trim() == "allConstrainedNuisances"))
+            .unwrap_or(false)
+    });
+    let safe_exclude_flat = if has_all_constrained_freeze && target.has_flat_nuisance() {
+        if o.quirks.is_strict() {
+            o.quirks.emit("Q005");
+            false
+        } else {
+            true
+        }
+    } else {
+        false
+    };
+
+    // Hook before Step 6b (used by `DiscreteModel` to snapshot Q007 pre-freeze counts).
+    target.before_freeze_hook(o);
+
+    // Step 6b: `--freezeParameters` (sets constant AND removes from `active_nuis`).
+    for expr in &o.freeze_parameters_raw {
+        for raw in split_top_level(expr, ',')? {
+            let tok = raw.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            let (hits, is_pat) =
+                target.resolve_selector(tok, Some(&active_nuis), true, safe_exclude_flat)?;
+            if !is_pat && hits.is_empty() {
+                return Err(SelectorFlagError::UnknownParameter {
+                    flag: SelectorFlag::FreezeParameters,
+                    name: tok.to_string(),
+                }
+                .to_string());
+            }
+            for &p in &hits {
+                target.freeze_param(p)?;
+            }
+            let frozen_set: HashSet<TargetParam> = hits.into_iter().collect();
+            active_nuis.retain(|p| !frozen_set.contains(p));
+        }
     }
 
+    // Step 6c: `--freezeNuisanceGroups` (sets constant AND removes from `active_nuis`).
+    for expr in &o.freeze_nuisance_groups {
+        for raw in split_top_level(expr, ',')? {
+            let tok = raw.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            let hits = target.resolve_nuisance_group(tok, &active_nuis)?;
+            for &p in &hits {
+                target.freeze_param(p)?;
+            }
+            let frozen_set: HashSet<TargetParam> = hits.into_iter().collect();
+            active_nuis.retain(|p| !frozen_set.contains(p));
+        }
+    }
+
+    // Step 6d: `--freezeWithAttributes` (sets constant AND removes from `active_nuis`).
+    for expr in &o.freeze_with_attributes {
+        let hits = target.resolve_with_attributes(expr, &active_nuis)?;
+        for &p in &hits {
+            target.freeze_param(p)?;
+        }
+        let frozen_set: HashSet<TargetParam> = hits.into_iter().collect();
+        active_nuis.retain(|p| !frozen_set.contains(p));
+    }
+
+    // Step 6e: `--floatAllNuisances` (floats only remaining `active_nuis`; cannot undo earlier freezes).
+    if o.float_all_nuisances {
+        for &p in &active_nuis {
+            target.float_param(p)?;
+        }
+    }
+
+    // Hook after Step 6e (used by `DiscreteModel` to emit/adjust Q007).
+    target.after_freeze_hook(o);
+
+    // Step 7: Primary POI freeze rule matching Combine.
+    let (poi_idx, poi_name) = target.primary_poi()?;
+    if target.is_constant_param(poi_idx) {
+        if matches!(o.method.as_str(), "MultiDimFit" | "GoodnessOfFit") {
+            let instead = if o.method == "GoodnessOfFit" {
+                " (--fixedSignalStrength holds r in the fits of the test)"
+            } else {
+                ""
+            };
+            return Err(format!(
+                "{} with --freezeParameters {poi_name}: not supported yet{instead}",
+                o.method
+            ));
+        }
+        target.float_param(TargetParam::Param(poi_idx))?;
+    }
+
+    target.validate_target_bounds()?;
+    Ok(())
+}
+
+fn to_target_param(p: ParamRef) -> TargetParam {
+    match p {
+        ParamRef::Param(k) => TargetParam::Param(k),
+        ParamRef::BbBin(b) => TargetParam::BbBin(b),
+    }
+}
+
+fn to_model_param_refs(items: &[TargetParam]) -> Vec<ParamRef> {
+    items
+        .iter()
+        .filter_map(|p| match *p {
+            TargetParam::Param(k) => Some(ParamRef::Param(k)),
+            TargetParam::BbBin(b) => Some(ParamRef::BbBin(b)),
+            TargetParam::DiscreteSlot(_) => None,
+        })
+        .collect()
+}
+
+impl CombineOptionTarget for Model {
+    fn primary_poi(&self) -> Result<(usize, String), String> {
+        let idx = Model::primary_poi(self);
+        Ok((idx, self.poi.clone()))
+    }
+
+    fn poi_indices(&self) -> Vec<usize> {
+        self.pois.clone()
+    }
+
+    fn channel_names(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for ch in &self.channel_of {
+            if !out.contains(ch) {
+                out.push(ch.clone());
+            }
+        }
+        out
+    }
+
+    fn apply_channel_mask(
+        &mut self,
+        pattern: &str,
+        masked: bool,
+        raw_part: &str,
+    ) -> Result<(), String> {
+        let has_glob = pattern.contains('*') || pattern.contains('?') || pattern.contains('[');
+        if has_glob {
+            transfer::apply_channel_masks(self, &[(pattern.to_string(), masked)])?;
+            Ok(())
+        } else {
+            let exists = self.channel_of.iter().any(|c| c == pattern)
+                || self.bins.iter().any(|b| b == pattern);
+            if !exists {
+                return Err(format!(
+                    "--setParameters '{raw_part}': unknown channel '{pattern}' for channel mask"
+                ));
+            }
+            self.set_channel_masked(pattern, masked);
+            Ok(())
+        }
+    }
+
+    fn has_literal_param(&self, name: &str) -> bool {
+        selector::lookup_literal(self, name).is_some()
+    }
+
+    fn all_nuisances(&self) -> Vec<TargetParam> {
+        selector::all_nuisances(self)
+            .into_iter()
+            .map(to_target_param)
+            .collect()
+    }
+
+    fn is_constant_param(&self, idx: usize) -> bool {
+        self.constant.contains(&idx)
+    }
+
+    fn has_flat_nuisance(&self) -> bool {
+        (0..self.names.len()).any(|k| self.is_flat(k))
+    }
+
+    fn apply_r_min_max(&mut self, r_min: Option<f64>, r_max: Option<f64>) -> Result<(), String> {
+        let r_idx = Model::primary_poi(self);
+        let lo = r_min.unwrap_or(self.bounds[r_idx].0);
+        let hi = r_max.unwrap_or(self.bounds[r_idx].1);
+        if lo.is_nan() || hi.is_nan() || lo > hi {
+            return Err(format!(
+                "--rMin/--rMax: invalid range [{lo}, {hi}] for primary POI '{}'",
+                self.names[r_idx]
+            ));
+        }
+        self.bounds[r_idx] = (lo, hi);
+        if lo.is_finite() && hi.is_finite() {
+            self.initial[r_idx] = 0.5 * (lo + hi);
+        } else if lo.is_finite() && self.initial[r_idx] < lo {
+            self.initial[r_idx] = lo;
+        } else if hi.is_finite() && self.initial[r_idx] > hi {
+            self.initial[r_idx] = hi;
+        }
+        Ok(())
+    }
+
+    fn set_bounds(&mut self, p: TargetParam, lo: f64, hi: f64) {
+        match p {
+            TargetParam::Param(k) => self.bounds[k] = (lo, hi),
+            TargetParam::BbBin(b) => self.bb_bounds[b] = Some((lo, hi)),
+            TargetParam::DiscreteSlot(_) => {}
+        }
+    }
+
+    fn set_initial(&mut self, p: TargetParam, val: f64, _raw_sel: &str) -> Result<(), String> {
+        let pr = match p {
+            TargetParam::Param(k) => ParamRef::Param(k),
+            TargetParam::BbBin(b) => ParamRef::BbBin(b),
+            TargetParam::DiscreteSlot(_) => return Ok(()),
+        };
+        let (lo, hi) = pr.bounds(self);
+        if val < lo || val > hi {
+            return Err(format!(
+                "--setParameters: value {val} for parameter '{}' is outside its range [{lo}, {hi}]",
+                pr.name(self)
+            ));
+        }
+        match pr {
+            ParamRef::Param(k) => self.initial[k] = val,
+            ParamRef::BbBin(b) => {
+                self.bb_initial[b] = val;
+                if self.bb_frozen[b].is_some() {
+                    self.bb_frozen[b] = Some(val);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn redefine_pois(&mut self, names: &[String]) -> Result<(), String> {
+        let mut new_pois = Vec::with_capacity(names.len());
+        for name in names {
+            let Some(idx) = self.names.iter().position(|n| n == name) else {
+                return Err(SelectorFlagError::UnknownParameter {
+                    flag: SelectorFlag::RedefineSignalPois,
+                    name: name.clone(),
+                }
+                .to_string());
+            };
+            if !new_pois.contains(&idx) {
+                new_pois.push(idx);
+            }
+        }
+        if !new_pois.is_empty() {
+            Model::redefine_pois(self, new_pois)?;
+        }
+        Ok(())
+    }
+
+    fn resolve_selector(
+        &self,
+        token: &str,
+        active_nuis: Option<&[TargetParam]>,
+        scope_nuisances: bool,
+        safe_exclude_flat: bool,
+    ) -> Result<(Vec<TargetParam>, bool), String> {
+        let is_pat = is_selector_pattern(token);
+        if !is_pat {
+            return Ok((
+                selector::lookup_literal(self, token)
+                    .map(|p| vec![to_target_param(p)])
+                    .unwrap_or_default(),
+                false,
+            ));
+        }
+        let scope = if scope_nuisances {
+            SelectorScope::Nuisances
+        } else {
+            SelectorScope::AllParams
+        };
+        let matched = match active_nuis {
+            Some(active) => {
+                let refs = to_model_param_refs(active);
+                selector::resolve_selector_against(self, token, &refs, scope, true)?
+            }
+            None => selector::resolve_selector(self, token, scope)?,
+        };
+        let filtered: Vec<TargetParam> = matched
+            .into_iter()
+            .filter(|p| {
+                if safe_exclude_flat && token == "allConstrainedNuisances" {
+                    !matches!(p, ParamRef::Param(k) if self.is_flat(*k))
+                } else {
+                    true
+                }
+            })
+            .map(to_target_param)
+            .collect();
+        Ok((filtered, true))
+    }
+
+    fn freeze_param(&mut self, p: TargetParam) -> Result<(), String> {
+        match p {
+            TargetParam::Param(k) => {
+                if !self.constant.contains(&k) {
+                    self.constant.push(k);
+                }
+            }
+            TargetParam::BbBin(b) => {
+                let val = self.bb_frozen[b].unwrap_or(self.bb_initial[b]);
+                self.bb_frozen[b] = Some(val);
+            }
+            TargetParam::DiscreteSlot(_) => {}
+        }
+        Ok(())
+    }
+
+    fn float_param(&mut self, p: TargetParam) -> Result<(), String> {
+        match p {
+            TargetParam::Param(k) => self.constant.retain(|&c| c != k),
+            TargetParam::BbBin(b) => self.bb_frozen[b] = None,
+            TargetParam::DiscreteSlot(_) => {}
+        }
+        Ok(())
+    }
+
+    fn resolve_nuisance_group(
+        &self,
+        token: &str,
+        active_nuis: &[TargetParam],
+    ) -> Result<Vec<TargetParam>, String> {
+        let refs = to_model_param_refs(active_nuis);
+        let hits = selector::resolve_group(self, token, &refs).map_err(|e| {
+            if e.starts_with("--freezeNuisanceGroups") {
+                e
+            } else {
+                format!("--freezeNuisanceGroups: {e}")
+            }
+        })?;
+        Ok(hits.into_iter().map(to_target_param).collect())
+    }
+
+    fn resolve_with_attributes(
+        &self,
+        expr: &str,
+        active_nuis: &[TargetParam],
+    ) -> Result<Vec<TargetParam>, String> {
+        let refs = to_model_param_refs(active_nuis);
+        Ok(selector::resolve_attributes(self, expr, &refs)
+            .into_iter()
+            .map(to_target_param)
+            .collect())
+    }
+}
+
+/// Apply fit-time bound optimizations (`OPTIMIZE_BOUNDS=1`) and single-value constrained nuisance
+/// checks for `FitDiagnostics` and `MultiDimFit` (`CLI-24`: avoids calling [`prepared`] twice).
+pub(super) fn apply_fit_bounds(m: &mut Model, o: &Options) -> Result<(), String> {
+    if !o.rtd.unbound_gaussians && o.rtd.optimize_bounds {
+        // FitDiagnostics and MultiDimFit (`OPTIMIZE_BOUNDS=1`, default): strip bounds on unfrozen
+        // non-POI Gaussian nuisances and unfrozen merged Barlow-Beeston-lite bin parameters.
+        for k in 0..m.names.len() {
+            if !m.constant.contains(&k)
+                && !m.pois.contains(&k)
+                && !m.is_constraint_ignored(k)
+                && m.is_gaussian_nuisance(k)
+            {
+                m.bounds[k] = (f64::NEG_INFINITY, f64::INFINITY);
+            }
+        }
+        m.bb_range = None;
+        for b in 0..m.bins.len() {
+            if m.bb[b] && m.bb_frozen[b].is_none() {
+                m.bb_bounds[b] = None;
+            }
+        }
+    }
+
+    // A range of one value is left to a parameter that keeps its range. Minuit holds one it has no error estimate
+    // for, as a frozen one is held. One with an estimate (a constraint gives it) it takes for a parameter it can
+    // move, finds no second derivative for, and gives the fit up: "Fit failed." and "MultiDimFit failed" in Combine.
+    for k in 0..m.names.len() {
+        if m.pois.contains(&k) || m.constant.contains(&k) || m.is_constraint_ignored(k) {
+            continue;
+        }
+        let (lo, hi) = m.bounds[k];
+        if lo == hi && m.constraints.iter().any(|c| c.index == k) {
+            let name = &m.names[k];
+            return Err(format!(
+                "{name} has a constraint and a range of one value, {lo}: the fit of Combine's {} fails with it. Hold the parameter instead: --setParameters {name}={lo} --freezeParameters {name}",
+                o.method
+            ));
+        }
+    }
     Ok(())
 }
 
 /// The model of the run: with Combine `v11.1.0` (+ PR `#1209`) parameter configuration applied in exact
-/// precedence order, optional Wave 2 PhysicsModel & `--channel-masks` applied, and semantic `--X-rtd`
-/// bound controls (`OPTIMIZE_BOUNDS`, `UNBOUND_GAUSSIANS`) honored cleanly.
+/// precedence order through [`apply_common_combine_options`], optional Wave 2 PhysicsModel &
+/// `--channel-masks` applied, and semantic `--X-rtd` bound controls (`OPTIMIZE_BOUNDS`,
+/// `UNBOUND_GAUSSIANS`) honored cleanly.
 pub(super) fn prepared(
     card: Option<&Datacard>,
     model: &Model,
@@ -1898,98 +2370,21 @@ pub(super) fn prepared(
         physics_model::apply_physics_model(&mut m, &spec)?;
     }
 
-    // Separate channel-mask `--setParameters` entries (`mask_<ch>=0|1` or glob `mask_CR_*=1`) so
-    // `transfer::apply_channel_masks` handles exact channel/bin names AND shell globs cleanly.
-    let mut deferred_channel_masks: Vec<(String, bool)> = Vec::new();
-    let mut filtered_set_params: Vec<String> = Vec::new();
-    for raw_expr in &o.set_parameters_raw {
-        let mut kept_parts = Vec::new();
-        for part in split_top_level(raw_expr, ',')? {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let mut handled_as_mask = false;
-            if let Some((lhs, _)) = trimmed.split_once('=') {
-                let lhs = lhs.trim();
-                let is_regex = lhs.starts_with("rgx{") || lhs.starts_with("var{");
-                let has_glob = lhs.contains('*') || lhs.contains('?') || lhs.contains('[');
-                if !is_regex
-                    && lhs.starts_with("mask_")
-                    && !m.names.iter().any(|n| n == lhs)
-                    && (o.channel_masks || has_glob)
-                {
-                    let parsed = transfer::parse_channel_masks(trimmed)?;
-                    deferred_channel_masks.extend(parsed);
-                    handled_as_mask = true;
-                }
-            }
-            if !handled_as_mask {
-                kept_parts.push(trimmed.to_string());
-            }
+    // Apply all shared Combine parameter/range/mask/POI/freeze/float options through the unified seam (`ARCH-03`).
+    apply_common_combine_options(&mut m, o, |m| {
+        if let Some(snap) = snapshot {
+            apply_combine_v11_config(
+                m,
+                &ParamConfig {
+                    mass: Some(mh(o)),
+                    snapshot: Some(snap.clone()),
+                    override_snapshot_mass: o.override_snapshot_mass,
+                    ..ParamConfig::default()
+                },
+            )?;
         }
-        if !kept_parts.is_empty() {
-            filtered_set_params.push(kept_parts.join(","));
-        }
-    }
-
-    // Quirk Q005: `lnU`/`shapeU` membership in `allConstrainedNuisances`.
-    // In `strict` mode, Combine includes flat `lnU`/`shapeU` nuisances in `allConstrainedNuisances`
-    // (we reproduce it and emit `[quirk Q005]`). In `safe` mode, we exclude flat unconstrained
-    // nuisances from `allConstrainedNuisances` while preserving explicit literal/regex freezes.
-    let has_flat_nuisance = (0..m.names.len()).any(|k| m.is_flat(k));
-    let has_all_constrained_freeze = o.freeze.iter().any(|t| t == "allConstrainedNuisances");
-    let freeze_params_effective = if has_all_constrained_freeze && has_flat_nuisance {
-        if o.quirks.is_strict() {
-            o.quirks.emit("Q005");
-            o.freeze_parameters_raw.clone()
-        } else {
-            let safe_constrained: Vec<String> =
-                selector::resolve_selector(&m, "allConstrainedNuisances", SelectorScope::Nuisances)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|p| match p {
-                        ParamRef::Param(k) => !m.is_flat(*k),
-                        ParamRef::BbBin(_) => true,
-                    })
-                    .map(|p| p.name(&m).to_string())
-                    .collect();
-            let expanded_safe = safe_constrained.join(",");
-            o.freeze_parameters_raw
-                .iter()
-                .map(|raw| {
-                    split_top_level(raw, ',')
-                        .map(|parts| {
-                            parts
-                                .into_iter()
-                                .map(|tok| {
-                                    let t = tok.trim();
-                                    if t == "allConstrainedNuisances" {
-                                        expanded_safe.as_str()
-                                    } else {
-                                        t
-                                    }
-                                })
-                                .filter(|s| !s.is_empty())
-                                .collect::<Vec<_>>()
-                                .join(",")
-                        })
-                        .unwrap_or_else(|_| raw.clone())
-                })
-                .filter(|s| !s.is_empty())
-                .collect()
-        }
-    } else {
-        o.freeze_parameters_raw.clone()
-    };
-
-    apply_staged_v11_config(
-        &mut m,
-        o,
-        snapshot,
-        filtered_set_params,
-        freeze_params_effective,
-    )?;
+        Ok(())
+    })?;
 
     // Quirk Q004: `[nofloat]` nuisance attribute in fits.
     // In `strict` mode, `[nofloat]` nuisances float in fits (pinned only in LHC HybridNew, matching
@@ -2026,31 +2421,9 @@ pub(super) fn prepared(
         }
     }
 
-    if !deferred_channel_masks.is_empty() {
-        transfer::apply_channel_masks(&mut m, &deferred_channel_masks)?;
-    }
-
     if o.assign_flat_param_prior {
         m.flat_param_prior = true;
         m.validate_flat_param_prior()?;
-    }
-
-    // Primary POI freeze rules: Significance, AsymptoticLimits and FitDiagnostics release the POI even if
-    // `--freezeParameters <poi>` was passed (matching Combine); MultiDimFit and GoodnessOfFit stop with a clear message.
-    let poi_idx = m.primary_poi();
-    if m.constant.contains(&poi_idx) {
-        if matches!(o.method.as_str(), "MultiDimFit" | "GoodnessOfFit") {
-            let instead = if o.method == "GoodnessOfFit" {
-                " (--fixedSignalStrength holds r in the fits of the test)"
-            } else {
-                ""
-            };
-            return Err(format!(
-                "{} with --freezeParameters {}: not supported yet{instead}",
-                o.method, m.poi
-            ));
-        }
-        m.constant.retain(|&c| c != poi_idx);
     }
 
     if o.rtd.unbound_gaussians {
@@ -2059,45 +2432,8 @@ pub(super) fn prepared(
         o.rtd.apply_to_model(&mut m);
     }
 
-    if !fits {
-        return Ok(m);
-    }
-
-    if !o.rtd.unbound_gaussians && o.rtd.optimize_bounds {
-        // FitDiagnostics and MultiDimFit (`OPTIMIZE_BOUNDS=1`, default): strip bounds on unfrozen
-        // non-POI Gaussian nuisances and unfrozen merged Barlow-Beeston-lite bin parameters.
-        for k in 0..m.names.len() {
-            if !m.constant.contains(&k)
-                && !m.pois.contains(&k)
-                && !m.is_constraint_ignored(k)
-                && m.is_gaussian_nuisance(k)
-            {
-                m.bounds[k] = (f64::NEG_INFINITY, f64::INFINITY);
-            }
-        }
-        m.bb_range = None;
-        for b in 0..m.bins.len() {
-            if m.bb[b] && m.bb_frozen[b].is_none() {
-                m.bb_bounds[b] = None;
-            }
-        }
-    }
-
-    // A range of one value is left to a parameter that keeps its range. Minuit holds one it has no error estimate
-    // for, as a frozen one is held. One with an estimate (a constraint gives it) it takes for a parameter it can
-    // move, finds no second derivative for, and gives the fit up: "Fit failed." and "MultiDimFit failed" in Combine.
-    for k in 0..m.names.len() {
-        if m.pois.contains(&k) || m.constant.contains(&k) || m.is_constraint_ignored(k) {
-            continue;
-        }
-        let (lo, hi) = m.bounds[k];
-        if lo == hi && m.constraints.iter().any(|c| c.index == k) {
-            let name = &m.names[k];
-            return Err(format!(
-                "{name} has a constraint and a range of one value, {lo}: the fit of Combine's {} fails with it. Hold the parameter instead: --setParameters {name}={lo} --freezeParameters {name}",
-                o.method
-            ));
-        }
+    if fits {
+        apply_fit_bounds(&mut m, o)?;
     }
     Ok(m)
 }
@@ -2323,12 +2659,6 @@ pub(super) fn validate_wave3_options(o: &Options) -> Result<(), String> {
                 .into(),
         );
     }
-    if !o.freeze_nuisance_groups.is_empty() {
-        return Err(
-            "--freezeNuisanceGroups is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
-                .into(),
-        );
-    }
     if !o.freeze_with_attributes.is_empty() {
         return Err(
             "--freezeWithAttributes is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
@@ -2492,169 +2822,360 @@ pub(super) fn validate_wave3_options(o: &Options) -> Result<(), String> {
     Ok(())
 }
 
-/// Apply Combine parameter/range/freeze/float options to a Wave 3 [`DiscreteModel`].
-pub(super) fn apply_wave3_combine_options(
-    dm: &mut DiscreteModel,
-    o: &Options,
-    unique_redefined: &[String],
-) -> Result<(), String> {
-    validate_wave3_options(o)?;
-    // 1. Ensure redefined POIs are active & unfrozen.
-    if !unique_redefined.is_empty() {
-        for &p_idx in &dm.base.pois {
-            dm.base.constant.retain(|&c| c != p_idx);
-        }
+struct DiscreteOptionTarget<'a> {
+    dm: &'a mut DiscreteModel,
+    q007_pre_freeze_counts: Vec<Vec<(f64, usize)>>,
+}
+
+impl DiscreteOptionTarget<'_> {
+    fn slot_names(&self) -> Vec<String> {
+        self.dm.slots.iter().map(|s| s.index_name.clone()).collect()
+    }
+}
+
+impl CombineOptionTarget for DiscreteOptionTarget<'_> {
+    fn primary_poi(&self) -> Result<(usize, String), String> {
+        let idx = self.dm.base.primary_poi()?;
+        Ok((idx, self.dm.base.names[idx].clone()))
     }
 
-    let poi_idx = dm.base.primary_poi()?;
-    let poi_name = dm.base.names[poi_idx].clone();
+    fn poi_indices(&self) -> Vec<usize> {
+        self.dm.base.pois.clone()
+    }
 
-    // 2. Apply `--rMin` / `--rMax` to primary POI.
-    if o.r_min.is_some() || o.r_max.is_some() {
-        let lo = o.r_min.unwrap_or(dm.base.bounds[poi_idx].0);
-        let hi = o.r_max.unwrap_or(dm.base.bounds[poi_idx].1);
-        if lo > hi {
+    fn channel_names(&self) -> Vec<String> {
+        self.dm
+            .base
+            .channels
+            .iter()
+            .map(|c| c.name().to_string())
+            .collect()
+    }
+
+    fn apply_channel_mask(
+        &mut self,
+        pattern: &str,
+        masked: bool,
+        raw_part: &str,
+    ) -> Result<(), String> {
+        let mut matched = false;
+        for ch in &mut self.dm.base.channels {
+            if ch.name() == pattern || crate::datacard::matches(pattern, ch.name()) {
+                ch.set_masked(masked);
+                matched = true;
+            }
+        }
+        if !matched {
+            return Err(format!(
+                "--setParameters '{raw_part}': unknown channel '{pattern}' for channel mask"
+            ));
+        }
+        Ok(())
+    }
+
+    fn has_literal_param(&self, name: &str) -> bool {
+        self.dm.base.index(name).is_some()
+            || self.dm.slots.iter().any(|s| s.index_name == name)
+    }
+
+    fn all_nuisances(&self) -> Vec<TargetParam> {
+        let mut out = Vec::new();
+        for idx in 0..self.dm.base.names.len() {
+            if !self.dm.base.pois.contains(&idx) {
+                out.push(TargetParam::Param(idx));
+            }
+        }
+        for s_idx in 0..self.dm.slots.len() {
+            out.push(TargetParam::DiscreteSlot(s_idx));
+        }
+        out
+    }
+
+    fn is_constant_param(&self, idx: usize) -> bool {
+        self.dm.base.constant.contains(&idx)
+    }
+
+    fn apply_r_min_max(&mut self, r_min: Option<f64>, r_max: Option<f64>) -> Result<(), String> {
+        let (poi_idx, poi_name) = self.primary_poi()?;
+        let lo = r_min.unwrap_or(self.dm.base.bounds[poi_idx].0);
+        let hi = r_max.unwrap_or(self.dm.base.bounds[poi_idx].1);
+        if lo.is_nan() || hi.is_nan() || lo > hi {
             return Err(format!(
                 "invalid POI range [{}, {}] for '{poi_name}'",
                 g(lo, 6),
                 g(hi, 6)
             ));
         }
-        dm.base.bounds[poi_idx] = (lo, hi);
-        dm.base.initial[poi_idx] = dm.base.initial[poi_idx].clamp(lo, hi);
+        self.dm.base.bounds[poi_idx] = (lo, hi);
+        self.dm.base.initial[poi_idx] = self.dm.base.initial[poi_idx].clamp(lo, hi);
+        Ok(())
     }
 
-    let slot_names: Vec<String> = dm.slots.iter().map(|s| s.index_name.clone()).collect();
-
-    // 3. Apply `--setParameterRanges`.
-    for (sel, lo, hi) in &o.ranges {
-        let (cont_hits, is_pat) = match_wave3_names(&dm.base.names, sel)?;
-        let (slot_hits, _) = match_wave3_names(&slot_names, sel)?;
-        if !is_pat && cont_hits.is_empty() && slot_hits.is_empty() {
-            return Err(SelectorFlagError::UnknownParameter {
-                flag: SelectorFlag::SetParameterRanges,
-                name: sel.clone(),
-            }
-            .to_string());
-        }
-        for idx in cont_hits {
-            dm.base.bounds[idx] = (*lo, *hi);
-            dm.base.initial[idx] = dm.base.initial[idx].clamp(*lo, *hi);
+    fn set_bounds(&mut self, p: TargetParam, lo: f64, hi: f64) {
+        if let TargetParam::Param(idx) = p {
+            self.dm.base.bounds[idx] = (lo, hi);
+            self.dm.base.initial[idx] = self.dm.base.initial[idx].clamp(lo, hi);
         }
     }
 
-    // 4. Apply `--setParameters` (channel masks, discrete indices, and continuous params with PR #1209 bounds check).
-    for (sel, val) in &o.set {
-        let is_regex = sel.starts_with("rgx{") || sel.starts_with("var{");
-        if !is_regex
-            && sel.starts_with("mask_")
-            && dm.base.index(sel).is_none()
-            && !slot_names.iter().any(|s| s == sel)
-        {
-            let target = sel.strip_prefix("mask_").unwrap_or(sel);
-            let mask_val = *val != 0.0;
-            let mut matched_ch = false;
-            for ch in &mut dm.base.channels {
-                if ch.name() == target || crate::datacard::matches(target, ch.name()) {
-                    ch.set_masked(mask_val);
-                    matched_ch = true;
+    fn set_initial(&mut self, p: TargetParam, val: f64, raw_sel: &str) -> Result<(), String> {
+        match p {
+            TargetParam::DiscreteSlot(s_idx) => {
+                if val < -1e-9 || (val - val.round()).abs() > 1e-6 {
+                    return Err(format!(
+                        "--setParameters {raw_sel}={}: discrete index must be a non-negative integer",
+                        g(val, 6)
+                    ));
                 }
+                let cand_idx = val.round() as usize;
+                let n_cand = self.dm.slots[s_idx].candidates.len();
+                if cand_idx >= n_cand {
+                    return Err(format!(
+                        "--setParameters {}={cand_idx}: out of range (has {n_cand} candidates)",
+                        self.dm.slots[s_idx].index_name
+                    ));
+                }
+                self.dm.slots[s_idx].default_index = cand_idx;
+                if let Some(entry) = self.dm.base.discrete_indices.get_mut(s_idx) {
+                    entry.1 = cand_idx;
+                }
+                Ok(())
             }
-            if matched_ch || o.channel_masks {
-                continue;
+            TargetParam::Param(idx) => {
+                let (lo, hi) = self.dm.base.bounds[idx];
+                if val < lo - 1e-12 || val > hi + 1e-12 {
+                    return Err(format!(
+                        "--setParameters {}={}: value is outside range [{}, {}]",
+                        self.dm.base.names[idx],
+                        g(val, 6),
+                        g(lo, 6),
+                        g(hi, 6)
+                    ));
+                }
+                self.dm.base.initial[idx] = val.clamp(lo, hi);
+                Ok(())
             }
-        }
-
-        let (slot_hits, is_slot_pat) = match_wave3_names(&slot_names, sel)?;
-        for s_idx in &slot_hits {
-            if *val < -1e-9 || (*val - val.round()).abs() > 1e-6 {
-                return Err(format!(
-                    "--setParameters {sel}={}: discrete index must be a non-negative integer",
-                    g(*val, 6)
-                ));
-            }
-            let cand_idx = val.round() as usize;
-            let n_cand = dm.slots[*s_idx].candidates.len();
-            if cand_idx >= n_cand {
-                return Err(format!(
-                    "--setParameters {}={cand_idx}: out of range (has {n_cand} candidates)",
-                    dm.slots[*s_idx].index_name
-                ));
-            }
-            dm.slots[*s_idx].default_index = cand_idx;
-            if let Some(entry) = dm.base.discrete_indices.get_mut(*s_idx) {
-                entry.1 = cand_idx;
-            }
-        }
-
-        let (cont_hits, is_pat) = match_wave3_names(&dm.base.names, sel)?;
-        if !is_pat && !is_slot_pat && cont_hits.is_empty() && slot_hits.is_empty() {
-            return Err(SelectorFlagError::UnknownParameter {
-                flag: SelectorFlag::SetParameters,
-                name: sel.clone(),
-            }
-            .to_string());
-        }
-        for idx in cont_hits {
-            let (lo, hi) = dm.base.bounds[idx];
-            if *val < lo - 1e-12 || *val > hi + 1e-12 {
-                return Err(format!(
-                    "--setParameters {}={}: value is outside range [{}, {}]",
-                    dm.base.names[idx],
-                    g(*val, 6),
-                    g(lo, 6),
-                    g(hi, 6)
-                ));
-            }
-            dm.base.initial[idx] = val.clamp(lo, hi);
+            TargetParam::BbBin(_) => Ok(()),
         }
     }
 
-    // 5. Apply `--floatAllNuisances` and `--floatParameters`.
-    if o.float_all_nuisances {
-        for c in &dm.base.constraints {
-            dm.base.constant.retain(|&k| k != c.index);
-        }
-        for slot in &mut dm.slots {
-            slot.frozen_index = None;
-        }
-    }
-    for expr in &o.float_parameters {
-        for raw in split_top_level(expr, ',')? {
-            let token = raw.trim();
-            if token.is_empty() {
-                continue;
-            }
-            let (slot_hits, is_slot_pat) = match_wave3_names(&slot_names, token)?;
-            for s_idx in &slot_hits {
-                let sname = dm.slots[*s_idx].index_name.clone();
-                dm.unlock_index(&sname)?;
-            }
-            let (cont_hits, is_pat) = match_wave3_names(&dm.base.names, token)?;
-            if !is_pat && !is_slot_pat && cont_hits.is_empty() && slot_hits.is_empty() {
+    fn redefine_pois(&mut self, names: &[String]) -> Result<(), String> {
+        let mut new_pois = Vec::with_capacity(names.len());
+        for name in names {
+            let Some(idx) = self.dm.base.index(name) else {
                 return Err(SelectorFlagError::UnknownParameter {
-                    flag: SelectorFlag::FloatParameters,
-                    name: token.to_string(),
+                    flag: SelectorFlag::RedefineSignalPois,
+                    name: name.clone(),
                 }
                 .to_string());
+            };
+            if !new_pois.contains(&idx) {
+                new_pois.push(idx);
             }
-            for idx in cont_hits {
-                dm.base.constant.retain(|&k| k != idx);
+        }
+        if !new_pois.is_empty() {
+            self.dm.base.pois = new_pois;
+        }
+        Ok(())
+    }
+
+    fn resolve_selector(
+        &self,
+        token: &str,
+        active_nuis: Option<&[TargetParam]>,
+        scope_nuisances: bool,
+        _safe_exclude_flat: bool,
+    ) -> Result<(Vec<TargetParam>, bool), String> {
+        if token == "allConstrainedNuisances" {
+            let constrained = self.dm.freeze_constrained_nuisances_keeping_discrete();
+            let mut out = Vec::new();
+            for (name, _) in constrained {
+                if let Some(idx) = self.dm.base.index(&name) {
+                    let tp = TargetParam::Param(idx);
+                    if active_nuis.is_none_or(|a| a.contains(&tp)) && !out.contains(&tp) {
+                        out.push(tp);
+                    }
+                }
             }
+            return Ok((out, true));
+        }
+        if token == "all" {
+            let out: Vec<TargetParam> = if scope_nuisances {
+                match active_nuis {
+                    Some(active) => active
+                        .iter()
+                        .copied()
+                        .filter(|p| matches!(p, TargetParam::Param(_)))
+                        .collect(),
+                    None => (0..self.dm.base.names.len())
+                        .filter(|i| !self.dm.base.pois.contains(i))
+                        .map(TargetParam::Param)
+                        .collect(),
+                }
+            } else {
+                (0..self.dm.base.names.len())
+                    .map(TargetParam::Param)
+                    .collect()
+            };
+            return Ok((out, true));
+        }
+        let slot_names = self.slot_names();
+        let (slot_hits, is_slot_pat) = match_wave3_names(&slot_names, token)?;
+        let (cont_hits, is_cont_pat) = match_wave3_names(&self.dm.base.names, token)?;
+        let is_pat = is_slot_pat || is_cont_pat;
+        let mut out = Vec::with_capacity(slot_hits.len() + cont_hits.len());
+        for s_idx in slot_hits {
+            let tp = TargetParam::DiscreteSlot(s_idx);
+            if !is_pat || active_nuis.is_none_or(|a| a.contains(&tp)) {
+                out.push(tp);
+            }
+        }
+        for idx in cont_hits {
+            let tp = TargetParam::Param(idx);
+            if !is_pat || active_nuis.is_none_or(|a| a.contains(&tp)) {
+                out.push(tp);
+            }
+        }
+        Ok((out, is_pat))
+    }
+
+    fn freeze_param(&mut self, p: TargetParam) -> Result<(), String> {
+        match p {
+            TargetParam::DiscreteSlot(s_idx) => {
+                let sname = self.dm.slots[s_idx].index_name.clone();
+                let chosen = self.dm.slots[s_idx].default_index;
+                self.dm.lock_index(&sname, chosen)?;
+            }
+            TargetParam::Param(idx) => {
+                if !self.dm.base.constant.contains(&idx) {
+                    self.dm.base.constant.push(idx);
+                }
+            }
+            TargetParam::BbBin(_) => {}
+        }
+        Ok(())
+    }
+
+    fn float_param(&mut self, p: TargetParam) -> Result<(), String> {
+        match p {
+            TargetParam::DiscreteSlot(s_idx) => {
+                let sname = self.dm.slots[s_idx].index_name.clone();
+                self.dm.unlock_index(&sname)?;
+            }
+            TargetParam::Param(idx) => {
+                self.dm.base.constant.retain(|&k| k != idx);
+            }
+            TargetParam::BbBin(_) => {}
+        }
+        Ok(())
+    }
+
+    fn resolve_nuisance_group(
+        &self,
+        token: &str,
+        active_nuis: &[TargetParam],
+    ) -> Result<Vec<TargetParam>, String> {
+        let (complement, group_name) = match token.strip_prefix('^') {
+            Some(rest) => (true, rest.trim()),
+            None => (false, token.trim()),
+        };
+        if group_name.is_empty() {
+            return Err("--freezeNuisanceGroups: empty nuisance group name".into());
+        }
+        if group_name == "POI" {
+            let pois: Vec<TargetParam> = self
+                .dm
+                .base
+                .pois
+                .iter()
+                .copied()
+                .map(TargetParam::Param)
+                .collect();
+            return if complement {
+                Ok(active_nuis
+                    .iter()
+                    .copied()
+                    .filter(|p| !pois.contains(p))
+                    .collect())
+            } else {
+                Ok(pois)
+            };
+        }
+        let member_names: Vec<String> = if group_name == "autoMCStats" {
+            let props: Vec<String> = self
+                .dm
+                .base
+                .names
+                .iter()
+                .filter(|n| n.starts_with("prop_bin"))
+                .cloned()
+                .collect();
+            if props.is_empty() {
+                return Err(format!(
+                    "--freezeNuisanceGroups: unknown nuisance group '{group_name}'"
+                ));
+            }
+            props
+        } else if let Some((_, members)) = self
+            .dm
+            .base
+            .groups
+            .iter()
+            .find(|(gname, _)| gname == group_name)
+        {
+            members.clone()
+        } else {
+            return Err(format!(
+                "--freezeNuisanceGroups: unknown nuisance group '{group_name}'"
+            ));
+        };
+
+        let mut group_set: HashSet<TargetParam> = HashSet::new();
+        let slot_names = self.slot_names();
+        for m in &member_names {
+            if let Some(idx) = self.dm.base.index(m) {
+                group_set.insert(TargetParam::Param(idx));
+            }
+            if let Some(s_idx) = slot_names.iter().position(|s| s == m) {
+                group_set.insert(TargetParam::DiscreteSlot(s_idx));
+            }
+        }
+        if complement {
+            Ok(active_nuis
+                .iter()
+                .copied()
+                .filter(|p| !group_set.contains(p))
+                .collect())
+        } else {
+            Ok(active_nuis
+                .iter()
+                .copied()
+                .filter(|p| group_set.contains(p))
+                .collect())
         }
     }
 
-    // Snapshot construction-time effective and free-shape candidate parameter counts before
-    // `--freezeParameters` for Quirk Q007 (`RooMultiPdf` discrete-profiling penalty count).
-    let q007_pre_freeze_counts: Vec<Vec<(f64, usize)>> =
-        if !dm.slots.is_empty() && !o.freeze.is_empty() {
-            let mut const_before = vec![false; dm.base.names.len()];
-            for &c in &dm.base.constant {
+    fn resolve_with_attributes(
+        &self,
+        _expr: &str,
+        _active_nuis: &[TargetParam],
+    ) -> Result<Vec<TargetParam>, String> {
+        Err("--freezeWithAttributes is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it".into())
+    }
+
+    fn before_freeze_hook(&mut self, o: &Options) {
+        if !self.dm.slots.is_empty()
+            && (!o.freeze_parameters_raw.is_empty() || !o.freeze_nuisance_groups.is_empty())
+        {
+            let mut const_before = vec![false; self.dm.base.names.len()];
+            for &c in &self.dm.base.constant {
                 if c < const_before.len() {
                     const_before[c] = true;
                 }
             }
-            dm.slots
+            self.q007_pre_freeze_counts = self
+                .dm
+                .slots
                 .iter()
                 .map(|slot| {
                     slot.candidates
@@ -2668,70 +3189,25 @@ pub(super) fn apply_wave3_combine_options(
                         })
                         .collect()
                 })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-    // 6. Apply `--freezeParameters` (supporting discrete index locking AND `allConstrainedNuisances`
-    //    keeping discrete indices floating!).
-    for token in &o.freeze {
-        if token == "allConstrainedNuisances" {
-            let constrained = dm.freeze_constrained_nuisances_keeping_discrete();
-            for (name, _default_val) in constrained {
-                if let Some(idx) = dm.base.index(&name) {
-                    if !dm.base.constant.contains(&idx) {
-                        dm.base.constant.push(idx);
-                    }
-                }
-            }
-            continue;
-        }
-        if token == "all" {
-            for idx in 0..dm.base.names.len() {
-                if !dm.base.pois.contains(&idx) && !dm.base.constant.contains(&idx) {
-                    dm.base.constant.push(idx);
-                }
-            }
-            continue;
-        }
-        let (slot_hits, is_slot_pat) = match_wave3_names(&slot_names, token)?;
-        for s_idx in &slot_hits {
-            let sname = dm.slots[*s_idx].index_name.clone();
-            let chosen = dm.slots[*s_idx].default_index;
-            dm.lock_index(&sname, chosen)?;
-        }
-        let (cont_hits, is_pat) = match_wave3_names(&dm.base.names, token)?;
-        if !is_pat && !is_slot_pat && cont_hits.is_empty() && slot_hits.is_empty() {
-            return Err(SelectorFlagError::UnknownParameter {
-                flag: SelectorFlag::FreezeParameters,
-                name: token.clone(),
-            }
-            .to_string());
-        }
-        for idx in cont_hits {
-            if !dm.base.constant.contains(&idx) {
-                dm.base.constant.push(idx);
-            }
+                .collect();
         }
     }
 
-    // Quirk Q007: check if fit-time `--freezeParameters` froze shape parameter(s) inside any
-    // `RooMultiPdf` candidate. Combine (`CachingMultiPdf.cc:31-35`) retains construction-time
-    // parameter counts in the 0.5*N penalty (`strict`), whereas `--quirks safe` uses fit-time
-    // active free counts and reports the discrepancy.
-    if !q007_pre_freeze_counts.is_empty() {
-        let mut const_after = vec![false; dm.base.names.len()];
-        for &c in &dm.base.constant {
+    fn after_freeze_hook(&mut self, o: &Options) {
+        if self.q007_pre_freeze_counts.is_empty() {
+            return;
+        }
+        let mut const_after = vec![false; self.dm.base.names.len()];
+        for &c in &self.dm.base.constant {
             if c < const_after.len() {
                 const_after[c] = true;
             }
         }
         let mut affected = false;
         let mut reduced_total = 0usize;
-        for (s_idx, slot) in dm.slots.iter_mut().enumerate() {
+        for (s_idx, slot) in self.dm.slots.iter_mut().enumerate() {
             for (c_idx, cand) in slot.candidates.iter_mut().enumerate() {
-                let (eff_before, free_before) = q007_pre_freeze_counts[s_idx][c_idx];
+                let (eff_before, free_before) = self.q007_pre_freeze_counts[s_idx][c_idx];
                 let free_after = cand.pdf.n_free_shape_params(Some(&const_after));
                 let delta_frozen = free_before.saturating_sub(free_after);
                 if delta_frozen > 0 {
@@ -2759,41 +3235,49 @@ pub(super) fn apply_wave3_combine_options(
         }
     }
 
-    // 7. Primary POI freeze rule matching Combine.
-    if dm.base.constant.contains(&poi_idx) {
-        if o.method == "MultiDimFit" {
+    fn validate_target_bounds(&self) -> Result<(), String> {
+        let (poi_idx, poi_name) = self.primary_poi()?;
+        let (lo, hi) = self.dm.base.bounds[poi_idx];
+        if lo.is_nan() || hi.is_nan() || lo > hi {
             return Err(format!(
-                "MultiDimFit with --freezeParameters {poi_name}: not supported yet"
+                "{poi_name}'s range [{}, {}] is inverted (min > max)",
+                g(lo, 6),
+                g(hi, 6)
             ));
         }
-        dm.base.constant.retain(|&c| c != poi_idx);
+        if lo == hi {
+            return Err(format!(
+                "{poi_name}'s range holds one value, {}: there is nothing to fit or to scan",
+                g(lo, 6)
+            ));
+        }
+        for (idx, &(blo, bhi)) in self.dm.base.bounds.iter().enumerate() {
+            if blo.is_nan() || bhi.is_nan() || blo > bhi {
+                return Err(format!(
+                    "parameter '{}' has invalid/inverted bounds [{}, {}]",
+                    self.dm.base.names[idx],
+                    g(blo, 6),
+                    g(bhi, 6)
+                ));
+            }
+        }
+        Ok(())
     }
+}
 
-    let (lo, hi) = dm.base.bounds[poi_idx];
-    if lo.is_nan() || hi.is_nan() || lo > hi {
-        return Err(format!(
-            "{poi_name}'s range [{}, {}] is inverted (min > max)",
-            g(lo, 6),
-            g(hi, 6)
-        ));
-    }
-    if lo == hi {
-        return Err(format!(
-            "{poi_name}'s range holds one value, {}: there is nothing to fit or to scan",
-            g(lo, 6)
-        ));
-    }
-    for (idx, &(blo, bhi)) in dm.base.bounds.iter().enumerate() {
-        if blo.is_nan() || bhi.is_nan() || blo > bhi {
-            return Err(format!(
-                "parameter '{}' has invalid/inverted bounds [{}, {}]",
-                dm.base.names[idx],
-                g(blo, 6),
-                g(bhi, 6)
-            ));
-        }
-    }
-    Ok(())
+/// Apply Combine parameter/range/mask/POI/freeze/float options to a Wave 3 [`DiscreteModel`]
+/// through the shared [`apply_common_combine_options`] seam (`ARCH-03`).
+pub(super) fn apply_wave3_combine_options(
+    dm: &mut DiscreteModel,
+    o: &Options,
+    _unique_redefined: &[String],
+) -> Result<(), String> {
+    validate_wave3_options(o)?;
+    let mut target = DiscreteOptionTarget {
+        dm,
+        q007_pre_freeze_counts: Vec::new(),
+    };
+    apply_common_combine_options(&mut target, o, |_| Ok(()))
 }
 
 /// Resolve Wave 3 `--trackParameters` / `--trackErrors` expressions against `dm`.

@@ -364,32 +364,6 @@ pub(super) fn append_wave3_extra_branches_with_tracked(
     Ok(())
 }
 
-/// Build a 1D `MultiDimFit` `limit` tree with `<poi>`, `deltaNLL`, and optional `nll`/`nll0`.
-pub(super) fn mdf_tree(
-    rows: &[(f32, f32, f32)],
-    poi_name: &str,
-    o: &Options,
-    toy: i32,
-    save_nll: Option<(f32, f32)>,
-) -> Tree {
-    let base: Vec<(f64, f64, i32, f32)> = rows.iter().map(|r| (0.0, 0.0, toy, r.2)).collect();
-    let mut t = limit_tree(&base, mh(o), o.seed);
-    t.columns.push((
-        poi_name.into(),
-        Column::F32(rows.iter().map(|r| r.0).collect()),
-    ));
-    t.columns.push((
-        "deltaNLL".into(),
-        Column::F32(rows.iter().map(|r| r.1).collect()),
-    ));
-    if let Some((nll, nll0)) = save_nll {
-        t.columns.push(("nll".into(), Column::F32(vec![nll; rows.len()])));
-        t.columns
-            .push(("nll0".into(), Column::F32(vec![nll0; rows.len()])));
-    }
-    t
-}
-
 /// Build a `MultiDimFit` `limit` tree from a general (1D or multi-POI) [`MultiDimResult`], emitting one
 /// `TLeafF` branch per active POI (plus the scanned nuisance branch for `--algo impact`, `CLI-10`),
 /// `deltaNLL`, and optional constant `nll`/`nll0` matching CMS Combine v10.3.1 (`CLI-09`:
