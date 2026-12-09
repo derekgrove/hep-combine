@@ -4,17 +4,17 @@
 //! hep-combine summary         <card>
 //! hep-combine lint            <card> [--max-kappa 3]
 //! hep-combine validate        <card> [--json FILE] [--official-json FILE] [--print-level 1] [thresholds]
-//! hep-combine fit             <card> [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R] [--r-max R]
+//! hep-combine fit             <card> [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--r-min R] [--r-max R]
 //!                             [--fix r=0] [--freeze SEL] [--freeze-groups GRP] [--starts N] [--json out.json] [--provenance]
-//! hep-combine limits          <card> [<card> ...] [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R]
+//! hep-combine limits          <card> [<card> ...] [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--r-min R]
 //!                             [--qtilde 0|1] [--rule CLs|Pmu] [--signal-for-expected R] [--single-point R]
 //!                             [--json limits.json] [--provenance] [--blind] [--cl 0.95]
-//! hep-combine significance    <card> [<card> ...] [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R]
+//! hep-combine significance    <card> [<card> ...] [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--r-min R]
 //!                             [--uncapped] [--pvalue] [--null-signal R] [--expected [--expect-signal 1]] [--json out.json] [--provenance]
-//! hep-combine diagnostics     <card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R]
-//!                             [--toys 200] [--groups groups.toml] [--skip-sb] [--robust-hesse]
+//! hep-combine diagnostics     <card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--r-min R]
+//!                             [--toys N] [--seed S] [--groups groups.toml] [--skip-sb] [--robust-hesse]
 //!                             [--freeze SEL] [--freeze-groups GRP] [--do95] [--init-from-bonly] [--save-norms] [--no-plots]
-//! hep-combine impacts         <card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC]
+//! hep-combine impacts         <card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC]
 //!                             [--r-min 0] [--expected [--expect-signal 1]] [--top 30]
 //! hep-combine combine-cards   [label=]card1.txt [label=]card2.txt ... [--out FILE] [--no-prune] [--xc REGEX] [--ic REGEX]
 //! hep-combine breakdown       <card> [--groups g1,g2,...] [--mass M] [--json FILE]
@@ -27,11 +27,11 @@
 //! hep-combine plot-scan       <scan.json> --out FILE [--breakdown label=file.json] [--title TEXT]
 //! hep-combine gof             <card> [--algo saturated|ks|ad] [--toys 200] [--seed 1] [--mass M] [--json gof.json] [--plot gof.pdf]
 //! hep-combine plot-gof        <gof.json> --out FILE [--mass M] [--title TEXT]
-//! hep-combine plot-limits     <limits.json> --out FILE [--xsec xsec.csv] [--process TChiWZ] [--bands] [--expected-only]
+//! hep-combine plot-limits     <limits.json> --out FILE [--xsec xsec.csv] [--process generic] [--bands] [--expected-only]
 //! hep-combine unfold          <card> --pois p1,p2,... [--order 0|1|2] [--delta D] [--scan-deltas d1,d2,...]
 //!                             [--widths w1,w2,...] [--bias-truth v1,v2,...] [--no-negative] [--allow-negative] [--mass M] [--json FILE]
 //! hep-combine hybrid-limits   <card> [--test-stat LHC|LEP|TEV|LHCFC|Profile|MLZ] [--mode frequentist|prior|no-syst]
-//!                             [--rule CLs|Pmu] [--toys 500] [--cl 0.95] [--expected] [--r-min X] [--r-max Y] [--seed S]
+//!                             [--rule CLs|Pmu] [--toys 500] [--cl 0.95] [--expected] [--significance] [--pvalue] [--r-min X] [--r-max Y] [--seed S]
 //!                             [--grid-out FILE] [--from-grid FILE] [--plot FILE] [--mass M] [--json FILE]
 //! hep-combine feldman-cousins <card> [--cl 0.90] [--toys 500] [--points 25] [--r-min X] [--r-max Y]
 //!                             [--mode frequentist|prior|no-syst] [--seed S] [--mass M] [--json FILE]
@@ -44,7 +44,7 @@
 //! hep-combine batch-script    --backend condor|slurm --command CMD --grid-points r1,r2,... --out DIR [--name NAME]
 //! hep-combine inspect-workspace <file> [--ws NAME] [--export-hs3 OUT.json] [--json]
 //! hep-combine parametric-fit  <file> [--ws NAME] [--data NAME] [--pois LIST] [--fix p=v] [--r-min X] [--r-max X]
-//!                             [--mass M] [--snapshot NAME] [--sumw2] [--strategy auto|exhaustive|coord|bnb]
+//!                             [--mass M] [--snapshot NAME] [--sumw2] [--asymptotic-error] [--strategy auto|exhaustive|coord|bnb]
 //!                             [--json OUT] [--plot OUT] [--channel CH] [--bins N] [--log-y]
 //! hep-combine envelope-scan   <file> [--ws NAME] [--data NAME] [--poi NAME] [--min LO] [--max HI] [--points N]
 //!                             [--strategy auto|exhaustive|coord|bnb] [--fix p=v] [--stat-only] [--mass M]
@@ -70,6 +70,9 @@ use std::process::ExitCode;
 
 use serde_json::{json, Map, Value};
 
+/// Distinct exit code for fit / numerical / interval non-convergence (CLI usage errors use exit 2; runtime/IO errors use exit 1).
+const EXIT_FIT_FAILED: u8 = 3;
+
 const USAGE: &str = "\
 usage: hep-combine <command> <card> [options]
 
@@ -77,18 +80,18 @@ usage: hep-combine <command> <card> [options]
   hep-combine lint            <card> [--max-kappa 3]
   hep-combine validate        <card> [--json FILE] [--official-json FILE] [--print-level 1] [--check-uncert-over 0.1]
                               [--report-sig-under 0.001] [--report-bin-err-over 2] [--max-kappa 3]
-  hep-combine fit             <card> [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R] [--r-max R]
+  hep-combine fit             <card> [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--r-min R] [--r-max R]
                               [--fix r=0] [--freeze SEL] [--freeze-groups GRP] [--starts N] [--json out.json] [--provenance]
-  hep-combine limits          <card> [<card> ...] [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R]
+  hep-combine limits          <card> [<card> ...] [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--r-min R]
                               [--qtilde 0|1] [--rule CLs|Pmu] [--signal-for-expected R] [--single-point R]
                               [--json limits.json] [--provenance] [--blind] [--cl 0.95]
-  hep-combine significance    <card> [<card> ...] [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R]
+  hep-combine significance    <card> [<card> ...] [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--r-min R]
                               [--uncapped] [--pvalue] [--null-signal R] [--expected [--expect-signal 1]] [--json out.json] [--provenance]
   hep-combine combine         -M <method> <card> [combine's flags]   (also: a link to hep-combine named combine)
-  hep-combine diagnostics     <card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R]
-                              [--toys 200] [--groups groups.toml] [--skip-sb] [--robust-hesse]
+  hep-combine diagnostics     <card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--r-min R]
+                              [--toys N] [--seed S] [--groups groups.toml] [--skip-sb] [--robust-hesse]
                               [--freeze SEL] [--freeze-groups GRP] [--do95] [--init-from-bonly] [--save-norms] [--no-plots]
-  hep-combine impacts         <card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC]
+  hep-combine impacts         <card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC]
                               [--r-min 0] [--expected [--expect-signal 1]] [--top 30]
   hep-combine combine-cards   [label=]card1.txt [label=]card2.txt ... [--out FILE] [--no-prune] [--xc REGEX] [--ic REGEX]
   hep-combine breakdown       <card> [--groups g1,g2,...] [--mass M] [--json FILE]
@@ -102,12 +105,12 @@ usage: hep-combine <command> <card> [options]
   hep-combine plot-scan       <scan.json> --out FILE [--breakdown label=file.json] [--title TEXT]
   hep-combine gof             <card> [--algo saturated|ks|ad] [--toys 200] [--seed 1] [--mass M] [--json gof.json] [--plot gof.pdf]
   hep-combine plot-gof        <gof.json> --out FILE [--mass M] [--title TEXT]
-  hep-combine plot-limits     <limits.json> --out FILE [--xsec xsec.csv] [--br 1] [--process TChiWZ] [--bands]
+  hep-combine plot-limits     <limits.json> --out FILE [--xsec xsec.csv] [--br 1] [--process generic] [--bands]
                               [--expected-only] [--lumi TEXT] [--note TEXT]
   hep-combine unfold          <card> --pois p1,p2,... [--order 0|1|2] [--delta D] [--scan-deltas d1,d2,...]
                               [--widths w1,w2,...] [--bias-truth v1,v2,...] [--no-negative] [--allow-negative] [--mass M] [--json FILE]
   hep-combine hybrid-limits   <card> [--test-stat LHC|LEP|TEV|LHCFC|Profile|MLZ] [--mode frequentist|prior|no-syst]
-                              [--rule CLs|Pmu] [--toys 500] [--cl 0.95] [--expected] [--r-min X] [--r-max Y] [--seed S]
+                              [--rule CLs|Pmu] [--toys 500] [--cl 0.95] [--expected] [--significance] [--pvalue] [--r-min X] [--r-max Y] [--seed S]
                               [--grid-out FILE] [--from-grid FILE] [--plot FILE] [--mass M] [--json FILE]
   hep-combine feldman-cousins <card> [--cl 0.90] [--toys 500] [--points 25] [--r-min X] [--r-max Y]
                               [--mode frequentist|prior|no-syst] [--seed S] [--mass M] [--json FILE]
@@ -120,7 +123,7 @@ usage: hep-combine <command> <card> [options]
   hep-combine batch-script    --backend condor|slurm --command CMD --grid-points r1,r2,... --out DIR [--name NAME]
   hep-combine inspect-workspace <file> [--ws NAME] [--export-hs3 OUT.json] [--json]
   hep-combine parametric-fit  <file> [--ws NAME] [--data NAME] [--pois LIST] [--fix p=v] [--r-min X] [--r-max X]
-                              [--mass M] [--snapshot NAME] [--sumw2] [--strategy auto|exhaustive|coord|bnb]
+                              [--mass M] [--snapshot NAME] [--sumw2] [--asymptotic-error] [--strategy auto|exhaustive|coord|bnb]
                               [--json OUT] [--plot OUT] [--channel CH] [--bins N] [--log-y]
   hep-combine envelope-scan   <file> [--ws NAME] [--data NAME] [--poi NAME] [--min LO] [--max HI] [--points N]
                               [--strategy auto|exhaustive|coord|bnb] [--fix p=v] [--stat-only] [--mass M]
@@ -149,6 +152,8 @@ options:
   --model SPEC        built-in Combine PhysicsModel name (e.g. multiSignalModel, cVcF, interferenceModel, stxs_eft)
   --po OPT            physics option passed to --model (repeatable, as text2workspace --PO)
   --model-file FILE   declarative TOML/JSON physics model file
+  --abcd-spec FILE    wire 4-region ABCD or CR->SR transfer-factor TOML/JSON spec into any binned model command
+  --unfold-pois LIST  wire comma-separated unfolding truth POIs into any binned model command
   --mask SPEC         mask channels via mask_<ch>=1 or ch1,ch2 (repeatable)
   --max-kappa K       lint, validate: report lnN factors beyond xK (default 3)
   --fix name=value    fit, fast-scan: hold/set a parameter, e.g. r=0 (repeatable)
@@ -168,13 +173,13 @@ options:
   --signal-for-expected R  limits: signal strength of expected-limit Asimov dataset (default 0)
   --single-point R    limits: evaluate CLs/Pmu at a single signal strength R
   --uncapped          significance: signed significance allowing negative Z for deficits
-  --pvalue            significance: highlight one-sided p-value alongside Z
+  --pvalue            significance, hybrid-limits: highlight one-sided p-value alongside Z
   --null-signal R     significance: null-hypothesis signal strength mu0 (default 0)
   --expected          significance, impacts, hybrid-limits: compute expected sensitivity / quantile bands
   --expect-signal R   the r of that Asimov dataset (default 1)
   --out DIR|FILE      output directory (diagnostics, impacts, batch-script) or file (combine-cards, postfit-shapes, scan, contour, toys, plot-*)
-  --toys N            diagnostics, postfit-shapes, gof, hybrid-limits, feldman-cousins, toys: number of toys/draws
-  --seed S            gof, hybrid-limits, feldman-cousins, contour, toys, batch-script: RNG seed
+  --toys N            diagnostics (default 0), postfit-shapes (default 0), gof (200), hybrid-limits (500), feldman-cousins (500), toys: number of toys/draws
+  --seed S            diagnostics (default 1), gof, hybrid-limits, feldman-cousins, contour, toys, batch-script: RNG seed
   --groups SPEC       diagnostics: TOML file; breakdown: comma-separated nuisance group list
   --skip-sb           diagnostics: background-only fit only
   --do95              diagnostics: compute 95% CL POI profile-likelihood interval in addition to 68%
@@ -200,7 +205,7 @@ options:
   --title TEXT        plot-scan, plot-gof, contour: optional plot title/subtitle
   --xsec FILE         plot-limits: CSV of mass,xsec [fb] for the parent (exponential interpolation, as XsecTool)
   --br B              plot-limits: branching fraction applied to the cross-section (default 1)
-  --process P         plot-limits: axis labels and ranges: TChiWZ (default), TSlepSlep, generic
+  --process P         plot-limits: axis labels and ranges: generic (default), TChiWZ, TSlepSlep
   --bands             plot-limits: 1D plot of the bands against dM instead of the 2D map
   --expected-only     plot-limits: no observed limit
   --lumi TEXT         plot-limits: e.g. \"138 fb$^{-1}$ (13 TeV)\"
@@ -234,6 +239,7 @@ options:
   --data NAME         parametric-fit, envelope-scan, bias-study, limits, significance: dataset override in workspace
   --snapshot NAME     parametric-fit: apply named snapshot stored in workspace before fitting
   --sumw2             parametric-fit: compute RooFit-compatible SumW2Error(true) sandwich covariance
+  --asymptotic-error  parametric-fit: compute exact Huber-White / Langenbruch sandwich covariance H^-1 J H^-1 (RooFit AsymptoticError)
   --strategy STRAT    parametric-fit, envelope-scan, bias-study: auto (default), exhaustive, coord, bnb
   --channel CH        parametric-fit --plot: channel name or 0-based index to plot
   --bins N            parametric-fit --plot: histogram bin count for unbinned channels (default 40)
@@ -253,7 +259,7 @@ options:
   --patch FILE        hs3: apply RFC 6902 JSON patch or patchset to a pyhf workspace
   --fit               hs3, simplified: run maximum-likelihood fit
   --limits            hs3, simplified: compute asymptotic CLs upper limits
-  --significance      simplified: compute asymptotic discovery significance
+  --significance      simplified, hybrid-limits: compute discovery significance (toy-based q0 for hybrid-limits)
   --allow-clamp       simplified: opt into SLv2 clamping of unrepresentable skewness/correlations (emits warnings)
   --method M          bayesian: simple, toymc, mcmc (MH), or hmc (preconditioned HMC, default)
   --prior P           bayesian: flat (default), jeffreys, or log-uniform
@@ -292,6 +298,8 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--model", true),
             ("--po", true),
             ("--model-file", true),
+            ("--abcd-spec", true),
+            ("--unfold-pois", true),
             ("--mask", true),
             ("--r-min", true),
             ("--r-max", true),
@@ -312,6 +320,8 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--model", true),
             ("--po", true),
             ("--model-file", true),
+            ("--abcd-spec", true),
+            ("--unfold-pois", true),
             ("--mask", true),
             ("--r-min", true),
             ("--cl", true),
@@ -333,6 +343,8 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--model", true),
             ("--po", true),
             ("--model-file", true),
+            ("--abcd-spec", true),
+            ("--unfold-pois", true),
             ("--mask", true),
             ("--r-min", true),
             ("--uncapped", false),
@@ -351,10 +363,13 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--model", true),
             ("--po", true),
             ("--model-file", true),
+            ("--abcd-spec", true),
+            ("--unfold-pois", true),
             ("--mask", true),
             ("--r-min", true),
             ("--out", true),
             ("--toys", true),
+            ("--seed", true),
             ("--groups", true),
             ("--skip-sb", false),
             ("--robust-hesse", false),
@@ -374,6 +389,8 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--model", true),
             ("--po", true),
             ("--model-file", true),
+            ("--abcd-spec", true),
+            ("--unfold-pois", true),
             ("--mask", true),
             ("--out", true),
             ("--r-min", true),
@@ -407,7 +424,13 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
     ),
     (
         "breakdown",
-        &[("--groups", true), ("--mass", true), ("--json", true)],
+        &[
+            ("--groups", true),
+            ("--abcd-spec", true),
+            ("--unfold-pois", true),
+            ("--mass", true),
+            ("--json", true),
+        ],
     ),
     (
         "fast-scan",
@@ -417,6 +440,8 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--match", true),
             ("--exclude", true),
             ("--fix", true),
+            ("--abcd-spec", true),
+            ("--unfold-pois", true),
             ("--mass", true),
             ("--json", true),
         ],
@@ -428,6 +453,8 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--toys", true),
             ("--covariance", false),
             ("--freeze", true),
+            ("--abcd-spec", true),
+            ("--unfold-pois", true),
             ("--json", true),
             ("--mass", true),
         ],
@@ -439,6 +466,8 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--sort", true),
             ("--format", true),
             ("--top", true),
+            ("--abcd-spec", true),
+            ("--unfold-pois", true),
             ("--mass", true),
         ],
     ),
@@ -448,6 +477,8 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--model", true),
             ("--po", true),
             ("--model-file", true),
+            ("--abcd-spec", true),
+            ("--unfold-pois", true),
             ("--mask", true),
             ("--points", true),
             ("--r-min", true),
@@ -468,6 +499,9 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--algo", true),
             ("--toys", true),
             ("--seed", true),
+            ("--abcd-spec", true),
+            ("--unfold-pois", true),
+            ("--mask", true),
             ("--mass", true),
             ("--json", true),
             ("--plot", true),
@@ -491,6 +525,7 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--model", true),
             ("--po", true),
             ("--model-file", true),
+            ("--abcd-spec", true),
             ("--mask", true),
             ("--mass", true),
             ("--json", true),
@@ -505,6 +540,8 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--toys", true),
             ("--cl", true),
             ("--expected", false),
+            ("--significance", false),
+            ("--pvalue", false),
             ("--r-min", true),
             ("--r-max", true),
             ("--seed", true),
@@ -514,6 +551,8 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--model", true),
             ("--po", true),
             ("--model-file", true),
+            ("--abcd-spec", true),
+            ("--unfold-pois", true),
             ("--mask", true),
             ("--mass", true),
             ("--json", true),
@@ -532,6 +571,8 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--model", true),
             ("--po", true),
             ("--model-file", true),
+            ("--abcd-spec", true),
+            ("--unfold-pois", true),
             ("--mask", true),
             ("--mass", true),
             ("--json", true),
@@ -548,6 +589,8 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--model", true),
             ("--po", true),
             ("--model-file", true),
+            ("--abcd-spec", true),
+            ("--unfold-pois", true),
             ("--mask", true),
             ("--algo", true),
             ("--points", true),
@@ -574,6 +617,8 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--model", true),
             ("--po", true),
             ("--model-file", true),
+            ("--abcd-spec", true),
+            ("--unfold-pois", true),
             ("--mask", true),
             ("--mass", true),
             ("--out", true),
@@ -586,6 +631,7 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--model", true),
             ("--po", true),
             ("--model-file", true),
+            ("--unfold-pois", true),
             ("--mask", true),
             ("--r-min", true),
             ("--mass", true),
@@ -629,6 +675,7 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--mass", true),
             ("--snapshot", true),
             ("--sumw2", false),
+            ("--asymptotic-error", false),
             ("--strategy", true),
             ("--json", true),
             ("--plot", true),
@@ -681,6 +728,8 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--max-iter", true),
             ("--r-min", true),
             ("--r-max", true),
+            ("--abcd-spec", true),
+            ("--unfold-pois", true),
             ("--mass", true),
             ("--json", true),
         ],
@@ -692,6 +741,8 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--groups", true),
             ("--r-min", true),
             ("--r-max", true),
+            ("--abcd-spec", true),
+            ("--unfold-pois", true),
             ("--mask", true),
             ("--krylov", false),
             ("--mass", true),
@@ -740,6 +791,8 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--seed", true),
             ("--r-min", true),
             ("--r-max", true),
+            ("--abcd-spec", true),
+            ("--unfold-pois", true),
             ("--mass", true),
             ("--json", true),
             ("--chains-json", true),
@@ -752,6 +805,8 @@ const COMMANDS: [(&str, &[(&str, bool)]); 40] = [
             ("--r-min", true),
             ("--r-max", true),
             ("--fixed-r", true),
+            ("--abcd-spec", true),
+            ("--unfold-pois", true),
             ("--mass", true),
             ("--json", true),
         ],
@@ -1346,12 +1401,14 @@ fn migrate_cmd(args: &Args) -> Result<u8, String> {
     Ok(0)
 }
 
-/// Build a deterministic [`hep_combine::provenance::RunProvenance`] stamp for a native CLI command.
+/// Build a deterministic [`hep_combine::provenance::RunProvenance`] stamp for a native CLI command,
+/// including SHA-256 hashes of every opened shape ROOT file (`CLI-15`).
 fn build_cli_provenance(
     command: &str,
     input_path: &str,
     mass: &str,
     seed: Option<u64>,
+    shape_files: &[PathBuf],
 ) -> Result<hep_combine::provenance::RunProvenance, String> {
     let mut prov = hep_combine::provenance::RunProvenance::for_file(command, input_path)
         .map_err(|e| e.to_string())?
@@ -1360,11 +1417,101 @@ fn build_cli_provenance(
     if let Some(s) = seed {
         prov = prov.with_seed(s);
     }
+    if !shape_files.is_empty() {
+        let mut entries: Vec<String> = Vec::with_capacity(shape_files.len());
+        for sf in shape_files {
+            let digest =
+                hep_combine::provenance::sha256_file(sf).map_err(|e| e.to_string())?;
+            entries.push(format!("{}={digest}", sf.display()));
+        }
+        entries.sort();
+        entries.dedup();
+        prov = prov.with_extra("shape_files", entries.join(";"));
+    }
     Ok(prov)
 }
 
-/// Apply native `--model`, `--po`, `--model-file`, and `--mask` options onto `model`.
-fn apply_native_physics_and_masks(model: &mut hep_combine::Model, args: &Args) -> Result<(), String> {
+/// Load a text datacard and return `(card, model, opened_shape_files)` via `shapes::expand_with_files` (`CLI-15`).
+fn load_datacard_with_shape_files(
+    path: &str,
+    mass: &str,
+    log: &dyn Fn(&str),
+) -> Result<(hep_combine::Datacard, hep_combine::Model, Vec<PathBuf>), String> {
+    let card = hep_combine::read(path).map_err(|e| e.to_string())?;
+    let (expanded_opt, shape_files) = hep_combine::shapes::expand_with_files(&card, mass, log)?;
+    if let Some((expanded, mc, extra)) = expanded_opt {
+        let model = hep_combine::Model::build(&expanded, Some(&mc), Some(extra))?;
+        return Ok((expanded, model, shape_files));
+    }
+    let model = hep_combine::Model::new(&card, None)?;
+    Ok((card, model, shape_files))
+}
+
+/// Collect any ROOT files referenced on `shapes` lines of a workspace-bound text datacard for provenance hashing (`CLI-15`).
+fn workspace_datacard_shape_files(path: &Path) -> Vec<PathBuf> {
+    let is_direct_ws_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "root" | "toml" | "json" | "hs3"));
+    if is_direct_ws_ext {
+        return Vec::new();
+    }
+    let Some(path_str) = path.to_str() else {
+        return Vec::new();
+    };
+    let Ok(card) = hep_combine::read(path_str) else {
+        return Vec::new();
+    };
+    let base = path.parent().unwrap_or_else(|| Path::new(""));
+    let mut files: Vec<PathBuf> = Vec::new();
+    for s in &card.shapes {
+        if s.file == "FAKE" || s.file.is_empty() {
+            continue;
+        }
+        let p = Path::new(&s.file);
+        let resolved = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            base.join(p)
+        };
+        if resolved.is_file() {
+            let canon = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+            files.push(canon);
+        }
+    }
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// Parse and apply an ABCD or CR->SR transfer-factor TOML/JSON spec onto `model`,
+/// surfacing BOTH parse errors when neither schema matches (`VAL-05`).
+fn apply_abcd_or_transfer_spec(
+    model: &mut hep_combine::Model,
+    spec_path: &Path,
+) -> Result<(&'static str, hep_combine::transfer::TransferSummary), String> {
+    match hep_combine::transfer::AbcdSpec::load(spec_path) {
+        Ok(spec) => Ok(("abcd", hep_combine::transfer::apply_abcd(model, &spec)?)),
+        Err(abcd_err) => match hep_combine::transfer::TransferRegionSpec::load(spec_path) {
+            Ok(tf_spec) => Ok((
+                "transfer",
+                hep_combine::transfer::apply_transfer_factors(model, &tf_spec)?,
+            )),
+            Err(tf_err) => Err(format!(
+                "failed to parse '{}' as either ABCD spec or transfer-factor spec:\n  - AbcdSpec error: {abcd_err}\n  - TransferRegionSpec error: {tf_err}",
+                spec_path.display()
+            )),
+        },
+    }
+}
+
+/// Apply native `--model`, `--po`, `--model-file`, `--unfold-pois`, `--abcd-spec`, and `--mask`
+/// options onto `model`, logging summaries through `log`.
+fn apply_native_physics_and_masks_with_log(
+    model: &mut hep_combine::Model,
+    args: &Args,
+    log: &dyn Fn(&str),
+) -> Result<(), String> {
     let model_name = args.get("--model");
     let model_file = args.get("--model-file");
     let pos: Vec<String> = args.all("--po").into_iter().map(String::from).collect();
@@ -1374,33 +1521,194 @@ fn apply_native_physics_and_masks(model: &mut hep_combine::Model, args: &Args) -
     if let Some(file) = model_file {
         let decl = hep_combine::physics_model::declarative::DeclarativeModel::load(Path::new(file))?;
         let summary = decl.apply(model)?;
-        println!(
+        log(&format!(
             "physics model '{}': POIs = [{}]",
             summary.model_name,
             summary.pois.join(", ")
-        );
+        ));
     } else if let Some(name) = model_name {
-        let spec = hep_combine::physics_model::PhysicsModelSpec::new(name, pos);
+        let mut spec = hep_combine::physics_model::PhysicsModelSpec::new(name, pos);
+        if args.get("--mass").is_some() {
+            let m: f64 = args.number("--mass", 125.0f64)?;
+            if !m.is_finite() {
+                return Err(format!("--mass: must be finite, got {m}"));
+            }
+            spec = spec.with_mass(m);
+        }
         let summary = hep_combine::physics_model::apply_physics_model(model, &spec)?;
-        println!(
+        log(&format!(
             "physics model '{}': POIs = [{}]",
             summary.model_name,
             summary.pois.join(", ")
-        );
+        ));
     } else if !pos.is_empty() {
-        let spec = hep_combine::physics_model::PhysicsModelSpec::new("default", pos);
+        let mut spec = hep_combine::physics_model::PhysicsModelSpec::new("default", pos);
+        if args.get("--mass").is_some() {
+            let m: f64 = args.number("--mass", 125.0f64)?;
+            if !m.is_finite() {
+                return Err(format!("--mass: must be finite, got {m}"));
+            }
+            spec = spec.with_mass(m);
+        }
         let summary = hep_combine::physics_model::apply_physics_model(model, &spec)?;
-        println!(
+        log(&format!(
             "physics model '{}': POIs = [{}]",
             summary.model_name,
             summary.pois.join(", ")
+        ));
+    }
+    if !args.all("--unfold-pois").is_empty() {
+        let truth_pois = split_csv_options(&args.all("--unfold-pois"))?;
+        if truth_pois.is_empty() {
+            return Err("--unfold-pois must list at least one POI".into());
+        }
+        let cfg = hep_combine::unfolding::UnfoldConfig::new(
+            truth_pois,
+            hep_combine::unfolding::RegOrder::Second,
+            None,
         );
+        let unfolded = hep_combine::unfolding::build_unfolding_model(model, &cfg)?;
+        *model = unfolded;
+        let poi_names: Vec<&str> = model.pois.iter().map(|&i| model.names[i].as_str()).collect();
+        log(&format!("unfolding POIs applied: [{}]", poi_names.join(", ")));
+    }
+    if let Some(spec_path) = args.get("--abcd-spec") {
+        let (mode_kind, summary) = apply_abcd_or_transfer_spec(model, Path::new(spec_path))?;
+        log(&format!(
+            "{mode_kind} wiring applied: {} bins, {} floating CR bin params, {} linked target/SR cells",
+            summary.n_bins,
+            summary.bin_params.len(),
+            summary.linked_cells
+        ));
     }
     for mask_spec in args.all("--mask") {
         let pairs = hep_combine::transfer::parse_channel_masks(mask_spec)?;
         hep_combine::transfer::apply_channel_masks(model, &pairs)?;
     }
     Ok(())
+}
+
+/// Apply native `--model`, `--po`, `--model-file`, `--unfold-pois`, `--abcd-spec`, and `--mask` options onto `model`.
+fn apply_native_physics_and_masks(model: &mut hep_combine::Model, args: &Args) -> Result<(), String> {
+    apply_native_physics_and_masks_with_log(model, args, &hep_combine::print)
+}
+
+/// Fail closed when binned-only physics-model/ABCD/unfolding options are passed for workspace/parametric inputs (`CLI-03`).
+fn reject_unsupported_workspace_options(args: &Args) -> Result<(), String> {
+    let cmd = &args.command;
+    if args.get("--model").is_some() {
+        return Err(format!(
+            "{cmd}: --model is not supported on workspace/parametric inputs; stopping rather than ignoring it"
+        ));
+    }
+    if args.get("--model-file").is_some() {
+        return Err(format!(
+            "{cmd}: --model-file is not supported on workspace/parametric inputs; stopping rather than ignoring it"
+        ));
+    }
+    if !args.all("--po").is_empty() {
+        return Err(format!(
+            "{cmd}: --po is not supported on workspace/parametric inputs; stopping rather than ignoring it"
+        ));
+    }
+    if args.get("--abcd-spec").is_some() {
+        return Err(format!(
+            "{cmd}: --abcd-spec is not supported on workspace/parametric inputs; stopping rather than ignoring it"
+        ));
+    }
+    if !args.all("--unfold-pois").is_empty() {
+        return Err(format!(
+            "{cmd}: --unfold-pois is not supported on workspace/parametric inputs; stopping rather than ignoring it"
+        ));
+    }
+    Ok(())
+}
+
+/// Apply `--mask` specifications directly to a workspace [`hep_combine::discrete::DiscreteModel`],
+/// rejecting unknown channel names so blinding is never silently bypassed (`CLI-03`).
+fn apply_parametric_channel_masks(
+    dm: &mut hep_combine::discrete::DiscreteModel,
+    mask_specs: &[&str],
+) -> Result<(), String> {
+    let matches_ch = |ch_name: &str, pat: &str| -> bool {
+        let is_glob = pat.contains('*') || pat.contains('?') || pat.contains('[');
+        if is_glob {
+            hep_combine::datacard::matches(pat, ch_name)
+        } else {
+            ch_name == pat
+        }
+    };
+    for raw_spec in mask_specs {
+        let pairs = hep_combine::transfer::parse_channel_masks(raw_spec)?;
+        for (raw_name, masked) in pairs {
+            let name = raw_name.trim();
+            if name.is_empty() {
+                return Err("channel mask name must not be empty".into());
+            }
+            let mut matched = false;
+            for ch in &mut dm.base.channels {
+                if matches_ch(ch.name(), name) {
+                    ch.set_masked(masked);
+                    matched = true;
+                }
+            }
+            if !matched {
+                if let Some(stripped) = name.strip_prefix("mask_") {
+                    for ch in &mut dm.base.channels {
+                        if matches_ch(ch.name(), stripped) {
+                            ch.set_masked(masked);
+                            matched = true;
+                        }
+                    }
+                }
+            }
+            if !matched {
+                let avail: Vec<&str> = dm.base.channels.iter().map(|c| c.name()).collect();
+                return Err(format!(
+                    "channel mask '{raw_name}' matched no channel in workspace (available channels: {})",
+                    avail.join(", ")
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Collect deduplicated compile + model warnings from a `CompiledWorkspace`, surfacing any
+/// `compiled.model.warnings` not already logged by `load_and_compile` (`WS-10`).
+fn collect_and_surface_compile_warnings(
+    compiled: &hep_combine::workspace::CompiledWorkspace,
+) -> Vec<String> {
+    let mut all = compiled.warnings.clone();
+    for w in &compiled.model.warnings {
+        if !all.contains(w) {
+            eprintln!("warning: {w}");
+            all.push(w.clone());
+        }
+    }
+    all
+}
+
+/// Merge additional workspace compile warnings into a JSON object's `"warnings"` array (`WS-10`).
+fn merge_json_warnings(raw_json: String, extra_warnings: &[String]) -> Result<String, String> {
+    if extra_warnings.is_empty() {
+        return Ok(raw_json);
+    }
+    let mut val: Value = serde_json::from_str(&raw_json).map_err(|e| e.to_string())?;
+    if let Some(obj) = val.as_object_mut() {
+        let mut combined: Vec<String> = extra_warnings.to_vec();
+        if let Some(existing) = obj.get("warnings").and_then(Value::as_array) {
+            for item in existing {
+                if let Some(s) = item.as_str() {
+                    if !combined.iter().any(|w| w == s) {
+                        combined.push(s.to_string());
+                    }
+                }
+            }
+        }
+        obj.insert("warnings".into(), json!(combined));
+    }
+    serde_json::to_string_pretty(&val).map_err(|e| e.to_string())
 }
 
 /// Apply optional `--r-min` and `--r-max` bounds onto `model`'s primary POI.
@@ -1528,6 +1836,7 @@ fn limits_or_significance(args: &Args) -> Result<u8, String> {
     for path in &args.positional {
         let p = Path::new(path);
         if hep_combine::combine_cli::is_workspace_or_parametric_path(p) {
+            reject_unsupported_workspace_options(args)?;
             let mass_opt = match args.get("--mass") {
                 Some(_) => Some(args.number("--mass", 125.0f64)?),
                 None => None,
@@ -1543,8 +1852,10 @@ fn limits_or_significance(args: &Args) -> Result<u8, String> {
                 &compile_opts,
                 &hep_combine::print,
             )?;
+            let compile_warnings = collect_and_surface_compile_warnings(&compiled);
             hep_combine::combine_cli::ensure_primary_poi(&mut compiled.model);
             let mut dm = hep_combine::discrete::DiscreteModel::from_compiled(&compiled)?;
+            apply_parametric_channel_masks(&mut dm, &args.all("--mask"))?;
             if args.get("--r-min").is_some() {
                 let lo = args.number("--r-min", 0.0f64)?;
                 let poi_idx = dm.base.primary_poi()?;
@@ -1636,10 +1947,18 @@ fn limits_or_significance(args: &Args) -> Result<u8, String> {
                 sig.to_json()
             };
             let mut value = value;
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("warnings".into(), json!(compile_warnings));
+            }
             if args.flag("--provenance") {
-                let prov = build_cli_provenance(&args.command, path, args.mass(), None)?;
+                let ws_shapes = workspace_datacard_shape_files(p);
+                let prov =
+                    build_cli_provenance(&args.command, path, args.mass(), None, &ws_shapes)?;
                 if let Some(sha) = &prov.input_sha256 {
                     println!("  provenance: {} {} sha256={sha}", prov.crate_name, prov.crate_version);
+                }
+                if let Some(sf) = prov.extra.get("shape_files") {
+                    println!("  provenance shape_files: {sf}");
                 }
                 if let Some(obj) = value.as_object_mut() {
                     obj.insert(
@@ -1652,15 +1971,18 @@ fn limits_or_significance(args: &Args) -> Result<u8, String> {
             continue;
         }
 
-        let (key, mut model) = match detect_or_error_binned_json(p)? {
+        let (key, mut model, shape_files) = match detect_or_error_binned_json(p)? {
             Some(hep_combine::combine_cli::BinnedJsonKind::Pyhf) => {
                 let text = std::fs::read_to_string(p).map_err(|e| format!("{path}: {e}"))?;
-                let m = hep_combine::hs3::import_pyhf_json(&text)?;
+                let (m, warns) = hep_combine::hs3::import_pyhf_json_with_warnings(&text)?;
+                for w in &warns {
+                    eprintln!("warning: {w}");
+                }
                 let k = p
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.to_string());
-                (k, m)
+                (k, m, Vec::new())
             }
             Some(hep_combine::combine_cli::BinnedJsonKind::BinnedHs3) => {
                 let text = std::fs::read_to_string(p).map_err(|e| format!("{path}: {e}"))?;
@@ -1669,12 +1991,13 @@ fn limits_or_significance(args: &Args) -> Result<u8, String> {
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.to_string());
-                (k, m)
+                (k, m, Vec::new())
             }
             None => {
-                let (card, m) = hep_combine::load(path, args.mass(), &hep_combine::print)?;
+                let (card, m, shape_files) =
+                    load_datacard_with_shape_files(path, args.mass(), &hep_combine::print)?;
                 let k = signal_key(&card, &m, path);
-                (k, m)
+                (k, m, shape_files)
             }
         };
         apply_native_physics_and_masks(&mut model, args)?;
@@ -1730,9 +2053,13 @@ fn limits_or_significance(args: &Args) -> Result<u8, String> {
         };
         let mut value = value;
         if args.flag("--provenance") {
-            let prov = build_cli_provenance(&args.command, path, args.mass(), None)?;
+            let prov =
+                build_cli_provenance(&args.command, path, args.mass(), None, &shape_files)?;
             if let Some(sha) = &prov.input_sha256 {
                 println!("  provenance: {} {} sha256={sha}", prov.crate_name, prov.crate_version);
+            }
+            if let Some(sf) = prov.extra.get("shape_files") {
+                println!("  provenance shape_files: {sf}");
             }
             if let Some(obj) = value.as_object_mut() {
                 obj.insert(
@@ -1840,7 +2167,7 @@ fn diagnostics(args: &Args) -> Result<u8, String> {
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let opts = hep_combine::diagnostics::FitDiagnosticsOptions {
         toys: args.number("--toys", 0)?,
-        seed: 1,
+        seed: args.number("--seed", 1u64)?,
         skip_sb: args.flag("--skip-sb"),
         robust_hesse: args.flag("--robust-hesse"),
         cov_scale: 1.0,
@@ -1850,9 +2177,9 @@ fn diagnostics(args: &Args) -> Result<u8, String> {
         init_from_bonly: args.flag("--init-from-bonly"),
     };
     let diag = hep_combine::diagnostics::fit_diagnostics_options(&model, &opts, &hep_combine::print)?;
-    if let (Some(fs), Some(lo95), Some(hi95)) = (&diag.fit_s, diag.r_err_95_lo, diag.r_err_95_hi) {
+    if let (Some(fs), Some(lo68), Some(hi68)) = (&diag.fit_s, diag.r_err_68_lo, diag.r_err_68_hi) {
         let r_hat = fs.result.point[model.primary_poi()];
-        if let (Some(lo68), Some(hi68)) = (diag.r_err_68_lo, diag.r_err_68_hi) {
+        if let (Some(lo95), Some(hi95)) = (diag.r_err_95_lo, diag.r_err_95_hi) {
             println!(
                 "{} = {}  -{}/+{} (68% CL),  -{}/+{} (95% CL)",
                 model.poi,
@@ -1861,6 +2188,14 @@ fn diagnostics(args: &Args) -> Result<u8, String> {
                 hep_combine::pyfmt::g(hi68, 6),
                 hep_combine::pyfmt::g(lo95, 6),
                 hep_combine::pyfmt::g(hi95, 6),
+            );
+        } else {
+            println!(
+                "{} = {}  -{}/+{} (68% CL)",
+                model.poi,
+                hep_combine::pyfmt::g(r_hat, 6),
+                hep_combine::pyfmt::g(lo68, 6),
+                hep_combine::pyfmt::g(hi68, 6),
             );
         }
     }
@@ -1994,9 +2329,10 @@ fn combine_cards_cmd(args: &Args) -> Result<u8, String> {
     Ok(0)
 }
 
-/// `hep-combine breakdown <card> [--groups g1,g2,...] [--mass M] [--json FILE]`
+/// `hep-combine breakdown <card> [--groups g1,g2,...] [--abcd-spec FILE] [--unfold-pois LIST] [--mass M] [--json FILE]`
 fn breakdown_cmd(args: &Args) -> Result<u8, String> {
-    let (_, model) = hep_combine::load(args.card(), args.mass(), &hep_combine::print)?;
+    let (_, mut model) = hep_combine::load(args.card(), args.mass(), &hep_combine::print)?;
+    apply_native_physics_and_masks(&mut model, args)?;
     let groups = split_csv_options(&args.all("--groups"))?;
     let bd = hep_combine::snapshot::breakdown(&model, &groups, &hep_combine::print)?;
     println!("\n{}", bd.table());
@@ -2007,9 +2343,10 @@ fn breakdown_cmd(args: &Args) -> Result<u8, String> {
     Ok(0)
 }
 
-/// `hep-combine fast-scan <card> [--points 51] [--n-sigma 3] [--match PAT] [--exclude PAT] [--fix p=v] [--mass M] [--json FILE]`
+/// `hep-combine fast-scan <card> [--points 51] [--n-sigma 3] [--match PAT] [--exclude PAT] [--fix p=v] [--abcd-spec FILE] [--unfold-pois LIST] [--mass M] [--json FILE]`
 fn fast_scan_cmd(args: &Args) -> Result<u8, String> {
-    let (_, model) = hep_combine::load(args.card(), args.mass(), &hep_combine::print)?;
+    let (_, mut model) = hep_combine::load(args.card(), args.mass(), &hep_combine::print)?;
+    apply_native_physics_and_masks(&mut model, args)?;
     let mut reference = model.initial.clone();
     for item in args.all("--fix") {
         let (n, v) = item
@@ -2042,10 +2379,11 @@ fn fast_scan_cmd(args: &Args) -> Result<u8, String> {
     Ok(0)
 }
 
-/// `hep-combine postfit-shapes <card> --out shapes.root [--toys N] [--covariance] [--freeze p1,p2] [--json summary.json] [--mass M]`
+/// `hep-combine postfit-shapes <card> --out shapes.root [--toys N] [--covariance] [--freeze p1,p2] [--abcd-spec FILE] [--unfold-pois LIST] [--json summary.json] [--mass M]`
 fn postfit_shapes_cmd(args: &Args) -> Result<u8, String> {
-    let (_, model, bin_edges) =
+    let (_, mut model, bin_edges) =
         hep_combine::postfit_shapes::load_with_bin_edges(args.card(), args.mass(), &hep_combine::print)?;
+    apply_native_physics_and_masks(&mut model, args)?;
     let out = args.get("--out").expect("checked");
     let out_path = Path::new(out);
     if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -2088,7 +2426,8 @@ fn pulls_cmd(args: &Args) -> Result<u8, String> {
         None => None,
         Some(v) => Some(v.parse().map_err(|_| format!("--top: not a valid value: {v}"))?),
     };
-    let (_, model) = hep_combine::load(args.card(), args.mass(), &hep_combine::quiet)?;
+    let (_, mut model) = hep_combine::load(args.card(), args.mass(), &hep_combine::quiet)?;
+    apply_native_physics_and_masks_with_log(&mut model, args, &hep_combine::quiet)?;
     let diag = hep_combine::diagnostics::fit_diagnostics(&model, 0, 1, false, &hep_combine::quiet)?;
     let mut table = hep_combine::pulls::PullTable::from_diagnostics(&model, &diag, pull_def);
     table.sort_by(sort);
@@ -2373,9 +2712,10 @@ fn plot_scan_cmd(_: &Args) -> Result<u8, String> {
     Err("plot-scan: hep-combine was built without the plots feature".into())
 }
 
-/// `hep-combine gof <card> [--algo saturated|ks|ad] [--toys 200] [--seed 1] [--mass M] [--json gof.json] [--plot gof.pdf]`
+/// `hep-combine gof <card> [--algo saturated|ks|ad] [--toys 200] [--seed 1] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--mass M] [--json gof.json] [--plot gof.pdf]`
 fn gof_cmd(args: &Args) -> Result<u8, String> {
-    let model = load_binned_model(args.card(), args.mass(), &hep_combine::print)?;
+    let mut model = load_binned_model(args.card(), args.mass(), &hep_combine::print)?;
+    apply_native_physics_and_masks(&mut model, args)?;
     let algo_raw = args.get("--algo").unwrap_or("saturated");
     let toys: usize = args.number("--toys", 200usize)?;
     let seed: u64 = args.number("--seed", 1u64)?;
@@ -2496,7 +2836,7 @@ fn plot_limits(args: &Args) -> Result<u8, String> {
             &limits,
             out,
             xsec.as_ref(),
-            args.get("--process").unwrap_or("TChiWZ"),
+            args.get("--process").unwrap_or("generic"),
             !args.flag("--expected-only"),
             args.get("--lumi"),
             args.get("--note"),
@@ -2552,13 +2892,16 @@ fn unfold_cmd(args: &Args) -> Result<u8, String> {
         None => None,
     };
 
-    let json_payload = if let Some(deltas) = scan_deltas {
+    let (json_payload, unfold_ok) = if let Some(deltas) = scan_deltas {
         let scan = hep_combine::unfolding::scan_regularization(
             &model,
             &cfg,
             &deltas,
             &hep_combine::print,
         )?;
+        for w in &scan.warnings {
+            eprintln!("warning: {w}");
+        }
         println!("\nregularization scan ({} points):", scan.points.len());
         println!(
             "  {:>10} {:>12} {:>14} {:>14} {:>14}",
@@ -2586,6 +2929,11 @@ fn unfold_cmd(args: &Args) -> Result<u8, String> {
                 hep_combine::pyfmt::g(corner, 5)
             );
         }
+        let mut ok = scan.points.iter().any(|p| {
+            p.converged
+                && p.values.iter().all(|v| v.is_finite())
+                && p.errors.iter().all(|e| e.is_finite())
+        });
         let mut obj = scan.to_json();
         if let Some(truth) = &bias_truth {
             let mut bcfg = cfg.clone();
@@ -2593,6 +2941,12 @@ fn unfold_cmd(args: &Args) -> Result<u8, String> {
                 bcfg.delta = Some(scan.optimal_delta);
             }
             let bias = hep_combine::unfolding::bias_test(&model, &bcfg, truth, &hep_combine::print)?;
+            let bias_ok = bias.result.fit.converged
+                && bias.result.fit.nll.is_finite()
+                && bias.fitted.iter().all(|v| v.is_finite())
+                && bias.errors.iter().all(|e| e.is_finite())
+                && bias.result.covariance.iter().all(|c| c.is_finite());
+            ok = ok && bias_ok;
             println!(
                 "bias test (delta = {}): max |bias| = {:.5}, rms bias = {:.5}, max |pull| = {:.4}, chi2_bias = {:.4}",
                 bcfg.delta.map(|d| hep_combine::pyfmt::g(d, 5)).unwrap_or_else(|| "none".into()),
@@ -2605,9 +2959,14 @@ fn unfold_cmd(args: &Args) -> Result<u8, String> {
                 map.insert("bias_test".into(), bias.to_json());
             }
         }
-        obj
+        (obj, ok)
     } else if let Some(truth) = &bias_truth {
         let bias = hep_combine::unfolding::bias_test(&model, &cfg, truth, &hep_combine::print)?;
+        let ok = bias.result.fit.converged
+            && bias.result.fit.nll.is_finite()
+            && bias.fitted.iter().all(|v| v.is_finite())
+            && bias.errors.iter().all(|e| e.is_finite())
+            && bias.result.covariance.iter().all(|c| c.is_finite());
         println!("\nunfolding bias closure test:");
         println!(
             "  {:20} {:>10} {:>10} {:>10} {:>10} {:>10}",
@@ -2628,9 +2987,14 @@ fn unfold_cmd(args: &Args) -> Result<u8, String> {
             "summary: max |bias| = {:.5}, rms bias = {:.5}, max |pull| = {:.4}, chi2_bias = {:.4}",
             bias.max_abs_bias, bias.rms_bias, bias.max_abs_pull, bias.chi2_bias
         );
-        bias.to_json()
+        (bias.to_json(), ok)
     } else {
         let res = hep_combine::unfolding::unfold(&model, &cfg, &hep_combine::print)?;
+        let ok = res.fit.converged
+            && res.fit.nll.is_finite()
+            && res.values.iter().all(|v| v.is_finite())
+            && res.errors.iter().all(|e| e.is_finite())
+            && res.covariance.iter().all(|c| c.is_finite());
         println!("\nunfolded spectrum ({} bins, tau = {}):", res.poi_names.len(), hep_combine::pyfmt::g(res.tau, 5));
         println!("  {:20} {:>12} {:>12} {:>12}", "poi", "value", "error", "rho_global");
         for i in 0..res.poi_names.len() {
@@ -2643,23 +3007,29 @@ fn unfold_cmd(args: &Args) -> Result<u8, String> {
             "mean global correlation = {:.5}, max = {:.5}, data_deviance = {:.4}, reg_penalty = {:.4}",
             res.mean_global_corr, res.max_global_corr, res.data_deviance, res.reg_penalty
         );
-        res.to_json()
+        (res.to_json(), ok)
     };
 
+    if !unfold_ok {
+        eprintln!("unfold: fit did not converge or truth-POI covariance/errors are non-finite");
+    }
     if let Some(path) = args.get("--json") {
         write_json(Path::new(path), &json_payload)?;
         println!("wrote {path}");
     }
-    Ok(0)
+    Ok(if unfold_ok { 0 } else { EXIT_FIT_FAILED })
 }
 
-/// `hep-combine hybrid-limits <card> [--test-stat ...] [--mode ...] [--rule CLs|Pmu] [--toys 500] [--cl 0.95] [--expected] [--r-min X] [--r-max Y] [--seed S] [--grid-out FILE] [--from-grid FILE] [--plot FILE] [--mass M] [--json FILE]`
+/// `hep-combine hybrid-limits <card> [--test-stat ...] [--mode ...] [--rule CLs|Pmu] [--toys 500] [--cl 0.95] [--expected] [--significance] [--pvalue] [--r-min X] [--r-max Y] [--seed S] [--grid-out FILE] [--from-grid FILE] [--plot FILE] [--mass M] [--json FILE]`
 fn hybrid_limits_cmd(args: &Args) -> Result<u8, String> {
     let test_stat = hep_combine::toys::TestStatKind::parse(args.get("--test-stat").unwrap_or("LHC"))?;
     let toy_mode = parse_native_toy_mode(args.get("--mode").unwrap_or("frequentist"))?;
     let rule = hep_combine::toys::HybridRule::parse(args.get("--rule").unwrap_or("CLs"))?;
     let cl: f64 = args.number("--cl", 0.95)?;
     let want_expected = args.flag("--expected");
+    let want_significance = args.flag("--significance")
+        || matches!(test_stat, hep_combine::toys::TestStatKind::Mlz);
+    let pvalue_mode = args.flag("--pvalue");
     let quantiles: Vec<f64> = if want_expected {
         vec![0.025, 0.16, 0.5, 0.84, 0.975]
     } else {
@@ -2667,6 +3037,48 @@ fn hybrid_limits_cmd(args: &Args) -> Result<u8, String> {
     };
 
     let from_grids = split_csv_options(&args.all("--from-grid"))?;
+    if want_significance {
+        if !from_grids.is_empty() {
+            return Err(
+                "hybrid-limits: --significance / --test-stat MLZ cannot be combined with --from-grid"
+                    .into(),
+            );
+        }
+        let (_, mut model) = hep_combine::load(args.card(), args.mass(), &hep_combine::print)?;
+        apply_native_physics_and_masks(&mut model, args)?;
+        let r_min: f64 = args.number("--r-min", 0.0)?;
+        let r_max: f64 = args.number("--r-max", 20.0)?;
+        let toys_per_point: usize = args.number("--toys", 500)?;
+        let seed: u64 = args.number("--seed", 123456)?;
+        let opts = hep_combine::toys::HybridNewOptions {
+            test_stat: hep_combine::toys::TestStatKind::Mlz,
+            toy_mode,
+            rule,
+            cl,
+            toys_per_point,
+            seed,
+            r_min,
+            r_max,
+            ..hep_combine::toys::HybridNewOptions::default()
+        };
+        let sig = hep_combine::toys::hybrid_new_significance(&model, &opts)?;
+        println!("{}", sig.format_summary(pvalue_mode));
+        println!("  q0_obs = {}", hep_combine::pyfmt::g(sig.q0_obs, 6));
+        if let Some(path) = args.get("--json") {
+            let mut payload = sig.to_json();
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert(
+                    "test_stat".into(),
+                    json!(hep_combine::toys::TestStatKind::Mlz.as_str()),
+                );
+                obj.insert("toy_mode".into(), json!(toy_mode.as_str()));
+                obj.insert("seed".into(), json!(seed));
+            }
+            write_json(Path::new(path), &payload)?;
+            println!("wrote {path}");
+        }
+        return Ok(0);
+    }
     let (observed_opt, expected, grid, iterations, converged, total_toys, eff_ts) =
         if !from_grids.is_empty() {
             let mut loaded = Vec::with_capacity(from_grids.len());
@@ -2740,6 +3152,9 @@ fn hybrid_limits_cmd(args: &Args) -> Result<u8, String> {
             }
         };
 
+    if !converged {
+        eprintln!("warning: hybrid-limits: limit search did not converge");
+    }
     if let Some((observed, observed_err)) = observed_opt {
         println!(
             "HybridNew ({}, {}): observed r < {} +/- {} @ {:.1}% CL ({} grid pts, {} toys)",
@@ -2849,8 +3264,20 @@ fn feldman_cousins_cmd(args: &Args) -> Result<u8, String> {
         r_max: args.number("--r-max", 5.0)?,
     };
     let res = hep_combine::toys::feldman_cousins_1d(&model, &opts, &hep_combine::print)?;
+    for w in &res.warnings {
+        eprintln!("warning: {w}");
+    }
+    let status_tag = if res.converged {
+        ""
+    } else if res.hit_lower_scan_edge && res.hit_upper_scan_edge {
+        " [TRUNCATED AT LOWER AND UPPER SCAN EDGES]"
+    } else if res.hit_lower_scan_edge {
+        " [TRUNCATED AT LOWER SCAN EDGE]"
+    } else {
+        " [TRUNCATED AT UPPER SCAN EDGE]"
+    };
     println!(
-        "Feldman-Cousins {:.1}% CL interval on {}: [{}, {}] (+/- {}, +/- {})",
+        "Feldman-Cousins {:.1}% CL interval on {}: [{}, {}] (+/- {}, +/- {}){status_tag}",
         100.0 * res.cl,
         model.poi,
         hep_combine::pyfmt::g(res.lower, 6),
@@ -2858,6 +3285,9 @@ fn feldman_cousins_cmd(args: &Args) -> Result<u8, String> {
         hep_combine::pyfmt::g(res.lower_err, 4),
         hep_combine::pyfmt::g(res.upper_err, 4),
     );
+    if res.at_lower_boundary && !res.hit_lower_scan_edge {
+        println!("  note: lower endpoint is at physical boundary");
+    }
     if let Some(path) = args.get("--json") {
         let scan_json: Vec<Value> = res
             .scan
@@ -2873,6 +3303,11 @@ fn feldman_cousins_cmd(args: &Args) -> Result<u8, String> {
                 })
             })
             .collect();
+        let intervals_json: Vec<Value> = res
+            .intervals
+            .iter()
+            .map(|&(lo, hi)| json!([lo, hi]))
+            .collect();
         let payload = json!({
             "poi": model.poi,
             "cl": res.cl,
@@ -2882,12 +3317,17 @@ fn feldman_cousins_cmd(args: &Args) -> Result<u8, String> {
             "upper_err": res.upper_err,
             "at_lower_boundary": res.at_lower_boundary,
             "at_upper_boundary": res.at_upper_boundary,
+            "hit_lower_scan_edge": res.hit_lower_scan_edge,
+            "hit_upper_scan_edge": res.hit_upper_scan_edge,
+            "converged": res.converged,
+            "warnings": res.warnings,
+            "intervals": intervals_json,
             "scan": scan_json,
         });
         write_json(Path::new(path), &payload)?;
         println!("wrote {path}");
     }
-    Ok(0)
+    Ok(if res.converged { 0 } else { EXIT_FIT_FAILED })
 }
 
 /// Parse one [`hep_combine::toys::LeeInput`] from a JSON object supporting `(masses, q0|q0_values|z0|z_local|significance)` or `points`.
@@ -3251,16 +3691,7 @@ fn abcd_cmd(args: &Args) -> Result<u8, String> {
     apply_native_physics_and_masks(&mut model, args)?;
     apply_native_poi_bounds(&mut model, args)?;
     let spec_path = Path::new(args.get("--spec").expect("checked"));
-    let (mode_kind, summary) = match hep_combine::transfer::AbcdSpec::load(spec_path) {
-        Ok(spec) => ("abcd", hep_combine::transfer::apply_abcd(&mut model, &spec)?),
-        Err(abcd_err) => match hep_combine::transfer::TransferRegionSpec::load(spec_path) {
-            Ok(tf_spec) => (
-                "transfer",
-                hep_combine::transfer::apply_transfer_factors(&mut model, &tf_spec)?,
-            ),
-            Err(_) => return Err(abcd_err),
-        },
-    };
+    let (mode_kind, summary) = apply_abcd_or_transfer_spec(&mut model, spec_path)?;
     println!(
         "{mode_kind} wiring applied: {} bins, {} floating CR bin params, {} linked target/SR cells",
         summary.n_bins,
@@ -3268,6 +3699,16 @@ fn abcd_cmd(args: &Args) -> Result<u8, String> {
         summary.linked_cells
     );
     let res = hep_combine::fit(&model, &[], None, &hep_combine::print)?;
+    let fit_ok = res.converged
+        && res.nll.is_finite()
+        && res.values.iter().all(|v| v.is_finite())
+        && res.errors.iter().all(|e| e.is_finite());
+    if !fit_ok {
+        eprintln!(
+            "abcd: fit did not converge or parameters/errors are non-finite (converged={}, nll={}, message={})",
+            res.converged, res.nll, res.message
+        );
+    }
     println!("\nparameters:\n{}", res.table(None));
     let (postfit_bins, _) = model.expected(&res.point);
     if let Some(path) = args.get("--json") {
@@ -3293,7 +3734,7 @@ fn abcd_cmd(args: &Args) -> Result<u8, String> {
             "bin_params": summary.bin_params,
             "extra_params": summary.extra_params,
             "linked_cells": summary.linked_cells,
-            "converged": res.converged,
+            "converged": fit_ok,
             "nll": res.nll,
             "edm": res.edm,
             "parameters": parameters,
@@ -3302,7 +3743,7 @@ fn abcd_cmd(args: &Args) -> Result<u8, String> {
         write_json(Path::new(path), &payload)?;
         println!("wrote {path}");
     }
-    Ok(if res.converged { 0 } else { 2 })
+    Ok(if fit_ok { 0 } else { EXIT_FIT_FAILED })
 }
 
 /// `hep-combine batch-script --backend condor|slurm --command CMD --grid-points r1,r2,... --out DIR [--name NAME]`
@@ -3480,6 +3921,25 @@ fn inspect_workspace_cmd(args: &Args) -> Result<u8, String> {
     let graph = hep_combine::workspace::load_workspace_any(path, args.get("--ws"))?;
     let validation = hep_combine::workspace::validate_workspace(&graph);
     let summary_text = hep_combine::workspace::summarize_workspace(&graph);
+    let compile_warnings: Vec<String> = if validation.is_ok() {
+        match hep_combine::workspace::compile_workspace(
+            &graph,
+            &hep_combine::workspace::CompileOptions::default(),
+        ) {
+            Ok(compiled) => {
+                let mut ws = compiled.warnings;
+                for w in compiled.model.warnings {
+                    if !ws.contains(&w) {
+                        ws.push(w);
+                    }
+                }
+                ws
+            }
+            Err(_) => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
 
     let exported_hs3 = if let Some(out) = args.get("--export-hs3") {
         let hs3 = hep_combine::workspace::export_hs3_json(&graph)?;
@@ -3595,6 +4055,7 @@ fn inspect_workspace_cmd(args: &Args) -> Result<u8, String> {
             "data_hists": data_hists,
             "snapshots": snapshots,
             "exported_hs3": exported_hs3,
+            "warnings": compile_warnings,
             "summary": summary_text,
         });
         let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
@@ -3604,6 +4065,14 @@ fn inspect_workspace_cmd(args: &Args) -> Result<u8, String> {
         if let Err(err) = validation {
             eprintln!("warning: workspace validation note: {err}");
         }
+        for w in &compile_warnings {
+            // `compile_workspace` already prints these two warnings directly to stderr.
+            if !w.contains("has no ModelConfig; heuristically selected PDF")
+                && !w.contains("evaluates to non-finite initial NLL")
+            {
+                eprintln!("warning: {w}");
+            }
+        }
         if let Some(out) = exported_hs3 {
             println!("wrote HS3 v0.2 JSON to {out}");
         }
@@ -3611,7 +4080,7 @@ fn inspect_workspace_cmd(args: &Args) -> Result<u8, String> {
     Ok(0)
 }
 
-/// `hep-combine parametric-fit <FILE> [--ws NAME] [--data NAME] [--pois LIST] [--fix p=v] [--r-min X] [--r-max X] [--mass M] [--snapshot NAME] [--sumw2] [--strategy auto|exhaustive|coord|bnb] [--json OUT] [--plot OUT] [--channel CH] [--bins N] [--log-y]`
+/// `hep-combine parametric-fit <FILE> [--ws NAME] [--data NAME] [--pois LIST] [--fix p=v] [--r-min X] [--r-max X] [--mass M] [--snapshot NAME] [--sumw2] [--asymptotic-error] [--strategy auto|exhaustive|coord|bnb] [--json OUT] [--plot OUT] [--channel CH] [--bins N] [--log-y]`
 fn parametric_fit_cmd(args: &Args) -> Result<u8, String> {
     let path = Path::new(args.card());
     let pois_opt = if !args.all("--pois").is_empty() {
@@ -3636,6 +4105,7 @@ fn parametric_fit_cmd(args: &Args) -> Result<u8, String> {
         &compile_opts,
         &hep_combine::print,
     )?;
+    let mut all_warnings = collect_and_surface_compile_warnings(&compiled);
     hep_combine::combine_cli::ensure_primary_poi(&mut compiled.model);
     let mut dm = hep_combine::discrete::DiscreteModel::from_compiled(&compiled)?;
 
@@ -3659,13 +4129,15 @@ fn parametric_fit_cmd(args: &Args) -> Result<u8, String> {
     let fixed_cont = parse_wave3_fixes(&mut dm, &args.all("--fix"))?;
     let strategy = parse_envelope_strategy(args.get("--strategy").unwrap_or("auto"))?;
     let sumw2 = args.flag("--sumw2");
+    let asymptotic_error = args.flag("--asymptotic-error");
     let fit_opts = hep_combine::parametric::ParametricFitOptions {
         sumw2_error: sumw2,
+        asymptotic_error,
         ..hep_combine::parametric::ParametricFitOptions::default()
     };
 
     let floating_discrete = hep_combine::combine_cli::has_floating_discrete(&dm);
-    let (res, discrete_info, plot_model) = if floating_discrete {
+    let (res, discrete_info, plot_model, discrete_warnings) = if floating_discrete {
         let dres = hep_combine::discrete::fit_discrete_with(
             &dm,
             &fixed_cont,
@@ -3704,7 +4176,7 @@ fn parametric_fit_cmd(args: &Args) -> Result<u8, String> {
             "candidates_evaluated": dres.candidates_evaluated,
             "bma_weights": bma_json,
         });
-        (dres.best_fit, Some(info), mat)
+        (dres.best_fit, Some(info), mat, dres.warnings)
     } else {
         let mat = hep_combine::combine_cli::materialize_locked(&dm)?;
         let fres = hep_combine::parametric::fit_parametric_with(
@@ -3735,11 +4207,20 @@ fn parametric_fit_cmd(args: &Args) -> Result<u8, String> {
         } else {
             None
         };
-        (fres, info, mat)
+        (fres, info, mat, Vec::new())
     };
 
+    for w in discrete_warnings.iter().chain(res.warnings.iter()) {
+        if !all_warnings.contains(w) {
+            eprintln!("warning: {w}");
+            all_warnings.push(w.clone());
+        }
+    }
+
     println!("\nparameters:\n{}", res.table(None));
-    if sumw2 {
+    if asymptotic_error {
+        println!("(covariance: Huber-White / Langenbruch AsymptoticError sandwich H^-1 J H^-1)");
+    } else if sumw2 {
         println!("(covariance: RooFit SumW2Error sandwich)");
     }
 
@@ -3764,7 +4245,8 @@ fn parametric_fit_cmd(args: &Args) -> Result<u8, String> {
             "nll": res.nll,
             "edm": res.edm,
             "sumw2": sumw2,
-            "warnings": res.warnings,
+            "asymptotic_error": asymptotic_error,
+            "warnings": all_warnings,
             "fixed": fixed_map,
             "parameters": parameters,
             "covariance": covariance,
@@ -3880,7 +4362,7 @@ fn parametric_fit_cmd(args: &Args) -> Result<u8, String> {
         }
     }
 
-    Ok(if res.converged { 0 } else { 2 })
+    Ok(if res.converged { 0 } else { EXIT_FIT_FAILED })
 }
 
 /// `hep-combine envelope-scan <FILE> [--ws NAME] [--data NAME] [--poi NAME] [--min LO] [--max HI] [--points N] [--strategy auto|exhaustive|coord|bnb] [--fix p=v] [--stat-only] [--mass M] [--json OUT] [--plot OUT]`
@@ -3903,6 +4385,7 @@ fn envelope_scan_cmd(args: &Args) -> Result<u8, String> {
         &compile_opts,
         &hep_combine::print,
     )?;
+    let compile_warnings = collect_and_surface_compile_warnings(&compiled);
     hep_combine::combine_cli::ensure_primary_poi(&mut compiled.model);
     let mut dm = hep_combine::discrete::DiscreteModel::from_compiled(&compiled)?;
 
@@ -4047,7 +4530,8 @@ fn envelope_scan_cmd(args: &Args) -> Result<u8, String> {
         if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
-        std::fs::write(out_path, scan.to_json() + "\n")
+        let merged = merge_json_warnings(scan.to_json(), &compile_warnings)?;
+        std::fs::write(out_path, merged + "\n")
             .map_err(|e| format!("{json_out}: {e}"))?;
         println!("wrote {json_out}");
     }
@@ -4160,6 +4644,7 @@ fn bias_study_cmd(args: &Args) -> Result<u8, String> {
         &compile_opts,
         &hep_combine::print,
     )?;
+    let compile_warnings = collect_and_surface_compile_warnings(&compiled);
     hep_combine::combine_cli::ensure_primary_poi(&mut compiled.model);
     let mut dm = hep_combine::discrete::DiscreteModel::from_compiled(&compiled)?;
 
@@ -4204,7 +4689,8 @@ fn bias_study_cmd(args: &Args) -> Result<u8, String> {
         if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
-        std::fs::write(out_path, result.to_json() + "\n")
+        let merged = merge_json_warnings(result.to_json(), &compile_warnings)?;
+        std::fs::write(out_path, merged + "\n")
             .map_err(|e| format!("{json_out}: {e}"))?;
         println!("wrote {json_out}");
     }
@@ -4368,20 +4854,37 @@ fn detect_or_error_binned_json(
     ))
 }
 
-/// Load a binned [`hep_combine::Model`] from a datacard `.txt`, `pyhf` JSON, or binned HS3 `v0.2` JSON.
-fn load_binned_model(path: &str, mass: &str, log: &dyn Fn(&str)) -> Result<hep_combine::Model, String> {
+/// Load a binned [`hep_combine::Model`] and any opened ROOT shape files from a datacard `.txt`,
+/// `pyhf` JSON (printing pyhf import warnings to stderr), or binned HS3 `v0.2` JSON (`CLI-15`, `PHYS-13`).
+fn load_binned_model_with_shape_files(
+    path: &str,
+    mass: &str,
+    log: &dyn Fn(&str),
+) -> Result<(hep_combine::Model, Vec<PathBuf>), String> {
     let p = Path::new(path);
     match detect_or_error_binned_json(p)? {
         Some(hep_combine::combine_cli::BinnedJsonKind::Pyhf) => {
             let text = std::fs::read_to_string(p).map_err(|e| format!("{path}: {e}"))?;
-            hep_combine::hs3::import_pyhf_json(&text)
+            let (m, warns) = hep_combine::hs3::import_pyhf_json_with_warnings(&text)?;
+            for w in &warns {
+                eprintln!("warning: {w}");
+            }
+            Ok((m, Vec::new()))
         }
         Some(hep_combine::combine_cli::BinnedJsonKind::BinnedHs3) => {
             let text = std::fs::read_to_string(p).map_err(|e| format!("{path}: {e}"))?;
-            hep_combine::hs3::import_model_from_hs3_json(&text)
+            Ok((hep_combine::hs3::import_model_from_hs3_json(&text)?, Vec::new()))
         }
-        None => Ok(hep_combine::load(path, mass, log)?.1),
+        None => {
+            let (_, m, shape_files) = load_datacard_with_shape_files(path, mass, log)?;
+            Ok((m, shape_files))
+        }
     }
+}
+
+/// Load a binned [`hep_combine::Model`] from a datacard `.txt`, `pyhf` JSON, or binned HS3 `v0.2` JSON.
+fn load_binned_model(path: &str, mass: &str, log: &dyn Fn(&str)) -> Result<hep_combine::Model, String> {
+    load_binned_model_with_shape_files(path, mass, log).map(|(m, _)| m)
 }
 
 /// Parse a native GoF non-saturated algorithm (`ks` / `ad` and full names).
@@ -4513,9 +5016,10 @@ fn load_nuisance_groups_toml(
     Ok(())
 }
 
-/// `hep-combine krylov-fit <card> [--fix p=v] [--tol T] [--max-iter N] [--r-min X] [--r-max X] [--mass M] [--json OUT]`
+/// `hep-combine krylov-fit <card> [--fix p=v] [--tol T] [--max-iter N] [--r-min X] [--r-max X] [--abcd-spec FILE] [--unfold-pois LIST] [--mass M] [--json OUT]`
 fn krylov_fit_cmd(args: &Args) -> Result<u8, String> {
     let mut model = load_binned_model(args.card(), args.mass(), &hep_combine::print)?;
+    apply_native_physics_and_masks(&mut model, args)?;
     apply_native_poi_bounds(&mut model, args)?;
     let mut fixed = Vec::new();
     for item in args.all("--fix") {
@@ -4601,16 +5105,13 @@ fn krylov_fit_cmd(args: &Args) -> Result<u8, String> {
         write_json_with_dirs(Path::new(json_out), &payload)?;
         println!("wrote {json_out}");
     }
-    Ok(if res.converged { 0 } else { 2 })
+    Ok(if res.converged { 0 } else { EXIT_FIT_FAILED })
 }
 
-/// `hep-combine global-impacts <card> [--poi NAME] [--groups groups.toml] [--r-min X] [--r-max X] [--mask SPEC] [--krylov] [--mass M] [--json OUT]`
+/// `hep-combine global-impacts <card> [--poi NAME] [--groups groups.toml] [--r-min X] [--r-max X] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--krylov] [--mass M] [--json OUT]`
 fn global_impacts_cmd(args: &Args) -> Result<u8, String> {
     let mut model = load_binned_model(args.card(), args.mass(), &hep_combine::print)?;
-    for mask_spec in args.all("--mask") {
-        let pairs = hep_combine::transfer::parse_channel_masks(mask_spec)?;
-        hep_combine::transfer::apply_channel_masks(&mut model, &pairs)?;
-    }
+    apply_native_physics_and_masks(&mut model, args)?;
     if let Some(groups_file) = args.get("--groups") {
         load_nuisance_groups_toml(groups_file, &mut model)?;
     }
@@ -4750,7 +5251,7 @@ fn hs3_cmd(args: &Args) -> Result<u8, String> {
     let patch_file = args.get("--patch");
     let explicit_name = args.get("--name");
 
-    let (source_kind, model) = match detected {
+    let (source_kind, model, pyhf_import_warnings) = match detected {
         Some(hep_combine::combine_cli::BinnedJsonKind::Pyhf) => {
             let base_json =
                 std::fs::read_to_string(input_path).map_err(|e| format!("{input}: {e}"))?;
@@ -4772,7 +5273,11 @@ fn hs3_cmd(args: &Args) -> Result<u8, String> {
             } else {
                 base_json
             };
-            ("pyhf", hep_combine::hs3::import_pyhf_json(&effective_json)?)
+            let (m, warns) = hep_combine::hs3::import_pyhf_json_with_warnings(&effective_json)?;
+            for w in &warns {
+                eprintln!("warning: {w}");
+            }
+            ("pyhf", m, warns)
         }
         Some(hep_combine::combine_cli::BinnedJsonKind::BinnedHs3) => {
             if patch_file.is_some() {
@@ -4780,14 +5285,14 @@ fn hs3_cmd(args: &Args) -> Result<u8, String> {
             }
             let text =
                 std::fs::read_to_string(input_path).map_err(|e| format!("{input}: {e}"))?;
-            ("hs3", hep_combine::hs3::import_model_from_hs3_json(&text)?)
+            ("hs3", hep_combine::hs3::import_model_from_hs3_json(&text)?, Vec::new())
         }
         None => {
             if patch_file.is_some() {
                 return Err("hs3: --patch requires a pyhf JSON workspace input".into());
             }
             let (_, m) = hep_combine::load(input, args.mass(), &hep_combine::print)?;
-            ("datacard", m)
+            ("datacard", m, Vec::new())
         }
     };
 
@@ -4817,13 +5322,15 @@ fn hs3_cmd(args: &Args) -> Result<u8, String> {
         write_text_with_dirs(Path::new(hs3_out), &(hs3_json + "\n"))?;
         println!("wrote {hs3_out}");
     }
-    let mut pyhf_warnings: Vec<String> = Vec::new();
+    let mut pyhf_warnings: Vec<String> = pyhf_import_warnings;
     if let Some(pyhf_out) = args.get("--to-pyhf") {
         let exported = hep_combine::hs3::export_pyhf_json_with_warnings(&model)?;
         for w in &exported.warnings {
             eprintln!("warning: {w}");
+            if !pyhf_warnings.contains(w) {
+                pyhf_warnings.push(w.clone());
+            }
         }
-        pyhf_warnings = exported.warnings;
         write_text_with_dirs(Path::new(pyhf_out), &(exported.json + "\n"))?;
         println!("wrote {pyhf_out}");
     }
@@ -4834,7 +5341,7 @@ fn hs3_cmd(args: &Args) -> Result<u8, String> {
         let res = hep_combine::fit(&model, &[], None, &hep_combine::print)?;
         let fit_ok = res.converged && res.nll.is_finite();
         if !fit_ok {
-            exit_code = 2;
+            exit_code = EXIT_FIT_FAILED;
         }
         let poi_idx = model.primary_poi();
         let poi_val = res.point[poi_idx];
@@ -4885,6 +5392,7 @@ fn hs3_cmd(args: &Args) -> Result<u8, String> {
         payload.insert("n_params".into(), json!(model.names.len()));
         if !pyhf_warnings.is_empty() {
             payload.insert("pyhf_warnings".into(), json!(pyhf_warnings));
+            payload.insert("warnings".into(), json!(pyhf_warnings));
         }
         if let Some(fj) = fit_json {
             payload.insert("fit".into(), fj);
@@ -5017,7 +5525,7 @@ fn simplified_cmd(args: &Args) -> Result<u8, String> {
         if args.flag("--fit") {
             let res = lik.fit(None)?;
             if !res.converged || !res.nll.is_finite() {
-                exit_code = 2;
+                exit_code = EXIT_FIT_FAILED;
             }
             let r_val = res.point[lik.n_nuisances()];
             let r_err = res
@@ -5072,7 +5580,7 @@ fn simplified_cmd(args: &Args) -> Result<u8, String> {
         if args.flag("--fit") {
             let res = lik.fit(None)?;
             if !res.converged || !res.nll.is_finite() {
-                exit_code = 2;
+                exit_code = EXIT_FIT_FAILED;
             }
             let r_val = res.point[lik.n_nuisances()];
             let r_err = res
@@ -5154,7 +5662,8 @@ fn bayesian_cmd(args: &Args) -> Result<u8, String> {
         bayesian_simple, bayesian_toy_mc, markov_chain_mc, BayesianOptions, IntervalKind,
         McmcOptions, PriorKind, ProposalKind,
     };
-    let model = load_binned_model(args.card(), args.mass(), &hep_combine::print)?;
+    let mut model = load_binned_model(args.card(), args.mass(), &hep_combine::print)?;
+    apply_native_physics_and_masks(&mut model, args)?;
     let method = args.get("--method").unwrap_or("hmc").trim().to_ascii_lowercase();
     let prior = match args.get("--prior").unwrap_or("flat").trim().to_ascii_lowercase().as_str() {
         "flat" | "uniform" => PriorKind::Flat,
@@ -5299,9 +5808,10 @@ fn bayesian_cmd(args: &Args) -> Result<u8, String> {
     Ok(0)
 }
 
-/// `hep-combine ccc <card> [--group NAME=PAT] [--r-min X] [--r-max X] [--fixed-r X] [--mass M] [--json OUT]`
+/// `hep-combine ccc <card> [--group NAME=PAT] [--r-min X] [--r-max X] [--fixed-r X] [--abcd-spec FILE] [--unfold-pois LIST] [--mass M] [--json OUT]`
 fn ccc_cmd(args: &Args) -> Result<u8, String> {
-    let model = load_binned_model(args.card(), args.mass(), &hep_combine::print)?;
+    let mut model = load_binned_model(args.card(), args.mass(), &hep_combine::print)?;
+    apply_native_physics_and_masks(&mut model, args)?;
     let mut groups: Vec<(String, String)> = Vec::new();
     for raw in args.all("--group") {
         let trimmed = raw.trim();
@@ -5522,7 +6032,8 @@ fn prune_card_cmd(args: &Args) -> Result<u8, String> {
 }
 
 fn fit(args: &Args) -> Result<u8, String> {
-    let mut model = load_binned_model(args.card(), args.mass(), &hep_combine::print)?;
+    let (mut model, shape_files) =
+        load_binned_model_with_shape_files(args.card(), args.mass(), &hep_combine::print)?;
     apply_native_physics_and_masks(&mut model, args)?;
     apply_native_poi_bounds(&mut model, args)?;
     apply_native_freezes(&mut model, args)?;
@@ -5566,12 +6077,15 @@ fn fit(args: &Args) -> Result<u8, String> {
     );
     let provenance = if args.flag("--provenance") {
         let seed = (starts > 0).then_some(1u64);
-        let mut prov = build_cli_provenance("fit", args.card(), args.mass(), seed)?;
+        let mut prov = build_cli_provenance("fit", args.card(), args.mass(), seed, &shape_files)?;
         if starts > 0 {
             prov = prov.with_extra("starts", starts.to_string());
         }
         if let Some(sha) = &prov.input_sha256 {
             println!("provenance: {} {} sha256={sha}", prov.crate_name, prov.crate_version);
+        }
+        if let Some(sf) = prov.extra.get("shape_files") {
+            println!("provenance shape_files: {sf}");
         }
         Some(prov)
     } else {
@@ -5609,7 +6123,7 @@ fn fit(args: &Args) -> Result<u8, String> {
         write_json(Path::new(path), &Value::Object(out_map))?;
         println!("\nwrote {path}");
     }
-    Ok(if fit_ok { 0 } else { 2 })
+    Ok(if fit_ok { 0 } else { EXIT_FIT_FAILED })
 }
 
 fn main() -> ExitCode {
@@ -5791,5 +6305,12 @@ mod tests {
         assert!(parse_args(&argv("fit a.txt --provenance --json f.json")).is_ok());
         assert!(parse_args(&argv("limits a.txt --provenance --json l.json")).is_ok());
         assert!(parse_args(&argv("significance a.txt --provenance --json s.json")).is_ok());
+        // Wave 1B native CLI options
+        assert!(parse_args(&argv("diagnostics a.txt --out d --toys 10 --seed 42")).is_ok());
+        assert!(parse_args(&argv("parametric-fit ws.root --asymptotic-error --json out.json")).is_ok());
+        assert!(parse_args(&argv("hybrid-limits a.txt --significance --pvalue --toys 100 --seed 7 --json hs.json")).is_ok());
+        assert!(parse_args(&argv("limits a.txt --abcd-spec abcd.toml --unfold-pois r0,r1")).is_ok());
+        assert!(parse_args(&argv("fit a.txt --abcd-spec abcd.toml --unfold-pois r0,r1")).is_ok());
+        assert!(parse_args(&argv("gof a.txt --abcd-spec abcd.toml --mask SR")).is_ok());
     }
 }
