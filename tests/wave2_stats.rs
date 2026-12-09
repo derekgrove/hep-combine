@@ -355,8 +355,9 @@ lumi lnN 1.05 1.05 1.05 1.05 1.05 1.05
     let k_r2 = m2.add_parameter("r2", 1.0, (-5.0, 10.0)).unwrap();
     let k_r = m2.index("r");
     m2.constant.push(k_r);
-    for (i, (_, proc)) in m2.cells.iter().enumerate() {
-        m2.cell_yield_scale[i] = match proc.as_str() {
+    let st = m2.structure_mut();
+    for (i, (_, proc)) in st.cells.iter().enumerate() {
+        st.cell_yield_scale[i] = match proc.as_str() {
             "s1" => YieldScale::Param(k_r1),
             "s2" => YieldScale::Param(k_r2),
             _ => YieldScale::One,

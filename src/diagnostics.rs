@@ -22,7 +22,7 @@ use serde_json::{json, Map, Value};
 use statrs::distribution::{ChiSquared, ContinuousCDF};
 
 use crate::fit::{fit, FitResult, Rng};
-use crate::model::Model;
+use crate::model::{BbBinSens, Model};
 use crate::pyfmt::g;
 use crate::roots::brentq;
 
@@ -35,132 +35,43 @@ pub fn delta_nll_95() -> f64 {
         .map_or(1.9207294103470626, |c| 0.5 * c.inverse_cdf(0.95))
 }
 
-/// d(yield of cell c) / d(parameter k): cells x parameters.
-///
-/// Always differentiates `model.cell_yields` numerically (central differences with one-sided
-/// fallback at domain boundaries) so multi-POI models, physics-model `yield_exprs`, templates,
-/// formula `rateParam`s, and per-process `cell_stats` are all handled consistently.
+/// Exact analytic Jacobian `d(yield of cell c) / d(parameter k)` (`cells x parameters`),
+/// routed through [`Model`]'s shared generic-scalar yield kernel (`ARCH-02`, `INF-15`).
 pub fn jacobian(model: &Model, params: &[f64]) -> DMatrix<f64> {
-    let n_cells = model.cells.len();
-    let n_params = model.names.len();
-    let mut j = DMatrix::zeros(n_cells, n_params);
-    let base = model.cell_yields(params);
-    for k in 0..n_params {
-        let h = 1e-5 * params[k].abs().max(1.0);
-        let (mut up, mut dn) = (params.to_vec(), params.to_vec());
-        up[k] = params[k] + h;
-        dn[k] = params[k] - h;
-        let a = model.cell_yields(&up);
-        let b = model.cell_yields(&dn);
-        let a_ok = a.iter().all(|v| v.is_finite());
-        let b_ok = b.iter().all(|v| v.is_finite());
-        if a_ok && b_ok {
-            let denom = up[k] - dn[k];
-            if denom > 0.0 {
-                for c in 0..n_cells {
-                    j[(c, k)] = (a[c] - b[c]) / denom;
-                }
-            }
-        } else if a_ok {
-            let denom = up[k] - params[k];
-            if denom > 0.0 {
-                for c in 0..n_cells {
-                    j[(c, k)] = (a[c] - base[c]) / denom;
-                }
-            }
-        } else if b_ok {
-            let denom = params[k] - dn[k];
-            if denom > 0.0 {
-                for c in 0..n_cells {
-                    j[(c, k)] = (base[c] - b[c]) / denom;
-                }
-            }
-        }
-    }
-    j
+    let jac = model.sparse_yield_jacobian(params);
+    jac.effective_cell_jacobian(model, &[], None, true)
 }
 
-/// Post-fit cell yields including each cell's share of the profiled Barlow-Beeston-lite shift
-/// `nu_i(theta) + share_i(theta) * T_b(theta) * x_hat_b(theta)`.
+/// Exact analytic effective Jacobian `d(yield_i) / d(theta_k)` for linear uncertainty propagation
+/// given parameter covariance `cov`, routed through [`Model`]'s shared yield & Barlow–Beeston-lite
+/// kernel for both `GaussianBbLite` and `GammaBbLite` (`ARCH-02`, `INF-08`, `INF-15`).
 ///
-/// Differentiating this function with respect to the fitted parameters yields the exact linear
-/// propagation Jacobian `J_eff` that accounts for the theta-BB cross-covariance (matching the
-/// Schur-complement covariance and the toy resampling branch). For masked bins and frozen BB bins,
-/// `bb_profile` holds `x_b` constant independent of `n_obs[b]` and `theta`, so `dx_b / dtheta = 0`.
-fn profiled_cell_yields(model: &Model, params: &[f64]) -> Vec<f64> {
-    let nu = model.cell_yields(params);
-    if !model.bb.iter().any(|&b| b) {
-        return nu;
-    }
-    let coeffs = model.cell_coeffs(params);
-    let nu_b = model.sum_by_bin(nu.iter().copied());
-    let (x, t) = model.bb_profile(&coeffs, &nu_b);
-    (0..nu.len())
-        .map(|i| {
-            let b = model.cell_bin[i];
-            if model.bb[b] && t[b] > 0.0 {
-                let share = (model.rel_err[i] * coeffs[i] / t[b]).powi(2);
-                nu[i] + share * t[b] * x[b]
-            } else {
-                nu[i]
-            }
-        })
-        .collect()
-}
-
-/// Effective Jacobian `d(yield_i)/d(theta_k)` for linear uncertainty propagation given parameter
-/// covariance `cov`. Skips fixed/zero-variance columns (`cov[(k, k)] <= 0`) and, for post-fit
-/// yields (`!prefit`), includes the profiled Barlow-Beeston-lite response `dx_hat_b / dtheta`.
-fn effective_jacobian(
+/// Skips fixed/zero-variance columns (`cov[(k, k)] <= 0`) and, for post-fit yields (`!prefit`),
+/// includes each cell's share of the profiled Barlow–Beeston-lite shift and its exact implicit
+/// derivative `dx_hat_b / dtheta`.
+pub fn effective_jacobian(
     model: &Model,
     params: &[f64],
     cov: &DMatrix<f64>,
     prefit: bool,
 ) -> DMatrix<f64> {
-    let n_cells = model.cells.len();
     let n_params = model.names.len();
-    let mut j = DMatrix::zeros(n_cells, n_params);
-    let eval = |q: &[f64]| -> Vec<f64> {
-        if prefit {
-            model.cell_yields(q)
-        } else {
-            profiled_cell_yields(model, q)
-        }
+    let n_bins = model.bins.len();
+    let active_col: Vec<bool> = (0..n_params)
+        .map(|k| {
+            let (lo, hi) = model.bounds[k];
+            cov[(k, k)].is_finite() && cov[(k, k)] > 0.0 && lo != hi
+        })
+        .collect();
+    let jac = model.sparse_yield_jacobian(params);
+    let bb_sens: Vec<BbBinSens> = if prefit {
+        Vec::new()
+    } else {
+        (0..n_bins)
+            .map(|b| model.bb_bin_sensitivity(b, jac.nu_b[b], jac.t_b[b], false))
+            .collect()
     };
-    let base = eval(params);
-    for k in 0..n_params {
-        if !cov[(k, k)].is_finite() || cov[(k, k)] <= 0.0 {
-            continue;
-        }
-        let sigma = cov[(k, k)].sqrt();
-        let scale = params[k].abs().max(sigma);
-        let h = if scale > 0.0 { 1e-5 * scale } else { 1e-5 };
-        let (lo, hi) = model.bounds[k];
-        let (mut up, mut dn) = (params.to_vec(), params.to_vec());
-        up[k] = (params[k] + h).clamp(lo, hi);
-        dn[k] = (params[k] - h).clamp(lo, hi);
-        let a = if up[k] != params[k] { eval(&up) } else { base.clone() };
-        let b = if dn[k] != params[k] { eval(&dn) } else { base.clone() };
-        let a_ok = a.iter().all(|v| v.is_finite());
-        let b_ok = b.iter().all(|v| v.is_finite());
-        if a_ok && b_ok && up[k] > dn[k] {
-            let denom = up[k] - dn[k];
-            for c in 0..n_cells {
-                j[(c, k)] = (a[c] - b[c]) / denom;
-            }
-        } else if a_ok && up[k] > params[k] {
-            let denom = up[k] - params[k];
-            for c in 0..n_cells {
-                j[(c, k)] = (a[c] - base[c]) / denom;
-            }
-        } else if b_ok && params[k] > dn[k] {
-            let denom = params[k] - dn[k];
-            for c in 0..n_cells {
-                j[(c, k)] = (base[c] - b[c]) / denom;
-            }
-        }
-    }
-    j
+    jac.effective_cell_jacobian(model, &bb_sens, Some(&active_col), prefit)
 }
 
 /// Checked 68% Poisson (Garwood) interval of a count: `(lower_error, upper_error)`.
@@ -714,88 +625,20 @@ fn checked_variance_sqrt(var: f64, ref_scale: f64) -> Result<f64, String> {
 }
 
 /// Conditional variance $s_{x,b}^2 = \mathrm{Var}(x_b \mid \theta)$ of bin `b`'s merged
-/// Barlow–Beeston-lite parameter $x_b$ (scaled by `scale` post-fit), matching the exact local
-/// curvature $(\partial^2 L / \partial x_b^2)^{-1}$ of both [`crate::model::McStatModel::GaussianBbLite`]
-/// and [`crate::model::McStatModel::GammaBbLite`] in `src/model.rs` (`INF-08`).
+/// Barlow–Beeston-lite parameter $x_b$ (scaled by `scale` post-fit), routed through [`Model`]'s
+/// shared Barlow–Beeston-lite kernel for both [`crate::model::McStatModel::GaussianBbLite`]
+/// and [`crate::model::McStatModel::GammaBbLite`] (`ARCH-02`, `INF-08`).
 pub(crate) fn bb_conditional_variance(
     model: &Model,
     b: usize,
     nu_b: f64,
-    x_b: f64,
+    _x_b: f64,
     t_b: f64,
     prefit: bool,
     scale: f64,
 ) -> f64 {
-    if !model.bb[b] || model.bb_frozen[b].is_some() {
-        return 0.0;
-    }
-    match model.mc_stat_model {
-        crate::model::McStatModel::GaussianBbLite => {
-            if prefit {
-                1.0
-            } else if model.channel_mask[b] {
-                scale
-            } else {
-                if model.n_obs[b] == 0.0 && t_b > 0.0 {
-                    let (lo, hi) = model.bb_effective_bounds(b);
-                    let x_pin = -nu_b / t_b;
-                    let x_int = model.bb_gobs[b] - t_b;
-                    if x_pin > x_int && x_pin >= lo && x_pin <= hi {
-                        return 0.0;
-                    }
-                }
-                let mu = (nu_b + t_b * x_b).max(1e-12);
-                scale / (1.0 + model.n_obs[b] * t_b * t_b / (mu * mu))
-            }
-        }
-        crate::model::McStatModel::GammaBbLite => {
-            if nu_b <= 0.0 || t_b <= 0.0 {
-                return 0.0;
-            }
-            let s = nu_b / t_b;
-            let m = s * s;
-            let g = model.bb_gobs[b];
-            let beta_g = 1.0 + g / s;
-            if prefit {
-                return if beta_g > 0.0 { beta_g } else { 0.0 };
-            }
-            let (lo, hi) = model.bb_effective_bounds(b);
-            let beta = 1.0 + x_b / s;
-            if beta <= 0.0 {
-                return 0.0;
-            }
-            if model.channel_mask[b] {
-                let clamped = (lo.is_finite() && g < lo) || (hi.is_finite() && g > hi);
-                if clamped || beta_g <= 0.0 {
-                    0.0
-                } else {
-                    scale * (beta * beta) / beta_g
-                }
-            } else {
-                let n = model.n_obs[b];
-                let x_free = if beta_g > 0.0 {
-                    let delta = (n - nu_b * beta_g) / (nu_b + m);
-                    s * delta + g
-                } else {
-                    let beta_free = n / (nu_b + m);
-                    s * (beta_free - 1.0)
-                };
-                let clamped =
-                    (lo.is_finite() && x_free < lo) || (hi.is_finite() && x_free > hi);
-                if clamped {
-                    return 0.0;
-                }
-                let m_obs = if beta_g > 0.0 { m * beta_g } else { 0.0 };
-                let total_obs = n + m_obs;
-                if total_obs <= 0.0 {
-                    0.0
-                } else {
-                    // Exact local curvature H_xx = (m_obs + n) / (m * beta^2) = beta_g^+ / beta^2 + n * T^2 / mu^2
-                    scale * m * beta * beta / total_obs
-                }
-            }
-        }
-    }
+    let base = model.bb_bin_sensitivity(b, nu_b, t_b, prefit).cond_var;
+    if prefit { base } else { scale * base }
 }
 
 /// Compute `Yields` together with optional correlated per-(channel, process) normalizations,
@@ -1058,36 +901,41 @@ pub(crate) fn yields_detailed(
         let gamma_drawn: Vec<usize> = if prefit { free.iter().copied().filter(|k| model.poisson.contains(k)).collect() } else { Vec::new() };
         // Post-fit, Combine's MC-statistics parameters are parameters of its fit like the others, and one normal draw
         // from the fit's covariance gives them all. Here each bin's parameter is at its best value for the other
-        // parameters, so the same draw is: its best value at the fit, plus its slope in every free parameter times that
-        // parameter's deviation (before the deviation is cut to the parameter's range, as the joint draw is cut after
-        // it is made), plus a normal deviation of its own width `s_x`. The slopes, by central differences:
+        // parameters, so the same draw is: its best value at the fit, plus its exact analytic slope in every free
+        // parameter times that parameter's deviation, plus a normal deviation of its own width `s_x` (ARCH-02 / INF-15).
         let slopes: Vec<Vec<f64>> = if prefit {
             Vec::new()
         } else {
-            free.iter()
-                .map(|&k| {
-                    let h = 1e-3 * cov[(k, k)].sqrt();
-                    let (lo, hi) = model.bounds[k];
-                    let best_at = |value: f64| {
-                        let mut q = params.to_vec();
-                        q[k] = value.clamp(lo, hi);
-                        let x = model.bb_profile(&model.cell_coeffs(&q), &model.sum_by_bin(model.cell_yields(&q).into_iter())).0;
-                        (q[k], x)
-                    };
-                    let ((a, xa), (b, xb)) = (best_at(params[k] - h), best_at(params[k] + h));
-                    (0..nb)
-                        .map(|bin| {
-                            if model.channel_mask[bin] || model.bb_frozen[bin].is_some() {
-                                0.0
-                            } else if b > a {
-                                (xb[bin] - xa[bin]) / (b - a)
-                            } else {
-                                0.0
-                            }
-                        })
-                        .collect()
-                })
-                .collect()
+            let jac = model.sparse_yield_jacobian(params);
+            let bb_sens: Vec<BbBinSens> = (0..nb)
+                .map(|b| model.bb_bin_sensitivity(b, jac.nu_b[b], jac.t_b[b], false))
+                .collect();
+            let mut free_pos = vec![None; model.names.len()];
+            for (r, &k) in free.iter().enumerate() {
+                free_pos[k] = Some(r);
+            }
+            let mut out = vec![vec![0.0; nb]; free.len()];
+            for b in 0..nb {
+                let bs = bb_sens[b];
+                if !model.bb[b] || model.channel_mask[b] || model.bb_frozen[b].is_some() {
+                    continue;
+                }
+                if bs.dx_dv != 0.0 {
+                    for &(k, dv) in &jac.bin_dv[b] {
+                        if let Some(r) = free_pos[k] {
+                            out[r][b] += bs.dx_dv * dv;
+                        }
+                    }
+                }
+                if bs.dx_dt != 0.0 {
+                    for &(k, dt) in &jac.bin_dt[b] {
+                        if let Some(r) = free_pos[k] {
+                            out[r][b] += bs.dx_dt * dt;
+                        }
+                    }
+                }
+            }
+            out
         };
         let flat_drawn: Vec<usize> = if prefit { free.iter().copied().filter(|&k| model.is_flat(k)).collect() } else { Vec::new() };
         // What a draw is made around: the fit's point, and pre-fit, for a Gaussian constraint, its observable,

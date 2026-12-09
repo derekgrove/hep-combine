@@ -748,13 +748,14 @@ fn prepare_parametric_cells(model: &mut Model, cells: &[usize]) {
     // not themselves converted to parametric yields.
     for (ti, old_sum_opt) in old_density_sums.into_iter().enumerate() {
         if let Some(old_sum) = old_sum_opt {
-            let t = &model.templates[ti];
+            let st = model.structure_mut();
+            let t = &st.templates[ti];
             let new_sum: f64 = t.h0.iter().sum();
             if old_sum > 0.0 && new_sum > 0.0 && (new_sum - old_sum).abs() > 0.0 {
                 let scale = new_sum / old_sum;
                 for &c in &t.cells {
                     if !cell_set.contains(&c) {
-                        model.rate[c] *= scale;
+                        st.rate[c] *= scale;
                     }
                 }
             }
@@ -789,15 +790,18 @@ fn prepare_parametric_cells(model: &mut Model, cells: &[usize]) {
     // Pass 3: drop and freeze stale per-process `cell_stats` attached to converted cells, and
     // recompute `bb[b]` on every touched bin.
     let mut dropped_stat_params: HashSet<usize> = HashSet::new();
-    for s in &model.cell_stats {
-        if cell_set.contains(&s.cell) {
-            dropped_stat_params.insert(s.param);
-            let nom = s.poisson.unwrap_or(0.0);
-            model.initial[s.param] = nom;
-            model.gobs[s.param] = nom;
-            if !model.constant.contains(&s.param) {
-                model.constant.push(s.param);
-            }
+    let dropped_stats: Vec<(usize, f64)> = model
+        .cell_stats
+        .iter()
+        .filter(|s| cell_set.contains(&s.cell))
+        .map(|s| (s.param, s.poisson.unwrap_or(0.0)))
+        .collect();
+    for (param, nom) in dropped_stats {
+        dropped_stat_params.insert(param);
+        model.initial[param] = nom;
+        model.gobs[param] = nom;
+        if !model.constant.contains(&param) {
+            model.constant.push(param);
         }
     }
     if !dropped_stat_params.is_empty() {

@@ -1086,26 +1086,29 @@ fn apply_interference_hh_diagrams(
     let re_int = Regex::new(&format!("^(?:{int_pat})$"))
         .map_err(|e| format!("interferenceModel: bad int regex '{int_pat}': {e}"))?;
 
-    for i in 0..model.cells.len() {
-        let proc_name = &model.cells[i].1;
-        let ch = &model.channel_of[model.cell_bin[i]];
-        if re_box.is_match(proc_name) {
-            model.cell_yield_scale[i] = s_box;
-            if verbose {
-                notes.push(format!("{ch}/{proc_name} -> kt^4 (box)"));
+    {
+        let st = model.structure_mut();
+        for i in 0..st.cells.len() {
+            let proc_name = &st.cells[i].1;
+            let ch = &st.channel_of[st.cell_bin[i]];
+            if re_box.is_match(proc_name) {
+                st.cell_yield_scale[i] = s_box;
+                if verbose {
+                    notes.push(format!("{ch}/{proc_name} -> kt^4 (box)"));
+                }
+            } else if re_tri.is_match(proc_name) {
+                st.cell_yield_scale[i] = s_tri;
+                if verbose {
+                    notes.push(format!("{ch}/{proc_name} -> kt^2*kl^2 (tri)"));
+                }
+            } else if re_int.is_match(proc_name) {
+                st.cell_yield_scale[i] = s_int;
+                if verbose {
+                    notes.push(format!("{ch}/{proc_name} -> kt^3*kl (int)"));
+                }
+            } else {
+                st.cell_yield_scale[i] = YieldScale::One;
             }
-        } else if re_tri.is_match(proc_name) {
-            model.cell_yield_scale[i] = s_tri;
-            if verbose {
-                notes.push(format!("{ch}/{proc_name} -> kt^2*kl^2 (tri)"));
-            }
-        } else if re_int.is_match(proc_name) {
-            model.cell_yield_scale[i] = s_int;
-            if verbose {
-                notes.push(format!("{ch}/{proc_name} -> kt^3*kl (int)"));
-            }
-        } else {
-            model.cell_yield_scale[i] = YieldScale::One;
         }
     }
 
@@ -1234,26 +1237,29 @@ fn apply_interference_sbi(
     let re_b = Regex::new(&format!("^(?:{b_pat})$"))
         .map_err(|e| format!("interferenceModel: bad b regex '{b_pat}': {e}"))?;
 
-    for i in 0..model.cells.len() {
-        let proc_name = &model.cells[i].1;
-        let ch = &model.channel_of[model.cell_bin[i]];
-        if re_sbi.is_match(proc_name) {
-            model.cell_yield_scale[i] = sc_sbi;
-            if verbose {
-                notes.push(format!("{ch}/{proc_name} -> sqrt({poi_name})"));
+    {
+        let st = model.structure_mut();
+        for i in 0..st.cells.len() {
+            let proc_name = &st.cells[i].1;
+            let ch = &st.channel_of[st.cell_bin[i]];
+            if re_sbi.is_match(proc_name) {
+                st.cell_yield_scale[i] = sc_sbi;
+                if verbose {
+                    notes.push(format!("{ch}/{proc_name} -> sqrt({poi_name})"));
+                }
+            } else if re_s.is_match(proc_name) {
+                st.cell_yield_scale[i] = sc_s;
+                if verbose {
+                    notes.push(format!("{ch}/{proc_name} -> {poi_name} - sqrt({poi_name})"));
+                }
+            } else if re_b.is_match(proc_name) {
+                st.cell_yield_scale[i] = sc_b;
+                if verbose {
+                    notes.push(format!("{ch}/{proc_name} -> 1 - sqrt({poi_name})"));
+                }
+            } else {
+                st.cell_yield_scale[i] = YieldScale::One;
             }
-        } else if re_s.is_match(proc_name) {
-            model.cell_yield_scale[i] = sc_s;
-            if verbose {
-                notes.push(format!("{ch}/{proc_name} -> {poi_name} - sqrt({poi_name})"));
-            }
-        } else if re_b.is_match(proc_name) {
-            model.cell_yield_scale[i] = sc_b;
-            if verbose {
-                notes.push(format!("{ch}/{proc_name} -> 1 - sqrt({poi_name})"));
-            }
-        } else {
-            model.cell_yield_scale[i] = YieldScale::One;
         }
     }
 
@@ -2344,57 +2350,60 @@ fn apply_floating_xs_higgs(
         poi_indices.push(idx);
     }
 
-    for i in 0..model.cells.len() {
-        if !model.is_signal[i] {
-            model.cell_yield_scale[i] = YieldScale::One;
-            continue;
-        }
-        let ch = &model.channel_of[model.cell_bin[i]];
-        let proc_name = &model.cells[i].1;
-        let (prod, _, _) = parse_higgs_prod_dec(ch, proc_name, "13TeV")?;
-        let target_mode: Option<&str> = match prod.as_str() {
-            "ggH" | "bbH" => mode_idx.contains_key("ggH").then_some("ggH"),
-            "qqH" => mode_idx.contains_key("qqH").then_some("qqH"),
-            "ttH" | "tHq" | "tHW" => {
-                if mode_idx.contains_key("ttH") {
-                    Some("ttH")
-                } else if tth_as_ggh {
-                    Some("ggH")
-                } else {
-                    None
+    {
+        let st = model.structure_mut();
+        for i in 0..st.cells.len() {
+            if !st.is_signal[i] {
+                st.cell_yield_scale[i] = YieldScale::One;
+                continue;
+            }
+            let ch = &st.channel_of[st.cell_bin[i]];
+            let proc_name = &st.cells[i].1;
+            let (prod, _, _) = parse_higgs_prod_dec(ch, proc_name, "13TeV")?;
+            let target_mode: Option<&str> = match prod.as_str() {
+                "ggH" | "bbH" => mode_idx.contains_key("ggH").then_some("ggH"),
+                "qqH" => mode_idx.contains_key("qqH").then_some("qqH"),
+                "ttH" | "tHq" | "tHW" => {
+                    if mode_idx.contains_key("ttH") {
+                        Some("ttH")
+                    } else if tth_as_ggh {
+                        Some("ggH")
+                    } else {
+                        None
+                    }
                 }
-            }
-            // Fixes Combine's PhysicsModel.py bug where r_WH and r_ZH were created but never wired!
-            "WH" => {
-                if mode_idx.contains_key("WH") {
-                    Some("WH")
-                } else if mode_idx.contains_key("VH") {
-                    Some("VH")
-                } else {
-                    None
+                // Fixes Combine's PhysicsModel.py bug where r_WH and r_ZH were created but never wired!
+                "WH" => {
+                    if mode_idx.contains_key("WH") {
+                        Some("WH")
+                    } else if mode_idx.contains_key("VH") {
+                        Some("VH")
+                    } else {
+                        None
+                    }
                 }
-            }
-            "ZH" | "ggZH" => {
-                if mode_idx.contains_key("ZH") {
-                    Some("ZH")
-                } else if mode_idx.contains_key("VH") {
-                    Some("VH")
-                } else {
-                    None
+                "ZH" | "ggZH" => {
+                    if mode_idx.contains_key("ZH") {
+                        Some("ZH")
+                    } else if mode_idx.contains_key("VH") {
+                        Some("VH")
+                    } else {
+                        None
+                    }
                 }
-            }
-            "VH" => mode_idx.contains_key("VH").then_some("VH"),
-            _ => None,
-        };
-        if let Some(tm) = target_mode {
-            model.cell_yield_scale[i] = YieldScale::Param(mode_idx[tm]);
-            if verbose {
-                notes.push(format!("{ch}/{proc_name} -> r_{tm}"));
-            }
-        } else {
-            model.cell_yield_scale[i] = YieldScale::One;
-            if verbose {
-                notes.push(format!("{ch}/{proc_name} -> 1"));
+                "VH" => mode_idx.contains_key("VH").then_some("VH"),
+                _ => None,
+            };
+            if let Some(tm) = target_mode {
+                st.cell_yield_scale[i] = YieldScale::Param(mode_idx[tm]);
+                if verbose {
+                    notes.push(format!("{ch}/{proc_name} -> r_{tm}"));
+                }
+            } else {
+                st.cell_yield_scale[i] = YieldScale::One;
+                if verbose {
+                    notes.push(format!("{ch}/{proc_name} -> 1"));
+                }
             }
         }
     }
@@ -2478,29 +2487,32 @@ fn apply_rvrf(model: &mut Model, options: &[String]) -> Result<PhysicsModelSumma
         added_params.push("RF".into());
     }
 
-    for i in 0..model.cells.len() {
-        if !model.is_signal[i] {
-            model.cell_yield_scale[i] = YieldScale::One;
-            continue;
-        }
-        let ch = &model.channel_of[model.cell_bin[i]];
-        let proc_name = &model.cells[i].1;
-        let (prod, _, _) = parse_higgs_prod_dec(ch, proc_name, "13TeV")?;
-        match prod.as_str() {
-            "ggH" | "ttH" | "bbH" | "tHq" | "tHW" => {
-                model.cell_yield_scale[i] = YieldScale::Param(rf_idx);
-                if verbose {
-                    notes.push(format!("{ch}/{proc_name} -> RF"));
-                }
+    {
+        let st = model.structure_mut();
+        for i in 0..st.cells.len() {
+            if !st.is_signal[i] {
+                st.cell_yield_scale[i] = YieldScale::One;
+                continue;
             }
-            "qqH" | "WH" | "ZH" | "VH" | "ggZH" => {
-                model.cell_yield_scale[i] = YieldScale::Param(rv_idx);
-                if verbose {
-                    notes.push(format!("{ch}/{proc_name} -> RV"));
+            let ch = &st.channel_of[st.cell_bin[i]];
+            let proc_name = &st.cells[i].1;
+            let (prod, _, _) = parse_higgs_prod_dec(ch, proc_name, "13TeV")?;
+            match prod.as_str() {
+                "ggH" | "ttH" | "bbH" | "tHq" | "tHW" => {
+                    st.cell_yield_scale[i] = YieldScale::Param(rf_idx);
+                    if verbose {
+                        notes.push(format!("{ch}/{proc_name} -> RF"));
+                    }
                 }
-            }
-            other => {
-                return Err(format!("rVrF: unknown production mode '{other}'"));
+                "qqH" | "WH" | "ZH" | "VH" | "ggZH" => {
+                    st.cell_yield_scale[i] = YieldScale::Param(rv_idx);
+                    if verbose {
+                        notes.push(format!("{ch}/{proc_name} -> RV"));
+                    }
+                }
+                other => {
+                    return Err(format!("rVrF: unknown production mode '{other}'"));
+                }
             }
         }
     }
@@ -2622,50 +2634,53 @@ fn apply_rwzrz(
         (None, None)
     };
 
-    for i in 0..model.cells.len() {
-        if !model.is_signal[i] {
-            model.cell_yield_scale[i] = YieldScale::One;
-            continue;
-        }
-        let ch = &model.channel_of[model.cell_bin[i]];
-        let proc_name = &model.cells[i].1;
-        let (prod, decay_opt, _) = parse_higgs_prod_dec(ch, proc_name, "13TeV")?;
-        if has_decay_tags {
-            match decay_opt.as_deref() {
-                Some("hzz") => {
-                    model.cell_yield_scale[i] = YieldScale::Param(rz_idx);
-                    if verbose {
-                        notes.push(format!("{ch}/{proc_name} -> Rhzz"));
-                    }
-                }
-                Some("hww") => {
-                    model.cell_yield_scale[i] = s_hww;
-                    if verbose {
-                        notes.push(format!("{ch}/{proc_name} -> Rhzz * Rwz"));
-                    }
-                }
-                _ => {
-                    model.cell_yield_scale[i] = s_zero;
-                    if verbose {
-                        notes.push(format!("{ch}/{proc_name} -> 0"));
-                    }
-                }
+    {
+        let st = model.structure_mut();
+        for i in 0..st.cells.len() {
+            if !st.is_signal[i] {
+                st.cell_yield_scale[i] = YieldScale::One;
+                continue;
             }
-        } else {
-            match prod.as_str() {
-                "ZH" | "ggZH" => model.cell_yield_scale[i] = YieldScale::Param(rz_idx),
-                "WH" => model.cell_yield_scale[i] = s_hww,
-                "qqH" => {
-                    model.cell_yield_scale[i] = s_vbf_opt.ok_or_else(|| {
-                        "rWZrZ: internal error resolving VBF yield scale".to_string()
-                    })?;
+            let ch = &st.channel_of[st.cell_bin[i]];
+            let proc_name = &st.cells[i].1;
+            let (prod, decay_opt, _) = parse_higgs_prod_dec(ch, proc_name, "13TeV")?;
+            if has_decay_tags {
+                match decay_opt.as_deref() {
+                    Some("hzz") => {
+                        st.cell_yield_scale[i] = YieldScale::Param(rz_idx);
+                        if verbose {
+                            notes.push(format!("{ch}/{proc_name} -> Rhzz"));
+                        }
+                    }
+                    Some("hww") => {
+                        st.cell_yield_scale[i] = s_hww;
+                        if verbose {
+                            notes.push(format!("{ch}/{proc_name} -> Rhzz * Rwz"));
+                        }
+                    }
+                    _ => {
+                        st.cell_yield_scale[i] = s_zero;
+                        if verbose {
+                            notes.push(format!("{ch}/{proc_name} -> 0"));
+                        }
+                    }
                 }
-                "VH" => {
-                    model.cell_yield_scale[i] = s_vh_opt.ok_or_else(|| {
-                        "rWZrZ: internal error resolving VH yield scale".to_string()
-                    })?;
+            } else {
+                match prod.as_str() {
+                    "ZH" | "ggZH" => st.cell_yield_scale[i] = YieldScale::Param(rz_idx),
+                    "WH" => st.cell_yield_scale[i] = s_hww,
+                    "qqH" => {
+                        st.cell_yield_scale[i] = s_vbf_opt.ok_or_else(|| {
+                            "rWZrZ: internal error resolving VBF yield scale".to_string()
+                        })?;
+                    }
+                    "VH" => {
+                        st.cell_yield_scale[i] = s_vh_opt.ok_or_else(|| {
+                            "rWZrZ: internal error resolving VH yield scale".to_string()
+                        })?;
+                    }
+                    _ => st.cell_yield_scale[i] = s_zero,
                 }
-                _ => model.cell_yield_scale[i] = s_zero,
             }
         }
     }
@@ -3795,33 +3810,36 @@ fn apply_higgs_plus_bsm(
     // - Non-SM signal processes (including plain `ggH`/`qqH`) are scaled by the BSM POI `r` (`mu_BSM`).
     // - Ordinary non-SM background processes remain unscaled (`YieldScale::One`).
     let mut bsm_scaled_cells = 0usize;
-    for i in 0..model.cells.len() {
-        let ch = &model.channel_of[model.cell_bin[i]];
-        let p = &model.cells[i].1;
-        let matches_bsm_override = bsm_re.as_ref().is_some_and(|re| re.is_match(p));
-        let is_sm = if matches_bsm_override {
-            false
-        } else if let Some(re) = &sm_re {
-            re.is_match(p)
-        } else if combine_twohiggs_names {
-            p.ends_with("_SM")
-        } else {
-            p.ends_with("_SM") || p.contains("_SM_") || p == "SMH" || p == "smH"
-        };
+    {
+        let st = model.structure_mut();
+        for i in 0..st.cells.len() {
+            let ch = &st.channel_of[st.cell_bin[i]];
+            let p = &st.cells[i].1;
+            let matches_bsm_override = bsm_re.as_ref().is_some_and(|re| re.is_match(p));
+            let is_sm = if matches_bsm_override {
+                false
+            } else if let Some(re) = &sm_re {
+                re.is_match(p)
+            } else if combine_twohiggs_names {
+                p.ends_with("_SM")
+            } else {
+                p.ends_with("_SM") || p.contains("_SM_") || p == "SMH" || p == "smH"
+            };
 
-        if is_sm {
-            model.cell_yield_scale[i] = YieldScale::Param(sm_idx);
-            if verbose {
-                notes.push(format!("{ch}/{p} -> {sm_name}"));
+            if is_sm {
+                st.cell_yield_scale[i] = YieldScale::Param(sm_idx);
+                if verbose {
+                    notes.push(format!("{ch}/{p} -> {sm_name}"));
+                }
+            } else if st.is_signal[i] || matches_bsm_override {
+                st.cell_yield_scale[i] = YieldScale::Param(bsm_idx);
+                bsm_scaled_cells += 1;
+                if verbose {
+                    notes.push(format!("{ch}/{p} -> {bsm_name}"));
+                }
+            } else {
+                st.cell_yield_scale[i] = YieldScale::One;
             }
-        } else if model.is_signal[i] || matches_bsm_override {
-            model.cell_yield_scale[i] = YieldScale::Param(bsm_idx);
-            bsm_scaled_cells += 1;
-            if verbose {
-                notes.push(format!("{ch}/{p} -> {bsm_name}"));
-            }
-        } else {
-            model.cell_yield_scale[i] = YieldScale::One;
         }
     }
 
@@ -3928,22 +3946,25 @@ fn apply_singlet_mixing(
     // Match `TwoHiggsBase.getYieldScale` (`TwoHiggsModels.py:29-37`):
     // `*_SM` processes receive SM singlet scaling even when declared as background.
     let mut bsm_scaled_cells = 0usize;
-    for i in 0..model.cells.len() {
-        let ch = &model.channel_of[model.cell_bin[i]];
-        let p = &model.cells[i].1;
-        if p.ends_with("_SM") {
-            model.cell_yield_scale[i] = sm_scale;
-            if verbose {
-                notes.push(format!("{ch}/{p} -> SM singlet scaling"));
+    {
+        let st = model.structure_mut();
+        for i in 0..st.cells.len() {
+            let ch = &st.channel_of[st.cell_bin[i]];
+            let p = &st.cells[i].1;
+            if p.ends_with("_SM") {
+                st.cell_yield_scale[i] = sm_scale;
+                if verbose {
+                    notes.push(format!("{ch}/{p} -> SM singlet scaling"));
+                }
+            } else if st.is_signal[i] {
+                st.cell_yield_scale[i] = bsm_scale;
+                bsm_scaled_cells += 1;
+                if verbose {
+                    notes.push(format!("{ch}/{p} -> BSM singlet scaling"));
+                }
+            } else {
+                st.cell_yield_scale[i] = YieldScale::One;
             }
-        } else if model.is_signal[i] {
-            model.cell_yield_scale[i] = bsm_scale;
-            bsm_scaled_cells += 1;
-            if verbose {
-                notes.push(format!("{ch}/{p} -> BSM singlet scaling"));
-            }
-        } else {
-            model.cell_yield_scale[i] = YieldScale::One;
         }
     }
     if bsm_scaled_cells == 0 {

@@ -71,8 +71,9 @@ fn build_2poi_model(card_text: &str) -> Model {
 
     let r1 = model.add_parameter("r1", 1.0, (0.0, 5.0)).unwrap();
     let r2 = model.add_parameter("r2", 1.0, (0.0, 5.0)).unwrap();
-    for (c, (_, proc_name)) in model.cells.iter().enumerate() {
-        model.cell_yield_scale[c] = match proc_name.as_str() {
+    let st = model.structure_mut();
+    for (c, (_, proc_name)) in st.cells.iter().enumerate() {
+        st.cell_yield_scale[c] = match proc_name.as_str() {
             "sig1" => YieldScale::Param(r1),
             "sig2" => YieldScale::Param(r2),
             _ => YieldScale::One,

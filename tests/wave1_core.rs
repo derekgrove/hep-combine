@@ -170,12 +170,15 @@ lumi lnN 1.05 1.05 1.05 1.05 1.05 1.05
     let k_vbf = model.add_parameter("r_VBF", 1.0, (-5.0, 20.0)).unwrap();
     let k_r = model.index("r");
     model.constant.push(k_r); // unused default r held constant
-    for (i, (_, proc)) in model.cells.iter().enumerate() {
-        model.cell_yield_scale[i] = match proc.as_str() {
-            "ggH" => YieldScale::Param(k_ggh),
-            "VBF" => YieldScale::Param(k_vbf),
-            _ => YieldScale::One,
-        };
+    {
+        let st = model.structure_mut();
+        for (i, (_, proc)) in st.cells.iter().enumerate() {
+            st.cell_yield_scale[i] = match proc.as_str() {
+                "ggH" => YieldScale::Param(k_ggh),
+                "VBF" => YieldScale::Param(k_vbf),
+                _ => YieldScale::One,
+            };
+        }
     }
     model.redefine_pois(vec![k_ggh, k_vbf]).unwrap();
     assert_eq!(model.poi, "r_ggH");
