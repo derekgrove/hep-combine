@@ -752,6 +752,15 @@ pub const COMBINE_OPTIONS: &[CombineOptionSpec] = &[
         aliases: &[],
     },
     CombineOptionSpec {
+        long: "--combine-filenames",
+        short: None,
+        kind: OptionKind::Flag,
+        value_name: "",
+        methods: &[],
+        help: "Write CMS Combine filenames (higgsCombine*.root / fitDiagnostics*.root) instead of hepCombine* / hepFitDiagnostics*",
+        aliases: &["--combineFilenames"],
+    },
+    CombineOptionSpec {
         long: "--verbose",
         short: Some("-v"),
         kind: OptionKind::Value,
@@ -1089,12 +1098,21 @@ pub const COMBINE_OPTIONS: &[CombineOptionSpec] = &[
         aliases: &[],
     },
     CombineOptionSpec {
+        long: "--runawayScan",
+        short: None,
+        kind: OptionKind::Flag,
+        value_name: "",
+        methods: &["FitDiagnostics"],
+        help: "hep-combine extension: opt-in scan for deeper autoMCStats runaway background-only minima",
+        aliases: &[],
+    },
+    CombineOptionSpec {
         long: "--noRunawayScan",
         short: None,
         kind: OptionKind::Flag,
         value_name: "",
         methods: &["FitDiagnostics"],
-        help: "hep-combine extension: disable runaway-minimum diagnostic scan",
+        help: "hep-combine extension: disable runaway-minimum diagnostic scan (already off by default)",
         aliases: &[],
     },
     // --- MultiDimFit Options ---
@@ -1242,6 +1260,15 @@ pub const COMBINE_OPTIONS: &[CombineOptionSpec] = &[
         help: "Store nll and nll0 branches in output limit TTree",
         aliases: &[],
     },
+    CombineOptionSpec {
+        long: "--saveInactivePOI",
+        short: None,
+        kind: OptionKind::BoolArg,
+        value_name: "0|1",
+        methods: &["MultiDimFit"],
+        help: "Save inactive model POI branches into the output limit TTree (0|1)",
+        aliases: &[],
+    },
     // --- GoodnessOfFit Options ---
     CombineOptionSpec {
         long: "--algorithm",
@@ -1359,6 +1386,15 @@ pub const COMBINE_OPTIONS: &[CombineOptionSpec] = &[
         value_name: "",
         methods: &["HybridNew"],
         help: "Compute toy-based discovery significance",
+        aliases: &[],
+    },
+    CombineOptionSpec {
+        long: "--lowerLimit",
+        short: None,
+        kind: OptionKind::Flag,
+        value_name: "",
+        methods: &["FeldmanCousins"],
+        help: "Report lower limit instead of upper limit in FeldmanCousins",
         aliases: &[],
     },
     // --- Bayesian / MCMC Options ---

@@ -344,7 +344,12 @@ fn combine_bayesian_simple_toymc_and_mcmc_hmc_end_to_end() {
             "flat",
         ],
     );
-    assert!(out_flat.contains("-- BayesianSimple ( flat ) --"), "{out_flat}");
+    assert!(
+        out_flat.contains(" -- BayesianSimple -- ")
+            && out_flat.contains("@ 95% credibility")
+            && out_flat.contains("Posterior summary (flat):"),
+        "{out_flat}"
+    );
     let f_flat = dir.open("hepCombine.flat.BayesianSimple.mH120.root");
     let lim_flat = column_f64(&f_flat, "limit", "limit");
     assert_eq!(lim_flat.len(), 1);
@@ -370,7 +375,12 @@ fn combine_bayesian_simple_toymc_and_mcmc_hmc_end_to_end() {
             "jeffreys",
         ],
     );
-    assert!(out_jeff.contains("-- BayesianSimple ( jeffreys ) --"), "{out_jeff}");
+    assert!(
+        out_jeff.contains(" -- BayesianSimple -- ")
+            && out_jeff.contains("@ 95% credibility")
+            && out_jeff.contains("Posterior summary (jeffreys):"),
+        "{out_jeff}"
+    );
     let lim_jeff = column_f64(
         &dir.open("hepCombine.jeff.BayesianSimple.mH120.root"),
         "limit",
@@ -430,7 +440,12 @@ fn combine_bayesian_simple_toymc_and_mcmc_hmc_end_to_end() {
             "15",
         ],
     );
-    assert!(out_mc.contains("-- BayesianToyMC ( flat ) --"), "{out_mc}");
+    assert!(
+        out_mc.contains(" -- BayesianToyMC -- ")
+            && out_mc.contains("@ 95% credibility")
+            && out_mc.contains("Posterior summary (flat):"),
+        "{out_mc}"
+    );
     let f_mc = dir.open("hepCombine.mc.BayesianToyMC.mH120.42.root");
     let lim_mc = column_f64(&f_mc, "limit", "limit")[0];
     let err_mc = column_f64(&f_mc, "limit", "limitErr")[0];
@@ -467,7 +482,12 @@ fn combine_bayesian_simple_toymc_and_mcmc_hmc_end_to_end() {
             "--saveChain",
         ],
     );
-    assert!(out_hmc.contains("-- MarkovChainMC ( preconditioned_hmc, flat ) --"), "{out_hmc}");
+    assert!(
+        out_hmc.contains(" -- MarkovChainMC -- ")
+            && out_hmc.contains("@ 95% credibility")
+            && out_hmc.contains("Posterior summary (preconditioned_hmc, flat):"),
+        "{out_hmc}"
+    );
     let f_hmc = dir.open("hepCombine.hmc.MarkovChainMC.mH120.42.root");
     let lim_hmc = column_f64(&f_hmc, "limit", "limit")[0];
     let err_hmc = column_f64(&f_hmc, "limit", "limitErr")[0];
@@ -506,7 +526,12 @@ fn combine_bayesian_simple_toymc_and_mcmc_hmc_end_to_end() {
             "7",
         ],
     );
-    assert!(out_mh.contains("-- MarkovChainMC ( metropolis_hastings, flat ) --"), "{out_mh}");
+    assert!(
+        out_mh.contains(" -- MarkovChainMC -- ")
+            && out_mh.contains("@ 95% credibility")
+            && out_mh.contains("Posterior summary (metropolis_hastings, flat):"),
+        "{out_mh}"
+    );
     let lim_mh = column_f64(
         &dir.open("hepCombine.mh.MarkovChainMC.mH120.7.root"),
         "limit",

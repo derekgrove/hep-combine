@@ -1168,8 +1168,8 @@ fn combine_feldman_cousins_and_generate_only_replay() {
     let card = dir.write("counting.txt", COUNTING_CARD);
     let card_s = card.to_str().unwrap();
 
-    // FeldmanCousins 1D belt
-    run_ok(
+    // FeldmanCousins 1D belt: Combine emits 1 upper-limit row by default and 1 lower-limit row with --lowerLimit (CLI-11)
+    let (fc_out, _) = run_ok(
         &dir,
         &[
             "combine",
@@ -1193,12 +1193,48 @@ fn combine_feldman_cousins_and_generate_only_replay() {
             card_s,
         ],
     );
+    assert!(fc_out.contains("-- FeldmanCousins++ --"), "{fc_out}");
+    assert!(fc_out.contains("Limit: r < "), "{fc_out}");
     let fc = dir.open("hepCombineFC1D.FeldmanCousins.mH120.201.root");
     let bounds = column_f64(&fc, "limit", "limit");
-    assert_eq!(bounds.len(), 2);
+    assert_eq!(bounds.len(), 1);
     assert!(
-        bounds[0] >= 0.0 && bounds[0] <= bounds[1] && bounds[1] <= 5.0,
-        "invalid FC bounds: {bounds:?}"
+        bounds[0] >= 0.0 && bounds[0] <= 5.0,
+        "invalid FC upper bound: {bounds:?}"
+    );
+
+    let (fc_lo_out, _) = run_ok(
+        &dir,
+        &[
+            "combine",
+            "-M",
+            "FeldmanCousins",
+            "--lowerLimit",
+            "--cl",
+            "0.90",
+            "-T",
+            "80",
+            "--points",
+            "7",
+            "--rMin",
+            "0",
+            "--rMax",
+            "5",
+            "--toysNoSystematics",
+            "-s",
+            "201",
+            "-n",
+            "FC1DLo",
+            card_s,
+        ],
+    );
+    assert!(fc_lo_out.contains("Limit: r > "), "{fc_lo_out}");
+    let fc_lo = dir.open("hepCombineFC1DLo.FeldmanCousins.mH120.201.root");
+    let lo_bounds = column_f64(&fc_lo, "limit", "limit");
+    assert_eq!(lo_bounds.len(), 1);
+    assert!(
+        lo_bounds[0] >= 0.0 && lo_bounds[0] <= bounds[0],
+        "invalid FC lower bound: lo={lo_bounds:?}, hi={bounds:?}"
     );
 
     // FeldmanCousins --singlePoint

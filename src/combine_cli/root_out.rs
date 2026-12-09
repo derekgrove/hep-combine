@@ -45,10 +45,12 @@ pub(super) fn active_i_toy(o: &Options) -> i32 {
     }
 }
 
-/// Result ROOT file: prefixed with `hepCombine` (distinct from official CMS Combine's `higgsCombine*.root`
-/// so R&D outputs are never confused with official collaboration files), followed by `mH` with the mass as C's
-/// `%g` writes the float, any `--keyword-value` pairs, the seed when the run has toys, a non-default seed, or
-/// `--saveToys` (`bin/combine.cpp:211`), and `quant%.3f.` when `--expectedFromGrid` is set (`bin/combine.cpp:219-220`).
+/// Result ROOT file: prefixed with `hepCombine` by default (distinct from official CMS Combine's
+/// `higgsCombine*.root` so R&D outputs are never confused with official collaboration files), or
+/// `higgsCombine` when `--combine-filenames` is passed (`TEST-07`), followed by `mH` with the mass
+/// as C's `%g` writes the float, any `--keyword-value` pairs, the seed when the run has toys, a
+/// non-default seed, or `--saveToys` (`bin/combine.cpp:211`), and `quant%.3f.` when
+/// `--expectedFromGrid` is set (`bin/combine.cpp:219-220`).
 ///
 /// Per Combine (`FitDiagnostics.cc:148-153`, `MultiDimFit.cc:1184-1189`, `EXT-40`), `--X-rtd longName`
 /// appends mass/extra tags ONLY to companion files (e.g. `hepFitDiagnostics<name>.mH<mass>.root`), never
@@ -68,26 +70,36 @@ pub(super) fn file_name(o: &Options, method: &str) -> PathBuf {
     } else {
         String::new()
     };
+    let prefix = if o.combine_filenames {
+        "higgsCombine"
+    } else {
+        "hepCombine"
+    };
     PathBuf::from(format!(
-        "hepCombine{}.{method}.mH{}.{kws}{seed}{quant}root",
+        "{prefix}{}.{method}.mH{}.{kws}{seed}{quant}root",
         o.name,
         g(o.mass as f64, 6)
     ))
 }
 
 /// Companion `hepFitDiagnostics` file stem (without `.root` / `.norms.json`), prefixed with
-/// `hepFitDiagnostics` so R&D outputs stay distinct from official Combine's `fitDiagnostics*.root`.
+/// `hepFitDiagnostics` by default (or `fitDiagnostics` with `--combine-filenames`, `TEST-07`).
 /// Appends `.mH<mass>` (and any `--keyword-value` tags) when `--X-rtd longName` is enabled
 /// (`FitDiagnostics.cc:148-153`, `EXT-40`).
 pub(super) fn fit_diagnostics_stem(o: &Options) -> String {
+    let prefix = if o.combine_filenames {
+        "fitDiagnostics"
+    } else {
+        "hepFitDiagnostics"
+    };
     if o.rtd.long_name {
         let mut kws = String::new();
         for (k, v) in &o.keyword_values {
             kws.push_str(&format!(".{k}{v}"));
         }
-        format!("hepFitDiagnostics{}.mH{}{kws}", o.name, g(o.mass as f64, 6))
+        format!("{prefix}{}.mH{}{kws}", o.name, g(o.mass as f64, 6))
     } else {
-        format!("hepFitDiagnostics{}", o.name)
+        format!("{prefix}{}", o.name)
     }
 }
 
@@ -227,12 +239,30 @@ pub(super) fn finalize_limit_tree(
 }
 
 /// Append Wave 3 discrete-index, numeric `--keyword-value`, and tracked parameter/error branches to `tree`.
+/// When `per_row_tracked` is `Some((param_rows, error_rows))`, writes the per-point profiled values/errors
+/// collected during multi-point scans (`CLI-04`) instead of replicating the global best fit.
 pub(super) fn append_wave3_extra_branches(
     tree: &mut Tree,
     o: &Options,
     dm: &DiscreteModel,
     discrete_rows: Option<&[Vec<usize>]>,
     fit_result: Option<&FitResult>,
+) -> Result<(), String> {
+    append_wave3_extra_branches_with_tracked(tree, o, dm, discrete_rows, fit_result, None)
+}
+
+/// Per-row tracked parameter values and errors `(params_per_branch, errors_per_branch)` (`CLI-04`).
+pub(super) type PerRowTracked<'a> = (&'a [Vec<f32>], &'a [Vec<f32>]);
+
+/// Variant of [`append_wave3_extra_branches`] accepting explicit per-row tracked parameter values
+/// and errors (`CLI-04`).
+pub(super) fn append_wave3_extra_branches_with_tracked(
+    tree: &mut Tree,
+    o: &Options,
+    dm: &DiscreteModel,
+    discrete_rows: Option<&[Vec<usize>]>,
+    fit_result: Option<&FitResult>,
+    per_row_tracked: Option<PerRowTracked<'_>>,
 ) -> Result<(), String> {
     let n_rows = tree.columns.first().map_or(0, |(_, c)| match c {
         Column::F64(v) => v.len(),
@@ -262,6 +292,31 @@ pub(super) fn append_wave3_extra_branches(
     let tracked_params = resolve_wave3_tracked(dm, &o.track_parameters, SelectorFlag::TrackParameters)?;
     let tracked_errors = resolve_wave3_tracked(dm, &o.track_errors, SelectorFlag::TrackErrors)?;
     if !tracked_params.is_empty() || !tracked_errors.is_empty() {
+        if let Some((param_rows, error_rows)) = per_row_tracked {
+            for (col_i, &idx) in tracked_params.iter().enumerate() {
+                let name = &dm.base.names[idx];
+                let col_name = format!("trackedParam_{name}");
+                if !tree.columns.iter().any(|(n, _)| n == &col_name) {
+                    let vals: Vec<f32> = param_rows
+                        .iter()
+                        .map(|row| row.get(col_i).copied().unwrap_or(f32::NAN))
+                        .collect();
+                    tree.columns.push((col_name, Column::F32(vals)));
+                }
+            }
+            for (col_i, &idx) in tracked_errors.iter().enumerate() {
+                let name = &dm.base.names[idx];
+                let col_name = format!("trackedError_{name}");
+                if !tree.columns.iter().any(|(n, _)| n == &col_name) {
+                    let vals: Vec<f32> = error_rows
+                        .iter()
+                        .map(|row| row.get(col_i).copied().unwrap_or(f32::NAN))
+                        .collect();
+                    tree.columns.push((col_name, Column::F32(vals)));
+                }
+            }
+            return Ok(());
+        }
         let fallback_pt;
         let fr = match fit_result {
             Some(r) => Some(r),
@@ -336,7 +391,9 @@ pub(super) fn mdf_tree(
 }
 
 /// Build a `MultiDimFit` `limit` tree from a general (1D or multi-POI) [`MultiDimResult`], emitting one
-/// `TLeafF` branch per active POI plus `deltaNLL` and optional `nll`/`nll0`.
+/// `TLeafF` branch per active POI (plus the scanned nuisance branch for `--algo impact`, `CLI-10`),
+/// `deltaNLL`, and optional constant `nll`/`nll0` matching CMS Combine v10.3.1 (`CLI-09`:
+/// `abs NLL = nll0 + nll + deltaNLL`).
 pub(super) fn mdf_tree_multi(res: &MultiDimResult, o: &Options, toy: i32) -> Tree {
     let base: Vec<(f64, f64, i32, f32)> = res
         .points
@@ -350,6 +407,20 @@ pub(super) fn mdf_tree_multi(res: &MultiDimResult, o: &Options, toy: i32) -> Tre
             Column::F32(res.points.iter().map(|pt| pt.poi_values[k] as f32).collect()),
         ));
     }
+    if let Some(imp) = &res.impact {
+        if !t.columns.iter().any(|(n, _)| n == &imp.nuisance) {
+            // Row order for `--algo impact`: row 0 = best fit (-1.0), row 1 = lo (+0.32), row 2 = hi (+0.32).
+            let canonical = [
+                imp.nuisance_fit[1] as f32,
+                imp.nuisance_fit[0] as f32,
+                imp.nuisance_fit[2] as f32,
+            ];
+            let col: Vec<f32> = (0..res.points.len())
+                .map(|i| canonical.get(i).copied().unwrap_or(imp.nuisance_fit[1] as f32))
+                .collect();
+            t.columns.push((imp.nuisance.clone(), Column::F32(col)));
+        }
+    }
     t.columns.push((
         "deltaNLL".into(),
         Column::F32(res.points.iter().map(|pt| pt.delta_nll as f32).collect()),
@@ -360,9 +431,10 @@ pub(super) fn mdf_tree_multi(res: &MultiDimResult, o: &Options, toy: i32) -> Tre
         } else {
             res.nll0
         };
+        let nll_best = (res.best_nll - nll0) as f32;
         t.columns.push((
             "nll".into(),
-            Column::F32(res.points.iter().map(|pt| (pt.nll - nll0) as f32).collect()),
+            Column::F32(vec![nll_best; res.points.len()]),
         ));
         t.columns.push((
             "nll0".into(),

@@ -598,7 +598,8 @@ fn combine_t2w_multidimfit_and_generate_only() {
     assert_eq!(column_f64(&f_gs, "limit", "r").len(), 8);
     assert!(branch_names(&f_gs, "limit").contains(&"pdfindex_ch1".to_string()));
 
-    // 4. GenerateOnly (-t 4 -s 77 --saveToys)
+    // 4. GenerateOnly (-t 4 -s 77 without --saveToys succeeds without writing non-replayable sidecar;
+    //    --saveToys on workspace inputs is explicitly refused per CLI-22)
     let dir_gen = Scratch::new("t2w-gen");
     let (gen_out, _) = run_ok(
         &dir_gen,
@@ -613,15 +614,39 @@ fn combine_t2w_multidimfit_and_generate_only() {
             "77",
             "--expectSignal",
             "1.0",
-            "--saveToys",
         ],
     );
     assert!(gen_out.contains("Generated 4 parametric toy(s)"), "{gen_out}");
     let f_gen = dir_gen.open("hepCombineTest.GenerateOnly.mH120.77.root");
     assert_eq!(column_f64(&f_gen, "limit", "iToy"), vec![1.0, 2.0, 3.0, 4.0]);
-    let toys_json = read_json(&dir_gen.path("hepCombineTest.GenerateOnly.mH120.77.root.toys.json"));
-    assert_eq!(toys_json["n_toys"].as_u64(), Some(4));
-    assert_eq!(toys_json["toys"].as_array().unwrap().len(), 4);
+    assert!(
+        !dir_gen
+            .path("hepCombineTest.GenerateOnly.mH120.77.root.toys.json")
+            .exists(),
+        "must not write non-replayable workspace .toys.json sidecar"
+    );
+
+    let dir_gen_save = Scratch::new("t2w-gen-savetoys");
+    let save_err = run_err(
+        &dir_gen_save,
+        &[
+            "combine",
+            "-M",
+            "GenerateOnly",
+            &ws,
+            "-t",
+            "4",
+            "-s",
+            "77",
+            "--expectSignal",
+            "1.0",
+            "--saveToys",
+        ],
+    );
+    assert!(
+        save_err.contains("--saveToys") && save_err.contains("not supported"),
+        "{save_err}"
+    );
 }
 
 // ============================================================================

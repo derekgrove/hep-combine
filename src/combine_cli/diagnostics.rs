@@ -9,7 +9,9 @@ use hep_root::write::{Axis, Column, Directory, Histogram, HistogramClass, Tree, 
 use rayon::prelude::*;
 
 use crate::datacard::Datacard;
-use crate::diagnostics::{self, FitDiagnosticsOptions};
+use crate::diagnostics::{
+    self, FitDiagnosticsOptions, FitEntry, NormEntry, ToyPredictions, YieldExtras, Yields,
+};
 use crate::discrete::{self, DiscreteModel, EnvelopeStrategy};
 use crate::fit::{fit, FitResult};
 use crate::model::Model;
@@ -529,6 +531,163 @@ pub fn runaway_scan(
         .map(|f| (model.names[f.0].clone(), f.1, f.2, f.3))
 }
 
+/// Internal CLI diagnostics container so `--skipBOnlyFit` never runs `fit_b` at all.
+struct CliDiagnostics {
+    bins: Vec<String>,
+    masked_bins: Vec<bool>,
+    prefit: Yields,
+    fit_b: Option<FitEntry>,
+    fit_s: Option<FitEntry>,
+    r_err_95_lo: Option<f64>,
+    r_err_95_hi: Option<f64>,
+    norm_prefit: Option<Vec<NormEntry>>,
+    norm_fit_b: Option<Vec<NormEntry>>,
+    norm_fit_s: Option<Vec<NormEntry>>,
+    predictions_per_toy: Option<ToyPredictions>,
+}
+
+/// Run `FitDiagnostics` with the background-only fit completely skipped (`--skipBOnlyFit`, CLI-12).
+fn fit_diagnostics_skip_b(
+    model: &Model,
+    o: &Options,
+    fd_opts: &FitDiagnosticsOptions,
+) -> Result<CliDiagnostics, String> {
+    if o.init_from_bonly {
+        return Err(
+            "FitDiagnostics: cannot combine --skipBOnlyFit with --initFromBonly".into(),
+        );
+    }
+    for (i, &n) in model.n_obs.iter().enumerate() {
+        diagnostics::try_garwood(n).map_err(|e| {
+            format!(
+                "fit_diagnostics: invalid observation in bin '{}': {e}",
+                model.bins[i]
+            )
+        })?;
+    }
+    let need_prefit = o.save_shapes || o.save_normalizations || o.save_predictions_per_toy;
+    let extras = YieldExtras {
+        norms: fd_opts.save_normalizations,
+        process_covariances: false,
+        toy_predictions: fd_opts.save_predictions_per_toy,
+        allow_nan_covariance: false,
+    };
+    let (prefit, norm_prefit, prefit_toys) = if need_prefit {
+        let prior = diagnostics::prior_covariance(model);
+        let detail = diagnostics::yields_detailed(
+            model,
+            &model.with_value(&model.initial, &model.poi, 1.0),
+            &prior,
+            fd_opts.toys,
+            fd_opts.seed,
+            true,
+            1.0,
+            extras,
+        )?;
+        (
+            detail.yields,
+            fd_opts.save_normalizations.then_some(detail.norms),
+            detail.toy_predictions,
+        )
+    } else {
+        (
+            Yields {
+                cells: Vec::new(),
+                bins: Vec::new(),
+                total_covariance: Vec::new(),
+            },
+            None,
+            Vec::new(),
+        )
+    };
+
+    let (fit_s, norm_fit_s, fit_s_toys) = if fd_opts.skip_sb {
+        (None, None, None)
+    } else {
+        let mut fs = fit(model, &[], None, &combine_warn_log)?;
+        if fd_opts.robust_hesse {
+            crate::robust_hesse::apply(model, &mut fs, &combine_warn_log);
+        }
+        let cov = diagnostics::full_covariance(model, &fs) * fd_opts.cov_scale;
+        let mut fs_extras = extras;
+        fs_extras.allow_nan_covariance = fd_opts.toys == 0;
+        let detail = diagnostics::yields_detailed(
+            model,
+            &fs.point,
+            &cov,
+            fd_opts.toys,
+            fd_opts.seed,
+            false,
+            fd_opts.cov_scale,
+            fs_extras,
+        )
+        .map_err(|e| {
+            if !fs.converged {
+                let msg = format!(
+                    "FitDiagnostics (fit_s): fit did not converge ({}; EDM = {}); {e}",
+                    fs.message,
+                    g(fs.edm, 4)
+                );
+                combine_warn_log(&format!("  WARNING: {msg}"));
+                msg
+            } else {
+                format!("FitDiagnostics (fit_s): {e}")
+            }
+        })?;
+        if !detail.cov_valid {
+            fs.converged = false;
+            let reason = detail
+                .cov_warning
+                .as_deref()
+                .unwrap_or("parameter covariance is non-finite (Hessian not positive definite)");
+            combine_warn_log(&format!(
+                "  WARNING: FitDiagnostics (fit_s): yield uncertainties are undefined (NaN): {reason}"
+            ));
+        }
+        let entry = FitEntry {
+            result: fs,
+            yields: detail.yields,
+        };
+        (
+            Some(entry),
+            fd_opts.save_normalizations.then_some(detail.norms),
+            Some(detail.toy_predictions),
+        )
+    };
+
+    let (r_err_95_lo, r_err_95_hi) = if let Some(fs) = &fit_s {
+        if fd_opts.do95 && fs.result.converged && !fd_opts.robust_hesse {
+            let (lo95, hi95) =
+                diagnostics::profile_poi_interval(model, &fs.result, diagnostics::delta_nll_95())?;
+            (Some(lo95), Some(hi95))
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
+    let predictions_per_toy = fd_opts.save_predictions_per_toy.then_some(ToyPredictions {
+        prefit: prefit_toys,
+        fit_b: Vec::new(),
+        fit_s: fit_s_toys,
+    });
+
+    Ok(CliDiagnostics {
+        bins: model.bins.clone(),
+        masked_bins: model.channel_mask.clone(),
+        prefit,
+        fit_b: None,
+        fit_s,
+        r_err_95_lo,
+        r_err_95_hi,
+        norm_prefit,
+        norm_fit_b: None,
+        norm_fit_s,
+        predictions_per_toy,
+    })
+}
+
 /// Binned `FitDiagnostics` / `MaxLikelihoodFit` CLI entry point.
 pub(super) fn fit_diagnostics(
     model: &Model,
@@ -543,29 +702,27 @@ pub(super) fn fit_diagnostics(
     } else {
         0
     };
-    // the second well autoMCStats can open: always looked for and reported; --deepest fits from it
-    let b_only = [(m.poi.clone(), 0.0)];
-    let local = fit(&m, &b_only, None, &crate::quiet)?;
+    // CLI-12: autoMCStats runaway-minimum scan is opt-in via `--runawayScan` (or `--deepest`),
+    // never run by default and never run when `--skipBOnlyFit` is requested.
     let mut deep_start = None;
-    let scan = if o.no_scan {
-        None
-    } else {
-        runaway_scan(&m, &b_only, &local)
-    };
-    if let Some((name, value, gain, point)) = scan {
-        println!(
-            "WARNING: a deeper background-only minimum exists: NLL lower by {} with {name} near {}.",
-            g(gain, 5),
-            g(value, 3)
-        );
-        println!(
-            "         With autoMCStats a process's MC error grows with its rate, so an inflated process can absorb the data."
-        );
-        println!(
-            "         This fit stays in the minimum it reaches from the start; Combine's fit may reach either. See --deepest."
-        );
-        if o.deepest {
-            deep_start = Some(point);
+    if (o.runaway_scan || o.deepest) && !o.no_scan && !o.skip_b && m.bb.iter().any(|&b| b) {
+        let b_only = diagnostics::background_only_fixed(&m);
+        let local = fit(&m, &b_only, None, &crate::quiet)?;
+        if let Some((name, value, gain, point)) = runaway_scan(&m, &b_only, &local) {
+            println!(
+                "WARNING: a deeper background-only minimum exists: NLL lower by {} with {name} near {}.",
+                g(gain, 5),
+                g(value, 3)
+            );
+            println!(
+                "         With autoMCStats a process's MC error grows with its rate, so an inflated process can absorb the data."
+            );
+            println!(
+                "         This fit stays in the minimum it reaches from the start; Combine's fit may reach either. See --deepest."
+            );
+            if o.deepest {
+                deep_start = Some(point);
+            }
         }
     }
     let nominal_model = m.clone();
@@ -590,17 +747,46 @@ pub(super) fn fit_diagnostics(
         save_predictions_per_toy: o.save_predictions_per_toy,
         init_from_bonly: o.init_from_bonly,
     };
-    let mut diag = diagnostics::fit_diagnostics_options(&m, &fd_opts, &combine_warn_log)?;
-    if o.deepest {
+    let mut diag = if o.skip_b {
+        fit_diagnostics_skip_b(&m, o, &fd_opts)?
+    } else {
+        let d = diagnostics::fit_diagnostics_options(&m, &fd_opts, &combine_warn_log)?;
+        CliDiagnostics {
+            bins: d.bins,
+            masked_bins: d.masked_bins,
+            prefit: d.prefit,
+            fit_b: Some(d.fit_b),
+            fit_s: d.fit_s,
+            r_err_95_lo: d.r_err_95_lo,
+            r_err_95_hi: d.r_err_95_hi,
+            norm_prefit: d.norm_prefit,
+            norm_fit_b: d.norm_fit_b,
+            norm_fit_s: d.norm_fit_s,
+            predictions_per_toy: d.predictions_per_toy,
+        }
+    };
+    if o.deepest && !o.skip_b {
         // pre-fit means the card's nominal point, wherever the fit started
-        let mut pre_opts = fd_opts.clone();
-        pre_opts.skip_sb = true;
-        pre_opts.robust_hesse = false;
-        pre_opts.do95 = false;
-        let pre = diagnostics::fit_diagnostics_options(&nominal_model, &pre_opts, &crate::quiet)?;
-        diag.prefit = pre.prefit;
+        let pre_extras = YieldExtras {
+            norms: o.save_normalizations,
+            process_covariances: false,
+            toy_predictions: false,
+            allow_nan_covariance: false,
+        };
+        let prior = diagnostics::prior_covariance(&nominal_model);
+        let pre = diagnostics::yields_detailed(
+            &nominal_model,
+            &nominal_model.with_value(&nominal_model.initial, &nominal_model.poi, 1.0),
+            &prior,
+            fd_opts.toys,
+            fd_opts.seed,
+            true,
+            1.0,
+            pre_extras,
+        )?;
+        diag.prefit = pre.yields;
         if o.save_normalizations {
-            diag.norm_prefit = pre.norm_prefit;
+            diag.norm_prefit = Some(pre.norms);
         }
     }
     let m = nominal_model;
@@ -620,23 +806,28 @@ pub(super) fn fit_diagnostics(
     } else {
         m.nll_prefit(&m.with_value(&m.initial, &m.poi, 0.0))
     };
-    let fb = &diag.fit_b.result;
+    let fb = diag.fit_b.as_ref().map(|f| &f.result);
     // A background-only fit in which nothing floats (no nuisance, or every one frozen; the bins' MC-statistics
     // parameters are not the minimiser's, unless Combine is told to minimise them itself) is no fit to Combine's
     // minimiser: its tree is that of a failed fit, with the NLL where it is, and the file has no shapes_fit_b
-    let b_unfitted = !o.skip_b && only_r_floats(&m, o, &fb.names)?;
-    if !o.skip_b && !b_unfitted {
-        check_fit_quality("FitDiagnostics (fit_b)", fb, Some(&m), false)?;
+    let b_unfitted = match fb {
+        Some(fb) => only_r_floats(&m, o, &fb.names)?,
+        None => false,
+    };
+    if let Some(fb) = fb {
+        if !b_unfitted {
+            check_fit_quality("FitDiagnostics (fit_b)", fb, Some(&m), false)?;
+        }
     }
     if let Some(fs) = &diag.fit_s {
         check_fit_quality("FitDiagnostics (fit_s)", &fs.result, Some(&m), false)?;
     }
-    let mut trees = vec![if o.skip_b {
-        unfitted_tree("tree_fit_b", &m, &nuisances, 0.0, -1.0, None)
-    } else if b_unfitted {
-        unfitted_tree("tree_fit_b", &m, &nuisances, 0.0, fb.nll - nll0, None)
-    } else {
-        fit_tree(
+    let mut trees = vec![match fb {
+        None => unfitted_tree("tree_fit_b", &m, &nuisances, 0.0, -1.0, None),
+        Some(fb) if b_unfitted => {
+            unfitted_tree("tree_fit_b", &m, &nuisances, 0.0, fb.nll - nll0, None)
+        }
+        Some(fb) => fit_tree(
             "tree_fit_b",
             &m,
             &nuisances,
@@ -644,7 +835,7 @@ pub(super) fn fit_diagnostics(
             nll0,
             (0.0, 0.0, 0.0, 0.0),
             None,
-        )
+        ),
     }];
     println!("\n --- FitDiagnostics ---");
     if diag.masked_bins.iter().any(|&masked| masked) {
@@ -719,10 +910,9 @@ pub(super) fn fit_diagnostics(
             None
         };
         // with the background-only fit skipped, Combine subtracts its unset NLL, -1
-        let ratio = if o.skip_b {
-            fs.result.nll - nll0 + 1.0
-        } else {
-            fs.result.nll - fb.nll
+        let ratio = match fb {
+            None => fs.result.nll - nll0 + 1.0,
+            Some(fb) => fs.result.nll - fb.nll,
         };
         trees.push(fit_tree(
             "tree_fit_sb",
@@ -797,9 +987,15 @@ pub(super) fn fit_diagnostics(
                 .map_err(|e| format!("{}: {e}", preds_path.display()))?;
             std::fs::write(&preds_path, text + "\n")
                 .map_err(|e| format!("{}: {e}", preds_path.display()))?;
+            let n_toy_preds = if !preds.fit_b.is_empty() {
+                preds.fit_b.len()
+            } else if let Some(fs) = &preds.fit_s {
+                fs.len()
+            } else {
+                preds.prefit.len()
+            };
             println!(
-                "Saved per-toy predictions ({} toys) to {}",
-                preds.fit_b.len(),
+                "Saved per-toy predictions ({n_toy_preds} toys) to {}",
                 preds_path.display()
             );
         }
@@ -831,11 +1027,13 @@ pub(super) fn fit_diagnostics(
                 shapes_dir(&m, &channels, &diag.prefit, o.with_uncertainties),
             ));
         }
-        if !o.skip_b && !b_unfitted {
-            dirs.push((
-                "shapes_fit_b",
-                shapes_dir(&m, &channels, &diag.fit_b.yields, o.with_uncertainties),
-            ));
+        if let Some(fb_entry) = &diag.fit_b {
+            if !b_unfitted {
+                dirs.push((
+                    "shapes_fit_b",
+                    shapes_dir(&m, &channels, &fb_entry.yields, o.with_uncertainties),
+                ));
+            }
         }
         if let Some(fs) = &diag.fit_s {
             dirs.push((
@@ -847,23 +1045,31 @@ pub(super) fn fit_diagnostics(
     // Combine's order: the directories, then the trees, the s+b fit's first
     trees.swap(0, 1);
     write(&PathBuf::from(format!("{fd_stem}.root")), dirs, trees)?;
-    let best_fit_ref = diag.fit_s.as_ref().map(|f| &f.result).unwrap_or(fb);
+    let best_fit_ref = diag.fit_s.as_ref().map(|f| &f.result).or(fb);
     let mut lim_tree = limit_tree(&rows, mh(o), o.seed);
     if o.save_nll {
         let n_rows = rows.len();
+        let best_nll_delta = best_fit_ref.map_or(-1.0, |f| f.nll - nll0);
         lim_tree.columns.push((
             "nll".into(),
-            Column::F32(vec![(best_fit_ref.nll - nll0) as f32; n_rows]),
+            Column::F32(vec![best_nll_delta as f32; n_rows]),
         ));
         lim_tree
             .columns
             .push(("nll0".into(), Column::F32(vec![nll0 as f32; n_rows])));
     }
-    lim_tree = finalize_limit_tree(lim_tree, &m, o, Some(best_fit_ref))?;
+    lim_tree = finalize_limit_tree(lim_tree, &m, o, best_fit_ref)?;
     let root_path = file_name(o, "FitDiagnostics");
     write_result(&root_path, lim_tree)?;
     if o.save_workspace {
-        save_workspace_snapshot(&root_path, card_path, &m, Some(best_fit_ref), &o.method, mh(o))?;
+        save_workspace_snapshot(
+            &root_path,
+            card_path,
+            &m,
+            best_fit_ref,
+            &o.method,
+            mh(o),
+        )?;
     }
     Ok(())
 }
@@ -874,7 +1080,11 @@ pub(super) fn wave3_fit_diagnostics(dm: &DiscreteModel, o: &Options) -> Result<(
     let poi_name = dm.base.names[poi_idx].clone();
     let floating_discrete = has_floating_discrete(dm);
     let mat_default = materialize_locked(dm)?;
-    let nll0 = mat_default.nll(&mat_default.nominal(0.0));
+    let nll0 = if o.rtd.remove_constant_zero_point {
+        0.0
+    } else {
+        mat_default.nll(&mat_default.nominal(0.0))
+    };
     let toy = active_i_toy(o);
 
     // 1. Background-only fit (POI = 0)

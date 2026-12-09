@@ -19,7 +19,8 @@ use super::diagnostics::wave3_fit_diagnostics;
 use super::limits::{wave3_asymptotic_limits, wave3_significance};
 use super::multidim::wave3_multidimfit;
 use super::options::{
-    apply_wave3_combine_options, atoi, save_workspace_snapshot, substitute_keywords, Options,
+    apply_wave3_combine_options, atoi, save_workspace_snapshot, substitute_keywords,
+    validate_wave3_options, Options,
 };
 use super::root_out::{
     active_i_toy, chains_companion_path, file_name, finalize_limit_tree, limit_tree, mass_text, mh,
@@ -259,15 +260,16 @@ pub(super) fn bayesian_simple_method(
             res = bayesian::bayesian_simple(model, &opts, &combine_warn_log)?;
         }
     }
-    println!("\n -- BayesianSimple ( {} ) --", res.prior.as_str());
+    println!("\n -- BayesianSimple -- ");
     println!(
-        "Limit: {} < {} @ {:.1}% CL",
+        "Limit: {} < {} @ {}% credibility",
         res.poi,
         g(res.upper, 6),
-        100.0 * res.cl
+        g(100.0 * res.cl, 6)
     );
     println!(
-        "Posterior summary: mean = {}, median = {}, mode = {}, std = {}",
+        "Posterior summary ({}): mean = {}, median = {}, mode = {}, std = {}",
+        res.prior.as_str(),
         g(res.posterior_mean, 6),
         g(res.posterior_median, 6),
         g(res.posterior_mode, 6),
@@ -409,13 +411,14 @@ pub(super) fn bayesian_toy_mc_method(
             return Err("BayesianToyMC: all toy datasets failed to produce a finite limit".into());
         }
         let mean_upper = sum_upper / rows.len() as f64;
-        println!("\n -- BayesianToyMC ( {} ) --", prior.as_str());
+        println!("\n -- BayesianToyMC -- ");
         println!(
-            "Toys: {} dataset(s); mean limit {} < {} @ {:.1}% CL ({} nuisance draws, {} tries)",
+            "Toys: {} dataset(s); mean limit {} < {} @ {}% credibility ({}, {} nuisance draws, {} tries)",
             rows.len(),
             model.poi,
             g(mean_upper, 6),
-            100.0 * o.cl,
+            g(100.0 * o.cl, 6),
+            prior.as_str(),
             n_draws,
             n_tries
         );
@@ -424,16 +427,17 @@ pub(super) fn bayesian_toy_mc_method(
     } else {
         let mut opts = base_opts;
         let res = run_bayesian_toy_mc_with_doubling(model, &mut opts, r_max_explicit, true)?;
-        println!("\n -- BayesianToyMC ( {} ) --", res.prior.as_str());
+        println!("\n -- BayesianToyMC -- ");
         println!(
-            "Limit: {} < {} +/- {} @ {:.1}% CL",
+            "Limit: {} < {} +/- {} @ {}% credibility",
             res.poi,
             g(res.upper, 6),
             g(res.limit_err, 5),
-            100.0 * res.cl
+            g(100.0 * res.cl, 6)
         );
         println!(
-            "Posterior summary: mean = {}, median = {}, std = {} ({} draws, {} tries)",
+            "Posterior summary ({}): mean = {}, median = {}, std = {} ({} draws, {} tries)",
+            res.prior.as_str(),
             g(res.posterior_mean, 6),
             g(res.posterior_median, 6),
             g(res.posterior_std, 6),
@@ -567,20 +571,18 @@ pub(super) fn markov_chain_mc_method(
         return Err(msg);
     }
 
+    println!("\n -- MarkovChainMC -- ");
     println!(
-        "\n -- MarkovChainMC ( {}, {} ) --",
-        res.proposal.as_str(),
-        res.prior.as_str()
-    );
-    println!(
-        "Limit: {} < {} +/- {} @ {:.1}% CL",
+        "Limit: {} < {} +/- {} @ {}% credibility",
         res.poi,
         g(res.upper, 6),
         g(res.limit_err, 5),
-        100.0 * res.cl
+        g(100.0 * res.cl, 6)
     );
     println!(
-        "Posterior summary: mean = {}, median = {}, std = {} (split-Rhat = {}, ESS = {}, accept = {:.3})",
+        "Posterior summary ({}, {}): mean = {}, median = {}, std = {} (split-Rhat = {}, ESS = {}, accept = {:.3})",
+        res.proposal.as_str(),
+        res.prior.as_str(),
         g(res.posterior_mean, 6),
         g(res.posterior_median, 6),
         g(res.posterior_std, 6),
@@ -989,14 +991,21 @@ fn compile_wave3_input(
     let ws_name = (!o.workspace_name.is_empty()).then_some(o.workspace_name.as_str());
     let mut compiled = match kind {
         InputKind::Workspace => {
+            // `load_and_compile` already forwards `compiled.warnings` to `combine_warn_log` (`WS-10`).
             workspace::load_and_compile(path, ws_name, &compile_opts, &combine_warn_log)?
         }
-        InputKind::ParametricDatacard => workspace::compile_parametric_datacard(
-            path,
-            &mass_text(o),
-            &compile_opts,
-            &combine_warn_log,
-        )?,
+        InputKind::ParametricDatacard => {
+            let compiled = workspace::compile_parametric_datacard(
+                path,
+                &mass_text(o),
+                &compile_opts,
+                &combine_warn_log,
+            )?;
+            for w in &compiled.warnings {
+                combine_warn_log(&format!("warning: {w}"));
+            }
+            compiled
+        }
         InputKind::Binned | InputKind::BinnedJson(_) => unreachable!(),
     };
     ensure_primary_poi(&mut compiled.model);
@@ -1024,6 +1033,7 @@ pub(super) fn run_wave3_combine(
             o.method
         ));
     }
+    validate_wave3_options(o)?;
     let compiled = compile_wave3_input(o, kind, unique_redefined)?;
     let mut dm = DiscreteModel::from_compiled(&compiled)?;
     apply_wave3_combine_options(&mut dm, o, unique_redefined)?;

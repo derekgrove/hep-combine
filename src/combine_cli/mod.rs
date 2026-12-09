@@ -119,7 +119,12 @@ fn combine_warn_log(msg: &str) {
                 eprintln!("combine: warning: {prev}");
             }
         });
-        eprintln!("combine: warning: {trimmed}");
+        let body = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("warning:") {
+            trimmed[8..].trim_start()
+        } else {
+            trimmed
+        };
+        eprintln!("combine: warning: {body}");
     }
 }
 
@@ -603,6 +608,12 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     for warn in &o.rtd_warnings {
         eprintln!("{warn}");
     }
+    if !o.ignored_tuning_options.is_empty() {
+        eprintln!(
+            "combine: note: ignored Combine tuning/minimizer option(s) with no effect in hep-combine (fits run to full precision): {}",
+            o.ignored_tuning_options.join(", ")
+        );
+    }
 
     // Pure grid interpolation runs (no datacard required)
     if o.card.is_empty() && grid_only_ok {
@@ -649,7 +660,13 @@ pub fn run(args: &[String]) -> Result<u8, String> {
             let text = std::fs::read_to_string(&resolved_path)
                 .map_err(|e| format!("{resolved_path}: {e}"))?;
             let model = match json_kind {
-                BinnedJsonKind::Pyhf => hs3::import_pyhf_json(&text)?,
+                BinnedJsonKind::Pyhf => {
+                    let (m, warnings) = hs3::import_pyhf_json_with_warnings(&text)?;
+                    for w in warnings {
+                        eprintln!("combine: warning (pyhf import): {w}");
+                    }
+                    m
+                }
                 BinnedJsonKind::BinnedHs3 => hs3::import_model_from_hs3_json(&text)?,
             };
             (resolved_path, snap, None, None, model)

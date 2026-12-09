@@ -15,11 +15,12 @@ use crate::roots::brentq;
 use crate::stats::{self, norm_sf};
 
 use super::options::{
-    eval_tracked, r_stranded, resolve_tracked, save_workspace_snapshot, Options, SelectorFlag,
+    eval_tracked, eval_wave3_tracked, r_stranded, resolve_tracked, resolve_wave3_tracked,
+    save_workspace_snapshot, Options, SelectorFlag,
 };
 use super::root_out::{
-    active_i_toy, append_extra_limit_branches, append_wave3_extra_branches, file_name, limit_tree,
-    mdf_tree, mdf_tree_multi, mh, write_result,
+    active_i_toy, append_extra_limit_branches, append_wave3_extra_branches_with_tracked, file_name,
+    limit_tree, mdf_tree, mdf_tree_multi, mh, write_result,
 };
 use super::wave4::{has_floating_discrete, materialize_locked};
 use super::{
@@ -107,27 +108,28 @@ fn r_interval_singles(
     }
     if downward_brackets.len() >= 2 {
         let (outer_a, outer_b) = downward_brackets[0];
-        let (near_a, near_b) = *downward_brackets.last().unwrap();
-        let mut f_root = |r: f64| p.q(r) - target;
-        let lo_outer =
-            brentq(&mut f_root, outer_a, outer_b, 1e-6, 1e-6, 100).unwrap_or(r_hat - lo_dist);
-        let lo_nearest =
-            brentq(&mut f_root, near_a, near_b, 1e-6, 1e-6, 100).unwrap_or(r_hat - lo_dist);
-        if (lo_nearest - lo_outer).abs() > 1e-4 {
-            if quirks.is_strict() {
-                quirks.emit("Q006");
-                return Ok(((r_hat - lo_nearest).max(0.0), hi_dist));
-            } else {
-                quirks.emit_with_detail(
-                    "Q006",
-                    &format!(
-                        "disjoint 68% set on {} (nearest lower crossing {}, outermost {}); reporting outermost",
-                        model.poi,
-                        g(lo_nearest, 5),
-                        g(lo_outer, 5)
-                    ),
-                );
-                return Ok(((r_hat - lo_outer).max(0.0), hi_dist));
+        if let Some(&(near_a, near_b)) = downward_brackets.last() {
+            let mut f_root = |r: f64| p.q(r) - target;
+            let lo_outer =
+                brentq(&mut f_root, outer_a, outer_b, 1e-6, 1e-6, 100).unwrap_or(r_hat - lo_dist);
+            let lo_nearest =
+                brentq(&mut f_root, near_a, near_b, 1e-6, 1e-6, 100).unwrap_or(r_hat - lo_dist);
+            if (lo_nearest - lo_outer).abs() > 1e-4 {
+                if quirks.is_strict() {
+                    quirks.emit("Q006");
+                    return Ok(((r_hat - lo_nearest).max(0.0), hi_dist));
+                } else {
+                    quirks.emit_with_detail(
+                        "Q006",
+                        &format!(
+                            "disjoint 68% set on {} (nearest lower crossing {}, outermost {}); reporting outermost",
+                            model.poi,
+                            g(lo_nearest, 5),
+                            g(lo_outer, 5)
+                        ),
+                    );
+                    return Ok(((r_hat - lo_outer).max(0.0), hi_dist));
+                }
             }
         }
     }
@@ -162,6 +164,7 @@ pub(super) fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result
         && o.mdf_parameters.is_empty()
         && !o.fast_scan
         && !o.float_other_pois
+        && !o.save_inactive_poi
         && !o.skip_initial_fit
         && !o.do95
         && o.auto_bounds_pois.is_empty()
@@ -361,6 +364,23 @@ pub(super) fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result
         }
     };
 
+    let inactive_pois: Vec<String> = if o.save_inactive_poi && !parameters.is_empty() {
+        m.pois
+            .iter()
+            .map(|&idx| m.names[idx].clone())
+            .filter(|name| !parameters.iter().any(|p| p == name))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut track_param_names: Vec<String> =
+        tracked_params.iter().map(|p| p.name(&m).to_string()).collect();
+    for ipoi in &inactive_pois {
+        if !track_param_names.iter().any(|n| n == ipoi) {
+            track_param_names.push(ipoi.clone());
+        }
+    }
+
     let mut opts = MultiDimOptions {
         algo,
         parameters,
@@ -381,7 +401,7 @@ pub(super) fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result
         auto_max_pois: o.auto_max_pois.clone(),
         fixed_point: o.fixed_point_pois.clone(),
         seed: o.seed as u64,
-        track_parameters: tracked_params.iter().map(|p| p.name(&m).to_string()).collect(),
+        track_parameters: track_param_names,
         track_errors: tracked_errors.iter().map(|p| p.name(&m).to_string()).collect(),
         ..MultiDimOptions::default()
     };
@@ -513,10 +533,49 @@ pub(super) fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result
     }
 
     let mut tree = mdf_tree_multi(&res, o, toy);
+    for ipoi in &inactive_pois {
+        if !tree.columns.iter().any(|(n, _)| n == ipoi) {
+            let fallback = m
+                .names
+                .iter()
+                .position(|n| n == ipoi)
+                .and_then(|idx| res.best_fit.point.get(idx).copied())
+                .unwrap_or(0.0);
+            let col: Vec<f32> = res
+                .points
+                .iter()
+                .map(|pt| {
+                    pt.tracked_params
+                        .iter()
+                        .find(|(n, _)| n == ipoi)
+                        .map_or(fallback, |(_, v)| *v) as f32
+                })
+                .collect();
+            tree.columns.push((ipoi.clone(), Column::F32(col)));
+        }
+    }
+    let user_param_names: Vec<String> = tracked_params
+        .iter()
+        .map(|p| p.name(&m).to_string())
+        .collect();
+    let user_error_names: Vec<String> = tracked_errors
+        .iter()
+        .map(|p| p.name(&m).to_string())
+        .collect();
     let param_rows: Vec<Vec<f32>> = if need_track {
         res.points
             .iter()
-            .map(|pt| pt.tracked_params.iter().map(|(_, v)| *v as f32).collect())
+            .map(|pt| {
+                user_param_names
+                    .iter()
+                    .map(|name| {
+                        pt.tracked_params
+                            .iter()
+                            .find(|(n, _)| n == name)
+                            .map_or(f32::NAN, |(_, v)| *v as f32)
+                    })
+                    .collect()
+            })
             .collect()
     } else {
         Vec::new()
@@ -524,7 +583,17 @@ pub(super) fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result
     let error_rows: Vec<Vec<f32>> = if need_track {
         res.points
             .iter()
-            .map(|pt| pt.tracked_errors.iter().map(|(_, e)| *e as f32).collect())
+            .map(|pt| {
+                user_error_names
+                    .iter()
+                    .map(|name| {
+                        pt.tracked_errors
+                            .iter()
+                            .find(|(n, _)| n == name)
+                            .map_or(f32::NAN, |(_, e)| *e as f32)
+                    })
+                    .collect()
+            })
             .collect()
     } else {
         Vec::new()
@@ -688,13 +757,33 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
         })
         .collect::<Result<Vec<_>, _>>()?;
 
+    let tracked_params = resolve_wave3_tracked(dm, &o.track_parameters, SelectorFlag::TrackParameters)?;
+    let tracked_errors = resolve_wave3_tracked(dm, &o.track_errors, SelectorFlag::TrackErrors)?;
+    let need_track = !tracked_params.is_empty() || !tracked_errors.is_empty();
+    let inactive_poi_indices: Vec<usize> = if o.save_inactive_poi {
+        dm.base
+            .pois
+            .iter()
+            .copied()
+            .filter(|idx| !poi_indices.contains(idx))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let need_per_row_fits = need_track || !inactive_poi_indices.is_empty();
+    let need_per_row_cov = !tracked_errors.is_empty();
+
     let floating_discrete = has_floating_discrete(dm);
     let mat_default = materialize_locked(dm)?;
-    let nll0 = mat_default.nll(&mat_default.initial);
+    let nll0 = if o.rtd.remove_constant_zero_point {
+        0.0
+    } else {
+        mat_default.nll(&mat_default.initial)
+    };
     let toy = active_i_toy(o);
 
     println!("Doing initial fit: ");
-    let (best_fit, best_nll, best_combo) = if floating_discrete {
+    let (best_fit, mut best_nll, best_combo) = if floating_discrete {
         let df = discrete::fit_discrete(dm, &[], EnvelopeStrategy::Auto, &combine_warn_log)?;
         (df.best_fit, df.penalized_nll, df.best_combo)
     } else {
@@ -709,7 +798,56 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
     let mut dnll_rows: Vec<f32> = vec![0.0];
     let mut q_rows: Vec<f32> = vec![-1.0];
     let mut combo_rows: Vec<Vec<usize>> = vec![best_combo.clone()];
-    let mut nll_rows: Vec<f32> = vec![(best_nll - nll0) as f32];
+    let mut param_rows: Vec<Vec<f32>> = Vec::new();
+    let mut error_rows: Vec<Vec<f32>> = Vec::new();
+    let mut inactive_rows: Vec<Vec<f32>> = Vec::new();
+
+    let eval_inactive = |fr: &crate::fit::FitResult| -> Vec<f32> {
+        inactive_poi_indices
+            .iter()
+            .map(|&idx| {
+                fr.point
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(dm.base.initial[idx]) as f32
+            })
+            .collect()
+    };
+    if need_track {
+        let (pv, ev) = eval_wave3_tracked(dm, &best_fit, &tracked_params, &tracked_errors);
+        param_rows.push(pv);
+        error_rows.push(ev);
+    }
+    if !inactive_poi_indices.is_empty() {
+        inactive_rows.push(eval_inactive(&best_fit));
+    }
+
+    let fit_point_for_tracking =
+        |fixed: &[(String, f64)]| -> Result<crate::fit::FitResult, String> {
+            let track_opts = ParametricFitOptions {
+                compute_covariance: need_per_row_cov,
+                ..ParametricFitOptions::default()
+            };
+            if floating_discrete {
+                let r = discrete::fit_discrete_with(
+                    dm,
+                    fixed,
+                    Some(&best_fit.point),
+                    &track_opts,
+                    EnvelopeStrategy::Auto,
+                    &crate::quiet,
+                )?;
+                Ok(r.best_fit)
+            } else {
+                parametric::fit_parametric_with(
+                    &mat_default,
+                    fixed,
+                    Some(&best_fit.point),
+                    &track_opts,
+                    &crate::quiet,
+                )
+            }
+        };
 
     println!("\n --- MultiDimFit ---");
     match algo_str {
@@ -725,14 +863,14 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
             } else {
                 active_pois.iter().map(|p| (p.clone(), 0.0)).collect()
             };
-            let (pt_nll, pt_vals, pt_combo) = if floating_discrete {
+            let (pt_nll, pt_vals, pt_combo, pt_fit) = if floating_discrete {
                 let res =
                     discrete::fit_discrete(dm, &fixed_spec, EnvelopeStrategy::Auto, &crate::quiet)?;
                 let vals: Vec<f32> = poi_indices
                     .iter()
                     .map(|&idx| res.best_fit.point[idx] as f32)
                     .collect();
-                (res.penalized_nll, vals, res.best_combo)
+                (res.penalized_nll, vals, res.best_combo, res.best_fit)
             } else {
                 let res = parametric::fit_parametric(
                     &mat_default,
@@ -744,7 +882,8 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
                     .iter()
                     .map(|&idx| res.point[idx] as f32)
                     .collect();
-                (res.nll, vals, dm.default_combo())
+                let nll = res.nll;
+                (nll, vals, dm.default_combo(), res)
             };
             let dnll = pt_nll - best_nll;
             if dnll.is_finite() && dnll < -1e-6 {
@@ -763,24 +902,31 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
             dnll_rows.push(dnll as f32);
             q_rows.push(q as f32);
             combo_rows.push(pt_combo);
-            nll_rows.push((pt_nll - nll0) as f32);
+            if need_track {
+                let (pv, ev) = eval_wave3_tracked(dm, &pt_fit, &tracked_params, &tracked_errors);
+                param_rows.push(pv);
+                error_rows.push(ev);
+            }
+            if !inactive_poi_indices.is_empty() {
+                inactive_rows.push(eval_inactive(&pt_fit));
+            }
         }
         "singles" => {
             println!("best fit parameter values and profile-likelihood uncertainties: ");
             let mut push_interval = |k: usize,
+                                     pname: &str,
                                      lo_x: f64,
                                      hi_x: f64,
                                      lo_c: Vec<usize>,
                                      hi_c: Vec<usize>,
-                                     q_abs: f32,
-                                     dnll_level: f64| {
+                                     q_abs: f32|
+             -> Result<(), String> {
                 let mut lo_row: Vec<f32> = best_poi_vals.iter().map(|&v| v as f32).collect();
                 lo_row[k] = lo_x as f32;
                 poi_rows.push(lo_row);
                 dnll_rows.push(0.0);
                 q_rows.push(-q_abs);
                 combo_rows.push(lo_c);
-                nll_rows.push((best_nll + dnll_level - nll0) as f32);
 
                 let mut hi_row: Vec<f32> = best_poi_vals.iter().map(|&v| v as f32).collect();
                 hi_row[k] = hi_x as f32;
@@ -788,7 +934,22 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
                 dnll_rows.push(0.0);
                 q_rows.push(q_abs);
                 combo_rows.push(hi_c);
-                nll_rows.push((best_nll + dnll_level - nll0) as f32);
+
+                if need_per_row_fits {
+                    for &x in &[lo_x, hi_x] {
+                        let fr = fit_point_for_tracking(&[(pname.to_string(), x)])?;
+                        if need_track {
+                            let (pv, ev) =
+                                eval_wave3_tracked(dm, &fr, &tracked_params, &tracked_errors);
+                            param_rows.push(pv);
+                            error_rows.push(ev);
+                        }
+                        if !inactive_poi_indices.is_empty() {
+                            inactive_rows.push(eval_inactive(&fr));
+                        }
+                    }
+                }
+                Ok(())
             };
             if floating_discrete {
                 let df_best = discrete::fit_discrete(dm, &[], EnvelopeStrategy::Auto, &crate::quiet)?;
@@ -804,7 +965,7 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
                     let err_lo = (best_v - lo68_x).max(0.0);
                     let err_hi = (hi68_x - best_v).max(0.0);
                     println!("   {pname} :  {best_v:+8.3}   {:+6.3}/{:+6.3} (68%)", -err_lo, err_hi);
-                    push_interval(k, lo68_x, hi68_x, lo68_c, hi68_c, 0.32, DELTA_NLL_1SIGMA);
+                    push_interval(k, pname, lo68_x, hi68_x, lo68_c, hi68_c, 0.32)?;
 
                     if o.do95 {
                         let ((lo95_x, lo95_c), (hi95_x, hi95_c)) = discrete_poi_interval(
@@ -820,7 +981,7 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
                             "   {pname} :  {best_v:+8.3}   {:+6.3}/{:+6.3} (95%)",
                             -err_lo95, err_hi95
                         );
-                        push_interval(k, lo95_x, hi95_x, lo95_c, hi95_c, 0.05, DELTA_NLL_95_1D);
+                        push_interval(k, pname, lo95_x, hi95_x, lo95_c, hi95_c, 0.05)?;
                     }
                 }
             } else {
@@ -834,13 +995,13 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
                     );
                     push_interval(
                         k,
+                        &iv.name,
                         iv.lo_68,
                         iv.hi_68,
                         def_c.clone(),
                         def_c.clone(),
                         0.32,
-                        DELTA_NLL_1SIGMA,
-                    );
+                    )?;
                     if o.do95 {
                         println!(
                             "   {} :  {:+8.3}   {:+6.3}/{:+6.3} (95%)",
@@ -851,13 +1012,13 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
                         );
                         push_interval(
                             k,
+                            &iv.name,
                             iv.lo_95,
                             iv.hi_95,
                             def_c.clone(),
                             def_c.clone(),
                             0.05,
-                            DELTA_NLL_95_1D,
-                        );
+                        )?;
                     }
                 }
             }
@@ -875,32 +1036,141 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
                 let n_pts = o.grid_points.first().copied().unwrap_or(o.points);
                 let xs = build_1d_grid_points(a, b, best_poi_vals[0], n_pts, o);
                 if floating_discrete {
-                    let scan = discrete::profile_envelope_1d(
-                        dm,
-                        pname,
-                        &xs,
-                        &[],
-                        EnvelopeStrategy::Auto,
-                        &crate::quiet,
-                    )?;
-                    let updated_best_val = scan.best_fit.best_fit.point[idx];
-                    poi_rows[0] = vec![updated_best_val as f32];
-                    combo_rows[0] = scan.best_fit.best_combo.clone();
-                    nll_rows[0] = (scan.best_fit.penalized_nll - nll0) as f32;
-                    for pt in &scan.points {
-                        let dnll = 0.5 * pt.delta_2nll;
-                        let q = 2.0 * norm_sf(pt.delta_2nll.max(0.0).sqrt());
-                        poi_rows.push(vec![pt.poi_val as f32]);
+                    if need_per_row_fits {
+                        let scan_opts = ParametricFitOptions {
+                            compute_covariance: need_per_row_cov,
+                            ..ParametricFitOptions::default()
+                        };
+                        let evals: Vec<(f64, DiscreteFitResult)> = xs
+                            .par_iter()
+                            .map(|&x| -> Result<(f64, DiscreteFitResult), String> {
+                                let r = discrete::fit_discrete_with(
+                                    dm,
+                                    &[(pname.clone(), x)],
+                                    Some(&best_fit.point),
+                                    &scan_opts,
+                                    EnvelopeStrategy::Auto,
+                                    &crate::quiet,
+                                )?;
+                                Ok((x, r))
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let mut min_nll = best_nll;
+                        for (_, r) in &evals {
+                            if r.penalized_nll.is_finite() && r.penalized_nll < min_nll {
+                                min_nll = r.penalized_nll;
+                            }
+                        }
+                        best_nll = min_nll;
+                        for (x, r) in &evals {
+                            let dnll = (r.penalized_nll - best_nll).max(0.0);
+                            let q = 2.0 * norm_sf((2.0 * dnll).sqrt());
+                            poi_rows.push(vec![*x as f32]);
+                            dnll_rows.push(dnll as f32);
+                            q_rows.push(q as f32);
+                            combo_rows.push(r.best_combo.clone());
+                            if need_track {
+                                let (pv, ev) = eval_wave3_tracked(
+                                    dm,
+                                    &r.best_fit,
+                                    &tracked_params,
+                                    &tracked_errors,
+                                );
+                                param_rows.push(pv);
+                                error_rows.push(ev);
+                            }
+                            if !inactive_poi_indices.is_empty() {
+                                inactive_rows.push(eval_inactive(&r.best_fit));
+                            }
+                        }
+                        println!(
+                            "1D discrete envelope grid on {pname}: {} points, best = {}",
+                            evals.len(),
+                            g(best_poi_vals[0], 6)
+                        );
+                    } else {
+                        let scan = discrete::profile_envelope_1d(
+                            dm,
+                            pname,
+                            &xs,
+                            &[],
+                            EnvelopeStrategy::Auto,
+                            &crate::quiet,
+                        )?;
+                        let updated_best_val = scan.best_fit.best_fit.point[idx];
+                        poi_rows[0] = vec![updated_best_val as f32];
+                        combo_rows[0] = scan.best_fit.best_combo.clone();
+                        best_nll = scan.best_fit.penalized_nll;
+                        for pt in &scan.points {
+                            let dnll = 0.5 * pt.delta_2nll;
+                            let q = 2.0 * norm_sf(pt.delta_2nll.max(0.0).sqrt());
+                            poi_rows.push(vec![pt.poi_val as f32]);
+                            dnll_rows.push(dnll as f32);
+                            q_rows.push(q as f32);
+                            combo_rows.push(pt.winning_combo.clone());
+                        }
+                        println!(
+                            "1D discrete envelope grid on {pname}: {} points, best = {} (winner: {})",
+                            scan.points.len(),
+                            g(updated_best_val, 6),
+                            scan.best_fit.best_labels.join(" / ")
+                        );
+                    }
+                } else if need_per_row_fits {
+                    let scan_opts = ParametricFitOptions {
+                        compute_covariance: need_per_row_cov,
+                        ..ParametricFitOptions::default()
+                    };
+                    let evals: Vec<(f64, crate::fit::FitResult)> = xs
+                        .par_iter()
+                        .map(|&x| -> Result<(f64, crate::fit::FitResult), String> {
+                            let r = parametric::fit_parametric_with(
+                                &mat_default,
+                                &[(pname.clone(), x)],
+                                Some(&best_fit.point),
+                                &scan_opts,
+                                &crate::quiet,
+                            )?;
+                            Ok((x, r))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let mut min_nll = best_nll;
+                    for (_, r) in &evals {
+                        if r.nll.is_finite() && r.nll < min_nll {
+                            min_nll = r.nll;
+                        }
+                    }
+                    best_nll = min_nll;
+                    let def_c = dm.default_combo();
+                    for (x, r) in &evals {
+                        let dnll = if r.nll.is_finite() {
+                            (r.nll - best_nll).max(0.0)
+                        } else {
+                            f64::NAN
+                        };
+                        let q = if dnll.is_finite() {
+                            2.0 * norm_sf((2.0 * dnll).sqrt())
+                        } else {
+                            f64::NAN
+                        };
+                        poi_rows.push(vec![*x as f32]);
                         dnll_rows.push(dnll as f32);
                         q_rows.push(q as f32);
-                        combo_rows.push(pt.winning_combo.clone());
-                        nll_rows.push((scan.best_fit.penalized_nll + dnll - nll0) as f32);
+                        combo_rows.push(def_c.clone());
+                        if need_track {
+                            let (pv, ev) =
+                                eval_wave3_tracked(dm, r, &tracked_params, &tracked_errors);
+                            param_rows.push(pv);
+                            error_rows.push(ev);
+                        }
+                        if !inactive_poi_indices.is_empty() {
+                            inactive_rows.push(eval_inactive(r));
+                        }
                     }
                     println!(
-                        "1D discrete envelope grid on {pname}: {} points, best = {} (winner: {})",
-                        scan.points.len(),
-                        g(updated_best_val, 6),
-                        scan.best_fit.best_labels.join(" / ")
+                        "1D parametric grid on {pname}: {} points, best = {}",
+                        xs.len(),
+                        g(best_poi_vals[0], 6)
                     );
                 } else {
                     let pts = parametric::profile_nll_1d_parametric(
@@ -918,7 +1188,6 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
                         dnll_rows.push(dnll as f32);
                         q_rows.push(q as f32);
                         combo_rows.push(def_c.clone());
-                        nll_rows.push((best_nll + dnll - nll0) as f32);
                     }
                     println!(
                         "1D parametric grid on {pname}: {} points, best = {}",
@@ -955,23 +1224,7 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
                         n_points: per_axis[k],
                     });
                 }
-                if !floating_discrete {
-                    let grid = parametric::multidim_grid_parametric(
-                        &mat_default,
-                        &specs,
-                        &[],
-                        &crate::quiet,
-                    )?;
-                    let def_c = dm.default_combo();
-                    for pt in &grid.points {
-                        poi_rows.push(pt.poi_values.iter().map(|&v| v as f32).collect());
-                        dnll_rows.push(pt.delta_nll as f32);
-                        q_rows.push(pt.quantile_expected as f32);
-                        combo_rows.push(def_c.clone());
-                        nll_rows.push((pt.nll - nll0) as f32);
-                    }
-                    println!("Multi-POI parametric grid: {} points", grid.points.len());
-                } else {
+                let build_cartesian_coords = || -> Vec<Vec<f64>> {
                     let mut coords: Vec<Vec<f64>> = vec![Vec::new()];
                     for spec in &specs {
                         let axis: Vec<f64> = if spec.n_points <= 1 {
@@ -995,13 +1248,83 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
                         }
                         coords = next;
                     }
-                    let fast_opts = ParametricFitOptions {
-                        compute_covariance: false,
+                    coords
+                };
+                if !floating_discrete && !need_per_row_fits {
+                    let grid = parametric::multidim_grid_parametric(
+                        &mat_default,
+                        &specs,
+                        &[],
+                        &crate::quiet,
+                    )?;
+                    best_nll = grid.best_fit.nll;
+                    let def_c = dm.default_combo();
+                    for pt in &grid.points {
+                        poi_rows.push(pt.poi_values.iter().map(|&v| v as f32).collect());
+                        dnll_rows.push(pt.delta_nll as f32);
+                        q_rows.push(pt.quantile_expected as f32);
+                        combo_rows.push(def_c.clone());
+                    }
+                    println!("Multi-POI parametric grid: {} points", grid.points.len());
+                } else if !floating_discrete {
+                    let coords = build_cartesian_coords();
+                    let scan_opts = ParametricFitOptions {
+                        compute_covariance: need_per_row_cov,
                         ..ParametricFitOptions::default()
                     };
-                    let evals: Vec<(Vec<f64>, f64, Vec<usize>)> = coords
+                    let evals: Vec<(Vec<f64>, crate::fit::FitResult)> = coords
                         .par_iter()
-                        .map(|coord| -> Result<(Vec<f64>, f64, Vec<usize>), String> {
+                        .map(|coord| -> Result<(Vec<f64>, crate::fit::FitResult), String> {
+                            let fixed: Vec<(String, f64)> = active_pois
+                                .iter()
+                                .zip(coord)
+                                .map(|(n, &v)| (n.clone(), v))
+                                .collect();
+                            let r = parametric::fit_parametric_with(
+                                &mat_default,
+                                &fixed,
+                                Some(&best_fit.point),
+                                &scan_opts,
+                                &crate::quiet,
+                            )?;
+                            Ok((coord.clone(), r))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let min_nll = evals
+                        .iter()
+                        .map(|(_, r)| r.nll)
+                        .filter(|v| v.is_finite())
+                        .fold(best_nll, f64::min);
+                    best_nll = min_nll;
+                    let def_c = dm.default_combo();
+                    let ndof = active_pois.len();
+                    for (coord, r) in evals {
+                        let dnll = (r.nll - best_nll).max(0.0);
+                        let q = multidim::chi2_pvalue(2.0 * dnll, ndof);
+                        poi_rows.push(coord.iter().map(|&v| v as f32).collect());
+                        dnll_rows.push(dnll as f32);
+                        q_rows.push(q as f32);
+                        combo_rows.push(def_c.clone());
+                        if need_track {
+                            let (pv, ev) =
+                                eval_wave3_tracked(dm, &r, &tracked_params, &tracked_errors);
+                            param_rows.push(pv);
+                            error_rows.push(ev);
+                        }
+                        if !inactive_poi_indices.is_empty() {
+                            inactive_rows.push(eval_inactive(&r));
+                        }
+                    }
+                    println!("Multi-POI parametric grid: {} points", coords.len());
+                } else {
+                    let coords = build_cartesian_coords();
+                    let fast_opts = ParametricFitOptions {
+                        compute_covariance: need_per_row_cov,
+                        ..ParametricFitOptions::default()
+                    };
+                    let evals: Vec<(Vec<f64>, DiscreteFitResult)> = coords
+                        .par_iter()
+                        .map(|coord| -> Result<(Vec<f64>, DiscreteFitResult), String> {
                             let fixed: Vec<(String, f64)> = active_pois
                                 .iter()
                                 .zip(coord)
@@ -1015,22 +1338,35 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
                                 EnvelopeStrategy::Auto,
                                 &crate::quiet,
                             )?;
-                            Ok((coord.clone(), r.penalized_nll, r.best_combo))
+                            Ok((coord.clone(), r))
                         })
                         .collect::<Result<Vec<_>, _>>()?;
                     let min_nll = evals
                         .iter()
-                        .map(|(_, n, _)| *n)
+                        .map(|(_, r)| r.penalized_nll)
                         .filter(|v| v.is_finite())
                         .fold(best_nll, f64::min);
-                    for (coord, nll, combo) in evals {
-                        let dnll = (nll - min_nll).max(0.0);
+                    best_nll = min_nll;
+                    for (coord, r) in evals {
+                        let dnll = (r.penalized_nll - best_nll).max(0.0);
                         let q = 2.0 * norm_sf((2.0 * dnll).sqrt());
                         poi_rows.push(coord.iter().map(|&v| v as f32).collect());
                         dnll_rows.push(dnll as f32);
                         q_rows.push(q as f32);
-                        combo_rows.push(combo);
-                        nll_rows.push((nll - nll0) as f32);
+                        combo_rows.push(r.best_combo);
+                        if need_track {
+                            let (pv, ev) = eval_wave3_tracked(
+                                dm,
+                                &r.best_fit,
+                                &tracked_params,
+                                &tracked_errors,
+                            );
+                            param_rows.push(pv);
+                            error_rows.push(ev);
+                        }
+                        if !inactive_poi_indices.is_empty() {
+                            inactive_rows.push(eval_inactive(&r.best_fit));
+                        }
                     }
                     println!("Multi-POI discrete envelope grid: {} points", coords.len());
                 }
@@ -1050,18 +1386,37 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
             Column::F32(poi_rows.iter().map(|r| r[k]).collect()),
         ));
     }
+    for (col_i, &idx) in inactive_poi_indices.iter().enumerate() {
+        let pname = &dm.base.names[idx];
+        if !tree.columns.iter().any(|(n, _)| n == pname) {
+            tree.columns.push((
+                pname.clone(),
+                Column::F32(
+                    inactive_rows
+                        .iter()
+                        .map(|r| r.get(col_i).copied().unwrap_or(f32::NAN))
+                        .collect(),
+                ),
+            ));
+        }
+    }
     tree.columns.push(("deltaNLL".into(), Column::F32(dnll_rows)));
     if o.save_nll {
-        tree.columns.push(("nll".into(), Column::F32(nll_rows)));
+        // Combine v10.3.1 convention (`CLI-09`): constant `nll = best_nll - nll0`, `abs NLL = nll0 + nll + deltaNLL`.
+        tree.columns.push((
+            "nll".into(),
+            Column::F32(vec![(best_nll - nll0) as f32; base.len()]),
+        ));
         tree.columns
             .push(("nll0".into(), Column::F32(vec![nll0 as f32; base.len()])));
     }
-    append_wave3_extra_branches(
+    append_wave3_extra_branches_with_tracked(
         &mut tree,
         o,
         dm,
         (!dm.slots.is_empty()).then_some(&combo_rows),
         Some(&best_fit),
+        need_track.then_some((param_rows.as_slice(), error_rows.as_slice())),
     )?;
     let root_path = file_name(o, "MultiDimFit");
     write_result(&root_path, tree)

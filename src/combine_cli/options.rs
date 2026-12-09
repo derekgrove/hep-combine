@@ -156,6 +156,10 @@ pub(super) struct Options {
     pub(super) mass: f32,
     /// Whether `-m`/`--mass` was explicitly passed on the command line (workspaces preserve their `MH` unless set).
     pub(super) mass_given: bool,
+    /// Full `f64` value of `-m`/`--mass` when explicitly passed (for SM Higgs coupling tables, `PHYS-08`).
+    pub(super) mass_exact: Option<f64>,
+    /// Opt-in `--combine-filenames`: write `higgsCombine*.root` / `fitDiagnostics*.root` (`TEST-07`).
+    pub(super) combine_filenames: bool,
     pub(super) toys: i64,
     pub(super) seed: i32,
     pub(super) expect_signal: Option<f64>,
@@ -196,11 +200,13 @@ pub(super) struct Options {
     pub(super) first_point: Option<usize>,
     pub(super) last_point: Option<usize>,
     pub(super) save_nll: bool,
+    pub(super) save_inactive_poi: bool,
     pub(super) skip_sb: bool,
     pub(super) skip_b: bool,
     pub(super) save_shapes: bool,
     pub(super) with_uncertainties: bool,
     pub(super) shape_toys: usize,
+    pub(super) shape_toys_given: bool,
     pub(super) do95: bool,
     pub(super) save_normalizations: bool,
     pub(super) save_predictions_per_toy: bool,
@@ -222,6 +228,7 @@ pub(super) struct Options {
     pub(super) toys_no_systematics: bool,
     pub(super) toys_prior_predictive: bool,
     pub(super) deepest: bool,
+    pub(super) runaway_scan: bool,
     pub(super) no_scan: bool,
     /// `--X-rtd MINIMIZER_no_analytic`: Combine's minimiser has the bins' MC-statistics parameters.
     pub(super) no_analytic: bool,
@@ -269,6 +276,7 @@ pub(super) struct Options {
     pub(super) grid_files: Vec<String>,
     pub(super) expected_from_grid: Option<f64>,
     pub(super) significance_flag: bool,
+    pub(super) lower_limit: bool,
     pub(super) save_toys: bool,
     pub(super) toys_file: Option<String>,
     pub(super) pick_toy: Option<usize>,
@@ -282,12 +290,23 @@ pub(super) struct Options {
     pub(super) ccc_groups: Vec<String>,
     /// Wave 4 semantic `--X-rtd` runtime configuration (`G3.07`).
     pub(super) rtd: SemanticRtdConfig,
+    /// Semantic `--X-rtd` keys explicitly passed on the command line (used by workspace option guards, `CLI-02`).
+    pub(super) rtd_explicit_keys: Vec<String>,
     /// Non-fatal `--X-rtd` warnings (e.g. `FITTER_*` no-ops) emitted to `stderr` when run starts.
     pub(super) rtd_warnings: Vec<String>,
+    /// Deduplicated list of explicitly passed Combine tuning/minimizer/`--X-rtd` options that have no effect (`CLI-13`).
+    pub(super) ignored_tuning_options: Vec<String>,
     /// What Combine says of the names of its minimisers, where it does not know one.
     pub(super) unknown_minimizer: Option<String>,
     /// The first thing on the line that Combine reads and this tool refuses (`Refused`).
     pub(super) refused: Option<String>,
+}
+
+/// Push `item` into `list` only if it is not already present (preserving first-seen order).
+fn push_unique_str(list: &mut Vec<String>, item: &str) {
+    if !list.iter().any(|existing| existing == item) {
+        list.push(item.to_string());
+    }
 }
 
 /// A number that Combine reads itself, inside the value of `--setParameters` or `--setParameterRanges`, which
@@ -739,6 +758,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
         String::from("Migrad"),
         Vec::new(),
     );
+    let mut tolerance_set = false;
     // MultiDimFit has an option `-P` of its own. Combine knows its method before it reads that method's options,
     // from a first reading of the command line with the options every method has.
     let detected_method = prescan_method(args);
@@ -838,12 +858,20 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                     QuirkCliAction::List => o.list_quirks = true,
                 }
             }
+            "--combine-filenames" => o.combine_filenames = bare()?,
             "--datacard" => o.card = val(&mut i)?,
             "--dataset" => o.dataset_name = Some(val(&mut i)?),
             "--name" => o.name = val(&mut i)?,
             "--mass" => {
-                o.mass = refused.keep(float("-m", name, &val(&mut i)?)?) as f32;
+                let text = val(&mut i)?;
+                let parsed = refused.keep(float("-m", name, &text)?);
+                o.mass = parsed as f32;
                 o.mass_given = true;
+                o.mass_exact = text
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .or(Some(parsed));
             }
             "--toys" => o.toys = i64::from(whole::<i32>(name, &val(&mut i)?)?),
             "--toysH" => {
@@ -957,6 +985,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                 o.expected_from_grid = Some(refused.keep(single(name, &val(&mut i)?)?));
             }
             "--significance" => o.significance_flag = bare()?,
+            "--lowerLimit" => o.lower_limit = bare()?,
             "--saveToys" => o.save_toys = bare()?,
             "--toysFile" => o.toys_file = Some(val(&mut i)?),
             "--pickToy" => {
@@ -1074,6 +1103,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                 }
             }
             "--saveNLL" => o.save_nll = bare()?,
+            "--saveInactivePOI" => o.save_inactive_poi = truth(name, &val(&mut i)?)?,
             "--fixedSignalStrength" => {
                 o.fixed_signal = Some(refused.keep(single(name, &val(&mut i)?)?))
             }
@@ -1089,6 +1119,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             "--numToysForShapes" => {
                 // (an `int` in Combine, which makes no toy at all for a negative one)
                 let text = val(&mut i)?;
+                o.shape_toys_given = true;
                 o.shape_toys = refused.keep(
                     usize::try_from(whole::<i32>(name, &text)?)
                         .map_err(|_| format!("--numToysForShapes {text}: out of range")),
@@ -1096,10 +1127,20 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             }
             "--robustHesse" => o.robust_hesse = truth(name, &val(&mut i)?)?,
             "--robustFit" => o.robust_fit = truth(name, &val(&mut i)?)?,
-            "--cminDefaultMinimizerType" => minimizer = val(&mut i)?,
-            "--cminDefaultMinimizerAlgo" => algorithm = val(&mut i)?,
-            "--cminFallbackAlgo" => fallbacks.push(val(&mut i)?),
+            "--cminDefaultMinimizerType" => {
+                minimizer = val(&mut i)?;
+                push_unique_str(&mut o.ignored_tuning_options, name);
+            }
+            "--cminDefaultMinimizerAlgo" => {
+                algorithm = val(&mut i)?;
+                push_unique_str(&mut o.ignored_tuning_options, name);
+            }
+            "--cminFallbackAlgo" => {
+                fallbacks.push(val(&mut i)?);
+                push_unique_str(&mut o.ignored_tuning_options, name);
+            }
             "--deepest" => o.deepest = bare()?,
+            "--runawayScan" => o.runaway_scan = bare()?,
             "--noRunawayScan" => o.no_scan = bare()?,
             "--X-rtd" => {
                 // (a value is what C's `atoi` reads of it, and of a define given again the last one counts)
@@ -1190,14 +1231,23 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                             o.cmin_discrete_min_tol = Some(v);
                         }
                     }
-                    _ => o.tolerance = v,
+                    _ => {
+                        o.tolerance = v;
+                        tolerance_set = true;
+                    }
                 }
             }
             f if IGNORED_FLAGS.contains(&f) => {
                 bare()?;
+                push_unique_str(&mut o.ignored_tuning_options, f);
             }
             f => match IGNORED_WITH_VALUE.iter().find(|(known, _)| *known == f) {
-                Some((_, reads)) => inert(f, *reads, &val(&mut i)?)?,
+                Some((_, reads)) => {
+                    inert(f, *reads, &val(&mut i)?)?;
+                    if f != "--verbose" {
+                        push_unique_str(&mut o.ignored_tuning_options, f);
+                    }
+                }
                 None => {
                     return Err(format!(
                         "{f}: not supported; stopping rather than ignoring it"
@@ -1220,6 +1270,20 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
     // (a line without a datacard: `main`, which looks for the method first, as Combine does)
     if o.method.is_empty() {
         o.method = "AsymptoticLimits".into();
+    }
+    if !matches!(o.method.as_str(), "AsymptoticLimits" | "HybridNew") {
+        if o.r_abs_acc.is_some() {
+            push_unique_str(&mut o.ignored_tuning_options, "--rAbsAcc");
+        }
+        if o.r_rel_acc.is_some() {
+            push_unique_str(&mut o.ignored_tuning_options, "--rRelAcc");
+        }
+    }
+    if tolerance_set && o.method != "AsymptoticLimits" {
+        push_unique_str(
+            &mut o.ignored_tuning_options,
+            "--cminDefaultMinimizerTolerance",
+        );
     }
     // Disambiguate `-P`: on MultiDimFit a PhysicsModel name/path selects the physics model while any other `-P`
     // selects a scanned parameter (`--parameters`). On all other methods `-P` selects `--physicsModel`.
@@ -1279,6 +1343,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                 );
                 continue;
             }
+            push_unique_str(&mut o.rtd_explicit_keys, name);
             semantic_rtd_flags.push(format!("{name}={}", if *value != 0 { "1" } else { "0" }));
             continue;
         }
@@ -1291,6 +1356,21 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                     o.rtd_warnings.push(format!(
                         "combine: warning: --X-rtd {text}: Combine fitter-tuning flag has no effect in hep-combine (intervals use exact profile crossings)"
                     ));
+                } else {
+                    let silent_rtd = name == "MINIMIZER_no_analytic"
+                        || name.starts_with("DEBUG_")
+                        || name.starts_with("DBG_")
+                        || (!on
+                            && matches!(
+                                name.as_str(),
+                                "NO_INITIAL_SNAP"
+                                    | "SETPARAMETERS_AFTER_NLL"
+                                    | "PLTSO_FULL_RESCAN"
+                                    | "ADD_DISCRETE_FALLBACK"
+                            ));
+                    if !silent_rtd {
+                        push_unique_str(&mut o.ignored_tuning_options, &format!("--X-rtd {text}"));
+                    }
                 }
             }
             None => refused.say_at(
@@ -1490,6 +1570,7 @@ pub(super) fn resolve_snapshot_and_card(o: &Options) -> Result<(String, Option<S
                 mass: o.mass,
                 toys: o.toys,
                 seed: o.seed,
+                combine_filenames: o.combine_filenames,
                 keyword_values: o.keyword_values.clone(),
                 ..Default::default()
             };
@@ -1799,15 +1880,21 @@ pub(super) fn prepared(
     }
 
     // Apply optional PhysicsModel (`-P` / `--physicsModel` / `--physics-model-file` / `--PO`) before CLI overrides,
-    // matching Combine's `text2workspace.py` -> `combine` pipeline.
+    // matching Combine's `text2workspace.py` -> `combine` pipeline (`PHYS-08`: propagate explicit `-m`).
     if let Some(file) = &o.physics_model_file {
         let decl = DeclarativeModel::load(Path::new(file))?;
         decl.apply(&mut m)?;
     } else if let Some(spec_name) = &o.physics_model {
-        let spec = PhysicsModelSpec::new(spec_name.clone(), o.physics_options.clone());
+        let mut spec = PhysicsModelSpec::new(spec_name.clone(), o.physics_options.clone());
+        if let Some(mass_val) = o.mass_exact {
+            spec = spec.with_mass(mass_val);
+        }
         physics_model::apply_physics_model(&mut m, &spec)?;
     } else if !o.physics_options.is_empty() {
-        let spec = PhysicsModelSpec::new("default", o.physics_options.clone());
+        let mut spec = PhysicsModelSpec::new("default", o.physics_options.clone());
+        if let Some(mass_val) = o.mass_exact {
+            spec = spec.with_mass(mass_val);
+        }
         physics_model::apply_physics_model(&mut m, &spec)?;
     }
 
@@ -2216,12 +2303,202 @@ pub(super) fn match_wave3_names(names: &[String], token: &str) -> Result<(Vec<us
     Ok((matched, false))
 }
 
+/// Refuse any Combine CLI options that the workspace / parametric path does not consume (`CLI-02`, `WS-02`, `CLI-22`).
+pub(super) fn validate_wave3_options(o: &Options) -> Result<(), String> {
+    if o.physics_model.is_some() {
+        return Err(
+            "--physicsModel / -P is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
+                .into(),
+        );
+    }
+    if o.physics_model_file.is_some() {
+        return Err(
+            "--physics-model-file is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
+                .into(),
+        );
+    }
+    if !o.physics_options.is_empty() {
+        return Err(
+            "--PO is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
+                .into(),
+        );
+    }
+    if !o.freeze_nuisance_groups.is_empty() {
+        return Err(
+            "--freezeNuisanceGroups is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
+                .into(),
+        );
+    }
+    if !o.freeze_with_attributes.is_empty() {
+        return Err(
+            "--freezeWithAttributes is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
+                .into(),
+        );
+    }
+    if o.save_workspace {
+        return Err(
+            "--saveWorkspace is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
+                .into(),
+        );
+    }
+    if o.snapshot_file.is_some() {
+        return Err(
+            "--snapshotFile is not supported on workspace or parametric datacard inputs (use --snapshotName to load a RooWorkspace snapshot)"
+                .into(),
+        );
+    }
+    if o.override_snapshot_mass {
+        return Err(
+            "--overrideSnapshotMass is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
+                .into(),
+        );
+    }
+    if o.toys_file.is_some() {
+        return Err(
+            "--toysFile is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
+                .into(),
+        );
+    }
+    if o.pick_toy.is_some() {
+        return Err(
+            "--pickToy is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
+                .into(),
+        );
+    }
+    if o.assign_flat_param_prior {
+        return Err(
+            "--X-assign-flatParam-prior is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
+                .into(),
+        );
+    }
+    if o.no_analytic {
+        return Err(
+            "--X-rtd MINIMIZER_no_analytic is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
+                .into(),
+        );
+    }
+    for key in &o.rtd_explicit_keys {
+        if key == "OPTIMIZE_BOUNDS" || key == "UNBOUND_GAUSSIANS" {
+            return Err(format!(
+                "--X-rtd {key} is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
+            ));
+        }
+    }
+    if o.fast_scan {
+        return Err(
+            "--fastScan is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
+                .into(),
+        );
+    }
+    if o.robust_fit {
+        return Err(
+            "--robustFit is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
+                .into(),
+        );
+    }
+    if o.robust_hesse {
+        return Err(
+            "--robustHesse is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
+                .into(),
+        );
+    }
+    match o.method.as_str() {
+        "MultiDimFit" => {
+            if o.skip_initial_fit {
+                return Err(
+                    "MultiDimFit --skipInitialFit is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
+                        .into(),
+                );
+            }
+            if !o.auto_bounds_pois.is_empty() {
+                return Err(
+                    "MultiDimFit --autoBoundsPOIs is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
+                        .into(),
+                );
+            }
+            if !o.auto_max_pois.is_empty() {
+                return Err(
+                    "MultiDimFit --autoMaxPOIs is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
+                        .into(),
+                );
+            }
+            if o.from_file.is_some() {
+                return Err(
+                    "MultiDimFit --fromfile is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
+                        .into(),
+                );
+            }
+        }
+        "FitDiagnostics" | "MaxLikelihoodFit" => {
+            if o.save_shapes {
+                return Err(
+                    "FitDiagnostics --saveShapes is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
+                        .into(),
+                );
+            }
+            if o.with_uncertainties {
+                return Err(
+                    "FitDiagnostics --saveWithUncertainties is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
+                        .into(),
+                );
+            }
+            if o.save_normalizations {
+                return Err(
+                    "FitDiagnostics --saveNormalizations is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
+                        .into(),
+                );
+            }
+            if o.save_predictions_per_toy {
+                return Err(
+                    "FitDiagnostics --savePredictionsPerToy is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
+                        .into(),
+                );
+            }
+            if o.shape_toys_given {
+                return Err(
+                    "FitDiagnostics --numToysForShapes is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
+                        .into(),
+                );
+            }
+            if o.init_from_bonly {
+                return Err(
+                    "FitDiagnostics --initFromBonly is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
+                        .into(),
+                );
+            }
+            if o.deepest {
+                return Err(
+                    "FitDiagnostics --deepest is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
+                        .into(),
+                );
+            }
+            if o.runaway_scan {
+                return Err(
+                    "FitDiagnostics --runawayScan is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
+                        .into(),
+                );
+            }
+        }
+        "GenerateOnly" => {
+            if o.save_toys {
+                return Err(
+                    "GenerateOnly --saveToys is not supported on workspace or parametric datacard inputs (replayable event-level toys cannot be written to .toys.json yet); stopping rather than writing summary-only output"
+                        .into(),
+                );
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Apply Combine parameter/range/freeze/float options to a Wave 3 [`DiscreteModel`].
 pub(super) fn apply_wave3_combine_options(
     dm: &mut DiscreteModel,
     o: &Options,
     unique_redefined: &[String],
 ) -> Result<(), String> {
+    validate_wave3_options(o)?;
     // 1. Ensure redefined POIs are active & unfrozen.
     if !unique_redefined.is_empty() {
         for &p_idx in &dm.base.pois {
@@ -2561,4 +2838,36 @@ pub(super) fn resolve_wave3_tracked(
         }
     }
     Ok(out)
+}
+
+/// Evaluate Wave 3 tracked parameter values and Hesse errors at one fitted point (`CLI-04`).
+pub(super) fn eval_wave3_tracked(
+    dm: &DiscreteModel,
+    fit_res: &FitResult,
+    tracked_params: &[usize],
+    tracked_errors: &[usize],
+) -> (Vec<f32>, Vec<f32>) {
+    let vals = tracked_params
+        .iter()
+        .map(|&idx| {
+            fit_res
+                .point
+                .get(idx)
+                .copied()
+                .unwrap_or(dm.base.initial[idx]) as f32
+        })
+        .collect();
+    let errs = tracked_errors
+        .iter()
+        .map(|&idx| {
+            let name = &dm.base.names[idx];
+            fit_res
+                .names
+                .iter()
+                .position(|n| n == name)
+                .map(|pos| fit_res.errors[pos])
+                .unwrap_or(0.0) as f32
+        })
+        .collect();
+    (vals, errs)
 }
