@@ -264,7 +264,11 @@ impl DeclarativeModel {
                     "1" => model.cell_yield_scale[i] = YieldScale::One,
                     "0" => {
                         if model.is_signal[i] {
-                            model.cell_yield_scale[i] = zero_scale.unwrap();
+                            let zs = zero_scale.ok_or_else(|| {
+                                "declarative model: internal error resolving zero yield scale"
+                                    .to_string()
+                            })?;
+                            model.cell_yield_scale[i] = zs;
                         } else {
                             model.cell_yield_scale[i] = YieldScale::One;
                         }

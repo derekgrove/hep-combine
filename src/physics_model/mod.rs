@@ -9,19 +9,26 @@
 //! - `default` / `defaultModel`: standard single-POI `r`
 //! - `multiSignalModel`: regex `(channel, process)` mapping to arbitrary POIs, constants (`0`/`1`), or expressions
 //! - `interferenceModel`: quadratic `CMSInterferenceFunc`-grade JSON scaling, 3-template $HH$ / Lagrange basis, and S/B/SBI interference
-//! - SM Higgs $\kappa$-framework & XS/BR models: `cVcF`/`kVkF`/`K3`/`K3Inv`, `c5`/`K1`, `c7`/`K2`/`K2Inv`, `floatingXSHiggs`, `rVrF`/`rVrFXSHiggs`, `rWZrZ`/`rWZ`
-//! - STXS-to-EFT / SMEFT models: `stxs_eft` / `STXStoEFTModel` / `STXStoSMEFTModel` (`linear_only`, `linquad_only`, rational vs Taylor-expanded, JSON/TOML matrices + presets)
-//! - BSM Higgs models: `twoHiggs`/`twohdm` (exact bug-free Types I–IV), `HiggsPlusBSM`/`bsm_higgs`, `twoHiggsUnconstrained`, `singletMixing`
+//! - SM Higgs $\kappa$-framework & XS/BR models: `cVcF`/`kVkF`/`K3`/`K3Inv`, `c5`/`K1`, `c7`/`K2`/`K2Inv`/`K2Undet`, `L1`/`lambda7`, `floatingHiggsMass`, `floatingXSHiggs`, `floatingBRHiggs`, `floatingXSBRHiggs`, `doubleRatioHiggs`/`doublesRatioHiggs`, `ratioBRSMHiggs`, `rVFBRHiggs`, `thetaVFBRHiggs`, `rVrF`/`rVrFXSHiggs`, `rWZrZ`/`rWZ` (with YR4 mass-dependent `[120, 130]` GeV cubic Hermite splines and YR4 `BRU` partial-width nuisances)
+//! - STXS signal-strength & EFT/SMEFT models: `STXSModels:stage0`, `STXSModels:stage0ZZ`, `STXSModels:stage1_2`, `stxs_eft` / `STXStoEFTModel` / `STXStoSMEFTModel`
+//! - Higgs width, trilinear self-coupling & di-Higgs models: `HiggsWidth:higgswidth`, `FloatingHiggsWidth:floatingHiggsWidth`, `TrilinearCouplingModels:trilinearHiggskVkF`, `HHModel` (ggF + VBF `(r, kl, kt, C2V, CV)`)
+//! - BSM Higgs models: `twoHiggs`/`twohdm`, `HiggsPlusBSM`/`bsm_higgs`, `twoHiggsUnconstrained`, `singletMixing`
 //! - Declarative zero-Python TOML/JSON specs: [`declarative::DeclarativeModel`] (also invocable via `-P path/to/model.toml`)
 
 pub mod builtin;
 pub mod declarative;
 
+pub use builtin::{
+    sm_higgs_br, sm_higgs_br_and_deriv, sm_higgs_br_expr, sm_higgs_total_width, sm_higgs_xs,
+    sm_higgs_xs_and_deriv, sm_higgs_xs_expr, MonotoneCubicSpline, YR4_BRU_PARAM_NAMES,
+    YR4_BRU_THU_GROUPS,
+};
+
 use std::collections::HashMap;
 use std::path::Path;
 
 use crate::formula::Expr;
-use crate::model::{Model, YieldScale};
+use crate::model::{Constraint, Model, YieldScale};
 
 /// Specification of a physics model (`-P <name>` and repeatable `--PO <opt>`).
 #[derive(Debug, Clone, PartialEq)]
@@ -158,6 +165,38 @@ pub(crate) fn ensure_parameter(
         }
         Ok((idx, true))
     }
+}
+
+/// Ensure parameter `name` exists in `model` as a floating Gaussian-constrained nuisance
+/// `N(mean, sigma^2)` (e.g. YR4 `BRU` partial-width nuisances).
+///
+/// If the parameter already exists with a constraint (from the datacard), its existing
+/// bounds and constraint are preserved; otherwise a Gaussian constraint centered at `mean`
+/// with width `sigma` is attached and `model.gobs[idx]` is set to `mean`.
+pub(crate) fn ensure_constrained_nuisance(
+    model: &mut Model,
+    name: &str,
+    initial: f64,
+    bounds: (f64, f64),
+    mean: f64,
+    sigma: f64,
+) -> Result<(usize, bool), String> {
+    if !(sigma > 0.0 && sigma.is_finite()) {
+        return Err(format!(
+            "invalid Gaussian constraint sigma {sigma} for nuisance '{name}'"
+        ));
+    }
+    let (idx, added) = ensure_parameter(model, name, initial, bounds, false, false)?;
+    if !model.is_constrained(idx) {
+        model.gobs[idx] = mean;
+        model.constraints.push(Constraint {
+            index: idx,
+            mean,
+            sigma_down: sigma,
+            sigma_up: sigma,
+        });
+    }
+    Ok((idx, added))
 }
 
 /// Parse a Combine/RooFit variable spec:
@@ -363,15 +402,128 @@ pub(crate) fn compile_named_expr(
     helpers: &HashMap<String, String>,
     model: &Model,
 ) -> Result<(Expr, Vec<usize>), String> {
+    let empty_ast = HashMap::new();
+    compile_named_expr_with_ast(formula_text, helpers, &empty_ast, model)
+}
+
+/// Compile a named expression string with both text `helpers` and pre-built differentiable AST
+/// helpers `ast_helpers` (mapping symbolic identifier -> `(expr, param_idx)` where `@0` inside
+/// `expr` refers to `param_idx` in `model.names`, e.g. `MonotoneCubicSpline::to_expr(0)` in `MH`).
+///
+/// Substituting pre-built ASTs after parsing avoids `MAX_FORMULA_NODES` limits on piecewise splines
+/// while preserving exact lazy reverse-mode AD through `Expr::eval_grad`.
+pub(crate) fn compile_named_expr_with_ast(
+    formula_text: &str,
+    helpers: &HashMap<String, String>,
+    ast_helpers: &HashMap<String, (Expr, usize)>,
+    model: &Model,
+) -> Result<(Expr, Vec<usize>), String> {
     let mut visiting = Vec::new();
     let expanded = expand_helpers(formula_text, helpers, &mut visiting)?;
     let mut args = Vec::new();
-    let rewritten = rewrite_params_to_positional(&expanded, &model.names, &mut args)?;
-    let expr = crate::formula::parse(&rewritten)
-        .map_err(|e| format!("failed to parse expression '{formula_text}' (rewritten '{rewritten}'): {e}"))?;
+    let mut ast_slots: Vec<(usize, String)> = Vec::new();
+    let rewritten = rewrite_params_to_positional(
+        &expanded,
+        &model.names,
+        ast_helpers,
+        &mut args,
+        &mut ast_slots,
+    )?;
+    let parsed = crate::formula::parse(&rewritten).map_err(|e| {
+        format!("failed to parse expression '{formula_text}' (rewritten '{rewritten}'): {e}")
+    })?;
+    let expr = if ast_slots.is_empty() {
+        parsed
+    } else {
+        let mut slot_repl: HashMap<usize, Expr> = HashMap::with_capacity(ast_slots.len());
+        for (synth_slot, key) in ast_slots {
+            let (ast, param_idx) = ast_helpers.get(&key).ok_or_else(|| {
+                format!("internal error: missing AST helper '{key}' during substitution")
+            })?;
+            let real_slot = match args.iter().position(|&idx| idx == *param_idx) {
+                Some(existing) => existing,
+                None => {
+                    let s = args.len();
+                    args.push(*param_idx);
+                    s
+                }
+            };
+            slot_repl.insert(synth_slot, remap_arg_zero(ast, real_slot));
+        }
+        substitute_synth_args(parsed, &slot_repl)
+    };
     expr.check()
         .map_err(|e| format!("invalid function in expression '{formula_text}': {e}"))?;
     Ok((expr, args))
+}
+
+fn remap_arg_zero(expr: &Expr, target_slot: usize) -> Expr {
+    match expr {
+        Expr::Number(v) => Expr::Number(*v),
+        Expr::Arg(0) => Expr::Arg(target_slot),
+        Expr::Arg(i) => Expr::Arg(*i),
+        Expr::Neg(e) => Expr::Neg(Box::new(remap_arg_zero(e, target_slot))),
+        Expr::Not(e) => Expr::Not(Box::new(remap_arg_zero(e, target_slot))),
+        Expr::Binary(op, a, b) => Expr::Binary(
+            *op,
+            Box::new(remap_arg_zero(a, target_slot)),
+            Box::new(remap_arg_zero(b, target_slot)),
+        ),
+        Expr::Compare(op, a, b) => Expr::Compare(
+            *op,
+            Box::new(remap_arg_zero(a, target_slot)),
+            Box::new(remap_arg_zero(b, target_slot)),
+        ),
+        Expr::Logic(op, a, b) => Expr::Logic(
+            *op,
+            Box::new(remap_arg_zero(a, target_slot)),
+            Box::new(remap_arg_zero(b, target_slot)),
+        ),
+        Expr::Ternary(c, t, f) => Expr::Ternary(
+            Box::new(remap_arg_zero(c, target_slot)),
+            Box::new(remap_arg_zero(t, target_slot)),
+            Box::new(remap_arg_zero(f, target_slot)),
+        ),
+        Expr::Call(name, list) => Expr::Call(
+            name.clone(),
+            list.iter().map(|e| remap_arg_zero(e, target_slot)).collect(),
+        ),
+    }
+}
+
+fn substitute_synth_args(expr: Expr, repl: &HashMap<usize, Expr>) -> Expr {
+    match expr {
+        Expr::Arg(i) => repl.get(&i).cloned().unwrap_or(Expr::Arg(i)),
+        Expr::Number(v) => Expr::Number(v),
+        Expr::Neg(e) => Expr::Neg(Box::new(substitute_synth_args(*e, repl))),
+        Expr::Not(e) => Expr::Not(Box::new(substitute_synth_args(*e, repl))),
+        Expr::Binary(op, a, b) => Expr::Binary(
+            op,
+            Box::new(substitute_synth_args(*a, repl)),
+            Box::new(substitute_synth_args(*b, repl)),
+        ),
+        Expr::Compare(op, a, b) => Expr::Compare(
+            op,
+            Box::new(substitute_synth_args(*a, repl)),
+            Box::new(substitute_synth_args(*b, repl)),
+        ),
+        Expr::Logic(op, a, b) => Expr::Logic(
+            op,
+            Box::new(substitute_synth_args(*a, repl)),
+            Box::new(substitute_synth_args(*b, repl)),
+        ),
+        Expr::Ternary(c, t, f) => Expr::Ternary(
+            Box::new(substitute_synth_args(*c, repl)),
+            Box::new(substitute_synth_args(*t, repl)),
+            Box::new(substitute_synth_args(*f, repl)),
+        ),
+        Expr::Call(name, list) => Expr::Call(
+            name,
+            list.into_iter()
+                .map(|e| substitute_synth_args(e, repl))
+                .collect(),
+        ),
+    }
 }
 
 fn expand_helpers(
@@ -436,8 +588,11 @@ fn expand_helpers(
 fn rewrite_params_to_positional(
     text: &str,
     param_names: &[String],
+    ast_helpers: &HashMap<String, (Expr, usize)>,
     args: &mut Vec<usize>,
+    ast_slots: &mut Vec<(usize, String)>,
 ) -> Result<String, String> {
+    const SYNTH_BASE: usize = 100_000;
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -469,6 +624,17 @@ fn rewrite_params_to_positional(
             let is_call = j < bytes.len() && bytes[j] == b'(';
             if is_call {
                 out.push_str(ident);
+            } else if ast_helpers.contains_key(ident) {
+                let synth_slot = match ast_slots.iter().find(|(_, k)| k == ident) {
+                    Some((slot, _)) => *slot,
+                    None => {
+                        let s = SYNTH_BASE + ast_slots.len();
+                        ast_slots.push((s, ident.to_string()));
+                        s
+                    }
+                };
+                out.push('@');
+                out.push_str(&synth_slot.to_string());
             } else if let Some(param_idx) = param_names.iter().position(|n| n == ident) {
                 let slot = match args.iter().position(|&idx| idx == param_idx) {
                     Some(existing) => existing,
