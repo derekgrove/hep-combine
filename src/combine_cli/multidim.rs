@@ -255,6 +255,7 @@ pub(super) fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result
         }
     }
 
+    let preserve_initial_reference = matches!(algo, MultiDimAlgo::Grid) && !o.skip_initial_fit;
     let mut opts = MultiDimOptions {
         algo,
         parameters,
@@ -278,6 +279,7 @@ pub(super) fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result
         track_parameters: track_param_names,
         track_errors: tracked_errors.iter().map(|p| p.name(&m).to_string()).collect(),
         continuation: o.continuation,
+        preserve_initial_reference,
         ..MultiDimOptions::default()
     };
     if o.cl_given && matches!(opts.algo, MultiDimAlgo::Contour2D) {

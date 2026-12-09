@@ -228,6 +228,11 @@ pub struct MultiDimOptions {
     /// Include diagonal-ray boundary crossings in addition to the `2K` axis-aligned extrema in
     /// [`MultiDimAlgo::Cross`] (`TOY-19`; default `false` to match CMS Combine's `1 + 2K` row count).
     pub include_diagonal_rays: bool,
+    /// When `true`, keep row 0 anchored to the initial global fit and emit unclamped negative
+    /// `delta_nll` values (with a warning) if a grid scan discovers a deeper basin, matching
+    /// CMS Combine `-M MultiDimFit --algo grid` (`EXT-28`). Default `false` (re-zeroes to the
+    /// deeper minimum).
+    pub preserve_initial_reference: bool,
 }
 
 impl Default for MultiDimOptions {
@@ -263,6 +268,7 @@ impl Default for MultiDimOptions {
             max_newton: 50,
             continuation: true,
             include_diagonal_rays: false,
+            preserve_initial_reference: false,
         }
     }
 }
@@ -1054,8 +1060,9 @@ pub fn multi_dim_fit(
         }
 
         // Check whether any scanned point discovered a strictly deeper minimum than the current global fit
-        if let Some((deep_nll, deep_full_point)) = candidate_deepest {
-            if deep_nll.is_finite() && deep_nll < best_nll - DEEPER_MIN_TOL {
+        if !opts.preserve_initial_reference {
+            if let Some((deep_nll, deep_full_point)) = candidate_deepest {
+                if deep_nll.is_finite() && deep_nll < best_nll - DEEPER_MIN_TOL {
                 let init_nll = best_nll;
                 let deep_pois: Vec<f64> = poi_indices.iter().map(|&k| deep_full_point[k]).collect();
                 let mut updated_fit: Option<FitResult> = None;
@@ -1147,6 +1154,7 @@ pub fn multi_dim_fit(
                 }
                 warnings.extend(pass_warnings);
                 break;
+                }
             }
         }
         warnings.extend(pass_warnings);

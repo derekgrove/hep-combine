@@ -892,8 +892,10 @@ data = "data_obs"
     let graph = parse_declarative_toml(toml_src, None).unwrap();
     let cw = compile_workspace(&graph, &CompileOptions::default()).unwrap();
 
-    // Channel 0 is BinnedParametric (ParametricShapeBinPdf unwrapped!), channel 1 is Poisson constraint!
-    assert_eq!(cw.model.channels.len(), 2);
+    // Channel 0 is BinnedParametric (ParametricShapeBinPdf unwrapped!); Poisson constraint
+    // lives in `count_constraints` rather than as a pseudo-channel (`WS-18`).
+    assert_eq!(cw.model.channels.len(), 1);
+    assert_eq!(cw.model.count_constraints.len(), 1);
     assert!(matches!(
         cw.model.channels[0],
         ParametricChannel::BinnedParametric { .. }
