@@ -31,9 +31,8 @@ pub const DELTA_NLL_68: f64 = 0.5;
 
 /// Profile NLL rise corresponding to a 1D 95% CL interval (`0.5 * chi2_1^{-1}(0.95) ≈ 1.92072941`).
 pub fn delta_nll_95() -> f64 {
-    0.5 * ChiSquared::new(1.0)
-        .expect("positive degrees of freedom")
-        .inverse_cdf(0.95)
+    ChiSquared::new(1.0)
+        .map_or(1.9207294103470626, |c| 0.5 * c.inverse_cdf(0.95))
 }
 
 /// d(yield of cell c) / d(parameter k): cells x parameters.
@@ -130,7 +129,7 @@ fn effective_jacobian(
     };
     let base = eval(params);
     for k in 0..n_params {
-        if cov[(k, k)] <= 0.0 {
+        if !cov[(k, k)].is_finite() || cov[(k, k)] <= 0.0 {
             continue;
         }
         let sigma = cov[(k, k)].sqrt();
@@ -164,28 +163,50 @@ fn effective_jacobian(
     j
 }
 
-/// The 68% Poisson (Garwood) interval of a count: (lower error, upper error).
-pub fn garwood(n: f64) -> (f64, f64) {
+/// Checked 68% Poisson (Garwood) interval of a count: `(lower_error, upper_error)`.
+///
+/// Returns an error when `n` is negative or non-finite (`INF-02`).
+pub fn try_garwood(n: f64) -> Result<(f64, f64), String> {
+    if !n.is_finite() || n < 0.0 {
+        return Err(format!(
+            "garwood: observed count must be finite and non-negative, got {n}"
+        ));
+    }
     let lo = if n > 0.0 {
-        n - ChiSquared::new(2.0 * n)
-            .expect("positive degrees of freedom")
-            .inverse_cdf(0.158655)
-            / 2.0
+        let dof = 2.0 * n;
+        let chi2 = ChiSquared::new(dof)
+            .map_err(|e| format!("garwood: invalid lower chi-squared dof {dof}: {e}"))?;
+        n - chi2.inverse_cdf(0.158655) / 2.0
     } else {
         0.0
     };
-    let hi = ChiSquared::new(2.0 * n + 2.0)
-        .expect("positive degrees of freedom")
-        .inverse_cdf(0.841345)
-        / 2.0
-        - n;
-    (lo, hi)
+    let dof_hi = 2.0 * n + 2.0;
+    let chi2_hi = ChiSquared::new(dof_hi)
+        .map_err(|e| format!("garwood: invalid upper chi-squared dof {dof_hi}: {e}"))?;
+    let hi = chi2_hi.inverse_cdf(0.841345) / 2.0 - n;
+    Ok((lo, hi))
 }
 
-/// The CSV's data error: sqrt((lo^2 + hi^2) / 2) of the Garwood interval.
+/// The 68% Poisson (Garwood) interval of a count: `(lower_error, upper_error)`.
+///
+/// Returns `(NaN, NaN)` when `n` is negative or non-finite (never panics). Use [`try_garwood`]
+/// when an explicit error is required.
+pub fn garwood(n: f64) -> (f64, f64) {
+    try_garwood(n).unwrap_or((f64::NAN, f64::NAN))
+}
+
+/// Checked CSV data error: `sqrt((lo^2 + hi^2) / 2)` of the 68% Garwood interval.
+///
+/// Returns an error when `n` is negative or non-finite (`INF-02`).
+pub fn try_data_error(n: f64) -> Result<f64, String> {
+    let (lo, hi) = try_garwood(n)?;
+    Ok((0.5 * (lo * lo + hi * hi)).sqrt())
+}
+
+/// The CSV's data error: `sqrt((lo^2 + hi^2) / 2)` of the Garwood interval, or `NaN` for
+/// negative or non-finite counts.
 pub fn data_error(n: f64) -> f64 {
-    let (lo, hi) = garwood(n);
-    (0.5 * (lo * lo + hi * hi)).sqrt()
+    try_data_error(n).unwrap_or(f64::NAN)
 }
 
 /// A value and its uncertainty.
@@ -551,9 +572,13 @@ pub fn prefit_nuisance_summary(model: &Model) -> NuisancesPrefitRes {
             let bounds = model
                 .bb_range
                 .map_or((f64::NEG_INFINITY, f64::INFINITY), |top| (-top, top));
+            let kind = match model.mc_stat_model {
+                crate::model::McStatModel::GaussianBbLite => NuisancePriorKind::Gaussian,
+                crate::model::McStatModel::GammaBbLite => NuisancePriorKind::Poisson,
+            };
             params.push(PrefitNuisance {
                 name: format!("prop_bin{ch}_bin{idx}"),
-                kind: NuisancePriorKind::Gaussian,
+                kind,
                 mean: model.bb_gobs[b],
                 error: 1.0,
                 sigma_down: 1.0,
@@ -578,6 +603,8 @@ pub(crate) struct DetailedYields {
     pub norms: Vec<NormEntry>,
     pub process_covariances: Vec<ChannelProcessCovariance>,
     pub toy_predictions: Vec<ToyPrediction>,
+    pub cov_valid: bool,
+    pub cov_warning: Option<String>,
 }
 
 /// What extra summaries [`yields_detailed`] should compute alongside `Yields`.
@@ -586,6 +613,12 @@ pub(crate) struct YieldExtras {
     pub norms: bool,
     pub process_covariances: bool,
     pub toy_predictions: bool,
+    /// When `true` and `toys == 0`, a non-finite or non-PSD covariance propagates `f64::NAN`
+    /// uncertainties (with `cov_valid = false` and `cov_warning = Some(...)`) instead of
+    /// returning `Err` immediately, allowing callers like `FitDiagnostics` to surface
+    /// `converged = false`, explicit warnings, and `NaN` errors without blocking stationary
+    /// flat-valley profile intervals while never turning `NaN` into `0.0` (`INF-01`).
+    pub allow_nan_covariance: bool,
 }
 
 /// Per cell and per bin (background, signal, total) yields with uncertainties at `params`, from `cov` (the full
@@ -620,6 +653,151 @@ fn yields_scaled(
     Ok(yields_detailed(model, params, cov, toys, seed, prefit, scale, YieldExtras::default())?.yields)
 }
 
+/// Validate that a parameter covariance matrix is square, finite, and has no negative diagonal
+/// variance beyond floating-point roundoff (`INF-01` / `ARCH-05`).
+pub(crate) fn validate_covariance(cov: &DMatrix<f64>, scale: f64) -> Result<(), String> {
+    if !scale.is_finite() || scale < 0.0 {
+        return Err(format!(
+            "cannot propagate yield uncertainties: invalid covariance scale {scale}"
+        ));
+    }
+    if cov.nrows() != cov.ncols() {
+        return Err(format!(
+            "cannot propagate yield uncertainties: parameter covariance must be square, got {}x{}",
+            cov.nrows(),
+            cov.ncols()
+        ));
+    }
+    if cov.iter().any(|v| !v.is_finite()) {
+        return Err(
+            "cannot propagate yield uncertainties: parameter covariance contains non-finite entries (Hessian not positive definite); try --robust-hesse or fix degenerate parameters"
+                .into(),
+        );
+    }
+    let max_diag = (0..cov.nrows())
+        .map(|k| cov[(k, k)].abs())
+        .fold(0.0_f64, f64::max)
+        .max(1.0);
+    let tol = 1e-12 * max_diag * scale.max(1.0);
+    for k in 0..cov.nrows() {
+        if cov[(k, k)] < -tol {
+            return Err(format!(
+                "cannot propagate yield uncertainties: parameter covariance has negative variance cov[({k},{k})] = {:.3e} (Hessian not positive definite)",
+                cov[(k, k)]
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Square root of a propagated variance that rejects non-finite values and negative variances
+/// beyond floating-point roundoff (`-1e-11 * ref_scale.max(1.0)`), never silently turning `NaN`
+/// or genuinely negative variance into `0.0` (`INF-01` / `ARCH-05`).
+fn checked_variance_sqrt(var: f64, ref_scale: f64) -> Result<f64, String> {
+    if !var.is_finite() {
+        return Err(
+            "cannot propagate yield uncertainties: non-finite propagated variance (Hessian not positive definite)"
+                .into(),
+        );
+    }
+    let tol = 1e-11 * ref_scale.abs().max(1.0);
+    if var < -tol {
+        return Err(format!(
+            "cannot propagate yield uncertainties: negative propagated variance {var:.3e} (parameter covariance is not positive semi-definite)"
+        ));
+    }
+    if var <= 0.0 {
+        Ok(0.0)
+    } else {
+        Ok(var.sqrt())
+    }
+}
+
+/// Conditional variance $s_{x,b}^2 = \mathrm{Var}(x_b \mid \theta)$ of bin `b`'s merged
+/// Barlow–Beeston-lite parameter $x_b$ (scaled by `scale` post-fit), matching the exact local
+/// curvature $(\partial^2 L / \partial x_b^2)^{-1}$ of both [`crate::model::McStatModel::GaussianBbLite`]
+/// and [`crate::model::McStatModel::GammaBbLite`] in `src/model.rs` (`INF-08`).
+pub(crate) fn bb_conditional_variance(
+    model: &Model,
+    b: usize,
+    nu_b: f64,
+    x_b: f64,
+    t_b: f64,
+    prefit: bool,
+    scale: f64,
+) -> f64 {
+    if !model.bb[b] || model.bb_frozen[b].is_some() {
+        return 0.0;
+    }
+    match model.mc_stat_model {
+        crate::model::McStatModel::GaussianBbLite => {
+            if prefit {
+                1.0
+            } else if model.channel_mask[b] {
+                scale
+            } else {
+                if model.n_obs[b] == 0.0 && t_b > 0.0 {
+                    let (lo, hi) = model.bb_effective_bounds(b);
+                    let x_pin = -nu_b / t_b;
+                    let x_int = model.bb_gobs[b] - t_b;
+                    if x_pin > x_int && x_pin >= lo && x_pin <= hi {
+                        return 0.0;
+                    }
+                }
+                let mu = (nu_b + t_b * x_b).max(1e-12);
+                scale / (1.0 + model.n_obs[b] * t_b * t_b / (mu * mu))
+            }
+        }
+        crate::model::McStatModel::GammaBbLite => {
+            if nu_b <= 0.0 || t_b <= 0.0 {
+                return 0.0;
+            }
+            let s = nu_b / t_b;
+            let m = s * s;
+            let g = model.bb_gobs[b];
+            let beta_g = 1.0 + g / s;
+            if prefit {
+                return if beta_g > 0.0 { beta_g } else { 0.0 };
+            }
+            let (lo, hi) = model.bb_effective_bounds(b);
+            let beta = 1.0 + x_b / s;
+            if beta <= 0.0 {
+                return 0.0;
+            }
+            if model.channel_mask[b] {
+                let clamped = (lo.is_finite() && g < lo) || (hi.is_finite() && g > hi);
+                if clamped || beta_g <= 0.0 {
+                    0.0
+                } else {
+                    scale * (beta * beta) / beta_g
+                }
+            } else {
+                let n = model.n_obs[b];
+                let x_free = if beta_g > 0.0 {
+                    let delta = (n - nu_b * beta_g) / (nu_b + m);
+                    s * delta + g
+                } else {
+                    let beta_free = n / (nu_b + m);
+                    s * (beta_free - 1.0)
+                };
+                let clamped =
+                    (lo.is_finite() && x_free < lo) || (hi.is_finite() && x_free > hi);
+                if clamped {
+                    return 0.0;
+                }
+                let m_obs = if beta_g > 0.0 { m * beta_g } else { 0.0 };
+                let total_obs = n + m_obs;
+                if total_obs <= 0.0 {
+                    0.0
+                } else {
+                    // Exact local curvature H_xx = (m_obs + n) / (m * beta^2) = beta_g^+ / beta^2 + n * T^2 / mu^2
+                    scale * m * beta * beta / total_obs
+                }
+            }
+        }
+    }
+}
+
 /// Compute `Yields` together with optional correlated per-(channel, process) normalizations,
 /// per-channel process-by-process covariance/correlation matrices, and per-toy predictions from
 /// the exact same Jacobian or single shared toy resampling loop.
@@ -634,6 +812,32 @@ pub(crate) fn yields_detailed(
     scale: f64,
     extras: YieldExtras,
 ) -> Result<DetailedYields, String> {
+    let cov_validation = validate_covariance(cov, scale);
+    if cov.nrows() != model.names.len() || cov.ncols() != model.names.len() {
+        return Err(format!(
+            "cannot propagate yield uncertainties: expected {}x{} covariance for model, got {}x{}",
+            model.names.len(),
+            model.names.len(),
+            cov.nrows(),
+            cov.ncols()
+        ));
+    }
+    if params.iter().any(|v| !v.is_finite()) {
+        return Err(
+            "cannot propagate yield uncertainties: parameter vector contains non-finite entries"
+                .into(),
+        );
+    }
+    let (cov_valid, cov_warning) = match cov_validation {
+        Ok(()) => (true, None),
+        Err(reason) => {
+            if toys == 0 && extras.allow_nan_covariance {
+                (false, Some(reason))
+            } else {
+                return Err(reason);
+            }
+        }
+    };
     let nb = model.bins.len();
     let nu = model.cell_yields(params);
     let nu_b = model.sum_by_bin(nu.iter().copied());
@@ -713,24 +917,9 @@ pub(crate) fn yields_detailed(
             norm_central[cell_norm_idx[i]] += nu[i] + share[i] * shift[b];
         }
     }
-    // the width of each bin's MC-stat parameter:
-    // - 0 when BB-lite is inactive or explicitly frozen
-    // - prior width (1 pre-fit, scale.sqrt() post-fit) for masked bins, which are unconstrained by n_obs[b]
-    // - conditional posterior width scale.sqrt() / sqrt(1 + n T^2 / mu^2) for active unmasked post-fit bins
+    // the width of each bin's MC-stat parameter (handles both GaussianBbLite and GammaBbLite)
     let s_x: Vec<f64> = (0..nb)
-        .map(|b| {
-            if !model.bb[b] || model.bb_frozen[b].is_some() {
-                0.0
-            } else if prefit {
-                1.0
-            } else if model.channel_mask[b] {
-                scale.sqrt()
-            } else {
-                let mu = (nu_b[b] + shift[b]).max(1e-12);
-                // (the root of the scale apart: a scale of 1 leaves the width as it is, to the bit)
-                scale.sqrt() / (1.0 + model.n_obs[b] * t[b] * t[b] / (mu * mu)).sqrt()
-            }
-        })
+        .map(|b| bb_conditional_variance(model, b, nu_b[b], x[b], t[b], prefit, scale).sqrt())
         .collect();
     // per-bin sums of per-cell values
     let sum = |which: Sum, per_cell: &dyn Fn(usize) -> f64| -> Vec<f64> {
@@ -754,7 +943,24 @@ pub(crate) fn yields_detailed(
     };
     let mut toy_predictions: Vec<ToyPrediction> = Vec::new();
 
-    let (cell_err, bin_err, total_covariance): (Vec<f64>, Vec<Vec<f64>>, Vec<Vec<f64>>) = if toys > 0 {
+    let (cell_err, bin_err, total_covariance): (Vec<f64>, Vec<Vec<f64>>, Vec<Vec<f64>>) = if !cov_valid {
+        // Non-PD / non-finite covariance in linear FitDiagnostics path: propagate NaN everywhere
+        // (never turn NaN into 0.0 via `.max(0.0).sqrt()`).
+        if need_norms {
+            norm_err = vec![f64::NAN; n_norms];
+        }
+        if extras.process_covariances {
+            proc_cov_mats = channel_norm_indices
+                .iter()
+                .map(|idxs| vec![vec![f64::NAN; idxs.len()]; idxs.len()])
+                .collect();
+        }
+        (
+            vec![f64::NAN; nu.len()],
+            vec![vec![f64::NAN; nb]; 3],
+            channel_bins.iter().map(|c| vec![f64::NAN; c.len()]).collect(),
+        )
+    } else if toys > 0 {
         let free: Vec<usize> = (0..cov.nrows()).filter(|&k| cov[(k, k)] > 0.0).collect();
         let (l, is_lower) = if free.is_empty() {
             (DMatrix::zeros(0, 0), true)
@@ -778,13 +984,16 @@ pub(crate) fn yields_detailed(
                     .iter()
                     .copied()
                     .fold(f64::INFINITY, f64::min);
-                if min_ev < -1e-6 * max_ev.max(1.0) {
+                if eig.eigenvalues.iter().any(|v| !v.is_finite())
+                    || min_ev < -1e-6 * max_ev.max(1.0)
+                {
                     return Err("toys: the covariance is not positive definite".into());
                 }
                 let m = free.len();
                 let mut factor = DMatrix::zeros(m, m);
                 for c in 0..m {
-                    let s = eig.eigenvalues[c].max(0.0).sqrt();
+                    let ev = eig.eigenvalues[c];
+                    let s = if ev > 0.0 { ev.sqrt() } else { 0.0 };
                     for r in 0..m {
                         factor[(r, c)] = eig.eigenvectors[(r, c)] * s;
                     }
@@ -1047,44 +1256,61 @@ pub(crate) fn yields_detailed(
         )
     } else {
         let j = effective_jacobian(model, params, cov, prefit);
+        if j.iter().any(|v| !v.is_finite()) {
+            return Err(
+                "cannot propagate yield uncertainties: non-finite yield Jacobian".into(),
+            );
+        }
         let jc = &j * cov;
-        let cell_err = (0..nu.len())
-            .map(|i| {
-                let b = model.cell_bin[i];
-                (jc.row(i).dot(&j.row(i)) + (share[i] * t[b] * s_x[b]).powi(2))
-                    .max(0.0)
-                    .sqrt()
-            })
-            .collect();
+        let mut cell_err = Vec::with_capacity(nu.len());
+        for i in 0..nu.len() {
+            let b = model.cell_bin[i];
+            let mc_var = (share[i] * t[b] * s_x[b]).powi(2);
+            let var = jc.row(i).dot(&j.row(i)) + mc_var;
+            let ref_scale = (0..j.ncols())
+                .map(|k| j[(i, k)].powi(2) * cov[(k, k)].abs())
+                .sum::<f64>()
+                + mc_var;
+            cell_err.push(checked_variance_sqrt(var, ref_scale)?);
+        }
         let mut total_covariance = Vec::new();
-        let bin_err = Sum::ALL
-            .iter()
-            .enumerate()
-            .map(|(s, &which)| {
-                // the Jacobian of each bin's sum, and its variance
-                let mut jb = DMatrix::zeros(nb, model.names.len());
-                for i in 0..nu.len() {
-                    if which.includes(model.is_signal[i]) {
-                        let mut row = jb.row_mut(model.cell_bin[i]);
-                        row += j.row(i);
-                    }
+        let mut bin_err = Vec::with_capacity(Sum::ALL.len());
+        for (s, &which) in Sum::ALL.iter().enumerate() {
+            // the Jacobian of each bin's sum, and its variance
+            let mut jb = DMatrix::zeros(nb, model.names.len());
+            for i in 0..nu.len() {
+                if which.includes(model.is_signal[i]) {
+                    let mut row = jb.row_mut(model.cell_bin[i]);
+                    row += j.row(i);
                 }
-                let jbc = &jb * cov;
-                // the MC-statistical term, independent between bins
-                let mc = |b: usize| (shares[s][b] * t[b] * s_x[b]).powi(2);
-                if which == Sum::Total {
-                    total_covariance = (0..nb)
-                        .map(|b| channel_bins[b].iter().map(|&c| jbc.row(b).dot(&jb.row(c)) + if c == b { mc(b) } else { 0.0 }).collect())
-                        .collect();
-                }
-                (0..nb)
+            }
+            let jbc = &jb * cov;
+            // the MC-statistical term, independent between bins
+            let mc = |b: usize| (shares[s][b] * t[b] * s_x[b]).powi(2);
+            if which == Sum::Total {
+                total_covariance = (0..nb)
                     .map(|b| {
-                        let var = jbc.row(b).dot(&jb.row(b)) + mc(b);
-                        var.max(0.0).sqrt()
+                        channel_bins[b]
+                            .iter()
+                            .map(|&c| {
+                                jbc.row(b).dot(&jb.row(c)) + if c == b { mc(b) } else { 0.0 }
+                            })
+                            .collect()
                     })
-                    .collect()
-            })
-            .collect();
+                    .collect();
+            }
+            let mut errs = Vec::with_capacity(nb);
+            for b in 0..nb {
+                let mc_var = mc(b);
+                let var = jbc.row(b).dot(&jb.row(b)) + mc_var;
+                let ref_scale = (0..jb.ncols())
+                    .map(|k| jb[(b, k)].powi(2) * cov[(k, k)].abs())
+                    .sum::<f64>()
+                    + mc_var;
+                errs.push(checked_variance_sqrt(var, ref_scale)?);
+            }
+            bin_err.push(errs);
+        }
         if need_norms {
             // Jacobian of each integrated (channel, process) yield across all bins of its channel
             let mut jn = DMatrix::zeros(n_norms, model.names.len());
@@ -1103,6 +1329,7 @@ pub(crate) fn yields_detailed(
                 for (ci, idxs) in channel_norm_indices.iter().enumerate() {
                     let k = idxs.len();
                     let mut mat = vec![vec![0.0; k]; k];
+                    let mut mc_diag = vec![0.0; k];
                     let mut pos_in_ch: HashMap<usize, usize> = HashMap::with_capacity(k);
                     for (a, &m1) in idxs.iter().enumerate() {
                         pos_in_ch.insert(m1, a);
@@ -1116,6 +1343,7 @@ pub(crate) fn yields_detailed(
                             let mc_var = (t[bin] * s_x[bin]).powi(2);
                             for &(m1, s1) in &bin_shares[bin] {
                                 let a = pos_in_ch[&m1];
+                                mc_diag[a] += s1 * s1 * mc_var;
                                 for &(m2, s2) in &bin_shares[bin] {
                                     let b = pos_in_ch[&m2];
                                     mat[a][b] += s1 * s2 * mc_var;
@@ -1124,7 +1352,11 @@ pub(crate) fn yields_detailed(
                         }
                     }
                     for (a, &m1) in idxs.iter().enumerate() {
-                        norm_err[m1] = mat[a][a].max(0.0).sqrt();
+                        let ref_scale = (0..jn.ncols())
+                            .map(|col| jn[(m1, col)].powi(2) * cov[(col, col)].abs())
+                            .sum::<f64>()
+                            + mc_diag[a];
+                        norm_err[m1] = checked_variance_sqrt(mat[a][a], ref_scale)?;
                     }
                     proc_cov_mats[ci] = mat;
                 }
@@ -1139,9 +1371,12 @@ pub(crate) fn yields_detailed(
                     }
                 }
                 for m in 0..n_norms {
-                    norm_err[m] = (jnc.row(m).dot(&jn.row(m)) + mc_var_norm[m])
-                        .max(0.0)
-                        .sqrt();
+                    let var = jnc.row(m).dot(&jn.row(m)) + mc_var_norm[m];
+                    let ref_scale = (0..jn.ncols())
+                        .map(|col| jn[(m, col)].powi(2) * cov[(col, col)].abs())
+                        .sum::<f64>()
+                        + mc_var_norm[m];
+                    norm_err[m] = checked_variance_sqrt(var, ref_scale)?;
                 }
             }
         }
@@ -1191,13 +1426,15 @@ pub(crate) fn yields_detailed(
                 let processes: Vec<String> = idxs.iter().map(|&m| norm_keys[m].1.clone()).collect();
                 let covariance = proc_cov_mats[ci].clone();
                 let k = processes.len();
-                let mut correlation = vec![vec![0.0; k]; k];
-                for a in 0..k {
-                    for b in 0..k {
-                        let va = covariance[a][a];
-                        let vb = covariance[b][b];
-                        if va > 0.0 && vb > 0.0 {
-                            correlation[a][b] = (covariance[a][b] / (va * vb).sqrt()).clamp(-1.0, 1.0);
+                let mut correlation = vec![vec![if cov_valid { 0.0 } else { f64::NAN }; k]; k];
+                if cov_valid {
+                    for a in 0..k {
+                        for b in 0..k {
+                            let va = covariance[a][a];
+                            let vb = covariance[b][b];
+                            if va > 0.0 && vb > 0.0 {
+                                correlation[a][b] = (covariance[a][b] / (va * vb).sqrt()).clamp(-1.0, 1.0);
+                            }
                         }
                     }
                 }
@@ -1221,6 +1458,8 @@ pub(crate) fn yields_detailed(
         norms,
         process_covariances,
         toy_predictions,
+        cov_valid,
+        cov_warning,
     })
 }
 
@@ -1273,15 +1512,25 @@ fn given(cov: &DMatrix<f64>, held: &[usize]) -> Option<DMatrix<f64>> {
 
 /// The inverse of the fit's Hessian over the parameters that are not `held`, their rows and columns zero: the
 /// Hessian is put together again from its eigenvalues and eigenvectors, which the fit keeps. `None` when that part
-/// of the Hessian has no inverse either.
+/// of the Hessian is not strictly positive definite.
 fn without(res: &FitResult, held: &[usize]) -> Option<DMatrix<f64>> {
+    if res.message.contains("Hessian not positive definite") {
+        return None;
+    }
     let n = res.names.len();
     if res.eigenvalues.len() != n || res.eigenvectors.shape() != (n, n) {
         return None;
     }
-    let hessian = &res.eigenvectors * DMatrix::from_diagonal(&nalgebra::DVector::from_column_slice(&res.eigenvalues)) * res.eigenvectors.transpose();
+    let hessian = &res.eigenvectors
+        * DMatrix::from_diagonal(&nalgebra::DVector::from_column_slice(&res.eigenvalues))
+        * res.eigenvectors.transpose();
     let rest: Vec<usize> = (0..n).filter(|i| !held.contains(i)).collect();
-    let inverse = DMatrix::from_fn(rest.len(), rest.len(), |r, c| hessian[(rest[r], rest[c])]).try_inverse()?;
+    if rest.is_empty() {
+        return Some(DMatrix::zeros(n, n));
+    }
+    let sub_h = DMatrix::from_fn(rest.len(), rest.len(), |r, c| hessian[(rest[r], rest[c])]);
+    let chol = sub_h.cholesky()?;
+    let inverse = chol.inverse();
     let mut out = DMatrix::zeros(n, n);
     for (r, &i) in rest.iter().enumerate() {
         for (c, &k) in rest.iter().enumerate() {
@@ -1291,6 +1540,19 @@ fn without(res: &FitResult, held: &[usize]) -> Option<DMatrix<f64>> {
     (out.iter().all(|v| v.is_finite()) && rest.iter().all(|&i| out[(i, i)] > 0.0)).then_some(out)
 }
 
+impl Yields {
+    /// Whether all propagated yield uncertainties are finite (`false` when linear propagation
+    /// received a non-finite / non-PD parameter covariance).
+    pub fn uncertainties_finite(&self) -> bool {
+        self.cells.iter().all(|c| c[1].is_finite())
+            && self.bins.iter().all(|b| {
+                b.total_background[1].is_finite()
+                    && b.total_signal[1].is_finite()
+                    && b.total[1].is_finite()
+            })
+    }
+}
+
 /// One fit of the diagnostics, with its post-fit yields.
 #[derive(Debug, Clone)]
 pub struct FitEntry {
@@ -1298,6 +1560,13 @@ pub struct FitEntry {
     pub result: FitResult,
     /// The yields at its minimum.
     pub yields: Yields,
+}
+
+impl FitEntry {
+    /// Whether this fit's yield uncertainties are finite (backed by a valid covariance matrix).
+    pub fn covariance_valid(&self) -> bool {
+        self.yields.uncertainties_finite()
+    }
 }
 
 /// Configuration for [`fit_diagnostics_options`].
@@ -1354,9 +1623,11 @@ pub struct Diagnostics {
     pub fit_b: FitEntry,
     /// The signal-plus-background fit (r free, >= 0), unless skipped.
     pub fit_s: Option<FitEntry>,
-    /// 68% CL profile-likelihood lower error on the POI (`r_hat - r_lo_68`), when `do95` is enabled.
+    /// 68% CL profile-likelihood lower error on the POI (`r_hat - r_lo_68`), computed by default
+    /// whenever `fit_s` converges and `robust_hesse` is false.
     pub r_err_68_lo: Option<f64>,
-    /// 68% CL profile-likelihood upper error on the POI (`r_hi_68 - r_hat`), when `do95` is enabled.
+    /// 68% CL profile-likelihood upper error on the POI (`r_hi_68 - r_hat`), computed by default
+    /// whenever `fit_s` converges and `robust_hesse` is false.
     pub r_err_68_hi: Option<f64>,
     /// 95% CL profile-likelihood lower error on the POI (`r_hat - r_lo_95`), when `do95` is enabled.
     pub r_err_95_lo: Option<f64>,
@@ -1474,9 +1745,16 @@ impl Diagnostics {
                 fixed.insert(n.clone(), json!(res.point[i]));
             }
         }
+        let mut warnings = res.warnings.clone();
+        if !entry.covariance_valid() {
+            warnings.push(
+                "yield uncertainties are undefined (NaN): parameter covariance is non-finite (Hessian not positive definite); try --robust-hesse or fix degenerate parameters"
+                    .to_string(),
+            );
+        }
         json!({
             "nll": res.nll, "edm": res.edm, "converged": res.converged, "message": res.message,
-            "warnings": res.warnings,
+            "warnings": warnings,
             "parameters": parameters,
             "fixed": fixed,
             "bins": self.bins_json(&entry.yields),
@@ -1497,7 +1775,14 @@ fn norms_json(norms: &[NormEntry]) -> Value {
 fn correlation(res: &FitResult) -> Value {
     let n = res.names.len();
     let d: Vec<f64> = (0..n)
-        .map(|i| res.covariance[(i, i)].max(1e-300).sqrt())
+        .map(|i| {
+            let v = res.covariance[(i, i)];
+            if v.is_finite() {
+                v.max(1e-300).sqrt()
+            } else {
+                f64::NAN
+            }
+        })
         .collect();
     let matrix: Vec<Vec<f64>> = (0..n)
         .map(|r| {
@@ -1525,8 +1810,22 @@ pub fn profile_poi_interval(model: &Model, best: &FitResult, rise: f64) -> Resul
     if !best.names.iter().any(|n| n == &poi) {
         return Ok((0.0, 0.0));
     }
-    let k = model.index(&poi);
+    let k = model
+        .names
+        .iter()
+        .position(|n| n == &poi)
+        .ok_or_else(|| format!("profile_poi_interval: POI '{poi}' not found in model"))?;
+    if best.point.len() != model.names.len() {
+        return Err(format!(
+            "profile_poi_interval: FitResult point length {} does not match model parameter count {}",
+            best.point.len(),
+            model.names.len()
+        ));
+    }
     let x0 = best.point[k];
+    if !x0.is_finite() || !best.nll.is_finite() {
+        return Err("profile_poi_interval: best-fit POI value or NLL is non-finite".into());
+    }
     let (lo_bound, hi_bound) = model.bounds[k];
     let mut scan = PoiProfile {
         model,
@@ -1537,6 +1836,11 @@ pub fn profile_poi_interval(model: &Model, best: &FitResult, rise: f64) -> Resul
     };
     let r_lo = scan.crossing(-1.0, rise, lo_bound, hi_bound)?;
     let r_hi = scan.crossing(1.0, rise, lo_bound, hi_bound)?;
+    if !r_lo.is_finite() || !r_hi.is_finite() {
+        return Err(format!(
+            "profile_poi_interval: non-finite crossing bounds ({r_lo}, {r_hi})"
+        ));
+    }
     Ok(((x0 - r_lo).max(0.0), (r_hi - x0).max(0.0)))
 }
 
@@ -1549,7 +1853,7 @@ struct PoiProfile<'a> {
 }
 
 impl<'a> PoiProfile<'a> {
-    fn at(&mut self, value: f64) -> FitResult {
+    fn at(&mut self, value: f64) -> Result<FitResult, String> {
         let mut near = 0;
         for (i, (x, _)) in self.solutions.iter().enumerate() {
             if (x - value).abs() < (self.solutions[near].0 - value).abs() {
@@ -1562,11 +1866,9 @@ impl<'a> PoiProfile<'a> {
             &fixed,
             Some(&self.solutions[near].1),
             &crate::quiet,
-        )
-        .expect("the POI exists in the model");
+        )?;
         if self.solutions[near].0 != self.best.point[self.k] {
-            let alt = fit(self.model, &fixed, Some(&self.best.point), &crate::quiet)
-                .expect("the POI exists in the model");
+            let alt = fit(self.model, &fixed, Some(&self.best.point), &crate::quiet)?;
             if alt.nll < res.nll {
                 res = alt;
             }
@@ -1577,7 +1879,7 @@ impl<'a> PoiProfile<'a> {
                 None => self.solutions.push((value, res.point.clone())),
             }
         }
-        res
+        Ok(res)
     }
 
     fn crossing(&mut self, direction: f64, rise: f64, lo: f64, hi: f64) -> Result<f64, String> {
@@ -1601,14 +1903,14 @@ impl<'a> PoiProfile<'a> {
         let mut a = x0;
         for _ in 0..50 {
             let b = (x0 + direction * step).clamp(lo, hi);
-            let nll_b = self.at(b).nll;
+            let nll_b = self.at(b)?.nll;
             if !nll_b.is_finite() {
                 // Stepped outside the finite-NLL domain: bisect back to a finite bracket.
                 let (mut fin, mut inf_pt) = (a, b);
                 let mut hi_fin = None;
                 for _ in 0..40 {
                     let mid = 0.5 * (fin + inf_pt);
-                    let nm = self.at(mid).nll;
+                    let nm = self.at(mid)?.nll;
                     if !nm.is_finite() {
                         inf_pt = mid;
                     } else if nm - min_nll - rise > 0.0 {
@@ -1622,20 +1924,58 @@ impl<'a> PoiProfile<'a> {
                     }
                 }
                 if let Some(end) = hi_fin {
+                    let mut fit_err: Option<String> = None;
                     let mut f = |v: f64| {
-                        let n = self.at(v).nll;
-                        if n.is_finite() { n - min_nll - rise } else { 1e30 }
+                        if fit_err.is_some() {
+                            return f64::NAN;
+                        }
+                        match self.at(v) {
+                            Ok(r) => {
+                                if r.nll.is_finite() {
+                                    r.nll - min_nll - rise
+                                } else {
+                                    1e30
+                                }
+                            }
+                            Err(e) => {
+                                fit_err = Some(e);
+                                f64::NAN
+                            }
+                        }
                     };
-                    return brentq(&mut f, fin.min(end), fin.max(end), 1e-6, 1e-6, 100);
+                    let root = brentq(&mut f, fin.min(end), fin.max(end), 1e-6, 1e-6, 100);
+                    if let Some(e) = fit_err {
+                        return Err(e);
+                    }
+                    return root;
                 }
                 return Ok(fin);
             }
             if nll_b - min_nll - rise > 0.0 {
+                let mut fit_err: Option<String> = None;
                 let mut f = |v: f64| {
-                    let n = self.at(v).nll;
-                    if n.is_finite() { n - min_nll - rise } else { 1e30 }
+                    if fit_err.is_some() {
+                        return f64::NAN;
+                    }
+                    match self.at(v) {
+                        Ok(r) => {
+                            if r.nll.is_finite() {
+                                r.nll - min_nll - rise
+                            } else {
+                                1e30
+                            }
+                        }
+                        Err(e) => {
+                            fit_err = Some(e);
+                            f64::NAN
+                        }
+                    }
                 };
-                return brentq(&mut f, a.min(b), a.max(b), 1e-6, 1e-6, 100);
+                let root = brentq(&mut f, a.min(b), a.max(b), 1e-6, 1e-6, 100);
+                if let Some(e) = fit_err {
+                    return Err(e);
+                }
+                return root;
             }
             if (direction < 0.0 && b <= lo) || (direction > 0.0 && b >= hi) {
                 return Ok(b);
@@ -1647,16 +1987,63 @@ impl<'a> PoiProfile<'a> {
     }
 }
 
+/// Fixed parameter specification for the background-only (`fit_b`) fit.
+///
+/// Fixes all model POIs (`model.pois`, falling back to `model.poi` if `pois` is empty) to `0.0`
+/// so every signal component is zeroed in the background-only hypothesis (preserving the
+/// `REV-PHYS-08.3` multi-POI contract). Shared between [`fit_diagnostics_options`] and
+/// [`crate::postfit_shapes::compute_postfit_shapes`] so both engines produce identical `fit_b`
+/// shapes on multi-POI models (`INF-09`). Note: CMS Combine's `FitDiagnostics.cc` fixes only the
+/// primary POI; when multiple POIs are present, callers log a note documenting that all POIs are
+/// fixed to `0`.
+pub fn background_only_fixed(model: &Model) -> Vec<(String, f64)> {
+    if model.pois.is_empty() {
+        vec![(model.poi.clone(), 0.0)]
+    } else {
+        model
+            .pois
+            .iter()
+            .map(|&idx| (model.names[idx].clone(), 0.0))
+            .collect()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn fit_entry_detailed(
     model: &Model,
-    result: FitResult,
+    label: &str,
+    mut result: FitResult,
     toys: usize,
     seed: u64,
     scale: f64,
-    extras: YieldExtras,
+    mut extras: YieldExtras,
+    log: &dyn Fn(&str),
 ) -> Result<(FitEntry, DetailedYields), String> {
     let cov = full_covariance(model, &result) * scale;
-    let detail = yields_detailed(model, &result.point, &cov, toys, seed, false, scale, extras)?;
+    extras.allow_nan_covariance = toys == 0;
+    let detail = yields_detailed(model, &result.point, &cov, toys, seed, false, scale, extras)
+        .map_err(|e| {
+            if !result.converged {
+                let msg = format!(
+                    "{label}: fit did not converge ({}; EDM = {}); {e}",
+                    result.message,
+                    g(result.edm, 4)
+                );
+                log(&format!("  WARNING: {msg}"));
+                msg
+            } else {
+                format!("{label}: {e}")
+            }
+        })?;
+    if !detail.cov_valid {
+        result.converged = false;
+        let reason = detail
+            .cov_warning
+            .as_deref()
+            .unwrap_or("parameter covariance is non-finite (Hessian not positive definite)");
+        let warn_msg = format!("{label}: yield uncertainties are undefined (NaN): {reason}");
+        log(&format!("  WARNING: {warn_msg}"));
+    }
     let entry = FitEntry {
         result,
         yields: detail.yields.clone(),
@@ -1696,6 +2083,14 @@ pub fn fit_diagnostics_options(
     options: &FitDiagnosticsOptions,
     log: &dyn Fn(&str),
 ) -> Result<Diagnostics, String> {
+    for (i, &n) in model.n_obs.iter().enumerate() {
+        try_garwood(n).map_err(|e| {
+            format!(
+                "fit_diagnostics: invalid observation in bin '{}': {e}",
+                model.bins[i]
+            )
+        })?;
+    }
     let poi = model.poi.clone();
     let prior = prior_covariance(model);
     let nuisances_prefit_res = Some(prefit_nuisance_summary(model));
@@ -1703,6 +2098,7 @@ pub fn fit_diagnostics_options(
         norms: options.save_normalizations,
         process_covariances: false,
         toy_predictions: options.save_predictions_per_toy,
+        allow_nan_covariance: false,
     };
     // pre-fit: the parameters where the model starts, r = 1 (Combine's `preFitValue`)
     let prefit_detail = yields_detailed(
@@ -1715,29 +2111,53 @@ pub fn fit_diagnostics_options(
         1.0,
         extras,
     )?;
-    log("background-only fit (r = 0):");
-    let mut fb = fit(model, &[(poi.clone(), 0.0)], None, log)?;
+    let b_only_fixed = background_only_fixed(model);
+    if b_only_fixed.len() > 1 {
+        let names: Vec<&str> = b_only_fixed.iter().map(|(n, _)| n.as_str()).collect();
+        log(&format!(
+            "note: background-only fit fixes all POIs [{}] = 0 (note: CMS Combine FitDiagnostics fixes only primary POI '{}')",
+            names.join(", "),
+            poi
+        ));
+        log(&format!("background-only fit (all POIs [{}] = 0):", names.join(", ")));
+    } else {
+        log(&format!("background-only fit ({poi} = 0):"));
+    }
+    let mut fb = fit(model, &b_only_fixed, None, log)?;
     if options.robust_hesse {
         crate::robust_hesse::apply(model, &mut fb, log);
     }
     let fb_point = fb.point.clone();
     let (fit_b, fit_b_detail) = fit_entry_detailed(
         model,
+        "FitDiagnostics (fit_b)",
         fb,
         options.toys,
         options.seed,
         options.cov_scale,
         extras,
+        log,
     )?;
     let (fit_s, fit_s_detail) = if options.skip_sb {
         (None, None)
     } else {
         let mut fs = if options.init_from_bonly {
             log("signal-plus-background fit (r free, >= 0, initialized from B-only):");
-            let poi_idx = model.index(&poi);
-            let (lo, hi) = model.bounds[poi_idx];
-            let r_init = model.initial[poi_idx].clamp(lo, hi);
-            let start = model.with_value(&fb_point, &poi, r_init);
+            let mut start = fb_point.clone();
+            if model.pois.is_empty() {
+                let poi_idx = model
+                    .names
+                    .iter()
+                    .position(|n| n == &poi)
+                    .ok_or_else(|| format!("fit_diagnostics: POI '{poi}' not found in model"))?;
+                let (lo, hi) = model.bounds[poi_idx];
+                start[poi_idx] = model.initial[poi_idx].clamp(lo, hi);
+            } else {
+                for &poi_idx in &model.pois {
+                    let (lo, hi) = model.bounds[poi_idx];
+                    start[poi_idx] = model.initial[poi_idx].clamp(lo, hi);
+                }
+            }
             let first = fit(model, &[], Some(&start), log)?;
             let alt = fit(model, &[], Some(&fb_point), &crate::quiet)?;
             if alt.nll < first.nll { alt } else { first }
@@ -1752,20 +2172,26 @@ pub fn fit_diagnostics_options(
         }
         let (entry, detail) = fit_entry_detailed(
             model,
+            "FitDiagnostics (fit_s)",
             fs,
             options.toys,
             options.seed,
             options.cov_scale,
             extras,
+            log,
         )?;
         (Some(entry), Some(detail))
     };
 
-    let (r_err_68_lo, r_err_68_hi, r_err_95_lo, r_err_95_hi) = if options.do95 {
-        if let Some(fs) = &fit_s {
+    let (r_err_68_lo, r_err_68_hi, r_err_95_lo, r_err_95_hi) = if let Some(fs) = &fit_s {
+        if fs.result.converged && !options.robust_hesse {
             let (lo68, hi68) = profile_poi_interval(model, &fs.result, DELTA_NLL_68)?;
-            let (lo95, hi95) = profile_poi_interval(model, &fs.result, delta_nll_95())?;
-            (Some(lo68), Some(hi68), Some(lo95), Some(hi95))
+            if options.do95 {
+                let (lo95, hi95) = profile_poi_interval(model, &fs.result, delta_nll_95())?;
+                (Some(lo68), Some(hi68), Some(lo95), Some(hi95))
+            } else {
+                (Some(lo68), Some(hi68), None, None)
+            }
         } else {
             (None, None, None, None)
         }
@@ -1874,7 +2300,20 @@ pub fn prepost_csv(diag: &Diagnostics, path: &Path, which: &str) -> Result<PathB
     for (i, b) in diag.bins.iter().enumerate() {
         let pre = diag.prefit.bins[i].total_background;
         let post = post.bins[i].total_background;
+        if !pre[0].is_finite() || !pre[1].is_finite() {
+            return Err(format!(
+                "prepost_csv: non-finite pre-fit yield or uncertainty in bin '{b}' ({}, {})",
+                pre[0], pre[1]
+            ));
+        }
+        if !post[0].is_finite() || !post[1].is_finite() {
+            return Err(format!(
+                "prepost_csv: non-finite post-fit yield or uncertainty in bin '{b}' for '{which}' (Hessian not positive definite); refusing to write invalid uncertainty CSV (try --robust-hesse)"
+            ));
+        }
         let n = diag.data[i];
+        let d_err = try_data_error(n)
+            .map_err(|e| format!("prepost_csv: invalid observation in bin '{b}': {e}"))?;
         rows.push(format!(
             "{b} 1 {} {} {} {} {} {}",
             g(pre[0], 6),
@@ -1882,7 +2321,7 @@ pub fn prepost_csv(diag: &Diagnostics, path: &Path, which: &str) -> Result<PathB
             g(post[0], 6),
             g(post[1], 6),
             g(n, 6),
-            g(data_error(n), 6)
+            g(d_err, 6)
         ));
         z.push(format!(
             "{} {b} {} {} {}",

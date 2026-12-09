@@ -45,7 +45,8 @@ use serde_json::{json, Map, Value};
 
 use crate::datacard::Datacard;
 use crate::diagnostics::{
-    full_covariance, prior_covariance, yields_detailed, ChannelProcessCovariance, YieldExtras,
+    background_only_fixed, bb_conditional_variance, full_covariance, prior_covariance,
+    validate_covariance, yields_detailed, ChannelProcessCovariance, YieldExtras,
 };
 use crate::fit::{fit, FitResult};
 use crate::model::Model;
@@ -529,6 +530,12 @@ pub fn schur_complement(cov: &DMatrix<f64>, frozen: &[usize]) -> Result<DMatrix<
             cov.ncols()
         ));
     }
+    if cov.iter().any(|v| !v.is_finite()) {
+        return Err(
+            "schur_complement: covariance contains non-finite entries (Hessian not positive definite)"
+                .into(),
+        );
+    }
     let mut b_idx: Vec<usize> = frozen.to_vec();
     b_idx.sort_unstable();
     b_idx.dedup();
@@ -624,6 +631,15 @@ fn condition_point_and_cov_map(
     frozen_map: &HashMap<usize, Option<f64>>,
 ) -> Result<(Vec<f64>, DMatrix<f64>), String> {
     let n = model.names.len();
+    if point.iter().any(|v| !v.is_finite()) {
+        return Err("condition_covariance_and_point: parameter point contains non-finite entries".into());
+    }
+    if cov.iter().any(|v| !v.is_finite()) {
+        return Err(
+            "condition_covariance_and_point: covariance contains non-finite entries (Hessian not positive definite)"
+                .into(),
+        );
+    }
     if frozen_map.is_empty() {
         return Ok((point.to_vec(), cov.clone()));
     }
@@ -690,6 +706,10 @@ fn condition_model_point_and_cov(
     prefit: bool,
     frozen_params: &[String],
 ) -> Result<ConditionedStage, String> {
+    validate_covariance(cov, 1.0)?;
+    if point.iter().any(|v| !v.is_finite()) {
+        return Err("postfit_shapes: parameter vector contains non-finite entries".into());
+    }
     if frozen_params.is_empty() {
         return Ok(ConditionedStage {
             model: None,
@@ -769,18 +789,7 @@ fn condition_model_point_and_cov(
 
         let s_x_sq: Vec<f64> = active_bb
             .iter()
-            .map(|&(b, _)| {
-                let mu = (nu_b[b] + t_hat[b] * x_hat[b]).max(1e-12);
-                let is_pinned = model.mc_stat_model == crate::model::McStatModel::GaussianBbLite
-                    && model.n_obs[b] == 0.0
-                    && t_hat[b] > 0.0
-                    && (-nu_b[b] / t_hat[b]) > (model.bb_gobs[b] - t_hat[b]);
-                if is_pinned {
-                    0.0
-                } else {
-                    1.0 / (1.0 + model.n_obs[b] * t_hat[b] * t_hat[b] / (mu * mu))
-                }
-            })
+            .map(|&(b, _)| bb_conditional_variance(model, b, nu_b[b], x_hat[b], t_hat[b], false, 1.0))
             .collect();
 
         let dim = n + k_bb;
@@ -956,12 +965,20 @@ fn build_stage_shapes(
     prefit: bool,
     options: &PostFitShapesOptions,
 ) -> Result<StageShapes, String> {
-    let cond = condition_model_point_and_cov(model, params, cov, prefit, &options.frozen_params)?;
+    validate_covariance(cov, 1.0).map_err(|e| format!("postfit_shapes ({stage}): {e}"))?;
+    if params.iter().any(|v| !v.is_finite()) {
+        return Err(format!(
+            "postfit_shapes ({stage}): parameter vector contains non-finite entries"
+        ));
+    }
+    let cond = condition_model_point_and_cov(model, params, cov, prefit, &options.frozen_params)
+        .map_err(|e| format!("postfit_shapes ({stage}): {e}"))?;
     let eff_model = cond.model.as_ref().unwrap_or(model);
     let extras = YieldExtras {
         norms: false,
         process_covariances: options.covariance,
         toy_predictions: false,
+        allow_nan_covariance: false,
     };
     let detail = yields_detailed(
         eff_model,
@@ -1111,32 +1128,55 @@ pub fn compute_postfit_shapes_from_fits(
         )?);
     }
     let stage_fit_b = if options.include_fit_b {
-        let fb = fit_b.expect("checked above");
+        let fb = fit_b.ok_or_else(|| {
+            "postfit_shapes: include_fit_b is true, but no B-only FitResult was provided"
+                .to_string()
+        })?;
         let cov_b = full_covariance(model, fb);
-        Some(build_stage_shapes(
-            model,
-            &channels,
-            "fit_b",
-            &fb.point,
-            &cov_b,
-            false,
-            options,
-        )?)
+        Some(
+            build_stage_shapes(
+                model,
+                &channels,
+                "fit_b",
+                &fb.point,
+                &cov_b,
+                false,
+                options,
+            )
+            .map_err(|e| {
+                if !fb.converged {
+                    format!("{e} (fit_b status: {})", fb.message)
+                } else {
+                    e
+                }
+            })?,
+        )
     } else {
         None
     };
     let stage_fit_s = if options.include_fit_s {
-        let fs = fit_s.expect("checked above");
+        let fs = fit_s.ok_or_else(|| {
+            "postfit_shapes: include_fit_s is true, but no S+B FitResult was provided".to_string()
+        })?;
         let cov_s = full_covariance(model, fs);
-        Some(build_stage_shapes(
-            model,
-            &channels,
-            "fit_s",
-            &fs.point,
-            &cov_s,
-            false,
-            options,
-        )?)
+        Some(
+            build_stage_shapes(
+                model,
+                &channels,
+                "fit_s",
+                &fs.point,
+                &cov_s,
+                false,
+                options,
+            )
+            .map_err(|e| {
+                if !fs.converged {
+                    format!("{e} (fit_s status: {})", fs.message)
+                } else {
+                    e
+                }
+            })?,
+        )
     } else {
         None
     };
@@ -1183,18 +1223,26 @@ pub fn compute_postfit_shapes(
                 .into(),
         );
     }
-    let b_only_fixed: Vec<(String, f64)> = if model.pois.is_empty() {
-        vec![(model.poi.clone(), 0.0)]
-    } else {
-        model
-            .pois
-            .iter()
-            .map(|&idx| (model.names[idx].clone(), 0.0))
-            .collect()
-    };
+    let b_only_fixed = background_only_fixed(model);
     let fit_b = if options.include_fit_b || options.include_fit_s {
+        if b_only_fixed.len() > 1 {
+            let names: Vec<&str> = b_only_fixed.iter().map(|(n, _)| n.as_str()).collect();
+            log(&format!(
+                "note: postfit_shapes background-only fit fixes all POIs [{}] = 0 (note: CMS Combine FitDiagnostics fixes only primary POI '{}')",
+                names.join(", "),
+                model.poi
+            ));
+            log(&format!(
+                "postfit_shapes: background-only fit (all POIs [{}] = 0):",
+                names.join(", ")
+            ));
+        } else {
+            log(&format!(
+                "postfit_shapes: background-only fit ({} = 0):",
+                model.poi
+            ));
+        }
         // Also run B-only when fit_s is requested so we can warm-start S+B from B-only (matching FitDiagnostics)
-        log("postfit_shapes: background-only fit (all POIs = 0):");
         Some(fit(model, &b_only_fixed, None, log)?)
     } else {
         None

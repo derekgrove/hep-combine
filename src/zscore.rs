@@ -2,14 +2,16 @@
 //! saturated chi-square: hep-combine's own, stated definition.
 //!
 //! For a bin with post-fit background b +- s and n observed events, the prediction is Poisson(n | mu) with mu drawn
-//! from a Gaussian(b, s) truncated at 0. Integrating over mu (Gauss-Hermite, 64 points; no toys, so no randomness):
+//! from a Gaussian(b, s) truncated at 0. Integrating over mu with 4-panel x 16-point composite Gauss-Legendre
+//! quadrature in log-shifted density (no toys, so no randomness):
 //!
 //! ```text
 //! p_excess  = P(N >= n),  p_deficit = P(N <= n);
 //! z = +Phi^-1(1 - p_excess) when n > b, -Phi^-1(1 - p_deficit) when n < b (0 when either p >= 0.5).
 //! ```
 //!
-//! The saturated chi-square of a bin is 2 (b - n + n log(n / b)), the Poisson deviance; the total is its sum.
+//! The saturated chi-square of a bin is `2 (mu - n + n log(n / mu))`, the Poisson deviance, where `mu` is
+//! `total` (signal + background) for `"fit_s"` and `total_background` for `"fit_b"` / `"prefit"`; the total is its sum.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -129,6 +131,9 @@ fn poisson_at_most(n: f64, mu: f64) -> f64 {
 /// using 4-panel × 16-point composite Gauss–Legendre quadrature in log-shifted density so the
 /// result is machine-accurate (`~1e-15`), $C^\infty$, and strictly monotone in `b` (`REV-STAT-07.6a`).
 pub fn bin_z(n: f64, b: f64, s: f64) -> (f64, f64, f64) {
+    if !n.is_finite() || n < 0.0 || !b.is_finite() || s.is_nan() {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
     let (p_excess, p_deficit) = if !(s > 0.0 && s.is_finite()) {
         let mu = b.max(1e-12);
         (poisson_at_least(n, mu), poisson_at_most(n, mu))
@@ -189,7 +194,8 @@ pub struct ZRow {
     pub p_excess: f64,
     /// P(N <= n).
     pub p_deficit: f64,
-    /// The bin's saturated chi-square, 2 (b - n + n log(n / b)).
+    /// The bin's saturated chi-square, `2 (mu - n + n log(n / mu))` (using `total` for `"fit_s"`
+    /// and `total_background` for `"fit_b"` / `"prefit"`).
     pub sat_chi2: f64,
 }
 
@@ -206,10 +212,14 @@ pub struct ZScores {
     pub masked_bins: usize,
 }
 
-/// The z-scores against the total background of fit `which` ("fit_b", "fit_s" or "prefit").
+/// The z-scores against the total background of fit `which` ("fit_b", "fit_s" or "prefit"), and
+/// the saturated chi-square deviance (against `total` for `"fit_s"` and `total_background`
+/// otherwise, `INF-13`).
 ///
 /// Masked bins (`diag.masked_bins[i] == true`) are excluded from `rows`, `saturated_chi2`,
 /// and `ndof_bins` so hidden signal-region observations neither leak nor distort the fit summary.
+/// Returns an error if any unmasked bin has a negative/non-finite observation, non-finite
+/// prediction/uncertainty, negative expected yield, or `n > 0` with non-positive expected yield.
 pub fn zscores(diag: &Diagnostics, which: &str) -> Result<ZScores, String> {
     let fit = diag
         .yields_of(which)
@@ -221,10 +231,32 @@ pub fn zscores(diag: &Diagnostics, which: &str) -> Result<ZScores, String> {
             masked_bins += 1;
             continue;
         }
-        let [bkg, err] = fit.bins[i].total_background;
         let n = diag.data[i];
+        crate::diagnostics::try_garwood(n)
+            .map_err(|e| format!("zscores: invalid observation in bin '{bin}': {e}"))?;
+        let [bkg, err] = fit.bins[i].total_background;
+        let exp = if which == "fit_s" {
+            fit.bins[i].total[0]
+        } else {
+            bkg
+        };
+        if !bkg.is_finite() || !err.is_finite() || !exp.is_finite() {
+            return Err(format!(
+                "zscores: non-finite prediction or uncertainty in bin '{bin}' (b = {bkg}, b_err = {err}, expected = {exp})"
+            ));
+        }
+        if bkg < 0.0 || exp < 0.0 {
+            return Err(format!(
+                "zscores: negative expected yield in bin '{bin}' (b = {bkg}, expected = {exp})"
+            ));
+        }
+        if n > 0.0 && exp <= 0.0 {
+            return Err(format!(
+                "zscores: non-positive expected yield ({exp}) in bin '{bin}' with observed count {n} > 0 (saturated chi-square is undefined)"
+            ));
+        }
         let (z, p_excess, p_deficit) = bin_z(n, bkg, err);
-        let log_term = if n > 0.0 { n * (n / bkg).ln() } else { 0.0 };
+        let log_term = if n > 0.0 { n * (n / exp).ln() } else { 0.0 };
         rows.push(ZRow {
             bin: bin.clone(),
             n,
@@ -233,7 +265,7 @@ pub fn zscores(diag: &Diagnostics, which: &str) -> Result<ZScores, String> {
             z,
             p_excess,
             p_deficit,
-            sat_chi2: 2.0 * (bkg - n + log_term),
+            sat_chi2: 2.0 * (exp - n + log_term),
         });
     }
     rows.sort_by(|a, b| b.z.abs().total_cmp(&a.z.abs())); // stable: ties keep the card's order
@@ -551,7 +583,10 @@ impl GofSummary {
                         avail.join(", ")
                     ));
                 }
-                let (k, v) = obj.iter().next().unwrap();
+                let (k, v) = obj
+                    .iter()
+                    .next()
+                    .ok_or_else(|| "gof.json: empty JSON object".to_string())?;
                 (k.clone(), v)
             }
         };
