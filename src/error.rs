@@ -85,46 +85,66 @@ impl CombineError {
     ///
     /// Prefer constructing exact variants directly when the error source is typed (e.g.
     /// `std::io::Error`, [`DatacardError`], or explicit validation checks).
+    ///
+    /// To prevent user filesystem paths or parameter/channel identifiers (such as `toml_cards/`,
+    /// `nanoAOD/`, `schemas/`, `singular_region.txt`, or `'resonance'`) from misclassifying
+    /// errors (`CLI-16`), quoted identifiers and path-like tokens are masked out before matching
+    /// word-bounded diagnostic phrases.
     pub fn classify(message: impl Into<String>) -> Self {
         let msg = message.into();
-        let lower = msg.to_ascii_lowercase();
+        let diag = sanitize_for_classification(&msg);
 
-        if lower.contains("no such file")
-            || lower.contains("failed to open")
-            || lower.contains("cannot read")
-            || lower.contains("cannot write")
-            || lower.contains("cannot create")
-            || lower.contains("permission denied")
-            || lower.contains("os error 2")
-        {
+        if has_any_phrase(
+            &diag,
+            &[
+                "no such file",
+                "failed to open",
+                "cannot open",
+                "cannot read",
+                "cannot write",
+                "cannot create",
+                "permission denied",
+                "os error 2",
+                "is a directory",
+            ],
+        ) {
             return CombineError::Io {
                 path: None,
                 message: msg,
             };
         }
 
-        if lower.contains("not supported")
-            || lower.contains("unsupported")
-            || lower.contains("has no roomultipdf")
-            || lower.contains("built without the plots feature")
-        {
+        if has_any_phrase(
+            &diag,
+            &[
+                "not supported",
+                "unsupported",
+                "has no roomultipdf",
+                "built without the plots feature",
+            ],
+        ) {
             return CombineError::Unsupported(msg);
         }
 
-        if lower.contains("unknown parameter")
-            || lower.contains("unknown poi")
-            || lower.contains("unknown nuisance")
-            || lower.contains("unknown channel")
-            || lower.contains("unknown group")
-            || lower.contains("not found in model")
-        {
-            let kind = if lower.contains("poi") {
+        if has_any_phrase(
+            &diag,
+            &[
+                "unknown parameter",
+                "unknown poi",
+                "unknown nuisance",
+                "unknown channel",
+                "unknown group",
+                "not found in model",
+                "no such parameter",
+            ],
+        ) {
+            let kind = if contains_word_phrase(&diag, "unknown poi") {
                 "poi"
-            } else if lower.contains("nuisance") {
+            } else if contains_word_phrase(&diag, "unknown nuisance") {
                 "nuisance"
-            } else if lower.contains("channel") {
+            } else if contains_word_phrase(&diag, "unknown channel") {
                 "channel"
-            } else if lower.contains("group") {
+            } else if contains_word_phrase(&diag, "unknown group") {
                 "group"
             } else {
                 "parameter"
@@ -136,43 +156,160 @@ impl CombineError {
             };
         }
 
-        if lower.contains("root file")
-            || lower.contains("rooworkspace")
-            || lower.contains("tstreamerinfo")
-            || lower.contains("histogram")
-            || lower.contains("malformed root")
-        {
+        if has_any_phrase(
+            &diag,
+            &[
+                "malformed root",
+                "invalid root",
+                "corrupt root",
+                "unreadable root",
+                "root file",
+                "rooworkspace",
+                "tstreamerinfo",
+                "no histogram",
+                "invalid histogram",
+                "corrupt histogram",
+                "malformed histogram",
+                "3d histogram",
+                "data_obs histogram",
+            ],
+        ) {
             return CombineError::RootData(msg);
         }
 
-        if lower.contains("invalid json")
-            || lower.contains("expected json")
-            || lower.contains("missing or invalid")
-            || lower.contains("invalid poi bounds")
-            || lower.contains("must be in (0, 1)")
-            || lower.contains("must be finite")
-            || lower.contains("must be >=")
-            || lower.contains("must be > 0")
-            || lower.contains("schema")
-            || lower.contains("toml")
-        {
+        if has_any_phrase(
+            &diag,
+            &[
+                "invalid json",
+                "expected json",
+                "invalid toml",
+                "toml parse",
+                "failed to parse toml",
+                "declarative toml",
+                "missing or invalid",
+                "invalid poi bounds",
+                "must be in (0, 1)",
+                "must be finite",
+                "must be >=",
+                "must be > 0",
+                "invalid schema",
+                "schema error",
+                "schema validation",
+                "unknown top-level declarative workspace key",
+            ],
+        ) {
             return CombineError::Schema(msg);
         }
 
-        if lower.contains("nan")
-            || lower.contains("non-finite")
-            || lower.contains("singular")
-            || lower.contains("not converged")
-            || lower.contains("did not converge")
-            || lower.contains("bracket")
-            || lower.contains("underflow")
-            || lower.contains("hessian")
-        {
+        if has_any_phrase(
+            &diag,
+            &[
+                "nan",
+                "non-finite",
+                "singular matrix",
+                "singular hessian",
+                "singular covariance",
+                "is singular",
+                "near-singular",
+                "not converged",
+                "did not converge",
+                "failed to bracket",
+                "bracketing failed",
+                "cannot bracket",
+                "could not bracket",
+                "numerical underflow",
+                "hessian inversion",
+                "hessian failed",
+                "indefinite hessian",
+                "non-positive-definite",
+            ],
+        ) {
             return CombineError::Numerical(msg);
         }
 
         CombineError::Other(msg)
     }
+}
+
+/// Mask out quoted user identifiers (`'...'`, `"..."`) and path-like tokens (containing `/`, `\`,
+/// or common file extensions) so user names and paths cannot trigger false classifications.
+fn sanitize_for_classification(msg: &str) -> String {
+    // Pass 1: replace quoted spans `'...'` and `"..."` with spaces.
+    let mut unquoted = String::with_capacity(msg.len());
+    let mut quote: Option<char> = None;
+    for ch in msg.chars() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+                unquoted.push(' ');
+            }
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            unquoted.push(' ');
+        } else {
+            unquoted.push(ch);
+        }
+    }
+
+    // Pass 2: drop whitespace-delimited tokens that look like filesystem paths or filenames.
+    let mut out = String::with_capacity(unquoted.len());
+    for token in unquoted.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if is_path_like_token(token) {
+            out.push_str("<path>");
+        } else {
+            out.push_str(&token.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+fn is_path_like_token(token: &str) -> bool {
+    let trimmed = token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | ':'));
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        return true;
+    }
+    // Strip optional `:line` / `:line:col` suffix on filename tokens like `singular_region.txt:12`.
+    let head = trimmed.split(':').next().unwrap_or(trimmed);
+    let lower = head.to_ascii_lowercase();
+    const EXTS: &[&str] = &[
+        ".txt", ".root", ".toml", ".json", ".hs3", ".csv", ".tsv", ".py", ".dat", ".card", ".yaml",
+        ".yml", ".svg", ".png", ".pdf", ".html", ".log",
+    ];
+    EXTS.iter().any(|ext| lower.len() > ext.len() && lower.ends_with(ext))
+}
+
+fn has_any_phrase(haystack: &str, phrases: &[&str]) -> bool {
+    phrases.iter().any(|&p| contains_word_phrase(haystack, p))
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn contains_word_phrase(haystack: &str, phrase: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let pb = phrase.as_bytes();
+    if pb.is_empty() || pb.len() > hb.len() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(phrase) {
+        let pos = start + rel;
+        let end = pos + pb.len();
+        let left_ok = pos == 0 || !is_ident_byte(hb[pos - 1]);
+        let right_ok = end == hb.len() || !is_ident_byte(hb[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
 }
 
 fn extract_quoted_name(msg: &str) -> Option<String> {
@@ -328,5 +465,72 @@ mod tests {
 
         let s_err: CombineError = String::from("raw").into();
         assert_eq!(s_err.kind(), "other");
+    }
+
+    #[test]
+    fn classify_does_not_misclassify_paths_or_identifiers() {
+        // Adversarial paths and English words/identifiers (`CLI-16`):
+        let must_be_other = [
+            "/data/toml_cards/card.txt: unexpected failure",
+            "toml_cards/run2/card.txt: unexpected failure",
+            "/data/nanoAOD/signal_sr.txt: unexpected failure",
+            "nanoAOD/card.txt: unexpected failure",
+            "singular_region.txt: unexpected failure",
+            "/tmp/singular_region.txt:12: unexpected failure",
+            "/data/schemas/v2/card.txt: unexpected failure",
+            "resonance parameter out of bounds",
+            "parameter 'resonance' failed check",
+            "parameter 'nan' could not be initialized",
+            "parameter 'toml' could not be initialized",
+            "channel 'underflow_cr' has empty yield",
+            "channel 'histogram_bin' rejected",
+            "bracket_cut.txt: unexpected failure",
+        ];
+        for msg in must_be_other {
+            let err = CombineError::classify(msg);
+            assert_eq!(
+                err.kind(),
+                "other",
+                "adversarial message should classify as 'other', got {:?} for: {msg}",
+                err
+            );
+        }
+
+        // Genuine diagnostics with adversarial paths still classify accurately:
+        assert_eq!(
+            CombineError::classify(
+                "failed to open /data/toml_cards/nanoAOD/singular_region.txt: No such file or directory"
+            )
+            .kind(),
+            "io"
+        );
+        let unk = CombineError::classify("unknown POI 'nanoAOD'");
+        assert_eq!(
+            unk,
+            CombineError::UnknownName {
+                kind: "poi",
+                name: "nanoAOD".into(),
+            }
+        );
+        assert_eq!(
+            CombineError::classify("fit did not converge: singular Hessian").kind(),
+            "numerical"
+        );
+        assert_eq!(
+            CombineError::classify("NLL returned NaN at step 3").kind(),
+            "numerical"
+        );
+        assert_eq!(
+            CombineError::classify("invalid TOML at line 4: expected key").kind(),
+            "schema"
+        );
+        assert_eq!(
+            CombineError::classify("no RooWorkspace keys found in ROOT file").kind(),
+            "root_data"
+        );
+        assert_eq!(
+            CombineError::classify("workspace has no RooMultiPdf discrete slots").kind(),
+            "unsupported"
+        );
     }
 }

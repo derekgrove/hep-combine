@@ -5,7 +5,7 @@ colour map of the 95% CL cross-section upper limit (r x sigma_theory, log scale,
 (r = 1) in magenta with its +-1 sigma band dashed, the observed in black, a grid, "CMS Preliminary". The
 limit is interpolated linearly in 1/r over a Delaunay triangulation of the mass points, as ROOT's TGraph2D does.
 
-Needs matplotlib (pip install 'hep-combine[plots]').
+Needs matplotlib (pip install 'hep-combine-ref[plots]').
 """
 import re
 

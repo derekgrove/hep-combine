@@ -1,13 +1,13 @@
-"""hep-combine command line.
+"""hep-combine-ref command line (`python -m hep_combine_ref`).
 
-    hep-combine summary      <card>
-    hep-combine lint         <card> [--max-kappa 3]
-    hep-combine fit          <card> [--fix r=0] [--starts N] [--json out.json]
-    hep-combine limits       <card> [<card> ...] [--json limits.json] [--blind] [--cl 0.95]
-    hep-combine significance <card> [<card> ...] [--expected [--expect-signal 1]] [--json out.json]
-    hep-combine diagnostics  <card> --out DIR [--toys 200] [--groups groups.toml] [--no-plots]
-    hep-combine impacts      <card> --out DIR [--r-min 0] [--top 30]
-    hep-combine plot-limits  <limits.json> --out FILE [--xsec xsec.csv] [--process TChiWZ] [--bands] [--expected-only]
+    python -m hep_combine_ref summary      <card>
+    python -m hep_combine_ref lint         <card> [--max-kappa 3]
+    python -m hep_combine_ref fit          <card> [--fix r=0] [--starts N] [--json out.json]
+    python -m hep_combine_ref limits       <card> [<card> ...] [--json limits.json] [--blind] [--cl 0.95]
+    python -m hep_combine_ref significance <card> [<card> ...] [--expected [--expect-signal 1]] [--json out.json]
+    python -m hep_combine_ref diagnostics  <card> --out DIR [--toys 200] [--groups groups.toml] [--no-plots]
+    python -m hep_combine_ref impacts      <card> --out DIR [--r-min 0] [--top 30]
+    python -m hep_combine_ref plot-limits  <limits.json> --out FILE [--xsec xsec.csv] [--process TChiWZ] [--bands] [--expected-only]
 
 `fit` prints every step (minimiser, Newton refinement, Hessian), the parameters, the least-constrained
 directions, and any warnings. With --starts N it also fits from N random starting points and lists every
@@ -63,7 +63,7 @@ def _groups(path, bins):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="hep-combine", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(prog="python -m hep_combine_ref", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="command", required=True)
     for name in ("summary", "lint", "fit", "limits", "significance", "diagnostics", "impacts"):
         p = sub.add_parser(name)

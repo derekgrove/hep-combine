@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -218,6 +218,16 @@ pub fn sha256_file(path: impl AsRef<Path>) -> Result<String, CombineError> {
     Ok(hasher.finalize_hex())
 }
 
+/// Path and FIPS 180-4 SHA-256 digest for an auxiliary input file (e.g. a ROOT shape template
+/// file opened while expanding a datacard).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputDigest {
+    /// Filesystem path of the hashed input file.
+    pub path: String,
+    /// Lowercase 64-character FIPS 180-4 SHA-256 digest of the file bytes.
+    pub sha256: String,
+}
+
 /// Deterministic, self-describing run provenance metadata attached to API and CLI JSON results
 /// (`REV-UX-05`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +242,9 @@ pub struct RunProvenance {
     pub input_path: Option<String>,
     /// Lowercase 64-character FIPS 180-4 SHA-256 digest of the input bytes, when available.
     pub input_sha256: Option<String>,
+    /// Digests of all external ROOT shape files opened while expanding a binned datacard (`CLI-15`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shape_files: Vec<InputDigest>,
     /// Active CMS Combine quirk policy (`"native"`, `"strict"`, or `"safe"`), when applicable.
     pub quirk_mode: Option<String>,
     /// Deterministic RNG seed used for toys or multi-start fits, when applicable.
@@ -249,6 +262,7 @@ impl RunProvenance {
             command: command.into(),
             input_path: None,
             input_sha256: None,
+            shape_files: Vec::new(),
             quirk_mode: Some("native".to_string()),
             seed: None,
             extra: BTreeMap::new(),
@@ -276,6 +290,31 @@ impl RunProvenance {
     ) -> Self {
         self.input_path = path;
         self.input_sha256 = sha256;
+        self
+    }
+
+    /// Hash each external shape file path in `paths` with FIPS 180-4 SHA-256 and record them
+    /// deterministically (sorted and deduplicated by path) on [`Self::shape_files`] (`CLI-15`).
+    pub fn with_shape_files(mut self, paths: &[PathBuf]) -> Result<Self, CombineError> {
+        let mut digests = Vec::with_capacity(paths.len());
+        for p in paths {
+            let sha256 = sha256_file(p)?;
+            digests.push(InputDigest {
+                path: p.display().to_string(),
+                sha256,
+            });
+        }
+        digests.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.sha256.cmp(&b.sha256)));
+        digests.dedup_by(|a, b| a.path == b.path);
+        self.shape_files = digests;
+        Ok(self)
+    }
+
+    /// Attach precomputed external shape file digests (sorted and deduplicated by path).
+    pub fn with_shape_file_digests(mut self, mut digests: Vec<InputDigest>) -> Self {
+        digests.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.sha256.cmp(&b.sha256)));
+        digests.dedup_by(|a, b| a.path == b.path);
+        self.shape_files = digests;
         self
     }
 
@@ -346,5 +385,36 @@ mod tests {
         assert_eq!(back, p);
         assert_eq!(back.crate_name, "hep-combine");
         assert_eq!(back.crate_version, env!("CARGO_PKG_VERSION"));
+        assert!(!s1.contains("shape_files"), "empty shape_files should be omitted");
+    }
+
+    #[test]
+    fn provenance_hashes_and_deduplicates_shape_files() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hep_combine_prov_shapes_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let f_b = tmp.join("b.root");
+        let f_a = tmp.join("a.root");
+        std::fs::write(&f_b, b"beta_bytes").unwrap();
+        std::fs::write(&f_a, b"alpha_bytes").unwrap();
+
+        let p = RunProvenance::new("fit")
+            .with_shape_files(&[f_b.clone(), f_a.clone(), f_b.clone()])
+            .expect("with_shape_files succeeds");
+        assert_eq!(p.shape_files.len(), 2);
+        assert_eq!(p.shape_files[0].path, f_a.display().to_string());
+        assert_eq!(p.shape_files[0].sha256, sha256_hex(b"alpha_bytes"));
+        assert_eq!(p.shape_files[1].path, f_b.display().to_string());
+        assert_eq!(p.shape_files[1].sha256, sha256_hex(b"beta_bytes"));
+
+        let s = serde_json::to_string_pretty(&p).unwrap();
+        assert!(s.contains("shape_files"));
+        let back: RunProvenance = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, p);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

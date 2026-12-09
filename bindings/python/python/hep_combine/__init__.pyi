@@ -9,7 +9,7 @@ class FitResult:
     @property
     def nll(self) -> float: ...
     @property
-    def edm(self) -> float: ...
+    def edm(self) -> float | None: ...
     @property
     def converged(self) -> bool: ...
     @property
@@ -21,13 +21,15 @@ class FitResult:
     @property
     def values(self) -> list[float]: ...
     @property
-    def errors(self) -> list[float]: ...
+    def errors(self) -> list[float | None]: ...
     @property
     def at_bound(self) -> list[str]: ...
     @property
     def warnings(self) -> list[str]: ...
     @property
-    def covariance(self) -> list[list[float]]: ...
+    def covariance(self) -> list[list[float]] | None: ...
+    @property
+    def provenance(self) -> dict[str, Any]: ...
     def to_dict(self) -> dict[str, Any]: ...
     def table(self, top: int | None = None) -> str: ...
     def covariance_html(self, title: str = "Post-Fit Covariance") -> str: ...
@@ -38,20 +40,43 @@ class Model:
     def load(cls, path: str, mass: str = "120") -> Model: ...
     @classmethod
     def from_text(cls, text: str, name: str = "card.txt") -> Model: ...
-    def fit(self, fixed: Mapping[str, float] | None = None) -> FitResult: ...
+    def fit(
+        self,
+        fixed: Mapping[str, float] | None = None,
+        r_min: float | None = None,
+        r_max: float | None = None,
+        starts: int = 0,
+        seed: int = 1,
+        include_covariance: bool = True,
+    ) -> FitResult: ...
     def limits(
         self,
         cl: float = 0.95,
         qtilde: bool = True,
         rule: str = "CLs",
         blind: bool = False,
+        expected_only: bool = False,
+        observed_only: bool = False,
+        signal_for_expected: float = 0.0,
+        r_min: float | None = None,
     ) -> dict[str, Any]: ...
     def significance(
         self,
         uncapped: bool = False,
         expected: bool = False,
         expect_signal: float = 1.0,
-        signal_for_significance: float = 0.0,
+        null_signal: float = 0.0,
+        r_min: float | None = None,
+    ) -> dict[str, Any]: ...
+    def diagnostics(
+        self,
+        toys: int = 0,
+        seed: int = 1,
+        skip_sb: bool = False,
+        robust_hesse: bool = False,
+        do95: bool = False,
+        init_from_bonly: bool = False,
+        r_min: float | None = None,
     ) -> dict[str, Any]: ...
     def impacts(
         self,
@@ -69,6 +94,32 @@ class Model:
         align_edges: bool = True,
         fast_scan: bool = False,
     ) -> dict[str, Any]: ...
+    def goodness_of_fit(
+        self,
+        algorithm: str = "saturated",
+        toys: int = 100,
+        seed: int = 1,
+        toy_mode: str = "frequentist",
+        fixed_r: float | None = None,
+        mass: float = 120.0,
+    ) -> dict[str, Any]: ...
+    def hybrid_limits(
+        self,
+        test_stat: str = "lhc",
+        toy_mode: str = "frequentist",
+        rule: str = "CLs",
+        cl: float = 0.95,
+        toys_per_point: int = 200,
+        seed: int = 123456,
+        r_abs_acc: float = 0.0,
+        r_rel_acc: float = 0.05,
+        cls_acc: float = 0.005,
+        expected_quantiles: Sequence[float] | None = None,
+        r_min: float = 0.0,
+        r_max: float = 20.0,
+        max_iters: int = 30,
+    ) -> dict[str, Any]: ...
+    def export_pyhf(self) -> str: ...
     def multidim_singles(
         self,
         pois: Sequence[str] | None = None,
@@ -84,6 +135,8 @@ class Model:
     def bins(self) -> list[str]: ...
     @property
     def sha256(self) -> str | None: ...
+    @property
+    def shape_files(self) -> list[dict[str, str]]: ...
     def datacard_html(self, title: str = "Datacard Inspector") -> str: ...
     def to_csv(self) -> str: ...
     def to_records_json(self) -> str: ...
@@ -98,9 +151,51 @@ class Model:
 
 class Workspace:
     @classmethod
-    def load_workspace(cls, path: str, ws_name: str | None = None) -> Workspace: ...
+    def load_workspace(
+        cls,
+        path: str,
+        ws_name: str | None = None,
+        pdf_name: str | None = None,
+        data_name: str | None = None,
+        pois: Sequence[str] | None = None,
+        mass: float | None = None,
+        apply_snapshot: str | None = None,
+        strict: bool = False,
+    ) -> Workspace: ...
+    @classmethod
+    def from_toml(
+        cls,
+        text: str,
+        pdf_name: str | None = None,
+        data_name: str | None = None,
+        pois: Sequence[str] | None = None,
+        mass: float | None = None,
+        apply_snapshot: str | None = None,
+        strict: bool = False,
+    ) -> Workspace: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def sha256(self) -> str | None: ...
+    @property
+    def names(self) -> list[str]: ...
+    @property
+    def pois(self) -> list[str]: ...
+    @property
+    def has_multipdf(self) -> bool: ...
+    @property
+    def n_discrete_slots(self) -> int: ...
+    @property
+    def warnings(self) -> list[str]: ...
     def summarize(self) -> str: ...
     def export_hs3_json(self) -> str: ...
+    def fit(
+        self,
+        fixed: Mapping[str, float] | None = None,
+        r_min: float | None = None,
+        r_max: float | None = None,
+        include_covariance: bool = True,
+    ) -> FitResult: ...
     def parametric_fit(
         self,
         fixed: Mapping[str, float] | None = None,
@@ -108,7 +203,39 @@ class Workspace:
         data_name: str | None = None,
         pois: Sequence[str] | None = None,
         mass: float | None = None,
+        apply_snapshot: str | None = None,
+        r_min: float | None = None,
+        r_max: float | None = None,
+        include_covariance: bool = True,
     ) -> FitResult: ...
+    def limits(
+        self,
+        cl: float = 0.95,
+        qtilde: bool = True,
+        rule: str = "CLs",
+        blind: bool = False,
+        expected_only: bool = False,
+        observed_only: bool = False,
+        signal_for_expected: float = 0.0,
+        r_min: float | None = None,
+    ) -> dict[str, Any]: ...
+    def significance(
+        self,
+        uncapped: bool = False,
+        expected: bool = False,
+        expect_signal: float = 1.0,
+        null_signal: float = 0.0,
+        r_min: float | None = None,
+    ) -> dict[str, Any]: ...
+    def profile_scan(
+        self,
+        poi: str | None = None,
+        points: int = 25,
+        r_min: float | None = None,
+        r_max: float | None = None,
+        align_edges: bool = True,
+        fast_scan: bool = False,
+    ) -> dict[str, Any]: ...
     def envelope_scan(
         self,
         poi: str | None = None,
@@ -121,6 +248,7 @@ class Workspace:
         pdf_name: str | None = None,
         data_name: str | None = None,
         mass: float | None = None,
+        apply_snapshot: str | None = None,
     ) -> dict[str, Any]: ...
     def bias_study(
         self,
@@ -134,6 +262,7 @@ class Workspace:
         pdf_name: str | None = None,
         data_name: str | None = None,
         mass: float | None = None,
+        apply_snapshot: str | None = None,
     ) -> dict[str, Any]: ...
     def __repr__(self) -> str: ...
 
@@ -141,7 +270,16 @@ PyModel = Model
 PyFitResult = FitResult
 PyWorkspace = Workspace
 
-def load_workspace(path: str, ws_name: str | None = None) -> Workspace: ...
+def load_workspace(
+    path: str,
+    ws_name: str | None = None,
+    pdf_name: str | None = None,
+    data_name: str | None = None,
+    pois: Sequence[str] | None = None,
+    mass: float | None = None,
+    apply_snapshot: str | None = None,
+    strict: bool = False,
+) -> Workspace: ...
 
 def api_fit(
     path: str,

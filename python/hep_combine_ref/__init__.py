@@ -1,4 +1,4 @@
-"""hep-combine: read a Combine datacard and fit it, with every step visible."""
+"""hep-combine-ref: pure-Python reference implementation of the hep-combine binned likelihood."""
 from .datacard import read, Datacard, DatacardError
 from .model import Model
 from .fit import fit, find_minima, FitResult

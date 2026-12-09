@@ -280,8 +280,10 @@ class TestBinnedModel(unittest.TestCase):
 
         fit_dict = fit.to_dict()
         self.assertTrue(fit_dict["converged"])
-        self.assertIn("r", fit_dict["params"])
-        self.assertGreater(fit_dict["params"]["r"]["value"], 0.5)
+        self.assertIn("provenance", fit_dict)
+        by_name = {p["name"]: p for p in fit_dict["parameters"]}
+        self.assertIn("r", by_name)
+        self.assertGreater(by_name["r"]["value"], 0.5)
 
         b_only = self.model.fit(fixed={"r": 0.0})
         self.assertTrue(b_only.converged)
@@ -289,43 +291,67 @@ class TestBinnedModel(unittest.TestCase):
         self.assertGreater(b_only.nll, fit.nll)
 
         lim = self.model.limits(cl=0.95, qtilde=True, rule="CLs", blind=False)
-        self.assertGreater(lim["obs"], 0.0)
-        self.assertLess(lim["exp-2"], lim["exp-1"])
-        self.assertLess(lim["exp-1"], lim["exp0"])
-        self.assertLess(lim["exp0"], lim["exp+1"])
-        self.assertLess(lim["exp+1"], lim["exp+2"])
+        self.assertGreater(lim["observed"], 0.0)
+        self.assertIn("provenance", lim)
+        exp = lim["expected"]
+        self.assertLess(exp["minus_2sigma"], exp["minus_1sigma"])
+        self.assertLess(exp["minus_1sigma"], exp["median"])
+        self.assertLess(exp["median"], exp["plus_1sigma"])
+        self.assertLess(exp["plus_1sigma"], exp["plus_2sigma"])
 
         lim_blind = self.model.limits(rule="Pmu", blind=True)
-        self.assertIsNone(lim_blind["obs"])
-        self.assertGreater(lim_blind["exp0"], 0.0)
+        self.assertIsNone(lim_blind["observed"])
+        self.assertGreater(lim_blind["expected"]["median"], 0.0)
 
         sig_obs = self.model.significance()
         self.assertGreater(sig_obs["significance"], 1.5)
         self.assertGreater(sig_obs["q0"], 0.0)
         self.assertLess(sig_obs["pvalue"], 0.1)
+        self.assertIn("provenance", sig_obs)
 
         sig_exp = self.model.significance(expected=True, expect_signal=1.0, uncapped=True)
         self.assertGreater(sig_exp["significance"], 1.0)
+
+        diag = self.model.diagnostics(do95=True)
+        self.assertTrue(diag["fit_b"]["converged"])
+        self.assertIsNotNone(diag["fit_s"])
+        self.assertIn("provenance", diag)
 
         imp = self.model.impacts()
         self.assertEqual(imp["poi"], "r")
         self.assertEqual(len(imp["poi_fit"]), 3)
         self.assertGreaterEqual(len(imp["params"]), 3)
+        self.assertIn("provenance", imp)
 
         scan = self.model.profile_scan(points=9, r_min=0.0, r_max=3.0)
         self.assertEqual(scan["poi"], "r")
         self.assertEqual(len(scan["points"]), 9)
+        self.assertIn("provenance", scan)
+
+        gof = self.model.goodness_of_fit(algorithm="saturated", toys=8, seed=7)
+        self.assertEqual(gof["n_toys"], 8)
+        self.assertIn("provenance", gof)
+
+        hyb = self.model.hybrid_limits(toys_per_point=20, seed=42, max_iters=10)
+        self.assertIn("observed", hyb)
+        self.assertIn("provenance", hyb)
+
+        pyhf_doc = json.loads(self.model.export_pyhf())
+        self.assertEqual(pyhf_doc["version"], "1.0.0")
 
         singles = self.model.multidim_singles(do_95=True)
         self.assertTrue(singles["converged"])
         self.assertEqual(len(singles["intervals"]), 1)
         self.assertIsNotNone(singles["intervals"][0]["interval_95"])
+        self.assertIn("provenance", singles)
 
     def test_prune(self) -> None:
         pruned, summary = self.model.prune(min_lnn_effect=0.005)
         self.assertNotIn("tiny_syst", pruned.names)
         self.assertIn("lumi", pruned.names)
         self.assertIsInstance(summary, str)
+        self.assertIsNotNone(pruned.sha256)
+        self.assertNotEqual(pruned.sha256, self.model.sha256)
 
     def test_gil_released_parallel_fits(self) -> None:
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
@@ -383,22 +409,40 @@ class TestWorkspacesAndAutoRebin(unittest.TestCase):
             ws = hep_combine.load_workspace(ws_path)
             self.assertIn("Workspace(", repr(ws))
             self.assertIn("hgg_py_test", ws.summarize())
+            self.assertEqual(
+                ws.sha256, hashlib.sha256(MULTIPDF_WS_TOML.encode("utf-8")).hexdigest()
+            )
+            self.assertTrue(ws.has_multipdf)
 
             hs3 = json.loads(ws.export_hs3_json())
             self.assertIn("metadata", hs3)
 
-            fit = ws.parametric_fit()
+            fit = ws.parametric_fit(r_min=-1.5, r_max=5.0)
             self.assertTrue(fit.converged)
+            self.assertEqual(fit.provenance["input_sha256"], ws.sha256)
+
+            ws_lim = ws.limits(blind=True)
+            self.assertIsNone(ws_lim["observed"])
+            self.assertGreater(ws_lim["expected"]["median"], 0.0)
+
+            ws_sig = ws.significance()
+            self.assertIn("provenance", ws_sig)
+
+            ws_scan = ws.profile_scan(points=7, r_min=-1.0, r_max=4.0)
+            self.assertEqual(len(ws_scan["points"]), 7)
+            self.assertEqual(ws_scan["provenance"]["extra"]["discrete_profiling"], "envelope")
 
             env = ws.envelope_scan(n_points=7, min_val=-1.0, max_val=4.0, strategy="bnb")
             self.assertEqual(env["poi"], "r")
             self.assertEqual(len(env["points"]), 7)
             self.assertIsNotNone(env["interval_68"])
+            self.assertEqual(env["provenance"]["input_sha256"], ws.sha256)
 
             bias = ws.bias_study(n_toys=4, injected_signals=[0.0], fit_fixed_combos=False, seed=7)
             self.assertEqual(bias["poi"], "r")
             self.assertGreaterEqual(len(bias["cells"]), 2)
             self.assertIsInstance(bias["summary_table"], str)
+            self.assertIn("provenance", bias)
 
     def test_non_multipdf_envelope_raises_not_implemented(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

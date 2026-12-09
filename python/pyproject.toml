@@ -1,7 +1,7 @@
 [project]
-name = "hep-combine"
+name = "hep-combine-ref"
 version = "0.2.0"
-description = "Read a CMS Combine datacard and fit it: the same likelihood as Combine, with every step visible"
+description = "Pure-Python reference implementation of the hep-combine binned likelihood for oracle verification"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24", "scipy>=1.10"]
 
@@ -10,9 +10,9 @@ shapes = ["uproot>=5"]
 plots = ["matplotlib>=3.7"]
 test = ["pytest"]
 
-[project.scripts]
-hep-combine = "hep_combine.__main__:main"
-
 [build-system]
 requires = ["setuptools>=64"]
 build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["hep_combine_ref"]

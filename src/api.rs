@@ -23,6 +23,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::cards::format_datacard;
+use crate::cards::tools::{prune_uncertainties, PruneOptions, PruneReport};
 use crate::datacard::{self, Datacard};
 use crate::diagnostics::{
     fit_diagnostics_options, BinYields, Diagnostics, FitDiagnosticsOptions,
@@ -36,13 +38,13 @@ use crate::fit::{find_minima, fit as rust_fit, FitResult};
 use crate::gof_extra::{run_gof_extra, GofAlgorithm, GofExtraOptions};
 use crate::hs3::model_to_pyhf;
 use crate::impacts::impacts as rust_impacts;
-use crate::model::Model;
+use crate::model::{McErrors, Model};
 use crate::multidim::{multi_dim_fit, MultiDimAlgo, MultiDimOptions};
 use crate::parametric::{
     asymptotic_limits_parametric, fit_parametric, profile_nll_1d_parametric,
-    significance_parametric,
+    significance_parametric, ParametricModel,
 };
-use crate::provenance::{sha256_file, sha256_hex, RunProvenance};
+use crate::provenance::{sha256_file, sha256_hex, InputDigest, RunProvenance};
 use crate::shapes;
 use crate::stats::{
     limits_with, significance_with, LimitRule, Limits, LimitsOptions, Significance,
@@ -64,13 +66,72 @@ use crate::zscore;
 #[derive(Debug, Clone)]
 pub struct BinnedModel {
     card: Datacard,
+    /// Original unexpanded datacard when `shapes::expand_with_files` expanded ROOT shapes (`CLI-08`).
+    raw_card: Option<Datacard>,
+    /// Preserved `(McErrors, Expanded)` payload from shape expansion so `prune()` can rebuild
+    /// shape templates and `autoMCStats` cleanly (`CLI-08`).
+    shape_payload: Option<(McErrors, shapes::Expanded)>,
+    /// Sorted, deduplicated SHA-256 digests of all external ROOT shape files opened (`CLI-15`).
+    shape_files: Vec<InputDigest>,
     model: Model,
     source_path: Option<String>,
     source_sha256: Option<String>,
     mass: String,
 }
 
+fn hash_shape_paths(paths: &[std::path::PathBuf]) -> Result<Vec<InputDigest>, CombineError> {
+    let mut digests = Vec::with_capacity(paths.len());
+    for p in paths {
+        let digest = sha256_file(p)?;
+        digests.push(InputDigest {
+            path: p.display().to_string(),
+            sha256: digest,
+        });
+    }
+    digests.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.sha256.cmp(&b.sha256)));
+    digests.dedup_by(|a, b| a.path == b.path);
+    Ok(digests)
+}
+
 impl BinnedModel {
+    /// Load a CMS Combine binned datacard from `path`, expanding ROOT shapes with `$MASS = mass`
+    /// when needed, hashing all opened ROOT shape files (`CLI-15`), and retaining unexpanded card
+    /// metadata so [`Self::prune`] preserves templates and `autoMCStats` (`CLI-08`).
+    pub fn from_file(path: impl AsRef<Path>, mass: &str) -> Result<Self, CombineError> {
+        let path_ref = path.as_ref();
+        let path_str = path_ref.display().to_string();
+        let text = std::fs::read_to_string(path_ref)
+            .map_err(|e| CombineError::io_with_path(&path_str, e))?;
+        let sha = sha256_hex(text.as_bytes());
+        let card = datacard::parse(&path_str, &text)?;
+
+        let (expanded_opt, opened_files) =
+            shapes::expand_with_files(&card, mass, &crate::quiet).map_err(CombineError::classify)?;
+        let shape_files = hash_shape_paths(&opened_files)?;
+
+        let (final_card, raw_card, shape_payload, model) = if let Some((expanded, mc, extra)) =
+            expanded_opt
+        {
+            let m = Model::build(&expanded, Some(&mc), Some(extra.clone()))
+                .map_err(CombineError::classify)?;
+            (expanded, Some(card), Some((mc, extra)), m)
+        } else {
+            let m = Model::new(&card, None).map_err(CombineError::classify)?;
+            (card, None, None, m)
+        };
+
+        Ok(Self {
+            card: final_card,
+            raw_card,
+            shape_payload,
+            shape_files,
+            model,
+            source_path: Some(path_str),
+            source_sha256: Some(sha),
+            mass: mass.to_string(),
+        })
+    }
+
     /// Parse an in-memory CMS Combine datacard text into a counting [`BinnedModel`].
     pub fn from_text(name: &str, text: &str) -> Result<Self, CombineError> {
         let sha = sha256_hex(text.as_bytes());
@@ -78,6 +139,9 @@ impl BinnedModel {
         let model = Model::new(&card, None).map_err(CombineError::classify)?;
         Ok(Self {
             card,
+            raw_card: None,
+            shape_payload: None,
+            shape_files: Vec::new(),
             model,
             source_path: Some(name.to_string()),
             source_sha256: Some(sha),
@@ -95,11 +159,153 @@ impl BinnedModel {
     ) -> Self {
         Self {
             card,
+            raw_card: None,
+            shape_payload: None,
+            shape_files: Vec::new(),
             model,
             source_path,
             source_sha256,
             mass: mass.into(),
         }
+    }
+
+    /// Prune small `lnN` uncertainties and optional zero-rate backgrounds while preserving all
+    /// shape templates, `autoMCStats` MC errors, and shape-file digests (`CLI-08`).
+    ///
+    /// Whenever pruning drops any cell, entry, or systematic, `source_sha256` on the returned
+    /// [`BinnedModel`] is recomputed deterministically from the canonical pruned datacard text so
+    /// provenance never carries the stale unpruned card digest.
+    pub fn prune(&self, opts: &PruneOptions) -> Result<(Self, PruneReport), CombineError> {
+        if let Some(raw) = &self.raw_card {
+            let (pruned_raw, report) = prune_uncertainties(raw, opts);
+            let changed = !report.dropped_cells.is_empty()
+                || !report.dropped_entries.is_empty()
+                || !report.dropped_systematics.is_empty();
+            let new_sha = if changed {
+                Some(sha256_hex(format_datacard(&pruned_raw).as_bytes()))
+            } else {
+                self.source_sha256.clone()
+            };
+
+            match shapes::expand_with_files(&pruned_raw, &self.mass, &crate::quiet) {
+                Ok((Some((expanded, mc, extra)), opened_files)) => {
+                    let shape_files = hash_shape_paths(&opened_files)?;
+                    let model = Model::build(&expanded, Some(&mc), Some(extra.clone()))
+                        .map_err(CombineError::classify)?;
+                    return Ok((
+                        Self {
+                            card: expanded,
+                            raw_card: Some(pruned_raw),
+                            shape_payload: Some((mc, extra)),
+                            shape_files,
+                            model,
+                            source_path: self.source_path.clone(),
+                            source_sha256: new_sha,
+                            mass: self.mass.clone(),
+                        },
+                        report,
+                    ));
+                }
+                Ok((None, _)) => {
+                    let model =
+                        Model::new(&pruned_raw, None).map_err(CombineError::classify)?;
+                    return Ok((
+                        Self {
+                            card: pruned_raw,
+                            raw_card: None,
+                            shape_payload: None,
+                            shape_files: Vec::new(),
+                            model,
+                            source_path: self.source_path.clone(),
+                            source_sha256: new_sha,
+                            mass: self.mass.clone(),
+                        },
+                        report,
+                    ));
+                }
+                Err(expand_err) => {
+                    // Fallback when original ROOT shape files are no longer on disk (e.g. an
+                    // in-memory test that removed its scratch directory after `load_binned`):
+                    // reuse the cached `(McErrors, Expanded)` payload if cell layout and template
+                    // morph parameters are preserved.
+                    if let Some((mc, extra)) = &self.shape_payload {
+                        let morph_names: std::collections::HashSet<&str> = extra
+                            .templates
+                            .iter()
+                            .flat_map(|t| t.morphs.iter().map(|m| m.name.as_str()))
+                            .collect();
+                        let drops_morph = opts
+                            .force_drop_systematics
+                            .iter()
+                            .any(|s| morph_names.contains(s.as_str()));
+                        if !opts.drop_zero_rate_backgrounds && !drops_morph {
+                            let mut safe_opts = opts.clone();
+                            for &mname in &morph_names {
+                                if !safe_opts.keep_systematics.iter().any(|k| k == mname) {
+                                    safe_opts.keep_systematics.push(mname.to_string());
+                                }
+                            }
+                            let (pruned_expanded, fallback_report) =
+                                prune_uncertainties(&self.card, &safe_opts);
+                            let fallback_changed = !fallback_report.dropped_cells.is_empty()
+                                || !fallback_report.dropped_entries.is_empty()
+                                || !fallback_report.dropped_systematics.is_empty();
+                            let fallback_sha = if fallback_changed {
+                                Some(sha256_hex(format_datacard(&pruned_expanded).as_bytes()))
+                            } else {
+                                self.source_sha256.clone()
+                            };
+                            let model =
+                                Model::build(&pruned_expanded, Some(mc), Some(extra.clone()))
+                                    .map_err(CombineError::classify)?;
+                            return Ok((
+                                Self {
+                                    card: pruned_expanded,
+                                    raw_card: Some(pruned_raw),
+                                    shape_payload: Some((mc.clone(), extra.clone())),
+                                    shape_files: self.shape_files.clone(),
+                                    model,
+                                    source_path: self.source_path.clone(),
+                                    source_sha256: fallback_sha,
+                                    mass: self.mass.clone(),
+                                },
+                                fallback_report,
+                            ));
+                        }
+                    }
+                    return Err(CombineError::classify(expand_err));
+                }
+            }
+        }
+
+        let (pruned_card, report) = prune_uncertainties(&self.card, opts);
+        let changed = !report.dropped_cells.is_empty()
+            || !report.dropped_entries.is_empty()
+            || !report.dropped_systematics.is_empty();
+        let new_sha = if changed {
+            Some(sha256_hex(format_datacard(&pruned_card).as_bytes()))
+        } else {
+            self.source_sha256.clone()
+        };
+        let model = Model::new(&pruned_card, None).map_err(CombineError::classify)?;
+        Ok((
+            Self {
+                card: pruned_card,
+                raw_card: None,
+                shape_payload: None,
+                shape_files: self.shape_files.clone(),
+                model,
+                source_path: self.source_path.clone(),
+                source_sha256: new_sha,
+                mass: self.mass.clone(),
+            },
+            report,
+        ))
+    }
+
+    /// Digests of all external ROOT shape files opened when loading this model (`CLI-15`).
+    pub fn shape_files(&self) -> &[InputDigest] {
+        &self.shape_files
     }
 
     /// Source file path (or logical name) recorded when this model was loaded.
@@ -176,8 +382,14 @@ impl BinnedModel {
     fn provenance(&self, command: &str) -> RunProvenance {
         RunProvenance::new(command)
             .with_input(self.source_path.clone(), self.source_sha256.clone())
+            .with_shape_file_digests(self.shape_files.clone())
             .with_extra("mass", &self.mass)
             .with_extra("model_family", "binned")
+    }
+
+    /// Build a provenance record for an external operation on this model (used by bindings).
+    pub fn provenance_for(&self, command: &str) -> RunProvenance {
+        self.provenance(command)
     }
 }
 
@@ -191,6 +403,33 @@ pub struct WorkspaceModel {
 }
 
 impl WorkspaceModel {
+    /// Load and compile a parametric / `RooMultiPdf` workspace from `path` (`.root`, `.toml`,
+    /// `.json`, or HS3 `.hs3`), storing its SHA-256 provenance digest.
+    pub fn from_file(
+        path: impl AsRef<Path>,
+        opts: &WorkspaceLoadOptions,
+    ) -> Result<Self, CombineError> {
+        let path_ref = path.as_ref();
+        let path_str = path_ref.display().to_string();
+        let sha = sha256_file(path_ref)?;
+        let graph = load_workspace_any(path_ref, opts.workspace_name.as_deref())
+            .map_err(CombineError::classify)?;
+        let compile_opts = opts.to_compile_options();
+        let compiled = if opts.strict {
+            compile_workspace_strict(&graph, &compile_opts)
+        } else {
+            compile_workspace(&graph, &compile_opts)
+        }
+        .map_err(CombineError::classify)?;
+
+        Ok(Self {
+            graph,
+            compiled,
+            source_path: Some(path_str),
+            source_sha256: Some(sha),
+        })
+    }
+
     /// Parse and compile an in-memory declarative TOML workspace string.
     pub fn from_toml(text: &str, opts: &WorkspaceLoadOptions) -> Result<Self, CombineError> {
         let sha = sha256_hex(text.as_bytes());
@@ -207,6 +446,25 @@ impl WorkspaceModel {
             compiled,
             source_path: Some("<inline.toml>".to_string()),
             source_sha256: Some(sha),
+        })
+    }
+
+    /// Recompile the already-loaded workspace graph with overridden [`WorkspaceLoadOptions`]
+    /// (for example a different `pdf_name`, `data_name`, `pois`, `mass`, or `apply_snapshot`)
+    /// without re-reading or re-parsing from disk, preserving `source_path` and `source_sha256`.
+    pub fn recompile(&self, opts: &WorkspaceLoadOptions) -> Result<Self, CombineError> {
+        let compile_opts = opts.to_compile_options();
+        let compiled = if opts.strict {
+            compile_workspace_strict(&self.graph, &compile_opts)
+        } else {
+            compile_workspace(&self.graph, &compile_opts)
+        }
+        .map_err(CombineError::classify)?;
+        Ok(Self {
+            graph: self.graph.clone(),
+            compiled,
+            source_path: self.source_path.clone(),
+            source_sha256: self.source_sha256.clone(),
         })
     }
 
@@ -275,6 +533,11 @@ impl WorkspaceModel {
             .with_input(self.source_path.clone(), self.source_sha256.clone())
             .with_extra("model_family", "workspace")
             .with_extra("workspace_name", &self.graph.name)
+    }
+
+    /// Build a provenance record for an external operation on this workspace (used by bindings).
+    pub fn provenance_for(&self, command: &str) -> RunProvenance {
+        self.provenance(command)
     }
 }
 
@@ -407,6 +670,20 @@ pub enum ApiGofAlgorithm {
     Ad,
 }
 
+impl ApiGofAlgorithm {
+    /// Parse a case-insensitive algorithm string (`saturated`, `ks`, or `ad`).
+    pub fn parse(raw: &str) -> Result<Self, CombineError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "saturated" => Ok(ApiGofAlgorithm::Saturated),
+            "ks" | "kolmogorov_smirnov" | "kolmogorov-smirnov" => Ok(ApiGofAlgorithm::Ks),
+            "ad" | "anderson_darling" | "anderson-darling" => Ok(ApiGofAlgorithm::Ad),
+            other => Err(CombineError::Schema(format!(
+                "unknown GoF algorithm '{other}' (expected 'saturated', 'KS', or 'AD')"
+            ))),
+        }
+    }
+}
+
 /// Toy generation prescription for GoF and `HybridNew`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -421,6 +698,18 @@ pub enum ApiToyMode {
 }
 
 impl ApiToyMode {
+    /// Parse a case-insensitive toy generation mode (`frequentist`, `prior_predictive`, `no_systematics`).
+    pub fn parse(raw: &str) -> Result<Self, CombineError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "frequentist" => Ok(ApiToyMode::Frequentist),
+            "prior_predictive" | "prior-predictive" | "prior" => Ok(ApiToyMode::PriorPredictive),
+            "no_systematics" | "no-systematics" | "nosyst" => Ok(ApiToyMode::NoSystematics),
+            other => Err(CombineError::Schema(format!(
+                "unknown toy mode '{other}' (expected 'frequentist', 'prior_predictive', or 'no_systematics')"
+            ))),
+        }
+    }
+
     fn to_engine(self) -> ToyMode {
         match self {
             ApiToyMode::Frequentist => ToyMode::Frequentist,
@@ -450,6 +739,21 @@ pub enum ApiTestStat {
 }
 
 impl ApiTestStat {
+    /// Parse a case-insensitive test statistic selector (`lhc`, `lhc_fc`, `profile`, `lep`, `tev`, `mlz`).
+    pub fn parse(raw: &str) -> Result<Self, CombineError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "lhc" | "lhc-limits" => Ok(ApiTestStat::Lhc),
+            "lhc_fc" | "lhc-fc" | "lhc-feldman-cousins" | "fc" => Ok(ApiTestStat::LhcFc),
+            "profile" => Ok(ApiTestStat::Profile),
+            "lep" => Ok(ApiTestStat::Lep),
+            "tev" | "tevatron" => Ok(ApiTestStat::Tev),
+            "mlz" | "lhc-significance" => Ok(ApiTestStat::Mlz),
+            other => Err(CombineError::Schema(format!(
+                "unknown test statistic '{other}' (expected 'lhc', 'lhc_fc', 'profile', 'lep', 'tev', or 'mlz')"
+            ))),
+        }
+    }
+
     fn to_engine(self) -> TestStatKind {
         match self {
             ApiTestStat::Lhc => TestStatKind::Lhc,
@@ -472,21 +776,41 @@ fn finite_opt(v: f64) -> Option<f64> {
     v.is_finite().then_some(v)
 }
 
-fn sanitize_finite(v: f64) -> f64 {
-    if v.is_finite() { v } else { 0.0 }
+fn require_finite(label: &str, v: f64) -> Result<f64, CombineError> {
+    if v.is_finite() {
+        Ok(v)
+    } else {
+        Err(CombineError::Numerical(format!(
+            "{label} is non-finite ({v})"
+        )))
+    }
 }
 
-fn extract_parameters(res: &FitResult) -> Vec<ParameterEstimate> {
-    res.names
-        .iter()
-        .enumerate()
-        .map(|(i, name)| ParameterEstimate {
+fn finite_pair(arr: [f64; 2]) -> [Option<f64>; 2] {
+    [finite_opt(arr[0]), finite_opt(arr[1])]
+}
+
+fn finite_triple(arr: [f64; 3]) -> [Option<f64>; 3] {
+    [finite_opt(arr[0]), finite_opt(arr[1]), finite_opt(arr[2])]
+}
+
+fn extract_parameters(res: &FitResult) -> Result<Vec<ParameterEstimate>, CombineError> {
+    let mut out = Vec::with_capacity(res.names.len());
+    for (i, name) in res.names.iter().enumerate() {
+        let raw_val = res.values.get(i).copied().ok_or_else(|| {
+            CombineError::Numerical(format!(
+                "fit result missing parameter value for '{name}' at index {i}"
+            ))
+        })?;
+        let value = require_finite(&format!("parameter '{name}' value"), raw_val)?;
+        out.push(ParameterEstimate {
             name: name.clone(),
-            value: sanitize_finite(res.values.get(i).copied().unwrap_or(0.0)),
+            value,
             error: res.errors.get(i).copied().and_then(finite_opt),
             at_bound: res.at_bound.iter().any(|b| b == name),
-        })
-        .collect()
+        });
+    }
+    Ok(out)
 }
 
 fn extract_covariance(res: &FitResult, include: bool) -> Option<Vec<Vec<f64>>> {
@@ -529,12 +853,35 @@ fn validate_and_apply_poi_bounds(
     Ok(())
 }
 
+fn validate_and_apply_parametric_poi_bounds(
+    model: &mut ParametricModel,
+    r_min: Option<f64>,
+    r_max: Option<f64>,
+) -> Result<(), CombineError> {
+    if r_min.is_none() && r_max.is_none() {
+        return Ok(());
+    }
+    let poi_idx = model.primary_poi().map_err(CombineError::classify)?;
+    let lo = r_min.unwrap_or(model.bounds[poi_idx].0);
+    let hi = r_max.unwrap_or(model.bounds[poi_idx].1);
+    if lo.is_nan() || hi.is_nan() || lo > hi {
+        return Err(CombineError::Schema(format!(
+            "invalid POI bounds [{lo}, {hi}]"
+        )));
+    }
+    model.bounds[poi_idx] = (lo, hi);
+    model.initial[poi_idx] = model.initial[poi_idx].clamp(lo, hi);
+    Ok(())
+}
+
 // ============================================================================
 // Config & Summary Structs (100% #[derive(Serialize, Deserialize)])
 // ============================================================================
 
 /// Options for [`load_workspace`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WorkspaceLoadOptions {
     /// Explicit `RooWorkspace` key inside a binary `.root` file (`None` = auto-detect unique key).
     pub workspace_name: Option<String>,
@@ -553,6 +900,48 @@ pub struct WorkspaceLoadOptions {
 }
 
 impl WorkspaceLoadOptions {
+    /// Set an explicit `RooWorkspace` key inside a binary `.root` file.
+    pub fn with_workspace_name(mut self, name: impl Into<String>) -> Self {
+        self.workspace_name = Some(name.into());
+        self
+    }
+
+    /// Override `ModelConfig::pdf`.
+    pub fn with_pdf_name(mut self, name: impl Into<String>) -> Self {
+        self.pdf_name = Some(name.into());
+        self
+    }
+
+    /// Override dataset name.
+    pub fn with_data_name(mut self, name: impl Into<String>) -> Self {
+        self.data_name = Some(name.into());
+        self
+    }
+
+    /// Override signal POI list.
+    pub fn with_pois(mut self, pois: Vec<String>) -> Self {
+        self.pois = Some(pois);
+        self
+    }
+
+    /// Set the Higgs mass value (`MH`).
+    pub fn with_mass(mut self, mass: f64) -> Self {
+        self.mass = Some(mass);
+        self
+    }
+
+    /// Apply a named snapshot before compiling.
+    pub fn with_apply_snapshot(mut self, snapshot: impl Into<String>) -> Self {
+        self.apply_snapshot = Some(snapshot.into());
+        self
+    }
+
+    /// Toggle strict `ModelConfig` validation.
+    pub fn with_strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
+        self
+    }
+
     fn to_compile_options(&self) -> CompileOptions {
         CompileOptions {
             pdf_name: self.pdf_name.clone(),
@@ -565,7 +954,9 @@ impl WorkspaceLoadOptions {
 }
 
 /// Options for [`fit`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FitOptions {
     /// Parameters held fixed at specified values during the fit.
     pub fixed: BTreeMap<String, f64>,
@@ -594,12 +985,57 @@ impl Default for FitOptions {
     }
 }
 
+impl FitOptions {
+    /// Hold parameter `name` fixed at `value`.
+    pub fn with_fixed(mut self, name: impl Into<String>, value: f64) -> Self {
+        self.fixed.insert(name.into(), value);
+        self
+    }
+
+    /// Replace the fixed-parameter map.
+    pub fn with_fixed_map(mut self, fixed: BTreeMap<String, f64>) -> Self {
+        self.fixed = fixed;
+        self
+    }
+
+    /// Override the primary POI lower bound.
+    pub fn with_r_min(mut self, r_min: f64) -> Self {
+        self.r_min = Some(r_min);
+        self
+    }
+
+    /// Override the primary POI upper bound.
+    pub fn with_r_max(mut self, r_max: f64) -> Self {
+        self.r_max = Some(r_max);
+        self
+    }
+
+    /// Set the number of random multi-start trials (`0` = nominal start only).
+    pub fn with_starts(mut self, starts: usize) -> Self {
+        self.starts = starts;
+        self
+    }
+
+    /// Set the RNG seed for multi-start fits.
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// Control whether the post-fit covariance matrix is included in [`FitSummary`].
+    pub fn with_include_covariance(mut self, include: bool) -> Self {
+        self.include_covariance = include;
+        self
+    }
+}
+
 /// Best-fit value and Hesse uncertainty for one free parameter.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParameterEstimate {
     /// Parameter name.
     pub name: String,
-    /// Best-fit value.
+    /// Best-fit value (guaranteed finite).
     pub value: f64,
     /// Symmetric Hesse error (`None` if singular or unavailable).
     pub error: Option<f64>,
@@ -608,6 +1044,7 @@ pub struct ParameterEstimate {
 }
 
 /// Serializable result of [`fit`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FitSummary {
     /// Whether the fit converged with a positive-definite Hessian.
@@ -616,8 +1053,8 @@ pub struct FitSummary {
     pub message: String,
     /// Minimum negative log-likelihood (NLL).
     pub nll: f64,
-    /// Estimated distance to the minimum (`0.5 * g^T H^-1 g`).
-    pub edm: f64,
+    /// Estimated distance to the minimum (`0.5 * g^T H^-1 g`), `None` if Hessian is singular or non-finite.
+    pub edm: Option<f64>,
     /// Wall-clock fit duration in seconds.
     pub seconds: f64,
     /// Free parameter estimates in fit order.
@@ -630,8 +1067,55 @@ pub struct FitSummary {
     pub provenance: RunProvenance,
 }
 
+impl FitSummary {
+    /// Format a human-readable parameter table (optionally limited to the `top` largest shifts).
+    pub fn table(&self, top: Option<usize>) -> String {
+        let mut order: Vec<usize> = (0..self.parameters.len()).collect();
+        if top.is_some() {
+            order.sort_by(|&a, &b| {
+                self.parameters[b]
+                    .value
+                    .abs()
+                    .total_cmp(&self.parameters[a].value.abs())
+            });
+        }
+        let limit = top.unwrap_or(order.len()).min(order.len());
+        let rows: Vec<String> = order[..limit]
+            .iter()
+            .map(|&i| {
+                let p = &self.parameters[i];
+                match p.error {
+                    Some(e) => format!("{:40} {:+10.4} ± {:.4}", p.name, p.value, e),
+                    None => format!("{:40} {:+10.4} ± N/A", p.name, p.value),
+                }
+            })
+            .collect();
+        rows.join("\n")
+    }
+
+    /// Render a standalone, zero-CDN offline HTML5 correlation & covariance heatmap viewer.
+    pub fn covariance_html(&self, title: &str) -> String {
+        let names: Vec<String> = self.parameters.iter().map(|p| p.name.clone()).collect();
+        let cov = match &self.covariance {
+            Some(rows) if !rows.is_empty() => {
+                let n = rows.len();
+                let m = rows[0].len();
+                if n == m && rows.iter().all(|r| r.len() == n) {
+                    nalgebra::DMatrix::from_fn(n, n, |r, c| rows[r][c])
+                } else {
+                    nalgebra::DMatrix::zeros(0, 0)
+                }
+            }
+            _ => nalgebra::DMatrix::zeros(0, 0),
+        };
+        crate::html_viewer::render_covariance_viewer_html(&names, &cov, title)
+    }
+}
+
 /// Options for [`asymptotic_limits`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LimitsConfig {
     /// Confidence level in `(0, 1)` (default `0.95`).
     pub cl: f64,
@@ -666,7 +1150,58 @@ impl Default for LimitsConfig {
     }
 }
 
+impl LimitsConfig {
+    /// Set the confidence level in `(0, 1)`.
+    pub fn with_cl(mut self, cl: f64) -> Self {
+        self.cl = cl;
+        self
+    }
+
+    /// Enable or disable blind pre-fit Asimov mode.
+    pub fn with_blind(mut self, blind: bool) -> Self {
+        self.blind = blind;
+        self
+    }
+
+    /// Select bounded `q_tilde_mu` (`true`) or unbounded `q_mu` (`false`).
+    pub fn with_qtilde(mut self, qtilde: bool) -> Self {
+        self.qtilde = qtilde;
+        self
+    }
+
+    /// Select the exclusion rule (`Cls` or `Pmu`).
+    pub fn with_rule(mut self, rule: ApiLimitRule) -> Self {
+        self.rule = rule;
+        self
+    }
+
+    /// Set signal strength used to generate the expected-limit Asimov dataset.
+    pub fn with_signal_for_expected(mut self, signal: f64) -> Self {
+        self.signal_for_expected = signal;
+        self
+    }
+
+    /// Compute only expected limits.
+    pub fn with_expected_only(mut self, expected_only: bool) -> Self {
+        self.expected_only = expected_only;
+        self
+    }
+
+    /// Compute only the observed limit.
+    pub fn with_observed_only(mut self, observed_only: bool) -> Self {
+        self.observed_only = observed_only;
+        self
+    }
+
+    /// Override the primary POI lower bound.
+    pub fn with_r_min(mut self, r_min: f64) -> Self {
+        self.r_min = Some(r_min);
+        self
+    }
+}
+
 /// Five expected asymptotic upper-limit quantiles (`-2sigma`, `-1sigma`, median, `+1sigma`, `+2sigma`).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExpectedLimits {
     /// 2.5% quantile (`-2 sigma`).
@@ -694,6 +1229,7 @@ impl ExpectedLimits {
 }
 
 /// Serializable result of [`asymptotic_limits`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LimitsSummary {
     /// Primary POI name.
@@ -706,7 +1242,7 @@ pub struct LimitsSummary {
     pub rule: ApiLimitRule,
     /// Whether blind mode was used.
     pub blind: bool,
-    /// Observed upper limit (`None` when blind or `expected_only`).
+    /// Observed upper limit (`None` when blind, `expected_only`, or non-finite).
     pub observed: Option<f64>,
     /// Expected quantile band limits.
     pub expected: ExpectedLimits,
@@ -715,7 +1251,9 @@ pub struct LimitsSummary {
 }
 
 /// Options for [`significance`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SignificanceConfig {
     /// Evaluate expected significance on a pre-fit Asimov dataset at `expect_signal`.
     pub expected: bool,
@@ -741,7 +1279,40 @@ impl Default for SignificanceConfig {
     }
 }
 
+impl SignificanceConfig {
+    /// Evaluate expected significance on an Asimov dataset.
+    pub fn with_expected(mut self, expected: bool) -> Self {
+        self.expected = expected;
+        self
+    }
+
+    /// Set signal strength for expected significance Asimov generation.
+    pub fn with_expect_signal(mut self, signal: f64) -> Self {
+        self.expect_signal = signal;
+        self
+    }
+
+    /// Allow signed negative significance for deficits below `null_signal`.
+    pub fn with_uncapped(mut self, uncapped: bool) -> Self {
+        self.uncapped = uncapped;
+        self
+    }
+
+    /// Set the null-hypothesis signal strength $\mu_0$.
+    pub fn with_null_signal(mut self, null_signal: f64) -> Self {
+        self.null_signal = null_signal;
+        self
+    }
+
+    /// Override the primary POI lower bound.
+    pub fn with_r_min(mut self, r_min: f64) -> Self {
+        self.r_min = Some(r_min);
+        self
+    }
+}
+
 /// Serializable result of [`significance`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SignificanceSummary {
     /// Primary POI name.
@@ -765,7 +1336,9 @@ pub struct SignificanceSummary {
 }
 
 /// Options for [`diagnostics`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DiagnosticsConfig {
     /// Number of parameter draws for yield uncertainties (`0` = deterministic linear propagation).
     pub toys: usize,
@@ -797,7 +1370,52 @@ impl Default for DiagnosticsConfig {
     }
 }
 
-/// Pre- or post-fit yields `[value, error]` for one bin.
+impl DiagnosticsConfig {
+    /// Set the number of parameter draws for yield uncertainties.
+    pub fn with_toys(mut self, toys: usize) -> Self {
+        self.toys = toys;
+        self
+    }
+
+    /// Set the RNG seed for toy draws.
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// Skip the signal-plus-background fit.
+    pub fn with_skip_sb(mut self, skip_sb: bool) -> Self {
+        self.skip_sb = skip_sb;
+        self
+    }
+
+    /// Enable RobustHesse covariance repair.
+    pub fn with_robust_hesse(mut self, robust_hesse: bool) -> Self {
+        self.robust_hesse = robust_hesse;
+        self
+    }
+
+    /// Enable 68% and 95% CL profile-likelihood POI intervals.
+    pub fn with_do95(mut self, do95: bool) -> Self {
+        self.do95 = do95;
+        self
+    }
+
+    /// Initialize S+B fit from B-only nuisance MLEs.
+    pub fn with_init_from_bonly(mut self, init: bool) -> Self {
+        self.init_from_bonly = init;
+        self
+    }
+
+    /// Override the primary POI lower bound.
+    pub fn with_r_min(mut self, r_min: f64) -> Self {
+        self.r_min = Some(r_min);
+        self
+    }
+}
+
+/// Pre- or post-fit yields `[value, error]` for one bin (`None` where non-finite, e.g. singular covariance).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BinYieldSummary {
     /// Bin name.
@@ -807,24 +1425,25 @@ pub struct BinYieldSummary {
     /// Observed count (`None` when masked).
     pub data: Option<f64>,
     /// Total expected yield and uncertainty `[value, error]`.
-    pub total: [f64; 2],
+    pub total: [Option<f64>; 2],
     /// Total signal yield and uncertainty `[value, error]`.
-    pub total_signal: [f64; 2],
+    pub total_signal: [Option<f64>; 2],
     /// Total background yield and uncertainty `[value, error]`.
-    pub total_background: [f64; 2],
+    pub total_background: [Option<f64>; 2],
     /// Per-process yields and uncertainties `[value, error]`, sorted by process name.
-    pub processes: BTreeMap<String, [f64; 2]>,
+    pub processes: BTreeMap<String, [Option<f64>; 2]>,
 }
 
 /// Post-fit summary for one `FitDiagnostics` branch (`fit_b` or `fit_s`).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FitDiagEntry {
     /// Whether the fit converged.
     pub converged: bool,
     /// Minimum NLL.
     pub nll: f64,
-    /// Estimated distance to the minimum.
-    pub edm: f64,
+    /// Estimated distance to the minimum (`None` if Hessian is singular or non-finite).
+    pub edm: Option<f64>,
     /// Best-fit parameter estimates.
     pub parameters: Vec<ParameterEstimate>,
     /// Post-fit per-bin yields.
@@ -834,6 +1453,7 @@ pub struct FitDiagEntry {
 }
 
 /// Serializable result of [`diagnostics`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiagnosticsSummary {
     /// Primary POI name.
@@ -848,8 +1468,8 @@ pub struct DiagnosticsSummary {
     pub r_err_68: Option<[f64; 2]>,
     /// 95% CL profile-likelihood POI uncertainties `[err_lo, err_hi]` when `do95` is enabled.
     pub r_err_95: Option<[f64; 2]>,
-    /// Saturated Baker–Cousins $\chi^2$ over all unmasked bins (against `fit_b`).
-    pub saturated_chi2: f64,
+    /// Saturated Baker–Cousins $\chi^2$ over all unmasked bins (against `fit_b`), `None` if non-finite.
+    pub saturated_chi2: Option<f64>,
     /// Number of unmasked bins included in `saturated_chi2`.
     pub n_unmasked_bins: usize,
     /// Number of masked bins excluded from `saturated_chi2`.
@@ -859,7 +1479,9 @@ pub struct DiagnosticsSummary {
 }
 
 /// Options for [`impacts`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ImpactsConfig {
     /// Target POI name (`None` = model's primary POI).
     pub poi: Option<String>,
@@ -882,32 +1504,60 @@ impl Default for ImpactsConfig {
     }
 }
 
-/// One nuisance parameter's pull and POI impact entry.
+impl ImpactsConfig {
+    /// Set target POI name.
+    pub fn with_poi(mut self, poi: impl Into<String>) -> Self {
+        self.poi = Some(poi.into());
+        self
+    }
+
+    /// Set lower bound on the POI.
+    pub fn with_r_min(mut self, r_min: f64) -> Self {
+        self.r_min = r_min;
+        self
+    }
+
+    /// Restrict impact evaluation to a specific subset of nuisances.
+    pub fn with_nuisances(mut self, nuisances: Vec<String>) -> Self {
+        self.nuisances = nuisances;
+        self
+    }
+
+    /// Evaluate expected impacts on an Asimov dataset injected with `expect_signal`.
+    pub fn with_expect_signal(mut self, signal: f64) -> Self {
+        self.expect_signal = Some(signal);
+        self
+    }
+}
+
+/// One nuisance parameter's pull and POI impact entry (`None` for any unbracketed / non-finite entry).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImpactItem {
     /// Nuisance parameter name.
     pub name: String,
     /// Post-fit 68% interval and best fit `[lo, best, hi]`.
-    pub fit: [f64; 3],
+    pub fit: [Option<f64>; 3],
     /// Pre-fit interval `[lo, centre, hi]`.
-    pub prefit: [f64; 3],
+    pub prefit: [Option<f64>; 3],
     /// Whether this nuisance has a Gaussian constraint.
     pub constrained: bool,
     /// Nuisance groups this parameter belongs to.
     pub groups: Vec<String>,
     /// POI refitted at nuisance `lo`, nominal best fit `r_hat`, and nuisance `hi`.
-    pub poi_shifts: [f64; 3],
-    /// Maximum absolute shift of the POI: `max(|r(hi) - r_hat|, |r(lo) - r_hat|)`.
-    pub impact: f64,
+    pub poi_shifts: [Option<f64>; 3],
+    /// Maximum absolute shift of the POI: `max(|r(hi) - r_hat|, |r(lo) - r_hat|)`, `None` if non-finite.
+    pub impact: Option<f64>,
 }
 
 /// Serializable result of [`impacts`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImpactsSummary {
     /// Target POI name.
     pub poi: String,
     /// POI 68% interval and best fit `[lo, r_hat, hi]`.
-    pub poi_fit: [f64; 3],
+    pub poi_fit: [Option<f64>; 3],
     /// Nuisance impacts sorted largest impact first.
     pub params: Vec<ImpactItem>,
     /// Deterministic run provenance metadata.
@@ -915,7 +1565,9 @@ pub struct ImpactsSummary {
 }
 
 /// Options for [`profile_scan`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ScanConfig {
     /// POI name to scan (`None` = primary POI).
     pub poi: Option<String>,
@@ -944,20 +1596,60 @@ impl Default for ScanConfig {
     }
 }
 
+impl ScanConfig {
+    /// Select the POI name to scan.
+    pub fn with_poi(mut self, poi: impl Into<String>) -> Self {
+        self.poi = Some(poi.into());
+        self
+    }
+
+    /// Set the number of grid points to evaluate.
+    pub fn with_points(mut self, points: usize) -> Self {
+        self.points = points;
+        self
+    }
+
+    /// Set the lower scan bound.
+    pub fn with_r_min(mut self, r_min: f64) -> Self {
+        self.r_min = Some(r_min);
+        self
+    }
+
+    /// Set the upper scan bound.
+    pub fn with_r_max(mut self, r_max: f64) -> Self {
+        self.r_max = Some(r_max);
+        self
+    }
+
+    /// Toggle whether grid endpoints align exactly with `[r_min, r_max]`.
+    pub fn with_align_edges(mut self, align_edges: bool) -> Self {
+        self.align_edges = align_edges;
+        self
+    }
+
+    /// Toggle fast scan (holding nuisances fixed at the global best fit).
+    pub fn with_fast_scan(mut self, fast_scan: bool) -> Self {
+        self.fast_scan = fast_scan;
+        self
+    }
+}
+
 /// One point along a 1D profiled $2\Delta\mathrm{NLL}$ scan.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScanPointSummary {
     /// Scanned POI value.
     pub poi_val: f64,
-    /// Absolute profiled NLL at this coordinate (`None` if unavailable).
+    /// Absolute profiled NLL at this coordinate (`None` if unavailable or non-finite).
     pub nll: Option<f64>,
-    /// Profiled $2\Delta\mathrm{NLL} \ge 0$.
-    pub two_delta_nll: f64,
+    /// Profiled $2\Delta\mathrm{NLL} \ge 0$ (`None` if the point failed or was non-finite).
+    pub two_delta_nll: Option<f64>,
     /// Whether the conditional fit at this coordinate converged.
     pub converged: bool,
 }
 
 /// Serializable result of [`profile_scan`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScanSummary {
     /// Scanned POI name.
@@ -975,7 +1667,9 @@ pub struct ScanSummary {
 }
 
 /// Options for [`envelope_scan`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EnvelopeConfig {
     /// POI name to scan (`None` = primary POI).
     pub poi: Option<String>,
@@ -1007,13 +1701,64 @@ impl Default for EnvelopeConfig {
     }
 }
 
+impl EnvelopeConfig {
+    /// Select the POI name to scan.
+    pub fn with_poi(mut self, poi: impl Into<String>) -> Self {
+        self.poi = Some(poi.into());
+        self
+    }
+
+    /// Provide explicit POI coordinates to scan.
+    pub fn with_points(mut self, points: Vec<f64>) -> Self {
+        self.points = Some(points);
+        self
+    }
+
+    /// Set the number of uniform grid points when `points` is `None`.
+    pub fn with_n_points(mut self, n_points: usize) -> Self {
+        self.n_points = n_points;
+        self
+    }
+
+    /// Set the lower scan bound.
+    pub fn with_min_val(mut self, min_val: f64) -> Self {
+        self.min_val = Some(min_val);
+        self
+    }
+
+    /// Set the upper scan bound.
+    pub fn with_max_val(mut self, max_val: f64) -> Self {
+        self.max_val = Some(max_val);
+        self
+    }
+
+    /// Hold parameter `name` fixed at `value`.
+    pub fn with_fixed(mut self, name: impl Into<String>, value: f64) -> Self {
+        self.fixed.insert(name.into(), value);
+        self
+    }
+
+    /// Replace the fixed-parameter map.
+    pub fn with_fixed_map(mut self, fixed: BTreeMap<String, f64>) -> Self {
+        self.fixed = fixed;
+        self
+    }
+
+    /// Select the discrete optimization strategy.
+    pub fn with_strategy(mut self, strategy: ApiEnvelopeStrategy) -> Self {
+        self.strategy = strategy;
+        self
+    }
+}
+
 /// One evaluated point along a 1D discrete-profiling envelope scan.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EnvelopePointSummary {
     /// Scanned POI coordinate.
     pub poi_val: f64,
-    /// Lower-envelope $2\Delta\mathrm{NLL}_{\mathrm{env}} \ge 0$.
-    pub delta_2nll: f64,
+    /// Lower-envelope $2\Delta\mathrm{NLL}_{\mathrm{env}} \ge 0$ (`None` if non-finite / failed).
+    pub delta_2nll: Option<f64>,
     /// Smooth Laplace-BMA $2\Delta\mathrm{NLL}_{\mathrm{BMA}} \ge 0$.
     pub bma_delta_2nll: Option<f64>,
     /// Winning discrete index combination.
@@ -1023,6 +1768,7 @@ pub struct EnvelopePointSummary {
 }
 
 /// Serializable result of [`envelope_scan`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EnvelopeSummary {
     /// Scanned POI name.
@@ -1058,7 +1804,9 @@ pub struct EnvelopeSummary {
 }
 
 /// Options for [`goodness_of_fit`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GofConfig {
     /// Test statistic algorithm (`Saturated`, `Ks`, or `Ad`; default `Saturated`).
     pub algorithm: ApiGofAlgorithm,
@@ -1087,7 +1835,46 @@ impl Default for GofConfig {
     }
 }
 
+impl GofConfig {
+    /// Select the GoF test statistic algorithm.
+    pub fn with_algorithm(mut self, algorithm: ApiGofAlgorithm) -> Self {
+        self.algorithm = algorithm;
+        self
+    }
+
+    /// Set the number of Monte Carlo toys.
+    pub fn with_toys(mut self, toys: usize) -> Self {
+        self.toys = toys;
+        self
+    }
+
+    /// Set the RNG seed.
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// Set the toy generation prescription.
+    pub fn with_toy_mode(mut self, toy_mode: ApiToyMode) -> Self {
+        self.toy_mode = toy_mode;
+        self
+    }
+
+    /// Fix the primary POI for `KS` / `AD` GoF.
+    pub fn with_fixed_r(mut self, fixed_r: f64) -> Self {
+        self.fixed_r = Some(fixed_r);
+        self
+    }
+
+    /// Set the mass label recorded in the summary.
+    pub fn with_mass(mut self, mass: f64) -> Self {
+        self.mass = mass;
+        self
+    }
+}
+
 /// Empirical quantiles of the Goodness-of-Fit toy distribution.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct GofQuantilesSummary {
     /// 2.5% quantile (`-2 sigma`).
@@ -1103,6 +1890,7 @@ pub struct GofQuantilesSummary {
 }
 
 /// Serializable result of [`goodness_of_fit`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GofSummaryApi {
     /// Algorithm name (`"saturated"`, `"KS"`, or `"AD"`).
@@ -1128,7 +1916,9 @@ pub struct GofSummaryApi {
 }
 
 /// Options for [`hybrid_limits`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HybridConfig {
     /// Test statistic (default [`ApiTestStat::Lhc`]).
     pub test_stat: ApiTestStat,
@@ -1178,32 +1968,114 @@ impl Default for HybridConfig {
     }
 }
 
+impl HybridConfig {
+    /// Select the test statistic.
+    pub fn with_test_stat(mut self, test_stat: ApiTestStat) -> Self {
+        self.test_stat = test_stat;
+        self
+    }
+
+    /// Select the toy generation mode.
+    pub fn with_toy_mode(mut self, toy_mode: ApiToyMode) -> Self {
+        self.toy_mode = toy_mode;
+        self
+    }
+
+    /// Select the exclusion criterion (`Cls` or `Pmu`).
+    pub fn with_rule(mut self, rule: ApiLimitRule) -> Self {
+        self.rule = rule;
+        self
+    }
+
+    /// Set the confidence level in `(0, 1)`.
+    pub fn with_cl(mut self, cl: f64) -> Self {
+        self.cl = cl;
+        self
+    }
+
+    /// Set the number of S+B toys thrown per hypothesis-test point.
+    pub fn with_toys_per_point(mut self, toys: usize) -> Self {
+        self.toys_per_point = toys;
+        self
+    }
+
+    /// Set the master RNG seed.
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// Set the absolute accuracy target on `r`.
+    pub fn with_r_abs_acc(mut self, acc: f64) -> Self {
+        self.r_abs_acc = acc;
+        self
+    }
+
+    /// Set the relative accuracy target on `r`.
+    pub fn with_r_rel_acc(mut self, acc: f64) -> Self {
+        self.r_rel_acc = acc;
+        self
+    }
+
+    /// Set the target statistical error on CLs/Pmu near the crossing.
+    pub fn with_cls_acc(mut self, acc: f64) -> Self {
+        self.cls_acc = acc;
+        self
+    }
+
+    /// Set background-only expected limit quantiles to compute.
+    pub fn with_expected_quantiles(mut self, quantiles: Vec<f64>) -> Self {
+        self.expected_quantiles = quantiles;
+        self
+    }
+
+    /// Set the lower bound of the POI search domain.
+    pub fn with_r_min(mut self, r_min: f64) -> Self {
+        self.r_min = r_min;
+        self
+    }
+
+    /// Set the upper bound of the POI search domain.
+    pub fn with_r_max(mut self, r_max: f64) -> Self {
+        self.r_max = r_max;
+        self
+    }
+
+    /// Set the maximum adaptive root-finding iterations.
+    pub fn with_max_iters(mut self, max_iters: usize) -> Self {
+        self.max_iters = max_iters;
+        self
+    }
+}
+
 /// One expected-limit quantile entry from [`hybrid_limits`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HybridExpectedBand {
     /// Background-only quantile in `[0, 1]` (e.g. `0.5` for median).
     pub quantile: f64,
-    /// Expected upper limit on the POI.
-    pub limit: f64,
-    /// Estimated uncertainty on `limit`.
-    pub error: f64,
+    /// Expected upper limit on the POI (`None` if unbracketed or non-finite).
+    pub limit: Option<f64>,
+    /// Estimated uncertainty on `limit` (`None` if non-finite).
+    pub error: Option<f64>,
 }
 
 /// Summary of one evaluated point in the `HybridNew` grid.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HybridPointSummary {
     /// Tested signal strength `r`.
     pub r: f64,
-    /// Observed test statistic $q_{\mathrm{obs}}$.
-    pub q_obs: f64,
-    /// Modified frequentist $\mathrm{CL}_s$.
-    pub cls: f64,
-    /// Propagated uncertainty on $\mathrm{CL}_s$.
-    pub cls_err: f64,
-    /// Signal-plus-background p-value $\mathrm{CL}_{s+b}$.
-    pub clsb: f64,
-    /// Background-only tail probability $\mathrm{CL}_b$.
-    pub clb: f64,
+    /// Observed test statistic $q_{\mathrm{obs}}$ (`None` if non-finite).
+    pub q_obs: Option<f64>,
+    /// Modified frequentist $\mathrm{CL}_s$ (`None` when $\mathrm{CL}_b = 0$ or non-finite).
+    pub cls: Option<f64>,
+    /// Propagated uncertainty on $\mathrm{CL}_s$ (`None` when undefined or non-finite).
+    pub cls_err: Option<f64>,
+    /// Signal-plus-background p-value $\mathrm{CL}_{s+b}$ (`None` if non-finite).
+    pub clsb: Option<f64>,
+    /// Background-only tail probability $\mathrm{CL}_b$ (`None` if non-finite).
+    pub clb: Option<f64>,
     /// Number of S+B toys evaluated at this point.
     pub n_sb_toys: usize,
     /// Number of B-only toys evaluated at this point.
@@ -1211,6 +2083,7 @@ pub struct HybridPointSummary {
 }
 
 /// Serializable result of [`hybrid_limits`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HybridSummary {
     /// Primary POI name.
@@ -1223,10 +2096,10 @@ pub struct HybridSummary {
     pub toy_mode: String,
     /// Exclusion criterion (`cls` or `pmu`).
     pub rule: ApiLimitRule,
-    /// Observed upper limit on the POI.
-    pub observed: f64,
-    /// Estimated uncertainty on `observed`.
-    pub observed_err: f64,
+    /// Observed upper limit on the POI (`None` if unbracketed or non-finite).
+    pub observed: Option<f64>,
+    /// Estimated uncertainty on `observed` (`None` if non-finite).
+    pub observed_err: Option<f64>,
     /// Requested expected-limit quantile bands.
     pub expected: Vec<HybridExpectedBand>,
     /// Adaptive root-finding iterations performed.
@@ -1246,32 +2119,10 @@ pub struct HybridSummary {
 // ============================================================================
 
 /// Load a CMS Combine binned datacard from `path`, expanding ROOT shapes with `$MASS = mass`
-/// when needed, and record its SHA-256 provenance digest.
+/// when needed, hashing all opened shape files (`CLI-15`), and recording its SHA-256 provenance
+/// digest.
 pub fn load_binned(path: impl AsRef<Path>, mass: &str) -> Result<BinnedModel, CombineError> {
-    let path_ref = path.as_ref();
-    let path_str = path_ref.display().to_string();
-    let text = std::fs::read_to_string(path_ref)
-        .map_err(|e| CombineError::io_with_path(&path_str, e))?;
-    let sha = sha256_hex(text.as_bytes());
-    let card = datacard::parse(&path_str, &text)?;
-
-    let (final_card, model) = if let Some((expanded, mc, extra)) =
-        shapes::expand(&card, mass, &crate::quiet).map_err(CombineError::classify)?
-    {
-        let m = Model::build(&expanded, Some(&mc), Some(extra)).map_err(CombineError::classify)?;
-        (expanded, m)
-    } else {
-        let m = Model::new(&card, None).map_err(CombineError::classify)?;
-        (card, m)
-    };
-
-    Ok(BinnedModel {
-        card: final_card,
-        model,
-        source_path: Some(path_str),
-        source_sha256: Some(sha),
-        mass: mass.to_string(),
-    })
+    BinnedModel::from_file(path, mass)
 }
 
 /// Load and compile a parametric / `RooMultiPdf` workspace (`.root`, `.toml`, `.json`, or
@@ -1280,25 +2131,7 @@ pub fn load_workspace(
     path: impl AsRef<Path>,
     opts: &WorkspaceLoadOptions,
 ) -> Result<WorkspaceModel, CombineError> {
-    let path_ref = path.as_ref();
-    let path_str = path_ref.display().to_string();
-    let sha = sha256_file(path_ref)?;
-    let graph = load_workspace_any(path_ref, opts.workspace_name.as_deref())
-        .map_err(CombineError::classify)?;
-    let compile_opts = opts.to_compile_options();
-    let compiled = if opts.strict {
-        compile_workspace_strict(&graph, &compile_opts)
-    } else {
-        compile_workspace(&graph, &compile_opts)
-    }
-    .map_err(CombineError::classify)?;
-
-    Ok(WorkspaceModel {
-        graph,
-        compiled,
-        source_path: Some(path_str),
-        source_sha256: Some(sha),
-    })
+    WorkspaceModel::from_file(path, opts)
 }
 
 /// 3. Run a maximum-likelihood fit on a [`BinnedModel`] or [`WorkspaceModel`].
@@ -1344,29 +2177,21 @@ pub fn fit<'a>(
             Ok(FitSummary {
                 converged: res.converged,
                 message: res.message.clone(),
-                nll: sanitize_finite(res.nll),
-                edm: sanitize_finite(res.edm),
-                seconds: sanitize_finite(res.seconds),
-                parameters: extract_parameters(&res),
+                nll: require_finite("fit NLL", res.nll)?,
+                edm: finite_opt(res.edm),
+                seconds: require_finite("fit seconds", res.seconds)?,
+                parameters: extract_parameters(&res)?,
                 covariance: extract_covariance(&res, opts.include_covariance),
                 warnings: res.warnings.clone(),
                 provenance: prov,
             })
         }
         ModelRef::Workspace(ws) => {
-            let mut pm = ws.compiled.model.clone();
-            if opts.r_min.is_some() || opts.r_max.is_some() {
-                let poi_idx = pm.primary_poi().map_err(CombineError::classify)?;
-                let lo = opts.r_min.unwrap_or(pm.bounds[poi_idx].0);
-                let hi = opts.r_max.unwrap_or(pm.bounds[poi_idx].1);
-                if lo.is_nan() || hi.is_nan() || lo > hi {
-                    return Err(CombineError::Schema(format!(
-                        "invalid POI bounds [{lo}, {hi}]"
-                    )));
-                }
-                pm.bounds[poi_idx] = (lo, hi);
-                pm.initial[poi_idx] = pm.initial[poi_idx].clamp(lo, hi);
-            }
+            // `CLI-07`: apply POI bounds to `compiled.model` BEFORE building `DiscreteModel`,
+            // so `RooMultiPdf` workspaces ALWAYS run discrete profiling even when `r_min`/`r_max`
+            // are set!
+            let mut compiled = ws.compiled.clone();
+            validate_and_apply_parametric_poi_bounds(&mut compiled.model, opts.r_min, opts.r_max)?;
             let mut fixed = Vec::with_capacity(opts.fixed.len());
             for (name, &val) in &opts.fixed {
                 if !val.is_finite() {
@@ -1374,29 +2199,29 @@ pub fn fit<'a>(
                         "fixed parameter '{name}' value must be finite"
                     )));
                 }
-                if pm.index(name).is_none() {
+                if compiled.model.index(name).is_none() {
                     return Err(CombineError::unknown_name("parameter", name));
                 }
                 fixed.push((name.clone(), val));
             }
-            let res = if ws.has_multipdf() && opts.r_min.is_none() && opts.r_max.is_none() {
-                let dm = DiscreteModel::from_compiled(&ws.compiled)
-                    .map_err(CombineError::classify)?;
+            let res = if compiled.has_multipdf() {
+                let dm =
+                    DiscreteModel::from_compiled(&compiled).map_err(CombineError::classify)?;
                 fit_discrete(&dm, &fixed, EnvelopeStrategy::Auto, &crate::quiet)
                     .map_err(CombineError::classify)?
                     .best_fit
             } else {
-                fit_parametric(&pm, &fixed, None, &crate::quiet)
+                fit_parametric(&compiled.model, &fixed, None, &crate::quiet)
                     .map_err(CombineError::classify)?
             };
             let prov = ws.provenance("fit");
             Ok(FitSummary {
                 converged: res.converged,
                 message: res.message.clone(),
-                nll: sanitize_finite(res.nll),
-                edm: sanitize_finite(res.edm),
-                seconds: sanitize_finite(res.seconds),
-                parameters: extract_parameters(&res),
+                nll: require_finite("fit NLL", res.nll)?,
+                edm: finite_opt(res.edm),
+                seconds: require_finite("fit seconds", res.seconds)?,
+                parameters: extract_parameters(&res)?,
                 covariance: extract_covariance(&res, opts.include_covariance),
                 warnings: res.warnings.clone(),
                 provenance: prov,
@@ -1444,17 +2269,7 @@ pub fn asymptotic_limits<'a>(
         }
         ModelRef::Workspace(ws) => {
             let mut compiled = ws.compiled.clone();
-            if let Some(lo) = opts.r_min {
-                let poi_idx = compiled.model.primary_poi().map_err(CombineError::classify)?;
-                let hi = compiled.model.bounds[poi_idx].1;
-                if lo.is_nan() || lo > hi {
-                    return Err(CombineError::Schema(format!(
-                        "invalid POI bounds [{lo}, {hi}]"
-                    )));
-                }
-                compiled.model.bounds[poi_idx].0 = lo;
-                compiled.model.initial[poi_idx] = compiled.model.initial[poi_idx].clamp(lo, hi);
-            }
+            validate_and_apply_parametric_poi_bounds(&mut compiled.model, opts.r_min, None)?;
             let poi_idx = compiled.model.primary_poi().map_err(CombineError::classify)?;
             let poi = compiled.model.names[poi_idx].clone();
             let lim = if compiled.has_multipdf() {
@@ -1512,17 +2327,7 @@ pub fn significance<'a>(
         }
         ModelRef::Workspace(ws) => {
             let mut compiled = ws.compiled.clone();
-            if let Some(lo) = opts.r_min {
-                let poi_idx = compiled.model.primary_poi().map_err(CombineError::classify)?;
-                let hi = compiled.model.bounds[poi_idx].1;
-                if lo.is_nan() || lo > hi {
-                    return Err(CombineError::Schema(format!(
-                        "invalid POI bounds [{lo}, {hi}]"
-                    )));
-                }
-                compiled.model.bounds[poi_idx].0 = lo;
-                compiled.model.initial[poi_idx] = compiled.model.initial[poi_idx].clamp(lo, hi);
-            }
+            validate_and_apply_parametric_poi_bounds(&mut compiled.model, opts.r_min, None)?;
             let poi_idx = compiled.model.primary_poi().map_err(CombineError::classify)?;
             let poi = compiled.model.names[poi_idx].clone();
             let sig = if compiled.has_multipdf() {
@@ -1540,10 +2345,10 @@ pub fn significance<'a>(
 
     Ok(SignificanceSummary {
         poi,
-        significance: sanitize_finite(sig.significance),
-        q0: sanitize_finite(sig.q0),
-        best_r: sanitize_finite(sig.best_r),
-        pvalue: sanitize_finite(sig.pvalue),
+        significance: require_finite("significance", sig.significance)?,
+        q0: require_finite("significance q0", sig.q0)?,
+        best_r: require_finite("significance best_r", sig.best_r)?,
+        pvalue: require_finite("significance pvalue", sig.pvalue)?,
         uncapped: sig.uncapped,
         expected: opts.expected,
         null_signal: sig.null_signal,
@@ -1558,10 +2363,10 @@ fn convert_bin_yields(diag: &Diagnostics, bins: &[BinYields]) -> Vec<BinYieldSum
         .map(|(i, name)| {
             let masked = diag.masked_bins.get(i).copied().unwrap_or(false);
             let y = &bins[i];
-            let processes: BTreeMap<String, [f64; 2]> = y
+            let processes: BTreeMap<String, [Option<f64>; 2]> = y
                 .processes
                 .iter()
-                .map(|(p, [v, e])| (p.clone(), [sanitize_finite(*v), sanitize_finite(*e)]))
+                .map(|(p, [v, e])| (p.clone(), finite_pair([*v, *e])))
                 .collect();
             BinYieldSummary {
                 bin: name.clone(),
@@ -1571,15 +2376,9 @@ fn convert_bin_yields(diag: &Diagnostics, bins: &[BinYields]) -> Vec<BinYieldSum
                 } else {
                     diag.data.get(i).copied().and_then(finite_opt)
                 },
-                total: [sanitize_finite(y.total[0]), sanitize_finite(y.total[1])],
-                total_signal: [
-                    sanitize_finite(y.total_signal[0]),
-                    sanitize_finite(y.total_signal[1]),
-                ],
-                total_background: [
-                    sanitize_finite(y.total_background[0]),
-                    sanitize_finite(y.total_background[1]),
-                ],
+                total: finite_pair(y.total),
+                total_signal: finite_pair(y.total_signal),
+                total_background: finite_pair(y.total_background),
                 processes,
             }
         })
@@ -1605,7 +2404,6 @@ pub fn diagnostics(
     let diag = fit_diagnostics_options(&m, &engine_opts, &crate::quiet)
         .map_err(CombineError::classify)?;
 
-    let z = zscore::zscores(&diag, "fit_b").map_err(CombineError::classify)?;
     let masked_set: std::collections::HashSet<&str> = diag
         .bins
         .iter()
@@ -1614,31 +2412,40 @@ pub fn diagnostics(
         .map(|(_, b)| b.as_str())
         .collect();
     let n_masked_bins = masked_set.len();
-    let unmasked_rows: Vec<&zscore::ZRow> = z
-        .rows
-        .iter()
-        .filter(|r| !masked_set.contains(r.bin.as_str()))
-        .collect();
-    let n_unmasked_bins = unmasked_rows.len();
-    let saturated_chi2: f64 = unmasked_rows.iter().map(|r| r.sat_chi2).sum();
+    let n_unmasked_bins = diag.bins.len().saturating_sub(n_masked_bins);
+    let saturated_chi2: Option<f64> = match zscore::zscores(&diag, "fit_b") {
+        Ok(z) => {
+            let sum: f64 = z
+                .rows
+                .iter()
+                .filter(|r| !masked_set.contains(r.bin.as_str()))
+                .map(|r| r.sat_chi2)
+                .sum();
+            finite_opt(sum)
+        }
+        Err(_) => None,
+    };
 
     let prefit_bins = convert_bin_yields(&diag, &diag.prefit.bins);
     let fit_b = FitDiagEntry {
         converged: diag.fit_b.result.converged,
-        nll: sanitize_finite(diag.fit_b.result.nll),
-        edm: sanitize_finite(diag.fit_b.result.edm),
-        parameters: extract_parameters(&diag.fit_b.result),
+        nll: require_finite("diagnostics fit_b NLL", diag.fit_b.result.nll)?,
+        edm: finite_opt(diag.fit_b.result.edm),
+        parameters: extract_parameters(&diag.fit_b.result)?,
         bins: convert_bin_yields(&diag, &diag.fit_b.yields.bins),
         warnings: diag.fit_b.result.warnings.clone(),
     };
-    let fit_s = diag.fit_s.as_ref().map(|fs| FitDiagEntry {
-        converged: fs.result.converged,
-        nll: sanitize_finite(fs.result.nll),
-        edm: sanitize_finite(fs.result.edm),
-        parameters: extract_parameters(&fs.result),
-        bins: convert_bin_yields(&diag, &fs.yields.bins),
-        warnings: fs.result.warnings.clone(),
-    });
+    let fit_s = match diag.fit_s.as_ref() {
+        Some(fs) => Some(FitDiagEntry {
+            converged: fs.result.converged,
+            nll: require_finite("diagnostics fit_s NLL", fs.result.nll)?,
+            edm: finite_opt(fs.result.edm),
+            parameters: extract_parameters(&fs.result)?,
+            bins: convert_bin_yields(&diag, &fs.yields.bins),
+            warnings: fs.result.warnings.clone(),
+        }),
+        None => None,
+    };
 
     let r_err_68 = match (diag.r_err_68_lo, diag.r_err_68_hi) {
         (Some(lo), Some(hi)) if lo.is_finite() && hi.is_finite() => Some([lo, hi]),
@@ -1663,7 +2470,7 @@ pub fn diagnostics(
         fit_s,
         r_err_68,
         r_err_95,
-        saturated_chi2: sanitize_finite(saturated_chi2),
+        saturated_chi2,
         n_unmasked_bins,
         n_masked_bins,
         provenance: prov,
@@ -1711,21 +2518,33 @@ pub fn impacts(
         .into_iter()
         .map(|p| ImpactItem {
             name: p.name,
-            fit: p.fit,
-            prefit: p.prefit,
+            fit: finite_triple(p.fit),
+            prefit: finite_triple(p.prefit),
             constrained: p.constrained,
             groups: p.groups,
-            poi_shifts: p.r,
-            impact: sanitize_finite(p.impact),
+            poi_shifts: finite_triple(p.r),
+            impact: finite_opt(p.impact),
         })
         .collect();
 
     Ok(ImpactsSummary {
         poi: imp.poi,
-        poi_fit: imp.poi_fit,
+        poi_fit: finite_triple(imp.poi_fit),
         params,
         provenance: model.provenance("impacts"),
     })
+}
+
+fn uniform_scan_grid(lo: f64, hi: f64, points: usize, align_edges: bool) -> Vec<f64> {
+    if align_edges {
+        (0..points)
+            .map(|i| lo + (hi - lo) * (i as f64) / ((points - 1) as f64))
+            .collect()
+    } else {
+        (0..points)
+            .map(|i| lo + (hi - lo) * (i as f64 + 0.5) / (points as f64))
+            .collect()
+    }
 }
 
 /// 8. Compute a 1D profiled $2\Delta\mathrm{NLL}$ scan on a [`BinnedModel`] or [`WorkspaceModel`].
@@ -1766,7 +2585,7 @@ pub fn profile_scan<'a>(
                 || opts.r_max.is_none() && !cur_hi.is_finite();
             let (lo, hi) = if need_auto {
                 let best = rust_fit(&m, &[], None, &crate::quiet).map_err(CombineError::classify)?;
-                let best_val = best.point[poi_idx];
+                let best_val = require_finite("profile_scan best_fit", best.point[poi_idx])?;
                 let err = best
                     .names
                     .iter()
@@ -1816,23 +2635,108 @@ pub fn profile_scan<'a>(
                     Some(ScanPointSummary {
                         poi_val: x,
                         nll: finite_opt(p.nll),
-                        two_delta_nll: sanitize_finite(2.0 * p.delta_nll),
+                        two_delta_nll: finite_opt(2.0 * p.delta_nll),
                         converged: p.converged,
                     })
                 })
                 .collect();
             points.sort_by(|a, b| a.poi_val.total_cmp(&b.poi_val));
 
+            let raw_best_fit = res.best_poi_values.first().copied().ok_or_else(|| {
+                CombineError::Numerical("profile_scan: missing best-fit POI value".into())
+            })?;
             Ok(ScanSummary {
                 poi: poi_name,
-                best_fit: res.best_poi_values.first().copied().unwrap_or(0.0),
-                best_nll: sanitize_finite(res.best_nll),
+                best_fit: require_finite("profile_scan best_fit", raw_best_fit)?,
+                best_nll: require_finite("profile_scan best_nll", res.best_nll)?,
                 points,
                 warnings: res.warnings,
                 provenance: bm.provenance("profile_scan"),
             })
         }
         ModelRef::Workspace(ws) => {
+            if opts.fast_scan {
+                return Err(CombineError::Unsupported(
+                    "profile_scan: fast_scan is not supported for workspace models".into(),
+                ));
+            }
+            // `CLI-07`: dispatch RooMultiPdf workspaces through discrete profiling
+            // (`profile_envelope_1d`) rather than silently freezing discrete PDF indices.
+            if ws.has_multipdf() {
+                let dm =
+                    DiscreteModel::from_compiled(&ws.compiled).map_err(CombineError::classify)?;
+                let poi_idx = match &opts.poi {
+                    Some(name) => dm
+                        .base
+                        .index(name)
+                        .ok_or_else(|| CombineError::unknown_name("poi", name))?,
+                    None => dm.base.primary_poi().map_err(CombineError::classify)?,
+                };
+                let poi_name = dm.base.names[poi_idx].clone();
+                let (b_lo, b_hi) = dm.base.bounds[poi_idx];
+                let need_auto = opts.r_min.is_none() && !b_lo.is_finite()
+                    || opts.r_max.is_none() && !b_hi.is_finite();
+                let (lo, hi) = if need_auto {
+                    let best = fit_discrete(&dm, &[], EnvelopeStrategy::Auto, &crate::quiet)
+                        .map_err(CombineError::classify)?;
+                    let best_val =
+                        require_finite("profile_scan best_fit", best.best_fit.point[poi_idx])?;
+                    (
+                        opts.r_min
+                            .unwrap_or_else(|| if b_lo.is_finite() { b_lo } else { best_val - 3.0 }),
+                        opts.r_max
+                            .unwrap_or_else(|| if b_hi.is_finite() { b_hi } else { best_val + 3.0 }),
+                    )
+                } else {
+                    (opts.r_min.unwrap_or(b_lo), opts.r_max.unwrap_or(b_hi))
+                };
+                if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+                    return Err(CombineError::Schema(format!(
+                        "profile_scan: scan bounds [{lo}, {hi}] must be finite with r_min < r_max"
+                    )));
+                }
+                let grid = uniform_scan_grid(lo, hi, opts.points, opts.align_edges);
+                let env = profile_envelope_1d(
+                    &dm,
+                    &poi_name,
+                    &grid,
+                    &[],
+                    EnvelopeStrategy::Auto,
+                    &crate::quiet,
+                )
+                .map_err(CombineError::classify)?;
+                let best_nll = require_finite("profile_scan best_nll", env.best_fit.penalized_nll)?;
+                let best_val = require_finite(
+                    "profile_scan best_fit",
+                    env.best_fit.best_fit.point[poi_idx],
+                )?;
+                let mut points: Vec<ScanPointSummary> = env
+                    .points
+                    .into_iter()
+                    .map(|p| {
+                        let td = finite_opt(p.delta_2nll);
+                        ScanPointSummary {
+                            poi_val: p.poi_val,
+                            nll: td.and_then(|d| finite_opt(best_nll + 0.5 * d)),
+                            two_delta_nll: td,
+                            converged: td.is_some(),
+                        }
+                    })
+                    .collect();
+                points.sort_by(|a, b| a.poi_val.total_cmp(&b.poi_val));
+
+                return Ok(ScanSummary {
+                    poi: poi_name,
+                    best_fit: best_val,
+                    best_nll,
+                    points,
+                    warnings: env.warnings,
+                    provenance: ws
+                        .provenance("profile_scan")
+                        .with_extra("discrete_profiling", "envelope"),
+                });
+            }
+
             let pm = &ws.compiled.model;
             let poi_idx = match &opts.poi {
                 Some(name) => pm
@@ -1843,7 +2747,8 @@ pub fn profile_scan<'a>(
             let poi_name = pm.names[poi_idx].clone();
             let best = fit_parametric(pm, &[], None, &crate::quiet)
                 .map_err(CombineError::classify)?;
-            let best_val = best.point[poi_idx];
+            let best_val = require_finite("profile_scan best_fit", best.point[poi_idx])?;
+            let best_nll = require_finite("profile_scan best_nll", best.nll)?;
             let (b_lo, b_hi) = pm.bounds[poi_idx];
             let lo = opts.r_min.unwrap_or_else(|| {
                 if b_lo.is_finite() { b_lo } else { best_val - 3.0 }
@@ -1856,25 +2761,26 @@ pub fn profile_scan<'a>(
                     "profile_scan: scan bounds [{lo}, {hi}] must be finite with r_min < r_max"
                 )));
             }
-            let grid: Vec<f64> = (0..opts.points)
-                .map(|i| lo + (hi - lo) * (i as f64) / ((opts.points - 1) as f64))
-                .collect();
+            let grid = uniform_scan_grid(lo, hi, opts.points, opts.align_edges);
             let raw = profile_nll_1d_parametric(pm, &poi_name, &grid, &[], &crate::quiet)
                 .map_err(CombineError::classify)?;
             let points = raw
                 .into_iter()
-                .map(|(x, td, conv)| ScanPointSummary {
-                    poi_val: x,
-                    nll: finite_opt(best.nll + 0.5 * td),
-                    two_delta_nll: sanitize_finite(td),
-                    converged: conv,
+                .map(|(x, td, conv)| {
+                    let td_opt = finite_opt(td);
+                    ScanPointSummary {
+                        poi_val: x,
+                        nll: td_opt.and_then(|d| finite_opt(best_nll + 0.5 * d)),
+                        two_delta_nll: td_opt,
+                        converged: conv,
+                    }
                 })
                 .collect();
 
             Ok(ScanSummary {
                 poi: poi_name,
-                best_fit: sanitize_finite(best_val),
-                best_nll: sanitize_finite(best.nll),
+                best_fit: best_val,
+                best_nll,
                 points,
                 warnings: best.warnings,
                 provenance: ws.provenance("profile_scan"),
@@ -1969,7 +2875,7 @@ pub fn envelope_scan(
         .into_iter()
         .map(|p| EnvelopePointSummary {
             poi_val: p.poi_val,
-            delta_2nll: sanitize_finite(p.delta_2nll),
+            delta_2nll: finite_opt(p.delta_2nll),
             bma_delta_2nll: finite_opt(p.bma_delta_2nll),
             winning_combo: p.winning_combo,
             winning_label: p.winning_label,
@@ -1986,11 +2892,15 @@ pub fn envelope_scan(
         best_poi,
         best_combo: env.best_fit.best_combo,
         best_labels: env.best_fit.best_labels,
-        penalized_nll: sanitize_finite(env.best_fit.penalized_nll),
-        raw_nll: sanitize_finite(env.best_fit.raw_nll),
-        penalty: sanitize_finite(env.best_fit.penalty),
-        interval_68: env.interval_68.map(|(a, b)| [a, b]),
-        interval_95: env.interval_95.map(|(a, b)| [a, b]),
+        penalized_nll: require_finite("envelope_scan penalized_nll", env.best_fit.penalized_nll)?,
+        raw_nll: require_finite("envelope_scan raw_nll", env.best_fit.raw_nll)?,
+        penalty: require_finite("envelope_scan penalty", env.best_fit.penalty)?,
+        interval_68: env
+            .interval_68
+            .and_then(|(a, b)| (a.is_finite() && b.is_finite()).then_some([a, b])),
+        interval_95: env
+            .interval_95
+            .and_then(|(a, b)| (a.is_finite() && b.is_finite()).then_some([a, b])),
         resolved_strategy: resolved,
         bma_is_exact: env.bma_is_exact,
         combo_labels: env.combo_labels,
@@ -2036,12 +2946,23 @@ pub fn goodness_of_fit(
         }
     };
 
-    let quantiles = summary.quantiles.map(|q| GofQuantilesSummary {
-        q025: q.q025,
-        q16: q.q16,
-        q50: q.q50,
-        q84: q.q84,
-        q975: q.q975,
+    let quantiles = summary.quantiles.and_then(|q| {
+        if q.q025.is_finite()
+            && q.q16.is_finite()
+            && q.q50.is_finite()
+            && q.q84.is_finite()
+            && q.q975.is_finite()
+        {
+            Some(GofQuantilesSummary {
+                q025: q.q025,
+                q16: q.q16,
+                q50: q.q50,
+                q84: q.q84,
+                q975: q.q975,
+            })
+        } else {
+            None
+        }
     });
 
     let prov = model
@@ -2052,7 +2973,7 @@ pub fn goodness_of_fit(
     Ok(GofSummaryApi {
         algorithm: summary.algo,
         mass: summary.mass,
-        observed: sanitize_finite(summary.obs),
+        observed: require_finite("goodness_of_fit observed", summary.obs)?,
         n_toys: summary.toys.len(),
         n_dropped: summary.n_dropped,
         p_value: summary.p_value.and_then(finite_opt),
@@ -2105,8 +3026,8 @@ pub fn hybrid_limits(
         .into_iter()
         .map(|(quantile, limit, error)| HybridExpectedBand {
             quantile,
-            limit: sanitize_finite(limit),
-            error: sanitize_finite(error),
+            limit: finite_opt(limit),
+            error: finite_opt(error),
         })
         .collect();
 
@@ -2116,11 +3037,11 @@ pub fn hybrid_limits(
         .into_iter()
         .map(|pt| HybridPointSummary {
             r: pt.r,
-            q_obs: sanitize_finite(pt.q_obs),
-            cls: sanitize_finite(pt.cls),
-            cls_err: sanitize_finite(pt.cls_err),
-            clsb: sanitize_finite(pt.clsb),
-            clb: sanitize_finite(pt.clb),
+            q_obs: finite_opt(pt.q_obs),
+            cls: finite_opt(pt.cls),
+            cls_err: finite_opt(pt.cls_err),
+            clsb: finite_opt(pt.clsb),
+            clb: finite_opt(pt.clb),
             n_sb_toys: pt.q_sb.len(),
             n_b_toys: pt.q_b.len(),
         })
@@ -2140,8 +3061,8 @@ pub fn hybrid_limits(
         test_stat,
         toy_mode,
         rule: opts.rule,
-        observed: sanitize_finite(res.observed),
-        observed_err: sanitize_finite(res.observed_err),
+        observed: finite_opt(res.observed),
+        observed_err: finite_opt(res.observed_err),
         expected,
         iterations: res.iterations,
         converged: res.converged,
@@ -2154,4 +3075,88 @@ pub fn hybrid_limits(
 /// 12. Export a [`BinnedModel`] to schema-valid ATLAS/HEPData `pyhf` `v1.0.0` JSON.
 pub fn export_pyhf(model: &BinnedModel) -> Result<String, CombineError> {
     model_to_pyhf(&model.model).map_err(CombineError::classify)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nalgebra::DMatrix;
+
+    #[test]
+    fn non_finite_helpers_never_fabricate_zero() {
+        assert_eq!(finite_opt(f64::NAN), None);
+        assert_eq!(finite_opt(f64::INFINITY), None);
+        assert_eq!(finite_opt(f64::NEG_INFINITY), None);
+        assert_eq!(finite_opt(0.0), Some(0.0));
+        assert_eq!(finite_opt(-2.5), Some(-2.5));
+
+        assert!(matches!(
+            require_finite("test", f64::NAN),
+            Err(CombineError::Numerical(_))
+        ));
+        assert!(matches!(
+            require_finite("test", f64::INFINITY),
+            Err(CombineError::Numerical(_))
+        ));
+        assert_eq!(require_finite("test", 1.25).unwrap(), 1.25);
+
+        assert_eq!(finite_pair([12.0, f64::NAN]), [Some(12.0), None]);
+        assert_eq!(
+            finite_triple([f64::NAN, 1.0, f64::INFINITY]),
+            [None, Some(1.0), None]
+        );
+    }
+
+    #[test]
+    fn extract_parameters_rejects_non_finite_value_and_preserves_none_error() {
+        let mut fr = FitResult {
+            point: vec![1.0],
+            nll: 2.0,
+            edm: f64::NAN,
+            converged: false,
+            message: "singular Hessian".into(),
+            names: vec!["r".into()],
+            values: vec![1.0],
+            errors: vec![f64::NAN],
+            covariance: DMatrix::from_element(1, 1, f64::NAN),
+            eigenvalues: Vec::new(),
+            eigenvectors: DMatrix::zeros(0, 0),
+            at_bound: Vec::new(),
+            seconds: 0.01,
+            warnings: Vec::new(),
+        };
+        let params = extract_parameters(&fr).expect("finite value with NaN error is valid");
+        assert_eq!(params.len(), 1);
+        assert_eq!(params[0].value, 1.0);
+        assert_eq!(params[0].error, None);
+        assert_eq!(extract_covariance(&fr, true), None);
+
+        fr.values[0] = f64::NAN;
+        let err = extract_parameters(&fr).expect_err("NaN parameter value must error");
+        assert!(matches!(err, CombineError::Numerical(_)));
+    }
+
+    #[test]
+    fn config_structs_deserialize_from_empty_json_with_defaults() {
+        let ws: WorkspaceLoadOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(ws, WorkspaceLoadOptions::default());
+        let fo: FitOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(fo, FitOptions::default());
+        let lc: LimitsConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(lc, LimitsConfig::default());
+        let sc: SignificanceConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(sc, SignificanceConfig::default());
+        let dc: DiagnosticsConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(dc, DiagnosticsConfig::default());
+        let ic: ImpactsConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(ic, ImpactsConfig::default());
+        let scan: ScanConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(scan, ScanConfig::default());
+        let env: EnvelopeConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(env, EnvelopeConfig::default());
+        let gof: GofConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(gof, GofConfig::default());
+        let hyb: HybridConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(hyb, HybridConfig::default());
+    }
 }
