@@ -589,7 +589,7 @@ fn build_bimodal_1d_model() -> Model {
     let card_txt = "\
 imax 1
 jmax 1
-kmax 0
+kmax 1
 bin ch1
 observation 116
 bin ch1 ch1
@@ -617,7 +617,7 @@ fn build_bimodal_2d_model() -> Model {
     let card_txt = "\
 imax 1
 jmax 2
-kmax 0
+kmax 1
 bin ch1
 observation 116
 bin ch1 ch1 ch1

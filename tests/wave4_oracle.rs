@@ -885,7 +885,7 @@ cr autoMCStats 0 1 1
         "cms_2poi.txt",
         r#"
 imax 2
-jmax 1
+jmax 2
 kmax 0
 ---------------
 bin          ch1     ch2
@@ -1990,7 +1990,7 @@ rate         10   30   12   40   8    26
     assert!(cfg.long_name);
     assert!(SemanticRtdConfig::parse_rtd_flags(&["UNKNOWN_RTD_FLAG=1".to_string()]).is_err());
 
-    let rtd_card = parse(
+    let rtd_card = hep_combine::datacard::parse_with_options(
         "rtd_test.txt",
         r#"
 imax 3
@@ -2010,6 +2010,10 @@ rp_par   rateParam b0 bkg 1.0
 rp_par   param 1.0 0.2 [0.2,1.8]
 * autoMCStats 0 1 1
 "#,
+        hep_combine::datacard::ParseOptions {
+            allow_no_background: true,
+            ..Default::default()
+        },
     )
     .expect("parse rtd card");
     let rtd_mc: McErrors = vec![(5.0, 0.3), (8.0, 0.5), (0.0, 0.0), (0.0, 0.0)];

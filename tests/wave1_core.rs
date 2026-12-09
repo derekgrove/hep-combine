@@ -24,6 +24,20 @@ fn parse_model(text: &str) -> (datacard::Datacard, Model) {
     (card, model)
 }
 
+fn parse_model_sig_only(text: &str) -> (datacard::Datacard, Model) {
+    let card = datacard::parse_with_options(
+        "test.txt",
+        text,
+        datacard::ParseOptions {
+            allow_no_background: true,
+            ..Default::default()
+        },
+    )
+    .expect("valid signal-only card");
+    let model = Model::new(&card, None).expect("valid model");
+    (card, model)
+}
+
 fn assert_grad_matches_fd(model: &Model, params: &[f64], tol: f64) {
     let (nll0, grad) = model.nll_and_grad(params);
     assert!(nll0.is_finite(), "NLL should be finite at {params:?}");
@@ -368,7 +382,7 @@ process 0 0
 rate 50 50
 jes lnN - -
 ";
-    let (_, mut model) = parse_model(card_txt);
+    let (_, mut model) = parse_model_sig_only(card_txt);
     model.channel_of = vec!["ch1".into(), "ch1".into()];
     // Nominal h0 = [20, 30] (integral = 50), Up = [26, 39] (+30% norm!), Down = [16, 24] (-20% norm!)
     // diff = (Up - h0) - (Down - h0) = [6 - (-4), 9 - (-6)] = [10, 15]
@@ -467,7 +481,7 @@ process s1 s2 s3
 process -2 -1 0
 rate 10 10 10
 ";
-    let (_, mut model) = parse_model(card_txt);
+    let (_, mut model) = parse_model_sig_only(card_txt);
     let p1 = model.add_parameter("mu1", 1.0, (0.0, 10.0)).unwrap();
     let p2 = model.add_parameter("mu2", 1.0, (0.0, 10.0)).unwrap();
     let p3 = model.add_parameter("mu3", 1.0, (0.0, 10.0)).unwrap();
@@ -1050,7 +1064,15 @@ rate 50 50
 jes lnN 0.8/1.3 0.8/1.3
 * autoMCStats 0 0 2
 ";
-    let card = datacard::parse("hm2.txt", card_txt).unwrap();
+    let card = datacard::parse_with_options(
+        "hm2.txt",
+        card_txt,
+        datacard::ParseOptions {
+            allow_no_background: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let mc = vec![(20.0, 2.0), (30.0, 3.0)];
     let expanded = hep_combine::shapes::Expanded {
         templates: vec![Template {
@@ -1125,7 +1147,7 @@ process sig
 process 0
 rate 10
 ";
-    let (_, mut zero_model) = parse_model(zero_txt);
+    let (_, mut zero_model) = parse_model_sig_only(zero_txt);
     let cfg = ParamConfig {
         float_parameters: vec!["all".into()],
         freeze_parameters: vec!["allConstrainedNuisances".into()],

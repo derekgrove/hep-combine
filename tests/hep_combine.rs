@@ -128,9 +128,13 @@ fn factors_at_plus_minus_one() {
 #[test]
 fn fit_one_bin_known_answer() {
     // One bin, one free normalisation, no constraint: the best fit makes the expectation equal the count.
-    let card = hep_combine::datacard::parse(
+    let card = hep_combine::datacard::parse_with_options(
         "one.txt",
         "bin a\nobservation 37\nbin a\nprocess b\nprocess 1\nrate 20\nmu rateParam a b 1\n",
+        hep_combine::datacard::ParseOptions {
+            allow_no_signal: true,
+            ..Default::default()
+        },
     )
     .unwrap();
     let m = Model::new(&card, None).unwrap();

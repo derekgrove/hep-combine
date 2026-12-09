@@ -687,7 +687,7 @@ cr_stat     gmN 0 -     -     2.0
     );
 
     // 2. Unit check: rateParam, formula, and shape cells with rate=0 are preserved; inert zero bkg is dropped
-    let mixed_card = parse(
+    let mixed_card = hep_combine::datacard::parse_with_options(
         "mixed.txt",
         r#"
 imax 1
@@ -707,6 +707,11 @@ shp     shape -    -      -      1.0    -
 rp1     rateParam a rp_b 1.0 [0,5]
 fm1     rateParam a fm_b (@0+1.0) rp1
 "#,
+        hep_combine::datacard::ParseOptions {
+            allow_no_background: true,
+            prune_zero_rate_systematics: false,
+            ..Default::default()
+        },
     )
     .unwrap();
     let opts = PruneOptions {

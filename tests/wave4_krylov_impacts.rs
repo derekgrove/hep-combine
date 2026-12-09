@@ -31,6 +31,19 @@ fn parse_model(text: &str) -> Model {
     Model::new(&card, None).expect("valid test model")
 }
 
+fn parse_model_bkg_only(text: &str) -> Model {
+    let card = datacard::parse_with_options(
+        "wave4_test.txt",
+        text,
+        datacard::ParseOptions {
+            allow_no_signal: true,
+            ..Default::default()
+        },
+    )
+    .expect("valid bkg-only test card");
+    Model::new(&card, None).expect("valid test model")
+}
+
 /// Compare `hvp(model, params, v)` against `fit::hessian_fg * v` across multiple random probes
 /// AND verify `nll_grad_hvp` matches `model.nll_and_grad` to machine precision.
 fn assert_hvp_matches_fd(model: &Model, params: &[f64], rel_tol: f64, label: &str) {
@@ -268,7 +281,7 @@ theta lnN   {:.15}
 ",
         0.1_f64.exp()
     );
-    let mut m1 = parse_model(&one_bin);
+    let mut m1 = parse_model_bkg_only(&one_bin);
     m1.bb = vec![true];
     m1.rel_err = vec![0.1];
     // Fix r (signal-less card still has r at index 1)
@@ -590,7 +603,7 @@ process     1
 rate        100
 sym  lnN    1.8/1.8
 ";
-    let m_sad = parse_model(saddle_card);
+    let m_sad = parse_model_bkg_only(saddle_card);
     let r_idx = m_sad.index("r");
     let start = vec![1e-4, 1.0]; // right next to the unstable saddle theta = 0
     // Verify negative curvature is detected by hinv_solve right at theta = 0
@@ -1135,7 +1148,7 @@ theta lnN   {:.15}
 ",
         0.1_f64.exp()
     );
-    let mut model = parse_model(&one_bin);
+    let mut model = parse_model_bkg_only(&one_bin);
     model.bb = vec![true];
     model.rel_err = vec![0.1];
 

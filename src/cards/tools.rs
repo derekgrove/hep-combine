@@ -973,6 +973,8 @@ pub struct DatacardRecord {
     pub systematics: BTreeMap<String, DatacardSystEntry>,
 }
 
+/// Format a finite floating-point number with full shortest round-trip precision (`CARD-17`),
+/// matching JSON precision and avoiding truncation of small values `< 5e-7` to `"0"`.
 fn fmt_compact(v: f64) -> String {
     if !v.is_finite() {
         return "null".into();
@@ -980,17 +982,16 @@ fn fmt_compact(v: f64) -> String {
     if v == 0.0 {
         return "0".into();
     }
-    let s = format!("{v:.6}");
-    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-    if trimmed.is_empty() || trimmed == "-0" {
-        "0".into()
+    let av = v.abs();
+    if !(1e-4..1e12).contains(&av) {
+        format!("{v:e}")
     } else {
-        trimmed.to_string()
+        format!("{v}")
     }
 }
 
 fn is_symmetric_lnn(kd: f64, ku: f64) -> bool {
-    ku > 0.0 && (kd - 1.0 / ku).abs() <= 1e-6 * kd.abs().max(1.0)
+    ku > 0.0 && (kd * ku - 1.0).abs() <= 1e-12 * ku.max(1.0)
 }
 
 fn format_lnn_display(kd: f64, ku: f64) -> String {

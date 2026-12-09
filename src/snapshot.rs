@@ -237,6 +237,93 @@ impl Snapshot {
         }
     }
 
+    /// Capture a snapshot from `model` and `fit_result`, rejecting non-finite parameter or
+    /// global-observable values (`CARD-16`).
+    pub fn try_capture(
+        model: &Model,
+        fit_result: &FitResult,
+        label: impl Into<String>,
+    ) -> Result<Self, String> {
+        Self::try_capture_with_mass(model, fit_result, label, None)
+    }
+
+    /// Capture a snapshot from `model`, `fit_result`, `label`, and optional `mass`, rejecting
+    /// non-finite parameter or global-observable values (`CARD-16`).
+    pub fn try_capture_with_mass(
+        model: &Model,
+        fit_result: &FitResult,
+        label: impl Into<String>,
+        mass: Option<f64>,
+    ) -> Result<Self, String> {
+        let snap = Self::capture_with_mass(model, fit_result, label, mass);
+        snap.validate()?;
+        Ok(snap)
+    }
+
+    /// Capture the current pre-fit / working state of `model` without running a fit, rejecting
+    /// non-finite parameter or global-observable values (`CARD-16`).
+    pub fn try_capture_state(
+        model: &Model,
+        label: impl Into<String>,
+        mass: Option<f64>,
+    ) -> Result<Self, String> {
+        let snap = Self::capture_state(model, label, mass);
+        snap.validate()?;
+        Ok(snap)
+    }
+
+    /// Validate that all snapshot parameter values and global observables (`values`, `gobs`,
+    /// `bb_values`, `bb_gobs`, `bb_frozen`, and `mass`) are finite (`CARD-16`).
+    ///
+    /// Note that `bounds` / `bb_bounds` may legitimately contain `±inf` (serialized as JSON `null`)
+    /// and `nll` may be non-finite (serialized as `null` and reloaded as `NaN`).
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(m) = self.mass {
+            if !m.is_finite() {
+                return Err(format!("snapshot: non-finite 'mass' ({m})"));
+            }
+        }
+        let check_vec = |field: &str, vals: &[f64], labels: &[String]| -> Result<(), String> {
+            for (i, &v) in vals.iter().enumerate() {
+                if !v.is_finite() {
+                    let who = labels.get(i).map(String::as_str).unwrap_or("?");
+                    return Err(format!(
+                        "snapshot: non-finite value ({v}) in '{field}' for '{who}' (index {i})"
+                    ));
+                }
+            }
+            Ok(())
+        };
+        check_vec("values", &self.values, &self.names)?;
+        check_vec("gobs", &self.gobs, &self.names)?;
+        let bb_labels = if self.bb_names.len() == self.bb_values.len() {
+            &self.bb_names
+        } else {
+            &self.bins
+        };
+        check_vec("bb_values", &self.bb_values, bb_labels)?;
+        check_vec("bb_gobs", &self.bb_gobs, bb_labels)?;
+        for (i, opt) in self.bb_frozen.iter().enumerate() {
+            if let Some(v) = opt {
+                if !v.is_finite() {
+                    let who = bb_labels.get(i).map(String::as_str).unwrap_or("?");
+                    return Err(format!(
+                        "snapshot: non-finite value ({v}) in 'bb_frozen' for '{who}' (index {i})"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate and serialize to a structured `serde_json::Value` (`hep_combine_snapshot_v1`),
+    /// returning `Err` if any entry in `values`, `gobs`, `bb_values`, `bb_gobs`, `bb_frozen`,
+    /// or `mass` is non-finite (`CARD-16`).
+    pub fn try_to_json(&self) -> Result<Value, String> {
+        self.validate()?;
+        Ok(self.to_json())
+    }
+
     /// Serialize to a structured `serde_json::Value` (`hep_combine_snapshot_v1`).
     pub fn to_json(&self) -> Value {
         let bounds: Vec<Value> = self.bounds.iter().copied().map(bound_pair_to_json).collect();
@@ -410,11 +497,15 @@ impl Snapshot {
         })
     }
 
-    /// Write this snapshot as pretty-printed JSON to `path`.
+    /// Write this snapshot as pretty-printed JSON to `path`, rejecting non-finite parameter
+    /// values (`CARD-16`) so saved snapshots are guaranteed to reload cleanly.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), String> {
         let path = path.as_ref();
-        let text = serde_json::to_string_pretty(&self.to_json())
+        let val = self
+            .try_to_json()
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        let text =
+            serde_json::to_string_pretty(&val).map_err(|e| format!("{}: {e}", path.display()))?;
         std::fs::write(path, text + "\n").map_err(|e| format!("{}: {e}", path.display()))
     }
 
@@ -440,6 +531,7 @@ impl Snapshot {
                 self.format
             ));
         }
+        self.validate()?;
         let n_par = self.names.len();
         if self.values.len() != n_par
             || self.bounds.len() != n_par
@@ -528,7 +620,8 @@ impl Snapshot {
 
 impl Serialize for Snapshot {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.to_json().serialize(serializer)
+        let val = self.try_to_json().map_err(serde::ser::Error::custom)?;
+        val.serialize(serializer)
     }
 }
 
@@ -717,7 +810,7 @@ pub fn breakdown_with(
         }
     }
     let poi_hat = best.point[poi_idx];
-    let snapshot = Snapshot::capture(model, &best, "postfit");
+    let snapshot = Snapshot::try_capture(model, &best, "postfit")?;
 
     let total = profile_interval(model, &poi, &best, delta_nll)?;
     let total_err = [(poi_hat - total[0]).max(0.0), (total[2] - poi_hat).max(0.0)];

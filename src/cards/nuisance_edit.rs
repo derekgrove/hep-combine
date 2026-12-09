@@ -9,7 +9,10 @@
 //! - `merge <proc> <ch> <name1> <name2> [ifexists]` (log-quadrature combination)
 //! - `split <proc> <ch> <oldname> <newname1> <newname2> <val1> [<val2>] [ifexists]` (explicit values or quadrature fraction)
 //! - `freeze <pattern> [ifexists]` (searches all parameter containers, fixing Combine's short-circuit bug)
-//! - `flip <proc> <ch> <name> [p2n|n2p|ifexists]` (inverts `kappa_down`/`kappa_up` to `1/kappa` as Combine's `doFlipNuisance`, or flags shape Up/Down flip)
+//! - `flip <proc> <ch> <name> [p2n|n2p|ifexists]` (inverts `kappa_down`/`kappa_up` to `1/kappa` using
+//!   Combine's `NuisanceModifier.py::doFlipNuisance` `kappaLow < 1` / `kappaLow > 1` rule for `p2n`/`n2p`;
+//!   unconditional flip when neither `p2n`/`n2p` is passed and `shape` Up/Down flip via `flipped_shapes`
+//!   are supported as documented extensions)
 
 use regex::Regex;
 
@@ -468,7 +471,7 @@ fn validate_value_for_pdf(pdf: &str, value: &str, place: &str) -> Result<(), Dat
 
 /// Parse an lnN/lnU value (`-`, `0`, `1` -> `None`; `k` -> `Some((1/k, k))`; `lo/hi` -> `Some((lo, hi))`).
 fn parse_lnn_value(text: &str, place: &str) -> Result<Option<(f64, f64)>, DatacardError> {
-    if text == "-" {
+    if !text.is_empty() && text.chars().all(|c| c == '-') {
         return Ok(None);
     }
     if let Some((lo_s, hi_s)) = text.split_once('/') {
@@ -2159,6 +2162,8 @@ fn apply_flip(
     let ifexists = has_opt(options, "ifexists");
     let p2n = has_opt(options, "p2n");
     let n2p = has_opt(options, "n2p");
+    // Documented extension (Owner Decision D2): when neither `p2n` nor `n2p` is passed,
+    // flip unconditionally; `shape` nuisances are also flipped via `flipped_shapes`.
     let unconditional = !p2n && !n2p;
 
     let mut found_proc = false;
@@ -2172,10 +2177,13 @@ fn apply_flip(
             let (b, p) = &card.cells[eff.cell];
             if chan_m.is_match(b) && proc_m.is_match(p) {
                 matched_cell = true;
-                let is_pos = eff.kappa_up > 1.0 && eff.kappa_down <= 1.0
-                    || (eff.kappa_up >= 1.0 && eff.kappa_down < 1.0);
-                let is_neg = eff.kappa_up < 1.0 && eff.kappa_down >= 1.0
-                    || (eff.kappa_up <= 1.0 && eff.kappa_down > 1.0);
+                // Match Combine `NuisanceModifier.py:407-452` (`doFlipNuisance`):
+                // - symmetric `k` is stored as `(1/k, k)`, so `k > 1 <=> kappa_down < 1` (`p2n`)
+                //   and `k < 1 <=> kappa_down > 1` (`n2p`);
+                // - asymmetric `kappaLow/kappaHigh` keys strictly on `kappaLow < 1` (`p2n`)
+                //   and `kappaLow > 1` (`n2p`).
+                let is_pos = eff.kappa_down < 1.0;
+                let is_neg = eff.kappa_down > 1.0;
                 let should_flip = unconditional || (p2n && is_pos) || (n2p && is_neg);
                 if should_flip {
                     // Matches Combine `NuisanceModifier.py::doFlipNuisance`: inverts both factors

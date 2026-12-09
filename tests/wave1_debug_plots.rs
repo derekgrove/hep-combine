@@ -161,7 +161,11 @@ rate         10.0    2.0
 ---
 morph_kink   lnN     1.0001  1.0001
 ";
-    let card = datacard::parse("kink_c0.txt", card_str).unwrap();
+    let bkg_only = datacard::ParseOptions {
+        allow_no_signal: true,
+        ..Default::default()
+    };
+    let card = datacard::parse_with_options("kink_c0.txt", card_str, bkg_only).unwrap();
     let mut model = Model::new(&card, None).unwrap();
     // Attach an Events-mode template with a morph that drives bin 2 below 1e-9 for theta < -0.5.
     let k_morph = model.index("morph_kink");
@@ -226,7 +230,7 @@ rate         20.0
 scale_bkg    rateParam A bkg 1.0 [0.1,4.0]
 scale_bkg    param 1.0 -0.2/+1.0
 ";
-    let card2 = datacard::parse("kink_c1.txt", asym_param_card).unwrap();
+    let card2 = datacard::parse_with_options("kink_c1.txt", asym_param_card, bkg_only).unwrap();
     let model2 = Model::new(&card2, None).unwrap();
     let scan2 = fast_scan(
         &model2,
@@ -301,8 +305,13 @@ rate         10.0
 ---
 same_sided   lnN   2.0/2.0
 ";
+    let bkg_only = datacard::ParseOptions {
+        allow_no_signal: true,
+        ..Default::default()
+    };
     let model_nc =
-        Model::new(&datacard::parse("nc.txt", nonconvex_card).unwrap(), None).unwrap();
+        Model::new(&datacard::parse_with_options("nc.txt", nonconvex_card, bkg_only).unwrap(), None)
+            .unwrap();
     let scan_nc = fast_scan(&model_nc, &model_nc.initial, &FastScanConfig::default()).unwrap();
     let nc_slice = scan_nc.slice("same_sided").unwrap();
     assert!(
@@ -330,7 +339,8 @@ rate         15.0
 scale        rateParam A bkg 1.0 [0,5]
 ";
     let model_cliff =
-        Model::new(&datacard::parse("cliff.txt", cliff_card).unwrap(), None).unwrap();
+        Model::new(&datacard::parse_with_options("cliff.txt", cliff_card, bkg_only).unwrap(), None)
+            .unwrap();
     let scan_cliff = fast_scan(
         &model_cliff,
         &model_cliff.initial,
@@ -365,7 +375,8 @@ rate         100.0
 skew_syst    lnN   0.99/2.50
 ";
     let model_asym =
-        Model::new(&datacard::parse("asym.txt", asym_card).unwrap(), None).unwrap();
+        Model::new(&datacard::parse_with_options("asym.txt", asym_card, bkg_only).unwrap(), None)
+            .unwrap();
     let scan_asym = fast_scan(&model_asym, &model_asym.initial, &FastScanConfig::default()).unwrap();
     let asym_slice = scan_asym.slice("skew_syst").unwrap();
     assert!(

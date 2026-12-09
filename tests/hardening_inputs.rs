@@ -943,7 +943,7 @@ nuisance edit rename old_s new_s
         "\
 imax 1
 jmax 1
-kmax 0
+kmax 1
 bin ch
 observation 10
 bin ch ch

@@ -48,13 +48,30 @@ pub enum Expr {
 /// Maximum allowed syntactic nesting depth in [`parse`] (`REV-ARCH-05`).
 pub const MAX_PARSE_DEPTH: usize = 256;
 
+/// Maximum allowed total AST nodes in [`parse`] (`CARD-13`).
+///
+/// Caps flat binary operator chains (`+`, `-`, `*`, `/`, `&&`, `||`, comparisons) as well as
+/// nested expressions so huge formulas return an error instead of overflowing the call stack
+/// during parsing, validation, evaluation, or recursive `Drop`.
+pub const MAX_FORMULA_NODES: usize = 4096;
+
 struct Parser<'a> {
     text: &'a [u8],
     at: usize,
     depth: usize,
+    nodes: usize,
 }
 
 impl Parser<'_> {
+    fn bump_node(&mut self) -> Result<(), String> {
+        if self.nodes >= MAX_FORMULA_NODES {
+            return Err(format!(
+                "formula AST node count exceeded maximum limit ({MAX_FORMULA_NODES})"
+            ));
+        }
+        self.nodes += 1;
+        Ok(())
+    }
     fn with_depth<T>(
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<T, String>,
@@ -100,6 +117,7 @@ impl Parser<'_> {
             }
             self.at += 1;
             let else_branch = self.with_depth(Self::ternary)?;
+            self.bump_node()?;
             return Ok(Expr::Ternary(
                 Box::new(cond),
                 Box::new(then_branch),
@@ -114,6 +132,7 @@ impl Parser<'_> {
         while self.starts_with(b"||") {
             self.at += 2;
             let right = self.logical_and()?;
+            self.bump_node()?;
             left = Expr::Logic(LogicOp::Or, Box::new(left), Box::new(right));
         }
         Ok(left)
@@ -124,6 +143,7 @@ impl Parser<'_> {
         while self.starts_with(b"&&") {
             self.at += 2;
             let right = self.equality()?;
+            self.bump_node()?;
             left = Expr::Logic(LogicOp::And, Box::new(left), Box::new(right));
         }
         Ok(left)
@@ -142,6 +162,7 @@ impl Parser<'_> {
                 break;
             };
             let right = self.relational()?;
+            self.bump_node()?;
             left = Expr::Compare(op, Box::new(left), Box::new(right));
         }
         Ok(left)
@@ -166,6 +187,7 @@ impl Parser<'_> {
                 break;
             };
             let right = self.sum()?;
+            self.bump_node()?;
             left = Expr::Compare(op, Box::new(left), Box::new(right));
         }
         Ok(left)
@@ -175,7 +197,9 @@ impl Parser<'_> {
         let mut left = self.product()?;
         while let Some(c @ (b'+' | b'-')) = self.peek() {
             self.at += 1;
-            left = Expr::Binary(c as char, Box::new(left), Box::new(self.product()?));
+            let right = self.product()?;
+            self.bump_node()?;
+            left = Expr::Binary(c as char, Box::new(left), Box::new(right));
         }
         Ok(left)
     }
@@ -190,7 +214,9 @@ impl Parser<'_> {
             match self.peek() {
                 Some(c @ (b'*' | b'/')) => {
                     self.at += 1;
-                    left = Expr::Binary(c as char, Box::new(left), Box::new(self.unary()?));
+                    let right = self.unary()?;
+                    self.bump_node()?;
+                    left = Expr::Binary(c as char, Box::new(left), Box::new(right));
                 }
                 _ => break,
             }
@@ -202,7 +228,9 @@ impl Parser<'_> {
         match self.peek() {
             Some(b'-') => {
                 self.at += 1;
-                return Ok(Expr::Neg(Box::new(self.with_depth(Self::unary)?)));
+                let inner = self.with_depth(Self::unary)?;
+                self.bump_node()?;
+                return Ok(Expr::Neg(Box::new(inner)));
             }
             Some(b'+') => {
                 self.at += 1;
@@ -210,26 +238,24 @@ impl Parser<'_> {
             }
             Some(b'!') if !self.starts_with(b"!=") => {
                 self.at += 1;
-                return Ok(Expr::Not(Box::new(self.with_depth(Self::unary)?)));
+                let inner = self.with_depth(Self::unary)?;
+                self.bump_node()?;
+                return Ok(Expr::Not(Box::new(inner)));
             }
             _ => {}
         }
         let base = self.atom()?;
         if self.peek() == Some(b'^') {
             self.at += 1;
-            return Ok(Expr::Binary(
-                '^',
-                Box::new(base),
-                Box::new(self.with_depth(Self::unary)?),
-            ));
+            let exp = self.with_depth(Self::unary)?;
+            self.bump_node()?;
+            return Ok(Expr::Binary('^', Box::new(base), Box::new(exp)));
         }
         if self.starts_with(b"**") {
             self.at += 2;
-            return Ok(Expr::Binary(
-                '^',
-                Box::new(base),
-                Box::new(self.with_depth(Self::unary)?),
-            ));
+            let exp = self.with_depth(Self::unary)?;
+            self.bump_node()?;
+            return Ok(Expr::Binary('^', Box::new(base), Box::new(exp)));
         }
         Ok(base)
     }
@@ -252,10 +278,11 @@ impl Parser<'_> {
                     self.at += 1;
                 }
                 let digits = std::str::from_utf8(&self.text[start..self.at]).unwrap();
-                digits
+                let idx = digits
                     .parse()
-                    .map(Expr::Arg)
-                    .map_err(|_| "@ needs a number".to_string())
+                    .map_err(|_| "@ needs a number".to_string())?;
+                self.bump_node()?;
+                Ok(Expr::Arg(idx))
             }
             Some(c) if c.is_ascii_digit() || c == b'.' => {
                 let start = self.at;
@@ -271,9 +298,9 @@ impl Parser<'_> {
                     }
                 }
                 let s = std::str::from_utf8(&self.text[start..self.at]).unwrap();
-                s.parse()
-                    .map(Expr::Number)
-                    .map_err(|_| format!("bad number {s}"))
+                let val = s.parse().map_err(|_| format!("bad number {s}"))?;
+                self.bump_node()?;
+                Ok(Expr::Number(val))
             }
             Some(c) if c.is_ascii_alphabetic() || c == b'_' => {
                 let start = self.at;
@@ -305,6 +332,7 @@ impl Parser<'_> {
                     return Err("missing )".into());
                 }
                 self.at += 1;
+                self.bump_node()?;
                 Ok(Expr::Call(name, args))
             }
             other => Err(format!("unexpected {:?}", other.map(|c| c as char))),
@@ -318,6 +346,7 @@ pub fn parse(text: &str) -> Result<Expr, String> {
         text: text.as_bytes(),
         at: 0,
         depth: 0,
+        nodes: 0,
     };
     let e = p.expr()?;
     if p.peek().is_some() {
@@ -433,7 +462,7 @@ impl Expr {
     pub fn eval_value(&self, args: &[f64]) -> f64 {
         match self {
             Expr::Number(v) => *v,
-            Expr::Arg(i) => args[*i],
+            Expr::Arg(i) => args.get(*i).copied().unwrap_or(f64::NAN),
             Expr::Neg(e) => -e.eval_value(args),
             Expr::Not(e) => {
                 if e.eval_value(args) == 0.0 {
@@ -501,7 +530,10 @@ impl Expr {
         }
         match self {
             Expr::Number(v) => (*v, 0.0),
-            Expr::Arg(i) => (args[*i], if wrt == Some(*i) { 1.0 } else { 0.0 }),
+            Expr::Arg(i) => match args.get(*i) {
+                Some(&v) => (v, if wrt == Some(*i) { 1.0 } else { 0.0 }),
+                None => (f64::NAN, f64::NAN),
+            },
             Expr::Neg(e) => {
                 let (v, d) = e.eval(args, wrt);
                 (-v, -d)
@@ -577,7 +609,7 @@ impl Expr {
     }
 
     /// Forward pass populating the reverse-mode tape, returning `(tape_index, value)`.
-    fn forward(&self, args: &[f64], tape: &mut Vec<TapeOp>) -> (usize, f64) {
+    fn forward(&self, args: &[f64], tape: &mut Vec<TapeOp>, oob: &mut bool) -> (usize, f64) {
         match self {
             Expr::Number(v) => {
                 let idx = tape.len();
@@ -586,11 +618,20 @@ impl Expr {
             }
             Expr::Arg(i) => {
                 let idx = tape.len();
-                tape.push(TapeOp::Arg(*i));
-                (idx, args[*i])
+                match args.get(*i) {
+                    Some(&v) => {
+                        tape.push(TapeOp::Arg(*i));
+                        (idx, v)
+                    }
+                    None => {
+                        *oob = true;
+                        tape.push(TapeOp::Const);
+                        (idx, f64::NAN)
+                    }
+                }
             }
             Expr::Neg(e) => {
-                let (ia, a) = e.forward(args, tape);
+                let (ia, a) = e.forward(args, tape, oob);
                 let idx = tape.len();
                 tape.push(TapeOp::Unary(ia, -1.0));
                 (idx, -a)
@@ -629,14 +670,14 @@ impl Expr {
             }
             Expr::Ternary(cond, then_e, else_e) => {
                 if cond.eval_value(args) != 0.0 {
-                    then_e.forward(args, tape)
+                    then_e.forward(args, tape, oob)
                 } else {
-                    else_e.forward(args, tape)
+                    else_e.forward(args, tape, oob)
                 }
             }
             Expr::Binary(op, a, b) => {
-                let (ia, x) = a.forward(args, tape);
-                let (ib, y) = b.forward(args, tape);
+                let (ia, x) = a.forward(args, tape, oob);
+                let (ib, y) = b.forward(args, tape, oob);
                 let (v, dx, dy) = match op {
                     '+' => (x + y, 1.0, 1.0),
                     '-' => (x - y, 1.0, -1.0),
@@ -655,36 +696,36 @@ impl Expr {
                     (idx, PI)
                 }
                 (f, 1) => {
-                    let (ix, x) = list[0].forward(args, tape);
+                    let (ix, x) = list[0].forward(args, tape, oob);
                     let (v, dv) = unary_math(f, x).unwrap_or((f64::NAN, f64::NAN));
                     let idx = tape.len();
                     tape.push(TapeOp::Unary(ix, dv));
                     (idx, v)
                 }
                 ("pow" | "power", 2) => {
-                    let (ix, x) = list[0].forward(args, tape);
-                    let (iy, y) = list[1].forward(args, tape);
+                    let (ix, x) = list[0].forward(args, tape, oob);
+                    let (iy, y) = list[1].forward(args, tape, oob);
                     let (v, dx, dy) = pow_partials(x, y, matches!(&list[1], Expr::Number(_)));
                     let idx = tape.len();
                     tape.push(TapeOp::Binary(ix, dx, iy, dy));
                     (idx, v)
                 }
                 ("atan2", 2) => {
-                    let (iy, y) = list[0].forward(args, tape);
-                    let (ix, x) = list[1].forward(args, tape);
+                    let (iy, y) = list[0].forward(args, tape, oob);
+                    let (ix, x) = list[1].forward(args, tape, oob);
                     let r2 = x * x + y * y;
                     let idx = tape.len();
                     tape.push(TapeOp::Binary(iy, x / r2, ix, -y / r2));
                     (idx, y.atan2(x))
                 }
                 ("min", 2) => {
-                    let (ia, x) = list[0].forward(args, tape);
-                    let (ib, y) = list[1].forward(args, tape);
+                    let (ia, x) = list[0].forward(args, tape, oob);
+                    let (ib, y) = list[1].forward(args, tape, oob);
                     if x < y { (ia, x) } else { (ib, y) }
                 }
                 ("max", 2) => {
-                    let (ia, x) = list[0].forward(args, tape);
-                    let (ib, y) = list[1].forward(args, tape);
+                    let (ia, x) = list[0].forward(args, tape, oob);
+                    let (ib, y) = list[1].forward(args, tape, oob);
                     if x > y { (ia, x) } else { (ib, y) }
                 }
                 _ => {
@@ -699,7 +740,11 @@ impl Expr {
     /// Single-pass evaluation returning `(value, gradient)` with respect to all `args` via reverse-mode AD.
     pub fn eval_grad(&self, args: &[f64]) -> (f64, Vec<f64>) {
         let mut tape = Vec::new();
-        let (root, val) = self.forward(args, &mut tape);
+        let mut oob = false;
+        let (root, val) = self.forward(args, &mut tape, &mut oob);
+        if oob {
+            return (f64::NAN, vec![f64::NAN; args.len()]);
+        }
         let mut adj = vec![0.0; tape.len()];
         adj[root] = 1.0;
         let mut grad = vec![0.0; args.len()];
@@ -731,6 +776,36 @@ impl Expr {
             }
         }
         (val, grad)
+    }
+
+    /// Validate that every `@i` argument index referenced by this expression is `< n_args` (`CARD-08`).
+    pub fn check_args(&self, n_args: usize) -> Result<(), String> {
+        if let Some(max_idx) = self.max_arg() {
+            if max_idx >= n_args {
+                return Err(format!(
+                    "formula references @{max_idx}, but only {n_args} argument(s) were provided"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Checked value evaluation returning `Err` if any `@i` is out of bounds (`CARD-08`).
+    pub fn try_eval_value(&self, args: &[f64]) -> Result<f64, String> {
+        self.check_args(args.len())?;
+        Ok(self.eval_value(args))
+    }
+
+    /// Checked value-and-derivative evaluation returning `Err` if any `@i` is out of bounds (`CARD-08`).
+    pub fn try_eval(&self, args: &[f64], wrt: Option<usize>) -> Result<(f64, f64), String> {
+        self.check_args(args.len())?;
+        Ok(self.eval(args, wrt))
+    }
+
+    /// Checked reverse-mode AD evaluation returning `Err` if any `@i` is out of bounds (`CARD-08`).
+    pub fn try_eval_grad(&self, args: &[f64]) -> Result<(f64, Vec<f64>), String> {
+        self.check_args(args.len())?;
+        Ok(self.eval_grad(args))
     }
 
     /// Highest argument index `@i` referenced by this expression, or `None` if constant.

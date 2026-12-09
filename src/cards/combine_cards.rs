@@ -103,12 +103,12 @@ fn compile_channel_filters(patterns: &[String], flag: &str) -> Result<Vec<Regex>
     Ok(out)
 }
 
-fn is_vetoed(b_in: &str, bout: &str, xc: &[Regex]) -> bool {
-    xc.iter().any(|re| re.is_match(b_in) || re.is_match(bout))
+fn is_vetoed(b_in: &str, xc: &[Regex]) -> bool {
+    xc.iter().any(|re| re.is_match(b_in))
 }
 
-fn is_included(b_in: &str, bout: &str, ic: &[Regex]) -> bool {
-    ic.is_empty() || ic.iter().any(|re| re.is_match(b_in) || re.is_match(bout))
+fn is_included(b_in: &str, ic: &[Regex]) -> bool {
+    ic.is_empty() || ic.iter().any(|re| re.is_match(b_in))
 }
 
 /// Lexically normalize `.` and `..` components of a path without touching the filesystem.
@@ -444,12 +444,14 @@ pub fn combine_datacards(
             } else {
                 format!("{label_raw}_{b}")
             };
+            // CARD-06: match `--xc` and `--ic` ONLY against `b_in` (the label for single-bin cards,
+            // the input bin name for multi-bin cards), matching `combineCards.py:286, 301-334`.
             let b_in = if singlebin && label_raw != "." {
                 label_raw.as_str()
             } else {
                 b.as_str()
             };
-            if is_vetoed(b_in, &bout, &xc_res) || !is_included(b_in, &bout, &ic_res) {
+            if is_vetoed(b_in, &xc_res) || !is_included(b_in, &ic_res) {
                 continue;
             }
             if bout.starts_with(|c: char| c.is_ascii_digit()) {
@@ -1260,11 +1262,26 @@ pub fn format_datacard(card: &Datacard) -> String {
     let pid_strs: Vec<String> = pids.iter().map(|id| id.to_string()).collect();
     let rate_strs: Vec<String> = card.rates.iter().map(|&r| fmt_num(r)).collect();
 
-    // Build systematic rows in deterministic `card.systematics` order (then any extras)
-    let mut syst_rows: Vec<(String, Vec<String>)> = Vec::new();
-    let mut emitted_lnn: HashSet<usize> = HashSet::new();
-    let mut emitted_gamma: HashSet<usize> = HashSet::new();
-    let mut emitted_shape: HashSet<usize> = HashSet::new();
+    // Build systematic rows in deterministic `card.systematics` order (then any extras) in O(S) (`CARD-18`)
+    let mut syst_rows: Vec<(String, Vec<String>)> = Vec::with_capacity(
+        card.lognormals.len() + card.gammas.len() + card.shape_systs.len(),
+    );
+    let mut emitted_lnn = vec![false; card.lognormals.len()];
+    let mut emitted_gamma = vec![false; card.gammas.len()];
+    let mut emitted_shape = vec![false; card.shape_systs.len()];
+
+    let mut lnn_by_name: HashMap<&str, Vec<usize>> = HashMap::with_capacity(card.lognormals.len());
+    for (i, ln) in card.lognormals.iter().enumerate() {
+        lnn_by_name.entry(ln.name.as_str()).or_default().push(i);
+    }
+    let mut gamma_by_name: HashMap<&str, Vec<usize>> = HashMap::with_capacity(card.gammas.len());
+    for (i, g) in card.gammas.iter().enumerate() {
+        gamma_by_name.entry(g.name.as_str()).or_default().push(i);
+    }
+    let mut shape_by_name: HashMap<&str, Vec<usize>> = HashMap::with_capacity(card.shape_systs.len());
+    for (i, ss) in card.shape_systs.iter().enumerate() {
+        shape_by_name.entry(ss.name.as_str()).or_default().push(i);
+    }
 
     let push_lnn = |ln: &LogNormal, rows: &mut Vec<(String, Vec<String>)>| {
         let name = if card.nofloat.contains(&ln.name) {
@@ -1324,34 +1341,46 @@ pub fn format_datacard(card: &Datacard) -> String {
     };
 
     for sname in &card.systematics {
-        for (i, ln) in card.lognormals.iter().enumerate() {
-            if ln.name == *sname && emitted_lnn.insert(i) {
-                push_lnn(ln, &mut syst_rows);
+        if let Some(indices) = lnn_by_name.get(sname.as_str()) {
+            for &i in indices {
+                if !emitted_lnn[i] {
+                    emitted_lnn[i] = true;
+                    push_lnn(&card.lognormals[i], &mut syst_rows);
+                }
             }
         }
-        for (i, g) in card.gammas.iter().enumerate() {
-            if g.name == *sname && emitted_gamma.insert(i) {
-                push_gamma(g, &mut syst_rows);
+        if let Some(indices) = gamma_by_name.get(sname.as_str()) {
+            for &i in indices {
+                if !emitted_gamma[i] {
+                    emitted_gamma[i] = true;
+                    push_gamma(&card.gammas[i], &mut syst_rows);
+                }
             }
         }
-        for (i, ss) in card.shape_systs.iter().enumerate() {
-            if ss.name == *sname && emitted_shape.insert(i) {
-                push_shape(ss, &mut syst_rows);
+        if let Some(indices) = shape_by_name.get(sname.as_str()) {
+            for &i in indices {
+                if !emitted_shape[i] {
+                    emitted_shape[i] = true;
+                    push_shape(&card.shape_systs[i], &mut syst_rows);
+                }
             }
         }
     }
     for (i, ln) in card.lognormals.iter().enumerate() {
-        if emitted_lnn.insert(i) {
+        if !emitted_lnn[i] {
+            emitted_lnn[i] = true;
             push_lnn(ln, &mut syst_rows);
         }
     }
     for (i, g) in card.gammas.iter().enumerate() {
-        if emitted_gamma.insert(i) {
+        if !emitted_gamma[i] {
+            emitted_gamma[i] = true;
             push_gamma(g, &mut syst_rows);
         }
     }
     for (i, ss) in card.shape_systs.iter().enumerate() {
-        if emitted_shape.insert(i) {
+        if !emitted_shape[i] {
+            emitted_shape[i] = true;
             push_shape(ss, &mut syst_rows);
         }
     }

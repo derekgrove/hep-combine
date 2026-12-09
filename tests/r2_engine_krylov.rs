@@ -42,7 +42,15 @@ use hep_combine::{fit, quiet, Model};
 fn load_or_fallback(rel_path: &str, fallback: &str) -> Model {
     let full = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel_path);
     let text = std::fs::read_to_string(&full).unwrap_or_else(|_| fallback.to_string());
-    let card = datacard::parse(rel_path, &text).expect("parse card");
+    let card = datacard::parse_with_options(
+        rel_path,
+        &text,
+        datacard::ParseOptions {
+            allow_no_background: true,
+            ..Default::default()
+        },
+    )
+    .expect("parse card");
     Model::new(&card, None).expect("build model")
 }
 

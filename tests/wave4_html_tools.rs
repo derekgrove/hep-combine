@@ -566,7 +566,15 @@ rate     5.0   20.0   0.0
 lumi     lnN   1.05   1.05   1.05
 zero_only lnN  -      -      1.20
 ";
-    let card = datacard::parse("zero_bkg.txt", text).expect("card parses");
+    let card = datacard::parse_with_options(
+        "zero_bkg.txt",
+        text,
+        datacard::ParseOptions {
+            prune_zero_rate_systematics: false,
+            ..Default::default()
+        },
+    )
+    .expect("card parses");
     let opts = PruneOptions {
         min_lnn_effect: 0.005,
         drop_zero_rate_backgrounds: true,

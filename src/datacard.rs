@@ -404,11 +404,66 @@ fn in_set(set: &[char], c: char) -> bool {
     found != negate
 }
 
+/// Options controlling datacard parsing and Combine-parity validation checks (`CARD-03`, `CARD-09`, `CARD-10`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParseOptions {
+    /// Apply `nuisance edit` directives in file order as they are encountered (`true` for
+    /// [`parse`], `false` for [`parse_raw`] / `combineCards.py`).
+    pub apply_edits: bool,
+    /// Allow cards with no signal process (`process_id <= 0`), matching Combine's `--X-allow-no-signal`.
+    pub allow_no_signal: bool,
+    /// Allow bins with zero total background rate, matching Combine's `--X-allow-no-background`.
+    pub allow_no_background: bool,
+    /// Validate non-`*` `imax`, `jmax`, and `kmax` header counts against the parsed card.
+    pub check_counts: bool,
+    /// Prune systematic lines whose only non-dash entries sit on zero-rate processes (matching
+    /// Combine `DatacardParser.py:669-696` / v10.6.0 PR #1238). Set to `false` in [`parse_raw`].
+    pub prune_zero_rate_systematics: bool,
+}
+
+impl Default for ParseOptions {
+    fn default() -> Self {
+        Self {
+            apply_edits: true,
+            allow_no_signal: false,
+            allow_no_background: false,
+            check_counts: true,
+            prune_zero_rate_systematics: true,
+        }
+    }
+}
+
+impl ParseOptions {
+    /// Options used by [`parse_raw`] / `combine-cards` (matching `combineCards.py:96-97`):
+    /// defers `nuisance edit` lines, allows signal-only or background-only component cards,
+    /// retains zero-rate systematics for explicit combination/pruning, and still checks header counts.
+    pub fn raw() -> Self {
+        Self {
+            apply_edits: false,
+            allow_no_signal: true,
+            allow_no_background: true,
+            check_counts: true,
+            prune_zero_rate_systematics: false,
+        }
+    }
+}
+
+fn is_dash_placeholder(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c == '-')
+}
+
 fn number(text: &str, place: &str) -> Result<f64, DatacardError> {
     // `nan` and `inf` parse, here as in Python, and no card means either: every result would be NaN
     match text.parse::<f64>() {
         Ok(value) if value.is_finite() => Ok(value),
         _ => Err(DatacardError(format!("{place}: expected a number, got '{text}'"))),
+    }
+}
+
+fn number_lazy(text: &str, place: impl FnOnce() -> String) -> Result<f64, DatacardError> {
+    match text.parse::<f64>() {
+        Ok(value) if value.is_finite() => Ok(value),
+        _ => Err(DatacardError(format!("{}: expected a number, got '{text}'", place()))),
     }
 }
 
@@ -419,43 +474,49 @@ fn ends(inner: &str) -> Option<(f64, f64)> {
     (lo <= hi && lo < f64::INFINITY && hi > f64::NEG_INFINITY).then_some((lo, hi))
 }
 
-/// An lnN entry as (kappa_down, kappa_up), or `None` for `-` and for an entry of exactly 0 or 1 (no effect).
-fn kappa(text: &str, place: &str) -> Result<Option<(f64, f64)>, DatacardError> {
-    if text == "-" {
+/// An lnN entry as (kappa_down, kappa_up), or `None` for `-`/`--`... and for an entry of exactly 0 or 1 (no effect).
+fn kappa_lazy(text: &str, place: impl Fn() -> String) -> Result<Option<(f64, f64)>, DatacardError> {
+    if is_dash_placeholder(text) {
         return Ok(None);
     }
     if let Some((lo, hi)) = text.split_once('/') {
-        let (lo, hi) = (number(lo, place)?, number(hi, place)?);
+        let (lo, hi) = (number_lazy(lo, &place)?, number_lazy(hi, &place)?);
         if lo <= 0.0 || hi <= 0.0 {
             return Err(DatacardError(format!(
-                "{place}: lnN kappas must be > 0, got {text}"
+                "{}: lnN kappas must be > 0, got {text}",
+                place()
             )));
         }
         return Ok(Some((lo, hi)));
     }
-    let k = number(text, place)?;
+    let k = number_lazy(text, &place)?;
     if k == 0.0 || k == 1.0 {
         return Ok(None); // Combine skips 0 ("-") and 1 (no effect)
     }
     if k < 0.0 {
         return Err(DatacardError(format!(
-            "{place}: lnN kappa must be > 0, got {text}"
+            "{}: lnN kappa must be > 0, got {text}",
+            place()
         )));
     }
     Ok(Some((1.0 / k, k)))
 }
 
-/// Read the datacard at `path` (applying all `nuisance edit` directives in order).
+/// Read the datacard at `path` (applying all `nuisance edit` directives in file order with strict Combine checks).
 pub fn read(path: &str) -> Result<Datacard, DatacardError> {
-    let text = std::fs::read_to_string(path).map_err(|e| DatacardError(format!("{path}: {e}")))?;
-    parse(path, &text)
+    read_with_options(path, ParseOptions::default())
 }
 
 /// Read the datacard at `path` without applying `nuisance edit` directives (used by `combine_cards`,
 /// matching Combine's `combineCards.py` `evaluateEdits = False`).
 pub fn read_raw(path: &str) -> Result<Datacard, DatacardError> {
+    read_with_options(path, ParseOptions::raw())
+}
+
+/// Read the datacard at `path` using explicit [`ParseOptions`].
+pub fn read_with_options(path: &str, opts: ParseOptions) -> Result<Datacard, DatacardError> {
     let text = std::fs::read_to_string(path).map_err(|e| DatacardError(format!("{path}: {e}")))?;
-    parse_raw(path, &text)
+    parse_with_options(path, &text, opts)
 }
 
 /// A `rateParam` line with a number, for one of the (bin, process) pairs it names.
@@ -477,7 +538,10 @@ fn misplaced(words: &[&str]) -> bool {
     let number = |k: usize| words.get(k).is_some_and(|w| w.parse::<f64>().is_ok());
     // the columns of a systematic: numbers, two with a slash, dashes
     let columns = |from: usize| {
-        words.len() > from && words[from..].iter().all(|w| *w == "-" || w.split('/').all(|x| x.parse::<f64>().is_ok()))
+        words.len() > from
+            && words[from..]
+                .iter()
+                .all(|w| is_dash_placeholder(w) || w.split('/').all(|x| x.parse::<f64>().is_ok()))
     };
     match words[1] {
         "lnN" | "lnU" | "gmM" | "trG" => columns(2),
@@ -556,50 +620,47 @@ fn parse_constr_delta(text: &str, place: &str) -> Result<f64, DatacardError> {
     Ok(v)
 }
 
-/// Read a datacard from its text and apply all `nuisance edit` directives in Combine execution order;
-/// `path` is where it came from (for messages, and the base of relative shapes files).
+/// Read a datacard from its text with strict Combine checks, applying all `nuisance edit`
+/// directives in file order; `path` is where it came from (for messages and relative shapes files).
 pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
-    let mut card = parse_raw(path, text)?;
-    if !card.nuisance_edits.is_empty() {
-        crate::cards::nuisance_edit::apply_edits(&mut card)?;
-    } else {
-        card.edits_applied = true;
-    }
-    Ok(card)
+    parse_with_options(path, text, ParseOptions::default())
 }
 
 /// Read a datacard from its text without applying `nuisance edit` directives (records them in
-/// `Datacard::nuisance_edits` with `edits_applied = false` when any are present).
+/// `Datacard::nuisance_edits` with `edits_applied = false` when any are present), allowing
+/// signal-only or background-only component cards for `combine-cards`.
 pub fn parse_raw(path: &str, text: &str) -> Result<Datacard, DatacardError> {
+    parse_with_options(path, text, ParseOptions::raw())
+}
+
+/// Read a datacard from its text using explicit [`ParseOptions`].
+pub fn parse_with_options(
+    path: &str,
+    text: &str,
+    opts: ParseOptions,
+) -> Result<Datacard, DatacardError> {
     let mut bins: Option<Vec<String>> = None;
     let mut observation: Option<Vec<f64>> = None;
     let mut shapes = Vec::new();
+    let mut seen_shapes: HashMap<(String, String), usize> = HashMap::new();
     let mut cell_bins: Option<Vec<String>> = None;
     let mut cell_procs: Option<Vec<String>> = None;
     let mut cell_ids: Option<Vec<i64>> = None;
-    let mut cell_rates: Option<Vec<f64>> = None;
-    let mut lognormals = Vec::new();
-    let mut rate_params: Vec<RateParam> = Vec::new();
-    let mut params = Vec::new();
-    let mut auto = Vec::new();
-    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
-    let mut gammas: Vec<Gamma> = Vec::new();
-    let mut shape_systs: Vec<ShapeSyst> = Vec::new();
-    let mut formulas: Vec<RateFormula> = Vec::new();
-    let mut ext_args: Vec<ExtArg> = Vec::new();
-    let mut constants: Vec<String> = Vec::new();
-    let mut systematics: Vec<String> = Vec::new();
-    let mut first_kinds: Vec<String> = Vec::new();
-    let mut constrs: Vec<Constr> = Vec::new();
-    let mut discretes: Vec<Discrete> = Vec::new();
-    let mut nuisance_edits: Vec<crate::cards::nuisance_edit::NuisanceEdit> = Vec::new();
-    let mut shape_opt_asym: HashMap<(String, usize), (f64, f64)> = HashMap::new();
-    let mut flat_params: Vec<String> = Vec::new();
-    let mut nofloat: HashSet<String> = HashSet::new();
+    let mut declared_imax: Option<(usize, usize)> = None;
+    let mut declared_jmax: Option<(usize, usize)> = None;
+    let mut declared_kmax: Option<(usize, usize)> = None;
+
+    // Populated as soon as the `rate` line completes Phase 1 so Phase 2 applies `nuisance edit`
+    // directives in file order directly against the nuisances parsed so far (`CARD-05`).
+    let mut card: Option<Datacard> = None;
     // Combine's table of the rateParam lines: the (bin, process) pairs in the order each is first named, and every
     // line with a number, once for each pair it names
     let mut rp_pairs: HashMap<(String, String), usize> = HashMap::new();
     let mut rp_lines: Vec<RateParamLine> = Vec::new();
+    let mut rp_best_pair: HashMap<String, usize> = HashMap::new();
+    // Number of `kmax`-counted systematic lines parsed (lnN/lnU/gmN/shape*/param/constr)
+    let mut kmax_count: usize = 0;
+    let mut has_nuisance_edit = false;
     // the first line before the rate line that reads as a systematic
     let mut early: Option<String> = None;
 
@@ -609,93 +670,241 @@ pub fn parse_raw(path: &str, text: &str) -> Result<Datacard, DatacardError> {
         if line.is_empty() || line.starts_with("--") {
             continue;
         }
-        let place = format!("{path}:{}", index + 1);
+        let line_no = index + 1;
         let words: Vec<&str> = line.split_whitespace().collect();
         let key = words[0];
 
         // After the rate line Combine reads every line as a systematic or a directive, the card's keywords among them
         // (it stops at one: "Unsupported pdf"): none is taken a second time here.
-        let header = cell_rates.is_none();
-        if header && matches!(key, "imax" | "jmax" | "kmax") {
-            continue;
-        }
-        if header && key == "shapes" {
-            // a FAKE line (a counting channel in a card of shapes) names no histogram
-            if words.len() < 5 && !(words.len() == 4 && words[3] == "FAKE") {
-                return Err(DatacardError(format!(
-                    "{place}: shapes line needs process, channel, file, histogram"
-                )));
+        let header = card.is_none();
+        if header {
+            let place = format!("{path}:{line_no}");
+            if matches!(key, "imax" | "jmax" | "kmax") {
+                let Some(val_str) = words.get(1) else {
+                    return Err(DatacardError(format!("{place}: {key} requires an integer or '*'")));
+                };
+                let parsed = if *val_str == "*" {
+                    None
+                } else {
+                    let count = val_str.parse::<usize>().map_err(|_| {
+                        DatacardError(format!(
+                            "{place}: {key} must be a non-negative integer or '*', got '{val_str}'"
+                        ))
+                    })?;
+                    Some((line_no, count))
+                };
+                match key {
+                    "imax" => declared_imax = parsed,
+                    "jmax" => declared_jmax = parsed,
+                    "kmax" => declared_kmax = parsed,
+                    _ => {}
+                }
+                continue;
             }
-            shapes.push(ShapesLine {
-                process: words[1].into(),
-                channel: words[2].into(),
-                file: words[3].into(),
-                histogram: words.get(4).map_or(String::new(), |s| s.to_string()),
-                systematic: words.get(5).map(|s| s.to_string()),
-            });
-            continue;
-        }
-        // The first `bin` line names the channels; the second (after observation) names each cell's bin.
-        if header && key == "bin" && cell_bins.is_none() && observation.is_none() && bins.is_none() {
-            bins = Some(words[1..].iter().map(|s| s.to_string()).collect());
-            continue;
-        }
-        if header && (key == "observation" || key == "Observation") {
-            let Some(names) = &bins else {
-                return Err(DatacardError(format!(
-                    "{place}: observation before its bin line"
-                )));
-            };
-            if words.len() - 1 != names.len() {
-                return Err(DatacardError(format!(
-                    "{place}: {} observations for {} bins",
-                    words.len() - 1,
-                    names.len()
-                )));
+            if key == "shapes" {
+                // a FAKE line (a counting channel in a card of shapes) names no histogram
+                if words.len() < 5 && !(words.len() == 4 && words[3] == "FAKE") {
+                    return Err(DatacardError(format!(
+                        "{place}: shapes line needs process, channel, file, histogram"
+                    )));
+                }
+                let skey = (words[1].to_string(), words[2].to_string());
+                if let Some(&prev_line) = seen_shapes.get(&skey) {
+                    return Err(DatacardError(format!(
+                        "{place}: Duplicate definition of shapes for process '{}' in channel '{}' (first defined on line {prev_line})",
+                        skey.0, skey.1
+                    )));
+                }
+                seen_shapes.insert(skey, line_no);
+                shapes.push(ShapesLine {
+                    process: words[1].into(),
+                    channel: words[2].into(),
+                    file: words[3].into(),
+                    histogram: words.get(4).map_or(String::new(), |s| s.to_string()),
+                    systematic: words.get(5).map(|s| s.to_string()),
+                });
+                continue;
             }
-            observation = Some(
-                words[1..]
+            // The first `bin` line names the channels; the second (after observation) names each cell's bin.
+            if key == "bin" && cell_bins.is_none() && observation.is_none() && bins.is_none() {
+                bins = Some(words[1..].iter().map(|s| s.to_string()).collect());
+                continue;
+            }
+            if key == "observation" || key == "Observation" {
+                let Some(names) = &bins else {
+                    return Err(DatacardError(format!(
+                        "{place}: observation before its bin line"
+                    )));
+                };
+                if words.len() - 1 != names.len() {
+                    return Err(DatacardError(format!(
+                        "{place}: {} observations for {} bins",
+                        words.len() - 1,
+                        names.len()
+                    )));
+                }
+                let mut obs_vals = Vec::with_capacity(names.len());
+                for (bname, v) in names.iter().zip(&words[1..]) {
+                    let x = number(v, &place)?;
+                    if x < 0.0 && x != -1.0 {
+                        return Err(DatacardError(format!(
+                            "{place}: observation for bin '{bname}' cannot be negative (got {x}; only -1 is allowed as shape-histogram sentinel)"
+                        )));
+                    }
+                    obs_vals.push(x);
+                }
+                observation = Some(obs_vals);
+                continue;
+            }
+            if key == "bin" {
+                cell_bins = Some(words[1..].iter().map(|s| s.to_string()).collect());
+                continue;
+            }
+            if key == "process" {
+                // Two process lines: one of indices (all integers), one of names.
+                match words[1..]
+                    .iter()
+                    .map(|v| v.parse::<i64>())
+                    .collect::<Result<Vec<i64>, _>>()
+                {
+                    Ok(ids) => cell_ids = Some(ids),
+                    Err(_) => cell_procs = Some(words[1..].iter().map(|s| s.to_string()).collect()),
+                }
+                continue;
+            }
+            if key == "rate" {
+                let rates: Vec<f64> = words[1..]
                     .iter()
                     .map(|v| number(v, &place))
-                    .collect::<Result<_, _>>()?,
-            );
-            continue;
-        }
-        if header && key == "bin" {
-            cell_bins = Some(words[1..].iter().map(|s| s.to_string()).collect());
-            continue;
-        }
-        if header && key == "process" {
-            // Two process lines: one of indices (all integers), one of names.
-            match words[1..]
-                .iter()
-                .map(|v| v.parse::<i64>())
-                .collect::<Result<Vec<i64>, _>>()
-            {
-                Ok(ids) => cell_ids = Some(ids),
-                Err(_) => cell_procs = Some(words[1..].iter().map(|s| s.to_string()).collect()),
+                    .collect::<Result<_, _>>()?;
+                if let Some(e) = early.take() {
+                    return Err(DatacardError(e));
+                }
+                let (Some(b_vec), Some(obs_vec)) = (bins.take(), observation.take()) else {
+                    return Err(DatacardError(format!("{path}: no bin/observation lines")));
+                };
+                let (Some(cb_vec), Some(cp_vec), Some(cid_vec)) =
+                    (cell_bins.take(), cell_procs.take(), cell_ids.take())
+                else {
+                    return Err(DatacardError(format!(
+                        "{path}: incomplete bin/process/process/rate block"
+                    )));
+                };
+                if !(cb_vec.len() == cp_vec.len()
+                    && cp_vec.len() == cid_vec.len()
+                    && cid_vec.len() == rates.len())
+                {
+                    return Err(DatacardError(format!(
+                        "{path}: bin/process/rate lines have different lengths"
+                    )));
+                }
+                let cells: Vec<(String, String)> =
+                    cb_vec.into_iter().zip(cp_vec.iter().cloned()).collect();
+                if cells.iter().collect::<HashSet<_>>().len() != cells.len() {
+                    return Err(DatacardError(format!(
+                        "{path}: a (bin, process) pair appears twice"
+                    )));
+                }
+                for (b, _) in &cells {
+                    if !b_vec.contains(b) {
+                        return Err(DatacardError(format!(
+                            "{path}: bin {b} of the rate block has no observation"
+                        )));
+                    }
+                }
+                // CARD-03: signal/background consistency across all bins + non-empty signal set
+                let mut proc_is_signal: HashMap<&str, bool> = HashMap::new();
+                for (p, &id) in cp_vec.iter().zip(&cid_vec) {
+                    let is_sig = id <= 0;
+                    if let Some(&prev) = proc_is_signal.get(p.as_str()) {
+                        if prev != is_sig {
+                            return Err(DatacardError(format!(
+                                "{path}: process '{p}' is declared as both signal (id <= 0) and background (id > 0) across bins"
+                            )));
+                        }
+                    } else {
+                        proc_is_signal.insert(p.as_str(), is_sig);
+                    }
+                }
+                let n_unique_procs = proc_is_signal.len();
+                let signals: HashSet<String> = proc_is_signal
+                    .into_iter()
+                    .filter(|&(_, is_sig)| is_sig)
+                    .map(|(p, _)| p.to_string())
+                    .collect();
+                if !opts.allow_no_signal && signals.is_empty() {
+                    return Err(DatacardError(format!(
+                        "{path}: datacard has no signal process (process index <= 0)"
+                    )));
+                }
+                // CARD-09: validate imax and jmax when non-'*'
+                if opts.check_counts {
+                    if let Some((imax_line, imax)) = declared_imax {
+                        if b_vec.len() != imax {
+                            return Err(DatacardError(format!(
+                                "{path}:{imax_line}: imax {imax}, but datacard has {} bin(s)",
+                                b_vec.len()
+                            )));
+                        }
+                    }
+                    if let Some((jmax_line, jmax)) = declared_jmax {
+                        if n_unique_procs != jmax + 1 {
+                            return Err(DatacardError(format!(
+                                "{path}:{jmax_line}: jmax {jmax} expects {} process(es), but datacard has {n_unique_procs}",
+                                jmax + 1
+                            )));
+                        }
+                    }
+                }
+                card = Some(Datacard {
+                    path: path.to_string(),
+                    bins: b_vec,
+                    observation: obs_vec,
+                    cells,
+                    rates,
+                    signals,
+                    shapes: std::mem::take(&mut shapes),
+                    lognormals: Vec::new(),
+                    rate_params: Vec::new(),
+                    params: Vec::new(),
+                    auto_mc_stats: Vec::new(),
+                    gammas: Vec::new(),
+                    shape_systs: Vec::new(),
+                    formulas: Vec::new(),
+                    ext_args: Vec::new(),
+                    constants: Vec::new(),
+                    groups: Vec::new(),
+                    systematics: Vec::new(),
+                    first_kinds: Vec::new(),
+                    constrs: Vec::new(),
+                    discretes: Vec::new(),
+                    nuisance_edits: Vec::new(),
+                    frozen_nuisances: Vec::new(),
+                    shape_rename_map: HashMap::new(),
+                    param_rename_map: HashMap::new(),
+                    flipped_shapes: HashSet::new(),
+                    shape_opt_asym: HashMap::new(),
+                    process_ids: cid_vec,
+                    flat_params: Vec::new(),
+                    nofloat: HashSet::new(),
+                    edits_applied: opts.apply_edits,
+                });
+                continue;
             }
-            continue;
-        }
-        if header && key == "rate" {
-            cell_rates = Some(
-                words[1..]
-                    .iter()
-                    .map(|v| number(v, &place))
-                    .collect::<Result<_, _>>()?,
-            );
+
+            // Before the rate line Combine reads only its keywords and skips any other line: `combineCards.py` writes one
+            // ("Combination of ..."). A line that reads as a systematic there is refused once the card is read (Combine
+            // would leave it out without a word), if the card has a rate line: without one, that is what is wrong.
+            if words.len() > 1 && early.is_none() && misplaced(&words) {
+                early = Some(format!(
+                    "{place}: {} {} comes before the rate line, where Combine skips it",
+                    words[0], words[1]
+                ));
+            }
             continue;
         }
 
-        // Before the rate line Combine reads only its keywords and skips any other line: `combineCards.py` writes one
-        // ("Combination of ..."). A line that reads as a systematic there is refused once the card is read (Combine
-        // would leave it out without a word), if the card has a rate line: without one, that is what is wrong.
-        if header {
-            if words.len() > 1 && early.is_none() && misplaced(&words) {
-                early = Some(format!("{place}: {} {} comes before the rate line, where Combine skips it", words[0], words[1]));
-            }
-            continue;
-        }
+        let card = card.as_mut().expect("card initialized at rate line");
 
         // systematics and directives: "<name> <type> ..."; a line of one word is none, and Combine skips it
         if words.len() < 2 {
@@ -703,30 +912,26 @@ pub fn parse_raw(path: &str, text: &str) -> Result<Datacard, DatacardError> {
         }
         let (raw_name, kind) = (words[0], words[1]);
         let name = if let Some(base) = raw_name.strip_suffix("[nofloat]") {
-            nofloat.insert(base.to_string());
+            card.nofloat.insert(base.to_string());
             base
         } else {
             raw_name
         };
         if (matches!(kind, "lnN" | "lnU" | "param" | "gmN") || kind.starts_with("shape"))
-            && !systematics.iter().any(|s| s == name)
+            && !card.systematics.iter().any(|s| s == name)
         {
-            systematics.push(name.into());
-            first_kinds.push(kind.into());
+            card.systematics.push(name.into());
+            card.first_kinds.push(kind.into());
         }
         match kind {
             "lnN" | "lnU" => {
-                let (Some(rates), Some(cbins), Some(cprocs)) =
-                    (&cell_rates, &cell_bins, &cell_procs)
-                else {
-                    return Err(DatacardError(format!("{place}: lnN before the rate line")));
-                };
+                kmax_count += 1;
                 let values = &words[2..];
-                if values.len() != rates.len() {
+                if values.len() != card.rates.len() {
                     return Err(DatacardError(format!(
-                        "{place}: {name} has {} entries for {} cells",
+                        "{path}:{line_no}: {name} has {} entries for {} cells",
                         values.len(),
-                        rates.len()
+                        card.rates.len()
                     )));
                 }
                 let mut ln = LogNormal {
@@ -734,13 +939,11 @@ pub fn parse_raw(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                     effects: Vec::new(),
                     flat: kind == "lnU",
                 };
-                for (cell, value) in values
-                    .iter()
-                    .enumerate()
-                    .take(cbins.len().min(cprocs.len()))
-                {
-                    let at = format!("{place} ({name}, {}, {})", cbins[cell], cprocs[cell]);
-                    if let Some((kappa_down, kappa_up)) = kappa(value, &at)? {
+                for (cell, value) in values.iter().enumerate().take(card.cells.len()) {
+                    let cell_ref = &card.cells[cell];
+                    if let Some((kappa_down, kappa_up)) = kappa_lazy(value, || {
+                        format!("{path}:{line_no} ({name}, {}, {})", cell_ref.0, cell_ref.1)
+                    })? {
                         ln.effects.push(Effect {
                             cell,
                             kappa_down,
@@ -748,9 +951,10 @@ pub fn parse_raw(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                         });
                     }
                 }
-                lognormals.push(ln);
+                card.lognormals.push(ln);
             }
             "rateParam" => {
+                let place = format!("{path}:{line_no}");
                 if words.len() < 5 || words.len() > 6 {
                     return Err(DatacardError(format!(
                         "{place}: rateParam takes a bin, a process and a value with an optional [min,max], or a formula and its arguments"
@@ -766,18 +970,26 @@ pub fn parse_raw(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                 // names as they stand.
                 let named: Vec<(String, String)> = if words[2].contains('*') || words[3].contains('*') {
                     let mut seen = HashSet::new();
-                    let processes = cell_procs.iter().flatten().filter(|p| seen.insert(p.as_str()));
+                    let processes = card.cells.iter().map(|(_, p)| p).filter(|p| seen.insert(p.as_str()));
                     processes
                         .filter(|p| matches(words[3], p))
-                        .flat_map(|p| bins.iter().flatten().filter(|b| matches(words[2], b)).map(move |b| (b.clone(), p.clone())))
+                        .flat_map(|p| {
+                            card.bins
+                                .iter()
+                                .filter(|b| matches(words[2], b))
+                                .map(move |b| (b.clone(), p.clone()))
+                        })
                         .collect()
                 } else {
                     // a bin of the card and a process of the card, though not every bin has every process: of the
                     // lines `combineCards.py` writes for a `*`, those for a bin without the process scale nothing
-                    if let (Some(bins), Some(processes)) = (&bins, &cell_procs) {
-                        if !bins.iter().any(|b| b == words[2]) || !processes.iter().any(|p| p == words[3]) {
-                            return Err(DatacardError(format!("{place}: rateParam {name}: no such channel/process '{}/{}'", words[2], words[3])));
-                        }
+                    if !card.bins.iter().any(|b| b == words[2])
+                        || !card.cells.iter().any(|(_, p)| p == words[3])
+                    {
+                        return Err(DatacardError(format!(
+                            "{place}: rateParam {name}: no such channel/process '{}/{}'",
+                            words[2], words[3]
+                        )));
                     }
                     vec![(words[2].to_string(), words[3].to_string())]
                 };
@@ -795,7 +1007,7 @@ pub fn parse_raw(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                 if words[4].parse::<f64>().is_err() {
                     // A formula comes with its arguments. The value of a line of five words, and of a line that ends
                     // in a range, is a number to Combine, which stops where it is none (`addRateParam`)
-                    if words.get(5).is_none_or(|w| w.contains('[') && w.contains(']')) {
+                    if words.get(5).is_none_or(|w| w.starts_with('[') && w.ends_with(']')) {
                         return Err(DatacardError(format!(
                             "{place}: rateParam {name}: {} is not a number, and a formula needs its arguments after it",
                             words[4]
@@ -806,7 +1018,7 @@ pub fn parse_raw(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                         .map(|a| a.split(',').map(String::from).collect())
                         .unwrap_or_default();
                     let target = (words[2].to_string(), words[3].to_string());
-                    if let Some(f) = formulas.iter_mut().find(|f| f.name == name) {
+                    if let Some(f) = card.formulas.iter_mut().find(|f| f.name == name) {
                         // Combine makes the first formula of a name and takes the other lines for it
                         if f.text != words[4] || f.args != args {
                             return Err(DatacardError(format!(
@@ -822,8 +1034,9 @@ pub fn parse_raw(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                     }
                     let expr = crate::formula::parse(words[4])
                         .and_then(|e| e.check().map(|_| e))
+                        .and_then(|e| e.check_args(args.len()).map(|_| e))
                         .map_err(|e| DatacardError(format!("{place}: {e}")))?;
-                    formulas.push(RateFormula {
+                    card.formulas.push(RateFormula {
                         name: name.into(),
                         targets: vec![target],
                         text: words[4].into(),
@@ -833,31 +1046,56 @@ pub fn parse_raw(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                     continue;
                 }
                 let value = number(words[4], &place)?;
+                // CARD-12: require explicit `[min,max]` brackets on numeric rateParam range
                 let range = match words.get(5) {
-                    Some(range) => Some(ends(range.trim_matches(['[', ']'])).ok_or_else(|| {
-                        DatacardError(format!("{place}: rateParam range should be [min,max], got {range}"))
-                    })?),
+                    Some(range) => Some(
+                        range
+                            .strip_prefix('[')
+                            .and_then(|r| r.strip_suffix(']'))
+                            .and_then(ends)
+                            .ok_or_else(|| {
+                                DatacardError(format!(
+                                    "{place}: rateParam range should be [min,max], got {range}"
+                                ))
+                            })?,
+                    ),
                     None => None,
                 };
-                rp_lines.extend(pairs.into_iter().map(|pair| RateParamLine { pair, line: index + 1, name: name.to_string(), value, range }));
-                let at = match rate_params.iter().position(|rp| rp.name == name) {
+                let min_pair = pairs.iter().copied().min().unwrap_or(usize::MAX);
+                rp_lines.extend(pairs.into_iter().map(|pair| RateParamLine {
+                    pair,
+                    line: line_no,
+                    name: name.to_string(),
+                    value,
+                    range,
+                }));
+                let at = match card.rate_params.iter().position(|rp| rp.name == name) {
                     Some(at) => at,
                     None => {
-                        // its value and range are set below, from the line that makes it
-                        rate_params.push(RateParam {
+                        card.rate_params.push(RateParam {
                             name: name.into(),
                             targets: Vec::new(),
                             initial: value,
                             bounds: range,
                         });
-                        rate_params.len() - 1
+                        card.rate_params.len() - 1
                     }
                 };
-                rate_params[at]
+                if rp_best_pair
+                    .get(name)
+                    .is_none_or(|&prev| min_pair < prev)
+                {
+                    rp_best_pair.insert(name.to_string(), min_pair);
+                    card.rate_params[at].initial = value;
+                    card.rate_params[at].bounds = range;
+                }
+                card.rate_params[at]
                     .targets
                     .push((words[2].into(), words[3].into()));
             }
             "param" => {
+                kmax_count += 1;
+                let place = format!("{path}:{line_no}");
                 let (Some(mean), Some(sigma)) = (words.get(2), words.get(3)) else {
                     return Err(DatacardError(format!(
                         "{place}: param needs a mean and a sigma"
@@ -865,24 +1103,50 @@ pub fn parse_raw(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                 };
                 let mean = number(mean, &place)?;
                 let range = match words.get(4) {
-                    Some(r) => Some(r.strip_prefix('[').and_then(|r| r.strip_suffix(']')).and_then(ends).ok_or_else(|| {
-                        DatacardError(format!("{place}: param range should be [min,max], got {r}"))
-                    })?),
+                    Some(r) => Some(
+                        r.strip_prefix('[')
+                            .and_then(|r| r.strip_suffix(']'))
+                            .and_then(ends)
+                            .ok_or_else(|| {
+                                DatacardError(format!(
+                                    "{place}: param range should be [min,max], got {r}"
+                                ))
+                            })?,
+                    ),
                     None => None,
                 };
+                // CARD-12: asymmetric param sigma requires `-down/+up` sign prefixes (`ModelTools.py:641-642`)
                 let (sigma_down, sigma_up) = match sigma.split_once('/') {
-                    Some((lo, hi)) => (number(lo, &place)?.abs(), number(hi, &place)?.abs()),
+                    Some((lo, hi)) => {
+                        let (Some(lo_mag), Some(hi_mag)) =
+                            (lo.strip_prefix('-'), hi.strip_prefix('+'))
+                        else {
+                            return Err(DatacardError(format!(
+                                "{place}: asymmetric param {name} sigma must use -down/+up sign prefixes, got '{sigma}'"
+                            )));
+                        };
+                        (number(lo_mag, &place)?, number(hi_mag, &place)?)
+                    }
                     None => (number(sigma, &place)?, number(sigma, &place)?),
                 };
                 // a width of 0 or below gives a range that holds nothing (RooFit says so, and Combine goes on)
                 if sigma_down <= 0.0 || sigma_up <= 0.0 {
-                    return Err(DatacardError(format!("{place}: param {name} needs a sigma above 0, got {sigma}")));
+                    return Err(DatacardError(format!(
+                        "{place}: param {name} needs a sigma above 0, got {sigma}"
+                    )));
                 }
                 // Accept `r param` with arbitrary (including negative) lower bounds (`REV-PHYS-07.7c`).
-                let param = Param { name: name.into(), mean, sigma_down, sigma_up, range };
-                params.push(param);
+                let param = Param {
+                    name: name.into(),
+                    mean,
+                    sigma_down,
+                    sigma_up,
+                    range,
+                };
+                card.params.push(param);
             }
             "autoMCStats" => {
+                let place = format!("{path}:{line_no}");
                 let integer = |text: &str| {
                     text.parse::<i64>().map_err(|_| {
                         DatacardError(format!("{place}: expected an integer, got '{text}'"))
@@ -901,10 +1165,18 @@ pub fn parse_raw(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                         words[2..].join(" ")
                     )));
                 }
-                if !name.contains('*') && !bins.iter().flatten().chain(cell_bins.iter().flatten()).any(|b| b == name) {
-                    return Err(DatacardError(format!("{place}: autoMCStats: no such channel '{name}'")));
+                if !name.contains('*')
+                    && !card
+                        .bins
+                        .iter()
+                        .chain(card.cells.iter().map(|(b, _)| b))
+                        .any(|b| b == name)
+                {
+                    return Err(DatacardError(format!(
+                        "{place}: autoMCStats: no such channel '{name}'"
+                    )));
                 }
-                auto.push(AutoMcStats {
+                card.auto_mc_stats.push(AutoMcStats {
                     channel: name.into(),
                     threshold: number(threshold, &place)?,
                     include_signal: match words.get(3) {
@@ -918,10 +1190,11 @@ pub fn parse_raw(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                 });
             }
             "group" => {
+                let place = format!("{path}:{line_no}");
                 // `=` names a group and `+=` adds to one, as in Combine, which stops at anything else
                 let members = words.get(3..).unwrap_or_default().iter().map(|s| s.to_string());
-                match (words.get(2), groups.iter_mut().find(|(g, _)| g == name)) {
-                    (Some(&"="), None) => groups.push((name.into(), members.collect())),
+                match (words.get(2), card.groups.iter_mut().find(|(g, _)| g == name)) {
+                    (Some(&"="), None) => card.groups.push((name.into(), members.collect())),
                     (Some(&"+="), Some(group)) => {
                         for member in members {
                             if !group.1.contains(&member) {
@@ -929,34 +1202,48 @@ pub fn parse_raw(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                             }
                         }
                     }
-                    (Some(&"="), Some(_)) => return Err(DatacardError(format!("{place}: group {name} is defined twice"))),
-                    (Some(&"+="), None) => {
-                        return Err(DatacardError(format!("{place}: group {name} is added to before it is defined")))
+                    (Some(&"="), Some(_)) => {
+                        return Err(DatacardError(format!("{place}: group {name} is defined twice")))
                     }
-                    _ => return Err(DatacardError(format!("{place}: group {name} needs = or += before its members"))),
+                    (Some(&"+="), None) => {
+                        return Err(DatacardError(format!(
+                            "{place}: group {name} is added to before it is defined"
+                        )))
+                    }
+                    _ => {
+                        return Err(DatacardError(format!(
+                            "{place}: group {name} needs = or += before its members"
+                        )))
+                    }
                 }
             }
             "gmN" => {
-                let (Some(rates), Some(n)) = (&cell_rates, words.get(2)) else {
+                kmax_count += 1;
+                let place = format!("{path}:{line_no}");
+                let Some(n) = words.get(2) else {
                     return Err(DatacardError(format!("{place}: gmN needs N, after the rate line")));
                 };
                 // Combine reads the count with Python's int(): 2.0 is none, and nothing is observed a negative
                 // number of times
                 let n = match n.parse::<i64>() {
                     Ok(n) if n >= 0 => n as f64,
-                    _ => return Err(DatacardError(format!("{place}: gmN {name}: N is a whole number, 0 or more, got {n}"))),
+                    _ => {
+                        return Err(DatacardError(format!(
+                            "{place}: gmN {name}: N is a whole number, 0 or more, got {n}"
+                        )))
+                    }
                 };
                 let values = &words[3..];
-                if values.len() != rates.len() {
+                if values.len() != card.rates.len() {
                     return Err(DatacardError(format!(
                         "{place}: {name} has {} entries for {} cells",
                         values.len(),
-                        rates.len()
+                        card.rates.len()
                     )));
                 }
                 let mut alphas = Vec::new();
                 for (cell, v) in values.iter().enumerate() {
-                    if v.chars().all(|c| c == '-') {
+                    if is_dash_placeholder(v) {
                         continue;
                     }
                     let alpha = number(v, &place)?;
@@ -965,58 +1252,68 @@ pub fn parse_raw(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                         // When `rates[cell] < 0.0` (the `-1` shape-integral sentinel), defer the
                         // normalization cross-check until `shapes::expand` resolves the template
                         // integral (`REV-PHYS-03`, matching Combine `ShapeTools.py:564-566`).
-                        if rates[cell] >= 0.0
-                            && (alpha * n - rates[cell]).abs() > (0.05 * rates[cell].max(1.0)).max(alpha)
+                        if card.rates[cell] >= 0.0
+                            && (alpha * n - card.rates[cell]).abs()
+                                > (0.05 * card.rates[cell].max(1.0)).max(alpha)
                         {
                             return Err(DatacardError(format!(
                                 "{place}: {name}: alpha x N = {} but the rate is {}",
                                 alpha * n,
-                                rates[cell]
+                                card.rates[cell]
                             )));
                         }
                         alphas.push((cell, alpha));
                     }
                 }
-                gammas.push(Gamma { name: name.into(), n, alphas });
+                card.gammas.push(Gamma {
+                    name: name.into(),
+                    n,
+                    alphas,
+                });
             }
             k if k.starts_with("shape") => {
-                let Some(rates) = &cell_rates else {
-                    return Err(DatacardError(format!("{place}: {kind} before the rate line")));
-                };
+                kmax_count += 1;
                 let values = &words[2..];
-                if values.len() != rates.len() {
+                if values.len() != card.rates.len() {
                     return Err(DatacardError(format!(
-                        "{place}: {name} has {} entries for {} cells",
+                        "{path}:{line_no}: {name} has {} entries for {} cells",
                         values.len(),
-                        rates.len()
+                        card.rates.len()
                     )));
                 }
                 let mut scales = Vec::new();
                 for (cell, v) in values.iter().enumerate() {
-                    if v.chars().all(|c| c == '-') {
+                    if is_dash_placeholder(v) {
                         continue;
                     }
                     if kind.contains('?') && v.contains('/') {
-                        let at = format!("{place} ({name})");
-                        if let Some((kd, ku)) = kappa(v, &at)? {
+                        if let Some((kd, ku)) =
+                            kappa_lazy(v, || format!("{path}:{line_no} ({name})"))?
+                        {
                             scales.push((cell, 1.0));
-                            shape_opt_asym.insert((name.to_string(), cell), (kd, ku));
+                            card.shape_opt_asym.insert((name.to_string(), cell), (kd, ku));
                         }
                         continue;
                     }
-                    let scale = number(v, &place)?;
+                    let scale = number_lazy(v, || format!("{path}:{line_no}"))?;
                     if scale != 0.0 {
                         scales.push((cell, scale));
                     }
                 }
-                shape_systs.push(ShapeSyst { name: name.into(), kind: kind.into(), scales });
+                card.shape_systs.push(ShapeSyst {
+                    name: name.into(),
+                    kind: kind.into(),
+                    scales,
+                });
             }
             "flatParam" => {
-                if !flat_params.iter().any(|f| f == name) {
-                    flat_params.push(name.into());
+                if !card.flat_params.iter().any(|f| f == name) {
+                    card.flat_params.push(name.into());
                 }
             }
             "constr" => {
+                kmax_count += 1;
+                let place = format!("{path}:{line_no}");
                 if words.len() < 4 || words.len() > 5 {
                     return Err(DatacardError(format!(
                         "{place}: constr takes '<name> constr <formula> [<args>] <delta>'"
@@ -1036,7 +1333,7 @@ pub fn parse_raw(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                     (extract_formula_args(&formula), words[3])
                 };
                 let delta = parse_constr_delta(delta_tok, &place)?;
-                constrs.push(Constr {
+                card.constrs.push(Constr {
                     name: name.into(),
                     formula,
                     args,
@@ -1044,29 +1341,44 @@ pub fn parse_raw(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                 });
             }
             "discrete" => {
+                let place = format!("{path}:{line_no}");
                 if words.len() != 2 {
                     return Err(DatacardError(format!(
                         "{place}: discrete takes '<name> discrete'"
                     )));
                 }
-                if !discretes.iter().any(|d| d.name == name) {
-                    discretes.push(Discrete { name: name.into() });
+                if !card.discretes.iter().any(|d| d.name == name) {
+                    card.discretes.push(Discrete { name: name.into() });
                 }
             }
             "edit" => {
+                let place = format!("{path}:{line_no}");
+                // Combine disables the kmax check whenever any `nuisance edit` is present (`DatacardParser.py:566-567`).
+                has_nuisance_edit = true;
                 let edit = crate::cards::nuisance_edit::parse_edit_words(&words, &place)?;
-                nuisance_edits.push(edit);
+                card.nuisance_edits.push(edit.clone());
+                // CARD-05: apply edits in file order against nuisances defined so far!
+                if opts.apply_edits {
+                    crate::cards::nuisance_edit::apply_edit(card, &edit)?;
+                }
             }
             "extArg" => {
+                let place = format!("{path}:{line_no}");
                 let Some(v) = words.get(2) else {
                     return Err(DatacardError(format!("{place}: extArg needs a value")));
                 };
                 if v.contains(".root:") {
-                    return Err(DatacardError(format!("{place}: extArg from a workspace is not supported yet")));
+                    return Err(DatacardError(format!(
+                        "{place}: extArg from a workspace is not supported yet"
+                    )));
                 }
                 // after the value: nothing (floating, without a range), [min,max], or [const] (held where it is), as
                 // `ModelTools.doExtArgs` reads the line
-                let bad = |r: &str| DatacardError(format!("{place}: extArg range should be [min,max] or [const], got {r}"));
+                let bad = |r: &str| {
+                    DatacardError(format!(
+                        "{place}: extArg range should be [min,max] or [const], got {r}"
+                    ))
+                };
                 if words.len() > 4 {
                     return Err(bad(&words[3..].join(" ")));
                 }
@@ -1083,128 +1395,177 @@ pub fn parse_raw(path: &str, text: &str) -> Result<Datacard, DatacardError> {
                 };
                 // a second line of a name replaces the first, as in Combine's table of them
                 let entry = (name.to_string(), number(v, &place)?, range);
-                constants.retain(|c| c != name);
+                card.constants.retain(|c| c != name);
                 if constant {
-                    constants.push(name.into());
+                    card.constants.push(name.into());
                 }
-                match ext_args.iter_mut().find(|e| e.0 == name) {
+                match card.ext_args.iter_mut().find(|e| e.0 == name) {
                     Some(old) => *old = entry,
-                    None => ext_args.push(entry),
+                    None => card.ext_args.push(entry),
                 }
             }
-            _ if matches!(name, "imax" | "jmax" | "kmax" | "shapes" | "bin" | "process" | "rate" | "observation" | "Observation") => {
+            _ if matches!(
+                name,
+                "imax" | "jmax" | "kmax" | "shapes" | "bin" | "process" | "rate" | "observation" | "Observation"
+            ) =>
+            {
                 return Err(DatacardError(format!(
-                    "{place}: a {name} line after the rate line, where Combine reads it as a systematic and stops"
+                    "{path}:{line_no}: a {name} line after the rate line, where Combine reads it as a systematic and stops"
                 )))
             }
             _ => {
                 return Err(DatacardError(format!(
-                    "{place}: '{kind}' ({name}) is not supported yet"
+                    "{path}:{line_no}: '{kind}' ({name}) is not supported yet"
                 )))
             }
         }
     }
-    if let (Some(e), true) = (early, cell_rates.is_some()) {
-        return Err(DatacardError(e));
-    }
 
-    let (Some(bins), Some(observation)) = (bins, observation) else {
-        return Err(DatacardError(format!("{path}: no bin/observation lines")));
-    };
-    let (Some(cell_bins), Some(cell_procs), Some(cell_ids), Some(cell_rates)) =
-        (cell_bins, cell_procs, cell_ids, cell_rates)
-    else {
+    let Some(mut card) = card else {
+        if bins.is_none() || observation.is_none() {
+            return Err(DatacardError(format!("{path}: no bin/observation lines")));
+        }
         return Err(DatacardError(format!(
             "{path}: incomplete bin/process/process/rate block"
         )));
     };
-    if !(cell_bins.len() == cell_procs.len()
-        && cell_procs.len() == cell_ids.len()
-        && cell_ids.len() == cell_rates.len())
-    {
-        return Err(DatacardError(format!(
-            "{path}: bin/process/rate lines have different lengths"
-        )));
-    }
-    let cells: Vec<(String, String)> = cell_bins
-        .into_iter()
-        .zip(cell_procs.iter().cloned())
-        .collect();
-    if cells.iter().collect::<HashSet<_>>().len() != cells.len() {
-        return Err(DatacardError(format!(
-            "{path}: a (bin, process) pair appears twice"
-        )));
-    }
-    for (b, _) in &cells {
-        if !bins.contains(b) {
-            return Err(DatacardError(format!(
-                "{path}: bin {b} of the rate block has no observation"
-            )));
-        }
-    }
-    let signals = cell_procs
-        .iter()
-        .zip(&cell_ids)
-        .filter(|(_, &i)| i <= 0)
-        .map(|(p, _)| p.clone())
-        .collect();
-    // the line that makes each rateParam: the first of its name, going through the pairs in the order they were named
+
+    // Validate the line that makes each numeric rateParam: the first of its name, going through the pairs
+    // in the order they were named.
     let mut made: HashMap<&str, &RateParamLine> = HashMap::new();
     for line in &rp_lines {
-        if made.get(line.name.as_str()).is_none_or(|first| line.pair < first.pair) {
+        if made
+            .get(line.name.as_str())
+            .is_none_or(|first| line.pair < first.pair)
+        {
             made.insert(&line.name, line);
         }
     }
-    for rp in &mut rate_params {
-        if let Some(line) = made.get(rp.name.as_str()) {
-            (rp.initial, rp.bounds) = (line.value, line.range);
-            // Combine stops at a parameter it is to make outside its range. One that a param or an extArg line
-            // makes is made before these lines are read, and they are not looked at.
-            let made_before = params.iter().any(|p| p.name == rp.name) || ext_args.iter().any(|(n, ..)| *n == rp.name);
-            if let (Some((lo, hi)), false) = (line.range, made_before) {
-                if line.value < lo || line.value > hi {
-                    return Err(DatacardError(format!(
-                        "{path}:{}: rateParam {} starts at {}, outside its range [{lo},{hi}]",
-                        line.line, rp.name, line.value
-                    )));
-                }
+    for (rp_name, line) in &made {
+        // Combine stops at a parameter it is to make outside its range. One that a param or an extArg line
+        // makes is made before these lines are read, and they are not looked at.
+        let made_before = card.params.iter().any(|p| p.name == *rp_name)
+            || card.ext_args.iter().any(|(n, ..)| n == *rp_name);
+        if let (Some((lo, hi)), false) = (line.range, made_before) {
+            if line.value < lo || line.value > hi {
+                return Err(DatacardError(format!(
+                    "{path}:{}: rateParam {} starts at {}, outside its range [{lo},{hi}]",
+                    line.line, rp_name, line.value
+                )));
             }
         }
     }
-    let edits_applied = nuisance_edits.is_empty();
-    Ok(Datacard {
-        path: path.to_string(),
-        bins,
-        observation,
-        cells,
-        rates: cell_rates,
-        signals,
-        shapes,
-        lognormals,
-        rate_params,
-        params,
-        auto_mc_stats: auto,
-        gammas,
-        shape_systs,
-        formulas,
-        ext_args,
-        constants,
-        groups,
-        systematics,
-        first_kinds,
-        constrs,
-        discretes,
-        nuisance_edits,
-        frozen_nuisances: Vec::new(),
-        shape_rename_map: HashMap::new(),
-        param_rename_map: HashMap::new(),
-        flipped_shapes: HashSet::new(),
-        shape_opt_asym,
-        process_ids: cell_ids,
-        flat_params,
-        nofloat,
-        edits_applied,
-    })
+
+    // Cells with non-zero gmN alpha (e.g. `gmN 0` with alpha > 0) count as active (Combine bumps
+    // their rate to 1e-6 internally for empty-channel and zero-rate systematic checks).
+    let mut gamma_bumped = vec![false; card.cells.len()];
+    for g in &card.gammas {
+        for &(cell, alpha) in &g.alphas {
+            if cell < gamma_bumped.len() && alpha != 0.0 {
+                gamma_bumped[cell] = true;
+            }
+        }
+    }
+
+    // CARD-10: reject bins with zero total background unless `allow_no_background` is set.
+    if !opts.allow_no_background {
+        for b in &card.bins {
+            let has_bkg = card.cells.iter().enumerate().any(|(i, (cb, proc_name))| {
+                cb == b
+                    && !card.signals.contains(proc_name)
+                    && (card.rates[i] != 0.0 || gamma_bumped[i])
+            });
+            if !has_bkg {
+                return Err(DatacardError(format!(
+                    "{path}: Bin {b} has no background processes contributing to it"
+                )));
+            }
+        }
+    }
+
+    // CARD-10: prune systematic lines whose only non-dash entries sit on rate-0 processes
+    // (matching Combine `DatacardParser.py:669-696` and v10.6.0 PR #1238).
+    let mut pruned_kmax: usize = 0;
+    if opts.prune_zero_rate_systematics {
+        let cell_active: Vec<bool> = card
+            .rates
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| r != 0.0 || gamma_bumped[i])
+            .collect();
+
+        let mut pruned_names: Vec<String> = Vec::new();
+
+        let mut kept_ln = Vec::with_capacity(card.lognormals.len());
+        for mut ln in card.lognormals.drain(..) {
+            let had_effects = !ln.effects.is_empty();
+            ln.effects
+                .retain(|e| cell_active.get(e.cell).copied().unwrap_or(false));
+            if had_effects && ln.effects.is_empty() {
+                pruned_names.push(ln.name);
+                pruned_kmax += 1;
+            } else {
+                kept_ln.push(ln);
+            }
+        }
+        card.lognormals = kept_ln;
+
+        let mut kept_sh = Vec::with_capacity(card.shape_systs.len());
+        for mut ss in card.shape_systs.drain(..) {
+            let had_scales = !ss.scales.is_empty();
+            let sname = ss.name.clone();
+            ss.scales.retain(|&(c, _)| {
+                let active = cell_active.get(c).copied().unwrap_or(false);
+                if !active {
+                    card.shape_opt_asym.remove(&(sname.clone(), c));
+                }
+                active
+            });
+            if had_scales && ss.scales.is_empty() {
+                pruned_names.push(ss.name);
+                pruned_kmax += 1;
+            } else {
+                kept_sh.push(ss);
+            }
+        }
+        card.shape_systs = kept_sh;
+
+        for pname in pruned_names {
+            let still_used = card.lognormals.iter().any(|l| l.name == pname)
+                || card.shape_systs.iter().any(|s| s.name == pname)
+                || card.gammas.iter().any(|g| g.name == pname)
+                || card.params.iter().any(|p| p.name == pname);
+            if !still_used {
+                if let Some(pos) = card.systematics.iter().position(|s| s == &pname) {
+                    card.systematics.remove(pos);
+                    if pos < card.first_kinds.len() {
+                        card.first_kinds.remove(pos);
+                    }
+                }
+                for (_, members) in &mut card.groups {
+                    members.retain(|m| m != &pname);
+                }
+                card.nofloat.remove(&pname);
+            }
+        }
+    }
+
+    // CARD-09: validate `kmax` when non-'*' and no `nuisance edit` line is present
+    // (`DatacardParser.py:566-567, 694, 702-705`: decrement declared kmax for each pruned zero-rate syst).
+    if opts.check_counts && !has_nuisance_edit {
+        if let Some((kmax_line, declared_k)) = declared_kmax {
+            let surviving = kmax_count.saturating_sub(pruned_kmax);
+            let expected = declared_k.checked_sub(pruned_kmax);
+            if expected != Some(surviving) {
+                return Err(DatacardError(format!(
+                    "{path}:{kmax_line}: kmax {declared_k}, but datacard has {kmax_count} systematic line(s)"
+                )));
+            }
+        }
+    }
+
+    card.edits_applied = opts.apply_edits || card.nuisance_edits.is_empty();
+    Ok(card)
 }
 
 #[cfg(test)]

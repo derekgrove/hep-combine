@@ -49,7 +49,7 @@ fn auto_mc_stats_by_channel_name() {
 fn data_obs_bin_count() {
     let p = card(
         "data_bins",
-        "imax 1\njmax 0\nkmax *\nshapes * * hists.root $CHANNEL/$PROCESS\nshapes data_obs * hists.root odd/short\nbin odd\nobservation -1\nbin odd\nprocess sig\nprocess 0\nrate -1\n",
+        "imax 1\njmax 1\nkmax *\nshapes * * hists.root $CHANNEL/$PROCESS\nshapes bkg * hists.root ok/bkg\nshapes data_obs * hists.root odd/short\nbin odd\nobservation -1\nbin odd odd\nprocess sig bkg\nprocess 0 1\nrate -1 -1\n",
     );
     let e = hep_combine::load(&p, "120", &hep_combine::quiet).unwrap_err();
     assert!(e.contains("channel odd") && e.contains("2 bins") && e.contains("3"), "{e}");

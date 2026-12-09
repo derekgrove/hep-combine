@@ -1066,7 +1066,7 @@ fn semantic_rtd_config_flags_and_model_application() {
     let card_txt = "\
 imax 1
 jmax 1
-kmax 1
+kmax 2
 bin          ch1
 observation  12
 bin          ch1   ch1

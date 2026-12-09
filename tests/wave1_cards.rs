@@ -170,7 +170,7 @@ fn nuisance_edit_fullstring_regex_and_plus_channel() {
     // and channel names containing literal `+` (e.g. `e+mu`) match cleanly.
     let text = "\
 imax 3
-jmax 2
+jmax 1
 kmax *
 ---
 bin ch1 ch10 e+mu
