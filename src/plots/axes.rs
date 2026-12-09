@@ -197,8 +197,16 @@ pub fn linear_labels(ticks: &[f64]) -> Vec<String> {
 /// `LogLocator` and `LogFormatterSciNotation`: major ticks at decades, minor ones at 2..9 times them; which are
 /// labelled follows matplotlib's rule (only decades when the range holds more than one; otherwise 2, 3, 4, 6 too,
 /// or every multiple within 0.4 decades). Returns (value, label or None, is major).
+///
+/// Returns an empty list if `lo <= 0.0`, `hi <= lo`, or either bound is non-finite (`VAL-23`).
 pub fn log_ticks(lo: f64, hi: f64) -> Vec<(f64, Option<String>, bool)> {
+    if !lo.is_finite() || !hi.is_finite() || lo <= 0.0 || hi <= lo {
+        return Vec::new();
+    }
     let (lmin, lmax) = (lo.log10(), hi.log10());
+    if !lmin.is_finite() || !lmax.is_finite() {
+        return Vec::new();
+    }
     let numticks = lmax.floor() - lmin.next_down().floor();
     let numdec = (lmax - lmin).abs();
     let sublabels: &[u32] = if numticks > 1.0 {
@@ -209,12 +217,23 @@ pub fn log_ticks(lo: f64, hi: f64) -> Vec<(f64, Option<String>, bool)> {
         &[1, 2, 3, 4, 5, 6, 7, 8, 9]
     };
     // more than ~10 decades: label every n-th
-    let stride = ((lmax.ceil() - lmin.floor()) / 10.0).ceil().max(1.0) as i32;
+    let stride = ((lmax.ceil() - lmin.floor()) / 10.0)
+        .ceil()
+        .clamp(1.0, 1000.0) as i32;
+    let e_lo = (lmin.floor().clamp(-308.0, 308.0) as i32).saturating_sub(1);
+    let e_hi = lmax.ceil().clamp(-308.0, 308.0) as i32;
+    if e_lo > e_hi {
+        return Vec::new();
+    }
     let mut out = Vec::new();
-    for e in (lmin.floor() as i32 - 1)..=(lmax.ceil() as i32) {
+    for e in e_lo..=e_hi {
+        let base = 10f64.powi(e);
+        if !base.is_finite() {
+            continue;
+        }
         for m in 1..=9u32 {
-            let v = m as f64 * 10f64.powi(e);
-            if v < lo * (1.0 - 1e-12) || v > hi * (1.0 + 1e-12) {
+            let v = m as f64 * base;
+            if !v.is_finite() || v < lo * (1.0 - 1e-12) || v > hi * (1.0 + 1e-12) {
                 continue;
             }
             let major = m == 1;
@@ -412,4 +431,24 @@ pub fn widest(labels: &[String], size: f64) -> f64 {
         .iter()
         .map(|l| measure(l, size).0)
         .fold(0.0, f64::max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_ticks_handles_invalid_bounds_without_hang() {
+        assert!(log_ticks(0.0, 10.0).is_empty());
+        assert!(log_ticks(-1.0, 10.0).is_empty());
+        assert!(log_ticks(10.0, 10.0).is_empty());
+        assert!(log_ticks(10.0, 1.0).is_empty());
+        assert!(log_ticks(f64::NAN, 10.0).is_empty());
+        assert!(log_ticks(1.0, f64::NAN).is_empty());
+        assert!(log_ticks(1.0, f64::INFINITY).is_empty());
+        assert!(log_ticks(f64::NEG_INFINITY, 10.0).is_empty());
+        let ok = log_ticks(1e-2, 1e2);
+        assert!(!ok.is_empty());
+        assert!(ok.iter().all(|(v, _, _)| v.is_finite() && *v > 0.0));
+    }
 }

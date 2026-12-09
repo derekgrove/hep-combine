@@ -95,6 +95,12 @@ impl Class {
     pub fn real(self) -> bool {
         matches!(self, Class::F | Class::D | Class::F2 | Class::D2)
     }
+
+    /// A one-dimensional floating-point histogram (`TH1F` or `TH1D`): what CombineHarvester's
+    /// `Process::ShapeAsTH1F` accepts (`VAL-16`).
+    pub fn real_1d(self) -> bool {
+        matches!(self, Class::F | Class::D)
+    }
 }
 
 /// A one- or two-dimensional histogram as ROOT holds it: every cell (underflow, the bins, overflow; 2D histograms

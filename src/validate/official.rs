@@ -193,7 +193,7 @@ impl Ch {
         let mut total: Option<H> = None;
         for p in procs {
             let Some(nominal) = &p.shape else { continue };
-            if !nominal.class.real() {
+            if !nominal.class.real_1d() {
                 refused.borrow_mut().push(p);
                 continue;
             }
@@ -561,7 +561,10 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
             if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
                 return None;
             }
-            let words = split(trimmed, ch_space).into_iter().map(|w| Word { first: w.first + lead, last: w.last + lead, ..w }).collect();
+            let words: Vec<Word> = split(trimmed, ch_space).into_iter().map(|w| Word { first: w.first + lead, last: w.last + lead, ..w }).collect();
+            if words.is_empty() {
+                return None;
+            }
             Some(ChLine { number: i + 1, words })
         })
         .collect();
@@ -1328,21 +1331,27 @@ pub fn checks(ch: &Ch, o: &Options) -> Vec<Finding> {
     let mut said = BTreeSet::new();
     for p in refused.into_inner() {
         let Some(shape) = p.shape.as_ref().filter(|_| said.insert((p.line, p.columns))) else { continue };
-        out.push(
-            Finding::new(
-                "officialToolStops",
-                Severity::Warning,
-                format!(
-                    "the histogram of {} in {} is a {}: CombineHarvester takes it, cuts it to whole numbers when it normalises it, and stops when a check needs it as a TH1F (\"TH1 shape is not a TH1F or a TH1D\"), so ValidateDatacards.py writes no validation.json; this report leaves the process out of the sums of shapes",
-                    p.process,
-                    p.bin,
-                    shape.class.name()
-                ),
+        let message = if shape.class.dimension() == 2 {
+            format!(
+                "the histogram of {} in {} is a {}: CombineHarvester's ShapeAsTH1F accepts only TH1F and TH1D (\"TH1 shape is not a TH1F or a TH1D\"), so ValidateDatacards.py writes no validation.json; this report leaves the process out of the sums of shapes",
+                p.process,
+                p.bin,
+                shape.class.name()
             )
-            .channel(&p.bin)
-            .process(&p.process)
-            .line(p.line)
-            .columns(p.columns),
+        } else {
+            format!(
+                "the histogram of {} in {} is a {}: CombineHarvester takes it, cuts it to whole numbers when it normalises it, and stops when a check needs it as a TH1F (\"TH1 shape is not a TH1F or a TH1D\"), so ValidateDatacards.py writes no validation.json; this report leaves the process out of the sums of shapes",
+                p.process,
+                p.bin,
+                shape.class.name()
+            )
+        };
+        out.push(
+            Finding::new("officialToolStops", Severity::Warning, message)
+                .channel(&p.bin)
+                .process(&p.process)
+                .line(p.line)
+                .columns(p.columns),
         );
     }
 

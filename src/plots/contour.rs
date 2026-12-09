@@ -35,6 +35,8 @@ pub struct ContourPlotOptions {
     pub sm_point: Option<(f64, f64)>,
     /// Optional integrated luminosity / energy header (e.g. `"138 fb$^{-1}$ (13 TeV)"`).
     pub lumi: Option<String>,
+    /// Optional CMS header override (`None` = `CMS Preliminary`, `Some("")` = omit header, `VAL-13`).
+    pub cms_label: Option<String>,
     /// Optional annotation badge placed inside the plot opposite the legend.
     pub note: Option<String>,
 }
@@ -53,6 +55,7 @@ impl Default for ContourPlotOptions {
             show_heatmap: true,
             sm_point: None,
             lumi: None,
+            cms_label: None,
             note: None,
         }
     }
@@ -88,6 +91,8 @@ pub struct ContourPlotResult {
     pub zmax: f64,
     /// Contours drawn for every entry in `opts.levels`.
     pub contours: Vec<PlottedContour>,
+    /// Diagnostic warnings (e.g. coarse grid where a contour spans fewer than 5 grid cells per axis, `VAL-21`).
+    pub warnings: Vec<String>,
 }
 
 /// Bilinearly resample a regular grid `raw_z[iy * nx + ix]` (row-major, y outer) onto `(gx, gy)`.
@@ -176,6 +181,148 @@ fn linspace(lo: f64, hi: f64, n: usize) -> Vec<f64> {
         .collect()
 }
 
+/// Evaluate a 1D not-a-knot cubic spline through `(xs, ys)` at every point in `targets`.
+fn eval_not_a_knot_1d(xs: &[f64], ys: &[f64], targets: &[f64]) -> Option<Vec<f64>> {
+    let n = xs.len();
+    if n < 2 || ys.len() != n {
+        return None;
+    }
+    let h: Vec<f64> = xs.windows(2).map(|w| w[1] - w[0]).collect();
+    if h.iter().any(|&hi| hi <= 0.0 || !hi.is_finite()) || ys.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let delta: Vec<f64> = (0..n - 1).map(|i| (ys[i + 1] - ys[i]) / h[i]).collect();
+
+    let (a, b, c, d): (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) = if n == 2 {
+        (vec![ys[0]], vec![delta[0]], vec![0.0], vec![0.0])
+    } else if n == 3 {
+        let c0 = (delta[1] - delta[0]) / (h[0] + h[1]);
+        (
+            vec![ys[0], ys[1]],
+            vec![delta[0] - c0 * h[0], delta[0] + c0 * h[0]],
+            vec![c0, c0],
+            vec![0.0, 0.0],
+        )
+    } else {
+        let k = n - 2;
+        let mut lower = vec![0.0; k];
+        let mut diag = vec![0.0; k];
+        let mut upper = vec![0.0; k];
+        let mut rhs = vec![0.0; k];
+        for j in 0..k {
+            let i = j + 1;
+            rhs[j] = 6.0 * (delta[i] - delta[i - 1]);
+            if j == 0 {
+                diag[0] = (h[0] + h[1]) * (h[0] + 2.0 * h[1]) / h[1];
+                upper[0] = (h[1] * h[1] - h[0] * h[0]) / h[1];
+            } else if j == k - 1 {
+                lower[j] = (h[n - 3] * h[n - 3] - h[n - 2] * h[n - 2]) / h[n - 3];
+                diag[j] = (h[n - 3] + h[n - 2]) * (2.0 * h[n - 3] + h[n - 2]) / h[n - 3];
+            } else {
+                lower[j] = h[i - 1];
+                diag[j] = 2.0 * (h[i - 1] + h[i]);
+                upper[j] = h[i];
+            }
+        }
+        // Thomas tridiagonal solve
+        let mut cp = vec![0.0; k];
+        let mut dp = vec![0.0; k];
+        if diag[0].abs() < 1e-15 {
+            return None;
+        }
+        cp[0] = upper[0] / diag[0];
+        dp[0] = rhs[0] / diag[0];
+        for i in 1..k {
+            let denom = diag[i] - lower[i] * cp[i - 1];
+            if denom.abs() < 1e-15 || !denom.is_finite() {
+                return None;
+            }
+            cp[i] = if i + 1 < k { upper[i] / denom } else { 0.0 };
+            dp[i] = (rhs[i] - lower[i] * dp[i - 1]) / denom;
+        }
+        let mut inner = vec![0.0; k];
+        inner[k - 1] = dp[k - 1];
+        for i in (0..k - 1).rev() {
+            inner[i] = dp[i] - cp[i] * inner[i + 1];
+        }
+        let mut m = vec![0.0; n];
+        m[1..n - 1].copy_from_slice(&inner);
+        m[0] = ((h[0] + h[1]) * m[1] - h[0] * m[2]) / h[1];
+        m[n - 1] = ((h[n - 3] + h[n - 2]) * m[n - 2] - h[n - 2] * m[n - 3]) / h[n - 3];
+
+        let mut a = Vec::with_capacity(n - 1);
+        let mut b = Vec::with_capacity(n - 1);
+        let mut c = Vec::with_capacity(n - 1);
+        let mut d = Vec::with_capacity(n - 1);
+        for i in 0..n - 1 {
+            a.push(ys[i]);
+            b.push(delta[i] - h[i] * (2.0 * m[i] + m[i + 1]) / 6.0);
+            c.push(0.5 * m[i]);
+            d.push((m[i + 1] - m[i]) / (6.0 * h[i]));
+        }
+        (a, b, c, d)
+    };
+
+    let last = n - 1;
+    let mut out = Vec::with_capacity(targets.len());
+    for &x in targets {
+        let clamped = x.clamp(xs[0], xs[last]);
+        let idx = xs
+            .partition_point(|&xi| xi < clamped)
+            .saturating_sub(1)
+            .min(last - 1);
+        let t = clamped - xs[idx];
+        let v = ((d[idx] * t + c[idx]) * t + b[idx]) * t + a[idx];
+        if !v.is_finite() {
+            return None;
+        }
+        out.push(v);
+    }
+    Some(out)
+}
+
+/// Tensor-product not-a-knot bicubic spline resampling of a complete finite regular grid (`VAL-21`),
+/// reproducing quadratic 2D likelihood bowls smoothly without bilinear diamond artifacts.
+/// Returns `None` if any grid node is non-finite or spline overshoots severely (falling back to bilinear).
+fn bicubic_resample(
+    raw_xs: &[f64],
+    raw_ys: &[f64],
+    raw_z: &[f64],
+    gx: &[f64],
+    gy: &[f64],
+) -> Option<Vec<f64>> {
+    let (nx, ny) = (raw_xs.len(), raw_ys.len());
+    if nx < 3 || ny < 3 || raw_z.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let min_raw = raw_z.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_raw = raw_z.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mut mid = Vec::with_capacity(ny);
+    for j in 0..ny {
+        let row = &raw_z[j * nx..(j + 1) * nx];
+        mid.push(eval_not_a_knot_1d(raw_xs, row, gx)?);
+    }
+    let fnx = gx.len();
+    let fny = gy.len();
+    let mut out = vec![0.0; fnx * fny];
+    let mut col_in = vec![0.0; ny];
+    for ix in 0..fnx {
+        for j in 0..ny {
+            col_in[j] = mid[j][ix];
+        }
+        let col_out = eval_not_a_knot_1d(raw_ys, &col_in, gy)?;
+        for iy in 0..fny {
+            let v = col_out[iy];
+            // Reject pathological Runge overshoot far outside the raw surface range
+            if v < min_raw - 0.5 * (max_raw - min_raw).max(1.0) - 2.0 {
+                return None;
+            }
+            out[iy * fnx + ix] = v.max(0.0);
+        }
+    }
+    Some(out)
+}
+
 /// Regular 2D display grid ready for heatmap and contour rendering.
 struct DisplayField {
     gx: Vec<f64>,
@@ -183,6 +330,8 @@ struct DisplayField {
     z: Vec<f64>,
     x_range: (f64, f64),
     y_range: (f64, f64),
+    /// Raw underlying scan grid spacing `(dx, dy)` for coarse-contour resolution checks (`VAL-21`).
+    raw_step: Option<(f64, f64)>,
 }
 
 /// Build the regular 2D $-2\Delta\ln L$ display field from `result`.
@@ -205,21 +354,94 @@ fn build_display_field(result: &MultiDimResult) -> Result<DisplayField, String> 
                 }
                 let x_range = (raw_xs[0], raw_xs[nx - 1]);
                 let y_range = (raw_ys[0], raw_ys[ny - 1]);
-                let (gx, gy, z) = if nx >= 100 && ny >= 100 {
+                let raw_dx = ((x_range.1 - x_range.0) / (nx - 1) as f64).abs();
+                let raw_dy = ((y_range.1 - y_range.0) / (ny - 1) as f64).abs();
+
+                // `VAL-21`: incorporate `result.points[0]` (the global best-fit point with z = 0).
+                let best_pt = result.points.first().and_then(|p| {
+                    if p.converged && p.delta_nll.is_finite() && p.poi_values.len() >= 2 {
+                        let (bx, by) = (p.poi_values[0], p.poi_values[1]);
+                        if bx.is_finite()
+                            && by.is_finite()
+                            && bx >= x_range.0
+                            && bx <= x_range.1
+                            && by >= y_range.0
+                            && by <= y_range.1
+                        {
+                            return Some((bx, by, (2.0 * p.delta_nll).max(0.0)));
+                        }
+                    }
+                    None
+                });
+                if let Some((bx, by, z0)) = best_pt {
+                    for (iy, &ry) in raw_ys.iter().enumerate() {
+                        for (ix, &rx) in raw_xs.iter().enumerate() {
+                            if (rx - bx).abs() <= 1e-9 * raw_dx.max(1.0)
+                                && (ry - by).abs() <= 1e-9 * raw_dy.max(1.0)
+                            {
+                                let slot = &mut raw_z[iy * nx + ix];
+                                *slot = if slot.is_finite() { slot.min(z0) } else { z0 };
+                            }
+                        }
+                    }
+                }
+
+                let (gx, gy, mut z) = if nx >= 100 && ny >= 100 {
                     (raw_xs.clone(), raw_ys.clone(), raw_z)
                 } else {
                     let target_n = 120usize;
                     let gx = linspace(x_range.0, x_range.1, target_n);
                     let gy = linspace(y_range.0, y_range.1, target_n);
-                    let z = bilinear_resample(raw_xs, raw_ys, &raw_z, &gx, &gy);
+                    let z = bicubic_resample(raw_xs, raw_ys, &raw_z, &gx, &gy)
+                        .unwrap_or_else(|| bilinear_resample(raw_xs, raw_ys, &raw_z, &gx, &gy));
                     (gx, gy, z)
                 };
+
+                // Anchor the resampled display surface at `points[0]` if the interpolated surface
+                // still overestimates the best-fit minimum inside a coarse cell (`VAL-21`).
+                if let Some((bx, by, z0)) = best_pt {
+                    if raw_dx > 0.0 && raw_dy > 0.0 {
+                        let z_bf = bilinear_resample(&gx, &gy, &z, &[bx], &[by])[0];
+                        if z_bf.is_finite() && z0 < z_bf - 1e-9 {
+                            let mut r_min = f64::INFINITY;
+                            for &ry in raw_ys {
+                                for &rx in raw_xs {
+                                    let d = (((rx - bx) / raw_dx).powi(2)
+                                        + ((ry - by) / raw_dy).powi(2))
+                                    .sqrt();
+                                    if d < r_min {
+                                        r_min = d;
+                                    }
+                                }
+                            }
+                            if r_min > 1e-6 {
+                                let radius = r_min.clamp(0.15, 0.95);
+                                let diff = z0 - z_bf;
+                                let fnx = gx.len();
+                                for (iy, &y) in gy.iter().enumerate() {
+                                    for (ix, &x) in gx.iter().enumerate() {
+                                        let u = (((x - bx) / raw_dx).powi(2)
+                                            + ((y - by) / raw_dy).powi(2))
+                                        .sqrt()
+                                            / radius;
+                                        if u < 1.0 && z[iy * fnx + ix].is_finite() {
+                                            let w = 0.5 * (1.0 + (std::f64::consts::PI * u).cos());
+                                            z[iy * fnx + ix] = (z[iy * fnx + ix] + diff * w).max(0.0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 return Ok(DisplayField {
                     gx,
                     gy,
                     z,
                     x_range,
                     y_range,
+                    raw_step: (raw_dx > 0.0 && raw_dy > 0.0).then_some((raw_dx, raw_dy)),
                 });
             }
         }
@@ -278,12 +500,16 @@ fn build_display_field(result: &MultiDimResult) -> Result<DisplayField, String> 
     let gy = linspace(y_lo, y_hi, 100);
     let tri = TriGrid::new(&sites, &gx, &gy);
     let z = tri.interpolate(&vals);
+    let approx_n = (sites.len() as f64).sqrt().max(2.0) - 1.0;
+    let approx_dx = (x_hi - x_lo) / approx_n;
+    let approx_dy = (y_hi - y_lo) / approx_n;
     Ok(DisplayField {
         gx,
         gy,
         z,
         x_range: (x_lo, x_hi),
         y_range: (y_lo, y_hi),
+        raw_step: (approx_dx > 0.0 && approx_dy > 0.0).then_some((approx_dx, approx_dy)),
     })
 }
 
@@ -393,6 +619,7 @@ pub fn plot_contour_2d(
         z: z_fine,
         x_range,
         y_range,
+        raw_step,
     } = build_display_field(result)?;
     let best_fit = result
         .best_point_2d()
@@ -403,15 +630,49 @@ pub fn plot_contour_2d(
     // Extract contour polylines for each requested level (preferring exact precomputed radial contours
     // from Contour2D when the threshold matches, else marching squares via grid::contour).
     let mut plotted_contours = Vec::with_capacity(opts.levels.len());
+    let mut warnings = Vec::new();
     for (level, label, dashed) in &opts.levels {
         let precomputed = result
             .contours
             .iter()
             .find(|c| (c.level - *level).abs() <= 0.03 && !c.loops.is_empty());
-        let loops = match precomputed {
-            Some(c) => c.loops.clone(),
-            None => marching_contour(&z_fine, &gx, &gy, *level),
+        let (loops, from_grid) = match precomputed {
+            Some(c) => (c.loops.clone(), false),
+            None => (marching_contour(&z_fine, &gx, &gy, *level), true),
         };
+        if from_grid {
+            if let Some((raw_dx, raw_dy)) = raw_step {
+                let mut cx_lo = f64::INFINITY;
+                let mut cx_hi = f64::NEG_INFINITY;
+                let mut cy_lo = f64::INFINITY;
+                let mut cy_hi = f64::NEG_INFINITY;
+                for poly in &loops {
+                    for &(x, y) in poly {
+                        cx_lo = cx_lo.min(x);
+                        cx_hi = cx_hi.max(x);
+                        cy_lo = cy_lo.min(y);
+                        cy_hi = cy_hi.max(y);
+                    }
+                }
+                if loops.is_empty() || !cx_lo.is_finite() {
+                    warnings.push(format!(
+                        "contour '{label}' (2*dNLL = {}): no contour crossing found on grid (grid may be too coarse or range too narrow)",
+                        g(*level, 4)
+                    ));
+                } else {
+                    let cells_x = (cx_hi - cx_lo) / raw_dx;
+                    let cells_y = (cy_hi - cy_lo) / raw_dy;
+                    if cells_x < 5.0 || cells_y < 5.0 {
+                        warnings.push(format!(
+                            "contour '{label}' (2*dNLL = {}) spans only {:.1} x {:.1} scan grid cells (< 5 cells/axis); consider a finer --points grid or --algo contour2d",
+                            g(*level, 4),
+                            cells_x,
+                            cells_y
+                        ));
+                    }
+                }
+            }
+        }
         plotted_contours.push(PlottedContour {
             level: *level,
             label: label.clone(),
@@ -580,7 +841,12 @@ pub fn plot_contour_2d(
 
     // 4. Headers: CMS label, optional lumi, and non-overlapping title
     let header_y = ax.top - pt(7.0);
-    let cms_bounds = c.text(ax.left, header_y, CMS_TEXT, &TextStyle::new(15.0));
+    let cms = opts.cms_label.as_deref().unwrap_or(CMS_TEXT);
+    let cms_bounds = if !cms.is_empty() {
+        Some(c.text(ax.left, header_y, cms, &TextStyle::new(15.0)))
+    } else {
+        None
+    };
     let lumi_bounds = opts.lumi.as_deref().map(|lumi| {
         c.text(
             ax.right(),
@@ -593,7 +859,7 @@ pub fn plot_contour_2d(
         let title_size = 12.5;
         let (tw, _, _) = measure(title, title_size);
         let center_x = ax.left + 0.5 * ax.width;
-        let left_limit = cms_bounds.2 + pt(10.0);
+        let left_limit = cms_bounds.map(|b| b.2 + pt(10.0)).unwrap_or(ax.left);
         let right_limit = lumi_bounds
             .map(|b| b.0 - pt(10.0))
             .unwrap_or(ax.right());
@@ -735,5 +1001,6 @@ pub fn plot_contour_2d(
         y_range,
         zmax: opts.zmax,
         contours: plotted_contours,
+        warnings,
     })
 }

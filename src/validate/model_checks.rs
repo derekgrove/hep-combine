@@ -19,10 +19,11 @@ use crate::pyfmt::g;
 /// A direction with an eigenvalue at or below this fraction of max(1, the largest) is flat: numerically singular
 /// with the 1e-5 finite-difference Hessian of `fit::hessian`, so Hesse cannot invert it.
 pub const FLAT: f64 = 1e-8;
-/// A direction with an eigenvalue below this is weak. The parameters are dimensionless with a natural scale of 1
-/// (a nuisance's own prior gives it an eigenvalue of 1; rateParams and r are factors near 1), so an eigenvalue
-/// below 1e-3 is an uncertainty above sqrt(1000) ≈ 32 of those units along that direction: the pre-fit Asimov data
-/// say next to nothing about it.
+/// A direction with an eigenvalue below this (after rescaling unconstrained parameters such as
+/// `rateParam`/`extArg`/`flatParam` by $S_{ii} = \max(|x_{0,i}|, 1)$ via $S H S$) is weak.
+/// Constrained nuisances have unit prior scale (eigenvalue 1) and unconstrained parameters are
+/// evaluated in relative units of $\max(|x_0|, 1)$, so an eigenvalue below `1e-3` means a
+/// dimensionless/relative uncertainty above $\sqrt{1000} \approx 32$.
 pub const WEAK: f64 = 1e-3;
 /// An expectation below this many events is empty: hep-combine (as Combine's histogram pdfs) crops a template bin at
 /// 1e-9 events, so an empty bin of a shape card never expects exactly 0.
@@ -351,14 +352,21 @@ fn mc_stats(model: &Model, card: &Card, out: &mut Vec<Finding>) {
     let p = model.nominal(1.0);
     let coeff = model.cell_coeffs(&p);
     let nu = model.cell_yields(&p);
+    // `VAL-23`: pre-group cells by bin in one O(n_cells) pass instead of scanning bins * cells twice.
+    let mut cells_by_bin: Vec<Vec<usize>> = vec![Vec::new(); model.bins.len()];
+    for (i, &b) in model.cell_bin.iter().enumerate() {
+        if b < cells_by_bin.len() {
+            cells_by_bin[b].push(i);
+        }
+    }
     // per channel: bins at or below the threshold, their parameters, bins above, bins without error
     let mut per: BTreeMap<String, (usize, usize, usize, usize, f64)> = BTreeMap::new();
-    for j in 0..model.bins.len() {
+    for (j, bin_cells) in cells_by_bin.iter().enumerate() {
         let (channel, k) = where_is(model, j);
         let Some((_, threshold, include_signal)) = card.auto.iter().rev().find(|(pat, _, _)| fnmatch(pat, &channel)) else { continue };
         let (mut sum, mut err2) = (0.0, 0.0);
-        for i in 0..nu.len() {
-            if model.cell_bin[i] == j && (*include_signal || !model.is_signal[i]) {
+        for &i in bin_cells {
+            if *include_signal || !model.is_signal[i] {
                 sum += nu[i];
                 err2 += (model.rel_err[i] * coeff[i]).powi(2);
             }
@@ -376,7 +384,10 @@ fn mc_stats(model: &Model, card: &Card, out: &mut Vec<Finding>) {
         } else if (0.5 + sum * sum / err2).floor() <= *threshold {
             entry.0 += 1;
             // one parameter per process with an MC error, signal included (CMSHistErrorPropagator::setupBinPars)
-            entry.1 += (0..nu.len()).filter(|&i| model.cell_bin[i] == j && model.rate[i] != 0.0 && nu[i] >= 0.0 && model.rel_err[i] * coeff[i] > 0.0).count();
+            entry.1 += bin_cells
+                .iter()
+                .filter(|&&i| model.rate[i] != 0.0 && nu[i] >= 0.0 && model.rel_err[i] * coeff[i] > 0.0)
+                .count();
         } else {
             entry.2 += 1;
         }
@@ -415,7 +426,28 @@ fn directions(model: &Model, out: &mut Vec<Finding>) {
     let whole: DMatrix<f64> = crate::fit::hessian(&grad, &p, 1e-5, Some(&model.bounds));
     // what the card holds constant (an extArg with [const]) is not a direction of the fit
     let free: Vec<usize> = (0..whole.nrows()).filter(|k| !model.constant.contains(k)).collect();
-    let h = DMatrix::from_fn(free.len(), free.len(), |r, c| whole[(free[r], free[c])]);
+    if free.is_empty() {
+        return;
+    }
+    // `VAL-10`: rescale unconstrained parameters (`rateParam` / `extArg` / `flatParam`) by
+    // `S_ii = |x0_i|.max(1.0)` via symmetric `S H S` so absolute-yield rateParams (e.g. nA = 40000)
+    // are checked in dimensionless/relative units instead of tripping absolute `WEAK = 1e-3`.
+    let scale: Vec<f64> = free
+        .iter()
+        .map(|&k| {
+            let is_constrained = (model.constraints.iter().any(|c| c.index == k)
+                || model.poisson.contains(&k))
+                && !model.ignored_constraints.contains(&k);
+            if is_constrained {
+                1.0
+            } else {
+                p[k].abs().max(1.0)
+            }
+        })
+        .collect();
+    let h = DMatrix::from_fn(free.len(), free.len(), |r, c| {
+        scale[r] * whole[(free[r], free[c])] * scale[c]
+    });
     if h.iter().any(|v| !v.is_finite()) {
         out.push(Finding::new("flatDirection", Severity::Warning, "the Hessian of the NLL at the nominal point is not finite (a bin with data and no expectation?); its directions were not checked"));
         return;
@@ -425,7 +457,6 @@ fn directions(model: &Model, out: &mut Vec<Finding>) {
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| eigen.eigenvalues[a].total_cmp(&eigen.eigenvalues[b]));
     let largest = order.last().map_or(1.0, |&i| eigen.eigenvalues[i]).max(1.0);
-    let poi = model.names.len() - 1;
     for &c in &order {
         let lambda = eigen.eigenvalues[c];
         let flat = lambda <= FLAT * largest;
@@ -441,7 +472,7 @@ fn directions(model: &Model, out: &mut Vec<Finding>) {
         let f = if flat {
             Finding::new("flatDirection", Severity::Warning, format!("a flat direction (eigenvalue {}): {}. The data cannot fix this combination at all; Hesse will fail or report huge errors", g(lambda, 3), parts.join(", ")))
         } else {
-            let severity = if free[by_size[0]] == poi { Severity::Info } else { Severity::Warning };
+            let severity = if model.pois.contains(&free[by_size[0]]) { Severity::Info } else { Severity::Warning };
             Finding::new("weakDirection", severity, format!("a weak direction (eigenvalue {}, so an uncertainty of about {} along it): {}", g(lambda, 3), g(1.0 / lambda.sqrt(), 3), parts.join(", ")))
         };
         out.push(f.nuisance(lead).number("eigenvalue", lambda));

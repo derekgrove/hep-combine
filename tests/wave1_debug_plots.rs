@@ -748,9 +748,9 @@ mod plot_tests {
         assert!((tot.best_x - 1.2).abs() < 1e-9);
         assert!((tot.ci_1sigma.err_lo(tot.best_x).unwrap() - 0.5).abs() < 1e-6);
         assert!((tot.ci_1sigma.err_hi(tot.best_x).unwrap() - 0.5).abs() < 1e-6);
-        let expected_2s = 0.5 * 3.841_458_820_694_124_f64.sqrt();
-        assert!((tot.ci_2sigma.err_lo(tot.best_x).unwrap() - expected_2s).abs() < 1e-5);
-        assert!((tot.ci_2sigma.err_hi(tot.best_x).unwrap() - expected_2s).abs() < 1e-5);
+        let expected_95 = 0.5 * 3.841_458_820_694_124_f64.sqrt();
+        assert!((tot.ci_95.err_lo(tot.best_x).unwrap() - expected_95).abs() < 1e-5);
+        assert!((tot.ci_95.err_hi(tot.best_x).unwrap() - expected_95).abs() < 1e-5);
 
         // Verify quadrature breakdown: syst = 0.4, stat = 0.3.
         assert_eq!(res.breakdown.len(), 2);

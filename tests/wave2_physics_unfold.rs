@@ -1015,7 +1015,10 @@ fn unfolding_scan_lcurve_gcc_nonuniform_widths_and_bias_closure() {
         gcc_underreg
     );
     assert!(scan.optimal_delta > 0.05 && scan.optimal_delta < 2.0);
-    assert!(scan.l_curve_corner_delta.is_some());
+    // Square 4-reco x 4-truth card has unregularized data_deviance ≈ 0, so the log-log curve has
+    // negative Menger curvature everywhere and no positive L-curve corner (`VAL-03`).
+    assert!(scan.l_curve_corner_delta.is_none());
+    assert!(scan.warnings.iter().any(|w| w.contains("deviance")));
 
     // Monotonicity along increasing tau (= decreasing delta): reg_norm_sq decreases, data_deviance increases
     for w in scan.points.windows(2) {

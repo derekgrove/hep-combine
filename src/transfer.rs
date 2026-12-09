@@ -23,6 +23,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::fit::{fit, FitResult};
 use crate::model::{Constraint, Model, TemplateMode, YieldScale};
 use crate::physics_model::{
     compile_named_expr, ensure_parameter, expr_to_yield_scale, parse_f64_or_inf, toml_to_json,
@@ -174,6 +175,10 @@ impl RegionTarget {
     }
 
     /// Resolve the ordered `(bin_index, cell_index)` pairs in `model` for `process`.
+    ///
+    /// When `RegionTarget::Bins` names a multi-bin channel, expands all bins of that channel in
+    /// order (matching `RegionTarget::Channel`, `VAL-18`) and rejects duplicate bin resolutions
+    /// (`VAL-08`).
     fn resolve_cells(&self, model: &Model, process: &str) -> Result<Vec<(usize, usize)>, String> {
         let bin_indices: Vec<usize> = match self {
             RegionTarget::Channel(ch) => (0..model.bins.len())
@@ -181,13 +186,25 @@ impl RegionTarget {
                 .collect(),
             RegionTarget::Bins(list) => {
                 let mut out = Vec::with_capacity(list.len());
+                let mut seen_bins: HashSet<usize> = HashSet::new();
                 for name in list {
-                    let pos = (0..model.bins.len())
-                        .find(|&j| model.bins[j] == *name || model.channel_of[j] == *name)
-                        .ok_or_else(|| {
-                            format!("transfer/ABCD: region bin '{name}' not found in model")
-                        })?;
-                    out.push(pos);
+                    let matched: Vec<usize> = (0..model.bins.len())
+                        .filter(|&j| model.bins[j] == *name || model.channel_of[j] == *name)
+                        .collect();
+                    if matched.is_empty() {
+                        return Err(format!(
+                            "transfer/ABCD: region bin '{name}' not found in model"
+                        ));
+                    }
+                    for pos in matched {
+                        if !seen_bins.insert(pos) {
+                            return Err(format!(
+                                "transfer/ABCD: duplicate bin '{}' in region {:?} (entry '{name}')",
+                                model.bins[pos], self
+                            ));
+                        }
+                        out.push(pos);
+                    }
                 }
                 out
             }
@@ -587,14 +604,20 @@ impl AbcdSpec {
                     .ok_or_else(|| "AbcdSpec: missing 'region_d'".to_string())?,
                 "region_d",
             )?;
-            let sr_label = obj
-                .get("sr_region")
-                .and_then(Value::as_str)
-                .unwrap_or("D");
+            let sr_label = match obj.get("sr_region") {
+                None => "D",
+                Some(v) => v.as_str().ok_or_else(|| {
+                    "AbcdSpec: 'sr_region' must be a string (\"A\" or \"D\")".to_string()
+                })?,
+            };
             if sr_label.eq_ignore_ascii_case("A") {
                 (a, b, c, d)
-            } else {
+            } else if sr_label.eq_ignore_ascii_case("D") {
                 (d, b, c, a)
+            } else {
+                return Err(format!(
+                    "AbcdSpec: unsupported sr_region '{sr_label}' (expected \"A\" or \"D\"; use explicit sr/cr_num1/cr_num2/cr_denom fields for other layouts)"
+                ));
             }
         };
 
@@ -637,6 +660,40 @@ pub struct TransferSummary {
     pub extra_params: Vec<String>,
     /// Number of target/SR cells bound to differentiable `YieldScale::Expr` formulas.
     pub linked_cells: usize,
+    /// Pre-fit diagnostic warnings (e.g. control regions with observed counts at or below fixed backgrounds).
+    pub warnings: Vec<String>,
+}
+
+/// Post-fit degeneracy and boundary diagnostics for an ABCD fit (`VAL-07`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AbcdFitDiagnostics {
+    /// Denominator CR parameters (`<prefix>_crd_bin_k`) pinned at the `min_yield` floor.
+    pub denom_at_floor: Vec<String>,
+    /// Numerator CR parameters (`<prefix>_cr1_bin_k` / `<prefix>_cr2_bin_k`) pinned at the `min_yield` floor.
+    pub numerator_at_floor: Vec<String>,
+    /// True when any denominator CR parameter hit `min_yield` (genuinely degenerate `B*C/A` pole).
+    pub degenerate_denominator: bool,
+    /// True when one or more numerator CRs hit `min_yield` while all denominators stayed strictly interior.
+    pub empty_numerator_cr: bool,
+    /// True when the Hessian at the fit point is indefinite (smallest eigenvalue <= 0) or non-finite.
+    pub indefinite_hessian: bool,
+    /// Smallest Hessian eigenvalue reported by the fit (`None` if no free parameters).
+    pub min_hessian_eigenvalue: Option<f64>,
+    /// Actionable diagnostic warnings produced during pre-fit wiring and post-fit inspection.
+    pub warnings: Vec<String>,
+}
+
+/// Combined result of wiring, fitting, and diagnosing a 4-region ABCD model ([`fit_abcd`]).
+#[derive(Debug, Clone)]
+pub struct AbcdFitResult {
+    /// Wired ABCD [`Model`].
+    pub model: Model,
+    /// Wiring summary (including pre-fit low-count warnings).
+    pub summary: TransferSummary,
+    /// Fit result with `converged` updated to `false` on degenerate denominator / indefinite Hessian.
+    pub fit: FitResult,
+    /// Detailed post-fit degeneracy diagnostics (`VAL-07`).
+    pub diagnostics: AbcdFitDiagnostics,
 }
 
 // ===========================================================================
@@ -881,6 +938,50 @@ pub fn apply_transfer_factors(
         resolved_targets.push(target_cells);
     }
 
+    // `VAL-08`: enforce disjoint cell sets across base_region and all targets.
+    let mut seen_cells: HashMap<usize, String> = HashMap::new();
+    for &(b_idx, c_idx) in &base_cells {
+        if let Some(prev) = seen_cells.insert(c_idx, "base_region".to_string()) {
+            return Err(format!(
+                "apply_transfer_factors: regions '{prev}' and 'base_region' overlap on bin '{}' (process '{}')",
+                model.bins[b_idx], spec.process
+            ));
+        }
+    }
+    for (t_idx, tc) in resolved_targets.iter().enumerate() {
+        let label = format!("target[{t_idx}]");
+        let proc_name = spec.targets[t_idx]
+            .process
+            .as_deref()
+            .unwrap_or(&spec.process);
+        for &(b_idx, c_idx) in tc {
+            if let Some(prev) = seen_cells.insert(c_idx, label.clone()) {
+                return Err(format!(
+                    "apply_transfer_factors: regions '{prev}' and '{label}' overlap on bin '{}' (process '{proc_name}'); base and target cells must be disjoint",
+                    model.bins[b_idx]
+                ));
+            }
+        }
+    }
+
+    let mut warnings = Vec::new();
+    for (k, &(bin_idx, cell_idx)) in base_cells.iter().enumerate() {
+        let fixed_bkg: f64 = (0..model.cells.len())
+            .filter(|&c| model.cell_bin[c] == bin_idx && c != cell_idx && !model.is_signal[c])
+            .map(|c| nom_yields[c])
+            .sum();
+        let net = model.n_obs[bin_idx] - fixed_bkg;
+        if net <= 0.0 {
+            warnings.push(format!(
+                "transfer bin {k} (base '{}'): observed ({}) minus fixed backgrounds ({}) <= 0 ({}); floating yield may hit min_yield floor",
+                model.bins[bin_idx],
+                crate::pyfmt::g(model.n_obs[bin_idx], 5),
+                crate::pyfmt::g(fixed_bkg, 5),
+                crate::pyfmt::g(net, 5),
+            ));
+        }
+    }
+
     let mut parametric_cells: Vec<usize> = base_cells.iter().map(|&(_, c)| c).collect();
     for tc in &resolved_targets {
         parametric_cells.extend(tc.iter().map(|&(_, c)| c));
@@ -930,6 +1031,7 @@ pub fn apply_transfer_factors(
         bin_params,
         extra_params: extra_names,
         linked_cells,
+        warnings,
     })
 }
 
@@ -963,6 +1065,25 @@ pub fn apply_abcd(model: &mut Model, spec: &AbcdSpec) -> Result<TransferSummary,
             crd_cells.len()
         ));
     }
+
+    // `VAL-08`: enforce pairwise disjoint cell sets across all 4 ABCD regions.
+    let mut seen_cells: HashMap<usize, &'static str> = HashMap::new();
+    for (region_name, cells) in [
+        ("sr", &sr_cells),
+        ("cr_num1", &cr1_cells),
+        ("cr_num2", &cr2_cells),
+        ("cr_denom", &crd_cells),
+    ] {
+        for &(b_idx, c_idx) in cells {
+            if let Some(prev) = seen_cells.insert(c_idx, region_name) {
+                return Err(format!(
+                    "apply_abcd: regions '{prev}' and '{region_name}' overlap on bin '{}' (process '{}'); all 4 ABCD regions must be disjoint",
+                    model.bins[b_idx], spec.process
+                ));
+            }
+        }
+    }
+
     if !spec.kappa_exprs.is_empty()
         && spec.kappa_exprs.len() != 1
         && spec.kappa_exprs.len() != n_bins
@@ -971,6 +1092,40 @@ pub fn apply_abcd(model: &mut Model, spec: &AbcdSpec) -> Result<TransferSummary,
             "apply_abcd: kappa_exprs length {} must be 0, 1, or {n_bins}",
             spec.kappa_exprs.len()
         ));
+    }
+
+    // `VAL-07`: pre-fit low-count diagnostics on control regions (data minus fixed non-ABCD backgrounds).
+    let fixed_other_bkg = |b_idx: usize, abcd_cell: usize| -> f64 {
+        (0..model.cells.len())
+            .filter(|&c| model.cell_bin[c] == b_idx && c != abcd_cell && !model.is_signal[c])
+            .map(|c| nom_yields[c])
+            .sum()
+    };
+    let mut warnings = Vec::new();
+    for k in 0..n_bins {
+        for (role, &(b_idx, c_idx)) in [
+            ("cr_denom", &crd_cells[k]),
+            ("cr_num1", &cr1_cells[k]),
+            ("cr_num2", &cr2_cells[k]),
+        ] {
+            let obs = model.n_obs[b_idx];
+            let fixed_bkg = fixed_other_bkg(b_idx, c_idx);
+            let net = obs - fixed_bkg;
+            if net <= 0.0 {
+                let extra = if role == "cr_denom" {
+                    "denominator yield may hit min_yield floor (degenerate B*C/A)"
+                } else {
+                    "numerator CR is empty/depleted; expect boundary solution requiring one-sided errors"
+                };
+                warnings.push(format!(
+                    "abcd bin {k} ({role} '{}'): observed ({}) minus fixed backgrounds ({}) <= 0 ({}); {extra}",
+                    model.bins[b_idx],
+                    crate::pyfmt::g(obs, 5),
+                    crate::pyfmt::g(fixed_bkg, 5),
+                    crate::pyfmt::g(net, 5),
+                ));
+            }
+        }
     }
 
     let helpers = HashMap::new();
@@ -1031,6 +1186,7 @@ pub fn apply_abcd(model: &mut Model, spec: &AbcdSpec) -> Result<TransferSummary,
         bin_params,
         extra_params: extra_names,
         linked_cells,
+        warnings,
     })
 }
 
@@ -1042,6 +1198,123 @@ pub fn build_abcd_model(
     let mut out = model.clone();
     let summary = apply_abcd(&mut out, spec)?;
     Ok((out, summary))
+}
+
+/// Inspect an ABCD [`FitResult`] for low-count boundary degeneracy (`VAL-07`), updating
+/// `fit_res.converged`, `fit_res.message`, and `fit_res.warnings` in place.
+///
+/// Specifically distinguishes:
+/// - **Denominator floor degeneracy** (`<prefix>_crd_bin_k` pinned at `spec.min_yield`): the
+///   `B * C / A` transfer formula sits on its artificial denominator floor, yielding an indefinite
+///   Hessian and bogus `±0.0` errors -> marks `fit_res.converged = false`.
+/// - **Empty/depleted numerator CR** (`<prefix>_cr1_bin_k` or `cr2` at `spec.min_yield` while all
+///   denominators stay strictly interior): emits a clear warning recommending one-sided profile
+///   bounds, and marks `fit_res.converged = false` if the Hessian is indefinite or non-finite.
+pub fn diagnose_abcd_fit(
+    spec: &AbcdSpec,
+    summary: &TransferSummary,
+    fit_res: &mut FitResult,
+) -> AbcdFitDiagnostics {
+    let floor_tol = spec.min_yield * (1.0 + 1e-3) + 1e-12;
+    let mut denom_at_floor = Vec::new();
+    let mut numerator_at_floor = Vec::new();
+
+    for k in 0..summary.n_bins {
+        let p_crd = format!("{}_crd_bin_{k}", spec.param_prefix);
+        let p_cr1 = format!("{}_cr1_bin_{k}", spec.param_prefix);
+        let p_cr2 = format!("{}_cr2_bin_{k}", spec.param_prefix);
+        for (i, name) in fit_res.names.iter().enumerate() {
+            let val = fit_res.values[i];
+            if *name == p_crd && val <= floor_tol {
+                denom_at_floor.push(name.clone());
+            } else if (*name == p_cr1 || *name == p_cr2) && val <= floor_tol {
+                numerator_at_floor.push(name.clone());
+            }
+        }
+    }
+
+    let min_hessian_eigenvalue = fit_res.eigenvalues.first().copied();
+    let indefinite_hessian = min_hessian_eigenvalue
+        .is_some_and(|e| !e.is_finite() || e <= 0.0)
+        || fit_res.errors.iter().any(|e| !e.is_finite());
+
+    let degenerate_denominator = !denom_at_floor.is_empty();
+    let empty_numerator_cr = !degenerate_denominator && !numerator_at_floor.is_empty();
+    let mut warnings = summary.warnings.clone();
+
+    if degenerate_denominator {
+        let eig_txt = min_hessian_eigenvalue
+            .map(|e| format!(", smallest Hessian eigenvalue = {:.3e}", e))
+            .unwrap_or_default();
+        let msg = format!(
+            "degenerate ABCD denominator at min_yield floor ({}; min_yield = {:.3e}{eig_txt}): B*C/A denominator is unconstrained/degenerate",
+            denom_at_floor.join(", "),
+            spec.min_yield,
+        );
+        fit_res.converged = false;
+        fit_res.message = msg.clone();
+        fit_res.warnings.push(msg.clone());
+        warnings.push(msg);
+    } else if empty_numerator_cr {
+        let eig_txt = min_hessian_eigenvalue
+            .map(|e| format!(" (smallest Hessian eigenvalue = {:.3e})", e))
+            .unwrap_or_default();
+        let msg = format!(
+            "empty/depleted ABCD numerator CR at min_yield floor ({}){eig_txt}: symmetric Hesse errors are unreliable at the boundary; use profile-likelihood one-sided intervals",
+            numerator_at_floor.join(", "),
+        );
+        if indefinite_hessian {
+            fit_res.converged = false;
+            fit_res.message = format!(
+                "ABCD fit boundary with indefinite Hessian ({}): {msg}",
+                fit_res.message
+            );
+        }
+        fit_res.warnings.push(msg.clone());
+        warnings.push(msg);
+    } else if indefinite_hessian {
+        let eig_txt = min_hessian_eigenvalue
+            .map(|e| format!("{:.3e}", e))
+            .unwrap_or_else(|| "NaN".into());
+        let msg = format!(
+            "ABCD fit Hessian is indefinite or non-finite (smallest eigenvalue = {eig_txt}); symmetric errors are unreliable"
+        );
+        fit_res.converged = false;
+        fit_res.message = msg.clone();
+        fit_res.warnings.push(msg.clone());
+        warnings.push(msg);
+    }
+
+    AbcdFitDiagnostics {
+        denom_at_floor,
+        numerator_at_floor,
+        degenerate_denominator,
+        empty_numerator_cr,
+        indefinite_hessian,
+        min_hessian_eigenvalue,
+        warnings,
+    }
+}
+
+/// Wire a 4-region ABCD model, run the maximum-likelihood fit, and apply post-fit degeneracy
+/// diagnostics ([`diagnose_abcd_fit`], `VAL-07`).
+pub fn fit_abcd(
+    model: &Model,
+    spec: &AbcdSpec,
+    log: &dyn Fn(&str),
+) -> Result<AbcdFitResult, String> {
+    let (wired, summary) = build_abcd_model(model, spec)?;
+    for w in &summary.warnings {
+        log(&format!("warning: {w}"));
+    }
+    let mut fit_res = fit(&wired, &[], None, log)?;
+    let diagnostics = diagnose_abcd_fit(spec, &summary, &mut fit_res);
+    Ok(AbcdFitResult {
+        model: wired,
+        summary,
+        fit: fit_res,
+        diagnostics,
+    })
 }
 
 // ---------------------------------------------------------------------------

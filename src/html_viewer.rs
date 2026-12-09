@@ -77,24 +77,73 @@ pub fn escape_json_for_script(value: &Value) -> String {
     out
 }
 
-/// Strip any `<script ...>...</script>` blocks (case-insensitive) from an externally supplied
-/// raw SVG string before embedding it in a dashboard card.
-fn sanitize_embedded_svg(svg: &str) -> String {
-    let lower = svg.to_ascii_lowercase();
-    let mut out = String::with_capacity(svg.len());
+/// Strip a paired HTML/SVG element (`<tag ...>...</tag>`, case-insensitive) from `input`.
+fn strip_tag_block(input: &str, tag: &str) -> String {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
     let mut cursor = 0usize;
-    while cursor < svg.len() {
-        let Some(rel_start) = lower[cursor..].find("<script") else {
-            out.push_str(&svg[cursor..]);
+    while cursor < input.len() {
+        let Some(rel_start) = lower[cursor..].find(&open) else {
+            out.push_str(&input[cursor..]);
             break;
         };
         let start = cursor + rel_start;
-        out.push_str(&svg[cursor..start]);
-        if let Some(rel_end) = lower[start..].find("</script>") {
-            cursor = start + rel_end + "</script>".len();
+        out.push_str(&input[cursor..start]);
+        if let Some(rel_end) = lower[start..].find(&close) {
+            cursor = start + rel_end + close.len();
         } else {
-            // Unclosed <script tag: drop the remainder safely.
+            // Unclosed tag: drop the remainder safely.
             break;
+        }
+    }
+    out
+}
+
+/// Strip dangerous active-content elements (`<script>`, `<foreignObject>`), inline event handler
+/// attributes (`on*=`), and `javascript:` URIs from an externally supplied SVG string (`VAL-22`).
+fn sanitize_embedded_svg(svg: &str) -> String {
+    let stripped = strip_tag_block(&strip_tag_block(svg, "script"), "foreignobject");
+    let re_event = regex::Regex::new(
+        r#"[ \t\r\n]+[oO][nN][a-zA-Z]+[ \t\r\n]*=[ \t\r\n]*(?:"[^"]*"|'[^']*'|[^ \t\r\n>]+)"#,
+    )
+    .expect("valid event-handler regex");
+    let no_events = re_event.replace_all(&stripped, "");
+    let re_js_uri = regex::Regex::new(
+        r#"(?:[xX][lL][iI][nN][kK]:)?[hH][rR][eE][fF][ \t\r\n]*=[ \t\r\n]*(?:"[ \t\r\n]*[jJ][aA][vV][aA][sS][cC][rR][iI][pP][tT]:[^"]*"|'[ \t\r\n]*[jJ][aA][vV][aA][sS][cC][rR][iI][pP][tT]:[^']*')"#,
+    )
+    .expect("valid javascript-URI regex");
+    let cleaned = re_js_uri.replace_all(&no_events, "").into_owned();
+    let trimmed = cleaned.trim();
+    if trimmed.to_ascii_lowercase().starts_with("<svg") && !trimmed.contains("xmlns=") {
+        if let Some(rest) = trimmed.get(4..) {
+            return format!(r#"<svg xmlns="http://www.w3.org/2000/svg"{rest}"#);
+        }
+    }
+    cleaned
+}
+
+/// Zero-dependency RFC 4648 base64 encoder for embedding sanitized SVGs inside `<img src="data:...">`.
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
         }
     }
     out
@@ -1264,7 +1313,7 @@ tbody tr:hover { background: var(--accent-soft); }
   max-width: 360px;
 }
 .svg-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; }
-.svg-card svg { width: 100%; height: auto; display: block; }
+.svg-card svg, .svg-card img { width: 100%; height: auto; display: block; }
 .slider-group { display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; }
 .slider-group input[type="range"] { width: 140px; }
 .note-list { margin: 0; padding-left: 18px; }
@@ -1892,14 +1941,16 @@ pub fn render_analysis_report_html(report: &HtmlAnalysisReport) -> String {
     });
     let json_script = escape_json_for_script(&root_payload);
 
-    // Pre-render embedded raw SVG plot cards safely on the Rust side.
+    // Pre-render embedded SVG plot cards safely as base64 data-URI `<img>` tags (`VAL-22`) so
+    // browsers can never execute script, event handlers, `<foreignObject>`, or `javascript:` URIs.
     let mut svg_cards_html = String::new();
     for plot in &report.svg_plots {
         let pt = escape_html(&plot.title);
         let safe_svg = sanitize_embedded_svg(&plot.svg);
+        let b64 = base64_encode(safe_svg.as_bytes());
         let _ = write!(
             svg_cards_html,
-            r#"<div class="card svg-card"><h2>{pt}</h2><div>{safe_svg}</div>"#
+            r#"<div class="card svg-card"><h2>{pt}</h2><div><img src="data:image/svg+xml;base64,{b64}" alt="{pt}"/></div>"#
         );
         if let Some(cap) = &plot.caption {
             let _ = write!(

@@ -28,8 +28,12 @@ use crate::roots::brentq;
 
 /// $1\sigma$ (68.27% CL) threshold in $2\Delta\mathrm{NLL}$ for 1 degree of freedom.
 pub const LEVEL_1SIGMA: f64 = 1.0;
-/// $2\sigma$ (95.00% CL) threshold in $2\Delta\mathrm{NLL}$ for 1 degree of freedom ($F^{-1}_{\chi^2_1}(0.95)$).
-pub const LEVEL_2SIGMA: f64 = 3.841_458_820_694_124;
+/// 95% CL threshold in $2\Delta\mathrm{NLL}$ for 1 degree of freedom ($F^{-1}_{\chi^2_1}(0.95) \approx 3.8415$).
+pub const LEVEL_95: f64 = 3.841_458_820_694_124;
+/// Legacy SemVer-compatible alias for [`LEVEL_95`] ($F^{-1}_{\chi^2_1}(0.95) \approx 3.8415$,
+/// i.e. 95.00% CL rather than $2\sigma = 4.0$). Prefer [`LEVEL_95`] in new code (`VAL-20`).
+#[doc(alias = "LEVEL_95")]
+pub const LEVEL_2SIGMA: f64 = LEVEL_95;
 
 /// Default line color palette for primary + overlay/breakdown curves.
 const CURVE_COLORS: [&str; 8] = [
@@ -204,8 +208,10 @@ impl LevelInterval {
     }
 }
 
-/// Interpolated minimum and $1\sigma$/$2\sigma$ intervals for one scan curve.
+/// Interpolated minimum and 68% CL ($1\sigma$) / 95% CL intervals for one scan curve, including
+/// any disjoint secondary allowed regions (`VAL-11`, `VAL-20`).
 #[derive(Debug, Clone, PartialEq)]
+#[allow(deprecated)]
 pub struct ScanSummary {
     /// Curve legend label.
     pub label: String,
@@ -217,10 +223,17 @@ pub struct ScanSummary {
     pub x_min: f64,
     /// Right boundary of the cleaned scan.
     pub x_max: f64,
-    /// $1\sigma$ ($2\Delta\mathrm{NLL} = 1$) interval.
+    /// Primary 68% CL ($1\sigma$, $2\Delta\mathrm{NLL} = 1$) interval containing `best_x`.
     pub ci_1sigma: LevelInterval,
-    /// $2\sigma$ ($2\Delta\mathrm{NLL} = 3.8415$) interval.
+    /// Primary 95% CL ($2\Delta\mathrm{NLL} = 3.8415$) interval containing `best_x`.
+    pub ci_95: LevelInterval,
+    /// Deprecated SemVer-compatible alias for [`ci_95`](Self::ci_95) (`VAL-20`).
+    #[deprecated(note = "use `ci_95` (95% CL at 2*DeltaNLL = 3.8415, not 2 sigma = 4.0)")]
     pub ci_2sigma: LevelInterval,
+    /// Additional disjoint 68% CL ($2\Delta\mathrm{NLL} \le 1$) allowed intervals not containing `best_x` (`VAL-11`).
+    pub secondary_1sigma: Vec<LevelInterval>,
+    /// Additional disjoint 95% CL ($2\Delta\mathrm{NLL} \le 3.8415$) allowed intervals not containing `best_x` (`VAL-11`).
+    pub secondary_95: Vec<LevelInterval>,
 }
 
 impl ScanSummary {
@@ -231,13 +244,44 @@ impl ScanSummary {
     }
 
     /// Human-readable 95% CL summary string with explicit `< edge` / `> edge` unbounded annotations.
+    pub fn format_95(&self, poi: &str) -> String {
+        format_interval_text(poi, self.best_x, &self.ci_95)
+    }
+
+    /// Deprecated alias for [`format_95`](Self::format_95) (`VAL-20`).
+    #[deprecated(note = "use `format_95` (95% CL at 2*DeltaNLL = 3.8415)")]
     pub fn format_2sigma(&self, poi: &str) -> String {
-        format_interval_text(poi, self.best_x, &self.ci_2sigma)
+        self.format_95(poi)
     }
 
     /// Mathtext-formatted 68% CL annotation line for `Canvas::text`.
     pub fn format_1sigma_math(&self, poi: &str) -> String {
         format_interval_math(poi, self.best_x, &self.ci_1sigma)
+    }
+
+    /// All 68% CL allowed intervals (primary plus any disjoint secondary intervals), sorted left-to-right.
+    pub fn all_1sigma_intervals(&self) -> Vec<LevelInterval> {
+        let mut all = Vec::with_capacity(1 + self.secondary_1sigma.len());
+        all.push(self.ci_1sigma);
+        all.extend(self.secondary_1sigma.iter().copied());
+        all.sort_by(|a, b| interval_left_key(a).total_cmp(&interval_left_key(b)));
+        all
+    }
+
+    /// All 95% CL allowed intervals (primary plus any disjoint secondary intervals), sorted left-to-right.
+    pub fn all_95_intervals(&self) -> Vec<LevelInterval> {
+        let mut all = Vec::with_capacity(1 + self.secondary_95.len());
+        all.push(self.ci_95);
+        all.extend(self.secondary_95.iter().copied());
+        all.sort_by(|a, b| interval_left_key(a).total_cmp(&interval_left_key(b)));
+        all
+    }
+}
+
+fn interval_left_key(iv: &LevelInterval) -> f64 {
+    match iv.lo {
+        Crossing::Crossed(x) => x,
+        Crossing::Unbounded { edge, .. } => edge,
     }
 }
 
@@ -398,8 +442,18 @@ pub fn plot_scan(
     let primary = &summaries[0];
     let mut annotations = vec![primary.format_1sigma(&opts.poi)];
     let mut math_lines = vec![primary.format_1sigma_math(&opts.poi)];
-    if !primary.ci_2sigma.lo.is_crossed() || !primary.ci_2sigma.hi.is_crossed() {
-        annotations.push(format!("95% CL: {}", primary.format_2sigma(&opts.poi)));
+    if !primary.secondary_1sigma.is_empty() {
+        let other = format_secondary_intervals(&primary.secondary_1sigma);
+        annotations.push(format!("68% CL (other): {other}"));
+        math_lines.push(format!("68% CL other: {other}"));
+    }
+    if !primary.ci_95.lo.is_crossed() || !primary.ci_95.hi.is_crossed() {
+        annotations.push(format!("95% CL: {}", primary.format_95(&opts.poi)));
+    }
+    if !primary.secondary_95.is_empty() {
+        let other = format_secondary_intervals(&primary.secondary_95);
+        annotations.push(format!("95% CL (other): {other}"));
+        math_lines.push(format!("95% CL other: {other}"));
     }
     if !breakdown.is_empty() {
         let (plain_bd, math_bd) = format_breakdown(&breakdown);
@@ -432,10 +486,9 @@ pub fn plot_scan(
         &Stroke::dotted("#cccccc", 0.7),
     );
 
-    // Horizontal 1-sigma (68% CL) and 2-sigma (95% CL) reference lines.
+    // Horizontal 68% CL (1-sigma, 1.0) and 95% CL (3.8415) reference lines (`VAL-20`).
     let ref_stroke = Stroke::dashed("#666666", 1.1, &[4.0, 3.0]);
-    for (level, label) in [(LEVEL_1SIGMA, r"68% CL ($1\sigma$)"), (LEVEL_2SIGMA, r"95% CL ($2\sigma$)")]
-    {
+    for (level, label) in [(LEVEL_1SIGMA, r"68% CL ($1\sigma$)"), (LEVEL_95, "95% CL")] {
         if level < y_hi {
             let py = ax.py(level);
             c.line((ax.left, py), (ax.right(), py), &ref_stroke);
@@ -451,12 +504,26 @@ pub fn plot_scan(
         }
     }
 
-    // Subtle vertical drop-lines for primary curve's valid 1-sigma crossings (and best-fit marker).
+    // Subtle vertical drop-lines for primary and secondary 68% CL crossings (`VAL-11`).
     let drop_stroke = Stroke::dotted("#888888", 1.0);
-    for crossing in [primary.ci_1sigma.lo, primary.ci_1sigma.hi] {
-        if let Crossing::Crossed(xc) = crossing {
-            if xc >= x_lo && xc <= x_hi {
-                c.line(ax.p(xc, 0.0), ax.p(xc, LEVEL_1SIGMA), &drop_stroke);
+    for iv in std::iter::once(&primary.ci_1sigma).chain(&primary.secondary_1sigma) {
+        for crossing in [iv.lo, iv.hi] {
+            if let Crossing::Crossed(xc) = crossing {
+                if xc >= x_lo && xc <= x_hi && LEVEL_1SIGMA <= y_hi {
+                    c.line(ax.p(xc, 0.0), ax.p(xc, LEVEL_1SIGMA), &drop_stroke);
+                }
+            }
+        }
+    }
+    if !primary.secondary_95.is_empty() && LEVEL_95 <= y_hi {
+        let drop95 = Stroke::dotted("#aaaaaa", 0.9);
+        for iv in &primary.secondary_95 {
+            for crossing in [iv.lo, iv.hi] {
+                if let Crossing::Crossed(xc) = crossing {
+                    if xc >= x_lo && xc <= x_hi {
+                        c.line(ax.p(xc, 0.0), ax.p(xc, LEVEL_95), &drop95);
+                    }
+                }
             }
         }
     }
@@ -519,7 +586,9 @@ pub fn plot_scan(
 
     // CMS & luminosity headers.
     let cms = opts.cms_label.as_deref().unwrap_or(CMS_TEXT);
-    c.text(ax.left, ax.top - pt(7.0), cms, &TextStyle::new(15.0));
+    if !cms.is_empty() {
+        c.text(ax.left, ax.top - pt(7.0), cms, &TextStyle::new(15.0));
+    }
     if let Some(lumi) = &opts.lumi {
         c.text(
             ax.right(),
@@ -885,6 +954,7 @@ fn solve_tridiagonal(lower: &[f64], diag: &[f64], upper: &[f64], rhs: &[f64]) ->
     x.iter().all(|v| v.is_finite()).then_some(x)
 }
 
+#[allow(deprecated)]
 fn summarize_curve(
     label: &str,
     pts: &[(f64, f64)],
@@ -896,8 +966,8 @@ fn summarize_curve(
     let x_min = pts[0].0;
     let x_max = pts[pts.len() - 1].0;
 
-    let ci_1sigma = find_interval(pts, interp, best_x, shift, LEVEL_1SIGMA);
-    let ci_2sigma = find_interval(pts, interp, best_x, shift, LEVEL_2SIGMA);
+    let (ci_1sigma, secondary_1sigma) = find_all_intervals(pts, interp, best_x, shift, LEVEL_1SIGMA);
+    let (ci_95, secondary_95) = find_all_intervals(pts, interp, best_x, shift, LEVEL_95);
 
     ScanSummary {
         label: label.to_string(),
@@ -906,91 +976,173 @@ fn summarize_curve(
         x_min,
         x_max,
         ci_1sigma,
-        ci_2sigma,
+        ci_95,
+        ci_2sigma: ci_95,
+        secondary_1sigma,
+        secondary_95,
     }
 }
 
-fn find_interval(
+/// Scan the full domain `[x_min, x_max]` for ALL maximal connected allowed intervals where
+/// `interp(x) - shift <= level` (`VAL-11`). Returns `(primary, secondary)` where `primary`
+/// contains `best_x` and `secondary` holds all other disjoint allowed regions in ascending order.
+fn find_all_intervals(
     pts: &[(f64, f64)],
     interp: &Interpolator,
     best_x: f64,
     shift: f64,
     level: f64,
-) -> LevelInterval {
-    let lo = find_side_crossing(pts, interp, best_x, shift, level, false);
-    let hi = find_side_crossing(pts, interp, best_x, shift, level, true);
-    LevelInterval { level, lo, hi }
-}
-
-/// Walk outward from `best_x` to the left (`upper = false`) or right (`upper = true`) to find the first crossing of
-/// `interp(x) - shift == level`. Never fabricates a crossing at the scan edge when the curve stays below `level`.
-fn find_side_crossing(
-    pts: &[(f64, f64)],
-    interp: &Interpolator,
-    best_x: f64,
-    shift: f64,
-    level: f64,
-    upper: bool,
-) -> Crossing {
-    let edge = if upper { pts[pts.len() - 1].0 } else { pts[0].0 };
+) -> (LevelInterval, Vec<LevelInterval>) {
+    let x_min = pts[0].0;
+    let x_max = pts[pts.len() - 1].0;
     let eval_rel = |x: f64| interp.eval(x) - shift;
-    let y_edge = eval_rel(edge);
+    let eval_f = |x: f64| eval_rel(x) - level;
 
-    // Build an outward-ordered dense probe sequence from best_x to edge.
-    let mut xs = vec![best_x];
-    const SUB: usize = 12;
-    if upper {
-        for seg in 0..pts.len() - 1 {
-            let (a, b) = (pts[seg].0, pts[seg + 1].0);
-            if b <= best_x {
-                continue;
-            }
-            let start = a.max(best_x);
-            for s in 1..=SUB {
-                let x = start + (b - start) * (s as f64 / SUB as f64);
-                xs.push(x);
-            }
+    // Dense monotone probe sequence spanning the full domain, always including `best_x`.
+    const SUB: usize = 16;
+    let mut xs = Vec::with_capacity((pts.len() - 1) * SUB + 2);
+    xs.push(x_min);
+    for seg in 0..pts.len() - 1 {
+        let (a, b) = (pts[seg].0, pts[seg + 1].0);
+        for s in 1..=SUB {
+            xs.push(a + (b - a) * (s as f64 / SUB as f64));
         }
+    }
+    if best_x >= x_min && best_x <= x_max {
+        xs.push(best_x);
+    }
+    xs.sort_by(|a, b| a.total_cmp(b));
+    let mut probes: Vec<f64> = Vec::with_capacity(xs.len());
+    for x in xs {
+        if probes
+            .last()
+            .is_none_or(|&prev| (x - prev).abs() > 1e-13 * prev.abs().max(1.0))
+        {
+            probes.push(x);
+        }
+    }
+
+    let solve_root = |x0: f64, f0: f64, x1: f64, f1: f64| -> f64 {
+        let (a, b) = (x0.min(x1), x0.max(x1));
+        let mut f = |x: f64| eval_rel(x) - level;
+        brentq(&mut f, a, b, 1e-9, 1e-9, 100).unwrap_or_else(|_| {
+            let denom = f1 - f0;
+            if denom.abs() > 1e-15 {
+                (x0 + (x1 - x0) * (-f0 / denom)).clamp(a, b)
+            } else {
+                0.5 * (a + b)
+            }
+        })
+    };
+
+    let mut intervals: Vec<LevelInterval> = Vec::new();
+    let mut prev_x = probes[0];
+    let mut prev_f = eval_f(prev_x);
+    let mut open_lo: Option<Crossing> = if prev_f < 0.0 {
+        Some(Crossing::Unbounded {
+            edge: x_min,
+            y_at_edge: eval_rel(x_min),
+        })
+    } else if prev_f == 0.0 {
+        Some(Crossing::Crossed(x_min))
     } else {
-        for seg in (0..pts.len() - 1).rev() {
-            let (a, b) = (pts[seg].0, pts[seg + 1].0);
-            if a >= best_x {
-                continue;
-            }
-            let start = b.min(best_x);
-            for s in 1..=SUB {
-                let x = start - (start - a) * (s as f64 / SUB as f64);
-                xs.push(x);
-            }
-        }
-    }
+        None
+    };
 
-    let mut prev_x = xs[0];
-    let mut prev_f = eval_rel(prev_x) - level;
-    if prev_f >= 0.0 {
-        // Curve already at or above level right at the minimum (degenerate shifted scan).
-        return Crossing::Crossed(prev_x);
-    }
-
-    for &cur_x in xs.iter().skip(1) {
-        let cur_f = eval_rel(cur_x) - level;
-        if cur_f >= 0.0 {
-            let (a, b) = (prev_x.min(cur_x), prev_x.max(cur_x));
-            let mut f = |x: f64| eval_rel(x) - level;
-            let root = brentq(&mut f, a, b, 1e-9, 1e-9, 100).unwrap_or_else(|_| {
-                let denom = (cur_f - prev_f).abs().max(1e-15);
-                prev_x + (cur_x - prev_x) * (-prev_f / denom)
-            });
-            return Crossing::Crossed(root);
+    for &cur_x in probes.iter().skip(1) {
+        let cur_f = eval_f(cur_x);
+        match open_lo {
+            None => {
+                if cur_f <= 0.0 {
+                    let root = if cur_f == 0.0 {
+                        cur_x
+                    } else {
+                        solve_root(prev_x, prev_f, cur_x, cur_f)
+                    };
+                    open_lo = Some(Crossing::Crossed(root));
+                }
+            }
+            Some(lo) => {
+                if cur_f > 0.0 {
+                    let root = if prev_f == 0.0 {
+                        prev_x
+                    } else {
+                        solve_root(prev_x, prev_f, cur_x, cur_f)
+                    };
+                    intervals.push(LevelInterval {
+                        level,
+                        lo,
+                        hi: Crossing::Crossed(root),
+                    });
+                    open_lo = None;
+                }
+            }
         }
         prev_x = cur_x;
         prev_f = cur_f;
     }
 
-    Crossing::Unbounded {
-        edge,
-        y_at_edge: y_edge,
+    if let Some(lo) = open_lo {
+        let hi = if prev_f < 0.0 {
+            Crossing::Unbounded {
+                edge: x_max,
+                y_at_edge: eval_rel(x_max),
+            }
+        } else {
+            Crossing::Crossed(x_max)
+        };
+        intervals.push(LevelInterval { level, lo, hi });
     }
+
+    if intervals.is_empty() {
+        // Curve never dipped below `level` (e.g. degenerate shifted scan with `rezero_minimum = false`).
+        return (
+            LevelInterval {
+                level,
+                lo: Crossing::Crossed(best_x),
+                hi: Crossing::Crossed(best_x),
+            },
+            Vec::new(),
+        );
+    }
+
+    // Select the interval containing `best_x` as primary (or closest to `best_x` if numerical tie).
+    let tol = 1e-8 * (x_max - x_min).max(1.0);
+    let primary_idx = intervals
+        .iter()
+        .position(|iv| {
+            let lo_ok = match iv.lo {
+                Crossing::Crossed(a) => best_x >= a - tol,
+                Crossing::Unbounded { .. } => true,
+            };
+            let hi_ok = match iv.hi {
+                Crossing::Crossed(b) => best_x <= b + tol,
+                Crossing::Unbounded { .. } => true,
+            };
+            lo_ok && hi_ok
+        })
+        .unwrap_or(0);
+
+    let primary = intervals.remove(primary_idx);
+    (primary, intervals)
+}
+
+fn format_secondary_intervals(intervals: &[LevelInterval]) -> String {
+    intervals
+        .iter()
+        .map(|iv| {
+            let lo = match iv.lo {
+                Crossing::Crossed(a) => format!("[{}", g(a, 4)),
+                Crossing::Unbounded { edge, .. } => format!("(< edge {}", g(edge, 3)),
+            };
+            let hi = match iv.hi {
+                Crossing::Crossed(b) => format!("{}]", g(b, 4)),
+                Crossing::Unbounded { edge, .. } => format!("> edge {})", g(edge, 3)),
+            };
+            format!("{lo}, {hi}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn compute_breakdown(

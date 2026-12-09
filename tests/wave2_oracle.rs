@@ -1072,7 +1072,9 @@ reco autoMCStats 0 0 1
     let scan = scan_regularization(&model, &unreg_cfg, &deltas, &quiet).unwrap();
     assert_eq!(scan.points.len(), deltas.len());
     assert!(scan.min_mean_global_corr < scan.unregularized.mean_global_corr);
-    assert!(scan.l_curve_corner_delta.is_some());
+    // Square 4-reco x 4-truth card has unregularized data_deviance ≈ 0, so no positive L-curve corner (`VAL-03`).
+    assert!(scan.l_curve_corner_delta.is_none());
+    assert!(scan.warnings.iter().any(|w| w.contains("deviance")));
     // Monotonic L-curve trade-off: as delta increases (tau decreases), data_deviance decreases and reg_norm_sq increases
     assert!(scan.points.first().unwrap().data_deviance > scan.points.last().unwrap().data_deviance);
     assert!(scan.points.first().unwrap().reg_norm_sq < scan.points.last().unwrap().reg_norm_sq);

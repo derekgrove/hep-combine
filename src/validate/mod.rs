@@ -302,6 +302,14 @@ pub struct Report {
     pub shape_card: bool,
 }
 
+fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
+    panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_string()))
+        .unwrap_or_else(|| "unknown panic".to_string())
+}
+
 /// Validate the card at `card_path`. Never fails: an unreadable card is a finding.
 pub fn validate(card_path: &str, options: &Options) -> Report {
     let mut findings = Vec::new();
@@ -313,15 +321,71 @@ pub fn validate(card_path: &str, options: &Options) -> Report {
         }
     };
     let mut files = hists::Files::default();
-    let card = structure::read(card_path, &text, options, &mut files, &mut findings);
-    let ch = official::read(card_path, &text, &options.mass, &mut files);
-    findings.extend(ch.stops.iter().cloned());
-    findings.extend(ch.notes.iter().cloned());
-    findings.extend(official::checks(&ch, options));
-    model_checks::run(card_path, &card, &mut files, options, &mut findings);
+
+    // `VAL-02` / `VAL-23`: guard every validation pass with `catch_unwind` so malformed or
+    // adversarial cards never crash `validate()` and instead surface a structured finding.
+    let card = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut local = Vec::new();
+        let c = structure::read(card_path, &text, options, &mut files, &mut local);
+        (c, local)
+    })) {
+        Ok((c, local)) => {
+            findings.extend(local);
+            c
+        }
+        Err(panic) => {
+            let what = panic_message(panic);
+            findings.push(Finding::new(
+                "unreadableCard",
+                Severity::Error,
+                format!("internal error parsing structure of {card_path} ({what}); please report it"),
+            ));
+            structure::Card::default()
+        }
+    };
+
+    let shape_card = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ch = official::read(card_path, &text, &options.mass, &mut files);
+        let mut local = Vec::new();
+        local.extend(ch.stops.iter().cloned());
+        local.extend(ch.notes.iter().cloned());
+        local.extend(official::checks(&ch, options));
+        (ch.is_shape_card(), local)
+    })) {
+        Ok((is_shape, local)) => {
+            findings.extend(local);
+            is_shape
+        }
+        Err(panic) => {
+            let what = panic_message(panic);
+            findings.push(Finding::new(
+                "officialToolStops",
+                Severity::Warning,
+                format!("internal error running official validation layer on {card_path} ({what}); please report it"),
+            ));
+            false
+        }
+    };
+
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut local = Vec::new();
+        model_checks::run(card_path, &card, &mut files, options, &mut local);
+        local
+    })) {
+        Ok(local) => findings.extend(local),
+        Err(panic) => {
+            let what = panic_message(panic);
+            findings.push(Finding::new(
+                "modelNotBuilt",
+                Severity::Warning,
+                format!("internal error running model checks on {card_path} ({what}); please report it"),
+            ));
+        }
+    }
+
     let order = |f: &Finding| RULES.iter().position(|r| r.code == f.rule).unwrap_or(RULES.len());
     findings.sort_by_key(order); // stable: each rule's findings keep the order they were found in
-    Report { card: card_path.into(), options: options.clone(), findings, shape_card: ch.is_shape_card() }
+    Report { card: card_path.into(), options: options.clone(), findings, shape_card }
 }
 
 impl Report {

@@ -162,6 +162,9 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
         // Combine does not strip comments in the header; hep-combine and this pass do
         let (stripped, had_comment) = strip_comment(raw);
         let words = if had_comment { split(stripped, python_space) } else { words };
+        if words.is_empty() {
+            continue;
+        }
         if header && had_comment {
             match key {
                 // parseCard reads only f[1] of these
@@ -343,8 +346,9 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
         if card.observation.is_empty() {
             out.findings.push(Finding::new("notSupportedByHepCombine", Severity::Info, "the card has no observation line: Combine accepts that (toys or Asimov only); hep-combine needs one"));
         } else if card.observation.len() != card.bins.len() {
-            let (l, _) = card.observation_at.clone().unwrap();
-            out.at("columnCount", Severity::Error, l, None, format!("{} observations for {} bins", card.observation.len(), card.bins.len()));
+            if let Some((l, _)) = card.observation_at {
+                out.at("columnCount", Severity::Error, l, None, format!("{} observations for {} bins", card.observation.len(), card.bins.len()));
+            }
         }
     }
     if let Some((at, i)) = imax {
@@ -477,7 +481,7 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
                         "badSyntax",
                         Severity::Error,
                         n,
-                        Some(&words[2]),
+                        words.get(2),
                         format!("discrete {name}: expected '<name> discrete' with no extra arguments"),
                     );
                 }
@@ -704,7 +708,7 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
                     if let Some(Entry::Value(alpha)) = e {
                         let rate = card.cells[k].rate;
                         if (alpha * big_n - rate).abs() > (0.05 * rate.max(1.0)).max(*alpha) && rate != 0.0 {
-                            out.at("badNumber", Severity::Error, n, Some(&numbers[k]), format!("gmN {name}: alpha x N = {} but the rate of ({}, {}) is {}", g(alpha * big_n, 6), card.cells[k].bin, card.cells[k].process, g(rate, 6)));
+                            out.at("badNumber", Severity::Error, n, numbers.get(k), format!("gmN {name}: alpha x N = {} but the rate of ({}, {}) is {}", g(alpha * big_n, 6), card.cells[k].bin, card.cells[k].process, g(rate, 6)));
                         }
                     }
                 }
@@ -873,7 +877,7 @@ fn check_shapes(path: &str, o: &Options, shapes: &[(usize, Vec<Word>)], card: &m
         if words[4].text.contains(':') {
             // a RooWorkspace (or a data frame): what it holds is not read here, but Combine opens the file whatever it
             // holds, and stops when it is not there ("Failed to open file")
-            let (file, _) = names(words, &process, &channel, None, &o.mass).unwrap();
+            let Some((file, _)) = names(words, &process, &channel, None, &o.mass) else { continue };
             let full = shapes_path(&base, &file);
             if !full.exists() && missing_ws_files.insert(full.clone()) {
                 out.findings.push(Finding::new("missingFile", Severity::Error, format!("shapes file {}: it does not exist.{}", full.display(), absolute_hint(&file))).line(shapes[rule].0).columns(words[3].columns()));
@@ -883,14 +887,18 @@ fn check_shapes(path: &str, o: &Options, shapes: &[(usize, Vec<Word>)], card: &m
             }
             continue;
         }
-        let (file, object) = names(words, &process, &channel, None, &o.mass).unwrap();
+        let Some((file, object)) = names(words, &process, &channel, None, &o.mass) else { continue };
         let what = format!("{process} in {channel}");
         let label = |f: Finding| f.channel(&channel).process(&process);
         if let Some(h) = fetch(files, out, rule, &file, &object, &what, &label) {
             card.hists.push(Loaded { channel: channel.clone(), process: process.clone(), nuisance: None, variation: None, object: object.clone(), h: h.clone() });
             match cell {
                 Some(i) => nominal[i] = Some(h),
-                None => data[card.bins.iter().position(|b| *b == channel).unwrap()] = Some(h),
+                None => {
+                    if let Some(j) = card.bins.iter().position(|b| *b == channel) {
+                        data[j] = Some(h);
+                    }
+                }
             }
         }
     }
@@ -943,7 +951,7 @@ fn check_shapes(path: &str, o: &Options, shapes: &[(usize, Vec<Word>)], card: &m
     for (j, b) in card.bins.iter().enumerate() {
         let Some(h) = &data[j] else { continue };
         let norm = h.integral();
-        let obs = card.observation[j];
+        let Some(&obs) = card.observation.get(j) else { continue };
         let bad = (obs == 0.0 && norm > 0.01) || (obs > 0.0 && (norm / obs - 1.0).abs() > 0.005);
         if obs == -1.0 {
             card.observation[j] = norm;
@@ -966,7 +974,7 @@ fn check_shapes(path: &str, o: &Options, shapes: &[(usize, Vec<Word>)], card: &m
             continue;
         }
         for (i, e) in nu.entries.iter().enumerate() {
-            if e.is_none() || card.cells[i].rate == 0.0 {
+            if e.is_none() || card.cells.get(i).is_none_or(|c| c.rate == 0.0) {
                 continue;
             }
             let (channel, process) = (card.cells[i].bin.clone(), card.cells[i].process.clone());
@@ -991,7 +999,7 @@ fn check_shapes(path: &str, o: &Options, shapes: &[(usize, Vec<Word>)], card: &m
             let mut varied: Vec<(&'static str, Option<H>)> = Vec::new();
             for variation in ["Up", "Down"] {
                 let syst = format!("{}{variation}", nu.name);
-                let (file, object) = names(words, &process, &channel, Some(&syst), &o.mass).unwrap();
+                let Some((file, object)) = names(words, &process, &channel, Some(&syst), &o.mass) else { continue };
                 let full = shapes_path(&base, &file);
                 // isShapeSystematic looks at the Up template only: without it shape? is an lnN; with it, Down must exist
                 if optional && variation == "Up" && !matches!(files.get(&full, &object), Fetched::Hist(_)) {
@@ -1007,7 +1015,7 @@ fn check_shapes(path: &str, o: &Options, shapes: &[(usize, Vec<Word>)], card: &m
                 varied.push((variation, h));
             }
             let (channel, process) = (&card.cells[i].bin, &card.cells[i].process);
-            let Some(nom) = &nominal[i] else { continue };
+            let Some(nom) = nominal.get(i).and_then(|o| o.as_ref()) else { continue };
             for (variation, h) in &varied {
                 let Some(h) = h else { continue };
                 if h.class != nom.class {

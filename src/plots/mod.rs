@@ -25,7 +25,7 @@ pub use gof::{plot_gof, GofPlotOptions, GofPlotResult};
 pub use parametric::{plot_parametric_fit, ParametricPlotOptions};
 pub use scan::{
     analyze_scan, plot_scan, BreakdownComponent, Crossing, LevelInterval, LineStyle, ScanCurve,
-    ScanPlotOptions, ScanPlotResult, ScanSummary,
+    ScanPlotOptions, ScanPlotResult, ScanSummary, LEVEL_1SIGMA, LEVEL_95,
 };
 pub use toys::{plot_hypo_test, ToyPlotOptions};
 
@@ -58,6 +58,10 @@ struct Spec {
     generic: bool,
 }
 
+fn is_susy_preset(process: Option<&str>) -> bool {
+    matches!(process, Some("TChiWZ" | "TSlepSlep"))
+}
+
 fn spec(process: &str) -> Spec {
     match process {
         "TChiWZ" => Spec {
@@ -82,14 +86,75 @@ fn spec(process: &str) -> Spec {
             generic: false,
         },
         _ => Spec {
-            x: r"$m_{P}$ [GeV]",
-            y: r"$m_{P} - m_{\tilde{\chi}^{0}_{1}}$ [GeV]",
+            x: r"$m_{1}$ [GeV]",
+            y: r"$m_{2}$ [GeV]",
             lines: &[],
             x_range: None,
             y_range: None,
             generic: true,
         },
     }
+}
+
+/// Configuration for [`limit_map_with_options`] and [`limit_bands_with_options`] (`VAL-13`).
+#[derive(Debug, Clone)]
+pub struct LimitPlotOptions {
+    /// Process preset (`"generic"`, `"TChiWZ"`, `"TSlepSlep"`, or custom label). Defaults to `"generic"`.
+    pub process: String,
+    /// Draw observed limit curve/contour when present (default `true`).
+    pub observed: bool,
+    /// Optional luminosity / energy header (e.g. `"138 fb$^{-1}$ (13 TeV)"`).
+    pub lumi: Option<String>,
+    /// Optional annotation badge inside the plot.
+    pub note: Option<String>,
+    /// Optional CMS header override (`None` = `CMS Preliminary`, `Some("")` = omit header).
+    pub cms_label: Option<String>,
+    /// Optional x-axis label override.
+    pub xlabel: Option<String>,
+    /// Optional y-axis label override.
+    pub ylabel: Option<String>,
+    /// Optional x-axis range override `(lo, hi)`.
+    pub x_range: Option<(f64, f64)>,
+    /// Optional y-axis range override `(lo, hi)`.
+    pub y_range: Option<(f64, f64)>,
+}
+
+impl Default for LimitPlotOptions {
+    fn default() -> Self {
+        LimitPlotOptions {
+            process: "generic".to_string(),
+            observed: true,
+            lumi: None,
+            note: None,
+            cms_label: None,
+            xlabel: None,
+            ylabel: None,
+            x_range: None,
+            y_range: None,
+        }
+    }
+}
+
+/// Configuration for [`stack_with_options`] (`VAL-13`).
+#[derive(Debug, Clone, Default)]
+pub struct StackPlotOptions {
+    /// Optional CMS header override (`None` = `CMS Preliminary`, `Some("")` = omit header).
+    pub cms_label: Option<String>,
+}
+
+fn linspace(lo: f64, hi: f64, n: usize) -> Vec<f64> {
+    if n <= 1 {
+        return vec![0.5 * (lo + hi)];
+    }
+    (0..n)
+        .map(|i| {
+            if i + 1 == n {
+                hi
+            } else {
+                lo + (hi - lo) * (i as f64 / (n - 1) as f64)
+            }
+        })
+        .collect()
 }
 
 pub use crate::names::masses;
@@ -174,9 +239,26 @@ fn cms_ticks() -> TickStyle {
     }
 }
 
+/// Parse two numeric coordinates from a generic 2D key `..._<x>_<y>` without applying SUSY
+/// `/100`, packed-integer, or `m1 - m2` heuristics (`VAL-14`).
+fn parse_two_generic_coords(name: &str) -> Result<(f64, f64), String> {
+    let mut parts = name.rsplitn(3, '_');
+    if let (Some(b), Some(a)) = (parts.next(), parts.next()) {
+        if let (Some(x), Some(y)) = (
+            crate::names::parse_mass_token(a),
+            crate::names::parse_mass_token(b),
+        ) {
+            return Ok((x, y));
+        }
+    }
+    Err(format!(
+        "{name}: no 2D coordinates in key name (supply explicit JSON 'x'/'y' fields or '<prefix>_<x>_<y>')"
+    ))
+}
+
 /// The 2D exclusion map of `limits`, written to `out`. `xsec`: colour the cross-section upper limit in fb (else r);
-/// `process`: TChiWZ, TSlepSlep or generic (labels and ranges); `observed`: draw the observed contour and colour by
-/// it (when every point has one).
+/// `process`: `generic`, `TChiWZ`, or `TSlepSlep` (labels and ranges); `observed`: draw the observed contour and
+/// colour by it (when every point has one).
 pub fn limit_map(
     limits: &[LimitPoint],
     out: &Path,
@@ -186,13 +268,47 @@ pub fn limit_map(
     lumi: Option<&str>,
     note: Option<&str>,
 ) -> Result<(), String> {
-    let spec = spec(process);
-    let mut pts = Vec::new();
+    let opts = LimitPlotOptions {
+        process: process.to_string(),
+        observed,
+        lumi: lumi.map(str::to_string),
+        note: note.map(str::to_string),
+        ..LimitPlotOptions::default()
+    };
+    limit_map_with_options(limits, out, xsec, &opts)
+}
+
+/// Like [`limit_map`], configured via [`LimitPlotOptions`] (supports custom `cms_label`, explicit
+/// JSON `x`/`y` coordinates, and generic non-SUSY coordinate axes; `VAL-13`, `VAL-14`, `VAL-17`).
+pub fn limit_map_with_options(
+    limits: &[LimitPoint],
+    out: &Path,
+    xsec: Option<&XsecTable>,
+    opts: &LimitPlotOptions,
+) -> Result<(), String> {
+    let spec = spec(&opts.process);
+    let susy = is_susy_preset(Some(&opts.process));
+    let mut pts = Vec::with_capacity(limits.len());
+    let mut any_explicit_xy = false;
     for (name, values) in limits {
-        pts.push((masses(name)?, values));
+        let (x, y) = match (
+            values.get("x").copied().filter(|v| v.is_finite()),
+            values.get("y").copied().filter(|v| v.is_finite()),
+        ) {
+            (Some(xv), Some(yv)) => {
+                any_explicit_xy = true;
+                (xv, yv)
+            }
+            _ if susy => {
+                let (mp, mlsp) = masses(name)?;
+                (mp, mp - mlsp)
+            }
+            _ => parse_two_generic_coords(name)?,
+        };
+        pts.push(((x, y), values));
     }
     let mp: Vec<f64> = pts.iter().map(|p| p.0 .0).collect();
-    let dm: Vec<f64> = pts.iter().map(|p| p.0 .0 - p.0 .1).collect();
+    let dm: Vec<f64> = pts.iter().map(|p| p.0 .1).collect();
     // at least three points not on one line (the centred points' scatter matrix has rank 2)
     let n = mp.len() as f64;
     let (mx, my) = (mp.iter().sum::<f64>() / n, dm.iter().sum::<f64>() / n);
@@ -214,15 +330,21 @@ pub fn limit_map(
             v.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
         )
     };
-    let xr = spec.x_range.unwrap_or_else(|| span(&mp));
-    let yr = spec.y_range.unwrap_or_else(|| span(&dm));
-    let steps = |(a, b): (f64, f64)| -> Vec<f64> {
-        (0..)
-            .map(|k| a + k as f64)
-            .take_while(|v| *v < b + 1.0)
-            .collect()
-    };
-    let (gx, gy) = (steps(xr), steps(yr));
+    let xr = opts
+        .x_range
+        .or(spec.x_range)
+        .unwrap_or_else(|| span(&mp));
+    let yr = opts
+        .y_range
+        .or(spec.y_range)
+        .unwrap_or_else(|| span(&dm));
+    // `VAL-17`: fixed resolution linspace (400 x 400) so `[0, 1]` does not collapse to 2 points
+    // and `[500, 3000]` does not wastefully rasterize 2501 x 2501 points.
+    const MAP_GRID_RES: usize = 400;
+    let (gx, gy) = (
+        linspace(xr.0, xr.1, MAP_GRID_RES),
+        linspace(yr.0, yr.1, MAP_GRID_RES),
+    );
     let points: Vec<(f64, f64)> = mp.iter().copied().zip(dm.iter().copied()).collect();
     let tri = grid::TriGrid::new(&points, &gx, &gy);
     let has = |key: &str| pts.iter().all(|p| p.1.contains_key(key));
@@ -240,7 +362,7 @@ pub fn limit_map(
             .map(|z| if *z == 0.0 { f64::NAN } else { 1.0 / z })
             .collect()
     };
-    let color_key = if observed && has("obs") {
+    let color_key = if opts.observed && has("obs") {
         "obs"
     } else {
         "exp0"
@@ -267,7 +389,12 @@ pub fn limit_map(
     if !vmin.is_finite() {
         return Err("no mass point inside the plotted range".into());
     }
-    let norm = |v: f64| (v.ln() - vmin.ln()) / (vmax.ln() - vmin.ln());
+    let (cmin, cmax) = if (vmax - vmin).abs() <= 1e-12 * vmin.max(1e-30) {
+        (vmin * 0.5, vmax * 2.0)
+    } else {
+        (vmin, vmax)
+    };
+    let norm = |v: f64| ((v.ln() - cmin.ln()) / (cmax.ln() - cmin.ln())).clamp(0.0, 1.0);
 
     let mut c = Canvas::new(7.0, 6.0);
     let ax = Axes::at(
@@ -280,7 +407,7 @@ pub fn limit_map(
         &c,
         [0.81, 0.15, 0.03, 0.78],
         Scale::linear(0.0, 1.0),
-        Scale::log(vmin, vmax),
+        Scale::log(cmin, cmax),
     );
 
     // the colour map: cells centred on the grid points, a run of equal colours as one rectangle
@@ -329,7 +456,7 @@ pub fn limit_map(
         ("exp+1", Stroke::dashed("#cc00cc", 4.0, &[5.0, 3.0])),
         ("exp-1", Stroke::dashed("#cc00cc", 4.0, &[5.0, 3.0])),
     ];
-    if observed && has("obs") {
+    if opts.observed && has("obs") {
         styles.push(("obs", Stroke::solid("black", 4.0)));
     }
     for (key, stroke) in &styles {
@@ -348,8 +475,24 @@ pub fn limit_map(
     let style = cms_ticks();
     let below = draw_ticks(&mut c, &ax, Side::Bottom, &labelled(&xticks), &style);
     let left = draw_ticks(&mut c, &ax, Side::Left, &labelled(&yticks), &style);
-    xlabel(&mut c, &ax, spec.x, 17.0, below);
-    ylabel(&mut c, &ax, spec.y, 17.0, left, false);
+    let x_label = opts
+        .xlabel
+        .as_deref()
+        .unwrap_or(if any_explicit_xy && spec.generic {
+            "x"
+        } else {
+            spec.x
+        });
+    let y_label = opts
+        .ylabel
+        .as_deref()
+        .unwrap_or(if any_explicit_xy && spec.generic {
+            "y"
+        } else {
+            spec.y
+        });
+    xlabel(&mut c, &ax, x_label, 17.0, below);
+    ylabel(&mut c, &ax, y_label, 17.0, left, false);
 
     // the colour bar
     for i in 0..256 {
@@ -373,7 +516,7 @@ pub fn limit_map(
         &mut c,
         &cax,
         Side::Right,
-        &log_ticks(vmin, vmax),
+        &log_ticks(cmin, cmax),
         &TickStyle::new(13.0),
     );
     let label = if xsec.is_some() {
@@ -385,9 +528,12 @@ pub fn limit_map(
 
     // texts in figure coordinates
     let fig = |x: f64, y: f64, c: &Canvas| (x * c.width, (1.0 - y) * c.height);
-    let (x, y) = fig(0.16, 0.95, &c);
-    c.text(x, y, CMS_TEXT, &TextStyle::new(16.0));
-    if let Some(lumi) = lumi {
+    let cms = opts.cms_label.as_deref().unwrap_or(CMS_TEXT);
+    if !cms.is_empty() {
+        let (x, y) = fig(0.16, 0.95, &c);
+        c.text(x, y, cms, &TextStyle::new(16.0));
+    }
+    if let Some(lumi) = opts.lumi.as_deref() {
         let (x, y) = fig(0.80, 0.95, &c);
         c.text(
             x,
@@ -437,7 +583,7 @@ pub fn limit_map(
             c.text(px, py, r"$m_{\tilde{\chi}^{0}_{1}} < 0$", &t);
         }
     }
-    if let Some(note) = note {
+    if let Some(note) = opts.note.as_deref() {
         let (w, a, d) = measure(note, 9.0);
         let (x, y) = (ax.left + 0.98 * ax.width, ax.top + 0.02 * ax.height);
         let pad = pt(0.3 * 9.0);
@@ -501,42 +647,30 @@ fn legend(c: &mut Canvas, ax: &Axes, entries: &[(Handle, &str)], size: f64) {
     }
 }
 
-/// Parse a single mass token: digits with optional `p` or `.` decimal separator (e.g. `125`, `125p5`, `125.5`).
+/// Parse a single mass token via [`crate::names::parse_mass_token`] (digits with optional `p` or `.`).
 fn parse_mass_token(token: &str) -> Option<f64> {
-    if token.is_empty() {
-        return None;
-    }
-    if let Some((int, frac)) = token.split_once('p') {
-        if !int.is_empty()
-            && !frac.is_empty()
-            && int.chars().all(|c| c.is_ascii_digit())
-            && frac.chars().all(|c| c.is_ascii_digit())
-        {
-            return format!("{int}.{frac}")
-                .parse::<f64>()
-                .ok()
-                .filter(|v| v.is_finite());
-        }
-        return None;
-    }
-    token.parse::<f64>().ok().filter(|v| v.is_finite())
+    crate::names::parse_mass_token(token)
 }
 
 /// Extract `(x_coord, parent_mass_for_xsec, is_two_mass)` from a 1D limit point key.
 ///
-/// Accepts both two-mass SUSY keys (`..._<mP>_<mLSP>`, `..._SMS_<mP*100>_<mLSP*100>`, packed
-/// `mP * 10000 + mLSP >= 100_000`) and single-mass keys (`"125"`, `"125.0"`, `"mH125"`,
-/// `"ggH_125"`, `"Zprime_1500p5"`, etc.).
-fn parse_band_point(name: &str) -> Result<(f64, f64, bool), String> {
+/// SUSY two-mass $\Delta m = m_P - m_{\text{LSP}}$, `/100` scaling (`m1 >= 10000`), and packed
+/// `mP * 10000 + mLSP >= 100_000` unpacking are gated behind `susy_preset = true` (`VAL-14`).
+/// For generic keys (`susy_preset = false`), two-number keys like `X_260_125` do NOT subtract
+/// `m1 - m2` and packed integers are treated literally as mass values.
+fn parse_band_point_with_mode(name: &str, susy_preset: bool) -> Result<(f64, f64, bool), String> {
     let mut parts = name.rsplitn(3, '_');
     if let (Some(b), Some(a)) = (parts.next(), parts.next()) {
         if let (Some(m1), Some(m2)) = (parse_mass_token(a), parse_mass_token(b)) {
-            let (mp, mlsp) = if m1 >= 10000.0 {
-                (m1 / 100.0, m2 / 100.0)
-            } else {
-                (m1, m2)
-            };
-            return Ok((mp - mlsp, mp, true));
+            if susy_preset {
+                let (mp, mlsp) = if m1 >= 10000.0 {
+                    (m1 / 100.0, m2 / 100.0)
+                } else {
+                    (m1, m2)
+                };
+                return Ok((mp - mlsp, mp, true));
+            }
+            return Ok((m1, m1, false));
         }
         if let Some(m) = parse_mass_token(b) {
             return Ok((m, m, false));
@@ -547,7 +681,7 @@ fn parse_band_point(name: &str) -> Result<(f64, f64, bool), String> {
         }
     }
     if let Some(v) = parse_mass_token(name) {
-        if v >= 100_000.0 && (v - v.trunc()).abs() < 1e-9 {
+        if susy_preset && v >= 100_000.0 && (v - v.trunc()).abs() < 1e-9 {
             let k = v as i64;
             let mp = (k / 10000) as f64;
             let mlsp = (k % 10000) as f64;
@@ -560,6 +694,74 @@ fn parse_band_point(name: &str) -> Result<(f64, f64, bool), String> {
         return Ok((m, m, false));
     }
     Err(format!("{name}: no mass in the name"))
+}
+
+type ResolvedBandPoint<'a> = (&'a str, f64, f64, bool, &'a HashMap<String, f64>);
+
+/// Resolve 1D `(x, mp_for_xsec, is_two_mass)` for every point in `limits`, preferring explicit
+/// JSON `"x"` / `"mass"` fields over key-name parsing, and gating SUSY $\Delta m$ unpacking behind
+/// SUSY presets (`VAL-14`).
+fn resolve_band_points<'a>(
+    limits: &'a [LimitPoint],
+    process: Option<&str>,
+) -> Result<Vec<ResolvedBandPoint<'a>>, String> {
+    let susy = is_susy_preset(process);
+    // In generic mode, inspect whether two-number keys like `A_260_125..A_500_125` vary in the
+    // first number (`260..500`) or the second (`SMS_X_SMS_30000_29000..22000`) without ever
+    // guessing `m1 - m2` SUSY Δm subtraction.
+    let two_tok = |name: &str| -> Option<(f64, f64)> {
+        let mut parts = name.rsplitn(3, '_');
+        let (Some(b), Some(a)) = (parts.next(), parts.next()) else {
+            return None;
+        };
+        Some((parse_mass_token(a)?, parse_mass_token(b)?))
+    };
+    let use_second_generic_token = if !susy {
+        let pairs: Vec<(f64, f64)> = limits
+            .iter()
+            .filter(|(_, vals)| !vals.contains_key("x") && !vals.contains_key("mass"))
+            .filter_map(|(name, _)| two_tok(name))
+            .collect();
+        if pairs.len() >= 2 {
+            let first_const = pairs
+                .iter()
+                .all(|&(a, _)| (a - pairs[0].0).abs() <= 1e-12 * pairs[0].0.abs().max(1.0));
+            let second_varies = pairs
+                .iter()
+                .any(|&(_, b)| (b - pairs[0].1).abs() > 1e-12 * pairs[0].1.abs().max(1.0));
+            first_const && second_varies
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    let mut pts = Vec::with_capacity(limits.len());
+    for (name, values) in limits {
+        let (x, mp, is_two_mass) = if let Some(xv) =
+            values.get("x").copied().filter(|v| v.is_finite())
+        {
+            let mp = values
+                .get("mass")
+                .copied()
+                .filter(|v| v.is_finite())
+                .unwrap_or(xv);
+            (xv, mp, false)
+        } else if let Some(mv) = values.get("mass").copied().filter(|v| v.is_finite()) {
+            (mv, mv, false)
+        } else if !susy && use_second_generic_token {
+            if let Some((a, b)) = two_tok(name) {
+                (b, a, false)
+            } else {
+                parse_band_point_with_mode(name, false)?
+            }
+        } else {
+            parse_band_point_with_mode(name, susy)?
+        };
+        pts.push((name.as_str(), x, mp, is_two_mass, values));
+    }
+    Ok(pts)
 }
 
 fn limit_bands_xlabel(all_two_mass: bool, process: Option<&str>) -> String {
@@ -580,7 +782,7 @@ fn limit_bands_xlabel(all_two_mass: bool, process: Option<&str>) -> String {
 }
 
 /// The 1D limit plot: expected limit with its 68% (green) and 95% (yellow) bands and the observed,
-/// against mass (for single-mass keys) or dM (for two-mass keys), in r or (with `xsec`) in fb,
+/// against mass (for single-mass/generic keys) or dM (for SUSY two-mass presets), in r or (with `xsec`) in fb,
 /// written to `out`.
 pub fn limit_bands(
     limits: &[LimitPoint],
@@ -600,22 +802,36 @@ pub fn limit_bands_with_process(
     process: Option<&str>,
     lumi: Option<&str>,
 ) -> Result<(), String> {
-    let mut pts = Vec::new();
-    for (name, values) in limits {
-        let (x, mp, is_two_mass) = parse_band_point(name)?;
-        pts.push((x, mp, is_two_mass, values));
-    }
-    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let all_two_mass = !pts.is_empty() && pts.iter().all(|p| p.2);
-    let xs: Vec<f64> = pts.iter().map(|p| p.0).collect();
+    let opts = LimitPlotOptions {
+        process: process.unwrap_or("generic").to_string(),
+        lumi: lumi.map(str::to_string),
+        ..LimitPlotOptions::default()
+    };
+    limit_bands_with_options(limits, out, xsec, &opts)
+}
+
+/// Like [`limit_bands_with_process`], configured via [`LimitPlotOptions`] (supports custom
+/// `cms_label`, explicit JSON `x`/`mass` fields, and segmented contiguous finite positive bands;
+/// `VAL-12`, `VAL-13`, `VAL-14`).
+pub fn limit_bands_with_options(
+    limits: &[LimitPoint],
+    out: &Path,
+    xsec: Option<&XsecTable>,
+    opts: &LimitPlotOptions,
+) -> Result<(), String> {
+    let process = Some(opts.process.as_str());
+    let mut pts = resolve_band_points(limits, process)?;
+    pts.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let all_two_mass = !pts.is_empty() && pts.iter().all(|p| p.3);
+    let xs: Vec<f64> = pts.iter().map(|p| p.1).collect();
     let scale: Vec<f64> = pts
         .iter()
-        .map(|p| xsec.map_or(1.0, |x| x.at(p.1)))
+        .map(|p| xsec.map_or(1.0, |x| x.at(p.2)))
         .collect();
     let col = |key: &str| -> Vec<f64> {
         pts.iter()
             .zip(&scale)
-            .map(|(p, s)| p.3.get(key).copied().unwrap_or(f64::NAN) * s)
+            .map(|(p, s)| p.4.get(key).copied().unwrap_or(f64::NAN) * s)
             .collect()
     };
     let cols: HashMap<&str, Vec<f64>> = KEYS.iter().map(|k| (*k, col(k))).collect();
@@ -634,37 +850,112 @@ pub fn limit_bands_with_process(
     let lo = |v: &[f64]| v.iter().cloned().fold(f64::INFINITY, f64::min);
     let hi = |v: &[f64]| v.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
 
+    let x_scale = match opts.x_range {
+        Some((a, b)) => Scale::linear(a, b),
+        None => Scale::auto(lo(&xs), hi(&xs), false),
+    };
+    let y_scale = match opts.y_range {
+        Some((a, b)) if a > 0.0 && b > a => Scale::log(a, b),
+        _ => Scale::auto(lo(&ys), hi(&ys), true),
+    };
+
     let mut c = Canvas::new(7.0, 6.0);
-    let ax = Axes::at(
-        &c,
-        [0.15, 0.13, 0.80, 0.79],
-        Scale::auto(lo(&xs), hi(&xs), false),
-        Scale::auto(lo(&ys), hi(&ys), true),
-    );
+    let ax = Axes::at(&c, [0.15, 0.13, 0.80, 0.79], x_scale, y_scale);
     ax.clip(&mut c);
-    let band = |c: &mut Canvas, a: &[f64], b: &[f64], color: &str| {
-        let mut poly: Vec<(f64, f64)> = xs.iter().zip(a).map(|(x, y)| ax.p(*x, *y)).collect();
-        poly.extend(xs.iter().zip(b).rev().map(|(x, y)| ax.p(*x, *y)));
-        c.polygon(&poly, color, 1.0, None);
-    };
-    band(&mut c, &cols["exp-2"], &cols["exp+2"], "#ffcc00");
-    band(&mut c, &cols["exp-1"], &cols["exp+1"], "#00cc00");
-    let line = |key: &str| -> Vec<(f64, f64)> {
-        xs.iter()
-            .zip(&cols[key])
-            .filter(|(_, y)| y.is_finite())
-            .map(|(x, y)| ax.p(*x, *y))
-            .collect()
-    };
-    c.polyline(&line("exp0"), &Stroke::dashes("black", 2.0));
-    let has_obs = cols["obs"].iter().any(|v| v.is_finite());
-    if has_obs {
-        let obs = line("obs");
-        c.polyline(&obs, &Stroke::solid("black", 2.0));
-        for (x, y) in obs {
-            c.marker(x, y, 6.0, "black");
+
+    // `VAL-12`: segment bands into contiguous finite positive runs so one missing or non-positive
+    // mass point does not drop the entire band polygon while leaving it in the legend.
+    let draw_band = |c: &mut Canvas,
+                     band_name: &str,
+                     a: &[f64],
+                     b: &[f64],
+                     color: &str|
+     -> bool {
+        let mut skipped: Vec<&str> = Vec::new();
+        let mut runs: Vec<Vec<usize>> = Vec::new();
+        let mut cur: Vec<usize> = Vec::new();
+        for i in 0..xs.len() {
+            if a[i].is_finite() && a[i] > 0.0 && b[i].is_finite() && b[i] > 0.0 {
+                cur.push(i);
+            } else {
+                skipped.push(pts[i].0);
+                if !cur.is_empty() {
+                    runs.push(std::mem::take(&mut cur));
+                }
+            }
         }
-    }
+        if !cur.is_empty() {
+            runs.push(cur);
+        }
+        if !skipped.is_empty() {
+            eprintln!(
+                "warning: limit_bands skipped {} mass point(s) with missing or non-positive {band_name} values: {}",
+                skipped.len(),
+                skipped.join(", ")
+            );
+        }
+        let mut drew = false;
+        for run in runs {
+            if run.len() >= 2 {
+                let mut poly: Vec<(f64, f64)> = run.iter().map(|&i| ax.p(xs[i], a[i])).collect();
+                poly.extend(run.iter().rev().map(|&i| ax.p(xs[i], b[i])));
+                c.polygon(&poly, color, 1.0, None);
+                drew = true;
+            } else if run.len() == 1 {
+                let i = run[0];
+                c.line(
+                    ax.p(xs[i], a[i]),
+                    ax.p(xs[i], b[i]),
+                    &Stroke::solid(color, 4.0),
+                );
+                drew = true;
+            }
+        }
+        drew
+    };
+    let has_band2 = draw_band(&mut c, "exp±2", &cols["exp-2"], &cols["exp+2"], "#ffcc00");
+    let has_band1 = draw_band(&mut c, "exp±1", &cols["exp-1"], &cols["exp+1"], "#00cc00");
+
+    let draw_line_runs = |c: &mut Canvas, key: &str, stroke: &Stroke, markers: bool| -> bool {
+        let ys_col = &cols[key];
+        let mut cur: Vec<(f64, f64)> = Vec::new();
+        let mut any = false;
+        for i in 0..xs.len() {
+            let y = ys_col[i];
+            if y.is_finite() && y > 0.0 {
+                let p = ax.p(xs[i], y);
+                cur.push(p);
+                any = true;
+            } else if !cur.is_empty() {
+                if cur.len() >= 2 {
+                    c.polyline(&cur, stroke);
+                }
+                if markers {
+                    for &(mx, my) in &cur {
+                        c.marker(mx, my, 6.0, &stroke.color);
+                    }
+                }
+                cur.clear();
+            }
+        }
+        if !cur.is_empty() {
+            if cur.len() >= 2 {
+                c.polyline(&cur, stroke);
+            }
+            if markers {
+                for &(mx, my) in &cur {
+                    c.marker(mx, my, 6.0, &stroke.color);
+                }
+            }
+        }
+        any
+    };
+    let has_exp0 = draw_line_runs(&mut c, "exp0", &Stroke::dashes("black", 2.0), false);
+    let has_obs = if opts.observed {
+        draw_line_runs(&mut c, "obs", &Stroke::solid("black", 2.0), true)
+    } else {
+        false
+    };
     if xsec.is_none() {
         c.line(
             (ax.left, ax.py(1.0)),
@@ -689,33 +980,40 @@ pub fn limit_bands_with_process(
         &log_ticks(ax.y.lo, ax.y.hi),
         &style,
     );
-    let x_label = limit_bands_xlabel(all_two_mass, process);
-    xlabel(&mut c, &ax, &x_label, 16.0, below);
-    let label = if xsec.is_some() {
+    let default_xlabel = limit_bands_xlabel(all_two_mass, process);
+    let x_label = opts.xlabel.as_deref().unwrap_or(&default_xlabel);
+    xlabel(&mut c, &ax, x_label, 16.0, below);
+    let default_ylabel = if xsec.is_some() {
         "95% CL upper limit [fb]"
     } else {
         "95% CL upper limit on r"
     };
-    ylabel(&mut c, &ax, label, 16.0, left, false);
-    let mut entries = vec![
-        (Handle::Patch("#ffcc00"), r"expected $\pm$ 2 $\sigma$"),
-        (Handle::Patch("#00cc00"), r"expected $\pm$ 1 $\sigma$"),
-        (
+    let y_label = opts.ylabel.as_deref().unwrap_or(default_ylabel);
+    ylabel(&mut c, &ax, y_label, 16.0, left, false);
+    let mut entries = Vec::new();
+    if has_band2 {
+        entries.push((Handle::Patch("#ffcc00"), r"expected $\pm$ 2 $\sigma$"));
+    }
+    if has_band1 {
+        entries.push((Handle::Patch("#00cc00"), r"expected $\pm$ 1 $\sigma$"));
+    }
+    if has_exp0 {
+        entries.push((
             Handle::Line(Stroke::dashes("black", 2.0), false),
             "median expected",
-        ),
-    ];
+        ));
+    }
     if has_obs {
         entries.push((Handle::Line(Stroke::solid("black", 2.0), true), "observed"));
     }
-    legend(&mut c, &ax, &entries, 12.0);
-    c.text(
-        0.15 * c.width,
-        0.06 * c.height,
-        CMS_TEXT,
-        &TextStyle::new(15.0),
-    );
-    if let Some(lumi) = lumi {
+    if !entries.is_empty() {
+        legend(&mut c, &ax, &entries, 12.0);
+    }
+    let cms = opts.cms_label.as_deref().unwrap_or(CMS_TEXT);
+    if !cms.is_empty() {
+        c.text(0.15 * c.width, 0.06 * c.height, cms, &TextStyle::new(15.0));
+    }
+    if let Some(lumi) = opts.lumi.as_deref() {
         c.text(
             0.95 * c.width,
             0.06 * c.height,
@@ -764,7 +1062,7 @@ const TAB20: [&str; 20] = [
 
 /// Pre- or post-fit stacks of the background processes over the bins of each group, data on top, data / background
 /// below; `which` is "prefit", "fit_b" or "fit_s". Processes join the first `merge` they belong to (others are drawn
-/// as themselves); signal processes (`diag.signal_processes`, falling back to `*SMS*` only when empty) are left out.
+/// as themselves); signal processes (`diag.signal_processes`) are left out.
 /// Writes `<out>/<which>_<group>.<ext>` for each group with bins, and returns the paths.
 pub fn stack(
     diag: &Diagnostics,
@@ -774,6 +1072,19 @@ pub fn stack(
     merge: &[Group],
     ext: &str,
 ) -> Result<Vec<PathBuf>, String> {
+    stack_with_options(diag, out, which, groups, merge, ext, &StackPlotOptions::default())
+}
+
+/// Like [`stack`], with configurable [`StackPlotOptions`] (`VAL-13`).
+pub fn stack_with_options(
+    diag: &Diagnostics,
+    out: &Path,
+    which: &str,
+    groups: &[Group],
+    merge: &[Group],
+    ext: &str,
+    opts: &StackPlotOptions,
+) -> Result<Vec<PathBuf>, String> {
     let tab = diag
         .yields_of(which)
         .ok_or_else(|| format!("no {which} in these diagnostics"))?;
@@ -781,11 +1092,7 @@ pub fn stack(
     let all = [Group::new("all", vec!["*".into()])];
     let groups = if groups.is_empty() { &all[..] } else { groups };
     let is_signal_proc = |process: &str| -> bool {
-        if !diag.signal_processes.is_empty() {
-            diag.signal_processes.iter().any(|s| s == process)
-        } else {
-            process.contains("SMS")
-        }
+        diag.signal_processes.iter().any(|s| s == process)
     };
     let mut written = Vec::new();
     for group in groups {
@@ -1014,7 +1321,7 @@ pub fn stack(
         let names: Vec<(f64, Option<String>, bool)> = bins
             .iter()
             .enumerate()
-            .map(|(j, &b)| (j as f64, Some(diag.bins[b].replace("Bin_", "")), true))
+            .map(|(j, &b)| (j as f64, Some(diag.bins[b].clone()), true))
             .collect();
         draw_ticks(
             &mut c,
@@ -1030,12 +1337,15 @@ pub fn stack(
         let left = draw_ticks(&mut c, &rx, Side::Left, &labelled(&ratio_ticks), &style);
         ylabel(&mut c, &rx, "data / bkg", 12.0, left, false);
 
-        c.text(
-            0.08 * c.width,
-            0.06 * c.height,
-            CMS_TEXT,
-            &TextStyle::new(14.0),
-        );
+        let cms = opts.cms_label.as_deref().unwrap_or(CMS_TEXT);
+        if !cms.is_empty() {
+            c.text(
+                0.08 * c.width,
+                0.06 * c.height,
+                cms,
+                &TextStyle::new(14.0),
+            );
+        }
         let title = format!(
             "{}: {}",
             group.name,
@@ -1088,8 +1398,23 @@ pub fn pulls_plot(diag: &Diagnostics, out: &Path, which: &str) -> Result<(), Str
             })
             .collect()
     } else {
+        // Infer POI name(s) dynamically (floated in `fit_s` but fixed in `fit_b`) instead of
+        // hard-coding `"r"` (`VAL-13`).
+        let mut inferred_pois: Vec<&str> = match &diag.fit_s {
+            Some(fs) => fs
+                .result
+                .names
+                .iter()
+                .filter(|nm| !diag.fit_b.result.names.contains(nm))
+                .map(String::as_str)
+                .collect(),
+            None => Vec::new(),
+        };
+        if inferred_pois.is_empty() {
+            inferred_pois.push("r");
+        }
         (0..res.names.len())
-            .filter(|&i| res.names[i] != "r")
+            .filter(|&i| !inferred_pois.contains(&res.names[i].as_str()))
             .map(|i| (res.names[i].clone(), res.values[i], res.errors[i]))
             .collect()
     };
@@ -1336,12 +1661,17 @@ mod tests {
 
     #[test]
     fn band_point_parsing_and_xlabels_support_single_and_two_mass_keys() {
-        assert_eq!(parse_band_point("125").unwrap(), (125.0, 125.0, false));
-        assert_eq!(parse_band_point("ggH_125").unwrap(), (125.0, 125.0, false));
-        assert_eq!(parse_band_point("mH125").unwrap(), (125.0, 125.0, false));
-        assert_eq!(parse_band_point("Zprime_1500p5").unwrap(), (1500.5, 1500.5, false));
-        assert_eq!(parse_band_point("TChiWZ_200_190").unwrap(), (10.0, 200.0, true));
-        assert_eq!(parse_band_point("2000190").unwrap(), (10.0, 200.0, true));
+        // Generic mode: single-mass and non-SUSY two-number keys do NOT subtract Δm or unpack >= 100000 (`VAL-14`).
+        assert_eq!(parse_band_point_with_mode("125", false).unwrap(), (125.0, 125.0, false));
+        assert_eq!(parse_band_point_with_mode("ggH_125", false).unwrap(), (125.0, 125.0, false));
+        assert_eq!(parse_band_point_with_mode("mH125", false).unwrap(), (125.0, 125.0, false));
+        assert_eq!(parse_band_point_with_mode("Zprime_1500p5", false).unwrap(), (1500.5, 1500.5, false));
+        assert_eq!(parse_band_point_with_mode("X_260_125", false).unwrap(), (260.0, 260.0, false));
+        assert_eq!(parse_band_point_with_mode("2000190", false).unwrap(), (2000190.0, 2000190.0, false));
+
+        // SUSY preset mode: Δm = mP - mLSP and packed mP*10000 + mLSP unpacking enabled.
+        assert_eq!(parse_band_point_with_mode("TChiWZ_200_190", true).unwrap(), (10.0, 200.0, true));
+        assert_eq!(parse_band_point_with_mode("2000190", true).unwrap(), (10.0, 200.0, true));
 
         assert_eq!(limit_bands_xlabel(false, None), "Mass [GeV]");
         assert_eq!(limit_bands_xlabel(false, Some("generic")), "Mass [GeV]");
