@@ -369,8 +369,9 @@ fn combine_error_variants_serialize_and_conversions() {
 fn shapes_missing_file_vs_corrupt_file_without_string_matching() {
     let dir = scratch_dir("shapes_err");
 
-    // 1) Optional shapes line pointing to a non-existent file (counting card, !needed):
-    //    `shapes::expand` falls back to Ok(None) and `read_bin_edges` falls back to counting edges.
+    // 1) Non-FAKE shapes line pointing to a non-existent file MUST fail closed in BOTH
+    //    `shapes::expand` AND `read_bin_edges` — even on a counting-looking card with explicit
+    //    rates/observations (`CARD-01`). Only `FAKE` rules fall back cleanly to counting.
     let missing_opt_card_text = "\
 imax 1
 jmax 1
@@ -388,14 +389,31 @@ rate    3.0 9.0
     let opt_path = dir.join("opt_missing.txt");
     std::fs::write(&opt_path, missing_opt_card_text).unwrap();
     let card_opt = datacard::read(opt_path.to_str().unwrap()).unwrap();
-    let expanded_opt = shapes::expand(&card_opt, "120", &hep_combine::quiet)
-        .expect("missing optional shapes file should fall back cleanly to counting");
-    assert!(expanded_opt.is_none());
-    let edges_opt = shapes::read_bin_edges(&card_opt, "120")
-        .expect("read_bin_edges should fall back cleanly when shapes file is missing");
-    assert_eq!(edges_opt.len(), 1);
-    assert_eq!(edges_opt[0].0, "ch1");
-    assert_eq!(edges_opt[0].1.nbins(), 1);
+    assert!(
+        shapes::expand(&card_opt, "120", &hep_combine::quiet).is_err(),
+        "CARD-01: missing non-FAKE shapes file must fail closed instead of falling back to counting"
+    );
+    assert!(
+        shapes::read_bin_edges(&card_opt, "120").is_err(),
+        "CARD-01: missing non-FAKE shapes file must error in read_bin_edges"
+    );
+
+    // 1b) `FAKE` shapes rule continues to fall back cleanly to counting / unit bin edges:
+    let fake_card_text = missing_opt_card_text.replace(
+        "shapes * * nonexistent_shapes.root $CHANNEL/$PROCESS",
+        "shapes * * FAKE",
+    );
+    let fake_path = dir.join("fake_shapes.txt");
+    std::fs::write(&fake_path, &fake_card_text).unwrap();
+    let card_fake = datacard::read(fake_path.to_str().unwrap()).unwrap();
+    let expanded_fake = shapes::expand(&card_fake, "120", &hep_combine::quiet)
+        .expect("FAKE shapes rule should fall back cleanly to counting");
+    assert!(expanded_fake.is_none());
+    let edges_fake = shapes::read_bin_edges(&card_fake, "120")
+        .expect("read_bin_edges should return unit counting edges for FAKE");
+    assert_eq!(edges_fake.len(), 1);
+    assert_eq!(edges_fake[0].0, "ch1");
+    assert_eq!(edges_fake[0].1.nbins(), 1);
 
     // 2) Required shapes line (rate = -1) pointing to a missing file MUST error loudly:
     let missing_req_card_text = missing_opt_card_text.replace("rate    3.0 9.0", "rate    -1  9.0");
@@ -408,7 +426,7 @@ rate    3.0 9.0
     );
 
     // 3) Present but CORRUPT (non-ROOT) shapes file MUST error loudly in BOTH `expand`
-    //    (even when !needed) AND `read_bin_edges` — never misclassified as NotFound!
+    //    AND `read_bin_edges` — never misclassified as NotFound!
     let corrupt_root = dir.join("corrupt.root");
     std::fs::write(&corrupt_root, b"NOT_A_VALID_ROOT_FILE_HEADER_12345").unwrap();
     let corrupt_card_text =

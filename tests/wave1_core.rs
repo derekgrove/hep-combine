@@ -1093,6 +1093,7 @@ jes lnN 0.8/1.3 0.8/1.3
         }],
         channel_of: vec!["ch1".into(), "ch1".into()],
         bin_edges: Vec::new(),
+        shape_files: Vec::new(),
     };
     let model = Model::build(&card, Some(&mc), Some(expanded)).unwrap();
     assert_eq!(model.templates[0].mode, TemplateMode::Unnormalized);
