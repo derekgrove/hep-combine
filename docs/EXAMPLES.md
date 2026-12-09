@@ -2,7 +2,7 @@
 
 > [Documentation Hub](README.md) · [CLI Reference](CLI_REFERENCE.md) · **Examples** · [Statistical Methods](STATISTICAL_METHODS.md) · [Migration Guide](MIGRATION_FROM_COMBINE.md) · [Validation & Benchmarks](VALIDATION_AND_BENCHMARKS.md)
 
-Practical, self-contained recipes covering every major `hep-combine` workflow: native CLI, drop-in `combine`, parametric & `RooMultiPdf` discrete profiling, mega-scale & reinterpretation formats, Rust library API, and Python bindings.
+Practical, self-contained recipes covering every major `hep-combine` workflow: native CLI, Combine-style `combine` CLI, parametric & `RooMultiPdf` discrete profiling, high-dimensional & reinterpretation formats, Rust library API, and Python bindings.
 
 > **Ready-to-run synthetic datacards:** The repository also includes two 100% synthetic shape datacards in [`examples/`](../examples/README.md) — `examples/quick_demo/` (40 bins, fast in both `hep-combine` and official Combine for quick parity checks) and `examples/scale_500bin/` (500 bins / 545 parameters, demonstrating sub-second fits and impacts).
 
@@ -87,27 +87,27 @@ hep-combine html-report card.txt --out report.html --title "Two-Channel Search"
 
 ---
 
-## 2. Drop-in `combine` Symlink Workflow
+## 2. Combine-Style `combine` Symlink Workflow
 
-Existing CMS Combine / `CombineHarvester` scripts run unchanged by symlinking `combine` to `hep-combine` (or prefixing commands with `hep-combine combine`):
+Symlink `combine` to `hep-combine` (or prefix commands with `hep-combine combine`) to run Combine-style commands directly on text datacards without `text2workspace.py`. By default, output files are prefixed with `hepCombine*.root` / `hepFitDiagnostics*.root` so official Combine outputs are never overwritten; pass `--combine-filenames` if downstream scripts expect `higgsCombine*.root` / `fitDiagnostics*.root` (note that downstream scripts requiring RooFit C++ `RooFitResult`/`RooWorkspace` objects — such as `diffNuisances.py`, `PostFitShapesFromWorkspace`, or `combineTool.py -M Impacts` — should use native `hep-combine pulls`, `postfit-shapes`, and `impacts` instead):
 
 ```sh
 ln -s "$(which hep-combine)" combine
 
-# Asymptotic CLs upper limits -> hepCombine.demo.AsymptoticLimits.mH125.root
+# Asymptotic CLs upper limits -> hepCombine.demo.AsymptoticLimits.mH125.root (or higgsCombine... with --combine-filenames)
 ./combine -M AsymptoticLimits card.txt -m 125 -n .demo
 
 # Pre-fit Asimov expected discovery significance
 ./combine -M Significance card.txt -m 125 -t -1 --expectSignal 1 --pvalue
 
-# FitDiagnostics with shapes & uncertainties -> hepFitDiagnostics.demo.root
+# FitDiagnostics with shapes & uncertainties -> hepFitDiagnostics.demo.root (add --runawayScan for opt-in BB-lite scan)
 ./combine -M FitDiagnostics card.txt -m 125 -n .demo --saveShapes --saveWithUncertainties
 
-# MultiDimFit 1D profile-likelihood 68% intervals & 2D grid/contour
+# MultiDimFit 1D profile-likelihood 68% intervals & 2D grid/contour (add --no-continuation to disable continuation)
 ./combine -M MultiDimFit card.txt --algo singles --rMin -2 --rMax 5 --do95 1
 ./combine -M MultiDimFit card.txt --algo grid --points 40 --rMin 0 --rMax 4 --saveNLL
 
-# Frequentist toy-based HybridNew CLs limit & saturated Goodness-of-Fit
+# Frequentist toy-based HybridNew CLs limit (omitting --LHCmode defaults to LEP + prior-predictive, matching Combine)
 ./combine -M HybridNew card.txt --LHCmode LHC-limits -T 500 -s 42
 ./combine -M GoodnessOfFit card.txt --algo saturated -t 200 --toysFrequentist -s 42
 
@@ -266,25 +266,29 @@ data = "data_obs"
 pois = ["r"]
 ```
 
-Run inspection, HS3 export, parametric fitting, envelope scanning, and a bias study (all commands accept `.root` `RooWorkspace`, `.toml`, `.json`, or HS3 `.hs3` identically):
+Run inspection, HS3 export, parametric fitting, envelope scanning, and a bias study (all commands accept supported binary `.root` `RooWorkspace`, `.toml`, `.json`, or HS3 `.hs3` workspaces):
 
 ```sh
-# Inspect workspace structure and export lossless HS3 v0.2 JSON
+# Inspect workspace structure and export HS3 v0.2 JSON
 hep-combine inspect-workspace hgg_multipdf.toml --export-hs3 hgg_multipdf.hs3.json
 
 # Extended ML fit with discrete profiling + vector fit/pull plot
+# (For weighted datasets, pass --asymptotic-error for exact Huber-White/Langenbruch sandwich
+# covariance H^-1 J H^-1, or --sumw2 for RooFit SumW2Error H1^-1 H2 H1^-1.)
 hep-combine parametric-fit hgg_multipdf.toml --strategy auto \
     --json pfit.json --plot pfit.pdf
 
-# 1D discrete-profiling envelope scan + Laplace-BMA overlay
+# 1D discrete-profiling envelope scan + AIC-weighted model average overlay
+# (Single-slot models run exhaustively; use --strategy bnb on multi-slot / multi-channel RooMultiPdf models.)
 hep-combine envelope-scan hgg_multipdf.toml --poi r --min -1 --max 3 --points 41 \
-    --strategy bnb --json envelope.json --plot envelope.pdf
+    --strategy auto --json envelope.json --plot envelope.pdf
 
 # Single-command M x M discrete-profiling bias & 68% coverage study
 hep-combine bias-study hgg_multipdf.toml --poi r --toys 100 --inject 0,1 \
     --fit-fixed --seed 42 --json bias.json --plot bias.pdf
 
-# Works identically on a binary CMS ROOT RooWorkspace (zero ROOT installation):
+# Works on binary CMS ROOT RooWorkspaces using supported PDF/function classes (zero ROOT installation;
+# note 1D FastVerticalInterpHistPdf2 from non-autoMCStats text2workspace.py is not decoded — pass the datacard instead):
 # hep-combine envelope-scan workspace.root --ws w --poi r --points 41 --plot env.pdf
 ```
 
@@ -292,9 +296,9 @@ hep-combine bias-study hgg_multipdf.toml --poi r --toys 100 --inject 0,1 \
 
 ## 4. Large-Scale Inference & Reinterpretation Formats
 
-### Mega-scale matrix-free Krylov Newton-CG & RABBIT global impacts
+### High-dimensional matrix-free Krylov Newton-CG & RABBIT global impacts
 
-For HL-LHC cards with hundreds or thousands of nuisance parameters, avoid dense $O(N^3)$ Hessian factorizations:
+For high-dimensional cards where dense $O(N^3)$ Hessian factorizations become memory- or compute-bound (tested on synthetic 1,200-bin / 600-nuisance cards), `krylov-fit` computes POI errors without dense $N \times N$ allocation (on routine `< 200`-nuisance cards, dense `fit` is comparable or faster and supplies full covariance for yields, pulls, and post-fit shapes):
 
 ```sh
 # Matrix-free trust-region Newton-CG fit (exact dual-number HVP, zero N x N allocation)
@@ -308,7 +312,7 @@ hep-combine global-impacts card.txt --krylov --json gimpacts.json
 ### Bidirectional HS3 `v0.2` and ATLAS/HEPData `pyhf v1.0.0`
 
 ```sh
-# Export a CMS datacard to lossless HS3 v0.2 JSON and pyhf v1.0.0 JSON
+# Export a CMS datacard to HS3 v0.2 JSON (ROOT 6.34 RooJSONFactoryWSTool compatible) and pyhf v1.0.0 JSON
 hep-combine hs3 card.txt --to-hs3 model.hs3.json --to-pyhf model.pyhf.json
 
 # Re-import HS3 or pyhf JSON directly and run fit + asymptotic limits
@@ -322,7 +326,7 @@ hep-combine hs3 model.pyhf.json --fit --limits --json pyhf_results.json
 ### CMS Simplified Likelihoods (`SLv1` & `SLv2`)
 
 ```sh
-# Extract SLv1/SLv2 JSON (overall_total_M1, overall_total_covar, overall_total_M3) from a card
+# Extract hep-combine cms-simplified-likelihood SLv1/SLv2 JSON (overall_total_M1, overall_total_covar, overall_total_M3)
 hep-combine simplified card.txt --toys 500 --seed 42 --json sl_model.json
 
 # Evaluate SLv1 (Gaussian covariance) or SLv2 (cubic skewness) fit, limits, and significance
@@ -334,7 +338,7 @@ hep-combine simplified sl_model.json --mode sl2 --fit --limits --significance
 
 ## 5. Rust Library API
 
-### Stable 12-function typed facade (`hep_combine::api`)
+### Typed 12-function facade (`hep_combine::api`)
 
 Every function in `hep_combine::api` returns structured `CombineError` variants and `#[derive(Serialize, Deserialize)]` summary structs automatically stamped with deterministic `RunProvenance` (crate version, command, and FIPS 180-4 SHA-256 input digest):
 
@@ -450,13 +454,13 @@ rebinned = hep_combine.auto_rebin(
 
 See [`bindings/python/README.md`](../bindings/python/README.md) for wheel-building and full API details.
 
-### Pure-Python validation reference (`python/`)
+### Pure-Python validation reference (`python/`, `hep-combine-ref`)
 
-The repository also retains the original pure-Python reference implementation used to cross-check the Rust likelihood to `1e-15`:
+The repository also retains the original pure-Python reference package (`hep-combine-ref`, frozen at `v0.2` rules with no shadowing `hep-combine` console script) used to cross-check the core Rust likelihood to `<= 1e-12` on the core reference card (`tests/hep_combine.rs`, `tests/stats.rs`):
 
 ```sh
 cd python && pip install -e '.[shapes,plots]'
-python -m hep_combine fit card.txt
+python -m hep_combine_ref fit card.txt
 ```
 
 ---

@@ -4,10 +4,10 @@ Native Python bindings (`hep_combine`) for the pure safe Rust [`hep-combine`](ht
 
 > **Disclaimer — Unofficial Implementation (R&D Use Only):** `hep-combine` is an **independent, unofficial** implementation of CMS Combine and is not affiliated with or endorsed by the CMS Collaboration or the official Combine development team. **Results computed with `hep-combine` are not certified for published analyses** and should not be used directly as final collaboration results. Use `hep-combine` as an ultra-fast R&D, iteration, and datacard-debugging engine to get your datacards and studies in order in a fraction of the time, then run your finalized datacards through official [CMS Combine](https://cms-analysis.github.io/HiggsAnalysis-CombinedLimit/) for final published numbers.
 >
-> The underlying Rust engine has been extensively cross-checked directly against **CMS Combine `v10.3.1`** (and `CombineHarvester` `ValidateDatacards.py` on ROOT `6.34.10`); see the parity summary below. If you observe any unexpected behavior or discrepancy relative to official Combine, please report it to the developer by opening an issue on [GitLab](https://gitlab.cern.ch/dgrove/hep-combine/-/issues) or [GitHub](https://github.com/derekgrove/hep-combine/issues).
+> The underlying Rust engine includes tracked CI oracles against live **CMS Combine `v10.3.1`** (`ROOT 6.34.10` / `6.30.07`) and live `ROOT 6.34` `RooJSONFactoryWSTool` HS3 round-trip tests; see the parity summary below. If you observe any unexpected behavior or discrepancy relative to official Combine, please report it to the developer by opening an issue on [GitLab](https://gitlab.cern.ch/dgrove/hep-combine/-/issues) or [GitHub](https://github.com/derekgrove/hep-combine/issues).
 
-- **Exact CMS Combine likelihood:** Reads text datacards, ROOT shape histograms, and binary `RooWorkspace` files directly via [`hep-root`](https://crates.io/crates/hep-root) (validated against `v10.3.1`, aligned through `v11.1.0`).
-- **GIL-free multi-core Rust:** Every compute-heavy method (`fit`, `limits`, `significance`, `impacts`, `profile_scan`, `multidim_singles`, `parametric_fit`, `envelope_scan`, `bias_study`) releases the Python GIL while Rayon optimizes across CPU cores.
+- **CMS Combine likelihood without ROOT:** Reads text datacards, ROOT shape histograms, and supported binary `RooWorkspace` files directly via [`hep-root`](https://crates.io/crates/hep-root) `0.8.0` (CLI option surface tracks `v10.3.1` / `v11.1.0`; stored numerical oracles are measured against live Combine `v10.3.1`). `RooWorkspace` files are read (not written back as binary `.root` workspaces) and exported to HS3 `v0.2` JSON or declarative TOML.
+- **GIL-free multi-core Rust:** Every compute-heavy method (`fit`, `limits`, `significance`, `impacts`, `profile_scan`, `multidim_singles`, `parametric_fit`, `envelope_scan`, `bias_study`) releases the Python GIL while Rayon optimizes across CPU cores (bit-reproducible per platform, independent of `rayon` thread count).
 - **Typed API & provenance:** One-shot `api_fit`, `api_limits`, and `api_significance` helpers stamp FIPS 180-4 SHA-256 input digests and crate versions into returned dicts, and structured Rust errors map directly to Python `OSError`, `ValueError`, `NotImplementedError`, and `RuntimeError`.
 - **Full PEP 561 type annotations:** Ships `py.typed` and `__init__.pyi` stubs for IDE autocompletion and `mypy` / `pyright`.
 
@@ -67,7 +67,7 @@ pruned_model, report = model.prune(min_lnn_effect=0.005)
 ```python
 import hep_combine
 
-# Reads binary .root RooWorkspace, declarative .toml/.json, or HS3 v0.2 JSON
+# Reads supported binary .root RooWorkspace classes, declarative .toml/.json, or HS3 v0.2 JSON
 ws = hep_combine.load_workspace("workspace.root")
 print(ws.summarize())
 
@@ -75,7 +75,7 @@ hs3_json = ws.export_hs3_json()
 fit = ws.parametric_fit()
 print(fit.table())
 
-# RooMultiPdf discrete-profiling envelope scan (+ Laplace-BMA) & M x M bias study
+# RooMultiPdf discrete-profiling envelope scan (+ AIC-weighted model average) & M x M bias study
 env = ws.envelope_scan(n_points=25, strategy="auto")
 print("68% envelope interval:", env["interval_68"])
 
@@ -103,20 +103,24 @@ sig_rebinned = hep_combine.apply_rebin_map(
 
 ## Validation & Parity with CMS Combine `v10.3.1`
 
-Cross-checked directly against standalone **CMS Combine `v10.3.1`** containers (and `CombineHarvester` `ValidateDatacards.py` on ROOT `6.34.10`):
+CLI option semantics track CMS Combine `v10.3.1` / `v11.1.0`; stored numerical oracles in the repository are measured against live **CMS Combine `v10.3.1`** (`ROOT 6.34.10` / `6.30.07`):
 
-| Quantity / Workflow | Measured Agreement vs CMS Combine `v10.3.1` |
+### Repo-Reproducible Oracles (`hep-combine 1.2.2`, CI-Verified)
+
+| Artifact / Workflow | Measured Agreement vs Live CMS Combine `v10.3.1` |
 |---|---|
-| Pre- & post-fit yields (`FitDiagnostics`) | `<= 1e-7` (post-fit nuisance values & errors to `4` decimal places) |
-| `AsymptoticLimits` (obs & all 5 expected quantiles) | `5` significant digits (at tightened Combine tolerances) |
-| `Significance` (observed & Asimov expected) | `<= 1e-6` |
-| `MultiDimFit` 1D scans & `1,786`-bin `singles` | `<= 4e-5` on `1,786`-bin endpoints; `<= 2e-5` on `deltaNLL` |
-| Profile-likelihood `impacts` | `<= 1%` on intervals and Δr (`hep-combine` solves exact `ΔNLL = 0.5`) |
-| `ValidateDatacards.py` (`--official-json`) | **524 / 684** cards byte-for-byte identical (`3,307` numbers; `155` stop matches) |
+| `scale_500bin` global `fit` (`r_hat`, `ΔNLL`, `r_err`) | `r_hat` `2.79e-5` rel vs `FitDiagnostics` (`3.56e-6` vs `MultiDimFit`), `ΔNLL` `3.74e-8` rel, `r_err` `4.82e-4` rel |
+| `scale_500bin` `AsymptoticLimits` (obs & 5 quantiles) | Observed `1.62e-6` rel (`1.088450` vs `1.088452`), expected max `2.79e-5` rel (`exp0 = 0.514590`) |
+| `scale_500bin` `Significance` (obs & Asimov exp) | `8.64e-8` rel (obs) / `7.84e-8` rel (exp) |
+| `scale_500bin` 10-pt `MultiDimFit` grid & top-3 `Impacts` | Grid `ΔNLL` `1.16e-6` max abs (`1.05e-5` rel); top-3 `Δr` shifts `1.62e-4` max abs |
+| 16-entry `combine_oracle_manifest.json` (CI suite) | All 16 entries pass (`0.5%`–`5%` tolerances; `9%` on `-2σ` discrete limit; `0.025` abs on `HybridNew` `CLs`) |
+| Live `ROOT 6.34` `RooJSONFactoryWSTool` HS3 round-trip | Parametric & binned HistFactory bidirectional round-trip verified when PyROOT is installed |
+
+*Historical external sweep (`combine-fit v0.3.2`, unshipped 684-card corpus):* `ValidateDatacards.py` (`CombineHarvester` `54fbb7a`) matched **524 of 529 comparable cards** byte-for-byte (**5** documented gaps) plus **155** accurate `officialToolStops` matches.
 
 ## Documentation & CLI
 
-Full documentation, statistical method notes, validation comparisons, and CLI workflows (including the drop-in `combine` binary on [`crates.io`](https://crates.io/crates/hep-combine)) live in the repository [`docs/`](https://gitlab.cern.ch/dgrove/hep-combine/-/blob/main/docs/README.md).
+Full documentation, statistical method notes, validation comparisons, and CLI workflows (including the native and Combine-style CLI binary on [`crates.io`](https://crates.io/crates/hep-combine)) live in the repository [`docs/`](https://gitlab.cern.ch/dgrove/hep-combine/-/blob/main/docs/README.md).
 
 ## References
 

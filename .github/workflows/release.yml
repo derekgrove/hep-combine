@@ -1,6 +1,7 @@
-# Release workflow for `hep-combine` (Python abi3 wheels + sdist to PyPI / TestPyPI).
-# On a `v*` tag push: test Rust, build manylinux_2_28 (x86_64 + aarch64) and macOS universal2 abi3
-# wheels plus sdist, test wheels across Python 3.11-3.14 on Linux & macOS, and publish to PyPI.
+# Release workflow for `hep-combine` (Python abi3 wheels + sdist to PyPI / TestPyPI, plus crate package check).
+# On a `v*` tag push: test Rust, dry-run crate packaging, build manylinux_2_28 (x86_64 + aarch64)
+# and macOS universal2 abi3 wheels plus sdist, test wheels across Python 3.9 and 3.11-3.14 on
+# Linux & macOS, and publish to PyPI.
 # Run manually via `workflow_dispatch`, it rehearses on TestPyPI only (no tag is pushed).
 name: release
 
@@ -47,11 +48,16 @@ jobs:
               raise SystemExit(f"Tag {tag} does not match bindings/python/Cargo.toml version {py_ver}")
           print(f"Release check OK: tag={tag}, crate version={py_ver}")
           PY
-      - run: cargo clippy --lib --bins --locked -- -D warnings
+      - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo clippy --manifest-path bindings/python/Cargo.toml --features pyo3/extension-module --locked -- -D warnings
       - run: cargo test --all-targets --locked
       - run: cargo test --doc --locked
-      - run: cargo test --no-default-features --lib --bins --locked
+      - run: cargo check --no-default-features --all-targets --locked
+      - run: cargo test --no-default-features --all-targets --locked
+      - run: cargo test --no-default-features --doc --locked
+      # Verify crate tarball contents and compile-check the packaged crate (publish dry-run).
+      - run: cargo package --list --locked --allow-dirty
+      - run: cargo package --locked --allow-dirty
 
   wheels:
     needs: check
@@ -77,13 +83,13 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: "wheel-${{ matrix.os }}", path: dist }
 
-  # Each cp39-abi3 wheel installed and tested across Python 3.11-3.14 on Linux (x86_64/arm64) & macOS.
+  # Each cp39-abi3 wheel installed and tested across Python 3.9 (minimum supported) and 3.11-3.14 on Linux (x86_64/arm64) & macOS.
   test-wheels:
     needs: wheels
     strategy:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
-        python: ["3.11", "3.12", "3.13", "3.14"]
+        python: ["3.9", "3.11", "3.12", "3.13", "3.14"]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

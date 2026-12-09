@@ -2,10 +2,10 @@
 
 > [Documentation Hub](README.md) · **CLI Reference** · [Examples](EXAMPLES.md) · [Statistical Methods](STATISTICAL_METHODS.md) · [Migration Guide](MIGRATION_FROM_COMBINE.md) · [Validation & Benchmarks](VALIDATION_AND_BENCHMARKS.md)
 
-`hep-combine` provides two full command-line interfaces in one static binary:
+`hep-combine` provides two full command-line interfaces in one self-contained native binary with no ROOT or Python runtime (fully static Linux binaries via `scripts/build_static_musl.sh`; macOS links only system `libSystem`/`libiconv`):
 
 1. **Native subcommands (`hep-combine <command> ...`)** — 40 single-step, multi-threaded commands with structured JSON outputs, optional FIPS 180-4 SHA-256 provenance stamping (`--provenance`), vector PDF/SVG/PNG plots, and statistically exact defaults.
-2. **Drop-in `combine` mode (`hep-combine combine -M <Method> ...` or via a symlink named `combine`)** — accepts CMS Combine flags under Boost `program_options` parsing rules and writes real uncompressed ROOT files (`hepCombine*.root`, `hepFitDiagnostics*.root` — prefixed with `hep` so R&D outputs are never confused with official CMS Combine files) readable by ROOT and `uproot` with zero ROOT installation.
+2. **Combine-style `combine` mode (`hep-combine combine -M <Method> ...` or via a symlink named `combine`)** — accepts CMS Combine flags under Boost `program_options` parsing rules and writes real uncompressed ROOT files (`hepCombine*.root`, `hepFitDiagnostics*.root` by default so R&D outputs never overwrite official CMS Combine files; pass `--combine-filenames` to write `higgsCombine*.root` / `fitDiagnostics*.root`) readable by ROOT and `uproot` with zero ROOT installation.
 
 ---
 
@@ -27,11 +27,11 @@ Run `hep-combine --help` for concise usage, `hep-combine --version` (`-V`) for t
 
 | Command | Synopsis & Key Options | Description |
 |---|---|---|
-| `fit` | `hep-combine fit <card> [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R] [--r-max R] [--fix p=v] [--freeze SEL] [--freeze-groups GRP] [--starts N] [--json FILE] [--provenance] [--mass M]` | L-BFGS-B + exact Newton MLE fit, Hesse errors, weakest Hessian eigenvectors, and `--starts N` multi-start minima discovery |
+| `fit` | `hep-combine fit <card> [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R] [--r-max R] [--fix p=v] [--freeze SEL] [--freeze-groups GRP] [--starts N] [--json FILE] [--provenance] [--mass M]` | Hessian-preconditioned active-set L-BFGS-B + exact Newton MLE fit, Hesse errors, weakest Hessian eigenvectors, and `--starts N` multi-start minima discovery |
 | `limits` | `hep-combine limits <card> [...] [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R] [--qtilde 0\|1] [--rule CLs\|Pmu] [--signal-for-expected R] [--single-point R] [--cl 0.95] [--blind] [--ws NAME] [--data NAME] [--json limits.json] [--provenance] [--mass M]` | Asymptotic CLs or `Pmu` upper limits (`-2σ`, `-1σ`, median, `+1σ`, `+2σ`, observed) across one or many cards/workspaces |
 | `significance` | `hep-combine significance <card> [...] [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R] [--uncapped] [--pvalue] [--null-signal R] [--expected [--expect-signal 1]] [--ws NAME] [--data NAME] [--json FILE] [--provenance] [--mass M]` | Profile-likelihood discovery significance $Z$ and one-sided $p$-value (observed or Asimov expected) |
 | `diagnostics` | `hep-combine diagnostics <card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R] [--toys N] [--groups groups.toml] [--skip-sb] [--robust-hesse] [--freeze SEL] [--freeze-groups GRP] [--do95] [--init-from-bonly] [--save-norms] [--no-plots] [--format pdf\|png\|svg] [--mass M]` | Full `FitDiagnostics`: B-only and S+B fits, pulls, correlations, pre/post-fit yields, z-scores, CSVs, and optional stack/pull plots |
-| `impacts` | `hep-combine impacts <card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min 0] [--expected [--expect-signal 1]] [--top 30] [--format pdf\|png\|svg] [--mass M]` | Exact profile-likelihood 68% nuisance intervals and POI shifts; writes `impacts.json` (CombineHarvester schema) and `impacts.pdf` |
+| `impacts` | `hep-combine impacts <card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min 0] [--expected [--expect-signal 1]] [--top 30] [--format pdf\|png\|svg] [--mass M]` | `rayon`-parallel exact profile-likelihood 68% nuisance intervals and POI shifts (with shared cached Hessian `Metric`); writes `impacts.json` (CombineHarvester schema) and `impacts.pdf` |
 | `pulls` | `hep-combine pulls <card> [--pull-def relDiffAsymErrs\|diffPullAsym\|unconstPullAsym\|compatAsym] [--sort abs_pull\|constraint\|impact\|name] [--format text\|markdown\|latex\|json] [--top N] [--mass M]` | All four CMS nuisance pull definitions (`diffNuisances.py` replacement with corrected `compatAsym`) |
 | `breakdown` | `hep-combine breakdown <card> [--groups g1,g2,...] [--mass M] [--json FILE]` | Single-command stat/syst uncertainty breakdown freezing nuisance groups sequentially |
 | `postfit-shapes` | `hep-combine postfit-shapes <card> --out shapes.root [--toys N] [--covariance] [--freeze p1,p2] [--json summary.json] [--mass M]` | Physical-bin-edge pre/post-fit `TH1`/`TH2` shapes (`PostFitShapesFromWorkspace` replacement) with Schur-complement freezing |
@@ -57,32 +57,32 @@ Run `hep-combine --help` for concise usage, `hep-combine --version` (`-V`) for t
 | `gof` | `hep-combine gof <card> [--algo saturated\|ks\|ad] [--toys 200] [--seed 1] [--mass M] [--json gof.json] [--plot gof.pdf]` | Toy-calibrated Goodness-of-Fit (saturated Baker–Cousins, discrete KS, or Anderson–Darling) |
 | `hybrid-limits` | `hep-combine hybrid-limits <card> [--test-stat LHC\|LEP\|TEV\|LHCFC\|Profile\|MLZ] [--mode frequentist\|prior\|no-syst] [--rule CLs\|Pmu] [--toys 500] [--cl 0.95] [--expected] [--r-min X] [--r-max Y] [--seed S] [--grid-out FILE] [--from-grid FILE] [--plot FILE] [--json FILE] [--mass M]` | Parallel toy-based `HybridNew` CLs/`Pmu` upper limits, adaptive grid search, and race-free JSON grid merging |
 | `feldman-cousins` | `hep-combine feldman-cousins <card> [--cl 0.90] [--toys 500] [--points 25] [--r-min X] [--r-max Y] [--mode frequentist\|prior\|no-syst] [--seed S] [--json FILE] [--mass M]` | Frequentist 1D/2D Feldman–Cousins unified confidence intervals |
-| `toys` | `hep-combine toys <card> --toys N [--r 1.0] [--mode frequentist\|prior\|no-syst] [--seed S] [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--mass M] --out toys.json` | Bit-reproducible SplitMix64 toy dataset generation |
+| `toys` | `hep-combine toys <card> --toys N [--r 1.0] [--mode frequentist\|prior\|no-syst] [--seed S] [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--mass M] --out toys.json` | Bit-reproducible per-platform SplitMix64 toy dataset generation (independent of `rayon` thread count) |
 | `lee` | `hep-combine lee <scan.json> [--c0 1.0] [--z-max Z] [--json FILE]` | Exact Gross–Vitells look-elsewhere-effect global $p$-value and trial factor from a mass/parameter scan |
-| `batch-script` | `hep-combine batch-script --backend condor\|slurm --command CMD --grid-points r1,r2,... --out DIR [--name NAME] [--toys N] [--jobs-per-point N] [--seed S] [--test-stat STAT] [--mode MODE] [--rule RULE] [--cl CL] [--threads N] [--walltime T] [--partition P] [--memory-mb M]` | Generate HTCondor or Slurm batch submission campaigns for distributed `HybridNew` grids |
-| `bayesian` | `hep-combine bayesian <card> [--method simple\|toymc\|mcmc\|hmc] [--prior flat\|jeffreys\|log-uniform] [--interval upper\|central\|hpd] [--cl 0.95] [--chains 4] [--samples 2000] [--burn-in 500] [--toys N] [--seed S] [--r-min X] [--r-max X] [--mass M] [--json OUT] [--chains-json OUT]` | Bayesian credible intervals via Gauss–Kronrod quadrature (`simple`), `toymc`, Metropolis–Hastings (`mcmc`), or Hessian-preconditioned HMC (`hmc`) with split-$\hat{R}$ / ESS diagnostics |
+| `batch-script` | `hep-combine batch-script --backend condor\|slurm --command CMD --grid-points r1,r2,... --out DIR [--name NAME] [--toys N] [--jobs-per-point N] [--seed S] [--test-stat STAT] [--mode MODE] [--rule RULE] [--cl CL] [--threads N] [--walltime T] [--partition P] [--memory-mb M]` | Generate HTCondor or Slurm batch submission campaigns for distributed `HybridNew` grids (emits `hybrid-limits --from-grid` merge command) |
+| `bayesian` | `hep-combine bayesian <card> [--method simple\|toymc\|mcmc\|hmc] [--prior flat\|jeffreys\|1/sqrt(r)\|log-uniform] [--interval upper\|central\|hpd] [--cl 0.95] [--chains 4] [--samples 2000] [--burn-in 500] [--toys N] [--seed S] [--r-min X] [--r-max X] [--mass M] [--json OUT] [--chains-json OUT]` | Bayesian credible intervals via Gauss–Kronrod quadrature (`simple`), `toymc`, Metropolis–Hastings (`mcmc`), or Hessian-preconditioned HMC (`hmc`) with split-$\hat{R}$ / ESS diagnostics (`jeffreys`/`1/sqrt(r)` is exact 1D Jeffreys without nuisances and nominal-nuisance Schur-complement Fisher prior with nuisances) |
 | `ccc` | `hep-combine ccc <card> [--group NAME=PAT] [--r-min X] [--r-max X] [--fixed-r X] [--mass M] [--json OUT]` | `ChannelCompatibilityCheck`: per-channel/group signal-strength consistency $\chi^2$, $p$-value, and Minos intervals |
 
 ### 1.5 Parametric Workspaces & `RooMultiPdf` Discrete Profiling
 
 | Command | Synopsis & Key Options | Description |
 |---|---|---|
-| `inspect-workspace` | `hep-combine inspect-workspace <file> [--ws NAME] [--export-hs3 OUT.json] [--json]` | Inspect binary `.root` `RooWorkspace`, declarative `.toml`/`.json`, or HS3 `v0.2` files and optionally export HS3 |
-| `parametric-fit` | `hep-combine parametric-fit <file> [--ws NAME] [--data NAME] [--pois LIST] [--fix p=v] [--r-min X] [--r-max X] [--mass M] [--snapshot NAME] [--sumw2] [--strategy auto\|exhaustive\|coord\|bnb] [--json OUT] [--plot OUT] [--channel CH] [--bins 40] [--log-y]` | Unbinned/binned extended maximum-likelihood fit with analytic gradients, optional `SumW2Error` sandwich covariance, and fit+pull plot |
-| `envelope-scan` | `hep-combine envelope-scan <file> [--ws NAME] [--data NAME] [--poi NAME] [--min LO] [--max HI] [--points N] [--strategy auto\|exhaustive\|coord\|bnb] [--fix p=v] [--stat-only] [--mass M] [--json OUT] [--plot OUT]` | 1D `RooMultiPdf` discrete-profiling envelope scan with switching points, exact Branch-and-Bound, and smooth Laplace-BMA overlay |
+| `inspect-workspace` | `hep-combine inspect-workspace <file> [--ws NAME] [--export-hs3 OUT.json] [--json]` | Inspect binary `.root` `RooWorkspace` (supported class subset), declarative `.toml`/`.json`, or HS3 `v0.2` files and optionally export HS3 |
+| `parametric-fit` | `hep-combine parametric-fit <file> [--ws NAME] [--data NAME] [--pois LIST] [--fix p=v] [--r-min X] [--r-max X] [--mass M] [--snapshot NAME] [--sumw2] [--asymptotic-error] [--strategy auto\|exhaustive\|coord\|bnb] [--json OUT] [--plot OUT] [--channel CH] [--bins 40] [--log-y]` | Unbinned/binned extended ML fit with analytic gradients, optional `--sumw2` (RooFit `SumW2Error` $H_1^{-1} H_2 H_1^{-1}$) or `--asymptotic-error` (Huber–White/Langenbruch sandwich $H^{-1} J H^{-1}$), and fit+pull plot |
+| `envelope-scan` | `hep-combine envelope-scan <file> [--ws NAME] [--data NAME] [--poi NAME] [--min LO] [--max HI] [--points N] [--strategy auto\|exhaustive\|coord\|bnb] [--fix p=v] [--stat-only] [--mass M] [--json OUT] [--plot OUT]` | 1D `RooMultiPdf` discrete-profiling envelope scan with switching points, Branch-and-Bound pruning (`bnb`, multi-slot), and smooth AIC-weighted model average overlay |
 | `bias-study` | `hep-combine bias-study <file> [--ws NAME] [--data NAME] [--poi NAME] [--toys N] [--inject 0,1] [--truth LIST] [--fit-fixed] [--fix p=v] [--strategy auto\|exhaustive\|coord\|bnb] [--seed S] [--threshold 0.14] [--mass M] [--json OUT] [--plot OUT]` | Single-command $M \times M$ discrete-profiling bias & coverage study across injected signals |
 
-### 1.6 Mega-Scale Inference, Interoperability & Tooling
+### 1.6 High-Dimensional Inference, Interoperability & Tooling
 
 | Command | Synopsis & Key Options | Description |
 |---|---|---|
-| `krylov-fit` | `hep-combine krylov-fit <card> [--fix p=v] [--tol 1e-6] [--max-iter 100] [--r-min X] [--r-max X] [--mass M] [--json OUT]` | Matrix-free trust-region Newton-CG fit with exact dual-number Hessian-vector products ($O(\text{nnz})$, zero $N \times N$ allocation) |
+| `krylov-fit` | `hep-combine krylov-fit <card> [--fix p=v] [--tol 1e-6] [--max-iter 100] [--r-min X] [--r-max X] [--mass M] [--json OUT]` | Matrix-free trust-region Newton-CG fit with exact dual-number Hessian-vector products ($O(\text{nnz})$, zero $N \times N$ allocation; returns POI errors without full covariance) |
 | `global-impacts` | `hep-combine global-impacts <card> [--poi NAME] [--groups groups.toml] [--r-min X] [--r-max X] [--mask SPEC] [--krylov] [--mass M] [--json OUT]` | Exact orthogonal global-observable variance decomposition (RABBIT / `SMP-23-002`) via a single dense or `--krylov` adjoint solve |
-| `hs3` | `hep-combine hs3 <input> [--to-hs3 OUT] [--to-pyhf OUT] [--patch FILE] [--name NAME] [--fit] [--limits] [--mass M] [--json OUT]` | Auto-detecting bidirectional HS3 `v0.2` and `pyhf v1.0.0` JSON converter, RFC 6902 patchset applier, and direct fitter |
-| `simplified` | `hep-combine simplified <input> [--toys N] [--seed S] [--mask SPEC] [--allow-clamp] [--json OUT] [--mode sl1\|sl2] [--fit] [--limits] [--significance] [--mass M]` | Extract or evaluate CMS Simplified Likelihoods (`SLv1` `overall_total_covar` and `SLv2` `overall_total_M3`) |
+| `hs3` | `hep-combine hs3 <input> [--to-hs3 OUT] [--to-pyhf OUT] [--patch FILE] [--name NAME] [--fit] [--limits] [--mass M] [--json OUT]` | Auto-detecting bidirectional HS3 `v0.2` (ROOT `6.34` `RooJSONFactoryWSTool` compatible) and `pyhf v1.0.0` JSON converter, RFC 6902 patchset applier, and direct fitter |
+| `simplified` | `hep-combine simplified <input> [--toys N] [--seed S] [--mask SPEC] [--allow-clamp] [--json OUT] [--mode sl1\|sl2] [--fit] [--limits] [--significance] [--mass M]` | Extract or evaluate `hep-combine` `cms-simplified-likelihood` `SLv1` (`overall_total_covar`) and `SLv2` (`overall_total_M3`) JSON |
 | `quirks` | `hep-combine quirks [--json]` | Print the full CMS Combine compatibility quirk registry |
 | `migrate` | `hep-combine migrate [--json]` | Print the CMS Combine $\to$ `hep-combine` migration cheat-sheet |
-| `combine` | `hep-combine combine -M <Method> <card\|ws> [flags...]` | Drop-in CMS Combine CLI (also triggered automatically when invoked via a symlink named `combine`) |
+| `combine` | `hep-combine combine -M <Method> <card\|ws> [flags...]` | Combine-style CMS Combine CLI (also triggered automatically when invoked via a symlink named `combine`) |
 
 ### 1.7 `groups.toml` Format & `--provenance`
 
@@ -117,25 +117,33 @@ Passing `--provenance` to native `fit`, `limits`, or `significance` records dete
 
 ---
 
-## 2. Drop-in `combine` CLI Compatibility
+## 2. Combine-style `combine` CLI Compatibility
 
-`hep-combine combine` takes Combine's flags and writes Combine's files, so scripts need no changes. Create a symlink named `combine` pointing at `hep-combine` and it answers to that name automatically:
+`hep-combine combine` implements a Combine-style CLI under Boost `program_options` parsing rules (also triggered automatically via a symlink named `combine`). By default, output files carry the safety prefixes `hepCombine*.root` / `hepFitDiagnostics*.root` so R&D runs never overwrite official CMS Combine files; pass `--combine-filenames` to write `higgsCombine*.root` / `fitDiagnostics*.root`.
 
 ```sh
 ln -s "$(which hep-combine)" combine
-./combine -M AsymptoticLimits card.txt -n .x -m 120 [--qtilde 0 --rule Pmu]   # hepCombine.x.AsymptoticLimits.mH120.root
+./combine -M AsymptoticLimits card.txt -n .x -m 120 [--qtilde 0 --rule Pmu] [--combine-filenames]
 ./combine -M Significance -t -1 --expectSignal 1 [--uncapped 1 --pvalue] card.txt
-./combine -M FitDiagnostics card.txt --saveShapes --saveWithUncertainties [--rMin -5 --robustHesse 1]
-./combine -M MultiDimFit --algo singles|grid|contour2d|cross|random|fixed|impact|mus card.txt
+./combine -M FitDiagnostics card.txt --saveShapes --saveWithUncertainties [--rMin -5 --robustHesse 1 --runawayScan]
+./combine -M MultiDimFit --algo singles|grid|contour2d|cross|random|fixed|impact|mus [--no-continuation] card.txt
 ./combine -M HybridNew --LHCmode LHC-limits -T 2000 [--expectedFromGrid 0.5] card.txt
 ./combine -M FeldmanCousins --cl 0.90 -T 1000 card.txt
 ./combine -M GenerateOnly -t 500 --saveToys card.txt
 ./combine -M GoodnessOfFit --algo saturated|KS|AD card.txt [-t 500 --toysFrequentist]
 ./combine -M ChannelCompatibilityCheck card.txt [--group ee=ch_ee --fixedSignalStrength 1]
-./combine -M BayesianSimple|BayesianToyMC|MarkovChainMC card.txt [--cl 0.95 --proposal hmc]
+./combine -M BayesianSimple|BayesianToyMC|MarkovChainMC card.txt [--cl 0.95 --prior flat|jeffreys|1/sqrt(r) --proposal hmc]
 ```
 
-The output files are real ROOT files written uncompressed without ROOT by [`hep-root`](https://crates.io/crates/hep-root)'s writer and read by ROOT and `uproot`. Built-in and declarative TOML/JSON physics models (`-P`/`--physicsModel` and `--PO`), `--channel-masks`, negative `--rMin`, multi-POI workflows, binary `.root` `RooWorkspace` / declarative TOML / HS3 `v0.2` / `pyhf` inputs, unbinned EML, `RooMultiPdf` discrete profiling, `Bayesian*`/MCMC+HMC, `ChannelCompatibilityCheck`, `KS`/`AD` GoF, `--saveToys`, `--saveNLL`, and semantic `--X-rtd` controls all work end-to-end without ROOT or `text2workspace.py`. A flag it does not know stops the run, and `-h` prints the ones it takes.
+**Scope & compatibility notes:**
+- **ROOT outputs without ROOT:** Output files are real uncompressed ROOT files written via [`hep-root`](https://crates.io/crates/hep-root) `0.8.0` and readable by ROOT and `uproot`. However, `hep-combine` does **not** serialize RooFit C++ `RooFitResult` (`fit_s`/`fit_b`), `nuisances_prefit`, `norm_*` `RooArgSet`, or `RooWorkspace` objects (see [§2.6](#26-output-root-file-schema--intentional-differences)), so downstream Combine scripts that open those objects (`diffNuisances.py`, `PostFitShapesFromWorkspace`, `combineTool.py -M Impacts`) cannot consume `hepFitDiagnostics*.root` directly — use native `hep-combine pulls`, `postfit-shapes`, and `impacts`.
+- **Datacard vs workspace inputs:** All 14 `-M` methods run on binned text datacards without `text2workspace.py`, including `-P`/`--physicsModel` + `--PO`, `--channel-masks`, negative `--rMin`, `--saveToys`, `--saveNLL`, and semantic `--X-rtd`. On binary `.root` `RooWorkspace` (supported class subset; note 1D `FastVerticalInterpHistPdf2` from non-`autoMCStats` `text2workspace.py` is not decoded — pass the text datacard directly) or declarative `.toml`/`.json`/HS3 workspace inputs, **5 methods** (`FitDiagnostics`/`MaxLikelihoodFit`, `MultiDimFit`, `Significance`/`ProfileLikelihood`, `AsymptoticLimits`, `GenerateOnly`) are supported, and `--physicsModel`/`--PO` are refused (they apply to datacards only).
+- **Method-specific defaults & opt-in flags:**
+  - **`--combine-filenames`:** Writes `higgsCombine*.root` / `fitDiagnostics*.root` instead of the default `hepCombine*.root` / `hepFitDiagnostics*.root`.
+  - **`HybridNew` default without `--LHCmode`:** Matches CMS Combine `v10.3.1` (`LEP` test statistic + prior-predictive / Cousins–Highland toys + `CLs` rule). Pass `--LHCmode LHC-limits` (or `LHC-significance`, `LHC-feldman-cousins`) for LHC frequentist toys.
+  - **`FitDiagnostics` `--runawayScan`:** Opt-in (off by default, matching Combine). Pass `--runawayScan` (or `--deepest`) on binned datacards to scan for deeper `autoMCStats` minima.
+  - **`MultiDimFit` `--no-continuation` / `--continuation 0|1`:** 1D/2D grid scans run in parallel via `rayon` (with parallel continuation sweep by default); pass `--no-continuation` or `--continuation 0` to disable continuation.
+- A flag `hep-combine combine` does not know stops the run, and `-h` prints the ones it takes.
 
 To control the seven documented CMS Combine edge-case quirks (`Q003`–`Q012`), pass `--quirks strict` (default in `combine` mode), `--quirks safe` (statistically exact), or `--quirks list` (see §4 of the [Migration Guide](MIGRATION_FROM_COMBINE.md)).
 
@@ -212,8 +220,8 @@ To avoid silently producing misleading numbers where Combine itself prints broke
 
 ### 2.6 Output ROOT File Schema & Intentional Differences
 
-- **`hepCombine<name>.<Method>.mH<mass>[.<seed>].root`:** Prefixed with `hepCombine` (distinct from official CMS Combine's `higgsCombine*.root` so R&D outputs are never confused with official collaboration files). Contains the `toys` directory and the `limit` `TTree` (plus companion `.toys.json` when `--saveToys` is used in `GenerateOnly`, and `nll`/`nll0` branches when `--saveNLL` is passed to `MultiDimFit`).
-- **`hepFitDiagnostics<name>.root`:** Prefixed with `hepFitDiagnostics` (distinct from official Combine's `fitDiagnostics*.root`), laid out in Combine's exact directory and branch order:
+- **`hepCombine<name>.<Method>.mH<mass>[.<seed>].root`** *(or `higgsCombine...` with `--combine-filenames`)*: Prefixed with `hepCombine` by default (distinct from official CMS Combine's `higgsCombine*.root` so R&D outputs are never confused with official collaboration files). Contains the `toys` directory and the `limit` `TTree` (plus companion `.toys.json` when `--saveToys` is used in `GenerateOnly`, and `nll`/`nll0` branches when `--saveNLL` is passed to `MultiDimFit`).
+- **`hepFitDiagnostics<name>.root`** *(or `fitDiagnostics<name>.root` with `--combine-filenames`)*: Prefixed with `hepFitDiagnostics` by default, laid out in Combine's directory and branch order:
   - With `--saveShapes`: `shapes_prefit`, `shapes_fit_b`, `shapes_fit_s` (omitted for skipped/failed fits), one directory per channel holding `data` (`TGraphAsymmErrors` with ROOT's exact Garwood Poisson errors, titled after the channel's first process), each non-zero-rate process (`TH1F` in Combine's normalization order), `total`, `total_signal`, `total_background` (when present), and `total_covar` (`TH2F`, zeroed unless `--saveWithUncertainties`). Multi-channel cards pad narrower channels to the widest bin count (`0`, or `1e-9 * rate` without `autoMCStats`). A card without a `shapes` line produces empty shape directories (like Combine with `--forceRecreateNLL`), with a note that `shapes * * FAKE` turns each channel into a 1-bin shape.
   - `tree_fit_sb`, `tree_fit_b`, `tree_prefit`: fit status, `r` and errors (`rErr` uses Minuit's bounded `Int2extError` transform even at `r = 0`), `nll_min` (and `nll_nll0`), every global observable (`<name>_In`, none for `lnU`/`shapeU`), then every free nuisance in card order followed by `autoMCStats` parameters. Frozen nuisances retain `<name>_In` only. Skipped/failed fits store Combine's placeholders (`status = -1`, `-999`). When Minuit has nothing to fit in the B-only fit (no free nuisances and `autoMCStats` handled analytically), `tree_fit_b` records `status = -1` and omits `shapes_fit_b` (and cards with no constrained nuisances omit `shapes_prefit` and empty `tree_prefit`).
   - With `--robustHesse 1`: `rErr` is the robust-covariance error and the printed/stored interval spans `r`'s full range (matching Combine's robust result, with an explanatory note).
@@ -231,7 +239,7 @@ To avoid silently producing misleading numbers where Combine itself prints broke
 - **`--robustFit 1` and `FITTER_*` defines:** `hep-combine` finds exact $\Delta\mathrm{NLL} = 0.4945$ crossings without Combine's `FITTER_NEW_CROSSING_ALGO` (`±0.1` drift) or `FITTER_DYN_STEP` (`0.002` drift) approximation noise.
 - **Unbounded likelihoods & asymmetric `param` toys:** A card with no lower/upper bound on `r` (e.g. an unconstrained `rateParam` on the sole background) has no meaningful limit in either tool; asymmetric `param` lines (`-0.5/+2`) use a symmetric toy observable constraint.
 - **Native vs `combine` ranges:** Native `hep-combine` commands (`fit`, `limits`, `significance`, `diagnostics`, `impacts`) fit without `±7`/`±4` Gaussian nuisance bounds (like `FitDiagnostics`); use `hep-combine combine` when you want method-specific Combine bounds.
-- **Multiple minima with `autoMCStats`:** Because a process's MC error scales with its rate, inflating a process can create a distant second minimum. `-M FitDiagnostics` checks for a deeper minimum and warns (`--deepest` fits from it); native `hep-combine fit --starts N` enumerates all distinct minima.
+- **Multiple minima with `autoMCStats`:** Because a process's MC error scales with its rate, inflating a process can create a distant second minimum. `-M FitDiagnostics` does not run the `autoMCStats` runaway-minimum scan by default (matching Combine); pass `--runawayScan` (or `--deepest` to refit from a deeper minimum) on binned datacards, or use native `hep-combine fit --starts N` to enumerate all distinct minima.
 
 ---
 

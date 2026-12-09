@@ -4,8 +4,10 @@
 //! Text understands the subset of matplotlib's mathtext the plots use: `$...$` for math, `^{}` and `_{}` (also
 //! together), Greek letters, `\tilde{}`, `\hat{}`, `\mathbf{}`, `\mathit{}`, `\mathdefault{}`, `\pm`, `\rightarrow`,
 //! `\times`, `\,` and `\ `. As in mathtext, latin and lowercase Greek letters in math are italic, spaces are
-//! ignored and operators get space around them. The fonts are matplotlib's, DejaVu Sans (regular, bold, oblique),
-//! embedded (subset to Latin, Greek and the symbols above), so every format looks the same on every machine.
+//! ignored and operators get space around them. The bundled fonts are matplotlib's **DejaVu Sans**
+//! (regular, bold, oblique; derived from Bitstream Vera with glyphs from Arev — see
+//! `assets/fonts/LICENSE_DEJAVU` for the full Bitstream Vera and Arev license terms), embedded
+//! (subset to Latin, Greek and the symbols above), so every format looks the same on every machine.
 
 use std::fmt::Write as _;
 use std::path::Path;

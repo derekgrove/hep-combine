@@ -2,7 +2,7 @@
 
 > [Documentation Hub](README.md) · [CLI Reference](CLI_REFERENCE.md) · [Examples](EXAMPLES.md) · [Statistical Methods](STATISTICAL_METHODS.md) · [Migration Guide](MIGRATION_FROM_COMBINE.md) · **Validation & Benchmarks**
 
-This guide documents `hep-combine validate` (including byte-level parity with CombineHarvester's `ValidateDatacards.py`), exhaustive numerical verification against CMS Combine `v10.3.1` / `v11.1.0`, performance benchmarks, and security / interchange trust boundaries.
+This guide documents `hep-combine validate`, repo-reproducible numerical oracles and benchmarks against live CMS Combine `v10.3.1` (`ROOT 6.34.10` / `6.30.07`), version-stamped historical validation sweeps (`combine-fit v0.3.2` / `v1.0.1`), and binary ROOT / interchange security boundaries. CLI option semantics track CMS Combine `v10.3.1` / `v11.1.0`; all stored numerical oracles in this repository are measured against live CMS Combine `v10.3.1`.
 
 ---
 
@@ -72,13 +72,12 @@ Three artefacts of `ValidateDatacards.py` are faithfully reproduced in `validati
 
 **`RooWorkspace` reading in `validate`:** Processes in a `RooWorkspace` follow CombineHarvester (`LoadShapes`, `Process::rate()`) using `hep-root`'s RooFit reader without evaluating arbitrary expressions. A matching dataset supplies the rate via its sum of entries (`RooDataHist` / `RooDataSet` weights); otherwise the object is treated as a PDF (any `RooAbsReal`) and the card's rate value remains (including `-1`, even when absent, as CombineHarvester permits). Either is multiplied by a `RooRealVar` `<object>_norm` if present, evaluated at the last `param` or `rateParam` value (clipped to range; `extArg` does not set it). A PDF whose `shapes` line has a systematics pattern looks up its normalization under that pattern with `$SYSTEMATIC` left literal. A `shape` systematic on such a process uses the `Up`/`Down` `RooDataHist` sum-of-entries ratios to nominal from the systematics-pattern workspace; without a pattern, or with PDFs, the card's values remain (`1` → `value_u = 1`, `value_d = 0`, an empty Down side). Whenever evaluation would be required or `hep-root` cannot decode a workspace layout, `workspaceNotEvaluated` explains why and skips dependent checks rather than guessing.
 
-### 1.4 684-Card Parity Comparison & Known Gaps
+### 1.4 In-Repository Validation Check & Historical 684-Card Sweep
 
-Compared against `ValidateDatacards.py` itself (`CombineHarvester` commit `54fbb7a`, built against Combine `v10.3.1` and ROOT `6.34.10`) across **684 datacards** — the test fixtures and 258 generated test cards, 149 synthetic cards, all 176 cards in Combine's `data/` directory, and 98 single-behavior probe cards:
-
-- **524 cards:** `validation.json` files are **byte-for-byte identical**, with identical printed summaries (**3,307 numbers** on Combine's own cards alone).
-- **155 cards:** `ValidateDatacards.py` crashes/stops and `hep-combine validate` emits an accurate `officialToolStops` finding (zero false positives — never reports a stop when the official tool succeeds).
-- **5 cards:** The documented gaps below. *(Occasional transient ROOT-interpreter crashes in `ValidateDatacards.py` on otherwise valid cards were re-run.)*
+- **In-repository CI test (`tests/validate.rs`):** Verifies `hep-combine validate --official-json` against [`tests/vectors/validate/official.json`](../tests/vectors/validate/official.json), whose expected JSON is hand-derived from CombineHarvester's `ValidationTools.cc` / `ValidateDatacards.py` rules (it is not a stored `ValidateDatacards.py` transcript).
+- **Historical measurement (`combine-fit v0.3.2`, external 684-card corpus not shipped in this repository):** Compared against `ValidateDatacards.py` itself (`CombineHarvester` commit `54fbb7a`, built against Combine `v10.3.1` and ROOT `6.34.10`) across **684 datacards** — 505 generated/synthetic/probe cards (258 generated test cards, 149 synthetic cards, 98 single-behavior probe cards), 176 cards from Combine's `data/` directory, and test fixtures (reproduction requires an external CombineHarvester build and the unshipped corpus):
+  - **524 of 529 comparable cards** (`validation.json` byte-for-byte identical with identical printed summaries; 3,307 numbers on Combine's own cards alone), plus **5** documented gaps below;
+  - **155 cards** where `ValidateDatacards.py` crashed/stopped and `hep-combine validate` emitted an accurate `officialToolStops` finding (zero false positives — never reported a stop when the official tool succeeded). *(Occasional transient ROOT-interpreter crashes in `ValidateDatacards.py` on otherwise valid cards were re-run.)*
 
 **Documented gaps between `hep-combine validate --official-json` and `ValidateDatacards.py`:**
 
@@ -94,20 +93,55 @@ Compared against `ValidateDatacards.py` itself (`CombineHarvester` commit `54fbb
 
 ## 2. Numerical Validation Against CMS Combine `v10.3.1`
 
-Checked against CMS Combine `v10.3.1` in its standalone container on real analysis cards, synthetic probe cards, a 144-bin / 4-`lnN` card, and a 456-bin / 21-process / 45-`lnN` card. Generic comparison scripts live in `references/` (`extract_fitdiagnostics.py`, `compare_with_combine.py`, and `references/validate_datacards/`).
+This section separates **repo-reproducible CI oracles** (verified on every `cargo test --locked` run on the current `hep-combine 1.2.2` codebase: **74 test suites / 838+ tracked tests**, 0 failed, 4 wall-clock benchmark assertions marked `#[ignore]`) from **historical external measurements** recorded with earlier releases on external/private card sets.
 
-### 2.1 Core Likelihood, Limits, Significance, Diagnostics & Shapes
+### 2.1 Repo-Reproducible Oracles & Interop Tests (`hep-combine 1.2.2`, CI-Verified)
 
-- **Likelihood:** At Combine's best-fit point, post-fit yields match in every channel to the precision Combine stores.
-- **Expected & observed limits:** Identical to **5 significant digits** across all five expected quantiles and the observed limit once Combine's search/minimizer tolerances (`--rRelAcc`, minimizer tolerance) are tightened.
-- **Significance:** Expected significance agrees to **`1e-6`**.
-- **`FitDiagnostics`:** Post-fit nuisances (values and errors) agree to **4 decimal places**; pre/post-fit yields agree to **`1e-7`**. With `--toys`, uncertainties match within Combine's 200-draw Monte Carlo noise; with `20,000` draws on both sides, every bin error of a low-statistics card (`prefit`, `fit_b`, `fit_s`) agrees within **`1.7%`**.
-- **`FitDiagnostics` ROOT files (`hep-combine combine -M FitDiagnostics --saveShapes --saveWithUncertainties`):** Verified across seven synthetic cards and probe cards (zero rates, `FAKE` and mixed channels, rate formulas, `-t -1`, `--skipBOnlyFit`, `--skipSBFit`). Object layout and tree branch order match Combine (modulo omitted RooFit C++ objects). Data `TGraphAsymmErrors` and `tree_prefit` are identical; Garwood Poisson errors match ROOT bit-for-bit across `2,213` counts (ROOT `6.34` and `6.38` on macOS arm64; Linux libm `exp`/`log` can shift the last bit by `2e-16`). `total_covar` diagonals match squared total errors to `1e-7` (`TH2F` float precision); at `20,000` toys, every covariance element is within `0.029` of Combine in $\sqrt{\mathrm{var}_i \mathrm{var}_j}$ units (`shape_auto`; `0.024` on `lowstat`), variances within `2.6%`, correlations within `0.024`, and per-process bin errors within `1.5%` (`1.7%` on `lowstat`). Extra padding bins without `autoMCStats` match pre-fit bit-for-bit. ROOT `6.34`, ROOT `6.38`, and `uproot` read every file identically.
-- **Fits ending on a bound:** On a deficit card ($\hat{r} = 0$), Combine yields signal $0 \pm 0$ and backgrounds `18.003 ± 1.943` and `41.854 ± 3.10` (`40,000` toys); `hep-combine` yields `18.003 ± 1.949` and `41.854 ± 3.108` (`20,000` toys) — whereas using the unreduced full Hessian produced signal `0 ± 3.8` and almost double the total errors. Where the full Hessian is singular (signal only in a zero-event bin with no systematic of its own), holding `r = 0` gives `0.447 ± 0.103` and `43.22 ± 3.48` vs Combine's `0.447 ± 0.102` and `43.22 ± 3.46`. `rErr` is within `5e-4` of Combine in `20` of `23` runs (including three at `r = 0`; the other three are Combine's two `--forceRecreateNLL` runs at `6e-3`/`7e-3` and a flat-valley card).
-- **Impacts:** At tight Combine tolerance, intervals and $\Delta r$ agree within `1%` (`hep-combine` uses exact $\Delta\mathrm{NLL} = 0.5$ crossings; Combine's robust fit stops at `~0.494`).
+#### A. Synthetic 500-Bin / 545-Parameter Combine `v10.3.1` Oracle (`tests/vectors/scale_500bin_combine_oracle.json`)
+
+Measured against live **CMS Combine `v10.3.1`** (`ROOT 6.34.10`, tightened `--rRelAcc 1e-5 --rAbsAcc 1e-6 --cminDefaultMinimizerTolerance 1e-4`) on the tracked synthetic shape datacard [`examples/scale_500bin/card.txt`](../examples/scale_500bin/card.txt) (10 channels, 500 bins, 3,000 cells, 45 explicit parameters + 500 Barlow–Beeston-lite bins):
+
+| Observable / Method | Live Combine `v10.3.1` Reference | `hep-combine 1.2.2` Observed Delta |
+|---|---|---|
+| Global ML `fit` `r_hat` vs `FitDiagnostics` | `0.609353` | `2.79e-5` rel (`hep-combine`: `0.609336`) |
+| Global ML `fit` `r_hat` vs `MultiDimFit` | `0.609334` | `3.56e-6` rel |
+| Global ML `fit` Hesse `r_err` | `0.273303` | `4.82e-4` rel (`hep-combine`: `0.273435`) |
+| Global ML `fit` `ΔNLL` from prefit | `-19.833548` | `3.74e-8` rel |
+| `MultiDimFit --algo singles --robustFit 1` 68% endpoints | `-0.264690 / +0.281156` | `3.80e-4` / `6.07e-4` rel |
+| `AsymptoticLimits` observed (`95%` CLs) | `1.088452` | `1.62e-6` rel (`hep-combine`: `1.088450`) |
+| `AsymptoticLimits` all 5 expected quantiles (`-2σ`..`+2σ`) | `exp0 = 0.514603` (`0.2730..1.0045`) | `<= 2.79e-5` max rel (`hep-combine` `exp0 = 0.514590`) |
+| `Significance` observed $Z$ | `2.345674` | `8.64e-8` rel |
+| `Significance` Asimov expected $Z$ (`--expectSignal 1`) | `3.884011` | `7.84e-8` rel |
+| `MultiDimFit` 10-pt 1D grid (`r in [0, 2]`) `ΔNLL` | `0.0..9.050661` | `1.16e-6` max abs (`1.05e-5` max rel) |
+| Top-3 `Impacts` (`jer_res`, `sf_bkg4`, `sf_bkg3`) `Δr` shifts | `0.08229`, `0.06607`, `0.06360` | `1.62e-4` max abs |
+
+#### B. 16-Entry Live Combine `v10.3.1` Manifest (`tests/vectors/combine_oracle_manifest.json`)
+
+Exercised in CI by `tests/v110_oracle_tiers.rs` (generated by `scripts/refresh_combine_oracles.sh` against live CMS Combine `v10.3.1`, `CMSSW_14_1_0_pre4`, `ROOT 6.30.07`):
+
+- **16 entries** spanning counting, `gmN`/`lnU`, shape, `autoMCStats`, pinned BB-lite, post-fit diagnostics, masked signal regions, narrow unbinned Asimov cards, `HybridNew` toys, 2-POI `multiSignalModel`, and `RooMultiPdf` discrete profiling (`tests/vectors/wave3/t2w_parametric_ws.root`).
+- **CI assertion tolerances:** `0.5%`–`5%` relative across limits/errors/yields (`0.005` abs on significance, `9%` on the `-2σ` discrete expected limit, `0.025` abs on `HybridNew` `CLs`).
+
+#### C. Live ROOT `6.34` `RooJSONFactoryWSTool` HS3 Round-Trip (`tests/wave3a_arch_schema.rs`)
+
+- Verifies bidirectional HS3 `v0.2` JSON export/import directly against live `ROOT 6.34` `RooJSONFactoryWSTool::importJSON` and `exportJSON` for both parametric and binned HistFactory models (executes automatically whenever a Python environment with PyROOT is present; skips gracefully in headless containers without ROOT).
+
+---
+
+### 2.2 Historical Measurements: Core Likelihood, Limits, Significance, Diagnostics & Shapes (`combine-fit v0.3.2` / `v1.0.1`, External Cards)
+
+> **Version & reproducibility note:** The measurements in §§2.2–2.3 below are **historical records from `combine-fit v0.3.2`** (plus one `MultiDimFit` `1,786`-bin real-card check at `v1.0.1` comparing the **dense `fit`** front end against Combine; `krylov-fit` was cross-checked against dense `fit` only, not separately against Combine). They were measured against standalone CMS Combine `v10.3.1` containers on external/private analysis and probe cards (144-bin, 456-bin, 1,786-bin, and probe suites) that are **not shipped in this repository** and are **not** run by `cargo test` or CI. Generic comparison scripts live in `references/` (`extract_fitdiagnostics.py`, `compare_with_combine.py`, and `references/validate_datacards/`).
+
+- **Likelihood:** At Combine's best-fit point, post-fit yields matched in every channel to the precision Combine stored.
+- **Expected & observed limits:** Matched to **5 significant digits** across all five expected quantiles and the observed limit once Combine's search/minimizer tolerances (`--rRelAcc`, minimizer tolerance) were tightened.
+- **Significance:** Expected significance agreed to **`1e-6`**.
+- **`FitDiagnostics`:** Post-fit nuisances (values and errors) agreed to **4 decimal places**; pre/post-fit yields agreed to **`1e-7`**. With `--toys`, uncertainties matched within Combine's 200-draw Monte Carlo noise; with `20,000` draws on both sides, every bin error of a low-statistics card (`prefit`, `fit_b`, `fit_s`) agreed within **`1.7%`**.
+- **`FitDiagnostics` ROOT files (`hep-combine combine -M FitDiagnostics --saveShapes --saveWithUncertainties`):** Verified across seven synthetic cards and probe cards (zero rates, `FAKE` and mixed channels, rate formulas, `-t -1`, `--skipBOnlyFit`, `--skipSBFit`). Object layout and tree branch order matched Combine (modulo omitted RooFit C++ objects). Data `TGraphAsymmErrors` and `tree_prefit` were identical; Garwood Poisson errors matched ROOT bit-for-bit across `2,213` counts (ROOT `6.34` and `6.38` on macOS arm64; Linux libm `exp`/`log` can shift the last bit by `2e-16`). `total_covar` diagonals matched squared total errors to `1e-7` (`TH2F` float precision); at `20,000` toys, every covariance element was within `0.029` of Combine in $\sqrt{\mathrm{var}_i \mathrm{var}_j}$ units (`shape_auto`; `0.024` on `lowstat`), variances within `2.6%`, correlations within `0.024`, and per-process bin errors within `1.5%` (`1.7%` on `lowstat`). Extra padding bins without `autoMCStats` matched pre-fit bit-for-bit. ROOT `6.34`, ROOT `6.38`, and `uproot` read every file identically.
+- **Fits ending on a bound:** On a deficit card ($\hat{r} = 0$), Combine yielded signal $0 \pm 0$ and backgrounds `18.003 ± 1.943` and `41.854 ± 3.10` (`40,000` toys); `combine-fit` yielded `18.003 ± 1.949` and `41.854 ± 3.108` (`20,000` toys) — whereas using the unreduced full Hessian produced signal `0 ± 3.8` and almost double the total errors. Where the full Hessian is singular (signal only in a zero-event bin with no systematic of its own), holding `r = 0` gave `0.447 ± 0.103` and `43.22 ± 3.48` vs Combine's `0.447 ± 0.102` and `43.22 ± 3.46`. `rErr` was within `5e-4` of Combine in `20` of `23` runs (including three at `r = 0`; the other three were Combine's two `--forceRecreateNLL` runs at `6e-3`/`7e-3` and a flat-valley card).
+- **Impacts:** At tight Combine tolerance, intervals and $\Delta r$ agreed within `1%` (`hep-combine` uses exact $\Delta\mathrm{NLL} = 0.5$ crossings; Combine's robust fit stops at `~0.494`).
 - **Z-scores:** Identical saturated $\chi^2$ and per-bin z-scores within toy-based reference precision.
 
-### 2.2 Card Rules, Ranges, CLI Edge Cases, Defines, Robust Fits & Toys
+### 2.3 Historical Measurements: Card Rules, Ranges, CLI Edge Cases, Defines, Robust Fits & Toys (`combine-fit v0.3.2`, External Probe Suites)
 
 - **Card rules (`combineCards.py -S`, `param`, `rateParam`, `extArg`):**
   - Cards produced by `combineCards.py -S` match Combine identically.
@@ -141,27 +175,45 @@ Checked against CMS Combine `v10.3.1` in its standalone container on real analys
   - High/low & single-precision CLs: `--cl 0.999999` (`13.2441` vs `13.2383`), `0.6` (`4.7401` vs `4.7370`), `0.5` (`4.4296` vs `4.4008`), `0.3` on 6 events (`0.1903` vs `0.1900`), float `--cl 0.9999999` (`14.3440` vs `14.3295`; `f64` would give `14.4188`), and `0.99999994` / `0.99999997` (`14.6662` vs `14.6811`).
 - **Toy draws with `autoMCStats`:** On an extreme `lnN = 4.0/0.5` card with MC error exceeding bin content, pre-fit signal error is `0.193–0.196` (6 × 20k runs) vs Combine `0.195–0.198` (4 × 20k runs), and heavy-tailed post-fit total error is `6.7–10.6` vs Combine `6.0–9.9` (8 runs). Where a bin's `autoMCStats` parameter pulls past `7` (400 events on `105 ± 20`: `8.562` in both B-only fits), total error is `12.03–12.15` vs `12.04` (B-only), `20.02–20.22` vs `20.09` (pre-fit), and `13.55–13.69` vs `13.62` (S+B).
 
-### 2.3 Rust vs Python Reference Parity and Multi-Minima Behavior
+### 2.4 Rust vs Python Reference Parity and Multi-Minima Behavior
 
-- **Rust vs pure-Python reference (`python/`):** Exact agreement to **`1e-15`** in the likelihood. Note that `python/` reflects the `0.2` specification: it does not skip card title banners, parses post-`rate` lines and parameters under the earlier rules, draws flat nuisances as Gaussian, uses the full Hessian on bounds, holds `autoMCStats` bin parameters fixed across toy draws, and omits Combine's per-method bounds.
+- **Rust vs pure-Python reference (`python/`, `hep-combine-ref`):** Verified in CI to **`<= 1e-12`** on the core reference card (`tests/hep_combine.rs`, `tests/stats.rs`). The package has been renamed to `hep-combine-ref` (module `hep_combine_ref`, no shadowing `hep-combine` console script) and is frozen at the `v0.2` specification: it does not skip card title banners, parses post-`rate` lines and parameters under the earlier rules, draws flat nuisances as Gaussian, uses the full Hessian on bounds, holds `autoMCStats` bin parameters fixed across toy draws, and omits Combine's per-method bounds.
 - **Cards with multiple minima:** When `hep-combine fit --starts N` finds more than one minimum (commonly caused by same-sided `lnN` factors, flagged by `hep-combine lint`), Combine's Minuit follows whichever minimum its single start reaches. `hep-combine` fits every point of a limit or impact scan from both the nearest prior solution and the global best fit and keeps the deeper minimum, producing an order-independent profile likelihood. On multi-modal cards, the two tools can therefore differ by tens of percent unless started in the same basin — when initialized in the same minimum, they agree to **4–5 significant digits**.
 
 ---
 
 ## 3. Benchmarks & Performance
 
-- **Dense binned fits:** A real **456-bin, 21-process, 45-`lnN`** CMS analysis datacard fits in **under 1 second** end-to-end (including datacard parsing, model compilation, L-BFGS-B + exact Newton polish, and Hessian inversion) with zero ROOT startup overhead.
-- **Mega-scale HL-LHC fits (`1,000+` nuisances):** `hep-combine krylov-fit` and `hep-combine global-impacts --krylov` evaluate exact analytic Hessian-vector products in $O(\text{nnz})$ memory and time with zero $N \times N$ allocations, bypassing dense $O(N^3)$ Cholesky/LU bottlenecks.
-- **Multi-core parallelism:** `impacts`, `scan`, `contour`, `gof`, `hybrid-limits`, `feldman-cousins`, `bayesian`, `ccc`, `envelope-scan`, and `bias-study` parallelize automatically via `rayon` with bit-reproducible SplitMix64 per-toy seeds.
+### 3.1 Repo-Reproducible Benchmarks (`cargo run --release --example bench_scale`)
+
+Measured on this branch (`hep-combine 1.2.2`) with `cargo run --release --example bench_scale` on the tracked synthetic card [`examples/scale_500bin/card.txt`](../examples/scale_500bin/card.txt) (10 channels, 500 bins, 3,000 cells, 45 explicit parameters + 500 Barlow–Beeston-lite bins; Apple Silicon, 10-thread `rayon` pool, idle machine):
+
+| Benchmark | Measured Time | Notes |
+|---|---|---|
+| Global ML `fit` | **35.5 ms** | `r = 0.609336 ± 0.273435`, `NLL = -190360.639134` |
+| Kernel `Model::nll()` vs `Model::nll_and_grad()` | **41.5 µs** vs **122.4 µs** | **2.95×** value-only speedup |
+| 8-pt fixed-`r` profile scan (`fit::minimize` + exact HVP `Metric` + Hessian-preconditioned active-set L-BFGS-B) | **22.2 ms** (**2.78 ms/pt**) | **22.12** mean evals/pt; metric build **2.36 ms** |
+| `AsymptoticLimits` (obs + 5 expected quantiles) | **203 ms** (`0.22 s` CLI wall / `0.30 s` user) | `obs = 1.088450`, `exp0 = 0.514590` (`1.6e-6`–`2.8e-5` rel vs Combine `v10.3.1`) |
+| Full `Impacts` (44 nuisances, `rayon`-parallel with shared `Metric`) | **246 ms** (`0.26 s` CLI wall / `1.54 s` user) | Exact $\Delta\mathrm{NLL} = 0.5$ profile intervals |
+| 50-pt 1D `MultiDimFit` grid (`r in [0, 2]`) | **93.7 ms** (**1.87 ms/pt**) | `50/50` converged |
+| 500-toy `HybridNew` single point (`r = 1.0`, seed `123456`) | **2.43 s** | `CLs = 0.11585 ± 0.01557` |
+
+### 3.2 Scaling, Parallelism & Historical Timings
+
+- **Matrix-free Krylov HVP & high-dimensional models:** `krylov-fit` and `global-impacts --krylov` evaluate exact dual-number Hessian-vector products (`nll_grad_hvp`, which also powers the cached Hessian `Metric` used across profile scans and `impacts`) in $O(\text{nnz})$ memory and time with zero $N \times N$ allocation (tested on synthetic 1,200-bin / 600-nuisance cards). `krylov-fit` computes POI errors only (no dense covariance matrix for yields/pulls/shapes); on routine `< 200`-nuisance cards, dense `fit` is comparable or faster.
+- **Multi-core parallelism & reproducibility:** `impacts`, `scan`, `contour`, `gof`, `hybrid-limits`, `feldman-cousins`, `bayesian`, `ccc`, `envelope-scan`, and `bias-study` parallelize automatically via `rayon` with SplitMix64 per-toy seeds. Results are **bit-reproducible per platform** (independent of `rayon` thread count; minor ULP differences across OS/architecture `libm` implementations can shift MCMC trajectories).
+- **Historical measurement (`combine-fit v0.3.2`, external private card):** A real 456-bin, 21-process, 45-`lnN` analysis datacard fit in under 1 second end-to-end with zero ROOT startup overhead (card not shipped in this repository).
 
 ---
 
 ## 4. Security and Trust Boundaries
 
-- **Binary ROOT files (`hep-root 0.4`):** `hep-combine` enforces `#![forbid(unsafe_code)]` across the entire core crate and validates ROOT file headers, directory/key byte counts (`fNbytesInfo`, `fNbytesKeys`, key `fNbytes`/`fObjlen`), and decoded `RooWorkspace` collection sizes before opening or allocating (**`256 MiB` header cap**). Use `hep-root >= 0.4.1` for full fuzz-hardened binary ROOT stream bounds checking; untrusted or externally crafted `.root` files should still be validated or processed in an isolated, memory-bounded environment.
-- **Interchange formats (`pyhf v1.0.0` vs HS3 `v0.2`):**
-  - `hs3 --to-hs3` preserves full CMS Combine semantics losslessly (emitting finite numeric bounds compatible with ROOT's `RooJSONFactoryWSTool`).
-  - `hs3 --to-pyhf` explicitly **refuses** constructs that `pyhf v1.0.0` cannot represent faithfully — nonlinear/general `rateParam` formulas, `gmN`, Combine per-process `autoMCStats`, masked channels, and bifurcated Gaussian `param` constraints — and prints explicit warnings to `stderr` for approximate mappings (asymmetric `lnN` → `normsys`, Gaussian `autoMCStats` → `staterror`).
+- **Binary ROOT files (`hep-root 0.8.0`):** `hep-combine` enforces `#![forbid(unsafe_code)]` across the entire core crate, depends on `hep-root 0.8.0` (with `ruzstd 0.9.1`, clearing `RUSTSEC-2026-0344`) for hardened hostile-input parsing, and validates ROOT file headers, directory/key byte counts (`fNbytesInfo`, `fNbytesKeys`, key `fNbytes`/`fObjlen`), and decoded `RooWorkspace` collection sizes before opening or allocating (**`256 MiB` header cap**). Untrusted or externally crafted `.root` files should still be validated or processed in an isolated, memory-bounded environment.
+- **Binary `RooWorkspace` read-only scope:** `hep-combine` reads binary `.root` `RooWorkspace` files directly for the supported class subset (it does not write binary `.root` `RooWorkspace` files; 1D `FastVerticalInterpHistPdf2` from non-`autoMCStats` `text2workspace.py` is not decoded — pass the text datacard directly).
+- **Interchange formats (`HS3 v0.2`, `pyhf v1.0.0`, Simplified Likelihoods):**
+  - `hs3 --to-hs3` emits HS3 `v0.2` JSON (`histfactory_dist` with auxiliary observables) validated bidirectionally against live `ROOT 6.34` `RooJSONFactoryWSTool::importJSON` / `exportJSON` in `tests/wave3a_arch_schema.rs`, plus Combine-specific extension keys where CMS Combine semantics extend core HistFactory.
+  - `hs3 --to-pyhf` targets the `pyhf v1.0.0` JSON schema (validated structurally and via own-export/own-import round-trip in CI; default CI does not run against a live `pyhf` Python installation). It explicitly **refuses** constructs that `pyhf v1.0.0` cannot represent faithfully — nonlinear/general `rateParam` formulas, `gmN`, Combine per-process `autoMCStats`, masked channels, and bifurcated Gaussian `param` constraints — and prints explicit warnings to `stderr` for approximate mappings (asymmetric `lnN` → `normsys`, Gaussian `autoMCStats` → `staterror`).
+  - `simplified` reads and writes `hep-combine`'s `"cms-simplified-likelihood"` JSON layout (`overall_total_M1`, `overall_total_covar`, `overall_total_M3`) implementing `SLv1`/`SLv2` per `CMS-NOTE-2017-001` / `arXiv:1809.05548` (its own schema, not native HEPData or `Spey` file identity).
 
 ---
 

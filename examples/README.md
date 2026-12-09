@@ -26,7 +26,7 @@ hep-combine significance examples/quick_demo/card.txt --expected
 hep-combine impacts      examples/quick_demo/card.txt --out /tmp/quick_impacts
 hep-combine diagnostics  examples/quick_demo/card.txt --out /tmp/quick_diag
 
-# Drop-in Combine CLI mode (writes hepCombine*.root, distinct from official Combine)
+# Combine-style CLI mode (writes hepCombine*.root by default; pass --combine-filenames for higgsCombine*.root)
 hep-combine combine -M AsymptoticLimits examples/quick_demo/card.txt -m 125 -n .demo
 ```
 
@@ -60,9 +60,13 @@ combine -M Significance     ws.root -m 125 -t -1 --expectSignal 1 -n .official
 - **Processes:** `sig`, `bkg1`–`bkg5` (synthetic toy observations generated at true $\mu = 0.5$)
 - **Systematics:** 35 correlated symmetric/asymmetric `lnN` nuisances, 5 correlated `shape` template nuisances (`jes_scale`, `jer_res`, `btag_hf`, `met_uncl`, `theory_shape`), 4 floating `rateParam`s (`sf_bkg1`–`sf_bkg4`), and `* autoMCStats 10 0 1` (**500 Barlow–Beeston-lite parameters**), organized into `exp`, `theory`, and `bkg_mod` groups.
 
-### Run with `hep-combine`
+### Run with `hep-combine` (or the `bench_scale` harness)
 
 ```sh
+# Reproduce the full tracked benchmark suite in one command:
+cargo run --release --example bench_scale
+
+# Or run individual CLI subcommands directly:
 hep-combine validate       examples/scale_500bin/card.txt
 hep-combine fit            examples/scale_500bin/card.txt
 hep-combine krylov-fit     examples/scale_500bin/card.txt
@@ -72,16 +76,20 @@ hep-combine limits         examples/scale_500bin/card.txt
 hep-combine impacts        examples/scale_500bin/card.txt --out /tmp/scale_impacts
 ```
 
-### Reference Outputs & Timings (`hep-combine 1.2.2`, Apple Silicon Release Build)
+### Reference Outputs & Timings (`hep-combine 1.2.2`, Apple Silicon Release Build, 10-Thread `rayon` Pool)
 
-| Command | Wall-Clock Time | Key Result |
+Numerical agreement against live CMS Combine `v10.3.1` (`ROOT 6.34.10`, tightened tolerances) is checked continuously in CI via [`tests/vectors/scale_500bin_combine_oracle.json`](../tests/vectors/scale_500bin_combine_oracle.json):
+
+| Benchmark / Command | Measured Time | Key Result & Combine `v10.3.1` Parity |
 |---|---|---|
-| `hep-combine fit` (dense L-BFGS-B + Newton) | **0.04 s** | `r = 0.6093 ± 0.2734`, `NLL = -190360.6391` |
-| `hep-combine krylov-fit` (matrix-free TRON) | **0.04 s** | `r = 0.609339 ± 0.273435`, `EDM = 4.16e-13` (matches dense) |
-| `hep-combine global-impacts --krylov` | **0.05 s** | Full 1,040-term orthogonal variance decomposition (`closure = 1.98e-13`) |
-| `hep-combine significance --expected` | **0.07 s** | `q0 = 15.086`, `Z = 3.884σ`, `p = 5.14e-5` |
-| `hep-combine limits` (obs + 5 quantiles) | **2.40 s** | `exp0 = 0.5146` (`[0.2730, 0.3661, 0.5146, 0.7319, 1.0045]`), `obs = 1.0885` |
-| `hep-combine impacts` (44 nuisances + PDF) | **23.1 s** | `r = 0.6093 -0.2660 / +0.2829`, exact `ΔNLL = 0.5` intervals |
+| Global ML `fit` (`bench_scale`) | **35.5 ms** | `r = 0.609336 ± 0.273435`, `NLL = -190360.639134` (`r_hat` within `2.79e-5` rel vs `FitDiagnostics` / `3.56e-6` vs `MultiDimFit`) |
+| Kernel `Model::nll()` vs `Model::nll_and_grad()` | **41.5 µs** vs **122.4 µs** | **2.95×** value-only evaluation speedup |
+| 8-pt fixed-`r` profile scan (`fit::minimize` + exact HVP `Metric`) | **22.2 ms** (**2.78 ms/pt**) | **22.12** mean evals/pt; `Metric` build **2.36 ms** |
+| `AsymptoticLimits` (obs + 5 expected quantiles) | **203 ms** (`0.22 s` CLI wall / `0.30 s` user) | `exp0 = 0.514590`, `obs = 1.088450` (`1.62e-6`–`2.79e-5` rel vs Combine `v10.3.1`) |
+| Full `Impacts` (44 nuisances, `rayon`-parallel with shared `Metric`) | **246 ms** (`0.26 s` CLI wall / `1.54 s` user) | Exact `ΔNLL = 0.5` intervals; top-3 `Δr` shifts within `1.62e-4` abs vs Combine `v10.3.1` |
+| 50-pt 1D `MultiDimFit` grid (`r in [0, 2]`) | **93.7 ms** (**1.87 ms/pt**) | `50/50` converged; 10-pt grid `ΔNLL` within `1.16e-6` abs vs Combine `v10.3.1` |
+| 500-toy `HybridNew` single point (`r = 1.0`, seed `123456`) | **2.43 s** | `CLs = 0.11585 ± 0.01557` |
+| `hep-combine significance --expected` | **0.07 s** | `q0 = 15.086`, `Z = 3.884011σ`, `p = 5.14e-5` (`7.84e-8` rel vs Combine `v10.3.1`) |
 
 ### Python API Quick Check on Either Card
 

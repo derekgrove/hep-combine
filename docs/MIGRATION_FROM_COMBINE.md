@@ -2,7 +2,7 @@
 
 > [Documentation Hub](README.md) · [CLI Reference](CLI_REFERENCE.md) · [Examples](EXAMPLES.md) · [Statistical Methods](STATISTICAL_METHODS.md) · **Migration Guide** · [Validation & Benchmarks](VALIDATION_AND_BENCHMARKS.md)
 
-`hep-combine` is a standalone, zero-ROOT, zero-CMSSW statistical fitting engine written in pure Rust (`#![forbid(unsafe_code)]`) that implements the CMS Combine likelihood, statistical methods, and ROOT output formats. You can adopt it incrementally: start with a zero-change drop-in `combine` symlink, or switch to the single-command native `hep-combine` workflows and Python/Rust API facade.
+`hep-combine` is a standalone, zero-ROOT, zero-CMSSW statistical fitting engine written in pure Rust (`#![forbid(unsafe_code)]`) that implements the CMS Combine likelihood, statistical methods, and ROOT `TTree`/histogram output formats. You can adopt it incrementally: start with the Combine-style `combine` symlink (passing `--combine-filenames` if scripts expect `higgsCombine*.root` / `fitDiagnostics*.root`), or switch to the single-command native `hep-combine` workflows and Python/Rust API facade.
 
 > Tip: Run `hep-combine migrate` (or `hep-combine migrate --json`) at any time in your terminal for a quick interactive cheat-sheet.
 
@@ -10,19 +10,23 @@
 
 ## 1. Two Ways to Run
 
-### Option A: Drop-in `combine` Compatibility (Zero Script Changes)
+### Option A: Combine-Style `combine` CLI
 
-Create a symlink named `combine` pointing at `hep-combine` (or prefix existing commands with `hep-combine combine`):
+Create a symlink named `combine` pointing at `hep-combine` (or prefix commands with `hep-combine combine`):
 
 ```sh
 ln -s "$(which hep-combine)" combine
-./combine -M AsymptoticLimits card.txt -m 125 -n .demo
+./combine -M AsymptoticLimits card.txt -m 125 -n .demo [--combine-filenames]
 ./combine -M Significance -t -1 --expectSignal 1 card.txt
 ./combine -M FitDiagnostics card.txt --saveShapes --saveWithUncertainties
 ./combine -M MultiDimFit --algo singles --rMin -2 --rMax 5 card.txt
 ```
 
-The drop-in front end follows Combine's Boost `program_options` parsing rules (including unambiguous long-option prefix matching such as `--toysFreq` or `--rMa`), accepts datacards directly without a `text2workspace.py` step, and writes uncompressed ROOT files prefixed with `hepCombine*.root` and `hepFitDiagnostics*.root` (distinct from official CMS Combine's `higgsCombine*.root` / `fitDiagnostics*.root` so R&D outputs are never confused with official collaboration files), readable by ROOT and `uproot`.
+The Combine-style front end follows Combine's Boost `program_options` parsing rules (including unambiguous long-option prefix matching such as `--toysFreq` or `--rMa`) and accepts text datacards directly without a `text2workspace.py` step. Keep three practical differences in mind when adapting existing Combine scripts:
+
+- **Output filenames:** By default, uncompressed ROOT outputs are prefixed with `hepCombine*.root` and `hepFitDiagnostics*.root` so R&D runs never overwrite official CMS Combine files. Pass `--combine-filenames` to write `higgsCombine*.root` and `fitDiagnostics*.root`.
+- **Downstream RooFit-object tools:** `hepFitDiagnostics*.root` writes trees (`tree_fit_sb`, `tree_fit_b`, `tree_prefit`) and `shapes_*` directories readable by ROOT and `uproot`, but omits RooFit C++ `RooFitResult` (`fit_s`/`fit_b`), `nuisances_prefit`, `norm_*` `RooArgSet`, and `RooWorkspace` objects. Tools that read those objects (`diffNuisances.py`, `PostFitShapesFromWorkspace`, `combineTool.py -M Impacts`) will not work directly on `hepFitDiagnostics*.root` — use native `hep-combine pulls`, `postfit-shapes`, and `impacts` instead.
+- **Workspace inputs & `--physicsModel`:** On binary `.root` `RooWorkspace` (supported class subset; 1D `FastVerticalInterpHistPdf2` from non-`autoMCStats` `text2workspace.py` is not decoded — pass the datacard instead) or declarative/HS3 workspaces, 5 `-M` methods are supported (`FitDiagnostics`/`MaxLikelihoodFit`, `MultiDimFit`, `Significance`/`ProfileLikelihood`, `AsymptoticLimits`, `GenerateOnly`), and `--physicsModel`/`--PO` apply to datacards only.
 
 ### Option B: Native `hep-combine` Subcommands (Recommended for New Workflows)
 
@@ -45,7 +49,7 @@ hep-combine pulls        card.txt --pull-def compatAsym --format markdown
 
 ## 2. Side-by-Side Command Mapping
 
-| Task | CMS Combine / `CombineHarvester` | Native `hep-combine` | Drop-in `hep-combine combine` |
+| Task | CMS Combine / `CombineHarvester` | Native `hep-combine` | Combine-style `hep-combine combine` |
 |---|---|---|---|
 | Inspect card structure | `head` / `ValidateDatacards.py` | `hep-combine summary card.txt` | — |
 | Static fit-hazard check | *(none)* | `hep-combine lint card.txt` | — |
@@ -85,11 +89,15 @@ hep-combine pulls        card.txt --pull-def compatAsym --format markdown
 | `--signalForSignificance R` | `--null-signal R` | Non-zero null hypothesis $\mu_0$ |
 | `--freezeParameters SPEC` | `--freeze SPEC` | Supports `rgx{}`, `var{}`, `allConstrainedNuisances`, `prop_bin*` |
 | `--freezeNuisanceGroups G` | `--freeze-groups G` | Supports `^grp` complement and `autoMCStats` |
-| `--setParameters r=0` | `--fix r=0` | Repeatable in `fit` and `fast-scan` |
-| `--physicsModel M --PO OPT` | `--model M --po OPT` | Built-in (`multiSignalModel`, `cVcF`, `interferenceModel`, `stxs_eft`, ...) or `--model-file` |
+| `--setParameters r=0 --freezeParameters r` | `--fix r=0` | Sets value AND freezes it (repeatable in `fit`, `fast-scan`, `parametric-fit`; note `--setParameters` alone only sets a starting value without freezing) |
+| `--physicsModel M --PO OPT` | `--model M --po OPT` | Datacards only (refused on compiled workspaces); built-in (`multiSignalModel`, `cVcF`, `interferenceModel`, `stxs_eft`, ...) or `--model-file` |
 | `--channel-masks --setParameters mask_SR=1` | `--mask SR` (or `--mask mask_SR=1`) | Masked channels are excluded from fits, z-scores, and $\chi^2$ |
+| `--combine-filenames` | *(native writes explicit `--out`)* | Writes `higgsCombine*.root` / `fitDiagnostics*.root` instead of default `hepCombine*.root` / `hepFitDiagnostics*.root` |
+| `--runawayScan` | `fit --starts N` | Opt-in `FitDiagnostics` `autoMCStats` runaway-minimum scan (off by default matching Combine) |
+| `--no-continuation` / `--continuation 0\|1` | *(parallel by default)* | Controls `MultiDimFit` grid continuation sweeps (`0` disables continuation) |
+| *(parametric weighted data)* | `parametric-fit --asymptotic-error` / `--sumw2` | `--asymptotic-error` computes exact Huber–White/Langenbruch sandwich $H^{-1} J H^{-1}$; `--sumw2` matches RooFit `SumW2Error` $H_1^{-1} H_2 H_1^{-1}$ |
 | `--quirks strict\|safe\|list` | *(native is always exact)* | Controls documented Combine compatibility quirks (Section 4) |
-| *(new)* | `--provenance` | Stamps crate version + input SHA-256 into `fit`, `limits`, and `significance` outputs |
+| *(new)* | `--provenance` | Stamps crate version + input SHA-256 (and shape file digests) into `fit`, `limits`, and `significance` outputs |
 
 ---
 
@@ -126,7 +134,7 @@ Each stamped JSON object carries a `provenance` block:
 ```json
 {
   "crate_name": "hep-combine",
-  "crate_version": "1.1.0",
+  "crate_version": "1.2.2",
   "command": "fit",
   "input_path": "card.txt",
   "input_sha256": "<64-char lowercase hex>",
@@ -196,8 +204,8 @@ hep-combine hs3          card.txt --to-hs3 model.hs3.json --to-pyhf model.pyhf.j
 ## 8. Performance Tips for Large CMS Analyses
 
 - **Skip `text2workspace.py`**: Passing text datacards (plus `--model` / `--po` / `--mask`) eliminates ROOT startup and workspace serialization overhead.
-- **Scale to 1,000+ nuisances**: Use `hep-combine krylov-fit` (matrix-free trust-region Newton-CG) and `hep-combine global-impacts --krylov` instead of dense $O(N^3)$ Hessians.
-- **Parallel toys & scans**: `impacts`, `scan`, `gof`, `hybrid-limits`, `feldman-cousins`, and `envelope-scan` parallelize automatically across CPU cores with bit-reproducible SplitMix64 per-toy seeds.
+- **High-dimensional models (hundreds to thousands of nuisances):** Use `hep-combine krylov-fit` (matrix-free trust-region Newton-CG with exact dual-number HVP; returns POI errors without dense $N \times N$ covariance allocation, tested on synthetic 1,200-bin / 600-nuisance cards) and `hep-combine global-impacts --krylov`. On routine `< 200`-nuisance cards, dense `fit` is comparable or faster and produces the full covariance needed for yields, pulls, and post-fit shapes.
+- **Parallel toys, impacts & scans:** `impacts`, `scan`, `contour`, `gof`, `hybrid-limits`, `feldman-cousins`, and `envelope-scan` parallelize automatically across CPU cores via `rayon` with bit-reproducible per-platform SplitMix64 per-toy seeds (independent of `rayon` thread count).
 - **Catch bad cards in milliseconds**: Run `hep-combine lint card.txt` and `hep-combine validate card.txt` before launching multi-hour batch grids.
 
 ---

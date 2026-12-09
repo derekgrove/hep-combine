@@ -1,14 +1,14 @@
 # hep-combine
 
-Pure safe Rust (`#![forbid(unsafe_code)]`) CMS Combine statistical analysis and combination engine: maximum-likelihood fits, pulls, pre/post-fit yields, profile-likelihood impacts, `AsymptoticLimits`, parallel `HybridNew`, discovery significances, goodness-of-fit, Bayesian & HMC credible intervals, `RooMultiPdf` discrete profiling, HS3 `v0.2` / `pyhf` interoperability, CMS Simplified Likelihoods (`SLv1`/`SLv2`), and publication-ready plots — with **zero ROOT or CMSSW installation**. Binary ROOT shape histograms and `RooWorkspace` files are read and written directly via [`hep-root`](https://crates.io/crates/hep-root).
+Pure safe Rust (`#![forbid(unsafe_code)]`) CMS Combine statistical analysis and combination engine: maximum-likelihood fits, pulls, pre/post-fit yields, parallel profile-likelihood impacts, `AsymptoticLimits`, parallel `HybridNew`, discovery significances, goodness-of-fit, Bayesian & HMC credible intervals, `RooMultiPdf` discrete profiling, HS3 `v0.2` / `pyhf` interoperability, CMS Simplified Likelihoods (`SLv1`/`SLv2`), and publication-ready plots — with **zero ROOT or CMSSW installation**. Binary ROOT shape histograms and supported `RooWorkspace` files are read directly (and ROOT limit/diagnostic output files are written directly) via [`hep-root`](https://crates.io/crates/hep-root) `0.8.0`; `RooWorkspace` inputs are read (not written back as binary `.root` workspaces) and exported to HS3 `v0.2` JSON or declarative TOML.
 
-`hep-combine` implements the CMS Combine likelihood (validated directly against `v10.3.1`, with CLI and algorithmic behavior aligned through `v11.1.0`), fits a 456-bin analysis datacard in under a second, and scales to 1,000+ nuisances via matrix-free Krylov Newton-CG. It provides a drop-in `combine` CLI mode, 40 native single-step subcommands, a stable `1.x` Rust library facade (`hep_combine::api`) with FIPS 180-4 SHA-256 run provenance, GIL-released Python bindings (`bindings/python/`), and a pure-Python reference (`python/`).
+`hep-combine` implements the CMS Combine likelihood (CLI option surface tracks Combine `v10.3.1` / `v11.1.0`; stored numerical oracles are measured against live CMS Combine `v10.3.1`, ROOT `6.34.10`). On the tracked synthetic 500-bin / 545-parameter benchmark card (`examples/scale_500bin/card.txt`, Apple Silicon), a full global fit takes **35.5 ms**, `AsymptoticLimits` takes **0.22 s** wall, and parallel 44-nuisance `impacts` takes **0.26 s** wall. Matrix-free exact Hessian-vector products (`krylov-fit`, `global-impacts --krylov`) avoid dense $N \times N$ allocation on high-dimensional models. It provides a Combine-style `combine` CLI mode, 40 native single-step subcommands, a typed `1.x` Rust library facade (`hep_combine::api`) with FIPS 180-4 SHA-256 run provenance, GIL-released Python bindings (`bindings/python/`), and a frozen v0.2 pure-Python reference package (`python/`, `hep-combine-ref`).
 
-Minimum Rust version: `1.91`. The `plots` feature (vector PDF/SVG and PNG rendering) is enabled by default; pass `--no-default-features` for a leaner headless build. *(Previously published as `cardfit` through `0.3.0` and `combine-fit` through `0.3.2`.)*
+Minimum Rust version: `1.91`. The `plots` feature (vector PDF/SVG and PNG rendering via bundled DejaVu Sans fonts) is enabled by default; pass `--no-default-features` for a leaner headless build. Parallel runs are bit-reproducible per platform (independent of `rayon` thread count; minor ULP differences across OS/architecture `libm` implementations can shift MCMC trajectories). *(Previously published as `cardfit` through `0.3.0` and `combine-fit` through `0.3.2`.)*
 
 > **Disclaimer — Unofficial Implementation (R&D Use Only):** `hep-combine` is an **independent, unofficial** implementation of CMS Combine and is not affiliated with or endorsed by the CMS Collaboration or the official Combine development team. **Results computed with `hep-combine` are not certified for published analyses** and should not be used directly as final collaboration results. Its intended role is as an ultra-fast R&D, iteration, and datacard-debugging tool — letting you explore fits, limits, pulls, impacts, and datacard health in a fraction of the time — before running your finalized datacards through official [CMS Combine](https://cms-analysis.github.io/HiggsAnalysis-CombinedLimit/) to produce final published numbers.
 >
-> For confidence during R&D, `hep-combine` has been extensively cross-checked directly against **CMS Combine `v10.3.1`** (and `CombineHarvester` `ValidateDatacards.py` on ROOT `6.34.10`); see Section 5 below for measured agreement across methods. If you observe any unexpected behavior or discrepancy relative to official Combine, please report it to the developer by opening an issue on [GitLab](https://gitlab.cern.ch/dgrove/hep-combine/-/issues) or [GitHub](https://github.com/derekgrove/hep-combine/issues).
+> For confidence during R&D, `hep-combine` includes tracked numerical oracles against live **CMS Combine `v10.3.1`** (ROOT `6.34.10` / `6.30.07`) and live ROOT `6.34` `RooJSONFactoryWSTool` HS3 round-trip tests; see Section 5 below for both repo-reproducible measurements and clearly version-stamped historical sweeps. If you observe any unexpected behavior or discrepancy relative to official Combine, please report it to the developer by opening an issue on [GitLab](https://gitlab.cern.ch/dgrove/hep-combine/-/issues) or [GitHub](https://github.com/derekgrove/hep-combine/issues).
 
 ## 1. Quickstart & installation
 
@@ -24,7 +24,7 @@ cargo install hep-combine --no-default-features  # headless CLI without plotting
 hep-combine = "1.2"
 ```
 
-Run native single-step subcommands directly on a text datacard, or symlink `combine` to run existing CMS Combine scripts unchanged:
+Run native single-step subcommands directly on a text datacard, or symlink `combine` for a Combine-style CLI (writes safety-prefixed `hepCombine*.root` / `hepFitDiagnostics*.root` by default so official Combine files are never overwritten; pass `--combine-filenames` to write `higgsCombine*.root` / `fitDiagnostics*.root`):
 
 ```sh
 hep-combine validate    card.txt --official-json validation.json   # ValidateDatacards.py + model checks
@@ -32,7 +32,7 @@ hep-combine fit         card.txt --fix r=0 --starts 40             # B-only fit 
 hep-combine limits      cards/*.txt --json limits.json --provenance
 hep-combine diagnostics card.txt --out diag/ --toys 200 --do95
 
-# Drop-in CMS Combine CLI (writes real uncompressed ROOT files without ROOT)
+# Combine-style CLI (writes real uncompressed ROOT files without ROOT; add --combine-filenames for higgsCombine*.root)
 ln -s "$(which hep-combine)" combine
 ./combine -M AsymptoticLimits card.txt -m 125 -n .demo
 ```
@@ -43,29 +43,33 @@ ln -s "$(which hep-combine)" combine
 
 | Category | Commands | Highlights |
 |---|---|---|
-| Core fits & limits | `fit`, `limits`, `significance`, `scan`, `contour`, `unfold`, `abcd` | L-BFGS-B + exact Newton, multi-start minima (`--starts`), CLs/`Pmu`, q̃μ/qμ, 1D/2D scans, Tikhonov unfolding, 4-region ABCD, `--provenance` |
-| Diagnostics & plots | `diagnostics`, `impacts`, `pulls`, `breakdown`, `postfit-shapes`, `fast-scan`, `html-report`, `plot-limits`, `plot-scan`, `plot-gof` | Pre/post-fit yields & `TH1`/`TH2` shapes, all 4 CMS pull definitions, CombineHarvester `impacts.json`, stat/syst breakdown, offline HTML5 dashboard, PDF/SVG/PNG plots |
-| Toys, GoF, Bayesian & compatibility | `hybrid-limits`, `feldman-cousins`, `gof`, `toys`, `lee`, `bayesian`, `ccc`, `batch-script` | Parallel SplitMix64 `HybridNew` (with CRN/IS & grid merging), Feldman–Cousins, `saturated`/`KS`/`AD` GoF, Gross–Vitells LEE, Gauss–Kronrod/ToyMC/MH/Preconditioned HMC, `ChannelCompatibilityCheck`, Condor/Slurm campaigns |
-| Parametric & `RooMultiPdf` | `inspect-workspace`, `parametric-fit`, `envelope-scan`, `bias-study` | Binary `.root` `RooWorkspace` + declarative `.toml`/`.json` + HS3 `v0.2`; 20+ analytic/FFT PDFs; unbinned EML + `SumW2Error`; exact Branch-and-Bound envelopes, Laplace-BMA & M × M bias studies |
-| Mega-scale, interop & reinterpretation | `krylov-fit`, `global-impacts`, `hs3`, `simplified` | Matrix-free dual-number Newton-CG (`O(nnz)`), RABBIT orthogonal global-observable impacts, bidirectional HS3 `v0.2` & `pyhf v1.0.0` (with RFC 6902 patchsets), CMS `SLv1`/`SLv2` (`overall_total_M3`) |
-| Validation & card tooling | `summary`, `lint`, `validate`, `combine-cards`, `prune-card`, `quirks`, `migrate`, `combine` | Byte-identical `ValidateDatacards.py` layer + full Combine/Hessian checks, `combineCards.py` + PR #1238 pruning, `pruneUncerts`, quirk registry & migration cheat-sheet |
+| Core fits & limits | `fit`, `limits`, `significance`, `scan`, `contour`, `unfold`, `abcd` | Hessian-preconditioned active-set L-BFGS-B + exact Newton, multi-start minima (`--starts`), CLs/`Pmu`, q̃μ/qμ, 1D/2D scans, Tikhonov unfolding, 4-region ABCD, `--provenance` |
+| Diagnostics & plots | `diagnostics`, `impacts`, `pulls`, `breakdown`, `postfit-shapes`, `fast-scan`, `html-report`, `plot-limits`, `plot-scan`, `plot-gof` | Pre/post-fit yields & `TH1`/`TH2` shapes, all 4 CMS pull definitions, `rayon`-parallel CombineHarvester `impacts.json`, stat/syst breakdown, offline HTML5 dashboard, PDF/SVG/PNG plots |
+| Toys, GoF, Bayesian & compatibility | `hybrid-limits`, `feldman-cousins`, `gof`, `toys`, `lee`, `bayesian`, `ccc`, `batch-script` | Parallel SplitMix64 `HybridNew` (with race-free grid merging), Feldman–Cousins, `saturated`/`KS`/`AD` GoF, Gross–Vitells LEE, Gauss–Kronrod/ToyMC/MH/Preconditioned HMC, `ChannelCompatibilityCheck`, Condor/Slurm campaigns |
+| Parametric & `RooMultiPdf` | `inspect-workspace`, `parametric-fit`, `envelope-scan`, `bias-study` | Binary `.root` `RooWorkspace` reader (supported class subset) + declarative `.toml`/`.json` + HS3 `v0.2`; 20+ analytic/FFT PDFs; unbinned EML + `--sumw2` (`SumW2Error`) & `--asymptotic-error` (Huber–White/Langenbruch sandwich $H^{-1} J H^{-1}$); Branch-and-Bound envelopes, AIC-weighted model averaging & $M \times M$ bias studies |
+| High-dimensional, interop & reinterpretation | `krylov-fit`, `global-impacts`, `hs3`, `simplified` | Matrix-free dual-number exact HVP & Newton-CG ($O(\text{nnz})$), RABBIT orthogonal global-observable impacts, bidirectional HS3 `v0.2` (ROOT `6.34` `RooJSONFactoryWSTool` round-trip tested) & `pyhf v1.0.0` JSON (with RFC 6902 patchsets), `hep-combine` `cms-simplified-likelihood` `SLv1`/`SLv2` JSON (`overall_total_M3`) |
+| Validation & card tooling | `summary`, `lint`, `validate`, `combine-cards`, `prune-card`, `quirks`, `migrate`, `combine` | All 11 `ValidateDatacards.py` rules + full Combine/Hessian checks, `combineCards.py` + PR #1238 pruning, `pruneUncerts`, quirk registry & migration cheat-sheet |
 
-### Drop-in `combine -M <Method>` modes
+*Library-only / experimental APIs:* `exotic_pdfs` (`gmM`/`trG`/`unif`/`dFD` constraints), horizontal/moment histogram morphing (`src/morph.rs`), and common-random-number / importance-sampling toy engines (`src/toys/hybrid_new.rs`) exist as Rust library APIs and are not yet wired to datacard parsing or CLI flags.
 
-All methods below run via `hep-combine combine -M <Method>` (or a `combine` symlink), accept datacards or workspaces directly without `text2workspace.py`, support `--physicsModel`/`--PO`, `--channel-masks`, negative `--rMin`, semantic `--X-rtd`, and `--quirks strict|safe|list`, and write ROOT- and `uproot`-readable files prefixed with `hepCombine` / `hepFitDiagnostics` (distinct from official CMS Combine's `higgsCombine*.root` / `fitDiagnostics*.root`):
+### Combine-style `combine -M <Method>` modes
 
-| Method (`-M`) | Supported algorithms & key flags | Output files |
+All 14 methods below run via `hep-combine combine -M <Method>` (or a `combine` symlink) directly on binned text datacards without `text2workspace.py`. On binary `.root` `RooWorkspace` (supported class subset; note 1D `FastVerticalInterpHistPdf2` from non-`autoMCStats` `text2workspace.py` is not decoded — pass the text datacard directly) or declarative/HS3 parametric inputs, 5 methods (`FitDiagnostics`/`MaxLikelihoodFit`, `MultiDimFit`, `Significance`/`ProfileLikelihood`, `AsymptoticLimits`, `GenerateOnly`) are supported. `--physicsModel`/`--PO` apply to datacards only (refused on already-compiled workspaces).
+
+By default, output ROOT files are prefixed with `hepCombine` / `hepFitDiagnostics` so R&D runs never overwrite official CMS Combine files; pass `--combine-filenames` to write `higgsCombine*.root` / `fitDiagnostics*.root`. Because `hep-combine` writes `TTree`s and shape histograms without RooFit C++ `RooFitResult` (`fit_s`/`fit_b`), `nuisances_prefit`, `norm_*` `RooArgSet`, or `RooWorkspace` objects, downstream Combine scripts that require those objects (`diffNuisances.py`, `PostFitShapesFromWorkspace`, `combineTool.py -M Impacts`) cannot read `hepFitDiagnostics*.root` directly — use native `hep-combine pulls`, `postfit-shapes`, and `impacts` instead.
+
+| Method (`-M`) | Supported algorithms & key flags | Output files *(default / `--combine-filenames`)* |
 |---|---|---|
-| `FitDiagnostics` *(alias `MaxLikelihoodFit`)* | B-only + S+B fits, `--saveShapes`, `--saveWithUncertainties`, `--robustFit 1`, `--robustHesse 1`, `--do95` | `hepFitDiagnostics*.root`, `hepCombine*.root` |
-| `AsymptoticLimits` | `--cl`, `--qtilde 0\|1`, `--rule CLs\|Pmu`, `--run blind\|observed\|expected`, `--noFitAsimov` | `hepCombine*.root` (`limit` tree) |
-| `Significance` *(alias `ProfileLikelihood`)* | Observed & `-t -1 --expectSignal`, `--uncapped 1`, `--pvalue`, `--signalForSignificance` | `hepCombine*.root` (`limit` tree) |
-| `MultiDimFit` | `--algo none\|singles\|grid\|contour2d\|cross\|random\|fixed\|impact\|mus`, `--saveNLL`, `--fastScan`, `--floatOtherPOIs` | `hepCombine*.root` (`limit` tree) |
-| `HybridNew` | `--LHCmode LHC-limits\|LHC-significance\|LHC-feldman-cousins`, `--testStat`, `-T`, `--saveGrid`, `--readHybridResults`, `--expectedFromGrid` | `hepCombine*.root` (+ JSON grids) |
-| `FeldmanCousins` | 1D/2D unified intervals, `--cl`, `-T`, `--points`, `--toysFrequentist` | `hepCombine*.root` (`limit` tree) |
-| `GoodnessOfFit` | `--algo saturated\|KS\|AD`, `-t N --toysFrequentist`, `--fixedSignalStrength` | `hepCombine*.root` (`limit` tree) |
-| `BayesianSimple`, `BayesianToyMC`, `MarkovChainMC` | `--cl`, `--prior flat\|jeffreys\|log-uniform`, `--proposal mh\|hmc`, parallel chains & diagnostics | `hepCombine*.root` (`limit` tree) |
-| `ChannelCompatibilityCheck` | `--group NAME=PAT`, `--fixedSignalStrength`, shared correlated nuisances | `hepCombine*.root` (`limit` tree) |
-| `GenerateOnly` | `-t N` / `-t -1`, `--saveToys`, `--toysFrequentist`, `--expectSignal`, `-s` | `hepCombine*.root` (+ `.toys.json`) |
+| `FitDiagnostics` *(alias `MaxLikelihoodFit`)* | B-only + S+B fits, `--saveShapes`, `--saveWithUncertainties`, `--robustFit 1`, `--robustHesse 1`, `--do95`, opt-in `--runawayScan` | `hepFitDiagnostics*.root` / `fitDiagnostics*.root`, `hepCombine*.root` |
+| `AsymptoticLimits` | `--cl`, `--qtilde 0\|1`, `--rule CLs\|Pmu`, `--run blind\|observed\|expected`, `--noFitAsimov` | `hepCombine*.root` / `higgsCombine*.root` (`limit` tree) |
+| `Significance` *(alias `ProfileLikelihood`)* | Observed & `-t -1 --expectSignal`, `--uncapped 1`, `--pvalue`, `--signalForSignificance` | `hepCombine*.root` / `higgsCombine*.root` (`limit` tree) |
+| `MultiDimFit` | `--algo none\|singles\|grid\|contour2d\|cross\|random\|fixed\|impact\|mus`, `--saveNLL`, `--fastScan`, `--floatOtherPOIs`, `--no-continuation` / `--continuation 0\|1` | `hepCombine*.root` / `higgsCombine*.root` (`limit` tree) |
+| `HybridNew` | Defaults to `LEP` + prior-predictive + `CLs` when `--LHCmode` is omitted (matching Combine); `--LHCmode LHC-limits\|LHC-significance\|LHC-feldman-cousins`, `--testStat`, `-T`, `--saveGrid`, `--readHybridResults`, `--expectedFromGrid` | `hepCombine*.root` / `higgsCombine*.root` (+ JSON grids) |
+| `FeldmanCousins` | 1D/2D unified intervals, `--cl`, `-T`, `--points`, `--toysFrequentist` | `hepCombine*.root` / `higgsCombine*.root` (`limit` tree) |
+| `GoodnessOfFit` | `--algo saturated\|KS\|AD`, `-t N --toysFrequentist`, `--fixedSignalStrength` | `hepCombine*.root` / `higgsCombine*.root` (`limit` tree) |
+| `BayesianSimple`, `BayesianToyMC`, `MarkovChainMC` | `--cl`, `--prior flat\|jeffreys\|1/sqrt(r)\|log-uniform`, `--proposal mh\|hmc`, parallel chains & diagnostics | `hepCombine*.root` / `higgsCombine*.root` (`limit` tree) |
+| `ChannelCompatibilityCheck` | `--group NAME=PAT`, `--fixedSignalStrength`, shared correlated nuisances | `hepCombine*.root` / `higgsCombine*.root` (`limit` tree) |
+| `GenerateOnly` | `-t N` / `-t -1`, `--saveToys`, `--toysFrequentist`, `--expectSignal`, `-s` | `hepCombine*.root` / `higgsCombine*.root` (+ `.toys.json`) |
 
 ## 3. Rust library API
 
@@ -121,27 +125,49 @@ fit = hep_combine.api_fit("card.txt", mass="125")           # dict with SHA-256 
 lim = hep_combine.api_limits("card.txt", blind=True)        # blinded asymptotic CLs limits
 model = hep_combine.Model.load("card.txt", mass="125")
 impacts = model.impacts()                                   # parallel profile-likelihood impacts
-ws = hep_combine.load_workspace("workspace.root")           # .root, .toml, .json, or .hs3
-env = ws.envelope_scan(n_points=25, strategy="auto")        # RooMultiPdf envelope + Laplace-BMA
+ws = hep_combine.load_workspace("workspace.root")           # .root (supported classes), .toml, .json, or .hs3
+env = ws.envelope_scan(n_points=25, strategy="auto")        # RooMultiPdf envelope + AIC-weighted model average
 ```
 
-The repository also includes the pure-Python validation reference (`python/`, `python -m hep_combine`) against which the core Rust likelihood was cross-checked to `1e-15`.
+The repository also includes the pure-Python reference package `hep-combine-ref` (`python/`, module `hep_combine_ref`, frozen at `v0.2` rules with no shadowing `hep-combine` console script), against which the core Rust likelihood is cross-checked to `<= 1e-12` on the core reference card (`tests/hep_combine.rs`, `tests/stats.rs`).
 
-## 5. Validation & parity with CMS Combine `v10.3.1`
+## 5. Validation & benchmarks
 
-Cross-checked directly against standalone **CMS Combine `v10.3.1`** containers (and `CombineHarvester` `ValidateDatacards.py` commit `54fbb7a` on ROOT `6.34.10`) across synthetic probe suites, 144-bin, 456-bin, and 1,786-bin analysis cards, and 684 validation datacards:
+CLI option semantics track CMS Combine `v10.3.1` / `v11.1.0`; all stored numerical oracles in this repository are measured against live **CMS Combine `v10.3.1`** (`ROOT 6.34.10` / `6.30.07`). The tracked test suite comprises **74 test suites / 838+ tests** passing (0 failed; 4 wall-clock benchmark assertions marked `#[ignore]`).
 
-| Quantity / Workflow | Measured Agreement vs CMS Combine `v10.3.1` | Notes |
+### 5.1 Repo-reproducible validation (`hep-combine 1.2.2`, CI-verified)
+
+Every row below is directly reproducible from this repository via `cargo test --locked`:
+
+| Artifact / Suite | Live Reference & Scope | Measured Agreement / Result |
 |---|---|---|
-| Pre- & post-fit yields (`FitDiagnostics`) | `<= 1e-7` (post-fit nuisance values & errors to `4` decimal places) | Counting, shape, `rateParam`, and `autoMCStats` cards |
-| `AsymptoticLimits` (obs & all 5 expected quantiles) | `5` significant digits | Matched once Combine's search/minimizer tolerances are tightened |
-| `Significance` (observed & Asimov expected) | `<= 1e-6` | Profile-likelihood `q0` / `Z` (capped and `--uncapped`) |
-| `MultiDimFit` 1D scans & `1,786`-bin `singles` | `<= 4e-5` on `1,786`-bin endpoints; `<= 2e-5` on `deltaNLL` | Verified for both dense `fit` and matrix-free `krylov-fit` |
-| `FitDiagnostics` ROOT shapes & `total_covar` | Garwood errors bit-for-bit (`2,213` counts); toy bin errors `<= 1.7%` | At `20k` toys; files read identically by ROOT `6.34`/`6.38` and `uproot` |
-| Profile-likelihood `impacts` | `<= 1%` on intervals and Δr | `hep-combine` solves exact `ΔNLL = 0.5`; Combine stops near `~0.494` |
-| `GoodnessOfFit` toys (`saturated` / `KS` / `AD`) | Two-sample KS `p ∈ [0.09, 1.0]` across 9 comparisons | Toy distributions statistically indistinguishable from Combine |
-| `ValidateDatacards.py` (`--official-json`) | **524 / 684** cards byte-for-byte identical (`3,307` numbers) | `155` accurate tool-stop matches (0 false positives); `5` documented gaps |
-| Pure-Python reference (`python/`) | `<= 1e-15` in the core likelihood | Independent cross-check without ROOT |
+| `tests/vectors/scale_500bin_combine_oracle.json` (`examples/scale_500bin/card.txt`) | Live CMS Combine `v10.3.1` (`ROOT 6.34.10`, tightened `--rRelAcc 1e-5 --rAbsAcc 1e-6 --cminDefaultMinimizerTolerance 1e-4`), 10 channels / 500 bins / 545 params | `fit` `r_hat`: `2.79e-5` rel vs `FitDiagnostics` (`3.56e-6` vs `MultiDimFit`), `ΔNLL` `3.74e-8` rel, Hesse `r_err` `4.82e-4` rel; `AsymptoticLimits` obs `1.62e-6` rel (`1.088450` vs `1.088452`), exp max `2.79e-5` rel (`exp0 = 0.514590`); `Significance` obs `8.64e-8` rel / exp `7.84e-8` rel; 10-pt 1D grid max `ΔNLL` `1.16e-6` abs (`1.05e-5` rel); top-3 `Impacts` max `Δr` `1.62e-4` abs |
+| `tests/vectors/combine_oracle_manifest.json` (`tests/v110_oracle_tiers.rs`) | 16 live CMS Combine `v10.3.1` (`CMSSW_14_1_0_pre4`, `ROOT 6.30.07`) entries (counting, shape, `autoMCStats`, pinned BB-lite, masked channels, unbinned Asimov, `HybridNew`, 2-POI `multiSignalModel`, `RooMultiPdf`) | All 16 entries pass in CI (`0.5%`–`5%` tolerances; `9%` on `-2σ` discrete expected limit; `0.025` abs on `HybridNew` `CLs`) |
+| `tests/wave3a_arch_schema.rs` | Live `ROOT 6.34` `RooJSONFactoryWSTool::importJSON` / `exportJSON` bidirectional HS3 `v0.2` round-trip | Parametric & binned HistFactory HS3 round-trip passes when PyROOT is installed (skips gracefully when absent) |
+| `tests/validate.rs` | Hand-derived `tests/vectors/validate/official.json` (CombineHarvester `ValidationTools.cc` rules; not a stored `ValidateDatacards.py` transcript) | Exact match against committed `official.json` |
+| `tests/hep_combine.rs`, `tests/stats.rs` | Pure-Python reference `hep-combine-ref` (`python/`, frozen at `v0.2` rules) | `<= 1e-12` on the core reference card |
+
+### 5.2 Repo-reproducible benchmarks (`examples/scale_500bin/card.txt`)
+
+Measured with `cargo run --release --example bench_scale` on `examples/scale_500bin/card.txt` (500 bins, 3,000 cells, 45 explicit parameters + 500 Barlow–Beeston-lite bins, Apple Silicon 10-thread `rayon` pool, idle machine):
+
+| Benchmark (`bench_scale`) | Measured Time | Notes |
+|---|---|---|
+| Global ML `fit` | **35.5 ms** | `r = 0.609336 ± 0.273435`, `NLL = -190360.639134` |
+| Kernel `Model::nll()` vs `Model::nll_and_grad()` | **41.5 µs** vs **122.4 µs** | **2.95×** value-only speedup |
+| 8-pt fixed-`r` profile scan (`fit::minimize` + exact HVP `Metric`) | **22.2 ms** (**2.78 ms/pt**) | **22.12** mean evals/pt; metric build **2.36 ms** |
+| `AsymptoticLimits` (obs + 5 expected quantiles) | **203 ms** (`0.22 s` CLI wall / `0.30 s` user) | `obs = 1.088450`, `exp0 = 0.514590` (`1.6e-6`–`2.8e-5` rel vs Combine `v10.3.1`) |
+| Full `Impacts` (44 nuisances, `rayon`-parallel with shared `Metric`) | **246 ms** (`0.26 s` CLI wall / `1.54 s` user) | Exact $\Delta\mathrm{NLL} = 0.5$ profile intervals |
+| 50-pt 1D `MultiDimFit` grid (`r in [0, 2]`) | **93.7 ms** (**1.87 ms/pt**) | `50/50` converged |
+| 500-toy `HybridNew` single point (`r = 1.0`, seed `123456`) | **2.43 s** | `CLs = 0.11585 ± 0.01557` |
+
+### 5.3 Historical measurements (external/private cards, not in repository)
+
+The following earlier sweeps were measured externally against CMS Combine `v10.3.1` (`ROOT 6.34.10`) on private/unshipped card sets and are **not** executed by `cargo test` or CI:
+
+- **Historical measurement (`combine-fit v0.3.2`, external 684-card corpus — 505 generated/synthetic/probe cards + 176 Combine `data/` cards + fixtures):** `ValidateDatacards.py` (`CombineHarvester` `54fbb7a`) matched **524 of 529 comparable cards** byte-for-byte (**5** documented gaps), plus **155** accurate `officialToolStops` matches (0 false positives).
+- **Historical measurement (`combine-fit v0.3.2` and `v1.0.1`, external 144-bin / 456-bin / 1,786-bin cards):** Dense `fit` front end cross-checked against Combine `v10.3.1` (`456`-bin card fit in `< 1 s`; `1,786`-bin `MultiDimFit` endpoints within `4e-5` — `krylov-fit` was cross-checked against dense `fit` only, not separately against Combine).
+- **Historical measurement (`combine-fit v0.3.2`, external probe suites):** Garwood Poisson errors across `2,213` counts, `196` invalid Boost option values, `528` `--X-rtd` runs, `20k`-toy `FitDiagnostics` shape errors (`<= 1.7%`), and `9` GoF two-sample KS comparisons (`p ∈ [0.09, 1.0]`).
 
 See the full [Validation, Benchmarks & Security](https://gitlab.cern.ch/dgrove/hep-combine/-/blob/main/docs/VALIDATION_AND_BENCHMARKS.md) report for detailed numbers, edge cases, multi-minima behavior, and trust boundaries.
 
@@ -152,12 +178,12 @@ Full guides, CLI flags, Boost compatibility details, validation numbers, and cop
 | Guide | Contents |
 |---|---|
 | [Documentation Hub](https://gitlab.cern.ch/dgrove/hep-combine/-/blob/main/docs/README.md) | Overview, reading paths, build features, and version notes |
-| [Examples & Cookbook](https://gitlab.cern.ch/dgrove/hep-combine/-/blob/main/docs/EXAMPLES.md) | End-to-end counting card, drop-in `combine`, `RooMultiPdf` TOML/ROOT, Krylov/HS3/`pyhf`/SLv2, Rust & Python recipes |
+| [Examples & Cookbook](https://gitlab.cern.ch/dgrove/hep-combine/-/blob/main/docs/EXAMPLES.md) | End-to-end counting card, Combine-style `combine`, `RooMultiPdf` TOML/ROOT, Krylov/HS3/`pyhf`/SLv2, Rust & Python recipes |
 | [Synthetic Benchmark Datacards (`examples/`)](https://gitlab.cern.ch/dgrove/hep-combine/-/blob/main/examples/README.md) | Two ready-to-run synthetic shape datacards (`quick_demo` 40-bin parity check & `scale_500bin` 500-bin / 545-parameter benchmark) |
-| [CLI Reference](https://gitlab.cern.ch/dgrove/hep-combine/-/blob/main/docs/CLI_REFERENCE.md) | All 40 native subcommands, `groups.toml`, Boost `program_options` parsing rules, `--X-rtd`, ranges, and ROOT output schemas |
-| [Statistical Methods](https://gitlab.cern.ch/dgrove/hep-combine/-/blob/main/docs/STATISTICAL_METHODS.md) | Likelihood math, `autoMCStats`/BB-lite, datacard precedence, `HybridNew`, HMC, `RooMultiPdf`, Krylov/RABBIT, HS3/`pyhf`, physics models |
+| [CLI Reference](https://gitlab.cern.ch/dgrove/hep-combine/-/blob/main/docs/CLI_REFERENCE.md) | All 40 native subcommands, `groups.toml`, Boost `program_options` parsing rules, `--combine-filenames`, `--X-rtd`, ranges, and ROOT output schemas |
+| [Statistical Methods](https://gitlab.cern.ch/dgrove/hep-combine/-/blob/main/docs/STATISTICAL_METHODS.md) | Likelihood math, `autoMCStats`/BB-lite, datacard precedence, `HybridNew`, HMC, `RooMultiPdf`, FFT/analytic PDF conventions & limits, Krylov/RABBIT, HS3/`pyhf`, physics models |
 | [Migrating from Combine](https://gitlab.cern.ch/dgrove/hep-combine/-/blob/main/docs/MIGRATION_FROM_COMBINE.md) | Side-by-side command & flag translation, `--quirks strict\|safe\|list` registry, `--provenance`, and performance tips |
-| [Validation, Benchmarks & Security](https://gitlab.cern.ch/dgrove/hep-combine/-/blob/main/docs/VALIDATION_AND_BENCHMARKS.md) | `ValidateDatacards.py` 684-card parity, Combine `v10.3.1` numerical comparisons, benchmarks, and ROOT/interchange trust boundaries |
+| [Validation, Benchmarks & Security](https://gitlab.cern.ch/dgrove/hep-combine/-/blob/main/docs/VALIDATION_AND_BENCHMARKS.md) | Repo-reproducible Combine `v10.3.1` oracles & `scale_500bin` benchmarks, version-stamped historical sweeps, `ValidateDatacards.py` checks, and ROOT/interchange trust boundaries |
 
 ## References
 
@@ -168,6 +194,6 @@ Full guides, CLI flags, Boost compatibility details, validation numbers, and cop
 - R. Barlow, C. Beeston, *Fitting using finite Monte Carlo samples*, Comput. Phys. Commun. 77 (1993) 219; J. S. Conway, *Incorporating Nuisance Parameters in Likelihoods for Multisource Spectra* (`arXiv:1103.0354`).
 - L. Heinrich, M. Feickert, G. Stark, K. Cranmer, *pyhf: pure-Python implementation of HistFactory statistical models*, JOSS 6 (2021) 2823 (<https://pyhf.readthedocs.io>); HEP Statistics Serialization Standard (HS3).
 - CMS Collaboration, *Simplified likelihood for the re-interpretation of public CMS results*, CMS-NOTE-2017-001; A. Buckley et al., *Testing new physics models with global comparisons to collider measurements* (`arXiv:1809.05548`, SLv2).
-- Bundled Bitstream Vera Sans font for plot rendering under the `plots` feature (Bitstream Vera License).
+- Bundled **DejaVu Sans** font (regular, bold, oblique; derived from Bitstream Vera with glyphs from Arev) for plot rendering under the `plots` feature — see [`assets/fonts/LICENSE_DEJAVU`](https://gitlab.cern.ch/dgrove/hep-combine/-/blob/main/assets/fonts/LICENSE_DEJAVU) (Bitstream Vera and Arev license terms).
 
-CMS Combine (HiggsAnalysis-CombinedLimit), CombineHarvester, RooFit/ROOT, and pyhf are independently developed open-source HEP tools; their behaviour was learned from their documentation, public sources, and by running them, with no source text copied here. Source: <https://gitlab.cern.ch/dgrove/hep-combine>. Licensed under MIT AND Bitstream-Vera (MIT for the code; Bitstream Vera for the bundled plot font).
+CMS Combine (HiggsAnalysis-CombinedLimit), CombineHarvester, RooFit/ROOT, and pyhf are independently developed open-source HEP tools; their behaviour was learned from their documentation, public sources, and by running them, with no source text copied here. Source: <https://gitlab.cern.ch/dgrove/hep-combine>. Licensed under MIT (code) with bundled DejaVu Sans fonts under Bitstream Vera and Arev terms (`Cargo.toml` SPDX: `MIT AND Bitstream-Vera`; full font license in `assets/fonts/LICENSE_DEJAVU`).

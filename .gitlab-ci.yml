@@ -6,15 +6,21 @@ default:
 
 test:
   script:
-    # Static analysis gate: zero warnings permitted across library, binary, and all integration tests.
+    # Static analysis gate: zero warnings permitted across library, binary, examples, and all integration tests.
     - cargo clippy --all-targets --locked -- -D warnings
-    # Full unit, integration, and doc test suites.
+    # Full unit, integration, and doc test suites (no duplicate target re-runs).
     - cargo test --all-targets --locked
     - cargo test --doc --locked
-    # The plots feature is optional: build and run unit, integration, and doc tests without it.
+    # The plots feature is optional: check and run unit, integration, and doc tests without it.
+    - cargo check --no-default-features --all-targets --locked
     - cargo test --no-default-features --all-targets --locked
     - cargo test --no-default-features --doc --locked
-    # Verify crate packaging tarball builds cleanly (tests/ excluded from published crate).
+    # Smoke-check tracked synthetic examples (`quick_demo` + `bench_scale --quick`).
+    - cargo run --locked -- validate examples/quick_demo/card.txt
+    - cargo run --locked -- fit examples/quick_demo/card.txt
+    - cargo run --locked --example bench_scale -- examples/quick_demo/card.txt --quick --grid-points 5 --hybrid-toys 10
+    # Verify crate packaging list and tarball build cleanly (tests/, research/, examples/ excluded from published crate).
+    - cargo package --list --locked
     - cargo package --no-verify --allow-dirty --locked
     # Syntax-check oracle maintenance shell script.
     - bash -n scripts/refresh_combine_oracles.sh
