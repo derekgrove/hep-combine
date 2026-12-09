@@ -967,8 +967,54 @@ fn submatrix(h: &DMatrix<f64>, keep: &[bool]) -> DMatrix<f64> {
     DMatrix::from_fn(idx.len(), idx.len(), |r, c| h[(idx[r], idx[c])])
 }
 
+fn solve_damped_spd_step(h_move: &DMatrix<f64>, g_move: &DVector<f64>) -> Option<DVector<f64>> {
+    let m = h_move.nrows();
+    if m == 0 {
+        return Some(DVector::zeros(0));
+    }
+    let h_sym = (h_move + h_move.transpose()) * 0.5;
+    let scale = (0..m)
+        .map(|i| h_sym[(i, i)].abs())
+        .fold(1.0_f64, f64::max);
+    let mut lambda = 1e-6 * scale;
+    for _ in 0..16 {
+        let mut h_reg = h_sym.clone();
+        for i in 0..m {
+            h_reg[(i, i)] += lambda;
+        }
+        if let Some(chol) = h_reg.cholesky() {
+            let step = chol.solve(g_move);
+            if step.iter().all(|v| v.is_finite()) && g_move.dot(&step) > 0.0 {
+                return Some(step);
+            }
+        }
+        lambda *= 10.0;
+    }
+    // Eigenvalue floor fallback for strongly indefinite Hessians.
+    let eig = h_sym.symmetric_eigen();
+    let floor = 1e-4 * scale;
+    let mut step = DVector::zeros(m);
+    for k in 0..m {
+        let lam = eig.eigenvalues[k];
+        if !lam.is_finite() {
+            return None;
+        }
+        let v = eig.eigenvectors.column(k);
+        let coeff = v.dot(g_move) / lam.max(floor);
+        step += v * coeff;
+    }
+    if step.iter().all(|v| v.is_finite()) && g_move.dot(&step) > 0.0 {
+        Some(step)
+    } else {
+        None
+    }
+}
+
+/// Thread-safe analytic Hessian callback for simplified-likelihood Newton refinement (`PHYS-25`).
+type HessianFn<'a> = dyn Fn(&[f64]) -> DMatrix<f64> + Sync + 'a;
+
 /// Minimize a smooth bounded objective `(nll, grad)` with L-BFGS-B + Newton refinement and
-/// exact inverse-Hessian errors/covariance, producing a standard [`FitResult`].
+/// optional exact analytic Hessian / covariance computation, producing a standard [`FitResult`].
 #[allow(clippy::too_many_arguments)]
 fn minimize_objective<F>(
     all_names: &[String],
@@ -977,7 +1023,9 @@ fn minimize_objective<F>(
     constant: &[usize],
     fixed: &[(String, f64)],
     start: Option<&[f64]>,
+    compute_covariance: bool,
     eval_fg: &F,
+    eval_h: Option<&HessianFn<'_>>,
 ) -> Result<FitResult, String>
 where
     F: Fn(&[f64]) -> (f64, Vec<f64>) + Sync,
@@ -1019,8 +1067,13 @@ where
         .collect();
     let names: Vec<String> = free.iter().map(|&i| all_names[i].clone()).collect();
     let bounds: Vec<(f64, f64)> = free.iter().map(|&i| all_bounds[i]).collect();
+    let free_is_identity = free.len() == all_names.len()
+        && free.iter().enumerate().all(|(k, &i)| k == i);
 
     let expand = |x: &[f64]| {
+        if free_is_identity {
+            return x.to_vec();
+        }
         let mut p = full.clone();
         for (k, &i) in free.iter().enumerate() {
             p[i] = x[k];
@@ -1028,8 +1081,33 @@ where
         p
     };
     let fg = |x: &[f64]| {
-        let (v, gr) = eval_fg(&expand(x));
-        (v, free.iter().map(|&i| gr[i]).collect::<Vec<f64>>())
+        let (v, gr) = if free_is_identity {
+            eval_fg(x)
+        } else {
+            eval_fg(&expand(x))
+        };
+        if free_is_identity {
+            (v, gr)
+        } else {
+            (v, free.iter().map(|&i| gr[i]).collect::<Vec<f64>>())
+        }
+    };
+    let eval_free_hessian = |x: &[f64]| -> DMatrix<f64> {
+        if let Some(eh) = eval_h {
+            let h_full = if free_is_identity {
+                eh(x)
+            } else {
+                eh(&expand(x))
+            };
+            if free_is_identity {
+                h_full
+            } else {
+                let m = free.len();
+                DMatrix::from_fn(m, m, |r, c| h_full[(free[r], free[c])])
+            }
+        } else {
+            hessian_fg(&fg, x, 1e-5, Some(&bounds))
+        }
     };
 
     let x0: Vec<f64> = free.iter().map(|&i| full[i]).collect();
@@ -1085,6 +1163,8 @@ where
     let max_newton = 40;
     let mut edm = f64::INFINITY;
     let mut h = DMatrix::zeros(n, n);
+    let mut h_valid_at_x = false;
+    let mut free_is_spd_at_x = false;
     let free_grad_norm = |xv: &[f64], gv: &[f64]| -> f64 {
         let held = held_at_bound(xv, gv, &bounds);
         (0..n)
@@ -1092,33 +1172,67 @@ where
             .map(|i| gv[i].abs())
             .fold(0.0_f64, f64::max)
     };
-    if fg(&x).0.is_finite() {
+    let (mut f_cur, mut g_cur) = fg(&x);
+    if f_cur.is_finite() {
         for _ in 0..max_newton {
-            let (f_old, gr) = fg(&x);
-            if !f_old.is_finite() || gr.iter().any(|c| !c.is_finite()) {
+            if !f_cur.is_finite() || g_cur.iter().any(|c| !c.is_finite()) {
                 break;
             }
-            let g_old_norm = free_grad_norm(&x, &gr);
-            h = hessian_fg(&fg, &x, 1e-5, Some(&bounds));
-            let is_held = held_at_bound(&x, &gr, &bounds);
-            let moving: Vec<usize> = (0..n).filter(|&i| !is_held[i]).collect();
-            let g_move = DVector::from_fn(moving.len(), |r, _| gr[moving[r]]);
-            let h_move = submatrix(&h, &is_held.iter().map(|b| !b).collect::<Vec<_>>());
-            let solved = if moving.is_empty() {
-                Some(DVector::zeros(0))
-            } else {
-                h_move.lu().solve(&g_move)
-            };
-            let Some(step_move) = solved else {
+            let f_old = f_cur;
+            let g_old_norm = free_grad_norm(&x, &g_cur);
+            h = eval_free_hessian(&x);
+            h_valid_at_x = true;
+            if !h.iter().all(|v| v.is_finite()) {
+                free_is_spd_at_x = false;
                 break;
+            }
+            let is_held = held_at_bound(&x, &g_cur, &bounds);
+            let moving: Vec<usize> = (0..n).filter(|&i| !is_held[i]).collect();
+            if moving.is_empty() {
+                edm = 0.0;
+                free_is_spd_at_x = true;
+                break;
+            }
+            let g_move = DVector::from_fn(moving.len(), |r, _| g_cur[moving[r]]);
+            let h_move = if moving.len() == n {
+                h.clone()
+            } else {
+                let keep: Vec<bool> = is_held.iter().map(|b| !b).collect();
+                submatrix(&h, &keep)
             };
+            let (step_move, is_spd) = if let Some(chol) = h_move.clone().cholesky() {
+                let step = chol.solve(&g_move);
+                if step.iter().all(|v| v.is_finite()) {
+                    (step, true)
+                } else {
+                    let Some(s) = solve_damped_spd_step(&h_move, &g_move) else {
+                        free_is_spd_at_x = false;
+                        break;
+                    };
+                    (s, false)
+                }
+            } else {
+                let Some(s) = solve_damped_spd_step(&h_move, &g_move) else {
+                    free_is_spd_at_x = false;
+                    break;
+                };
+                (s, false)
+            };
+            free_is_spd_at_x = is_spd;
+            if is_spd {
+                edm = 0.5 * g_move.dot(&step_move);
+                if edm.is_finite() && edm >= 0.0 && edm < tolerance && g_old_norm < g_tol {
+                    break;
+                }
+            } else {
+                edm = f64::INFINITY;
+                if g_old_norm < g_tol {
+                    break;
+                }
+            }
             let mut step = vec![0.0; n];
             for (r, &i) in moving.iter().enumerate() {
                 step[i] = step_move[r];
-            }
-            edm = 0.5 * g_move.dot(&step_move);
-            if edm.is_finite() && edm >= 0.0 && edm < tolerance && g_old_norm < g_tol {
-                break;
             }
             let f_slack = 1e-12 * f_old.abs().max(1.0);
             let mut scale = 1.0;
@@ -1138,69 +1252,139 @@ where
             }
             if accepted {
                 x = cand;
+                f_cur = f_new;
+                g_cur = g_new;
+                h_valid_at_x = false;
+                free_is_spd_at_x = false;
             } else {
                 break;
             }
         }
     }
 
-    let (nll, final_grad) = fg(&x);
-    let h_finite = nll.is_finite() && h.iter().all(|v| v.is_finite());
-    let (eigenvalues, eigenvectors, smallest, free_smallest, at_bound) = if h_finite {
-        let eigen = h.clone().symmetric_eigen();
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by(|&a, &b| eigen.eigenvalues[a].total_cmp(&eigen.eigenvalues[b]));
-        let eigenvalues: Vec<f64> = order.iter().map(|&i| eigen.eigenvalues[i]).collect();
-        let eigenvectors = DMatrix::from_fn(n, n, |r, c| eigen.eigenvectors[(r, order[c])]);
-        let smallest = eigenvalues.first().copied().unwrap_or(f64::NAN);
-        let is_held = held_at_bound(&x, &final_grad, &bounds);
-        let free_smallest = if is_held.iter().all(|&b| b) {
-            1.0
-        } else {
-            submatrix(&h, &is_held.iter().map(|b| !b).collect::<Vec<_>>())
-                .symmetric_eigen()
-                .eigenvalues
-                .iter()
-                .fold(f64::INFINITY, |a, &b| {
-                    if a.is_nan() || b.is_nan() {
-                        f64::NAN
+    let nll = f_cur;
+    let final_grad = g_cur;
+    if nll.is_finite() && !h_valid_at_x {
+        h = eval_free_hessian(&x);
+        if h.iter().all(|v| v.is_finite()) {
+            let is_held = held_at_bound(&x, &final_grad, &bounds);
+            let moving: Vec<usize> = (0..n).filter(|&i| !is_held[i]).collect();
+            if moving.is_empty() {
+                edm = 0.0;
+                free_is_spd_at_x = true;
+            } else {
+                let g_move = DVector::from_fn(moving.len(), |r, _| final_grad[moving[r]]);
+                let h_move = if moving.len() == n {
+                    h.clone()
+                } else {
+                    let keep: Vec<bool> = is_held.iter().map(|b| !b).collect();
+                    submatrix(&h, &keep)
+                };
+                if let Some(chol) = h_move.cholesky() {
+                    let step_move = chol.solve(&g_move);
+                    if step_move.iter().all(|v| v.is_finite()) {
+                        edm = 0.5 * g_move.dot(&step_move);
+                        free_is_spd_at_x = true;
                     } else {
-                        a.min(b)
+                        free_is_spd_at_x = false;
                     }
-                })
-        };
-        let at_bound: Vec<String> = (0..n)
+                } else {
+                    free_is_spd_at_x = false;
+                }
+            }
+        } else {
+            free_is_spd_at_x = false;
+        }
+    }
+
+    let h_finite = nll.is_finite() && h.iter().all(|v| v.is_finite());
+    let is_held = held_at_bound(&x, &final_grad, &bounds);
+    let at_bound: Vec<String> = if h_finite {
+        (0..n)
             .filter(|&i| is_held[i])
             .map(|i| names[i].clone())
-            .collect();
-        (eigenvalues, eigenvectors, smallest, free_smallest, at_bound)
+            .collect()
     } else {
-        (
-            vec![f64::NAN; n],
-            DMatrix::from_element(n, n, f64::NAN),
-            f64::NAN,
-            f64::NAN,
-            Vec::new(),
-        )
+        Vec::new()
     };
 
-    let positive = free_smallest > 0.0;
-    let covariance = if h_finite && smallest > 0.0 {
-        h.try_inverse()
-            .unwrap_or_else(|| DMatrix::from_element(n, n, f64::NAN))
-    } else {
-        DMatrix::from_element(n, n, f64::NAN)
-    };
-    let errors: Vec<f64> = (0..n)
-        .map(|i| {
-            let v = covariance[(i, i)];
-            if v.is_finite() && v >= 0.0 {
-                v.sqrt()
+    let (eigenvalues, eigenvectors, covariance, errors, positive, free_smallest) =
+        if !compute_covariance {
+            // Fast covariance-free profile mode (`PHYS-25`): skip O(n^3) eigendecomposition and
+            // matrix inversion; Cholesky SPD check `free_is_spd_at_x` is exact for positive
+            // definiteness of symmetric `h_move`.
+            let pos = h_finite && free_is_spd_at_x;
+            (
+                Vec::new(),
+                DMatrix::zeros(0, 0),
+                DMatrix::zeros(0, 0),
+                vec![f64::NAN; n],
+                pos,
+                if pos { 1.0 } else { f64::NAN },
+            )
+        } else if h_finite {
+            let eigen = h.clone().symmetric_eigen();
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by(|&a, &b| eigen.eigenvalues[a].total_cmp(&eigen.eigenvalues[b]));
+            let eigenvalues: Vec<f64> = order.iter().map(|&i| eigen.eigenvalues[i]).collect();
+            let eigenvectors = DMatrix::from_fn(n, n, |r, c| eigen.eigenvectors[(r, order[c])]);
+            let smallest = eigenvalues.first().copied().unwrap_or(f64::NAN);
+            let free_smallest = if is_held.iter().all(|&b| b) {
+                1.0
+            } else if is_held.iter().all(|&b| !b) {
+                smallest
             } else {
-                f64::NAN
-            }
-        })
-        .collect();
+                submatrix(&h, &is_held.iter().map(|b| !b).collect::<Vec<_>>())
+                    .symmetric_eigen()
+                    .eigenvalues
+                    .iter()
+                    .fold(f64::INFINITY, |a, &b| {
+                        if a.is_nan() || b.is_nan() {
+                            f64::NAN
+                        } else {
+                            a.min(b)
+                        }
+                    })
+            };
+            let covariance = if smallest > 0.0 {
+                let inv_opt = h
+                    .clone()
+                    .cholesky()
+                    .map(|c| c.inverse())
+                    .or_else(|| h.try_inverse());
+                inv_opt.unwrap_or_else(|| DMatrix::from_element(n, n, f64::NAN))
+            } else {
+                DMatrix::from_element(n, n, f64::NAN)
+            };
+            let errors: Vec<f64> = (0..n)
+                .map(|i| {
+                    let v = covariance[(i, i)];
+                    if v.is_finite() && v >= 0.0 {
+                        v.sqrt()
+                    } else {
+                        f64::NAN
+                    }
+                })
+                .collect();
+            (
+                eigenvalues,
+                eigenvectors,
+                covariance,
+                errors,
+                free_smallest > 0.0,
+                free_smallest,
+            )
+        } else {
+            (
+                vec![f64::NAN; n],
+                DMatrix::from_element(n, n, f64::NAN),
+                DMatrix::from_element(n, n, f64::NAN),
+                vec![f64::NAN; n],
+                false,
+                f64::NAN,
+            )
+        };
+
     let converged = nll.is_finite() && edm.is_finite() && edm < 1e-4 && positive;
     let message = if converged {
         if at_bound.is_empty() {
@@ -1211,7 +1395,14 @@ where
     } else if !nll.is_finite() {
         "NLL is not finite".into()
     } else if !positive {
-        format!("Hessian not positive definite (smallest eigenvalue {})", g(free_smallest, 3))
+        if free_smallest.is_finite() {
+            format!(
+                "Hessian not positive definite (smallest eigenvalue {})",
+                g(free_smallest, 3)
+            )
+        } else {
+            "Hessian not positive definite".into()
+        }
     } else {
         format!("EDM {} above tolerance", g(edm, 3))
     };
@@ -1241,10 +1432,12 @@ where
     F: Fn(Option<f64>, Option<&[f64]>) -> Result<FitResult, String> + 'a,
 {
     fit_fn: &'a F,
+    is_convex: bool,
     best_r: f64,
     min_nll: f64,
     best_point: Vec<f64>,
-    solutions: Vec<(f64, Vec<f64>)>,
+    /// Cached converged solutions `(r, nll, point)`.
+    solutions: Vec<(f64, f64, Vec<f64>)>,
     last_error: Option<String>,
 }
 
@@ -1252,15 +1445,22 @@ impl<'a, F> SlProfile<'a, F>
 where
     F: Fn(Option<f64>, Option<&[f64]>) -> Result<FitResult, String> + 'a,
 {
-    fn new(fit_fn: &'a F, poi_idx: usize, init_r0: &[f64]) -> Result<Self, String> {
+    fn new(
+        fit_fn: &'a F,
+        poi_idx: usize,
+        init_r0: &[f64],
+        is_convex: bool,
+    ) -> Result<Self, String> {
         let mut best = fit_fn(None, None)?;
-        let alt = fit_fn(None, Some(init_r0))?;
-        let alt_better = (alt.converged && !best.converged)
-            || (alt.converged == best.converged
-                && alt.nll.is_finite()
-                && (!best.nll.is_finite() || alt.nll < best.nll));
-        if alt_better {
-            best = alt;
+        if !is_convex || !best.converged || !best.nll.is_finite() {
+            let alt = fit_fn(None, Some(init_r0))?;
+            let alt_better = (alt.converged && !best.converged)
+                || (alt.converged == best.converged
+                    && alt.nll.is_finite()
+                    && (!best.nll.is_finite() || alt.nll < best.nll));
+            if alt_better {
+                best = alt;
+            }
         }
         // `PHYS-17`: Refuse to construct a profile / emit limits from a non-converged fit.
         if !best.converged || !best.nll.is_finite() {
@@ -1274,29 +1474,35 @@ where
         let best_point = best.point.clone();
         Ok(Self {
             fit_fn,
+            is_convex,
             best_r,
             min_nll,
             best_point: best_point.clone(),
-            solutions: vec![(best_r, best_point)],
+            solutions: vec![(best_r, min_nll, best_point)],
             last_error: None,
         })
     }
 
     fn nll_checked(&mut self, r: f64) -> Result<f64, String> {
+        if let Some(&(_, cached_nll, _)) = self.solutions.iter().find(|&&(x, _, _)| x == r) {
+            return Ok(cached_nll);
+        }
         let mut near = 0;
-        for (i, (x, _)) in self.solutions.iter().enumerate() {
+        for (i, (x, _, _)) in self.solutions.iter().enumerate() {
             if (x - r).abs() < (self.solutions[near].0 - r).abs() {
                 near = i;
             }
         }
-        let mut res = (self.fit_fn)(Some(r), Some(&self.solutions[near].1))?;
+        let mut res = (self.fit_fn)(Some(r), Some(&self.solutions[near].2))?;
         let prefer = |cand: &FitResult, cur: &FitResult| -> bool {
             (cand.converged && !cur.converged)
                 || (cand.converged == cur.converged
                     && cand.nll.is_finite()
                     && (!cur.nll.is_finite() || cand.nll < cur.nll))
         };
-        if self.solutions[near].0 != self.best_r {
+        if (!self.is_convex || !res.converged || !res.nll.is_finite())
+            && self.solutions[near].0 != self.best_r
+        {
             if let Ok(alt) = (self.fit_fn)(Some(r), Some(&self.best_point)) {
                 if prefer(&alt, &res) {
                     res = alt;
@@ -1319,11 +1525,15 @@ where
             self.last_error = Some(msg.clone());
             return Err(msg);
         }
-        match self.solutions.iter_mut().find(|(x, _)| *x == r) {
-            Some(entry) => entry.1 = res.point,
-            None => self.solutions.push((r, res.point)),
+        let nll = res.nll;
+        match self.solutions.iter_mut().find(|(x, _, _)| *x == r) {
+            Some(entry) => {
+                entry.1 = nll;
+                entry.2 = res.point;
+            }
+            None => self.solutions.push((r, nll, res.point)),
         }
-        Ok(res.nll)
+        Ok(nll)
     }
 
     fn nll(&mut self, r: f64) -> f64 {
@@ -1358,9 +1568,11 @@ fn bracket_above(f: &mut dyn FnMut(f64) -> f64, origin: f64, step: f64) -> Resul
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sl_asymptotic_limits<FD, FA>(
     cl: f64,
     observed: bool,
+    is_convex: bool,
     poi_idx: usize,
     init_r0_data: &[f64],
     init_r0_asimov: &[f64],
@@ -1375,7 +1587,7 @@ where
         return Err(format!("limits: confidence level {cl} must lie in (0, 1)"));
     }
     let alpha = 1.0 - cl;
-    let mut pa = SlProfile::new(fit_asimov, poi_idx, init_r0_asimov)?;
+    let mut pa = SlProfile::new(fit_asimov, poi_idx, init_r0_asimov, is_convex)?;
     let pa_best_r = pa.best_r;
     let mut expected = [f64::NAN; 5];
     for (i, &(_, p)) in QUANTILES.iter().enumerate() {
@@ -1410,7 +1622,7 @@ where
     }
 
     let obs = if observed {
-        let mut pd = SlProfile::new(fit_data, poi_idx, init_r0_data)?;
+        let mut pd = SlProfile::new(fit_data, poi_idx, init_r0_data, is_convex)?;
         let scale = if expected[2].is_finite() && expected[2] > 0.0 {
             expected[2]
         } else {
@@ -1465,12 +1677,13 @@ where
 fn sl_significance<F>(
     poi_idx: usize,
     init_r0: &[f64],
+    is_convex: bool,
     fit_fn: &F,
 ) -> Result<Significance, String>
 where
     F: Fn(Option<f64>, Option<&[f64]>) -> Result<FitResult, String>,
 {
-    let mut prof = SlProfile::new(fit_fn, poi_idx, init_r0)?;
+    let mut prof = SlProfile::new(fit_fn, poi_idx, init_r0, is_convex)?;
     let null = prof.nll_checked(0.0)?;
     if !null.is_finite() || !prof.min_nll.is_finite() {
         return Err("significance: non-finite NLL".into());
@@ -1839,127 +2052,411 @@ impl Slv1Likelihood {
     /// Negative log-likelihood and exact analytic gradient at `params = [nuis..., r]`.
     pub fn nll_and_grad(&self, params: &[f64]) -> (f64, Vec<f64>) {
         let k = self.n_nuisances();
+        let p = self.n_bins();
         if params.len() != k + 1 {
             return (f64::INFINITY, vec![0.0; params.len()]);
         }
         let r = params[k];
-        let sig_eff: Vec<f64> = self.signal_nominal.iter().map(|&s| r * s).collect();
-        let (nll, pull, mut grad) = self.nll_and_grad_with_signal(&sig_eff, &params[..k]);
-        if !nll.is_finite() {
+        if !r.is_finite() {
             return (f64::INFINITY, vec![0.0; k + 1]);
         }
-        let dr: f64 = pull
-            .iter()
-            .zip(&self.signal_nominal)
-            .map(|(&pl, &s)| pl * s)
-            .sum();
-        grad.push(dr);
-        (nll, grad)
+        let nuis = &params[..k];
+        match &self.prior {
+            GaussianPrior::FullRank { precision } => {
+                let mut nll = 0.0;
+                let mut grad = vec![0.0; k + 1];
+                let mut dr = 0.0;
+                for i in 0..p {
+                    let s_i = self.signal_nominal[i];
+                    let mu = r * s_i + self.background[i] + nuis[i];
+                    let n = self.observed[i];
+                    if !mu.is_finite() {
+                        return (f64::INFINITY, vec![0.0; k + 1]);
+                    }
+                    let pull_i = if n == 0.0 {
+                        if mu < 0.0 {
+                            return (f64::INFINITY, vec![0.0; k + 1]);
+                        }
+                        nll += mu;
+                        1.0
+                    } else {
+                        if mu <= 0.0 {
+                            return (f64::INFINITY, vec![0.0; k + 1]);
+                        }
+                        nll += mu - n * mu.ln();
+                        1.0 - n / mu
+                    };
+                    grad[i] = pull_i;
+                    dr += pull_i * s_i;
+                }
+                for i in 0..p {
+                    let mut q_i = 0.0;
+                    for j in 0..p {
+                        q_i += precision[(i, j)] * (nuis[j] - self.gobs[j]);
+                    }
+                    nll += 0.5 * (nuis[i] - self.gobs[i]) * q_i;
+                    grad[i] += q_i;
+                }
+                grad[k] = dr;
+                if !nll.is_finite() || grad.iter().any(|v| !v.is_finite()) {
+                    return (f64::INFINITY, vec![0.0; k + 1]);
+                }
+                (nll, grad)
+            }
+            GaussianPrior::Whitened { factor } => {
+                let mut nll = 0.0;
+                let mut pull = vec![0.0; p];
+                let mut dr = 0.0;
+                for i in 0..p {
+                    let mut theta_i = 0.0;
+                    for c in 0..k {
+                        theta_i += factor[(i, c)] * nuis[c];
+                    }
+                    let s_i = self.signal_nominal[i];
+                    let mu = r * s_i + self.background[i] + theta_i;
+                    let n = self.observed[i];
+                    if !mu.is_finite() {
+                        return (f64::INFINITY, vec![0.0; k + 1]);
+                    }
+                    let pull_i = if n == 0.0 {
+                        if mu < 0.0 {
+                            return (f64::INFINITY, vec![0.0; k + 1]);
+                        }
+                        nll += mu;
+                        1.0
+                    } else {
+                        if mu <= 0.0 {
+                            return (f64::INFINITY, vec![0.0; k + 1]);
+                        }
+                        nll += mu - n * mu.ln();
+                        1.0 - n / mu
+                    };
+                    pull[i] = pull_i;
+                    dr += pull_i * s_i;
+                }
+                let mut grad = vec![0.0; k + 1];
+                for c in 0..k {
+                    let diff = nuis[c] - self.gobs[c];
+                    nll += 0.5 * diff * diff;
+                    let mut back = 0.0;
+                    for i in 0..p {
+                        back += factor[(i, c)] * pull[i];
+                    }
+                    grad[c] = back + diff;
+                }
+                grad[k] = dr;
+                if !nll.is_finite() || grad.iter().any(|v| !v.is_finite()) {
+                    return (f64::INFINITY, vec![0.0; k + 1]);
+                }
+                (nll, grad)
+            }
+        }
+    }
+
+    /// Exact analytic Hessian $\nabla^2 \mathrm{NLL}$ at `params = [nuis..., r]` (`PHYS-25`).
+    pub fn hessian(&self, params: &[f64]) -> DMatrix<f64> {
+        let k = self.n_nuisances();
+        let p = self.n_bins();
+        let dim = k + 1;
+        if params.len() != dim {
+            return DMatrix::from_element(params.len(), params.len(), f64::NAN);
+        }
+        let r = params[k];
+        if !r.is_finite() {
+            return DMatrix::from_element(dim, dim, f64::NAN);
+        }
+        let nuis = &params[..k];
+        let mut w = vec![0.0; p];
+        let mut h_rr = 0.0;
+        match &self.prior {
+            GaussianPrior::FullRank { precision } => {
+                for i in 0..p {
+                    let s_i = self.signal_nominal[i];
+                    let mu = r * s_i + self.background[i] + nuis[i];
+                    let n = self.observed[i];
+                    if !mu.is_finite() {
+                        return DMatrix::from_element(dim, dim, f64::NAN);
+                    }
+                    let wi = if n == 0.0 {
+                        if mu < 0.0 {
+                            return DMatrix::from_element(dim, dim, f64::NAN);
+                        }
+                        0.0
+                    } else {
+                        if mu <= 0.0 {
+                            return DMatrix::from_element(dim, dim, f64::NAN);
+                        }
+                        n / (mu * mu)
+                    };
+                    w[i] = wi;
+                    h_rr += wi * s_i * s_i;
+                }
+                let mut h = DMatrix::zeros(dim, dim);
+                for a in 0..p {
+                    for b in 0..p {
+                        h[(a, b)] = precision[(a, b)];
+                    }
+                    h[(a, a)] += w[a];
+                    let h_ar = w[a] * self.signal_nominal[a];
+                    h[(a, k)] = h_ar;
+                    h[(k, a)] = h_ar;
+                }
+                h[(k, k)] = h_rr;
+                if h.iter().all(|v| v.is_finite()) {
+                    h
+                } else {
+                    DMatrix::from_element(dim, dim, f64::NAN)
+                }
+            }
+            GaussianPrior::Whitened { factor } => {
+                for i in 0..p {
+                    let mut theta_i = 0.0;
+                    for c in 0..k {
+                        theta_i += factor[(i, c)] * nuis[c];
+                    }
+                    let s_i = self.signal_nominal[i];
+                    let mu = r * s_i + self.background[i] + theta_i;
+                    let n = self.observed[i];
+                    if !mu.is_finite() {
+                        return DMatrix::from_element(dim, dim, f64::NAN);
+                    }
+                    let wi = if n == 0.0 {
+                        if mu < 0.0 {
+                            return DMatrix::from_element(dim, dim, f64::NAN);
+                        }
+                        0.0
+                    } else {
+                        if mu <= 0.0 {
+                            return DMatrix::from_element(dim, dim, f64::NAN);
+                        }
+                        n / (mu * mu)
+                    };
+                    w[i] = wi;
+                    h_rr += wi * s_i * s_i;
+                }
+                let mut h = DMatrix::zeros(dim, dim);
+                for a in 0..k {
+                    h[(a, a)] = 1.0;
+                }
+                for i in 0..p {
+                    let wi = w[i];
+                    if wi == 0.0 {
+                        continue;
+                    }
+                    let s_i = self.signal_nominal[i];
+                    for a in 0..k {
+                        let w_lia = wi * factor[(i, a)];
+                        for b in a..k {
+                            h[(a, b)] += w_lia * factor[(i, b)];
+                        }
+                        h[(a, k)] += w_lia * s_i;
+                    }
+                }
+                for a in 0..k {
+                    for b in (a + 1)..k {
+                        h[(b, a)] = h[(a, b)];
+                    }
+                    h[(k, a)] = h[(a, k)];
+                }
+                h[(k, k)] = h_rr;
+                if h.iter().all(|v| v.is_finite()) {
+                    h
+                } else {
+                    DMatrix::from_element(dim, dim, f64::NAN)
+                }
+            }
+        }
     }
 
     /// Maximum-likelihood fit (free `r >= 0` when `fixed_r == None`, or conditional fit at `r`).
     pub fn fit(&self, fixed_r: Option<f64>) -> Result<FitResult, String> {
-        self.fit_from(fixed_r, None)
+        self.fit_from(fixed_r, None, true)
     }
 
-    fn fit_from(&self, fixed_r: Option<f64>, start: Option<&[f64]>) -> Result<FitResult, String> {
+    fn fit_from(
+        &self,
+        fixed_r: Option<f64>,
+        start: Option<&[f64]>,
+        compute_covariance: bool,
+    ) -> Result<FitResult, String> {
         let k = self.n_nuisances();
         // `PHYS-17`: For full-rank SLv1 (`theta_i == nuis[i]`), enforce physical positivity
         // `mu_i = b_i + r * s_i + theta_i >= 0` as an exact box bound (and in free-r fits via the
         // exact linear bijection `u_i = theta_i + r * s_i >= -b_i`) so empty bins at `mu_i = 0`
         // converge cleanly instead of stalling at an infinite wall with zero gradient.
-        if matches!(self.prior, GaussianPrior::FullRank { .. })
-            && k == self.n_bins()
-            && start.is_none_or(|s| s.len() == k + 1)
-        {
-            if let Some(r) = fixed_r {
-                let mut bounds = self.bounds.clone();
-                for (i, bnd) in bounds.iter_mut().enumerate().take(k) {
-                    let eps = if self.observed[i] == 0.0 { 0.0 } else { 1e-12 };
-                    let lo = -(self.background[i] + r * self.signal_nominal[i]) + eps;
-                    bnd.0 = bnd.0.max(lo);
-                }
-                let mut st = start.unwrap_or(&self.initial).to_vec();
-                st[k] = r;
-                for i in 0..k {
-                    if st[i] < bounds[i].0 {
-                        st[i] = bounds[i].0;
-                    } else if st[i] > bounds[i].1 {
-                        st[i] = bounds[i].1;
+        if let GaussianPrior::FullRank { precision } = &self.prior {
+            if k == self.n_bins() && start.is_none_or(|s| s.len() == k + 1) {
+                if let Some(r) = fixed_r {
+                    let mut bounds = self.bounds.clone();
+                    for (i, bnd) in bounds.iter_mut().enumerate().take(k) {
+                        let eps = if self.observed[i] == 0.0 { 0.0 } else { 1e-12 };
+                        let lo = -(self.background[i] + r * self.signal_nominal[i]) + eps;
+                        bnd.0 = bnd.0.max(lo);
                     }
-                }
-                return minimize_objective(
-                    &self.names,
-                    &self.initial,
-                    &bounds,
-                    &[],
-                    &[("r".to_string(), r)],
-                    Some(&st),
-                    &|p| self.nll_and_grad(p),
-                );
-            } else {
-                // Free-r bijection: `u_i = theta_i + r * s_i`, `mu_i = b_i + u_i >= 0`.
-                let mut u_bounds = self.bounds.clone();
-                for (i, bnd) in u_bounds.iter_mut().enumerate().take(k) {
-                    let eps = if self.observed[i] == 0.0 { 0.0 } else { 1e-12 };
-                    bnd.0 = bnd.0.max(-self.background[i] + eps);
-                }
-                let p0 = start.unwrap_or(&self.initial);
-                let mut u0 = vec![0.0; k + 1];
-                let r0 = p0[k].clamp(u_bounds[k].0, u_bounds[k].1);
-                u0[k] = r0;
-                for i in 0..k {
-                    let ui = p0[i] + r0 * self.signal_nominal[i];
-                    u0[i] = ui.clamp(u_bounds[i].0, u_bounds[i].1);
-                }
-                let mut res = minimize_objective(
-                    &self.names,
-                    &u0,
-                    &u_bounds,
-                    &[],
-                    &[],
-                    Some(&u0),
-                    &|u| {
-                        let r = u[k];
-                        let mut orig = vec![0.0; k + 1];
-                        for i in 0..k {
-                            orig[i] = u[i] - r * self.signal_nominal[i];
+                    let mut st = start.unwrap_or(&self.initial).to_vec();
+                    st[k] = r;
+                    for i in 0..k {
+                        if st[i] < bounds[i].0 {
+                            st[i] = bounds[i].0;
+                        } else if st[i] > bounds[i].1 {
+                            st[i] = bounds[i].1;
                         }
-                        orig[k] = r;
-                        let (nll, g_orig) = self.nll_and_grad(&orig);
-                        if !nll.is_finite() {
+                    }
+                    return minimize_objective(
+                        &self.names,
+                        &self.initial,
+                        &bounds,
+                        &[],
+                        &[("r".to_string(), r)],
+                        Some(&st),
+                        compute_covariance,
+                        &|p| self.nll_and_grad(p),
+                        Some(&|p| self.hessian(p)),
+                    );
+                } else {
+                    // Free-r bijection: `u_i = theta_i + r * s_i`, `mu_i = b_i + u_i >= 0`.
+                    let mut u_bounds = self.bounds.clone();
+                    for (i, bnd) in u_bounds.iter_mut().enumerate().take(k) {
+                        let eps = if self.observed[i] == 0.0 { 0.0 } else { 1e-12 };
+                        bnd.0 = bnd.0.max(-self.background[i] + eps);
+                    }
+                    let p0 = start.unwrap_or(&self.initial);
+                    let mut u0 = vec![0.0; k + 1];
+                    let r0 = p0[k].clamp(u_bounds[k].0, u_bounds[k].1);
+                    u0[k] = r0;
+                    for i in 0..k {
+                        let ui = p0[i] + r0 * self.signal_nominal[i];
+                        u0[i] = ui.clamp(u_bounds[i].0, u_bounds[i].1);
+                    }
+                    // Precompute `Q * s` and `s^T Q s` once for exact analytic Hessian in u-coordinates.
+                    let mut qs = vec![0.0; k];
+                    let mut s_q_s = 0.0;
+                    for a in 0..k {
+                        let mut sum = 0.0;
+                        for b in 0..k {
+                            sum += precision[(a, b)] * self.signal_nominal[b];
+                        }
+                        qs[a] = sum;
+                        s_q_s += self.signal_nominal[a] * sum;
+                    }
+                    let eval_fg_u = |u: &[f64]| -> (f64, Vec<f64>) {
+                        let r = u[k];
+                        if !r.is_finite() {
                             return (f64::INFINITY, vec![0.0; k + 1]);
                         }
-                        let mut g_u = g_orig;
-                        let shift_dr: f64 = (0..k)
-                            .map(|i| self.signal_nominal[i] * g_u[i])
-                            .sum();
-                        g_u[k] -= shift_dr;
+                        let mut nll = 0.0;
+                        let mut g_u = vec![0.0; k + 1];
+                        for i in 0..k {
+                            let mu = self.background[i] + u[i];
+                            let n = self.observed[i];
+                            if !mu.is_finite() {
+                                return (f64::INFINITY, vec![0.0; k + 1]);
+                            }
+                            if n == 0.0 {
+                                if mu < 0.0 {
+                                    return (f64::INFINITY, vec![0.0; k + 1]);
+                                }
+                                nll += mu;
+                                g_u[i] = 1.0;
+                            } else {
+                                if mu <= 0.0 {
+                                    return (f64::INFINITY, vec![0.0; k + 1]);
+                                }
+                                nll += mu - n * mu.ln();
+                                g_u[i] = 1.0 - n / mu;
+                            }
+                        }
+                        let mut dr = 0.0;
+                        for a in 0..k {
+                            let diff_a = u[a] - r * self.signal_nominal[a] - self.gobs[a];
+                            let mut q_a = 0.0;
+                            for b in 0..k {
+                                q_a += precision[(a, b)]
+                                    * (u[b] - r * self.signal_nominal[b] - self.gobs[b]);
+                            }
+                            nll += 0.5 * diff_a * q_a;
+                            g_u[a] += q_a;
+                            dr -= self.signal_nominal[a] * q_a;
+                        }
+                        g_u[k] = dr;
+                        if !nll.is_finite() || g_u.iter().any(|v| !v.is_finite()) {
+                            return (f64::INFINITY, vec![0.0; k + 1]);
+                        }
                         (nll, g_u)
-                    },
-                )?;
-                let r_hat = res.point[k];
-                for i in 0..k {
-                    res.point[i] -= r_hat * self.signal_nominal[i];
-                }
-                res.values = res.point.clone();
-                if res.covariance.nrows() == k + 1 && res.covariance.iter().all(|v| v.is_finite()) {
-                    let mut a = DMatrix::identity(k + 1, k + 1);
-                    for i in 0..k {
-                        a[(i, k)] = -self.signal_nominal[i];
-                    }
-                    let cov_orig = &a * &res.covariance * a.transpose();
-                    res.covariance = (&cov_orig + cov_orig.transpose()) * 0.5;
-                    for i in 0..=k {
-                        let v = res.covariance[(i, i)];
-                        res.errors[i] = if v.is_finite() && v >= 0.0 {
-                            v.sqrt()
+                    };
+                    let eval_h_u = |u: &[f64]| -> DMatrix<f64> {
+                        if !u[k].is_finite() {
+                            return DMatrix::from_element(k + 1, k + 1, f64::NAN);
+                        }
+                        let mut h = DMatrix::zeros(k + 1, k + 1);
+                        for a in 0..k {
+                            let mu = self.background[a] + u[a];
+                            let n = self.observed[a];
+                            if !mu.is_finite() {
+                                return DMatrix::from_element(k + 1, k + 1, f64::NAN);
+                            }
+                            let wi = if n == 0.0 {
+                                if mu < 0.0 {
+                                    return DMatrix::from_element(k + 1, k + 1, f64::NAN);
+                                }
+                                0.0
+                            } else {
+                                if mu <= 0.0 {
+                                    return DMatrix::from_element(k + 1, k + 1, f64::NAN);
+                                }
+                                n / (mu * mu)
+                            };
+                            for b in 0..k {
+                                h[(a, b)] = precision[(a, b)];
+                            }
+                            h[(a, a)] += wi;
+                            h[(a, k)] = -qs[a];
+                            h[(k, a)] = -qs[a];
+                        }
+                        h[(k, k)] = s_q_s;
+                        if h.iter().all(|v| v.is_finite()) {
+                            h
                         } else {
-                            f64::NAN
-                        };
+                            DMatrix::from_element(k + 1, k + 1, f64::NAN)
+                        }
+                    };
+                    let mut res = minimize_objective(
+                        &self.names,
+                        &u0,
+                        &u_bounds,
+                        &[],
+                        &[],
+                        Some(&u0),
+                        compute_covariance,
+                        &eval_fg_u,
+                        Some(&eval_h_u),
+                    )?;
+                    let r_hat = res.point[k];
+                    for i in 0..k {
+                        res.point[i] -= r_hat * self.signal_nominal[i];
                     }
+                    res.values = res.point.clone();
+                    if compute_covariance
+                        && res.covariance.nrows() == k + 1
+                        && res.covariance.iter().all(|v| v.is_finite())
+                    {
+                        let mut a = DMatrix::identity(k + 1, k + 1);
+                        for i in 0..k {
+                            a[(i, k)] = -self.signal_nominal[i];
+                        }
+                        let cov_orig = &a * &res.covariance * a.transpose();
+                        res.covariance = (&cov_orig + cov_orig.transpose()) * 0.5;
+                        for i in 0..=k {
+                            let v = res.covariance[(i, i)];
+                            res.errors[i] = if v.is_finite() && v >= 0.0 {
+                                v.sqrt()
+                            } else {
+                                f64::NAN
+                            };
+                        }
+                    }
+                    return Ok(res);
                 }
-                return Ok(res);
             }
         }
 
@@ -1974,7 +2471,9 @@ impl Slv1Likelihood {
             &[],
             &fixed,
             start,
+            compute_covariance,
             &|p| self.nll_and_grad(p),
+            Some(&|p| self.hessian(p)),
         )
     }
 
@@ -1990,7 +2489,7 @@ impl Slv1Likelihood {
             let obs_a: Vec<f64> = self.background.iter().map(|&b| b.max(0.0)).collect();
             self.with_data(obs_a, Some(vec![0.0; k]))
         } else {
-            let b_fit = self.fit(Some(0.0))?;
+            let b_fit = self.fit_from(Some(0.0), None, false)?;
             if !b_fit.converged || !b_fit.nll.is_finite() {
                 return Err(format!(
                     "Slv1Likelihood::limits: background-only fit (r = 0) did not converge ({})",
@@ -2012,11 +2511,12 @@ impl Slv1Likelihood {
         sl_asymptotic_limits(
             cl,
             observed,
+            true,
             k,
             &init_r0_data,
             &init_r0_asimov,
-            &|fr, st| self.fit_from(fr, st),
-            &|fr, st| asimov.fit_from(fr, st),
+            &|fr, st| self.fit_from(fr, st, false),
+            &|fr, st| asimov.fit_from(fr, st, false),
         )
     }
 
@@ -2033,7 +2533,7 @@ impl Slv1Likelihood {
         };
         let mut init_r0 = model.initial.clone();
         init_r0[k] = 0.0;
-        sl_significance(k, &init_r0, &|fr, st| model.fit_from(fr, st))
+        sl_significance(k, &init_r0, true, &|fr, st| model.fit_from(fr, st, false))
     }
 }
 
@@ -2475,27 +2975,180 @@ impl Slv2Likelihood {
     /// Negative log-likelihood and exact analytic gradient at `params = [nuis..., r]`.
     pub fn nll_and_grad(&self, params: &[f64]) -> (f64, Vec<f64>) {
         let k = self.n_nuisances();
+        let p = self.n_bins();
         if params.len() != k + 1 {
             return (f64::INFINITY, vec![0.0; params.len()]);
         }
         let r = params[k];
-        let sig_eff: Vec<f64> = self.signal_nominal.iter().map(|&s| r * s).collect();
-        let (nll, pull, mut grad) = self.nll_and_grad_with_signal(&sig_eff, &params[..k]);
-        if !nll.is_finite() {
+        if !r.is_finite() {
             return (f64::INFINITY, vec![0.0; k + 1]);
         }
-        let dr: f64 = pull
-            .iter()
-            .zip(&self.signal_nominal)
-            .map(|(&pl, &s)| pl * s)
-            .sum();
-        grad.push(dr);
+        let nuis = &params[..k];
+        let theta = self.full_theta(nuis);
+        let mut nll = 0.0;
+        let mut pull = vec![0.0; p];
+        let mut dr = 0.0;
+        for i in 0..p {
+            let t = theta[i];
+            let s_i = self.signal_nominal[i];
+            let mu = r * s_i + self.a[i] + self.b[i] * t + self.c[i] * t * t;
+            let n = self.observed[i];
+            if !mu.is_finite() {
+                return (f64::INFINITY, vec![0.0; k + 1]);
+            }
+            let pull_i = if n == 0.0 {
+                if mu < 0.0 {
+                    return (f64::INFINITY, vec![0.0; k + 1]);
+                }
+                nll += mu;
+                1.0
+            } else {
+                if mu <= 0.0 {
+                    return (f64::INFINITY, vec![0.0; k + 1]);
+                }
+                nll += mu - n * mu.ln();
+                1.0 - n / mu
+            };
+            pull[i] = pull_i;
+            dr += pull_i * s_i;
+        }
+        let mut grad = vec![0.0; k + 1];
+        match &self.prior {
+            GaussianPrior::FullRank { precision } => {
+                for a in 0..k {
+                    let i = self.active_bins[a];
+                    let d_theta = pull[i] * (self.b[i] + 2.0 * self.c[i] * theta[i]);
+                    let mut q_a = 0.0;
+                    for b in 0..k {
+                        q_a += precision[(a, b)] * (nuis[b] - self.gobs[b]);
+                    }
+                    nll += 0.5 * (nuis[a] - self.gobs[a]) * q_a;
+                    grad[a] = d_theta + q_a;
+                }
+            }
+            GaussianPrior::Whitened { factor } => {
+                let na = self.active_bins.len();
+                let mut d_theta_active = vec![0.0; na];
+                for (m, &i) in self.active_bins.iter().enumerate() {
+                    d_theta_active[m] = pull[i] * (self.b[i] + 2.0 * self.c[i] * theta[i]);
+                }
+                for c in 0..k {
+                    let diff = nuis[c] - self.gobs[c];
+                    nll += 0.5 * diff * diff;
+                    let mut back = 0.0;
+                    for m in 0..na {
+                        back += factor[(m, c)] * d_theta_active[m];
+                    }
+                    grad[c] = back + diff;
+                }
+            }
+        }
+        grad[k] = dr;
+        if !nll.is_finite() || grad.iter().any(|v| !v.is_finite()) {
+            return (f64::INFINITY, vec![0.0; k + 1]);
+        }
         (nll, grad)
+    }
+
+    /// Exact analytic Hessian $\nabla^2 \mathrm{NLL}$ at `params = [nuis..., r]` (`PHYS-25`).
+    pub fn hessian(&self, params: &[f64]) -> DMatrix<f64> {
+        let k = self.n_nuisances();
+        let p = self.n_bins();
+        let dim = k + 1;
+        if params.len() != dim {
+            return DMatrix::from_element(params.len(), params.len(), f64::NAN);
+        }
+        let r = params[k];
+        if !r.is_finite() {
+            return DMatrix::from_element(dim, dim, f64::NAN);
+        }
+        let theta = self.full_theta(&params[..k]);
+        let mut pull = vec![0.0; p];
+        let mut w = vec![0.0; p];
+        let mut h_rr = 0.0;
+        for i in 0..p {
+            let t = theta[i];
+            let s_i = self.signal_nominal[i];
+            let mu = r * s_i + self.a[i] + self.b[i] * t + self.c[i] * t * t;
+            let n = self.observed[i];
+            if !mu.is_finite() {
+                return DMatrix::from_element(dim, dim, f64::NAN);
+            }
+            let (pull_i, wi) = if n == 0.0 {
+                if mu < 0.0 {
+                    return DMatrix::from_element(dim, dim, f64::NAN);
+                }
+                (1.0, 0.0)
+            } else {
+                if mu <= 0.0 {
+                    return DMatrix::from_element(dim, dim, f64::NAN);
+                }
+                (1.0 - n / mu, n / (mu * mu))
+            };
+            pull[i] = pull_i;
+            w[i] = wi;
+            h_rr += wi * s_i * s_i;
+        }
+        let na = self.active_bins.len();
+        let mut alpha = vec![0.0; na];
+        let mut beta = vec![0.0; na];
+        for (m, &i) in self.active_bins.iter().enumerate() {
+            let d_i = self.b[i] + 2.0 * self.c[i] * theta[i];
+            alpha[m] = w[i] * d_i * d_i + 2.0 * self.c[i] * pull[i];
+            beta[m] = w[i] * d_i * self.signal_nominal[i];
+        }
+        let mut h = DMatrix::zeros(dim, dim);
+        match &self.prior {
+            GaussianPrior::FullRank { precision } => {
+                for a in 0..k {
+                    for b in 0..k {
+                        h[(a, b)] = precision[(a, b)];
+                    }
+                    h[(a, a)] += alpha[a];
+                    h[(a, k)] = beta[a];
+                    h[(k, a)] = beta[a];
+                }
+            }
+            GaussianPrior::Whitened { factor } => {
+                for a in 0..k {
+                    h[(a, a)] = 1.0;
+                }
+                for m in 0..na {
+                    let am = alpha[m];
+                    let bm = beta[m];
+                    if am != 0.0 {
+                        for a in 0..k {
+                            let am_lma = am * factor[(m, a)];
+                            for b in a..k {
+                                h[(a, b)] += am_lma * factor[(m, b)];
+                            }
+                        }
+                    }
+                    if bm != 0.0 {
+                        for a in 0..k {
+                            h[(a, k)] += bm * factor[(m, a)];
+                        }
+                    }
+                }
+                for a in 0..k {
+                    for b in (a + 1)..k {
+                        h[(b, a)] = h[(a, b)];
+                    }
+                    h[(k, a)] = h[(a, k)];
+                }
+            }
+        }
+        h[(k, k)] = h_rr;
+        if h.iter().all(|v| v.is_finite()) {
+            h
+        } else {
+            DMatrix::from_element(dim, dim, f64::NAN)
+        }
     }
 
     /// Maximum-likelihood fit (free `r >= 0` when `fixed_r == None`, or conditional fit at `r`).
     pub fn fit(&self, fixed_r: Option<f64>) -> Result<FitResult, String> {
-        self.fit_from(fixed_r, None)
+        self.fit_from(fixed_r, None, true)
     }
 
     /// Per-active-bin feasible theta bounds enforcing `mu_i(r, theta_i) >= 0` (or `>= 1e-12` when `n_i > 0`)
@@ -2540,7 +3193,12 @@ impl Slv2Likelihood {
         bounds
     }
 
-    fn fit_from(&self, fixed_r: Option<f64>, start: Option<&[f64]>) -> Result<FitResult, String> {
+    fn fit_from(
+        &self,
+        fixed_r: Option<f64>,
+        start: Option<&[f64]>,
+        compute_covariance: bool,
+    ) -> Result<FitResult, String> {
         let k = self.n_nuisances();
         let is_full_rank = matches!(self.prior, GaussianPrior::FullRank { .. })
             && k == self.active_bins.len()
@@ -2562,36 +3220,52 @@ impl Slv2Likelihood {
                     &[],
                     &[("r".to_string(), r)],
                     Some(&st),
+                    compute_covariance,
                     &|p| self.nll_and_grad(p),
+                    Some(&|p| self.hessian(p)),
                 );
-            } else if self.active_bins.iter().all(|&i| self.c[i].abs() <= 1e-15 && self.b[i] > 0.0)
+            } else if self
+                .active_bins
+                .iter()
+                .all(|&i| self.c[i].abs() <= 1e-15 && self.b[i] > 0.0)
             {
-                // Symmetric full-rank SLv2 (`C_i == 0`): exact linear bijection `u_idx = theta_idx + r * s_i / B_i`
-                let mut u_bounds = self.bounds.clone();
-                for (idx, &i) in self.active_bins.iter().enumerate() {
-                    let eps = if self.observed[i] == 0.0 { 0.0 } else { 1e-12 };
-                    u_bounds[idx].0 = u_bounds[idx].0.max((-self.a[i] + eps) / self.b[i]);
-                }
-                let p0 = start.unwrap_or(&self.initial);
-                let mut u0 = vec![0.0; k + 1];
-                let r0 = p0[k].clamp(u_bounds[k].0, u_bounds[k].1);
-                u0[k] = r0;
-                for (idx, &i) in self.active_bins.iter().enumerate() {
-                    let ui = p0[idx] + r0 * self.signal_nominal[i] / self.b[i];
-                    u0[idx] = ui.clamp(u_bounds[idx].0, u_bounds[idx].1);
-                }
-                let mut res = minimize_objective(
-                    &self.names,
-                    &u0,
-                    &u_bounds,
-                    &[],
-                    &[],
-                    Some(&u0),
-                    &|u| {
+                if let GaussianPrior::FullRank { precision } = &self.prior {
+                    // Symmetric full-rank SLv2 (`C_i == 0`): exact linear bijection `u_idx = theta_idx + r * s_i / B_i`
+                    let mut u_bounds = self.bounds.clone();
+                    let mut gamma = vec![0.0; k];
+                    let mut is_active = vec![false; self.n_bins()];
+                    for (idx, &i) in self.active_bins.iter().enumerate() {
+                        is_active[i] = true;
+                        gamma[idx] = self.signal_nominal[i] / self.b[i];
+                        let eps = if self.observed[i] == 0.0 { 0.0 } else { 1e-12 };
+                        u_bounds[idx].0 = u_bounds[idx].0.max((-self.a[i] + eps) / self.b[i]);
+                    }
+                    let inactive_bins: Vec<usize> = (0..self.n_bins())
+                        .filter(|&i| !is_active[i])
+                        .collect();
+                    let mut q_gamma = vec![0.0; k];
+                    let mut gamma_q_gamma = 0.0;
+                    for a in 0..k {
+                        let mut sum = 0.0;
+                        for b in 0..k {
+                            sum += precision[(a, b)] * gamma[b];
+                        }
+                        q_gamma[a] = sum;
+                        gamma_q_gamma += gamma[a] * sum;
+                    }
+                    let p0 = start.unwrap_or(&self.initial);
+                    let mut u0 = vec![0.0; k + 1];
+                    let r0 = p0[k].clamp(u_bounds[k].0, u_bounds[k].1);
+                    u0[k] = r0;
+                    for (idx, &i) in self.active_bins.iter().enumerate() {
+                        let ui = p0[idx] + r0 * self.signal_nominal[i] / self.b[i];
+                        u0[idx] = ui.clamp(u_bounds[idx].0, u_bounds[idx].1);
+                    }
+                    let eval_fg_u = |u: &[f64]| -> (f64, Vec<f64>) {
                         let r = u[k];
                         let mut orig = vec![0.0; k + 1];
-                        for (idx, &i) in self.active_bins.iter().enumerate() {
-                            orig[idx] = u[idx] - r * self.signal_nominal[i] / self.b[i];
+                        for idx in 0..k {
+                            orig[idx] = u[idx] - r * gamma[idx];
                         }
                         orig[k] = r;
                         let (nll, g_orig) = self.nll_and_grad(&orig);
@@ -2599,38 +3273,105 @@ impl Slv2Likelihood {
                             return (f64::INFINITY, vec![0.0; k + 1]);
                         }
                         let mut g_u = g_orig;
-                        let shift_dr: f64 = self
-                            .active_bins
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, &i)| (self.signal_nominal[i] / self.b[i]) * g_u[idx])
-                            .sum();
+                        let shift_dr: f64 = (0..k).map(|idx| gamma[idx] * g_u[idx]).sum();
                         g_u[k] -= shift_dr;
                         (nll, g_u)
-                    },
-                )?;
-                let r_hat = res.point[k];
-                for (idx, &i) in self.active_bins.iter().enumerate() {
-                    res.point[idx] -= r_hat * self.signal_nominal[i] / self.b[i];
-                }
-                res.values = res.point.clone();
-                if res.covariance.nrows() == k + 1 && res.covariance.iter().all(|v| v.is_finite()) {
-                    let mut a = DMatrix::identity(k + 1, k + 1);
-                    for (idx, &i) in self.active_bins.iter().enumerate() {
-                        a[(idx, k)] = -self.signal_nominal[i] / self.b[i];
-                    }
-                    let cov_orig = &a * &res.covariance * a.transpose();
-                    res.covariance = (&cov_orig + cov_orig.transpose()) * 0.5;
-                    for i in 0..=k {
-                        let v = res.covariance[(i, i)];
-                        res.errors[i] = if v.is_finite() && v >= 0.0 {
-                            v.sqrt()
+                    };
+                    let eval_h_u = |u: &[f64]| -> DMatrix<f64> {
+                        let r = u[k];
+                        if !r.is_finite() {
+                            return DMatrix::from_element(k + 1, k + 1, f64::NAN);
+                        }
+                        let mut h = DMatrix::zeros(k + 1, k + 1);
+                        for (idx, &i) in self.active_bins.iter().enumerate() {
+                            let mu = self.a[i] + self.b[i] * u[idx];
+                            let n = self.observed[i];
+                            if !mu.is_finite() {
+                                return DMatrix::from_element(k + 1, k + 1, f64::NAN);
+                            }
+                            let wi = if n == 0.0 {
+                                if mu < 0.0 {
+                                    return DMatrix::from_element(k + 1, k + 1, f64::NAN);
+                                }
+                                0.0
+                            } else {
+                                if mu <= 0.0 {
+                                    return DMatrix::from_element(k + 1, k + 1, f64::NAN);
+                                }
+                                n / (mu * mu)
+                            };
+                            for col in 0..k {
+                                h[(idx, col)] = precision[(idx, col)];
+                            }
+                            h[(idx, idx)] += wi * self.b[i] * self.b[i];
+                            h[(idx, k)] = -q_gamma[idx];
+                            h[(k, idx)] = -q_gamma[idx];
+                        }
+                        let mut inactive_rr = 0.0;
+                        for &i in &inactive_bins {
+                            let s_i = self.signal_nominal[i];
+                            let mu = r * s_i + self.a[i];
+                            let n = self.observed[i];
+                            if !mu.is_finite() {
+                                return DMatrix::from_element(k + 1, k + 1, f64::NAN);
+                            }
+                            let wi = if n == 0.0 {
+                                if mu < 0.0 {
+                                    return DMatrix::from_element(k + 1, k + 1, f64::NAN);
+                                }
+                                0.0
+                            } else {
+                                if mu <= 0.0 {
+                                    return DMatrix::from_element(k + 1, k + 1, f64::NAN);
+                                }
+                                n / (mu * mu)
+                            };
+                            inactive_rr += wi * s_i * s_i;
+                        }
+                        h[(k, k)] = gamma_q_gamma + inactive_rr;
+                        if h.iter().all(|v| v.is_finite()) {
+                            h
                         } else {
-                            f64::NAN
-                        };
+                            DMatrix::from_element(k + 1, k + 1, f64::NAN)
+                        }
+                    };
+                    let mut res = minimize_objective(
+                        &self.names,
+                        &u0,
+                        &u_bounds,
+                        &[],
+                        &[],
+                        Some(&u0),
+                        compute_covariance,
+                        &eval_fg_u,
+                        Some(&eval_h_u),
+                    )?;
+                    let r_hat = res.point[k];
+                    for (pt, &g_idx) in res.point.iter_mut().zip(&gamma) {
+                        *pt -= r_hat * g_idx;
                     }
+                    res.values = res.point.clone();
+                    if compute_covariance
+                        && res.covariance.nrows() == k + 1
+                        && res.covariance.iter().all(|v| v.is_finite())
+                    {
+                        let mut a = DMatrix::identity(k + 1, k + 1);
+                        for (idx, &g_idx) in gamma.iter().enumerate() {
+                            a[(idx, k)] = -g_idx;
+                        }
+                        let cov_orig = &a * &res.covariance * a.transpose();
+                        res.covariance = (&cov_orig + cov_orig.transpose()) * 0.5;
+                        for i in 0..=k {
+                            let v = res.covariance[(i, i)];
+                            res.errors[i] = if v.is_finite() && v >= 0.0 {
+                                v.sqrt()
+                            } else {
+                                f64::NAN
+                            };
+                        }
+                    }
+                    return Ok(res);
                 }
-                return Ok(res);
             }
         }
 
@@ -2645,17 +3386,19 @@ impl Slv2Likelihood {
             &[],
             &fixed,
             start,
+            compute_covariance,
             &|p| self.nll_and_grad(p),
+            Some(&|p| self.hessian(p)),
         )?;
         // Fallback for skewed full-rank SLv2 free-r fit if an empty bin hit the `mu = 0` wall at r = 0:
         if fixed_r.is_none() && is_full_rank && !res.converged {
-            if let Ok(r0_fit) = self.fit_from(Some(0.0), start) {
+            if let Ok(r0_fit) = self.fit_from(Some(0.0), start, false) {
                 if r0_fit.converged && r0_fit.nll.is_finite() {
                     let (_, g_r0) = self.nll_and_grad(&r0_fit.point);
                     // Check if moving r > 0 increases the profiled NLL (confirming r = 0 boundary optimum)
                     let dr = 1e-4;
                     let r_step_worse = self
-                        .fit_from(Some(dr), Some(&r0_fit.point))
+                        .fit_from(Some(dr), Some(&r0_fit.point), false)
                         .is_ok_and(|f| f.converged && f.nll >= r0_fit.nll - 1e-12);
                     if g_r0[k].is_finite() && r_step_worse {
                         let mut out = r0_fit;
@@ -2682,11 +3425,12 @@ impl Slv2Likelihood {
         observed: bool,
     ) -> Result<Limits, String> {
         let k = self.n_nuisances();
+        let is_convex = self.active_bins.iter().all(|&i| self.c[i].abs() <= 1e-15);
         let asimov = if prefit_asimov {
             let obs_a: Vec<f64> = self.a.iter().map(|&ai| ai.max(0.0)).collect();
             self.with_data(obs_a, Some(vec![0.0; k]))
         } else {
-            let b_fit = self.fit(Some(0.0))?;
+            let b_fit = self.fit_from(Some(0.0), None, false)?;
             if !b_fit.converged || !b_fit.nll.is_finite() {
                 return Err(format!(
                     "Slv2Likelihood::limits: background-only fit (r = 0) did not converge ({})",
@@ -2708,17 +3452,19 @@ impl Slv2Likelihood {
         sl_asymptotic_limits(
             cl,
             observed,
+            is_convex,
             k,
             &init_r0_data,
             &init_r0_asimov,
-            &|fr, st| self.fit_from(fr, st),
-            &|fr, st| asimov.fit_from(fr, st),
+            &|fr, st| self.fit_from(fr, st, false),
+            &|fr, st| asimov.fit_from(fr, st, false),
         )
     }
 
     /// Asymptotic discovery significance ($q_0$, $Z$, $p_0$) for `SLv2`.
     pub fn significance(&self, expected: bool, expect_signal: f64) -> Result<Significance, String> {
         let k = self.n_nuisances();
+        let is_convex = self.active_bins.iter().all(|&i| self.c[i].abs() <= 1e-15);
         let model = if expected {
             let obs_a: Vec<f64> = (0..self.n_bins())
                 .map(|i| (self.a[i] + expect_signal * self.signal_nominal[i]).max(0.0))
@@ -2729,7 +3475,9 @@ impl Slv2Likelihood {
         };
         let mut init_r0 = model.initial.clone();
         init_r0[k] = 0.0;
-        sl_significance(k, &init_r0, &|fr, st| model.fit_from(fr, st))
+        sl_significance(k, &init_r0, is_convex, &|fr, st| {
+            model.fit_from(fr, st, false)
+        })
     }
 }
 
@@ -3150,7 +3898,9 @@ impl CompositeSlLikelihood {
             &self.model.constant,
             fixed,
             start,
+            true,
             &|p| self.nll_and_grad(p),
+            None,
         )
     }
 }

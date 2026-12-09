@@ -1184,6 +1184,24 @@ pub fn fit_discrete_with(
     strategy: EnvelopeStrategy,
     log: &dyn Fn(&str),
 ) -> Result<DiscreteFitResult, String> {
+    fit_discrete_with_evals(model, fixed, start_hint, None, fit_opts, strategy, false, log)
+        .map(|(res, _)| res)
+}
+
+/// Internal discrete fit returning both the [`DiscreteFitResult`] and every evaluated [`ComboEval`]
+/// (used by [`profile_envelope_1d`] for per-combo warm-starting / safe bracket pruning and by
+/// [`run_bias_study`] to reuse envelope evaluations without refitting, `PAR-09` & `PAR-18`).
+#[allow(clippy::too_many_arguments)]
+fn fit_discrete_with_evals(
+    model: &DiscreteModel,
+    fixed: &[(String, f64)],
+    start_hint: Option<&[f64]>,
+    per_combo_hints: Option<&HashMap<Vec<usize>, Vec<f64>>>,
+    fit_opts: &ParametricFitOptions,
+    strategy: EnvelopeStrategy,
+    compute_cov_for_all_evals: bool,
+    log: &dyn Fn(&str),
+) -> Result<(DiscreteFitResult, Vec<ComboEval>), String> {
     model.validate()?;
 
     // Validate all user-supplied fixed parameter names upfront.
@@ -1204,36 +1222,55 @@ pub fn fit_discrete_with(
         let raw_nll = fit.nll;
         let per = vec![(Vec::new(), raw_nll, raw_nll, fit.converged)];
         let bma = compute_aic_model_weights(&per);
-        return Ok(DiscreteFitResult {
-            best_combo: Vec::new(),
-            best_labels: Vec::new(),
-            best_fit: fit,
-            penalized_nll: raw_nll,
+        let eval = ComboEval {
+            combo: Vec::new(),
+            fit: fit.clone(),
             raw_nll,
             penalty: 0.0,
-            candidates_evaluated: 1,
-            per_combo_nll: per,
-            bma_weights: bma,
-            resolved_strategy: EnvelopeStrategy::Exhaustive,
-            is_heuristic: false,
-            bma_is_exact: true,
-            warnings: Vec::new(),
-        });
+            penalized_nll: raw_nll,
+        };
+        return Ok((
+            DiscreteFitResult {
+                best_combo: Vec::new(),
+                best_labels: Vec::new(),
+                best_fit: fit,
+                penalized_nll: raw_nll,
+                raw_nll,
+                penalty: 0.0,
+                candidates_evaluated: 1,
+                per_combo_nll: per,
+                bma_weights: bma,
+                resolved_strategy: EnvelopeStrategy::Exhaustive,
+                is_heuristic: false,
+                bma_is_exact: true,
+                warnings: Vec::new(),
+            },
+            vec![eval],
+        ));
     }
 
     let total_combos = model.total_combinations();
     let requested_resolved = strategy.resolve(total_combos);
-    let search_opts = ParametricFitOptions {
-        compute_covariance: false,
-        ..*fit_opts
+    let search_opts = if compute_cov_for_all_evals {
+        *fit_opts
+    } else {
+        ParametricFitOptions {
+            compute_covariance: false,
+            ..*fit_opts
+        }
     };
 
     let mut warnings: Vec<String> = Vec::new();
-    let (evals, resolved_strategy) = match requested_resolved {
-        EnvelopeStrategy::Exhaustive => (
-            solve_exhaustive(model, fixed, start_hint, &search_opts)?,
-            EnvelopeStrategy::Exhaustive,
-        ),
+    let (mut evals, resolved_strategy) = match requested_resolved {
+        EnvelopeStrategy::Exhaustive => {
+            let evs = if let Some(hints) = per_combo_hints {
+                let combos = model.enumerate_combinations();
+                evaluate_combos_parallel(model, &combos, fixed, start_hint, hints, &search_opts)?
+            } else {
+                solve_exhaustive(model, fixed, start_hint, &search_opts)?
+            };
+            (evs, EnvelopeStrategy::Exhaustive)
+        }
         EnvelopeStrategy::CoordDescent => {
             if matches!(strategy, EnvelopeStrategy::Auto) {
                 warnings.push(format!(
@@ -1287,39 +1324,43 @@ pub fn fit_discrete_with(
         .collect();
     per_combo_nll.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let best_eval = &evals[best_pos];
-    let best_combo = best_eval.combo.clone();
+    let best_combo = evals[best_pos].combo.clone();
     let best_labels = model.combo_names(&best_combo);
 
-    // If covariance was requested, polish/compute Hesse covariance ONCE on the winning combo.
-    let (best_fit, raw_nll, penalty, penalized_nll) = if fit_opts.compute_covariance {
-        let polished = evaluate_combo(
-            model,
-            &best_combo,
-            fixed,
-            Some(&best_eval.fit.point),
-            fit_opts,
-        )?;
-        // Update per_combo_nll if polishing slightly improved the winner.
-        if let Some(rec) = per_combo_nll.iter_mut().find(|(c, _, _, _)| *c == best_combo) {
-            rec.1 = polished.penalized_nll;
-            rec.2 = polished.raw_nll;
-            rec.3 = polished.fit.converged;
-        }
-        (
-            polished.fit,
-            polished.raw_nll,
-            polished.penalty,
-            polished.penalized_nll,
-        )
-    } else {
-        (
-            best_eval.fit.clone(),
-            best_eval.raw_nll,
-            best_eval.penalty,
-            best_eval.penalized_nll,
-        )
-    };
+    // If covariance was requested and not already computed for all evals, polish/compute Hesse
+    // covariance ONCE on the winning combo.
+    let (best_fit, raw_nll, penalty, penalized_nll) =
+        if fit_opts.compute_covariance && !compute_cov_for_all_evals {
+            let polished = evaluate_combo(
+                model,
+                &best_combo,
+                fixed,
+                Some(&evals[best_pos].fit.point),
+                fit_opts,
+            )?;
+            // Update per_combo_nll and evals[best_pos] if polishing slightly improved the winner.
+            if let Some(rec) = per_combo_nll.iter_mut().find(|(c, _, _, _)| *c == best_combo) {
+                rec.1 = polished.penalized_nll;
+                rec.2 = polished.raw_nll;
+                rec.3 = polished.fit.converged;
+            }
+            let out = (
+                polished.fit.clone(),
+                polished.raw_nll,
+                polished.penalty,
+                polished.penalized_nll,
+            );
+            evals[best_pos] = polished;
+            out
+        } else {
+            let best_eval = &evals[best_pos];
+            (
+                best_eval.fit.clone(),
+                best_eval.raw_nll,
+                best_eval.penalty,
+                best_eval.penalized_nll,
+            )
+        };
 
     let is_heuristic = resolved_strategy.is_heuristic();
     let bma_is_exact = resolved_strategy == EnvelopeStrategy::Exhaustive;
@@ -1338,24 +1379,28 @@ pub fn fit_discrete_with(
         log(&format!("  warning: {w}"));
     }
 
-    Ok(DiscreteFitResult {
-        best_combo,
-        best_labels,
-        best_fit,
-        penalized_nll,
-        raw_nll,
-        penalty,
-        candidates_evaluated,
-        per_combo_nll,
-        bma_weights,
-        resolved_strategy,
-        is_heuristic,
-        bma_is_exact,
-        warnings,
-    })
+    Ok((
+        DiscreteFitResult {
+            best_combo,
+            best_labels,
+            best_fit,
+            penalized_nll,
+            raw_nll,
+            penalty,
+            candidates_evaluated,
+            per_combo_nll,
+            bma_weights,
+            resolved_strategy,
+            is_heuristic,
+            bma_is_exact,
+            warnings,
+        },
+        evals,
+    ))
 }
 
-/// Solver 1: Exact exhaustive enumeration over all active candidate combinations.
+/// Solver 1: Exact exhaustive enumeration over all active candidate combinations in parallel
+/// (`PAR-09`), preserving exact deterministic output ordering matching `combos`.
 fn solve_exhaustive(
     model: &DiscreteModel,
     fixed: &[(String, f64)],
@@ -1363,53 +1408,50 @@ fn solve_exhaustive(
     fit_opts: &ParametricFitOptions,
 ) -> Result<Vec<ComboEval>, String> {
     let combos = model.enumerate_combinations();
-    let mut out = Vec::with_capacity(combos.len());
-    for combo in &combos {
-        out.push(evaluate_combo(model, combo, fixed, start_hint, fit_opts)?);
-    }
-    Ok(out)
+    combos
+        .par_iter()
+        .map(|combo| evaluate_combo(model, combo, fixed, start_hint, fit_opts))
+        .collect()
+}
+
+/// Evaluate an explicit subset of discrete combinations in parallel with optional per-combo warm
+/// starts, preserving exact input ordering (`PAR-09`).
+fn evaluate_combos_parallel(
+    model: &DiscreteModel,
+    combos: &[Vec<usize>],
+    fixed: &[(String, f64)],
+    default_hint: Option<&[f64]>,
+    per_combo_hints: &HashMap<Vec<usize>, Vec<f64>>,
+    fit_opts: &ParametricFitOptions,
+) -> Result<Vec<ComboEval>, String> {
+    combos
+        .par_iter()
+        .map(|combo| {
+            let hint = per_combo_hints
+                .get(combo)
+                .map(Vec::as_slice)
+                .or(default_hint);
+            evaluate_combo(model, combo, fixed, hint, fit_opts)
+        })
+        .collect()
 }
 
 /// Solver 2: CMS Combine's `CascadeMinimizer` discrete coordinate descent with full evaluation cache
-/// and deterministic lowest-index tie-breaking.
+/// and deterministic lowest-index tie-breaking (parallelizing uncached candidates per slot sweep).
 fn solve_coord_descent(
     model: &DiscreteModel,
     fixed: &[(String, f64)],
     start_hint: Option<&[f64]>,
     fit_opts: &ParametricFitOptions,
 ) -> Result<Vec<ComboEval>, String> {
-    fn get_or_eval(
-        model: &DiscreteModel,
-        fixed: &[(String, f64)],
-        fit_opts: &ParametricFitOptions,
-        cache: &mut HashMap<Vec<usize>, usize>,
-        evals: &mut Vec<ComboEval>,
-        combo: &[usize],
-        hint: Option<&[f64]>,
-    ) -> Result<usize, String> {
-        if let Some(&idx) = cache.get(combo) {
-            return Ok(idx);
-        }
-        let ev = evaluate_combo(model, combo, fixed, hint, fit_opts)?;
-        let idx = evals.len();
-        cache.insert(combo.to_vec(), idx);
-        evals.push(ev);
-        Ok(idx)
-    }
-
     let mut cache: HashMap<Vec<usize>, usize> = HashMap::new();
     let mut evals: Vec<ComboEval> = Vec::new();
 
     let mut current = model.default_combo();
-    let mut best_idx = get_or_eval(
-        model,
-        fixed,
-        fit_opts,
-        &mut cache,
-        &mut evals,
-        &current,
-        start_hint,
-    )?;
+    let init_ev = evaluate_combo(model, &current, fixed, start_hint, fit_opts)?;
+    cache.insert(current.clone(), 0);
+    evals.push(init_ev);
+    let mut best_idx = 0usize;
     let max_sweeps = model.slots.len().saturating_mul(8).max(8);
 
     for _sweep in 0..max_sweeps {
@@ -1420,33 +1462,50 @@ fn solve_coord_descent(
                 continue;
             }
             let current_best_slot = current[s];
-            let mut slot_best_cand = current_best_slot;
-            let mut slot_best_idx = best_idx;
+            let warm = evals[best_idx].fit.point.clone();
 
+            // Gather uncached trial combinations for this slot sweep and evaluate in parallel.
+            let mut uncached_trials: Vec<Vec<usize>> = Vec::new();
             for &cand_idx in &active {
                 if cand_idx == current_best_slot {
                     continue;
                 }
                 let mut trial = current.clone();
                 trial[s] = cand_idx;
-                let warm = evals[best_idx].fit.point.clone();
-                let trial_idx = get_or_eval(
-                    model,
-                    fixed,
-                    fit_opts,
-                    &mut cache,
-                    &mut evals,
-                    &trial,
-                    Some(&warm),
-                )?;
-                if is_better_combo(
-                    evals[trial_idx].penalized_nll,
-                    &evals[trial_idx].combo,
-                    evals[slot_best_idx].penalized_nll,
-                    &evals[slot_best_idx].combo,
-                ) {
-                    slot_best_cand = cand_idx;
-                    slot_best_idx = trial_idx;
+                if !cache.contains_key(&trial) {
+                    uncached_trials.push(trial);
+                }
+            }
+            if !uncached_trials.is_empty() {
+                let batch: Vec<ComboEval> = uncached_trials
+                    .par_iter()
+                    .map(|trial| evaluate_combo(model, trial, fixed, Some(&warm), fit_opts))
+                    .collect::<Result<Vec<_>, _>>()?;
+                for ev in batch {
+                    let idx = evals.len();
+                    cache.insert(ev.combo.clone(), idx);
+                    evals.push(ev);
+                }
+            }
+
+            let mut slot_best_cand = current_best_slot;
+            let mut slot_best_idx = best_idx;
+            for &cand_idx in &active {
+                if cand_idx == current_best_slot {
+                    continue;
+                }
+                let mut trial = current.clone();
+                trial[s] = cand_idx;
+                if let Some(&trial_idx) = cache.get(&trial) {
+                    if is_better_combo(
+                        evals[trial_idx].penalized_nll,
+                        &evals[trial_idx].combo,
+                        evals[slot_best_idx].penalized_nll,
+                        &evals[slot_best_idx].combo,
+                    ) {
+                        slot_best_cand = cand_idx;
+                        slot_best_idx = trial_idx;
+                    }
                 }
             }
 
@@ -2024,6 +2083,12 @@ fn solve_branch_and_bound(
             None
         };
 
+    // Single-channel relaxations never need covariance even when full-model leaves do.
+    let relax_opts = ParametricFitOptions {
+        compute_covariance: false,
+        ..*fit_opts
+    };
+
     // 1. Lower bound for every non-discrete channel that contributes to the full NLL:
     //    - every unmasked non-discrete channel (counted once),
     //    - every base-masked `BinnedTemplate` channel with active private constraints (counted once),
@@ -2051,7 +2116,7 @@ fn solve_branch_and_bound(
             start_hint,
             incumbent_hint,
             &shared_params,
-            fit_opts,
+            &relax_opts,
             seed,
         )?;
         if !res.converged || !res.nll.is_finite() {
@@ -2127,61 +2192,63 @@ fn solve_branch_and_bound(
             n_subproblems += 1;
         }
 
-        let mut options = Vec::with_capacity(local_combos.len());
-        for (opt_idx, local) in local_combos.into_iter().enumerate() {
-            let mut pen = 0.0_f64;
-            for (&s_idx, &c_idx) in slot_indices.iter().zip(&local) {
-                pen += model.slots[s_idx].penalty_for(c_idx, &mask);
-            }
-            if is_masked {
-                options.push((local, pen));
-                continue;
-            }
-            // Swap the channel's candidate PDF(s) into a cloned base model and build its 1-channel relaxation.
-            let mut swapped = model.base.clone();
-            if let Some(
-                ParametricChannel::Unbinned { components, .. }
-                | ParametricChannel::BinnedParametric { components, .. },
-            ) = swapped.channels.get_mut(ch_idx)
-            {
+        let mut options: Vec<(Vec<usize>, f64)> = local_combos
+            .into_par_iter()
+            .enumerate()
+            .map(|(opt_idx, local)| -> Result<(Vec<usize>, f64), String> {
+                let mut pen = 0.0_f64;
                 for (&s_idx, &c_idx) in slot_indices.iter().zip(&local) {
-                    let slot = &model.slots[s_idx];
-                    let cand = &slot.candidates[c_idx];
-                    components[slot.component_idx].pdf = cand.pdf.clone();
-                    if let Some(yr) = &cand.yield_ref {
-                        components[slot.component_idx].yield_ref = yr.clone();
+                    pen += model.slots[s_idx].penalty_for(c_idx, &mask);
+                }
+                if is_masked {
+                    return Ok((local, pen));
+                }
+                // Swap the channel's candidate PDF(s) into a cloned base model and build its 1-channel relaxation.
+                let mut swapped = model.base.clone();
+                if let Some(
+                    ParametricChannel::Unbinned { components, .. }
+                    | ParametricChannel::BinnedParametric { components, .. },
+                ) = swapped.channels.get_mut(ch_idx)
+                {
+                    for (&s_idx, &c_idx) in slot_indices.iter().zip(&local) {
+                        let slot = &model.slots[s_idx];
+                        let cand = &slot.candidates[c_idx];
+                        components[slot.component_idx].pdf = cand.pdf.clone();
+                        if let Some(yr) = &cand.yield_ref {
+                            components[slot.component_idx].yield_ref = yr.clone();
+                        }
                     }
                 }
-            }
-            let (relaxed, unused_fixed) = build_single_channel_relaxation(
-                &swapped,
-                ch_idx,
-                &constraint_shares,
-                &formula_shares,
-            );
-            let merged = merge_fixed(fixed, &unused_fixed);
+                let (relaxed, unused_fixed) = build_single_channel_relaxation(
+                    &swapped,
+                    ch_idx,
+                    &constraint_shares,
+                    &formula_shares,
+                );
+                let merged = merge_fixed(fixed, &unused_fixed);
 
-            let seed = splitmix64(
-                0xD15C_0001
-                    ^ (ch_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                    ^ (opt_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9),
-            );
-            let res = fit_relaxation_multistart(
-                &relaxed,
-                &merged,
-                start_hint,
-                incumbent_hint,
-                &shared_params,
-                fit_opts,
-                seed,
-            )?;
-            let lb = if res.converged && res.nll.is_finite() {
-                res.nll + pen
-            } else {
-                f64::NEG_INFINITY
-            };
-            options.push((local, lb));
-        }
+                let seed = splitmix64(
+                    0xD15C_0001
+                        ^ (ch_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        ^ (opt_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9),
+                );
+                let res = fit_relaxation_multistart(
+                    &relaxed,
+                    &merged,
+                    start_hint,
+                    incumbent_hint,
+                    &shared_params,
+                    &relax_opts,
+                    seed,
+                )?;
+                let lb = if res.converged && res.nll.is_finite() {
+                    res.nll + pen
+                } else {
+                    f64::NEG_INFINITY
+                };
+                Ok((local, lb))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
         options.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         let min_lb = options
@@ -2542,6 +2609,72 @@ impl EnvelopeScanResult {
     }
 }
 
+/// Per-combination parameter warm-start lookup table (`PAR-09`).
+type ComboHintMap = HashMap<Vec<usize>, Vec<f64>>;
+
+/// Lightweight per-combination summary retained from discrete grid evaluations (`PAR-09`).
+#[derive(Clone)]
+struct ComboPointSummary {
+    penalized_nll: f64,
+    converged: bool,
+    point: Vec<f64>,
+}
+
+/// Cached discrete envelope evaluation at one POI coordinate, used to reuse grid endpoints,
+/// warm-start active combinations, and safely prune dominated combinations inside crossing
+/// brackets (`PAR-09`).
+#[derive(Clone)]
+struct GridPointInfo {
+    poi_val: f64,
+    penalized_nll: f64,
+    delta_2nll: f64,
+    best_combo: Vec<usize>,
+    best_point: Vec<f64>,
+    combo_evals: HashMap<Vec<usize>, ComboPointSummary>,
+    all_combos_evaluated: bool,
+}
+
+fn summarize_combo_evals(evals: &[ComboEval]) -> HashMap<Vec<usize>, ComboPointSummary> {
+    evals
+        .iter()
+        .map(|e| {
+            (
+                e.combo.clone(),
+                ComboPointSummary {
+                    penalized_nll: e.penalized_nll,
+                    converged: e.fit.converged,
+                    point: e.fit.point.clone(),
+                },
+            )
+        })
+        .collect()
+}
+
+fn build_grid_point_info(
+    poi_val: f64,
+    res: &DiscreteFitResult,
+    combo_evals: HashMap<Vec<usize>, ComboPointSummary>,
+    min_pen_nll: f64,
+    total_combos: usize,
+) -> GridPointInfo {
+    let delta_2nll = if res.penalized_nll.is_finite() {
+        (2.0 * (res.penalized_nll - min_pen_nll)).max(0.0)
+    } else {
+        f64::NAN
+    };
+    let all_combos_evaluated = res.resolved_strategy == EnvelopeStrategy::Exhaustive
+        && combo_evals.len() == total_combos;
+    GridPointInfo {
+        poi_val,
+        penalized_nll: res.penalized_nll,
+        delta_2nll,
+        best_combo: res.best_combo.clone(),
+        best_point: res.best_fit.point.clone(),
+        combo_evals,
+        all_combos_evaluated,
+    }
+}
+
 /// Evaluate a 1D discrete-profiled likelihood envelope scan across `points` in parallel (`rayon`),
 /// returning individual candidate curves, exact lower envelope, smooth AIC / profile-NLL model-averaged
 /// curve (anchored to `0` at its scan minimum), exact
@@ -2563,15 +2696,31 @@ pub fn profile_envelope_1d(
         return Err("profile_envelope_1d: all scan points must be finite".into());
     }
 
-    let mut best_fit = fit_discrete(model, fixed, strategy, log)?;
+    let (mut best_fit, best_evals_raw) = fit_discrete_with_evals(
+        model,
+        fixed,
+        None,
+        None,
+        &ParametricFitOptions::default(),
+        strategy,
+        false,
+        log,
+    )?;
     if !best_fit.penalized_nll.is_finite() {
         return Err(format!(
             "profile_envelope_1d: global discrete fit failed ({})",
             best_fit.best_fit.message
         ));
     }
+    let mut best_combo_summaries = summarize_combo_evals(&best_evals_raw);
+    let best_per_combo_hints: HashMap<Vec<usize>, Vec<f64>> = best_combo_summaries
+        .iter()
+        .filter(|(_, s)| s.converged && s.penalized_nll.is_finite())
+        .map(|(c, s)| (c.clone(), s.point.clone()))
+        .collect();
 
     let all_combos = model.enumerate_combinations();
+    let total_combos = all_combos.len();
     let combo_labels: Vec<String> = all_combos.iter().map(|c| model.combo_label(c)).collect();
     let combo_index: HashMap<Vec<usize>, usize> = all_combos
         .iter()
@@ -2584,44 +2733,62 @@ pub fn profile_envelope_1d(
         ..ParametricFitOptions::default()
     };
 
-    // Evaluate every scan point in parallel via rayon.
-    let raw_results: Vec<DiscreteFitResult> = points
+    // Evaluate every scan point in parallel via rayon, warm-starting each combination from its
+    // own global best-fit parameters and retaining per-combo fitted points for endpoint reuse,
+    // per-combo warm-starting, and safe bracket pruning (`PAR-09`).
+    let raw_pairs: Vec<(DiscreteFitResult, HashMap<Vec<usize>, ComboPointSummary>)> = points
         .par_iter()
-        .map(|&poi_val| -> Result<DiscreteFitResult, String> {
-            let mut f = fixed.to_vec();
-            f.push((poi.to_string(), poi_val));
-            fit_discrete_with(
-                model,
-                &f,
-                Some(&best_fit.best_fit.point),
-                &scan_opts,
-                strategy,
-                &crate::quiet,
-            )
-        })
+        .map(
+            |&poi_val| -> Result<(DiscreteFitResult, HashMap<Vec<usize>, ComboPointSummary>), String> {
+                let mut f = fixed.to_vec();
+                f.push((poi.to_string(), poi_val));
+                let (res, evals) = fit_discrete_with_evals(
+                    model,
+                    &f,
+                    Some(&best_fit.best_fit.point),
+                    Some(&best_per_combo_hints),
+                    &scan_opts,
+                    strategy,
+                    false,
+                    &crate::quiet,
+                )?;
+                Ok((res, summarize_combo_evals(&evals)))
+            },
+        )
         .collect::<Result<Vec<_>, _>>()?;
 
     // Re-zero check: if any scan point found a strictly deeper penalized minimum, polish global fit!
-    if let Some(deeper) = raw_results
+    if let Some((deeper_res, deeper_summaries)) = raw_pairs
         .iter()
-        .filter(|r| r.penalized_nll.is_finite())
-        .min_by(|a, b| a.penalized_nll.total_cmp(&b.penalized_nll))
+        .filter(|(r, _)| r.penalized_nll.is_finite())
+        .min_by(|(a, _), (b, _)| a.penalized_nll.total_cmp(&b.penalized_nll))
     {
-        if deeper.penalized_nll + 1e-6 < best_fit.penalized_nll {
-            let polished = fit_discrete_with(
+        if deeper_res.penalized_nll + 1e-6 < best_fit.penalized_nll {
+            let deeper_hints: HashMap<Vec<usize>, Vec<f64>> = deeper_summaries
+                .iter()
+                .filter(|(_, s)| s.converged && s.penalized_nll.is_finite())
+                .map(|(c, s)| (c.clone(), s.point.clone()))
+                .collect();
+            let (polished_res, polished_evals) = fit_discrete_with_evals(
                 model,
                 fixed,
-                Some(&deeper.best_fit.point),
+                Some(&deeper_res.best_fit.point),
+                Some(&deeper_hints),
                 &ParametricFitOptions::default(),
                 strategy,
+                false,
                 log,
             )?;
-            if polished.penalized_nll.is_finite() && polished.penalized_nll < best_fit.penalized_nll {
-                best_fit = polished;
+            if polished_res.penalized_nll.is_finite()
+                && polished_res.penalized_nll < best_fit.penalized_nll
+            {
+                best_fit = polished_res;
+                best_combo_summaries = summarize_combo_evals(&polished_evals);
             }
             // Ensure `best_fit` is never strictly worse than a discovered scan point.
-            if deeper.penalized_nll < best_fit.penalized_nll {
-                best_fit = deeper.clone();
+            if deeper_res.penalized_nll < best_fit.penalized_nll {
+                best_fit = deeper_res.clone();
+                best_combo_summaries = deeper_summaries.clone();
             }
         }
     }
@@ -2632,7 +2799,7 @@ pub fn profile_envelope_1d(
     // own POI and shifts the curve strictly above 0 everywhere, PAR-07).
     let mut min_pen_nll = best_fit.penalized_nll;
     let mut min_bma_fe = f64::INFINITY;
-    for res in &raw_results {
+    for (res, _) in &raw_pairs {
         if res.penalized_nll.is_finite() && res.penalized_nll < min_pen_nll {
             min_pen_nll = res.penalized_nll;
         }
@@ -2643,7 +2810,8 @@ pub fn profile_envelope_1d(
     }
 
     let mut env_points = Vec::with_capacity(points.len());
-    for (&poi_val, res) in points.iter().zip(&raw_results) {
+    let mut grid_infos = Vec::with_capacity(points.len());
+    for (&poi_val, (res, summaries)) in points.iter().zip(raw_pairs.iter()) {
         let delta_2nll = if res.penalized_nll.is_finite() {
             (2.0 * (res.penalized_nll - min_pen_nll)).max(0.0)
         } else {
@@ -2671,76 +2839,109 @@ pub fn profile_envelope_1d(
             winning_label: model.combo_label(&res.best_combo),
             per_combo_delta_2nll: per_combo,
         });
+        grid_infos.push(build_grid_point_info(
+            poi_val,
+            res,
+            summaries.clone(),
+            min_pen_nll,
+            total_combos,
+        ));
     }
 
-    // Refine exact switching points between adjacent sorted scan points where the winner changes.
+    // Refine exact switching points between adjacent sorted scan points where the winner changes
+    // (in parallel, reusing grid endpoint NLLs and per-combo warm starts).
     let mut order: Vec<usize> = (0..env_points.len()).collect();
     order.sort_by(|&a, &b| env_points[a].poi_val.total_cmp(&env_points[b].poi_val));
 
-    let mut switching_points = Vec::new();
-    for win in order.windows(2) {
-        let (ia, ib) = (win[0], win[1]);
-        let (pa, pb) = (&env_points[ia], &env_points[ib]);
-        if pa.winning_combo != pb.winning_combo
-            && !pa.winning_combo.is_empty()
-            && !pb.winning_combo.is_empty()
-            && pb.poi_val > pa.poi_val
-        {
+    let switch_pairs: Vec<(usize, usize)> = order
+        .windows(2)
+        .filter_map(|win| {
+            let (ia, ib) = (win[0], win[1]);
+            let (pa, pb) = (&env_points[ia], &env_points[ib]);
+            if pa.winning_combo != pb.winning_combo
+                && !pa.winning_combo.is_empty()
+                && !pb.winning_combo.is_empty()
+                && pb.poi_val > pa.poi_val
+            {
+                Some((ia, ib))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let switching_points: Vec<(f64, Vec<usize>, Vec<usize>)> = switch_pairs
+        .par_iter()
+        .map(|&(ia, ib)| {
+            let (pa, pb) = (&env_points[ia], &env_points[ib]);
             let x_sw = refine_switching_point(
                 model,
                 poi,
                 fixed,
                 &pa.winning_combo,
                 &pb.winning_combo,
-                pa.poi_val,
-                pb.poi_val,
+                &grid_infos[ia],
+                &grid_infos[ib],
                 &best_fit.best_fit.point,
                 &scan_opts,
             );
-            switching_points.push((x_sw, pa.winning_combo.clone(), pb.winning_combo.clone()));
-        }
-    }
-
-    // Exact 68% (2*dNLL = 1.0) and 95% (2*dNLL = 3.8415) envelope intervals via Brent root-finding.
-    let best_x = best_fit.best_fit.point[poi_idx];
-    let (lo_bound, hi_bound) = model.base.bounds[poi_idx];
-    let sorted_pts: Vec<(f64, f64)> = order
-        .iter()
-        .map(|&i| (env_points[i].poi_val, env_points[i].delta_2nll))
-        .filter(|(_, y)| y.is_finite())
+            (x_sw, pa.winning_combo.clone(), pb.winning_combo.clone())
+        })
         .collect();
 
-    let interval_68 = find_envelope_interval(
-        model,
-        poi,
-        fixed,
+    // Exact 68% (2*dNLL = 1.0) and 95% (2*dNLL = 3.8415) envelope intervals via parallel Brent
+    // root-finding across all 4 one-sided crossings (`PAR-09`):
+    // - reuses already-evaluated grid endpoints (0 redundant endpoint fits),
+    // - safely prunes combinations far above the envelope at both bracket endpoints (with
+    //   automatic fallback to full evaluation if the envelope approaches the prune threshold),
+    // - warm-starts every active combination from its own nearest fitted parameter vector.
+    let best_x = best_fit.best_fit.point[poi_idx];
+    let (lo_bound, hi_bound) = model.base.bounds[poi_idx];
+    let best_grid_info = build_grid_point_info(
         best_x,
+        &best_fit,
+        best_combo_summaries,
         min_pen_nll,
-        &best_fit.best_fit.point,
-        &sorted_pts,
-        (lo_bound, hi_bound),
-        2.0 * DELTA_NLL_1SIGMA,
-        strategy,
-        &scan_opts,
+        total_combos,
     );
-    let interval_95 = find_envelope_interval(
-        model,
-        poi,
-        fixed,
-        best_x,
-        min_pen_nll,
-        &best_fit.best_fit.point,
-        &sorted_pts,
-        (lo_bound, hi_bound),
-        2.0 * DELTA_NLL_95_1D,
-        strategy,
-        &scan_opts,
-    );
+    let sorted_grid_infos: Vec<GridPointInfo> = order
+        .iter()
+        .filter(|&&i| grid_infos[i].delta_2nll.is_finite())
+        .map(|&i| grid_infos[i].clone())
+        .collect();
+
+    let crossing_specs = [
+        (2.0 * DELTA_NLL_1SIGMA, -1.0_f64, lo_bound),
+        (2.0 * DELTA_NLL_1SIGMA, 1.0_f64, hi_bound),
+        (2.0 * DELTA_NLL_95_1D, -1.0_f64, lo_bound),
+        (2.0 * DELTA_NLL_95_1D, 1.0_f64, hi_bound),
+    ];
+    let crossings: Vec<Option<f64>> = crossing_specs
+        .par_iter()
+        .map(|&(target_2dnll, dir, bound)| {
+            find_one_sided_envelope_crossing(
+                model,
+                poi,
+                fixed,
+                best_x,
+                min_pen_nll,
+                &best_grid_info,
+                &sorted_grid_infos,
+                &all_combos,
+                bound,
+                dir,
+                target_2dnll,
+                strategy,
+                &scan_opts,
+            )
+        })
+        .collect();
+    let interval_68 = crossings[0].zip(crossings[1]);
+    let interval_95 = crossings[2].zip(crossings[3]);
 
     let resolved_strategy = best_fit.resolved_strategy;
-    let bma_is_exact = best_fit.bma_is_exact && raw_results.iter().all(|r| r.bma_is_exact);
+    let bma_is_exact = best_fit.bma_is_exact && raw_pairs.iter().all(|(r, _)| r.bma_is_exact);
     let mut warnings = best_fit.warnings.clone();
-    for res in &raw_results {
+    for (res, _) in &raw_pairs {
         for w in &res.warnings {
             if !warnings.contains(w) {
                 warnings.push(w.clone());
@@ -2772,7 +2973,9 @@ pub fn profile_envelope_1d(
     })
 }
 
-/// Refine the exact POI value in `[x_lo, x_hi]` where `pen_nll(combo_left, x) == pen_nll(combo_right, x)`.
+/// Refine the exact POI value in `[info_lo.poi_val, info_hi.poi_val]` where
+/// `pen_nll(combo_left, x) == pen_nll(combo_right, x)`, reusing endpoint evaluations and
+/// warm-starting both candidates from their nearer endpoint fitted points.
 #[allow(clippy::too_many_arguments)]
 fn refine_switching_point(
     model: &DiscreteModel,
@@ -2780,20 +2983,86 @@ fn refine_switching_point(
     fixed: &[(String, f64)],
     combo_left: &[usize],
     combo_right: &[usize],
-    x_lo: f64,
-    x_hi: f64,
-    start_hint: &[f64],
+    info_lo: &GridPointInfo,
+    info_hi: &GridPointInfo,
+    fallback_hint: &[f64],
     opts: &ParametricFitOptions,
 ) -> f64 {
+    let x_lo = info_lo.poi_val;
+    let x_hi = info_hi.poi_val;
+    let fast_opts = ParametricFitOptions {
+        compute_covariance: false,
+        ..*opts
+    };
+
+    let mut cache: Vec<(f64, f64)> = Vec::with_capacity(8);
+    let mut left_hints: Vec<(f64, Vec<f64>)> = Vec::with_capacity(8);
+    let mut right_hints: Vec<(f64, Vec<f64>)> = Vec::with_capacity(8);
+
+    for info in [info_lo, info_hi] {
+        if let Some(el) = info.combo_evals.get(combo_left) {
+            if el.converged && el.penalized_nll.is_finite() {
+                left_hints.push((info.poi_val, el.point.clone()));
+            }
+        }
+        if let Some(er) = info.combo_evals.get(combo_right) {
+            if er.converged && er.penalized_nll.is_finite() {
+                right_hints.push((info.poi_val, er.point.clone()));
+            }
+        }
+        if let (Some(el), Some(er)) = (
+            info.combo_evals.get(combo_left),
+            info.combo_evals.get(combo_right),
+        ) {
+            if el.penalized_nll.is_finite() && er.penalized_nll.is_finite() {
+                cache.push((info.poi_val, el.penalized_nll - er.penalized_nll));
+            }
+        }
+    }
+
+    let nearest_hint = |x: f64, hints: &[(f64, Vec<f64>)]| -> Vec<f64> {
+        hints
+            .iter()
+            .min_by(|a, b| (a.0 - x).abs().total_cmp(&(b.0 - x).abs()))
+            .map(|(_, pt)| pt.clone())
+            .unwrap_or_else(|| fallback_hint.to_vec())
+    };
+
     let mut diff_at = |x: f64| -> f64 {
+        if let Some(&(_, v)) = cache.iter().find(|&&(cx, _)| cx == x) {
+            return v;
+        }
         let mut f = fixed.to_vec();
         f.push((poi.to_string(), x));
-        let left = evaluate_combo(model, combo_left, &f, Some(start_hint), opts)
-            .map_or(f64::NAN, |e| e.penalized_nll);
-        let right = evaluate_combo(model, combo_right, &f, Some(start_hint), opts)
-            .map_or(f64::NAN, |e| e.penalized_nll);
-        left - right
+        let lh = nearest_hint(x, &left_hints);
+        let rh = nearest_hint(x, &right_hints);
+        let (left_res, right_res) = rayon::join(
+            || evaluate_combo(model, combo_left, &f, Some(&lh), &fast_opts),
+            || evaluate_combo(model, combo_right, &f, Some(&rh), &fast_opts),
+        );
+        let left = match left_res {
+            Ok(ev) => {
+                if ev.fit.converged && ev.penalized_nll.is_finite() {
+                    left_hints.push((x, ev.fit.point));
+                }
+                ev.penalized_nll
+            }
+            Err(_) => f64::NAN,
+        };
+        let right = match right_res {
+            Ok(ev) => {
+                if ev.fit.converged && ev.penalized_nll.is_finite() {
+                    right_hints.push((x, ev.fit.point));
+                }
+                ev.penalized_nll
+            }
+            Err(_) => f64::NAN,
+        };
+        let val = left - right;
+        cache.push((x, val));
+        val
     };
+
     let fa = diff_at(x_lo);
     let fb = diff_at(x_hi);
     if fa.is_finite() && fb.is_finite() && fa * fb <= 0.0 {
@@ -2808,135 +3077,391 @@ fn refine_switching_point(
     0.5 * (x_lo + x_hi)
 }
 
-/// Find the exact `(lo, hi)` envelope crossings where $2(\mathrm{NLL}_{\text{env}}(x) - \mathrm{NLL}_{\text{min}}) = \text{target}$.
+/// Conservative NLL pruning margin (`25.0` NLL = `50.0` in `2ΔNLL`) for skipping clearly
+/// dominated discrete combinations inside a crossing search bracket (`PAR-09`).
+const CROSSING_PRUNE_MARGIN_NLL: f64 = 25.0;
+
+/// Safety buffer (`5.0` NLL = `10.0` in `2ΔNLL`): if the active-subset envelope at any trial point
+/// rises within this buffer of the lowest pruned endpoint NLL, automatically evaluate all pruned
+/// combinations so global envelope optimality is guaranteed (`PAR-09`).
+const CROSSING_PRUNE_FALLBACK_BUFFER_NLL: f64 = 5.0;
+
 #[allow(clippy::too_many_arguments)]
-fn find_envelope_interval(
+fn find_one_sided_envelope_crossing(
     model: &DiscreteModel,
     poi: &str,
     fixed: &[(String, f64)],
     best_x: f64,
     min_pen_nll: f64,
-    best_point: &[f64],
-    sorted_pts: &[(f64, f64)],
-    bounds: (f64, f64),
-    target_2dnll: f64,
-    strategy: EnvelopeStrategy,
-    opts: &ParametricFitOptions,
-) -> Option<(f64, f64)> {
-    let eval_f = |x: f64| -> f64 {
-        let mut f = fixed.to_vec();
-        f.push((poi.to_string(), x));
-        match fit_discrete_with(model, &f, Some(best_point), opts, strategy, &crate::quiet) {
-            Ok(res) if res.penalized_nll.is_finite() => {
-                (2.0 * (res.penalized_nll - min_pen_nll)).max(0.0) - target_2dnll
-            }
-            _ => f64::NAN,
-        }
-    };
-
-    let lo = find_one_sided_envelope_crossing(
-        &eval_f,
-        best_x,
-        sorted_pts,
-        bounds.0,
-        -1.0,
-        target_2dnll,
-    )?;
-    let hi = find_one_sided_envelope_crossing(
-        &eval_f,
-        best_x,
-        sorted_pts,
-        bounds.1,
-        1.0,
-        target_2dnll,
-    )?;
-    Some((lo, hi))
-}
-
-fn find_one_sided_envelope_crossing(
-    eval_f: &dyn Fn(f64) -> f64,
-    best_x: f64,
-    sorted_pts: &[(f64, f64)],
+    best_grid_info: &GridPointInfo,
+    sorted_grid_infos: &[GridPointInfo],
+    all_combos: &[Vec<usize>],
     bound: f64,
     dir: f64,
     target_2dnll: f64,
+    strategy: EnvelopeStrategy,
+    opts: &ParametricFitOptions,
 ) -> Option<f64> {
-    // 1. Try to bracket tightly using the already-evaluated scan grid points.
-    let mut inner = best_x;
-    let mut bracket: Option<(f64, f64)> = None;
+    let fast_opts = ParametricFitOptions {
+        compute_covariance: false,
+        ..*opts
+    };
+    let total_combos = all_combos.len();
+
+    // 1. Try to bracket tightly using the already-evaluated scan grid points (reusing both endpoints!).
+    let mut inner_info: &GridPointInfo = best_grid_info;
+    let mut bracket: Option<(GridPointInfo, GridPointInfo)> = None;
     if dir < 0.0 {
-        for &(x, y) in sorted_pts.iter().rev() {
-            if x >= best_x {
+        for info in sorted_grid_infos.iter().rev() {
+            if info.poi_val >= best_x {
                 continue;
             }
-            if y >= target_2dnll {
-                bracket = Some((x, inner));
+            if info.delta_2nll >= target_2dnll {
+                bracket = Some((info.clone(), inner_info.clone()));
                 break;
             }
-            inner = x;
+            inner_info = info;
         }
     } else {
-        for &(x, y) in sorted_pts {
-            if x <= best_x {
+        for info in sorted_grid_infos {
+            if info.poi_val <= best_x {
                 continue;
             }
-            if y >= target_2dnll {
-                bracket = Some((inner, x));
+            if info.delta_2nll >= target_2dnll {
+                bracket = Some((inner_info.clone(), info.clone()));
                 break;
             }
-            inner = x;
+            inner_info = info;
         }
     }
 
     // 2. If not bracketed by the scan points, probe outward up to `bound`.
     if bracket.is_none() {
-        let span = if sorted_pts.len() >= 2 {
-            (sorted_pts[sorted_pts.len() - 1].0 - sorted_pts[0].0).abs().max(0.5)
+        let span = if sorted_grid_infos.len() >= 2 {
+            (sorted_grid_infos[sorted_grid_infos.len() - 1].poi_val - sorted_grid_infos[0].poi_val)
+                .abs()
+                .max(0.5)
         } else {
             best_x.abs().max(1.0)
         };
         let mut step = (span * 0.25).max(1e-3);
-        let mut prev = inner;
+        let mut prev_info = inner_info.clone();
         for _ in 0..24 {
-            let raw = prev + dir * step;
+            let raw = prev_info.poi_val + dir * step;
             let cand = if dir < 0.0 {
                 raw.max(bound)
             } else {
                 raw.min(bound)
             };
-            if (cand - prev).abs() <= 1e-14 {
+            if (cand - prev_info.poi_val).abs() <= 1e-14 {
                 break;
             }
-            let val = eval_f(cand);
+            let mut f = fixed.to_vec();
+            f.push((poi.to_string(), cand));
+            let prev_hints: HashMap<Vec<usize>, Vec<f64>> = prev_info
+                .combo_evals
+                .iter()
+                .filter(|(_, s)| s.converged && s.penalized_nll.is_finite())
+                .map(|(c, s)| (c.clone(), s.point.clone()))
+                .collect();
+            let cand_info = match fit_discrete_with_evals(
+                model,
+                &f,
+                Some(&prev_info.best_point),
+                Some(&prev_hints),
+                &fast_opts,
+                strategy,
+                false,
+                &crate::quiet,
+            ) {
+                Ok((res, evals)) if res.penalized_nll.is_finite() => build_grid_point_info(
+                    cand,
+                    &res,
+                    summarize_combo_evals(&evals),
+                    min_pen_nll,
+                    total_combos,
+                ),
+                _ => {
+                    if (dir < 0.0 && cand <= bound) || (dir > 0.0 && cand >= bound) {
+                        break;
+                    }
+                    step *= 2.0;
+                    continue;
+                }
+            };
+            let val = cand_info.delta_2nll - target_2dnll;
             if val.is_finite() && val >= 0.0 {
-                bracket = Some(if dir < 0.0 { (cand, prev) } else { (prev, cand) });
+                bracket = Some(if dir < 0.0 {
+                    (cand_info, prev_info)
+                } else {
+                    (prev_info, cand_info)
+                });
                 break;
             }
             if (dir < 0.0 && cand <= bound) || (dir > 0.0 && cand >= bound) {
                 break;
             }
-            prev = cand;
+            prev_info = cand_info;
             step *= 2.0;
         }
     }
 
-    let (a, b) = bracket?;
-    let mut f = |x: f64| eval_f(x);
-    let fa = f(a);
-    let fb = f(b);
+    let (raw_lo, raw_hi) = bracket?;
+    let fa_raw = raw_lo.delta_2nll - target_2dnll;
+    let fb_raw = raw_hi.delta_2nll - target_2dnll;
+    if !fa_raw.is_finite() || !fb_raw.is_finite() {
+        return None;
+    }
+
+    let (lo_info, hi_info) = if fa_raw * fb_raw <= 0.0 {
+        (raw_lo, raw_hi)
+    } else if dir < 0.0 && fa_raw >= 0.0 {
+        (raw_lo, best_grid_info.clone())
+    } else if dir > 0.0 && fb_raw >= 0.0 {
+        (best_grid_info.clone(), raw_hi)
+    } else {
+        return None;
+    };
+
+    let a = lo_info.poi_val;
+    let b = hi_info.poi_val;
+    let fa = lo_info.delta_2nll - target_2dnll;
+    let fb = hi_info.delta_2nll - target_2dnll;
     if !fa.is_finite() || !fb.is_finite() {
         return None;
     }
-    if fa * fb <= 0.0 {
-        brentq(&mut f, a, b, 1e-7, 1e-6, 60).ok()
-    } else if dir < 0.0 && fa >= 0.0 {
-        // Fallback: inner point had slight numerical shift; bracket directly against best_x.
-        brentq(&mut f, a, best_x, 1e-7, 1e-6, 60).ok()
-    } else if dir > 0.0 && fb >= 0.0 {
-        brentq(&mut f, best_x, b, 1e-7, 1e-6, 60).ok()
-    } else {
-        None
+    if fa == 0.0 {
+        return Some(a);
     }
+    if fb == 0.0 {
+        return Some(b);
+    }
+    if fa * fb > 0.0 {
+        return None;
+    }
+
+    // 3. Determine active vs safely-pruned combinations inside `[a, b]` when both bracket
+    //    endpoints evaluated all combinations exhaustively (`PAR-09`).
+    let resolved_exhaustive =
+        !model.slots.is_empty() && strategy.resolve(total_combos) == EnvelopeStrategy::Exhaustive;
+    let can_prune = resolved_exhaustive
+        && total_combos > 1
+        && lo_info.all_combos_evaluated
+        && hi_info.all_combos_evaluated;
+
+    let mut active_combos: Vec<Vec<usize>> = Vec::new();
+    let mut pruned_combos: Vec<Vec<usize>> = Vec::new();
+    let mut min_pruned_nll = f64::INFINITY;
+
+    if can_prune {
+        let mut pruned_with_nll: Vec<(Vec<usize>, f64)> = Vec::new();
+        for combo in all_combos {
+            let is_endpoint_winner =
+                combo == &lo_info.best_combo || combo == &hi_info.best_combo;
+            let prunable = !is_endpoint_winner
+                && match (lo_info.combo_evals.get(combo), hi_info.combo_evals.get(combo)) {
+                    (Some(ea), Some(eb)) => {
+                        ea.converged
+                            && eb.converged
+                            && ea.penalized_nll.is_finite()
+                            && eb.penalized_nll.is_finite()
+                            && ea.penalized_nll > lo_info.penalized_nll + CROSSING_PRUNE_MARGIN_NLL
+                            && eb.penalized_nll > hi_info.penalized_nll + CROSSING_PRUNE_MARGIN_NLL
+                    }
+                    _ => false,
+                };
+            if prunable {
+                let endpoint_min = match (
+                    lo_info.combo_evals.get(combo),
+                    hi_info.combo_evals.get(combo),
+                ) {
+                    (Some(ea), Some(eb)) => ea.penalized_nll.min(eb.penalized_nll),
+                    _ => f64::INFINITY,
+                };
+                pruned_with_nll.push((combo.clone(), endpoint_min));
+            } else {
+                active_combos.push(combo.clone());
+            }
+        }
+        // Always retain at least 2 active combinations when total_combos >= 2.
+        if active_combos.len() < 2 && !pruned_with_nll.is_empty() {
+            pruned_with_nll.sort_by(|x, y| x.1.total_cmp(&y.1).then_with(|| x.0.cmp(&y.0)));
+            let need = 2usize.saturating_sub(active_combos.len());
+            let mut promoted = 0usize;
+            for (combo, pen_min) in pruned_with_nll {
+                if promoted < need {
+                    active_combos.push(combo);
+                    promoted += 1;
+                } else {
+                    if pen_min < min_pruned_nll {
+                        min_pruned_nll = pen_min;
+                    }
+                    pruned_combos.push(combo);
+                }
+            }
+        } else {
+            for (combo, pen_min) in pruned_with_nll {
+                if pen_min < min_pruned_nll {
+                    min_pruned_nll = pen_min;
+                }
+                pruned_combos.push(combo);
+            }
+        }
+    } else if resolved_exhaustive {
+        active_combos = all_combos.to_vec();
+    }
+
+    // Endpoint function-value cache: brentq queries `a` and `b` immediately and gets O(1) hits!
+    let mut f_cache: Vec<(f64, f64)> = vec![(a, fa), (b, fb)];
+    if best_x != a && best_x != b && best_grid_info.delta_2nll.is_finite() {
+        f_cache.push((best_x, best_grid_info.delta_2nll - target_2dnll));
+    }
+
+    // Per-combo warm-start history seeded from both bracket endpoints (and updated on every Brent step).
+    let extract_warm_map = |info: &GridPointInfo| -> ComboHintMap {
+        info.combo_evals
+            .iter()
+            .filter(|(_, s)| s.converged && s.penalized_nll.is_finite())
+            .map(|(c, s)| (c.clone(), s.point.clone()))
+            .collect()
+    };
+    let mut warm_history: Vec<(f64, ComboHintMap)> =
+        vec![(a, extract_warm_map(&lo_info)), (b, extract_warm_map(&hi_info))];
+    let mut best_pt_history: Vec<(f64, Vec<f64>)> =
+        vec![(a, lo_info.best_point.clone()), (b, hi_info.best_point.clone())];
+
+    let mut eval_bracket = |x: f64| -> f64 {
+        if let Some(&(_, cached)) = f_cache.iter().find(|&&(cx, _)| cx == x) {
+            return cached;
+        }
+        let mut f = fixed.to_vec();
+        f.push((poi.to_string(), x));
+
+        let nearest_best_pt = best_pt_history
+            .iter()
+            .min_by(|u, v| (u.0 - x).abs().total_cmp(&(v.0 - x).abs()))
+            .map(|(_, pt)| pt.as_slice())
+            .unwrap_or(best_grid_info.best_point.as_slice());
+
+        if resolved_exhaustive {
+            let build_hints_for = |combos: &[Vec<usize>]| -> HashMap<Vec<usize>, Vec<f64>> {
+                let mut hints = HashMap::with_capacity(combos.len());
+                for combo in combos {
+                    let mut best_dist = f64::INFINITY;
+                    let mut best_pt: Option<&Vec<f64>> = None;
+                    for (hx, hmap) in &warm_history {
+                        let d = (hx - x).abs();
+                        if d < best_dist {
+                            if let Some(pt) = hmap.get(combo) {
+                                best_dist = d;
+                                best_pt = Some(pt);
+                            }
+                        }
+                    }
+                    if let Some(pt) = best_pt {
+                        hints.insert(combo.clone(), pt.clone());
+                    }
+                }
+                hints
+            };
+
+            let active_hints = build_hints_for(&active_combos);
+            let mut evals = match evaluate_combos_parallel(
+                model,
+                &active_combos,
+                &f,
+                Some(nearest_best_pt),
+                &active_hints,
+                &fast_opts,
+            ) {
+                Ok(v) => v,
+                Err(_) => return f64::NAN,
+            };
+
+            let best_eval_idx = |slice: &[ComboEval]| -> Option<usize> {
+                if slice.is_empty() {
+                    return None;
+                }
+                let mut bp = 0usize;
+                for i in 1..slice.len() {
+                    if is_better_combo(
+                        slice[i].penalized_nll,
+                        &slice[i].combo,
+                        slice[bp].penalized_nll,
+                        &slice[bp].combo,
+                    ) {
+                        bp = i;
+                    }
+                }
+                Some(bp)
+            };
+
+            let active_best_pos = best_eval_idx(&evals);
+            let (active_best_pen, active_best_conv) = match active_best_pos {
+                Some(bp) => (evals[bp].penalized_nll, evals[bp].fit.converged),
+                None => (f64::INFINITY, false),
+            };
+
+            // Safety fallback: if pruned combos exist and the active envelope failed, did not
+            // converge, or rose close to the lowest pruned endpoint NLL, evaluate ALL combos!
+            let need_fallback = !pruned_combos.is_empty()
+                && (!active_best_pen.is_finite()
+                    || !active_best_conv
+                    || active_best_pen > min_pruned_nll - CROSSING_PRUNE_FALLBACK_BUFFER_NLL);
+            if need_fallback {
+                let pruned_hints = build_hints_for(&pruned_combos);
+                if let Ok(extra) = evaluate_combos_parallel(
+                    model,
+                    &pruned_combos,
+                    &f,
+                    Some(nearest_best_pt),
+                    &pruned_hints,
+                    &fast_opts,
+                ) {
+                    evals.extend(extra);
+                }
+            }
+
+            let Some(bp) = best_eval_idx(&evals) else {
+                return f64::NAN;
+            };
+            let best_pen = evals[bp].penalized_nll;
+            if !best_pen.is_finite() {
+                return f64::NAN;
+            }
+            best_pt_history.push((x, evals[bp].fit.point.clone()));
+            let mut new_warm = HashMap::with_capacity(evals.len());
+            for ev in evals {
+                if ev.fit.converged && ev.penalized_nll.is_finite() {
+                    new_warm.insert(ev.combo, ev.fit.point);
+                }
+            }
+            warm_history.push((x, new_warm));
+
+            let fv = (2.0 * (best_pen - min_pen_nll)).max(0.0) - target_2dnll;
+            f_cache.push((x, fv));
+            fv
+        } else {
+            match fit_discrete_with(
+                model,
+                &f,
+                Some(nearest_best_pt),
+                &fast_opts,
+                strategy,
+                &crate::quiet,
+            ) {
+                Ok(res) if res.penalized_nll.is_finite() => {
+                    best_pt_history.push((x, res.best_fit.point));
+                    let fv = (2.0 * (res.penalized_nll - min_pen_nll)).max(0.0) - target_2dnll;
+                    f_cache.push((x, fv));
+                    fv
+                }
+                _ => f64::NAN,
+            }
+        }
+    };
+
+    brentq(&mut eval_bracket, a, b, 1e-7, 1e-6, 60).ok()
 }
 
 /// Exact discrete-profiled discovery significance (`Combine -M Significance` with `RooMultiPdf`),
@@ -3294,10 +3819,12 @@ fn compute_envelope_toy_sample(
     };
 
     // 1. Exact 68% envelope coverage via ONE constrained envelope evaluation at mu_inj.
+    let mut f_cache: Vec<(f64, f64)> = vec![(r_hat, -target_2dnll)];
     let f_inj = eval_delta_minus_1(mu_inj);
     if !f_inj.is_finite() {
         return None;
     }
+    f_cache.push((mu_inj, f_inj));
     let delta_inj = f_inj + target_2dnll;
     let covered_68 = delta_inj <= target_2dnll;
 
@@ -3321,6 +3848,7 @@ fn compute_envelope_toy_sample(
         if (x_guess - x_in).abs() > xtol && (x_out - x_guess).abs() > xtol {
             let fg = eval_delta_minus_1(x_guess);
             if fg.is_finite() {
+                f_cache.push((x_guess, fg));
                 if fg.abs() <= 1e-4 {
                     let sigma_env = (x_guess - r_hat).abs();
                     return (sigma_env > 0.0).then_some((
@@ -3357,6 +3885,9 @@ fn compute_envelope_toy_sample(
                 break;
             }
             let ft = eval_delta_minus_1(x_try);
+            if ft.is_finite() {
+                f_cache.push((x_try, ft));
+            }
             if ft.is_finite() && ft >= 0.0 {
                 found = Some((x_in.min(x_try), x_in.max(x_try)));
                 break;
@@ -3373,7 +3904,14 @@ fn compute_envelope_toy_sample(
     };
 
     let (a, b) = bracket?;
-    let mut f_wrap = |x: f64| eval_delta_minus_1(x);
+    let mut f_wrap = |x: f64| -> f64 {
+        if let Some(&(_, v)) = f_cache.iter().find(|&&(cx, _)| cx == x) {
+            return v;
+        }
+        let v = eval_delta_minus_1(x);
+        f_cache.push((x, v));
+        v
+    };
     let x_cross = brentq(&mut f_wrap, a, b, xtol, 1e-3, 16)
         .ok()
         .unwrap_or(0.5 * (a + b));
@@ -3668,13 +4206,17 @@ pub fn run_bias_study(
                             _ => None,
                         }
                     } else {
-                        // Envelope fit via requested strategy.
-                        let env_res = fit_discrete_with(
+                        // Envelope fit via requested strategy, retaining all visited ComboEvals
+                        // (with covariance when `fit_fixed_combos` is enabled) so cached combos are
+                        // reused directly instead of refitted from scratch (`PAR-18`).
+                        let (env_res, env_evals) = fit_discrete_with_evals(
                             &toy_model,
                             &[],
                             None,
+                            None,
                             &fit_opts_cov,
                             cfg.strategy,
+                            cfg.fit_fixed_combos,
                             &crate::quiet,
                         )?;
                         let env_s = extract_poi_val_err(&env_res.best_fit, &poi_name, poi_idx)
@@ -3694,17 +4236,30 @@ pub fn run_bias_study(
                             });
 
                         if cfg.fit_fixed_combos {
+                            let mut cached_fits: HashMap<&[usize], &FitResult> =
+                                HashMap::with_capacity(env_evals.len() + 1);
+                            for ev in &env_evals {
+                                cached_fits.insert(ev.combo.as_slice(), &ev.fit);
+                            }
+                            cached_fits.insert(env_res.best_combo.as_slice(), &env_res.best_fit);
+
                             for (c_idx, fit_combo) in all_fit_combos.iter().enumerate() {
-                                let ev = evaluate_combo(
-                                    &toy_model,
-                                    fit_combo,
-                                    &[],
-                                    None,
-                                    &fit_opts_cov,
-                                )?;
-                                if let Some((r_hat, r_err)) =
+                                let cached_val_err = cached_fits
+                                    .get(fit_combo.as_slice())
+                                    .and_then(|f| extract_poi_val_err(f, &poi_name, poi_idx));
+                                let val_err = if let Some(ve) = cached_val_err {
+                                    Some(ve)
+                                } else {
+                                    let ev = evaluate_combo(
+                                        &toy_model,
+                                        fit_combo,
+                                        &[],
+                                        None,
+                                        &fit_opts_cov,
+                                    )?;
                                     extract_poi_val_err(&ev.fit, &poi_name, poi_idx)
-                                {
+                                };
+                                if let Some((r_hat, r_err)) = val_err {
                                     let bias = r_hat - mu_inj;
                                     let pull = bias / r_err;
                                     let cov = bias.abs() <= r_err;
