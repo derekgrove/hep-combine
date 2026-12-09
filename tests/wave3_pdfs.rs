@@ -1631,7 +1631,9 @@ fn edge_cases_smooth_limits_and_introspection() {
 
     // Invalid inputs return clean Err (no panics)
     assert!(cb.integral(&[(160.0, 100.0)], &[125.0, 2.0, 1.5, 3.0]).is_err());
-    assert!(cb.integral(&dom, &[125.0, -1.0, 1.5, 3.0]).is_err());
+    // PDF-13: RooCBShape mirrors tail for negative sigma (so sigma = -1.0 is valid, sigma = 0.0 errors).
+    assert!(cb.integral(&dom, &[125.0, 0.0, 1.5, 3.0]).is_err());
+    assert!(cb.integral(&dom, &[125.0, -1.0, 1.5, 3.0]).is_ok());
     assert!(cb.integral(&dom, &[125.0, 2.0, 0.0, 3.0]).is_err());
     assert!(pl.integral(&[(-5.0, 10.0)], &[-2.0]).is_err());
     assert!(voigt.integral(&dom_z, &[91.2, 0.0, 0.0]).is_err());

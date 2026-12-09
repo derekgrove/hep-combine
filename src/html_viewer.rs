@@ -104,17 +104,28 @@ fn strip_tag_block(input: &str, tag: &str) -> String {
 /// Strip dangerous active-content elements (`<script>`, `<foreignObject>`), inline event handler
 /// attributes (`on*=`), and `javascript:` URIs from an externally supplied SVG string (`VAL-22`).
 fn sanitize_embedded_svg(svg: &str) -> String {
+    static RE_EVENT: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    static RE_JS_URI: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+
     let stripped = strip_tag_block(&strip_tag_block(svg, "script"), "foreignobject");
-    let re_event = regex::Regex::new(
-        r#"[ \t\r\n]+[oO][nN][a-zA-Z]+[ \t\r\n]*=[ \t\r\n]*(?:"[^"]*"|'[^']*'|[^ \t\r\n>]+)"#,
-    )
-    .expect("valid event-handler regex");
-    let no_events = re_event.replace_all(&stripped, "");
-    let re_js_uri = regex::Regex::new(
-        r#"(?:[xX][lL][iI][nN][kK]:)?[hH][rR][eE][fF][ \t\r\n]*=[ \t\r\n]*(?:"[ \t\r\n]*[jJ][aA][vV][aA][sS][cC][rR][iI][pP][tT]:[^"]*"|'[ \t\r\n]*[jJ][aA][vV][aA][sS][cC][rR][iI][pP][tT]:[^']*')"#,
-    )
-    .expect("valid javascript-URI regex");
-    let cleaned = re_js_uri.replace_all(&no_events, "").into_owned();
+    let no_events = match RE_EVENT.get_or_init(|| {
+        regex::Regex::new(
+            r#"[ \t\r\n]+[oO][nN][a-zA-Z]+[ \t\r\n]*=[ \t\r\n]*(?:"[^"]*"|'[^']*'|[^ \t\r\n>]+)"#,
+        )
+        .ok()
+    }) {
+        Some(re) => re.replace_all(&stripped, "").into_owned(),
+        None => stripped,
+    };
+    let cleaned = match RE_JS_URI.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?:[xX][lL][iI][nN][kK]:)?[hH][rR][eE][fF][ \t\r\n]*=[ \t\r\n]*(?:"[ \t\r\n]*[jJ][aA][vV][aA][sS][cC][rR][iI][pP][tT]:[^"]*"|'[ \t\r\n]*[jJ][aA][vV][aA][sS][cC][rR][iI][pP][tT]:[^']*')"#,
+        )
+        .ok()
+    }) {
+        Some(re) => re.replace_all(&no_events, "").into_owned(),
+        None => no_events,
+    };
     let trimmed = cleaned.trim();
     if trimmed.to_ascii_lowercase().starts_with("<svg") && !trimmed.contains("xmlns=") {
         if let Some(rest) = trimmed.get(4..) {

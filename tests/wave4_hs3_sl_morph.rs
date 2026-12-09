@@ -33,7 +33,7 @@ use serde_json::Value;
 fn build_rich_test_model() -> Model {
     let card_text = r#"
 imax 4
-jmax 2
+jmax 1
 kmax *
 ------------
 bin          sr_b1   sr_b2   sr_b3   cr

@@ -429,8 +429,14 @@ fn inf02_garwood_and_negobs_return_errors_without_panicking() {
     assert_eq!(garwood(131.0), (lo131, hi131));
     assert!((try_data_error(131.0).unwrap() - 11.9642).abs() < 5e-4);
 
-    // Reproducer card `negobs.txt`: fit_diagnostics_options errors cleanly (no panic).
-    let neg_model = model_from_text("negobs.txt", NEGOBS_CARD);
+    // Reproducer card `negobs.txt`: now rejected immediately at datacard::parse (CARD/INF-02),
+    // AND fit_diagnostics_options also errors cleanly (no panic) on a model mutated to hold -2.
+    assert!(
+        parse("negobs.txt", NEGOBS_CARD).is_err(),
+        "negobs.txt must be rejected at datacard::parse"
+    );
+    let mut neg_model = model_from_text("negobs_ok.txt", &NEGOBS_CARD.replace("-2", "100"));
+    neg_model.n_obs[0] = -2.0;
     let err = fit_diagnostics_options(&neg_model, &FitDiagnosticsOptions::default(), &quiet)
         .expect_err("negobs.txt must error in fit_diagnostics_options");
     assert!(

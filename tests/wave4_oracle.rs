@@ -2632,7 +2632,12 @@ lumi  lnN    1.05  1.05  1.05
     // Verify real data is embedded
     assert!(report_html.contains("sr_cat1") && report_html.contains("sr_cat2"));
     assert!(report_html.contains("Global-Observable Impacts on r"));
-    assert!(report_html.contains("<rect width=\"100\" height=\"50\"/>"));
+    // VAL-22: sanitized SVGs are embedded as non-scripting base64 <img src="data:image/svg+xml;base64,...">
+    assert!(report_html.contains("data:image/svg+xml;base64,"));
+    assert!(
+        !report_html.contains("<rect width=\"100\" height=\"50\"/>"),
+        "SVG should be base64-encoded inside <img>, not raw inline SVG"
+    );
     assert!(dc_html.contains("sr_cat1") && dc_html.contains("jes"));
     assert!(cov_html.contains("lumi") && cov_html.contains("jes"));
 

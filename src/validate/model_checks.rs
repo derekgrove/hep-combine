@@ -37,8 +37,22 @@ pub fn run(path: &str, card: &Card, _files: &mut Files, o: &Options, out: &mut V
     // validate must report on any card, never crash: a panic inside hep-combine's reader or model on an input it does not
     // expect is caught here and becomes a finding (the model checks only read, so nothing is left half-changed)
     let mut found = Vec::new();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match crate::load(path, &o.mass, &crate::quiet) {
-        Ok((_, model)) => {
+    let load_for_validate = || -> Result<Model, String> {
+        let opts = crate::datacard::ParseOptions {
+            apply_edits: true,
+            allow_no_signal: true,
+            allow_no_background: true,
+            check_counts: false,
+            prune_zero_rate_systematics: true,
+        };
+        let parsed = crate::datacard::read_with_options(path, opts).map_err(|e| e.to_string())?;
+        if let Some((expanded, mc, extra)) = crate::shapes::expand(&parsed, &o.mass, &crate::quiet)? {
+            return Model::build(&expanded, Some(&mc), Some(extra));
+        }
+        Model::new(&parsed, None)
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match load_for_validate() {
+        Ok(model) => {
             model_checks(&model, card, o, &mut found);
             Ok(())
         }

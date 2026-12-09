@@ -132,7 +132,13 @@ fn is_stationary_flat_valley<L: crate::likelihood::Likelihood + ?Sized>(
     like: &L,
     res: &FitResult,
 ) -> bool {
-    if !res.nll.is_finite() || !res.warnings.is_empty() {
+    let has_domain_warning = res.warnings.iter().any(|w| {
+        !(w.starts_with("weighted dataset fitted without")
+            || w.starts_with("covariance matrix has negative diagonal")
+            || w.starts_with("active-free Hessian is singular")
+            || w.contains("unbinned event(s)"))
+    });
+    if !res.nll.is_finite() || has_domain_warning {
         return false;
     }
     if res.edm.is_finite() && res.edm >= 1e-5 {

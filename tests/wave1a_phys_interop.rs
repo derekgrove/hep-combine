@@ -33,7 +33,7 @@ fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
 
 const HIGGS_CARD: &str = "\
 imax 4
-jmax 2
+jmax *
 kmax 1
 bin          ch_gg    ch_zz    ch_bb    ch_zg
 observation  140      125      135      115
@@ -317,7 +317,7 @@ fn phys02_hs3_per_parameter_constraints_aux_center_and_export_obs_defs() {
     let rp_card = "\
 imax 1
 jmax 1
-kmax 1
+kmax 2
 bin ch1
 observation 110
 bin      ch1   ch1
@@ -787,7 +787,7 @@ fn phys09_phys10_phys12_phys13_phys23_phys24_pyhf_interop_and_patchsets() {
     let rp_card = "\
 imax 1
 jmax 1
-kmax 1
+kmax 2
 bin ch1
 observation 110
 bin      ch1   ch1

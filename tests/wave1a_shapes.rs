@@ -776,7 +776,40 @@ process 0   1
 rate    -1  -1
 ",
     );
-    let card_dup_wild = datacard::read(dup_wild.to_str().unwrap()).unwrap();
+    // CARD-11: datacard::read now rejects duplicate shapes up front, AND shapes::* rejects
+    // programmatically constructed duplicate `card.shapes` entries too.
+    assert!(
+        datacard::read(dup_wild.to_str().unwrap())
+            .unwrap_err()
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("duplicate"),
+        "CARD-11: datacard::read must reject duplicate wildcard shapes"
+    );
+    let mut card_dup_wild = datacard::read(
+        write_card(
+            dir.path(),
+            "dup_wild_base.txt",
+            "\
+imax 1
+jmax 1
+kmax 0
+shapes * * a.root $PROCESS
+bin ch1
+observation -1
+bin     ch1 ch1
+process sig bkg
+process 0   1
+rate    -1  -1
+",
+        )
+        .to_str()
+        .unwrap(),
+    )
+    .unwrap();
+    let mut second = card_dup_wild.shapes[0].clone();
+    second.file = "other.root".into();
+    card_dup_wild.shapes.push(second);
     for (label, res) in [
         ("expand", shapes::expand(&card_dup_wild, "125", &quiet).err()),
         (
@@ -814,7 +847,22 @@ process 0   1
 rate    -1  -1
 ",
     );
-    let card_dup_exact = datacard::read(dup_exact.to_str().unwrap()).unwrap();
+    assert!(
+        datacard::read(dup_exact.to_str().unwrap())
+            .unwrap_err()
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("duplicate"),
+        "CARD-11: datacard::read must reject duplicate exact shapes"
+    );
+    let mut card_dup_exact = card_dup_wild.clone();
+    card_dup_exact.shapes.truncate(1);
+    let mut exact_rule = card_dup_exact.shapes[0].clone();
+    exact_rule.process = "sig".into();
+    exact_rule.channel = "ch1".into();
+    exact_rule.histogram = "sig".into();
+    card_dup_exact.shapes.push(exact_rule.clone());
+    card_dup_exact.shapes.push(exact_rule);
     let err_exact = shapes::expand(&card_dup_exact, "125", &quiet)
         .expect_err("CARD-11: duplicate exact (sig, ch1) must fail");
     assert!(err_exact.contains("duplicate shapes definition"));
@@ -904,13 +952,35 @@ process 0   1
 rate    -1  -1
 ",
     );
+    // `observation -5` is rejected at datacard::read AND by shapes::expand if mutated directly.
     assert!(
-        shapes::expand(
-            &datacard::read(obs_neg_path.to_str().unwrap()).unwrap(),
-            "125",
-            &quiet,
+        datacard::read(obs_neg_path.to_str().unwrap()).is_err(),
+        "CARD-12: datacard::read must reject observation -5"
+    );
+    let mut card_obs_neg = datacard::read(
+        write_card(
+            dir.path(),
+            "obsNeg_base.txt",
+            "\
+imax 1
+jmax 1
+kmax 0
+shapes * * ok.root $PROCESS
+bin ok
+observation -1
+bin     ok  ok
+process sig bkg
+process 0   1
+rate    -1  -1
+",
         )
-        .is_err(),
+        .to_str()
+        .unwrap(),
+    )
+    .unwrap();
+    card_obs_neg.observation[0] = -5.0;
+    assert!(
+        shapes::expand(&card_obs_neg, "125", &quiet).is_err(),
         "CARD-12: observation -5 must NOT be treated as -1"
     );
 
@@ -948,7 +1018,7 @@ rate    -1  -1
         "mixed_interf.txt",
         "\
 imax 2
-jmax 2
+jmax 3
 kmax 0
 shapes * ch_shape ok.root $PROCESS
 shapes * ch_fake  FAKE

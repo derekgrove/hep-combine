@@ -523,18 +523,18 @@ lumi         lnN   1.05  1.05
     // 3. True strong skewness (lnN 0.99/2.50) STILL triggers AnomalyKind::Asymmetry.
     let skew_card = "\
 imax 1
-jmax 0
+jmax 1
 kmax *
 ---
 bin          A
 observation  100
 ---
-bin          A
-process      bkg
-process      1
-rate         100.0
+bin          A     A
+process      sig   bkg
+process      0     1
+rate         1.0   100.0
 ---
-skew_syst    lnN   0.99/2.50
+skew_syst    lnN   -     0.99/2.50
 ";
     let m_skew = parse_model("skew.txt", skew_card);
     let s_skew = fast_scan(&m_skew, &m_skew.initial, &FastScanConfig::default()).unwrap();

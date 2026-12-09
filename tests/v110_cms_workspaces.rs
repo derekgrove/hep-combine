@@ -426,10 +426,10 @@ fn leaf_pdfs_bifurgauss_uniform_gamma_poisson_paramhist_norm_grad_and_asimov() {
         &[6.5],
         1e-7,
     );
-    // Discrete sum over k=0..29 equals 1.0:
+    // Discrete sum over k=0..=30 equals 1.0 (matching RooPoisson::analyticalIntegral inclusive upper bound):
     let mut sum_p = 0.0;
     let mut gp = vec![0.0; 1];
-    for k in 0..30 {
+    for k in 0..=30 {
         gp.fill(0.0);
         sum_p += pois_disc
             .eval_norm_and_grad(&[k as f64 + 0.5], &[(0.0, 30.0)], &[6.5], &mut gp)
@@ -860,9 +860,30 @@ fn real_root_bifurgauss_gamma_uniform_poisson_decode_compile_and_fit() {
     probe_a[i_sl] = 1.85; // above gobs_sl=1.5 (right sigmaR)
     audit_model_gradient("ws_analytic_full3_right", ma, &probe_a, 1e-6);
 
+    // With PDF-05 enforcing `frac_bg + frac_gam <= 1 + 1e-5` (no negative uniform weight),
+    // the unconstrained fit stops cleanly on the physical simplex boundary `frac_bg + frac_gam ≈ 1`;
+    // fixing the simplex fractions inside the interior converges with a PD Hessian.
     let fit_a = fit_parametric(ma, &[], None, &quiet).expect("fit full3");
-    assert!(fit_a.converged, "full3 fit failed to converge");
     assert!(fit_a.nll <= base_a + 1e-6);
+    let f_bg = fit_a.values[fit_a.names.iter().position(|n| n == "frac_bg").unwrap()];
+    let f_gam = fit_a.values[fit_a.names.iter().position(|n| n == "frac_gam").unwrap()];
+    assert!(
+        f_bg + f_gam <= 1.0 + 1e-5 + 1e-12,
+        "PDF-05 simplex violated: frac_bg={f_bg} + frac_gam={f_gam}"
+    );
+    let fit_a_int = fit_parametric(
+        ma,
+        &[("frac_bg".into(), 0.5), ("frac_gam".into(), 0.3)],
+        None,
+        &quiet,
+    )
+    .expect("fit full3 interior");
+    assert!(
+        fit_a_int.converged,
+        "full3 interior fit failed to converge: {}",
+        fit_a_int.message
+    );
+    assert!(fit_a_int.nll <= base_a + 1e-6);
 
     // Part B: Counting-channel RooPoisson + RooGamma (gmN-style) constraint!
     let comp_b = compile_workspace(

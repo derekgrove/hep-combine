@@ -153,18 +153,20 @@ rows = [[124.5], [125.1], [125.4], [126.0]]
     let card_bad = format!(
         "\
 imax 1
-jmax 0
+jmax 1
 kmax 1
 shapes sig ch1 {} w:sig
+shapes bkg ch1 {} w:sig
 shapes data_obs ch1 {} w:data_obs
 bin ch1
 observation -1
-bin ch1
-process sig
-process 0
-rate 4.0
-jes shape 1.0
+bin ch1 ch1
+process sig bkg
+process 0 1
+rate 4.0 10.0
+jes shape 1.0 -
 ",
+        ws_path.display(),
         ws_path.display(),
         ws_path.display()
     );
@@ -181,18 +183,20 @@ jes shape 1.0
     let card_inactive = format!(
         "\
 imax 1
-jmax 0
+jmax 1
 kmax 1
 shapes sig ch1 {} w:sig
+shapes bkg ch1 {} w:sig
 shapes data_obs ch1 {} w:data_obs
 bin ch1
 observation -1
-bin ch1
-process sig
-process 0
-rate 4.0
-jes shape -
+bin ch1 ch1
+process sig bkg
+process 0 1
+rate 4.0 10.0
+jes shape - -
 ",
+        ws_path.display(),
         ws_path.display(),
         ws_path.display()
     );
@@ -291,17 +295,19 @@ data = "data_obs"
     let card = format!(
         "\
 imax 1
-jmax 0
+jmax 1
 kmax 0
 shapes sig ch1 {} w_ws03:sig_ext
+shapes bkg ch1 {} w_ws03:bkg_core
 shapes data_obs ch1 {} w_ws03:data_obs
 bin ch1
 observation -1
-bin ch1
-process sig
-process 0
-rate 10.0
+bin ch1 ch1
+process sig bkg
+process 0 1
+rate 10.0 80.0
 ",
+        ws_path.display(),
         ws_path.display(),
         ws_path.display()
     );
@@ -823,17 +829,19 @@ rows = [[4.5], [5.0], [5.5]]
     let card = format!(
         "\
 imax 1
-jmax 0
+jmax 1
 kmax 0
 shapes sig ch1 {} w:sig
+shapes bkg ch1 {} w:sig
 shapes data_obs ch1 {} w:data_obs
 bin ch1
 observation 999
-bin ch1
-process sig
-process 0
-rate 10.0
+bin ch1 ch1
+process sig bkg
+process 0 1
+rate 10.0 20.0
 ",
+        ws_path.display(),
         ws_path.display(),
         ws_path.display()
     );
@@ -1243,17 +1251,19 @@ rate 10.0 -1
     let card_neg_pdf = format!(
         "\
 imax 1
-jmax 0
+jmax 1
 kmax 0
 shapes sig ch1 {} w:sig_pdf
+shapes bkg ch1 {} w:bkg_dh
 shapes data_obs ch1 {} w:data_obs
 bin ch1
 observation -1
-bin ch1
-process sig
-process 0
-rate -1
+bin ch1 ch1
+process sig bkg
+process 0 1
+rate -1 100.0
 ",
+        ws_path.display(),
         ws_path.display(),
         ws_path.display()
     );
@@ -1456,12 +1466,12 @@ fn pdf12_bounded_one_event_poisson_respects_truncation_norm() {
     let c_bounded = compile_workspace(&g_bounded, &CompileOptions::default()).expect("compile bounded");
     let dnll_bounded = c_bounded.model.nll(&[10.0]) - c_bounded.model.nll(&[5.0]);
 
-    // Compute exact RooPoisson integral of piecewise-constant P(floor(x); mu) on [0, 10]
-    // (= sum_{k=0}^{9} e^{-mu} mu^k / k!):
+    // Compute exact RooPoisson::analyticalIntegral over [0, 10]
+    // (= sum_{k=0}^{10} e^{-mu} mu^k / k!, inclusive upper integer endpoint per PDF-12):
     let trunc_nll = |mu: f64| -> f64 {
         let mut z = 0.0;
         let mut fact = 1.0;
-        for k in 0..10 {
+        for k in 0..=10 {
             if k > 0 {
                 fact *= k as f64;
             }

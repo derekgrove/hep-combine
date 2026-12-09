@@ -554,7 +554,7 @@ lumi lnN     1.05 1.05 1.05 1.05 1.05 1.05 1.05 1.05 1.05 1.05
 fn toy12_other_pois_policy_distinguishes_fix_all_vs_fix_explicit_only() {
     let card = "\
 imax 2
-jmax 1
+jmax 3
 kmax 1
 bin          ch1   ch2
 observation  15    60
@@ -619,7 +619,16 @@ process      sig  bkg  sig  bkg  sig  bkg  sig  bkg
 process      0    1    0    1    0    1    0    1
 rate         0.0  0.0  1.0  14.0 1.0  19.0 1.0  9.0
 ";
-    let mut model = model_from_card(card);
+    let card_parsed = hep_combine::datacard::parse_with_options(
+        "wave1a.txt",
+        card,
+        hep_combine::datacard::ParseOptions {
+            allow_no_background: true,
+            ..hep_combine::datacard::ParseOptions::default()
+        },
+    )
+    .expect("valid datacard");
+    let mut model = Model::new(&card_parsed, None).expect("build model");
     model.channel_of = vec!["ch1".into(); 4];
     let p = model.nominal(1.0);
     let ad = ad_statistic(&model, &p).expect("AD evaluates cleanly");
@@ -858,7 +867,7 @@ fn toy09_zero_tail_significance_is_marked_lower_bound_without_symmetric_err() {
 fn toy19_cross_defaults_to_combine_axis_rows_and_opt_in_diagonals() {
     let card = "\
 imax 2
-jmax 1
+jmax 3
 kmax 0
 bin          ch1   ch2
 observation  20    30
@@ -905,7 +914,7 @@ fn toy18_contour2d_counts_nan_cells_and_reports_zero_on_clean_model() {
     assert_eq!(count_nan_grid_cells(&[0.0, f64::NAN, 1.5, f64::INFINITY]), 2);
     let card = "\
 imax 2
-jmax 1
+jmax 3
 kmax 0
 bin          ch1   ch2
 observation  20    30

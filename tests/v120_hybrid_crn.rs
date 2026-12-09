@@ -819,7 +819,7 @@ fn crn_and_is_handle_gmn_asymmetric_param_and_high_dim_models() {
     let card_rich = "\
 imax 1
 jmax 1
-kmax 2
+kmax 3
 bin          ch1
 observation  28
 bin          ch1     ch1

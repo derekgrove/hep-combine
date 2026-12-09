@@ -309,7 +309,16 @@ process      ggH_s   ggH_b   ggH_sbi
 process      -2      -1      0
 rate         20      80      85
 ";
-    let mut m_sbi = model_from_card(card_sbi);
+    let card_sbi_parsed = hep_combine::datacard::parse_with_options(
+        "<sbi>",
+        card_sbi,
+        hep_combine::datacard::ParseOptions {
+            allow_no_background: true,
+            ..hep_combine::datacard::ParseOptions::default()
+        },
+    )
+    .unwrap();
+    let mut m_sbi = Model::new(&card_sbi_parsed, None).unwrap();
     apply_physics_model(
         &mut m_sbi,
         &PhysicsModelSpec::new(
