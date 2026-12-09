@@ -22,6 +22,9 @@
 
 #![allow(clippy::excessive_precision, clippy::approx_constant)]
 
+mod common;
+use common::assert_close;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -45,19 +48,6 @@ use hep_combine::workspace::streamer::{Infos, Object, Reader, Value};
 use hep_root::source::LocalFile;
 
 static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-fn assert_close(label: &str, got: f64, expected: f64, rtol: f64, atol: f64) {
-    assert!(
-        got.is_finite(),
-        "{label}: got non-finite {got} (expected {expected})"
-    );
-    let diff = (got - expected).abs();
-    let tol = atol + rtol * expected.abs().max(got.abs());
-    assert!(
-        diff <= tol,
-        "{label}: got={got:.12e}, expected={expected:.12e}, diff={diff:.3e} > tol={tol:.3e}"
-    );
-}
 
 /// Pure-Rust base64 decoder (ignores ASCII whitespace) for embedded hermetic ROOT fixtures.
 fn decode_b64(input: &str) -> Vec<u8> {
@@ -135,11 +125,11 @@ fn audit_model_gradient(label: &str, model: &ParametricModel, params: &[f64], to
         p_lo[j] -= h;
         let fd = (model.nll(&p_hi) - model.nll(&p_lo)) / (2.0 * h);
         assert_close(
-            &format!("{label} grad[{}='{}']", j, model.names[j]),
             grad[j],
             fd,
             tol,
             tol,
+            &format!("{label} grad[{}='{}']", j, model.names[j]),
         );
     }
 }
@@ -170,7 +160,7 @@ fn audit_leaf_pdf(
         let z_hi = pdf.integral_and_grad(domain, &p_hi, &mut gtmp).unwrap();
         let z_lo = pdf.integral_and_grad(domain, &p_lo, &mut gtmp).unwrap();
         let fd = (z_hi - z_lo) / (2.0 * h);
-        assert_close(&format!("{label} dZ/dp[{j}]"), grad_z[j], fd, tol, tol);
+        assert_close(grad_z[j], fd, tol, tol, &format!("{label} dZ/dp[{j}]"));
     }
 
     // 2. Numeric quadrature check that int_domain eval_norm(x) dx == 1.0 (for 1D continuous PDFs).
@@ -188,7 +178,7 @@ fn audit_leaf_pdf(
                 .unwrap()
                 * dx;
         }
-        assert_close(&format!("{label} numeric norm == 1.0"), num_int, 1.0, 1e-4, 1e-4);
+        assert_close(num_int, 1.0, 2e-4, 0.0, &format!("{label} numeric norm == 1.0"));
     }
 
     // 3. Pointwise eval_norm_and_grad analytic vs FD gradient (< tol).
@@ -211,11 +201,11 @@ fn audit_leaf_pdf(
                 .unwrap();
             let fd = (v_hi - v_lo) / (2.0 * h);
             assert_close(
-                &format!("{label} dp/dp[{j}] at {x:?}"),
                 g[j],
                 fd,
                 tol,
                 tol,
+                &format!("{label} dp/dp[{j}] at {x:?}"),
             );
         }
     }
@@ -285,7 +275,7 @@ fn leaf_pdfs_bifurgauss_uniform_gamma_poisson_paramhist_norm_grad_and_asimov() {
     let n_bg = bg
         .eval_norm_and_grad(&[8.5], &[(0.0, 20.0)], &[10.0, 1.4, 2.8], &mut g_ev)
         .unwrap();
-    assert_close("BifurGauss norm identity", n_bg, u_bg / z_bg, 1e-12, 1e-12);
+    assert_close(n_bg, u_bg / z_bg, 1e-12, 1e-12, "BifurGauss norm identity");
 
     // Asimov closure for BifurGauss:
     {
@@ -322,11 +312,11 @@ fn leaf_pdfs_bifurgauss_uniform_gamma_poisson_paramhist_norm_grad_and_asimov() {
         assert!(fit.converged, "BifurGauss Asimov fit did not converge");
         for (i, &t) in truth.iter().enumerate() {
             assert_close(
-                &format!("BifurGauss Asimov closure param[{i}]"),
                 fit.values[i],
                 t,
                 1e-4,
                 1e-4,
+                &format!("BifurGauss Asimov closure param[{i}]"),
             );
         }
     }
@@ -336,23 +326,23 @@ fn leaf_pdfs_bifurgauss_uniform_gamma_poisson_paramhist_norm_grad_and_asimov() {
     audit_leaf_pdf("Uniform1D", &uni1, &[(-3.0, 7.0)], &[vec![0.0], vec![4.5]], &[], 1e-10);
     let mut g0 = vec![];
     assert_close(
-        "Uniform1D density == 1/(hi-lo)",
         uni1.eval_norm_and_grad(&[2.0], &[(-3.0, 7.0)], &[], &mut g0)
             .unwrap(),
         0.1,
         1e-12,
         1e-12,
+        "Uniform1D density == 1/(hi-lo)",
     );
     let uni2 = Pdf::Uniform(Uniform {
         obs_indices: vec![0, 1],
     });
     assert_close(
-        "Uniform2D density == 1/area",
         uni2.eval_norm_and_grad(&[1.0, 2.0], &[(0.0, 4.0), (0.0, 5.0)], &[], &mut g0)
             .unwrap(),
         0.05,
         1e-12,
         1e-12,
+        "Uniform2D density == 1/area",
     );
 
     // --- RooGamma ---
@@ -375,7 +365,7 @@ fn leaf_pdfs_bifurgauss_uniform_gamma_poisson_paramhist_norm_grad_and_asimov() {
     let mut gg = vec![0.0; 3];
     let u_gam = gam.eval_unnorm_and_grad(&[6.0], &[3.0, 2.0, 1.0], &mut gg);
     let expected_gam = 0.5 * 2.5_f64.powi(2) * (-2.5_f64).exp() / 2.0;
-    assert_close("Gamma matches TMath::GammaDist", u_gam, expected_gam, 1e-12, 1e-12);
+    assert_close(u_gam, expected_gam, 1e-12, 1e-12, "Gamma matches TMath::GammaDist");
 
     // Asimov closure for Gamma:
     {
@@ -411,11 +401,11 @@ fn leaf_pdfs_bifurgauss_uniform_gamma_poisson_paramhist_norm_grad_and_asimov() {
         assert!(fit.converged, "Gamma Asimov fit did not converge");
         for (i, &t) in truth.iter().enumerate() {
             assert_close(
-                &format!("Gamma Asimov closure param[{i}]"),
                 fit.values[i],
                 t,
                 1e-4,
                 1e-4,
+                &format!("Gamma Asimov closure param[{i}]"),
             );
         }
     }
@@ -444,7 +434,7 @@ fn leaf_pdfs_bifurgauss_uniform_gamma_poisson_paramhist_norm_grad_and_asimov() {
             .eval_norm_and_grad(&[k as f64 + 0.5], &[(0.0, 30.0)], &[6.5], &mut gp)
             .unwrap();
     }
-    assert_close("PoissonDiscrete sum over integer bins == 1.0", sum_p, 1.0, 1e-12, 1e-12);
+    assert_close(sum_p, 1.0, 1e-12, 1e-12, "PoissonDiscrete sum over integer bins == 1.0");
 
     let pois_cont = Pdf::Poisson(Poisson {
         obs_idx: 0,
@@ -566,25 +556,25 @@ fn real_root_t2w_automcstats_decode_compile_nll_grad_and_hep_combine_parity() {
     };
     let nll_base = eval_at(1.0, 0.0, 0.0);
     assert_close(
-        "t2w dNLL(0, 0, 0)",
         eval_at(0.0, 0.0, 0.0) - nll_base,
         8.162337547421,
         1e-8,
         1e-8,
+        "t2w dNLL(0, 0, 0)",
     );
     assert_close(
-        "t2w dNLL(1.5, 0.5, -0.3)",
         eval_at(1.5, 0.5, -0.3) - nll_base,
         -0.673606830771,
         1e-8,
         1e-8,
+        "t2w dNLL(1.5, 0.5, -0.3)",
     );
     assert_close(
-        "t2w dNLL(2.0, -0.7, 0.6)",
         eval_at(2.0, -0.7, 0.6) - nll_base,
         -0.658365318354,
         1e-8,
         1e-8,
+        "t2w dNLL(2.0, -0.7, 0.6)",
     );
 
     // 4. Analytic vs finite-difference gradient check (< 1e-6) across ALL 12 free parameters
@@ -607,15 +597,15 @@ fn real_root_t2w_automcstats_decode_compile_nll_grad_and_hep_combine_parity() {
     // 5. Full joint MLE fit convergence & exact parity vs Combine Minuit2!
     let fit = fit_parametric(model, &[], None, &quiet).expect("fit_parametric on t2w autoMCStats");
     assert!(fit.converged, "t2w autoMCStats fit failed to converge");
-    assert_close("t2w best-fit r", fit.values[i_r], 1.5896499356, 1e-5, 1e-5);
-    assert_close("t2w best-fit lumi", fit.values[i_lumi], -0.0014332269, 1e-5, 1e-5);
-    assert_close("t2w best-fit jes", fit.values[i_jes], 0.3276597415, 1e-5, 1e-5);
+    assert_close(fit.values[i_r], 1.5896499356, 1e-5, 1e-5, "t2w best-fit r");
+    assert_close(fit.values[i_lumi], -0.0014332269, 1e-5, 1e-5, "t2w best-fit lumi");
+    assert_close(fit.values[i_jes], 0.3276597415, 1e-5, 1e-5, "t2w best-fit jes");
     assert_close(
-        "t2w dNLL at MLE",
         fit.nll - nll_base,
         -1.178322649034,
         1e-6,
         1e-6,
+        "t2w dNLL at MLE",
     );
     let expected_pulls = [
         ("prop_binch1_bin0", 0.1357183096),
@@ -632,7 +622,7 @@ fn real_root_t2w_automcstats_decode_compile_nll_grad_and_hep_combine_parity() {
         let idx = model
             .index(pname)
             .unwrap_or_else(|| panic!("missing autoMCStats parameter {pname}"));
-        assert_close(&format!("t2w pull {pname}"), fit.values[idx], exp_val, 1e-4, 1e-4);
+        assert_close(fit.values[idx], exp_val, 1e-4, 1e-4, &format!("t2w pull {pname}"));
     }
 }
 
@@ -694,16 +684,16 @@ fn real_root_spline1d_parametric_hist_histfunc_realsum_parity() {
         let curve = Spline1DCurve::new(xs, ys, interp_type).expect("build Spline1DCurve");
         for (mv, exp_y) in oracles {
             let (val, deriv) = curve.eval_and_deriv(mv);
-            assert_close(&format!("{sname}({mv})"), val, exp_y, 1e-8, 1e-8);
+            assert_close(val, exp_y, 1e-8, 1e-8, &format!("{sname}({mv})"));
             // Analytic derivative vs central FD (< 1e-7); skip exact knot corners for C^0 LINEAR.
             if expected_type == "LINEAR" && xs.iter().any(|&k| (k - mv).abs() < 1e-12) {
                 let h = 1e-6;
                 let fd_r = (curve.eval(mv + h) - curve.eval(mv)) / h;
-                assert_close(&format!("{sname}'+({mv})"), deriv, fd_r, 1e-7, 1e-7);
+                assert_close(deriv, fd_r, 1e-7, 1e-7, &format!("{sname}'+({mv})"));
             } else {
                 let h = 1e-6;
                 let fd = (curve.eval(mv + h) - curve.eval(mv - h)) / (2.0 * h);
-                assert_close(&format!("{sname}'({mv})"), deriv, fd, 1e-7, 1e-7);
+                assert_close(deriv, fd, 1e-7, 1e-7, &format!("{sname}'({mv})"));
             }
         }
     }
@@ -719,7 +709,7 @@ fn real_root_spline1d_parametric_hist_histfunc_realsum_parity() {
         let (_, d) = pchip.eval_and_deriv(mv);
         let h = 1e-6;
         let fd = (pchip.eval(mv + h) - pchip.eval(mv - h)) / (2.0 * h);
-        assert_close(&format!("PCHIP'({mv})"), d, fd, 1e-7, 1e-7);
+        assert_close(d, fd, 1e-7, 1e-7, &format!("PCHIP'({mv})"));
     }
 
     // Verify RooParametricHist and RooHistFunc decoded cleanly!
@@ -760,18 +750,18 @@ fn real_root_spline1d_parametric_hist_histfunc_realsum_parity() {
     };
     let base = eval2(1.0, 125.0);
     assert_close(
-        "ws_shapes dNLL(r=0.5, MH=123)",
         eval2(0.5, 123.0) - base,
         1.282541471009,
         1e-8,
         1e-8,
+        "ws_shapes dNLL(r=0.5, MH=123)",
     );
     assert_close(
-        "ws_shapes dNLL(r=2.0, MH=127)",
         eval2(2.0, 127.0) - base,
         0.142856886336,
         1e-8,
         1e-8,
+        "ws_shapes dNLL(r=2.0, MH=127)",
     );
 
     // Analytic vs FD gradient check (< 1e-6) across r, MH (through RooSpline1D!), b0, b1, b2!
@@ -846,18 +836,18 @@ fn real_root_bifurgauss_gamma_uniform_poisson_decode_compile_and_fit() {
     };
     let base_a = eval_a(10.0, 1.5, 3.5);
     assert_close(
-        "ws_analytic dNLL(9.0, 1.2, 4.0)",
         eval_a(9.0, 1.2, 4.0) - base_a,
         0.865658521605,
         1e-6,
         1e-6,
+        "ws_analytic dNLL(9.0, 1.2, 4.0)",
     );
     assert_close(
-        "ws_analytic dNLL(11.5, 2.0, 2.5)",
         eval_a(11.5, 2.0, 2.5) - base_a,
         0.852761882903,
         1e-6,
         1e-6,
+        "ws_analytic dNLL(11.5, 2.0, 2.5)",
     );
 
     // Analytic vs FD gradient check (< 1e-6) on full3 (including both sides of BifurGauss constraint!)
@@ -893,32 +883,32 @@ fn real_root_bifurgauss_gamma_uniform_poisson_decode_compile_and_fit() {
     };
     let base_b = eval_b(12.0);
     assert_close(
-        "cnt_full dNLL(10.0)",
         eval_b(10.0) - base_b,
         0.558038919849,
         1e-9,
         1e-9,
+        "cnt_full dNLL(10.0)",
     );
     assert_close(
-        "cnt_full dNLL(12.5)",
         eval_b(12.5) - base_b,
         -0.020549863006,
         1e-9,
         1e-9,
+        "cnt_full dNLL(12.5)",
     );
     assert_close(
-        "cnt_full dNLL(15.0)",
         eval_b(15.0) - base_b,
         0.421411217145,
         1e-9,
         1e-9,
+        "cnt_full dNLL(15.0)",
     );
     audit_model_gradient("ws_analytic_cnt_full", mb, &[11.0], 1e-7);
 
     // Analytic MLE of P(15 | lam) * Gamma(lam; 11, 1, 0): 2*lam - 25*ln(lam) => lam_hat = 12.5!
     let fit_b = fit_parametric(mb, &[], None, &quiet).expect("fit cnt_full");
     assert!(fit_b.converged);
-    assert_close("cnt_full exact MLE", fit_b.values[i_lam], 12.5, 1e-7, 1e-7);
+    assert_close(fit_b.values[i_lam], 12.5, 1e-7, 1e-7, "cnt_full exact MLE");
 }
 
 // =============================================================================
@@ -1110,10 +1100,10 @@ fn parametric_hist_transfer_factor_and_vertical_morphs() {
 
     let fit = fit_parametric(model, &[], None, &quiet).expect("fit monojet tf");
     assert!(fit.converged);
-    assert_close("monojet r_hat", fit.values[model.index("r").unwrap()], 1.5, 1e-4, 1e-4);
-    assert_close("monojet b0_hat", fit.values[model.index("b0").unwrap()], 100.0, 1e-4, 1e-4);
-    assert_close("monojet b1_hat", fit.values[model.index("b1").unwrap()], 50.0, 1e-4, 1e-4);
-    assert_close("monojet b2_hat", fit.values[model.index("b2").unwrap()], 20.0, 1e-4, 1e-4);
+    assert_close(fit.values[model.index("r").unwrap()], 1.5, 1e-4, 1e-4, "monojet r_hat");
+    assert_close(fit.values[model.index("b0").unwrap()], 100.0, 1e-4, 1e-4, "monojet b0_hat");
+    assert_close(fit.values[model.index("b1").unwrap()], 50.0, 1e-4, 1e-4, "monojet b1_hat");
+    assert_close(fit.values[model.index("b2").unwrap()], 20.0, 1e-4, 1e-4, "monojet b2_hat");
 }
 
 #[test]
@@ -1306,11 +1296,11 @@ fn cms_hist_func_log_quad_linear_and_wrapper_exact_equivalence() {
     let nll_prop = c_prop.model.nll(&c_prop.model.initial);
     let nll_wrap = c_wrap.model.nll(&p_wrap);
     assert_close(
-        "CMSHistErrorPropagator == sum(CMSHistFuncWrapper)",
         nll_wrap,
         nll_prop,
         1e-11,
         1e-11,
+        "CMSHistErrorPropagator == sum(CMSHistFuncWrapper)",
     );
 }
 
@@ -1452,8 +1442,8 @@ fn constraints_sign_flip_gamma_patterns_poisson_and_uniform_prior() {
         .iter()
         .find(|c| c.index == i_mu)
         .expect("mu constraint");
-    assert_close("swapped BifurGauss sigma_down", c_bg.sigma_down, 1.2, 1e-12, 1e-12);
-    assert_close("swapped BifurGauss sigma_up", c_bg.sigma_up, 0.4, 1e-12, 1e-12);
+    assert_close(c_bg.sigma_down, 1.2, 1e-12, 1e-12, "swapped BifurGauss sigma_down");
+    assert_close(c_bg.sigma_up, 0.4, 1e-12, 1e-12, "swapped BifurGauss sigma_up");
 
     // Audit gradients across ALL constraints (BifurGauss + Poisson + Gamma P2 + Gamma P3!)
     let mut probe = m.initial.clone();
@@ -1501,7 +1491,7 @@ fn constraints_sign_flip_gamma_patterns_poisson_and_uniform_prior() {
     audit_model_gradient("multi_event_poisson", &cp.model, &[5.5], 1e-6);
     let fit_p = fit_parametric(&cp.model, &[], None, &quiet).expect("fit multi-event RooPoisson");
     assert!(fit_p.converged);
-    assert_close("multi-event RooPoisson MLE", fit_p.values[0], 7.0, 1e-4, 1e-4);
+    assert_close(fit_p.values[0], 7.0, 1e-4, 1e-4, "multi-event RooPoisson MLE");
 }
 
 #[test]
@@ -1619,7 +1609,7 @@ fn spline1d_addition_and_scalar_histfunc_in_realsum_and_formula() {
     m_fixed.constant.push(i_mh);
     let fit = fit_parametric(&m_fixed, &[], None, &quiet).expect("fit spline yield");
     assert!(fit.converged);
-    assert_close("spline+histfunc r_hat", fit.values[i_r], 2.0 / 1.0125, 1e-6, 1e-6);
+    assert_close(fit.values[i_r], 2.0 / 1.0125, 1e-6, 1e-6, "spline+histfunc r_hat");
 }
 
 // =============================================================================
@@ -1793,8 +1783,8 @@ fn ext06_checked_counts_and_cms_rebin_decoding_in_graph() {
         assert_eq!(bin_edges, &[0.0, 2.0, 4.0]);
         assert_eq!(bin_widths, &[2.0, 2.0]);
         // Rebinned density: (2*1 + 4*1)/2 = 3.0, (6*1 + 8*1)/2 = 7.0
-        assert_close("rebin nom[0]", nominal[0], 3.0, 1e-12, 1e-12);
-        assert_close("rebin nom[1]", nominal[1], 7.0, 1e-12, 1e-12);
+        assert_close(nominal[0], 3.0, 1e-12, 1e-12, "rebin nom[0]");
+        assert_close(nominal[1], 7.0, 1e-12, 1e-12, "rebin nom[1]");
 
         // Out-of-bounds rebin_scheme_ index -> clean Err!
         if let Some(Some(obj)) = r.objects.get_mut(1) {

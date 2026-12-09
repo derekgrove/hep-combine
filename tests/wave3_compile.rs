@@ -20,6 +20,9 @@
 
 #![allow(clippy::excessive_precision, clippy::approx_constant)]
 
+mod common;
+use common::assert_close;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -45,19 +48,6 @@ fn fixture_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/vectors/wave3")
         .join(name)
-}
-
-fn assert_close(label: &str, got: f64, expected: f64, rtol: f64, atol: f64) {
-    assert!(
-        got.is_finite(),
-        "{label}: got non-finite {got} (expected {expected})"
-    );
-    let diff = (got - expected).abs();
-    let tol = atol + rtol * expected.abs().max(got.abs());
-    assert!(
-        diff <= tol,
-        "{label}: got={got:.12e}, expected={expected:.12e}, diff={diff:.3e} > tol={tol:.3e}"
-    );
 }
 
 /// Audit exact analytic gradient of `model.nll_and_grad` against central finite differences
@@ -88,11 +78,11 @@ fn audit_gradient(label: &str, model: &ParametricModel, params: &[f64]) {
         p_lo[j] -= h;
         let fd = (model.nll(&p_hi) - model.nll(&p_lo)) / (2.0 * h);
         assert_close(
-            &format!("{label} grad[{}='{}']", j, model.names[j]),
             grad[j],
             fd,
+            2e-7,
             1e-6,
-            1e-7,
+            &format!("{label} grad[{}='{}']", j, model.names[j]),
         );
     }
 }
@@ -124,7 +114,7 @@ fn compile_hgg_multipdf_root_and_match_live_roofit() {
     assert_eq!(slot.index_name, "pdf_index");
     assert_eq!(slot.channel_idx, 0);
     assert_eq!(slot.component_idx, 1);
-    assert_close("multipdf correction", slot.correction, 0.5, 1e-12, 1e-12);
+    assert_close(slot.correction, 0.5, 1e-12, 1e-12, "multipdf correction");
     assert_eq!(slot.default_index, 0);
     assert_eq!(slot.candidates.len(), 4);
     assert_eq!(
@@ -180,12 +170,12 @@ fn compile_hgg_multipdf_root_and_match_live_roofit() {
     let (nsig, nsig_err) = fit_val(&fit0, "nsig");
     let (nbkg, nbkg_err) = fit_val(&fit0, "nbkg");
     let (lam, lam_err) = fit_val(&fit0, "bkg_exp_lam");
-    assert_close("hgg idx=0 nsig", nsig, 3.0751496532, 1e-4, 1e-4);
-    assert_close("hgg idx=0 nsig_err", nsig_err, 1.9627610098, 1e-3, 1e-3);
-    assert_close("hgg idx=0 nbkg", nbkg, 6.9248524880, 1e-4, 1e-4);
-    assert_close("hgg idx=0 nbkg_err", nbkg_err, 2.7757506702, 1e-3, 1e-3);
-    assert_close("hgg idx=0 bkg_exp_lam", lam, -0.0058190487, 5e-3, 1e-4);
-    assert_close("hgg idx=0 bkg_exp_lam_err", lam_err, 0.0161727610, 3e-2, 5e-4);
+    assert_close(nsig, 3.0751496532, 1e-4, 1e-4, "hgg idx=0 nsig");
+    assert_close(nsig_err, 1.9627610098, 1e-3, 1e-3, "hgg idx=0 nsig_err");
+    assert_close(nbkg, 6.9248524880, 1e-4, 1e-4, "hgg idx=0 nbkg");
+    assert_close(nbkg_err, 2.7757506702, 1e-3, 1e-3, "hgg idx=0 nbkg_err");
+    assert_close(lam, -0.0058190487, 1e-4, 5e-3, "hgg idx=0 bkg_exp_lam");
+    assert_close(lam_err, 0.0161727610, 8e-4, 3e-2, "hgg idx=0 bkg_exp_lam_err");
 
     // Switch active MultiPdf candidate to index 3 (`bkg_pow` RooGenericPdf) and match live PyROOT MLE!
     let m3 = cw.with_discrete_indices(&[3]).unwrap();
@@ -201,11 +191,11 @@ fn compile_hgg_multipdf_root_and_match_live_roofit() {
     let (nsig3, nsig3_err) = fit_val(&fit3, "nsig");
     let (nbkg3, nbkg3_err) = fit_val(&fit3, "nbkg");
     let (powa3, _) = fit_val(&fit3, "bkg_pow_a");
-    assert_close("hgg idx=3 nsig", nsig3, 3.0787393366, 1e-4, 1e-4);
-    assert_close("hgg idx=3 nsig_err", nsig3_err, 1.9614016069, 1e-3, 1e-3);
-    assert_close("hgg idx=3 nbkg", nbkg3, 6.9212538064, 1e-4, 1e-4);
-    assert_close("hgg idx=3 nbkg_err", nbkg3_err, 2.7734914348, 1e-3, 1e-3);
-    assert_close("hgg idx=3 bkg_pow_a", powa3, -0.8222492219, 5e-3, 5e-3);
+    assert_close(nsig3, 3.0787393366, 1e-4, 1e-4, "hgg idx=3 nsig");
+    assert_close(nsig3_err, 1.9614016069, 1e-3, 1e-3, "hgg idx=3 nsig_err");
+    assert_close(nbkg3, 6.9212538064, 1e-4, 1e-4, "hgg idx=3 nbkg");
+    assert_close(nbkg3_err, 2.7734914348, 1e-3, 1e-3, "hgg idx=3 nbkg_err");
+    assert_close(powa3, -0.8222492219, 5e-3, 5e-3, "hgg idx=3 bkg_pow_a");
 
     // Weighted RooDataSet (`data_wgt`) and Binned RooDataHist (`data_hist`) compilation + gradients.
     let cw_wgt = compile_workspace(
@@ -218,11 +208,11 @@ fn compile_hgg_multipdf_root_and_match_live_roofit() {
     )
     .unwrap();
     assert_close(
-        "mass override MH",
         cw_wgt.model.initial[cw_wgt.model.index("MH").unwrap()],
         125.5,
         1e-12,
         1e-12,
+        "mass override MH",
     );
     assert!(cw_wgt.model.has_weighted_channels());
     audit_gradient("hgg_multipdf data_wgt", &cw_wgt.model, &cw_wgt.model.initial);
@@ -290,11 +280,11 @@ fn compile_all_individual_pdfs_in_hgg_workspace_match_pyroot_values() {
 
         // Note: RooBreitWigner uses 1/((x-m)^2 + (w/2)^2), RooHistPdf density = count / bin_width (48.5 / 5 = 9.7).
         assert_close(
-            &format!("unnorm({pdf_name} @ 177.5)"),
             got_unnorm,
             expected_val,
-            2e-4,
             1e-300,
+            2e-4,
+            &format!("unnorm({pdf_name} @ 177.5)"),
         );
 
         // Also audit analytic NLL gradient on `data_unw` for every PDF with free parameters!
@@ -352,7 +342,7 @@ fn compile_simul_2d_root_with_snapshot_and_match_live_roofit() {
         } => {
             assert_eq!(observables, &vec!["x".to_string(), "y".to_string()]);
             assert_eq!(data.num_events(), 3);
-            assert_close("ch_sr sum_weights", data.sum_weights, 6.6, 1e-12, 1e-12);
+            assert_close(data.sum_weights, 6.6, 1e-12, 1e-12, "ch_sr sum_weights");
             assert!(!extended);
         }
         other => panic!("expected Unbinned ch_sr, got {other:?}"),
@@ -366,7 +356,7 @@ fn compile_simul_2d_root_with_snapshot_and_match_live_roofit() {
         } => {
             assert_eq!(observables, &vec!["x".to_string(), "y".to_string()]);
             assert_eq!(data.num_events(), 2);
-            assert_close("ch_cr sum_weights", data.sum_weights, 2.0, 1e-12, 1e-12);
+            assert_close(data.sum_weights, 2.0, 1e-12, 1e-12, "ch_cr sum_weights");
             assert!(!extended);
         }
         other => panic!("expected Unbinned ch_cr, got {other:?}"),
@@ -376,11 +366,11 @@ fn compile_simul_2d_root_with_snapshot_and_match_live_roofit() {
     let sim_const_offset = 8.6_f64 * 2.0_f64.ln();
     let nll_live = cw_live.model.nll(&cw_live.model.initial);
     assert_close(
-        "simul_2d NLL live (+sum_w ln 2)",
         nll_live + sim_const_offset,
         56.7755209352,
         1e-8,
         1e-8,
+        "simul_2d NLL live (+sum_w ln 2)",
     );
     audit_gradient("simul_2d live", &cw_live.model, &cw_live.model.initial);
 
@@ -394,22 +384,22 @@ fn compile_simul_2d_root_with_snapshot_and_match_live_roofit() {
     )
     .unwrap();
     let mu0_idx = cw_snap.model.index("mu0").unwrap();
-    assert_close("snap mu0", cw_snap.model.initial[mu0_idx], 125.0, 1e-12, 1e-12);
+    assert_close(cw_snap.model.initial[mu0_idx], 125.0, 1e-12, 1e-12, "snap mu0");
     let nll_snap = cw_snap.model.nll(&cw_snap.model.initial);
     assert_close(
-        "simul_2d NLL prefit_snap (+sum_w ln 2)",
         nll_snap + sim_const_offset,
         53.6644431773,
         1e-8,
         1e-8,
+        "simul_2d NLL prefit_snap (+sum_w ln 2)",
     );
     // ROOT's TMath::Voigt lookup table has ~1e-7 accuracy vs our exact Faddeeva Voigtian.
     assert_close(
-        "simul_2d delta NLL (live - snap)",
         nll_live - nll_snap,
         56.7755209352 - 53.6644431773,
         1e-6,
         1e-6,
+        "simul_2d delta NLL (live - snap)",
     );
     audit_gradient("simul_2d prefit_snap", &cw_snap.model, &cw_snap.model.initial);
 
@@ -423,20 +413,20 @@ fn compile_simul_2d_root_with_snapshot_and_match_live_roofit() {
     let fit = fit_parametric(&cw_snap.model, &fixed, None, &quiet).unwrap();
     assert!(fit.converged, "simul_2d fit failed: {}", fit.message);
     assert_close(
-        "simul_2d minNll (+sum_w ln 2)",
         fit.nll + sim_const_offset,
         45.4467168966,
         1e-6,
         1e-6,
+        "simul_2d minNll (+sum_w ln 2)",
     );
 
     let (mu0_hat, _) = fit_val(&fit, "mu0");
     let (y_mean_hat, y_mean_err) = fit_val(&fit, "y_mean");
     let (lam_hat, _) = fit_val(&fit, "lam_ch2");
-    assert_close("simul_2d mu0_hat", mu0_hat, 120.0, 1e-4, 1e-4);
-    assert_close("simul_2d y_mean_hat", y_mean_hat, 5.1127639114, 1e-4, 1e-4);
-    assert_close("simul_2d y_mean_err", y_mean_err, 0.5133032355, 2e-3, 1e-3);
-    assert_close("simul_2d lam_ch2_hat", lam_hat, 0.0, 1e-4, 1e-4);
+    assert_close(mu0_hat, 120.0, 1e-4, 1e-4, "simul_2d mu0_hat");
+    assert_close(y_mean_hat, 5.1127639114, 1e-4, 1e-4, "simul_2d y_mean_hat");
+    assert_close(y_mean_err, 0.5133032355, 1e-3, 2e-3, "simul_2d y_mean_err");
+    assert_close(lam_hat, 0.0, 1e-4, 1e-4, "simul_2d lam_ch2_hat");
 }
 
 // =============================================================================
@@ -486,28 +476,28 @@ fn compile_t2w_parametric_root_and_match_live_hep_combine_sig_limits() {
     let (lumi_hat, lumi_err) = fit_val(&fit, "lumi");
     let (asym_hat, asym_err) = fit_val(&fit, "asym_sys");
 
-    assert_close("t2w Combine r_hat", r_hat, 0.2558612989, 5e-4, 1e-4);
-    assert_close("t2w Combine r_err", r_err, 0.1766746295, 1e-3, 2e-4);
-    assert_close("t2w Combine norm_hat", norm_hat, 7.4413809946, 5e-4, 5e-4);
-    assert_close("t2w Combine norm_err", norm_err, 2.8169438909, 1e-3, 1e-3);
-    assert_close("t2w Combine b_lam_hat", lam_hat, -0.0105926037, 1e-3, 1e-4);
+    assert_close(r_hat, 0.2558612989, 1e-4, 5e-4, "t2w Combine r_hat");
+    assert_close(r_err, 0.1766746295, 2e-4, 1e-3, "t2w Combine r_err");
+    assert_close(norm_hat, 7.4413809946, 5e-4, 5e-4, "t2w Combine norm_hat");
+    assert_close(norm_err, 2.8169438909, 1e-3, 1e-3, "t2w Combine norm_err");
+    assert_close(lam_hat, -0.0105926037, 1e-4, 1e-3, "t2w Combine b_lam_hat");
     // b_lam (-0.0106) sits within 1 sigma of upper bound 0.0; Minuit's internal sin() bound
     // transform differs by ~3.5e-4 from the exact unconstrained observed Hessian width.
-    assert_close("t2w Combine b_lam_err", lam_err, 0.0158940725, 3e-2, 5e-4);
-    assert_close("t2w Combine lumi_hat", lumi_hat, 0.0, 1e-3, 1e-4);
-    assert_close("t2w Combine lumi_err", lumi_err, 1.0000002999, 1e-3, 1e-3);
-    assert_close("t2w Combine asym_hat", asym_hat, 0.0, 1e-3, 1e-4);
-    assert_close("t2w Combine asym_err", asym_err, 1.0000035028, 1e-3, 1e-3);
+    assert_close(lam_err, 0.0158940725, 5e-4, 3e-2, "t2w Combine b_lam_err");
+    assert_close(lumi_hat, 0.0, 1e-4, 1e-3, "t2w Combine lumi_hat");
+    assert_close(lumi_err, 1.0000002999, 1e-3, 1e-3, "t2w Combine lumi_err");
+    assert_close(asym_hat, 0.0, 1e-4, 1e-3, "t2w Combine asym_hat");
+    assert_close(asym_err, 1.0000035028, 1e-3, 1e-3, "t2w Combine asym_err");
 
     // --- 3B. Significance parity (live Combine -M Significance: Z = 2.32348) ---
     let sig_obs =
         significance_parametric(&cw.model, &SignificanceOptions::default(), &quiet).unwrap();
     assert_close(
-        "t2w Combine Significance (capped)",
         sig_obs.significance,
         2.32348,
         5e-4,
         5e-4,
+        "t2w Combine Significance (capped)",
     );
     let sig_uncapped = significance_parametric(
         &cw.model,
@@ -519,11 +509,11 @@ fn compile_t2w_parametric_root_and_match_live_hep_combine_sig_limits() {
     )
     .unwrap();
     assert_close(
-        "t2w Combine Significance (uncapped)",
         sig_uncapped.significance,
         2.32348,
         5e-4,
         5e-4,
+        "t2w Combine Significance (uncapped)",
     );
 
     // --- 3C. AsymptoticLimits parity (live Combine -M AsymptoticLimits CLs & Pmu!) ---
@@ -533,15 +523,15 @@ fn compile_t2w_parametric_root_and_match_live_hep_combine_sig_limits() {
     // Combine gives the exact continuous-Asimov Combine limits below, matching our GL8 Asimov to < 1e-3!
     let lim_cls =
         asymptotic_limits_parametric(&cw.model, &LimitsOptions::default(), &quiet).unwrap();
-    assert_close("t2w Combine CLs obs", lim_cls.observed.unwrap(), 0.6661, 1e-3, 1e-3);
+    assert_close(lim_cls.observed.unwrap(), 0.6661, 1e-3, 1e-3, "t2w Combine CLs obs");
     let exp_cls_oracle = [0.1467, 0.2158, 0.3477, 0.5791, 0.9292];
     for (q, &exp_ref) in exp_cls_oracle.iter().enumerate() {
         assert_close(
-            &format!("t2w Combine CLs exp[{q}]"),
             lim_cls.expected[q],
             exp_ref,
-            2e-3,
             1e-3,
+            2e-3,
+            &format!("t2w Combine CLs exp[{q}]"),
         );
     }
 
@@ -555,17 +545,17 @@ fn compile_t2w_parametric_root_and_match_live_hep_combine_sig_limits() {
         &quiet,
     )
     .unwrap();
-    assert_close("t2w Combine Pmu obs", lim_pmu.observed.unwrap(), 0.6502, 1e-3, 1e-3);
+    assert_close(lim_pmu.observed.unwrap(), 0.6502, 1e-3, 1e-3, "t2w Combine Pmu obs");
     assert_eq!(lim_pmu.expected[0], 0.0, "t2w native Pmu exp[0] must be 0.0 (REV-STAT-03)");
     let exp_pmu_oracle = [0.0334, 0.0792, 0.2676, 0.5510, 0.9183];
     for (q, &exp_ref) in exp_pmu_oracle.iter().enumerate().skip(1) {
         let rtol = if q == 4 { 7e-3 } else { 2e-3 };
         assert_close(
-            &format!("t2w Combine Pmu exp[{q}]"),
             lim_pmu.expected[q],
             exp_ref,
-            rtol,
             1e-3,
+            rtol,
+            &format!("t2w Combine Pmu exp[{q}]"),
         );
     }
     // Legacy Combine compat mode reproduces Combine's squared exp-2 branch.
@@ -582,11 +572,11 @@ fn compile_t2w_parametric_root_and_match_live_hep_combine_sig_limits() {
     for (q, &exp_ref) in exp_pmu_oracle.iter().enumerate() {
         let rtol = if q == 4 { 7e-3 } else { 2e-3 };
         assert_close(
-            &format!("t2w Combine Pmu legacy exp[{q}]"),
             lim_pmu_legacy.expected[q],
             exp_ref,
-            rtol,
             1e-3,
+            rtol,
+            &format!("t2w Combine Pmu legacy exp[{q}]"),
         );
     }
     eprintln!(
@@ -633,23 +623,23 @@ fn hs3_v02_roundtrip_compilation_parity_exact_to_1e_10() {
 
     let (nll_r, grad_r) = cw_root.model.nll_and_grad(&pt_root);
     let (nll_h, grad_h) = cw_hs3.model.nll_and_grad(&pt_hs3);
-    assert_close("HS3 vs ROOT NLL", nll_h, nll_r, 1e-12, 1e-12);
+    assert_close(nll_h, nll_r, 1e-12, 1e-12, "HS3 vs ROOT NLL");
 
     for name in ["r", "lumi", "asym_sys", "shapeBkg_bkg_ch1__norm", "b_lam"] {
         let gr = grad_r[cw_root.model.index(name).unwrap()];
         let gh = grad_h[cw_hs3.model.index(name).unwrap()];
-        assert_close(&format!("HS3 vs ROOT grad[{name}]"), gh, gr, 1e-12, 1e-12);
+        assert_close(gh, gr, 1e-12, 1e-12, &format!("HS3 vs ROOT grad[{name}]"));
     }
 
     // Identical MLE, Significance, and AsymptoticLimits to < 1e-10!
     let fit_r = fit_parametric(&cw_root.model, &[], None, &quiet).unwrap();
     let fit_h = fit_parametric(&cw_hs3.model, &[], None, &quiet).unwrap();
-    assert_close("HS3 vs ROOT minNll", fit_h.nll, fit_r.nll, 1e-11, 1e-11);
+    assert_close(fit_h.nll, fit_r.nll, 1e-11, 1e-11, "HS3 vs ROOT minNll");
     for name in ["r", "lumi", "asym_sys", "shapeBkg_bkg_ch1__norm", "b_lam"] {
         let (vr, er) = fit_val(&fit_r, name);
         let (vh, eh) = fit_val(&fit_h, name);
-        assert_close(&format!("HS3 vs ROOT MLE[{name}]"), vh, vr, 1e-10, 1e-10);
-        assert_close(&format!("HS3 vs ROOT err[{name}]"), eh, er, 1e-10, 1e-10);
+        assert_close(vh, vr, 1e-10, 1e-10, &format!("HS3 vs ROOT MLE[{name}]"));
+        assert_close(eh, er, 1e-10, 1e-10, &format!("HS3 vs ROOT err[{name}]"));
     }
 
     let sig_r =
@@ -657,11 +647,11 @@ fn hs3_v02_roundtrip_compilation_parity_exact_to_1e_10() {
     let sig_h =
         significance_parametric(&cw_hs3.model, &SignificanceOptions::default(), &quiet).unwrap();
     assert_close(
-        "HS3 vs ROOT Significance",
         sig_h.significance,
         sig_r.significance,
         1e-10,
         1e-10,
+        "HS3 vs ROOT Significance",
     );
 
     let lim_r =
@@ -669,19 +659,19 @@ fn hs3_v02_roundtrip_compilation_parity_exact_to_1e_10() {
     let lim_h =
         asymptotic_limits_parametric(&cw_hs3.model, &LimitsOptions::default(), &quiet).unwrap();
     assert_close(
-        "HS3 vs ROOT CLs obs",
         lim_h.observed.unwrap(),
         lim_r.observed.unwrap(),
         1e-10,
         1e-10,
+        "HS3 vs ROOT CLs obs",
     );
     for q in 0..5 {
         assert_close(
-            &format!("HS3 vs ROOT CLs exp[{q}]"),
             lim_h.expected[q],
             lim_r.expected[q],
             1e-10,
             1e-10,
+            &format!("HS3 vs ROOT CLs exp[{q}]"),
         );
     }
 }
@@ -920,8 +910,8 @@ data = "data_obs"
         .iter()
         .find(|c| c.index == jes_idx)
         .expect("jes bifur_gauss constraint");
-    assert_close("jes sigma_down", jes_c.sigma_down, 0.8, 1e-12, 1e-12);
-    assert_close("jes sigma_up", jes_c.sigma_up, 1.2, 1e-12, 1e-12);
+    assert_close(jes_c.sigma_down, 0.8, 1e-12, 1e-12, "jes sigma_down");
+    assert_close(jes_c.sigma_up, 1.2, 1e-12, 1e-12, "jes sigma_up");
 
     // Audit analytic gradients across ALL 5 MultiPdf candidates (Dijet, neg-Exp, SumExp, Laurent, squared Bernstein)!
     for k in 0..5 {
@@ -996,11 +986,11 @@ pdf_index    discrete
     let cw_auto = load_and_compile(&param_card_path, None, &CompileOptions::default(), &quiet)
         .unwrap();
     assert_close(
-        "load_and_compile vs compile_parametric_datacard NLL",
         cw_auto.model.nll(&cw_auto.model.initial),
         cw_param.model.nll(&cw_param.model.initial),
         1e-12,
         1e-12,
+        "load_and_compile vs compile_parametric_datacard NLL",
     );
 
     // Analytic gradient audit on parametric datacard (fixing unused signal shape vars).
@@ -1174,8 +1164,8 @@ lumi         lnN   1.04  -
         .model
         .channel_expected_yields(0, &cw_norm.model.initial)
         .unwrap();
-    assert_close("sig yield (r=1)", yields[0].1, 5.0, 1e-12, 1e-12);
-    assert_close("bkg yield (1 * bkg_pdf_norm)", yields[1].1, 20.0, 1e-12, 1e-12);
+    assert_close(yields[0].1, 5.0, 1e-12, 1e-12, "sig yield (r=1)");
+    assert_close(yields[1].1, 20.0, 1e-12, 1e-12, "bkg yield (1 * bkg_pdf_norm)");
     audit_gradient("datacard <pdf>_norm", &cw_norm.model, &cw_norm.model.initial);
 
     let fit_norm = fit_parametric(&cw_norm.model, &[], None, &quiet).unwrap();

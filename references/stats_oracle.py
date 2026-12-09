@@ -12,11 +12,11 @@ import numpy as np
 
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root / "python"))
-import combine_fit  # noqa: E402
-from combine_fit.diagnostics import fit_diagnostics, prepost_csv, yields, garwood, _full_cov  # noqa: E402
-from combine_fit.impacts import impacts  # noqa: E402
-from combine_fit.stats import limits, significance  # noqa: E402
-from combine_fit.zscore import bin_z, zscores, table  # noqa: E402
+import hep_combine  # noqa: E402
+from hep_combine.diagnostics import fit_diagnostics, prepost_csv, yields, garwood, _full_cov  # noqa: E402
+from hep_combine.impacts import impacts  # noqa: E402
+from hep_combine.stats import limits, significance  # noqa: E402
+from hep_combine.zscore import bin_z, zscores, table  # noqa: E402
 
 quiet = lambda *a: None  # noqa: E731
 
@@ -62,10 +62,10 @@ def as_list(ys):
 
 def model_of(name, text, tmp):
     if text is None:
-        return combine_fit.load(str(root / "tests/vectors/mcstats.txt"), log=quiet), str(root / "tests/vectors/mcstats.txt")
+        return hep_combine.load(str(root / "tests/vectors/mcstats.txt"), log=quiet), str(root / "tests/vectors/mcstats.txt")
     path = Path(tmp) / f"{name}.txt"
     path.write_text(text)
-    return combine_fit.Model(combine_fit.read(str(path))), None
+    return hep_combine.Model(hep_combine.read(str(path))), None
 
 
 def attempt(f):
@@ -91,7 +91,7 @@ with tempfile.TemporaryDirectory() as tmp:
         prior = np.zeros((len(m.names), len(m.names)))
         for k, (_, sd, su) in m.constraint.items():
             prior[k, k] = (0.5 * (sd + su)) ** 2
-        fb = combine_fit.fit(m, fixed={"r": 0.0}, log=quiet)
+        fb = hep_combine.fit(m, fixed={"r": 0.0}, log=quiet)
         cov = _full_cov(m, fb)
         entry["diagnostics"] = {
             "json": d,
@@ -112,7 +112,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     # toys: one card, many draws (statistical comparison only)
     m, _ = model_of("one_bin_lnn", CARDS["one_bin_lnn"], tmp)
-    fb = combine_fit.fit(m, fixed={"r": 0.0}, log=quiet)
+    fb = hep_combine.fit(m, fixed={"r": 0.0}, log=quiet)
     out["toys"] = {"card": "one_bin_lnn", "toys": 4000,
                    "fit_b": as_list(yields(m, fb.point, _full_cov(m, fb), toys=4000, seed=7))}
 

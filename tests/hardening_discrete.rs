@@ -12,6 +12,9 @@
 
 #![allow(clippy::excessive_precision, clippy::approx_constant)]
 
+mod common;
+use common::assert_close;
+
 use hep_combine::discrete::{
     envelope_limits, fit_discrete, fit_discrete_with, profile_envelope_1d, DiscreteCandidate,
     DiscreteModel, DiscreteSlot, EnvelopeStrategy,
@@ -24,15 +27,6 @@ use hep_combine::pdfs::{
     Bernstein, Chebychev, Exponential, Gaussian, Laurent, ParamRef, Pdf, PowerLaw,
 };
 use hep_combine::stats::{LimitRule, LimitsOptions};
-
-fn assert_close(label: &str, got: f64, want: f64, rtol: f64, atol: f64) {
-    let diff = (got - want).abs();
-    let tol = atol + rtol * want.abs().max(1.0);
-    assert!(
-        diff <= tol,
-        "{label}: got {got:.8}, want {want:.8} (diff={diff:.3e} > tol={tol:.3e})"
-    );
-}
 
 // ============================================================================
 // Exact TwoCh counterexample builder (from research/review/06_external_repro/ext_b3a_audit.rs)
@@ -361,8 +355,8 @@ fn ext01_counterexample_7cat_gmn1_128_combos_exact_winner_and_profile() {
     // Exhaustive reference from §7.3: winner [0,0,0,0,0,0,0], pen_nll ≈ 22.110735, r_hat ≈ -0.827.
     let r_idx = model.base.index("r").unwrap();
     assert_eq!(exh.best_combo, vec![0; 7]);
-    assert_close("EXT-01 Exh pen_nll", exh.penalized_nll, 22.110735, 1e-4, 1e-3);
-    assert_close("EXT-01 Exh r_hat", exh.best_fit.point[r_idx], -0.82701, 1e-3, 1e-3);
+    assert_close(exh.penalized_nll, 22.110735, 1e-3, 1e-4, "EXT-01 Exh pen_nll");
+    assert_close(exh.best_fit.point[r_idx], -0.82701, 1e-3, 1e-3, "EXT-01 Exh r_hat");
 
     // BranchAndBound must find the EXACT same winner and pen_nll, with ZERO fallback and strict pruning!
     assert_eq!(
@@ -370,13 +364,13 @@ fn ext01_counterexample_7cat_gmn1_128_combos_exact_winner_and_profile() {
         "EXT-01: BranchAndBound returned wrong winner {:?} vs Exhaustive {:?}",
         bnb.best_combo, exh.best_combo
     );
-    assert_close("EXT-01 BnB vs Exh pen_nll", bnb.penalized_nll, exh.penalized_nll, 1e-7, 1e-6);
+    assert_close(bnb.penalized_nll, exh.penalized_nll, 1e-6, 1e-7, "EXT-01 BnB vs Exh pen_nll");
     assert_close(
-        "EXT-01 BnB vs Exh r_hat",
         bnb.best_fit.point[r_idx],
         exh.best_fit.point[r_idx],
         1e-5,
         1e-5,
+        "EXT-01 BnB vs Exh r_hat",
     );
     assert_eq!(bnb.resolved_strategy, EnvelopeStrategy::BranchAndBound);
     assert!(
@@ -394,7 +388,7 @@ fn ext01_counterexample_7cat_gmn1_128_combos_exact_winner_and_profile() {
     assert_eq!(auto.resolved_strategy, EnvelopeStrategy::Exhaustive);
     assert!(auto.bma_is_exact);
     assert_eq!(auto.best_combo, exh.best_combo);
-    assert_close("EXT-01 Auto vs Exh pen_nll", auto.penalized_nll, exh.penalized_nll, 1e-9, 1e-9);
+    assert_close(auto.penalized_nll, exh.penalized_nll, 1e-9, 1e-9, "EXT-01 Auto vs Exh pen_nll");
 
     // Compact profile scan around r = -0.827: BnB best_fit must agree with Exhaustive (NOT -0.718!).
     let pts = [-1.2, -1.0, -0.85, -0.8, -0.6, -0.4];
@@ -409,11 +403,11 @@ fn ext01_counterexample_7cat_gmn1_128_combos_exact_winner_and_profile() {
     .unwrap();
     assert_eq!(scan_bnb.best_fit.best_combo, exh.best_combo);
     assert_close(
-        "EXT-01 profile best r (BnB)",
         scan_bnb.best_fit.best_fit.point[r_idx],
         exh.best_fit.point[r_idx],
         1e-4,
         1e-4,
+        "EXT-01 profile best r (BnB)",
     );
     assert!(!scan_bnb.bma_is_exact);
 }
@@ -483,11 +477,11 @@ fn ext01_all_gmn_orders_and_pulled_lnn_masked_and_unmasked() {
         .unwrap();
 
         assert_close(
-            &format!("EXT-01 ({count_kind}, mask={mask_cnt}, pull={fix_pull}) pen_nll"),
             bnb.penalized_nll,
             exh.penalized_nll,
-            1e-6,
             1e-5,
+            1e-6,
+            &format!("EXT-01 ({count_kind}, mask={mask_cnt}, pull={fix_pull}) pen_nll"),
         );
         assert_eq!(
             bnb.best_combo, exh.best_combo,
@@ -549,7 +543,7 @@ fn ext02_counterexample_multimodal_floating_mh_exact_winner() {
 
     // Exhaustive reference from §7.3: winner [1, 0], pen_nll ≈ 6.964881 (NOT [0, 0] / 11.390020!).
     assert_eq!(exh.best_combo, vec![1, 0]);
-    assert_close("EXT-02 Exh pen_nll", exh.penalized_nll, 6.964881, 1e-4, 1e-3);
+    assert_close(exh.penalized_nll, 6.964881, 1e-3, 1e-4, "EXT-02 Exh pen_nll");
 
     assert_eq!(
         bnb.best_combo,
@@ -559,7 +553,7 @@ fn ext02_counterexample_multimodal_floating_mh_exact_winner() {
         bnb.penalized_nll,
         exh.penalized_nll
     );
-    assert_close("EXT-02 BnB vs Exh pen_nll", bnb.penalized_nll, exh.penalized_nll, 1e-6, 1e-5);
+    assert_close(bnb.penalized_nll, exh.penalized_nll, 1e-5, 1e-6, "EXT-02 BnB vs Exh pen_nll");
     assert!(
         !bnb.warnings.iter().any(|w| w.contains("violation")),
         "EXT-02 multi-start should find global sub-fit minimum without violation: {:?}",
@@ -1047,11 +1041,11 @@ fn ext10_auto_threshold_and_bma_strategy_honesty() {
     assert!(auto.warnings.is_empty());
     assert_eq!(auto.candidates_evaluated, 8);
     assert_close(
-        "Auto vs Exh BMA free energy",
         auto.bma_free_energy(),
         exh.bma_free_energy(),
         1e-12,
         1e-12,
+        "Auto vs Exh BMA free energy",
     );
 
     // Exhaustive -> exact BMA, zero warnings.
@@ -1293,7 +1287,7 @@ fn rev_stat_03_discrete_envelope_limits_pmu_and_injected_signal() {
         &hep_combine::quiet,
     )
     .unwrap();
-    assert_close("Pmu 95% exp-2 == 0.0", lim_95.expected[0], 0.0, 0.0, 1e-12);
+    assert_close(lim_95.expected[0], 0.0, 1e-12, 0.0, "Pmu 95% exp-2 == 0.0");
     assert!(
         lim_95.expected.windows(2).all(|w| w[1] > w[0]),
         "Pmu 95% bands must be strictly increasing: {:?}",
@@ -1315,7 +1309,7 @@ fn rev_stat_03_discrete_envelope_limits_pmu_and_injected_signal() {
         &hep_combine::quiet,
     )
     .unwrap();
-    assert_close("Pmu 90% exp-2 == 0.0", lim_90.expected[0], 0.0, 0.0, 1e-12);
+    assert_close(lim_90.expected[0], 0.0, 1e-12, 0.0, "Pmu 90% exp-2 == 0.0");
     assert!(lim_90.expected[1] > 0.0, "Pmu 90% exp-1 must be > 0");
     assert!(
         lim_90.expected.windows(2).all(|w| w[1] > w[0]),
@@ -1347,11 +1341,11 @@ fn rev_stat_03_discrete_envelope_limits_pmu_and_injected_signal() {
     // between native and sequential-upward legacy search!
     for q in 1..5 {
         assert_close(
-            &format!("Pmu 95% q={q} native vs legacy"),
             lim_95.expected[q],
             lim_95_legacy.expected[q],
             1e-7,
             1e-7,
+            &format!("Pmu 95% q={q} native vs legacy"),
         );
     }
 
@@ -1373,11 +1367,11 @@ fn rev_stat_03_discrete_envelope_limits_pmu_and_injected_signal() {
     )
     .unwrap();
     assert_close(
-        "Pmu mu0=0.05 saturated exp-2 == 0.0 (no right-side fallthrough)",
         lim_inj_sat.expected[0],
         0.0,
-        0.0,
         1e-12,
+        0.0,
+        "Pmu mu0=0.05 saturated exp-2 == 0.0 (no right-side fallthrough)",
     );
     assert!(
         lim_inj_sat.expected.windows(2).all(|w| w[1] >= w[0]),
@@ -1836,10 +1830,10 @@ fn ext42_bnb_leaf_bound_violation_triggers_exhaustive_fallback() {
         exh.best_combo, bnb.best_combo
     );
     assert_close(
-        "EXT-42 fallback pen_nll vs Exhaustive",
         bnb.penalized_nll,
         exh.penalized_nll,
-        1e-6,
         1e-5,
+        1e-6,
+        "EXT-42 fallback pen_nll vs Exhaustive",
     );
 }

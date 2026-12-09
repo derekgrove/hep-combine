@@ -9,6 +9,9 @@
 //! 4. `load_workspace_any`, `load_declarative_file`, `summarize_workspace`, inline numeric literal
 //!    shorthands, named-variable formula rewriting, and strict reference/DAG error reporting.
 
+mod common;
+use common::assert_close;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -41,17 +44,6 @@ fn temp_dir_unique(tag: &str) -> PathBuf {
     dir
 }
 
-fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
-    if actual == expected {
-        return;
-    }
-    assert!(
-        (actual - expected).abs() <= tol,
-        "{label}: actual={actual:.15e}, expected={expected:.15e}, diff={:.3e} > tol={tol:.1e}",
-        (actual - expected).abs()
-    );
-}
-
 fn assert_slice_close(actual: &[f64], expected: &[f64], tol: f64, label: &str) {
     assert_eq!(
         actual.len(),
@@ -61,7 +53,7 @@ fn assert_slice_close(actual: &[f64], expected: &[f64], tol: f64, label: &str) {
         expected.len()
     );
     for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
-        assert_close(a, e, tol, &format!("{label}[{i}]"));
+        assert_close(a, e, tol, 0.0, &format!("{label}[{i}]"));
     }
 }
 
@@ -82,10 +74,18 @@ fn assert_graphs_equivalent(actual: &RooWorkspaceGraph, expected: &RooWorkspaceG
             .unwrap_or_else(|| panic!("{label}: missing variable '{k}'"));
         assert_eq!(av.name, ev.name, "{label}: var {k} name");
         assert_eq!(av.title, ev.title, "{label}: var {k} title");
-        assert_close(av.value, ev.value, 1e-12, &format!("{label}: var {k} value"));
-        assert_close(av.min, ev.min, 1e-12, &format!("{label}: var {k} min"));
-        assert_close(av.max, ev.max, 1e-12, &format!("{label}: var {k} max"));
-        assert_close(av.error, ev.error, 1e-12, &format!("{label}: var {k} error"));
+        assert_close(av.value, ev.value, 1e-12, 0.0, &format!("{label}: var {k} value"));
+        if av.min.is_infinite() || ev.min.is_infinite() {
+            assert_eq!(av.min, ev.min, "{label}: var {k} min");
+        } else {
+            assert_close(av.min, ev.min, 1e-12, 0.0, &format!("{label}: var {k} min"));
+        }
+        if av.max.is_infinite() || ev.max.is_infinite() {
+            assert_eq!(av.max, ev.max, "{label}: var {k} max");
+        } else {
+            assert_close(av.max, ev.max, 1e-12, 0.0, &format!("{label}: var {k} max"));
+        }
+        assert_close(av.error, ev.error, 1e-12, 0.0, &format!("{label}: var {k} error"));
         assert_eq!(av.constant, ev.constant, "{label}: var {k} constant");
         match (&av.bins, &ev.bins) {
             (None, None) => {}
@@ -102,8 +102,16 @@ fn assert_graphs_equivalent(actual: &RooWorkspaceGraph, expected: &RooWorkspaceG
                 }),
             ) => {
                 assert_eq!(an, en, "{label}: var {k} uniform nbins");
-                assert_close(*alo, *elo, 1e-12, &format!("{label}: var {k} uniform lo"));
-                assert_close(*ahi, *ehi, 1e-12, &format!("{label}: var {k} uniform hi"));
+                if alo.is_infinite() || elo.is_infinite() {
+                    assert_eq!(alo, elo, "{label}: var {k} uniform lo");
+                } else {
+                    assert_close(*alo, *elo, 1e-12, 0.0, &format!("{label}: var {k} uniform lo"));
+                }
+                if ahi.is_infinite() || ehi.is_infinite() {
+                    assert_eq!(ahi, ehi, "{label}: var {k} uniform hi");
+                } else {
+                    assert_close(*ahi, *ehi, 1e-12, 0.0, &format!("{label}: var {k} uniform hi"));
+                }
             }
             (Some(RooBinning::Variable { edges: ae }), Some(RooBinning::Variable { edges: ee })) => {
                 assert_slice_close(ae, ee, 1e-12, &format!("{label}: var {k} variable edges"));
@@ -128,7 +136,7 @@ fn assert_graphs_equivalent(actual: &RooWorkspaceGraph, expected: &RooWorkspaceG
             .unwrap_or_else(|| panic!("{label}: missing function '{fname}'"));
         match (af, ef) {
             (RooFuncDef::Const(a), RooFuncDef::Const(e)) => {
-                assert_close(*a, *e, 1e-12, &format!("{label}: func {fname} Const"));
+                assert_close(*a, *e, 1e-12, 0.0, &format!("{label}: func {fname} Const"));
             }
             (
                 RooFuncDef::ProcessNormalization {
@@ -144,17 +152,17 @@ fn assert_graphs_equivalent(actual: &RooWorkspaceGraph, expected: &RooWorkspaceG
                     other_factors: eo,
                 },
             ) => {
-                assert_close(*an, *en, 1e-12, &format!("{label}: func {fname} nominal"));
+                assert_close(*an, *en, 1e-12, 0.0, &format!("{label}: func {fname} nominal"));
                 assert_eq!(asy.len(), esy.len(), "{label}: func {fname} sym len");
                 for ((ap, al), (ep, el)) in asy.iter().zip(esy.iter()) {
                     assert_eq!(ap, ep);
-                    assert_close(*al, *el, 1e-12, &format!("{label}: func {fname} sym {ap}"));
+                    assert_close(*al, *el, 1e-12, 0.0, &format!("{label}: func {fname} sym {ap}"));
                 }
                 assert_eq!(aas.len(), eas.len(), "{label}: func {fname} asym len");
                 for ((ap, alo, ahi), (ep, elo, ehi)) in aas.iter().zip(eas.iter()) {
                     assert_eq!(ap, ep);
-                    assert_close(*alo, *elo, 1e-12, &format!("{label}: func {fname} asym lo {ap}"));
-                    assert_close(*ahi, *ehi, 1e-12, &format!("{label}: func {fname} asym hi {ap}"));
+                    assert_close(*alo, *elo, 1e-12, 0.0, &format!("{label}: func {fname} asym lo {ap}"));
+                    assert_close(*ahi, *ehi, 1e-12, 0.0, &format!("{label}: func {fname} asym hi {ap}"));
                 }
                 assert_eq!(ao, eo, "{label}: func {fname} other_factors");
             }
@@ -189,6 +197,7 @@ fn assert_graphs_equivalent(actual: &RooWorkspaceGraph, expected: &RooWorkspaceG
                 a.value,
                 e.value,
                 1e-12,
+                0.0,
                 &format!("{label}: snapshot '{sname}' {} value", e.name),
             );
             assert_eq!(a.constant, e.constant);
@@ -212,6 +221,7 @@ fn assert_graphs_equivalent(actual: &RooWorkspaceGraph, expected: &RooWorkspaceG
             ads.sum_weights,
             eds.sum_weights,
             1e-11,
+            0.0,
             &format!("{label}: ds {dname} sum_weights"),
         );
         assert_eq!(ads.cat_columns, eds.cat_columns, "{label}: ds {dname} cats");
@@ -250,6 +260,7 @@ fn assert_graphs_equivalent(actual: &RooWorkspaceGraph, expected: &RooWorkspaceG
             adh.sum_entries,
             edh.sum_entries,
             1e-11,
+            0.0,
             &format!("{label}: dh {hname} sum"),
         );
     }
@@ -583,14 +594,14 @@ data = "data_csv"
     assert_eq!(ds_inline.columns, ds_csv.columns);
     assert_eq!(ds_inline.cat_columns, ds_csv.cat_columns);
     assert_eq!(ds_inline.weights, ds_csv.weights);
-    assert_close(ds_csv.sum_weights, 6.0, 1e-12, "csv sum_weights");
+    assert_close(ds_csv.sum_weights, 6.0, 1e-12, 0.0, "csv sum_weights");
 
     // Named-variable formula rewriting produced valid @0/@1 syntax parseable by crate::formula!
     let f = ws_toml.formula("shifted_mh").expect("shifted_mh");
     assert_eq!(f.expression, "@0 + 0.1 * @1");
     assert_eq!(f.dependents, vec!["MH", "jes"]);
     let parsed_expr = formula::parse(&f.expression).expect("formula::parse shifted_mh");
-    assert_close(parsed_expr.eval(&[125.0, 2.0], None).0, 125.2, 1e-12, "shifted_mh eval");
+    assert_close(parsed_expr.eval(&[125.0, 2.0], None).0, 125.2, 1e-12, 0.0, "shifted_mh eval");
 
     // Inline numeric literal shorthand on DCB created Const functions cleanly.
     match ws_toml.pdf("sig_dcb").expect("sig_dcb") {
@@ -637,8 +648,8 @@ data = "data_csv"
             // Evaluate at theta = -0.8 (1 sigma down) vs +1.2 (1 sigma up): both exp(-0.5)!
             let v_down = ast.eval(&[-0.8, 0.0, 0.8, 1.2], None).0;
             let v_up = ast.eval(&[1.2, 0.0, 0.8, 1.2], None).0;
-            assert_close(v_down, (-0.5_f64).exp(), 1e-12, "bifur down");
-            assert_close(v_up, (-0.5_f64).exp(), 1e-12, "bifur up");
+            assert_close(v_down, (-0.5_f64).exp(), 1e-12, 0.0, "bifur down");
+            assert_close(v_up, (-0.5_f64).exp(), 1e-12, 0.0, "bifur up");
         }
         other => panic!("expected GenericPdf jes_Pdf, got {other:?}"),
     }
@@ -649,8 +660,8 @@ data = "data_csv"
         } => {
             assert_eq!(dependents, &vec!["mc_aux".to_string(), "mc_aux_In".to_string()]);
             let ast = formula::parse(expr).expect("parse poisson expr");
-            assert_close(ast.eval(&[25.0, 25.0], None).0, 1.0, 1e-12, "poisson peak");
-            assert_close(ast.eval(&[3.0, 0.0], None).0, (-3.0_f64).exp(), 1e-12, "poisson n=0");
+            assert_close(ast.eval(&[25.0, 25.0], None).0, 1.0, 1e-12, 0.0, "poisson peak");
+            assert_close(ast.eval(&[3.0, 0.0], None).0, (-3.0_f64).exp(), 1e-12, 0.0, "poisson n=0");
         }
         other => panic!("expected GenericPdf mc_aux_Pdf, got {other:?}"),
     }
@@ -991,7 +1002,7 @@ weight_branch = "wgt"
 
     assert_eq!(decl_ds.observables, ref_ds.observables);
     assert_eq!(decl_ds.num_entries, ref_ds.num_entries);
-    assert_close(decl_ds.sum_weights, ref_ds.sum_weights, 1e-12, "ttree sum_weights");
+    assert_close(decl_ds.sum_weights, ref_ds.sum_weights, 1e-12, 0.0, "ttree sum_weights");
     assert_slice_close(&decl_ds.columns[0], &ref_ds.columns[0], 1e-12, "ttree x");
     assert_eq!(decl_ds.cat_columns, ref_ds.cat_columns);
     assert_slice_close(
@@ -1155,7 +1166,7 @@ fn parse_standalone_external_hs3_v02_json_without_misc() {
     assert!(ws.cat("pdf_idx").is_some(), "auto-created MultiPdf category");
     assert_eq!(ws.discrete_params, vec!["pdf_idx"]);
     // Point data updated lumi_obs value to 0.1 and created a 1-entry dataset.
-    assert_close(ws.var("lumi_obs").expect("lumi_obs").value, 0.1, 1e-12, "point value");
+    assert_close(ws.var("lumi_obs").expect("lumi_obs").value, 0.1, 1e-12, 0.0, "point value");
     assert_eq!(ws.dataset("lumi_point").expect("lumi_point").num_entries, 1);
     // Binned data converted errors -> sumw2 = errors^2.
     assert_slice_close(
@@ -1342,6 +1353,7 @@ dependents = ["a", "b"]
         e1.eval(&[100.0, 2.0, 1.5, 3.0], None).0,
         1.5e-3 + 200.0 * 1.5,
         1e-12,
+        0.0,
         "f1 eval",
     );
 

@@ -6,19 +6,27 @@ default:
 
 test:
   script:
-    # Static analysis gate: zero warnings permitted in library and binary targets.
-    - cargo clippy --lib --bins --locked -- -D warnings
+    # Static analysis gate: zero warnings permitted across library, binary, and all integration tests.
+    - cargo clippy --all-targets --locked -- -D warnings
     # Full unit, integration, and doc test suites.
     - cargo test --all-targets --locked
     - cargo test --doc --locked
-    # Explicit v1.0.1 hardening & v1.1.0 / v1.2.0 unification and oracle property-test tiers.
-    - cargo test --locked --test hardening_core --test hardening_discrete --test hardening_parametric --test hardening_inputs --test hardening_cli_plots
-    - cargo test --locked --test v110_likelihood --test v110_quirks_cli --test v110_cms_workspaces --test v110_perf_adjoint --test v110_oracle_tiers
-    - cargo test --locked --test v120_cli_split --test v120_api_facade --test v120_gamma_bb_scans --test v120_hybrid_crn --test v120_cms_pdfs_tail
-    - cargo test --locked --test r2_interop_main --test r2_engine_krylov --test r2_asimov_bnb_pdfs --test r2_frontend_bayes
-    # The plots are an optional feature: the library, the command and the tests build and pass without it.
-    - cargo check --no-default-features --all-targets --locked
-    - cargo test --no-default-features --lib --bins --locked
+    # The plots feature is optional: build and run unit, integration, and doc tests without it.
+    - cargo test --no-default-features --all-targets --locked
+    - cargo test --no-default-features --doc --locked
+    # Verify crate packaging tarball builds cleanly (tests/ excluded from published crate).
+    - cargo package --no-verify --allow-dirty --locked
+    # Syntax-check oracle maintenance shell script.
+    - bash -n scripts/refresh_combine_oracles.sh
+
+# Advisory formatting check: currently allow_failure because of pre-existing formatting diffs
+# across the legacy codebase; remove allow_failure once a dedicated `cargo fmt --all` pass lands.
+fmt:
+  before_script:
+    - rustup component add rustfmt
+  script:
+    - cargo fmt --all -- --check
+  allow_failure: true
 
 # Build the Python abi3 wheel with maturin and run its unittest suite.
 python:
@@ -30,3 +38,4 @@ python:
     - maturin build --release --locked --out bindings/python/dist -m bindings/python/Cargo.toml
     - pip install --quiet bindings/python/dist/*.whl
     - python3 -m unittest discover -v bindings/python/tests
+    - python3 -m py_compile references/validate_datacards/run_vd.py references/stats_oracle.py references/small_card_oracle.py

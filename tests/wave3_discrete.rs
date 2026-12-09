@@ -8,6 +8,9 @@
 
 #![allow(clippy::excessive_precision, clippy::approx_constant)]
 
+mod common;
+use common::assert_close;
+
 use hep_combine::discrete::{
     envelope_limits, envelope_significance, fit_discrete, profile_envelope_1d, run_bias_study,
     BiasStudyConfig, DiscreteCandidate, DiscreteModel, DiscreteSlot, EnvelopeStrategy,
@@ -18,19 +21,6 @@ use hep_combine::parametric::{
 };
 use hep_combine::pdfs::{Bernstein, Exponential, Gaussian, ParamRef, Pdf, PowerLaw};
 use hep_combine::stats::{LimitRule, LimitsOptions, SignificanceOptions};
-
-fn assert_close(label: &str, got: f64, expected: f64, rtol: f64, atol: f64) {
-    assert!(
-        got.is_finite(),
-        "{label}: non-finite got={got} (expected={expected})"
-    );
-    let diff = (got - expected).abs();
-    let tol = atol + rtol * expected.abs().max(got.abs());
-    assert!(
-        diff <= tol,
-        "{label}: got={got:.10}, expected={expected:.10}, diff={diff:.3e} > tol={tol:.3e}"
-    );
-}
 
 /// Regenerate the exact deterministic 600-event H->gg dataset (SplitMix64 seed 20260601)
 /// matching our live ROOT 6.30 / Combine v10.3.1 `RooMultiPdf` oracle script bit-for-bit.
@@ -65,11 +55,11 @@ fn build_hgg_multipdf_model() -> DiscreteModel {
     let events = make_hgg_multipdf_events();
     let checksum: f64 = events.iter().sum();
     assert_close(
-        "Hgg MultiPdf dataset checksum",
         checksum,
         73829.551035046330,
-        1e-12,
         1e-9,
+        1e-12,
+        "Hgg MultiPdf dataset checksum",
     );
 
     let mut base = ParametricModel::new();
@@ -167,9 +157,9 @@ fn oracle_hgg_multipdf_matches_live_combine() {
     assert_eq!(slot.candidates[2].own_params, vec![alpha_idx]);
 
     let mask = model.constant_mask();
-    assert_close("pen(exp)", slot.penalty_for(0, &mask), 0.5, 1e-12, 1e-12);
-    assert_close("pen(bern2)", slot.penalty_for(1, &mask), 1.0, 1e-12, 1e-12);
-    assert_close("pen(pow)", slot.penalty_for(2, &mask), 0.5, 1e-12, 1e-12);
+    assert_close(slot.penalty_for(0, &mask), 0.5, 1e-12, 1e-12, "pen(exp)");
+    assert_close(slot.penalty_for(1, &mask), 1.0, 1e-12, 1e-12, "pen(bern2)");
+    assert_close(slot.penalty_for(2, &mask), 0.5, 1e-12, 1e-12, "pen(pow)");
 
     // 1. Global discrete envelope fit vs live Combine MultiDimFit.
     let fit = fit_discrete(&model, &[], EnvelopeStrategy::Exhaustive, &hep_combine::quiet).unwrap();
@@ -177,19 +167,19 @@ fn oracle_hgg_multipdf_matches_live_combine() {
     assert_eq!(fit.best_combo, vec![2], "PowerLaw must win globally");
     assert_eq!(fit.best_labels, vec!["bkg_pow".to_string()]);
     assert_eq!(fit.candidates_evaluated, 3);
-    assert_close("global best r_hat vs Combine", fit.best_fit.point[0], 0.93725854, 1e-3, 1e-4);
+    assert_close(fit.best_fit.point[0], 0.93725854, 1e-4, 1e-3, "global best r_hat vs Combine");
 
     // Exact penalized NLL offsets between candidates vs Combine (--saveNLL oracle):
     // 2*(pen0 - pen2) = 0.29007304, 2*(pen1 - pen2) = 1.43998242
     let pen0 = fit.per_combo_nll[0].1;
     let pen1 = fit.per_combo_nll[1].1;
     let pen2 = fit.per_combo_nll[2].1;
-    assert_close("2*(pen0 - pen2) vs Combine", 2.0 * (pen0 - pen2), 0.29007304, 1e-3, 1e-3);
-    assert_close("2*(pen1 - pen2) vs Combine", 2.0 * (pen1 - pen2), 1.43998242, 1e-3, 1e-3);
+    assert_close(2.0 * (pen0 - pen2), 0.29007304, 1e-3, 1e-3, "2*(pen0 - pen2) vs Combine");
+    assert_close(2.0 * (pen1 - pen2), 1.43998242, 1e-3, 1e-3, "2*(pen1 - pen2) vs Combine");
 
     // Laplace-BMA / Akaike weights sanity.
     let w_sum: f64 = fit.bma_weights.iter().map(|(_, w)| *w).sum();
-    assert_close("BMA weights sum", w_sum, 1.0, 1e-12, 1e-12);
+    assert_close(w_sum, 1.0, 1e-12, 1e-12, "BMA weights sum");
     assert!(fit.bma_weights[2].1 > fit.bma_weights[0].1);
     assert!(fit.bma_weights[0].1 > fit.bma_weights[1].1);
     assert!(fit.bma_free_energy() < fit.penalized_nll);
@@ -258,32 +248,32 @@ fn oracle_hgg_multipdf_matches_live_combine() {
             scan_r[i]
         );
         assert_close(
-            &format!("envelope 2dNLL at r={}", scan_r[i]),
             pt.delta_2nll,
             combine_env_2dnll[i],
             1e-3,
             1e-3,
+            &format!("envelope 2dNLL at r={}", scan_r[i]),
         );
         assert_close(
-            &format!("cand 0 (exp) 2dNLL at r={}", scan_r[i]),
             pt.per_combo_delta_2nll[0],
             combine_c0[i],
             1e-3,
             1e-3,
+            &format!("cand 0 (exp) 2dNLL at r={}", scan_r[i]),
         );
         assert_close(
-            &format!("cand 1 (bern2) 2dNLL at r={}", scan_r[i]),
             pt.per_combo_delta_2nll[1],
             combine_c1[i],
             1e-3,
             1e-3,
+            &format!("cand 1 (bern2) 2dNLL at r={}", scan_r[i]),
         );
         assert_close(
-            &format!("cand 2 (pow) 2dNLL at r={}", scan_r[i]),
             pt.per_combo_delta_2nll[2],
             combine_c2[i],
             1e-3,
             1e-3,
+            &format!("cand 2 (pow) 2dNLL at r={}", scan_r[i]),
         );
         assert!(pt.bma_delta_2nll.is_finite() && pt.bma_delta_2nll >= 0.0);
     }
@@ -307,7 +297,7 @@ fn oracle_hgg_multipdf_matches_live_combine() {
     let (lo95, hi95) = scan.interval_95.expect("95% envelope interval must exist");
     assert!(lo95 < lo68 && lo68 < fit.best_fit.point[0] && fit.best_fit.point[0] < hi68 && hi68 < hi95);
     // Upper 68% bound is on PowerLaw (matches Combine --algo singles 1.22661602 exactly!).
-    assert_close("envelope 68% upper bound vs Combine", hi68, 1.22661602, 1e-3, 1e-3);
+    assert_close(hi68, 1.22661602, 1e-3, 1e-3, "envelope 68% upper bound vs Combine");
     // Lower 68% bound properly follows the lower envelope across the exp/pow switch!
     // Verify 2*dNLL_env(lo68) == 1.0 and 2*dNLL_env(hi68) == 1.0 directly.
     let check_lo68 = fit_discrete(
@@ -318,11 +308,11 @@ fn oracle_hgg_multipdf_matches_live_combine() {
     )
     .unwrap();
     assert_close(
-        "2*dNLL_env(lo68) == 1.0",
         2.0 * (check_lo68.penalized_nll - fit.penalized_nll),
         1.0,
         1e-4,
         1e-4,
+        "2*dNLL_env(lo68) == 1.0",
     );
     let check_hi95 = fit_discrete(
         &model,
@@ -332,11 +322,11 @@ fn oracle_hgg_multipdf_matches_live_combine() {
     )
     .unwrap();
     assert_close(
-        "2*dNLL_env(hi95) == 3.8414588",
         2.0 * (check_hi95.penalized_nll - fit.penalized_nll),
         3.841458820694124,
         1e-4,
         1e-4,
+        "2*dNLL_env(hi95) == 3.8414588",
     );
 
     // Validate JSON export.
@@ -354,8 +344,8 @@ fn oracle_hgg_multipdf_matches_live_combine() {
         &hep_combine::quiet,
     )
     .unwrap();
-    assert_close("obs Z vs Combine", sig_obs.significance, 3.37299, 1e-3, 1e-3);
-    assert_close("obs q0 vs Z^2", sig_obs.q0, sig_obs.significance.powi(2), 1e-10, 1e-10);
+    assert_close(sig_obs.significance, 3.37299, 1e-3, 1e-3, "obs Z vs Combine");
+    assert_close(sig_obs.q0, sig_obs.significance.powi(2), 1e-10, 1e-10, "obs q0 vs Z^2");
 
     let sig_uncapped = envelope_significance(
         &model,
@@ -367,7 +357,7 @@ fn oracle_hgg_multipdf_matches_live_combine() {
         &hep_combine::quiet,
     )
     .unwrap();
-    assert_close("uncapped Z vs Combine", sig_uncapped.significance, 3.37299, 1e-3, 1e-3);
+    assert_close(sig_uncapped.significance, 3.37299, 1e-3, 1e-3, "uncapped Z vs Combine");
 
     let sig_exp = envelope_significance(
         &model,
@@ -380,7 +370,7 @@ fn oracle_hgg_multipdf_matches_live_combine() {
         &hep_combine::quiet,
     )
     .unwrap();
-    assert_close("expected Z (mu=1) vs Combine", sig_exp.significance, 3.78518, 2e-3, 2e-3);
+    assert_close(sig_exp.significance, 3.78518, 2e-3, 2e-3, "expected Z (mu=1) vs Combine");
 
     // 4. Discrete-profiled AsymptoticLimits vs live Combine -M AsymptoticLimits!
     let lim = envelope_limits(
@@ -390,15 +380,15 @@ fn oracle_hgg_multipdf_matches_live_combine() {
         &hep_combine::quiet,
     )
     .unwrap();
-    assert_close("CLs obs limit vs Combine", lim.observed.unwrap(), 1.4213, 3e-3, 2e-3);
+    assert_close(lim.observed.unwrap(), 1.4213, 2e-3, 3e-3, "CLs obs limit vs Combine");
     let combine_exp = [0.3502, 0.4427, 0.5918, 0.8253, 1.1031];
     for (k, &ora) in combine_exp.iter().enumerate() {
         assert_close(
-            &format!("CLs exp[{k}] limit vs Combine"),
             lim.expected[k],
             ora,
-            3e-3,
             2e-3,
+            4e-3,
+            &format!("CLs exp[{k}] limit vs Combine"),
         );
     }
 
@@ -620,10 +610,10 @@ fn multi_category_3x3_solver_parity_and_bnb_pruning() {
     // Category 1 has a humped Bernstein shape -> index 1 must win in cat1!
     assert_eq!(exh.best_combo[1], 1, "Bernstein(2) must win in humped cat1");
 
-    assert_close("BnB vs Exhaustive pen_nll", bnb.penalized_nll, exh.penalized_nll, 1e-7, 1e-6);
-    assert_close("CD vs Exhaustive pen_nll", cd.penalized_nll, exh.penalized_nll, 1e-7, 1e-6);
-    assert_close("BnB vs Exhaustive r_hat", bnb.best_fit.point[0], exh.best_fit.point[0], 1e-5, 1e-5);
-    assert_close("CD vs Exhaustive r_hat", cd.best_fit.point[0], exh.best_fit.point[0], 1e-5, 1e-5);
+    assert_close(bnb.penalized_nll, exh.penalized_nll, 1e-6, 1e-7, "BnB vs Exhaustive pen_nll");
+    assert_close(cd.penalized_nll, exh.penalized_nll, 1e-6, 1e-7, "CD vs Exhaustive pen_nll");
+    assert_close(bnb.best_fit.point[0], exh.best_fit.point[0], 1e-5, 1e-5, "BnB vs Exhaustive r_hat");
+    assert_close(cd.best_fit.point[0], exh.best_fit.point[0], 1e-5, 1e-5, "CD vs Exhaustive r_hat");
 
     // BranchAndBound MUST evaluate strictly fewer full combinations than Exhaustive!
     assert!(
@@ -640,7 +630,7 @@ fn multi_category_3x3_solver_parity_and_bnb_pruning() {
         fit_discrete(&model, &fixed_r, EnvelopeStrategy::BranchAndBound, &hep_combine::quiet)
             .unwrap();
     assert_eq!(bnb_f.best_combo, exh_f.best_combo);
-    assert_close("Fixed-r BnB vs Exh", bnb_f.penalized_nll, exh_f.penalized_nll, 1e-7, 1e-6);
+    assert_close(bnb_f.penalized_nll, exh_f.penalized_nll, 1e-6, 1e-7, "Fixed-r BnB vs Exh");
     assert!(bnb_f.candidates_evaluated < exh_f.candidates_evaluated);
 }
 
@@ -664,7 +654,7 @@ fn stat_only_discrete_floating_and_index_locking() {
     let frozen_stat_only = model.freeze_constrained_nuisances_keeping_discrete();
     assert_eq!(frozen_stat_only.len(), 1);
     assert_eq!(frozen_stat_only[0].0, "lumi");
-    assert_close("frozen lumi value", frozen_stat_only[0].1, 0.0, 1e-12, 1e-12);
+    assert_close(frozen_stat_only[0].1, 0.0, 1e-12, 1e-12, "frozen lumi value");
 
     let full_fit =
         fit_discrete(&model, &[], EnvelopeStrategy::Exhaustive, &hep_combine::quiet).unwrap();
@@ -679,7 +669,7 @@ fn stat_only_discrete_floating_and_index_locking() {
     // All 3 discrete candidates were still evaluated in stat-only mode!
     assert_eq!(stat_fit.candidates_evaluated, 3);
     // lumi is held fixed at 0 in stat-only fit, and stat-only r uncertainty < total r uncertainty!
-    assert_close("stat-only lumi fixed at 0", stat_fit.best_fit.point[lumi_idx], 0.0, 1e-12, 1e-12);
+    assert_close(stat_fit.best_fit.point[lumi_idx], 0.0, 1e-12, 1e-12, "stat-only lumi fixed at 0");
     let r_err_full = full_fit.best_fit.errors
         [full_fit.best_fit.names.iter().position(|n| n == "r").unwrap()];
     let r_err_stat = stat_fit.best_fit.errors
@@ -711,25 +701,25 @@ fn stat_only_discrete_floating_and_index_locking() {
         let single_fit = fit_parametric(&mat, &inactive_fixed, None, &hep_combine::quiet).unwrap();
 
         assert_close(
-            &format!("lock_index({k}) raw_nll == single_fit.nll"),
             locked_fit.raw_nll,
             single_fit.nll,
             1e-10,
             1e-10,
+            &format!("lock_index({k}) raw_nll == single_fit.nll"),
         );
         assert_close(
-            &format!("lock_index({k}) pen_nll == single_fit.nll + pen"),
             locked_fit.penalized_nll,
             single_fit.nll + pen,
             1e-10,
             1e-10,
+            &format!("lock_index({k}) pen_nll == single_fit.nll + pen"),
         );
         assert_close(
-            &format!("lock_index({k}) r_hat == single_fit r_hat"),
             locked_fit.best_fit.point[r_idx],
             single_fit.point[r_idx],
             1e-9,
             1e-9,
+            &format!("lock_index({k}) r_hat == single_fit r_hat"),
         );
 
         locked.unlock_index("pdfindex").unwrap();

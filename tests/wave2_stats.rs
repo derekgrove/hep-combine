@@ -8,6 +8,9 @@
 //! (`--signalStrengthForExpected` / `IR-03` / `IR-04` / `IR-06` / `IR-08`) equations so all tests
 //! run deterministically offline.
 
+mod common;
+use common::assert_close;
+
 use hep_combine::datacard;
 use hep_combine::fit::{fit, hessian, hessian_fg};
 use hep_combine::impacts::{impacts, profile_interval};
@@ -93,15 +96,6 @@ jes    lnN   0.92/1.12 0.95/1.06 1.08 0.97/1.04
     )
 }
 
-fn assert_close(label: &str, actual: f64, expected: f64, abs_tol: f64, rel_tol: f64) {
-    let diff = (actual - expected).abs();
-    let bound = abs_tol.max(rel_tol * expected.abs());
-    assert!(
-        diff <= bound,
-        "{label}: actual={actual:.8}, expected={expected:.8}, diff={diff:.3e} > tol={bound:.3e}"
-    );
-}
-
 // =========================================================================
 // 1. Negative & Unbounded POI Helpers + Safe Negative-Yield Domain Protection
 // =========================================================================
@@ -168,7 +162,7 @@ unc lnN 1.1 1.1 1.1 1.1
             up[k] += h;
             dn[k] -= h;
             let fd = (m.nll(&up) - m.nll(&dn)) / (2.0 * h);
-            assert_close(&format!("grad[{k}] at r={r_val}"), grad[k], fd, 1e-5, 1e-5);
+            assert_close(grad[k], fd, 1e-5, 1e-5, &format!("grad[{k}] at r={r_val}"));
         }
     }
 
@@ -180,7 +174,7 @@ unc lnN 1.1 1.1 1.1 1.1
     // Fit converges cleanly to r = -2.0 (where nu_2 = 20 + 5*(-2) = 10 == n_2, nu_1 clamped at 0, unc = 0)!
     let res = fit(&m, &[], None, &quiet).unwrap();
     assert!(res.converged, "fit should converge: {}", res.message);
-    assert_close("zb best r", res.point[1], -2.0, 1e-5, 1e-5);
+    assert_close(res.point[1], -2.0, 1e-5, 1e-5, "zb best r");
     assert!(res.errors.iter().all(|e| e.is_finite() && *e > 0.0));
 
     // Now a 2-bin card where bin b1 has n_1 = 5 > 0, s=10, b=5 (hard domain wall at r = -0.5)
@@ -210,7 +204,7 @@ unc lnN 1.1 1.1 1.1 1.1
     // Also test infeasible starting point (r = -4.0 where nu_1 < 0): fit_with rescues via feasible POI fallback.
     let res_rescue = fit(&m_wall, &[], Some(&[0.0, -4.0]), &quiet).unwrap();
     assert!(res_rescue.converged, "rescued fit failed: {}", res_rescue.message);
-    assert_close("rescued r", res_rescue.point[1], res_wall.point[1], 1e-5, 1e-5);
+    assert_close(res_rescue.point[1], res_wall.point[1], 1e-5, 1e-5, "rescued r");
 }
 
 #[test]
@@ -235,16 +229,16 @@ rate 10 5
 
     let res = fit(&m, &[], None, &quiet).unwrap();
     assert!(res.converged, "near-wall fit failed: {}", res.message);
-    assert_close("near-wall r_hat", res.point[0], -0.499999, 1e-8, 1e-8);
+    assert_close(res.point[0], -0.499999, 1e-8, 1e-8, "near-wall r_hat");
     assert!(res.errors[0].is_finite() && res.errors[0] > 0.0);
     // Analytic second derivative of NLL = (5 + 10r) - n*ln(5 + 10r) at 5 + 10r = n is 100 / n = 1e7 -> sigma = 1/sqrt(1e7) = sqrt(1e-5)/10
     let exact_err = 1e-5_f64.sqrt() / 10.0;
-    assert_close("near-wall sigma", res.errors[0], exact_err, 1e-7, 1e-3);
+    assert_close(res.errors[0], exact_err, 1e-7, 1e-3, "near-wall sigma");
 
     // Direct hessian_fg near the wall
     let h = hessian_fg(&|p| m.nll_and_grad(p), &res.point, 1e-5, Some(&m.bounds));
     assert!(h.iter().all(|v| v.is_finite()));
-    assert_close("near-wall H_rr", h[(0, 0)], 100.0 / 1e-5, 1.0, 1e-3);
+    assert_close(h[(0, 0)], 100.0 / 1e-5, 1.0, 1e-3, "near-wall H_rr");
 
     // Direct public hessian with a synthetic gradient that returns NaN below x = -0.5
     let synth_grad = |x: &[f64]| -> Vec<f64> {
@@ -256,9 +250,9 @@ rate 10 5
     };
     let h_synth = hessian(&synth_grad, &[-0.499999, 0.3], 1e-5, None);
     assert!(h_synth.iter().all(|v| v.is_finite()), "synthetic H={h_synth:?}");
-    assert_close("H00", h_synth[(0, 0)], 4.0, 1e-4, 1e-4);
-    assert_close("H01", h_synth[(0, 1)], 2.0, 1e-4, 1e-4);
-    assert_close("H11", h_synth[(1, 1)], 6.0, 1e-4, 1e-4);
+    assert_close(h_synth[(0, 0)], 4.0, 1e-4, 1e-4, "H00");
+    assert_close(h_synth[(0, 1)], 2.0, 1e-4, 1e-4, "H01");
+    assert_close(h_synth[(1, 1)], 6.0, 1e-4, 1e-4, "H11");
 }
 
 #[test]
@@ -279,7 +273,7 @@ fn bb_profile_negative_r_and_zero_discriminant_edge() {
         up[k] += h;
         dn[k] -= h;
         let fd = (m_neg.nll(&up) - m_neg.nll(&dn)) / (2.0 * h);
-        assert_close(&format!("mcstats negative-V_B grad[{k}]"), grad_pin[k], fd, 1e-5, 1e-5);
+        assert_close(grad_pin[k], fd, 1e-5, 1e-5, &format!("mcstats negative-V_B grad[{k}]"));
     }
     // With positive observations in both bins where bin A is high (pulling norm ~ 2) and bin B is low
     // (0.2 < norm * 0.5), BB-lite negative-r fit converges cleanly to r_hat < 0!
@@ -311,29 +305,29 @@ fn negative_r_fits_and_impacts_match_combine_oracle() {
     let m_def = card_deficit().with_poi_bounds(-5.0, 5.0);
     let f_def = fit(&m_def, &[], None, &quiet).unwrap();
     assert!(f_def.converged);
-    assert_close("def r_hat", f_def.point[1], -1.6, 1e-5, 1e-5);
+    assert_close(f_def.point[1], -1.6, 1e-5, 1e-5, "def r_hat");
     let [lo, best, hi] = profile_interval(&m_def, "r", &f_def, 0.5).unwrap();
-    assert_close("def best", best, -1.6, 1e-5, 1e-5);
-    assert_close("def err_lo", best - lo, 0.652363, 2e-3, 2e-3);
-    assert_close("def err_hi", hi - best, 0.814344, 2e-3, 2e-3);
+    assert_close(best, -1.6, 1e-5, 1e-5, "def best");
+    assert_close(best - lo, 0.652363, 2e-3, 2e-3, "def err_lo");
+    assert_close(hi - best, 0.814344, 2e-3, 2e-3, "def err_hi");
 
     // Multi-bin deficit: Combine FitDiagnostics --rMin -5 --cminDefaultMinimizerTolerance 1e-4 gives:
     //   Best fit r: -1.15552  -0.5004/+0.595944  (68% CL)
     let m_mb = card_multibin_deficit().with_poi_bounds(-5.0, 5.0);
     let f_mb = fit(&m_mb, &[], None, &quiet).unwrap();
     assert!(f_mb.converged);
-    assert_close("mb r_hat", f_mb.point[m_mb.primary_poi()], -1.15552, 2e-4, 2e-4);
+    assert_close(f_mb.point[m_mb.primary_poi()], -1.15552, 2e-4, 2e-4, "mb r_hat");
     let [mb_lo, mb_best, mb_hi] = profile_interval(&m_mb, "r", &f_mb, 0.5).unwrap();
-    assert_close("mb err_lo", mb_best - mb_lo, 0.5004, 2e-3, 2e-3);
-    assert_close("mb err_hi", mb_hi - mb_best, 0.595944, 2e-3, 2e-3);
+    assert_close(mb_best - mb_lo, 0.5004, 2e-3, 2e-3, "mb err_lo");
+    assert_close(mb_hi - mb_best, 0.595944, 2e-3, 2e-3, "mb err_hi");
 
     // impacts() with explicit r_min = -5.0 AND preserving model's existing negative bound when r_min = 0.0
     let imp_arg = impacts(&card_multibin_deficit(), -5.0, &[], None, &quiet).unwrap();
     let imp_model = impacts(&m_mb, 0.0, &[], None, &quiet).unwrap();
-    assert_close("imp r_hat", imp_arg.poi_fit[1], -1.15552, 2e-4, 2e-4);
-    assert_close("imp r_lo", imp_arg.poi_fit[0], mb_lo, 1e-4, 1e-4);
-    assert_close("imp r_hi", imp_arg.poi_fit[2], mb_hi, 1e-4, 1e-4);
-    assert_close("imp model-bound preserves negative r_hat", imp_model.poi_fit[1], imp_arg.poi_fit[1], 1e-6, 1e-6);
+    assert_close(imp_arg.poi_fit[1], -1.15552, 2e-4, 2e-4, "imp r_hat");
+    assert_close(imp_arg.poi_fit[0], mb_lo, 1e-4, 1e-4, "imp r_lo");
+    assert_close(imp_arg.poi_fit[2], mb_hi, 1e-4, 1e-4, "imp r_hi");
+    assert_close(imp_model.poi_fit[1], imp_arg.poi_fit[1], 1e-6, 1e-6, "imp model-bound preserves negative r_hat");
     assert!(imp_arg.poi_fit[0] < imp_arg.poi_fit[1] && imp_arg.poi_fit[1] < imp_arg.poi_fit[2]);
     assert!(imp_arg.poi_fit[2] < 0.0);
     assert_eq!(imp_arg.params.len(), 2);
@@ -407,11 +401,11 @@ fn significance_capped_uncapped_pvalue_and_null_signal_match_combine_oracle() {
         &quiet,
     )
     .unwrap();
-    assert_close("def uncapped Z", s_def_auto.significance, -1.80185, 1e-4, 1e-4);
-    assert_close("def uncapped p", s_def_auto.pvalue, 0.964216, 1e-4, 1e-4);
-    assert_close("def uncapped p == norm_sf(Z)", s_def_auto.pvalue, norm_sf(s_def_auto.significance), 1e-12, 1e-12);
-    assert_close("def uncapped q0", s_def_auto.q0, -s_def_auto.significance.powi(2), 1e-10, 1e-10);
-    assert_close("def uncapped best_r", s_def_auto.best_r, -1.6, 1e-5, 1e-5);
+    assert_close(s_def_auto.significance, -1.80185, 1e-4, 1e-4, "def uncapped Z");
+    assert_close(s_def_auto.pvalue, 0.964216, 1e-4, 1e-4, "def uncapped p");
+    assert_close(s_def_auto.pvalue, norm_sf(s_def_auto.significance), 1e-12, 1e-12, "def uncapped p == norm_sf(Z)");
+    assert_close(s_def_auto.q0, -s_def_auto.significance.powi(2), 1e-10, 1e-10, "def uncapped q0");
+    assert_close(s_def_auto.best_r, -1.6, 1e-5, 1e-5, "def uncapped best_r");
     assert!(s_def_auto.uncapped);
     assert_eq!(s_def_auto.null_signal, 0.0);
     let js = s_def_auto.to_json();
@@ -429,7 +423,7 @@ fn significance_capped_uncapped_pvalue_and_null_signal_match_combine_oracle() {
         &quiet,
     )
     .unwrap();
-    assert_close("def explicit rMin Z", s_def_explicit.significance, s_def_auto.significance, 1e-9, 1e-9);
+    assert_close(s_def_explicit.significance, s_def_auto.significance, 1e-9, 1e-9, "def explicit rMin Z");
     let s_def_clamped = significance_with(
         &def.with_poi_bounds(-0.5, 5.0),
         &SignificanceOptions {
@@ -439,7 +433,7 @@ fn significance_capped_uncapped_pvalue_and_null_signal_match_combine_oracle() {
         &quiet,
     )
     .unwrap();
-    assert_close("def clamped best_r", s_def_clamped.best_r, -0.5, 1e-6, 1e-6);
+    assert_close(s_def_clamped.best_r, -0.5, 1e-6, 1e-6, "def clamped best_r");
     assert!(s_def_clamped.significance < 0.0 && s_def_clamped.significance > s_def_auto.significance);
 
     // --signalForSignificance on 1-bin deficit (Combine --usePLC oracle):
@@ -455,7 +449,7 @@ fn significance_capped_uncapped_pvalue_and_null_signal_match_combine_oracle() {
         &quiet,
     )
     .unwrap();
-    assert_close("def mu0=0.5 Z", s_def_mu05.significance, -2.25348, 1e-4, 1e-4);
+    assert_close(s_def_mu05.significance, -2.25348, 1e-4, 1e-4, "def mu0=0.5 Z");
     assert_eq!(s_def_mu05.null_signal, 0.5);
 
     let s_def_mum2 = significance_with(
@@ -468,7 +462,7 @@ fn significance_capped_uncapped_pvalue_and_null_signal_match_combine_oracle() {
         &quiet,
     )
     .unwrap();
-    assert_close("def mu0=-2.0 Z", s_def_mum2.significance, 0.585169, 1e-4, 1e-4);
+    assert_close(s_def_mum2.significance, 0.585169, 1e-4, 1e-4, "def mu0=-2.0 Z");
     assert!(s_def_mum2.pvalue < 0.5);
 
     // --signalForSignificance on 1-bin excess (Combine --usePLC oracle: mu0 = 0.5 -> Z = +0.470038)
@@ -482,7 +476,7 @@ fn significance_capped_uncapped_pvalue_and_null_signal_match_combine_oracle() {
         &quiet,
     )
     .unwrap();
-    assert_close("exc mu0=0.5 Z", s_exc_mu05.significance, 0.470038, 1e-4, 1e-4);
+    assert_close(s_exc_mu05.significance, 0.470038, 1e-4, 1e-4, "exc mu0=0.5 Z");
 
     // Multi-bin deficit Combine oracle:
     //   capped:                     Z = 0
@@ -503,8 +497,8 @@ fn significance_capped_uncapped_pvalue_and_null_signal_match_combine_oracle() {
         &quiet,
     )
     .unwrap();
-    assert_close("mb uncapped Z", mb_unc.significance, -1.80716, 1e-4, 1e-4);
-    assert_close("mb uncapped p", mb_unc.pvalue, 0.964631, 1e-4, 1e-4);
+    assert_close(mb_unc.significance, -1.80716, 1e-4, 1e-4, "mb uncapped Z");
+    assert_close(mb_unc.pvalue, 0.964631, 1e-4, 1e-4, "mb uncapped p");
 
     let mb_mu05 = significance_with(
         &mb,
@@ -516,7 +510,7 @@ fn significance_capped_uncapped_pvalue_and_null_signal_match_combine_oracle() {
         &quiet,
     )
     .unwrap();
-    assert_close("mb mu0=0.5 Z", mb_mu05.significance, -2.44658, 1e-4, 1e-4);
+    assert_close(mb_mu05.significance, -2.44658, 1e-4, 1e-4, "mb mu0=0.5 Z");
 
     let mb_mum2 = significance_with(
         &mb,
@@ -528,7 +522,7 @@ fn significance_capped_uncapped_pvalue_and_null_signal_match_combine_oracle() {
         &quiet,
     )
     .unwrap();
-    assert_close("mb mu0=-2.0 Z", mb_mum2.significance, 1.80734, 1e-4, 1e-4);
+    assert_close(mb_mum2.significance, 1.80734, 1e-4, 1e-4, "mb mu0=-2.0 Z");
 
     let mb_exp = significance_with(
         &mb,
@@ -540,7 +534,7 @@ fn significance_capped_uncapped_pvalue_and_null_signal_match_combine_oracle() {
         &quiet,
     )
     .unwrap();
-    assert_close("mb expected Z(1.5)", mb_exp.significance, 1.99303, 1e-4, 1e-4);
+    assert_close(mb_exp.significance, 1.99303, 1e-4, 1e-4, "mb expected Z(1.5)");
 
     // Invalid option checks
     assert!(significance_with(
@@ -584,13 +578,13 @@ fn asymptotic_limits_qtilde0_matches_combine_oracle() {
         &quiet,
     )
     .unwrap();
-    assert_close("def qtilde=1 obs", l1.observed.unwrap(), 1.2960, 5e-4, 5e-4);
-    assert_close("def qtilde=0 obs", l0.observed.unwrap(), 1.2558, 5e-4, 5e-4);
+    assert_close(l1.observed.unwrap(), 1.2960, 5e-4, 5e-4, "def qtilde=1 obs");
+    assert_close(l0.observed.unwrap(), 1.2558, 5e-4, 5e-4, "def qtilde=0 obs");
     assert!(l0.observed.unwrap() < l1.observed.unwrap());
     let def_exp_oracle = [1.1732, 1.6128, 2.3519, 3.5077, 5.0642];
     for (i, &want) in def_exp_oracle.iter().enumerate() {
-        assert_close(&format!("def qtilde=1 exp[{i}]"), l1.expected[i], want, 5e-4, 5e-4);
-        assert_close(&format!("def qtilde=0 exp[{i}]"), l0.expected[i], l1.expected[i], 1e-7, 1e-7);
+        assert_close(l1.expected[i], want, 5e-4, 5e-4, &format!("def qtilde=1 exp[{i}]"));
+        assert_close(l0.expected[i], l1.expected[i], 1e-7, 1e-7, &format!("def qtilde=0 exp[{i}]"));
     }
 
     // Multi-bin deficit: Combine high-precision oracle:
@@ -607,12 +601,12 @@ fn asymptotic_limits_qtilde0_matches_combine_oracle() {
         &quiet,
     )
     .unwrap();
-    assert_close("mb qtilde=1 obs", mb1.observed.unwrap(), 0.8962, 5e-4, 5e-4);
-    assert_close("mb qtilde=0 obs", mb0.observed.unwrap(), 0.8802, 5e-4, 5e-4);
+    assert_close(mb1.observed.unwrap(), 0.8962, 5e-4, 5e-4, "mb qtilde=1 obs");
+    assert_close(mb0.observed.unwrap(), 0.8802, 5e-4, 5e-4, "mb qtilde=0 obs");
     let mb_exp_oracle = [0.8312, 1.1373, 1.6466, 2.4324, 3.4762];
     for (i, &want) in mb_exp_oracle.iter().enumerate() {
-        assert_close(&format!("mb qtilde=1 exp[{i}]"), mb1.expected[i], want, 5e-4, 5e-4);
-        assert_close(&format!("mb qtilde=0 exp[{i}]"), mb0.expected[i], mb1.expected[i], 1e-7, 1e-7);
+        assert_close(mb1.expected[i], want, 5e-4, 5e-4, &format!("mb qtilde=1 exp[{i}]"));
+        assert_close(mb0.expected[i], mb1.expected[i], 1e-7, 1e-7, &format!("mb qtilde=0 exp[{i}]"));
     }
 
     // On an excess (r_hat > 0), qtilde=0 and qtilde=1 agree identically!
@@ -627,8 +621,8 @@ fn asymptotic_limits_qtilde0_matches_combine_oracle() {
         &quiet,
     )
     .unwrap();
-    assert_close("exc qtilde=1 obs", e1.observed.unwrap(), 3.2397, 2e-3, 2e-3);
-    assert_close("exc qtilde=0 vs qtilde=1", e0.observed.unwrap(), e1.observed.unwrap(), 1e-7, 1e-7);
+    assert_close(e1.observed.unwrap(), 3.2397, 2e-3, 2e-3, "exc qtilde=1 obs");
+    assert_close(e0.observed.unwrap(), e1.observed.unwrap(), 1e-7, 1e-7, "exc qtilde=0 vs qtilde=1");
 }
 
 #[test]
@@ -647,10 +641,10 @@ fn asymptotic_limits_rule_pmu_and_run_modes_match_combine_oracle() {
         &quiet,
     )
     .unwrap();
-    assert_close("exc Pmu obs", exc_pmu.observed.unwrap(), 3.1000, 5e-4, 5e-4);
+    assert_close(exc_pmu.observed.unwrap(), 3.1000, 5e-4, 5e-4, "exc Pmu obs");
     assert_eq!(exc_pmu.expected[0], 0.0, "native Pmu exp-2 must be 0.0 when s_q < 0");
     for (i, &w) in [0.6603, 1.8282, 3.2108, 4.7863].iter().enumerate() {
-        assert_close(&format!("exc Pmu exp[{}]", i + 1), exc_pmu.expected[i + 1], w, 5e-4, 5e-4);
+        assert_close(exc_pmu.expected[i + 1], w, 5e-4, 5e-4, &format!("exc Pmu exp[{}]", i + 1));
     }
     let exc_pmu_legacy = limits_with(
         &exc,
@@ -663,7 +657,7 @@ fn asymptotic_limits_rule_pmu_and_run_modes_match_combine_oracle() {
     )
     .unwrap();
     for (i, &w) in [0.3103, 0.6603, 1.8282, 3.2108, 4.7863].iter().enumerate() {
-        assert_close(&format!("exc Pmu legacy exp[{i}]"), exc_pmu_legacy.expected[i], w, 5e-4, 5e-4);
+        assert_close(exc_pmu_legacy.expected[i], w, 5e-4, 5e-4, &format!("exc Pmu legacy exp[{i}]"));
     }
 
     // 1-bin nominal with --rule Pmu (CL=0.95 and CL=0.99, tight-tolerance Combine oracle):
@@ -677,10 +671,10 @@ fn asymptotic_limits_rule_pmu_and_run_modes_match_combine_oracle() {
         &quiet,
     )
     .unwrap();
-    assert_close("nom Pmu95 obs", nom_pmu95.observed.unwrap(), 1.8612, 5e-4, 5e-4);
+    assert_close(nom_pmu95.observed.unwrap(), 1.8612, 5e-4, 5e-4, "nom Pmu95 obs");
     assert_eq!(nom_pmu95.expected[0], 0.0, "native Pmu95 exp-2 must be 0.0 when s_q < 0");
     for (i, &w) in [0.6715, 1.8612, 3.2720, 4.8818].iter().enumerate() {
-        assert_close(&format!("nom Pmu95 exp[{}]", i + 1), nom_pmu95.expected[i + 1], w, 5e-4, 5e-4);
+        assert_close(nom_pmu95.expected[i + 1], w, 5e-4, 5e-4, &format!("nom Pmu95 exp[{}]", i + 1));
     }
     let nom_pmu95_legacy = limits_with(
         &nom,
@@ -693,7 +687,7 @@ fn asymptotic_limits_rule_pmu_and_run_modes_match_combine_oracle() {
     )
     .unwrap();
     for (i, &w) in [0.3154, 0.6715, 1.8612, 3.2720, 4.8818].iter().enumerate() {
-        assert_close(&format!("nom Pmu95 legacy exp[{i}]"), nom_pmu95_legacy.expected[i], w, 5e-4, 5e-4);
+        assert_close(nom_pmu95_legacy.expected[i], w, 5e-4, 5e-4, &format!("nom Pmu95 legacy exp[{i}]"));
     }
 
     let nom_pmu99 = limits_with(
@@ -706,9 +700,9 @@ fn asymptotic_limits_rule_pmu_and_run_modes_match_combine_oracle() {
         &quiet,
     )
     .unwrap();
-    assert_close("nom Pmu99 obs", nom_pmu99.observed.unwrap(), 2.8024, 5e-4, 5e-4);
+    assert_close(nom_pmu99.observed.unwrap(), 2.8024, 5e-4, 5e-4, "nom Pmu99 obs");
     for (i, &w) in [0.3685, 1.4643, 2.8025, 4.3816, 6.1774].iter().enumerate() {
-        assert_close(&format!("nom Pmu99 exp[{i}]"), nom_pmu99.expected[i], w, 5e-4, 5e-4);
+        assert_close(nom_pmu99.expected[i], w, 5e-4, 5e-4, &format!("nom Pmu99 exp[{i}]"));
     }
 
     // Multi-bin deficit with --rule Pmu --cl 0.99 (high-precision Combine oracle):
@@ -724,9 +718,9 @@ fn asymptotic_limits_rule_pmu_and_run_modes_match_combine_oracle() {
         &quiet,
     )
     .unwrap();
-    assert_close("mb Pmu99 obs", mb_pmu99.observed.unwrap(), 0.4487, 5e-4, 5e-4);
+    assert_close(mb_pmu99.observed.unwrap(), 0.4487, 5e-4, 5e-4, "mb Pmu99 obs");
     for (i, &w) in [0.2709, 1.0638, 2.0131, 3.1148, 4.3508].iter().enumerate() {
-        assert_close(&format!("mb Pmu99 exp[{i}]"), mb_pmu99.expected[i], w, 5e-4, 5e-4);
+        assert_close(mb_pmu99.expected[i], w, 5e-4, 5e-4, &format!("mb Pmu99 exp[{i}]"));
     }
 
     // Strong deficit (n=12, b=20, Z=-1.80) under Pmu at CL=0.95:
@@ -760,7 +754,7 @@ fn asymptotic_limits_rule_pmu_and_run_modes_match_combine_oracle() {
     let def_neg = def.allow_negative_poi();
     let mut pd = Profile::new(&def_neg);
     let p_at_star = norm_sf(pd.q(r_star).sqrt());
-    assert_close("p_mu(r*) == alpha", p_at_star, 0.05, 1e-6, 1e-6);
+    assert_close(p_at_star, 0.05, 1e-6, 1e-6, "p_mu(r*) == alpha");
 
     // --run blind, expected_only, observed_only
     let mb_blind = limits_with(
@@ -774,7 +768,7 @@ fn asymptotic_limits_rule_pmu_and_run_modes_match_combine_oracle() {
     .unwrap();
     assert!(mb_blind.observed.is_none());
     for (i, &w) in [0.8021, 1.0960, 1.5861, 2.3417, 3.3440].iter().enumerate() {
-        assert_close(&format!("mb blind exp[{i}]"), mb_blind.expected[i], w, 5e-4, 5e-4);
+        assert_close(mb_blind.expected[i], w, 5e-4, 5e-4, &format!("mb blind exp[{i}]"));
     }
 
     let mb_exp_only = limits_with(
@@ -787,7 +781,7 @@ fn asymptotic_limits_rule_pmu_and_run_modes_match_combine_oracle() {
     )
     .unwrap();
     assert!(mb_exp_only.observed.is_none());
-    assert_close("mb exp_only median", mb_exp_only.expected[2], 1.6466, 5e-4, 5e-4);
+    assert_close(mb_exp_only.expected[2], 1.6466, 5e-4, 5e-4, "mb exp_only median");
 
     let mb_obs_only = limits_with(
         &mb,
@@ -799,7 +793,7 @@ fn asymptotic_limits_rule_pmu_and_run_modes_match_combine_oracle() {
     )
     .unwrap();
     assert!(mb_obs_only.expected.iter().all(|v| v.is_nan()));
-    assert_close("mb obs_only", mb_obs_only.observed.unwrap(), 0.8962, 5e-4, 5e-4);
+    assert_close(mb_obs_only.observed.unwrap(), 0.8962, 5e-4, 5e-4, "mb obs_only");
     assert_eq!(mb_obs_only.to_json().as_object().unwrap().len(), 1);
 
     // Invalid option combinations
@@ -886,16 +880,16 @@ rate 5 20
         let pb_exp = norm_cdf(n_q + z0);
         let target = (n_q + norm_isf(0.05 * pb_exp)).powi(2);
         assert_close(
-            &format!("mu0=1.0 CCGV eq quantile {i}"),
             q_exact(l1.expected[i]),
             target,
             1e-6,
             1e-6,
+            &format!("mu0=1.0 CCGV eq quantile {i}"),
         );
     }
     // Moreover, because data = 25 == Asimov(1.0), the observed 95% CLs limit on n=25 closely tracks l1.expected[2]!
     let obs_on_sb = limits(&m, 0.95, true, true, &quiet).unwrap().observed.unwrap();
-    assert_close("mu0=1.0 median vs obs(n=s+b)", l1.expected[2], obs_on_sb, 0.05, 0.02);
+    assert_close(l1.expected[2], obs_on_sb, 0.05, 0.02, "mu0=1.0 median vs obs(n=s+b)");
 
     // Strong injected signal mu0 = 5.0 (n_A = 45): tests the downward branch where s_Q < 0 at Q = 0.025!
     // Here exp-2 < 5.0 < exp-1 < exp0 < exp+1 < exp+2, and every quantile satisfies the exact CCGV eq.
@@ -924,11 +918,11 @@ rate 5 20
         let pb_exp = norm_cdf(n_q + z0_5);
         let target = (n_q + norm_isf(0.05 * pb_exp)).powi(2);
         assert_close(
-            &format!("mu0=5.0 CCGV eq quantile {i}"),
             q_exact5(l5.expected[i]),
             target,
             1e-6,
             1e-6,
+            &format!("mu0=5.0 CCGV eq quantile {i}"),
         );
     }
 
@@ -945,11 +939,11 @@ rate 5 20
     )
     .unwrap();
     assert_close(
-        "observed limit invariant to signal_for_expected",
         mb_s1.observed.unwrap(),
         mb_default.observed.unwrap(),
         1e-9,
         1e-9,
+        "observed limit invariant to signal_for_expected",
     );
     assert!(mb_s1.expected[2] > mb_default.expected[2] + 0.5);
     assert!(mb_s1.expected.windows(2).all(|w| w[0] < w[1]));
@@ -966,12 +960,12 @@ fn single_point_and_limit_from_grid_match_combine_oracle() {
     //   Expected CLs = [0.07981, 0.17406, 0.35813, 0.63107, 0.87289]
     let sp1 = single_point(&def, 1.0, &LimitsOptions::default(), &quiet).unwrap();
     assert_eq!(sp1.r, 1.0);
-    assert_close("def sp1 clsb", sp1.clsb, 0.00508, 1e-4, 2e-3);
-    assert_close("def sp1 clb", sp1.clb, 0.04932, 1e-4, 2e-3);
-    assert_close("def sp1 cls", sp1.cls, 0.10298, 2e-4, 2e-3);
+    assert_close(sp1.clsb, 0.00508, 1e-4, 2e-3, "def sp1 clsb");
+    assert_close(sp1.clb, 0.04932, 1e-4, 2e-3, "def sp1 clb");
+    assert_close(sp1.cls, 0.10298, 2e-4, 2e-3, "def sp1 cls");
     assert_eq!(sp1.cls_obs, sp1.cls);
     for (i, &w) in [0.07981, 0.17406, 0.35813, 0.63107, 0.87289].iter().enumerate() {
-        assert_close(&format!("def sp1 exp[{i}]"), sp1.expected[i], w, 2e-4, 2e-3);
+        assert_close(sp1.expected[i], w, 2e-4, 2e-3, &format!("def sp1 exp[{i}]"));
     }
 
     // 1-bin deficit --singlePoint 1.0 --qtilde 0: Combine oracle:
@@ -986,9 +980,9 @@ fn single_point_and_limit_from_grid_match_combine_oracle() {
         &quiet,
     )
     .unwrap();
-    assert_close("def sp0 clsb", sp0.clsb, 0.00380, 1e-4, 2e-3);
-    assert_close("def sp0 clb", sp0.clb, 0.04001, 1e-4, 2e-3);
-    assert_close("def sp0 cls", sp0.cls, 0.09494, 2e-4, 2e-3);
+    assert_close(sp0.clsb, 0.00380, 1e-4, 2e-3, "def sp0 clsb");
+    assert_close(sp0.clb, 0.04001, 1e-4, 2e-3, "def sp0 clb");
+    assert_close(sp0.cls, 0.09494, 2e-4, 2e-3, "def sp0 cls");
 
     // 1-bin excess --singlePoint 1.0 --rule Pmu (r == best_r -> q_mu = 0): Combine oracle:
     //   Pmu = 0.50000, 1-Pb = 0.83092, CLs = 0.60174
@@ -1003,23 +997,23 @@ fn single_point_and_limit_from_grid_match_combine_oracle() {
         &quiet,
     )
     .unwrap();
-    assert_close("exc sp clsb", sp_exc.clsb, 0.50000, 1e-4, 1e-4);
-    assert_close("exc sp clb", sp_exc.clb, 0.83092, 2e-4, 2e-3);
-    assert_close("exc sp cls", sp_exc.cls, 0.60174, 2e-4, 2e-3);
-    assert_close("exc sp cls_obs (Pmu)", sp_exc.cls_obs, 0.50000, 1e-4, 1e-4);
+    assert_close(sp_exc.clsb, 0.50000, 1e-4, 1e-4, "exc sp clsb");
+    assert_close(sp_exc.clb, 0.83092, 2e-4, 2e-3, "exc sp clb");
+    assert_close(sp_exc.cls, 0.60174, 2e-4, 2e-3, "exc sp cls");
+    assert_close(sp_exc.cls_obs, 0.50000, 1e-4, 1e-4, "exc sp cls_obs (Pmu)");
     for (i, &w) in [0.00176, 0.02545, 0.16908, 0.51461, 0.84186].iter().enumerate() {
-        assert_close(&format!("exc sp exp Pmu[{i}]"), sp_exc.expected[i], w, 2e-4, 2e-3);
+        assert_close(sp_exc.expected[i], w, 2e-4, 2e-3, &format!("exc sp exp Pmu[{i}]"));
     }
 
     // Multi-bin deficit --singlePoint 1.0 (qtilde=1 & qtilde=0): Combine high-precision oracle:
     //   qtilde=1: Pmu = 0.00149, 1-Pb = 0.04367, CLs = 0.03421, exp = [0.02570, 0.07565, 0.20790, 0.47089, 0.77767]
     //   qtilde=0: Pmu = 0.00124, 1-Pb = 0.03863, CLs = 0.03206
     let mb_sp1 = single_point(&mb, 1.0, &LimitsOptions::default(), &quiet).unwrap();
-    assert_close("mb sp1 clsb", mb_sp1.clsb, 0.00149, 5e-5, 3e-3);
-    assert_close("mb sp1 clb", mb_sp1.clb, 0.04367, 5e-5, 2e-3);
-    assert_close("mb sp1 cls", mb_sp1.cls, 0.03421, 5e-5, 2e-3);
+    assert_close(mb_sp1.clsb, 0.00149, 5e-5, 3e-3, "mb sp1 clsb");
+    assert_close(mb_sp1.clb, 0.04367, 5e-5, 2e-3, "mb sp1 clb");
+    assert_close(mb_sp1.cls, 0.03421, 5e-5, 2e-3, "mb sp1 cls");
     for (i, &w) in [0.02570, 0.07565, 0.20790, 0.47089, 0.77767].iter().enumerate() {
-        assert_close(&format!("mb sp1 exp[{i}]"), mb_sp1.expected[i], w, 5e-5, 2e-3);
+        assert_close(mb_sp1.expected[i], w, 5e-5, 2e-3, &format!("mb sp1 exp[{i}]"));
     }
     let mb_sp0 = single_point(
         &mb,
@@ -1031,9 +1025,9 @@ fn single_point_and_limit_from_grid_match_combine_oracle() {
         &quiet,
     )
     .unwrap();
-    assert_close("mb sp0 clsb", mb_sp0.clsb, 0.00124, 5e-5, 3e-3);
-    assert_close("mb sp0 clb", mb_sp0.clb, 0.03863, 5e-5, 2e-3);
-    assert_close("mb sp0 cls", mb_sp0.cls, 0.03206, 5e-5, 2e-3);
+    assert_close(mb_sp0.clsb, 0.00124, 5e-5, 3e-3, "mb sp0 clsb");
+    assert_close(mb_sp0.clb, 0.03863, 5e-5, 2e-3, "mb sp0 clb");
+    assert_close(mb_sp0.cls, 0.03206, 5e-5, 2e-3, "mb sp0 cls");
 
     // --getLimitFromGrid on exact 7-point grid [0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0] (intentionally shuffled!):
     // Live Combine --getLimitFromGrid oracle:
@@ -1044,9 +1038,9 @@ fn single_point_and_limit_from_grid_match_combine_oracle() {
         .map(|&r| single_point(&def, r, &LimitsOptions::default(), &quiet).unwrap())
         .collect();
     let grid_lim = limit_from_grid(&points, 0.95, LimitRule::Cls).unwrap();
-    assert_close("grid obs", grid_lim.observed.unwrap(), 1.2935, 1e-3, 1e-3);
+    assert_close(grid_lim.observed.unwrap(), 1.2935, 1e-3, 1e-3, "grid obs");
     for (i, &w) in [1.1707, 1.6100, 2.3357, 3.4882, 4.9937].iter().enumerate() {
-        assert_close(&format!("grid exp[{i}]"), grid_lim.expected[i], w, 1e-3, 1e-3);
+        assert_close(grid_lim.expected[i], w, 1e-3, 1e-3, &format!("grid exp[{i}]"));
     }
 
     // Pmu grid on card_nominal at CL = 0.99 (where even exp-2 = 0.025 > alpha = 0.01 crosses cleanly on r > 0!)
@@ -1061,9 +1055,9 @@ fn single_point_and_limit_from_grid_match_combine_oracle() {
         .map(|&r| single_point(&nom, r, &pmu_opts, &quiet).unwrap())
         .collect();
     let pmu_grid = limit_from_grid(&pmu_points, 0.99, LimitRule::Pmu).unwrap();
-    assert_close("Pmu99 grid obs", pmu_grid.observed.unwrap(), 2.8024, 0.02, 0.01);
-    assert_close("Pmu99 grid exp-2", pmu_grid.expected[0], 0.3685, 0.02, 0.05);
-    assert_close("Pmu99 grid exp0", pmu_grid.expected[2], 2.8025, 0.02, 0.01);
+    assert_close(pmu_grid.observed.unwrap(), 2.8024, 0.02, 0.01, "Pmu99 grid obs");
+    assert_close(pmu_grid.expected[0], 0.3685, 0.02, 0.05, "Pmu99 grid exp-2");
+    assert_close(pmu_grid.expected[2], 2.8025, 0.02, 0.01, "Pmu99 grid exp0");
     // At CL = 0.95 (alpha = 0.05), Pmu exp-2 starts at 0.025 < 0.05 for all r >= 0 -> cleanly reports unbracketed!
     assert!(limit_from_grid(&pmu_points, 0.95, LimitRule::Pmu).is_err());
 
@@ -1154,14 +1148,14 @@ expr = "c^2"
     );
     let mut cs: Vec<f64> = minima.iter().map(|m| m.result.values[0]).collect();
     cs.sort_by(|a, b| a.total_cmp(b));
-    assert_close("mirror min -", cs[0], -2.0, 1e-4, 1e-4);
-    assert_close("mirror min +", cs[1], 2.0, 1e-4, 1e-4);
+    assert_close(cs[0], -2.0, 1e-4, 1e-4, "mirror min -");
+    assert_close(cs[1], 2.0, 1e-4, 1e-4, "mirror min +");
     assert_close(
-        "mirror NLL equality",
         minima[0].result.nll,
         minima[1].result.nll,
         1e-8,
         1e-8,
+        "mirror NLL equality",
     );
 
     // 2. Asymmetric double-well POI starting deep in the higher local minimum (initial = 4.5):

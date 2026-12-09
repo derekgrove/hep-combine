@@ -10,8 +10,10 @@ repository = "https://gitlab.cern.ch/dgrove/hep-combine"
 edition = "2021"
 rust-version = "1.91"
 license = "MIT AND Bitstream-Vera"
-# The Python reference, bindings sub-workspace, synthetic examples, validation files, CI, and audit archives stay in the repository, not in the published crate.
-exclude = ["python/", "bindings/", "examples/", "references/", "research/", "cms_combine_showcase/", ".github/"]
+# The Python reference, bindings sub-workspace, synthetic examples, validation files, integration tests
+# (which depend on excluded repository fixtures under research/ and references/), CI, and audit archives
+# stay in the repository, not in the published crate.
+exclude = ["python/", "bindings/", "examples/", "references/", "research/", "cms_combine_showcase/", "tests/", ".github/"]
 
 [dependencies]
 delaunator = { version = "1.1", optional = true }

@@ -21,6 +21,9 @@
 //!    - `prune-card` (`--out`, `--min-lnn`, `--drop-zero-bkg`, `--csv`, `--json`)
 //!    - `gof --algo saturated|ks|ad` (with `--toys`, `--seed`, `--json`, and feature-gated `--plot`)
 
+mod common;
+use common::assert_close;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -149,15 +152,6 @@ fn read_json(path: &Path) -> Value {
         .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     serde_json::from_str(&text)
         .unwrap_or_else(|e| panic!("parse json {}: {e}", path.display()))
-}
-
-fn assert_close(label: &str, actual: f64, expected: f64, rtol: f64, atol: f64) {
-    let diff = (actual - expected).abs();
-    let tol = atol + rtol * expected.abs();
-    assert!(
-        diff <= tol,
-        "{label}: actual={actual:.6}, expected={expected:.6}, diff={diff:.3e} > tol={tol:.3e}"
-    );
 }
 
 /// Simple 1-channel counting card with 2 Gaussian nuisances (suitable for exact `BayesianSimple`,
@@ -440,7 +434,7 @@ fn combine_bayesian_simple_toymc_and_mcmc_hmc_end_to_end() {
     let f_mc = dir.open("hepCombine.mc.BayesianToyMC.mH120.42.root");
     let lim_mc = column_f64(&f_mc, "limit", "limit")[0];
     let err_mc = column_f64(&f_mc, "limit", "limitErr")[0];
-    assert_close("BayesianToyMC vs BayesianSimple", lim_mc, lim_flat[0], 0.06, 0.05);
+    assert_close(lim_mc, lim_flat[0], 0.05, 0.06, "BayesianToyMC vs BayesianSimple");
     assert!(err_mc > 0.0 && err_mc.is_finite());
 
     // 1C. MarkovChainMC with HMC + --saveChain
@@ -477,7 +471,7 @@ fn combine_bayesian_simple_toymc_and_mcmc_hmc_end_to_end() {
     let f_hmc = dir.open("hepCombine.hmc.MarkovChainMC.mH120.42.root");
     let lim_hmc = column_f64(&f_hmc, "limit", "limit")[0];
     let err_hmc = column_f64(&f_hmc, "limit", "limitErr")[0];
-    assert_close("MarkovChainMC HMC vs BayesianSimple", lim_hmc, lim_flat[0], 0.12, 0.15);
+    assert_close(lim_hmc, lim_flat[0], 0.15, 0.12, "MarkovChainMC HMC vs BayesianSimple");
     assert!(err_hmc > 0.0 && err_hmc.is_finite(), "MCMC limitErr = {err_hmc}");
 
     let chains_json = read_json(&dir.path("hepCombine.hmc.MarkovChainMC.mH120.42.root.chains.json"));
@@ -687,7 +681,7 @@ bscale rateParam B bkg 1 [0,5]
         "tree_fit_b",
         "bscale",
     )[0];
-    assert_close("default bscale clamped at 1.08", bscale_clamped, 1.08, 1e-5, 1e-5);
+    assert_close(bscale_clamped, 1.08, 1e-5, 1e-5, "default bscale clamped at 1.08");
 
     run_ok(
         &dir,
@@ -769,7 +763,7 @@ bnorm lnN - 1.20
         ],
     );
     let bnorm_kept = column_f64(&dir.open("hepFitDiagnostics.opt0.root"), "tree_fit_b", "bnorm")[0];
-    assert_close("OPTIMIZE_BOUNDS=0 keeps bnorm <= 0.5", bnorm_kept, 0.5, 1e-4, 1e-4);
+    assert_close(bnorm_kept, 0.5, 1e-4, 1e-4, "OPTIMIZE_BOUNDS=0 keeps bnorm <= 0.5");
 
     // 3. REMOVE_CONSTANT_ZERO_POINT=1 sets nll0 = 0.0 in MultiDimFit --saveNLL
     run_ok(
@@ -924,7 +918,7 @@ bnorm lnN - 1.20
     );
     assert_eq!(lim_card.len(), lim_hs3.len());
     for (i, (&a, &b)) in lim_card.iter().zip(&lim_hs3).enumerate() {
-        assert_close(&format!("HS3 vs card limit[{i}]"), b, a, 1e-4, 1e-5);
+        assert_close(b, a, 1e-5, 1e-4, &format!("HS3 vs card limit[{i}]"));
     }
 }
 
@@ -979,25 +973,25 @@ fn native_krylov_fit_and_global_impacts_match_dense() {
     assert_eq!(kj["converged"], true);
     assert!(kj["total_hvps"].as_u64().unwrap() > 0);
     assert_close(
-        "krylov NLL vs dense NLL",
         kj["nll"].as_f64().unwrap(),
         dj["nll"].as_f64().unwrap(),
         1e-6,
         1e-6,
+        "krylov NLL vs dense NLL",
     );
     assert_close(
-        "krylov r_hat vs dense r_hat",
         kj["pois"]["r"]["value"].as_f64().unwrap(),
         dj["parameters"]["r"]["value"].as_f64().unwrap(),
         1e-4,
         1e-4,
+        "krylov r_hat vs dense r_hat",
     );
     assert_close(
-        "krylov r_err vs dense r_err",
         kj["pois"]["r"]["error"].as_f64().unwrap(),
         dj["parameters"]["r"]["error"].as_f64().unwrap(),
-        1e-3,
         1e-4,
+        1e-3,
+        "krylov r_err vs dense r_err",
     );
 
     // Also test `--fix` on krylov-fit
@@ -1072,18 +1066,18 @@ members = ["bnorm"]
     assert!(gd["closure_residual"].as_f64().unwrap() < 1e-6);
     assert!(gk["closure_residual"].as_f64().unwrap() < 1e-5);
     assert_close(
-        "global-impacts poi_error krylov vs dense",
         gk["poi_error"].as_f64().unwrap(),
         gd["poi_error"].as_f64().unwrap(),
-        1e-3,
         1e-4,
+        1e-3,
+        "global-impacts poi_error krylov vs dense",
     );
     assert_close(
-        "global-impacts data_stat krylov vs dense",
         gk["data_stat"].as_f64().unwrap(),
         gd["data_stat"].as_f64().unwrap(),
-        1e-3,
         1e-4,
+        1e-3,
+        "global-impacts data_stat krylov vs dense",
     );
     let group_names: Vec<&str> = gd["groups"]
         .as_array()
@@ -1364,11 +1358,11 @@ fn native_bayesian_and_ccc_commands() {
     let bhmc = read_json(&j_hmc);
     assert_eq!(bhmc["proposal"], "preconditioned_hmc");
     assert_close(
-        "native HMC upper vs simple",
         bhmc["upper"].as_f64().unwrap(),
         simple_up,
-        0.12,
         0.15,
+        0.12,
+        "native HMC upper vs simple",
     );
     let chj = read_json(&j_chains);
     assert_eq!(chj["chains"].as_array().unwrap().len(), 2);

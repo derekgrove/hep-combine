@@ -22,6 +22,9 @@
 //!    - `bias-study` (`--toys 12`, `--inject`, `--fit-fixed`, `--seed`, `--threshold`, `--json`, feature-gated `--plot`)
 //!    - Seamless workspace support in native `limits` and `significance` on `.root` & `.toml`!
 
+mod common;
+use common::assert_close;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -150,15 +153,6 @@ fn read_json(path: &Path) -> Value {
         .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     serde_json::from_str(&text)
         .unwrap_or_else(|e| panic!("parse json {}: {e}", path.display()))
-}
-
-fn assert_close(label: &str, actual: f64, expected: f64, rtol: f64, atol: f64) {
-    let diff = (actual - expected).abs();
-    let tol = atol + rtol * expected.abs();
-    assert!(
-        diff <= tol,
-        "{label}: actual={actual:.6}, expected={expected:.6}, diff={diff:.3e} > tol={tol:.3e}"
-    );
 }
 
 /// Clean synthetic 1D H->gammagamma-style declarative TOML workspace with a 2-PDF RooMultiPdf
@@ -323,8 +317,8 @@ fn combine_t2w_fit_diagnostics_significance_limits_match_oracle() {
     let r_hat = column_f64(&f_diag, "tree_fit_sb", "r")[0];
     let r_err = column_f64(&f_diag, "tree_fit_sb", "rErr")[0];
     let pdf_idx = column_f64(&f_diag, "tree_fit_sb", "pdfindex_ch1")[0];
-    assert_close("t2w FitDiagnostics r_hat", r_hat, 0.2558613, 1e-3, 2e-4);
-    assert_close("t2w FitDiagnostics r_err", r_err, 0.1766746, 2e-3, 5e-4);
+    assert_close(r_hat, 0.2558613, 2e-4, 1e-3, "t2w FitDiagnostics r_hat");
+    assert_close(r_err, 0.1766746, 5e-4, 2e-3, "t2w FitDiagnostics r_err");
     assert_eq!(pdf_idx, 0.0);
     assert!(branch_names(&f_diag, "tree_fit_b").contains(&"r".to_string()));
     assert!(branch_names(&f_diag, "tree_prefit").contains(&"lumi_In".to_string()));
@@ -377,7 +371,7 @@ fn combine_t2w_fit_diagnostics_significance_limits_match_oracle() {
     assert!(sig_out.contains("Significance:"), "{sig_out}");
     let f_sig = dir_sig.open("hepCombineTest.Significance.mH120.root");
     let z_obs = column_f64(&f_sig, "limit", "limit")[0];
-    assert_close("t2w Significance Z_obs", z_obs, 2.32348, 1e-3, 1e-3);
+    assert_close(z_obs, 2.32348, 1e-3, 1e-3, "t2w Significance Z_obs");
 
     // Uncapped + pvalue + signalForSignificance
     let dir_sig_p = Scratch::new("t2w-sig-pval");
@@ -470,10 +464,10 @@ fn combine_t2w_fit_diagnostics_significance_limits_match_oracle() {
     let lim_qs = column_f64(&f_lim, "limit", "quantileExpected");
     assert_eq!(lim_vals.len(), 6);
     assert_eq!(lim_qs[5], -1.0);
-    assert_close("t2w CLs obs", lim_vals[5], 0.6661, 2e-3, 2e-3);
+    assert_close(lim_vals[5], 0.6661, 2e-3, 2e-3, "t2w CLs obs");
     let exp_oracle = [0.1467, 0.2158, 0.3477, 0.5791, 0.9292];
     for (k, &ref_v) in exp_oracle.iter().enumerate() {
-        assert_close(&format!("t2w CLs exp[{k}]"), lim_vals[k], ref_v, 3e-3, 2e-3);
+        assert_close(lim_vals[k], ref_v, 2e-3, 3e-3, &format!("t2w CLs exp[{k}]"));
     }
 
     // Pmu rule
@@ -498,7 +492,7 @@ fn combine_t2w_fit_diagnostics_significance_limits_match_oracle() {
     let f_pmu = dir_pmu.open("hepCombineTest.AsymptoticLimits.mH120.root");
     let pmu_obs = column_f64(&f_pmu, "limit", "limit");
     assert_eq!(pmu_obs.len(), 1);
-    assert_close("t2w Pmu obs", pmu_obs[0], 0.6502, 2e-3, 2e-3);
+    assert_close(pmu_obs[0], 0.6502, 2e-3, 2e-3, "t2w Pmu obs");
 
     // Floating RooMultiPdf limits
     let dir_lim_env = Scratch::new("t2w-limits-env");
@@ -660,18 +654,18 @@ fn combine_hgg_multipdf_and_parametric_datacard() {
     );
     let f0 = dir0.open("hepFitDiagnosticsTest.root");
     assert_close(
-        "hgg idx=0 nsig",
         column_f64(&f0, "tree_fit_sb", "nsig")[0],
         3.0751497,
-        1e-3,
         5e-4,
+        1e-3,
+        "hgg idx=0 nsig",
     );
     assert_close(
-        "hgg idx=0 nsigErr",
         column_f64(&f0, "tree_fit_sb", "nsigErr")[0],
         1.962761,
         2e-3,
         2e-3,
+        "hgg idx=0 nsigErr",
     );
     assert_eq!(column_f64(&f0, "tree_fit_sb", "pdf_index")[0], 0.0);
 
@@ -695,11 +689,11 @@ fn combine_hgg_multipdf_and_parametric_datacard() {
     );
     let f3 = dir3.open("hepFitDiagnosticsTest.root");
     assert_close(
-        "hgg idx=3 nsig",
         column_f64(&f3, "tree_fit_sb", "nsig")[0],
         3.0787393,
-        1e-3,
         5e-4,
+        1e-3,
+        "hgg idx=3 nsig",
     );
     assert_eq!(column_f64(&f3, "tree_fit_sb", "pdf_index")[0], 3.0);
 
@@ -851,8 +845,8 @@ fn native_inspect_workspace_and_hs3_roundtrip_into_parametric_fit() {
     assert_eq!(jh["converged"].as_bool(), Some(true));
     let r_root = jr["parameters"]["r"]["value"].as_f64().unwrap();
     let r_hs3 = jh["parameters"]["r"]["value"].as_f64().unwrap();
-    assert_close("HS3 round-trip r_hat vs ROOT", r_hs3, r_root, 1e-5, 1e-5);
-    assert_close("ROOT parametric-fit r_hat vs oracle", r_root, 0.2558613, 1e-3, 2e-4);
+    assert_close(r_hs3, r_root, 1e-5, 1e-5, "HS3 round-trip r_hat vs ROOT");
+    assert_close(r_root, 0.2558613, 2e-4, 1e-3, "ROOT parametric-fit r_hat vs oracle");
 }
 
 #[test]
@@ -1160,10 +1154,10 @@ fn native_limits_and_significance_on_root_and_toml_workspaces() {
     );
     let f_c = dir_c.open("hepCombineTest.Significance.mH120.root");
     assert_close(
-        "combine vs native Significance on .toml",
         column_f64(&f_c, "limit", "limit")[0],
         z_toml,
         1e-3,
         1e-3,
+        "combine vs native Significance on .toml",
     );
 }

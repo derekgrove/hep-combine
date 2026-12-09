@@ -603,6 +603,7 @@ fn best_time_per_call<F: FnMut()>(reps: usize, inner: usize, mut f: F) -> f64 {
 }
 
 #[test]
+#[ignore = "wall-clock benchmark; run with --ignored"]
 fn rev_num07_measured_linear_scaling_m8_to_m64_over_50_bins() {
     let m8 = build_synth_shape_model(50, 8, TemplateMode::Density, false, true, false, false, false);
     let m64 =

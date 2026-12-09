@@ -4,6 +4,9 @@
 //! - Tikhonov Regularized Likelihood Unfolding (`src/unfolding.rs`)
 //! - Channel Masking & Per-Bin Transfer Factors / ABCD (`src/transfer.rs`)
 
+mod common;
+use common::assert_close;
+
 use std::path::PathBuf;
 
 use hep_combine::datacard::parse;
@@ -24,14 +27,6 @@ use hep_combine::unfolding::{
 fn model_from_card(text: &str) -> Model {
     let card = parse("test_card.txt", text).expect("valid test datacard");
     Model::new(&card, None).expect("valid test model")
-}
-
-fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
-    assert!(
-        actual.is_finite() && (actual - expected).abs() <= tol,
-        "{label}: actual={actual:.8}, expected={expected:.8}, diff={:.3e} > tol={tol:.3e}",
-        (actual - expected).abs()
-    );
 }
 
 /// Verify Model::nll_and_grad analytic gradient against central finite differences for all floating parameters.
@@ -136,12 +131,12 @@ fn multi_signal_model_matches_live_combine_oracle() {
     let (r_ggh, e_ggh) = get("r_ggH");
     let (r_qqh, e_qqh) = get("r_qqH");
     let (lumi, e_lumi) = get("lumi");
-    assert_close(r_ggh, 1.031022, 1e-3, "r_ggH val vs Combine");
-    assert_close(e_ggh, 0.487366, 6e-3, "r_ggH err vs Combine");
-    assert_close(r_qqh, 1.108000, 1e-3, "r_qqH val vs Combine");
-    assert_close(e_qqh, 0.533151, 6e-3, "r_qqH err vs Combine");
-    assert_close(lumi, 0.000100, 2e-3, "lumi val vs Combine");
-    assert_close(e_lumi, 0.994463, 1e-2, "lumi err vs Combine");
+    assert_close(r_ggh, 1.031022, 1e-3, 0.0, "r_ggH val vs Combine");
+    assert_close(e_ggh, 0.487366, 6e-3, 0.0, "r_ggH err vs Combine");
+    assert_close(r_qqh, 1.108000, 1e-3, 0.0, "r_qqH val vs Combine");
+    assert_close(e_qqh, 0.533151, 6e-3, 0.0, "r_qqH err vs Combine");
+    assert_close(lumi, 0.000100, 2e-3, 0.0, "lumi val vs Combine");
+    assert_close(e_lumi, 0.994463, 1e-2, 0.0, "lumi err vs Combine");
 }
 
 #[test]
@@ -169,12 +164,12 @@ fn multi_signal_model_zero_one_expr_turnoff_and_options() {
     let mut p = m.initial.clone();
     p[m.index("r_ggH")] = 2.0;
     let y = m.cell_yields(&p);
-    assert_close(y[0], 60.0, 1e-12, "ch1/ggH");
-    assert_close(y[1], 0.0, 1e-12, "ch1/qqH turned off");
-    assert_close(y[2], 120.0, 1e-12, "ch1/bkg inline expr");
-    assert_close(y[3], 20.0, 1e-12, "ch2/ggH");
-    assert_close(y[4], 25.0, 1e-12, "ch2/qqH fixed unity");
-    assert_close(y[5], 80.0, 1e-12, "ch2/bkg unity");
+    assert_close(y[0], 60.0, 1e-12, 0.0, "ch1/ggH");
+    assert_close(y[1], 0.0, 1e-12, 0.0, "ch1/qqH turned off");
+    assert_close(y[2], 120.0, 1e-12, 0.0, "ch1/bkg inline expr");
+    assert_close(y[3], 20.0, 1e-12, 0.0, "ch2/ggH");
+    assert_close(y[4], 25.0, 1e-12, 0.0, "ch2/qqH fixed unity");
+    assert_close(y[5], 80.0, 1e-12, 0.0, "ch2/bkg unity");
     assert_analytic_grad_matches_fd(&m, &p, 1e-6, 1e-6);
 
     // Unknown option rejected
@@ -201,9 +196,9 @@ fn multi_signal_model_zero_one_expr_turnoff_and_options() {
     .unwrap();
     assert_eq!(s3.zero_cells, 2);
     let y3 = m3.cell_yields(&m3.initial);
-    assert_close(y3[0], 60.0, 1e-12, "r_a = 2");
-    assert_close(y3[1], 40.0, 1e-12, "r_a^2 = 4");
-    assert_close(y3[2], 0.0, 1e-12, "bkg turned off");
+    assert_close(y3[0], 60.0, 1e-12, 0.0, "r_a = 2");
+    assert_close(y3[1], 40.0, 1e-12, 0.0, "r_a^2 = 4");
+    assert_close(y3[2], 0.0, 1e-12, 0.0, "bkg turned off");
 }
 
 // ===========================================================================
@@ -243,8 +238,8 @@ fn interference_hh_diagrams_negative_weights_exact_gradients() {
     let expected_cat1_sig = 70.0 * kt.powi(4) + 12.0 * kt.powi(2) * kl.powi(2) - 50.0 * kt.powi(3) * kl;
     let expected_cat2_sig = 40.0 * kt.powi(4) + 30.0 * kt.powi(2) * kl.powi(2) - 35.0 * kt.powi(3) * kl;
     let bin_y = m.bin_yields(&p, true);
-    assert_close(bin_y[0], expected_cat1_sig + 100.0, 1e-10, "cat1 HH yield");
-    assert_close(bin_y[1], expected_cat2_sig + 120.0, 1e-10, "cat2 HH yield");
+    assert_close(bin_y[0], expected_cat1_sig + 100.0, 1e-10, 0.0, "cat1 HH yield");
+    assert_close(bin_y[1], expected_cat2_sig + 120.0, 1e-10, 0.0, "cat2 HH yield");
 
     // Exact analytic gradients even with negative intermediate template!
     assert_analytic_grad_matches_fd(&m, &p, 1e-6, 1e-6);
@@ -265,7 +260,7 @@ fn interference_hh_diagrams_negative_weights_exact_gradients() {
     let res = fit(&m_asimov, &[], Some(&start), &hep_combine::quiet).unwrap();
     assert!(res.converged);
     let kl_fit = res.values[res.names.iter().position(|n| n == "kl").unwrap()];
-    assert_close(kl_fit, 2.0, 1e-4, "HH kl MLE closure");
+    assert_close(kl_fit, 2.0, 1e-4, 0.0, "HH kl MLE closure");
 }
 
 #[test]
@@ -298,7 +293,7 @@ rate         70         32         3870        100
     p[m.index("kl")] = kl;
     p[m.index("kt")] = kt;
     let expected = 70.0 * kt.powi(4) - 50.0 * kt.powi(3) * kl + 12.0 * kt.powi(2) * kl.powi(2) + 100.0;
-    assert_close(m.bin_yields(&p, true)[0], expected, 1e-9, "Lagrange HH identity");
+    assert_close(m.bin_yields(&p, true)[0], expected, 1e-9, 0.0, "Lagrange HH identity");
     assert_analytic_grad_matches_fd(&m, &p, 1e-6, 1e-6);
 
     // 2. 3-template positive S/B/SBI interference (HiggsWidth)
@@ -324,7 +319,7 @@ rate         20      80      85
         let mut ps = m_sbi.initial.clone();
         ps[m_sbi.index("r")] = mu;
         let expected_sbi = mu * 20.0 + mu.sqrt() * (-15.0) + 80.0;
-        assert_close(m_sbi.bin_yields(&ps, true)[0], expected_sbi, 1e-10, "SBI identity");
+        assert_close(m_sbi.bin_yields(&ps, true)[0], expected_sbi, 1e-10, 0.0, "SBI identity");
         assert_analytic_grad_matches_fd(&m_sbi, &ps, 1e-6, 1e-6);
     }
 
@@ -374,8 +369,8 @@ rate         50    100   40    80
     let s_ch1 = 1.4 * a0 * a0 + 2.0 * (-0.5) * a0 * a1 + 0.6 * a1 * a1;
     let s_ch2 = 0.8 * a0 * a0 + 2.0 * 0.25 * a0 * a1 + 0.7 * a1 * a1;
     let yj = m_j.bin_yields(&pj, true);
-    assert_close(yj[0], 50.0 * s_ch1 + 100.0, 1e-10, "JSON CMSInterferenceFunc ch1");
-    assert_close(yj[1], 40.0 * s_ch2 + 80.0, 1e-10, "JSON CMSInterferenceFunc ch2");
+    assert_close(yj[0], 50.0 * s_ch1 + 100.0, 1e-10, 0.0, "JSON CMSInterferenceFunc ch1");
+    assert_close(yj[1], 40.0 * s_ch2 + 80.0, 1e-10, 0.0, "JSON CMSInterferenceFunc ch2");
     assert_analytic_grad_matches_fd(&m_j, &pj, 1e-6, 1e-6);
 }
 
@@ -423,7 +418,7 @@ fn sm_higgs_cvcf_c5_c7_exact_yr_scaling_and_gradients() {
     // SM point (1, 1): every signal scales identically by 1.0 (to Combine's 1e-11 Gamma_Hgluongluon table precision)
     let y_sm = m.cell_yields(&m.initial);
     for (i, &yi) in y_sm.iter().enumerate() {
-        assert_close(yi, m.rate[i], 1e-8, &format!("cVcF SM unity cell {i}"));
+        assert_close(yi, m.rate[i], 1e-8, 0.0, &format!("cVcF SM unity cell {i}"));
     }
 
     // Off-SM analytic verification at (kV=1.15, kF=0.85) against exact Combine BR4/couplings tables:
@@ -453,11 +448,11 @@ fn sm_higgs_cvcf_c5_c7_exact_yr_scaling_and_gradients() {
     let br_v = 2.137e-1 + 2.619e-2;
     let br_sum = br_f + br_v + 2.270e-3 + 1.533e-3;
     let kh2 = (br_f * kf * kf + br_v * kv * kv + 2.270e-3 * pw_hgg + 1.533e-3 * pw_hzg) / br_sum;
-    assert_close(y[0] / 40.0, kf * kf * pw_hgg / kh2, 1e-9, "cVcF ggH_hgg");
-    assert_close(y[1] / 12.0, kv * kv * pw_hgg / kh2, 1e-9, "cVcF qqH_hgg");
-    assert_close(y[3] / 25.0, kf * kf * kv * kv / kh2, 1e-9, "cVcF ggH_hzz");
-    assert_close(y[6] / 20.0, kv * kv * kf * kf / kh2, 1e-9, "cVcF WH_hbb");
-    assert_close(y[10] / 15.0, kv.powi(4) / kh2, 1e-9, "cVcF qqH_hww");
+    assert_close(y[0] / 40.0, kf * kf * pw_hgg / kh2, 1e-9, 0.0, "cVcF ggH_hgg");
+    assert_close(y[1] / 12.0, kv * kv * pw_hgg / kh2, 1e-9, 0.0, "cVcF qqH_hgg");
+    assert_close(y[3] / 25.0, kf * kf * kv * kv / kh2, 1e-9, 0.0, "cVcF ggH_hzz");
+    assert_close(y[6] / 20.0, kv * kv * kf * kf / kh2, 1e-9, 0.0, "cVcF WH_hbb");
+    assert_close(y[10] / 15.0, kv.powi(4) / kh2, 1e-9, 0.0, "cVcF qqH_hww");
     assert_analytic_grad_matches_fd(&m, &p, 1e-6, 1e-6);
 
     // Fit converges cleanly on observed data
@@ -470,7 +465,7 @@ fn sm_higgs_cvcf_c5_c7_exact_yr_scaling_and_gradients() {
     assert_eq!(s5.pois, vec!["kappa_W", "kappa_Z", "kappa_tau", "kappa_t", "kappa_b"]);
     let y5_sm = m5.cell_yields(&m5.initial);
     for (i, &yi) in y5_sm.iter().enumerate() {
-        assert_close(yi, m5.rate[i], 1e-8, &format!("c5 SM unity cell {i}"));
+        assert_close(yi, m5.rate[i], 1e-8, 0.0, &format!("c5 SM unity cell {i}"));
     }
     let mut p5 = m5.initial.clone();
     p5[m5.index("kappa_W")] = 1.1;
@@ -484,6 +479,7 @@ fn sm_higgs_cvcf_c5_c7_exact_yr_scaling_and_gradients() {
         (y5[6] / 20.0) / (y5[7] / 15.0),
         (1.1_f64 / 0.95).powi(2),
         1e-12,
+        0.0,
         "c5 WH/ZH ratio == (kW/kZ)^2",
     );
     assert_analytic_grad_matches_fd(&m5, &p5, 1e-6, 1e-6);
@@ -506,6 +502,7 @@ fn sm_higgs_cvcf_c5_c7_exact_yr_scaling_and_gradients() {
         (y7[0] / 40.0) / (y7[3] / 25.0),
         (0.92_f64 / 0.95).powi(2),
         1e-12,
+        0.0,
         "c7 ggH_hgg/ggH_hzz == (kappa_gam/kappa_Z)^2",
     );
     assert_analytic_grad_matches_fd(&m7, &p7, 1e-6, 1e-6);
@@ -534,12 +531,12 @@ fn sm_higgs_floating_xs_rvrf_rwzrz_match_live_combine_oracle() {
     let (r_vh, e_vh) = val_of(&res_fxs, "r_VH");
     let (r_ggh, e_ggh) = val_of(&res_fxs, "r_ggH");
     let (r_qqh, e_qqh) = val_of(&res_fxs, "r_qqH");
-    assert_close(r_vh, 1.142752, 1e-3, "floatingXSHiggs r_VH vs Combine");
-    assert_close(e_vh, 0.319182, 5e-3, "floatingXSHiggs r_VH err vs Combine");
-    assert_close(r_ggh, 1.361657, 1e-3, "floatingXSHiggs r_ggH vs Combine");
-    assert_close(e_ggh, 0.304399, 5e-3, "floatingXSHiggs r_ggH err vs Combine");
-    assert_close(r_qqh, 1.107168, 1e-3, "floatingXSHiggs r_qqH vs Combine");
-    assert_close(e_qqh, 0.326111, 5e-3, "floatingXSHiggs r_qqH err vs Combine");
+    assert_close(r_vh, 1.142752, 1e-3, 0.0, "floatingXSHiggs r_VH vs Combine");
+    assert_close(e_vh, 0.319182, 5e-3, 0.0, "floatingXSHiggs r_VH err vs Combine");
+    assert_close(r_ggh, 1.361657, 1e-3, 0.0, "floatingXSHiggs r_ggH vs Combine");
+    assert_close(e_ggh, 0.304399, 5e-3, 0.0, "floatingXSHiggs r_ggH err vs Combine");
+    assert_close(r_qqh, 1.107168, 1e-3, 0.0, "floatingXSHiggs r_qqH vs Combine");
+    assert_close(e_qqh, 0.326111, 5e-3, 0.0, "floatingXSHiggs r_qqH err vs Combine");
 
     // Verify our bug fix for Combine's dead r_WH / r_ZH in floatingXSHiggs!
     let mut m_whzh = model_from_card(CARD_HIGGS_XS);
@@ -553,8 +550,8 @@ fn sm_higgs_floating_xs_rvrf_rwzrz_match_live_combine_oracle() {
     p_w[m_whzh.index("r_WH")] = 2.0;
     p_w[m_whzh.index("r_ZH")] = 3.0;
     let y_w = m_whzh.cell_yields(&p_w);
-    assert_close(y_w[6], 40.0, 1e-12, "r_WH actually scales WH_hww!");
-    assert_close(y_w[7], 45.0, 1e-12, "r_ZH actually scales ZH_hww!");
+    assert_close(y_w[6], 40.0, 1e-12, 0.0, "r_WH actually scales WH_hww!");
+    assert_close(y_w[7], 45.0, 1e-12, 0.0, "r_ZH actually scales ZH_hww!");
 
     // 2. rVrF vs Combine oracle (strategy 2):
     // ORACLE_RVRF2 [('RF', 1.355745, 0.299022), ('RV', 1.125263, 0.229632), ('lumi', -0.002916, 0.994446)]
@@ -564,10 +561,10 @@ fn sm_higgs_floating_xs_rvrf_rwzrz_match_live_combine_oracle() {
     assert!(res_rvrf.converged);
     let (rf, e_rf) = val_of(&res_rvrf, "RF");
     let (rv, e_rv) = val_of(&res_rvrf, "RV");
-    assert_close(rf, 1.355745, 2e-3, "rVrF RF vs Combine");
-    assert_close(e_rf, 0.299022, 5e-3, "rVrF RF err vs Combine");
-    assert_close(rv, 1.125263, 2e-3, "rVrF RV vs Combine");
-    assert_close(e_rv, 0.229632, 5e-3, "rVrF RV err vs Combine");
+    assert_close(rf, 1.355745, 2e-3, 0.0, "rVrF RF vs Combine");
+    assert_close(e_rf, 0.299022, 5e-3, 0.0, "rVrF RF err vs Combine");
+    assert_close(rv, 1.125263, 2e-3, 0.0, "rVrF RV vs Combine");
+    assert_close(e_rv, 0.229632, 5e-3, 0.0, "rVrF RV err vs Combine");
 
     // 3. rWZrZ / rWZ vs Combine oracle (strategy 2):
     // ORACLE_RWZ2 [('Rhzz', 1.142918, 0.271323), ('Rwz', 0.999901, 0.363621), ('lumi', 0.001241, 0.994473)]
@@ -577,10 +574,10 @@ fn sm_higgs_floating_xs_rvrf_rwzrz_match_live_combine_oracle() {
     assert!(res_rwz.converged);
     let (rhzz, e_rhzz) = val_of(&res_rwz, "Rhzz");
     let (rwz, e_rwz) = val_of(&res_rwz, "Rwz");
-    assert_close(rhzz, 1.142918, 1e-3, "rWZrZ Rhzz vs Combine");
-    assert_close(e_rhzz, 0.271323, 5e-3, "rWZrZ Rhzz err vs Combine");
-    assert_close(rwz, 0.999901, 1e-3, "rWZrZ Rwz vs Combine");
-    assert_close(e_rwz, 0.363621, 5e-3, "rWZrZ Rwz err vs Combine");
+    assert_close(rhzz, 1.142918, 1e-3, 0.0, "rWZrZ Rhzz vs Combine");
+    assert_close(e_rhzz, 0.271323, 5e-3, 0.0, "rWZrZ Rhzz err vs Combine");
+    assert_close(rwz, 0.999901, 1e-3, 0.0, "rWZrZ Rwz vs Combine");
+    assert_close(e_rwz, 0.363621, 5e-3, 0.0, "rWZrZ Rwz err vs Combine");
 }
 
 // ===========================================================================
@@ -626,9 +623,9 @@ fn stxs_eft_presets_linear_vs_linquad_and_custom_matrix() {
 
     // At SM point (cHG=0, cHW=0), ALL three equal nominal rates identically
     for (i, &rate) in m_lq.rate.iter().enumerate() {
-        assert_close(m_lin.cell_yields(&m_lin.initial)[i], rate, 1e-12, "SMEFT lin SM=1");
-        assert_close(m_lq.cell_yields(&m_lq.initial)[i], rate, 1e-12, "SMEFT lq SM=1");
-        assert_close(m_taylor.cell_yields(&m_taylor.initial)[i], rate, 1e-12, "SMEFT taylor SM=1");
+        assert_close(m_lin.cell_yields(&m_lin.initial)[i], rate, 1e-12, 0.0, "SMEFT lin SM=1");
+        assert_close(m_lq.cell_yields(&m_lq.initial)[i], rate, 1e-12, 0.0, "SMEFT lq SM=1");
+        assert_close(m_taylor.cell_yields(&m_taylor.initial)[i], rate, 1e-12, 0.0, "SMEFT taylor SM=1");
     }
 
     // Small perturbation: rational and Taylor-expanded agree to O(c^3)
@@ -638,7 +635,7 @@ fn stxs_eft_presets_linear_vs_linquad_and_custom_matrix() {
     let y_rat = m_lq.cell_yields(&p_small);
     let y_tay = m_taylor.cell_yields(&p_small);
     for i in 0..y_rat.len() {
-        assert_close(y_rat[i], y_tay[i], 1e-3 * y_rat[i].max(1.0), "SMEFT rational vs Taylor small c");
+        assert_close(y_rat[i], y_tay[i], 1e-3 * y_rat[i].max(1.0), 0.0, "SMEFT rational vs Taylor small c");
     }
 
     // Larger perturbation: linquad strictly differs from linear_only due to +96 * (0.01*cHG)^2 > 0
@@ -693,8 +690,8 @@ quadratic = { "c2*c2" = 0.8 }
     let expected_ggh = 1.0 + 2.0 * 0.2 - 0.5 * 0.4 + 10.0 * 0.04 + 4.0 * 0.08 + 0.25 * 0.16;
     let expected_qqh = 1.0 + 1.5 * 0.4 + 0.8 * 0.16;
     let yc = m_custom.cell_yields(&pc);
-    assert_close(yc[0] / 30.0, expected_ggh, 1e-12, "custom STXS EFT ggH");
-    assert_close(yc[1] / 10.0, expected_qqh, 1e-12, "custom STXS EFT qqH");
+    assert_close(yc[0] / 30.0, expected_ggh, 1e-12, 0.0, "custom STXS EFT ggH");
+    assert_close(yc[1] / 10.0, expected_qqh, 1e-12, 0.0, "custom STXS EFT qqH");
     assert_analytic_grad_matches_fd(&m_custom, &pc, 1e-6, 1e-6);
 }
 
@@ -725,6 +722,7 @@ fn bsm_twohdm_exact_alignment_and_types_1_to_4() {
                     yi,
                     m.rate[i],
                     1e-8,
+                    0.0,
                     &format!("2HDM Type {thdm_type} alignment limit tb={tb} cell {i}"),
                 );
             }
@@ -749,6 +747,7 @@ fn bsm_twohdm_exact_alignment_and_types_1_to_4() {
             (y[6] / 20.0) / (y[10] / 15.0),
             (kd / s).powi(2),
             1e-10,
+            0.0,
             &format!("2HDM Type {thdm_type} WH_hbb/qqH_hww ratio"),
         );
         assert_analytic_grad_matches_fd(&m, &p, 1e-6, 1e-6);
@@ -775,8 +774,8 @@ rate         40      5       100     5       25      100
     assert!(res.converged);
     let mu_sm = res.values[res.names.iter().position(|n| n == "mu_SM").unwrap()];
     let mu_bsm = res.values[res.names.iter().position(|n| n == "mu_BSM").unwrap()];
-    assert_close(mu_sm, 1.0, 0.05, "HiggsPlusBSM mu_SM");
-    assert_close(mu_bsm, 1.0, 0.05, "HiggsPlusBSM mu_BSM");
+    assert_close(mu_sm, 1.0, 0.05, 0.0, "HiggsPlusBSM mu_SM");
+    assert_close(mu_bsm, 1.0, 0.05, 0.0, "HiggsPlusBSM mu_BSM");
 
     // singletMixing with BSMDecays
     let mut m_sing = model_from_card(card_bsm);
@@ -790,8 +789,8 @@ rate         40      5       100     5       25      100
     p[m_sing.index("r")] = 0.3;
     p[m_sing.index("BR_BSM")] = 0.2;
     let y = m_sing.cell_yields(&p);
-    assert_close(y[0], 40.0 * 0.7, 1e-12, "singlet SM = 1 - r");
-    assert_close(y[1], 5.0 * 0.3 * 0.8, 1e-12, "singlet BSM = r*(1 - BR_BSM)");
+    assert_close(y[0], 40.0 * 0.7, 1e-12, 0.0, "singlet SM = 1 - r");
+    assert_close(y[1], 5.0 * 0.3 * 0.8, 1e-12, 0.0, "singlet BSM = r*(1 - BR_BSM)");
     assert_analytic_grad_matches_fd(&m_sing, &p, 1e-6, 1e-6);
 }
 
@@ -887,9 +886,9 @@ sigma = 0.5
     p[m_toml.index("kF")] = 0.8;
     let (n1, g1) = m_toml.nll_and_grad(&p);
     let (n2, g2) = m_json.nll_and_grad(&p);
-    assert_close(n1, n2, 1e-12, "TOML vs JSON NLL");
+    assert_close(n1, n2, 1e-12, 0.0, "TOML vs JSON NLL");
     for (a, b) in g1.iter().zip(&g2) {
-        assert_close(*a, *b, 1e-12, "TOML vs JSON grad");
+        assert_close(*a, *b, 1e-12, 0.0, "TOML vs JSON grad");
     }
     assert_analytic_grad_matches_fd(&m_toml, &p, 1e-6, 1e-6);
 
@@ -903,7 +902,7 @@ sigma = 0.5
     .unwrap();
     let _ = std::fs::remove_file(&path);
     assert_eq!(s3.pois, vec!["kV", "kF"]);
-    assert_close(m_disk.nll(&p), n1, 1e-12, "disk TOML NLL");
+    assert_close(m_disk.nll(&p), n1, 1e-12, 0.0, "disk TOML NLL");
 
     // Cyclic helper expression detection
     let cyclic = r#"
@@ -959,12 +958,12 @@ fn unfolding_matches_live_combine_oracle_unreg_and_tikhonov() {
     let exp_unreg_e = [0.213678, 0.271404, 0.258429, 0.198875];
     let exp_unreg_gcc = [0.650431, 0.795597, 0.795908, 0.651134];
     for i in 0..4 {
-        assert_close(res_unreg.values[i], exp_unreg_v[i], 1e-3, &format!("unreg r_{i}"));
-        assert_close(res_unreg.errors[i], exp_unreg_e[i], 2e-3, &format!("unreg err_{i}"));
-        assert_close(res_unreg.global_correlations[i], exp_unreg_gcc[i], 2e-3, &format!("unreg gcc_{i}"));
+        assert_close(res_unreg.values[i], exp_unreg_v[i], 1e-3, 0.0, &format!("unreg r_{i}"));
+        assert_close(res_unreg.errors[i], exp_unreg_e[i], 2e-3, 0.0, &format!("unreg err_{i}"));
+        assert_close(res_unreg.global_correlations[i], exp_unreg_gcc[i], 2e-3, 0.0, &format!("unreg gcc_{i}"));
     }
-    assert_close(res_unreg.mean_global_corr, 0.723267, 2e-3, "unreg mean GCC");
-    assert_close(res_unreg.reg_penalty, 0.0, 1e-12, "unreg penalty == 0");
+    assert_close(res_unreg.mean_global_corr, 0.723267, 2e-3, 0.0, "unreg mean GCC");
+    assert_close(res_unreg.reg_penalty, 0.0, 1e-12, 0.0, "unreg penalty == 0");
 
     let cfg_reg = UnfoldConfig::new(pois, RegOrder::Second, Some(0.25));
     let res_reg = unfold(&base, &cfg_reg, &hep_combine::quiet).unwrap();
@@ -973,13 +972,13 @@ fn unfolding_matches_live_combine_oracle_unreg_and_tikhonov() {
     let exp_reg_e = [0.145506, 0.101479, 0.100836, 0.136117];
     let exp_reg_gcc = [0.314442, 0.435675, 0.434189, 0.304587];
     for i in 0..4 {
-        assert_close(res_reg.values[i], exp_reg_v[i], 1e-3, &format!("reg r_{i}"));
-        assert_close(res_reg.errors[i], exp_reg_e[i], 2e-3, &format!("reg err_{i}"));
-        assert_close(res_reg.global_correlations[i], exp_reg_gcc[i], 2e-3, &format!("reg gcc_{i}"));
+        assert_close(res_reg.values[i], exp_reg_v[i], 1e-3, 0.0, &format!("reg r_{i}"));
+        assert_close(res_reg.errors[i], exp_reg_e[i], 2e-3, 0.0, &format!("reg err_{i}"));
+        assert_close(res_reg.global_correlations[i], exp_reg_gcc[i], 2e-3, 0.0, &format!("reg gcc_{i}"));
     }
-    assert_close(res_reg.mean_global_corr, 0.372223, 2e-3, "reg mean GCC");
+    assert_close(res_reg.mean_global_corr, 0.372223, 2e-3, 0.0, "reg mean GCC");
     assert!(res_reg.reg_penalty > 0.0);
-    assert_close(res_reg.total_nll, res_reg.data_nll + res_reg.reg_nll, 1e-12, "NLL split");
+    assert_close(res_reg.total_nll, res_reg.data_nll + res_reg.reg_nll, 1e-12, 0.0, "NLL split");
 }
 
 #[test]
@@ -1027,13 +1026,13 @@ fn unfolding_scan_lcurve_gcc_nonuniform_widths_and_bias_closure() {
     // (a) Unregularized: zero bias for arbitrary bumpy truth spectrum
     let bumpy = [0.8, 1.8, 0.6, 1.3];
     let b_unreg = bias_test(&base, &cfg, &bumpy, &hep_combine::quiet).unwrap();
-    assert_close(b_unreg.max_abs_bias, 0.0, 1e-5, "unregularized Asimov bias == 0");
+    assert_close(b_unreg.max_abs_bias, 0.0, 1e-5, 0.0, "unregularized Asimov bias == 0");
 
     // (b) 2nd-order regularized on LINEAR truth spectrum: zero curvature => zero bias!
     let linear_truth = [0.7, 0.9, 1.1, 1.3];
     let cfg_reg = UnfoldConfig::new(pois.clone(), RegOrder::Second, Some(0.2));
     let b_lin = bias_test(&base, &cfg_reg, &linear_truth, &hep_combine::quiet).unwrap();
-    assert_close(b_lin.max_abs_bias, 0.0, 1e-5, "2nd-order kernel linear truth bias == 0");
+    assert_close(b_lin.max_abs_bias, 0.0, 1e-5, 0.0, "2nd-order kernel linear truth bias == 0");
 
     // (c) 2nd-order regularized on bumpy truth: nonzero bias that shrinks as delta grows
     let b_strong = bias_test(&base, &UnfoldConfig::new(pois.clone(), RegOrder::Second, Some(0.1)), &bumpy, &hep_combine::quiet).unwrap();
@@ -1053,8 +1052,8 @@ fn unfolding_scan_lcurve_gcc_nonuniform_widths_and_bias_closure() {
         bin_widths: Some(widths),
     };
     let b_nu = bias_test(&base, &cfg_nu, &linear_in_x, &hep_combine::quiet).unwrap();
-    assert_close(b_nu.max_abs_bias, 0.0, 1e-5, "non-uniform 2nd-order linear ramp zero bias");
-    assert_close(b_nu.result.reg_norm_sq, 0.0, 1e-10, "non-uniform 2nd-order linear ramp zero norm");
+    assert_close(b_nu.max_abs_bias, 0.0, 1e-5, 0.0, "non-uniform 2nd-order linear ramp zero bias");
+    assert_close(b_nu.result.reg_norm_sq, 0.0, 1e-10, 0.0, "non-uniform 2nd-order linear ramp zero norm");
 
     // 4. Zeroth and First order regularization
     let r0 = unfold(&base, &UnfoldConfig::new(pois.clone(), RegOrder::Zeroth, Some(0.5)), &hep_combine::quiet).unwrap();
@@ -1081,11 +1080,11 @@ fn unfolding_scan_lcurve_gcc_nonuniform_widths_and_bias_closure() {
     let mm = migration_matrix(&base, &pois, None).unwrap();
     for c in 0..4 {
         let col_sum: f64 = (0..4).map(|r| mm.response[(r, c)]).sum();
-        assert_close(col_sum, 1.0, 1e-12, "response column sum == 1");
+        assert_close(col_sum, 1.0, 1e-12, 0.0, "response column sum == 1");
     }
     for r in 0..4 {
         let row_sum: f64 = (0..4).map(|c| mm.purity[(r, c)]).sum();
-        assert_close(row_sum, 1.0, 1e-12, "purity row sum == 1");
+        assert_close(row_sum, 1.0, 1e-12, 0.0, "purity row sum == 1");
     }
     assert!(mm.condition_number > 1.0 && mm.condition_number.is_finite());
 }
@@ -1119,8 +1118,8 @@ norm_bkg lnN -    1.20 -    1.20
 
     let res = fit(&m, &[("r".into(), 1.0)], None, &hep_combine::quiet).unwrap();
     assert!(res.converged);
-    assert_close(res.values[0], 0.409584, 1e-3, "masked norm_bkg val vs Combine");
-    assert_close(res.errors[0], 0.467115, 2e-3, "masked norm_bkg err vs Combine");
+    assert_close(res.values[0], 0.409584, 1e-3, 0.0, "masked norm_bkg val vs Combine");
+    assert_close(res.errors[0], 0.467115, 2e-3, 0.0, "masked norm_bkg err vs Combine");
 
     // Unmask using plain channel name and confirm unknown channel errors
     apply_channel_masks(&mut m, &[("SR".into(), false)]).unwrap();
@@ -1174,19 +1173,19 @@ nc   lnN     -    -    -    -    -    -    -    1.05
     // nA = 100, nC = 60, nB + 2*r = 80, (nB * nC / nA) + 20*r = 75 => r = 27/18.8 = 1.43617021
     let r_exact = 27.0 / 18.8;
     let nb_exact = 80.0 - 2.0 * r_exact;
-    assert_close(r, r_exact, 1e-5, "ABCD r vs exact analytic MLE");
-    assert_close(na, 100.0, 1e-4, "ABCD nA vs exact analytic MLE");
-    assert_close(nb, nb_exact, 1e-4, "ABCD nB vs exact analytic MLE");
-    assert_close(nc, 60.0, 1e-4, "ABCD nC vs exact analytic MLE");
+    assert_close(r, r_exact, 1e-5, 0.0, "ABCD r vs exact analytic MLE");
+    assert_close(na, 100.0, 1e-4, 0.0, "ABCD nA vs exact analytic MLE");
+    assert_close(nb, nb_exact, 1e-4, 0.0, "ABCD nB vs exact analytic MLE");
+    assert_close(nc, 60.0, 1e-4, 0.0, "ABCD nC vs exact analytic MLE");
     // Also cross-check against Combine Minuit2 oracle (within Minuit2 default EDM tolerance)
-    assert_close(r, 1.437374, 2e-3, "ABCD r vs Combine");
-    assert_close(e_r, 0.682729, 8e-3, "ABCD r err vs Combine");
-    assert_close(na, 100.036464, 5e-2, "ABCD nA vs Combine");
-    assert_close(e_na, 9.944550, 8e-2, "ABCD nA err vs Combine");
-    assert_close(nb, 77.117272, 2e-2, "ABCD nB vs Combine");
-    assert_close(e_nb, 9.539277, 8e-2, "ABCD nB err vs Combine");
-    assert_close(nc, 60.012912, 2e-2, "ABCD nC vs Combine");
-    assert_close(e_nc, 7.701991, 8e-2, "ABCD nC err vs Combine");
+    assert_close(r, 1.437374, 2e-3, 0.0, "ABCD r vs Combine");
+    assert_close(e_r, 0.682729, 8e-3, 0.0, "ABCD r err vs Combine");
+    assert_close(na, 100.036464, 5e-2, 0.0, "ABCD nA vs Combine");
+    assert_close(e_na, 9.944550, 8e-2, 0.0, "ABCD nA err vs Combine");
+    assert_close(nb, 77.117272, 2e-2, 0.0, "ABCD nB vs Combine");
+    assert_close(e_nb, 9.539277, 8e-2, 0.0, "ABCD nB err vs Combine");
+    assert_close(nc, 60.012912, 2e-2, 0.0, "ABCD nC vs Combine");
+    assert_close(e_nc, 7.701991, 8e-2, 0.0, "ABCD nC err vs Combine");
 }
 
 #[test]
@@ -1324,10 +1323,10 @@ rate         0   100 0   200 0   150 20  50  35  100 10  75
     let b0 = res.values[res.names.iter().position(|n| n == "zjets_bin_0").unwrap()];
     let b1 = res.values[res.names.iter().position(|n| n == "zjets_bin_1").unwrap()];
     let b2 = res.values[res.names.iter().position(|n| n == "zjets_bin_2").unwrap()];
-    assert_close(r_hat, 1.0, 1e-4, "CR->SR r closure");
-    assert_close(b0, 100.0, 1e-3, "CR->SR bin 0 closure");
-    assert_close(b1, 200.0, 1e-3, "CR->SR bin 1 closure");
-    assert_close(b2, 150.0, 1e-3, "CR->SR bin 2 closure");
+    assert_close(r_hat, 1.0, 1e-4, 0.0, "CR->SR r closure");
+    assert_close(b0, 100.0, 1e-3, 0.0, "CR->SR bin 0 closure");
+    assert_close(b1, 200.0, 1e-3, 0.0, "CR->SR bin 1 closure");
+    assert_close(b2, 150.0, 1e-3, 0.0, "CR->SR bin 2 closure");
 
     // Also test TransferParamSpec constructors
     let tp_u = TransferParamSpec::unconstrained("u", 1.0, (0.0, 5.0));

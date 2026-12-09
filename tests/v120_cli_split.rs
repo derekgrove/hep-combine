@@ -3,6 +3,9 @@
 //! typed parameter-selector error mapping (`SelectorFlag` / `SelectorFlagError`), and
 //! preservation of 100% of `hep_combine::combine_cli::*` public exports.
 
+mod common;
+use common::assert_close;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -146,15 +149,6 @@ fn branch_names(file: &RootFile<LocalFile>, tree: &str) -> Vec<String> {
         .iter()
         .map(|b| b.name.clone())
         .collect()
-}
-
-fn assert_close(label: &str, actual: f64, expected: f64, rtol: f64, atol: f64) {
-    let diff = (actual - expected).abs();
-    let tol = atol + rtol * expected.abs();
-    assert!(
-        diff <= tol,
-        "{label}: actual={actual:.6}, expected={expected:.6}, diff={diff:.3e} > tol={tol:.3e}"
-    );
 }
 
 const COUNTING_CARD: &str = "\
@@ -387,7 +381,7 @@ fn unified_asymptotic_limits_binned_parametric_and_discrete() {
         "limit",
     );
     assert_eq!(lim_b_safe[0], 0.0, "safe mode clamps -2sigma Pmu to 0.0");
-    assert_close("binned Pmu median strict vs safe", lim_b_strict[2], lim_b_safe[2], 1e-6, 1e-6);
+    assert_close(lim_b_strict[2], lim_b_safe[2], 1e-6, 1e-6, "binned Pmu median strict vs safe");
 
     // --- (b) Parametric ROOT workspace (`t2w_parametric_ws.root`) ---
     let param_ws = wave3_fixture("t2w_parametric_ws.root");
@@ -423,9 +417,9 @@ fn unified_asymptotic_limits_binned_parametric_and_discrete() {
     )
     .expect("direct asymptotic_limits_generic");
     for (i, (&actual, &expected)) in lim_p.iter().zip(&ref_p.expected).enumerate() {
-        assert_close(&format!("param exp[{i}]"), actual, expected, 1e-4, 1e-4);
+        assert_close(actual, expected, 1e-4, 1e-4, &format!("param exp[{i}]"));
     }
-    assert_close("param obs", lim_p[5], ref_p.observed.unwrap(), 1e-4, 1e-4);
+    assert_close(lim_p[5], ref_p.observed.unwrap(), 1e-4, 1e-4, "param obs");
 
     // Unified `--rule Pmu --quirks strict|safe` on parametric workspace
     let (_, err_p_strict) = run_ok(
@@ -477,7 +471,7 @@ fn unified_asymptotic_limits_binned_parametric_and_discrete() {
         "limit",
     );
     assert_eq!(lim_p_safe[0], 0.0, "parametric safe Pmu -2sigma must be 0.0");
-    assert_close("param Pmu median strict vs safe", lim_p_strict[2], lim_p_safe[2], 1e-5, 1e-5);
+    assert_close(lim_p_strict[2], lim_p_safe[2], 1e-5, 1e-5, "param Pmu median strict vs safe");
 
     // Unified `--singlePoint` on parametric workspace (now enabled via ProfileableLikelihood!)
     let (out_sp, _) = run_ok(
@@ -557,7 +551,7 @@ fn unified_asymptotic_limits_binned_parametric_and_discrete() {
         "limit",
     );
     assert_eq!(lim_d_safe[0], 0.0, "discrete safe Pmu -2sigma must be 0.0");
-    assert_close("discrete Pmu median strict vs safe", lim_d_strict[2], lim_d_safe[2], 1e-4, 1e-4);
+    assert_close(lim_d_strict[2], lim_d_safe[2], 1e-4, 1e-4, "discrete Pmu median strict vs safe");
 
     // Cross-check discrete safe Pmu against direct `asymptotic_limits_generic` on `DiscreteModel`
     let mut compiled_d = workspace::load_and_compile(
@@ -581,7 +575,7 @@ fn unified_asymptotic_limits_binned_parametric_and_discrete() {
     )
     .expect("direct discrete asymptotic_limits_generic");
     for (i, (&actual, &expected)) in lim_d_safe.iter().zip(&ref_d.expected).enumerate() {
-        assert_close(&format!("discrete Pmu safe exp[{i}]"), actual, expected, 1e-4, 1e-4);
+        assert_close(actual, expected, 1e-4, 1e-4, &format!("discrete Pmu safe exp[{i}]"));
     }
 }
 
@@ -611,7 +605,7 @@ fn unified_significance_binned_parametric_and_discrete() {
     let model = Model::new(&card, None).unwrap();
     let ref_b = significance_generic(&model, &SignificanceOptions::default(), &hep_combine::quiet)
         .expect("direct binned significance_generic");
-    assert_close("binned significance", z_b[0], ref_b.significance, 1e-5, 1e-5);
+    assert_close(z_b[0], ref_b.significance, 1e-5, 1e-5, "binned significance");
 
     // `--pvalue` + `--nam` prefix on binned
     let (out_bp, _) = run_ok(
@@ -632,7 +626,7 @@ fn unified_significance_binned_parametric_and_discrete() {
         "limit",
         "limit",
     );
-    assert_close("binned pvalue", p_b[0], ref_b.pvalue, 1e-5, 1e-5);
+    assert_close(p_b[0], ref_b.pvalue, 1e-5, 1e-5, "binned pvalue");
 
     // --- (b) Parametric ROOT workspace ---
     let param_ws = wave3_fixture("t2w_parametric_ws.root");
@@ -660,7 +654,7 @@ fn unified_significance_binned_parametric_and_discrete() {
         &hep_combine::quiet,
     )
     .unwrap();
-    assert_close("parametric significance", z_p[0], ref_p.significance, 1e-4, 1e-4);
+    assert_close(z_p[0], ref_p.significance, 1e-4, 1e-4, "parametric significance");
 
     // --- (c) Discrete-profiling RooMultiPdf workspace ---
     let disc_ws = wave3_fixture("hgg_multipdf_ws.root");
@@ -705,7 +699,7 @@ fn unified_significance_binned_parametric_and_discrete() {
         &hep_combine::quiet,
     )
     .unwrap();
-    assert_close("discrete Asimov significance", z_d[0], ref_d.significance, 1e-4, 1e-4);
+    assert_close(z_d[0], ref_d.significance, 1e-4, 1e-4, "discrete Asimov significance");
 }
 
 // ============================================================================

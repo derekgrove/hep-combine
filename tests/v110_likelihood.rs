@@ -1,6 +1,7 @@
 //! Polymorphic `Likelihood` & `ProfileableLikelihood` trait tests and `< 1e-12` numerical parity
 //! checks between the unified `crate::likelihood` engine and the existing `stats`, `parametric`,
-//! and `discrete` entry points (`v1.1.0` `REV-ARCH-03` / `EXT-08`).
+//! and `discrete` entry points (`v1.1.0` `REV-ARCH-03` / `EXT-08`; cross-bracket `brentq`
+//! comparisons such as native vs sequential-upward legacy Pmu use `brentq`'s `1e-7` tolerance).
 
 use hep_combine::datacard::parse;
 use hep_combine::discrete::{
@@ -461,6 +462,11 @@ fn run_inference<L: ProfileableLikelihood>(tag: &str, model: &L) -> PolymorphicS
         "{tag} Pmu legacy exp-2 must be > 0, got {}",
         lim_pmu_legacy.expected[0]
     );
+    // Tolerance rationale (TEST-09): native Pmu brackets each quantile from `lo_search = 0.0`,
+    // whereas `legacy_pmu_compat` searches sequentially upward from `expected[i - 1]` to mirror
+    // Combine's `AsymptoticLimits.cc:436-437`. Because `brentq` stops at `rtol = 1e-7`
+    // (`atol = 1e-9`), different initial brackets converge to the same root within `1e-7`
+    // rather than `< 1e-12`.
     for i in 1..5 {
         assert_exact(
             &format!("{tag} Pmu native vs legacy expected[{i}]"),

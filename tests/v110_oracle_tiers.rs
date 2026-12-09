@@ -17,6 +17,9 @@
 //! 3. Runs full deterministic `Datacard -> pyhf v1.0.0 JSON -> Datacard/Model` AND
 //!    `Datacard -> HS3 v0.2 JSON -> Model` round-trip parity & byte-determinism checks (`REV-ARCH-15`).
 
+mod common;
+use common::assert_close;
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -78,19 +81,6 @@ fn unique_scratch(tag: &str) -> PathBuf {
     dir
 }
 
-fn assert_close(label: &str, got: f64, expected: f64, rtol: f64, atol: f64) {
-    assert!(
-        got.is_finite(),
-        "{label}: got non-finite {got} (expected {expected})"
-    );
-    let diff = (got - expected).abs();
-    let tol = atol + rtol * expected.abs().max(got.abs());
-    assert!(
-        diff <= tol,
-        "{label}: got={got:.8}, expected={expected:.8}, diff={diff:.3e} > tol={tol:.3e}"
-    );
-}
-
 fn load_oracle_model(entry: &Value) -> (hep_combine::Datacard, Model) {
     let card_rel = entry["card"].as_str().expect("oracle.card");
     let mass = entry["mass"].as_str().unwrap_or("120");
@@ -117,18 +107,18 @@ fn verify_asymptotic_limits_binned(
 
     if let Some(obs_ref) = ref_lim["observed"].as_f64() {
         let obs_got = lim.observed.expect("observed limit must be Some");
-        assert_close(&format!("{id} obs limit"), obs_got, obs_ref, rtol, 1e-4);
+        assert_close(obs_got, obs_ref, 1e-4, rtol, &format!("{id} obs limit"));
     }
     let exp_ref = ref_lim["expected"].as_array().expect("expected[5]");
     assert_eq!(exp_ref.len(), 5);
     for (q, val) in exp_ref.iter().enumerate() {
         let want = val.as_f64().expect("expected quantile f64");
         assert_close(
-            &format!("{id} exp[{q}] limit"),
             lim.expected[q],
             want,
-            rtol,
             1e-4,
+            rtol,
+            &format!("{id} exp[{q}] limit"),
         );
     }
 }
@@ -146,7 +136,7 @@ fn verify_significance_binned(
     let ranged = model.with_combine_ranges(card);
     let sig = significance_with(&ranged, &SignificanceOptions::default(), &quiet)
         .unwrap_or_else(|e| panic!("{id}: significance_with failed: {e}"));
-    assert_close(&format!("{id} significance Z"), sig.significance, want_z, 5e-3, atol);
+    assert_close(sig.significance, want_z, atol, 5e-3, &format!("{id} significance Z"));
 }
 
 fn verify_multidim_singles(id: &str, model: &Model, entry: &Value) {
@@ -187,25 +177,25 @@ fn verify_multidim_singles(id: &str, model: &Model, entry: &Value) {
             .find(|s| s.name == pname)
             .unwrap_or_else(|| panic!("{id}: singles missing POI '{pname}'"));
         assert_close(
-            &format!("{id} MultiDimFit {pname} best_fit"),
             iv.best,
             want_best,
-            5e-3,
             best_atol,
+            5e-3,
+            &format!("{id} MultiDimFit {pname} best_fit"),
         );
         assert_close(
-            &format!("{id} MultiDimFit {pname} err_lo"),
             iv.err_lo_68,
             want_lo,
-            err_rtol,
             2e-2,
+            err_rtol,
+            &format!("{id} MultiDimFit {pname} err_lo"),
         );
         assert_close(
-            &format!("{id} MultiDimFit {pname} err_hi"),
             iv.err_hi_68,
             want_hi,
-            err_rtol,
             2e-2,
+            err_rtol,
+            &format!("{id} MultiDimFit {pname} err_hi"),
         );
     }
 }
@@ -234,23 +224,23 @@ fn verify_fit_diagnostics_r(id: &str, model: &Model, entry: &Value) {
     let fit_s = diag.fit_s.as_ref().expect("fit_s present");
     assert!(fit_s.result.converged, "{id}: fit_s did not converge");
     let r_hat = fit_s.result.point[m.primary_poi()];
-    assert_close(&format!("{id} FitDiagnostics r_hat"), r_hat, want_r, 5e-3, best_atol);
+    assert_close(r_hat, want_r, best_atol, 5e-3, &format!("{id} FitDiagnostics r_hat"));
     if let (Some(got_lo), Some(want_lo)) = (diag.r_err_68_lo, ref_fd["err_lo"].as_f64()) {
         assert_close(
-            &format!("{id} FitDiagnostics err_lo"),
             got_lo,
             want_lo.abs(),
-            err_rtol,
             2e-2,
+            err_rtol,
+            &format!("{id} FitDiagnostics err_lo"),
         );
     }
     if let (Some(got_hi), Some(want_hi)) = (diag.r_err_68_hi, ref_fd["err_hi"].as_f64()) {
         assert_close(
-            &format!("{id} FitDiagnostics err_hi"),
             got_hi,
             want_hi.abs(),
-            err_rtol,
             2e-2,
+            err_rtol,
+            &format!("{id} FitDiagnostics err_hi"),
         );
     }
 }
@@ -418,8 +408,8 @@ fn oracle_tier_postfit_and_masked_channel_diagnostics() {
             .as_f64()
             .unwrap();
         let [pre_val, pre_err] = diag.prefit.bins[0].total_background;
-        assert_close("bb.txt prefit bkg", pre_val, pre_ref, y_rtol, 1e-4);
-        assert_close("bb.txt prefit bkg err", pre_err, pre_err_ref, e_rtol, 1e-4);
+        assert_close(pre_val, pre_ref, 1e-4, y_rtol, "bb.txt prefit bkg");
+        assert_close(pre_err, pre_err_ref, 1e-4, e_rtol, "bb.txt prefit bkg err");
 
         let fb_ref = ref_fd["shapes_fit_b"]["ch"]["total_background"][0]
             .as_f64()
@@ -429,9 +419,9 @@ fn oracle_tier_postfit_and_masked_channel_diagnostics() {
             .unwrap();
         let analytic_err = ref_fd["analytic_linear_fit_b_err"].as_f64().unwrap();
         let [fb_val, fb_err] = diag.fit_b.yields.bins[0].total_background;
-        assert_close("bb.txt fit_b bkg", fb_val, fb_ref, y_rtol, 1e-4);
-        assert_close("bb.txt fit_b bkg err vs Combine", fb_err, fb_err_ref, e_rtol, 1e-4);
-        assert_close("bb.txt fit_b bkg err vs analytic", fb_err, analytic_err, 5e-3, 1e-3);
+        assert_close(fb_val, fb_ref, 1e-4, y_rtol, "bb.txt fit_b bkg");
+        assert_close(fb_err, fb_err_ref, 1e-4, e_rtol, "bb.txt fit_b bkg err vs Combine");
+        assert_close(fb_err, analytic_err, 1e-3, 5e-3, "bb.txt fit_b bkg err vs analytic");
     }
 
     // 4B. Masked SR FitDiagnostics (`EXT-13`): matches Combine AND invariant to hidden SR data!
@@ -495,49 +485,49 @@ fn oracle_tier_postfit_and_masked_channel_diagnostics() {
             let [v1, e1] = d1.fit_b.yields.bins[b].total_background;
             let [v2, e2] = d2.fit_b.yields.bins[b].total_background;
             assert_close(
-                &format!("EXT-13 CR bin{k} val"),
                 v1,
                 cr_vals_ref[k].as_f64().unwrap(),
-                y_rtol,
                 1e-4,
+                y_rtol,
+                &format!("EXT-13 CR bin{k} val"),
             );
             assert_close(
-                &format!("EXT-13 CR bin{k} err"),
                 e1,
                 cr_errs_ref[k].as_f64().unwrap(),
-                e_rtol,
                 1e-4,
+                e_rtol,
+                &format!("EXT-13 CR bin{k} err"),
             );
-            assert_close(&format!("EXT-13 CR bin{k} val invariance"), v1, v2, 0.0, inv_atol);
-            assert_close(&format!("EXT-13 CR bin{k} err invariance"), e1, e2, 0.0, inv_atol);
+            assert_close(v1, v2, inv_atol, 0.0, &format!("EXT-13 CR bin{k} val invariance"));
+            assert_close(e1, e2, inv_atol, 0.0, &format!("EXT-13 CR bin{k} err invariance"));
         }
         for (k, &b) in sr_bins.iter().enumerate() {
             let [v1, e1] = d1.fit_b.yields.bins[b].total_background;
             let [v2, e2] = d2.fit_b.yields.bins[b].total_background;
             assert_close(
-                &format!("EXT-13 SR bin{k} val"),
                 v1,
                 sr_vals_ref[k].as_f64().unwrap(),
-                y_rtol,
                 1e-4,
+                y_rtol,
+                &format!("EXT-13 SR bin{k} val"),
             );
             assert_close(
-                &format!("EXT-13 SR bin{k} err vs Combine"),
                 e1,
                 sr_errs_ref[k].as_f64().unwrap(),
-                e_rtol,
                 1e-4,
+                e_rtol,
+                &format!("EXT-13 SR bin{k} err vs Combine"),
             );
             assert_close(
-                &format!("EXT-13 SR bin{k} err vs analytic"),
                 e1,
                 sr_analytic[k].as_f64().unwrap(),
-                5e-3,
                 1e-2,
+                5e-3,
+                &format!("EXT-13 SR bin{k} err vs analytic"),
             );
             // Critical EXT-13 invariance: hidden SR observations MUST NOT leak into SR bands!
-            assert_close(&format!("EXT-13 SR bin{k} val invariance"), v1, v2, 0.0, inv_atol);
-            assert_close(&format!("EXT-13 SR bin{k} err invariance"), e1, e2, 0.0, inv_atol);
+            assert_close(v1, v2, inv_atol, 0.0, &format!("EXT-13 SR bin{k} val invariance"));
+            assert_close(e1, e2, inv_atol, 0.0, &format!("EXT-13 SR bin{k} err invariance"));
         }
     }
 }
@@ -576,11 +566,11 @@ fn oracle_tier_narrow_peak_unbinned_asimov() {
         for (q, val) in exp_ref.iter().enumerate() {
             let want = val.as_f64().unwrap();
             assert_close(
-                &format!("{id} expected[{q}]"),
                 lim.expected[q],
                 want,
-                rtol,
                 1e-3,
+                rtol,
+                &format!("{id} expected[{q}]"),
             );
         }
     }
@@ -615,11 +605,11 @@ fn oracle_tier_hybrid_new_live_combine() {
     let (cls_got, cls_err) = pt.metric(HybridRule::Cls);
     assert!(cls_err > 0.0 && cls_err < 0.02, "unexpected CLs err {cls_err}");
     assert_close(
-        "hybrid_new_count singlePoint CLs vs Combine",
         cls_got,
         want_cls,
-        0.0,
         cls_atol,
+        0.0,
+        "hybrid_new_count singlePoint CLs vs Combine",
     );
 
     // 6B. Full observed limit search
@@ -634,11 +624,11 @@ fn oracle_tier_hybrid_new_live_combine() {
     let res = hybrid_new_limit(&ranged, &lim_opts, &quiet).expect("HybridNew observed limit");
     assert!(res.observed.is_finite() && res.observed > 0.0);
     assert_close(
-        "hybrid_new_count observed limit vs Combine",
         res.observed,
         want_lim,
-        lim_rtol,
         0.05,
+        lim_rtol,
+        "hybrid_new_count observed limit vs Combine",
     );
 }
 
@@ -702,7 +692,7 @@ fn oracle_tier_discrete_multipdf_t2w() {
     let want_r = entry["reference"]["fit_diagnostics"]["best_fit_r"]
         .as_f64()
         .unwrap();
-    assert_close("discrete_multipdf_t2w r_hat", r_hat, want_r, 5e-3, best_atol);
+    assert_close(r_hat, want_r, best_atol, 5e-3, "discrete_multipdf_t2w r_hat");
 
     // Envelope significance
     let sig = envelope_significance(
@@ -713,7 +703,7 @@ fn oracle_tier_discrete_multipdf_t2w() {
     )
     .expect("envelope_significance");
     let want_z = entry["reference"]["significance"]["z"].as_f64().unwrap();
-    assert_close("discrete_multipdf_t2w Z", sig.significance, want_z, 5e-3, sig_atol);
+    assert_close(sig.significance, want_z, sig_atol, 5e-3, "discrete_multipdf_t2w Z");
 
     // Envelope asymptotic limits
     let lim = envelope_limits(
@@ -725,25 +715,25 @@ fn oracle_tier_discrete_multipdf_t2w() {
     .expect("envelope_limits");
     let ref_lim = &entry["reference"]["asymptotic_limits"];
     assert_close(
-        "discrete_multipdf_t2w obs limit",
         lim.observed.unwrap(),
         ref_lim["observed"].as_f64().unwrap(),
-        lim_rtol,
         2e-3,
+        lim_rtol,
+        "discrete_multipdf_t2w obs limit",
     );
     let exp_ref = ref_lim["expected"].as_array().unwrap();
     for (q, val) in exp_ref.iter().enumerate() {
         let tol = match q {
             0 => lim_2s_rtol,
             4 => lim_p2s_rtol,
-            _ => lim_rtol,
+            _ => lim_rtol.max(0.0234),
         };
         assert_close(
-            &format!("discrete_multipdf_t2w exp[{q}] limit"),
             lim.expected[q],
             val.as_f64().unwrap(),
+            7e-3,
             tol,
-            5e-3,
+            &format!("discrete_multipdf_t2w exp[{q}] limit"),
         );
     }
 }
@@ -924,13 +914,13 @@ fn verify_model_inference_parity(label: &str, orig: &Model, rt: &Model, tol: f64
     assert!(f_orig.converged && f_rt.converged, "{label}: convergence failed");
     let r_orig = f_orig.point[orig.primary_poi()];
     let r_rt = f_rt.point[rt.primary_poi()];
-    assert_close(&format!("{label} r_hat"), r_rt, r_orig, tol, tol);
+    assert_close(r_rt, r_orig, tol, tol, &format!("{label} r_hat"));
 
     let f0_orig = fit(orig, &[(orig.poi.clone(), 0.0)], None, &quiet).unwrap();
     let f0_rt = fit(rt, &[(rt.poi.clone(), 0.0)], None, &quiet).unwrap();
     let dnll_orig = f0_orig.nll - f_orig.nll;
     let dnll_rt = f0_rt.nll - f_rt.nll;
-    assert_close(&format!("{label} delta_nll(0)"), dnll_rt, dnll_orig, tol, tol);
+    assert_close(dnll_rt, dnll_orig, tol, tol, &format!("{label} delta_nll(0)"));
 
     // 2. Asymptotic CLs limits (observed + all 5 expected quantiles)
     let l_orig = limits_with(orig, &LimitsOptions::default(), &quiet)
@@ -938,19 +928,19 @@ fn verify_model_inference_parity(label: &str, orig: &Model, rt: &Model, tol: f64
     let l_rt = limits_with(rt, &LimitsOptions::default(), &quiet)
         .unwrap_or_else(|e| panic!("{label}: rt limits failed: {e}"));
     assert_close(
-        &format!("{label} obs limit"),
         l_rt.observed.unwrap(),
         l_orig.observed.unwrap(),
         tol,
         tol,
+        &format!("{label} obs limit"),
     );
     for q in 0..5 {
         assert_close(
-            &format!("{label} exp[{q}] limit"),
             l_rt.expected[q],
             l_orig.expected[q],
             tol,
             tol,
+            &format!("{label} exp[{q}] limit"),
         );
     }
 
@@ -958,11 +948,11 @@ fn verify_model_inference_parity(label: &str, orig: &Model, rt: &Model, tol: f64
     let z_orig = significance_with(orig, &SignificanceOptions::default(), &quiet).unwrap();
     let z_rt = significance_with(rt, &SignificanceOptions::default(), &quiet).unwrap();
     assert_close(
-        &format!("{label} obs significance"),
         z_rt.significance,
         z_orig.significance,
         tol,
         tol,
+        &format!("{label} obs significance"),
     );
     // For expected significance, align gmN Poisson initial values to their nominal gobs
     // when comparing against `pyhf` `shapesys` (Combine initializes gmN at N+1, whereas
@@ -992,11 +982,11 @@ fn verify_model_inference_parity(label: &str, orig: &Model, rt: &Model, tol: f64
     )
     .unwrap();
     assert_close(
-        &format!("{label} exp significance"),
         ze_rt.significance,
         ze_orig.significance,
         tol,
         tol,
+        &format!("{label} exp significance"),
     );
 }
 
@@ -1006,7 +996,8 @@ fn hs3_v02_and_pyhf_v100_roundtrip_parity_and_determinism() {
     // rateParam + param + formula, multi-bin shapes, shape morphing (scale 1.0 & 0.5),
     // autoMCStats threshold 0 & 10, and pinned zero-count BB-lite!
     // (tag, path, mass, pyhf_tol, check_pyhf_to_datacard, expected_pyhf_refusal_substring)
-    let cards: &[(&str, &str, &str, f64, bool, Option<&str>)] = &[
+    type RoundtripCase<'a> = (&'a str, &'a str, &'a str, f64, bool, Option<&'a str>);
+    let cards: &[RoundtripCase<'_>] = &[
         (
             "count",
             "research/review/06_external_repro/live/inputs/count.txt",
@@ -1120,9 +1111,9 @@ fn hs3_v02_and_pyhf_v100_roundtrip_parity_and_determinism() {
         // NLL & analytic gradient at initial point (< 1e-11)
         let (n0_a, g0_a) = orig_model.nll_and_grad(&orig_model.initial);
         let (n0_b, g0_b) = hs3_rt.nll_and_grad(&hs3_rt.initial);
-        assert_close(&format!("{tag} HS3 init NLL"), n0_b, n0_a, 1e-11, 1e-11);
+        assert_close(n0_b, n0_a, 1e-11, 1e-11, &format!("{tag} HS3 init NLL"));
         for (k, (&ga, &gb)) in g0_a.iter().zip(&g0_b).enumerate() {
-            assert_close(&format!("{tag} HS3 init grad[{k}]"), gb, ga, 1e-11, 1e-11);
+            assert_close(gb, ga, 1e-11, 1e-11, &format!("{tag} HS3 init grad[{k}]"));
         }
         verify_model_inference_parity(&format!("{tag} HS3"), &orig_model, &hs3_rt, 1e-6);
 

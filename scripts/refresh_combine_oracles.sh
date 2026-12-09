@@ -112,6 +112,29 @@ CONTAINER_RUNNING="$(docker inspect -f '{{.State.Running}}' "${CONTAINER}" 2>/de
 CONTAINER_IMAGE="$(docker inspect -f '{{.Config.Image}}' "${CONTAINER}")"
 CONTAINER_IMAGE_ID="$(docker inspect -f '{{.Image}}' "${CONTAINER}")"
 
+ALL_ORACLE_IDS=(
+    core_count core_counting_gmn_lnu core_shape_plain core_shape_auto
+    pinned_bb_stat01 pinned_bb_stat01c postfit_bb_rev_stat_02
+    masked_sr_fit_diagnostics_ext13
+    asimov_narrow_H1 asimov_narrow_N1 asimov_narrow_N4 asimov_narrow_C1 asimov_narrow_C3
+    hybrid_new_count multi_signal_model_2poi discrete_multipdf_t2w
+)
+
+if [[ -n "${ONLY_IDS}" ]]; then
+    IFS=',' read -r -a _req_ids <<< "${ONLY_IDS}"
+    for _rid in "${_req_ids[@]}"; do
+        [[ -n "${_rid}" ]] || die "empty oracle ID in --only '${ONLY_IDS}'"
+        _found=0
+        for _known in "${ALL_ORACLE_IDS[@]}"; do
+            if [[ "${_rid}" == "${_known}" ]]; then
+                _found=1
+                break
+            fi
+        done
+        [[ "${_found}" -eq 1 ]] || die "unknown oracle ID '${_rid}' in --only (known: ${ALL_ORACLE_IDS[*]})"
+    done
+fi
+
 should_run() {
     local id="$1"
     if [[ -z "${ONLY_IDS}" ]]; then
@@ -145,12 +168,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo "  Output    : ${OUT_FILE}"
     echo "  Filter    : ${ONLY_IDS:-<all 16 oracles>}"
     echo "  Oracles   :"
-    for id in \
-        core_count core_counting_gmn_lnu core_shape_plain core_shape_auto \
-        pinned_bb_stat01 pinned_bb_stat01c postfit_bb_rev_stat_02 \
-        masked_sr_fit_diagnostics_ext13 \
-        asimov_narrow_H1 asimov_narrow_N1 asimov_narrow_N4 asimov_narrow_C1 asimov_narrow_C3 \
-        hybrid_new_count multi_signal_model_2poi discrete_multipdf_t2w; do
+    for id in "${ALL_ORACLE_IDS[@]}"; do
         if should_run "${id}"; then
             echo "    - ${id}"
         fi
@@ -158,19 +176,28 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     exit 0
 fi
 
-# Capture live software provenance from the container
+# Capture live software provenance from the container.
+# Never fall back to a hard-coded Combine version: if `combine --help` does not emit
+# a genuine CMS Combine `<<< vX.Y.Z >>>` banner (for example, if `combine` points to
+# `hep-combine` or is missing), fail loudly instead of fabricating provenance.
 PROV_OUT="$(cmb_exec "prov" '
-echo "CMSSW_RELEASE=${CMSSW_VERSION}"
+echo "CMSSW_RELEASE=${CMSSW_VERSION:-}"
 echo "ROOT_VERSION=$(root-config --version)"
 echo "CONTAINER_OS=$(cat /etc/redhat-release 2>/dev/null || uname -a)"
-echo "COMBINE_BANNER=$(combine --help 2>&1 | grep -m1 "<<< v" || echo "<<< v10.3.1 >>>")"
+HELP_OUT="$(combine --help 2>&1 || true)"
+COMBINE_BANNER="$(printf "%s\n" "${HELP_OUT}" | grep -m1 "<<< v" || true)"
+echo "COMBINE_BANNER=${COMBINE_BANNER}"
 ')"
 
-CMSSW_RELEASE="$(awk -F= '/^CMSSW_RELEASE=/{print $2}' <<< "${PROV_OUT}")"
-ROOT_VERSION="$(awk -F= '/^ROOT_VERSION=/{print $2}' <<< "${PROV_OUT}")"
-CONTAINER_OS="$(awk -F= '/^CONTAINER_OS=/{print $2}' <<< "${PROV_OUT}")"
-COMBINE_VERSION="$(sed -n 's/.*<<< \(v[0-9.a-zA-Z_-]*\) >>>.*/\1/p' <<< "${PROV_OUT}" | head -n1)"
-COMBINE_VERSION="${COMBINE_VERSION:-v10.3.1}"
+CMSSW_RELEASE="$(awk -F= '/^CMSSW_RELEASE=/{sub(/^[^=]*=/, ""); print; exit}' <<< "${PROV_OUT}")"
+ROOT_VERSION="$(awk -F= '/^ROOT_VERSION=/{sub(/^[^=]*=/, ""); print; exit}' <<< "${PROV_OUT}")"
+CONTAINER_OS="$(awk -F= '/^CONTAINER_OS=/{sub(/^[^=]*=/, ""); print; exit}' <<< "${PROV_OUT}")"
+COMBINE_BANNER="$(awk -F= '/^COMBINE_BANNER=/{sub(/^[^=]*=/, ""); print; exit}' <<< "${PROV_OUT}")"
+COMBINE_VERSION="$(sed -n 's/.*<<< \(v[0-9.a-zA-Z_-]*\) >>>.*/\1/p' <<< "${COMBINE_BANNER}" | head -n1)"
+[[ -n "${COMBINE_VERSION}" ]] || die "failed to parse CMS Combine version banner ('<<< v... >>>') from 'combine --help' inside container '${CONTAINER}' (got: '${COMBINE_BANNER}'). Refusing to fabricate provenance."
+[[ -n "${CMSSW_RELEASE}" ]] || die "failed to determine CMSSW_VERSION inside container '${CONTAINER}'"
+[[ -n "${ROOT_VERSION}" ]] || die "failed to determine ROOT version inside container '${CONTAINER}'"
+[[ -n "${CONTAINER_OS}" ]] || die "failed to determine container OS inside container '${CONTAINER}'"
 GENERATED_UTC="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 
 echo "=== Refreshing Combine golden oracles ==="
@@ -377,38 +404,33 @@ combine -M AsymptoticLimits t2w_parametric_ws.root -m 125 -n .mpdf_lim
 '
 fi
 
-# Parse logs and write updated manifest atomically
+# Parse logs and write updated manifest atomically.
+# Fails loudly if any expected numeric field cannot be parsed (never keeps stale values silently).
 python3 - \
     "${OUT_FILE}" "${LOG_DIR}" \
     "${COMBINE_VERSION}" "${CMSSW_RELEASE}" "${ROOT_VERSION}" \
     "${CONTAINER}" "${CONTAINER_IMAGE}" "${CONTAINER_IMAGE_ID}" \
-    "${CONTAINER_OS}" "${GENERATED_UTC}" <<'PY'
-import json, os, re, sys
+    "${CONTAINER_OS}" "${GENERATED_UTC}" "${ONLY_IDS}" <<'PY'
+import json, math, os, re, sys
 
 (
     out_file, log_dir,
     combine_version, cmssw_release, root_version,
     container_name, container_image, container_image_id,
-    container_os, generated_utc,
-) = sys.argv[1:11]
+    container_os, generated_utc, only_ids_csv,
+) = sys.argv[1:12]
 
-if os.path.exists(out_file):
-    with open(out_file, "r", encoding="utf-8") as fh:
-        manifest = json.load(fh)
-else:
-    raise SystemExit(f"base manifest template not found at {out_file}")
+if not os.path.exists(out_file):
+    raise SystemExit(f"error: base manifest template not found at {out_file}")
 
-manifest["provenance"].update({
-    "combine_version": combine_version,
-    "cmssw_release": cmssw_release,
-    "root_version": root_version,
-    "container_name": container_name,
-    "container_image": container_image,
-    "container_image_id": container_image_id,
-    "container_os": container_os,
-    "generator_script": "scripts/refresh_combine_oracles.sh",
-    "generated_utc": generated_utc,
-})
+with open(out_file, "r", encoding="utf-8") as fh:
+    manifest = json.load(fh)
+
+only_ids = {s.strip() for s in only_ids_csv.split(",") if s.strip()}
+known_ids = {entry["id"] for entry in manifest.get("oracles", [])}
+unknown_ids = sorted(only_ids - known_ids)
+if unknown_ids:
+    raise SystemExit(f"error: --only referenced unknown manifest oracle ID(s): {', '.join(unknown_ids)}")
 
 def split_sections(text):
     sections = {}
@@ -422,125 +444,263 @@ def split_sections(text):
             sections.setdefault(cur, []).append(line)
     return {k: "\n".join(v) for k, v in sections.items()}
 
-def parse_asymptotic(sec):
+def parse_finite(raw_num, ctx, errors):
+    try:
+        val = float(raw_num)
+    except ValueError:
+        errors.append(f"{ctx}: invalid float '{raw_num}'")
+        return None
+    if not math.isfinite(val):
+        errors.append(f"{ctx}: non-finite float '{raw_num}'")
+        return None
+    return val
+
+def parse_asymptotic(sec, oid, require_obs, errors):
     obs = None
     m = re.search(r"Observed Limit:\s*r\s*<\s*([0-9.eE+-]+)", sec)
     if m:
-        obs = float(m.group(1))
+        obs = parse_finite(m.group(1), f"{oid}: asymptotic observed", errors)
+    elif require_obs:
+        errors.append(f"{oid}: failed to parse 'Observed Limit: r < ...' from ASYMPTOTIC output")
+
     exp = []
     for q in ["2.5%", "16.0%", "50.0%", "84.0%", "97.5%"]:
         mq = re.search(rf"Expected\s+{re.escape(q)}:\s*r\s*<\s*([0-9.eE+-]+)", sec)
-        if mq:
-            exp.append(float(mq.group(1)))
+        if not mq:
+            errors.append(f"{oid}: failed to parse 'Expected {q}: r < ...' from ASYMPTOTIC output")
+        else:
+            val = parse_finite(mq.group(1), f"{oid}: asymptotic expected {q}", errors)
+            if val is not None:
+                exp.append(val)
     return obs, exp
 
-def parse_sig(sec):
+def parse_sig(sec, oid, errors):
     m = re.search(r"Significance:\s*([0-9.eE+-]+)", sec)
-    return float(m.group(1)) if m else None
+    if not m:
+        errors.append(f"{oid}: failed to parse 'Significance: ...' from SIGNIFICANCE output")
+        return None
+    return parse_finite(m.group(1), f"{oid}: significance z", errors)
 
-def parse_multidim(sec, poi_names):
+def parse_multidim(sec, poi_names, oid, errors):
     out = []
     for pname in poi_names:
         m = re.search(
-            rf"^\s*{re.escape(pname)}\s*:\s*([+-]?[0-9.]+)\s+([+-]?[0-9.]+)/([+-]?[0-9.]+)",
+            rf"^\s*{re.escape(pname)}\s*:\s*([+-]?[0-9.eE+-]+)\s+([+-]?[0-9.eE+-]+)/([+-]?[0-9.eE+-]+)",
             sec, re.M,
         )
-        if m:
+        if not m:
+            errors.append(f"{oid}: failed to parse MultiDimFit singles line for POI '{pname}'")
+            continue
+        best = parse_finite(m.group(1), f"{oid}: MultiDimFit {pname} best_fit", errors)
+        elo = parse_finite(m.group(2), f"{oid}: MultiDimFit {pname} err_lo", errors)
+        ehi = parse_finite(m.group(3), f"{oid}: MultiDimFit {pname} err_hi", errors)
+        if best is not None and elo is not None and ehi is not None:
             out.append({
                 "name": pname,
-                "best_fit": float(m.group(1)),
-                "err_lo": float(m.group(2)),
-                "err_hi": float(m.group(3)),
+                "best_fit": best,
+                "err_lo": elo,
+                "err_hi": ehi,
             })
     return out
 
-def parse_fitdiag(sec):
+def parse_fitdiag(sec, oid, errors):
     m = re.search(
         r"Best fit r:\s*([+-]?[0-9.eE+-]+)\s+([+-]?[0-9.eE+-]+)/([+-]?[0-9.eE+-]+)",
         sec,
     )
     if not m:
+        errors.append(f"{oid}: failed to parse 'Best fit r: ...' from FITDIAG output")
         return None
-    return float(m.group(1)), float(m.group(2)), float(m.group(3))
+    best = parse_finite(m.group(1), f"{oid}: FitDiagnostics best_fit_r", errors)
+    elo = parse_finite(m.group(2), f"{oid}: FitDiagnostics err_lo", errors)
+    ehi = parse_finite(m.group(3), f"{oid}: FitDiagnostics err_hi", errors)
+    if best is None or elo is None or ehi is None:
+        return None
+    return best, elo, ehi
+
+errors = []
+refreshed_ids = []
+entry_prov = {
+    "combine_version": combine_version,
+    "cmssw_release": cmssw_release,
+    "root_version": root_version,
+    "container_image_id": container_image_id,
+    "generated_utc": generated_utc,
+}
 
 for entry in manifest["oracles"]:
     oid = entry["id"]
+    if only_ids and oid not in only_ids:
+        continue
     log_path = os.path.join(log_dir, f"{oid}.log")
     if not os.path.exists(log_path):
+        errors.append(f"{oid}: expected Combine log missing at {log_path}")
         continue
     with open(log_path, "r", encoding="utf-8") as fh:
         raw = fh.read()
     secs = split_sections(raw)
     ref = entry["reference"]
+    before_errs = len(errors)
 
-    if "ASYMPTOTIC" in secs and "asymptotic_limits" in ref:
-        obs, exp = parse_asymptotic(secs["ASYMPTOTIC"])
-        if obs is not None:
-            ref["asymptotic_limits"]["observed"] = obs
-        if len(exp) == 5:
-            ref["asymptotic_limits"]["expected"] = exp
+    if "asymptotic_limits" in ref:
+        if "ASYMPTOTIC" not in secs:
+            errors.append(f"{oid}: missing '## ASYMPTOTIC' section in Combine log")
+        else:
+            require_obs = ref["asymptotic_limits"].get("observed") is not None
+            obs, exp = parse_asymptotic(secs["ASYMPTOTIC"], oid, require_obs, errors)
+            if require_obs and obs is not None:
+                ref["asymptotic_limits"]["observed"] = obs
+            if len(exp) == 5:
+                ref["asymptotic_limits"]["expected"] = exp
 
-    if "SIGNIFICANCE" in secs and "significance" in ref:
-        z = parse_sig(secs["SIGNIFICANCE"])
-        if z is not None:
-            ref["significance"]["z"] = z
+    if "significance" in ref:
+        if "SIGNIFICANCE" not in secs:
+            errors.append(f"{oid}: missing '## SIGNIFICANCE' section in Combine log")
+        else:
+            z = parse_sig(secs["SIGNIFICANCE"], oid, errors)
+            if z is not None:
+                ref["significance"]["z"] = z
 
-    if "MULTIDIM" in secs and "multidim_singles" in ref:
-        pnames = [p["name"] for p in ref["multidim_singles"]["pois"]]
-        parsed = parse_multidim(secs["MULTIDIM"], pnames)
-        if len(parsed) == len(pnames):
-            ref["multidim_singles"]["pois"] = parsed
+    if "multidim_singles" in ref:
+        if "MULTIDIM" not in secs:
+            errors.append(f"{oid}: missing '## MULTIDIM' section in Combine log")
+        else:
+            pnames = [p["name"] for p in ref["multidim_singles"]["pois"]]
+            parsed = parse_multidim(secs["MULTIDIM"], pnames, oid, errors)
+            if len(parsed) == len(pnames):
+                ref["multidim_singles"]["pois"] = parsed
 
-    if "FITDIAG" in secs and "fit_diagnostics" in ref and "best_fit_r" in ref["fit_diagnostics"]:
-        fd = parse_fitdiag(secs["FITDIAG"])
-        if fd is not None:
-            ref["fit_diagnostics"]["best_fit_r"] = fd[0]
-            ref["fit_diagnostics"]["err_lo"] = fd[1]
-            ref["fit_diagnostics"]["err_hi"] = fd[2]
+    if "fit_diagnostics" in ref and "best_fit_r" in ref["fit_diagnostics"]:
+        if "FITDIAG" not in secs:
+            errors.append(f"{oid}: missing '## FITDIAG' section in Combine log")
+        else:
+            fd = parse_fitdiag(secs["FITDIAG"], oid, errors)
+            if fd is not None:
+                ref["fit_diagnostics"]["best_fit_r"] = fd[0]
+                ref["fit_diagnostics"]["err_lo"] = fd[1]
+                ref["fit_diagnostics"]["err_hi"] = fd[2]
 
     if oid == "postfit_bb_rev_stat_02":
+        seen_dirs = set()
         for line in raw.splitlines():
             if line.startswith("FD_YIELD "):
-                _, dname, ch, val, err = line.split()
-                ref["fit_diagnostics"][dname][ch] = {
-                    "total_background": [round(float(val), 4)],
-                    "total_background_err": [round(float(err), 4)],
-                }
+                parts = line.split()
+                if len(parts) != 5:
+                    errors.append(f"{oid}: malformed FD_YIELD line: {line!r}")
+                    continue
+                _, dname, ch, val_s, err_s = parts
+                val = parse_finite(val_s, f"{oid}: {dname}/{ch} val", errors)
+                err = parse_finite(err_s, f"{oid}: {dname}/{ch} err", errors)
+                if val is not None and err is not None:
+                    seen_dirs.add((dname, ch))
+                    ref["fit_diagnostics"][dname][ch] = {
+                        "total_background": [round(val, 4)],
+                        "total_background_err": [round(err, 4)],
+                    }
+        for req in [("shapes_prefit", "ch"), ("shapes_fit_b", "ch")]:
+            if req not in seen_dirs:
+                errors.append(f"{oid}: missing FD_YIELD output for {req[0]}/{req[1]}")
 
     if oid == "masked_sr_fit_diagnostics_ext13":
+        seen_mask = set()
         sr_errs_seen = []
         for line in raw.splitlines():
             if line.startswith("MASK_FD "):
                 parts = line.split()
+                if len(parts) != 5 or not parts[3].startswith("vals=") or not parts[4].startswith("errs="):
+                    errors.append(f"{oid}: malformed MASK_FD line: {line!r}")
+                    continue
                 tag, ch = parts[1], parts[2]
-                vals = [round(float(x), 4) for x in parts[3].split("=", 1)[1].split(",")]
-                errs = [round(float(x), 4) for x in parts[4].split("=", 1)[1].split(",")]
+                vals_raw = parts[3].split("=", 1)[1].split(",")
+                errs_raw = parts[4].split("=", 1)[1].split(",")
+                vals = [parse_finite(x, f"{oid}: {tag}/{ch} val", errors) for x in vals_raw]
+                errs = [parse_finite(x, f"{oid}: {tag}/{ch} err", errors) for x in errs_raw]
+                if not vals or len(vals) != len(errs) or any(v is None for v in vals) or any(e is None for e in errs):
+                    errors.append(f"{oid}: invalid numeric arrays in MASK_FD {tag}/{ch}")
+                    continue
+                vals_r = [round(v, 4) for v in vals]
+                errs_r = [round(e, 4) for e in errs]
+                seen_mask.add((tag, ch))
                 if ch == "CR":
-                    ref["fit_b_cr_total_background"] = vals
-                    ref["fit_b_cr_total_background_err"] = errs
+                    ref["fit_b_cr_total_background"] = vals_r
+                    ref["fit_b_cr_total_background_err"] = errs_r
                 elif ch == "SR":
-                    ref["fit_b_sr_total_background"] = vals
-                    ref["fit_b_sr_total_background_err"] = errs
-                    sr_errs_seen.append(errs)
+                    ref["fit_b_sr_total_background"] = vals_r
+                    ref["fit_b_sr_total_background_err"] = errs_r
+                    sr_errs_seen.append(errs_r)
+        for req in [("sr61_37", "CR"), ("sr61_37", "SR"), ("sr347_263", "CR"), ("sr347_263", "SR")]:
+            if req not in seen_mask:
+                errors.append(f"{oid}: missing MASK_FD output for {req[0]}/{req[1]}")
         if len(sr_errs_seen) == 2:
             ref["invariant_across_hidden_sr_data"] = (sr_errs_seen[0] == sr_errs_seen[1])
 
     if oid == "hybrid_new_count":
-        if "HN_SINGLE_POINT" in secs:
+        if "HN_SINGLE_POINT" not in secs:
+            errors.append(f"{oid}: missing '## HN_SINGLE_POINT' section in Combine log")
+        else:
             m = re.search(r"CLs\s*=\s*([0-9.eE+-]+)\s*\+/-\s*([0-9.eE+-]+)", secs["HN_SINGLE_POINT"])
-            if m:
-                ref["hybrid_new"]["single_point_cls"] = float(m.group(1))
-                ref["hybrid_new"]["single_point_cls_err"] = float(m.group(2))
-        if "HN_OBS_LIMIT" in secs:
+            if not m:
+                errors.append(f"{oid}: failed to parse 'CLs = ... +/- ...' from HN_SINGLE_POINT output")
+            else:
+                cls_v = parse_finite(m.group(1), f"{oid}: single_point_cls", errors)
+                cls_e = parse_finite(m.group(2), f"{oid}: single_point_cls_err", errors)
+                if cls_v is not None and cls_e is not None:
+                    ref["hybrid_new"]["single_point_cls"] = cls_v
+                    ref["hybrid_new"]["single_point_cls_err"] = cls_e
+        if "HN_OBS_LIMIT" not in secs:
+            errors.append(f"{oid}: missing '## HN_OBS_LIMIT' section in Combine log")
+        else:
             m = re.search(r"Limit:\s*r\s*<\s*([0-9.eE+-]+)\s*\+/-\s*([0-9.eE+-]+)", secs["HN_OBS_LIMIT"])
-            if m:
-                ref["hybrid_new"]["observed_limit"] = float(m.group(1))
-                ref["hybrid_new"]["observed_limit_err"] = float(m.group(2))
+            if not m:
+                errors.append(f"{oid}: failed to parse 'Limit: r < ... +/- ...' from HN_OBS_LIMIT output")
+            else:
+                lim_v = parse_finite(m.group(1), f"{oid}: observed_limit", errors)
+                lim_e = parse_finite(m.group(2), f"{oid}: observed_limit_err", errors)
+                if lim_v is not None and lim_e is not None:
+                    ref["hybrid_new"]["observed_limit"] = lim_v
+                    ref["hybrid_new"]["observed_limit_err"] = lim_e
+
+    if len(errors) == before_errs:
+        entry["provenance"] = dict(entry_prov)
+        refreshed_ids.append(oid)
+
+if errors:
+    print("error: failed to parse one or more Combine oracle outputs; refusing to retain stale manifest values:", file=sys.stderr)
+    for err in errors:
+        print(f"  - {err}", file=sys.stderr)
+    raise SystemExit(1)
+
+if not only_ids:
+    manifest["provenance"].update({
+        "combine_version": combine_version,
+        "cmssw_release": cmssw_release,
+        "root_version": root_version,
+        "container_name": container_name,
+        "container_image": container_image,
+        "container_image_id": container_image_id,
+        "container_os": container_os,
+        "generator_script": "scripts/refresh_combine_oracles.sh",
+        "generated_utc": generated_utc,
+    })
+else:
+    global_ver = manifest["provenance"].get("combine_version")
+    print(
+        f"warning: --only partial refresh ({len(refreshed_ids)}/{len(manifest['oracles'])} entries); "
+        f"preserving global provenance.generated_utc={manifest['provenance'].get('generated_utc')!r} "
+        f"and recording per-entry provenance timestamps on: {', '.join(refreshed_ids)}",
+        file=sys.stderr,
+    )
+    if global_ver and global_ver != combine_version:
+        print(
+            f"warning: refreshed entries used Combine {combine_version}, which differs from "
+            f"global manifest provenance.combine_version={global_ver}",
+            file=sys.stderr,
+        )
 
 tmp_out = out_file + ".tmp"
 with open(tmp_out, "w", encoding="utf-8") as fh:
     json.dump(manifest, fh, indent=2, ensure_ascii=False)
     fh.write("\n")
 os.replace(tmp_out, out_file)
-print(f"Updated {out_file} ({len(manifest['oracles'])} oracle entries, Combine {combine_version})")
+print(f"Updated {out_file} ({len(refreshed_ids)}/{len(manifest['oracles'])} oracle entries refreshed, Combine {combine_version})")
 PY

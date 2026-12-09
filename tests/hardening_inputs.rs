@@ -2,6 +2,9 @@
 //! Workspace/Parser Security Hardening, Physics Models, Datacards, Transfer & Unfolding
 //! (`EXT-06`, `EXT-19`, `REV-ARCH-05`, `REV-NUM-05`, `REV-PHYS-01/02/03/05/06/07/08/09`, `REV-STAT-07.2`).
 
+mod common;
+use common::assert_close;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -65,14 +68,6 @@ fn write_root_hists(path: &Path, hists: Vec<Histogram>) {
         dir.add_histogram(h).unwrap();
     }
     dir.write_file(path, &WriteOptions::default()).unwrap();
-}
-
-fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
-    assert!(
-        (actual - expected).abs() <= tol,
-        "{label}: actual={actual:.12}, expected={expected:.12}, diff={:.3e} > tol={tol:.1e}",
-        (actual - expected).abs()
-    );
 }
 
 // ============================================================================
@@ -527,17 +522,11 @@ fn rev_arch_05_formula_depth_limit_and_linear_glob() {
     let ok_nested = format!("{}1{}", "(".repeat(50), ")".repeat(50));
     assert_eq!(formula::parse(&ok_nested).unwrap().eval_value(&[]), 1.0);
 
-    // 15-star wildcard against 50-char string finishes in < 10 ms!
+    // 15-star wildcard against 50-char string (functional correctness; wall-clock bound is in
+    // `rev_arch_05_linear_glob_wall_clock_budget` so loaded CI runners do not flake).
     let pat = format!("{}*b", "*a".repeat(15));
     let text = "a".repeat(50);
-    let t0 = Instant::now();
     assert!(!datacard::matches(&pat, &text));
-    let elapsed = t0.elapsed();
-    assert!(
-        elapsed.as_millis() < 10,
-        "15-star wildcard took {:?} (expected < 10 ms)",
-        elapsed
-    );
 
     // Positive match with 15 stars also fast and exact
     let text_match = format!("{}b", "a".repeat(50));
@@ -551,6 +540,22 @@ fn rev_arch_05_formula_depth_limit_and_linear_glob() {
     assert!(!datacard::matches("[!]]x", "]x"));
     assert!(datacard::matches("a[b", "a[b"));
     assert!(datacard::matches("a**b?c", "axxxbyc"));
+}
+
+#[test]
+#[ignore = "wall-clock benchmark; run with --ignored"]
+fn rev_arch_05_linear_glob_wall_clock_budget() {
+    // 15-star wildcard against 50-char string finishes in < 10 ms (linear-time glob).
+    let pat = format!("{}*b", "*a".repeat(15));
+    let text = "a".repeat(50);
+    let t0 = Instant::now();
+    assert!(!datacard::matches(&pat, &text));
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed.as_millis() < 10,
+        "15-star wildcard took {:?} (expected < 10 ms)",
+        elapsed
+    );
 }
 
 #[test]
@@ -593,12 +598,12 @@ sscale rateParam ch sig (sqrt(@0)) r
     // (-2)^2 with variable exponent: no NaN poisoning in d/dy!
     let e_pow = formula::parse("@0^@1").unwrap();
     let (vp, gp) = e_pow.eval_grad(&[-2.0, 2.0]);
-    assert_close(vp, 4.0, 1e-12, "(-2)^2 value");
-    assert_close(gp[0], -4.0, 1e-12, "d/dx (-2)^2");
-    assert_close(gp[1], 0.0, 1e-12, "d/dy (-2)^2 guarded to 0");
+    assert_close(vp, 4.0, 1e-12, 0.0, "(-2)^2 value");
+    assert_close(gp[0], -4.0, 1e-12, 0.0, "d/dx (-2)^2");
+    assert_close(gp[1], 0.0, 1e-12, 0.0, "d/dy (-2)^2 guarded to 0");
     let (vp2, dp2) = e_pow.eval(&[-2.0, 2.0], Some(1));
-    assert_close(vp2, 4.0, 1e-12, "eval (-2)^2");
-    assert_close(dp2, 0.0, 1e-12, "eval d/dy (-2)^2");
+    assert_close(vp2, 4.0, 1e-12, 0.0, "eval (-2)^2");
+    assert_close(dp2, 0.0, 1e-12, 0.0, "eval d/dy (-2)^2");
 
     // Card with fixed integer exponent on negative base evaluates finite NLL!
     let pow_card = "\
@@ -735,7 +740,7 @@ cr gmN 10 - 2.0
         .collect();
     let expected = [1.1, 2.2, 3.3, 4.4, 11.0];
     for (k, (&got, &exp)) in bkg_yields.iter().zip(&expected).enumerate() {
-        assert_close(got, exp, 1e-12, &format!("gmN rate -1 bin {k}"));
+        assert_close(got, exp, 1e-12, 0.0, &format!("gmN rate -1 bin {k}"));
     }
 
     // 2. gmN 0 with rate 0 and non-empty template (integral 20) MUST be rejected loudly!
@@ -977,9 +982,9 @@ rate 10 15 20
     )
     .unwrap();
     let y_to = m_to.cell_yields(&m_to.initial);
-    assert_close(y_to[0], 0.0, 1e-12, "ggH turned off");
-    assert_close(y_to[1], 15.0, 1e-12, "ggH_hgg MUST NOT be zeroed by turnoff=ggH");
-    assert_close(y_to[2], 20.0, 1e-12, "bkg untouched");
+    assert_close(y_to[0], 0.0, 1e-12, 0.0, "ggH turned off");
+    assert_close(y_to[1], 15.0, 1e-12, 0.0, "ggH_hgg MUST NOT be zeroed by turnoff=ggH");
+    assert_close(y_to[2], 20.0, 1e-12, 0.0, "bkg untouched");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1017,19 +1022,19 @@ rate 10 10 20
     let mut p_hw = m.initial.clone();
     p_hw[m.index("cHW")] = 1.0;
     let y_hw = m.cell_yields(&p_hw);
-    assert_close(y_hw[0], 8.1288032454, 1e-3, "ggH_0J_hgg at cHW=1");
-    assert_close(y_hw[0], y_hw[1], 1e-10, "ggH_0J_hgg matches factorized at cHW=1");
+    assert_close(y_hw[0], 8.1288032454, 1e-3, 0.0, "ggH_0J_hgg at cHW=1");
+    assert_close(y_hw[0], y_hw[1], 1e-10, 0.0, "ggH_0J_hgg matches factorized at cHW=1");
 
     let mut p_hb = m.initial.clone();
     p_hb[m.index("cHB")] = 1.0;
     let y_hb = m.cell_yields(&p_hb);
-    assert_close(y_hb[0], 4.2084168337, 1e-3, "ggH_0J_hgg at cHB=1");
-    assert_close(y_hb[0], y_hb[1], 1e-10, "ggH_0J_hgg matches factorized at cHB=1");
+    assert_close(y_hb[0], 4.2084168337, 1e-3, 0.0, "ggH_0J_hgg at cHB=1");
+    assert_close(y_hb[0], y_hb[1], 1e-10, 0.0, "ggH_0J_hgg matches factorized at cHB=1");
 
     let mut p_hg = m.initial.clone();
     p_hg[m.index("cHG")] = 1.0;
     let y_hg = m.cell_yields(&p_hg);
-    assert_close(y_hg[0], 11.855802912, 1e-3, "ggH_0J_hgg at cHG=1 (with total width)");
+    assert_close(y_hg[0], 11.855802912, 1e-3, 0.0, "ggH_0J_hgg at cHG=1 (with total width)");
 
     // Also verify `expand_equations=1` applies decay/width scaling to bin-matched `ggH_0J_hgg`
     let mut m_exp = Model::new(&card, None).unwrap();
@@ -1099,14 +1104,14 @@ rate 10 10 10 10 20
     let y_kz = m.cell_yields(&p_kz);
     // VH_hbb = (WH_hbb + 0.642 * ZH_hbb) / 1.642
     let exp_vh_kz = (y_kz[0] + 0.642 * y_kz[1]) / 1.642;
-    assert_close(y_kz[2], exp_vh_kz, 1e-10, "VH_hbb at kappa_Z=2 uses 0.642");
+    assert_close(y_kz[2], exp_vh_kz, 1e-10, 0.0, "VH_hbb at kappa_Z=2 uses 0.642");
     assert!((y_kz[2] - y_kz[3]).abs() > 3.0, "VH must differ from qqH (VBF 0.364)");
 
     let mut p_kw = m.initial.clone();
     p_kw[m.index("kappa_W")] = 2.0;
     let y_kw = m.cell_yields(&p_kw);
     let exp_vh_kw = (y_kw[0] + 0.642 * y_kw[1]) / 1.642;
-    assert_close(y_kw[2], exp_vh_kw, 1e-10, "VH_hbb at kappa_W=2 uses 0.642");
+    assert_close(y_kw[2], exp_vh_kw, 1e-10, 0.0, "VH_hbb at kappa_W=2 uses 0.642");
 }
 
 // ============================================================================
@@ -1178,10 +1183,10 @@ rate 0 1 0 1 10 1 5 1
     p[m.index("qcd_bin_0")] = 50.0;
     p[m.index("qcd_bin_1")] = 30.0;
     let y = m.cell_yields(&p);
-    assert_close(y[1], 50.0, 1e-12, "CR__b1 bkg zero normalization drift");
-    assert_close(y[3], 30.0, 1e-12, "CR__b2 bkg zero normalization drift");
-    assert_close(y[5], 25.0, 1e-12, "SR__b1 bkg = 0.5 * 50");
-    assert_close(y[7], 15.0, 1e-12, "SR__b2 bkg = 0.5 * 30");
+    assert_close(y[1], 50.0, 1e-12, 0.0, "CR__b1 bkg zero normalization drift");
+    assert_close(y[3], 30.0, 1e-12, 0.0, "CR__b2 bkg zero normalization drift");
+    assert_close(y[5], 25.0, 1e-12, 0.0, "SR__b1 bkg = 0.5 * 50");
+    assert_close(y[7], 15.0, 1e-12, 0.0, "SR__b2 bkg = 0.5 * 30");
 
     // 2. Stale cell_stats on cell 1 removed & frozen; bb recomputed cleanly!
     assert!(
@@ -1218,8 +1223,8 @@ rate 70 20 5 40 20 70 20 40 5 20 70 40
     // 1. Default RegOrder::Zeroth targets 1.0 -> SM truth [1, 1, 1] has ZERO bias & ZERO penalty!
     let cfg_z = UnfoldConfig::new(pois.clone(), RegOrder::Zeroth, Some(0.2));
     let bt_sm = bias_test(&base, &cfg_z, &[1.0, 1.0, 1.0], &hep_combine::quiet).unwrap();
-    assert_close(bt_sm.max_abs_bias, 0.0, 1e-6, "zeroth-order ridge zero bias at SM=1");
-    assert_close(bt_sm.result.reg_norm_sq, 0.0, 1e-10, "zeroth-order ridge zero norm at SM=1");
+    assert_close(bt_sm.max_abs_bias, 0.0, 1e-6, 0.0, "zeroth-order ridge zero bias at SM=1");
+    assert_close(bt_sm.result.reg_norm_sq, 0.0, 1e-10, 0.0, "zeroth-order ridge zero norm at SM=1");
 
     // Configurable custom reference (e.g. 0.0) works via unfold_with_reference
     let r_ref1 = unfold(&base, &cfg_z, &hep_combine::quiet).unwrap();
@@ -1246,19 +1251,21 @@ rate 70 20 5 40 20 70 20 40 5 20 70 40
 
     let bt_a = bias_test(&m_obs_a, &cfg_unreg, &truth, &hep_combine::quiet).unwrap();
     let bt_b = bias_test(&m_obs_b, &cfg_unreg, &truth, &hep_combine::quiet).unwrap();
-    assert_close(bt_a.max_abs_bias, 0.0, 1e-5, "BB-lite bias_test closure (obs A)");
-    assert_close(bt_b.max_abs_bias, 0.0, 1e-5, "BB-lite bias_test closure (obs B)");
+    assert_close(bt_a.max_abs_bias, 0.0, 1e-5, 0.0, "BB-lite bias_test closure (obs A)");
+    assert_close(bt_b.max_abs_bias, 0.0, 1e-5, 0.0, "BB-lite bias_test closure (obs B)");
     for i in 0..3 {
         assert_close(
             bt_a.fitted[i],
             bt_b.fitted[i],
             1e-12,
+            0.0,
             &format!("bias_test fitted[{i}] independent of n_obs"),
         );
         assert_close(
             bt_a.errors[i],
             bt_b.errors[i],
             1e-12,
+            0.0,
             &format!("bias_test errors[{i}] independent of n_obs"),
         );
     }

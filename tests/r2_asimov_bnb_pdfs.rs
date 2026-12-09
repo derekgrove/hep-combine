@@ -513,8 +513,7 @@ fn ext33_bnb_constrained_multimodal_floating_mh_and_cold_leaf_start() {
 // 3. EXT-35: Pre-open pure-Rust ROOT binary header guard (4.28 GB OOM bombs)
 // ============================================================================
 
-#[test]
-fn ext35_root_header_guard_blocks_all_oom_bombs_in_under_5ms() {
+fn run_ext35_root_header_guard_checks(check_wall_clock: bool) {
     let fixture = repo_path("tests/vectors/wave3/hgg_multipdf_ws.root");
     let raw = std::fs::read(&fixture).expect("read hgg_multipdf_ws.root");
     assert!(raw.len() < 64 * 1024, "fixture should be ~21 kB, got {}", raw.len());
@@ -577,11 +576,13 @@ fn ext35_root_header_guard_blocks_all_oom_bombs_in_under_5ms() {
             err_guard.contains("corrupted ROOT header"),
             "{label}: unexpected guard error: {err_guard}"
         );
-        assert!(
-            dt.as_millis() < 50,
-            "{label}: header guard took {:?} (expected < 5ms)",
-            dt
-        );
+        if check_wall_clock {
+            assert!(
+                dt.as_millis() < 50,
+                "{label}: header guard took {:?} (expected < 50ms)",
+                dt
+            );
+        }
 
         let err_list = list_rooworkspaces(&tmp.0)
             .expect_err(&format!("{label}: list_rooworkspaces must fail"));
@@ -597,6 +598,17 @@ fn ext35_root_header_guard_blocks_all_oom_bombs_in_under_5ms() {
             "{label}: unexpected read_rooworkspace error: {err_read}"
         );
     }
+}
+
+#[test]
+fn ext35_root_header_guard_blocks_all_oom_bombs() {
+    run_ext35_root_header_guard_checks(false);
+}
+
+#[test]
+#[ignore = "wall-clock benchmark; run with --ignored"]
+fn ext35_root_header_guard_blocks_all_oom_bombs_wall_clock_budget() {
+    run_ext35_root_header_guard_checks(true);
 }
 
 // ============================================================================
