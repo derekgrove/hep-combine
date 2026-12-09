@@ -1220,6 +1220,7 @@ data = "data_obs"
                 .cloned()
                 .unwrap()],
             all_passed: study.all_passed,
+            warnings: study.warnings.clone(),
         };
         let hist_opts = BiasPlotOptions {
             mode: Some(BiasPlotMode::PullHistogram),

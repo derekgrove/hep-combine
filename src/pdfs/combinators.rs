@@ -9,7 +9,10 @@ use crate::fit::Rng;
 use crate::formula::Expr;
 
 use super::analytic::domain_1d;
-use super::special::{adaptive_integrate_vec, graded_mesh_edges_params, QuadConfig};
+use super::special::{
+    adaptive_integrate_vec, adaptive_integrate_vec_typed, graded_mesh_edges_params, QuadConfig,
+    QuadError,
+};
 use super::{ParamRef, Pdf};
 
 // ============================================================================
@@ -26,6 +29,9 @@ pub enum GenericArg {
 }
 
 /// Arbitrary differentiable expression PDF (`RooGenericPdf`) backed by [`crate::formula::Expr`].
+///
+/// **Dimensional limit:** Numeric normalization integration supports at most 2 integrated
+/// observables (higher-dimensional `GenericPdf` integrals return an explicit `Err`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct GenericPdf {
     pub expr: Expr,
@@ -398,10 +404,10 @@ impl GenericPdf {
                     }
                 };
                 // Try tight relative tolerance first (1e-10); if an algebraically expanded formula
-                // has irreducible IEEE-754 cancellation jitter (e.g. exp(a*x^2 + b*x + c) with
-                // sigma/range ~ 1e-5..1e-6), relax gracefully on the already feature-graded mesh
-                // instead of failing on subinterval limit (`EXT-38`).
-                let mut last_res = adaptive_integrate_vec(
+                // has irreducible IEEE-754 cancellation jitter on the feature-graded mesh, allow
+                // bounded relaxation only up to strict tolerance 1e-8 via typed `QuadError`
+                // (never silently relaxing to 1e-6 or 1e-4, PDF-16).
+                let mut last_res = adaptive_integrate_vec_typed(
                     lo,
                     hi,
                     n_active,
@@ -413,15 +419,10 @@ impl GenericPdf {
                     &edges,
                     &mut eval_1d,
                 );
-                for &(rtol, max_depth) in &[
-                    (1e-9_f64, 18usize),
-                    (1e-8_f64, 18usize),
-                    (1e-6_f64, 16usize),
-                    (1e-4_f64, 14usize),
-                ] {
+                for &(rtol, max_depth) in &[(1e-9_f64, 18usize), (1e-8_f64, 18usize)] {
                     match &last_res {
-                        Err(e) if e.contains("subinterval limit") => {
-                            last_res = adaptive_integrate_vec(
+                        Err(QuadError::SubintervalLimitExceeded { .. }) => {
+                            last_res = adaptive_integrate_vec_typed(
                                 lo,
                                 hi,
                                 n_active,
@@ -437,7 +438,11 @@ impl GenericPdf {
                         _ => break,
                     }
                 }
-                let (z, ext) = last_res?;
+                let (z, ext) = last_res.map_err(|e| {
+                    format!(
+                        "GenericPdf 1D quadrature failed to converge within strict rtol <= 1e-8 on [{lo}, {hi}]: {e}"
+                    )
+                })?;
                 if !z.is_finite() || z <= 0.0 {
                     return Err(format!(
                         "GenericPdf 1D normalization integral is non-positive or non-finite ({z}) on [{lo}, {hi}]"
@@ -1081,7 +1086,9 @@ pub enum HistInterpolation {
     Linear,
 }
 
-/// Histogram template PDF (`RooHistPdf`) with arbitrary variable bin edges and exact integration.
+/// 1D histogram template PDF (`RooHistPdf`) with arbitrary variable bin edges and exact integration.
+///
+/// **Dimensional limit:** Supports 1D histograms only (interpolation order 0 or 1).
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistPdf {
     pub obs_idx: usize,
@@ -1448,6 +1455,12 @@ impl AddPdf {
                         *w_slot = fk;
                         sum += fk;
                     }
+                    if sum > 1.0 + 1e-5 {
+                        return Err(format!(
+                            "AddPdf plain fractions sum to {sum} (> 1.0 + 1e-5), making implicit last fraction negative ({})",
+                            1.0 - sum
+                        ));
+                    }
                     weights[n - 1] = 1.0 - sum;
                 }
                 Ok((weights, None))
@@ -1563,8 +1576,14 @@ impl AddPdf {
                     let mut s = 0.0;
                     for (w_slot, c) in raw_weights.iter_mut().take(n - 1).zip(&self.coeffs) {
                         let fk = c.eval_at(x, params);
+                        if !fk.is_finite() {
+                            return f64::NAN;
+                        }
                         *w_slot = fk;
                         s += fk;
+                    }
+                    if s > 1.0 + 1e-5 {
+                        return f64::NAN;
                     }
                     raw_weights[n - 1] = 1.0 - s;
                 }
@@ -2002,9 +2021,12 @@ pub struct ProdFactor {
 }
 
 /// Product PDF (`RooProdPdf`) supporting:
-/// 1. 2D/3D factorized products $\prod_k p_k(\vec{x}_k)$ with exact factored normalization $\prod_k Z_k$,
+/// 1. Multi-dimensional factorized products $\prod_k p_k(\vec{x}_k)$ with exact factored normalization $\prod_k Z_k$,
 /// 2. Conditional products $p(x \mid y; \theta) \cdot q(y; \theta)$ (e.g. $m_{4\ell} \mid \sigma_m$),
 /// 3. Overlapping same-observable products $g_1(x) \cdot g_2(x)$ normalized via adaptive quadrature.
+///
+/// **Dimensional limits:** Overlapping same-observable factor groups and conditional sampling
+/// support 1D shared/conditional observables only (multi-dimensional overlap returns `Err`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProdPdf {
     pub factors: Vec<ProdFactor>,
@@ -2889,7 +2911,10 @@ impl ProdPdf {
             return Ok(vec![vec![0.0; n]; n_obs]);
         }
         if !self.normalized_obs_disjoint() {
-            // Overlapping 1D product: use general 1D rejection sampler via Pdf::Prod
+            // Overlapping 1D product: sample via `eval_group_unnorm_and_grad` so nested composite
+            // factors (such as `AddPdf`) use component-normalized mixture weights matching the
+            // likelihood (PDF-20).
+            let groups = self.factor_groups()?;
             let obs = {
                 let mut o = Vec::new();
                 self.collect_obs(&mut o);
@@ -2897,20 +2922,34 @@ impl ProdPdf {
                 o.dedup();
                 o
             };
-            if obs.len() != 1 {
+            if obs.len() != 1 || groups.len() != 1 || groups[0].norm_obs.len() != 1 {
                 return Err("overlapping ProdPdf sampling only supports 1D shared observable".into());
             }
-            let oi = obs[0];
+            let group = &groups[0];
+            let oi = group.norm_obs[0];
             let (lo, hi) = domain_1d(domain, oi)?;
             let mut bps = Vec::new();
             for f in &self.factors {
                 bps.extend(f.pdf.sampling_hints(&[], params));
             }
             let mut x_buf = vec![0.0_f64; n_obs];
+            let mut eval_err: Option<String> = None;
             let vals = super::sample_1d_rejection(lo, hi, &bps, n, rng, |xv| {
+                if eval_err.is_some() {
+                    return 0.0;
+                }
                 x_buf[oi] = xv;
-                self.eval_unnorm_and_grad(&x_buf, params, &mut [])
+                match self.eval_group_unnorm_and_grad(group, &x_buf, domain, params, &mut []) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eval_err = Some(e);
+                        0.0
+                    }
+                }
             })?;
+            if let Some(e) = eval_err {
+                return Err(e);
+            }
             let mut out = vec![vec![0.0; n]; n_obs];
             out[oi] = vals;
             return Ok(out);
@@ -3066,16 +3105,19 @@ impl ParametricShapeBinPdf {
         self.pdf.bin_integrals_and_grad(&self.bin_edges, params)
     }
 
-    /// Evaluate piecewise-constant unnormalized bin density $I_b(\theta) / (e_{b+1} - e_b)$
-    /// and its exact parameter gradient (matching `RooParametricShapeBinPdf::evaluate()`).
-    pub fn eval_unnorm_and_grad(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> f64 {
-        let Ok(oi) = self.validate() else {
-            return 0.0;
-        };
+    /// Fallible piecewise-constant unnormalized bin density $I_b(\theta) / (e_{b+1} - e_b)$
+    /// and its exact parameter gradient, propagating any inner integral error (PDF-15).
+    pub fn try_eval_unnorm_and_grad(
+        &self,
+        x: &[f64],
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        let oi = self.validate()?;
         let nb = self.bin_edges.len() - 1;
         let xv = x.get(oi).copied().unwrap_or(f64::NAN);
         if !xv.is_finite() || xv < self.bin_edges[0] || xv > self.bin_edges[nb] {
-            return 0.0;
+            return Ok(0.0);
         }
         let idx = self.bin_edges.partition_point(|&e| e <= xv);
         let b = if idx == 0 { 0 } else { (idx - 1).min(nb - 1) };
@@ -3090,16 +3132,24 @@ impl ParametricShapeBinPdf {
         } else {
             Vec::new()
         };
-        let Ok(ib) = self.pdf.integral_and_grad_at(x, &dom, params, &mut g_bin) else {
-            return 0.0;
-        };
+        let ib = self.pdf.integral_and_grad_at(x, &dom, params, &mut g_bin)?;
         if want_grad {
             let inv_w = 1.0 / width;
             for (dst, &src) in grad_out.iter_mut().zip(&g_bin) {
                 *dst += src * inv_w;
             }
         }
-        ib / width
+        Ok(ib / width)
+    }
+
+    /// Evaluate piecewise-constant unnormalized bin density $I_b(\theta) / (e_{b+1} - e_b)$
+    /// and its exact parameter gradient (matching `RooParametricShapeBinPdf::evaluate()`).
+    ///
+    /// Returns `NaN` rather than silently returning `0.0` if the inner integral fails (use
+    /// [`Self::try_eval_unnorm_and_grad`] or [`Self::eval_norm_and_grad`] to inspect the `Err`).
+    pub fn eval_unnorm_and_grad(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> f64 {
+        self.try_eval_unnorm_and_grad(x, params, grad_out)
+            .unwrap_or(f64::NAN)
     }
 
     /// Exact integral of [`ParametricShapeBinPdf::eval_unnorm_and_grad`] over `domain`.
@@ -3192,7 +3242,7 @@ impl ParametricShapeBinPdf {
         } else {
             Vec::new()
         };
-        let val = self.eval_unnorm_and_grad(x, params, &mut gx);
+        let val = self.try_eval_unnorm_and_grad(x, params, &mut gx)?;
         let z = self.integral_and_grad_at(x, domain, params, &mut gz)?;
         if !z.is_finite() || z <= 0.0 {
             return Err(format!("ParametricShapeBinPdf has non-positive integral {z}"));

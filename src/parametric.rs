@@ -442,11 +442,14 @@ impl ParametricChannel {
             }
         }
 
-        let eval_event = |e: usize| -> Result<(f64, Vec<f64>), String> {
+        let eval_event = |e: usize| -> Result<Option<(f64, Vec<f64>)>, String> {
             let we = data.weights.as_ref().map_or(1.0, |ws| ws[e]);
             let mut x_ev = vec![0.0_f64; data.columns.len()];
             for (d, col) in data.columns.iter().enumerate() {
                 x_ev[d] = col[e];
+            }
+            if !event_in_domain(&x_ev, domain) {
+                return Ok(None);
             }
             let mut f_e = 0.0_f64;
             let mut grad_f = vec![0.0_f64; n_params];
@@ -500,14 +503,16 @@ impl ParametricChannel {
                     grad_f[j] -= grad_ntot[j] * inv_ntot;
                 }
             }
-            Ok((we, grad_f))
+            Ok(Some((we, grad_f)))
         };
 
-        if n_events >= PARALLEL_EVENT_THRESHOLD {
+        type EventGradOpt = Option<(f64, Vec<f64>)>;
+        let raw: Result<Vec<EventGradOpt>, String> = if n_events >= PARALLEL_EVENT_THRESHOLD {
             (0..n_events).into_par_iter().map(eval_event).collect()
         } else {
             (0..n_events).map(eval_event).collect()
-        }
+        };
+        Ok(raw?.into_iter().flatten().collect())
     }
 }
 
@@ -533,8 +538,12 @@ pub struct ParametricModel {
     pub constraints: Vec<Constraint>,
     /// Global observables (constraint centers, parallel to `names`).
     pub gobs: Vec<f64>,
-    /// Formula-based Gaussian constraints (`0.5 * (f(args) / sigma)^2`).
+    /// Formula-based Gaussian constraints (`0.5 * ((f(args) - gobs) / sigma)^2`).
     pub formula_constraints: Vec<FormulaConstraint>,
+    /// Global observables for `formula_constraints` (parallel to `formula_constraints`; missing
+    /// entries default to `0.0`). Fluctuated during frequentist toy generation (`PAR-15`) and set
+    /// to `f(params)` during Asimov generation.
+    pub formula_constraint_gobs: Vec<f64>,
     /// Likelihood channels (unbinned, binned parametric, and/or embedded binned datacard templates).
     pub channels: Vec<ParametricChannel>,
     /// Optional metadata hook for Stage 3B-2 `discrete.rs` (`(category_name, active_pdf_index)`).
@@ -543,6 +552,9 @@ pub struct ParametricModel {
     /// to warn when a declared binning is coarser than the narrowest signal feature (where Combine's
     /// binned Asimov would disagree with `hep-combine`'s continuous quadrature Asimov).
     pub observable_nbins: Vec<(String, String, usize)>,
+    /// Diagnostic warnings accumulated during model construction (e.g. out-of-range unbinned
+    /// events dropped under RooFit `CutRange` semantics, `PAR-01`).
+    pub warnings: Vec<String>,
 }
 
 impl Default for ParametricModel {
@@ -563,9 +575,11 @@ impl ParametricModel {
             constraints: Vec::new(),
             gobs: Vec::new(),
             formula_constraints: Vec::new(),
+            formula_constraint_gobs: Vec::new(),
             channels: Vec::new(),
             discrete_indices: Vec::new(),
             observable_nbins: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 
@@ -799,12 +813,35 @@ impl ParametricModel {
             args,
             sigma,
         });
+        if self.formula_constraint_gobs.len() < self.formula_constraints.len() {
+            self.formula_constraint_gobs
+                .resize(self.formula_constraints.len(), 0.0);
+        }
         Ok(idx)
     }
 
     /// Append a validated [`ParametricChannel`] to this model and return its channel index.
-    pub fn add_channel(&mut self, channel: ParametricChannel) -> Result<usize, String> {
+    ///
+    /// For [`ParametricChannel::Unbinned`] channels, events lying strictly outside the declared
+    /// observable `domain` are filtered out (matching RooFit `CutRange` import semantics, `PAR-01`)
+    /// with a counted warning recorded in [`Self::warnings`].
+    pub fn add_channel(&mut self, mut channel: ParametricChannel) -> Result<usize, String> {
         validate_channel(&channel, self.names.len())?;
+        if let ParametricChannel::Unbinned {
+            name,
+            domain,
+            data,
+            ..
+        } = &mut channel
+        {
+            let (filtered, dropped) = filter_dataset_to_domain(data, domain)?;
+            if dropped > 0 {
+                *data = filtered;
+                self.warnings.push(format!(
+                    "channel '{name}': dropped {dropped} unbinned event(s) outside declared observable domain {domain:?} (RooFit CutRange semantics)"
+                ));
+            }
+        }
         let idx = self.channels.len();
         self.channels.push(channel);
         Ok(idx)
@@ -951,7 +988,16 @@ impl ParametricModel {
             )
         })?;
         match (ch, data) {
-            (ParametricChannel::Unbinned { data: dst, observables, .. }, ChannelData::Unbinned(src)) => {
+            (
+                ParametricChannel::Unbinned {
+                    name,
+                    domain,
+                    data: dst,
+                    observables,
+                    ..
+                },
+                ChannelData::Unbinned(src),
+            ) => {
                 src.validate()?;
                 if src.observable_names.len() != observables.len() {
                     return Err(format!(
@@ -960,7 +1006,15 @@ impl ParametricModel {
                         observables.len()
                     ));
                 }
-                *dst = src;
+                let ch_name = name.clone();
+                let dom_copy = domain.clone();
+                let (filtered, dropped) = filter_dataset_to_domain(&src, &dom_copy)?;
+                *dst = filtered;
+                if dropped > 0 {
+                    cloned.warnings.push(format!(
+                        "channel '{ch_name}': dropped {dropped} replacement unbinned event(s) outside declared observable domain {dom_copy:?} (RooFit CutRange semantics)"
+                    ));
+                }
             }
             (
                 ParametricChannel::BinnedParametric {
@@ -1082,6 +1136,13 @@ impl ParametricModel {
         for c in &self.constraints {
             if c.index >= n {
                 return Err(format!("constraint index {} out of range (n={n})", c.index));
+            }
+        }
+        for (i, &v) in self.formula_constraint_gobs.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(format!(
+                    "formula_constraint_gobs[{i}] must be finite, got {v}"
+                ));
             }
         }
         for ch in &self.channels {
@@ -1309,8 +1370,8 @@ impl ParametricModel {
             }
         }
 
-        // Formula-based Gaussian constraints.
-        for fc in &self.formula_constraints {
+        // Formula-based Gaussian constraints: 0.5 * ((f(args) - gobs) / sigma)^2.
+        for (fc_idx, fc) in self.formula_constraints.iter().enumerate() {
             let mut args = Vec::with_capacity(fc.args.len());
             for &k in &fc.args {
                 let Some(&v) = params.get(k) else {
@@ -1318,16 +1379,23 @@ impl ParametricModel {
                 };
                 args.push(v);
             }
+            let gobs = self
+                .formula_constraint_gobs
+                .get(fc_idx)
+                .copied()
+                .unwrap_or(0.0);
             if want_grad {
                 let (val, df) = fc.expr.eval_grad(&args);
-                total_nll += 0.5 * (val / fc.sigma).powi(2);
-                let scale = val / (fc.sigma * fc.sigma);
+                let resid = val - gobs;
+                total_nll += 0.5 * (resid / fc.sigma).powi(2);
+                let scale = resid / (fc.sigma * fc.sigma);
                 for (&k, &d) in fc.args.iter().zip(&df) {
                     grad[k] += scale * d;
                 }
             } else {
                 let val = fc.expr.eval_value(&args);
-                total_nll += 0.5 * (val / fc.sigma).powi(2);
+                let resid = val - gobs;
+                total_nll += 0.5 * (resid / fc.sigma).powi(2);
             }
         }
 
@@ -1341,6 +1409,82 @@ impl ParametricModel {
 // ============================================================================
 // Internal Channel Evaluators
 // ============================================================================
+
+/// Returns `true` iff every integrated observable coordinate `x[d]` (`0..domain.len()`) lies
+/// within `[domain[d].0, domain[d].1]` (inclusive, matching RooFit `CutRange` semantics).
+#[inline]
+fn event_in_domain(x: &[f64], domain: &[(f64, f64)]) -> bool {
+    for (d, &(lo, hi)) in domain.iter().enumerate() {
+        let Some(&xv) = x.get(d) else {
+            return false;
+        };
+        if !xv.is_finite() || xv < lo || xv > hi {
+            return false;
+        }
+    }
+    true
+}
+
+/// Count unbinned events lying strictly outside `domain` along any integrated observable.
+fn count_out_of_domain(data: &UnbinnedDataset, domain: &[(f64, f64)]) -> usize {
+    let n = data.num_events();
+    let mut dropped = 0usize;
+    for e in 0..n {
+        let mut inside = true;
+        for (d, &(lo, hi)) in domain.iter().enumerate() {
+            let xv = data.columns[d][e];
+            if !xv.is_finite() || xv < lo || xv > hi {
+                inside = false;
+                break;
+            }
+        }
+        if !inside {
+            dropped += 1;
+        }
+    }
+    dropped
+}
+
+/// Filter an [`UnbinnedDataset`] to retain only events within `domain` along all integrated
+/// observables (`0..domain.len()`), returning `(filtered_dataset, num_dropped)`.
+fn filter_dataset_to_domain(
+    data: &UnbinnedDataset,
+    domain: &[(f64, f64)],
+) -> Result<(UnbinnedDataset, usize), String> {
+    let n = data.num_events();
+    let n_obs = data.columns.len();
+    let mut keep_indices = Vec::with_capacity(n);
+    for e in 0..n {
+        let mut inside = true;
+        for (d, &(lo, hi)) in domain.iter().enumerate() {
+            let xv = data.columns[d][e];
+            if !xv.is_finite() || xv < lo || xv > hi {
+                inside = false;
+                break;
+            }
+        }
+        if inside {
+            keep_indices.push(e);
+        }
+    }
+    let dropped = n - keep_indices.len();
+    if dropped == 0 {
+        return Ok((data.clone(), 0));
+    }
+    let mut cols = vec![Vec::with_capacity(keep_indices.len()); n_obs];
+    for &e in &keep_indices {
+        for (dst_col, src_col) in cols.iter_mut().zip(&data.columns) {
+            dst_col.push(src_col[e]);
+        }
+    }
+    let ds = UnbinnedDataset::from_columns(data.observable_names.clone(), cols)?;
+    if let Some(ws) = &data.weights {
+        let filtered_ws: Vec<f64> = keep_indices.iter().map(|&e| ws[e]).collect();
+        Ok((ds.with_weights(filtered_ws)?, dropped))
+    } else {
+        Ok((ds, dropped))
+    }
+}
 
 fn validate_channel(ch: &ParametricChannel, n_model_params: usize) -> Result<(), String> {
     match ch {
@@ -1562,6 +1706,8 @@ fn prepare_unbinned_components(
 struct ChunkAccum {
     sum_ll: f64,
     sum_w: f64,
+    sum_w_raw: f64,
+    sum_w2_raw: f64,
     sum_s: Vec<f64>,
     grad_data: Vec<f64>,
 }
@@ -1583,6 +1729,8 @@ fn eval_unbinned_chunk(
 
     let mut sum_ll = 0.0_f64;
     let mut sum_w = 0.0_f64;
+    let mut sum_w_raw = 0.0_f64;
+    let mut sum_w2_raw = 0.0_f64;
     let mut sum_s = vec![0.0_f64; n_comp];
     let mut grad_data = if want_grad {
         vec![0.0_f64; n_params]
@@ -1599,11 +1747,16 @@ fn eval_unbinned_chunk(
     };
 
     for e in range {
-        let w_raw = data.weights.as_ref().map_or(1.0, |ws| ws[e]);
-        let we = if weight_squared { w_raw * w_raw } else { w_raw };
         for (d, col) in data.columns.iter().enumerate() {
             x_ev[d] = col[e];
         }
+        // PAR-01 defense in depth: never evaluate events outside the declared observable domain
+        // against a domain-normalized PDF, even if channel data was mutated directly.
+        if !event_in_domain(&x_ev, domain) {
+            continue;
+        }
+        let w_raw = data.weights.as_ref().map_or(1.0, |ws| ws[e]);
+        let we = if weight_squared { w_raw * w_raw } else { w_raw };
 
         let mut f_e = 0.0_f64;
         for c in 0..n_comp {
@@ -1621,6 +1774,8 @@ fn eval_unbinned_chunk(
 
         sum_ll += we * f_e.ln();
         sum_w += we;
+        sum_w_raw += w_raw;
+        sum_w2_raw += w_raw * w_raw;
 
         if want_grad && we != 0.0 {
             let inv_f = we / f_e;
@@ -1667,6 +1822,8 @@ fn eval_unbinned_chunk(
     Ok(ChunkAccum {
         sum_ll,
         sum_w,
+        sum_w_raw,
+        sum_w2_raw,
         sum_s,
         grad_data,
     })
@@ -1699,21 +1856,8 @@ fn eval_unbinned_channel(
         ));
     }
 
-    // Extended term weight scaling in weight-squared (RooFit SumW2Error) mode:
-    // ext_scale = sum(w^2) / sum(w) when weighted, else 1.0.
-    let ext_scale = if weight_squared && data.weights.is_some() {
-        let sw = data.sum_weights;
-        if sw.abs() > 0.0 {
-            data.sum_weights_sq() / sw
-        } else {
-            1.0
-        }
-    } else {
-        1.0
-    };
-
-    let (sum_ll, sum_w, sum_s) = if n_events == 0 {
-        (0.0, 0.0, vec![0.0; n_comp])
+    let (sum_ll, sum_w, sum_w_raw, sum_w2_raw, sum_s) = if n_events == 0 {
+        (0.0, 0.0, 0.0, 0.0, vec![0.0; n_comp])
     } else if n_events >= PARALLEL_EVENT_THRESHOLD {
         let n_chunks = n_events.div_ceil(PARALLEL_CHUNK_SIZE);
         let chunks: Result<Vec<ChunkAccum>, String> = (0..n_chunks)
@@ -1737,10 +1881,14 @@ fn eval_unbinned_channel(
         // Deterministic sequential reduction over chunks in index order.
         let mut tot_ll = 0.0_f64;
         let mut tot_w = 0.0_f64;
+        let mut tot_w_raw = 0.0_f64;
+        let mut tot_w2_raw = 0.0_f64;
         let mut tot_s = vec![0.0_f64; n_comp];
         for ch in chunks {
             tot_ll += ch.sum_ll;
             tot_w += ch.sum_w;
+            tot_w_raw += ch.sum_w_raw;
+            tot_w2_raw += ch.sum_w2_raw;
             for (dst, &src) in tot_s.iter_mut().zip(&ch.sum_s) {
                 *dst += src;
             }
@@ -1750,7 +1898,7 @@ fn eval_unbinned_channel(
                 }
             }
         }
-        (tot_ll, tot_w, tot_s)
+        (tot_ll, tot_w, tot_w_raw, tot_w2_raw, tot_s)
     } else {
         let ch = eval_unbinned_chunk(
             0..n_events,
@@ -1767,7 +1915,19 @@ fn eval_unbinned_channel(
                 *dst += src;
             }
         }
-        (ch.sum_ll, ch.sum_w, ch.sum_s)
+        (ch.sum_ll, ch.sum_w, ch.sum_w_raw, ch.sum_w2_raw, ch.sum_s)
+    };
+
+    // Extended term weight scaling in weight-squared (RooFit SumW2Error) mode:
+    // ext_scale = sum(w^2) / sum(w) over in-domain events when weighted, else 1.0.
+    let ext_scale = if weight_squared && data.weights.is_some() {
+        if sum_w_raw.abs() > 0.0 {
+            sum_w2_raw / sum_w_raw
+        } else {
+            1.0
+        }
+    } else {
+        1.0
     };
 
     let nll = if extended {
@@ -2006,6 +2166,11 @@ pub struct ParametricFitOptions {
     /// Compute RooFit-compatible `SumW2Error(true)` covariance $\Sigma = H_1^{-1} H_2 H_1^{-1}$
     /// for weighted datasets (default `false`).
     pub sumw2_error: bool,
+    /// Compute asymptotically exact Huber–White / Langenbruch sandwich covariance
+    /// $\Sigma = H^{-1} J H^{-1}$ via [`ParametricModel::sandwich_covariance`] for weighted
+    /// datasets (matching RooFit `AsymptoticError(true)`, default `false`). Takes precedence over
+    /// `sumw2_error` if both are enabled.
+    pub asymptotic_error: bool,
     /// Invert the final Hessian and compute covariance / parameter errors / eigendecomposition (default `true`).
     pub compute_covariance: bool,
 }
@@ -2016,6 +2181,7 @@ impl Default for ParametricFitOptions {
             tolerance: 1e-6,
             max_newton: 50,
             sumw2_error: false,
+            asymptotic_error: false,
             compute_covariance: true,
         }
     }
@@ -2256,6 +2422,37 @@ pub fn fit_parametric_with(
         fixed_text.join(", ")
     ));
 
+    let mut warnings: Vec<String> = model.warnings.clone();
+    for ch in &model.channels {
+        if let ParametricChannel::Unbinned {
+            name,
+            domain,
+            data,
+            masked,
+            ..
+        } = ch
+        {
+            if !*masked {
+                let n_out = count_out_of_domain(data, domain);
+                if n_out > 0 {
+                    warnings.push(format!(
+                        "channel '{name}': ignoring {n_out} unbinned event(s) strictly outside observable domain {domain:?} (RooFit CutRange semantics)"
+                    ));
+                }
+            }
+        }
+    }
+    if opts.compute_covariance
+        && model.has_weighted_channels()
+        && !opts.sumw2_error
+        && !opts.asymptotic_error
+    {
+        warnings.push(
+            "weighted dataset fitted without --sumw2 or --asymptotic-error: reported Hesse errors assume unweighted Poisson counts and may misestimate uncertainty"
+                .to_string(),
+        );
+    }
+
     let mut x0: Vec<f64> = free.iter().map(|&i| full[i]).collect();
     if x0.is_empty() {
         let nll = fg(&x0).0;
@@ -2275,7 +2472,7 @@ pub fn fit_parametric_with(
             seconds: t0.elapsed().as_secs_f64(),
             eigenvalues: Vec::new(),
             eigenvectors: DMatrix::zeros(0, 0),
-            warnings: Vec::new(),
+            warnings,
             point: full,
             at_bound: Vec::new(),
         });
@@ -2487,37 +2684,106 @@ pub fn fit_parametric_with(
     let converged =
         nll.is_finite() && edm.is_finite() && edm >= 0.0 && edm < opts.tolerance && free_smallest > 0.0;
 
+    let point = expand(&x);
+
+    // PAR-11 & PAR-12: Exclude parameters held at active bounds before inverting the Hessian
+    // (zeroing held rows/cols, matching `fit.rs` EXT-26 / Minuit), slice H2 identically under
+    // `--sumw2`, wire `opts.asymptotic_error` to `sandwich_covariance`, and never clamp negative
+    // diagonal variances to 0.0 (return NaN + warning).
     let (covariance, errors) = if h_finite && opts.compute_covariance {
-        match h.clone().try_inverse() {
-            Some(h_inv) => {
-                let cov = if opts.sumw2_error && model.has_weighted_channels() {
-                    let fg_w2 = |xf: &[f64]| -> (f64, Vec<f64>) {
-                        let (v, gr) = model.nll_and_grad_weight_squared(&expand(xf));
-                        (v, free.iter().map(|&i| gr[i]).collect())
-                    };
-                    let h2 = adaptive_hessian(&fg_w2, &x, &bounds);
-                    if h2.iter().all(|v| v.is_finite()) {
-                        let raw = &h_inv * &h2 * &h_inv;
-                        (&raw + raw.transpose()) * 0.5
-                    } else {
-                        DMatrix::from_element(n, n, f64::NAN)
-                    }
-                } else {
-                    (&h_inv + h_inv.transpose()) * 0.5
-                };
-                let errors = (0..n)
-                    .map(|i| {
-                        let diag = cov[(i, i)];
-                        if diag.is_finite() {
-                            diag.max(0.0).sqrt()
-                        } else {
-                            f64::NAN
+        let free_idx: Vec<usize> = (0..n).filter(|&i| !held_flags[i]).collect();
+        let free_model_idx: Vec<usize> = free_idx.iter().map(|&i| free[i]).collect();
+        if free_idx.is_empty() {
+            (DMatrix::zeros(n, n), vec![0.0; n])
+        } else {
+            let nf = free_idx.len();
+            let h_free = DMatrix::from_fn(nf, nf, |r, c| h[(free_idx[r], free_idx[c])]);
+            match h_free.clone().try_inverse() {
+                Some(h_inv_raw) => {
+                    let h_inv = (&h_inv_raw + h_inv_raw.transpose()) * 0.5;
+                    let cov_free = if opts.asymptotic_error && model.has_weighted_channels() {
+                        if opts.sumw2_error {
+                            warnings.push(
+                                "both asymptotic_error and sumw2_error were requested; using exact Huber-White sandwich covariance (asymptotic_error)"
+                                    .to_string(),
+                            );
                         }
-                    })
-                    .collect();
-                (cov, errors)
+                        match model.sandwich_covariance(&point, &free_model_idx, &h_inv) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                warnings.push(format!(
+                                    "asymptotic_error sandwich covariance failed: {e}"
+                                ));
+                                DMatrix::from_element(nf, nf, f64::NAN)
+                            }
+                        }
+                    } else if opts.sumw2_error && model.has_weighted_channels() {
+                        let x_free: Vec<f64> = free_idx.iter().map(|&i| x[i]).collect();
+                        let bounds_free: Vec<(f64, f64)> =
+                            free_idx.iter().map(|&i| bounds[i]).collect();
+                        let fg_w2 = |xf: &[f64]| -> (f64, Vec<f64>) {
+                            let mut x_all = x.clone();
+                            for (k, &fi) in free_idx.iter().enumerate() {
+                                x_all[fi] = xf[k];
+                            }
+                            let (v, gr) = model.nll_and_grad_weight_squared(&expand(&x_all));
+                            (v, free_model_idx.iter().map(|&gi| gr[gi]).collect())
+                        };
+                        let h2_free = adaptive_hessian(&fg_w2, &x_free, &bounds_free);
+                        if h2_free.iter().all(|v| v.is_finite()) {
+                            let raw = &h_inv * &h2_free * &h_inv;
+                            (&raw + raw.transpose()) * 0.5
+                        } else {
+                            warnings.push(
+                                "weight-squared Hessian H2 contains non-finite entries; SumW2 covariance unavailable"
+                                    .to_string(),
+                            );
+                            DMatrix::from_element(nf, nf, f64::NAN)
+                        }
+                    } else {
+                        h_inv
+                    };
+
+                    let mut cov = DMatrix::zeros(n, n);
+                    for (r, &i) in free_idx.iter().enumerate() {
+                        for (c, &j) in free_idx.iter().enumerate() {
+                            cov[(i, j)] = cov_free[(r, c)];
+                        }
+                    }
+                    let mut has_neg_var = false;
+                    let errors = (0..n)
+                        .map(|i| {
+                            if held_flags[i] {
+                                0.0
+                            } else {
+                                let diag = cov[(i, i)];
+                                if diag.is_finite() && diag >= 0.0 {
+                                    diag.sqrt()
+                                } else {
+                                    if diag.is_finite() && diag < 0.0 {
+                                        has_neg_var = true;
+                                    }
+                                    f64::NAN
+                                }
+                            }
+                        })
+                        .collect();
+                    if has_neg_var {
+                        warnings.push(
+                            "covariance matrix has negative diagonal variance(s); corresponding parameter errors set to NaN (non-positive-definite Hessian)"
+                                .to_string(),
+                        );
+                    }
+                    (cov, errors)
+                }
+                None => {
+                    warnings.push(
+                        "active-free Hessian is singular; covariance and parameter errors set to NaN"
+                            .to_string(),
+                    );
+                    (DMatrix::from_element(n, n, f64::NAN), vec![f64::NAN; n])
+                }
             }
-            None => (DMatrix::from_element(n, n, f64::NAN), vec![f64::NAN; n]),
         }
     } else {
         (DMatrix::from_element(n, n, f64::NAN), vec![f64::NAN; n])
@@ -2542,7 +2808,6 @@ pub fn fit_parametric_with(
         g(smallest, 3)
     ));
 
-    let point = expand(&x);
     Ok(FitResult {
         names,
         values: x,
@@ -2555,7 +2820,7 @@ pub fn fit_parametric_with(
         seconds,
         eigenvalues,
         eigenvectors,
-        warnings: Vec::new(),
+        warnings,
         point,
         at_bound,
     })
@@ -3274,6 +3539,18 @@ pub fn generate_asimov_parametric_at(
     for c in &asimov.constraints {
         if c.index < asimov.gobs.len() {
             asimov.gobs[c.index] = params[c.index];
+        }
+    }
+    if !asimov.formula_constraints.is_empty() {
+        asimov
+            .formula_constraint_gobs
+            .resize(asimov.formula_constraints.len(), 0.0);
+        for (fc_idx, fc) in asimov.formula_constraints.iter().enumerate() {
+            let args: Vec<f64> = fc.args.iter().map(|&k| params[k]).collect();
+            let val0 = fc.expr.eval_value(&args);
+            if val0.is_finite() {
+                asimov.formula_constraint_gobs[fc_idx] = val0;
+            }
         }
     }
 
@@ -4399,6 +4676,26 @@ pub fn generate_toy_parametric(
         }
         toy.gobs[c.index] = c.sample_gobs(params[c.index], rng);
     }
+    // Fluctuate formula-constraint global observables (PAR-15) so frequentist toys are not
+    // under-dispersed for formula-based Gaussian constraints.
+    if !toy.formula_constraints.is_empty() {
+        toy.formula_constraint_gobs
+            .resize(toy.formula_constraints.len(), 0.0);
+        for (fc_idx, fc) in toy.formula_constraints.iter().enumerate() {
+            if !fc.args.is_empty() && fc.args.iter().all(|k| toy.constant.contains(k)) {
+                continue;
+            }
+            let args: Vec<f64> = fc.args.iter().map(|&k| params[k]).collect();
+            let val0 = fc.expr.eval_value(&args);
+            if !val0.is_finite() {
+                return Err(format!(
+                    "generate_toy_parametric: formula constraint '{}' evaluated to non-finite {val0}",
+                    fc.name
+                ));
+            }
+            toy.formula_constraint_gobs[fc_idx] = rng.normal(val0, fc.sigma);
+        }
+    }
 
     for ch in &mut toy.channels {
         match ch {
@@ -4425,10 +4722,33 @@ pub fn generate_toy_parametric(
                     yields.push(nu);
                 }
 
+                // Check prototype event weights (PAR-15): support compound-Poisson weighted toy
+                // generation when all prototype weights are strictly positive, and error cleanly
+                // on non-positive weights rather than silently ignoring them.
+                let proto_weights: Option<&[f64]> = match &data.weights {
+                    Some(ws) if ws.iter().any(|&w| (w - 1.0).abs() > 1e-12) => {
+                        if ws.is_empty() {
+                            return Err(format!(
+                                "generate_toy_parametric: weighted channel '{name}' has no prototype events to resample weights from"
+                            ));
+                        }
+                        if ws.iter().any(|&w| !w.is_finite() || w <= 0.0) {
+                            return Err(format!(
+                                "generate_toy_parametric: weighted channel '{name}' has non-positive event weights; compound-Poisson weighted toy generation requires strictly positive prototype weights"
+                            ));
+                        }
+                        Some(ws.as_slice())
+                    }
+                    _ => None,
+                };
+                let mean_w = proto_weights.map_or(1.0, |ws| {
+                    ws.iter().copied().sum::<f64>() / (ws.len() as f64)
+                });
+
                 let counts: Vec<usize> = if *extended {
                     yields
                         .iter()
-                        .map(|&nu| rng.poisson(nu).max(0.0).round() as usize)
+                        .map(|&nu| rng.poisson(nu / mean_w).max(0.0).round() as usize)
                         .collect()
                 } else {
                     let n_fixed = data.num_events();
@@ -4455,6 +4775,8 @@ pub fn generate_toy_parametric(
 
                 let total_n: usize = counts.iter().sum();
                 let mut cols = vec![Vec::with_capacity(total_n); n_obs];
+                let mut toy_weights: Option<Vec<f64>> =
+                    proto_weights.map(|_| Vec::with_capacity(total_n));
 
                 for (c, &nc) in counts.iter().enumerate() {
                     if nc == 0 {
@@ -4465,9 +4787,18 @@ pub fn generate_toy_parametric(
                         for d in 0..n_obs {
                             cols[d].extend_from_slice(&sampled[d]);
                         }
+                        if let (Some(ws), Some(tw)) = (proto_weights, toy_weights.as_mut()) {
+                            let nw = ws.len();
+                            for _ in 0..nc {
+                                let pick = ((rng.uniform() * nw as f64).floor() as usize).min(nw - 1);
+                                tw.push(ws[pick]);
+                            }
+                        }
                     } else {
                         // Conditional-only observables: bootstrap conditioning values from existing data,
                         // then sample the 1D integrated observable conditioned on each draw.
+                        // When weighted, uniform index selection coupled with `ws[pick]` weight
+                        // preserves exact weighted expectation and compound-Poisson variance.
                         let orig_n = data.num_events();
                         if orig_n == 0 {
                             return Err(format!(
@@ -4497,13 +4828,22 @@ pub fn generate_toy_parametric(
                             for d in 1..n_obs {
                                 cols[d].push(cond_x[d]);
                             }
+                            if let (Some(ws), Some(tw)) = (proto_weights, toy_weights.as_mut()) {
+                                tw.push(ws[pick]);
+                            }
                         }
                     }
                 }
 
-                *data = UnbinnedDataset::from_columns(observables.clone(), cols)?;
+                let ds = UnbinnedDataset::from_columns(observables.clone(), cols)?;
+                *data = if let Some(tw) = toy_weights {
+                    ds.with_weights(tw)?
+                } else {
+                    ds
+                };
             }
             ParametricChannel::BinnedParametric {
+                name,
                 bin_edges,
                 components,
                 data,
@@ -4524,11 +4864,42 @@ pub fn generate_toy_parametric(
                         expected[b] += nu * probs[b];
                     }
                 }
-                data.counts = expected
-                    .into_iter()
-                    .map(|mu| rng.poisson(mu.max(0.0)))
-                    .collect();
-                data.sumw2 = None;
+                let is_weighted_binned = data.sumw2.as_ref().is_some_and(|s2| {
+                    s2.iter()
+                        .zip(&data.counts)
+                        .any(|(&s, &c)| (s - c).abs() > 1e-9 * (1.0 + c))
+                });
+                if is_weighted_binned {
+                    let s2 = data.sumw2.as_ref().unwrap();
+                    let sum_c: f64 = data.counts.iter().copied().sum();
+                    let sum_s2: f64 = s2.iter().copied().sum();
+                    if sum_c <= 0.0 || sum_s2 <= 0.0 {
+                        return Err(format!(
+                            "generate_toy_parametric: weighted binned channel '{name}' has non-positive prototype count/sumw2 totals"
+                        ));
+                    }
+                    let avg_alpha = sum_s2 / sum_c;
+                    let mut toy_counts = Vec::with_capacity(n_bins);
+                    let mut toy_sumw2 = Vec::with_capacity(n_bins);
+                    for (b, &mu) in expected.iter().enumerate() {
+                        let alpha_b = if data.counts[b] > 0.0 && s2[b] > 0.0 {
+                            s2[b] / data.counts[b]
+                        } else {
+                            avg_alpha
+                        };
+                        let k = rng.poisson((mu / alpha_b).max(0.0));
+                        toy_counts.push(alpha_b * k);
+                        toy_sumw2.push(alpha_b * alpha_b * k);
+                    }
+                    data.counts = toy_counts;
+                    data.sumw2 = Some(toy_sumw2);
+                } else {
+                    data.counts = expected
+                        .into_iter()
+                        .map(|mu| rng.poisson(mu.max(0.0)))
+                        .collect();
+                    data.sumw2 = None;
+                }
             }
             ParametricChannel::BinnedTemplate {
                 model: sub_model,

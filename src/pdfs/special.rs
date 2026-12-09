@@ -647,8 +647,36 @@ pub(crate) fn graded_mesh_edges_params(
     out
 }
 
+/// Typed error returned by [`adaptive_integrate_vec_typed`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum QuadError {
+    /// Non-finite integration bounds `[a, b]`.
+    InvalidBounds { a: f64, b: f64 },
+    /// Non-finite integrand value encountered on subinterval `[x0, x1]`.
+    NonFiniteIntegrand { x0: f64, x1: f64 },
+    /// Adaptive bisection exceeded the hard subinterval limit at tolerance `rtol`.
+    SubintervalLimitExceeded { limit: usize, rtol: f64 },
+}
+
+impl std::fmt::Display for QuadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidBounds { a, b } => write!(f, "non-finite integration bounds [{a}, {b}]"),
+            Self::NonFiniteIntegrand { x0, x1 } => {
+                write!(f, "non-finite integrand encountered on [{x0}, {x1}]")
+            }
+            Self::SubintervalLimitExceeded { limit, rtol } => write!(
+                f,
+                "adaptive vector quadrature exceeded subinterval limit ({limit}) at rtol={rtol:.1e}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for QuadError {}
+
 /// Adaptive Gauss–Kronrod (G7/K15) integration of a scalar value and `n_extra` gradient components
-/// simultaneously in a single quadrature pass, optionally pre-split at sorted interior `breakpoints`.
+/// simultaneously in a single quadrature pass, returning a typed [`QuadError`].
 ///
 /// Always seeds a minimum initial panel subdivision (so narrow peaks cannot slip between single-panel
 /// nodes) and evaluates all initial seed panels before refinement to obtain a global scale estimate
@@ -656,21 +684,21 @@ pub(crate) fn graded_mesh_edges_params(
 ///
 /// The closure `f(x, extra_out)` must return the scalar integrand and write (overwrite) `extra_out`
 /// with length `n_extra`.
-pub fn adaptive_integrate_vec<F: FnMut(f64, &mut [f64]) -> f64>(
+pub fn adaptive_integrate_vec_typed<F: FnMut(f64, &mut [f64]) -> f64>(
     a: f64,
     b: f64,
     n_extra: usize,
     cfg: QuadConfig,
     breakpoints: &[f64],
     mut f: F,
-) -> Result<(f64, Vec<f64>), String> {
+) -> Result<(f64, Vec<f64>), QuadError> {
     let QuadConfig {
         rtol,
         atol,
         max_depth,
     } = cfg;
     if !a.is_finite() || !b.is_finite() {
-        return Err(format!("non-finite integration bounds [{a}, {b}]"));
+        return Err(QuadError::InvalidBounds { a, b });
     }
     if a == b {
         return Ok((0.0, vec![0.0; n_extra]));
@@ -713,7 +741,7 @@ pub fn adaptive_integrate_vec<F: FnMut(f64, &mut [f64]) -> f64>(
     let mut scratch_l = vec![0.0_f64; n_extra];
     let mut scratch_r = vec![0.0_f64; n_extra];
 
-    let mut eval_panel = |x0: f64, x1: f64, depth: usize| -> Result<Panel, String> {
+    let mut eval_panel = |x0: f64, x1: f64, depth: usize| -> Result<Panel, QuadError> {
         let mid = 0.5 * (x0 + x1);
         let half = 0.5 * (x1 - x0);
 
@@ -752,7 +780,7 @@ pub fn adaptive_integrate_vec<F: FnMut(f64, &mut [f64]) -> f64>(
         res_k *= half;
         res_g *= half;
         if !res_k.is_finite() {
-            return Err(format!("non-finite integrand encountered on [{x0}, {x1}]"));
+            return Err(QuadError::NonFiniteIntegrand { x0, x1 });
         }
         let mut err_ext = vec![0.0_f64; n_extra];
         for j in 0..n_extra {
@@ -827,7 +855,10 @@ pub fn adaptive_integrate_vec<F: FnMut(f64, &mut [f64]) -> f64>(
         }
         n_panels += 2;
         if n_panels > max_subintervals {
-            return Err("adaptive vector quadrature exceeded subinterval limit".into());
+            return Err(QuadError::SubintervalLimitExceeded {
+                limit: max_subintervals,
+                rtol,
+            });
         }
         let mid = 0.5 * (p.x0 + p.x1);
         let left = eval_panel(p.x0, mid, p.depth + 1)?;
@@ -860,6 +891,26 @@ pub fn adaptive_integrate_vec<F: FnMut(f64, &mut [f64]) -> f64>(
     Ok((total_val, total_ext))
 }
 
+/// Adaptive Gauss–Kronrod (G7/K15) integration of a scalar value and `n_extra` gradient components
+/// simultaneously in a single quadrature pass, optionally pre-split at sorted interior `breakpoints`.
+///
+/// Always seeds a minimum initial panel subdivision (so narrow peaks cannot slip between single-panel
+/// nodes) and evaluates all initial seed panels before refinement to obtain a global scale estimate
+/// (so `atol = 0.0` is strictly invariant under constant rescaling of the integrand).
+///
+/// The closure `f(x, extra_out)` must return the scalar integrand and write (overwrite) `extra_out`
+/// with length `n_extra`.
+pub fn adaptive_integrate_vec<F: FnMut(f64, &mut [f64]) -> f64>(
+    a: f64,
+    b: f64,
+    n_extra: usize,
+    cfg: QuadConfig,
+    breakpoints: &[f64],
+    f: F,
+) -> Result<(f64, Vec<f64>), String> {
+    adaptive_integrate_vec_typed(a, b, n_extra, cfg, breakpoints, f).map_err(|e| e.to_string())
+}
+
 /// Helper for Landau steepest-descent contour: $\ln g(\pi - s)$ where $g(t) = (t / \sin t) e^{-t \cot t}$,
 /// strictly decreasing from $+\infty$ at $s \to 0^+$ to $-1$ at $s \to \pi^-$.
 #[inline]
@@ -870,7 +921,7 @@ fn landau_log_g_from_s(s: f64) -> f64 {
     let t = PI - s;
     if t < 1e-6 {
         let t2 = t * t;
-        return -1.0 + 0.5 * t2 + (7.0 / 360.0) * t2 * t2;
+        return -1.0 + 0.5 * t2 + (1.0 / 36.0) * t2 * t2;
     }
     let (sn, cs) = s.sin_cos();
     t * (cs / sn) + (t / sn).ln()
@@ -932,24 +983,54 @@ pub fn landau_pdf_deriv_cdf(lam: f64) -> (f64, f64, f64) {
             (f64::NAN, f64::NAN, f64::NAN)
         };
     }
-    // For lam < -10: u(0) = exp(-lam - 1) > e^9 ~ 8103 => exp(-u) < 10^{-3500}
-    if lam < -10.0 {
-        return (0.0, 0.0, 0.0);
+    // Deep left tail: u0 = exp(|lam| - 1). For lam < -7.5, u0 > 665 => exp(-u0) < 1e-289;
+    // use the saddle-point asymptotic expansion (with exact positive +(|lam|-1)/2 exponent):
+    //   phi_L(lam) ~ (1/sqrt(2*pi)) * exp(+(|lam|-1)/2 - u0) * (1 + 1/(24*u0) - 23/(1152*u0^2))
+    // which smoothly underflows to 0.0 below lam ~ -7.7 while matching the contour integral to
+    // < 1e-9 relative accuracy near lam = -7.5.
+    if lam < -7.5 {
+        let half_arg = 0.5 * (-lam - 1.0);
+        if half_arg > 350.0 {
+            return (0.0, 0.0, 0.0);
+        }
+        let u0 = (-lam - 1.0).exp();
+        if !u0.is_finite() || u0 > 745.0 {
+            return (0.0, 0.0, 0.0);
+        }
+        let inv_u0 = 1.0 / u0;
+        let log_pref = half_arg - u0 - 0.5 * (2.0 * PI).ln();
+        let pdf_series = 1.0 + inv_u0 * (1.0 / 24.0 - (23.0 / 1152.0) * inv_u0);
+        let pdf = log_pref.exp() * pdf_series;
+        let dpdf = pdf * (u0 - 0.5 + (1.0 / 24.0) * inv_u0);
+        let cdf_series = 1.0 - (11.0 / 24.0) * inv_u0;
+        let cdf = (log_pref - (-lam - 1.0)).exp() * cdf_series;
+        return (pdf.max(0.0), dpdf, cdf.clamp(0.0, 1.0));
     }
 
-    let s_min = landau_find_s(lam + 4.0); // u = e^4 ~ 54.6 (exp(-u) < 2e-24)
+    // Use lam + 6.7 (u = e^{6.7} ~ 812, exp(-u) = 0 in f64) so s_min stays strictly < PI
+    // across the entire non-underflowing left tail down to lam = -7.5 (PDF-08).
+    let s_min = landau_find_s(lam + 6.7);
     let s_mid = landau_find_s(lam); // u = 1 (peak of u*exp(-u))
     let s_q1 = landau_find_s(lam - 6.0); // u = e^{-6}
     let s_max = landau_find_s(lam - 42.0); // u = e^{-42} (1 - exp(-u) < 6e-19)
+    // In the left tail (lam < -1), the integrand concentrates in a Gaussian layer of width
+    // sigma_t = exp((lam + 1)/2) adjacent to s = PI (t = 0). Adding a split at 5*sigma_t
+    // resolves the peak to ~15 digits all the way to lam = -7.5.
+    let s_tail = if lam < -1.0 {
+        let half_w = 5.0 * (0.5 * (lam + 1.0)).exp();
+        (PI - half_w).clamp(s_min, PI)
+    } else {
+        s_min
+    };
 
     let inv_pi = 1.0 / PI;
     let mut cdf = (PI - s_max) * inv_pi;
     let mut pdf = 0.0_f64;
     let mut dpdf = 0.0_f64;
 
-    let mut edges = [0.0_f64; 4];
+    let mut edges = [0.0_f64; 5];
     let mut n_edges = 0usize;
-    for &cand in &[s_min, s_mid, s_q1, s_max] {
+    for &cand in &[s_min, s_tail, s_mid, s_q1, s_max] {
         if n_edges == 0 || cand > edges[n_edges - 1] + 1e-15 {
             edges[n_edges] = cand;
             n_edges += 1;
@@ -974,7 +1055,7 @@ pub fn landau_pdf_deriv_cdf(lam: f64) -> (f64, f64, f64) {
                     let s = ls.exp();
                     let wt = wi * half * s * inv_pi;
                     let lu = landau_log_g_from_s(s) - lam;
-                    if lu < 6.0 {
+                    if lu < 7.0 {
                         let u = lu.exp();
                         let eu = (-u).exp();
                         let ueu = u * eu;
@@ -992,7 +1073,7 @@ pub fn landau_pdf_deriv_cdf(lam: f64) -> (f64, f64, f64) {
                 for &s in &[mid - d, mid + d] {
                     let wt = wi * half * inv_pi;
                     let lu = landau_log_g_from_s(s) - lam;
-                    if lu < 6.0 {
+                    if lu < 7.0 {
                         let u = lu.exp();
                         let eu = (-u).exp();
                         let ueu = u * eu;
@@ -1006,6 +1087,37 @@ pub fn landau_pdf_deriv_cdf(lam: f64) -> (f64, f64, f64) {
     }
 
     (pdf.max(0.0), dpdf, cdf.clamp(0.0, 1.0))
+}
+
+/// Standard Landau log-density $\ln\phi_L(\lambda)$ and its derivative $\phi_L'(\lambda)/\phi_L(\lambda)$,
+/// remaining finite and accurate even in the extreme left tail ($\lambda \ll -7$) where $\phi_L(\lambda)$
+/// underflows IEEE-754 `f64`.
+pub fn landau_log_pdf_and_deriv(lam: f64) -> (f64, f64) {
+    if !lam.is_finite() {
+        return if lam.is_nan() {
+            (f64::NAN, f64::NAN)
+        } else {
+            (f64::NEG_INFINITY, 0.0)
+        };
+    }
+    if lam >= -7.0 {
+        let (p, dp, _) = landau_pdf_deriv_cdf(lam);
+        if p > 0.0 {
+            return (p.ln(), dp / p);
+        }
+    }
+    let arg = -lam - 1.0;
+    if arg > 700.0 {
+        return (f64::NEG_INFINITY, f64::INFINITY);
+    }
+    let u0 = arg.exp();
+    let inv_u0 = 1.0 / u0;
+    let corr = 1.0 + inv_u0 * (1.0 / 24.0 - (23.0 / 1152.0) * inv_u0);
+    let log_p = 0.5 * arg - u0 - 0.5 * (2.0 * PI).ln() + corr.ln();
+    let dcorr_du0 = -inv_u0 * inv_u0 * (1.0 / 24.0 - (23.0 / 576.0) * inv_u0);
+    // du0/dlam = -u0 => d/dlam log(corr) = -u0 * dcorr_du0 / corr
+    let dlog_p = u0 - 0.5 - u0 * dcorr_du0 / corr;
+    (log_p, dlog_p)
 }
 
 /// Standard Landau density $\phi_L(\lambda)$ (matches `TMath::Landau(lam, 0, 1, false)`).

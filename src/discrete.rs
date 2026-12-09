@@ -11,15 +11,20 @@
 //! - Four envelope solvers ([`EnvelopeStrategy`]):
 //!   - [`EnvelopeStrategy::Exhaustive`]: exact enumeration over $\prod_s K_s$ combinations;
 //!   - [`EnvelopeStrategy::CoordDescent`]: CMS Combine's `CascadeMinimizer` discrete coordinate descent;
-//!   - [`EnvelopeStrategy::BranchAndBound`]: *Beyond Combine* exact branch-and-bound pruning using
-//!     provably sound per-channel uncoupled lower bounds with multi-start sub-fits and leaf bound
-//!     verification;
+//!   - [`EnvelopeStrategy::BranchAndBound`]: *Beyond Combine* branch-and-bound pruning using
+//!     per-channel uncoupled lower bounds (exact *conditional* on each non-convex relaxation
+//!     sub-fit attaining its global minimum via multi-start search, with automatic leaf bound
+//!     verification and exhaustive fallback on any detected violation);
 //!   - [`EnvelopeStrategy::Auto`]: `Exhaustive` for $\le 2048$ combos (guaranteeing exact envelope
-//!     optima and exact Laplace-BMA weights), else `CoordDescent` (explicitly flagged as heuristic).
-//! - Smooth Laplace-BMA / Akaike model-averaging diagnostics (`REV-STAT-13`): exact overflow-free
-//!   weights $w_{\vec k} \propto \exp(-\Delta\mathrm{NLL}_{\text{pen}}(\vec k))$ and smooth curve
-//!   $2\Delta\mathrm{NLL}_{\text{BMA}}(\mu) = -2\ln\sum_{\vec k}\exp(-\mathrm{NLL}_{\text{pen}}(\mu; \vec k))$
-//!   (normalized to `0` at its minimum) alongside the exact discrete lower envelope.
+//!     optima and full-space AIC/profile-NLL model-averaging weights), else `CoordDescent`
+//!     (explicitly flagged as heuristic).
+//! - Smooth AIC / penalized profile-NLL model-averaging diagnostics (`REV-STAT-13`): exact
+//!   overflow-free Akaike weights $w_{\vec k} \propto \exp(-\Delta\mathrm{NLL}_{\text{pen}}(\vec k))$
+//!   and smooth log-sum-exp curve
+//!   $2\Delta\mathrm{NLL}_{\text{AIC}}(\mu) = 2\bigl(\mathrm{FE}(\mu) - \min_{\mu'}\mathrm{FE}(\mu')\bigr)$
+//!   where $\mathrm{FE}(\mu) = -\ln\sum_{\vec k}\exp(-\mathrm{NLL}_{\text{pen}}(\mu; \vec k))$
+//!   (normalized to `0` at its minimum over $\mu$, without a Laplace Hessian-determinant or
+//!   prior-volume Occam factor) alongside the exact discrete lower envelope.
 //! - Full statistical drivers: [`fit_discrete`], parallel [`profile_envelope_1d`] (with exact
 //!   switching points and 68%/95% crossings), [`envelope_significance`], [`envelope_limits`],
 //!   stat-only discrete floating ([`DiscreteModel::freeze_constrained_nuisances_keeping_discrete`]),
@@ -209,6 +214,11 @@ impl DiscreteSlot {
     }
 
     /// Effective parameter count $N_{\text{param}}$ for candidate `cand_idx`.
+    ///
+    /// [`DiscreteModel::new`] freezes `cand.n_params` at model construction time (matching CMS
+    /// Combine `RooMultiPdf` construction-time freeze across both binary and declarative paths,
+    /// `PAR-17`); the `constant_mask` fallback applies only if a standalone `DiscreteSlot` is
+    /// queried directly before construction.
     pub fn effective_n_params(&self, cand_idx: usize, constant_mask: &[bool]) -> f64 {
         match self.candidates.get(cand_idx) {
             Some(cand) => cand
@@ -318,6 +328,24 @@ impl DiscreteModel {
                     .collect();
                 cand.own_params.sort_unstable();
                 cand.own_params.dedup();
+            }
+        }
+
+        // Freeze effective `n_params` at model construction time (PAR-17) so declarative and binary
+        // workspace paths use a consistent construction-time penalty count even if parameter
+        // constancy changes later (matching Combine's `RooMultiPdf` convention).
+        let mut init_const_mask = vec![false; base.names.len()];
+        for &idx in &base.constant {
+            if let Some(flag) = init_const_mask.get_mut(idx) {
+                *flag = true;
+            }
+        }
+        for slot in &mut slots {
+            for cand in &mut slot.candidates {
+                if cand.n_params.is_none() {
+                    cand.n_params =
+                        Some(cand.pdf.n_free_shape_params(Some(&init_const_mask)) as f64);
+                }
             }
         }
 
@@ -714,6 +742,7 @@ impl DiscreteModel {
     fn clone_with_datasets_from(&self, src: &ParametricModel) -> DiscreteModel {
         let mut out = self.clone();
         out.base.gobs = src.gobs.clone();
+        out.base.formula_constraint_gobs = src.formula_constraint_gobs.clone();
         for (dst_ch, src_ch) in out.base.channels.iter_mut().zip(&src.channels) {
             match (dst_ch, src_ch) {
                 (
@@ -913,13 +942,16 @@ pub enum EnvelopeStrategy {
     /// to a fixed point with deterministic lowest-index tie-breaking).
     CoordDescent,
     /// Depth-first branch-and-bound pruning using per-channel uncoupled lower bounds
-    /// (`min_{k_s} [NLL_channel_s + pen_s(k_s)]`), exact *given* globally solved relaxation
-    /// sub-fits (with multi-start 1D screening over unconstrained and constrained shared
-    /// parameters, dual warm+cold leaf fits, and automatic leaf bound-violation fallback to
-    /// [`EnvelopeStrategy::Exhaustive`]) (*Beyond Combine*).
+    /// (`min_{k_s} [NLL_channel_s + pen_s(k_s)]`), exact *conditional* on each non-convex
+    /// per-channel relaxation sub-fit attaining its global minimum via multi-start 1D screening
+    /// (with dual warm+cold leaf fits and automatic leaf bound-violation fallback to
+    /// [`EnvelopeStrategy::Exhaustive`]; pruned subtrees are not exhaustively audited, `PAR-10`).
+    /// Requires $\ge 2$ discrete slots and $> 1$ active combination; otherwise falls back to
+    /// `Exhaustive` with an explicit warning.
     BranchAndBound,
     /// Automatic selection: `Exhaustive` when $\prod K_s \le 2048$ (guaranteeing exact envelope
-    /// optima and exact Laplace-BMA weights), else `CoordDescent` (heuristic, explicitly flagged).
+    /// optima and full-space AIC/profile-NLL model-averaging weights), else `CoordDescent`
+    /// (heuristic, explicitly flagged).
     #[default]
     Auto,
 }
@@ -964,8 +996,10 @@ pub struct DiscreteFitResult {
     pub candidates_evaluated: usize,
     /// Per-evaluated-combination record: `(combo, penalized_nll, raw_nll, converged)`.
     pub per_combo_nll: Vec<(Vec<usize>, f64, f64, bool)>,
-    /// Normalized Laplace-BMA / Akaike weights $w_{\vec k} \propto \exp(-\Delta\mathrm{NLL}_{\text{pen}}(\vec k))$
-    /// across all finite evaluated combinations (`sum == 1.0`).
+    /// Normalized AIC / penalized profile-NLL model-averaging weights
+    /// $w_{\vec k} \propto \exp(-\Delta\mathrm{NLL}_{\text{pen}}(\vec k))$ across all finite
+    /// evaluated combinations (`sum == 1.0`). Note: these are Akaike-weighted profile-NLL weights
+    /// (no Laplace Hessian-determinant or prior-volume Occam factor, `PAR-08`).
     ///
     /// Exact over the full discrete space iff [`Self::bma_is_exact`] is `true` (`EXT-10`).
     pub bma_weights: Vec<(Vec<usize>, f64)>,
@@ -976,24 +1010,28 @@ pub struct DiscreteFitResult {
     /// meaning the returned combination is a local optimum rather than a guaranteed global minimum.
     pub is_heuristic: bool,
     /// `true` iff `bma_weights` and [`Self::bma_free_energy`] were computed over all active
-    /// combinations (`resolved_strategy == EnvelopeStrategy::Exhaustive`). When `false`, BMA
-    /// quantities are restricted to the evaluated subset and depend on the solver strategy (`EXT-10`).
+    /// combinations (`resolved_strategy == EnvelopeStrategy::Exhaustive`). When `false`, model
+    /// averaging is restricted to the evaluated subset and depends on the solver strategy (`EXT-10`).
     pub bma_is_exact: bool,
     /// Diagnostic warnings emitted during discrete optimization (e.g., heuristic search,
-    /// non-exact subset BMA, or Branch-and-Bound bound-violation fallback).
+    /// non-exact subset model averaging, single-slot BnB fallback, or Branch-and-Bound
+    /// bound-violation fallback).
     pub warnings: Vec<String>,
 }
 
 impl DiscreteFitResult {
-    /// Smooth Laplace-BMA effective NLL $-\ln \sum_{\vec k} \exp(-\mathrm{NLL}_{\text{pen}}(\vec k))$,
-    /// evaluated overflow-free via log-sum-exp over all finite combinations in `per_combo_nll`.
+    /// Smooth AIC / penalized profile-NLL model-averaged effective NLL
+    /// $-\ln \sum_{\vec k} \exp(-\mathrm{NLL}_{\text{pen}}(\vec k))$ (without a Laplace
+    /// Hessian-determinant Occam factor, `PAR-08`), evaluated overflow-free via log-sum-exp over
+    /// all finite combinations in `per_combo_nll`.
     pub fn bma_free_energy(&self) -> f64 {
-        bma_free_energy_from_records(&self.per_combo_nll)
+        aic_model_avg_free_energy(&self.per_combo_nll)
     }
 }
 
-/// Overflow-free $-\ln \sum_i \exp(-v_i)$ from `(combo, pen_nll, raw_nll, converged)` records.
-fn bma_free_energy_from_records(records: &[(Vec<usize>, f64, f64, bool)]) -> f64 {
+/// Overflow-free AIC / penalized profile-NLL log-sum-exp $-\ln \sum_i \exp(-v_i)$ from
+/// `(combo, pen_nll, raw_nll, converged)` records (no Laplace Hessian-determinant factor, `PAR-08`).
+fn aic_model_avg_free_energy(records: &[(Vec<usize>, f64, f64, bool)]) -> f64 {
     let min_pen = records
         .iter()
         .map(|(_, pen, _, _)| *pen)
@@ -1013,8 +1051,10 @@ fn bma_free_energy_from_records(records: &[(Vec<usize>, f64, f64, bool)]) -> f64
     min_pen - sum_exp.ln()
 }
 
-/// Exact Akaike / Laplace-BMA normalized weights $w_{\vec k} \propto \exp(-(\mathrm{NLL}_{\text{pen}}(\vec k) - m))$.
-fn compute_bma_weights(records: &[(Vec<usize>, f64, f64, bool)]) -> Vec<(Vec<usize>, f64)> {
+/// Exact Akaike / penalized profile-NLL model-averaging weights
+/// $w_{\vec k} \propto \exp(-(\mathrm{NLL}_{\text{pen}}(\vec k) - m))$ (no Laplace
+/// Hessian-determinant or prior-volume Occam factor, `PAR-08`).
+fn compute_aic_model_weights(records: &[(Vec<usize>, f64, f64, bool)]) -> Vec<(Vec<usize>, f64)> {
     let min_pen = records
         .iter()
         .map(|(_, pen, _, _)| *pen)
@@ -1163,7 +1203,7 @@ pub fn fit_discrete_with(
         let fit = fit_parametric_with(&model.base, fixed, start_hint, fit_opts, log)?;
         let raw_nll = fit.nll;
         let per = vec![(Vec::new(), raw_nll, raw_nll, fit.converged)];
-        let bma = compute_bma_weights(&per);
+        let bma = compute_aic_model_weights(&per);
         return Ok(DiscreteFitResult {
             best_combo: Vec::new(),
             best_labels: Vec::new(),
@@ -1289,7 +1329,7 @@ pub fn fit_discrete_with(
         ));
     }
 
-    let bma_weights = compute_bma_weights(&per_combo_nll);
+    let bma_weights = compute_aic_model_weights(&per_combo_nll);
     log(&format!(
         "discrete fit ({resolved_strategy:?}): winner [{}] pen_nll={penalized_nll:.6} (raw={raw_nll:.6} + pen={penalty:.3}), evaluated {candidates_evaluated}/{total_combos}",
         best_labels.join(" / ")
@@ -1937,10 +1977,13 @@ struct BnbOutcome {
 }
 
 /// Solver 3 (*Beyond Combine*): Depth-first branch-and-bound pruning using per-channel uncoupled
-/// lower bounds, exact *given* globally solved relaxation sub-fits (`EXT-01` exact partition +
-/// `EXT-02`/`EXT-33` multi-start sub-fits with constrained shared-parameter 1D screening, dual
-/// warm+cold leaf evaluation, adaptive pruning margin, and automatic leaf lower-bound verification
-/// with fallback to `Exhaustive`).
+/// lower bounds.
+///
+/// **Conditional soundness note (`PAR-10`):** The pruning bound is valid *conditional* on each
+/// (potentially non-convex) per-channel relaxation sub-fit attaining its global minimum. The
+/// multi-start 1D screening (`EXT-02`/`EXT-33`) is a finite-sample global-search heuristic and
+/// pruned subtrees are not exhaustively audited, though every evaluated leaf verifies the bound
+/// invariant and triggers automatic fallback to `Exhaustive` if any violation is detected.
 fn solve_branch_and_bound(
     model: &DiscreteModel,
     fixed: &[(String, f64)],
@@ -1952,7 +1995,10 @@ fn solve_branch_and_bound(
         return Ok(BnbOutcome {
             evals: solve_exhaustive(model, fixed, start_hint, fit_opts)?,
             fell_back_to_exhaustive: true,
-            warnings: Vec::new(),
+            warnings: vec![format!(
+                "BranchAndBound requires >= 2 discrete slots and > 1 active combinations (found {} slot(s), {total_combos} active combination(s)); falling back to Exhaustive evaluation",
+                model.slots.len()
+            )],
         });
     }
 
@@ -2233,6 +2279,9 @@ fn solve_branch_and_bound(
             lower_bound,
             st.best_pen,
         );
+        // Conditional pruning test (PAR-10): valid assuming per-channel relaxation lower bounds
+        // attained their global minima; pruned subtrees are not exhaustively audited, while all
+        // evaluated leaves verify the bound invariant below.
         if st.best_pen.is_finite()
             && lower_bound.is_finite()
             && lower_bound - prune_margin > st.best_pen
@@ -2377,7 +2426,9 @@ pub struct EnvelopePoint {
     pub poi_val: f64,
     /// Exact lower-envelope $2\Delta\mathrm{NLL}_{\text{env}}(\mu) \ge 0$.
     pub delta_2nll: f64,
-    /// Smooth Laplace-BMA $2\Delta\mathrm{NLL}_{\text{BMA}}(\mu) \ge 0$ (`REV-STAT-13`).
+    /// Smooth AIC / penalized profile-NLL model-averaged $2\Delta\mathrm{NLL}(\mu) \ge 0$
+    /// (`REV-STAT-13`, `PAR-07`/`PAR-08`), anchored to `0` at $\min_\mu \mathrm{FE}(\mu)$ across
+    /// the scan (note: pure Akaike weighting without a Laplace Hessian-determinant factor).
     pub bma_delta_2nll: f64,
     /// Winning discrete combination at this POI value.
     pub winning_combo: Vec<usize>,
@@ -2492,7 +2543,8 @@ impl EnvelopeScanResult {
 }
 
 /// Evaluate a 1D discrete-profiled likelihood envelope scan across `points` in parallel (`rayon`),
-/// returning individual candidate curves, exact lower envelope, smooth Laplace-BMA curve, exact
+/// returning individual candidate curves, exact lower envelope, smooth AIC / profile-NLL model-averaged
+/// curve (anchored to `0` at its scan minimum), exact
 /// PDF switching points, and exact 68% / 95% envelope intervals.
 pub fn profile_envelope_1d(
     model: &DiscreteModel,
@@ -2574,14 +2626,18 @@ pub fn profile_envelope_1d(
         }
     }
 
+    // Anchor the envelope curve to the global minimum penalized NLL, and anchor the AIC/profile-NLL
+    // model-averaged curve `bma_delta_2nll` to `min_mu FE(mu)` across the fixed-mu scan points
+    // (NOT to the unconstrained `best_fit.bma_free_energy()`, where each candidate minimizes at its
+    // own POI and shifts the curve strictly above 0 everywhere, PAR-07).
     let mut min_pen_nll = best_fit.penalized_nll;
-    let mut min_bma_fe = best_fit.bma_free_energy();
+    let mut min_bma_fe = f64::INFINITY;
     for res in &raw_results {
         if res.penalized_nll.is_finite() && res.penalized_nll < min_pen_nll {
             min_pen_nll = res.penalized_nll;
         }
         let fe = res.bma_free_energy();
-        if fe.is_finite() && (!min_bma_fe.is_finite() || fe < min_bma_fe) {
+        if fe.is_finite() && fe < min_bma_fe {
             min_bma_fe = fe;
         }
     }
@@ -2956,6 +3012,41 @@ impl Default for BiasStudyConfig {
     }
 }
 
+/// Three-state statistical verdict for a bias-study cell accounting for the finite-toy
+/// standard error of the median pull $\mathrm{SE}_{\text{med}} = \sqrt{\pi/2}\,\sigma_{\text{pull}} / \sqrt{N}$
+/// (`PAR-06`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BiasVerdict {
+    /// $|\text{median pull}| < \text{pull\_threshold}$.
+    Pass,
+    /// $|\text{median pull}| \ge \text{pull\_threshold}$ but within $2\,\mathrm{SE}_{\text{med}}$
+    /// of the threshold (not statistically significant; increase `--toys` to resolve).
+    Inconclusive,
+    /// Statistically significant bias ($|\text{median pull}| > \text{pull\_threshold} + 2\,\mathrm{SE}_{\text{med}}$)
+    /// or zero converged toys.
+    Fail,
+}
+
+impl BiasVerdict {
+    /// Compact status tag for ASCII tables.
+    pub fn as_table_str(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Inconclusive => "INCONC",
+            Self::Fail => "FAIL",
+        }
+    }
+
+    /// Lower-case JSON string representation.
+    pub fn as_json_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Inconclusive => "inconclusive",
+            Self::Fail => "fail",
+        }
+    }
+}
+
 /// Summary statistics for one `(truth_label, fit_label, injected_mu)` cell of a bias study.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BiasCellSummary {
@@ -2970,16 +3061,33 @@ pub struct BiasCellSummary {
     /// Total number of toys generated for this cell.
     pub n_toys: usize,
     /// Sample mean of pulls $(\hat\mu - \mu_{\text{inj}}) / \sigma_{\hat\mu}$.
+    /// For `"envelope"` cells, uses the true asymmetric 1σ envelope error toward $\mu_{\text{inj}}$ (`PAR-05`).
     pub mean_pull: f64,
     /// Sample median of pulls $(\hat\mu - \mu_{\text{inj}}) / \sigma_{\hat\mu}$.
+    /// For `"envelope"` cells, uses the true asymmetric 1σ envelope error toward $\mu_{\text{inj}}$ (`PAR-05`).
     pub median_pull: f64,
+    /// Asymptotic standard error of the median pull:
+    /// $\sqrt{\pi/2} \cdot \text{pull\_width} / \sqrt{N_{\text{conv}}} \approx 1.2533 \cdot \sigma_{\text{pull}} / \sqrt{N}$
+    /// (`PAR-06`).
+    pub median_pull_se: f64,
     /// Sample standard deviation of pulls.
     pub pull_width: f64,
     /// Mean raw signal-strength bias $\langle \hat\mu - \mu_{\text{inj}} \rangle$.
     pub mean_bias_mu: f64,
-    /// Empirical 68% coverage: fraction of converged toys with $|\hat\mu - \mu_{\text{inj}}| \le \sigma_{\hat\mu}$.
+    /// Empirical 68% coverage. For `"envelope"` cells, computed from the exact constrained
+    /// envelope test $2(\mathrm{NLL}_{\text{env}}(\mu_{\text{inj}}) - \mathrm{NLL}_{\text{env}}(\hat\mu)) \le 1.0$ (`PAR-05`).
     pub coverage_68: f64,
-    /// `true` iff `n_converged > 0 && median_pull.abs() < pull_threshold`.
+    /// Diagnostic winning-candidate Hesse median pull (equals `median_pull` for fixed-combo cells;
+    /// lets `"envelope"` cells be compared directly against the naive winner-Hesse approximation, `PAR-05`).
+    pub hesse_median_pull: f64,
+    /// Diagnostic winning-candidate Hesse 68% coverage (equals `coverage_68` for fixed-combo cells, `PAR-05`).
+    pub hesse_coverage_68: f64,
+    /// Three-state statistical verdict (`Pass`, `Inconclusive`, `Fail`) incorporating `median_pull_se` (`PAR-06`).
+    pub verdict: BiasVerdict,
+    /// `true` iff `|median_pull| > pull_threshold + 2 * median_pull_se` (statistically significant exceedance, `PAR-06`).
+    pub statistically_significant_bias: bool,
+    /// `true` iff `n_converged > 0 && median_pull.is_finite() && !statistically_significant_bias`
+    /// (i.e. `|median_pull| <= pull_threshold + 2 * median_pull_se`, `PAR-06`).
     pub passed: bool,
     /// All converged per-toy pulls $(\hat\mu - \mu_{\text{inj}}) / \sigma_{\hat\mu}$ in toy-index order.
     pub pulls: Vec<f64>,
@@ -2990,13 +3098,15 @@ pub struct BiasCellSummary {
 pub struct BiasStudyResult {
     /// Primary POI name (e.g., `"r"`).
     pub poi: String,
-    /// Bias pass criterion on $|\text{median pull}|$ used to evaluate `passed`.
+    /// Bias pass criterion on $|\text{median pull}|$ used to evaluate `verdict` / `passed`.
     pub pull_threshold: f64,
     /// All evaluated `(truth, fit, injected_mu)` cells.
     pub cells: Vec<BiasCellSummary>,
-    /// `true` iff every `"envelope"` cell (or all cells if no `"envelope"` cells exist) passed
-    /// $|\text{median pull}| < \text{pull\_threshold}$.
+    /// `true` iff every `"envelope"` cell (or all cells if no `"envelope"` cells exist) has no
+    /// statistically significant bias exceeding `pull_threshold` (`c.passed`).
     pub all_passed: bool,
+    /// Diagnostic warnings (e.g., low toy count where `median_pull_se > pull_threshold / 3`, `PAR-06`).
+    pub warnings: Vec<String>,
 }
 
 impl BiasStudyResult {
@@ -3021,9 +3131,17 @@ impl BiasStudyResult {
                 obj.insert("n_toys".into(), json!(c.n_toys));
                 obj.insert("mean_pull".into(), opt_num(c.mean_pull));
                 obj.insert("median_pull".into(), opt_num(c.median_pull));
+                obj.insert("median_pull_se".into(), opt_num(c.median_pull_se));
                 obj.insert("pull_width".into(), opt_num(c.pull_width));
                 obj.insert("mean_bias_mu".into(), opt_num(c.mean_bias_mu));
                 obj.insert("coverage_68".into(), opt_num(c.coverage_68));
+                obj.insert("hesse_median_pull".into(), opt_num(c.hesse_median_pull));
+                obj.insert("hesse_coverage_68".into(), opt_num(c.hesse_coverage_68));
+                obj.insert("verdict".into(), json!(c.verdict.as_json_str()));
+                obj.insert(
+                    "statistically_significant_bias".into(),
+                    json!(c.statistically_significant_bias),
+                );
                 obj.insert("passed".into(), json!(c.passed));
                 obj.insert(
                     "pulls".into(),
@@ -3037,6 +3155,7 @@ impl BiasStudyResult {
             "poi": self.poi,
             "pull_threshold": opt_num(self.pull_threshold),
             "all_passed": self.all_passed,
+            "warnings": self.warnings,
             "cells": cells_json,
         });
         serde_json::to_string_pretty(&root).unwrap_or_else(|_| "{}".to_string())
@@ -3044,43 +3163,50 @@ impl BiasStudyResult {
 
     /// Format a crisp human-readable ASCII summary table of all bias-study cells.
     pub fn summary_table(&self) -> String {
-        let mut lines = Vec::with_capacity(self.cells.len() + 3);
+        let mut lines = Vec::with_capacity(self.cells.len() + self.warnings.len() + 4);
         lines.push(format!(
-            "{:<18} {:<18} {:>7} {:>9} {:>10} {:>11} {:>8} {:>9} {:>7} {:>6}",
+            "{:<18} {:<18} {:>7} {:>9} {:>10} {:>17} {:>8} {:>9} {:>7} {:>7}",
             "Truth",
             "Fit",
             "mu_inj",
             "Conv",
             "MeanPull",
-            "MedPull",
+            "MedPull +/- SE",
             "Width",
             "MeanBias",
             "Cov68",
             "Status"
         ));
-        lines.push("-".repeat(112));
+        lines.push("-".repeat(120));
         for c in &self.cells {
-            let status = if c.passed { "PASS" } else { "FAIL" };
+            let med_str = if c.median_pull_se.is_finite() {
+                format!("{:>+7.3} +/- {:<5.3}", c.median_pull, c.median_pull_se)
+            } else {
+                format!("{:>+17.4}", c.median_pull)
+            };
             lines.push(format!(
-                "{:<18} {:<18} {:>7.2} {:>4}/{:<4} {:>+10.4} {:>+11.4} {:>8.3} {:>+9.4} {:>6.1}% {:>6}",
+                "{:<18} {:<18} {:>7.2} {:>4}/{:<4} {:>+10.4} {:>17} {:>8.3} {:>+9.4} {:>6.1}% {:>7}",
                 truncate_label(&c.truth_label, 18),
                 truncate_label(&c.fit_label, 18),
                 c.injected_mu,
                 c.n_converged,
                 c.n_toys,
                 c.mean_pull,
-                c.median_pull,
+                med_str,
                 c.pull_width,
                 c.mean_bias_mu,
                 c.coverage_68 * 100.0,
-                status
+                c.verdict.as_table_str()
             ));
         }
         lines.push(format!(
-            "Overall envelope bias check (|median pull| < {:.2}): {}",
+            "Overall envelope bias check (|median pull| <= {:.2} + 2*SE): {}",
             self.pull_threshold,
             if self.all_passed { "PASS" } else { "FAIL" }
         ));
+        for w in &self.warnings {
+            lines.push(format!("  warning: {w}"));
+        }
         lines.join("\n")
     }
 }
@@ -3110,13 +3236,176 @@ fn extract_poi_val_err(fit: &FitResult, poi_name: &str, poi_idx: usize) -> Optio
     }
 }
 
-/// Summarize collected `(bias_mu, pull, covered_68)` samples for one bias-study cell.
+/// Per-toy sample for bias-study aggregation: `(bias_mu, pull, covered_68, hesse_pull, hesse_cov)`.
+type BiasSample = (f64, f64, bool, f64, bool);
+
+/// Compute the true discrete-envelope asymmetric pull and exact 68% envelope coverage for one toy
+/// (`PAR-05`):
+/// - 68% coverage uses **1** constrained envelope fit at `mu_inj`:
+///   `2 * (NLL_env(mu_inj) - NLL_env(r_hat)) <= 1.0`.
+/// - Asymmetric envelope pull uses **1** one-sided envelope 1σ crossing toward `mu_inj`
+///   (`sigma_- = r_hat - r_lo` if `r_hat > mu_inj`, `sigma_+ = r_hi - r_hat` if `r_hat < mu_inj`).
+/// - Also records the winning candidate's Hesse pull and coverage for diagnostic comparison.
+#[allow(clippy::too_many_arguments)]
+fn compute_envelope_toy_sample(
+    toy_model: &DiscreteModel,
+    poi_name: &str,
+    poi_idx: usize,
+    mu_inj: f64,
+    r_hat: f64,
+    hesse_err: f64,
+    min_pen_nll: f64,
+    best_point: &[f64],
+    strategy: EnvelopeStrategy,
+    fit_opts_fast: &ParametricFitOptions,
+) -> Option<BiasSample> {
+    if !r_hat.is_finite()
+        || !hesse_err.is_finite()
+        || hesse_err <= 0.0
+        || !min_pen_nll.is_finite()
+    {
+        return None;
+    }
+
+    let bias = r_hat - mu_inj;
+    let hesse_pull = bias / hesse_err;
+    let hesse_cov = bias.abs() <= hesse_err;
+
+    if bias.abs() <= 1e-12 * (1.0 + hesse_err) {
+        return Some((bias, 0.0, true, hesse_pull, hesse_cov));
+    }
+
+    let target_2dnll = 2.0 * DELTA_NLL_1SIGMA; // 1.0 on 2*DeltaNLL (0.5 on DeltaNLL)
+    let eval_delta_minus_1 = |x: f64| -> f64 {
+        let fixed = [(poi_name.to_string(), x)];
+        match fit_discrete_with(
+            toy_model,
+            &fixed,
+            Some(best_point),
+            fit_opts_fast,
+            strategy,
+            &crate::quiet,
+        ) {
+            Ok(res) if res.penalized_nll.is_finite() => {
+                (2.0 * (res.penalized_nll - min_pen_nll)).max(0.0) - target_2dnll
+            }
+            _ => f64::NAN,
+        }
+    };
+
+    // 1. Exact 68% envelope coverage via ONE constrained envelope evaluation at mu_inj.
+    let f_inj = eval_delta_minus_1(mu_inj);
+    if !f_inj.is_finite() {
+        return None;
+    }
+    let delta_inj = f_inj + target_2dnll;
+    let covered_68 = delta_inj <= target_2dnll;
+
+    // 2. Exact one-sided 1-sigma envelope crossing toward mu_inj.
+    let dir = if mu_inj < r_hat { -1.0 } else { 1.0 };
+    let (lo_b, hi_b) = toy_model.base.bounds[poi_idx];
+    let bound = if dir < 0.0 { lo_b } else { hi_b };
+    let xtol = 1e-3 * hesse_err.max(1e-6);
+
+    let bracket: Option<(f64, f64)> = if f_inj >= 0.0 {
+        if f_inj <= 1e-4 {
+            let sigma_env = (mu_inj - r_hat).abs();
+            return (sigma_env > 0.0).then_some((bias, bias / sigma_env, covered_68, hesse_pull, hesse_cov));
+        }
+        // Already bracketed strictly between r_hat (f = -1) and mu_inj (f > 0).
+        // Use a single quadratic-profile probe `r_hat + (mu_inj - r_hat) / sqrt(delta_inj)` to
+        // shrink the bracket before brentq so root finding finishes in ~2-3 evaluations.
+        let mut x_in = r_hat;
+        let mut x_out = mu_inj;
+        let x_guess = r_hat + (mu_inj - r_hat) / (delta_inj / target_2dnll).sqrt().max(1.0 + 1e-6);
+        if (x_guess - x_in).abs() > xtol && (x_out - x_guess).abs() > xtol {
+            let fg = eval_delta_minus_1(x_guess);
+            if fg.is_finite() {
+                if fg.abs() <= 1e-4 {
+                    let sigma_env = (x_guess - r_hat).abs();
+                    return (sigma_env > 0.0).then_some((
+                        bias,
+                        bias / sigma_env,
+                        covered_68,
+                        hesse_pull,
+                        hesse_cov,
+                    ));
+                }
+                if fg < 0.0 {
+                    x_in = x_guess;
+                } else {
+                    x_out = x_guess;
+                }
+            }
+        }
+        Some((x_in.min(x_out), x_in.max(x_out)))
+    } else {
+        // mu_inj is inside the 1-sigma envelope interval (f_inj < 0); step outward beyond mu_inj
+        // starting near the Hesse radius (a tight lower bound on sigma_env).
+        let mut x_in = mu_inj;
+        let mut step = hesse_err.max(bias.abs() * 1.25).max(1e-3);
+        let mut found = None;
+        for iter in 0..16 {
+            let dist = if iter == 0 { 1.15 * step } else { step };
+            let raw_x = r_hat + dir * dist;
+            let x_try = if dir < 0.0 {
+                raw_x.max(bound)
+            } else {
+                raw_x.min(bound)
+            };
+            if (x_try - x_in).abs() <= 1e-12 * (1.0 + x_in.abs()) {
+                break;
+            }
+            let ft = eval_delta_minus_1(x_try);
+            if ft.is_finite() && ft >= 0.0 {
+                found = Some((x_in.min(x_try), x_in.max(x_try)));
+                break;
+            }
+            if ft.is_finite() {
+                x_in = x_try;
+            }
+            if (dir < 0.0 && x_try <= bound) || (dir > 0.0 && x_try >= bound) {
+                break;
+            }
+            step *= 2.0;
+        }
+        found
+    };
+
+    let (a, b) = bracket?;
+    let mut f_wrap = |x: f64| eval_delta_minus_1(x);
+    let x_cross = brentq(&mut f_wrap, a, b, xtol, 1e-3, 16)
+        .ok()
+        .unwrap_or(0.5 * (a + b));
+    let sigma_env = (x_cross - r_hat).abs();
+    if sigma_env.is_finite() && sigma_env > 0.0 {
+        Some((bias, bias / sigma_env, covered_68, hesse_pull, hesse_cov))
+    } else {
+        None
+    }
+}
+
+fn sample_median(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return f64::NAN;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let n = sorted.len();
+    if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        0.5 * (sorted[n / 2 - 1] + sorted[n / 2])
+    }
+}
+
+/// Summarize collected `(bias_mu, pull, covered_68, hesse_pull, hesse_cov)` samples for one bias-study cell.
 fn summarize_bias_cell(
     truth_label: String,
     fit_label: String,
     injected_mu: f64,
     n_toys: usize,
-    samples: Vec<(f64, f64, bool)>,
+    samples: Vec<BiasSample>,
     pull_threshold: f64,
 ) -> BiasCellSummary {
     let n_converged = samples.len();
@@ -3129,28 +3418,31 @@ fn summarize_bias_cell(
             n_toys,
             mean_pull: f64::NAN,
             median_pull: f64::NAN,
+            median_pull_se: f64::NAN,
             pull_width: f64::NAN,
             mean_bias_mu: f64::NAN,
             coverage_68: 0.0,
+            hesse_median_pull: f64::NAN,
+            hesse_coverage_68: 0.0,
+            verdict: BiasVerdict::Fail,
+            statistically_significant_bias: false,
             passed: false,
             pulls: Vec::new(),
         };
     }
 
     let nf = n_converged as f64;
-    let pulls: Vec<f64> = samples.iter().map(|&(_, p, _)| p).collect();
+    let pulls: Vec<f64> = samples.iter().map(|&(_, p, _, _, _)| p).collect();
+    let hesse_pulls: Vec<f64> = samples.iter().map(|&(_, _, _, hp, _)| hp).collect();
     let mean_pull = pulls.iter().sum::<f64>() / nf;
-    let mean_bias_mu = samples.iter().map(|&(b, _, _)| b).sum::<f64>() / nf;
-    let n_cov = samples.iter().filter(|&&(_, _, cov)| cov).count();
+    let mean_bias_mu = samples.iter().map(|&(b, _, _, _, _)| b).sum::<f64>() / nf;
+    let n_cov = samples.iter().filter(|&&(_, _, cov, _, _)| cov).count();
     let coverage_68 = n_cov as f64 / nf;
+    let n_hesse_cov = samples.iter().filter(|&&(_, _, _, _, hc)| hc).count();
+    let hesse_coverage_68 = n_hesse_cov as f64 / nf;
 
-    let mut sorted = pulls.clone();
-    sorted.sort_by(f64::total_cmp);
-    let median_pull = if n_converged % 2 == 1 {
-        sorted[n_converged / 2]
-    } else {
-        0.5 * (sorted[n_converged / 2 - 1] + sorted[n_converged / 2])
-    };
+    let median_pull = sample_median(&pulls);
+    let hesse_median_pull = sample_median(&hesse_pulls);
 
     let pull_width = if n_converged >= 2 {
         let var: f64 = pulls
@@ -3163,7 +3455,29 @@ fn summarize_bias_cell(
         0.0
     };
 
-    let passed = median_pull.is_finite() && median_pull.abs() < pull_threshold;
+    // Asymptotic standard error of the median pull: sqrt(pi / 2) * pull_width / sqrt(N) (`PAR-06`).
+    const SQRT_PI_OVER_2: f64 = 1.253_314_137_315_500_1;
+    let median_pull_se = if n_converged >= 2 && pull_width.is_finite() {
+        SQRT_PI_OVER_2 * pull_width / nf.sqrt()
+    } else {
+        f64::NAN
+    };
+
+    let (verdict, statistically_significant_bias, passed) = if !median_pull.is_finite() {
+        (BiasVerdict::Fail, false, false)
+    } else if median_pull_se.is_finite() {
+        if median_pull.abs() > pull_threshold + 2.0 * median_pull_se {
+            (BiasVerdict::Fail, true, false)
+        } else if median_pull.abs() >= pull_threshold {
+            (BiasVerdict::Inconclusive, false, true)
+        } else {
+            (BiasVerdict::Pass, false, true)
+        }
+    } else if median_pull.abs() < pull_threshold {
+        (BiasVerdict::Pass, false, true)
+    } else {
+        (BiasVerdict::Fail, true, false)
+    };
 
     BiasCellSummary {
         truth_label,
@@ -3173,9 +3487,14 @@ fn summarize_bias_cell(
         n_toys,
         mean_pull,
         median_pull,
+        median_pull_se,
         pull_width,
         mean_bias_mu,
         coverage_68,
+        hesse_median_pull,
+        hesse_coverage_68,
+        verdict,
+        statistically_significant_bias,
         passed,
         pulls,
     }
@@ -3277,7 +3596,10 @@ pub fn run_bias_study(
 
             // Per-toy parallel generation + fitting.
             // Each toy returns `(envelope_sample, fixed_combo_samples)`.
-            type ToyOutcome = (Option<(f64, f64, bool)>, Vec<Option<(f64, f64, bool)>>);
+            // Toy fits start neutrally (`None`, i.e., `toy_model.base.initial`) rather than peeking
+            // at `gen_params` (`PAR-05`), and `"envelope"` cells measure true discrete-envelope
+            // 68% coverage and asymmetric 1-sigma envelope pull.
+            type ToyOutcome = (Option<BiasSample>, Vec<Option<BiasSample>>);
             let outcomes: Vec<ToyOutcome> = (0..cfg.n_toys)
                 .into_par_iter()
                 .map(|toy_idx| -> Result<ToyOutcome, String> {
@@ -3296,20 +3618,22 @@ pub fn run_bias_study(
                         let mut best_pen = f64::INFINITY;
                         let mut best_combo_idx: Option<usize> = None;
                         let mut best_val_err: Option<(f64, f64)> = None;
+                        let mut best_point: Option<Vec<f64>> = None;
 
                         for (c_idx, fit_combo) in all_fit_combos.iter().enumerate() {
                             let ev = evaluate_combo(
                                 &toy_model,
                                 fit_combo,
                                 &[],
-                                Some(&gen_params),
+                                None,
                                 &fit_opts_cov,
                             )?;
                             let val_err = extract_poi_val_err(&ev.fit, &poi_name, poi_idx);
                             if let Some((r_hat, r_err)) = val_err {
                                 let bias = r_hat - mu_inj;
                                 let pull = bias / r_err;
-                                fixed_samples[c_idx] = Some((bias, pull, bias.abs() <= r_err));
+                                let cov = bias.abs() <= r_err;
+                                fixed_samples[c_idx] = Some((bias, pull, cov, pull, cov));
                             }
                             let better = match best_combo_idx {
                                 None => ev.penalized_nll.is_finite(),
@@ -3324,29 +3648,49 @@ pub fn run_bias_study(
                                 best_pen = ev.penalized_nll;
                                 best_combo_idx = Some(c_idx);
                                 best_val_err = val_err;
+                                best_point = Some(ev.fit.point);
                             }
                         }
 
-                        best_val_err.map(|(r_hat, r_err)| {
-                            let bias = r_hat - mu_inj;
-                            let pull = bias / r_err;
-                            (bias, pull, bias.abs() <= r_err)
-                        })
+                        match (best_val_err, best_point.as_deref()) {
+                            (Some((r_hat, r_err)), Some(pt)) => compute_envelope_toy_sample(
+                                &toy_model,
+                                &poi_name,
+                                poi_idx,
+                                mu_inj,
+                                r_hat,
+                                r_err,
+                                best_pen,
+                                pt,
+                                cfg.strategy,
+                                &fit_opts_fast,
+                            ),
+                            _ => None,
+                        }
                     } else {
                         // Envelope fit via requested strategy.
                         let env_res = fit_discrete_with(
                             &toy_model,
                             &[],
-                            Some(&gen_params),
+                            None,
                             &fit_opts_cov,
                             cfg.strategy,
                             &crate::quiet,
                         )?;
                         let env_s = extract_poi_val_err(&env_res.best_fit, &poi_name, poi_idx)
-                            .map(|(r_hat, r_err)| {
-                                let bias = r_hat - mu_inj;
-                                let pull = bias / r_err;
-                                (bias, pull, bias.abs() <= r_err)
+                            .and_then(|(r_hat, r_err)| {
+                                compute_envelope_toy_sample(
+                                    &toy_model,
+                                    &poi_name,
+                                    poi_idx,
+                                    mu_inj,
+                                    r_hat,
+                                    r_err,
+                                    env_res.penalized_nll,
+                                    &env_res.best_fit.point,
+                                    cfg.strategy,
+                                    &fit_opts_fast,
+                                )
                             });
 
                         if cfg.fit_fixed_combos {
@@ -3355,7 +3699,7 @@ pub fn run_bias_study(
                                     &toy_model,
                                     fit_combo,
                                     &[],
-                                    Some(&gen_params),
+                                    None,
                                     &fit_opts_cov,
                                 )?;
                                 if let Some((r_hat, r_err)) =
@@ -3363,7 +3707,8 @@ pub fn run_bias_study(
                                 {
                                     let bias = r_hat - mu_inj;
                                     let pull = bias / r_err;
-                                    fixed_samples[c_idx] = Some((bias, pull, bias.abs() <= r_err));
+                                    let cov = bias.abs() <= r_err;
+                                    fixed_samples[c_idx] = Some((bias, pull, cov, pull, cov));
                                 }
                             }
                         }
@@ -3375,7 +3720,7 @@ pub fn run_bias_study(
                 .collect::<Result<Vec<_>, _>>()?;
 
             // Aggregate envelope cell first, then each fixed-combo cell (if requested).
-            let env_collected: Vec<(f64, f64, bool)> =
+            let env_collected: Vec<BiasSample> =
                 outcomes.iter().filter_map(|(e, _)| *e).collect();
             let env_cell = summarize_bias_cell(
                 truth_label.clone(),
@@ -3386,21 +3731,23 @@ pub fn run_bias_study(
                 cfg.pull_threshold,
             );
             log(&format!(
-                "  bias-study truth=[{truth_label}] mu={:.2} fit=[envelope]: med_pull={:+.4} width={:.3} cov68={:.1}% ({}/{}) {}",
+                "  bias-study truth=[{truth_label}] mu={:.2} fit=[envelope]: med_pull={:+.4}+/-{:.4} width={:.3} cov68={:.1}% (hesse_cov68={:.1}%) ({}/{}) {}",
                 mu_inj,
                 env_cell.median_pull,
+                env_cell.median_pull_se,
                 env_cell.pull_width,
                 env_cell.coverage_68 * 100.0,
+                env_cell.hesse_coverage_68 * 100.0,
                 env_cell.n_converged,
                 env_cell.n_toys,
-                if env_cell.passed { "PASS" } else { "FAIL" }
+                env_cell.verdict.as_table_str()
             ));
             cells.push(env_cell);
 
             if cfg.fit_fixed_combos {
                 for (c_idx, fit_combo) in all_fit_combos.iter().enumerate() {
                     let fit_label = model.combo_label(fit_combo);
-                    let collected: Vec<(f64, f64, bool)> = outcomes
+                    let collected: Vec<BiasSample> = outcomes
                         .iter()
                         .filter_map(|(_, fixed_v)| fixed_v.get(c_idx).copied().flatten())
                         .collect();
@@ -3426,11 +3773,42 @@ pub fn run_bias_study(
         env_cells.iter().all(|c| c.passed)
     };
 
+    // Warn when median-pull statistical precision is coarse relative to pull_threshold (`PAR-06`).
+    let mut warnings = Vec::new();
+    let check_cells: &[&BiasCellSummary] = if env_cells.is_empty() {
+        &[]
+    } else {
+        &env_cells
+    };
+    let max_se = if check_cells.is_empty() {
+        cells
+            .iter()
+            .filter(|c| c.median_pull_se.is_finite())
+            .map(|c| c.median_pull_se)
+            .fold(0.0_f64, f64::max)
+    } else {
+        check_cells
+            .iter()
+            .filter(|c| c.median_pull_se.is_finite())
+            .map(|c| c.median_pull_se)
+            .fold(0.0_f64, f64::max)
+    };
+    if max_se > cfg.pull_threshold / 3.0 {
+        let min_toys_rec = ((1.2533_f64 * 3.0 / cfg.pull_threshold).powi(2)).ceil() as usize;
+        warnings.push(format!(
+            "median-pull standard error (up to {:.4}) exceeds pull_threshold/3 ({:.4}) at n_toys={}; increase n_toys (e.g. >= {min_toys_rec}) for a decisive bias verdict",
+            max_se,
+            cfg.pull_threshold / 3.0,
+            cfg.n_toys
+        ));
+    }
+
     Ok(BiasStudyResult {
         poi: poi_name,
         pull_threshold: cfg.pull_threshold,
         cells,
         all_passed,
+        warnings,
     })
 }
 

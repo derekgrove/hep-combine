@@ -270,7 +270,7 @@ impl CrystalBall {
         let sigma = self.sigma.eval_at(x, params);
         let alpha = self.alpha.eval_at(x, params);
         let n = self.n.eval_at(x, params);
-        if sigma <= 0.0
+        if sigma == 0.0
             || alpha == 0.0
             || n <= 0.0
             || !sigma.is_finite()
@@ -281,6 +281,7 @@ impl CrystalBall {
         {
             return 0.0;
         }
+        // RooCBShape mirrors the tail when sigma < 0 via signed t = (x - mu) / sigma.
         let sgn = if alpha > 0.0 { 1.0 } else { -1.0 };
         let a = alpha.abs();
         let inv_s = 1.0 / sigma;
@@ -324,8 +325,8 @@ impl CrystalBall {
         let sigma = self.sigma.eval_at(cond_x, params);
         let alpha = self.alpha.eval_at(cond_x, params);
         let n = self.n.eval_at(cond_x, params);
-        if !sigma.is_finite() || sigma <= 0.0 {
-            return Err(format!("CrystalBall sigma must be > 0, got {sigma}"));
+        if !sigma.is_finite() || sigma == 0.0 {
+            return Err(format!("CrystalBall sigma must be non-zero, got {sigma}"));
         }
         if !alpha.is_finite() || alpha == 0.0 {
             return Err(format!("CrystalBall alpha must be non-zero, got {alpha}"));
@@ -337,13 +338,17 @@ impl CrystalBall {
             return Err(format!("CrystalBall mean is non-finite: {mu}"));
         }
 
-        let sgn = if alpha > 0.0 { 1.0 } else { -1.0 };
+        // Mirror RooCBShape: signed sigma flips the tail side identically to flipping alpha.
+        let sgn_alpha = if alpha > 0.0 { 1.0 } else { -1.0 };
+        let sgn_sigma = if sigma > 0.0 { 1.0 } else { -1.0 };
+        let sgn_eff = sgn_alpha * sgn_sigma;
+        let abs_sigma = sigma.abs();
         let a = alpha.abs();
-        let inv_s = 1.0 / sigma;
-        let (s_lo, s_hi) = if alpha > 0.0 {
-            ((lo - mu) * inv_s, (hi - mu) * inv_s)
+        let inv_abs_s = 1.0 / abs_sigma;
+        let (s_lo, s_hi) = if sgn_eff > 0.0 {
+            ((lo - mu) * inv_abs_s, (hi - mu) * inv_abs_s)
         } else {
-            (-(hi - mu) * inv_s, -(lo - mu) * inv_s)
+            (-(hi - mu) * inv_abs_s, -(lo - mu) * inv_abs_s)
         };
 
         let mut i_total = 0.0_f64;
@@ -384,17 +389,14 @@ impl CrystalBall {
             d_shi += dg_hi;
         }
 
-        let z = sigma * i_total;
+        let z = abs_sigma * i_total;
         if !grad_out.is_empty() {
-            // For alpha > 0: ds_lo/dmu = -1/sigma, ds_hi/dmu = -1/sigma
-            // For alpha < 0: ds_lo/dmu = +1/sigma, ds_hi/dmu = +1/sigma
-            // So in both cases: d/dmu = sigma * (d_slo + d_shi) * (-sgn / sigma) = -sgn * (d_slo + d_shi)
-            // And ds_lo/dsigma = -s_lo/sigma, ds_hi/dsigma = -s_hi/sigma
-            // So d/dsigma = i_total - (d_slo * s_lo + d_shi * s_hi)
-            let dmu = -sgn * (d_slo + d_shi);
-            let dsigma = i_total - (d_slo * s_lo + d_shi * s_hi);
-            let dalpha = sigma * sgn * d_a;
-            let dn = sigma * d_n;
+            // dZ/dmu = -sgn_eff * (d_slo + d_shi)
+            // dZ/d|sigma| = i_total - (d_slo * s_lo + d_shi * s_hi), d|sigma|/dsigma = sgn_sigma
+            let dmu = -sgn_eff * (d_slo + d_shi);
+            let dsigma = sgn_sigma * (i_total - (d_slo * s_lo + d_shi * s_hi));
+            let dalpha = abs_sigma * sgn_alpha * d_a;
+            let dn = abs_sigma * d_n;
             self.mean.accum_grad_at(cond_x, params, dmu, grad_out);
             self.sigma.accum_grad_at(cond_x, params, dsigma, grad_out);
             self.alpha.accum_grad_at(cond_x, params, dalpha, grad_out);
@@ -683,18 +685,22 @@ pub struct Voigtian {
 }
 
 /// Evaluate $V(x; \mu, \sigma, \Gamma)$ and its exact partials `(val, d/dmu, d/dwidth, d/dsigma)`.
+/// Matches RooFit `RooVoigtian` by using `|width|` and `|sigma|` with exact chain-rule signs.
 #[inline]
 fn voigt_eval_partials(x: f64, mu: f64, width: f64, sigma: f64) -> (f64, f64, f64, f64) {
     if !x.is_finite()
         || !mu.is_finite()
         || !width.is_finite()
         || !sigma.is_finite()
-        || width < 0.0
-        || sigma < 0.0
         || (width == 0.0 && sigma == 0.0)
     {
         return (0.0, 0.0, 0.0, 0.0);
     }
+
+    let sgn_w = if width >= 0.0 { 1.0 } else { -1.0 };
+    let sgn_s = if sigma >= 0.0 { 1.0 } else { -1.0 };
+    let width = width.abs();
+    let sigma = sigma.abs();
 
     // Pure Cauchy limit: sigma == 0 (or negligible sigma / width < 1e-8).
     if sigma == 0.0 || (width > 0.0 && sigma <= 1e-8 * width) {
@@ -705,7 +711,7 @@ fn voigt_eval_partials(x: f64, mu: f64, width: f64, sigma: f64) -> (f64, f64, f6
         let val = (h / PI) * inv_d;
         let dmu = 2.0 * d * val * inv_d;
         // d/dwidth [ (width / (2*pi)) / (d^2 + width^2/4) ] = (d^2 - h^2) / (2*pi * denom^2)
-        let dwidth = (d * d - h * h) / (2.0 * PI * denom * denom);
+        let dwidth = sgn_w * (d * d - h * h) / (2.0 * PI * denom * denom);
         return (val, dmu, dwidth, 0.0);
     }
 
@@ -718,12 +724,12 @@ fn voigt_eval_partials(x: f64, mu: f64, width: f64, sigma: f64) -> (f64, f64, f6
     let norm = 1.0 / (s2 * SQRT_PI); // 1 / (sigma * sqrt(2*pi))
     let val = (wr * norm).max(0.0);
     let dmu = -dwr * inv_s2 * norm;
-    let dwidth = -0.5 * dwi * inv_s2 * norm;
+    let dwidth = sgn_w * (-0.5 * dwi * inv_s2 * norm);
     // Use cancellation-free asymptotic expansion of Re[w''(z)] = -2 Re[w(z) + z w'(z)] when
     // |z| > 100 in the upper half-plane (eliminates O(|z|^2) cancellation in wr + u*dwr - v*dwi
     // when sigma / width << 1).
     let r2 = u * u + v * v;
-    let dsigma = if r2 > 10_000.0 && v > 0.0 {
+    let dsigma_abs = if r2 > 10_000.0 && v > 0.0 {
         // w''(z) ~ (i / (sqrt(pi) * z^3)) * sum_{k=0..=6} c_k / z^{2k}
         // with c_k = (2k+1)!! * (2k+2) / 2^k.
         const COEFFS: [f64; 7] = [2.0, 6.0, 22.5, 105.0, 590.625, 3898.125, 29560.78125];
@@ -753,7 +759,7 @@ fn voigt_eval_partials(x: f64, mu: f64, width: f64, sigma: f64) -> (f64, f64, f6
     } else {
         -(wr + u * dwr - v * dwi) * (norm / sigma)
     };
-    (val, dmu, dwidth, dsigma)
+    (val, dmu, dwidth, sgn_s * dsigma_abs)
 }
 
 impl Voigtian {
@@ -787,11 +793,15 @@ impl Voigtian {
                 "non-finite Voigtian parameters mu={mu}, width={width}, sigma={sigma}"
             ));
         }
-        if width < 0.0 || sigma < 0.0 || (width == 0.0 && sigma == 0.0) {
+        if width == 0.0 && sigma == 0.0 {
             return Err(format!(
-                "Voigtian requires width >= 0, sigma >= 0, not both 0; got width={width}, sigma={sigma}"
+                "Voigtian requires width and sigma not both 0; got width={width}, sigma={sigma}"
             ));
         }
+        let sgn_w = if width >= 0.0 { 1.0 } else { -1.0 };
+        let sgn_s = if sigma >= 0.0 { 1.0 } else { -1.0 };
+        let width = width.abs();
+        let sigma = sigma.abs();
 
         // Exact Cauchy limit when sigma == 0 (or negligible).
         if sigma == 0.0 || (width > 0.0 && sigma <= 1e-8 * width) {
@@ -804,7 +814,7 @@ impl Voigtian {
                 let (va, _, _, _) = voigt_eval_partials(lo, mu, width, 0.0);
                 let (vb, _, _, _) = voigt_eval_partials(hi, mu, width, 0.0);
                 let dmu = va - vb;
-                let dwidth = ((lo - mu) * va - (hi - mu) * vb) / width;
+                let dwidth = sgn_w * ((lo - mu) * va - (hi - mu) * vb) / width;
                 self.mean.accum_grad_at(cond_x, params, dmu, grad_out);
                 self.width.accum_grad_at(cond_x, params, dwidth, grad_out);
             }
@@ -821,7 +831,7 @@ impl Voigtian {
                 let va = (-0.5 * ta * ta).exp() / (sigma * SQRT_2PI);
                 let vb = (-0.5 * tb * tb).exp() / (sigma * SQRT_2PI);
                 let dmu = va - vb;
-                let dsigma = ((lo - mu) * va - (hi - mu) * vb) * inv_s;
+                let dsigma = sgn_s * ((lo - mu) * va - (hi - mu) * vb) * inv_s;
                 self.mean.accum_grad_at(cond_x, params, dmu, grad_out);
                 self.sigma.accum_grad_at(cond_x, params, dsigma, grad_out);
                 if !matches!(self.width, ParamRef::Const(_) | ParamRef::Obs(_)) {
@@ -829,7 +839,7 @@ impl Voigtian {
                     // dV/dGamma = -1/2 * d/dx [ Im[w(z)] / (sigma * sqrt(2*pi)) ]
                     let ((_, wi_lo), _) = faddeeva_and_deriv(ta * INV_SQRT_2, 0.0);
                     let ((_, wi_hi), _) = faddeeva_and_deriv(tb * INV_SQRT_2, 0.0);
-                    let dwidth = (wi_lo - wi_hi) / (2.0 * sigma * SQRT_2PI);
+                    let dwidth = sgn_w * (wi_lo - wi_hi) / (2.0 * sigma * SQRT_2PI);
                     self.width.accum_grad_at(cond_x, params, dwidth, grad_out);
                 }
             }
@@ -878,8 +888,8 @@ impl Voigtian {
             let dmu_b = -dwr_b * inv_s2 * norm;
 
             let dmu = va - vb;
-            let dwidth = 0.5 * (wi_a - wi_b) * norm;
-            let dsigma = sigma * (dmu_a - dmu_b);
+            let dwidth = sgn_w * 0.5 * (wi_a - wi_b) * norm;
+            let dsigma = sgn_s * sigma * (dmu_a - dmu_b);
             self.mean.accum_grad_at(cond_x, params, dmu, grad_out);
             self.width.accum_grad_at(cond_x, params, dwidth, grad_out);
             self.sigma.accum_grad_at(cond_x, params, dsigma, grad_out);
@@ -1680,7 +1690,9 @@ fn bernstein_basis(d: usize, t: f64, basis: &mut [f64]) {
 /// Bernstein polynomial PDF (`RooBernstein` / `RooBernsteinFast`) of degree $d = \text{coeffs.len()} - 1$
 /// on reference range `[x_min, x_max]`:
 /// $$g(x) = \sum_{k=0}^{d} w_k \, \binom{d}{k} t^k (1 - t)^{d - k}, \qquad t = \frac{x - x_{\min}}{x_{\max} - x_{\min}},$$
-/// where $w_k = c_k^2$ if `squared_coeffs` is true (CMS Combine non-negative parameterization), else $w_k = c_k$.
+/// where $w_k = c_k^2$ if `squared_coeffs` is true (optional hep-combine non-negative
+/// parameterization; note that RooFit `RooBernstein` and Combine `RooBernsteinFast` use linear
+/// weights $w_k = c_k$, i.e. `squared_coeffs: false`), else $w_k = c_k$.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bernstein {
     pub obs_idx: usize,
@@ -1937,10 +1949,12 @@ impl Chebychev {
 }
 
 // ============================================================================
-// 13. Laurent (RooLaurent)
+// 13. Laurent (hep-combine native Laurent series; flashgg uses RooAddPdf of RooPower)
 // ============================================================================
 
-/// Laurent series PDF (`RooLaurent`):
+/// Laurent series PDF (hep-combine native parameterization; note that RooFit/Combine have no
+/// `RooLaurent` class — CMS flashgg builds Laurent backgrounds as a `RooAddPdf` of `RooPower`
+/// components with recursive fractions):
 /// $$g(x) = \sum_{k} c_k \, x^{-p_k} \qquad (x > 0).$$
 ///
 /// Use [`Laurent::cms_diphoton`] for the standard CMS $H\to\gamma\gamma$ power sequence
@@ -2048,8 +2062,13 @@ impl Laurent {
 // 14. Dijet (CMS EXO scouting / dijet family)
 // ============================================================================
 
-/// CMS EXO dijet / scouting background PDF family (2, 3, 4, or 5 parameters):
-/// $$g(x) = (1 - u)^{p_1} \, u^{p_2 + p_3 \ln u + p_4 \ln^2 u + p_5 \ln^3 u}, \qquad u = \frac{x}{\sqrt{s}} \in (0, 1).$$
+/// Dijet / scouting background PDF family (2, 3, 4, or 5 parameters):
+/// $$g(x) = (1 - u)^{p_1} \, u^{+(p_2 + p_3 \ln u + p_4 \ln^2 u + p_5 \ln^3 u)}, \qquad u = \frac{x}{\sqrt{s}} \in (0, 1).$$
+///
+/// **Sign convention:** This struct places $+p_2 + p_3 \ln u + \dots$ in the numerator exponent
+/// (so falling dijet spectra have $p_2 < 0$), whereas the CMS EXO dijet parameterization is
+/// commonly written $(1 - u)^{p_1} / u^{p_2 + p_3 \ln u + \dots}$ with opposite signs on
+/// $p_2, p_3, \dots$ (negate $p_2, \dots, p_5$ when converting between conventions).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Dijet {
     pub obs_idx: usize,
@@ -2769,7 +2788,8 @@ impl Poisson {
             return 0.0;
         }
         if mu < 0.0 && self.protect_negative {
-            return 0.0;
+            // Matches RooFit `RooPoisson::evaluate()`: return 1e-3 under protectNegative.
+            return 1e-3;
         }
         let k = if self.no_rounding { xv } else { xv.floor() };
         if k < 0.0 || mu < 0.0 {
@@ -2791,59 +2811,51 @@ impl Poisson {
     ) -> Result<f64, String> {
         let (lo, hi) = domain_1d(domain, self.obs_idx)?;
         let mu = self.mean.eval_at(cond_x, params);
-        if !mu.is_finite() || mu < 0.0 {
+        if !mu.is_finite() || (mu < 0.0 && !self.protect_negative) {
             return Err(format!("Poisson mean must be finite >= 0, got {mu}"));
         }
         let a = lo.max(0.0);
         let b = hi;
-        if b <= a {
+        if b < a {
             return Ok(0.0);
         }
 
+        if mu < 0.0 && self.protect_negative {
+            if !self.no_rounding {
+                let k_lo = a.ceil();
+                let k_hi = b.floor();
+                return Ok(if k_hi >= k_lo {
+                    (k_hi - k_lo + 1.0) * 1e-3
+                } else {
+                    0.0
+                });
+            }
+            return Ok((b - a).max(0.0) * 1e-3);
+        }
+
         if !self.no_rounding {
-            // Exact O(1) integral of piecewise-constant step function P(floor(x); mu) on [a, b].
-            let k0 = a.floor();
-            let k1 = b.floor();
-            let (z, dmu) = if k0 == k1 {
-                let (p, dp) = poisson_pmf_and_dmu(k0, mu);
-                let w = b - a;
-                (w * p, w * dp)
+            // Exact discrete sum over integers k in ceil(lo.max(0))..=floor(hi),
+            // matching RooFit `RooPoisson::analyticalIntegral` (including the upper endpoint k = floor(hi)).
+            let k_lo = a.ceil();
+            let k_hi = b.floor();
+            if k_hi < k_lo {
+                return Ok(0.0);
+            }
+            let z = if mu == 0.0 {
+                if k_lo == 0.0 { 1.0 } else { 0.0 }
+            } else if k_lo == 0.0 {
+                gamma_ur(k_hi + 1.0, mu)
+            } else if k_lo > mu {
+                (gamma_lr(k_lo, mu) - gamma_lr(k_hi + 1.0, mu)).max(0.0)
             } else {
-                let w_l = (k0 + 1.0) - a;
-                let (p0, dp0) = poisson_pmf_and_dmu(k0, mu);
-                let mut sum_z = w_l * p0;
-                let mut sum_d = w_l * dp0;
-
-                if k1 >= k0 + 2.0 {
-                    let ka = k0 + 1.0;
-                    let kb = k1 - 1.0;
-                    let mid_z = if mu == 0.0 {
-                        0.0
-                    } else if ka == 0.0 {
-                        gamma_ur(kb + 1.0, mu)
-                    } else if ka > mu {
-                        (gamma_lr(ka, mu) - gamma_lr(kb + 1.0, mu)).max(0.0)
-                    } else {
-                        (gamma_ur(kb + 1.0, mu) - gamma_ur(ka, mu)).max(0.0)
-                    };
-                    // Exact telescoping derivative: d/dmu sum_{k=ka}^{kb} P(k; mu) = P(ka - 1; mu) - P(kb; mu).
-                    let mid_d = (if ka > 0.0 {
-                        poisson_pmf_and_dmu(ka - 1.0, mu).0
-                    } else {
-                        0.0
-                    }) - poisson_pmf_and_dmu(kb, mu).0;
-                    sum_z += mid_z;
-                    sum_d += mid_d;
-                }
-
-                let w_r = b - k1;
-                if w_r > 0.0 {
-                    let (p1, dp1) = poisson_pmf_and_dmu(k1, mu);
-                    sum_z += w_r * p1;
-                    sum_d += w_r * dp1;
-                }
-                (sum_z, sum_d)
+                (gamma_ur(k_hi + 1.0, mu) - gamma_ur(k_lo, mu)).max(0.0)
             };
+            // Exact telescoping derivative: d/dmu sum_{k=k_lo}^{k_hi} P(k; mu) = P(k_lo - 1; mu) - P(k_hi; mu).
+            let dmu = (if k_lo > 0.0 {
+                poisson_pmf_and_dmu(k_lo - 1.0, mu).0
+            } else {
+                0.0
+            }) - poisson_pmf_and_dmu(k_hi, mu).0;
             if !grad_out.is_empty() && dmu != 0.0 && dmu.is_finite() {
                 self.mean.accum_grad_at(cond_x, params, dmu, grad_out);
             }

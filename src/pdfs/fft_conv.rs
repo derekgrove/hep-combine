@@ -26,7 +26,8 @@ pub const MIN_FFT_BINS: usize = 256;
 /// Hard upper bound on FFT grid size (`EXT-06` allocation safety cap: $2^{20} = 1{,}048{,}576$).
 pub const MAX_FFT_BINS: usize = 1 << 20;
 
-/// Default per-side domain buffer fraction (matching RooFit `RooFFTConvPdf::_bufFrac = 0.1`).
+/// Default total domain buffer fraction (half applied on each side, matching RooFit
+/// `RooFFTConvPdf::_bufFrac = 0.1`).
 pub const DEFAULT_BUFFER_FRACTION: f64 = 0.1;
 
 /// Hard upper bound on `buffer_fraction` (`EXT-06` safety cap).
@@ -212,7 +213,7 @@ pub fn normalize_fft_bins(requested: usize) -> Result<usize, String> {
 /// Buffer filling strategy matching RooFit `RooFFTConvPdf::BufStrat`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BufferStrategy {
-    /// Evaluate `physics` directly on the extended range `[lo - frac*L, hi + frac*L]`.
+    /// Evaluate `physics` directly on the extended range `[lo - 0.5*frac*L, hi + 0.5*frac*L]`.
     #[default]
     Extend = 0,
     /// Reflect coordinates outside `[lo, hi]` across the boundaries.
@@ -673,7 +674,8 @@ pub struct FftConvPdf {
     pub obs_idx: usize,
     pub physics: Box<Pdf>,
     pub resolution: Box<Pdf>,
-    /// Per-side buffer fraction beyond `[lo, hi]` (default `0.1`, matching `RooFFTConvPdf::_bufFrac`).
+    /// Total buffer fraction beyond `[lo, hi]` split equally on both sides (`0.5 * frac * L` per
+    /// side; default `0.1`, matching `RooFFTConvPdf::_bufFrac`).
     pub buffer_fraction: f64,
     /// Power-of-2 FFT grid size ($\ge 256$, $\le 2^{20}$, default `1024`).
     pub n_bins: usize,
@@ -846,7 +848,7 @@ impl FftConvPdf {
 
         let n = self.n_bins;
         let span = hi - lo;
-        let buf_pad = self.buffer_fraction * span;
+        let buf_pad = 0.5 * self.buffer_fraction * span;
         let a_buf = lo - buf_pad;
         let b_buf = hi + buf_pad;
         let width = b_buf - a_buf;
@@ -1450,7 +1452,7 @@ impl FftConvPdf {
         let f_phys = self.physics.features_at(obs_idx, cond_x, domain, params);
         let res_dom = if let Some(&(lo, hi)) = domain.get(obs_idx) {
             let mut d = domain.to_vec();
-            let half = 0.5 * (hi - lo) * (1.0 + 2.0 * self.buffer_fraction);
+            let half = 0.5 * (hi - lo) * (1.0 + self.buffer_fraction);
             d[obs_idx] = (-half, half);
             d
         } else {
