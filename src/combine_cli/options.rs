@@ -32,25 +32,21 @@ use super::wave4::{
 #[derive(Clone, Copy)]
 enum Reads {
     Whole,
-    Number,
 }
 
-/// Flags that take a value and change nothing here: this tool has no such knob. Its fits run to full precision, and
-/// r's interval is where the profiled likelihood crosses, however Combine is told to look for the crossing. The
-/// value is still read as Combine reads it, and one that boost cannot read stops the run (`-vv` is `-v v`).
-const IGNORED_WITH_VALUE: [(&str, Reads); 5] = [
+/// Flags that take a value and change nothing here: this tool has no such knob. The value is still read as
+/// Combine reads it, and one that boost cannot read stops the run (`-vv` is `-v v`).
+const IGNORED_WITH_VALUE: [(&str, Reads); 2] = [
     ("--cminDefaultMinimizerStrategy", Reads::Whole),
-    ("--stepSize", Reads::Number),
-    ("--setRobustFitTolerance", Reads::Number),
-    ("--setCrossingTolerance", Reads::Number),
     ("--verbose", Reads::Whole),
 ];
 
 /// The short options Combine has with every method. A word that is one of them is not the value of the option
 /// before it: boost stops there ("the required argument for option '--name' is missing"), where it takes any
 /// other word, `--rMax` and `-m125` included. `-P` is one more in MultiDimFit.
-const SHORT_OPTIONS: [&str; 16] = [
+const SHORT_OPTIONS: [&str; 17] = [
     "-d", "-M", "-v", "-h", "-t", "-s", "-H", "-n", "-m", "-D", "-L", "-C", "-U", "-w", "-V", "-i",
+    "-S",
 ];
 
 /// The options with a number for a value that Combine has with every method. It reads those before it knows its
@@ -100,6 +96,9 @@ pub enum SelectorFlag {
     FreezeParameters,
     TrackParameters,
     TrackErrors,
+    SaveSpecifiedNuis,
+    SaveSpecifiedFunc,
+    SaveSpecifiedIndex,
 }
 
 impl SelectorFlag {
@@ -113,6 +112,9 @@ impl SelectorFlag {
             Self::FreezeParameters => "--freezeParameters",
             Self::TrackParameters => "--trackParameters",
             Self::TrackErrors => "--trackErrors",
+            Self::SaveSpecifiedNuis => "--saveSpecifiedNuis",
+            Self::SaveSpecifiedFunc => "--saveSpecifiedFunc",
+            Self::SaveSpecifiedIndex => "--saveSpecifiedIndex",
         }
     }
 }
@@ -161,6 +163,18 @@ pub(super) struct Options {
     pub(super) mass_exact: Option<f64>,
     /// Opt-in `--combine-filenames`: write `higgsCombine*.root` / `fitDiagnostics*.root` (`TEST-07`).
     pub(super) combine_filenames: bool,
+    /// `-S <0|1>` / `--systematics <0|1>`: include constrained systematic uncertainties (default `true`).
+    pub(super) systematics: bool,
+    /// `--minos <none|poi|all>`: profile-likelihood interval mode (default `"poi"`).
+    pub(super) minos: String,
+    /// `--startFromPreFit <0|1>`: start fits/scans from pre-fit parameter defaults (default `false`).
+    pub(super) start_from_prefit: bool,
+    /// Crossing search initial step-size fraction (`--stepSize`).
+    pub(super) step_size: Option<f64>,
+    /// Robust-fit crossing solver tolerance (`--setRobustFitTolerance`).
+    pub(super) robust_fit_tolerance: Option<f64>,
+    /// Profile-likelihood interval crossing tolerance (`--setCrossingTolerance`).
+    pub(super) crossing_tolerance: Option<f64>,
     pub(super) toys: i64,
     pub(super) seed: i32,
     pub(super) expect_signal: Option<f64>,
@@ -202,6 +216,9 @@ pub(super) struct Options {
     pub(super) last_point: Option<usize>,
     pub(super) save_nll: bool,
     pub(super) save_inactive_poi: bool,
+    pub(super) save_specified_nuis: Vec<String>,
+    pub(super) save_specified_func: Vec<String>,
+    pub(super) save_specified_index: Vec<String>,
     pub(super) skip_sb: bool,
     pub(super) skip_b: bool,
     pub(super) save_shapes: bool,
@@ -267,9 +284,13 @@ pub(super) struct Options {
     pub(super) grid_points: Vec<usize>,
     /// Parallel two-phase continuation sweeps for 1D/2D `MultiDimFit --algo grid` (`TOY-11`; default `true`).
     pub(super) continuation: bool,
-    /// HybridNew, FeldmanCousins & GenerateOnly Wave 2 flags.
+    /// HybridNew, FeldmanCousins & GenerateOnly Wave 2 / Wave 4 flags.
     pub(super) lhc_mode: String,
     pub(super) test_stat: String,
+    pub(super) frequentist: bool,
+    pub(super) generate_nuisances: Option<bool>,
+    pub(super) fit_nuisances: Option<bool>,
+    pub(super) fork: Option<usize>,
     pub(super) toys_h: Option<usize>,
     pub(super) cls_acc: f64,
     pub(super) full_b_toys: bool,
@@ -435,11 +456,10 @@ fn truth(name: &str, text: &str) -> Result<bool, String> {
 }
 
 /// The value of an option that changes nothing here, read as boost reads it for Combine: a whole number is an
-/// `int`, and a number a `float`, for which `inf` and `nan` are spelled out and `1e39` is too large.
+/// `int`.
 fn inert(name: &str, reads: Reads, text: &str) -> Result<(), String> {
     let read = match reads {
         Reads::Whole => text.parse::<i32>().is_ok(),
-        Reads::Number => read_by_boost(text, true).is_some(),
     };
     if read {
         Ok(())
@@ -540,7 +560,7 @@ fn prescan_method(args: &[String]) -> Option<String> {
                     };
                 }
                 if has_eq.is_none() && spec.takes_value() {
-                    if spec.long == "--do95" {
+                    if spec.long == "--do95" || spec.long == "--startFromPreFit" {
                         if args.get(k + 1).is_some_and(|next| {
                             matches!(
                                 next.to_ascii_lowercase().as_str(),
@@ -740,6 +760,8 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
         name: "Test".into(),
         mass: 120.0,
         seed: 123456,
+        systematics: true,
+        minos: "poi".into(),
         run: "both".into(),
         points: 50,
         shape_toys: 2000,
@@ -867,6 +889,24 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                 }
             }
             "--combine-filenames" => o.combine_filenames = bare()?,
+            "--systematics" => o.systematics = truth(name, &val(&mut i)?)?,
+            "--minos" => o.minos = val(&mut i)?,
+            "--startFromPreFit" => {
+                o.start_from_prefit = optional_truth(args, &mut i, name, &inline)?;
+            }
+            "--stepSize" | "--setRobustFitTolerance" | "--setCrossingTolerance" => {
+                // Boost parses these as `float`, accepting spelled-out `inf`/`nan` and subnormal
+                // floats; Combine falls back to its default when non-finite or non-positive.
+                let text = val(&mut i)?;
+                let v = read_by_boost(&text, true).ok_or_else(|| invalid(name, &text))?;
+                if v.is_finite() && v > 0.0 {
+                    match name {
+                        "--stepSize" => o.step_size = Some(v),
+                        "--setRobustFitTolerance" => o.robust_fit_tolerance = Some(v),
+                        _ => o.crossing_tolerance = Some(v),
+                    }
+                }
+            }
             "--datacard" => o.card = val(&mut i)?,
             "--dataset" => o.dataset_name = Some(val(&mut i)?),
             "--name" => o.name = val(&mut i)?,
@@ -980,6 +1020,16 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             }
             "--LHCmode" => o.lhc_mode = val(&mut i)?,
             "--testStat" => o.test_stat = val(&mut i)?,
+            "--frequentist" => o.frequentist = bare()?,
+            "--generateNuisances" => o.generate_nuisances = Some(truth(name, &val(&mut i)?)?),
+            "--fitNuisances" => o.fit_nuisances = Some(truth(name, &val(&mut i)?)?),
+            "--fork" => {
+                let text = val(&mut i)?;
+                let n = whole::<i32>(name, &text)?;
+                o.fork = Some(refused.keep(
+                    usize::try_from(n).map_err(|_| format!("--fork {text}: must be non-negative")),
+                ));
+            }
             "--toysFrequentist" => o.toys_frequentist = bare()?,
             "--toysNoSystematics" => o.toys_no_systematics = bare()?,
             "--toysPriorPredictive" => o.toys_prior_predictive = bare()?,
@@ -1112,6 +1162,9 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             }
             "--saveNLL" => o.save_nll = bare()?,
             "--saveInactivePOI" => o.save_inactive_poi = truth(name, &val(&mut i)?)?,
+            "--saveSpecifiedNuis" => o.save_specified_nuis.push(val(&mut i)?),
+            "--saveSpecifiedFunc" => o.save_specified_func.push(val(&mut i)?),
+            "--saveSpecifiedIndex" => o.save_specified_index.push(val(&mut i)?),
             "--no-continuation" => o.continuation = !bare()?,
             "--continuation" => o.continuation = truth(name, &val(&mut i)?)?,
             "--fixedSignalStrength" => {
@@ -1281,13 +1334,33 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
     if o.method.is_empty() {
         o.method = "AsymptoticLimits".into();
     }
-    if !matches!(o.method.as_str(), "AsymptoticLimits" | "HybridNew") {
+    if !matches!(
+        o.method.as_str(),
+        "AsymptoticLimits" | "HybridNew" | "FeldmanCousins"
+    ) {
         if o.r_abs_acc.is_some() {
             push_unique_str(&mut o.ignored_tuning_options, "--rAbsAcc");
         }
         if o.r_rel_acc.is_some() {
             push_unique_str(&mut o.ignored_tuning_options, "--rRelAcc");
         }
+    }
+    let uses_robust_crossing =
+        (matches!(o.method.as_str(), "FitDiagnostics" | "MaxLikelihoodFit") && o.robust_fit)
+            || o.method == "MultiDimFit";
+    if o.step_size.is_some() && !uses_robust_crossing {
+        push_unique_str(&mut o.ignored_tuning_options, "--stepSize");
+    }
+    if o.robust_fit_tolerance.is_some() && !uses_robust_crossing {
+        push_unique_str(&mut o.ignored_tuning_options, "--setRobustFitTolerance");
+    }
+    if o.crossing_tolerance.is_some()
+        && !matches!(
+            o.method.as_str(),
+            "FitDiagnostics" | "MaxLikelihoodFit" | "MultiDimFit"
+        )
+    {
+        push_unique_str(&mut o.ignored_tuning_options, "--setCrossingTolerance");
     }
     if tolerance_set && o.method != "AsymptoticLimits" {
         push_unique_str(
@@ -1410,6 +1483,15 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
 /// GoodnessOfFit does not have (GoodnessOfFit has none of its own, and stops without one). An algorithm that Combine
 /// has and this tool does not (`--algo grid3x3`) is refused where the method runs.
 pub(super) fn unknown_to_the_method(o: &Options) -> Option<String> {
+    if !matches!(
+        o.minos.to_ascii_lowercase().as_str(),
+        "none" | "poi" | "all"
+    ) {
+        return Some(format!(
+            "--minos {}: expected none, poi, or all",
+            o.minos
+        ));
+    }
     let algo = o.algo.as_str();
     match o.method.as_str() {
         "AsymptoticLimits" => {
@@ -1953,6 +2035,21 @@ fn apply_common_combine_options<T: CombineOptionTarget>(
 
     // Hook before Step 6b (used by `DiscreteModel` to snapshot Q007 pre-freeze counts).
     target.before_freeze_hook(o);
+
+    // Step 6b-0: `-S 0` / `--systematics 0` freezes all constrained nuisances (and BB-lite bins).
+    if !o.systematics {
+        let (hits, _) = target.resolve_selector(
+            "allConstrainedNuisances",
+            Some(&active_nuis),
+            true,
+            !o.quirks.is_strict(),
+        )?;
+        for &p in &hits {
+            target.freeze_param(p)?;
+        }
+        let frozen_set: HashSet<TargetParam> = hits.into_iter().collect();
+        active_nuis.retain(|p| !frozen_set.contains(p));
+    }
 
     // Step 6b: `--freezeParameters` (sets constant AND removes from `active_nuis`).
     for expr in &o.freeze_parameters_raw {
@@ -3165,7 +3262,9 @@ impl CombineOptionTarget for DiscreteOptionTarget<'_> {
 
     fn before_freeze_hook(&mut self, o: &Options) {
         if !self.dm.slots.is_empty()
-            && (!o.freeze_parameters_raw.is_empty() || !o.freeze_nuisance_groups.is_empty())
+            && (!o.systematics
+                || !o.freeze_parameters_raw.is_empty()
+                || !o.freeze_nuisance_groups.is_empty())
         {
             let mut const_before = vec![false; self.dm.base.names.len()];
             for &c in &self.dm.base.constant {

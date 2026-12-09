@@ -15,6 +15,9 @@
 
 use std::path::Path;
 
+use hep_root::file::{latest_cycles, Key as RootKey};
+use hep_root::roofit::HypoTestResult as RootHypoTestResult;
+use hep_root::{LocalFile, RootFile};
 use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -176,6 +179,11 @@ pub struct HybridNewOptions {
     /// across candidate signal strengths (`REV-NUM-15`; default `false` for exact backward
     /// compatibility).
     pub use_crn: bool,
+    /// Profile nuisance parameters when evaluating the test statistic on data and toys
+    /// (`--fitNuisances <0|1>`, default `true`). When `false`, all non-POI nuisances and active
+    /// Barlow–Beeston-lite bin parameters are held fixed during test-statistic evaluation even
+    /// when toys fluctuate nuisances (`--generateNuisances 1 --fitNuisances 0`).
+    pub fit_nuisances: bool,
 }
 
 impl Default for HybridNewOptions {
@@ -196,6 +204,7 @@ impl Default for HybridNewOptions {
             r_max: 20.0,
             max_iters: 30,
             use_crn: false,
+            fit_nuisances: true,
         }
     }
 }
@@ -204,6 +213,12 @@ impl HybridNewOptions {
     /// Enable or disable Common Random Numbers (CRN) coupled toy generation (`REV-NUM-15`).
     pub fn with_crn(mut self, use_crn: bool) -> Self {
         self.use_crn = use_crn;
+        self
+    }
+
+    /// Enable or disable nuisance profiling in test-statistic evaluations (`--fitNuisances 0|1`).
+    pub fn with_fit_nuisances(mut self, fit_nuisances: bool) -> Self {
+        self.fit_nuisances = fit_nuisances;
         self
     }
 
@@ -575,6 +590,23 @@ pub fn is_converged(
     Ok(r_ok && cls_ok)
 }
 
+/// Construct a lightweight `Model` overlay with all non-POI nuisances and BB-lite bin shifts
+/// frozen for `--fitNuisances 0` test-statistic evaluations.
+fn freeze_nuisances_for_eval(model: &Model) -> Model {
+    let mut m = model.clone();
+    for k in 0..m.names.len() {
+        if !m.pois.contains(&k) && !m.constant.contains(&k) {
+            m.constant.push(k);
+        }
+    }
+    for j in 0..m.bins.len() {
+        if m.bb[j] && m.bb_frozen[j].is_none() {
+            m.bb_frozen[j] = Some(m.bb_gobs[j]);
+        }
+    }
+    m
+}
+
 /// Evaluate a single hypothesis-test point at signal strength `r` by generating and evaluating
 /// S+B and B-only toys in parallel with `rayon`.
 ///
@@ -589,7 +621,9 @@ pub fn eval_hypo_test(
         return eval_hypo_test_crn(model, r, opts);
     }
     validate_eval_opts(model, r, opts)?;
-    let q_obs = evaluate_test_stat(model, opts.test_stat, r)?;
+    let frozen_opt = (!opts.fit_nuisances).then(|| freeze_nuisances_for_eval(model));
+    let eval_model = frozen_opt.as_ref().unwrap_or(model);
+    let q_obs = evaluate_test_stat(eval_model, opts.test_stat, r)?;
     let n_sb = opts.toys_per_point;
     let n_b = n_b_toys_for_point(opts);
     let poi_name = model.names[model.primary_poi()].clone();
@@ -611,6 +645,50 @@ pub fn eval_hypo_test(
         q_b,
         opts.test_stat.tail_direction(),
     ))
+}
+
+/// Evaluate a single hypothesis-test point at `r`, additionally throwing adaptive B-only toy batches
+/// whenever `rule == HybridRule::Cls` and fewer than 5 B-only toys pass `q_obs` (`TOY-01`).
+pub fn eval_hypo_test_with_clb_refinement(
+    model: &Model,
+    r: f64,
+    opts: &HybridNewOptions,
+) -> Result<HypoTestPoint, String> {
+    if opts.use_crn || opts.rule != HybridRule::Cls {
+        return eval_hypo_test(model, r, opts);
+    }
+    validate_eval_opts(model, r, opts)?;
+    let frozen_opt = (!opts.fit_nuisances).then(|| freeze_nuisances_for_eval(model));
+    let eval_model = frozen_opt.as_ref().unwrap_or(model);
+    let q_obs = evaluate_test_stat(eval_model, opts.test_stat, r)?;
+    let n_sb = opts.toys_per_point;
+    let n_b = n_b_toys_for_point(opts);
+    let poi_name = model.names[model.primary_poi()].clone();
+
+    let state_b = ToyGeneratorState::prepare(model, &[(poi_name.clone(), 0.0)], opts.toy_mode)?;
+    let state_sb = ToyGeneratorState::prepare_with_start(
+        model,
+        &[(poi_name, r)],
+        opts.toy_mode,
+        OtherPoisPolicy::FixExplicitOnly,
+        Some(state_b.base_params()),
+    )?;
+
+    let (q_sb, mut q_b) = eval_toy_batch(model, r, &state_sb, &state_b, n_sb, n_b, opts, 0)?;
+    let tail = opts.test_stat.tail_direction();
+    let mut k_b = count_tail(&q_b, q_obs, tail);
+    let max_b = max_adaptive_b_toys(opts, n_b);
+    let mut b_round = 1u64;
+    let mut b_step = n_b.max(opts.toys_per_point / 2).max(1);
+    while k_b < MIN_CLB_TAIL_COUNT && q_b.len() < max_b {
+        let add = b_step.min(max_b - q_b.len());
+        let more_b = eval_b_only_batch(model, r, &state_b, add, opts, b_round)?;
+        k_b += count_tail(&more_b, q_obs, tail);
+        q_b.extend(more_b);
+        b_step = b_step.saturating_mul(2);
+        b_round += 1;
+    }
+    Ok(HypoTestPoint::from_samples(r, q_obs, q_sb, q_b, tail))
 }
 
 fn n_b_toys_for_point(opts: &HybridNewOptions) -> usize {
@@ -665,14 +743,20 @@ fn eval_toy_batch(
     let stream_sb = r_bits ^ (batch_idx.wrapping_mul(0xD1B5_4A32_D192_ED03)) ^ 0x5B5B_5B5B_5B5B_5B5B;
     let stream_b = r_bits ^ (batch_idx.wrapping_mul(0x94D0_49BB_1331_11EB)) ^ 0xB0B0_B0B0_B0B0_B0B0;
 
+    let frozen_opt = (!opts.fit_nuisances).then(|| freeze_nuisances_for_eval(model));
+    let eval_base = frozen_opt.as_ref().unwrap_or(model);
     let sb_hint = Some(state_sb.base_params());
-    let sb_metric = state_sb.metric(model);
+    let sb_metric = if opts.fit_nuisances {
+        state_sb.metric(model)
+    } else {
+        None
+    };
     let sb_results: Vec<Result<f64, String>> = (0..n_sb)
         .into_par_iter()
         .map(|i| {
             let toy_seed = derive_toy_seed(opts.seed, stream_sb, i);
             let toy = state_sb.sample_one(model, i, toy_seed);
-            let toy_model = toy.to_model(model);
+            let toy_model = toy.to_model(eval_base);
             evaluate_test_stat_with_hint_and_metric(&toy_model, opts.test_stat, r, sb_hint, sb_metric)
         })
         .collect();
@@ -693,13 +777,17 @@ fn eval_toy_batch(
     }
 
     let b_hint = Some(state_b.base_params());
-    let b_metric = state_b.metric(model);
+    let b_metric = if opts.fit_nuisances {
+        state_b.metric(model)
+    } else {
+        None
+    };
     let b_results: Vec<Result<f64, String>> = (0..n_b)
         .into_par_iter()
         .map(|i| {
             let toy_seed = derive_toy_seed(opts.seed, stream_b, i);
             let toy = state_b.sample_one(model, i, toy_seed);
-            let toy_model = toy.to_model(model);
+            let toy_model = toy.to_model(eval_base);
             evaluate_test_stat_with_hint_and_metric(&toy_model, opts.test_stat, r, b_hint, b_metric)
         })
         .collect();
@@ -758,14 +846,20 @@ fn eval_b_only_batch(
     let stream_b = r_bits
         ^ (b_batch_idx.wrapping_mul(0x94D0_49BB_1331_11EB))
         ^ 0xB0B0_CAFE_B0B0_1234;
+    let frozen_opt = (!opts.fit_nuisances).then(|| freeze_nuisances_for_eval(model));
+    let eval_base = frozen_opt.as_ref().unwrap_or(model);
     let b_hint = Some(state_b.base_params());
-    let b_metric = state_b.metric(model);
+    let b_metric = if opts.fit_nuisances {
+        state_b.metric(model)
+    } else {
+        None
+    };
     let b_results: Vec<Result<f64, String>> = (0..n_b)
         .into_par_iter()
         .map(|i| {
             let toy_seed = derive_toy_seed(opts.seed, stream_b, i);
             let toy = state_b.sample_one(model, i, toy_seed);
-            let toy_model = toy.to_model(model);
+            let toy_model = toy.to_model(eval_base);
             evaluate_test_stat_with_hint_and_metric(&toy_model, opts.test_stat, r, b_hint, b_metric)
         })
         .collect();
@@ -823,7 +917,9 @@ fn eval_point_adaptive(
     start_cache: &mut PreparedStartCache,
 ) -> Result<HypoTestPoint, String> {
     validate_eval_opts(model, r, opts)?;
-    let q_obs = evaluate_test_stat(model, opts.test_stat, r)?;
+    let frozen_opt = (!opts.fit_nuisances).then(|| freeze_nuisances_for_eval(model));
+    let eval_model = frozen_opt.as_ref().unwrap_or(model);
+    let q_obs = evaluate_test_stat(eval_model, opts.test_stat, r)?;
     let n_sb = opts.toys_per_point;
     let n_b = n_b_toys_for_point(opts);
     let state_sb = ToyGeneratorState::prepare_with_start(
@@ -1048,8 +1144,222 @@ pub fn save_grid(grid: &HybridNewGrid, path: &Path) -> Result<(), String> {
         .map_err(|e| format!("save_grid: cannot write {}: {e}", path.display()))
 }
 
-/// Load a [`HybridNewGrid`] from a JSON file written by [`save_grid`].
+/// Extract the tested signal-strength `r` from a CMS Combine `HybridNew` key name such as
+/// `HypoTestResult_mh120_r1.5_4170655849` or `HypoTestResult_mh125_mu0.25_12345`.
+fn parse_r_from_hypo_test_key(key_name: &str, poi_name: Option<&str>) -> Option<f64> {
+    let trimmed = key_name
+        .strip_prefix("HypoTestResult_")
+        .unwrap_or(key_name);
+    let tokens: Vec<&str> = trimmed.split('_').collect();
+    let parse_prefixed = |tok: &str, prefix: &str| -> Option<f64> {
+        let rest = tok.strip_prefix(prefix)?;
+        if rest.is_empty() {
+            return None;
+        }
+        let first = rest.as_bytes()[0];
+        if !(first.is_ascii_digit() || first == b'-' || first == b'+' || first == b'.') {
+            return None;
+        }
+        rest.parse::<f64>().ok().filter(|v| v.is_finite())
+    };
+    if let Some(poi) = poi_name {
+        for &tok in &tokens {
+            if let Some(v) = parse_prefixed(tok, poi) {
+                return Some(v);
+            }
+        }
+    }
+    for &tok in &tokens {
+        if let Some(v) = parse_prefixed(tok, "r") {
+            return Some(v);
+        }
+    }
+    // Fallback for custom POI names when `poi_name` was not passed: look for `<alpha_prefix><number>`
+    // skipping the leading `mh<mass>` token and pure numeric hash suffix.
+    for &tok in &tokens {
+        if tok.starts_with("mh") || tok.starts_with("MH") {
+            continue;
+        }
+        if let Some(pos) = tok.find(|c: char| c.is_ascii_digit() || c == '-' || c == '+') {
+            if pos > 0 {
+                if let Ok(v) = tok[pos..].parse::<f64>() {
+                    if v.is_finite() {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn hypo_test_point_from_root(r: f64, htr: &RootHypoTestResult) -> (TestStatKind, HypoTestPoint) {
+    let test_stat = if htr.pvalue_is_right_tail {
+        TestStatKind::Lhc
+    } else {
+        TestStatKind::Lep
+    };
+    let tail = test_stat.tail_direction();
+    // CMS Combine stores DeltaNLL = q / 2 in RooStats::HypoTestResult; scale by 2 to match
+    // hep-combine's 2*DeltaNLL convention (all tail probabilities CLsb/CLb/CLs are invariant).
+    let q_obs = 2.0 * htr.test_statistic_data;
+    // CRITICAL RooStats / Combine convention: when `!background_is_alt` (Combine's default),
+    // `null_distribution` is B-only (`q_b`) and `alt_distribution` is S+B (`q_sb`).
+    let (sb_dist, b_dist) = if !htr.background_is_alt {
+        (htr.alt_distribution.as_ref(), htr.null_distribution.as_ref())
+    } else {
+        (htr.null_distribution.as_ref(), htr.alt_distribution.as_ref())
+    };
+    let q_sb: Vec<f64> = sb_dist
+        .map(|d| d.values.iter().map(|&v| 2.0 * v).collect())
+        .unwrap_or_default();
+    let q_b: Vec<f64> = b_dist
+        .map(|d| d.values.iter().map(|&v| 2.0 * v).collect())
+        .unwrap_or_default();
+
+    let pt = if !q_sb.is_empty() && !q_b.is_empty() {
+        HypoTestPoint::from_samples(r, q_obs, q_sb, q_b, tail)
+    } else {
+        let clsb = htr.cls_b();
+        let clb = htr.cl_b();
+        let (clsb_err, clb_err) = if !htr.background_is_alt {
+            (htr.alternate_pvalue_error, htr.null_pvalue_error)
+        } else {
+            (htr.null_pvalue_error, htr.alternate_pvalue_error)
+        };
+        let (cls, cls_err) = if clb > 0.0 {
+            let cls = clsb / clb;
+            let err = (clsb_err * clsb_err + (cls * clb_err).powi(2)).sqrt() / clb;
+            (cls, err)
+        } else {
+            (f64::NAN, f64::NAN)
+        };
+        HypoTestPoint {
+            r,
+            q_obs,
+            q_sb,
+            q_b,
+            clsb,
+            clsb_err,
+            clb,
+            clb_err,
+            cls,
+            cls_err,
+        }
+    };
+    (test_stat, pt)
+}
+
+/// Load a [`HybridNewGrid`] directly from a CMS Combine / RooStats ROOT file containing
+/// `toys/HypoTestResult_*` keys, a `RooStats::HypoTestInverterResult`, or a `RooWorkspace`
+/// embedding RooStats hypothesis-test objects (`CLI-14`, `hep-root 0.8.0`).
+pub fn load_grid_from_root(path: &Path, poi_name: Option<&str>) -> Result<HybridNewGrid, String> {
+    let local = LocalFile::open(path)
+        .map_err(|e| format!("load_grid_from_root: cannot open {}: {e}", path.display()))?;
+    let file = RootFile::open(local)
+        .map_err(|e| format!("load_grid_from_root: cannot read ROOT {}: {e}", path.display()))?;
+
+    let mut collected: Vec<(TestStatKind, HypoTestPoint)> = Vec::new();
+    let mut collect_dir = |prefix: &str, keys: &[RootKey]| -> Result<(), String> {
+        for key in latest_cycles(keys) {
+            let key_path = if prefix.is_empty() {
+                key.name.clone()
+            } else {
+                format!("{prefix}/{}", key.name)
+            };
+            match key.class_name.as_str() {
+                "RooStats::HypoTestInverterResult" => {
+                    let inv = file.hypo_test_inverter_result_at(&key_path).map_err(|e| {
+                        format!(
+                            "load_grid_from_root: {} '{key_path}': {e}",
+                            path.display()
+                        )
+                    })?;
+                    for ipt in &inv.points {
+                        if ipt.x.is_finite() {
+                            collected.push(hypo_test_point_from_root(ipt.x, &ipt.result));
+                        }
+                    }
+                }
+                "RooStats::HypoTestResult" => {
+                    let htr = file.hypo_test_result_at(&key_path).map_err(|e| {
+                        format!(
+                            "load_grid_from_root: {} '{key_path}': {e}",
+                            path.display()
+                        )
+                    })?;
+                    let r = parse_r_from_hypo_test_key(&key.name, poi_name)
+                        .or_else(|| parse_r_from_hypo_test_key(&htr.name, poi_name))
+                        .or_else(|| parse_r_from_hypo_test_key(&htr.title, poi_name))
+                        .ok_or_else(|| {
+                            format!(
+                                "load_grid_from_root: cannot determine POI value from key '{}' in {}",
+                                key.name,
+                                path.display()
+                            )
+                        })?;
+                    collected.push(hypo_test_point_from_root(r, &htr));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    };
+
+    if let Ok(toy_keys) = file.directory_keys_at("toys") {
+        collect_dir("toys", &toy_keys)?;
+    }
+    collect_dir("", file.keys())?;
+
+    // Fallback: inspect RooWorkspace objects for embedded RooStats results.
+    if collected.is_empty() {
+        for key in latest_cycles(file.keys()) {
+            if key.class_name == "RooWorkspace" {
+                if let Ok(ws) = file.workspace(key) {
+                    for inv in &ws.hypo_test_inverter_results {
+                        for ipt in &inv.points {
+                            if ipt.x.is_finite() {
+                                collected.push(hypo_test_point_from_root(ipt.x, &ipt.result));
+                            }
+                        }
+                    }
+                    for htr in &ws.hypo_test_results {
+                        if let Some(r) = parse_r_from_hypo_test_key(&htr.name, poi_name)
+                            .or_else(|| parse_r_from_hypo_test_key(&htr.title, poi_name))
+                        {
+                            collected.push(hypo_test_point_from_root(r, htr));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if collected.is_empty() {
+        return Err(format!(
+            "load_grid_from_root: {} contains no RooStats::HypoTestResult or HypoTestInverterResult objects",
+            path.display()
+        ));
+    }
+
+    let test_stat = collected[0].0;
+    let mut grid = HybridNewGrid::new(test_stat, ToyMode::Frequentist);
+    for (_, pt) in collected {
+        grid.insert(pt);
+    }
+    Ok(grid)
+}
+
+/// Load a [`HybridNewGrid`] from a JSON file written by [`save_grid`] OR a CMS Combine / RooStats
+/// `HybridNew` ROOT file (`toys/HypoTestResult_*` or `HypoTestInverterResult`).
 pub fn load_grid(path: &Path) -> Result<HybridNewGrid, String> {
+    if super::is_root_file(path)
+        || path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("root"))
+    {
+        return load_grid_from_root(path, None);
+    }
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("load_grid: cannot read {}: {e}", path.display()))?;
     let value: Value = serde_json::from_str(&text)
@@ -1758,7 +2068,9 @@ fn ensure_expected_grid_coverage(
             .any(|p| (p.r - r_probe).abs() < 0.25 * step);
         if !already_close {
             validate_eval_opts(model, r_probe, opts)?;
-            let q_obs = evaluate_test_stat(model, opts.test_stat, r_probe)?;
+            let frozen_opt = (!opts.fit_nuisances).then(|| freeze_nuisances_for_eval(model));
+            let eval_model = frozen_opt.as_ref().unwrap_or(model);
+            let q_obs = evaluate_test_stat(eval_model, opts.test_stat, r_probe)?;
             let state_sb = ToyGeneratorState::prepare_with_start(
                 model,
                 &[(poi_name.to_string(), r_probe)],
@@ -1899,19 +2211,25 @@ pub fn hybrid_new_significance(
             g(hi, 6)
         ));
     }
-    let q0_obs = evaluate_test_stat(model, TestStatKind::Mlz, 0.0)?;
+    let frozen_opt = (!opts.fit_nuisances).then(|| freeze_nuisances_for_eval(model));
+    let eval_base = frozen_opt.as_ref().unwrap_or(model);
+    let q0_obs = evaluate_test_stat(eval_base, TestStatKind::Mlz, 0.0)?;
     let poi_name = model.names[poi_idx].clone();
     let state_b = ToyGeneratorState::prepare(model, &[(poi_name, 0.0)], opts.toy_mode)?;
     let stream_tag = 0x5160_5160_D15C_07E5u64;
 
     let b_hint = Some(state_b.base_params());
-    let b_metric = state_b.metric(model);
+    let b_metric = if opts.fit_nuisances {
+        state_b.metric(model)
+    } else {
+        None
+    };
     let raw_q0: Vec<Result<f64, String>> = (0..opts.toys_per_point)
         .into_par_iter()
         .map(|i| {
             let toy_seed = derive_toy_seed(opts.seed, stream_tag, i);
             let toy = state_b.sample_one(model, i, toy_seed);
-            let toy_model = toy.to_model(model);
+            let toy_model = toy.to_model(eval_base);
             evaluate_test_stat_with_hint_and_metric(
                 &toy_model,
                 TestStatKind::Mlz,
@@ -2292,7 +2610,9 @@ pub fn eval_hypo_test_crn_with_sequence(
     sequence: CrnSequence,
 ) -> Result<HypoTestPoint, String> {
     validate_eval_opts(model, r, opts)?;
-    let q_obs = evaluate_test_stat(model, opts.test_stat, r)?;
+    let frozen_opt = (!opts.fit_nuisances).then(|| freeze_nuisances_for_eval(model));
+    let eval_model = frozen_opt.as_ref().unwrap_or(model);
+    let q_obs = evaluate_test_stat(eval_model, opts.test_stat, r)?;
     let n_sb = opts.toys_per_point;
     let n_b = n_b_toys_for_point(opts);
     let poi_name = model.names[model.primary_poi()].clone();
@@ -2337,15 +2657,25 @@ fn eval_toy_batch_crn(
     let sb_offset = batch_idx * n_sb;
     let b_offset = batch_idx * n_b;
 
+    let frozen_opt = (!opts.fit_nuisances).then(|| freeze_nuisances_for_eval(model));
+    let eval_base = frozen_opt.as_ref().unwrap_or(model);
     let sb_hint = Some(state_sb.base_params());
     let b_hint = Some(state_b.base_params());
-    let sb_metric = state_sb.metric(model);
-    let b_metric = state_b.metric(model);
+    let sb_metric = if opts.fit_nuisances {
+        state_sb.metric(model)
+    } else {
+        None
+    };
+    let b_metric = if opts.fit_nuisances {
+        state_b.metric(model)
+    } else {
+        None
+    };
     let q_sb: Vec<f64> = (sb_offset..sb_offset + n_sb)
         .into_par_iter()
         .map(|idx| {
             let toy = state_sb.sample_one_crn(model, idx, shifts, slots);
-            let toy_model = toy.to_model(model);
+            let toy_model = toy.to_model(eval_base);
             evaluate_test_stat_with_hint_and_metric(&toy_model, opts.test_stat, r, sb_hint, sb_metric)
         })
         .collect::<Result<Vec<f64>, String>>()?;
@@ -2354,7 +2684,7 @@ fn eval_toy_batch_crn(
         cache[b_offset..b_offset + n_b]
             .par_iter()
             .map(|toy| {
-                let toy_model = toy.to_model(model);
+                let toy_model = toy.to_model(eval_base);
                 evaluate_test_stat_with_hint_and_metric(&toy_model, opts.test_stat, r, b_hint, b_metric)
             })
             .collect::<Result<Vec<f64>, String>>()?
@@ -2363,7 +2693,7 @@ fn eval_toy_batch_crn(
             .into_par_iter()
             .map(|idx| {
                 let toy = state_b.sample_one_crn(model, idx, shifts, slots);
-                let toy_model = toy.to_model(model);
+                let toy_model = toy.to_model(eval_base);
                 evaluate_test_stat_with_hint_and_metric(&toy_model, opts.test_stat, r, b_hint, b_metric)
             })
             .collect::<Result<Vec<f64>, String>>()?
@@ -2405,7 +2735,9 @@ fn eval_point_adaptive_crn(
     start_cache: &mut PreparedStartCache,
 ) -> Result<HypoTestPoint, String> {
     validate_eval_opts(model, r, opts)?;
-    let q_obs = evaluate_test_stat(model, opts.test_stat, r)?;
+    let frozen_opt = (!opts.fit_nuisances).then(|| freeze_nuisances_for_eval(model));
+    let eval_base = frozen_opt.as_ref().unwrap_or(model);
+    let q_obs = evaluate_test_stat(eval_base, opts.test_stat, r)?;
     let n_sb = opts.toys_per_point;
     let n_b = n_b_toys_for_point(opts);
     let state_sb = ToyGeneratorState::prepare_with_start(
@@ -2419,8 +2751,16 @@ fn eval_point_adaptive_crn(
     let tail = opts.test_stat.tail_direction();
     let sb_hint = Some(state_sb.base_params());
     let b_hint = Some(state_b.base_params());
-    let sb_metric = state_sb.metric(model);
-    let b_metric = state_b.metric(model);
+    let sb_metric = if opts.fit_nuisances {
+        state_sb.metric(model)
+    } else {
+        None
+    };
+    let b_metric = if opts.fit_nuisances {
+        state_b.metric(model)
+    } else {
+        None
+    };
 
     ensure_b_toy_cache(b_cache, n_b, model, state_b, slots, shifts);
     let (mut q_sb, mut q_b) = eval_toy_batch_crn(
@@ -2450,7 +2790,7 @@ fn eval_point_adaptive_crn(
             let more_b: Vec<f64> = b_cache[start..target_len]
                 .par_iter()
                 .map(|toy| {
-                    let toy_model = toy.to_model(model);
+                    let toy_model = toy.to_model(eval_base);
                     evaluate_test_stat_with_hint_and_metric(
                         &toy_model,
                         opts.test_stat,
@@ -2497,14 +2837,14 @@ fn eval_point_adaptive_crn(
             .into_par_iter()
             .map(|idx| {
                 let toy = state_sb.sample_one_crn(model, idx, shifts, slots);
-                let toy_model = toy.to_model(model);
+                let toy_model = toy.to_model(eval_base);
                 evaluate_test_stat_with_hint_and_metric(&toy_model, opts.test_stat, r, sb_hint, sb_metric)
             })
             .collect::<Result<Vec<f64>, String>>()?;
         let more_b: Vec<f64> = b_cache[b_start..b_end]
             .par_iter()
             .map(|toy| {
-                let toy_model = toy.to_model(model);
+                let toy_model = toy.to_model(eval_base);
                 evaluate_test_stat_with_hint_and_metric(&toy_model, opts.test_stat, r, b_hint, b_metric)
             })
             .collect::<Result<Vec<f64>, String>>()?;

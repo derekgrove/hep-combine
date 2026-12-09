@@ -14,20 +14,21 @@ use crate::parametric::{self, ParametricFitOptions};
 use crate::pyfmt::g;
 use crate::stats::{self, LimitRule, LimitsOptions};
 use crate::toys::{
-    self, FeldmanCousinsOptions, HybridNewGrid, HybridNewOptions, HybridRule, TestStatKind,
-    ToyDataset, ToyMode,
+    self, FeldmanCousinsOptions, FeldmanCousinsRefineOptions, HybridNewGrid, HybridNewOptions,
+    HybridRule, TestStatKind, ToyDataset, ToyMode,
 };
 use crate::zscore::GofSummary;
 
 use super::options::{parse_hybrid_rule, r_stranded, save_workspace_snapshot, Options};
 use super::root_out::{
-    active_i_toy, append_wave3_extra_branches, file_name, finalize_limit_tree,
-    grid_companion_path, limit_tree, mh, toys_companion_path, write_result,
+    active_i_toy, append_wave3_extra_branches, build_toys_directory, file_name,
+    finalize_limit_tree, grid_companion_path, limit_tree, mh, set_limit_syst, toys_companion_path,
+    write, write_result, write_result_with_toys,
 };
 use super::wave4::{has_floating_discrete, materialize_locked, wave3_generated_signal};
 use super::{
-    check_fit_quality, check_profile_best_fit, combine_warn_log, fit_capturing_warnings,
-    generated_signal, param_index, split_path_list, with_r_range,
+    asimov_saved_toy, check_fit_quality, check_profile_best_fit, combine_warn_log,
+    fit_capturing_warnings, generated_signal, param_index, split_path_list, with_r_range,
 };
 
 /// Evaluate the minimum constraint NLL of the saturated model (where bin expectations match `n_obs`
@@ -594,9 +595,9 @@ pub(super) fn goodness_of_fit(model: &Model, o: &Options, card_path: &str) -> Re
     Ok(())
 }
 
-/// Resolve `HybridNew` / `FeldmanCousins` toy mode from CLI flags (defaulting to `default_mode`).
+/// Resolve toy mode from CLI flags (defaulting to `default_mode`).
 fn resolve_toy_mode(o: &Options, default_mode: ToyMode) -> ToyMode {
-    if o.toys_frequentist {
+    if o.toys_frequentist || o.frequentist {
         ToyMode::Frequentist
     } else if o.toys_no_systematics {
         ToyMode::NoSystematics
@@ -607,7 +608,42 @@ fn resolve_toy_mode(o: &Options, default_mode: ToyMode) -> ToyMode {
     }
 }
 
-/// Evaluate `HybridNew` from one or more saved JSON grid files (`--readHybridResults` / `--grid`).
+/// Resolve `HybridNew` toy mode honoring `--frequentist`, `--generateNuisances <0|1>`,
+/// `--toysFrequentist`, `--toysNoSystematics`, and `--toysPriorPredictive`.
+fn resolve_hybrid_toy_mode(o: &Options, default_mode: ToyMode) -> ToyMode {
+    if o.generate_nuisances == Some(false) || o.toys_no_systematics {
+        ToyMode::NoSystematics
+    } else if o.frequentist || o.toys_frequentist {
+        ToyMode::Frequentist
+    } else if o.toys_prior_predictive
+        || (o.generate_nuisances == Some(true) && default_mode == ToyMode::NoSystematics)
+    {
+        ToyMode::PriorPredictive
+    } else {
+        default_mode
+    }
+}
+
+/// Execute `work` inside a bounded `rayon` thread pool when `--fork N` (`N > 0`) is specified,
+/// preserving deterministic per-toy SplitMix64 seeding across any thread count.
+fn run_with_fork<T: Send>(
+    fork: Option<usize>,
+    work: impl FnOnce() -> Result<T, String> + Send,
+) -> Result<T, String> {
+    match fork {
+        Some(n) if n > 0 => {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(n)
+                .build()
+                .map_err(|e| format!("--fork {n}: cannot create rayon worker pool: {e}"))?;
+            pool.install(work)
+        }
+        _ => work(),
+    }
+}
+
+/// Evaluate `HybridNew` from one or more saved JSON grid files OR real CMS Combine / RooStats
+/// ROOT files (`toys/HypoTestResult_*` / `HypoTestInverterResult`) via `--readHybridResults` / `--grid`.
 pub(super) fn hybrid_new_from_grid(o: &Options, model: Option<&Model>) -> Result<(), String> {
     let rule = if o.rule.is_empty() && o.lhc_mode == "LHC-feldman-cousins" {
         HybridRule::Pmu
@@ -622,15 +658,20 @@ pub(super) fn hybrid_new_from_grid(o: &Options, model: Option<&Model>) -> Result
     }
     let paths = split_path_list(&o.grid_files);
     if paths.is_empty() {
-        return Err("HybridNew --readHybridResults requires --grid <file.grid.json>".into());
+        return Err("HybridNew --readHybridResults requires --grid <file.grid.json|file.root>".into());
     }
+    let poi_hint = model.map(|m| m.poi.as_str());
     let mut grids = Vec::with_capacity(paths.len());
     for raw in &paths {
-        let mut path = PathBuf::from(raw);
-        if raw.ends_with(".root") && grid_companion_path(&path).is_file() {
-            path = grid_companion_path(&path);
+        let path = PathBuf::from(raw);
+        let companion = grid_companion_path(&path);
+        if raw.ends_with(".root") && companion.is_file() {
+            grids.push(toys::load_grid(&companion)?);
+        } else if raw.ends_with(".root") {
+            grids.push(toys::load_grid_from_root(&path, poi_hint)?);
+        } else {
+            grids.push(toys::load_grid(&path)?);
         }
-        grids.push(toys::load_grid(&path)?);
     }
     let merged = toys::merge_grids(&grids);
     let (lim, lim_err) = toys::limit_from_grid(&merged, o.cl, rule, o.expected_from_grid)?;
@@ -659,6 +700,7 @@ pub(super) fn hybrid_new_from_grid(o: &Options, model: Option<&Model>) -> Result
     };
     let root_path = file_name(o, "HybridNew");
     let mut tree = limit_tree(&[(lim, lim_err, 0, q_exp)], mh(o), o.seed);
+    set_limit_syst(&mut tree, o.systematics);
     if let Some(m) = model {
         tree = finalize_limit_tree(tree, m, o, None)?;
     }
@@ -1028,16 +1070,22 @@ pub fn hybrid_new_expected_search(
     })
 }
 
-/// Binned `HybridNew` CLI entry point.
-pub(super) fn hybrid_new(model: &Model, o: &Options, card_path: &str) -> Result<(), String> {
+/// Binned `HybridNew` CLI entry point (single dataset, `-t -1`, `--toysFile`, or `-t N -T M` toy loop).
+pub(super) fn hybrid_new(
+    model: &Model,
+    o: &Options,
+    card_path: &str,
+    toy_batch: Option<&[(ToyDataset, i32)]>,
+) -> Result<(), String> {
     if o.read_hybrid_results || !o.grid_files.is_empty() {
         return hybrid_new_from_grid(o, Some(model));
     }
-    // `-t N` (N > 0) means N toy datasets in Combine, NOT toys per point (`CLI-05`).
-    if o.toys > 0 && o.toys_file.is_none() {
+    // `-t N` (N > 0) means N toy datasets in Combine, NOT toys per point (`CLI-05`): require `-T/--toysH`
+    // explicitly whenever `-t N` is passed without `--toysFile`.
+    if o.toys > 0 && o.toys_file.is_none() && o.toys_h.is_none() {
         return Err(format!(
-            "HybridNew with -t {} (toy datasets): not supported yet; pass -T/--toysH {} to set toys per point",
-            o.toys, o.toys
+            "HybridNew with -t {} (toy datasets) without -T/--toysH: pass -T/--toysH <M> to set toys per point (or omit -t for observed data)",
+            o.toys
         ));
     }
     if o.toys < -1 {
@@ -1099,7 +1147,8 @@ pub(super) fn hybrid_new(model: &Model, o: &Options, card_path: &str) -> Result<
     } else {
         TestStatKind::parse(&o.test_stat)?
     };
-    let toy_mode = resolve_toy_mode(o, preset.toy_mode);
+    let toy_mode = resolve_hybrid_toy_mode(o, preset.toy_mode);
+    let fit_nuisances = o.fit_nuisances.unwrap_or(true);
     let toys_per_point = o.toys_h.unwrap_or(500);
     let (r_min, r_max) = m.bounds[m.primary_poi()];
     let r_min = if r_min.is_finite() { r_min } else { 0.0 };
@@ -1180,15 +1229,117 @@ pub(super) fn hybrid_new(model: &Model, o: &Options, card_path: &str) -> Result<
         expected_quantiles: o.expected_from_grid.into_iter().collect(),
         r_min,
         r_max,
+        fit_nuisances,
         ..HybridNewOptions::default()
     };
 
     let root_path = file_name(o, "HybridNew");
     let i_toy = active_i_toy(o);
+    let asimov_toys = asimov_saved_toy(&m, o);
+
+    // Multi-toy (`-t N -T M` or `--toysFile -t N`) outer toy dataset loop (`CLI-14`).
+    if let Some(batch) = toy_batch {
+        let mut all_rows: Vec<(f64, f64, i32, f32)> = Vec::with_capacity(batch.len());
+        let mut merged_grid = HybridNewGrid::new(test_stat, toy_mode);
+        let run_sig = is_sig_mode || (test_stat == TestStatKind::Mlz && o.single_point.is_none());
+        type HybridBatchEntry = (Vec<(f64, f64, i32, f32)>, Option<HybridNewGrid>);
+        let batch_results: Vec<HybridBatchEntry> = run_with_fork(o.fork, || {
+                let mut out = Vec::with_capacity(batch.len());
+                for (toy, toy_idx) in batch {
+                    let toy_m = toy.to_model(&m);
+                    let mut toy_opts = opts.clone();
+                    toy_opts.seed = toys::derive_toy_seed(
+                        o.seed as u64,
+                        0x4859_4252_4944_0001,
+                        *toy_idx as usize,
+                    );
+                    if run_sig {
+                        let sig = toys::hybrid_new_significance(&toy_m, &toy_opts)?;
+                        let (val, err) = if sig.is_lower_bound {
+                            if o.pvalue {
+                                (sig.p_upper, 0.0)
+                            } else {
+                                (sig.z_lower, 0.0)
+                            }
+                        } else if o.pvalue {
+                            (sig.p_value, sig.p_value_err)
+                        } else {
+                            (sig.significance, sig.significance_err)
+                        };
+                        out.push((vec![(val, err, *toy_idx, -1.0f32)], None));
+                    } else if let Some(r_pt) = o.single_point {
+                        let pt = toys::eval_hypo_test_with_clb_refinement(&toy_m, r_pt, &toy_opts)?;
+                        let (metric, metric_err) = pt.metric(rule);
+                        let mut g_one = HybridNewGrid::new(test_stat, toy_mode);
+                        g_one.insert(pt);
+                        out.push((vec![(metric, metric_err, *toy_idx, -1.0f32)], Some(g_one)));
+                    } else if let Some(q) = o.expected_from_grid {
+                        let res =
+                            hybrid_new_expected_search(&toy_m, &toy_opts, &[q], &crate::quiet)?;
+                        let rows: Vec<(f64, f64, i32, f32)> = res
+                            .expected
+                            .iter()
+                            .map(|&(qf, lim, err)| (lim, err, *toy_idx, qf as f32))
+                            .collect();
+                        out.push((rows, Some(res.grid)));
+                    } else {
+                        let res = toys::hybrid_new_limit(&toy_m, &toy_opts, &crate::quiet)?;
+                        if !res.converged || !res.observed.is_finite() {
+                            return Err(format!(
+                                "HybridNew toy #{toy_idx} limit search did not converge ({}, last estimate {} +/- {})",
+                                res.stop_reason.as_str(),
+                                g(res.observed, 6),
+                                g(res.observed_err, 5)
+                            ));
+                        }
+                        out.push((
+                            vec![(res.observed, res.observed_err, *toy_idx, -1.0f32)],
+                            Some(res.grid),
+                        ));
+                    }
+                }
+                Ok(out)
+            })?;
+        for (rows, grid_opt) in batch_results {
+            all_rows.extend(rows);
+            if let Some(g_one) = grid_opt {
+                for pt in g_one.points {
+                    merged_grid.insert(pt);
+                }
+            }
+        }
+        println!("\n -- Hybrid New -- ");
+        let mean_val = all_rows.iter().map(|r| r.0).sum::<f64>() / all_rows.len().max(1) as f64;
+        println!(
+            "{} toys evaluated (mean {} = {})",
+            batch.len(),
+            if run_sig {
+                "significance"
+            } else if o.single_point.is_some() {
+                rule.as_str()
+            } else {
+                "limit"
+            },
+            g(mean_val, 6)
+        );
+        let tree = finalize_limit_tree(limit_tree(&all_rows, mh(o), o.seed), &m, o, None)?;
+        let raw_toys: Vec<ToyDataset> = batch.iter().map(|(t, _)| t.clone()).collect();
+        write_result_with_toys(&root_path, tree, &m, o, Some((&raw_toys, false)))?;
+        if !merged_grid.points.is_empty() && (o.save_hybrid_result || o.save_grid.is_some()) {
+            toys::save_grid(&merged_grid, &grid_companion_path(&root_path))?;
+            if let Some(out_grid) = &o.save_grid {
+                toys::save_grid(&merged_grid, Path::new(out_grid))?;
+            }
+        }
+        if o.save_workspace {
+            save_workspace_snapshot(&root_path, card_path, &m, None, "HybridNew", mh(o))?;
+        }
+        return Ok(());
+    }
 
     // 1. Discovery significance (`--LHCmode LHC-significance` / `--significance`)
     if is_sig_mode || (test_stat == TestStatKind::Mlz && o.single_point.is_none()) {
-        let sig = toys::hybrid_new_significance(&m, &opts)?;
+        let sig = run_with_fork(o.fork, || toys::hybrid_new_significance(&m, &opts))?;
         println!("\n -- Hybrid New -- ");
         let (val, err) = if sig.is_lower_bound {
             // `TOY-09`: zero surviving toys -> print one-sided Clopper-Pearson lower bound without bogus `+/-`.
@@ -1232,7 +1383,13 @@ pub(super) fn hybrid_new(model: &Model, o: &Options, card_path: &str) -> Result<
             o,
             None,
         )?;
-        write_result(&root_path, tree)?;
+        write_result_with_toys(
+            &root_path,
+            tree,
+            &m,
+            o,
+            asimov_toys.as_deref().map(|ts| (ts, true)),
+        )?;
         if o.save_workspace {
             let best_fit = fit(&m, &[], None, &crate::quiet).ok();
             save_workspace_snapshot(
@@ -1257,7 +1414,7 @@ pub(super) fn hybrid_new(model: &Model, o: &Options, card_path: &str) -> Result<
                 let b_asimov = m.bin_yields(&m.nominal(0.0), true);
                 m.with_data(Some(b_asimov), None, None)
             };
-            let mut pt = toys::eval_hypo_test(&eval_model, r_pt, &opts)?;
+            let mut pt = run_with_fork(o.fork, || toys::eval_hypo_test(&eval_model, r_pt, &opts))?;
             pt.q_obs = 0.0;
             pt.clsb = 0.0;
             pt.clsb_err = 0.0;
@@ -1284,7 +1441,13 @@ pub(super) fn hybrid_new(model: &Model, o: &Options, card_path: &str) -> Result<
                 o,
                 None,
             )?;
-            write_result(&root_path, tree)?;
+            write_result_with_toys(
+                &root_path,
+                tree,
+                &m,
+                o,
+                asimov_toys.as_deref().map(|ts| (ts, true)),
+            )?;
             toys::save_grid(&grid, &grid_companion_path(&root_path))?;
             if let Some(out_grid) = &o.save_grid {
                 toys::save_grid(&grid, Path::new(out_grid))?;
@@ -1294,7 +1457,9 @@ pub(super) fn hybrid_new(model: &Model, o: &Options, card_path: &str) -> Result<
             }
             return Ok(());
         }
-        let pt = toys::eval_hypo_test(&m, r_pt, &opts)?;
+        let pt = run_with_fork(o.fork, || {
+            toys::eval_hypo_test_with_clb_refinement(&m, r_pt, &opts)
+        })?;
         let (metric, metric_err) = pt.metric(rule);
         println!("\n -- Hybrid New -- ");
         println!(
@@ -1311,6 +1476,13 @@ pub(super) fn hybrid_new(model: &Model, o: &Options, card_path: &str) -> Result<
             g(pt.clb, 5),
             g(pt.clb_err, 4)
         );
+        if rule == HybridRule::Cls && pt.clb < 0.05 {
+            eprintln!(
+                "combine: note (HybridNew): small CLb = {} (refined with {} B-only toys)",
+                g(pt.clb, 4),
+                pt.q_b.len()
+            );
+        }
         let mut grid = HybridNewGrid::new(test_stat, toy_mode);
         grid.insert(pt);
         let tree = finalize_limit_tree(
@@ -1319,7 +1491,13 @@ pub(super) fn hybrid_new(model: &Model, o: &Options, card_path: &str) -> Result<
             o,
             None,
         )?;
-        write_result(&root_path, tree)?;
+        write_result_with_toys(
+            &root_path,
+            tree,
+            &m,
+            o,
+            asimov_toys.as_deref().map(|ts| (ts, true)),
+        )?;
         toys::save_grid(&grid, &grid_companion_path(&root_path))?;
         if let Some(out_grid) = &o.save_grid {
             toys::save_grid(&grid, Path::new(out_grid))?;
@@ -1340,7 +1518,9 @@ pub(super) fn hybrid_new(model: &Model, o: &Options, card_path: &str) -> Result<
 
     // 3. Adaptive upper-limit search: strictly blinded when `--expectedFromGrid` is set (`REV-UX-04`).
     if let Some(q) = o.expected_from_grid {
-        let res = hybrid_new_expected_search(&m, &opts, &[q], &combine_warn_log)?;
+        let res = run_with_fork(o.fork, || {
+            hybrid_new_expected_search(&m, &opts, &[q], &combine_warn_log)
+        })?;
         if !res.converged || res.expected.iter().any(|&(_, lim, _)| !lim.is_finite()) {
             let msg = format!(
                 "HybridNew expected ({:.1}%) limit search did not converge within {} iterations",
@@ -1364,7 +1544,13 @@ pub(super) fn hybrid_new(model: &Model, o: &Options, card_path: &str) -> Result<
             rows.push((lim, err, i_toy, qf as f32));
         }
         let tree = finalize_limit_tree(limit_tree(&rows, mh(o), o.seed), &m, o, None)?;
-        write_result(&root_path, tree)?;
+        write_result_with_toys(
+            &root_path,
+            tree,
+            &m,
+            o,
+            asimov_toys.as_deref().map(|ts| (ts, true)),
+        )?;
         toys::save_grid(&res.grid, &grid_companion_path(&root_path))?;
         if let Some(out_grid) = &o.save_grid {
             toys::save_grid(&res.grid, Path::new(out_grid))?;
@@ -1375,7 +1561,7 @@ pub(super) fn hybrid_new(model: &Model, o: &Options, card_path: &str) -> Result<
         return Ok(());
     }
 
-    let res = toys::hybrid_new_limit(&m, &opts, &combine_warn_log)?;
+    let res = run_with_fork(o.fork, || toys::hybrid_new_limit(&m, &opts, &combine_warn_log))?;
     if !res.converged || !res.observed.is_finite() {
         let msg = format!(
             "HybridNew limit search did not converge ({:?}, last estimate {} +/- {} after {} iterations)",
@@ -1395,9 +1581,21 @@ pub(super) fn hybrid_new(model: &Model, o: &Options, card_path: &str) -> Result<
         g(res.observed_err, 5),
         g(100.0 * o.cl, 6)
     );
+    println!(
+        "Convergence: {} ({} iterations, {} total toys)",
+        res.stop_reason.as_str(),
+        res.iterations,
+        res.total_toys
+    );
     let rows = vec![(res.observed, res.observed_err, i_toy, -1.0)];
     let tree = finalize_limit_tree(limit_tree(&rows, mh(o), o.seed), &m, o, None)?;
-    write_result(&root_path, tree)?;
+    write_result_with_toys(
+        &root_path,
+        tree,
+        &m,
+        o,
+        asimov_toys.as_deref().map(|ts| (ts, true)),
+    )?;
     toys::save_grid(&res.grid, &grid_companion_path(&root_path))?;
     if let Some(out_grid) = &o.save_grid {
         toys::save_grid(&res.grid, Path::new(out_grid))?;
@@ -1416,13 +1614,19 @@ pub(super) fn hybrid_new(model: &Model, o: &Options, card_path: &str) -> Result<
     Ok(())
 }
 
-/// Binned `FeldmanCousins` CLI entry point.
-pub(super) fn feldman_cousins(model: &Model, o: &Options, card_path: &str) -> Result<(), String> {
-    // `-t N` (N > 0) means N toy datasets in Combine, NOT toys per point (`CLI-05`).
-    if o.toys > 0 && o.toys_file.is_none() {
+/// Binned `FeldmanCousins` CLI entry point (single dataset, `-t -1`, `--toysFile`, or `-t N -T M` toy loop).
+pub(super) fn feldman_cousins(
+    model: &Model,
+    o: &Options,
+    card_path: &str,
+    toy_batch: Option<&[(ToyDataset, i32)]>,
+) -> Result<(), String> {
+    // `-t N` (N > 0) means N toy datasets in Combine, NOT toys per point (`CLI-05`): require `-T/--toysH`
+    // explicitly whenever `-t N` is passed without `--toysFile`.
+    if o.toys > 0 && o.toys_file.is_none() && o.toys_h.is_none() {
         return Err(format!(
-            "FeldmanCousins with -t {} (toy datasets): not supported yet; pass -T/--toysH {} to set toys per point",
-            o.toys, o.toys
+            "FeldmanCousins with -t {} (toy datasets) without -T/--toysH: pass -T/--toysH <M> to set toys per point (or omit -t for observed data)",
+            o.toys
         ));
     }
     if o.toys < -1 {
@@ -1438,20 +1642,29 @@ pub(super) fn feldman_cousins(model: &Model, o: &Options, card_path: &str) -> Re
     with_r_range(&mut m, o);
     let toy_mode = resolve_toy_mode(o, ToyMode::Frequentist);
     let toys_per_point = o.toys_h.unwrap_or(500);
-    let (r_min, r_max) = m.bounds[m.primary_poi()];
+    let (r_min, r_max_bound) = m.bounds[m.primary_poi()];
     let r_min = if r_min.is_finite() { r_min } else { 0.0 };
-    let r_max = if r_max.is_finite() { r_max } else { 5.0 };
-    if r_min.is_nan() || r_max.is_nan() || r_min >= r_max {
+    let r_max_bound = if r_max_bound.is_finite() {
+        r_max_bound
+    } else {
+        5.0
+    };
+    if r_min.is_nan() || r_max_bound.is_nan() || r_min >= r_max_bound {
         return Err(format!(
             "FeldmanCousins: invalid POI range [{}, {}]",
             g(r_min, 6),
-            g(r_max, 6)
+            g(r_max_bound, 6)
         ));
     }
+    // When `--rMax` is not explicitly restricted, start the initial grid at `5.0` (when `r_min < 5.0`
+    // and model bound exceeds `5.0`) so geometric auto-extension (`TOY-06`) expands seamlessly up to
+    // `model.bounds[poi].1` while maintaining fine scan resolution.
+    let initial_r_max = if o.r_max.is_none() && o.set_parameter_ranges_raw.is_empty() && r_min < 5.0 && r_max_bound > 5.0 {
+        5.0
+    } else {
+        r_max_bound
+    };
     let points = if o.points_given { o.points } else { 21 };
-
-    // Verify primary data fit convergence honestly (`EXT-29`).
-    let _ = check_profile_best_fit("FeldmanCousins", &m, o.single_point)?;
 
     let opts = FeldmanCousinsOptions {
         cl: o.cl,
@@ -1460,14 +1673,76 @@ pub(super) fn feldman_cousins(model: &Model, o: &Options, card_path: &str) -> Re
         seed: o.seed as u64,
         points,
         r_min,
-        r_max,
+        r_max: initial_r_max,
+    };
+    let refine = FeldmanCousinsRefineOptions {
+        r_abs_acc: o.r_abs_acc.unwrap_or(0.0),
+        r_rel_acc: o.r_rel_acc.unwrap_or(0.01),
+        ..FeldmanCousinsRefineOptions::default()
     };
 
     let root_path = file_name(o, "FeldmanCousins");
     let i_toy = active_i_toy(o);
 
+    if let Some(batch) = toy_batch {
+        let rows: Vec<(f64, f64, i32, f32)> = run_with_fork(o.fork, || {
+            let mut out = Vec::with_capacity(batch.len());
+            for (toy, toy_idx) in batch {
+                let toy_m = toy.to_model(&m);
+                let mut toy_opts = opts.clone();
+                toy_opts.seed = toys::derive_toy_seed(
+                    o.seed as u64,
+                    0x4645_4C44_434F_0001,
+                    *toy_idx as usize,
+                );
+                if let Some(r_pt) = o.single_point {
+                    let pt = toys::feldman_cousins_point(
+                        &toy_m,
+                        &[(toy_m.poi.clone(), r_pt)],
+                        &toy_opts,
+                    )?;
+                    out.push((pt.p_value, pt.p_value_err, *toy_idx, -1.0f32));
+                } else {
+                    let res = toys::feldman_cousins_1d_with_refine(
+                        &toy_m,
+                        &toy_opts,
+                        &refine,
+                        &crate::quiet,
+                    )?;
+                    if o.lower_limit {
+                        out.push((res.lower, res.lower_err, *toy_idx, -1.0f32));
+                    } else {
+                        out.push((res.upper, res.upper_err, *toy_idx, -1.0f32));
+                    }
+                }
+            }
+            Ok(out)
+        })?;
+        println!("\n -- FeldmanCousins++ -- ");
+        let mean_val = rows.iter().map(|r| r.0).sum::<f64>() / rows.len().max(1) as f64;
+        println!("{} toys evaluated; mean = {}", rows.len(), g(mean_val, 6));
+        let mut tree = limit_tree(&rows, mh(o), o.seed);
+        if let Some(r_pt) = o.single_point {
+            tree.columns
+                .push((m.poi.clone(), Column::F32(vec![r_pt as f32; rows.len()])));
+        }
+        tree = finalize_limit_tree(tree, &m, o, None)?;
+        let raw_toys: Vec<ToyDataset> = batch.iter().map(|(t, _)| t.clone()).collect();
+        write_result_with_toys(&root_path, tree, &m, o, Some((&raw_toys, false)))?;
+        if o.save_workspace {
+            save_workspace_snapshot(&root_path, card_path, &m, None, "FeldmanCousins", mh(o))?;
+        }
+        return Ok(());
+    }
+
+    // Verify primary data fit convergence honestly (`EXT-29`).
+    let _ = check_profile_best_fit("FeldmanCousins", &m, o.single_point)?;
+    let asimov_toys = asimov_saved_toy(&m, o);
+
     if let Some(r_pt) = o.single_point {
-        let pt = toys::feldman_cousins_point(&m, &[(m.poi.clone(), r_pt)], &opts)?;
+        let pt = run_with_fork(o.fork, || {
+            toys::feldman_cousins_point(&m, &[(m.poi.clone(), r_pt)], &opts)
+        })?;
         println!("\n -- FeldmanCousins++ -- ");
         println!(
             "{} = {}: q_obs = {}, q_crit = {}, p-value = {} +/- {} ({})",
@@ -1482,7 +1757,13 @@ pub(super) fn feldman_cousins(model: &Model, o: &Options, card_path: &str) -> Re
         let mut tree = limit_tree(&[(pt.p_value, pt.p_value_err, i_toy, -1.0)], mh(o), o.seed);
         tree.columns.push((m.poi.clone(), Column::F32(vec![r_pt as f32])));
         tree = finalize_limit_tree(tree, &m, o, None)?;
-        write_result(&root_path, tree)?;
+        write_result_with_toys(
+            &root_path,
+            tree,
+            &m,
+            o,
+            asimov_toys.as_deref().map(|ts| (ts, true)),
+        )?;
         if o.save_workspace {
             let best_fit = fit(&m, &[], None, &crate::quiet).ok();
             save_workspace_snapshot(
@@ -1497,7 +1778,9 @@ pub(super) fn feldman_cousins(model: &Model, o: &Options, card_path: &str) -> Re
         return Ok(());
     }
 
-    let res = toys::feldman_cousins_1d(&m, &opts, &crate::quiet)?;
+    let res = run_with_fork(o.fork, || {
+        toys::feldman_cousins_1d_with_refine(&m, &opts, &refine, &crate::quiet)
+    })?;
     for w in &res.warnings {
         eprintln!("combine: warning (FeldmanCousins): {w}");
     }
@@ -1536,7 +1819,13 @@ pub(super) fn feldman_cousins(model: &Model, o: &Options, card_path: &str) -> Re
         vec![(res.upper, res.upper_err, i_toy, -1.0f32)]
     };
     let tree = finalize_limit_tree(limit_tree(&rows, mh(o), o.seed), &m, o, None)?;
-    write_result(&root_path, tree)?;
+    write_result_with_toys(
+        &root_path,
+        tree,
+        &m,
+        o,
+        asimov_toys.as_deref().map(|ts| (ts, true)),
+    )?;
     if o.save_workspace {
         let best_fit = fit(&m, &[], None, &crate::quiet).ok();
         save_workspace_snapshot(
@@ -1574,7 +1863,7 @@ pub(super) fn generate_only(model: &Model, o: &Options, card_path: &str) -> Resu
         let mode = resolve_toy_mode(o, ToyMode::PriorPredictive);
         // Verify model fit quality honestly (`EXT-29`).
         let _ = check_profile_best_fit("GenerateOnly", &m, Some(r))?;
-        if mode == ToyMode::Frequentist {
+        if mode == ToyMode::Frequentist && !o.bypass_frequentist_fit {
             let (base_fit, base_logs) =
                 fit_capturing_warnings(&m, &[(m.poi.clone(), r)], None)?;
             if !base_fit.converged || !base_fit.warnings.is_empty() {
@@ -1586,7 +1875,15 @@ pub(super) fn generate_only(model: &Model, o: &Options, card_path: &str) -> Resu
             }
             check_fit_quality("GenerateOnly (frequentist fit)", &base_fit, Some(&m), false)?;
         }
-        let generated = toys::generate_toys(&m, o.toys as usize, r, mode, o.seed as u64)?;
+        let generated = toys::generate_toys_at_pois_with_options(
+            &m,
+            o.toys as usize,
+            &[(m.poi.clone(), r)],
+            mode,
+            o.seed as u64,
+            toys::OtherPoisPolicy::FixAllPois,
+            o.bypass_frequentist_fit,
+        )?;
         let rows: Vec<(f64, f64, i32, f32)> = (0..generated.len())
             .map(|i| (r, 0.0, i as i32 + 1, -1.0f32))
             .collect();
@@ -1604,9 +1901,14 @@ pub(super) fn generate_only(model: &Model, o: &Options, card_path: &str) -> Resu
         o.seed
     );
     let tree = finalize_limit_tree(limit_tree(&rows, mh(o), o.seed), &m, o, None)?;
-    write_result(&root_path, tree)?;
+    let toys_dir = build_toys_directory(&m, &generated, o.toys == -1);
+    write(&root_path, vec![("toys", toys_dir)], vec![tree])?;
     toys::save_toys(&generated, &toys_path)?;
-    println!("Saved toys to {}", toys_path.display());
+    println!(
+        "Saved toys to {} (toys/toy_*) and {}",
+        root_path.display(),
+        toys_path.display()
+    );
     if o.save_workspace {
         save_workspace_snapshot(&root_path, card_path, &m, None, "GenerateOnly", mh(o))?;
     }

@@ -1,6 +1,7 @@
 //! ROOT output builders for `hep-combine combine`: `limit` TTrees, `hepFitDiagnostics` ROOT trees & shapes,
 //! histogram/graph helpers, and output filename / companion-path formatting.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use hep_root::write::{Axis, Column, Directory, Graph, Histogram, HistogramClass, Tree, WriteError};
@@ -12,6 +13,7 @@ use crate::multidim::MultiDimResult;
 use crate::parametric;
 use crate::pyfmt::g;
 use crate::selector::ParamRef;
+use crate::toys::{self, ToyDataset};
 
 use super::options::{eval_tracked, resolve_tracked, resolve_wave3_tracked, Options, SelectorFlag};
 use super::wave4::{has_floating_discrete, materialize_locked};
@@ -189,6 +191,21 @@ pub(super) fn append_extra_limit_branches(
     }
 }
 
+/// Update the `syst` branch in a `limit` TTree to reflect `-S 0` / `--systematics 0`.
+pub(super) fn set_limit_syst(tree: &mut Tree, systematics: bool) {
+    if systematics {
+        return;
+    }
+    for (name, col) in &mut tree.columns {
+        if name == "syst" {
+            if let Column::I32(vals) = col {
+                vals.fill(0);
+            }
+            break;
+        }
+    }
+}
+
 /// Helper to attach static (per-run) tracked parameter/error and keyword-value branches to a `limit` tree.
 pub(super) fn finalize_limit_tree(
     mut tree: Tree,
@@ -196,6 +213,7 @@ pub(super) fn finalize_limit_tree(
     o: &Options,
     fit_result: Option<&FitResult>,
 ) -> Result<Tree, String> {
+    set_limit_syst(&mut tree, o.systematics);
     let tracked_params = resolve_tracked(model, &o.track_parameters, SelectorFlag::TrackParameters)?;
     let tracked_errors = resolve_tracked(model, &o.track_errors, SelectorFlag::TrackErrors)?;
     let n_rows = tree.columns.first().map_or(0, |(_, c)| match c {
@@ -264,6 +282,7 @@ pub(super) fn append_wave3_extra_branches_with_tracked(
     fit_result: Option<&FitResult>,
     per_row_tracked: Option<PerRowTracked<'_>>,
 ) -> Result<(), String> {
+    set_limit_syst(tree, o.systematics);
     let n_rows = tree.columns.first().map_or(0, |(_, c)| match c {
         Column::F64(v) => v.len(),
         Column::F32(v) => v.len(),
@@ -375,6 +394,7 @@ pub(super) fn mdf_tree_multi(res: &MultiDimResult, o: &Options, toy: i32) -> Tre
         .map(|pt| (0.0, 0.0, toy, pt.quantile_expected as f32))
         .collect();
     let mut t = limit_tree(&base, mh(o), o.seed);
+    set_limit_syst(&mut t, o.systematics);
     for (k, name) in res.poi_names.iter().enumerate() {
         t.columns.push((
             name.clone(),
@@ -571,8 +591,119 @@ pub(super) fn write(path: &Path, dirs: Dirs, trees: Vec<Tree>) -> Result<(), Str
         .map_err(fail)
 }
 
-/// A result file, laid out as Combine's: the `toys` directory (empty: hep-combine writes toys to its JSON sidecar),
-/// then the `limit` tree.
+/// Build a Combine-compatible `toys` ROOT `Directory` storing `toys/toy_1..N` (or `toys/toy_asimov`)
+/// plus `toys/toy_k_snapshot` trees for frequentist global observables (`CLI-14`, `CLI-22`).
+pub(super) fn build_toys_directory(
+    model: &Model,
+    toys_slice: &[ToyDataset],
+    is_asimov: bool,
+) -> Result<Directory, WriteError> {
+    let mut dir = Directory::new();
+    let n_bins = model.bins.len();
+    let bin_indices: Vec<i32> = (0..n_bins).map(|j| j as i32).collect();
+    let mut per_ch: HashMap<&str, usize> = HashMap::new();
+    let mut cms_th1x: Vec<f64> = Vec::with_capacity(n_bins);
+    for ch in &model.channel_of {
+        let local = per_ch.entry(ch.as_str()).or_insert(0);
+        cms_th1x.push(*local as f64 + 0.5);
+        *local += 1;
+    }
+
+    for (idx, toy) in toys_slice.iter().enumerate() {
+        let toy_name = if is_asimov && toys_slice.len() == 1 {
+            "toy_asimov".to_string()
+        } else {
+            format!("toy_{}", idx + 1)
+        };
+        let n_obs = if toy.n_obs.len() == n_bins {
+            toy.n_obs.clone()
+        } else {
+            let mut v = vec![0.0; n_bins];
+            let m = n_bins.min(toy.n_obs.len());
+            v[..m].copy_from_slice(&toy.n_obs[..m]);
+            v
+        };
+        let toy_tree = Tree::new(
+            &toy_name,
+            vec![
+                ("bin_index".into(), Column::I32(bin_indices.clone())),
+                ("channel".into(), Column::StdString(model.channel_of.clone())),
+                ("bin".into(), Column::StdString(model.bins.clone())),
+                ("CMS_th1x".into(), Column::F64(cms_th1x.clone())),
+                ("n_obs".into(), Column::F64(n_obs)),
+                ("seed".into(), Column::U64(vec![toy.seed; n_bins])),
+                (
+                    "signal_strength".into(),
+                    Column::F64(vec![toy.signal_strength; n_bins]),
+                ),
+            ],
+        );
+        dir.add_tree(toy_tree)?;
+
+        let mut snap_names: Vec<String> = Vec::new();
+        let mut snap_vals: Vec<f64> = Vec::new();
+        let mut snap_kinds: Vec<i32> = Vec::new();
+        let mut snap_indices: Vec<i32> = Vec::new();
+        for (k, &v) in toy.gobs.iter().enumerate() {
+            if let Some(pname) = model.names.get(k) {
+                snap_names.push(format!("{pname}_In"));
+                snap_vals.push(v);
+                snap_kinds.push(0);
+                snap_indices.push(k as i32);
+            }
+        }
+        for (j, &v) in toy.bb_gobs.iter().enumerate() {
+            if model.bb.get(j).copied().unwrap_or(false) {
+                let bb_nm = model
+                    .bb_names
+                    .get(j)
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| format!("prop_bin{}_bin{j}", model.channel_of[j]));
+                snap_names.push(format!("{bb_nm}_In"));
+                snap_vals.push(v);
+                snap_kinds.push(1);
+                snap_indices.push(j as i32);
+            }
+        }
+        if !snap_names.is_empty() {
+            let snap_tree = Tree::new(
+                format!("{toy_name}_snapshot"),
+                vec![
+                    ("name".into(), Column::StdString(snap_names)),
+                    ("value".into(), Column::F64(snap_vals)),
+                    ("kind".into(), Column::I32(snap_kinds)),
+                    ("index".into(), Column::I32(snap_indices)),
+                ],
+            );
+            dir.add_tree(snap_tree)?;
+        }
+    }
+    Ok(dir)
+}
+
+/// A result file, laid out as Combine's: the `toys` directory, then the `limit` tree.
 pub(super) fn write_result(path: &Path, limit: Tree) -> Result<(), String> {
     write(path, vec![("toys", Ok(Directory::new()))], vec![limit])
+}
+
+/// Write a result ROOT file with optional embedded `toys/toy_1..N` directory AND companion
+/// `.toys.json` sidecar when `o.save_toys` is enabled (`CLI-14`, `CLI-22`).
+pub(super) fn write_result_with_toys(
+    path: &Path,
+    limit: Tree,
+    model: &Model,
+    o: &Options,
+    saved_toys: Option<(&[ToyDataset], bool)>,
+) -> Result<(), String> {
+    if o.save_toys {
+        if let Some((toys_slice, is_asimov)) = saved_toys {
+            let toys_dir = build_toys_directory(model, toys_slice, is_asimov);
+            write(path, vec![("toys", toys_dir)], vec![limit])?;
+            let sidecar = toys_companion_path(path);
+            toys::save_toys(toys_slice, &sidecar)?;
+            return Ok(());
+        }
+    }
+    write_result(path, limit)
 }

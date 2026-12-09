@@ -1,32 +1,35 @@
 //! `MultiDimFit` CLI handlers across binned ([`Model`]), parametric
 //! ([`crate::parametric::ParametricModel`]), and discrete-profiling ([`DiscreteModel`]) models.
 
-use hep_root::write::Column;
+use hep_root::write::{Column, Tree};
 use rayon::prelude::*;
 
 use crate::discrete::{self, DiscreteFitResult, DiscreteModel, EnvelopeStrategy};
 use crate::model::Model;
 use crate::multidim::{
-    self, MultiDimAlgo, MultiDimOptions, MultiDimResult, DELTA_NLL_1SIGMA, DELTA_NLL_95_1D,
+    self, MultiDimAlgo, MultiDimOptions, MultiDimPoint, MultiDimResult, DELTA_NLL_1SIGMA,
+    DELTA_NLL_95_1D,
 };
 use crate::parametric::{self, ParametricFitOptions, ParametricPoiSpec};
 use crate::pyfmt::g;
 use crate::quirks::QuirkTracker;
 use crate::roots::brentq;
+use crate::selector::{split_top_level, ParamRef};
 use crate::stats::{self, norm_sf};
+use crate::toys::{self, ToyDataset};
 
 use super::options::{
-    eval_wave3_tracked, r_stranded, resolve_tracked, resolve_wave3_tracked,
-    save_workspace_snapshot, Options, SelectorFlag,
+    eval_wave3_tracked, match_wave3_names, r_stranded, resolve_tracked, resolve_wave3_tracked,
+    save_workspace_snapshot, Options, SelectorFlag, SelectorFlagError,
 };
 use super::root_out::{
     active_i_toy, append_extra_limit_branches, append_wave3_extra_branches_with_tracked, file_name,
-    limit_tree, mdf_tree_multi, mh, write_result,
+    limit_tree, mdf_tree_multi, mh, set_limit_syst, write_result, write_result_with_toys,
 };
 use super::wave4::{has_floating_discrete, materialize_locked};
 use super::{
-    check_fit_quality, combine_warn_log, interval_rise, only_r_floats, with_r_range,
-    ROBUST_FIT_UNFOUND,
+    asimov_saved_toy, check_fit_quality, combine_warn_log, effective_crossing_tol, interval_rise,
+    only_r_floats, with_r_range, ROBUST_FIT_UNFOUND,
 };
 
 /// Build the 1D grid scan coordinates on `[a, b]` honoring `--alignEdges`, `--squareDistPoiStep`,
@@ -148,10 +151,448 @@ fn apply_q006_disjoint_check(
     }
 }
 
+#[derive(Debug, Clone)]
+enum BinnedSpecifiedFunc {
+    Formula { name: String, idx: usize },
+    YieldExpr { name: String, idx: usize },
+    FormulaConstraint { name: String, idx: usize },
+    ChannelProcYield { name: String, channel: String, process: String },
+    ChannelTotalYield { name: String, channel: String },
+}
+
+impl BinnedSpecifiedFunc {
+    fn name(&self) -> &str {
+        match self {
+            Self::Formula { name, .. }
+            | Self::YieldExpr { name, .. }
+            | Self::FormulaConstraint { name, .. }
+            | Self::ChannelProcYield { name, .. }
+            | Self::ChannelTotalYield { name, .. } => name,
+        }
+    }
+
+    fn eval(&self, model: &Model, params: &[f64]) -> f64 {
+        match self {
+            Self::Formula { idx, .. } => {
+                let f = &model.formulas[*idx];
+                let args: Vec<f64> = f.args.iter().map(|&k| params[k]).collect();
+                f.expr.eval(&args, None).0
+            }
+            Self::YieldExpr { idx, .. } => {
+                let y = &model.yield_exprs[*idx];
+                let args: Vec<f64> = y.args.iter().map(|&k| params[k]).collect();
+                y.expr.eval(&args, None).0
+            }
+            Self::FormulaConstraint { idx, .. } => {
+                let fc = &model.formula_constraints[*idx];
+                let args: Vec<f64> = fc.args.iter().map(|&k| params[k]).collect();
+                fc.expr.eval(&args, None).0
+            }
+            Self::ChannelProcYield {
+                channel, process, ..
+            } => {
+                let yields = model.cell_yields(params);
+                yields
+                    .into_iter()
+                    .enumerate()
+                    .filter(|&(c, _)| {
+                        model.channel_of[model.cell_bin[c]] == *channel
+                            && model.cells[c].1 == *process
+                    })
+                    .map(|(_, y)| y)
+                    .sum()
+            }
+            Self::ChannelTotalYield { channel, .. } => {
+                let yields = model.cell_yields(params);
+                yields
+                    .into_iter()
+                    .enumerate()
+                    .filter(|&(c, _)| model.channel_of[model.cell_bin[c]] == *channel)
+                    .map(|(_, y)| y)
+                    .sum()
+            }
+        }
+    }
+}
+
+fn catalog_binned_funcs(model: &Model) -> Vec<BinnedSpecifiedFunc> {
+    let mut out = Vec::new();
+    for (idx, f) in model.formulas.iter().enumerate() {
+        out.push(BinnedSpecifiedFunc::Formula {
+            name: f.name.clone(),
+            idx,
+        });
+    }
+    for (idx, y) in model.yield_exprs.iter().enumerate() {
+        if !out.iter().any(|e| e.name() == y.name) {
+            out.push(BinnedSpecifiedFunc::YieldExpr {
+                name: y.name.clone(),
+                idx,
+            });
+        }
+    }
+    for (idx, fc) in model.formula_constraints.iter().enumerate() {
+        if !out.iter().any(|e| e.name() == fc.name) {
+            out.push(BinnedSpecifiedFunc::FormulaConstraint {
+                name: fc.name.clone(),
+                idx,
+            });
+        }
+    }
+    let mut channels: Vec<String> = Vec::new();
+    for ch in &model.channel_of {
+        if !channels.contains(ch) {
+            channels.push(ch.clone());
+        }
+    }
+    for ch in &channels {
+        let mut procs: Vec<String> = Vec::new();
+        for (c, (_, proc_name)) in model.cells.iter().enumerate() {
+            if model.channel_of[model.cell_bin[c]] == *ch && !procs.contains(proc_name) {
+                procs.push(proc_name.clone());
+            }
+        }
+        for proc_name in procs {
+            let nm = format!("n_exp_bin{ch}_proc_{proc_name}");
+            if !out.iter().any(|e| e.name() == nm) {
+                out.push(BinnedSpecifiedFunc::ChannelProcYield {
+                    name: nm,
+                    channel: ch.clone(),
+                    process: proc_name,
+                });
+            }
+        }
+        let tot_nm = format!("n_exp_bin{ch}");
+        if !out.iter().any(|e| e.name() == tot_nm) {
+            out.push(BinnedSpecifiedFunc::ChannelTotalYield {
+                name: tot_nm,
+                channel: ch.clone(),
+            });
+        }
+    }
+    out
+}
+
+fn resolve_binned_specified_funcs(
+    model: &Model,
+    exprs: &[String],
+) -> Result<(Vec<BinnedSpecifiedFunc>, Vec<String>), String> {
+    if exprs.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let catalog = catalog_binned_funcs(model);
+    let cat_names: Vec<String> = catalog.iter().map(|f| f.name().to_string()).collect();
+    let mut selected: Vec<BinnedSpecifiedFunc> = Vec::new();
+    for expr in exprs {
+        for raw in split_top_level(expr, ',')? {
+            let tok = raw.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            let (hits, is_pat) = match_wave3_names(&cat_names, tok)
+                .map_err(|e| format!("--saveSpecifiedFunc {tok}: {e}"))?;
+            if !is_pat && hits.is_empty() {
+                return Err(SelectorFlagError::UnknownParameter {
+                    flag: SelectorFlag::SaveSpecifiedFunc,
+                    name: tok.to_string(),
+                }
+                .to_string());
+            }
+            for idx in hits {
+                let candidate = &catalog[idx];
+                if !selected.iter().any(|s| s.name() == candidate.name()) {
+                    selected.push(candidate.clone());
+                }
+            }
+        }
+    }
+    let mut deps: Vec<String> = Vec::new();
+    let mut push_dep = |k: usize| {
+        if let Some(nm) = model.names.get(k) {
+            if !deps.iter().any(|d| d == nm) {
+                deps.push(nm.clone());
+            }
+        }
+    };
+    let mut need_all_params = false;
+    for func in &selected {
+        match func {
+            BinnedSpecifiedFunc::Formula { idx, .. } => {
+                for &k in &model.formulas[*idx].args {
+                    push_dep(k);
+                }
+            }
+            BinnedSpecifiedFunc::YieldExpr { idx, .. } => {
+                for &k in &model.yield_exprs[*idx].args {
+                    push_dep(k);
+                }
+            }
+            BinnedSpecifiedFunc::FormulaConstraint { idx, .. } => {
+                for &k in &model.formula_constraints[*idx].args {
+                    push_dep(k);
+                }
+            }
+            BinnedSpecifiedFunc::ChannelProcYield { .. }
+            | BinnedSpecifiedFunc::ChannelTotalYield { .. } => {
+                need_all_params = true;
+            }
+        }
+    }
+    if need_all_params {
+        for k in 0..model.names.len() {
+            push_dep(k);
+        }
+    }
+    Ok((selected, deps))
+}
+
+fn validate_binned_specified_indices(exprs: &[String]) -> Result<(), String> {
+    for expr in exprs {
+        for raw in split_top_level(expr, ',')? {
+            let tok = raw.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            let is_pat = tok == "all"
+                || tok.starts_with("rgx{")
+                || tok.starts_with("var{")
+                || tok.contains('*')
+                || tok.contains('?');
+            if !is_pat {
+                return Err(SelectorFlagError::UnknownParameter {
+                    flag: SelectorFlag::SaveSpecifiedIndex,
+                    name: tok.to_string(),
+                }
+                .to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reconstruct_point_params(
+    model: &Model,
+    res: &MultiDimResult,
+    pt: &MultiDimPoint,
+) -> Vec<f64> {
+    let mut params = res.best_fit.point.clone();
+    for (pname, &val) in res.poi_names.iter().zip(&pt.poi_values) {
+        if let Some(idx) = model.names.iter().position(|n| n == pname) {
+            params[idx] = val;
+        }
+    }
+    for (tname, val) in &pt.tracked_params {
+        if let Some(idx) = model.names.iter().position(|n| n == tname) {
+            params[idx] = *val;
+        }
+    }
+    params
+}
+
+fn apply_minos_none_to_singles(model: &Model, res: &mut MultiDimResult) {
+    if !matches!(res.algo, MultiDimAlgo::Singles | MultiDimAlgo::Mus) {
+        return;
+    }
+    let mut updated_points: Vec<MultiDimPoint> = Vec::new();
+    if let Some(best_pt) = res.points.first().cloned() {
+        updated_points.push(best_pt);
+    }
+    for (k, iv) in res.singles_intervals.iter_mut().enumerate() {
+        let Some(pidx) = model.names.iter().position(|n| n == &iv.name) else {
+            continue;
+        };
+        let (lo_b, hi_b) = model.bounds[pidx];
+        let err = res
+            .best_fit
+            .names
+            .iter()
+            .position(|n| n == &iv.name)
+            .map(|pos| res.best_fit.errors[pos])
+            .filter(|e| e.is_finite() && *e >= 0.0)
+            .unwrap_or(0.0);
+        let lo_68 = (iv.best - err).max(lo_b);
+        let hi_68 = (iv.best + err).min(hi_b);
+        iv.lo_68 = lo_68;
+        iv.hi_68 = hi_68;
+        iv.err_lo_68 = (iv.best - lo_68).max(0.0);
+        iv.err_hi_68 = (hi_68 - iv.best).max(0.0);
+
+        let mut lo_vals = res.best_poi_values.clone();
+        if k < lo_vals.len() {
+            lo_vals[k] = lo_68;
+        }
+        updated_points.push(MultiDimPoint {
+            poi_values: lo_vals,
+            nll: res.best_nll,
+            delta_nll: 0.0,
+            quantile_expected: -0.32,
+            converged: true,
+            tracked_params: res
+                .points
+                .first()
+                .map(|p| p.tracked_params.clone())
+                .unwrap_or_default(),
+            tracked_errors: res
+                .points
+                .first()
+                .map(|p| p.tracked_errors.clone())
+                .unwrap_or_default(),
+        });
+        let mut hi_vals = res.best_poi_values.clone();
+        if k < hi_vals.len() {
+            hi_vals[k] = hi_68;
+        }
+        updated_points.push(MultiDimPoint {
+            poi_values: hi_vals,
+            nll: res.best_nll,
+            delta_nll: 0.0,
+            quantile_expected: 0.32,
+            converged: true,
+            tracked_params: res
+                .points
+                .first()
+                .map(|p| p.tracked_params.clone())
+                .unwrap_or_default(),
+            tracked_errors: res
+                .points
+                .first()
+                .map(|p| p.tracked_errors.clone())
+                .unwrap_or_default(),
+        });
+
+        if let Some((lo95, hi95)) = iv.interval_95.as_mut() {
+            let e95 = 1.959_963_984_540_054 * err;
+            *lo95 = (iv.best - e95).max(lo_b);
+            *hi95 = (iv.best + e95).min(hi_b);
+            let mut lo95_vals = res.best_poi_values.clone();
+            if k < lo95_vals.len() {
+                lo95_vals[k] = *lo95;
+            }
+            updated_points.push(MultiDimPoint {
+                poi_values: lo95_vals,
+                nll: res.best_nll,
+                delta_nll: 0.0,
+                quantile_expected: -0.05,
+                converged: true,
+                tracked_params: res
+                    .points
+                    .first()
+                    .map(|p| p.tracked_params.clone())
+                    .unwrap_or_default(),
+                tracked_errors: res
+                    .points
+                    .first()
+                    .map(|p| p.tracked_errors.clone())
+                    .unwrap_or_default(),
+            });
+            let mut hi95_vals = res.best_poi_values.clone();
+            if k < hi95_vals.len() {
+                hi95_vals[k] = *hi95;
+            }
+            updated_points.push(MultiDimPoint {
+                poi_values: hi95_vals,
+                nll: res.best_nll,
+                delta_nll: 0.0,
+                quantile_expected: 0.05,
+                converged: true,
+                tracked_params: res
+                    .points
+                    .first()
+                    .map(|p| p.tracked_params.clone())
+                    .unwrap_or_default(),
+                tracked_errors: res
+                    .points
+                    .first()
+                    .map(|p| p.tracked_errors.clone())
+                    .unwrap_or_default(),
+            });
+        }
+    }
+    if !updated_points.is_empty() {
+        res.points = updated_points;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_specified_binned_branches(
+    tree: &mut Tree,
+    model: &Model,
+    results: &[(MultiDimResult, i32)],
+    inactive_pois: &[String],
+    specified_nuis: &[ParamRef],
+    specified_funcs: &[BinnedSpecifiedFunc],
+) {
+    for ipoi in inactive_pois {
+        if tree.columns.iter().any(|(n, _)| n == ipoi) {
+            continue;
+        }
+        let mut col = Vec::new();
+        for (res, _) in results {
+            let fallback = model
+                .names
+                .iter()
+                .position(|n| n == ipoi)
+                .and_then(|idx| res.best_fit.point.get(idx).copied())
+                .unwrap_or(0.0);
+            for pt in &res.points {
+                let v = pt
+                    .tracked_params
+                    .iter()
+                    .find(|(n, _)| n == ipoi)
+                    .map_or(fallback, |(_, v)| *v);
+                col.push(v as f32);
+            }
+        }
+        tree.columns.push((ipoi.clone(), Column::F32(col)));
+    }
+    for &p in specified_nuis {
+        let pname = p.name(model).to_string();
+        if tree.columns.iter().any(|(n, _)| n == &pname) {
+            continue;
+        }
+        let mut col = Vec::new();
+        for (res, _) in results {
+            let fallback = match p {
+                ParamRef::Param(k) => res.best_fit.point.get(k).copied().unwrap_or(0.0),
+                ParamRef::BbBin(_) => 0.0,
+            };
+            for pt in &res.points {
+                let v = pt
+                    .tracked_params
+                    .iter()
+                    .find(|(n, _)| n == &pname)
+                    .map_or(fallback, |(_, v)| *v);
+                col.push(v as f32);
+            }
+        }
+        tree.columns.push((pname, Column::F32(col)));
+    }
+    for func in specified_funcs {
+        let fname = func.name().to_string();
+        if tree.columns.iter().any(|(n, _)| n == &fname) {
+            continue;
+        }
+        let mut col = Vec::new();
+        for (res, _) in results {
+            for pt in &res.points {
+                let params = reconstruct_point_params(model, res, pt);
+                col.push(func.eval(model, &params) as f32);
+            }
+        }
+        tree.columns.push((fname, Column::F32(col)));
+    }
+}
+
 /// Unified binned `MultiDimFit` CLI entry point routing ALL algorithms (`none`, `singles`, `grid`,
 /// `cross`, `contour2d`, `random`, `fixed`, `fromfile`, `impact`, `mus`) through [`crate::multidim`]
-/// and one canonical ROOT tree builder [`mdf_tree_multi`] (`ARCH-03`, `CLI-09`).
-pub(super) fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result<(), String> {
+/// and one canonical ROOT tree builder [`mdf_tree_multi`] (`ARCH-03`, `CLI-09`), with full `-t N`
+/// toy-loop support (`CLI-14`) and `--saveSpecifiedNuis` / `--saveSpecifiedFunc` / `--saveSpecifiedIndex`.
+pub(super) fn multidimfit(
+    model: &Model,
+    o: &Options,
+    card_path: &str,
+    toy_batch: Option<&[(ToyDataset, i32)]>,
+) -> Result<(), String> {
     if o.float_other_pois && o.quirks.is_strict() {
         o.quirks.emit("Q012");
     }
@@ -160,6 +601,14 @@ pub(super) fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result
     with_r_range(&mut m, o);
     let tracked_params = resolve_tracked(&m, &o.track_parameters, SelectorFlag::TrackParameters)?;
     let tracked_errors = resolve_tracked(&m, &o.track_errors, SelectorFlag::TrackErrors)?;
+    let specified_nuis = resolve_tracked(
+        &m,
+        &o.save_specified_nuis,
+        SelectorFlag::SaveSpecifiedNuis,
+    )?;
+    let (specified_funcs, func_dep_names) =
+        resolve_binned_specified_funcs(&m, &o.save_specified_func)?;
+    validate_binned_specified_indices(&o.save_specified_index)?;
     let need_track = !tracked_params.is_empty() || !tracked_errors.is_empty();
     let toy = active_i_toy(o);
     let algo_str = if o.algo.is_empty() {
@@ -254,6 +703,17 @@ pub(super) fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result
             track_param_names.push(ipoi.clone());
         }
     }
+    for p in &specified_nuis {
+        let nm = p.name(&m).to_string();
+        if !track_param_names.iter().any(|n| n == &nm) {
+            track_param_names.push(nm);
+        }
+    }
+    for dep in &func_dep_names {
+        if !track_param_names.iter().any(|n| n == dep) {
+            track_param_names.push(dep.clone());
+        }
+    }
 
     let preserve_initial_reference = matches!(algo, MultiDimAlgo::Grid) && !o.skip_initial_fit;
     let mut opts = MultiDimOptions {
@@ -278,7 +738,8 @@ pub(super) fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result
         seed: o.seed as u64,
         track_parameters: track_param_names,
         track_errors: tracked_errors.iter().map(|p| p.name(&m).to_string()).collect(),
-        continuation: o.continuation,
+        tolerance: effective_crossing_tol(o),
+        continuation: o.continuation && !o.start_from_prefit,
         preserve_initial_reference,
         ..MultiDimOptions::default()
     };
@@ -327,8 +788,179 @@ pub(super) fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result
         None
     };
 
+    if let Some(batch) = toy_batch {
+        let minos_none = o.minos.eq_ignore_ascii_case("none");
+        let per_toy: Vec<(MultiDimResult, i32)> = batch
+            .par_iter()
+            .map(|(t, i_toy)| -> Result<(MultiDimResult, i32), String> {
+                let toy_m = t.to_model(&m);
+                let mut toy_opts = opts.clone();
+                toy_opts.seed =
+                    toys::derive_toy_seed(o.seed as u64, 0x4D44_4654_0000_0001, *i_toy as usize);
+                let mut res = multidim::multi_dim_fit(&toy_m, &toy_opts, &crate::quiet)?;
+                if minos_none {
+                    apply_minos_none_to_singles(&toy_m, &mut res);
+                }
+                if let Some((k_dim, ref orig_contour_cls)) = safe_exact_dof_ctx {
+                    res.n_other_floating_pois = 0;
+                    let is_chi2_p_algo = matches!(
+                        res.algo,
+                        MultiDimAlgo::Grid
+                            | MultiDimAlgo::Random
+                            | MultiDimAlgo::Fixed
+                            | MultiDimAlgo::FromFile(_)
+                            | MultiDimAlgo::Contour2D
+                            | MultiDimAlgo::Cross
+                    );
+                    if is_chi2_p_algo {
+                        for pt in res.points.iter_mut().skip(1) {
+                            if pt.converged && pt.delta_nll.is_finite() {
+                                pt.quantile_expected =
+                                    multidim::chi2_pvalue(2.0 * pt.delta_nll.max(0.0), k_dim);
+                            }
+                        }
+                    }
+                    for (contour, orig_cl) in res.contours.iter_mut().zip(orig_contour_cls.iter()) {
+                        contour.cl = *orig_cl;
+                    }
+                }
+                Ok((res, *i_toy))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+
+        let mut base_rows: Vec<(f64, f64, i32, f32)> = Vec::new();
+        let poi_names = per_toy
+            .first()
+            .map(|(r, _)| r.poi_names.clone())
+            .unwrap_or_default();
+        let mut poi_cols: Vec<Vec<f32>> = vec![Vec::new(); poi_names.len()];
+        let impact_nuis: Option<String> = per_toy
+            .first()
+            .and_then(|(r, _)| r.impact.as_ref().map(|imp| imp.nuisance.clone()));
+        let mut impact_col: Vec<f32> = Vec::new();
+        let mut dnll_col: Vec<f32> = Vec::new();
+        let mut nll_col: Vec<f32> = Vec::new();
+        let mut nll0_col: Vec<f32> = Vec::new();
+        let user_param_names: Vec<String> = tracked_params
+            .iter()
+            .map(|p| p.name(&m).to_string())
+            .collect();
+        let user_error_names: Vec<String> = tracked_errors
+            .iter()
+            .map(|p| p.name(&m).to_string())
+            .collect();
+        let mut param_rows: Vec<Vec<f32>> = Vec::new();
+        let mut error_rows: Vec<Vec<f32>> = Vec::new();
+
+        for (res, i_toy) in &per_toy {
+            let nll0 = if o.rtd.remove_constant_zero_point {
+                0.0
+            } else {
+                res.nll0
+            };
+            let nll_best = (res.best_nll - nll0) as f32;
+            for (pt_idx, pt) in res.points.iter().enumerate() {
+                base_rows.push((0.0, 0.0, *i_toy, pt.quantile_expected as f32));
+                for (k, col) in poi_cols.iter_mut().enumerate() {
+                    col.push(pt.poi_values.get(k).copied().unwrap_or(f64::NAN) as f32);
+                }
+                if let Some(imp) = &res.impact {
+                    let canonical = [
+                        imp.nuisance_fit[1] as f32,
+                        imp.nuisance_fit[0] as f32,
+                        imp.nuisance_fit[2] as f32,
+                    ];
+                    impact_col.push(
+                        canonical
+                            .get(pt_idx)
+                            .copied()
+                            .unwrap_or(imp.nuisance_fit[1] as f32),
+                    );
+                }
+                dnll_col.push(pt.delta_nll as f32);
+                if o.save_nll {
+                    nll_col.push(nll_best);
+                    nll0_col.push(nll0 as f32);
+                }
+                if need_track {
+                    param_rows.push(
+                        user_param_names
+                            .iter()
+                            .map(|name| {
+                                pt.tracked_params
+                                    .iter()
+                                    .find(|(n, _)| n == name)
+                                    .map_or(f32::NAN, |(_, v)| *v as f32)
+                            })
+                            .collect(),
+                    );
+                    error_rows.push(
+                        user_error_names
+                            .iter()
+                            .map(|name| {
+                                pt.tracked_errors
+                                    .iter()
+                                    .find(|(n, _)| n == name)
+                                    .map_or(f32::NAN, |(_, e)| *e as f32)
+                            })
+                            .collect(),
+                    );
+                }
+            }
+        }
+
+        println!("\n --- MultiDimFit ---");
+        println!(
+            "{} toys evaluated ({} total rows)",
+            per_toy.len(),
+            base_rows.len()
+        );
+        let mut tree = limit_tree(&base_rows, mh(o), o.seed);
+        set_limit_syst(&mut tree, o.systematics);
+        for (name, col) in poi_names.into_iter().zip(poi_cols) {
+            tree.columns.push((name, Column::F32(col)));
+        }
+        if let Some(nuis_nm) = impact_nuis {
+            if !tree.columns.iter().any(|(n, _)| n == &nuis_nm) {
+                tree.columns.push((nuis_nm, Column::F32(impact_col)));
+            }
+        }
+        tree.columns.push(("deltaNLL".into(), Column::F32(dnll_col)));
+        if o.save_nll {
+            tree.columns.push(("nll".into(), Column::F32(nll_col)));
+            tree.columns.push(("nll0".into(), Column::F32(nll0_col)));
+        }
+        append_specified_binned_branches(
+            &mut tree,
+            &m,
+            &per_toy,
+            &inactive_pois,
+            &specified_nuis,
+            &specified_funcs,
+        );
+        append_extra_limit_branches(
+            &mut tree,
+            o,
+            &m,
+            &tracked_params,
+            &tracked_errors,
+            &param_rows,
+            &error_rows,
+        );
+        let root_path = file_name(o, "MultiDimFit");
+        let raw_toys: Vec<ToyDataset> = batch.iter().map(|(t, _)| t.clone()).collect();
+        write_result_with_toys(&root_path, tree, &m, o, Some((&raw_toys, false)))?;
+        if o.save_workspace {
+            save_workspace_snapshot(&root_path, card_path, &m, None, "MultiDimFit", mh(o))?;
+        }
+        return Ok(());
+    }
+
     println!("Doing initial fit: ");
     let mut res = multidim::multi_dim_fit(&m, &opts, &combine_warn_log)?;
+    if o.minos.eq_ignore_ascii_case("none") {
+        apply_minos_none_to_singles(&m, &mut res);
+    }
     // Preserve Combine's `--robustFit 1` unfound-interval behavior when only `r` floats, and
     // Quirk Q006 disjoint 68% lower-crossing detection on 1D `--algo singles`.
     if matches!(res.algo, MultiDimAlgo::Singles)
@@ -443,27 +1075,15 @@ pub(super) fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result
     }
 
     let mut tree = mdf_tree_multi(&res, o, toy);
-    for ipoi in &inactive_pois {
-        if !tree.columns.iter().any(|(n, _)| n == ipoi) {
-            let fallback = m
-                .names
-                .iter()
-                .position(|n| n == ipoi)
-                .and_then(|idx| res.best_fit.point.get(idx).copied())
-                .unwrap_or(0.0);
-            let col: Vec<f32> = res
-                .points
-                .iter()
-                .map(|pt| {
-                    pt.tracked_params
-                        .iter()
-                        .find(|(n, _)| n == ipoi)
-                        .map_or(fallback, |(_, v)| *v) as f32
-                })
-                .collect();
-            tree.columns.push((ipoi.clone(), Column::F32(col)));
-        }
-    }
+    let single_slice = [(res.clone(), toy)];
+    append_specified_binned_branches(
+        &mut tree,
+        &m,
+        &single_slice,
+        &inactive_pois,
+        &specified_nuis,
+        &specified_funcs,
+    );
     let user_param_names: Vec<String> = tracked_params
         .iter()
         .map(|p| p.name(&m).to_string())
@@ -518,7 +1138,14 @@ pub(super) fn multidimfit(model: &Model, o: &Options, card_path: &str) -> Result
         &error_rows,
     );
     let root_path = file_name(o, "MultiDimFit");
-    write_result(&root_path, tree)?;
+    let asimov_toys = asimov_saved_toy(&m, o);
+    write_result_with_toys(
+        &root_path,
+        tree,
+        &m,
+        o,
+        asimov_toys.as_deref().map(|ts| (ts, true)),
+    )?;
     if o.save_workspace {
         save_workspace_snapshot(
             &root_path,
@@ -633,13 +1260,36 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
     } else {
         o.algo.as_str()
     };
-    if !matches!(algo_str, "none" | "singles" | "grid" | "fixed") {
+    if !matches!(algo_str, "none" | "singles" | "grid" | "fixed" | "impact") {
         return Err(format!(
-            "MultiDimFit --algo {algo_str} on parametric/RooWorkspace inputs: supported algorithms are none, singles, grid, fixed"
+            "MultiDimFit --algo {algo_str} on parametric/RooWorkspace inputs: supported algorithms are none, singles, grid, fixed, impact"
         ));
     }
 
-    let active_pois: Vec<String> = if !o.mdf_parameters.is_empty() {
+    let impact_nuis: Option<(String, usize)> = if algo_str == "impact" {
+        if o.mdf_parameters.len() != 1 {
+            return Err(format!(
+                "MultiDimFit --algo impact requires a single nuisance parameter via -P/--parameters <nuisance> (got {})",
+                o.mdf_parameters.len()
+            ));
+        }
+        let nm = o.mdf_parameters[0].clone();
+        let idx = dm
+            .base
+            .index(&nm)
+            .ok_or_else(|| format!("MultiDimFit --algo impact: unknown parameter '{nm}'"))?;
+        Some((nm, idx))
+    } else {
+        None
+    };
+
+    let active_pois: Vec<String> = if algo_str == "impact" {
+        dm.base
+            .pois
+            .iter()
+            .map(|&idx| dm.base.names[idx].clone())
+            .collect()
+    } else if !o.mdf_parameters.is_empty() {
         for p in &o.mdf_parameters {
             if dm.base.index(p).is_none() {
                 return Err(format!(
@@ -669,8 +1319,72 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
 
     let tracked_params = resolve_wave3_tracked(dm, &o.track_parameters, SelectorFlag::TrackParameters)?;
     let tracked_errors = resolve_wave3_tracked(dm, &o.track_errors, SelectorFlag::TrackErrors)?;
+    let specified_nuis =
+        resolve_wave3_tracked(dm, &o.save_specified_nuis, SelectorFlag::SaveSpecifiedNuis)?;
+    // Validate `--saveSpecifiedIndex` against workspace discrete slots.
+    if !o.save_specified_index.is_empty() {
+        let slot_names: Vec<String> = dm.slots.iter().map(|s| s.index_name.clone()).collect();
+        for expr in &o.save_specified_index {
+            for raw in split_top_level(expr, ',')? {
+                let tok = raw.trim();
+                if tok.is_empty() {
+                    continue;
+                }
+                let (hits, is_pat) = match_wave3_names(&slot_names, tok)
+                    .map_err(|e| format!("--saveSpecifiedIndex {tok}: {e}"))?;
+                if !is_pat && hits.is_empty() {
+                    return Err(SelectorFlagError::UnknownParameter {
+                        flag: SelectorFlag::SaveSpecifiedIndex,
+                        name: tok.to_string(),
+                    }
+                    .to_string());
+                }
+            }
+        }
+    }
+    // Resolve `--saveSpecifiedFunc` against formula constraints and `n_exp_<channel>` totals.
+    let mut wave3_func_specs: Vec<(String, Option<usize>)> = Vec::new();
+    if !o.save_specified_func.is_empty() {
+        let mut catalog: Vec<(String, Option<usize>)> = dm
+            .base
+            .formula_constraints
+            .iter()
+            .enumerate()
+            .map(|(i, fc)| (fc.name.clone(), Some(i)))
+            .collect();
+        for ch in &dm.base.channels {
+            let nm = format!("n_exp_{}", ch.name());
+            if !catalog.iter().any(|(c, _)| c == &nm) {
+                catalog.push((nm, None));
+            }
+        }
+        let cat_names: Vec<String> = catalog.iter().map(|(n, _)| n.clone()).collect();
+        for expr in &o.save_specified_func {
+            for raw in split_top_level(expr, ',')? {
+                let tok = raw.trim();
+                if tok.is_empty() {
+                    continue;
+                }
+                let (hits, is_pat) = match_wave3_names(&cat_names, tok)
+                    .map_err(|e| format!("--saveSpecifiedFunc {tok}: {e}"))?;
+                if !is_pat && hits.is_empty() {
+                    return Err(SelectorFlagError::UnknownParameter {
+                        flag: SelectorFlag::SaveSpecifiedFunc,
+                        name: tok.to_string(),
+                    }
+                    .to_string());
+                }
+                for idx in hits {
+                    let item = &catalog[idx];
+                    if !wave3_func_specs.iter().any(|(n, _)| n == &item.0) {
+                        wave3_func_specs.push(item.clone());
+                    }
+                }
+            }
+        }
+    }
     let need_track = !tracked_params.is_empty() || !tracked_errors.is_empty();
-    let inactive_poi_indices: Vec<usize> = if o.save_inactive_poi {
+    let mut inactive_poi_indices: Vec<usize> = if o.save_inactive_poi {
         dm.base
             .pois
             .iter()
@@ -680,7 +1394,13 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
     } else {
         Vec::new()
     };
-    let need_per_row_fits = need_track || !inactive_poi_indices.is_empty();
+    for idx in specified_nuis {
+        if !poi_indices.contains(&idx) && !inactive_poi_indices.contains(&idx) {
+            inactive_poi_indices.push(idx);
+        }
+    }
+    let need_per_row_fits =
+        need_track || !inactive_poi_indices.is_empty() || !wave3_func_specs.is_empty();
     let need_per_row_cov = !tracked_errors.is_empty();
 
     let floating_discrete = has_floating_discrete(dm);
@@ -711,6 +1431,8 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
     let mut param_rows: Vec<Vec<f32>> = Vec::new();
     let mut error_rows: Vec<Vec<f32>> = Vec::new();
     let mut inactive_rows: Vec<Vec<f32>> = Vec::new();
+    let mut func_rows: Vec<Vec<f32>> = Vec::new();
+    let mut impact_nuis_rows: Vec<f32> = Vec::new();
 
     let eval_inactive = |fr: &crate::fit::FitResult| -> Vec<f32> {
         inactive_poi_indices
@@ -723,6 +1445,55 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
             })
             .collect()
     };
+    let eval_funcs = |fr: &crate::fit::FitResult, combo: &[usize]| -> Vec<f32> {
+        if wave3_func_specs.is_empty() {
+            return Vec::new();
+        }
+        let mat_for_row = if floating_discrete {
+            dm.materialize(combo).ok().map(|(m, _, _)| m)
+        } else {
+            None
+        };
+        let model_ref = mat_for_row.as_ref().unwrap_or(&mat_default);
+        let ch_yields: Option<Vec<(String, f64)>> = wave3_func_specs
+            .iter()
+            .any(|(_, fc_idx)| fc_idx.is_none())
+            .then(|| {
+                model_ref
+                    .channels
+                    .iter()
+                    .enumerate()
+                    .map(|(ch_idx, ch)| {
+                        let total: f64 = model_ref
+                            .channel_expected_yields(ch_idx, &fr.point)
+                            .map(|comps| comps.into_iter().map(|(_, y)| y).sum())
+                            .unwrap_or(f64::NAN);
+                        (ch.name().to_string(), total)
+                    })
+                    .collect()
+            });
+        wave3_func_specs
+            .iter()
+            .map(|(fname, fc_idx)| match fc_idx {
+                Some(i) => {
+                    let fc = &dm.base.formula_constraints[*i];
+                    let args: Vec<f64> = fc
+                        .args
+                        .iter()
+                        .map(|&k| fr.point.get(k).copied().unwrap_or(dm.base.initial[k]))
+                        .collect();
+                    fc.expr.eval(&args, None).0 as f32
+                }
+                None => {
+                    let target_ch = fname.strip_prefix("n_exp_").unwrap_or(fname);
+                    ch_yields
+                        .as_ref()
+                        .and_then(|ys| ys.iter().find(|(c, _)| c == target_ch).map(|(_, y)| *y))
+                        .unwrap_or(f64::NAN) as f32
+                }
+            })
+            .collect()
+    };
     if need_track {
         let (pv, ev) = eval_wave3_tracked(dm, &best_fit, &tracked_params, &tracked_errors);
         param_rows.push(pv);
@@ -731,9 +1502,13 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
     if !inactive_poi_indices.is_empty() {
         inactive_rows.push(eval_inactive(&best_fit));
     }
+    if !wave3_func_specs.is_empty() {
+        func_rows.push(eval_funcs(&best_fit, &best_combo));
+    }
 
+    let warm_start = (!o.start_from_prefit).then_some(best_fit.point.as_slice());
     let fit_point_for_tracking =
-        |fixed: &[(String, f64)]| -> Result<crate::fit::FitResult, String> {
+        |fixed: &[(String, f64)]| -> Result<(crate::fit::FitResult, Vec<usize>), String> {
             let track_opts = ParametricFitOptions {
                 compute_covariance: need_per_row_cov,
                 ..ParametricFitOptions::default()
@@ -742,20 +1517,21 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
                 let r = discrete::fit_discrete_with(
                     dm,
                     fixed,
-                    Some(&best_fit.point),
+                    warm_start,
                     &track_opts,
                     EnvelopeStrategy::Auto,
                     &crate::quiet,
                 )?;
-                Ok(r.best_fit)
+                Ok((r.best_fit, r.best_combo))
             } else {
-                parametric::fit_parametric_with(
+                let fr = parametric::fit_parametric_with(
                     &mat_default,
                     fixed,
-                    Some(&best_fit.point),
+                    warm_start,
                     &track_opts,
                     &crate::quiet,
-                )
+                )?;
+                Ok((fr, dm.default_combo()))
             }
         };
 
@@ -811,7 +1587,7 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
             poi_rows.push(pt_vals);
             dnll_rows.push(dnll as f32);
             q_rows.push(q as f32);
-            combo_rows.push(pt_combo);
+            combo_rows.push(pt_combo.clone());
             if need_track {
                 let (pv, ev) = eval_wave3_tracked(dm, &pt_fit, &tracked_params, &tracked_errors);
                 param_rows.push(pv);
@@ -819,6 +1595,82 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
             }
             if !inactive_poi_indices.is_empty() {
                 inactive_rows.push(eval_inactive(&pt_fit));
+            }
+            if !wave3_func_specs.is_empty() {
+                func_rows.push(eval_funcs(&pt_fit, &pt_combo));
+            }
+        }
+        "impact" => {
+            let (nuis_name, nuis_idx) = impact_nuis
+                .as_ref()
+                .ok_or_else(|| "MultiDimFit --algo impact: missing nuisance parameter".to_string())?;
+            let nuis_best = best_fit.point[*nuis_idx];
+            impact_nuis_rows.push(nuis_best as f32);
+            let (nuis_lo, nuis_hi) = if floating_discrete {
+                let df_best =
+                    discrete::fit_discrete(dm, &[], EnvelopeStrategy::Auto, &crate::quiet)?;
+                let ((lo_x, _), (hi_x, _)) = discrete_poi_interval(
+                    dm,
+                    nuis_name,
+                    &df_best,
+                    DELTA_NLL_1SIGMA,
+                    EnvelopeStrategy::Auto,
+                )?;
+                (lo_x, hi_x)
+            } else {
+                let singles = parametric::singles_parametric(
+                    &mat_default,
+                    std::slice::from_ref(nuis_name),
+                    &[],
+                    &crate::quiet,
+                )?;
+                (singles[0].lo_68, singles[0].hi_68)
+            };
+            println!(
+                "Impact of {nuis_name} ({:+.3} / {:+.3} / {:+.3}):",
+                nuis_lo, nuis_best, nuis_hi
+            );
+            for &nval in &[nuis_lo, nuis_hi] {
+                let (fr, combo, pt_nll) = if floating_discrete {
+                    let r = discrete::fit_discrete_with(
+                        dm,
+                        &[(nuis_name.clone(), nval)],
+                        warm_start,
+                        &ParametricFitOptions::default(),
+                        EnvelopeStrategy::Auto,
+                        &crate::quiet,
+                    )?;
+                    (r.best_fit, r.best_combo, r.penalized_nll)
+                } else {
+                    let fr = parametric::fit_parametric(
+                        &mat_default,
+                        &[(nuis_name.clone(), nval)],
+                        warm_start,
+                        &crate::quiet,
+                    )?;
+                    let nll = fr.nll;
+                    (fr, dm.default_combo(), nll)
+                };
+                let pvals: Vec<f32> = poi_indices
+                    .iter()
+                    .map(|&idx| fr.point[idx] as f32)
+                    .collect();
+                poi_rows.push(pvals);
+                impact_nuis_rows.push(nval as f32);
+                dnll_rows.push((pt_nll - best_nll).max(0.0) as f32);
+                q_rows.push(0.32f32);
+                combo_rows.push(combo.clone());
+                if need_track {
+                    let (pv, ev) = eval_wave3_tracked(dm, &fr, &tracked_params, &tracked_errors);
+                    param_rows.push(pv);
+                    error_rows.push(ev);
+                }
+                if !inactive_poi_indices.is_empty() {
+                    inactive_rows.push(eval_inactive(&fr));
+                }
+                if !wave3_func_specs.is_empty() {
+                    func_rows.push(eval_funcs(&fr, &combo));
+                }
             }
         }
         "singles" => {
@@ -847,7 +1699,7 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
 
                 if need_per_row_fits {
                     for &x in &[lo_x, hi_x] {
-                        let fr = fit_point_for_tracking(&[(pname.to_string(), x)])?;
+                        let (fr, rc) = fit_point_for_tracking(&[(pname.to_string(), x)])?;
                         if need_track {
                             let (pv, ev) =
                                 eval_wave3_tracked(dm, &fr, &tracked_params, &tracked_errors);
@@ -857,11 +1709,56 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
                         if !inactive_poi_indices.is_empty() {
                             inactive_rows.push(eval_inactive(&fr));
                         }
+                        if !wave3_func_specs.is_empty() {
+                            func_rows.push(eval_funcs(&fr, &rc));
+                        }
                     }
                 }
                 Ok(())
             };
-            if floating_discrete {
+            if o.minos.eq_ignore_ascii_case("none") {
+                for (k, pname) in active_pois.iter().enumerate() {
+                    let best_v = best_poi_vals[k];
+                    let (lo_b, hi_b) = dm.base.bounds[poi_indices[k]];
+                    let err = best_fit
+                        .names
+                        .iter()
+                        .position(|n| n == pname)
+                        .map(|pos| best_fit.errors[pos])
+                        .filter(|e| e.is_finite() && *e >= 0.0)
+                        .unwrap_or(0.0);
+                    let lo68_x = (best_v - err).max(lo_b);
+                    let hi68_x = (best_v + err).min(hi_b);
+                    println!(
+                        "   {pname} :  {best_v:+8.3}   {:+6.3}/{:+6.3} (68% Hesse)",
+                        -(best_v - lo68_x).max(0.0),
+                        (hi68_x - best_v).max(0.0)
+                    );
+                    push_interval(
+                        k,
+                        pname,
+                        lo68_x,
+                        hi68_x,
+                        best_combo.clone(),
+                        best_combo.clone(),
+                        0.32,
+                    )?;
+                    if o.do95 {
+                        let e95 = 1.959_963_984_540_054 * err;
+                        let lo95_x = (best_v - e95).max(lo_b);
+                        let hi95_x = (best_v + e95).min(hi_b);
+                        push_interval(
+                            k,
+                            pname,
+                            lo95_x,
+                            hi95_x,
+                            best_combo.clone(),
+                            best_combo.clone(),
+                            0.05,
+                        )?;
+                    }
+                }
+            } else if floating_discrete {
                 let df_best = discrete::fit_discrete(dm, &[], EnvelopeStrategy::Auto, &crate::quiet)?;
                 for (k, pname) in active_pois.iter().enumerate() {
                     let best_v = best_poi_vals[k];
@@ -992,6 +1889,9 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
                             if !inactive_poi_indices.is_empty() {
                                 inactive_rows.push(eval_inactive(&r.best_fit));
                             }
+                            if !wave3_func_specs.is_empty() {
+                                func_rows.push(eval_funcs(&r.best_fit, &r.best_combo));
+                            }
                         }
                         println!(
                             "1D discrete envelope grid on {pname}: {} points, best = {}",
@@ -1075,6 +1975,9 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
                         }
                         if !inactive_poi_indices.is_empty() {
                             inactive_rows.push(eval_inactive(r));
+                        }
+                        if !wave3_func_specs.is_empty() {
+                            func_rows.push(eval_funcs(r, &def_c));
                         }
                     }
                     println!(
@@ -1224,6 +2127,9 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
                         if !inactive_poi_indices.is_empty() {
                             inactive_rows.push(eval_inactive(&r));
                         }
+                        if !wave3_func_specs.is_empty() {
+                            func_rows.push(eval_funcs(&r, &def_c));
+                        }
                     }
                     println!("Multi-POI parametric grid: {} points", coords.len());
                 } else {
@@ -1277,6 +2183,10 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
                         if !inactive_poi_indices.is_empty() {
                             inactive_rows.push(eval_inactive(&r.best_fit));
                         }
+                        if !wave3_func_specs.is_empty() {
+                            let c_ref = combo_rows.last().map(Vec::as_slice).unwrap_or(&[]);
+                            func_rows.push(eval_funcs(&r.best_fit, c_ref));
+                        }
                     }
                     println!("Multi-POI discrete envelope grid: {} points", coords.len());
                 }
@@ -1296,6 +2206,12 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
             Column::F32(poi_rows.iter().map(|r| r[k]).collect()),
         ));
     }
+    if let Some((nuis_name, _)) = &impact_nuis {
+        if !tree.columns.iter().any(|(n, _)| n == nuis_name) {
+            tree.columns
+                .push((nuis_name.clone(), Column::F32(impact_nuis_rows)));
+        }
+    }
     for (col_i, &idx) in inactive_poi_indices.iter().enumerate() {
         let pname = &dm.base.names[idx];
         if !tree.columns.iter().any(|(n, _)| n == pname) {
@@ -1303,6 +2219,19 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
                 pname.clone(),
                 Column::F32(
                     inactive_rows
+                        .iter()
+                        .map(|r| r.get(col_i).copied().unwrap_or(f32::NAN))
+                        .collect(),
+                ),
+            ));
+        }
+    }
+    for (col_i, (fname, _)) in wave3_func_specs.iter().enumerate() {
+        if !tree.columns.iter().any(|(n, _)| n == fname) {
+            tree.columns.push((
+                fname.clone(),
+                Column::F32(
+                    func_rows
                         .iter()
                         .map(|r| r.get(col_i).copied().unwrap_or(f32::NAN))
                         .collect(),

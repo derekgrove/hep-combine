@@ -15,21 +15,24 @@ use crate::diagnostics::{
 use crate::discrete::{self, DiscreteModel, EnvelopeStrategy};
 use crate::fit::{fit, FitResult};
 use crate::model::Model;
-use crate::multidim::{DELTA_NLL_1SIGMA, DELTA_NLL_95_1D};
+use crate::multidim::{
+    self, MultiDimAlgo, MultiDimOptions, DELTA_NLL_1SIGMA, DELTA_NLL_95_1D,
+};
 use crate::parametric;
 use crate::pyfmt::g;
+use crate::toys::ToyDataset;
 
 use super::multidim::discrete_poi_interval;
 use super::options::{save_workspace_snapshot, Options};
 use super::root_out::{
     active_i_toy, append_wave3_extra_branches, data_graph, file_name, finalize_limit_tree,
     fit_diagnostics_stem, fit_header, limit_tree, mh, th1f, wave3_fit_tree, with_header, write,
-    write_result,
+    write_result, write_result_with_toys,
 };
 use super::wave4::{has_floating_discrete, materialize_locked};
 use super::{
-    check_fit_quality, combine_warn_log, interval_rise, minuit_level, only_r_floats, r_interval,
-    with_r_range, ROBUST_FIT_UNFOUND,
+    asimov_saved_toy, check_fit_quality, combine_warn_log, effective_crossing_tol, interval_rise,
+    minuit_level, only_r_floats, r_interval_with_opts, with_r_range, ROBUST_FIT_UNFOUND,
 };
 
 /// A nuisance parameter of Combine's trees: the model's parameter, or the Barlow-Beeston-lite parameter of a bin.
@@ -688,13 +691,401 @@ fn fit_diagnostics_skip_b(
     })
 }
 
-/// Binned `FitDiagnostics` / `MaxLikelihoodFit` CLI entry point.
+struct ToyFitBranchData {
+    status: i32,
+    poi: (f64, f64, f64, f64),
+    numbadnll: i32,
+    nll_min: f64,
+    nll_ratio: Option<f64>,
+    point: Option<Vec<f64>>,
+    bb_x: Option<Vec<f64>>,
+}
+
+struct ToyDiagRecord {
+    i_toy: i32,
+    gobs: Vec<f64>,
+    bb_gobs: Vec<f64>,
+    fit_b: ToyFitBranchData,
+    fit_s: ToyFitBranchData,
+    limit_rows: Vec<(f64, f64, i32, f32)>,
+    best_nll_delta: f64,
+}
+
+fn build_multi_toy_fit_tree(
+    name: &str,
+    poi_name: &str,
+    nuisances: &[Nuisance],
+    records: &[ToyDiagRecord],
+    pick: impl Fn(&ToyDiagRecord) -> &ToyFitBranchData,
+    include_ratio: bool,
+) -> Tree {
+    let n = records.len();
+    let mut cols: Vec<(String, Column)> = Vec::new();
+    cols.push((
+        "iToy".into(),
+        Column::I32(records.iter().map(|r| r.i_toy).collect()),
+    ));
+    cols.push((
+        "fit_status".into(),
+        Column::I32(records.iter().map(|r| pick(r).status).collect()),
+    ));
+    cols.push((
+        poi_name.into(),
+        Column::F64(records.iter().map(|r| pick(r).poi.0).collect()),
+    ));
+    cols.push((
+        format!("{poi_name}Err"),
+        Column::F64(records.iter().map(|r| pick(r).poi.1).collect()),
+    ));
+    cols.push((
+        format!("{poi_name}LoErr"),
+        Column::F64(records.iter().map(|r| pick(r).poi.2).collect()),
+    ));
+    cols.push((
+        format!("{poi_name}HiErr"),
+        Column::F64(records.iter().map(|r| pick(r).poi.3).collect()),
+    ));
+    cols.push((
+        "numbadnll".into(),
+        Column::I32(records.iter().map(|r| pick(r).numbadnll).collect()),
+    ));
+    cols.push((
+        "nll_min".into(),
+        Column::F64(records.iter().map(|r| pick(r).nll_min).collect()),
+    ));
+    if include_ratio {
+        cols.push((
+            "nll_nll0".into(),
+            Column::F64(
+                records
+                    .iter()
+                    .map(|r| pick(r).nll_ratio.unwrap_or(-1.0))
+                    .collect(),
+            ),
+        ));
+    }
+
+    for nuis in nuisances.iter().filter(|nu| nu.constrained) {
+        let cname = format!("{}_In", nuis.name);
+        if cols.iter().any(|(existing, _)| existing == &cname) {
+            continue;
+        }
+        let mut vals = Vec::with_capacity(n);
+        for rec in records {
+            let d = pick(rec);
+            let v = if d.point.is_none() {
+                -999.0
+            } else {
+                match nuis.param {
+                    Param::Model(k) => rec.gobs.get(k).copied().unwrap_or(-999.0),
+                    Param::Bin(j) => rec.bb_gobs.get(j).copied().unwrap_or(-999.0),
+                }
+            };
+            vals.push(v);
+        }
+        cols.push((cname, Column::F64(vals)));
+    }
+    for nuis in nuisances.iter().filter(|nu| !nu.frozen) {
+        if cols.iter().any(|(existing, _)| existing == &nuis.name) {
+            continue;
+        }
+        let mut vals = Vec::with_capacity(n);
+        for rec in records {
+            let d = pick(rec);
+            let v = match (&d.point, &d.bb_x, nuis.param) {
+                (Some(pt), _, Param::Model(k)) => pt.get(k).copied().unwrap_or(-999.0),
+                (_, Some(x), Param::Bin(j)) => x.get(j).copied().unwrap_or(-999.0),
+                _ => -999.0,
+            };
+            vals.push(v);
+        }
+        cols.push((nuis.name.clone(), Column::F64(vals)));
+    }
+    Tree::new(name, cols)
+}
+
+/// Multi-toy (`-t N` / `--toysFile -t N`) `FitDiagnostics` loop reusing the shared
+/// `Arc<ModelStructure>` via `toy.to_model(&m)` overlays and writing `iToy = 1..=N` entries into
+/// `tree_fit_sb`, `tree_fit_b`, and the `limit` TTree (`CLI-14`, `CLI-22`).
+fn fit_diagnostics_toys(
+    model: &Model,
+    raw_card: Option<&Datacard>,
+    o: &Options,
+    card_path: &str,
+    batch: &[(ToyDataset, i32)],
+) -> Result<(), String> {
+    let mut m = model.clone();
+    with_r_range(&mut m, o);
+    let mut nuisances = tree_nuisances_opt(raw_card, &m);
+    for n in &mut nuisances {
+        n.frozen = match n.param {
+            Param::Model(k) => m.constant.contains(&k),
+            Param::Bin(j) => m.bb_frozen[j].is_some(),
+        };
+    }
+    let poi_idx = m.primary_poi();
+    let minos = o.minos.to_ascii_lowercase();
+    let b_fixed = diagnostics::background_only_fixed(&m);
+    let init_from_bonly = o.init_from_bonly && !o.start_from_prefit;
+
+    let records: Vec<ToyDiagRecord> = batch
+        .par_iter()
+        .map(|(toy, i_toy)| -> Result<ToyDiagRecord, String> {
+            let toy_m = toy.to_model(&m);
+            let nll0 = if o.rtd.remove_constant_zero_point {
+                0.0
+            } else {
+                toy_m.nll_prefit(&toy_m.with_value(&toy_m.initial, &toy_m.poi, 0.0))
+            };
+
+            let fb_opt = if o.skip_b {
+                None
+            } else {
+                let mut fb = fit(&toy_m, &b_fixed, None, &crate::quiet)?;
+                if o.robust_hesse {
+                    crate::robust_hesse::apply(&toy_m, &mut fb, &crate::quiet);
+                }
+                Some(fb)
+            };
+            let b_unfitted = match &fb_opt {
+                Some(fb) => only_r_floats(&toy_m, o, &fb.names)?,
+                None => false,
+            };
+            let fit_b = match &fb_opt {
+                None => ToyFitBranchData {
+                    status: -1,
+                    poi: (0.0, 0.0, 0.0, 0.0),
+                    numbadnll: -1,
+                    nll_min: -1.0,
+                    nll_ratio: None,
+                    point: None,
+                    bb_x: None,
+                },
+                Some(fb) if b_unfitted => ToyFitBranchData {
+                    status: -1,
+                    poi: (0.0, 0.0, 0.0, 0.0),
+                    numbadnll: -1,
+                    nll_min: fb.nll - nll0,
+                    nll_ratio: None,
+                    point: None,
+                    bb_x: None,
+                },
+                Some(fb) => {
+                    let (_, x) = toy_m.expected(&fb.point);
+                    ToyFitBranchData {
+                        status: if fb.converged { 0 } else { -1 },
+                        poi: (0.0, 0.0, 0.0, 0.0),
+                        numbadnll: 0,
+                        nll_min: fb.nll - nll0,
+                        nll_ratio: None,
+                        point: Some(fb.point.clone()),
+                        bb_x: Some(x),
+                    }
+                }
+            };
+
+            let mut limit_rows = Vec::with_capacity(6);
+            let (fit_s, best_nll_delta) = if o.skip_sb {
+                let best_delta = fb_opt.as_ref().map_or(-1.0, |fb| fb.nll - nll0);
+                (
+                    ToyFitBranchData {
+                        status: -1,
+                        poi: (1.0, 0.0, 0.0, 0.0),
+                        numbadnll: -1,
+                        nll_min: -1.0,
+                        nll_ratio: Some(-1.0),
+                        point: None,
+                        bb_x: None,
+                    },
+                    best_delta,
+                )
+            } else {
+                let sb_start = if init_from_bonly {
+                    fb_opt.as_ref().map(|fb| fb.point.as_slice())
+                } else {
+                    None
+                };
+                let mut fs = fit(&toy_m, &[], sb_start, &crate::quiet)?;
+                if o.robust_hesse {
+                    crate::robust_hesse::apply(&toy_m, &mut fs, &crate::quiet);
+                }
+                let r_hat = fs.point[poi_idx];
+                let var = crate::diagnostics::full_covariance(&toy_m, &fs)[(poi_idx, poi_idx)];
+                let sigma = if var > 0.0 { var.sqrt() } else { 0.0 };
+                let slope = if fs.at_bound.contains(&toy_m.poi) {
+                    Some(toy_m.nll_and_grad(&fs.point).1[poi_idx])
+                } else {
+                    None
+                };
+                let r_err = match fs.names.iter().position(|n| *n == toy_m.poi) {
+                    None => 0.0,
+                    Some(at) if o.robust_hesse => fs.errors[at],
+                    Some(_) => {
+                        minuit_error(r_hat, toy_m.bounds[poi_idx], sigma, slope, minuit_level(o))
+                    }
+                };
+                let unfound = o.robust_fit && only_r_floats(&toy_m, o, &fs.names)?;
+                let (lo, hi) = if o.robust_hesse || unfound {
+                    (
+                        (r_hat - toy_m.bounds[poi_idx].0).max(0.0),
+                        (toy_m.bounds[poi_idx].1 - r_hat).max(0.0),
+                    )
+                } else if minos == "none" {
+                    (
+                        (r_hat - toy_m.bounds[poi_idx].0).min(r_err).max(0.0),
+                        (toy_m.bounds[poi_idx].1 - r_hat).min(r_err).max(0.0),
+                    )
+                } else {
+                    r_interval_with_opts(&toy_m, r_hat, interval_rise(o), o)?
+                };
+                limit_rows.push((r_hat, 0.0, *i_toy, 0.5f32));
+                limit_rows.push((r_hat - lo, 0.0, *i_toy, 0.16));
+                limit_rows.push((r_hat + hi, 0.0, *i_toy, 0.84));
+                if o.do95 {
+                    let (lo95, hi95) = if o.robust_hesse || unfound {
+                        (
+                            (r_hat - toy_m.bounds[poi_idx].0).max(0.0),
+                            (toy_m.bounds[poi_idx].1 - r_hat).max(0.0),
+                        )
+                    } else if minos == "none" {
+                        let e95 = 1.959_963_984_540_054 * r_err;
+                        (
+                            (r_hat - toy_m.bounds[poi_idx].0).min(e95).max(0.0),
+                            (toy_m.bounds[poi_idx].1 - r_hat).min(e95).max(0.0),
+                        )
+                    } else {
+                        r_interval_with_opts(&toy_m, r_hat, diagnostics::delta_nll_95(), o)?
+                    };
+                    limit_rows.push((r_hat - lo95, 0.0, *i_toy, 0.025));
+                    limit_rows.push((r_hat + hi95, 0.0, *i_toy, 0.975));
+                }
+                limit_rows.push((
+                    r_hat,
+                    if o.robust_hesse || unfound {
+                        r_err
+                    } else {
+                        hi.max(lo).max(r_err)
+                    },
+                    *i_toy,
+                    -1.0,
+                ));
+                let ratio = match &fb_opt {
+                    None => fs.nll - nll0 + 1.0,
+                    Some(fb) => fs.nll - fb.nll,
+                };
+                let (_, x) = toy_m.expected(&fs.point);
+                let best_delta = fs.nll - nll0;
+                (
+                    ToyFitBranchData {
+                        status: if fs.converged { 0 } else { -1 },
+                        poi: (r_hat, r_err, lo, hi),
+                        numbadnll: 0,
+                        nll_min: fs.nll - nll0,
+                        nll_ratio: Some(ratio),
+                        point: Some(fs.point),
+                        bb_x: Some(x),
+                    },
+                    best_delta,
+                )
+            };
+
+            Ok(ToyDiagRecord {
+                i_toy: *i_toy,
+                gobs: toy_m.gobs.clone(),
+                bb_gobs: toy_m.bb_gobs.clone(),
+                fit_b,
+                fit_s,
+                limit_rows,
+                best_nll_delta,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let tree_sb = build_multi_toy_fit_tree(
+        "tree_fit_sb",
+        &m.poi,
+        &nuisances,
+        &records,
+        |r| &r.fit_s,
+        true,
+    );
+    let tree_b = build_multi_toy_fit_tree(
+        "tree_fit_b",
+        &m.poi,
+        &nuisances,
+        &records,
+        |r| &r.fit_b,
+        false,
+    );
+    let mut trees = vec![tree_sb, tree_b];
+    let zeros = vec![0.0; m.bins.len()];
+    let prefit = nuisance_columns(&nuisances, &m, Some((&m.initial, &zeros)));
+    if !prefit.is_empty() {
+        trees.push(Tree::new("tree_prefit", prefit));
+    }
+
+    let fd_stem = fit_diagnostics_stem(o);
+    write(&PathBuf::from(format!("{fd_stem}.root")), Vec::new(), trees)?;
+
+    let mut all_rows = Vec::with_capacity(records.len() * 6);
+    let mut nll_col = Vec::with_capacity(records.len() * 6);
+    let mut r_hats = Vec::with_capacity(records.len());
+    let nll0_base = if o.rtd.remove_constant_zero_point {
+        0.0
+    } else {
+        m.nll_prefit(&m.with_value(&m.initial, &m.poi, 0.0))
+    };
+    for rec in &records {
+        if rec.fit_s.point.is_some() && rec.fit_s.poi.0.is_finite() {
+            r_hats.push(rec.fit_s.poi.0);
+        }
+        for row in &rec.limit_rows {
+            all_rows.push(*row);
+            nll_col.push(rec.best_nll_delta as f32);
+        }
+    }
+    println!("\n --- FitDiagnostics ---");
+    if !r_hats.is_empty() {
+        let mean_r = r_hats.iter().sum::<f64>() / r_hats.len() as f64;
+        println!(
+            "{} toys fitted; mean best-fit {}: {}",
+            records.len(),
+            m.poi,
+            g(mean_r, 6)
+        );
+    } else {
+        println!("{} toys fitted (background-only)", records.len());
+    }
+    let mut lim_tree = limit_tree(&all_rows, mh(o), o.seed);
+    if o.save_nll {
+        let n_rows = all_rows.len();
+        lim_tree.columns.push(("nll".into(), Column::F32(nll_col)));
+        lim_tree
+            .columns
+            .push(("nll0".into(), Column::F32(vec![nll0_base as f32; n_rows])));
+    }
+    lim_tree = finalize_limit_tree(lim_tree, &m, o, None)?;
+    let root_path = file_name(o, "FitDiagnostics");
+    let raw_toys: Vec<ToyDataset> = batch.iter().map(|(t, _)| t.clone()).collect();
+    write_result_with_toys(&root_path, lim_tree, &m, o, Some((&raw_toys, false)))?;
+    if o.save_workspace {
+        save_workspace_snapshot(&root_path, card_path, &m, None, &o.method, mh(o))?;
+    }
+    Ok(())
+}
+
+/// Binned `FitDiagnostics` / `MaxLikelihoodFit` CLI entry point (single dataset, `-t -1`,
+/// `--toysFile`, or `-t N` toy loop).
 pub(super) fn fit_diagnostics(
     model: &Model,
     raw_card: Option<&Datacard>,
     o: &Options,
     card_path: &str,
+    toy_batch: Option<&[(ToyDataset, i32)]>,
 ) -> Result<(), String> {
+    if let Some(batch) = toy_batch {
+        return fit_diagnostics_toys(model, raw_card, o, card_path, batch);
+    }
     let mut m = model.clone();
     with_r_range(&mut m, o);
     let toys = if (o.save_shapes && o.with_uncertainties) || o.save_predictions_per_toy {
@@ -745,7 +1136,7 @@ pub(super) fn fit_diagnostics(
         do95: o.do95,
         save_normalizations: o.save_normalizations,
         save_predictions_per_toy: o.save_predictions_per_toy,
-        init_from_bonly: o.init_from_bonly,
+        init_from_bonly: o.init_from_bonly && !o.start_from_prefit,
     };
     let mut diag = if o.skip_b {
         fit_diagnostics_skip_b(&m, o, &fd_opts)?
@@ -874,14 +1265,20 @@ pub(super) fn fit_diagnostics(
         // interval of r: FitDiagnostics then reports the distances to the ends of r's range. So it does where the
         // robust fit finds no end (`ROBUST_FIT_UNFOUND`)
         let unfound = o.robust_fit && only_r_floats(&m, o, &fs.result.names)?;
+        let minos = o.minos.to_ascii_lowercase();
         let (lo, hi) = if o.robust_hesse {
             eprintln!("combine: --robustHesse: r's interval is the distance to each end of its range, as Combine's is then (its robust Hesse result has no interval); run without --robustHesse for the 68% interval");
             (r_hat - m.bounds[poi_idx].0, m.bounds[poi_idx].1 - r_hat)
         } else if unfound {
             eprintln!("{ROBUST_FIT_UNFOUND}");
             (r_hat - m.bounds[poi_idx].0, m.bounds[poi_idx].1 - r_hat)
+        } else if minos == "none" {
+            (
+                (r_hat - m.bounds[poi_idx].0).min(r_err).max(0.0),
+                (m.bounds[poi_idx].1 - r_hat).min(r_err).max(0.0),
+            )
         } else {
-            r_interval(&m, r_hat, interval_rise(o))?
+            r_interval_with_opts(&m, r_hat, interval_rise(o), o)?
         };
         println!(
             "Best fit {}: {}  {}/+{}  (68% CL)",
@@ -890,13 +1287,45 @@ pub(super) fn fit_diagnostics(
             g(-lo, 6),
             g(hi, 6)
         );
+        if minos == "all" && !o.robust_hesse && !unfound {
+            let floating_nuis: Vec<String> = (0..m.names.len())
+                .filter(|&k| !m.pois.contains(&k) && !m.constant.contains(&k))
+                .map(|k| m.names[k].clone())
+                .collect();
+            if !floating_nuis.is_empty() {
+                let minos_opts = MultiDimOptions {
+                    algo: MultiDimAlgo::Singles,
+                    parameters: floating_nuis,
+                    float_other_pois: true,
+                    robust_fit: o.robust_fit,
+                    combine_exact_68: o.no_analytic,
+                    tolerance: effective_crossing_tol(o),
+                    ..MultiDimOptions::default()
+                };
+                if let Ok(minos_res) = multidim::multi_dim_fit(&m, &minos_opts, &crate::quiet) {
+                    println!("MINOS nuisance 68% intervals:");
+                    for iv in &minos_res.singles_intervals {
+                        println!(
+                            "   {} :  {:+8.3}   {:+6.3}/{:+6.3} (68% MINOS)",
+                            iv.name, iv.best, -iv.err_lo_68, iv.err_hi_68
+                        );
+                    }
+                }
+            }
+        }
         let bounds_95 = if o.do95 {
             let (lo95, hi95) = if o.robust_hesse || unfound {
                 (r_hat - m.bounds[poi_idx].0, m.bounds[poi_idx].1 - r_hat)
+            } else if minos == "none" {
+                let e95 = 1.959_963_984_540_054 * r_err;
+                (
+                    (r_hat - m.bounds[poi_idx].0).min(e95).max(0.0),
+                    (m.bounds[poi_idx].1 - r_hat).min(e95).max(0.0),
+                )
             } else if let (Some(a), Some(b)) = (diag.r_err_95_lo, diag.r_err_95_hi) {
                 (a, b)
             } else {
-                r_interval(&m, r_hat, diagnostics::delta_nll_95())?
+                r_interval_with_opts(&m, r_hat, diagnostics::delta_nll_95(), o)?
             };
             println!(
                 "Best fit {}: {}  {}/+{}  (95% CL)",
@@ -1060,7 +1489,14 @@ pub(super) fn fit_diagnostics(
     }
     lim_tree = finalize_limit_tree(lim_tree, &m, o, best_fit_ref)?;
     let root_path = file_name(o, "FitDiagnostics");
-    write_result(&root_path, lim_tree)?;
+    let asimov_toys = asimov_saved_toy(&m, o);
+    write_result_with_toys(
+        &root_path,
+        lim_tree,
+        &m,
+        o,
+        asimov_toys.as_deref().map(|ts| (ts, true)),
+    )?;
     if o.save_workspace {
         save_workspace_snapshot(
             &root_path,
@@ -1178,8 +1614,15 @@ pub(super) fn wave3_fit_diagnostics(dm: &DiscreteModel, o: &Options) -> Result<(
             .iter()
             .position(|n| n == &poi_name)
             .map_or(0.0, |p| fs.best_fit.errors[p]);
-        let ((lo68_x, lo68_c), (hi68_x, hi68_c)) =
-            discrete_poi_interval(dm, &poi_name, &fs, DELTA_NLL_1SIGMA, EnvelopeStrategy::Auto)?;
+        let ((lo68_x, lo68_c), (hi68_x, hi68_c)) = if o.minos.eq_ignore_ascii_case("none") {
+            let (lo_b, hi_b) = dm.base.bounds[poi_idx];
+            (
+                ((r_hat - r_err).max(lo_b), fs.best_combo.clone()),
+                ((r_hat + r_err).min(hi_b), fs.best_combo.clone()),
+            )
+        } else {
+            discrete_poi_interval(dm, &poi_name, &fs, DELTA_NLL_1SIGMA, EnvelopeStrategy::Auto)?
+        };
         let lo = (r_hat - lo68_x).max(0.0);
         let hi = (hi68_x - r_hat).max(0.0);
         let bounds_95 = if o.do95 {
@@ -1239,8 +1682,15 @@ pub(super) fn wave3_fit_diagnostics(dm: &DiscreteModel, o: &Options) -> Result<(
         let iv = &singles[0];
         let r_hat = iv.best;
         let r_err = if iv.hesse_err.is_finite() { iv.hesse_err } else { 0.0 };
-        let lo = iv.err_lo_68;
-        let hi = iv.err_hi_68;
+        let (lo, hi) = if o.minos.eq_ignore_ascii_case("none") {
+            let (lo_b, hi_b) = dm.base.bounds[poi_idx];
+            (
+                (r_hat - lo_b).min(r_err).max(0.0),
+                (hi_b - r_hat).min(r_err).max(0.0),
+            )
+        } else {
+            (iv.err_lo_68, iv.err_hi_68)
+        };
         let def_c = dm.default_combo();
         let bounds_95 = o.do95.then(|| {
             (

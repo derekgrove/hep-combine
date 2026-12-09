@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 
 use hep_root::write::Tree;
+use rayon::prelude::*;
 
 use crate::discrete::{self, DiscreteModel, EnvelopeStrategy};
 use crate::fit::fit;
@@ -18,16 +19,17 @@ use crate::pyfmt::g;
 use crate::stats::{
     self, LimitRule, Limits, LimitsOptions, SignificanceOptions, SinglePointResult, QUANTILES,
 };
+use crate::toys::ToyDataset;
 
 use super::options::{parse_limit_rule, save_workspace_snapshot, Options};
 use super::root_out::{
     active_i_toy, append_wave3_extra_branches, file_name, finalize_limit_tree,
-    grid_companion_path, limit_tree, mh, write_result,
+    grid_companion_path, limit_tree, mh, set_limit_syst, write_result, write_result_with_toys,
 };
 use super::wave4::{has_floating_discrete, materialize_locked};
 use super::{
-    check_fit_quality, check_likelihood_fit_quality, check_profile_best_fit, combine_warn_log,
-    fit_capturing_warnings, split_path_list, with_r_range,
+    asimov_saved_toy, check_fit_quality, check_likelihood_fit_quality, check_profile_best_fit,
+    combine_warn_log, fit_capturing_warnings, split_path_list, with_r_range,
 };
 
 /// Parse one or more `SinglePointResult` objects from a JSON value (single object, array, or `{"points": [...]}`).
@@ -238,6 +240,7 @@ pub(super) fn asymptotic_from_grid(o: &Options, model: Option<&Model>) -> Result
     }
     let root_path = file_name(o, "AsymptoticLimits");
     let mut tree = limit_tree(&rows, mh(o), o.seed);
+    set_limit_syst(&mut tree, o.systematics);
     if let Some(m) = model {
         tree = finalize_limit_tree(tree, m, o, None)?;
     }
@@ -476,8 +479,13 @@ fn adjust_binned_observed_range(
     Ok(())
 }
 
-/// Binned `AsymptoticLimits` CLI entry point.
-pub(super) fn asymptotic(model: &Model, o: &Options, card_path: &str) -> Result<(), String> {
+/// Binned `AsymptoticLimits` CLI entry point (single dataset, `-t -1`, `--toysFile`, or `-t N` toy loop).
+pub(super) fn asymptotic(
+    model: &Model,
+    o: &Options,
+    card_path: &str,
+    toy_batch: Option<&[(ToyDataset, i32)]>,
+) -> Result<(), String> {
     if o.get_limit_from_grid_flag || !o.get_limit_from_grid.is_empty() {
         return asymptotic_from_grid(o, Some(model));
     }
@@ -503,6 +511,93 @@ pub(super) fn asymptotic(model: &Model, o: &Options, card_path: &str) -> Result<
         ));
     }
     let model = &m;
+
+    if let Some(batch) = toy_batch {
+        let lim_opts = plan.limits_options(o);
+        let sp_opts = LimitsOptions {
+            cl: o.cl,
+            blind: o.run == "blind",
+            qtilde: o.qtilde,
+            rule: plan.rule,
+            signal_for_expected: o.signal_for_expected,
+            expected_only: o.run == "expected",
+            observed_only: o.run == "observed",
+            legacy_pmu_compat: plan.legacy_pmu_compat,
+        };
+        let per_toy: Vec<Vec<(f64, f64, i32, f32)>> = batch
+            .par_iter()
+            .map(|(toy, i_toy)| -> Result<Vec<(f64, f64, i32, f32)>, String> {
+                let toy_model = toy.to_model(model);
+                let mut rows = Vec::with_capacity(6);
+                if let Some(r_pt) = o.single_point {
+                    let sp = single_point_generic(&toy_model, r_pt, &sp_opts, &crate::quiet)?;
+                    if plan.expected {
+                        for (q, v) in [0.025f32, 0.16, 0.5, 0.84, 0.975].iter().zip(&sp.expected) {
+                            if v.is_finite() {
+                                rows.push((*v, 0.0, *i_toy, *q));
+                            }
+                        }
+                    }
+                    if plan.observed && sp.cls_obs.is_finite() {
+                        rows.push((sp.cls_obs, 0.0, *i_toy, -1.0));
+                    }
+                } else {
+                    let l = asymptotic_limits_with_flags(
+                        &toy_model,
+                        &lim_opts,
+                        plan.prefit,
+                        plan.expected,
+                        plan.observed,
+                        &crate::quiet,
+                    )?;
+                    if plan.expected {
+                        for (q, v) in [0.025f32, 0.16, 0.5, 0.84, 0.975].iter().zip(&l.expected) {
+                            if v.is_finite() {
+                                rows.push((*v, 0.0, *i_toy, *q));
+                            }
+                        }
+                    }
+                    if plan.observed {
+                        if let Some(v) = l.observed {
+                            rows.push((v, 0.0, *i_toy, -1.0));
+                        }
+                    }
+                }
+                Ok(rows)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+
+        let mut all_rows = Vec::with_capacity(batch.len() * 6);
+        let mut obs_vals = Vec::with_capacity(batch.len());
+        for rows in per_toy {
+            for r in &rows {
+                if (r.3 + 1.0).abs() < 1e-6 && r.0.is_finite() {
+                    obs_vals.push(r.0);
+                }
+            }
+            all_rows.extend(rows);
+        }
+        println!("\n -- AsymptoticLimits ( {} ) --", plan.rule_label);
+        if !obs_vals.is_empty() {
+            let mean = obs_vals.iter().sum::<f64>() / obs_vals.len() as f64;
+            println!(
+                "{} toys; mean observed limit: {} < {:6.4}",
+                batch.len(),
+                model.poi,
+                mean
+            );
+        } else {
+            println!("{} toys evaluated.", batch.len());
+        }
+        let root_path = file_name(o, "AsymptoticLimits");
+        let tree = finalize_limit_tree(limit_tree(&all_rows, mh(o), o.seed), model, o, None)?;
+        let raw_toys: Vec<ToyDataset> = batch.iter().map(|(t, _)| t.clone()).collect();
+        write_result_with_toys(&root_path, tree, model, o, Some((&raw_toys, false)))?;
+        if o.save_workspace {
+            save_workspace_snapshot(&root_path, card_path, model, None, "AsymptoticLimits", mh(o))?;
+        }
+        return Ok(());
+    }
 
     if plan.prefit {
         // the expected limits are then on a dataset made at the parameters' values as they stand, which here is the
@@ -569,6 +664,10 @@ pub(super) fn asymptotic(model: &Model, o: &Options, card_path: &str) -> Result<
             finalize,
         )?
     };
+    if let Some(asimov_toys) = asimov_saved_toy(model, o) {
+        let sidecar = super::root_out::toys_companion_path(&root_path);
+        crate::toys::save_toys(&asimov_toys, &sidecar)?;
+    }
     if o.save_workspace {
         let best_fit = if plan.observed {
             fit(model, &[], None, &crate::quiet).ok()
@@ -700,11 +799,13 @@ fn top_after_expected_search(asimov: &Model, o: &Options) -> Result<f64, String>
     Ok(reached)
 }
 
-/// Binned `Significance` CLI entry point.
-pub(super) fn significance(model: &Model, o: &Options, card_path: &str) -> Result<(), String> {
-    if o.toys > 0 && o.toys_file.is_none() {
-        return Err("Significance with -t N (N > 0) is not supported yet".into());
-    }
+/// Binned `Significance` CLI entry point (single dataset, `-t -1`, `--toysFile`, or `-t N` toy loop).
+pub(super) fn significance(
+    model: &Model,
+    o: &Options,
+    card_path: &str,
+    toy_batch: Option<&[(ToyDataset, i32)]>,
+) -> Result<(), String> {
     let mut m = model.clone();
     if o.redefine_signal_pois.is_empty()
         && o.physics_model.is_none()
@@ -713,6 +814,50 @@ pub(super) fn significance(model: &Model, o: &Options, card_path: &str) -> Resul
     {
         let poi_idx = m.primary_poi();
         m.bounds[poi_idx].1 = m.r_max.unwrap_or(f64::INFINITY);
+    }
+    if !o.uncapped {
+        let poi_idx = m.primary_poi();
+        if o.signal_for_significance > m.bounds[poi_idx].1 {
+            return Err(format!(
+                "Significance: --rMax ({}) must be >= --signalForSignificance ({})",
+                g(m.bounds[poi_idx].1, 6),
+                g(o.signal_for_significance, 6)
+            ));
+        }
+    }
+
+    if let Some(batch) = toy_batch {
+        let opts = SignificanceOptions {
+            expected: false,
+            expect_signal: 0.0,
+            uncapped: o.uncapped,
+            signal_for_significance: o.signal_for_significance,
+            use_minos: o.use_minos,
+        };
+        let rows: Vec<(f64, f64, i32, f32)> = batch
+            .par_iter()
+            .map(|(toy, i_toy)| -> Result<(f64, f64, i32, f32), String> {
+                let toy_model = toy.to_model(&m);
+                let s = significance_generic(&toy_model, &opts, &crate::quiet)?;
+                let stored = if o.pvalue { s.pvalue } else { s.significance };
+                Ok((stored, 0.0, *i_toy, -1.0f32))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let mean = rows.iter().map(|r| r.0).sum::<f64>() / rows.len().max(1) as f64;
+        println!("\n -- Significance -- ");
+        if o.pvalue {
+            println!("{} toys; mean p-value of background: {}", rows.len(), g(mean, 6));
+        } else {
+            println!("{} toys; mean Significance: {}", rows.len(), g(mean, 6));
+        }
+        let root_path = file_name(o, "Significance");
+        let tree = finalize_limit_tree(limit_tree(&rows, mh(o), o.seed), &m, o, None)?;
+        let raw_toys: Vec<ToyDataset> = batch.iter().map(|(t, _)| t.clone()).collect();
+        write_result_with_toys(&root_path, tree, &m, o, Some((&raw_toys, false)))?;
+        if o.save_workspace {
+            save_workspace_snapshot(&root_path, card_path, &m, None, "Significance", mh(o))?;
+        }
+        return Ok(());
     }
     // Verify primary free and null fits converged honestly (`EXT-15`).
     {
@@ -749,6 +894,10 @@ pub(super) fn significance(model: &Model, o: &Options, card_path: &str) -> Resul
 
     let root_path =
         run_significance_generic(&m, o, |tree| finalize_limit_tree(tree, &m, o, None))?;
+    if let Some(asimov_toys) = asimov_saved_toy(&m, o) {
+        let sidecar = super::root_out::toys_companion_path(&root_path);
+        crate::toys::save_toys(&asimov_toys, &sidecar)?;
+    }
     if o.save_workspace {
         let best_fit = fit(&m, &[], None, &crate::quiet).ok();
         save_workspace_snapshot(

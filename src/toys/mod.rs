@@ -24,9 +24,14 @@ pub mod hybrid_new;
 pub mod lee;
 pub mod test_stats;
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::OnceLock;
 
+use hep_root::columns::Kind as RootKind;
+use hep_root::file::{latest_cycles, Key as RootKey};
+use hep_root::roofit::{DataColumn, DataHist, DataHistAxis, DataSetData, Variable as RoofitVariable};
+use hep_root::{LocalFile, RootFile};
 use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -44,11 +49,12 @@ pub use feldman_cousins::{
 };
 pub use hybrid_new::{
     compare_crn_pair, eval_hypo_test, eval_hypo_test_crn, eval_hypo_test_crn_with_sequence,
-    generate_batch_script, hybrid_new_limit, hybrid_new_limit_crn, hybrid_new_limit_crn_detailed,
-    hybrid_new_significance, hybrid_new_significance_importance, is_converged, limit_accuracy,
-    limit_from_grid, load_grid, merge_grids, save_grid, summarize_crn_grid, BatchBackend,
-    BatchBundle, BatchConfig, CrnHybridNewResult, CrnPairSummary, CrnSummary, HybridNewGrid,
-    HybridNewOptions, HybridNewResult, HybridRule, HybridSignificanceResult, HypoTestPoint,
+    eval_hypo_test_with_clb_refinement, generate_batch_script, hybrid_new_limit,
+    hybrid_new_limit_crn, hybrid_new_limit_crn_detailed, hybrid_new_significance,
+    hybrid_new_significance_importance, is_converged, limit_accuracy, limit_from_grid, load_grid,
+    load_grid_from_root, merge_grids, save_grid, summarize_crn_grid, BatchBackend, BatchBundle,
+    BatchConfig, CrnHybridNewResult, CrnPairSummary, CrnSummary, HybridNewGrid, HybridNewOptions,
+    HybridNewResult, HybridRule, HybridSignificanceResult, HypoTestPoint,
     ImportanceSampledSignificance, ImportanceSamplingConfig, StopReason,
 };
 pub use lee::{
@@ -873,6 +879,19 @@ impl ToyGeneratorState {
         other_pois: OtherPoisPolicy,
         start_hint: Option<&[f64]>,
     ) -> Result<Self, String> {
+        Self::prepare_with_options(model, poi_vals, mode, other_pois, start_hint, false)
+    }
+
+    /// Prepare the generating state with optional frequentist conditional-fit bypass
+    /// (`--bypassFrequentistFit`).
+    pub(crate) fn prepare_with_options(
+        model: &Model,
+        poi_vals: &[(String, f64)],
+        mode: ToyMode,
+        other_pois: OtherPoisPolicy,
+        start_hint: Option<&[f64]>,
+        bypass_frequentist_fit: bool,
+    ) -> Result<Self, String> {
         let mut fixed_poi_indices = Vec::with_capacity(poi_vals.len().max(model.pois.len()));
         let mut effective_fixed: Vec<(String, f64)> =
             Vec::with_capacity(poi_vals.len().max(model.pois.len()));
@@ -908,6 +927,19 @@ impl ToyGeneratorState {
 
         match mode {
             ToyMode::Frequentist => {
+                if bypass_frequentist_fit {
+                    let mut base_params = model.initial.clone();
+                    for (&idx, (_, val)) in fixed_poi_indices.iter().zip(&effective_fixed) {
+                        base_params[idx] = *val;
+                    }
+                    return Ok(Self::from_fitted_point(
+                        model,
+                        mode,
+                        base_params,
+                        fixed_poi_indices,
+                        signal_strength,
+                    ));
+                }
                 let mut start = match start_hint {
                     Some(hint) if hint.len() == model.names.len() => hint.to_vec(),
                     _ => model.nominal(signal_strength),
@@ -1371,7 +1403,28 @@ pub fn generate_toys_at_pois_with_policy(
     seed: u64,
     other_pois: OtherPoisPolicy,
 ) -> Result<Vec<ToyDataset>, String> {
-    let state = ToyGeneratorState::prepare_with_policy(model, poi_vals, mode, other_pois)?;
+    generate_toys_at_pois_with_options(model, n_toys, poi_vals, mode, seed, other_pois, false)
+}
+
+/// Generate `n_toys` pseudo-experiments at `poi_vals` with explicit [`OtherPoisPolicy`] and
+/// `--bypassFrequentistFit` support.
+pub fn generate_toys_at_pois_with_options(
+    model: &Model,
+    n_toys: usize,
+    poi_vals: &[(String, f64)],
+    mode: ToyMode,
+    seed: u64,
+    other_pois: OtherPoisPolicy,
+    bypass_frequentist_fit: bool,
+) -> Result<Vec<ToyDataset>, String> {
+    let state = ToyGeneratorState::prepare_with_options(
+        model,
+        poi_vals,
+        mode,
+        other_pois,
+        None,
+        bypass_frequentist_fit,
+    )?;
     let stream_tag = hash_poi_stream(poi_vals, mode);
     let toys: Vec<ToyDataset> = (0..n_toys)
         .into_par_iter()
@@ -1507,6 +1560,596 @@ pub fn load_toys(path: &Path) -> Result<Vec<ToyDataset>, String> {
         return Err("load_toys: expected JSON object or array".into());
     };
     arr.iter().map(ToyDataset::from_json).collect()
+}
+
+/// Detect whether `path` begins with ROOT's 4-byte file header (`b"root"`).
+pub(crate) fn is_root_file(path: &Path) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    use std::io::Read;
+    f.read_exact(&mut magic).is_ok() && &magic == b"root"
+}
+
+fn read_root_f64_col(
+    file: &RootFile<LocalFile>,
+    tree: &hep_root::Tree,
+    branch_name: &str,
+) -> Result<Vec<f64>, String> {
+    let branch = tree
+        .branch(branch_name)
+        .ok_or_else(|| format!("tree '{}' missing branch '{branch_name}'", tree.name))?;
+    let vals = file
+        .read_range(branch, 0, tree.entries)
+        .map_err(|e| format!("reading branch '{branch_name}' in '{}': {e}", tree.name))?;
+    match vals.kind {
+        RootKind::F64 => Ok(vals
+            .bytes
+            .chunks_exact(8)
+            .map(|c| {
+                let mut arr = [0u8; 8];
+                arr.copy_from_slice(c);
+                f64::from_le_bytes(arr)
+            })
+            .collect()),
+        RootKind::F32 => Ok(vals
+            .bytes
+            .chunks_exact(4)
+            .map(|c| {
+                let mut arr = [0u8; 4];
+                arr.copy_from_slice(c);
+                f32::from_le_bytes(arr) as f64
+            })
+            .collect()),
+        RootKind::I32 => Ok(vals
+            .bytes
+            .chunks_exact(4)
+            .map(|c| {
+                let mut arr = [0u8; 4];
+                arr.copy_from_slice(c);
+                i32::from_le_bytes(arr) as f64
+            })
+            .collect()),
+        RootKind::I64 => Ok(vals
+            .bytes
+            .chunks_exact(8)
+            .map(|c| {
+                let mut arr = [0u8; 8];
+                arr.copy_from_slice(c);
+                i64::from_le_bytes(arr) as f64
+            })
+            .collect()),
+        other => Err(format!(
+            "branch '{branch_name}' in '{}' has unsupported numeric kind {other:?}",
+            tree.name
+        )),
+    }
+}
+
+fn read_root_i32_col(
+    file: &RootFile<LocalFile>,
+    tree: &hep_root::Tree,
+    branch_name: &str,
+) -> Result<Vec<i32>, String> {
+    let branch = tree
+        .branch(branch_name)
+        .ok_or_else(|| format!("tree '{}' missing branch '{branch_name}'", tree.name))?;
+    let vals = file
+        .read_range(branch, 0, tree.entries)
+        .map_err(|e| format!("reading branch '{branch_name}' in '{}': {e}", tree.name))?;
+    match vals.kind {
+        RootKind::I32 => Ok(vals
+            .bytes
+            .chunks_exact(4)
+            .map(|c| {
+                let mut arr = [0u8; 4];
+                arr.copy_from_slice(c);
+                i32::from_le_bytes(arr)
+            })
+            .collect()),
+        RootKind::I64 => Ok(vals
+            .bytes
+            .chunks_exact(8)
+            .map(|c| {
+                let mut arr = [0u8; 8];
+                arr.copy_from_slice(c);
+                i64::from_le_bytes(arr) as i32
+            })
+            .collect()),
+        other => Err(format!(
+            "branch '{branch_name}' in '{}' has unsupported integer kind {other:?}",
+            tree.name
+        )),
+    }
+}
+
+fn read_root_u64_col(
+    file: &RootFile<LocalFile>,
+    tree: &hep_root::Tree,
+    branch_name: &str,
+) -> Result<Vec<u64>, String> {
+    let branch = tree
+        .branch(branch_name)
+        .ok_or_else(|| format!("tree '{}' missing branch '{branch_name}'", tree.name))?;
+    let vals = file
+        .read_range(branch, 0, tree.entries)
+        .map_err(|e| format!("reading branch '{branch_name}' in '{}': {e}", tree.name))?;
+    match vals.kind {
+        RootKind::U64 => Ok(vals
+            .bytes
+            .chunks_exact(8)
+            .map(|c| {
+                let mut arr = [0u8; 8];
+                arr.copy_from_slice(c);
+                u64::from_le_bytes(arr)
+            })
+            .collect()),
+        RootKind::I64 => Ok(vals
+            .bytes
+            .chunks_exact(8)
+            .map(|c| {
+                let mut arr = [0u8; 8];
+                arr.copy_from_slice(c);
+                i64::from_le_bytes(arr) as u64
+            })
+            .collect()),
+        RootKind::I32 => Ok(vals
+            .bytes
+            .chunks_exact(4)
+            .map(|c| {
+                let mut arr = [0u8; 4];
+                arr.copy_from_slice(c);
+                i32::from_le_bytes(arr) as u64
+            })
+            .collect()),
+        other => Err(format!(
+            "branch '{branch_name}' in '{}' has unsupported u64 kind {other:?}",
+            tree.name
+        )),
+    }
+}
+
+fn build_channel_bin_map(model: &Model) -> (HashMap<&str, Vec<usize>>, HashMap<&str, usize>) {
+    let mut channel_bins: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut bin_exact: HashMap<&str, usize> = HashMap::new();
+    for (j, (ch, bin)) in model.channel_of.iter().zip(&model.bins).enumerate() {
+        channel_bins.entry(ch.as_str()).or_default().push(j);
+        bin_exact.insert(bin.as_str(), j);
+    }
+    (channel_bins, bin_exact)
+}
+
+fn apply_combine_snapshot_vars(
+    vars: &[RoofitVariable],
+    model: &Model,
+    gobs: &mut [f64],
+    bb_gobs: &mut [f64],
+) {
+    let mut bb_aliases: HashMap<String, usize> = HashMap::new();
+    let mut per_ch_count: HashMap<&str, usize> = HashMap::new();
+    for (j, ch) in model.channel_of.iter().enumerate() {
+        let local = per_ch_count.entry(ch.as_str()).or_insert(0);
+        bb_aliases.insert(format!("prop_bin{ch}_bin{local}"), j);
+        *local += 1;
+        if let Some(bb_name) = model.bb_names.get(j) {
+            if !bb_name.is_empty() {
+                bb_aliases.insert(bb_name.clone(), j);
+            }
+        }
+    }
+    for var in vars {
+        let base = var.name.strip_suffix("_In").unwrap_or(&var.name);
+        if let Some(k) = model.names.iter().position(|n| n == base) {
+            if k < gobs.len() && var.value.is_finite() {
+                gobs[k] = var.value;
+            }
+        } else if let Some(&j) = bb_aliases.get(base) {
+            if j < bb_gobs.len() && var.value.is_finite() {
+                bb_gobs[j] = var.value;
+            }
+        }
+    }
+}
+
+fn extract_dataset_counts(ds: &DataSetData, model: &Model) -> Result<Vec<f64>, String> {
+    let (channel_bins, bin_exact) = build_channel_bin_map(model);
+    let mut n_obs = vec![0.0; model.bins.len()];
+
+    // Case 1: Counting-card RooDataSet with `n_obs_bin<channel>` real columns.
+    let mut found_counting = false;
+    for col in &ds.columns {
+        if let DataColumn::Real { name, values, .. } = col {
+            if let Some(ch) = name.strip_prefix("n_obs_bin") {
+                found_counting = true;
+                let total: f64 = values.iter().copied().sum();
+                if let Some(&j) = bin_exact.get(ch) {
+                    n_obs[j] = total;
+                } else if let Some(bins) = channel_bins.get(ch) {
+                    if let Some(&j) = bins.first() {
+                        n_obs[j] = total;
+                    }
+                }
+            }
+        }
+    }
+    if found_counting {
+        return Ok(n_obs);
+    }
+
+    // Case 2: Binned/shape RooDataSet (`CMS_th1x` / `CMS_fakeObs` + optional `CMS_channel` + weights).
+    let cat_col = ds
+        .category_column("CMS_channel")
+        .or_else(|| {
+            ds.columns.iter().find_map(|c| match c {
+                DataColumn::Category { states, indices, .. } => {
+                    Some((states.as_slice(), indices.as_slice()))
+                }
+                _ => None,
+            })
+        });
+    let real_col = ds
+        .columns
+        .iter()
+        .find(|c| matches!(c, DataColumn::Real { name, .. } if name == "CMS_th1x"))
+        .or_else(|| {
+            ds.columns
+                .iter()
+                .find(|c| matches!(c, DataColumn::Real { name, .. } if name == "CMS_fakeObs"))
+        })
+        .or_else(|| {
+            ds.columns
+                .iter()
+                .find(|c| matches!(c, DataColumn::Real { .. }))
+        });
+    let (real_name, real_vals) = match real_col {
+        Some(DataColumn::Real { name, values, .. }) => (Some(name.as_str()), Some(values.as_slice())),
+        _ => (None, None),
+    };
+
+    let mut state_map: HashMap<i32, &str> = HashMap::new();
+    if let Some((states, _)) = cat_col {
+        for (label, idx) in states {
+            state_map.insert(*idx, label.as_str());
+        }
+    }
+    let single_channel = (channel_bins.len() == 1)
+        .then(|| channel_bins.keys().next().copied())
+        .flatten();
+    let n_entries = ds.entries as usize;
+    let mut matched_any = n_entries == 0;
+    for e in 0..n_entries {
+        let w = ds
+            .weights
+            .as_ref()
+            .and_then(|ws| ws.get(e).copied())
+            .unwrap_or(1.0);
+        let ch_name = if let Some((_, indices)) = cat_col {
+            indices
+                .get(e)
+                .and_then(|code| state_map.get(code).copied())
+                .or(single_channel)
+        } else {
+            single_channel
+        };
+        let Some(ch) = ch_name else {
+            continue;
+        };
+        let Some(ch_bins) = channel_bins.get(ch) else {
+            if let Some(&j) = bin_exact.get(ch) {
+                n_obs[j] += w;
+                matched_any = true;
+            }
+            continue;
+        };
+        if ch_bins.is_empty() {
+            continue;
+        }
+        let local_idx = if ch_bins.len() == 1 || real_name == Some("CMS_fakeObs") {
+            0
+        } else if let Some(x) = real_vals.and_then(|vs| vs.get(e).copied()) {
+            if x.is_finite() && x >= 0.0 {
+                (x.floor() as usize).min(ch_bins.len() - 1)
+            } else {
+                0
+            }
+        } else {
+            e.min(ch_bins.len() - 1)
+        };
+        n_obs[ch_bins[local_idx]] += w;
+        matched_any = true;
+    }
+    if !matched_any {
+        return Err(format!(
+            "RooDataSet '{}' ({n_entries} entries) did not match any channels/bins of the model",
+            ds.name
+        ));
+    }
+    Ok(n_obs)
+}
+
+fn extract_datahist_counts(dh: &DataHist, model: &Model) -> Result<Vec<f64>, String> {
+    let (channel_bins, bin_exact) = build_channel_bin_map(model);
+    let mut n_obs = vec![0.0; model.bins.len()];
+    if dh.weights.is_empty() {
+        return Ok(n_obs);
+    }
+    let dims: Vec<usize> = dh.axes.iter().map(DataHistAxis::len).collect();
+    if dims.is_empty() || dims.contains(&0) {
+        return Err(format!("RooDataHist '{}' has empty axis definitions", dh.name));
+    }
+    let mut strides = vec![1usize; dims.len()];
+    for a in (0..dims.len().saturating_sub(1)).rev() {
+        strides[a] = strides[a + 1].saturating_mul(dims[a + 1]);
+    }
+    let cat_axis = dh
+        .axes
+        .iter()
+        .position(|a| matches!(a, DataHistAxis::Category { .. }));
+    let real_axis = dh
+        .axes
+        .iter()
+        .position(|a| matches!(a, DataHistAxis::Real { .. }));
+    let single_channel = (channel_bins.len() == 1)
+        .then(|| channel_bins.keys().next().copied())
+        .flatten();
+    let mut matched_any = false;
+    for (lin, &w) in dh.weights.iter().enumerate() {
+        let ch_name = match cat_axis {
+            Some(ax) => {
+                let idx = (lin / strides[ax]) % dims[ax];
+                match &dh.axes[ax] {
+                    DataHistAxis::Category { states, .. } => {
+                        states.get(idx).map(|(label, _)| label.as_str())
+                    }
+                    _ => None,
+                }
+            }
+            None => single_channel,
+        };
+        let Some(ch) = ch_name else {
+            continue;
+        };
+        let local_idx = match real_axis {
+            Some(ax) => (lin / strides[ax]) % dims[ax],
+            None => 0,
+        };
+        if let Some(ch_bins) = channel_bins.get(ch) {
+            if let Some(&j) = ch_bins.get(local_idx) {
+                n_obs[j] += w;
+                matched_any = true;
+            }
+        } else if local_idx == 0 {
+            if let Some(&j) = bin_exact.get(ch) {
+                n_obs[j] += w;
+                matched_any = true;
+            }
+        }
+    }
+    if !matched_any {
+        return Err(format!(
+            "RooDataHist '{}' ({} bins) did not match any channels/bins of the model",
+            dh.name,
+            dh.weights.len()
+        ));
+    }
+    Ok(n_obs)
+}
+
+/// Load toy datasets directly from a ROOT file (`toys/toy_N` + optional `toys/toy_N_snapshot`),
+/// supporting BOTH CMS Combine's `RooDataSet` / `RooDataHist` + `RooArgSet` layout and
+/// `hep-combine`'s native ROOT `TTree` layout (`CLI-14`, `CLI-22`, `hep-root 0.8.0`).
+pub fn load_toys_from_root(path: &Path, model: &Model) -> Result<Vec<ToyDataset>, String> {
+    let local = LocalFile::open(path)
+        .map_err(|e| format!("load_toys_from_root: cannot open {}: {e}", path.display()))?;
+    let file = RootFile::open(local)
+        .map_err(|e| format!("load_toys_from_root: cannot read ROOT {}: {e}", path.display()))?;
+
+    let (dir_prefix, keys): (&str, Vec<RootKey>) = match file.directory_keys_at("toys") {
+        Ok(k) if !k.is_empty() => ("toys/", latest_cycles(&k).into_iter().cloned().collect()),
+        _ => ("", latest_cycles(file.keys()).into_iter().cloned().collect()),
+    };
+
+    let mut snap_keys: HashMap<String, String> = HashMap::new();
+    for k in &keys {
+        if k.name.ends_with("_snapshot") {
+            snap_keys.insert(k.name.clone(), k.class_name.clone());
+        }
+    }
+
+    let mut numbered: Vec<(usize, &RootKey)> = Vec::new();
+    let mut asimov_key: Option<&RootKey> = None;
+    for k in &keys {
+        if !matches!(k.class_name.as_str(), "RooDataSet" | "RooDataHist" | "TTree") {
+            continue;
+        }
+        if k.name == "toy_asimov" {
+            asimov_key = Some(k);
+            continue;
+        }
+        if let Some(rest) = k.name.strip_prefix("toy_") {
+            if let Ok(num) = rest.parse::<usize>() {
+                numbered.push((num, k));
+            }
+        }
+    }
+    numbered.sort_by_key(|(n, _)| *n);
+
+    let targets: Vec<(usize, &RootKey)> = if !numbered.is_empty() {
+        numbered
+    } else if let Some(ak) = asimov_key {
+        vec![(0, ak)]
+    } else {
+        return Err(format!(
+            "load_toys_from_root: {} contains no toys/toy_N or toys/toy_asimov datasets",
+            path.display()
+        ));
+    };
+
+    let mut out = Vec::with_capacity(targets.len());
+    for (ord, (num, key)) in targets.into_iter().enumerate() {
+        let key_path = format!("{dir_prefix}{}", key.name);
+        let mut gobs = model.gobs.clone();
+        let mut bb_gobs = model.bb_gobs.clone();
+        let mut seed = 0u64;
+        let mut signal_strength = 0.0f64;
+
+        let n_obs = match key.class_name.as_str() {
+            "TTree" => {
+                let tree = file
+                    .tree_at(&key_path)
+                    .map_err(|e| format!("{}: cannot read tree '{key_path}': {e}", path.display()))?;
+                let counts = read_root_f64_col(&file, &tree, "n_obs")?;
+                let bin_names = tree
+                    .branch("bin")
+                    .and_then(|b| file.read_strings(b, 0, tree.entries).ok());
+                let bin_indices = tree
+                    .branch("bin_index")
+                    .and_then(|_| read_root_i32_col(&file, &tree, "bin_index").ok());
+                if let Ok(seeds) = read_root_u64_col(&file, &tree, "seed") {
+                    if let Some(&s) = seeds.first() {
+                        seed = s;
+                    }
+                }
+                if let Ok(rs) = read_root_f64_col(&file, &tree, "signal_strength") {
+                    if let Some(&r) = rs.first() {
+                        signal_strength = r;
+                    }
+                }
+                let mut mapped = vec![0.0; model.bins.len()];
+                for (row, &val) in counts.iter().enumerate() {
+                    if let Some(j) = bin_names
+                        .as_ref()
+                        .and_then(|bs| bs.get(row))
+                        .and_then(|bn| model.bins.iter().position(|mb| mb == bn))
+                    {
+                        mapped[j] = val;
+                    } else if let Some(idx) = bin_indices
+                        .as_ref()
+                        .and_then(|bi| bi.get(row).copied())
+                        .and_then(|i| usize::try_from(i).ok())
+                        .filter(|&i| i < mapped.len())
+                    {
+                        mapped[idx] = val;
+                    } else if row < mapped.len() {
+                        mapped[row] = val;
+                    }
+                }
+                mapped
+            }
+            "RooDataSet" => {
+                let ds = file
+                    .data_set_at(&key_path)
+                    .map_err(|e| format!("{}: cannot read RooDataSet '{key_path}': {e}", path.display()))?;
+                extract_dataset_counts(&ds, model)?
+            }
+            "RooDataHist" => {
+                let dh = file
+                    .data_hist_at(&key_path)
+                    .map_err(|e| format!("{}: cannot read RooDataHist '{key_path}': {e}", path.display()))?;
+                extract_datahist_counts(&dh, model)?
+            }
+            other => {
+                return Err(format!(
+                    "{}: unsupported toy object class '{other}' at '{key_path}'",
+                    path.display()
+                ));
+            }
+        };
+
+        // Load optional companion snapshot (`toys/toy_N_snapshot`) for frequentist global observables.
+        let snap_name = format!("{}_snapshot", key.name);
+        if let Some(snap_class) = snap_keys.get(&snap_name) {
+            let snap_path = format!("{dir_prefix}{snap_name}");
+            match snap_class.as_str() {
+                "RooArgSet" | "RooArgList" => {
+                    if let Ok(vars) = file.variables_at(&snap_path) {
+                        apply_combine_snapshot_vars(&vars, model, &mut gobs, &mut bb_gobs);
+                    }
+                }
+                "TTree" => {
+                    if let Ok(stree) = file.tree_at(&snap_path) {
+                        let names = stree
+                            .branch("name")
+                            .and_then(|b| file.read_strings(b, 0, stree.entries).ok())
+                            .unwrap_or_default();
+                        let vals = read_root_f64_col(&file, &stree, "value").unwrap_or_default();
+                        let kinds = read_root_i32_col(&file, &stree, "kind").unwrap_or_default();
+                        let indices = read_root_i32_col(&file, &stree, "index").unwrap_or_default();
+                        for (row, &val) in vals.iter().enumerate() {
+                            let kind = kinds.get(row).copied().unwrap_or(0);
+                            if kind == 1 {
+                                if let Some(j) = indices
+                                    .get(row)
+                                    .copied()
+                                    .and_then(|i| usize::try_from(i).ok())
+                                    .filter(|&j| j < bb_gobs.len())
+                                {
+                                    bb_gobs[j] = val;
+                                }
+                            } else if let Some(k) = names
+                                .get(row)
+                                .and_then(|nm| {
+                                    let base = nm.strip_suffix("_In").unwrap_or(nm);
+                                    model.names.iter().position(|mn| mn == base)
+                                })
+                                .or_else(|| {
+                                    indices
+                                        .get(row)
+                                        .copied()
+                                        .and_then(|i| usize::try_from(i).ok())
+                                        .filter(|&k| k < gobs.len())
+                                })
+                            {
+                                gobs[k] = val;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        out.push(ToyDataset {
+            seed,
+            index: if num > 0 { num - 1 } else { ord },
+            n_obs,
+            gobs,
+            bb_gobs,
+            signal_strength,
+        });
+    }
+    Ok(out)
+}
+
+/// Load toy datasets for `model` from EITHER a JSON `.toys.json` file OR a ROOT `.root` file
+/// (reading Combine `toys/toy_N` / hep-combine ROOT `toys/toy_N` first, with automatic fallback
+/// to a companion `<file>.toys.json` sidecar if the ROOT file's `toys/` directory is empty).
+pub fn load_toys_for_model(path: &Path, model: &Model) -> Result<Vec<ToyDataset>, String> {
+    let is_root = is_root_file(path)
+        || path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("root"));
+    if is_root {
+        let companion = Path::new(&format!("{}.toys.json", path.display())).to_path_buf();
+        if path.is_file() {
+            match load_toys_from_root(path, model) {
+                Ok(toys) if !toys.is_empty() => return Ok(toys),
+                Ok(_) | Err(_) if companion.is_file() => return load_toys(&companion),
+                Err(e) => return Err(e),
+                Ok(_) => {
+                    return Err(format!(
+                        "load_toys_for_model: {} contains no toys",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        if companion.is_file() {
+            return load_toys(&companion);
+        }
+    }
+    load_toys(path)
 }
 
 /// Safely select a toy by **0-based** `index` (`0..toys.len()`), returning a descriptive `Err`

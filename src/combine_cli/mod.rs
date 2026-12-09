@@ -30,7 +30,7 @@ use crate::pyfmt::g;
 use crate::quirks::{self, COMBINE_OPTIONS};
 use crate::roots::brentq;
 use crate::stats;
-use crate::toys;
+use crate::toys::{self, OtherPoisPolicy, ToyDataset, ToyMode};
 
 pub use diagnostics::runaway_scan;
 pub use options::{SelectorFlag, SelectorFlagError};
@@ -44,7 +44,7 @@ use options::{
     apply_fit_bounds, load_card_with_keywords, parse, prepared, resolve_snapshot_and_card,
     stranded, unknown_to_the_method, Options,
 };
-use root_out::{mass_text, toys_companion_path};
+use root_out::mass_text;
 use wave4::{classify_input, run_wave3_combine, InputKind};
 
 /// What `--robustFit 1` leaves of r's interval where nothing but r is fitted. Combine's search for each end starts
@@ -389,26 +389,45 @@ fn interval_rise(o: &Options) -> f64 {
     }
 }
 
+/// Effective profile-likelihood crossing tolerance honoring `--setRobustFitTolerance` and
+/// `--setCrossingTolerance` (`CLI-13`).
+fn effective_crossing_tol(o: &Options) -> f64 {
+    let raw = if o.robust_fit {
+        o.robust_fit_tolerance.or(o.crossing_tolerance)
+    } else {
+        o.crossing_tolerance
+    };
+    raw.unwrap_or(1e-6).clamp(1e-12, 1e-1)
+}
+
 /// Where the profile likelihood in the primary POI rises by `rise` on either side of its minimum, as distances from
 /// `r_hat`, the best fit they are quoted with. Supports both default `r >= 0` and arbitrary bounded/unbounded single
-/// redefined POIs (`--redefineSignalPOIs`).
-fn r_interval(model: &Model, r_hat: f64, rise: f64) -> Result<(f64, f64), String> {
+/// redefined POIs (`--redefineSignalPOIs`), honoring `--stepSize`, `--setRobustFitTolerance`, and
+/// `--setCrossingTolerance` (`CLI-13`).
+fn r_interval_with_opts(
+    model: &Model,
+    r_hat: f64,
+    rise: f64,
+    o: &Options,
+) -> Result<(f64, f64), String> {
     let mut p = stats::Profile::new(model);
     let best = p.best_r;
     let below = |x: f64| (r_hat - x).max(0.0);
     let above = |x: f64| (x - r_hat).max(0.0);
     let mut f = |r: f64| p.q(r) - 2.0 * rise;
+    let tol = effective_crossing_tol(o);
+    let step_scale = o.step_size.unwrap_or(0.5).clamp(1e-3, 10.0);
     let (bottom, top) = model.bounds[model.primary_poi()];
     let lo = if best <= bottom {
         bottom
     } else if bottom.is_finite() {
         if f(bottom) > 0.0 {
-            brentq(&mut f, bottom, best, 1e-6, 1e-6, 100)?
+            brentq(&mut f, bottom, best, tol, tol, 100)?
         } else {
             bottom
         }
     } else {
-        let mut step = 0.5_f64.max(best.abs() * 0.5);
+        let mut step = step_scale.max(best.abs() * step_scale);
         let mut low = best - step;
         for _ in 0..60 {
             if f(low) > 0.0 {
@@ -420,16 +439,17 @@ fn r_interval(model: &Model, r_hat: f64, rise: f64) -> Result<(f64, f64), String
         if f(low) <= 0.0 {
             low
         } else {
-            brentq(&mut f, low, best, 1e-6, 1e-6, 100)?
+            brentq(&mut f, low, best, tol, tol, 100)?
         }
     };
     if best >= top {
         return Ok((below(lo), 0.0)); // at the range's end: nothing above it
     }
+    let init_hi = (best + best.abs().max(1.0) * step_scale).max(best + 1e-4);
     let mut hi = if top.is_finite() {
-        ((best * 1.5).max(best + 0.5)).min(top)
+        init_hi.min(top)
     } else {
-        (best * 1.5).max(best + 0.5)
+        init_hi
     };
     for _ in 0..60 {
         if f(hi) > 0.0 || hi >= top {
@@ -440,7 +460,7 @@ fn r_interval(model: &Model, r_hat: f64, rise: f64) -> Result<(f64, f64), String
     if f(hi) <= 0.0 {
         return Ok((below(lo), above(if top.is_finite() { top } else { hi })));
     }
-    let up = brentq(&mut f, best, hi, 1e-6, 1e-6, 100)?;
+    let up = brentq(&mut f, best, hi, tol, tol, 100)?;
     Ok((below(lo), above(up)))
 }
 
@@ -478,51 +498,141 @@ fn generated_signal(model: &Model, o: &Options) -> f64 {
     r
 }
 
-/// Load a saved toy from `--toysFile` (accepting either a `.toys.json` / `.json` file or a
-/// `GenerateOnly` `.root` path whose companion `.toys.json` exists) and select 1-based `--pickToy`.
-fn load_replayed_toy(model: &Model, o: &Options, raw_path: &str) -> Result<Model, String> {
-    let mut path = PathBuf::from(raw_path);
-    if raw_path.ends_with(".root") && toys_companion_path(&path).is_file() {
-        path = toys_companion_path(&path);
-    }
-    let ensemble = toys::load_toys(&path)?;
-    let one_based = match o.pick_toy {
-        Some(k) => k,
-        None if o.toys <= 1 => 1,
-        None => {
-            return Err(format!(
-                "--toysFile {}: pass --pickToy <1..={}> (or -t 1) to select a toy for single-dataset replay",
-                path.display(),
-                ensemble.len()
-            ));
-        }
-    };
-    let toy = toys::pick_toy_1based(&ensemble, one_based)?;
+fn validate_toy_dimensions(
+    toy: &ToyDataset,
+    model: &Model,
+    src_label: &str,
+    one_based: usize,
+) -> Result<(), String> {
     if toy.n_obs.len() != model.bins.len() {
         return Err(format!(
-            "--toysFile {}: toy #{one_based} has {} bins, model expects {}",
-            path.display(),
+            "--toysFile {src_label}: toy #{one_based} has {} bins, model expects {}",
             toy.n_obs.len(),
             model.bins.len()
         ));
     }
     if toy.gobs.len() != model.names.len() {
         return Err(format!(
-            "--toysFile {}: toy #{one_based} has {} parameters, model expects {}",
-            path.display(),
+            "--toysFile {src_label}: toy #{one_based} has {} parameters, model expects {}",
             toy.gobs.len(),
             model.names.len()
         ));
     }
     if toy.bb_gobs.len() != model.bins.len() {
         return Err(format!(
-            "--toysFile {}: toy #{one_based} has {} BB-lite entries, model expects {}",
-            path.display(),
+            "--toysFile {src_label}: toy #{one_based} has {} BB-lite entries, model expects {}",
             toy.bb_gobs.len(),
             model.bins.len()
         ));
     }
+    Ok(())
+}
+
+/// Load a single saved toy from `--toysFile` (supporting `.toys.json`, hep-combine ROOT `toys/toy_N`,
+/// and real CMS Combine ROOT `toys/toy_N` + `_snapshot`) and select 1-based `--pickToy`.
+fn load_replayed_toy(model: &Model, o: &Options, raw_path: &str) -> Result<Model, String> {
+    let path = PathBuf::from(raw_path);
+    let ensemble = toys::load_toys_for_model(&path, model)?;
+    let one_based = o.pick_toy.unwrap_or(1);
+    let toy = toys::pick_toy_1based(&ensemble, one_based)?;
+    validate_toy_dimensions(toy, model, &path.display().to_string(), one_based)?;
     Ok(toy.to_model(model))
+}
+
+/// Build an optional batch of `(ToyDataset, iToy)` pseudo-experiments for `-t N` (`N > 0`) or
+/// `--toysFile` multi-toy replay across the six toy-loop methods (`CLI-14`, `CLI-22`).
+fn prepare_toy_batch(
+    ranged: &Model,
+    o: &Options,
+) -> Result<Option<Vec<(ToyDataset, i32)>>, String> {
+    let supports_toy_loop = matches!(
+        o.method.as_str(),
+        "AsymptoticLimits"
+            | "Significance"
+            | "ProfileLikelihood"
+            | "FitDiagnostics"
+            | "MaxLikelihoodFit"
+            | "MultiDimFit"
+            | "HybridNew"
+            | "FeldmanCousins"
+    );
+    if !supports_toy_loop {
+        return Ok(None);
+    }
+
+    // Multi-toy replay from `--toysFile` when `-t N` (N > 1) is given without `--pickToy`.
+    if let Some(raw_path) = &o.toys_file {
+        if o.pick_toy.is_none() && o.toys > 1 {
+            let path = PathBuf::from(raw_path);
+            let ensemble = toys::load_toys_for_model(&path, ranged)?;
+            let n = o.toys as usize;
+            if ensemble.len() < n {
+                return Err(format!(
+                    "--toysFile {}: requested -t {n} toys, but file contains only {}",
+                    path.display(),
+                    ensemble.len()
+                ));
+            }
+            let mut batch = Vec::with_capacity(n);
+            for (idx, toy) in ensemble.into_iter().take(n).enumerate() {
+                validate_toy_dimensions(&toy, ranged, &path.display().to_string(), idx + 1)?;
+                batch.push((toy, idx as i32 + 1));
+            }
+            return Ok(Some(batch));
+        }
+        return Ok(None);
+    }
+
+    if o.toys <= 0 {
+        return Ok(None);
+    }
+
+    // Preserve `CLI-05` guard: `HybridNew` and `FeldmanCousins` with `-t N` require `-T/--toysH`
+    // so users never accidentally mistake `-t` for toys-per-point.
+    if matches!(o.method.as_str(), "HybridNew" | "FeldmanCousins") && o.toys_h.is_none() {
+        return Ok(None);
+    }
+
+    let n = o.toys as usize;
+    let r = generated_signal(ranged, o);
+    let toy_mode = if o.toys_frequentist || o.frequentist {
+        ToyMode::Frequentist
+    } else if o.toys_no_systematics {
+        ToyMode::NoSystematics
+    } else {
+        ToyMode::PriorPredictive
+    };
+    let generated = toys::generate_toys_at_pois_with_options(
+        ranged,
+        n,
+        &[(ranged.poi.clone(), r)],
+        toy_mode,
+        o.seed as u64,
+        OtherPoisPolicy::FixAllPois,
+        o.bypass_frequentist_fit,
+    )?;
+    let batch = generated
+        .into_iter()
+        .enumerate()
+        .map(|(idx, toy)| (toy, idx as i32 + 1))
+        .collect();
+    Ok(Some(batch))
+}
+
+/// Package an Asimov dataset (`-t -1`) as a single `ToyDataset` when `--saveToys` is requested.
+fn asimov_saved_toy(model: &Model, o: &Options) -> Option<Vec<ToyDataset>> {
+    if o.save_toys && o.toys == -1 && o.toys_file.is_none() {
+        Some(vec![ToyDataset {
+            seed: o.seed as u64,
+            index: 0,
+            n_obs: model.n_obs.clone(),
+            gobs: model.gobs.clone(),
+            bb_gobs: model.bb_gobs.clone(),
+            signal_strength: generated_signal(model, o),
+        }])
+    } else {
+        None
+    }
 }
 
 /// The model holding the dataset of the run: the data, a replayed toy (`--toysFile` + `--pickToy`), or with `-t -1`
@@ -710,12 +820,6 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     );
     let fitted_asimov =
         o.toys == -1 && o.toys_frequentist && !o.bypass_frequentist_fit && o.toys_file.is_none();
-    if fitted_asimov && matches!(o.method.as_str(), "FitDiagnostics" | "MaxLikelihoodFit") {
-        return Err(format!(
-            "{} with -t -1 --toysFrequentist: not supported yet",
-            o.method
-        ));
-    }
     let has_custom_model = o.physics_model.is_some()
         || o.physics_model_file.is_some()
         || !o.physics_options.is_empty()
@@ -775,12 +879,14 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     if !fits || fitted_asimov {
         stranded(&ranged)?;
     }
-    let mut data = if matches!(
-        o.method.as_str(),
-        "GoodnessOfFit" | "GenerateOnly" | "HybridNew" | "FeldmanCousins" | "BayesianToyMC"
-    ) && o.toys_file.is_none()
-        && o.toys != -1
-    {
+    let toy_batch = prepare_toy_batch(&ranged, &o)?;
+    let keep_ranged = toy_batch.is_some()
+        || (matches!(
+            o.method.as_str(),
+            "GoodnessOfFit" | "GenerateOnly" | "HybridNew" | "FeldmanCousins" | "BayesianToyMC"
+        ) && o.toys_file.is_none()
+            && o.toys != -1);
+    let mut data = if keep_ranged {
         ranged
     } else {
         dataset(&ranged, &o)?
@@ -793,14 +899,22 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         data
     };
     match o.method.as_str() {
-        "AsymptoticLimits" => limits::asymptotic(&model, &o, &card_path)?,
-        "Significance" | "ProfileLikelihood" => limits::significance(&model, &o, &card_path)?,
-        "FitDiagnostics" | "MaxLikelihoodFit" => {
-            diagnostics::fit_diagnostics(&model, raw_card.as_ref(), &o, &card_path)?
+        "AsymptoticLimits" => limits::asymptotic(&model, &o, &card_path, toy_batch.as_deref())?,
+        "Significance" | "ProfileLikelihood" => {
+            limits::significance(&model, &o, &card_path, toy_batch.as_deref())?
         }
-        "MultiDimFit" => multidim::multidimfit(&model, &o, &card_path)?,
-        "HybridNew" => toys_gof::hybrid_new(&model, &o, &card_path)?,
-        "FeldmanCousins" => toys_gof::feldman_cousins(&model, &o, &card_path)?,
+        "FitDiagnostics" | "MaxLikelihoodFit" => diagnostics::fit_diagnostics(
+            &model,
+            raw_card.as_ref(),
+            &o,
+            &card_path,
+            toy_batch.as_deref(),
+        )?,
+        "MultiDimFit" => multidim::multidimfit(&model, &o, &card_path, toy_batch.as_deref())?,
+        "HybridNew" => toys_gof::hybrid_new(&model, &o, &card_path, toy_batch.as_deref())?,
+        "FeldmanCousins" => {
+            toys_gof::feldman_cousins(&model, &o, &card_path, toy_batch.as_deref())?
+        }
         "GenerateOnly" => toys_gof::generate_only(&model, &o, &card_path)?,
         "BayesianSimple" => wave4::bayesian_simple_method(&model, &o, &card_path)?,
         "BayesianToyMC" => wave4::bayesian_toy_mc_method(&model, &o, &card_path)?,
