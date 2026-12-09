@@ -1,0 +1,194 @@
+{
+  "schema_version": "1.0.0",
+  "id": "scale_500bin",
+  "description": "Fresh CMS Combine v10.3.1 reference oracle for the synthetic 10-channel, 500-bin, 545-parameter benchmark datacard (examples/scale_500bin/card.txt). Addresses TEST-01 and TEST-03 with tightened Combine tolerances and tight assertions.",
+  "card": "examples/scale_500bin/card.txt",
+  "auxiliary_files": [
+    "examples/scale_500bin/shapes.root"
+  ],
+  "mass": "125",
+  "provenance": {
+    "combine_banner": "<<< Combine >>> / <<< v10.3.1 >>>",
+    "combine_version": "v10.3.1",
+    "root_version": "6.34.10",
+    "platform": "macOS 26.1 (25B78) Darwin 25.1.0 arm64",
+    "generated_utc": "2026-12-09T17:22:26Z",
+    "commands": {
+      "text2workspace": "text2workspace.py card.txt -o ws.root",
+      "fit_diagnostics": "combine -M FitDiagnostics ws.root -m 125 --rMin -5 --rMax 10 --cminDefaultMinimizerStrategy 0 --cminDefaultMinimizerTolerance 1e-4 -n .scale_fd",
+      "multidim_nll": "combine -M MultiDimFit ws.root -m 125 --algo none --saveNLL --cminDefaultMinimizerStrategy 0 --cminDefaultMinimizerTolerance 1e-4 -n .scale_nll_default",
+      "multidim_singles": "combine -M MultiDimFit ws.root -m 125 --algo singles --rMin -5 --rMax 10 --cminDefaultMinimizerStrategy 0 --cminDefaultMinimizerTolerance 1e-4 -n .scale_mdf_singles",
+      "multidim_singles_robust": "combine -M MultiDimFit ws.root -m 125 --algo singles --robustFit 1 --rMin -5 --rMax 10 --cminDefaultMinimizerStrategy 0 --cminDefaultMinimizerTolerance 1e-4 -n .scale_mdf_robust",
+      "asymptotic_limits": "combine -M AsymptoticLimits ws.root -m 125 --rRelAcc 1e-5 --rAbsAcc 1e-6 --cminDefaultMinimizerStrategy 0 --cminDefaultMinimizerTolerance 1e-4 -n .scale_lim",
+      "significance_observed": "combine -M Significance ws.root -m 125 --cminDefaultMinimizerStrategy 0 --cminDefaultMinimizerTolerance 1e-4 -n .scale_sig_obs",
+      "significance_expected": "combine -M Significance ws.root -m 125 -t -1 --expectSignal 1 --cminDefaultMinimizerStrategy 0 --cminDefaultMinimizerTolerance 1e-4 -n .scale_sig_exp",
+      "multidim_grid": "combine -M MultiDimFit ws.root -m 125 --algo grid --points 10 --alignEdges 1 --rMin 0 --rMax 2 --cminDefaultMinimizerStrategy 0 --cminDefaultMinimizerTolerance 1e-4 -n .scale_grid",
+      "impacts_top3": [
+        "combine -M MultiDimFit ws.root -m 125 --algo impact --redefineSignalPOIs r --rMin -5 --rMax 10 --robustFit 1 --cminDefaultMinimizerStrategy 0 --cminDefaultMinimizerTolerance 1e-4 -P jer_res -n .imp_jer_res",
+        "combine -M MultiDimFit ws.root -m 125 --algo impact --redefineSignalPOIs r --rMin -5 --rMax 10 --robustFit 1 --cminDefaultMinimizerStrategy 0 --cminDefaultMinimizerTolerance 1e-4 -P sf_bkg4 -n .imp_sf_bkg4",
+        "combine -M MultiDimFit ws.root -m 125 --algo impact --redefineSignalPOIs r --rMin -5 --rMax 10 --robustFit 1 --cminDefaultMinimizerStrategy 0 --cminDefaultMinimizerTolerance 1e-4 -P sf_bkg3 -n .imp_sf_bkg3"
+      ]
+    }
+  },
+  "reference": {
+    "fit": {
+      "r_min": -5.0,
+      "r_max": 10.0,
+      "r_hat": 0.6093528912265789,
+      "r_hesse_err": 0.27330273591673254,
+      "r_asym_lo_68cl": -0.2647867851547144,
+      "r_asym_hi_68cl": 0.2821422443032471,
+      "nll_delta_from_prefit": -19.833548217222628,
+      "edm": 2.1398714779514985e-07,
+      "status": 0,
+      "cov_qual": 3,
+      "top_correlated_nuisances": [
+        {
+          "name": "jer_res",
+          "val": 0.07275399866174845,
+          "err": 0.19071837212208856,
+          "corr_r": 0.3016611970514251
+        },
+        {
+          "name": "sf_bkg4",
+          "val": 1.0099671076658776,
+          "err": 0.10744349144888282,
+          "corr_r": 0.23593200175111753
+        },
+        {
+          "name": "sf_bkg3",
+          "val": 1.0291080695172632,
+          "err": 0.10791835693060359,
+          "corr_r": 0.22666215472317763
+        },
+        {
+          "name": "sf_bkg1",
+          "val": 0.9222507516268821,
+          "err": 0.1109068558122529,
+          "corr_r": 0.1575498493272805
+        },
+        {
+          "name": "met_uncl",
+          "val": -0.18607453934226043,
+          "err": 0.6185561220287452,
+          "corr_r": 0.1475401714760025
+        }
+      ]
+    },
+    "multidim_singles": {
+      "r_min": -5.0,
+      "r_max": 10.0,
+      "minos_68cl": {
+        "best_fit": 0.6093337535858154,
+        "lo_68": 0.3445500135421753,
+        "hi_68": 0.8914901614189148,
+        "err_lo": 0.2647837400436401,
+        "err_hi": 0.2821564078330994
+      },
+      "robust_fit_68cl": {
+        "best_fit": 0.6093337535858154,
+        "lo_68": 0.34464359283447266,
+        "hi_68": 0.8904895186424255,
+        "err_lo": 0.2646901607513428,
+        "err_hi": 0.2811557650566101
+      }
+    },
+    "asymptotic_limits": {
+      "observed": 1.0884522621997341,
+      "expected": {
+        "exp-2": 0.2730351984500885,
+        "exp-1": 0.3660852611064911,
+        "exp0": 0.5146026611328125,
+        "exp+1": 0.7319006323814392,
+        "exp+2": 1.004526138305664
+      }
+    },
+    "significance": {
+      "observed_z": 2.3456740125541113,
+      "expected_z": 3.8840109939023733,
+      "expect_signal": 1.0
+    },
+    "multidim_grid": {
+      "r_min": 0.0,
+      "r_max": 2.0,
+      "points": 10,
+      "align_edges": true,
+      "best_fit_r": 0.6093551516532898,
+      "scan": [
+        { "r": 0.0, "delta_nll": 2.751093626022339 },
+        { "r": 0.2222222222222222, "delta_nll": 1.0804200172424316 },
+        { "r": 0.4444444444444444, "delta_nll": 0.18840375542640686 },
+        { "r": 0.6666666666666666, "delta_nll": 0.021688668057322502 },
+        { "r": 0.8888888888888888, "delta_nll": 0.48847684264183044 },
+        { "r": 1.1111111111111112, "delta_nll": 1.4863795042037964 },
+        { "r": 1.3333333333333333, "delta_nll": 2.9194278717041016 },
+        { "r": 1.5555555555555556, "delta_nll": 4.703556537628174 },
+        { "r": 1.7777777777777777, "delta_nll": 6.767236232757568 },
+        { "r": 2.0, "delta_nll": 9.050661087036133 }
+      ]
+    },
+    "impacts_top3_robust68": [
+      {
+        "name": "jer_res",
+        "nuis_fit": [ -0.11596943438053131, 0.07274902611970901, 0.26329678297042847 ],
+        "r_fit": [ 0.5277427434921265, 0.6093407273292542, 0.6916286945343018 ],
+        "impact_r": 0.0822879672050476
+      },
+      {
+        "name": "sf_bkg4",
+        "nuis_fit": [ 0.9065006971359253, 1.0099527835845947, 1.1219067573547363 ],
+        "r_fit": [ 0.5476043224334717, 0.6093337535858154, 0.6754041314125061 ],
+        "impact_r": 0.06607037782669067
+      },
+      {
+        "name": "sf_bkg3",
+        "nuis_fit": [ 0.92513507604599, 1.029091238975525, 1.1427046060562134 ],
+        "r_fit": [ 0.5504680275917053, 0.6093337535858154, 0.6729320287704468 ],
+        "impact_r": 0.06359827518463135
+      }
+    ]
+  },
+  "tolerances": {
+    "fit_r_hat_rel": 2e-4,
+    "fit_r_hat_abs": 1e-4,
+    "fit_r_hesse_err_rel": 2e-3,
+    "fit_r_hesse_err_abs": 5e-4,
+    "fit_nll_delta_rel": 1e-5,
+    "fit_nll_delta_abs": 1e-4,
+    "nuis_val_rel": 2e-3,
+    "nuis_val_abs": 5e-4,
+    "nuis_err_rel": 1e-2,
+    "nuis_err_abs": 2e-3,
+    "singles_best_rel": 1e-4,
+    "singles_best_abs": 5e-5,
+    "singles_err_rel": 2e-3,
+    "singles_err_abs": 5e-4,
+    "limits_rel": 2e-4,
+    "limits_abs": 1e-4,
+    "sig_rel": 1e-5,
+    "sig_abs": 1e-5,
+    "grid_dnll_rel": 1e-4,
+    "grid_dnll_abs": 5e-5,
+    "impact_nuis_rel": 3e-3,
+    "impact_nuis_abs": 1e-3,
+    "impact_r_endpoint_rel": 1e-3,
+    "impact_r_endpoint_abs": 5e-4,
+    "impact_r_shift_rel": 6e-3,
+    "impact_r_shift_abs": 5e-4
+  },
+  "observed_deltas_v1_2_2": {
+    "fit_r_hat_vs_fd_rel": 2.785e-5,
+    "fit_r_hat_vs_mdf_rel": 3.558e-6,
+    "fit_r_hesse_err_rel": 4.822e-4,
+    "fit_nll_delta_rel": 3.737e-8,
+    "singles_robust_err_lo_rel": 3.798e-4,
+    "singles_robust_err_hi_rel": 6.074e-4,
+    "limits_observed_rel": 1.621e-6,
+    "limits_expected_max_rel": 2.792e-5,
+    "significance_observed_rel": 8.640e-8,
+    "significance_expected_rel": 7.843e-8,
+    "grid_delta_nll_max_abs": 1.162e-6,
+    "grid_delta_nll_max_rel": 1.050e-5,
+    "impacts_top3_shift_max_abs": 1.624e-4
+  }
+}
