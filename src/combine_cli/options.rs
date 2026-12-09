@@ -230,6 +230,8 @@ pub(super) struct Options {
     pub(super) save_predictions_per_toy: bool,
     pub(super) init_from_bonly: bool,
     pub(super) robust_hesse: bool,
+    pub(super) robust_hesse_save: Option<PathBuf>,
+    pub(super) robust_hesse_load: Option<PathBuf>,
     /// `--robustFit 1`: Combine looks for the ends of r's interval itself, and at another rise of the likelihood
     /// than Minos (`r_interval`).
     pub(super) robust_fit: bool,
@@ -1189,6 +1191,14 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                 );
             }
             "--robustHesse" => o.robust_hesse = truth(name, &val(&mut i)?)?,
+            "--robustHesseSave" => {
+                o.robust_hesse = true;
+                o.robust_hesse_save = Some(PathBuf::from(val(&mut i)?));
+            }
+            "--robustHesseLoad" => {
+                o.robust_hesse = true;
+                o.robust_hesse_load = Some(PathBuf::from(val(&mut i)?));
+            }
             "--robustFit" => o.robust_fit = truth(name, &val(&mut i)?)?,
             "--cminDefaultMinimizerType" => {
                 minimizer = val(&mut i)?;

@@ -608,8 +608,17 @@ fn fit_diagnostics_skip_b(
         (None, None, None)
     } else {
         let mut fs = fit(model, &[], None, &combine_warn_log)?;
-        if fd_opts.robust_hesse {
-            crate::robust_hesse::apply(model, &mut fs, &combine_warn_log);
+        if let Some(load_path) = &o.robust_hesse_load {
+            let loaded = crate::robust_hesse::load_robust_hesse_json(load_path)?;
+            loaded.apply_to_fit(&mut fs)?;
+        } else if fd_opts.robust_hesse {
+            if let Some(save_path) = &o.robust_hesse_save {
+                let captured =
+                    crate::robust_hesse::apply_and_capture(model, &mut fs, &combine_warn_log)?;
+                crate::robust_hesse::save_robust_hesse_json(&captured, save_path)?;
+            } else {
+                crate::robust_hesse::apply(model, &mut fs, &combine_warn_log);
+            }
         }
         let cov = diagnostics::full_covariance(model, &fs) * fd_opts.cov_scale;
         let mut fs_extras = extras;
@@ -1140,6 +1149,60 @@ pub(super) fn fit_diagnostics(
     };
     let mut diag = if o.skip_b {
         fit_diagnostics_skip_b(&m, o, &fd_opts)?
+    } else if o.robust_hesse_save.is_some() || o.robust_hesse_load.is_some() {
+        // When --robustHesseSave / --robustHesseLoad is active, apply load/save on fit_s directly
+        // while keeping normal fit_b and prefit yields identical.
+        let mut opts_no_rh = fd_opts.clone();
+        opts_no_rh.robust_hesse = false;
+        let mut d = diagnostics::fit_diagnostics_options(&m, &opts_no_rh, &combine_warn_log)?;
+        if let Some(fs) = d.fit_s.as_mut() {
+            if let Some(load_path) = &o.robust_hesse_load {
+                let loaded = crate::robust_hesse::load_robust_hesse_json(load_path)?;
+                loaded.apply_to_fit(&mut fs.result)?;
+            } else if let Some(save_path) = &o.robust_hesse_save {
+                let captured = crate::robust_hesse::apply_and_capture(
+                    &m,
+                    &mut fs.result,
+                    &combine_warn_log,
+                )?;
+                crate::robust_hesse::save_robust_hesse_json(&captured, save_path)?;
+            }
+            let cov = diagnostics::full_covariance(&m, &fs.result) * fd_opts.cov_scale;
+            let extras = YieldExtras {
+                norms: fd_opts.save_normalizations,
+                process_covariances: true,
+                toy_predictions: fd_opts.save_predictions_per_toy,
+                allow_nan_covariance: fd_opts.toys == 0,
+            };
+            let detail = diagnostics::yields_detailed(
+                &m,
+                &fs.result.point,
+                &cov,
+                fd_opts.toys,
+                fd_opts.seed,
+                false,
+                fd_opts.cov_scale,
+                extras,
+            )?;
+            fs.yields = detail.yields;
+            d.norm_fit_s = fd_opts.save_normalizations.then_some(detail.norms);
+            if let Some(tp) = d.predictions_per_toy.as_mut() {
+                tp.fit_s = Some(detail.toy_predictions);
+            }
+        }
+        CliDiagnostics {
+            bins: d.bins,
+            masked_bins: d.masked_bins,
+            prefit: d.prefit,
+            fit_b: Some(d.fit_b),
+            fit_s: d.fit_s,
+            r_err_95_lo: d.r_err_95_lo,
+            r_err_95_hi: d.r_err_95_hi,
+            norm_prefit: d.norm_prefit,
+            norm_fit_b: d.norm_fit_b,
+            norm_fit_s: d.norm_fit_s,
+            predictions_per_toy: d.predictions_per_toy,
+        }
     } else {
         let d = diagnostics::fit_diagnostics_options(&m, &fd_opts, &combine_warn_log)?;
         CliDiagnostics {

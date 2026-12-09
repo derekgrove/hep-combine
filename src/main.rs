@@ -282,7 +282,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "diagnostics",
-        synopsis: "<card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--r-min R]\n                              [--toys N] [--seed S] [--groups groups.toml] [--skip-sb] [--robust-hesse]\n                              [--freeze SEL] [--freeze-groups GRP] [--do95] [--init-from-bonly] [--save-norms] [--no-plots]",
+        synopsis: "<card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--r-min R]\n                              [--toys N] [--seed S] [--groups groups.toml] [--skip-sb] [--robust-hesse] [--profile-nuisances]\n                              [--freeze SEL] [--freeze-groups GRP] [--do95] [--init-from-bonly] [--save-norms] [--no-plots]",
         options: &[
             ("--mass", true),
             ("--model", true),
@@ -298,6 +298,7 @@ const COMMANDS: &[CommandSpec] = &[
             ("--groups", true),
             ("--skip-sb", false),
             ("--robust-hesse", false),
+            ("--profile-nuisances", false),
             ("--freeze", true),
             ("--freeze-groups", true),
             ("--do95", false),
@@ -312,7 +313,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "impacts",
-        synopsis: "<card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC]\n                              [--r-min 0] [--expected [--expect-signal 1]] [--top 30]",
+        synopsis: "<card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC]\n                              [--poi P1[,P2,...]] [--approx profile|hesse|robust] [--r-min 0] [--expected [--expect-signal 1]] [--top 30]",
         options: &[
             ("--mass", true),
             ("--model", true),
@@ -322,6 +323,8 @@ const COMMANDS: &[CommandSpec] = &[
             ("--unfold-pois", true),
             ("--mask", true),
             ("--out", true),
+            ("--poi", true),
+            ("--approx", true),
             ("--r-min", true),
             ("--expected", false),
             ("--expect-signal", true),
@@ -396,9 +399,11 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "pulls",
-        synopsis: "<card> [--pull-def relDiffAsymErrs|diffPullAsym|unconstPullAsym|compatAsym]\n                              [--sort abs_pull|constraint|impact|name] [--format text|markdown|latex|json] [--top N] [--mass M]",
+        synopsis: "<card> [--pull-def relDiffAsymErrs|diffPullAsym|unconstPullAsym|compatAsym] [--combine-bug-compat] [--profile-nuisances]\n                              [--sort abs_pull|constraint|impact|name] [--format text|markdown|latex|json] [--top N] [--mass M]",
         options: &[
             ("--pull-def", true),
+            ("--combine-bug-compat", false),
+            ("--profile-nuisances", false),
             ("--sort", true),
             ("--format", true),
             ("--top", true),
@@ -2259,7 +2264,13 @@ fn diagnostics(args: &Args) -> Result<u8, String> {
         save_predictions_per_toy: false,
         init_from_bonly: args.flag("--init-from-bonly"),
     };
-    let diag = hep_combine::diagnostics::fit_diagnostics_options(&model, &opts, &hep_combine::print)?;
+    let profile_opts = hep_combine::diagnostics::ProfileDiagnosticsOptions {
+        base: opts,
+        profile_nuisances: args.flag("--profile-nuisances"),
+        ..hep_combine::diagnostics::ProfileDiagnosticsOptions::default()
+    };
+    let diag =
+        hep_combine::diagnostics::fit_diagnostics_profiled(&model, &profile_opts, &hep_combine::print)?;
     if let (Some(fs), Some(lo68), Some(hi68)) = (&diag.fit_s, diag.r_err_68_lo, diag.r_err_68_hi) {
         let r_hat = fs.result.point[model.primary_poi()];
         if let (Some(lo95), Some(hi95)) = (diag.r_err_95_lo, diag.r_err_95_hi) {
@@ -2345,15 +2356,81 @@ fn impacts(args: &Args) -> Result<u8, String> {
     } else {
         None
     };
-    let imp = hep_combine::impacts::impacts(
-        &model,
-        args.number("--r-min", 0.0)?,
-        &[],
-        expect_signal,
-        &hep_combine::print,
-    )?;
+    let approx = match args.get("--approx") {
+        None => hep_combine::impacts::ImpactApprox::Profile,
+        Some(raw) => hep_combine::impacts::ImpactApprox::parse(raw)?,
+    };
+    let poi_list: Vec<String> = match args.get("--poi") {
+        None => Vec::new(),
+        Some(raw) => raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect(),
+    };
     let json_path = out.join("impacts.json");
-    write_json(&json_path, &imp.to_json())?;
+    if poi_list.len() > 1 {
+        let multi = hep_combine::impacts::impacts_multi_poi(
+            &model,
+            &poi_list,
+            &[],
+            expect_signal,
+            approx,
+            &hep_combine::print,
+        )?;
+        write_json(&json_path, &multi.to_json())?;
+        #[cfg(feature = "plots")]
+        {
+            let top = args.number("--top", 30)?;
+            let mut written = vec![json_path.display().to_string()];
+            for imp in &multi.pois {
+                let plot = out.join(format!("impacts_{}.{ext}", imp.poi));
+                hep_combine::plots::impacts_plot(imp, &plot, top)?;
+                written.push(plot.display().to_string());
+            }
+            println!("wrote {}", written.join(", "));
+        }
+        #[cfg(not(feature = "plots"))]
+        {
+            println!(
+                "wrote {} (built without the plots feature: no plot)",
+                json_path.display()
+            );
+        }
+        return Ok(0);
+    }
+    let imp = if poi_list.is_empty() && approx == hep_combine::impacts::ImpactApprox::Profile {
+        hep_combine::impacts::impacts(
+            &model,
+            args.number("--r-min", 0.0)?,
+            &[],
+            expect_signal,
+            &hep_combine::print,
+        )?
+    } else {
+        let poi_name = poi_list
+            .first()
+            .map(String::as_str)
+            .unwrap_or(model.poi.as_str());
+        let r_min_override = if args.get("--r-min").is_some() {
+            Some(args.number("--r-min", 0.0)?)
+        } else if poi_list.is_empty() {
+            Some(0.0)
+        } else {
+            None
+        };
+        hep_combine::impacts::impacts_for_poi(
+            &model,
+            poi_name,
+            r_min_override,
+            &[],
+            expect_signal,
+            approx,
+            &hep_combine::print,
+        )?
+    };
+    write_json(&json_path, &imp.to_json_with_method(approx))?;
     let plot = out.join(format!("impacts.{ext}"));
     #[cfg(feature = "plots")]
     {
@@ -2509,10 +2586,23 @@ fn pulls_cmd(args: &Args) -> Result<u8, String> {
         None => None,
         Some(v) => Some(v.parse().map_err(|_| format!("--top: not a valid value: {v}"))?),
     };
+    let convention = if args.flag("--combine-bug-compat") {
+        hep_combine::pulls::PullConvention::CombineBugCompat
+    } else {
+        hep_combine::pulls::PullConvention::Exact
+    };
     let (_, mut model) = hep_combine::load(args.card(), args.mass(), &hep_combine::quiet)?;
     apply_native_physics_and_masks_with_log(&mut model, args, &hep_combine::quiet)?;
-    let diag = hep_combine::diagnostics::fit_diagnostics(&model, 0, 1, false, &hep_combine::quiet)?;
-    let mut table = hep_combine::pulls::PullTable::from_diagnostics(&model, &diag, pull_def);
+    let profile_opts = hep_combine::diagnostics::ProfileDiagnosticsOptions {
+        base: hep_combine::diagnostics::FitDiagnosticsOptions::default(),
+        profile_nuisances: args.flag("--profile-nuisances"),
+        ..hep_combine::diagnostics::ProfileDiagnosticsOptions::default()
+    };
+    let diag =
+        hep_combine::diagnostics::fit_diagnostics_profiled(&model, &profile_opts, &hep_combine::quiet)?;
+    let mut table = hep_combine::pulls::PullTable::from_diagnostics_with_convention(
+        &model, &diag, pull_def, convention,
+    );
     table.sort_by(sort);
     match fmt {
         "text" => println!("{}", table.format_text(top)),

@@ -464,16 +464,20 @@ fn phys04_phys05_phys06_phys11_phys14_phys15_physics_model_correctness() {
         s_eft.notes
     );
 
-    // PHYS-05: `BRU=1` fails closed on cVcF, K2, and STXStoSMEFTModel
+    // PHYS-05 (Wave 4): `BRU=1` now succeeds on cVcF, K2, and STXStoSMEFTModel, adding the YR4
+    // partial-width nuisances into both numerator partial widths and total width.
     for (model_name, extra) in [
         ("cVcF", vec!["BRU=1".to_string()]),
         ("K2", vec!["BRU=1".to_string()]),
         ("STXStoSMEFTModel", vec!["preset=illustrative".into(), "BRU=1".into()]),
     ] {
         let mut m = model_from_card(HIGGS_CARD);
-        let err = apply_physics_model(&mut m, &PhysicsModelSpec::new(model_name, extra))
-            .expect_err(&format!("{model_name} with BRU=1 must error"));
-        assert!(err.contains("BRU=1"), "got: {err}");
+        apply_physics_model(&mut m, &PhysicsModelSpec::new(model_name, extra))
+            .unwrap_or_else(|e| panic!("{model_name} with BRU=1 must succeed in Wave 4: {e}"));
+        assert!(
+            m.names.iter().any(|n| n.starts_with("HiggsDecayWidthTHU_")),
+            "{model_name} with BRU=1 must add YR4 partial-width nuisances"
+        );
     }
     // Omitting BRU emits a warning note on cVcF / K2
     let mut m_warn = model_from_card(HIGGS_CARD);
@@ -484,14 +488,21 @@ fn phys04_phys05_phys06_phys11_phys14_phys15_physics_model_correctness() {
         s_warn.notes
     );
 
-    // PHYS-06: DELETE `HiggsWidth:higgswidth`, KEEP `HiggsCouplings:c5`, `c7`, `c7inv`!
-    let mut m_hw = model_from_card(HIGGS_CARD);
-    let err_hw = apply_physics_model(
-        &mut m_hw,
-        &PhysicsModelSpec::new("HiggsAnalysis.CombinedLimit.HiggsWidth:higgswidth", vec![]),
-    )
-    .expect_err("HiggsWidth:higgswidth alias must be removed");
-    assert!(err_hw.contains("unknown physics model"), "got: {err_hw}");
+    // PHYS-06 / PHYS-27 (Wave 4): `HiggsWidth:higgswidth` is now implemented as the real Combine
+    // on-shell + off-shell HiggsWidth model (not a broken cVcF alias!), and `c5`/`c7`/`c7inv` stay valid.
+    {
+        let mut m_hw = model_from_card(HIGGS_CARD);
+        let s_hw = apply_physics_model(
+            &mut m_hw,
+            &PhysicsModelSpec::new("HiggsAnalysis.CombinedLimit.HiggsWidth:higgswidth", vec![]),
+        )
+        .expect("Wave 4 real HiggsWidth:higgswidth must succeed");
+        assert!(
+            s_hw.pois.iter().any(|p| p == "CMS_zz4l_GGsm"),
+            "real HiggsWidth must define CMS_zz4l_GGsm POI, got: {:?}",
+            s_hw.pois
+        );
+    }
 
     for alias in ["HiggsCouplings:c5", "HiggsCouplings:c7", "HiggsCouplings:c7inv"] {
         let mut m = model_from_card(HIGGS_CARD);
@@ -597,10 +608,10 @@ fn phys08_phys18_phys20_phys22_phys24_mass_guards_provenance_and_parsing() {
         &PhysicsModelSpec::new("cVcF", vec!["BRU=0".into()]).with_mass(125.38),
     )
     .unwrap();
-    // PHYS-20: extrapolated mass > 125.09 emits warning note
+    // PHYS-08 (Wave 4): [120.0, 130.0] GeV is covered by real YR4 splines (no extrapolation warning at 125.38).
     assert!(
-        s12538.notes.iter().any(|n| n.contains("extrapolated")),
-        "expected extrapolated mass warning: {:?}",
+        !s12538.notes.iter().any(|n| n.contains("extrapolated")),
+        "125.38 GeV is inside YR4 [120, 130] spline domain: {:?}",
         s12538.notes
     );
     let mut p = m125.initial.clone();
@@ -611,14 +622,14 @@ fn phys08_phys18_phys20_phys22_phys24_mass_guards_provenance_and_parsing() {
         "125.38 GeV mass must propagate via PhysicsModelSpec::with_mass"
     );
 
-    for bad_m in [120.0, 124.5, 126.0, 130.0] {
+    for bad_m in [119.0, 119.9, 130.1, 135.0] {
         let mut m = model_from_card(HIGGS_CARD);
         let err = apply_physics_model(
             &mut m,
             &PhysicsModelSpec::new("cVcF", vec!["BRU=0".into()]).with_mass(bad_m),
         )
-        .expect_err(&format!("mass {bad_m} outside [125.00, 125.38] must error"));
-        assert!(err.contains("125.00") && err.contains("125.38"), "got: {err}");
+        .expect_err(&format!("mass {bad_m} outside [120.0, 130.0] must error"));
+        assert!(err.contains("120") && err.contains("130"), "got: {err}");
     }
 
     // PHYS-20: 13p6TeV warns; unsupported energy errors

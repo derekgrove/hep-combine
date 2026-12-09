@@ -1438,8 +1438,8 @@ fn wave1a_wiring_phys08_phys13_toy05_ws10() {
         "explicit -m 125.38 must change cVcF couplings vs -m 125.00: kv=({kv_12500}, {kv_12538}), kf=({kf_12500}, {kf_12538})"
     );
 
-    // Explicit out-of-range `-m 130` must error cleanly
-    let (_, err_m130) = run_err(
+    // Explicit out-of-range `-m 135` (outside YR4 [120, 130] GeV) must error cleanly
+    let (_, err_m135) = run_err(
         &dir,
         &[
             "combine",
@@ -1447,7 +1447,7 @@ fn wave1a_wiring_phys08_phys13_toy05_ws10() {
             "MultiDimFit",
             higgs_s,
             "-m",
-            "130",
+            "135",
             "--physicsModel",
             "cVcF",
             "--PO",
@@ -1456,7 +1456,7 @@ fn wave1a_wiring_phys08_phys13_toy05_ws10() {
             "none",
         ],
     );
-    assert!(err_m130.contains("130") || err_m130.contains("mass"), "{err_m130}");
+    assert!(err_m135.contains("135") || err_m135.contains("mass"), "{err_m135}");
 
     // --- PHYS-13: pyhf JSON import warnings printed to stderr ---
     let pyhf_json = r#"{

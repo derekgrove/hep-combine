@@ -1143,11 +1143,11 @@ fn phys08_native_cli_propagates_explicit_mass_to_physics_model() {
         "explicit --mass 125.38 must change kappa_V vs 125.0 ({v125} vs {v12538})"
     );
 
-    // 3. Explicit out-of-range `--mass 130` must error cleanly!
-    let (c3, _, e3) = run_cli(&dir.0, &["fit", card_s, "--model", "cVcF", "--mass", "130"]);
-    assert_ne!(c3, 0, "--mass 130 must fail for cVcF");
+    // 3. Explicit out-of-range `--mass 135` (outside YR4 [120, 130] GeV) must error cleanly!
+    let (c3, _, e3) = run_cli(&dir.0, &["fit", card_s, "--model", "cVcF", "--mass", "135"]);
+    assert_ne!(c3, 0, "--mass 135 must fail for cVcF");
     assert!(
-        e3.contains("125") || e3.contains("mass"),
+        e3.contains("135") || e3.contains("mass"),
         "expected mass range error, got: {e3}"
     );
 }

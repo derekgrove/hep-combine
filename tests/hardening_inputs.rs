@@ -1089,14 +1089,23 @@ rate 10 10 10 10 20
     )
     .unwrap();
 
-    // Dead MH POI warning emitted in notes!
+    // Wave 4 (PHYS-08): MH now genuinely drives smooth YR4 BR splines inside kappa_H2,
+    // so dNLL/dMH is non-zero (no longer dead!) when kappa_W != kappa_Z.
     assert!(
-        summary
+        !summary
             .notes
             .iter()
-            .any(|n| n.contains("WARNING") && n.contains("MH") && n.contains("dNLL/dMH == 0")),
-        "expected dead MH warning in summary.notes, got: {:?}",
+            .any(|n| n.contains("dNLL/dMH == 0")),
+        "MH is now active via YR4 BR splines, unexpected dead-MH note: {:?}",
         summary.notes
+    );
+    let mut p_mh = m.initial.clone();
+    p_mh[m.index("kappa_Z")] = 1.4;
+    let (_, g_mh) = m.nll_and_grad(&p_mh);
+    assert!(
+        g_mh[m.index("MH")].abs() > 1e-4,
+        "expected non-zero analytic dNLL/dMH from YR4 BR splines, got {}",
+        g_mh[m.index("MH")]
     );
 
     // VH uses r_vh = 0.642 (sigma_ZH / sigma_WH), NOT VBF's 0.364!

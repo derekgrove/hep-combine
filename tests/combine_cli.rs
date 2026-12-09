@@ -546,11 +546,11 @@ fn goodness_of_fit_on_data_and_toys() {
 #[test]
 fn refusals_stop_before_any_file() {
     // Wave 2 lifted the legacy Wave 1 refusals on negative `--rMin`/`--setParameterRanges`,
-    // `-M HybridNew`, and `-M MultiDimFit --algo cross`; Wave 4 lifted `--algo KS` and semantic
-    // `--X-rtd OPTIMIZE_BOUNDS=0` / `UNBOUND_GAUSSIANS=1` (exercised in `tests/wave4_cli.rs`).
-    let cases: [(&[&str], &str, &str); 29] = [
+    // `-M HybridNew`, and `-M MultiDimFit --algo cross`; Wave 4 lifted `--algo KS`, semantic
+    // `--X-rtd OPTIMIZE_BOUNDS=0` / `UNBOUND_GAUSSIANS=1`, `-M AsymptoticLimits -t N`, and
+    // `-M FitDiagnostics -t -1 --toysFrequentist`.
+    let cases: [(&[&str], &str, &str); 27] = [
         (&["-M", "AsymptoticLimits", "--frobnicate"], "counting.txt", "--frobnicate: not supported"),
-        (&["-M", "AsymptoticLimits", "-t", "5"], "counting.txt", "AsymptoticLimits with -t 5: not supported yet"),
         (&["-M", "AsymptoticLimits", "--rule", "CLsplusb"], "counting.txt", "CLsplusb"),
         (&["-M", "MultiDimFit", "--algo", "singles", "--setParameterRanges", "r=1,20"], "counting.txt", "a range of r from above 0 (1 to 20): not supported yet, but for the grid of MultiDimFit"),
         (&["-M", "MultiDimFit", "--algo", "singles", "--rMin", "1"], "counting.txt", "a range of r from above 0 (1 to 20): not supported yet, but for the grid of MultiDimFit"),
@@ -559,7 +559,6 @@ fn refusals_stop_before_any_file() {
         (&["-M", "Significance", "--rMax", "inf"], "counting.txt", "--rMax inf: not a number"),
         (&["-M", "Significance", "--setParameterRanges", "nope=0,1"], "counting.txt", "--setParameterRanges: no parameter nope"),
         (&["-M", "Significance", "--setParameterRanges", "lumi=2,1"], "counting.txt", "--setParameterRanges lumi=2,1: not a range"),
-        (&["-M", "FitDiagnostics", "-t", "-1", "--toysFrequentist"], "counting.txt", "FitDiagnostics with -t -1 --toysFrequentist: not supported yet"),
         (&["-M", "AsymptoticLimits", "-t", "-1", "--toysFrequentist", "--run", "blind"], "counting.txt", "--run blind or --noFitAsimov with -t -1 --toysFrequentist: not supported yet"),
         (&["-M", "AsymptoticLimits", "--run", "blind", "--setParameters", "lumi=1"], "counting.txt", "--run blind or --noFitAsimov with --setParameters lumi: not supported yet"),
         (&["-M", "MultiDimFit", "--algo", "singles", "--setParameters", "r=1", "--freezeParameters", "r"], "counting.txt", "MultiDimFit with --freezeParameters r: not supported yet"),
