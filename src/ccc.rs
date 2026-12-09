@@ -19,7 +19,8 @@ use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::datacard::matches as glob_matches;
-use crate::fit::{fit_with, FitResult};
+use crate::fit::{fit_with, minimize, FitResult, Metric};
+use crate::likelihood::should_retry_from_best;
 use crate::model::{Model, YieldScale};
 use crate::multidim::chi2_pvalue;
 use crate::roots::brentq;
@@ -251,10 +252,10 @@ impl ChannelMatcher {
 fn profile_param_interval(
     model: &Model,
     best: &FitResult,
+    metric: Option<&Metric>,
     param_name: &str,
     param_idx: usize,
     rise: f64,
-    tolerance: f64,
 ) -> ((f64, bool), (f64, bool)) {
     let x0 = best.point[param_idx];
     let (lo_bound, hi_bound) = model.bounds[param_idx];
@@ -267,10 +268,10 @@ fn profile_param_interval(
         .unwrap_or(0.5);
 
     let lo = find_one_sided_crossing(
-        model, best, param_name, x0, sigma, -1.0, rise, lo_bound, hi_bound, tolerance,
+        model, best, metric, param_name, x0, sigma, -1.0, rise, lo_bound, hi_bound,
     );
     let hi = find_one_sided_crossing(
-        model, best, param_name, x0, sigma, 1.0, rise, lo_bound, hi_bound, tolerance,
+        model, best, metric, param_name, x0, sigma, 1.0, rise, lo_bound, hi_bound,
     );
     (lo, hi)
 }
@@ -279,6 +280,7 @@ fn profile_param_interval(
 fn find_one_sided_crossing(
     model: &Model,
     best: &FitResult,
+    metric: Option<&Metric>,
     param_name: &str,
     x0: f64,
     sigma: f64,
@@ -286,7 +288,6 @@ fn find_one_sided_crossing(
     rise: f64,
     lo_bound: f64,
     hi_bound: f64,
-    tolerance: f64,
 ) -> (f64, bool) {
     if direction < 0.0 && x0 <= lo_bound + 1e-12 {
         return (0.0, true);
@@ -296,12 +297,15 @@ fn find_one_sided_crossing(
     }
 
     let min_nll = best.nll;
-    let mut cache: Vec<(f64, Vec<f64>)> = vec![(x0, best.point.clone())];
+    let mut cache: Vec<(f64, f64, Vec<f64>)> = vec![(x0, min_nll, best.point.clone())];
 
     let mut eval_delta = |val: f64| -> Option<f64> {
+        if let Some(&(_, cached_nll, _)) = cache.iter().find(|(px, _, _)| *px == val) {
+            return Some(cached_nll - min_nll - rise);
+        }
         let mut near_idx = 0usize;
         let mut near_dist = f64::INFINITY;
-        for (i, (px, _)) in cache.iter().enumerate() {
+        for (i, (px, _, _)) in cache.iter().enumerate() {
             let d = (px - val).abs();
             if d < near_dist {
                 near_dist = d;
@@ -309,35 +313,31 @@ fn find_one_sided_crossing(
             }
         }
         let fixed = [(param_name.to_string(), val)];
-        let mut res = match fit_with(
-            model,
-            &fixed,
-            Some(&cache[near_idx].1),
-            tolerance,
-            30,
-            &crate::quiet,
-        ) {
+        let mut res = match minimize(model, &fixed, Some(&cache[near_idx].2), metric) {
             Ok(r) => r,
             Err(_) => return None,
         };
         if near_idx != 0 {
-            if let Ok(alt) = fit_with(
-                model,
-                &fixed,
-                Some(&best.point),
-                tolerance,
-                30,
-                &crate::quiet,
+            let cached_pairs: Vec<(f64, f64)> = cache.iter().map(|&(px, pf, _)| (px, pf)).collect();
+            if should_retry_from_best(
+                val,
+                Some(res.nll),
+                res.converged,
+                x0,
+                min_nll,
+                &cached_pairs,
             ) {
-                if alt.nll.is_finite() && (!res.nll.is_finite() || alt.nll < res.nll) {
-                    res = alt;
+                if let Ok(alt) = minimize(model, &fixed, Some(&best.point), metric) {
+                    if alt.nll.is_finite() && (!res.nll.is_finite() || alt.nll < res.nll) {
+                        res = alt;
+                    }
                 }
             }
         }
         if !res.nll.is_finite() {
             return None;
         }
-        cache.push((val, res.point));
+        cache.push((val, res.nll, res.point));
         Some(res.nll - min_nll - rise)
     };
 
@@ -633,13 +633,14 @@ pub fn channel_compatibility_check(
             .position(|n| n == &orig_poi_name)
             .map(|i| nominal_fit.errors[i])
             .unwrap_or(0.0);
+        let nom_metric = Metric::from_model(&nom_model, &nominal_fit.point, &nom_fixed);
         let ((elo, _), (ehi, _)) = profile_param_interval(
             &nom_model,
             &nominal_fit,
+            nom_metric.as_ref(),
             &orig_poi_name,
             orig_poi_idx,
             PROFILE_RISE_1SIGMA,
-            opts.tolerance,
         );
         (sig, elo, ehi)
     };
@@ -801,17 +802,18 @@ pub fn channel_compatibility_check(
     let chi2 = (2.0 * (nll_nominal - nll_alternate)).max(0.0);
     let n_groups = group_order.len();
 
-    // 4. Parallel per-group asymmetric 1-sigma profile (Minos) intervals.
+    // 4. Parallel per-group asymmetric 1-sigma profile (Minos) intervals with shared curvature metric.
+    let alt_metric = Metric::from_model(&alt_model, &alternate_fit.point, &[]);
     let profile_intervals: Vec<((f64, bool), (f64, bool))> = (0..n_groups)
         .into_par_iter()
         .map(|g_idx| {
             profile_param_interval(
                 &alt_model,
                 &alternate_fit,
+                alt_metric.as_ref(),
                 &group_param_names[g_idx],
                 group_param_indices[g_idx],
                 PROFILE_RISE_1SIGMA,
-                opts.tolerance,
             )
         })
         .collect();

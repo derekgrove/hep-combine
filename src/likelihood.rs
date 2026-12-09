@@ -8,11 +8,13 @@
 //! model-independent interface above all three kernels so statistical inference procedures live
 //! once.
 
+use std::sync::Arc;
+
 use serde::Serialize;
 use statrs::distribution::{ContinuousCDF, Normal};
 
 use crate::discrete::{fit_discrete_with, DiscreteModel, EnvelopeStrategy};
-use crate::fit::{fit, FitResult};
+use crate::fit::{fit, minimize, FitResult, Metric, MinimizeResult};
 use crate::model::{Model, YieldScale};
 use crate::parametric::{
     fit_parametric_with, generate_asimov_parametric, generate_asimov_parametric_at,
@@ -161,6 +163,19 @@ impl ProfileFit {
             label: None,
         }
     }
+
+    /// Wrap a covariance-free [`MinimizeResult`] without computing a Hessian or covariance matrix.
+    pub fn from_minimum(model: &Model, fixed: &[(String, f64)], min: MinimizeResult) -> Self {
+        let nll = min.nll;
+        let point = min.point.clone();
+        let result = min.to_fit_result(model, fixed);
+        Self {
+            nll,
+            point,
+            result,
+            label: None,
+        }
+    }
 }
 
 fn append_fixed(extra_fixed: &[(String, f64)], poi_name: &str, r: f64) -> Vec<(String, f64)> {
@@ -219,6 +234,48 @@ pub trait ProfileableLikelihood: Likelihood + Sized {
     /// [`Model`]s); [`ParametricModel`] and [`DiscreteModel`] override this to `true`.
     fn widen_upper_bound_for_limits(&self) -> bool {
         false
+    }
+
+    /// Build an optional curvature [`Metric`] cached once at the unconstrained best fit for
+    /// Hessian-preconditioned conditional profiling (`PERF-02`). Defaults to `None`.
+    fn build_metric(
+        &self,
+        _best: &ProfileFit,
+        _extra_fixed: &[(String, f64)],
+    ) -> Option<Arc<Metric>> {
+        None
+    }
+
+    /// Covariance-free unconstrained minimization used for secondary multi-start global-minimum
+    /// checks inside [`ProfileCache`], optionally preconditioned by `metric`. Defaults to
+    /// [`Self::fit_free`].
+    fn fit_free_fast(
+        &self,
+        extra_fixed: &[(String, f64)],
+        start: Option<&[f64]>,
+        _metric: Option<&Metric>,
+    ) -> Result<ProfileFit, String> {
+        self.fit_free(extra_fixed, start)
+    }
+
+    /// Minimize the likelihood with parameter `poi_name` fixed at `r` (plus any `extra_fixed`),
+    /// optionally using a cached curvature `metric` built by [`Self::build_metric`]. Defaults to
+    /// [`Self::fit_fixed_poi`].
+    fn fit_fixed_poi_with_metric(
+        &self,
+        poi_name: &str,
+        r: f64,
+        extra_fixed: &[(String, f64)],
+        start: Option<&[f64]>,
+        _metric: Option<&Metric>,
+    ) -> Result<ProfileFit, String> {
+        self.fit_fixed_poi(poi_name, r, extra_fixed, start)
+    }
+
+    /// Optional nominal/post-fit starting point at `poi_name = r` (e.g. post-fit Asimov datasets
+    /// whose global observables sit at the conditional minimum). Defaults to `None`.
+    fn nominal_start_at(&self, _poi_name: &str, _r: f64) -> Option<Vec<f64>> {
+        None
     }
 }
 
@@ -319,6 +376,16 @@ impl ProfileableLikelihood for Model {
         Ok(ProfileFit::from_fit(fit(self, extra_fixed, start, &crate::quiet)?))
     }
 
+    fn fit_free_fast(
+        &self,
+        extra_fixed: &[(String, f64)],
+        start: Option<&[f64]>,
+        metric: Option<&Metric>,
+    ) -> Result<ProfileFit, String> {
+        let min = minimize(self, extra_fixed, start, metric)?;
+        Ok(ProfileFit::from_minimum(self, extra_fixed, min))
+    }
+
     fn fit_fixed_poi(
         &self,
         poi_name: &str,
@@ -327,7 +394,45 @@ impl ProfileableLikelihood for Model {
         start: Option<&[f64]>,
     ) -> Result<ProfileFit, String> {
         let fixed = append_fixed(extra_fixed, poi_name, r);
-        Ok(ProfileFit::from_fit(fit(self, &fixed, start, &crate::quiet)?))
+        let min = minimize(self, &fixed, start, None)?;
+        Ok(ProfileFit::from_minimum(self, &fixed, min))
+    }
+
+    fn fit_fixed_poi_with_metric(
+        &self,
+        poi_name: &str,
+        r: f64,
+        extra_fixed: &[(String, f64)],
+        start: Option<&[f64]>,
+        metric: Option<&Metric>,
+    ) -> Result<ProfileFit, String> {
+        let fixed = append_fixed(extra_fixed, poi_name, r);
+        let min = minimize(self, &fixed, start, metric)?;
+        Ok(ProfileFit::from_minimum(self, &fixed, min))
+    }
+
+    fn build_metric(
+        &self,
+        best: &ProfileFit,
+        extra_fixed: &[(String, f64)],
+    ) -> Option<Arc<Metric>> {
+        Metric::from_model(self, &best.point, extra_fixed).map(Arc::new)
+    }
+
+    fn nominal_start_at(&self, poi_name: &str, r: f64) -> Option<Vec<f64>> {
+        let idx = self.param_index(poi_name)?;
+        let mut p = self.nominal(r);
+        if idx != self.primary_poi() {
+            p[self.primary_poi()] = self.initial[self.primary_poi()];
+            p[idx] = r;
+        }
+        // Only return when global observables actually differ from `initial` (e.g. post-fit Asimov).
+        let differs = p
+            .iter()
+            .zip(&self.initial)
+            .enumerate()
+            .any(|(k, (&a, &b))| k != idx && (a - b).abs() > 1e-12);
+        differs.then_some(p)
     }
 
     fn with_poi_bounds(&self, lower: f64, upper: f64) -> Result<Self, String> {
@@ -346,18 +451,43 @@ impl ProfileableLikelihood for Model {
         if prefit {
             return Ok(crate::stats::asimov_signal(self, mu0));
         }
-        let (asimov, b) = crate::stats::asimov_fitted(self, mu0)?;
+        let fixed = [(self.poi.clone(), mu0)];
+        let b = minimize(self, &fixed, None, None)?;
+        if !b.nll.is_finite() {
+            return Err(format!(
+                "cannot construct Asimov dataset at {} = {}: non-finite NLL",
+                self.poi,
+                g(mu0, 6)
+            ));
+        }
+        let (counts, x) = self.expected(&b.point);
+        let mut gobs = self.gobs.clone();
+        for k in self
+            .constraints
+            .iter()
+            .map(|c| c.index)
+            .chain(self.poisson.iter().copied())
+        {
+            if !self.is_constraint_ignored(k) {
+                gobs[k] = b.point[k].clamp(self.gobs_bounds[k].0, self.gobs_bounds[k].1);
+            }
+        }
+        let asimov = self.with_data(Some(counts), Some(gobs), Some(x));
+        let status = if b.converged {
+            "converged"
+        } else {
+            "did not converge"
+        };
         if mu0 == 0.0 {
             log(&format!(
-                "  Asimov dataset: background-only fit to the data (NLL {:.4}, {})",
-                b.nll, b.message
+                "  Asimov dataset: background-only fit to the data (NLL {:.4}, {status})",
+                b.nll
             ));
         } else {
             log(&format!(
-                "  Asimov dataset (r = {}): conditional fit to the data (NLL {:.4}, {})",
+                "  Asimov dataset (r = {}): conditional fit to the data (NLL {:.4}, {status})",
                 g(mu0, 4),
-                b.nll,
-                b.message
+                b.nll
             ));
         }
         Ok(asimov)
@@ -838,7 +968,7 @@ impl ProfileableLikelihood for DiscreteLikelihood {
 // ============================================================================
 
 fn standard_normal() -> Normal {
-    Normal::new(0.0, 1.0).expect("a valid normal distribution")
+    Normal::standard()
 }
 
 /// $\Phi(x)$, the standard normal CDF.
@@ -1040,13 +1170,123 @@ pub fn bracket_below(
 // 4. Generic Single-POI Memoized Profile Cache (`ProfileCache<B>`)
 // ============================================================================
 
-/// Generic single-POI memoized profile-NLL cache with multi-start best-fit tracking and
-/// monotonic `q(r)` / one-sided `q_tilde(r)` evaluation across any [`ProfileableLikelihood`].
+/// Decide whether a warm-started conditional profile fit at `x` should be double-checked from
+/// the global best fit (`PERF-03`).
 ///
-/// Each newly requested POI value `r` is fitted twice — from the nearest earlier solution and from
-/// the global best fit — keeping the deeper minimum so the profiled curve is independent of
-/// visitation order. Exact repeated evaluations at the same `r` are served directly from the
-/// memoization table.
+/// Triggers a second start from `best` only when:
+/// 1. the first start failed, returned a non-finite NLL, or did not converge cleanly;
+/// 2. `res_nll < best_nll - 1e-6` (found a deeper minimum than the supposed global best fit);
+/// 3. `res_nll` breaks monotonicity moving away from `best_x` compared to cached neighbors;
+/// 4. when bracketed by cached neighbors on both sides, `res_nll` bulges above the linear secant
+///    chord (non-convex bump indicative of a trapped local minimum); or
+/// 5. when extrapolating beyond the farthest cached point on the same side of `best_x`, the NLL
+///    rise jumps far above the local quadratic envelope.
+pub(crate) fn should_retry_from_best(
+    x: f64,
+    res_nll: Option<f64>,
+    converged: bool,
+    best_x: f64,
+    best_nll: f64,
+    cached: &[(f64, f64)],
+) -> bool {
+    let Some(nll) = res_nll else {
+        return true;
+    };
+    if !nll.is_finite() || !converged {
+        return true;
+    }
+    if best_nll.is_finite() && nll < best_nll - 1e-6 {
+        return true;
+    }
+
+    let mut left: Option<(f64, f64)> = None;
+    let mut right: Option<(f64, f64)> = None;
+    let mut consider = |px: f64, pf: f64| {
+        if !px.is_finite() || !pf.is_finite() {
+            return;
+        }
+        if px < x {
+            if left.is_none_or(|(lx, _)| px > lx) {
+                left = Some((px, pf));
+            }
+        } else if px > x && right.is_none_or(|(rx, _)| px < rx) {
+            right = Some((px, pf));
+        }
+    };
+    if best_x.is_finite() && best_nll.is_finite() {
+        consider(best_x, best_nll);
+    }
+    for &(px, pf) in cached {
+        consider(px, pf);
+    }
+
+    if best_x.is_finite() {
+        if x > best_x {
+            if let Some((lx, lf)) = left {
+                if lx >= best_x && nll < lf - 1e-5 {
+                    return true;
+                }
+            }
+            if let Some((_, rf)) = right {
+                if nll > rf + 1e-5 {
+                    return true;
+                }
+            }
+        } else if x < best_x {
+            if let Some((rx, rf)) = right {
+                if rx <= best_x && nll < rf - 1e-5 {
+                    return true;
+                }
+            }
+            if let Some((_, lf)) = left {
+                if nll > lf + 1e-5 {
+                    return true;
+                }
+            }
+        }
+    }
+
+    if let (Some((lx, lf)), Some((rx, rf))) = (left, right) {
+        let span = rx - lx;
+        if span > 0.0 {
+            let t = (x - lx) / span;
+            let secant = lf + (rf - lf) * t;
+            let tol = 1e-4 * (1.0 + (rf - lf).abs());
+            if nll > secant + tol {
+                return true;
+            }
+        }
+    } else if best_x.is_finite() && best_nll.is_finite() {
+        let dnll = nll - best_nll;
+        if x > best_x {
+            if let Some((lx, lf)) = left {
+                if lx > best_x {
+                    let d_prev = lf - best_nll;
+                    let ratio = (x - best_x) / (lx - best_x);
+                    if d_prev > 1e-6 && ratio > 1.0 && dnll > 4.0 * d_prev * ratio * ratio + 0.5 {
+                        return true;
+                    }
+                }
+            }
+        } else if x < best_x {
+            if let Some((rx, rf)) = right {
+                if rx < best_x {
+                    let d_prev = rf - best_nll;
+                    let ratio = (best_x - x) / (best_x - rx);
+                    if d_prev > 1e-6 && ratio > 1.0 && dnll > 4.0 * d_prev * ratio * ratio + 0.5 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// Generic single-POI memoized profile-NLL cache with cached curvature preconditioning (`PERF-02`),
+/// conditional multi-start safety (`PERF-03`), and monotonic `q(r)` / one-sided `q_tilde(r)`
+/// evaluation across any [`ProfileableLikelihood`].
 #[derive(Debug, Clone)]
 pub struct ProfileCache<'a, B: ProfileableLikelihood> {
     backend: &'a B,
@@ -1056,6 +1296,8 @@ pub struct ProfileCache<'a, B: ProfileableLikelihood> {
     best: ProfileFit,
     best_r: f64,
     min_nll: f64,
+    /// Optional cached global-fit curvature metric for Hessian-preconditioned conditional fits.
+    metric: Option<Arc<Metric>>,
     /// Warm-start seed points `(r, full_parameter_vec)` including the global best fit and every
     /// finite fixed-POI evaluation.
     solutions: Vec<(f64, Vec<f64>)>,
@@ -1085,24 +1327,59 @@ impl<'a, B: ProfileableLikelihood> ProfileCache<'a, B> {
             .ok_or_else(|| format!("ProfileCache: unknown POI '{poi_name}'"))?;
         let (lo, hi) = backend.param_bounds()[poi_idx];
 
-        let mut best = backend.fit_free(&extra_fixed, None)?;
-
         let zero_clamped = 0.0_f64.clamp(lo, hi);
         let start0 = backend.with_param_value(backend.param_initial(), poi_name, zero_clamped)?;
-        let alt0 = backend.fit_free(&extra_fixed, Some(&start0))?;
-        if alt0.nll.is_finite() && (!best.nll.is_finite() || alt0.nll < best.nll) {
-            best = alt0;
+
+        // When a post-fit Asimov nominal start exists and has lower value-only NLL than `initial`,
+        // run the primary `fit_free` from it first so `fit_free` converges immediately at the
+        // Asimov minimum; the remaining starts still execute via `fit_free_fast` to preserve
+        // multi-start basin discovery.
+        let mut nom_first = false;
+        let mut best = if let Some(nom) = backend.nominal_start_at(poi_name, zero_clamped) {
+            let nll_nom = backend.nll(&nom);
+            let nll_init = backend.nll(backend.param_initial());
+            if nll_nom.is_finite() && (!nll_init.is_finite() || nll_nom < nll_init) {
+                nom_first = true;
+                backend.fit_free(&extra_fixed, Some(&nom))?
+            } else {
+                backend.fit_free(&extra_fixed, None)?
+            }
+        } else {
+            backend.fit_free(&extra_fixed, None)?
+        };
+
+        let mut metric = backend.build_metric(&best, &extra_fixed);
+
+        let check_alt_start =
+            |start: Option<&[f64]>,
+             best: &mut ProfileFit,
+             metric: &mut Option<Arc<Metric>>|
+             -> Result<(), String> {
+                let alt = backend.fit_free_fast(&extra_fixed, start, metric.as_deref())?;
+                if alt.nll.is_finite() && (!best.nll.is_finite() || alt.nll < best.nll - 1e-7) {
+                    // Promote deeper minimum with full `fit_free` so `best.result.errors` stays valid.
+                    let promoted = backend.fit_free(&extra_fixed, Some(&alt.point))?;
+                    if promoted.nll.is_finite()
+                        && (!best.nll.is_finite() || promoted.nll < best.nll)
+                    {
+                        *best = promoted;
+                        *metric = backend.build_metric(best, &extra_fixed);
+                    }
+                }
+                Ok(())
+            };
+
+        if nom_first {
+            check_alt_start(None, &mut best, &mut metric)?;
         }
+        check_alt_start(Some(&start0), &mut best, &mut metric)?;
 
         if let Some(hr) = hint_r {
             let hr_clamped = hr.clamp(lo, hi);
             if hr_clamped != zero_clamped {
                 let start_h =
                     backend.with_param_value(backend.param_initial(), poi_name, hr_clamped)?;
-                let alt_h = backend.fit_free(&extra_fixed, Some(&start_h))?;
-                if alt_h.nll.is_finite() && (!best.nll.is_finite() || alt_h.nll < best.nll) {
-                    best = alt_h;
-                }
+                check_alt_start(Some(&start_h), &mut best, &mut metric)?;
             }
         }
 
@@ -1117,6 +1394,7 @@ impl<'a, B: ProfileableLikelihood> ProfileCache<'a, B> {
             best,
             best_r,
             min_nll,
+            metric,
             solutions,
             memo: Vec::new(),
         })
@@ -1179,27 +1457,44 @@ impl<'a, B: ProfileableLikelihood> ProfileCache<'a, B> {
 
         let mut best_res = self
             .backend
-            .fit_fixed_poi(
+            .fit_fixed_poi_with_metric(
                 &self.poi_name,
                 r,
                 &self.extra_fixed,
                 Some(&self.solutions[near].1),
+                self.metric.as_deref(),
             )
             .ok();
 
         if (self.solutions[near].0 - self.best_r).abs() > 0.0 {
-            if let Ok(alt) = self.backend.fit_fixed_poi(
-                &self.poi_name,
+            let (first_nll, first_conv) = match &best_res {
+                Some(cur) => (Some(cur.nll), cur.result.converged),
+                None => (None, false),
+            };
+            if should_retry_from_best(
                 r,
-                &self.extra_fixed,
-                Some(&self.best.point),
+                first_nll,
+                first_conv,
+                self.best_r,
+                self.min_nll,
+                &self.memo,
             ) {
-                let take_alt = match &best_res {
-                    None => alt.nll.is_finite(),
-                    Some(cur) => alt.nll.is_finite() && (!cur.nll.is_finite() || alt.nll < cur.nll),
-                };
-                if take_alt {
-                    best_res = Some(alt);
+                if let Ok(alt) = self.backend.fit_fixed_poi_with_metric(
+                    &self.poi_name,
+                    r,
+                    &self.extra_fixed,
+                    Some(&self.best.point),
+                    self.metric.as_deref(),
+                ) {
+                    let take_alt = match &best_res {
+                        None => alt.nll.is_finite(),
+                        Some(cur) => {
+                            alt.nll.is_finite() && (!cur.nll.is_finite() || alt.nll < cur.nll)
+                        }
+                    };
+                    if take_alt {
+                        best_res = Some(alt);
+                    }
                 }
             }
         }
@@ -1745,7 +2040,7 @@ pub fn asymptotic_limits_with_flags<L: ProfileableLikelihood>(
         if mu0 == 0.0 {
             let pa = pa_bkg
                 .as_mut()
-                .expect("background Asimov profile constructed when mu0 == 0");
+                .ok_or_else(|| "internal error: background Asimov profile missing".to_string())?;
             compute_expected_limits(pa, opts, alpha, log)?
         } else {
             let raw_exp = model.generate_asimov_at(mu0, prefit_asimov, log)?;
@@ -1773,7 +2068,7 @@ pub fn asymptotic_limits_with_flags<L: ProfileableLikelihood>(
         }
         let pa = pa_bkg
             .as_mut()
-            .expect("background Asimov profile constructed when compute_observed");
+            .ok_or_else(|| "internal error: background Asimov profile missing".to_string())?;
         Some(compute_observed_limit(
             &mut pd,
             pa,
@@ -1913,7 +2208,7 @@ pub fn single_point_generic<L: ProfileableLikelihood>(
         if mu0 == 0.0 {
             let pa = pa_bkg
                 .as_mut()
-                .expect("background Asimov profile constructed when mu0 == 0");
+                .ok_or_else(|| "internal error: background Asimov profile missing".to_string())?;
             compute_single_point_expected(pa, r, opts)?
         } else {
             let raw_exp = model.generate_asimov_at(mu0, opts.blind, log)?;
@@ -1931,7 +2226,7 @@ pub fn single_point_generic<L: ProfileableLikelihood>(
         let mut pd = ProfileCache::new_with_hint(&data_model, &poi_name, Vec::new(), None)?;
         let pa = pa_bkg
             .as_mut()
-            .expect("background Asimov profile constructed when compute_observed");
+            .ok_or_else(|| "internal error: background Asimov profile missing".to_string())?;
         let (c, pmu, onempb) = cls_at_r(&mut pd, pa, r, opts.qtilde);
         if !c.is_finite() || !pmu.is_finite() || !onempb.is_finite() {
             return Err(format!(
@@ -2007,10 +2302,11 @@ fn interpolate_grid_crossing(
         ));
     }
     if !found_hi {
+        let highest = pairs.last().map(|p| p.0).unwrap_or(f64::NAN);
         return Err(format!(
             "limit_from_grid: cannot find grid point at or below alpha = {} for {label} (highest r = {})",
             g(alpha, 6),
-            g(pairs.last().unwrap().0, 6)
+            g(highest, 6)
         ));
     }
     if (cl_lo - alpha).abs() == 0.0 {

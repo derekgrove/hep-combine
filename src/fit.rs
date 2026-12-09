@@ -107,6 +107,315 @@ pub struct Minimum {
     pub starts: usize,
 }
 
+/// Outcome of a covariance-free NLL minimization ([`minimize`]).
+#[derive(Debug, Clone)]
+pub struct MinimizeResult {
+    /// Every parameter of the model at the minimum, fixed ones included (`Model::names` order).
+    pub point: Vec<f64>,
+    /// The NLL at `point`.
+    pub nll: f64,
+    /// Number of objective/gradient evaluations performed by the minimizer.
+    pub evaluations: usize,
+    /// Whether the minimizer converged cleanly to a finite stationary or boundary-optimal point.
+    pub converged: bool,
+    /// Model parameter indices (`Model::names`) held at an active box bound by their gradient.
+    pub at_bound: Vec<usize>,
+    /// Conditions at the minimum that make Hessian-based errors unreliable (`Model::warnings`).
+    pub warnings: Vec<String>,
+}
+
+impl MinimizeResult {
+    /// Convert this covariance-free minimum into a lightweight [`FitResult`] without computing
+    /// a finite-difference Hessian, eigendecomposition, or covariance matrix.
+    pub fn to_fit_result(&self, model: &Model, fixed: &[(String, f64)]) -> FitResult {
+        let free: Vec<usize> = match resolve_fixed_and_bb(model, fixed) {
+            Ok(resolved) => resolved.free,
+            Err(_) => Vec::new(),
+        };
+        let n = free.len();
+        let names: Vec<String> = free.iter().map(|&i| model.names[i].clone()).collect();
+        let values: Vec<f64> = free
+            .iter()
+            .map(|&i| self.point.get(i).copied().unwrap_or(f64::NAN))
+            .collect();
+        let at_bound: Vec<String> = self
+            .at_bound
+            .iter()
+            .filter_map(|&idx| model.names.get(idx).cloned())
+            .collect();
+        let mut message = if self.converged {
+            "converged".to_string()
+        } else if !self.nll.is_finite() {
+            "NLL is not finite".to_string()
+        } else {
+            "did not converge".to_string()
+        };
+        if !at_bound.is_empty() {
+            message += &format!(" ({} at a bound)", at_bound.join(", "));
+        }
+        FitResult {
+            names,
+            values,
+            errors: vec![f64::NAN; n],
+            covariance: DMatrix::zeros(0, 0),
+            nll: self.nll,
+            edm: if self.converged { 0.0 } else { f64::INFINITY },
+            converged: self.converged,
+            message,
+            seconds: 0.0,
+            eigenvalues: Vec::new(),
+            eigenvectors: DMatrix::zeros(0, 0),
+            warnings: self.warnings.clone(),
+            point: self.point.clone(),
+            at_bound,
+        }
+    }
+}
+
+/// Second-order curvature and covariance diagnostics produced by [`hesse`].
+#[derive(Debug, Clone)]
+pub struct Covariance {
+    /// Free parameter names (excluding fixed and constant parameters).
+    pub names: Vec<String>,
+    /// Symmetric Hessian matrix on the free parameters.
+    pub hessian: DMatrix<f64>,
+    /// Inverse Hessian on the non-bound-held free block (zeros on bound-held rows/cols; NaN if not SPD).
+    pub covariance: DMatrix<f64>,
+    /// Parameter uncertainties `sqrt(diag(covariance))` (`NaN` if not SPD).
+    pub errors: Vec<f64>,
+    /// Ascending eigenvalues of `hessian`.
+    pub eigenvalues: Vec<f64>,
+    /// Corresponding eigenvectors as columns.
+    pub eigenvectors: DMatrix<f64>,
+    /// Whether the non-bound-held free Hessian block is strictly positive definite (`EXT-16`/`EXT-26`).
+    pub positive_definite: bool,
+    /// Free parameters held at an active box bound by their gradient.
+    pub at_bound: Vec<String>,
+}
+
+/// Cached second-order curvature metric (exact Hessian on the free parameters at a reference point,
+/// usually the global ML best fit) for Hessian-preconditioned active-set L-BFGS-B and first-order
+/// profile tangent warm-starting across conditional fits (`PERF-02`).
+#[derive(Debug, Clone)]
+pub struct Metric {
+    point: Vec<f64>,
+    free: Vec<usize>,
+    index_map: Vec<Option<usize>>,
+    hessian: DMatrix<f64>,
+}
+
+impl Metric {
+    /// Build a curvature [`Metric`] for the free parameters of `model` (excluding `fixed` and
+    /// `model.constant`) at `point`, computing exact columns in parallel via [`crate::krylov::nll_grad_hvp`].
+    ///
+    /// Falls back gracefully to finite-difference [`hessian_fg`] if any exact HVP entry is
+    /// non-finite, and returns `None` if there are no free parameters or the Hessian is non-finite.
+    pub fn from_model(
+        model: &Model,
+        point: &[f64],
+        fixed: &[(String, f64)],
+    ) -> Option<Self> {
+        use rayon::prelude::*;
+
+        if point.len() != model.names.len() {
+            return None;
+        }
+        let ResolvedFixed {
+            overridden,
+            held: _held,
+            free,
+        } = resolve_fixed_and_bb(model, fixed).ok()?;
+        if free.is_empty() {
+            return None;
+        }
+        let active_model = overridden.as_ref().unwrap_or(model);
+        let n_params = active_model.names.len();
+        let n = free.len();
+
+        // Exact analytic Hessian via N parallel forward-over-reverse HVPs (zero FD step noise).
+        let hvp_cols: Vec<Option<Vec<f64>>> = (0..n)
+            .into_par_iter()
+            .map(|j| {
+                let mut e = vec![0.0; n_params];
+                e[free[j]] = 1.0;
+                let (v, _g, hv) = crate::krylov::nll_grad_hvp(active_model, point, &e);
+                if !v.is_finite() {
+                    return None;
+                }
+                let col: Vec<f64> = free.iter().map(|&i| hv[i]).collect();
+                if col.iter().all(|c| c.is_finite()) {
+                    Some(col)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let h = if hvp_cols.iter().all(Option::is_some) {
+            let mut raw = DMatrix::zeros(n, n);
+            for (j, col_opt) in hvp_cols.iter().enumerate() {
+                if let Some(col) = col_opt {
+                    for i in 0..n {
+                        raw[(i, j)] = col[i];
+                    }
+                }
+            }
+            (&raw + raw.transpose()) * 0.5
+        } else {
+            // Graceful fallback to finite-difference Hessian when exact HVP hits a non-finite branch.
+            let bounds: Vec<(f64, f64)> = free.iter().map(|&i| active_model.bounds[i]).collect();
+            let x_free: Vec<f64> = free.iter().map(|&i| point[i]).collect();
+            let fg = |x: &[f64]| {
+                let mut p = point.to_vec();
+                for (k, &idx) in free.iter().enumerate() {
+                    p[idx] = x[k];
+                }
+                let (v, gr) = active_model.nll_and_grad(&p);
+                let g_free: Vec<f64> = free.iter().map(|&i| gr[i]).collect();
+                if !v.is_finite() || g_free.iter().any(|c| !c.is_finite()) {
+                    (f64::INFINITY, vec![0.0; n])
+                } else {
+                    (v, g_free)
+                }
+            };
+            hessian_fg(&fg, &x_free, 1e-5, Some(&bounds))
+        };
+
+        if !h.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let mut index_map = vec![None; n_params];
+        for (pos, &idx) in free.iter().enumerate() {
+            index_map[idx] = Some(pos);
+        }
+        Some(Self {
+            point: point.to_vec(),
+            free,
+            index_map,
+            hessian: h,
+        })
+    }
+
+    /// Reference parameter vector (in `Model::names` order) where this metric was evaluated.
+    pub fn point(&self) -> &[f64] {
+        &self.point
+    }
+
+    /// Model parameter indices covered by this metric's Hessian.
+    pub fn free(&self) -> &[usize] {
+        &self.free
+    }
+
+    /// Symmetrized Hessian matrix on [`Self::free`].
+    pub fn hessian(&self) -> &DMatrix<f64> {
+        &self.hessian
+    }
+
+    /// Extract the principal submatrix for `target_free` (model parameter indices), returning `None`
+    /// if any requested parameter is absent from this metric or if any entry is non-finite.
+    pub fn sub_hessian(&self, target_free: &[usize]) -> Option<DMatrix<f64>> {
+        let m = target_free.len();
+        let mut mapped = Vec::with_capacity(m);
+        for &idx in target_free {
+            let pos = self.index_map.get(idx).copied().flatten()?;
+            mapped.push(pos);
+        }
+        let sub = DMatrix::from_fn(m, m, |r, c| self.hessian[(mapped[r], mapped[c])]);
+        if sub.iter().all(|v| v.is_finite()) {
+            Some(sub)
+        } else {
+            None
+        }
+    }
+
+    /// First-order profile tangent warm-start predictor:
+    /// $$\theta_F \approx \theta_{F,\mathrm{base}} - H_{FF}^{-1} \sum_{(k, v_k)} H_{Fk}\,(v_k - \theta_{k,\mathrm{base}}),$$
+    /// clamped to `bounds`, returning the full predicted model parameter vector (length `base_point.len()`).
+    ///
+    /// Accepts `bounds` indexed either by `target_free` (`bounds.len() == target_free.len()`) or by
+    /// full model index (`bounds.len() == base_point.len()`). Returns `None` if `H_{FF}` is not
+    /// strictly positive definite or any index is absent from the metric.
+    pub fn predict_warm_start(
+        &self,
+        base_point: &[f64],
+        fixed_updates: &[(usize, f64)],
+        target_free: &[usize],
+        bounds: &[(f64, f64)],
+    ) -> Option<Vec<f64>> {
+        let n_params = self.index_map.len();
+        let m = target_free.len();
+        if base_point.len() != n_params || m == 0 || fixed_updates.is_empty() {
+            return None;
+        }
+        let bounds_by_full = if bounds.len() == m {
+            false
+        } else if bounds.len() == n_params {
+            true
+        } else {
+            return None;
+        };
+
+        let mut free_pos = Vec::with_capacity(m);
+        for &idx in target_free {
+            free_pos.push(self.index_map.get(idx).copied().flatten()?);
+        }
+
+        let mut rhs: DVector<f64> = DVector::zeros(m);
+        let mut any_delta = false;
+        for &(k, new_val) in fixed_updates {
+            if k >= n_params || !new_val.is_finite() {
+                return None;
+            }
+            let dk = new_val - base_point[k];
+            if !dk.is_finite() {
+                return None;
+            }
+            if dk == 0.0 {
+                continue;
+            }
+            let ik = self.index_map.get(k).copied().flatten()?;
+            any_delta = true;
+            for r in 0..m {
+                rhs[r] += self.hessian[(free_pos[r], ik)] * dk;
+            }
+        }
+        if !any_delta || !rhs.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+
+        let h_ff = DMatrix::from_fn(m, m, |r, c| self.hessian[(free_pos[r], free_pos[c])]);
+        let (d, eq) = equilibrate_spd(&h_ff)?;
+        let chol = eq.cholesky()?;
+        let l = chol.l();
+        for i in 0..m {
+            let piv = l[(i, i)];
+            if !piv.is_finite() || piv <= 1e-8 {
+                return None;
+            }
+        }
+        let rhs_eq = DVector::from_fn(m, |i, _| d[i] * rhs[i]);
+        let sol_eq = chol.solve(&rhs_eq);
+
+        let mut pred = base_point.to_vec();
+        for &(k, new_val) in fixed_updates {
+            pred[k] = new_val;
+        }
+        for (r, &idx) in target_free.iter().enumerate() {
+            let delta = d[r] * sol_eq[r];
+            if !delta.is_finite() {
+                return None;
+            }
+            let (lo, hi) = if bounds_by_full { bounds[idx] } else { bounds[r] };
+            let val = (base_point[idx] - delta).clamp(lo, hi);
+            if !val.is_finite() {
+                return None;
+            }
+            pred[idx] = val;
+        }
+        Some(pred)
+    }
+}
+
 /// A small seeded random number generator (SplitMix64), enough to draw starting points.
 #[derive(Debug, Clone)]
 pub struct Rng(u64);
@@ -898,6 +1207,585 @@ fn check_spd_and_invert_free(
     }
 }
 
+/// Resolved parameter-fixing state shared by [`fit_with`], [`minimize`], [`hesse`], and [`Metric::from_model`].
+struct ResolvedFixed {
+    overridden: Option<Model>,
+    held: Vec<(usize, f64)>,
+    free: Vec<usize>,
+}
+
+/// Resolve `fixed` (including optional BB-lite bin overrides `prop_bin...`) and `model.constant`
+/// into an optional cloned model with `bb_frozen` applied, unique `(model_idx, value)` held pairs,
+/// and ascending `free` model parameter indices.
+fn resolve_fixed_and_bb(
+    model: &Model,
+    fixed: &[(String, f64)],
+) -> Result<ResolvedFixed, String> {
+    let mut bb_overrides: Vec<(usize, f64)> = Vec::new();
+    let mut held: Vec<(usize, f64)> = Vec::with_capacity(fixed.len() + model.constant.len());
+    for (name, val) in fixed {
+        if let Some(idx) = model.names.iter().position(|n| n == name) {
+            if let Some(existing) = held.iter_mut().find(|(i, _)| *i == idx) {
+                existing.1 = *val;
+            } else {
+                held.push((idx, *val));
+            }
+        } else if let Some(bin_idx) = model.bb_index(name) {
+            bb_overrides.push((bin_idx, *val));
+        } else {
+            return Err(format!("cannot fix {name}: no such parameter"));
+        }
+    }
+    let overridden = if bb_overrides.is_empty() {
+        None
+    } else {
+        let mut m = model.clone();
+        for (bin_idx, val) in bb_overrides {
+            m.bb_frozen[bin_idx] = Some(val);
+        }
+        Some(m)
+    };
+    let active_model = overridden.as_ref().unwrap_or(model);
+    for &k in &active_model.constant {
+        if !held.iter().any(|&(idx, _)| idx == k) {
+            held.push((k, active_model.initial[k]));
+        }
+    }
+    let free: Vec<usize> = (0..active_model.names.len())
+        .filter(|&i| !held.iter().any(|&(idx, _)| idx == i))
+        .collect();
+    Ok(ResolvedFixed {
+        overridden,
+        held,
+        free,
+    })
+}
+
+/// Estimate EDM $\tfrac{1}{2} g_F^\top H_{FF}^{-1} g_F$ on the active non-bound-held subset `F`
+/// using diagonally equilibrated Cholesky on `h`. Returns `None` if `H_{FF}` is not SPD.
+fn estimate_edm_from_hessian(
+    h: &DMatrix<f64>,
+    x: &[f64],
+    grad: &[f64],
+    bounds: &[(f64, f64)],
+) -> Option<f64> {
+    let n = x.len();
+    if h.nrows() != n || h.ncols() != n || grad.len() != n || bounds.len() != n {
+        return None;
+    }
+    let held = held_at_bound(x, grad, bounds);
+    let moving: Vec<usize> = (0..n).filter(|&i| !held[i]).collect();
+    if moving.is_empty() {
+        return Some(0.0);
+    }
+    let m = moving.len();
+    let h_move = DMatrix::from_fn(m, m, |r, c| h[(moving[r], moving[c])]);
+    let (d, eq) = equilibrate_spd(&h_move)?;
+    let chol = eq.cholesky()?;
+    let l = chol.l();
+    for i in 0..m {
+        let piv = l[(i, i)];
+        if !piv.is_finite() || piv <= 1e-8 {
+            return None;
+        }
+    }
+    let g_eq = DVector::from_fn(m, |i, _| d[i] * grad[moving[i]]);
+    let s_eq = chol.solve(&g_eq);
+    let edm = 0.5 * g_eq.dot(&s_eq);
+    edm.is_finite().then_some(edm)
+}
+
+/// Shared covariance, eigendecomposition, and `EXT-16`/`EXT-26` free-block SPD calculation
+/// used by both [`fit_with`] and [`hesse`].
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn compute_covariance_from_hessian(
+    model: &Model,
+    point: &[f64],
+    free: &[usize],
+    names: &[String],
+    x: &[f64],
+    final_grad: &[f64],
+    bounds: &[(f64, f64)],
+    nll: f64,
+    h: &DMatrix<f64>,
+) -> (
+    Vec<f64>,
+    DMatrix<f64>,
+    f64,
+    bool,
+    DMatrix<f64>,
+    Vec<f64>,
+    Vec<String>,
+) {
+    let n = x.len();
+    let h_finite = nll.is_finite() && h.iter().all(|v| v.is_finite());
+    if !h_finite {
+        return (
+            vec![f64::NAN; n],
+            DMatrix::from_element(n, n, f64::NAN),
+            f64::NAN,
+            false,
+            DMatrix::from_element(n, n, f64::NAN),
+            vec![f64::NAN; n],
+            Vec::new(),
+        );
+    }
+    let eigen = h.clone().symmetric_eigen();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| eigen.eigenvalues[a].total_cmp(&eigen.eigenvalues[b]));
+    let eigenvalues: Vec<f64> = order.iter().map(|&i| eigen.eigenvalues[i]).collect();
+    let eigenvectors = DMatrix::from_fn(n, n, |r, c| eigen.eigenvectors[(r, order[c])]);
+    let smallest = eigenvalues.first().copied().unwrap_or(f64::NAN);
+    let held = held_at_bound(x, final_grad, bounds);
+    let at_bound: Vec<String> = (0..n)
+        .filter(|&i| held[i])
+        .map(|i| names[i].clone())
+        .collect();
+    let free_idx: Vec<usize> = (0..n).filter(|&i| !held[i]).collect();
+    let free_model_idx: Vec<usize> = free_idx.iter().map(|&i| free[i]).collect();
+    // EXT-26: ALWAYS invert ONLY the free (`!held`) Hessian block whenever any parameter is
+    // held at an active bound (zeroing held rows/cols), matching Combine Hesse and `krylov-fit`
+    // regardless of whether unrelated bound-held parameters happen to have positive curvature.
+    let (free_is_pd, cov, errs) = if free_idx.is_empty() {
+        (true, DMatrix::zeros(n, n), vec![0.0; n])
+    } else {
+        let h_free = DMatrix::from_fn(free_idx.len(), free_idx.len(), |r, c| {
+            h[(free_idx[r], free_idx[c])]
+        });
+        let (is_pd, cov_free_opt) =
+            check_spd_and_invert_free(model, point, &free_model_idx, &h_free);
+        match (is_pd, cov_free_opt) {
+            (true, Some(cov_free)) => {
+                let mut cov = DMatrix::zeros(n, n);
+                for (r, &i) in free_idx.iter().enumerate() {
+                    for (c, &j) in free_idx.iter().enumerate() {
+                        cov[(i, j)] = cov_free[(r, c)];
+                    }
+                }
+                let errs = (0..n).map(|i| cov[(i, i)].max(0.0).sqrt()).collect();
+                (true, cov, errs)
+            }
+            _ => (
+                false,
+                DMatrix::from_element(n, n, f64::NAN),
+                vec![f64::NAN; n],
+            ),
+        }
+    };
+    (
+        eigenvalues,
+        eigenvectors,
+        smallest,
+        free_is_pd,
+        cov,
+        errs,
+        at_bound,
+    )
+}
+
+/// Evaluate the Hessian and inverse-Hessian covariance of `model` at `point` with `fixed` held
+/// (using the same finite-difference Hessian, bound active-set masking, and `EXT-16`/`EXT-26`
+/// SPD verification as [`fit`]).
+pub fn hesse(
+    model: &Model,
+    point: &[f64],
+    fixed: &[(String, f64)],
+) -> Result<Covariance, String> {
+    if point.len() != model.names.len() {
+        return Err(format!(
+            "hesse: point length ({}) does not match model ({})",
+            point.len(),
+            model.names.len()
+        ));
+    }
+    let ResolvedFixed {
+        overridden,
+        held,
+        free,
+    } = resolve_fixed_and_bb(model, fixed)?;
+    let model = overridden.as_ref().unwrap_or(model);
+    let mut full = point.to_vec();
+    for &(idx, val) in &held {
+        full[idx] = val;
+    }
+    let names: Vec<String> = free.iter().map(|&i| model.names[i].clone()).collect();
+    let bounds: Vec<(f64, f64)> = free.iter().map(|&i| model.bounds[i]).collect();
+    let x: Vec<f64> = free.iter().map(|&i| full[i]).collect();
+    if x.is_empty() {
+        return Ok(Covariance {
+            names,
+            hessian: DMatrix::zeros(0, 0),
+            covariance: DMatrix::zeros(0, 0),
+            errors: Vec::new(),
+            eigenvalues: Vec::new(),
+            eigenvectors: DMatrix::zeros(0, 0),
+            positive_definite: model.nll(&full).is_finite(),
+            at_bound: Vec::new(),
+        });
+    }
+    let fg = |p_free: &[f64]| {
+        let mut p = full.clone();
+        for (k, &i) in free.iter().enumerate() {
+            p[i] = p_free[k];
+        }
+        let (v, gr) = model.nll_and_grad(&p);
+        let g_free: Vec<f64> = free.iter().map(|&i| gr[i]).collect();
+        if !v.is_finite() || g_free.iter().any(|c| !c.is_finite()) {
+            (f64::INFINITY, vec![0.0; free.len()])
+        } else {
+            (v, g_free)
+        }
+    };
+    let (nll, final_grad) = fg(&x);
+    let h = if nll.is_finite() {
+        hessian_fg(&fg, &x, 1e-5, Some(&bounds))
+    } else {
+        DMatrix::from_element(x.len(), x.len(), f64::NAN)
+    };
+    let (eigenvalues, eigenvectors, _smallest, positive_definite, covariance, errors, at_bound) =
+        compute_covariance_from_hessian(
+            model,
+            &full,
+            &free,
+            &names,
+            &x,
+            &final_grad,
+            &bounds,
+            nll,
+            &h,
+        );
+    Ok(Covariance {
+        names,
+        hessian: h,
+        covariance,
+        errors,
+        eigenvalues,
+        eigenvectors,
+        positive_definite,
+        at_bound,
+    })
+}
+
+/// Minimize the NLL of `model` over all non-fixed parameters without computing a final Hessian,
+/// eigendecomposition, or covariance matrix (`PERF-01`, `PERF-02`).
+///
+/// When `metric` supplies a cached curvature Hessian covering the free parameters:
+/// - If `start` differs from `fixed` on any fixed parameter, tries a first-order tangent warm start
+///   (accepted only if its value-only NLL is finite and strictly lower than the raw start).
+/// - Runs Hessian-preconditioned active-set L-BFGS-B (`lbfgs::minimize_preconditioned`) with
+///   default tight tolerances (`ftol = 1e-15`, `gtol = 1e-9`).
+/// - Refreshes the local Hessian via exact HVP and/or falls back to full [`fit`] if the
+///   preconditioned attempt does not converge cleanly, guaranteeing `minimize` never returns a
+///   worse solution than `fit`.
+pub fn minimize(
+    model: &Model,
+    fixed: &[(String, f64)],
+    start: Option<&[f64]>,
+    metric: Option<&Metric>,
+) -> Result<MinimizeResult, String> {
+    let ResolvedFixed {
+        overridden,
+        held,
+        free,
+    } = resolve_fixed_and_bb(model, fixed)?;
+    let active_model = overridden.as_ref().unwrap_or(model);
+    let n_params = active_model.names.len();
+
+    let raw_full = match start {
+        Some(s) => {
+            if s.len() != n_params {
+                return Err(format!(
+                    "minimize: start length ({}) does not match model ({n_params})",
+                    s.len()
+                ));
+            }
+            s.to_vec()
+        }
+        None => active_model.initial.clone(),
+    };
+
+    let fixed_updates: Vec<(usize, f64)> = if start.is_some() {
+        held.iter()
+            .copied()
+            .filter(|&(idx, val)| (val - raw_full[idx]).abs() > 0.0)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut full = raw_full.clone();
+    for &(idx, val) in &held {
+        full[idx] = val;
+    }
+
+    if free.is_empty() {
+        let nll = active_model.nll(&full);
+        return Ok(MinimizeResult {
+            warnings: active_model.warnings(&full),
+            point: full,
+            nll,
+            evaluations: 1,
+            converged: nll.is_finite(),
+            at_bound: Vec::new(),
+        });
+    }
+
+    let bounds: Vec<(f64, f64)> = free.iter().map(|&i| active_model.bounds[i]).collect();
+    for (k, &idx) in free.iter().enumerate() {
+        full[idx] = full[idx].clamp(bounds[k].0, bounds[k].1);
+    }
+
+    // First-order profile tangent warm-start (accepted only when strictly improving value-only NLL).
+    if let (Some(start_pt), Some(m)) = (start, metric) {
+        if !fixed_updates.is_empty() {
+            if let Some(pred_full) =
+                m.predict_warm_start(start_pt, &fixed_updates, &free, &bounds)
+            {
+                let nll_raw = active_model.nll(&full);
+                let nll_pred = active_model.nll(&pred_full);
+                if nll_pred.is_finite() && (!nll_raw.is_finite() || nll_pred < nll_raw) {
+                    full = pred_full;
+                }
+            }
+        }
+    }
+
+    let expand = |x: &[f64]| {
+        let mut p = full.clone();
+        for (k, &i) in free.iter().enumerate() {
+            p[i] = x[k];
+        }
+        p
+    };
+
+    let mut x0: Vec<f64> = free.iter().map(|&i| full[i]).collect();
+    if !active_model.nll(&expand(&x0)).is_finite() {
+        let mut alt_x0 = x0.clone();
+        for (k, &idx) in free.iter().enumerate() {
+            if active_model.pois.contains(&idx) {
+                let (lo, hi) = bounds[k];
+                alt_x0[k] = 0.0_f64.clamp(lo, hi);
+            }
+        }
+        if active_model.nll(&expand(&alt_x0)).is_finite() {
+            x0 = alt_x0;
+        } else {
+            let poi_idx = active_model.primary_poi();
+            if let Some(pos) = free.iter().position(|&i| i == poi_idx) {
+                let (lo, hi) = bounds[pos];
+                for candidate in [1.0_f64, 0.5, 2.0, 10.0, 0.1] {
+                    alt_x0[pos] = candidate.clamp(lo, hi);
+                    if active_model.nll(&expand(&alt_x0)).is_finite() {
+                        x0 = alt_x0;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let fg = |x: &[f64]| {
+        let (v, gr) = active_model.nll_and_grad(&expand(x));
+        let g_free: Vec<f64> = free.iter().map(|&i| gr[i]).collect();
+        if !v.is_finite() || g_free.iter().any(|c| !c.is_finite()) {
+            (f64::INFINITY, vec![0.0; free.len()])
+        } else {
+            (v, g_free)
+        }
+    };
+
+    let mut total_evals: usize = 0;
+    let sub_h = metric.and_then(|m| m.sub_hessian(&free));
+
+    let (mut best_x, mut best_f, mut best_g, mut converged) = if let Some(ref h_sub) = sub_h {
+        let precond_opts = lbfgs::Options {
+            max_evaluations: 120,
+            ..lbfgs::Options::default()
+        };
+        let out = lbfgs::minimize_preconditioned(
+            &mut |p: &[f64]| fg(p),
+            &x0,
+            &bounds,
+            &precond_opts,
+            h_sub,
+        );
+        total_evals += out.evaluations;
+        let pg = lbfgs::projected_gradient_norm(&out.x, &out.gradient, &bounds);
+        let edm_est = estimate_edm_from_hessian(h_sub, &out.x, &out.gradient, &bounds);
+        let ok = out.f.is_finite()
+            && out.message.starts_with("CONVERGENCE")
+            && (pg <= 1e-5 || edm_est.is_some_and(|e| (0.0..=1e-6).contains(&e)));
+
+        let mut cur_x = out.x;
+        let mut cur_f = out.f;
+        let mut cur_g = out.gradient;
+        let mut cur_ok = ok;
+
+        // Step 4 refresh: if preconditioned L-BFGS-B did not converge cleanly (e.g. Hessian
+        // drifted far from global fit or hit the 120-eval cap), refresh the local exact HVP
+        // Hessian at `cur_x` and retry once before considering a full Newton `fit()` fallback.
+        if !cur_ok && cur_f.is_finite() {
+            let cur_pt = expand(&cur_x);
+            if let Some(local_metric) = Metric::from_model(active_model, &cur_pt, fixed) {
+                if let Some(local_h) = local_metric.sub_hessian(&free) {
+                    let local_edm = estimate_edm_from_hessian(&local_h, &cur_x, &cur_g, &bounds);
+                    if out.message.starts_with("CONVERGENCE")
+                        && local_edm.is_some_and(|e| (0.0..=1e-6).contains(&e))
+                    {
+                        cur_ok = true;
+                    } else {
+                        let out2 = lbfgs::minimize_preconditioned(
+                            &mut |p: &[f64]| fg(p),
+                            &cur_x,
+                            &bounds,
+                            &precond_opts,
+                            &local_h,
+                        );
+                        total_evals += out2.evaluations;
+                        if out2.f.is_finite() && out2.f <= cur_f {
+                            let pg2 =
+                                lbfgs::projected_gradient_norm(&out2.x, &out2.gradient, &bounds);
+                            let edm2 =
+                                estimate_edm_from_hessian(&local_h, &out2.x, &out2.gradient, &bounds);
+                            cur_ok = out2.message.starts_with("CONVERGENCE")
+                                && (pg2 <= 1e-5 || edm2.is_some_and(|e| (0.0..=1e-6).contains(&e)));
+                            cur_x = out2.x;
+                            cur_f = out2.f;
+                            cur_g = out2.gradient;
+                        }
+                    }
+                }
+            }
+        }
+        (cur_x, cur_f, cur_g, cur_ok)
+    } else {
+        let lbfgs_scales = compute_lbfgs_scales(active_model, &free, &x0, &bounds);
+        let run_lbfgs = |start_x: &[f64], scales: &[f64]| -> (Vec<f64>, lbfgs::Outcome) {
+            if scales.iter().all(|&s| s == 1.0) {
+                let out = lbfgs::minimize(
+                    &mut |p: &[f64]| fg(p),
+                    start_x,
+                    &bounds,
+                    &lbfgs::Options::default(),
+                );
+                (out.x.clone(), out)
+            } else {
+                let n_loc = start_x.len();
+                let u0: Vec<f64> = (0..n_loc)
+                    .map(|i| start_x[i].clamp(bounds[i].0, bounds[i].1) / scales[i])
+                    .collect();
+                let u_bounds: Vec<(f64, f64)> = (0..n_loc)
+                    .map(|i| (bounds[i].0 / scales[i], bounds[i].1 / scales[i]))
+                    .collect();
+                let mut fg_scaled = |u: &[f64]| -> (f64, Vec<f64>) {
+                    let xp: Vec<f64> = (0..n_loc)
+                        .map(|i| (u[i] * scales[i]).clamp(bounds[i].0, bounds[i].1))
+                        .collect();
+                    let (v, gr) = fg(&xp);
+                    let gu: Vec<f64> = (0..n_loc).map(|i| gr[i] * scales[i]).collect();
+                    (v, gu)
+                };
+                let out =
+                    lbfgs::minimize(&mut fg_scaled, &u0, &u_bounds, &lbfgs::Options::default());
+                let x_phys: Vec<f64> = (0..n_loc)
+                    .map(|i| (out.x[i] * scales[i]).clamp(bounds[i].0, bounds[i].1))
+                    .collect();
+                (x_phys, out)
+            }
+        };
+        let (mut x_cur, mut out) = run_lbfgs(&x0, &lbfgs_scales);
+        total_evals += out.evaluations;
+        if !out.message.starts_with("CONVERGENCE") && out.f.is_finite() {
+            let diag = crate::krylov::hessian_diag(active_model, &expand(&x_cur));
+            let curv_scales: Vec<f64> = free
+                .iter()
+                .enumerate()
+                .map(|(k, &idx)| {
+                    let d = diag[idx];
+                    if d.is_finite() && d > 0.0 {
+                        let s = (1.0 / d.sqrt()).clamp(1e-15, 1e15);
+                        if (0.05..=20.0).contains(&s) { 1.0 } else { s }
+                    } else {
+                        lbfgs_scales[k]
+                    }
+                })
+                .collect();
+            let max_ratio = curv_scales
+                .iter()
+                .zip(&lbfgs_scales)
+                .map(|(&a, &b)| (a / b).max(b / a))
+                .fold(1.0_f64, f64::max);
+            if max_ratio > 10.0 {
+                let (x2, out2) = run_lbfgs(&x_cur, &curv_scales);
+                total_evals += out2.evaluations;
+                if out2.f.is_finite() && out2.f <= out.f {
+                    x_cur = x2;
+                    out = out2;
+                }
+            }
+        }
+        let g_phys = if lbfgs_scales.iter().all(|&s| s == 1.0) {
+            out.gradient
+        } else {
+            fg(&x_cur).1
+        };
+        let pg = lbfgs::projected_gradient_norm(&x_cur, &g_phys, &bounds);
+        let mut ok = out.f.is_finite() && out.message.starts_with("CONVERGENCE") && pg <= 1e-5;
+        if !ok && out.f.is_finite() && out.message.starts_with("CONVERGENCE") {
+            // Diagonal EDM check for stiff high-count models where ftol stops while |g| > 1e-5.
+            let pt_tmp = expand(&x_cur);
+            let diag = crate::krylov::hessian_diag(active_model, &pt_tmp);
+            let held_tmp = held_at_bound(&x_cur, &g_phys, &bounds);
+            let edm_diag: f64 = (0..free.len())
+                .filter(|&i| !held_tmp[i])
+                .map(|i| {
+                    let d = diag[free[i]];
+                    if d.is_finite() && d > 0.0 {
+                        0.5 * g_phys[i] * g_phys[i] / d
+                    } else {
+                        f64::INFINITY
+                    }
+                })
+                .sum();
+            if edm_diag.is_finite() && edm_diag <= 1e-6 {
+                ok = true;
+            }
+        }
+        (x_cur, out.f, g_phys, ok)
+    };
+
+    // Final safety net: if still not cleanly converged, fall back to full Newton `fit()` so
+    // `minimize()` can never return a worse solution than `fit()`.
+    let mut point = expand(&best_x);
+    if !converged {
+        if let Ok(fb) = fit(model, fixed, Some(&point), &crate::quiet) {
+            if fb.nll.is_finite() && (!best_f.is_finite() || fb.nll <= best_f + 1e-12) {
+                point = fb.point;
+                best_f = fb.nll;
+                best_x = free.iter().map(|&i| point[i]).collect();
+                best_g = fg(&best_x).1;
+                converged = fb.converged;
+            }
+        }
+    }
+
+    let held_final = held_at_bound(&best_x, &best_g, &bounds);
+    let at_bound: Vec<usize> = (0..free.len())
+        .filter(|&i| held_final[i])
+        .map(|i| free[i])
+        .collect();
+    let warnings = active_model.warnings(&point);
+
+    Ok(MinimizeResult {
+        point,
+        nll: best_f,
+        evaluations: total_evals,
+        converged,
+        at_bound,
+        warnings,
+    })
+}
+
 /// Fit `model` with the parameters in `fixed` held at their values, from `start` (a full parameter vector; the
 /// model's initial values if `None`). Every step is reported through `log`.
 pub fn fit(
@@ -919,44 +1807,18 @@ pub fn fit_with(
     log: &dyn Fn(&str),
 ) -> Result<FitResult, String> {
     let t0 = Instant::now();
-    let mut bb_overrides: Vec<(usize, f64)> = Vec::new();
-    let mut held: Vec<(String, f64)> = Vec::with_capacity(fixed.len() + model.constant.len());
-    for (name, val) in fixed {
-        if model.names.contains(name) {
-            held.push((name.clone(), *val));
-        } else if let Some(bin_idx) = model.bb_index(name) {
-            bb_overrides.push((bin_idx, *val));
-        } else {
-            return Err(format!("cannot fix {name}: no such parameter"));
-        }
-    }
-    let overridden;
-    let model = if bb_overrides.is_empty() {
-        model
-    } else {
-        let mut m = model.clone();
-        for (bin_idx, val) in bb_overrides {
-            m.bb_frozen[bin_idx] = Some(val);
-        }
-        overridden = m;
-        &overridden
-    };
-    // what the card holds constant is held in every fit, where the model has it
-    for &k in &model.constant {
-        if !held.iter().any(|(name, _)| *name == model.names[k]) {
-            held.push((model.names[k].clone(), model.initial[k]));
-        }
-    }
-    let fixed = &held[..];
+    let ResolvedFixed {
+        overridden,
+        held,
+        free,
+    } = resolve_fixed_and_bb(model, fixed)?;
+    let model = overridden.as_ref().unwrap_or(model);
     let mut full = start
         .map(|s| s.to_vec())
         .unwrap_or_else(|| model.initial.clone());
-    for (name, value) in fixed {
-        full[model.names.iter().position(|n| n == name).unwrap()] = *value;
+    for &(idx, value) in &held {
+        full[idx] = value;
     }
-    let free: Vec<usize> = (0..model.names.len())
-        .filter(|&i| !fixed.iter().any(|(n, _)| *n == model.names[i]))
-        .collect();
     let names: Vec<String> = free.iter().map(|&i| model.names[i].clone()).collect();
     let bounds: Vec<(f64, f64)> = free.iter().map(|&i| model.bounds[i]).collect();
 
@@ -977,14 +1839,14 @@ pub fn fit_with(
         }
     };
 
-    let fixed_text: Vec<String> = fixed
+    let fixed_text: Vec<String> = held
         .iter()
-        .map(|(k, v)| format!("{k}={}", g(*v, 6)))
+        .map(|&(k, v)| format!("{}={}", model.names[k], g(v, 6)))
         .collect();
     log(&format!(
         "fit: {} free parameters, {} fixed ({})",
         names.len(),
-        fixed.len(),
+        held.len(),
         fixed_text.join(", ")
     ));
     let mut x0: Vec<f64> = free.iter().map(|&i| full[i]).collect();
@@ -1267,72 +2129,20 @@ pub fn fit_with(
 
     let (nll, final_grad) = fg(&x);
     let point = expand(&x);
-    let h_finite = nll.is_finite() && h.iter().all(|v| v.is_finite());
     // Eigenvalues ascending (of the full free-parameter Hessian, for diagnostics), plus
     // consistent free-block (`!held`) positive-definiteness and covariance (`EXT-16` / `EXT-26`).
-    let (eigenvalues, eigenvectors, smallest, free_is_pd, covariance, errors, at_bound) = if h_finite {
-        let eigen = h.clone().symmetric_eigen();
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by(|&a, &b| eigen.eigenvalues[a].total_cmp(&eigen.eigenvalues[b]));
-        let eigenvalues: Vec<f64> = order.iter().map(|&i| eigen.eigenvalues[i]).collect();
-        let eigenvectors = DMatrix::from_fn(n, n, |r, c| eigen.eigenvectors[(r, order[c])]);
-        let smallest = eigenvalues.first().copied().unwrap_or(f64::NAN);
-        let held = held_at_bound(&x, &final_grad, &bounds);
-        let at_bound: Vec<String> = (0..n)
-            .filter(|&i| held[i])
-            .map(|i| names[i].clone())
-            .collect();
-        let free_idx: Vec<usize> = (0..n).filter(|&i| !held[i]).collect();
-        let free_model_idx: Vec<usize> = free_idx.iter().map(|&i| free[i]).collect();
-        // EXT-26: ALWAYS invert ONLY the free (`!held`) Hessian block whenever any parameter is
-        // held at an active bound (zeroing held rows/cols), matching Combine Hesse and `krylov-fit`
-        // regardless of whether unrelated bound-held parameters happen to have positive curvature.
-        let (free_is_pd, cov, errs) = if free_idx.is_empty() {
-            (true, DMatrix::zeros(n, n), vec![0.0; n])
-        } else {
-            let h_free = DMatrix::from_fn(free_idx.len(), free_idx.len(), |r, c| {
-                h[(free_idx[r], free_idx[c])]
-            });
-            let (is_pd, cov_free_opt) =
-                check_spd_and_invert_free(model, &point, &free_model_idx, &h_free);
-            match (is_pd, cov_free_opt) {
-                (true, Some(cov_free)) => {
-                    let mut cov = DMatrix::zeros(n, n);
-                    for (r, &i) in free_idx.iter().enumerate() {
-                        for (c, &j) in free_idx.iter().enumerate() {
-                            cov[(i, j)] = cov_free[(r, c)];
-                        }
-                    }
-                    let errs = (0..n).map(|i| cov[(i, i)].max(0.0).sqrt()).collect();
-                    (true, cov, errs)
-                }
-                _ => (
-                    false,
-                    DMatrix::from_element(n, n, f64::NAN),
-                    vec![f64::NAN; n],
-                ),
-            }
-        };
-        (
-            eigenvalues,
-            eigenvectors,
-            smallest,
-            free_is_pd,
-            cov,
-            errs,
-            at_bound,
-        )
-    } else {
-        (
-            vec![f64::NAN; n],
-            DMatrix::from_element(n, n, f64::NAN),
-            f64::NAN,
-            false,
-            DMatrix::from_element(n, n, f64::NAN),
-            vec![f64::NAN; n],
-            Vec::new(),
-        )
-    };
+    let (eigenvalues, eigenvectors, smallest, free_is_pd, covariance, errors, at_bound) =
+        compute_covariance_from_hessian(
+            model,
+            &point,
+            &free,
+            &names,
+            &x,
+            &final_grad,
+            &bounds,
+            nll,
+            &h,
+        );
 
     let converged =
         nll.is_finite() && edm.is_finite() && edm >= 0.0 && edm < tolerance && free_is_pd;
