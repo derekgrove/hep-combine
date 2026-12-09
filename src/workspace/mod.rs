@@ -17,6 +17,8 @@ use hep_root::file::{latest_cycles, RootFile};
 use hep_root::source::{ByteSource, LocalFile};
 use hep_root::streamer_info::StreamerInfo;
 
+use crate::error::{has_diagnostic_phrase, sanitize_diagnostic_text, EngineError, EngineResult};
+
 pub use compile::{
     compile_parametric_datacard, compile_workspace, load_and_compile, CompileOptions,
     CompiledCandidate, CompiledDiscreteSlot, CompiledWorkspace,
@@ -37,14 +39,33 @@ use streamer::{on_deep_stack, Infos, Reader};
 
 /// List the names (or `dir/name` paths) of all `RooWorkspace` keys in a ROOT file.
 pub fn list_rooworkspaces(path: &Path) -> Result<Vec<String>, String> {
-    let source = BoundedFile::open(path)?;
-    let file = RootFile::open(source)
-        .map_err(|e| format!("failed to parse ROOT file {}: {e}", path.display()))?;
-    list_rooworkspaces_in_file(&file)
+    list_rooworkspaces_typed(path).map_err(String::from)
+}
+
+/// Typed variant of [`list_rooworkspaces`] returning [`EngineError::Io`] or
+/// [`EngineError::WorkspaceError`] directly (`ARCH-04`).
+pub fn list_rooworkspaces_typed(path: &Path) -> EngineResult<Vec<String>> {
+    let path_str = path.display().to_string();
+    std::fs::File::open(path).map_err(|e| EngineError::io_with_path(&path_str, e))?;
+    let source = BoundedFile::open(path).map_err(|e| EngineError::workspace("rooworkspace", e))?;
+    let file = RootFile::open(source).map_err(|e| {
+        EngineError::workspace(
+            "rooworkspace",
+            format!("failed to parse ROOT file {path_str}: {e}"),
+        )
+    })?;
+    list_rooworkspaces_in_file_typed(&file)
 }
 
 /// List all `RooWorkspace` key paths in an already-opened [`RootFile`].
 pub fn list_rooworkspaces_in_file<S: ByteSource>(file: &RootFile<S>) -> Result<Vec<String>, String> {
+    list_rooworkspaces_in_file_typed(file).map_err(String::from)
+}
+
+/// Typed variant of [`list_rooworkspaces_in_file`].
+pub fn list_rooworkspaces_in_file_typed<S: ByteSource>(
+    file: &RootFile<S>,
+) -> EngineResult<Vec<String>> {
     let mut out = Vec::new();
     for key in latest_cycles(file.keys()) {
         if key.class_name == "RooWorkspace" {
@@ -71,10 +92,150 @@ pub fn read_rooworkspace(
     path: &Path,
     ws_name: Option<&str>,
 ) -> Result<RooWorkspaceGraph, String> {
-    let source = BoundedFile::open(path)?;
-    let file = RootFile::open(source)
-        .map_err(|e| format!("failed to parse ROOT file {}: {e}", path.display()))?;
-    read_rooworkspace_from_file(&file, ws_name)
+    read_rooworkspace_typed(path, ws_name).map_err(String::from)
+}
+
+/// Typed variant of [`read_rooworkspace`] returning [`EngineError::Io`] for filesystem failures
+/// and [`EngineError::WorkspaceError`] for corrupt ROOT headers, missing keys, or streamer decode
+/// errors (`ARCH-04`).
+pub fn read_rooworkspace_typed(
+    path: &Path,
+    ws_name: Option<&str>,
+) -> EngineResult<RooWorkspaceGraph> {
+    let path_str = path.display().to_string();
+    std::fs::File::open(path).map_err(|e| EngineError::io_with_path(&path_str, e))?;
+    let source = BoundedFile::open(path).map_err(|e| EngineError::workspace("rooworkspace", e))?;
+    let file = RootFile::open(source).map_err(|e| {
+        EngineError::workspace(
+            "rooworkspace",
+            format!("failed to parse ROOT file {path_str}: {e}"),
+        )
+    })?;
+    read_rooworkspace_from_file_typed(&file, ws_name)
+}
+
+/// Auto-detect and load any supported workspace format from disk (`.root`, `.toml`, `.json`,
+/// `.hs3`, or magic-byte detection), returning [`EngineError::Io`],
+/// [`EngineError::WorkspaceError`], [`EngineError::InvalidArgument`], or
+/// [`EngineError::Unsupported`] directly without substring classification on file paths
+/// (`ARCH-04`, `CLI-16`).
+pub fn read_workspace_typed(
+    path: &Path,
+    ws_name: Option<&str>,
+) -> EngineResult<RooWorkspaceGraph> {
+    let path_str = path.display().to_string();
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("root") => return read_rooworkspace_typed(path, ws_name),
+        Some("toml") => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| EngineError::io_with_path(&path_str, e))?;
+            return parse_declarative_toml_typed(&text, path.parent());
+        }
+        Some("json") | Some("hs3") => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| EngineError::io_with_path(&path_str, e))?;
+            return parse_json_workspace_typed(&text, path.parent());
+        }
+        _ => {}
+    }
+
+    let raw = std::fs::read(path).map_err(|e| EngineError::io_with_path(&path_str, e))?;
+    if raw.starts_with(b"root") {
+        return read_rooworkspace_typed(path, ws_name);
+    }
+    let text = String::from_utf8(raw).map_err(|e| {
+        EngineError::workspace(
+            "workspace",
+            format!("{path_str} is neither a ROOT file nor valid UTF-8 text: {e}"),
+        )
+    })?;
+    if text.trim_start().starts_with('{') {
+        parse_json_workspace_typed(&text, path.parent())
+    } else {
+        parse_declarative_toml_typed(&text, path.parent())
+    }
+}
+
+/// Typed wrapper around [`parse_declarative_toml`] distinguishing [`EngineError::Unsupported`]
+/// from [`EngineError::InvalidArgument`] (schema/syntax failure) without trusting raw user names.
+pub fn parse_declarative_toml_typed(
+    text: &str,
+    base_dir: Option<&Path>,
+) -> EngineResult<RooWorkspaceGraph> {
+    parse_declarative_toml(text, base_dir)
+        .map_err(|msg| map_declarative_error("toml", msg))
+}
+
+fn parse_json_workspace_typed(
+    text: &str,
+    base_dir: Option<&Path>,
+) -> EngineResult<RooWorkspaceGraph> {
+    let val: serde_json::Value = serde_json::from_str(text).map_err(|e| {
+        EngineError::invalid_argument("json", format!("failed to parse workspace JSON: {e}"))
+    })?;
+    let is_hs3 = val.as_object().is_some_and(|obj| {
+        obj.get("metadata")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|m| m.contains_key("hs3_version"))
+            || obj.contains_key("distributions")
+            || obj.contains_key("domains")
+            || obj.contains_key("parameter_points")
+            || obj.contains_key("likelihoods")
+            || obj.contains_key("analyses")
+    });
+    if is_hs3 {
+        parse_hs3_json(text, base_dir).map_err(|msg| map_declarative_error("hs3", msg))
+    } else {
+        parse_declarative_json(text, base_dir).map_err(|msg| map_declarative_error("json", msg))
+    }
+}
+
+fn map_declarative_error(context: &str, msg: String) -> EngineError {
+    let diag = sanitize_diagnostic_text(&msg);
+    if has_diagnostic_phrase(&diag, &["unsupported", "not supported"]) {
+        EngineError::unsupported(context, msg)
+    } else {
+        EngineError::invalid_argument(context, msg)
+    }
+}
+
+/// Typed wrapper around [`compile_workspace`] / [`compile::compile_workspace_strict`] returning
+/// [`EngineError::Unsupported`], [`EngineError::InvalidArgument`], [`EngineError::NonFinite`],
+/// or [`EngineError::WorkspaceError`] directly (`ARCH-04`).
+pub fn compile_workspace_typed(
+    graph: &RooWorkspaceGraph,
+    opts: &CompileOptions,
+    strict: bool,
+) -> EngineResult<CompiledWorkspace> {
+    if let Some(m) = opts.mass {
+        if !m.is_finite() {
+            return Err(EngineError::invalid_argument(
+                "compile_workspace",
+                format!("CompileOptions::mass must be finite, got {m}"),
+            ));
+        }
+    }
+    let res = if strict {
+        compile::compile_workspace_strict(graph, opts)
+    } else {
+        compile_workspace(graph, opts)
+    };
+    res.map_err(|msg| {
+        let diag = sanitize_diagnostic_text(&msg);
+        if has_diagnostic_phrase(&diag, &["not supported", "unsupported"]) {
+            EngineError::unsupported("workspace", msg)
+        } else if has_diagnostic_phrase(&diag, &["must be finite"]) {
+            EngineError::invalid_argument("compile_workspace", msg)
+        } else if has_diagnostic_phrase(&diag, &["non-finite", "nan"]) {
+            EngineError::non_finite("compile_workspace", msg)
+        } else {
+            EngineError::workspace("compile_workspace", msg)
+        }
+    })
 }
 
 /// Read and decode a binary `RooWorkspace` from an already-opened [`RootFile`].
@@ -82,6 +243,15 @@ pub fn read_rooworkspace_from_file<S: ByteSource + Sync>(
     file: &RootFile<S>,
     ws_name: Option<&str>,
 ) -> Result<RooWorkspaceGraph, String> {
+    read_rooworkspace_from_file_typed(file, ws_name).map_err(String::from)
+}
+
+/// Typed variant of [`read_rooworkspace_from_file`] returning [`EngineError::WorkspaceError`]
+/// directly (`ARCH-04`).
+pub fn read_rooworkspace_from_file_typed<S: ByteSource + Sync>(
+    file: &RootFile<S>,
+    ws_name: Option<&str>,
+) -> EngineResult<RooWorkspaceGraph> {
     let file_len = file.source().len();
     let hdr = file.header();
     let alloc_cap = root_header_alloc_cap_bytes();
@@ -93,42 +263,62 @@ pub fn read_rooworkspace_from_file<S: ByteSource + Sync>(
                 .checked_add(hdr.nbytes_info as u64)
                 .is_none_or(|e| e > file_len))
     {
-        return Err(format!(
-            "corrupted ROOT header: fNbytesInfo ({}) / fSeekInfo ({}) out of bounds for {file_len}-byte file",
-            hdr.nbytes_info, hdr.seek_info
+        return Err(EngineError::workspace(
+            "rooworkspace",
+            format!(
+                "corrupted ROOT header: fNbytesInfo ({}) / fSeekInfo ({}) out of bounds for {file_len}-byte file",
+                hdr.nbytes_info, hdr.seek_info
+            ),
         ));
     }
     if (hdr.nbytes_info as u64) > alloc_cap {
-        return Err(format!(
-            "ROOT allocation cap exceeded: fNbytesInfo ({} bytes) exceeds configured {alloc_cap}-byte limit (set HEP_COMBINE_MAX_ROOT_ALLOC_BYTES to increase)",
-            hdr.nbytes_info
+        return Err(EngineError::workspace(
+            "rooworkspace",
+            format!(
+                "ROOT allocation cap exceeded: fNbytesInfo ({} bytes) exceeds configured {alloc_cap}-byte limit (set HEP_COMBINE_MAX_ROOT_ALLOC_BYTES to increase)",
+                hdr.nbytes_info
+            ),
         ));
     }
 
     let target_path = match ws_name {
         Some(name) => name.trim_matches('/').to_string(),
         None => {
-            let found = list_rooworkspaces_in_file(file)?;
+            let found = list_rooworkspaces_in_file_typed(file)?;
             match found.as_slice() {
-                [] => return Err("no RooWorkspace keys found in ROOT file".into()),
+                [] => {
+                    return Err(EngineError::workspace(
+                        "rooworkspace",
+                        "no RooWorkspace keys found in ROOT file",
+                    ))
+                }
                 [only] => only.clone(),
                 many => {
-                    return Err(format!(
-                        "multiple RooWorkspace keys found ({}); specify ws_name explicitly",
-                        many.join(", ")
+                    return Err(EngineError::workspace(
+                        "rooworkspace",
+                        format!(
+                            "multiple RooWorkspace keys found ({}); specify ws_name explicitly",
+                            many.join(", ")
+                        ),
                     ));
                 }
             }
         }
     };
 
-    let key = file
-        .key_at(&target_path)
-        .map_err(|e| format!("RooWorkspace key '{target_path}' not found: {e}"))?;
+    let key = file.key_at(&target_path).map_err(|e| {
+        EngineError::workspace(
+            "rooworkspace",
+            format!("RooWorkspace key '{target_path}' not found: {e}"),
+        )
+    })?;
     if key.class_name != "RooWorkspace" {
-        return Err(format!(
-            "key '{target_path}' has class '{}', expected 'RooWorkspace'",
-            key.class_name
+        return Err(EngineError::workspace(
+            "rooworkspace",
+            format!(
+                "key '{target_path}' has class '{}', expected 'RooWorkspace'",
+                key.class_name
+            ),
         ));
     }
     if (key.nbytes as i32) < 0
@@ -139,27 +329,36 @@ pub fn read_rooworkspace_from_file<S: ByteSource + Sync>(
             .checked_add(key.nbytes as u64)
             .is_none_or(|e| e > file_len)
     {
-        return Err(format!(
-            "corrupted ROOT header: key '{target_path}' fNbytes ({}) / fObjlen ({}) out of bounds for {file_len}-byte file",
-            key.nbytes, key.obj_len
+        return Err(EngineError::workspace(
+            "rooworkspace",
+            format!(
+                "corrupted ROOT header: key '{target_path}' fNbytes ({}) / fObjlen ({}) out of bounds for {file_len}-byte file",
+                key.nbytes, key.obj_len
+            ),
         ));
     }
     if (key.nbytes as u64) > alloc_cap || (key.obj_len as u64) > alloc_cap {
-        return Err(format!(
-            "ROOT allocation cap exceeded: key '{target_path}' fNbytes ({}) / fObjlen ({}) exceeds configured {alloc_cap}-byte limit (set HEP_COMBINE_MAX_ROOT_ALLOC_BYTES to increase)",
-            key.nbytes, key.obj_len
+        return Err(EngineError::workspace(
+            "rooworkspace",
+            format!(
+                "ROOT allocation cap exceeded: key '{target_path}' fNbytes ({}) / fObjlen ({}) exceeds configured {alloc_cap}-byte limit (set HEP_COMBINE_MAX_ROOT_ALLOC_BYTES to increase)",
+                key.nbytes, key.obj_len
+            ),
         ));
     }
 
     let dir = target_path
         .rsplit_once('/')
         .map_or("", |(parent, _)| parent);
-    let infos = file
-        .streamer_infos()
-        .map_err(|e| format!("failed to read TStreamerInfo list: {e}"))?;
-    let (bytes, origin) = file
-        .read_object(&key)
-        .map_err(|e| format!("failed to read RooWorkspace '{target_path}' bytes: {e}"))?;
+    let infos = file.streamer_infos().map_err(|e| {
+        EngineError::workspace("rooworkspace", format!("failed to read TStreamerInfo list: {e}"))
+    })?;
+    let (bytes, origin) = file.read_object(&key).map_err(|e| {
+        EngineError::workspace(
+            "rooworkspace",
+            format!("failed to read RooWorkspace '{target_path}' bytes: {e}"),
+        )
+    })?;
 
     on_deep_stack(|| {
         let index = Infos::new(&infos);
@@ -169,6 +368,7 @@ pub fn read_rooworkspace_from_file<S: ByteSource + Sync>(
         let ws_obj = reader.object(top)?;
         graph::extract_workspace(&reader, ws_obj, Some(file), dir)
     })
+    .map_err(|e| EngineError::workspace("rooworkspace", e))
 }
 
 /// Decode a `RooWorkspace` directly from its decompressed `TKey` object bytes and

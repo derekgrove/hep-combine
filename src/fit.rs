@@ -18,6 +18,7 @@ use std::time::Instant;
 
 use nalgebra::{DMatrix, DVector};
 
+use crate::error::{EngineError, EngineResult};
 use crate::lbfgs;
 use crate::model::Model;
 use crate::pyfmt::g;
@@ -96,6 +97,25 @@ impl FitResult {
         }
         out.join("\n")
     }
+
+    /// Inspect convergence, finiteness, and Hessian positive-definiteness of this fit outcome,
+    /// returning a typed [`EngineError`] (`NonFinite`, `SingularHessian`, or `NonConvergence`)
+    /// without matching error-message substrings (`ARCH-04`).
+    pub fn check_status(&self) -> EngineResult<()> {
+        if !self.nll.is_finite() || self.values.iter().any(|v| !v.is_finite()) {
+            return Err(EngineError::non_finite("fit", self.message.clone()));
+        }
+        if !self.converged {
+            let hessian_bad = !self.names.is_empty()
+                && (self.covariance.iter().any(|v| !v.is_finite())
+                    || self.errors.iter().any(|e| !e.is_finite()));
+            if hessian_bad {
+                return Err(EngineError::singular_hessian("fit", self.message.clone()));
+            }
+            return Err(EngineError::non_convergence("fit", self.message.clone()));
+        }
+        Ok(())
+    }
 }
 
 /// A distinct minimum found by `find_minima`: the best fit that reached it, and how many starts did.
@@ -170,6 +190,18 @@ impl MinimizeResult {
             at_bound,
         }
     }
+
+    /// Inspect finiteness and convergence of this minimization outcome, returning a typed
+    /// [`EngineError`] (`NonFinite` or `NonConvergence`) directly (`ARCH-04`).
+    pub fn check_status(&self) -> EngineResult<()> {
+        if !self.nll.is_finite() || self.point.iter().any(|v| !v.is_finite()) {
+            return Err(EngineError::non_finite("minimize", "NLL is not finite"));
+        }
+        if !self.converged {
+            return Err(EngineError::non_convergence("minimize", "did not converge"));
+        }
+        Ok(())
+    }
 }
 
 /// Second-order curvature and covariance diagnostics produced by [`hesse`].
@@ -191,6 +223,26 @@ pub struct Covariance {
     pub positive_definite: bool,
     /// Free parameters held at an active box bound by their gradient.
     pub at_bound: Vec<String>,
+}
+
+impl Covariance {
+    /// Verify finiteness and strict positive-definiteness of the free-block Hessian, returning
+    /// [`EngineError::NonFinite`] or [`EngineError::SingularHessian`] on failure (`ARCH-04`).
+    pub fn check_spd(&self) -> EngineResult<()> {
+        if !self.hessian.iter().all(|v| v.is_finite()) {
+            return Err(EngineError::non_finite(
+                "hesse",
+                "Hessian contains non-finite entries",
+            ));
+        }
+        if !self.positive_definite {
+            return Err(EngineError::singular_hessian(
+                "hesse",
+                "Hessian not positive definite",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Cached second-order curvature metric (exact Hessian on the free parameters at a reference point,
@@ -594,7 +646,19 @@ pub fn find_minima(
     spread: f64,
     log: &dyn Fn(&str),
 ) -> Result<Vec<Minimum>, String> {
-    find_minima_from(
+    find_minima_typed(model, fixed, starts, seed, spread, log).map_err(String::from)
+}
+
+/// Typed variant of [`find_minima`] returning [`EngineError`] directly (`ARCH-04`).
+pub fn find_minima_typed(
+    model: &Model,
+    fixed: &[(String, f64)],
+    starts: usize,
+    seed: u64,
+    spread: f64,
+    log: &dyn Fn(&str),
+) -> EngineResult<Vec<Minimum>> {
+    find_minima_from_typed(
         model,
         fixed,
         &random_starts(model, starts, seed, spread),
@@ -609,9 +673,19 @@ pub fn find_minima_from(
     starts: &[Vec<f64>],
     log: &dyn Fn(&str),
 ) -> Result<Vec<Minimum>, String> {
+    find_minima_from_typed(model, fixed, starts, log).map_err(String::from)
+}
+
+/// Typed variant of [`find_minima_from`] returning [`EngineError`] directly (`ARCH-04`).
+pub fn find_minima_from_typed(
+    model: &Model,
+    fixed: &[(String, f64)],
+    starts: &[Vec<f64>],
+    log: &dyn Fn(&str),
+) -> EngineResult<Vec<Minimum>> {
     let mut found: Vec<Minimum> = Vec::new();
     for start in starts {
-        let r = fit(model, fixed, Some(start), &crate::quiet)?;
+        let r = fit_typed(model, fixed, Some(start), &crate::quiet)?;
         match found.iter_mut().find(|m| same_minimum(&m.result, &r)) {
             Some(m) => {
                 m.starts += 1;
@@ -1220,10 +1294,16 @@ struct ResolvedFixed {
 fn resolve_fixed_and_bb(
     model: &Model,
     fixed: &[(String, f64)],
-) -> Result<ResolvedFixed, String> {
+) -> EngineResult<ResolvedFixed> {
     let mut bb_overrides: Vec<(usize, f64)> = Vec::new();
     let mut held: Vec<(usize, f64)> = Vec::with_capacity(fixed.len() + model.constant.len());
     for (name, val) in fixed {
+        if !val.is_finite() {
+            return Err(EngineError::invalid_argument(
+                "fit",
+                format!("fixed parameter '{name}' value must be finite, got {val}"),
+            ));
+        }
         if let Some(idx) = model.names.iter().position(|n| n == name) {
             if let Some(existing) = held.iter_mut().find(|(i, _)| *i == idx) {
                 existing.1 = *val;
@@ -1233,7 +1313,10 @@ fn resolve_fixed_and_bb(
         } else if let Some(bin_idx) = model.bb_index(name) {
             bb_overrides.push((bin_idx, *val));
         } else {
-            return Err(format!("cannot fix {name}: no such parameter"));
+            return Err(EngineError::invalid_argument(
+                "",
+                format!("cannot fix {name}: no such parameter"),
+            ));
         }
     }
     let overridden = if bb_overrides.is_empty() {
@@ -1362,7 +1445,16 @@ fn compute_covariance_from_hessian(
                         cov[(i, j)] = cov_free[(r, c)];
                     }
                 }
-                let errs = (0..n).map(|i| cov[(i, i)].max(0.0).sqrt()).collect();
+                let errs = (0..n)
+                    .map(|i| {
+                        let v = cov[(i, i)];
+                        if v.is_finite() && v >= 0.0 {
+                            v.sqrt()
+                        } else {
+                            f64::NAN
+                        }
+                    })
+                    .collect();
                 (true, cov, errs)
             }
             _ => (
@@ -1391,11 +1483,23 @@ pub fn hesse(
     point: &[f64],
     fixed: &[(String, f64)],
 ) -> Result<Covariance, String> {
+    hesse_typed(model, point, fixed).map_err(String::from)
+}
+
+/// Typed variant of [`hesse`] returning [`EngineError`] directly (`ARCH-04`).
+pub fn hesse_typed(
+    model: &Model,
+    point: &[f64],
+    fixed: &[(String, f64)],
+) -> EngineResult<Covariance> {
     if point.len() != model.names.len() {
-        return Err(format!(
-            "hesse: point length ({}) does not match model ({})",
-            point.len(),
-            model.names.len()
+        return Err(EngineError::invalid_argument(
+            "hesse",
+            format!(
+                "point length ({}) does not match model ({})",
+                point.len(),
+                model.names.len()
+            ),
         ));
     }
     let ResolvedFixed {
@@ -1483,6 +1587,16 @@ pub fn minimize(
     start: Option<&[f64]>,
     metric: Option<&Metric>,
 ) -> Result<MinimizeResult, String> {
+    minimize_typed(model, fixed, start, metric).map_err(String::from)
+}
+
+/// Typed variant of [`minimize`] returning [`EngineError::InvalidArgument`] on bad inputs (`ARCH-04`).
+pub fn minimize_typed(
+    model: &Model,
+    fixed: &[(String, f64)],
+    start: Option<&[f64]>,
+    metric: Option<&Metric>,
+) -> EngineResult<MinimizeResult> {
     let ResolvedFixed {
         overridden,
         held,
@@ -1494,9 +1608,9 @@ pub fn minimize(
     let raw_full = match start {
         Some(s) => {
             if s.len() != n_params {
-                return Err(format!(
-                    "minimize: start length ({}) does not match model ({n_params})",
-                    s.len()
+                return Err(EngineError::invalid_argument(
+                    "minimize",
+                    format!("start length ({}) does not match model ({n_params})", s.len()),
                 ));
             }
             s.to_vec()
@@ -1786,6 +1900,19 @@ pub fn minimize(
     })
 }
 
+/// Strict typed minimization returning [`EngineError::NonFinite`] or
+/// [`EngineError::NonConvergence`] whenever [`minimize_typed`] does not converge to a finite point.
+pub fn minimize_checked_typed(
+    model: &Model,
+    fixed: &[(String, f64)],
+    start: Option<&[f64]>,
+    metric: Option<&Metric>,
+) -> EngineResult<MinimizeResult> {
+    let res = minimize_typed(model, fixed, start, metric)?;
+    res.check_status()?;
+    Ok(res)
+}
+
 /// Fit `model` with the parameters in `fixed` held at their values, from `start` (a full parameter vector; the
 /// model's initial values if `None`). Every step is reported through `log`.
 pub fn fit(
@@ -1794,7 +1921,31 @@ pub fn fit(
     start: Option<&[f64]>,
     log: &dyn Fn(&str),
 ) -> Result<FitResult, String> {
-    fit_with(model, fixed, start, 1e-6, 50, log)
+    fit_typed(model, fixed, start, log).map_err(String::from)
+}
+
+/// Typed variant of [`fit`] returning [`EngineError`] directly (`ARCH-04`).
+pub fn fit_typed(
+    model: &Model,
+    fixed: &[(String, f64)],
+    start: Option<&[f64]>,
+    log: &dyn Fn(&str),
+) -> EngineResult<FitResult> {
+    fit_with_typed(model, fixed, start, 1e-6, 50, log)
+}
+
+/// Strict typed variant of [`fit`] that also converts non-finite NLL, singular Hessian, or
+/// non-convergence into [`EngineError::NonFinite`], [`EngineError::SingularHessian`], or
+/// [`EngineError::NonConvergence`] (`ARCH-04`).
+pub fn fit_checked_typed(
+    model: &Model,
+    fixed: &[(String, f64)],
+    start: Option<&[f64]>,
+    log: &dyn Fn(&str),
+) -> EngineResult<FitResult> {
+    let res = fit_typed(model, fixed, start, log)?;
+    res.check_status()?;
+    Ok(res)
 }
 
 /// `fit` with its EDM tolerance and the most Newton steps it takes.
@@ -1806,6 +1957,24 @@ pub fn fit_with(
     max_newton: usize,
     log: &dyn Fn(&str),
 ) -> Result<FitResult, String> {
+    fit_with_typed(model, fixed, start, tolerance, max_newton, log).map_err(String::from)
+}
+
+/// Typed variant of [`fit_with`] returning [`EngineError`] directly (`ARCH-04`).
+pub fn fit_with_typed(
+    model: &Model,
+    fixed: &[(String, f64)],
+    start: Option<&[f64]>,
+    tolerance: f64,
+    max_newton: usize,
+    log: &dyn Fn(&str),
+) -> EngineResult<FitResult> {
+    if !tolerance.is_finite() || tolerance <= 0.0 {
+        return Err(EngineError::invalid_argument(
+            "fit",
+            format!("EDM tolerance must be finite and > 0, got {tolerance}"),
+        ));
+    }
     let t0 = Instant::now();
     let ResolvedFixed {
         overridden,
@@ -1813,9 +1982,22 @@ pub fn fit_with(
         free,
     } = resolve_fixed_and_bb(model, fixed)?;
     let model = overridden.as_ref().unwrap_or(model);
-    let mut full = start
-        .map(|s| s.to_vec())
-        .unwrap_or_else(|| model.initial.clone());
+    let mut full = match start {
+        Some(s) => {
+            if s.len() != model.names.len() {
+                return Err(EngineError::invalid_argument(
+                    "fit",
+                    format!(
+                        "start length ({}) does not match model ({})",
+                        s.len(),
+                        model.names.len()
+                    ),
+                ));
+            }
+            s.to_vec()
+        }
+        None => model.initial.clone(),
+    };
     for &(idx, value) in &held {
         full[idx] = value;
     }

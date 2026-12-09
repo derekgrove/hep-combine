@@ -17,20 +17,52 @@ use hep_root::file::{latest_cycles, Key};
 use hep_root::{AnyHistogram, LocalFile, RootFile};
 
 use crate::datacard::{Datacard, ShapesLine};
+use crate::error::{EngineError, EngineResult};
 use crate::model::McErrors;
 
 /// Maximum byte allocation permitted for any single ROOT header/directory/key payload (`EXT-35`).
 const MAX_ROOT_HEADER_ALLOC: u64 = 256 * 1024 * 1024;
+
+fn be_u32(buf: &[u8], off: usize, path: &Path, label: &str) -> EngineResult<u32> {
+    let s = buf.get(off..off + 4).ok_or_else(|| {
+        EngineError::shape(
+            Some(path.display().to_string()),
+            format!("corrupted ROOT header: truncated {label} at offset {off}"),
+        )
+    })?;
+    Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn be_u64(buf: &[u8], off: usize, path: &Path, label: &str) -> EngineResult<u64> {
+    let s = buf.get(off..off + 8).ok_or_else(|| {
+        EngineError::shape(
+            Some(path.display().to_string()),
+            format!("corrupted ROOT header: truncated {label} at offset {off}"),
+        )
+    })?;
+    Ok(u64::from_be_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
+}
 
 fn read_exact_at(
     file: &mut std::fs::File,
     offset: u64,
     buf: &mut [u8],
     path: &Path,
-) -> Result<(), ShapeReadError> {
+) -> EngineResult<()> {
     file.seek(SeekFrom::Start(offset))
         .and_then(|_| file.read_exact(buf))
-        .map_err(|err| ShapeReadError::Other(format!("{}: truncated ROOT header at offset {offset}: {err}", path.display())))
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                EngineError::shape(
+                    Some(path.display().to_string()),
+                    format!("truncated ROOT header at offset {offset}: {err}"),
+                )
+            } else {
+                EngineError::io_with_path(path.display().to_string(), err)
+            }
+        })
 }
 
 /// Pre-open binary sanity check for ROOT `.root` files (`EXT-35`).
@@ -41,101 +73,103 @@ fn read_exact_at(
 /// actual file size on disk and [`MAX_ROOT_HEADER_ALLOC`] (`256 MiB`) BEFORE calling
 /// `hep_root::RootFile::open`, preventing multi-gigabyte OOM allocations on corrupted/crafted files.
 pub fn validate_root_header(path: &Path) -> Result<u64, String> {
-    validate_root_header_inner(path).map_err(ShapeReadError::into_string)
+    validate_root_header_typed(path).map_err(String::from)
 }
 
-fn validate_root_header_inner(path: &Path) -> Result<u64, ShapeReadError> {
-    let mut file = std::fs::File::open(path).map_err(|err| {
-        let msg = format!("{}: {err}", path.display());
-        if err.kind() == std::io::ErrorKind::NotFound {
-            ShapeReadError::NotFound(msg)
-        } else {
-            ShapeReadError::Other(msg)
-        }
-    })?;
+/// Typed variant of [`validate_root_header`] returning [`EngineError::Io`] for filesystem errors
+/// and [`EngineError::ShapeError`] for malformed or out-of-bounds ROOT headers (`ARCH-04`).
+pub fn validate_root_header_typed(path: &Path) -> EngineResult<u64> {
+    let path_str = path.display().to_string();
+    let mut file = std::fs::File::open(path).map_err(|err| EngineError::io_with_path(&path_str, err))?;
     let file_len = file
         .metadata()
-        .map_err(|err| ShapeReadError::Other(format!("{}: {err}", path.display())))?
+        .map_err(|err| EngineError::io_with_path(&path_str, err))?
         .len();
     if file_len < 64 {
-        return Err(ShapeReadError::Other(format!(
-            "{}: corrupted ROOT header: file too small ({file_len} bytes)",
-            path.display()
-        )));
+        return Err(EngineError::shape(
+            Some(path_str),
+            format!("corrupted ROOT header: file too small ({file_len} bytes)"),
+        ));
     }
     let head_len = (file_len as usize).min(2048);
     let mut head = vec![0u8; head_len];
     read_exact_at(&mut file, 0, &mut head, path)?;
     if &head[0..4] != b"root" {
-        return Err(ShapeReadError::Other(format!(
-            "{}: invalid ROOT file magic (expected 'root')",
-            path.display()
-        )));
+        return Err(EngineError::shape(
+            Some(path_str),
+            "invalid ROOT file magic (expected 'root')",
+        ));
     }
-    let version = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
-    let begin = u32::from_be_bytes([head[8], head[9], head[10], head[11]]) as u64;
+    let version = be_u32(&head, 4, path, "fVersion")?;
+    let begin = be_u32(&head, 8, path, "fBEGIN")? as u64;
     let large = version >= 1_000_000;
     let (end, seek_free, nbytes_free, nbytes_name, seek_info, nbytes_info) = if large {
         if head_len < 57 {
-            return Err(ShapeReadError::Other(format!(
-                "{}: truncated 64-bit ROOT file header",
-                path.display()
-            )));
+            return Err(EngineError::shape(
+                Some(path_str),
+                "truncated 64-bit ROOT file header",
+            ));
         }
         (
-            u64::from_be_bytes(head[12..20].try_into().unwrap()),
-            u64::from_be_bytes(head[20..28].try_into().unwrap()),
-            u32::from_be_bytes(head[28..32].try_into().unwrap()) as u64,
-            u32::from_be_bytes(head[36..40].try_into().unwrap()) as u64,
-            u64::from_be_bytes(head[45..53].try_into().unwrap()),
-            u32::from_be_bytes(head[53..57].try_into().unwrap()) as u64,
+            be_u64(&head, 12, path, "fEND")?,
+            be_u64(&head, 20, path, "fSeekFree")?,
+            be_u32(&head, 28, path, "fNbytesFree")? as u64,
+            be_u32(&head, 36, path, "fNbytesName")? as u64,
+            be_u64(&head, 45, path, "fSeekInfo")?,
+            be_u32(&head, 53, path, "fNbytesInfo")? as u64,
         )
     } else {
         (
-            u32::from_be_bytes(head[12..16].try_into().unwrap()) as u64,
-            u32::from_be_bytes(head[16..20].try_into().unwrap()) as u64,
-            u32::from_be_bytes(head[20..24].try_into().unwrap()) as u64,
-            u32::from_be_bytes(head[28..32].try_into().unwrap()) as u64,
-            u32::from_be_bytes(head[37..41].try_into().unwrap()) as u64,
-            u32::from_be_bytes(head[41..45].try_into().unwrap()) as u64,
+            be_u32(&head, 12, path, "fEND")? as u64,
+            be_u32(&head, 16, path, "fSeekFree")? as u64,
+            be_u32(&head, 20, path, "fNbytesFree")? as u64,
+            be_u32(&head, 28, path, "fNbytesName")? as u64,
+            be_u32(&head, 37, path, "fSeekInfo")? as u64,
+            be_u32(&head, 41, path, "fNbytesInfo")? as u64,
         )
     };
 
     if begin < 32 || begin > file_len {
-        return Err(ShapeReadError::Other(format!(
-            "{}: corrupted ROOT header: fBEGIN ({begin}) out of file range ({file_len} bytes)",
-            path.display()
-        )));
+        return Err(EngineError::shape(
+            Some(path_str),
+            format!("corrupted ROOT header: fBEGIN ({begin}) out of file range ({file_len} bytes)"),
+        ));
     }
     if end > file_len {
-        return Err(ShapeReadError::Other(format!(
-            "{}: corrupted ROOT header: fEND ({end}) exceeds file size ({file_len} bytes)",
-            path.display()
-        )));
+        return Err(EngineError::shape(
+            Some(path_str),
+            format!("corrupted ROOT header: fEND ({end}) exceeds file size ({file_len} bytes)"),
+        ));
     }
     if nbytes_info > MAX_ROOT_HEADER_ALLOC
         || nbytes_info > file_len
         || (seek_info > 0 && seek_info.saturating_add(nbytes_info) > file_len)
     {
-        return Err(ShapeReadError::Other(format!(
-            "{}: corrupted ROOT header: fNbytesInfo ({nbytes_info}) at fSeekInfo ({seek_info}) exceeds file size ({file_len} bytes) or 256 MiB limit",
-            path.display()
-        )));
+        return Err(EngineError::shape(
+            Some(path_str),
+            format!(
+                "corrupted ROOT header: fNbytesInfo ({nbytes_info}) at fSeekInfo ({seek_info}) exceeds file size ({file_len} bytes) or 256 MiB limit"
+            ),
+        ));
     }
     if nbytes_free > MAX_ROOT_HEADER_ALLOC
         || nbytes_free > file_len
         || (seek_free > 0 && seek_free.saturating_add(nbytes_free) > file_len)
     {
-        return Err(ShapeReadError::Other(format!(
-            "{}: corrupted ROOT header: fNbytesFree ({nbytes_free}) at fSeekFree ({seek_free}) exceeds file size ({file_len} bytes) or 256 MiB limit",
-            path.display()
-        )));
+        return Err(EngineError::shape(
+            Some(path_str),
+            format!(
+                "corrupted ROOT header: fNbytesFree ({nbytes_free}) at fSeekFree ({seek_free}) exceeds file size ({file_len} bytes) or 256 MiB limit"
+            ),
+        ));
     }
     if nbytes_name > MAX_ROOT_HEADER_ALLOC || begin.saturating_add(nbytes_name) > file_len {
-        return Err(ShapeReadError::Other(format!(
-            "{}: corrupted ROOT header: fNbytesName ({nbytes_name}) at fBEGIN ({begin}) exceeds file size ({file_len} bytes)",
-            path.display()
-        )));
+        return Err(EngineError::shape(
+            Some(path_str),
+            format!(
+                "corrupted ROOT header: fNbytesName ({nbytes_name}) at fBEGIN ({begin}) exceeds file size ({file_len} bytes)"
+            ),
+        ));
     }
 
     // Validate top key header at fBEGIN
@@ -148,10 +182,12 @@ fn validate_root_header_inner(path: &Path) -> Result<u64, ShapeReadError> {
             || (top_nbytes as u64) > file_len
             || begin.saturating_add(top_nbytes as u64) > file_len
         {
-            return Err(ShapeReadError::Other(format!(
-                "{}: corrupted ROOT header: top key fNbytes ({top_nbytes}) exceeds file size ({file_len} bytes) or 256 MiB limit",
-                path.display()
-            )));
+            return Err(EngineError::shape(
+                Some(path_str),
+                format!(
+                    "corrupted ROOT header: top key fNbytes ({top_nbytes}) exceeds file size ({file_len} bytes) or 256 MiB limit"
+                ),
+            ));
         }
     }
 
@@ -159,36 +195,40 @@ fn validate_root_header_inner(path: &Path) -> Result<u64, ShapeReadError> {
     let dir_start = begin + nbytes_name;
     let avail_dir = file_len.saturating_sub(dir_start);
     if avail_dir < 30 {
-        return Err(ShapeReadError::Other(format!(
-            "{}: corrupted ROOT header: top directory at offset {dir_start} truncated ({avail_dir} bytes left)",
-            path.display()
-        )));
+        return Err(EngineError::shape(
+            Some(path_str),
+            format!(
+                "corrupted ROOT header: top directory at offset {dir_start} truncated ({avail_dir} bytes left)"
+            ),
+        ));
     }
     let dir_read_len = (avail_dir as usize).min(42);
     let mut dir_buf = vec![0u8; dir_read_len];
     read_exact_at(&mut file, dir_start, &mut dir_buf, path)?;
     let dir_version = u16::from_be_bytes([dir_buf[0], dir_buf[1]]);
-    let nbytes_keys = u32::from_be_bytes([dir_buf[10], dir_buf[11], dir_buf[12], dir_buf[13]]) as u64;
+    let nbytes_keys = be_u32(&dir_buf, 10, path, "TDirectory.fNbytesKeys")? as u64;
     let seek_keys = if dir_version > 1000 {
         if dir_read_len < 42 {
-            return Err(ShapeReadError::Other(format!(
-                "{}: corrupted ROOT header: 64-bit top directory truncated",
-                path.display()
-            )));
+            return Err(EngineError::shape(
+                Some(path_str),
+                "corrupted ROOT header: 64-bit top directory truncated",
+            ));
         }
-        u64::from_be_bytes(dir_buf[34..42].try_into().unwrap())
+        be_u64(&dir_buf, 34, path, "TDirectory.fSeekKeys")?
     } else {
-        u32::from_be_bytes([dir_buf[26], dir_buf[27], dir_buf[28], dir_buf[29]]) as u64
+        be_u32(&dir_buf, 26, path, "TDirectory.fSeekKeys")? as u64
     };
 
     if nbytes_keys > MAX_ROOT_HEADER_ALLOC
         || nbytes_keys > file_len
         || seek_keys.saturating_add(nbytes_keys) > file_len
     {
-        return Err(ShapeReadError::Other(format!(
-            "{}: corrupted ROOT header: fNbytesKeys ({nbytes_keys}) at fSeekKeys ({seek_keys}) exceeds file size ({file_len} bytes) or 256 MiB limit",
-            path.display()
-        )));
+        return Err(EngineError::shape(
+            Some(path_str),
+            format!(
+                "corrupted ROOT header: fNbytesKeys ({nbytes_keys}) at fSeekKeys ({seek_keys}) exceeds file size ({file_len} bytes) or 256 MiB limit"
+            ),
+        ));
     }
 
     // Validate key-list TKey header at fSeekKeys (`fNbytes`, `fObjlen`)
@@ -203,17 +243,19 @@ fn validate_root_header_inner(path: &Path) -> Result<u64, ShapeReadError> {
             || seek_keys.saturating_add(kl_nbytes as u64) > file_len
             || kl_obj_len > MAX_ROOT_HEADER_ALLOC
         {
-            return Err(ShapeReadError::Other(format!(
-                "{}: corrupted ROOT header: key-list TKey fNbytes ({kl_nbytes}) / fObjlen ({kl_obj_len}) exceeds file size ({file_len} bytes) or 256 MiB limit",
-                path.display()
-            )));
+            return Err(EngineError::shape(
+                Some(path_str),
+                format!(
+                    "corrupted ROOT header: key-list TKey fNbytes ({kl_nbytes}) / fObjlen ({kl_obj_len}) exceeds file size ({file_len} bytes) or 256 MiB limit"
+                ),
+            ));
         }
     }
 
     Ok(file_len)
 }
 
-fn validate_key_bounds(k: &Key, file_len: u64, path: &Path, key_label: &str) -> Result<(), ShapeReadError> {
+fn validate_key_bounds(k: &Key, file_len: u64, path: &Path, key_label: &str) -> EngineResult<()> {
     let nbytes = k.nbytes as u64;
     let obj_len = k.obj_len as u64;
     if nbytes > MAX_ROOT_HEADER_ALLOC
@@ -221,11 +263,13 @@ fn validate_key_bounds(k: &Key, file_len: u64, path: &Path, key_label: &str) -> 
         || nbytes > file_len
         || k.seek_key.saturating_add(nbytes) > file_len
     {
-        return Err(ShapeReadError::Other(format!(
-            "{}:{key_label}: corrupted ROOT key (fNbytes={nbytes}, fObjlen={obj_len}, fSeekKey={}, file_len={file_len})",
-            path.display(),
-            k.seek_key
-        )));
+        return Err(EngineError::shape(
+            Some(format!("{}:{key_label}", path.display())),
+            format!(
+                "corrupted ROOT key (fNbytes={nbytes}, fObjlen={obj_len}, fSeekKey={}, file_len={file_len})",
+                k.seek_key
+            ),
+        ));
     }
     Ok(())
 }
@@ -316,7 +360,7 @@ struct ReadHist {
 
 /// Extract flattened bin values, bin errors (`sqrt(fSumw2)` or `sqrt(|content|)`), and exact physical bin edges
 /// from a 1D (`TH1*`) or 2D (`TH2*`) histogram.
-fn extract_histogram(hist: AnyHistogram, path: &Path, key: &str) -> Result<ReadHist, String> {
+fn extract_histogram(hist: AnyHistogram, path: &Path, key: &str) -> EngineResult<ReadHist> {
     match hist {
         AnyHistogram::One(h) => {
             let values = h.values().to_vec();
@@ -332,9 +376,12 @@ fn extract_histogram(hist: AnyHistogram, path: &Path, key: &str) -> Result<ReadH
             // outer ix in 0..nx, inner iy in 0..ny, flat index = ix * ny + iy.
             for ix in 0..nx {
                 for iy in 0..ny {
-                    let cell = h
-                        .cell(ix + 1, iy + 1)
-                        .ok_or_else(|| format!("{}:{key}: out-of-range 2D bin ({}, {})", path.display(), ix + 1, iy + 1))?;
+                    let cell = h.cell(ix + 1, iy + 1).ok_or_else(|| {
+                        EngineError::shape(
+                            Some(format!("{}:{key}", path.display())),
+                            format!("out-of-range 2D bin ({}, {})", ix + 1, iy + 1),
+                        )
+                    })?;
                     values.push(h.contents[cell]);
                     errors.push(h.variance(cell).sqrt());
                 }
@@ -345,10 +392,13 @@ fn extract_histogram(hist: AnyHistogram, path: &Path, key: &str) -> Result<ReadH
             };
             Ok(ReadHist { values, errors, edges })
         }
-        AnyHistogram::Three(h) => Err(format!(
-            "{}:{key}: 3D histograms ({}) are not supported yet",
-            path.display(),
-            h.class_name
+        AnyHistogram::Three(h) => Err(EngineError::unsupported(
+            format!("3D histogram ({})", h.class_name),
+            format!(
+                "{}:{key}: 3D histograms ({}) are not supported yet",
+                path.display(),
+                h.class_name
+            ),
         )),
     }
 }
@@ -400,16 +450,19 @@ fn is_hist_sentinel(v: f64) -> bool {
 /// (`CARD-11`, matching Combine's `ShapeTools` "Duplicate definition" check).
 fn build_rules(
     shapes: &[ShapesLine],
-) -> Result<HashMap<(&str, &str), &ShapesLine>, String> {
+) -> EngineResult<HashMap<(&str, &str), &ShapesLine>> {
     let mut rules = HashMap::with_capacity(shapes.len());
     for l in shapes {
         if rules
             .insert((l.process.as_str(), l.channel.as_str()), l)
             .is_some()
         {
-            return Err(format!(
-                "duplicate shapes definition for process '{}' in channel '{}'",
-                l.process, l.channel
+            return Err(EngineError::shape(
+                None,
+                format!(
+                    "duplicate shapes definition for process '{}' in channel '{}'",
+                    l.process, l.channel
+                ),
             ));
         }
     }
@@ -436,6 +489,12 @@ fn normalize_path(path: &Path) -> PathBuf {
 /// (content, error) of every cell of the card, in the order of `card.cells`, from the shapes files; `(0, 0)` for
 /// cells whose shapes line says `FAKE`. Each file is reported through `log` when first opened.
 pub fn read_cells(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<McErrors, String> {
+    read_cells_typed(card, mass, log).map_err(String::from)
+}
+
+/// Typed variant of [`read_cells`] returning [`EngineError::Io`], [`EngineError::ShapeError`], or
+/// [`EngineError::Unsupported`] directly (`ARCH-04`).
+pub fn read_cells_typed(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> EngineResult<McErrors> {
     let rules = build_rules(&card.shapes)?;
     let mut files: HashMap<PathBuf, Opened> = HashMap::new();
     let mut out = vec![(0.0, 0.0); card.cells.len()];
@@ -450,7 +509,10 @@ pub fn read_cells(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<McE
         ]
         .iter()
         .find_map(|k| rules.get(k).copied()) else {
-            return Err(format!("no shapes line covers process {p} in bin {b}"));
+            return Err(EngineError::shape(
+                None,
+                format!("no shapes line covers process {p} in bin {b}"),
+            ));
         };
         if line.file == "FAKE" {
             continue;
@@ -460,10 +522,11 @@ pub fn read_cells(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<McE
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
                 log(&format!("  reading histograms from {}", path.display()));
-                let file_len = validate_root_header(&path)?;
-                let file = LocalFile::open(&path)
-                    .and_then(RootFile::open)
-                    .map_err(|err| format!("{}: {err}", path.display()))?;
+                let file_len = validate_root_header_typed(&path)?;
+                let local = LocalFile::open(&path)
+                    .map_err(|err| map_hep_root_error(&path, None, err))?;
+                let file = RootFile::open(local)
+                    .map_err(|err| map_hep_root_error(&path, None, err))?;
                 e.insert(Opened {
                     file,
                     file_len,
@@ -483,7 +546,7 @@ pub fn read_cells(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<McE
                     .map(|k| (k.name.clone(), k.clone()))
                     .collect(),
                 Err(hep_root::Error::KeyNotFound(_)) => HashMap::new(),
-                Err(e) => return Err(format!("{}:{dir}: {e}", path.display())),
+                Err(e) => return Err(map_hep_root_error(&path, Some(dir), e)),
             };
             opened.directories.insert(dir.to_string(), keys);
         }
@@ -491,29 +554,49 @@ pub fn read_cells(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<McE
             missing.push(key);
             continue;
         };
-        validate_key_bounds(k, opened.file_len, &path, &key).map_err(ShapeReadError::into_string)?;
+        validate_key_bounds(k, opened.file_len, &path, &key)?;
         let h = opened
             .file
             .any_histogram(k)
-            .map_err(|e| format!("{}:{key}: {e}", path.display()))?;
+            .map_err(|e| map_hep_root_error(&path, Some(&key), e))?;
         let rh = extract_histogram(h, &path, &key)?;
         if rh.values.len() != 1 {
-            return Err(format!(
-                "{}:{key} has {} bins; only one-bin channels are supported in read_cells (use shapes::expand for multi-bin/2D channels)",
-                path.display(),
-                rh.values.len()
+            return Err(EngineError::shape(
+                Some(format!("{}:{key}", path.display())),
+                format!(
+                    "has {} bins; only one-bin channels are supported in read_cells (use shapes::expand for multi-bin/2D channels)",
+                    rh.values.len()
+                ),
             ));
         }
         out[i] = (rh.values[0], rh.errors[0]);
     }
     if !missing.is_empty() {
-        return Err(format!(
-            "{} histograms not found, e.g. {:?}",
-            missing.len(),
-            &missing[..missing.len().min(3)]
+        return Err(EngineError::shape(
+            None,
+            format!(
+                "{} histograms not found, e.g. {:?}",
+                missing.len(),
+                &missing[..missing.len().min(3)]
+            ),
         ));
     }
     Ok(out)
+}
+
+fn map_hep_root_error(path: &Path, subkey: Option<&str>, err: hep_root::Error) -> EngineError {
+    match err {
+        hep_root::Error::Io(io_err) if io_err.kind() != std::io::ErrorKind::UnexpectedEof => {
+            EngineError::io_with_path(path.display().to_string(), io_err)
+        }
+        other => {
+            let loc = match subkey {
+                Some(k) if !k.is_empty() => format!("{}:{k}", path.display()),
+                _ => path.display().to_string(),
+            };
+            EngineError::shape(Some(loc), other.to_string())
+        }
+    }
 }
 
 // ---- shape channels: multi-bin (1D & 2D) histograms and shape systematics ----
@@ -543,22 +626,6 @@ impl Expanded {
     }
 }
 
-/// Internal structured error for [`Reader::get`] so callers distinguish a missing shapes file
-/// from corrupt ROOT payloads or unsupported shapes without matching error-message substrings.
-#[derive(Debug, Clone)]
-enum ShapeReadError {
-    NotFound(String),
-    Other(String),
-}
-
-impl ShapeReadError {
-    fn into_string(self) -> String {
-        match self {
-            ShapeReadError::NotFound(msg) | ShapeReadError::Other(msg) => msg,
-        }
-    }
-}
-
 /// Opens each shapes file once and fetches 1D or 2D histograms.
 struct Reader<'c> {
     rules: HashMap<(&'c str, &'c str), &'c ShapesLine>,
@@ -570,7 +637,7 @@ struct Reader<'c> {
 
 impl Reader<'_> {
     /// The rule's histogram with `$SYSTEMATIC` filled: `Ok(None)` when absent (or FAKE).
-    fn get(&mut self, process: &str, channel: &str, syst: Option<&str>) -> Result<Option<ReadHist>, ShapeReadError> {
+    fn get(&mut self, process: &str, channel: &str, syst: Option<&str>) -> EngineResult<Option<ReadHist>> {
         let found = [(process, channel), ("*", channel), (process, "*"), ("*", "*")].iter().find_map(|k| self.rules.get(k).copied());
         let Some(line) = found else { return Ok(None) };
         if line.file == "FAKE" {
@@ -592,20 +659,11 @@ impl Reader<'_> {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
                 (self.log)(&format!("  reading histograms from {}", path.display()));
-                let file_len = validate_root_header_inner(&path)?;
-                let file = LocalFile::open(&path)
-                    .and_then(RootFile::open)
-                    .map_err(|err| {
-                        let msg = format!("{}: {err}", path.display());
-                        match &err {
-                            hep_root::Error::Io(io_err)
-                                if io_err.kind() == std::io::ErrorKind::NotFound =>
-                            {
-                                ShapeReadError::NotFound(msg)
-                            }
-                            _ => ShapeReadError::Other(msg),
-                        }
-                    })?;
+                let file_len = validate_root_header_typed(&path)?;
+                let local = LocalFile::open(&path)
+                    .map_err(|err| map_hep_root_error(&path, None, err))?;
+                let file = RootFile::open(local)
+                    .map_err(|err| map_hep_root_error(&path, None, err))?;
                 e.insert(Opened {
                     file,
                     file_len,
@@ -615,16 +673,17 @@ impl Reader<'_> {
         };
         let key = name(&template, process, channel, &self.mass);
         if key.contains(':') {
-            return Err(ShapeReadError::Other(format!(
-                "{key}: shapes from a RooWorkspace are not supported yet"
-            )));
+            return Err(EngineError::unsupported(
+                "RooWorkspace shapes",
+                format!("{key}: shapes from a RooWorkspace are not supported yet"),
+            ));
         }
         let (dir, hist) = key.trim_matches('/').rsplit_once('/').unwrap_or(("", key.trim_matches('/')));
         if !opened.directories.contains_key(dir) {
             let keys = match opened.file.directory_keys_at(dir) {
                 Ok(keys) => latest_cycles(&keys).into_iter().map(|k| (k.name.clone(), k.clone())).collect(),
                 Err(hep_root::Error::KeyNotFound(_)) => HashMap::new(),
-                Err(e) => return Err(ShapeReadError::Other(format!("{}:{dir}: {e}", path.display()))),
+                Err(e) => return Err(map_hep_root_error(&path, Some(dir), e)),
             };
             opened.directories.insert(dir.to_string(), keys);
         }
@@ -633,10 +692,8 @@ impl Reader<'_> {
         let h = opened
             .file
             .any_histogram(k)
-            .map_err(|e| ShapeReadError::Other(format!("{}:{key}: {e}", path.display())))?;
-        extract_histogram(h, &path, &key)
-            .map(Some)
-            .map_err(ShapeReadError::Other)
+            .map_err(|e| map_hep_root_error(&path, Some(&key), e))?;
+        extract_histogram(h, &path, &key).map(Some)
     }
 
     /// Sorted, deduplicated, canonicalized (or lexically normalized) paths of all ROOT files opened.
@@ -657,6 +714,12 @@ impl Reader<'_> {
 /// For counting or `FAKE` channels without ROOT histograms, falls back to unit edges `[0.0, 1.0]`.
 /// A non-`FAKE` shapes rule pointing to a missing or corrupt ROOT file returns `Err` (`CARD-01`).
 pub fn read_bin_edges(card: &Datacard, mass: &str) -> Result<Vec<(String, BinEdges)>, String> {
+    read_bin_edges_typed(card, mass).map_err(String::from)
+}
+
+/// Typed variant of [`read_bin_edges`] returning [`EngineError::Io`], [`EngineError::ShapeError`],
+/// or [`EngineError::Unsupported`] directly (`ARCH-04`).
+pub fn read_bin_edges_typed(card: &Datacard, mass: &str) -> EngineResult<Vec<(String, BinEdges)>> {
     if card.shapes.is_empty() {
         return Ok(card.bins.iter().map(|ch| (ch.clone(), BinEdges::counting(1))).collect());
     }
@@ -666,22 +729,13 @@ pub fn read_bin_edges(card: &Datacard, mass: &str) -> Result<Vec<(String, BinEdg
     let mut reader = Reader { rules, mass: mass.into(), base, files: HashMap::new(), log: &quiet };
     let mut out = Vec::with_capacity(card.bins.len());
     for ch in &card.bins {
-        let mut found: Option<BinEdges> = None;
-        match reader.get("data_obs", ch, None) {
-            Ok(Some(h)) => found = Some(h.edges),
-            Ok(None) => {}
-            Err(e) => return Err(e.into_string()),
-        }
+        let mut found: Option<BinEdges> = reader.get("data_obs", ch, None)?.map(|h| h.edges);
         if found.is_none() {
             for (b, p) in &card.cells {
                 if b == ch {
-                    match reader.get(p, ch, None) {
-                        Ok(Some(h)) => {
-                            found = Some(h.edges);
-                            break;
-                        }
-                        Ok(None) => continue,
-                        Err(e) => return Err(e.into_string()),
+                    if let Some(h) = reader.get(p, ch, None)? {
+                        found = Some(h.edges);
+                        break;
                     }
                 }
             }
@@ -705,7 +759,17 @@ pub fn expand_with_files(
     mass: &str,
     log: &dyn Fn(&str),
 ) -> Result<(Option<ExpandedCard>, Vec<PathBuf>), String> {
-    let res = expand(card, mass, log)?;
+    expand_with_files_typed(card, mass, log).map_err(String::from)
+}
+
+/// Typed variant of [`expand_with_files`] producing [`EngineError::Io`], [`EngineError::ShapeError`],
+/// or [`EngineError::Unsupported`] directly without substring classification (`ARCH-04`, `CLI-16`).
+pub fn expand_with_files_typed(
+    card: &Datacard,
+    mass: &str,
+    log: &dyn Fn(&str),
+) -> EngineResult<(Option<ExpandedCard>, Vec<PathBuf>)> {
+    let res = expand_typed(card, mass, log)?;
     let files = res
         .as_ref()
         .map(|(_, _, extra)| extra.shape_files.clone())
@@ -718,10 +782,19 @@ pub fn expand_with_files(
 /// preserved in [`Expanded::bin_edges`] and opened ROOT paths in [`Expanded::shape_files`].
 /// Returns `None` when the card has no non-`FAKE` shapes files and needs no expansion, so the plain path applies.
 pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<ExpandedCard>, String> {
+    expand_typed(card, mass, log).map_err(String::from)
+}
+
+/// Typed variant of [`expand`] returning [`EngineError::Io`], [`EngineError::ShapeError`], or
+/// [`EngineError::Unsupported`] directly (`ARCH-04`).
+pub fn expand_typed(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> EngineResult<Option<ExpandedCard>> {
     use crate::model::{Morph, Template, TemplateMode};
     if card.shapes.is_empty() {
         if !card.shape_systs.is_empty() {
-            return Err("the card has shape systematics but no shapes line".into());
+            return Err(EngineError::shape(
+                None,
+                "the card has shape systematics but no shapes line",
+            ));
         }
         return Ok(None);
     }
@@ -736,7 +809,7 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
     // (or unresolved `$KEYWORD` path); only `FAKE` rules return `Ok(None)`.
     let mut nominal = Vec::with_capacity(card.cells.len());
     for (b, p) in &card.cells {
-        let h = reader.get(p, b, None).map_err(ShapeReadError::into_string)?;
+        let h = reader.get(p, b, None)?;
         nominal.push(h);
     }
     let mut width_map: HashMap<&str, usize> = HashMap::new();
@@ -747,12 +820,15 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
             *w = (*w).max(h.values.len());
             if let Some(existing) = edge_map.get(c.0.as_str()) {
                 if existing.dims() != h.edges.dims() {
-                    return Err(format!(
-                        "{} in {} has binning {:?}, the channel {:?}",
-                        c.1,
-                        c.0,
-                        h.edges.dims(),
-                        existing.dims()
+                    return Err(EngineError::shape(
+                        None,
+                        format!(
+                            "{} in {} has binning {:?}, the channel {:?}",
+                            c.1,
+                            c.0,
+                            h.edges.dims(),
+                            existing.dims()
+                        ),
                     ));
                 }
             } else {
@@ -765,9 +841,7 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
     // missing files, bin mismatches, and `observation` vs `data_obs` normalization discrepancies.
     let mut data_obs_hists = Vec::with_capacity(card.bins.len());
     for ch in &card.bins {
-        let d = reader
-            .get("data_obs", ch, None)
-            .map_err(ShapeReadError::into_string)?;
+        let d = reader.get("data_obs", ch, None)?;
         data_obs_hists.push(d);
     }
     // Pure counting / `FAKE`-only cards that opened no ROOT files and need no expansion take the plain path.
@@ -795,14 +869,24 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
         let data = &data_obs_hists[j];
         if let Some(d) = data {
             if d.values.len() != widths[j] {
-                return Err(format!("channel {ch}: data_obs has {} bins, its templates {}", d.values.len(), widths[j]));
+                return Err(EngineError::shape(
+                    None,
+                    format!(
+                        "channel {ch}: data_obs has {} bins, its templates {}",
+                        d.values.len(),
+                        widths[j]
+                    ),
+                ));
             }
             if let Some(existing) = edge_map.get(ch.as_str()) {
                 if d.edges.dims() != existing.dims() {
-                    return Err(format!(
-                        "channel {ch}: data_obs has binning {:?}, its templates {:?}",
-                        d.edges.dims(),
-                        existing.dims()
+                    return Err(EngineError::shape(
+                        None,
+                        format!(
+                            "channel {ch}: data_obs has binning {:?}, its templates {:?}",
+                            d.edges.dims(),
+                            existing.dims()
+                        ),
                     ));
                 }
             } else {
@@ -810,27 +894,42 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
             }
             let data_norm: f64 = d.values.iter().sum();
             if !data_norm.is_finite() {
-                return Err(format!("channel {ch}: data_obs histogram has non-finite integral {data_norm}"));
+                return Err(EngineError::shape(
+                    None,
+                    format!("channel {ch}: data_obs histogram has non-finite integral {data_norm}"),
+                ));
             }
             // `CARD-04`: cross-check `data_obs` integral against `card.observation[j]` using
             // Combine's exact tolerance (`ShapeTools.py:539-544`).
             if !obs_from_hist {
                 if line < 0.0 {
-                    return Err(format!(
-                        "Mismatch in normalizations for observed data in bin {ch}: text {line}, shape {data_norm} (use -1 to take observation from data_obs)"
+                    return Err(EngineError::shape(
+                        None,
+                        format!(
+                            "Mismatch in normalizations for observed data in bin {ch}: text {line}, shape {data_norm} (use -1 to take observation from data_obs)"
+                        ),
                     ));
                 } else if (line == 0.0 && data_norm.abs() > 0.01)
                     || (line > 0.0 && (data_norm / line - 1.0).abs() > 0.005)
                 {
-                    return Err(format!(
-                        "Mismatch in normalizations for observed data in bin {ch}: text {line}, shape {data_norm}"
+                    return Err(EngineError::shape(
+                        None,
+                        format!(
+                            "Mismatch in normalizations for observed data in bin {ch}: text {line}, shape {data_norm}"
+                        ),
                     ));
                 }
             }
         } else if widths[j] > 1 {
-            return Err(format!("channel {ch}: no data_obs histogram"));
+            return Err(EngineError::shape(
+                None,
+                format!("channel {ch}: no data_obs histogram"),
+            ));
         } else if obs_from_hist {
-            return Err(format!("channel {ch}: observation is -1 but no data_obs histogram was found"));
+            return Err(EngineError::shape(
+                None,
+                format!("channel {ch}: observation is -1 but no data_obs histogram was found"),
+            ));
         }
         for k in 0..widths[j] {
             bins.push(if widths[j] == 1 { ch.clone() } else { format!("{ch}__b{}", k + 1) });
@@ -903,9 +1002,12 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
         .collect();
 
     for (i, (ch, p)) in card.cells.iter().enumerate() {
-        let &bin_idx = bin_index
-            .get(ch.as_str())
-            .ok_or_else(|| format!("cell ({ch}, {p}) references unknown channel '{ch}'"))?;
+        let &bin_idx = bin_index.get(ch.as_str()).ok_or_else(|| {
+            EngineError::shape(
+                None,
+                format!("cell ({ch}, {p}) references unknown channel '{ch}'"),
+            )
+        })?;
         let width = widths[bin_idx];
         first_cell.push(cells.len());
         let name_in = |k: usize| if width == 1 { ch.clone() } else { format!("{ch}__b{}", k + 1) };
@@ -922,14 +1024,25 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
             Some(h) => (h.values.clone(), h.errors.clone()),
             None if card.rates[i] == 0.0 => (vec![0.0; width], vec![0.0; width]),
             None if width == 1 && is_fake_cell => (vec![card.rates[i]], vec![0.0]),
-            None => return Err(format!("no histogram for process {p} in channel {ch}")),
+            None => {
+                return Err(EngineError::shape(
+                    None,
+                    format!("no histogram for process {p} in channel {ch}"),
+                ))
+            }
         };
         if h0.len() != width {
-            return Err(format!("{p} in {ch} has {} bins, the channel {width}", h0.len()));
+            return Err(EngineError::shape(
+                None,
+                format!("{p} in {ch} has {} bins, the channel {width}", h0.len()),
+            ));
         }
         let integral: f64 = h0.iter().sum();
         if !integral.is_finite() {
-            return Err(format!("{p} in {ch}: nominal template has non-finite integral {integral}"));
+            return Err(EngineError::shape(
+                None,
+                format!("{p} in {ch}: nominal template has non-finite integral {integral}"),
+            ));
         }
         // `REV-PHYS-01`: refuse negative-integral nominal templates and non-positive templates on
         // non-zero-rate processes loudly instead of silently zeroing `scale_shape` and dropping them.
@@ -938,9 +1051,12 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
         if nominal[i].is_some() {
             let has_nonzero_bin = h0.iter().any(|&v| v != 0.0);
             if integral < 0.0 || (integral == 0.0 && (card.rates[i] != 0.0 || has_nonzero_bin)) {
-                return Err(format!(
-                    "{p} in {ch}: nominal template has non-positive integral {integral} (card rate {})",
-                    card.rates[i]
+                return Err(EngineError::shape(
+                    None,
+                    format!(
+                        "{p} in {ch}: nominal template has non-positive integral {integral} (card rate {})",
+                        card.rates[i]
+                    ),
                 ));
             }
         }
@@ -954,25 +1070,34 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
             && card.rates[i] != 0.0
             && (card.rates[i] < 0.0 || (integral - rate).abs() > 0.01 * rate.max(1.0))
         {
-            return Err(format!("{p} in {ch}: rate {rate} but the histogram's integral is {integral}"));
+            return Err(EngineError::shape(
+                None,
+                format!("{p} in {ch}: rate {rate} but the histogram's integral is {integral}"),
+            ));
         }
         // `REV-PHYS-03`: cross-check `gmN` against the resolved shape integral (matching Combine
         // `ShapeTools.py:564-569` & `ModelTools.py:957-962`).
         for &(g_idx, alpha) in &cell_gammas[i] {
             let g = &card.gammas[g_idx];
             if g.n == 0.0 && card.rates[i] == 0.0 && nominal[i].is_some() && integral > 0.0 {
-                return Err(format!(
-                    "Mismatch in normalizations for bin {ch}, process {p}: gmN '{}' has N = 0 (rate 0) but shape integral is {integral}",
-                    g.name
+                return Err(EngineError::shape(
+                    None,
+                    format!(
+                        "Mismatch in normalizations for bin {ch}, process {p}: gmN '{}' has N = 0 (rate 0) but shape integral is {integral}",
+                        g.name
+                    ),
                 ));
             }
             if rate_from_hist
                 && (alpha * g.n - rate).abs() > (0.05 * rate.max(1.0)).max(alpha)
             {
-                return Err(format!(
-                    "{}: {p} in {ch}: alpha x N = {} but the resolved shape rate is {rate}",
-                    g.name,
-                    alpha * g.n
+                return Err(EngineError::shape(
+                    None,
+                    format!(
+                        "{}: {p} in {ch}: alpha x N = {} but the resolved shape rate is {rate}",
+                        g.name,
+                        alpha * g.n
+                    ),
                 ));
             }
         }
@@ -1013,12 +1138,8 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
                 .copied()
                 .unwrap_or(syst.name.as_str());
             let (mut up, mut down) = (
-                reader
-                    .get(p, ch, Some(&format!("{hist_syst}Up")))
-                    .map_err(ShapeReadError::into_string)?,
-                reader
-                    .get(p, ch, Some(&format!("{hist_syst}Down")))
-                    .map_err(ShapeReadError::into_string)?,
+                reader.get(p, ch, Some(&format!("{hist_syst}Up")))?,
+                reader.get(p, ch, Some(&format!("{hist_syst}Down")))?,
             );
             if flipped_lookup.contains(&(syst.name.as_str(), ch.as_str(), p.as_str())) {
                 std::mem::swap(&mut up, &mut down);
@@ -1042,30 +1163,42 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
                     lognormals[at].effects.push(crate::datacard::Effect { cell: i, kappa_down, kappa_up });
                     continue;
                 }
-                return Err(format!("{}: no Up/Down histograms for {p} in {ch}", syst.name));
+                return Err(EngineError::shape(
+                    None,
+                    format!("{}: no Up/Down histograms for {p} in {ch}", syst.name),
+                ));
             };
             if up.values.len() != width || down.values.len() != width {
-                return Err(format!(
-                    "{}: Up/Down templates for {p} in {ch} have {}/{} bins, expected {width}",
-                    syst.name,
-                    up.values.len(),
-                    down.values.len()
+                return Err(EngineError::shape(
+                    None,
+                    format!(
+                        "{}: Up/Down templates for {p} in {ch} have {}/{} bins, expected {width}",
+                        syst.name,
+                        up.values.len(),
+                        down.values.len()
+                    ),
                 ));
             }
             if let Some(expected_edges) = edge_map.get(ch.as_str()) {
                 if up.edges.dims() != expected_edges.dims() || down.edges.dims() != expected_edges.dims() {
-                    return Err(format!(
-                        "{}: Up/Down templates for {p} in {ch} have binning {:?}/{:?}, expected {:?}",
-                        syst.name,
-                        up.edges.dims(),
-                        down.edges.dims(),
-                        expected_edges.dims()
+                    return Err(EngineError::shape(
+                        None,
+                        format!(
+                            "{}: Up/Down templates for {p} in {ch} have binning {:?}/{:?}, expected {:?}",
+                            syst.name,
+                            up.edges.dims(),
+                            down.edges.dims(),
+                            expected_edges.dims()
+                        ),
                     ));
                 }
             }
             let (iu, id): (f64, f64) = (up.values.iter().sum(), down.values.iter().sum());
             if integral > 0.0 && (iu <= 0.0 || id <= 0.0) {
-                return Err(format!("{}: non-positive integral for {p} in {ch}", syst.name));
+                return Err(EngineError::shape(
+                    None,
+                    format!("{}: non-positive integral for {p} in {ch}", syst.name),
+                ));
             }
             if integral > 0.0 {
                 let (ku, kd) = (iu / integral, id / integral);
@@ -1079,7 +1212,13 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
             }
             let log_morph = syst.kind.starts_with("shapeN");
             if !t.morphs.is_empty() && t.log != log_morph {
-                return Err(format!("{p} in {ch}: {} asks for another morphing algorithm than the others of this process; Combine allows one", syst.name));
+                return Err(EngineError::shape(
+                    None,
+                    format!(
+                        "{p} in {ch}: {} asks for another morphing algorithm than the others of this process; Combine allows one",
+                        syst.name
+                    ),
+                ));
             }
             t.log = log_morph;
             let unit = |values: &[f64], own: f64| -> Vec<f64> {
@@ -1206,17 +1345,22 @@ pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<
                     let old = old_gamma_by_name
                         .get(g.name.as_str())
                         .copied()
-                        .ok_or_else(|| format!("internal error: missing gmN '{}' during shape expansion", g.name))?;
+                        .ok_or_else(|| {
+                            EngineError::internal(format!(
+                                "internal error: missing gmN '{}' during shape expansion",
+                                g.name
+                            ))
+                        })?;
                     let v = old
                         .alphas
                         .iter()
                         .find(|(c, _)| *c == old_cell)
                         .map(|&(_, v)| v)
                         .ok_or_else(|| {
-                            format!(
+                            EngineError::internal(format!(
                                 "internal error: missing gmN '{}' alpha for cell {old_cell}",
                                 g.name
-                            )
+                            ))
                         })?;
                     a.1 = if t.mode == TemplateMode::Events && old.n > 0.0 {
                         t.integral / old.n

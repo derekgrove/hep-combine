@@ -13,6 +13,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+use crate::error::{EngineError, EngineResult};
+
 /// A datacard that cannot be read, with the file and line it stopped at.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DatacardError(pub String);
@@ -452,18 +454,31 @@ fn is_dash_placeholder(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|c| c == '-')
 }
 
-fn number(text: &str, place: &str) -> Result<f64, DatacardError> {
+fn number_at(text: &str, path: &str, line: usize) -> EngineResult<f64> {
     // `nan` and `inf` parse, here as in Python, and no card means either: every result would be NaN
     match text.parse::<f64>() {
         Ok(value) if value.is_finite() => Ok(value),
-        _ => Err(DatacardError(format!("{place}: expected a number, got '{text}'"))),
+        _ => Err(EngineError::parse_at(
+            path,
+            Some(line),
+            format!("expected a number, got '{text}'"),
+        )),
     }
 }
 
-fn number_lazy(text: &str, place: impl FnOnce() -> String) -> Result<f64, DatacardError> {
+fn number_ctx(
+    text: &str,
+    path: &str,
+    line: usize,
+    ctx: impl FnOnce() -> String,
+) -> EngineResult<f64> {
     match text.parse::<f64>() {
         Ok(value) if value.is_finite() => Ok(value),
-        _ => Err(DatacardError(format!("{}: expected a number, got '{text}'", place()))),
+        _ => Err(EngineError::parse_at(
+            path,
+            Some(line),
+            format!("{}: expected a number, got '{text}'", ctx()),
+        )),
     }
 }
 
@@ -475,48 +490,74 @@ fn ends(inner: &str) -> Option<(f64, f64)> {
 }
 
 /// An lnN entry as (kappa_down, kappa_up), or `None` for `-`/`--`... and for an entry of exactly 0 or 1 (no effect).
-fn kappa_lazy(text: &str, place: impl Fn() -> String) -> Result<Option<(f64, f64)>, DatacardError> {
+fn kappa_at(
+    text: &str,
+    path: &str,
+    line: usize,
+    ctx: impl Fn() -> String,
+) -> EngineResult<Option<(f64, f64)>> {
     if is_dash_placeholder(text) {
         return Ok(None);
     }
     if let Some((lo, hi)) = text.split_once('/') {
-        let (lo, hi) = (number_lazy(lo, &place)?, number_lazy(hi, &place)?);
+        let (lo, hi) = (
+            number_ctx(lo, path, line, &ctx)?,
+            number_ctx(hi, path, line, &ctx)?,
+        );
         if lo <= 0.0 || hi <= 0.0 {
-            return Err(DatacardError(format!(
-                "{}: lnN kappas must be > 0, got {text}",
-                place()
-            )));
+            return Err(EngineError::parse_at(
+                path,
+                Some(line),
+                format!("{}: lnN kappas must be > 0, got {text}", ctx()),
+            ));
         }
         return Ok(Some((lo, hi)));
     }
-    let k = number_lazy(text, &place)?;
+    let k = number_ctx(text, path, line, &ctx)?;
     if k == 0.0 || k == 1.0 {
         return Ok(None); // Combine skips 0 ("-") and 1 (no effect)
     }
     if k < 0.0 {
-        return Err(DatacardError(format!(
-            "{}: lnN kappa must be > 0, got {text}",
-            place()
-        )));
+        return Err(EngineError::parse_at(
+            path,
+            Some(line),
+            format!("{}: lnN kappa must be > 0, got {text}", ctx()),
+        ));
     }
     Ok(Some((1.0 / k, k)))
 }
 
+/// Read the datacard at `path` (applying all `nuisance edit` directives in file order with strict Combine checks),
+/// returning a typed [`EngineError`] (`Io`, `Parse`, or `Unsupported`) directly (`ARCH-04`).
+pub fn read_typed(path: &str) -> EngineResult<Datacard> {
+    read_with_options_typed(path, ParseOptions::default())
+}
+
+/// Read the datacard at `path` without applying `nuisance edit` directives, returning a typed [`EngineError`].
+pub fn read_raw_typed(path: &str) -> EngineResult<Datacard> {
+    read_with_options_typed(path, ParseOptions::raw())
+}
+
+/// Read the datacard at `path` using explicit [`ParseOptions`], returning a typed [`EngineError`].
+pub fn read_with_options_typed(path: &str, opts: ParseOptions) -> EngineResult<Datacard> {
+    let text = std::fs::read_to_string(path).map_err(|e| EngineError::io_with_path(path, e))?;
+    parse_with_options_typed(path, &text, opts)
+}
+
 /// Read the datacard at `path` (applying all `nuisance edit` directives in file order with strict Combine checks).
 pub fn read(path: &str) -> Result<Datacard, DatacardError> {
-    read_with_options(path, ParseOptions::default())
+    read_typed(path).map_err(|e| DatacardError(e.to_string()))
 }
 
 /// Read the datacard at `path` without applying `nuisance edit` directives (used by `combine_cards`,
 /// matching Combine's `combineCards.py` `evaluateEdits = False`).
 pub fn read_raw(path: &str) -> Result<Datacard, DatacardError> {
-    read_with_options(path, ParseOptions::raw())
+    read_raw_typed(path).map_err(|e| DatacardError(e.to_string()))
 }
 
 /// Read the datacard at `path` using explicit [`ParseOptions`].
 pub fn read_with_options(path: &str, opts: ParseOptions) -> Result<Datacard, DatacardError> {
-    let text = std::fs::read_to_string(path).map_err(|e| DatacardError(format!("{path}: {e}")))?;
-    parse_with_options(path, &text, opts)
+    read_with_options_typed(path, opts).map_err(|e| DatacardError(e.to_string()))
 }
 
 /// A `rateParam` line with a number, for one of the (bin, process) pairs it names.
@@ -607,30 +648,46 @@ fn extract_formula_args(formula: &str) -> Vec<String> {
 }
 
 /// Parse the `<delta>` sigma of a `constr` line: either a positive number or RooFit factory syntax `name[number]`.
-fn parse_constr_delta(text: &str, place: &str) -> Result<f64, DatacardError> {
+fn parse_constr_delta(text: &str, path: &str, line: usize) -> EngineResult<f64> {
     let raw = if let Some((_, rest)) = text.split_once('[') {
         rest.strip_suffix(']').unwrap_or(rest)
     } else {
         text
     };
-    let v = number(raw, place)?;
+    let v = number_at(raw, path, line)?;
     if v <= 0.0 {
-        return Err(DatacardError(format!("{place}: constr delta must be > 0, got '{text}'")));
+        return Err(EngineError::parse_at(
+            path,
+            Some(line),
+            format!("constr delta must be > 0, got '{text}'"),
+        ));
     }
     Ok(v)
+}
+
+/// Parse a datacard from text with strict Combine checks, returning a typed [`EngineError`]
+/// (`Parse` vs `Unsupported`) directly (`ARCH-04`).
+pub fn parse_typed(path: &str, text: &str) -> EngineResult<Datacard> {
+    parse_with_options_typed(path, text, ParseOptions::default())
+}
+
+/// Parse a datacard from text without applying `nuisance edit` directives, returning a typed
+/// [`EngineError`].
+pub fn parse_raw_typed(path: &str, text: &str) -> EngineResult<Datacard> {
+    parse_with_options_typed(path, text, ParseOptions::raw())
 }
 
 /// Read a datacard from its text with strict Combine checks, applying all `nuisance edit`
 /// directives in file order; `path` is where it came from (for messages and relative shapes files).
 pub fn parse(path: &str, text: &str) -> Result<Datacard, DatacardError> {
-    parse_with_options(path, text, ParseOptions::default())
+    parse_typed(path, text).map_err(|e| DatacardError(e.to_string()))
 }
 
 /// Read a datacard from its text without applying `nuisance edit` directives (records them in
 /// `Datacard::nuisance_edits` with `edits_applied = false` when any are present), allowing
 /// signal-only or background-only component cards for `combine-cards`.
 pub fn parse_raw(path: &str, text: &str) -> Result<Datacard, DatacardError> {
-    parse_with_options(path, text, ParseOptions::raw())
+    parse_raw_typed(path, text).map_err(|e| DatacardError(e.to_string()))
 }
 
 /// Read a datacard from its text using explicit [`ParseOptions`].
@@ -639,6 +696,16 @@ pub fn parse_with_options(
     text: &str,
     opts: ParseOptions,
 ) -> Result<Datacard, DatacardError> {
+    parse_with_options_typed(path, text, opts).map_err(|e| DatacardError(e.to_string()))
+}
+
+/// Read a datacard from its text using explicit [`ParseOptions`], returning a typed [`EngineError`]
+/// (`Parse` for syntax/semantic defects, `Unsupported` for unsupported directives/PDFs).
+pub fn parse_with_options_typed(
+    path: &str,
+    text: &str,
+    opts: ParseOptions,
+) -> EngineResult<Datacard> {
     let mut bins: Option<Vec<String>> = None;
     let mut observation: Option<Vec<f64>> = None;
     let mut shapes = Vec::new();
@@ -662,7 +729,7 @@ pub fn parse_with_options(
     let mut kmax_count: usize = 0;
     let mut has_nuisance_edit = false;
     // the first line before the rate line that reads as a systematic
-    let mut early: Option<String> = None;
+    let mut early: Option<(usize, String)> = None;
 
     for (index, raw) in text.lines().enumerate() {
         let line = raw.split('#').next().unwrap_or("").trim();
@@ -678,18 +745,23 @@ pub fn parse_with_options(
         // (it stops at one: "Unsupported pdf"): none is taken a second time here.
         let header = card.is_none();
         if header {
-            let place = format!("{path}:{line_no}");
             if matches!(key, "imax" | "jmax" | "kmax") {
                 let Some(val_str) = words.get(1) else {
-                    return Err(DatacardError(format!("{place}: {key} requires an integer or '*'")));
+                    return Err(EngineError::parse_at(
+                        path,
+                        Some(line_no),
+                        format!("{key} requires an integer or '*'"),
+                    ));
                 };
                 let parsed = if *val_str == "*" {
                     None
                 } else {
                     let count = val_str.parse::<usize>().map_err(|_| {
-                        DatacardError(format!(
-                            "{place}: {key} must be a non-negative integer or '*', got '{val_str}'"
-                        ))
+                        EngineError::parse_at(
+                            path,
+                            Some(line_no),
+                            format!("{key} must be a non-negative integer or '*', got '{val_str}'"),
+                        )
                     })?;
                     Some((line_no, count))
                 };
@@ -704,16 +776,22 @@ pub fn parse_with_options(
             if key == "shapes" {
                 // a FAKE line (a counting channel in a card of shapes) names no histogram
                 if words.len() < 5 && !(words.len() == 4 && words[3] == "FAKE") {
-                    return Err(DatacardError(format!(
-                        "{place}: shapes line needs process, channel, file, histogram"
-                    )));
+                    return Err(EngineError::parse_at(
+                        path,
+                        Some(line_no),
+                        "shapes line needs process, channel, file, histogram",
+                    ));
                 }
                 let skey = (words[1].to_string(), words[2].to_string());
                 if let Some(&prev_line) = seen_shapes.get(&skey) {
-                    return Err(DatacardError(format!(
-                        "{place}: Duplicate definition of shapes for process '{}' in channel '{}' (first defined on line {prev_line})",
-                        skey.0, skey.1
-                    )));
+                    return Err(EngineError::parse_at(
+                        path,
+                        Some(line_no),
+                        format!(
+                            "Duplicate definition of shapes for process '{}' in channel '{}' (first defined on line {prev_line})",
+                            skey.0, skey.1
+                        ),
+                    ));
                 }
                 seen_shapes.insert(skey, line_no);
                 shapes.push(ShapesLine {
@@ -732,24 +810,30 @@ pub fn parse_with_options(
             }
             if key == "observation" || key == "Observation" {
                 let Some(names) = &bins else {
-                    return Err(DatacardError(format!(
-                        "{place}: observation before its bin line"
-                    )));
+                    return Err(EngineError::parse_at(
+                        path,
+                        Some(line_no),
+                        "observation before its bin line",
+                    ));
                 };
                 if words.len() - 1 != names.len() {
-                    return Err(DatacardError(format!(
-                        "{place}: {} observations for {} bins",
-                        words.len() - 1,
-                        names.len()
-                    )));
+                    return Err(EngineError::parse_at(
+                        path,
+                        Some(line_no),
+                        format!("{} observations for {} bins", words.len() - 1, names.len()),
+                    ));
                 }
                 let mut obs_vals = Vec::with_capacity(names.len());
                 for (bname, v) in names.iter().zip(&words[1..]) {
-                    let x = number(v, &place)?;
+                    let x = number_at(v, path, line_no)?;
                     if x < 0.0 && x != -1.0 {
-                        return Err(DatacardError(format!(
-                            "{place}: observation for bin '{bname}' cannot be negative (got {x}; only -1 is allowed as shape-histogram sentinel)"
-                        )));
+                        return Err(EngineError::parse_at(
+                            path,
+                            Some(line_no),
+                            format!(
+                                "observation for bin '{bname}' cannot be negative (got {x}; only -1 is allowed as shape-histogram sentinel)"
+                            ),
+                        ));
                     }
                     obs_vals.push(x);
                 }
@@ -775,41 +859,49 @@ pub fn parse_with_options(
             if key == "rate" {
                 let rates: Vec<f64> = words[1..]
                     .iter()
-                    .map(|v| number(v, &place))
-                    .collect::<Result<_, _>>()?;
-                if let Some(e) = early.take() {
-                    return Err(DatacardError(e));
+                    .map(|v| number_at(v, path, line_no))
+                    .collect::<EngineResult<_>>()?;
+                if let Some((el, msg)) = early.take() {
+                    return Err(EngineError::parse_at(path, Some(el), msg));
                 }
                 let (Some(b_vec), Some(obs_vec)) = (bins.take(), observation.take()) else {
-                    return Err(DatacardError(format!("{path}: no bin/observation lines")));
+                    return Err(EngineError::parse_at(path, None, "no bin/observation lines"));
                 };
                 let (Some(cb_vec), Some(cp_vec), Some(cid_vec)) =
                     (cell_bins.take(), cell_procs.take(), cell_ids.take())
                 else {
-                    return Err(DatacardError(format!(
-                        "{path}: incomplete bin/process/process/rate block"
-                    )));
+                    return Err(EngineError::parse_at(
+                        path,
+                        None,
+                        "incomplete bin/process/process/rate block",
+                    ));
                 };
                 if !(cb_vec.len() == cp_vec.len()
                     && cp_vec.len() == cid_vec.len()
                     && cid_vec.len() == rates.len())
                 {
-                    return Err(DatacardError(format!(
-                        "{path}: bin/process/rate lines have different lengths"
-                    )));
+                    return Err(EngineError::parse_at(
+                        path,
+                        None,
+                        "bin/process/rate lines have different lengths",
+                    ));
                 }
                 let cells: Vec<(String, String)> =
                     cb_vec.into_iter().zip(cp_vec.iter().cloned()).collect();
                 if cells.iter().collect::<HashSet<_>>().len() != cells.len() {
-                    return Err(DatacardError(format!(
-                        "{path}: a (bin, process) pair appears twice"
-                    )));
+                    return Err(EngineError::parse_at(
+                        path,
+                        None,
+                        "a (bin, process) pair appears twice",
+                    ));
                 }
                 for (b, _) in &cells {
                     if !b_vec.contains(b) {
-                        return Err(DatacardError(format!(
-                            "{path}: bin {b} of the rate block has no observation"
-                        )));
+                        return Err(EngineError::parse_at(
+                            path,
+                            None,
+                            format!("bin {b} of the rate block has no observation"),
+                        ));
                     }
                 }
                 // CARD-03: signal/background consistency across all bins + non-empty signal set
@@ -818,9 +910,13 @@ pub fn parse_with_options(
                     let is_sig = id <= 0;
                     if let Some(&prev) = proc_is_signal.get(p.as_str()) {
                         if prev != is_sig {
-                            return Err(DatacardError(format!(
-                                "{path}: process '{p}' is declared as both signal (id <= 0) and background (id > 0) across bins"
-                            )));
+                            return Err(EngineError::parse_at(
+                                path,
+                                None,
+                                format!(
+                                    "process '{p}' is declared as both signal (id <= 0) and background (id > 0) across bins"
+                                ),
+                            ));
                         }
                     } else {
                         proc_is_signal.insert(p.as_str(), is_sig);
@@ -833,26 +929,33 @@ pub fn parse_with_options(
                     .map(|(p, _)| p.to_string())
                     .collect();
                 if !opts.allow_no_signal && signals.is_empty() {
-                    return Err(DatacardError(format!(
-                        "{path}: datacard has no signal process (process index <= 0)"
-                    )));
+                    return Err(EngineError::parse_at(
+                        path,
+                        None,
+                        "datacard has no signal process (process index <= 0)",
+                    ));
                 }
                 // CARD-09: validate imax and jmax when non-'*'
                 if opts.check_counts {
                     if let Some((imax_line, imax)) = declared_imax {
                         if b_vec.len() != imax {
-                            return Err(DatacardError(format!(
-                                "{path}:{imax_line}: imax {imax}, but datacard has {} bin(s)",
-                                b_vec.len()
-                            )));
+                            return Err(EngineError::parse_at(
+                                path,
+                                Some(imax_line),
+                                format!("imax {imax}, but datacard has {} bin(s)", b_vec.len()),
+                            ));
                         }
                     }
                     if let Some((jmax_line, jmax)) = declared_jmax {
                         if n_unique_procs != jmax + 1 {
-                            return Err(DatacardError(format!(
-                                "{path}:{jmax_line}: jmax {jmax} expects {} process(es), but datacard has {n_unique_procs}",
-                                jmax + 1
-                            )));
+                            return Err(EngineError::parse_at(
+                                path,
+                                Some(jmax_line),
+                                format!(
+                                    "jmax {jmax} expects {} process(es), but datacard has {n_unique_procs}",
+                                    jmax + 1
+                                ),
+                            ));
                         }
                     }
                 }
@@ -896,15 +999,22 @@ pub fn parse_with_options(
             // ("Combination of ..."). A line that reads as a systematic there is refused once the card is read (Combine
             // would leave it out without a word), if the card has a rate line: without one, that is what is wrong.
             if words.len() > 1 && early.is_none() && misplaced(&words) {
-                early = Some(format!(
-                    "{place}: {} {} comes before the rate line, where Combine skips it",
-                    words[0], words[1]
+                early = Some((
+                    line_no,
+                    format!(
+                        "{} {} comes before the rate line, where Combine skips it",
+                        words[0], words[1]
+                    ),
                 ));
             }
             continue;
         }
 
-        let card = card.as_mut().expect("card initialized at rate line");
+        let Some(card) = card.as_mut() else {
+            return Err(EngineError::internal(format!(
+                "{path}:{line_no}: parser state missing initialized card"
+            )));
+        };
 
         // systematics and directives: "<name> <type> ..."; a line of one word is none, and Combine skips it
         if words.len() < 2 {
@@ -928,11 +1038,11 @@ pub fn parse_with_options(
                 kmax_count += 1;
                 let values = &words[2..];
                 if values.len() != card.rates.len() {
-                    return Err(DatacardError(format!(
-                        "{path}:{line_no}: {name} has {} entries for {} cells",
-                        values.len(),
-                        card.rates.len()
-                    )));
+                    return Err(EngineError::parse_at(
+                        path,
+                        Some(line_no),
+                        format!("{name} has {} entries for {} cells", values.len(), card.rates.len()),
+                    ));
                 }
                 let mut ln = LogNormal {
                     name: name.into(),
@@ -941,8 +1051,8 @@ pub fn parse_with_options(
                 };
                 for (cell, value) in values.iter().enumerate().take(card.cells.len()) {
                     let cell_ref = &card.cells[cell];
-                    if let Some((kappa_down, kappa_up)) = kappa_lazy(value, || {
-                        format!("{path}:{line_no} ({name}, {}, {})", cell_ref.0, cell_ref.1)
+                    if let Some((kappa_down, kappa_up)) = kappa_at(value, path, line_no, || {
+                        format!("({name}, {}, {})", cell_ref.0, cell_ref.1)
                     })? {
                         ln.effects.push(Effect {
                             cell,
@@ -954,16 +1064,18 @@ pub fn parse_with_options(
                 card.lognormals.push(ln);
             }
             "rateParam" => {
-                let place = format!("{path}:{line_no}");
                 if words.len() < 5 || words.len() > 6 {
-                    return Err(DatacardError(format!(
-                        "{place}: rateParam takes a bin, a process and a value with an optional [min,max], or a formula and its arguments"
-                    )));
+                    return Err(EngineError::parse_at(
+                        path,
+                        Some(line_no),
+                        "rateParam takes a bin, a process and a value with an optional [min,max], or a formula and its arguments",
+                    ));
                 }
                 if words[4].contains(".root:") {
-                    return Err(DatacardError(format!(
-                        "{place}: rateParams from a workspace are not supported yet"
-                    )));
+                    return Err(EngineError::unsupported(
+                        "workspace rateParam",
+                        format!("{path}:{line_no}: rateParams from a workspace are not supported yet"),
+                    ));
                 }
                 // The pairs the line names. With a `*` in the bin or in the process Combine goes through every process
                 // and for each every bin, and takes those that match the two as patterns; without one the two are
@@ -986,18 +1098,26 @@ pub fn parse_with_options(
                     if !card.bins.iter().any(|b| b == words[2])
                         || !card.cells.iter().any(|(_, p)| p == words[3])
                     {
-                        return Err(DatacardError(format!(
-                            "{place}: rateParam {name}: no such channel/process '{}/{}'",
-                            words[2], words[3]
-                        )));
+                        return Err(EngineError::parse_at(
+                            path,
+                            Some(line_no),
+                            format!(
+                                "rateParam {name}: no such channel/process '{}/{}'",
+                                words[2], words[3]
+                            ),
+                        ));
                     }
                     vec![(words[2].to_string(), words[3].to_string())]
                 };
                 if named.is_empty() {
-                    return Err(DatacardError(format!(
-                        "{place}: rateParam {name} with process '{}' bin '{}' doesn't match anything",
-                        words[3], words[2]
-                    )));
+                    return Err(EngineError::parse_at(
+                        path,
+                        Some(line_no),
+                        format!(
+                            "rateParam {name} with process '{}' bin '{}' doesn't match anything",
+                            words[3], words[2]
+                        ),
+                    ));
                 }
                 let mut pairs = Vec::with_capacity(named.len());
                 for pair in named {
@@ -1008,10 +1128,14 @@ pub fn parse_with_options(
                     // A formula comes with its arguments. The value of a line of five words, and of a line that ends
                     // in a range, is a number to Combine, which stops where it is none (`addRateParam`)
                     if words.get(5).is_none_or(|w| w.starts_with('[') && w.ends_with(']')) {
-                        return Err(DatacardError(format!(
-                            "{place}: rateParam {name}: {} is not a number, and a formula needs its arguments after it",
-                            words[4]
-                        )));
+                        return Err(EngineError::parse_at(
+                            path,
+                            Some(line_no),
+                            format!(
+                                "rateParam {name}: {} is not a number, and a formula needs its arguments after it",
+                                words[4]
+                            ),
+                        ));
                     }
                     let args: Vec<String> = words
                         .get(5)
@@ -1021,13 +1145,17 @@ pub fn parse_with_options(
                     if let Some(f) = card.formulas.iter_mut().find(|f| f.name == name) {
                         // Combine makes the first formula of a name and takes the other lines for it
                         if f.text != words[4] || f.args != args {
-                            return Err(DatacardError(format!(
-                                "{place}: rateParam {name} is the formula {} of {} on another line, and {} of {} here",
-                                f.text,
-                                f.args.join(","),
-                                words[4],
-                                args.join(",")
-                            )));
+                            return Err(EngineError::parse_at(
+                                path,
+                                Some(line_no),
+                                format!(
+                                    "rateParam {name} is the formula {} of {} on another line, and {} of {} here",
+                                    f.text,
+                                    f.args.join(","),
+                                    words[4],
+                                    args.join(",")
+                                ),
+                            ));
                         }
                         f.targets.push(target);
                         continue;
@@ -1035,7 +1163,7 @@ pub fn parse_with_options(
                     let expr = crate::formula::parse(words[4])
                         .and_then(|e| e.check().map(|_| e))
                         .and_then(|e| e.check_args(args.len()).map(|_| e))
-                        .map_err(|e| DatacardError(format!("{place}: {e}")))?;
+                        .map_err(|e| EngineError::parse_at(path, Some(line_no), e))?;
                     card.formulas.push(RateFormula {
                         name: name.into(),
                         targets: vec![target],
@@ -1045,7 +1173,7 @@ pub fn parse_with_options(
                     });
                     continue;
                 }
-                let value = number(words[4], &place)?;
+                let value = number_at(words[4], path, line_no)?;
                 // CARD-12: require explicit `[min,max]` brackets on numeric rateParam range
                 let range = match words.get(5) {
                     Some(range) => Some(
@@ -1054,9 +1182,11 @@ pub fn parse_with_options(
                             .and_then(|r| r.strip_suffix(']'))
                             .and_then(ends)
                             .ok_or_else(|| {
-                                DatacardError(format!(
-                                    "{place}: rateParam range should be [min,max], got {range}"
-                                ))
+                                EngineError::parse_at(
+                                    path,
+                                    Some(line_no),
+                                    format!("rateParam range should be [min,max], got {range}"),
+                                )
                             })?,
                     ),
                     None => None,
@@ -1095,22 +1225,25 @@ pub fn parse_with_options(
             }
             "param" => {
                 kmax_count += 1;
-                let place = format!("{path}:{line_no}");
                 let (Some(mean), Some(sigma)) = (words.get(2), words.get(3)) else {
-                    return Err(DatacardError(format!(
-                        "{place}: param needs a mean and a sigma"
-                    )));
+                    return Err(EngineError::parse_at(
+                        path,
+                        Some(line_no),
+                        "param needs a mean and a sigma",
+                    ));
                 };
-                let mean = number(mean, &place)?;
+                let mean = number_at(mean, path, line_no)?;
                 let range = match words.get(4) {
                     Some(r) => Some(
                         r.strip_prefix('[')
                             .and_then(|r| r.strip_suffix(']'))
                             .and_then(ends)
                             .ok_or_else(|| {
-                                DatacardError(format!(
-                                    "{place}: param range should be [min,max], got {r}"
-                                ))
+                                EngineError::parse_at(
+                                    path,
+                                    Some(line_no),
+                                    format!("param range should be [min,max], got {r}"),
+                                )
                             })?,
                     ),
                     None => None,
@@ -1121,19 +1254,25 @@ pub fn parse_with_options(
                         let (Some(lo_mag), Some(hi_mag)) =
                             (lo.strip_prefix('-'), hi.strip_prefix('+'))
                         else {
-                            return Err(DatacardError(format!(
-                                "{place}: asymmetric param {name} sigma must use -down/+up sign prefixes, got '{sigma}'"
-                            )));
+                            return Err(EngineError::parse_at(
+                                path,
+                                Some(line_no),
+                                format!(
+                                    "asymmetric param {name} sigma must use -down/+up sign prefixes, got '{sigma}'"
+                                ),
+                            ));
                         };
-                        (number(lo_mag, &place)?, number(hi_mag, &place)?)
+                        (number_at(lo_mag, path, line_no)?, number_at(hi_mag, path, line_no)?)
                     }
-                    None => (number(sigma, &place)?, number(sigma, &place)?),
+                    None => (number_at(sigma, path, line_no)?, number_at(sigma, path, line_no)?),
                 };
                 // a width of 0 or below gives a range that holds nothing (RooFit says so, and Combine goes on)
                 if sigma_down <= 0.0 || sigma_up <= 0.0 {
-                    return Err(DatacardError(format!(
-                        "{place}: param {name} needs a sigma above 0, got {sigma}"
-                    )));
+                    return Err(EngineError::parse_at(
+                        path,
+                        Some(line_no),
+                        format!("param {name} needs a sigma above 0, got {sigma}"),
+                    ));
                 }
                 // Accept `r param` with arbitrary (including negative) lower bounds (`REV-PHYS-07.7c`).
                 let param = Param {
@@ -1146,24 +1285,33 @@ pub fn parse_with_options(
                 card.params.push(param);
             }
             "autoMCStats" => {
-                let place = format!("{path}:{line_no}");
                 let integer = |text: &str| {
                     text.parse::<i64>().map_err(|_| {
-                        DatacardError(format!("{place}: expected an integer, got '{text}'"))
+                        EngineError::parse_at(
+                            path,
+                            Some(line_no),
+                            format!("expected an integer, got '{text}'"),
+                        )
                     })
                 };
                 let Some(threshold) = words.get(2) else {
-                    return Err(DatacardError(format!(
-                        "{place}: autoMCStats needs a threshold"
-                    )));
+                    return Err(EngineError::parse_at(
+                        path,
+                        Some(line_no),
+                        "autoMCStats needs a threshold",
+                    ));
                 };
                 // as Combine reads the line (DatacardParser.py): at most five words, and a channel of the card
                 // unless the name is a pattern
                 if words.len() > 5 {
-                    return Err(DatacardError(format!(
-                        "{place}: autoMCStats takes a threshold, include-signal and hist-mode, got {}",
-                        words[2..].join(" ")
-                    )));
+                    return Err(EngineError::parse_at(
+                        path,
+                        Some(line_no),
+                        format!(
+                            "autoMCStats takes a threshold, include-signal and hist-mode, got {}",
+                            words[2..].join(" ")
+                        ),
+                    ));
                 }
                 if !name.contains('*')
                     && !card
@@ -1172,13 +1320,15 @@ pub fn parse_with_options(
                         .chain(card.cells.iter().map(|(b, _)| b))
                         .any(|b| b == name)
                 {
-                    return Err(DatacardError(format!(
-                        "{place}: autoMCStats: no such channel '{name}'"
-                    )));
+                    return Err(EngineError::parse_at(
+                        path,
+                        Some(line_no),
+                        format!("autoMCStats: no such channel '{name}'"),
+                    ));
                 }
                 card.auto_mc_stats.push(AutoMcStats {
                     channel: name.into(),
-                    threshold: number(threshold, &place)?,
+                    threshold: number_at(threshold, path, line_no)?,
                     include_signal: match words.get(3) {
                         Some(v) => integer(v)? != 0,
                         None => false,
@@ -1190,7 +1340,6 @@ pub fn parse_with_options(
                 });
             }
             "group" => {
-                let place = format!("{path}:{line_no}");
                 // `=` names a group and `+=` adds to one, as in Combine, which stops at anything else
                 let members = words.get(3..).unwrap_or_default().iter().map(|s| s.to_string());
                 match (words.get(2), card.groups.iter_mut().find(|(g, _)| g == name)) {
@@ -1203,50 +1352,63 @@ pub fn parse_with_options(
                         }
                     }
                     (Some(&"="), Some(_)) => {
-                        return Err(DatacardError(format!("{place}: group {name} is defined twice")))
+                        return Err(EngineError::parse_at(
+                            path,
+                            Some(line_no),
+                            format!("group {name} is defined twice"),
+                        ))
                     }
                     (Some(&"+="), None) => {
-                        return Err(DatacardError(format!(
-                            "{place}: group {name} is added to before it is defined"
-                        )))
+                        return Err(EngineError::parse_at(
+                            path,
+                            Some(line_no),
+                            format!("group {name} is added to before it is defined"),
+                        ))
                     }
                     _ => {
-                        return Err(DatacardError(format!(
-                            "{place}: group {name} needs = or += before its members"
-                        )))
+                        return Err(EngineError::parse_at(
+                            path,
+                            Some(line_no),
+                            format!("group {name} needs = or += before its members"),
+                        ))
                     }
                 }
             }
             "gmN" => {
                 kmax_count += 1;
-                let place = format!("{path}:{line_no}");
                 let Some(n) = words.get(2) else {
-                    return Err(DatacardError(format!("{place}: gmN needs N, after the rate line")));
+                    return Err(EngineError::parse_at(
+                        path,
+                        Some(line_no),
+                        "gmN needs N, after the rate line",
+                    ));
                 };
                 // Combine reads the count with Python's int(): 2.0 is none, and nothing is observed a negative
                 // number of times
                 let n = match n.parse::<i64>() {
                     Ok(n) if n >= 0 => n as f64,
                     _ => {
-                        return Err(DatacardError(format!(
-                            "{place}: gmN {name}: N is a whole number, 0 or more, got {n}"
-                        )))
+                        return Err(EngineError::parse_at(
+                            path,
+                            Some(line_no),
+                            format!("gmN {name}: N is a whole number, 0 or more, got {n}"),
+                        ))
                     }
                 };
                 let values = &words[3..];
                 if values.len() != card.rates.len() {
-                    return Err(DatacardError(format!(
-                        "{place}: {name} has {} entries for {} cells",
-                        values.len(),
-                        card.rates.len()
-                    )));
+                    return Err(EngineError::parse_at(
+                        path,
+                        Some(line_no),
+                        format!("{name} has {} entries for {} cells", values.len(), card.rates.len()),
+                    ));
                 }
                 let mut alphas = Vec::new();
                 for (cell, v) in values.iter().enumerate() {
                     if is_dash_placeholder(v) {
                         continue;
                     }
-                    let alpha = number(v, &place)?;
+                    let alpha = number_at(v, path, line_no)?;
                     if alpha != 0.0 {
                         // as Combine (ModelTools.py): the rate must agree with alpha x N.
                         // When `rates[cell] < 0.0` (the `-1` shape-integral sentinel), defer the
@@ -1256,11 +1418,15 @@ pub fn parse_with_options(
                             && (alpha * n - card.rates[cell]).abs()
                                 > (0.05 * card.rates[cell].max(1.0)).max(alpha)
                         {
-                            return Err(DatacardError(format!(
-                                "{place}: {name}: alpha x N = {} but the rate is {}",
-                                alpha * n,
-                                card.rates[cell]
-                            )));
+                            return Err(EngineError::parse_at(
+                                path,
+                                Some(line_no),
+                                format!(
+                                    "{name}: alpha x N = {} but the rate is {}",
+                                    alpha * n,
+                                    card.rates[cell]
+                                ),
+                            ));
                         }
                         alphas.push((cell, alpha));
                     }
@@ -1275,11 +1441,11 @@ pub fn parse_with_options(
                 kmax_count += 1;
                 let values = &words[2..];
                 if values.len() != card.rates.len() {
-                    return Err(DatacardError(format!(
-                        "{path}:{line_no}: {name} has {} entries for {} cells",
-                        values.len(),
-                        card.rates.len()
-                    )));
+                    return Err(EngineError::parse_at(
+                        path,
+                        Some(line_no),
+                        format!("{name} has {} entries for {} cells", values.len(), card.rates.len()),
+                    ));
                 }
                 let mut scales = Vec::new();
                 for (cell, v) in values.iter().enumerate() {
@@ -1287,15 +1453,13 @@ pub fn parse_with_options(
                         continue;
                     }
                     if kind.contains('?') && v.contains('/') {
-                        if let Some((kd, ku)) =
-                            kappa_lazy(v, || format!("{path}:{line_no} ({name})"))?
-                        {
+                        if let Some((kd, ku)) = kappa_at(v, path, line_no, || format!("({name})"))? {
                             scales.push((cell, 1.0));
                             card.shape_opt_asym.insert((name.to_string(), cell), (kd, ku));
                         }
                         continue;
                     }
-                    let scale = number_lazy(v, || format!("{path}:{line_no}"))?;
+                    let scale = number_at(v, path, line_no)?;
                     if scale != 0.0 {
                         scales.push((cell, scale));
                     }
@@ -1313,11 +1477,12 @@ pub fn parse_with_options(
             }
             "constr" => {
                 kmax_count += 1;
-                let place = format!("{path}:{line_no}");
                 if words.len() < 4 || words.len() > 5 {
-                    return Err(DatacardError(format!(
-                        "{place}: constr takes '<name> constr <formula> [<args>] <delta>'"
-                    )));
+                    return Err(EngineError::parse_at(
+                        path,
+                        Some(line_no),
+                        "constr takes '<name> constr <formula> [<args>] <delta>'",
+                    ));
                 }
                 let formula = words[2].to_string();
                 let (args, delta_tok) = if words.len() == 5 {
@@ -1332,7 +1497,7 @@ pub fn parse_with_options(
                 } else {
                     (extract_formula_args(&formula), words[3])
                 };
-                let delta = parse_constr_delta(delta_tok, &place)?;
+                let delta = parse_constr_delta(delta_tok, path, line_no)?;
                 card.constrs.push(Constr {
                     name: name.into(),
                     formula,
@@ -1341,11 +1506,12 @@ pub fn parse_with_options(
                 });
             }
             "discrete" => {
-                let place = format!("{path}:{line_no}");
                 if words.len() != 2 {
-                    return Err(DatacardError(format!(
-                        "{place}: discrete takes '<name> discrete'"
-                    )));
+                    return Err(EngineError::parse_at(
+                        path,
+                        Some(line_no),
+                        "discrete takes '<name> discrete'",
+                    ));
                 }
                 if !card.discretes.iter().any(|d| d.name == name) {
                     card.discretes.push(Discrete { name: name.into() });
@@ -1355,29 +1521,37 @@ pub fn parse_with_options(
                 let place = format!("{path}:{line_no}");
                 // Combine disables the kmax check whenever any `nuisance edit` is present (`DatacardParser.py:566-567`).
                 has_nuisance_edit = true;
-                let edit = crate::cards::nuisance_edit::parse_edit_words(&words, &place)?;
+                let edit = crate::cards::nuisance_edit::parse_edit_words(&words, &place)
+                    .map_err(|e| EngineError::parse_at(path, Some(line_no), e.0))?;
                 card.nuisance_edits.push(edit.clone());
                 // CARD-05: apply edits in file order against nuisances defined so far!
                 if opts.apply_edits {
-                    crate::cards::nuisance_edit::apply_edit(card, &edit)?;
+                    crate::cards::nuisance_edit::apply_edit(card, &edit)
+                        .map_err(|e| EngineError::parse_at(path, Some(line_no), e.0))?;
                 }
             }
             "extArg" => {
-                let place = format!("{path}:{line_no}");
                 let Some(v) = words.get(2) else {
-                    return Err(DatacardError(format!("{place}: extArg needs a value")));
+                    return Err(EngineError::parse_at(
+                        path,
+                        Some(line_no),
+                        "extArg needs a value",
+                    ));
                 };
                 if v.contains(".root:") {
-                    return Err(DatacardError(format!(
-                        "{place}: extArg from a workspace is not supported yet"
-                    )));
+                    return Err(EngineError::unsupported(
+                        "workspace extArg",
+                        format!("{path}:{line_no}: extArg from a workspace is not supported yet"),
+                    ));
                 }
                 // after the value: nothing (floating, without a range), [min,max], or [const] (held where it is), as
                 // `ModelTools.doExtArgs` reads the line
                 let bad = |r: &str| {
-                    DatacardError(format!(
-                        "{place}: extArg range should be [min,max] or [const], got {r}"
-                    ))
+                    EngineError::parse_at(
+                        path,
+                        Some(line_no),
+                        format!("extArg range should be [min,max] or [const], got {r}"),
+                    )
                 };
                 if words.len() > 4 {
                     return Err(bad(&words[3..].join(" ")));
@@ -1394,7 +1568,7 @@ pub fn parse_with_options(
                     Some((r, inner)) => Some(ends(inner).ok_or_else(|| bad(r))?),
                 };
                 // a second line of a name replaces the first, as in Combine's table of them
-                let entry = (name.to_string(), number(v, &place)?, range);
+                let entry = (name.to_string(), number_at(v, path, line_no)?, range);
                 card.constants.retain(|c| c != name);
                 if constant {
                     card.constants.push(name.into());
@@ -1409,25 +1583,30 @@ pub fn parse_with_options(
                 "imax" | "jmax" | "kmax" | "shapes" | "bin" | "process" | "rate" | "observation" | "Observation"
             ) =>
             {
-                return Err(DatacardError(format!(
-                    "{path}:{line_no}: a {name} line after the rate line, where Combine reads it as a systematic and stops"
-                )))
+                return Err(EngineError::parse_at(
+                    path,
+                    Some(line_no),
+                    format!("a {name} line after the rate line, where Combine reads it as a systematic and stops"),
+                ))
             }
             _ => {
-                return Err(DatacardError(format!(
-                    "{path}:{line_no}: '{kind}' ({name}) is not supported yet"
-                )))
+                return Err(EngineError::unsupported(
+                    kind,
+                    format!("{path}:{line_no}: '{kind}' ({name}) is not supported yet"),
+                ))
             }
         }
     }
 
     let Some(mut card) = card else {
         if bins.is_none() || observation.is_none() {
-            return Err(DatacardError(format!("{path}: no bin/observation lines")));
+            return Err(EngineError::parse_at(path, None, "no bin/observation lines"));
         }
-        return Err(DatacardError(format!(
-            "{path}: incomplete bin/process/process/rate block"
-        )));
+        return Err(EngineError::parse_at(
+            path,
+            None,
+            "incomplete bin/process/process/rate block",
+        ));
     };
 
     // Validate the line that makes each numeric rateParam: the first of its name, going through the pairs
@@ -1448,10 +1627,14 @@ pub fn parse_with_options(
             || card.ext_args.iter().any(|(n, ..)| n == *rp_name);
         if let (Some((lo, hi)), false) = (line.range, made_before) {
             if line.value < lo || line.value > hi {
-                return Err(DatacardError(format!(
-                    "{path}:{}: rateParam {} starts at {}, outside its range [{lo},{hi}]",
-                    line.line, rp_name, line.value
-                )));
+                return Err(EngineError::parse_at(
+                    path,
+                    Some(line.line),
+                    format!(
+                        "rateParam {} starts at {}, outside its range [{lo},{hi}]",
+                        rp_name, line.value
+                    ),
+                ));
             }
         }
     }
@@ -1476,9 +1659,11 @@ pub fn parse_with_options(
                     && (card.rates[i] != 0.0 || gamma_bumped[i])
             });
             if !has_bkg {
-                return Err(DatacardError(format!(
-                    "{path}: Bin {b} has no background processes contributing to it"
-                )));
+                return Err(EngineError::parse_at(
+                    path,
+                    None,
+                    format!("Bin {b} has no background processes contributing to it"),
+                ));
             }
         }
     }
@@ -1557,9 +1742,11 @@ pub fn parse_with_options(
             let surviving = kmax_count.saturating_sub(pruned_kmax);
             let expected = declared_k.checked_sub(pruned_kmax);
             if expected != Some(surviving) {
-                return Err(DatacardError(format!(
-                    "{path}:{kmax_line}: kmax {declared_k}, but datacard has {kmax_count} systematic line(s)"
-                )));
+                return Err(EngineError::parse_at(
+                    path,
+                    Some(kmax_line),
+                    format!("kmax {declared_k}, but datacard has {kmax_count} systematic line(s)"),
+                ));
             }
         }
     }

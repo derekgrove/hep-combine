@@ -14,7 +14,8 @@ use serde::Serialize;
 use statrs::distribution::{ContinuousCDF, Normal};
 
 use crate::discrete::{fit_discrete_with, DiscreteModel, EnvelopeStrategy};
-use crate::fit::{fit, minimize, FitResult, Metric, MinimizeResult};
+use crate::error::{has_diagnostic_phrase, sanitize_diagnostic_text, EngineError, EngineResult};
+use crate::fit::{fit, fit_typed, minimize, minimize_typed, FitResult, Metric, MinimizeResult};
 use crate::model::{Model, YieldScale};
 use crate::parametric::{
     fit_parametric_with, generate_asimov_parametric, generate_asimov_parametric_at,
@@ -89,6 +90,32 @@ pub trait Likelihood {
         self.param_names().iter().position(|n| n == name)
     }
 
+    /// Return a copy of `params` with parameter `name` set to `value`, returning a typed
+    /// [`EngineError::InvalidArgument`] on length mismatch or unknown parameter name (`ARCH-04`).
+    fn with_param_value_typed(
+        &self,
+        params: &[f64],
+        name: &str,
+        value: f64,
+    ) -> EngineResult<Vec<f64>> {
+        if params.len() != self.param_names().len() {
+            return Err(EngineError::invalid_argument(
+                "likelihood",
+                format!(
+                    "parameter vector length ({}) does not match model ({})",
+                    params.len(),
+                    self.param_names().len()
+                ),
+            ));
+        }
+        let idx = self.param_index(name).ok_or_else(|| {
+            EngineError::invalid_argument("", format!("unknown parameter '{name}'"))
+        })?;
+        let mut out = params.to_vec();
+        out[idx] = value;
+        Ok(out)
+    }
+
     /// Return a copy of `params` with parameter `name` set to `value`.
     fn with_param_value(
         &self,
@@ -96,46 +123,128 @@ pub trait Likelihood {
         name: &str,
         value: f64,
     ) -> Result<Vec<f64>, String> {
-        if params.len() != self.param_names().len() {
-            return Err(format!(
-                "parameter vector length ({}) does not match model ({})",
-                params.len(),
-                self.param_names().len()
-            ));
-        }
-        let idx = self
-            .param_index(name)
-            .ok_or_else(|| format!("unknown parameter '{name}'"))?;
-        let mut out = params.to_vec();
-        out[idx] = value;
-        Ok(out)
+        self.with_param_value_typed(params, name, value)
+            .map_err(String::from)
     }
 
-    /// Validate structural invariants (including existence of a valid primary POI) before inference.
-    fn validate_likelihood(&self) -> Result<(), String> {
+    /// Validate structural invariants (including existence of a valid primary POI) before inference,
+    /// returning a typed [`EngineError::InvalidArgument`] on invalid metadata (`ARCH-04`).
+    fn validate_likelihood_typed(&self) -> EngineResult<()> {
         let n = self.param_names().len();
         if self.param_bounds().len() != n || self.param_initial().len() != n {
-            return Err(format!(
-                "likelihood metadata length mismatch: names={n}, bounds={}, initial={}",
-                self.param_bounds().len(),
-                self.param_initial().len()
+            return Err(EngineError::invalid_argument(
+                "likelihood",
+                format!(
+                    "likelihood metadata length mismatch: names={n}, bounds={}, initial={}",
+                    self.param_bounds().len(),
+                    self.param_initial().len()
+                ),
             ));
         }
         let poi = self.primary_poi_index();
         if poi >= n {
-            return Err(format!("primary POI index {poi} out of bounds (n={n})"));
+            return Err(EngineError::invalid_argument(
+                "likelihood",
+                format!("primary POI index {poi} out of bounds (n={n})"),
+            ));
         }
         for (idx, &(lo, hi)) in self.param_bounds().iter().enumerate() {
             if lo.is_nan() || hi.is_nan() || lo > hi {
-                return Err(format!(
-                    "parameter '{}' has invalid/inverted bounds [{}, {}]",
-                    self.param_names()[idx],
-                    g(lo, 6),
-                    g(hi, 6)
+                return Err(EngineError::invalid_argument(
+                    "likelihood",
+                    format!(
+                        "parameter '{}' has invalid/inverted bounds [{}, {}]",
+                        self.param_names()[idx],
+                        g(lo, 6),
+                        g(hi, 6)
+                    ),
                 ));
             }
         }
         Ok(())
+    }
+
+    /// Validate structural invariants (including existence of a valid primary POI) before inference.
+    fn validate_likelihood(&self) -> Result<(), String> {
+        self.validate_likelihood_typed().map_err(String::from)
+    }
+}
+
+/// Map a [`crate::roots::brentq`] failure string into a typed [`EngineError`] (`NonFinite`,
+/// `OutOfDomain`, or `NonConvergence`) without matching user-supplied text (`ARCH-04`).
+pub fn map_brentq_error(context: &str, err: String) -> EngineError {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("non-finite") || lower.contains("nan") {
+        EngineError::non_finite(context, err)
+    } else if lower.contains("different signs") {
+        EngineError::out_of_domain(context, err)
+    } else {
+        EngineError::non_convergence(context, err)
+    }
+}
+
+/// Adapt a legacy `String` error from an unmigrated [`ProfileableLikelihood`] implementation into
+/// a typed [`EngineError`], sanitizing quoted user identifiers and path-like tokens first so
+/// adversarial names/paths never misclassify (`ARCH-04`, `CLI-16`).
+pub fn map_likelihood_error(context: &str, err: String) -> EngineError {
+    let diag = sanitize_diagnostic_text(&err);
+    if has_diagnostic_phrase(&diag, &["not supported", "unsupported"]) {
+        EngineError::unsupported(context, err)
+    } else if has_diagnostic_phrase(
+        &diag,
+        &["nan", "non-finite", "not finite"],
+    ) {
+        EngineError::non_finite(context, err)
+    } else if has_diagnostic_phrase(
+        &diag,
+        &[
+            "singular hessian",
+            "singular matrix",
+            "singular covariance",
+            "not positive definite",
+            "non-positive-definite",
+            "indefinite hessian",
+        ],
+    ) {
+        EngineError::singular_hessian(context, err)
+    } else if has_diagnostic_phrase(
+        &diag,
+        &[
+            "did not converge",
+            "not converged",
+            "failed to bracket",
+            "bracketing failed",
+            "no upper limit",
+        ],
+    ) {
+        EngineError::non_convergence(context, err)
+    } else if has_diagnostic_phrase(
+        &diag,
+        &[
+            "out of domain",
+            "out of bounds",
+            "exceeds upper bound",
+            "no observed limit",
+            "no limit crossing",
+        ],
+    ) {
+        EngineError::out_of_domain(context, err)
+    } else if has_diagnostic_phrase(
+        &diag,
+        &[
+            "unknown parameter",
+            "unknown poi",
+            "no such parameter",
+            "invalid",
+            "must be finite",
+            "must be >=",
+            "must be > 0",
+            "has no poi",
+        ],
+    ) {
+        EngineError::invalid_argument(context, err)
+    } else {
+        EngineError::non_convergence(context, err)
     }
 }
 
@@ -276,6 +385,82 @@ pub trait ProfileableLikelihood: Likelihood + Sized {
     /// whose global observables sit at the conditional minimum). Defaults to `None`.
     fn nominal_start_at(&self, _poi_name: &str, _r: f64) -> Option<Vec<f64>> {
         None
+    }
+
+    /// Typed variant of [`Self::fit_free`] returning [`EngineError`] directly (`ARCH-04`).
+    fn fit_free_typed(
+        &self,
+        extra_fixed: &[(String, f64)],
+        start: Option<&[f64]>,
+    ) -> EngineResult<ProfileFit> {
+        self.fit_free(extra_fixed, start)
+            .map_err(|e| map_likelihood_error("profile", e))
+    }
+
+    /// Typed variant of [`Self::fit_free_fast`] returning [`EngineError`] directly (`ARCH-04`).
+    fn fit_free_fast_typed(
+        &self,
+        extra_fixed: &[(String, f64)],
+        start: Option<&[f64]>,
+        metric: Option<&Metric>,
+    ) -> EngineResult<ProfileFit> {
+        self.fit_free_fast(extra_fixed, start, metric)
+            .map_err(|e| map_likelihood_error("profile", e))
+    }
+
+    /// Typed variant of [`Self::fit_fixed_poi`] returning [`EngineError`] directly (`ARCH-04`).
+    fn fit_fixed_poi_typed(
+        &self,
+        poi_name: &str,
+        r: f64,
+        extra_fixed: &[(String, f64)],
+        start: Option<&[f64]>,
+    ) -> EngineResult<ProfileFit> {
+        self.fit_fixed_poi(poi_name, r, extra_fixed, start)
+            .map_err(|e| map_likelihood_error("profile", e))
+    }
+
+    /// Typed variant of [`Self::fit_fixed_poi_with_metric`] returning [`EngineError`] directly.
+    fn fit_fixed_poi_with_metric_typed(
+        &self,
+        poi_name: &str,
+        r: f64,
+        extra_fixed: &[(String, f64)],
+        start: Option<&[f64]>,
+        metric: Option<&Metric>,
+    ) -> EngineResult<ProfileFit> {
+        self.fit_fixed_poi_with_metric(poi_name, r, extra_fixed, start, metric)
+            .map_err(|e| map_likelihood_error("profile", e))
+    }
+
+    /// Typed variant of [`Self::with_poi_bounds`] returning [`EngineError`] directly (`ARCH-04`).
+    fn with_poi_bounds_typed(&self, lower: f64, upper: f64) -> EngineResult<Self> {
+        if lower.is_nan() || upper.is_nan() || lower > upper {
+            return Err(EngineError::invalid_argument(
+                "likelihood",
+                format!("invalid POI bounds [{}, {}]", g(lower, 6), g(upper, 6)),
+            ));
+        }
+        self.with_poi_bounds(lower, upper)
+            .map_err(|e| map_likelihood_error("likelihood", e))
+    }
+
+    /// Typed variant of [`Self::with_poi_lower_bound`] returning [`EngineError`] directly.
+    fn with_poi_lower_bound_typed(&self, lower: f64) -> EngineResult<Self> {
+        self.validate_likelihood_typed()?;
+        let upper = self.param_bounds()[self.primary_poi_index()].1;
+        self.with_poi_bounds_typed(lower, upper)
+    }
+
+    /// Typed variant of [`Self::generate_asimov_at`] returning [`EngineError`] directly (`ARCH-04`).
+    fn generate_asimov_at_typed(
+        &self,
+        mu0: f64,
+        prefit: bool,
+        log: &dyn Fn(&str),
+    ) -> EngineResult<Self> {
+        self.generate_asimov_at(mu0, prefit, log)
+            .map_err(|e| map_likelihood_error("asimov", e))
     }
 }
 
@@ -448,16 +633,96 @@ impl ProfileableLikelihood for Model {
         prefit: bool,
         log: &dyn Fn(&str),
     ) -> Result<Self, String> {
+        self.generate_asimov_at_typed(mu0, prefit, log)
+            .map_err(String::from)
+    }
+
+    fn fit_free_typed(
+        &self,
+        extra_fixed: &[(String, f64)],
+        start: Option<&[f64]>,
+    ) -> EngineResult<ProfileFit> {
+        Ok(ProfileFit::from_fit(fit_typed(
+            self,
+            extra_fixed,
+            start,
+            &crate::quiet,
+        )?))
+    }
+
+    fn fit_free_fast_typed(
+        &self,
+        extra_fixed: &[(String, f64)],
+        start: Option<&[f64]>,
+        metric: Option<&Metric>,
+    ) -> EngineResult<ProfileFit> {
+        let min = minimize_typed(self, extra_fixed, start, metric)?;
+        Ok(ProfileFit::from_minimum(self, extra_fixed, min))
+    }
+
+    fn fit_fixed_poi_typed(
+        &self,
+        poi_name: &str,
+        r: f64,
+        extra_fixed: &[(String, f64)],
+        start: Option<&[f64]>,
+    ) -> EngineResult<ProfileFit> {
+        let fixed = append_fixed(extra_fixed, poi_name, r);
+        let min = minimize_typed(self, &fixed, start, None)?;
+        Ok(ProfileFit::from_minimum(self, &fixed, min))
+    }
+
+    fn fit_fixed_poi_with_metric_typed(
+        &self,
+        poi_name: &str,
+        r: f64,
+        extra_fixed: &[(String, f64)],
+        start: Option<&[f64]>,
+        metric: Option<&Metric>,
+    ) -> EngineResult<ProfileFit> {
+        let fixed = append_fixed(extra_fixed, poi_name, r);
+        let min = minimize_typed(self, &fixed, start, metric)?;
+        Ok(ProfileFit::from_minimum(self, &fixed, min))
+    }
+
+    fn with_poi_bounds_typed(&self, lower: f64, upper: f64) -> EngineResult<Self> {
+        if lower.is_nan() || upper.is_nan() || lower > upper {
+            return Err(EngineError::invalid_argument(
+                "likelihood",
+                format!("invalid POI bounds [{}, {}]", g(lower, 6), g(upper, 6)),
+            ));
+        }
+        let mut m = self.clone();
+        let idx = m.primary_poi();
+        m.bounds[idx] = (lower, upper);
+        Ok(m)
+    }
+
+    fn generate_asimov_at_typed(
+        &self,
+        mu0: f64,
+        prefit: bool,
+        log: &dyn Fn(&str),
+    ) -> EngineResult<Self> {
+        if !mu0.is_finite() {
+            return Err(EngineError::invalid_argument(
+                "asimov",
+                format!("Asimov target signal strength must be finite, got {mu0}"),
+            ));
+        }
         if prefit {
             return Ok(crate::stats::asimov_signal(self, mu0));
         }
         let fixed = [(self.poi.clone(), mu0)];
-        let b = minimize(self, &fixed, None, None)?;
+        let b = minimize_typed(self, &fixed, None, None)?;
         if !b.nll.is_finite() {
-            return Err(format!(
-                "cannot construct Asimov dataset at {} = {}: non-finite NLL",
-                self.poi,
-                g(mu0, 6)
+            return Err(EngineError::non_finite(
+                "",
+                format!(
+                    "cannot construct Asimov dataset at {} = {}: non-finite NLL",
+                    self.poi,
+                    g(mu0, 6)
+                ),
             ));
         }
         let (counts, x) = self.expected(&b.point);
@@ -531,11 +796,18 @@ impl Likelihood for ParametricModel {
         ParametricModel::nll_and_grad(self, params)
     }
 
-    fn validate_likelihood(&self) -> Result<(), String> {
-        self.validate()?;
-        self.primary_poi()?;
-        self.primary_poi_name()?;
+    fn validate_likelihood_typed(&self) -> EngineResult<()> {
+        self.validate()
+            .map_err(|e| EngineError::invalid_argument("parametric", e))?;
+        self.primary_poi()
+            .map_err(|e| EngineError::invalid_argument("parametric", e))?;
+        self.primary_poi_name()
+            .map_err(|e| EngineError::invalid_argument("parametric", e))?;
         Ok(())
+    }
+
+    fn validate_likelihood(&self) -> Result<(), String> {
+        self.validate_likelihood_typed().map_err(String::from)
     }
 }
 
@@ -814,11 +1086,20 @@ impl Likelihood for DiscreteModel {
         discrete_envelope_eval(self, params, true)
     }
 
-    fn validate_likelihood(&self) -> Result<(), String> {
-        self.validate()?;
-        self.base.primary_poi()?;
-        self.base.primary_poi_name()?;
+    fn validate_likelihood_typed(&self) -> EngineResult<()> {
+        self.validate()
+            .map_err(|e| EngineError::invalid_argument("discrete", e))?;
+        self.base
+            .primary_poi()
+            .map_err(|e| EngineError::invalid_argument("discrete", e))?;
+        self.base
+            .primary_poi_name()
+            .map_err(|e| EngineError::invalid_argument("discrete", e))?;
         Ok(())
+    }
+
+    fn validate_likelihood(&self) -> Result<(), String> {
+        self.validate_likelihood_typed().map_err(String::from)
     }
 }
 
@@ -912,6 +1193,10 @@ impl Likelihood for DiscreteLikelihood {
 
     fn nll_and_grad(&self, params: &[f64]) -> (f64, Vec<f64>) {
         self.model.nll_and_grad(params)
+    }
+
+    fn validate_likelihood_typed(&self) -> EngineResult<()> {
+        self.model.validate_likelihood_typed()
     }
 
     fn validate_likelihood(&self) -> Result<(), String> {
@@ -1076,9 +1361,20 @@ pub fn bracket_above(
     origin: f64,
     step: f64,
 ) -> Result<f64, String> {
+    bracket_above_typed(f, origin, step).map_err(String::from)
+}
+
+/// Typed variant of [`bracket_above`] returning [`EngineError::NonFinite`] or
+/// [`EngineError::NonConvergence`] directly (`ARCH-04`).
+pub fn bracket_above_typed(
+    f: &mut dyn FnMut(f64) -> f64,
+    origin: f64,
+    step: f64,
+) -> EngineResult<f64> {
     if !origin.is_finite() || !step.is_finite() {
-        return Err(format!(
-            "bracket_above: non-finite start (origin = {origin}, step = {step})"
+        return Err(EngineError::non_finite(
+            "bracket_above",
+            format!("non-finite start (origin = {origin}, step = {step})"),
         ));
     }
     let mut prev = origin;
@@ -1109,16 +1405,19 @@ pub fn bracket_above(
                     bad_end = mid;
                 }
             }
-            return Err(format!(
-                "profile fit failed / non-finite CLs or test statistic at r = {} (no finite crossing before boundary near r = {})",
-                g(bad_end, 6),
-                g(finite_end, 6)
+            return Err(EngineError::non_finite(
+                "",
+                format!(
+                    "profile fit failed / non-finite CLs or test statistic at r = {} (no finite crossing before boundary near r = {})",
+                    g(bad_end, 6),
+                    g(finite_end, 6)
+                ),
             ));
         }
     }
-    Err(format!(
-        "no upper limit below r = {}",
-        g(origin + offset, 6)
+    Err(EngineError::non_convergence(
+        "",
+        format!("no upper limit below r = {}", g(origin + offset, 6)),
     ))
 }
 
@@ -1130,6 +1429,23 @@ pub fn bracket_below(
     step: f64,
     lo_limit: f64,
 ) -> Result<f64, String> {
+    bracket_below_typed(f, origin, step, lo_limit).map_err(String::from)
+}
+
+/// Typed variant of [`bracket_below`] returning [`EngineError::NonFinite`] or
+/// [`EngineError::OutOfDomain`] directly (`ARCH-04`).
+pub fn bracket_below_typed(
+    f: &mut dyn FnMut(f64) -> f64,
+    origin: f64,
+    step: f64,
+    lo_limit: f64,
+) -> EngineResult<f64> {
+    if !origin.is_finite() || !step.is_finite() {
+        return Err(EngineError::non_finite(
+            "bracket_below",
+            format!("non-finite start (origin = {origin}, step = {step})"),
+        ));
+    }
     let mut prev = origin;
     let mut offset = step.max(1e-6);
     for _ in 0..60 {
@@ -1155,14 +1471,17 @@ pub fn bracket_below(
             return Ok(finite_end);
         }
         if probe <= lo_limit {
-            return Err(format!("no limit crossing above r = {}", g(lo_limit, 6)));
+            return Err(EngineError::out_of_domain(
+                "",
+                format!("no limit crossing above r = {}", g(lo_limit, 6)),
+            ));
         }
         prev = probe;
         offset *= 2.0;
     }
-    Err(format!(
-        "no limit crossing above r = {}",
-        g(origin - offset, 6)
+    Err(EngineError::out_of_domain(
+        "",
+        format!("no limit crossing above r = {}", g(origin - offset, 6)),
     ))
 }
 
@@ -1309,8 +1628,13 @@ impl<'a, B: ProfileableLikelihood> ProfileCache<'a, B> {
     /// Construct a profile cache for `backend`'s primary POI using multi-start global optimization
     /// (from `param_initial` and from `POI = 0` clamped to bounds).
     pub fn new(backend: &'a B) -> Result<Self, String> {
+        Self::new_typed(backend).map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::new`] returning [`EngineError`] directly (`ARCH-04`).
+    pub fn new_typed(backend: &'a B) -> EngineResult<Self> {
         let poi_name = backend.primary_poi_name().to_string();
-        Self::new_with_hint(backend, &poi_name, Vec::new(), None)
+        Self::new_with_hint_typed(backend, &poi_name, Vec::new(), None)
     }
 
     /// Construct a profile cache for named `poi_name` with optional `extra_fixed` parameters and
@@ -1321,14 +1645,25 @@ impl<'a, B: ProfileableLikelihood> ProfileCache<'a, B> {
         extra_fixed: Vec<(String, f64)>,
         hint_r: Option<f64>,
     ) -> Result<Self, String> {
-        backend.validate_likelihood()?;
-        let poi_idx = backend
-            .param_index(poi_name)
-            .ok_or_else(|| format!("ProfileCache: unknown POI '{poi_name}'"))?;
+        Self::new_with_hint_typed(backend, poi_name, extra_fixed, hint_r).map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::new_with_hint`] returning [`EngineError`] directly (`ARCH-04`).
+    pub fn new_with_hint_typed(
+        backend: &'a B,
+        poi_name: &str,
+        extra_fixed: Vec<(String, f64)>,
+        hint_r: Option<f64>,
+    ) -> EngineResult<Self> {
+        backend.validate_likelihood_typed()?;
+        let poi_idx = backend.param_index(poi_name).ok_or_else(|| {
+            EngineError::invalid_argument("ProfileCache", format!("unknown POI '{poi_name}'"))
+        })?;
         let (lo, hi) = backend.param_bounds()[poi_idx];
 
         let zero_clamped = 0.0_f64.clamp(lo, hi);
-        let start0 = backend.with_param_value(backend.param_initial(), poi_name, zero_clamped)?;
+        let start0 =
+            backend.with_param_value_typed(backend.param_initial(), poi_name, zero_clamped)?;
 
         // When a post-fit Asimov nominal start exists and has lower value-only NLL than `initial`,
         // run the primary `fit_free` from it first so `fit_free` converges immediately at the
@@ -1340,12 +1675,12 @@ impl<'a, B: ProfileableLikelihood> ProfileCache<'a, B> {
             let nll_init = backend.nll(backend.param_initial());
             if nll_nom.is_finite() && (!nll_init.is_finite() || nll_nom < nll_init) {
                 nom_first = true;
-                backend.fit_free(&extra_fixed, Some(&nom))?
+                backend.fit_free_typed(&extra_fixed, Some(&nom))?
             } else {
-                backend.fit_free(&extra_fixed, None)?
+                backend.fit_free_typed(&extra_fixed, None)?
             }
         } else {
-            backend.fit_free(&extra_fixed, None)?
+            backend.fit_free_typed(&extra_fixed, None)?
         };
 
         let mut metric = backend.build_metric(&best, &extra_fixed);
@@ -1354,11 +1689,11 @@ impl<'a, B: ProfileableLikelihood> ProfileCache<'a, B> {
             |start: Option<&[f64]>,
              best: &mut ProfileFit,
              metric: &mut Option<Arc<Metric>>|
-             -> Result<(), String> {
-                let alt = backend.fit_free_fast(&extra_fixed, start, metric.as_deref())?;
+             -> EngineResult<()> {
+                let alt = backend.fit_free_fast_typed(&extra_fixed, start, metric.as_deref())?;
                 if alt.nll.is_finite() && (!best.nll.is_finite() || alt.nll < best.nll - 1e-7) {
                     // Promote deeper minimum with full `fit_free` so `best.result.errors` stays valid.
-                    let promoted = backend.fit_free(&extra_fixed, Some(&alt.point))?;
+                    let promoted = backend.fit_free_typed(&extra_fixed, Some(&alt.point))?;
                     if promoted.nll.is_finite()
                         && (!best.nll.is_finite() || promoted.nll < best.nll)
                     {
@@ -1378,7 +1713,7 @@ impl<'a, B: ProfileableLikelihood> ProfileCache<'a, B> {
             let hr_clamped = hr.clamp(lo, hi);
             if hr_clamped != zero_clamped {
                 let start_h =
-                    backend.with_param_value(backend.param_initial(), poi_name, hr_clamped)?;
+                    backend.with_param_value_typed(backend.param_initial(), poi_name, hr_clamped)?;
                 check_alt_start(Some(&start_h), &mut best, &mut metric)?;
             }
         }
@@ -1542,27 +1877,35 @@ impl<'a, B: ProfileableLikelihood> ProfileCache<'a, B> {
 
 /// Validate confidence level `cl` in `(0, 1)` and return `alpha = 1 - cl`.
 pub fn validate_cl(cl: f64) -> Result<f64, String> {
+    validate_cl_typed(cl).map_err(String::from)
+}
+
+/// Typed variant of [`validate_cl`] returning [`EngineError::InvalidArgument`] (`ARCH-04`).
+pub fn validate_cl_typed(cl: f64) -> EngineResult<f64> {
     if !(cl > 0.0 && cl < 1.0) {
-        return Err(format!(
-            "a confidence level of {}: a limit has one above 0 and below 1",
-            g(cl, 6)
+        return Err(EngineError::invalid_argument(
+            "",
+            format!("a confidence level of {}: a limit has one above 0 and below 1", g(cl, 6)),
         ));
     }
     let alpha = 1.0 - cl;
     if alpha >= 1.0 {
-        return Err(format!(
-            "a confidence level of {}: too near 0 for a limit (one minus the level is 1)",
-            g(cl, 6)
+        return Err(EngineError::invalid_argument(
+            "",
+            format!(
+                "a confidence level of {}: too near 0 for a limit (one minus the level is 1)",
+                g(cl, 6)
+            ),
         ));
     }
     Ok(alpha)
 }
 
-fn prepare_asimov_model<L: ProfileableLikelihood>(
+fn prepare_asimov_model_typed<L: ProfileableLikelihood>(
     asimov: &L,
     mu0: f64,
     qtilde: bool,
-) -> Result<L, String> {
+) -> EngineResult<L> {
     let poi_idx = asimov.primary_poi_index();
     let (cur_lo, cur_hi) = asimov.param_bounds()[poi_idx];
     let new_lo = if mu0 == 0.0 {
@@ -1582,17 +1925,20 @@ fn prepare_asimov_model<L: ProfileableLikelihood>(
         cur_hi
     };
     if new_lo > new_hi {
-        return Err(format!(
-            "AsymptoticLimits: --rMax ({}) must be >= {} when qtilde={}",
-            g(cur_hi, 6),
-            g(new_lo, 6),
-            if qtilde { 1 } else { 0 }
+        return Err(EngineError::invalid_argument(
+            "AsymptoticLimits",
+            format!(
+                "--rMax ({}) must be >= {} when qtilde={}",
+                g(cur_hi, 6),
+                g(new_lo, 6),
+                if qtilde { 1 } else { 0 }
+            ),
         ));
     }
-    asimov.with_poi_bounds(new_lo, new_hi)
+    asimov.with_poi_bounds_typed(new_lo, new_hi)
 }
 
-fn prepare_data_model<L: ProfileableLikelihood>(model: &L, qtilde: bool) -> Result<L, String> {
+fn prepare_data_model_typed<L: ProfileableLikelihood>(model: &L, qtilde: bool) -> EngineResult<L> {
     let poi_idx = model.primary_poi_index();
     let (cur_lo, cur_hi) = model.param_bounds()[poi_idx];
     let new_lo = if qtilde {
@@ -1608,14 +1954,17 @@ fn prepare_data_model<L: ProfileableLikelihood>(model: &L, qtilde: bool) -> Resu
         cur_hi
     };
     if new_lo > new_hi {
-        return Err(format!(
-            "AsymptoticLimits: --rMax ({}) must be >= {} when qtilde={}",
-            g(cur_hi, 6),
-            g(new_lo, 6),
-            if qtilde { 1 } else { 0 }
+        return Err(EngineError::invalid_argument(
+            "AsymptoticLimits",
+            format!(
+                "--rMax ({}) must be >= {} when qtilde={}",
+                g(cur_hi, 6),
+                g(new_lo, 6),
+                if qtilde { 1 } else { 0 }
+            ),
         ));
     }
-    model.with_poi_bounds(new_lo, new_hi)
+    model.with_poi_bounds_typed(new_lo, new_hi)
 }
 
 /// Compute $z_{\text{shift}} = \operatorname{sign}(\mu_0)\sqrt{q_{0,A}}$ on the $\mu_0$-Asimov
@@ -1624,14 +1973,25 @@ pub fn signal_expectation_shift<B: ProfileableLikelihood>(
     pa: &mut ProfileCache<'_, B>,
     mu0: f64,
 ) -> Result<f64, String> {
+    signal_expectation_shift_typed(pa, mu0).map_err(String::from)
+}
+
+/// Typed variant of [`signal_expectation_shift`] returning [`EngineError::NonFinite`] (`ARCH-04`).
+pub fn signal_expectation_shift_typed<B: ProfileableLikelihood>(
+    pa: &mut ProfileCache<'_, B>,
+    mu0: f64,
+) -> EngineResult<f64> {
     if mu0 == 0.0 {
         return Ok(0.0);
     }
     let nll_zero = pa.nll(0.0);
     if !nll_zero.is_finite() || !pa.min_nll().is_finite() {
-        return Err(format!(
-            "cannot evaluate background-only NLL on Asimov dataset generated at r = {}",
-            g(mu0, 6)
+        return Err(EngineError::non_finite(
+            "",
+            format!(
+                "cannot evaluate background-only NLL on Asimov dataset generated at r = {}",
+                g(mu0, 6)
+            ),
         ));
     }
     let q0_a = (2.0 * (nll_zero - pa.min_nll())).max(0.0);
@@ -1651,8 +2011,18 @@ pub fn compute_expected_limits<B: ProfileableLikelihood>(
     alpha: f64,
     log: &dyn Fn(&str),
 ) -> Result<[f64; 5], String> {
+    compute_expected_limits_typed(pa_exp, opts, alpha, log).map_err(String::from)
+}
+
+/// Typed variant of [`compute_expected_limits`] returning [`EngineError`] directly (`ARCH-04`).
+pub fn compute_expected_limits_typed<B: ProfileableLikelihood>(
+    pa_exp: &mut ProfileCache<'_, B>,
+    opts: &LimitsOptions,
+    alpha: f64,
+    log: &dyn Fn(&str),
+) -> EngineResult<[f64; 5]> {
     let mu0 = opts.signal_for_expected;
-    let z_shift = signal_expectation_shift(pa_exp, mu0)?;
+    let z_shift = signal_expectation_shift_typed(pa_exp, mu0)?;
     let best_r = pa_exp.best_r();
     let poi_lo = pa_exp.backend().param_bounds()[pa_exp.poi_index()].0;
     let mut expected = [f64::NAN; 5];
@@ -1695,12 +2065,13 @@ pub fn compute_expected_limits<B: ProfileableLikelihood>(
                               step: f64,
                               lo_lim: f64,
                               fallback: f64|
-             -> Result<f64, String> {
-                match bracket_below(f, best_r, step, lo_lim) {
+             -> EngineResult<f64> {
+                match bracket_below_typed(f, best_r, step, lo_lim) {
                     Ok(lo_cross) => {
                         let f_lo = f(lo_cross);
                         if f_lo.is_finite() && f_lo <= 0.0 {
                             brentq(f, lo_cross, best_r, 1e-9, 1e-7, 100)
+                                .map_err(|e| map_brentq_error("expected_limits", e))
                         } else {
                             Ok(lo_cross)
                         }
@@ -1712,7 +2083,8 @@ pub fn compute_expected_limits<B: ProfileableLikelihood>(
                 let fl = f(left_anchor);
                 if fl.is_finite() {
                     if fl <= 0.0 {
-                        brentq(&mut f, left_anchor, best_r, 1e-9, 1e-7, 100)?
+                        brentq(&mut f, left_anchor, best_r, 1e-9, 1e-7, 100)
+                            .map_err(|e| map_brentq_error("expected_limits", e))?
                     } else {
                         left_anchor
                     }
@@ -1738,16 +2110,18 @@ pub fn compute_expected_limits<B: ProfileableLikelihood>(
             if best_r > left_anchor && left_anchor.is_finite() {
                 let fl = f(left_anchor);
                 if fl.is_finite() && fl < 0.0 {
-                    expected[i] = brentq(&mut f, left_anchor, best_r, 1e-9, 1e-7, 100)?;
+                    expected[i] = brentq(&mut f, left_anchor, best_r, 1e-9, 1e-7, 100)
+                        .map_err(|e| map_brentq_error("expected_limits", e))?;
                     continue;
                 }
             }
             if !opts.qtilde {
                 let step = best_r.abs().max(1.0) * 0.5;
-                if let Ok(lo_cross) = bracket_below(&mut f, best_r, step, poi_lo) {
+                if let Ok(lo_cross) = bracket_below_typed(&mut f, best_r, step, poi_lo) {
                     let fl = f(lo_cross);
                     if fl.is_finite() && fl <= 0.0 {
-                        expected[i] = brentq(&mut f, lo_cross, best_r, 1e-9, 1e-7, 100)?;
+                        expected[i] = brentq(&mut f, lo_cross, best_r, 1e-9, 1e-7, 100)
+                            .map_err(|e| map_brentq_error("expected_limits", e))?;
                         continue;
                     }
                 }
@@ -1777,9 +2151,12 @@ pub fn compute_expected_limits<B: ProfileableLikelihood>(
             if lo_search > 0.0 {
                 let fl = f(lo_search);
                 if !fl.is_finite() {
-                    return Err(format!(
-                        "profile fit failed / non-finite Asimov profile at r = {}",
-                        g(lo_search, 6)
+                    return Err(EngineError::non_finite(
+                        "",
+                        format!(
+                            "profile fit failed / non-finite Asimov profile at r = {}",
+                            g(lo_search, 6)
+                        ),
                     ));
                 }
                 if fl <= 0.0 {
@@ -1792,7 +2169,7 @@ pub fn compute_expected_limits<B: ProfileableLikelihood>(
             } else {
                 1.0
             };
-            let hi = bracket_above(&mut f, lo_search, start.max(1e-3))?;
+            let hi = bracket_above_typed(&mut f, lo_search, start.max(1e-3))?;
             expected[i] = match brentq(&mut f, lo_search, hi, 1e-9, 1e-7, 100) {
                 Ok(limit) => limit,
                 // The Asimov dataset's own best fit is above `lo_search` and q at `lo_search` is
@@ -1808,11 +2185,12 @@ pub fn compute_expected_limits<B: ProfileableLikelihood>(
                     let hi2 = if hi > best_r {
                         hi
                     } else {
-                        bracket_above(&mut f, best_r, best_r.max(1e-3))?
+                        bracket_above_typed(&mut f, best_r, best_r.max(1e-3))?
                     };
-                    brentq(&mut f, best_r, hi2, 1e-9, 1e-7, 100)?
+                    brentq(&mut f, best_r, hi2, 1e-9, 1e-7, 100)
+                        .map_err(|e| map_brentq_error("expected_limits", e))?
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(map_brentq_error("expected_limits", e)),
             };
         } else {
             let start_step = if i > 2 && expected[2].is_finite() && expected[2] > best_r {
@@ -1820,8 +2198,9 @@ pub fn compute_expected_limits<B: ProfileableLikelihood>(
             } else {
                 best_r.abs().max(1.0)
             };
-            let hi = bracket_above(&mut f, best_r, start_step.max(1e-3))?;
-            expected[i] = brentq(&mut f, best_r, hi, 1e-9, 1e-7, 100)?;
+            let hi = bracket_above_typed(&mut f, best_r, start_step.max(1e-3))?;
+            expected[i] = brentq(&mut f, best_r, hi, 1e-9, 1e-7, 100)
+                .map_err(|e| map_brentq_error("expected_limits", e))?;
         }
     }
 
@@ -1844,6 +2223,19 @@ pub fn compute_observed_limit<D: ProfileableLikelihood, A: ProfileableLikelihood
     median_hint: f64,
     log: &dyn Fn(&str),
 ) -> Result<f64, String> {
+    compute_observed_limit_typed(pd, pa_bkg, opts, alpha, median_hint, log).map_err(String::from)
+}
+
+/// Typed variant of [`compute_observed_limit`] returning [`EngineError::NonFinite`],
+/// [`EngineError::OutOfDomain`], or [`EngineError::NonConvergence`] directly (`ARCH-04`).
+pub fn compute_observed_limit_typed<D: ProfileableLikelihood, A: ProfileableLikelihood>(
+    pd: &mut ProfileCache<'_, D>,
+    pa_bkg: &mut ProfileCache<'_, A>,
+    opts: &LimitsOptions,
+    alpha: f64,
+    median_hint: f64,
+    log: &dyn Fn(&str),
+) -> EngineResult<f64> {
     let best = pd.best_r();
     let poi_name = pd.poi_name().to_string();
     let scale = if median_hint.is_finite() && median_hint > 0.0 {
@@ -1884,9 +2276,12 @@ pub fn compute_observed_limit<D: ProfileableLikelihood, A: ProfileableLikelihood
     let tails_init = eval_tails(lo);
     let val_init = pick(tails_init);
     if !val_init.is_finite() || (rule == LimitRule::Cls && !tails_init.2.is_finite()) {
-        return Err(format!(
-            "profile fit failed / non-finite {metric_name} at r = {}",
-            g(lo, 6)
+        return Err(EngineError::non_finite(
+            "",
+            format!(
+                "profile fit failed / non-finite {metric_name} at r = {}",
+                g(lo, 6)
+            ),
         ));
     }
     // Under unbounded ATLAS q_mu with rule Pmu and a strong downward fluctuation (best < 0),
@@ -1897,14 +2292,18 @@ pub fn compute_observed_limit<D: ProfileableLikelihood, A: ProfileableLikelihood
         let v_neg = f_neg(lo_neg);
         let v_hi = f_neg(lo);
         if !v_neg.is_finite() || !v_hi.is_finite() {
-            return Err(format!(
-                "profile fit failed / non-finite {metric_name} in [{}, {}]",
-                g(lo_neg, 6),
-                g(lo, 6)
+            return Err(EngineError::non_finite(
+                "",
+                format!(
+                    "profile fit failed / non-finite {metric_name} in [{}, {}]",
+                    g(lo_neg, 6),
+                    g(lo, 6)
+                ),
             ));
         }
         if v_neg > 0.0 && v_hi <= 0.0 {
-            let obs = brentq(&mut f_neg, lo_neg, lo, 1e-9, 1e-7, 100)?;
+            let obs = brentq(&mut f_neg, lo_neg, lo, 1e-9, 1e-7, 100)
+                .map_err(|e| map_brentq_error("observed_limit", e))?;
             log(&format!("  observed: {}", g(obs, 5)));
             return Ok(obs);
         }
@@ -1915,15 +2314,21 @@ pub fn compute_observed_limit<D: ProfileableLikelihood, A: ProfileableLikelihood
     let just_above_lo = pick(tails_lo);
     let one_minus_pb_lo = tails_lo.2;
     if !just_above_lo.is_finite() || (rule == LimitRule::Cls && !one_minus_pb_lo.is_finite()) {
-        return Err(format!(
-            "profile fit failed / non-finite {metric_name} at r = {}",
-            g(lo, 6)
+        return Err(EngineError::non_finite(
+            "",
+            format!(
+                "profile fit failed / non-finite {metric_name} at r = {}",
+                g(lo, 6)
+            ),
         ));
     }
     if rule == LimitRule::Cls && one_minus_pb_lo == 0.0 {
-        return Err(format!(
-            "no observed limit: the data are so far below the expectation that the tail probabilities CLs is the ratio of are both 0 to machine precision just above the best fit, {}",
-            g(best, 6)
+        return Err(EngineError::out_of_domain(
+            "",
+            format!(
+                "no observed limit: the data are so far below the expectation that the tail probabilities CLs is the ratio of are both 0 to machine precision just above the best fit, {}",
+                g(best, 6)
+            ),
         ));
     }
     if just_above_lo < alpha {
@@ -1932,10 +2337,13 @@ pub fn compute_observed_limit<D: ProfileableLikelihood, A: ProfileableLikelihood
         } else {
             g(alpha, 6)
         };
-        return Err(format!(
-            "no observed limit at a confidence level of {}: every r above the best fit, {}, has a {metric_name} below {below}",
-            g(opts.cl, 6),
-            g(best, 6)
+        return Err(EngineError::out_of_domain(
+            "",
+            format!(
+                "no observed limit at a confidence level of {}: every r above the best fit, {}, has a {metric_name} below {below}",
+                g(opts.cl, 6),
+                g(best, 6)
+            ),
         ));
     }
     if just_above_lo == alpha {
@@ -1945,7 +2353,7 @@ pub fn compute_observed_limit<D: ProfileableLikelihood, A: ProfileableLikelihood
 
     let mut f = |r: f64| pick(eval_tails(r)) - alpha;
     let start_offset = scale.max(lo.abs()).max(1e-3);
-    let hi = bracket_above(&mut f, lo, start_offset)?;
+    let hi = bracket_above_typed(&mut f, lo, start_offset)?;
     let obs = match brentq(&mut f, lo, hi, 1e-9, 1e-7, 100) {
         Ok(obs) => obs,
         Err(e) => {
@@ -1953,15 +2361,21 @@ pub fn compute_observed_limit<D: ProfileableLikelihood, A: ProfileableLikelihood
             let just_above = pick(tails_lo);
             let one_minus_pb = tails_lo.2;
             if !just_above.is_finite() || (rule == LimitRule::Cls && !one_minus_pb.is_finite()) {
-                return Err(format!(
-                    "profile fit failed / non-finite {metric_name} at r = {}",
-                    g(lo, 6)
+                return Err(EngineError::non_finite(
+                    "",
+                    format!(
+                        "profile fit failed / non-finite {metric_name} at r = {}",
+                        g(lo, 6)
+                    ),
                 ));
             }
             if rule == LimitRule::Cls && one_minus_pb == 0.0 {
-                return Err(format!(
-                    "no observed limit: the data are so far below the expectation that the tail probabilities CLs is the ratio of are both 0 to machine precision just above the best fit, {}",
-                    g(best, 6)
+                return Err(EngineError::out_of_domain(
+                    "",
+                    format!(
+                        "no observed limit: the data are so far below the expectation that the tail probabilities CLs is the ratio of are both 0 to machine precision just above the best fit, {}",
+                        g(best, 6)
+                    ),
                 ));
             }
             if just_above <= alpha {
@@ -1970,13 +2384,16 @@ pub fn compute_observed_limit<D: ProfileableLikelihood, A: ProfileableLikelihood
                 } else {
                     g(alpha, 6)
                 };
-                return Err(format!(
-                    "no observed limit at a confidence level of {}: every r above the best fit, {}, has a {metric_name} below {below}",
-                    g(opts.cl, 6),
-                    g(best, 6)
+                return Err(EngineError::out_of_domain(
+                    "",
+                    format!(
+                        "no observed limit at a confidence level of {}: every r above the best fit, {}, has a {metric_name} below {below}",
+                        g(opts.cl, 6),
+                        g(best, 6)
+                    ),
                 ));
             }
-            return Err(e);
+            return Err(map_brentq_error("observed_limit", e));
         }
     };
     log(&format!("  observed: {}", g(obs, 5)));
@@ -1994,12 +2411,35 @@ pub fn asymptotic_limits_with_flags<L: ProfileableLikelihood>(
     compute_observed: bool,
     log: &dyn Fn(&str),
 ) -> Result<Limits, String> {
-    model.validate_likelihood()?;
-    let alpha = validate_cl(opts.cl)?;
+    asymptotic_limits_with_flags_typed(
+        model,
+        opts,
+        prefit_asimov,
+        compute_expected,
+        compute_observed,
+        log,
+    )
+    .map_err(String::from)
+}
+
+/// Typed variant of [`asymptotic_limits_with_flags`] returning [`EngineError`] directly (`ARCH-04`).
+pub fn asymptotic_limits_with_flags_typed<L: ProfileableLikelihood>(
+    model: &L,
+    opts: &LimitsOptions,
+    prefit_asimov: bool,
+    compute_expected: bool,
+    compute_observed: bool,
+    log: &dyn Fn(&str),
+) -> EngineResult<Limits> {
+    model.validate_likelihood_typed()?;
+    let alpha = validate_cl_typed(opts.cl)?;
     if !opts.signal_for_expected.is_finite() {
-        return Err(format!(
-            "signal_for_expected must be finite, got {}",
-            opts.signal_for_expected
+        return Err(EngineError::invalid_argument(
+            "asymptotic_limits",
+            format!(
+                "signal_for_expected must be finite, got {}",
+                opts.signal_for_expected
+            ),
         ));
     }
 
@@ -2008,15 +2448,15 @@ pub fn asymptotic_limits_with_flags<L: ProfileableLikelihood>(
     let need_bkg_asimov = (compute_expected && mu0 == 0.0) || compute_observed;
 
     let asimov_bkg = if need_bkg_asimov {
-        let raw = model.generate_asimov_at(0.0, prefit_asimov, log)?;
-        Some(prepare_asimov_model(&raw, 0.0, opts.qtilde)?)
+        let raw = model.generate_asimov_at_typed(0.0, prefit_asimov, log)?;
+        Some(prepare_asimov_model_typed(&raw, 0.0, opts.qtilde)?)
     } else {
         None
     };
 
     let mut pa_bkg = match asimov_bkg.as_ref() {
         Some(m_bkg) => {
-            let pa = ProfileCache::new_with_hint(m_bkg, &poi_name, Vec::new(), None)?;
+            let pa = ProfileCache::new_with_hint_typed(m_bkg, &poi_name, Vec::new(), None)?;
             if let Some(lbl) = &pa.best_fit().label {
                 log(&format!(
                     "  Asimov best fit {} = {} (winner [{}])",
@@ -2038,24 +2478,24 @@ pub fn asymptotic_limits_with_flags<L: ProfileableLikelihood>(
 
     let expected = if compute_expected {
         if mu0 == 0.0 {
-            let pa = pa_bkg
-                .as_mut()
-                .ok_or_else(|| "internal error: background Asimov profile missing".to_string())?;
-            compute_expected_limits(pa, opts, alpha, log)?
+            let pa = pa_bkg.as_mut().ok_or_else(|| {
+                EngineError::internal("internal error: background Asimov profile missing")
+            })?;
+            compute_expected_limits_typed(pa, opts, alpha, log)?
         } else {
-            let raw_exp = model.generate_asimov_at(mu0, prefit_asimov, log)?;
-            let asimov_exp = prepare_asimov_model(&raw_exp, mu0, opts.qtilde)?;
+            let raw_exp = model.generate_asimov_at_typed(mu0, prefit_asimov, log)?;
+            let asimov_exp = prepare_asimov_model_typed(&raw_exp, mu0, opts.qtilde)?;
             let mut pa_exp =
-                ProfileCache::new_with_hint(&asimov_exp, &poi_name, Vec::new(), Some(mu0))?;
-            compute_expected_limits(&mut pa_exp, opts, alpha, log)?
+                ProfileCache::new_with_hint_typed(&asimov_exp, &poi_name, Vec::new(), Some(mu0))?;
+            compute_expected_limits_typed(&mut pa_exp, opts, alpha, log)?
         }
     } else {
         [f64::NAN; 5]
     };
 
     let observed = if compute_observed {
-        let data_model = prepare_data_model(model, opts.qtilde)?;
-        let mut pd = ProfileCache::new_with_hint(&data_model, &poi_name, Vec::new(), None)?;
+        let data_model = prepare_data_model_typed(model, opts.qtilde)?;
+        let mut pd = ProfileCache::new_with_hint_typed(&data_model, &poi_name, Vec::new(), None)?;
         if let Some(lbl) = &pd.best_fit().label {
             log(&format!(
                 "  data best fit {} = {} (winner [{}])",
@@ -2066,10 +2506,10 @@ pub fn asymptotic_limits_with_flags<L: ProfileableLikelihood>(
         } else {
             log(&format!("  data best fit {} = {}", poi_name, g(pd.best_r(), 4)));
         }
-        let pa = pa_bkg
-            .as_mut()
-            .ok_or_else(|| "internal error: background Asimov profile missing".to_string())?;
-        Some(compute_observed_limit(
+        let pa = pa_bkg.as_mut().ok_or_else(|| {
+            EngineError::internal("internal error: background Asimov profile missing")
+        })?;
+        Some(compute_observed_limit_typed(
             &mut pd,
             pa,
             opts,
@@ -2093,17 +2533,30 @@ pub fn asymptotic_limits_generic<L: ProfileableLikelihood>(
     opts: &LimitsOptions,
     log: &dyn Fn(&str),
 ) -> Result<Limits, String> {
+    asymptotic_limits_generic_typed(model, opts, log).map_err(String::from)
+}
+
+/// Typed variant of [`asymptotic_limits_generic`] returning [`EngineError`] directly (`ARCH-04`).
+pub fn asymptotic_limits_generic_typed<L: ProfileableLikelihood>(
+    model: &L,
+    opts: &LimitsOptions,
+    log: &dyn Fn(&str),
+) -> EngineResult<Limits> {
     if opts.expected_only && opts.observed_only {
-        return Err(
-            "asymptotic_limits: expected_only and observed_only cannot both be true".into(),
-        );
+        return Err(EngineError::invalid_argument(
+            "asymptotic_limits",
+            "expected_only and observed_only cannot both be true",
+        ));
     }
     if opts.blind && opts.observed_only {
-        return Err("asymptotic_limits: blind and observed_only cannot both be true".into());
+        return Err(EngineError::invalid_argument(
+            "asymptotic_limits",
+            "blind and observed_only cannot both be true",
+        ));
     }
     let compute_expected = !opts.observed_only;
     let compute_observed = !opts.blind && !opts.expected_only;
-    asymptotic_limits_with_flags(
+    asymptotic_limits_with_flags_typed(
         model,
         opts,
         opts.blind,
@@ -2114,18 +2567,18 @@ pub fn asymptotic_limits_generic<L: ProfileableLikelihood>(
 }
 
 /// Compute the 5 expected quantile metrics at a fixed `r` on `pa_exp`.
-fn compute_single_point_expected<B: ProfileableLikelihood>(
+fn compute_single_point_expected_typed<B: ProfileableLikelihood>(
     pa_exp: &mut ProfileCache<'_, B>,
     r: f64,
     opts: &LimitsOptions,
-) -> Result<[f64; 5], String> {
+) -> EngineResult<[f64; 5]> {
     let mu0 = opts.signal_for_expected;
-    let z_shift = signal_expectation_shift(pa_exp, mu0)?;
+    let z_shift = signal_expectation_shift_typed(pa_exp, mu0)?;
     let qa_raw = pa_exp.q(r);
     if !qa_raw.is_finite() {
-        return Err(format!(
-            "single_point: non-finite Asimov profile at r = {}",
-            g(r, 6)
+        return Err(EngineError::non_finite(
+            "single_point",
+            format!("non-finite Asimov profile at r = {}", g(r, 6)),
         ));
     }
     let sqrt_qa = if r < pa_exp.best_r() && mu0 != 0.0 {
@@ -2165,20 +2618,42 @@ pub fn single_point_generic<L: ProfileableLikelihood>(
     opts: &LimitsOptions,
     log: &dyn Fn(&str),
 ) -> Result<SinglePointResult, String> {
-    model.validate_likelihood()?;
+    single_point_generic_typed(model, r, opts, log).map_err(String::from)
+}
+
+/// Typed variant of [`single_point_generic`] returning [`EngineError`] directly (`ARCH-04`).
+pub fn single_point_generic_typed<L: ProfileableLikelihood>(
+    model: &L,
+    r: f64,
+    opts: &LimitsOptions,
+    log: &dyn Fn(&str),
+) -> EngineResult<SinglePointResult> {
+    model.validate_likelihood_typed()?;
     if !r.is_finite() {
-        return Err(format!("single_point: r must be finite, got {r}"));
+        return Err(EngineError::invalid_argument(
+            "single_point",
+            format!("r must be finite, got {r}"),
+        ));
     }
     if opts.expected_only && opts.observed_only {
-        return Err("single_point: expected_only and observed_only cannot both be true".into());
+        return Err(EngineError::invalid_argument(
+            "single_point",
+            "expected_only and observed_only cannot both be true",
+        ));
     }
     if opts.blind && opts.observed_only {
-        return Err("single_point: blind and observed_only cannot both be true".into());
+        return Err(EngineError::invalid_argument(
+            "single_point",
+            "blind and observed_only cannot both be true",
+        ));
     }
     if !opts.signal_for_expected.is_finite() {
-        return Err(format!(
-            "single_point: signal_for_expected must be finite, got {}",
-            opts.signal_for_expected
+        return Err(EngineError::invalid_argument(
+            "single_point",
+            format!(
+                "signal_for_expected must be finite, got {}",
+                opts.signal_for_expected
+            ),
         ));
     }
 
@@ -2189,13 +2664,13 @@ pub fn single_point_generic<L: ProfileableLikelihood>(
     let need_bkg_asimov = (compute_expected && mu0 == 0.0) || compute_observed;
 
     let asimov_bkg = if need_bkg_asimov {
-        let raw = model.generate_asimov_at(0.0, opts.blind, log)?;
-        Some(prepare_asimov_model(&raw, 0.0, opts.qtilde)?)
+        let raw = model.generate_asimov_at_typed(0.0, opts.blind, log)?;
+        Some(prepare_asimov_model_typed(&raw, 0.0, opts.qtilde)?)
     } else {
         None
     };
     let mut pa_bkg = match asimov_bkg.as_ref() {
-        Some(m_bkg) => Some(ProfileCache::new_with_hint(
+        Some(m_bkg) => Some(ProfileCache::new_with_hint_typed(
             m_bkg,
             &poi_name,
             Vec::new(),
@@ -2206,32 +2681,32 @@ pub fn single_point_generic<L: ProfileableLikelihood>(
 
     let expected = if compute_expected {
         if mu0 == 0.0 {
-            let pa = pa_bkg
-                .as_mut()
-                .ok_or_else(|| "internal error: background Asimov profile missing".to_string())?;
-            compute_single_point_expected(pa, r, opts)?
+            let pa = pa_bkg.as_mut().ok_or_else(|| {
+                EngineError::internal("internal error: background Asimov profile missing")
+            })?;
+            compute_single_point_expected_typed(pa, r, opts)?
         } else {
-            let raw_exp = model.generate_asimov_at(mu0, opts.blind, log)?;
-            let asimov_exp = prepare_asimov_model(&raw_exp, mu0, opts.qtilde)?;
+            let raw_exp = model.generate_asimov_at_typed(mu0, opts.blind, log)?;
+            let asimov_exp = prepare_asimov_model_typed(&raw_exp, mu0, opts.qtilde)?;
             let mut pa_exp =
-                ProfileCache::new_with_hint(&asimov_exp, &poi_name, Vec::new(), Some(mu0))?;
-            compute_single_point_expected(&mut pa_exp, r, opts)?
+                ProfileCache::new_with_hint_typed(&asimov_exp, &poi_name, Vec::new(), Some(mu0))?;
+            compute_single_point_expected_typed(&mut pa_exp, r, opts)?
         }
     } else {
         [f64::NAN; 5]
     };
 
     let (cls_val, cls_obs, clsb, clb) = if compute_observed {
-        let data_model = prepare_data_model(model, opts.qtilde)?;
-        let mut pd = ProfileCache::new_with_hint(&data_model, &poi_name, Vec::new(), None)?;
-        let pa = pa_bkg
-            .as_mut()
-            .ok_or_else(|| "internal error: background Asimov profile missing".to_string())?;
+        let data_model = prepare_data_model_typed(model, opts.qtilde)?;
+        let mut pd = ProfileCache::new_with_hint_typed(&data_model, &poi_name, Vec::new(), None)?;
+        let pa = pa_bkg.as_mut().ok_or_else(|| {
+            EngineError::internal("internal error: background Asimov profile missing")
+        })?;
         let (c, pmu, onempb) = cls_at_r(&mut pd, pa, r, opts.qtilde);
         if !c.is_finite() || !pmu.is_finite() || !onempb.is_finite() {
-            return Err(format!(
-                "single_point: non-finite data profile at r = {}",
-                g(r, 6)
+            return Err(EngineError::non_finite(
+                "single_point",
+                format!("non-finite data profile at r = {}", g(r, 6)),
             ));
         }
         let obs_metric = match opts.rule {
@@ -2263,14 +2738,17 @@ pub fn single_point_generic<L: ProfileableLikelihood>(
 /// Interpolate a single crossing `val(r) = alpha` across sorted `(r, val)` grid points using
 /// Combine's log-linear rule (`AsymptoticLimits.cc:729`), falling back to linear interpolation
 /// when `cl_lo <= 0`.
-fn interpolate_grid_crossing(
+fn interpolate_grid_crossing_typed(
     mut pairs: Vec<(f64, f64)>,
     alpha: f64,
     label: &str,
-) -> Result<f64, String> {
+) -> EngineResult<f64> {
     pairs.retain(|(r, v)| r.is_finite() && v.is_finite());
     if pairs.is_empty() {
-        return Err(format!("limit_from_grid: no finite grid points for {label}"));
+        return Err(EngineError::non_finite(
+            "limit_from_grid",
+            format!("no finite grid points for {label}"),
+        ));
     }
     pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
 
@@ -2295,18 +2773,24 @@ fn interpolate_grid_crossing(
     }
 
     if !found_lo {
-        return Err(format!(
-            "limit_from_grid: cannot find grid point above alpha = {} for {label} (lowest r = {})",
-            g(alpha, 6),
-            g(pairs[0].0, 6)
+        return Err(EngineError::out_of_domain(
+            "limit_from_grid",
+            format!(
+                "cannot find grid point above alpha = {} for {label} (lowest r = {})",
+                g(alpha, 6),
+                g(pairs[0].0, 6)
+            ),
         ));
     }
     if !found_hi {
         let highest = pairs.last().map(|p| p.0).unwrap_or(f64::NAN);
-        return Err(format!(
-            "limit_from_grid: cannot find grid point at or below alpha = {} for {label} (highest r = {})",
-            g(alpha, 6),
-            g(highest, 6)
+        return Err(EngineError::out_of_domain(
+            "limit_from_grid",
+            format!(
+                "cannot find grid point at or below alpha = {} for {label} (highest r = {})",
+                g(alpha, 6),
+                g(highest, 6)
+            ),
         ));
     }
     if (cl_lo - alpha).abs() == 0.0 {
@@ -2326,9 +2810,21 @@ pub fn limit_from_grid(
     cl: f64,
     rule: LimitRule,
 ) -> Result<Limits, String> {
-    let alpha = validate_cl(cl)?;
+    limit_from_grid_typed(points, cl, rule).map_err(String::from)
+}
+
+/// Typed variant of [`limit_from_grid`] returning [`EngineError`] directly (`ARCH-04`).
+pub fn limit_from_grid_typed(
+    points: &[SinglePointResult],
+    cl: f64,
+    rule: LimitRule,
+) -> EngineResult<Limits> {
+    let alpha = validate_cl_typed(cl)?;
     if points.is_empty() {
-        return Err("limit_from_grid: empty point grid".into());
+        return Err(EngineError::invalid_argument(
+            "limit_from_grid",
+            "empty point grid",
+        ));
     }
 
     let mut expected = [f64::NAN; 5];
@@ -2338,7 +2834,7 @@ pub fn limit_from_grid(
     if has_any_expected {
         for (i, &(label, _)) in QUANTILES.iter().enumerate() {
             let pairs: Vec<(f64, f64)> = points.iter().map(|p| (p.r, p.expected[i])).collect();
-            expected[i] = interpolate_grid_crossing(pairs, alpha, label)?;
+            expected[i] = interpolate_grid_crossing_typed(pairs, alpha, label)?;
         }
     }
 
@@ -2367,13 +2863,14 @@ pub fn limit_from_grid(
     let observed = if obs_pairs.is_empty() {
         None
     } else {
-        Some(interpolate_grid_crossing(obs_pairs, alpha, "observed")?)
+        Some(interpolate_grid_crossing_typed(obs_pairs, alpha, "observed")?)
     };
 
     if !has_any_expected && observed.is_none() {
-        return Err(
-            "limit_from_grid: grid contains neither finite expected nor observed values".into(),
-        );
+        return Err(EngineError::non_finite(
+            "limit_from_grid",
+            "grid contains neither finite expected nor observed values",
+        ));
     }
 
     Ok(Limits { expected, observed })
@@ -2392,7 +2889,16 @@ pub fn significance_generic<L: ProfileableLikelihood>(
     opts: &SignificanceOptions,
     log: &dyn Fn(&str),
 ) -> Result<Significance, String> {
-    significance_generic_with_asimov(model, opts, true, log)
+    significance_generic_typed(model, opts, log).map_err(String::from)
+}
+
+/// Typed variant of [`significance_generic`] returning [`EngineError`] directly (`ARCH-04`).
+pub fn significance_generic_typed<L: ProfileableLikelihood>(
+    model: &L,
+    opts: &SignificanceOptions,
+    log: &dyn Fn(&str),
+) -> EngineResult<Significance> {
+    significance_generic_with_asimov_typed(model, opts, true, log)
 }
 
 /// Like [`significance_generic`], with an explicit `prefit_asimov` switch (`true` for pre-fit
@@ -2404,22 +2910,34 @@ pub fn significance_generic_with_asimov<L: ProfileableLikelihood>(
     prefit_asimov: bool,
     log: &dyn Fn(&str),
 ) -> Result<Significance, String> {
-    model.validate_likelihood()?;
+    significance_generic_with_asimov_typed(model, opts, prefit_asimov, log).map_err(String::from)
+}
+
+/// Typed variant of [`significance_generic_with_asimov`] returning [`EngineError::InvalidArgument`],
+/// [`EngineError::OutOfDomain`], or [`EngineError::NonFinite`] directly (`ARCH-04`).
+pub fn significance_generic_with_asimov_typed<L: ProfileableLikelihood>(
+    model: &L,
+    opts: &SignificanceOptions,
+    prefit_asimov: bool,
+    log: &dyn Fn(&str),
+) -> EngineResult<Significance> {
+    model.validate_likelihood_typed()?;
     let mu0 = opts.signal_for_significance;
     if !mu0.is_finite() {
-        return Err(format!(
-            "significance: signal_for_significance must be finite, got {mu0}"
+        return Err(EngineError::invalid_argument(
+            "significance",
+            format!("signal_for_significance must be finite, got {mu0}"),
         ));
     }
     if opts.expected && !opts.expect_signal.is_finite() {
-        return Err(format!(
-            "significance: expect_signal must be finite, got {}",
-            opts.expect_signal
+        return Err(EngineError::invalid_argument(
+            "significance",
+            format!("expect_signal must be finite, got {}", opts.expect_signal),
         ));
     }
 
     let base_work = if opts.expected {
-        Some(model.generate_asimov_at(opts.expect_signal, prefit_asimov, log)?)
+        Some(model.generate_asimov_at_typed(opts.expect_signal, prefit_asimov, log)?)
     } else {
         None
     };
@@ -2429,11 +2947,14 @@ pub fn significance_generic_with_asimov<L: ProfileableLikelihood>(
     let poi_name = target.primary_poi_name().to_string();
     let (cur_lo, cur_hi) = target.param_bounds()[poi_idx];
     if cur_hi < mu0 {
-        return Err(format!(
-            "significance: null signal {} exceeds upper bound {} of '{}'",
-            g(mu0, 6),
-            g(cur_hi, 6),
-            poi_name
+        return Err(EngineError::out_of_domain(
+            "significance",
+            format!(
+                "null signal {} exceeds upper bound {} of '{}'",
+                g(mu0, 6),
+                g(cur_hi, 6),
+                poi_name
+            ),
         ));
     }
 
@@ -2448,7 +2969,7 @@ pub fn significance_generic_with_asimov<L: ProfileableLikelihood>(
     } else {
         mu0
     };
-    let work = target.with_poi_lower_bound(new_lo)?;
+    let work = target.with_poi_lower_bound_typed(new_lo)?;
 
     let hint = if opts.expected {
         Some(opts.expect_signal)
@@ -2458,14 +2979,17 @@ pub fn significance_generic_with_asimov<L: ProfileableLikelihood>(
         None
     };
 
-    let mut prof = ProfileCache::new_with_hint(&work, &poi_name, Vec::new(), hint)?;
+    let mut prof = ProfileCache::new_with_hint_typed(&work, &poi_name, Vec::new(), hint)?;
     let null = prof.nll(mu0);
     if !null.is_finite() || !prof.min_nll().is_finite() {
-        return Err(format!(
-            "significance: non-finite NLL (min = {}, null at {} = {})",
-            prof.min_nll(),
-            g(mu0, 6),
-            null
+        return Err(EngineError::non_finite(
+            "significance",
+            format!(
+                "non-finite NLL (min = {}, null at {} = {})",
+                prof.min_nll(),
+                g(mu0, 6),
+                null
+            ),
         ));
     }
 
@@ -2663,18 +3187,28 @@ pub fn check_asymptotic_validity<L: ProfileableLikelihood>(
     cl: f64,
     log: &dyn Fn(&str),
 ) -> Result<AsymptoticValidityReport, String> {
-    like.validate_likelihood()?;
-    let alpha = validate_cl(cl)?;
+    check_asymptotic_validity_typed(like, cl, log).map_err(String::from)
+}
+
+/// Typed variant of [`check_asymptotic_validity`] returning [`EngineError`] directly (`ARCH-04`).
+pub fn check_asymptotic_validity_typed<L: ProfileableLikelihood>(
+    like: &L,
+    cl: f64,
+    log: &dyn Fn(&str),
+) -> EngineResult<AsymptoticValidityReport> {
+    like.validate_likelihood_typed()?;
+    let alpha = validate_cl_typed(cl)?;
 
     let poi_idx = like.primary_poi_index();
     let poi_name = like.primary_poi_name().to_string();
     let (r_lo, r_hi) = like.param_bounds()[poi_idx];
 
-    let mut obs = ProfileCache::new(like)?;
+    let mut obs = ProfileCache::new_typed(like)?;
     let best_r = obs.best_r();
     if !best_r.is_finite() || !obs.min_nll().is_finite() {
-        return Err(format!(
-            "check_asymptotic_validity: non-finite best fit for '{poi_name}'"
+        return Err(EngineError::non_finite(
+            "check_asymptotic_validity",
+            format!("non-finite best fit for '{poi_name}'"),
         ));
     }
 
@@ -2694,7 +3228,10 @@ pub fn check_asymptotic_validity<L: ProfileableLikelihood>(
         hesse_sigma
     } else {
         estimate_profile_1sigma(&mut obs, best_r, r_lo, r_hi).ok_or_else(|| {
-            format!("check_asymptotic_validity: could not determine uncertainty scale for '{poi_name}'")
+            EngineError::non_convergence(
+                "check_asymptotic_validity",
+                format!("could not determine uncertainty scale for '{poi_name}'"),
+            )
         })?
     };
 
@@ -2821,10 +3358,10 @@ pub fn check_asymptotic_validity<L: ProfileableLikelihood>(
 
     // (c) Asimov vs observed curvature ratio (sigma_A / sigma_obs)
     let asimov_raw = like
-        .generate_asimov_at(0.0, false, &crate::quiet)
-        .or_else(|_| like.generate_asimov_at(0.0, true, &crate::quiet))?;
-    let asimov_work = prepare_asimov_model(&asimov_raw, 0.0, true)?;
-    let mut asim = ProfileCache::new(&asimov_work)?;
+        .generate_asimov_at_typed(0.0, false, &crate::quiet)
+        .or_else(|_| like.generate_asimov_at_typed(0.0, true, &crate::quiet))?;
+    let asimov_work = prepare_asimov_model_typed(&asimov_raw, 0.0, true)?;
+    let mut asim = ProfileCache::new_typed(&asimov_work)?;
     let asim_r = asim.best_r();
     let (_, asim_hi) = asimov_work.param_bounds()[poi_idx];
     let asim_probe_step = (0.25 * sigma_obs)

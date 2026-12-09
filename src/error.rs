@@ -1,7 +1,10 @@
-//! Structured boundary error type (`CombineError`) for public API, workspace loading, and CLI entry points.
+//! Structured internal engine error ([`EngineError`]) and boundary error ([`CombineError`]) for
+//! public API, workspace loading, and CLI entry points (`ARCH-04`, `CLI-16`).
 //!
-//! Keeps internal engine functions ergonomic while giving Rust callers, JSON consumers, and Python
-//! bindings (`bindings/python/`) a stable, typed error classification (`REV-ARCH-06` reduced).
+//! Core engine modules expose typed `EngineResult<T>` (`Result<T, EngineError>`) entry points that
+//! propagate directly into [`CombineError`] via exact variant-to-variant `From<EngineError>`
+//! conversion (zero substring matching), while legacy `Result<_, String>` functions delegate via
+//! `From<EngineError> for String` for 100% backward compatibility.
 
 use std::fmt;
 
@@ -9,6 +12,396 @@ use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 
 use crate::datacard::DatacardError;
+use crate::pdfs::special::QuadError;
+
+/// Result alias for typed internal engine operations (`ARCH-04`).
+pub type EngineResult<T> = Result<T, EngineError>;
+
+/// Structured internal error returned by typed engine entry points across `datacard`, `shapes`,
+/// `fit`, `likelihood`, `workspace`, and `pdfs` (`ARCH-04`, `CLI-16`).
+///
+/// Converts directly into [`CombineError`] via `From<EngineError>` with exact variant-to-variant
+/// mapping (zero substring matching) and into `String` via `From<EngineError>` for legacy callers.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EngineError {
+    /// Filesystem or stream I/O failure.
+    Io {
+        /// Associated filesystem path, when known.
+        path: Option<String>,
+        /// Underlying I/O error message.
+        message: String,
+    },
+    /// Datacard text syntax, header, or semantic parse error.
+    Parse {
+        /// Datacard file path or logical name, when known.
+        path: Option<String>,
+        /// 1-based line number, when known.
+        line: Option<usize>,
+        /// Parse diagnostic message.
+        message: String,
+    },
+    /// ROOT shape file, histogram, binning, or normalization validation error.
+    ShapeError {
+        /// Associated shape file path or `file:key` locator, when known.
+        path: Option<String>,
+        /// Shape diagnostic message.
+        message: String,
+    },
+    /// Binary `RooWorkspace`, declarative TOML/JSON, or HS3 workspace loading/compilation error.
+    WorkspaceError {
+        /// Subsystem or format context (e.g. `"rooworkspace"`, `"compile"`, `"workspace"`).
+        context: String,
+        /// Workspace diagnostic message.
+        message: String,
+    },
+    /// Requested physics feature, PDF class, datacard directive, or workflow is not supported.
+    Unsupported {
+        /// Unsupported feature, directive, or class identifier.
+        feature: String,
+        /// Human-readable explanation.
+        message: String,
+    },
+    /// Invalid caller argument, unknown parameter name, or out-of-range configuration.
+    InvalidArgument {
+        /// Operation or parameter context (e.g. `"fit"`, `"limits"`, `"toml"`).
+        context: String,
+        /// Validation diagnostic message.
+        message: String,
+    },
+    /// Non-finite (`NaN` / `±inf`) objective, gradient, yield, or test statistic.
+    NonFinite {
+        /// Operation or quantity context.
+        context: String,
+        /// Diagnostic message.
+        message: String,
+    },
+    /// Optimizer or root-finder failed to converge or bracket a solution.
+    NonConvergence {
+        /// Operation context (e.g. `"fit"`, `"bracket_above"`, `"brentq"`).
+        context: String,
+        /// Diagnostic message.
+        message: String,
+    },
+    /// Hessian or covariance matrix is singular, indefinite, or non-positive-definite.
+    SingularHessian {
+        /// Operation context (e.g. `"fit"`, `"hesse"`).
+        context: String,
+        /// Diagnostic message.
+        message: String,
+    },
+    /// Evaluation, bound, or query lies outside the valid physical/mathematical domain.
+    OutOfDomain {
+        /// Operation or quantity context.
+        context: String,
+        /// Diagnostic message.
+        message: String,
+    },
+    /// Adaptive quadrature exceeded its hard subinterval limit at relative tolerance `rtol`.
+    SubintervalLimit {
+        /// Strict relative tolerance at which adaptive subdivision halted.
+        rtol: f64,
+        /// Diagnostic message.
+        message: String,
+    },
+    /// Internal engine invariant violation.
+    Internal {
+        /// Diagnostic message.
+        message: String,
+    },
+}
+
+impl EngineError {
+    /// Stable lowercase machine-readable variant tag for structured logging and prefix encoding.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            EngineError::Io { .. } => "io",
+            EngineError::Parse { .. } => "parse",
+            EngineError::ShapeError { .. } => "shape",
+            EngineError::WorkspaceError { .. } => "workspace",
+            EngineError::Unsupported { .. } => "unsupported",
+            EngineError::InvalidArgument { .. } => "invalid_argument",
+            EngineError::NonFinite { .. } => "non_finite",
+            EngineError::NonConvergence { .. } => "non_convergence",
+            EngineError::SingularHessian { .. } => "singular_hessian",
+            EngineError::OutOfDomain { .. } => "out_of_domain",
+            EngineError::SubintervalLimit { .. } => "subinterval_limit",
+            EngineError::Internal { .. } => "internal",
+        }
+    }
+
+    /// Construct an [`EngineError::Io`] attached to a specific filesystem path.
+    pub fn io_with_path(path: impl Into<String>, err: impl fmt::Display) -> Self {
+        EngineError::Io {
+            path: Some(path.into()),
+            message: err.to_string(),
+        }
+    }
+
+    /// Construct an [`EngineError::Parse`] attached to a path and optional 1-based line number.
+    pub fn parse_at(
+        path: impl Into<String>,
+        line: Option<usize>,
+        message: impl Into<String>,
+    ) -> Self {
+        EngineError::Parse {
+            path: Some(path.into()),
+            line,
+            message: message.into(),
+        }
+    }
+
+    /// Construct an [`EngineError::ShapeError`] with optional path/locator context.
+    pub fn shape(path: Option<String>, message: impl Into<String>) -> Self {
+        EngineError::ShapeError {
+            path,
+            message: message.into(),
+        }
+    }
+
+    /// Construct an [`EngineError::WorkspaceError`] with explicit subsystem context.
+    pub fn workspace(context: impl Into<String>, message: impl Into<String>) -> Self {
+        EngineError::WorkspaceError {
+            context: context.into(),
+            message: message.into(),
+        }
+    }
+
+    /// Construct an [`EngineError::Unsupported`] for an unsupported feature/class/directive.
+    pub fn unsupported(feature: impl Into<String>, message: impl Into<String>) -> Self {
+        EngineError::Unsupported {
+            feature: feature.into(),
+            message: message.into(),
+        }
+    }
+
+    /// Construct an [`EngineError::InvalidArgument`] with operation context.
+    pub fn invalid_argument(context: impl Into<String>, message: impl Into<String>) -> Self {
+        EngineError::InvalidArgument {
+            context: context.into(),
+            message: message.into(),
+        }
+    }
+
+    /// Construct an [`EngineError::NonFinite`] with operation context.
+    pub fn non_finite(context: impl Into<String>, message: impl Into<String>) -> Self {
+        EngineError::NonFinite {
+            context: context.into(),
+            message: message.into(),
+        }
+    }
+
+    /// Construct an [`EngineError::NonConvergence`] with operation context.
+    pub fn non_convergence(context: impl Into<String>, message: impl Into<String>) -> Self {
+        EngineError::NonConvergence {
+            context: context.into(),
+            message: message.into(),
+        }
+    }
+
+    /// Construct an [`EngineError::SingularHessian`] with operation context.
+    pub fn singular_hessian(context: impl Into<String>, message: impl Into<String>) -> Self {
+        EngineError::SingularHessian {
+            context: context.into(),
+            message: message.into(),
+        }
+    }
+
+    /// Construct an [`EngineError::OutOfDomain`] with operation context.
+    pub fn out_of_domain(context: impl Into<String>, message: impl Into<String>) -> Self {
+        EngineError::OutOfDomain {
+            context: context.into(),
+            message: message.into(),
+        }
+    }
+
+    /// Construct an [`EngineError::SubintervalLimit`] for adaptive quadrature exhaustion.
+    pub fn subinterval_limit(rtol: f64, message: impl Into<String>) -> Self {
+        EngineError::SubintervalLimit {
+            rtol,
+            message: message.into(),
+        }
+    }
+
+    /// Construct an [`EngineError::Internal`] invariant violation error.
+    pub fn internal(message: impl Into<String>) -> Self {
+        EngineError::Internal {
+            message: message.into(),
+        }
+    }
+
+    /// Format this error with a deterministic `[<kind>] ` prefix tag so even legacy `String`
+    /// boundaries can round-trip back through [`CombineError::classify`] without heuristic
+    /// substring matching.
+    pub fn tagged_string(&self) -> String {
+        format!("[{}] {}", self.kind(), self)
+    }
+}
+
+fn fmt_with_context(f: &mut fmt::Formatter<'_>, context: &str, message: &str) -> fmt::Result {
+    if context.is_empty() || message.starts_with(context) {
+        f.write_str(message)
+    } else {
+        write!(f, "{context}: {message}")
+    }
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EngineError::Io {
+                path: Some(p),
+                message,
+            } => {
+                if message.starts_with(p) {
+                    f.write_str(message)
+                } else {
+                    write!(f, "{p}: {message}")
+                }
+            }
+            EngineError::Io {
+                path: None,
+                message,
+            } => f.write_str(message),
+            EngineError::Parse {
+                path: Some(p),
+                line: Some(l),
+                message,
+            } => {
+                let prefix = format!("{p}:{l}");
+                if message.starts_with(&prefix) {
+                    f.write_str(message)
+                } else {
+                    write!(f, "{p}:{l}: {message}")
+                }
+            }
+            EngineError::Parse {
+                path: Some(p),
+                line: None,
+                message,
+            } => {
+                if message.starts_with(p) && message[p.len()..].starts_with(':') {
+                    f.write_str(message)
+                } else {
+                    write!(f, "{p}: {message}")
+                }
+            }
+            EngineError::Parse {
+                path: None,
+                line: Some(l),
+                message,
+            } => write!(f, "line {l}: {message}"),
+            EngineError::Parse {
+                path: None,
+                line: None,
+                message,
+            } => f.write_str(message),
+            EngineError::ShapeError {
+                path: Some(p),
+                message,
+            } => {
+                if message.starts_with(p) {
+                    f.write_str(message)
+                } else {
+                    write!(f, "{p}: {message}")
+                }
+            }
+            EngineError::ShapeError {
+                path: None,
+                message,
+            } => f.write_str(message),
+            EngineError::WorkspaceError { context, message } => {
+                fmt_with_context(f, context, message)
+            }
+            EngineError::Unsupported { feature, message } => {
+                if message.is_empty() {
+                    write!(f, "unsupported {feature}")
+                } else if feature.is_empty()
+                    || message
+                        .to_ascii_lowercase()
+                        .contains(&feature.to_ascii_lowercase())
+                {
+                    f.write_str(message)
+                } else {
+                    write!(f, "unsupported {feature}: {message}")
+                }
+            }
+            EngineError::InvalidArgument { context, message }
+            | EngineError::NonFinite { context, message }
+            | EngineError::NonConvergence { context, message }
+            | EngineError::SingularHessian { context, message }
+            | EngineError::OutOfDomain { context, message } => {
+                fmt_with_context(f, context, message)
+            }
+            EngineError::SubintervalLimit { rtol, message } => {
+                if message.is_empty() {
+                    write!(
+                        f,
+                        "adaptive quadrature exceeded subinterval limit at rtol={rtol:.1e}"
+                    )
+                } else {
+                    f.write_str(message)
+                }
+            }
+            EngineError::Internal { message } => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+impl From<EngineError> for String {
+    fn from(err: EngineError) -> Self {
+        err.to_string()
+    }
+}
+
+impl From<std::io::Error> for EngineError {
+    fn from(err: std::io::Error) -> Self {
+        EngineError::Io {
+            path: None,
+            message: err.to_string(),
+        }
+    }
+}
+
+impl From<QuadError> for EngineError {
+    fn from(err: QuadError) -> Self {
+        match err {
+            QuadError::InvalidBounds { .. } => EngineError::OutOfDomain {
+                context: "quadrature".into(),
+                message: err.to_string(),
+            },
+            QuadError::NonFiniteIntegrand { .. } => EngineError::NonFinite {
+                context: "quadrature".into(),
+                message: err.to_string(),
+            },
+            QuadError::SubintervalLimitExceeded { rtol, .. } => EngineError::SubintervalLimit {
+                rtol,
+                message: err.to_string(),
+            },
+        }
+    }
+}
+
+impl From<EngineError> for CombineError {
+    fn from(err: EngineError) -> Self {
+        match err {
+            EngineError::Io { path, message } => CombineError::Io { path, message },
+            EngineError::Parse { .. } => CombineError::Datacard(DatacardError(err.to_string())),
+            EngineError::ShapeError { .. } | EngineError::WorkspaceError { .. } => {
+                CombineError::RootData(err.to_string())
+            }
+            EngineError::Unsupported { .. } => CombineError::Unsupported(err.to_string()),
+            EngineError::InvalidArgument { .. } => CombineError::Schema(err.to_string()),
+            EngineError::NonFinite { .. }
+            | EngineError::NonConvergence { .. }
+            | EngineError::SingularHessian { .. }
+            | EngineError::OutOfDomain { .. }
+            | EngineError::SubintervalLimit { .. } => CombineError::Numerical(err.to_string()),
+            EngineError::Internal { message } => CombineError::Other(message),
+        }
+    }
+}
 
 /// Structured error returned by public boundary APIs (`hep_combine::api`, provenance I/O, and
 /// Python bindings).
@@ -83,15 +476,19 @@ impl CombineError {
     /// Best-effort classification of a legacy internal `String` error into a structured boundary
     /// variant.
     ///
-    /// Prefer constructing exact variants directly when the error source is typed (e.g.
-    /// `std::io::Error`, [`DatacardError`], or explicit validation checks).
+    /// Prefer constructing exact variants directly via [`EngineError`] (`From<EngineError>`),
+    /// `std::io::Error`, [`DatacardError`], or explicit validation checks.
     ///
-    /// To prevent user filesystem paths or parameter/channel identifiers (such as `toml_cards/`,
-    /// `nanoAOD/`, `schemas/`, `singular_region.txt`, or `'resonance'`) from misclassifying
-    /// errors (`CLI-16`), quoted identifiers and path-like tokens are masked out before matching
-    /// word-bounded diagnostic phrases.
+    /// Checks deterministic `[<kind>] ` prefixes emitted by [`EngineError::tagged_string`] first
+    /// (zero heuristic matching), then masks out quoted identifiers and path-like tokens before
+    /// matching word-bounded diagnostic phrases so user filesystem paths or parameter/channel
+    /// names (such as `/tmp/toml_cards/nan_singular_resonance.txt` or `nan_schema_unsupported`)
+    /// cannot misclassify errors (`ARCH-04`, `CLI-16`).
     pub fn classify(message: impl Into<String>) -> Self {
         let msg = message.into();
+        if let Some(prefixed) = classify_tagged_prefix(&msg) {
+            return prefixed;
+        }
         let diag = sanitize_for_classification(&msg);
 
         if has_any_phrase(
@@ -162,6 +559,7 @@ impl CombineError {
                 "malformed root",
                 "invalid root",
                 "corrupt root",
+                "corrupted root",
                 "unreadable root",
                 "root file",
                 "rooworkspace",
@@ -231,24 +629,83 @@ impl CombineError {
     }
 }
 
-/// Mask out quoted user identifiers (`'...'`, `"..."`) and path-like tokens (containing `/`, `\`,
-/// or common file extensions) so user names and paths cannot trigger false classifications.
+/// Deterministic prefix decoder for `[<kind>] <message>` strings produced by
+/// [`EngineError::tagged_string`], immune to any embedded user paths or parameter names.
+fn classify_tagged_prefix(msg: &str) -> Option<CombineError> {
+    if let Some(rest) = msg.strip_prefix("[io] ") {
+        return Some(CombineError::Io {
+            path: None,
+            message: rest.to_string(),
+        });
+    }
+    if let Some(rest) = msg.strip_prefix("[parse] ") {
+        return Some(CombineError::Datacard(DatacardError(rest.to_string())));
+    }
+    if let Some(rest) = msg
+        .strip_prefix("[shape] ")
+        .or_else(|| msg.strip_prefix("[workspace] "))
+    {
+        return Some(CombineError::RootData(rest.to_string()));
+    }
+    if let Some(rest) = msg.strip_prefix("[unsupported] ") {
+        return Some(CombineError::Unsupported(rest.to_string()));
+    }
+    if let Some(rest) = msg.strip_prefix("[invalid_argument] ") {
+        return Some(CombineError::Schema(rest.to_string()));
+    }
+    if let Some(rest) = msg
+        .strip_prefix("[non_finite] ")
+        .or_else(|| msg.strip_prefix("[non_convergence] "))
+        .or_else(|| msg.strip_prefix("[singular_hessian] "))
+        .or_else(|| msg.strip_prefix("[out_of_domain] "))
+        .or_else(|| msg.strip_prefix("[subinterval_limit] "))
+    {
+        return Some(CombineError::Numerical(rest.to_string()));
+    }
+    if let Some(rest) = msg.strip_prefix("[internal] ") {
+        return Some(CombineError::Other(rest.to_string()));
+    }
+    None
+}
+
+/// Mask out quoted user identifiers (`'...'`, `"..."`, `` `...` ``) and path-like tokens
+/// (containing `/`, `\`, or common file extensions) so user names and paths cannot trigger false
+/// classifications.
+pub(crate) fn sanitize_diagnostic_text(msg: &str) -> String {
+    sanitize_for_classification(msg)
+}
+
+/// Check whether `sanitized` (produced by [`sanitize_diagnostic_text`]) contains any word-bounded
+/// diagnostic phrase from `phrases`.
+pub(crate) fn has_diagnostic_phrase(sanitized: &str, phrases: &[&str]) -> bool {
+    has_any_phrase(sanitized, phrases)
+}
+
 fn sanitize_for_classification(msg: &str) -> String {
-    // Pass 1: replace quoted spans `'...'` and `"..."` with spaces.
+    // Pass 1: replace properly closed quoted spans `'...'`, `"..."`, and `` `...` `` with spaces,
+    // without treating English contractions/possessives (`can't`, `model's`) as opening quotes.
+    let chars: Vec<char> = msg.chars().collect();
     let mut unquoted = String::with_capacity(msg.len());
-    let mut quote: Option<char> = None;
-    for ch in msg.chars() {
-        if let Some(q) = quote {
-            if ch == q {
-                quote = None;
-                unquoted.push(' ');
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        let is_open_quote = match ch {
+            '\'' => {
+                let prev_alnum = i > 0 && chars[i - 1].is_ascii_alphanumeric();
+                !prev_alnum
             }
-        } else if ch == '\'' || ch == '"' {
-            quote = Some(ch);
-            unquoted.push(' ');
-        } else {
-            unquoted.push(ch);
+            '"' | '`' => true,
+            _ => false,
+        };
+        if is_open_quote {
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == ch) {
+                unquoted.push(' ');
+                i = i + 1 + rel_end + 1;
+                continue;
+            }
         }
+        unquoted.push(ch);
+        i += 1;
     }
 
     // Pass 2: drop whitespace-delimited tokens that look like filesystem paths or filenames.
@@ -274,7 +731,8 @@ fn is_path_like_token(token: &str) -> bool {
     if trimmed.contains('/') || trimmed.contains('\\') {
         return true;
     }
-    // Strip optional `:line` / `:line:col` suffix on filename tokens like `singular_region.txt:12`.
+    // Strip optional `:line` / `:line:col` / `:ws_name` suffix on filename tokens like
+    // `singular_region.txt:12` or `nan_ws.root:w`.
     let head = trimmed.split(':').next().unwrap_or(trimmed);
     let lower = head.to_ascii_lowercase();
     const EXTS: &[&str] = &[
@@ -532,5 +990,122 @@ mod tests {
             CombineError::classify("workspace has no RooMultiPdf discrete slots").kind(),
             "unsupported"
         );
+        // Unquoted adversarial identifiers & apostrophe contractions (`ARCH-04`, `CLI-16`):
+        assert_eq!(
+            CombineError::classify("/tmp/toml_cards/nan_singular_resonance.txt: unexpected state")
+                .kind(),
+            "other"
+        );
+        assert_eq!(
+            CombineError::classify("parameter nan_schema_unsupported failed check").kind(),
+            "other"
+        );
+        assert_eq!(
+            CombineError::classify("parameter `nan` failed check").kind(),
+            "other"
+        );
+        assert_eq!(
+            CombineError::classify("model's Hessian is singular").kind(),
+            "numerical"
+        );
+        assert_eq!(
+            CombineError::classify(
+                "file doesn't exist: cannot open /tmp/toml_cards/nan.txt: No such file or directory"
+            )
+            .kind(),
+            "io"
+        );
+    }
+
+    #[test]
+    fn engine_error_variants_convert_directly_and_roundtrip_tagged_strings() {
+        let cases: Vec<(EngineError, &str, &str)> = vec![
+            (
+                EngineError::io_with_path("/tmp/toml_cards/nan_singular.txt", "missing"),
+                "io",
+                "io",
+            ),
+            (
+                EngineError::parse_at("/tmp/toml_cards/nan_singular.txt", Some(7), "bad token"),
+                "parse",
+                "datacard",
+            ),
+            (
+                EngineError::shape(
+                    Some("/tmp/toml_cards/nan_singular.root".into()),
+                    "missing TH1",
+                ),
+                "shape",
+                "root_data",
+            ),
+            (
+                EngineError::workspace("rooworkspace", "corrupt TKey"),
+                "workspace",
+                "root_data",
+            ),
+            (
+                EngineError::unsupported("gmM", "gmM not supported"),
+                "unsupported",
+                "unsupported",
+            ),
+            (
+                EngineError::invalid_argument("fit", "bad tolerance"),
+                "invalid_argument",
+                "schema",
+            ),
+            (
+                EngineError::non_finite("fit", "NLL is NaN"),
+                "non_finite",
+                "numerical",
+            ),
+            (
+                EngineError::non_convergence("fit", "EDM above tolerance"),
+                "non_convergence",
+                "numerical",
+            ),
+            (
+                EngineError::singular_hessian("fit", "indefinite Hessian"),
+                "singular_hessian",
+                "numerical",
+            ),
+            (
+                EngineError::out_of_domain("limits", "no crossing"),
+                "out_of_domain",
+                "numerical",
+            ),
+            (
+                EngineError::subinterval_limit(1e-8, "exceeded 8192 subintervals"),
+                "subinterval_limit",
+                "numerical",
+            ),
+            (
+                EngineError::internal("unexpected state"),
+                "internal",
+                "other",
+            ),
+        ];
+
+        for (eng, expected_eng_kind, expected_combine_kind) in cases {
+            assert_eq!(eng.kind(), expected_eng_kind);
+            let tagged = eng.tagged_string();
+            let classified = CombineError::classify(&tagged);
+            assert_eq!(
+                classified.kind(),
+                expected_combine_kind,
+                "tagged round-trip mismatch for {eng:?} ({tagged})"
+            );
+            let direct: CombineError = eng.clone().into();
+            assert_eq!(direct.kind(), expected_combine_kind);
+            let s: String = eng.into();
+            assert!(!s.is_empty());
+        }
+
+        let qe = QuadError::SubintervalLimitExceeded {
+            limit: 8192,
+            rtol: 1e-8,
+        };
+        let ee: EngineError = qe.into();
+        assert!(matches!(ee, EngineError::SubintervalLimit { rtol, .. } if (rtol - 1e-8).abs() < 1e-15));
+        assert_eq!(CombineError::from(ee).kind(), "numerical");
     }
 }

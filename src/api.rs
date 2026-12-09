@@ -29,32 +29,23 @@ use crate::datacard::{self, Datacard};
 use crate::diagnostics::{
     fit_diagnostics_options, BinYields, Diagnostics, FitDiagnosticsOptions,
 };
-use crate::discrete::{
-    envelope_limits, envelope_significance, fit_discrete, profile_envelope_1d, DiscreteModel,
-    EnvelopeStrategy,
-};
+use crate::discrete::{fit_discrete, profile_envelope_1d, DiscreteModel, EnvelopeStrategy};
 use crate::error::CombineError;
-use crate::fit::{find_minima, fit as rust_fit, FitResult};
+use crate::fit::{find_minima_typed, fit_typed, FitResult};
 use crate::gof_extra::{run_gof_extra, GofAlgorithm, GofExtraOptions};
 use crate::hs3::model_to_pyhf;
 use crate::impacts::impacts as rust_impacts;
+use crate::likelihood::{asymptotic_limits_generic_typed, significance_generic_typed};
 use crate::model::{McErrors, Model};
 use crate::multidim::{multi_dim_fit, MultiDimAlgo, MultiDimOptions};
-use crate::parametric::{
-    asymptotic_limits_parametric, fit_parametric, profile_nll_1d_parametric,
-    significance_parametric, ParametricModel,
-};
+use crate::parametric::{fit_parametric, profile_nll_1d_parametric, ParametricModel};
 use crate::provenance::{sha256_file, sha256_hex, InputDigest, RunProvenance};
 use crate::shapes;
-use crate::stats::{
-    limits_with, significance_with, LimitRule, Limits, LimitsOptions, Significance,
-    SignificanceOptions,
-};
+use crate::stats::{LimitRule, Limits, LimitsOptions, Significance, SignificanceOptions};
 use crate::toys::{hybrid_new_limit, HybridNewOptions, HybridRule, TestStatKind, ToyMode};
-use crate::workspace::compile::compile_workspace_strict;
 use crate::workspace::{
-    compile_workspace, load_workspace_any, parse_declarative_toml, summarize_workspace,
-    CompileOptions, CompiledWorkspace, RooWorkspaceGraph,
+    compile_workspace_typed, parse_declarative_toml_typed, read_workspace_typed,
+    summarize_workspace, CompileOptions, CompiledWorkspace, RooWorkspaceGraph,
 };
 use crate::zscore;
 
@@ -103,10 +94,10 @@ impl BinnedModel {
         let text = std::fs::read_to_string(path_ref)
             .map_err(|e| CombineError::io_with_path(&path_str, e))?;
         let sha = sha256_hex(text.as_bytes());
-        let card = datacard::parse(&path_str, &text)?;
+        let card = datacard::parse_typed(&path_str, &text)?;
 
         let (expanded_opt, opened_files) =
-            shapes::expand_with_files(&card, mass, &crate::quiet).map_err(CombineError::classify)?;
+            shapes::expand_with_files_typed(&card, mass, &crate::quiet)?;
         let shape_files = hash_shape_paths(&opened_files)?;
 
         let (final_card, raw_card, shape_payload, model) = if let Some((expanded, mc, extra)) =
@@ -132,10 +123,16 @@ impl BinnedModel {
         })
     }
 
+    /// Alias for [`Self::from_file`]: load a CMS Combine binned datacard from `path`, expanding
+    /// ROOT shapes with `$MASS = mass` via typed [`crate::error::EngineError`] propagation.
+    pub fn from_datacard(path: impl AsRef<Path>, mass: &str) -> Result<Self, CombineError> {
+        Self::from_file(path, mass)
+    }
+
     /// Parse an in-memory CMS Combine datacard text into a counting [`BinnedModel`].
     pub fn from_text(name: &str, text: &str) -> Result<Self, CombineError> {
         let sha = sha256_hex(text.as_bytes());
-        let card = datacard::parse(name, text)?;
+        let card = datacard::parse_typed(name, text)?;
         let model = Model::new(&card, None).map_err(CombineError::classify)?;
         Ok(Self {
             card,
@@ -187,7 +184,7 @@ impl BinnedModel {
                 self.source_sha256.clone()
             };
 
-            match shapes::expand_with_files(&pruned_raw, &self.mass, &crate::quiet) {
+            match shapes::expand_with_files_typed(&pruned_raw, &self.mass, &crate::quiet) {
                 Ok((Some((expanded, mc, extra)), opened_files)) => {
                     let shape_files = hash_shape_paths(&opened_files)?;
                     let model = Model::build(&expanded, Some(&mc), Some(extra.clone()))
@@ -273,7 +270,7 @@ impl BinnedModel {
                             ));
                         }
                     }
-                    return Err(CombineError::classify(expand_err));
+                    return Err(expand_err.into());
                 }
             }
         }
@@ -412,15 +409,9 @@ impl WorkspaceModel {
         let path_ref = path.as_ref();
         let path_str = path_ref.display().to_string();
         let sha = sha256_file(path_ref)?;
-        let graph = load_workspace_any(path_ref, opts.workspace_name.as_deref())
-            .map_err(CombineError::classify)?;
+        let graph = read_workspace_typed(path_ref, opts.workspace_name.as_deref())?;
         let compile_opts = opts.to_compile_options();
-        let compiled = if opts.strict {
-            compile_workspace_strict(&graph, &compile_opts)
-        } else {
-            compile_workspace(&graph, &compile_opts)
-        }
-        .map_err(CombineError::classify)?;
+        let compiled = compile_workspace_typed(&graph, &compile_opts, opts.strict)?;
 
         Ok(Self {
             graph,
@@ -430,17 +421,22 @@ impl WorkspaceModel {
         })
     }
 
+    /// Alias for [`Self::from_file`]: load and compile a parametric / `RooMultiPdf` workspace
+    /// from `path` (`.root`, `.toml`, `.json`, or HS3 `.hs3`) via typed
+    /// [`crate::error::EngineError`] propagation.
+    pub fn from_path(
+        path: impl AsRef<Path>,
+        opts: &WorkspaceLoadOptions,
+    ) -> Result<Self, CombineError> {
+        Self::from_file(path, opts)
+    }
+
     /// Parse and compile an in-memory declarative TOML workspace string.
     pub fn from_toml(text: &str, opts: &WorkspaceLoadOptions) -> Result<Self, CombineError> {
         let sha = sha256_hex(text.as_bytes());
-        let graph = parse_declarative_toml(text, None).map_err(CombineError::Schema)?;
+        let graph = parse_declarative_toml_typed(text, None)?;
         let compile_opts = opts.to_compile_options();
-        let compiled = if opts.strict {
-            compile_workspace_strict(&graph, &compile_opts)
-        } else {
-            compile_workspace(&graph, &compile_opts)
-        }
-        .map_err(CombineError::classify)?;
+        let compiled = compile_workspace_typed(&graph, &compile_opts, opts.strict)?;
         Ok(Self {
             graph,
             compiled,
@@ -454,12 +450,7 @@ impl WorkspaceModel {
     /// without re-reading or re-parsing from disk, preserving `source_path` and `source_sha256`.
     pub fn recompile(&self, opts: &WorkspaceLoadOptions) -> Result<Self, CombineError> {
         let compile_opts = opts.to_compile_options();
-        let compiled = if opts.strict {
-            compile_workspace_strict(&self.graph, &compile_opts)
-        } else {
-            compile_workspace(&self.graph, &compile_opts)
-        }
-        .map_err(CombineError::classify)?;
+        let compiled = compile_workspace_typed(&self.graph, &compile_opts, opts.strict)?;
         Ok(Self {
             graph: self.graph.clone(),
             compiled,
@@ -2156,15 +2147,15 @@ pub fn fit<'a>(
                 fixed.push((name.clone(), val));
             }
             let res = if opts.starts > 0 {
-                let minima = find_minima(&m, &fixed, opts.starts, opts.seed, 1.0, &crate::quiet)
-                    .map_err(CombineError::classify)?;
+                let minima =
+                    find_minima_typed(&m, &fixed, opts.starts, opts.seed, 1.0, &crate::quiet)?;
                 minima
                     .into_iter()
                     .next()
                     .ok_or_else(|| CombineError::Numerical("find_minima returned no minimum".into()))?
                     .result
             } else {
-                rust_fit(&m, &fixed, None, &crate::quiet).map_err(CombineError::classify)?
+                fit_typed(&m, &fixed, None, &crate::quiet)?
             };
 
             let mut prov = bm.provenance("fit");
@@ -2263,8 +2254,7 @@ pub fn asymptotic_limits<'a>(
             let mut m = bm.model.clone();
             validate_and_apply_poi_bounds(&mut m, opts.r_min, None)?;
             let poi = m.poi.clone();
-            let lim = limits_with(&m, &engine_opts, &crate::quiet)
-                .map_err(CombineError::classify)?;
+            let lim = asymptotic_limits_generic_typed(&m, &engine_opts, &crate::quiet)?;
             (poi, lim, bm.provenance("asymptotic_limits"))
         }
         ModelRef::Workspace(ws) => {
@@ -2275,11 +2265,13 @@ pub fn asymptotic_limits<'a>(
             let lim = if compiled.has_multipdf() {
                 let dm =
                     DiscreteModel::from_compiled(&compiled).map_err(CombineError::classify)?;
-                envelope_limits(&dm, &engine_opts, EnvelopeStrategy::Auto, &crate::quiet)
-                    .map_err(CombineError::classify)?
+                asymptotic_limits_generic_typed(
+                    &dm.with_strategy(EnvelopeStrategy::Auto),
+                    &engine_opts,
+                    &crate::quiet,
+                )?
             } else {
-                asymptotic_limits_parametric(&compiled.model, &engine_opts, &crate::quiet)
-                    .map_err(CombineError::classify)?
+                asymptotic_limits_generic_typed(&compiled.model, &engine_opts, &crate::quiet)?
             };
             (poi, lim, ws.provenance("asymptotic_limits"))
         }
@@ -2321,8 +2313,7 @@ pub fn significance<'a>(
             let mut m = bm.model.clone();
             validate_and_apply_poi_bounds(&mut m, opts.r_min, None)?;
             let poi = m.poi.clone();
-            let sig = significance_with(&m, &engine_opts, &crate::quiet)
-                .map_err(CombineError::classify)?;
+            let sig = significance_generic_typed(&m, &engine_opts, &crate::quiet)?;
             (poi, sig, bm.provenance("significance"))
         }
         ModelRef::Workspace(ws) => {
@@ -2333,11 +2324,13 @@ pub fn significance<'a>(
             let sig = if compiled.has_multipdf() {
                 let dm =
                     DiscreteModel::from_compiled(&compiled).map_err(CombineError::classify)?;
-                envelope_significance(&dm, &engine_opts, EnvelopeStrategy::Auto, &crate::quiet)
-                    .map_err(CombineError::classify)?
+                significance_generic_typed(
+                    &dm.with_strategy(EnvelopeStrategy::Auto),
+                    &engine_opts,
+                    &crate::quiet,
+                )?
             } else {
-                significance_parametric(&compiled.model, &engine_opts, &crate::quiet)
-                    .map_err(CombineError::classify)?
+                significance_generic_typed(&compiled.model, &engine_opts, &crate::quiet)?
             };
             (poi, sig, ws.provenance("significance"))
         }
@@ -2584,7 +2577,7 @@ pub fn profile_scan<'a>(
             let need_auto = opts.r_min.is_none() && !cur_lo.is_finite()
                 || opts.r_max.is_none() && !cur_hi.is_finite();
             let (lo, hi) = if need_auto {
-                let best = rust_fit(&m, &[], None, &crate::quiet).map_err(CombineError::classify)?;
+                let best = fit_typed(&m, &[], None, &crate::quiet)?;
                 let best_val = require_finite("profile_scan best_fit", best.point[poi_idx])?;
                 let err = best
                     .names

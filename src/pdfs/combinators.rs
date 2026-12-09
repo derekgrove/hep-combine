@@ -5,15 +5,30 @@
 //! - [`HistPdf`] (`RooHistPdf`: piecewise-constant and linear-interpolated binned templates)
 //! - [`ParametricShapeBinPdf`] (`RooParametricShapeBinPdf`: exact per-bin integration on variable bin edges)
 
+use crate::error::{EngineError, EngineResult};
 use crate::fit::Rng;
 use crate::formula::Expr;
 
 use super::analytic::domain_1d;
 use super::special::{
-    adaptive_integrate_vec, adaptive_integrate_vec_typed, adaptive_integrate_vec_typed_min_panels,
+    adaptive_integrate_vec_typed, adaptive_integrate_vec_typed_min_panels,
     graded_mesh_edges_params, QuadConfig, QuadError,
 };
 use super::{ParamRef, Pdf};
+
+fn quad_error_to_engine(err: QuadError, context: String) -> EngineError {
+    match err {
+        QuadError::SubintervalLimitExceeded { rtol, .. } => {
+            EngineError::subinterval_limit(rtol, format!("{context}: {err}"))
+        }
+        QuadError::NonFiniteIntegrand { .. } => {
+            EngineError::non_finite("", format!("{context}: {err}"))
+        }
+        QuadError::InvalidBounds { .. } => {
+            EngineError::out_of_domain("", format!("{context}: {err}"))
+        }
+    }
+}
 
 // ============================================================================
 // 1. GenericPdf (RooGenericPdf)
@@ -345,7 +360,24 @@ impl GenericPdf {
         params: &[f64],
         grad_out: &mut [f64],
     ) -> Result<f64, String> {
-        self.expr.check()?;
+        self.integral_over_obs_and_grad_typed(integrate_obs, cond_x, domain, params, grad_out)
+            .map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::integral_over_obs_and_grad`] returning [`EngineError::SubintervalLimit`],
+    /// [`EngineError::NonFinite`], [`EngineError::OutOfDomain`], or [`EngineError::Unsupported`]
+    /// directly via [`QuadError`] without any string-matched control flow (`PDF-16`, `ARCH-04`).
+    pub fn integral_over_obs_and_grad_typed(
+        &self,
+        integrate_obs: &[usize],
+        cond_x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> EngineResult<f64> {
+        self.expr
+            .check()
+            .map_err(|e| EngineError::invalid_argument("GenericPdf", e))?;
         let want_grad = !grad_out.is_empty();
         let mut active = Vec::new();
         if want_grad {
@@ -365,15 +397,17 @@ impl GenericPdf {
                 // Constant over observables -> evaluate directly at cond_x
                 let z = self.eval_unnorm_and_grad(cond_x, params, grad_out);
                 if !z.is_finite() || z <= 0.0 {
-                    return Err(format!(
-                        "GenericPdf normalization integral is non-positive or non-finite ({z})"
+                    return Err(EngineError::non_finite(
+                        "GenericPdf",
+                        format!("normalization integral is non-positive or non-finite ({z})"),
                     ));
                 }
                 Ok(z)
             }
             1 => {
                 let oi = integrate_obs[0];
-                let (lo, hi) = domain_1d(domain, oi)?;
+                let (lo, hi) = domain_1d(domain, oi)
+                    .map_err(|e| EngineError::out_of_domain("GenericPdf", e))?;
                 let mut x_buf = vec![0.0_f64; max_obs];
                 for (i, &v) in cond_x.iter().enumerate() {
                     x_buf[i] = v;
@@ -439,13 +473,19 @@ impl GenericPdf {
                     }
                 }
                 let (z, ext) = last_res.map_err(|e| {
-                    format!(
-                        "GenericPdf 1D quadrature failed to converge within strict rtol <= 1e-8 on [{lo}, {hi}]: {e}"
+                    quad_error_to_engine(
+                        e,
+                        format!(
+                            "GenericPdf 1D quadrature failed to converge within strict rtol <= 1e-8 on [{lo}, {hi}]"
+                        ),
                     )
                 })?;
                 if !z.is_finite() || z <= 0.0 {
-                    return Err(format!(
-                        "GenericPdf 1D normalization integral is non-positive or non-finite ({z}) on [{lo}, {hi}]"
+                    return Err(EngineError::non_finite(
+                        "GenericPdf",
+                        format!(
+                            "1D normalization integral is non-positive or non-finite ({z}) on [{lo}, {hi}]"
+                        ),
                     ));
                 }
                 if want_grad {
@@ -458,8 +498,10 @@ impl GenericPdf {
             2 => {
                 let o0 = integrate_obs[0];
                 let o1 = integrate_obs[1];
-                let (lo0, hi0) = domain_1d(domain, o0)?;
-                let (lo1, hi1) = domain_1d(domain, o1)?;
+                let (lo0, hi0) = domain_1d(domain, o0)
+                    .map_err(|e| EngineError::out_of_domain("GenericPdf", e))?;
+                let (lo1, hi1) = domain_1d(domain, o1)
+                    .map_err(|e| EngineError::out_of_domain("GenericPdf", e))?;
                 let mut x_buf = vec![0.0_f64; max_obs];
                 for (i, &v) in cond_x.iter().enumerate() {
                     x_buf[i] = v;
@@ -484,8 +526,8 @@ impl GenericPdf {
                     atol: 0.0,
                     max_depth: 14,
                 };
-                let mut inner_err: Option<String> = None;
-                let res = adaptive_integrate_vec(
+                let mut inner_err: Option<EngineError> = None;
+                let res = adaptive_integrate_vec_typed(
                     lo0,
                     hi0,
                     n_active,
@@ -497,7 +539,7 @@ impl GenericPdf {
                             self.features_and_breakpoints_at(o1, &x_buf, domain, params);
                         let edges1 =
                             graded_mesh_edges_params(lo1, hi1, 16, &feats1, &bps1, 1.0, 10.0, 1.5);
-                        match adaptive_integrate_vec(
+                        match adaptive_integrate_vec_typed(
                             lo1,
                             hi1,
                             n_active,
@@ -528,7 +570,10 @@ impl GenericPdf {
                             }
                             Err(e) => {
                                 if inner_err.is_none() {
-                                    inner_err = Some(e);
+                                    inner_err = Some(quad_error_to_engine(
+                                        e,
+                                        format!("GenericPdf 2D inner quadrature on [{lo1}, {hi1}]"),
+                                    ));
                                 }
                                 f64::NAN
                             }
@@ -538,10 +583,18 @@ impl GenericPdf {
                 if let Some(e) = inner_err {
                     return Err(e);
                 }
-                let (total_z, total_g) = res?;
+                let (total_z, total_g) = res.map_err(|e| {
+                    quad_error_to_engine(
+                        e,
+                        format!("GenericPdf 2D outer quadrature on [{lo0}, {hi0}]"),
+                    )
+                })?;
                 if !total_z.is_finite() || total_z <= 0.0 {
-                    return Err(format!(
-                        "GenericPdf 2D normalization integral is non-positive or non-finite ({total_z}) on [{lo0}, {hi0}] x [{lo1}, {hi1}]"
+                    return Err(EngineError::non_finite(
+                        "GenericPdf",
+                        format!(
+                            "2D normalization integral is non-positive or non-finite ({total_z}) on [{lo0}, {hi0}] x [{lo1}, {hi1}]"
+                        ),
                     ));
                 }
                 if want_grad {
@@ -551,8 +604,9 @@ impl GenericPdf {
                 }
                 Ok(total_z)
             }
-            k => Err(format!(
-                "GenericPdf numeric integration supports up to 2 observables, got {k}"
+            k => Err(EngineError::unsupported(
+                "GenericPdf >2D numeric integration",
+                format!("GenericPdf numeric integration supports up to 2 observables, got {k}"),
             )),
         }
     }
@@ -580,7 +634,18 @@ impl GenericPdf {
         edges: &[f64],
         params: &[f64],
     ) -> Result<(Vec<f64>, Vec<Vec<f64>>), String> {
-        self.bin_integrals_opt_grad(edges, params, true)
+        self.bin_integrals_opt_grad_typed(edges, params, true)
+            .map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::bin_integrals_and_grad`] returning [`EngineError::SubintervalLimit`],
+    /// [`EngineError::NonFinite`], or [`EngineError::InvalidArgument`] directly (`PDF-16`, `ARCH-04`).
+    pub fn bin_integrals_and_grad_typed(
+        &self,
+        edges: &[f64],
+        params: &[f64],
+    ) -> EngineResult<(Vec<f64>, Vec<Vec<f64>>)> {
+        self.bin_integrals_opt_grad_typed(edges, params, true)
     }
 
     /// Internal per-bin integration supporting optional gradient skipping when `want_grad == false`.
@@ -590,27 +655,49 @@ impl GenericPdf {
         params: &[f64],
         want_grad: bool,
     ) -> Result<(Vec<f64>, Vec<Vec<f64>>), String> {
+        self.bin_integrals_opt_grad_typed(edges, params, want_grad)
+            .map_err(String::from)
+    }
+
+    /// Typed internal per-bin integration returning [`EngineError`] directly.
+    pub(crate) fn bin_integrals_opt_grad_typed(
+        &self,
+        edges: &[f64],
+        params: &[f64],
+        want_grad: bool,
+    ) -> EngineResult<(Vec<f64>, Vec<Vec<f64>>)> {
         if edges.len() < 2 {
-            return Err("GenericPdf bin_integrals_and_grad requires at least 2 edges".into());
+            return Err(EngineError::invalid_argument(
+                "GenericPdf",
+                "bin_integrals_and_grad requires at least 2 edges",
+            ));
         }
         for w in edges.windows(2) {
             if !w[0].is_finite() || !w[1].is_finite() || w[1] <= w[0] {
-                return Err(format!(
-                    "GenericPdf bin edges must be finite and strictly increasing, got {}..{}",
-                    w[0], w[1]
+                return Err(EngineError::invalid_argument(
+                    "GenericPdf",
+                    format!(
+                        "bin edges must be finite and strictly increasing, got {}..{}",
+                        w[0], w[1]
+                    ),
                 ));
             }
         }
-        self.expr.check()?;
+        self.expr
+            .check()
+            .map_err(|e| EngineError::invalid_argument("GenericPdf", e))?;
 
         let mut obs = Vec::new();
         self.collect_obs(&mut obs);
         obs.sort_unstable();
         obs.dedup();
         if obs.len() != 1 {
-            return Err(format!(
-                "GenericPdf bin_integrals_and_grad requires a 1D PDF, got {} observables",
-                obs.len()
+            return Err(EngineError::unsupported(
+                "GenericPdf non-1D bin_integrals_and_grad",
+                format!(
+                    "GenericPdf bin_integrals_and_grad requires a 1D PDF, got {} observables",
+                    obs.len()
+                ),
             ));
         }
         let oi = obs[0];
@@ -766,13 +853,17 @@ impl GenericPdf {
                     }
                 }
                 let (ib, ext) = last_res.map_err(|e| {
-                    format!(
-                        "GenericPdf bin {b} quadrature failed to converge within strict rtol <= 1e-8 on [{a}, {c}]: {e}"
+                    quad_error_to_engine(
+                        e,
+                        format!(
+                            "GenericPdf bin {b} quadrature failed to converge within strict rtol <= 1e-8 on [{a}, {c}]"
+                        ),
                     )
                 })?;
                 if !ib.is_finite() {
-                    return Err(format!(
-                        "GenericPdf bin {b} integral is non-finite ({ib}) on [{a}, {c}]"
+                    return Err(EngineError::non_finite(
+                        "GenericPdf",
+                        format!("bin {b} integral is non-finite ({ib}) on [{a}, {c}]"),
                     ));
                 }
                 raw_i.push(ib);
@@ -864,13 +955,17 @@ impl GenericPdf {
                     }
                 }
                 let (ib, ext) = last_res.map_err(|e| {
-                    format!(
-                        "GenericPdf bin {b} quadrature failed to converge within strict rtol <= 1e-8 on [{a}, {c}]: {e}"
+                    quad_error_to_engine(
+                        e,
+                        format!(
+                            "GenericPdf bin {b} quadrature failed to converge within strict rtol <= 1e-8 on [{a}, {c}]"
+                        ),
                     )
                 })?;
                 if !ib.is_finite() {
-                    return Err(format!(
-                        "GenericPdf bin {b} integral is non-finite ({ib}) on [{a}, {c}]"
+                    return Err(EngineError::non_finite(
+                        "GenericPdf",
+                        format!("bin {b} integral is non-finite ({ib}) on [{a}, {c}]"),
                     ));
                 }
                 raw_i.push(ib);
@@ -886,8 +981,9 @@ impl GenericPdf {
         }
 
         if !total_i.is_finite() || total_i <= 0.0 {
-            return Err(format!(
-                "GenericPdf bin_integrals_and_grad total integral must be > 0, got {total_i}"
+            return Err(EngineError::non_finite(
+                "GenericPdf",
+                format!("bin_integrals_and_grad total integral must be > 0, got {total_i}"),
             ));
         }
         let inv_tot = 1.0 / total_i;
@@ -2614,7 +2710,7 @@ impl ProdPdf {
             max_depth: 18,
         };
         let mut eval_err: Option<String> = None;
-        let res = adaptive_integrate_vec(lo, hi, n_active, cfg, &edges, |xv, out| {
+        let res = adaptive_integrate_vec_typed(lo, hi, n_active, cfg, &edges, |xv, out| {
             x_buf[oi] = xv;
             if want_grad {
                 for &idx in &active {
@@ -2649,7 +2745,7 @@ impl ProdPdf {
         if let Some(e) = eval_err {
             return Err(e);
         }
-        let (z, ext) = res?;
+        let (z, ext) = res.map_err(|e| EngineError::from(e).to_string())?;
         if want_grad {
             for (slot, &idx) in active.iter().enumerate() {
                 grad_out[idx] += ext[slot];
