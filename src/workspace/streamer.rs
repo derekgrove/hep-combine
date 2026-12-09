@@ -42,6 +42,10 @@ pub const BUDGET_PER_BYTE: usize = 64;
 /// Minimum decoded memory budget for small buffers.
 pub const BUDGET_FLOOR: usize = 2 << 20;
 
+/// Hard upper bound on the total decoded object-graph allocation budget (2 GiB) so a large
+/// legitimate buffer cannot expand by `BUDGET_PER_BYTE` into tens of gigabytes (`WS-15`).
+pub const MAX_DECODED_GRAPH_BUDGET: usize = 2 << 30;
+
 /// Maximum length of a class or C++ type name parsed from the stream.
 const LONGEST_TYPE_NAME: usize = 1024;
 
@@ -659,7 +663,8 @@ impl<'i> Reader<'i> {
     pub fn new(infos: &'i Infos, buffer_len: usize) -> Self {
         let budget = buffer_len
             .saturating_mul(BUDGET_PER_BYTE)
-            .saturating_add(BUDGET_FLOOR);
+            .saturating_add(BUDGET_FLOOR)
+            .min(MAX_DECODED_GRAPH_BUDGET);
         Self {
             infos,
             objects: Vec::new(),
@@ -677,7 +682,7 @@ impl<'i> Reader<'i> {
                 Ok(())
             }
             None => Err(format!(
-                "at offset {}: decoded object graph exceeded memory allocation budget ({BUDGET_PER_BYTE}x buffer size)",
+                "at offset {}: decoded object graph exceeded memory allocation budget (min({BUDGET_PER_BYTE}x buffer size + {BUDGET_FLOOR}, {MAX_DECODED_GRAPH_BUDGET} bytes))",
                 c.displacement()
             )),
         }
@@ -1987,25 +1992,45 @@ fn collect_counters(base: &Object, counters: &mut Counters) {
 }
 
 /// Hard per-record allocation ceiling enforced before `hep_root` allocates any ROOT header,
-/// directory key list, `TStreamerInfo` block, `TKey` payload, or `TTree` basket buffer (`EXT-35`).
+/// Default per-key / per-read allocation cap (256 MiB) for a `TFile` header block,
+/// directory key list, `TStreamerInfo` block, `TKey` payload, or `TTree` basket buffer (`EXT-35`, `WS-15`).
+/// Override at runtime with `HEP_COMBINE_MAX_ROOT_ALLOC_BYTES` (clamped to [`ROOT_MAX_OBJECT_BYTES`]).
 pub const MAX_ROOT_HEADER_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+
+/// ROOT's own hard 1 GiB (`TBufferFile` / `TKey`) single-object serialization limit (`WS-15`).
+/// Byte counts above this threshold cannot originate from any valid ROOT file and are treated as
+/// header corruption rather than an allocation-cap rejection.
+pub const ROOT_MAX_OBJECT_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Active configurable per-key/per-read allocation cap (`WS-15`).
+/// Reads `HEP_COMBINE_MAX_ROOT_ALLOC_BYTES` if set to a valid positive integer, clamped to
+/// `[1 MiB, ROOT_MAX_OBJECT_BYTES]`; otherwise returns [`MAX_ROOT_HEADER_ALLOC_BYTES`].
+pub fn root_header_alloc_cap_bytes() -> u64 {
+    std::env::var("HEP_COMBINE_MAX_ROOT_ALLOC_BYTES")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v >= 1024 * 1024)
+        .map_or(MAX_ROOT_HEADER_ALLOC_BYTES, |v| v.min(ROOT_MAX_OBJECT_BYTES))
+}
 
 /// Bounded `hep_root::source::ByteSource` wrapper around [`hep_root::source::LocalFile`] that
 /// validates every file header, directory, key list, and coalesced read range against the real
-/// file length and [`MAX_ROOT_HEADER_ALLOC_BYTES`] (256 MiB) BEFORE any buffer is allocated
-/// (`EXT-35`, preventing `hep-root 0.4.0` OOM bombs at `file.rs:211`, `file.rs:264`,
+/// file length and [`root_header_alloc_cap_bytes`] BEFORE any buffer is allocated
+/// (`EXT-35`, `WS-15`, preventing `hep-root 0.4.0` OOM bombs at `file.rs:211`, `file.rs:264`,
 /// `streamer_info.rs:396`, and `source.rs:25`).
 pub struct BoundedFile {
     inner: hep_root::source::LocalFile,
+    alloc_cap: u64,
 }
 
 impl BoundedFile {
     /// Validate the ROOT binary header/directory/key-list byte counts and open `path`.
     pub fn open(path: &std::path::Path) -> Result<Self, String> {
-        validate_root_file_header(path)?;
+        let alloc_cap = root_header_alloc_cap_bytes();
+        validate_root_file_header_with_cap(path, alloc_cap)?;
         let inner = hep_root::source::LocalFile::open(path)
             .map_err(|e| format!("failed to open ROOT file {}: {e}", path.display()))?;
-        Ok(Self { inner })
+        Ok(Self { inner, alloc_cap })
     }
 }
 
@@ -2016,14 +2041,6 @@ impl hep_root::source::ByteSource for BoundedFile {
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> hep_root::error::Result<()> {
         let len = buf.len() as u64;
-        if len > MAX_ROOT_HEADER_ALLOC_BYTES {
-            return Err(hep_root::error::Error::format(
-                offset,
-                format!(
-                    "corrupted ROOT header: read request of {len} bytes exceeds 256 MiB safety cap ({MAX_ROOT_HEADER_ALLOC_BYTES})"
-                ),
-            ));
-        }
         let end = offset.checked_add(len).ok_or_else(|| {
             hep_root::error::Error::format(offset, "corrupted ROOT header: read offset + length overflow")
         })?;
@@ -2033,6 +2050,15 @@ impl hep_root::source::ByteSource for BoundedFile {
                 format!(
                     "corrupted ROOT header: read [{offset}..{end}) exceeds file size ({} bytes)",
                     self.inner.len()
+                ),
+            ));
+        }
+        if len > self.alloc_cap {
+            return Err(hep_root::error::Error::format(
+                offset,
+                format!(
+                    "ROOT allocation cap exceeded: read request of {len} bytes exceeds configured {}-byte limit (set HEP_COMBINE_MAX_ROOT_ALLOC_BYTES to increase)",
+                    self.alloc_cap
                 ),
             ));
         }
@@ -2048,14 +2074,6 @@ impl hep_root::source::ByteSource for BoundedFile {
         let mut total_bytes = 0u64;
         for &(offset, len) in ranges {
             let len_u64 = len as u64;
-            if len_u64 > MAX_ROOT_HEADER_ALLOC_BYTES {
-                return Err(hep_root::error::Error::format(
-                    offset,
-                    format!(
-                        "corrupted ROOT header: range read of {len_u64} bytes exceeds 256 MiB safety cap ({MAX_ROOT_HEADER_ALLOC_BYTES})"
-                    ),
-                ));
-            }
             let end = offset.checked_add(len_u64).ok_or_else(|| {
                 hep_root::error::Error::format(
                     offset,
@@ -2070,12 +2088,22 @@ impl hep_root::source::ByteSource for BoundedFile {
                     ),
                 ));
             }
-            total_bytes = total_bytes.saturating_add(len_u64);
-            if total_bytes > MAX_ROOT_HEADER_ALLOC_BYTES {
+            if len_u64 > self.alloc_cap {
                 return Err(hep_root::error::Error::format(
                     offset,
                     format!(
-                        "corrupted ROOT header: cumulative range read ({total_bytes} bytes) exceeds 256 MiB safety cap ({MAX_ROOT_HEADER_ALLOC_BYTES})"
+                        "ROOT allocation cap exceeded: range read of {len_u64} bytes exceeds configured {}-byte limit (set HEP_COMBINE_MAX_ROOT_ALLOC_BYTES to increase)",
+                        self.alloc_cap
+                    ),
+                ));
+            }
+            total_bytes = total_bytes.saturating_add(len_u64);
+            if total_bytes > self.alloc_cap {
+                return Err(hep_root::error::Error::format(
+                    offset,
+                    format!(
+                        "ROOT allocation cap exceeded: cumulative range read ({total_bytes} bytes) exceeds configured {}-byte limit (set HEP_COMBINE_MAX_ROOT_ALLOC_BYTES to increase)",
+                        self.alloc_cap
                     ),
                 ));
             }
@@ -2090,15 +2118,24 @@ impl hep_root::source::ByteSource for BoundedFile {
     }
 }
 
-/// Pure-Rust pre-open ROOT binary header validator (`EXT-35`).
+/// Pure-Rust pre-open ROOT binary header validator (`EXT-35`, `WS-15`).
 ///
 /// Parses the ROOT file header (`magic == b"root"`, `fVersion`, `fBEGIN`, `fEND`, `fSeekInfo`,
 /// `fNbytesInfo`), the top `TDirectory` header at `fBEGIN + fNbytesName` (`fNbytesKeys`,
 /// `fSeekKeys`), the `TStreamerInfo` key header at `fSeekInfo`, and every key in the top-level
 /// (and uncompressed subdirectory) key lists before `hep_root::RootFile::open` is called.
-/// Immediately returns a clean `Err("corrupted ROOT header: ...")` if any byte-count or span
-/// field is negative, exceeds the actual file size on disk, or exceeds 256 MiB.
+/// Distinguishes genuine header corruption (negative counts, spans exceeding file size, or
+/// objects exceeding ROOT's 1 GiB `TBuffer` limit) from exceeding the configurable allocation cap
+/// (`HEP_COMBINE_MAX_ROOT_ALLOC_BYTES`, default 256 MiB).
 pub fn validate_root_file_header(path: &std::path::Path) -> Result<(), String> {
+    validate_root_file_header_with_cap(path, root_header_alloc_cap_bytes())
+}
+
+/// Validate a ROOT binary file header against an explicit per-key/per-read allocation cap `alloc_cap`.
+pub fn validate_root_file_header_with_cap(
+    path: &std::path::Path,
+    alloc_cap: u64,
+) -> Result<(), String> {
     use std::collections::HashSet;
     use std::io::{Read, Seek, SeekFrom};
 
@@ -2119,17 +2156,17 @@ pub fn validate_root_file_header(path: &std::path::Path) -> Result<(), String> {
     let read_exact_at =
         |f: &mut std::fs::File, offset: u64, len: usize| -> Result<Vec<u8>, String> {
             let len_u64 = len as u64;
-            if len_u64 > MAX_ROOT_HEADER_ALLOC_BYTES {
-                return Err(format!(
-                    "corrupted ROOT header: refusing to read {len_u64} bytes (> 256 MiB cap)"
-                ));
-            }
             let end = offset.checked_add(len_u64).ok_or_else(|| {
                 format!("corrupted ROOT header: offset {offset} + len {len_u64} overflows u64")
             })?;
             if end > file_len {
                 return Err(format!(
                     "corrupted ROOT header: span [{offset}..{end}) exceeds file size ({file_len} bytes)"
+                ));
+            }
+            if len_u64 > alloc_cap {
+                return Err(format!(
+                    "ROOT allocation cap exceeded: refusing to read {len_u64} bytes (> configured {alloc_cap}-byte limit; set HEP_COMBINE_MAX_ROOT_ALLOC_BYTES to increase)"
                 ));
             }
             f.seek(SeekFrom::Start(offset))
@@ -2202,14 +2239,19 @@ pub fn validate_root_file_header(path: &std::path::Path) -> Result<(), String> {
             ));
         }
         let n = raw_u32 as u64;
-        if n > MAX_ROOT_HEADER_ALLOC_BYTES {
-            return Err(format!(
-                "corrupted ROOT header: {field} ({n} bytes) exceeds 256 MiB cap ({MAX_ROOT_HEADER_ALLOC_BYTES})"
-            ));
-        }
         if check_vs_file && n > file_len {
             return Err(format!(
                 "corrupted ROOT header: {field} ({n} bytes) exceeds file size ({file_len} bytes)"
+            ));
+        }
+        if n > ROOT_MAX_OBJECT_BYTES {
+            return Err(format!(
+                "corrupted ROOT header: {field} ({n} bytes) exceeds ROOT 1 GiB single-object limit ({ROOT_MAX_OBJECT_BYTES})"
+            ));
+        }
+        if n > alloc_cap {
+            return Err(format!(
+                "ROOT allocation cap exceeded: {field} ({n} bytes) exceeds configured {alloc_cap}-byte limit (set HEP_COMBINE_MAX_ROOT_ALLOC_BYTES to increase)"
             ));
         }
         Ok(n)

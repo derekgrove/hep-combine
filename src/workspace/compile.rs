@@ -22,7 +22,7 @@ use crate::pdfs::{
 };
 use crate::workspace::declarative::load_workspace_any;
 use crate::workspace::graph::{
-    RooDataHistDef, RooDataSetDef, RooFuncDef, RooModelConfigDef, RooPdfDef, RooVarDef,
+    RooCatDef, RooDataHistDef, RooDataSetDef, RooFuncDef, RooModelConfigDef, RooPdfDef, RooVarDef,
     RooWorkspaceGraph, MAX_2D_TEMPLATE_BINS,
 };
 use crate::workspace::read_rooworkspace;
@@ -223,6 +223,7 @@ fn compile_workspace_inner(
     require_model_config: bool,
 ) -> Result<CompiledWorkspace, String> {
     let vars = build_working_vars(graph, opts)?;
+    let cats = build_working_cats(graph, opts)?;
     let mc = graph.default_model_config();
 
     let mc_has_valid_pdf = mc
@@ -256,7 +257,7 @@ fn compile_workspace_inner(
         SelectedData::Binned(dh) => dh.name.clone(),
     };
 
-    let mut ctx = LowerCtx::new(graph, &vars, mc, opts)?;
+    let mut ctx = LowerCtx::new(graph, &vars, &cats, mc, opts)?;
 
     // Record an explicit warning whenever heuristic PDF/dataset selection is used without ModelConfig (`EXT-19`).
     if mc.is_none() && (opts.pdf_name.is_none() || opts.data_name.is_none()) {
@@ -354,42 +355,49 @@ pub fn load_and_compile(
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase());
 
-    match ext.as_deref() {
+    let compiled = match ext.as_deref() {
         Some("root") => {
             let graph = read_rooworkspace(path, ws_name)?;
-            return compile_workspace(&graph, opts);
+            compile_workspace(&graph, opts)?
         }
         Some("toml") | Some("json") | Some("hs3") => {
             let graph = load_workspace_any(path, ws_name)?;
-            return compile_workspace(&graph, opts);
+            compile_workspace(&graph, opts)?
         }
         Some("txt") | Some("card") | Some("datacard") => {
             let mass_str = format_mass_opt(opts.mass);
-            return compile_parametric_datacard(path, &mass_str, opts, log);
+            compile_parametric_datacard(path, &mass_str, opts, log)?
         }
-        _ => {}
-    }
+        _ => {
+            // Inspect content magic / structure when extension is absent or non-standard.
+            let raw = std::fs::read(path)
+                .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+            if raw.starts_with(b"root") {
+                let graph = read_rooworkspace(path, ws_name)?;
+                compile_workspace(&graph, opts)?
+            } else {
+                let text = String::from_utf8(raw).map_err(|e| {
+                    format!(
+                        "{} is neither a ROOT file nor valid UTF-8 text: {e}",
+                        path.display()
+                    )
+                })?;
+                if looks_like_combine_datacard(&text) {
+                    let mass_str = format_mass_opt(opts.mass);
+                    compile_parametric_datacard(path, &mass_str, opts, log)?
+                } else {
+                    let graph = load_workspace_any(path, ws_name)?;
+                    compile_workspace(&graph, opts)?
+                }
+            }
+        }
+    };
 
-    // Inspect content magic / structure when extension is absent or non-standard.
-    let raw = std::fs::read(path)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    if raw.starts_with(b"root") {
-        let graph = read_rooworkspace(path, ws_name)?;
-        return compile_workspace(&graph, opts);
+    // Surface all remaining non-fatal compile warnings through the caller's log callback (`WS-10`).
+    for w in &compiled.warnings {
+        log(&format!("warning: {w}"));
     }
-    let text = String::from_utf8(raw).map_err(|e| {
-        format!(
-            "{} is neither a ROOT file nor valid UTF-8 text: {e}",
-            path.display()
-        )
-    })?;
-    if looks_like_combine_datacard(&text) {
-        let mass_str = format_mass_opt(opts.mass);
-        compile_parametric_datacard(path, &mass_str, opts, log)
-    } else {
-        let graph = load_workspace_any(path, ws_name)?;
-        compile_workspace(&graph, opts)
-    }
+    Ok(compiled)
 }
 
 fn format_mass_opt(mass: Option<f64>) -> String {
@@ -1096,25 +1104,31 @@ fn build_working_vars(
         .collect();
 
     if let Some(snap_name) = &opts.apply_snapshot {
-        let snap = graph.snapshot(snap_name).ok_or_else(|| {
-            let avail: Vec<&str> = graph.snapshots.keys().map(String::as_str).collect();
-            format!(
+        let has_var_snap = graph.snapshots.contains_key(snap_name);
+        let has_cat_snap = graph.snapshot_categories.contains_key(snap_name);
+        if !has_var_snap && !has_cat_snap {
+            let mut avail: BTreeSet<&str> = graph.snapshots.keys().map(String::as_str).collect();
+            avail.extend(graph.snapshot_categories.keys().map(String::as_str));
+            return Err(format!(
                 "snapshot '{snap_name}' not found in workspace '{}' (available: {:?})",
                 graph.name, avail
-            )
-        })?;
-        for sv in snap {
-            if let Some(entry) = vars.get_mut(&sv.name) {
-                entry.value = sv.value;
-                entry.error = sv.error;
-                if sv.value < entry.min {
-                    entry.min = sv.value;
+            ));
+        }
+        if let Some(snap) = graph.snapshot(snap_name) {
+            for sv in snap {
+                if let Some(entry) = vars.get_mut(&sv.name) {
+                    entry.value = sv.value;
+                    entry.error = sv.error;
+                    entry.constant = sv.constant;
+                    if sv.value < entry.min {
+                        entry.min = sv.value;
+                    }
+                    if sv.value > entry.max {
+                        entry.max = sv.value;
+                    }
+                } else {
+                    vars.insert(sv.name.clone(), sv.clone());
                 }
-                if sv.value > entry.max {
-                    entry.max = sv.value;
-                }
-            } else {
-                vars.insert(sv.name.clone(), sv.clone());
             }
         }
     }
@@ -1135,6 +1149,43 @@ fn build_working_vars(
     }
 
     Ok(vars)
+}
+
+/// Build the working category map, applying any `RooCategory` states stored in `opts.apply_snapshot` (`WS-06`).
+fn build_working_cats(
+    graph: &RooWorkspaceGraph,
+    opts: &CompileOptions,
+) -> Result<HashMap<String, RooCatDef>, String> {
+    let mut cats: HashMap<String, RooCatDef> = graph
+        .categories
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    if let Some(snap_name) = &opts.apply_snapshot {
+        if let Some(snap_cats) = graph.snapshot_cats(snap_name) {
+            for sc in snap_cats {
+                if let Some(entry) = cats.get_mut(&sc.name) {
+                    if !entry.states.is_empty()
+                        && !entry.states.iter().any(|(_, idx)| *idx == sc.index)
+                    {
+                        return Err(format!(
+                            "snapshot '{snap_name}': category '{}' state index {} is not in live category states {:?}",
+                            sc.name, sc.index, entry.states
+                        ));
+                    }
+                    entry.index = sc.index;
+                    if entry.states.is_empty() && !sc.states.is_empty() {
+                        entry.states = sc.states.clone();
+                    }
+                } else {
+                    cats.insert(sc.name.clone(), sc.clone());
+                }
+            }
+        }
+    }
+
+    Ok(cats)
 }
 
 fn select_top_pdf(
@@ -1620,7 +1671,7 @@ fn collect_used_observables(
             }
             collect_used_observables(graph, pdf, candidate_obs, out, visited_pdfs, visited_funcs);
         }
-        RooPdfDef::ExtendPdf { pdf, norm } => {
+        RooPdfDef::ExtendPdf { pdf, norm, .. } => {
             check_real(norm, out, visited_funcs);
             collect_used_observables(graph, pdf, candidate_obs, out, visited_pdfs, visited_funcs);
         }
@@ -1914,6 +1965,7 @@ struct ChannelObsContext {
 struct LowerCtx<'a> {
     graph: &'a RooWorkspaceGraph,
     vars: &'a HashMap<String, RooVarDef>,
+    cats: &'a HashMap<String, RooCatDef>,
     model: ParametricModel,
     discrete_slots: Vec<CompiledDiscreteSlot>,
     warnings: Vec<String>,
@@ -1936,6 +1988,7 @@ impl<'a> LowerCtx<'a> {
     fn new(
         graph: &'a RooWorkspaceGraph,
         vars: &'a HashMap<String, RooVarDef>,
+        cats: &'a HashMap<String, RooCatDef>,
         mc: Option<&RooModelConfigDef>,
         opts: &CompileOptions,
     ) -> Result<Self, String> {
@@ -2006,6 +2059,7 @@ impl<'a> LowerCtx<'a> {
         Ok(Self {
             graph,
             vars,
+            cats,
             model: ParametricModel::new(),
             discrete_slots: Vec::new(),
             warnings: Vec::new(),
@@ -2376,8 +2430,14 @@ impl<'a> LowerCtx<'a> {
             RooFuncDef::HistFunc {
                 observables,
                 data_hist,
+                interpolation_order,
                 ..
             } => {
+                if *interpolation_order != 0 {
+                    return Err(format!(
+                        "RooHistFunc '{name}' uses interpolation_order={interpolation_order}, which is not supported (only order 0 piecewise-constant HistFunc is supported)"
+                    ));
+                }
                 if observables.len() != 1 {
                     return Err(format!(
                         "RooHistFunc '{name}' has {} observables; only 1D scalar HistFunc is supported",
@@ -2586,13 +2646,6 @@ impl<'a> LowerCtx<'a> {
             RooPdfDef::Uniform { observables } => {
                 !observables.is_empty()
                     && observables.iter().all(|o| self.vars.contains_key(o))
-            }
-            RooPdfDef::GenericPdf {
-                formula,
-                dependents,
-            } => {
-                is_bifur_gauss_constraint(formula, dependents)
-                    || is_poisson_constraint(formula, dependents)
             }
             RooPdfDef::Unsupported {
                 class_name,
@@ -2875,52 +2928,6 @@ impl<'a> LowerCtx<'a> {
                     "Gamma constraint '{pdf_name}' with variable x and gamma < 1 or non-constant shape is unsupported"
                 ))
             }
-            RooPdfDef::GenericPdf {
-                formula,
-                dependents,
-            } => {
-                if is_bifur_gauss_constraint(formula, dependents) {
-                    let param_name = &dependents[0];
-                    let gobs_name = &dependents[1];
-                    let sd_name = &dependents[2];
-                    let su_name = &dependents[3];
-                    let mut v = Vec::new();
-                    let mean_val = self.eval_const_ref(gobs_name, &mut v)?;
-                    let sd_val = self.eval_const_ref(sd_name, &mut v)?;
-                    let su_val = self.eval_const_ref(su_name, &mut v)?;
-                    let idx = self.ensure_param(param_name)?;
-                    self.model
-                        .add_asym_gaussian_constraint(idx, mean_val, sd_val, su_val)?;
-                    return Ok(());
-                }
-                if is_poisson_constraint(formula, dependents) {
-                    let param_name = &dependents[0];
-                    let gobs_name = &dependents[1];
-                    let mut v = Vec::new();
-                    let obs_n = self.eval_const_ref(gobs_name, &mut v)?;
-                    let empty_obs = ChannelObsContext {
-                        obs_map: HashMap::new(),
-                        obs_bounds: Vec::new(),
-                    };
-                    let param_expr = self.resolve_to_expr(param_name, &empty_obs, &mut v)?;
-                    let yield_ref = if dependents.len() == 3 {
-                        let scale_expr =
-                            self.resolve_to_expr(&dependents[2], &empty_obs, &mut v)?;
-                        lower_product(vec![scale_expr, param_expr]).into_param_ref()
-                    } else {
-                        param_expr.into_param_ref()
-                    };
-                    self.pending_poisson.push(PoissonConstraintSpec {
-                        name: format!("__constraint_poisson_{pdf_name}"),
-                        yield_ref,
-                        observed_n: obs_n,
-                    });
-                    return Ok(());
-                }
-                Err(format!(
-                    "unrecognized constraint GenericPdf '{pdf_name}' (formula: '{formula}')"
-                ))
-            }
             RooPdfDef::Unsupported {
                 class_name,
                 servers,
@@ -3023,14 +3030,57 @@ impl<'a> LowerCtx<'a> {
             ));
         }
 
-        let cat_def = self.graph.cat(index_cat);
-        if cat_def.is_none() {
-            self.warnings.push(format!(
-                "RooSimultaneous index category '{index_cat}' not found in workspace; using sequential indices"
-            ));
+        // Fail closed if the RooSimultaneous index category is absent (`WS-10`).
+        let cat_def = self.cats.get(index_cat).ok_or_else(|| {
+            format!(
+                "RooSimultaneous index category '{index_cat}' not found in workspace '{}'",
+                self.graph.name
+            )
+        })?;
+
+        let mut channel_states: Vec<i32> = Vec::with_capacity(channel_pdfs.len());
+        for (ch_label, _) in channel_pdfs {
+            let state_idx = cat_def
+                .states
+                .iter()
+                .find(|(lbl, _)| lbl == ch_label)
+                .map(|(_, idx)| *idx)
+                .ok_or_else(|| {
+                    format!(
+                        "RooSimultaneous channel label '{ch_label}' not found in index category '{index_cat}' (states: {:?})",
+                        cat_def.states
+                    )
+                })?;
+            channel_states.push(state_idx);
         }
 
-        for (pos, (ch_label, ch_pdf_name)) in channel_pdfs.iter().enumerate() {
+        // Reject any dataset rows with unmatched category indices instead of silently dropping events (`PAR-01`).
+        if let SelectedData::Unbinned(ds) = selected_data {
+            if let Some((_, cat_col)) = ds.cat_columns.iter().find(|(c, _)| c == index_cat) {
+                if cat_col.len() != ds.num_entries {
+                    return Err(format!(
+                        "dataset '{}' category column '{}' length ({}) != num_entries ({})",
+                        ds.name,
+                        index_cat,
+                        cat_col.len(),
+                        ds.num_entries
+                    ));
+                }
+                let valid_states: HashSet<i32> = channel_states.iter().copied().collect();
+                for (row, &val) in cat_col.iter().enumerate() {
+                    if !valid_states.contains(&val) {
+                        return Err(format!(
+                            "dataset '{}' row {row}: category '{index_cat}' has unmatched state index {val} (valid channel indices: {:?})",
+                            ds.name, channel_states
+                        ));
+                    }
+                }
+            }
+        }
+
+        for ((ch_label, ch_pdf_name), state_idx) in
+            channel_pdfs.iter().zip(channel_states.into_iter())
+        {
             // Strip per-channel nuisance constraints (e.g. Combine's `pdf_binch1`).
             let physics_factors = self.strip_top_constraints(ch_pdf_name, top_obs_names)?;
             if physics_factors.is_empty() {
@@ -3038,15 +3088,6 @@ impl<'a> LowerCtx<'a> {
                     "simultaneous channel '{ch_label}' PDF '{ch_pdf_name}' has no physics factors"
                 ));
             }
-
-            let state_idx = cat_def
-                .and_then(|c| {
-                    c.states
-                        .iter()
-                        .find(|(lbl, _)| lbl == ch_label)
-                        .map(|(_, idx)| *idx)
-                })
-                .unwrap_or(pos as i32);
 
             let ch_data = self.resolve_channel_data(
                 ch_label,
@@ -3124,7 +3165,22 @@ impl<'a> LowerCtx<'a> {
                         .collect();
                     let mut cols = Vec::with_capacity(keep_col_indices.len());
                     for &ci in &keep_col_indices {
-                        let src = &ds.columns[ci];
+                        let src = ds.columns.get(ci).ok_or_else(|| {
+                            format!(
+                                "dataset '{}': column index {ci} out of bounds (has {} columns)",
+                                ds.name,
+                                ds.columns.len()
+                            )
+                        })?;
+                        if src.len() != ds.num_entries {
+                            return Err(format!(
+                                "dataset '{}' column '{}' length ({}) != num_entries ({})",
+                                ds.name,
+                                ds.observables[ci],
+                                src.len(),
+                                ds.num_entries
+                            ));
+                        }
                         let mut col = Vec::with_capacity(kept_rows.len());
                         for &r in &kept_rows {
                             col.push(src[r]);
@@ -3133,6 +3189,14 @@ impl<'a> LowerCtx<'a> {
                     }
                     let mut sub = UnbinnedDataset::from_columns(obs_names, cols)?;
                     if let Some(ws) = &ds.weights {
+                        if ws.len() != ds.num_entries {
+                            return Err(format!(
+                                "dataset '{}' weights length ({}) != num_entries ({})",
+                                ds.name,
+                                ws.len(),
+                                ds.num_entries
+                            ));
+                        }
                         let sub_w: Vec<f64> = kept_rows.iter().map(|&r| ws[r]).collect();
                         sub = sub.with_weights(sub_w)?;
                     }
@@ -3248,7 +3312,8 @@ impl<'a> LowerCtx<'a> {
         data: UnbinnedDataset,
     ) -> Result<(), String> {
         // Counting-channel RooPoisson fast path: single-event observation n_obs with mean
-        // independent of x lowers directly to an exact untruncated 1-bin Poisson channel.
+        // independent of x lowers directly to an exact untruncated 1-bin Poisson channel ONLY when
+        // the observable domain [min, max] does not materially truncate the Poisson sum Z(mu) (`PDF-12`).
         if physics_factors.len() == 1
             && data.num_events() == 1
             && data
@@ -3276,34 +3341,54 @@ impl<'a> LowerCtx<'a> {
                         } else {
                             raw_obs.floor()
                         };
-                        let empty_obs = ChannelObsContext {
-                            obs_map: HashMap::new(),
-                            obs_bounds: Vec::new(),
-                        };
-                        let mut vis = Vec::new();
-                        let yield_ref = self.resolve_param_ref(mean, &empty_obs, &mut vis)?;
-                        let is_signal = self.infer_is_signal(&physics_factors[0], &yield_ref);
-                        let bdata =
-                            BinnedParametricData::new(x.clone(), vec![0.0, 1.0], vec![obs_count])?;
-                        let unit_pdf = Pdf::Exponential(Exponential {
-                            obs_idx: 0,
-                            lambda: ParamRef::Const(0.0),
+                        let x_var = self.vars.get(x);
+                        let lower_ok = x_var.is_none_or(|v| v.min <= 0.0);
+                        let upper_unbounded = x_var.is_none_or(|v| {
+                            !v.max.is_finite() || v.max >= UNBOUNDED_SENTINEL
                         });
-                        let comp = ParamComponent {
-                            name: physics_factors[0].clone(),
-                            pdf: unit_pdf,
-                            yield_ref,
-                            is_signal,
-                        };
-                        self.model.add_channel(ParametricChannel::BinnedParametric {
-                            name: ch_name.to_string(),
-                            observable: x.clone(),
-                            bin_edges: vec![0.0, 1.0],
-                            components: vec![comp],
-                            data: bdata,
-                            masked: false,
-                        })?;
-                        return Ok(());
+                        // Estimate the initial mean without mutating `self.model` when checking
+                        // whether a finite upper bound materially truncates Z(mu).
+                        let mu_est = self
+                            .eval_const_ref(mean, &mut Vec::new())
+                            .ok()
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .unwrap_or(obs_count);
+                        let mu_ref = mu_est.max(obs_count).max(1.0);
+                        let upper_ok = upper_unbounded
+                            || x_var.is_some_and(|v| poisson_upper_tail_prob(mu_ref, v.max) < 1e-10);
+                        if lower_ok && upper_ok {
+                            let empty_obs = ChannelObsContext {
+                                obs_map: HashMap::new(),
+                                obs_bounds: Vec::new(),
+                            };
+                            let mut vis = Vec::new();
+                            let yield_ref = self.resolve_param_ref(mean, &empty_obs, &mut vis)?;
+                            let is_signal = self.infer_is_signal(&physics_factors[0], &yield_ref);
+                            let bdata = BinnedParametricData::new(
+                                x.clone(),
+                                vec![0.0, 1.0],
+                                vec![obs_count],
+                            )?;
+                            let unit_pdf = Pdf::Exponential(Exponential {
+                                obs_idx: 0,
+                                lambda: ParamRef::Const(0.0),
+                            });
+                            let comp = ParamComponent {
+                                name: physics_factors[0].clone(),
+                                pdf: unit_pdf,
+                                yield_ref,
+                                is_signal,
+                            };
+                            self.model.add_channel(ParametricChannel::BinnedParametric {
+                                name: ch_name.to_string(),
+                                observable: x.clone(),
+                                bin_edges: vec![0.0, 1.0],
+                                components: vec![comp],
+                                data: bdata,
+                                masked: false,
+                            })?;
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -3395,6 +3480,115 @@ impl<'a> LowerCtx<'a> {
         Ok(())
     }
 
+    /// Resolve the total expected yield of an extendable PDF (if extendable), propagating through
+    /// `ExtendPdf`, extended `AddPdf`, extended `RealSumPdf`, and `ProdPdf` with a single extendable
+    /// factor (matching RooFit `RooProdPdf::expectedEvents`, `WS-09`).
+    fn extract_extended_yield(
+        &mut self,
+        pdf_name: &str,
+        obs_ctx: &ChannelObsContext,
+        visiting: &mut Vec<String>,
+    ) -> Result<Option<ParamRef>, String> {
+        if visiting.iter().any(|v| v == pdf_name) {
+            return Err(format!("cyclic PDF reference detected at '{pdf_name}'"));
+        }
+        let Some(def) = self.graph.pdf(pdf_name) else {
+            return Err(format!("PDF '{pdf_name}' not found in workspace"));
+        };
+        visiting.push(pdf_name.to_string());
+        let res = match def {
+            RooPdfDef::ExtendPdf {
+                norm, range_name, ..
+            } => {
+                if let Some(rng) = range_name.as_deref().filter(|s| !s.is_empty()) {
+                    Err(format!(
+                        "RooExtendPdf '{pdf_name}' specifies named range '{rng}'; range-restricted extended normalization is not supported yet"
+                    ))
+                } else {
+                    let mut vf = Vec::new();
+                    Ok(Some(self.resolve_param_ref(norm, obs_ctx, &mut vf)?))
+                }
+            }
+            RooPdfDef::AddPdf {
+                pdfs,
+                coeffs,
+                extended: true,
+                ref_coef_range_name,
+                ..
+            } => {
+                if let Some(rng) = ref_coef_range_name.as_deref().filter(|s| !s.is_empty()) {
+                    Err(format!(
+                        "RooAddPdf '{pdf_name}' specifies coefficient reference range '{rng}'; range-restricted coefficient normalization is not supported yet"
+                    ))
+                } else if pdfs.is_empty() {
+                    Err(format!("extended RooAddPdf '{pdf_name}' has no components"))
+                } else if coeffs.is_empty() {
+                    let mut terms = Vec::with_capacity(pdfs.len());
+                    for child in pdfs {
+                        let Some(y) = self.extract_extended_yield(child, obs_ctx, visiting)? else {
+                            return Err(format!(
+                                "extended RooAddPdf '{pdf_name}' component '{child}' is not extendable and has no explicit yield"
+                            ));
+                        };
+                        terms.push(LoweredExpr::from_param_ref(y));
+                    }
+                    Ok(Some(lower_addition(terms).into_param_ref()))
+                } else if coeffs.len() == pdfs.len() {
+                    let mut terms = Vec::with_capacity(coeffs.len());
+                    for c in coeffs {
+                        let mut vf = Vec::new();
+                        terms.push(self.resolve_to_expr(c, obs_ctx, &mut vf)?);
+                    }
+                    Ok(Some(lower_addition(terms).into_param_ref()))
+                } else {
+                    Err(format!(
+                        "extended RooAddPdf '{pdf_name}' has {} PDFs and {} coefficients",
+                        pdfs.len(),
+                        coeffs.len()
+                    ))
+                }
+            }
+            RooPdfDef::RealSumPdf {
+                funcs,
+                coeffs,
+                extended: true,
+                do_floor,
+            } => {
+                let (_, opt_yield) =
+                    self.lower_real_sum_pdf(pdf_name, funcs, coeffs, true, *do_floor, obs_ctx)?;
+                Ok(opt_yield)
+            }
+            RooPdfDef::ProdPdf {
+                pdfs,
+                conditional_obs,
+            } => {
+                let physics_obs: HashSet<String> = obs_ctx.obs_map.keys().cloned().collect();
+                let cond_names: HashSet<&str> =
+                    conditional_obs.iter().map(|(n, _)| n.as_str()).collect();
+                let mut found: Option<(String, ParamRef)> = None;
+                for child in pdfs {
+                    if !cond_names.contains(child.as_str())
+                        && self.is_constraint_pdf(child, &physics_obs)
+                    {
+                        continue;
+                    }
+                    if let Some(y) = self.extract_extended_yield(child, obs_ctx, visiting)? {
+                        if let Some((prev, _)) = &found {
+                            return Err(format!(
+                                "RooProdPdf '{pdf_name}' has multiple extendable factors ('{prev}' and '{child}'); at most one extendable factor is supported"
+                            ));
+                        }
+                        found = Some((child.clone(), y));
+                    }
+                }
+                Ok(found.map(|(_, y)| y))
+            }
+            _ => Ok(None),
+        };
+        visiting.pop();
+        res
+    }
+
     /// Lower a channel's physics PDF(s) into `(components, extended)`, registering any
     /// `RooMultiPdf` discrete slots at `(channel_idx, component_idx)`.
     fn lower_channel_components(
@@ -3406,9 +3600,21 @@ impl<'a> LowerCtx<'a> {
         expected_edges: Option<&[f64]>,
     ) -> Result<(Vec<ParamComponent>, bool), String> {
         if physics_factors.len() > 1 {
-            // Multiple physics factors at channel top level -> combine via factorized ProdPdf.
+            // Multiple physics factors at channel top level -> combine via factorized ProdPdf,
+            // propagating the extended yield if exactly one factor is extendable (`WS-09`).
             let mut factors = Vec::with_capacity(physics_factors.len());
+            let mut ext_yield: Option<(String, ParamRef)> = None;
             for f in physics_factors {
+                let mut vy = Vec::new();
+                if let Some(y) = self.extract_extended_yield(f, obs_ctx, &mut vy)? {
+                    if let Some((prev, _)) = &ext_yield {
+                        return Err(format!(
+                            "channel RooProdPdf ({}) has multiple extendable factors ('{prev}' and '{f}'); at most one extendable factor is supported",
+                            physics_factors.join(" * ")
+                        ));
+                    }
+                    ext_yield = Some((f.clone(), y));
+                }
                 let mut vp = Vec::new();
                 let pdf = self.lower_pdf_node(f, obs_ctx, &mut vp)?;
                 factors.push(ProdFactor {
@@ -3417,13 +3623,19 @@ impl<'a> LowerCtx<'a> {
                 });
             }
             let prod = Pdf::Prod(ProdPdf::new(factors));
-            let comp = ParamComponent {
-                name: physics_factors.join("_x_"),
-                pdf: maybe_unwrap_psb(prod, unwrap_shape_bin),
-                yield_ref: ParamRef::Const(1.0),
-                is_signal: false,
+            let comp_name = physics_factors.join("_x_");
+            let (yield_ref, extended) = match ext_yield {
+                Some((_, y)) => (y, true),
+                None => (ParamRef::Const(1.0), false),
             };
-            return Ok((vec![comp], false));
+            let is_signal = self.infer_is_signal(&comp_name, &yield_ref);
+            let comp = ParamComponent {
+                name: comp_name,
+                pdf: maybe_unwrap_psb(prod, unwrap_shape_bin),
+                yield_ref,
+                is_signal,
+            };
+            return Ok((vec![comp], extended));
         }
 
         let root_name = &physics_factors[0];
@@ -3436,8 +3648,14 @@ impl<'a> LowerCtx<'a> {
                 pdfs,
                 coeffs,
                 extended: true,
+                ref_coef_range_name,
                 ..
             } => {
+                if let Some(rng) = ref_coef_range_name.as_deref().filter(|s| !s.is_empty()) {
+                    return Err(format!(
+                        "RooAddPdf '{root_name}' specifies coefficient reference range '{rng}'; range-restricted coefficient normalization is not supported yet"
+                    ));
+                }
                 if pdfs.is_empty() {
                     return Err(format!("extended RooAddPdf '{root_name}' has no components"));
                 }
@@ -3480,7 +3698,16 @@ impl<'a> LowerCtx<'a> {
                 }
                 Ok((components, true))
             }
-            RooPdfDef::ExtendPdf { pdf, norm } => {
+            RooPdfDef::ExtendPdf {
+                pdf,
+                norm,
+                range_name,
+            } => {
+                if let Some(rng) = range_name.as_deref().filter(|s| !s.is_empty()) {
+                    return Err(format!(
+                        "RooExtendPdf '{root_name}' specifies named range '{rng}'; range-restricted extended normalization is not supported yet"
+                    ));
+                }
                 let comp = self.lower_extendable_component(
                     channel_idx,
                     0,
@@ -3527,18 +3754,25 @@ impl<'a> LowerCtx<'a> {
                 ))
             }
             _ => {
+                // Propagate an extended yield through non-flattened ProdPdf (e.g. conditional ProdPdf, `WS-09`).
+                let mut vy = Vec::new();
+                let ext_yield = self.extract_extended_yield(root_name, obs_ctx, &mut vy)?;
                 let mut vp = Vec::new();
                 let pdf = self.lower_pdf_node(root_name, obs_ctx, &mut vp)?;
                 let pdf = maybe_unwrap_psb(pdf, unwrap_shape_bin);
-                let is_sig = self.infer_is_signal(root_name, &ParamRef::Const(1.0));
+                let (yield_ref, is_ext) = match ext_yield {
+                    Some(y) => (y, true),
+                    None => (ParamRef::Const(1.0), false),
+                };
+                let is_sig = self.infer_is_signal(root_name, &yield_ref);
                 Ok((
                     vec![ParamComponent {
                         name: root_name.clone(),
                         pdf,
-                        yield_ref: ParamRef::Const(1.0),
+                        yield_ref,
                         is_signal: is_sig,
                     }],
-                    false,
+                    is_ext,
                 ))
             }
         }
@@ -3560,14 +3794,21 @@ impl<'a> LowerCtx<'a> {
         };
 
         match def {
-            RooPdfDef::ExtendPdf { pdf: inner, norm } => {
+            RooPdfDef::ExtendPdf {
+                pdf: inner,
+                norm,
+                range_name,
+            } => {
+                if let Some(rng) = range_name.as_deref().filter(|s| !s.is_empty()) {
+                    return Err(format!(
+                        "RooExtendPdf '{pdf_name}' specifies named range '{rng}'; range-restricted extended normalization is not supported yet"
+                    ));
+                }
                 let mut vf = Vec::new();
+                // Per RooFit / PyROOT semantics (`WS-03`), an outer explicit coefficient overrides
+                // (discards) the inner RooExtendPdf's own norm rather than multiplying them.
                 let yield_ref = match explicit_norm {
-                    Some(outer_norm) => {
-                        let e1 = self.resolve_to_expr(outer_norm, obs_ctx, &mut vf)?;
-                        let e2 = self.resolve_to_expr(norm, obs_ctx, &mut vf)?;
-                        lower_product(vec![e1, e2]).into_param_ref()
-                    }
+                    Some(outer_norm) => self.resolve_param_ref(outer_norm, obs_ctx, &mut vf)?,
                     None => self.resolve_param_ref(norm, obs_ctx, &mut vf)?,
                 };
                 if matches!(self.graph.pdf(inner), Some(RooPdfDef::MultiPdf { .. })) {
@@ -3665,23 +3906,22 @@ impl<'a> LowerCtx<'a> {
             return Err(format!("RooMultiPdf '{pdf_name}' has no candidate PDFs"));
         }
 
-        let default_index = match self.graph.cat(cat) {
+        let default_index = match self.cats.get(cat) {
             Some(cdef) => {
                 let pos = cdef
                     .states
                     .iter()
                     .position(|(_, idx)| *idx == cdef.index)
-                    .or_else(|| usize::try_from(cdef.index).ok())
-                    .unwrap_or(0);
-                if pos < pdfs.len() {
-                    pos
-                } else {
-                    self.warnings.push(format!(
-                        "RooMultiPdf '{pdf_name}' category '{cat}' index {} out of range 0..{}; defaulting to 0",
-                        cdef.index,
-                        pdfs.len()
-                    ));
-                    0
+                    .or_else(|| usize::try_from(cdef.index).ok());
+                match pos {
+                    Some(p) if p < pdfs.len() => p,
+                    _ => {
+                        return Err(format!(
+                            "RooMultiPdf '{pdf_name}' category '{cat}' active index {} is out of range for {} candidates",
+                            cdef.index,
+                            pdfs.len()
+                        ));
+                    }
                 }
             }
             None => 0,
@@ -3690,7 +3930,16 @@ impl<'a> LowerCtx<'a> {
         let mut candidates = Vec::with_capacity(pdfs.len());
         for (k, cand_name) in pdfs.iter().enumerate() {
             let (cand_pdf, cand_yield) = match self.graph.pdf(cand_name) {
-                Some(RooPdfDef::ExtendPdf { pdf: inner, norm }) => {
+                Some(RooPdfDef::ExtendPdf {
+                    pdf: inner,
+                    norm,
+                    range_name,
+                }) => {
+                    if let Some(rng) = range_name.as_deref().filter(|s| !s.is_empty()) {
+                        return Err(format!(
+                            "RooExtendPdf '{cand_name}' inside RooMultiPdf '{pdf_name}' specifies named range '{rng}'; range-restricted extended normalization is not supported yet"
+                        ));
+                    }
                     let mut vp = Vec::new();
                     let p = maybe_unwrap_psb(
                         self.lower_pdf_node(inner, obs_ctx, &mut vp)?,
@@ -4080,16 +4329,14 @@ impl<'a> LowerCtx<'a> {
                         "HistPdf '{pdf_name}' RooDataHist '{data_hist}' has no bin edges"
                     ));
                 }
-                let interpolation = if *interpolation_order <= 0 {
-                    HistInterpolation::PiecewiseConstant
-                } else {
-                    if *interpolation_order > 1 {
-                        self.warnings.push(format!(
-                            "HistPdf '{pdf_name}' interpolation order {} lowered to order-1 linear interpolation",
-                            interpolation_order
+                let interpolation = match *interpolation_order {
+                    0 => HistInterpolation::PiecewiseConstant,
+                    1 => HistInterpolation::Linear,
+                    order => {
+                        return Err(format!(
+                            "HistPdf '{pdf_name}' interpolation_order={order} is not supported (only order 0 piecewise-constant and order 1 linear interpolation are supported)"
                         ));
                     }
-                    HistInterpolation::Linear
                 };
                 let hp = HistPdf {
                     obs_idx,
@@ -4124,7 +4371,16 @@ impl<'a> LowerCtx<'a> {
                 psb.validate()?;
                 Ok(Pdf::ParametricShapeBin(psb))
             }
-            RooPdfDef::ExtendPdf { pdf: inner_name, .. } => {
+            RooPdfDef::ExtendPdf {
+                pdf: inner_name,
+                range_name,
+                ..
+            } => {
+                if let Some(rng) = range_name.as_deref().filter(|s| !s.is_empty()) {
+                    return Err(format!(
+                        "RooExtendPdf '{pdf_name}' specifies named range '{rng}'; range-restricted extended normalization is not supported yet"
+                    ));
+                }
                 self.lower_pdf_node(inner_name, obs_ctx, visiting_pdfs)
             }
             RooPdfDef::AddPdf {
@@ -4132,16 +4388,30 @@ impl<'a> LowerCtx<'a> {
                 coeffs,
                 recursive,
                 extended,
+                ref_coef_range_name,
             } => {
+                if let Some(rng) = ref_coef_range_name.as_deref().filter(|s| !s.is_empty()) {
+                    return Err(format!(
+                        "RooAddPdf '{pdf_name}' specifies coefficient reference range '{rng}'; range-restricted coefficient normalization is not supported yet"
+                    ));
+                }
                 if pdfs.is_empty() {
                     return Err(format!("RooAddPdf '{pdf_name}' has no component PDFs"));
                 }
                 let mut lowered_pdfs = Vec::with_capacity(pdfs.len());
                 let mut extracted_ext_yields: Vec<Option<ParamRef>> = Vec::with_capacity(pdfs.len());
                 for child_name in pdfs {
-                    if let Some(RooPdfDef::ExtendPdf { pdf: inner, norm }) =
-                        self.graph.pdf(child_name)
+                    if let Some(RooPdfDef::ExtendPdf {
+                        pdf: inner,
+                        norm,
+                        range_name,
+                    }) = self.graph.pdf(child_name)
                     {
+                        if let Some(rng) = range_name.as_deref().filter(|s| !s.is_empty()) {
+                            return Err(format!(
+                                "RooExtendPdf '{child_name}' inside RooAddPdf '{pdf_name}' specifies named range '{rng}'; range-restricted extended normalization is not supported yet"
+                            ));
+                        }
                         lowered_pdfs.push(self.lower_pdf_node(inner, obs_ctx, visiting_pdfs)?);
                         extracted_ext_yields
                             .push(Some(self.resolve_param_ref(norm, obs_ctx, &mut vf)?));
@@ -4283,29 +4553,9 @@ impl<'a> LowerCtx<'a> {
                 }
                 Ok(Pdf::Prod(ProdPdf::new(factors)))
             }
-            RooPdfDef::MultiPdf { cat, pdfs, .. } => {
-                // Nested MultiPdf inside a shape combinator: lower its active default candidate
-                // and emit a warning (top-level / component MultiPdfs produce CompiledDiscreteSlots).
-                if pdfs.is_empty() {
-                    return Err(format!("RooMultiPdf '{pdf_name}' has no candidates"));
-                }
-                let active_idx = self
-                    .graph
-                    .cat(cat)
-                    .and_then(|c| {
-                        c.states
-                            .iter()
-                            .position(|(_, i)| *i == c.index)
-                            .or_else(|| usize::try_from(c.index).ok())
-                    })
-                    .filter(|&i| i < pdfs.len())
-                    .unwrap_or(0);
-                self.warnings.push(format!(
-                    "nested RooMultiPdf '{pdf_name}' lowered using active candidate '{}' (index {active_idx})",
-                    pdfs[active_idx]
-                ));
-                self.lower_pdf_node(&pdfs[active_idx], obs_ctx, visiting_pdfs)
-            }
+            RooPdfDef::MultiPdf { cat, .. } => Err(format!(
+                "nested RooMultiPdf '{pdf_name}' (category '{cat}') below channel component level is not supported (discrete profiling cannot be preserved inside a shape combinator)"
+            )),
             RooPdfDef::BifurGauss {
                 x,
                 mean,
@@ -4941,6 +5191,23 @@ impl<'a> LowerCtx<'a> {
         };
 
         let mut vf = Vec::new();
+        if vmorph_templates.len() != vmorphs.len() {
+            return Err(format!(
+                "CMSHistFunc '{func_name}': vmorph_templates length ({}) != vmorphs length ({})",
+                vmorph_templates.len(),
+                vmorphs.len()
+            ));
+        }
+        for (k, (dn, up)) in vmorph_templates.iter().enumerate() {
+            if dn.len() != n_bins || up.len() != n_bins {
+                return Err(format!(
+                    "CMSHistFunc '{func_name}': vmorph '{}' template lengths ({}, {}) != nominal n_bins ({n_bins})",
+                    vmorphs[k],
+                    dn.len(),
+                    up.len()
+                ));
+            }
+        }
         let mut theta_refs = Vec::with_capacity(vmorphs.len());
         for m in vmorphs {
             theta_refs.push(self.resolve_param_ref(m, obs_ctx, &mut vf)?);
@@ -4958,16 +5225,15 @@ impl<'a> LowerCtx<'a> {
                 let log_nom = nom.ln();
                 let mut terms = Vec::new();
                 for (k, theta) in theta_refs.iter().enumerate() {
-                    if let Some((dn, up)) = vmorph_templates.get(k) {
-                        let d_val = dn.get(b).copied().unwrap_or(nom);
-                        let u_val = up.get(b).copied().unwrap_or(nom);
-                        let hi = if u_val > 0.0 { (u_val / nom).ln() } else { 0.0 };
-                        let lo = if d_val > 0.0 { (d_val / nom).ln() } else { 0.0 };
-                        let diff = hi - lo;
-                        let sum = hi + lo;
-                        if diff != 0.0 || sum != 0.0 {
-                            terms.push((theta.clone(), diff, sum));
-                        }
+                    let (dn, up) = &vmorph_templates[k];
+                    let d_val = dn[b];
+                    let u_val = up[b];
+                    let hi = if u_val > 0.0 { (u_val / nom).ln() } else { 0.0 };
+                    let lo = if d_val > 0.0 { (d_val / nom).ln() } else { 0.0 };
+                    let diff = hi - lo;
+                    let sum = hi + lo;
+                    if diff != 0.0 || sum != 0.0 {
+                        terms.push((theta.clone(), diff, sum));
                     }
                 }
                 if terms.is_empty() {
@@ -5023,16 +5289,15 @@ impl<'a> LowerCtx<'a> {
             for (b, &nom) in nominal.iter().enumerate() {
                 let mut terms = Vec::new();
                 for (k, theta) in theta_refs.iter().enumerate() {
-                    if let Some((dn, up)) = vmorph_templates.get(k) {
-                        let d_val = dn.get(b).copied().unwrap_or(nom);
-                        let u_val = up.get(b).copied().unwrap_or(nom);
-                        let hi = u_val - nom;
-                        let lo = d_val - nom;
-                        let diff = hi - lo;
-                        let sum = hi + lo;
-                        if diff != 0.0 || sum != 0.0 {
-                            terms.push((theta.clone(), diff, sum));
-                        }
+                    let (dn, up) = &vmorph_templates[k];
+                    let d_val = dn[b];
+                    let u_val = up[b];
+                    let hi = u_val - nom;
+                    let lo = d_val - nom;
+                    let diff = hi - lo;
+                    let sum = hi + lo;
+                    if diff != 0.0 || sum != 0.0 {
+                        terms.push((theta.clone(), diff, sum));
                     }
                 }
                 if terms.is_empty() {
@@ -5126,6 +5391,21 @@ impl<'a> LowerCtx<'a> {
         let edges = edges_opt.unwrap_or_default();
         let widths = widths_opt.unwrap_or_default();
         let n_bins = widths.len();
+        if n_bins == 0 {
+            return Err(format!(
+                "CMSHistErrorPropagator '{prop_name}': resolved 0 bins"
+            ));
+        }
+        // Validate every process density & error vector matches `n_bins` before indexing (`WS-14`).
+        for (p, fname) in funcs.iter().enumerate() {
+            if proc_densities[p].len() != n_bins || proc_errors[p].len() != n_bins {
+                return Err(format!(
+                    "CMSHistErrorPropagator '{prop_name}': component '{fname}' has {} densities / {} errors, expected {n_bins} bins",
+                    proc_densities[p].len(),
+                    proc_errors[p].len()
+                ));
+            }
+        }
         let mut vf = Vec::new();
         let mut coeff_refs = Vec::with_capacity(coeffs.len());
         for c in coeffs {
@@ -5310,6 +5590,13 @@ impl<'a> LowerCtx<'a> {
                     )
                 });
         }
+        if funcs.len() != coeffs.len() {
+            return Err(format!(
+                "CMSHistFuncWrapper '{wrapper_name}': referenced CMSHistErrorPropagator '{err}' has {} funcs and {} coeffs",
+                funcs.len(),
+                coeffs.len()
+            ));
+        }
 
         let own = self.lower_cms_hist_func_densities(func, obs_ctx)?;
         let edges = own.bin_edges;
@@ -5317,10 +5604,23 @@ impl<'a> LowerCtx<'a> {
         let own_densities = own.densities;
         let own_errors = own.errors;
         let n_bins = widths.len();
+        if n_bins == 0 || own_densities.len() != n_bins || own_errors.len() != n_bins {
+            return Err(format!(
+                "CMSHistFuncWrapper '{wrapper_name}': inner func '{func}' has inconsistent bin counts (widths={n_bins}, densities={}, errors={})",
+                own_densities.len(),
+                own_errors.len()
+            ));
+        }
         let mut all_errors: Vec<Vec<f64>> = Vec::with_capacity(funcs.len());
         for fname in funcs {
             if matches!(self.graph.func(fname), Some(RooFuncDef::CmsHistFunc { .. })) {
                 let d = self.lower_cms_hist_func_densities(fname, obs_ctx)?;
+                if d.errors.len() != n_bins {
+                    return Err(format!(
+                        "CMSHistFuncWrapper '{wrapper_name}': sibling func '{fname}' has {} bins, expected {n_bins}",
+                        d.errors.len()
+                    ));
+                }
                 all_errors.push(d.errors);
             } else {
                 all_errors.push(vec![0.0; n_bins]);
@@ -5524,8 +5824,14 @@ impl<'a> LowerCtx<'a> {
             RooFuncDef::HistFunc {
                 observables,
                 data_hist,
+                interpolation_order,
                 ..
             } => {
+                if *interpolation_order != 0 {
+                    return Err(format!(
+                        "RooHistFunc '{name}' uses interpolation_order={interpolation_order}, which is not supported (only order 0 piecewise-constant HistFunc is supported)"
+                    ));
+                }
                 if observables.len() != 1 {
                     return Err(format!(
                         "RooHistFunc '{name}' has {} observables; only 1D binned HistFunc is supported",
@@ -5746,8 +6052,8 @@ impl<'a> LowerCtx<'a> {
             .collect();
         combined.expr.check()?;
         if extended {
-            self.warnings.push(format!(
-                "analytic RooRealSumPdf '{pdf_name}' with extended=true compiled in shape-normalized mode"
+            return Err(format!(
+                "analytic RooRealSumPdf '{pdf_name}' with extended=true is not supported (only binned template RooRealSumPdf supports extended normalization)"
             ));
         }
         Ok((
@@ -6106,22 +6412,32 @@ fn build_polynomial_pdf(
     Ok(Pdf::Generic(GenericPdf { expr, bindings }))
 }
 
-fn is_bifur_gauss_constraint(formula: &str, dependents: &[String]) -> bool {
-    if dependents.len() != 4 {
-        return false;
+/// Upper-tail survival probability $P(X > \lfloor x_{\max} \rfloor \mid \mu)$ of a Poisson
+/// distribution, used to guard the untruncated 1-bin counting fast path (`PDF-12`).
+fn poisson_upper_tail_prob(mu: f64, x_max: f64) -> f64 {
+    if !mu.is_finite() || mu <= 0.0 {
+        return 0.0;
     }
-    let compact: String = formula.chars().filter(|c| !c.is_whitespace()).collect();
-    compact == "exp(-0.5*((@0-@1)/(@0<@1?@2:@3))^2)"
-        || compact == "exp(-0.5*((@0-@1)/(@0<=@1?@2:@3))^2)"
-}
-
-fn is_poisson_constraint(formula: &str, dependents: &[String]) -> bool {
-    if !(dependents.len() == 2 || dependents.len() == 3) {
-        return false;
+    if !x_max.is_finite() {
+        return if x_max > 0.0 { 0.0 } else { 1.0 };
     }
-    let compact: String = formula.chars().filter(|c| !c.is_whitespace()).collect();
-    compact == "(@1>0?exp(@1*log(@0/@1)-(@0-@1)):exp(-@0))"
-        || compact == "(@1>0?exp(@1*log((@2*@0)/@1)-((@2*@0)-@1)):exp(-(@2*@0)))"
+    if x_max < 0.0 {
+        return 1.0;
+    }
+    if x_max > mu + 12.0 * mu.sqrt() + 40.0 {
+        return 0.0;
+    }
+    let k_max = x_max.floor().min(100_000.0) as usize;
+    let log_mu = mu.ln();
+    let mut log_fact = 0.0_f64;
+    let mut cdf = 0.0_f64;
+    for k in 0..=k_max {
+        if k > 0 {
+            log_fact += (k as f64).ln();
+        }
+        cdf += (-mu + (k as f64) * log_mu - log_fact).exp();
+    }
+    (1.0 - cdf).max(0.0)
 }
 
 enum OwnedChannelData {
@@ -6130,6 +6446,44 @@ enum OwnedChannelData {
 }
 
 fn dataset_def_to_unbinned(ds: &RooDataSetDef) -> Result<UnbinnedDataset, String> {
+    if ds.observables.len() != ds.columns.len() {
+        return Err(format!(
+            "dataset '{}': observables length ({}) != columns length ({})",
+            ds.name,
+            ds.observables.len(),
+            ds.columns.len()
+        ));
+    }
+    for (obs, col) in ds.observables.iter().zip(ds.columns.iter()) {
+        if col.len() != ds.num_entries {
+            return Err(format!(
+                "dataset '{}': column '{obs}' length ({}) != num_entries ({})",
+                ds.name,
+                col.len(),
+                ds.num_entries
+            ));
+        }
+    }
+    for (cat, col) in &ds.cat_columns {
+        if col.len() != ds.num_entries {
+            return Err(format!(
+                "dataset '{}': category column '{cat}' length ({}) != num_entries ({})",
+                ds.name,
+                col.len(),
+                ds.num_entries
+            ));
+        }
+    }
+    if let Some(ws) = &ds.weights {
+        if ws.len() != ds.num_entries {
+            return Err(format!(
+                "dataset '{}': weights length ({}) != num_entries ({})",
+                ds.name,
+                ws.len(),
+                ds.num_entries
+            ));
+        }
+    }
     let mut out = UnbinnedDataset::from_columns(ds.observables.clone(), ds.columns.clone())?;
     if let Some(ws) = &ds.weights {
         out = out.with_weights(ws.clone())?;
@@ -6261,6 +6615,30 @@ pub fn compile_parametric_datacard(
             .is_some_and(|(b, _)| param_bin_names.contains(b.as_str()))
     };
 
+    // WS-01: Reject datacard `shape*` systematics affecting workspace-bound/parametric cells
+    // rather than silently dropping them.
+    for ss in &card.shape_systs {
+        if let Some(&(cell_idx, _)) = ss
+            .scales
+            .iter()
+            .find(|&&(c, sc)| sc != 0.0 && is_param_cell(c))
+        {
+            let (b, p) = &card.cells[cell_idx];
+            return Err(format!(
+                "shape systematic '{}' ({}) on workspace-bound process '{p}' in channel '{b}' is not supported yet",
+                ss.name, ss.kind
+            ));
+        }
+    }
+    for (sname, cell_idx) in card.shape_opt_asym.keys() {
+        if is_param_cell(*cell_idx) {
+            let (b, p) = &card.cells[*cell_idx];
+            return Err(format!(
+                "shape systematic '{sname}' on workspace-bound process '{p}' in channel '{b}' is not supported yet"
+            ));
+        }
+    }
+
     for ln in &card.lognormals {
         if !ln.effects.iter().any(|e| is_param_cell(e.cell)) {
             continue;
@@ -6344,7 +6722,7 @@ pub fn compile_parametric_datacard(
             .replace("$PROCESS", "data_obs")
             .replace("$CHANNEL", ch_name)
             .replace("$MASS", mass);
-        let (data_graph, data_vars) =
+        let (data_graph, data_vars, _data_cats) =
             ws_cache.load(&data_file, data_ws_name.as_deref(), log)?;
 
         // Resolve channel dataset (RooDataSet or RooDataHist) and observable domain.
@@ -6369,8 +6747,8 @@ pub fn compile_parametric_datacard(
                 && (card.observation[bin_idx] - unb.sum_weights).abs()
                     > 1e-3 * card.observation[bin_idx].max(1.0)
             {
-                warnings.push(format!(
-                    "channel '{ch_name}': datacard observation {} differs from dataset '{}' sum_weights {}",
+                return Err(format!(
+                    "channel '{ch_name}': datacard observation {} differs from dataset '{}' sum_weights {} (use observation -1 to inherit from dataset)",
                     card.observation[bin_idx], data_obj_name, unb.sum_weights
                 ));
             }
@@ -6408,6 +6786,17 @@ pub fn compile_parametric_datacard(
             }
         } else if let Some(dh) = data_graph.datahist(&data_obj_name) {
             let binned = datahist_def_to_binned(dh)?;
+            if card.observation[bin_idx] >= 0.0
+                && (card.observation[bin_idx] - binned.total_count()).abs()
+                    > 1e-3 * card.observation[bin_idx].max(1.0)
+            {
+                return Err(format!(
+                    "channel '{ch_name}': datacard observation {} differs from data_hist '{}' sum_entries {} (use observation -1 to inherit from data_hist)",
+                    card.observation[bin_idx],
+                    data_obj_name,
+                    binned.total_count()
+                ));
+            }
             let obs_name = binned.observable_name.clone();
             let bin_edges = binned.bin_edges.clone();
             let lo = bin_edges.first().copied().unwrap_or(0.0);
@@ -6455,12 +6844,24 @@ pub fn compile_parametric_datacard(
                 .replace("$PROCESS", proc_name)
                 .replace("$CHANNEL", ch_name)
                 .replace("$MASS", mass);
-            let (ws_graph, ws_vars) =
+            let (ws_graph, ws_vars, ws_cats) =
                 ws_cache.load(&proc_file, ws_opt.as_deref(), log)?;
-            if !ws_graph.pdfs.contains_key(&pdf_obj_name) {
+            let is_pdf_target = ws_graph.pdfs.contains_key(&pdf_obj_name);
+            let is_dh_target = !is_pdf_target && ws_graph.data_hists.contains_key(&pdf_obj_name);
+            if !is_pdf_target && !is_dh_target {
                 return Err(format!(
-                    "channel '{ch_name}' process '{proc_name}': PDF '{pdf_obj_name}' not found in workspace '{}'",
+                    "channel '{ch_name}' process '{proc_name}': neither PDF nor RooDataHist '{pdf_obj_name}' found in workspace '{}'",
                     ws_graph.name
+                ));
+            }
+            // WS-03 (audit correction): match Combine ShapeTools.py:1286-1287 by rejecting
+            // RooExtendPdf targets bound directly on a datacard `shapes` line.
+            if matches!(
+                ws_graph.pdf(&pdf_obj_name),
+                Some(RooPdfDef::ExtendPdf { .. })
+            ) {
+                return Err(format!(
+                    "channel '{ch_name}' process '{proc_name}': pdf '{pdf_obj_name}' is a RooExtendPdf, this is not supported"
                 ));
             }
 
@@ -6468,6 +6869,7 @@ pub fn compile_parametric_datacard(
             let mut sub_ctx = LowerCtx {
                 graph: ws_graph,
                 vars: ws_vars,
+                cats: ws_cats,
                 model: std::mem::take(&mut model),
                 discrete_slots: std::mem::take(&mut discrete_slots),
                 warnings: std::mem::take(&mut warnings),
@@ -6486,7 +6888,7 @@ pub fn compile_parametric_datacard(
                 pending_gamma_aux: Vec::new(),
             };
 
-            // Determine yield expression: base rate * optional <pdf>_norm * optional ExtendPdf norm * r * lnN * rateParams.
+            // Determine yield expression: base rate * optional <pdf>_norm * r * lnN * rateParams.
             let mut yield_factors: Vec<LoweredExpr> = Vec::new();
 
             // Check gmN override on this cell first.
@@ -6503,13 +6905,28 @@ pub fn compile_parametric_datacard(
                     .ok_or_else(|| format!("missing gmN parameter '{gmn_name}'"))?;
                 yield_factors.push(LoweredExpr::constant(alpha));
                 yield_factors.push(LoweredExpr::param(g_idx));
-            } else {
-                let base_rate = if card.rates[cell_idx] < 0.0 {
-                    1.0
+            } else if is_dh_target {
+                // WS-16: RooDataHist targets inherit `sum_entries` for rate == -1.
+                let raw_rate = card.rates[cell_idx];
+                let base_rate = if (raw_rate + 1.0).abs() <= 1e-12 {
+                    ws_graph.data_hists[&pdf_obj_name].sum_entries
+                } else if !raw_rate.is_finite() || raw_rate < 0.0 {
+                    return Err(format!(
+                        "channel '{ch_name}' process '{proc_name}': invalid negative rate {raw_rate} for RooDataHist target '{pdf_obj_name}' (use -1 or >= 0)"
+                    ));
                 } else {
-                    card.rates[cell_idx]
+                    raw_rate
                 };
                 yield_factors.push(LoweredExpr::constant(base_rate));
+            } else {
+                // WS-16: Reject negative rates (including -1) on non-DataHist PDF targets.
+                let raw_rate = card.rates[cell_idx];
+                if !raw_rate.is_finite() || raw_rate < 0.0 {
+                    return Err(format!(
+                        "channel '{ch_name}' process '{proc_name}': negative rate {raw_rate} is not allowed for PDF target '{pdf_obj_name}' (specify rate >= 0 or bind a RooDataHist for rate -1)"
+                    ));
+                }
+                yield_factors.push(LoweredExpr::constant(raw_rate));
             }
 
             // Combine ShapeTools.py convention: multiply by `<pdf_obj_name>_norm` when present!
@@ -6522,16 +6939,7 @@ pub fn compile_parametric_datacard(
                 yield_factors.push(sub_ctx.resolve_to_expr(&norm_name, &obs_ctx, &mut vf)?);
             }
 
-            // If target PDF is itself a RooExtendPdf, unwrap and include its internal norm factor.
-            let effective_pdf_name = if let Some(RooPdfDef::ExtendPdf { pdf: inner, norm }) =
-                ws_graph.pdf(&pdf_obj_name)
-            {
-                let mut vf = Vec::new();
-                yield_factors.push(sub_ctx.resolve_to_expr(norm, &obs_ctx, &mut vf)?);
-                inner.clone()
-            } else {
-                pdf_obj_name.clone()
-            };
+            let effective_pdf_name = pdf_obj_name.clone();
 
             let is_signal = card.signals.contains(proc_name);
             if is_signal {
@@ -6601,7 +7009,30 @@ pub fn compile_parametric_datacard(
             let yield_ref = lower_product(yield_factors).into_param_ref();
             let comp_idx = components.len();
 
-            let comp = if matches!(
+            let comp = if is_dh_target {
+                let dh = &ws_graph.data_hists[&effective_pdf_name];
+                if dh.observables.len() != 1 || dh.bin_edges.len() != 1 {
+                    return Err(format!(
+                        "channel '{ch_name}' process '{proc_name}': RooDataHist '{effective_pdf_name}' has {} observables; only 1D RooDataHist targets are supported",
+                        dh.observables.len()
+                    ));
+                }
+                let obs_idx =
+                    sub_ctx.obs_idx_of(&dh.observables[0], &obs_ctx, &effective_pdf_name)?;
+                let hp = HistPdf {
+                    obs_idx,
+                    bin_edges: dh.bin_edges[0].clone(),
+                    bin_contents: dh.weights.clone(),
+                    interpolation: HistInterpolation::PiecewiseConstant,
+                };
+                hp.validate()?;
+                ParamComponent {
+                    name: proc_name.clone(),
+                    pdf: Pdf::Hist(hp),
+                    yield_ref,
+                    is_signal,
+                }
+            } else if matches!(
                 ws_graph.pdf(&effective_pdf_name),
                 Some(RooPdfDef::MultiPdf { .. })
             ) {
@@ -6810,7 +7241,17 @@ pub fn compile_parametric_datacard(
 }
 
 type WsCacheKey = (PathBuf, Option<String>);
-type CachedWorkspace = (RooWorkspaceGraph, HashMap<String, RooVarDef>);
+type CachedWorkspace = (
+    RooWorkspaceGraph,
+    HashMap<String, RooVarDef>,
+    HashMap<String, RooCatDef>,
+);
+
+type LoadedWorkspaceEntry<'a> = (
+    &'a RooWorkspaceGraph,
+    &'a HashMap<String, RooVarDef>,
+    &'a HashMap<String, RooCatDef>,
+);
 
 struct WorkspaceCache<'a> {
     base_dir: &'a Path,
@@ -6834,7 +7275,7 @@ impl<'a> WorkspaceCache<'a> {
         file_str: &str,
         ws_name: Option<&str>,
         log: &dyn Fn(&str),
-    ) -> Result<(&RooWorkspaceGraph, &HashMap<String, RooVarDef>), String> {
+    ) -> Result<LoadedWorkspaceEntry<'_>, String> {
         let full_path = self.base_dir.join(file_str);
         let key = (full_path.clone(), ws_name.map(String::from));
         if !self.entries.contains_key(&key) {
@@ -6850,11 +7291,12 @@ impl<'a> WorkspaceCache<'a> {
                 ..CompileOptions::default()
             };
             let vars = build_working_vars(&graph, &ws_opts)?;
-            self.entries.insert(key.clone(), (graph, vars));
+            let cats = build_working_cats(&graph, &ws_opts)?;
+            self.entries.insert(key.clone(), (graph, vars, cats));
         }
         self.entries
             .get(&key)
-            .map(|(g, v)| (g, v))
+            .map(|(g, v, c)| (g, v, c))
             .ok_or_else(|| format!("internal cache error for {}", full_path.display()))
     }
 }

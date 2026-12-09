@@ -116,6 +116,9 @@ fn assert_graphs_equivalent(actual: &RooWorkspaceGraph, expected: &RooWorkspaceG
             (Some(RooBinning::Variable { edges: ae }), Some(RooBinning::Variable { edges: ee })) => {
                 assert_slice_close(ae, ee, 1e-12, &format!("{label}: var {k} variable edges"));
             }
+            (Some(RooBinning::Unsupported(ac)), Some(RooBinning::Unsupported(ec))) => {
+                assert_eq!(ac, ec, "{label}: var {k} unsupported binning class");
+            }
             (a, e) => panic!("{label}: var {k} binning mismatch: {a:?} vs {e:?}"),
         }
     }
@@ -203,6 +206,10 @@ fn assert_graphs_equivalent(actual: &RooWorkspaceGraph, expected: &RooWorkspaceG
             assert_eq!(a.constant, e.constant);
         }
     }
+    assert_eq!(
+        actual.snapshot_categories, expected.snapshot_categories,
+        "{label}: snapshot_categories"
+    );
 
     // Datasets
     assert_eq!(
@@ -629,7 +636,7 @@ data = "data_csv"
     assert!(ws_toml.var("lumi_In").expect("lumi_In").constant);
     assert_eq!(ws_toml.discrete_params, vec!["pdf_index"]);
 
-    // Verify Gaussian constraint exact RooFit/Combine shape & bifur_gauss/poisson GenericPdf parseability.
+    // Verify Gaussian, BifurGauss, and Poisson constraint PDFs emit structured variants (PAR-13).
     match ws_toml.pdf("lumi_Pdf").expect("lumi_Pdf") {
         RooPdfDef::Gaussian { x, mean, sigma } => {
             assert_eq!(x, "lumi");
@@ -639,31 +646,32 @@ data = "data_csv"
         other => panic!("expected Gaussian lumi_Pdf, got {other:?}"),
     }
     match ws_toml.pdf("jes_Pdf").expect("jes_Pdf") {
-        RooPdfDef::GenericPdf {
-            formula: expr,
-            dependents,
+        RooPdfDef::BifurGauss {
+            x,
+            mean,
+            sigma_l,
+            sigma_r,
         } => {
-            assert_eq!(dependents.len(), 4);
-            let ast = formula::parse(expr).expect("parse bifur_gauss expr");
-            // Evaluate at theta = -0.8 (1 sigma down) vs +1.2 (1 sigma up): both exp(-0.5)!
-            let v_down = ast.eval(&[-0.8, 0.0, 0.8, 1.2], None).0;
-            let v_up = ast.eval(&[1.2, 0.0, 0.8, 1.2], None).0;
-            assert_close(v_down, (-0.5_f64).exp(), 1e-12, 0.0, "bifur down");
-            assert_close(v_up, (-0.5_f64).exp(), 1e-12, 0.0, "bifur up");
+            assert_eq!(x, "jes");
+            assert_eq!(mean, "jes_In");
+            assert_eq!(ws_toml.func(sigma_l), Some(&RooFuncDef::Const(0.8)));
+            assert_eq!(ws_toml.func(sigma_r), Some(&RooFuncDef::Const(1.2)));
         }
-        other => panic!("expected GenericPdf jes_Pdf, got {other:?}"),
+        other => panic!("expected BifurGauss jes_Pdf, got {other:?}"),
     }
     match ws_toml.pdf("mc_aux_Pdf").expect("mc_aux_Pdf") {
-        RooPdfDef::GenericPdf {
-            formula: expr,
-            dependents,
+        RooPdfDef::Poisson {
+            x,
+            mean,
+            no_rounding,
+            protect_negative,
         } => {
-            assert_eq!(dependents, &vec!["mc_aux".to_string(), "mc_aux_In".to_string()]);
-            let ast = formula::parse(expr).expect("parse poisson expr");
-            assert_close(ast.eval(&[25.0, 25.0], None).0, 1.0, 1e-12, 0.0, "poisson peak");
-            assert_close(ast.eval(&[3.0, 0.0], None).0, (-3.0_f64).exp(), 1e-12, 0.0, "poisson n=0");
+            assert_eq!(x, "mc_aux_In");
+            assert_eq!(mean, "mc_aux");
+            assert!(*no_rounding);
+            assert!(!*protect_negative);
         }
-        other => panic!("expected GenericPdf mc_aux_Pdf, got {other:?}"),
+        other => panic!("expected Poisson mc_aux_Pdf, got {other:?}"),
     }
 
     // Round-trip this entire declarative workspace through HS3 v0.2 as well!
@@ -1072,7 +1080,7 @@ fn parse_standalone_external_hs3_v02_json_without_misc() {
       "axes": [
         { "name": "mgg", "min": 100.0, "max": 180.0, "nbins": 16 },
         { "name": "mu", "min": 120.0, "max": 130.0 },
-        { "name": "lam", "min": -0.2, "max": 0.0 },
+        { "name": "lam", "min": 0.0, "max": 0.2 },
         { "name": "nsig", "min": 0.0, "max": 500.0 },
         { "name": "nbkg", "min": 0.0, "max": 5000.0 },
         { "name": "lumi", "min": -5.0, "max": 5.0 },
@@ -1085,7 +1093,7 @@ fn parse_standalone_external_hs3_v02_json_without_misc() {
       "name": "initial",
       "parameters": [
         { "name": "mu", "value": 125.0, "const": false },
-        { "name": "lam", "value": -0.02, "const": false },
+        { "name": "lam", "value": 0.02, "const": false },
         { "name": "nsig", "value": 20.0, "const": false },
         { "name": "nbkg", "value": 400.0, "const": false },
         { "name": "lumi", "value": 0.0, "const": false },
@@ -1163,6 +1171,14 @@ fn parse_standalone_external_hs3_v02_json_without_misc() {
 
     let ws = parse_hs3_json(hs3, None).expect("parse external HS3 v0.2");
     assert_eq!(ws.name, "external_hs3");
+    assert_eq!(
+        ws.pdf("bkg_exp"),
+        Some(&RooPdfDef::Exponential {
+            x: "mgg".into(),
+            lambda: "lam".into(),
+            negate: true,
+        })
+    );
     assert!(ws.cat("pdf_idx").is_some(), "auto-created MultiPdf category");
     assert_eq!(ws.discrete_params, vec!["pdf_idx"]);
     // Point data updated lumi_obs value to 0.1 and created a 1-entry dataset.

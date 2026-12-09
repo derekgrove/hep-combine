@@ -224,6 +224,7 @@ fn empty_graph(name: &str) -> RooWorkspaceGraph {
         data_hists: BTreeMap::new(),
         model_configs: Vec::new(),
         snapshots: BTreeMap::new(),
+        snapshot_categories: BTreeMap::new(),
         named_sets: BTreeMap::new(),
         discrete_params: Vec::new(),
     }
@@ -1570,6 +1571,7 @@ fn spline1d_addition_and_scalar_histfunc_in_realsum_and_formula() {
         RooPdfDef::ExtendPdf {
             pdf: "g_sig".into(),
             norm: "yield_tot".into(),
+            range_name: None,
         },
     );
     g.datasets.insert(

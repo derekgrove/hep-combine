@@ -277,6 +277,7 @@ fn decode_hgg_multipdf_workspace_complete() {
         Some(&RooPdfDef::ExtendPdf {
             pdf: "sig_dcb".into(),
             norm: "nsig".into(),
+            range_name: None,
         })
     );
     assert_eq!(
@@ -284,6 +285,7 @@ fn decode_hgg_multipdf_workspace_complete() {
         Some(&RooPdfDef::ExtendPdf {
             pdf: "bkg_multipdf".into(),
             norm: "nbkg".into(),
+            range_name: None,
         })
     );
     assert_eq!(
@@ -293,6 +295,7 @@ fn decode_hgg_multipdf_workspace_complete() {
             coeffs: vec![],
             recursive: false,
             extended: true,
+            ref_coef_range_name: None,
         })
     );
     match ws.pdf("model_frac").expect("model_frac") {
@@ -301,11 +304,13 @@ fn decode_hgg_multipdf_workspace_complete() {
             coeffs,
             recursive,
             extended,
+            ref_coef_range_name,
         } => {
             assert_eq!(pdfs, &vec!["sig_gaus".to_string(), "bkg_exp".to_string()]);
             assert_eq!(coeffs[0], "f_sig");
             assert!(*recursive);
             assert!(!*extended);
+            assert_eq!(ref_coef_range_name, &None);
         }
         other => panic!("expected AddPdf for model_frac, got {other:?}"),
     }
@@ -629,6 +634,7 @@ fn decode_real_text2workspace_parametric_multipdf() {
             ],
             recursive: false,
             extended: true,
+            ref_coef_range_name: None,
         })
     );
 

@@ -1075,6 +1075,7 @@ fn fast_vertical_interp_2d_real_root6_transposed_2d2_and_hs3_roundtrip() {
         data_hists: BTreeMap::new(),
         model_configs: Vec::new(),
         snapshots: BTreeMap::new(),
+        snapshot_categories: BTreeMap::new(),
         named_sets: BTreeMap::new(),
         discrete_params: Vec::new(),
     };

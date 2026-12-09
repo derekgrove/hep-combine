@@ -76,6 +76,9 @@ pub enum RooBinning {
     Uniform { nbins: usize, lo: f64, hi: f64 },
     /// Variable-width binning given by strictly increasing bin edges (`edges.len() == nbins + 1`).
     Variable { edges: Vec<f64> },
+    /// Unsupported `RooAbsBinning` subclass (e.g. `RooParamBinning`) recorded lazily so unrelated
+    /// variables do not abort loading the entire workspace; errors only if the binning is used (`WS-17`).
+    Unsupported(String),
 }
 
 impl RooBinning {
@@ -84,6 +87,7 @@ impl RooBinning {
         match self {
             RooBinning::Uniform { nbins, .. } => *nbins,
             RooBinning::Variable { edges } => edges.len().saturating_sub(1),
+            RooBinning::Unsupported(_) => 0,
         }
     }
 
@@ -96,10 +100,12 @@ impl RooBinning {
                 let hi = edges.last().copied().unwrap_or(lo);
                 (lo, hi)
             }
+            RooBinning::Unsupported(_) => (-1e30, 1e30),
         }
     }
 
-    /// Checked explicit vector of `nbins + 1` bin edges, rejecting oversized bin counts (`EXT-06`).
+    /// Checked explicit vector of `nbins + 1` bin edges, rejecting oversized bin counts (`EXT-06`)
+    /// or unsupported binning subclasses (`WS-17`).
     pub fn checked_edges(&self) -> DecodeResult<Vec<f64>> {
         match self {
             RooBinning::Uniform { nbins, lo, hi } => {
@@ -126,6 +132,9 @@ impl RooBinning {
                     "RooBinning::edges",
                 )?;
                 Ok(edges.clone())
+            }
+            RooBinning::Unsupported(class_name) => {
+                Err(format!("unsupported RooAbsBinning subclass {class_name}"))
             }
         }
     }
@@ -284,10 +293,14 @@ pub enum RooPdfDef {
         /// `true` when operating in extended yield mode (either all PDFs are extended with empty
         /// `coeffs`, or `coeffs.len() == pdfs.len()` and non-recursive).
         extended: bool,
+        /// Optional `RooAddPdf::_refCoefRangeName` (`WS-08` / `PDF-01`).
+        ref_coef_range_name: Option<String>,
     },
     ExtendPdf {
         pdf: String,
         norm: String,
+        /// Optional `RooExtendPdf::_rangeName` (`WS-08` / `PDF-01`).
+        range_name: Option<String>,
     },
     ProdPdf {
         pdfs: Vec<String>,
@@ -618,6 +631,8 @@ pub struct RooWorkspaceGraph {
     pub data_hists: BTreeMap<String, RooDataHistDef>,
     pub model_configs: Vec<RooModelConfigDef>,
     pub snapshots: BTreeMap<String, Vec<RooVarDef>>,
+    /// Decoded `RooCategory` states captured inside named snapshots (`WS-06`).
+    pub snapshot_categories: BTreeMap<String, Vec<RooCatDef>>,
     pub named_sets: BTreeMap<String, Vec<String>>,
     /// Discrete parameter names (e.g. from Combine's `RooArgSet::discreteParams` generic object).
     pub discrete_params: Vec<String>,
@@ -665,6 +680,10 @@ impl RooWorkspaceGraph {
         self.snapshots.get(name).map(Vec::as_slice)
     }
 
+    pub fn snapshot_cats(&self, name: &str) -> Option<&[RooCatDef]> {
+        self.snapshot_categories.get(name).map(Vec::as_slice)
+    }
+
     pub fn named_set(&self, name: &str) -> Option<&[String]> {
         self.named_sets.get(name).map(Vec::as_slice)
     }
@@ -695,6 +714,7 @@ pub fn extract_workspace<S: ByteSource>(
         data_hists: BTreeMap::new(),
         model_configs: Vec::new(),
         snapshots: BTreeMap::new(),
+        snapshot_categories: BTreeMap::new(),
         named_sets: BTreeMap::new(),
         discrete_params: Vec::new(),
     };
@@ -767,12 +787,11 @@ pub fn extract_workspace<S: ByteSource>(
         classify_node(r, node, &mut graph, &mut aux_consts, &mut aux_hists)?;
         if let Some(oc_val) = node.get("_ownedComponents") {
             if let Some(oc_set) = r.pointee(oc_val, "RooAbsArg::_ownedComponents")? {
-                if let Ok(children) = collection_objects(r, oc_set) {
-                    for child in children {
-                        let ptr = child as *const Object as usize;
-                        if seen_ptrs.insert(ptr) {
-                            queue.push(child);
-                        }
+                let children = collection_objects(r, oc_set)?;
+                for child in children {
+                    let ptr = child as *const Object as usize;
+                    if seen_ptrs.insert(ptr) {
+                        queue.push(child);
                     }
                 }
             }
@@ -803,18 +822,24 @@ pub fn extract_workspace<S: ByteSource>(
         }
     }
 
-    // 5. Parameter snapshots (`_snapshots`).
+    // 5. Parameter & category snapshots (`_snapshots`, WS-06).
     if ws.get("_snapshots").is_some() {
         for snap in linked_list_objects(r, ws, "_snapshots")? {
             let snap_name = obj_name(snap);
             let items = collection_objects(r, snap)?;
             let mut vars = Vec::new();
+            let mut cats = Vec::new();
             for item in items {
                 if item.class == "RooRealVar" {
                     vars.push(extract_var(r, item)?);
+                } else if item.class == "RooCategory" || item.is("RooAbsCategory") {
+                    cats.push(extract_cat(r, item)?);
                 }
             }
-            graph.snapshots.insert(snap_name, vars);
+            graph.snapshots.insert(snap_name.clone(), vars);
+            if !cats.is_empty() {
+                graph.snapshot_categories.insert(snap_name, cats);
+            }
         }
     }
 
@@ -1031,17 +1056,30 @@ fn extract_binning(r: &Reader, b: &Object) -> DecodeResult<(f64, f64, Option<Roo
                         te.sort_by(f64::total_cmp);
                         RooBinning::Variable { edges: te }
                     }
+                    RooBinning::Unsupported(cls) => RooBinning::Unsupported(cls),
                 });
                 Ok((lo, hi, transformed))
             } else {
                 Ok((-1e30, 1e30, None))
             }
         }
-        other => Err(format!("unsupported RooAbsBinning subclass {other}")),
+        other => {
+            let lo = b.get_f64("_xlo").unwrap_or(-1e30);
+            let hi = b.get_f64("_xhi").unwrap_or(1e30);
+            Ok((lo, hi, Some(RooBinning::Unsupported(other.to_string()))))
+        }
     }
 }
 
-fn extract_named_range(r: &Reader, var: &Object, range_name: &str) -> DecodeResult<Option<(f64, f64)>> {
+/// Look up a named alternative binning inside `RooRealVar::_sharedProp::_altBinning`,
+/// supporting both ROOT >= 6.22 (`unordered_map<string, RooAbsBinning*>`, decoded as `Value::Array`
+/// of `{first, second}` pairs) and legacy ROOT < 6.22 (`RooLinkedList` of named `RooAbsBinning`
+/// objects) (`WS-13`).
+fn find_alt_binning<'r>(
+    r: &'r Reader,
+    var: &'r Object,
+    range_name: &str,
+) -> DecodeResult<Option<&'r Object>> {
     if range_name.is_empty() {
         return Ok(None);
     }
@@ -1051,21 +1089,49 @@ fn extract_named_range(r: &Reader, var: &Object, range_name: &str) -> DecodeResu
     let Some(shared) = r.pointee(shared_val, "RooRealVar::_sharedProp")? else {
         return Ok(None);
     };
-    if let Some(Value::Array(pairs)) = shared.get("_altBinning") {
-        for p in pairs {
-            if let Value::Object(pair) = p {
-                if pair.get_str("first") == Some(range_name) {
-                    if let Some(bin_val) = pair.get("second") {
-                        if let Some(bin_obj) = r.pointee(bin_val, "_altBinning")? {
-                            let (lo, hi, _) = extract_binning(r, bin_obj)?;
-                            return Ok(Some((lo, hi)));
+    match shared.get("_altBinning") {
+        Some(Value::Array(pairs)) => {
+            for p in pairs {
+                if let Value::Object(pair) = p {
+                    if pair.get_str("first") == Some(range_name) {
+                        if let Some(bin_val) = pair.get("second") {
+                            if let Some(bin_obj) = r.pointee(bin_val, "_altBinning")? {
+                                return Ok(Some(bin_obj));
+                            }
                         }
                     }
                 }
             }
         }
+        Some(val) => {
+            if let Some(ll) = r.pointee(val, "RooRealVar::_altBinning")? {
+                if ll.class == "RooLinkedList" || ll.class == "TList" {
+                    if let Some(Value::Array(items)) = ll.get("objects") {
+                        for bin_obj in resolve_ptr_list(r, items, "_altBinning")? {
+                            if obj_name(bin_obj) == range_name {
+                                return Ok(Some(bin_obj));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None => {}
     }
     Ok(None)
+}
+
+fn extract_named_range(r: &Reader, var: &Object, range_name: &str) -> DecodeResult<Option<(f64, f64)>> {
+    let Some(bin_obj) = find_alt_binning(r, var, range_name)? else {
+        return Ok(None);
+    };
+    let (lo, hi, bin) = extract_binning(r, bin_obj)?;
+    if let Some(RooBinning::Unsupported(cls)) = bin {
+        return Err(format!(
+            "unsupported RooAbsBinning subclass {cls} for named range '{range_name}'"
+        ));
+    }
+    Ok(Some((lo, hi)))
 }
 
 fn extract_named_binning_nbins(
@@ -1075,37 +1141,24 @@ fn extract_named_binning_nbins(
     max_cap: usize,
     context: &str,
 ) -> DecodeResult<Option<usize>> {
-    if binning_name.is_empty() {
+    let Some(bin_obj) = find_alt_binning(r, var, binning_name)? else {
         return Ok(None);
+    };
+    if let Some(raw) = bin_obj.get_i64("_nbins") {
+        let nb = checked_count(raw, max_cap, None, context)?;
+        return Ok(Some(nb));
     }
-    let Some(shared_val) = var.get("_sharedProp") else {
-        return Ok(None);
-    };
-    let Some(shared) = r.pointee(shared_val, "RooRealVar::_sharedProp")? else {
-        return Ok(None);
-    };
-    if let Some(Value::Array(pairs)) = shared.get("_altBinning") {
-        for p in pairs {
-            if let Value::Object(pair) = p {
-                if pair.get_str("first") == Some(binning_name) {
-                    if let Some(bin_val) = pair.get("second") {
-                        if let Some(bin_obj) = r.pointee(bin_val, "_altBinning")? {
-                            if let Some(raw) = bin_obj.get_i64("_nbins") {
-                                let nb = checked_count(raw, max_cap, None, context)?;
-                                return Ok(Some(nb));
-                            }
-                            let (_, _, bin) = extract_binning(r, bin_obj)?;
-                            if let Some(b) = bin {
-                                let nb = checked_count_usize(b.nbins(), max_cap, None, context)?;
-                                return Ok(Some(nb));
-                            }
-                        }
-                    }
-                }
-            }
+    let (_, _, bin) = extract_binning(r, bin_obj)?;
+    match bin {
+        Some(RooBinning::Unsupported(cls)) => Err(format!(
+            "unsupported RooAbsBinning subclass {cls} for named binning '{binning_name}'"
+        )),
+        Some(b) => {
+            let nb = checked_count_usize(b.nbins(), max_cap, None, context)?;
+            Ok(Some(nb))
         }
+        None => Ok(None),
     }
-    Ok(None)
 }
 
 fn extract_cat(r: &Reader, o: &Object) -> DecodeResult<RooCatDef> {
@@ -1370,11 +1423,22 @@ fn extract_pdf<'r>(
             let x_obj = req_proxy_obj(r, o, "_x")?;
             let x = record_arg_name(x_obj, aux_consts);
             let coeffs = proxy_list_names(r, o, "_coefList", aux_consts)?;
-            let ref_range = o.get_str("_refRangeName").unwrap_or_default();
-            let (xmin, xmax) = if !ref_range.is_empty() && x_obj.class == "RooRealVar" {
-                match extract_named_range(r, x_obj, ref_range)? {
+            let ref_range = extract_named_or_str(r, o, "_refRangeName")?.unwrap_or_default();
+            let (xmin, xmax) = if !ref_range.is_empty() {
+                if x_obj.class != "RooRealVar" {
+                    return Err(format!(
+                        "RooBernstein '{}': requested reference range '{ref_range}' cannot be resolved on non-RooRealVar observable '{x}'",
+                        obj_name(o)
+                    ));
+                }
+                match extract_named_range(r, x_obj, &ref_range)? {
                     Some((lo, hi)) => (Some(lo), Some(hi)),
-                    None => (None, None),
+                    None => {
+                        return Err(format!(
+                            "RooBernstein '{}': requested reference range '{ref_range}' not found on observable '{x}'",
+                            obj_name(o)
+                        ));
+                    }
                 }
             } else {
                 (None, None)
@@ -1388,10 +1452,30 @@ fn extract_pdf<'r>(
                 implicit_c0: false,
             })
         }
-        "RooChebychev" => Ok(RooPdfDef::Chebychev {
-            x: req_proxy_name(r, o, "_x", aux_consts)?,
-            coeffs: proxy_list_names(r, o, "_coefList", aux_consts)?,
-        }),
+        "RooChebychev" => {
+            let x_obj = req_proxy_obj(r, o, "_x")?;
+            let x = record_arg_name(x_obj, aux_consts);
+            let ref_range = extract_named_or_str(r, o, "_refRangeName")?.unwrap_or_default();
+            if !ref_range.is_empty() {
+                // Validate resolution first, then fail closed because range-restricted Chebyshev
+                // polynomial scaling is not yet supported (`WS-13`).
+                if x_obj.class != "RooRealVar" || extract_named_range(r, x_obj, &ref_range)?.is_none()
+                {
+                    return Err(format!(
+                        "RooChebychev '{}': requested reference range '{ref_range}' not found on observable '{x}'",
+                        obj_name(o)
+                    ));
+                }
+                return Err(format!(
+                    "RooChebychev '{}': non-empty _refRangeName '{ref_range}' is not supported yet",
+                    obj_name(o)
+                ));
+            }
+            Ok(RooPdfDef::Chebychev {
+                x,
+                coeffs: proxy_list_names(r, o, "_coefList", aux_consts)?,
+            })
+        }
         "RooPolynomial" => Ok(RooPdfDef::Polynomial {
             x: req_proxy_name(r, o, "_x", aux_consts)?,
             coeffs: proxy_list_names(r, o, "_coefList", aux_consts)?,
@@ -1466,6 +1550,7 @@ fn extract_pdf<'r>(
             let coeffs = proxy_list_names(r, o, "_coefList", aux_consts)?;
             let all_ext = o.get_bool("_allExtendable").unwrap_or(false);
             let have_last = o.get_bool("_haveLastCoef").unwrap_or(false);
+            // Keep `_recursive` defaulting to `false` when absent for older ROOT schemas (WS-12).
             let recursive_flag = o.get_bool("_recursive").unwrap_or(false);
             // ROOT 6 also represents recursive fractions by synthesizing RooRecursiveFraction
             // objects in `_coefList` even when `_recursive` is false on disk.
@@ -1478,17 +1563,23 @@ fn extract_pdf<'r>(
             let recursive = recursive_flag || has_rec_frac_obj;
             let extended = all_ext
                 || (!recursive && !pdfs.is_empty() && coeffs.len() == pdfs.len() && have_last);
+            let ref_coef_range_name = extract_named_or_str(r, o, "_refCoefRangeName")?;
             Ok(RooPdfDef::AddPdf {
                 pdfs,
                 coeffs,
                 recursive,
                 extended,
+                ref_coef_range_name,
             })
         }
-        "RooExtendPdf" => Ok(RooPdfDef::ExtendPdf {
-            pdf: req_proxy_name(r, o, "_pdf", aux_consts)?,
-            norm: req_proxy_name(r, o, "_n", aux_consts)?,
-        }),
+        "RooExtendPdf" => {
+            let range_name = extract_named_or_str(r, o, "_rangeName")?;
+            Ok(RooPdfDef::ExtendPdf {
+                pdf: req_proxy_name(r, o, "_pdf", aux_consts)?,
+                norm: req_proxy_name(r, o, "_n", aux_consts)?,
+                range_name,
+            })
+        }
         "RooProdPdf" => {
             let pdfs = proxy_list_names(r, o, "_pdfList", aux_consts)?;
             let mut conditional_obs = Vec::new();
@@ -1508,11 +1599,29 @@ fn extract_pdf<'r>(
             };
             for (pdf_name, maybe_set) in pdfs.iter().zip(nset_objs.into_iter()) {
                 if let Some(nset) = maybe_set {
+                    let set_name = obj_name(nset);
                     let obs: Vec<String> = collection_objects(r, nset)?
                         .into_iter()
                         .map(|ob| record_arg_name(ob, aux_consts))
                         .collect();
                     if !obs.is_empty() {
+                        // RooProdPdf stores normalization sets under name "nset" and conditioning
+                        // sets (`Conditional(pdf, obs, depsAreCond=true)`) under "cset" (`WS-07`).
+                        if set_name == "cset" || set_name.starts_with("cset") {
+                            return Err(format!(
+                                "RooProdPdf '{}': factor '{pdf_name}' uses conditional 'cset' ({obs:?}, depsAreCond=true), which is not supported yet (specify normalization set 'nset' / depsAreCond=false instead)",
+                                obj_name(o)
+                            ));
+                        }
+                        if !set_name.is_empty()
+                            && set_name != "nset"
+                            && !set_name.starts_with("nset")
+                        {
+                            return Err(format!(
+                                "RooProdPdf '{}': factor '{pdf_name}' has unrecognized _pdfNSetList set name '{set_name}' (expected 'nset')",
+                                obj_name(o)
+                            ));
+                        }
                         conditional_obs.push((pdf_name.clone(), obs));
                     }
                 }
@@ -1965,24 +2074,58 @@ fn extract_func<'r>(
             Ok(RooFuncDef::RecursiveFraction(items))
         }
         "ProcessNormalization" => {
-            let nominal = o.get_f64("nominalValue_").unwrap_or(1.0);
+            let pname = obj_name(o);
+            let nominal = req_f64(o, "nominalValue_")?;
             let sym_thetas = proxy_list_names(r, o, "thetaList_", aux_consts)?;
             let log_kappas = match o.get("logKappa_") {
                 Some(Value::Doubles(v)) => v.clone(),
-                _ => Vec::new(),
+                None | Some(Value::Null) => Vec::new(),
+                Some(other) => {
+                    return Err(format!(
+                        "ProcessNormalization '{pname}': logKappa_ expected doubles, got {}",
+                        other.kind_name()
+                    ))
+                }
             };
+            if sym_thetas.len() != log_kappas.len() {
+                return Err(format!(
+                    "ProcessNormalization '{pname}': thetaList_ length ({}) != logKappa_ length ({})",
+                    sym_thetas.len(),
+                    log_kappas.len()
+                ));
+            }
             let sym_log_kappas = sym_thetas.into_iter().zip(log_kappas).collect();
 
             let asym_thetas = proxy_list_names(r, o, "asymmThetaList_", aux_consts)?;
             let mut asym_pairs = Vec::new();
-            if let Some(Value::Array(items)) = o.get("logAsymmKappa_") {
-                for p in items {
-                    if let Value::Object(pair) = p {
-                        let lo = pair.get_f64("first").unwrap_or(0.0);
-                        let hi = pair.get_f64("second").unwrap_or(0.0);
+            match o.get("logAsymmKappa_") {
+                Some(Value::Array(items)) => {
+                    for (i, p) in items.iter().enumerate() {
+                        let Value::Object(pair) = p else {
+                            return Err(format!(
+                                "ProcessNormalization '{pname}': logAsymmKappa_[{i}] expected pair object, got {}",
+                                p.kind_name()
+                            ));
+                        };
+                        let lo = req_f64(pair, "first")?;
+                        let hi = req_f64(pair, "second")?;
                         asym_pairs.push((lo, hi));
                     }
                 }
+                None | Some(Value::Null) => {}
+                Some(other) => {
+                    return Err(format!(
+                        "ProcessNormalization '{pname}': logAsymmKappa_ expected array, got {}",
+                        other.kind_name()
+                    ));
+                }
+            }
+            if asym_thetas.len() != asym_pairs.len() {
+                return Err(format!(
+                    "ProcessNormalization '{pname}': asymmThetaList_ length ({}) != logAsymmKappa_ length ({})",
+                    asym_thetas.len(),
+                    asym_pairs.len()
+                ));
             }
             let asym_log_kappas = asym_thetas
                 .into_iter()
@@ -2272,8 +2415,20 @@ fn extract_cms_hist_func(
     o: &Object,
     aux_consts: &mut Vec<(String, f64)>,
 ) -> DecodeResult<RooFuncDef> {
+    let fname = obj_name(o);
     let x_obj = req_proxy_obj(r, o, "x_")?;
     let x = record_arg_name(x_obj, aux_consts);
+
+    // Reject horizontal (mass) morphing cleanly rather than silently reading only one point (`WS-04`).
+    let hmorphs = proxy_list_names(r, o, "hmorphs_", aux_consts)?;
+    let hpoints = extract_f64_vec(o.get("hpoints_"), MAX_MORPH_PARAMS, "CMSHistFunc::hpoints_")?;
+    if !hmorphs.is_empty() || hpoints.len() > 1 {
+        return Err(format!(
+            "CMSHistFunc '{fname}': horizontal morphing is not supported (hmorphs_={hmorphs:?}, hpoints_.len()={})",
+            hpoints.len()
+        ));
+    }
+
     let vmorphs = proxy_list_names(r, o, "vmorphs_", aux_consts)?;
     checked_count_usize(
         vmorphs.len(),
@@ -2302,6 +2457,24 @@ fn extract_cms_hist_func(
                 "CMSHistFunc::storage_[i]",
             )?);
         }
+    }
+
+    // Enforce exact storage layout: `2 * V + 1` templates (or `0` when `V == 0` using `cache_`) (`WS-04`).
+    let expected_storage = vmorphs
+        .len()
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| format!("CMSHistFunc '{fname}': vmorphs_ length overflow"))?;
+    let valid_storage_len = if vmorphs.is_empty() {
+        storage.is_empty() || storage.len() == 1
+    } else {
+        storage.len() == expected_storage
+    };
+    if !valid_storage_len {
+        return Err(format!(
+            "CMSHistFunc '{fname}': storage_ length ({}) != expected 2 * vmorphs_.len() + 1 ({expected_storage})",
+            storage.len()
+        ));
     }
 
     let rebin = o.get_bool("rebin_").unwrap_or(false);
@@ -2341,6 +2514,15 @@ fn extract_cms_hist_func(
     } else {
         cache.values
     };
+    let raw_nbins = raw_nominal.len();
+    for (ti, tpl) in storage.iter().enumerate() {
+        if tpl.len() != raw_nbins {
+            return Err(format!(
+                "CMSHistFunc '{fname}': storage_[{ti}] has {} bins, expected {raw_nbins} to match nominal",
+                tpl.len()
+            ));
+        }
+    }
     let nominal = if use_rebin {
         apply_cms_rebin(&raw_nominal, &cache.bin_widths, &rebin_scheme, &bin_widths)?
     } else {
@@ -2348,32 +2530,36 @@ fn extract_cms_hist_func(
     };
 
     let mut vmorph_templates = Vec::with_capacity(vmorphs.len());
-    for k in 0..vmorphs.len() {
+    for (k, vm) in vmorphs.iter().enumerate() {
         let idx_dn = 2 * k + 1;
         let idx_up = 2 * k + 2;
-        if idx_up < storage.len() {
-            let (dn, up) = if use_rebin {
-                (
-                    apply_cms_rebin(
-                        &storage[idx_dn],
-                        &cache.bin_widths,
-                        &rebin_scheme,
-                        &bin_widths,
-                    )?,
-                    apply_cms_rebin(
-                        &storage[idx_up],
-                        &cache.bin_widths,
-                        &rebin_scheme,
-                        &bin_widths,
-                    )?,
-                )
-            } else {
-                (storage[idx_dn].clone(), storage[idx_up].clone())
-            };
-            vmorph_templates.push((dn, up));
+        let (dn, up) = if use_rebin {
+            (
+                apply_cms_rebin(
+                    &storage[idx_dn],
+                    &cache.bin_widths,
+                    &rebin_scheme,
+                    &bin_widths,
+                )?,
+                apply_cms_rebin(
+                    &storage[idx_up],
+                    &cache.bin_widths,
+                    &rebin_scheme,
+                    &bin_widths,
+                )?,
+            )
         } else {
-            vmorph_templates.push((nominal.clone(), nominal.clone()));
+            (storage[idx_dn].clone(), storage[idx_up].clone())
+        };
+        if dn.len() != nominal.len() || up.len() != nominal.len() {
+            return Err(format!(
+                "CMSHistFunc '{fname}': vmorph '{vm}' template lengths ({}, {}) != nominal bin count ({})",
+                dn.len(),
+                up.len(),
+                nominal.len()
+            ));
         }
+        vmorph_templates.push((dn, up));
     }
 
     Ok(RooFuncDef::CmsHistFunc {
@@ -2741,6 +2927,33 @@ fn extract_store_data<S: ByteSource>(
                 0
             };
 
+            // Cross-check every column, category column, and weight vector against num_entries (`WS-14`).
+            for (oi, col) in columns.iter().enumerate() {
+                if col.len() != num_entries {
+                    return Err(format!(
+                        "RooDataSet {ds_name}: real column '{}' length ({}) != num_entries ({num_entries})",
+                        observables[oi],
+                        col.len()
+                    ));
+                }
+            }
+            for (cn, col) in &cat_columns {
+                if col.len() != num_entries {
+                    return Err(format!(
+                        "RooDataSet {ds_name}: category column '{cn}' length ({}) != num_entries ({num_entries})",
+                        col.len()
+                    ));
+                }
+            }
+            if let Some(ref wv) = weights {
+                if wv.len() != num_entries {
+                    return Err(format!(
+                        "RooDataSet {ds_name}: weight column length ({}) != num_entries ({num_entries})",
+                        wv.len()
+                    ));
+                }
+            }
+
             let sum_weights = if let Some(sw) = store.get_f64("_sumWeight") {
                 sw + store.get_f64("_sumWeightCarry").unwrap_or(0.0)
             } else if let Some(ref wv) = weights {
@@ -2861,6 +3074,32 @@ fn extract_store_data<S: ByteSource>(
                 None
             };
 
+            for (oi, col) in columns.iter().enumerate() {
+                if col.len() != n_entries {
+                    return Err(format!(
+                        "RooDataSet {ds_name}: TTree column '{}' length ({}) != fEntries ({n_entries})",
+                        observables[oi],
+                        col.len()
+                    ));
+                }
+            }
+            for (cn, col) in &cat_columns {
+                if col.len() != n_entries {
+                    return Err(format!(
+                        "RooDataSet {ds_name}: TTree category column '{cn}' length ({}) != fEntries ({n_entries})",
+                        col.len()
+                    ));
+                }
+            }
+            if let Some(ref wv) = weights {
+                if wv.len() != n_entries {
+                    return Err(format!(
+                        "RooDataSet {ds_name}: TTree weight column length ({}) != fEntries ({n_entries})",
+                        wv.len()
+                    ));
+                }
+            }
+
             let sum_weights = match &weights {
                 Some(w) => kahan_sum(w),
                 None => n_entries as f64,
@@ -2899,16 +3138,29 @@ fn extract_store_data<S: ByteSource>(
             let mut total_entries = 0usize;
             let mut total_sum_wgt = 0.0f64;
 
-            for pair_val in pairs {
+            for (pi, pair_val) in pairs.iter().enumerate() {
                 let Value::Object(pair) = pair_val else {
-                    continue;
+                    return Err(format!(
+                        "RooDataSet {ds_name}: RooCompositeDataStore::_dataMap[{pi}] expected pair object, got {}",
+                        pair_val.kind_name()
+                    ));
                 };
-                let cat_idx = pair.get_i64("first").unwrap_or(0) as i32;
-                let Some(comp_val) = pair.get("second") else {
-                    continue;
-                };
-                let Some(comp_store) = r.pointee(comp_val, "RooCompositeDataStore::_dataMap")? else {
-                    continue;
+                let cat_idx_raw = req_i64(pair, "first")?;
+                let cat_idx = i32::try_from(cat_idx_raw).map_err(|_| {
+                    format!(
+                        "RooDataSet {ds_name}: RooCompositeDataStore::_dataMap[{pi}].first ({cat_idx_raw}) out of i32 range"
+                    )
+                })?;
+                let comp_val = pair.get("second").ok_or_else(|| {
+                    format!(
+                        "RooDataSet {ds_name}: RooCompositeDataStore::_dataMap[{pi}] missing second"
+                    )
+                })?;
+                let Some(comp_store) = r.pointee(comp_val, "RooCompositeDataStore::_dataMap")?
+                else {
+                    return Err(format!(
+                        "RooDataSet {ds_name}: RooCompositeDataStore::_dataMap[{pi}] has null sub-store"
+                    ));
                 };
                 let sub = extract_store_data(
                     r,
@@ -2921,12 +3173,21 @@ fn extract_store_data<S: ByteSource>(
                     depth + 1,
                 )?;
                 // Cross-check each sub-store's entry count against its own columns and cap total
-                // merged entries BEFORE allocating/extending (`EXT-06` site 3).
+                // merged entries BEFORE allocating/extending (`EXT-06` site 3, `WS-14`).
                 for (oi, col) in sub.columns.iter().enumerate() {
                     if col.len() != sub.num_entries {
                         return Err(format!(
                             "RooDataSet {ds_name}: RooCompositeDataStore sub-store observable {:?} length {} != num_entries {}",
                             sub.observables.get(oi),
+                            col.len(),
+                            sub.num_entries
+                        ));
+                    }
+                }
+                for (cn, col) in &sub.cat_columns {
+                    if col.len() != sub.num_entries {
+                        return Err(format!(
+                            "RooDataSet {ds_name}: RooCompositeDataStore sub-store category '{cn}' length {} != num_entries {}",
                             col.len(),
                             sub.num_entries
                         ));
@@ -2988,8 +3249,15 @@ fn extract_store_data<S: ByteSource>(
                         merged_cats.push((cname, cvals));
                     }
                 }
-                if let Some(sw) = sub.weights {
-                    merged_wgts.get_or_insert_with(Vec::new).extend(sw);
+                match (&mut merged_wgts, sub.weights) {
+                    (Some(mw), Some(sw)) => mw.extend(sw),
+                    (Some(mw), None) => mw.extend(std::iter::repeat_n(1.0, sub.num_entries)),
+                    (None, Some(sw)) => {
+                        let mut mw = vec![1.0; total_entries];
+                        mw.extend(sw);
+                        merged_wgts = Some(mw);
+                    }
+                    (None, None) => {}
                 }
                 idx_col.extend(std::iter::repeat_n(cat_idx, sub.num_entries));
                 total_entries = next_total;
@@ -2998,6 +3266,31 @@ fn extract_store_data<S: ByteSource>(
             if let Some(cat_name) = idx_cat_name {
                 if !merged_cats.iter().any(|(n, _)| *n == cat_name) {
                     merged_cats.push((cat_name, idx_col));
+                }
+            }
+            for (oi, col) in merged_cols.iter().enumerate() {
+                if col.len() != total_entries {
+                    return Err(format!(
+                        "RooDataSet {ds_name}: RooCompositeDataStore merged column '{}' length ({}) != total_entries ({total_entries})",
+                        merged_obs[oi],
+                        col.len()
+                    ));
+                }
+            }
+            for (cn, col) in &merged_cats {
+                if col.len() != total_entries {
+                    return Err(format!(
+                        "RooDataSet {ds_name}: RooCompositeDataStore merged category '{cn}' length ({}) != total_entries ({total_entries})",
+                        col.len()
+                    ));
+                }
+            }
+            if let Some(ref mw) = merged_wgts {
+                if mw.len() != total_entries {
+                    return Err(format!(
+                        "RooDataSet {ds_name}: RooCompositeDataStore merged weights length ({}) != total_entries ({total_entries})",
+                        mw.len()
+                    ));
                 }
             }
             Ok(RooDataSetDef {
@@ -3508,6 +3801,26 @@ fn record_arg_name(o: &Object, aux_consts: &mut Vec<(String, f64)>) -> String {
         }
     }
     name
+}
+
+fn extract_named_or_str(r: &Reader, o: &Object, field: &str) -> DecodeResult<Option<String>> {
+    match o.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Str(s)) => Ok((!s.is_empty()).then(|| s.clone())),
+        Some(v @ (Value::Pointer(_) | Value::Object(_))) => match r.pointee(v, field)? {
+            Some(obj) => {
+                let s = obj_name(obj);
+                Ok((!s.is_empty()).then(|| s.to_string()))
+            }
+            None => Ok(None),
+        },
+        Some(other) => Err(format!(
+            "{} '{}': unexpected {} for '{field}'",
+            o.class,
+            obj_name(o),
+            other.kind_name()
+        )),
+    }
 }
 
 fn req_proxy_obj<'r>(r: &'r Reader, o: &'r Object, field: &str) -> DecodeResult<&'r Object> {

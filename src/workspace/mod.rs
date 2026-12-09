@@ -30,7 +30,8 @@ pub use graph::{
     RooModelConfigDef, RooPdfDef, RooVarDef, RooWorkspaceGraph,
 };
 pub use streamer::{
-    validate_root_file_header, BoundedFile, MAX_ROOT_HEADER_ALLOC_BYTES,
+    root_header_alloc_cap_bytes, validate_root_file_header, BoundedFile,
+    MAX_DECODED_GRAPH_BUDGET, MAX_ROOT_HEADER_ALLOC_BYTES, ROOT_MAX_OBJECT_BYTES,
 };
 use streamer::{on_deep_stack, Infos, Reader};
 
@@ -83,9 +84,9 @@ pub fn read_rooworkspace_from_file<S: ByteSource + Sync>(
 ) -> Result<RooWorkspaceGraph, String> {
     let file_len = file.source().len();
     let hdr = file.header();
+    let alloc_cap = root_header_alloc_cap_bytes();
     let nbytes_info_i32 = hdr.nbytes_info as i32;
     if nbytes_info_i32 < 0
-        || (hdr.nbytes_info as u64) > MAX_ROOT_HEADER_ALLOC_BYTES
         || (hdr.nbytes_info > 0
             && hdr
                 .seek_info
@@ -95,6 +96,12 @@ pub fn read_rooworkspace_from_file<S: ByteSource + Sync>(
         return Err(format!(
             "corrupted ROOT header: fNbytesInfo ({}) / fSeekInfo ({}) out of bounds for {file_len}-byte file",
             hdr.nbytes_info, hdr.seek_info
+        ));
+    }
+    if (hdr.nbytes_info as u64) > alloc_cap {
+        return Err(format!(
+            "ROOT allocation cap exceeded: fNbytesInfo ({} bytes) exceeds configured {alloc_cap}-byte limit (set HEP_COMBINE_MAX_ROOT_ALLOC_BYTES to increase)",
+            hdr.nbytes_info
         ));
     }
 
@@ -125,9 +132,8 @@ pub fn read_rooworkspace_from_file<S: ByteSource + Sync>(
         ));
     }
     if (key.nbytes as i32) < 0
-        || (key.nbytes as u64) > MAX_ROOT_HEADER_ALLOC_BYTES
         || (key.obj_len as i32) < 0
-        || (key.obj_len as u64) > MAX_ROOT_HEADER_ALLOC_BYTES
+        || (key.obj_len as u64) > ROOT_MAX_OBJECT_BYTES
         || key
             .seek_key
             .checked_add(key.nbytes as u64)
@@ -135,6 +141,12 @@ pub fn read_rooworkspace_from_file<S: ByteSource + Sync>(
     {
         return Err(format!(
             "corrupted ROOT header: key '{target_path}' fNbytes ({}) / fObjlen ({}) out of bounds for {file_len}-byte file",
+            key.nbytes, key.obj_len
+        ));
+    }
+    if (key.nbytes as u64) > alloc_cap || (key.obj_len as u64) > alloc_cap {
+        return Err(format!(
+            "ROOT allocation cap exceeded: key '{target_path}' fNbytes ({}) / fObjlen ({}) exceeds configured {alloc_cap}-byte limit (set HEP_COMBINE_MAX_ROOT_ALLOC_BYTES to increase)",
             key.nbytes, key.obj_len
         ));
     }

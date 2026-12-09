@@ -896,6 +896,7 @@ fn ext39_workspace_compiler_propagates_declared_nbins() {
             data_hists: BTreeMap::new(),
             model_configs: Vec::new(),
             snapshots: BTreeMap::new(),
+            snapshot_categories: BTreeMap::new(),
             named_sets: BTreeMap::new(),
             discrete_params: Vec::new(),
         };
@@ -969,6 +970,7 @@ fn ext39_workspace_compiler_propagates_declared_nbins() {
                 coeffs: vec!["nsig".into(), "nbkg".into()],
                 recursive: false,
                 extended: true,
+                ref_coef_range_name: None,
             },
         );
         g.datasets.insert(

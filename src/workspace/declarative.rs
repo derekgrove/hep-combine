@@ -228,9 +228,26 @@ fn empty_graph(name: String, title: String) -> RooWorkspaceGraph {
         data_hists: BTreeMap::new(),
         model_configs: Vec::new(),
         snapshots: BTreeMap::new(),
+        snapshot_categories: BTreeMap::new(),
         named_sets: BTreeMap::new(),
         discrete_params: Vec::new(),
     }
+}
+
+fn check_allowed_keys(
+    obj: &JsonMap<String, JsonValue>,
+    allowed: &[&str],
+    ctx: &str,
+) -> Result<(), String> {
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!(
+                "{ctx}: unknown key '{key}' (allowed keys: {})",
+                allowed.join(", ")
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn parse_declarative_value(
@@ -280,6 +297,7 @@ fn parse_declarative_value(
         let ws_obj = ws_val
             .as_object()
             .ok_or_else(|| "[workspace] must be a table / object".to_string())?;
+        check_allowed_keys(ws_obj, &["name", "title"], "[workspace]")?;
         let name = opt_string(ws_obj, "name")?
             .or_else(|| opt_string(obj, "name").ok().flatten())
             .unwrap_or_else(|| "w".to_string());
@@ -316,7 +334,7 @@ fn parse_declarative_value(
         let p_obj = item
             .as_object()
             .ok_or_else(|| "[[parameter]] entry must be a table / object".to_string())?;
-        let (var, is_poi) = parse_decl_parameter(p_obj)?;
+        let (var, is_poi) = parse_decl_parameter(p_obj, true)?;
         let pname = var.name.clone();
         if graph.variables.contains_key(&pname) {
             return Err(format!("duplicate parameter/variable '{pname}'"));
@@ -396,8 +414,16 @@ fn parse_declarative_value(
         }
     }
     for item in collect_section_items(obj, "snapshot", "snapshots")? {
-        let (snap_name, snap_vars) = parse_decl_snapshot(item, &graph)?;
-        graph.snapshots.insert(snap_name, snap_vars);
+        let (snap_name, snap_vars, snap_cats) = parse_decl_snapshot(item, &graph)?;
+        if graph.snapshots.contains_key(&snap_name)
+            || graph.snapshot_categories.contains_key(&snap_name)
+        {
+            return Err(format!("duplicate snapshot '{snap_name}'"));
+        }
+        graph.snapshots.insert(snap_name.clone(), snap_vars);
+        if !snap_cats.is_empty() {
+            graph.snapshot_categories.insert(snap_name, snap_cats);
+        }
     }
 
     // 10. ModelConfig (`[model]` or `[[models]]`).
@@ -456,6 +482,14 @@ fn parse_decl_observable(val: &JsonValue) -> Result<RooVarDef, String> {
         .as_object()
         .ok_or_else(|| "[[observable]] entry must be a table / object".to_string())?;
     let name = req_nonempty_string(obj, "name", "[[observable]]")?;
+    check_allowed_keys(
+        obj,
+        &[
+            "name", "title", "min", "max", "bounds", "bins", "nbins", "edges", "value", "initial",
+            "error",
+        ],
+        &format!("observable '{name}'"),
+    )?;
     let title = opt_string(obj, "title")?.unwrap_or_default();
 
     let edges = match obj.get("edges") {
@@ -545,8 +579,33 @@ fn parse_decl_observable(val: &JsonValue) -> Result<RooVarDef, String> {
     })
 }
 
-fn parse_decl_parameter(obj: &JsonMap<String, JsonValue>) -> Result<(RooVarDef, bool), String> {
+fn parse_decl_parameter(
+    obj: &JsonMap<String, JsonValue>,
+    allow_constraint: bool,
+) -> Result<(RooVarDef, bool), String> {
     let name = req_nonempty_string(obj, "name", "[[parameter]]")?;
+    let allowed: &[&str] = if allow_constraint {
+        &[
+            "name",
+            "title",
+            "initial",
+            "value",
+            "const",
+            "constant",
+            "poi",
+            "bounds",
+            "min",
+            "max",
+            "error",
+            "constraint",
+        ]
+    } else {
+        &[
+            "name", "title", "initial", "value", "const", "constant", "poi", "bounds", "min",
+            "max", "error",
+        ]
+    };
+    check_allowed_keys(obj, allowed, &format!("parameter '{name}'"))?;
     let title = opt_string(obj, "title")?.unwrap_or_default();
     let value = match obj.get("initial").or_else(|| obj.get("value")) {
         Some(v) => parse_finite_f64(v, &format!("parameter '{name}'.initial"))?,
@@ -633,6 +692,11 @@ fn parse_decl_constraint(
 
     match kind.as_str() {
         "gauss" | "gaussian" => {
+            check_allowed_keys(
+                obj,
+                &["kind", "global_obs", "pdf_name", "mean", "sigma"],
+                &format!("parameter '{param_name}'.constraint (gauss)"),
+            )?;
             let mean = match obj.get("mean") {
                 Some(v) => parse_finite_f64(v, &format!("constraint({param_name}).mean"))?,
                 None => 0.0,
@@ -667,6 +731,18 @@ fn parse_decl_constraint(
             );
         }
         "bifur_gauss" | "bifurcated_gaussian" => {
+            check_allowed_keys(
+                obj,
+                &[
+                    "kind",
+                    "global_obs",
+                    "pdf_name",
+                    "mean",
+                    "sigma_down",
+                    "sigma_up",
+                ],
+                &format!("parameter '{param_name}'.constraint (bifur_gauss)"),
+            )?;
             let mean = match obj.get("mean") {
                 Some(v) => parse_finite_f64(v, &format!("constraint({param_name}).mean"))?,
                 None => 0.0,
@@ -703,20 +779,25 @@ fn parse_decl_constraint(
             let su_ref = resolve_real_ref(su_val, &format!("{param_name}_sigma_up"), graph)?;
             let span = 10.0 * sd_num.unwrap_or(1.0).max(su_num.unwrap_or(1.0)).max(1.0);
             insert_global_obs(&gobs_name, mean, mean - span, mean + span, graph)?;
+            // Structured BifurGauss with x = nuisance, mean = global_obs so that
+            // (x < mean) <=> (nuisance < global_obs) uses sigma_l = sigma_down and
+            // (x > mean) <=> (nuisance > global_obs) uses sigma_r = sigma_up.
             graph.pdfs.insert(
                 pdf_name.clone(),
-                RooPdfDef::GenericPdf {
-                    formula: "exp(-0.5 * ((@0 - @1) / (@0 < @1 ? @2 : @3))^2)".to_string(),
-                    dependents: vec![
-                        param_name.to_string(),
-                        gobs_name.clone(),
-                        sd_ref,
-                        su_ref,
-                    ],
+                RooPdfDef::BifurGauss {
+                    x: param_name.to_string(),
+                    mean: gobs_name.clone(),
+                    sigma_l: sd_ref,
+                    sigma_r: su_ref,
                 },
             );
         }
         "poisson" => {
+            check_allowed_keys(
+                obj,
+                &["kind", "global_obs", "pdf_name", "n", "scale", "tau"],
+                &format!("parameter '{param_name}'.constraint (poisson)"),
+            )?;
             let n = req_f64_field(obj, "n", &format!("constraint({param_name})"))?;
             if n < 0.0 {
                 return Err(format!(
@@ -725,27 +806,34 @@ fn parse_decl_constraint(
             }
             let max_g = (n * 10.0).max(100.0);
             insert_global_obs(&gobs_name, n, 0.0, max_g, graph)?;
-            if let Some(scale_val) = obj.get("scale").or_else(|| obj.get("tau")) {
+            let mean_ref = if let Some(scale_val) = obj.get("scale").or_else(|| obj.get("tau")) {
                 let scale_ref = resolve_real_ref(scale_val, &format!("{param_name}_scale"), graph)?;
-                graph.pdfs.insert(
-                    pdf_name.clone(),
-                    RooPdfDef::GenericPdf {
-                        formula:
-                            "(@1 > 0 ? exp(@1 * log((@2 * @0) / @1) - ((@2 * @0) - @1)) : exp(-(@2 * @0)))"
-                                .to_string(),
-                        dependents: vec![param_name.to_string(), gobs_name.clone(), scale_ref],
-                    },
+                let mut prod_name = format!("{pdf_name}_mean");
+                let mut suffix = 1usize;
+                while graph.functions.contains_key(&prod_name)
+                    || graph.variables.contains_key(&prod_name)
+                    || graph.pdfs.contains_key(&prod_name)
+                {
+                    prod_name = format!("{pdf_name}_mean_{suffix}");
+                    suffix += 1;
+                }
+                graph.functions.insert(
+                    prod_name.clone(),
+                    RooFuncDef::Product(vec![scale_ref, param_name.to_string()]),
                 );
+                prod_name
             } else {
-                graph.pdfs.insert(
-                    pdf_name.clone(),
-                    RooPdfDef::GenericPdf {
-                        formula: "(@1 > 0 ? exp(@1 * log(@0 / @1) - (@0 - @1)) : exp(-@0))"
-                            .to_string(),
-                        dependents: vec![param_name.to_string(), gobs_name.clone()],
-                    },
-                );
-            }
+                param_name.to_string()
+            };
+            graph.pdfs.insert(
+                pdf_name.clone(),
+                RooPdfDef::Poisson {
+                    x: gobs_name.clone(),
+                    mean: mean_ref,
+                    no_rounding: true,
+                    protect_negative: false,
+                },
+            );
         }
         other => {
             return Err(format!(
@@ -790,6 +878,11 @@ fn parse_decl_category(val: &JsonValue) -> Result<(RooCatDef, bool), String> {
         .as_object()
         .ok_or_else(|| "[[category]] entry must be a table / object".to_string())?;
     let name = req_nonempty_string(obj, "name", "[[category]]")?;
+    check_allowed_keys(
+        obj,
+        &["name", "states", "index", "state", "discrete"],
+        &format!("category '{name}'"),
+    )?;
     let states_val = obj
         .get("states")
         .ok_or_else(|| format!("category '{name}' missing required 'states'"))?;
@@ -810,6 +903,11 @@ fn parse_decl_category(val: &JsonValue) -> Result<(RooCatDef, bool), String> {
                 .map_err(|_| format!("category '{name}': too many states"))?;
             states.push((s.to_string(), idx));
         } else if let Some(st_obj) = item.as_object() {
+            check_allowed_keys(
+                st_obj,
+                &["label", "name", "index"],
+                &format!("category '{name}'.states[{i}]"),
+            )?;
             let label = opt_string(st_obj, "label")?
                 .or_else(|| opt_string(st_obj, "name").ok().flatten())
                 .ok_or_else(|| {
@@ -900,10 +998,25 @@ fn parse_decl_function(
 
     let func = match kind.as_str() {
         "const" | "constant" => {
+            check_allowed_keys(obj, &["name", "kind", "value"], &format!("function '{name}'"))?;
             let v = req_f64_field(obj, "value", &format!("function '{name}'"))?;
             RooFuncDef::Const(v)
         }
         "formula" => {
+            check_allowed_keys(
+                obj,
+                &[
+                    "name",
+                    "kind",
+                    "expr",
+                    "expression",
+                    "formula",
+                    "args",
+                    "dependents",
+                    "vars",
+                ],
+                &format!("formula '{name}'"),
+            )?;
             let raw_expr = opt_string(obj, "expr")?
                 .or_else(|| opt_string(obj, "expression").ok().flatten())
                 .or_else(|| opt_string(obj, "formula").ok().flatten())
@@ -932,6 +1045,11 @@ fn parse_decl_function(
             }
         }
         "product" => {
+            check_allowed_keys(
+                obj,
+                &["name", "kind", "args", "factors"],
+                &format!("product function '{name}'"),
+            )?;
             let v = obj
                 .get("args")
                 .or_else(|| obj.get("factors"))
@@ -943,6 +1061,11 @@ fn parse_decl_function(
             RooFuncDef::Product(factors)
         }
         "addition" | "sum" => {
+            check_allowed_keys(
+                obj,
+                &["name", "kind", "args", "terms", "summands"],
+                &format!("addition function '{name}'"),
+            )?;
             let v = obj
                 .get("args")
                 .or_else(|| obj.get("terms"))
@@ -955,6 +1078,11 @@ fn parse_decl_function(
             RooFuncDef::Addition(terms)
         }
         "linear" | "linear_var" => {
+            check_allowed_keys(
+                obj,
+                &["name", "kind", "var", "x", "slope", "offset"],
+                &format!("linear function '{name}'"),
+            )?;
             let var_v = obj
                 .get("var")
                 .or_else(|| obj.get("x"))
@@ -972,6 +1100,11 @@ fn parse_decl_function(
             }
         }
         "recursive_fraction" => {
+            check_allowed_keys(
+                obj,
+                &["name", "kind", "args", "coeffs"],
+                &format!("recursive_fraction function '{name}'"),
+            )?;
             let v = obj
                 .get("args")
                 .or_else(|| obj.get("coeffs"))
@@ -982,6 +1115,21 @@ fn parse_decl_function(
             RooFuncDef::RecursiveFraction(items)
         }
         "process_norm" | "process_normalization" => {
+            check_allowed_keys(
+                obj,
+                &[
+                    "name",
+                    "kind",
+                    "nominal",
+                    "sym_log_kappas",
+                    "sym_kappas",
+                    "asym_log_kappas",
+                    "asym_kappas",
+                    "other_factors",
+                    "factors",
+                ],
+                &format!("process_norm '{name}'"),
+            )?;
             let nominal = match obj.get("nominal") {
                 Some(v) => parse_finite_f64(v, &format!("process_norm '{name}'.nominal"))?,
                 None => 1.0,
@@ -1007,6 +1155,11 @@ fn parse_decl_function(
             }
         }
         "asym_pow" => {
+            check_allowed_keys(
+                obj,
+                &["name", "kind", "kappa_low", "kappa_high", "theta"],
+                &format!("asym_pow '{name}'"),
+            )?;
             let klo = obj
                 .get("kappa_low")
                 .ok_or_else(|| format!("asym_pow '{name}' missing 'kappa_low'"))?;
@@ -1055,6 +1208,11 @@ fn parse_sym_log_kappas(val: &JsonValue, owner: &str) -> Result<Vec<(String, f64
             )?;
             out.push((p, lk));
         } else if let Some(o) = item.as_object() {
+            check_allowed_keys(
+                o,
+                &["param", "theta", "log_kappa", "kappa"],
+                &format!("process_norm '{owner}'.sym_log_kappas[{i}]"),
+            )?;
             let p = opt_string(o, "param")?
                 .or_else(|| opt_string(o, "theta").ok().flatten())
                 .ok_or_else(|| {
@@ -1116,6 +1274,18 @@ fn parse_asym_log_kappas(
             )?;
             out.push((p, lo, hi));
         } else if let Some(o) = item.as_object() {
+            check_allowed_keys(
+                o,
+                &[
+                    "param",
+                    "theta",
+                    "log_kappa_low",
+                    "log_kappa_high",
+                    "kappa_low",
+                    "kappa_high",
+                ],
+                &format!("process_norm '{owner}'.asym_log_kappas[{i}]"),
+            )?;
             let p = opt_string(o, "param")?
                 .or_else(|| opt_string(o, "theta").ok().flatten())
                 .ok_or_else(|| {
@@ -1163,19 +1333,122 @@ fn parse_decl_pdf(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<(), 
     let kind = req_nonempty_string(obj, "kind", &format!("pdf '{name}'"))?.to_ascii_lowercase();
 
     let pdf = match kind.as_str() {
-        "gaussian" | "gauss" | "normal" => RooPdfDef::Gaussian {
-            x: req_arg_field(obj, &["x"], &name, "x", graph)?,
-            mean: req_arg_field(obj, &["mean", "mu"], &name, "mean", graph)?,
-            sigma: req_arg_field(obj, &["sigma"], &name, "sigma", graph)?,
-        },
-        "crystal_ball" | "cb" => RooPdfDef::CrystalBall {
-            x: req_arg_field(obj, &["x", "m"], &name, "x", graph)?,
-            mean: req_arg_field(obj, &["mean", "mu", "m0"], &name, "mean", graph)?,
-            sigma: req_arg_field(obj, &["sigma"], &name, "sigma", graph)?,
-            alpha: req_arg_field(obj, &["alpha"], &name, "alpha", graph)?,
-            n: req_arg_field(obj, &["n"], &name, "n", graph)?,
-        },
+        "gaussian" | "gauss" | "normal" => {
+            check_allowed_keys(
+                obj,
+                &["name", "kind", "x", "mean", "mu", "sigma"],
+                &format!("gaussian pdf '{name}'"),
+            )?;
+            RooPdfDef::Gaussian {
+                x: req_arg_field(obj, &["x"], &name, "x", graph)?,
+                mean: req_arg_field(obj, &["mean", "mu"], &name, "mean", graph)?,
+                sigma: req_arg_field(obj, &["sigma"], &name, "sigma", graph)?,
+            }
+        }
+        "bifur_gauss" | "bifurcated_gaussian" => {
+            check_allowed_keys(
+                obj,
+                &[
+                    "name",
+                    "kind",
+                    "x",
+                    "mean",
+                    "mu",
+                    "sigma_l",
+                    "sigma_L",
+                    "sigma_down",
+                    "sigma_r",
+                    "sigma_R",
+                    "sigma_up",
+                ],
+                &format!("bifur_gauss pdf '{name}'"),
+            )?;
+            RooPdfDef::BifurGauss {
+                x: req_arg_field(obj, &["x"], &name, "x", graph)?,
+                mean: req_arg_field(obj, &["mean", "mu"], &name, "mean", graph)?,
+                sigma_l: req_arg_field(obj, &["sigma_l", "sigma_L", "sigma_down"], &name, "sigma_l", graph)?,
+                sigma_r: req_arg_field(obj, &["sigma_r", "sigma_R", "sigma_up"], &name, "sigma_r", graph)?,
+            }
+        }
+        "poisson" => {
+            check_allowed_keys(
+                obj,
+                &["name", "kind", "x", "mean", "mu", "rate", "no_rounding", "protect_negative"],
+                &format!("poisson pdf '{name}'"),
+            )?;
+            let no_rounding = match obj.get("no_rounding") {
+                Some(v) => parse_bool(v, &format!("poisson pdf '{name}'.no_rounding"))?,
+                None => false,
+            };
+            let protect_negative = match obj.get("protect_negative") {
+                Some(v) => parse_bool(v, &format!("poisson pdf '{name}'.protect_negative"))?,
+                None => false,
+            };
+            RooPdfDef::Poisson {
+                x: req_arg_field(obj, &["x"], &name, "x", graph)?,
+                mean: req_arg_field(obj, &["mean", "mu", "rate"], &name, "mean", graph)?,
+                no_rounding,
+                protect_negative,
+            }
+        }
+        "gamma" => {
+            check_allowed_keys(
+                obj,
+                &["name", "kind", "x", "gamma", "beta", "mu", "mean"],
+                &format!("gamma pdf '{name}'"),
+            )?;
+            RooPdfDef::Gamma {
+                x: req_arg_field(obj, &["x"], &name, "x", graph)?,
+                gamma: req_arg_field(obj, &["gamma"], &name, "gamma", graph)?,
+                beta: req_arg_field(obj, &["beta"], &name, "beta", graph)?,
+                mu: req_arg_field(obj, &["mu", "mean"], &name, "mu", graph)?,
+            }
+        }
+        "uniform" => {
+            check_allowed_keys(
+                obj,
+                &["name", "kind", "observables", "observable", "x"],
+                &format!("uniform pdf '{name}'"),
+            )?;
+            let observables = if let Some(v) = obj.get("observables") {
+                parse_string_list(v, &format!("uniform pdf '{name}'.observables"))?
+            } else if let Some(v) = obj.get("x") {
+                if let Some(s) = v.as_str() {
+                    vec![s.to_string()]
+                } else {
+                    parse_string_list(v, &format!("uniform pdf '{name}'.x"))?
+                }
+            } else if let Some(s) = opt_string(obj, "observable")? {
+                vec![s]
+            } else {
+                return Err(format!("uniform pdf '{name}' missing 'observables' (or 'x')"));
+            };
+            RooPdfDef::Uniform { observables }
+        }
+        "crystal_ball" | "cb" => {
+            check_allowed_keys(
+                obj,
+                &["name", "kind", "x", "m", "mean", "mu", "m0", "sigma", "alpha", "n"],
+                &format!("crystal_ball pdf '{name}'"),
+            )?;
+            RooPdfDef::CrystalBall {
+                x: req_arg_field(obj, &["x", "m"], &name, "x", graph)?,
+                mean: req_arg_field(obj, &["mean", "mu", "m0"], &name, "mean", graph)?,
+                sigma: req_arg_field(obj, &["sigma"], &name, "sigma", graph)?,
+                alpha: req_arg_field(obj, &["alpha"], &name, "alpha", graph)?,
+                n: req_arg_field(obj, &["n"], &name, "n", graph)?,
+            }
+        }
         "double_crystal_ball" | "dcb" | "double_cb" => {
+            check_allowed_keys(
+                obj,
+                &[
+                    "name", "kind", "x", "m", "mean", "mu", "x0", "m0", "sigma", "sigma_l",
+                    "sigma_L", "width", "sigma_r", "sigma_R", "alpha_l", "alpha_L", "alpha1",
+                    "n_l", "n_L", "n1", "alpha_r", "alpha_R", "alpha2", "n_r", "n_R", "n2",
+                ],
+                &format!("double_crystal_ball pdf '{name}'"),
+            )?;
             let sigma_r = match obj.get("sigma_r").or_else(|| obj.get("sigma_R")) {
                 Some(v) if !v.is_null() => {
                     Some(resolve_real_ref(v, &format!("{name}_sigma_r"), graph)?)
@@ -1193,23 +1466,49 @@ fn parse_decl_pdf(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<(), 
                 n_r: req_arg_field(obj, &["n_r", "n_R", "n2"], &name, "n_r", graph)?,
             }
         }
-        "voigtian" | "voigt" => RooPdfDef::Voigtian {
-            x: req_arg_field(obj, &["x"], &name, "x", graph)?,
-            mean: req_arg_field(obj, &["mean", "mu"], &name, "mean", graph)?,
-            width: req_arg_field(obj, &["width", "gamma"], &name, "width", graph)?,
-            sigma: req_arg_field(obj, &["sigma"], &name, "sigma", graph)?,
-        },
-        "breit_wigner" | "bw" | "cauchy" => RooPdfDef::BreitWigner {
-            x: req_arg_field(obj, &["x"], &name, "x", graph)?,
-            mean: req_arg_field(obj, &["mean", "mu"], &name, "mean", graph)?,
-            width: req_arg_field(obj, &["width", "gamma"], &name, "width", graph)?,
-        },
-        "landau" => RooPdfDef::Landau {
-            x: req_arg_field(obj, &["x"], &name, "x", graph)?,
-            mean: req_arg_field(obj, &["mean", "mu", "mpv"], &name, "mean", graph)?,
-            sigma: req_arg_field(obj, &["sigma"], &name, "sigma", graph)?,
-        },
+        "voigtian" | "voigt" => {
+            check_allowed_keys(
+                obj,
+                &["name", "kind", "x", "mean", "mu", "width", "gamma", "sigma"],
+                &format!("voigtian pdf '{name}'"),
+            )?;
+            RooPdfDef::Voigtian {
+                x: req_arg_field(obj, &["x"], &name, "x", graph)?,
+                mean: req_arg_field(obj, &["mean", "mu"], &name, "mean", graph)?,
+                width: req_arg_field(obj, &["width", "gamma"], &name, "width", graph)?,
+                sigma: req_arg_field(obj, &["sigma"], &name, "sigma", graph)?,
+            }
+        }
+        "breit_wigner" | "bw" | "cauchy" => {
+            check_allowed_keys(
+                obj,
+                &["name", "kind", "x", "mean", "mu", "width", "gamma"],
+                &format!("breit_wigner pdf '{name}'"),
+            )?;
+            RooPdfDef::BreitWigner {
+                x: req_arg_field(obj, &["x"], &name, "x", graph)?,
+                mean: req_arg_field(obj, &["mean", "mu"], &name, "mean", graph)?,
+                width: req_arg_field(obj, &["width", "gamma"], &name, "width", graph)?,
+            }
+        }
+        "landau" => {
+            check_allowed_keys(
+                obj,
+                &["name", "kind", "x", "mean", "mu", "mpv", "sigma"],
+                &format!("landau pdf '{name}'"),
+            )?;
+            RooPdfDef::Landau {
+                x: req_arg_field(obj, &["x"], &name, "x", graph)?,
+                mean: req_arg_field(obj, &["mean", "mu", "mpv"], &name, "mean", graph)?,
+                sigma: req_arg_field(obj, &["sigma"], &name, "sigma", graph)?,
+            }
+        }
         "argus" => {
+            check_allowed_keys(
+                obj,
+                &["name", "kind", "x", "m", "m0", "c", "p"],
+                &format!("argus pdf '{name}'"),
+            )?;
             let p = match obj.get("p") {
                 Some(v) => resolve_real_ref(v, &format!("{name}_p"), graph)?,
                 None => alloc_const_ref(0.5, &format!("{name}_p"), graph),
@@ -1222,6 +1521,11 @@ fn parse_decl_pdf(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<(), 
             }
         }
         "exponential" | "exp" => {
+            check_allowed_keys(
+                obj,
+                &["name", "kind", "x", "lambda", "c", "slope", "negate"],
+                &format!("exponential pdf '{name}'"),
+            )?;
             let negate = match obj.get("negate") {
                 Some(v) => parse_bool(v, &format!("pdf '{name}'.negate"))?,
                 None => false,
@@ -1233,6 +1537,11 @@ fn parse_decl_pdf(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<(), 
             }
         }
         "sum_exp" | "sum_exponential" => {
+            check_allowed_keys(
+                obj,
+                &["name", "kind", "x", "terms"],
+                &format!("sum_exp pdf '{name}'"),
+            )?;
             let x = req_arg_field(obj, &["x"], &name, "x", graph)?;
             let terms_val = obj
                 .get("terms")
@@ -1243,11 +1552,23 @@ fn parse_decl_pdf(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<(), 
             }
             RooPdfDef::SumExp { x, terms }
         }
-        "power_law" | "power" => RooPdfDef::PowerLaw {
-            x: req_arg_field(obj, &["x"], &name, "x", graph)?,
-            exponent: req_arg_field(obj, &["exponent", "c", "alpha"], &name, "exponent", graph)?,
-        },
+        "power_law" | "power" => {
+            check_allowed_keys(
+                obj,
+                &["name", "kind", "x", "exponent", "c", "alpha"],
+                &format!("power_law pdf '{name}'"),
+            )?;
+            RooPdfDef::PowerLaw {
+                x: req_arg_field(obj, &["x"], &name, "x", graph)?,
+                exponent: req_arg_field(obj, &["exponent", "c", "alpha"], &name, "exponent", graph)?,
+            }
+        }
         "laurent" => {
+            check_allowed_keys(
+                obj,
+                &["name", "kind", "x", "terms"],
+                &format!("laurent pdf '{name}'"),
+            )?;
             let x = req_arg_field(obj, &["x"], &name, "x", graph)?;
             let terms_val = obj
                 .get("terms")
@@ -1259,6 +1580,11 @@ fn parse_decl_pdf(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<(), 
             RooPdfDef::Laurent { x, terms }
         }
         "dijet" => {
+            check_allowed_keys(
+                obj,
+                &["name", "kind", "x", "sqrt_s", "params", "coeffs"],
+                &format!("dijet pdf '{name}'"),
+            )?;
             let x = req_arg_field(obj, &["x"], &name, "x", graph)?;
             let sqrt_s = req_f64_field(obj, "sqrt_s", &format!("dijet pdf '{name}'"))?;
             if sqrt_s <= 0.0 {
@@ -1275,6 +1601,21 @@ fn parse_decl_pdf(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<(), 
             RooPdfDef::Dijet { x, sqrt_s, params }
         }
         "bernstein" => {
+            check_allowed_keys(
+                obj,
+                &[
+                    "name",
+                    "kind",
+                    "x",
+                    "coeffs",
+                    "coefficients",
+                    "xmin",
+                    "xmax",
+                    "squared",
+                    "implicit_c0",
+                ],
+                &format!("bernstein pdf '{name}'"),
+            )?;
             let x = req_arg_field(obj, &["x"], &name, "x", graph)?;
             let coeffs_val = obj
                 .get("coeffs")
@@ -1310,6 +1651,11 @@ fn parse_decl_pdf(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<(), 
             }
         }
         "chebychev" | "chebyshev" => {
+            check_allowed_keys(
+                obj,
+                &["name", "kind", "x", "coeffs", "coefficients"],
+                &format!("chebychev pdf '{name}'"),
+            )?;
             let x = req_arg_field(obj, &["x"], &name, "x", graph)?;
             let coeffs_val = obj
                 .get("coeffs")
@@ -1319,6 +1665,11 @@ fn parse_decl_pdf(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<(), 
             RooPdfDef::Chebychev { x, coeffs }
         }
         "polynomial" | "poly" => {
+            check_allowed_keys(
+                obj,
+                &["name", "kind", "x", "coeffs", "coefficients", "lowest_order"],
+                &format!("polynomial pdf '{name}'"),
+            )?;
             let x = req_arg_field(obj, &["x"], &name, "x", graph)?;
             let coeffs_val = obj
                 .get("coeffs")
@@ -1336,6 +1687,21 @@ fn parse_decl_pdf(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<(), 
             }
         }
         "generic" | "generic_pdf" => {
+            check_allowed_keys(
+                obj,
+                &[
+                    "name",
+                    "kind",
+                    "formula",
+                    "expr",
+                    "expression",
+                    "dependents",
+                    "args",
+                    "vars",
+                    "observables",
+                ],
+                &format!("generic pdf '{name}'"),
+            )?;
             let raw_expr = opt_string(obj, "formula")?
                 .or_else(|| opt_string(obj, "expr").ok().flatten())
                 .or_else(|| opt_string(obj, "expression").ok().flatten())
@@ -1349,12 +1715,37 @@ fn parse_decl_pdf(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<(), 
                 None => None,
             };
             let (formula, dependents) = rewrite_named_formula(&name, &raw_expr, explicit_deps)?;
+            if let Some(obs_val) = obj.get("observables") {
+                let obs = parse_string_list(obs_val, &format!("generic pdf '{name}'.observables"))?;
+                for o in obs {
+                    if !dependents.iter().any(|d| d == &o) {
+                        return Err(format!(
+                            "generic pdf '{name}': declared observable '{o}' does not appear in dependents ({dependents:?})"
+                        ));
+                    }
+                }
+            }
             RooPdfDef::GenericPdf {
                 formula,
                 dependents,
             }
         }
         "hist" | "hist_pdf" => {
+            check_allowed_keys(
+                obj,
+                &[
+                    "name",
+                    "kind",
+                    "observables",
+                    "observable",
+                    "x",
+                    "data_hist",
+                    "hist",
+                    "data",
+                    "interpolation_order",
+                ],
+                &format!("hist pdf '{name}'"),
+            )?;
             let observables = if let Some(v) = obj.get("observables") {
                 parse_string_list(v, &format!("hist pdf '{name}'.observables"))?
             } else if let Some(s) = opt_string(obj, "observable")?
@@ -1379,6 +1770,11 @@ fn parse_decl_pdf(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<(), 
             }
         }
         "parametric_shape_bin" | "parametric_shape_bin_pdf" => {
+            check_allowed_keys(
+                obj,
+                &["name", "kind", "pdf", "observable", "x", "bin_edges", "edges"],
+                &format!("parametric_shape_bin pdf '{name}'"),
+            )?;
             let inner = req_nonempty_string(obj, "pdf", &format!("parametric_shape_bin '{name}'"))?;
             let observable = opt_string(obj, "observable")?
                 .or_else(|| opt_string(obj, "x").ok().flatten())
@@ -1395,12 +1791,12 @@ fn parse_decl_pdf(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<(), 
             } else if let Some(var) = graph.variables.get(&observable) {
                 var.bins
                     .as_ref()
-                    .map(RooBinning::edges)
                     .ok_or_else(|| {
                         format!(
                             "parametric_shape_bin '{name}': 'bin_edges' omitted and observable '{observable}' has no binning"
                         )
                     })?
+                    .checked_edges()?
             } else {
                 return Err(format!(
                     "parametric_shape_bin '{name}' missing 'bin_edges' (and unknown observable '{observable}')"
@@ -1413,6 +1809,23 @@ fn parse_decl_pdf(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<(), 
             }
         }
         "add" | "add_pdf" | "sum" => {
+            check_allowed_keys(
+                obj,
+                &[
+                    "name",
+                    "kind",
+                    "pdfs",
+                    "summands",
+                    "coeffs",
+                    "coefficients",
+                    "yields",
+                    "fractions",
+                    "recursive",
+                    "extended",
+                    "ref_coef_range_name",
+                ],
+                &format!("add pdf '{name}'"),
+            )?;
             let pdfs_val = obj
                 .get("pdfs")
                 .or_else(|| obj.get("summands"))
@@ -1443,19 +1856,44 @@ fn parse_decl_pdf(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<(), 
                         || (!recursive && coeffs.len() == pdfs.len())
                 }
             };
+            let ref_coef_range_name = opt_string(obj, "ref_coef_range_name")?
+                .filter(|s| !s.is_empty());
             RooPdfDef::AddPdf {
                 pdfs,
                 coeffs,
                 recursive,
                 extended,
+                ref_coef_range_name,
             }
         }
         "extend" | "extend_pdf" | "extended" => {
+            check_allowed_keys(
+                obj,
+                &["name", "kind", "pdf", "norm", "yield", "n", "range_name"],
+                &format!("extend pdf '{name}'"),
+            )?;
             let inner = req_nonempty_string(obj, "pdf", &format!("extend pdf '{name}'"))?;
             let norm = req_arg_field(obj, &["norm", "yield", "n"], &name, "norm", graph)?;
-            RooPdfDef::ExtendPdf { pdf: inner, norm }
+            let range_name = opt_string(obj, "range_name")?.filter(|s| !s.is_empty());
+            RooPdfDef::ExtendPdf {
+                pdf: inner,
+                norm,
+                range_name,
+            }
         }
         "prod" | "prod_pdf" | "product" => {
+            check_allowed_keys(
+                obj,
+                &[
+                    "name",
+                    "kind",
+                    "pdfs",
+                    "factors",
+                    "conditional_obs",
+                    "conditional_observables",
+                ],
+                &format!("prod pdf '{name}'"),
+            )?;
             let pdfs_val = obj
                 .get("pdfs")
                 .or_else(|| obj.get("factors"))
@@ -1477,6 +1915,19 @@ fn parse_decl_pdf(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<(), 
             }
         }
         "simultaneous" | "simul" => {
+            check_allowed_keys(
+                obj,
+                &[
+                    "name",
+                    "kind",
+                    "index_cat",
+                    "category",
+                    "cat",
+                    "channels",
+                    "channel_pdfs",
+                ],
+                &format!("simultaneous pdf '{name}'"),
+            )?;
             let index_cat = opt_string(obj, "index_cat")?
                 .or_else(|| opt_string(obj, "category").ok().flatten())
                 .or_else(|| opt_string(obj, "cat").ok().flatten())
@@ -1492,6 +1943,24 @@ fn parse_decl_pdf(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<(), 
             }
         }
         "multi_pdf" | "multipdf" => {
+            check_allowed_keys(
+                obj,
+                &[
+                    "name",
+                    "kind",
+                    "cat",
+                    "category",
+                    "index_cat",
+                    "pdfs",
+                    "correction",
+                    "c_factor",
+                    "penalty",
+                    "per_pdf_corrections",
+                    "corrections",
+                    "ndof",
+                ],
+                &format!("multi_pdf '{name}'"),
+            )?;
             let cat = opt_string(obj, "cat")?
                 .or_else(|| opt_string(obj, "category").ok().flatten())
                 .or_else(|| opt_string(obj, "index_cat").ok().flatten())
@@ -1539,6 +2008,29 @@ fn parse_decl_pdf(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<(), 
             }
         }
         "fft_conv" | "fft_conv_pdf" | "roofftconv" => {
+            check_allowed_keys(
+                obj,
+                &[
+                    "name",
+                    "kind",
+                    "x",
+                    "observable",
+                    "pdf1",
+                    "physics",
+                    "pdf2",
+                    "resolution",
+                    "buffer_fraction",
+                    "buf_frac",
+                    "buffer_strategy",
+                    "buf_strat",
+                    "n_bins",
+                    "bins",
+                    "shift1",
+                    "shift2",
+                    "cache_obs",
+                ],
+                &format!("fft_conv pdf '{name}'"),
+            )?;
             let x = req_arg_field(obj, &["x", "observable"], &name, "x", graph)?;
             let pdf1 = opt_string(obj, "pdf1")?
                 .or_else(|| opt_string(obj, "physics").ok().flatten())
@@ -1594,6 +2086,28 @@ fn parse_decl_pdf(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<(), 
             }
         }
         "fast_vertical_interp_hist_2d" | "fast_vertical_interp_hist_pdf_2d" | "morph_hist_2d" => {
+            check_allowed_keys(
+                obj,
+                &[
+                    "name",
+                    "kind",
+                    "x",
+                    "y",
+                    "coefs",
+                    "coeffs",
+                    "funcs",
+                    "pdfs",
+                    "smooth_region",
+                    "smooth_algo",
+                    "conditional",
+                    "x_edges",
+                    "y_edges",
+                    "nominal",
+                    "morph_diffs",
+                    "morph_sums",
+                ],
+                &format!("fast_vertical_interp_hist_2d '{name}'"),
+            )?;
             let x = req_arg_field(obj, &["x"], &name, "x", graph)?;
             let y = req_arg_field(obj, &["y"], &name, "y", graph)?;
             let coefs = match obj.get("coefs").or_else(|| obj.get("coeffs")) {
@@ -1673,6 +2187,24 @@ fn parse_decl_pdf(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<(), 
             }
         }
         "mod_z" | "modz" | "roomodz" | "bwz" | "bwz_redux" => {
+            check_allowed_keys(
+                obj,
+                &[
+                    "name",
+                    "kind",
+                    "x",
+                    "a",
+                    "b",
+                    "c",
+                    "m",
+                    "w",
+                    "bern_coeffs",
+                    "coefficients",
+                    "xmin",
+                    "xmax",
+                ],
+                &format!("mod_z pdf '{name}'"),
+            )?;
             let x = req_arg_field(obj, &["x"], &name, "x", graph)?;
             let a = req_arg_field(obj, &["a"], &name, "a", graph)?;
             let opt_arg = |key: &str, graph: &mut RooWorkspaceGraph| -> Result<Option<String>, String> {
@@ -1715,6 +2247,13 @@ fn parse_decl_pdf(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<(), 
             }
         }
         "sum_two_exp" | "sum_two_exp_pdf" | "roosumtwoexp" => {
+            check_allowed_keys(
+                obj,
+                &[
+                    "name", "kind", "x", "a1", "a2", "f", "frac", "fraction", "m", "offset",
+                ],
+                &format!("sum_two_exp pdf '{name}'"),
+            )?;
             let x = req_arg_field(obj, &["x"], &name, "x", graph)?;
             let a1 = req_arg_field(obj, &["a1"], &name, "a1", graph)?;
             let a2 = req_arg_field(obj, &["a2"], &name, "a2", graph)?;
@@ -1767,6 +2306,11 @@ fn parse_sum_exp_terms(
             let l = resolve_real_ref(&pair[1], &format!("{owner}_l{i}"), graph)?;
             out.push((c, l));
         } else if let Some(o) = item.as_object() {
+            check_allowed_keys(
+                o,
+                &["coeff", "c", "lambda", "slope"],
+                &format!("sum_exp pdf '{owner}'.terms[{i}]"),
+            )?;
             let c_val = o.get("coeff").or_else(|| o.get("c")).ok_or_else(|| {
                 format!("sum_exp pdf '{owner}': terms[{i}] missing 'coeff' / 'c'")
             })?;
@@ -1803,6 +2347,11 @@ fn parse_laurent_terms(
             let p = parse_finite_f64(&pair[1], &format!("laurent '{owner}'.terms[{i}][1]"))?;
             out.push((c, p));
         } else if let Some(o) = item.as_object() {
+            check_allowed_keys(
+                o,
+                &["coeff", "c", "power", "p"],
+                &format!("laurent pdf '{owner}'.terms[{i}]"),
+            )?;
             let c_val = o.get("coeff").or_else(|| o.get("c")).ok_or_else(|| {
                 format!("laurent pdf '{owner}': terms[{i}] missing 'coeff' / 'c'")
             })?;
@@ -1835,6 +2384,11 @@ fn parse_conditional_obs(
         let mut out = Vec::with_capacity(arr.len());
         for (i, item) in arr.iter().enumerate() {
             if let Some(o) = item.as_object() {
+                check_allowed_keys(
+                    o,
+                    &["pdf", "observables", "obs"],
+                    &format!("prod pdf '{owner}'.conditional_obs[{i}]"),
+                )?;
                 let pdf = req_nonempty_string(
                     o,
                     "pdf",
@@ -1912,6 +2466,11 @@ fn parse_channel_pdfs(val: &JsonValue, owner: &str) -> Result<Vec<(String, Strin
                     .to_string();
                 out.push((ch, pdf));
             } else if let Some(o) = item.as_object() {
+                check_allowed_keys(
+                    o,
+                    &["channel", "label", "pdf"],
+                    &format!("simultaneous pdf '{owner}'.channels[{i}]"),
+                )?;
                 let ch = opt_string(o, "channel")?
                     .or_else(|| opt_string(o, "label").ok().flatten())
                     .ok_or_else(|| {
@@ -1954,20 +2513,75 @@ fn parse_decl_dataset(
 
     // Mode 1: External ROOT TTree
     if let Some(root_rel) = opt_string(obj, "root_file")? {
+        check_allowed_keys(
+            obj,
+            &[
+                "name",
+                "root_file",
+                "tree",
+                "branches",
+                "observables",
+                "category_branches",
+                "cat_branches",
+                "weight_branch",
+            ],
+            &format!("dataset '{name}'"),
+        )?;
         return load_root_tree_dataset(&name, &root_rel, obj, base_dir);
     }
 
     // Mode 2: External CSV / TSV file
     if let Some(csv_rel) = opt_string(obj, "csv")? {
+        check_allowed_keys(
+            obj,
+            &[
+                "name",
+                "csv",
+                "delimiter",
+                "columns",
+                "observables",
+                "category_columns",
+                "cat_columns",
+                "weight_column",
+            ],
+            &format!("dataset '{name}'"),
+        )?;
         let delim = parse_delimiter(obj, &csv_rel, ',')?;
         return load_csv_dataset(&name, &csv_rel, delim, obj, base_dir, graph);
     }
     if let Some(tsv_rel) = opt_string(obj, "tsv")? {
+        check_allowed_keys(
+            obj,
+            &[
+                "name",
+                "tsv",
+                "delimiter",
+                "columns",
+                "observables",
+                "category_columns",
+                "cat_columns",
+                "weight_column",
+            ],
+            &format!("dataset '{name}'"),
+        )?;
         let delim = parse_delimiter(obj, &tsv_rel, '\t')?;
         return load_csv_dataset(&name, &tsv_rel, delim, obj, base_dir, graph);
     }
 
-    // Mode 3: Inline rows or columnar columns
+    // Mode 3: Inline rows or columnar columns (PAR-16: require explicit data source).
+    check_allowed_keys(
+        obj,
+        &[
+            "name",
+            "observables",
+            "rows",
+            "columns",
+            "category_columns",
+            "cat_columns",
+            "weights",
+        ],
+        &format!("dataset '{name}'"),
+    )?;
     let (observables, columns) = if let Some(rows_val) = obj.get("rows") {
         let obs_val = obj
             .get("observables")
@@ -1995,7 +2609,9 @@ fn parse_decl_dataset(
         }
         (obs, cols)
     } else {
-        (Vec::new(), Vec::new())
+        return Err(format!(
+            "dataset '{name}': missing data source (one of 'rows', 'columns', 'csv', 'tsv', or 'root_file' is required)"
+        ));
     };
 
     let cat_columns = match obj
@@ -2102,10 +2718,18 @@ fn parse_inline_cat_columns(
                     })?;
                 indices.push(idx);
             } else {
-                indices.push(parse_i32(
+                let idx = parse_i32(
                     item,
                     &format!("dataset '{ds_name}'.category_columns.{cat_name}[{i}]"),
-                )?);
+                )?;
+                if let Some(c) = cat_def {
+                    if !c.states.iter().any(|(_, s_idx)| *s_idx == idx) {
+                        return Err(format!(
+                            "dataset '{ds_name}': category_columns.{cat_name}[{i}] index {idx} does not match any declared state of category '{cat_name}'"
+                        ));
+                    }
+                }
+                indices.push(idx);
             }
         }
         out.push((cat_name.clone(), indices));
@@ -2316,6 +2940,14 @@ fn load_csv_dataset(
                     )
                 })?;
             let val = if let Ok(i) = raw.parse::<i32>() {
+                if let Some(c) = graph.categories.get(cat_name) {
+                    if !c.states.iter().any(|(_, s_idx)| *s_idx == i) {
+                        return Err(format!(
+                            "dataset '{ds_name}': {}:{lineno} category index {i} does not match any declared state of '{cat_name}'",
+                            path.display()
+                        ));
+                    }
+                }
                 i
             } else if let Some(idx) = graph
                 .categories
@@ -2551,6 +3183,26 @@ fn parse_decl_data_hist(
         .as_object()
         .ok_or_else(|| "[[data_hist]] entry must be a table / object".to_string())?;
     let name = req_nonempty_string(obj, "name", "[[data_hist]]")?;
+    check_allowed_keys(
+        obj,
+        &[
+            "name",
+            "observables",
+            "observable",
+            "bin_edges",
+            "edges",
+            "nbins",
+            "bins",
+            "bounds",
+            "min",
+            "max",
+            "counts",
+            "weights",
+            "contents",
+            "sumw2",
+        ],
+        &format!("data_hist '{name}'"),
+    )?;
     let observables = if let Some(v) = obj.get("observables") {
         parse_string_list(v, &format!("data_hist '{name}'.observables"))?
     } else if let Some(s) = opt_string(obj, "observable")? {
@@ -2617,11 +3269,15 @@ fn parse_decl_data_hist(
         let mut inherited = Vec::with_capacity(observables.len());
         for obs in &observables {
             if let Some(v) = graph.variables.get(obs) {
-                let edges = v.bins.as_ref().map(RooBinning::edges).ok_or_else(|| {
-                    format!(
-                        "data_hist '{name}': no edges provided and observable '{obs}' has no binning"
-                    )
-                })?;
+                let edges = v
+                    .bins
+                    .as_ref()
+                    .ok_or_else(|| {
+                        format!(
+                            "data_hist '{name}': no edges provided and observable '{obs}' has no binning"
+                        )
+                    })?
+                    .checked_edges()?;
                 inherited.push(edges);
             } else if let Some(c) = graph.categories.get(obs) {
                 let nb = c.states.len();
@@ -2638,6 +3294,23 @@ fn parse_decl_data_hist(
     let mut expected_bins: usize = 1;
     for (obs, edges) in observables.iter().zip(bin_edges.iter()) {
         validate_strictly_increasing(edges, &format!("data_hist '{name}' edges({obs})"))?;
+        if let Some(v) = graph.variables.get(obs) {
+            if v.min.is_finite()
+                && v.max.is_finite()
+                && v.min > UNBOUNDED_MIN * 0.5
+                && v.max < UNBOUNDED_MAX * 0.5
+            {
+                let tol = 1e-9 * (v.max - v.min).abs().max(1.0);
+                let lo = edges[0];
+                let hi = *edges.last().unwrap_or(&lo);
+                if lo < v.min - tol || hi > v.max + tol {
+                    return Err(format!(
+                        "data_hist '{name}': bin edges [{lo}, {hi}] for observable '{obs}' fall outside declared range [{}, {}]",
+                        v.min, v.max
+                    ));
+                }
+            }
+        }
         let nb = edges.len().saturating_sub(1);
         expected_bins = expected_bins
             .checked_mul(nb)
@@ -2709,44 +3382,89 @@ fn parse_nested_edges(
 fn parse_decl_snapshot(
     val: &JsonValue,
     graph: &RooWorkspaceGraph,
-) -> Result<(String, Vec<RooVarDef>), String> {
+) -> Result<(String, Vec<RooVarDef>, Vec<RooCatDef>), String> {
     let obj = val
         .as_object()
         .ok_or_else(|| "[[snapshot]] entry must be a table / object".to_string())?;
     let name = req_nonempty_string(obj, "name", "[[snapshot]]")?;
+    check_allowed_keys(
+        obj,
+        &["name", "values", "parameters"],
+        &format!("snapshot '{name}'"),
+    )?;
     let vars_val = obj
         .get("values")
         .or_else(|| obj.get("parameters"))
         .ok_or_else(|| format!("snapshot '{name}' missing 'values' / 'parameters'"))?;
     let mut vars = Vec::new();
+    let mut cats = Vec::new();
     if let Some(map) = vars_val.as_object() {
         for (vname, vval) in map {
-            let num = parse_finite_f64(vval, &format!("snapshot '{name}'.{vname}"))?;
-            let mut vdef = graph.variables.get(vname).cloned().unwrap_or(RooVarDef {
-                name: vname.clone(),
-                title: String::new(),
-                value: num,
-                min: UNBOUNDED_MIN,
-                max: UNBOUNDED_MAX,
-                error: 0.0,
-                constant: false,
-                bins: None,
-            });
-            vdef.value = num;
-            vars.push(vdef);
+            if let Some(existing) = graph.variables.get(vname) {
+                let mut vdef = existing.clone();
+                if let Some(vobj) = vval.as_object() {
+                    check_allowed_keys(
+                        vobj,
+                        &["value", "initial", "const", "constant"],
+                        &format!("snapshot '{name}'.{vname}"),
+                    )?;
+                    if let Some(nv) = vobj.get("value").or_else(|| vobj.get("initial")) {
+                        vdef.value = parse_finite_f64(nv, &format!("snapshot '{name}'.{vname}.value"))?;
+                    }
+                    if let Some(cv) = vobj.get("const").or_else(|| vobj.get("constant")) {
+                        vdef.constant = parse_bool(cv, &format!("snapshot '{name}'.{vname}.const"))?;
+                    }
+                } else {
+                    vdef.value = parse_finite_f64(vval, &format!("snapshot '{name}'.{vname}"))?;
+                }
+                vars.push(vdef);
+            } else if let Some(existing_cat) = graph.categories.get(vname) {
+                let mut cdef = existing_cat.clone();
+                let new_idx = if let Some(lbl) = vval.as_str() {
+                    cdef.states
+                        .iter()
+                        .find(|(l, _)| l == lbl)
+                        .map(|(_, idx)| *idx)
+                        .ok_or_else(|| {
+                            format!(
+                                "snapshot '{name}': category '{vname}' unknown state label '{lbl}'"
+                            )
+                        })?
+                } else {
+                    let idx = parse_i32(vval, &format!("snapshot '{name}'.{vname}"))?;
+                    if !cdef.states.iter().any(|(_, s_idx)| *s_idx == idx) {
+                        return Err(format!(
+                            "snapshot '{name}': category '{vname}' index {idx} does not match any declared state"
+                        ));
+                    }
+                    idx
+                };
+                cdef.index = new_idx;
+                cats.push(cdef);
+            } else {
+                return Err(format!(
+                    "snapshot '{name}': references unknown variable or category '{vname}'"
+                ));
+            }
         }
     } else if let Some(arr) = vars_val.as_array() {
         for item in arr {
             let p_obj = item
                 .as_object()
                 .ok_or_else(|| format!("snapshot '{name}' parameter entry must be an object"))?;
-            let (vdef, _) = parse_decl_parameter(p_obj)?;
+            let (vdef, _) = parse_decl_parameter(p_obj, false)?;
+            if !graph.variables.contains_key(&vdef.name) {
+                return Err(format!(
+                    "snapshot '{name}': references unknown variable '{}'",
+                    vdef.name
+                ));
+            }
             vars.push(vdef);
         }
     } else {
         return Err(format!("snapshot '{name}': 'values' must be a table or array"));
     }
-    Ok((name, vars))
+    Ok((name, vars, cats))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2763,6 +3481,20 @@ fn parse_decl_model(
     let obj = val
         .as_object()
         .ok_or_else(|| "[model] must be a table / object".to_string())?;
+    check_allowed_keys(
+        obj,
+        &[
+            "name",
+            "pdf",
+            "data",
+            "observables",
+            "pois",
+            "parameters_of_interest",
+            "nuisances",
+            "global_observables",
+        ],
+        "[model]",
+    )?;
     let name = opt_string(obj, "name")?.unwrap_or_else(|| {
         if idx == 0 {
             "ModelConfig".to_string()
@@ -2879,27 +3611,24 @@ fn parse_hs3_value(
         .as_object()
         .ok_or_else(|| "HS3 document must be a JSON object".to_string())?;
 
-    // 1. Metadata & version check.
-    let (ws_name, ws_title) = if let Some(meta_v) = obj.get("metadata") {
-        let meta = meta_v
-            .as_object()
-            .ok_or_else(|| "HS3 'metadata' must be a JSON object".to_string())?;
-        if let Some(ver_v) = meta.get("hs3_version") {
-            let ver = ver_v
-                .as_str()
-                .ok_or_else(|| "HS3 'metadata.hs3_version' must be a string".to_string())?;
-            if !(ver.starts_with("0.2") || ver.starts_with("0.1")) {
-                return Err(format!(
-                    "unsupported HS3 version '{ver}' (expected '0.2')"
-                ));
-            }
-        }
-        let name = opt_string(meta, "name")?.unwrap_or_else(|| "w".to_string());
-        let title = opt_string(meta, "title")?.unwrap_or_default();
-        (name, title)
-    } else {
-        ("w".to_string(), String::new())
-    };
+    // 1. Metadata & version check (PAR-04: require metadata.hs3_version).
+    let meta = obj
+        .get("metadata")
+        .ok_or_else(|| "HS3 document missing required 'metadata' object (with 'hs3_version')".to_string())?
+        .as_object()
+        .ok_or_else(|| "HS3 'metadata' must be a JSON object".to_string())?;
+    let ver = meta
+        .get("hs3_version")
+        .ok_or_else(|| "HS3 document missing required 'metadata.hs3_version' field".to_string())?
+        .as_str()
+        .ok_or_else(|| "HS3 'metadata.hs3_version' must be a string".to_string())?;
+    if !(ver.starts_with("0.2") || ver.starts_with("0.1")) {
+        return Err(format!(
+            "unsupported HS3 version '{ver}' (expected '0.2')"
+        ));
+    }
+    let ws_name = opt_string(meta, "name")?.unwrap_or_else(|| "w".to_string());
+    let ws_title = opt_string(meta, "title")?.unwrap_or_default();
 
     let mut graph = empty_graph(ws_name, ws_title);
     let misc_obj = obj.get("misc").and_then(JsonValue::as_object);
@@ -2960,7 +3689,7 @@ fn parse_hs3_value(
                         hi: bhi,
                     })
                 } else {
-                    None
+                    opt_string(ax, "unsupported_binning")?.map(RooBinning::Unsupported)
                 };
                 if !domain_bounds.contains_key(&aname) {
                     domain_order.push(aname.clone());
@@ -3029,12 +3758,21 @@ fn parse_hs3_value(
                     &format!("HS3 parameter_points[{i}].parameters[{pi}]"),
                 )?;
                 if is_primary {
+                    if graph.variables.contains_key(&vdef.name) {
+                        return Err(format!(
+                            "HS3 parameter_points[{i}] ('{pp_name}'): duplicate parameter '{}'",
+                            vdef.name
+                        ));
+                    }
                     graph.variables.insert(vdef.name.clone(), vdef);
                 } else {
                     snap_vars.push(vdef);
                 }
             }
             if !is_primary {
+                if graph.snapshots.contains_key(&pp_name) {
+                    return Err(format!("HS3: duplicate snapshot '{pp_name}'"));
+                }
                 graph.snapshots.insert(pp_name, snap_vars);
             }
         }
@@ -3084,11 +3822,14 @@ fn parse_hs3_value(
             .ok_or_else(|| "HS3 'categories' must be an array".to_string())?;
         for c_val in arr {
             let (cat, _) = parse_decl_category(c_val)?;
+            if graph.categories.contains_key(&cat.name) {
+                return Err(format!("HS3: duplicate category '{}'", cat.name));
+            }
             graph.categories.insert(cat.name.clone(), cat);
         }
     }
 
-    // 5. Named sets & discrete_params from `misc`.
+    // 5. Named sets, discrete_params, & snapshot_categories from `misc`.
     if let Some(m) = misc_obj {
         if let Some(ns_v) = m.get("named_sets") {
             let ns_obj = ns_v
@@ -3103,6 +3844,24 @@ fn parse_hs3_value(
         if let Some(dp_v) = m.get("discrete_params") {
             for p in parse_string_list(dp_v, "HS3 misc.discrete_params")? {
                 push_unique(&mut graph.discrete_params, p);
+            }
+        }
+        if let Some(sc_v) = m.get("snapshot_categories") {
+            let sc_obj = sc_v
+                .as_object()
+                .ok_or_else(|| "HS3 misc.snapshot_categories must be an object".to_string())?;
+            for (snap_name, cats_arr_v) in sc_obj {
+                let cats_arr = cats_arr_v.as_array().ok_or_else(|| {
+                    format!("HS3 misc.snapshot_categories.{snap_name} must be an array")
+                })?;
+                let mut cats_vec = Vec::with_capacity(cats_arr.len());
+                for c_val in cats_arr {
+                    let (cat, _) = parse_decl_category(c_val)?;
+                    cats_vec.push(cat);
+                }
+                graph
+                    .snapshot_categories
+                    .insert(snap_name.clone(), cats_vec);
             }
         }
     }
@@ -3136,6 +3895,10 @@ fn parse_hs3_value(
             parse_hs3_distribution(dist_val, !has_misc_discrete, &mut graph)?;
         }
     }
+
+    // Canonicalize single-use synthetic `__hs3_neg_*` negation formulas emitted by
+    // `export_hs3_json` for `Exponential { negate: false }` back to `negate: false`.
+    unwrap_hs3_neg_exponential_helpers(&mut graph);
 
     // 9. Likelihoods & Analyses -> ModelConfigs.
     struct Hs3Likelihood {
@@ -3367,6 +4130,8 @@ fn parse_hs3_param(
             lo: blo,
             hi: bhi,
         })
+    } else if let Some(ub) = opt_string(obj, "unsupported_binning")? {
+        Some(RooBinning::Unsupported(ub))
     } else {
         dom.and_then(|(_, _, b)| b.clone())
     };
@@ -3388,6 +4153,9 @@ fn parse_hs3_function(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<
         .as_object()
         .ok_or_else(|| "HS3 function entry must be an object".to_string())?;
     let name = req_nonempty_string(obj, "name", "HS3 function")?;
+    if graph.functions.contains_key(&name) || graph.variables.contains_key(&name) {
+        return Err(format!("HS3: duplicate function/variable '{name}'"));
+    }
     let ftype = req_nonempty_string(obj, "type", &format!("HS3 function '{name}'"))?
         .to_ascii_lowercase();
 
@@ -3473,6 +4241,206 @@ fn parse_hs3_function(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<
             kappa_high: req_arg_field(obj, &["kappa_high"], &name, "kappa_high", graph)?,
             theta: req_arg_field(obj, &["theta"], &name, "theta", graph)?,
         },
+        "spline_1d" => {
+            let x = req_arg_field(obj, &["x"], &name, "x", graph)?;
+            let xs = parse_f64_list(
+                obj.get("xs")
+                    .ok_or_else(|| format!("HS3 spline_1d '{name}' missing 'xs'"))?,
+                &format!("HS3 spline_1d '{name}'.xs"),
+            )?;
+            let ys = parse_f64_list(
+                obj.get("ys")
+                    .ok_or_else(|| format!("HS3 spline_1d '{name}' missing 'ys'"))?,
+                &format!("HS3 spline_1d '{name}'.ys"),
+            )?;
+            let interp_type = opt_string(obj, "interp_type")?.unwrap_or_default();
+            RooFuncDef::Spline1D {
+                x,
+                xs,
+                ys,
+                interp_type,
+            }
+        }
+        "hist_func" => {
+            let observables = if let Some(ov) = obj.get("observables") {
+                parse_string_list(ov, &format!("HS3 hist_func '{name}'.observables"))?
+            } else if let Some(x) = opt_string(obj, "x")? {
+                vec![x]
+            } else {
+                return Err(format!("HS3 hist_func '{name}' missing 'observables'"));
+            };
+            let data_hist = opt_string(obj, "data_hist")?
+                .or_else(|| opt_string(obj, "data").ok().flatten())
+                .ok_or_else(|| format!("HS3 hist_func '{name}' missing 'data_hist'"))?;
+            let interpolation_order = match obj.get("interpolation_order") {
+                Some(v) => parse_i32(v, &format!("HS3 hist_func '{name}'.interpolation_order"))?,
+                None => 0,
+            };
+            let cdf_boundaries = match obj.get("cdf_boundaries") {
+                Some(v) => parse_bool(v, &format!("HS3 hist_func '{name}'.cdf_boundaries"))?,
+                None => false,
+            };
+            RooFuncDef::HistFunc {
+                observables,
+                data_hist,
+                interpolation_order,
+                cdf_boundaries,
+            }
+        }
+        "cms_hist_func" => {
+            let x = req_arg_field(obj, &["x"], &name, "x", graph)?;
+            let bin_edges = parse_f64_list(
+                obj.get("bin_edges")
+                    .ok_or_else(|| format!("HS3 cms_hist_func '{name}' missing 'bin_edges'"))?,
+                &format!("HS3 cms_hist_func '{name}'.bin_edges"),
+            )?;
+            let bin_widths = match obj.get("bin_widths") {
+                Some(v) => parse_f64_list(v, &format!("HS3 cms_hist_func '{name}'.bin_widths"))?,
+                None => bin_edges.windows(2).map(|w| w[1] - w[0]).collect(),
+            };
+            let nominal = parse_f64_list(
+                obj.get("nominal")
+                    .ok_or_else(|| format!("HS3 cms_hist_func '{name}' missing 'nominal'"))?,
+                &format!("HS3 cms_hist_func '{name}'.nominal"),
+            )?;
+            let bin_errors = match obj.get("bin_errors") {
+                Some(v) => parse_f64_list(v, &format!("HS3 cms_hist_func '{name}'.bin_errors"))?,
+                None => vec![0.0; nominal.len()],
+            };
+            let vmorphs = match obj.get("vmorphs") {
+                Some(v) => parse_string_list(v, &format!("HS3 cms_hist_func '{name}'.vmorphs"))?,
+                None => Vec::new(),
+            };
+            let vmorph_templates = match obj.get("vmorph_templates") {
+                Some(JsonValue::Array(pairs)) => {
+                    let mut out = Vec::with_capacity(pairs.len());
+                    for (i, item) in pairs.iter().enumerate() {
+                        let pair = item.as_array().ok_or_else(|| {
+                            format!("HS3 cms_hist_func '{name}'.vmorph_templates[{i}] must be [down, up]")
+                        })?;
+                        if pair.len() != 2 {
+                            return Err(format!(
+                                "HS3 cms_hist_func '{name}'.vmorph_templates[{i}] must have length 2"
+                            ));
+                        }
+                        let down = parse_f64_list(
+                            &pair[0],
+                            &format!("HS3 cms_hist_func '{name}'.vmorph_templates[{i}][0]"),
+                        )?;
+                        let up = parse_f64_list(
+                            &pair[1],
+                            &format!("HS3 cms_hist_func '{name}'.vmorph_templates[{i}][1]"),
+                        )?;
+                        out.push((down, up));
+                    }
+                    out
+                }
+                None => Vec::new(),
+                _ => {
+                    return Err(format!(
+                        "HS3 cms_hist_func '{name}'.vmorph_templates must be an array"
+                    ))
+                }
+            };
+            let vtype = match obj.get("vtype") {
+                Some(v) => parse_i32(v, &format!("HS3 cms_hist_func '{name}'.vtype"))?,
+                None => 0,
+            };
+            let vsmooth_par = match obj.get("vsmooth_par") {
+                Some(v) => parse_finite_f64(v, &format!("HS3 cms_hist_func '{name}'.vsmooth_par"))?,
+                None => 1.0,
+            };
+            let divide_by_width = match obj.get("divide_by_width") {
+                Some(v) => parse_bool(v, &format!("HS3 cms_hist_func '{name}'.divide_by_width"))?,
+                None => false,
+            };
+            RooFuncDef::CmsHistFunc {
+                x,
+                bin_edges,
+                bin_widths,
+                nominal,
+                bin_errors,
+                vmorphs,
+                vmorph_templates,
+                vtype,
+                vsmooth_par,
+                divide_by_width,
+            }
+        }
+        "cms_hist_func_wrapper" => {
+            let x = req_arg_field(obj, &["x"], &name, "x", graph)?;
+            let func = req_nonempty_string(obj, "func", &format!("HS3 cms_hist_func_wrapper '{name}'"))?;
+            let err = req_nonempty_string(obj, "err", &format!("HS3 cms_hist_func_wrapper '{name}'"))?;
+            let idx = parse_usize(
+                obj.get("idx")
+                    .ok_or_else(|| format!("HS3 cms_hist_func_wrapper '{name}' missing 'idx'"))?,
+                &format!("HS3 cms_hist_func_wrapper '{name}'.idx"),
+            )?;
+            RooFuncDef::CmsHistFuncWrapper { x, func, err, idx }
+        }
+        "cms_hist_error_propagator" => {
+            let x = req_arg_field(obj, &["x"], &name, "x", graph)?;
+            let funcs = parse_string_list(
+                obj.get("funcs").ok_or_else(|| {
+                    format!("HS3 cms_hist_error_propagator '{name}' missing 'funcs'")
+                })?,
+                &format!("HS3 cms_hist_error_propagator '{name}'.funcs"),
+            )?;
+            let coeffs = parse_string_list(
+                obj.get("coeffs").ok_or_else(|| {
+                    format!("HS3 cms_hist_error_propagator '{name}' missing 'coeffs'")
+                })?,
+                &format!("HS3 cms_hist_error_propagator '{name}'.coeffs"),
+            )?;
+            let binpars = match obj.get("binpars") {
+                Some(v) => {
+                    parse_string_list(v, &format!("HS3 cms_hist_error_propagator '{name}'.binpars"))?
+                }
+                None => Vec::new(),
+            };
+            let bintypes = match obj.get("bintypes") {
+                Some(JsonValue::Array(rows)) => {
+                    let mut out = Vec::with_capacity(rows.len());
+                    for (ri, r) in rows.iter().enumerate() {
+                        let arr = r.as_array().ok_or_else(|| {
+                            format!(
+                                "HS3 cms_hist_error_propagator '{name}'.bintypes[{ri}] must be an array"
+                            )
+                        })?;
+                        let mut row = Vec::with_capacity(arr.len());
+                        for (ci, item) in arr.iter().enumerate() {
+                            let u = parse_usize(
+                                item,
+                                &format!(
+                                    "HS3 cms_hist_error_propagator '{name}'.bintypes[{ri}][{ci}]"
+                                ),
+                            )?;
+                            let b = u32::try_from(u).map_err(|_| {
+                                format!(
+                                    "HS3 cms_hist_error_propagator '{name}'.bintypes[{ri}][{ci}]={u} out of u32 range"
+                                )
+                            })?;
+                            row.push(b);
+                        }
+                        out.push(row);
+                    }
+                    out
+                }
+                None => Vec::new(),
+                _ => {
+                    return Err(format!(
+                        "HS3 cms_hist_error_propagator '{name}'.bintypes must be an array"
+                    ))
+                }
+            };
+            RooFuncDef::CmsHistErrorPropagator {
+                x,
+                funcs,
+                coeffs,
+                binpars,
+                bintypes,
+            }
+        }
         "unsupported" => {
             let class_name = req_nonempty_string(
                 obj,
@@ -3508,11 +4476,14 @@ fn parse_hs3_distribution(
         .as_object()
         .ok_or_else(|| "HS3 distribution entry must be an object".to_string())?;
     let name = req_nonempty_string(obj, "name", "HS3 distribution")?;
+    if graph.pdfs.contains_key(&name) {
+        return Err(format!("HS3: duplicate distribution '{name}'"));
+    }
     let dtype = req_nonempty_string(obj, "type", &format!("HS3 distribution '{name}'"))?
         .to_ascii_lowercase();
 
     let pdf = match dtype.as_str() {
-        "gaussian_dist" => RooPdfDef::Gaussian {
+        "gaussian_dist" | "normal_dist" => RooPdfDef::Gaussian {
             x: req_arg_field(obj, &["x"], &name, "x", graph)?,
             mean: req_arg_field(obj, &["mean", "mu"], &name, "mean", graph)?,
             sigma: req_arg_field(obj, &["sigma"], &name, "sigma", graph)?,
@@ -3524,7 +4495,9 @@ fn parse_hs3_distribution(
             alpha: req_arg_field(obj, &["alpha"], &name, "alpha", graph)?,
             n: req_arg_field(obj, &["n"], &name, "n", graph)?,
         },
-        "double_crystalball_dist" | "crystalball_double_sided_dist" => {
+        "double_crystalball_dist"
+        | "crystalball_double_sided_dist"
+        | "crystalball_doublesided_dist" => {
             let sigma_r = match obj.get("sigma_r").or_else(|| obj.get("sigma_R")) {
                 Some(v) if !v.is_null() => {
                     Some(resolve_real_ref(v, &format!("{name}_sigma_r"), graph)?)
@@ -3589,9 +4562,10 @@ fn parse_hs3_distribution(
             }
         }
         "exponential_dist" => {
+            // PAR-02: HS3 v0.2 & ROOT HS3 define exponential_dist as exp(-c * x).
             let negate = match obj.get("negate") {
                 Some(v) => parse_bool(v, &format!("HS3 exponential_dist '{name}'.negate"))?,
-                None => false,
+                None => true,
             };
             RooPdfDef::Exponential {
                 x: req_arg_field(obj, &["x"], &name, "x", graph)?,
@@ -3794,17 +4768,25 @@ fn parse_hs3_distribution(
                 Some(v) => parse_bool(v, &format!("HS3 sum_dist '{name}'.extended"))?,
                 None => coeffs.is_empty() || (!recursive && coeffs.len() == pdfs.len()),
             };
+            let ref_coef_range_name = opt_string(obj, "ref_coef_range_name")?
+                .filter(|s| !s.is_empty());
             RooPdfDef::AddPdf {
                 pdfs,
                 coeffs,
                 recursive,
                 extended,
+                ref_coef_range_name,
             }
         }
         "extended_dist" | "extend_dist" => {
             let inner = req_nonempty_string(obj, "pdf", &format!("HS3 extended_dist '{name}'"))?;
             let norm = req_arg_field(obj, &["norm", "yield", "n"], &name, "norm", graph)?;
-            RooPdfDef::ExtendPdf { pdf: inner, norm }
+            let range_name = opt_string(obj, "range_name")?.filter(|s| !s.is_empty());
+            RooPdfDef::ExtendPdf {
+                pdf: inner,
+                norm,
+                range_name,
+            }
         }
         "product_dist" => {
             let fv = obj
@@ -4091,6 +5073,142 @@ fn parse_hs3_distribution(
                 offset,
             }
         }
+        "bifur_gauss_dist" | "bifurkated_gaussian_dist" | "bifurcated_gaussian_dist" => {
+            RooPdfDef::BifurGauss {
+                x: req_arg_field(obj, &["x"], &name, "x", graph)?,
+                mean: req_arg_field(obj, &["mean", "mu"], &name, "mean", graph)?,
+                sigma_l: req_arg_field(
+                    obj,
+                    &["sigma_l", "sigma_L", "sigmaL"],
+                    &name,
+                    "sigma_l",
+                    graph,
+                )?,
+                sigma_r: req_arg_field(
+                    obj,
+                    &["sigma_r", "sigma_R", "sigmaR"],
+                    &name,
+                    "sigma_r",
+                    graph,
+                )?,
+            }
+        }
+        "uniform_dist" => {
+            let observables = if let Some(v) = obj.get("observables") {
+                parse_string_list(v, &format!("HS3 uniform_dist '{name}'.observables"))?
+            } else if let Some(v) = obj.get("x") {
+                if let Some(s) = v.as_str() {
+                    vec![s.to_string()]
+                } else {
+                    parse_string_list(v, &format!("HS3 uniform_dist '{name}'.x"))?
+                }
+            } else if let Some(s) = opt_string(obj, "observable")? {
+                vec![s]
+            } else {
+                return Err(format!(
+                    "HS3 uniform_dist '{name}' missing 'observables' (or 'x')"
+                ));
+            };
+            RooPdfDef::Uniform { observables }
+        }
+        "gamma_dist" => RooPdfDef::Gamma {
+            x: req_arg_field(obj, &["x"], &name, "x", graph)?,
+            gamma: req_arg_field(obj, &["gamma"], &name, "gamma", graph)?,
+            beta: req_arg_field(obj, &["beta"], &name, "beta", graph)?,
+            mu: req_arg_field(obj, &["mu", "mean"], &name, "mu", graph)?,
+        },
+        "poisson_dist" => {
+            let no_rounding = match obj.get("no_rounding") {
+                Some(v) => parse_bool(v, &format!("HS3 poisson_dist '{name}'.no_rounding"))?,
+                None => false,
+            };
+            let protect_negative = match obj.get("protect_negative") {
+                Some(v) => parse_bool(v, &format!("HS3 poisson_dist '{name}'.protect_negative"))?,
+                None => false,
+            };
+            RooPdfDef::Poisson {
+                x: req_arg_field(obj, &["x", "k", "n"], &name, "x", graph)?,
+                mean: req_arg_field(obj, &["mean", "rate", "lambda", "mu"], &name, "mean", graph)?,
+                no_rounding,
+                protect_negative,
+            }
+        }
+        "parametric_hist_dist" => {
+            let x = req_arg_field(obj, &["x"], &name, "x", graph)?;
+            let pv = obj
+                .get("pars")
+                .ok_or_else(|| format!("HS3 parametric_hist_dist '{name}' missing 'pars'"))?;
+            let pars = resolve_real_ref_list(pv, &format!("{name}_par"), graph)?;
+            let bin_edges = match obj.get("bin_edges").or_else(|| obj.get("edges")) {
+                Some(v) => parse_f64_list(v, &format!("HS3 parametric_hist_dist '{name}'.bin_edges"))?,
+                None => Vec::new(),
+            };
+            let morph_coeffs = match obj.get("morph_coeffs") {
+                Some(v) => resolve_real_ref_list(v, &format!("{name}_mc"), graph)?,
+                None => Vec::new(),
+            };
+            let smooth_region = match obj.get("smooth_region") {
+                Some(v) => parse_finite_f64(
+                    v,
+                    &format!("HS3 parametric_hist_dist '{name}'.smooth_region"),
+                )?,
+                None => 1.0,
+            };
+            let parse_nested = |key: &str| -> Result<Vec<Vec<f64>>, String> {
+                match obj.get(key) {
+                    Some(JsonValue::Array(rows)) => {
+                        let mut out = Vec::with_capacity(rows.len());
+                        for (i, row) in rows.iter().enumerate() {
+                            out.push(parse_f64_list(
+                                row,
+                                &format!("HS3 parametric_hist_dist '{name}'.{key}[{i}]"),
+                            )?);
+                        }
+                        Ok(out)
+                    }
+                    None => Ok(Vec::new()),
+                    _ => Err(format!(
+                        "HS3 parametric_hist_dist '{name}'.{key} must be an array of float arrays"
+                    )),
+                }
+            };
+            let morph_diffs = parse_nested("morph_diffs")?;
+            let morph_sums = parse_nested("morph_sums")?;
+            RooPdfDef::ParametricHist {
+                x,
+                pars,
+                bin_edges,
+                morph_coeffs,
+                smooth_region,
+                morph_diffs,
+                morph_sums,
+            }
+        }
+        "real_sum_dist" => {
+            let fv = obj
+                .get("funcs")
+                .or_else(|| obj.get("samples"))
+                .ok_or_else(|| format!("HS3 real_sum_dist '{name}' missing 'funcs'"))?;
+            let funcs = parse_string_list(fv, &format!("HS3 real_sum_dist '{name}'.funcs"))?;
+            let coeffs = match obj.get("coeffs").or_else(|| obj.get("coefficients")) {
+                Some(v) => resolve_real_ref_list(v, &format!("{name}_c"), graph)?,
+                None => Vec::new(),
+            };
+            let extended = match obj.get("extended") {
+                Some(v) => parse_bool(v, &format!("HS3 real_sum_dist '{name}'.extended"))?,
+                None => false,
+            };
+            let do_floor = match obj.get("do_floor") {
+                Some(v) => parse_bool(v, &format!("HS3 real_sum_dist '{name}'.do_floor"))?,
+                None => false,
+            };
+            RooPdfDef::RealSumPdf {
+                funcs,
+                coeffs,
+                extended,
+                do_floor,
+            }
+        }
         "unsupported_dist" => {
             let class_name = req_nonempty_string(
                 obj,
@@ -4131,11 +5249,23 @@ fn parse_hs3_data(
 
     match dtype.as_str() {
         "unbinned" => {
-            if opt_string(obj, "root_file")?.is_some()
-                || opt_string(obj, "csv")?.is_some()
-                || opt_string(obj, "tsv")?.is_some()
-            {
-                let ds = parse_decl_dataset(val, base_dir, graph)?;
+            if graph.datasets.contains_key(&name) {
+                return Err(format!("HS3: duplicate dataset '{name}'"));
+            }
+            if let Some(root_rel) = opt_string(obj, "root_file")? {
+                let ds = load_root_tree_dataset(&name, &root_rel, obj, base_dir)?;
+                graph.datasets.insert(ds.name.clone(), ds);
+                return Ok(());
+            }
+            if let Some(csv_rel) = opt_string(obj, "csv")? {
+                let delim = parse_delimiter(obj, &csv_rel, ',')?;
+                let ds = load_csv_dataset(&name, &csv_rel, delim, obj, base_dir, graph)?;
+                graph.datasets.insert(ds.name.clone(), ds);
+                return Ok(());
+            }
+            if let Some(tsv_rel) = opt_string(obj, "tsv")? {
+                let delim = parse_delimiter(obj, &tsv_rel, '\t')?;
+                let ds = load_csv_dataset(&name, &tsv_rel, delim, obj, base_dir, graph)?;
                 graph.datasets.insert(ds.name.clone(), ds);
                 return Ok(());
             }
@@ -4221,6 +5351,9 @@ fn parse_hs3_data(
             graph.datasets.insert(name, ds);
         }
         "binned" => {
+            if graph.data_hists.contains_key(&name) {
+                return Err(format!("HS3: duplicate data_hist '{name}'"));
+            }
             let dh = parse_hs3_binned_object(&name, obj)?;
             // Ensure binned data axes exist as variables/categories if not already declared.
             for (obs, edges) in dh.observables.iter().zip(dh.bin_edges.iter()) {
@@ -4247,6 +5380,9 @@ fn parse_hs3_data(
             graph.data_hists.insert(name, dh);
         }
         "point" => {
+            if graph.datasets.contains_key(&name) {
+                return Err(format!("HS3: duplicate dataset '{name}'"));
+            }
             let (observables, values) = if let Some(val_v) = obj.get("value") {
                 let x = parse_finite_f64(val_v, &format!("HS3 point data '{name}'.value"))?;
                 let obs_name = if let Some(av) = obj.get("axes") {
@@ -4429,6 +5565,253 @@ fn parse_hs3_axis_names(val: &JsonValue, ctx: &str) -> Result<Vec<String>, Strin
     Ok(out)
 }
 
+/// Canonicalize single-use synthetic `__hs3_neg_*` negation formulas emitted by `export_hs3_json`
+/// for `RooPdfDef::Exponential { negate: false }` back into `negate: false` so HS3 round-trips
+/// preserve exact graph structure while keeping exported JSON 100% standard `exp(-c * x)`.
+fn unwrap_hs3_neg_exponential_helpers(graph: &mut RooWorkspaceGraph) {
+    let mut candidates: Vec<(String, String, String)> = Vec::new();
+    for (pname, pdef) in &graph.pdfs {
+        if let RooPdfDef::Exponential {
+            lambda,
+            negate: true,
+            ..
+        } = pdef
+        {
+            if lambda.starts_with("__hs3_neg_") {
+                if let Some(RooFuncDef::Formula {
+                    expression,
+                    dependents,
+                }) = graph.functions.get(lambda)
+                {
+                    if expression.trim() == "-@0" && dependents.len() == 1 {
+                        candidates.push((pname.clone(), lambda.clone(), dependents[0].clone()));
+                    }
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+
+    // Count references to each helper across the graph to make sure it is strictly single-use.
+    let is_referenced_elsewhere = |helper: &str, owner_pdf: &str, graph: &RooWorkspaceGraph| -> bool {
+        if graph.variables.contains_key(helper) {
+            return true;
+        }
+        for (fname, fdef) in &graph.functions {
+            if fname == helper {
+                continue;
+            }
+            let refs = match fdef {
+                RooFuncDef::Const(_) | RooFuncDef::Unsupported { .. } => false,
+                RooFuncDef::Formula { dependents, .. }
+                | RooFuncDef::Product(dependents)
+                | RooFuncDef::Addition(dependents)
+                | RooFuncDef::RecursiveFraction(dependents) => dependents.iter().any(|s| s == helper),
+                RooFuncDef::LinearVar { var, slope, offset } => {
+                    var == helper || slope == helper || offset == helper
+                }
+                RooFuncDef::ProcessNormalization {
+                    sym_log_kappas,
+                    asym_log_kappas,
+                    other_factors,
+                    ..
+                } => {
+                    sym_log_kappas.iter().any(|(p, _)| p == helper)
+                        || asym_log_kappas.iter().any(|(p, _, _)| p == helper)
+                        || other_factors.iter().any(|p| p == helper)
+                }
+                RooFuncDef::AsymPow {
+                    kappa_low,
+                    kappa_high,
+                    theta,
+                } => kappa_low == helper || kappa_high == helper || theta == helper,
+                RooFuncDef::Spline1D { x, .. } => x == helper,
+                RooFuncDef::HistFunc { observables, .. } => observables.iter().any(|s| s == helper),
+                RooFuncDef::CmsHistFunc { x, vmorphs, .. } => {
+                    x == helper || vmorphs.iter().any(|s| s == helper)
+                }
+                RooFuncDef::CmsHistFuncWrapper { x, func, err, .. } => {
+                    x == helper || func == helper || err == helper
+                }
+                RooFuncDef::CmsHistErrorPropagator {
+                    x,
+                    funcs,
+                    coeffs,
+                    binpars,
+                    ..
+                } => {
+                    x == helper
+                        || funcs.iter().any(|s| s == helper)
+                        || coeffs.iter().any(|s| s == helper)
+                        || binpars.iter().any(|s| s == helper)
+                }
+            };
+            if refs {
+                return true;
+            }
+        }
+        for (pname, pdef) in &graph.pdfs {
+            if pname == owner_pdf {
+                continue;
+            }
+            // Check serialized debug/field references safely via explicit match on real refs.
+            let used = match pdef {
+                RooPdfDef::Gaussian { x, mean, sigma } | RooPdfDef::Landau { x, mean, sigma } => {
+                    x == helper || mean == helper || sigma == helper
+                }
+                RooPdfDef::CrystalBall {
+                    x,
+                    mean,
+                    sigma,
+                    alpha,
+                    n,
+                } => x == helper || mean == helper || sigma == helper || alpha == helper || n == helper,
+                RooPdfDef::DoubleCrystalBall {
+                    x,
+                    mean,
+                    sigma,
+                    sigma_r,
+                    alpha_l,
+                    n_l,
+                    alpha_r,
+                    n_r,
+                } => {
+                    x == helper
+                        || mean == helper
+                        || sigma == helper
+                        || sigma_r.as_deref() == Some(helper)
+                        || alpha_l == helper
+                        || n_l == helper
+                        || alpha_r == helper
+                        || n_r == helper
+                }
+                RooPdfDef::Voigtian {
+                    x,
+                    mean,
+                    width,
+                    sigma,
+                } => x == helper || mean == helper || width == helper || sigma == helper,
+                RooPdfDef::BreitWigner { x, mean, width } => {
+                    x == helper || mean == helper || width == helper
+                }
+                RooPdfDef::Argus { x, m0, c, p } => {
+                    x == helper || m0 == helper || c == helper || p == helper
+                }
+                RooPdfDef::Exponential { x, lambda, .. } => x == helper || lambda == helper,
+                RooPdfDef::SumExp { x, terms } => {
+                    x == helper || terms.iter().any(|(c, l)| c == helper || l == helper)
+                }
+                RooPdfDef::PowerLaw { x, exponent } => x == helper || exponent == helper,
+                RooPdfDef::Laurent { x, terms } => {
+                    x == helper || terms.iter().any(|(c, _)| c == helper)
+                }
+                RooPdfDef::Dijet { x, params, .. } => {
+                    x == helper || params.iter().any(|p| p == helper)
+                }
+                RooPdfDef::Bernstein { x, coeffs, .. }
+                | RooPdfDef::Chebychev { x, coeffs }
+                | RooPdfDef::Polynomial { x, coeffs, .. } => {
+                    x == helper || coeffs.iter().any(|c| c == helper)
+                }
+                RooPdfDef::GenericPdf { dependents, .. } => dependents.iter().any(|d| d == helper),
+                RooPdfDef::HistPdf { observables, .. } => observables.iter().any(|o| o == helper),
+                RooPdfDef::ParametricShapeBinPdf { observable, .. } => observable == helper,
+                RooPdfDef::AddPdf { coeffs, .. } => coeffs.iter().any(|c| c == helper),
+                RooPdfDef::ExtendPdf { norm, .. } => norm == helper,
+                RooPdfDef::ProdPdf { .. }
+                | RooPdfDef::Simultaneous { .. }
+                | RooPdfDef::MultiPdf { .. }
+                | RooPdfDef::Unsupported { .. } => false,
+                RooPdfDef::BifurGauss {
+                    x,
+                    mean,
+                    sigma_l,
+                    sigma_r,
+                } => x == helper || mean == helper || sigma_l == helper || sigma_r == helper,
+                RooPdfDef::Uniform { observables } => observables.iter().any(|o| o == helper),
+                RooPdfDef::Gamma { x, gamma, beta, mu } => {
+                    x == helper || gamma == helper || beta == helper || mu == helper
+                }
+                RooPdfDef::Poisson { x, mean, .. } => x == helper || mean == helper,
+                RooPdfDef::ParametricHist {
+                    x,
+                    pars,
+                    morph_coeffs,
+                    ..
+                } => {
+                    x == helper
+                        || pars.iter().any(|p| p == helper)
+                        || morph_coeffs.iter().any(|m| m == helper)
+                }
+                RooPdfDef::RealSumPdf { funcs, coeffs, .. } => {
+                    funcs.iter().any(|f| f == helper) || coeffs.iter().any(|c| c == helper)
+                }
+                RooPdfDef::FftConv { x, cache_obs, .. } => {
+                    x == helper || cache_obs.iter().any(|c| c == helper)
+                }
+                RooPdfDef::FastVerticalInterpHistPdf2D { x, y, coefs, .. } => {
+                    x == helper || y == helper || coefs.iter().any(|c| c == helper)
+                }
+                RooPdfDef::ModZ {
+                    x,
+                    a,
+                    b,
+                    c,
+                    m,
+                    w,
+                    bern_coeffs,
+                    ..
+                } => {
+                    x == helper
+                        || a == helper
+                        || b.as_deref() == Some(helper)
+                        || c.as_deref() == Some(helper)
+                        || m.as_deref() == Some(helper)
+                        || w.as_deref() == Some(helper)
+                        || bern_coeffs.iter().any(|bc| bc == helper)
+                }
+                RooPdfDef::SumTwoExp {
+                    x, a1, a2, f, m, ..
+                } => {
+                    x == helper
+                        || a1 == helper
+                        || a2 == helper
+                        || f == helper
+                        || m.as_deref() == Some(helper)
+                }
+            };
+            if used {
+                return true;
+            }
+        }
+        for members in graph.named_sets.values() {
+            if members.iter().any(|m| m == helper) {
+                return true;
+            }
+        }
+        false
+    };
+
+    for (pname, helper, orig) in candidates {
+        if is_referenced_elsewhere(&helper, &pname, graph) {
+            continue;
+        }
+        if let Some(RooPdfDef::Exponential {
+            lambda,
+            negate,
+            ..
+        }) = graph.pdfs.get_mut(&pname)
+        {
+            *lambda = orig;
+            *negate = false;
+        }
+        graph.functions.remove(&helper);
+        graph.formulas.remove(&helper);
+    }
+}
+
 // =============================================================================
 // HS3 v0.2 JSON Exporter (`export_hs3_json`)
 // =============================================================================
@@ -4464,6 +5847,12 @@ fn build_hs3_json_value(graph: &RooWorkspaceGraph) -> Result<JsonValue, String> 
             }
             Some(RooBinning::Variable { edges }) => {
                 ax.insert("edges".to_string(), json_f64_vec(edges)?);
+            }
+            Some(RooBinning::Unsupported(cls)) => {
+                ax.insert(
+                    "unsupported_binning".to_string(),
+                    JsonValue::String(cls.clone()),
+                );
             }
             None => {}
         }
@@ -4513,11 +5902,14 @@ fn build_hs3_json_value(graph: &RooWorkspaceGraph) -> Result<JsonValue, String> 
 
     // 4. functions (also emit any formula present in graph.formulas but missing from graph.functions)
     let mut funcs = Vec::new();
+    let mut used_func_names: HashSet<String> = graph.variables.keys().cloned().collect();
     for (fname, fdef) in &graph.functions {
+        used_func_names.insert(fname.clone());
         funcs.push(export_hs3_function(fname, fdef)?);
     }
     for (fname, form) in &graph.formulas {
         if !graph.functions.contains_key(fname) {
+            used_func_names.insert(fname.clone());
             let fdef = RooFuncDef::Formula {
                 expression: form.expression.clone(),
                 dependents: form.dependents.clone(),
@@ -4525,13 +5917,46 @@ fn build_hs3_json_value(graph: &RooWorkspaceGraph) -> Result<JsonValue, String> 
             funcs.push(export_hs3_function(fname, &fdef)?);
         }
     }
-    root.insert("functions".to_string(), JsonValue::Array(funcs));
 
     // 5. distributions (PDFs)
+    // PAR-02: HS3 `exponential_dist` is `exp(-c * x)`. For `Exponential { negate: false }`
+    // (`exp(+lambda * x)`), emit a standard HS3 `generic_function` `-@0` so exported JSON
+    // has the exact right sign in both external HS3 consumers and round-trip imports.
     let mut dists = Vec::with_capacity(graph.pdfs.len());
     for (pname, pdef) in &graph.pdfs {
-        dists.push(export_hs3_pdf(pname, pdef)?);
+        if let RooPdfDef::Exponential {
+            x,
+            lambda,
+            negate: false,
+        } = pdef
+        {
+            let mut neg_name = format!("__hs3_neg_{pname}");
+            let mut suffix = 1usize;
+            while used_func_names.contains(&neg_name) || graph.pdfs.contains_key(&neg_name) {
+                neg_name = format!("__hs3_neg_{pname}_{suffix}");
+                suffix += 1;
+            }
+            used_func_names.insert(neg_name.clone());
+            let neg_def = RooFuncDef::Formula {
+                expression: "-@0".to_string(),
+                dependents: vec![lambda.clone()],
+            };
+            funcs.push(export_hs3_function(&neg_name, &neg_def)?);
+
+            let mut o = JsonMap::new();
+            o.insert("name".to_string(), JsonValue::String(pname.clone()));
+            o.insert(
+                "type".to_string(),
+                JsonValue::String("exponential_dist".to_string()),
+            );
+            o.insert("x".to_string(), JsonValue::String(x.clone()));
+            o.insert("c".to_string(), JsonValue::String(neg_name));
+            dists.push(JsonValue::Object(o));
+        } else {
+            dists.push(export_hs3_pdf(pname, pdef)?);
+        }
     }
+    root.insert("functions".to_string(), JsonValue::Array(funcs));
     root.insert("distributions".to_string(), JsonValue::Array(dists));
 
     // 6. data (unbinned RooDataSets + binned RooDataHists)
@@ -4626,6 +6051,34 @@ fn build_hs3_json_value(graph: &RooWorkspaceGraph) -> Result<JsonValue, String> 
         "discrete_params".to_string(),
         json_string_vec(&graph.discrete_params),
     );
+    if !graph.snapshot_categories.is_empty() {
+        let mut sc_map = JsonMap::new();
+        for (snap_name, snap_cats) in &graph.snapshot_categories {
+            let mut arr = Vec::with_capacity(snap_cats.len());
+            for cat in snap_cats {
+                let mut cobj = JsonMap::new();
+                cobj.insert("name".to_string(), JsonValue::String(cat.name.clone()));
+                let states: Vec<JsonValue> = cat
+                    .states
+                    .iter()
+                    .map(|(lbl, idx)| {
+                        JsonValue::Array(vec![
+                            JsonValue::String(lbl.clone()),
+                            JsonValue::Number(JsonNumber::from(*idx)),
+                        ])
+                    })
+                    .collect();
+                cobj.insert("states".to_string(), JsonValue::Array(states));
+                cobj.insert("index".to_string(), JsonValue::Number(JsonNumber::from(cat.index)));
+                arr.push(JsonValue::Object(cobj));
+            }
+            sc_map.insert(snap_name.clone(), JsonValue::Array(arr));
+        }
+        misc.insert(
+            "snapshot_categories".to_string(),
+            JsonValue::Object(sc_map),
+        );
+    }
     root.insert("misc".to_string(), JsonValue::Object(misc));
 
     Ok(JsonValue::Object(root))
@@ -4657,6 +6110,12 @@ fn export_hs3_var_param(var: &RooVarDef, include_bounds: bool) -> Result<JsonVal
             }
             Some(RooBinning::Variable { edges }) => {
                 p.insert("edges".to_string(), json_f64_vec(edges)?);
+            }
+            Some(RooBinning::Unsupported(cls)) => {
+                p.insert(
+                    "unsupported_binning".to_string(),
+                    JsonValue::String(cls.clone()),
+                );
             }
             None => {}
         }
@@ -4790,10 +6249,10 @@ fn export_hs3_function(name: &str, fdef: &RooFuncDef) -> Result<JsonValue, Strin
             nominal,
             bin_errors,
             vmorphs,
+            vmorph_templates,
             vtype,
             vsmooth_par,
             divide_by_width,
-            ..
         } => {
             o.insert(
                 "type".to_string(),
@@ -4805,6 +6264,16 @@ fn export_hs3_function(name: &str, fdef: &RooFuncDef) -> Result<JsonValue, Strin
             o.insert("nominal".to_string(), json_f64_vec(nominal)?);
             o.insert("bin_errors".to_string(), json_f64_vec(bin_errors)?);
             o.insert("vmorphs".to_string(), json_string_vec(vmorphs));
+            if !vmorph_templates.is_empty() {
+                let mut pairs = Vec::with_capacity(vmorph_templates.len());
+                for (down, up) in vmorph_templates {
+                    pairs.push(JsonValue::Array(vec![
+                        json_f64_vec(down)?,
+                        json_f64_vec(up)?,
+                    ]));
+                }
+                o.insert("vmorph_templates".to_string(), JsonValue::Array(pairs));
+            }
             o.insert("vtype".to_string(), JsonValue::from(*vtype));
             o.insert("vsmooth_par".to_string(), json_f64(*vsmooth_par)?);
             o.insert(
@@ -4960,14 +6429,16 @@ fn export_hs3_pdf(name: &str, pdef: &RooPdfDef) -> Result<JsonValue, String> {
             o.insert("p".to_string(), JsonValue::String(p.clone()));
         }
         RooPdfDef::Exponential { x, lambda, negate } => {
+            // Note: `build_hs3_json_value` intercepts `negate: false` to emit a standard
+            // `generic_function` negation helper so HS3 `exponential_dist` is always `exp(-c * x)`.
             o.insert(
                 "type".to_string(),
                 JsonValue::String("exponential_dist".to_string()),
             );
             o.insert("x".to_string(), JsonValue::String(x.clone()));
             o.insert("c".to_string(), JsonValue::String(lambda.clone()));
-            if *negate {
-                o.insert("negate".to_string(), JsonValue::Bool(true));
+            if !*negate {
+                o.insert("negate".to_string(), JsonValue::Bool(false));
             }
         }
         RooPdfDef::SumExp { x, terms } => {
@@ -5118,20 +6589,34 @@ fn export_hs3_pdf(name: &str, pdef: &RooPdfDef) -> Result<JsonValue, String> {
             coeffs,
             recursive,
             extended,
+            ref_coef_range_name,
         } => {
             o.insert("type".to_string(), JsonValue::String("sum_dist".to_string()));
             o.insert("summands".to_string(), json_string_vec(pdfs));
             o.insert("coefficients".to_string(), json_string_vec(coeffs));
             o.insert("recursive".to_string(), JsonValue::Bool(*recursive));
             o.insert("extended".to_string(), JsonValue::Bool(*extended));
+            if let Some(rn) = ref_coef_range_name {
+                o.insert(
+                    "ref_coef_range_name".to_string(),
+                    JsonValue::String(rn.clone()),
+                );
+            }
         }
-        RooPdfDef::ExtendPdf { pdf, norm } => {
+        RooPdfDef::ExtendPdf {
+            pdf,
+            norm,
+            range_name,
+        } => {
             o.insert(
                 "type".to_string(),
                 JsonValue::String("extended_dist".to_string()),
             );
             o.insert("pdf".to_string(), JsonValue::String(pdf.clone()));
             o.insert("norm".to_string(), JsonValue::String(norm.clone()));
+            if let Some(rn) = range_name {
+                o.insert("range_name".to_string(), JsonValue::String(rn.clone()));
+            }
         }
         RooPdfDef::ProdPdf {
             pdfs,
@@ -5242,7 +6727,8 @@ fn export_hs3_pdf(name: &str, pdef: &RooPdfDef) -> Result<JsonValue, String> {
             bin_edges,
             morph_coeffs,
             smooth_region,
-            ..
+            morph_diffs,
+            morph_sums,
         } => {
             o.insert(
                 "type".to_string(),
@@ -5254,6 +6740,20 @@ fn export_hs3_pdf(name: &str, pdef: &RooPdfDef) -> Result<JsonValue, String> {
             if !morph_coeffs.is_empty() {
                 o.insert("morph_coeffs".to_string(), json_string_vec(morph_coeffs));
                 o.insert("smooth_region".to_string(), json_f64(*smooth_region)?);
+            }
+            if !morph_diffs.is_empty() {
+                let mut arr = Vec::with_capacity(morph_diffs.len());
+                for row in morph_diffs {
+                    arr.push(json_f64_vec(row)?);
+                }
+                o.insert("morph_diffs".to_string(), JsonValue::Array(arr));
+            }
+            if !morph_sums.is_empty() {
+                let mut arr = Vec::with_capacity(morph_sums.len());
+                for row in morph_sums {
+                    arr.push(json_f64_vec(row)?);
+                }
+                o.insert("morph_sums".to_string(), JsonValue::Array(arr));
             }
         }
         RooPdfDef::RealSumPdf {
@@ -5557,6 +7057,9 @@ pub fn validate_workspace(graph: &RooWorkspaceGraph) -> Result<(), String> {
                 }
                 RooBinning::Variable { edges } => {
                     validate_strictly_increasing(edges, &format!("variable '{vname}'.bins"))?;
+                }
+                RooBinning::Unsupported(_) => {
+                    // Lazy WS-17 semantics: only error when binning edges are actually requested.
                 }
             }
         }
@@ -6004,7 +7507,7 @@ pub fn validate_workspace(graph: &RooWorkspaceGraph) -> Result<(), String> {
                     ));
                 }
             }
-            RooPdfDef::ExtendPdf { pdf, norm } => {
+            RooPdfDef::ExtendPdf { pdf, norm, .. } => {
                 check_pdf(pname, "pdf", pdf)?;
                 check_real(pname, "norm", norm)?;
             }
@@ -6278,17 +7781,24 @@ pub fn validate_workspace(graph: &RooWorkspaceGraph) -> Result<(), String> {
             }
         }
         for (cat, col) in &ds.cat_columns {
-            if !graph.categories.contains_key(cat) {
+            let Some(cdef) = graph.categories.get(cat) else {
                 return Err(format!(
                     "dataset '{dname}': references unknown category '{cat}'"
                 ));
-            }
+            };
             if col.len() != ds.num_entries {
                 return Err(format!(
                     "dataset '{dname}': category column '{cat}' length {} != num_entries {}",
                     col.len(),
                     ds.num_entries
                 ));
+            }
+            for (row_idx, &idx) in col.iter().enumerate() {
+                if !cdef.states.iter().any(|(_, s_idx)| *s_idx == idx) {
+                    return Err(format!(
+                        "dataset '{dname}': category column '{cat}' entry {row_idx} has index {idx} not declared in category '{cat}'"
+                    ));
+                }
             }
         }
         if let Some(ref w) = ds.weights {
@@ -6317,6 +7827,23 @@ pub fn validate_workspace(graph: &RooWorkspaceGraph) -> Result<(), String> {
                 ));
             }
             validate_strictly_increasing(edges, &format!("data_hist '{hname}' edges({obs})"))?;
+            if let Some(v) = graph.variables.get(obs) {
+                if v.min.is_finite()
+                    && v.max.is_finite()
+                    && v.min > UNBOUNDED_MIN * 0.5
+                    && v.max < UNBOUNDED_MAX * 0.5
+                {
+                    let tol = 1e-9 * (v.max - v.min).abs().max(1.0);
+                    let lo = edges[0];
+                    let hi = *edges.last().unwrap_or(&lo);
+                    if lo < v.min - tol || hi > v.max + tol {
+                        return Err(format!(
+                            "data_hist '{hname}': bin edges [{lo}, {hi}] for observable '{obs}' fall outside declared range [{}, {}]",
+                            v.min, v.max
+                        ));
+                    }
+                }
+            }
             expected_bins = expected_bins
                 .checked_mul(edges.len().saturating_sub(1))
                 .ok_or_else(|| format!("data_hist '{hname}': bin count overflow"))?;
@@ -6563,6 +8090,9 @@ pub fn summarize_workspace(graph: &RooWorkspaceGraph) -> String {
                 Some(RooBinning::Variable { edges }) => {
                     format!("variable({} bins)", edges.len().saturating_sub(1))
                 }
+                Some(RooBinning::Unsupported(cls)) => {
+                    format!("unsupported({cls})")
+                }
                 None => "-".to_string(),
             };
             let _ = writeln!(
@@ -6612,7 +8142,14 @@ pub fn summarize_workspace(graph: &RooWorkspaceGraph) -> String {
             if let Some(ref root_pdf) = mc.pdf {
                 if graph.pdfs.contains_key(root_pdf) {
                     let _ = writeln!(out, "  Root ({}):", mc.name);
-                    write_pdf_tree(root_pdf, &graph.pdfs, 2, &mut rendered, &mut out);
+                    write_pdf_tree(
+                        root_pdf,
+                        &graph.pdfs,
+                        &graph.functions,
+                        2,
+                        &mut rendered,
+                        &mut out,
+                    );
                 }
             }
         }
@@ -6773,25 +8310,28 @@ fn fmt_list(items: &[String]) -> String {
 fn write_pdf_tree(
     name: &str,
     pdfs: &BTreeMap<String, RooPdfDef>,
+    functions: &BTreeMap<String, RooFuncDef>,
     depth: usize,
     rendered: &mut HashSet<String>,
     out: &mut String,
 ) {
     let indent = "  ".repeat(depth);
-    let already = !rendered.insert(name.to_string());
-    let Some(pdef) = pdfs.get(name) else {
-        let _ = writeln!(out, "{indent}- {name}: <missing>");
-        return;
-    };
-    if already {
-        let _ = writeln!(out, "{indent}- {name} (see above)");
-        return;
-    }
-    let _ = writeln!(out, "{indent}- {name}: {}", describe_pdf(pdef));
-    if depth < 16 {
-        for child in pdf_children(pdef) {
-            write_pdf_tree(child, pdfs, depth + 1, rendered, out);
+    if let Some(pdef) = pdfs.get(name) {
+        let already = !rendered.insert(name.to_string());
+        if already {
+            let _ = writeln!(out, "{indent}- {name} (see above)");
+            return;
         }
+        let _ = writeln!(out, "{indent}- {name}: {}", describe_pdf(pdef));
+        if depth < 16 {
+            for child in pdf_children(pdef) {
+                write_pdf_tree(child, pdfs, functions, depth + 1, rendered, out);
+            }
+        }
+    } else if let Some(fdef) = functions.get(name) {
+        let _ = writeln!(out, "{indent}- {name}: [func] {}", describe_func(fdef));
+    } else {
+        let _ = writeln!(out, "{indent}- {name}: <missing>");
     }
 }
 
@@ -6896,12 +8436,27 @@ fn describe_pdf(pdef: &RooPdfDef) -> String {
             coeffs,
             recursive,
             extended,
-        } => format!(
-            "AddPdf(pdfs=[{}], coeffs=[{}], extended={extended}, recursive={recursive})",
-            pdfs.join(", "),
-            coeffs.join(", ")
-        ),
-        RooPdfDef::ExtendPdf { pdf, norm } => format!("ExtendPdf(pdf={pdf}, norm={norm})"),
+            ref_coef_range_name,
+        } => match ref_coef_range_name {
+            Some(rn) => format!(
+                "AddPdf(pdfs=[{}], coeffs=[{}], extended={extended}, recursive={recursive}, refRange={rn})",
+                pdfs.join(", "),
+                coeffs.join(", ")
+            ),
+            None => format!(
+                "AddPdf(pdfs=[{}], coeffs=[{}], extended={extended}, recursive={recursive})",
+                pdfs.join(", "),
+                coeffs.join(", ")
+            ),
+        },
+        RooPdfDef::ExtendPdf {
+            pdf,
+            norm,
+            range_name,
+        } => match range_name {
+            Some(rn) => format!("ExtendPdf(pdf={pdf}, norm={norm}, range={rn})"),
+            None => format!("ExtendPdf(pdf={pdf}, norm={norm})"),
+        },
         RooPdfDef::ProdPdf {
             pdfs,
             conditional_obs,

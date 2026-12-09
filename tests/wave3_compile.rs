@@ -1267,6 +1267,7 @@ fn cyclic_formula_and_pdf_references_return_error_without_stack_overflow() {
         RooPdfDef::ExtendPdf {
             pdf: "p_b".into(),
             norm: "mu".into(),
+            range_name: None,
         },
     );
     g2.pdfs.insert(
@@ -1274,6 +1275,7 @@ fn cyclic_formula_and_pdf_references_return_error_without_stack_overflow() {
         RooPdfDef::ExtendPdf {
             pdf: "p_a".into(),
             norm: "mu".into(),
+            range_name: None,
         },
     );
     let err_pdf_cyc = compile_workspace(
@@ -1393,6 +1395,7 @@ fn make_minimal_graph() -> RooWorkspaceGraph {
             global_observables: Vec::new(),
         }],
         snapshots: BTreeMap::new(),
+        snapshot_categories: BTreeMap::new(),
         named_sets: BTreeMap::new(),
         discrete_params: Vec::new(),
     }
