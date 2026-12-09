@@ -480,6 +480,11 @@ impl ProfileableLikelihood for ParametricModel {
 
 /// Evaluate the pointwise discrete-profiling envelope penalized NLL (and optional analytic
 /// gradient of the winning combination) for a [`DiscreteModel`] at fixed continuous `params`.
+///
+/// Up to 2,048 active combinations, evaluates every combination exhaustively with deterministic
+/// lowest-index tie-breaking. Above 2,048 combinations, runs multi-sweep coordinate descent over
+/// discrete slots from [`DiscreteModel::default_combo`] (`O(sum_s K_s)` instead of silently
+/// falling back to a single fixed combination, `INF-10`).
 fn discrete_envelope_eval(
     model: &DiscreteModel,
     params: &[f64],
@@ -493,39 +498,91 @@ fn discrete_envelope_eval(
         };
     }
 
-    let combos: Vec<Vec<usize>> = if model.total_combinations() <= 2048 {
-        model.enumerate_combinations()
-    } else {
-        vec![model.default_combo()]
+    let eval_nll = |combo: &[usize]| -> Option<f64> {
+        let (mat, _, penalty) = model.materialize(combo).ok()?;
+        let raw = mat.nll(params);
+        if raw.is_finite() && penalty.is_finite() {
+            Some(raw + penalty)
+        } else {
+            None
+        }
     };
 
     let mut best_pen = f64::INFINITY;
-    let mut best_grad = vec![0.0; params.len()];
+    let mut best_combo: Option<Vec<usize>> = None;
 
-    for combo in combos {
-        let Ok((mat, _, penalty)) = model.materialize(&combo) else {
-            continue;
-        };
-        let (raw, grad) = if want_grad {
-            mat.nll_and_grad(params)
-        } else {
-            (mat.nll(params), Vec::new())
-        };
-        if !raw.is_finite() {
-            continue;
+    if model.total_combinations() <= 2048 {
+        for combo in model.enumerate_combinations() {
+            let Some(pen) = eval_nll(&combo) else {
+                continue;
+            };
+            // `enumerate_combinations` is lexicographic, so strict improvement (`< best_pen - 1e-12`)
+            // preserves deterministic lowest-index tie-breaking matching `fit_discrete_with`.
+            if !best_pen.is_finite() || pen < best_pen - 1e-12 {
+                best_pen = pen;
+                best_combo = Some(combo);
+            }
         }
-        let pen = raw + penalty;
-        // `enumerate_combinations` is lexicographic, so strict improvement (`< best_pen - 1e-12`)
-        // preserves deterministic lowest-index tie-breaking matching `fit_discrete_with`.
-        if !best_pen.is_finite() || pen < best_pen - 1e-12 {
+    } else {
+        // Coordinate descent over discrete slots from `default_combo()` (exact for independent
+        // channel slots; iterates up to 8 sweeps to converge across coupled multi-slot channels).
+        let mut combo = model.default_combo();
+        if let Some(pen) = eval_nll(&combo) {
             best_pen = pen;
-            if want_grad {
-                best_grad = grad;
+            best_combo = Some(combo.clone());
+        }
+        const MAX_SWEEPS: usize = 8;
+        for _ in 0..MAX_SWEEPS {
+            let mut changed = false;
+            for s in 0..model.slots.len() {
+                let active = model.slots[s].active_indices();
+                if active.len() <= 1 {
+                    continue;
+                }
+                let cur_idx = combo[s];
+                let mut best_slot_idx = cur_idx;
+                for &cand_idx in &active {
+                    if cand_idx == cur_idx && best_pen.is_finite() {
+                        continue;
+                    }
+                    let mut trial = combo.clone();
+                    trial[s] = cand_idx;
+                    let Some(pen) = eval_nll(&trial) else {
+                        continue;
+                    };
+                    let strictly_better = !best_pen.is_finite() || pen < best_pen - 1e-12;
+                    let tie_lower = best_pen.is_finite()
+                        && (pen - best_pen).abs() <= 1e-12
+                        && cand_idx < best_slot_idx;
+                    if strictly_better || tie_lower {
+                        best_pen = pen;
+                        best_slot_idx = cand_idx;
+                        best_combo = Some(trial);
+                    }
+                }
+                if best_slot_idx != cur_idx {
+                    combo[s] = best_slot_idx;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
             }
         }
     }
 
-    (best_pen, best_grad)
+    if !want_grad {
+        return (best_pen, Vec::new());
+    }
+    if let Some(winner) = best_combo {
+        if let Ok((mat, _, penalty)) = model.materialize(&winner) {
+            let (raw, grad) = mat.nll_and_grad(params);
+            if raw.is_finite() && penalty.is_finite() {
+                return (raw + penalty, grad);
+            }
+        }
+    }
+    (best_pen, vec![f64::NAN; params.len()])
 }
 
 fn fit_discrete_profile(
@@ -805,13 +862,26 @@ pub fn norm_isf(p: f64) -> f64 {
 }
 
 /// Pure asymptotic formula mapping `(q_mu, q_A, qtilde)` to `(CLs, p_mu, 1 - p_b)`.
+///
+/// Returns `(NaN, NaN, NaN)` whenever either `qmu` or `qa` is non-finite (including `+inf` from a
+/// domain wall) or negative beyond floating-point roundoff (`-1e-12`), so a failed profile fit can
+/// never masquerade as `CLs = 0.0` ("excluded") (`INF-07`, `ARCH-05`).
 pub fn cls_from_q(qmu: f64, qa: f64, qtilde: bool) -> (f64, f64, f64) {
+    const NEG_TOL: f64 = -1e-12;
+    if !qmu.is_finite() || !qa.is_finite() || qmu < NEG_TOL || qa < NEG_TOL {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
+    let qmu = qmu.max(0.0);
+    let qa = qa.max(0.0);
     let mut pmu = norm_sf(qmu.sqrt());
     let mut one_minus_pb = norm_cdf(qa.sqrt() - qmu.sqrt());
     if qtilde && qmu > qa && qa > 0.0 {
         let mos = qa.sqrt();
         pmu = norm_sf((qmu + qa) / (2.0 * mos));
         one_minus_pb = norm_sf((qmu - qa) / (2.0 * mos));
+    }
+    if !pmu.is_finite() || !one_minus_pb.is_finite() {
+        return (f64::NAN, pmu, one_minus_pb);
     }
     let cls = if one_minus_pb > 0.0 {
         pmu / one_minus_pb
@@ -852,29 +922,69 @@ pub fn pmu_at_r<D: ProfileableLikelihood, A: ProfileableLikelihood>(
     r: f64,
     qtilde: bool,
 ) -> f64 {
-    if !qtilde {
-        norm_sf(data.q_tilde(r).sqrt())
-    } else if let Some(pa) = asimov {
-        cls_at_r(data, pa, r, true).1
-    } else {
-        norm_sf(data.q_tilde(r).sqrt())
+    if qtilde {
+        if let Some(pa) = asimov {
+            return cls_at_r(data, pa, r, true).1;
+        }
     }
+    let qmu = data.q_tilde(r);
+    if !qmu.is_finite() || qmu < -1e-12 {
+        return f64::NAN;
+    }
+    norm_sf(qmu.max(0.0).sqrt())
 }
 
 /// Find an `r > origin` where `f(r) < 0` (given `f > 0` below the crossing and `< 0` above),
 /// doubling the upward offset from `step`.
+///
+/// If an upward probe hits a non-finite evaluation (`NaN` or `±inf`, e.g. a failed conditional fit
+/// or negative-yield wall), bisects back toward the last finite point to check whether a genuine
+/// finite crossing exists before the boundary; returns `Err` rather than ever treating a non-finite
+/// value as `< 0` (`INF-07`).
 pub fn bracket_above(
     f: &mut dyn FnMut(f64) -> f64,
     origin: f64,
     step: f64,
 ) -> Result<f64, String> {
+    if !origin.is_finite() || !step.is_finite() {
+        return Err(format!(
+            "bracket_above: non-finite start (origin = {origin}, step = {step})"
+        ));
+    }
+    let mut prev = origin;
     let mut offset = step.max(1e-6);
     for _ in 0..60 {
         let hi = origin + offset;
-        if f(hi) < 0.0 {
-            return Ok(hi);
+        let val = f(hi);
+        if val.is_finite() {
+            if val < 0.0 {
+                return Ok(hi);
+            }
+            prev = hi;
+            offset *= 2.0;
+        } else {
+            let (mut finite_end, mut bad_end) = (prev, hi);
+            for _ in 0..50 {
+                let mid = 0.5 * (finite_end + bad_end);
+                if mid == finite_end || mid == bad_end {
+                    break;
+                }
+                let vm = f(mid);
+                if vm.is_finite() {
+                    if vm < 0.0 {
+                        return Ok(mid);
+                    }
+                    finite_end = mid;
+                } else {
+                    bad_end = mid;
+                }
+            }
+            return Err(format!(
+                "profile fit failed / non-finite CLs or test statistic at r = {} (no finite crossing before boundary near r = {})",
+                g(bad_end, 6),
+                g(finite_end, 6)
+            ));
         }
-        offset *= 2.0;
     }
     Err(format!(
         "no upper limit below r = {}",
@@ -1049,9 +1159,12 @@ impl<'a, B: ProfileableLikelihood> ProfileCache<'a, B> {
 
     /// Profiled NLL with the POI fixed at `r` and all other non-fixed parameters profiled.
     ///
-    /// Returns `NaN` if the fixed-POI optimization fails. Exact repeated queries at the same `r`
-    /// are returned directly from the memoization cache.
+    /// Returns `NaN` if the fixed-POI optimization fails or yields a non-finite objective. Exact
+    /// repeated queries at the same `r` are returned directly from the memoization cache.
     pub fn nll(&mut self, r: f64) -> f64 {
+        if !r.is_finite() {
+            return f64::NAN;
+        }
         if let Some(&(_, cached)) = self.memo.iter().find(|&&(x, _)| x == r) {
             return cached;
         }
@@ -1064,14 +1177,15 @@ impl<'a, B: ProfileableLikelihood> ProfileCache<'a, B> {
             }
         }
 
-        let Ok(mut res) = self.backend.fit_fixed_poi(
-            &self.poi_name,
-            r,
-            &self.extra_fixed,
-            Some(&self.solutions[near].1),
-        ) else {
-            return f64::NAN;
-        };
+        let mut best_res = self
+            .backend
+            .fit_fixed_poi(
+                &self.poi_name,
+                r,
+                &self.extra_fixed,
+                Some(&self.solutions[near].1),
+            )
+            .ok();
 
         if (self.solutions[near].0 - self.best_r).abs() > 0.0 {
             if let Ok(alt) = self.backend.fit_fixed_poi(
@@ -1080,36 +1194,45 @@ impl<'a, B: ProfileableLikelihood> ProfileCache<'a, B> {
                 &self.extra_fixed,
                 Some(&self.best.point),
             ) {
-                if alt.nll.is_finite() && (!res.nll.is_finite() || alt.nll < res.nll) {
-                    res = alt;
+                let take_alt = match &best_res {
+                    None => alt.nll.is_finite(),
+                    Some(cur) => alt.nll.is_finite() && (!cur.nll.is_finite() || alt.nll < cur.nll),
+                };
+                if take_alt {
+                    best_res = Some(alt);
                 }
             }
         }
 
-        if res.nll.is_finite() {
-            match self.solutions.iter_mut().find(|(x, _)| *x == r) {
-                Some(entry) => entry.1 = res.point,
-                None => self.solutions.push((r, res.point)),
+        match best_res {
+            Some(res) if res.nll.is_finite() => {
+                match self.solutions.iter_mut().find(|(x, _)| *x == r) {
+                    Some(entry) => entry.1 = res.point,
+                    None => self.solutions.push((r, res.point)),
+                }
+                self.memo.push((r, res.nll));
+                res.nll
             }
-            self.memo.push((r, res.nll));
+            _ => f64::NAN,
         }
-        res.nll
     }
 
     /// Two-sided profile test statistic $q(r) = \max(0,\, 2(\mathrm{NLL}(r) - \mathrm{NLL}(\hat{r})))$,
-    /// preserving `NaN` if the fixed-POI fit fails.
+    /// returning `NaN` whenever either profiled NLL is non-finite (`INF-07`, `ARCH-05`).
     pub fn q(&mut self, r: f64) -> f64 {
-        let q = 2.0 * (self.nll(r) - self.min_nll);
-        if q.is_nan() {
-            q
-        } else {
-            q.max(0.0)
+        let nll = self.nll(r);
+        if !nll.is_finite() || !self.min_nll.is_finite() {
+            return f64::NAN;
         }
+        (2.0 * (nll - self.min_nll)).max(0.0)
     }
 
     /// One-sided upper-limit profile test statistic ($q_\mu(r)$ / $\tilde{q}_\mu(r)$): `0.0`
     /// whenever $r < \hat{r}$ (`AsymptoticLimits.cc:300`), and [`Self::q`] for $r \ge \hat{r}$.
     pub fn q_tilde(&mut self, r: f64) -> f64 {
+        if !r.is_finite() || !self.best_r.is_finite() {
+            return f64::NAN;
+        }
         if r < self.best_r {
             0.0
         } else {
@@ -1317,14 +1440,18 @@ pub fn compute_expected_limits<B: ProfileableLikelihood>(
             } else {
                 poi_lo
             };
-            if best_r > left_anchor && left_anchor.is_finite() && f(left_anchor) < 0.0 {
-                expected[i] = brentq(&mut f, left_anchor, best_r, 1e-9, 1e-7, 100)?;
-                continue;
+            if best_r > left_anchor && left_anchor.is_finite() {
+                let fl = f(left_anchor);
+                if fl.is_finite() && fl < 0.0 {
+                    expected[i] = brentq(&mut f, left_anchor, best_r, 1e-9, 1e-7, 100)?;
+                    continue;
+                }
             }
             if !opts.qtilde {
                 let step = best_r.abs().max(1.0) * 0.5;
                 if let Ok(lo_cross) = bracket_below(&mut f, best_r, step, poi_lo) {
-                    if f(lo_cross) <= 0.0 {
+                    let fl = f(lo_cross);
+                    if fl.is_finite() && fl <= 0.0 {
                         expected[i] = brentq(&mut f, lo_cross, best_r, 1e-9, 1e-7, 100)?;
                         continue;
                     }
@@ -1352,9 +1479,18 @@ pub fn compute_expected_limits<B: ProfileableLikelihood>(
             } else {
                 0.0
             };
-            if lo_search > 0.0 && f(lo_search) <= 0.0 {
-                expected[i] = lo_search;
-                continue;
+            if lo_search > 0.0 {
+                let fl = f(lo_search);
+                if !fl.is_finite() {
+                    return Err(format!(
+                        "profile fit failed / non-finite Asimov profile at r = {}",
+                        g(lo_search, 6)
+                    ));
+                }
+                if fl <= 0.0 {
+                    expected[i] = lo_search;
+                    continue;
+                }
             }
             let start = if i > 2 && expected[2].is_finite() {
                 expected[2]
@@ -1368,7 +1504,12 @@ pub fn compute_expected_limits<B: ProfileableLikelihood>(
                 // already past the target (constrained global observables or discrete AIC
                 // switching): q falls from `lo_search` to `best_r` and rises after it, so the
                 // limit is the crossing above `best_r`.
-                Err(_) if best_r > lo_search => {
+                Err(_)
+                    if best_r > lo_search && {
+                        let fl = f(lo_search);
+                        fl.is_finite() && fl <= 0.0
+                    } =>
+                {
                     let hi2 = if hi > best_r {
                         hi
                     } else {
@@ -1445,17 +1586,66 @@ pub fn compute_observed_limit<D: ProfileableLikelihood, A: ProfileableLikelihood
     };
 
     let mut lo = best.max(0.0) + 1e-4 * scale;
+    let tails_init = eval_tails(lo);
+    let val_init = pick(tails_init);
+    if !val_init.is_finite() || (rule == LimitRule::Cls && !tails_init.2.is_finite()) {
+        return Err(format!(
+            "profile fit failed / non-finite {metric_name} at r = {}",
+            g(lo, 6)
+        ));
+    }
     // Under unbounded ATLAS q_mu with rule Pmu and a strong downward fluctuation (best < 0),
     // p_mu(0) may already be <= alpha, so the exact crossing lies in (best, 0).
-    if !qtilde && rule == LimitRule::Pmu && best < 0.0 && pick(eval_tails(lo)) <= alpha {
+    if !qtilde && rule == LimitRule::Pmu && best < 0.0 && val_init <= alpha {
         let lo_neg = best + 1e-4 * scale.min((0.0 - best).abs().max(1e-6));
         let mut f_neg = |r: f64| pick(eval_tails(r)) - alpha;
-        if f_neg(lo_neg) > 0.0 && f_neg(lo) <= 0.0 {
+        let v_neg = f_neg(lo_neg);
+        let v_hi = f_neg(lo);
+        if !v_neg.is_finite() || !v_hi.is_finite() {
+            return Err(format!(
+                "profile fit failed / non-finite {metric_name} in [{}, {}]",
+                g(lo_neg, 6),
+                g(lo, 6)
+            ));
+        }
+        if v_neg > 0.0 && v_hi <= 0.0 {
             let obs = brentq(&mut f_neg, lo_neg, lo, 1e-9, 1e-7, 100)?;
             log(&format!("  observed: {}", g(obs, 5)));
             return Ok(obs);
         }
         lo = lo_neg;
+    }
+
+    let tails_lo = eval_tails(lo);
+    let just_above_lo = pick(tails_lo);
+    let one_minus_pb_lo = tails_lo.2;
+    if !just_above_lo.is_finite() || (rule == LimitRule::Cls && !one_minus_pb_lo.is_finite()) {
+        return Err(format!(
+            "profile fit failed / non-finite {metric_name} at r = {}",
+            g(lo, 6)
+        ));
+    }
+    if rule == LimitRule::Cls && one_minus_pb_lo == 0.0 {
+        return Err(format!(
+            "no observed limit: the data are so far below the expectation that the tail probabilities CLs is the ratio of are both 0 to machine precision just above the best fit, {}",
+            g(best, 6)
+        ));
+    }
+    if just_above_lo < alpha {
+        let below = if g(alpha, 6) == "1" {
+            format!("1 - {}", g(opts.cl, 6))
+        } else {
+            g(alpha, 6)
+        };
+        return Err(format!(
+            "no observed limit at a confidence level of {}: every r above the best fit, {}, has a {metric_name} below {below}",
+            g(opts.cl, 6),
+            g(best, 6)
+        ));
+    }
+    if just_above_lo == alpha {
+        log(&format!("  observed: {}", g(lo, 5)));
+        return Ok(lo);
     }
 
     let mut f = |r: f64| pick(eval_tails(r)) - alpha;
@@ -1467,6 +1657,12 @@ pub fn compute_observed_limit<D: ProfileableLikelihood, A: ProfileableLikelihood
             let tails_lo = eval_tails(lo);
             let just_above = pick(tails_lo);
             let one_minus_pb = tails_lo.2;
+            if !just_above.is_finite() || (rule == LimitRule::Cls && !one_minus_pb.is_finite()) {
+                return Err(format!(
+                    "profile fit failed / non-finite {metric_name} at r = {}",
+                    g(lo, 6)
+                ));
+            }
             if rule == LimitRule::Cls && one_minus_pb == 0.0 {
                 return Err(format!(
                     "no observed limit: the data are so far below the expectation that the tail probabilities CLs is the ratio of are both 0 to machine precision just above the best fit, {}",
@@ -1891,9 +2087,25 @@ pub fn limit_from_grid(
 /// [`ProfileableLikelihood`], supporting capped ($Z \ge 0$), uncapped signed (`--uncapped 1`),
 /// expected (`-t -1 --expectSignal`), and arbitrary null signal (`--signalForSignificance`),
 /// protected by an IEEE-754 ULP subtraction guard (`8 * f64::EPSILON`).
+///
+/// Uses a pre-fit Asimov dataset when `opts.expected` is `true`; call
+/// [`significance_generic_with_asimov`] with `prefit_asimov = false` to evaluate post-fit
+/// (`-t -1 --toysFrequentist`) expected significance directly from library code (`INF-14`).
 pub fn significance_generic<L: ProfileableLikelihood>(
     model: &L,
     opts: &SignificanceOptions,
+    log: &dyn Fn(&str),
+) -> Result<Significance, String> {
+    significance_generic_with_asimov(model, opts, true, log)
+}
+
+/// Like [`significance_generic`], with an explicit `prefit_asimov` switch (`true` for pre-fit
+/// nominal Asimov `-t -1`, `false` for post-fit conditional Asimov `-t -1 --toysFrequentist`,
+/// `INF-14`) so library callers can choose either expected-significance mode directly.
+pub fn significance_generic_with_asimov<L: ProfileableLikelihood>(
+    model: &L,
+    opts: &SignificanceOptions,
+    prefit_asimov: bool,
     log: &dyn Fn(&str),
 ) -> Result<Significance, String> {
     model.validate_likelihood()?;
@@ -1911,7 +2123,7 @@ pub fn significance_generic<L: ProfileableLikelihood>(
     }
 
     let base_work = if opts.expected {
-        Some(model.generate_asimov_at(opts.expect_signal, true, log)?)
+        Some(model.generate_asimov_at(opts.expect_signal, prefit_asimov, log)?)
     } else {
         None
     };

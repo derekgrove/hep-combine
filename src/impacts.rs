@@ -13,6 +13,7 @@ use serde_json::{json, Map, Value};
 
 use crate::fit::{fit, FitResult};
 use crate::model::Model;
+use crate::pulls::{prior_of, PriorKind};
 use crate::pyfmt::g;
 use crate::roots::brentq;
 use crate::stats::asimov_signal;
@@ -28,20 +29,24 @@ struct Scan<'a> {
 }
 
 impl<'a> Scan<'a> {
-    fn new(model: &'a Model, name: &str, best: &'a FitResult) -> Self {
-        let k = model.index(name);
-        Scan {
+    fn new(model: &'a Model, name: &str, best: &'a FitResult) -> Result<Self, String> {
+        let k = model
+            .names
+            .iter()
+            .position(|n| n == name)
+            .ok_or_else(|| format!("impacts: unknown parameter '{name}'"))?;
+        Ok(Scan {
             model,
             name: name.to_string(),
             k,
             best,
             solutions: vec![(best.point[k], best.point.clone())],
-        }
+        })
     }
 
     /// The fit with the parameter held at `value`: from the nearest solution so far and from the best fit, the
     /// lower kept.
-    fn at(&mut self, value: f64) -> FitResult {
+    fn at(&mut self, value: f64) -> Result<FitResult, String> {
         let mut near = 0;
         for (i, (x, _)) in self.solutions.iter().enumerate() {
             if (x - value).abs() < (self.solutions[near].0 - value).abs() {
@@ -54,12 +59,10 @@ impl<'a> Scan<'a> {
             &fixed,
             Some(&self.solutions[near].1),
             &crate::quiet,
-        )
-        .expect("the scanned parameter exists");
+        )?;
         if self.solutions[near].0 != self.best.point[self.k] {
             // also from the best fit; the lower is kept (as in stats::Profile)
-            let alt = fit(self.model, &fixed, Some(&self.best.point), &crate::quiet)
-                .expect("the scanned parameter exists");
+            let alt = fit(self.model, &fixed, Some(&self.best.point), &crate::quiet)?;
             if alt.nll.is_finite() && (!res.nll.is_finite() || alt.nll < res.nll) {
                 res = alt;
             }
@@ -68,7 +71,7 @@ impl<'a> Scan<'a> {
             Some(entry) => entry.1 = res.point.clone(),
             None => self.solutions.push((value, res.point.clone())),
         }
-        res
+        Ok(res)
     }
 
     /// The value on one side (`direction` -1 or +1) where NLL - NLL_min = `level`, or the bound (`lo`, `hi`) if it is
@@ -79,7 +82,7 @@ impl<'a> Scan<'a> {
         let (mut a, mut b) = (x0, x0 + direction * step);
         for _ in 0..40 {
             b = b.max(lo).min(hi);
-            let nll_b = self.at(b).nll;
+            let nll_b = self.at(b)?.nll;
             if nll_b - min_nll - level > 0.0 || !nll_b.is_finite() {
                 // If stepping hit an infinite NLL domain boundary, shrink toward `a` until finite before Brent
                 let mut f_b = b;
@@ -87,7 +90,7 @@ impl<'a> Scan<'a> {
                     let (mut finite_end, mut inf_end) = (a, b);
                     for _ in 0..40 {
                         let mid = 0.5 * (finite_end + inf_end);
-                        let nm = self.at(mid).nll;
+                        let nm = self.at(mid)?.nll;
                         if nm.is_finite() {
                             if nm - min_nll - level > 0.0 {
                                 f_b = mid;
@@ -99,13 +102,26 @@ impl<'a> Scan<'a> {
                         }
                         f_b = finite_end;
                     }
-                    if self.at(f_b).nll - min_nll - level <= 0.0 {
+                    if self.at(f_b)?.nll - min_nll - level <= 0.0 {
                         return Ok(f_b);
                     }
                     a = finite_end;
                 }
-                let mut f = |v: f64| self.at(v).nll - min_nll - level;
-                return brentq(&mut f, a.min(f_b), a.max(f_b), 1e-6, 1e-6, 100);
+                let mut fit_err: Option<String> = None;
+                let mut f = |v: f64| match self.at(v) {
+                    Ok(res) => res.nll - min_nll - level,
+                    Err(e) => {
+                        if fit_err.is_none() {
+                            fit_err = Some(e);
+                        }
+                        f64::NAN
+                    }
+                };
+                let root = brentq(&mut f, a.min(f_b), a.max(f_b), 1e-6, 1e-6, 100);
+                if let Some(e) = fit_err {
+                    return Err(e);
+                }
+                return root;
             }
             if b == lo || b == hi {
                 return Ok(b);
@@ -147,7 +163,7 @@ pub fn profile_interval(
                 x0.abs().max(1.0) * 0.5
             }
         });
-    let mut scan = Scan::new(model, name, best);
+    let mut scan = Scan::new(model, name, best)?;
     let lo = scan.crossing(-1.0, step, lo_b, hi_b, delta_nll)?;
     let hi = scan.crossing(1.0, step, lo_b, hi_b, delta_nll)?;
     Ok([lo, x0, hi])
@@ -163,8 +179,10 @@ pub struct Impact {
     /// Its pre-fit interval: [centre - sigma_down, centre, centre + sigma_up], or its initial value three times
     /// when unconstrained.
     pub prefit: [f64; 3],
-    /// Whether it has a Gaussian constraint.
+    /// Whether it has a statistical constraint term (Gaussian, asymmetric Gaussian, or Poisson/gmN).
     pub constrained: bool,
+    /// Constraint family (`Gaussian`, `AsymmetricGaussian`, `Poisson`, `Flat`, or `Unconstrained`).
+    pub prior_kind: PriorKind,
     /// The groups it belongs to.
     pub groups: Vec<String>,
     /// r refitted with the parameter at lo, r_hat, r refitted with it at hi.
@@ -196,10 +214,11 @@ impl Impacts {
                 e.insert("name".into(), json!(p.name));
                 e.insert("fit".into(), json!(p.fit));
                 e.insert("prefit".into(), json!(p.prefit));
-                let kind = if p.constrained {
-                    "Gaussian"
-                } else {
-                    "Unconstrained"
+                let kind = match p.prior_kind {
+                    PriorKind::Gaussian => "Gaussian",
+                    PriorKind::AsymmetricGaussian => "AsymmetricGaussian",
+                    PriorKind::Poisson => "Poisson",
+                    PriorKind::Flat | PriorKind::Unconstrained => "Unconstrained",
                 };
                 e.insert("type".into(), json!(kind));
                 e.insert("groups".into(), json!(p.groups));
@@ -231,7 +250,11 @@ pub fn impacts(
         Some(r) => asimov_signal(model, r),
         None => model.clone(),
     };
-    let k_r = m.index(&poi);
+    let k_r = m
+        .names
+        .iter()
+        .position(|n| n == &poi)
+        .ok_or_else(|| format!("impacts: unknown POI '{poi}'"))?;
     if r_min.is_nan() || r_min > m.bounds[k_r].1 {
         return Err(format!(
             "impacts: invalid r_min {r_min} for {poi} (upper bound {})",
@@ -252,21 +275,17 @@ pub fn impacts(
         best
     };
     let r_hat = best.point[k_r];
-    let error_of = |name: &str| {
+    let error_of = |name: &str| -> Result<f64, String> {
         let i = best
             .names
             .iter()
             .position(|n| n == name)
-            .expect("a floating parameter");
+            .ok_or_else(|| format!("impacts: '{name}' is not a floating parameter of the fit"))?;
         let e = best.errors[i];
-        if e.is_finite() && e > 0.0 {
-            e
-        } else {
-            1.0
-        }
+        Ok(if e.is_finite() && e > 0.0 { e } else { 1.0 })
     };
-    let mut scan_r = Scan::new(m, &poi, &best);
-    let r_err = error_of(&poi);
+    let mut scan_r = Scan::new(m, &poi, &best)?;
+    let r_err = error_of(&poi)?;
     let r_lo = scan_r.crossing(-1.0, r_err, m.bounds[k_r].0, m.bounds[k_r].1, 0.5)?;
     let r_hi = scan_r.crossing(1.0, r_err, m.bounds[k_r].0, m.bounds[k_r].1, 0.5)?;
     log(&format!(
@@ -285,26 +304,34 @@ pub fn impacts(
     }
     let mut params = Vec::new();
     for name in &names {
-        let k = m.index(name);
-        let mut scan = Scan::new(m, name, &best);
+        let k = m
+            .names
+            .iter()
+            .position(|n| n == name)
+            .ok_or_else(|| format!("impacts: unknown parameter '{name}'"))?;
+        let mut scan = Scan::new(m, name, &best)?;
         let (lo_b, hi_b) = m.bounds[k];
-        let err = error_of(name);
+        let err = error_of(name)?;
         let t_lo = scan.crossing(-1.0, err, lo_b, hi_b, 0.5)?;
         let t_hi = scan.crossing(1.0, err, lo_b, hi_b, 0.5)?;
-        let r_at_lo = scan.at(t_lo).point[k_r];
-        let r_at_hi = scan.at(t_hi).point[k_r];
-        let constraint = (!m.is_constraint_ignored(k))
-            .then(|| m.constraints.iter().find(|c| c.index == k))
-            .flatten();
-        let prefit = match constraint {
-            Some(c) => [m.gobs[k] - c.sigma_down, m.gobs[k], m.gobs[k] + c.sigma_up],
-            None => [m.initial[k]; 3],
+        let r_at_lo = scan.at(t_lo)?.point[k_r];
+        let r_at_hi = scan.at(t_hi)?.point[k_r];
+        let prior = prior_of(m, k);
+        let prefit = if prior.constrained {
+            [
+                prior.value - prior.sigma_lo,
+                prior.value,
+                prior.value + prior.sigma_hi,
+            ]
+        } else {
+            [prior.value; 3]
         };
         params.push(Impact {
             name: name.clone(),
             fit: [t_lo, best.point[k], t_hi],
             prefit,
-            constrained: constraint.is_some(),
+            constrained: prior.constrained,
+            prior_kind: prior.kind,
             groups: m
                 .groups
                 .iter()

@@ -829,6 +829,7 @@ big_norm rateParam CR bkg 500 [10,1000]
             r: [1.5, 1.0, 1.2],
             impact: 0.5,
             constrained: true,
+            prior_kind: hep_combine::pulls::PriorKind::Gaussian,
             groups: Vec::new(),
         }],
     };

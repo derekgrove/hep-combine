@@ -32,21 +32,54 @@ struct Stencil {
 }
 
 /// Vandermonde solution, as `getFdCoeffs`.
-fn coefficients(s: [f64; 3], order: usize) -> [f64; 3] {
+///
+/// Returns `Err` if the stencil points are non-finite or collapsed (singular Vandermonde system)
+/// instead of panicking (`INF-16`).
+fn coefficients(s: [f64; 3], order: usize) -> Result<[f64; 3], String> {
+    if !s.iter().all(|v| v.is_finite()) {
+        return Err(format!("robust_hesse: non-finite stencil points {s:?}"));
+    }
     let m = DMatrix::from_fn(3, 3, |r, c| s[c].powi(r as i32));
     let mut b = nalgebra::DVector::zeros(3);
     b[order] = if order == 2 { 2.0 } else { 1.0 };
-    let x = m.lu().solve(&b).expect("distinct stencil points");
-    [x[0], x[1], x[2]]
+    let x = m
+        .lu()
+        .solve(&b)
+        .ok_or_else(|| format!("robust_hesse: collapsed or singular stencil points {s:?}"))?;
+    if !x.iter().all(|v| v.is_finite()) {
+        return Err(format!(
+            "robust_hesse: non-finite finite-difference coefficients for stencil {s:?}"
+        ));
+    }
+    Ok([x[0], x[1], x[2]])
+}
+
+/// Convert a covariance diagonal entry to a standard error without silently clamping `NaN` or
+/// negative variances to `0.0` (`ARCH-05`).
+fn variance_to_error(v: f64) -> f64 {
+    if v.is_finite() && v >= 0.0 {
+        v.sqrt()
+    } else {
+        f64::NAN
+    }
 }
 
 /// One side of a parameter: the distance from `x` at which the NLL has risen into the band, if there is one before
 /// the bound. `delta(point)` is the NLL rise with this parameter at `point`.
 fn side(delta: &dyn Fn(f64) -> f64, x: f64, step: f64, bound: f64, count: &mut usize) -> Option<f64> {
+    if !(x.is_finite() && step.is_finite() && step != 0.0) {
+        return None;
+    }
     let mut trial = if step > 0.0 { (x + step).min(bound) } else { (x + step).max(bound) };
+    if !trial.is_finite() || trial == x {
+        return None;
+    }
     let close = (trial - bound).abs() < 1e-12;
     let mut d = delta(trial);
     *count += 1;
+    if d.is_nan() {
+        return None;
+    }
     if d < LOW {
         if close {
             return None;
@@ -55,12 +88,21 @@ fn side(delta: &dyn Fn(f64) -> f64, x: f64, step: f64, bound: f64, count: &mut u
         let mut mult = 2.0;
         for _ in 0..100 {
             trial = if step > 0.0 { (x + step * mult).min(bound) } else { (x + step * mult).max(bound) };
+            if !trial.is_finite() {
+                return None;
+            }
             d = delta(trial);
             *count += 1;
+            if d.is_nan() {
+                return None;
+            }
             if d > TARGET || (trial - bound).abs() < 1e-12 {
                 break;
             }
             mult *= 2.0;
+        }
+        if !d.is_finite() && d.is_sign_negative() {
+            return None;
         }
         if d < LOW {
             return None;
@@ -74,6 +116,10 @@ fn side(delta: &dyn Fn(f64) -> f64, x: f64, step: f64, bound: f64, count: &mut u
             d = delta(mid);
             *count += 1;
             trial = mid;
+            if d.is_nan() {
+                hi = mid;
+                continue;
+            }
             if d < LOW {
                 lo = mid;
             } else if d > HIGH {
@@ -83,7 +129,11 @@ fn side(delta: &dyn Fn(f64) -> f64, x: f64, step: f64, bound: f64, count: &mut u
             }
         }
     }
-    Some(trial - x)
+    let dx = trial - x;
+    if !dx.is_finite() || dx == 0.0 || !d.is_finite() {
+        return None;
+    }
+    Some(dx)
 }
 
 /// The covariance as Combine's RobustHesse computes it at the minimum `x`. `start` holds each parameter's first trial
@@ -94,8 +144,28 @@ pub fn robust_hesse(
     start: &[f64],
     bounds: &[(f64, f64)],
 ) -> RobustHesse {
+    robust_hesse_with_protected(nll, x, start, bounds, &[])
+}
+
+/// Like [`robust_hesse`], protecting indices in `protected` (e.g. POIs, matching Combine's
+/// `RobustHesse::ProtectArgSet`) so the non-positive-eigenvalue pruning loop never drops a POI (`INF-06`).
+pub fn robust_hesse_with_protected(
+    nll: &(dyn Fn(&[f64]) -> f64 + Sync),
+    x: &[f64],
+    start: &[f64],
+    bounds: &[(f64, f64)],
+    protected: &[usize],
+) -> RobustHesse {
     let n = x.len();
     let f0 = nll(x);
+    if !f0.is_finite() {
+        return RobustHesse {
+            covariance: DMatrix::from_element(n, n, f64::NAN),
+            errors: vec![f64::NAN; n],
+            evaluations: 1,
+            removed: Vec::new(),
+        };
+    }
     let found: Vec<(Option<Stencil>, usize)> = (0..n)
         .into_par_iter()
         .map(|i| {
@@ -109,21 +179,33 @@ pub fn robust_hesse(
             let hi = side(&delta, x[i], err, bounds[i].1, &mut count);
             let lo = side(&delta, x[i], -err, bounds[i].0, &mut count);
             let (scale, points) = match (lo, hi) {
-                (Some(l), Some(h)) => {
+                (Some(l), Some(h)) if l < 0.0 && h > 0.0 => {
                     let s = 0.5 * (h - l);
                     (s, [l / s, 0.0, h / s])
                 }
-                (None, Some(h)) => (h, [0.0, 0.5, 1.0]),
-                (Some(l), None) => (-l, [-1.0, -0.5, 0.0]),
-                (None, None) => return (None, count),
+                (_, Some(h)) if h > 0.0 => (h, [0.0, 0.5, 1.0]),
+                (Some(l), _) if l < 0.0 => (-l, [-1.0, -0.5, 0.0]),
+                _ => return (None, count),
             };
-            let st = Stencil { scale, points, d1: coefficients(points, 1), d2: coefficients(points, 2) };
+            if !(scale.is_finite() && scale > 0.0) {
+                return (None, count);
+            }
+            let (Ok(d1), Ok(d2)) = (coefficients(points, 1), coefficients(points, 2)) else {
+                return (None, count);
+            };
+            let st = Stencil { scale, points, d1, d2 };
             (Some(st), count)
         })
         .collect();
     let mut evaluations: usize = found.iter().map(|f| f.1).sum();
-    let kept: Vec<usize> = (0..n).filter(|&i| found[i].0.is_some()).collect();
-    let stencils: Vec<Stencil> = kept.iter().map(|&i| found[i].0.clone().unwrap()).collect();
+    let mut kept: Vec<usize> = Vec::with_capacity(n);
+    let mut stencils: Vec<Stencil> = Vec::with_capacity(n);
+    for (i, (st, _)) in found.iter().enumerate() {
+        if let Some(st) = st {
+            kept.push(i);
+            stencils.push(st.clone());
+        }
+    }
     let m = kept.len();
 
     let value = |a: usize, sa: f64, b: Option<(usize, f64)>| -> f64 {
@@ -179,7 +261,8 @@ pub fn robust_hesse(
         h[(b, a)] = v;
     }
 
-    // as Combine: a non-positive/singular eigenvalue removes the parameter most aligned with it, up to 20 times
+    // as Combine: a non-positive/singular eigenvalue removes the unprotected parameter most aligned
+    // with it, up to 20 times, preserving all protected parameters (POIs, matching ProtectArgSet).
     let mut alive: Vec<usize> = (0..m).collect();
     let mut removed: Vec<usize> = (0..n).filter(|i| found[*i].0.is_none()).collect();
     for _ in 0..20 {
@@ -188,6 +271,24 @@ pub fn robust_hesse(
             break;
         }
         let sub = DMatrix::from_fn(alive.len(), alive.len(), |r, c| h[(alive[r], alive[c])]);
+        if sub.iter().any(|v| !v.is_finite()) {
+            let worst = (0..alive.len())
+                .filter(|&p| !protected.contains(&kept[alive[p]]))
+                .filter(|&p| {
+                    (0..alive.len()).any(|q| !sub[(p, q)].is_finite() || !sub[(q, p)].is_finite())
+                })
+                .max_by_key(|&p| {
+                    (0..alive.len())
+                        .filter(|&q| !sub[(p, q)].is_finite() || !sub[(q, p)].is_finite())
+                        .count()
+                });
+            let Some(worst) = worst else {
+                break;
+            };
+            removed.push(kept[alive[worst]]);
+            alive.remove(worst);
+            continue;
+        }
         let eig = sub.symmetric_eigen();
         let max_ev = eig
             .eigenvalues
@@ -203,19 +304,30 @@ pub fn robust_hesse(
             break;
         }
         let col = eig.eigenvectors.column(idx);
-        let worst = (0..alive.len()).max_by(|&p, &q| col[p].abs().total_cmp(&col[q].abs())).unwrap();
+        let worst = (0..alive.len())
+            .filter(|&p| !protected.contains(&kept[alive[p]]) && col[p].abs() > 1e-12)
+            .max_by(|&p, &q| col[p].abs().total_cmp(&col[q].abs()));
+        let Some(worst) = worst else {
+            // Only protected parameters (or parameters orthogonal to the singular direction) remain.
+            break;
+        };
         removed.push(kept[alive[worst]]);
         alive.remove(worst);
     }
     let sub = DMatrix::from_fn(alive.len(), alive.len(), |r, c| h[(alive[r], alive[c])]);
-    let inv = sub.try_inverse().unwrap_or_else(|| DMatrix::from_element(alive.len(), alive.len(), f64::NAN));
+    let inv = if sub.iter().all(|v| v.is_finite()) {
+        sub.try_inverse()
+            .unwrap_or_else(|| DMatrix::from_element(alive.len(), alive.len(), f64::NAN))
+    } else {
+        DMatrix::from_element(alive.len(), alive.len(), f64::NAN)
+    };
     let mut covariance = DMatrix::zeros(n, n);
     for (r, &a) in alive.iter().enumerate() {
         for (c, &b) in alive.iter().enumerate() {
             covariance[(kept[a], kept[b])] = inv[(r, c)] * stencils[a].scale * stencils[b].scale;
         }
     }
-    let errors = (0..n).map(|i| covariance[(i, i)].max(0.0).sqrt()).collect();
+    let errors = (0..n).map(|i| variance_to_error(covariance[(i, i)])).collect();
     RobustHesse { covariance, errors, evaluations, removed }
 }
 
@@ -272,6 +384,15 @@ pub fn apply(model: &crate::model::Model, result: &mut crate::fit::FitResult, lo
         })
         .collect();
     let active_bounds: Vec<(f64, f64)> = active_idx.iter().map(|&k| bounds[k]).collect();
+    let protected: Vec<usize> = active_idx
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, &k)| {
+            let model_idx = free[k];
+            let is_poi = model.pois.contains(&model_idx) || result.names[k] == model.poi;
+            is_poi.then_some(pos)
+        })
+        .collect();
     let point = result.point.clone();
     let nll = move |x: &[f64]| {
         let mut p = point.clone();
@@ -280,7 +401,7 @@ pub fn apply(model: &crate::model::Model, result: &mut crate::fit::FitResult, lo
         }
         model.nll(&p)
     };
-    let r = robust_hesse(&nll, &active_values, &active_errors, &active_bounds);
+    let r = robust_hesse_with_protected(&nll, &active_values, &active_errors, &active_bounds, &protected);
     let mut full_cov = DMatrix::zeros(result.names.len(), result.names.len());
     for (ra, &ia) in active_idx.iter().enumerate() {
         for (rb, &ib) in active_idx.iter().enumerate() {
@@ -288,7 +409,7 @@ pub fn apply(model: &crate::model::Model, result: &mut crate::fit::FitResult, lo
         }
     }
     let full_errors: Vec<f64> = (0..result.names.len())
-        .map(|i| full_cov[(i, i)].max(0.0).sqrt())
+        .map(|i| variance_to_error(full_cov[(i, i)]))
         .collect();
     log(&format!(
         "  robust Hessian: {} NLL evaluations, {} parameters removed",

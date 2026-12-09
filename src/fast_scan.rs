@@ -651,8 +651,8 @@ fn scan_parameter(
     // 4. Kinks / gradient or curvature discontinuities (verified via bisection).
     detect_kinks(model, reference, k, &points, lo, hi, config, &mut anomalies);
 
-    // 5. Asymmetry around the reference value.
-    let (asymmetry, asym_delta) = compute_asymmetry(model, reference, ref_nll, k, x0, lo, hi);
+    // 5. Asymmetry around the reference value (linear-detrended to measure true skewness).
+    let (asymmetry, asym_delta) = compute_asymmetry(model, reference, ref_nll, g_ref, k, x0, lo, hi);
     if asymmetry > config.asymmetry_threshold {
         anomalies.push(Anomaly {
             kind: AnomalyKind::Asymmetry,
@@ -922,17 +922,22 @@ fn bisect_c1_kink(
     None
 }
 
-/// Symmetric relative asymmetry of $\Delta\mathrm{NLL}$ around `x0` within `[lo, hi]`.
+/// Symmetric relative asymmetry of linear-detrended $\Delta\mathrm{NLL}$ around `x0` within `[lo, hi]`.
+///
+/// Subtracts the local tangent `g_ref * d` so an exact quadratic curve evaluated at a non-stationary
+/// reference (such as the pre-fit point) has zero asymmetry, measuring genuine odd-order skewness.
+#[allow(clippy::too_many_arguments)]
 fn compute_asymmetry(
     model: &Model,
     reference: &[f64],
     ref_nll: f64,
+    g_ref: f64,
     k: usize,
     x0: f64,
     lo: f64,
     hi: f64,
 ) -> (f64, Option<f64>) {
-    if !ref_nll.is_finite() || x0 <= lo || x0 >= hi {
+    if !ref_nll.is_finite() || !g_ref.is_finite() || x0 <= lo || x0 >= hi {
         return (0.0, None);
     }
     let max_half = (x0 - lo).min(hi - x0);
@@ -948,8 +953,8 @@ fn compute_asymmetry(
         if !(np.is_finite() && nm.is_finite()) {
             continue;
         }
-        let dp = np - ref_nll;
-        let dm = nm - ref_nll;
+        let dp = (np - ref_nll) - g_ref * d;
+        let dm = (nm - ref_nll) + g_ref * d;
         let mag = dp.abs().max(dm.abs());
         if mag < 1e-3 {
             continue;

@@ -47,6 +47,7 @@
 use std::cmp::Ordering;
 
 use serde_json::{json, Map, Value};
+use statrs::distribution::{ChiSquared, ContinuousCDF};
 
 use crate::diagnostics::Diagnostics;
 use crate::fit::FitResult;
@@ -234,13 +235,13 @@ pub fn rel_diff_asym_errs(
     }
     let (sx_lo, sx_hi) = (sx_lo.abs(), sx_hi.abs());
     let (sx0_lo, sx0_hi) = (sx0_lo.abs(), sx0_hi.abs());
-    if !(sx0_lo > 0.0 && sx0_hi > 0.0 && sx0_lo.is_finite() && sx0_hi.is_finite()) {
+    let (_, sx0_side) = side_errors(x, sx_lo, sx_hi, x0, sx0_lo, sx0_hi);
+    if !(sx0_side > 0.0 && sx0_side.is_finite()) {
         return (PullValue::Unconstrained, None, None);
     }
-    let (_, sx0_side) = side_errors(x, sx_lo, sx_hi, x0, sx0_lo, sx0_hi);
     let pull = PullValue::Defined((x - x0) / sx0_side);
-    let c_lo = sx_lo.is_finite().then_some(sx_lo / sx0_lo);
-    let c_hi = sx_hi.is_finite().then_some(sx_hi / sx0_hi);
+    let c_lo = (sx0_lo > 0.0 && sx0_lo.is_finite() && sx_lo.is_finite()).then_some(sx_lo / sx0_lo);
+    let c_hi = (sx0_hi > 0.0 && sx0_hi.is_finite() && sx_hi.is_finite()).then_some(sx_hi / sx0_hi);
     (pull, c_lo, c_hi)
 }
 
@@ -432,11 +433,11 @@ pub fn prior_of(model: &Model, k: usize) -> ParameterPrior {
         }
         if model.poisson.contains(&k) {
             let gobs = model.gobs[k];
-            let sigma = gobs.max(1.0).sqrt();
+            let (sigma_lo, sigma_hi) = poisson_prior_errors(gobs);
             return ParameterPrior {
                 value: gobs,
-                sigma_lo: sigma,
-                sigma_hi: sigma,
+                sigma_lo,
+                sigma_hi,
                 constrained: true,
                 kind: PriorKind::Poisson,
             };
@@ -772,13 +773,7 @@ impl PullTable {
                 sigma_lo: if p.constrained { s0_lo } else { 0.0 },
                 sigma_hi: if p.constrained { s0_hi } else { 0.0 },
                 constrained: p.constrained,
-                kind: if !p.constrained {
-                    PriorKind::Unconstrained
-                } else if (s0_lo - s0_hi).abs() <= 1e-12 * s0_hi.max(1.0) {
-                    PriorKind::Gaussian
-                } else {
-                    PriorKind::AsymmetricGaussian
-                },
+                kind: p.prior_kind,
             };
             let err_lo = (fit_val - fit_lo).abs();
             let err_hi = (fit_hi - fit_val).abs();
@@ -853,11 +848,16 @@ impl PullTable {
     }
 
     /// Plain-text formatted table (`diffNuisances.py` style).
+    ///
+    /// When `pull_def == PullDef::CompatAsym`, includes the deconvolved unconstrained data-only
+    /// estimate columns `(theta_D, sigma_D)` alongside the compatibility pull so the table exposes
+    /// the extra diagnostic information beyond `diffPullAsym` (`INF-04`).
     pub fn format_text(&self, top: Option<usize>) -> String {
         let shown = top.unwrap_or(self.rows.len()).min(self.rows.len());
         let rows = &self.rows[..shown];
         let has_b = rows.iter().any(|r| r.fit_b.is_some());
         let has_s = rows.iter().any(|r| r.fit_s.is_some());
+        let show_compat = self.pull_def == PullDef::CompatAsym;
         let name_w = rows
             .iter()
             .map(|r| r.name.len())
@@ -868,12 +868,17 @@ impl PullTable {
         let mut header = format!("{:<name_w$}", "parameter");
         if has_b {
             header.push_str(&format!("  {:>16} {:>10}", "b-only pull", "b-only s/s0"));
+            if show_compat {
+                header.push_str(&format!(" {:>12} {:>12}", "b-only th_D", "b-only sig_D"));
+            }
         }
         if has_s {
+            header.push_str(&format!("  {:>16} {:>10}", "s+b pull", "s+b s/s0"));
+            if show_compat {
+                header.push_str(&format!(" {:>12} {:>12}", "s+b th_D", "s+b sig_D"));
+            }
             header.push_str(&format!(
-                "  {:>16} {:>10} {:>9} {:>11}",
-                "s+b pull",
-                "s+b s/s0",
+                " {:>9} {:>11}",
                 format!("rho({})", self.poi),
                 format!("d{} (lin)", self.poi)
             ));
@@ -889,9 +894,18 @@ impl PullTable {
             if has_b {
                 let (p, c) = format_fit_pair(row.fit_b.as_ref(), self.pull_def);
                 line.push_str(&format!("  {:>16} {:>10}", p, c));
+                if show_compat {
+                    let (td, sd) = format_compat_data_only(row.fit_b.as_ref());
+                    line.push_str(&format!(" {:>12} {:>12}", td, sd));
+                }
             }
             if has_s {
                 let (p, c) = format_fit_pair(row.fit_s.as_ref(), self.pull_def);
+                line.push_str(&format!("  {:>16} {:>10}", p, c));
+                if show_compat {
+                    let (td, sd) = format_compat_data_only(row.fit_s.as_ref());
+                    line.push_str(&format!(" {:>12} {:>12}", td, sd));
+                }
                 let rho = row
                     .fit_s
                     .and_then(|f| f.rho_poi)
@@ -902,7 +916,7 @@ impl PullTable {
                     .and_then(|f| f.approx_impact)
                     .map(|v| format!("{v:+.4}"))
                     .unwrap_or_else(|| "-".into());
-                line.push_str(&format!("  {:>16} {:>10} {:>9} {:>11}", p, c, rho, imp));
+                line.push_str(&format!(" {:>9} {:>11}", rho, imp));
             }
             lines.push(line);
         }
@@ -915,6 +929,7 @@ impl PullTable {
         let rows = &self.rows[..shown];
         let has_b = rows.iter().any(|r| r.fit_b.is_some());
         let has_s = rows.iter().any(|r| r.fit_s.is_some());
+        let show_compat = self.pull_def == PullDef::CompatAsym;
 
         let mut cols = vec!["Parameter".to_string(), "Prior".to_string()];
         let mut align = vec!["---".to_string(), "---".to_string()];
@@ -922,18 +937,24 @@ impl PullTable {
             cols.push(format!("B-only ({})", self.pull_def.as_str()));
             cols.push("B-only σ/σ₀".to_string());
             align.extend(["---:".to_string(), "---:".to_string()]);
+            if show_compat {
+                cols.push("B-only θ_D".to_string());
+                cols.push("B-only σ_D".to_string());
+                align.extend(["---:".to_string(), "---:".to_string()]);
+            }
         }
         if has_s {
             cols.push(format!("S+B ({})", self.pull_def.as_str()));
             cols.push("S+B σ/σ₀".to_string());
+            align.extend(["---:".to_string(), "---:".to_string()]);
+            if show_compat {
+                cols.push("S+B θ_D".to_string());
+                cols.push("S+B σ_D".to_string());
+                align.extend(["---:".to_string(), "---:".to_string()]);
+            }
             cols.push(format!("ρ(θ, {})", self.poi));
             cols.push(format!("Δ{} (linear)", self.poi));
-            align.extend([
-                "---:".to_string(),
-                "---:".to_string(),
-                "---:".to_string(),
-                "---:".to_string(),
-            ]);
+            align.extend(["---:".to_string(), "---:".to_string()]);
         }
 
         let mut lines = vec![
@@ -946,11 +967,21 @@ impl PullTable {
                 let (p, c) = format_fit_pair(row.fit_b.as_ref(), self.pull_def);
                 cells.push(p);
                 cells.push(c);
+                if show_compat {
+                    let (td, sd) = format_compat_data_only(row.fit_b.as_ref());
+                    cells.push(td);
+                    cells.push(sd);
+                }
             }
             if has_s {
                 let (p, c) = format_fit_pair(row.fit_s.as_ref(), self.pull_def);
                 cells.push(p);
                 cells.push(c);
+                if show_compat {
+                    let (td, sd) = format_compat_data_only(row.fit_s.as_ref());
+                    cells.push(td);
+                    cells.push(sd);
+                }
                 cells.push(
                     row.fit_s
                         .and_then(|f| f.rho_poi)
@@ -975,6 +1006,7 @@ impl PullTable {
         let rows = &self.rows[..shown];
         let has_b = rows.iter().any(|r| r.fit_b.is_some());
         let has_s = rows.iter().any(|r| r.fit_s.is_some());
+        let show_compat = self.pull_def == PullDef::CompatAsym;
 
         let mut col_spec = String::from("l");
         let mut headers = vec!["Parameter".to_string()];
@@ -982,11 +1014,22 @@ impl PullTable {
             col_spec.push_str("rr");
             headers.push(format!("B-only ({})", latex_escape(self.pull_def.as_str())));
             headers.push(r"B-only $\hat{\sigma}/\sigma_0$".to_string());
+            if show_compat {
+                col_spec.push_str("rr");
+                headers.push(r"B-only $\hat{\theta}_D$".to_string());
+                headers.push(r"B-only $\sigma_D$".to_string());
+            }
         }
         if has_s {
-            col_spec.push_str("rrrr");
+            col_spec.push_str("rr");
             headers.push(format!("S+B ({})", latex_escape(self.pull_def.as_str())));
             headers.push(r"S+B $\hat{\sigma}/\sigma_0$".to_string());
+            if show_compat {
+                col_spec.push_str("rr");
+                headers.push(r"S+B $\hat{\theta}_D$".to_string());
+                headers.push(r"S+B $\sigma_D$".to_string());
+            }
+            col_spec.push_str("rr");
             headers.push(format!(r"$\rho(\theta, {})$", latex_escape(&self.poi)));
             headers.push(format!(r"$\Delta \hat{{{}}}$", latex_escape(&self.poi)));
         }
@@ -1004,11 +1047,21 @@ impl PullTable {
                 let (p, c) = format_fit_pair_latex(row.fit_b.as_ref(), self.pull_def);
                 cells.push(p);
                 cells.push(c);
+                if show_compat {
+                    let (td, sd) = format_compat_data_only_latex(row.fit_b.as_ref());
+                    cells.push(td);
+                    cells.push(sd);
+                }
             }
             if has_s {
                 let (p, c) = format_fit_pair_latex(row.fit_s.as_ref(), self.pull_def);
                 cells.push(p);
                 cells.push(c);
+                if show_compat {
+                    let (td, sd) = format_compat_data_only_latex(row.fit_s.as_ref());
+                    cells.push(td);
+                    cells.push(sd);
+                }
                 cells.push(
                     row.fit_s
                         .and_then(|f| f.rho_poi)
@@ -1098,12 +1151,55 @@ fn cmp_opt_asc(a: Option<f64>, b: Option<f64>) -> Ordering {
     }
 }
 
+fn poisson_prior_errors(gobs: f64) -> (f64, f64) {
+    // 68.27% central Garwood / Gamma-quantile interval for Poisson(gobs | theta), smooth for
+    // both integer gmN counts and continuous Asimov global observables.
+    const TAIL: f64 = 0.158_655_253_931_457_07;
+    if !gobs.is_finite() || gobs < 0.0 {
+        let s = gobs.abs().max(1.0).sqrt();
+        return (s, s);
+    }
+    let sigma_lo = if gobs > 0.0 {
+        ChiSquared::new(2.0 * gobs)
+            .ok()
+            .map(|d| (gobs - 0.5 * d.inverse_cdf(TAIL)).max(0.0))
+            .filter(|v| v.is_finite())
+            .unwrap_or_else(|| gobs.sqrt())
+    } else {
+        0.0
+    };
+    let sigma_hi = ChiSquared::new(2.0 * (gobs + 1.0))
+        .ok()
+        .map(|d| (0.5 * d.inverse_cdf(1.0 - TAIL) - gobs).max(0.0))
+        .filter(|v| v.is_finite())
+        .unwrap_or_else(|| gobs.max(1.0).sqrt());
+    (sigma_lo, sigma_hi)
+}
+
 fn format_fit_pair(fp: Option<&FitPulls>, def: PullDef) -> (String, String) {
     match fp {
         Some(f) => (
             f.pull(def).format_short(),
             f.constraint
                 .map(|c| g(c, 3))
+                .unwrap_or_else(|| "-".into()),
+        ),
+        None => ("-".into(), "-".into()),
+    }
+}
+
+fn format_compat_data_only(fp: Option<&FitPulls>) -> (String, String) {
+    match fp {
+        Some(f) => (
+            f.compat
+                .data_only_value
+                .filter(|v| v.is_finite())
+                .map(|v| format!("{v:+.3}"))
+                .unwrap_or_else(|| "-".into()),
+            f.compat
+                .data_only_err
+                .filter(|v| v.is_finite())
+                .map(|v| g(v, 3))
                 .unwrap_or_else(|| "-".into()),
         ),
         None => ("-".into(), "-".into()),
@@ -1123,6 +1219,24 @@ fn format_fit_pair_latex(fp: Option<&FitPulls>, def: PullDef) -> (String, String
                 .unwrap_or_else(|| "--".into());
             (p, c)
         }
+        None => ("--".into(), "--".into()),
+    }
+}
+
+fn format_compat_data_only_latex(fp: Option<&FitPulls>) -> (String, String) {
+    match fp {
+        Some(f) => (
+            f.compat
+                .data_only_value
+                .filter(|v| v.is_finite())
+                .map(|v| format!("${v:+.3}$"))
+                .unwrap_or_else(|| "--".into()),
+            f.compat
+                .data_only_err
+                .filter(|v| v.is_finite())
+                .map(|v| format!("${}$", g(v, 3)))
+                .unwrap_or_else(|| "--".into()),
+        ),
         None => ("--".into(), "--".into()),
     }
 }
