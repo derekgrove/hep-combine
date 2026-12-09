@@ -1418,12 +1418,14 @@ fn build_cli_provenance(
         prov = prov.with_seed(s);
     }
     if !shape_files.is_empty() {
-        let mut entries: Vec<String> = Vec::with_capacity(shape_files.len());
-        for sf in shape_files {
-            let digest =
-                hep_combine::provenance::sha256_file(sf).map_err(|e| e.to_string())?;
-            entries.push(format!("{}={digest}", sf.display()));
-        }
+        prov = prov
+            .with_shape_files(shape_files)
+            .map_err(|e| e.to_string())?;
+        let mut entries: Vec<String> = prov
+            .shape_files
+            .iter()
+            .map(|d| format!("{}={}", d.path, d.sha256))
+            .collect();
         entries.sort();
         entries.dedup();
         prov = prov.with_extra("shape_files", entries.join(";"));
