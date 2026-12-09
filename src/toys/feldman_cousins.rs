@@ -19,11 +19,228 @@ use rayon::prelude::*;
 use crate::model::Model;
 use crate::pyfmt::g;
 
-use super::test_stats::{evaluate_fc_profile, evaluate_test_stat_multi_poi};
+use super::test_stats::{
+    evaluate_fc_profile, evaluate_fc_profile_with_hint, evaluate_test_stat_multi_poi,
+    evaluate_test_stat_multi_poi_with_hint,
+};
 use super::{
     derive_toy_seed, CrnSequence, CrnShiftTable, CrnSlotMap, OtherPoisPolicy, ToyGeneratorState,
     ToyMode,
 };
+
+/// Cache of previously prepared 1D conditional fits `(r, cond_point)` so grid points,
+/// auto-extensions, and bisection evaluations warm-start from the nearest evaluated `r` (`TOY-14`).
+struct FcStartCache {
+    entries: Vec<(f64, Vec<f64>)>,
+}
+
+impl FcStartCache {
+    fn new() -> Self {
+        FcStartCache {
+            entries: Vec::new(),
+        }
+    }
+
+    fn nearest(&self, r: f64) -> Option<&[f64]> {
+        self.entries
+            .iter()
+            .min_by(|(ra, _), (rb, _)| (ra - r).abs().total_cmp(&(rb - r).abs()))
+            .map(|(_, pt)| pt.as_slice())
+    }
+
+    fn record(&mut self, r: f64, pt: &[f64]) {
+        if !self.entries.iter().any(|(rx, _)| (rx - r).abs() <= 1e-12) {
+            self.entries.push((r, pt.to_vec()));
+        }
+    }
+}
+
+/// Prepare 1D `ToyGeneratorState`s for a sorted slice of `rs`, warm-starting each conditional fit
+/// from the nearest previously prepared `r` (`TOY-14`).
+fn prepare_fc_1d_states(
+    model: &Model,
+    poi_name: &str,
+    rs: &[f64],
+    mode: ToyMode,
+    cache: &mut FcStartCache,
+) -> Result<Vec<ToyGeneratorState>, String> {
+    if rs.is_empty() {
+        return Ok(Vec::new());
+    }
+    if mode != ToyMode::Frequentist {
+        return rs
+            .par_iter()
+            .map(|&r| {
+                ToyGeneratorState::prepare_with_policy(
+                    model,
+                    &[(poi_name.to_string(), r)],
+                    mode,
+                    OtherPoisPolicy::FixExplicitOnly,
+                )
+            })
+            .collect();
+    }
+
+    // Choose anchor closest to any already-cached r (or model.initial[poi] if cache is empty).
+    let anchor = if cache.entries.is_empty() {
+        let r_init = model.initial[model.primary_poi()];
+        rs.iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| (*a - r_init).abs().total_cmp(&(*b - r_init).abs()))
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    } else {
+        rs.iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let da = cache
+                    .entries
+                    .iter()
+                    .map(|(rx, _)| (rx - *a).abs())
+                    .fold(f64::INFINITY, f64::min);
+                let db = cache
+                    .entries
+                    .iter()
+                    .map(|(rx, _)| (rx - *b).abs())
+                    .fold(f64::INFINITY, f64::min);
+                da.total_cmp(&db)
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    };
+
+    let anchor_state = ToyGeneratorState::prepare_with_start(
+        model,
+        &[(poi_name.to_string(), rs[anchor])],
+        mode,
+        OtherPoisPolicy::FixExplicitOnly,
+        cache.nearest(rs[anchor]),
+    )?;
+    let anchor_pt = anchor_state.base_params().to_vec();
+
+    // Sweep left and right from `anchor` in parallel, carrying each point's solved `cond_point`
+    // to its immediate neighbor.
+    let (left_res, right_res) = rayon::join(
+        || -> Result<Vec<ToyGeneratorState>, String> {
+            let mut out = Vec::with_capacity(anchor);
+            let mut prev = anchor_pt.clone();
+            for &r in rs[..anchor].iter().rev() {
+                let st = ToyGeneratorState::prepare_with_start(
+                    model,
+                    &[(poi_name.to_string(), r)],
+                    mode,
+                    OtherPoisPolicy::FixExplicitOnly,
+                    Some(&prev),
+                )?;
+                prev = st.base_params().to_vec();
+                out.push(st);
+            }
+            out.reverse();
+            Ok(out)
+        },
+        || -> Result<Vec<ToyGeneratorState>, String> {
+            let mut out = Vec::with_capacity(rs.len() - anchor - 1);
+            let mut prev = anchor_pt.clone();
+            for &r in &rs[anchor + 1..] {
+                let st = ToyGeneratorState::prepare_with_start(
+                    model,
+                    &[(poi_name.to_string(), r)],
+                    mode,
+                    OtherPoisPolicy::FixExplicitOnly,
+                    Some(&prev),
+                )?;
+                prev = st.base_params().to_vec();
+                out.push(st);
+            }
+            Ok(out)
+        },
+    );
+
+    let mut states = Vec::with_capacity(rs.len());
+    states.extend(left_res?);
+    states.push(anchor_state);
+    states.extend(right_res?);
+    for (&r, st) in rs.iter().zip(&states) {
+        cache.record(r, st.base_params());
+    }
+    Ok(states)
+}
+
+/// Prepare 2D `ToyGeneratorState`s in row-major `(ix, iy)` order, warm-starting each point from
+/// its immediate grid neighbor (`TOY-14`).
+fn prepare_fc_2d_states(
+    model: &Model,
+    poi_x: (&str, &[f64]),
+    poi_y: (&str, &[f64]),
+    mode: ToyMode,
+) -> Result<Vec<ToyGeneratorState>, String> {
+    let nx = poi_x.1.len();
+    let ny = poi_y.1.len();
+    if mode != ToyMode::Frequentist {
+        let coords: Vec<(f64, f64)> = poi_x
+            .1
+            .iter()
+            .flat_map(|&x| poi_y.1.iter().map(move |&y| (x, y)))
+            .collect();
+        return coords
+            .into_par_iter()
+            .map(|(x, y)| {
+                ToyGeneratorState::prepare_with_policy(
+                    model,
+                    &[(poi_x.0.to_string(), x), (poi_y.0.to_string(), y)],
+                    mode,
+                    OtherPoisPolicy::FixExplicitOnly,
+                )
+            })
+            .collect();
+    }
+
+    // Prepare the first column (iy = 0) along x, warm-starting each row from the previous row.
+    let y0 = poi_y.1[0];
+    let mut col0 = Vec::with_capacity(nx);
+    let mut prev_x: Option<Vec<f64>> = None;
+    for &x in poi_x.1 {
+        let st = ToyGeneratorState::prepare_with_start(
+            model,
+            &[(poi_x.0.to_string(), x), (poi_y.0.to_string(), y0)],
+            mode,
+            OtherPoisPolicy::FixExplicitOnly,
+            prev_x.as_deref(),
+        )?;
+        prev_x = Some(st.base_params().to_vec());
+        col0.push(st);
+    }
+
+    // Sweep each row across y in parallel, warm-starting each cell from its left neighbor.
+    let rows: Vec<Vec<ToyGeneratorState>> = col0
+        .into_par_iter()
+        .enumerate()
+        .map(|(ix, first_st)| -> Result<Vec<ToyGeneratorState>, String> {
+            let x = poi_x.1[ix];
+            let mut row = Vec::with_capacity(ny);
+            let mut prev = first_st.base_params().to_vec();
+            row.push(first_st);
+            for &y in &poi_y.1[1..] {
+                let st = ToyGeneratorState::prepare_with_start(
+                    model,
+                    &[(poi_x.0.to_string(), x), (poi_y.0.to_string(), y)],
+                    mode,
+                    OtherPoisPolicy::FixExplicitOnly,
+                    Some(&prev),
+                )?;
+                prev = st.base_params().to_vec();
+                row.push(st);
+            }
+            Ok(row)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let mut flat = Vec::with_capacity(nx * ny);
+    for row in rows {
+        flat.extend(row);
+    }
+    Ok(flat)
+}
 
 const TAIL_EPS: f64 = 1e-9;
 
@@ -154,18 +371,50 @@ pub fn feldman_cousins_point(
     poi_vals: &[(String, f64)],
     opts: &FeldmanCousinsOptions,
 ) -> Result<FcPointResult, String> {
+    feldman_cousins_point_with_start(model, poi_vals, opts, None)
+}
+
+fn feldman_cousins_point_with_start(
+    model: &Model,
+    poi_vals: &[(String, f64)],
+    opts: &FeldmanCousinsOptions,
+    start_hint: Option<&[f64]>,
+) -> Result<FcPointResult, String> {
+    validate_fc_point_opts(poi_vals, opts, "feldman_cousins_point")?;
+    let state = ToyGeneratorState::prepare_with_start(
+        model,
+        poi_vals,
+        opts.toy_mode,
+        OtherPoisPolicy::FixExplicitOnly,
+        start_hint,
+    )?;
+    feldman_cousins_point_from_state(model, poi_vals, opts, &state)
+}
+
+fn validate_fc_point_opts(
+    poi_vals: &[(String, f64)],
+    opts: &FeldmanCousinsOptions,
+    ctx: &str,
+) -> Result<(), String> {
     if !(opts.cl > 0.0 && opts.cl < 1.0) {
-        return Err(format!(
-            "feldman_cousins_point: cl must be in (0, 1), got {}",
-            opts.cl
-        ));
+        return Err(format!("{ctx}: cl must be in (0, 1), got {}", opts.cl));
     }
     if opts.toys_per_point == 0 {
-        return Err("feldman_cousins_point: toys_per_point must be >= 1".into());
+        return Err(format!("{ctx}: toys_per_point must be >= 1"));
     }
     if poi_vals.is_empty() {
-        return Err("feldman_cousins_point: poi_vals must not be empty".into());
+        return Err(format!("{ctx}: poi_vals must not be empty"));
     }
+    Ok(())
+}
+
+fn feldman_cousins_point_from_state(
+    model: &Model,
+    poi_vals: &[(String, f64)],
+    opts: &FeldmanCousinsOptions,
+    state: &ToyGeneratorState,
+) -> Result<FcPointResult, String> {
+    validate_fc_point_opts(poi_vals, opts, "feldman_cousins_point")?;
 
     let primary_name = &model.names[model.primary_poi()];
     let is_1d_primary = poi_vals.len() == 1 && &poi_vals[0].0 == primary_name;
@@ -176,13 +425,8 @@ pub fn feldman_cousins_point(
         evaluate_test_stat_multi_poi(model, poi_vals)?
     };
 
-    let state = ToyGeneratorState::prepare_with_policy(
-        model,
-        poi_vals,
-        opts.toy_mode,
-        OtherPoisPolicy::FixExplicitOnly,
-    )?;
     let stream_tag = hash_fc_point(poi_vals);
+    let hint = Some(state.base_params());
 
     let q_toys: Vec<f64> = (0..opts.toys_per_point)
         .into_par_iter()
@@ -191,9 +435,9 @@ pub fn feldman_cousins_point(
             let toy = state.sample_one(model, i, toy_seed);
             let toy_model = toy.to_model(model);
             if is_1d_primary {
-                evaluate_fc_profile(&toy_model, poi_vals[0].1)
+                evaluate_fc_profile_with_hint(&toy_model, poi_vals[0].1, hint)
             } else {
-                evaluate_test_stat_multi_poi(&toy_model, poi_vals)
+                evaluate_test_stat_multi_poi_with_hint(&toy_model, poi_vals, hint)
             }
         })
         .collect::<Result<Vec<f64>, String>>()?;
@@ -291,13 +535,17 @@ pub fn feldman_cousins_1d_with_refine(
         opts.toy_mode.as_str()
     ));
 
+    let mut start_cache = FcStartCache::new();
+    let states = prepare_fc_1d_states(model, &poi_name, &r_grid, opts.toy_mode, &mut start_cache)?;
+
     let mut scan: Vec<FcPointResult> = r_grid
         .par_iter()
+        .zip(states.par_iter())
         .enumerate()
-        .map(|(p_idx, &r)| {
+        .map(|(p_idx, (&r, state))| {
             let mut pt_opts = opts.clone();
             pt_opts.seed = derive_toy_seed(opts.seed, 0xFC1D_0000_0000_0001, p_idx);
-            feldman_cousins_point(model, &[(poi_name.clone(), r)], &pt_opts)
+            feldman_cousins_point_from_state(model, &[(poi_name.clone(), r)], &pt_opts, state)
         })
         .collect::<Result<Vec<_>, String>>()?;
 
@@ -339,15 +587,23 @@ pub fn feldman_cousins_1d_with_refine(
                     }
                 })
                 .collect();
+            let ext_states =
+                prepare_fc_1d_states(model, &poi_name, &ext_rs, opts.toy_mode, &mut start_cache)?;
             let base_offset = scan.len();
             let ext_pts: Vec<FcPointResult> = ext_rs
                 .par_iter()
+                .zip(ext_states.par_iter())
                 .enumerate()
-                .map(|(k, &r)| {
+                .map(|(k, (&r, state))| {
                     let mut pt_opts = opts.clone();
                     pt_opts.seed =
                         derive_toy_seed(opts.seed, 0xFC1D_0000_0000_0001, base_offset + k);
-                    feldman_cousins_point(model, &[(poi_name.clone(), r)], &pt_opts)
+                    feldman_cousins_point_from_state(
+                        model,
+                        &[(poi_name.clone(), r)],
+                        &pt_opts,
+                        state,
+                    )
                 })
                 .collect::<Result<Vec<_>, String>>()?;
             log(&format!(
@@ -367,7 +623,7 @@ pub fn feldman_cousins_1d_with_refine(
         .iter()
         .enumerate()
         .max_by(|(_, a), (_, b)| a.p_value.total_cmp(&b.p_value))
-        .expect("points >= 2");
+        .ok_or_else(|| "feldman_cousins_1d: scan is empty".to_string())?;
 
     if peak_pt.p_value < alpha {
         return Err(format!(
@@ -380,10 +636,18 @@ pub fn feldman_cousins_1d_with_refine(
         ));
     }
 
-    let eval_bisect = |r: f64, tag_idx: usize| -> Result<FcPointResult, String> {
+    let mut eval_bisect = |r: f64, tag_idx: usize| -> Result<FcPointResult, String> {
         let mut pt_opts = opts.clone();
         pt_opts.seed = derive_toy_seed(opts.seed, 0xFC1D_B15E_0000_0002, tag_idx);
-        feldman_cousins_point(model, &[(poi_name.clone(), r)], &pt_opts)
+        let state = ToyGeneratorState::prepare_with_start(
+            model,
+            &[(poi_name.clone(), r)],
+            opts.toy_mode,
+            OtherPoisPolicy::FixExplicitOnly,
+            start_cache.nearest(r),
+        )?;
+        start_cache.record(r, state.base_params());
+        feldman_cousins_point_from_state(model, &[(poi_name.clone(), r)], &pt_opts, &state)
     };
 
     build_fc_1d_result(
@@ -394,7 +658,7 @@ pub fn feldman_cousins_1d_with_refine(
         scan,
         peak_idx,
         refine,
-        &eval_bisect,
+        &mut eval_bisect,
         "FeldmanCousins",
         log,
     )
@@ -411,6 +675,7 @@ pub fn feldman_cousins_2d(
     if poi_x.1.is_empty() || poi_y.1.is_empty() {
         return Err("feldman_cousins_2d: grid axes must not be empty".into());
     }
+    let states = prepare_fc_2d_states(model, poi_x, poi_y, opts.toy_mode)?;
     let coords: Vec<(usize, f64, f64)> = poi_x
         .1
         .iter()
@@ -420,13 +685,15 @@ pub fn feldman_cousins_2d(
         .collect();
     coords
         .into_par_iter()
-        .map(|(idx, x, y)| {
+        .zip(states.par_iter())
+        .map(|((idx, x, y), state)| {
             let mut pt_opts = opts.clone();
             pt_opts.seed = derive_toy_seed(opts.seed, 0xFC2D_0000_0000_0001, idx);
-            feldman_cousins_point(
+            feldman_cousins_point_from_state(
                 model,
                 &[(poi_x.0.to_string(), x), (poi_y.0.to_string(), y)],
                 &pt_opts,
+                state,
             )
         })
         .collect()
@@ -441,28 +708,25 @@ pub fn feldman_cousins_point_crn(
 ) -> Result<FcPointResult, String> {
     let slots = CrnSlotMap::from_model(model);
     let shifts = CrnShiftTable::new(opts.seed, slots.total_dims, CrnSequence::Sobol);
-    feldman_cousins_point_crn_with_tables(model, poi_vals, opts, &slots, &shifts)
+    validate_fc_point_opts(poi_vals, opts, "feldman_cousins_point_crn")?;
+    let state = ToyGeneratorState::prepare_with_policy(
+        model,
+        poi_vals,
+        opts.toy_mode,
+        OtherPoisPolicy::FixExplicitOnly,
+    )?;
+    feldman_cousins_point_crn_from_state(model, poi_vals, opts, &state, &slots, &shifts)
 }
 
-fn feldman_cousins_point_crn_with_tables(
+fn feldman_cousins_point_crn_from_state(
     model: &Model,
     poi_vals: &[(String, f64)],
     opts: &FeldmanCousinsOptions,
+    state: &ToyGeneratorState,
     slots: &CrnSlotMap,
     shifts: &CrnShiftTable,
 ) -> Result<FcPointResult, String> {
-    if !(opts.cl > 0.0 && opts.cl < 1.0) {
-        return Err(format!(
-            "feldman_cousins_point_crn: cl must be in (0, 1), got {}",
-            opts.cl
-        ));
-    }
-    if opts.toys_per_point == 0 {
-        return Err("feldman_cousins_point_crn: toys_per_point must be >= 1".into());
-    }
-    if poi_vals.is_empty() {
-        return Err("feldman_cousins_point_crn: poi_vals must not be empty".into());
-    }
+    validate_fc_point_opts(poi_vals, opts, "feldman_cousins_point_crn")?;
 
     let primary_name = &model.names[model.primary_poi()];
     let is_1d_primary = poi_vals.len() == 1 && &poi_vals[0].0 == primary_name;
@@ -473,22 +737,16 @@ fn feldman_cousins_point_crn_with_tables(
         evaluate_test_stat_multi_poi(model, poi_vals)?
     };
 
-    let state = ToyGeneratorState::prepare_with_policy(
-        model,
-        poi_vals,
-        opts.toy_mode,
-        OtherPoisPolicy::FixExplicitOnly,
-    )?;
-
+    let hint = Some(state.base_params());
     let q_toys: Vec<f64> = (0..opts.toys_per_point)
         .into_par_iter()
         .map(|i| {
             let toy = state.sample_one_crn(model, i, shifts, slots);
             let toy_model = toy.to_model(model);
             if is_1d_primary {
-                evaluate_fc_profile(&toy_model, poi_vals[0].1)
+                evaluate_fc_profile_with_hint(&toy_model, poi_vals[0].1, hint)
             } else {
-                evaluate_test_stat_multi_poi(&toy_model, poi_vals)
+                evaluate_test_stat_multi_poi_with_hint(&toy_model, poi_vals, hint)
             }
         })
         .collect::<Result<Vec<f64>, String>>()?;
@@ -586,14 +844,18 @@ pub fn feldman_cousins_1d_crn_with_refine(
 
     let slots = CrnSlotMap::from_model(model);
     let shifts = CrnShiftTable::new(opts.seed, slots.total_dims, CrnSequence::Sobol);
+    let mut start_cache = FcStartCache::new();
+    let states = prepare_fc_1d_states(model, &poi_name, &r_grid, opts.toy_mode, &mut start_cache)?;
 
     let mut scan: Vec<FcPointResult> = r_grid
         .par_iter()
-        .map(|&r| {
-            feldman_cousins_point_crn_with_tables(
+        .zip(states.par_iter())
+        .map(|(&r, state)| {
+            feldman_cousins_point_crn_from_state(
                 model,
                 &[(poi_name.clone(), r)],
                 opts,
+                state,
                 &slots,
                 &shifts,
             )
@@ -636,13 +898,17 @@ pub fn feldman_cousins_1d_crn_with_refine(
                     }
                 })
                 .collect();
+            let ext_states =
+                prepare_fc_1d_states(model, &poi_name, &ext_rs, opts.toy_mode, &mut start_cache)?;
             let ext_pts: Vec<FcPointResult> = ext_rs
                 .par_iter()
-                .map(|&r| {
-                    feldman_cousins_point_crn_with_tables(
+                .zip(ext_states.par_iter())
+                .map(|(&r, state)| {
+                    feldman_cousins_point_crn_from_state(
                         model,
                         &[(poi_name.clone(), r)],
                         opts,
+                        state,
                         &slots,
                         &shifts,
                     )
@@ -659,7 +925,7 @@ pub fn feldman_cousins_1d_crn_with_refine(
         .iter()
         .enumerate()
         .max_by(|(_, a), (_, b)| a.p_value.total_cmp(&b.p_value))
-        .expect("points >= 2");
+        .ok_or_else(|| "feldman_cousins_1d_crn: scan is empty".to_string())?;
 
     if peak_pt.p_value < alpha {
         return Err(format!(
@@ -672,11 +938,20 @@ pub fn feldman_cousins_1d_crn_with_refine(
         ));
     }
 
-    let eval_bisect = |r: f64, _tag_idx: usize| -> Result<FcPointResult, String> {
-        feldman_cousins_point_crn_with_tables(
+    let mut eval_bisect = |r: f64, _tag_idx: usize| -> Result<FcPointResult, String> {
+        let state = ToyGeneratorState::prepare_with_start(
+            model,
+            &[(poi_name.clone(), r)],
+            opts.toy_mode,
+            OtherPoisPolicy::FixExplicitOnly,
+            start_cache.nearest(r),
+        )?;
+        start_cache.record(r, state.base_params());
+        feldman_cousins_point_crn_from_state(
             model,
             &[(poi_name.clone(), r)],
             opts,
+            &state,
             &slots,
             &shifts,
         )
@@ -690,7 +965,7 @@ pub fn feldman_cousins_1d_crn_with_refine(
         scan,
         peak_idx,
         refine,
-        &eval_bisect,
+        &mut eval_bisect,
         "FeldmanCousins-CRN",
         log,
     )
@@ -709,6 +984,7 @@ pub fn feldman_cousins_2d_crn(
     }
     let slots = CrnSlotMap::from_model(model);
     let shifts = CrnShiftTable::new(opts.seed, slots.total_dims, CrnSequence::Sobol);
+    let states = prepare_fc_2d_states(model, poi_x, poi_y, opts.toy_mode)?;
     let coords: Vec<(f64, f64)> = poi_x
         .1
         .iter()
@@ -716,11 +992,13 @@ pub fn feldman_cousins_2d_crn(
         .collect();
     coords
         .into_par_iter()
-        .map(|(x, y)| {
-            feldman_cousins_point_crn_with_tables(
+        .zip(states.par_iter())
+        .map(|((x, y), state)| {
+            feldman_cousins_point_crn_from_state(
                 model,
                 &[(poi_x.0.to_string(), x), (poi_y.0.to_string(), y)],
                 opts,
+                state,
                 &slots,
                 &shifts,
             )
@@ -768,7 +1046,7 @@ fn build_fc_1d_result(
     scan: Vec<FcPointResult>,
     peak_idx: usize,
     refine: &FeldmanCousinsRefineOptions,
-    eval_point: &dyn Fn(f64, usize) -> Result<FcPointResult, String>,
+    eval_point: &mut dyn FnMut(f64, usize) -> Result<FcPointResult, String>,
     label: &str,
     log: &dyn Fn(&str),
 ) -> Result<FeldmanCousinsResult, String> {
@@ -939,7 +1217,7 @@ fn refine_fc_crossing(
     mut e1: f64,
     alpha: f64,
     refine: &FeldmanCousinsRefineOptions,
-    eval_point: &dyn Fn(f64, usize) -> Result<FcPointResult, String>,
+    eval_point: &mut dyn FnMut(f64, usize) -> Result<FcPointResult, String>,
     bisect_counter: &mut usize,
 ) -> Result<(f64, f64), String> {
     if refine.refine_bisection && refine.max_bisect_iters > 0 {

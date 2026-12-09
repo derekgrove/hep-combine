@@ -217,10 +217,13 @@ pub struct MultiDimOptions {
     pub tolerance: f64,
     /// Maximum Newton iterations forwarded to [`fit_with`] (default: `50`).
     pub max_newton: usize,
-    /// Enable bidirectional warm-started continuation sweeps for 1D and 2D profile grid scans
-    /// (`REV-STAT-14`, default: `true`): sweeps outward from the global best fit in both
-    /// directions and back from the outer edges (serpentine in 2D), retaining the strictly lowest
-    /// NLL at every grid point to avoid hysteresis or missed branches on multimodal likelihoods.
+    /// Enable parallel two-phase continuation sweeps for 1D and 2D profile grid scans
+    /// (`TOY-11`, `REV-STAT-14`, default: `true`): Phase 1 evaluates all grid points in parallel
+    /// across all CPU cores; Phase 2 runs parallel neighbor-seeded wavefront sweeps only when
+    /// non-convergence, concave NLL discontinuities, or nuisance branch jumps are detected,
+    /// recovering the exact lower envelope on multimodal likelihoods with full multi-core scaling
+    /// on smooth unimodal profiles. Set `false` (or use [`MultiDimOptions::with_continuation`])
+    /// to disable Phase 2 continuation sweeps.
     pub continuation: bool,
     /// Include diagonal-ray boundary crossings in addition to the `2K` axis-aligned extrema in
     /// [`MultiDimAlgo::Cross`] (`TOY-19`; default `false` to match CMS Combine's `1 + 2K` row count).
@@ -265,6 +268,13 @@ impl Default for MultiDimOptions {
 }
 
 impl MultiDimOptions {
+    /// Enable or disable parallel two-phase continuation sweeps for 1D and 2D grid scans
+    /// (`TOY-11`, `REV-STAT-14`).
+    pub fn with_continuation(mut self, continuation: bool) -> Self {
+        self.continuation = continuation;
+        self
+    }
+
     /// Effective 68% $\Delta\mathrm{NLL}$ target for `Singles`, `Impact`, and `Mus`.
     pub fn effective_delta_nll_68(&self) -> f64 {
         self.delta_nll.unwrap_or(if self.robust_fit || self.combine_exact_68 {
@@ -2165,12 +2175,172 @@ fn slot_to_point_outcome(
     (pt, deep)
 }
 
-/// 1D bidirectional warm-started continuation sweep (`REV-STAT-14`):
-/// 1. Sweeps outward in both `+` and `-` directions from the grid point closest to `best`.
-/// 2. Probes outer edges from `model.initial` when distinct from `best.point`.
-/// 3. Sweeps back from both outer edges (`n-1 -> 0` and `0 -> n-1`), keeping the strictly
-///    lower NLL at every grid point so bimodal / interference branches always yield the exact
-///    lower envelope.
+/// Maximum absolute shift across all non-POI coordinates between two full parameter vectors.
+fn nuisance_linf_distance(a: &[f64], b: &[f64], poi_indices: &[usize]) -> f64 {
+    a.iter()
+        .zip(b)
+        .enumerate()
+        .filter(|(k, _)| !poi_indices.contains(k))
+        .map(|(_, (&x, &y))| (x - y).abs())
+        .fold(0.0_f64, f64::max)
+}
+
+/// Median of a slice of finite values (`0.0` if empty).
+fn median_f64(values: &mut [f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_by(f64::total_cmp);
+    values[values.len() / 2]
+}
+
+/// Whether `cand` improves `cur` by more than `1e-6` NLL (or recovers a non-converged/non-finite
+/// slot), justifying wavefront propagation to adjacent grid cells.
+fn is_significant_slot_improvement(cand: &GridSlot, cur: &GridSlot) -> bool {
+    if !cand.nll.is_finite() {
+        return false;
+    }
+    if !cur.nll.is_finite() {
+        return true;
+    }
+    if cand.converged && !cur.converged && cand.nll <= cur.nll + 1e-6 {
+        return true;
+    }
+    cand.nll < cur.nll - 1e-6
+}
+
+/// Deduplicate `(target_idx, source_idx)` continuation candidates for one parallel wave, skipping
+/// redundant seeds on the same branch and keeping up to 2 distinct lowest-NLL seeds per target.
+fn dedup_wave_tasks(
+    mut tasks: Vec<(usize, usize)>,
+    slots: &[GridSlot],
+    poi_indices: &[usize],
+) -> Vec<(usize, usize)> {
+    tasks.retain(|&(dst, src)| {
+        if dst == src {
+            return false;
+        }
+        let s = &slots[src];
+        if !s.converged || !s.nll.is_finite() {
+            return false;
+        }
+        let d = &slots[dst];
+        if d.converged
+            && d.nll.is_finite()
+            && nuisance_linf_distance(&d.full_point, &s.full_point, poi_indices) <= 1e-4
+        {
+            return false;
+        }
+        true
+    });
+    tasks.sort_by(|&(d1, s1), &(d2, s2)| {
+        d1.cmp(&d2)
+            .then_with(|| slots[s1].nll.total_cmp(&slots[s2].nll))
+            .then_with(|| s1.cmp(&s2))
+    });
+
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(tasks.len());
+    let mut cur_dst: Option<usize> = None;
+    let mut kept_sources: Vec<usize> = Vec::with_capacity(2);
+    for (dst, src) in tasks {
+        if cur_dst != Some(dst) {
+            cur_dst = Some(dst);
+            kept_sources.clear();
+        }
+        if kept_sources.len() >= 2 {
+            continue;
+        }
+        let distinct = kept_sources.iter().all(|&prev_src| {
+            nuisance_linf_distance(
+                &slots[prev_src].full_point,
+                &slots[src].full_point,
+                poi_indices,
+            ) > 0.05
+        });
+        if distinct {
+            kept_sources.push(src);
+            out.push((dst, src));
+        }
+    }
+    out
+}
+
+/// Execute parallel neighbor-seeded continuation wavefront sweeps (`TOY-11`, `REV-STAT-14`):
+/// every wave evaluates all active `(target, source)` refits across all CPU cores via `rayon`,
+/// merging strictly improved slots and propagating only along cells that improved by `> 1e-6`.
+fn propagate_continuation_waves(
+    ctx: &EvalContext<'_>,
+    best: &FitResult,
+    all_coords: &[Vec<f64>],
+    slots: &mut [GridSlot],
+    initial_tasks: Vec<(usize, usize)>,
+    neighbors_of: impl Fn(usize) -> Vec<usize>,
+    max_waves: usize,
+) -> Result<(), String> {
+    let mut wave_tasks = dedup_wave_tasks(initial_tasks, slots, ctx.poi_indices);
+    for _wave in 0..max_waves {
+        if wave_tasks.is_empty() {
+            break;
+        }
+        let seeds: Vec<(usize, usize, Vec<f64>)> = wave_tasks
+            .into_iter()
+            .filter(|&(_, src)| slots[src].converged && slots[src].nll.is_finite())
+            .map(|(dst, src)| (dst, src, slots[src].full_point.clone()))
+            .collect();
+        if seeds.is_empty() {
+            break;
+        }
+
+        let evaluated: Vec<(usize, usize, GridSlot)> = seeds
+            .into_par_iter()
+            .map(|(dst, src, seed_pt)| {
+                let cand = eval_grid_slot(ctx, &all_coords[dst], &seed_pt, &best.point)?;
+                Ok((dst, src, cand))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+
+        let mut improved: Vec<(usize, usize)> = Vec::new();
+        for (dst, src, cand) in evaluated {
+            if is_better_slot(&cand, &slots[dst]) {
+                let sig = is_significant_slot_improvement(&cand, &slots[dst]);
+                slots[dst] = cand;
+                if sig {
+                    match improved.iter_mut().find(|(d, _)| *d == dst) {
+                        Some(entry) => entry.1 = src,
+                        None => improved.push((dst, src)),
+                    }
+                }
+            }
+        }
+
+        if improved.is_empty() {
+            break;
+        }
+
+        let mut next_tasks: Vec<(usize, usize)> = Vec::new();
+        for (u, src_of_u) in improved {
+            if !slots[u].converged || !slots[u].nll.is_finite() {
+                continue;
+            }
+            for v in neighbors_of(u) {
+                if v != src_of_u {
+                    next_tasks.push((v, u));
+                }
+            }
+        }
+        wave_tasks = dedup_wave_tasks(next_tasks, slots, ctx.poi_indices);
+    }
+    Ok(())
+}
+
+/// Parallel two-phase 1D continuation scan (`TOY-11`, `REV-STAT-14`):
+/// 1. **Phase 1 (Full Parallel Initial Pass):** Evaluates all `n` grid points (plus outer-edge
+///    probes from `model.initial` when distinct from `best.point`) in one `rayon::par_iter` batch.
+/// 2. **Phase 2 (Parallel Neighbor-Seeded Continuation Sweeps):** Inspects Phase 1 for unconverged
+///    or non-finite points, concave NLL discontinuities, improved edge seeds, or nuisance branch
+///    jumps. On smooth unimodal profiles, zero points are flagged (0 extra fits, 100% multi-core
+///    scaling); on multimodal/bifurcation profiles, parallel wavefront propagation recovers the
+///    exact lower envelope at every grid point.
 fn run_grid_1d_continuation(
     ctx: &EvalContext<'_>,
     best: &FitResult,
@@ -2180,208 +2350,167 @@ fn run_grid_1d_continuation(
     if n == 0 {
         return Ok(Vec::new());
     }
-    let best_r = best.point[ctx.poi_indices[0]];
-    let center = slice_coords
-        .iter()
-        .enumerate()
-        .min_by(|(_, a), (_, b)| {
-            (a[0] - best_r)
-                .abs()
-                .total_cmp(&(b[0] - best_r).abs())
+
+    let init_differs = n >= 2
+        && ctx
+            .model
+            .initial
+            .iter()
+            .zip(&best.point)
+            .any(|(a, b)| (a - b).abs() > 1e-6);
+
+    // Phase 1: evaluate all grid points + optional outer-edge probes from `model.initial` in parallel.
+    let mut jobs: Vec<(usize, bool)> = Vec::with_capacity(n + if init_differs { 2 } else { 0 });
+    for i in 0..n {
+        jobs.push((i, false));
+    }
+    if init_differs {
+        jobs.push((0, true));
+        jobs.push((n - 1, true));
+    }
+
+    let phase1: Vec<(usize, bool, GridSlot)> = jobs
+        .into_par_iter()
+        .map(|(i, use_init)| {
+            let start = if use_init {
+                ctx.model.initial.as_slice()
+            } else {
+                best.point.as_slice()
+            };
+            let slot = eval_grid_slot(ctx, &slice_coords[i], start, &best.point)?;
+            Ok((i, use_init, slot))
         })
-        .map(|(i, _)| i)
-        .unwrap_or(0);
-
-    let center_slot = eval_grid_slot(ctx, &slice_coords[center], &best.point, &best.point)?;
-    let center_seed = if center_slot.converged && center_slot.nll.is_finite() {
-        center_slot.full_point.clone()
-    } else {
-        best.point.clone()
-    };
-
-    // Pass 1: outward `+` (center+1..n) and `-` (center-1..=0) sweeps in parallel
-    let (right_res, left_res) = rayon::join(
-        || -> Result<Vec<GridSlot>, String> {
-            let mut out = Vec::with_capacity(n - center - 1);
-            let mut carry = center_seed.clone();
-            for coords in &slice_coords[center + 1..] {
-                let slot = eval_grid_slot(ctx, coords, &carry, &best.point)?;
-                if slot.converged && slot.nll.is_finite() {
-                    carry = slot.full_point.clone();
-                }
-                out.push(slot);
-            }
-            Ok(out)
-        },
-        || -> Result<Vec<GridSlot>, String> {
-            let mut out = Vec::with_capacity(center);
-            let mut carry = center_seed.clone();
-            for coords in slice_coords[..center].iter().rev() {
-                let slot = eval_grid_slot(ctx, coords, &carry, &best.point)?;
-                if slot.converged && slot.nll.is_finite() {
-                    carry = slot.full_point.clone();
-                }
-                out.push(slot);
-            }
-            out.reverse();
-            Ok(out)
-        },
-    );
+        .collect::<Result<Vec<_>, String>>()?;
 
     let mut slots: Vec<GridSlot> = Vec::with_capacity(n);
-    slots.extend(left_res?);
-    slots.push(center_slot);
-    slots.extend(right_res?);
+    let mut improved_edges: Vec<usize> = Vec::new();
+    for (i, use_init, slot) in phase1 {
+        if !use_init {
+            slots.push(slot);
+        } else if is_better_slot(&slot, &slots[i]) {
+            let sig = is_significant_slot_improvement(&slot, &slots[i]);
+            slots[i] = slot;
+            if sig {
+                improved_edges.push(i);
+            }
+        }
+    }
 
     if n <= 1 {
         return Ok(slots);
     }
 
-    // Probe outer edges from `model.initial` if it differs meaningfully from `best.point`
-    let init_differs = ctx
-        .model
-        .initial
-        .iter()
-        .zip(&best.point)
-        .any(|(a, b)| (a - b).abs() > 1e-6);
-    if init_differs {
-        for edge in [0usize, n - 1] {
-            let alt = eval_grid_slot(ctx, &slice_coords[edge], &ctx.model.initial, &best.point)?;
-            if is_better_slot(&alt, &slots[edge]) {
-                slots[edge] = alt;
+    // Detect any points or adjacent pairs requiring Phase 2 neighbor-seeded continuation.
+    let mut initial_tasks: Vec<(usize, usize)> = Vec::new();
+
+    // 1. Unconverged or non-finite points seeded from converged neighbors.
+    for (i, slot) in slots.iter().enumerate() {
+        if !slot.converged || !slot.nll.is_finite() {
+            if i > 0 {
+                initial_tasks.push((i, i - 1));
+            }
+            if i + 1 < n {
+                initial_tasks.push((i, i + 1));
             }
         }
     }
 
-    // Pass 2: reverse sweeps from both outer edges (`n-1 -> 0` and `0 -> n-1`) in parallel,
-    // propagating any branch entered near either edge back across the full scan range.
-    let right_edge_seed = if slots[n - 1].converged && slots[n - 1].nll.is_finite() {
-        slots[n - 1].full_point.clone()
-    } else {
-        best.point.clone()
-    };
-    let left_edge_seed = if slots[0].converged && slots[0].nll.is_finite() {
-        slots[0].full_point.clone()
-    } else {
-        best.point.clone()
-    };
+    // 2. Outer edges improved by `model.initial` probes.
+    for edge in improved_edges {
+        if edge == 0 {
+            initial_tasks.push((1, 0));
+        } else if edge + 1 == n {
+            initial_tasks.push((n - 2, n - 1));
+        }
+    }
 
-    let (rtl_res, ltr_res) = rayon::join(
-        || -> Result<Vec<(usize, GridSlot)>, String> {
-            let mut out = Vec::with_capacity(n - 1);
-            let mut carry = right_edge_seed;
-            for i in (0..n - 1).rev() {
-                let cand = eval_grid_slot(ctx, &slice_coords[i], &carry, &best.point)?;
-                if cand.converged && cand.nll.is_finite() {
-                    carry = cand.full_point.clone();
+    // 3. Genuine non-smooth concave NLL kinks or local spikes (ignoring smooth concave flanks
+    //    like lnN-dominated `(ln r)^2` tails where excess << 5% of local slope variation).
+    for i in 1..(n - 1) {
+        if slots[i - 1].converged
+            && slots[i].converged
+            && slots[i + 1].converged
+            && slots[i - 1].nll.is_finite()
+            && slots[i].nll.is_finite()
+            && slots[i + 1].nll.is_finite()
+        {
+            let x_lo = slice_coords[i - 1][0];
+            let x_mid = slice_coords[i][0];
+            let x_hi = slice_coords[i + 1][0];
+            let span = x_hi - x_lo;
+            if span.abs() > 1e-15 {
+                let t = ((x_mid - x_lo) / span).clamp(0.0, 1.0);
+                let nll_interp = (1.0 - t) * slots[i - 1].nll + t * slots[i + 1].nll;
+                let excess = slots[i].nll - nll_interp;
+                let local_spike =
+                    slots[i].nll > slots[i - 1].nll + 1e-3 && slots[i].nll > slots[i + 1].nll + 1e-3;
+                let step_scale =
+                    (slots[i].nll - slots[i - 1].nll).abs() + (slots[i + 1].nll - slots[i].nll).abs();
+                if local_spike || (excess > 1e-3 && excess > 0.05 * step_scale) {
+                    initial_tasks.push((i, i - 1));
+                    initial_tasks.push((i, i + 1));
                 }
-                out.push((i, cand));
             }
-            Ok(out)
-        },
-        || -> Result<Vec<(usize, GridSlot)>, String> {
-            let mut out = Vec::with_capacity(n - 1);
-            let mut carry = left_edge_seed;
-            for (i, coords) in slice_coords.iter().enumerate().skip(1) {
-                let cand = eval_grid_slot(ctx, coords, &carry, &best.point)?;
-                if cand.converged && cand.nll.is_finite() {
-                    carry = cand.full_point.clone();
-                }
-                out.push((i, cand));
-            }
-            Ok(out)
-        },
-    );
+        }
+    }
 
-    for (i, cand) in rtl_res? {
-        if is_better_slot(&cand, &slots[i]) {
-            slots[i] = cand;
+    // 4. Nuisance parameter branch jumps between adjacent converged points.
+    let mut edge_dists: Vec<(usize, f64)> = Vec::with_capacity(n - 1);
+    let mut raw_dists: Vec<f64> = Vec::with_capacity(n - 1);
+    for i in 0..(n - 1) {
+        if slots[i].converged
+            && slots[i + 1].converged
+            && slots[i].nll.is_finite()
+            && slots[i + 1].nll.is_finite()
+        {
+            let d = nuisance_linf_distance(
+                &slots[i].full_point,
+                &slots[i + 1].full_point,
+                ctx.poi_indices,
+            );
+            edge_dists.push((i, d));
+            raw_dists.push(d);
         }
     }
-    for (i, cand) in ltr_res? {
-        if is_better_slot(&cand, &slots[i]) {
-            slots[i] = cand;
+    let med_d = median_f64(&mut raw_dists);
+    let jump_thresh = (5.0 * med_d).max(0.25);
+    for (i, d) in edge_dists {
+        if d > jump_thresh {
+            initial_tasks.push((i, i + 1));
+            initial_tasks.push((i + 1, i));
         }
     }
+
+    // Phase 2: parallel wavefront propagation (0 fits when `initial_tasks` is empty).
+    propagate_continuation_waves(
+        ctx,
+        best,
+        slice_coords,
+        &mut slots,
+        initial_tasks,
+        |u| {
+            let mut nb = Vec::with_capacity(2);
+            if u > 0 {
+                nb.push(u - 1);
+            }
+            if u + 1 < n {
+                nb.push(u + 1);
+            }
+            nb
+        },
+        n,
+    )?;
 
     Ok(slots)
 }
 
-/// Select the lowest-NLL already-converged 4-neighbor seed for 2D cell `(ix, iy)`.
-fn best_neighbor_seed<'a>(
-    board: &'a [Option<GridSlot>],
-    nx: usize,
-    ny: usize,
-    ix: usize,
-    iy: usize,
-    fallback: &'a [f64],
-) -> &'a [f64] {
-    let mut best_ref: Option<&GridSlot> = None;
-    let neighbors = [
-        ix.checked_sub(1).map(|x| (x, iy)),
-        (ix + 1 < nx).then_some((ix + 1, iy)),
-        iy.checked_sub(1).map(|y| (ix, y)),
-        (iy + 1 < ny).then_some((ix, iy + 1)),
-    ];
-    for nb in neighbors.into_iter().flatten() {
-        if let Some(slot) = board[nb.0 * ny + nb.1].as_ref() {
-            if slot.converged && slot.nll.is_finite() {
-                let better = match best_ref {
-                    None => true,
-                    Some(cur) => slot.nll < cur.nll - 1e-12,
-                };
-                if better {
-                    best_ref = Some(slot);
-                }
-            }
-        }
-    }
-    best_ref.map_or(fallback, |s| s.full_point.as_slice())
-}
-
-/// Run one 2D serpentine continuation sweep over `order`, warm-starting every cell from the best
-/// already-converged 4-neighbor visited during this sweep (or the serpentine predecessor).
-fn run_2d_serpentine_pass(
-    ctx: &EvalContext<'_>,
-    xs: &[f64],
-    ys: &[f64],
-    best: &FitResult,
-    base_slots: &[GridSlot],
-    order: &[(usize, usize)],
-) -> Result<Vec<Option<GridSlot>>, String> {
-    let (nx, ny) = (xs.len(), ys.len());
-    let mut pass_board: Vec<Option<GridSlot>> = vec![None; nx * ny];
-    if order.is_empty() {
-        return Ok(pass_board);
-    }
-    let first = order[0];
-    let first_idx = first.0 * ny + first.1;
-    let mut carry = if base_slots[first_idx].converged && base_slots[first_idx].nll.is_finite() {
-        base_slots[first_idx].full_point.clone()
-    } else {
-        best.point.clone()
-    };
-    pass_board[first_idx] = Some(base_slots[first_idx].clone());
-
-    for &(ix, iy) in &order[1..] {
-        let idx = ix * ny + iy;
-        let seed = best_neighbor_seed(&pass_board, nx, ny, ix, iy, &carry);
-        let coords = [xs[ix], ys[iy]];
-        let cand = eval_grid_slot(ctx, &coords, seed, &best.point)?;
-        if cand.converged && cand.nll.is_finite() {
-            carry = cand.full_point.clone();
-        }
-        pass_board[idx] = Some(cand);
-    }
-    Ok(pass_board)
-}
-
-/// 2D bidirectional warm-started continuation scan (`REV-STAT-14`):
-/// 1. Expands outward from the grid cell `(cx, cy)` closest to `best`, warm-starting each cell
-///    from its best already-converged 4-neighbor.
-/// 2. Runs forward AND reverse serpentine sweeps across the entire 2D grid (in parallel),
-///    warm-starting every cell from the best already-converged neighbor, and retains the lowest
-///    NLL at every `(ix, iy)` in lexicographical order `ix * ny + iy`.
+/// Parallel two-phase 2D continuation scan (`TOY-11`, `REV-STAT-14`):
+/// 1. **Phase 1 (Full Parallel Initial Pass):** Evaluates all `nx * ny` grid cells (plus the 4
+///    outer corners from `model.initial` when distinct from `best.point`) in one `rayon::par_iter`.
+/// 2. **Phase 2 (Parallel Neighbor-Seeded Wavefront Sweeps):** Detects unconverged/non-finite
+///    cells, improved corner probes, concave NLL discontinuities along either axis, or nuisance
+///    branch jumps across any 4-neighbor edge, then sweeps lower-envelope branches in parallel
+///    waves across the 2D grid. Zero extra fits are performed on smooth unimodal grids.
 fn run_grid_2d_continuation(
     ctx: &EvalContext<'_>,
     best: &FitResult,
@@ -2393,122 +2522,223 @@ fn run_grid_2d_continuation(
     if total == 0 {
         return Ok(Vec::new());
     }
-    let best_x = best.point[ctx.poi_indices[0]];
-    let best_y = best.point[ctx.poi_indices[1]];
-    let cx = xs
+
+    let all_coords: Vec<Vec<f64>> = xs
         .iter()
-        .enumerate()
-        .min_by(|(_, a), (_, b)| (*a - best_x).abs().total_cmp(&(*b - best_x).abs()))
-        .map(|(i, _)| i)
-        .unwrap_or(0);
-    let cy = ys
-        .iter()
-        .enumerate()
-        .min_by(|(_, a), (_, b)| (*a - best_y).abs().total_cmp(&(*b - best_y).abs()))
-        .map(|(i, _)| i)
-        .unwrap_or(0);
-
-    // Pass 1: Center-outward expansion from (cx, cy) along cross axes then 4 quadrants
-    let mut board: Vec<Option<GridSlot>> = vec![None; total];
-    let center_slot = eval_grid_slot(ctx, &[xs[cx], ys[cy]], &best.point, &best.point)?;
-    board[cx * ny + cy] = Some(center_slot);
-
-    let eval_cell = |board: &mut [Option<GridSlot>], ix: usize, iy: usize| -> Result<(), String> {
-        let seed = best_neighbor_seed(board, nx, ny, ix, iy, &best.point).to_vec();
-        let slot = eval_grid_slot(ctx, &[xs[ix], ys[iy]], &seed, &best.point)?;
-        board[ix * ny + iy] = Some(slot);
-        Ok(())
-    };
-
-    for ix in (cx + 1)..nx {
-        eval_cell(&mut board, ix, cy)?;
-    }
-    for ix in (0..cx).rev() {
-        eval_cell(&mut board, ix, cy)?;
-    }
-    for iy in (cy + 1)..ny {
-        eval_cell(&mut board, cx, iy)?;
-    }
-    for iy in (0..cy).rev() {
-        eval_cell(&mut board, cx, iy)?;
-    }
-    for ix in (cx + 1)..nx {
-        for iy in (cy + 1)..ny {
-            eval_cell(&mut board, ix, iy)?;
-        }
-        for iy in (0..cy).rev() {
-            eval_cell(&mut board, ix, iy)?;
-        }
-    }
-    for ix in (0..cx).rev() {
-        for iy in (cy + 1)..ny {
-            eval_cell(&mut board, ix, iy)?;
-        }
-        for iy in (0..cy).rev() {
-            eval_cell(&mut board, ix, iy)?;
-        }
-    }
-
-    let mut slots: Vec<GridSlot> = board
-        .into_iter()
-        .map(|opt| opt.expect("every 2D grid cell visited in Pass 1"))
+        .flat_map(|&x| ys.iter().map(move |&y| vec![x, y]))
         .collect();
+
+    let init_differs = total >= 2
+        && ctx
+            .model
+            .initial
+            .iter()
+            .zip(&best.point)
+            .any(|(a, b)| (a - b).abs() > 1e-6);
+
+    let mut jobs: Vec<(usize, bool)> = Vec::with_capacity(total + if init_differs { 4 } else { 0 });
+    for idx in 0..total {
+        jobs.push((idx, false));
+    }
+    if init_differs {
+        let mut corners = vec![
+            0usize,
+            ny - 1,
+            (nx - 1) * ny,
+            (nx - 1) * ny + (ny - 1),
+        ];
+        corners.sort_unstable();
+        corners.dedup();
+        for c in corners {
+            jobs.push((c, true));
+        }
+    }
+
+    // Phase 1: full parallel evaluation of every 2D cell (+ outer corner probes).
+    let phase1: Vec<(usize, bool, GridSlot)> = jobs
+        .into_par_iter()
+        .map(|(idx, use_init)| {
+            let start = if use_init {
+                ctx.model.initial.as_slice()
+            } else {
+                best.point.as_slice()
+            };
+            let slot = eval_grid_slot(ctx, &all_coords[idx], start, &best.point)?;
+            Ok((idx, use_init, slot))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let mut slots: Vec<GridSlot> = Vec::with_capacity(total);
+    let mut improved_corners: Vec<usize> = Vec::new();
+    for (idx, use_init, slot) in phase1 {
+        if !use_init {
+            slots.push(slot);
+        } else if is_better_slot(&slot, &slots[idx]) {
+            let sig = is_significant_slot_improvement(&slot, &slots[idx]);
+            slots[idx] = slot;
+            if sig {
+                improved_corners.push(idx);
+            }
+        }
+    }
 
     if total <= 1 {
         return Ok(slots);
     }
 
-    // Probe the 4 outer corners from `model.initial` if distinct from `best.point`
-    let init_differs = ctx
-        .model
-        .initial
-        .iter()
-        .zip(&best.point)
-        .any(|(a, b)| (a - b).abs() > 1e-6);
-    if init_differs {
-        for &(ix, iy) in &[(0, 0), (0, ny - 1), (nx - 1, 0), (nx - 1, ny - 1)] {
-            let idx = ix * ny + iy;
-            let alt = eval_grid_slot(ctx, &[xs[ix], ys[iy]], &ctx.model.initial, &best.point)?;
-            if is_better_slot(&alt, &slots[idx]) {
-                slots[idx] = alt;
+    let neighbors_2d = |idx: usize| -> Vec<usize> {
+        let ix = idx / ny;
+        let iy = idx % ny;
+        let mut nb = Vec::with_capacity(4);
+        if ix > 0 {
+            nb.push((ix - 1) * ny + iy);
+        }
+        if ix + 1 < nx {
+            nb.push((ix + 1) * ny + iy);
+        }
+        if iy > 0 {
+            nb.push(ix * ny + (iy - 1));
+        }
+        if iy + 1 < ny {
+            nb.push(ix * ny + (iy + 1));
+        }
+        nb
+    };
+
+    let mut initial_tasks: Vec<(usize, usize)> = Vec::new();
+
+    // 1. Unconverged or non-finite cells seeded from converged 4-neighbors.
+    for (idx, slot) in slots.iter().enumerate() {
+        if !slot.converged || !slot.nll.is_finite() {
+            for nb in neighbors_2d(idx) {
+                initial_tasks.push((idx, nb));
             }
         }
     }
 
-    // Pass 2: Forward and reverse serpentine sweeps in parallel
-    let mut serp_fwd: Vec<(usize, usize)> = Vec::with_capacity(total);
+    // 2. Outer corners improved by `model.initial` probes.
+    for c in improved_corners {
+        for nb in neighbors_2d(c) {
+            initial_tasks.push((nb, c));
+        }
+    }
+
+    // 3. Genuine non-smooth concave NLL kinks or local spikes along X and Y slices.
+    for ix in 1..nx.saturating_sub(1) {
+        let span = xs[ix + 1] - xs[ix - 1];
+        if span.abs() <= 1e-15 {
+            continue;
+        }
+        let t = ((xs[ix] - xs[ix - 1]) / span).clamp(0.0, 1.0);
+        for iy in 0..ny {
+            let lo = (ix - 1) * ny + iy;
+            let mid = ix * ny + iy;
+            let hi = (ix + 1) * ny + iy;
+            if slots[lo].converged
+                && slots[mid].converged
+                && slots[hi].converged
+                && slots[lo].nll.is_finite()
+                && slots[mid].nll.is_finite()
+                && slots[hi].nll.is_finite()
+            {
+                let nll_interp = (1.0 - t) * slots[lo].nll + t * slots[hi].nll;
+                let excess = slots[mid].nll - nll_interp;
+                let local_spike =
+                    slots[mid].nll > slots[lo].nll + 1e-3 && slots[mid].nll > slots[hi].nll + 1e-3;
+                let step_scale =
+                    (slots[mid].nll - slots[lo].nll).abs() + (slots[hi].nll - slots[mid].nll).abs();
+                if local_spike || (excess > 1e-3 && excess > 0.05 * step_scale) {
+                    initial_tasks.push((mid, lo));
+                    initial_tasks.push((mid, hi));
+                }
+            }
+        }
+    }
+    for iy in 1..ny.saturating_sub(1) {
+        let span = ys[iy + 1] - ys[iy - 1];
+        if span.abs() <= 1e-15 {
+            continue;
+        }
+        let t = ((ys[iy] - ys[iy - 1]) / span).clamp(0.0, 1.0);
+        for ix in 0..nx {
+            let lo = ix * ny + (iy - 1);
+            let mid = ix * ny + iy;
+            let hi = ix * ny + (iy + 1);
+            if slots[lo].converged
+                && slots[mid].converged
+                && slots[hi].converged
+                && slots[lo].nll.is_finite()
+                && slots[mid].nll.is_finite()
+                && slots[hi].nll.is_finite()
+            {
+                let nll_interp = (1.0 - t) * slots[lo].nll + t * slots[hi].nll;
+                let excess = slots[mid].nll - nll_interp;
+                let local_spike =
+                    slots[mid].nll > slots[lo].nll + 1e-3 && slots[mid].nll > slots[hi].nll + 1e-3;
+                let step_scale =
+                    (slots[mid].nll - slots[lo].nll).abs() + (slots[hi].nll - slots[mid].nll).abs();
+                if local_spike || (excess > 1e-3 && excess > 0.05 * step_scale) {
+                    initial_tasks.push((mid, lo));
+                    initial_tasks.push((mid, hi));
+                }
+            }
+        }
+    }
+
+    // 4. Nuisance parameter branch jumps across all 4-neighbor edges.
+    let mut edge_dists: Vec<(usize, usize, f64)> = Vec::with_capacity(2 * total);
+    let mut raw_dists: Vec<f64> = Vec::with_capacity(2 * total);
     for ix in 0..nx {
-        if ix % 2 == 0 {
-            for iy in 0..ny {
-                serp_fwd.push((ix, iy));
+        for iy in 0..ny {
+            let u = ix * ny + iy;
+            if !slots[u].converged || !slots[u].nll.is_finite() {
+                continue;
             }
-        } else {
-            for iy in (0..ny).rev() {
-                serp_fwd.push((ix, iy));
+            if ix + 1 < nx {
+                let v = (ix + 1) * ny + iy;
+                if slots[v].converged && slots[v].nll.is_finite() {
+                    let d = nuisance_linf_distance(
+                        &slots[u].full_point,
+                        &slots[v].full_point,
+                        ctx.poi_indices,
+                    );
+                    edge_dists.push((u, v, d));
+                    raw_dists.push(d);
+                }
+            }
+            if iy + 1 < ny {
+                let v = ix * ny + (iy + 1);
+                if slots[v].converged && slots[v].nll.is_finite() {
+                    let d = nuisance_linf_distance(
+                        &slots[u].full_point,
+                        &slots[v].full_point,
+                        ctx.poi_indices,
+                    );
+                    edge_dists.push((u, v, d));
+                    raw_dists.push(d);
+                }
             }
         }
     }
-    let mut serp_rev = serp_fwd.clone();
-    serp_rev.reverse();
+    let med_d = median_f64(&mut raw_dists);
+    let jump_thresh = (5.0 * med_d).max(0.25);
+    for (u, v, d) in edge_dists {
+        if d > jump_thresh {
+            initial_tasks.push((u, v));
+            initial_tasks.push((v, u));
+        }
+    }
 
-    let (fwd_res, rev_res) = rayon::join(
-        || run_2d_serpentine_pass(ctx, xs, ys, best, &slots, &serp_fwd),
-        || run_2d_serpentine_pass(ctx, xs, ys, best, &slots, &serp_rev),
-    );
-    for (idx, opt) in fwd_res?.into_iter().enumerate() {
-        if let Some(cand) = opt {
-            if is_better_slot(&cand, &slots[idx]) {
-                slots[idx] = cand;
-            }
-        }
-    }
-    for (idx, opt) in rev_res?.into_iter().enumerate() {
-        if let Some(cand) = opt {
-            if is_better_slot(&cand, &slots[idx]) {
-                slots[idx] = cand;
-            }
-        }
-    }
+    // Phase 2: parallel wavefront propagation across the 2D grid (0 fits on smooth unimodal grids).
+    propagate_continuation_waves(
+        ctx,
+        best,
+        &all_coords,
+        &mut slots,
+        initial_tasks,
+        neighbors_2d,
+        nx + ny,
+    )?;
 
     Ok(slots)
 }
@@ -2606,7 +2836,7 @@ fn run_grid(
         slice_coords.len(),
         total,
         if use_cont_1d || use_cont_2d {
-            " (bidirectional continuation)"
+            " (parallel continuation)"
         } else {
             ""
         }
@@ -2987,11 +3217,10 @@ fn run_contour2d(
         // contours, keep the marching-squares polylines so topology and boundary intersections stay exact!
         let ms_single_closed = ms_loops.len() == 1
             && ms_loops[0].len() >= 4
-            && {
+            && ms_loops[0].last().copied().is_some_and(|last| {
                 let first = ms_loops[0][0];
-                let last = *ms_loops[0].last().unwrap();
                 (first.0 - last.0).hypot(first.1 - last.1) <= 1e-6 * x_span.hypot(y_span)
-            };
+            });
 
         let loops = if all_rays_interior && ms_single_closed && radial_points.len() == n_rays {
             let mut closed = radial_points.clone();

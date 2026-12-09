@@ -808,8 +808,22 @@ impl ToyGeneratorState {
         mode: ToyMode,
         other_pois: OtherPoisPolicy,
     ) -> Result<Self, String> {
+        Self::prepare_with_start(model, poi_vals, mode, other_pois, None)
+    }
+
+    /// Prepare the generating state with an explicit [`OtherPoisPolicy`] and optional warm-start
+    /// parameter vector `start_hint` (e.g. from the nearest previously evaluated `r` in `HybridNew`
+    /// or `FeldmanCousins`, `TOY-14`).
+    pub(crate) fn prepare_with_start(
+        model: &Model,
+        poi_vals: &[(String, f64)],
+        mode: ToyMode,
+        other_pois: OtherPoisPolicy,
+        start_hint: Option<&[f64]>,
+    ) -> Result<Self, String> {
         let mut fixed_poi_indices = Vec::with_capacity(poi_vals.len().max(model.pois.len()));
-        let mut effective_fixed: Vec<(String, f64)> = Vec::with_capacity(poi_vals.len().max(model.pois.len()));
+        let mut effective_fixed: Vec<(String, f64)> =
+            Vec::with_capacity(poi_vals.len().max(model.pois.len()));
         for (name, val) in poi_vals {
             if !val.is_finite() {
                 return Err(format!("generate_toys: POI '{name}' value {val} is not finite"));
@@ -842,7 +856,10 @@ impl ToyGeneratorState {
 
         match mode {
             ToyMode::Frequentist => {
-                let mut start = model.nominal(signal_strength);
+                let mut start = match start_hint {
+                    Some(hint) if hint.len() == model.names.len() => hint.to_vec(),
+                    _ => model.nominal(signal_strength),
+                };
                 for (&idx, (_, val)) in fixed_poi_indices.iter().zip(&effective_fixed) {
                     start[idx] = *val;
                 }
@@ -897,10 +914,7 @@ impl ToyGeneratorState {
     ) -> Self {
         match mode {
             ToyMode::Frequentist => {
-                let (expected_counts, _) = model.expected(&base_params);
-                let nu_c = model.cell_coeffs(&base_params);
-                let nu_b = model.sum_by_bin(model.cell_yields(&base_params).into_iter());
-                let (bb_x_hat, _) = model.bb_profile(&nu_c, &nu_b);
+                let (expected_counts, bb_x_hat) = model.expected(&base_params);
                 ToyGeneratorState {
                     mode,
                     base_params,
@@ -943,6 +957,43 @@ impl ToyGeneratorState {
         }
     }
 
+    /// Sample frequentist toy `(gobs, bb_gobs)` using the precomputed `self.bb_x_hat` centers
+    /// hoisted in [`Self::from_fitted_point`] instead of recomputing `bb_profile` per toy (`TOY-14`).
+    /// Preserves bit-identical RNG stream and sampling distributions with [`Model::sample_gobs_for_toy`].
+    fn sample_gobs_from_hoisted(&self, model: &Model, rng: &mut Rng) -> (Vec<f64>, Vec<f64>) {
+        let mut gobs = model.gobs.clone();
+        for c in &model.constraints {
+            if model.is_constraint_ignored(c.index) || model.constant.contains(&c.index) {
+                continue;
+            }
+            let (lo, hi) = model.gobs_bounds[c.index];
+            gobs[c.index] = crate::model::sample_within(lo, hi, || {
+                c.sample_gobs(self.base_params[c.index], rng)
+            });
+        }
+        for &k in &model.poisson {
+            if model.is_constraint_ignored(k) || model.constant.contains(&k) {
+                continue;
+            }
+            let (lo, hi) = model.gobs_bounds[k];
+            let mu = self.base_params[k].max(0.0);
+            gobs[k] = if mu <= 0.0 {
+                0.0_f64.clamp(lo, hi)
+            } else {
+                crate::model::sample_within(lo, hi, || rng.poisson(mu))
+            };
+        }
+        let mut bb_gobs = model.bb_gobs.clone();
+        for (j, slot) in bb_gobs.iter_mut().enumerate().take(model.bins.len()) {
+            if model.bb[j] && model.bb_frozen[j].is_none() {
+                let (lo, hi) = model.bb_effective_bounds(j);
+                let center = self.bb_x_hat[j];
+                *slot = crate::model::sample_within(lo, hi, || rng.normal(center, 1.0));
+            }
+        }
+        (gobs, bb_gobs)
+    }
+
     /// Generate a single deterministic toy at `index` using Common Random Numbers (CRN) latent
     /// draws keyed strictly by `(seed, index)` (independent of `r`), mapped via exact inverse CDFs.
     pub(crate) fn sample_one_crn(
@@ -959,10 +1010,11 @@ impl ToyGeneratorState {
                     .map(|j| {
                         if model.channel_mask[j] {
                             model.n_obs[j]
-                        } else {
-                            let dim = slots.bin_slot[j].expect("unmasked bin has CRN slot");
+                        } else if let Some(dim) = slots.bin_slot[j] {
                             let u = shifts.uniform(index, dim);
                             poisson_icdf(self.expected_counts[j].max(0.0), u)
+                        } else {
+                            model.n_obs[j]
                         }
                     })
                     .collect();
@@ -971,7 +1023,9 @@ impl ToyGeneratorState {
                     if model.is_constraint_ignored(c.index) || model.constant.contains(&c.index) {
                         continue;
                     }
-                    let dim = slots.param_slot[c.index].expect("constrained param has CRN slot");
+                    let Some(dim) = slots.param_slot[c.index] else {
+                        continue;
+                    };
                     let u = shifts.uniform(index, dim);
                     let (lo, hi) = model.gobs_bounds[c.index];
                     // Matches Combine's RooBifurGauss sigma_down / sigma_up swap when drawing gobs.
@@ -988,7 +1042,9 @@ impl ToyGeneratorState {
                     if model.is_constraint_ignored(k) || model.constant.contains(&k) {
                         continue;
                     }
-                    let dim = slots.param_slot[k].expect("poisson param has CRN slot");
+                    let Some(dim) = slots.param_slot[k] else {
+                        continue;
+                    };
                     let u = shifts.uniform(index, dim);
                     let (lo, hi) = model.gobs_bounds[k];
                     let mu = self.base_params[k].max(0.0);
@@ -1001,7 +1057,9 @@ impl ToyGeneratorState {
                 let mut bb_gobs = model.bb_gobs.clone();
                 for (j, slot) in bb_gobs.iter_mut().enumerate().take(model.bins.len()) {
                     if model.bb[j] && model.bb_frozen[j].is_none() {
-                        let dim = slots.bb_slot[j].expect("active BB bin has CRN slot");
+                        let Some(dim) = slots.bb_slot[j] else {
+                            continue;
+                        };
                         let u = shifts.uniform(index, dim);
                         let (lo, hi) = model.bb_effective_bounds(j);
                         *slot = normal_icdf_truncated(self.bb_x_hat[j], 1.0, lo, hi, u);
@@ -1059,19 +1117,25 @@ impl ToyGeneratorState {
                                 let x_j = match model.bb_frozen[j] {
                                     Some(v) => v,
                                     None => {
-                                        let dim = slots.bb_slot[j].expect("active BB bin has CRN slot");
-                                        let u = shifts.uniform(index, dim);
-                                        let (lo, hi) = model.bb_effective_bounds(j);
-                                        normal_icdf_truncated(model.bb_gobs[j], 1.0, lo, hi, u)
+                                        if let Some(dim) = slots.bb_slot[j] {
+                                            let u = shifts.uniform(index, dim);
+                                            let (lo, hi) = model.bb_effective_bounds(j);
+                                            normal_icdf_truncated(model.bb_gobs[j], 1.0, lo, hi, u)
+                                        } else {
+                                            model.bb_gobs[j]
+                                        }
                                     }
                                 };
                                 t[j] * x_j
                             } else {
                                 0.0
                             };
-                            let dim = slots.bin_slot[j].expect("unmasked bin has CRN slot");
-                            let u = shifts.uniform(index, dim);
-                            poisson_icdf((nu_b[j] + shift).max(0.0), u)
+                            if let Some(dim) = slots.bin_slot[j] {
+                                let u = shifts.uniform(index, dim);
+                                poisson_icdf((nu_b[j] + shift).max(0.0), u)
+                            } else {
+                                model.n_obs[j]
+                            }
                         }
                     })
                     .collect();
@@ -1089,10 +1153,11 @@ impl ToyGeneratorState {
                     .map(|j| {
                         if model.channel_mask[j] {
                             model.n_obs[j]
-                        } else {
-                            let dim = slots.bin_slot[j].expect("unmasked bin has CRN slot");
+                        } else if let Some(dim) = slots.bin_slot[j] {
                             let u = shifts.uniform(index, dim);
                             poisson_icdf(self.expected_counts[j].max(0.0), u)
+                        } else {
+                            model.n_obs[j]
                         }
                     })
                     .collect();
@@ -1122,7 +1187,7 @@ impl ToyGeneratorState {
                         }
                     })
                     .collect();
-                let (gobs, bb_gobs) = model.sample_gobs_for_toy(&self.base_params, &mut rng);
+                let (gobs, bb_gobs) = self.sample_gobs_from_hoisted(model, &mut rng);
                 ToyDataset {
                     seed: toy_seed,
                     index,
