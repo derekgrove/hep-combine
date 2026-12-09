@@ -234,7 +234,8 @@ fn analytic_2d_correlated_gaussian_all_modes_exact() {
 
     // 1d. Cross at 68% (1-sigma 2D -> 2*dNLL = 2.295749) and 95% (5.991465)
     for (cl, expected_2dnll) in [(CL_1SIGMA, TWO_DELTA_NLL_2D_68), (0.95, TWO_DELTA_NLL_2D_95)] {
-        let res_cross = multi_dim_fit(
+        // Default `include_diagonal_rays = false` (TOY-19): best fit + 4 axis-aligned extrema = 5 points.
+        let res_cross_axis = multi_dim_fit(
             &model,
             &MultiDimOptions {
                 algo: MultiDimAlgo::Cross,
@@ -244,7 +245,20 @@ fn analytic_2d_correlated_gaussian_all_modes_exact() {
             &quiet,
         )
         .unwrap();
-        // Best fit + 4 axis-aligned extrema + 4 diagonal crossings = 9 points
+        assert_eq!(res_cross_axis.points.len(), 5);
+
+        // Opt-in `include_diagonal_rays = true`: best fit + 4 axis-aligned extrema + 4 diagonal crossings = 9 points.
+        let res_cross = multi_dim_fit(
+            &model,
+            &MultiDimOptions {
+                algo: MultiDimAlgo::Cross,
+                cl,
+                include_diagonal_rays: true,
+                ..MultiDimOptions::default()
+            },
+            &quiet,
+        )
+        .unwrap();
         assert_eq!(res_cross.points.len(), 9);
         let r_scale = expected_2dnll.sqrt();
         // Axis extrema: points[1] = x_min, points[2] = x_max, points[3] = y_min, points[4] = y_max

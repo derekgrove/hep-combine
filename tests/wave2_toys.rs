@@ -258,7 +258,8 @@ fn all_six_test_stats_match_live_combine_oracle() {
 
     // At r = 0.05 (hat_r = 0.2 > r = 0.05):
     //   Combine LHC     = 0.0
-    //   Combine Profile = +0.37496224 (same as LHC-feldman-cousins t_tilde_mu)
+    //   Combine LHCFC   = -0.37496224 (signFlipDef = 2: negative when hat_r > mu, TOY-07)
+    //   Combine Profile = +0.37496224 (non-negative two-sided profile LR used by LHC-feldman-cousins)
     //   Combine LEP     = +0.39257421 (positive: data is more signal-like than B-only!)
     //   Combine TEV     = +0.38862446
     let q_lhc_lo = evaluate_test_stat(&model, TestStatKind::Lhc, 0.05).unwrap();
@@ -268,7 +269,7 @@ fn all_six_test_stats_match_live_combine_oracle() {
     let q_tev_lo = evaluate_test_stat(&model, TestStatKind::Tev, 0.05).unwrap();
 
     assert_eq!(q_lhc_lo, 0.0, "LHC must zero when hat_r > mu");
-    assert!((q_lhcfc_lo - 0.374962).abs() < 1e-4, "LHCFC(0.05) = {q_lhcfc_lo}");
+    assert!((q_lhcfc_lo - (-0.374962)).abs() < 1e-4, "LHCFC(0.05) = {q_lhcfc_lo}");
     assert!((q_prof_lo - 0.374962).abs() < 1e-4, "Profile(0.05) = {q_prof_lo}");
     assert!((q_lep_lo - 0.392574).abs() < 1e-4, "LEP(0.05) = {q_lep_lo}");
     assert!((q_tev_lo - 0.388624).abs() < 1e-4, "TEV(0.05) = {q_tev_lo}");
@@ -697,7 +698,8 @@ fn cluster_batch_script_generator_produces_valid_condor_and_slurm_bundles() {
     assert!(slurm.submit_script.contains("#SBATCH --array=0-11"));
     assert!(slurm.submit_script.contains("#SBATCH --cpus-per-task=8"));
     assert!(slurm.submit_script.contains("#SBATCH --partition=cms"));
-    assert!(slurm.merge_command.contains("hybrid-grid merge"));
+    assert!(slurm.merge_command.contains("hybrid-limits --from-grid"));
+    assert!(slurm.merge_command.contains("--grid-out"));
 
     // Verify writing bundle to a directory succeeds cleanly.
     let dir = temp_path("batch_bundle_dir");

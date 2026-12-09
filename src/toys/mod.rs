@@ -37,9 +37,10 @@ use crate::likelihood::{norm_cdf, norm_isf, norm_ppf, norm_sf};
 use crate::model::Model;
 
 pub use feldman_cousins::{
-    compare_fc_crn_pair, feldman_cousins_1d, feldman_cousins_1d_crn, feldman_cousins_2d,
+    compare_fc_crn_pair, feldman_cousins_1d, feldman_cousins_1d_crn,
+    feldman_cousins_1d_crn_with_refine, feldman_cousins_1d_with_refine, feldman_cousins_2d,
     feldman_cousins_2d_crn, feldman_cousins_point, feldman_cousins_point_crn, FcPointResult,
-    FeldmanCousinsOptions, FeldmanCousinsResult,
+    FeldmanCousinsOptions, FeldmanCousinsRefineOptions, FeldmanCousinsResult,
 };
 pub use hybrid_new::{
     compare_crn_pair, eval_hypo_test, eval_hypo_test_crn, eval_hypo_test_crn_with_sequence,
@@ -48,7 +49,7 @@ pub use hybrid_new::{
     limit_from_grid, load_grid, merge_grids, save_grid, summarize_crn_grid, BatchBackend,
     BatchBundle, BatchConfig, CrnHybridNewResult, CrnPairSummary, CrnSummary, HybridNewGrid,
     HybridNewOptions, HybridNewResult, HybridRule, HybridSignificanceResult, HypoTestPoint,
-    ImportanceSampledSignificance, ImportanceSamplingConfig,
+    ImportanceSampledSignificance, ImportanceSamplingConfig, StopReason,
 };
 pub use lee::{
     chi2_to_one_sided_upcrossings, count_upcrossings, count_upcrossings_in_range,
@@ -62,6 +63,21 @@ pub use test_stats::{
 /// Schema identifier stored in saved toy JSON files.
 pub const TOYS_FORMAT: &str = "hep_combine_toys_v1";
 const LEGACY_TOYS_FORMAT: &str = "combine_fit_toys_v1";
+
+/// Policy controlling how model POIs not explicitly listed in `poi_vals` are handled during
+/// toy preparation (`TOY-12`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum OtherPoisPolicy {
+    /// Fix ALL model POIs during the conditional fit / prior draw: explicit `poi_vals` at their
+    /// specified values, and any remaining `model.pois` at their `model.initial` values.
+    /// Matches CMS Combine's `GenerateOnly` and `GoodnessOfFit` `--toysFrequentist` rule.
+    #[default]
+    FixAllPois,
+    /// Fix only the explicitly supplied `poi_vals`, profiling any other model POIs against data
+    /// during the conditional fit. Matches CMS Combine's `HybridNew` / `FeldmanCousins` 1D scans
+    /// on multi-POI models where secondary POIs act as profiled nuisances.
+    FixExplicitOnly,
+}
 
 /// Nuisance-parameter treatment during Monte Carlo pseudo-experiment generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -775,13 +791,25 @@ impl ToyGeneratorState {
         &self.bb_x_hat
     }
 
-    /// Prepare the generating state once before throwing `n_toys` parallel pseudo-experiments.
+    /// Prepare the generating state once before throwing `n_toys` parallel pseudo-experiments
+    /// (fixing only explicitly listed `poi_vals`, for `HybridNew` / `FeldmanCousins`).
     pub(crate) fn prepare(
         model: &Model,
         poi_vals: &[(String, f64)],
         mode: ToyMode,
     ) -> Result<Self, String> {
-        let mut fixed_poi_indices = Vec::with_capacity(poi_vals.len());
+        Self::prepare_with_policy(model, poi_vals, mode, OtherPoisPolicy::FixExplicitOnly)
+    }
+
+    /// Prepare the generating state with an explicit [`OtherPoisPolicy`] (`TOY-12`).
+    pub(crate) fn prepare_with_policy(
+        model: &Model,
+        poi_vals: &[(String, f64)],
+        mode: ToyMode,
+        other_pois: OtherPoisPolicy,
+    ) -> Result<Self, String> {
+        let mut fixed_poi_indices = Vec::with_capacity(poi_vals.len().max(model.pois.len()));
+        let mut effective_fixed: Vec<(String, f64)> = Vec::with_capacity(poi_vals.len().max(model.pois.len()));
         for (name, val) in poi_vals {
             if !val.is_finite() {
                 return Err(format!("generate_toys: POI '{name}' value {val} is not finite"));
@@ -792,40 +820,45 @@ impl ToyGeneratorState {
                 .position(|n| n == name)
                 .ok_or_else(|| format!("generate_toys: unknown POI '{name}'"))?;
             fixed_poi_indices.push(idx);
+            effective_fixed.push((name.clone(), *val));
+        }
+
+        if other_pois == OtherPoisPolicy::FixAllPois {
+            for &k in &model.pois {
+                if !fixed_poi_indices.contains(&k) {
+                    fixed_poi_indices.push(k);
+                    effective_fixed.push((model.names[k].clone(), model.initial[k]));
+                }
+            }
         }
 
         let primary_poi = model.primary_poi();
-        let signal_strength = poi_vals
+        let signal_strength = effective_fixed
             .iter()
             .find(|(n, _)| n == &model.names[primary_poi])
-            .or_else(|| poi_vals.first())
+            .or_else(|| effective_fixed.first())
             .map(|(_, v)| *v)
             .unwrap_or(model.initial[primary_poi]);
 
         match mode {
             ToyMode::Frequentist => {
                 let mut start = model.nominal(signal_strength);
-                for (&idx, (_, val)) in fixed_poi_indices.iter().zip(poi_vals) {
+                for (&idx, (_, val)) in fixed_poi_indices.iter().zip(&effective_fixed) {
                     start[idx] = *val;
                 }
                 let (_, cond_point) =
-                    test_stats::fast_minimize_best(model, poi_vals, Some(&start))?;
-                let (expected_counts, _) = model.expected(&cond_point);
-                let nu_c = model.cell_coeffs(&cond_point);
-                let nu_b = model.sum_by_bin(model.cell_yields(&cond_point).into_iter());
-                let (bb_x_hat, _) = model.bb_profile(&nu_c, &nu_b);
-                Ok(ToyGeneratorState {
+                    test_stats::fast_minimize_best(model, &effective_fixed, Some(&start))?;
+                Ok(Self::from_fitted_point(
+                    model,
                     mode,
-                    base_params: cond_point,
-                    expected_counts,
-                    bb_x_hat,
+                    cond_point,
                     fixed_poi_indices,
                     signal_strength,
-                })
+                ))
             }
             ToyMode::PriorPredictive => {
                 let mut base_params = model.nominal(signal_strength);
-                for (&idx, (_, val)) in fixed_poi_indices.iter().zip(poi_vals) {
+                for (&idx, (_, val)) in fixed_poi_indices.iter().zip(&effective_fixed) {
                     base_params[idx] = *val;
                 }
                 Ok(ToyGeneratorState {
@@ -839,9 +872,53 @@ impl ToyGeneratorState {
             }
             ToyMode::NoSystematics => {
                 let mut base_params = model.nominal(signal_strength);
-                for (&idx, (_, val)) in fixed_poi_indices.iter().zip(poi_vals) {
+                for (&idx, (_, val)) in fixed_poi_indices.iter().zip(&effective_fixed) {
                     base_params[idx] = *val;
                 }
+                Ok(Self::from_fitted_point(
+                    model,
+                    mode,
+                    base_params,
+                    fixed_poi_indices,
+                    signal_strength,
+                ))
+            }
+        }
+    }
+
+    /// Construct a [`ToyGeneratorState`] directly from an already-computed parameter vector
+    /// `base_params` (avoiding redundant minimization when a caller already solved the conditional fit).
+    pub(crate) fn from_fitted_point(
+        model: &Model,
+        mode: ToyMode,
+        base_params: Vec<f64>,
+        fixed_poi_indices: Vec<usize>,
+        signal_strength: f64,
+    ) -> Self {
+        match mode {
+            ToyMode::Frequentist => {
+                let (expected_counts, _) = model.expected(&base_params);
+                let nu_c = model.cell_coeffs(&base_params);
+                let nu_b = model.sum_by_bin(model.cell_yields(&base_params).into_iter());
+                let (bb_x_hat, _) = model.bb_profile(&nu_c, &nu_b);
+                ToyGeneratorState {
+                    mode,
+                    base_params,
+                    expected_counts,
+                    bb_x_hat,
+                    fixed_poi_indices,
+                    signal_strength,
+                }
+            }
+            ToyMode::PriorPredictive => ToyGeneratorState {
+                mode,
+                base_params,
+                expected_counts: Vec::new(),
+                bb_x_hat: Vec::new(),
+                fixed_poi_indices,
+                signal_strength,
+            },
+            ToyMode::NoSystematics => {
                 let nu_b = model.bin_yields(&base_params, true);
                 let t = model.mc_error(&model.cell_coeffs(&base_params));
                 let expected_counts: Vec<f64> = (0..model.bins.len())
@@ -854,14 +931,14 @@ impl ToyGeneratorState {
                         (nu_b[j] + shift).max(0.0)
                     })
                     .collect();
-                Ok(ToyGeneratorState {
+                ToyGeneratorState {
                     mode,
                     base_params,
                     expected_counts,
                     bb_x_hat: Vec::new(),
                     fixed_poi_indices,
                     signal_strength,
-                })
+                }
             }
         }
     }
@@ -1122,7 +1199,8 @@ impl ToyGeneratorState {
     }
 }
 
-/// Generate `n_toys` pseudo-experiments at signal strength `r` under `mode` in parallel with `rayon`.
+/// Generate `n_toys` pseudo-experiments at signal strength `r` under `mode` in parallel with `rayon`
+/// (fixing all model POIs at their nominal/specified values per CMS Combine `GenerateOnly`, `TOY-12`).
 ///
 /// Every toy `i` derives an independent deterministic seed from `(seed, r, i)`, making results 100%
 /// bit-for-bit reproducible across any thread count.
@@ -1134,10 +1212,18 @@ pub fn generate_toys(
     seed: u64,
 ) -> Result<Vec<ToyDataset>, String> {
     let poi_name = model.names[model.primary_poi()].clone();
-    generate_toys_at_pois(model, n_toys, &[(poi_name, r)], mode, seed)
+    generate_toys_at_pois_with_policy(
+        model,
+        n_toys,
+        &[(poi_name, r)],
+        mode,
+        seed,
+        OtherPoisPolicy::FixAllPois,
+    )
 }
 
-/// Generate `n_toys` pseudo-experiments at arbitrary multi-POI coordinates `poi_vals` in parallel.
+/// Generate `n_toys` pseudo-experiments at arbitrary multi-POI coordinates `poi_vals` in parallel
+/// (defaulting to [`OtherPoisPolicy::FixAllPois`], `TOY-12`).
 pub fn generate_toys_at_pois(
     model: &Model,
     n_toys: usize,
@@ -1145,7 +1231,26 @@ pub fn generate_toys_at_pois(
     mode: ToyMode,
     seed: u64,
 ) -> Result<Vec<ToyDataset>, String> {
-    let state = ToyGeneratorState::prepare(model, poi_vals, mode)?;
+    generate_toys_at_pois_with_policy(
+        model,
+        n_toys,
+        poi_vals,
+        mode,
+        seed,
+        OtherPoisPolicy::FixAllPois,
+    )
+}
+
+/// Generate `n_toys` pseudo-experiments at `poi_vals` with an explicit [`OtherPoisPolicy`] (`TOY-12`).
+pub fn generate_toys_at_pois_with_policy(
+    model: &Model,
+    n_toys: usize,
+    poi_vals: &[(String, f64)],
+    mode: ToyMode,
+    seed: u64,
+    other_pois: OtherPoisPolicy,
+) -> Result<Vec<ToyDataset>, String> {
+    let state = ToyGeneratorState::prepare_with_policy(model, poi_vals, mode, other_pois)?;
     let stream_tag = hash_poi_stream(poi_vals, mode);
     let toys: Vec<ToyDataset> = (0..n_toys)
         .into_par_iter()
@@ -1158,7 +1263,7 @@ pub fn generate_toys_at_pois(
 }
 
 /// Generate `n_toys` Common-Random-Number (CRN) pseudo-experiments at signal strength `r`
-/// in parallel with `rayon` (`REV-NUM-15`).
+/// in parallel with `rayon` (`REV-NUM-15`, defaulting to [`OtherPoisPolicy::FixAllPois`]).
 ///
 /// Each toy index `t in 0..n_toys` uses a deterministic latent uniform vector keyed **only**
 /// by `(seed, t)` (independent of `r`), mapped through exact inverse CDFs so bin counts and
@@ -1172,7 +1277,15 @@ pub fn generate_toys_crn(
     sequence: CrnSequence,
 ) -> Result<Vec<ToyDataset>, String> {
     let poi_name = model.names[model.primary_poi()].clone();
-    generate_toys_at_pois_crn(model, n_toys, &[(poi_name, r)], mode, seed, sequence)
+    generate_toys_at_pois_crn_with_policy(
+        model,
+        n_toys,
+        &[(poi_name, r)],
+        mode,
+        seed,
+        sequence,
+        OtherPoisPolicy::FixAllPois,
+    )
 }
 
 /// Generate `n_toys` CRN pseudo-experiments at multi-POI coordinates `poi_vals` in parallel.
@@ -1184,7 +1297,28 @@ pub fn generate_toys_at_pois_crn(
     seed: u64,
     sequence: CrnSequence,
 ) -> Result<Vec<ToyDataset>, String> {
-    let state = ToyGeneratorState::prepare(model, poi_vals, mode)?;
+    generate_toys_at_pois_crn_with_policy(
+        model,
+        n_toys,
+        poi_vals,
+        mode,
+        seed,
+        sequence,
+        OtherPoisPolicy::FixAllPois,
+    )
+}
+
+/// Generate `n_toys` CRN pseudo-experiments at `poi_vals` with an explicit [`OtherPoisPolicy`] (`TOY-12`).
+pub fn generate_toys_at_pois_crn_with_policy(
+    model: &Model,
+    n_toys: usize,
+    poi_vals: &[(String, f64)],
+    mode: ToyMode,
+    seed: u64,
+    sequence: CrnSequence,
+    other_pois: OtherPoisPolicy,
+) -> Result<Vec<ToyDataset>, String> {
+    let state = ToyGeneratorState::prepare_with_policy(model, poi_vals, mode, other_pois)?;
     let slots = CrnSlotMap::from_model(model);
     let shifts = CrnShiftTable::new(seed, slots.total_dims, sequence);
     let toys: Vec<ToyDataset> = (0..n_toys)

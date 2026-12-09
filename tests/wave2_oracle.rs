@@ -1387,16 +1387,20 @@ sr autoMCStats 0 0 1
     let (_c, model) = load(&card_o5.to_string_lossy(), "120", &quiet).unwrap();
 
     // 1. Exact observed test statistics vs live Combine HypoTestResult (2 * q_half)
+    //    Note: Combine `--LHCmode LHC-feldman-cousins` uses `Profile` (`PL`, non-negative),
+    //    while `LhcFc` (`signFlipDef = 2`, TOY-07) flips sign when hat_r > mu (r = 0.0).
     let q_lhc_15 = evaluate_test_stat(&model, TestStatKind::Lhc, 1.5).unwrap();
     assert_close(q_lhc_15, 4.7625357870, 3e-3, 1e-3, "W2-O5 q_LHC(1.5)");
-    for &(rv, q_ref) in &[
-        (0.0, 0.0666767704),
-        (1.0, 2.3490397378),
-        (1.5, 4.7626950197),
-        (2.0, 7.5323590034),
+    for &(rv, q_ref, sign_lhcfc) in &[
+        (0.0, 0.0666767704, -1.0),
+        (1.0, 2.3490397378, 1.0),
+        (1.5, 4.7626950197, 1.0),
+        (2.0, 7.5323590034, 1.0),
     ] {
+        let q_prof = evaluate_test_stat(&model, TestStatKind::Profile, rv).unwrap();
+        assert_close(q_prof, q_ref, 3e-3, 1e-3, &format!("W2-O5 q_Profile({rv})"));
         let q_fc = evaluate_test_stat(&model, TestStatKind::LhcFc, rv).unwrap();
-        assert_close(q_fc, q_ref, 3e-3, 1e-3, &format!("W2-O5 q_LHCFC({rv})"));
+        assert_close(q_fc, sign_lhcfc * q_ref, 3e-3, 1e-3, &format!("W2-O5 q_LHCFC({rv})"));
     }
 
     // 2. HybridNew single-point LHC & TEV at r = 1.5 vs live Combine (2000 toys)

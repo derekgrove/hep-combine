@@ -19,12 +19,45 @@ use rayon::prelude::*;
 use crate::model::Model;
 use crate::pyfmt::g;
 
-use super::test_stats::{evaluate_test_stat, evaluate_test_stat_multi_poi, TestStatKind};
+use super::test_stats::{evaluate_fc_profile, evaluate_test_stat_multi_poi};
 use super::{
-    derive_toy_seed, CrnSequence, CrnShiftTable, CrnSlotMap, ToyGeneratorState, ToyMode,
+    derive_toy_seed, CrnSequence, CrnShiftTable, CrnSlotMap, OtherPoisPolicy, ToyGeneratorState,
+    ToyMode,
 };
 
 const TAIL_EPS: f64 = 1e-9;
+
+/// Refinement and scan-extension options for 1D Feldman–Cousins confidence belts (`TOY-06`, `TOY-10`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeldmanCousinsRefineOptions {
+    /// Automatically extend `r_max` geometrically (up to `model.bounds[poi].1` when finite)
+    /// when the upper scan edge is still inside the acceptance region (`TOY-06`; default `true`).
+    pub auto_extend_upper: bool,
+    /// Maximum number of geometric upper-edge extension rounds (default `8`).
+    pub max_extend_steps: usize,
+    /// Bisect every crossing cell to target `r` accuracy rather than using coarse fixed-grid
+    /// linear interpolation (`TOY-10`; default `true`).
+    pub refine_bisection: bool,
+    /// Absolute `r` accuracy target for crossing bisection (`0.0` disables; default `0.0`).
+    pub r_abs_acc: f64,
+    /// Relative `r` accuracy target for crossing bisection (default `0.01`).
+    pub r_rel_acc: f64,
+    /// Maximum bisection evaluations per crossing endpoint (default `8`).
+    pub max_bisect_iters: usize,
+}
+
+impl Default for FeldmanCousinsRefineOptions {
+    fn default() -> Self {
+        FeldmanCousinsRefineOptions {
+            auto_extend_upper: true,
+            max_extend_steps: 8,
+            refine_bisection: true,
+            r_abs_acc: 0.0,
+            r_rel_acc: 0.01,
+            max_bisect_iters: 8,
+        }
+    }
+}
 
 /// Configuration for [`feldman_cousins_1d`], [`feldman_cousins_2d`], and [`feldman_cousins_point`].
 #[derive(Debug, Clone)]
@@ -92,15 +125,25 @@ pub struct FeldmanCousinsResult {
     pub upper: f64,
     /// Estimated uncertainty on `upper`.
     pub upper_err: f64,
-    /// `true` when `lower` sits on the physical boundary `r_min` (one-sided upper limit regime).
+    /// `true` when `lower` sits on `r_min` (either the physical lower bound or an artificial scan edge).
     pub at_lower_boundary: bool,
-    /// `true` when `upper` reached `r_max` without dropping below $1 - \mathrm{CL}$.
+    /// `true` when `upper` reached the final scan upper edge without dropping below $1 - \mathrm{CL}$.
     pub at_upper_boundary: bool,
+    /// `true` when `lower` was truncated by an artificial lower scan edge (`r_min > physical_lo`)
+    /// rather than the model's physical lower boundary (e.g. `r = 0`) (`TOY-06`).
+    pub hit_lower_scan_edge: bool,
+    /// `true` when `upper` was truncated by the scan/domain upper edge while still inside the
+    /// acceptance region (`TOY-06`).
+    pub hit_upper_scan_edge: bool,
+    /// `true` when neither endpoint was artificially truncated by a scan edge (`TOY-06`).
+    pub converged: bool,
+    /// Diagnostic warnings (non-empty when a scan edge truncated the interval, `TOY-06`).
+    pub warnings: Vec<String>,
     /// All disjoint accepted confidence intervals `(lo, hi)` where `p_value >= 1 - cl`,
     /// sorted ascending (`REV-STAT-07.1`). For unimodal likelihoods this contains a single
     /// entry `[(lower, upper)]`; for multimodal likelihoods secondary islands are preserved.
     pub intervals: Vec<(f64, f64)>,
-    /// Full scan across `[r_min, r_max]`, sorted ascending by the primary POI value.
+    /// Full scan across the evaluated grid, sorted ascending by the primary POI value.
     pub scan: Vec<FcPointResult>,
 }
 
@@ -128,12 +171,17 @@ pub fn feldman_cousins_point(
     let is_1d_primary = poi_vals.len() == 1 && &poi_vals[0].0 == primary_name;
 
     let q_obs = if is_1d_primary {
-        evaluate_test_stat(model, TestStatKind::LhcFc, poi_vals[0].1)?
+        evaluate_fc_profile(model, poi_vals[0].1)?
     } else {
         evaluate_test_stat_multi_poi(model, poi_vals)?
     };
 
-    let state = ToyGeneratorState::prepare(model, poi_vals, opts.toy_mode)?;
+    let state = ToyGeneratorState::prepare_with_policy(
+        model,
+        poi_vals,
+        opts.toy_mode,
+        OtherPoisPolicy::FixExplicitOnly,
+    )?;
     let stream_tag = hash_fc_point(poi_vals);
 
     let q_toys: Vec<f64> = (0..opts.toys_per_point)
@@ -143,7 +191,7 @@ pub fn feldman_cousins_point(
             let toy = state.sample_one(model, i, toy_seed);
             let toy_model = toy.to_model(model);
             if is_1d_primary {
-                evaluate_test_stat(&toy_model, TestStatKind::LhcFc, poi_vals[0].1)
+                evaluate_fc_profile(&toy_model, poi_vals[0].1)
             } else {
                 evaluate_test_stat_multi_poi(&toy_model, poi_vals)
             }
@@ -176,11 +224,23 @@ pub fn feldman_cousins_point(
 }
 
 /// Construct a 1D unified Feldman–Cousins confidence belt over `[opts.r_min, opts.r_max]` on the
-/// primary POI (`model.poi`), respecting the physical boundary ($\mu \ge 0$) and evaluating points
-/// and toys in parallel with `rayon`.
+/// primary POI (`model.poi`), respecting the physical boundary ($\mu \ge 0$), automatically
+/// extending `r_max` geometrically within the model's bounds when the upper edge is still accepted
+/// (`TOY-06`), and bisecting crossing cells (`TOY-10`).
 pub fn feldman_cousins_1d(
     model: &Model,
     opts: &FeldmanCousinsOptions,
+    log: &dyn Fn(&str),
+) -> Result<FeldmanCousinsResult, String> {
+    feldman_cousins_1d_with_refine(model, opts, &FeldmanCousinsRefineOptions::default(), log)
+}
+
+/// Construct a 1D unified Feldman–Cousins confidence belt with explicit [`FeldmanCousinsRefineOptions`]
+/// (`TOY-06`, `TOY-10`).
+pub fn feldman_cousins_1d_with_refine(
+    model: &Model,
+    opts: &FeldmanCousinsOptions,
+    refine: &FeldmanCousinsRefineOptions,
     log: &dyn Fn(&str),
 ) -> Result<FeldmanCousinsResult, String> {
     if !(opts.cl > 0.0 && opts.cl < 1.0) {
@@ -205,9 +265,13 @@ pub fn feldman_cousins_1d(
         ));
     }
 
-    let poi_name = model.names[model.primary_poi()].clone();
+    let poi_idx = model.primary_poi();
+    let poi_name = model.names[poi_idx].clone();
+    let (model_lo, model_hi) = model.bounds[poi_idx];
+    let phys_lo = if model_lo < 0.0 { model_lo } else { 0.0 };
+
     let step = (opts.r_max - opts.r_min) / (opts.points - 1) as f64;
-    let r_grid: Vec<f64> = (0..opts.points)
+    let mut r_grid: Vec<f64> = (0..opts.points)
         .map(|i| {
             if i + 1 == opts.points {
                 opts.r_max
@@ -227,7 +291,7 @@ pub fn feldman_cousins_1d(
         opts.toy_mode.as_str()
     ));
 
-    let scan: Vec<FcPointResult> = r_grid
+    let mut scan: Vec<FcPointResult> = r_grid
         .par_iter()
         .enumerate()
         .map(|(p_idx, &r)| {
@@ -238,6 +302,67 @@ pub fn feldman_cousins_1d(
         .collect::<Result<Vec<_>, String>>()?;
 
     let alpha = 1.0 - opts.cl;
+
+    // TOY-06: geometrically extend r_max (within model.bounds[poi].1) if the upper scan edge is
+    // still inside the acceptance region (or holds the highest p_value so far).
+    let mut current_r_max = opts.r_max;
+    if refine.auto_extend_upper {
+        let mut ext_round = 0usize;
+        while ext_round < refine.max_extend_steps {
+            let last_p = scan.last().map(|p| p.p_value).unwrap_or(0.0);
+            let peak_is_last = scan
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.p_value.total_cmp(&b.p_value))
+                .is_some_and(|(i, _)| i + 1 == scan.len());
+            if last_p < alpha && !peak_is_last {
+                break;
+            }
+            if model_hi.is_finite()
+                && current_r_max >= model_hi - 1e-12 * model_hi.abs().max(1.0)
+            {
+                break;
+            }
+            let span = (current_r_max - opts.r_min).max(1.0);
+            let next_r_max = (current_r_max + span).min(model_hi);
+            if next_r_max <= current_r_max + 1e-12 * current_r_max.abs().max(1.0) {
+                break;
+            }
+            let n_ext = (opts.points / 2).max(5);
+            let ext_step = (next_r_max - current_r_max) / n_ext as f64;
+            let ext_rs: Vec<f64> = (1..=n_ext)
+                .map(|k| {
+                    if k == n_ext {
+                        next_r_max
+                    } else {
+                        current_r_max + ext_step * k as f64
+                    }
+                })
+                .collect();
+            let base_offset = scan.len();
+            let ext_pts: Vec<FcPointResult> = ext_rs
+                .par_iter()
+                .enumerate()
+                .map(|(k, &r)| {
+                    let mut pt_opts = opts.clone();
+                    pt_opts.seed =
+                        derive_toy_seed(opts.seed, 0xFC1D_0000_0000_0001, base_offset + k);
+                    feldman_cousins_point(model, &[(poi_name.clone(), r)], &pt_opts)
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            log(&format!(
+                "  FeldmanCousins auto-extended scan upper edge: {} -> {} (+{} points)",
+                g(current_r_max, 5),
+                g(next_r_max, 5),
+                ext_pts.len()
+            ));
+            r_grid.extend(ext_rs);
+            scan.extend(ext_pts);
+            current_r_max = next_r_max;
+            ext_round += 1;
+        }
+    }
+
     let (peak_idx, peak_pt) = scan
         .iter()
         .enumerate()
@@ -248,87 +373,31 @@ pub fn feldman_cousins_1d(
         return Err(format!(
             "feldman_cousins_1d: no scan point in [{}, {}] has p_value >= {:.4} (max p = {:.4} at r = {})",
             g(opts.r_min, 5),
-            g(opts.r_max, 5),
+            g(current_r_max, 5),
             alpha,
             peak_pt.p_value,
             g(peak_pt.poi_vals[0].1, 5)
         ));
     }
 
-    // Extract ALL maximal contiguous accepted intervals (runs of points with p_value >= alpha)
-    // so secondary islands in multimodal likelihoods are never dropped (`REV-STAT-07.1`).
-    let m = scan.len();
-    let mut intervals: Vec<(f64, f64)> = Vec::new();
-    let mut primary = None;
-    let mut idx = 0;
-    while idx < m {
-        if scan[idx].p_value < alpha {
-            idx += 1;
-            continue;
-        }
-        let start = idx;
-        while idx + 1 < m && scan[idx + 1].p_value >= alpha {
-            idx += 1;
-        }
-        let end = idx;
-        let (lo_val, lo_err, at_lo) = if start == 0 {
-            (r_grid[0], 0.0, true)
-        } else {
-            let (v, e) = interp_fc_crossing(
-                r_grid[start - 1],
-                scan[start - 1].p_value,
-                scan[start - 1].p_value_err,
-                r_grid[start],
-                scan[start].p_value,
-                scan[start].p_value_err,
-                alpha,
-            );
-            (v, e, false)
-        };
-        let (hi_val, hi_err, at_hi) = if end + 1 == m {
-            (r_grid[m - 1], 0.0, true)
-        } else {
-            let (v, e) = interp_fc_crossing(
-                r_grid[end],
-                scan[end].p_value,
-                scan[end].p_value_err,
-                r_grid[end + 1],
-                scan[end + 1].p_value,
-                scan[end + 1].p_value_err,
-                alpha,
-            );
-            (v, e, false)
-        };
-        intervals.push((lo_val, hi_val));
-        if peak_idx >= start && peak_idx <= end {
-            primary = Some((lo_val, lo_err, hi_val, hi_err, at_lo, at_hi));
-        }
-        idx += 1;
-    }
+    let eval_bisect = |r: f64, tag_idx: usize| -> Result<FcPointResult, String> {
+        let mut pt_opts = opts.clone();
+        pt_opts.seed = derive_toy_seed(opts.seed, 0xFC1D_B15E_0000_0002, tag_idx);
+        feldman_cousins_point(model, &[(poi_name.clone(), r)], &pt_opts)
+    };
 
-    let (lower, lower_err, upper, upper_err, at_lower_boundary, at_upper_boundary) =
-        primary.unwrap_or((r_grid[0], 0.5 * step, r_grid[m - 1], 0.5 * step, true, true));
-
-    log(&format!(
-        "  FeldmanCousins {:.1}% CL interval: [{}, {}] (+/- {}, +/- {})",
-        100.0 * opts.cl,
-        g(lower, 5),
-        g(upper, 5),
-        g(lower_err, 4),
-        g(upper_err, 4)
-    ));
-
-    Ok(FeldmanCousinsResult {
-        cl: opts.cl,
-        lower,
-        lower_err,
-        upper,
-        upper_err,
-        at_lower_boundary,
-        at_upper_boundary,
-        intervals,
+    build_fc_1d_result(
+        opts.cl,
+        alpha,
+        phys_lo,
+        &r_grid,
         scan,
-    })
+        peak_idx,
+        refine,
+        &eval_bisect,
+        "FeldmanCousins",
+        log,
+    )
 }
 
 /// Evaluate a 2D Feldman–Cousins confidence belt over the Cartesian product of `(poi_x, xs)` and
@@ -399,12 +468,17 @@ fn feldman_cousins_point_crn_with_tables(
     let is_1d_primary = poi_vals.len() == 1 && &poi_vals[0].0 == primary_name;
 
     let q_obs = if is_1d_primary {
-        evaluate_test_stat(model, TestStatKind::LhcFc, poi_vals[0].1)?
+        evaluate_fc_profile(model, poi_vals[0].1)?
     } else {
         evaluate_test_stat_multi_poi(model, poi_vals)?
     };
 
-    let state = ToyGeneratorState::prepare(model, poi_vals, opts.toy_mode)?;
+    let state = ToyGeneratorState::prepare_with_policy(
+        model,
+        poi_vals,
+        opts.toy_mode,
+        OtherPoisPolicy::FixExplicitOnly,
+    )?;
 
     let q_toys: Vec<f64> = (0..opts.toys_per_point)
         .into_par_iter()
@@ -412,7 +486,7 @@ fn feldman_cousins_point_crn_with_tables(
             let toy = state.sample_one_crn(model, i, shifts, slots);
             let toy_model = toy.to_model(model);
             if is_1d_primary {
-                evaluate_test_stat(&toy_model, TestStatKind::LhcFc, poi_vals[0].1)
+                evaluate_fc_profile(&toy_model, poi_vals[0].1)
             } else {
                 evaluate_test_stat_multi_poi(&toy_model, poi_vals)
             }
@@ -452,6 +526,16 @@ pub fn feldman_cousins_1d_crn(
     opts: &FeldmanCousinsOptions,
     log: &dyn Fn(&str),
 ) -> Result<FeldmanCousinsResult, String> {
+    feldman_cousins_1d_crn_with_refine(model, opts, &FeldmanCousinsRefineOptions::default(), log)
+}
+
+/// Construct a 1D CRN Feldman–Cousins confidence belt with explicit [`FeldmanCousinsRefineOptions`].
+pub fn feldman_cousins_1d_crn_with_refine(
+    model: &Model,
+    opts: &FeldmanCousinsOptions,
+    refine: &FeldmanCousinsRefineOptions,
+    log: &dyn Fn(&str),
+) -> Result<FeldmanCousinsResult, String> {
     if !(opts.cl > 0.0 && opts.cl < 1.0) {
         return Err(format!(
             "feldman_cousins_1d_crn: cl must be in (0, 1), got {}",
@@ -474,9 +558,13 @@ pub fn feldman_cousins_1d_crn(
         ));
     }
 
-    let poi_name = model.names[model.primary_poi()].clone();
+    let poi_idx = model.primary_poi();
+    let poi_name = model.names[poi_idx].clone();
+    let (model_lo, model_hi) = model.bounds[poi_idx];
+    let phys_lo = if model_lo < 0.0 { model_lo } else { 0.0 };
+
     let step = (opts.r_max - opts.r_min) / (opts.points - 1) as f64;
-    let r_grid: Vec<f64> = (0..opts.points)
+    let mut r_grid: Vec<f64> = (0..opts.points)
         .map(|i| {
             if i + 1 == opts.points {
                 opts.r_max
@@ -499,7 +587,7 @@ pub fn feldman_cousins_1d_crn(
     let slots = CrnSlotMap::from_model(model);
     let shifts = CrnShiftTable::new(opts.seed, slots.total_dims, CrnSequence::Sobol);
 
-    let scan: Vec<FcPointResult> = r_grid
+    let mut scan: Vec<FcPointResult> = r_grid
         .par_iter()
         .map(|&r| {
             feldman_cousins_point_crn_with_tables(
@@ -513,6 +601,60 @@ pub fn feldman_cousins_1d_crn(
         .collect::<Result<Vec<_>, String>>()?;
 
     let alpha = 1.0 - opts.cl;
+
+    let mut current_r_max = opts.r_max;
+    if refine.auto_extend_upper {
+        let mut ext_round = 0usize;
+        while ext_round < refine.max_extend_steps {
+            let last_p = scan.last().map(|p| p.p_value).unwrap_or(0.0);
+            let peak_is_last = scan
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.p_value.total_cmp(&b.p_value))
+                .is_some_and(|(i, _)| i + 1 == scan.len());
+            if last_p < alpha && !peak_is_last {
+                break;
+            }
+            if model_hi.is_finite()
+                && current_r_max >= model_hi - 1e-12 * model_hi.abs().max(1.0)
+            {
+                break;
+            }
+            let span = (current_r_max - opts.r_min).max(1.0);
+            let next_r_max = (current_r_max + span).min(model_hi);
+            if next_r_max <= current_r_max + 1e-12 * current_r_max.abs().max(1.0) {
+                break;
+            }
+            let n_ext = (opts.points / 2).max(5);
+            let ext_step = (next_r_max - current_r_max) / n_ext as f64;
+            let ext_rs: Vec<f64> = (1..=n_ext)
+                .map(|k| {
+                    if k == n_ext {
+                        next_r_max
+                    } else {
+                        current_r_max + ext_step * k as f64
+                    }
+                })
+                .collect();
+            let ext_pts: Vec<FcPointResult> = ext_rs
+                .par_iter()
+                .map(|&r| {
+                    feldman_cousins_point_crn_with_tables(
+                        model,
+                        &[(poi_name.clone(), r)],
+                        opts,
+                        &slots,
+                        &shifts,
+                    )
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            r_grid.extend(ext_rs);
+            scan.extend(ext_pts);
+            current_r_max = next_r_max;
+            ext_round += 1;
+        }
+    }
+
     let (peak_idx, peak_pt) = scan
         .iter()
         .enumerate()
@@ -523,85 +665,35 @@ pub fn feldman_cousins_1d_crn(
         return Err(format!(
             "feldman_cousins_1d_crn: no scan point in [{}, {}] has p_value >= {:.4} (max p = {:.4} at r = {})",
             g(opts.r_min, 5),
-            g(opts.r_max, 5),
+            g(current_r_max, 5),
             alpha,
             peak_pt.p_value,
             g(peak_pt.poi_vals[0].1, 5)
         ));
     }
 
-    let m = scan.len();
-    let mut intervals: Vec<(f64, f64)> = Vec::new();
-    let mut primary = None;
-    let mut idx = 0;
-    while idx < m {
-        if scan[idx].p_value < alpha {
-            idx += 1;
-            continue;
-        }
-        let start = idx;
-        while idx + 1 < m && scan[idx + 1].p_value >= alpha {
-            idx += 1;
-        }
-        let end = idx;
-        let (lo_val, lo_err, at_lo) = if start == 0 {
-            (r_grid[0], 0.0, true)
-        } else {
-            let (v, e) = interp_fc_crossing(
-                r_grid[start - 1],
-                scan[start - 1].p_value,
-                scan[start - 1].p_value_err,
-                r_grid[start],
-                scan[start].p_value,
-                scan[start].p_value_err,
-                alpha,
-            );
-            (v, e, false)
-        };
-        let (hi_val, hi_err, at_hi) = if end + 1 == m {
-            (r_grid[m - 1], 0.0, true)
-        } else {
-            let (v, e) = interp_fc_crossing(
-                r_grid[end],
-                scan[end].p_value,
-                scan[end].p_value_err,
-                r_grid[end + 1],
-                scan[end + 1].p_value,
-                scan[end + 1].p_value_err,
-                alpha,
-            );
-            (v, e, false)
-        };
-        intervals.push((lo_val, hi_val));
-        if peak_idx >= start && peak_idx <= end {
-            primary = Some((lo_val, lo_err, hi_val, hi_err, at_lo, at_hi));
-        }
-        idx += 1;
-    }
+    let eval_bisect = |r: f64, _tag_idx: usize| -> Result<FcPointResult, String> {
+        feldman_cousins_point_crn_with_tables(
+            model,
+            &[(poi_name.clone(), r)],
+            opts,
+            &slots,
+            &shifts,
+        )
+    };
 
-    let (lower, lower_err, upper, upper_err, at_lower_boundary, at_upper_boundary) =
-        primary.unwrap_or((r_grid[0], 0.5 * step, r_grid[m - 1], 0.5 * step, true, true));
-
-    log(&format!(
-        "  FeldmanCousins-CRN {:.1}% CL interval: [{}, {}] (+/- {}, +/- {})",
-        100.0 * opts.cl,
-        g(lower, 5),
-        g(upper, 5),
-        g(lower_err, 4),
-        g(upper_err, 4)
-    ));
-
-    Ok(FeldmanCousinsResult {
-        cl: opts.cl,
-        lower,
-        lower_err,
-        upper,
-        upper_err,
-        at_lower_boundary,
-        at_upper_boundary,
-        intervals,
+    build_fc_1d_result(
+        opts.cl,
+        alpha,
+        phys_lo,
+        &r_grid,
         scan,
-    })
+        peak_idx,
+        refine,
+        &eval_bisect,
+        "FeldmanCousins-CRN",
+        log,
+    )
 }
 
 /// Evaluate a 2D Feldman–Cousins confidence belt over `(poi_x, xs) × (poi_y, ys)` reusing Common
@@ -666,6 +758,217 @@ pub fn compare_fc_crn_pair(pt1: &FcPointResult, pt2: &FcPointResult) -> (f64, f6
     (delta_p, var_d.max(0.0).sqrt(), unpaired_err)
 }
 
+/// Shared 1D interval extraction, bisection refinement (`TOY-10`), and scan-edge detection (`TOY-06`).
+#[allow(clippy::too_many_arguments)]
+fn build_fc_1d_result(
+    cl: f64,
+    alpha: f64,
+    phys_lo: f64,
+    r_grid: &[f64],
+    scan: Vec<FcPointResult>,
+    peak_idx: usize,
+    refine: &FeldmanCousinsRefineOptions,
+    eval_point: &dyn Fn(f64, usize) -> Result<FcPointResult, String>,
+    label: &str,
+    log: &dyn Fn(&str),
+) -> Result<FeldmanCousinsResult, String> {
+    let m = scan.len();
+    let mut intervals: Vec<(f64, f64)> = Vec::new();
+    let mut primary = None;
+    let mut idx = 0;
+    let mut bisect_counter = 0usize;
+
+    let lower_is_physical = r_grid[0] <= phys_lo + 1e-12 * phys_lo.abs().max(1.0);
+
+    while idx < m {
+        if scan[idx].p_value < alpha {
+            idx += 1;
+            continue;
+        }
+        let start = idx;
+        while idx + 1 < m && scan[idx + 1].p_value >= alpha {
+            idx += 1;
+        }
+        let end = idx;
+        let (lo_val, lo_err, at_lo, hit_lo_edge) = if start == 0 {
+            if lower_is_physical {
+                (r_grid[0], 0.0, true, false)
+            } else {
+                (r_grid[0], f64::NAN, true, true)
+            }
+        } else {
+            let (v, e) = refine_fc_crossing(
+                r_grid[start - 1],
+                scan[start - 1].p_value,
+                scan[start - 1].p_value_err,
+                r_grid[start],
+                scan[start].p_value,
+                scan[start].p_value_err,
+                alpha,
+                refine,
+                eval_point,
+                &mut bisect_counter,
+            )?;
+            (v, e, false, false)
+        };
+        let (hi_val, hi_err, at_hi, hit_hi_edge) = if end + 1 == m {
+            (r_grid[m - 1], f64::NAN, true, true)
+        } else {
+            let (v, e) = refine_fc_crossing(
+                r_grid[end],
+                scan[end].p_value,
+                scan[end].p_value_err,
+                r_grid[end + 1],
+                scan[end + 1].p_value,
+                scan[end + 1].p_value_err,
+                alpha,
+                refine,
+                eval_point,
+                &mut bisect_counter,
+            )?;
+            (v, e, false, false)
+        };
+        intervals.push((lo_val, hi_val));
+        if peak_idx >= start && peak_idx <= end {
+            primary = Some((lo_val, lo_err, hi_val, hi_err, at_lo, at_hi, hit_lo_edge, hit_hi_edge));
+        }
+        idx += 1;
+    }
+
+    let (
+        lower,
+        lower_err,
+        upper,
+        upper_err,
+        at_lower_boundary,
+        at_upper_boundary,
+        hit_lower_scan_edge,
+        hit_upper_scan_edge,
+    ) = primary.unwrap_or((
+        r_grid[0],
+        f64::NAN,
+        r_grid[m - 1],
+        f64::NAN,
+        true,
+        true,
+        !lower_is_physical,
+        true,
+    ));
+
+    let mut warnings = Vec::new();
+    if hit_lower_scan_edge {
+        let msg = format!(
+            "{label}: lower confidence interval endpoint hit artificial scan edge r_min = {} (physical lower bound is {}); widen r_min to resolve the lower crossing",
+            g(lower, 5),
+            g(phys_lo, 5)
+        );
+        log(&format!("WARNING: {msg}"));
+        warnings.push(msg);
+    }
+    if hit_upper_scan_edge {
+        let msg = format!(
+            "{label}: upper confidence interval endpoint hit scan/domain edge r_max = {} while still accepted (p = {:.4} >= {:.4}); widen r_max / POI upper bound to resolve the upper crossing",
+            g(upper, 5),
+            scan[m - 1].p_value,
+            alpha
+        );
+        log(&format!("WARNING: {msg}"));
+        warnings.push(msg);
+    }
+    let converged = !hit_lower_scan_edge && !hit_upper_scan_edge;
+
+    log(&format!(
+        "  {label} {:.1}% CL interval: [{}, {}] (+/- {}, +/- {}){}",
+        100.0 * cl,
+        g(lower, 5),
+        g(upper, 5),
+        g(lower_err, 4),
+        g(upper_err, 4),
+        if converged {
+            ""
+        } else {
+            " [TRUNCATED AT SCAN EDGE]"
+        }
+    ));
+
+    Ok(FeldmanCousinsResult {
+        cl,
+        lower,
+        lower_err,
+        upper,
+        upper_err,
+        at_lower_boundary,
+        at_upper_boundary,
+        hit_lower_scan_edge,
+        hit_upper_scan_edge,
+        converged,
+        warnings,
+        intervals,
+        scan,
+    })
+}
+
+fn fc_target_r_acc(r: f64, r_abs_acc: f64, r_rel_acc: f64) -> f64 {
+    let abs_req = if r_abs_acc > 0.0 && r_abs_acc.is_finite() {
+        r_abs_acc
+    } else {
+        f64::INFINITY
+    };
+    let rel_req = if r_rel_acc > 0.0 && r_rel_acc.is_finite() {
+        r_rel_acc * r.abs().max(1e-3)
+    } else {
+        f64::INFINITY
+    };
+    let req = abs_req.min(rel_req);
+    if req.is_finite() {
+        req
+    } else {
+        1e-2 * r.abs().max(1e-3)
+    }
+}
+
+/// Refine a crossing cell `[r0, r1]` where `(p0 >= alpha) != (p1 >= alpha)` via bisection
+/// to target `r` accuracy (`TOY-10`), flooring the final error at `0.5 * final_bracket`.
+#[allow(clippy::too_many_arguments)]
+fn refine_fc_crossing(
+    mut r0: f64,
+    mut p0: f64,
+    mut e0: f64,
+    mut r1: f64,
+    mut p1: f64,
+    mut e1: f64,
+    alpha: f64,
+    refine: &FeldmanCousinsRefineOptions,
+    eval_point: &dyn Fn(f64, usize) -> Result<FcPointResult, String>,
+    bisect_counter: &mut usize,
+) -> Result<(f64, f64), String> {
+    if refine.refine_bisection && refine.max_bisect_iters > 0 {
+        let lo_in = p0 >= alpha;
+        for _ in 0..refine.max_bisect_iters {
+            let mid = 0.5 * (r0 + r1);
+            let half_dr = 0.5 * (r1 - r0).abs();
+            let dr_req = fc_target_r_acc(mid, refine.r_abs_acc, refine.r_rel_acc);
+            if half_dr <= dr_req {
+                break;
+            }
+            let tag = *bisect_counter;
+            *bisect_counter += 1;
+            let pt = eval_point(mid, tag)?;
+            let mid_in = pt.p_value >= alpha;
+            if mid_in == lo_in {
+                r0 = mid;
+                p0 = pt.p_value;
+                e0 = pt.p_value_err;
+            } else {
+                r1 = mid;
+                p1 = pt.p_value;
+                e1 = pt.p_value_err;
+            }
+        }
+    }
+    Ok(interp_fc_crossing(r0, p0, e0, r1, p1, e1, alpha))
+}
+
 fn interp_fc_crossing(
     r0: f64,
     p0: f64,
@@ -675,15 +978,16 @@ fn interp_fc_crossing(
     e1: f64,
     alpha: f64,
 ) -> (f64, f64) {
-    let dr = r1 - r0;
+    let dr = (r1 - r0).abs();
     let dp = p1 - p0;
     if dp.abs() <= 1e-15 {
         return (0.5 * (r0 + r1), 0.5 * dr);
     }
     let frac = ((alpha - p0) / dp).clamp(0.0, 1.0);
-    let r_cross = r0 + frac * dr;
+    let r_cross = r0 + frac * (r1 - r0);
     let p_err = ((1.0 - frac) * e0).hypot(frac * e1);
-    let err = (p_err * dr / dp.abs()).max(0.25 * dr).min(dr);
+    // Floor endpoint uncertainty at half the final bracket width (`TOY-10`).
+    let err = (p_err * dr / dp.abs()).max(0.5 * dr).min(dr);
     (r_cross, err)
 }
 

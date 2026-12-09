@@ -222,6 +222,9 @@ pub struct MultiDimOptions {
     /// directions and back from the outer edges (serpentine in 2D), retaining the strictly lowest
     /// NLL at every grid point to avoid hysteresis or missed branches on multimodal likelihoods.
     pub continuation: bool,
+    /// Include diagonal-ray boundary crossings in addition to the `2K` axis-aligned extrema in
+    /// [`MultiDimAlgo::Cross`] (`TOY-19`; default `false` to match CMS Combine's `1 + 2K` row count).
+    pub include_diagonal_rays: bool,
 }
 
 impl Default for MultiDimOptions {
@@ -256,6 +259,7 @@ impl Default for MultiDimOptions {
             tolerance: 1e-6,
             max_newton: 50,
             continuation: true,
+            include_diagonal_rays: false,
         }
     }
 }
@@ -389,6 +393,8 @@ pub struct MultiDimResult {
     pub impact: Option<ImpactEntry>,
     /// Structured grid metadata when `Grid` or `Contour2D` evaluated a regular grid.
     pub grid: Option<GridShape>,
+    /// Number of non-converged (`NaN`) 2D grid cells remaining after neighbor retries in `Contour2D` (`TOY-18`).
+    pub contour_nan_cells: usize,
     /// Diagnostic warnings (e.g. deeper minimum discovered, auto-expanded bounds, non-converged points).
     pub warnings: Vec<String>,
 }
@@ -417,6 +423,9 @@ impl MultiDimResult {
         root.insert("nll0".into(), json!(self.nll0));
         root.insert("best_nll".into(), json!(self.best_nll));
         root.insert("ndof".into(), json!(self.ndof()));
+        if self.contour_nan_cells > 0 {
+            root.insert("contour_nan_cells".into(), json!(self.contour_nan_cells));
+        }
         root.insert(
             "n_other_floating_pois".into(),
             json!(self.n_other_floating_pois),
@@ -719,6 +728,12 @@ pub fn parse_points_csv(text: &str) -> Result<Vec<Vec<(String, f64)>>, String> {
     Ok(rows)
 }
 
+/// Count non-finite (`NaN` / `±inf`) cells in a 2D `two_delta_nll` grid before marching-squares
+/// contour extraction (`TOY-18`).
+pub fn count_nan_grid_cells(two_delta_nll: &[f64]) -> usize {
+    two_delta_nll.iter().filter(|z| !z.is_finite()).count()
+}
+
 /// Extract marching-squares iso-contours where `two_delta_nll` (row-major `j * xs.len() + i`) equals `level`.
 ///
 /// Works with zero plotting-feature dependencies so [`MultiDimAlgo::Contour2D`] runs identically with
@@ -946,8 +961,11 @@ pub fn multi_dim_fit(
     let mut contours = Vec::new();
     let mut impact = None;
     let mut grid_shape = None;
+    let mut contour_nan_cells = 0usize;
 
-    const MAX_PASSES: usize = 2;
+    // TOY-13: allow up to 5 passes for the global minimum to stabilize, and never silently return
+    // stale singles/cross/contour/impact results if a deeper minimum is still found on the last pass.
+    const MAX_PASSES: usize = 5;
     for pass in 0..MAX_PASSES {
         let best_point0 = make_point(
             &work_model,
@@ -962,6 +980,8 @@ pub fn multi_dim_fit(
         contours.clear();
         impact = None;
         grid_shape = None;
+        contour_nan_cells = 0;
+        let mut pass_warnings: Vec<String> = Vec::new();
         let mut candidate_deepest: Option<(f64, Vec<f64>)> = None;
 
         match &opts.algo {
@@ -984,11 +1004,14 @@ pub fn multi_dim_fit(
                 candidate_deepest = deepest;
             }
             MultiDimAlgo::Contour2D => {
-                let (shape, lvls, extra_pts, deepest) = run_contour2d(&ctx, &best_fit, log)?;
+                let (shape, lvls, extra_pts, deepest, nan_cells, c_warns) =
+                    run_contour2d(&ctx, &best_fit, log)?;
                 grid_shape = Some(shape);
                 contours = lvls;
                 points.extend(extra_pts);
                 candidate_deepest = deepest;
+                contour_nan_cells = nan_cells;
+                pass_warnings.extend(c_warns);
             }
             MultiDimAlgo::Random => {
                 let (extra_pts, deepest) = run_random(&ctx, &best_fit, log)?;
@@ -1057,7 +1080,7 @@ pub fn multi_dim_fit(
                 warnings.push(msg);
 
                 // Recompute derived intervals/contours/crossings/impacts from the updated minimum
-                // so singles_intervals / contours / impact are never stale (`REV-STAT-04`).
+                // so singles_intervals / contours / impact are never stale (`REV-STAT-04`, `TOY-13`).
                 let needs_rerun = matches!(
                     opts.algo,
                     MultiDimAlgo::Singles
@@ -1066,8 +1089,16 @@ pub fn multi_dim_fit(
                         | MultiDimAlgo::Cross
                         | MultiDimAlgo::Impact(_)
                 );
-                if needs_rerun && pass + 1 < MAX_PASSES {
-                    continue;
+                if needs_rerun {
+                    if pass + 1 < MAX_PASSES {
+                        continue;
+                    }
+                    return Err(format!(
+                        "multi_dim_fit ({}): global minimum failed to stabilize after {MAX_PASSES} passes (latest NLL {:.6}, improvement {:.6}); refusing to return stale derived results",
+                        opts.algo.name(),
+                        best_nll,
+                        init_nll - best_nll
+                    ));
                 }
 
                 // Refresh row 0 and re-reference all subsequent delta_nll / quantile_expected values
@@ -1099,6 +1130,7 @@ pub fn multi_dim_fit(
                 }
             }
         }
+        warnings.extend(pass_warnings);
         if !found_deeper {
             break;
         }
@@ -1135,6 +1167,7 @@ pub fn multi_dim_fit(
         contours,
         impact,
         grid: grid_shape,
+        contour_nan_cells,
         warnings,
     })
 }
@@ -1411,6 +1444,8 @@ type Contour2DOutcome = (
     Vec<Contour2DLevel>,
     Vec<MultiDimPoint>,
     DeepestCandidate,
+    usize,
+    Vec<String>,
 );
 type ImpactOutcome = (ImpactEntry, Vec<MultiDimPoint>, DeepestCandidate);
 
@@ -2674,48 +2709,52 @@ fn run_cross(
         })
         .collect();
 
-    // Part B: Diagonal rays in every (a, b) pair plane (for K >= 2)
-    let mut diag_dirs: Vec<Vec<f64>> = Vec::new();
-    for a in 0..k_dim {
-        for b in (a + 1)..k_dim {
-            for &(sa, sb) in &[(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
-                let mut dir = vec![0.0; k_dim];
-                dir[a] = sa * sigmas[a];
-                dir[b] = sb * sigmas[b];
-                diag_dirs.push(dir);
+    // Part B: Optional diagonal rays in every (a, b) pair plane (opt-in via `include_diagonal_rays`;
+    // default `false` matches CMS Combine's `1 + 2K` axis-crossing row count — `TOY-19`).
+    let diag_results: Vec<Result<PointOutcome, String>> = if ctx.opts.include_diagonal_rays {
+        let mut diag_dirs: Vec<Vec<f64>> = Vec::new();
+        for a in 0..k_dim {
+            for b in (a + 1)..k_dim {
+                for &(sa, sb) in &[(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+                    let mut dir = vec![0.0; k_dim];
+                    dir[a] = sa * sigmas[a];
+                    dir[b] = sb * sigmas[b];
+                    diag_dirs.push(dir);
+                }
             }
         }
-    }
-
-    let diag_results: Vec<Result<PointOutcome, String>> = diag_dirs
-        .into_par_iter()
-        .map(|dir| {
-            let rc = find_ray_crossing(ctx, best, &p0, &dir, target_dnll)?;
-            let dnll = if rc.nll.is_finite() {
-                (rc.nll - best.nll).max(0.0)
-            } else {
-                f64::NAN
-            };
-            let q = if rc.hit_bound {
-                chi2_pvalue(2.0 * dnll, ndof)
-            } else {
-                1.0 - ctx.opts.cl
-            };
-            let pt = make_point_from_eval(
-                ctx,
-                PointEval {
-                    poi_values: rc.coords,
-                    nll: rc.nll,
-                    best_nll: best.nll,
-                    converged: rc.converged,
-                    quantile_expected: q,
-                    full_point: &rc.point,
-                    fit_res: rc.fit_res.as_ref(),
-                },
-            );
-            Ok((pt, rc.deepest))
-        })
-        .collect();
+        diag_dirs
+            .into_par_iter()
+            .map(|dir| {
+                let rc = find_ray_crossing(ctx, best, &p0, &dir, target_dnll)?;
+                let dnll = if rc.nll.is_finite() {
+                    (rc.nll - best.nll).max(0.0)
+                } else {
+                    f64::NAN
+                };
+                let q = if rc.hit_bound {
+                    chi2_pvalue(2.0 * dnll, ndof)
+                } else {
+                    1.0 - ctx.opts.cl
+                };
+                let pt = make_point_from_eval(
+                    ctx,
+                    PointEval {
+                        poi_values: rc.coords,
+                        nll: rc.nll,
+                        best_nll: best.nll,
+                        converged: rc.converged,
+                        quantile_expected: q,
+                        full_point: &rc.point,
+                        fit_res: rc.fit_res.as_ref(),
+                    },
+                );
+                Ok((pt, rc.deepest))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let mut points = Vec::with_capacity(axis_results.len() + diag_results.len());
     let mut deepest: Option<(f64, Vec<f64>)> = None;
@@ -2816,31 +2855,78 @@ fn run_contour2d(
         .flat_map(|&x| ys.iter().map(move |&y| (x, y)))
         .collect();
 
-    let grid_evals: Vec<Result<PointOutcome, String>> =
-        if ctx.opts.continuation && ctx.fast_model.is_none() {
-            let slots = run_grid_2d_continuation(ctx, best, &xs, &ys)?;
-            grid_coords
-                .into_iter()
-                .zip(slots)
-                .map(|((x, y), slot)| {
-                    Ok(slot_to_point_outcome(ctx, best, vec![x, y], slot, ndof))
-                })
-                .collect()
-        } else {
-            grid_coords
-                .into_par_iter()
-                .map(|(x, y)| {
-                    let slot = eval_grid_slot(ctx, &[x, y], &best.point, &best.point)?;
-                    Ok(slot_to_point_outcome(ctx, best, vec![x, y], slot, ndof))
-                })
-                .collect()
-        };
+    let mut slots: Vec<GridSlot> = if ctx.opts.continuation && ctx.fast_model.is_none() {
+        run_grid_2d_continuation(ctx, best, &xs, &ys)?
+    } else {
+        grid_coords
+            .par_iter()
+            .map(|&(x, y)| eval_grid_slot(ctx, &[x, y], &best.point, &best.point))
+            .collect::<Result<Vec<_>, String>>()?
+    };
 
-    let mut points = Vec::with_capacity(grid_evals.len());
+    // TOY-18: retry non-converged (`NaN`) cells from converged neighbors (up to 2 waves) before
+    // running marching squares, then count and warn on any remaining NaN cells.
+    if ctx.fast_model.is_none() {
+        for _wave in 0..2 {
+            let failed_indices: Vec<usize> = slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| !s.converged || !s.nll.is_finite())
+                .map(|(idx, _)| idx)
+                .collect();
+            if failed_indices.is_empty() {
+                break;
+            }
+            let mut improved_any = false;
+            for idx in failed_indices {
+                let ix = idx / ng;
+                let iy = idx % ng;
+                let (x, y) = (xs[ix], ys[iy]);
+                let mut nbr_candidates: Vec<(f64, Vec<f64>)> = Vec::new();
+                for (dx, dy) in [
+                    (-1isize, 0isize),
+                    (1, 0),
+                    (0, -1),
+                    (0, 1),
+                    (-1, -1),
+                    (-1, 1),
+                    (1, -1),
+                    (1, 1),
+                ] {
+                    let nx = ix as isize + dx;
+                    let ny = iy as isize + dy;
+                    if nx >= 0 && nx < ng as isize && ny >= 0 && ny < ng as isize {
+                        let nidx = (nx as usize) * ng + (ny as usize);
+                        let ns = &slots[nidx];
+                        if ns.converged && ns.nll.is_finite() {
+                            nbr_candidates.push((ns.nll, ns.full_point.clone()));
+                        }
+                    }
+                }
+                nbr_candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+                for (_, start_pt) in nbr_candidates.into_iter().take(2) {
+                    if let Ok(cand) = eval_grid_slot(ctx, &[x, y], &start_pt, &best.point) {
+                        if is_better_slot(&cand, &slots[idx]) {
+                            slots[idx] = cand;
+                            improved_any = true;
+                            if slots[idx].converged && slots[idx].nll.is_finite() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if !improved_any {
+                break;
+            }
+        }
+    }
+
+    let mut points = Vec::with_capacity(slots.len());
     // Marching squares expects row-major z[j * nx + i] (y outer, x inner)
     let mut z_row_major = vec![f64::NAN; ng * ng];
-    for (idx, item) in grid_evals.into_iter().enumerate() {
-        let (pt, d) = item?;
+    for (idx, ((x, y), slot)) in grid_coords.into_iter().zip(slots).enumerate() {
+        let (pt, d) = slot_to_point_outcome(ctx, best, vec![x, y], slot, ndof);
         if let Some((dn, dp)) = d {
             update_deepest(&mut deepest, dn, true, &dp);
         }
@@ -2850,6 +2936,17 @@ fn run_contour2d(
             z_row_major[iy * ng + ix] = 2.0 * pt.delta_nll;
         }
         points.push(pt);
+    }
+
+    let nan_cells = count_nan_grid_cells(&z_row_major);
+    let mut contour_warnings = Vec::new();
+    if nan_cells > 0 {
+        let msg = format!(
+            "contour2d: {nan_cells} of {} grid cell(s) failed to converge after neighbor retries and were skipped in marching squares",
+            ng * ng
+        );
+        log(&format!("WARNING: {msg}"));
+        contour_warnings.push(msg);
     }
 
     // Step 3: Exact radial Brent root-finding + marching-squares contour extraction per level
@@ -2927,6 +3024,8 @@ fn run_contour2d(
         contour_levels,
         points,
         deepest,
+        nan_cells,
+        contour_warnings,
     ))
 }
 

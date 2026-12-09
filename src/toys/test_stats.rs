@@ -18,8 +18,10 @@
 //! signal-like observations yield **positive** $q$ and background-like observations yield **negative**
 //! $q$, so their exclusion tail direction is [`TailDirection::Left`] ($p_\mu = P(q \le q_{\mathrm{obs}} \mid \mu)$,
 //! $1 - p_b = P(q \le q_{\mathrm{obs}} \mid 0)$).
-//! Conversely, `Lhc`, `LhcFc`, `Profile`, and `Mlz` are non-negative likelihood ratios with
-//! [`TailDirection::Right`] ($p = P(q \ge q_{\mathrm{obs}})$).
+//! Conversely, `Lhc`, `Profile`, and `Mlz` are non-negative likelihood ratios with
+//! [`TailDirection::Right`] ($p = P(q \ge q_{\mathrm{obs}})$), and `LhcFc` is CMS Combine's
+//! sign-flipped profile likelihood ratio (`ProfiledLikelihoodTestStatOpt::signFlipDef = 2`,
+//! positive for $\hat\mu \le \mu$ and negative for $\hat\mu > \mu$) with [`TailDirection::Right`].
 
 use crate::fit;
 use crate::lbfgs;
@@ -40,9 +42,15 @@ pub enum TestStatKind {
     /// One-sided LHC upper-limit test statistic $\tilde{q}_\mu$ (`--testStat LHC` / `MPL` / `Atlas`):
     /// $0$ if $\hat\mu > \mu$, else $\max(0, 2[\mathrm{NLL}(\mu, \hat{\hat{\nu}}_\mu) - \mathrm{NLL}(\hat\mu_{\ge 0}, \hat\nu)])$.
     Lhc,
-    /// Unified two-sided Feldman–Cousins test statistic $\tilde{t}_\mu / q_{\mathrm{FC}}$ with
-    /// physical boundary $\hat\mu \ge 0$:
-    /// $\max(0, 2[\mathrm{NLL}(\mu, \hat{\hat{\nu}}_\mu) - \mathrm{NLL}(\hat\mu_{\ge 0}, \hat\nu)])$.
+    /// CMS Combine sign-flipped profile likelihood ratio (`--testStat LHCFC` / `SFPL`,
+    /// `ProfiledLikelihoodTestStatOpt::signFlipDef = 2`):
+    /// $+2[\mathrm{NLL}(\mu, \hat{\hat{\nu}}_\mu) - \mathrm{NLL}(\hat\mu_\Omega, \hat\nu)]$
+    /// when $\hat\mu_\Omega \le \mu$, and
+    /// $-2[\mathrm{NLL}(\mu, \hat{\hat{\nu}}_\mu) - \mathrm{NLL}(\hat\mu_\Omega, \hat\nu)]$
+    /// when $\hat\mu_\Omega > \mu$, respecting the model's physical domain $\Omega$.
+    ///
+    /// Note: CMS Combine's `--LHCmode LHC-feldman-cousins` uses [`TestStatKind::Profile`] (`PL`,
+    /// non-negative two-sided profile likelihood ratio) paired with [`HybridRule::Pmu`].
     LhcFc,
     /// Two-sided profile likelihood ratio $t_\mu$ respecting the model's POI bounds (unconstrained
     /// below when `model.bounds[poi].0 < 0`):
@@ -81,10 +89,8 @@ impl TestStatKind {
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
             "lhc" | "modifiedprofilelikelihood" | "mpl" | "atlas" => Ok(TestStatKind::Lhc),
-            "lhcfc" | "signflipprofilelikelihood" | "sfpl" | "profilefc" | "fc" => {
-                Ok(TestStatKind::LhcFc)
-            }
-            "profile" | "profilelikelihood" | "pl" => Ok(TestStatKind::Profile),
+            "lhcfc" | "signflipprofilelikelihood" | "sfpl" => Ok(TestStatKind::LhcFc),
+            "profile" | "profilelikelihood" | "pl" | "profilefc" | "fc" => Ok(TestStatKind::Profile),
             "lep" | "simplelikelihoodratio" | "slr" => Ok(TestStatKind::Lep),
             "tev" | "ratioofprofiledlikelihoods" | "ropl" => Ok(TestStatKind::Tev),
             "mlz" | "q0" | "discovery" => Ok(TestStatKind::Mlz),
@@ -202,29 +208,17 @@ pub fn evaluate_test_stat_with_nuisances(
             Ok((2.0 * (nll_mu - nll_best)).max(0.0))
         }
         TestStatKind::LhcFc => {
-            // Unified two-sided Feldman-Cousins respecting the model's physical domain:
-            // preserve negative lower bounds (e.g. kappa_lambda / Wilson coefficients) instead
-            // of hard-coding 0.0, and reject tested points outside model bounds (`REV-STAT-07.1`).
-            let (lo, hi) = model.bounds[poi_idx];
-            let phys_lo = if lo < 0.0 { lo } else { 0.0 };
-            if mu < phys_lo || mu > hi {
-                return Err(format!(
-                    "evaluate_test_stat(LHCFC): tested value {mu} for POI '{poi_name}' lies outside model bounds [{phys_lo}, {hi}]"
-                ));
+            // CMS Combine `ProfiledLikelihoodTestStatOpt::signFlipDef = 2` (TOY-07):
+            // +2 * (NLL(mu) - NLL(hat_mu)) when hat_mu <= mu,
+            // -2 * (NLL(mu) - NLL(hat_mu)) when hat_mu > mu,
+            // preserving the model's physical domain (negative lower bounds for e.g. kappa_lambda)
+            // and rejecting tested points outside model bounds (`REV-STAT-07.1`).
+            let (q_mag, hat_mu) = evaluate_fc_profile_with_hat(model, mu, "LHCFC")?;
+            if hat_mu > mu + 1e-12 {
+                Ok(-q_mag)
+            } else {
+                Ok(q_mag)
             }
-            let mut m_phys = model.clone();
-            m_phys.bounds[poi_idx].0 = phys_lo;
-            let (mut nll_best, best_pt) = unconstrained_best(&m_phys, poi_idx, mu)?;
-            let mut start_mu = best_pt;
-            start_mu[poi_idx] = mu;
-            let (nll_mu, pt_mu) = fast_minimize_best(&m_phys, &[(poi_name, mu)], Some(&start_mu))?;
-            if nll_mu < nll_best - 1e-7 {
-                let (nll_re, _) = fast_minimize(&m_phys, &[], Some(&pt_mu))?;
-                if nll_re < nll_best {
-                    nll_best = nll_re;
-                }
-            }
-            Ok((2.0 * (nll_mu - nll_best)).max(0.0))
         }
         TestStatKind::Profile => {
             // Two-sided profile likelihood ratio respecting model.bounds[poi_idx] (unconstrained
@@ -267,6 +261,50 @@ pub fn evaluate_test_stat_with_nuisances(
             Ok((2.0 * (nll0 - nll_best)).max(0.0))
         }
     }
+}
+
+/// Evaluate the non-negative 1D unified Feldman–Cousins profile likelihood ratio
+/// $q_{\mathrm{FC}}(\mu) = \max(0, 2[\mathrm{NLL}(\mu, \hat{\hat{\nu}}_\mu) - \mathrm{NLL}_\Omega(\hat\mu, \hat\nu)])$
+/// over the model's physical domain $\Omega = [\min(0, \mathrm{lo}), \mathrm{hi}]$ (rejecting
+/// $\mu \notin \Omega$), returning `(q_fc, hat_mu)`.
+pub(crate) fn evaluate_fc_profile_with_hat(
+    model: &Model,
+    mu: f64,
+    ctx: &str,
+) -> Result<(f64, f64), String> {
+    if !mu.is_finite() {
+        return Err(format!("evaluate_test_stat({ctx}): mu must be finite, got {mu}"));
+    }
+    let poi_idx = model.primary_poi();
+    let poi_name = model.names[poi_idx].clone();
+    let (lo, hi) = model.bounds[poi_idx];
+    let phys_lo = if lo < 0.0 { lo } else { 0.0 };
+    if mu < phys_lo || mu > hi {
+        return Err(format!(
+            "evaluate_test_stat({ctx}): tested value {mu} for POI '{poi_name}' lies outside model bounds [{phys_lo}, {hi}]"
+        ));
+    }
+    let mut m_phys = model.clone();
+    m_phys.bounds[poi_idx].0 = phys_lo;
+    let (mut nll_best, mut best_pt) = unconstrained_best(&m_phys, poi_idx, mu)?;
+    let mut start_mu = best_pt.clone();
+    start_mu[poi_idx] = mu;
+    let (nll_mu, pt_mu) = fast_minimize_best(&m_phys, &[(poi_name, mu)], Some(&start_mu))?;
+    if nll_mu < nll_best - 1e-7 {
+        let (nll_re, pt_re) = fast_minimize(&m_phys, &[], Some(&pt_mu))?;
+        if nll_re < nll_best {
+            nll_best = nll_re;
+            best_pt = pt_re;
+        }
+    }
+    let q_mag = (2.0 * (nll_mu - nll_best)).max(0.0);
+    Ok((q_mag, best_pt[poi_idx]))
+}
+
+/// Evaluate the non-negative 1D unified Feldman–Cousins profile likelihood ratio
+/// $q_{\mathrm{FC}}(\mu) \ge 0$ on the model's physical domain (used by [`super::feldman_cousins`]).
+pub(crate) fn evaluate_fc_profile(model: &Model, mu: f64) -> Result<f64, String> {
+    evaluate_fc_profile_with_hat(model, mu, "FC").map(|(q, _)| q)
 }
 
 /// Evaluate Combine's raw `BestFitSigmaTestStat` ($\hat\mu$, unconstrained MLE of the primary POI).

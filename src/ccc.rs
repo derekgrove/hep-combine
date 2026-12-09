@@ -533,7 +533,8 @@ pub fn channel_compatibility_check(
             continue;
         }
         let scales_by_poi = model.is_signal[i]
-            || matches!(model.cell_yield_scale[i], YieldScale::Param(k) if k == orig_poi_idx);
+            || matches!(model.cell_yield_scale[i], YieldScale::Param(k) if k == orig_poi_idx)
+            || matches!(model.cell_yield_scale[i], YieldScale::Expr(e) if model.yield_exprs[e].args.contains(&orig_poi_idx));
         if scales_by_poi && model.rate[i] != 0.0 {
             let ch = model
                 .channel_of
@@ -643,11 +644,13 @@ pub fn channel_compatibility_check(
         (sig, elo, ehi)
     };
 
-    // 2. Build alternate split-r_c model via YieldScale::Param.
+    // 2. Build alternate split-r_c model, preserving nesting by substituting `orig_poi_idx -> r_g`
+    //    or composing multiplicatively with existing `YieldScale::Expr` / other-POI scales (`TOY-17`).
     let mut alt_model = model.clone();
     let mut group_param_names = Vec::with_capacity(group_order.len());
     let mut group_param_indices = Vec::with_capacity(group_order.len());
     let mut group_bounds: Vec<(f64, f64)> = Vec::with_capacity(group_order.len());
+    let mut group_uses_orig_poi_sub = vec![false; group_order.len()];
 
     for gname in &group_order {
         let mut pname = format!("{orig_poi_name}_{gname}");
@@ -669,9 +672,9 @@ pub fn channel_compatibility_check(
 
     for i in 0..alt_model.cells.len() {
         let b = alt_model.cell_bin[i];
-        let scales_by_poi = alt_model.is_signal[i]
-            || matches!(alt_model.cell_yield_scale[i], YieldScale::Param(k) if k == orig_poi_idx);
-        if !scales_by_poi {
+        let refs_orig_poi = matches!(alt_model.cell_yield_scale[i], YieldScale::Param(k) if k == orig_poi_idx)
+            || matches!(alt_model.cell_yield_scale[i], YieldScale::Expr(e) if alt_model.yield_exprs[e].args.contains(&orig_poi_idx));
+        if !alt_model.is_signal[i] && !refs_orig_poi {
             continue;
         }
         let ch = alt_model
@@ -679,18 +682,76 @@ pub fn channel_compatibility_check(
             .get(b)
             .cloned()
             .unwrap_or_else(|| alt_model.bins[b].clone());
-        if let Some(&g_idx) = channel_to_group.get(&ch) {
-            alt_model.cell_yield_scale[i] = YieldScale::Param(group_param_indices[g_idx]);
+        let Some(&g_idx) = channel_to_group.get(&ch) else {
+            continue;
+        };
+        let pidx = group_param_indices[g_idx];
+        let gname = &group_order[g_idx];
+        match alt_model.cell_yield_scale[i] {
+            YieldScale::Param(k) if k == orig_poi_idx => {
+                alt_model.cell_yield_scale[i] = YieldScale::Param(pidx);
+                group_uses_orig_poi_sub[g_idx] = true;
+            }
+            YieldScale::One => {
+                alt_model.cell_yield_scale[i] = YieldScale::Param(pidx);
+            }
+            YieldScale::Param(other_k) => {
+                // Compose multiplicatively with the existing non-primary POI/parameter scale
+                // (`other_k * r_g`) so the alternate model strictly nests the nominal model.
+                let mul_expr = crate::formula::Expr::Binary(
+                    '*',
+                    Box::new(crate::formula::Expr::Arg(0)),
+                    Box::new(crate::formula::Expr::Arg(1)),
+                );
+                let expr_name = format!("ccc_mul_{}_{}_{}", alt_model.names[other_k], gname, i);
+                let new_e = alt_model.add_yield_expr(expr_name, mul_expr, vec![other_k, pidx])?;
+                alt_model.cell_yield_scale[i] = YieldScale::Expr(new_e);
+            }
+            YieldScale::Expr(e) => {
+                let ye = alt_model.yield_exprs[e].clone();
+                if ye.args.contains(&orig_poi_idx) {
+                    // Substitute `orig_poi_idx -> r_g` inside the existing expression while
+                    // preserving all other parameters and functional form.
+                    let new_args: Vec<usize> = ye
+                        .args
+                        .iter()
+                        .map(|&a| if a == orig_poi_idx { pidx } else { a })
+                        .collect();
+                    let expr_name = format!("{}_ccc_{}_{}", ye.name, gname, i);
+                    let new_e = alt_model.add_yield_expr(expr_name, ye.expr, new_args)?;
+                    alt_model.cell_yield_scale[i] = YieldScale::Expr(new_e);
+                    group_uses_orig_poi_sub[g_idx] = true;
+                } else {
+                    // Compose multiplicatively (`old_expr * r_g`) so the existing expression is
+                    // never overwritten and the alternate model strictly nests the nominal model.
+                    let slot = ye.args.len();
+                    let mut new_args = ye.args;
+                    new_args.push(pidx);
+                    let mul_expr = crate::formula::Expr::Binary(
+                        '*',
+                        Box::new(ye.expr),
+                        Box::new(crate::formula::Expr::Arg(slot)),
+                    );
+                    let expr_name = format!("{}_ccc_mul_{}_{}", ye.name, gname, i);
+                    let new_e = alt_model.add_yield_expr(expr_name, mul_expr, new_args)?;
+                    alt_model.cell_yield_scale[i] = YieldScale::Expr(new_e);
+                }
+            }
         }
     }
 
-    // Freeze the replaced original primary POI (no cell depends on it) and promote split r_c to POIs.
-    if !alt_model.constant.contains(&orig_poi_idx) {
+    // Freeze the replaced original primary POI only if no unmasked cell still depends on it.
+    let orig_poi_still_used = (0..alt_model.cells.len()).any(|i| {
+        !alt_model.channel_mask[alt_model.cell_bin[i]]
+            && (matches!(alt_model.cell_yield_scale[i], YieldScale::Param(k) if k == orig_poi_idx)
+                || matches!(alt_model.cell_yield_scale[i], YieldScale::Expr(e) if alt_model.yield_exprs[e].args.contains(&orig_poi_idx)))
+    });
+    if !orig_poi_still_used && !alt_model.constant.contains(&orig_poi_idx) {
         alt_model.constant.push(orig_poi_idx);
     }
     alt_model.redefine_pois(group_param_indices.clone())?;
 
-    // 3. Alternate fit, warm-started from nominal fit point.
+    // 3. Alternate fit, warm-started from exact nested nominal point (`nll_alt <= nll_nom`).
     let mut warm_start = alt_model.initial.clone();
     for (k, &val) in nominal_fit.point.iter().enumerate() {
         if k < warm_start.len() {
@@ -698,8 +759,15 @@ pub fn channel_compatibility_check(
             warm_start[k] = val.clamp(lo, hi);
         }
     }
-    for (&pidx, &(g_lo, g_hi)) in group_param_indices.iter().zip(&group_bounds) {
-        warm_start[pidx] = r_nominal.clamp(g_lo, g_hi);
+    for (g_idx, (&pidx, &(g_lo, g_hi))) in
+        group_param_indices.iter().zip(&group_bounds).enumerate()
+    {
+        let init_val = if group_uses_orig_poi_sub[g_idx] {
+            r_nominal
+        } else {
+            1.0
+        };
+        warm_start[pidx] = init_val.clamp(g_lo, g_hi);
     }
 
     let mut alt_start_1 = alt_model.initial.clone();
@@ -748,6 +816,17 @@ pub fn channel_compatibility_check(
         })
         .collect();
 
+    // Model-structural (data-independent!) nominal sensitivity check for `ndof` (`TOY-17`, preserving
+    // `EXT-32c` without letting `model.n_obs` change the chi-squared degrees of freedom!):
+    // Evaluate each group's expected Fisher information I_g = sum_b (d nu_b / d r_g)^2 / (nu_b + T_b^2)
+    // at nominal nuisances and r_g = 1.0 (strictly independent of observed data!).
+    let mut nom_probe = alt_model.nominal(1.0);
+    for (&pidx, &(g_lo, g_hi)) in group_param_indices.iter().zip(&group_bounds) {
+        nom_probe[pidx] = 1.0_f64.clamp(g_lo, g_hi);
+    }
+    let nu_nom = alt_model.bin_yields(&nom_probe, true);
+    let mc_err_nom = alt_model.mc_error(&alt_model.cell_coeffs(&nom_probe));
+
     let mut channels = Vec::with_capacity(n_groups);
     let mut n_informative = 0usize;
     for g_idx in 0..n_groups {
@@ -768,14 +847,45 @@ pub fn channel_compatibility_check(
         } else {
             0.0
         };
-        // Exclude channels/groups with effectively zero signal sensitivity across their allowed
-        // range (both 1-sigma profile crossings hit the box bounds, or Hesse uncertainty vastly
-        // exceeds the range width) from `ndof` so the compatibility `p-value` is not diluted
-        // (`EXT-32c`).
-        let uninformative = (lo_at_bound && hi_at_bound)
-            || !sigma.is_finite()
-            || sigma > 2.0 * (g_hi - g_lo);
-        if !uninformative {
+
+        // Purely model-structural expected Fisher information for group `g_idx` (never reads `n_obs`):
+        let h = 1e-4_f64.min(0.25 * (g_hi - g_lo).abs()).max(1e-7);
+        let mut p_hi = nom_probe.clone();
+        let mut p_lo = nom_probe.clone();
+        let r0_p = nom_probe[pidx];
+        let (dy_scale, y_a, y_b) = if r0_p + h <= g_hi && r0_p - h >= g_lo {
+            p_hi[pidx] = r0_p + h;
+            p_lo[pidx] = r0_p - h;
+            (2.0 * h, alt_model.bin_yields(&p_hi, true), alt_model.bin_yields(&p_lo, true))
+        } else if r0_p + h <= g_hi {
+            p_hi[pidx] = r0_p + h;
+            (h, alt_model.bin_yields(&p_hi, true), nu_nom.clone())
+        } else {
+            p_lo[pidx] = r0_p - h;
+            (h, nu_nom.clone(), alt_model.bin_yields(&p_lo, true))
+        };
+        let mut fisher_exp = 0.0;
+        for b in 0..alt_model.bins.len() {
+            if alt_model.channel_mask[b] {
+                continue;
+            }
+            let dnu = (y_a[b] - y_b[b]) / dy_scale;
+            if dnu == 0.0 || !dnu.is_finite() {
+                continue;
+            }
+            let var_b = nu_nom[b].max(0.0) + if alt_model.bb[b] { mc_err_nom[b] * mc_err_nom[b] } else { 0.0 };
+            fisher_exp += (dnu * dnu) / var_b.max(1e-12);
+        }
+        let sigma_exp = if fisher_exp > 0.0 && fisher_exp.is_finite() {
+            1.0 / fisher_exp.sqrt()
+        } else {
+            f64::INFINITY
+        };
+        // Exclude only structurally zero-signal / insensitive groups (entire allowed range spans
+        // < 0.5 expected Fisher sigma, purely determined by the model & bounds, never by data).
+        let structurally_uninformative = !sigma_exp.is_finite()
+            || (g_lo.is_finite() && g_hi.is_finite() && sigma_exp > 2.0 * (g_hi - g_lo));
+        if !structurally_uninformative {
             n_informative += 1;
         }
         let ch_list = group_channels.get(gname).cloned().unwrap_or_default();

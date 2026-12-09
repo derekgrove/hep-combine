@@ -16,9 +16,9 @@ use std::collections::HashMap;
 use rayon::prelude::*;
 use serde_json::{json, Map, Value};
 
-use crate::fit::{fit, Rng};
+use crate::fit::fit;
 use crate::model::Model;
-use crate::toys::{derive_toy_seed, ToyMode};
+use crate::toys::{derive_toy_seed, OtherPoisPolicy, ToyGeneratorState, ToyMode};
 use crate::zscore::{GofQuantiles, GofSummary};
 
 /// Non-saturated Goodness-of-Fit test statistic (`G4.02`).
@@ -326,13 +326,10 @@ fn eval_channel_stat(
             }
             GofAlgorithm::AndersonDarling => {
                 let diff = f_obs - f_exp;
-                let term = if f_exp <= 1e-15 || f_exp >= 1.0 - 1e-15 {
-                    if diff.abs() <= 1e-15 {
-                        0.0
-                    } else {
-                        f64::INFINITY
-                    }
-                } else if df_exp <= 0.0 {
+                // TOY-15: match CMS Combine's `EvaluateADDistance` by skipping singular boundary
+                // bins (`f_exp == 0` or `f_exp == 1`) instead of returning +INFINITY and dropping
+                // extreme toys.
+                let term = if f_exp <= 1e-15 || f_exp >= 1.0 - 1e-15 || df_exp <= 0.0 {
                     0.0
                 } else {
                     obs_tot * diff * diff / (f_exp * (1.0 - f_exp)) * df_exp
@@ -416,92 +413,60 @@ pub fn ad_statistic(model: &Model, params: &[f64]) -> Result<GofChannelBreakdown
     evaluate_gof_statistic(model, GofAlgorithm::AndersonDarling, params)
 }
 
-/// Generate a single deterministic toy dataset around `base_params` / `base_expected` under `mode`.
-fn sample_gof_toy(
-    model: &Model,
-    base_params: &[f64],
-    base_expected: &[f64],
-    fixed_poi_idx: Option<usize>,
-    mode: ToyMode,
-    toy_seed: u64,
-) -> Model {
-    let mut rng = Rng::new(toy_seed);
-    match mode {
-        ToyMode::Frequentist => {
-            let n_obs: Vec<f64> = (0..model.bins.len())
-                .map(|j| {
-                    if model.channel_mask[j] {
-                        model.n_obs[j]
-                    } else {
-                        rng.poisson(base_expected[j].max(0.0))
-                    }
-                })
-                .collect();
-            let (gobs, bb_gobs) = model.sample_gobs_for_toy(base_params, &mut rng);
-            model.with_data(Some(n_obs), Some(gobs), Some(bb_gobs))
-        }
-        ToyMode::PriorPredictive => {
-            let mut params = base_params.to_vec();
-            for (k, val) in params.iter_mut().enumerate().take(model.names.len()) {
-                if fixed_poi_idx == Some(k) || model.pois.contains(&k) {
-                    continue;
-                }
-                if let Some(drawn) = model.sample_prior_param(k, &mut rng) {
-                    *val = drawn;
-                }
-            }
-            let nu_b = model.bin_yields(&params, true);
-            let t = model.mc_error(&model.cell_coeffs(&params));
-            let n_obs: Vec<f64> = (0..model.bins.len())
-                .map(|j| {
-                    if model.channel_mask[j] {
-                        model.n_obs[j]
-                    } else {
-                        let shift = if model.bb[j] {
-                            let x_j = match model.bb_frozen[j] {
-                                Some(v) => v,
-                                None => {
-                                    let (lo, hi) = model.bb_effective_bounds(j);
-                                    rng.normal(model.bb_gobs[j], 1.0).clamp(lo, hi)
-                                }
-                            };
-                            t[j] * x_j
-                        } else {
-                            0.0
-                        };
-                        rng.poisson((nu_b[j] + shift).max(0.0))
-                    }
-                })
-                .collect();
-            model.with_data(Some(n_obs), None, None)
-        }
-        ToyMode::NoSystematics => {
-            let n_obs: Vec<f64> = (0..model.bins.len())
-                .map(|j| {
-                    if model.channel_mask[j] {
-                        model.n_obs[j]
-                    } else {
-                        rng.poisson(base_expected[j].max(0.0))
-                    }
-                })
-                .collect();
-            model.with_data(Some(n_obs), None, None)
-        }
-    }
-}
-
 /// Run a complete toy-calibrated `KS` or `AD` Goodness-of-Fit test in parallel with `rayon`.
 ///
 /// 1. Fits the observed dataset (fixing the primary POI to `r0` if `opts.fixed_r == Some(r0)`).
 /// 2. Evaluates the exact observed combined and per-channel `KS`/`AD` statistics.
-/// 3. Generates `opts.n_toys` deterministic parallel toys (`Frequentist`, `PriorPredictive`, or
-///    `NoSystematics`), optionally refits each toy (`opts.fit_toys`), and evaluates `KS`/`AD`.
+/// 3. Generates `opts.n_toys` deterministic parallel toys via the unified [`ToyGeneratorState`]
+///    engine (`Frequentist`, `PriorPredictive`, or `NoSystematics`; `TOY-21`), optionally refits
+///    each toy (`opts.fit_toys`), and evaluates `KS`/`AD`.
 /// 4. Computes exact toy-calibrated combined and per-channel $p$-values, binomial standard error,
 ///    and empirical quantiles.
+///
+/// To specify an explicit toy-generation signal strength (matching Combine's `--expectSignal`),
+/// call [`run_gof_extra_with_expect_signal`] or [`run_gof_extra_at_gen_pois`] (`TOY-05`).
 pub fn run_gof_extra(
     model: &Model,
     algo: GofAlgorithm,
     opts: &GofExtraOptions,
+    log: &dyn Fn(&str),
+) -> Result<GofExtraResult, String> {
+    run_gof_extra_with_expect_signal(model, algo, opts, None, log)
+}
+
+/// Run a toy-calibrated `KS` or `AD` Goodness-of-Fit test, generating toys at `expect_signal`
+/// (matching CMS Combine's `--expectSignal`, with all other model POIs held fixed per `TOY-05`
+/// and `TOY-12`).
+///
+/// When `expect_signal` is `None`, toys are generated at `opts.fixed_r` if set, or at the
+/// observed-data fit point otherwise.
+pub fn run_gof_extra_with_expect_signal(
+    model: &Model,
+    algo: GofAlgorithm,
+    opts: &GofExtraOptions,
+    expect_signal: Option<f64>,
+    log: &dyn Fn(&str),
+) -> Result<GofExtraResult, String> {
+    if let Some(r_exp) = expect_signal {
+        if !r_exp.is_finite() {
+            return Err(format!(
+                "run_gof_extra_with_expect_signal: expect_signal must be finite, got {r_exp}"
+            ));
+        }
+        let poi_name = model.names[model.primary_poi()].clone();
+        return run_gof_extra_at_gen_pois(model, algo, opts, Some(&[(poi_name, r_exp)]), log);
+    }
+    run_gof_extra_at_gen_pois(model, algo, opts, None, log)
+}
+
+/// Run a toy-calibrated `KS` or `AD` Goodness-of-Fit test with explicit multi-POI toy-generation
+/// coordinates `gen_pois` (using [`OtherPoisPolicy::FixAllPois`] via the unified
+/// [`ToyGeneratorState`] sampler, `TOY-05`, `TOY-12`, `TOY-21`).
+pub fn run_gof_extra_at_gen_pois(
+    model: &Model,
+    algo: GofAlgorithm,
+    opts: &GofExtraOptions,
+    gen_pois: Option<&[(String, f64)]>,
     log: &dyn Fn(&str),
 ) -> Result<GofExtraResult, String> {
     if !opts.mass.is_finite() {
@@ -516,7 +481,7 @@ pub fn run_gof_extra(
     let poi_idx = model.primary_poi();
     let poi_name = model.names[poi_idx].clone();
     let fixed: Vec<(String, f64)> = match opts.fixed_r {
-        Some(r0) => vec![(poi_name, r0)],
+        Some(r0) => vec![(poi_name.clone(), r0)],
         None => Vec::new(),
     };
 
@@ -525,7 +490,6 @@ pub fn run_gof_extra(
         return Err("run_gof_extra: observed-data fit produced non-finite NLL".into());
     }
     let observed = evaluate_gof_statistic(model, algo, &obs_fit.point)?;
-    let (obs_expected, _) = model.expected(&obs_fit.point);
 
     log(&format!(
         "GoodnessOfFit ({}): observed combined = {:.6}, max_channel = {:.6} across {} channel(s)",
@@ -535,7 +499,30 @@ pub fn run_gof_extra(
         observed.channels.len()
     ));
 
-    let fixed_poi_idx = opts.fixed_r.map(|_| poi_idx);
+    // Build unified ToyGeneratorState (TOY-05, TOY-12, TOY-21):
+    // - explicit `gen_pois` (e.g. `--expectSignal`): prepare with FixAllPois (identical to saturated GoF)
+    // - `opts.fixed_r`: prepare at `[(poi, fixed_r)]` with FixAllPois
+    // - otherwise: generate from `obs_fit.point` fixing all model POIs
+    let toy_state = if let Some(pois) = gen_pois {
+        ToyGeneratorState::prepare_with_policy(model, pois, opts.toy_mode, OtherPoisPolicy::FixAllPois)?
+    } else if let Some(r0) = opts.fixed_r {
+        ToyGeneratorState::prepare_with_policy(
+            model,
+            &[(poi_name.clone(), r0)],
+            opts.toy_mode,
+            OtherPoisPolicy::FixAllPois,
+        )?
+    } else {
+        ToyGeneratorState::from_fitted_point(
+            model,
+            opts.toy_mode,
+            obs_fit.point.clone(),
+            model.pois.clone(),
+            obs_fit.point[poi_idx],
+        )
+    };
+    let gen_base_point = toy_state.base_params().to_vec();
+
     let stream_tag: u64 = match algo {
         GofAlgorithm::KolmogorovSmirnov => 0x4B53_0001_0000_0001,
         GofAlgorithm::AndersonDarling => 0x4144_0002_0000_0002,
@@ -545,24 +532,18 @@ pub fn run_gof_extra(
         .into_par_iter()
         .map(|i| {
             let toy_seed = derive_toy_seed(opts.seed, stream_tag, i);
-            let toy_model = sample_gof_toy(
-                model,
-                &obs_fit.point,
-                &obs_expected,
-                fixed_poi_idx,
-                opts.toy_mode,
-                toy_seed,
-            );
+            let toy_model = toy_state.sample_one(model, i, toy_seed).to_model(model);
             let eval_point = if opts.fit_toys {
-                match fit(&toy_model, &fixed, Some(&obs_fit.point), &crate::quiet) {
+                match fit(&toy_model, &fixed, Some(&gen_base_point), &crate::quiet) {
                     Ok(res) if res.nll.is_finite() => res.point,
                     _ => return None,
                 }
             } else {
-                obs_fit.point.clone()
+                gen_base_point.clone()
             };
+            // TOY-15: only drop NaN (failed evaluation), never drop extreme +INFINITY toys.
             match evaluate_gof_statistic(&toy_model, algo, &eval_point) {
-                Ok(bd) if bd.combined.is_finite() => Some(bd),
+                Ok(bd) if !bd.combined.is_nan() => Some(bd),
                 _ => None,
             }
         })
@@ -578,7 +559,7 @@ pub fn run_gof_extra(
             Some(bd) => {
                 toy_values.push(bd.combined);
                 for (c, ch) in bd.channels.iter().enumerate() {
-                    if c < n_ch && ch.statistic.is_finite() {
+                    if c < n_ch && !ch.statistic.is_nan() {
                         per_ch_toys[c].push(ch.statistic);
                     }
                 }
@@ -587,33 +568,46 @@ pub fn run_gof_extra(
         }
     }
 
-    let (p_value, p_value_err) = if toy_values.is_empty() || !observed.combined.is_finite() {
+    let (p_value, p_value_err) = if toy_values.is_empty() || observed.combined.is_nan() {
         (None, None)
     } else {
         let n = toy_values.len() as f64;
         let ge = toy_values
             .iter()
-            .filter(|&&t| t >= observed.combined - 1e-15)
+            .filter(|&&t| {
+                if observed.combined.is_infinite() {
+                    t.is_infinite() && t.is_sign_positive()
+                } else {
+                    t >= observed.combined - 1e-15
+                }
+            })
             .count() as f64;
         let p = ge / n;
         let err = (p * (1.0 - p) / n).max(0.0).sqrt();
         (Some(p), Some(err))
     };
 
-    let quantiles = GofQuantiles::from_samples(&toy_values);
+    let finite_toys: Vec<f64> = toy_values.iter().copied().filter(|v| v.is_finite()).collect();
+    let quantiles = GofQuantiles::from_samples(&finite_toys);
 
     let channel_p_values: Vec<(String, Option<f64>)> = observed
         .channels
         .iter()
         .enumerate()
         .map(|(c, ch)| {
-            if ch.empty || !ch.statistic.is_finite() || per_ch_toys[c].is_empty() {
+            if ch.empty || ch.statistic.is_nan() || per_ch_toys[c].is_empty() {
                 (ch.channel.clone(), None)
             } else {
                 let n = per_ch_toys[c].len() as f64;
                 let ge = per_ch_toys[c]
                     .iter()
-                    .filter(|&&t| t >= ch.statistic - 1e-15)
+                    .filter(|&&t| {
+                        if ch.statistic.is_infinite() {
+                            t.is_infinite() && t.is_sign_positive()
+                        } else {
+                            t >= ch.statistic - 1e-15
+                        }
+                    })
                     .count() as f64;
                 (ch.channel.clone(), Some(ge / n))
             }

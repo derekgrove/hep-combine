@@ -40,6 +40,37 @@ const LEGACY_GRID_FORMAT: &str = "combine_fit_hybrid_grid_v1";
 /// are included in the tail).
 const TAIL_EPS: f64 = 1e-9;
 
+/// Minimum background-only tail count required before accepting a `CLs = CLs+b / CLb` denominator
+/// during adaptive evaluation (`TOY-01`).
+const MIN_CLB_TAIL_COUNT: usize = 5;
+
+/// Hard cap on adaptively generated B-only toys per point when resolving extreme data deficits
+/// (`TOY-01`).
+const MAX_ADAPTIVE_B_TOYS: usize = 20_000;
+
+/// Reason why the [`hybrid_new_limit`] root search terminated (`TOY-20`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum StopReason {
+    /// Both `r` bracket accuracy and `cls_acc` satisfied Combine `main` AND-convergence.
+    Converged,
+    /// The `r` bracket tightened to `<= 0.25 * dr_req` (4x tighter than requested in `r`),
+    /// halting to prevent bracket collapse when `cls_acc` is bounded by the toy budget.
+    BracketTight,
+    /// Reached `opts.max_iters` before achieving the requested convergence criteria.
+    MaxIters,
+}
+
+impl StopReason {
+    /// Canonical lowercase label for logs and JSON output.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StopReason::Converged => "converged",
+            StopReason::BracketTight => "bracket_tight",
+            StopReason::MaxIters => "max_iters",
+        }
+    }
+}
+
 /// Exclusion rule used by `HybridNew` (`--rule CLs` or `--rule Pmu`; per Combine `IR-06`,
 /// `--rule CLsplusb` is rejected by Combine and must not be silently accepted).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +175,52 @@ impl HybridNewOptions {
         self.use_crn = use_crn;
         self
     }
+
+    /// Select the exclusion rule (`HybridRule::Cls` or `HybridRule::Pmu`).
+    pub fn with_rule(mut self, rule: HybridRule) -> Self {
+        self.rule = rule;
+        self
+    }
+
+    /// Select the test statistic (`LHC`, `LHCFC`, `Profile`, `LEP`, `TEV`, `MLZ`).
+    pub fn with_test_stat(mut self, test_stat: TestStatKind) -> Self {
+        self.test_stat = test_stat;
+        self
+    }
+
+    /// Preset matching CMS Combine `--LHCmode LHC-limits`:
+    /// `Frequentist` toys, `TestStatKind::Lhc` ($\tilde{q}_\mu$), `HybridRule::Cls`.
+    pub fn lhc_limits() -> Self {
+        HybridNewOptions {
+            test_stat: TestStatKind::Lhc,
+            toy_mode: ToyMode::Frequentist,
+            rule: HybridRule::Cls,
+            ..HybridNewOptions::default()
+        }
+    }
+
+    /// Preset matching CMS Combine `--LHCmode LHC-significance`:
+    /// `Frequentist` toys, `TestStatKind::Mlz` ($q_0$), `HybridRule::Pmu`.
+    pub fn lhc_significance() -> Self {
+        HybridNewOptions {
+            test_stat: TestStatKind::Mlz,
+            toy_mode: ToyMode::Frequentist,
+            rule: HybridRule::Pmu,
+            ..HybridNewOptions::default()
+        }
+    }
+
+    /// Preset matching CMS Combine `--LHCmode LHC-feldman-cousins` (`TOY-07`):
+    /// `Frequentist` toys, `TestStatKind::Profile` (`PL`, non-negative profile likelihood
+    /// including physical boundaries), and `HybridRule::Pmu` (pure frequentist $p_\mu$, not CLs).
+    pub fn lhc_feldman_cousins() -> Self {
+        HybridNewOptions {
+            test_stat: TestStatKind::Profile,
+            toy_mode: ToyMode::Frequentist,
+            rule: HybridRule::Pmu,
+            ..HybridNewOptions::default()
+        }
+    }
 }
 
 /// Hypothesis test evaluation at a single signal-strength point `r`.
@@ -165,9 +242,11 @@ pub struct HypoTestPoint {
     pub clb: f64,
     /// Binomial standard error on $\mathrm{CL}_b$.
     pub clb_err: f64,
-    /// $\mathrm{CL}_s = \mathrm{CL}_{s+b} / \mathrm{CL}_b$ (`0.0` if $\mathrm{CL}_b = 0$).
+    /// $\mathrm{CL}_s = \mathrm{CL}_{s+b} / \mathrm{CL}_b$ (`f64::NAN` if $\mathrm{CL}_b = 0$,
+    /// never silently `0.0`, per `TOY-01`; valid values are uncapped to match RooStats).
     pub cls: f64,
-    /// Propagated error on $\mathrm{CL}_s$ (exact RooStats `HypoTestResult::CLsError` formula).
+    /// Propagated error on $\mathrm{CL}_s$ (exact RooStats `HypoTestResult::CLsError` formula;
+    /// `f64::NAN` when $\mathrm{CL}_b = 0$).
     pub cls_err: f64,
 }
 
@@ -211,6 +290,16 @@ impl HypoTestPoint {
             HybridRule::Cls => (self.cls, self.cls_err),
             HybridRule::Pmu => (self.clsb, self.clsb_err),
         }
+    }
+
+    /// Number of B-only toys in the observed tail (`k_b`).
+    pub fn k_b(&self, tail: TailDirection) -> usize {
+        count_tail(&self.q_b, self.q_obs, tail)
+    }
+
+    /// Number of S+B toys in the observed tail (`k_sb`).
+    pub fn k_sb(&self, tail: TailDirection) -> usize {
+        count_tail(&self.q_sb, self.q_obs, tail)
     }
 
     /// Expected `(metric, metric_err)` at background-only quantile `quantile` $\in [0, 1]$
@@ -267,7 +356,7 @@ impl HypoTestPoint {
                     if p_b > 0.0 {
                         p_sb / p_b
                     } else {
-                        0.0
+                        f64::NAN
                     }
                 }
                 HybridRule::Pmu => p_sb,
@@ -357,8 +446,20 @@ pub(crate) fn clopper_pearson_1sigma(k: usize, n: usize) -> (f64, f64, f64) {
     (p_lo, p_hi, err)
 }
 
+/// Count toys in the extreme tail relative to `q_obs`.
+fn count_tail(samples: &[f64], q_obs: f64, tail: TailDirection) -> usize {
+    match tail {
+        TailDirection::Right => samples.iter().filter(|&&q| q >= q_obs - TAIL_EPS).count(),
+        TailDirection::Left => samples.iter().filter(|&&q| q <= q_obs + TAIL_EPS).count(),
+    }
+}
+
 /// Compute exact `(clsb, clsb_err, clb, clb_err, cls, cls_err)` at threshold `q_obs`, using exact
 /// Clopper–Pearson 1-sigma binomial uncertainties so `k == 0` or `k == n` never collapses to zero error.
+///
+/// When `clb == 0.0` (`k_b == 0`), `cls` and `cls_err` are returned as `f64::NAN` (never `0.0`,
+/// preventing data deficits from collapsing into false exclusions — `TOY-01`). Valid `cls` ratios
+/// are not capped at `1.0`, matching RooStats.
 pub(crate) fn compute_cls_stats(
     q_obs: f64,
     q_sb: &[f64],
@@ -370,10 +471,7 @@ pub(crate) fn compute_cls_stats(
             return (0.0, 0.0);
         }
         let n = samples.len();
-        let k = match tail {
-            TailDirection::Right => samples.iter().filter(|&&q| q >= q_obs - TAIL_EPS).count(),
-            TailDirection::Left => samples.iter().filter(|&&q| q <= q_obs + TAIL_EPS).count(),
-        };
+        let k = count_tail(samples, q_obs, tail);
         let p = k as f64 / n as f64;
         let (_, _, err) = clopper_pearson_1sigma(k, n);
         (p, err)
@@ -386,7 +484,7 @@ pub(crate) fn compute_cls_stats(
         let err = (clsb_err * clsb_err + (cls * clb_err).powi(2)).sqrt() / clb;
         (cls, err)
     } else {
-        (0.0, clsb_err.max(clb_err))
+        (f64::NAN, f64::NAN)
     };
     (clsb, clsb_err, clb, clb_err, cls, cls_err)
 }
@@ -591,8 +689,75 @@ fn eval_toy_batch(
     Ok((q_sb, q_b))
 }
 
-/// Evaluate a point, and if near `alpha` (`|val - alpha| < 3 * err`) with `err > opts.cls_acc`,
-/// adaptively append parallel toy batches (up to `max_extra_batches`) until `err <= opts.cls_acc`.
+/// Throw a parallel batch of ONLY B-only toys (used to adaptively resolve low `CLb` counts
+/// during data deficits without wasting S+B toy evaluations — `TOY-01`).
+fn eval_b_only_batch(
+    model: &Model,
+    r: f64,
+    state_b: &ToyGeneratorState,
+    n_b: usize,
+    opts: &HybridNewOptions,
+    b_batch_idx: u64,
+) -> Result<Vec<f64>, String> {
+    if n_b == 0 {
+        return Ok(Vec::new());
+    }
+    let r_bits = if r == 0.0 { 0u64 } else { r.to_bits() };
+    let stream_b = r_bits
+        ^ (b_batch_idx.wrapping_mul(0x94D0_49BB_1331_11EB))
+        ^ 0xB0B0_CAFE_B0B0_1234;
+    let b_results: Vec<Result<f64, String>> = (0..n_b)
+        .into_par_iter()
+        .map(|i| {
+            let toy_seed = derive_toy_seed(opts.seed, stream_b, i);
+            let toy = state_b.sample_one(model, i, toy_seed);
+            let toy_model = toy.to_model(model);
+            evaluate_test_stat(&toy_model, opts.test_stat, r)
+        })
+        .collect();
+    let mut q_b = Vec::with_capacity(n_b);
+    let mut failed_b = 0usize;
+    let mut first_b_err: Option<String> = None;
+    for res in b_results {
+        match res {
+            Ok(q) if q.is_finite() => q_b.push(q),
+            Ok(_) => failed_b += 1,
+            Err(e) => {
+                failed_b += 1;
+                if first_b_err.is_none() {
+                    first_b_err = Some(e);
+                }
+            }
+        }
+    }
+    if failed_b > 0 {
+        eprintln!(
+            "combine: warning (HybridNew): {failed_b} of {n_b} adaptive B-only toy fit(s) failed at r = {}",
+            g(r, 6)
+        );
+    }
+    if q_b.is_empty() {
+        return Err(first_b_err.unwrap_or_else(|| {
+            format!(
+                "HybridNew: all {n_b} adaptive B-only toy fits failed at r = {}",
+                g(r, 6)
+            )
+        }));
+    }
+    Ok(q_b)
+}
+
+/// Adaptive B-only toy ceiling per point when resolving low `CLb` tail counts (`TOY-01`).
+fn max_adaptive_b_toys(opts: &HybridNewOptions, n_b: usize) -> usize {
+    opts.toys_per_point
+        .saturating_mul(10)
+        .min(MAX_ADAPTIVE_B_TOYS)
+        .max(n_b)
+}
+
+/// Evaluate a point, adaptively resolving low B-only tail counts (`k_b < 5`, `TOY-01`) and,
+/// if near `alpha` (`|val - alpha| < 3 * err`) with `err > opts.cls_acc`, appending parallel
+/// toy batches until `err <= opts.cls_acc` or the batch budget is reached.
 fn eval_point_adaptive(
     model: &Model,
     r: f64,
@@ -609,7 +774,21 @@ fn eval_point_adaptive(
     let tail = opts.test_stat.tail_direction();
 
     let (mut q_sb, mut q_b) = eval_toy_batch(model, r, &state_sb, &state_b, n_sb, n_b, opts, 0)?;
-    let mut pt = HypoTestPoint::from_samples(r, q_obs, q_sb.clone(), q_b.clone(), tail);
+
+    // TOY-01: resolve low B-only tail counts (`k_b < 5`) before classifying CLs so downward
+    // fluctuations never collapse CLb -> 0 and falsely exclude the signal hypothesis.
+    let max_b = max_adaptive_b_toys(opts, n_b);
+    if opts.rule == HybridRule::Cls {
+        let mut b_round = 1u64;
+        let mut b_step = n_b.max(opts.toys_per_point / 2).max(1);
+        while count_tail(&q_b, q_obs, tail) < MIN_CLB_TAIL_COUNT && q_b.len() < max_b {
+            let add = b_step.min(max_b - q_b.len());
+            let more_b = eval_b_only_batch(model, r, &state_b, add, opts, b_round)?;
+            q_b.extend(more_b);
+            b_step = b_step.saturating_mul(2);
+            b_round += 1;
+        }
+    }
 
     // Guard adaptive bisection against locking onto Monte Carlo noise:
     // - when cls_acc > 0, refine near alpha until err <= cls_acc or |val - alpha| >= 3 * err;
@@ -621,18 +800,52 @@ fn eval_point_adaptive(
         (4u64, 0.1 * alpha, 1.5)
     };
     for batch in 1..=max_extra_batches {
-        let (val, err) = pt.metric(opts.rule);
+        let (clsb, clsb_err, clb, _clb_err, cls, cls_err) =
+            compute_cls_stats(q_obs, &q_sb, &q_b, tail);
+        let (val, err) = match opts.rule {
+            HybridRule::Cls => (cls, cls_err),
+            HybridRule::Pmu => (clsb, clsb_err),
+        };
+        if !val.is_finite() {
+            // CLb remained 0 even at the adaptive B-only cap; stop and let the caller report it.
+            break;
+        }
         if err <= target_err || (val - alpha).abs() >= z_sep * err.max(target_err) {
             break;
         }
+        // When CLb is small (< 0.05), also grow B-only toys alongside S+B toys (up to `max_b`).
+        let batch_n_b = if opts.rule == HybridRule::Cls && clb < 0.05 {
+            let rem = max_b.saturating_sub(q_b.len());
+            if rem > 0 {
+                n_b.max(opts.toys_per_point).min(rem)
+            } else {
+                n_b
+            }
+        } else {
+            n_b
+        };
         let (more_sb, more_b) =
-            eval_toy_batch(model, r, &state_sb, &state_b, n_sb, n_b, opts, batch)?;
+            eval_toy_batch(model, r, &state_sb, &state_b, n_sb, batch_n_b, opts, batch)?;
         q_sb.extend(more_sb);
         q_b.extend(more_b);
-        pt = HypoTestPoint::from_samples(r, q_obs, q_sb.clone(), q_b.clone(), tail);
     }
 
-    Ok(pt)
+    Ok(HypoTestPoint::from_samples(r, q_obs, q_sb, q_b, tail))
+}
+
+/// Guard bracketing and bisection against ever classifying an unresolved `CLs = NaN` (`CLb == 0`)
+/// point as excluded (`< alpha`) or accepted (`TOY-01`).
+fn ensure_finite_metric(r: f64, pt: &HypoTestPoint, opts: &HybridNewOptions) -> Result<(f64, f64), String> {
+    let (v, e) = pt.metric(opts.rule);
+    if !v.is_finite() {
+        return Err(format!(
+            "HybridNew: unresolved {} = NaN at r = {} (CLb = 0 with 0 of {} B-only toys passing after adaptive refinement); increase toys_per_point or widen the toy budget to resolve this data deficit",
+            opts.rule.as_str(),
+            g(r, 5),
+            pt.q_b.len()
+        ));
+    }
+    Ok((v, e))
 }
 
 /// Collection of [`HypoTestPoint`]s across a grid of signal-strength hypotheses, supporting
@@ -1089,8 +1302,10 @@ pub struct HybridNewResult {
     pub grid: HybridNewGrid,
     /// Number of adaptive root-finding iterations performed.
     pub iterations: usize,
-    /// Whether Combine `main` (`684754e`) AND-convergence was reached within `max_iters`.
+    /// Whether Combine `main` (`684754e`) AND-convergence (or `BracketTight`, `TOY-20`) was reached within `max_iters`.
     pub converged: bool,
+    /// Explicit termination reason (`Converged`, `BracketTight`, or `MaxIters`, `TOY-20`).
+    pub stop_reason: StopReason,
     /// Total number of S+B + B-only toys evaluated.
     pub total_toys: usize,
 }
@@ -1162,7 +1377,7 @@ pub fn hybrid_new_limit(
         (1.0, 0.0)
     } else {
         let pt = eval_point_adaptive(model, opts.r_min, alpha, opts)?;
-        let (v, e) = pt.metric(opts.rule);
+        let (v, e) = ensure_finite_metric(opts.r_min, &pt, opts)?;
         grid.insert(pt);
         (v, e)
     };
@@ -1177,7 +1392,7 @@ pub fn hybrid_new_limit(
     }
 
     let first_pt = eval_point_adaptive(model, hint, alpha, opts)?;
-    let (v_hint, e_hint) = first_pt.metric(opts.rule);
+    let (v_hint, e_hint) = ensure_finite_metric(hint, &first_pt, opts)?;
     grid.insert(first_pt);
     log(&format!(
         "  r = {:>10}: {} = {:.4} +/- {:.4}",
@@ -1199,7 +1414,7 @@ pub fn hybrid_new_limit(
                 break;
             }
             let pt = eval_point_adaptive(model, r_try, alpha, opts)?;
-            let (v, e) = pt.metric(opts.rule);
+            let (v, e) = ensure_finite_metric(r_try, &pt, opts)?;
             grid.insert(pt);
             log(&format!(
                 "  bracket up #{}: r = {:>10}, {} = {:.4} +/- {:.4}",
@@ -1243,7 +1458,7 @@ pub fn hybrid_new_limit(
                 break;
             }
             let pt = eval_point_adaptive(model, r_try, alpha, opts)?;
-            let (v, e) = pt.metric(opts.rule);
+            let (v, e) = ensure_finite_metric(r_try, &pt, opts)?;
             grid.insert(pt);
             if v > alpha {
                 r_lo = r_try;
@@ -1261,6 +1476,7 @@ pub fn hybrid_new_limit(
     // Step 3: safeguarded logSecant + bisection loop with Combine main 684754e AND-convergence.
     let mut iterations = 0usize;
     let mut converged = false;
+    let mut stop_reason = StopReason::MaxIters;
     let mut last_cls_err = err_lo.max(err_hi);
 
     for iter in 1..=opts.max_iters {
@@ -1268,12 +1484,15 @@ pub fn hybrid_new_limit(
         let half_bracket = 0.5 * (r_hi - r_lo);
         if is_converged(r_est, half_bracket, last_cls_err, opts)? {
             converged = true;
+            stop_reason = StopReason::Converged;
             break;
         }
         let dr_req = limit_accuracy(r_est, opts.r_abs_acc, opts.r_rel_acc)?;
         if half_bracket <= 0.25 * dr_req {
             // Bracket is already 4x tighter than required in r; avoid collapsing dr to 1e-12
-            // when cls_acc cannot be reached at fixed toy budget (`EXT-30`).
+            // when cls_acc cannot be reached at fixed toy budget (`EXT-30`, `TOY-20`).
+            converged = true;
+            stop_reason = StopReason::BracketTight;
             break;
         }
         iterations = iter;
@@ -1290,7 +1509,7 @@ pub fn hybrid_new_limit(
         };
 
         let pt = eval_point_adaptive(model, r_mid, alpha, opts)?;
-        let (v_mid, e_mid) = pt.metric(opts.rule);
+        let (v_mid, e_mid) = ensure_finite_metric(r_mid, &pt, opts)?;
         grid.insert(pt);
         last_cls_err = e_mid;
         log(&format!(
@@ -1319,6 +1538,7 @@ pub fn hybrid_new_limit(
         let half_after = 0.5 * (r_hi - r_lo);
         if is_converged(r_est_after, half_after, e_mid, opts)? {
             converged = true;
+            stop_reason = StopReason::Converged;
             break;
         }
     }
@@ -1350,7 +1570,7 @@ pub fn hybrid_new_limit(
         g(observed, 5),
         g(observed_err, 4),
         100.0 * opts.cl,
-        if converged { "converged" } else { "max_iters" }
+        stop_reason.as_str()
     ));
 
     let total_toys = grid.total_toys();
@@ -1361,6 +1581,7 @@ pub fn hybrid_new_limit(
         grid,
         iterations,
         converged,
+        stop_reason,
         total_toys,
     })
 }
@@ -1407,25 +1628,105 @@ fn ensure_expected_grid_coverage(
 pub struct HybridSignificanceResult {
     /// Observed discovery test statistic $q_0^{\mathrm{obs}}$.
     pub q0_obs: f64,
+    /// Number of B-only toys landing in the extreme tail $q_0^{\mathrm{toy}} \ge q_0^{\mathrm{obs}}$ (`TOY-09`).
+    pub k_tail: usize,
+    /// `true` when zero B-only toys survived (`k_tail == 0`), meaning `p_value == 0.0` with a
+    /// one-sided Clopper–Pearson upper bound `p_upper` and lower bound `z_lower` (and NO symmetric
+    /// `± z_err` — `TOY-09`).
+    pub is_lower_bound: bool,
     /// Empirical null $p$-value $p_0 = P(q_0^{\mathrm{toy}} \ge q_0^{\mathrm{obs}} \mid \mu = 0)$.
     pub p_value: f64,
-    /// Clopper–Pearson 68.27% uncertainty on `p_value` (or 68.27% upper bound `1 - 0.3173^(1/n)` when `k == 0`).
+    /// Clopper–Pearson 68.27% uncertainty on `p_value` (or 68.27% upper bound `1 - 0.3173^(1/n)` when `k_tail == 0`).
     pub p_value_err: f64,
-    /// One-sided Gaussian significance $Z_0 = \Phi^{-1}(1 - p_0)$ (`0.0` if $p_0 \ge 0.5$; when `k == 0`
-    /// surviving toys, finite 68.27% Clopper–Pearson lower bound $Z_{\mathrm{lo}} = \Phi^{-1}(1 - p_{\mathrm{up}})$,
-    /// never `inf`).
+    /// Clopper–Pearson 68.27% upper bound on `p_value` (`TOY-09`).
+    pub p_upper: f64,
+    /// Clopper–Pearson 95% upper bound on `p_value` (`TOY-09`).
+    pub p_upper_95: f64,
+    /// One-sided Gaussian significance $Z_0 = \Phi^{-1}(1 - p_0)$ (`0.0` if $p_0 \ge 0.5$; when `k_tail == 0`,
+    /// equals `z_lower`, the 68.27% Clopper–Pearson lower bound $Z_{\mathrm{lo}} = \Phi^{-1}(1 - p_{\mathrm{upper}})$).
     pub significance: f64,
-    /// Non-zero uncertainty on `significance` derived from the Clopper–Pearson binomial interval.
+    /// Exact 68.27% Clopper–Pearson lower bound on significance $Z_{\mathrm{lo}} = \Phi^{-1}(1 - p_{\mathrm{upper}})$ (`TOY-09`).
+    pub z_lower: f64,
+    /// Exact 95% Clopper–Pearson lower bound on significance $Z_{95} = \Phi^{-1}(1 - p_{\mathrm{upper}, 95})$ (`TOY-09`).
+    pub z_lower_95: f64,
+    /// Symmetric uncertainty on `significance` when `k_tail > 0`; `None` when `k_tail == 0`
+    /// (`is_lower_bound == true`), so callers never print a bogus symmetric `± z_err` on a lower bound (`TOY-09`).
+    pub z_symmetric_err: Option<f64>,
+    /// Legacy non-zero finite significance uncertainty field (equals `z_symmetric_err` when `k_tail > 0`,
+    /// or `|z_lower - z_lower_95|` when `k_tail == 0`; prefer checking `is_lower_bound` / `z_symmetric_err`).
     pub significance_err: f64,
     /// Background-only toy distribution of $q_0$.
     pub q0_toys: Vec<f64>,
 }
 
 impl HybridSignificanceResult {
-    /// Whether zero background-only toys survived (`k == 0`), meaning `p_value_err` is a 68.27%
-    /// Clopper–Pearson upper bound on `p` and `significance` is the corresponding lower bound on `Z`.
+    /// Whether zero background-only toys survived (`k_tail == 0`), meaning `p_upper` is a one-sided
+    /// 68.27% Clopper–Pearson upper bound on `p` and `z_lower` is the corresponding lower bound on `Z`.
     pub fn is_lower_bound(&self) -> bool {
-        self.p_value == 0.0 && !self.q0_toys.is_empty()
+        self.is_lower_bound
+    }
+
+    /// Human-readable one-line summary distinguishing point estimates (`k_tail > 0`) from
+    /// zero-tail lower bounds (`k_tail == 0`, `TOY-09`, no bogus `+/-`).
+    pub fn format_summary(&self, pvalue_mode: bool) -> String {
+        let n = self.q0_toys.len();
+        if self.is_lower_bound {
+            if pvalue_mode {
+                format!(
+                    "p-value of background < {} @ 68.3% CL (< {} @ 95% CL; 0 of {} toys, Significance > {})",
+                    g(self.p_upper, 5),
+                    g(self.p_upper_95, 5),
+                    n,
+                    g(self.z_lower, 5)
+                )
+            } else {
+                format!(
+                    "Significance > {} (0 of {} toys; p-value < {} @ 68.3% CL, < {} @ 95% CL)",
+                    g(self.z_lower, 5),
+                    n,
+                    g(self.p_upper, 5),
+                    g(self.p_upper_95, 5)
+                )
+            }
+        } else if pvalue_mode {
+            format!(
+                "p-value of background: {} +/- {} (Significance = {} +/- {}, {} of {} toys)",
+                g(self.p_value, 6),
+                g(self.p_value_err, 5),
+                g(self.significance, 6),
+                g(self.significance_err, 5),
+                self.k_tail,
+                n
+            )
+        } else {
+            format!(
+                "Significance: {} +/- {} (p-value = {} +/- {}, {} of {} toys)",
+                g(self.significance, 6),
+                g(self.significance_err, 5),
+                g(self.p_value, 6),
+                g(self.p_value_err, 5),
+                self.k_tail,
+                n
+            )
+        }
+    }
+
+    /// Serialize to structured JSON (`TOY-09`: omits symmetric `significance_err` when `is_lower_bound`).
+    pub fn to_json(&self) -> Value {
+        json!({
+            "q0_obs": self.q0_obs,
+            "k_tail": self.k_tail,
+            "n_toys": self.q0_toys.len(),
+            "is_lower_bound": self.is_lower_bound,
+            "p_value": self.p_value,
+            "p_value_err": if self.is_lower_bound { Value::Null } else { json!(self.p_value_err) },
+            "p_upper": self.p_upper,
+            "p_upper_95": self.p_upper_95,
+            "significance": self.significance,
+            "significance_err": self.z_symmetric_err,
+            "z_lower": self.z_lower,
+            "z_lower_95": self.z_lower_95,
+        })
     }
 }
 
@@ -1505,31 +1806,50 @@ pub fn hybrid_new_significance(
             norm_isf(p)
         }
     };
-    let (significance, significance_err) = if k_usize == 0 {
-        // Zero surviving toys: report the exact finite 68.27% Clopper-Pearson lower bound Z_lo
-        // (never `inf +/- 0`), with non-zero uncertainty spanning to the 95% bound / half-p_up.
-        let z_lo = p_to_z(p_hi);
-        let p_hi_95 = (1.0 - 0.05_f64.powf(1.0 / n)).min(1.0);
-        let z_95 = p_to_z(p_hi_95);
-        let z_half = p_to_z((0.5 * p_hi).max(1e-16));
-        let z_err = (z_half - z_lo).abs().max((z_lo - z_95).abs());
-        (z_lo, z_err)
+    let p_upper = p_hi;
+    let p_upper_95 = if k_usize == 0 {
+        (1.0 - 0.05_f64.powf(1.0 / n)).min(1.0)
+    } else if k_usize >= n_usize {
+        1.0
+    } else {
+        Beta::new(k_usize as f64 + 1.0, n - k_usize as f64)
+            .map(|b| b.inverse_cdf(0.95))
+            .unwrap_or(1.0)
+    };
+    let z_lower = p_to_z(p_upper);
+    let z_lower_95 = p_to_z(p_upper_95);
+    let is_lower_bound = k_usize == 0;
+
+    let (significance, z_symmetric_err, significance_err) = if k_usize == 0 {
+        // Zero surviving toys (`TOY-09`): `z_symmetric_err = None` (NO bogus symmetric ± z_err),
+        // with exact Clopper-Pearson upper bounds `p_upper` / `p_upper_95` and lower bounds
+        // `z_lower` / `z_lower_95`. Legacy `significance_err` holds the positive finite gap
+        // between the 68% and 95% lower bounds.
+        let z_gap = (z_lower - z_lower_95).abs().max(1e-12);
+        (z_lower, None, z_gap)
     } else if k_usize >= n_usize {
         let z_hi = p_to_z(p_lo.max(1e-16));
-        (0.0, z_hi)
+        (0.0, Some(z_hi), z_hi)
     } else {
         let z = p_to_z(p_value);
         let z_hi = p_to_z(p_lo.max(1e-16));
         let z_lo = p_to_z(p_hi.min(1.0));
         let z_err = (z_hi - z).abs().max((z - z_lo).abs());
-        (z, z_err)
+        (z, Some(z_err), z_err)
     };
 
     Ok(HybridSignificanceResult {
         q0_obs,
+        k_tail: k_usize,
+        is_lower_bound,
         p_value,
         p_value_err,
+        p_upper,
+        p_upper_95,
         significance,
+        z_lower,
+        z_lower_95,
+        z_symmetric_err,
         significance_err,
         q0_toys,
     })
@@ -1935,7 +2255,26 @@ fn eval_point_adaptive_crn(
         0,
         Some(b_cache.as_slice()),
     )?;
-    let mut pt = HypoTestPoint::from_samples(r, q_obs, q_sb.clone(), q_b.clone(), tail);
+
+    // TOY-01: adaptively expand cached B-only CRN toys when k_b < MIN_CLB_TAIL_COUNT.
+    let max_b = max_adaptive_b_toys(opts, n_b);
+    if opts.rule == HybridRule::Cls {
+        let mut b_step = n_b.max(opts.toys_per_point / 2).max(1);
+        while count_tail(&q_b, q_obs, tail) < MIN_CLB_TAIL_COUNT && q_b.len() < max_b {
+            let start = q_b.len();
+            let target_len = (start + b_step).min(max_b);
+            ensure_b_toy_cache(b_cache, target_len, model, state_b, slots, shifts);
+            let more_b: Vec<f64> = b_cache[start..target_len]
+                .par_iter()
+                .map(|toy| {
+                    let toy_model = toy.to_model(model);
+                    evaluate_test_stat(&toy_model, opts.test_stat, r)
+                })
+                .collect::<Result<Vec<f64>, String>>()?;
+            q_b.extend(more_b);
+            b_step = b_step.saturating_mul(2);
+        }
+    }
 
     // Use the exact same adaptive batch budget as standard `eval_point_adaptive` so CRN and
     // standard `HybridNew` remain apples-to-apples for any `cls_acc` setting; because CRN
@@ -1948,30 +2287,42 @@ fn eval_point_adaptive_crn(
         (4usize, 0.1 * alpha, 1.5)
     };
     for batch in 1..=max_extra_batches {
-        let (val, err) = pt.metric(opts.rule);
+        let (clsb, clsb_err, _clb, _clb_err, cls, cls_err) =
+            compute_cls_stats(q_obs, &q_sb, &q_b, tail);
+        let (val, err) = match opts.rule {
+            HybridRule::Cls => (cls, cls_err),
+            HybridRule::Pmu => (clsb, clsb_err),
+        };
+        if !val.is_finite() {
+            break;
+        }
         if err <= target_err || (val - alpha).abs() >= z_sep * err.max(target_err) {
             break;
         }
-        ensure_b_toy_cache(b_cache, (batch + 1) * n_b, model, state_b, slots, shifts);
-        let (more_sb, more_b) = eval_toy_batch_crn(
-            model,
-            r,
-            &state_sb,
-            state_b,
-            slots,
-            shifts,
-            n_sb,
-            n_b,
-            opts,
-            batch,
-            Some(b_cache.as_slice()),
-        )?;
+        let b_start = q_b.len();
+        let b_end = b_start + n_b;
+        ensure_b_toy_cache(b_cache, b_end, model, state_b, slots, shifts);
+        let sb_offset = batch * n_sb;
+        let more_sb: Vec<f64> = (sb_offset..sb_offset + n_sb)
+            .into_par_iter()
+            .map(|idx| {
+                let toy = state_sb.sample_one_crn(model, idx, shifts, slots);
+                let toy_model = toy.to_model(model);
+                evaluate_test_stat(&toy_model, opts.test_stat, r)
+            })
+            .collect::<Result<Vec<f64>, String>>()?;
+        let more_b: Vec<f64> = b_cache[b_start..b_end]
+            .par_iter()
+            .map(|toy| {
+                let toy_model = toy.to_model(model);
+                evaluate_test_stat(&toy_model, opts.test_stat, r)
+            })
+            .collect::<Result<Vec<f64>, String>>()?;
         q_sb.extend(more_sb);
         q_b.extend(more_b);
-        pt = HypoTestPoint::from_samples(r, q_obs, q_sb.clone(), q_b.clone(), tail);
     }
 
-    Ok(pt)
+    Ok(HypoTestPoint::from_samples(r, q_obs, q_sb, q_b, tail))
 }
 
 /// Compute a toy-based upper limit using Common Random Numbers (`REV-NUM-15`), sharing exact
@@ -2059,7 +2410,7 @@ pub fn hybrid_new_limit_crn_detailed(
             &shifts,
             &mut b_cache,
         )?;
-        let (v, e) = pt.metric(opts.rule);
+        let (v, e) = ensure_finite_metric(opts.r_min, &pt, opts)?;
         grid.insert(pt);
         (v, e)
     };
@@ -2084,7 +2435,7 @@ pub fn hybrid_new_limit_crn_detailed(
         &shifts,
         &mut b_cache,
     )?;
-    let (v_hint, e_hint) = first_pt.metric(opts.rule);
+    let (v_hint, e_hint) = ensure_finite_metric(hint, &first_pt, opts)?;
     grid.insert(first_pt);
     log(&format!(
         "  r = {:>10}: {} = {:.4} +/- {:.4}",
@@ -2116,7 +2467,7 @@ pub fn hybrid_new_limit_crn_detailed(
                 &shifts,
                 &mut b_cache,
             )?;
-            let (v, e) = pt.metric(opts.rule);
+            let (v, e) = ensure_finite_metric(r_try, &pt, opts)?;
             grid.insert(pt);
             log(&format!(
                 "  bracket up #{}: r = {:>10}, {} = {:.4} +/- {:.4}",
@@ -2169,7 +2520,7 @@ pub fn hybrid_new_limit_crn_detailed(
                 &shifts,
                 &mut b_cache,
             )?;
-            let (v, e) = pt.metric(opts.rule);
+            let (v, e) = ensure_finite_metric(r_try, &pt, opts)?;
             grid.insert(pt);
             if v > alpha {
                 r_lo = r_try;
@@ -2186,6 +2537,7 @@ pub fn hybrid_new_limit_crn_detailed(
 
     let mut iterations = 0usize;
     let mut converged = false;
+    let mut stop_reason = StopReason::MaxIters;
     let mut last_cls_err = err_lo.max(err_hi);
 
     for iter in 1..=opts.max_iters {
@@ -2193,12 +2545,15 @@ pub fn hybrid_new_limit_crn_detailed(
         let half_bracket = 0.5 * (r_hi - r_lo);
         if is_converged(r_est, half_bracket, last_cls_err, opts)? {
             converged = true;
+            stop_reason = StopReason::Converged;
             break;
         }
         let dr_req = limit_accuracy(r_est, opts.r_abs_acc, opts.r_rel_acc)?;
         if half_bracket <= 0.25 * dr_req {
             // Bracket is already 4x tighter than required in r; avoid collapsing dr to 1e-12
-            // when cls_acc cannot be reached at fixed toy budget.
+            // when cls_acc cannot be reached at fixed toy budget (`TOY-20`).
+            converged = true;
+            stop_reason = StopReason::BracketTight;
             break;
         }
         iterations = iter;
@@ -2224,7 +2579,7 @@ pub fn hybrid_new_limit_crn_detailed(
             &shifts,
             &mut b_cache,
         )?;
-        let (v_mid, e_mid) = pt.metric(opts.rule);
+        let (v_mid, e_mid) = ensure_finite_metric(r_mid, &pt, opts)?;
         grid.insert(pt);
         last_cls_err = e_mid;
         log(&format!(
@@ -2253,6 +2608,7 @@ pub fn hybrid_new_limit_crn_detailed(
         let half_after = 0.5 * (r_hi - r_lo);
         if is_converged(r_est_after, half_after, e_mid, opts)? {
             converged = true;
+            stop_reason = StopReason::Converged;
             break;
         }
     }
@@ -2293,7 +2649,7 @@ pub fn hybrid_new_limit_crn_detailed(
         g(observed, 5),
         g(observed_err, 4),
         100.0 * opts.cl,
-        if converged { "converged" } else { "max_iters" },
+        stop_reason.as_str(),
         crn.monotonicity_violations
     ));
 
@@ -2306,6 +2662,7 @@ pub fn hybrid_new_limit_crn_detailed(
             grid,
             iterations,
             converged,
+            stop_reason,
             total_toys,
         },
         crn,
@@ -3189,8 +3546,11 @@ pub fn generate_batch_script(
         toy_flag = toy_flag,
     );
 
+    // TOY-03: emit a real working CLI merge command (`hybrid-limits --from-grid ... --grid-out ...`)
+    // that expands per-job JSON grids into a comma-separated list, merges them, computes the limit,
+    // and writes the merged grid file.
     let merge_command = format!(
-        "\"{bin}\" hybrid-grid merge --inputs \"{out}/{name}_r*.json\" --output \"{out}/{name}_merged.json\" --cl {cl} --rule {rule}",
+        "\"{bin}\" hybrid-limits --from-grid \"$(printf '%s,' \"{out}/{name}\"_r*.json | sed 's/,$//')\" --grid-out \"{out}/{name}_merged.json\" --cl {cl} --rule {rule}",
         bin = cfg.binary,
         out = cfg.output_dir.trim_end_matches('/'),
         name = safe_name,

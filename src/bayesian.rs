@@ -24,12 +24,14 @@ use std::collections::BinaryHeap;
 use nalgebra::DMatrix;
 use rayon::prelude::*;
 use serde_json::{json, Map, Value};
+use statrs::function::gamma::{gamma_lr, ln_gamma};
 
 use crate::fit::{fit, hessian_fg, Rng};
 use crate::lbfgs;
+use crate::likelihood::norm_ppf;
 use crate::model::Model;
 use crate::roots::brentq;
-use crate::toys::derive_toy_seed;
+use crate::toys::{bifur_gauss_cdf, derive_toy_seed};
 
 // ---------------------------------------------------------------------------
 // Public enums & option/result structs
@@ -40,8 +42,14 @@ use crate::toys::derive_toy_seed;
 pub enum PriorKind {
     /// Uniform flat prior $\pi(\mu) \propto 1$ on $[r_{\min}, r_{\max}]$ (CMS Combine default).
     Flat,
-    /// Objective 1D Fisher-information Jeffreys prior $\pi(\mu) \propto \sqrt{I(\mu)}$,
-    /// strictly invariant under smooth reparameterizations $\mu \mapsto g(\mu)$ (`REV-STAT-16`).
+    /// Objective 1D Fisher-information prior $\pi(\mu) \propto \sqrt{I(\mu)}$ (`REV-STAT-16`, `TOY-16`).
+    ///
+    /// When there are no free nuisances, this is the exact reparameterization-invariant 1D Jeffreys
+    /// prior (reducing to CMS Combine's `1/sqrt(r)` when $b = 0$). When free nuisances are present,
+    /// it evaluates the **nominal-nuisance Schur-complement Fisher prior**
+    /// $I_{\mathrm{eff}}(\mu) = F_{\mu\mu} - F_{\mu\nu} F_{\nu\nu}^{-1} F_{\nu\mu}$ at nominal
+    /// nuisances (not the full multivariate $\sqrt{\det F}$ or a Bernardo reference prior).
+    /// Accepted under both `"jeffreys"` and CMS Combine's `"1/sqrt(r)"` alias via [`PriorKind::parse`].
     Jeffreys,
     /// Scale-invariant log-uniform prior $\pi(\mu) \propto 1/\mu$ (requires $r_{\min} > 0$).
     LogUniform,
@@ -57,6 +65,49 @@ impl PriorKind {
             PriorKind::Jeffreys => "jeffreys",
             PriorKind::LogUniform => "log_uniform",
             PriorKind::Gaussian { .. } => "gaussian",
+        }
+    }
+
+    /// Parse a prior specification (accepting CMS Combine's `"1/sqrt(r)"` alias for
+    /// [`PriorKind::Jeffreys`], `TOY-16`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let s: String = raw
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        match s.as_str() {
+            "" | "flat" | "uniform" => Ok(PriorKind::Flat),
+            "jeffreys" | "1/sqrt(r)" | "1/sqrt(mu)" => Ok(PriorKind::Jeffreys),
+            "log-uniform" | "log_uniform" | "loguniform" | "1/r" => Ok(PriorKind::LogUniform),
+            other => {
+                if let Some(rest) = other
+                    .strip_prefix("gaussian:")
+                    .or_else(|| other.strip_prefix("gauss:"))
+                {
+                    let parts: Vec<&str> = rest.split(',').collect();
+                    if parts.len() != 2 {
+                        return Err(format!(
+                            "invalid gaussian prior '{raw}': expected 'gaussian:<mean>,<sigma>'"
+                        ));
+                    }
+                    let mean: f64 = parts[0]
+                        .parse()
+                        .map_err(|_| format!("invalid gaussian prior mean in '{raw}'"))?;
+                    let sigma: f64 = parts[1]
+                        .parse()
+                        .map_err(|_| format!("invalid gaussian prior sigma in '{raw}'"))?;
+                    if !(mean.is_finite() && sigma.is_finite() && sigma > 0.0) {
+                        return Err(format!(
+                            "invalid gaussian prior '{raw}': mean must be finite and sigma > 0"
+                        ));
+                    }
+                    return Ok(PriorKind::Gaussian { mean, sigma });
+                }
+                Err(format!(
+                    "unknown prior '{raw}': expected 'flat', 'jeffreys', '1/sqrt(r)', 'log-uniform', or 'gaussian:<mean>,<sigma>'"
+                ))
+            }
         }
     }
 }
@@ -285,10 +336,12 @@ pub struct ParamMcmcSummary {
     pub q84: f64,
     /// 97.5% posterior quantile.
     pub q975: f64,
-    /// Split-$\hat R$ Gelman–Rubin convergence diagnostic (target `< 1.01` / `< 1.05`).
+    /// Rank-normalized folded split-$\hat R$ Gelman–Rubin convergence diagnostic (Vehtari et al. 2021; target `< 1.01`).
     pub split_rhat: f64,
-    /// Effective Sample Size (ESS) via Geyer's initial monotone positive sequence autocorrelation.
+    /// Bulk Effective Sample Size (ESS) via Geyer's initial monotone positive sequence on rank-normalized chains.
     pub ess: f64,
+    /// Tail Effective Sample Size ($\min(\mathrm{ESS}_{q05}, \mathrm{ESS}_{q95})$, Vehtari et al. 2021; `TOY-22`).
+    pub ess_tail: f64,
 }
 
 impl ParamMcmcSummary {
@@ -305,6 +358,7 @@ impl ParamMcmcSummary {
             "q975": json_num(self.q975),
             "split_rhat": json_num(self.split_rhat),
             "ess": json_num(self.ess),
+            "ess_tail": json_num(self.ess_tail),
         })
     }
 }
@@ -339,10 +393,16 @@ pub struct McmcResult {
     pub split_rhat: f64,
     /// Worst (maximum) split-$\hat R$ across all sampled parameters.
     pub max_split_rhat: f64,
-    /// Effective Sample Size (ESS) of the primary POI.
+    /// Bulk Effective Sample Size (ESS) of the primary POI.
     pub ess: f64,
-    /// Minimum ESS across all sampled parameters.
+    /// Minimum bulk ESS across all sampled parameters.
     pub min_ess: f64,
+    /// Tail Effective Sample Size ($\min(\mathrm{ESS}_{q05}, \mathrm{ESS}_{q95})$) of the primary POI (`TOY-22`).
+    pub ess_tail: f64,
+    /// Minimum tail ESS across all sampled parameters (`TOY-22`).
+    pub min_ess_tail: f64,
+    /// Diagnostic convergence/mixing warnings (`TOY-22`).
+    pub warnings: Vec<String>,
     /// Mean Metropolis accept rate across all chains (post-burn-in).
     pub acceptance_rate: f64,
     /// Per-chain Metropolis accept rates (post-burn-in).
@@ -411,6 +471,9 @@ impl McmcResult {
         root.insert("max_split_rhat".into(), json_num(self.max_split_rhat));
         root.insert("ess".into(), json_num(self.ess));
         root.insert("min_ess".into(), json_num(self.min_ess));
+        root.insert("ess_tail".into(), json_num(self.ess_tail));
+        root.insert("min_ess_tail".into(), json_num(self.min_ess_tail));
+        root.insert("warnings".into(), json!(self.warnings));
         root.insert("acceptance_rate".into(), json_num(self.acceptance_rate));
         root.insert("n_chains".into(), json!(self.n_chains));
         root.insert("n_samples_per_chain".into(), json!(self.n_samples_per_chain));
@@ -444,6 +507,9 @@ impl McmcResult {
             "max_split_rhat": json_num(self.max_split_rhat),
             "ess": json_num(self.ess),
             "min_ess": json_num(self.min_ess),
+            "ess_tail": json_num(self.ess_tail),
+            "min_ess_tail": json_num(self.min_ess_tail),
+            "warnings": self.warnings,
             "acceptance_rate": json_num(self.acceptance_rate),
             "n_chains": self.n_chains,
             "n_samples_per_chain": self.n_samples_per_chain,
@@ -509,14 +575,16 @@ fn free_nuisance_indices(model: &Model, poi_idx: usize) -> Vec<usize> {
         .collect()
 }
 
-/// Compute the exact 1D expected Fisher information $I(\mu)$ of `model` for the primary POI at
+/// Compute the 1D expected Fisher information $I(\mu)$ of `model` for the primary POI at
 /// value `mu` (evaluated at nominal nuisances, with Schur complement profiling over free nuisances).
 ///
 /// For a 1-bin counting experiment $\nu(\mu) = s\mu + b$ with no nuisances, this evaluates to
 /// $I(\mu) = s^2 / (s\mu + b)$, yielding the exact Demortier–Jain–Prosper Jeffreys prior
-/// $\pi_J(\mu) \propto 1 / \sqrt{s\mu + b}$ (reducing to Combine's $1/\sqrt{\mu}$ when $b = 0$).
-/// Under any smooth reparameterization $\mu = \phi(g)$, $I_g(g) = (\phi'(g))^2 I_\mu(\phi(g))$,
-/// guaranteeing exact reparameterization invariance of $\sqrt{I(\mu)}\,\mathrm{d}\mu$.
+/// $\pi_J(\mu) \propto 1 / \sqrt{s\mu + b}$ (reducing to Combine's `1/sqrt(r)` when $b = 0$).
+/// When free nuisances are present, this is the **nominal-nuisance Schur-complement Fisher prior**
+/// (holding nuisances fixed at nominal rather than computing multivariate $\sqrt{\det F}$ or a
+/// Bernardo reference prior — `TOY-16`). Under smooth 1D reparameterizations $\mu = \phi(g)$,
+/// $I_g(g) = (\phi'(g))^2 I_\mu(\phi(g))$ preserves 1D reparameterization invariance.
 pub fn jeffreys_fisher_info(model: &Model, mu: f64) -> f64 {
     let poi_idx = model.primary_poi();
     let free_nuis = free_nuisance_indices(model, poi_idx);
@@ -1027,31 +1095,162 @@ fn adaptive_gk15_log(
         .fold(f64::NEG_INFINITY, |acc, iv| log_add_exp(acc, iv.log_val))
 }
 
-/// Determine finite nuisance integration window `(lo, hi)` and mode-split anchor for nuisance `idx`.
-fn nuisance_quad_bounds(model: &Model, idx: usize, mle_val: f64) -> (f64, f64, f64) {
+/// 11-point probabilists' Gauss–Hermite nodes for $\int_{-\infty}^\infty e^{-z^2/2} f(z)\,dz \approx \sum_i w_i f(z_i)$.
+#[allow(clippy::excessive_precision)]
+const GH11_X: [f64; 11] = [
+    -5.188_001_224_374_870_5,
+    -3.936_166_607_129_977,
+    -2.865_123_160_643_645,
+    -1.876_035_020_154_846,
+    -0.928_868_997_381_064,
+    0.0,
+    0.928_868_997_381_064,
+    1.876_035_020_154_846,
+    2.865_123_160_643_645,
+    3.936_166_607_129_977,
+    5.188_001_224_374_870_5,
+];
+
+/// Log-weights $\ln w_i$ of the 11-point probabilists' Gauss–Hermite rule ($\sum_i w_i = \sqrt{2\pi}$).
+#[allow(clippy::excessive_precision)]
+const GH11_LOG_W: [f64; 11] = [
+    -13.104_599_182_847_348,
+    -7.620_132_593_086_359,
+    -4.083_686_146_378_727,
+    -1.797_061_997_111_462_3,
+    -0.498_886_537_608_200_7,
+    -0.076_914_021_505_668_37,
+    -0.498_886_537_608_200_7,
+    -1.797_061_997_111_462_3,
+    -4.083_686_146_378_727,
+    -7.620_132_593_086_359,
+    -13.104_599_182_847_348,
+];
+
+/// Log normalization constant $\sum_j \ln Z_{\pi,j}$ of the unnormalized nuisance constraint priors
+/// embedded in `Model::nll`, unifying `log_evidence` between `BayesianSimple` and `BayesianToyMC`
+/// (`TOY-08`).
+fn nuisance_prior_log_norm(model: &Model, free_nuis: &[usize]) -> f64 {
+    let mut total = 0.0;
+    let half_pi_sqrt = (0.5 * std::f64::consts::PI).sqrt();
+    for &idx in free_nuis {
+        let (lo, hi) = model.bounds[idx];
+        if !model.is_constraint_ignored(idx) {
+            if let Some(c) = model.constraints.iter().find(|c| c.index == idx) {
+                let full_z = half_pi_sqrt * (c.sigma_down + c.sigma_up);
+                let g = model.gobs[idx];
+                let trunc_mass = if lo.is_finite() || hi.is_finite() {
+                    (bifur_gauss_cdf(hi, g, c.sigma_down, c.sigma_up)
+                        - bifur_gauss_cdf(lo, g, c.sigma_down, c.sigma_up))
+                    .max(1e-300)
+                } else {
+                    1.0
+                };
+                if full_z > 0.0 && full_z.is_finite() {
+                    total += (full_z * trunc_mass).ln();
+                }
+                continue;
+            }
+            if model.poisson.contains(&idx) {
+                let shape = model.gobs[idx] + 1.0;
+                let mut lz = ln_gamma(shape);
+                if lo > 0.0 || hi.is_finite() {
+                    let p_lo = if lo <= 0.0 {
+                        0.0
+                    } else {
+                        gamma_lr(shape, lo).clamp(0.0, 1.0)
+                    };
+                    let p_hi = if hi.is_infinite() {
+                        1.0
+                    } else if hi <= 0.0 {
+                        0.0
+                    } else {
+                        gamma_lr(shape, hi).clamp(0.0, 1.0)
+                    };
+                    lz += (p_hi - p_lo).max(1e-300).ln();
+                }
+                if lz.is_finite() {
+                    total += lz;
+                }
+                continue;
+            }
+        }
+        // Bounded uniform / flat nuisance prior (matches `bayesian_toy_mc` drawing Uniform(lo, hi)).
+        if lo.is_finite() && hi.is_finite() && hi > lo {
+            total += (hi - lo).ln();
+        }
+    }
+    total
+}
+
+/// Check whether nuisance `idx` has a smooth unconstrained-like prior suitable for Gauss–Hermite
+/// quadrature (no asymmetric `BifurGauss` kink, no flat uniform box).
+fn nuisance_is_smooth_for_gh(model: &Model, idx: usize) -> bool {
+    if model.has_uniform_prior(idx) {
+        return false;
+    }
+    if !model.is_constraint_ignored(idx) {
+        if let Some(c) = model.constraints.iter().find(|c| c.index == idx) {
+            if (c.sigma_down - c.sigma_up).abs() > 1e-12 * c.sigma_down.max(c.sigma_up).max(1.0) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Determine finite nuisance integration window `(lo, hi, split, extra_split)` anchored on the
+/// conditional mode `center` and local curvature width `local_sigma` (`TOY-08`, `TOY-23`).
+fn nuisance_quad_bounds_local(
+    model: &Model,
+    idx: usize,
+    center: f64,
+    local_sigma: Option<f64>,
+) -> (f64, f64, f64, Option<f64>) {
     let (blo, bhi) = model.bounds[idx];
-    let center = if mle_val.is_finite() {
-        mle_val
+    let center = if center.is_finite() {
+        center
     } else {
         model.gobs[idx]
     };
-    let width = if let Some(c) = model.constraints.iter().find(|c| c.index == idx) {
-        c.sigma_down.max(c.sigma_up).max(1e-3)
-    } else if model.poisson.contains(&idx) {
-        (model.gobs[idx] + 1.0).sqrt().max(1.0)
+
+    // Uniform / flat prior on a finite box: integrate the full box directly.
+    if model.has_uniform_prior(idx) && blo.is_finite() && bhi.is_finite() && bhi > blo {
+        let split = center.clamp(blo, bhi);
+        return (blo, bhi, split, None);
+    }
+
+    let prior_width = if !model.is_constraint_ignored(idx) {
+        if let Some(c) = model.constraints.iter().find(|c| c.index == idx) {
+            Some(c.sigma_down.max(c.sigma_up).max(1e-6))
+        } else if model.poisson.contains(&idx) {
+            Some((model.gobs[idx] + 1.0).sqrt().max(1e-3))
+        } else {
+            None
+        }
     } else {
-        1.0
+        None
     };
-    let span = 8.0 * width;
+
+    // Prefer local profile curvature width so sharply constrained CR nuisances (`c3cr.txt`) and
+    // unconstrained `rateParam`s of arbitrary scale (`1000` or `0.001`, `TOY-23`) get exact windows!
+    let width = match (local_sigma.filter(|s| s.is_finite() && *s > 1e-12), prior_width) {
+        (Some(ls), Some(pw)) => ls.min(pw).max(1e-8),
+        (Some(ls), None) => ls,
+        (None, Some(pw)) => pw,
+        (None, None) => center.abs().max(1.0) * 0.5,
+    };
+
+    let span = 10.0 * width;
     let lo_eff = if blo.is_finite() {
-        blo.max(center.min(model.gobs[idx]) - 12.0 * width)
+        blo.max(center - span)
     } else {
-        center.min(model.gobs[idx]) - span
+        center - span
     };
     let hi_eff = if bhi.is_finite() {
-        bhi.min(center.max(model.gobs[idx]) + 12.0 * width)
+        bhi.min(center + span)
     } else {
-        center.max(model.gobs[idx]) + span
+        center + span
     };
     let (lo, hi) = if hi_eff > lo_eff {
         (lo_eff, hi_eff)
@@ -1061,16 +1260,240 @@ fn nuisance_quad_bounds(model: &Model, idx: usize, mle_val: f64) -> (f64, f64, f
         (center - span, center + span)
     };
     let split = center.clamp(lo, hi);
-    (lo, hi, split)
+
+    // For asymmetric BifurGauss constraints, also split at `gobs` where the slope changes.
+    let kink = model
+        .constraints
+        .iter()
+        .find(|c| c.index == idx && (c.sigma_down - c.sigma_up).abs() > 1e-12)
+        .map(|_| model.gobs[idx])
+        .filter(|&g| g > lo + 1e-9 * (hi - lo) && g < hi - 1e-9 * (hi - lo) && (g - split).abs() > 1e-9 * (hi - lo));
+
+    (lo, hi, split, kink)
 }
 
-/// Recursive nested adaptive G7–K15 marginalization of $-\mathrm{NLL}(\mu, \vec\nu)$ over
-/// `nuis_indices[dim..]` (`0 <= nuis_indices.len() <= 3`).
-fn marginalize_nuisances_log(
+/// Solve conditional mode $\hat{\hat\nu}(\mu)$ and compute the $d \times d$ conditional Hessian
+/// $H_\nu(\mu)$ for `nuis_indices` (`1 <= d <= 3`) at fixed POI value `base_params[poi_idx]`.
+fn conditional_mode_and_hessian(
     model: &Model,
     base_params: &[f64],
     nuis_indices: &[usize],
-    nuis_boxes: &[(f64, f64, f64)],
+) -> (Vec<f64>, DMatrix<f64>) {
+    let d = nuis_indices.len();
+    let bounds: Vec<(f64, f64)> = nuis_indices.iter().map(|&i| model.bounds[i]).collect();
+    let x0: Vec<f64> = nuis_indices
+        .iter()
+        .zip(&bounds)
+        .map(|(&i, &(lo, hi))| base_params[i].clamp(lo, hi))
+        .collect();
+
+    let eval_fg = |x: &[f64]| -> (f64, Vec<f64>) {
+        let mut p = base_params.to_vec();
+        for (k, &idx) in nuis_indices.iter().enumerate() {
+            p[idx] = x[k];
+        }
+        let (v, g) = model.nll_and_grad(&p);
+        let gn: Vec<f64> = nuis_indices.iter().map(|&idx| g[idx]).collect();
+        if !v.is_finite() || gn.iter().any(|c| !c.is_finite()) {
+            (f64::INFINITY, vec![0.0; d])
+        } else {
+            (v, gn)
+        }
+    };
+
+    let lbfgs_opts = lbfgs::Options {
+        max_iterations: 120,
+        max_evaluations: 400,
+        gtol: 1e-9,
+        ..lbfgs::Options::default()
+    };
+    let mut fg_mut = |x: &[f64]| eval_fg(x);
+    let outcome = lbfgs::minimize(&mut fg_mut, &x0, &bounds, &lbfgs_opts);
+    let mode = if outcome.f.is_finite() { outcome.x } else { x0 };
+
+    // Exact central-difference Hessian of the analytic gradient at `mode`.
+    let mut h_mat = DMatrix::zeros(d, d);
+    let (_, g0) = eval_fg(&mode);
+    for j in 0..d {
+        let (lo, hi) = bounds[j];
+        let step = 1e-5 * mode[j].abs().max(1.0);
+        let can_p = mode[j] + step <= hi;
+        let can_m = mode[j] - step >= lo;
+        let col_diff: Vec<f64> = if can_p && can_m {
+            let mut xp = mode.clone();
+            let mut xm = mode.clone();
+            xp[j] += step;
+            xm[j] -= step;
+            let (vp, gp) = eval_fg(&xp);
+            let (vm, gm) = eval_fg(&xm);
+            if vp.is_finite() && vm.is_finite() {
+                (0..d).map(|i| (gp[i] - gm[i]) / (2.0 * step)).collect()
+            } else {
+                vec![0.0; d]
+            }
+        } else if can_p {
+            let mut xp = mode.clone();
+            xp[j] += step;
+            let (vp, gp) = eval_fg(&xp);
+            if vp.is_finite() {
+                (0..d).map(|i| (gp[i] - g0[i]) / step).collect()
+            } else {
+                vec![0.0; d]
+            }
+        } else if can_m {
+            let mut xm = mode.clone();
+            xm[j] -= step;
+            let (vm, gm) = eval_fg(&xm);
+            if vm.is_finite() {
+                (0..d).map(|i| (g0[i] - gm[i]) / step).collect()
+            } else {
+                vec![0.0; d]
+            }
+        } else {
+            vec![0.0; d]
+        };
+        for i in 0..d {
+            h_mat[(i, j)] = col_diff[i];
+        }
+    }
+    // Symmetrize H = 0.5 * (H + H^T)
+    let mut h_sym = DMatrix::zeros(d, d);
+    for i in 0..d {
+        for j in 0..d {
+            h_sym[(i, j)] = 0.5 * (h_mat[(i, j)] + h_mat[(j, i)]);
+        }
+    }
+    (mode, h_sym)
+}
+
+/// Attempt Laplace-centered Cholesky 11-point Gauss–Hermite marginalization over `nuis_indices`
+/// (`1 <= d <= 3`). Returns `Some(log_integral)` when the Hessian is strictly PD, all nuisances are
+/// smooth, and all transformed GH11 nodes lie strictly inside the model's parameter bounds (`TOY-08`, `TOY-23`).
+fn try_cholesky_gh11_marginalize(
+    model: &Model,
+    base_params: &[f64],
+    nuis_indices: &[usize],
+    mode: &[f64],
+    h_sym: &DMatrix<f64>,
+) -> Option<f64> {
+    let d = nuis_indices.len();
+    if d == 0 || d > 3 {
+        return None;
+    }
+    if !nuis_indices.iter().all(|&idx| nuisance_is_smooth_for_gh(model, idx)) {
+        return None;
+    }
+
+    // Require strictly positive-definite conditional Hessian so `cov = H^{-1}` and Cholesky `L` exist.
+    let eig = h_sym.clone().symmetric_eigen();
+    let max_ev = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
+    let min_ev = eig.eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
+    if !(max_ev > 0.0 && max_ev.is_finite() && min_ev > 1e-10 * max_ev) {
+        return None;
+    }
+    let cov = h_sym.clone().try_inverse()?;
+    let chol = cov.cholesky()?;
+    let l_mat = chol.l();
+    let mut log_det_l = 0.0;
+    for i in 0..d {
+        let diag = l_mat[(i, i)];
+        if !(diag > 0.0 && diag.is_finite()) {
+            return None;
+        }
+        log_det_l += diag.ln();
+    }
+
+    // Verify the entire GH11 tensor bounding box stays strictly inside `model.bounds` (with a small
+    // safety margin so no truncation discontinuity degrades Gauss–Hermite accuracy).
+    let z_max = GH11_X[10].abs();
+    for i in 0..d {
+        let mut row_l1 = 0.0;
+        for j in 0..=i {
+            row_l1 += l_mat[(i, j)].abs();
+        }
+        let reach = z_max * row_l1;
+        let (lo, hi) = model.bounds[nuis_indices[i]];
+        if mode[i] - reach < lo || mode[i] + reach > hi {
+            return None;
+        }
+    }
+
+    // Evaluate tensor-product GH11 in whitened coordinates:
+    //   int exp(-NLL(mu, mode + L z)) |det L| dz
+    //   = |det L| * sum_a W_a exp(-NLL(mu, mode + L z_a) + 0.5 * ||z_a||^2).
+    let mut p = base_params.to_vec();
+    let mut terms = Vec::with_capacity(11usize.pow(d as u32));
+    match d {
+        1 => {
+            let l00 = l_mat[(0, 0)];
+            for i in 0..11 {
+                let z0 = GH11_X[i];
+                p[nuis_indices[0]] = mode[0] + l00 * z0;
+                let nll = model.nll(&p);
+                if !nll.is_finite() {
+                    return None;
+                }
+                terms.push(-nll + 0.5 * z0 * z0 + GH11_LOG_W[i]);
+            }
+        }
+        2 => {
+            let (l00, l10, l11) = (l_mat[(0, 0)], l_mat[(1, 0)], l_mat[(1, 1)]);
+            for i in 0..11 {
+                let z0 = GH11_X[i];
+                p[nuis_indices[0]] = mode[0] + l00 * z0;
+                let base1 = mode[1] + l10 * z0;
+                let lw0 = GH11_LOG_W[i] + 0.5 * z0 * z0;
+                for j in 0..11 {
+                    let z1 = GH11_X[j];
+                    p[nuis_indices[1]] = base1 + l11 * z1;
+                    let nll = model.nll(&p);
+                    if !nll.is_finite() {
+                        return None;
+                    }
+                    terms.push(-nll + 0.5 * z1 * z1 + lw0 + GH11_LOG_W[j]);
+                }
+            }
+        }
+        3 => {
+            let (l00, l10, l11) = (l_mat[(0, 0)], l_mat[(1, 0)], l_mat[(1, 1)]);
+            let (l20, l21, l22) = (l_mat[(2, 0)], l_mat[(2, 1)], l_mat[(2, 2)]);
+            for i in 0..11 {
+                let z0 = GH11_X[i];
+                p[nuis_indices[0]] = mode[0] + l00 * z0;
+                let base1 = mode[1] + l10 * z0;
+                let base2_0 = mode[2] + l20 * z0;
+                let lw0 = GH11_LOG_W[i] + 0.5 * z0 * z0;
+                for j in 0..11 {
+                    let z1 = GH11_X[j];
+                    p[nuis_indices[1]] = base1 + l11 * z1;
+                    let base2 = base2_0 + l21 * z1;
+                    let lw01 = lw0 + GH11_LOG_W[j] + 0.5 * z1 * z1;
+                    for k in 0..11 {
+                        let z2 = GH11_X[k];
+                        p[nuis_indices[2]] = base2 + l22 * z2;
+                        let nll = model.nll(&p);
+                        if !nll.is_finite() {
+                            return None;
+                        }
+                        terms.push(-nll + 0.5 * z2 * z2 + lw01 + GH11_LOG_W[k]);
+                    }
+                }
+            }
+        }
+        _ => return None,
+    }
+
+    let lv = log_sum_exp(&terms) + log_det_l;
+    lv.is_finite().then_some(lv)
+}
+
+/// Recursive nested adaptive G7–K15 marginalization of $-\mathrm{NLL}(\mu, \vec\nu)$ over
+/// `nuis_indices[dim..]` (`0 <= nuis_indices.len() <= 3`) using conditional-mode-centered windows.
+fn marginalize_nuisances_gk15_log(
+    model: &Model,
+    base_params: &[f64],
+    nuis_indices: &[usize],
+    nuis_boxes: &[(f64, f64, f64, Option<f64>)],
     dim: usize,
     rel_tol: f64,
     max_panels: usize,
@@ -1080,40 +1503,27 @@ fn marginalize_nuisances_log(
         return if nll.is_finite() { -nll } else { f64::NEG_INFINITY };
     }
     let idx = nuis_indices[dim];
-    let (lo, hi, split) = nuis_boxes[dim];
+    let (lo, hi, split, kink) = nuis_boxes[dim];
     let total_dim = nuis_indices.len();
-    // For 3D nuisance marginalization, a centered 15-point Kronrod panel (degree 23) per dimension
-    // achieves ~1e-6 accuracy in 15^3 = 3,375 evaluations (~0.5 ms per POI point) without exponential blowup.
-    if total_dim >= 3 {
-        let (lv, _) = gk15_panel_log(lo, hi, &|val| {
-            let mut p = base_params.to_vec();
-            p[idx] = val;
-            marginalize_nuisances_log(
-                model,
-                &p,
-                nuis_indices,
-                nuis_boxes,
-                dim + 1,
-                rel_tol,
-                max_panels,
-            )
-        });
-        return lv;
+    let mut splits = Vec::with_capacity(2);
+    splits.push(split);
+    if let Some(k) = kink {
+        splits.push(k);
     }
-    let inner_tol = if total_dim == 2 {
-        rel_tol.max(1e-5)
-    } else {
-        rel_tol.max(1e-7)
+    let inner_tol = match total_dim {
+        1 => rel_tol.max(1e-7),
+        2 => rel_tol.max(1e-5),
+        _ => rel_tol.max(1e-4),
     };
-    let inner_panels = if total_dim == 2 {
-        4
-    } else {
-        max_panels.min(20)
+    let inner_panels = match total_dim {
+        1 => max_panels.min(24),
+        2 => 6,
+        _ => 4,
     };
-    adaptive_gk15_log(lo, hi, &[split], inner_tol, inner_panels, &|val| {
+    adaptive_gk15_log(lo, hi, &splits, inner_tol, inner_panels, &|val| {
         let mut p = base_params.to_vec();
         p[idx] = val;
-        marginalize_nuisances_log(
+        marginalize_nuisances_gk15_log(
             model,
             &p,
             nuis_indices,
@@ -1123,6 +1533,64 @@ fn marginalize_nuisances_log(
             max_panels,
         )
     })
+}
+
+/// Marginalize $-\mathrm{NLL}(\mu, \vec\nu)$ over `nuis_indices` (`0 <= d <= 3`) at fixed POI
+/// value `base_params[poi_idx]`, using conditional-mode Laplace-centered Cholesky 11-point
+/// Gauss–Hermite when interior & smooth (achieving $\sim 10^{-10}$ accuracy even on strongly
+/// CR-constrained 3D models and arbitrary-scale unconstrained `rateParam`s — `TOY-08`, `TOY-23`),
+/// and seamlessly falling back to local-curvature-windowed adaptive G7–K15 when near box bounds
+/// or asymmetric constraint kinks.
+fn marginalize_nuisances_at_mu(
+    model: &Model,
+    base_params: &[f64],
+    nuis_indices: &[usize],
+    mle_nuis_sigmas: &[Option<f64>],
+    rel_tol: f64,
+    max_panels: usize,
+) -> f64 {
+    if nuis_indices.is_empty() {
+        let nll = model.nll(base_params);
+        return if nll.is_finite() { -nll } else { f64::NEG_INFINITY };
+    }
+    let (mode, h_sym) = conditional_mode_and_hessian(model, base_params, nuis_indices);
+    if let Some(lv) = try_cholesky_gh11_marginalize(model, base_params, nuis_indices, &mode, &h_sym) {
+        return lv;
+    }
+
+    // Fallback: adaptive G7-K15 anchored at conditional mode with local profile curvature width.
+    let cov_opt = h_sym.clone().try_inverse();
+    let nuis_boxes: Vec<(f64, f64, f64, Option<f64>)> = nuis_indices
+        .iter()
+        .enumerate()
+        .map(|(k, &idx)| {
+            let local_sigma = cov_opt
+                .as_ref()
+                .map(|c| c[(k, k)])
+                .filter(|v| v.is_finite() && *v > 1e-24)
+                .map(f64::sqrt)
+                .or_else(|| {
+                    let h_kk = h_sym[(k, k)];
+                    (h_kk.is_finite() && h_kk > 1e-12).then(|| 1.0 / h_kk.sqrt())
+                })
+                .or_else(|| mle_nuis_sigmas.get(k).copied().flatten());
+            nuisance_quad_bounds_local(model, idx, mode[k], local_sigma)
+        })
+        .collect();
+
+    let mut anchored = base_params.to_vec();
+    for (k, &idx) in nuis_indices.iter().enumerate() {
+        anchored[idx] = mode[k];
+    }
+    marginalize_nuisances_gk15_log(
+        model,
+        &anchored,
+        nuis_indices,
+        &nuis_boxes,
+        0,
+        rel_tol,
+        max_panels,
+    )
 }
 
 /// Smooth 1D cubic-Hermite interpolant of a tabulated log-posterior curve `(xs, ys)`.
@@ -1693,7 +2161,7 @@ pub fn bayesian_simple(
     bounded.bounds[poi_idx] = (opts.r_min, opts.r_max);
     bounded.initial[poi_idx] = bounded.initial[poi_idx].clamp(opts.r_min, opts.r_max);
     let mle = fit(&bounded, &[], None, &crate::quiet);
-    let (mle_point, peak_r, peak_sigma) = match mle {
+    let (mle_point, peak_r, peak_sigma, mle_nuis_sigmas) = match mle {
         Ok(res) if res.nll.is_finite() => {
             let pr = res.point[poi_idx].clamp(opts.r_min, opts.r_max);
             let ps = res
@@ -1703,34 +2171,53 @@ pub fn bayesian_simple(
                 .map(|i| res.errors[i])
                 .filter(|s| s.is_finite() && *s > 1e-6)
                 .unwrap_or((opts.r_max - opts.r_min) * 0.1);
-            (res.point, pr, ps)
+            let ns: Vec<Option<f64>> = free_nuis
+                .iter()
+                .map(|&idx| {
+                    let pname = &model.names[idx];
+                    res.names
+                        .iter()
+                        .position(|n| n == pname)
+                        .map(|i| res.errors[i])
+                        .filter(|s| s.is_finite() && *s > 1e-12)
+                })
+                .collect();
+            (res.point, pr, ps, ns)
         }
         _ => {
             let mut p = bounded.initial.clone();
             let mid = 0.5 * (opts.r_min + opts.r_max);
             p[poi_idx] = mid;
-            (p, mid, (opts.r_max - opts.r_min) * 0.15)
+            (
+                p,
+                mid,
+                (opts.r_max - opts.r_min) * 0.15,
+                vec![None; free_nuis.len()],
+            )
         }
     };
 
-    let nuis_boxes: Vec<(f64, f64, f64)> = free_nuis
-        .iter()
-        .map(|&idx| nuisance_quad_bounds(model, idx, mle_point[idx]))
-        .collect();
+    // Subtract nuisance constraint prior normalizers so `log_evidence` matches `BayesianToyMC`'s
+    // normalized-prior convention identically (`TOY-08`).
+    let nuis_log_norm = nuisance_prior_log_norm(model, &free_nuis);
 
     let prior_eval = PoiPriorEval::new(model, opts.prior, opts.r_min, opts.r_max);
     let log_lik_fn = |mu: f64| -> f64 {
         let mut p = mle_point.clone();
         p[poi_idx] = mu;
-        marginalize_nuisances_log(
+        let raw = marginalize_nuisances_at_mu(
             model,
             &p,
             &free_nuis,
-            &nuis_boxes,
-            0,
+            &mle_nuis_sigmas,
             opts.tolerance,
             48,
-        )
+        );
+        if raw.is_finite() {
+            raw - nuis_log_norm
+        } else {
+            f64::NEG_INFINITY
+        }
     };
     let log_post_fn = |mu: f64| -> f64 {
         let lp = prior_eval.log_prior_exact(model, mu);
@@ -2054,7 +2541,7 @@ fn draw_nuisance_prior(
                 v
             } else {
                 let (lo, hi) = model.bb_effective_bounds(j);
-                rng.normal(model.bb_gobs[j], 1.0).clamp(lo, hi)
+                crate::model::sample_within(lo, hi, || rng.normal(model.bb_gobs[j], 1.0))
             }
         })
         .collect();
@@ -2682,11 +3169,13 @@ fn run_single_chain(
     let seed = derive_toy_seed(opts.seed, 0x4D43_4D43_0000_0001, chain_id);
     let mut rng = Rng::new(seed);
 
-    // Dispersed initialization around the unconstrained posterior mode so split-Rhat tests mixing.
+    // Overdispersed initialization around the unconstrained posterior mode so split-Rhat probes
+    // wider regions / secondary modes (`TOY-22`), falling back gracefully if a large jump lands
+    // in a non-finite region.
     let mut u = u_mode.to_vec();
     let mut pot = f64::INFINITY;
     let mut grad = vec![0.0; d];
-    for scale in [0.5, 0.25, 0.1, 0.0] {
+    for scale in [2.0, 1.5, 1.0, 0.5, 0.25, 0.0] {
         let pert = mass.sample_cov_step(&mut rng);
         let cand: Vec<f64> = u_mode
             .iter()
@@ -2848,18 +3337,9 @@ fn run_single_chain(
     }
 }
 
-/// Compute exact split-$\hat R$ Gelman–Rubin diagnostic and Effective Sample Size (ESS) via
-/// Geyer's initial monotone positive sequence across `chains` (Vehtari et al. 2021).
-pub fn split_rhat_and_ess(chains: &[Vec<f64>]) -> (f64, f64) {
-    // Split every chain into first and second halves -> M = 2 * n_chains sub-chains of length N.
-    let mut split_chains: Vec<&[f64]> = Vec::with_capacity(chains.len() * 2);
-    for ch in chains {
-        let half = ch.len() / 2;
-        if half >= 2 {
-            split_chains.push(&ch[..half]);
-            split_chains.push(&ch[half..2 * half]);
-        }
-    }
+/// Compute raw split-chain $(\hat R, \mathrm{ESS})$ on pre-split equal-length slices using
+/// Vehtari et al. (2021) Eq. 10 & Geyer's initial monotone positive sequence.
+fn raw_split_rhat_and_ess(split_chains: &[Vec<f64>]) -> (f64, f64) {
     let m = split_chains.len();
     if m < 2 {
         return (f64::NAN, 0.0);
@@ -2873,7 +3353,7 @@ pub fn split_rhat_and_ess(chains: &[Vec<f64>]) -> (f64, f64) {
 
     let mut means = Vec::with_capacity(m);
     let mut vars = Vec::with_capacity(m);
-    for sc in &split_chains {
+    for sc in split_chains {
         let first = sc[0];
         if sc.iter().all(|&x| x == first) {
             means.push(first);
@@ -2900,7 +3380,6 @@ pub fn split_rhat_and_ess(chains: &[Vec<f64>]) -> (f64, f64) {
     let var_plus = ((nf - 1.0) / nf) * w + (1.0 / nf) * b;
     let split_rhat = (var_plus / w).sqrt();
 
-    // Combined lag-t autocorrelation via Vehtari et al. (2021) Eq. 10 & Geyer's initial positive sequence.
     let max_lag = (n - 1).min(500);
     let compute_rho = |lag: usize| -> f64 {
         if lag == 0 {
@@ -2937,6 +3416,131 @@ pub fn split_rhat_and_ess(chains: &[Vec<f64>]) -> (f64, f64) {
     let tau = (-1.0 + 2.0 * sum_pairs).max(0.5);
     let ess = ((m * n) as f64 / tau).min(2.0 * (m * n) as f64);
     (split_rhat, ess)
+}
+
+/// Split chains into `2 * n_chains` equal-length halves.
+fn build_split_chains(chains: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let min_half = chains.iter().map(|c| c.len() / 2).min().unwrap_or(0);
+    if min_half < 2 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(chains.len() * 2);
+    for ch in chains {
+        out.push(ch[..min_half].to_vec());
+        out.push(ch[min_half..2 * min_half].to_vec());
+    }
+    out
+}
+
+/// Rank-normalize split chains using average ties and Blom's inverse-normal score
+/// $z_i = \Phi^{-1}((r_i - 3/8) / (S + 1/4))$ (Vehtari et al. 2021, Section 3.2; `TOY-22`).
+fn rank_normalize_split_chains(split_chains: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let m = split_chains.len();
+    if m == 0 {
+        return Vec::new();
+    }
+    let n = split_chains[0].len();
+    let total = m * n;
+    let mut indexed: Vec<(f64, usize, usize)> = Vec::with_capacity(total);
+    for (ci, sc) in split_chains.iter().enumerate() {
+        for (ti, &val) in sc.iter().enumerate() {
+            indexed.push((val, ci, ti));
+        }
+    }
+    indexed.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut out = vec![vec![0.0; n]; m];
+    let s_f = total as f64;
+    let mut i = 0;
+    while i < total {
+        let mut j = i + 1;
+        while j < total && indexed[j].0 == indexed[i].0 {
+            j += 1;
+        }
+        // Average 1-based rank across ties in [i, j).
+        let avg_rank = 0.5 * ((i + 1) as f64 + (j as f64));
+        let p = ((avg_rank - 0.375) / (s_f + 0.25)).clamp(1e-12, 1.0 - 1e-12);
+        let z = norm_ppf(p);
+        for &(_, ci, ti) in &indexed[i..j] {
+            out[ci][ti] = z;
+        }
+        i = j;
+    }
+    out
+}
+
+/// Compute rank-normalized folded split-$\hat R = \max(\hat R_{\mathrm{bulk}}, \hat R_{\mathrm{folded}})$
+/// and bulk Effective Sample Size ($\mathrm{ESS}_{\mathrm{bulk}}$) via Vehtari et al. (2021) (`TOY-22`).
+pub fn split_rhat_and_ess(chains: &[Vec<f64>]) -> (f64, f64) {
+    let split = build_split_chains(chains);
+    if split.len() < 2 {
+        return (f64::NAN, 0.0);
+    }
+    // Check for constant / degenerate chains before rank-normalizing.
+    let first = split[0][0];
+    if split.iter().all(|sc| sc.iter().all(|&x| x == first)) {
+        return (f64::NAN, 0.0);
+    }
+    let ranked = rank_normalize_split_chains(&split);
+    let (rhat_bulk, ess_bulk) = raw_split_rhat_and_ess(&ranked);
+
+    // Folded rank-normalized split-Rhat detects scale / tail-dispersion disagreements across chains.
+    let mut pooled: Vec<f64> = split.iter().flat_map(|sc| sc.iter().copied()).collect();
+    pooled.sort_by(f64::total_cmp);
+    let med = quantile_sorted(&pooled, 0.5);
+    let folded: Vec<Vec<f64>> = split
+        .iter()
+        .map(|sc| sc.iter().map(|&x| (x - med).abs()).collect())
+        .collect();
+    let folded_ranked = rank_normalize_split_chains(&folded);
+    let (rhat_folded, _) = raw_split_rhat_and_ess(&folded_ranked);
+
+    let rhat = if rhat_bulk.is_finite() && rhat_folded.is_finite() {
+        rhat_bulk.max(rhat_folded)
+    } else if rhat_bulk.is_finite() {
+        rhat_bulk
+    } else {
+        f64::NAN
+    };
+    (rhat, ess_bulk)
+}
+
+/// Effective Sample Size of the binary tail indicator $\mathbf{1}(x \le \hat q_p)$ at quantile `p`
+/// (Vehtari et al. 2021 Section 4.3; `TOY-22`).
+pub fn quantile_ess(chains: &[Vec<f64>], p: f64) -> f64 {
+    let split = build_split_chains(chains);
+    if split.len() < 2 {
+        return 0.0;
+    }
+    let mut pooled: Vec<f64> = split.iter().flat_map(|sc| sc.iter().copied()).collect();
+    pooled.sort_by(f64::total_cmp);
+    let q_p = quantile_sorted(&pooled, p);
+    let indicators: Vec<Vec<f64>> = split
+        .iter()
+        .map(|sc| {
+            sc.iter()
+                .map(|&x| if x <= q_p { 1.0 } else { 0.0 })
+                .collect()
+        })
+        .collect();
+    let (_, ess_q) = raw_split_rhat_and_ess(&indicators);
+    if ess_q.is_finite() {
+        ess_q
+    } else {
+        0.0
+    }
+}
+
+/// Tail Effective Sample Size $\mathrm{ESS}_{\mathrm{tail}} = \min(\mathrm{ESS}_{q05}, \mathrm{ESS}_{q95})$
+/// (Vehtari et al. 2021; `TOY-22`).
+pub fn tail_ess(chains: &[Vec<f64>]) -> f64 {
+    let e05 = quantile_ess(chains, 0.05);
+    let e95 = quantile_ess(chains, 0.95);
+    if e05 > 0.0 && e95 > 0.0 {
+        e05.min(e95)
+    } else {
+        e05.max(e95)
+    }
 }
 
 fn mean_and_std(xs: &[f64]) -> (f64, f64) {
@@ -3069,10 +3673,11 @@ pub fn markov_chain_mc(
     let adapted_step_size = outcomes.iter().map(|o| o.adapted_step_size).sum::<f64>()
         / (opts.n_chains as f64);
 
-    // Compute per-parameter summaries, split-Rhat, and ESS.
+    // Compute per-parameter summaries, rank-normalized split-Rhat, bulk ESS, and tail ESS (`TOY-22`).
     let mut param_summaries = Vec::with_capacity(d);
     let mut max_split_rhat = 0.0_f64;
     let mut min_ess = f64::INFINITY;
+    let mut min_ess_tail = f64::INFINITY;
     let mut poi_chains = Vec::with_capacity(opts.n_chains);
 
     for (j, &param_idx) in active.iter().enumerate() {
@@ -3081,6 +3686,7 @@ pub fn markov_chain_mc(
             poi_chains = per_chain.clone();
         }
         let (rhat, ess) = split_rhat_and_ess(&per_chain);
+        let ess_t = tail_ess(&per_chain);
         if !rhat.is_finite() {
             max_split_rhat = f64::NAN;
         } else if max_split_rhat.is_finite() && rhat > max_split_rhat {
@@ -3088,6 +3694,9 @@ pub fn markov_chain_mc(
         }
         if ess.is_finite() && ess < min_ess {
             min_ess = ess;
+        }
+        if ess_t.is_finite() && ess_t < min_ess_tail {
+            min_ess_tail = ess_t;
         }
         let mut pooled: Vec<f64> = Vec::with_capacity(opts.n_chains * opts.n_samples);
         for ch in &per_chain {
@@ -3106,6 +3715,7 @@ pub fn markov_chain_mc(
             q975: quantile_sorted(&pooled, 0.975),
             split_rhat: rhat,
             ess,
+            ess_tail: ess_t,
         });
     }
 
@@ -3121,69 +3731,77 @@ pub fn markov_chain_mc(
     let poi_summary = &param_summaries[0];
     let total_samples = opts.n_chains * opts.n_samples;
 
-    // Cross-chain / split-chain Monte Carlo standard error on `upper` (`EXT-31c`).
+    // Quantile Monte Carlo standard error derived from quantile-specific ESS (`TOY-22`, Vehtari et al. 2021):
+    //   MCSE(q_p) = sqrt(p * (1 - p) / ESS_q) / f_hat(q_p)
+    // avoiding the noisy 8-half-chain scatter where high-ESS HMC could quote a larger error than low-ESS MH.
     let limit_err = if acceptance_rate <= 0.0
         || !poi_summary.split_rhat.is_finite()
         || poi_summary.ess <= 0.0
     {
         f64::NAN
     } else {
-        // Split each chain into two half-chains (or 8 batches when `n_chains == 1`) so
-        // `sd(u_sub) / sqrt(M)` captures both between-chain and within-chain MC scatter.
-        let mut sub_uppers = Vec::new();
-        if poi_chains.len() >= 2 {
-            for ch in &poi_chains {
-                let half = ch.len() / 2;
-                if half >= 4 {
-                    for slice in [&ch[..half], &ch[half..2 * half]] {
-                        let mut s = slice.to_vec();
-                        s.sort_by(f64::total_cmp);
-                        let q_s = |q: f64| quantile_sorted(&s, q);
-                        let (_, u_s) = interval_from_quantile(opts.interval, opts.cl, opts.r_min, &q_s);
-                        if u_s.is_finite() {
-                            sub_uppers.push(u_s);
-                        }
-                    }
-                }
+        let target_p = match opts.interval {
+            IntervalKind::UpperLimit => opts.cl,
+            IntervalKind::Central => 0.5 * (1.0 + opts.cl),
+            IntervalKind::ShortestHpd => {
+                // Empirical CDF position of the HPD upper endpoint.
+                let pos = poi_pooled.partition_point(|&v| v <= upper);
+                (pos as f64 / (poi_pooled.len().max(1) as f64)).clamp(1e-4, 1.0 - 1e-4)
             }
-        } else if let Some(ch) = poi_chains.first() {
-            let n_sub = 8usize.min(ch.len() / 4);
-            if n_sub >= 2 {
-                let chunk = ch.len() / n_sub;
-                for b in 0..n_sub {
-                    let mut s = ch[b * chunk..(b + 1) * chunk].to_vec();
-                    s.sort_by(f64::total_cmp);
-                    let q_s = |q: f64| quantile_sorted(&s, q);
-                    let (_, u_s) = interval_from_quantile(opts.interval, opts.cl, opts.r_min, &q_s);
-                    if u_s.is_finite() {
-                        sub_uppers.push(u_s);
-                    }
-                }
-            }
-        }
-        let sem_sub = if sub_uppers.len() >= 2 {
-            let (_, sd) = mean_and_std(&sub_uppers);
-            sd / (sub_uppers.len() as f64).sqrt()
-        } else {
-            0.0
         };
-        if sem_sub > 0.0 && sem_sub.is_finite() {
-            sem_sub
-        } else if poi_summary.ess > 0.0 && poi_summary.ess.is_finite() {
-            // Asymptotic quantile MCSE fallback: sqrt(p*(1-p)/ESS) / f_hat(q_p).
-            let dq = 0.02_f64.min(0.5 * (1.0 - opts.cl)).max(1e-4);
-            let q_lo = (opts.cl - dq).max(0.0);
-            let q_hi = (opts.cl + dq).min(1.0);
-            let dr = (q_fn(q_hi) - q_fn(q_lo)).abs();
-            let dp = (q_hi - q_lo).max(1e-6);
-            ((opts.cl * (1.0 - opts.cl) / poi_summary.ess).sqrt() * (dr / dp)).max(0.0)
+        let ess_q = quantile_ess(&poi_chains, target_p);
+        let eff_n = if ess_q > 1.0 && ess_q.is_finite() {
+            ess_q
+        } else if poi_summary.ess_tail > 1.0 && poi_summary.ess_tail.is_finite() {
+            poi_summary.ess_tail
         } else {
-            0.0
+            poi_summary.ess.max(1.0)
+        };
+        let sigma_p = (target_p * (1.0 - target_p) / eff_n).sqrt();
+        let dp = sigma_p
+            .max(0.015_f64.min(0.4 * (1.0 - target_p)).min(0.4 * target_p))
+            .max(1e-4);
+        let q_lo = (target_p - dp).max(0.0);
+        let q_hi = (target_p + dp).min(1.0);
+        let span_p = (q_hi - q_lo).max(1e-6);
+        let dr = (q_fn(q_hi) - q_fn(q_lo)).abs();
+        let mcse = (sigma_p * dr / span_p).max(0.0);
+        if mcse > 0.0 && mcse.is_finite() {
+            mcse
+        } else {
+            (poi_summary.std / eff_n.sqrt()).max(0.0)
         }
     };
 
+    let mut warnings = Vec::new();
+    if !max_split_rhat.is_finite() || max_split_rhat > 1.01 {
+        warnings.push(format!(
+            "elevated rank-normalized split-Rhat (max = {:.4} > 1.01); increase burn_in or n_samples",
+            max_split_rhat
+        ));
+    }
+    let ess_floor = 100.0 * (opts.n_chains as f64);
+    if !min_ess.is_finite() || min_ess < ess_floor {
+        warnings.push(format!(
+            "low bulk ESS (min_ess = {:.1} < {:.0}); increase n_samples",
+            min_ess, ess_floor
+        ));
+    }
+    let tail_floor = 50.0 * (opts.n_chains as f64);
+    if !min_ess_tail.is_finite() || min_ess_tail < tail_floor {
+        warnings.push(format!(
+            "low tail ESS (min_ess_tail = {:.1} < {:.0}); quantile uncertainty may be noisy",
+            min_ess_tail, tail_floor
+        ));
+    }
+    if n_divergences > 0 {
+        warnings.push(format!(
+            "{n_divergences} divergent HMC transition(s) observed after warmup"
+        ));
+    }
+
     log(&format!(
-        "MarkovChainMC ({}, {}, {}x{} draws): [{:.5}, {:.5}] +/- {:.5} @ {:.1}% CL | split-Rhat = {:.4}, ESS = {:.0}, acc = {:.1}%, div = {}",
+        "MarkovChainMC ({}, {}, {}x{} draws): [{:.5}, {:.5}] +/- {:.5} @ {:.1}% CL | split-Rhat = {:.4}, ESS(bulk/tail) = {:.0}/{:.0}, acc = {:.1}%, div = {}",
         opts.proposal.as_str(),
         opts.prior.as_str(),
         opts.n_chains,
@@ -3194,6 +3812,7 @@ pub fn markov_chain_mc(
         opts.cl * 100.0,
         poi_summary.split_rhat,
         poi_summary.ess,
+        poi_summary.ess_tail,
         acceptance_rate * 100.0,
         n_divergences
     ));
@@ -3214,6 +3833,9 @@ pub fn markov_chain_mc(
         max_split_rhat,
         ess: poi_summary.ess,
         min_ess,
+        ess_tail: poi_summary.ess_tail,
+        min_ess_tail,
+        warnings,
         acceptance_rate,
         chain_acceptance_rates,
         n_chains: opts.n_chains,
