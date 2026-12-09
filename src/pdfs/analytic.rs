@@ -3261,7 +3261,7 @@ impl FastVerticalInterpHist2DPdf {
     }
 
     #[inline]
-    fn find_axis_bin(edges: &[f64], v: f64) -> Option<usize> {
+    pub(crate) fn find_axis_bin(edges: &[f64], v: f64) -> Option<usize> {
         let nb = edges.len().saturating_sub(1);
         if nb == 0 || !v.is_finite() || v < edges[0] || v > edges[nb] {
             return None;
@@ -3274,7 +3274,7 @@ impl FastVerticalInterpHist2DPdf {
     }
 
     #[inline]
-    fn eval_morph_factors(&self, x: &[f64], params: &[f64]) -> Vec<(f64, f64, f64)> {
+    pub(crate) fn eval_morph_factors(&self, x: &[f64], params: &[f64]) -> Vec<(f64, f64, f64)> {
         // Returns `(0.5 * th, h(th/s), 0.5 * d(th * h(th/s))/dth)` per morph nuisance.
         let mut out = Vec::with_capacity(self.morph_params.len());
         for p in &self.morph_params {
@@ -3288,7 +3288,7 @@ impl FastVerticalInterpHist2DPdf {
     /// Evaluate unnormalized morphed bin value `u_b(theta)` and accumulate
     /// `adjoint * grad_theta u_b(theta)` into `grad_out`.
     #[inline]
-    fn eval_bin_unnorm_and_accum(
+    pub(crate) fn eval_bin_unnorm_and_accum(
         &self,
         bin_idx: usize,
         x: &[f64],
@@ -3348,9 +3348,22 @@ impl FastVerticalInterpHist2DPdf {
         ) else {
             return 0.0;
         };
-        let factors = self.eval_morph_factors(x, params);
+        let nm = self.morph_params.len();
+        let mut stack_f = [(0.0_f64, 0.0_f64, 0.0_f64); 16];
+        let heap_f;
+        let factors: &[(f64, f64, f64)] = if nm <= stack_f.len() {
+            for (k, p) in self.morph_params.iter().enumerate() {
+                let th = p.eval_at(x, params);
+                let (h, d_th_h) = fast_interp_smooth_step_and_theta_deriv(th, self.smooth_region);
+                stack_f[k] = (0.5 * th, h, d_th_h);
+            }
+            &stack_f[..nm]
+        } else {
+            heap_f = self.eval_morph_factors(x, params);
+            &heap_f
+        };
         let bin_idx = ix * self.ny() + iy;
-        self.eval_bin_unnorm_and_accum(bin_idx, x, params, &factors, 1.0, grad_out)
+        self.eval_bin_unnorm_and_accum(bin_idx, x, params, factors, 1.0, grad_out)
     }
 
     /// Exact 2D normalization integral over `domain[obs_x] x domain[obs_y]` and exact analytic
@@ -3495,8 +3508,7 @@ impl FastVerticalInterpHist2DPdf {
         Ok(prob)
     }
 
-    /// Fast batch log-likelihood evaluation computing morphed 2D bin densities & normalizations
-    /// ONCE outside the event loop when morphing parameters are observable-independent.
+    /// Fast batch log-likelihood evaluation delegating to [`super::PreparedPdf`] (`PDF-17`).
     pub fn eval_log_norm_batch(
         &self,
         columns: &[&[f64]],
@@ -3505,132 +3517,13 @@ impl FastVerticalInterpHist2DPdf {
         weights: Option<&[f64]>,
         grad_out: &mut [f64],
     ) -> Result<f64, String> {
-        self.validate()?;
         let n_events = validate_batch_columns(columns, weights)?;
+        let prep =
+            super::PreparedPdf::prepare_fast_interp_2d(self, domain, params, !grad_out.is_empty())?;
         if n_events == 0 {
             return Ok(0.0);
         }
-        let want_grad = !grad_out.is_empty();
-        if !self.conditional && self.morph_params.iter().all(|r| !r.uses_obs()) {
-            let (x_lo, x_hi) = domain_1d(domain, self.obs_x)?;
-            let (y_lo, y_hi) = domain_1d(domain, self.obs_y)?;
-            let col_x = columns.get(self.obs_x).ok_or_else(|| {
-                format!(
-                    "FastVerticalInterpHist2DPdf obs_x {} out of bounds",
-                    self.obs_x
-                )
-            })?;
-            let col_y = columns.get(self.obs_y).ok_or_else(|| {
-                format!(
-                    "FastVerticalInterpHist2DPdf obs_y {} out of bounds",
-                    self.obs_y
-                )
-            })?;
-            let nx = self.nx();
-            let ny = self.ny();
-            let n_bins = nx * ny;
-            let factors = self.eval_morph_factors(&[], params);
-            let mut u_bins = vec![0.0_f64; n_bins];
-            let mut z = 0.0_f64;
-            let mut gz = if want_grad {
-                vec![0.0_f64; grad_out.len()]
-            } else {
-                Vec::new()
-            };
-            for ix in 0..nx {
-                let ox = (self.x_edges[ix + 1].min(x_hi) - self.x_edges[ix].max(x_lo)).max(0.0);
-                let offs = ix * ny;
-                for iy in 0..ny {
-                    let oy = (self.y_edges[iy + 1].min(y_hi) - self.y_edges[iy].max(y_lo)).max(0.0);
-                    let area = ox * oy;
-                    let b = offs + iy;
-                    let ub = self.eval_bin_unnorm_and_accum(b, &[], params, &factors, area, &mut gz);
-                    u_bins[b] = ub;
-                    z += ub * area;
-                }
-            }
-            if !z.is_finite() || z <= 0.0 {
-                return Err(format!(
-                    "FastVerticalInterpHist2DPdf has non-positive 2D integral {z}"
-                ));
-            }
-            let ln_z = z.ln();
-            let mut total_ll = 0.0_f64;
-            let mut sum_w = 0.0_f64;
-            let mut bin_adj = if want_grad {
-                vec![0.0_f64; n_bins]
-            } else {
-                Vec::new()
-            };
-            for e in 0..n_events {
-                let we = weights.map_or(1.0, |w| w[e]);
-                let (Some(ix), Some(iy)) = (
-                    Self::find_axis_bin(&self.x_edges, col_x[e]),
-                    Self::find_axis_bin(&self.y_edges, col_y[e]),
-                ) else {
-                    return Err(format!(
-                        "event {e} ({}, {}) outside FastVerticalInterpHist2DPdf bounds",
-                        col_x[e], col_y[e]
-                    ));
-                };
-                let b = ix * ny + iy;
-                let ub = u_bins[b];
-                if !ub.is_finite() || ub <= 0.0 {
-                    return Err(format!(
-                        "non-positive FastVerticalInterpHist2DPdf density {ub} at bin ({ix}, {iy})"
-                    ));
-                }
-                total_ll += we * (ub.ln() - ln_z);
-                sum_w += we;
-                if want_grad && we != 0.0 {
-                    bin_adj[b] += we / ub;
-                }
-            }
-            if want_grad {
-                for (b, &adj) in bin_adj.iter().enumerate() {
-                    if adj != 0.0 {
-                        let _ = self.eval_bin_unnorm_and_accum(
-                            b, &[], params, &factors, adj, grad_out,
-                        );
-                    }
-                }
-                let fac = sum_w / z;
-                for (dst, &zg) in grad_out.iter_mut().zip(&gz) {
-                    *dst -= fac * zg;
-                }
-            }
-            return Ok(total_ll);
-        }
-
-        // Conditional or obs-dependent fallback.
-        let mut total_ll = 0.0_f64;
-        let mut x_buf = vec![0.0_f64; columns.len()];
-        let mut g_scratch = if want_grad {
-            vec![0.0_f64; grad_out.len()]
-        } else {
-            Vec::new()
-        };
-        for e in 0..n_events {
-            let we = weights.map_or(1.0, |w| w[e]);
-            for (c, col) in columns.iter().enumerate() {
-                x_buf[c] = col[e];
-            }
-            g_scratch.fill(0.0);
-            let p = self.eval_norm_and_grad(&x_buf, domain, params, &mut g_scratch)?;
-            if !p.is_finite() || p <= 0.0 {
-                return Err(format!(
-                    "non-positive FastVerticalInterpHist2DPdf density {p} at event {e}"
-                ));
-            }
-            total_ll += we * p.ln();
-            if want_grad && we != 0.0 {
-                let fac = we / p;
-                for (dst, &src) in grad_out.iter_mut().zip(&g_scratch) {
-                    *dst += fac * src;
-                }
-            }
-        }
-        Ok(total_ll)
+        prep.eval_log_norm_batch(columns, weights, grad_out)
     }
 
     /// Exact normalized 2D per-bin probabilities $P_{ix,iy}(\theta)$ (in `ix * ny + iy` order)
@@ -3943,7 +3836,7 @@ impl ModZPdf {
 
     /// Evaluate `(val, dg_da, dg_db, dg_dc, dg_dm, dg_dw, bern_basis_times_base)` at scalar `xv`.
     #[allow(clippy::too_many_arguments)]
-    fn eval_core(
+    pub(crate) fn eval_core(
         xv: f64,
         a: f64,
         b: f64,
@@ -4086,26 +3979,44 @@ impl ModZPdf {
         let c = self.c.eval_at(x, params);
         let m = self.m.eval_at(x, params);
         let w = self.w.eval_at(x, params);
-        let bern_vals: Vec<f64> = self
-            .bern_coeffs
-            .iter()
-            .map(|r| r.eval_at(x, params))
-            .collect();
+        let nb = self.bern_coeffs.len();
         let want_grad = !grad_out.is_empty();
-        let mut bg = if want_grad {
-            vec![0.0_f64; bern_vals.len()]
+        let mut bv_stack = [0.0_f64; 16];
+        let mut bg_stack = [0.0_f64; 16];
+        let bv_heap;
+        let mut bg_heap;
+        let (bern_vals, bg): (&[f64], &mut [f64]) = if nb <= bv_stack.len() {
+            for (k, r) in self.bern_coeffs.iter().enumerate() {
+                bv_stack[k] = r.eval_at(x, params);
+            }
+            let bg_slice = if want_grad {
+                &mut bg_stack[..nb]
+            } else {
+                &mut []
+            };
+            (&bv_stack[..nb], bg_slice)
         } else {
-            Vec::new()
+            bv_heap = self
+                .bern_coeffs
+                .iter()
+                .map(|r| r.eval_at(x, params))
+                .collect::<Vec<f64>>();
+            bg_heap = if want_grad {
+                vec![0.0_f64; nb]
+            } else {
+                Vec::new()
+            };
+            (&bv_heap, &mut bg_heap)
         };
         let (val, [da, db, dc, dm, dw]) =
-            Self::eval_core(xv, a, b, c, m, w, &bern_vals, bern_range, want_grad, &mut bg);
+            Self::eval_core(xv, a, b, c, m, w, bern_vals, bern_range, want_grad, bg);
         if want_grad {
             self.a.accum_grad_at(x, params, da, grad_out);
             self.b.accum_grad_at(x, params, db, grad_out);
             self.c.accum_grad_at(x, params, dc, grad_out);
             self.m.accum_grad_at(x, params, dm, grad_out);
             self.w.accum_grad_at(x, params, dw, grad_out);
-            for (cr, &dbi) in self.bern_coeffs.iter().zip(&bg) {
+            for (cr, &dbi) in self.bern_coeffs.iter().zip(bg.iter()) {
                 cr.accum_grad_at(x, params, dbi, grad_out);
             }
         }
@@ -4249,25 +4160,29 @@ impl ModZPdf {
             _ => Some((lo, hi)),
         };
         let want_grad = !grad_out.is_empty();
-        let mut gx = if want_grad {
-            vec![0.0_f64; grad_out.len()]
+        let ng = grad_out.len();
+        let mut gx_stack = [0.0_f64; 32];
+        let mut gz_stack = [0.0_f64; 32];
+        let mut gx_heap;
+        let mut gz_heap;
+        let (gx, gz): (&mut [f64], &mut [f64]) = if !want_grad {
+            (&mut [], &mut [])
+        } else if ng <= gx_stack.len() {
+            (&mut gx_stack[..ng], &mut gz_stack[..ng])
         } else {
-            Vec::new()
+            gx_heap = vec![0.0_f64; ng];
+            gz_heap = vec![0.0_f64; ng];
+            (&mut gx_heap, &mut gz_heap)
         };
-        let mut gz = if want_grad {
-            vec![0.0_f64; grad_out.len()]
-        } else {
-            Vec::new()
-        };
-        let val = self.eval_at_range(x, params, bern_range, &mut gx);
-        let z = self.integral_and_grad_at(x, domain, params, &mut gz)?;
+        let val = self.eval_at_range(x, params, bern_range, gx);
+        let z = self.integral_and_grad_at(x, domain, params, gz)?;
         if !z.is_finite() || z <= 0.0 {
             return Err(format!("ModZPdf has non-positive normalization integral {z}"));
         }
         let prob = val / z;
         if want_grad {
             let inv_z = 1.0 / z;
-            for i in 0..grad_out.len() {
+            for i in 0..ng {
                 grad_out[i] += (gx[i] - prob * gz[i]) * inv_z;
             }
         }
@@ -4485,8 +4400,7 @@ impl SumTwoExpPdf {
         self.eval_on_domain(x, lo, hi, params, grad_out)
     }
 
-    /// Fast vectorized batch log-likelihood computing the exponential normalizers ONCE outside
-    /// the event loop.
+    /// Fast vectorized batch log-likelihood delegating to [`super::PreparedPdf`] (`PDF-17`).
     pub fn eval_log_norm_batch(
         &self,
         columns: &[&[f64]],
@@ -4496,95 +4410,12 @@ impl SumTwoExpPdf {
         grad_out: &mut [f64],
     ) -> Result<f64, String> {
         let n_events = validate_batch_columns(columns, weights)?;
+        let prep =
+            super::PreparedPdf::prepare_sum_two_exp(self, domain, params, !grad_out.is_empty())?;
         if n_events == 0 {
             return Ok(0.0);
         }
-        let (lo, hi) = domain_1d(domain, self.obs_idx)?;
-        let want_grad = !grad_out.is_empty();
-        if !self.a1.uses_obs() && !self.a2.uses_obs() && !self.f.uses_obs() {
-            let col = columns.get(self.obs_idx).ok_or_else(|| {
-                format!(
-                    "SumTwoExpPdf obs_idx {} out of bounds for {} columns",
-                    self.obs_idx,
-                    columns.len()
-                )
-            })?;
-            let a1 = self.a1.eval(params);
-            let a2 = self.a2.eval(params);
-            let fv = self.f.eval(params);
-            if !a1.is_finite() || !a2.is_finite() || !fv.is_finite() {
-                return Err("SumTwoExpPdf has non-finite parameter".into());
-            }
-            let anch1 = if a1 >= 0.0 { hi } else { lo };
-            let anch2 = if a2 >= 0.0 { hi } else { lo };
-            let (i1, di1) = exp_integral_and_deriv(a1, lo - anch1, hi - anch1);
-            let (i2, di2) = exp_integral_and_deriv(a2, lo - anch2, hi - anch2);
-            let ratio1 = di1 / i1;
-            let ratio2 = di2 / i2;
-            let inv_i1 = 1.0 / i1;
-            let inv_i2 = 1.0 / i2;
-
-            let mut total_ll = 0.0_f64;
-            let mut acc_a1 = 0.0_f64;
-            let mut acc_a2 = 0.0_f64;
-            let mut acc_f = 0.0_f64;
-            for (e, &xv) in col.iter().enumerate() {
-                let we = weights.map_or(1.0, |w| w[e]);
-                let t1 = xv - anch1;
-                let t2 = xv - anch2;
-                let p1 = (a1 * t1).exp() * inv_i1;
-                let p2 = (a2 * t2).exp() * inv_i2;
-                let p = fv * p1 + (1.0 - fv) * p2;
-                if !p.is_finite() || p <= 0.0 {
-                    return Err(format!(
-                        "non-positive SumTwoExpPdf density {p} at event {e} (x={xv})"
-                    ));
-                }
-                total_ll += we * p.ln();
-                if want_grad && we != 0.0 {
-                    let fac = we / p;
-                    acc_a1 += fac * fv * p1 * (t1 - ratio1);
-                    acc_a2 += fac * (1.0 - fv) * p2 * (t2 - ratio2);
-                    acc_f += fac * (p1 - p2);
-                }
-            }
-            if want_grad {
-                self.a1.accum_grad_at(&[], params, acc_a1, grad_out);
-                self.a2.accum_grad_at(&[], params, acc_a2, grad_out);
-                self.f.accum_grad_at(&[], params, acc_f, grad_out);
-            }
-            return Ok(total_ll);
-        }
-
-        // Observable-dependent fallback.
-        let mut total_ll = 0.0_f64;
-        let mut x_buf = vec![0.0_f64; columns.len()];
-        let mut g_scratch = if want_grad {
-            vec![0.0_f64; grad_out.len()]
-        } else {
-            Vec::new()
-        };
-        for e in 0..n_events {
-            let we = weights.map_or(1.0, |w| w[e]);
-            for (c, col) in columns.iter().enumerate() {
-                x_buf[c] = col[e];
-            }
-            g_scratch.fill(0.0);
-            let p = self.eval_on_domain(&x_buf, lo, hi, params, &mut g_scratch)?;
-            if !p.is_finite() || p <= 0.0 {
-                return Err(format!(
-                    "non-positive SumTwoExpPdf density {p} at event {e}"
-                ));
-            }
-            total_ll += we * p.ln();
-            if want_grad && we != 0.0 {
-                let fac = we / p;
-                for (dst, &src) in grad_out.iter_mut().zip(&g_scratch) {
-                    *dst += fac * src;
-                }
-            }
-        }
-        Ok(total_ll)
+        prep.eval_log_norm_batch(columns, weights, grad_out)
     }
 
     /// Exact closed-form per-bin probabilities and analytic gradients over `edges`.

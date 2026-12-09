@@ -10,8 +10,8 @@ use crate::formula::Expr;
 
 use super::analytic::domain_1d;
 use super::special::{
-    adaptive_integrate_vec, adaptive_integrate_vec_typed, graded_mesh_edges_params, QuadConfig,
-    QuadError,
+    adaptive_integrate_vec, adaptive_integrate_vec_typed, adaptive_integrate_vec_typed_min_panels,
+    graded_mesh_edges_params, QuadConfig, QuadError,
 };
 use super::{ParamRef, Pdf};
 
@@ -569,6 +569,349 @@ impl GenericPdf {
         obs.sort_unstable();
         obs.dedup();
         self.integral_over_obs_and_grad(&obs, cond_x, domain, params, grad_out)
+    }
+
+    /// Fast per-bin normalized probabilities and exact parameter Jacobians over `edges`
+    /// (`PDF-04`): runs ONE global feature & breakpoint scan over `[edges[0], edges[last]]`,
+    /// builds ONE graded mesh, partitions interior mesh points by bin, and integrates each bin
+    /// over active parameters only while preserving `PDF-16` strict tolerance (`rtol <= 1e-8`).
+    pub fn bin_integrals_and_grad(
+        &self,
+        edges: &[f64],
+        params: &[f64],
+    ) -> Result<(Vec<f64>, Vec<Vec<f64>>), String> {
+        self.bin_integrals_opt_grad(edges, params, true)
+    }
+
+    /// Internal per-bin integration supporting optional gradient skipping when `want_grad == false`.
+    pub(crate) fn bin_integrals_opt_grad(
+        &self,
+        edges: &[f64],
+        params: &[f64],
+        want_grad: bool,
+    ) -> Result<(Vec<f64>, Vec<Vec<f64>>), String> {
+        if edges.len() < 2 {
+            return Err("GenericPdf bin_integrals_and_grad requires at least 2 edges".into());
+        }
+        for w in edges.windows(2) {
+            if !w[0].is_finite() || !w[1].is_finite() || w[1] <= w[0] {
+                return Err(format!(
+                    "GenericPdf bin edges must be finite and strictly increasing, got {}..{}",
+                    w[0], w[1]
+                ));
+            }
+        }
+        self.expr.check()?;
+
+        let mut obs = Vec::new();
+        self.collect_obs(&mut obs);
+        obs.sort_unstable();
+        obs.dedup();
+        if obs.len() != 1 {
+            return Err(format!(
+                "GenericPdf bin_integrals_and_grad requires a 1D PDF, got {} observables",
+                obs.len()
+            ));
+        }
+        let oi = obs[0];
+        let n_bins = edges.len() - 1;
+        let n_params = params.len();
+        let compute_grad = want_grad && n_params > 0;
+
+        let mut active = Vec::new();
+        if compute_grad {
+            self.collect_params(&mut active);
+            active.sort_unstable();
+            active.dedup();
+            active.retain(|&idx| idx < n_params);
+        }
+        let n_active = active.len();
+        let compute_grad = compute_grad && n_active > 0;
+
+        // Run ONE global feature + breakpoint scan over the entire observable range [edges[0], edges[last]].
+        let lo_all = edges[0];
+        let hi_all = edges[n_bins];
+        let mut full_dom = vec![(0.0, 1.0); oi + 1];
+        full_dom[oi] = (lo_all, hi_all);
+        let (feats, bps) = self.features_and_breakpoints_at(oi, &[], &full_dom, params);
+        let global_mesh =
+            graded_mesh_edges_params(lo_all, hi_all, 64, &feats, &bps, 0.5, 12.0, 1.4);
+
+        // Check whether all Param bindings are observable-independent so we can hoist their
+        // evaluations and integrate only the active binding slots during quadrature.
+        let any_param_uses_obs = self.bindings.iter().any(|b| match b {
+            GenericArg::Obs(_) => false,
+            GenericArg::Param(p) => p.uses_obs(),
+        });
+
+        let mut raw_i = Vec::with_capacity(n_bins);
+        let mut raw_g = if compute_grad {
+            vec![0.0_f64; n_bins * n_active]
+        } else {
+            Vec::new()
+        };
+        let mut total_i = 0.0_f64;
+        let mut total_g = if compute_grad {
+            vec![0.0_f64; n_active]
+        } else {
+            Vec::new()
+        };
+
+        if !any_param_uses_obs {
+            let nb = self.bindings.len();
+            let mut args = vec![0.0_f64; nb];
+            let mut obs_slots = Vec::new();
+            let mut active_param_slots: Vec<(usize, Vec<(usize, f64)>)> = Vec::new();
+
+            // Map global param index -> compact active slot index.
+            let mut active_pos = vec![usize::MAX; n_params];
+            for (slot, &idx) in active.iter().enumerate() {
+                active_pos[idx] = slot;
+            }
+
+            for (k, b) in self.bindings.iter().enumerate() {
+                match b {
+                    GenericArg::Obs(_) => {
+                        obs_slots.push(k);
+                    }
+                    GenericArg::Param(p) => {
+                        if compute_grad {
+                            let (val, sparse) = p.eval_grad(params);
+                            args[k] = val;
+                            let mut mapped: Vec<(usize, f64)> = Vec::new();
+                            for (pidx, dp) in sparse {
+                                if pidx < n_params && dp != 0.0 && dp.is_finite() {
+                                    let slot = active_pos[pidx];
+                                    if slot != usize::MAX {
+                                        mapped.push((slot, dp));
+                                    }
+                                }
+                            }
+                            if !mapped.is_empty() {
+                                active_param_slots.push((k, mapped));
+                            }
+                        } else {
+                            args[k] = p.eval_at(&[], params);
+                        }
+                    }
+                }
+            }
+
+            let n_slot_grads = if compute_grad {
+                active_param_slots.len()
+            } else {
+                0
+            };
+            let mut mesh_ptr = 0usize;
+
+            for b in 0..n_bins {
+                let a = edges[b];
+                let c = edges[b + 1];
+                while mesh_ptr < global_mesh.len() && global_mesh[mesh_ptr] <= a {
+                    mesh_ptr += 1;
+                }
+                let m_start = mesh_ptr;
+                while mesh_ptr < global_mesh.len() && global_mesh[mesh_ptr] < c {
+                    mesh_ptr += 1;
+                }
+                let bin_bps = &global_mesh[m_start..mesh_ptr];
+
+                let mut eval_1d = |xv: f64, out: &mut [f64]| -> f64 {
+                    for &s in &obs_slots {
+                        args[s] = xv;
+                    }
+                    if n_slot_grads > 0 {
+                        let (val, local_grad) = self.expr.eval_grad(&args);
+                        for (g_idx, &(arg_slot, _)) in active_param_slots.iter().enumerate() {
+                            let lg = local_grad[arg_slot];
+                            out[g_idx] = if lg.is_finite() { lg } else { 0.0 };
+                        }
+                        val
+                    } else {
+                        self.expr.eval_value(&args)
+                    }
+                };
+
+                let mut last_res = adaptive_integrate_vec_typed_min_panels(
+                    a,
+                    c,
+                    n_slot_grads,
+                    QuadConfig {
+                        rtol: 1e-10,
+                        atol: 0.0,
+                        max_depth: 20,
+                    },
+                    bin_bps,
+                    1,
+                    &mut eval_1d,
+                );
+                for &(rtol, max_depth) in &[(1e-9_f64, 18usize), (1e-8_f64, 18usize)] {
+                    match &last_res {
+                        Err(QuadError::SubintervalLimitExceeded { .. }) => {
+                            last_res = adaptive_integrate_vec_typed_min_panels(
+                                a,
+                                c,
+                                n_slot_grads,
+                                QuadConfig {
+                                    rtol,
+                                    atol: 0.0,
+                                    max_depth,
+                                },
+                                bin_bps,
+                                1,
+                                &mut eval_1d,
+                            );
+                        }
+                        _ => break,
+                    }
+                }
+                let (ib, ext) = last_res.map_err(|e| {
+                    format!(
+                        "GenericPdf bin {b} quadrature failed to converge within strict rtol <= 1e-8 on [{a}, {c}]: {e}"
+                    )
+                })?;
+                if !ib.is_finite() {
+                    return Err(format!(
+                        "GenericPdf bin {b} integral is non-finite ({ib}) on [{a}, {c}]"
+                    ));
+                }
+                raw_i.push(ib);
+                total_i += ib;
+                if compute_grad {
+                    let row = &mut raw_g[b * n_active..(b + 1) * n_active];
+                    for (g_idx, (_, mapped)) in active_param_slots.iter().enumerate() {
+                        let d_int = ext[g_idx];
+                        if d_int != 0.0 {
+                            for &(a_slot, dp) in mapped {
+                                let contrib = d_int * dp;
+                                row[a_slot] += contrib;
+                                total_g[a_slot] += contrib;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // General fallback when a ParamRef inside GenericPdf references the integrated observable.
+            let mut x_buf = vec![0.0_f64; oi + 1];
+            let mut full_grad = if compute_grad {
+                vec![0.0_f64; n_params]
+            } else {
+                Vec::new()
+            };
+            let n_extra = if compute_grad { n_active } else { 0 };
+            let mut mesh_ptr = 0usize;
+
+            for b in 0..n_bins {
+                let a = edges[b];
+                let c = edges[b + 1];
+                while mesh_ptr < global_mesh.len() && global_mesh[mesh_ptr] <= a {
+                    mesh_ptr += 1;
+                }
+                let m_start = mesh_ptr;
+                while mesh_ptr < global_mesh.len() && global_mesh[mesh_ptr] < c {
+                    mesh_ptr += 1;
+                }
+                let bin_bps = &global_mesh[m_start..mesh_ptr];
+
+                let mut eval_1d = |xv: f64, out: &mut [f64]| -> f64 {
+                    x_buf[oi] = xv;
+                    if compute_grad {
+                        for &idx in &active {
+                            full_grad[idx] = 0.0;
+                        }
+                        let v = self.eval_unnorm_and_grad(&x_buf, params, &mut full_grad);
+                        for (slot, &idx) in active.iter().enumerate() {
+                            out[slot] = full_grad[idx];
+                        }
+                        v
+                    } else {
+                        self.eval_unnorm_and_grad(&x_buf, params, &mut [])
+                    }
+                };
+
+                let mut last_res = adaptive_integrate_vec_typed_min_panels(
+                    a,
+                    c,
+                    n_extra,
+                    QuadConfig {
+                        rtol: 1e-10,
+                        atol: 0.0,
+                        max_depth: 20,
+                    },
+                    bin_bps,
+                    1,
+                    &mut eval_1d,
+                );
+                for &(rtol, max_depth) in &[(1e-9_f64, 18usize), (1e-8_f64, 18usize)] {
+                    match &last_res {
+                        Err(QuadError::SubintervalLimitExceeded { .. }) => {
+                            last_res = adaptive_integrate_vec_typed_min_panels(
+                                a,
+                                c,
+                                n_extra,
+                                QuadConfig {
+                                    rtol,
+                                    atol: 0.0,
+                                    max_depth,
+                                },
+                                bin_bps,
+                                1,
+                                &mut eval_1d,
+                            );
+                        }
+                        _ => break,
+                    }
+                }
+                let (ib, ext) = last_res.map_err(|e| {
+                    format!(
+                        "GenericPdf bin {b} quadrature failed to converge within strict rtol <= 1e-8 on [{a}, {c}]: {e}"
+                    )
+                })?;
+                if !ib.is_finite() {
+                    return Err(format!(
+                        "GenericPdf bin {b} integral is non-finite ({ib}) on [{a}, {c}]"
+                    ));
+                }
+                raw_i.push(ib);
+                total_i += ib;
+                if compute_grad {
+                    let row = &mut raw_g[b * n_active..(b + 1) * n_active];
+                    for (slot, &val) in ext.iter().enumerate() {
+                        row[slot] = val;
+                        total_g[slot] += val;
+                    }
+                }
+            }
+        }
+
+        if !total_i.is_finite() || total_i <= 0.0 {
+            return Err(format!(
+                "GenericPdf bin_integrals_and_grad total integral must be > 0, got {total_i}"
+            ));
+        }
+        let inv_tot = 1.0 / total_i;
+        let mut probs = Vec::with_capacity(n_bins);
+        let mut grads = if want_grad {
+            Vec::with_capacity(n_bins)
+        } else {
+            Vec::new()
+        };
+        for b in 0..n_bins {
+            let pb = raw_i[b] * inv_tot;
+            probs.push(pb);
+            if want_grad {
+                let mut dpb = vec![0.0_f64; n_params];
+                if compute_grad {
+                    let row = &raw_g[b * n_active..(b + 1) * n_active];
+                    for (slot, &idx) in active.iter().enumerate() {
+                        dpb[idx] = (row[slot] - pb * total_g[slot]) * inv_tot;
+                    }
+                }
+                grads.push(dpb);
+            }
+        }
+        Ok((probs, grads))
     }
 
     pub fn collect_params(&self, out: &mut Vec<usize>) {
@@ -1522,17 +1865,27 @@ impl AddPdf {
                 if n <= 1 {
                     return;
                 }
-                let mut f_vals = Vec::with_capacity(n - 1);
-                let mut pref = Vec::with_capacity(n - 1);
+                let nm1 = n - 1;
+                let mut f_stack = [0.0_f64; 16];
+                let mut p_stack = [0.0_f64; 16];
+                let mut f_heap;
+                let mut p_heap;
+                let (f_vals, pref): (&mut [f64], &mut [f64]) = if nm1 <= f_stack.len() {
+                    (&mut f_stack[..nm1], &mut p_stack[..nm1])
+                } else {
+                    f_heap = vec![0.0_f64; nm1];
+                    p_heap = vec![0.0_f64; nm1];
+                    (&mut f_heap, &mut p_heap)
+                };
                 let mut rem = 1.0_f64;
-                for c in &self.coeffs {
+                for (k, c) in self.coeffs.iter().enumerate() {
                     let fk = c.eval_at(cond_x, params);
-                    f_vals.push(fk);
-                    pref.push(rem);
+                    f_vals[k] = fk;
+                    pref[k] = rem;
                     rem *= 1.0 - fk;
                 }
                 let mut r_next = comp_vals[n - 1];
-                for k in (0..(n - 1)).rev() {
+                for k in (0..nm1).rev() {
                     let df = pref[k] * (comp_vals[k] - r_next);
                     self.coeffs[k].accum_grad_at(cond_x, params, df, grad_out);
                     r_next = f_vals[k] * comp_vals[k] + (1.0 - f_vals[k]) * r_next;
@@ -1697,21 +2050,34 @@ impl AddPdf {
         let (weights, total_yield) = self.component_weights(x, params)?;
         let n = self.pdfs.len();
         let want_grad = !grad_out.is_empty();
-        let mut comp_p = vec![0.0_f64; n];
-        let mut total = 0.0_f64;
-        let mut scratch = if want_grad {
-            vec![0.0_f64; grad_out.len()]
+        let mut comp_stack = [0.0_f64; 16];
+        let mut comp_heap;
+        let comp_p: &mut [f64] = if n <= comp_stack.len() {
+            &mut comp_stack[..n]
         } else {
-            Vec::new()
+            comp_heap = vec![0.0_f64; n];
+            &mut comp_heap
+        };
+        let mut total = 0.0_f64;
+        let ng = grad_out.len();
+        let mut scratch_stack = [0.0_f64; 32];
+        let mut scratch_heap;
+        let scratch: &mut [f64] = if !want_grad {
+            &mut []
+        } else if ng <= scratch_stack.len() {
+            &mut scratch_stack[..ng]
+        } else {
+            scratch_heap = vec![0.0_f64; ng];
+            &mut scratch_heap
         };
         for k in 0..n {
             let wk = weights[k];
             if want_grad {
                 scratch.fill(0.0);
-                let pk = self.pdfs[k].eval_norm_and_grad(x, domain, params, &mut scratch)?;
+                let pk = self.pdfs[k].eval_norm_and_grad(x, domain, params, scratch)?;
                 comp_p[k] = pk;
                 total += wk * pk;
-                for (g, &s) in grad_out.iter_mut().zip(&scratch) {
+                for (g, &s) in grad_out.iter_mut().zip(scratch.iter()) {
                     *g += wk * s;
                 }
             } else {
@@ -1721,13 +2087,13 @@ impl AddPdf {
             }
         }
         if want_grad {
-            self.accum_coeff_grads(x, params, &comp_p, total, total_yield, grad_out);
+            self.accum_coeff_grads(x, params, comp_p, total, total_yield, grad_out);
         }
         Ok(total)
     }
 
     /// Fast batch log-likelihood $\sum_e w_e \ln\bigl(\sum_k w_k p_k(x_e)\bigr)$ and exact gradient,
-    /// computing component normalizations $Z_k$ and $\nabla Z_k$ ONCE outside the event loop!
+    /// delegating to [`super::PreparedPdf`] (`PDF-07`, `PDF-17`, `PDF-18`).
     pub fn eval_log_norm_batch(
         &self,
         columns: &[&[f64]],
@@ -1736,143 +2102,12 @@ impl AddPdf {
         weights: Option<&[f64]>,
         grad_out: &mut [f64],
     ) -> Result<f64, String> {
-        let n_comp = self.pdfs.len();
-        let (comp_w, total_yield) = self.component_weights(&[], params)?;
         let n_events = super::validate_batch_columns(columns, weights)?;
+        let prep = super::PreparedPdf::prepare_add(self, domain, params, !grad_out.is_empty())?;
         if n_events == 0 {
             return Ok(0.0);
         }
-
-        // Check if all children have constant domain-independent normalization so we can cache Z_k once.
-        let all_cacheable = self
-            .pdfs
-            .iter()
-            .all(|p| p.has_constant_norm(domain.len()));
-
-        let want_grad = !grad_out.is_empty();
-        let n_grad = grad_out.len();
-
-        if all_cacheable {
-            let mut z_vals = Vec::with_capacity(n_comp);
-            let mut z_grads: Vec<Vec<f64>> = Vec::with_capacity(n_comp);
-            for k in 0..n_comp {
-                let mut zg = if want_grad {
-                    vec![0.0_f64; n_grad]
-                } else {
-                    Vec::new()
-                };
-                let zk = self.pdfs[k].integral_and_grad(domain, params, &mut zg)?;
-                if !zk.is_finite() || zk <= 0.0 {
-                    return Err(format!(
-                        "AddPdf component {k} has non-positive integral {zk}"
-                    ));
-                }
-                z_vals.push(zk);
-                z_grads.push(zg);
-            }
-
-            let mut total_ll = 0.0_f64;
-            let mut sum_w = 0.0_f64;
-            let mut sum_s = vec![0.0_f64; n_comp]; // S_k = sum_e w_e * p_k(x_e) / p(x_e)
-            let mut sum_resp = vec![0.0_f64; n_comp]; // R_k = sum_e w_e * w_k * p_k(x_e) / p(x_e)
-            let mut comp_pk = vec![0.0_f64; n_comp];
-            let mut x_buf = vec![0.0_f64; columns.len()];
-            let mut g_scratch = if want_grad {
-                vec![0.0_f64; n_grad]
-            } else {
-                Vec::new()
-            };
-
-            for e in 0..n_events {
-                let we = weights.map_or(1.0, |w| w[e]);
-                for (c, col) in columns.iter().enumerate() {
-                    x_buf[c] = col[e];
-                }
-                let mut p_mix = 0.0_f64;
-                for k in 0..n_comp {
-                    let gk = self.pdfs[k].eval_unnorm_and_grad(&x_buf, params, &mut []);
-                    let pk = gk / z_vals[k];
-                    comp_pk[k] = pk;
-                    p_mix += comp_w[k] * pk;
-                }
-                if !p_mix.is_finite() || p_mix <= 0.0 {
-                    return Err(format!(
-                        "non-positive normalized AddPdf value {p_mix} at event {e}"
-                    ));
-                }
-                total_ll += we * p_mix.ln();
-                sum_w += we;
-
-                if want_grad {
-                    let inv_p = we / p_mix;
-                    for k in 0..n_comp {
-                        let sk_e = inv_p * comp_pk[k];
-                        sum_s[k] += sk_e;
-                        let r_ek = comp_w[k] * sk_e;
-                        sum_resp[k] += r_ek;
-                        if r_ek != 0.0 {
-                            g_scratch.fill(0.0);
-                            let _ = self.pdfs[k].eval_unnorm_and_grad(&x_buf, params, &mut g_scratch);
-                            let factor = inv_p * comp_w[k] / z_vals[k];
-                            for (dst, &src) in grad_out.iter_mut().zip(&g_scratch) {
-                                *dst += factor * src;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if want_grad {
-                // Subtract -R_k * (grad Z_k / Z_k) once outside the event loop!
-                for k in 0..n_comp {
-                    let factor = sum_resp[k] / z_vals[k];
-                    for (dst, &zg) in grad_out.iter_mut().zip(&z_grads[k]) {
-                        *dst -= factor * zg;
-                    }
-                }
-                // Exact weight / fraction / yield gradient once outside the event loop!
-                self.accum_coeff_grads(&[], params, &sum_s, sum_w, total_yield, grad_out);
-            }
-            return Ok(total_ll);
-        }
-
-        // General nested-combinator fallback: uses exact eval_norm_and_grad per component.
-        let mut total_ll = 0.0_f64;
-        let mut x_buf = vec![0.0_f64; columns.len()];
-        let mut g_scratch = if want_grad {
-            vec![0.0_f64; n_grad]
-        } else {
-            Vec::new()
-        };
-        for e in 0..n_events {
-            let we = weights.map_or(1.0, |w| w[e]);
-            for (c, col) in columns.iter().enumerate() {
-                x_buf[c] = col[e];
-            }
-            if want_grad {
-                g_scratch.fill(0.0);
-                let p = self.eval_norm_and_grad(&x_buf, domain, params, &mut g_scratch)?;
-                if !p.is_finite() || p <= 0.0 {
-                    return Err(format!(
-                        "non-positive normalized AddPdf value {p} at event {e}"
-                    ));
-                }
-                total_ll += we * p.ln();
-                let factor = we / p;
-                for (dst, &src) in grad_out.iter_mut().zip(&g_scratch) {
-                    *dst += factor * src;
-                }
-            } else {
-                let p = self.eval_norm_and_grad(&x_buf, domain, params, &mut [])?;
-                if !p.is_finite() || p <= 0.0 {
-                    return Err(format!(
-                        "non-positive normalized AddPdf value {p} at event {e}"
-                    ));
-                }
-                total_ll += we * p.ln();
-            }
-        }
-        Ok(total_ll)
+        prep.eval_log_norm_batch(columns, weights, grad_out)
     }
 
     /// Exact normalized bin probabilities $P_b = \sum_k w_k P_{k,b}$ and Jacobians.
@@ -2033,12 +2268,12 @@ pub struct ProdPdf {
 }
 
 /// Connected component of [`ProdFactor`]s sharing normalized observable indices.
-struct ProdFactorGroup {
-    factor_indices: Vec<usize>,
+pub(crate) struct ProdFactorGroup {
+    pub(crate) factor_indices: Vec<usize>,
     /// Sorted, deduplicated union of normalized observable indices for this group.
-    norm_obs: Vec<usize>,
+    pub(crate) norm_obs: Vec<usize>,
     /// Whether any factor in this group depends on an observable outside `norm_obs`.
-    depends_on_other_obs: bool,
+    pub(crate) depends_on_other_obs: bool,
 }
 
 impl ProdPdf {
@@ -2136,7 +2371,7 @@ impl ProdPdf {
 
     /// Returns true if ALL factors (both unconditional and conditional) have pairwise-disjoint
     /// normalized observable sets.
-    fn normalized_obs_disjoint(&self) -> bool {
+    pub(crate) fn normalized_obs_disjoint(&self) -> bool {
         let mut seen = Vec::new();
         for f in &self.factors {
             for o in Self::factor_norm_obs(f) {
@@ -2151,7 +2386,7 @@ impl ProdPdf {
 
     /// Partition `self.factors` into connected components sharing normalized observables,
     /// validating that cross-group conditional dependencies are acyclic.
-    fn factor_groups(&self) -> Result<Vec<ProdFactorGroup>, String> {
+    pub(crate) fn factor_groups(&self) -> Result<Vec<ProdFactorGroup>, String> {
         let n = self.factors.len();
         let norm_sets: Vec<Vec<usize>> = self.factors.iter().map(Self::factor_norm_obs).collect();
         let all_sets: Vec<Vec<usize>> = self.factors.iter().map(|f| f.pdf.observables()).collect();
@@ -2255,7 +2490,7 @@ impl ProdPdf {
 
     /// Evaluate the unnormalized product of factors in an overlapping group `g` (using component-normalized
     /// evaluation for nested composite factors like `AddPdf` so RooFit mixture weights are respected).
-    fn eval_group_unnorm_and_grad(
+    pub(crate) fn eval_group_unnorm_and_grad(
         &self,
         g: &ProdFactorGroup,
         x: &[f64],
@@ -2330,7 +2565,7 @@ impl ProdPdf {
     /// Numerically integrate an overlapping 1D factor group `g` over its shared normalized
     /// observable `oi`, holding any conditioning observables in `cond_x` fixed, using graded
     /// recursive feature breakpoints and purely relative adaptive GK15 quadrature.
-    fn integrate_group_1d(
+    pub(crate) fn integrate_group_1d(
         &self,
         g: &ProdFactorGroup,
         oi: usize,
@@ -2618,7 +2853,8 @@ impl ProdPdf {
         }
     }
 
-    /// Fast batch log-likelihood evaluation for `ProdPdf`.
+    /// Fast batch log-likelihood evaluation for `ProdPdf` delegating to [`super::PreparedPdf`]
+    /// (`PDF-07`, `PDF-17`).
     pub fn eval_log_norm_batch(
         &self,
         columns: &[&[f64]],
@@ -2628,274 +2864,11 @@ impl ProdPdf {
         grad_out: &mut [f64],
     ) -> Result<f64, String> {
         let n_events = super::validate_batch_columns(columns, weights)?;
+        let prep = super::PreparedPdf::prepare_prod(self, domain, params, !grad_out.is_empty())?;
         if n_events == 0 || self.factors.is_empty() {
             return Ok(0.0);
         }
-        let want_grad = !grad_out.is_empty();
-        if self.normalized_obs_disjoint() {
-            let mut total_ll = 0.0_f64;
-            let mut x_buf = vec![0.0_f64; columns.len()];
-            let mut g_scratch = if want_grad {
-                vec![0.0_f64; grad_out.len()]
-            } else {
-                Vec::new()
-            };
-            for f in &self.factors {
-                match &f.conditional_obs {
-                    None => {
-                        total_ll += f
-                            .pdf
-                            .eval_log_norm_batch(columns, domain, params, weights, grad_out)?;
-                    }
-                    Some(cobs) => {
-                        for e in 0..n_events {
-                            let we = weights.map_or(1.0, |w| w[e]);
-                            for (c, col) in columns.iter().enumerate() {
-                                x_buf[c] = col[e];
-                            }
-                            if want_grad {
-                                g_scratch.fill(0.0);
-                                let p = f.pdf.eval_norm_conditional_and_grad(
-                                    &x_buf,
-                                    cobs,
-                                    domain,
-                                    params,
-                                    &mut g_scratch,
-                                )?;
-                                if !p.is_finite() || p <= 0.0 {
-                                    return Err(format!(
-                                        "non-positive conditional ProdPdf factor {p} at event {e}"
-                                    ));
-                                }
-                                total_ll += we * p.ln();
-                                let fac = we / p;
-                                for (dst, &src) in grad_out.iter_mut().zip(&g_scratch) {
-                                    *dst += fac * src;
-                                }
-                            } else {
-                                let p = f.pdf.eval_norm_conditional_and_grad(
-                                    &x_buf,
-                                    cobs,
-                                    domain,
-                                    params,
-                                    &mut [],
-                                )?;
-                                if !p.is_finite() || p <= 0.0 {
-                                    return Err(format!(
-                                        "non-positive conditional ProdPdf factor {p} at event {e}"
-                                    ));
-                                }
-                                total_ll += we * p.ln();
-                            }
-                        }
-                    }
-                }
-            }
-            return Ok(total_ll);
-        }
-
-        // Connected-component batch log-likelihood: ln(prod_G p_G) = sum_G ln(p_G).
-        let groups = self.factor_groups()?;
-        let mut total_ll = 0.0_f64;
-        let mut x_buf = vec![0.0_f64; columns.len()];
-        let mut g_scratch = if want_grad {
-            vec![0.0_f64; grad_out.len()]
-        } else {
-            Vec::new()
-        };
-        let mut z_grad = if want_grad {
-            vec![0.0_f64; grad_out.len()]
-        } else {
-            Vec::new()
-        };
-
-        for g in &groups {
-            if g.factor_indices.len() == 1 {
-                let f = &self.factors[g.factor_indices[0]];
-                match &f.conditional_obs {
-                    None => {
-                        total_ll += f
-                            .pdf
-                            .eval_log_norm_batch(columns, domain, params, weights, grad_out)?;
-                    }
-                    Some(cobs) => {
-                        for e in 0..n_events {
-                            let we = weights.map_or(1.0, |w| w[e]);
-                            for (c, col) in columns.iter().enumerate() {
-                                x_buf[c] = col[e];
-                            }
-                            if want_grad {
-                                g_scratch.fill(0.0);
-                                let p = f.pdf.eval_norm_conditional_and_grad(
-                                    &x_buf,
-                                    cobs,
-                                    domain,
-                                    params,
-                                    &mut g_scratch,
-                                )?;
-                                if !p.is_finite() || p <= 0.0 {
-                                    return Err(format!(
-                                        "non-positive conditional ProdPdf factor {p} at event {e}"
-                                    ));
-                                }
-                                total_ll += we * p.ln();
-                                let fac = we / p;
-                                for (dst, &src) in grad_out.iter_mut().zip(&g_scratch) {
-                                    *dst += fac * src;
-                                }
-                            } else {
-                                let p = f.pdf.eval_norm_conditional_and_grad(
-                                    &x_buf,
-                                    cobs,
-                                    domain,
-                                    params,
-                                    &mut [],
-                                )?;
-                                if !p.is_finite() || p <= 0.0 {
-                                    return Err(format!(
-                                        "non-positive conditional ProdPdf factor {p} at event {e}"
-                                    ));
-                                }
-                                total_ll += we * p.ln();
-                            }
-                        }
-                    }
-                }
-            } else {
-                if g.norm_obs.len() != 1 {
-                    return Err(format!(
-                        "overlapping ProdPdf batch evaluation supports 1D shared normalized observable, got {} observables",
-                        g.norm_obs.len()
-                    ));
-                }
-                let oi = g.norm_obs[0];
-                if !g.depends_on_other_obs {
-                    // Purely unconditional 1D overlap: compute Z once outside the event loop.
-                    if want_grad {
-                        z_grad.fill(0.0);
-                    }
-                    let z = self.integrate_group_1d(g, oi, &[], domain, params, &mut z_grad)?;
-                    if !z.is_finite() || z <= 0.0 {
-                        return Err(format!("overlapping ProdPdf group has non-positive integral {z}"));
-                    }
-                    let ln_z = z.ln();
-                    let mut sum_w = 0.0_f64;
-                    for e in 0..n_events {
-                        let we = weights.map_or(1.0, |w| w[e]);
-                        for (c, col) in columns.iter().enumerate() {
-                            x_buf[c] = col[e];
-                        }
-                        if want_grad {
-                            g_scratch.fill(0.0);
-                            let val = self.eval_group_unnorm_and_grad(
-                                g,
-                                &x_buf,
-                                domain,
-                                params,
-                                &mut g_scratch,
-                            )?;
-                            if !val.is_finite() || val <= 0.0 {
-                                return Err(format!(
-                                    "non-positive overlapping ProdPdf value {val} at event {e}"
-                                ));
-                            }
-                            total_ll += we * (val.ln() - ln_z);
-                            sum_w += we;
-                            let fac = we / val;
-                            for (dst, &src) in grad_out.iter_mut().zip(&g_scratch) {
-                                *dst += fac * src;
-                            }
-                        } else {
-                            let val = self.eval_group_unnorm_and_grad(
-                                g,
-                                &x_buf,
-                                domain,
-                                params,
-                                &mut [],
-                            )?;
-                            if !val.is_finite() || val <= 0.0 {
-                                return Err(format!(
-                                    "non-positive overlapping ProdPdf value {val} at event {e}"
-                                ));
-                            }
-                            total_ll += we * (val.ln() - ln_z);
-                        }
-                    }
-                    if want_grad {
-                        let fac = sum_w / z;
-                        for (dst, &zg) in grad_out.iter_mut().zip(&z_grad) {
-                            *dst -= fac * zg;
-                        }
-                    }
-                } else {
-                    // Overlapping conditional + unconditional group: integrate over `oi` per event
-                    // at that event's fixed conditioning observable value(s).
-                    for e in 0..n_events {
-                        let we = weights.map_or(1.0, |w| w[e]);
-                        for (c, col) in columns.iter().enumerate() {
-                            x_buf[c] = col[e];
-                        }
-                        if want_grad {
-                            g_scratch.fill(0.0);
-                            z_grad.fill(0.0);
-                            let val = self.eval_group_unnorm_and_grad(
-                                g,
-                                &x_buf,
-                                domain,
-                                params,
-                                &mut g_scratch,
-                            )?;
-                            let z = self.integrate_group_1d(
-                                g,
-                                oi,
-                                &x_buf,
-                                domain,
-                                params,
-                                &mut z_grad,
-                            )?;
-                            if !z.is_finite() || z <= 0.0 {
-                                return Err(format!(
-                                    "overlapping conditional ProdPdf group has non-positive integral {z} at event {e}"
-                                ));
-                            }
-                            if !val.is_finite() || val <= 0.0 {
-                                return Err(format!(
-                                    "non-positive overlapping conditional ProdPdf value {val} at event {e}"
-                                ));
-                            }
-                            total_ll += we * (val.ln() - z.ln());
-                            let fac_v = we / val;
-                            let fac_z = we / z;
-                            for i in 0..grad_out.len() {
-                                grad_out[i] += fac_v * g_scratch[i] - fac_z * z_grad[i];
-                            }
-                        } else {
-                            let val = self.eval_group_unnorm_and_grad(
-                                g,
-                                &x_buf,
-                                domain,
-                                params,
-                                &mut [],
-                            )?;
-                            let z =
-                                self.integrate_group_1d(g, oi, &x_buf, domain, params, &mut [])?;
-                            if !z.is_finite() || z <= 0.0 {
-                                return Err(format!(
-                                    "overlapping conditional ProdPdf group has non-positive integral {z} at event {e}"
-                                ));
-                            }
-                            if !val.is_finite() || val <= 0.0 {
-                                return Err(format!(
-                                    "non-positive overlapping conditional ProdPdf value {val} at event {e}"
-                                ));
-                            }
-                            total_ll += we * (val.ln() - z.ln());
-                        }
-                    }
-                }
-            }
-        }
-        Ok(total_ll)
+        prep.eval_log_norm_batch(columns, weights, grad_out)
     }
 
     /// Sample from `ProdPdf` (factorized, conditional in dependency order, or 1D overlapping).
@@ -3257,8 +3230,7 @@ impl ParametricShapeBinPdf {
         Ok(p)
     }
 
-    /// Fast batch evaluation: computes all $B$ bin probabilities & Jacobians ONCE, then accumulates
-    /// bin counts $N_b$ in a single $O(N_{\text{events}} \log B)$ pass.
+    /// Fast batch evaluation delegating to [`super::PreparedPdf`] (`PDF-15`, `PDF-17`).
     pub fn eval_log_norm_batch(
         &self,
         columns: &[&[f64]],
@@ -3267,62 +3239,17 @@ impl ParametricShapeBinPdf {
         weights: Option<&[f64]>,
         grad_out: &mut [f64],
     ) -> Result<f64, String> {
-        let oi = self.validate()?;
         let n_events = super::validate_batch_columns(columns, weights)?;
+        let prep = super::PreparedPdf::prepare_parametric_shape_bin(
+            self,
+            domain,
+            params,
+            !grad_out.is_empty(),
+        )?;
         if n_events == 0 {
             return Ok(0.0);
         }
-        let (lo, hi) = domain_1d(domain, oi)?;
-        let nb = self.bin_edges.len() - 1;
-        let full = (lo - self.bin_edges[0]).abs() <= 1e-12
-            && (hi - self.bin_edges[nb]).abs() <= 1e-12;
-        if !full {
-            return Err(
-                "ParametricShapeBinPdf batch evaluation requires domain matching [bin_edges[0], bin_edges[last]]"
-                    .into(),
-            );
-        }
-        let col = columns.get(oi).ok_or_else(|| {
-            format!(
-                "observable {oi} out of bounds for columns of length {}",
-                columns.len()
-            )
-        })?;
-        let (probs, grads) = self.bin_probs_and_grad(params)?;
-        let mut counts = vec![0.0_f64; nb];
-        let mut total_ll = 0.0_f64;
-        for (e, &xv) in col.iter().enumerate() {
-            let we = weights.map_or(1.0, |w| w[e]);
-            if !xv.is_finite() || xv < self.bin_edges[0] || xv > self.bin_edges[nb] {
-                return Err(format!(
-                    "event {e} value {xv} outside ParametricShapeBinPdf range [{}, {}]",
-                    self.bin_edges[0], self.bin_edges[nb]
-                ));
-            }
-            let idx = self.bin_edges.partition_point(|&edge| edge <= xv);
-            let b = if idx == 0 { 0 } else { (idx - 1).min(nb - 1) };
-            let pb = probs[b];
-            let width = self.bin_edges[b + 1] - self.bin_edges[b];
-            if !pb.is_finite() || pb <= 0.0 {
-                return Err(format!(
-                    "non-positive ParametricShapeBinPdf probability {pb} in bin {b}"
-                ));
-            }
-            total_ll += we * (pb / width).ln();
-            counts[b] += we;
-        }
-        if !grad_out.is_empty() {
-            for b in 0..nb {
-                let nb_cnt = counts[b];
-                if nb_cnt != 0.0 {
-                    let fac = nb_cnt / probs[b];
-                    for (dst, &src) in grad_out.iter_mut().zip(&grads[b]) {
-                        *dst += fac * src;
-                    }
-                }
-            }
-        }
-        Ok(total_ll)
+        prep.eval_log_norm_batch(columns, weights, grad_out)
     }
 
     /// Exact sampling: draw bin $b$ from $p_b(\theta)$ and draw uniform $x \in [e_b, e_{b+1}]$.

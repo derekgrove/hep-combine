@@ -8,6 +8,7 @@
 //! covariances, Asimov & frequentist toy generation, and full `Significance`, `AsymptoticLimits`, 1D profile
 //! scans, and 1D/2D/N-D `MultiDim` grid + singles interval drivers.
 
+use std::cell::RefCell;
 use std::time::Instant;
 
 use nalgebra::{DMatrix, DVector};
@@ -20,7 +21,7 @@ use crate::model::{Constraint, FormulaConstraint, Model};
 use crate::multidim::{chi2_pvalue, DELTA_NLL_1SIGMA, DELTA_NLL_95_1D};
 use crate::pdfs::combinators::dedup_features;
 use crate::pdfs::special::graded_mesh_edges_params;
-use crate::pdfs::{ParamRef, Pdf};
+use crate::pdfs::{ParamRef, Pdf, PreparedPdf, PreparedScratch};
 use crate::pyfmt::g;
 use crate::roots::brentq;
 use crate::stats::{Limits, LimitsOptions, Significance, SignificanceOptions};
@@ -442,51 +443,29 @@ impl ParametricChannel {
             }
         }
 
-        let eval_event = |e: usize| -> Result<Option<(f64, Vec<f64>)>, String> {
+        let eval_event = |x_ev: &mut [f64],
+                          scratch: &mut PreparedScratch,
+                          e: usize|
+         -> Result<Option<(f64, Vec<f64>)>, String> {
             let we = data.weights.as_ref().map_or(1.0, |ws| ws[e]);
-            let mut x_ev = vec![0.0_f64; data.columns.len()];
             for (d, col) in data.columns.iter().enumerate() {
                 x_ev[d] = col[e];
             }
-            if !event_in_domain(&x_ev, domain) {
+            if !event_in_domain(x_ev, domain) {
                 return Ok(None);
             }
             let mut f_e = 0.0_f64;
             let mut grad_f = vec![0.0_f64; n_params];
-            let mut scratch = vec![0.0_f64; n_params];
 
             for (c, comp) in components.iter().enumerate() {
                 let nu = prep.yields[c];
-                if prep.cacheable[c] {
-                    let z = prep.z_vals[c];
-                    scratch.fill(0.0);
-                    let g_val = comp.pdf.eval_unnorm_and_grad(&x_ev, params, &mut scratch);
-                    let p_c = g_val / z;
-                    f_e += nu * p_c;
-                    comp.yield_ref.accum_grad_at(&[], params, p_c, &mut grad_f);
-                    if nu != 0.0 {
-                        let nu_over_z = nu / z;
-                        let nu_p_over_z = nu * p_c / z;
-                        for &idx in &prep.active_params[c] {
-                            if idx < n_params {
-                                grad_f[idx] +=
-                                    nu_over_z * scratch[idx] - nu_p_over_z * prep.z_grads[c][idx];
-                            }
-                        }
-                    }
+                let p_c = if nu != 0.0 {
+                    prep.pdfs[c].eval_scaled_and_accum_grad(x_ev, nu, scratch, &mut grad_f)?
                 } else {
-                    scratch.fill(0.0);
-                    let p_c = comp
-                        .pdf
-                        .eval_norm_and_grad(&x_ev, domain, params, &mut scratch)?;
-                    f_e += nu * p_c;
-                    comp.yield_ref.accum_grad_at(&[], params, p_c, &mut grad_f);
-                    if nu != 0.0 {
-                        for j in 0..n_params {
-                            grad_f[j] += nu * scratch[j];
-                        }
-                    }
-                }
+                    prep.pdfs[c].eval(x_ev, scratch)?
+                };
+                f_e += nu * p_c;
+                comp.yield_ref.accum_grad_at(&[], params, p_c, &mut grad_f);
             }
             if !f_e.is_finite() || f_e <= 0.0 {
                 return Err(format!(
@@ -507,10 +486,21 @@ impl ParametricChannel {
         };
 
         type EventGradOpt = Option<(f64, Vec<f64>)>;
+        let n_obs = data.columns.len();
         let raw: Result<Vec<EventGradOpt>, String> = if n_events >= PARALLEL_EVENT_THRESHOLD {
-            (0..n_events).into_par_iter().map(eval_event).collect()
+            (0..n_events)
+                .into_par_iter()
+                .map_init(
+                    || (vec![0.0_f64; n_obs], PreparedScratch::new(n_params)),
+                    |(x_ev, scratch), e| eval_event(x_ev, scratch, e),
+                )
+                .collect()
         } else {
-            (0..n_events).map(eval_event).collect()
+            let mut x_ev = vec![0.0_f64; n_obs];
+            let mut scratch = PreparedScratch::new(n_params);
+            (0..n_events)
+                .map(|e| eval_event(&mut x_ev, &mut scratch, e))
+                .collect()
         };
         Ok(raw?.into_iter().flatten().collect())
     }
@@ -1625,37 +1615,26 @@ fn pdf_has_constant_norm(pdf: &Pdf, domain_len: usize) -> bool {
     pdf.has_constant_norm(domain_len)
 }
 
-fn param_ref_uses_obs(r: &ParamRef) -> bool {
-    let mut obs = Vec::new();
-    r.collect_obs(&mut obs);
-    !obs.is_empty()
-}
-
-struct PreparedUnbinned {
+struct PreparedUnbinned<'a> {
     yields: Vec<f64>,
     n_tot: f64,
-    cacheable: Vec<bool>,
-    z_vals: Vec<f64>,
-    z_grads: Vec<Vec<f64>>,
-    active_params: Vec<Vec<usize>>,
+    pdfs: Vec<PreparedPdf<'a>>,
+    shape_active: Vec<usize>,
 }
 
-/// Precompute per-component yields, normalization integrals $Z_c(\theta)$, and $\nabla_\theta Z_c(\theta)$
-/// ONCE outside the event loop.
-fn prepare_unbinned_components(
-    components: &[ParamComponent],
-    domain: &[(f64, f64)],
-    params: &[f64],
+/// Precompute per-component yields and [`PreparedPdf`] evaluators ONCE per parameter point
+/// outside the event loop (`PDF-07`, `PDF-15`, `PDF-17`, `PDF-18`).
+fn prepare_unbinned_components<'a>(
+    components: &'a [ParamComponent],
+    domain: &'a [(f64, f64)],
+    params: &'a [f64],
     want_grad: bool,
-) -> Result<PreparedUnbinned, String> {
+) -> Result<PreparedUnbinned<'a>, String> {
     let n_comp = components.len();
-    let n_params = params.len();
     let mut yields = Vec::with_capacity(n_comp);
     let mut n_tot = 0.0_f64;
-    let mut cacheable = Vec::with_capacity(n_comp);
-    let mut z_vals = Vec::with_capacity(n_comp);
-    let mut z_grads = Vec::with_capacity(n_comp);
-    let mut active_params = Vec::with_capacity(n_comp);
+    let mut pdfs = Vec::with_capacity(n_comp);
+    let mut shape_active = Vec::new();
 
     for comp in components {
         let nu = comp.yield_ref.eval(params);
@@ -1665,41 +1644,23 @@ fn prepare_unbinned_components(
         yields.push(nu);
         n_tot += nu;
 
-        let is_cacheable = pdf_has_constant_norm(&comp.pdf, domain.len());
-        cacheable.push(is_cacheable);
-        if is_cacheable {
-            let mut zg = if want_grad {
-                vec![0.0_f64; n_params]
-            } else {
-                Vec::new()
-            };
-            let z = comp.pdf.integral_and_grad(domain, params, &mut zg)?;
-            if !z.is_finite() || z <= 0.0 {
-                return Err(format!(
-                    "component '{}' has non-positive normalization integral {z}",
-                    comp.name
-                ));
-            }
-            z_vals.push(z);
-            z_grads.push(zg);
-        } else {
-            z_vals.push(1.0);
-            z_grads.push(Vec::new());
-        }
+        let prep_pdf = comp.pdf.prepare(domain, params, want_grad)?;
         if want_grad {
-            active_params.push(comp.pdf.active_params());
-        } else {
-            active_params.push(Vec::new());
+            shape_active.extend_from_slice(prep_pdf.active_params());
         }
+        pdfs.push(prep_pdf);
+    }
+
+    if want_grad {
+        shape_active.sort_unstable();
+        shape_active.dedup();
     }
 
     Ok(PreparedUnbinned {
         yields,
         n_tot,
-        cacheable,
-        z_vals,
-        z_grads,
-        active_params,
+        pdfs,
+        shape_active,
     })
 }
 
@@ -1715,16 +1676,14 @@ struct ChunkAccum {
 #[allow(clippy::too_many_arguments)]
 fn eval_unbinned_chunk(
     range: std::ops::Range<usize>,
-    components: &[ParamComponent],
     domain: &[(f64, f64)],
     data: &UnbinnedDataset,
-    params: &[f64],
-    prep: &PreparedUnbinned,
+    n_params: usize,
+    prep: &PreparedUnbinned<'_>,
     want_grad: bool,
     weight_squared: bool,
 ) -> Result<ChunkAccum, String> {
-    let n_comp = components.len();
-    let n_params = params.len();
+    let n_comp = prep.pdfs.len();
     let n_obs = data.columns.len();
 
     let mut sum_ll = 0.0_f64;
@@ -1740,11 +1699,13 @@ fn eval_unbinned_chunk(
 
     let mut x_ev = vec![0.0_f64; n_obs];
     let mut comp_p = vec![0.0_f64; n_comp];
-    let mut g_scratch = if want_grad {
+    let mut scratch = PreparedScratch::new(n_params);
+    let mut ev_grad = if want_grad && !prep.shape_active.is_empty() {
         vec![0.0_f64; n_params]
     } else {
         Vec::new()
     };
+    let has_shape_grad = want_grad && !prep.shape_active.is_empty();
 
     for e in range {
         for (d, col) in data.columns.iter().enumerate() {
@@ -1759,61 +1720,53 @@ fn eval_unbinned_chunk(
         let we = if weight_squared { w_raw * w_raw } else { w_raw };
 
         let mut f_e = 0.0_f64;
-        for c in 0..n_comp {
-            let p_c = if prep.cacheable[c] {
-                components[c].pdf.eval_unnorm(&x_ev, params) / prep.z_vals[c]
-            } else {
-                components[c].pdf.eval_norm(&x_ev, domain, params)?
-            };
-            comp_p[c] = p_c;
-            f_e += prep.yields[c] * p_c;
-        }
-        if !f_e.is_finite() || f_e <= 0.0 {
-            return Err(format!("non-positive unbinned mixture density {f_e} at event {e}"));
-        }
-
-        sum_ll += we * f_e.ln();
-        sum_w += we;
-        sum_w_raw += w_raw;
-        sum_w2_raw += w_raw * w_raw;
-
-        if want_grad && we != 0.0 {
-            let inv_f = we / f_e;
-            for c in 0..n_comp {
-                sum_s[c] += inv_f * comp_p[c];
+        if has_shape_grad && we != 0.0 {
+            for &idx in &prep.shape_active {
+                ev_grad[idx] = 0.0;
+            }
+            for (c, cp) in comp_p.iter_mut().enumerate() {
                 let nu = prep.yields[c];
-                if nu == 0.0 || prep.active_params[c].is_empty() {
-                    continue;
-                }
-                if prep.cacheable[c] {
-                    for &idx in &prep.active_params[c] {
-                        if idx < n_params {
-                            g_scratch[idx] = 0.0;
-                        }
-                    }
-                    let _ = components[c]
-                        .pdf
-                        .eval_unnorm_and_grad(&x_ev, params, &mut g_scratch);
-                    let fac = inv_f * nu / prep.z_vals[c];
-                    for &idx in &prep.active_params[c] {
-                        if idx < n_params {
-                            grad_data[idx] -= fac * g_scratch[idx];
-                        }
-                    }
+                let p_c = if nu != 0.0 {
+                    prep.pdfs[c].eval_scaled_and_accum_grad(&x_ev, nu, &mut scratch, &mut ev_grad)?
                 } else {
-                    g_scratch.fill(0.0);
-                    let _ = components[c].pdf.eval_norm_and_grad(
-                        &x_ev,
-                        domain,
-                        params,
-                        &mut g_scratch,
-                    )?;
-                    let fac = inv_f * nu;
-                    for &idx in &prep.active_params[c] {
-                        if idx < n_params {
-                            grad_data[idx] -= fac * g_scratch[idx];
-                        }
-                    }
+                    prep.pdfs[c].eval(&x_ev, &mut scratch)?
+                };
+                *cp = p_c;
+                f_e += nu * p_c;
+            }
+            if !f_e.is_finite() || f_e <= 0.0 {
+                return Err(format!("non-positive unbinned mixture density {f_e} at event {e}"));
+            }
+            sum_ll += we * f_e.ln();
+            sum_w += we;
+            sum_w_raw += w_raw;
+            sum_w2_raw += w_raw * w_raw;
+
+            let inv_f = we / f_e;
+            for (s, &cp) in sum_s.iter_mut().zip(&comp_p) {
+                *s += inv_f * cp;
+            }
+            for &idx in &prep.shape_active {
+                grad_data[idx] -= inv_f * ev_grad[idx];
+            }
+        } else {
+            for (c, cp) in comp_p.iter_mut().enumerate() {
+                let p_c = prep.pdfs[c].eval(&x_ev, &mut scratch)?;
+                *cp = p_c;
+                f_e += prep.yields[c] * p_c;
+            }
+            if !f_e.is_finite() || f_e <= 0.0 {
+                return Err(format!("non-positive unbinned mixture density {f_e} at event {e}"));
+            }
+            sum_ll += we * f_e.ln();
+            sum_w += we;
+            sum_w_raw += w_raw;
+            sum_w2_raw += w_raw * w_raw;
+
+            if want_grad && we != 0.0 {
+                let inv_f = we / f_e;
+                for (s, &cp) in sum_s.iter_mut().zip(&comp_p) {
+                    *s += inv_f * cp;
                 }
             }
         }
@@ -1841,6 +1794,7 @@ fn eval_unbinned_channel(
     let want_grad = !grad_out.is_empty();
     let n_comp = components.len();
     let n_events = data.num_events();
+    let n_params = params.len();
     let prep = prepare_unbinned_components(components, domain, params, want_grad)?;
 
     if !extended && (!prep.n_tot.is_finite() || prep.n_tot <= 0.0) {
@@ -1867,10 +1821,9 @@ fn eval_unbinned_channel(
                 let end = (start + PARALLEL_CHUNK_SIZE).min(n_events);
                 eval_unbinned_chunk(
                     start..end,
-                    components,
                     domain,
                     data,
-                    params,
+                    n_params,
                     &prep,
                     want_grad,
                     weight_squared,
@@ -1902,10 +1855,9 @@ fn eval_unbinned_channel(
     } else {
         let ch = eval_unbinned_chunk(
             0..n_events,
-            components,
             domain,
             data,
-            params,
+            n_params,
             &prep,
             want_grad,
             weight_squared,
@@ -1937,20 +1889,8 @@ fn eval_unbinned_channel(
     };
 
     if want_grad {
-        // Add normalization derivative term +(nu_c * S_c / Z_c) * grad Z_c ONCE outside the event loop!
-        for (c, &sc) in sum_s.iter().enumerate() {
-            if prep.cacheable[c] {
-                let fac = prep.yields[c] * sc / prep.z_vals[c];
-                if fac != 0.0 {
-                    for &idx in &prep.active_params[c] {
-                        if let Some(slot) = grad_out.get_mut(idx) {
-                            *slot += fac * prep.z_grads[c][idx];
-                        }
-                    }
-                }
-            }
-        }
         // Accumulate yield parameter gradients ONCE outside the event loop!
+        // (Exact shape normalization derivatives -p * grad Z / Z are already included by PreparedPdf.)
         let yield_base = if extended {
             ext_scale
         } else {
@@ -1999,39 +1939,52 @@ fn poisson_deviance_and_pull(mu: f64, n: f64) -> Result<(f64, f64), String> {
     Ok((dev, pull))
 }
 
-fn eval_binned_parametric_channel(
+#[derive(Default)]
+struct BinnedEvalScratch {
+    mu: Vec<f64>,
+    dmu: Vec<f64>,
+}
+
+thread_local! {
+    static BINNED_EVAL_SCRATCH: RefCell<BinnedEvalScratch> = RefCell::new(BinnedEvalScratch::default());
+}
+
+fn eval_binned_parametric_channel_with_scratch(
     components: &[ParamComponent],
     bin_edges: &[f64],
     data: &BinnedParametricData,
     params: &[f64],
     grad_out: &mut [f64],
     weight_squared: bool,
+    scratch: &mut BinnedEvalScratch,
 ) -> Result<f64, String> {
     let want_grad = !grad_out.is_empty();
     let n_bins = data.counts.len();
     let n_params = params.len();
 
-    let mut mu = vec![0.0_f64; n_bins];
-    let mut dmu = if want_grad {
-        vec![vec![0.0_f64; n_params]; n_bins]
-    } else {
-        Vec::new()
-    };
+    scratch.mu.resize(n_bins, 0.0);
+    scratch.mu.fill(0.0);
+    if want_grad {
+        let flat_len = n_bins.saturating_mul(n_params);
+        scratch.dmu.resize(flat_len, 0.0);
+        scratch.dmu.fill(0.0);
+    }
 
     for comp in components {
         let nu = comp.yield_ref.eval(params);
         if !nu.is_finite() {
             return Err(format!("component '{}' has non-finite yield {nu}", comp.name));
         }
-        let (probs, grads) = comp.pdf.bin_integrals_and_grad(bin_edges, params)?;
+        let (probs, grads) = comp.pdf.bin_integrals_opt_grad(bin_edges, params, want_grad)?;
         for b in 0..n_bins {
             let pb = probs[b];
-            mu[b] += nu * pb;
+            scratch.mu[b] += nu * pb;
             if want_grad {
-                comp.yield_ref.accum_grad_at(&[], params, pb, &mut dmu[b]);
+                let row = &mut scratch.dmu[b * n_params..(b + 1) * n_params];
+                comp.yield_ref.accum_grad_at(&[], params, pb, row);
                 if nu != 0.0 {
-                    for j in 0..n_params {
-                        dmu[b][j] += nu * grads[b][j];
+                    for (dst, &g_bj) in row.iter_mut().zip(&grads[b]) {
+                        *dst += nu * g_bj;
                     }
                 }
             }
@@ -2041,7 +1994,7 @@ fn eval_binned_parametric_channel(
     let mut nll = 0.0_f64;
     for b in 0..n_bins {
         let n_b = data.counts[b];
-        let (dev, pull) = poisson_deviance_and_pull(mu[b], n_b)?;
+        let (dev, pull) = poisson_deviance_and_pull(scratch.mu[b], n_b)?;
         let bin_scale = if weight_squared {
             match &data.sumw2 {
                 Some(s2) if n_b > 0.0 => s2[b] / n_b,
@@ -2053,12 +2006,47 @@ fn eval_binned_parametric_channel(
         nll += bin_scale * dev;
         if want_grad && bin_scale != 0.0 {
             let fac = bin_scale * pull;
-            for j in 0..n_params {
-                grad_out[j] += fac * dmu[b][j];
+            let row = &scratch.dmu[b * n_params..(b + 1) * n_params];
+            for (dst, &d_bj) in grad_out.iter_mut().zip(row) {
+                *dst += fac * d_bj;
             }
         }
     }
     Ok(nll)
+}
+
+fn eval_binned_parametric_channel(
+    components: &[ParamComponent],
+    bin_edges: &[f64],
+    data: &BinnedParametricData,
+    params: &[f64],
+    grad_out: &mut [f64],
+    weight_squared: bool,
+) -> Result<f64, String> {
+    BINNED_EVAL_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            eval_binned_parametric_channel_with_scratch(
+                components,
+                bin_edges,
+                data,
+                params,
+                grad_out,
+                weight_squared,
+                &mut scratch,
+            )
+        } else {
+            let mut fallback = BinnedEvalScratch::default();
+            eval_binned_parametric_channel_with_scratch(
+                components,
+                bin_edges,
+                data,
+                params,
+                grad_out,
+                weight_squared,
+                &mut fallback,
+            )
+        }
+    })
 }
 
 fn extract_sub_params(params: &[f64], param_map: &[usize]) -> Result<Vec<f64>, String> {
@@ -2567,20 +2555,79 @@ pub fn fit_parametric_with(
     let mut h = DMatrix::zeros(n, n);
     let mut has_h = false;
     let mut steps = 0usize;
+    let mut skipped_hessian_clean = false;
 
-    if fg(&x).0.is_finite() {
+    let projected_grad_norm = |xv: &[f64], gv: &[f64], bnds: &[(f64, f64)]| -> f64 {
+        xv.iter()
+            .zip(gv)
+            .zip(bnds)
+            .map(|((&xi, &gi), &(lo, hi))| ((xi - gi).clamp(lo, hi) - xi).abs())
+            .fold(0.0_f64, f64::max)
+    };
+    let pg_tol = 1e-6_f64.min(opts.tolerance);
+
+    // Recover (f_cur, gr_cur) directly from L-BFGS-B without a redundant evaluation unless
+    // final clamping shifted x.
+    let clamped_shift = (0..n).any(|i| (x[i] - lbfgs_res.x[i] * lbfgs_scales[i]).abs() > 0.0);
+    let (mut f_cur, mut gr_cur) = if !clamped_shift && lbfgs_res.f.is_finite() {
+        let gr_unscaled: Vec<f64> = (0..n)
+            .map(|i| lbfgs_res.gradient[i] / lbfgs_scales[i])
+            .collect();
+        (lbfgs_res.f, gr_unscaled)
+    } else {
+        fg(&x)
+    };
+
+    let check_pg_clean = |xv: &[f64], gv: &[f64]| -> Option<f64> {
+        if !gv.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let pg_unscaled = projected_grad_norm(xv, gv, &bounds);
+        let pg_scaled = (0..n)
+            .map(|i| {
+                let ui = xv[i] / lbfgs_scales[i];
+                let gi = gv[i] * lbfgs_scales[i];
+                let (ulo, uhi) = u_bounds[i];
+                ((ui - gi).clamp(ulo, uhi) - ui).abs()
+            })
+            .fold(0.0_f64, f64::max);
+        if pg_scaled <= pg_tol && pg_unscaled <= pg_tol {
+            Some(0.5 * pg_scaled * pg_scaled)
+        } else {
+            None
+        }
+    };
+
+    // PAR-18: When covariance is not requested (profile scans, limits, discrete candidates, toys)
+    // and L-BFGS-B already descended (`iterations > 0`, preserving the saddle guard at `x0`) to
+    // a point with small projected gradient (<= 1e-6, including when More-Thuente line search
+    // stops at machine precision near the exact minimum), skip the 2n-gradient FD-Hessian Newton
+    // loop completely.
+    if !opts.compute_covariance
+        && f_cur.is_finite()
+        && lbfgs_res.iterations > 0
+        && (lbfgs_res.message.starts_with("CONVERGENCE")
+            || lbfgs_res.message.contains("LINE SEARCH"))
+    {
+        if let Some(proxy_edm) = check_pg_clean(&x, &gr_cur) {
+            edm = proxy_edm;
+            skipped_hessian_clean = true;
+        }
+    }
+
+    if !skipped_hessian_clean && f_cur.is_finite() {
         for it in 0..opts.max_newton {
             steps = it + 1;
-            let (f_old, gr) = fg(&x);
-            if !f_old.is_finite() || gr.iter().any(|c| !c.is_finite()) {
+            let f_old = f_cur;
+            if !f_old.is_finite() || gr_cur.iter().any(|c| !c.is_finite()) {
                 break;
             }
             h = adaptive_hessian(&fg, &x, &bounds);
             has_h = true;
 
-            let held_flags = held_at_bound(&x, &gr, &bounds);
+            let held_flags = held_at_bound(&x, &gr_cur, &bounds);
             let moving: Vec<usize> = (0..n).filter(|&i| !held_flags[i]).collect();
-            let g_move = DVector::from_fn(moving.len(), |r, _| gr[moving[r]]);
+            let g_move = DVector::from_fn(moving.len(), |r, _| gr_cur[moving[r]]);
             let keep: Vec<bool> = held_flags.iter().map(|b| !b).collect();
             let h_move = submatrix(&h, &keep);
 
@@ -2607,11 +2654,13 @@ pub fn fit_parametric_with(
 
             let mut scale = 1.0_f64;
             let mut new_x = clip((0..n).map(|i| x[i] - step[i]).collect());
-            let mut f_new = fg(&new_x).0;
+            let (mut f_new, mut gr_new) = fg(&new_x);
             while (!f_new.is_finite() || f_new > f_old) && scale > 1e-6 {
                 scale *= 0.5;
                 new_x = clip((0..n).map(|i| x[i] - scale * step[i]).collect());
-                f_new = fg(&new_x).0;
+                let (fn_i, gn_i) = fg(&new_x);
+                f_new = fn_i;
+                gr_new = gn_i;
             }
             if f_new.is_finite() && f_new <= f_old {
                 let moved = new_x
@@ -2619,6 +2668,17 @@ pub fn fit_parametric_with(
                     .zip(&x)
                     .any(|(&a, &b)| (a - b).abs() > 1e-15 * (1.0 + b.abs()));
                 x = new_x;
+                f_cur = f_new;
+                gr_cur = gr_new;
+                // PAR-18: After a Newton polish step when covariance is not requested, stop
+                // immediately if projected gradient is clean rather than rebuilding a trailing FD Hessian.
+                if !opts.compute_covariance {
+                    if let Some(proxy_edm) = check_pg_clean(&x, &gr_cur) {
+                        edm = proxy_edm;
+                        skipped_hessian_clean = true;
+                        break;
+                    }
+                }
                 if !moved && is_pd && edm.is_finite() && edm >= 0.0 && edm < opts.tolerance {
                     break;
                 }
@@ -2632,8 +2692,11 @@ pub fn fit_parametric_with(
         }
     }
 
-    let (nll, final_grad) = fg(&x);
-    if nll.is_finite() && (!has_h || (opts.max_newton == 0 && opts.compute_covariance)) {
+    let (nll, final_grad) = (f_cur, gr_cur);
+    if nll.is_finite()
+        && !skipped_hessian_clean
+        && (opts.compute_covariance && (!has_h || opts.max_newton == 0))
+    {
         h = adaptive_hessian(&fg, &x, &bounds);
         has_h = true;
     }
@@ -2681,8 +2744,15 @@ pub fn fit_parametric_with(
         )
     };
 
-    let converged =
-        nll.is_finite() && edm.is_finite() && edm >= 0.0 && edm < opts.tolerance && free_smallest > 0.0;
+    let converged = if skipped_hessian_clean {
+        nll.is_finite() && edm.is_finite() && edm >= 0.0 && edm < opts.tolerance
+    } else {
+        nll.is_finite()
+            && edm.is_finite()
+            && edm >= 0.0
+            && edm < opts.tolerance
+            && free_smallest > 0.0
+    };
 
     let point = expand(&x);
 
@@ -2793,7 +2863,7 @@ pub fn fit_parametric_with(
         "converged".to_string()
     } else if !nll.is_finite() {
         "NLL is not finite".to_string()
-    } else if free_smallest <= 0.0 || free_smallest.is_nan() {
+    } else if !skipped_hessian_clean && (free_smallest <= 0.0 || free_smallest.is_nan()) {
         "Hessian not positive definite".to_string()
     } else {
         "EDM above tolerance".to_string()
@@ -2889,77 +2959,31 @@ fn gl8_nodes_from_edges(edges: &[f64]) -> Vec<(f64, f64)> {
 }
 
 /// Fast cached normalized-density evaluator for an unbinned component during Asimov generation,
-/// avoiding redundant per-node normalization integrals for constant-norm leaves and `AddPdf`s.
-enum AsimovCompEval<'a> {
-    CachedLeaf {
-        pdf: &'a Pdf,
-        z: f64,
-    },
-    CachedAdd {
-        weights: Vec<f64>,
-        children: Vec<(&'a Pdf, f64)>,
-    },
-    General {
-        pdf: &'a Pdf,
-    },
+/// backed by [`PreparedPdf`] so arbitrarily nested `AddPdf`, `ProdPdf`, `ParametricShapeBinPdf`,
+/// `SumTwoExpPdf`, `FftConvPdf`, and `ModZPdf` avoid redundant per-node integrals.
+struct AsimovCompEval<'a> {
+    prep: PreparedPdf<'a>,
 }
 
 impl<'a> AsimovCompEval<'a> {
+    fn from_prepared(prep: PreparedPdf<'a>) -> Self {
+        Self { prep }
+    }
+
     fn build(
         comp: &'a ParamComponent,
-        cacheable: bool,
-        z_val: f64,
-        n_dom: usize,
-        n_obs: usize,
-        domain: &[(f64, f64)],
-        params: &[f64],
+        domain: &'a [(f64, f64)],
+        params: &'a [f64],
     ) -> Result<Self, String> {
-        if cacheable {
-            return Ok(Self::CachedLeaf {
-                pdf: &comp.pdf,
-                z: z_val,
-            });
-        }
-        if n_dom == n_obs {
-            if let Pdf::Add(add) = &comp.pdf {
-                let coeffs_obs_free = add.coeffs.iter().all(|c| !param_ref_uses_obs(c));
-                let children_cacheable = add
-                    .pdfs
-                    .iter()
-                    .all(|child| pdf_has_constant_norm(child, n_dom));
-                if coeffs_obs_free && children_cacheable {
-                    let (weights, _) = add.component_weights(&[], params)?;
-                    let mut children = Vec::with_capacity(add.pdfs.len());
-                    for child in &add.pdfs {
-                        let zc = child.integral(domain, params)?;
-                        if !zc.is_finite() || zc <= 0.0 {
-                            return Err(format!(
-                                "component '{}' AddPdf child has non-positive normalization integral {zc}",
-                                comp.name
-                            ));
-                        }
-                        children.push((child, zc));
-                    }
-                    return Ok(Self::CachedAdd { weights, children });
-                }
-            }
-        }
-        Ok(Self::General { pdf: &comp.pdf })
+        Ok(Self {
+            prep: comp.pdf.prepare(domain, params, false)?,
+        })
     }
 
     #[inline]
-    fn eval(&self, x: &[f64], domain: &[(f64, f64)], params: &[f64]) -> Result<f64, String> {
-        match self {
-            Self::CachedLeaf { pdf, z } => Ok(pdf.eval_unnorm(x, params) / *z),
-            Self::CachedAdd { weights, children } => {
-                let mut sum = 0.0_f64;
-                for (&w, &(child, zc)) in weights.iter().zip(children) {
-                    sum += w * (child.eval_unnorm(x, params) / zc);
-                }
-                Ok(sum)
-            }
-            Self::General { pdf } => pdf.eval_norm(x, domain, params),
-        }
+    fn eval(&self, x: &[f64], _domain: &[(f64, f64)], _params: &[f64]) -> Result<f64, String> {
+        let mut scratch = PreparedScratch::default();
+        self.prep.eval(x, &mut scratch)
     }
 }
 
@@ -3317,7 +3341,7 @@ fn merge_corridor_edges(
         if x <= lo || x >= hi {
             continue;
         }
-        let last = *out.last().unwrap();
+        let last = out.last().copied().unwrap_or(lo);
         if x - last >= tol && hi - x >= tol {
             out.push(x);
         }
@@ -3568,18 +3592,11 @@ pub fn generate_asimov_parametric_at(
                 let n_dom = domain.len();
                 let n_obs = observables.len();
                 let prep = prepare_unbinned_components(components, domain, params, false)?;
-                let mut comp_evals = Vec::with_capacity(components.len());
-                for (c, comp) in components.iter().enumerate() {
-                    comp_evals.push(AsimovCompEval::build(
-                        comp,
-                        prep.cacheable[c],
-                        prep.z_vals[c],
-                        n_dom,
-                        n_obs,
-                        domain,
-                        params,
-                    )?);
-                }
+                let comp_evals: Vec<AsimovCompEval<'_>> = prep
+                    .pdfs
+                    .into_iter()
+                    .map(AsimovCompEval::from_prepared)
+                    .collect();
 
                 if n_dom == n_obs {
                     // --- Full domain integration (1D / 2D / 3D / kD) ---
@@ -3869,31 +3886,18 @@ pub fn generate_asimov_parametric_at(
                                 let mut evals: Vec<(usize, AsimovCompEval<'_>)> =
                                     Vec::with_capacity(affected.len());
                                 for &c in affected {
-                                    let cacheable = pdf_has_constant_norm(&components[c].pdf, n_dom);
-                                    let z_val = if cacheable {
-                                        let z = components[c].pdf.integral(domain, p_vec)?;
-                                        if !z.is_finite() || z <= 0.0 {
-                                            return Err(format!(
-                                                "generate_asimov_parametric_at: component '{}' has non-positive normalization integral {z} at {label}",
-                                                components[c].name
-                                            ));
-                                        }
-                                        z
-                                    } else {
-                                        1.0
-                                    };
-                                    evals.push((
-                                        c,
-                                        AsimovCompEval::build(
-                                            &components[c],
-                                            cacheable,
-                                            z_val,
-                                            n_dom,
-                                            n_obs,
-                                            domain,
-                                            p_vec,
-                                        )?,
-                                    ));
+                                    let ev = AsimovCompEval::build(
+                                        &components[c],
+                                        domain,
+                                        p_vec,
+                                    )
+                                    .map_err(|e| {
+                                        format!(
+                                            "generate_asimov_parametric_at: component '{}' failed at {label}: {e}",
+                                            components[c].name
+                                        )
+                                    })?;
+                                    evals.push((c, ev));
                                 }
                                 let mut sub_ints = vec![0.0_f64; evals.len()];
                                 let mut idx = vec![0usize; n_dom];
@@ -4864,13 +4868,12 @@ pub fn generate_toy_parametric(
                         expected[b] += nu * probs[b];
                     }
                 }
-                let is_weighted_binned = data.sumw2.as_ref().is_some_and(|s2| {
+                let weighted_s2 = data.sumw2.as_ref().filter(|s2| {
                     s2.iter()
                         .zip(&data.counts)
                         .any(|(&s, &c)| (s - c).abs() > 1e-9 * (1.0 + c))
                 });
-                if is_weighted_binned {
-                    let s2 = data.sumw2.as_ref().unwrap();
+                if let Some(s2) = weighted_s2 {
                     let sum_c: f64 = data.counts.iter().copied().sum();
                     let sum_s2: f64 = s2.iter().copied().sum();
                     if sum_c <= 0.0 || sum_s2 <= 0.0 {
@@ -5118,23 +5121,15 @@ fn find_singles_crossing(
     (prev, true)
 }
 
-/// Compute 1D 68% ($\Delta\mathrm{NLL} = 0.5$) and 95% ($\Delta\mathrm{NLL} = 1.92073$) profile-likelihood
-/// `singles` intervals for each requested parameter in `pois`.
-pub fn singles_parametric(
+/// Compute 1D 68%/95% profile-likelihood `singles` intervals anchored to an already-computed
+/// global `best` fit (`PAR-18`: avoids redundantly re-running the global fit inside
+/// [`multidim_grid_parametric`]).
+fn singles_parametric_from_best(
     model: &ParametricModel,
     pois: &[String],
     fixed: &[(String, f64)],
-    log: &dyn Fn(&str),
+    best: &FitResult,
 ) -> Result<Vec<ParametricSinglesInterval>, String> {
-    model.validate()?;
-    let best = fit_parametric(model, fixed, None, log)?;
-    if !best.nll.is_finite() {
-        return Err(format!(
-            "singles_parametric: global fit failed ({})",
-            best.message
-        ));
-    }
-
     let mut out = Vec::with_capacity(pois.len());
     for poi in pois {
         let idx = model
@@ -5217,6 +5212,25 @@ pub fn singles_parametric(
         });
     }
     Ok(out)
+}
+
+/// Compute 1D 68% ($\Delta\mathrm{NLL} = 0.5$) and 95% ($\Delta\mathrm{NLL} = 1.92073$) profile-likelihood
+/// `singles` intervals for each requested parameter in `pois`.
+pub fn singles_parametric(
+    model: &ParametricModel,
+    pois: &[String],
+    fixed: &[(String, f64)],
+    log: &dyn Fn(&str),
+) -> Result<Vec<ParametricSinglesInterval>, String> {
+    model.validate()?;
+    let best = fit_parametric(model, fixed, None, log)?;
+    if !best.nll.is_finite() {
+        return Err(format!(
+            "singles_parametric: global fit failed ({})",
+            best.message
+        ));
+    }
+    singles_parametric_from_best(model, pois, fixed, &best)
 }
 
 /// Evaluate a 1D, 2D, or N-D Cartesian profile-likelihood grid (`--algo grid`) AND 68%/95% per-POI
@@ -5347,7 +5361,7 @@ pub fn multidim_grid_parametric(
         })
         .collect();
 
-    let singles = singles_parametric(model, &poi_names, fixed, &crate::quiet)?;
+    let singles = singles_parametric_from_best(model, &poi_names, fixed, &best_fit)?;
     let best_poi_values: Vec<f64> = poi_indices.iter().map(|&i| best_fit.point[i]).collect();
 
     Ok(ParametricMultiDimResult {
