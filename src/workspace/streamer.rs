@@ -2016,8 +2016,8 @@ pub fn root_header_alloc_cap_bytes() -> u64 {
 /// Bounded `hep_root::source::ByteSource` wrapper around [`hep_root::source::LocalFile`] that
 /// validates every file header, directory, key list, and coalesced read range against the real
 /// file length and [`root_header_alloc_cap_bytes`] BEFORE any buffer is allocated
-/// (`EXT-35`, `WS-15`, preventing `hep-root 0.4.0` OOM bombs at `file.rs:211`, `file.rs:264`,
-/// `streamer_info.rs:396`, and `source.rs:25`).
+/// (`EXT-35`, `WS-15`; acts as configurable defense-in-depth alongside `hep-root 0.8`'s built-in
+/// hostile-input bounds).
 pub struct BoundedFile {
     inner: hep_root::source::LocalFile,
     alloc_cap: u64,

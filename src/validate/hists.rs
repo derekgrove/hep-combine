@@ -496,6 +496,13 @@ mod tests {
                 snapshots: vec![],
                 named_sets: vec![],
                 generic_objects: vec![],
+                data_hists: vec![],
+                data_sets: vec![],
+                hist_pdfs: vec![],
+                formulas: vec![],
+                model_configs: vec![],
+                hypo_test_results: vec![],
+                hypo_test_inverter_results: vec![],
             },
             bases: bases.iter().map(|(class, of)| (class.to_string(), of.iter().map(|b| b.to_string()).collect())).collect(),
         };

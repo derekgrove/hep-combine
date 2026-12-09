@@ -17,7 +17,7 @@ exclude = ["python/", "bindings/", "examples/", "references/", "research/", "cms
 
 [dependencies]
 delaunator = { version = "1.1", optional = true }
-hep-root = "0.4"
+hep-root = "0.8"
 rayon = "1"
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
 nalgebra = { version = "0.35", default-features = false, features = ["std"] }

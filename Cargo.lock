@@ -340,14 +340,13 @@ dependencies = [
 
 [[package]]
 name = "hep-root"
-version = "0.4.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e58860e21a87583686dc331b1851547c9028b97aec87a580b5b1857b0c0910d6"
+checksum = "2916c1b5dc9d51b911a90e2cea4f633f1584ba8b9bb6148b224ad93d33666c77"
 dependencies = [
  "flate2",
  "lz4_flex",
  "ruzstd",
- "serde_json",
  "sha2",
  "thiserror",
  "xxhash-rust",
@@ -748,9 +747,9 @@ dependencies = [
 
 [[package]]
 name = "ruzstd"
-version = "0.8.3"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7c1c839d570d835527c9a5e4db7cb2198683a988cb9d7293fc8674e6bd58fc8"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
 dependencies = [
  "twox-hash",
 ]
