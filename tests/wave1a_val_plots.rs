@@ -2,19 +2,27 @@
 //! and `VAL-15` docs): unfolding, ABCD/transfer, datacard validation, plots, and HTML SVG hardening.
 
 use std::path::{Path, PathBuf};
+#[cfg(feature = "plots")]
 use std::time::Instant;
 
 use hep_combine::datacard;
+#[cfg(feature = "plots")]
 use hep_combine::diagnostics::fit_diagnostics;
+#[cfg(feature = "plots")]
 use hep_combine::fit::FitResult;
 use hep_combine::html_viewer::{render_analysis_report_html, HtmlAnalysisReport, HtmlSvgPlot};
 use hep_combine::model::Model;
+#[cfg(feature = "plots")]
 use hep_combine::multidim::{MultiDimAlgo, MultiDimPoint, MultiDimResult};
+#[cfg(feature = "plots")]
 use hep_combine::names;
+#[cfg(feature = "plots")]
 use hep_combine::plots::contour::{plot_contour_2d, ContourPlotOptions};
+#[cfg(feature = "plots")]
 use hep_combine::plots::scan::{
     analyze_scan, plot_scan, ScanCurve, ScanPlotOptions, LEVEL_2SIGMA, LEVEL_95,
 };
+#[cfg(feature = "plots")]
 use hep_combine::plots::{
     limit_bands_with_options, limit_map_with_options, pulls_plot, read_limits, stack_with_options,
     LimitPlotOptions, StackPlotOptions,
@@ -29,6 +37,7 @@ use hep_combine::unfolding::{
     UnfoldConfig,
 };
 use hep_combine::validate::{self, hists::Class, Options as ValidateOptions, Severity};
+#[cfg(feature = "plots")]
 use nalgebra::DMatrix;
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -681,6 +690,7 @@ fn val16_class_real_1d_distinguishes_th1_from_th2() {
 // VAL-11 & VAL-20: Multi-minimum 1D scan intervals and 95% CL label
 // ============================================================================
 
+#[cfg(feature = "plots")]
 #[test]
 fn val11_val20_double_well_scan_secondary_intervals_and_95cl_label() {
     let dir = temp_dir("val11_scan");
@@ -753,6 +763,7 @@ fn val11_val20_double_well_scan_secondary_intervals_and_95cl_label() {
 // explicit JSON x/y/mass & decimal tokens, and fast 400x400 TriGrid rasterization
 // ============================================================================
 
+#[cfg(feature = "plots")]
 #[test]
 fn val12_limit_bands_segments_valid_runs_and_omits_empty_legend() {
     let dir = temp_dir("val12_bands");
@@ -795,6 +806,7 @@ fn val12_limit_bands_segments_valid_runs_and_omits_empty_legend() {
     );
 }
 
+#[cfg(feature = "plots")]
 #[test]
 fn val13_val14_generic_labels_explicit_coords_decimal_tokens_and_stack_pulls() {
     let dir = temp_dir("val13_val14");
@@ -945,6 +957,7 @@ bkgn lnN - 1.10 - 1.10
     );
 }
 
+#[cfg(feature = "plots")]
 #[test]
 fn val17_limit_map_unit_square_and_large_grid_performance() {
     let dir = temp_dir("val17_map");
@@ -1013,6 +1026,7 @@ fn val17_limit_map_unit_square_and_large_grid_performance() {
 // VAL-21: 2D Contour incorporates best-fit point & warns on coarse grids
 // ============================================================================
 
+#[cfg(feature = "plots")]
 #[test]
 fn val21_contour_uses_best_fit_and_warns_on_coarse_grid() {
     let dir = temp_dir("val21_contour");
