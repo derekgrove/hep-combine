@@ -34,7 +34,7 @@ use rayon::prelude::*;
 use serde_json::{json, Map, Value};
 use statrs::distribution::{ChiSquared, ContinuousCDF};
 
-use crate::fit::{fit_with, FitResult, Rng};
+use crate::fit::{fit_with, minimize as fit_minimize, FitResult, Metric, Rng};
 use crate::model::Model;
 use crate::pyfmt::g;
 use crate::roots::brentq;
@@ -954,14 +954,10 @@ pub fn multi_dim_fit(
         None
     };
 
-    let ctx = EvalContext {
-        model: &work_model,
-        fast_model: fast_model.as_ref(),
-        poi_indices: &poi_indices,
-        poi_names: &poi_names,
-        base_fixed: &base_fixed,
-        opts,
-        n_other_floating_pois,
+    let mut metric = if fast_model.is_none() && opts.track_errors.is_empty() {
+        Metric::from_model(&work_model, &best_fit.point, &base_fixed)
+    } else {
+        None
     };
 
     let mut best_nll = best_fit.nll;
@@ -977,6 +973,16 @@ pub fn multi_dim_fit(
     // stale singles/cross/contour/impact results if a deeper minimum is still found on the last pass.
     const MAX_PASSES: usize = 5;
     for pass in 0..MAX_PASSES {
+        let ctx = EvalContext {
+            model: &work_model,
+            fast_model: fast_model.as_ref(),
+            poi_indices: &poi_indices,
+            poi_names: &poi_names,
+            base_fixed: &base_fixed,
+            opts,
+            n_other_floating_pois,
+            metric: metric.as_ref(),
+        };
         let best_point0 = make_point(
             &work_model,
             &best_fit,
@@ -1048,10 +1054,8 @@ pub fn multi_dim_fit(
         }
 
         // Check whether any scanned point discovered a strictly deeper minimum than the current global fit
-        let mut found_deeper = false;
         if let Some((deep_nll, deep_full_point)) = candidate_deepest {
             if deep_nll.is_finite() && deep_nll < best_nll - DEEPER_MIN_TOL {
-                found_deeper = true;
                 let init_nll = best_nll;
                 let deep_pois: Vec<f64> = poi_indices.iter().map(|&k| deep_full_point[k]).collect();
                 let mut updated_fit: Option<FitResult> = None;
@@ -1078,6 +1082,9 @@ pub fn multi_dim_fit(
                     final_best_pois = deep_pois;
                     best_fit.nll = deep_nll;
                     best_fit.point = deep_full_point;
+                }
+                if fast_model.is_none() && opts.track_errors.is_empty() {
+                    metric = Metric::from_model(&work_model, &best_fit.point, &base_fixed);
                 }
                 let msg = format!(
                     "deeper minimum found during {} scan (NLL {:.6} vs initial {:.6}, improvement {:.6}); updated global minimum and re-zeroed delta_nll",
@@ -1138,12 +1145,12 @@ pub fn multi_dim_fit(
                         }
                     }
                 }
+                warnings.extend(pass_warnings);
+                break;
             }
         }
         warnings.extend(pass_warnings);
-        if !found_deeper {
-            break;
-        }
+        break;
     }
 
     // Warn if any scanned point still lies strictly below the reported global minimum (`EXT-15`).
@@ -1191,6 +1198,7 @@ struct EvalContext<'a> {
     base_fixed: &'a [(String, f64)],
     opts: &'a MultiDimOptions,
     n_other_floating_pois: usize,
+    metric: Option<&'a Metric>,
 }
 
 impl<'a> EvalContext<'a> {
@@ -1198,7 +1206,9 @@ impl<'a> EvalContext<'a> {
         self.poi_indices.len() + self.n_other_floating_pois
     }
 
-    /// Evaluate the model with `extra_fixed` parameters fixed (either via `fast_scan` or full conditional fit).
+    /// Evaluate the model with `extra_fixed` parameters fixed (either via `fast_scan`,
+    /// covariance-free Hessian-preconditioned [`fit_minimize`], or full [`fit_with`] when
+    /// per-point Hesse errors are requested via `track_errors`).
     /// Returns `(nll, converged, full_point, optional_fit_result)`.
     fn eval_fixed(
         &self,
@@ -1228,6 +1238,26 @@ impl<'a> EvalContext<'a> {
             }
         }
         fixed.extend(extra_fixed.iter().cloned());
+
+        if self.opts.track_errors.is_empty() {
+            let mut res = fit_minimize(self.model, &fixed, Some(start), self.metric)?;
+            if (!res.converged || !res.nll.is_finite()) && start != best_point {
+                let alt = fit_minimize(self.model, &fixed, Some(best_point), self.metric)?;
+                if alt.nll.is_finite() && (!res.nll.is_finite() || alt.nll < res.nll) {
+                    res = alt;
+                }
+            }
+            if !res.converged || !res.nll.is_finite() {
+                let alt =
+                    fit_minimize(self.model, &fixed, Some(&self.model.initial), self.metric)?;
+                if alt.nll.is_finite() && (!res.nll.is_finite() || alt.nll < res.nll) {
+                    res = alt;
+                }
+            }
+            let nll = res.nll;
+            let conv = res.converged && nll.is_finite();
+            return Ok((nll, conv, res.point, None));
+        }
 
         let mut res = fit_with(
             self.model,

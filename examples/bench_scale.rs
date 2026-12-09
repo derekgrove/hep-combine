@@ -28,7 +28,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use hep_combine::fit::fit;
+use hep_combine::fit::{fit, minimize, Metric};
 use hep_combine::impacts::impacts;
 use hep_combine::multidim::{multi_dim_fit, MultiDimAlgo, MultiDimOptions};
 use hep_combine::stats::{limits_with, LimitsOptions, QUANTILES};
@@ -181,6 +181,18 @@ fn fit_with_log_stats(
     Ok((res, stats))
 }
 
+fn bench_nll_only_us(model: &Model, point: &[f64], iters: usize) -> f64 {
+    let _ = model.nll(point);
+    let t0 = Instant::now();
+    let mut acc = 0.0_f64;
+    for _ in 0..iters {
+        acc += model.nll(point);
+    }
+    let dt_us = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+    std::hint::black_box(acc);
+    dt_us
+}
+
 fn bench_nll_and_grad_us(model: &Model, point: &[f64], iters: usize) -> f64 {
     // Warm up once before timing.
     let _ = model.nll_and_grad(point);
@@ -239,6 +251,7 @@ fn run() -> Result<(), String> {
         .ok_or("POI missing from global fit free parameters")?;
     let r_err = global_fit.errors[r_pos];
     let kernel_us = bench_nll_and_grad_us(&model, &global_fit.point, 50);
+    let kernel_nll_us = bench_nll_only_us(&model, &global_fit.point, 50);
 
     println!(
         "[1/6] Global fit       : {:8.2} ms | r = {:.6} +/- {:.6} | NLL = {:.6} | EDM = {:.2e} | L-BFGS {} it, Newton {} st",
@@ -251,18 +264,23 @@ fn run() -> Result<(), String> {
         global_log.newton_steps
     );
     println!(
-        "      Kernel nll+grad  : {:8.2} us/eval (50-eval avg)",
-        kernel_us
+        "      Kernel nll+grad  : {:8.2} us/eval | nll-only: {:8.2} us/eval ({:.2}x)",
+        kernel_us,
+        kernel_nll_us,
+        kernel_us / kernel_nll_us.max(1e-9)
     );
 
     // ------------------------------------------------------------------------
     // Metric 2: Fixed-r profile scan over r = [0.25, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0]
-    // Warm-started sequentially from previous point (starting from global best fit).
+    // Uses cached exact-HVP Metric + covariance-free Hessian-preconditioned minimize (`PERF-01`/`02`).
     // ------------------------------------------------------------------------
+    let t_metric = Instant::now();
+    let metric = Metric::from_model(&model, &global_fit.point, &[]);
+    let metric_ms = t_metric.elapsed().as_secs_f64() * 1e3;
+
     let mut prev_point = global_fit.point.clone();
     let mut profile_entries: Vec<Value> = Vec::with_capacity(PROFILE_R_GRID.len());
-    let mut profile_total_lbfgs: usize = 0;
-    let mut profile_total_newton: usize = 0;
+    let mut profile_total_evals: usize = 0;
     let mut profile_nll_sum: f64 = 0.0;
     let mut profile_worst_nll: f64 = f64::NEG_INFINITY;
     let mut profile_all_converged = true;
@@ -271,11 +289,10 @@ fn run() -> Result<(), String> {
     for &r_val in &PROFILE_R_GRID {
         let fixed = [(model.poi.clone(), r_val)];
         let tp = Instant::now();
-        let (pfit, plog) = fit_with_log_stats(&model, &fixed, Some(&prev_point))?;
+        let pfit = minimize(&model, &fixed, Some(&prev_point), metric.as_ref())?;
         let pt_ms = tp.elapsed().as_secs_f64() * 1e3;
         prev_point = pfit.point.clone();
-        profile_total_lbfgs += plog.lbfgs_iters;
-        profile_total_newton += plog.newton_steps;
+        profile_total_evals += pfit.evaluations;
         profile_nll_sum += pfit.nll;
         profile_worst_nll = profile_worst_nll.max(pfit.nll);
         profile_all_converged &= pfit.converged;
@@ -285,25 +302,22 @@ fn run() -> Result<(), String> {
             "wall_ms": pt_ms,
             "nll": pfit.nll,
             "delta_nll": (pfit.nll - global_fit.nll).max(0.0),
-            "edm": pfit.edm,
             "converged": pfit.converged,
-            "lbfgs_iters": plog.lbfgs_iters,
-            "newton_steps": plog.newton_steps,
+            "evaluations": pfit.evaluations,
         }));
     }
     let profile_total_ms = t2.elapsed().as_secs_f64() * 1e3;
     let profile_mean_ms = profile_total_ms / (PROFILE_R_GRID.len() as f64);
-    let profile_mean_lbfgs = (profile_total_lbfgs as f64) / (PROFILE_R_GRID.len() as f64);
-    let profile_mean_newton = (profile_total_newton as f64) / (PROFILE_R_GRID.len() as f64);
+    let profile_mean_evals = (profile_total_evals as f64) / (PROFILE_R_GRID.len() as f64);
 
     println!(
-        "[2/6] Profile scan (8) : {:8.2} ms total ({:.2} ms/pt) | worst NLL = {:.6} | sum = {:.4} | mean L-BFGS {:.1} it, Newton {:.1} st",
+        "[2/6] Profile scan (8) : {:8.2} ms total ({:.2} ms/pt; metric {:.2} ms) | worst NLL = {:.6} | sum = {:.4} | mean {:.2} evals/pt",
         profile_total_ms,
         profile_mean_ms,
+        metric_ms,
         profile_worst_nll,
         profile_nll_sum,
-        profile_mean_lbfgs,
-        profile_mean_newton
+        profile_mean_evals
     );
 
     // ------------------------------------------------------------------------
@@ -477,6 +491,7 @@ fn run() -> Result<(), String> {
             "n_bb_bins": n_bb_bins,
             "load_ms": load_ms,
             "nll_and_grad_us": kernel_us,
+            "nll_only_us": kernel_nll_us,
         },
         "metrics": {
             "global_fit": {
@@ -492,15 +507,14 @@ fn run() -> Result<(), String> {
             },
             "profile_scan": {
                 "r_grid": PROFILE_R_GRID,
+                "metric_build_ms": metric_ms,
                 "total_wall_ms": profile_total_ms,
                 "mean_ms_per_point": profile_mean_ms,
                 "worst_nll": profile_worst_nll,
                 "nll_checksum": profile_nll_sum,
                 "all_converged": profile_all_converged,
-                "total_lbfgs_iters": profile_total_lbfgs,
-                "total_newton_steps": profile_total_newton,
-                "mean_lbfgs_iters": profile_mean_lbfgs,
-                "mean_newton_steps": profile_mean_newton,
+                "total_evaluations": profile_total_evals,
+                "mean_evaluations": profile_mean_evals,
                 "points": profile_entries,
             },
             "asymptotic_limits": {

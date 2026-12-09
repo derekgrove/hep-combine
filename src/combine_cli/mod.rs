@@ -168,6 +168,8 @@ fn is_stationary_flat_valley<L: crate::likelihood::Likelihood + ?Sized>(
     }
     let names = like.param_names();
     let bounds = like.param_bounds();
+    let has_evec = res.eigenvectors.nrows() == res.names.len()
+        && res.eigenvectors.ncols() == res.eigenvalues.len();
     for (k, name) in res.names.iter().enumerate() {
         let Some(idx) = names.iter().position(|n| n == name) else {
             continue;
@@ -180,7 +182,21 @@ fn is_stationary_flat_valley<L: crate::likelihood::Likelihood + ?Sized>(
         let x_i = res.values[k];
         let held_lo = x_i <= lo + 1e-9 && g_i >= 0.0;
         let held_hi = x_i >= hi - 1e-9 && g_i <= 0.0;
-        if !held_lo && !held_hi && g_i.abs() > 1e-4 {
+        // Scale-aware stationary tolerance: flat directions (H_kk <= 100) still require
+        // |g_i| <= 1e-4, while steep directions (large H_kk, where 1 ULP of |NLL| yields
+        // |g_i| ~ sqrt(2 * H_kk * eps * |NLL|)) enforce coordinate EDM <= 5e-11.
+        let h_kk = if has_evec {
+            (0..res.eigenvalues.len())
+                .map(|m| {
+                    let v = res.eigenvectors[(k, m)];
+                    res.eigenvalues[m] * v * v
+                })
+                .sum::<f64>()
+        } else {
+            0.0
+        };
+        let g_tol = 1e-4_f64.max(1e-5 * h_kk.max(0.0).sqrt());
+        if !held_lo && !held_hi && g_i.abs() > g_tol {
             return false;
         }
     }

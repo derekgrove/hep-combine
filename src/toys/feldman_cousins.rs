@@ -20,8 +20,8 @@ use crate::model::Model;
 use crate::pyfmt::g;
 
 use super::test_stats::{
-    evaluate_fc_profile, evaluate_fc_profile_with_hint, evaluate_test_stat_multi_poi,
-    evaluate_test_stat_multi_poi_with_hint,
+    evaluate_fc_profile, evaluate_fc_profile_with_hint_and_metric, evaluate_test_stat_multi_poi,
+    evaluate_test_stat_multi_poi_with_hint_and_metric,
 };
 use super::{
     derive_toy_seed, CrnSequence, CrnShiftTable, CrnSlotMap, OtherPoisPolicy, ToyGeneratorState,
@@ -427,6 +427,7 @@ fn feldman_cousins_point_from_state(
 
     let stream_tag = hash_fc_point(poi_vals);
     let hint = Some(state.base_params());
+    let metric = state.metric(model);
 
     let q_toys: Vec<f64> = (0..opts.toys_per_point)
         .into_par_iter()
@@ -435,9 +436,9 @@ fn feldman_cousins_point_from_state(
             let toy = state.sample_one(model, i, toy_seed);
             let toy_model = toy.to_model(model);
             if is_1d_primary {
-                evaluate_fc_profile_with_hint(&toy_model, poi_vals[0].1, hint)
+                evaluate_fc_profile_with_hint_and_metric(&toy_model, poi_vals[0].1, hint, metric)
             } else {
-                evaluate_test_stat_multi_poi_with_hint(&toy_model, poi_vals, hint)
+                evaluate_test_stat_multi_poi_with_hint_and_metric(&toy_model, poi_vals, hint, metric)
             }
         })
         .collect::<Result<Vec<f64>, String>>()?;
@@ -738,15 +739,16 @@ fn feldman_cousins_point_crn_from_state(
     };
 
     let hint = Some(state.base_params());
+    let metric = state.metric(model);
     let q_toys: Vec<f64> = (0..opts.toys_per_point)
         .into_par_iter()
         .map(|i| {
             let toy = state.sample_one_crn(model, i, shifts, slots);
             let toy_model = toy.to_model(model);
             if is_1d_primary {
-                evaluate_fc_profile_with_hint(&toy_model, poi_vals[0].1, hint)
+                evaluate_fc_profile_with_hint_and_metric(&toy_model, poi_vals[0].1, hint, metric)
             } else {
-                evaluate_test_stat_multi_poi_with_hint(&toy_model, poi_vals, hint)
+                evaluate_test_stat_multi_poi_with_hint_and_metric(&toy_model, poi_vals, hint, metric)
             }
         })
         .collect::<Result<Vec<f64>, String>>()?;

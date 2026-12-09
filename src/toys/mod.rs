@@ -763,7 +763,7 @@ pub(crate) fn bifur_gauss_log_pdf_ratio(
 }
 
 /// Precomputed generating state for an ensemble of toys at fixed POI value(s).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct ToyGeneratorState {
     mode: ToyMode,
     /// Conditional MLE parameter vector (`Frequentist`) or nominal parameter vector (`PriorPredictive`/`NoSystematics`).
@@ -776,6 +776,26 @@ pub(crate) struct ToyGeneratorState {
     fixed_poi_indices: Vec<usize>,
     /// Primary signal strength recorded in `ToyDataset::signal_strength`.
     signal_strength: f64,
+    /// Lazily initialized Asimov curvature metric at `base_params` for Hessian-preconditioned toy fits (`PERF-02`, `TOY-14`).
+    metric: OnceLock<Option<crate::fit::Metric>>,
+}
+
+impl Clone for ToyGeneratorState {
+    fn clone(&self) -> Self {
+        let metric = OnceLock::new();
+        if let Some(cached) = self.metric.get() {
+            let _ = metric.set(cached.clone());
+        }
+        Self {
+            mode: self.mode,
+            base_params: self.base_params.clone(),
+            expected_counts: self.expected_counts.clone(),
+            bb_x_hat: self.bb_x_hat.clone(),
+            fixed_poi_indices: self.fixed_poi_indices.clone(),
+            signal_strength: self.signal_strength,
+            metric,
+        }
+    }
 }
 
 impl ToyGeneratorState {
@@ -789,6 +809,38 @@ impl ToyGeneratorState {
 
     pub(crate) fn bb_x_hat(&self) -> &[f64] {
         &self.bb_x_hat
+    }
+
+    /// Lazily compute and cache the Asimov Fisher-information [`crate::fit::Metric`] at
+    /// `self.base_params` for Hessian-preconditioned toy test-statistic minimisations (`PERF-02`, `TOY-14`).
+    pub(crate) fn metric(&self, model: &Model) -> Option<&crate::fit::Metric> {
+        self.metric
+            .get_or_init(|| {
+                let (exp_counts, bb_x) = if self.expected_counts.len() == model.bins.len() {
+                    let bb = if self.bb_x_hat.len() == model.bins.len() {
+                        self.bb_x_hat.clone()
+                    } else {
+                        model.bb_gobs.clone()
+                    };
+                    (self.expected_counts.clone(), bb)
+                } else {
+                    model.expected(&self.base_params)
+                };
+                let mut gobs = model.gobs.clone();
+                for c in &model.constraints {
+                    if !model.constant.contains(&c.index) {
+                        gobs[c.index] = self.base_params[c.index];
+                    }
+                }
+                for &k in &model.poisson {
+                    if !model.constant.contains(&k) {
+                        gobs[k] = self.base_params[k].max(0.0);
+                    }
+                }
+                let asimov = model.with_data(Some(exp_counts), Some(gobs), Some(bb_x));
+                crate::fit::Metric::from_model(&asimov, &self.base_params, &[])
+            })
+            .as_ref()
     }
 
     /// Prepare the generating state once before throwing `n_toys` parallel pseudo-experiments
@@ -885,6 +937,7 @@ impl ToyGeneratorState {
                     bb_x_hat: Vec::new(),
                     fixed_poi_indices,
                     signal_strength,
+                    metric: OnceLock::new(),
                 })
             }
             ToyMode::NoSystematics => {
@@ -922,6 +975,7 @@ impl ToyGeneratorState {
                     bb_x_hat,
                     fixed_poi_indices,
                     signal_strength,
+                    metric: OnceLock::new(),
                 }
             }
             ToyMode::PriorPredictive => ToyGeneratorState {
@@ -931,6 +985,7 @@ impl ToyGeneratorState {
                 bb_x_hat: Vec::new(),
                 fixed_poi_indices,
                 signal_strength,
+                metric: OnceLock::new(),
             },
             ToyMode::NoSystematics => {
                 let nu_b = model.bin_yields(&base_params, true);
@@ -952,6 +1007,7 @@ impl ToyGeneratorState {
                     bb_x_hat: Vec::new(),
                     fixed_poi_indices,
                     signal_strength,
+                    metric: OnceLock::new(),
                 }
             }
         }

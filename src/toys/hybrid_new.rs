@@ -26,7 +26,8 @@ use crate::pyfmt::g;
 use crate::stats::{self, norm_isf};
 
 use super::test_stats::{
-    evaluate_best_fit_poi, evaluate_test_stat, evaluate_test_stat_with_hint, TailDirection,
+    evaluate_best_fit_poi, evaluate_test_stat, evaluate_test_stat_with_hint_and_metric,
+    TailDirection,
     TestStatKind,
 };
 use super::{
@@ -665,13 +666,14 @@ fn eval_toy_batch(
     let stream_b = r_bits ^ (batch_idx.wrapping_mul(0x94D0_49BB_1331_11EB)) ^ 0xB0B0_B0B0_B0B0_B0B0;
 
     let sb_hint = Some(state_sb.base_params());
+    let sb_metric = state_sb.metric(model);
     let sb_results: Vec<Result<f64, String>> = (0..n_sb)
         .into_par_iter()
         .map(|i| {
             let toy_seed = derive_toy_seed(opts.seed, stream_sb, i);
             let toy = state_sb.sample_one(model, i, toy_seed);
             let toy_model = toy.to_model(model);
-            evaluate_test_stat_with_hint(&toy_model, opts.test_stat, r, sb_hint)
+            evaluate_test_stat_with_hint_and_metric(&toy_model, opts.test_stat, r, sb_hint, sb_metric)
         })
         .collect();
     let mut q_sb = Vec::with_capacity(n_sb);
@@ -691,13 +693,14 @@ fn eval_toy_batch(
     }
 
     let b_hint = Some(state_b.base_params());
+    let b_metric = state_b.metric(model);
     let b_results: Vec<Result<f64, String>> = (0..n_b)
         .into_par_iter()
         .map(|i| {
             let toy_seed = derive_toy_seed(opts.seed, stream_b, i);
             let toy = state_b.sample_one(model, i, toy_seed);
             let toy_model = toy.to_model(model);
-            evaluate_test_stat_with_hint(&toy_model, opts.test_stat, r, b_hint)
+            evaluate_test_stat_with_hint_and_metric(&toy_model, opts.test_stat, r, b_hint, b_metric)
         })
         .collect();
     let mut q_b = Vec::with_capacity(n_b);
@@ -756,13 +759,14 @@ fn eval_b_only_batch(
         ^ (b_batch_idx.wrapping_mul(0x94D0_49BB_1331_11EB))
         ^ 0xB0B0_CAFE_B0B0_1234;
     let b_hint = Some(state_b.base_params());
+    let b_metric = state_b.metric(model);
     let b_results: Vec<Result<f64, String>> = (0..n_b)
         .into_par_iter()
         .map(|i| {
             let toy_seed = derive_toy_seed(opts.seed, stream_b, i);
             let toy = state_b.sample_one(model, i, toy_seed);
             let toy_model = toy.to_model(model);
-            evaluate_test_stat_with_hint(&toy_model, opts.test_stat, r, b_hint)
+            evaluate_test_stat_with_hint_and_metric(&toy_model, opts.test_stat, r, b_hint, b_metric)
         })
         .collect();
     let mut q_b = Vec::with_capacity(n_b);
@@ -1901,13 +1905,20 @@ pub fn hybrid_new_significance(
     let stream_tag = 0x5160_5160_D15C_07E5u64;
 
     let b_hint = Some(state_b.base_params());
+    let b_metric = state_b.metric(model);
     let raw_q0: Vec<Result<f64, String>> = (0..opts.toys_per_point)
         .into_par_iter()
         .map(|i| {
             let toy_seed = derive_toy_seed(opts.seed, stream_tag, i);
             let toy = state_b.sample_one(model, i, toy_seed);
             let toy_model = toy.to_model(model);
-            evaluate_test_stat_with_hint(&toy_model, TestStatKind::Mlz, 0.0, b_hint)
+            evaluate_test_stat_with_hint_and_metric(
+                &toy_model,
+                TestStatKind::Mlz,
+                0.0,
+                b_hint,
+                b_metric,
+            )
         })
         .collect();
     let mut q0_toys = Vec::with_capacity(opts.toys_per_point);
@@ -2328,12 +2339,14 @@ fn eval_toy_batch_crn(
 
     let sb_hint = Some(state_sb.base_params());
     let b_hint = Some(state_b.base_params());
+    let sb_metric = state_sb.metric(model);
+    let b_metric = state_b.metric(model);
     let q_sb: Vec<f64> = (sb_offset..sb_offset + n_sb)
         .into_par_iter()
         .map(|idx| {
             let toy = state_sb.sample_one_crn(model, idx, shifts, slots);
             let toy_model = toy.to_model(model);
-            evaluate_test_stat_with_hint(&toy_model, opts.test_stat, r, sb_hint)
+            evaluate_test_stat_with_hint_and_metric(&toy_model, opts.test_stat, r, sb_hint, sb_metric)
         })
         .collect::<Result<Vec<f64>, String>>()?;
 
@@ -2342,7 +2355,7 @@ fn eval_toy_batch_crn(
             .par_iter()
             .map(|toy| {
                 let toy_model = toy.to_model(model);
-                evaluate_test_stat_with_hint(&toy_model, opts.test_stat, r, b_hint)
+                evaluate_test_stat_with_hint_and_metric(&toy_model, opts.test_stat, r, b_hint, b_metric)
             })
             .collect::<Result<Vec<f64>, String>>()?
     } else {
@@ -2351,7 +2364,7 @@ fn eval_toy_batch_crn(
             .map(|idx| {
                 let toy = state_b.sample_one_crn(model, idx, shifts, slots);
                 let toy_model = toy.to_model(model);
-                evaluate_test_stat_with_hint(&toy_model, opts.test_stat, r, b_hint)
+                evaluate_test_stat_with_hint_and_metric(&toy_model, opts.test_stat, r, b_hint, b_metric)
             })
             .collect::<Result<Vec<f64>, String>>()?
     };
@@ -2406,6 +2419,8 @@ fn eval_point_adaptive_crn(
     let tail = opts.test_stat.tail_direction();
     let sb_hint = Some(state_sb.base_params());
     let b_hint = Some(state_b.base_params());
+    let sb_metric = state_sb.metric(model);
+    let b_metric = state_b.metric(model);
 
     ensure_b_toy_cache(b_cache, n_b, model, state_b, slots, shifts);
     let (mut q_sb, mut q_b) = eval_toy_batch_crn(
@@ -2436,7 +2451,13 @@ fn eval_point_adaptive_crn(
                 .par_iter()
                 .map(|toy| {
                     let toy_model = toy.to_model(model);
-                    evaluate_test_stat_with_hint(&toy_model, opts.test_stat, r, b_hint)
+                    evaluate_test_stat_with_hint_and_metric(
+                        &toy_model,
+                        opts.test_stat,
+                        r,
+                        b_hint,
+                        b_metric,
+                    )
                 })
                 .collect::<Result<Vec<f64>, String>>()?;
             k_b += count_tail(&more_b, q_obs, tail);
@@ -2477,14 +2498,14 @@ fn eval_point_adaptive_crn(
             .map(|idx| {
                 let toy = state_sb.sample_one_crn(model, idx, shifts, slots);
                 let toy_model = toy.to_model(model);
-                evaluate_test_stat_with_hint(&toy_model, opts.test_stat, r, sb_hint)
+                evaluate_test_stat_with_hint_and_metric(&toy_model, opts.test_stat, r, sb_hint, sb_metric)
             })
             .collect::<Result<Vec<f64>, String>>()?;
         let more_b: Vec<f64> = b_cache[b_start..b_end]
             .par_iter()
             .map(|toy| {
                 let toy_model = toy.to_model(model);
-                evaluate_test_stat_with_hint(&toy_model, opts.test_stat, r, b_hint)
+                evaluate_test_stat_with_hint_and_metric(&toy_model, opts.test_stat, r, b_hint, b_metric)
             })
             .collect::<Result<Vec<f64>, String>>()?;
         k_sb += count_tail(&more_sb, q_obs, tail);
@@ -3348,12 +3369,18 @@ pub fn hybrid_new_significance_importance(
             };
             let w = mixture_weight(delta_ell, alpha_eff);
             let toy_model = toy.to_model(model);
-            let hint = if is_defensive {
-                state_0.base_params()
+            let (hint, metric) = if is_defensive {
+                (state_0.base_params(), state_0.metric(model))
             } else {
-                state_q.base_params()
+                (state_q.base_params(), state_q.metric(model))
             };
-            let q0 = evaluate_test_stat_with_hint(&toy_model, TestStatKind::Mlz, 0.0, Some(hint))?;
+            let q0 = evaluate_test_stat_with_hint_and_metric(
+                &toy_model,
+                TestStatKind::Mlz,
+                0.0,
+                Some(hint),
+                metric,
+            )?;
             let in_tail = q0 >= q0_obs - TAIL_EPS;
             Ok((w, in_tail))
         })

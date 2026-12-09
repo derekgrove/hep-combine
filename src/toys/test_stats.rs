@@ -121,18 +121,31 @@ pub fn combine_half_scale(q: f64) -> f64 {
 /// Returns $q$ on the $2\Delta\mathrm{NLL}$ scale (see module docs for Combine's $q/2$ storage
 /// convention and `IR-15` signs).
 pub fn evaluate_test_stat(model: &Model, kind: TestStatKind, mu: f64) -> Result<f64, String> {
-    evaluate_test_stat_with_nuisances_and_hint(model, kind, mu, None, None)
+    evaluate_test_stat_with_nuisances_hint_and_metric(model, kind, mu, None, None, None)
 }
 
 /// Evaluate test statistic `kind` on `model` at primary POI hypothesis `mu`, warm-starting the
 /// unconstrained minimisation from an optional generation-point hint `gen_hint` (`PERF-05`, `TOY-14`).
+#[allow(dead_code)]
 pub(crate) fn evaluate_test_stat_with_hint(
     model: &Model,
     kind: TestStatKind,
     mu: f64,
     gen_hint: Option<&[f64]>,
 ) -> Result<f64, String> {
-    evaluate_test_stat_with_nuisances_and_hint(model, kind, mu, None, gen_hint)
+    evaluate_test_stat_with_nuisances_hint_and_metric(model, kind, mu, None, gen_hint, None)
+}
+
+/// Evaluate test statistic `kind` at `mu` with an optional warm-start hint `gen_hint` and cached
+/// curvature [`fit::Metric`] for Hessian-preconditioned toy minimisations (`PERF-02`, `PERF-05`).
+pub(crate) fn evaluate_test_stat_with_hint_and_metric(
+    model: &Model,
+    kind: TestStatKind,
+    mu: f64,
+    gen_hint: Option<&[f64]>,
+    metric: Option<&fit::Metric>,
+) -> Result<f64, String> {
+    evaluate_test_stat_with_nuisances_hint_and_metric(model, kind, mu, None, gen_hint, metric)
 }
 
 /// Evaluate test statistic `kind` at `mu`, optionally supplying fixed nuisance parameters
@@ -144,17 +157,18 @@ pub fn evaluate_test_stat_with_nuisances(
     mu: f64,
     fixed_nuisances: Option<&[f64]>,
 ) -> Result<f64, String> {
-    evaluate_test_stat_with_nuisances_and_hint(model, kind, mu, fixed_nuisances, None)
+    evaluate_test_stat_with_nuisances_hint_and_metric(model, kind, mu, fixed_nuisances, None, None)
 }
 
-/// Internal implementation supporting both fixed LEP nuisances and an optional warm-start hint
-/// `gen_hint` (such as the toy generation point) without cloning `Model` (`PERF-05`, `TOY-14`).
-pub(crate) fn evaluate_test_stat_with_nuisances_and_hint(
+/// Internal implementation supporting fixed LEP nuisances, an optional warm-start hint `gen_hint`,
+/// and an optional cached curvature [`fit::Metric`] without cloning `Model` (`PERF-02`, `PERF-05`).
+pub(crate) fn evaluate_test_stat_with_nuisances_hint_and_metric(
     model: &Model,
     kind: TestStatKind,
     mu: f64,
     fixed_nuisances: Option<&[f64]>,
     gen_hint: Option<&[f64]>,
+    metric: Option<&fit::Metric>,
 ) -> Result<f64, String> {
     if !mu.is_finite() {
         return Err(format!("evaluate_test_stat: mu must be finite, got {mu}"));
@@ -196,21 +210,23 @@ pub(crate) fn evaluate_test_stat_with_nuisances_and_hint(
                 None => model.nominal(0.0),
             };
             start0[poi_idx] = 0.0;
-            let (nll0, pt0) = fast_minimize_best_with_bounds(
+            let (nll0, pt0) = fast_minimize_best_with_bounds_and_metric(
                 model,
                 &[(poi_name.clone(), 0.0)],
                 Some(&start0),
                 &[],
                 None,
+                metric,
             )?;
             let mut start_mu = pt0;
             start_mu[poi_idx] = mu;
-            let (nll_mu, _) = fast_minimize_best_with_bounds(
+            let (nll_mu, _) = fast_minimize_best_with_bounds_and_metric(
                 model,
                 &[(poi_name, mu)],
                 Some(&start_mu),
                 &[],
                 None,
+                metric,
             )?;
             if !nll0.is_finite() || !nll_mu.is_finite() {
                 return Err(format!(
@@ -225,25 +241,29 @@ pub(crate) fn evaluate_test_stat_with_nuisances_and_hint(
             let ov = poi_lower_bound_override(model, poi_idx, 0.0, mu);
             let overrides = ov.as_slice();
             let (mut nll_best, mut best_pt) =
-                unconstrained_best(model, poi_idx, mu, overrides, valid_hint)?;
+                unconstrained_best(model, poi_idx, mu, overrides, valid_hint, metric)?;
             let mut hat_mu = best_pt[poi_idx];
             if hat_mu > mu + 1e-12 {
                 return Ok(0.0);
             }
-            let mut start_mu = best_pt.clone();
-            start_mu[poi_idx] = mu;
-            let (nll_mu, pt_mu) = fast_minimize_best_with_bounds(
+            let (nll_mu, pt_mu) = fast_minimize_best_with_bounds_and_metric(
                 model,
                 &[(poi_name, mu)],
-                Some(&start_mu),
+                Some(&best_pt),
                 overrides,
                 Some(nll_best),
+                metric,
             )?;
             // Guard against numerical overshoot where constrained fit finds a deeper minimum:
             // re-run unconstrained from pt_mu so we never suffer Combine's discovery-zeroing bug.
             if nll_mu < nll_best - 1e-7 {
-                let (nll_re, pt_re, _) =
-                    fast_minimize_with_bounds(model, &[], Some(&pt_mu), overrides)?;
+                let (nll_re, pt_re, _) = fast_minimize_with_bounds_and_metric(
+                    model,
+                    &[],
+                    Some(&pt_mu),
+                    overrides,
+                    metric,
+                )?;
                 if nll_re < nll_best {
                     nll_best = nll_re;
                     best_pt = pt_re;
@@ -261,8 +281,9 @@ pub(crate) fn evaluate_test_stat_with_nuisances_and_hint(
             // -2 * (NLL(mu) - NLL(hat_mu)) when hat_mu > mu,
             // preserving the model's physical domain (negative lower bounds for e.g. kappa_lambda)
             // and rejecting tested points outside model bounds (`REV-STAT-07.1`).
-            let (q_mag, hat_mu) =
-                evaluate_fc_profile_with_hat_and_hint(model, mu, "LHCFC", valid_hint)?;
+            let (q_mag, hat_mu) = evaluate_fc_profile_with_hat_hint_and_metric(
+                model, mu, "LHCFC", valid_hint, metric,
+            )?;
             if hat_mu > mu + 1e-12 {
                 Ok(-q_mag)
             } else {
@@ -275,19 +296,23 @@ pub(crate) fn evaluate_test_stat_with_nuisances_and_hint(
             let ov = poi_span_override(model, poi_idx, mu);
             let overrides = ov.as_slice();
             let (mut nll_best, best_pt) =
-                unconstrained_best(model, poi_idx, mu, overrides, valid_hint)?;
-            let mut start_mu = best_pt;
-            start_mu[poi_idx] = mu;
-            let (nll_mu, pt_mu) = fast_minimize_best_with_bounds(
+                unconstrained_best(model, poi_idx, mu, overrides, valid_hint, metric)?;
+            let (nll_mu, pt_mu) = fast_minimize_best_with_bounds_and_metric(
                 model,
                 &[(poi_name, mu)],
-                Some(&start_mu),
+                Some(&best_pt),
                 overrides,
                 Some(nll_best),
+                metric,
             )?;
             if nll_mu < nll_best - 1e-7 {
-                let (nll_re, _, _) =
-                    fast_minimize_with_bounds(model, &[], Some(&pt_mu), overrides)?;
+                let (nll_re, _, _) = fast_minimize_with_bounds_and_metric(
+                    model,
+                    &[],
+                    Some(&pt_mu),
+                    overrides,
+                    metric,
+                )?;
                 if nll_re < nll_best {
                     nll_best = nll_re;
                 }
@@ -298,22 +323,22 @@ pub(crate) fn evaluate_test_stat_with_nuisances_and_hint(
             // One-sided discovery test statistic q_0:
             // 2 * [NLL(0, nu_hat0) - NLL(hat_mu, hat_nu)] for hat_mu >= 0, else 0.
             let (mut nll_best, mut best_pt) =
-                unconstrained_best(model, poi_idx, 0.0, &[], valid_hint)?;
+                unconstrained_best(model, poi_idx, 0.0, &[], valid_hint, metric)?;
             let mut hat_mu = best_pt[poi_idx];
             if hat_mu <= 0.0 {
                 return Ok(0.0);
             }
-            let mut start0 = best_pt.clone();
-            start0[poi_idx] = 0.0;
-            let (nll0, pt0) = fast_minimize_best_with_bounds(
+            let (nll0, pt0) = fast_minimize_best_with_bounds_and_metric(
                 model,
                 &[(poi_name, 0.0)],
-                Some(&start0),
+                Some(&best_pt),
                 &[],
                 Some(nll_best),
+                metric,
             )?;
             if nll0 < nll_best - 1e-7 {
-                let (nll_re, pt_re, _) = fast_minimize_with_bounds(model, &[], Some(&pt0), &[])?;
+                let (nll_re, pt_re, _) =
+                    fast_minimize_with_bounds_and_metric(model, &[], Some(&pt0), &[], metric)?;
                 if nll_re < nll_best {
                     nll_best = nll_re;
                     best_pt = pt_re;
@@ -337,16 +362,17 @@ pub(crate) fn evaluate_fc_profile_with_hat(
     mu: f64,
     ctx: &str,
 ) -> Result<(f64, f64), String> {
-    evaluate_fc_profile_with_hat_and_hint(model, mu, ctx, None)
+    evaluate_fc_profile_with_hat_hint_and_metric(model, mu, ctx, None, None)
 }
 
 /// Internal variant of [`evaluate_fc_profile_with_hat`] accepting an optional warm-start hint
-/// `gen_hint` and applying POI physical-domain bounds via overrides without cloning `Model`.
-pub(crate) fn evaluate_fc_profile_with_hat_and_hint(
+/// `gen_hint` and optional cached [`fit::Metric`] without cloning `Model`.
+pub(crate) fn evaluate_fc_profile_with_hat_hint_and_metric(
     model: &Model,
     mu: f64,
     ctx: &str,
     gen_hint: Option<&[f64]>,
+    metric: Option<&fit::Metric>,
 ) -> Result<(f64, f64), String> {
     if !mu.is_finite() {
         return Err(format!("evaluate_test_stat({ctx}): mu must be finite, got {mu}"));
@@ -367,18 +393,18 @@ pub(crate) fn evaluate_fc_profile_with_hat_and_hint(
     };
     let overrides = ov.as_slice();
     let (mut nll_best, mut best_pt) =
-        unconstrained_best(model, poi_idx, mu, overrides, gen_hint)?;
-    let mut start_mu = best_pt.clone();
-    start_mu[poi_idx] = mu;
-    let (nll_mu, pt_mu) = fast_minimize_best_with_bounds(
+        unconstrained_best(model, poi_idx, mu, overrides, gen_hint, metric)?;
+    let (nll_mu, pt_mu) = fast_minimize_best_with_bounds_and_metric(
         model,
         &[(poi_name, mu)],
-        Some(&start_mu),
+        Some(&best_pt),
         overrides,
         Some(nll_best),
+        metric,
     )?;
     if nll_mu < nll_best - 1e-7 {
-        let (nll_re, pt_re, _) = fast_minimize_with_bounds(model, &[], Some(&pt_mu), overrides)?;
+        let (nll_re, pt_re, _) =
+            fast_minimize_with_bounds_and_metric(model, &[], Some(&pt_mu), overrides, metric)?;
         if nll_re < nll_best {
             nll_best = nll_re;
             best_pt = pt_re;
@@ -395,18 +421,29 @@ pub(crate) fn evaluate_fc_profile(model: &Model, mu: f64) -> Result<f64, String>
 }
 
 /// Warm-started variant of [`evaluate_fc_profile`] for toy ensembles (`PERF-05`, `TOY-14`).
+#[allow(dead_code)]
 pub(crate) fn evaluate_fc_profile_with_hint(
     model: &Model,
     mu: f64,
     gen_hint: Option<&[f64]>,
 ) -> Result<f64, String> {
-    evaluate_fc_profile_with_hat_and_hint(model, mu, "FC", gen_hint).map(|(q, _)| q)
+    evaluate_fc_profile_with_hat_hint_and_metric(model, mu, "FC", gen_hint, None).map(|(q, _)| q)
+}
+
+/// Warm-started and Hessian-preconditioned variant of [`evaluate_fc_profile`] (`PERF-02`, `TOY-14`).
+pub(crate) fn evaluate_fc_profile_with_hint_and_metric(
+    model: &Model,
+    mu: f64,
+    gen_hint: Option<&[f64]>,
+    metric: Option<&fit::Metric>,
+) -> Result<f64, String> {
+    evaluate_fc_profile_with_hat_hint_and_metric(model, mu, "FC", gen_hint, metric).map(|(q, _)| q)
 }
 
 /// Evaluate Combine's raw `BestFitSigmaTestStat` ($\hat\mu$, unconstrained MLE of the primary POI).
 pub fn evaluate_best_fit_poi(model: &Model) -> Result<f64, String> {
     let poi_idx = model.primary_poi();
-    let (_, pt) = unconstrained_best(model, poi_idx, model.initial[poi_idx], &[], None)?;
+    let (_, pt) = unconstrained_best(model, poi_idx, model.initial[poi_idx], &[], None, None)?;
     Ok(pt[poi_idx])
 }
 
@@ -417,14 +454,25 @@ pub fn evaluate_test_stat_multi_poi(
     model: &Model,
     poi_vals: &[(String, f64)],
 ) -> Result<f64, String> {
-    evaluate_test_stat_multi_poi_with_hint(model, poi_vals, None)
+    evaluate_test_stat_multi_poi_with_hint_and_metric(model, poi_vals, None, None)
 }
 
 /// Warm-started variant of [`evaluate_test_stat_multi_poi`] with zero `Model::clone()` (`PERF-05`, `TOY-14`).
+#[allow(dead_code)]
 pub(crate) fn evaluate_test_stat_multi_poi_with_hint(
     model: &Model,
     poi_vals: &[(String, f64)],
     gen_hint: Option<&[f64]>,
+) -> Result<f64, String> {
+    evaluate_test_stat_multi_poi_with_hint_and_metric(model, poi_vals, gen_hint, None)
+}
+
+/// Warm-started and Hessian-preconditioned variant of [`evaluate_test_stat_multi_poi`] (`PERF-02`, `TOY-14`).
+pub(crate) fn evaluate_test_stat_multi_poi_with_hint_and_metric(
+    model: &Model,
+    poi_vals: &[(String, f64)],
+    gen_hint: Option<&[f64]>,
+    metric: Option<&fit::Metric>,
 ) -> Result<f64, String> {
     if poi_vals.is_empty() {
         return Err("evaluate_test_stat_multi_poi: poi_vals must not be empty".into());
@@ -456,7 +504,7 @@ pub(crate) fn evaluate_test_stat_multi_poi_with_hint(
     // Unconstrained best fit over Ω: 1 fit warm-started from `gen_hint` (or `model.initial`),
     // only running fallback starts if the first fit failed, returned non-finite NLL, or did not converge.
     let valid_hint = gen_hint.filter(|h| h.len() == model.names.len());
-    let first = fast_minimize_with_bounds(model, &[], valid_hint, &[]);
+    let first = fast_minimize_with_bounds_and_metric(model, &[], valid_hint, &[], metric);
     let (mut nll_best, best_pt) = match first {
         Ok((nll, pt, true)) if nll.is_finite() => (nll, pt),
         other => {
@@ -485,13 +533,25 @@ pub(crate) fn evaluate_test_stat_multi_poi_with_hint(
             };
             consider(other);
             if valid_hint.is_some() {
-                consider(fast_minimize_with_bounds(model, &[], None, &[]));
+                consider(fast_minimize_with_bounds_and_metric(
+                    model,
+                    &[],
+                    None,
+                    &[],
+                    metric,
+                ));
             }
             let mut alt_start = model.initial.clone();
             for (&idx, (_, val)) in fixed_indices.iter().zip(poi_vals) {
                 alt_start[idx] = *val;
             }
-            consider(fast_minimize_with_bounds(model, &[], Some(&alt_start), &[]));
+            consider(fast_minimize_with_bounds_and_metric(
+                model,
+                &[],
+                Some(&alt_start),
+                &[],
+                metric,
+            ));
             match best {
                 Some((nll, pt, _)) => (nll, pt),
                 None => {
@@ -505,14 +565,17 @@ pub(crate) fn evaluate_test_stat_multi_poi_with_hint(
     };
 
     // Conditional best fit with all tested POIs fixed (1 fit warm-started from `best_pt`).
-    let mut start_cond = best_pt;
-    for (&idx, (_, val)) in fixed_indices.iter().zip(poi_vals) {
-        start_cond[idx] = *val;
-    }
-    let (nll_cond, pt_cond) =
-        fast_minimize_best_with_bounds(model, poi_vals, Some(&start_cond), &[], Some(nll_best))?;
+    let (nll_cond, pt_cond) = fast_minimize_best_with_bounds_and_metric(
+        model,
+        poi_vals,
+        Some(&best_pt),
+        &[],
+        Some(nll_best),
+        metric,
+    )?;
     if nll_cond < nll_best - 1e-7 {
-        let (nll_re, _, _) = fast_minimize_with_bounds(model, &[], Some(&pt_cond), &[])?;
+        let (nll_re, _, _) =
+            fast_minimize_with_bounds_and_metric(model, &[], Some(&pt_cond), &[], metric)?;
         if nll_re < nll_best {
             nll_best = nll_re;
         }
@@ -581,9 +644,10 @@ fn unconstrained_best(
     mu: f64,
     bound_overrides: &[(usize, (f64, f64))],
     gen_hint: Option<&[f64]>,
+    metric: Option<&fit::Metric>,
 ) -> Result<(f64, Vec<f64>), String> {
     let valid_hint = gen_hint.filter(|h| h.len() == model.names.len());
-    let first = fast_minimize_with_bounds(model, &[], valid_hint, bound_overrides);
+    let first = fast_minimize_with_bounds_and_metric(model, &[], valid_hint, bound_overrides, metric);
     let mut best: Option<(f64, Vec<f64>, bool)> = None;
     let mut first_err: Option<String> = None;
     let mut consider = |res: Result<(f64, Vec<f64>, bool), String>| match res {
@@ -616,29 +680,37 @@ fn unconstrained_best(
     }
 
     if valid_hint.is_some() {
-        consider(fast_minimize_with_bounds(model, &[], None, bound_overrides));
+        consider(fast_minimize_with_bounds_and_metric(
+            model,
+            &[],
+            None,
+            bound_overrides,
+            metric,
+        ));
     }
 
     let (lo, hi) = effective_bound(model, poi_idx, bound_overrides);
     let s0_r = 0.0_f64.clamp(lo, hi);
     let mut start0 = model.nominal(s0_r);
     start0[poi_idx] = s0_r;
-    consider(fast_minimize_with_bounds(
+    consider(fast_minimize_with_bounds_and_metric(
         model,
         &[],
         Some(&start0),
         bound_overrides,
+        metric,
     ));
 
     if (mu - s0_r).abs() > 1e-9 && mu.is_finite() {
         let sm_r = mu.clamp(lo, hi);
         let mut start_mu = model.nominal(sm_r);
         start_mu[poi_idx] = sm_r;
-        consider(fast_minimize_with_bounds(
+        consider(fast_minimize_with_bounds_and_metric(
             model,
             &[],
             Some(&start_mu),
             bound_overrides,
+            metric,
         ));
     }
 
@@ -657,20 +729,22 @@ pub(crate) fn fast_minimize_best(
     fixed: &[(String, f64)],
     start: Option<&[f64]>,
 ) -> Result<(f64, Vec<f64>), String> {
-    fast_minimize_best_with_bounds(model, fixed, start, &[], None)
+    fast_minimize_best_with_bounds_and_metric(model, fixed, start, &[], None, None)
 }
 
-/// Fast conditional fit with optional parameter bound overrides and unconstrained reference NLL:
-/// runs 1 minimisation from `start`, falling back to `model.initial` only on failure, non-finite
-/// NLL, non-convergence, or negative test statistic beyond tolerance (`nll_cond - nll_best < -1e-5`).
-pub(crate) fn fast_minimize_best_with_bounds(
+/// Fast conditional fit with optional parameter bound overrides, unconstrained reference NLL, and
+/// cached curvature [`fit::Metric`]: runs 1 minimisation from `start`, falling back to `model.initial`
+/// only on failure, non-finite NLL, non-convergence, or negative test statistic beyond tolerance
+/// (`nll_cond - nll_best < -1e-5`).
+pub(crate) fn fast_minimize_best_with_bounds_and_metric(
     model: &Model,
     fixed: &[(String, f64)],
     start: Option<&[f64]>,
     bound_overrides: &[(usize, (f64, f64))],
     ref_unconstrained_nll: Option<f64>,
+    metric: Option<&fit::Metric>,
 ) -> Result<(f64, Vec<f64>), String> {
-    let first = fast_minimize_with_bounds(model, fixed, start, bound_overrides);
+    let first = fast_minimize_with_bounds_and_metric(model, fixed, start, bound_overrides, metric);
     let needs_fallback = match &first {
         Err(_) => true,
         Ok((nll, _, conv)) => {
@@ -683,7 +757,7 @@ pub(crate) fn fast_minimize_best_with_bounds(
         return first.map(|(nll, pt, _)| (nll, pt));
     }
 
-    let fallback = fast_minimize_with_bounds(model, fixed, None, bound_overrides);
+    let fallback = fast_minimize_with_bounds_and_metric(model, fixed, None, bound_overrides, metric);
     match (first, fallback) {
         (Ok((n1, p1, c1)), Ok((n2, p2, c2))) => {
             let pick_second = if !n1.is_finite() {
@@ -709,15 +783,16 @@ pub(crate) fn fast_minimize_best_with_bounds(
     }
 }
 
-/// Inner box-constrained minimisation over `free` indices with precomputed `bounds`.
-/// Isolated so Wave 2 integration can swap `lbfgs::minimize` to `crate::fit::minimize`
-/// with a cached `Metric` in ~5 lines without modifying bound-override or fallback logic.
+/// Inner box-constrained minimisation over `free` indices with precomputed `bounds`,
+/// using Hessian-preconditioned active-set L-BFGS-B whenever `metric` provides an SPD sub-Hessian
+/// (`PERF-02`, `PERF-05`).
 fn minimize_free_subspace(
     model: &Model,
     full: &[f64],
     free: &[usize],
     x0: &[f64],
     bounds: &[(f64, f64)],
+    metric: Option<&fit::Metric>,
 ) -> (f64, Vec<f64>, f64) {
     let mut work = full.to_vec();
     let mut fg = |x: &[f64]| {
@@ -732,7 +807,27 @@ fn minimize_free_subspace(
             (v, g_free)
         }
     };
-    let outcome = lbfgs::minimize(&mut fg, x0, bounds, &lbfgs::Options::default());
+    let outcome = match metric.and_then(|m| m.sub_hessian(free)) {
+        Some(h_sub) => {
+            let pre_opts = lbfgs::Options {
+                max_evaluations: 200,
+                ..lbfgs::Options::default()
+            };
+            let first = lbfgs::minimize_preconditioned(&mut fg, x0, bounds, &pre_opts, &h_sub);
+            if first.f.is_finite() && first.message.starts_with("CONVERGENCE") {
+                first
+            } else {
+                // Fall back to standard L-BFGS-B from the best point reached so far.
+                let alt = lbfgs::minimize(&mut fg, &first.x, bounds, &lbfgs::Options::default());
+                if alt.f.is_finite() && (!first.f.is_finite() || alt.f <= first.f) {
+                    alt
+                } else {
+                    first
+                }
+            }
+        }
+        None => lbfgs::minimize(&mut fg, x0, bounds, &lbfgs::Options::default()),
+    };
     let pg_norm = outcome
         .x
         .iter()
@@ -755,16 +850,18 @@ pub(crate) fn fast_minimize(
     fixed: &[(String, f64)],
     start: Option<&[f64]>,
 ) -> Result<(f64, Vec<f64>), String> {
-    fast_minimize_with_bounds(model, fixed, start, &[]).map(|(nll, pt, _)| (nll, pt))
+    fast_minimize_with_bounds_and_metric(model, fixed, start, &[], None).map(|(nll, pt, _)| (nll, pt))
 }
 
-/// Lightweight box-constrained NLL minimizer supporting per-parameter `bound_overrides` without
-/// cloning `Model` on the fast path, returning `(nll, point, converged)` (`PERF-05`, `TOY-14`).
-pub(crate) fn fast_minimize_with_bounds(
+/// Lightweight box-constrained NLL minimizer supporting per-parameter `bound_overrides` and
+/// Hessian-preconditioned active-set L-BFGS-B without cloning `Model` on the fast path, returning
+/// `(nll, point, converged)` (`PERF-02`, `PERF-05`, `TOY-14`).
+pub(crate) fn fast_minimize_with_bounds_and_metric(
     model: &Model,
     fixed: &[(String, f64)],
     start: Option<&[f64]>,
     bound_overrides: &[(usize, (f64, f64))],
+    metric: Option<&fit::Metric>,
 ) -> Result<(f64, Vec<f64>, bool), String> {
     let mut bb_overrides: Vec<(usize, f64)> = Vec::new();
     let mut held: Vec<(usize, f64)> = Vec::with_capacity(fixed.len() + model.constant.len());
@@ -794,9 +891,19 @@ pub(crate) fn fast_minimize_with_bounds(
         }
     }
 
-    let mut full = start
+    let raw_full = start
         .map(|s| s.to_vec())
         .unwrap_or_else(|| model.initial.clone());
+    let fixed_updates: Vec<(usize, f64)> = if start.is_some() {
+        held.iter()
+            .copied()
+            .filter(|&(idx, val)| (val - raw_full[idx]).abs() > 0.0)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut full = raw_full;
     for &(idx, val) in &held {
         full[idx] = val;
     }
@@ -813,6 +920,25 @@ pub(crate) fn fast_minimize_with_bounds(
         .iter()
         .map(|&i| effective_bound(model, i, bound_overrides))
         .collect();
+    for (k, &idx) in free.iter().enumerate() {
+        full[idx] = full[idx].clamp(bounds[k].0, bounds[k].1);
+    }
+
+    // First-order profile tangent warm-start when fixing parameters from an unconstrained point.
+    if let (Some(start_pt), Some(m)) = (start, metric) {
+        if !fixed_updates.is_empty() {
+            if let Some(pred_full) =
+                m.predict_warm_start(start_pt, &fixed_updates, &free, &bounds)
+            {
+                let nll_raw = model.nll(&full);
+                let nll_pred = model.nll(&pred_full);
+                if nll_pred.is_finite() && (!nll_raw.is_finite() || nll_pred < nll_raw) {
+                    full = pred_full;
+                }
+            }
+        }
+    }
+
     let mut x0: Vec<f64> = free
         .iter()
         .zip(&bounds)
@@ -839,7 +965,7 @@ pub(crate) fn fast_minimize_with_bounds(
         }
     }
 
-    let (f_val, pt, pg_norm) = minimize_free_subspace(model, &full, &free, &x0, &bounds);
+    let (f_val, pt, pg_norm) = minimize_free_subspace(model, &full, &free, &x0, &bounds, metric);
 
     // Check projected gradient norm; fall back to full Newton fit only if L-BFGS-B stalled.
     if !f_val.is_finite() || pg_norm > 1e-4 {
