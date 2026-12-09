@@ -24,12 +24,14 @@ use crate::formula::Expr;
 use crate::model::{Model, YieldScale};
 
 /// Specification of a physics model (`-P <name>` and repeatable `--PO <opt>`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PhysicsModelSpec {
     /// Model name: a Combine `module:object` path, a built-in short alias, or a `.toml`/`.json` path.
     pub name: String,
     /// Repeatable physics options (`--PO ...`).
     pub options: Vec<String>,
+    /// Optional Higgs mass hypothesis (`-m <mass>`), used by SM Higgs coupling models when `--PO mass=` is omitted.
+    pub mass: Option<f64>,
 }
 
 impl PhysicsModelSpec {
@@ -38,7 +40,14 @@ impl PhysicsModelSpec {
         Self {
             name: name.into(),
             options,
+            mass: None,
         }
+    }
+
+    /// Attach a Higgs mass hypothesis (from `-m <mass>`) to this specification.
+    pub fn with_mass(mut self, m: f64) -> Self {
+        self.mass = Some(m);
+        self
     }
 
     /// Return the short model identifier after stripping any Combine dotted module prefix (`module:name` -> `name`).

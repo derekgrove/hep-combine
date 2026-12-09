@@ -312,7 +312,10 @@ rate         20      80      85
     let mut m_sbi = model_from_card(card_sbi);
     apply_physics_model(
         &mut m_sbi,
-        &PhysicsModelSpec::new("HiggsWidth:higgswidth", vec!["poi=r[1,0,10]".into()]),
+        &PhysicsModelSpec::new(
+            "interferenceModel",
+            vec!["mode=sbi".into(), "poi=r[1,0,10]".into()],
+        ),
     )
     .unwrap();
     for &mu in &[0.25_f64, 1.0, 2.5] {
@@ -592,7 +595,11 @@ fn stxs_eft_presets_linear_vs_linquad_and_custom_matrix() {
         &mut m_lin,
         &PhysicsModelSpec::new(
             "STXStoSMEFTModel",
-            vec!["linear_only=1".into(), "pois=cHG,cHW".into()],
+            vec![
+                "preset=illustrative".into(),
+                "linear_only=1".into(),
+                "pois=cHG,cHW".into(),
+            ],
         ),
     )
     .unwrap();
@@ -602,7 +609,11 @@ fn stxs_eft_presets_linear_vs_linquad_and_custom_matrix() {
         &mut m_lq,
         &PhysicsModelSpec::new(
             "STXStoSMEFTModel",
-            vec!["linquad_only=1".into(), "pois=cHG,cHW".into()],
+            vec![
+                "preset=illustrative".into(),
+                "linquad_only=1".into(),
+                "pois=cHG,cHW".into(),
+            ],
         ),
     )
     .unwrap();
@@ -613,6 +624,7 @@ fn stxs_eft_presets_linear_vs_linquad_and_custom_matrix() {
         &PhysicsModelSpec::new(
             "STXStoSMEFTModel",
             vec![
+                "preset=illustrative".into(),
                 "linquad_only=1".into(),
                 "expand_equations=1".into(),
                 "pois=cHG,cHW".into(),

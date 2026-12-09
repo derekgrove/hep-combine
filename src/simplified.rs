@@ -22,6 +22,7 @@
 //!   external constraint blocks sharing named POIs (e.g. SMEFT Wilson coefficients), optimized with
 //!   joint L-BFGS-B + Newton refinement and exact analytic gradients.
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use nalgebra::{DMatrix, DVector};
@@ -316,6 +317,9 @@ struct MomentBatch {
     mean: Vec<f64>,
     s2: DMatrix<f64>,
     s3: Vec<f64>,
+    truncated_toys: usize,
+    rejected_draws: usize,
+    capped_clamps: usize,
 }
 
 impl MomentBatch {
@@ -325,6 +329,9 @@ impl MomentBatch {
             mean: vec![0.0; p],
             s2: DMatrix::zeros(p, p),
             s3: vec![0.0; p],
+            truncated_toys: 0,
+            rejected_draws: 0,
+            capped_clamps: 0,
         }
     }
 
@@ -366,6 +373,9 @@ impl MomentBatch {
             self.mean = other.mean.clone();
             self.s2 = other.s2.clone();
             self.s3 = other.s3.clone();
+            self.truncated_toys = other.truncated_toys;
+            self.rejected_draws = other.rejected_draws;
+            self.capped_clamps = other.capped_clamps;
             return;
         }
         let p = self.mean.len();
@@ -389,6 +399,9 @@ impl MomentBatch {
             *m += d * (nb / n);
         }
         self.n += other.n;
+        self.truncated_toys += other.truncated_toys;
+        self.rejected_draws += other.rejected_draws;
+        self.capped_clamps += other.capped_clamps;
     }
 }
 
@@ -600,6 +613,18 @@ fn extract_simplified_internal(
         });
     }
 
+    // Warn when toy count is at or below bin count (`PHYS-16`): sample covariance is rank-deficient
+    // and SLv2 third moments/correlations are noisy.
+    if n_toys <= nb {
+        eprintln!(
+            "warning: extract_simplified_likelihood: n_toys ({n_toys}) <= n_bins ({nb}); \
+             sample covariance is rank-deficient (rank <= {}) and SLv2 third moments will be noisy; \
+             increase n_toys >> n_bins (e.g. >= {})",
+            n_toys.saturating_sub(1),
+            (nb * 20).max(500),
+        );
+    }
+
     // Build Cholesky / PSD square-root factor of free parameter covariance
     let free: Vec<usize> = (0..cov.nrows())
         .filter(|&k| cov[(k, k)].is_finite() && cov[(k, k)] > 0.0)
@@ -666,6 +691,27 @@ fn extract_simplified_internal(
 
     let any_bb = target_bins.iter().any(|&b| model.bb[b]);
 
+    // Partition purely multivariate-Gaussian rows vs parameters drawn from Gamma / flat / bifurcated priors
+    let non_gauss_set: HashSet<usize> = gamma_drawn
+        .iter()
+        .copied()
+        .chain(flat_drawn.iter().copied())
+        .chain(asym_drawn.iter().map(|&(k, _, _, _)| k))
+        .collect();
+    let gauss_rows: Vec<(usize, usize)> = free
+        .iter()
+        .enumerate()
+        .filter(|&(_, k)| !non_gauss_set.contains(k))
+        .map(|(r, &k)| (r, k))
+        .collect();
+    let any_bounded_gauss = gauss_rows.iter().any(|&(_, k)| {
+        let (lo, hi) = model.bounds[k];
+        (lo.is_finite() || hi.is_finite()) && lo < hi
+    });
+
+    // Maximum rejection-sampling attempts before falling back to clamping (`PHYS-21`).
+    const MAX_REJECT_ATTEMPTS: usize = 256;
+
     // Deterministic parallel chunked toys (order-preserving merge via Pébay)
     const CHUNK: usize = 64;
     let n_chunks = n_toys.div_ceil(CHUNK);
@@ -680,26 +726,103 @@ fn extract_simplified_internal(
             for toy in start..end {
                 let stream = seed.wrapping_mul(1_000_003).wrapping_add(toy as u64 + 1);
                 let mut rng = Rng::new(stream);
-                for zi in &mut z {
-                    *zi = rng.normal(0.0, 1.0);
-                }
                 let mut p = params.to_vec();
-                for (r, &k) in free.iter().enumerate() {
-                    let dev = if is_lower {
-                        (0..=r).map(|c| factor[(r, c)] * z[c]).sum::<f64>()
+                let mut toy_had_rejection = false;
+
+                // 1. Correlated multivariate Gaussian nuisance draws (rejection-sampled to bounds, `PHYS-21`)
+                if !gauss_rows.is_empty() {
+                    if !any_bounded_gauss {
+                        for zi in &mut z {
+                            *zi = rng.normal(0.0, 1.0);
+                        }
+                        for &(r, k) in &gauss_rows {
+                            let dev = if is_lower {
+                                (0..=r).map(|c| factor[(r, c)] * z[c]).sum::<f64>()
+                            } else {
+                                (0..free.len()).map(|c| factor[(r, c)] * z[c]).sum::<f64>()
+                            };
+                            let (lo, hi) = model.bounds[k];
+                            p[k] = if lo >= hi { lo } else { params[k] + dev };
+                        }
                     } else {
-                        (0..free.len()).map(|c| factor[(r, c)] * z[c]).sum::<f64>()
-                    };
-                    let (lo, hi) = model.bounds[k];
-                    p[k] = (params[k] + dev).clamp(lo, hi);
+                        let mut accepted = false;
+                        for attempt in 0..MAX_REJECT_ATTEMPTS {
+                            for zi in &mut z {
+                                *zi = rng.normal(0.0, 1.0);
+                            }
+                            let mut in_bounds = true;
+                            for &(r, k) in &gauss_rows {
+                                let dev = if is_lower {
+                                    (0..=r).map(|c| factor[(r, c)] * z[c]).sum::<f64>()
+                                } else {
+                                    (0..free.len()).map(|c| factor[(r, c)] * z[c]).sum::<f64>()
+                                };
+                                let (lo, hi) = model.bounds[k];
+                                if lo >= hi {
+                                    p[k] = lo;
+                                } else {
+                                    let cand = params[k] + dev;
+                                    if cand < lo || cand > hi {
+                                        in_bounds = false;
+                                    }
+                                    p[k] = cand;
+                                }
+                            }
+                            if in_bounds {
+                                if attempt > 0 {
+                                    toy_had_rejection = true;
+                                    batch.rejected_draws += attempt;
+                                }
+                                accepted = true;
+                                break;
+                            }
+                        }
+                        if !accepted {
+                            toy_had_rejection = true;
+                            batch.rejected_draws += MAX_REJECT_ATTEMPTS;
+                            batch.capped_clamps += 1;
+                            for &(_, k) in &gauss_rows {
+                                let (lo, hi) = model.bounds[k];
+                                p[k] = p[k].clamp(lo, hi);
+                            }
+                        }
+                    }
                 }
+
+                // 2. Gamma (gmN / Poisson) nuisance draws (rejection-sampled to bounds, `PHYS-21`)
                 if !gamma_drawn.is_empty() {
                     let mut grng = Rng::new(stream ^ 0x5851_F42D_4C95_7F2D);
                     for &k in &gamma_drawn {
                         let (lo, hi) = model.bounds[k];
-                        p[k] = grng.gamma(model.gobs[k] + 1.0).clamp(lo, hi);
+                        if lo >= hi {
+                            p[k] = lo;
+                            continue;
+                        }
+                        let mut accepted = false;
+                        let mut last = params[k];
+                        for attempt in 0..MAX_REJECT_ATTEMPTS {
+                            let draw = grng.gamma(model.gobs[k] + 1.0);
+                            last = draw;
+                            if draw >= lo && draw <= hi {
+                                if attempt > 0 {
+                                    toy_had_rejection = true;
+                                    batch.rejected_draws += attempt;
+                                }
+                                p[k] = draw;
+                                accepted = true;
+                                break;
+                            }
+                        }
+                        if !accepted {
+                            toy_had_rejection = true;
+                            batch.rejected_draws += MAX_REJECT_ATTEMPTS;
+                            batch.capped_clamps += 1;
+                            p[k] = last.clamp(lo, hi);
+                        }
                     }
                 }
+
+                // 3. Uniform flat lnU draws (inherently inside [lo, hi])
                 if !flat_drawn.is_empty() {
                     let mut frng = Rng::new(stream ^ 0x2545_F491_4F6C_DD1D);
                     for &k in &flat_drawn {
@@ -709,19 +832,48 @@ fn extract_simplified_internal(
                         }
                     }
                 }
+
+                // 4. Bifurcated Gaussian asymmetric param draws (rejection-sampled to bounds, `PHYS-21`)
                 if !asym_drawn.is_empty() {
                     let mut arng = Rng::new(stream ^ 0x9E37_79B9_7F4A_7C15);
                     for &(k, mean, sd, su) in &asym_drawn {
                         let (lo, hi) = model.bounds[k];
+                        if lo >= hi {
+                            p[k] = lo;
+                            continue;
+                        }
                         let p_left = sd / (sd + su);
-                        let mag = arng.normal(0.0, 1.0).abs();
-                        let draw = if arng.uniform() < p_left {
-                            mean - sd * mag
-                        } else {
-                            mean + su * mag
-                        };
-                        p[k] = draw.clamp(lo, hi);
+                        let mut accepted = false;
+                        let mut last = mean;
+                        for attempt in 0..MAX_REJECT_ATTEMPTS {
+                            let mag = arng.normal(0.0, 1.0).abs();
+                            let draw = if arng.uniform() < p_left {
+                                mean - sd * mag
+                            } else {
+                                mean + su * mag
+                            };
+                            last = draw;
+                            if draw >= lo && draw <= hi {
+                                if attempt > 0 {
+                                    toy_had_rejection = true;
+                                    batch.rejected_draws += attempt;
+                                }
+                                p[k] = draw;
+                                accepted = true;
+                                break;
+                            }
+                        }
+                        if !accepted {
+                            toy_had_rejection = true;
+                            batch.rejected_draws += MAX_REJECT_ATTEMPTS;
+                            batch.capped_clamps += 1;
+                            p[k] = last.clamp(lo, hi);
+                        }
                     }
+                }
+
+                if toy_had_rejection {
+                    batch.truncated_toys += 1;
                 }
 
                 let nt = model.cell_yields(&p);
@@ -766,6 +918,20 @@ fn extract_simplified_internal(
     let mut total = MomentBatch::empty(nb);
     for b in &batches {
         total.merge(b);
+    }
+
+    if total.truncated_toys > 0 {
+        let frac = total.truncated_toys as f64 / total.n as f64;
+        eprintln!(
+            "warning: extract_simplified_likelihood: truncated nuisance prior required rejection \
+             resampling in {}/{} toys ({:.2}%, {} rejected draws, {} hit cap of {} attempts)",
+            total.truncated_toys,
+            total.n,
+            100.0 * frac,
+            total.rejected_draws,
+            total.capped_clamps,
+            MAX_REJECT_ATTEMPTS,
+        );
     }
 
     let inv_n = 1.0 / (total.n as f64);
@@ -1079,6 +1245,7 @@ where
     min_nll: f64,
     best_point: Vec<f64>,
     solutions: Vec<(f64, Vec<f64>)>,
+    last_error: Option<String>,
 }
 
 impl<'a, F> SlProfile<'a, F>
@@ -1088,8 +1255,19 @@ where
     fn new(fit_fn: &'a F, poi_idx: usize, init_r0: &[f64]) -> Result<Self, String> {
         let mut best = fit_fn(None, None)?;
         let alt = fit_fn(None, Some(init_r0))?;
-        if alt.nll.is_finite() && (!best.nll.is_finite() || alt.nll < best.nll) {
+        let alt_better = (alt.converged && !best.converged)
+            || (alt.converged == best.converged
+                && alt.nll.is_finite()
+                && (!best.nll.is_finite() || alt.nll < best.nll));
+        if alt_better {
             best = alt;
+        }
+        // `PHYS-17`: Refuse to construct a profile / emit limits from a non-converged fit.
+        if !best.converged || !best.nll.is_finite() {
+            return Err(format!(
+                "simplified likelihood profile: unconstrained fit did not converge ({})",
+                best.message
+            ));
         }
         let best_r = best.point[poi_idx];
         let min_nll = best.nll;
@@ -1100,34 +1278,56 @@ where
             min_nll,
             best_point: best_point.clone(),
             solutions: vec![(best_r, best_point)],
+            last_error: None,
         })
     }
 
-    fn nll(&mut self, r: f64) -> f64 {
+    fn nll_checked(&mut self, r: f64) -> Result<f64, String> {
         let mut near = 0;
         for (i, (x, _)) in self.solutions.iter().enumerate() {
             if (x - r).abs() < (self.solutions[near].0 - r).abs() {
                 near = i;
             }
         }
-        let mut res = match (self.fit_fn)(Some(r), Some(&self.solutions[near].1)) {
-            Ok(v) => v,
-            Err(_) => return f64::INFINITY,
+        let mut res = (self.fit_fn)(Some(r), Some(&self.solutions[near].1))?;
+        let prefer = |cand: &FitResult, cur: &FitResult| -> bool {
+            (cand.converged && !cur.converged)
+                || (cand.converged == cur.converged
+                    && cand.nll.is_finite()
+                    && (!cur.nll.is_finite() || cand.nll < cur.nll))
         };
         if self.solutions[near].0 != self.best_r {
             if let Ok(alt) = (self.fit_fn)(Some(r), Some(&self.best_point)) {
-                if alt.nll.is_finite() && (!res.nll.is_finite() || alt.nll < res.nll) {
+                if prefer(&alt, &res) {
                     res = alt;
                 }
             }
         }
-        if res.nll.is_finite() {
-            match self.solutions.iter_mut().find(|(x, _)| *x == r) {
-                Some(entry) => entry.1 = res.point,
-                None => self.solutions.push((r, res.point)),
+        if !res.converged || !res.nll.is_finite() {
+            if let Ok(fresh) = (self.fit_fn)(Some(r), None) {
+                if prefer(&fresh, &res) {
+                    res = fresh;
+                }
             }
         }
-        res.nll
+        if !res.converged || !res.nll.is_finite() {
+            let msg = format!(
+                "simplified likelihood profile: conditional fit at r = {} did not converge ({})",
+                g(r, 6),
+                res.message
+            );
+            self.last_error = Some(msg.clone());
+            return Err(msg);
+        }
+        match self.solutions.iter_mut().find(|(x, _)| *x == r) {
+            Some(entry) => entry.1 = res.point,
+            None => self.solutions.push((r, res.point)),
+        }
+        Ok(res.nll)
+    }
+
+    fn nll(&mut self, r: f64) -> f64 {
+        self.nll_checked(r).unwrap_or(f64::NAN)
     }
 
     fn q(&mut self, r: f64) -> f64 {
@@ -1140,7 +1340,14 @@ fn bracket_above(f: &mut dyn FnMut(f64) -> f64, origin: f64, step: f64) -> Resul
     let mut offset = step.max(1e-6);
     for _ in 0..60 {
         let hi = origin + offset;
-        if f(hi) < 0.0 {
+        let val = f(hi);
+        if !val.is_finite() {
+            return Err(format!(
+                "profile fit failed to converge while bracketing upper limit at r = {}",
+                g(hi, 6)
+            ));
+        }
+        if val < 0.0 {
             return Ok(hi);
         }
         offset *= 2.0;
@@ -1174,25 +1381,32 @@ where
     for (i, &(_, p)) in QUANTILES.iter().enumerate() {
         let s_q = norm_ppf(p) + norm_isf(alpha * p);
         let target = s_q * s_q;
-        let mut f = |r: f64| target - pa.q(r);
         let start = if i > 2 && expected[2].is_finite() {
             expected[2]
         } else {
             1.0
         };
-        let hi = bracket_above(&mut f, 0.0, start.max(1e-3))?;
-        expected[i] = match brentq(&mut f, 0.0, hi, 1e-9, 1e-7, 100) {
-            Ok(lim) => lim,
-            Err(_) if pa_best_r > 0.0 => {
-                let hi2 = if hi > pa_best_r {
-                    hi
-                } else {
-                    bracket_above(&mut f, pa_best_r, pa_best_r.max(1e-3))?
-                };
-                brentq(&mut f, pa_best_r, hi2, 1e-9, 1e-7, 100)?
+        let lim = {
+            let mut f = |r: f64| target - pa.q(r);
+            match bracket_above(&mut f, 0.0, start.max(1e-3)) {
+                Ok(hi) => match brentq(&mut f, 0.0, hi, 1e-9, 1e-7, 100) {
+                    Ok(v) => Ok(v),
+                    Err(_) if pa_best_r > 0.0 => {
+                        let hi2 = if hi > pa_best_r {
+                            Ok(hi)
+                        } else {
+                            bracket_above(&mut f, pa_best_r, pa_best_r.max(1e-3))
+                        };
+                        hi2.and_then(|h| brentq(&mut f, pa_best_r, h, 1e-9, 1e-7, 100))
+                    }
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
             }
-            Err(e) => return Err(e),
-        };
+        }
+        .map_err(|e| pa.last_error.clone().unwrap_or(e))?;
+        pa.nll_checked(lim)?;
+        expected[i] = lim;
     }
 
     let obs = if observed {
@@ -1203,27 +1417,41 @@ where
             1.0
         };
         let lo = pd.best_r.max(0.0) + 1e-4 * scale;
-        let mut f = |r: f64| -> f64 {
-            let qmu = if r < pd.best_r { 0.0 } else { pd.q(r) };
-            let qa = pa.q(r);
-            let (pmu, one_minus_pb) = if qmu > qa && qa > 0.0 {
-                let mos = qa.sqrt();
-                (
-                    norm_sf((qmu + qa) / (2.0 * mos)),
-                    norm_sf((qmu - qa) / (2.0 * mos)),
-                )
-            } else {
-                (norm_sf(qmu.sqrt()), norm_cdf(qa.sqrt() - qmu.sqrt()))
+        let obs_lim = {
+            let mut f = |r: f64| -> f64 {
+                let qmu = if r < pd.best_r { 0.0 } else { pd.q(r) };
+                let qa = pa.q(r);
+                if !qmu.is_finite() || !qa.is_finite() {
+                    return f64::NAN;
+                }
+                let (pmu, one_minus_pb) = if qmu > qa && qa > 0.0 {
+                    let mos = qa.sqrt();
+                    (
+                        norm_sf((qmu + qa) / (2.0 * mos)),
+                        norm_sf((qmu - qa) / (2.0 * mos)),
+                    )
+                } else {
+                    (norm_sf(qmu.sqrt()), norm_cdf(qa.sqrt() - qmu.sqrt()))
+                };
+                let cls = if one_minus_pb > 0.0 {
+                    pmu / one_minus_pb
+                } else {
+                    0.0
+                };
+                cls - alpha
             };
-            let cls = if one_minus_pb > 0.0 {
-                pmu / one_minus_pb
-            } else {
-                0.0
-            };
-            cls - alpha
-        };
-        let hi = bracket_above(&mut f, lo, scale.max(lo.abs()).max(1e-3))?;
-        Some(brentq(&mut f, lo, hi, 1e-9, 1e-7, 100)?)
+            bracket_above(&mut f, lo, scale.max(lo.abs()).max(1e-3))
+                .and_then(|hi| brentq(&mut f, lo, hi, 1e-9, 1e-7, 100))
+        }
+        .map_err(|e| {
+            pd.last_error
+                .clone()
+                .or_else(|| pa.last_error.clone())
+                .unwrap_or(e)
+        })?;
+        pd.nll_checked(obs_lim)?;
+        pa.nll_checked(obs_lim)?;
+        Some(obs_lim)
     } else {
         None
     };
@@ -1243,7 +1471,7 @@ where
     F: Fn(Option<f64>, Option<&[f64]>) -> Result<FitResult, String>,
 {
     let mut prof = SlProfile::new(fit_fn, poi_idx, init_r0)?;
-    let null = prof.nll(0.0);
+    let null = prof.nll_checked(0.0)?;
     if !null.is_finite() || !prof.min_nll.is_finite() {
         return Err("significance: non-finite NLL".into());
     }
@@ -1280,16 +1508,87 @@ enum GaussianPrior {
     Whitened { factor: DMatrix<f64> },
 }
 
+/// Project a symmetric matrix with unit diagonal onto the nearest positive semi-definite
+/// correlation matrix via Higham's alternating Dykstra projection followed by exact $D^{-1/2} X D^{-1/2}$
+/// normalization (`PHYS-16`).
+fn project_nearest_psd_correlation(rho: &DMatrix<f64>) -> DMatrix<f64> {
+    let n = rho.nrows();
+    if n == 0 {
+        return DMatrix::zeros(0, 0);
+    }
+    let mut y = (rho + rho.transpose()) * 0.5;
+    let mut ds = DMatrix::zeros(n, n);
+    for _ in 0..50 {
+        let r = &y - &ds;
+        let r_sym = (&r + r.transpose()) * 0.5;
+        let eig = r_sym.symmetric_eigen();
+        let mut x = DMatrix::zeros(n, n);
+        for k in 0..n {
+            let lam = eig.eigenvalues[k].max(0.0);
+            if lam > 0.0 {
+                let v = eig.eigenvectors.column(k);
+                x += (v * v.transpose()) * lam;
+            }
+        }
+        x = (&x + x.transpose()) * 0.5;
+        ds = &x - &r;
+        y = x.clone();
+        for i in 0..n {
+            y[(i, i)] = 1.0;
+        }
+        let max_diag_err = (0..n)
+            .map(|i| (x[(i, i)] - 1.0).abs())
+            .fold(0.0_f64, f64::max);
+        if max_diag_err < 1e-12 {
+            break;
+        }
+    }
+    // Final exact PSD clip + congruent D^{-1/2} X D^{-1/2} normalization guarantees symmetry,
+    // exact unit diagonal, off-diagonals in [-1, 1], and exact positive semi-definiteness.
+    let y_sym = (&y + y.transpose()) * 0.5;
+    let eig = y_sym.symmetric_eigen();
+    let mut x = DMatrix::zeros(n, n);
+    for k in 0..n {
+        let lam = eig.eigenvalues[k].max(0.0);
+        if lam > 0.0 {
+            let v = eig.eigenvectors.column(k);
+            x += (v * v.transpose()) * lam;
+        }
+    }
+    x = (&x + x.transpose()) * 0.5;
+    let inv_sqrt: Vec<f64> = (0..n)
+        .map(|i| {
+            let d = x[(i, i)];
+            if d > 0.0 { 1.0 / d.sqrt() } else { 1.0 }
+        })
+        .collect();
+    let mut corr = DMatrix::from_fn(n, n, |i, j| {
+        if i == j {
+            1.0
+        } else {
+            (x[(i, j)] * inv_sqrt[i] * inv_sqrt[j]).clamp(-1.0, 1.0)
+        }
+    });
+    corr = (&corr + corr.transpose()) * 0.5;
+    corr
+}
+
 impl GaussianPrior {
     fn from_covariance(cov: &DMatrix<f64>, label: &str) -> Result<Self, String> {
-        let p = cov.nrows();
-        let sym = (cov + cov.transpose()) * 0.5;
+        Self::from_matrix(cov, label, "covariance")
+    }
+
+    fn from_matrix(mat: &DMatrix<f64>, label: &str, matrix_kind: &str) -> Result<Self, String> {
+        let p = mat.nrows();
+        let sym = (mat + mat.transpose()) * 0.5;
         let eig = sym.symmetric_eigen();
         let max_ev = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
         let min_ev = eig.eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
         if max_ev <= 0.0 {
             if min_ev < -1e-10 {
-                return Err(format!("{label}: covariance has negative eigenvalue {min_ev}"));
+                return Err(format!(
+                    "{label}: {matrix_kind} has negative eigenvalue {min_ev}"
+                ));
             }
             return Ok(GaussianPrior::Whitened {
                 factor: DMatrix::zeros(p, 0),
@@ -1297,7 +1596,7 @@ impl GaussianPrior {
         }
         if min_ev < -1e-10 * max_ev.max(1.0) {
             return Err(format!(
-                "{label}: covariance is not positive semi-definite (min eigenvalue {min_ev}, max {max_ev})"
+                "{label}: {matrix_kind} is not positive semi-definite (min eigenvalue {min_ev}, max {max_ev})"
             ));
         }
         let tol = 1e-11 * max_ev;
@@ -1564,6 +1863,106 @@ impl Slv1Likelihood {
     }
 
     fn fit_from(&self, fixed_r: Option<f64>, start: Option<&[f64]>) -> Result<FitResult, String> {
+        let k = self.n_nuisances();
+        // `PHYS-17`: For full-rank SLv1 (`theta_i == nuis[i]`), enforce physical positivity
+        // `mu_i = b_i + r * s_i + theta_i >= 0` as an exact box bound (and in free-r fits via the
+        // exact linear bijection `u_i = theta_i + r * s_i >= -b_i`) so empty bins at `mu_i = 0`
+        // converge cleanly instead of stalling at an infinite wall with zero gradient.
+        if matches!(self.prior, GaussianPrior::FullRank { .. })
+            && k == self.n_bins()
+            && start.is_none_or(|s| s.len() == k + 1)
+        {
+            if let Some(r) = fixed_r {
+                let mut bounds = self.bounds.clone();
+                for (i, bnd) in bounds.iter_mut().enumerate().take(k) {
+                    let eps = if self.observed[i] == 0.0 { 0.0 } else { 1e-12 };
+                    let lo = -(self.background[i] + r * self.signal_nominal[i]) + eps;
+                    bnd.0 = bnd.0.max(lo);
+                }
+                let mut st = start.unwrap_or(&self.initial).to_vec();
+                st[k] = r;
+                for i in 0..k {
+                    if st[i] < bounds[i].0 {
+                        st[i] = bounds[i].0;
+                    } else if st[i] > bounds[i].1 {
+                        st[i] = bounds[i].1;
+                    }
+                }
+                return minimize_objective(
+                    &self.names,
+                    &self.initial,
+                    &bounds,
+                    &[],
+                    &[("r".to_string(), r)],
+                    Some(&st),
+                    &|p| self.nll_and_grad(p),
+                );
+            } else {
+                // Free-r bijection: `u_i = theta_i + r * s_i`, `mu_i = b_i + u_i >= 0`.
+                let mut u_bounds = self.bounds.clone();
+                for (i, bnd) in u_bounds.iter_mut().enumerate().take(k) {
+                    let eps = if self.observed[i] == 0.0 { 0.0 } else { 1e-12 };
+                    bnd.0 = bnd.0.max(-self.background[i] + eps);
+                }
+                let p0 = start.unwrap_or(&self.initial);
+                let mut u0 = vec![0.0; k + 1];
+                let r0 = p0[k].clamp(u_bounds[k].0, u_bounds[k].1);
+                u0[k] = r0;
+                for i in 0..k {
+                    let ui = p0[i] + r0 * self.signal_nominal[i];
+                    u0[i] = ui.clamp(u_bounds[i].0, u_bounds[i].1);
+                }
+                let mut res = minimize_objective(
+                    &self.names,
+                    &u0,
+                    &u_bounds,
+                    &[],
+                    &[],
+                    Some(&u0),
+                    &|u| {
+                        let r = u[k];
+                        let mut orig = vec![0.0; k + 1];
+                        for i in 0..k {
+                            orig[i] = u[i] - r * self.signal_nominal[i];
+                        }
+                        orig[k] = r;
+                        let (nll, g_orig) = self.nll_and_grad(&orig);
+                        if !nll.is_finite() {
+                            return (f64::INFINITY, vec![0.0; k + 1]);
+                        }
+                        let mut g_u = g_orig;
+                        let shift_dr: f64 = (0..k)
+                            .map(|i| self.signal_nominal[i] * g_u[i])
+                            .sum();
+                        g_u[k] -= shift_dr;
+                        (nll, g_u)
+                    },
+                )?;
+                let r_hat = res.point[k];
+                for i in 0..k {
+                    res.point[i] -= r_hat * self.signal_nominal[i];
+                }
+                res.values = res.point.clone();
+                if res.covariance.nrows() == k + 1 && res.covariance.iter().all(|v| v.is_finite()) {
+                    let mut a = DMatrix::identity(k + 1, k + 1);
+                    for i in 0..k {
+                        a[(i, k)] = -self.signal_nominal[i];
+                    }
+                    let cov_orig = &a * &res.covariance * a.transpose();
+                    res.covariance = (&cov_orig + cov_orig.transpose()) * 0.5;
+                    for i in 0..=k {
+                        let v = res.covariance[(i, i)];
+                        res.errors[i] = if v.is_finite() && v >= 0.0 {
+                            v.sqrt()
+                        } else {
+                            f64::NAN
+                        };
+                    }
+                }
+                return Ok(res);
+            }
+        }
+
         let fixed: Vec<(String, f64)> = match fixed_r {
             Some(r) => vec![("r".to_string(), r)],
             None => Vec::new(),
@@ -1592,6 +1991,12 @@ impl Slv1Likelihood {
             self.with_data(obs_a, Some(vec![0.0; k]))
         } else {
             let b_fit = self.fit(Some(0.0))?;
+            if !b_fit.converged || !b_fit.nll.is_finite() {
+                return Err(format!(
+                    "Slv1Likelihood::limits: background-only fit (r = 0) did not converge ({})",
+                    b_fit.message
+                ));
+            }
             let exp_b: Vec<f64> = self
                 .expected(&b_fit.point)
                 .into_iter()
@@ -1860,10 +2265,50 @@ impl Slv2Likelihood {
             }
         }
 
-        // Build active sub-matrix of rho for GaussianPrior
+        // Build active sub-matrix of rho for GaussianPrior (`PHYS-16`):
+        // The element-wise correlation transform can break positive semi-definiteness even when
+        // the input covariance is PSD. Under `allow_clamp`, project to the nearest PSD correlation
+        // matrix with an explicit warning; otherwise fail naming the correlation matrix.
         let na = active_bins.len();
-        let rho_active = DMatrix::from_fn(na, na, |r, col| rho[(active_bins[r], active_bins[col])]);
-        let prior = GaussianPrior::from_covariance(&rho_active, "Slv2Likelihood")?;
+        let mut rho_active =
+            DMatrix::from_fn(na, na, |r, col| rho[(active_bins[r], active_bins[col])]);
+        if na > 0 {
+            let sym_rho = (&rho_active + rho_active.transpose()) * 0.5;
+            let eig = sym_rho.symmetric_eigen();
+            let max_ev = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
+            let min_ev = eig.eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
+            if min_ev < -1e-10 * max_ev.max(1.0) {
+                if !allow_clamp {
+                    return Err(format!(
+                        "Slv2Likelihood: transformed correlation matrix is not positive semi-definite \
+                         (min eigenvalue {min_ev:.4}, max {max_ev:.4}); pass --allow-clamp or use \
+                         Slv2Likelihood::new_clamped to project to nearest PSD correlation matrix"
+                    ));
+                }
+                let projected = project_nearest_psd_correlation(&rho_active);
+                let mut max_delta = 0.0_f64;
+                for r in 0..na {
+                    for col in 0..na {
+                        let d = (projected[(r, col)] - rho_active[(r, col)]).abs();
+                        if d > max_delta {
+                            max_delta = d;
+                        }
+                        rho[(active_bins[r], active_bins[col])] = projected[(r, col)];
+                    }
+                }
+                warnings.push(format!(
+                    "Slv2Likelihood: transformed correlation matrix was not positive semi-definite \
+                     (min eigenvalue {min_ev:.4}, max {max_ev:.4}); projected to nearest PSD \
+                     correlation matrix (max |delta_rho| = {max_delta:.4})"
+                ));
+                rho_active = projected;
+            }
+        }
+        let prior = GaussianPrior::from_matrix(
+            &rho_active,
+            "Slv2Likelihood",
+            "transformed correlation matrix",
+        )?;
 
         let k = prior.n_nuisances();
         let mut names: Vec<String> = (0..k).map(|i| format!("theta_{i}")).collect();
@@ -2053,12 +2498,147 @@ impl Slv2Likelihood {
         self.fit_from(fixed_r, None)
     }
 
+    /// Per-active-bin feasible theta bounds enforcing `mu_i(r, theta_i) >= 0` (or `>= 1e-12` when `n_i > 0`)
+    /// for full-rank SLv2 at fixed `r` (`PHYS-17`).
+    fn full_rank_theta_bounds_at_r(&self, r: f64) -> Vec<(f64, f64)> {
+        let k = self.n_nuisances();
+        let mut bounds = self.bounds.clone();
+        for (idx, &i) in self.active_bins.iter().enumerate().take(k) {
+            let eps = if self.observed[i] == 0.0 { 0.0 } else { 1e-12 };
+            let q = r * self.signal_nominal[i] + self.a[i] - eps;
+            let bi = self.b[i];
+            let ci = self.c[i];
+            if ci.abs() <= 1e-15 {
+                if bi > 0.0 {
+                    bounds[idx].0 = bounds[idx].0.max(-q / bi);
+                }
+            } else if ci > 0.0 {
+                let disc = bi * bi - 4.0 * ci * q;
+                if disc > 0.0 {
+                    let s = disc.sqrt();
+                    let r_hi = if q >= 0.0 && bi > 0.0 {
+                        -2.0 * q / (bi + s)
+                    } else {
+                        (-bi + s) / (2.0 * ci)
+                    };
+                    bounds[idx].0 = bounds[idx].0.max(r_hi);
+                }
+            } else {
+                // ci < 0: downward-opening parabola; feasible interval is [lo, hi] when disc > 0
+                let disc = bi * bi - 4.0 * ci * q;
+                if disc > 0.0 {
+                    let s = disc.sqrt();
+                    let lo = (-bi + s) / (2.0 * ci);
+                    let hi = (-bi - s) / (2.0 * ci);
+                    if lo <= hi {
+                        bounds[idx].0 = bounds[idx].0.max(lo);
+                        bounds[idx].1 = bounds[idx].1.min(hi);
+                    }
+                }
+            }
+        }
+        bounds
+    }
+
     fn fit_from(&self, fixed_r: Option<f64>, start: Option<&[f64]>) -> Result<FitResult, String> {
+        let k = self.n_nuisances();
+        let is_full_rank = matches!(self.prior, GaussianPrior::FullRank { .. })
+            && k == self.active_bins.len()
+            && start.is_none_or(|s| s.len() == k + 1);
+        if is_full_rank {
+            if let Some(r) = fixed_r {
+                let bounds = self.full_rank_theta_bounds_at_r(r);
+                let mut st = start.unwrap_or(&self.initial).to_vec();
+                st[k] = r;
+                for i in 0..k {
+                    if bounds[i].0 <= bounds[i].1 {
+                        st[i] = st[i].clamp(bounds[i].0, bounds[i].1);
+                    }
+                }
+                return minimize_objective(
+                    &self.names,
+                    &self.initial,
+                    &bounds,
+                    &[],
+                    &[("r".to_string(), r)],
+                    Some(&st),
+                    &|p| self.nll_and_grad(p),
+                );
+            } else if self.active_bins.iter().all(|&i| self.c[i].abs() <= 1e-15 && self.b[i] > 0.0)
+            {
+                // Symmetric full-rank SLv2 (`C_i == 0`): exact linear bijection `u_idx = theta_idx + r * s_i / B_i`
+                let mut u_bounds = self.bounds.clone();
+                for (idx, &i) in self.active_bins.iter().enumerate() {
+                    let eps = if self.observed[i] == 0.0 { 0.0 } else { 1e-12 };
+                    u_bounds[idx].0 = u_bounds[idx].0.max((-self.a[i] + eps) / self.b[i]);
+                }
+                let p0 = start.unwrap_or(&self.initial);
+                let mut u0 = vec![0.0; k + 1];
+                let r0 = p0[k].clamp(u_bounds[k].0, u_bounds[k].1);
+                u0[k] = r0;
+                for (idx, &i) in self.active_bins.iter().enumerate() {
+                    let ui = p0[idx] + r0 * self.signal_nominal[i] / self.b[i];
+                    u0[idx] = ui.clamp(u_bounds[idx].0, u_bounds[idx].1);
+                }
+                let mut res = minimize_objective(
+                    &self.names,
+                    &u0,
+                    &u_bounds,
+                    &[],
+                    &[],
+                    Some(&u0),
+                    &|u| {
+                        let r = u[k];
+                        let mut orig = vec![0.0; k + 1];
+                        for (idx, &i) in self.active_bins.iter().enumerate() {
+                            orig[idx] = u[idx] - r * self.signal_nominal[i] / self.b[i];
+                        }
+                        orig[k] = r;
+                        let (nll, g_orig) = self.nll_and_grad(&orig);
+                        if !nll.is_finite() {
+                            return (f64::INFINITY, vec![0.0; k + 1]);
+                        }
+                        let mut g_u = g_orig;
+                        let shift_dr: f64 = self
+                            .active_bins
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, &i)| (self.signal_nominal[i] / self.b[i]) * g_u[idx])
+                            .sum();
+                        g_u[k] -= shift_dr;
+                        (nll, g_u)
+                    },
+                )?;
+                let r_hat = res.point[k];
+                for (idx, &i) in self.active_bins.iter().enumerate() {
+                    res.point[idx] -= r_hat * self.signal_nominal[i] / self.b[i];
+                }
+                res.values = res.point.clone();
+                if res.covariance.nrows() == k + 1 && res.covariance.iter().all(|v| v.is_finite()) {
+                    let mut a = DMatrix::identity(k + 1, k + 1);
+                    for (idx, &i) in self.active_bins.iter().enumerate() {
+                        a[(idx, k)] = -self.signal_nominal[i] / self.b[i];
+                    }
+                    let cov_orig = &a * &res.covariance * a.transpose();
+                    res.covariance = (&cov_orig + cov_orig.transpose()) * 0.5;
+                    for i in 0..=k {
+                        let v = res.covariance[(i, i)];
+                        res.errors[i] = if v.is_finite() && v >= 0.0 {
+                            v.sqrt()
+                        } else {
+                            f64::NAN
+                        };
+                    }
+                }
+                return Ok(res);
+            }
+        }
+
         let fixed: Vec<(String, f64)> = match fixed_r {
             Some(r) => vec![("r".to_string(), r)],
             None => Vec::new(),
         };
-        minimize_objective(
+        let res = minimize_objective(
             &self.names,
             &self.initial,
             &self.bounds,
@@ -2066,7 +2646,32 @@ impl Slv2Likelihood {
             &fixed,
             start,
             &|p| self.nll_and_grad(p),
-        )
+        )?;
+        // Fallback for skewed full-rank SLv2 free-r fit if an empty bin hit the `mu = 0` wall at r = 0:
+        if fixed_r.is_none() && is_full_rank && !res.converged {
+            if let Ok(r0_fit) = self.fit_from(Some(0.0), start) {
+                if r0_fit.converged && r0_fit.nll.is_finite() {
+                    let (_, g_r0) = self.nll_and_grad(&r0_fit.point);
+                    // Check if moving r > 0 increases the profiled NLL (confirming r = 0 boundary optimum)
+                    let dr = 1e-4;
+                    let r_step_worse = self
+                        .fit_from(Some(dr), Some(&r0_fit.point))
+                        .is_ok_and(|f| f.converged && f.nll >= r0_fit.nll - 1e-12);
+                    if g_r0[k].is_finite() && r_step_worse {
+                        let mut out = r0_fit;
+                        out.names = self.names.clone();
+                        out.values = out.point.clone();
+                        out.errors = vec![f64::NAN; k + 1];
+                        out.covariance = DMatrix::from_element(k + 1, k + 1, f64::NAN);
+                        if !out.at_bound.iter().any(|n| n == "r") {
+                            out.at_bound.push("r".into());
+                        }
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+        Ok(res)
     }
 
     /// Asymptotic CLs upper limits (observed and 5 expected quantiles) for `SLv2`.
@@ -2082,6 +2687,12 @@ impl Slv2Likelihood {
             self.with_data(obs_a, Some(vec![0.0; k]))
         } else {
             let b_fit = self.fit(Some(0.0))?;
+            if !b_fit.converged || !b_fit.nll.is_finite() {
+                return Err(format!(
+                    "Slv2Likelihood::limits: background-only fit (r = 0) did not converge ({})",
+                    b_fit.message
+                ));
+            }
             let exp_b: Vec<f64> = self
                 .expected(&b_fit.point)
                 .into_iter()

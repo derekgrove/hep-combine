@@ -35,16 +35,15 @@ pub fn apply_builtin(
         "multisignalmodel" | "multisignal" | "multi_signal" => {
             apply_multi_signal(model, &spec.options)
         }
-        "interferencemodel" | "interference" | "hh_interference" | "higgswidth" => {
-            let force_sbi = short.eq_ignore_ascii_case("higgswidth");
-            apply_interference(model, &spec.options, force_sbi)
+        "interferencemodel" | "interference" | "hh_interference" => {
+            apply_interference(model, &spec.options)
         }
-        "cvcf" | "kvkf" | "k3" | "kappavkappaf" => apply_cvcf(model, &spec.options, false),
-        "cvcfinv" | "kvkfinv" | "k3inv" => apply_cvcf(model, &spec.options, true),
-        "c5" | "k1" => apply_kappas(model, &spec.options, KappaVariant::C5),
-        "c7" | "k2" => apply_kappas(model, &spec.options, KappaVariant::C7),
-        "c7inv" | "k2inv" => apply_kappas(model, &spec.options, KappaVariant::C7Inv),
-        "k2undet" => apply_kappas(model, &spec.options, KappaVariant::C7Undet),
+        "cvcf" | "kvkf" | "k3" | "kappavkappaf" => apply_cvcf(model, &spec.options, spec.mass, false),
+        "cvcfinv" | "kvkfinv" | "k3inv" => apply_cvcf(model, &spec.options, spec.mass, true),
+        "c5" | "k1" => apply_kappas(model, &spec.options, spec.mass, KappaVariant::C5),
+        "c7" | "k2" => apply_kappas(model, &spec.options, spec.mass, KappaVariant::C7),
+        "c7inv" | "k2inv" => apply_kappas(model, &spec.options, spec.mass, KappaVariant::C7Inv),
+        "k2undet" => apply_kappas(model, &spec.options, spec.mass, KappaVariant::C7Undet),
         "floatingxshiggs" | "floating_xs_higgs" => apply_floating_xs_higgs(model, &spec.options),
         "rvrf" | "rvrfxshiggs" | "rv_rf" => apply_rvrf(model, &spec.options),
         "rwzrz" | "rwz" | "rwzhiggs" => {
@@ -66,7 +65,7 @@ pub fn apply_builtin(
                 && !short.to_ascii_lowercase().contains("smeft");
             apply_stxs_eft(model, &spec.options, is_hel)
         }
-        "twohiggs" | "twohdm" | "2hdm" => apply_twohdm(model, &spec.options),
+        "twohiggs" | "twohdm" | "2hdm" => apply_twohdm(model, &spec.options, spec.mass),
         "higgsplusbsm" | "bsm_higgs" | "bsmhiggs" => {
             apply_higgs_plus_bsm(model, &spec.options, false)
         }
@@ -570,7 +569,6 @@ fn split_quoted_formula(inner: &str) -> Result<(String, String), String> {
 fn apply_interference(
     model: &mut Model,
     options: &[String],
-    force_sbi: bool,
 ) -> Result<PhysicsModelSummary, String> {
     let old_pois = model.pois.clone();
     let ye_before = model.yield_exprs.len();
@@ -580,7 +578,7 @@ fn apply_interference(
 
     let mut scaling_data_path: Option<String> = None;
     let mut explicit_pois_raw: Option<String> = None;
-    let mut mode: Option<String> = if force_sbi { Some("sbi".into()) } else { None };
+    let mut mode: Option<String> = None;
     let mut verbose = false;
     let mut kl_range = (-20.0, 20.0);
     let mut kt_range = (-5.0, 5.0);
@@ -696,7 +694,7 @@ fn apply_interference(
             }
         };
         match effective_mode {
-            "sbi" | "higgswidth" => {
+            "sbi" => {
                 apply_interference_sbi(
                     model,
                     &sbi_poi_raw,
@@ -896,11 +894,12 @@ fn apply_interference_json(
                     named = named.replace(&format!("@{slot}"), aname);
                 }
                 a_exprs.push(named);
-            } else if ps.contains('*')
-                || ps.contains('+')
-                || ps.contains('-') && !ps.contains('[')
-                || ps.contains('/')
-                || ps.contains('^')
+            } else if !ps.contains('[')
+                && (ps.contains('*')
+                    || ps.contains('+')
+                    || ps.contains('-')
+                    || ps.contains('/')
+                    || ps.contains('^'))
             {
                 a_exprs.push(ps.to_string());
             } else {
@@ -1330,13 +1329,41 @@ struct SmHiggsParams {
 }
 
 impl SmHiggsParams {
-    /// Exact LHCHXSWG YR4/YR5 tables matching Combine `data/lhc-hxswg/sm/br/BR4.txt` and
-    /// `data/lhc-hxswg/couplings/*.txt` at $m_H = 125.00$ / $125.09$ GeV across 7/8/13/13.6/14 TeV.
-    fn for_mass_energy(mass: f64, energy: &str) -> Self {
-        // Linear interpolation between 125.00 and 125.09 GeV (clamped to [125.00, 125.38])
-        let t = ((mass - 125.0) / 0.09).clamp(0.0, 4.222);
+    /// LHCHXSWG YR4 tables matching Combine `data/lhc-hxswg/sm/br/BR4.txt` and
+    /// `data/lhc-hxswg/couplings/*.txt` anchored at $m_H = 125.00$ / $125.09$ GeV across
+    /// 7/8/13/14 TeV (plus linear interpolation for approximate 13.6 TeV).
+    ///
+    /// Provenance:
+    /// - Branching ratios (`br_*`): LHCHXSWG YR4 `data/lhc-hxswg/sm/br/BR4.txt` at 125.00 and
+    ///   125.09 GeV (`SMHiggsBuilder.py:52-74`).
+    /// - `r_vbf`: `data/lhc-hxswg/couplings/R_VBF_{7,8,13,14}TeV.txt` (`SMHiggsBuilder.py:98-117`).
+    /// - `r_vh`: LHCHXSWG YR4 13 TeV $\sigma_{ZH}/\sigma_{WH} = 0.888/1.383 \approx 0.642$
+    ///   (hep-combine extension for merged `VH_*` processes).
+    /// - `ggh`: `data/lhc-hxswg/couplings/ggH_{7,8,13,14}TeV.txt` (`SMHiggsBuilder.py:118-154`).
+    /// - `ggzh`: `data/lhc-hxswg/couplings/ggZH_{7,8,13,14}TeV.txt` (`SMHiggsBuilder.py:215-243`).
+    /// - `thq` / `thw`: hardcoded tables in Combine `SMHiggsBuilder.py:245-265` at $m_H = 125$ GeV.
+    /// - `hgluglu` / `hgg` / `hzg`: `data/lhc-hxswg/couplings/Gamma_H{gluongluon,gammagamma,Zgamma}.txt`
+    ///   at $m_H = 125$ GeV (`SMHiggsBuilder.py:155-214`).
+    fn for_mass_energy(mass: f64, energy: &str) -> Result<(Self, Vec<String>), String> {
+        if !mass.is_finite() || !(125.00 - 1e-9..=125.38 + 1e-9).contains(&mass) {
+            return Err(format!(
+                "SM Higgs tables: mass m_H = {mass} GeV lies outside the supported [125.00, 125.38] GeV range \
+                 (anchored at 125.00 and 125.09 GeV from LHCHXSWG YR4 BR4.txt)"
+            ));
+        }
+        let mut warnings = Vec::new();
+        if mass > 125.09 + 1e-9 {
+            warnings.push(format!(
+                "WARNING: SM Higgs branching ratios at m_H = {mass:.2} GeV are linearly extrapolated \
+                 above the 125.00/125.09 GeV LHCHXSWG YR4 anchor points"
+            ));
+        }
+
+        // Linear interpolation anchored at 125.00 and 125.09 GeV (strictly within [125.00, 125.38])
+        let t = (mass - 125.0) / 0.09;
         let lerp = |a: f64, b: f64| a + t * (b - a);
 
+        // LHCHXSWG YR4 BR4.txt (125.00 GeV -> 125.09 GeV)
         let br_hbb = lerp(5.824e-1, 5.809e-1);
         let br_htt = lerp(6.272e-2, 6.256e-2);
         let br_hmm = lerp(2.176e-4, 2.171e-4);
@@ -1348,30 +1375,43 @@ impl SmHiggsParams {
         let br_hww = lerp(2.137e-1, 2.152e-1);
         let br_hzz = lerp(2.619e-2, 2.641e-2);
 
+        // Provenance for tHq / tHW: exact tables from Combine SMHiggsBuilder.py:245-265
+        // (coefficients for kt^2, kW^2, kt*kW at m_H = 125 GeV).
         let (r_vbf, ggh, ggzh, thq, thw) = match energy {
             "7TeV" => (
                 0.3520084567,
                 [1.043, 0.002, -0.041, -0.005, 0.0006, 0.00002],
                 [0.349, 0.0005, 2.256, 0.004, -1.595, -0.015],
-                [3.099, 3.980, -6.078],
-                [2.306, 1.697, -3.003],
+                [3.099, 3.980, -6.078], // SMHiggsBuilder.py:246
+                [2.306, 1.697, -3.003], // SMHiggsBuilder.py:261
             ),
             "8TeV" => (
                 0.3540983607,
                 [1.042, 0.002, -0.040, -0.005, 0.0005, 0.00002],
                 [0.372, 0.0004, 2.302, 0.003, -1.663, -0.013],
-                [2.984, 3.886, -5.870],
-                [2.426, 1.818, -3.244],
+                [2.984, 3.886, -5.870], // SMHiggsBuilder.py:247
+                [2.426, 1.818, -3.244], // SMHiggsBuilder.py:262
+            ),
+            "13TeV" => (
+                0.3639833449,
+                [1.04, 0.002, -0.038, -0.005, 0.0004, 0.00002],
+                [0.456, 0.0004, 2.455, 0.003, -1.902, -0.011],
+                [2.633, 3.578, -5.211], // SMHiggsBuilder.py:248
+                [2.909, 2.310, -4.220], // SMHiggsBuilder.py:263
             ),
             "14TeV" => (
                 0.3653374233,
                 [1.039, 0.002, -0.037, -0.005, 0.0004, 0.00002],
                 [0.468, 0.0004, 2.475, 0.003, -1.935, -0.010],
-                [2.582, 3.538, -5.120],
-                [2.988, 2.397, -4.385],
+                [2.582, 3.538, -5.120], // SMHiggsBuilder.py:249
+                [2.988, 2.397, -4.385], // SMHiggsBuilder.py:264
             ),
             "13p6TeV" | "13.6TeV" => {
-                // Run 3 13.6 TeV: linearly interpolated 60% from 13 TeV -> 14 TeV
+                warnings.push(
+                    "WARNING: SM Higgs coupling table at 13.6 TeV is not tabulated in Combine/YR4; \
+                     approximating via 60% linear interpolation between 13 TeV and 14 TeV tables"
+                        .into(),
+                );
                 let w = 0.6;
                 let mix = |a: f64, b: f64| a + w * (b - a);
                 (
@@ -1396,59 +1436,60 @@ impl SmHiggsParams {
                     [mix(2.909, 2.988), mix(2.310, 2.397), mix(-4.220, -4.385)],
                 )
             }
-            _ => (
-                // Default: 13TeV
-                0.3639833449,
-                [1.04, 0.002, -0.038, -0.005, 0.0004, 0.00002],
-                [0.456, 0.0004, 2.455, 0.003, -1.902, -0.011],
-                [2.633, 3.578, -5.211],
-                [2.909, 2.310, -4.220],
-            ),
+            other => {
+                return Err(format!(
+                    "SM Higgs tables: unsupported center-of-mass energy '{other}' \
+                     (supported: 7TeV, 8TeV, 13TeV, 14TeV, and approximate 13p6TeV)"
+                ));
+            }
         };
 
-        Self {
-            br_hbb,
-            br_htt,
-            br_hmm,
-            br_hcc,
-            br_hss,
-            br_hgluglu,
-            br_hgg,
-            br_hzg,
-            br_hww,
-            br_hzz,
-            r_vbf,
-            r_vh: 0.642,
-            ggh,
-            ggzh,
-            thq,
-            thw,
-            hgluglu: [1.111385465, 1.156395457e-2, -1.229494194e-1],
-            hgg: [
-                7.1482e-2,
-                1.9444e-5,
-                1.5887,
-                -1.7672e-3,
-                -0.67400,
-                8.3495e-3,
-                2.3464e-5,
-                -1.9077e-3,
-                4.2720e-5,
-                9.0143e-3,
-            ],
-            hzg: [
-                3.4687e-3,
-                3.0408e-6,
-                1.1180,
-                -1.7675e-4,
-                -0.12455,
-                3.1761e-3,
-                2.3809e-9,
-                -5.2753e-6,
-                1.6882e-7,
-                9.4771e-5,
-            ],
-        }
+        Ok((
+            Self {
+                br_hbb,
+                br_htt,
+                br_hmm,
+                br_hcc,
+                br_hss,
+                br_hgluglu,
+                br_hgg,
+                br_hzg,
+                br_hww,
+                br_hzz,
+                r_vbf,
+                r_vh: 0.642,
+                ggh,
+                ggzh,
+                thq,
+                thw,
+                hgluglu: [1.111385465, 1.156395457e-2, -1.229494194e-1],
+                hgg: [
+                    7.1482e-2,
+                    1.9444e-5,
+                    1.5887,
+                    -1.7672e-3,
+                    -0.67400,
+                    8.3495e-3,
+                    2.3464e-5,
+                    -1.9077e-3,
+                    4.2720e-5,
+                    9.0143e-3,
+                ],
+                hzg: [
+                    3.4687e-3,
+                    3.0408e-6,
+                    1.1180,
+                    -1.7675e-4,
+                    -0.12455,
+                    3.1761e-3,
+                    2.3809e-9,
+                    -5.2753e-6,
+                    1.6882e-7,
+                    9.4771e-5,
+                ],
+            },
+            warnings,
+        ))
     }
 
     fn sum_sm_br(&self) -> f64 {
@@ -1489,26 +1530,29 @@ fn parse_higgs_prod_dec(channel: &str, process: &str, default_energy: &str) -> R
         }
     };
 
-    // Decay mode: prefer process suffix after '_', then channel name
-    let mut found_decay: Option<String> = None;
-    if let Some((_, suffix)) = process.rsplit_once('_') {
-        let lower = suffix.to_ascii_lowercase();
-        for &d in KNOWN_DECAYS {
-            if lower == d || lower.contains(d) {
-                found_decay = Some(d.to_string());
-                break;
-            }
-        }
+    // Decay mode matching Combine `PhysicsModel.py:300-322`:
+    // - If `process` contains `_`, extract decay ONLY from the trailing `_<suffix>` (never silently
+    //   falling back to `channel` when `process` carries a non-decay postfix);
+    // - Otherwise inspect `channel`;
+    // - Return an error whenever multiple known Higgs decay modes match ambiguously.
+    let decay_source = if let Some((_, suffix)) = process.rsplit_once('_') {
+        suffix
+    } else {
+        channel
+    };
+    let lower = decay_source.to_ascii_lowercase();
+    let matches: Vec<&str> = KNOWN_DECAYS
+        .iter()
+        .copied()
+        .filter(|&d| lower.contains(d))
+        .collect();
+    if matches.len() > 1 {
+        return Err(format!(
+            "Higgs model: ambiguous decay mode in {channel}/{process}: '{decay_source}' matches multiple decays [{}]",
+            matches.join(", ")
+        ));
     }
-    if found_decay.is_none() {
-        let ch_lower = channel.to_ascii_lowercase();
-        for &d in KNOWN_DECAYS {
-            if ch_lower.contains(d) {
-                found_decay = Some(d.to_string());
-                break;
-            }
-        }
-    }
+    let found_decay = matches.first().map(|&d| d.to_string());
 
     let combined = format!("{process}:{channel}");
     let energy = if combined.contains("13p6TeV") || combined.contains("13.6TeV") {
@@ -1687,16 +1731,25 @@ fn build_kappa_helpers(
         tbl.br_hww,
         tbl.br_hzz
     );
-    let bsm_denom = match (br_inv, br_undet) {
-        (Some(bi), Some(bu)) => format!("* (1.0 - ({bi}) - ({bu}))"),
-        (Some(bi), None) => format!("* (1.0 - ({bi}))"),
-        (None, Some(bu)) => format!("* (1.0 - ({bu}))"),
-        (None, None) => String::new(),
+    // Guard BSM denominator `1 - BRinv - BRundet > 0` so unphysical points inside the POI box
+    // evaluate as non-finite (NLL = +inf) instead of yielding 0 or negative partial/total widths
+    // (`PHYS-18`), while preserving Combine's exact `BRundet` POI parameterization.
+    let denom_expr = match (br_inv, br_undet) {
+        (Some(bi), Some(bu)) => {
+            let f = format!("1.0 - ({bi}) - ({bu})");
+            format!("(({f}) > 0.0 ? (({br_sum:.15e}) * ({f})) : (0.0 / 0.0))")
+        }
+        (Some(bi), None) => {
+            let f = format!("1.0 - ({bi})");
+            format!("(({f}) > 0.0 ? (({br_sum:.15e}) * ({f})) : (0.0 / 0.0))")
+        }
+        (None, Some(bu)) => {
+            let f = format!("1.0 - ({bu})");
+            format!("(({f}) > 0.0 ? (({br_sum:.15e}) * ({f})) : (0.0 / 0.0))")
+        }
+        (None, None) => format!("({br_sum:.15e})"),
     };
-    h.insert(
-        "kappa_H2".into(),
-        format!("({num}) / (({br_sum:.15e}) {bsm_denom})"),
-    );
+    h.insert("kappa_H2".into(), format!("({num}) / ({denom_expr})"));
     h
 }
 
@@ -1712,7 +1765,16 @@ fn bind_higgs_cells(
     verbose: bool,
     notes: &mut Vec<String>,
 ) -> Result<(), String> {
+    // Validate default mass/energy eagerly even if card has 0 signal cells
+    let (_, default_warns) = SmHiggsParams::for_mass_energy(mass, default_energy)?;
+    for w in default_warns {
+        if !notes.contains(&w) {
+            eprintln!("{w}");
+            notes.push(w);
+        }
+    }
     let mut cache: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut warned_vh_energy = false;
     let n_cells = model.cells.len();
     for i in 0..n_cells {
         if !model.is_signal[i] {
@@ -1728,9 +1790,26 @@ fn bind_higgs_cells(
                  (include one of _hgg, _hzz, _hww, _hbb, _htt, _hmm, _hzg, _hcc, _hgluglu, _hinv)"
             )
         })?;
-        let helpers = cache
-            .entry(energy.clone())
-            .or_insert_with(|| helpers_for_energy(&SmHiggsParams::for_mass_energy(mass, &energy)));
+        if prod == "VH" && energy != "13TeV" && !warned_vh_energy {
+            warned_vh_energy = true;
+            let w = format!(
+                "WARNING: {prefix}: merged VH production at {energy} uses 13 TeV sigma_ZH/sigma_WH = 0.642 \
+                 (split WH and ZH processes for exact {energy} weighting)"
+            );
+            eprintln!("{w}");
+            notes.push(w);
+        }
+        if !cache.contains_key(&energy) {
+            let (tbl, warns) = SmHiggsParams::for_mass_energy(mass, &energy)?;
+            for w in warns {
+                if !notes.contains(&w) {
+                    eprintln!("{w}");
+                    notes.push(w);
+                }
+            }
+            cache.insert(energy.clone(), helpers_for_energy(&tbl));
+        }
+        let helpers = &cache[&energy];
 
         let formula = if decay == "hinv" {
             if let Some(bi) = br_inv_var {
@@ -1803,6 +1882,7 @@ fn warn_if_dead_mh(
 fn apply_cvcf(
     model: &mut Model,
     options: &[String],
+    default_mass: Option<f64>,
     default_inv: bool,
 ) -> Result<PhysicsModelSummary, String> {
     let old_pois = model.pois.clone();
@@ -1812,18 +1892,26 @@ fn apply_cvcf(
     let mut notes = Vec::new();
 
     let mut add_inv = default_inv;
-    let mut mass = 125.0;
+    let mut mass = default_mass.unwrap_or(125.0);
     let mut energy = "13TeV".to_string();
     let mut kv_range = (0.0, 2.0);
     let mut kf_range = (-2.0, 2.0);
     let mut mh_range: Option<(f64, f64)> = None;
+    let mut bru_explicit = false;
     let mut verbose = false;
 
     for po in options {
         if po == "verbose" {
             verbose = true;
-        } else if po == "BRU=0" || po == "BRU=1" {
-            // Accepted for Combine CLI compatibility (we avoid Combine's phantom unconstrained BRU vars)
+        } else if po == "BRU=0" {
+            bru_explicit = true;
+        } else if po == "BRU=1" || po == "BRU=true" || po == "BRU=yes" {
+            return Err(
+                "BRU=1 partial-width uncertainty nuisances are not yet implemented; pass BRU=0 or omit"
+                    .into(),
+            );
+        } else if po.starts_with("BRU=") {
+            return Err(format!("cVcF: unsupported option '{po}' (expected BRU=0)"));
         } else if po == "doBSM=1" || po == "addInvisible=1" || po == "floatbrinv=1" {
             add_inv = true;
         } else if po == "doBSM=0" || po == "addInvisible=0" || po == "floatbrinv=0" {
@@ -1839,10 +1927,20 @@ fn apply_cvcf(
         } else if let Some(v) = po.strip_prefix("higgsMassRange=") {
             mh_range = Some(parse_range_pair(v)?);
         } else if po.starts_with("dohmm=") || po.starts_with("dohzg=") || po.starts_with("dohcc") {
-            // Accepted for LHCHCGModels option compatibility
+            return Err(format!(
+                "cVcF: option '{po}' is not supported by cVcF/K3 (all fermions share kappa_F and loops are resolved)"
+            ));
         } else {
             return Err(format!("cVcF: unknown physics option '{po}'"));
         }
+    }
+
+    if !bru_explicit {
+        notes.push(
+            "WARNING: cVcF: partial-width theoretical uncertainty nuisances (Combine default BRU=1) \
+             are not enabled; running with BRU=0 (pass BRU=0 explicitly to silence)"
+                .into(),
+        );
     }
 
     let (kv_idx, a1) = ensure_parameter(model, "kappa_V", 1.0, kv_range, false, true)?;
@@ -1932,6 +2030,7 @@ enum KappaVariant {
 fn apply_kappas(
     model: &mut Model,
     options: &[String],
+    default_mass: Option<f64>,
     variant: KappaVariant,
 ) -> Result<PhysicsModelSummary, String> {
     let old_pois = model.pois.clone();
@@ -1943,21 +2042,29 @@ fn apply_kappas(
     let resolved = variant == KappaVariant::C5;
     let mut add_inv = matches!(variant, KappaVariant::C7Inv | KappaVariant::C7Undet);
     let mut add_undet = variant == KappaVariant::C7Undet;
-    let mut do_hmm = model.cells.iter().any(|(b, p)| {
-        p.to_ascii_lowercase().contains("hmm") || b.to_ascii_lowercase().contains("hmm")
-    });
+    // Explicit `dohmm=0|1` only (default `false` so models without H->mumu do not get an
+    // unconstrained flat `kappa_mu` direction; Combine's LHCHCGModels defaults `promote_hmm=True`).
+    let mut do_hmm = false;
     let mut do_hzg = false;
     let mut add_kc = false;
-    let mut mass = 125.0;
+    let mut mass = default_mass.unwrap_or(125.0);
     let mut energy = "13TeV".to_string();
     let mut mh_range: Option<(f64, f64)> = None;
+    let mut bru_explicit = false;
     let mut verbose = false;
 
     for po in options {
         if po == "verbose" {
             verbose = true;
-        } else if po == "BRU=0" || po == "BRU=1" {
-            // Compatible option; avoids phantom unconstrained BRU params
+        } else if po == "BRU=0" {
+            bru_explicit = true;
+        } else if po == "BRU=1" || po == "BRU=true" || po == "BRU=yes" {
+            return Err(
+                "BRU=1 partial-width uncertainty nuisances are not yet implemented; pass BRU=0 or omit"
+                    .into(),
+            );
+        } else if po.starts_with("BRU=") {
+            return Err(format!("c5/c7: unsupported option '{po}' (expected BRU=0)"));
         } else if po == "dohmm=1" || po == "dohmm" {
             do_hmm = true;
         } else if po == "dohmm=0" {
@@ -1980,11 +2087,19 @@ fn apply_kappas(
             energy = v.to_string();
         } else if let Some(v) = po.strip_prefix("higgsMassRange=") {
             mh_range = Some(parse_range_pair(v)?);
-        } else if po.starts_with("dohcc") {
-            // Accepted for LHCHCGModels compatibility
+        } else if po.starts_with("dohccgluglu=") {
+            // Combine no-op on K1/K2 (LHCHCGModels.py:87-98 only affects ratio models)
         } else {
             return Err(format!("c5/c7: unknown physics option '{po}'"));
         }
+    }
+
+    if !bru_explicit {
+        notes.push(
+            "WARNING: kappa model: partial-width theoretical uncertainty nuisances (Combine default BRU=1) \
+             are not enabled; running with BRU=0 (pass BRU=0 explicitly to silence)"
+                .into(),
+        );
     }
 
     // Core 5 tree-level couplings (exact Combine LHCHCGModels bounds)
@@ -2047,7 +2162,8 @@ fn apply_kappas(
             pois.push(izg);
             Some("kappa_Zgam")
         } else {
-            None
+            // Upstream Combine LHCHCGModels.py:512-515: K2 without `dohzg` sets Scaling_hzg = kappa_gam^2.
+            Some("kappa_gam")
         };
         (Some("kappa_g"), Some("kappa_gam"), kzgam)
     };
@@ -2084,6 +2200,14 @@ fn apply_kappas(
     } else {
         None
     };
+
+    if add_inv && add_undet {
+        notes.push(
+            "NOTE: K2Undet requires physical domain 1 - BRinv - BRundet > 0; points with \
+             BRinv + BRundet >= 1 evaluate as non-finite (NLL = +inf)"
+                .into(),
+        );
+    }
 
     let label = match variant {
         KappaVariant::C5 => "c5",
@@ -2470,7 +2594,7 @@ fn apply_rwzrz(
         }
     }
 
-    let tbl = SmHiggsParams::for_mass_energy(125.0, "13TeV");
+    let (tbl, _) = SmHiggsParams::for_mass_energy(125.0, "13TeV")?;
     let (e_vbf, a_vbf) = compile_named_expr(
         &format!(
             "Rhzz * (Rwz + ({:.15e})) / ({:.15e})",
@@ -2862,8 +2986,8 @@ fn builtin_eft_preset(name: &str) -> Result<EftParametrization, String> {
 
     let mut bins = Vec::new();
     match name.to_ascii_lowercase().as_str() {
-        "stage0_smeft" | "stage0" => {}
-        "stage1_2_smeft" | "stage1_2" => {
+        "illustrative" | "stage0_smeft" | "stage0" => {}
+        "illustrative_stage1_2" | "stage1_2_smeft" | "stage1_2" => {
             bins.push(EftBinEntry {
                 pattern: ".*/ggH_0J.*".into(),
                 poly: EftPoly {
@@ -2902,7 +3026,9 @@ fn builtin_eft_preset(name: &str) -> Result<EftParametrization, String> {
         }
         other => {
             return Err(format!(
-                "STXS/EFT: unknown built-in SMEFT preset '{other}' (expected 'stage0_smeft' or 'stage1_2_smeft'; for HEL-basis STXStoEFTModel supply an explicit paramFile=)"
+                "STXS/EFT: unknown built-in illustrative SMEFT preset '{other}' \
+                 (expected 'illustrative', 'stage0_smeft', or 'stage1_2_smeft'; for publication-grade \
+                 SMEFT or HEL-basis STXStoEFTModel supply an explicit paramFile=<file.toml|json>)"
             ));
         }
     }
@@ -3153,12 +3279,22 @@ fn apply_stxs_eft(
             );
         } else if let Some(v) = po.strip_prefix("higgsMassRange=") {
             mh_range = Some(parse_range_pair(v)?);
-        } else if po.starts_with("BRU=")
-            || po.starts_with("STXSU=")
+        } else if po == "BRU=0" {
+            // Explicitly disabled partial-width uncertainties
+        } else if po == "BRU=1" || po == "BRU=true" || po == "BRU=yes" {
+            return Err(
+                "BRU=1 partial-width uncertainty nuisances are not yet implemented; pass BRU=0 or omit"
+                    .into(),
+            );
+        } else if po.starts_with("BRU=") {
+            return Err(format!("STXS/EFT: unsupported option '{po}' (expected BRU=0)"));
+        } else if po.starts_with("STXSU=")
             || po.starts_with("stage0=")
             || po.starts_with("freezeOtherParameters=")
         {
-            // Compatible Combine options
+            return Err(format!(
+                "STXS/EFT: Combine option '{po}' is not yet implemented"
+            ));
         } else {
             return Err(format!("STXS/EFT: unknown physics option '{po}'"));
         }
@@ -3171,14 +3307,33 @@ fn apply_stxs_eft(
             "STXStoEFTModel (HEL basis: cG, cA, cu, cd, cl, cHW, cHB, cWW) is distinct from \
              STXStoSMEFTModel (Warsaw basis: cHG, cHW, cHB, cHbox, cuH, cdH) and has no built-in \
              HEL preset; supply an explicit HEL parameterization via 'paramFile=<file.toml|json>' \
-             or use 'STXStoSMEFTModel' for the Warsaw-basis SMEFT presets"
+             or use 'STXStoSMEFTModel' with an explicit 'paramFile=' (or 'preset=illustrative')"
                 .into(),
         );
     }
 
-    let param = match &param_file {
-        Some(p) => load_eft_parametrization(Path::new(p))?,
-        None => builtin_eft_preset(preset_name.as_deref().unwrap_or("stage0_smeft"))?,
+    // `PHYS-04`: Fail closed when neither `paramFile=` nor an explicit `preset=` is provided
+    // so Combine-named `STXStoSMEFTModel` never silently runs on the hard-coded 6-operator table.
+    let param = match (&param_file, &preset_name) {
+        (Some(p), _) => load_eft_parametrization(Path::new(p))?,
+        (None, Some(pname)) => {
+            let w = format!(
+                "WARNING: STXStoSMEFTModel: using built-in illustrative 6-operator SMEFT table \
+                 (preset='{pname}'); for publication-grade results supply an explicit \
+                 parameterization via paramFile=<file.json|toml>"
+            );
+            eprintln!("{w}");
+            notes.push(w);
+            builtin_eft_preset(pname)?
+        }
+        (None, None) => {
+            return Err(
+                "STXStoSMEFTModel requires an explicit SMEFT parameterization file via \
+                 'paramFile=<file.json|toml>'; to use the built-in illustrative 6-operator table \
+                 for testing pass 'preset=illustrative' (or 'preset=stage1_2_smeft') explicitly"
+                    .into(),
+            );
+        }
     };
 
     let mut scale_of: HashMap<String, f64> = HashMap::new();
@@ -3290,7 +3445,11 @@ fn apply_stxs_eft(
                     let sp = p_poly.to_formula(&scale_of, include_quad)?;
                     let sd = d_poly.to_formula(&scale_of, include_quad)?;
                     let st = tot_poly.to_formula(&scale_of, include_quad)?;
-                    Some(format!("({sp}) * ({sd}) / ({st})"))
+                    // Guard total-width denominator S_tot > 0 so crossing a linear/quadratic EFT
+                    // pole evaluates as non-finite (NLL = +inf) instead of flipping yield signs (`PHYS-18`).
+                    Some(format!(
+                        "(({st}) > 0.0 ? (({sp}) * ({sd}) / ({st})) : (0.0 / 0.0))"
+                    ))
                 }
             } else {
                 Some(p_poly.to_formula(&scale_of, include_quad)?)
@@ -3371,7 +3530,11 @@ fn apply_stxs_eft(
 /// `-sin(alpha)/cos(beta) = sin(beta - alpha) - tanbeta * cos(beta - alpha)`.
 ///
 /// Explicitly avoids Combine `AdditionalModels.py:336`'s sign bug in `tana` and `tanbeta=0` `0/0` NaN!
-fn apply_twohdm(model: &mut Model, options: &[String]) -> Result<PhysicsModelSummary, String> {
+fn apply_twohdm(
+    model: &mut Model,
+    options: &[String],
+    default_mass: Option<f64>,
+) -> Result<PhysicsModelSummary, String> {
     let old_pois = model.pois.clone();
     let ye_before = model.yield_exprs.len();
     let fc_before = model.formula_constraints.len();
@@ -3381,7 +3544,7 @@ fn apply_twohdm(model: &mut Model, options: &[String]) -> Result<PhysicsModelSum
     let mut thdm_type: u8 = 2;
     let mut cosbma_range = (-1.0, 1.0);
     let mut tanbeta_range = (0.05, 50.0);
-    let mut mass = 125.0;
+    let mut mass = default_mass.unwrap_or(125.0);
     let mut energy = "13TeV".to_string();
     let mut mh_range: Option<(f64, f64)> = None;
     let mut verbose = false;
@@ -3568,12 +3731,25 @@ fn apply_higgs_plus_bsm(
             sm_range = parse_range_pair(v)?;
         } else if let Some(v) = po.strip_prefix("muBSMRange=").or_else(|| po.strip_prefix("rRange=")) {
             bsm_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("smPattern=") {
+        } else if let Some(v) = po
+            .strip_prefix("smPattern=")
+            .or_else(|| po.strip_prefix("smRegex="))
+        {
             sm_re_str = Some(v.to_string());
-        } else if let Some(v) = po.strip_prefix("bsmPattern=") {
+        } else if let Some(v) = po
+            .strip_prefix("bsmPattern=")
+            .or_else(|| po.strip_prefix("bsmRegex="))
+        {
             bsm_re_str = Some(v.to_string());
         } else if po.starts_with("higgsMass") || po == "mHAsPOI" || po == "mHSMAsPOI" {
-            // Accepted for TwoHiggsModels option compatibility
+            return Err(format!(
+                "{}: option '{po}' is not yet implemented",
+                if combine_twohiggs_names {
+                    "twoHiggsUnconstrained"
+                } else {
+                    "HiggsPlusBSM"
+                }
+            ));
         } else {
             return Err(format!("HiggsPlusBSM: unknown physics option '{po}'"));
         }
@@ -3613,38 +3789,24 @@ fn apply_higgs_plus_bsm(
         .transpose()
         .map_err(|e| format!("HiggsPlusBSM: invalid bsmPattern: {e}"))?;
 
+    // Upstream `TwoHiggsModels.py:29-37`:
+    // - Processes ending in `_SM` (or matching user-supplied `smPattern`/`smRegex`) are scaled by
+    //   `r_SM` EVEN IF declared as background!
+    // - Non-SM signal processes (including plain `ggH`/`qqH`) are scaled by the BSM POI `r` (`mu_BSM`).
+    // - Ordinary non-SM background processes remain unscaled (`YieldScale::One`).
+    let mut bsm_scaled_cells = 0usize;
     for i in 0..model.cells.len() {
-        if !model.is_signal[i] {
-            model.cell_yield_scale[i] = YieldScale::One;
-            continue;
-        }
         let ch = &model.channel_of[model.cell_bin[i]];
         let p = &model.cells[i].1;
-        let is_sm = if let Some(re) = &bsm_re {
-            if re.is_match(p) {
-                false
-            } else {
-                sm_re.as_ref().is_none_or(|r| r.is_match(p))
-            }
+        let matches_bsm_override = bsm_re.as_ref().is_some_and(|re| re.is_match(p));
+        let is_sm = if matches_bsm_override {
+            false
         } else if let Some(re) = &sm_re {
             re.is_match(p)
+        } else if combine_twohiggs_names {
+            p.ends_with("_SM")
         } else {
-            // Default classification: explicit `_SM` or SM Higgs production without BSM markers
-            let p_low = p.to_ascii_lowercase();
-            let looks_bsm = p_low.contains("bsm")
-                || p_low.starts_with("h2")
-                || p_low.starts_with("x_")
-                || p_low.starts_with("phi")
-                || p_low.starts_with("a_")
-                || p_low.starts_with("heavy");
-            if looks_bsm {
-                false
-            } else if p.ends_with("_SM") || p.contains("_SM_") || p == "SMH" || p == "smH" {
-                true
-            } else {
-                let head = p.split('_').next().unwrap_or(p);
-                KNOWN_PROD.contains(&head)
-            }
+            p.ends_with("_SM") || p.contains("_SM_") || p == "SMH" || p == "smH"
         };
 
         if is_sm {
@@ -3652,12 +3814,27 @@ fn apply_higgs_plus_bsm(
             if verbose {
                 notes.push(format!("{ch}/{p} -> {sm_name}"));
             }
-        } else {
+        } else if model.is_signal[i] || matches_bsm_override {
             model.cell_yield_scale[i] = YieldScale::Param(bsm_idx);
+            bsm_scaled_cells += 1;
             if verbose {
                 notes.push(format!("{ch}/{p} -> {bsm_name}"));
             }
+        } else {
+            model.cell_yield_scale[i] = YieldScale::One;
         }
+    }
+
+    if bsm_scaled_cells == 0 {
+        let model_label = if combine_twohiggs_names {
+            "twoHiggsUnconstrained"
+        } else {
+            "HiggsPlusBSM"
+        };
+        return Err(format!(
+            "{model_label}: BSM POI '{bsm_name}' scales 0 cells (no non-SM signal process matched; \
+             mark SM Higgs processes with '_SM' and declare BSM Higgs processes as signal)"
+        ));
     }
 
     let pois = if sm_as_poi {
@@ -3709,7 +3886,7 @@ fn apply_singlet_mixing(
         } else if po == "verbose" {
             verbose = true;
         } else if po.starts_with("higgsMass") || po == "mHAsPOI" || po == "mHSMAsPOI" {
-            // Accepted for compatibility
+            return Err(format!("singletMixing: option '{po}' is not yet implemented"));
         } else {
             return Err(format!("singletMixing: unknown physics option '{po}'"));
         }
@@ -3728,8 +3905,11 @@ fn apply_singlet_mixing(
         }
         pois.push(br_idx);
         if use_visible_mu {
-            let (e_sm, a_sm) =
-                compile_named_expr("max(0.0, 1.0 - r / (1.0 - BR_BSM))", &helpers, model)?;
+            let (e_sm, a_sm) = compile_named_expr(
+                "((1.0 - BR_BSM) > 0.0 ? max(0.0, 1.0 - r / (1.0 - BR_BSM)) : (0.0 / 0.0))",
+                &helpers,
+                model,
+            )?;
             let (s_sm, _) = expr_to_yield_scale(model, "singlet_sm_vis", e_sm, a_sm)?;
             (s_sm, YieldScale::Param(r_idx))
         } else {
@@ -3745,24 +3925,33 @@ fn apply_singlet_mixing(
         (s_sm, YieldScale::Param(r_idx))
     };
 
+    // Match `TwoHiggsBase.getYieldScale` (`TwoHiggsModels.py:29-37`):
+    // `*_SM` processes receive SM singlet scaling even when declared as background.
+    let mut bsm_scaled_cells = 0usize;
     for i in 0..model.cells.len() {
-        if !model.is_signal[i] {
-            model.cell_yield_scale[i] = YieldScale::One;
-            continue;
-        }
         let ch = &model.channel_of[model.cell_bin[i]];
         let p = &model.cells[i].1;
-        if p.ends_with("_SM") || p.contains("_SM_") {
+        if p.ends_with("_SM") {
             model.cell_yield_scale[i] = sm_scale;
             if verbose {
                 notes.push(format!("{ch}/{p} -> SM singlet scaling"));
             }
-        } else {
+        } else if model.is_signal[i] {
             model.cell_yield_scale[i] = bsm_scale;
+            bsm_scaled_cells += 1;
             if verbose {
                 notes.push(format!("{ch}/{p} -> BSM singlet scaling"));
             }
+        } else {
+            model.cell_yield_scale[i] = YieldScale::One;
         }
+    }
+    if bsm_scaled_cells == 0 {
+        return Err(
+            "singletMixing: BSM POI 'r' scales 0 cells (no non-SM signal process matched; \
+             mark SM Higgs processes with '_SM' and declare BSM Higgs processes as signal)"
+                .into(),
+        );
     }
 
     model.redefine_pois(pois)?;

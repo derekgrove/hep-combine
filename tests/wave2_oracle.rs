@@ -2016,7 +2016,11 @@ hh_sr autoMCStats 0 0 1
         &mut m_eft_lin,
         &PhysicsModelSpec::new(
             "STXStoSMEFT",
-            vec!["linear_only=1".into(), "pois=cHG,cHW".into()],
+            vec![
+                "preset=illustrative".into(),
+                "linear_only=1".into(),
+                "pois=cHG,cHW".into(),
+            ],
         ),
     )
     .unwrap();
@@ -2027,7 +2031,11 @@ hh_sr autoMCStats 0 0 1
         &mut m_eft_lq,
         &PhysicsModelSpec::new(
             "STXStoSMEFT",
-            vec!["linquad_only=1".into(), "pois=cHG,cHW".into()],
+            vec![
+                "preset=illustrative".into(),
+                "linquad_only=1".into(),
+                "pois=cHG,cHW".into(),
+            ],
         ),
     )
     .unwrap();
@@ -2055,7 +2063,11 @@ hh_sr autoMCStats 0 0 1
         &mut m_chg,
         &PhysicsModelSpec::new(
             "STXStoSMEFT",
-            vec!["linquad_only=1".into(), "pois=cHG".into()],
+            vec![
+                "preset=illustrative".into(),
+                "linquad_only=1".into(),
+                "pois=cHG".into(),
+            ],
         ),
     )
     .unwrap();

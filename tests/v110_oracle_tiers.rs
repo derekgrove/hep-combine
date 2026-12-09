@@ -1021,7 +1021,9 @@ fn hs3_v02_and_pyhf_v100_roundtrip_parity_and_determinism() {
             "120",
             1e-6,
             true,
-            None,
+            // Gaussian-constrained non-`lumi` rateParam (`tf param 1 0.1`) has no faithful pyhf
+            // v1.0.0 modifier (`normfactor` is unconstrained, PHYS-10); HS3 v0.2 stays exact.
+            Some("rateParam"),
         ),
         (
             "shape_plain",
@@ -1169,7 +1171,9 @@ fn hs3_v02_and_pyhf_v100_roundtrip_parity_and_determinism() {
 
 #[test]
 fn pyhf_in_memory_datacard_asymmetric_lnn_lumi_rateparam_roundtrip() {
-    let card_text = r#"
+    // 1. Gaussian-constrained non-`lumi` rateParam MUST be refused loudly by pyhf export (`PHYS-10`)
+    //    while staying exact in HS3 v0.2!
+    let constrained_rp_card = r#"
 imax 3
 jmax 1
 kmax *
@@ -1186,6 +1190,38 @@ lumi_lnn     lnN     1.025   1.025   1.025   1.025   1.025   1.025
 jes_asym     lnN     0.91/1.12 0.96/1.05 0.92/1.11 0.95/1.06 - 0.98/1.03
 bkg_scale    rateParam * bkg 1.0 [0.2,4.0]
 bkg_scale    param   1.0 0.15
+"#;
+    let card_refused = parse("in_mem_constrained_rp.txt", constrained_rp_card).unwrap();
+    let orig_refused = Model::new(&card_refused, None).unwrap();
+    let pyhf_err = datacard_to_pyhf(&card_refused, "125")
+        .expect_err("Gaussian-constrained non-lumi rateParam must be refused in pyhf v1.0.0");
+    assert!(
+        pyhf_err.contains("bkg_scale") && pyhf_err.contains("rateParam"),
+        "expected clear constrained-rateParam error, got: {pyhf_err}"
+    );
+    let hs3_refused = datacard_to_hs3(&card_refused, "125", "in_mem_constrained").unwrap();
+    let hs3_refused_rt = import_model_from_hs3_json(&hs3_refused).unwrap();
+    verify_model_inference_parity("in_mem constrained HS3", &orig_refused, &hs3_refused_rt, 1e-6);
+
+    // 2. Unconstrained `bkg_scale` rateParam + Gaussian-constrained `lumi` rateParam + asymmetric lnN
+    //    round-trip cleanly through pyhf, pyhf_to_datacard, and HS3!
+    let card_text = r#"
+imax 3
+jmax 1
+kmax *
+------------
+bin          sr1     sr2     cr
+observation  28      19      112
+------------
+bin          sr1     sr1     sr2     sr2     cr      cr
+process      sig     bkg     sig     bkg     sig     bkg
+process      0       1       0       1       0       1
+rate         7.5     18.0    5.0     14.0    0.4     105.0
+------------
+jes_asym     lnN     0.91/1.12 0.96/1.05 0.92/1.11 0.95/1.06 - 0.98/1.03
+lumi         rateParam * * 1.0 [0.5,1.5]
+lumi         param   1.0 0.025
+bkg_scale    rateParam * bkg 1.0 [0.2,4.0]
 "#;
     let card = parse("in_mem.txt", card_text).unwrap();
     let orig = Model::new(&card, None).unwrap();

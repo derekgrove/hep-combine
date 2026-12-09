@@ -118,6 +118,41 @@ fn rewrite_named_to_positional(expr_text: &str, param_names: &[String]) -> Strin
     out
 }
 
+/// Discover parameter names referenced inside an external HS3 `generic_function` expression
+/// when the optional `"parameters"` list is omitted (e.g. `"expression": "mu*mu"`).
+fn infer_expression_params(expr_text: &str, known_params: &HashMap<String, usize>) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = expr_text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b':')
+            {
+                i += 1;
+            }
+            let ident = &expr_text[start..i];
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let is_call = j < bytes.len() && bytes[j] == b'(';
+            if !is_call
+                && known_params.contains_key(ident)
+                && !out.iter().any(|p| p == ident)
+            {
+                out.push(ident.to_string());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Default finite bound magnitude emitted when a `Model` parameter has an infinite bound,
 /// because both the official `pyhf` `v1.0.0` schema and ROOT's HS3 `RooJSONFactoryWSTool`
 /// require finite numeric bounds (never `null`).
@@ -321,6 +356,10 @@ pub fn export_model_to_hs3_json(model: &Model, name: &str) -> Result<String, Str
 
     // Emit per-channel histfactory_dist and binned data
     let mut channel_bin_meta: Vec<Value> = Vec::new();
+    // Track parameters already covered by a `histfactory_dist` `normsys`/`histosys` with
+    // `"constraint": "Gauss"` so ROOT `RooJSONFactoryWSTool` does not double-count standard N(0,1)
+    // constraints when importing (`PHYS-02`).
+    let mut hf_gauss_params: HashSet<usize> = HashSet::new();
     for (ch_name, ch_bins) in &channels {
         let nb = ch_bins.len();
         let bin_to_loc: HashMap<usize, usize> = ch_bins
@@ -425,6 +464,7 @@ pub fn export_model_to_hs3_json(model: &Model, name: &str) -> Result<String, Str
                 let constraint = if model.is_flat(k) {
                     "Uniform"
                 } else {
+                    hf_gauss_params.insert(k);
                     "Gauss"
                 };
                 let mut data_obj = Map::new();
@@ -523,6 +563,7 @@ pub fn export_model_to_hs3_json(model: &Model, name: &str) -> Result<String, Str
                     let constraint = if model.is_flat(m.param) {
                         "Uniform"
                     } else {
+                        hf_gauss_params.insert(m.param);
                         "Gauss"
                     };
                     modifiers.push(json!({
@@ -823,10 +864,42 @@ pub fn export_model_to_hs3_json(model: &Model, name: &str) -> Result<String, Str
     }
 
     // Auxiliary constraint distributions (Gaussian / bifurcated Gaussian)
+    // Track every auxiliary observable `<p>_obs` referenced by an emitted constraint distribution
+    // so it is declared in both `default_values` (const=true) and `domains[0].axes` for ROOT 6.34
+    // `RooJSONFactoryWSTool` compatibility (`PHYS-02`).
+    let mut emitted_aux_obs: Vec<(String, f64, (f64, f64))> = Vec::new();
+    let mut emitted_aux_obs_seen: HashSet<String> = HashSet::new();
+    let mut register_aux_obs = |k: usize, obs_name: &str| {
+        if emitted_aux_obs_seen.insert(obs_name.to_string()) {
+            let val = model.gobs.get(k).copied().unwrap_or(0.0);
+            let (raw_lo, raw_hi) = model
+                .gobs_bounds
+                .get(k)
+                .copied()
+                .unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
+            let (glo, ghi) = finite_json_bounds(raw_lo, raw_hi, val);
+            emitted_aux_obs.push((obs_name.to_string(), val, (glo, ghi)));
+        }
+    };
+
     for c in &model.constraints {
+        // Skip emitting a duplicate external Gaussian constraint when the parameter is already
+        // represented by a standard N(0,1) `normsys`/`histosys` inside `histfactory_dist`
+        // (avoids double-counting constraints in ROOT 6.34 `RooJSONFactoryWSTool`, while our
+        // importer restores the default N(0,1) constraint per-parameter).
+        let covered_by_hf_default = hf_gauss_params.contains(&c.index)
+            && !c.is_asymmetric()
+            && (c.sigma_up - 1.0).abs() < 1e-15
+            && c.mean.abs() < 1e-15
+            && model.gobs.get(c.index).copied().unwrap_or(0.0).abs() < 1e-15
+            && !ignored_set.contains(&c.index);
+        if covered_by_hf_default {
+            continue;
+        }
         let p_name = model.names.get(c.index).cloned().unwrap_or_default();
         let cname = format!("constr_{p_name}");
         let gobs_name = format!("{p_name}_obs");
+        register_aux_obs(c.index, &gobs_name);
         let mut obj = Map::new();
         obj.insert("name".into(), json!(cname));
         if c.is_asymmetric() {
@@ -854,6 +927,7 @@ pub fn export_model_to_hs3_json(model: &Model, name: &str) -> Result<String, Str
         let p_name = model.names.get(k).cloned().unwrap_or_default();
         let cname = format!("constr_pois_{p_name}");
         let gobs_name = format!("{p_name}_obs");
+        register_aux_obs(k, &gobs_name);
         let mut obj = Map::new();
         obj.insert("name".into(), json!(cname));
         obj.insert("type".into(), json!("poisson_dist"));
@@ -894,7 +968,7 @@ pub fn export_model_to_hs3_json(model: &Model, name: &str) -> Result<String, Str
     }
 
     // Domains (parameter bounds — always finite numbers, never `null`, for ROOT RooJSONFactoryWSTool)
-    let domain_axes: Vec<Value> = model
+    let mut domain_axes: Vec<Value> = model
         .names
         .iter()
         .enumerate()
@@ -908,9 +982,16 @@ pub fn export_model_to_hs3_json(model: &Model, name: &str) -> Result<String, Str
             })
         })
         .collect();
+    for (obs_name, _, (glo, ghi)) in &emitted_aux_obs {
+        domain_axes.push(json!({
+            "name": obs_name,
+            "min": glo,
+            "max": ghi,
+        }));
+    }
 
     // Parameter points: initial values & global observables
-    let init_params: Vec<Value> = model
+    let mut init_params: Vec<Value> = model
         .names
         .iter()
         .enumerate()
@@ -922,6 +1003,13 @@ pub fn export_model_to_hs3_json(model: &Model, name: &str) -> Result<String, Str
             })
         })
         .collect();
+    for (obs_name, obs_val, _) in &emitted_aux_obs {
+        init_params.push(json!({
+            "name": obs_name,
+            "value": obs_val,
+            "const": true,
+        }));
+    }
     let gobs_params: Vec<Value> = model
         .names
         .iter()
@@ -1129,7 +1217,33 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
     }
 
     let mut channel_dists: Vec<(&Value, Option<&Value>)> = Vec::new();
-    if let Some(lh) = likelihoods_arr.first().and_then(Value::as_object) {
+    // Honour `analyses[0].likelihood` by name (`PHYS-03`); error loudly on unknown likelihood,
+    // missing distribution, or missing dataset instead of silently falling back or zero-filling.
+    let selected_lh: Option<&serde_json::Map<String, Value>> =
+        if let Some(lh_name) = analyses_arr
+            .first()
+            .and_then(|a| a.get("likelihood"))
+            .and_then(Value::as_str)
+        {
+            let found = likelihoods_arr
+                .iter()
+                .find(|l| l.get("name").and_then(Value::as_str) == Some(lh_name))
+                .and_then(Value::as_object)
+                .ok_or_else(|| {
+                    format!(
+                        "import_model_from_hs3_json: analysis references unknown likelihood '{lh_name}'"
+                    )
+                })?;
+            Some(found)
+        } else {
+            likelihoods_arr.first().and_then(Value::as_object)
+        };
+
+    if let Some(lh) = selected_lh {
+        let lh_name = lh
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("<unnamed>");
         let d_names = lh
             .get("distributions")
             .and_then(Value::as_array)
@@ -1141,20 +1255,45 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         for (i, dn) in d_names.iter().enumerate() {
-            if let Some(dname) = dn.as_str() {
-                if let Some(&dist) = dist_by_name.get(dname) {
-                    if dist.get("type").and_then(Value::as_str) == Some("histfactory_dist") {
-                        let dat = dat_names
-                            .get(i)
-                            .and_then(Value::as_str)
-                            .and_then(|k| data_by_name.get(k).copied());
-                        channel_dists.push((dist, dat));
-                    }
+            let dname = dn.as_str().ok_or_else(|| {
+                format!(
+                    "import_model_from_hs3_json: likelihood '{lh_name}' distributions[{i}] must be a string"
+                )
+            })?;
+            let &dist = dist_by_name.get(dname).ok_or_else(|| {
+                format!(
+                    "import_model_from_hs3_json: likelihood '{lh_name}' references missing distribution '{dname}'"
+                )
+            })?;
+            if dist.get("type").and_then(Value::as_str) == Some("histfactory_dist") {
+                let dat_key = dat_names.get(i).and_then(Value::as_str).ok_or_else(|| {
+                    format!(
+                        "import_model_from_hs3_json: likelihood '{lh_name}' missing data entry at index {i} for distribution '{dname}'"
+                    )
+                })?;
+                let &dat = data_by_name.get(dat_key).ok_or_else(|| {
+                    format!(
+                        "import_model_from_hs3_json: likelihood '{lh_name}' references missing dataset '{dat_key}' for distribution '{dname}'"
+                    )
+                })?;
+                channel_dists.push((dist, Some(dat)));
+            }
+        }
+        if let Some(aux_names) = lh.get("aux_distributions").and_then(Value::as_array) {
+            for (i, an) in aux_names.iter().enumerate() {
+                let aname = an.as_str().ok_or_else(|| {
+                    format!(
+                        "import_model_from_hs3_json: likelihood '{lh_name}' aux_distributions[{i}] must be a string"
+                    )
+                })?;
+                if !dist_by_name.contains_key(aname) {
+                    return Err(format!(
+                        "import_model_from_hs3_json: likelihood '{lh_name}' references missing aux_distribution '{aname}'"
+                    ));
                 }
             }
         }
-    }
-    if channel_dists.is_empty() {
+    } else {
         for d in distributions {
             if d.get("type").and_then(Value::as_str) == Some("histfactory_dist") {
                 let dname = d.get("name").and_then(Value::as_str).unwrap_or("");
@@ -1165,8 +1304,13 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
                 let dat = data_by_name
                     .get(&format!("data_{ch}"))
                     .or_else(|| data_by_name.get(ch))
-                    .copied();
-                channel_dists.push((d, dat));
+                    .copied()
+                    .ok_or_else(|| {
+                        format!(
+                            "import_model_from_hs3_json: missing observed dataset for histfactory_dist '{dname}' (channel '{ch}')"
+                        )
+                    })?;
+                channel_dists.push((d, Some(dat)));
             }
         }
     }
@@ -1213,6 +1357,8 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
     let mut const_names: HashSet<String> = HashSet::new();
     let mut gobs_values: HashMap<String, f64> = HashMap::new();
     let mut gobs_bounds_map: HashMap<String, (f64, f64)> = HashMap::new();
+    let mut aux_pp_values: HashMap<String, f64> = HashMap::new();
+    let mut gobs_entry_names: HashSet<String> = HashSet::new();
     let mut default_param_order: Vec<String> = Vec::new();
 
     for pp in param_points_arr {
@@ -1227,6 +1373,7 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
                 if let Some(pname) = p.get("name").and_then(Value::as_str) {
                     if let Some(v) = p.get("value").and_then(Value::as_f64) {
                         init_values.insert(pname.to_string(), v);
+                        aux_pp_values.insert(pname.to_string(), v);
                     }
                     if p.get("const").and_then(Value::as_bool).unwrap_or(false) {
                         const_names.insert(pname.to_string());
@@ -1238,6 +1385,12 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
             }
         } else if pp_name == "global_observables" {
             for p in params {
+                if let Some(raw_name) = p.get("name").and_then(Value::as_str) {
+                    gobs_entry_names.insert(raw_name.to_string());
+                    if let Some(v) = p.get("value").and_then(Value::as_f64) {
+                        aux_pp_values.insert(raw_name.to_string(), v);
+                    }
+                }
                 let pname = p
                     .get("parameter")
                     .and_then(Value::as_str)
@@ -1273,13 +1426,14 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
         }
     }
 
-    // Point data entries can also provide global observables (`<param>_obs`)
+    // Point data entries can also provide global observables (`<param>_obs` or arbitrary aux name)
     for d in data_arr {
         if d.get("type").and_then(Value::as_str) == Some("point") {
             if let (Some(dname), Some(val)) = (
                 d.get("name").and_then(Value::as_str),
                 d.get("value").and_then(Value::as_f64),
             ) {
+                aux_pp_values.entry(dname.to_string()).or_insert(val);
                 if let Some(pname) = dname.strip_suffix("_obs") {
                     gobs_values.entry(pname.to_string()).or_insert(val);
                 }
@@ -1372,7 +1526,11 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
                 "import_model_from_hs3_json: channel '{ch_name}' has 0 bins"
             ));
         }
-        let obs_vals = obs_vec.unwrap_or_else(|| vec![0.0; nb]);
+        let obs_vals = obs_vec.ok_or_else(|| {
+            format!(
+                "import_model_from_hs3_json: channel '{ch_name}' is missing observed binned data 'contents'"
+            )
+        })?;
         if obs_vals.len() != nb {
             return Err(format!(
                 "import_model_from_hs3_json: channel '{ch_name}' observation length {} != {nb}",
@@ -1728,6 +1886,15 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
                         }
                     }
                 }
+                "lumi" => {
+                    if !mname.is_empty()
+                        && !lnn_names.contains(&mname.to_string())
+                        && !rp_names.contains(&mname.to_string())
+                        && !extra_names.contains(&mname.to_string())
+                    {
+                        rp_names.push(mname.to_string());
+                    }
+                }
                 "staterror" => {
                     if m.get("combine_cell_stat").is_some()
                         && !mname.is_empty()
@@ -1738,12 +1905,17 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
                         extra_names.push(mname.to_string());
                     }
                 }
-                _ => {}
+                other => {
+                    return Err(format!(
+                        "import_model_from_hs3_json: unsupported modifier type '{other}' (name '{mname}') on sample '{}'",
+                        sp.proc_name
+                    ));
+                }
             }
         }
     }
 
-    // Include any parameters referenced by functions or parameter_points or POIs
+    // Include any parameters referenced by functions or POIs
     for pname in &poi_names {
         if !lnn_names.contains(pname)
             && !rp_names.contains(pname)
@@ -1767,7 +1939,67 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
             }
         }
     }
+
+    // Identify auxiliary observable names (e.g. `lumi_obs`, `nom_alpha_syst2`, `nominalLumi`)
+    // declared in `parameter_points` for ROOT/HS3 auxiliary distributions so they are NOT imported
+    // as phantom model parameters (`PHYS-02`).
+    let mut active_model_names: HashSet<String> = HashSet::new();
+    for s in lnn_names.iter().chain(&rp_names).chain(&extra_names) {
+        active_model_names.insert(s.clone());
+    }
+    let mut aux_obs_names: HashSet<String> = HashSet::new();
+    for gname in &gobs_entry_names {
+        if !active_model_names.contains(gname) {
+            aux_obs_names.insert(gname.clone());
+        }
+    }
+    for d in distributions {
+        let dtype = d.get("type").and_then(Value::as_str).unwrap_or("");
+        if !matches!(
+            dtype,
+            "gaussian_dist" | "bifurcated_gaussian_dist" | "poisson_dist"
+        ) {
+            continue;
+        }
+        let x_s = d.get("x").and_then(Value::as_str);
+        let m_s = d.get("mean").and_then(Value::as_str);
+        if let (Some(xs), Some(ms)) = (x_s, m_s) {
+            if func_by_name.contains_key(xs) || func_by_name.contains_key(ms) {
+                continue;
+            }
+            let aux_side = if active_model_names.contains(xs) && !active_model_names.contains(ms) {
+                ms
+            } else if (active_model_names.contains(ms) && !active_model_names.contains(xs))
+                || (const_names.contains(xs) && !const_names.contains(ms))
+            {
+                xs
+            } else if const_names.contains(ms) && !const_names.contains(xs) {
+                ms
+            } else if xs.ends_with("_obs")
+                || xs.starts_with("nom_")
+                || xs.starts_with("nominal")
+                || gobs_entry_names.contains(xs)
+            {
+                xs
+            } else if ms.ends_with("_obs")
+                || ms.starts_with("nom_")
+                || ms.starts_with("nominal")
+                || gobs_entry_names.contains(ms)
+            {
+                ms
+            } else {
+                xs
+            };
+            if !active_model_names.contains(aux_side) {
+                aux_obs_names.insert(aux_side.to_string());
+            }
+        }
+    }
+
     for pname in &default_param_order {
+        if aux_obs_names.contains(pname) {
+            continue;
+        }
         if !lnn_names.contains(pname)
             && !rp_names.contains(pname)
             && !extra_names.contains(pname)
@@ -1775,17 +2007,11 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
             extra_names.push(pname.clone());
         }
     }
-    // Ensure at least one POI exists (default "r")
+    // Require an explicitly declared POI in `analyses` (`PHYS-24`: never silently pick extra_names.last())
     if poi_names.is_empty() {
-        let fallback_poi = if extra_names.contains(&"r".to_string()) {
-            "r".to_string()
-        } else if let Some(first_extra) = extra_names.last() {
-            first_extra.clone()
-        } else {
-            extra_names.push("r".to_string());
-            "r".to_string()
-        };
-        poi_names.push(fallback_poi);
+        return Err(
+            "import_model_from_hs3_json: no 'parameters_of_interest' declared in 'analyses'".into(),
+        );
     }
 
     let n_lnn = lnn_names.len();
@@ -1849,35 +2075,94 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
         }
     }
 
-    let mut has_explicit_aux = false;
+    // Helper to resolve `(param_name, optional_aux_center)` from a distribution's `x` and `mean`
+    // fields regardless of whether the model parameter sits in `x` (HistFactory style) or `mean`
+    // (Combine/HS3 style), reading the auxiliary center from the auxiliary observable's declared
+    // value when present (`PHYS-02`).
+    let resolve_aux_pair = |d: &Value| -> Option<(String, Option<f64>)> {
+        let x_val = d.get("x");
+        let m_val = d.get("mean");
+        match (x_val, m_val) {
+            (Some(Value::String(xs)), Some(Value::String(ms))) => {
+                let x_in = param_index.contains_key(xs.as_str());
+                let m_in = param_index.contains_key(ms.as_str());
+                let (p_side, aux_side) = if x_in && !m_in {
+                    (xs.as_str(), ms.as_str())
+                } else if m_in && !x_in {
+                    (ms.as_str(), xs.as_str())
+                } else if x_in && m_in {
+                    // Both in param_index: prefer non-const / non-aux-named side as parameter
+                    if const_names.contains(xs.as_str()) && !const_names.contains(ms.as_str()) {
+                        (ms.as_str(), xs.as_str())
+                    } else if const_names.contains(ms.as_str()) && !const_names.contains(xs.as_str())
+                    {
+                        (xs.as_str(), ms.as_str())
+                    } else {
+                        (ms.as_str(), xs.as_str())
+                    }
+                } else {
+                    return None;
+                };
+                let aux_center = aux_pp_values
+                    .get(aux_side)
+                    .copied()
+                    .or_else(|| gobs_values.get(p_side).copied());
+                Some((p_side.to_string(), aux_center))
+            }
+            (Some(Value::String(xs)), Some(Value::Number(mn))) => {
+                if param_index.contains_key(xs.as_str()) {
+                    Some((xs.clone(), mn.as_f64()))
+                } else {
+                    None
+                }
+            }
+            (Some(Value::Number(xn)), Some(Value::String(ms))) => {
+                if param_index.contains_key(ms.as_str()) {
+                    Some((ms.clone(), xn.as_f64()))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+
     for d in distributions {
         let dtype = d.get("type").and_then(Value::as_str).unwrap_or("");
         if dtype == "histfactory_dist" {
             continue;
         }
-        has_explicit_aux = true;
+        let dname = d.get("name").and_then(Value::as_str).unwrap_or("<unnamed>");
         match dtype {
             "gaussian_dist" | "bifurcated_gaussian_dist" => {
-                let mean_str = d.get("mean").and_then(Value::as_str).unwrap_or("");
-                if let Some(fval) = func_by_name.get(mean_str) {
+                let fn_side = d
+                    .get("mean")
+                    .and_then(Value::as_str)
+                    .filter(|s| func_by_name.contains_key(*s))
+                    .or_else(|| {
+                        d.get("x")
+                            .and_then(Value::as_str)
+                            .filter(|s| func_by_name.contains_key(*s))
+                    });
+                if let Some(fn_key) = fn_side {
+                    let fval = func_by_name[fn_key];
                     // Formula constraint (`constr`)
                     let sigma = d.get("sigma").and_then(Value::as_f64).unwrap_or(1.0);
                     let expr_raw = fval
                         .get("expression")
                         .and_then(Value::as_str)
                         .unwrap_or("0");
-                    let pnames: Vec<String> = fval
-                        .get("parameters")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|v| v.as_str().map(ToString::to_string))
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let pnames: Vec<String> = match fval.get("parameters").and_then(Value::as_array)
+                    {
+                        Some(arr) => arr
+                            .iter()
+                            .filter_map(|v| v.as_str().map(ToString::to_string))
+                            .collect(),
+                        None => infer_expression_params(expr_raw, &param_index),
+                    };
                     let rewritten = rewrite_named_to_positional(expr_raw, &pnames);
                     let expr = crate::formula::parse(&rewritten).map_err(|e| {
-                        format!("import_model_from_hs3_json: formula constraint '{mean_str}': {e}")
+                        format!("import_model_from_hs3_json: formula constraint '{fn_key}': {e}")
                     })?;
                     let mut args = Vec::with_capacity(pnames.len());
                     for pn in &pnames {
@@ -1892,7 +2177,7 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
                         .get("combine_formula_constraint_name")
                         .and_then(Value::as_str)
                         .or_else(|| d.get("name").and_then(Value::as_str))
-                        .unwrap_or(mean_str)
+                        .unwrap_or(fn_key)
                         .to_string();
                     formula_constraints.push(FormulaConstraint {
                         name: fc_name,
@@ -1900,7 +2185,8 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
                         args,
                         sigma,
                     });
-                } else if let Some(&idx) = param_index.get(mean_str) {
+                } else if let Some((param_name, aux_center)) = resolve_aux_pair(d) {
+                    let idx = param_index[&param_name];
                     let (sd, su) = if dtype == "bifurcated_gaussian_dist" {
                         (
                             d.get("sigma_down").and_then(Value::as_f64).unwrap_or(1.0),
@@ -1910,12 +2196,26 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
                         let s = d.get("sigma").and_then(Value::as_f64).unwrap_or(1.0);
                         (s, s)
                     };
+                    if !(sd.is_finite() && sd > 0.0 && su.is_finite() && su > 0.0) {
+                        return Err(format!(
+                            "import_model_from_hs3_json: constraint '{dname}' has non-positive sigma ({sd}, {su})"
+                        ));
+                    }
                     let nom_mean = d
                         .get("nominal_mean")
                         .and_then(Value::as_f64)
-                        .unwrap_or_else(|| gobs[idx]);
-                    if !gobs_values.contains_key(mean_str) {
-                        gobs[idx] = nom_mean;
+                        .or(aux_center)
+                        .unwrap_or_else(|| {
+                            if gobs_values.contains_key(&param_name) {
+                                gobs[idx]
+                            } else if idx < n_lnn {
+                                0.0
+                            } else {
+                                initial[idx]
+                            }
+                        });
+                    if !gobs_values.contains_key(&param_name) {
+                        gobs[idx] = aux_center.unwrap_or(nom_mean);
                     }
                     let c = Constraint {
                         index: idx,
@@ -1932,37 +2232,57 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
                     {
                         ignored_constraints.push(idx);
                     }
+                } else {
+                    return Err(format!(
+                        "import_model_from_hs3_json: auxiliary distribution '{dname}' ({dtype}) does not reference a known model parameter in 'x' or 'mean'"
+                    ));
                 }
             }
             "poisson_dist" => {
-                let mean_str = d.get("mean").and_then(Value::as_str).unwrap_or("");
-                if let Some(&idx) = param_index.get(mean_str) {
+                if let Some((param_name, aux_center)) = resolve_aux_pair(d) {
+                    let idx = param_index[&param_name];
                     if !poisson.contains(&idx) {
                         poisson.push(idx);
+                    }
+                    if !gobs_values.contains_key(&param_name) {
+                        if let Some(ac) = aux_center {
+                            gobs[idx] = ac;
+                        }
                     }
                     if d.get("ignored").and_then(Value::as_bool).unwrap_or(false)
                         && !ignored_constraints.contains(&idx)
                     {
                         ignored_constraints.push(idx);
                     }
+                } else {
+                    return Err(format!(
+                        "import_model_from_hs3_json: auxiliary distribution '{dname}' (poisson_dist) does not reference a known model parameter in 'x' or 'mean'"
+                    ));
                 }
             }
-            _ => {}
+            other => {
+                return Err(format!(
+                    "import_model_from_hs3_json: unsupported auxiliary distribution '{dname}' of type '{other}' \
+                     (supported: histfactory_dist, gaussian_dist, bifurcated_gaussian_dist, poisson_dist)"
+                ));
+            }
         }
     }
 
-    // For external HS3 files without explicit auxiliary distributions, attach standard N(0,1)
-    // constraints to every non-flat normsys/histosys nuisance parameter.
-    if !has_explicit_aux {
-        for (k, pname) in lnn_names.iter().enumerate() {
-            if !lnn_flat_names.contains(pname) && !constraints.iter().any(|c| c.index == k) {
-                constraints.push(Constraint {
-                    index: k,
-                    mean: 0.0,
-                    sigma_down: 1.0,
-                    sigma_up: 1.0,
-                });
-            }
+    // Track constraints per parameter (`PHYS-02`): keep the default N(0,1) constraint for EVERY
+    // non-flat normsys/histosys modifier not already covered by an explicit auxiliary distribution,
+    // regardless of whether other auxiliary distributions exist in the file.
+    for (k, pname) in lnn_names.iter().enumerate() {
+        if !lnn_flat_names.contains(pname)
+            && !constraints.iter().any(|c| c.index == k)
+            && !poisson.contains(&k)
+        {
+            constraints.push(Constraint {
+                index: k,
+                mean: 0.0,
+                sigma_down: 1.0,
+                sigma_up: 1.0,
+            });
         }
     }
 
@@ -1987,15 +2307,13 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
             continue;
         }
         let expr_raw = f.get("expression").and_then(Value::as_str).unwrap_or("1");
-        let pnames: Vec<String> = f
-            .get("parameters")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(ToString::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let pnames: Vec<String> = match f.get("parameters").and_then(Value::as_array) {
+            Some(arr) => arr
+                .iter()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .collect(),
+            None => infer_expression_params(expr_raw, &param_index),
+        };
         let rewritten = rewrite_named_to_positional(expr_raw, &pnames);
         let expr = crate::formula::parse(&rewritten)
             .map_err(|e| format!("import_model_from_hs3_json: function '{fn_name}': {e}"))?;
@@ -2277,6 +2595,21 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
                         }
                     }
                 }
+                "lumi" => {
+                    if let Some(&p_idx) = param_index.get(mname) {
+                        if p_idx >= n_lnn && p_idx < n_lnn + n_rp {
+                            let rp_j = p_idx - n_lnn;
+                            for (loc, &opt_c) in slots.iter().enumerate() {
+                                if let Some(c) = opt_c {
+                                    if active_locs(loc) && !cell_rate_params[c].contains(&rp_j) {
+                                        cell_rate_params[c].push(rp_j);
+                                        rate_param_cells[rp_j].push(c);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 "staterror" => {
                     if let Some(ccs) = m.get("combine_cell_stat").and_then(Value::as_object) {
                         let loc = ccs.get("bin").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -2289,11 +2622,22 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
                                 poisson: None,
                             });
                         }
-                    } else if let Some(unc) = m
-                        .get("data")
-                        .and_then(|d| d.get("uncertainties"))
-                        .and_then(|v| parse_f64_vec(v, "staterror.uncertainties").ok())
-                    {
+                    } else {
+                        // Standard HS3 `staterror` carries uncertainties in `sample.data.errors`
+                        // when private `data.uncertainties` is absent (`PHYS-07`).
+                        let unc: Vec<f64> = if let Some(uv) =
+                            m.get("data").and_then(|d| d.get("uncertainties"))
+                        {
+                            parse_f64_vec(uv, "staterror.uncertainties")?
+                        } else {
+                            sp.errors.clone()
+                        };
+                        if unc.len() != nb {
+                            return Err(format!(
+                                "import_model_from_hs3_json: staterror '{mname}' has {} bins, expected {nb}",
+                                unc.len()
+                            ));
+                        }
                         for (loc, &u) in unc.iter().enumerate() {
                             if u > 0.0 {
                                 let b_idx = ch_bins[loc];
@@ -2309,7 +2653,12 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
                         }
                     }
                 }
-                _ => {}
+                other => {
+                    return Err(format!(
+                        "import_model_from_hs3_json: unsupported modifier type '{other}' (name '{mname}') on sample '{}'",
+                        sp.proc_name
+                    ));
+                }
             }
         }
 
@@ -2587,7 +2936,8 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
 // pyhf JSON Import, Export & Patchset Application
 // ============================================================================
 
-/// Import an ATLAS/HEPData `pyhf` JSON workspace directly into a runnable [`Model`].
+/// Import an ATLAS/HEPData `pyhf` JSON workspace directly into a runnable [`Model`], returning
+/// both the imported model and explicit approximation/diagnostic warnings (`PHYS-13`).
 ///
 /// Supports `channels`, `samples`, `observations`, `measurements` (`poi`, `parameters` with
 /// `inits`, `bounds`, `fixed`, `auxdata`, `sigmas`), and all standard `pyhf` modifiers:
@@ -2598,7 +2948,7 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
 /// - `shapesys` (uncorrelated per-bin Poisson-constrained MC stat / `gmN`)
 /// - `lumi` (luminosity `rateParam` with Gaussian constraint from `measurements` config)
 /// - `shapefactor` (unconstrained per-bin multiplicative factors)
-pub fn import_pyhf_json(json_str: &str) -> Result<Model, String> {
+pub fn import_pyhf_json_with_warnings(json_str: &str) -> Result<(Model, Vec<String>), String> {
     let root: Value = serde_json::from_str(json_str)
         .map_err(|e| format!("import_pyhf_json: invalid JSON: {e}"))?;
     let obj = root
@@ -2771,8 +3121,15 @@ pub fn import_pyhf_json(json_str: &str) -> Result<Model, String> {
     let mut lnn_names: Vec<String> = Vec::new();
     let mut rp_names: Vec<String> = Vec::new();
     let mut shapesys_names: Vec<String> = Vec::new();
+    // Track per-modifier constraint categories (`PHYS-09`):
+    // - `lumi_names`: Gaussian-constrained multiplicative scalar (default auxdata = 1.0)
+    // - `unconstrained_names`: `normfactor` / `shapefactor` (NEVER receive a Gaussian constraint)
+    let mut lumi_names: HashSet<String> = HashSet::new();
+    let mut unconstrained_names: HashSet<String> = HashSet::new();
+    unconstrained_names.insert(poi_name.clone());
 
     struct PyhfSampleRec<'a> {
+        ch_name: String,
         ch_bins: Vec<usize>,
         cell_indices: Vec<usize>,
         data: Vec<f64>,
@@ -2874,6 +3231,7 @@ pub fn import_pyhf_json(json_str: &str) -> Result<Model, String> {
                         }
                     }
                     "normfactor" => {
+                        unconstrained_names.insert(mname.to_string());
                         if mname == poi_name {
                             sample_has_poi = true;
                         } else if !lnn_names.contains(&mname.to_string())
@@ -2883,6 +3241,7 @@ pub fn import_pyhf_json(json_str: &str) -> Result<Model, String> {
                         }
                     }
                     "lumi" => {
+                        lumi_names.insert(mname.to_string());
                         if !lnn_names.contains(&mname.to_string())
                             && !rp_names.contains(&mname.to_string())
                         {
@@ -2892,6 +3251,7 @@ pub fn import_pyhf_json(json_str: &str) -> Result<Model, String> {
                     "shapefactor" => {
                         for loc in 0..nb {
                             let pname = format!("{mname}_bin{loc}");
+                            unconstrained_names.insert(pname.clone());
                             if !rp_names.contains(&pname) && !lnn_names.contains(&pname) {
                                 rp_names.push(pname);
                             }
@@ -2933,6 +3293,7 @@ pub fn import_pyhf_json(json_str: &str) -> Result<Model, String> {
             }
 
             sample_recs.push(PyhfSampleRec {
+                ch_name: ch_name.clone(),
                 ch_bins: ch_bins.clone(),
                 cell_indices,
                 data: sdata,
@@ -2998,6 +3359,7 @@ pub fn import_pyhf_json(json_str: &str) -> Result<Model, String> {
 
     // Apply measurement parameter configurations in deterministic `names` order (REV-ARCH-15).
     // Supports both scalar parameter names and per-bin vector configs (`<base>_bin<loc>`).
+    let mut ignored_unconstrained_cfg: Vec<String> = Vec::new();
     for (k, pname) in names.iter().enumerate() {
         let (pc, slot) = if let Some(pc) = param_cfgs.get(pname) {
             (pc, 0usize)
@@ -3027,30 +3389,53 @@ pub fn import_pyhf_json(json_str: &str) -> Result<Model, String> {
         if pc.fixed == Some(true) && !constant.contains(&k) {
             constant.push(k);
         }
+
+        // `PHYS-09`: Never attach a Gaussian constraint to unconstrained `normfactor`/`shapefactor`
+        // modifiers (pyhf's unconstrained paramset ignores `auxdata`/`sigmas`), and default missing
+        // `auxdata` per modifier type (0.0 for normsys/histosys, 1.0 for lumi/shapesys).
+        let is_lumi = lumi_names.contains(pname);
+        let is_unconstrained = !is_lumi && unconstrained_names.contains(pname);
+        if is_unconstrained {
+            if (pc.sigmas.is_some() || pc.auxdata.is_some())
+                && !ignored_unconstrained_cfg.contains(pname)
+            {
+                ignored_unconstrained_cfg.push(pname.clone());
+            }
+            continue;
+        }
+
+        let is_norm_or_histo = k < n_lnn;
+        let is_shapesys = k >= n_lnn + n_rp && k != poi_idx;
+        let default_aux = if is_norm_or_histo { 0.0 } else { 1.0 };
+
         if let Some(aux) = &pc.auxdata {
             if let Some(&a0) = aux.get(slot).or_else(|| aux.first()) {
                 gobs[k] = a0;
+                if let Some(existing) = constraints.iter_mut().find(|c| c.index == k) {
+                    existing.mean = a0;
+                }
             }
         }
-        // Gaussian constraint on lumi (or constrained normfactor) when sigmas is specified
-        if let Some(sigs) = &pc.sigmas {
-            if let Some(&sig0) = sigs.get(slot).or_else(|| sigs.first()) {
-                if sig0 > 0.0 {
-                    let mean = pc
-                        .auxdata
-                        .as_ref()
-                        .and_then(|a| a.get(slot).or_else(|| a.first()).copied())
-                        .unwrap_or(1.0);
-                    gobs[k] = mean;
-                    let c = Constraint {
-                        index: k,
-                        mean,
-                        sigma_down: sig0,
-                        sigma_up: sig0,
-                    };
-                    match constraints.iter_mut().find(|x| x.index == k) {
-                        Some(existing) => *existing = c,
-                        None => constraints.push(c),
+        if !is_shapesys {
+            if let Some(sigs) = &pc.sigmas {
+                if let Some(&sig0) = sigs.get(slot).or_else(|| sigs.first()) {
+                    if sig0 > 0.0 {
+                        let mean = pc
+                            .auxdata
+                            .as_ref()
+                            .and_then(|a| a.get(slot).or_else(|| a.first()).copied())
+                            .unwrap_or(default_aux);
+                        gobs[k] = mean;
+                        let c = Constraint {
+                            index: k,
+                            mean,
+                            sigma_down: sig0,
+                            sigma_up: sig0,
+                        };
+                        match constraints.iter_mut().find(|x| x.index == k) {
+                            Some(existing) => *existing = c,
+                            None => constraints.push(c),
+                        }
                     }
                 }
             }
@@ -3067,6 +3452,8 @@ pub fn import_pyhf_json(json_str: &str) -> Result<Model, String> {
     let mut bb = vec![false; n_bins];
     let mut rel_err = vec![0.0; n_cells];
     let mut shapesys_n_set: HashMap<usize, f64> = HashMap::new();
+    let mut asym_normsys_warned: Vec<String> = Vec::new();
+    let mut staterror_channels_warned: Vec<String> = Vec::new();
 
     for rec in &sample_recs {
         let nb = rec.data.len();
@@ -3156,6 +3543,9 @@ pub fn import_pyhf_json(json_str: &str) -> Result<Model, String> {
                         ));
                     }
                     let (lhi, llo) = (hi.ln(), -lo.ln());
+                    if (lhi - llo).abs() > 1e-9 && !asym_normsys_warned.iter().any(|s| s == mname) {
+                        asym_normsys_warned.push(mname.to_string());
+                    }
                     for &c in &rec.cell_indices {
                         lnn_entries[k].push((c as u32, lhi, llo));
                     }
@@ -3197,6 +3587,11 @@ pub fn import_pyhf_json(json_str: &str) -> Result<Model, String> {
                             "import_pyhf_json: staterror '{mname}' has {} bins, expected {nb}",
                             unc.len()
                         ));
+                    }
+                    if unc.iter().any(|&u| u > 0.0)
+                        && !staterror_channels_warned.contains(&rec.ch_name)
+                    {
+                        staterror_channels_warned.push(rec.ch_name.clone());
                     }
                     staterror_vals = Some(unc);
                 }
@@ -3371,53 +3766,88 @@ pub fn import_pyhf_json(json_str: &str) -> Result<Model, String> {
         })
         .collect();
 
-    Ok(Model {
-        bins,
-        cells,
-        cell_bin,
-        rate,
-        is_signal,
-        n_obs,
-        lnn_names,
-        lnn,
-        rp_names,
-        cell_rate_params,
-        rate_param_cells,
-        poi: poi_name,
-        names,
-        n_lnn,
-        n_rp,
-        initial,
-        bounds,
-        constraints,
-        gobs,
-        gobs_bounds,
-        bb,
-        bb_range: None,
-        bb_gobs: vec![0.0; n_bins],
-        rel_err,
-        groups: Vec::new(),
-        constant,
-        r_max: None,
-        templates,
-        poisson,
-        cell_stats,
-        formulas: Vec::new(),
-        channel_of,
-        pois: vec![poi_idx],
-        cell_yield_scale,
-        yield_exprs: Vec::new(),
-        channel_mask: vec![false; n_bins],
-        bb_names,
-        bb_initial: vec![0.0; n_bins],
-        bb_bounds: vec![None; n_bins],
-        bb_frozen: vec![None; n_bins],
-        formula_constraints: Vec::new(),
-        ignored_constraints: Vec::new(),
-        flat_param_prior: false,
-        param_attributes: vec![Vec::new(); n_params],
-        mc_stat_model: Default::default(),
-    })
+    let mut warnings: Vec<String> = Vec::new();
+    if !asym_normsys_warned.is_empty() {
+        warnings.push(format!(
+            "pyhf import approximation: asymmetric normsys systematic(s) [{}] imported as Combine AsymPow lnN \
+             (Combine uses log-normal smoothstep in |theta|<0.5 vs pyhf's code4 polynomial interpolation in |alpha|<1)",
+            asym_normsys_warned.join(", ")
+        ));
+    }
+    if !staterror_channels_warned.is_empty() {
+        warnings.push(format!(
+            "pyhf import approximation: staterror in channel(s) [{}] imported as Combine Barlow-Beeston-lite autoMCStats \
+             (Combine recomputes relative MC error dynamically as yields scale with mu vs pyhf's fixed nominal relative error; \
+             per-sample staterror modifiers in the same channel are merged per bin)",
+            staterror_channels_warned.join(", ")
+        ));
+    }
+    if !ignored_unconstrained_cfg.is_empty() {
+        warnings.push(format!(
+            "pyhf import: ignored 'sigmas'/'auxdata' on unconstrained modifier(s) [{}] \
+             (normfactor/shapefactor parameters are unconstrained in pyhf)",
+            ignored_unconstrained_cfg.join(", ")
+        ));
+    }
+
+    Ok((
+        Model {
+            bins,
+            cells,
+            cell_bin,
+            rate,
+            is_signal,
+            n_obs,
+            lnn_names,
+            lnn,
+            rp_names,
+            cell_rate_params,
+            rate_param_cells,
+            poi: poi_name,
+            names,
+            n_lnn,
+            n_rp,
+            initial,
+            bounds,
+            constraints,
+            gobs,
+            gobs_bounds,
+            bb,
+            bb_range: None,
+            bb_gobs: vec![0.0; n_bins],
+            rel_err,
+            groups: Vec::new(),
+            constant,
+            r_max: None,
+            templates,
+            poisson,
+            cell_stats,
+            formulas: Vec::new(),
+            channel_of,
+            pois: vec![poi_idx],
+            cell_yield_scale,
+            yield_exprs: Vec::new(),
+            channel_mask: vec![false; n_bins],
+            bb_names,
+            bb_initial: vec![0.0; n_bins],
+            bb_bounds: vec![None; n_bins],
+            bb_frozen: vec![None; n_bins],
+            formula_constraints: Vec::new(),
+            ignored_constraints: Vec::new(),
+            flat_param_prior: false,
+            param_attributes: vec![Vec::new(); n_params],
+            mc_stat_model: Default::default(),
+        },
+        warnings,
+    ))
+}
+
+/// Import an ATLAS/HEPData `pyhf` JSON workspace directly into a runnable [`Model`].
+///
+/// Thin wrapper around [`import_pyhf_json_with_warnings`]; callers that want to surface
+/// pyhf-to-Combine approximation warnings should call [`import_pyhf_json_with_warnings`] directly.
+pub fn import_pyhf_json(json_str: &str) -> Result<Model, String> {
+    import_pyhf_json_with_warnings(json_str).map(|(m, _)| m)
 }
 
 /// Result of exporting a binned [`Model`] to a `pyhf` `v1.0.0` JSON workspace, including any
@@ -3563,6 +3993,46 @@ pub fn export_pyhf_json_with_warnings(model: &Model) -> Result<PyhfExport, Strin
             return Err(format!(
                 "export_pyhf_json: cannot faithfully represent Combine 'gmN' systematic '{rp_name}' (N={n_gmn}) in pyhf v1.0.0 (pyhf has no exact equivalent for Combine gmN event-count/cross-channel Poisson systematics); use HS3 v0.2 (--to-hs3) for exact export"
             ));
+        }
+        // `PHYS-10`: Refuse Gaussian-constrained non-`lumi` `rateParam`s rather than silently
+        // exporting them as unconstrained `normfactor`s (pyhf ignores `auxdata`/`sigmas` on `normfactor`).
+        if let Some(c) = model.constraints.iter().find(|c| c.index == p_idx) {
+            let rp_name = model
+                .rp_names
+                .get(rp_j)
+                .map(String::as_str)
+                .unwrap_or("<rateParam>");
+            let rp_active = !model.rate_param_cells[rp_j].is_empty()
+                || model
+                    .formulas
+                    .iter()
+                    .any(|f| !f.cells.is_empty() && f.args.contains(&p_idx));
+            if rp_active && rp_name != "lumi" {
+                return Err(format!(
+                    "export_pyhf_json: cannot faithfully represent Gaussian-constrained rateParam '{rp_name}' \
+                     (mean={}, sigma={}) in pyhf v1.0.0 (pyhf 'normfactor' is unconstrained and ignores \
+                     auxdata/sigmas; only 'lumi' supports a Gaussian constraint); use HS3 v0.2 (--to-hs3) for exact export",
+                    c.mean, c.sigma_up
+                ));
+            }
+        }
+    }
+    // Also refuse Gaussian-constrained non-`lumi` POIs exported as `normfactor` (`PHYS-10`).
+    for &poi_idx in &model.pois {
+        if let Some(c) = model.constraints.iter().find(|c| c.index == poi_idx) {
+            let pname = model
+                .names
+                .get(poi_idx)
+                .map(String::as_str)
+                .unwrap_or("<poi>");
+            if pname != "lumi" {
+                return Err(format!(
+                    "export_pyhf_json: cannot faithfully represent Gaussian-constrained POI '{pname}' \
+                     (mean={}, sigma={}) in pyhf v1.0.0 (pyhf 'normfactor' is unconstrained); \
+                     use HS3 v0.2 (--to-hs3) for exact export",
+                    c.mean, c.sigma_up
+                ));
+            }
         }
     }
     // Refuse Combine per-process `autoMCStats` (`CellStat` Gaussian below-threshold OR Combine `prop_bin*` Poisson)
@@ -4245,8 +4715,10 @@ pub fn export_pyhf_json_with_warnings(model: &Model) -> Result<PyhfExport, Strin
                 p_obj.insert("fixed".into(), json!(true));
             }
             if let Some(c) = rp_constr {
-                p_obj.insert("auxdata".into(), json!([model.gobs[k]]));
-                p_obj.insert("sigmas".into(), json!([0.5 * (c.sigma_down + c.sigma_up)]));
+                if pname == "lumi" {
+                    p_obj.insert("auxdata".into(), json!([model.gobs[k]]));
+                    p_obj.insert("sigmas".into(), json!([0.5 * (c.sigma_down + c.sigma_up)]));
+                }
             } else if lnn_gobs_nonzero {
                 p_obj.insert("auxdata".into(), json!([model.gobs[k]]));
             }
@@ -4333,6 +4805,22 @@ pub fn datacard_to_hs3(card: &Datacard, mass: &str, name: &str) -> Result<String
 /// directly to obtain the exact full [`Model`].
 pub fn pyhf_to_datacard(json_str: &str) -> Result<Datacard, String> {
     let model = import_pyhf_json(json_str)?;
+    // `PHYS-23`: Refuse workspaces with `histosys` or `staterror` rather than silently dropping
+    // shape variations or emitting `autoMCStats` with no histogram MC errors behind it.
+    if !model.templates.is_empty() {
+        return Err(
+            "pyhf_to_datacard: cannot convert pyhf workspace containing 'histosys' shape modifiers \
+             into a text-only Datacard without dropping shape variations; use import_pyhf_json directly"
+                .into(),
+        );
+    }
+    if model.bb.iter().any(|&b| b) {
+        return Err(
+            "pyhf_to_datacard: cannot convert pyhf workspace containing 'staterror' modifiers \
+             into a text-only Datacard without dropping MC statistical uncertainties; use import_pyhf_json directly"
+                .into(),
+        );
+    }
     let (nom_shapes, _) = nominal_template_shapes(&model);
 
     let rates: Vec<f64> = (0..model.cells.len())
@@ -4548,6 +5036,22 @@ fn decode_json_pointer(pointer: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
+/// Strictly validate an RFC 6901 §4 JSON Pointer array index (`"0"` or `[1-9][0-9]*`,
+/// rejecting signs like `"+1"` and leading zeros like `"01"`, `PHYS-24`).
+fn parse_rfc6901_array_index(tok: &str, ctx: &str) -> Result<usize, String> {
+    let bytes = tok.as_bytes();
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return Err(format!("{ctx}: invalid array index '{tok}'"));
+    }
+    if bytes.len() > 1 && bytes[0] == b'0' {
+        return Err(format!(
+            "{ctx}: invalid RFC 6901 array index '{tok}' (leading zeros are forbidden)"
+        ));
+    }
+    tok.parse::<usize>()
+        .map_err(|_| format!("{ctx}: array index '{tok}' out of range"))
+}
+
 fn pointer_get<'a>(doc: &'a Value, tokens: &[String]) -> Result<&'a Value, String> {
     let mut cur = doc;
     for tok in tokens {
@@ -4558,9 +5062,7 @@ fn pointer_get<'a>(doc: &'a Value, tokens: &[String]) -> Result<&'a Value, Strin
                     .ok_or_else(|| format!("JSON pointer key '{tok}' not found"))?;
             }
             Value::Array(arr) => {
-                let idx = tok
-                    .parse::<usize>()
-                    .map_err(|_| format!("JSON pointer array index '{tok}' is invalid"))?;
+                let idx = parse_rfc6901_array_index(tok, "JSON pointer")?;
                 cur = arr
                     .get(idx)
                     .ok_or_else(|| format!("JSON pointer array index {idx} out of bounds"))?;
@@ -4591,9 +5093,7 @@ fn pointer_parent_mut<'a, 'b>(
                     .ok_or_else(|| format!("JSON pointer key '{tok}' not found"))?;
             }
             Value::Array(arr) => {
-                let idx = tok
-                    .parse::<usize>()
-                    .map_err(|_| format!("JSON pointer array index '{tok}' is invalid"))?;
+                let idx = parse_rfc6901_array_index(tok, "JSON pointer")?;
                 cur = arr
                     .get_mut(idx)
                     .ok_or_else(|| format!("JSON pointer array index {idx} out of bounds"))?;
@@ -4625,9 +5125,7 @@ fn patch_add(doc: &mut Value, path: &str, val: Value) -> Result<(), String> {
                 arr.push(val);
                 Ok(())
             } else {
-                let idx = key
-                    .parse::<usize>()
-                    .map_err(|_| format!("patch add: invalid array index '{key}'"))?;
+                let idx = parse_rfc6901_array_index(key, "patch add")?;
                 if idx > arr.len() {
                     return Err(format!(
                         "patch add: index {idx} out of bounds for len {}",
@@ -4650,9 +5148,7 @@ fn patch_remove(doc: &mut Value, path: &str) -> Result<Value, String> {
             .shift_remove(key)
             .ok_or_else(|| format!("patch remove: key '{key}' not found at '{path}'")),
         Value::Array(arr) => {
-            let idx = key
-                .parse::<usize>()
-                .map_err(|_| format!("patch remove: invalid array index '{key}'"))?;
+            let idx = parse_rfc6901_array_index(key, "patch remove")?;
             if idx >= arr.len() {
                 return Err(format!(
                     "patch remove: index {idx} out of bounds for len {}",
@@ -4684,9 +5180,7 @@ fn patch_replace(doc: &mut Value, path: &str, val: Value) -> Result<(), String> 
             }
         }
         Value::Array(arr) => {
-            let idx = key
-                .parse::<usize>()
-                .map_err(|_| format!("patch replace: invalid array index '{key}'"))?;
+            let idx = parse_rfc6901_array_index(key, "patch replace")?;
             let len = arr.len();
             let slot = arr.get_mut(idx).ok_or_else(|| {
                 format!("patch replace: index {idx} out of bounds for len {len}")
@@ -4770,18 +5264,87 @@ fn apply_rfc6902_ops(doc: &mut Value, ops: &[Value]) -> Result<(), String> {
     Ok(())
 }
 
+/// Recursively sort all JSON object keys in lexicographic order so serialization produces
+/// canonical JSON matching `pyhf.utils.digest` (`json.dumps(obj, sort_keys=True, separators=(",", ":"))`).
+fn canonicalize_json_value(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let sorted: BTreeMap<&str, Value> = map
+                .iter()
+                .map(|(k, v)| (k.as_str(), canonicalize_json_value(v)))
+                .collect();
+            let mut out = Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                out.insert(k.to_string(), v);
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_json_value).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Compute the canonical SHA-256 hex digest of a `pyhf` JSON workspace value matching
+/// `pyhf.utils.digest(obj, algorithm="sha256")` (sorted keys, compact separators `","` / `":"`).
+fn pyhf_value_sha256(doc: &Value) -> Result<String, String> {
+    let canonical = canonicalize_json_value(doc);
+    let compact = serde_json::to_string(&canonical)
+        .map_err(|e| format!("pyhf_workspace_sha256: failed to serialize canonical JSON: {e}"))?;
+    Ok(crate::provenance::sha256_hex(compact.as_bytes()))
+}
+
+/// Compute the canonical SHA-256 hex digest of a `pyhf` JSON workspace string matching
+/// `pyhf.utils.digest(..., algorithm="sha256")` (`PHYS-12`).
+pub fn pyhf_workspace_sha256(workspace_json: &str) -> Result<String, String> {
+    let doc: Value = serde_json::from_str(workspace_json)
+        .map_err(|e| format!("pyhf_workspace_sha256: invalid JSON: {e}"))?;
+    pyhf_value_sha256(&doc)
+}
+
+/// Verify `metadata.digests.sha256` on a `pyhf` patchset/patch object against `base_doc` (`PHYS-12`).
+fn verify_patchset_digests(base_doc: &Value, patch_obj: &Value, ctx: &str) -> Result<(), String> {
+    let Some(digests) = patch_obj
+        .get("metadata")
+        .and_then(|m| m.get("digests"))
+        .and_then(Value::as_object)
+    else {
+        return Ok(());
+    };
+    if digests.is_empty() {
+        return Ok(());
+    }
+    if let Some(expected) = digests.get("sha256").and_then(Value::as_str) {
+        let actual = pyhf_value_sha256(base_doc)?;
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(format!(
+                "{ctx}: base workspace SHA-256 digest mismatch (patchset metadata.digests.sha256 expects '{expected}', computed '{actual}'); pass verify_digest=false to override"
+            ));
+        }
+        return Ok(());
+    }
+    let algs: Vec<&str> = digests.keys().map(String::as_str).collect();
+    Err(format!(
+        "{ctx}: patchset metadata.digests specifies unsupported algorithm(s) [{}] without 'sha256'; pass verify_digest=false to override",
+        algs.join(", ")
+    ))
+}
+
 /// Apply an RFC 6902 `pyhf` JSON patch (or single-patch HEPData patch object) to a background-only
-/// `pyhf` workspace JSON string, returning the patched workspace JSON string.
-///
-/// Accepts:
-/// - a raw RFC 6902 JSON Patch array `[{"op": ..., "path": ..., ...}, ...]`;
-/// - a single patch entry object `{"patch": [...], ...}`;
-/// - a patchset object `{"patches": [{"patch": [...]}]}` containing exactly one patch.
-pub fn apply_pyhf_patch(base_json: &str, patch_json: &str) -> Result<String, String> {
+/// `pyhf` workspace JSON string, verifying `metadata.digests.sha256` when `verify_digest` is `true`
+/// (`PHYS-12`).
+pub fn apply_pyhf_patch_with_options(
+    base_json: &str,
+    patch_json: &str,
+    verify_digest: bool,
+) -> Result<String, String> {
     let mut doc: Value = serde_json::from_str(base_json)
         .map_err(|e| format!("apply_pyhf_patch: invalid base JSON: {e}"))?;
     let patch_val: Value = serde_json::from_str(patch_json)
         .map_err(|e| format!("apply_pyhf_patch: invalid patch JSON: {e}"))?;
+
+    if verify_digest && patch_val.is_object() {
+        verify_patchset_digests(&doc, &patch_val, "apply_pyhf_patch")?;
+    }
 
     let ops: &[Value] = if let Some(arr) = patch_val.as_array() {
         arr.as_slice()
@@ -4793,6 +5356,9 @@ pub fn apply_pyhf_patch(base_json: &str, patch_json: &str) -> Result<String, Str
                 "apply_pyhf_patch: patchset contains {} patches; use apply_pyhf_patchset to select one by name",
                 patches.len()
             ));
+        }
+        if verify_digest {
+            verify_patchset_digests(&doc, &patches[0], "apply_pyhf_patch")?;
         }
         patches[0]
             .get("patch")
@@ -4811,17 +5377,31 @@ pub fn apply_pyhf_patch(base_json: &str, patch_json: &str) -> Result<String, Str
         .map_err(|e| format!("apply_pyhf_patch: failed to serialize patched JSON: {e}"))
 }
 
+/// Apply an RFC 6902 `pyhf` JSON patch (or single-patch HEPData patch object) to a background-only
+/// `pyhf` workspace JSON string, returning the patched workspace JSON string.
+///
+/// Verifies `metadata.digests.sha256` against canonicalized JSON when present; call
+/// [`apply_pyhf_patch_with_options`] with `verify_digest = false` to explicitly opt out.
+pub fn apply_pyhf_patch(base_json: &str, patch_json: &str) -> Result<String, String> {
+    apply_pyhf_patch_with_options(base_json, patch_json, true)
+}
+
 /// Select a named signal patch (`metadata.name == patch_name`) from an ATLAS/HEPData `pyhf`
-/// `patchset.json` and apply it to `base_json`.
-pub fn apply_pyhf_patchset(
+/// `patchset.json` and apply it to `base_json`, verifying `metadata.digests.sha256` when
+/// `verify_digest` is `true` (`PHYS-12`).
+pub fn apply_pyhf_patchset_with_options(
     base_json: &str,
     patchset_json: &str,
     patch_name: &str,
+    verify_digest: bool,
 ) -> Result<String, String> {
     let mut doc: Value = serde_json::from_str(base_json)
         .map_err(|e| format!("apply_pyhf_patchset: invalid base JSON: {e}"))?;
     let ps: Value = serde_json::from_str(patchset_json)
         .map_err(|e| format!("apply_pyhf_patchset: invalid patchset JSON: {e}"))?;
+    if verify_digest {
+        verify_patchset_digests(&doc, &ps, "apply_pyhf_patchset")?;
+    }
     let patches = ps
         .get("patches")
         .and_then(Value::as_array)
@@ -4839,6 +5419,9 @@ pub fn apply_pyhf_patchset(
         .ok_or_else(|| {
             format!("apply_pyhf_patchset: patch '{patch_name}' not found in patchset")
         })?;
+    if verify_digest {
+        verify_patchset_digests(&doc, entry, "apply_pyhf_patchset")?;
+    }
     let ops = entry
         .get("patch")
         .and_then(Value::as_array)
@@ -4849,4 +5432,17 @@ pub fn apply_pyhf_patchset(
     apply_rfc6902_ops(&mut doc, ops)?;
     serde_json::to_string_pretty(&doc)
         .map_err(|e| format!("apply_pyhf_patchset: failed to serialize patched JSON: {e}"))
+}
+
+/// Select a named signal patch (`metadata.name == patch_name`) from an ATLAS/HEPData `pyhf`
+/// `patchset.json` and apply it to `base_json`.
+///
+/// Verifies `metadata.digests.sha256` against canonicalized JSON when present; call
+/// [`apply_pyhf_patchset_with_options`] with `verify_digest = false` to explicitly opt out.
+pub fn apply_pyhf_patchset(
+    base_json: &str,
+    patchset_json: &str,
+    patch_name: &str,
+) -> Result<String, String> {
+    apply_pyhf_patchset_with_options(base_json, patchset_json, patch_name, true)
 }
