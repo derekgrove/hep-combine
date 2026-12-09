@@ -506,7 +506,11 @@ impl Likelihood for Model {
     }
 
     fn hvp(&self, params: &[f64], v: &[f64]) -> Option<Vec<f64>> {
-        Some(crate::krylov::hvp(self, params, v))
+        if self.exotic_constraints.is_empty() {
+            Some(crate::krylov::hvp(self, params, v))
+        } else {
+            Some(self.eval_dual(params, v).2)
+        }
     }
 
     fn low_count_regime_summary(&self, params: &[f64]) -> Option<(f64, usize, f64, f64)> {
@@ -2874,6 +2878,137 @@ pub fn limit_from_grid_typed(
     }
 
     Ok(Limits { expected, observed })
+}
+
+/// Conditional fit hypothesis used to determine the post-fit nuisance parameters
+/// $\hat{\hat\theta}$ when constructing a frequentist Asimov dataset for expected discovery
+/// significance (`INF-14`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PostfitAsimovFit {
+    /// Fit observed data with the primary POI fixed at `opts.expect_signal` (exact CMS Combine
+    /// `-t -1 --toysFrequentist --expectSignal <mu> -M Significance` convention).
+    #[default]
+    ExpectSignal,
+    /// Fit observed data under the background-only hypothesis (`POI = 0`), shift global
+    /// observables to those B-only post-fit nuisances $\hat{\hat\theta}(0)$, and generate the
+    /// Asimov dataset with `POI = opts.expect_signal` on top of $\hat{\hat\theta}(0)$.
+    BackgroundOnly,
+}
+
+/// Library-level post-fit (frequentist) Asimov expected discovery significance (`INF-14`),
+/// matching CMS Combine `-M Significance -t -1 --toysFrequentist --expectSignal <mu>`:
+///
+/// 1. Fits the observed data conditionally at `POI = opts.expect_signal` to determine the post-fit
+///    nuisance parameters $\hat{\hat\theta}(\mu_{\mathrm{exp}})$ and shifts the global observables.
+/// 2. Generates the frequentist post-fit Asimov dataset at those post-fit nuisances.
+/// 3. Evaluates the asymptotic profile-likelihood discovery significance ($Z$, $q_0$, $p$-value,
+///    and $\hat{r}_A$) on that Asimov dataset (respecting `opts.expect_signal`, `opts.uncapped`,
+///    `opts.signal_for_significance`, and `opts.use_minos`).
+///
+/// Polymorphic over any [`ProfileableLikelihood`] (`Model`, `ParametricModel`, `DiscreteModel`).
+pub fn expected_significance_postfit_asimov<L: ProfileableLikelihood>(
+    model: &L,
+    opts: &SignificanceOptions,
+    log: &dyn Fn(&str),
+) -> Result<Significance, String> {
+    expected_significance_postfit_asimov_typed(model, opts, log).map_err(String::from)
+}
+
+/// Typed variant of [`expected_significance_postfit_asimov`] returning [`EngineError`] directly
+/// (`ARCH-04`, `INF-14`).
+pub fn expected_significance_postfit_asimov_typed<L: ProfileableLikelihood>(
+    model: &L,
+    opts: &SignificanceOptions,
+    log: &dyn Fn(&str),
+) -> EngineResult<Significance> {
+    let mut pf_opts = *opts;
+    pf_opts.expected = true;
+    significance_generic_with_asimov_typed(model, &pf_opts, false, log)
+}
+
+/// Binned-[`Model`] post-fit Asimov expected significance supporting both conditional S+B
+/// (`PostfitAsimovFit::ExpectSignal`, matching Combine `-t -1 --toysFrequentist`) and B-only
+/// post-fit nuisance conditioning (`PostfitAsimovFit::BackgroundOnly`) (`INF-14`).
+pub fn expected_significance_postfit_asimov_with_mode(
+    model: &Model,
+    opts: &SignificanceOptions,
+    mode: PostfitAsimovFit,
+    log: &dyn Fn(&str),
+) -> Result<Significance, String> {
+    expected_significance_postfit_asimov_with_mode_typed(model, opts, mode, log)
+        .map_err(String::from)
+}
+
+/// Typed variant of [`expected_significance_postfit_asimov_with_mode`] returning [`EngineError`]
+/// directly (`ARCH-04`, `INF-14`).
+pub fn expected_significance_postfit_asimov_with_mode_typed(
+    model: &Model,
+    opts: &SignificanceOptions,
+    mode: PostfitAsimovFit,
+    log: &dyn Fn(&str),
+) -> EngineResult<Significance> {
+    model.validate_likelihood_typed()?;
+    if !opts.expect_signal.is_finite() {
+        return Err(EngineError::invalid_argument(
+            "significance",
+            format!("expect_signal must be finite, got {}", opts.expect_signal),
+        ));
+    }
+    match mode {
+        PostfitAsimovFit::ExpectSignal => {
+            expected_significance_postfit_asimov_typed(model, opts, log)
+        }
+        PostfitAsimovFit::BackgroundOnly => {
+            let b_fixed = crate::diagnostics::background_only_fixed(model);
+            let b_fit = minimize_typed(model, &b_fixed, None, None)?;
+            if !b_fit.nll.is_finite() {
+                return Err(EngineError::non_finite(
+                    "asimov",
+                    "cannot construct B-only post-fit Asimov dataset: non-finite NLL",
+                ));
+            }
+            // Extract B-only profiled BB-lite shifts and post-fit global observables.
+            let (_, x_bb) = model.expected(&b_fit.point);
+            let mut gobs = model.gobs.clone();
+            for k in model
+                .constraints
+                .iter()
+                .map(|c| c.index)
+                .chain(model.poisson.iter().copied())
+            {
+                if !model.is_constraint_ignored(k) {
+                    gobs[k] = b_fit.point[k].clamp(model.gobs_bounds[k].0, model.gobs_bounds[k].1);
+                }
+            }
+            // Inject `opts.expect_signal` at the B-only post-fit nuisance parameters + BB shifts.
+            let mut gen_pt = b_fit.point.clone();
+            gen_pt[model.primary_poi()] = opts.expect_signal;
+            let nu_c = model.cell_coeffs(&gen_pt);
+            let nu_b = model.sum_by_bin(model.cell_yields(&gen_pt).into_iter());
+            let t_b = model.mc_error(&nu_c);
+            let counts: Vec<f64> = (0..model.bins.len())
+                .map(|j| {
+                    let mu = nu_b[j] + t_b[j] * x_bb[j];
+                    if mu.is_nan() { f64::NAN } else { mu.max(0.0) }
+                })
+                .collect();
+            let asimov = model.with_data(Some(counts), Some(gobs), Some(x_bb));
+            let status = if b_fit.converged {
+                "converged"
+            } else {
+                "did not converge"
+            };
+            log(&format!(
+                "  Asimov dataset (B-only post-fit nuisances, injected {} = {}): B-only fit NLL {:.4} ({status})",
+                model.poi,
+                g(opts.expect_signal, 4),
+                b_fit.nll
+            ));
+            let mut eval_opts = *opts;
+            eval_opts.expected = false;
+            significance_generic_typed(&asimov, &eval_opts, log)
+        }
+    }
 }
 
 /// Polymorphic profile-likelihood discovery significance (`Combine -M Significance`) for any

@@ -59,6 +59,49 @@ use crate::pyfmt::g;
 /// `CompatAsym` (matching Combine's `calculate_pulls.py` stability guard).
 pub const DIFF_PULL_MIN_REDUCTION: f64 = 1e-3;
 
+/// Pull and approximate-impact formula convention (`INF-04`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PullConvention {
+    /// Mathematically exact formulas (default):
+    /// - Fixes all four algebra/precedence bugs in Combine's `calculate_pulls.py::compatAsym`,
+    /// - Uses exact facing asymmetric post-fit error magnitudes `|err_lo|` / `|err_hi|`,
+    /// - Computes exact Gaussian linear impact `rho * sigma_poi = Cov(theta, mu) / sigma_theta`.
+    #[default]
+    Exact,
+    /// Opt-in bit-for-bit replication of CMS Combine `diffNuisances.py` / `calculate_pulls.py`
+    /// historical formulas:
+    /// - `compatAsym` (`calculate_pulls.py:24-28`): reproduces `(1/sx^2 - (1/sx0)*sx0)`, missing
+    ///   `1/sx^2` factor on `x`, and `(x - xo) / sqrt(sx^2 + sxo^2)`,
+    /// - Facing post-fit error (`diffNuisances.py:288`): when `x >= x0`, falls back to symmetric
+    ///   `0.5 * (|err_lo| + |err_hi|)` instead of `|err_lo|` (reproducing RooFit's `getErrorLo() > 0`),
+    /// - Linear impact (`diffNuisances.py:409`): includes the extra `sigma_theta` factor
+    ///   `sigma_theta * rho * sigma_poi = Cov(theta, mu)`.
+    CombineBugCompat,
+}
+
+impl PullConvention {
+    /// Parse a convention name (`"exact"` / `"default"`, `"combine_bug_compat"` / `"combine"` / `"legacy"`).
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "exact" | "default" => Ok(PullConvention::Exact),
+            "combine_bug_compat" | "combinebugcompat" | "combine" | "legacy" => {
+                Ok(PullConvention::CombineBugCompat)
+            }
+            other => Err(format!(
+                "unknown pull convention '{other}' (expected exact or combine_bug_compat)"
+            )),
+        }
+    }
+
+    /// Stable string identifier.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PullConvention::Exact => "exact",
+            PullConvention::CombineBugCompat => "combine_bug_compat",
+        }
+    }
+}
+
 /// Which Combine pull definition to compute and display.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PullDef {
@@ -204,20 +247,40 @@ pub struct CompatDetails {
     pub data_only_err: Option<f64>,
 }
 
+/// Choose the prior and post-fit error magnitudes facing the shift `x - x0` under `convention`.
+///
+/// Under [`PullConvention::Exact`], always takes `.abs()` of the facing asymmetric error.
+/// Under [`PullConvention::CombineBugCompat`], replicates `diffNuisances.py:288`, where checking
+/// RooFit's negative `getErrorLo() > 0` failed for `x >= x0` and fell back to the symmetric error
+/// `0.5 * (|err_lo| + |err_hi|)`.
+fn side_errors_with_convention(
+    x: f64,
+    sx_lo: f64,
+    sx_hi: f64,
+    x0: f64,
+    sx0_lo: f64,
+    sx0_hi: f64,
+    convention: PullConvention,
+) -> (f64, f64) {
+    let (sx_lo, sx_hi) = (sx_lo.abs(), sx_hi.abs());
+    let (sx0_lo, sx0_hi) = (sx0_lo.abs(), sx0_hi.abs());
+    if x >= x0 {
+        let sx = match convention {
+            PullConvention::Exact => sx_lo,
+            PullConvention::CombineBugCompat => 0.5 * (sx_lo + sx_hi),
+        };
+        (sx, sx0_hi)
+    } else {
+        (sx_hi, sx0_lo)
+    }
+}
+
 /// Choose the prior and post-fit error magnitudes facing the shift `x - x0`.
 ///
 /// Always takes `.abs()` of error inputs so negative lower MINOS errors (RooFit convention) are never discarded
 /// (fixing `diffNuisances.py:288`).
 fn side_errors(x: f64, sx_lo: f64, sx_hi: f64, x0: f64, sx0_lo: f64, sx0_hi: f64) -> (f64, f64) {
-    let (sx_lo, sx_hi) = (sx_lo.abs(), sx_hi.abs());
-    let (sx0_lo, sx0_hi) = (sx0_lo.abs(), sx0_hi.abs());
-    if x >= x0 {
-        // Shift goes upward from x0 (prior upper error) and downward from x back toward x0 (post-fit lower error).
-        (sx_lo, sx0_hi)
-    } else {
-        // Shift goes downward from x0 (prior lower error) and upward from x back toward x0 (post-fit upper error).
-        (sx_hi, sx0_lo)
-    }
+    side_errors_with_convention(x, sx_lo, sx_hi, x0, sx0_lo, sx0_hi, PullConvention::Exact)
 }
 
 /// Pull definition 1 (`relDiffAsymErrs`): pre-fit normalized shift $(\hat\theta - \theta_0)/\sigma_{0,\mathrm{side}}$
@@ -367,6 +430,80 @@ pub fn compat_asym(
     }
 }
 
+/// Opt-in CMS Combine `calculate_pulls.py:24-28` historical `compatAsym` formula (`INF-04`),
+/// faithfully reproducing its four historical algebra/precedence quirks:
+/// - `sxo = 1 / ((1 / (sx * sx)) - (1 / sx0) * sx0)` (missing parentheses around `sx0 * sx0`),
+/// - `xo = (x - (1 / (sx0 * sx0)) * x0) * sxo` (missing `1 / (sx * sx)` weight on `x`),
+/// - `pull = (x - xo) / sqrt(sx * sx + sxo * sxo)` (squaring variance `sxo` and using `x - xo`),
+/// - using `diffNuisances.py:288`'s symmetric fallback for `x >= x0`.
+pub fn compat_asym_combine_bug_compat(
+    x: f64,
+    sx_lo: f64,
+    sx_hi: f64,
+    x0: f64,
+    sx0_lo: f64,
+    sx0_hi: f64,
+) -> CompatDetails {
+    let invalid = CompatDetails {
+        pull: PullValue::Invalid,
+        data_only_value: None,
+        data_only_err: None,
+    };
+    if !(x.is_finite()
+        && x0.is_finite()
+        && sx_lo.is_finite()
+        && sx_hi.is_finite()
+        && sx0_lo.is_finite()
+        && sx0_hi.is_finite())
+    {
+        return invalid;
+    }
+    let (sx, sx0) = side_errors_with_convention(
+        x,
+        sx_lo,
+        sx_hi,
+        x0,
+        sx0_lo,
+        sx0_hi,
+        PullConvention::CombineBugCompat,
+    );
+    if sx0 <= 0.0 {
+        return CompatDetails {
+            pull: PullValue::Unconstrained,
+            data_only_value: None,
+            data_only_err: None,
+        };
+    }
+    if sx <= 0.0 {
+        return invalid;
+    }
+    let var = sx * sx;
+    let var0 = sx0 * sx0;
+    // Combine's exact buggy precision difference: `(1.0 / (sx * sx)) - (1.0 / sx0 * sx0)` == `(1 / sx^2) - 1.0`.
+    let prec_diff_bug = (1.0 / var) - ((1.0 / sx0) * sx0);
+    if var0 - var <= DIFF_PULL_MIN_REDUCTION * var0 || !(prec_diff_bug > 1e-12 && prec_diff_bug.is_finite()) {
+        return CompatDetails {
+            pull: PullValue::NotConstrained {
+                sigma_ratio: sx / sx0,
+            },
+            data_only_value: None,
+            data_only_err: None,
+        };
+    }
+    let sxo = 1.0 / prec_diff_bug;
+    let xo = (x - (1.0 / var0) * x0) * sxo;
+    let denom = (var + sxo * sxo).sqrt();
+    if !(denom > 0.0 && denom.is_finite()) {
+        return invalid;
+    }
+    let pull = (x - xo) / denom;
+    CompatDetails {
+        pull: PullValue::Defined(pull),
+        data_only_value: Some(xo),
+        data_only_err: Some(sxo.sqrt()),
+    }
+}
+
 /// Exact linear (Gaussian) approximation of a nuisance parameter's impact on a POI:
 /// $\Delta\hat\mu_{\mathrm{approx}} = \rho_{\theta,\mu} \cdot \hat\sigma_\mu$.
 ///
@@ -374,6 +511,22 @@ pub fn compat_asym(
 /// ($\hat\sigma_\theta \rho_{\theta,\mu} \hat\sigma_\mu = \mathrm{Cov}(\theta, \mu)$).
 pub fn linear_impact(rho: f64, sigma_poi: f64) -> f64 {
     rho * sigma_poi
+}
+
+/// Linear approximate impact under `convention`:
+/// - [`PullConvention::Exact`]: $\rho_{\theta,\mu} \cdot \hat\sigma_\mu = \mathrm{Cov}(\theta, \mu)/\hat\sigma_\theta$.
+/// - [`PullConvention::CombineBugCompat`]: replicates `diffNuisances.py:409`'s
+///   $\hat\sigma_\theta \cdot \rho_{\theta,\mu} \cdot \hat\sigma_\mu = \mathrm{Cov}(\theta, \mu)$.
+pub fn linear_impact_with_convention(
+    rho: f64,
+    sigma_poi: f64,
+    sigma_theta: f64,
+    convention: PullConvention,
+) -> f64 {
+    match convention {
+        PullConvention::Exact => rho * sigma_poi,
+        PullConvention::CombineBugCompat => sigma_theta.abs() * rho * sigma_poi,
+    }
 }
 
 /// Prior constraint classification of a parameter.
@@ -442,6 +595,27 @@ pub fn prior_of(model: &Model, k: usize) -> ParameterPrior {
                 kind: PriorKind::Poisson,
             };
         }
+        if let Some(ex) = model.exotic_constraints.iter().find(|ex| ex.param_idx() == k) {
+            let mean = ex.theoretical_mean();
+            let var = ex.theoretical_variance();
+            let sigma = if var.is_finite() && var >= 0.0 {
+                var.sqrt()
+            } else {
+                0.0
+            };
+            let (constrained, kind) = match ex {
+                crate::exotic_pdfs::ExoticConstraint::Uniform { .. } => (false, PriorKind::Flat),
+                crate::exotic_pdfs::ExoticConstraint::GammaMult { .. } => (true, PriorKind::Poisson),
+                _ => (true, PriorKind::Gaussian),
+            };
+            return ParameterPrior {
+                value: mean,
+                sigma_lo: if constrained { sigma } else { 0.0 },
+                sigma_hi: if constrained { sigma } else { 0.0 },
+                constrained,
+                kind,
+            };
+        }
     }
     if model.is_flat(k) {
         return ParameterPrior {
@@ -492,7 +666,8 @@ pub struct FitPulls {
 }
 
 impl FitPulls {
-    /// Compute all pull metrics from a post-fit estimate `(value, err_lo, err_hi)` and `prior`.
+    /// Compute all pull metrics from a post-fit estimate `(value, err_lo, err_hi)` and `prior`
+    /// using [`PullConvention::Exact`].
     pub fn compute(
         value: f64,
         err_lo: f64,
@@ -501,25 +676,72 @@ impl FitPulls {
         rho_poi: Option<f64>,
         sigma_poi: Option<f64>,
     ) -> Self {
+        Self::compute_with_convention(
+            value,
+            err_lo,
+            err_hi,
+            prior,
+            rho_poi,
+            sigma_poi,
+            PullConvention::Exact,
+        )
+    }
+
+    /// Compute all pull metrics under the requested [`PullConvention`] (`INF-04`).
+    pub fn compute_with_convention(
+        value: f64,
+        err_lo: f64,
+        err_hi: f64,
+        prior: ParameterPrior,
+        rho_poi: Option<f64>,
+        sigma_poi: Option<f64>,
+        convention: PullConvention,
+    ) -> Self {
         let (err_lo, err_hi) = (err_lo.abs(), err_hi.abs());
+        let sigma_sym = 0.5 * (err_lo + err_hi);
+        let (eff_lo, eff_hi) = match convention {
+            PullConvention::Exact => (err_lo, err_hi),
+            // Combine `diffNuisances.py:288`: when `value >= x0` it checked `getErrorLo() > 0`
+            // (always false for negative RooFit MINOS lower errors) and fell back to symmetric `getError()`.
+            PullConvention::CombineBugCompat => (sigma_sym, err_hi),
+        };
         let (rel_diff, constraint_lo, constraint_hi) = if prior.constrained {
             rel_diff_asym_errs(value, err_lo, err_hi, prior.value, prior.sigma_lo, prior.sigma_hi)
         } else {
             (PullValue::Unconstrained, None, None)
         };
-        let constraint = match (constraint_lo, constraint_hi) {
-            (Some(a), Some(b)) => Some(0.5 * (a + b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
+        let constraint = match convention {
+            PullConvention::Exact => match (constraint_lo, constraint_hi) {
+                (Some(a), Some(b)) => Some(0.5 * (a + b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            },
+            PullConvention::CombineBugCompat => {
+                let s0_sym = 0.5 * (prior.sigma_lo.abs() + prior.sigma_hi.abs());
+                (prior.constrained && s0_sym > 0.0 && s0_sym.is_finite() && sigma_sym.is_finite())
+                    .then_some(sigma_sym / s0_sym)
+            }
         };
         let diff_pull = if prior.constrained {
-            diff_pull_asym(value, err_lo, err_hi, prior.value, prior.sigma_lo, prior.sigma_hi)
+            diff_pull_asym(value, eff_lo, eff_hi, prior.value, prior.sigma_lo, prior.sigma_hi)
         } else {
             PullValue::Unconstrained
         };
-        let unconst_pull = unconst_pull_asym(value, err_lo, err_hi, prior.value);
+        let unconst_pull = unconst_pull_asym(value, eff_lo, eff_hi, prior.value);
         let compat = if prior.constrained {
-            compat_asym(value, err_lo, err_hi, prior.value, prior.sigma_lo, prior.sigma_hi)
+            match convention {
+                PullConvention::Exact => {
+                    compat_asym(value, err_lo, err_hi, prior.value, prior.sigma_lo, prior.sigma_hi)
+                }
+                PullConvention::CombineBugCompat => compat_asym_combine_bug_compat(
+                    value,
+                    err_lo,
+                    err_hi,
+                    prior.value,
+                    prior.sigma_lo,
+                    prior.sigma_hi,
+                ),
+            }
         } else {
             CompatDetails {
                 pull: PullValue::Unconstrained,
@@ -529,7 +751,7 @@ impl FitPulls {
         };
         let approx_impact = match (rho_poi, sigma_poi) {
             (Some(rho), Some(s_poi)) if rho.is_finite() && s_poi.is_finite() => {
-                Some(linear_impact(rho, s_poi))
+                Some(linear_impact_with_convention(rho, s_poi, sigma_sym, convention))
             }
             _ => None,
         };
@@ -637,13 +859,27 @@ pub struct PullTable {
     pub poi_error: Option<f64>,
     /// Active pull definition for formatting and `PullSort::AbsPull`.
     pub pull_def: PullDef,
+    /// Formula convention (`Exact` default vs opt-in `CombineBugCompat`, `INF-04`).
+    pub convention: PullConvention,
     /// Rows, one per non-POI floating parameter.
     pub rows: Vec<PullRow>,
 }
 
 impl PullTable {
-    /// Build a `PullTable` from a full [`Diagnostics`] run (both `fit_b` and `fit_s`, if present).
+    /// Build a `PullTable` from a full [`Diagnostics`] run (both `fit_b` and `fit_s`, if present)
+    /// using [`PullConvention::Exact`]. When `diag.nuisance_profiles_b` / `diag.nuisance_profiles_s`
+    /// are populated, uses their exact asymmetric 68% CL profile-likelihood errors automatically.
     pub fn from_diagnostics(model: &Model, diag: &Diagnostics, pull_def: PullDef) -> Self {
+        Self::from_diagnostics_with_convention(model, diag, pull_def, PullConvention::Exact)
+    }
+
+    /// Like [`Self::from_diagnostics`], with an explicit [`PullConvention`] (`INF-04`).
+    pub fn from_diagnostics_with_convention(
+        model: &Model,
+        diag: &Diagnostics,
+        pull_def: PullDef,
+        convention: PullConvention,
+    ) -> Self {
         let poi = model.poi.clone();
         let fb = &diag.fit_b.result;
         let fs = diag.fit_s.as_ref().map(|e| &e.result);
@@ -673,20 +909,41 @@ impl PullTable {
             }
             let prior = prior_of(model, k);
             let fit_b = in_b.map(|i| {
-                let err = fb.errors[i].abs();
-                FitPulls::compute(fb.values[i], err, err, prior, None, None)
+                let (err_lo, err_hi) = match diag.nuisance_profile_b(name) {
+                    Some(prof) => (prof.profile_err_lo, prof.profile_err_hi),
+                    None => {
+                        let e = fb.errors[i].abs();
+                        (e, e)
+                    }
+                };
+                FitPulls::compute_with_convention(
+                    fb.values[i],
+                    err_lo,
+                    err_hi,
+                    prior,
+                    None,
+                    None,
+                    convention,
+                )
             });
             let fit_s = in_s.and_then(|i| {
                 let res = fs?;
-                let err = res.errors[i].abs();
+                let (err_lo, err_hi) = match diag.nuisance_profile_s(name) {
+                    Some(prof) => (prof.profile_err_lo, prof.profile_err_hi),
+                    None => {
+                        let e = res.errors[i].abs();
+                        (e, e)
+                    }
+                };
                 let rho = poi_idx_s.and_then(|p| correlation_between(res, i, p));
-                Some(FitPulls::compute(
+                Some(FitPulls::compute_with_convention(
                     res.values[i],
-                    err,
-                    err,
+                    err_lo,
+                    err_hi,
                     prior,
                     rho,
                     poi_error,
+                    convention,
                 ))
             });
             rows.push(PullRow {
@@ -702,16 +959,29 @@ impl PullTable {
             poi_value,
             poi_error,
             pull_def,
+            convention,
             rows,
         }
     }
 
-    /// Build a `PullTable` from a single [`FitResult`] (stored in `fit_s` when the POI floats, or `fit_b` when fixed).
+    /// Build a `PullTable` from a single [`FitResult`] (stored in `fit_s` when the POI floats, or `fit_b` when fixed)
+    /// using [`PullConvention::Exact`].
     pub fn from_fit(
         model: &Model,
         fit: &FitResult,
         pull_def: PullDef,
         poi_name: Option<&str>,
+    ) -> Self {
+        Self::from_fit_with_convention(model, fit, pull_def, poi_name, PullConvention::Exact)
+    }
+
+    /// Like [`Self::from_fit`], with an explicit [`PullConvention`] (`INF-04`).
+    pub fn from_fit_with_convention(
+        model: &Model,
+        fit: &FitResult,
+        pull_def: PullDef,
+        poi_name: Option<&str>,
+        convention: PullConvention,
     ) -> Self {
         let poi = poi_name.unwrap_or(&model.poi).to_string();
         let poi_idx = fit.names.iter().position(|n| n == &poi);
@@ -740,7 +1010,15 @@ impl PullTable {
             let prior = prior_of(model, k);
             let err = fit.errors[i].abs();
             let rho = poi_idx.and_then(|p| correlation_between(fit, i, p));
-            let fp = FitPulls::compute(fit.values[i], err, err, prior, rho, poi_error);
+            let fp = FitPulls::compute_with_convention(
+                fit.values[i],
+                err,
+                err,
+                prior,
+                rho,
+                poi_error,
+                convention,
+            );
             rows.push(PullRow {
                 name: name.clone(),
                 prior,
@@ -754,12 +1032,23 @@ impl PullTable {
             poi_value,
             poi_error,
             pull_def,
+            convention,
             rows,
         }
     }
 
-    /// Build a `PullTable` from profile-likelihood [`Impacts`], using each parameter's asymmetric 68% CL intervals.
+    /// Build a `PullTable` from profile-likelihood [`Impacts`], using each parameter's asymmetric 68% CL intervals
+    /// and [`PullConvention::Exact`].
     pub fn from_impacts(imp: &Impacts, pull_def: PullDef) -> Self {
+        Self::from_impacts_with_convention(imp, pull_def, PullConvention::Exact)
+    }
+
+    /// Like [`Self::from_impacts`], with an explicit [`PullConvention`] (`INF-04`).
+    pub fn from_impacts_with_convention(
+        imp: &Impacts,
+        pull_def: PullDef,
+        convention: PullConvention,
+    ) -> Self {
         let [r_lo, r_hat, r_hi] = imp.poi_fit;
         let poi_err = 0.5 * ((r_hi - r_hat).abs() + (r_hat - r_lo).abs());
         let mut rows = Vec::new();
@@ -789,9 +1078,20 @@ impl PullTable {
             } else {
                 None
             };
-            let mut fp = FitPulls::compute(fit_val, err_lo, err_hi, prior, rho, Some(poi_err));
-            // Preserve the exact signed profile-likelihood impact magnitude from Impacts.
-            fp.approx_impact = Some(signed_impact);
+            let mut fp = FitPulls::compute_with_convention(
+                fit_val,
+                err_lo,
+                err_hi,
+                prior,
+                rho,
+                Some(poi_err),
+                convention,
+            );
+            // Preserve the exact signed profile-likelihood impact magnitude from Impacts under Exact;
+            // under CombineBugCompat, `compute_with_convention` already applies the extra sigma_theta factor.
+            if convention == PullConvention::Exact {
+                fp.approx_impact = Some(signed_impact);
+            }
             rows.push(PullRow {
                 name: p.name.clone(),
                 prior,
@@ -804,6 +1104,7 @@ impl PullTable {
             poi_value: Some(r_hat),
             poi_error: Some(poi_err),
             pull_def,
+            convention,
             rows,
         }
     }
@@ -1117,6 +1418,7 @@ impl PullTable {
             "poi_value": self.poi_value.map(json_num).unwrap_or(Value::Null),
             "poi_error": self.poi_error.map(json_num).unwrap_or(Value::Null),
             "pull_def": self.pull_def.as_str(),
+            "convention": self.convention.as_str(),
             "rows": rows,
         })
     }

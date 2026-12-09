@@ -1225,6 +1225,8 @@ pub struct ModelStructure {
     pub bb_names: Vec<String>,
     /// Formula-based Gaussian constraints (`constr` directives), evaluated as `0.5 * (f(args) / sigma)^2`.
     pub formula_constraints: Vec<FormulaConstraint>,
+    /// Compiled exotic auxiliary constraints (`gmM`, `trG`, `unif`, `dFD`, `dFD2`) (`PDF-09`, `ARCH-06`).
+    pub exotic_constraints: Vec<crate::exotic_pdfs::ExoticConstraint>,
     /// Optional custom RooFit-style attributes per parameter (parallel to `names`), queried by `--freezeWithAttributes`
     /// in addition to built-in attributes (`group_*`, `flatParam`, `optimizeBounds`, etc.).
     pub param_attributes: Vec<Vec<String>>,
@@ -1960,6 +1962,7 @@ impl Model {
             }
             formulas.push(Formula { name: f.name.clone(), expr: f.expr.clone(), args, cells: cells_of });
         }
+        let exotic_systs = card.exotic_systematics();
         // A parameter nothing depends on (an extArg no formula uses, a rateParam none of whose bins has its process)
         // is not a parameter of Combine's likelihood, and no fit of it moves it. Here it would be a flat direction of
         // every fit: it is held as a constant is.
@@ -1968,7 +1971,8 @@ impl Model {
             let used = !cells.is_empty()
                 || formulas.iter().any(|f: &Formula| !f.cells.is_empty() && f.args.contains(&k))
                 || constraints.iter().any(|c| c.index == k)
-                || poisson.contains(&k);
+                || poisson.contains(&k)
+                || exotic_systs.iter().any(|e| e.name == names[k]);
             if !used && !constant.contains(&k) {
                 constant.push(k);
             }
@@ -2031,6 +2035,7 @@ impl Model {
                 yield_exprs: Vec::new(),
                 bb_names,
                 formula_constraints: Vec::new(),
+                exotic_constraints: Vec::new(),
                 param_attributes: vec![Vec::new(); n_params],
             },
             ModelOverlay {
@@ -2086,6 +2091,61 @@ impl Model {
                 arg_indices.push(idx);
             }
             model.add_formula_constraint(&c.name, expr, arg_indices, c.delta)?;
+        }
+        for ex_s in exotic_systs {
+            let param_idx = model
+                .names
+                .iter()
+                .position(|n| n == &ex_s.name)
+                .ok_or_else(|| {
+                    format!(
+                        "exotic systematic '{}': internal parameter lookup failed",
+                        ex_s.name
+                    )
+                })?;
+            let constraint = match ex_s.kind {
+                crate::datacard::ExoticSystKind::GammaMult { delta } => {
+                    crate::exotic_pdfs::ExoticConstraint::from_gmm_delta(
+                        &ex_s.name,
+                        param_idx,
+                        delta,
+                    )?
+                }
+                crate::datacard::ExoticSystKind::TruncatedGauss { lo, hi } => {
+                    crate::exotic_pdfs::ExoticConstraint::TruncatedGauss {
+                        name: ex_s.name.clone(),
+                        param_idx,
+                        mean: 0.0,
+                        sigma: 1.0,
+                        lo,
+                        hi,
+                    }
+                }
+                crate::datacard::ExoticSystKind::Uniform { lo, hi } => {
+                    crate::exotic_pdfs::ExoticConstraint::Uniform {
+                        name: ex_s.name.clone(),
+                        param_idx,
+                        lo,
+                        hi,
+                    }
+                }
+                crate::datacard::ExoticSystKind::FermiDirac { steepness_k } => {
+                    crate::exotic_pdfs::ExoticConstraint::from_combine_dfd(
+                        &ex_s.name,
+                        param_idx,
+                        0.0,
+                        steepness_k,
+                    )?
+                }
+                crate::datacard::ExoticSystKind::DoubleFermiDirac { steepness_k } => {
+                    crate::exotic_pdfs::ExoticConstraint::from_combine_dfd2(
+                        &ex_s.name,
+                        param_idx,
+                        steepness_k,
+                    )?
+                }
+            };
+            model.add_exotic_constraint(constraint)?;
         }
         Ok(model)
     }
@@ -2279,6 +2339,12 @@ impl Model {
                     if *a >= param {
                         *a += 1;
                     }
+                }
+            }
+            for ex in &mut st.exotic_constraints {
+                let idx = ex.param_idx_mut();
+                if *idx >= param {
+                    *idx += 1;
                 }
             }
             for ic in &mut self.ignored_constraints {
@@ -2624,6 +2690,27 @@ impl Model {
         Ok(idx)
     }
 
+    /// Register a compiled exotic auxiliary constraint (`gmM`, `trG`, `unif`, `dFD`, `dFD2`)
+    /// directly on [`ModelStructure::exotic_constraints`] (`PDF-09`, `ARCH-06`), returning its index.
+    pub fn add_exotic_constraint(
+        &mut self,
+        constraint: crate::exotic_pdfs::ExoticConstraint,
+    ) -> Result<usize, String> {
+        constraint.validate()?;
+        let param_idx = constraint.param_idx();
+        if param_idx >= self.names.len() {
+            return Err(format!(
+                "exotic constraint '{}' targets param_idx {}, but model has {} parameters",
+                constraint.name(),
+                param_idx,
+                self.names.len()
+            ));
+        }
+        let idx = self.exotic_constraints.len();
+        self.structure_mut().exotic_constraints.push(constraint);
+        Ok(idx)
+    }
+
     /// Mask or unmask all expanded bins belonging to `channel` (matches `channel_of[j] == channel` or `bins[j] == channel`).
     /// Masked bins skip their data Poisson NLL/gradient contribution while keeping constraints and yields active.
     pub fn set_channel_masked(&mut self, channel: &str, masked: bool) {
@@ -2653,10 +2740,15 @@ impl Model {
         self.ignored_constraints.contains(&k)
     }
 
-    /// Whether parameter `k` has an active (non-ignored) Gaussian or Poisson constraint.
+    /// Whether parameter `k` has an active (non-ignored) Gaussian, Poisson, or curved exotic constraint.
     pub fn is_constrained(&self, k: usize) -> bool {
         !self.is_constraint_ignored(k)
-            && (self.constraints.iter().any(|c| c.index == k) || self.poisson.contains(&k))
+            && (self.constraints.iter().any(|c| c.index == k)
+                || self.poisson.contains(&k)
+                || self.exotic_constraints.iter().any(|ex| {
+                    ex.param_idx() == k
+                        && !matches!(ex, crate::exotic_pdfs::ExoticConstraint::Uniform { .. })
+                }))
     }
 
     /// Whether parameter `k` is an unconstrained `rateParam` / `extArg` / `flatParam` (not a POI, not constrained).
@@ -2666,12 +2758,21 @@ impl Model {
             && !self.pois.contains(&k)
             && !self.constraints.iter().any(|c| c.index == k)
             && !self.poisson.contains(&k)
+            && !self.exotic_constraints.iter().any(|ex| ex.param_idx() == k)
     }
 
-    /// Whether parameter `k` has a uniform prior over its bounds: either an `lnU`/`shapeU` flat nuisance or,
-    /// when `flat_param_prior` (`--X-assign-flatParam-prior`) is enabled, a bounded `flatParam`/`rateParam`/`extArg`.
+    /// Whether parameter `k` has a uniform prior over its bounds: an `lnU`/`shapeU` flat nuisance,
+    /// an exotic `unif` constraint, or (when `flat_param_prior` is enabled) a bounded `flatParam`/`rateParam`/`extArg`.
     pub fn has_uniform_prior(&self, k: usize) -> bool {
         if self.is_flat(k) {
+            return true;
+        }
+        if !self.is_constraint_ignored(k)
+            && self.exotic_constraints.iter().any(|ex| {
+                ex.param_idx() == k
+                    && matches!(ex, crate::exotic_pdfs::ExoticConstraint::Uniform { .. })
+            })
+        {
             return true;
         }
         if self.flat_param_prior && self.is_flat_param(k) {
@@ -2718,6 +2819,9 @@ impl Model {
             }
             if self.poisson.contains(&k) {
                 return Some(sample_within(lo, hi, || rng.gamma(self.gobs[k] + 1.0)));
+            }
+            if let Some(ex) = self.exotic_constraints.iter().find(|ex| ex.param_idx() == k) {
+                return Some(sample_within(lo, hi, || ex.sample(rng)));
             }
         }
         if self.has_uniform_prior(k) {
@@ -4527,6 +4631,17 @@ impl Model {
             let val = fc.expr.eval_value(&scratch.fwd.arg_buf);
             nll += 0.5 * (val / fc.sigma).powi(2);
         }
+        for ex in &st.exotic_constraints {
+            let idx = ex.param_idx();
+            if self.ignored_constraints.contains(&idx) {
+                continue;
+            }
+            let (enll, _) = ex.nll_and_grad(params[idx]);
+            if !enll.is_finite() {
+                return f64::INFINITY;
+            }
+            nll += enll;
+        }
         if !nll.is_finite() {
             return f64::INFINITY;
         }
@@ -4603,10 +4718,114 @@ impl Model {
                 grad[k] += scale * d;
             }
         }
+        for ex in &st.exotic_constraints {
+            let idx = ex.param_idx();
+            if self.ignored_constraints.contains(&idx) {
+                continue;
+            }
+            let (enll, egrad) = ex.nll_and_grad(params[idx]);
+            if !enll.is_finite() || !egrad.is_finite() {
+                return (f64::INFINITY, vec![0.0; params.len()]);
+            }
+            nll += enll;
+            grad[idx] += egrad;
+        }
         if !nll.is_finite() {
             return (f64::INFINITY, vec![0.0; params.len()]);
         }
         (nll, grad)
+    }
+
+    /// Exact single-pass forward-over-reverse `Dual` evaluation returning `(nll, grad, hvp)`
+    /// (`H(params) * v`) through the shared [`YieldScalar`] kernel, covering all binned yields,
+    /// templates, BB-lite Schur terms, Gaussian/Poisson/formula constraints, and exotic auxiliary
+    /// constraints (`gmM`, `trG`, `unif`, `dFD`, `dFD2`) (`PDF-09`, `ARCH-06`).
+    pub fn eval_dual(&self, params: &[f64], v: &[f64]) -> (f64, Vec<f64>, Vec<f64>) {
+        let n_params = self.names.len();
+        if params.len() != n_params || v.len() != n_params {
+            return (f64::NAN, vec![0.0; n_params], vec![0.0; n_params]);
+        }
+        let p_dual: Vec<Dual> = (0..n_params).map(|k| Dual::new(params[k], v[k])).collect();
+
+        let mut fwd = YieldForward::<Dual>::default();
+        self.eval_yield_forward_into(&p_dual, &mut fwd);
+
+        let mut bb_eval = BbBinEval::<Dual>::default();
+        if self
+            .eval_bb_bins_scalar_into(&fwd.nu_b, &fwd.t_b, &self.n_obs, &self.bb_gobs, false, &mut bb_eval)
+            .is_err()
+        {
+            return (f64::INFINITY, vec![0.0; n_params], vec![0.0; n_params]);
+        }
+        let mut nll = bb_eval.nll;
+
+        let mut rev = YieldReverseScratch::<Dual>::default();
+        let mut grad_dual = vec![Dual::ZERO; n_params];
+        self.yield_reverse_pass_into(
+            &fwd,
+            &p_dual,
+            &bb_eval.d_nll_dv,
+            &bb_eval.d_nll_dt,
+            &mut rev,
+            &mut grad_dual,
+        );
+
+        let st = &self.structure;
+        for &k in &self.poisson {
+            if self.ignored_constraints.contains(&k) {
+                continue;
+            }
+            let (val, g_obs) = (params[k], self.gobs[k]);
+            if val <= 0.0 {
+                if g_obs > 0.0 {
+                    return (f64::INFINITY, vec![0.0; n_params], vec![0.0; n_params]);
+                }
+                nll += val;
+                grad_dual[k] += Dual::ONE;
+            } else {
+                nll += val - g_obs * val.ln();
+                grad_dual[k] += Dual::ONE - Dual::constant(g_obs) / p_dual[k];
+            }
+        }
+        for c in &self.constraints {
+            if self.ignored_constraints.contains(&c.index) {
+                continue;
+            }
+            let g_obs = self.gobs[c.index];
+            let diff = p_dual[c.index] - Dual::constant(g_obs);
+            let sigma = if diff.v >= 0.0 { c.sigma_up } else { c.sigma_down };
+            let inv_s2 = 1.0 / (sigma * sigma);
+            nll += 0.5 * (diff.v / sigma).powi(2);
+            grad_dual[c.index] += Dual::new(diff.v * inv_s2, diff.d * inv_s2);
+        }
+        for fc in &st.formula_constraints {
+            let args: Vec<Dual> = fc.args.iter().map(|&k| p_dual[k]).collect();
+            let (val, df) = eval_expr_grad_dual(&fc.expr, &args);
+            let inv_s2 = 1.0 / (fc.sigma * fc.sigma);
+            nll += 0.5 * (val.v / fc.sigma).powi(2);
+            let scale = Dual::new(val.v * inv_s2, val.d * inv_s2);
+            for (&k, &d) in fc.args.iter().zip(&df) {
+                grad_dual[k] += scale * d;
+            }
+        }
+        for ex in &st.exotic_constraints {
+            let idx = ex.param_idx();
+            if self.ignored_constraints.contains(&idx) {
+                continue;
+            }
+            let (enll, egrad, ehess) = ex.nll_grad_hess(params[idx]);
+            if !enll.is_finite() || !egrad.is_finite() || !ehess.is_finite() {
+                return (f64::INFINITY, vec![0.0; n_params], vec![0.0; n_params]);
+            }
+            nll += enll;
+            grad_dual[idx] += Dual::new(egrad, ehess * v[idx]);
+        }
+        if !nll.is_finite() {
+            return (f64::INFINITY, vec![0.0; n_params], vec![0.0; n_params]);
+        }
+        let grad: Vec<f64> = grad_dual.iter().map(|g| g.v).collect();
+        let hvp: Vec<f64> = grad_dual.iter().map(|g| g.d).collect();
+        (nll, grad, hvp)
     }
 }
 

@@ -834,6 +834,7 @@ fn build_mega_scale_model(n_bins: usize, n_nuis: usize) -> Model {
             yield_exprs: Vec::new(),
             bb_names,
             formula_constraints: Vec::new(),
+            exotic_constraints: Vec::new(),
             param_attributes: vec![Vec::new(); n_params],
         },
         hep_combine::model::ModelOverlay {

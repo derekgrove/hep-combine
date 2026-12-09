@@ -21,7 +21,8 @@ use nalgebra::DMatrix;
 use serde_json::{json, Map, Value};
 use statrs::distribution::{ChiSquared, ContinuousCDF};
 
-use crate::fit::{fit, FitResult, Rng};
+use crate::fit::{fit, minimize, FitResult, Metric, MinimizeResult, Rng};
+use crate::likelihood::should_retry_from_best;
 use crate::model::{BbBinSens, Model};
 use crate::pyfmt::g;
 use crate::roots::brentq;
@@ -397,6 +398,16 @@ pub fn prior_covariance(model: &Model) -> DMatrix<f64> {
             prior[(k, k)] = (hi - lo).powi(2) / 12.0;
         }
     }
+    // exotic constraints (`gmM`, `trG`, `unif`, `dFD`, `dFD2`): exact theoretical prior variance
+    for ex in &model.exotic_constraints {
+        let k = ex.param_idx();
+        if !model.constant.contains(&k) && !model.is_constraint_ignored(k) {
+            let var = ex.theoretical_variance();
+            if var.is_finite() && var >= 0.0 {
+                prior[(k, k)] = var;
+            }
+        }
+    }
     prior
 }
 
@@ -442,6 +453,36 @@ pub fn prefit_nuisance_summary(model: &Model) -> NuisancesPrefitRes {
                 sigma_up: error,
                 bounds,
                 constrained: true,
+            }
+        } else if let Some(ex) = model
+            .exotic_constraints
+            .iter()
+            .find(|ex| ex.param_idx() == k && !model.is_constraint_ignored(k))
+        {
+            let var = ex.theoretical_variance();
+            let error = if var.is_finite() && var >= 0.0 {
+                var.sqrt()
+            } else {
+                0.0
+            };
+            let (kind, constrained) = match ex {
+                crate::exotic_pdfs::ExoticConstraint::Uniform { .. } => {
+                    (NuisancePriorKind::Flat, false)
+                }
+                crate::exotic_pdfs::ExoticConstraint::GammaMult { .. } => {
+                    (NuisancePriorKind::Poisson, true)
+                }
+                _ => (NuisancePriorKind::Gaussian, true),
+            };
+            PrefitNuisance {
+                name: name.clone(),
+                kind,
+                mean: ex.theoretical_mean(),
+                error,
+                sigma_down: error,
+                sigma_up: error,
+                bounds,
+                constrained,
             }
         } else if model.is_flat(k) {
             let error = if bounds.0.is_finite() && bounds.1.is_finite() {
@@ -1456,6 +1497,71 @@ impl Default for FitDiagnosticsOptions {
     }
 }
 
+/// Post-fit summary for one constrained nuisance parameter carrying its exact asymmetric 68% CL
+/// profile-likelihood interval (`[lo, hi]`, `profile_err_lo = value - lo`,
+/// `profile_err_hi = hi - value`) alongside its Hesse standard error (`INF-12`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NuisanceSummary {
+    /// Parameter name.
+    pub name: String,
+    /// Best-fit value $\hat\theta$.
+    pub value: f64,
+    /// Symmetric Hesse standard error.
+    pub hesse_err: f64,
+    /// Lower profile-likelihood crossing $\theta_{\mathrm{lo}}$ ($\Delta\mathrm{NLL} = \text{rise}$).
+    pub lo: f64,
+    /// Upper profile-likelihood crossing $\theta_{\mathrm{hi}}$ ($\Delta\mathrm{NLL} = \text{rise}$).
+    pub hi: f64,
+    /// Non-negative lower profile error $\hat\theta - \theta_{\mathrm{lo}}$.
+    pub profile_err_lo: f64,
+    /// Non-negative upper profile error $\theta_{\mathrm{hi}} - \hat\theta$.
+    pub profile_err_hi: f64,
+}
+
+impl NuisanceSummary {
+    /// Serialize as JSON.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "name": self.name,
+            "value": self.value,
+            "hesse_err": self.hesse_err,
+            "lo": self.lo,
+            "hi": self.hi,
+            "profile_err_lo": self.profile_err_lo,
+            "profile_err_hi": self.profile_err_hi,
+        })
+    }
+}
+
+/// Extended diagnostics configuration layering exact constrained-nuisance profile intervals
+/// (`profile_nuisances`, defaulting `false` for speed) and explicit asymmetric POI profiling
+/// (`profile_poi`, `INF-12`) onto [`FitDiagnosticsOptions`].
+#[derive(Debug, Clone)]
+pub struct ProfileDiagnosticsOptions {
+    /// Standard `FitDiagnostics` options.
+    pub base: FitDiagnosticsOptions,
+    /// Compute exact asymmetric 68% CL profile-likelihood intervals `[lo, hi]` for every floating
+    /// constrained nuisance parameter in `fit_b` and `fit_s` (default `false` for speed).
+    pub profile_nuisances: bool,
+    /// Explicit override for 68% CL asymmetric POI profile-likelihood interval (`None` preserves
+    /// the default: enabled whenever `fit_s` converges and `robust_hesse` is `false`; `Some(true)`
+    /// computes the exact asymmetric profile interval even alongside `robust_hesse`).
+    pub profile_poi: Option<bool>,
+    /// Profile NLL rise used for nuisance intervals (default [`DELTA_NLL_68`] = `0.5`).
+    pub delta_nll: f64,
+}
+
+impl Default for ProfileDiagnosticsOptions {
+    fn default() -> Self {
+        Self {
+            base: FitDiagnosticsOptions::default(),
+            profile_nuisances: false,
+            profile_poi: None,
+            delta_nll: DELTA_NLL_68,
+        }
+    }
+}
+
 /// Pre-fit, background-only and signal-plus-background results.
 #[derive(Debug, Clone)]
 pub struct Diagnostics {
@@ -1499,9 +1605,29 @@ pub struct Diagnostics {
     pub masked_bins: Vec<bool>,
     /// Gaussian-constrained nuisance parameters as `(name, prior_mean, prior_sigma)` for pull plots.
     pub gaussian_nuisances: Vec<(String, f64, f64)>,
+    /// Exact asymmetric 68% CL profile-likelihood intervals for floating constrained nuisances
+    /// in the B-only fit (`fit_b`), populated when `ProfileDiagnosticsOptions::profile_nuisances` is enabled.
+    pub nuisance_profiles_b: Option<Vec<NuisanceSummary>>,
+    /// Exact asymmetric 68% CL profile-likelihood intervals for floating constrained nuisances
+    /// in the S+B fit (`fit_s`), populated when `ProfileDiagnosticsOptions::profile_nuisances` is enabled.
+    pub nuisance_profiles_s: Option<Vec<NuisanceSummary>>,
 }
 
 impl Diagnostics {
+    /// Look up one B-only profiled nuisance summary by parameter name.
+    pub fn nuisance_profile_b(&self, name: &str) -> Option<&NuisanceSummary> {
+        self.nuisance_profiles_b
+            .as_ref()
+            .and_then(|v| v.iter().find(|n| n.name == name))
+    }
+
+    /// Look up one S+B profiled nuisance summary by parameter name.
+    pub fn nuisance_profile_s(&self, name: &str) -> Option<&NuisanceSummary> {
+        self.nuisance_profiles_s
+            .as_ref()
+            .and_then(|v| v.iter().find(|n| n.name == name))
+    }
+
     /// The yields of `which`: "prefit", "fit_b" or "fit_s".
     pub fn yields_of(&self, which: &str) -> Option<&Yields> {
         match which {
@@ -1554,6 +1680,18 @@ impl Diagnostics {
         }
         if self.initialized_from_bonly {
             out.insert("initialized_from_bonly".into(), json!(true));
+        }
+        if let Some(pb) = &self.nuisance_profiles_b {
+            out.insert(
+                "nuisance_profiles_b".into(),
+                Value::Array(pb.iter().map(NuisanceSummary::to_json).collect()),
+            );
+        }
+        if let Some(ps) = &self.nuisance_profiles_s {
+            out.insert(
+                "nuisance_profiles_s".into(),
+                Value::Array(ps.iter().map(NuisanceSummary::to_json).collect()),
+            );
         }
         Value::Object(out)
     }
@@ -1923,6 +2061,307 @@ pub fn fit_diagnostics_with(
     fit_diagnostics_scaled(model, toys, seed, skip_sb, robust, 1.0, log)
 }
 
+/// Fast covariance-free 1D profile scan for an arbitrary parameter `name` while holding any
+/// additional `fixed` parameters (e.g. all POIs fixed to `0` during `fit_b`) constant.
+struct ParamProfileScan<'a> {
+    model: &'a Model,
+    name: String,
+    k: usize,
+    best: &'a FitResult,
+    base_fixed: &'a [(String, f64)],
+    metric: Option<&'a Metric>,
+    solutions: Vec<(f64, f64, Vec<f64>)>,
+}
+
+impl<'a> ParamProfileScan<'a> {
+    fn new(
+        model: &'a Model,
+        name: &str,
+        best: &'a FitResult,
+        base_fixed: &'a [(String, f64)],
+        metric: Option<&'a Metric>,
+    ) -> Result<Self, String> {
+        let k = model
+            .names
+            .iter()
+            .position(|n| n == name)
+            .ok_or_else(|| format!("profile_parameter_interval: unknown parameter '{name}'"))?;
+        Ok(Self {
+            model,
+            name: name.to_string(),
+            k,
+            best,
+            base_fixed,
+            metric,
+            solutions: vec![(best.point[k], best.nll, best.point.clone())],
+        })
+    }
+
+    fn at(&mut self, value: f64) -> Result<MinimizeResult, String> {
+        if let Some(&(_, nll, ref pt)) = self.solutions.iter().find(|(x, _, _)| *x == value) {
+            return Ok(MinimizeResult {
+                point: pt.clone(),
+                nll,
+                evaluations: 0,
+                converged: true,
+                at_bound: Vec::new(),
+                warnings: Vec::new(),
+            });
+        }
+        let mut near = 0;
+        for (i, (x, _, _)) in self.solutions.iter().enumerate() {
+            if (x - value).abs() < (self.solutions[near].0 - value).abs() {
+                near = i;
+            }
+        }
+        let mut fixed = Vec::with_capacity(self.base_fixed.len() + 1);
+        fixed.extend_from_slice(self.base_fixed);
+        fixed.push((self.name.clone(), value));
+        let mut res = minimize(
+            self.model,
+            &fixed,
+            Some(&self.solutions[near].2),
+            self.metric,
+        )?;
+        if self.solutions[near].0 != self.best.point[self.k] {
+            let cached: Vec<(f64, f64)> =
+                self.solutions.iter().map(|&(x, f, _)| (x, f)).collect();
+            if should_retry_from_best(
+                value,
+                Some(res.nll),
+                res.converged,
+                self.best.point[self.k],
+                self.best.nll,
+                &cached,
+            ) {
+                let alt = minimize(self.model, &fixed, Some(&self.best.point), self.metric)?;
+                if alt.nll.is_finite() && (!res.nll.is_finite() || alt.nll < res.nll) {
+                    res = alt;
+                }
+            }
+        }
+        if res.nll.is_finite() {
+            match self.solutions.iter_mut().find(|(x, _, _)| *x == value) {
+                Some(entry) => {
+                    entry.1 = res.nll;
+                    entry.2 = res.point.clone();
+                }
+                None => self.solutions.push((value, res.nll, res.point.clone())),
+            }
+        }
+        Ok(res)
+    }
+
+    fn crossing(
+        &mut self,
+        direction: f64,
+        step: f64,
+        lo: f64,
+        hi: f64,
+        level: f64,
+    ) -> Result<f64, String> {
+        let x0 = self.best.point[self.k];
+        if direction < 0.0 && x0 <= lo + 1e-12 {
+            return Ok(lo);
+        }
+        if direction > 0.0 && x0 >= hi - 1e-12 {
+            return Ok(hi);
+        }
+        let min_nll = self.best.nll;
+        let (mut a, mut b) = (x0, x0 + direction * step);
+        for _ in 0..45 {
+            b = b.max(lo).min(hi);
+            let nll_b = self.at(b)?.nll;
+            let dnll_b = nll_b - min_nll;
+            if dnll_b - level > 0.0 || !nll_b.is_finite() {
+                let mut f_b = b;
+                if !nll_b.is_finite() {
+                    let (mut finite_end, mut inf_end) = (a, b);
+                    for _ in 0..40 {
+                        let mid = 0.5 * (finite_end + inf_end);
+                        let nm = self.at(mid)?.nll;
+                        if nm.is_finite() {
+                            if nm - min_nll - level > 0.0 {
+                                f_b = mid;
+                                break;
+                            }
+                            finite_end = mid;
+                        } else {
+                            inf_end = mid;
+                        }
+                        f_b = finite_end;
+                    }
+                    if self.at(f_b)?.nll - min_nll - level <= 0.0 {
+                        return Ok(f_b);
+                    }
+                    a = finite_end;
+                } else if a == x0 && dnll_b > level {
+                    let frac = ((level / dnll_b).sqrt() * 0.97).clamp(0.1, 0.99);
+                    let inner = (x0 + (b - x0) * frac).clamp(lo, hi);
+                    if (inner - a).abs() > 1e-9 && (b - inner).abs() > 1e-9 {
+                        let nll_in = self.at(inner)?.nll;
+                        if nll_in.is_finite() {
+                            let f_in = nll_in - min_nll - level;
+                            if f_in < 0.0 {
+                                a = inner;
+                            } else if f_in > 0.0 {
+                                f_b = inner;
+                            } else {
+                                return Ok(inner);
+                            }
+                        }
+                    }
+                }
+                let mut fit_err: Option<String> = None;
+                let mut f = |v: f64| match self.at(v) {
+                    Ok(res) => res.nll - min_nll - level,
+                    Err(e) => {
+                        if fit_err.is_none() {
+                            fit_err = Some(e);
+                        }
+                        f64::NAN
+                    }
+                };
+                let root = brentq(&mut f, a.min(f_b), a.max(f_b), 1e-6, 1e-6, 100);
+                if let Some(e) = fit_err {
+                    return Err(e);
+                }
+                return root;
+            }
+            if b == lo || b == hi {
+                return Ok(b);
+            }
+            let factor = if dnll_b > 0.05 * level {
+                ((level / dnll_b).sqrt() * 1.03).clamp(1.03, 2.0)
+            } else {
+                2.0
+            };
+            (a, b) = (b, x0 + factor * (b - x0));
+        }
+        Ok(b)
+    }
+}
+
+fn profile_parameter_with_metric(
+    model: &Model,
+    name: &str,
+    best: &FitResult,
+    fixed: &[(String, f64)],
+    metric: Option<&Metric>,
+    rise: f64,
+) -> Result<[f64; 3], String> {
+    if !(rise.is_finite() && rise > 0.0) {
+        return Err(format!(
+            "profile_parameter_interval: rise must be finite and > 0, got {rise}"
+        ));
+    }
+    if best.point.len() != model.names.len() {
+        return Err(format!(
+            "profile_parameter_interval: FitResult point length {} does not match model parameter count {}",
+            best.point.len(),
+            model.names.len()
+        ));
+    }
+    let k = model
+        .names
+        .iter()
+        .position(|n| n == name)
+        .ok_or_else(|| format!("profile_parameter_interval: unknown parameter '{name}'"))?;
+    let x0 = best.point[k];
+    if !x0.is_finite() || !best.nll.is_finite() {
+        return Err(format!(
+            "profile_parameter_interval: non-finite best fit for '{name}'"
+        ));
+    }
+    let (lo_b, hi_b) = model.bounds[k];
+    let sigma = best
+        .names
+        .iter()
+        .position(|n| n == name)
+        .map(|i| best.errors[i])
+        .filter(|e| e.is_finite() && *e > 1e-6)
+        .unwrap_or_else(|| {
+            if lo_b.is_finite() && hi_b.is_finite() && hi_b > lo_b {
+                0.1 * (hi_b - lo_b)
+            } else {
+                x0.abs().max(1.0) * 0.5
+            }
+        });
+    let step = sigma * (2.0 * rise).sqrt().max(0.25);
+    let mut scan = ParamProfileScan::new(model, name, best, fixed, metric)?;
+    let lo = scan.crossing(-1.0, step, lo_b, hi_b, rise)?;
+    let hi = scan.crossing(1.0, step, lo_b, hi_b, rise)?;
+    Ok([lo, x0, hi])
+}
+
+/// Compute the exact 1D profile-likelihood interval `[lo, best_val, hi]` for parameter `name`
+/// at NLL rise `rise` (e.g. `DELTA_NLL_68 = 0.5`), holding any `fixed` parameters constant
+/// (e.g. [`background_only_fixed`] when profiling nuisances in `fit_b`).
+pub fn profile_parameter_interval(
+    model: &Model,
+    name: &str,
+    best: &FitResult,
+    fixed: &[(String, f64)],
+    rise: f64,
+) -> Result<[f64; 3], String> {
+    let metric = Metric::from_model(model, &best.point, fixed);
+    profile_parameter_with_metric(model, name, best, fixed, metric.as_ref(), rise)
+}
+
+/// Compute exact asymmetric profile-likelihood intervals (`[lo, hi]`, `profile_err_lo`,
+/// `profile_err_hi`) in parallel for every floating constrained non-POI nuisance parameter in
+/// `best`, holding `fixed` parameters constant (`INF-12`).
+pub fn profile_constrained_nuisances(
+    model: &Model,
+    best: &FitResult,
+    fixed: &[(String, f64)],
+    delta_nll: f64,
+) -> Result<Vec<NuisanceSummary>, String> {
+    use rayon::prelude::*;
+
+    if !(delta_nll.is_finite() && delta_nll > 0.0) {
+        return Err(format!(
+            "profile_constrained_nuisances: delta_nll must be finite and > 0, got {delta_nll}"
+        ));
+    }
+    let poi_idx = model.names.iter().position(|n| n == &model.poi);
+    let targets: Vec<(usize, String)> = best
+        .names
+        .iter()
+        .enumerate()
+        .filter_map(|(fit_i, name)| {
+            let model_k = model.names.iter().position(|n| n == name)?;
+            if model.pois.contains(&model_k) || poi_idx == Some(model_k) {
+                return None;
+            }
+            if !model.is_constrained(model_k) {
+                return None;
+            }
+            Some((fit_i, name.clone()))
+        })
+        .collect();
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let metric = Metric::from_model(model, &best.point, fixed);
+    targets
+        .par_iter()
+        .map(|(fit_i, name)| {
+            let [lo, value, hi] =
+                profile_parameter_with_metric(model, name, best, fixed, metric.as_ref(), delta_nll)?;
+            Ok(NuisanceSummary {
+                name: name.clone(),
+                value,
+                hesse_err: best.errors[*fit_i],
+                lo,
+                hi,
+                profile_err_lo: (value - lo).max(0.0),
+                profile_err_hi: (hi - value).max(0.0),
+            })
+        })
+        .collect()
+}
+
 /// Full-featured `FitDiagnostics` supporting `--do95`, `--saveNormalizations`,
 /// `--savePredictionsPerToy`, `--initFromBonly`, `--robustHesse`, and structured
 /// `nuisances_prefit_res`.
@@ -1931,6 +2370,33 @@ pub fn fit_diagnostics_options(
     options: &FitDiagnosticsOptions,
     log: &dyn Fn(&str),
 ) -> Result<Diagnostics, String> {
+    fit_diagnostics_profiled(
+        model,
+        &ProfileDiagnosticsOptions {
+            base: options.clone(),
+            ..ProfileDiagnosticsOptions::default()
+        },
+        log,
+    )
+}
+
+/// Full-featured `FitDiagnostics` with optional exact asymmetric 68% CL profile-likelihood
+/// intervals on constrained nuisances (`options.profile_nuisances`, defaulting `false`) and
+/// configurable POI profile interval computation (`options.profile_poi`, `INF-12`).
+pub fn fit_diagnostics_profiled(
+    model: &Model,
+    profile_opts: &ProfileDiagnosticsOptions,
+    log: &dyn Fn(&str),
+) -> Result<Diagnostics, String> {
+    let options = &profile_opts.base;
+    if profile_opts.profile_nuisances
+        && !(profile_opts.delta_nll.is_finite() && profile_opts.delta_nll > 0.0)
+    {
+        return Err(format!(
+            "fit_diagnostics_profiled: delta_nll must be finite and > 0, got {}",
+            profile_opts.delta_nll
+        ));
+    }
     for (i, &n) in model.n_obs.iter().enumerate() {
         try_garwood(n).map_err(|e| {
             format!(
@@ -2031,8 +2497,16 @@ pub fn fit_diagnostics_options(
         (Some(entry), Some(detail))
     };
 
+    let want_poi_profile = profile_opts
+        .profile_poi
+        .unwrap_or(!options.robust_hesse);
     let (r_err_68_lo, r_err_68_hi, r_err_95_lo, r_err_95_hi) = if let Some(fs) = &fit_s {
-        if fs.result.converged && !options.robust_hesse {
+        let can_profile = if profile_opts.profile_poi == Some(true) {
+            fs.result.nll.is_finite()
+        } else {
+            fs.result.converged
+        };
+        if want_poi_profile && can_profile {
             let (lo68, hi68) = profile_poi_interval(model, &fs.result, DELTA_NLL_68)?;
             if options.do95 {
                 let (lo95, hi95) = profile_poi_interval(model, &fs.result, delta_nll_95())?;
@@ -2045,6 +2519,36 @@ pub fn fit_diagnostics_options(
         }
     } else {
         (None, None, None, None)
+    };
+
+    let (nuisance_profiles_b, nuisance_profiles_s) = if profile_opts.profile_nuisances {
+        let pb = if fit_b.result.nll.is_finite() {
+            Some(profile_constrained_nuisances(
+                model,
+                &fit_b.result,
+                &b_only_fixed,
+                profile_opts.delta_nll,
+            )?)
+        } else {
+            None
+        };
+        let ps = if let Some(fs) = &fit_s {
+            if fs.result.nll.is_finite() {
+                Some(profile_constrained_nuisances(
+                    model,
+                    &fs.result,
+                    &[],
+                    profile_opts.delta_nll,
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (pb, ps)
+    } else {
+        (None, None)
     };
 
     let (norm_prefit, norm_fit_b, norm_fit_s) = if options.save_normalizations {
@@ -2105,6 +2609,8 @@ pub fn fit_diagnostics_options(
         signal_processes,
         masked_bins: model.channel_mask.clone(),
         gaussian_nuisances,
+        nuisance_profiles_b,
+        nuisance_profiles_s,
     })
 }
 

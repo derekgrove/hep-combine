@@ -24,17 +24,13 @@
 //! Combine's sign-inverted `-= 25` bug in `CachingAddNLL.cc:675`), and `longName`.
 
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
-use std::time::Instant;
 
-use nalgebra::{DMatrix, DVector};
 use serde_json::{json, Value};
 use statrs::function::erf::erf;
 use statrs::function::gamma::ln_gamma;
 
-use crate::fit::{hessian_fg, FitResult, Rng};
-use crate::lbfgs;
+use crate::fit::{fit, FitResult, Rng};
 use crate::model::{Formula, Model};
-use crate::pyfmt::g;
 use crate::stats::{norm_cdf, norm_ppf, norm_sf};
 
 // ---------------------------------------------------------------------------
@@ -60,6 +56,14 @@ fn sigmoid(t: f64) -> f64 {
         let e = t.exp();
         e / (1.0 + e)
     }
+}
+
+/// Overflow- and cancellation-free logistic derivative `sigmoid(t) * (1 - sigmoid(t)) = exp(-|t|) / (1 + exp(-|t|))^2`.
+#[inline]
+fn sigmoid_deriv(t: f64) -> f64 {
+    let e = (-t.abs()).exp();
+    let d = 1.0 + e;
+    e / (d * d)
 }
 
 /// Numerically stable `ln(exp(s) - 1)` for `s > 0` without overflow for large `s`.
@@ -209,11 +213,11 @@ fn std_trunc_gauss_mean_var(a: f64, b: f64) -> (f64, f64) {
     (z0 + dz_mean, (m2 / m0).max(0.0))
 }
 
-/// Exact normalized NLL, analytic gradient, inverse-CDF sampler, and variance shared by
-/// Combine's two-sided double-Fermi–Dirac windows (`dFD` and `dFD2`).
-fn double_fd_nll_and_grad(lo: f64, hi: f64, width: f64, val: f64) -> (f64, f64) {
+/// Exact normalized NLL, analytic gradient, exact second derivative, inverse-CDF sampler, and
+/// variance shared by Combine's two-sided double-Fermi–Dirac windows (`dFD` and `dFD2`).
+fn double_fd_nll_grad_hess(lo: f64, hi: f64, width: f64, val: f64) -> (f64, f64, f64) {
     if !(lo.is_finite() && hi.is_finite() && hi >= lo && width > 0.0 && width.is_finite()) {
-        return (f64::INFINITY, 0.0);
+        return (f64::INFINITY, 0.0, 0.0);
     }
     let delta = (hi - lo) / width;
     let log_z = if delta < 1e-8 {
@@ -225,6 +229,12 @@ fn double_fd_nll_and_grad(lo: f64, hi: f64, width: f64, val: f64) -> (f64, f64) 
     let t_hi = (val - hi) / width;
     let nll = softplus(t_lo) + softplus(t_hi) + log_z;
     let grad = (sigmoid(t_hi) - sigmoid(t_lo)) / width;
+    let hess = (sigmoid_deriv(t_hi) + sigmoid_deriv(t_lo)) / (width * width);
+    (nll, grad, hess)
+}
+
+fn double_fd_nll_and_grad(lo: f64, hi: f64, width: f64, val: f64) -> (f64, f64) {
+    let (nll, grad, _) = double_fd_nll_grad_hess(lo, hi, width, val);
     (nll, grad)
 }
 
@@ -452,6 +462,17 @@ impl ExoticConstraint {
         }
     }
 
+    /// Mutable reference to the constrained parameter index (used when inserting parameters before the POI).
+    pub(crate) fn param_idx_mut(&mut self) -> &mut usize {
+        match self {
+            ExoticConstraint::GammaMult { param_idx, .. }
+            | ExoticConstraint::TruncatedGauss { param_idx, .. }
+            | ExoticConstraint::Uniform { param_idx, .. }
+            | ExoticConstraint::FermiDirac { param_idx, .. }
+            | ExoticConstraint::DoubleFermiDirac { param_idx, .. } => param_idx,
+        }
+    }
+
     /// Short Combine directive identifier (`"gmM"`, `"trG"`, `"unif"`, `"dFD"`, `"dFD2"`).
     pub fn kind_str(&self) -> &'static str {
         match self {
@@ -571,13 +592,15 @@ impl ExoticConstraint {
         }
     }
 
-    /// Exact normalized negative log-likelihood $-\ln p(\text{val})$ and exact analytic derivative
-    /// $\frac{\mathrm{d}}{\mathrm{d}\text{val}}(-\ln p(\text{val}))$.
+    /// Exact normalized negative log-likelihood $-\ln p(\text{val})$, exact analytic first
+    /// derivative $\frac{\mathrm{d}}{\mathrm{d}\text{val}}(-\ln p(\text{val}))$, and exact
+    /// analytic second derivative $\frac{\mathrm{d}^2}{\mathrm{d}\text{val}^2}(-\ln p(\text{val}))$
+    /// (`PDF-09`, `ARCH-06`).
     ///
-    /// Returns `(f64::INFINITY, 0.0)` outside the PDF's support or on invalid parameters.
-    pub fn nll_and_grad(&self, val: f64) -> (f64, f64) {
+    /// Returns `(f64::INFINITY, 0.0, 0.0)` outside the PDF's support or on invalid parameters.
+    pub fn nll_grad_hess(&self, val: f64) -> (f64, f64, f64) {
         if !val.is_finite() {
-            return (f64::INFINITY, 0.0);
+            return (f64::INFINITY, 0.0, 0.0);
         }
         match *self {
             ExoticConstraint::GammaMult {
@@ -591,14 +614,15 @@ impl ExoticConstraint {
                     && scale_theta.is_finite())
                     || val <= 0.0
                 {
-                    return (f64::INFINITY, 0.0);
+                    return (f64::INFINITY, 0.0, 0.0);
                 }
                 let nll = -(shape_k - 1.0) * val.ln()
                     + val / scale_theta
                     + ln_gamma(shape_k)
                     + shape_k * scale_theta.ln();
                 let grad = -(shape_k - 1.0) / val + 1.0 / scale_theta;
-                (nll, grad)
+                let hess = (shape_k - 1.0) / (val * val);
+                (nll, grad, hess)
             }
             ExoticConstraint::TruncatedGauss {
                 mean,
@@ -616,31 +640,41 @@ impl ExoticConstraint {
                     || val < lo
                     || val > hi
                 {
-                    return (f64::INFINITY, 0.0);
+                    return (f64::INFINITY, 0.0, 0.0);
                 }
                 let nll = trunc_gauss_nll(mean, sigma, lo, hi, val);
                 if !nll.is_finite() {
-                    return (f64::INFINITY, 0.0);
+                    return (f64::INFINITY, 0.0, 0.0);
                 }
-                let grad = (val - mean) / (sigma * sigma);
-                (nll, grad)
+                let inv_s2 = 1.0 / (sigma * sigma);
+                let grad = (val - mean) * inv_s2;
+                (nll, grad, inv_s2)
             }
             ExoticConstraint::Uniform { lo, hi, .. } => {
                 if !(lo.is_finite() && hi.is_finite() && hi > lo) || val < lo || val > hi {
-                    return (f64::INFINITY, 0.0);
+                    return (f64::INFINITY, 0.0, 0.0);
                 }
-                ((hi - lo).ln(), 0.0)
+                ((hi - lo).ln(), 0.0, 0.0)
             }
             ExoticConstraint::FermiDirac { center, width, .. } => {
                 if !(center.is_finite() && width > 0.0 && width.is_finite()) {
-                    return (f64::INFINITY, 0.0);
+                    return (f64::INFINITY, 0.0, 0.0);
                 }
-                double_fd_nll_and_grad(center - 1.0, center + 1.0, width, val)
+                double_fd_nll_grad_hess(center - 1.0, center + 1.0, width, val)
             }
             ExoticConstraint::DoubleFermiDirac { lo, hi, width, .. } => {
-                double_fd_nll_and_grad(lo, hi, width, val)
+                double_fd_nll_grad_hess(lo, hi, width, val)
             }
         }
+    }
+
+    /// Exact normalized negative log-likelihood $-\ln p(\text{val})$ and exact analytic derivative
+    /// $\frac{\mathrm{d}}{\mathrm{d}\text{val}}(-\ln p(\text{val}))$.
+    ///
+    /// Returns `(f64::INFINITY, 0.0)` outside the PDF's support or on invalid parameters.
+    pub fn nll_and_grad(&self, val: f64) -> (f64, f64) {
+        let (nll, grad, _) = self.nll_grad_hess(val);
+        (nll, grad)
     }
 
     /// Normalized probability density $p(\text{val}) = \exp(-\mathrm{NLL}(\text{val}))$.
@@ -876,29 +910,15 @@ pub fn evaluate_with_exotics(
     Ok((nll, grad))
 }
 
-fn held_at_bound(x: &[f64], gradient: &[f64], bounds: &[(f64, f64)]) -> Vec<bool> {
-    (0..x.len())
-        .map(|i| {
-            let (lo, hi) = bounds[i];
-            (x[i] <= lo + 1e-12 && gradient[i] > 0.0) || (x[i] >= hi - 1e-12 && gradient[i] < 0.0)
-        })
-        .collect()
-}
-
-fn submatrix(h: &DMatrix<f64>, keep: &[bool]) -> DMatrix<f64> {
-    let idx: Vec<usize> = (0..keep.len()).filter(|&i| keep[i]).collect();
-    DMatrix::from_fn(idx.len(), idx.len(), |r, c| h[(idx[r], idx[c])])
-}
-
-/// Minimize `model` augmented with `exotics`, holding `fixed` parameters constant, using
-/// L-BFGS-B + Newton refinement with exact analytic gradients.
+/// Minimize `model` augmented with `exotics`, holding `fixed` parameters constant, by attaching
+/// `exotics` onto a cloned [`Model`] (intersecting parameter bounds with constraint support domains)
+/// and delegating directly to the unified [`crate::fit::fit`] engine (`PDF-09`, `ARCH-06`).
 pub fn fit_with_exotics(
     model: &Model,
     exotics: &[ExoticConstraint],
     fixed: &[(String, f64)],
     log: &dyn Fn(&str),
 ) -> Result<FitResult, String> {
-    let t0 = Instant::now();
     for ex in exotics {
         ex.validate()?;
         if ex.param_idx() >= model.names.len() {
@@ -910,23 +930,14 @@ pub fn fit_with_exotics(
             ));
         }
     }
-
-    let mut held: Vec<(String, f64)> = Vec::with_capacity(fixed.len() + model.constant.len());
-    for (name, val) in fixed {
+    for (name, _) in fixed {
         if !model.names.contains(name) {
             return Err(format!("fit_with_exotics: cannot fix unknown parameter '{name}'"));
         }
-        held.push((name.clone(), *val));
-    }
-    for &k in &model.constant {
-        if !held.iter().any(|(name, _)| *name == model.names[k]) {
-            held.push((model.names[k].clone(), model.initial[k]));
-        }
     }
 
-    // Intersect model parameter bounds with exotic constraint support domains.
-    let mut eff_bounds = model.bounds.clone();
-    let mut full = model.initial.clone();
+    let mut augmented = model.clone();
+    // Intersect model parameter bounds with exotic constraint support domains and attach constraints.
     for ex in exotics {
         let idx = ex.param_idx();
         let (sup_lo, sup_hi) = ex.support();
@@ -934,231 +945,20 @@ pub fn fit_with_exotics(
             ExoticConstraint::GammaMult { .. } => sup_lo.max(1e-12),
             _ => sup_lo,
         };
-        let lo = eff_bounds[idx].0.max(safe_lo);
-        let hi = eff_bounds[idx].1.min(sup_hi);
+        let lo = augmented.bounds[idx].0.max(safe_lo);
+        let hi = augmented.bounds[idx].1.min(sup_hi);
         if lo > hi {
             return Err(format!(
                 "fit_with_exotics: empty feasible interval [{lo}, {hi}] for '{}'",
-                model.names[idx]
+                augmented.names[idx]
             ));
         }
-        eff_bounds[idx] = (lo, hi);
-        full[idx] = full[idx].clamp(lo, hi);
+        augmented.bounds[idx] = (lo, hi);
+        augmented.initial[idx] = augmented.initial[idx].clamp(lo, hi);
+        augmented.add_exotic_constraint(ex.clone())?;
     }
 
-    for (name, value) in &held {
-        if let Some(pos) = model.names.iter().position(|n| n == name) {
-            full[pos] = *value;
-        }
-    }
-
-    let free: Vec<usize> = (0..model.names.len())
-        .filter(|&i| !held.iter().any(|(n, _)| *n == model.names[i]))
-        .collect();
-    let names: Vec<String> = free.iter().map(|&i| model.names[i].clone()).collect();
-    let bounds: Vec<(f64, f64)> = free.iter().map(|&i| eff_bounds[i]).collect();
-
-    let expand = |x: &[f64]| {
-        let mut p = full.clone();
-        for (k, &i) in free.iter().enumerate() {
-            p[i] = x[k];
-        }
-        p
-    };
-    let fg = |x: &[f64]| {
-        let p = expand(x);
-        match evaluate_with_exotics(model, exotics, &p) {
-            Ok((v, gr)) => (v, free.iter().map(|&i| gr[i]).collect::<Vec<f64>>()),
-            Err(_) => (f64::INFINITY, vec![0.0; free.len()]),
-        }
-    };
-
-    let x0: Vec<f64> = free.iter().map(|&i| full[i]).collect();
-    if x0.is_empty() {
-        let nll = fg(&x0).0;
-        return Ok(FitResult {
-            names,
-            values: Vec::new(),
-            errors: Vec::new(),
-            covariance: DMatrix::zeros(0, 0),
-            nll,
-            edm: 0.0,
-            converged: nll.is_finite(),
-            message: if nll.is_finite() {
-                "converged (no free parameters)".into()
-            } else {
-                "NLL is not finite".into()
-            },
-            seconds: t0.elapsed().as_secs_f64(),
-            eigenvalues: Vec::new(),
-            eigenvectors: DMatrix::zeros(0, 0),
-            warnings: model.warnings(&full),
-            point: full,
-            at_bound: Vec::new(),
-        });
-    }
-
-    let res = lbfgs::minimize(
-        &mut |x: &[f64]| fg(x),
-        &x0,
-        &bounds,
-        &lbfgs::Options::default(),
-    );
-    let mut x = res.x;
-    log(&format!(
-        "fit_with_exotics: L-BFGS-B {} iters, NLL {:.6}, {}",
-        res.iterations, res.f, res.message
-    ));
-
-    let n = x.len();
-    let clip = |v: Vec<f64>| -> Vec<f64> {
-        v.iter()
-            .zip(&bounds)
-            .map(|(&val, &(lo, hi))| {
-                if val < lo {
-                    lo
-                } else if val > hi {
-                    hi
-                } else {
-                    val
-                }
-            })
-            .collect()
-    };
-
-    let tolerance = 1e-6;
-    let mut edm = f64::INFINITY;
-    let mut h = DMatrix::zeros(n, n);
-    if fg(&x).0.is_finite() {
-        for _ in 0..50 {
-            let (f_old, gr) = fg(&x);
-            if !f_old.is_finite() || gr.iter().any(|c| !c.is_finite()) {
-                break;
-            }
-            h = hessian_fg(&fg, &x, 1e-5, Some(&bounds));
-            let held_b = held_at_bound(&x, &gr, &bounds);
-            let moving: Vec<usize> = (0..n).filter(|&i| !held_b[i]).collect();
-            let g_move = DVector::from_fn(moving.len(), |r, _| gr[moving[r]]);
-            let h_move = submatrix(&h, &held_b.iter().map(|b| !b).collect::<Vec<_>>());
-            let solved = if moving.is_empty() {
-                Some(DVector::zeros(0))
-            } else {
-                h_move.lu().solve(&g_move)
-            };
-            let Some(step_move) = solved else {
-                break;
-            };
-            let mut step = vec![0.0; n];
-            for (r, &i) in moving.iter().enumerate() {
-                step[i] = step_move[r];
-            }
-            edm = 0.5 * g_move.dot(&step_move);
-            if edm.is_finite() && edm < tolerance {
-                break;
-            }
-            let mut scale = 1.0;
-            let mut new = clip((0..n).map(|i| x[i] - step[i]).collect());
-            let mut f_new = fg(&new).0;
-            while (!f_new.is_finite() || f_new > f_old) && scale > 1e-4 {
-                scale *= 0.5;
-                new = clip((0..n).map(|i| x[i] - scale * step[i]).collect());
-                f_new = fg(&new).0;
-            }
-            if f_new.is_finite() && f_new <= f_old {
-                x = new;
-            } else {
-                break;
-            }
-        }
-    }
-
-    let (nll, final_grad) = fg(&x);
-    let h_finite = nll.is_finite() && h.iter().all(|v| v.is_finite());
-    let (eigenvalues, eigenvectors, smallest, free_smallest, at_bound) = if h_finite {
-        let eigen = h.clone().symmetric_eigen();
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by(|&a, &b| eigen.eigenvalues[a].total_cmp(&eigen.eigenvalues[b]));
-        let eigenvalues: Vec<f64> = order.iter().map(|&i| eigen.eigenvalues[i]).collect();
-        let eigenvectors = DMatrix::from_fn(n, n, |r, c| eigen.eigenvectors[(r, order[c])]);
-        let smallest = eigenvalues.first().copied().unwrap_or(f64::NAN);
-        let held_b = held_at_bound(&x, &final_grad, &bounds);
-        let free_smallest = if held_b.iter().all(|&b| b) {
-            1.0
-        } else {
-            submatrix(&h, &held_b.iter().map(|b| !b).collect::<Vec<_>>())
-                .symmetric_eigen()
-                .eigenvalues
-                .iter()
-                .fold(f64::INFINITY, |a, &b| {
-                    if a.is_nan() || b.is_nan() {
-                        f64::NAN
-                    } else {
-                        a.min(b)
-                    }
-                })
-        };
-        let at_bound: Vec<String> = (0..n)
-            .filter(|&i| held_b[i])
-            .map(|i| names[i].clone())
-            .collect();
-        (eigenvalues, eigenvectors, smallest, free_smallest, at_bound)
-    } else {
-        (
-            vec![f64::NAN; n],
-            DMatrix::from_element(n, n, f64::NAN),
-            f64::NAN,
-            f64::NAN,
-            Vec::new(),
-        )
-    };
-
-    let converged = nll.is_finite() && edm < tolerance && free_smallest > 0.0;
-    let (covariance, errors) = if h_finite {
-        match h.clone().try_inverse() {
-            Some(cov) => {
-                let errors = (0..n).map(|i| cov[(i, i)].max(0.0).sqrt()).collect();
-                (cov, errors)
-            }
-            None => (DMatrix::from_element(n, n, f64::NAN), vec![f64::NAN; n]),
-        }
-    } else {
-        (DMatrix::from_element(n, n, f64::NAN), vec![f64::NAN; n])
-    };
-    let mut message = if converged {
-        "converged".to_string()
-    } else if !nll.is_finite() {
-        "NLL is not finite".to_string()
-    } else if free_smallest <= 0.0 || free_smallest.is_nan() {
-        "Hessian not positive definite".to_string()
-    } else {
-        "EDM above tolerance".to_string()
-    };
-    if !at_bound.is_empty() {
-        message += &format!(" ({} at a bound)", at_bound.join(", "));
-    }
-    let seconds = t0.elapsed().as_secs_f64();
-    log(&format!(
-        "  {message}; NLL {nll:.6}; smallest Hessian eigenvalue {}; {seconds:.2} s",
-        g(smallest, 3)
-    ));
-    let point = expand(&x);
-    let warnings = model.warnings(&point);
-    Ok(FitResult {
-        names,
-        values: x,
-        errors,
-        covariance,
-        nll,
-        edm,
-        converged,
-        message,
-        seconds,
-        eigenvalues,
-        eigenvectors,
-        warnings,
-        point,
-        at_bound,
-    })
+    fit(&augmented, fixed, None, log)
 }
 
 // ---------------------------------------------------------------------------

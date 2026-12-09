@@ -3382,6 +3382,7 @@ pub fn import_model_from_hs3_json(json_str: &str) -> Result<Model, String> {
             yield_exprs: fns.yield_exprs,
             bb_names: layout.bb_names,
             formula_constraints: constr.formula_constraints,
+            exotic_constraints: Vec::new(),
             param_attributes,
         },
         crate::model::ModelOverlay {
@@ -4294,6 +4295,7 @@ pub fn import_pyhf_json_with_warnings(json_str: &str) -> Result<(Model, Vec<Stri
                 yield_exprs: Vec::new(),
                 bb_names,
                 formula_constraints: Vec::new(),
+                exotic_constraints: Vec::new(),
                 param_attributes: vec![Vec::new(); n_params],
             },
             crate::model::ModelOverlay {

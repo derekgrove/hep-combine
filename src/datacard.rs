@@ -6,9 +6,9 @@
 //!
 //! Supported: `imax` / `jmax` / `kmax`, `shapes`, `bin` + `observation`, `bin` / `process` / `process` / `rate`,
 //! `lnN` (symmetric `1.1` and asymmetric `0.9/1.1`), `rateParam` (a number, optional `[min,max]`), `param`,
-//! `lnU`, `gmN`, `shape` / `shapeN` / `shapeU` / `shape*` / `shape?`, rateParam formulas, `extArg`, `flatParam`,
-//! `autoMCStats`, `group`, `constr`, `discrete`, `nuisance edit`.
-//! Not yet: `gmM`, `trG`, `unif`, `dFD`, parametric shapes: these stop the read.
+//! `lnU`, `gmN`, `gmM`, `trG`, `unif`, `dFD`, `dFD2`, `shape` / `shapeN` / `shapeU` / `shape*` / `shape?`,
+//! rateParam formulas, `extArg`, `flatParam`, `autoMCStats`, `group`, `constr`, `discrete`, `nuisance edit`.
+//! Not yet: parametric shapes: these stop the read.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -158,6 +158,70 @@ pub struct Discrete {
     pub name: String,
 }
 
+/// Kind and hyperparameters of an exotic systematic line (`gmM`, `trG`, `unif`, `dFD`, `dFD2`) (`PDF-09`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExoticSystKind {
+    /// Multiplicative Gamma prior (`<name> gmM <delta_0> ...`) with relative uncertainty `delta > 0`.
+    GammaMult { delta: f64 },
+    /// Standard Gaussian prior truncated to `[lo, hi]` (`<name> trG <v_0> ...`), linear scaling `1 + v*theta`.
+    TruncatedGauss { lo: f64, hi: f64 },
+    /// Uniform prior on `[lo, hi]` (`<name> unif <lo> <hi> <v_0> ...`), linear scaling `1 + v*theta`.
+    Uniform { lo: f64, hi: f64 },
+    /// Combine two-sided double-Fermi–Dirac window on `[-1, 1]` (`<name> dFD <k> <v_0> ...`), width `1/k`.
+    FermiDirac { steepness_k: f64 },
+    /// Two-sided double-Fermi–Dirac window on `[-1, 1]` (`<name> dFD2 <k> <v_0> ...`), width `1/k`.
+    DoubleFermiDirac { steepness_k: f64 },
+}
+
+/// One parsed exotic systematic stored on a [`Datacard`] (`PDF-09`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExoticSyst {
+    pub name: String,
+    pub kind: ExoticSystKind,
+}
+
+fn encode_exotic_kind(kind: &ExoticSystKind) -> String {
+    match *kind {
+        ExoticSystKind::GammaMult { delta } => format!("gmM:{delta:.17e}"),
+        ExoticSystKind::TruncatedGauss { lo, hi } => format!("trG:{lo:.17e},{hi:.17e}"),
+        ExoticSystKind::Uniform { lo, hi } => format!("unif:{lo:.17e},{hi:.17e}"),
+        ExoticSystKind::FermiDirac { steepness_k } => format!("dFD:{steepness_k:.17e}"),
+        ExoticSystKind::DoubleFermiDirac { steepness_k } => format!("dFD2:{steepness_k:.17e}"),
+    }
+}
+
+/// Decode an exotic systematic kind entry from [`Datacard::first_kinds`], if it encodes one.
+pub fn parse_exotic_kind(raw: &str) -> Option<ExoticSystKind> {
+    let (tag, payload) = raw.split_once(':')?;
+    match tag {
+        "gmM" => {
+            let delta = payload.parse::<f64>().ok()?;
+            (delta > 0.0 && delta.is_finite()).then_some(ExoticSystKind::GammaMult { delta })
+        }
+        "trG" => {
+            let (lo_s, hi_s) = payload.split_once(',')?;
+            let (lo, hi) = (lo_s.parse::<f64>().ok()?, hi_s.parse::<f64>().ok()?);
+            (lo.is_finite() && hi.is_finite() && hi > lo)
+                .then_some(ExoticSystKind::TruncatedGauss { lo, hi })
+        }
+        "unif" => {
+            let (lo_s, hi_s) = payload.split_once(',')?;
+            let (lo, hi) = (lo_s.parse::<f64>().ok()?, hi_s.parse::<f64>().ok()?);
+            (lo.is_finite() && hi.is_finite() && hi > lo)
+                .then_some(ExoticSystKind::Uniform { lo, hi })
+        }
+        "dFD" => {
+            let k = payload.parse::<f64>().ok()?;
+            (k > 0.0 && k.is_finite()).then_some(ExoticSystKind::FermiDirac { steepness_k: k })
+        }
+        "dFD2" => {
+            let k = payload.parse::<f64>().ok()?;
+            (k > 0.0 && k.is_finite()).then_some(ExoticSystKind::DoubleFermiDirac { steepness_k: k })
+        }
+        _ => None,
+    }
+}
+
 /// A `shapes` line: process, channel, file, histogram, and the systematic histogram if given.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShapesLine {
@@ -248,6 +312,25 @@ pub struct Datacard {
 }
 
 impl Datacard {
+    /// Return all parsed exotic systematic lines (`gmM`, `trG`, `unif`, `dFD`, `dFD2`) in card order (`PDF-09`).
+    pub fn exotic_systematics(&self) -> Vec<ExoticSyst> {
+        self.systematics
+            .iter()
+            .zip(&self.first_kinds)
+            .filter_map(|(name, raw_kind)| {
+                parse_exotic_kind(raw_kind).map(|kind| ExoticSyst {
+                    name: name.clone(),
+                    kind,
+                })
+            })
+            .collect()
+    }
+
+    /// Base systematic kind string without any internal hyperparameter suffix (e.g. `"gmM"` from `"gmM:..."`).
+    pub fn systematic_base_kind(raw: &str) -> &str {
+        raw.split(':').next().unwrap_or(raw)
+    }
+
     /// Process names, in the order they first appear on the rate line.
     pub fn processes(&self) -> Vec<&str> {
         let mut seen: Vec<&str> = Vec::new();
@@ -725,9 +808,17 @@ pub fn parse_with_options_typed(
     let mut rp_pairs: HashMap<(String, String), usize> = HashMap::new();
     let mut rp_lines: Vec<RateParamLine> = Vec::new();
     let mut rp_best_pair: HashMap<String, usize> = HashMap::new();
-    // Number of `kmax`-counted systematic lines parsed (lnN/lnU/gmN/shape*/param/constr)
+    // Number of `kmax`-counted systematic lines parsed (lnN/lnU/gmN/gmM/trG/unif/dFD/dFD2/shape*/param/constr)
     let mut kmax_count: usize = 0;
     let mut has_nuisance_edit = false;
+    // Exotic systematic lines parsed in Phase 2, tracked for CARD-10 zero-rate pruning
+    struct PendingExotic {
+        name: String,
+        active_cells: Vec<usize>,
+        formula_names: Vec<String>,
+        is_rate_param: bool,
+    }
+    let mut pending_exotics: Vec<PendingExotic> = Vec::new();
     // the first line before the rate line that reads as a systematic
     let mut early: Option<(usize, String)> = None;
 
@@ -1437,6 +1528,236 @@ pub fn parse_with_options_typed(
                     alphas,
                 });
             }
+            "gmM" => {
+                kmax_count += 1;
+                if card.systematics.iter().any(|s| s == name) {
+                    return Err(EngineError::parse_at(
+                        path,
+                        Some(line_no),
+                        format!("gmM {name}: duplicate systematic name"),
+                    ));
+                }
+                let values = &words[2..];
+                if values.len() != card.rates.len() {
+                    return Err(EngineError::parse_at(
+                        path,
+                        Some(line_no),
+                        format!("{name} has {} entries for {} cells", values.len(), card.rates.len()),
+                    ));
+                }
+                let mut entries: Vec<(usize, f64)> = Vec::new();
+                for (cell, v) in values.iter().enumerate() {
+                    if is_dash_placeholder(v) {
+                        continue;
+                    }
+                    let delta = number_at(v, path, line_no)?;
+                    if delta < 0.0 {
+                        return Err(EngineError::parse_at(
+                            path,
+                            Some(line_no),
+                            format!("gmM {name}: relative uncertainty must be >= 0, got {delta}"),
+                        ));
+                    }
+                    if delta > 0.0 {
+                        entries.push((cell, delta));
+                    }
+                }
+                let Some(&(_, delta_ref)) = entries.first() else {
+                    return Err(EngineError::parse_at(
+                        path,
+                        Some(line_no),
+                        format!("gmM {name}: requires at least one positive relative uncertainty entry"),
+                    ));
+                };
+                let mut direct_targets = Vec::new();
+                let mut extra_slopes: Vec<(usize, f64)> = Vec::new();
+                for &(cell, d) in &entries {
+                    if (d - delta_ref).abs() <= 1e-12 * delta_ref.max(1.0) {
+                        direct_targets.push(card.cells[cell].clone());
+                    } else {
+                        extra_slopes.push((cell, d / delta_ref));
+                    }
+                }
+                card.rate_params.push(RateParam {
+                    name: name.into(),
+                    targets: direct_targets,
+                    initial: 1.0,
+                    bounds: Some((1e-12, f64::INFINITY)),
+                });
+                let mut formula_names = Vec::new();
+                for (idx, (cell, ratio)) in extra_slopes.into_iter().enumerate() {
+                    let fname = format!("__exotic_gmM_{name}_{idx}");
+                    let text = format!("1.0 + ({ratio:.17e}) * (@0 - 1.0)");
+                    let expr = crate::formula::parse(&text)
+                        .and_then(|e| e.check().map(|_| e))
+                        .map_err(|e| EngineError::parse_at(path, Some(line_no), e))?;
+                    card.formulas.push(RateFormula {
+                        name: fname.clone(),
+                        targets: vec![card.cells[cell].clone()],
+                        text,
+                        expr,
+                        args: vec![name.into()],
+                    });
+                    formula_names.push(fname);
+                }
+                card.systematics.push(name.into());
+                card.first_kinds
+                    .push(encode_exotic_kind(&ExoticSystKind::GammaMult { delta: delta_ref }));
+                pending_exotics.push(PendingExotic {
+                    name: name.into(),
+                    active_cells: entries.iter().map(|&(c, _)| c).collect(),
+                    formula_names,
+                    is_rate_param: true,
+                });
+            }
+            "trG" | "unif" | "dFD" | "dFD2" => {
+                kmax_count += 1;
+                if card.systematics.iter().any(|s| s == name) {
+                    return Err(EngineError::parse_at(
+                        path,
+                        Some(line_no),
+                        format!("{kind} {name}: duplicate systematic name"),
+                    ));
+                }
+                let (col_start, base_bounds, dfd_k) = match kind {
+                    "trG" => (2usize, (-7.0_f64, 7.0_f64), None),
+                    "unif" => {
+                        let (Some(lo_s), Some(hi_s)) = (words.get(2), words.get(3)) else {
+                            return Err(EngineError::parse_at(
+                                path,
+                                Some(line_no),
+                                format!("unif {name}: requires <lo> <hi> followed by cell entries"),
+                            ));
+                        };
+                        let lo = number_at(lo_s, path, line_no)?;
+                        let hi = number_at(hi_s, path, line_no)?;
+                        if hi <= lo || !lo.is_finite() || !hi.is_finite() {
+                            return Err(EngineError::parse_at(
+                                path,
+                                Some(line_no),
+                                format!("unif {name}: require lo < hi, got [{lo}, {hi}]"),
+                            ));
+                        }
+                        (4usize, (lo, hi), None)
+                    }
+                    "dFD" | "dFD2" => {
+                        let Some(k_s) = words.get(2) else {
+                            return Err(EngineError::parse_at(
+                                path,
+                                Some(line_no),
+                                format!("{kind} {name}: requires steepness k followed by cell entries"),
+                            ));
+                        };
+                        let k = number_at(k_s, path, line_no)?;
+                        if k <= 0.0 || !k.is_finite() {
+                            return Err(EngineError::parse_at(
+                                path,
+                                Some(line_no),
+                                format!("{kind} {name}: steepness k must be > 0, got {k}"),
+                            ));
+                        }
+                        (3usize, (f64::NEG_INFINITY, f64::INFINITY), Some(k))
+                    }
+                    _ => unreachable!(),
+                };
+                let values = &words[col_start..];
+                if values.len() != card.rates.len() {
+                    return Err(EngineError::parse_at(
+                        path,
+                        Some(line_no),
+                        format!("{name} has {} entries for {} cells", values.len(), card.rates.len()),
+                    ));
+                }
+                let (mut lo, mut hi) = base_bounds;
+                let mut slopes: Vec<(usize, f64)> = Vec::new();
+                for (cell, v) in values.iter().enumerate() {
+                    if is_dash_placeholder(v) {
+                        continue;
+                    }
+                    let slope = number_at(v, path, line_no)?;
+                    if slope != 0.0 {
+                        if slope > 0.0 {
+                            lo = lo.max(-1.0 / slope);
+                        } else {
+                            hi = hi.min(-1.0 / slope);
+                        }
+                        slopes.push((cell, slope));
+                    }
+                }
+                if hi <= lo || lo.is_nan() || hi.is_nan() {
+                    return Err(EngineError::parse_at(
+                        path,
+                        Some(line_no),
+                        format!(
+                            "{kind} {name}: non-negativity clipping produced empty range [{lo}, {hi}]"
+                        ),
+                    ));
+                }
+                let (initial, bounds, ex_kind) = match kind {
+                    "trG" => (
+                        0.0_f64.clamp(lo, hi),
+                        Some((lo, hi)),
+                        ExoticSystKind::TruncatedGauss { lo, hi },
+                    ),
+                    "unif" => (
+                        0.5 * (lo + hi),
+                        Some((lo, hi)),
+                        ExoticSystKind::Uniform { lo, hi },
+                    ),
+                    "dFD" => (
+                        0.0_f64.clamp(lo, hi),
+                        (lo.is_finite() || hi.is_finite()).then_some((lo, hi)),
+                        ExoticSystKind::FermiDirac {
+                            steepness_k: dfd_k.unwrap_or(1.0),
+                        },
+                    ),
+                    "dFD2" => (
+                        0.0_f64.clamp(lo, hi),
+                        (lo.is_finite() || hi.is_finite()).then_some((lo, hi)),
+                        ExoticSystKind::DoubleFermiDirac {
+                            steepness_k: dfd_k.unwrap_or(1.0),
+                        },
+                    ),
+                    _ => unreachable!(),
+                };
+                card.ext_args.push((name.into(), initial, bounds));
+                // Group cells sharing the same slope `v` into one linear RateFormula `1 + v * @0`.
+                let mut grouped: Vec<(f64, Vec<(String, String)>)> = Vec::new();
+                for &(cell, slope) in &slopes {
+                    if let Some((_, targets)) = grouped
+                        .iter_mut()
+                        .find(|(s, _)| (*s - slope).abs() <= 1e-15 * slope.abs().max(1.0))
+                    {
+                        targets.push(card.cells[cell].clone());
+                    } else {
+                        grouped.push((slope, vec![card.cells[cell].clone()]));
+                    }
+                }
+                let mut formula_names = Vec::with_capacity(grouped.len());
+                for (gidx, (slope, targets)) in grouped.into_iter().enumerate() {
+                    let fname = format!("__exotic_{kind}_{name}_{gidx}");
+                    let text = format!("1.0 + ({slope:.17e}) * @0");
+                    let expr = crate::formula::parse(&text)
+                        .and_then(|e| e.check().map(|_| e))
+                        .map_err(|e| EngineError::parse_at(path, Some(line_no), e))?;
+                    card.formulas.push(RateFormula {
+                        name: fname.clone(),
+                        targets,
+                        text,
+                        expr,
+                        args: vec![name.into()],
+                    });
+                    formula_names.push(fname);
+                }
+                card.systematics.push(name.into());
+                card.first_kinds.push(encode_exotic_kind(&ex_kind));
+                pending_exotics.push(PendingExotic {
+                    name: name.into(),
+                    active_cells: slopes.iter().map(|&(c, _)| c).collect(),
+                    formula_names,
+                    is_rate_param: false,
+                });
+            }
             k if k.starts_with("shape") => {
                 kmax_count += 1;
                 let values = &words[2..];
@@ -1714,6 +2035,25 @@ pub fn parse_with_options_typed(
             }
         }
         card.shape_systs = kept_sh;
+
+        for pe in pending_exotics {
+            let had_cells = !pe.active_cells.is_empty();
+            let any_active = pe
+                .active_cells
+                .iter()
+                .any(|&c| cell_active.get(c).copied().unwrap_or(false));
+            if had_cells && !any_active {
+                if pe.is_rate_param {
+                    card.rate_params.retain(|rp| rp.name != pe.name);
+                } else {
+                    card.ext_args.retain(|(n, ..)| n != &pe.name);
+                }
+                card.formulas
+                    .retain(|f| !pe.formula_names.iter().any(|fnm| fnm == &f.name));
+                pruned_names.push(pe.name);
+                pruned_kmax += 1;
+            }
+        }
 
         for pname in pruned_names {
             let still_used = card.lognormals.iter().any(|l| l.name == pname)

@@ -4,14 +4,18 @@
 //! range, and the errors differ from the exact local ones (`fit`'s). Combine makes 2n² evaluations one after another;
 //! here they run in parallel, and only for the n parameters the fit floats.
 
+use std::path::Path;
+
 use nalgebra::DMatrix;
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
 const TARGET: f64 = 0.1;
 const LOW: f64 = 0.095;
 const HIGH: f64 = 0.105;
 
 /// What was computed.
+#[derive(Debug, Clone)]
 pub struct RobustHesse {
     pub covariance: DMatrix<f64>,
     pub errors: Vec<f64>,
@@ -19,6 +23,238 @@ pub struct RobustHesse {
     pub evaluations: usize,
     /// Parameters with no usable step, and those removed to make the Hessian positive definite: error 0 in Combine.
     pub removed: Vec<usize>,
+}
+
+/// Complete serializable `--robustHesseSave` / `--robustHesseLoad` covariance snapshot (`INF-17`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RobustHesseResult {
+    /// Floating parameter names in matrix row/column order.
+    pub names: Vec<String>,
+    /// Parameter values at which RobustHesse was evaluated (parallel to `names`).
+    pub values: Vec<f64>,
+    /// Standard errors `sqrt(diag(covariance))` (parallel to `names`).
+    pub errors: Vec<f64>,
+    /// Symmetric covariance matrix (`n x n`, row-major).
+    pub covariance: Vec<Vec<f64>>,
+    /// Correlation matrix (`n x n`, row-major).
+    pub correlation: Vec<Vec<f64>>,
+    /// Ascending eigenvalues of the saved symmetric covariance matrix (`n`).
+    pub eigenvalues: Vec<f64>,
+    /// Number of NLL evaluations performed by RobustHesse.
+    pub evaluations: usize,
+    /// Names of parameters removed during stencil search, active-bound exclusion, or eigenvalue pruning.
+    pub removed: Vec<String>,
+}
+
+impl RobustHesseResult {
+    /// Build a validated [`RobustHesseResult`] from parameter names, values, and covariance matrix.
+    pub fn from_parts(
+        names: Vec<String>,
+        values: Vec<f64>,
+        covariance: &DMatrix<f64>,
+        evaluations: usize,
+        removed: Vec<String>,
+    ) -> Result<Self, String> {
+        let n = names.len();
+        if values.len() != n {
+            return Err(format!(
+                "robust_hesse: values length {} does not match names length {n}",
+                values.len()
+            ));
+        }
+        if covariance.nrows() != n || covariance.ncols() != n {
+            return Err(format!(
+                "robust_hesse: covariance shape {}x{} does not match {n} parameter(s)",
+                covariance.nrows(),
+                covariance.ncols()
+            ));
+        }
+        if values.iter().any(|v| !v.is_finite()) || covariance.iter().any(|v| !v.is_finite()) {
+            return Err(
+                "robust_hesse: cannot build RobustHesseResult from non-finite values or covariance"
+                    .into(),
+            );
+        }
+        let errors: Vec<f64> = (0..n)
+            .map(|i| {
+                let v = covariance[(i, i)];
+                if v < -1e-12 {
+                    Err(format!(
+                        "robust_hesse: negative diagonal variance cov[({i},{i})] = {v:.3e} for '{}'",
+                        names[i]
+                    ))
+                } else if v <= 0.0 {
+                    Ok(0.0)
+                } else {
+                    Ok(v.sqrt())
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let cov_rows: Vec<Vec<f64>> = (0..n)
+            .map(|r| (0..n).map(|c| covariance[(r, c)]).collect())
+            .collect();
+        let corr_rows: Vec<Vec<f64>> = (0..n)
+            .map(|r| {
+                (0..n)
+                    .map(|c| {
+                        let dr = errors[r];
+                        let dc = errors[c];
+                        if r == c {
+                            if dr > 0.0 { 1.0 } else { 0.0 }
+                        } else if dr > 0.0 && dc > 0.0 {
+                            (covariance[(r, c)] / (dr * dc)).clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let eigenvalues = if n == 0 {
+            Vec::new()
+        } else {
+            let sym = (covariance + covariance.transpose()) * 0.5;
+            let mut evs: Vec<f64> = sym.symmetric_eigen().eigenvalues.iter().copied().collect();
+            evs.sort_by(f64::total_cmp);
+            if evs.iter().any(|v| !v.is_finite()) {
+                return Err("robust_hesse: non-finite covariance eigenvalues".into());
+            }
+            evs
+        };
+        Ok(RobustHesseResult {
+            names,
+            values,
+            errors,
+            covariance: cov_rows,
+            correlation: corr_rows,
+            eigenvalues,
+            evaluations,
+            removed,
+        })
+    }
+
+    /// Validate matrix shapes, parameter counts, and finiteness.
+    pub fn validate(&self) -> Result<(), String> {
+        let n = self.names.len();
+        if self.values.len() != n {
+            return Err(format!(
+                "robust_hesse: values length {} != names length {n}",
+                self.values.len()
+            ));
+        }
+        if self.errors.len() != n {
+            return Err(format!(
+                "robust_hesse: errors length {} != names length {n}",
+                self.errors.len()
+            ));
+        }
+        if self.eigenvalues.len() != n {
+            return Err(format!(
+                "robust_hesse: eigenvalues length {} != names length {n}",
+                self.eigenvalues.len()
+            ));
+        }
+        if self.covariance.len() != n || self.covariance.iter().any(|row| row.len() != n) {
+            return Err(format!(
+                "robust_hesse: covariance must be {n}x{n}, got {} rows",
+                self.covariance.len()
+            ));
+        }
+        if self.correlation.len() != n || self.correlation.iter().any(|row| row.len() != n) {
+            return Err(format!(
+                "robust_hesse: correlation must be {n}x{n}, got {} rows",
+                self.correlation.len()
+            ));
+        }
+        if self.values.iter().any(|v| !v.is_finite())
+            || self.errors.iter().any(|v| !v.is_finite() || *v < 0.0)
+            || self.eigenvalues.iter().any(|v| !v.is_finite())
+            || self
+                .covariance
+                .iter()
+                .flat_map(|r| r.iter())
+                .any(|v| !v.is_finite())
+            || self
+                .correlation
+                .iter()
+                .flat_map(|r| r.iter())
+                .any(|v| !v.is_finite())
+        {
+            return Err(
+                "robust_hesse: saved RobustHesseResult contains non-finite or invalid entries"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Convert `self.covariance` into a `DMatrix<f64>`.
+    pub fn covariance_matrix(&self) -> Result<DMatrix<f64>, String> {
+        self.validate()?;
+        let n = self.names.len();
+        Ok(DMatrix::from_fn(n, n, |r, c| self.covariance[r][c]))
+    }
+
+    /// Convert `self.correlation` into a `DMatrix<f64>`.
+    pub fn correlation_matrix(&self) -> Result<DMatrix<f64>, String> {
+        self.validate()?;
+        let n = self.names.len();
+        Ok(DMatrix::from_fn(n, n, |r, c| self.correlation[r][c]))
+    }
+
+    /// Apply a loaded [`RobustHesseResult`] (`--robustHesseLoad`) onto `result`, matching
+    /// parameters by name and updating `result.covariance` and `result.errors`.
+    pub fn apply_to_fit(&self, result: &mut crate::fit::FitResult) -> Result<(), String> {
+        self.validate()?;
+        let m = result.names.len();
+        let mut mapping = Vec::with_capacity(m);
+        for name in &result.names {
+            let pos = self
+                .names
+                .iter()
+                .position(|n| n == name)
+                .ok_or_else(|| {
+                    format!(
+                        "robust_hesse: loaded covariance is missing parameter '{name}'"
+                    )
+                })?;
+            mapping.push(pos);
+        }
+        let mut cov = DMatrix::zeros(m, m);
+        for (r, &sr) in mapping.iter().enumerate() {
+            for (c, &sc) in mapping.iter().enumerate() {
+                cov[(r, c)] = self.covariance[sr][sc];
+            }
+        }
+        let errors: Vec<f64> = (0..m).map(|i| variance_to_error(cov[(i, i)])).collect();
+        result.covariance = cov;
+        result.errors = errors;
+        Ok(())
+    }
+}
+
+/// Save a [`RobustHesseResult`] to JSON (`--robustHesseSave`, `INF-17`).
+pub fn save_robust_hesse_json(
+    result: &RobustHesseResult,
+    path: impl AsRef<Path>,
+) -> Result<(), String> {
+    result.validate()?;
+    let path = path.as_ref();
+    let payload = serde_json::to_string_pretty(result)
+        .map_err(|e| format!("robust_hesse: failed to serialize JSON: {e}"))?;
+    std::fs::write(path, payload)
+        .map_err(|e| format!("robust_hesse: failed to write {}: {e}", path.display()))
+}
+
+/// Load and validate a [`RobustHesseResult`] from JSON (`--robustHesseLoad`, `INF-17`).
+pub fn load_robust_hesse_json(path: impl AsRef<Path>) -> Result<RobustHesseResult, String> {
+    let path = path.as_ref();
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("robust_hesse: failed to read {}: {e}", path.display()))?;
+    let parsed: RobustHesseResult = serde_json::from_str(&raw)
+        .map_err(|e| format!("robust_hesse: failed to parse {}: {e}", path.display()))?;
+    parsed.validate()?;
+    Ok(parsed)
 }
 
 /// A parameter's three stencil points in units of `scale`, and their finite-difference coefficients for the first and
@@ -331,11 +567,36 @@ pub fn robust_hesse_with_protected(
     RobustHesse { covariance, errors, evaluations, removed }
 }
 
+/// Replace a fit's covariance and errors by Combine's `--robustHesse` ones and return the
+/// complete serializable [`RobustHesseResult`] (`--robustHesseSave`, `INF-17`).
+pub fn apply_and_capture(
+    model: &crate::model::Model,
+    result: &mut crate::fit::FitResult,
+    log: &dyn Fn(&str),
+) -> Result<RobustHesseResult, String> {
+    let (evals, removed_names) = apply_inner(model, result, log);
+    RobustHesseResult::from_parts(
+        result.names.clone(),
+        result.values.clone(),
+        &result.covariance,
+        evals,
+        removed_names,
+    )
+}
+
 /// Replace a fit's covariance and errors by Combine's `--robustHesse` ones, over the parameters it floated.
 pub fn apply(model: &crate::model::Model, result: &mut crate::fit::FitResult, log: &dyn Fn(&str)) -> usize {
+    apply_inner(model, result, log).0
+}
+
+fn apply_inner(
+    model: &crate::model::Model,
+    result: &mut crate::fit::FitResult,
+    log: &dyn Fn(&str),
+) -> (usize, Vec<String>) {
     // (a fit that floated nothing has no Hessian: the background-only fit of a card without a nuisance)
     if result.names.is_empty() {
-        return 0;
+        return (0, Vec::new());
     }
     let free: Vec<usize> = result.names.iter().map(|n| model.index(n)).collect();
     let bounds: Vec<(f64, f64)> = free.iter().map(|&i| model.bounds[i]).collect();
@@ -350,14 +611,18 @@ pub fn apply(model: &crate::model::Model, result: &mut crate::fit::FitResult, lo
             is_poi || !result.at_bound.contains(name)
         })
         .collect();
-    let held_removed = result.names.len() - active_idx.len();
+    let mut removed_names: Vec<String> = (0..result.names.len())
+        .filter(|k| !active_idx.contains(k))
+        .map(|k| result.names[k].clone())
+        .collect();
+    let held_removed = removed_names.len();
     if active_idx.is_empty() {
         result.covariance = DMatrix::zeros(result.names.len(), result.names.len());
         result.errors = vec![0.0; result.names.len()];
         log(&format!(
             "  robust Hessian: 0 NLL evaluations, {held_removed} parameters removed"
         ));
-        return 0;
+        return (0, removed_names);
     }
     let active_model: Vec<usize> = active_idx.iter().map(|&k| free[k]).collect();
     let active_values: Vec<f64> = active_idx.iter().map(|&k| result.values[k]).collect();
@@ -402,6 +667,11 @@ pub fn apply(model: &crate::model::Model, result: &mut crate::fit::FitResult, lo
         model.nll(&p)
     };
     let r = robust_hesse_with_protected(&nll, &active_values, &active_errors, &active_bounds, &protected);
+    for &pos in &r.removed {
+        if let Some(&orig) = active_idx.get(pos) {
+            removed_names.push(result.names[orig].clone());
+        }
+    }
     let mut full_cov = DMatrix::zeros(result.names.len(), result.names.len());
     for (ra, &ia) in active_idx.iter().enumerate() {
         for (rb, &ib) in active_idx.iter().enumerate() {
@@ -418,5 +688,5 @@ pub fn apply(model: &crate::model::Model, result: &mut crate::fit::FitResult, lo
     ));
     result.covariance = full_cov;
     result.errors = full_errors;
-    r.evaluations
+    (r.evaluations, removed_names)
 }

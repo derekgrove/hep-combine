@@ -495,6 +495,7 @@ fn arch01_clone_and_with_data_speedup_over_deep_structure_copy() {
             yield_exprs: Vec::new(),
             bb_names: (0..n_bins).map(|b| format!("prop_bin{b}")).collect(),
             formula_constraints: Vec::new(),
+            exotic_constraints: Vec::new(),
             param_attributes: vec![Vec::new(); n_params],
         },
         ModelOverlay {
