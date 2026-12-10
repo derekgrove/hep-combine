@@ -466,11 +466,11 @@ fn combine_bayesian_simple_toymc_and_mcmc_hmc_end_to_end() {
             "--cl",
             "0.95",
             "-i",
-            "500",
+            "1500",
             "--tries",
             "2",
             "--burnInSteps",
-            "150",
+            "300",
             "--proposal",
             "hmc",
             "-s",
@@ -500,7 +500,7 @@ fn combine_bayesian_simple_toymc_and_mcmc_hmc_end_to_end() {
     assert_eq!(chains_json["chains"].as_array().unwrap().len(), 2);
     assert_eq!(
         chains_json["chains"][0]["poi_trace"].as_array().unwrap().len(),
-        500
+        1500
     );
 
     // 1D. MarkovChainMC with --proposal ortho (Metropolis-Hastings)
