@@ -29,12 +29,13 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use nalgebra::DMatrix;
+use nalgebra::{DMatrix, DVector};
 use rayon::prelude::*;
 use serde_json::{json, Map, Value};
 use statrs::distribution::{ChiSquared, ContinuousCDF};
 
 use crate::fit::{fit_with, minimize as fit_minimize, FitResult, Metric, Rng};
+use crate::krylov::{exact_hessian, FactoredHessian};
 use crate::model::Model;
 use crate::pyfmt::g;
 use crate::roots::brentq;
@@ -233,6 +234,15 @@ pub struct MultiDimOptions {
     /// CMS Combine `-M MultiDimFit --algo grid` (`EXT-28`). Default `false` (re-zeroes to the
     /// deeper minimum).
     pub preserve_initial_reference: bool,
+    /// Enable exact second-order predictor-corrector tangent continuation for 1D and 2D
+    /// [`MultiDimAlgo::Grid`] scans (`Wave 5 §2`, default `false`).
+    ///
+    /// Computes exact implicit profile tangents $d\theta / dr = -H_{\theta\theta}^{-1} H_{\theta r}$
+    /// from [`crate::krylov::exact_hessian`], predicts $\theta_{\text{pred}}(r_{j+1}) = \theta^*(r_j) + \Delta r \, (d\theta / dr)$,
+    /// polishes with 1–4 projected exact-Hessian Newton corrector steps, and falls back automatically
+    /// to Wave 2 preconditioned L-BFGS-B across morphing kinks (`|\theta| = 1`), active bound switches,
+    /// or non-decreasing steps.
+    pub tangent_continuation: bool,
 }
 
 impl Default for MultiDimOptions {
@@ -269,6 +279,7 @@ impl Default for MultiDimOptions {
             continuation: true,
             include_diagonal_rays: false,
             preserve_initial_reference: false,
+            tangent_continuation: false,
         }
     }
 }
@@ -278,6 +289,13 @@ impl MultiDimOptions {
     /// (`TOY-11`, `REV-STAT-14`).
     pub fn with_continuation(mut self, continuation: bool) -> Self {
         self.continuation = continuation;
+        self
+    }
+
+    /// Enable or disable exact predictor-corrector tangent continuation for 1D and 2D grid scans
+    /// (`Wave 5 §2`).
+    pub fn with_tangent_continuation(mut self, tangent_continuation: bool) -> Self {
+        self.tangent_continuation = tangent_continuation;
         self
     }
 
@@ -380,6 +398,71 @@ pub struct GridShape {
     pub axes: Vec<Vec<f64>>,
     /// Whether every point in the full Cartesian product is present in `points[1..]` (no partial slice).
     pub complete: bool,
+}
+
+/// Performance and fallback telemetry for predictor-corrector tangent continuation profile scans
+/// (`Wave 5 §2`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TangentScanStats {
+    /// Total scanned grid points evaluated.
+    pub points_evaluated: usize,
+    /// Number of grid points seeded by exact implicit profile tangent prediction
+    /// $\theta_{\text{pred}}(r_{j+1}) = \theta^*(r_j) + \Delta r \, (-H_{\theta\theta}^{-1} H_{\theta r})$.
+    pub predictor_steps: usize,
+    /// Total `nll_and_grad` evaluations performed inside exact-Hessian Newton corrector steps.
+    pub corrector_evals: usize,
+    /// Total `nll_and_grad` evaluations performed inside Wave 2 L-BFGS-B fallback fits.
+    pub fallback_evals: usize,
+    /// Number of scanned points where a kink, bound switch, non-finite step, or slow Newton
+    /// contraction triggered an automatic fallback to Wave 2 preconditioned L-BFGS-B.
+    pub kink_fallbacks: usize,
+    /// Number of full exact Hessian factorizations (`krylov::exact_hessian`) performed.
+    pub hessian_refreshes: usize,
+    /// Number of single-column `H_{\theta r}` exact HVP tangent refreshes performed between
+    /// full Hessian factorizations.
+    pub tangent_hvps: usize,
+    /// Mean total NLL+grad evaluations per evaluated grid point
+    /// (`(corrector_evals + fallback_evals) / points_evaluated`).
+    pub mean_evals_per_point: f64,
+    /// Mean NLL+grad evaluations per Newton-converged (non-fallback) grid point.
+    pub mean_corrector_evals_per_point: f64,
+}
+
+impl TangentScanStats {
+    fn merge(&mut self, other: &TangentScanStats) {
+        self.points_evaluated += other.points_evaluated;
+        self.predictor_steps += other.predictor_steps;
+        self.corrector_evals += other.corrector_evals;
+        self.fallback_evals += other.fallback_evals;
+        self.kink_fallbacks += other.kink_fallbacks;
+        self.hessian_refreshes += other.hessian_refreshes;
+        self.tangent_hvps += other.tangent_hvps;
+        self.recompute_means();
+    }
+
+    fn recompute_means(&mut self) {
+        self.mean_evals_per_point = if self.points_evaluated > 0 {
+            (self.corrector_evals + self.fallback_evals) as f64 / self.points_evaluated as f64
+        } else {
+            0.0
+        };
+        let newton_points = self.points_evaluated.saturating_sub(self.kink_fallbacks);
+        self.mean_corrector_evals_per_point = if newton_points > 0 {
+            self.corrector_evals as f64 / newton_points as f64
+        } else {
+            0.0
+        };
+    }
+}
+
+/// Complete output of [`multi_dim_fit_tangent`] / [`scan_1d_predictor_corrector`]: standard
+/// [`MultiDimResult`] paired with [`TangentScanStats`].
+#[derive(Debug, Clone)]
+pub struct TangentScanResult {
+    /// Standard `MultiDimFit` scan result.
+    pub result: MultiDimResult,
+    /// Predictor-corrector evaluation counts, Hessian refresh counts, and kink fallback telemetry.
+    pub stats: TangentScanStats,
 }
 
 /// Complete output of [`multi_dim_fit`].
@@ -877,12 +960,74 @@ pub fn multi_dim_fit_continuation(
     multi_dim_fit(model, &cont_opts, log)
 }
 
+/// Run [`multi_dim_fit`] with exact second-order predictor-corrector tangent continuation enabled
+/// (`opts.tangent_continuation = true`, `Wave 5 §2`), returning both the [`MultiDimResult`] and
+/// [`TangentScanStats`] evaluation/fallback telemetry.
+pub fn multi_dim_fit_tangent(
+    model: &Model,
+    opts: &MultiDimOptions,
+    log: &dyn Fn(&str),
+) -> Result<TangentScanResult, String> {
+    let mut tan_opts = opts.clone();
+    tan_opts.tangent_continuation = true;
+    let (result, stats) = multi_dim_fit_inner(model, &tan_opts, log)?;
+    Ok(TangentScanResult {
+        result,
+        stats: stats.unwrap_or_default(),
+    })
+}
+
+/// Convenience 1D predictor-corrector tangent continuation scan over `poi_name` across
+/// `[r_min, r_max]` with `points` grid points (`Wave 5 §2`).
+pub fn scan_1d_predictor_corrector(
+    model: &Model,
+    poi_name: &str,
+    r_min: f64,
+    r_max: f64,
+    points: usize,
+    align_edges: bool,
+    log: &dyn Fn(&str),
+) -> Result<TangentScanResult, String> {
+    if !(r_min.is_finite() && r_max.is_finite() && r_max > r_min) {
+        return Err(format!(
+            "scan_1d_predictor_corrector: require finite r_min < r_max, got [{r_min}, {r_max}]"
+        ));
+    }
+    if points == 0 {
+        return Err("scan_1d_predictor_corrector: points must be >= 1".into());
+    }
+    let poi_idx = model
+        .names
+        .iter()
+        .position(|n| n == poi_name)
+        .ok_or_else(|| format!("scan_1d_predictor_corrector: unknown parameter '{poi_name}'"))?;
+    let mut work = model.clone();
+    work.bounds[poi_idx] = (r_min, r_max);
+    let opts = MultiDimOptions {
+        algo: MultiDimAlgo::Grid,
+        parameters: vec![poi_name.to_string()],
+        points,
+        align_edges,
+        tangent_continuation: true,
+        ..Default::default()
+    };
+    multi_dim_fit_tangent(&work, &opts, log)
+}
+
 /// Run the full multi-POI `MultiDimFit` engine on `model`.
 pub fn multi_dim_fit(
     model: &Model,
     opts: &MultiDimOptions,
     log: &dyn Fn(&str),
 ) -> Result<MultiDimResult, String> {
+    Ok(multi_dim_fit_inner(model, opts, log)?.0)
+}
+
+fn multi_dim_fit_inner(
+    model: &Model,
+    opts: &MultiDimOptions,
+    log: &dyn Fn(&str),
+) -> Result<(MultiDimResult, Option<TangentScanStats>), String> {
     // Validate basic numeric options
     if !(opts.tolerance > 0.0 && opts.tolerance.is_finite()) {
         return Err(format!(
@@ -973,6 +1118,7 @@ pub fn multi_dim_fit(
     let mut contours = Vec::new();
     let mut impact = None;
     let mut grid_shape = None;
+    let mut tangent_stats: Option<TangentScanStats> = None;
     let mut contour_nan_cells = 0usize;
 
     // TOY-13: allow up to 5 passes for the global minimum to stabilize, and never silently return
@@ -1015,10 +1161,11 @@ pub fn multi_dim_fit(
                 candidate_deepest = deepest;
             }
             MultiDimAlgo::Grid => {
-                let (shape, extra_pts, deepest) = run_grid(&ctx, &best_fit, log)?;
+                let (shape, extra_pts, deepest, t_stats) = run_grid(&ctx, &best_fit, log)?;
                 grid_shape = Some(shape);
                 points.extend(extra_pts);
                 candidate_deepest = deepest;
+                tangent_stats = t_stats;
             }
             MultiDimAlgo::Cross => {
                 let (extra_pts, deepest) = run_cross(&ctx, &best_fit, log)?;
@@ -1179,22 +1326,25 @@ pub fn multi_dim_fit(
         warnings.push(msg);
     }
 
-    Ok(MultiDimResult {
-        algo: opts.algo.clone(),
-        best_fit,
-        nll0,
-        best_nll,
-        poi_names,
-        best_poi_values: final_best_pois,
-        n_other_floating_pois,
-        points,
-        singles_intervals,
-        contours,
-        impact,
-        grid: grid_shape,
-        contour_nan_cells,
-        warnings,
-    })
+    Ok((
+        MultiDimResult {
+            algo: opts.algo.clone(),
+            best_fit,
+            nll0,
+            best_nll,
+            poi_names,
+            best_poi_values: final_best_pois,
+            n_other_floating_pois,
+            points,
+            singles_intervals,
+            contours,
+            impact,
+            grid: grid_shape,
+            contour_nan_cells,
+            warnings,
+        },
+        tangent_stats,
+    ))
 }
 
 /// Shared evaluation context passed to algorithm workers.
@@ -1486,7 +1636,12 @@ type PointOutcome = (MultiDimPoint, DeepestCandidate);
 type PointsOutcome = (Vec<MultiDimPoint>, DeepestCandidate);
 type SinglesItemOutcome = (SinglesInterval, Vec<MultiDimPoint>, DeepestCandidate);
 type SinglesOutcome = (Vec<SinglesInterval>, Vec<MultiDimPoint>, DeepestCandidate);
-type GridOutcome = (GridShape, Vec<MultiDimPoint>, DeepestCandidate);
+type GridOutcome = (
+    GridShape,
+    Vec<MultiDimPoint>,
+    DeepestCandidate,
+    Option<TangentScanStats>,
+);
 type Contour2DOutcome = (
     GridShape,
     Vec<Contour2DLevel>,
@@ -2781,9 +2936,789 @@ fn run_grid_2d_continuation(
     Ok(slots)
 }
 
-/// `--algo grid`: 1D, 2D, and $N$-D Cartesian profile-likelihood grid scan (using bidirectional
-/// warm-started continuation for 1D and 2D scans when `opts.continuation` is enabled, or parallel
-/// evaluation via `rayon` otherwise).
+// ============================================================================
+// Exact Second-Order Predictor-Corrector Tangent Continuation (Wave 5 §2)
+// ============================================================================
+
+/// Check whether `param_k` is held at an active box bound by an outward-pointing gradient.
+#[inline]
+fn tangent_is_held_at_bound(model: &Model, pt: &[f64], grad: &[f64], k: usize) -> bool {
+    let (lo, hi) = model.bounds[k];
+    (pt[k] <= lo + 1e-11 && grad[k] > 0.0) || (pt[k] >= hi - 1e-11 && grad[k] < 0.0)
+}
+
+/// Projected gradient infinity norm over all parameters not in `fixed_mask`.
+fn tangent_proj_grad_inf(model: &Model, pt: &[f64], grad: &[f64], fixed_mask: &[bool]) -> f64 {
+    let mut pg = 0.0_f64;
+    for k in 0..model.names.len() {
+        if fixed_mask[k] {
+            continue;
+        }
+        let (lo, hi) = model.bounds[k];
+        let step_proj = ((pt[k] - grad[k]).clamp(lo, hi) - pt[k]).abs();
+        if step_proj > pg {
+            pg = step_proj;
+        }
+    }
+    pg
+}
+
+/// Curvature-scaled projected gradient infinity norm over `active_nuis` using `diag(H_tt)`,
+/// matching Minuit / Krylov scale-invariant KKT stopping (`|dx_k| * sqrt(H_kk)`).
+fn tangent_scaled_proj_grad_inf(
+    model: &Model,
+    pt: &[f64],
+    grad: &[f64],
+    active_nuis: &[usize],
+    h_tt: &DMatrix<f64>,
+) -> f64 {
+    let mut pg = 0.0_f64;
+    for (i, &k) in active_nuis.iter().enumerate() {
+        let (lo, hi) = model.bounds[k];
+        let h_ii = h_tt[(i, i)];
+        let (inv_h, sqrt_h) = if h_ii.is_finite() && h_ii > 1e-30 {
+            (1.0 / h_ii, h_ii.sqrt())
+        } else {
+            (1.0, 1.0)
+        };
+        let step_scaled = (((pt[k] - grad[k] * inv_h).clamp(lo, hi) - pt[k]) * sqrt_h).abs();
+        if step_scaled > pg {
+            pg = step_scaled;
+        }
+    }
+    pg
+}
+
+/// Detect whether moving from `pt_old` to `pt_new` crosses a non-smooth template morphing region
+/// boundary (`|scale * theta| = region`, e.g., `|theta| = 1`) or an asymmetric bifurcated Gaussian
+/// constraint kink (`theta == gobs`).
+fn crossed_smoothness_kink(model: &Model, pt_old: &[f64], pt_new: &[f64]) -> bool {
+    for t in &model.templates {
+        for m in &t.morphs {
+            if m.region > 0.0 {
+                let x_old = m.scale * pt_old[m.param];
+                let x_new = m.scale * pt_new[m.param];
+                let reg_old = if x_old <= -m.region {
+                    -1i8
+                } else if x_old >= m.region {
+                    1i8
+                } else {
+                    0i8
+                };
+                let reg_new = if x_new <= -m.region {
+                    -1i8
+                } else if x_new >= m.region {
+                    1i8
+                } else {
+                    0i8
+                };
+                if reg_old != reg_new {
+                    return true;
+                }
+            }
+        }
+    }
+    for c in &model.constraints {
+        if !c.is_asymmetric() || model.ignored_constraints.contains(&c.index) {
+            continue;
+        }
+        let g = model.gobs[c.index];
+        let d_old = pt_old[c.index] - g;
+        let d_new = pt_new[c.index] - g;
+        if (d_old < 0.0 && d_new >= 0.0) || (d_old >= 0.0 && d_new < 0.0) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Per-bin Barlow–Beeston-lite regime code (`0` = off/frozen/masked, `1` = interior active,
+/// `2` = pinned zero, `3` = clamped at bound) to spot BB-lite active-set transitions.
+fn bb_regime_signature(model: &Model, pt: &[f64]) -> Vec<u8> {
+    if !model.bb.iter().any(|&b| b) {
+        return Vec::new();
+    }
+    let nu_c = model.cell_coeffs(pt);
+    let shapes = model.cell_yields(pt);
+    let nu_b = model.sum_by_bin(shapes.into_iter());
+    let t_b = model.mc_error(&nu_c);
+    (0..model.bins.len())
+        .map(|j| {
+            if !model.bb[j] || model.bb_frozen[j].is_some() || model.channel_mask[j] {
+                0u8
+            } else {
+                let sens = model.bb_bin_sensitivity(j, nu_b[j], t_b[j], false);
+                if sens.pinned_zero {
+                    2u8
+                } else if sens.active {
+                    1u8
+                } else {
+                    3u8
+                }
+            }
+        })
+        .collect()
+}
+
+/// Mutable state carried along one 1D predictor-corrector tangent continuation branch.
+#[derive(Clone)]
+struct TangentBranchState {
+    cur_r: f64,
+    cur_pt: Vec<f64>,
+    active_nuis: Vec<usize>,
+    factored_h_tt: Option<FactoredHessian>,
+    tangent: Vec<f64>,
+    prev_r: Option<f64>,
+    prev_tangent: Option<Vec<f64>>,
+    bb_sig: Vec<u8>,
+    steps_since_refresh: usize,
+}
+
+impl TangentBranchState {
+    /// Build (or refresh) the exact nuisance Hessian block $H_{\theta\theta}$, its Cholesky/modified
+    /// factorization, and the exact implicit profile tangent $d\theta / dr = -H_{\theta\theta}^{-1} H_{\theta r}$
+    /// at the converged point `pt`.
+    fn build_at(
+        model: &Model,
+        poi_idx: usize,
+        fixed_mask: &[bool],
+        pt: &[f64],
+        grad: &[f64],
+        stats: &mut TangentScanStats,
+    ) -> Self {
+        let n_all = model.names.len();
+        let active_nuis: Vec<usize> = (0..n_all)
+            .filter(|&k| !fixed_mask[k] && !tangent_is_held_at_bound(model, pt, grad, k))
+            .collect();
+        let mut tangent = vec![0.0_f64; n_all];
+        tangent[poi_idx] = 1.0;
+
+        let bb_sig = bb_regime_signature(model, pt);
+
+        if active_nuis.is_empty() {
+            return Self {
+                cur_r: pt[poi_idx],
+                cur_pt: pt.to_vec(),
+                active_nuis,
+                factored_h_tt: None,
+                tangent,
+                prev_r: None,
+                prev_tangent: None,
+                bb_sig,
+                steps_since_refresh: 0,
+            };
+        }
+
+        // Compute exact Hessian over `active_nuis` + `poi_idx` in one batch of exact HVPs
+        let mut hess_fixed: Vec<usize> = Vec::with_capacity(n_all);
+        for k in 0..n_all {
+            if k != poi_idx && !active_nuis.contains(&k) {
+                hess_fixed.push(k);
+            }
+        }
+        let eh = exact_hessian(model, pt, &hess_fixed);
+        stats.hessian_refreshes += 1;
+
+        let m = active_nuis.len();
+        let mut factored_opt: Option<FactoredHessian> = None;
+        if eh.is_finite() {
+            let nuis_pos: Option<Vec<usize>> =
+                active_nuis.iter().map(|&k| eh.position(k)).collect();
+            let poi_pos = eh.position(poi_idx);
+            if let (Some(npos), Some(ppos)) = (nuis_pos, poi_pos) {
+                let h_tt = DMatrix::from_fn(m, m, |r, c| eh.matrix[(npos[r], npos[c])]);
+                let h_tr = DVector::from_fn(m, |r, _| eh.matrix[(npos[r], ppos)]);
+                if let Ok(fact) = FactoredHessian::new(&h_tt) {
+                    if let Ok(sol) = fact.solve_vec(&h_tr) {
+                        for (i, &k) in active_nuis.iter().enumerate() {
+                            if sol[i].is_finite() {
+                                tangent[k] = -sol[i];
+                            }
+                        }
+                    }
+                    factored_opt = Some(fact);
+                }
+            }
+        }
+
+        Self {
+            cur_r: pt[poi_idx],
+            cur_pt: pt.to_vec(),
+            active_nuis,
+            factored_h_tt: factored_opt,
+            tangent,
+            prev_r: None,
+            prev_tangent: None,
+            bb_sig,
+            steps_since_refresh: 0,
+        }
+    }
+
+    /// Cheap single-HVP refresh of the profile tangent $d\theta / dr = -H_{\theta\theta}^{-1} H_{\theta r}$
+    /// reusing the existing factored $H_{\theta\theta}$.
+    fn refresh_tangent_only(
+        &mut self,
+        model: &Model,
+        poi_idx: usize,
+        stats: &mut TangentScanStats,
+    ) {
+        let Some(ref fact) = self.factored_h_tt else {
+            return;
+        };
+        if self.active_nuis.is_empty() {
+            return;
+        }
+        let n_all = model.names.len();
+        let mut e_r = vec![0.0_f64; n_all];
+        e_r[poi_idx] = 1.0;
+        let (nll, _, hv) = model.eval_dual(&self.cur_pt, &e_r);
+        stats.tangent_hvps += 1;
+        if !nll.is_finite() {
+            return;
+        }
+        let h_tr = DVector::from_fn(self.active_nuis.len(), |i, _| hv[self.active_nuis[i]]);
+        if !h_tr.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        if let Ok(sol) = fact.solve_vec(&h_tr) {
+            for v in &mut self.tangent {
+                *v = 0.0;
+            }
+            self.tangent[poi_idx] = 1.0;
+            for (i, &k) in self.active_nuis.iter().enumerate() {
+                if sol[i].is_finite() {
+                    self.tangent[k] = -sol[i];
+                }
+            }
+        }
+    }
+}
+
+/// Advance one step along a 1D tangent continuation branch from `state` to `next_r`.
+#[allow(clippy::too_many_arguments)]
+fn step_tangent_1d(
+    ctx: &EvalContext<'_>,
+    best: &FitResult,
+    poi_idx: usize,
+    poi_name: &str,
+    extra_fixed: &[(String, f64)],
+    fixed_mask: &[bool],
+    state: &mut TangentBranchState,
+    next_r: f64,
+    stats: &mut TangentScanStats,
+) -> Result<GridSlot, String> {
+    let model = ctx.model;
+    let n_all = model.names.len();
+    stats.points_evaluated += 1;
+
+    // Trivial case: zero free nuisances -> direct evaluation
+    let any_free = (0..n_all).any(|k| !fixed_mask[k]);
+    if !any_free {
+        let mut pt = state.cur_pt.clone();
+        pt[poi_idx] = next_r;
+        let nll = model.nll(&pt);
+        stats.corrector_evals += 1;
+        state.cur_r = next_r;
+        state.cur_pt = pt.clone();
+        return Ok(GridSlot {
+            nll,
+            converged: nll.is_finite(),
+            full_point: pt,
+            fit_res: None,
+        });
+    }
+
+    // 1. Exact tangent predictor (1st-order on first step, 2nd-order Hermite/Adams-Bashforth on
+    //    consecutive smooth steps with unchanged active set), projected cleanly onto box bounds.
+    let dr = next_r - state.cur_r;
+    let mut pt_pred = state.cur_pt.clone();
+    pt_pred[poi_idx] = next_r;
+    let mut pred_clipped_bound = false;
+    let quad_coeff = match (state.prev_r, &state.prev_tangent) {
+        (Some(r_prev), Some(_)) => {
+            let dr_prev = state.cur_r - r_prev;
+            if dr_prev.abs() > 1e-12 && dr.signum() == dr_prev.signum() {
+                let ratio = (dr / dr_prev).abs();
+                if ratio <= 2.5 {
+                    Some(0.5 * dr * dr / dr_prev)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    for &k in &state.active_nuis {
+        let (lo, hi) = model.bounds[k];
+        let mut step_k = dr * state.tangent[k];
+        if let (Some(qc), Some(ref prev_tan)) = (quad_coeff, &state.prev_tangent) {
+            step_k += qc * (state.tangent[k] - prev_tan[k]);
+        }
+        let raw = state.cur_pt[k] + step_k;
+        let clamped = raw.clamp(lo, hi);
+        if (clamped - raw).abs() > 1e-15 {
+            pred_clipped_bound = true;
+        }
+        pt_pred[k] = clamped;
+    }
+    stats.predictor_steps += 1;
+
+    let mut crossed_kink = crossed_smoothness_kink(model, &state.cur_pt, &pt_pred);
+
+    // 2. Projected exact-Hessian Newton corrector (1–4 steps)
+    let mut best_pt = pt_pred.clone();
+    let mut best_f = f64::INFINITY;
+    let mut converged_newton = false;
+    let mut final_pt = pt_pred.clone();
+    let mut final_nll = f64::INFINITY;
+    let mut final_grad: Vec<f64> = Vec::new();
+    let mut corrector_iters = 0usize;
+
+    if let Some(ref fact) = state.factored_h_tt {
+        if fact.is_positive_definite && !pred_clipped_bound {
+            let m = state.active_nuis.len();
+            let mut pt = pt_pred.clone();
+            let (mut f_cur, mut g_cur) = model.nll_and_grad(&pt);
+            stats.corrector_evals += 1;
+
+            if f_cur.is_finite() && g_cur.iter().all(|v| v.is_finite()) {
+                best_pt = pt.clone();
+                best_f = f_cur;
+                let mut pg_cur = tangent_proj_grad_inf(model, &pt, &g_cur, fixed_mask);
+
+                // Ensure no previously bound-held nuisance wants to re-enter the interior
+                let inactive_wants_move = (0..n_all).any(|k| {
+                    !fixed_mask[k]
+                        && !state.active_nuis.contains(&k)
+                        && !tangent_is_held_at_bound(model, &pt, &g_cur, k)
+                        && g_cur[k].abs() > 1e-8
+                });
+
+                if !inactive_wants_move {
+                    let h_tt_mat = fact.hessian();
+                    let mut g_vec = DVector::zeros(m);
+                    for it in 0..4 {
+                        for (i, &k) in state.active_nuis.iter().enumerate() {
+                            g_vec[i] = g_cur[k];
+                        }
+                        let Ok(hinv_g) = fact.solve_vec(&g_vec) else {
+                            break;
+                        };
+                        let edm_est = 0.5 * g_vec.dot(&hinv_g);
+                        let pg_scaled = tangent_scaled_proj_grad_inf(
+                            model,
+                            &pt,
+                            &g_cur,
+                            &state.active_nuis,
+                            h_tt_mat,
+                        );
+                        if pg_cur <= 1e-9
+                            || ((0.0..=1e-10).contains(&edm_est) && pg_scaled <= 1e-5)
+                        {
+                            converged_newton = true;
+                            break;
+                        }
+                        if !edm_est.is_finite() || edm_est < 0.0 {
+                            break;
+                        }
+
+                        // Check whether the full Newton step hits a box bound
+                        let mut step_hits_bound = false;
+                        for (i, &k) in state.active_nuis.iter().enumerate() {
+                            let (lo, hi) = model.bounds[k];
+                            let raw = pt[k] - hinv_g[i];
+                            if raw < lo - 1e-15 || raw > hi + 1e-15 {
+                                step_hits_bound = true;
+                                break;
+                            }
+                        }
+                        if step_hits_bound {
+                            break;
+                        }
+
+                        // Try full step alpha = 1.0 (and at most one damping backtrack 0.5)
+                        let mut accepted = false;
+                        let mut trial = pt.clone();
+                        for &alpha in &[1.0_f64, 0.5] {
+                            for (i, &k) in state.active_nuis.iter().enumerate() {
+                                let (lo, hi) = model.bounds[k];
+                                trial[k] = (pt[k] - alpha * hinv_g[i]).clamp(lo, hi);
+                            }
+                            let (f_try, g_try) = model.nll_and_grad(&trial);
+                            stats.corrector_evals += 1;
+                            if f_try.is_finite()
+                                && g_try.iter().all(|v| v.is_finite())
+                                && f_try <= f_cur + 1e-12 * f_cur.abs().max(1.0)
+                            {
+                                let pg_try =
+                                    tangent_proj_grad_inf(model, &trial, &g_try, fixed_mask);
+                                if f_try < f_cur || pg_try < pg_cur || pg_try <= 1e-9 {
+                                    let prev_pg = pg_cur;
+                                    if crossed_smoothness_kink(model, &pt, &trial) {
+                                        crossed_kink = true;
+                                    }
+                                    pt = trial;
+                                    f_cur = f_try;
+                                    g_cur = g_try;
+                                    pg_cur = pg_try;
+                                    corrector_iters = it + 1;
+                                    if f_cur < best_f {
+                                        best_f = f_cur;
+                                        best_pt = pt.clone();
+                                    }
+                                    accepted = true;
+                                    // Check convergence immediately on the updated gradient
+                                    let inactive_ok = !(0..n_all).any(|k| {
+                                        !fixed_mask[k]
+                                            && !state.active_nuis.contains(&k)
+                                            && !tangent_is_held_at_bound(model, &pt, &g_cur, k)
+                                            && g_cur[k].abs() > 1e-8
+                                    });
+                                    if !inactive_ok {
+                                        accepted = false;
+                                    } else if pg_cur <= 1e-9 {
+                                        converged_newton = true;
+                                    } else {
+                                        for (i, &k) in state.active_nuis.iter().enumerate() {
+                                            g_vec[i] = g_cur[k];
+                                        }
+                                        if let Ok(next_hinv_g) = fact.solve_vec(&g_vec) {
+                                            let next_edm = 0.5 * g_vec.dot(&next_hinv_g);
+                                            let next_pg_scaled = tangent_scaled_proj_grad_inf(
+                                                model,
+                                                &pt,
+                                                &g_cur,
+                                                &state.active_nuis,
+                                                h_tt_mat,
+                                            );
+                                            if (0.0..=1e-10).contains(&next_edm)
+                                                && next_pg_scaled <= 1e-5
+                                            {
+                                                converged_newton = true;
+                                            }
+                                        }
+                                        if !converged_newton && it >= 1 && pg_cur > 0.65 * prev_pg {
+                                            accepted = false;
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        if converged_newton || !accepted {
+                            break;
+                        }
+                    }
+
+                    if converged_newton {
+                        let still_ok = !(0..n_all).any(|k| {
+                            !fixed_mask[k]
+                                && !state.active_nuis.contains(&k)
+                                && !tangent_is_held_at_bound(model, &pt, &g_cur, k)
+                                && g_cur[k].abs() > 1e-7
+                        });
+                        if still_ok {
+                            final_pt = pt;
+                            final_nll = f_cur;
+                            final_grad = g_cur;
+                        } else {
+                            converged_newton = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Automatic Wave 2 preconditioned L-BFGS-B fallback across kinks / bound switches / stalls
+    let mut used_fallback = false;
+    if !converged_newton {
+        used_fallback = true;
+        stats.kink_fallbacks += 1;
+
+        let mut fixed: Vec<(String, f64)> =
+            Vec::with_capacity(ctx.base_fixed.len() + extra_fixed.len() + 1);
+        for (name, val) in ctx.base_fixed {
+            if name != poi_name && !extra_fixed.iter().any(|(en, _)| en == name) {
+                fixed.push((name.clone(), *val));
+            }
+        }
+        for (name, val) in extra_fixed {
+            if name != poi_name {
+                fixed.push((name.clone(), *val));
+            }
+        }
+        fixed.push((poi_name.to_string(), next_r));
+
+        let fb_start = if best_f.is_finite() {
+            best_pt.as_slice()
+        } else {
+            state.cur_pt.as_slice()
+        };
+        let mut res = fit_minimize(model, &fixed, Some(fb_start), ctx.metric)?;
+        stats.fallback_evals += res.evaluations;
+        if (!res.converged || !res.nll.is_finite()) && fb_start != best.point.as_slice() {
+            let alt = fit_minimize(model, &fixed, Some(&best.point), ctx.metric)?;
+            stats.fallback_evals += alt.evaluations;
+            if alt.nll.is_finite() && (!res.nll.is_finite() || alt.nll < res.nll) {
+                res = alt;
+            }
+        }
+        if !res.converged || !res.nll.is_finite() {
+            let alt = fit_minimize(model, &fixed, Some(&model.initial), ctx.metric)?;
+            stats.fallback_evals += alt.evaluations;
+            if alt.nll.is_finite() && (!res.nll.is_finite() || alt.nll < res.nll) {
+                res = alt;
+            }
+        }
+        final_pt = res.point;
+        final_nll = res.nll;
+        let converged_fb = res.converged && final_nll.is_finite();
+        if converged_fb {
+            let (_, g_fb) = model.nll_and_grad(&final_pt);
+            final_grad = g_fb;
+        } else {
+            return Ok(GridSlot {
+                nll: final_nll,
+                converged: false,
+                full_point: final_pt,
+                fit_res: None,
+            });
+        }
+    }
+
+    // 4. Update state and decide between cheap 1-HVP tangent refresh vs full exact Hessian refresh
+    let pred_shift: f64 = state
+        .active_nuis
+        .iter()
+        .map(|&k| (final_pt[k] - pt_pred[k]).abs())
+        .fold(0.0_f64, f64::max);
+    let new_bb_sig = bb_regime_signature(model, &final_pt);
+    let bb_switched = new_bb_sig != state.bb_sig;
+    let new_active: Vec<usize> = (0..n_all)
+        .filter(|&k| !fixed_mask[k] && !tangent_is_held_at_bound(model, &final_pt, &final_grad, k))
+        .collect();
+    let active_changed = new_active != state.active_nuis;
+
+    let old_r = state.cur_r;
+    let old_tangent = state.tangent.clone();
+    let keep_quad_history = !used_fallback && !crossed_kink && !bb_switched && !active_changed;
+
+    if used_fallback
+        || crossed_kink
+        || bb_switched
+        || active_changed
+        || corrector_iters >= 3
+        || pred_shift > 0.05
+        || state.steps_since_refresh >= 8
+        || state.factored_h_tt.is_none()
+    {
+        let mut refreshed = TangentBranchState::build_at(
+            model,
+            poi_idx,
+            fixed_mask,
+            &final_pt,
+            &final_grad,
+            stats,
+        );
+        if keep_quad_history {
+            refreshed.prev_r = Some(old_r);
+            refreshed.prev_tangent = Some(old_tangent);
+        }
+        *state = refreshed;
+    } else {
+        state.prev_r = Some(old_r);
+        state.prev_tangent = Some(old_tangent);
+        state.cur_r = next_r;
+        state.cur_pt = final_pt.clone();
+        state.bb_sig = new_bb_sig;
+        state.steps_since_refresh += 1;
+        state.refresh_tangent_only(model, poi_idx, stats);
+    }
+
+    Ok(GridSlot {
+        nll: final_nll,
+        converged: final_nll.is_finite(),
+        full_point: final_pt,
+        fit_res: None,
+    })
+}
+
+/// March a 1D scan along `axis_coords` for `poi_idx` (holding `extra_fixed` constant) outward
+/// from the anchor point `anchor_pt`, returning `(slots, stats)`.
+fn run_1d_tangent_line(
+    ctx: &EvalContext<'_>,
+    best: &FitResult,
+    poi_idx: usize,
+    poi_name: &str,
+    extra_fixed: &[(String, f64)],
+    anchor_pt: &[f64],
+    axis_coords: &[f64],
+) -> Result<(Vec<GridSlot>, TangentScanStats), String> {
+    let n = axis_coords.len();
+    if n == 0 {
+        return Ok((Vec::new(), TangentScanStats::default()));
+    }
+    let model = ctx.model;
+    let n_all = model.names.len();
+
+    // Build full mask of permanently fixed parameters during this 1D line scan
+    let mut fixed_mask = vec![false; n_all];
+    for &k in &model.constant {
+        if k < n_all {
+            fixed_mask[k] = true;
+        }
+    }
+    for (name, _) in ctx.base_fixed.iter().chain(extra_fixed.iter()) {
+        if let Some(k) = model.names.iter().position(|n| n == name) {
+            fixed_mask[k] = true;
+        }
+    }
+    fixed_mask[poi_idx] = true;
+
+    let mut anchor_stats = TangentScanStats::default();
+    let (_, anchor_grad) = model.nll_and_grad(anchor_pt);
+    let anchor_state = TangentBranchState::build_at(
+        model,
+        poi_idx,
+        &fixed_mask,
+        anchor_pt,
+        &anchor_grad,
+        &mut anchor_stats,
+    );
+
+    let r_anchor = anchor_pt[poi_idx];
+    let split = axis_coords.partition_point(|&r| r < r_anchor);
+    let left_indices: Vec<usize> = (0..split).rev().collect();
+    let right_indices: Vec<usize> = (split..n).collect();
+
+    let run_branch = |indices: &[usize],
+                      init_state: &TangentBranchState|
+     -> Result<(Vec<(usize, GridSlot)>, TangentScanStats), String> {
+        let mut st = init_state.clone();
+        let mut b_stats = TangentScanStats::default();
+        let mut out = Vec::with_capacity(indices.len());
+        for &idx in indices {
+            let slot = step_tangent_1d(
+                ctx,
+                best,
+                poi_idx,
+                poi_name,
+                extra_fixed,
+                &fixed_mask,
+                &mut st,
+                axis_coords[idx],
+                &mut b_stats,
+            )?;
+            out.push((idx, slot));
+        }
+        Ok((out, b_stats))
+    };
+
+    let (left_res, right_res) = if !left_indices.is_empty() && !right_indices.is_empty() {
+        rayon::join(
+            || run_branch(&left_indices, &anchor_state),
+            || run_branch(&right_indices, &anchor_state),
+        )
+    } else {
+        (
+            run_branch(&left_indices, &anchor_state),
+            run_branch(&right_indices, &anchor_state),
+        )
+    };
+    let (left_slots, left_stats) = left_res?;
+    let (right_slots, right_stats) = right_res?;
+
+    let mut slots: Vec<Option<GridSlot>> = vec![None; n];
+    for (idx, slot) in left_slots.into_iter().chain(right_slots.into_iter()) {
+        slots[idx] = Some(slot);
+    }
+    let final_slots: Vec<GridSlot> = slots
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| {
+            s.ok_or_else(|| format!("tangent continuation: missing evaluated slot {i}"))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let mut total_stats = anchor_stats;
+    total_stats.merge(&left_stats);
+    total_stats.merge(&right_stats);
+    total_stats.recompute_means();
+    Ok((final_slots, total_stats))
+}
+
+/// Predictor-corrector tangent continuation 1D grid scan (`Wave 5 §2`).
+fn run_grid_1d_tangent(
+    ctx: &EvalContext<'_>,
+    best: &FitResult,
+    slice_coords: &[Vec<f64>],
+) -> Result<(Vec<GridSlot>, TangentScanStats), String> {
+    let poi_idx = ctx.poi_indices[0];
+    let poi_name = &ctx.poi_names[0];
+    let axis: Vec<f64> = slice_coords.iter().map(|c| c[0]).collect();
+    run_1d_tangent_line(ctx, best, poi_idx, poi_name, &[], &best.point, &axis)
+}
+
+/// Predictor-corrector tangent continuation 2D grid scan (`Wave 5 §2`): marches along the outer
+/// axis `xs` at `y = best_y` to seed each row, then marches every `ys` row in parallel via `rayon`.
+fn run_grid_2d_tangent(
+    ctx: &EvalContext<'_>,
+    best: &FitResult,
+    xs: &[f64],
+    ys: &[f64],
+) -> Result<(Vec<GridSlot>, TangentScanStats), String> {
+    let (nx, ny) = (xs.len(), ys.len());
+    if nx == 0 || ny == 0 {
+        return Ok((Vec::new(), TangentScanStats::default()));
+    }
+    let poi_x = ctx.poi_indices[0];
+    let poi_y = ctx.poi_indices[1];
+    let name_x = &ctx.poi_names[0];
+    let name_y = &ctx.poi_names[1];
+
+    // Anchor spine along X at y = best_y
+    let best_y = best.point[poi_y];
+    let spine_fixed = [(name_y.clone(), best_y)];
+    let (spine_slots, spine_stats) =
+        run_1d_tangent_line(ctx, best, poi_x, name_x, &spine_fixed, &best.point, xs)?;
+
+    // Parallel tangent continuation along Y for each X row
+    let row_results: Result<Vec<(Vec<GridSlot>, TangentScanStats)>, String> = xs
+        .par_iter()
+        .enumerate()
+        .map(|(ix, &x_val)| {
+            let row_fixed = [(name_x.clone(), x_val)];
+            let anchor_pt = if spine_slots[ix].converged && spine_slots[ix].nll.is_finite() {
+                spine_slots[ix].full_point.as_slice()
+            } else {
+                best.point.as_slice()
+            };
+            run_1d_tangent_line(ctx, best, poi_y, name_y, &row_fixed, anchor_pt, ys)
+        })
+        .collect();
+    let rows = row_results?;
+
+    let mut all_slots = Vec::with_capacity(nx * ny);
+    let mut total_stats = TangentScanStats {
+        hessian_refreshes: spine_stats.hessian_refreshes,
+        tangent_hvps: spine_stats.tangent_hvps,
+        ..TangentScanStats::default()
+    };
+    for (row_slots, row_stats) in rows {
+        all_slots.extend(row_slots);
+        total_stats.merge(&row_stats);
+    }
+    total_stats.recompute_means();
+    Ok((all_slots, total_stats))
+}
+
+/// `--algo grid`: 1D, 2D, and $N$-D Cartesian profile-likelihood grid scan (using exact
+/// second-order predictor-corrector tangent continuation when `opts.tangent_continuation` is
+/// enabled, bidirectional warm-started continuation when `opts.continuation` is enabled, or
+/// parallel evaluation via `rayon` otherwise).
 fn run_grid(
     ctx: &EvalContext<'_>,
     best: &FitResult,
@@ -2848,7 +3783,7 @@ fn run_grid(
     let complete = total > 0 && start == 0 && end + 1 == total;
 
     if total == 0 || start > end {
-        return Ok((GridShape { axes, complete: false }, Vec::new(), None));
+        return Ok((GridShape { axes, complete: false }, Vec::new(), None, None));
     }
 
     // Build flat coordinates in lexicographical order (dim 0 outer, dim K-1 inner), matching Combine
@@ -2864,8 +3799,18 @@ fn run_grid(
         })
         .collect();
 
-    let use_cont_1d = k_dim == 1 && ctx.opts.continuation && ctx.fast_model.is_none();
-    let use_cont_2d = k_dim == 2 && complete && ctx.opts.continuation && ctx.fast_model.is_none();
+    let use_tangent_1d = k_dim == 1
+        && ctx.opts.tangent_continuation
+        && ctx.fast_model.is_none()
+        && ctx.opts.track_errors.is_empty();
+    let use_tangent_2d = k_dim == 2
+        && complete
+        && ctx.opts.tangent_continuation
+        && ctx.fast_model.is_none()
+        && ctx.opts.track_errors.is_empty();
+    let use_cont_1d = !use_tangent_1d && k_dim == 1 && ctx.opts.continuation && ctx.fast_model.is_none();
+    let use_cont_2d =
+        !use_tangent_2d && k_dim == 2 && complete && ctx.opts.continuation && ctx.fast_model.is_none();
 
     log(&format!(
         "MultiDimFit grid: {}D ({:?}), evaluating {} of {} points{}",
@@ -2873,7 +3818,9 @@ fn run_grid(
         axis_counts,
         slice_coords.len(),
         total,
-        if use_cont_1d || use_cont_2d {
+        if use_tangent_1d || use_tangent_2d {
+            " (predictor-corrector tangent continuation)"
+        } else if use_cont_1d || use_cont_2d {
             " (parallel continuation)"
         } else {
             ""
@@ -2881,7 +3828,42 @@ fn run_grid(
     ));
 
     let ndof = ctx.ndof();
-    let evaluated: Vec<Result<PointOutcome, String>> = if use_cont_1d {
+    let mut tangent_stats: Option<TangentScanStats> = None;
+    let evaluated: Vec<Result<PointOutcome, String>> = if use_tangent_1d {
+        let (slots, stats) = run_grid_1d_tangent(ctx, best, &slice_coords)?;
+        log(&format!(
+            "  tangent continuation: {} pts, mean {:.2} evals/pt ({} corrector, {} fallback, {} kink fallbacks, {} Hessian refreshes)",
+            stats.points_evaluated,
+            stats.mean_evals_per_point,
+            stats.corrector_evals,
+            stats.fallback_evals,
+            stats.kink_fallbacks,
+            stats.hessian_refreshes
+        ));
+        tangent_stats = Some(stats);
+        slice_coords
+            .into_iter()
+            .zip(slots)
+            .map(|(coords, slot)| Ok(slot_to_point_outcome(ctx, best, coords, slot, ndof)))
+            .collect()
+    } else if use_tangent_2d {
+        let (slots, stats) = run_grid_2d_tangent(ctx, best, &axes[0], &axes[1])?;
+        log(&format!(
+            "  2D tangent continuation: {} pts, mean {:.2} evals/pt ({} corrector, {} fallback, {} kink fallbacks, {} Hessian refreshes)",
+            stats.points_evaluated,
+            stats.mean_evals_per_point,
+            stats.corrector_evals,
+            stats.fallback_evals,
+            stats.kink_fallbacks,
+            stats.hessian_refreshes
+        ));
+        tangent_stats = Some(stats);
+        slice_coords
+            .into_iter()
+            .zip(slots)
+            .map(|(coords, slot)| Ok(slot_to_point_outcome(ctx, best, coords, slot, ndof)))
+            .collect()
+    } else if use_cont_1d {
         let slots = run_grid_1d_continuation(ctx, best, &slice_coords)?;
         slice_coords
             .into_iter()
@@ -2915,7 +3897,7 @@ fn run_grid(
         points.push(pt);
     }
 
-    Ok((GridShape { axes, complete }, points, deepest))
+    Ok((GridShape { axes, complete }, points, deepest, tangent_stats))
 }
 
 /// `--algo cross`: exact axis-aligned (`doBox`) and diagonal confidence-region boundary points where

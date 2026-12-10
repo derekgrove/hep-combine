@@ -9,7 +9,7 @@
 
 use std::time::Instant;
 
-use nalgebra::DMatrix;
+use nalgebra::{Cholesky, DMatrix, DVector, Dyn};
 use rayon::prelude::*;
 
 use crate::lbfgs;
@@ -246,6 +246,19 @@ pub fn directional_decomposition(
         fc_hessian_quads.push(quad);
     }
 
+    for ex in &model.exotic_constraints {
+        let idx = ex.param_idx();
+        if is_ignored(idx) {
+            continue;
+        }
+        let (enll, egrad, ehess) = ex.nll_grad_hess(params[idx]);
+        if !enll.is_finite() || !egrad.is_finite() || !ehess.is_finite() {
+            return zero_decomp(f64::INFINITY);
+        }
+        nll += enll;
+        grad_dual[idx] += Dual::new(egrad, ehess * v[idx]);
+    }
+
     let grad: Vec<f64> = grad_dual.iter().map(|g| g.v).collect();
     let hvp_vec: Vec<f64> = grad_dual.iter().map(|g| g.d).collect();
     if !nll.is_finite() {
@@ -313,6 +326,720 @@ pub fn hvp_free(model: &Model, params: &[f64], fixed: &[usize], v: &[f64]) -> Ve
         }
     }
     out
+}
+
+// ============================================================================
+// Exact Full Hessian & Factored Solver (Wave 5 R&D, §2)
+// ============================================================================
+
+/// Exact full analytic Hessian evaluated on the free parameters of a [`Model`] via
+/// $N_{\text{free}}$ forward-over-reverse exact HVPs (`Model::eval_dual`), with zero
+/// finite-difference step-size tuning or truncation error.
+#[derive(Debug, Clone)]
+pub struct ExactHessian {
+    /// Model parameter indices (`Model::names`) included in `matrix`, excluding `fixed` and `model.constant`.
+    pub free_indices: Vec<usize>,
+    /// Names of the free parameters in `free_indices` order.
+    pub names: Vec<String>,
+    /// NLL evaluated at `params`.
+    pub nll: f64,
+    /// Analytic gradient at `params` restricted to `free_indices`.
+    pub grad: Vec<f64>,
+    /// Exact symmetrized $N_{\text{free}} \times N_{\text{free}}$ Hessian `(H + H^T) / 2`.
+    pub matrix: DMatrix<f64>,
+    /// Maximum pre-symmetrization asymmetry `max_{i < j} |H_raw[i, j] - H_raw[j, i]|`
+    /// (typically `< 1e-12` times the Hessian scale on smooth regions).
+    pub max_asymmetry: f64,
+    /// Number of exact forward-over-reverse HVPs executed (`== free_indices.len()`).
+    pub hvps: usize,
+}
+
+impl ExactHessian {
+    /// Dimension $N_{\text{free}}$ of the Hessian matrix.
+    #[inline]
+    pub fn dim(&self) -> usize {
+        self.free_indices.len()
+    }
+
+    /// Whether the NLL, gradient, asymmetry diagnostic, and all Hessian entries are finite.
+    pub fn is_finite(&self) -> bool {
+        self.nll.is_finite()
+            && self.max_asymmetry.is_finite()
+            && self.grad.iter().all(|v| v.is_finite())
+            && self.matrix.iter().all(|v| v.is_finite())
+    }
+
+    /// Look up the local row/column position in `matrix` for full model parameter index `param_idx`.
+    pub fn position(&self, param_idx: usize) -> Option<usize> {
+        self.free_indices.iter().position(|&k| k == param_idx)
+    }
+
+    /// Factor this exact Hessian into a [`FactoredHessian`] (equilibrated Cholesky with automatic
+    /// modified-Cholesky / eigendecomposition fallback when indefinite or near-singular).
+    pub fn factor(&self) -> Result<FactoredHessian, String> {
+        if !self.is_finite() {
+            return Err("ExactHessian::factor: Hessian contains non-finite entries".into());
+        }
+        FactoredHessian::new(&self.matrix)
+    }
+}
+
+/// Symmetrize a raw column-assembled Hessian and compute its maximum entrywise asymmetry.
+fn symmetrize_with_asymmetry(raw: &DMatrix<f64>) -> (DMatrix<f64>, f64) {
+    let n = raw.nrows();
+    let mut sym = DMatrix::zeros(n, n);
+    let mut max_asym = 0.0_f64;
+    for i in 0..n {
+        sym[(i, i)] = raw[(i, i)];
+        for j in (i + 1)..n {
+            let hij = raw[(i, j)];
+            let hji = raw[(j, i)];
+            let diff = (hij - hji).abs();
+            if !diff.is_finite() {
+                max_asym = f64::NAN;
+            } else if max_asym.is_finite() && diff > max_asym {
+                max_asym = diff;
+            }
+            let avg = 0.5 * (hij + hji);
+            sym[(i, j)] = avg;
+            sym[(j, i)] = avg;
+        }
+    }
+    (sym, max_asym)
+}
+
+/// Compute the exact $N_{\text{free}} \times N_{\text{free}}$ analytic Hessian of `model` at
+/// `params` over all parameters not in `fixed` or `model.constant`, using $N_{\text{free}}$
+/// exact forward-over-reverse HVPs (`Model::eval_dual`) with zero finite-difference step noise.
+///
+/// Automatically parallelizes across columns with `rayon` when $N_{\text{free}} \ge 8$.
+pub fn exact_hessian(model: &Model, params: &[f64], fixed: &[usize]) -> ExactHessian {
+    let n_all = model.names.len();
+    let is_fixed = build_fixed_mask(model, fixed);
+    let free_indices: Vec<usize> = (0..n_all).filter(|&k| !is_fixed[k]).collect();
+    let names: Vec<String> = free_indices
+        .iter()
+        .map(|&k| model.names[k].clone())
+        .collect();
+    let nf = free_indices.len();
+
+    if params.len() != n_all {
+        return ExactHessian {
+            free_indices,
+            names,
+            nll: f64::NAN,
+            grad: vec![f64::NAN; nf],
+            matrix: DMatrix::from_element(nf, nf, f64::NAN),
+            max_asymmetry: f64::NAN,
+            hvps: 0,
+        };
+    }
+
+    if nf == 0 {
+        let (nll, _) = model.nll_and_grad(params);
+        return ExactHessian {
+            free_indices,
+            names,
+            nll,
+            grad: Vec::new(),
+            matrix: DMatrix::zeros(0, 0),
+            max_asymmetry: 0.0,
+            hvps: 0,
+        };
+    }
+
+    let eval_col = |j: usize| -> (f64, Vec<f64>, Vec<f64>) {
+        let mut e = vec![0.0; n_all];
+        e[free_indices[j]] = 1.0;
+        let (val, g_full, hv_full) = model.eval_dual(params, &e);
+        let col: Vec<f64> = free_indices.iter().map(|&k| hv_full[k]).collect();
+        let g_sub = if j == 0 {
+            free_indices.iter().map(|&k| g_full[k]).collect()
+        } else {
+            Vec::new()
+        };
+        (val, g_sub, col)
+    };
+
+    let cols: Vec<(f64, Vec<f64>, Vec<f64>)> = if nf >= 8 {
+        (0..nf).into_par_iter().map(eval_col).collect()
+    } else {
+        (0..nf).map(eval_col).collect()
+    };
+
+    let nll = cols[0].0;
+    let grad = cols[0].1.clone();
+    if !nll.is_finite() {
+        return ExactHessian {
+            free_indices,
+            names,
+            nll,
+            grad,
+            matrix: DMatrix::from_element(nf, nf, f64::NAN),
+            max_asymmetry: f64::NAN,
+            hvps: nf,
+        };
+    }
+
+    let mut raw = DMatrix::zeros(nf, nf);
+    for (j, (_, _, col)) in cols.iter().enumerate() {
+        for i in 0..nf {
+            raw[(i, j)] = col[i];
+        }
+    }
+    let (matrix, max_asymmetry) = symmetrize_with_asymmetry(&raw);
+
+    ExactHessian {
+        free_indices,
+        names,
+        nll,
+        grad,
+        matrix,
+        max_asymmetry,
+        hvps: nf,
+    }
+}
+
+/// Compute the exact full $N \times N$ analytic Hessian of `model` at `params` across all
+/// `model.names.len()` parameters via exact forward-over-reverse HVPs (parallelized with
+/// `rayon` when $N \ge 8$).
+pub fn exact_hessian_full(model: &Model, params: &[f64]) -> DMatrix<f64> {
+    let n = model.names.len();
+    if params.len() != n {
+        return DMatrix::from_element(n, n, f64::NAN);
+    }
+    if n == 0 {
+        return DMatrix::zeros(0, 0);
+    }
+    let eval_col = |j: usize| -> (f64, Vec<f64>) {
+        let mut e = vec![0.0; n];
+        e[j] = 1.0;
+        let (val, _, hv) = model.eval_dual(params, &e);
+        (val, hv)
+    };
+    let cols: Vec<(f64, Vec<f64>)> = if n >= 8 {
+        (0..n).into_par_iter().map(eval_col).collect()
+    } else {
+        (0..n).map(eval_col).collect()
+    };
+    if !cols[0].0.is_finite() {
+        return DMatrix::from_element(n, n, f64::NAN);
+    }
+    let mut raw = DMatrix::zeros(n, n);
+    for (j, (_, col)) in cols.iter().enumerate() {
+        for i in 0..n {
+            raw[(i, j)] = col[i];
+        }
+    }
+    symmetrize_with_asymmetry(&raw).0
+}
+
+/// Result of a Schur-complement block solve for a partitioned `(poi_pos, nuis_pos)` Hessian.
+#[derive(Debug, Clone)]
+pub struct SchurComplement {
+    /// Schur-complement reduced Hessian on `poi_pos`:
+    /// $S_{PP} = H_{PP} - H_{PN} H_{NN}^{-1} H_{NP}$.
+    pub schur: DMatrix<f64>,
+    /// Exact implicit profile tangent $d\theta_N / d\theta_P = -H_{NN}^{-1} H_{NP}$
+    /// (shape `nuis_pos.len() x poi_pos.len()`).
+    pub tangent: DMatrix<f64>,
+    /// Block solve $H_{NN}^{-1} H_{NP} = -\text{tangent}$ (shape `nuis_pos.len() x poi_pos.len()`).
+    pub h_nn_inv_h_np: DMatrix<f64>,
+}
+
+#[derive(Debug, Clone)]
+enum HessianFactorKind {
+    Empty,
+    Cholesky {
+        diag_scale: Vec<f64>,
+        chol: Cholesky<f64, Dyn>,
+    },
+    ModifiedEigen {
+        eigenvectors: DMatrix<f64>,
+        mod_eigenvalues: Vec<f64>,
+    },
+}
+
+/// Factored symmetric Hessian supporting fast $O(N^2)$ linear solves $H^{-1} b$, covariance
+/// extraction $H^{-1}$, and exact Schur-complement block solves $H_{\theta\theta}^{-1} H_{\theta r}$.
+///
+/// Uses diagonally equilibrated Cholesky when strictly positive definite, automatically falling
+/// back to a modified-Cholesky spectral factorization ($V \operatorname{diag}(\max(\lambda_i, \tau)) V^\top$)
+/// whenever the Hessian is indefinite or near-singular.
+#[derive(Debug, Clone)]
+pub struct FactoredHessian {
+    hessian: DMatrix<f64>,
+    factor: HessianFactorKind,
+    /// Smallest eigenvalue of the input Hessian (may be `<= 0` when indefinite/singular).
+    pub min_eigenvalue: f64,
+    /// Largest eigenvalue of the input Hessian.
+    pub max_eigenvalue: f64,
+    /// Whether the input Hessian passed strict positive-definiteness checks without modification.
+    pub is_positive_definite: bool,
+    /// Estimated 2-norm condition number $\max|\lambda_i| / \min|\lambda_i|$ (`INFINITY` if singular).
+    pub condition_estimate: f64,
+    /// Spectral floor $\tau > 0$ applied in the modified-Cholesky fallback (`0.0` when exact Cholesky succeeded).
+    pub regularization_floor: f64,
+}
+
+fn try_equilibrated_cholesky(sym: &DMatrix<f64>) -> Option<(Vec<f64>, Cholesky<f64, Dyn>)> {
+    let n = sym.nrows();
+    let mut d = Vec::with_capacity(n);
+    for i in 0..n {
+        let dii = sym[(i, i)];
+        if !dii.is_finite() || dii <= 0.0 {
+            return None;
+        }
+        d.push(1.0 / dii.sqrt());
+    }
+    let mut eq = DMatrix::zeros(n, n);
+    for i in 0..n {
+        eq[(i, i)] = 1.0;
+        for j in (i + 1)..n {
+            let v = sym[(i, j)] * d[i] * d[j];
+            if !v.is_finite() {
+                return None;
+            }
+            eq[(i, j)] = v;
+            eq[(j, i)] = v;
+        }
+    }
+    let chol = eq.cholesky()?;
+    let l = chol.l();
+    for i in 0..n {
+        let piv = l[(i, i)];
+        if !piv.is_finite() || piv <= 1e-11 {
+            return None;
+        }
+    }
+    Some((d, chol))
+}
+
+/// Estimate `(min_eig, max_eig)` of an SPD matrix in $O(N^2)$ via power & Cholesky inverse-power
+/// iteration (used when $N > 128$ or diagonal spread $\ge 10^{10}$).
+fn estimate_spd_extremal_eigs(
+    sym: &DMatrix<f64>,
+    diag_scale: &[f64],
+    chol: &Cholesky<f64, Dyn>,
+) -> (f64, f64) {
+    let n = sym.nrows();
+    let solve_chol = |rhs: &DVector<f64>| -> DVector<f64> {
+        let scaled = DVector::from_fn(n, |i, _| diag_scale[i] * rhs[i]);
+        let y = chol.solve(&scaled);
+        DVector::from_fn(n, |i, _| diag_scale[i] * y[i])
+    };
+
+    // Deterministic non-trivial seed vector emphasizing smallest/largest diagonals
+    let mut u_max = DVector::from_fn(n, |i, _| {
+        let dii = sym[(i, i)];
+        if dii > 0.0 { dii.sqrt() } else { 1.0 }
+    });
+    let u_max_norm = u_max.norm();
+    if u_max_norm > 0.0 {
+        u_max /= u_max_norm;
+    }
+    let mut max_eig = sym[(0, 0)];
+    for _ in 0..24 {
+        let w = sym * &u_max;
+        let rq = u_max.dot(&w);
+        if rq.is_finite() && rq > 0.0 {
+            max_eig = rq;
+        }
+        let wn = w.norm();
+        if !wn.is_finite() || wn <= 1e-300 {
+            break;
+        }
+        u_max = w / wn;
+    }
+
+    let mut u_min = DVector::from_fn(n, |i, _| diag_scale[i]);
+    let u_min_norm = u_min.norm();
+    if u_min_norm > 0.0 {
+        u_min /= u_min_norm;
+    }
+    let mut min_eig = max_eig;
+    for _ in 0..24 {
+        let w = solve_chol(&u_min);
+        let wn = w.norm();
+        if !wn.is_finite() || wn <= 1e-300 {
+            break;
+        }
+        u_min = w / wn;
+        let hu = sym * &u_min;
+        let rq = u_min.dot(&hu);
+        if rq.is_finite() && rq > 0.0 {
+            min_eig = rq;
+        }
+    }
+    (min_eig.min(max_eig), max_eig.max(min_eig))
+}
+
+impl FactoredHessian {
+    /// Factor a symmetric matrix `h` via equilibrated Cholesky, falling back automatically to
+    /// modified-Cholesky spectral regularization when `h` is indefinite or near-singular.
+    pub fn new(h: &DMatrix<f64>) -> Result<Self, String> {
+        if h.nrows() != h.ncols() {
+            return Err(format!(
+                "FactoredHessian::new: matrix must be square, got {}x{}",
+                h.nrows(),
+                h.ncols()
+            ));
+        }
+        if !h.iter().all(|v| v.is_finite()) {
+            return Err("FactoredHessian::new: matrix contains non-finite entries".into());
+        }
+        let n = h.nrows();
+        if n == 0 {
+            return Ok(Self {
+                hessian: DMatrix::zeros(0, 0),
+                factor: HessianFactorKind::Empty,
+                min_eigenvalue: f64::INFINITY,
+                max_eigenvalue: 0.0,
+                is_positive_definite: true,
+                condition_estimate: 1.0,
+                regularization_floor: 0.0,
+            });
+        }
+        let sym = symmetrize_with_asymmetry(h).0;
+
+        // Fast exact SPD path via diagonally equilibrated Cholesky
+        if let Some((diag_scale, chol)) = try_equilibrated_cholesky(&sym) {
+            let mut min_diag = f64::INFINITY;
+            let mut max_diag = 0.0_f64;
+            for i in 0..n {
+                let d = sym[(i, i)];
+                if d < min_diag {
+                    min_diag = d;
+                }
+                if d > max_diag {
+                    max_diag = d;
+                }
+            }
+            let extreme_spread = min_diag > 0.0 && (max_diag / min_diag) >= 1e10;
+            let (min_eig, max_eig) = if n <= 128 && !extreme_spread {
+                let eig = sym.clone().symmetric_eigen();
+                let mut mn = f64::INFINITY;
+                let mut mx = f64::NEG_INFINITY;
+                for &lam in eig.eigenvalues.iter() {
+                    if lam < mn {
+                        mn = lam;
+                    }
+                    if lam > mx {
+                        mx = lam;
+                    }
+                }
+                (mn, mx)
+            } else {
+                estimate_spd_extremal_eigs(&sym, &diag_scale, &chol)
+            };
+
+            if min_eig.is_finite() && max_eig.is_finite() && min_eig > 0.0 {
+                let cond = if min_eig > 0.0 {
+                    max_eig / min_eig
+                } else {
+                    f64::INFINITY
+                };
+                return Ok(Self {
+                    hessian: sym,
+                    factor: HessianFactorKind::Cholesky { diag_scale, chol },
+                    min_eigenvalue: min_eig,
+                    max_eigenvalue: max_eig,
+                    is_positive_definite: true,
+                    condition_estimate: cond,
+                    regularization_floor: 0.0,
+                });
+            }
+        }
+
+        // Indefinite or near-singular fallback: symmetric eigendecomposition with spectral floor
+        let eigen = sym.clone().symmetric_eigen();
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a, &b| eigen.eigenvalues[a].total_cmp(&eigen.eigenvalues[b]));
+        let raw_eigs: Vec<f64> = order.iter().map(|&i| eigen.eigenvalues[i]).collect();
+        let eigenvectors = DMatrix::from_fn(n, n, |r, c| eigen.eigenvectors[(r, order[c])]);
+
+        let min_eigenvalue = raw_eigs[0];
+        let max_eigenvalue = raw_eigs[n - 1];
+        let max_abs = raw_eigs
+            .iter()
+            .map(|v| v.abs())
+            .fold(0.0_f64, f64::max);
+        let min_abs = raw_eigs
+            .iter()
+            .map(|v| v.abs())
+            .fold(f64::INFINITY, f64::min);
+        let condition_estimate = if min_abs <= 1e-15 * max_abs.max(1.0) {
+            f64::INFINITY
+        } else {
+            max_abs / min_abs
+        };
+        let tau = (1e-8 * max_abs).max(1e-12);
+        let mod_eigenvalues: Vec<f64> = raw_eigs
+            .iter()
+            .map(|&lam| if lam > tau { lam } else { tau })
+            .collect();
+
+        Ok(Self {
+            hessian: sym,
+            factor: HessianFactorKind::ModifiedEigen {
+                eigenvectors,
+                mod_eigenvalues,
+            },
+            min_eigenvalue,
+            max_eigenvalue,
+            is_positive_definite: false,
+            condition_estimate,
+            regularization_floor: tau,
+        })
+    }
+
+    /// Matrix dimension $N$.
+    #[inline]
+    pub fn dim(&self) -> usize {
+        self.hessian.nrows()
+    }
+
+    /// Underlying symmetrized Hessian matrix.
+    #[inline]
+    pub fn hessian(&self) -> &DMatrix<f64> {
+        &self.hessian
+    }
+
+    /// Fast $O(N^2)$ linear solve $H^{-1} b$ (or modified-Cholesky $H_{\text{mod}}^{-1} b$ when
+    /// indefinite/near-singular) for a [`DVector`].
+    pub fn solve_vec(&self, rhs: &DVector<f64>) -> Result<DVector<f64>, String> {
+        let n = self.dim();
+        if rhs.len() != n {
+            return Err(format!(
+                "FactoredHessian::solve_vec: rhs length {} does not match dimension {n}",
+                rhs.len()
+            ));
+        }
+        if !rhs.iter().all(|v| v.is_finite()) {
+            return Err("FactoredHessian::solve_vec: rhs contains non-finite entries".into());
+        }
+        match &self.factor {
+            HessianFactorKind::Empty => Ok(DVector::zeros(0)),
+            HessianFactorKind::Cholesky { diag_scale, chol } => {
+                let scaled = DVector::from_fn(n, |i, _| diag_scale[i] * rhs[i]);
+                let sol_eq = chol.solve(&scaled);
+                let out = DVector::from_fn(n, |i, _| diag_scale[i] * sol_eq[i]);
+                if !out.iter().all(|v| v.is_finite()) {
+                    return Err("FactoredHessian::solve_vec: non-finite Cholesky solve".into());
+                }
+                Ok(out)
+            }
+            HessianFactorKind::ModifiedEigen {
+                eigenvectors,
+                mod_eigenvalues,
+            } => {
+                let proj = eigenvectors.transpose() * rhs;
+                let scaled = DVector::from_fn(n, |i, _| proj[i] / mod_eigenvalues[i]);
+                let out = eigenvectors * scaled;
+                if !out.iter().all(|v| v.is_finite()) {
+                    return Err("FactoredHessian::solve_vec: non-finite spectral solve".into());
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    /// Fast $O(N^2)$ linear solve $H^{-1} b$ (or $H_{\text{mod}}^{-1} b$) for a slice `rhs`.
+    pub fn solve(&self, rhs: &[f64]) -> Result<Vec<f64>, String> {
+        let v = DVector::from_column_slice(rhs);
+        let sol = self.solve_vec(&v)?;
+        Ok(sol.as_slice().to_vec())
+    }
+
+    /// Multi-RHS solve $H^{-1} B$ ($O(K N^2)$ for $K$ columns).
+    pub fn solve_mat(&self, rhs: &DMatrix<f64>) -> Result<DMatrix<f64>, String> {
+        let n = self.dim();
+        if rhs.nrows() != n {
+            return Err(format!(
+                "FactoredHessian::solve_mat: rhs rows {} do not match dimension {n}",
+                rhs.nrows()
+            ));
+        }
+        let k = rhs.ncols();
+        let mut out = DMatrix::zeros(n, k);
+        for c in 0..k {
+            let col = rhs.column(c).into_owned();
+            let sol = self.solve_vec(&col)?;
+            out.set_column(c, &sol);
+        }
+        Ok(out)
+    }
+
+    /// Extract the full inverse Hessian $H^{-1}$ (exact when strictly positive definite, or
+    /// regularized positive-definite $H_{\text{mod}}^{-1}$ when indefinite/near-singular).
+    pub fn covariance(&self) -> DMatrix<f64> {
+        let n = self.dim();
+        match &self.factor {
+            HessianFactorKind::Empty => DMatrix::zeros(0, 0),
+            HessianFactorKind::Cholesky { diag_scale, chol } => {
+                let inv_eq = chol.inverse();
+                let mut cov = DMatrix::zeros(n, n);
+                for i in 0..n {
+                    for j in 0..n {
+                        cov[(i, j)] = diag_scale[i] * inv_eq[(i, j)] * diag_scale[j];
+                    }
+                }
+                symmetrize_with_asymmetry(&cov).0
+            }
+            HessianFactorKind::ModifiedEigen {
+                eigenvectors,
+                mod_eigenvalues,
+            } => {
+                let mut scaled = eigenvectors.clone();
+                for c in 0..n {
+                    let inv_lam = 1.0 / mod_eigenvalues[c];
+                    for r in 0..n {
+                        scaled[(r, c)] *= inv_lam;
+                    }
+                }
+                let cov = &scaled * eigenvectors.transpose();
+                symmetrize_with_asymmetry(&cov).0
+            }
+        }
+    }
+
+    /// Return `Some(H^{-1})` only when `self.is_positive_definite` is `true`, otherwise `None`.
+    pub fn inverse_if_spd(&self) -> Option<DMatrix<f64>> {
+        if self.is_positive_definite {
+            Some(self.covariance())
+        } else {
+            None
+        }
+    }
+
+    /// Exact Schur-complement block solve for a partitioned `(poi_pos, nuis_pos)` block of this
+    /// Hessian (indices into `0..self.dim()`):
+    /// - `h_nn_inv_h_np` $= H_{NN}^{-1} H_{NP}$
+    /// - `tangent` $= -H_{NN}^{-1} H_{NP} = d\theta_N / d\theta_P$
+    /// - `schur` $= H_{PP} - H_{PN} H_{NN}^{-1} H_{NP}$
+    ///
+    /// When `poi_pos` and `nuis_pos` form a full disjoint partition of `0..dim()` and `self` is
+    /// strictly positive definite, reuses the existing Cholesky factorization in $O(K N^2)$ via
+    /// the exact block-inverse identity $-H_{NN}^{-1} H_{NP} = C_{NP} C_{PP}^{-1}$, $S_{PP} = C_{PP}^{-1}$.
+    /// Otherwise extracts and factors the $H_{NN}$ sub-block directly.
+    pub fn schur_complement(
+        &self,
+        poi_pos: &[usize],
+        nuis_pos: &[usize],
+    ) -> Result<SchurComplement, String> {
+        let n = self.dim();
+        let kp = poi_pos.len();
+        let kn = nuis_pos.len();
+        let mut seen = vec![0u8; n];
+        for &p in poi_pos {
+            if p >= n {
+                return Err(format!(
+                    "FactoredHessian::schur_complement: poi index {p} out of range {n}"
+                ));
+            }
+            if seen[p] != 0 {
+                return Err(format!(
+                    "FactoredHessian::schur_complement: duplicate or overlapping index {p}"
+                ));
+            }
+            seen[p] = 1;
+        }
+        for &q in nuis_pos {
+            if q >= n {
+                return Err(format!(
+                    "FactoredHessian::schur_complement: nuisance index {q} out of range {n}"
+                ));
+            }
+            if seen[q] != 0 {
+                return Err(format!(
+                    "FactoredHessian::schur_complement: duplicate or overlapping index {q}"
+                ));
+            }
+            seen[q] = 2;
+        }
+
+        if kp == 0 {
+            return Ok(SchurComplement {
+                schur: DMatrix::zeros(0, 0),
+                tangent: DMatrix::zeros(kn, 0),
+                h_nn_inv_h_np: DMatrix::zeros(kn, 0),
+            });
+        }
+        if kn == 0 {
+            let h_pp = DMatrix::from_fn(kp, kp, |r, c| self.hessian[(poi_pos[r], poi_pos[c])]);
+            return Ok(SchurComplement {
+                schur: symmetrize_with_asymmetry(&h_pp).0,
+                tangent: DMatrix::zeros(0, kp),
+                h_nn_inv_h_np: DMatrix::zeros(0, kp),
+            });
+        }
+
+        // Fast O(K N^2) full-partition path using the already-factored full SPD Hessian
+        if kp + kn == n && self.is_positive_definite {
+            let mut c_pp = DMatrix::zeros(kp, kp);
+            let mut c_np = DMatrix::zeros(kn, kp);
+            let mut ok = true;
+            for (col_idx, &p) in poi_pos.iter().enumerate() {
+                let mut e = DVector::zeros(n);
+                e[p] = 1.0;
+                if let Ok(col) = self.solve_vec(&e) {
+                    for (r, &pr) in poi_pos.iter().enumerate() {
+                        c_pp[(r, col_idx)] = col[pr];
+                    }
+                    for (r, &nr) in nuis_pos.iter().enumerate() {
+                        c_np[(r, col_idx)] = col[nr];
+                    }
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let c_pp_sym = symmetrize_with_asymmetry(&c_pp).0;
+                if let Ok(c_pp_fact) = FactoredHessian::new(&c_pp_sym) {
+                    if c_pp_fact.is_positive_definite {
+                        let schur = c_pp_fact.covariance();
+                        let tangent = &c_np * &schur;
+                        if schur.iter().all(|v| v.is_finite())
+                            && tangent.iter().all(|v| v.is_finite())
+                        {
+                            let h_nn_inv_h_np = -&tangent;
+                            return Ok(SchurComplement {
+                                schur,
+                                tangent,
+                                h_nn_inv_h_np,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // General sub-block path (handles active-bound subsets & indefinite full Hessians)
+        let h_nn = DMatrix::from_fn(kn, kn, |r, c| self.hessian[(nuis_pos[r], nuis_pos[c])]);
+        let h_np = DMatrix::from_fn(kn, kp, |r, c| self.hessian[(nuis_pos[r], poi_pos[c])]);
+        let h_pp = DMatrix::from_fn(kp, kp, |r, c| self.hessian[(poi_pos[r], poi_pos[c])]);
+        let h_nn_fact = FactoredHessian::new(&h_nn)?;
+        let h_nn_inv_h_np = h_nn_fact.solve_mat(&h_np)?;
+        let tangent = -&h_nn_inv_h_np;
+        let schur_raw = &h_pp - h_np.transpose() * &h_nn_inv_h_np;
+        let schur = symmetrize_with_asymmetry(&schur_raw).0;
+        Ok(SchurComplement {
+            schur,
+            tangent,
+            h_nn_inv_h_np,
+        })
+    }
+
+    /// Convenience wrapper returning the exact implicit profile tangent
+    /// $d\theta_N / d\theta_P = -H_{NN}^{-1} H_{NP}$ (shape `nuis_pos.len() x poi_pos.len()`).
+    pub fn solve_schur_tangent(
+        &self,
+        poi_pos: &[usize],
+        nuis_pos: &[usize],
+    ) -> Result<DMatrix<f64>, String> {
+        Ok(self.schur_complement(poi_pos, nuis_pos)?.tangent)
+    }
 }
 
 /// Gauss–Newton + Barlow–Beeston-lite Schur + prior curvature diagonal preconditioner computed in
