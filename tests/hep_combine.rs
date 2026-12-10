@@ -63,10 +63,11 @@ fn parse() {
 #[test]
 fn unsupported_line_is_an_error() {
     let err =
-        hep_combine::datacard::parse("bad.txt", &format!("{CARD}x  gmM  1.5 - - -\n")).unwrap_err();
+        hep_combine::datacard::parse("bad.txt", &format!("{CARD}x  bogusDist  1.5 - - -\n"))
+            .unwrap_err();
     assert_eq!(
         err.to_string(),
-        "bad.txt:17: 'gmM' (x) is not supported yet"
+        "bad.txt:17: 'bogusDist' (x) is not supported yet"
     );
     let err = hep_combine::datacard::parse("bad.txt", &format!("{CARD}y  rateParam A sig (@0*foo(2)) r\n"))
         .unwrap_err();
