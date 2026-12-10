@@ -1138,11 +1138,15 @@ fn laplace_evidence_exact_analytic_match_and_occam_factor_vs_aic() {
         res_lap.weights[0].1
     );
 
-    // Honest AIC label on DiscreteFitResult (`PAR-08`) + Law of Total Variance on free POI model!
+    // Honest PenalizedProfile vs true AIC label on DiscreteFitResult (`PAR-08`, `REV-25`) + Law of Total Variance on free POI model!
     let dm_phys = build_exp_vs_pow_discrete_model();
     let std_fit = fit_discrete(&dm_phys, &[], EnvelopeStrategy::Exhaustive, &hep_combine::quiet).unwrap();
-    assert_eq!(std_fit.model_averaging_method(), ModelAveragingMethod::Aic);
-    assert_eq!(std_fit.aic_weights(), std_fit.bma_weights.as_slice());
+    assert_eq!(
+        std_fit.model_averaging_method(),
+        ModelAveragingMethod::PenalizedProfile
+    );
+    assert_eq!(std_fit.penalized_weights(), std_fit.bma_weights.as_slice());
+    assert!((std_fit.penalized_free_energy() - std_fit.bma_free_energy()).abs() < 1e-12);
 
     let lap_phys = model_average_discrete(
         &dm_phys,
@@ -1401,7 +1405,10 @@ fn bnb_pruned_leaf_audit_certifies_zero_false_prunes_and_matches_exhaustive() {
     assert_eq!(sampled.audit.pruned_leaves, a.pruned_leaves);
     assert_eq!(sampled.audit.audited_pruned_leaves, 5.min(a.pruned_leaves));
     assert_eq!(sampled.audit.false_prune_count, 0);
-    assert!(sampled.audit.certified);
+    assert_eq!(
+        sampled.audit.certified,
+        sampled.audit.audited_pruned_leaves == sampled.audit.pruned_leaves
+    );
 
     let j = a.to_json();
     assert_eq!(j["total_leaves"], 27);

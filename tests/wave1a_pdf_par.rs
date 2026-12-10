@@ -1019,14 +1019,15 @@ fn par05_par06_par07_par10_par17_discrete_correctness() {
         !study.warnings.is_empty(),
         "PAR-06: expected low-toy-count warning at n_toys=16"
     );
-    // Verify verdict matches threshold + 2*SE rule.
+    // Verify verdict matches threshold + 2*SE rule (`REV-27`: Inconclusive -> passed = false).
     if env.median_pull.abs() < 0.14 {
         assert_eq!(env.verdict, BiasVerdict::Pass);
         assert!(!env.statistically_significant_bias);
+        assert!(env.passed);
     } else if env.median_pull.abs() <= 0.14 + 2.0 * env.median_pull_se {
         assert_eq!(env.verdict, BiasVerdict::Inconclusive);
         assert!(!env.statistically_significant_bias);
-        assert!(env.passed);
+        assert!(!env.passed);
     } else {
         assert_eq!(env.verdict, BiasVerdict::Fail);
         assert!(env.statistically_significant_bias);

@@ -1219,6 +1219,7 @@ data = "data_obs"
                 .find(|c| c.fit_label == "envelope")
                 .cloned()
                 .unwrap()],
+            overall_verdict: study.overall_verdict,
             all_passed: study.all_passed,
             warnings: study.warnings.clone(),
         };
