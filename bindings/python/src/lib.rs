@@ -16,9 +16,12 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyType};
 
 use ::hep_combine::api::{
+    assess_asymptotic_validity as rust_api_asymptotic_validity,
     asymptotic_limits as rust_api_limits, diagnostics as rust_api_diagnostics,
-    envelope_scan as rust_api_envelope_scan, export_pyhf as rust_api_export_pyhf,
-    fit as rust_api_fit, goodness_of_fit as rust_api_goodness_of_fit,
+    envelope_scan as rust_api_envelope_scan,
+    expected_significance_gradient as rust_api_expected_significance_gradient,
+    export_pyhf as rust_api_export_pyhf, fit as rust_api_fit,
+    fit_poi_gradient as rust_api_fit_poi_gradient, goodness_of_fit as rust_api_goodness_of_fit,
     hybrid_limits as rust_api_hybrid_limits, impacts as rust_api_impacts,
     load_binned as rust_load_binned, load_workspace as rust_load_workspace,
     profile_scan as rust_api_profile_scan, signal_grid as rust_api_signal_grid,
@@ -27,6 +30,7 @@ use ::hep_combine::api::{
     FitOptions, FitSummary, GofConfig, HybridConfig, ImpactsConfig, LimitsConfig, ScanConfig,
     SignalGridOptions, SignalPointSpec, SignificanceConfig, WorkspaceLoadOptions, WorkspaceModel,
 };
+use ::hep_combine::likelihood::AsymptoticValidityOptions;
 use ::hep_combine::signal_grid::{load_signal_grid_json, parse_signal_grid_json};
 use ::hep_combine::stats::{LimitRule, LimitsOptions, SignificanceOptions};
 use ::hep_combine::cards::tools::{
@@ -886,6 +890,68 @@ impl PyModel {
         Ok((Self { inner: pruned_binned }, summary))
     }
 
+    /// Compute exact implicit-differentiation gradients `d(expected significance)/d(yield)` on
+    /// the Asimov dataset at `r = expect_signal` (`Wave 5 R&D`).
+    #[pyo3(signature = (expect_signal = 1.0))]
+    fn expected_significance_gradient<'py>(
+        &self,
+        py: Python<'py>,
+        expect_signal: f64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let bm = &self.inner;
+        let json_str = py
+            .detach(move || -> Result<String, CombineError> {
+                let sens = rust_api_expected_significance_gradient(bm, expect_signal)?;
+                Ok(sens.to_json().to_string())
+            })
+            .map_err(combine_err_to_py)?;
+        json_str_to_py(py, &json_str)
+    }
+
+    /// Compute exact implicit-differentiation gradients `d(poi_hat)/d(n_obs)` and
+    /// `d(poi_hat)/d(rate)` via a single adjoint solve with the exact Hessian (`Wave 5 R&D`).
+    #[pyo3(signature = (poi_name = None))]
+    fn fit_poi_gradient<'py>(
+        &self,
+        py: Python<'py>,
+        poi_name: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let bm = &self.inner;
+        let json_str = py
+            .detach(move || -> Result<String, CombineError> {
+                let sens = rust_api_fit_poi_gradient(bm, poi_name.as_deref())?;
+                Ok(sens.to_json().to_string())
+            })
+            .map_err(combine_err_to_py)?;
+        json_str_to_py(py, &json_str)
+    }
+
+    /// Assess whether asymptotic Wilks/Wald approximations are reliable for this model,
+    /// optionally running a small adaptive toy calibration check (`Wave 5 R&D`).
+    #[pyo3(signature = (toy_check_count = None, always_run_toy_check = false, seed = 42))]
+    fn asymptotic_validity<'py>(
+        &self,
+        py: Python<'py>,
+        toy_check_count: Option<usize>,
+        always_run_toy_check: bool,
+        seed: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let opts = AsymptoticValidityOptions {
+            toy_check_count,
+            always_run_toy_check,
+            toy_seed: seed,
+            ..AsymptoticValidityOptions::default()
+        };
+        let bm = &self.inner;
+        let json_str = py
+            .detach(move || -> Result<String, CombineError> {
+                let score = rust_api_asymptotic_validity(bm, &opts)?;
+                Ok(score.to_json().to_string())
+            })
+            .map_err(combine_err_to_py)?;
+        json_str_to_py(py, &json_str)
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "Model(path={:?}, bins={}, params={}, pois={:?})",
@@ -1641,6 +1707,56 @@ fn signal_grid<'py>(
     json_str_to_py(py, &json_str)
 }
 
+/// Compute exact `d(expected significance)/d(yield)` arrays for a datacard (`Wave 5 R&D`).
+#[pyfunction]
+#[pyo3(signature = (card_path, expect_signal = 1.0, mass = "120"))]
+fn expected_significance_gradient<'py>(
+    py: Python<'py>,
+    card_path: &str,
+    expect_signal: f64,
+    mass: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let path_owned = card_path.to_string();
+    let mass_owned = mass.to_string();
+    let json_str = py
+        .detach(move || -> Result<String, CombineError> {
+            let model = rust_load_binned(&path_owned, &mass_owned)?;
+            let sens = rust_api_expected_significance_gradient(&model, expect_signal)?;
+            Ok(sens.to_json().to_string())
+        })
+        .map_err(combine_err_to_py)?;
+    json_str_to_py(py, &json_str)
+}
+
+/// Assess asymptotic validity for a datacard (`Wave 5 R&D`).
+#[pyfunction]
+#[pyo3(signature = (card_path, toy_check_count = None, always_run_toy_check = false, seed = 42, mass = "120"))]
+fn asymptotic_validity<'py>(
+    py: Python<'py>,
+    card_path: &str,
+    toy_check_count: Option<usize>,
+    always_run_toy_check: bool,
+    seed: u64,
+    mass: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let path_owned = card_path.to_string();
+    let mass_owned = mass.to_string();
+    let opts = AsymptoticValidityOptions {
+        toy_check_count,
+        always_run_toy_check,
+        toy_seed: seed,
+        ..AsymptoticValidityOptions::default()
+    };
+    let json_str = py
+        .detach(move || -> Result<String, CombineError> {
+            let model = rust_load_binned(&path_owned, &mass_owned)?;
+            let score = rust_api_asymptotic_validity(&model, &opts)?;
+            Ok(score.to_json().to_string())
+        })
+        .map_err(combine_err_to_py)?;
+    json_str_to_py(py, &json_str)
+}
+
 /// Native PyO3 extension module `_hep_combine` re-exported by `hep_combine`.
 #[pymodule]
 fn _hep_combine(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -1656,6 +1772,8 @@ fn _hep_combine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(api_limits, m)?)?;
     m.add_function(wrap_pyfunction!(api_significance, m)?)?;
     m.add_function(wrap_pyfunction!(signal_grid, m)?)?;
+    m.add_function(wrap_pyfunction!(expected_significance_gradient, m)?)?;
+    m.add_function(wrap_pyfunction!(asymptotic_validity, m)?)?;
     m.add_function(wrap_pyfunction!(provenance_sha256, m)?)?;
     m.add_function(wrap_pyfunction!(auto_rebin, m)?)?;
     m.add_function(wrap_pyfunction!(apply_rebin_map, m)?)?;

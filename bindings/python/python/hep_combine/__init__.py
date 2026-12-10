@@ -20,9 +20,12 @@ from ._hep_combine import (
     api_limits,
     api_significance,
     apply_rebin_map,
+    asymptotic_validity,
     auto_rebin,
+    expected_significance_gradient,
     load_workspace,
     provenance_sha256,
+    signal_grid,
 )
 
 __all__ = [
@@ -37,7 +40,10 @@ __all__ = [
     "api_limits",
     "api_significance",
     "apply_rebin_map",
+    "asymptotic_validity",
     "auto_rebin",
+    "expected_significance_gradient",
     "load_workspace",
     "provenance_sha256",
+    "signal_grid",
 ]

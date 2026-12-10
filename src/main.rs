@@ -317,7 +317,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "impacts",
-        synopsis: "<card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC]\n                              [--poi P1[,P2,...]] [--approx profile|hesse|robust] [--r-min 0] [--expected [--expect-signal 1]] [--top 30]",
+        synopsis: "<card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC]\n                              [--poi P1[,P2,...]] [--approx profile|hesse|robust|linear-exact|linear-newton] [--r-min 0] [--expected [--expect-signal 1]] [--top 30]",
         options: &[
             ("--mass", true),
             ("--model", true),

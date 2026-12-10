@@ -3097,6 +3097,36 @@ pub fn signal_grid(
     Ok(res)
 }
 
+/// Compute exact implicit-differentiation gradients `dZ_0/d(yield)` and `dq_0/d(yield)` of the
+/// expected discovery significance on the Asimov dataset at `r = expect_signal` (`Wave 5 R&D`).
+pub fn expected_significance_gradient(
+    model: &BinnedModel,
+    expect_signal: f64,
+) -> CombineResult<crate::differentiable::ExpectedSignificanceSensitivity> {
+    crate::differentiable::expected_significance_gradient(model.inner(), expect_signal)
+        .map_err(CombineError::classify)
+}
+
+/// Compute exact implicit-differentiation gradients `dr_hat/d(n_obs)` and `dr_hat/d(rate)` of a
+/// fitted POI via a single adjoint solve with the exact Hessian (`Wave 5 R&D`).
+pub fn fit_poi_gradient(
+    model: &BinnedModel,
+    poi_name: Option<&str>,
+) -> CombineResult<crate::differentiable::FitSensitivity> {
+    crate::differentiable::fit_poi_gradient(model.inner(), poi_name).map_err(CombineError::classify)
+}
+
+/// Assess whether asymptotic Wilks/Wald formulas are reliable for `model` (checking sensitive-bin
+/// expected counts, Asimov quadratic deviation, active nuisance bounds, and optional adaptive toy
+/// calibration, `Wave 5 R&D`).
+pub fn assess_asymptotic_validity(
+    model: &BinnedModel,
+    opts: &crate::likelihood::AsymptoticValidityOptions,
+) -> CombineResult<crate::likelihood::AsymptoticValidityScore> {
+    crate::likelihood::assess_asymptotic_validity(model.inner(), opts)
+        .map_err(CombineError::classify)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
