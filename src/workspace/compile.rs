@@ -3354,10 +3354,33 @@ impl<'a> LowerCtx<'a> {
                             ds.num_entries
                         ));
                     }
+                    if let Some(ws) = &ds.weights {
+                        if ws.len() != ds.num_entries {
+                            return Err(format!(
+                                "dataset '{}' weights length ({}) != num_entries ({})",
+                                ds.name,
+                                ws.len(),
+                                ds.num_entries
+                            ));
+                        }
+                    }
                     let kept_rows: Vec<usize> = cat_col
                         .iter()
                         .enumerate()
-                        .filter_map(|(row, &val)| (val == state_idx).then_some(row))
+                        .filter_map(|(row, &val)| {
+                            if val != state_idx {
+                                return None;
+                            }
+                            // Drop exact zero-weight padded bins (e.g. `text2workspace.py`
+                            // `CombDataSetFactory` trailing bins beyond `setActiveBins(n)`)
+                            // so exact-zero inactive bin densities never trigger `0 * ln(0)`.
+                            if let Some(ws) = &ds.weights {
+                                if ws[row] == 0.0 {
+                                    return None;
+                                }
+                            }
+                            Some(row)
+                        })
                         .collect();
                     let ds_obs_set: HashSet<String> = ds.observables.iter().cloned().collect();
                     let mut used_obs = HashSet::new();
@@ -6026,10 +6049,15 @@ impl<'a> LowerCtx<'a> {
         if n_bins == 0 {
             return Err(format!("FastVerticalInterpHistPdf '{pdf_name}' has 0 bins"));
         }
+        let active_bins = self.graph.active_bins(pdf_name).unwrap_or(n_bins).min(n_bins);
         let widths: Vec<f64> = edges.windows(2).map(|w| w[1] - w[0]).collect();
 
         let mut bin_yields = Vec::with_capacity(n_bins);
         for b in 0..n_bins {
+            if b >= active_bins {
+                bin_yields.push(ParamRef::Const(0.0));
+                continue;
+            }
             let nom = nominal[b];
             let wb = widths[b];
             let mut terms = Vec::new();
@@ -6397,7 +6425,14 @@ impl<'a> LowerCtx<'a> {
             return Err(format!("RooParametricHist '{pdf_name}' has no bin parameters"));
         }
         let n_bins = pars.len();
-        let edges = if bin_edges.len() == n_bins + 1 {
+        let edges = if !bin_edges.is_empty() {
+            if bin_edges.len() != n_bins + 1 {
+                return Err(format!(
+                    "RooParametricHist '{pdf_name}': decoded bin_edges length ({}) != pars.len() + 1 ({})",
+                    bin_edges.len(),
+                    n_bins + 1
+                ));
+            }
             bin_edges.to_vec()
         } else if let Some(var) = self.vars.get(x) {
             let from_var = var
@@ -6539,7 +6574,15 @@ impl<'a> LowerCtx<'a> {
             if n_bins == 0 {
                 return Err(format!("CMSHistHorizontalMorph '{func_name}' has 0 bins"));
             }
-            let edges = if bin_edges.len() == n_bins + 1 {
+            let active_bins = self.graph.active_bins(func_name).unwrap_or(n_bins).min(n_bins);
+            let edges = if !bin_edges.is_empty() {
+                if bin_edges.len() != n_bins + 1 {
+                    return Err(format!(
+                        "CMSHistHorizontalMorph '{func_name}': decoded bin_edges length ({}) != template bin count + 1 ({})",
+                        bin_edges.len(),
+                        n_bins + 1
+                    ));
+                }
                 bin_edges.clone()
             } else {
                 let (lo, hi) = obs_ctx.obs_bounds[obs_idx];
@@ -6605,10 +6648,22 @@ impl<'a> LowerCtx<'a> {
                 bin_scales,
             });
             let densities: Vec<ParamRef> = (0..n_bins)
-                .map(|b| ParamRef::HorizontalMorph(Arc::clone(&tbl), b))
+                .map(|b| {
+                    if b < active_bins {
+                        ParamRef::HorizontalMorph(Arc::clone(&tbl), b)
+                    } else {
+                        ParamRef::Const(0.0)
+                    }
+                })
                 .collect();
             let errors: Vec<f64> = (0..n_bins)
-                .map(|b| bin_errors.get(b).copied().unwrap_or(0.0).max(0.0))
+                .map(|b| {
+                    if b < active_bins {
+                        bin_errors.get(b).copied().unwrap_or(0.0).max(0.0)
+                    } else {
+                        0.0
+                    }
+                })
                 .collect();
             return Ok(CmsHistFuncDensities {
                 obs_idx,
@@ -6616,6 +6671,7 @@ impl<'a> LowerCtx<'a> {
                 bin_widths: widths,
                 densities,
                 errors,
+                active_bins,
             });
         }
 
@@ -6639,7 +6695,15 @@ impl<'a> LowerCtx<'a> {
         if n_bins == 0 {
             return Err(format!("CMSHistFunc '{func_name}' has 0 bins"));
         }
-        let edges = if bin_edges.len() == n_bins + 1 {
+        let active_bins = self.graph.active_bins(func_name).unwrap_or(n_bins).min(n_bins);
+        let edges = if !bin_edges.is_empty() {
+            if bin_edges.len() != n_bins + 1 {
+                return Err(format!(
+                    "CMSHistFunc '{func_name}': decoded bin_edges length ({}) != nominal.len() + 1 ({})",
+                    bin_edges.len(),
+                    n_bins + 1
+                ));
+            }
             bin_edges.clone()
         } else {
             let (lo, hi) = obs_ctx.obs_bounds[obs_idx];
@@ -6676,9 +6740,10 @@ impl<'a> LowerCtx<'a> {
 
         let densities: Vec<ParamRef> = if *vtype == 1 && !theta_refs.is_empty() {
             // LogQuadLinear vertical morphing with integral conservation (CMSHistFunc::updateCache).
-            let nom_sum: f64 = nominal.iter().copied().sum();
-            let mut raw_exp_bins = Vec::with_capacity(n_bins);
-            for (b, &nom) in nominal.iter().enumerate() {
+            // Only active bins (`0..active_bins`) participate in normalization and CropUnderflows(1e-9).
+            let nom_sum: f64 = nominal.iter().take(active_bins).copied().sum();
+            let mut raw_exp_bins = Vec::with_capacity(active_bins);
+            for (b, &nom) in nominal.iter().take(active_bins).enumerate() {
                 if nom <= 0.0 {
                     raw_exp_bins.push(ParamRef::Const(0.0));
                     continue;
@@ -6743,11 +6808,16 @@ impl<'a> LowerCtx<'a> {
                 );
                 out.push(scaled.into_param_ref());
             }
+            out.resize(n_bins, ParamRef::Const(0.0));
             out
         } else {
-            // QuadLinear vertical morphing (default CMSHistFunc vtype == 0) + CropUnderflows(1e-9).
+            // QuadLinear vertical morphing (default CMSHistFunc vtype == 0) + CropUnderflows(1e-9, activebinsonly=true).
             let mut out = Vec::with_capacity(n_bins);
             for (b, &nom) in nominal.iter().enumerate() {
+                if b >= active_bins {
+                    out.push(ParamRef::Const(0.0));
+                    continue;
+                }
                 let mut terms = Vec::new();
                 for (k, theta) in theta_refs.iter().enumerate() {
                     let (dn, up) = &vmorph_templates[k];
@@ -6777,7 +6847,13 @@ impl<'a> LowerCtx<'a> {
         };
 
         let errors: Vec<f64> = (0..n_bins)
-            .map(|b| bin_errors.get(b).copied().unwrap_or(0.0).max(0.0))
+            .map(|b| {
+                if b < active_bins {
+                    bin_errors.get(b).copied().unwrap_or(0.0).max(0.0)
+                } else {
+                    0.0
+                }
+            })
             .collect();
         Ok(CmsHistFuncDensities {
             obs_idx,
@@ -6785,6 +6861,7 @@ impl<'a> LowerCtx<'a> {
             bin_widths: widths,
             densities,
             errors,
+            active_bins,
         })
     }
 
@@ -6817,6 +6894,7 @@ impl<'a> LowerCtx<'a> {
         let mut proc_errors: Vec<Vec<f64>> = Vec::with_capacity(funcs.len());
         let mut edges_opt: Option<Vec<f64>> = None;
         let mut widths_opt: Option<Vec<f64>> = None;
+        let mut active_bins_opt: Option<usize> = None;
 
         for fname in funcs {
             if matches!(
@@ -6828,6 +6906,7 @@ impl<'a> LowerCtx<'a> {
                     edges_opt = Some(d.bin_edges);
                     widths_opt = Some(d.bin_widths);
                 }
+                active_bins_opt = Some(active_bins_opt.map_or(d.active_bins, |cur| cur.max(d.active_bins)));
                 proc_densities.push(d.densities);
                 proc_errors.push(d.errors);
             } else if let Some(tpl) = self.lower_binned_func_template(fname, obs_ctx, visiting)? {
@@ -6843,6 +6922,7 @@ impl<'a> LowerCtx<'a> {
                     edges_opt = Some(tpl.bin_edges);
                     widths_opt = Some(w);
                 }
+                active_bins_opt = Some(active_bins_opt.map_or(n, |cur| cur.max(n)));
                 proc_densities.push(d);
                 proc_errors.push(vec![0.0; n]);
             } else {
@@ -6855,6 +6935,7 @@ impl<'a> LowerCtx<'a> {
         let edges = edges_opt.unwrap_or_default();
         let widths = widths_opt.unwrap_or_default();
         let n_bins = widths.len();
+        let active_bins = active_bins_opt.unwrap_or(n_bins).min(n_bins);
         if n_bins == 0 {
             return Err(format!(
                 "CMSHistErrorPropagator '{prop_name}': resolved 0 bins"
@@ -6883,6 +6964,10 @@ impl<'a> LowerCtx<'a> {
         let mut bin_yields = Vec::with_capacity(n_bins);
         let mut bp_cursor = 0usize;
         for (j, &w) in widths.iter().enumerate() {
+            if j >= active_bins {
+                bin_yields.push(ParamRef::Const(0.0));
+                continue;
+            }
             let bt_row = bintypes.get(j).map(Vec::as_slice).unwrap_or(&[]);
             let mut row_bps: Vec<Option<ParamRef>> = Vec::with_capacity(bt_row.len());
             for &code in bt_row {
@@ -7067,6 +7152,7 @@ impl<'a> LowerCtx<'a> {
         let widths = own.bin_widths;
         let own_densities = own.densities;
         let own_errors = own.errors;
+        let active_bins = own.active_bins;
         let n_bins = widths.len();
         if n_bins == 0 || own_densities.len() != n_bins || own_errors.len() != n_bins {
             return Err(format!(
@@ -7106,6 +7192,10 @@ impl<'a> LowerCtx<'a> {
         let mut bin_yields = Vec::with_capacity(n_bins);
         let mut bp_cursor = 0usize;
         for (j, &w) in widths.iter().enumerate() {
+            if j >= active_bins {
+                bin_yields.push(ParamRef::Const(0.0));
+                continue;
+            }
             let bt_row = bintypes.get(j).map(Vec::as_slice).unwrap_or(&[]);
             let mut row_bps: Vec<Option<ParamRef>> = Vec::with_capacity(bt_row.len());
             for &code in bt_row {
@@ -7254,16 +7344,24 @@ impl<'a> LowerCtx<'a> {
             return Err(format!("expected CMSHistSum at '{sum_name}'"));
         };
         let obs_idx = self.obs_idx_of(x, obs_ctx, sum_name)?;
-        let n_bins = bin_edges
-            .len()
-            .saturating_sub(1)
-            .max(storage.first().map(Vec::len).unwrap_or(0));
+        let n_bins = storage
+            .first()
+            .map(Vec::len)
+            .unwrap_or_else(|| bin_edges.len().saturating_sub(1));
         if n_bins == 0 || *n_procs == 0 {
             return Err(format!(
                 "CMSHistSum '{sum_name}' has 0 bins or 0 processes"
             ));
         }
-        let edges = if bin_edges.len() == n_bins + 1 {
+        let active_bins = self.graph.active_bins(sum_name).unwrap_or(n_bins).min(n_bins);
+        let edges = if !bin_edges.is_empty() {
+            if bin_edges.len() != n_bins + 1 {
+                return Err(format!(
+                    "CMSHistSum '{sum_name}': decoded bin_edges length ({}) != storage bin count + 1 ({})",
+                    bin_edges.len(),
+                    n_bins + 1
+                ));
+            }
             bin_edges.clone()
         } else {
             let (lo, hi) = obs_ctx.obs_bounds[obs_idx];
@@ -7320,9 +7418,9 @@ impl<'a> LowerCtx<'a> {
             }
 
             let dens_p: Vec<ParamRef> = if vt == 1 && !active_morphs.is_empty() {
-                let nom_sum: f64 = nom_vec.iter().copied().sum();
-                let mut raw_exp = Vec::with_capacity(n_bins);
-                for (b, &nom) in nom_vec.iter().enumerate() {
+                let nom_sum: f64 = nom_vec.iter().take(active_bins).copied().sum();
+                let mut raw_exp = Vec::with_capacity(active_bins);
+                for (b, &nom) in nom_vec.iter().take(active_bins).enumerate() {
                     if nom <= 0.0 {
                         raw_exp.push(ParamRef::Const(0.0));
                         continue;
@@ -7357,7 +7455,7 @@ impl<'a> LowerCtx<'a> {
                     terms: raw_exp.clone(),
                     min_val: 1e-300,
                 };
-                raw_exp
+                let mut out: Vec<ParamRef> = raw_exp
                     .into_iter()
                     .map(|rb| {
                         compose_expr(
@@ -7383,10 +7481,16 @@ impl<'a> LowerCtx<'a> {
                         )
                         .into_param_ref()
                     })
-                    .collect()
+                    .collect();
+                out.resize(n_bins, ParamRef::Const(0.0));
+                out
             } else {
                 let mut out = Vec::with_capacity(n_bins);
                 for (b, &nom) in nom_vec.iter().enumerate() {
+                    if b >= active_bins {
+                        out.push(ParamRef::Const(0.0));
+                        continue;
+                    }
                     let mut terms = Vec::new();
                     for &(m, sidx) in &active_morphs {
                         // storage[sidx] = sum, storage[sidx+1] = diff.
@@ -7397,13 +7501,13 @@ impl<'a> LowerCtx<'a> {
                         }
                     }
                     if terms.is_empty() {
-                        out.push(ParamRef::Const(nom.max(0.0)));
+                        out.push(ParamRef::Const(nom.max(1e-9)));
                     } else {
                         out.push(ParamRef::VerticalMorph(Box::new(VerticalMorphBin {
                             nominal: nom,
                             morphs: terms,
                             smooth_region: vs,
-                            floor: if nom > 0.0 { 1e-9 } else { 0.0 },
+                            floor: 1e-9,
                             scale: 1.0,
                         })));
                     }
@@ -7416,6 +7520,10 @@ impl<'a> LowerCtx<'a> {
         let mut bin_yields = Vec::with_capacity(n_bins);
         let mut bp_cursor = 0usize;
         for (j, &w) in widths.iter().enumerate() {
+            if j >= active_bins {
+                bin_yields.push(ParamRef::Const(0.0));
+                continue;
+            }
             let bt_row = bintypes.get(j).map(Vec::as_slice).unwrap_or(&[]);
             let mut row_bps: Vec<Option<ParamRef>> = Vec::with_capacity(bt_row.len());
             for &code in bt_row {
@@ -7496,13 +7604,11 @@ impl<'a> LowerCtx<'a> {
                     }
                 }
             }
-            let y_j = match terms.len() {
-                0 => ParamRef::Const(0.0),
-                1 => terms.remove(0),
-                _ => ParamRef::SumClamped {
-                    terms,
-                    min_val: 0.0,
-                },
+            let min_val = 1e-9 * w;
+            let y_j = if terms.is_empty() {
+                ParamRef::Const(min_val)
+            } else {
+                ParamRef::SumClamped { terms, min_val }
             };
             bin_yields.push(y_j);
         }
@@ -8165,6 +8271,7 @@ struct CmsHistFuncDensities {
     bin_widths: Vec<f64>,
     densities: Vec<ParamRef>,
     errors: Vec<f64>,
+    active_bins: usize,
 }
 
 struct BinnedFuncTemplate {
@@ -8437,6 +8544,21 @@ fn dataset_def_to_unbinned(ds: &RooDataSetDef) -> Result<UnbinnedDataset, String
                 ws.len(),
                 ds.num_entries
             ));
+        }
+        if ws.contains(&0.0) {
+            let kept: Vec<usize> = ws
+                .iter()
+                .enumerate()
+                .filter_map(|(r, &w)| (w != 0.0).then_some(r))
+                .collect();
+            let cols: Vec<Vec<f64>> = ds
+                .columns
+                .iter()
+                .map(|c| kept.iter().map(|&r| c[r]).collect())
+                .collect();
+            let sub_w: Vec<f64> = kept.iter().map(|&r| ws[r]).collect();
+            let out = UnbinnedDataset::from_columns(ds.observables.clone(), cols)?;
+            return out.with_weights(sub_w);
         }
     }
     let mut out = UnbinnedDataset::from_columns(ds.observables.clone(), ds.columns.clone())?;

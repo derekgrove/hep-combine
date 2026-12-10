@@ -4113,7 +4113,24 @@ impl VerticalInterpPdf {
                 self.pdf_floor
             ));
         }
+        if !matches!(self.quadratic_algo, -1 | 0 | 1 | 2 | 6 | 100 | 101 | 102) {
+            return Err(format!(
+                "VerticalInterpPdf: unsupported quadratic_algo {} (supported: -1, 0, 1, 2, 6, 100, 101, 102)",
+                self.quadratic_algo
+            ));
+        }
         Ok(())
+    }
+
+    /// Map Combine's `100+algo` (`_forceNumInt = true`) codes onto the base interpolation mode.
+    #[inline]
+    fn effective_algo(&self) -> i32 {
+        match self.quadratic_algo {
+            100 => 0,
+            101 => 1,
+            102 => 2,
+            other => other,
+        }
     }
 
     #[inline]
@@ -4163,7 +4180,11 @@ impl VerticalInterpPdf {
             return self.pdf_floor;
         }
 
-        if self.quadratic_algo < 0 {
+        let algo = self.effective_algo();
+        if algo == -1 {
+            // Exact CMS Combine v10.3.1 `VerticalInterpPdf::_quadraticAlgo == -1` (used by `shapeN`
+            // on `RooAbsPdf` shapes): multiplicative `f0 * prod_k (th > 0 ? fUp/f0 : f0/fDn)^|th|`
+            // with no smoothing region.
             if f0 <= 0.0 {
                 return self.pdf_floor;
             }
@@ -4186,39 +4207,65 @@ impl VerticalInterpPdf {
             };
             for (theta_ref, up_pdf, dn_pdf) in &self.morphs {
                 let th = theta_ref.eval_at(x, params);
-                let (h, d_th_h) =
-                    Self::smooth_step_and_deriv(th, self.quadratic_region, self.quadratic_algo);
-                if want_grad {
-                    gu.fill(0.0);
-                    gd.fill(0.0);
+                if !th.is_finite() {
+                    return self.pdf_floor;
                 }
-                let fu = up_pdf.eval_unnorm_and_grad(x, params, &mut gu);
-                let fd = dn_pdf.eval_unnorm_and_grad(x, params, &mut gd);
-                let hi = if fu > 0.0 { (fu / f0).ln() } else { 0.0 };
-                let lo = if fd > 0.0 { (fd / f0).ln() } else { 0.0 };
-                let diff = hi - lo;
-                let sum = hi + lo;
-                log_val += 0.5 * th * (diff + h * sum);
-                if want_grad {
-                    let w_u = 0.5 * th * (1.0 + h);
-                    let w_d = 0.5 * th * (h - 1.0);
-                    let d_th = 0.5 * (diff + d_th_h * sum);
-                    if d_th != 0.0 && d_th.is_finite() {
-                        theta_ref.accum_grad_at(x, params, d_th, &mut local_g);
+                if th > 0.0 {
+                    if want_grad {
+                        gu.fill(0.0);
                     }
-                    if fu > 0.0 && w_u != 0.0 {
-                        let s = w_u / fu;
+                    let fu = up_pdf.eval_unnorm_and_grad(x, params, &mut gu);
+                    if !fu.is_finite() || fu <= 0.0 {
+                        return self.pdf_floor;
+                    }
+                    let log_r = (fu / f0).ln();
+                    log_val += th * log_r;
+                    if want_grad {
+                        if log_r != 0.0 && log_r.is_finite() {
+                            theta_ref.accum_grad_at(x, params, log_r, &mut local_g);
+                        }
+                        let s = th / fu;
                         for i in 0..ng {
                             local_g[i] += s * gu[i];
                         }
-                        dlog_df0 -= w_u / f0;
+                        dlog_df0 -= th / f0;
                     }
-                    if fd > 0.0 && w_d != 0.0 {
-                        let s = w_d / fd;
-                        for i in 0..ng {
-                            local_g[i] += s * gd[i];
+                } else if th < 0.0 {
+                    if want_grad {
+                        gd.fill(0.0);
+                    }
+                    let fd = dn_pdf.eval_unnorm_and_grad(x, params, &mut gd);
+                    if fd.is_finite() && fd > 0.0 {
+                        // (f0 / fd)^|th| = (f0 / fd)^(-th) = (fd / f0)^th
+                        let log_r = (fd / f0).ln();
+                        log_val += th * log_r;
+                        if want_grad {
+                            if log_r != 0.0 && log_r.is_finite() {
+                                theta_ref.accum_grad_at(x, params, log_r, &mut local_g);
+                            }
+                            let s = th / fd;
+                            for i in 0..ng {
+                                local_g[i] += s * gd[i];
+                            }
+                            dlog_df0 -= th / f0;
                         }
-                        dlog_df0 -= w_d / f0;
+                    }
+                } else if want_grad {
+                    let fu = up_pdf.eval_unnorm_and_grad(x, params, &mut []);
+                    let fd = dn_pdf.eval_unnorm_and_grad(x, params, &mut []);
+                    let hi = if fu.is_finite() && fu > 0.0 {
+                        (fu / f0).ln()
+                    } else {
+                        0.0
+                    };
+                    let lo = if fd.is_finite() && fd > 0.0 {
+                        (fd / f0).ln()
+                    } else {
+                        0.0
+                    };
+                    let d_th = 0.5 * (hi + lo);
+                    if d_th != 0.0 && d_th.is_finite() {
+                        theta_ref.accum_grad_at(x, params, d_th, &mut local_g);
                     }
                 }
             }
@@ -4253,30 +4300,83 @@ impl VerticalInterpPdf {
             };
             for (theta_ref, up_pdf, dn_pdf) in &self.morphs {
                 let th = theta_ref.eval_at(x, params);
-                let (h, d_th_h) =
-                    Self::smooth_step_and_deriv(th, self.quadratic_region, self.quadratic_algo);
                 if want_grad {
                     gu.fill(0.0);
                     gd.fill(0.0);
                 }
                 let fu = up_pdf.eval_unnorm_and_grad(x, params, &mut gu);
                 let fd = dn_pdf.eval_unnorm_and_grad(x, params, &mut gd);
-                let hi = fu - f0;
-                let lo = fd - f0;
-                let diff = hi - lo;
-                let sum = hi + lo;
-                val += 0.5 * th * (diff + h * sum);
-                if want_grad {
-                    let w_u = 0.5 * th * (1.0 + h);
-                    let w_d = 0.5 * th * (h - 1.0);
-                    let d_th = 0.5 * (diff + d_th_h * sum);
-                    if d_th != 0.0 && d_th.is_finite() {
-                        theta_ref.accum_grad_at(x, params, d_th, &mut local_g);
+                if algo == 1 {
+                    // Exact CMS Combine v10.3.1 `VerticalInterpPdf::_quadraticAlgo == 1`:
+                    // for |th| < R, c_up = (R + th)^2 / (4 R), c_dn = (R - th)^2 / (4 R),
+                    // c_cen = -c_up - c_dn; outside |th| >= R, linear extrapolation.
+                    let r = self.quadratic_region;
+                    if r > 0.0 && th.abs() < r {
+                        let rp = r + th;
+                        let rm = r - th;
+                        let c_up = (rp * rp) / (4.0 * r);
+                        let c_dn = (rm * rm) / (4.0 * r);
+                        let c_cen = -c_up - c_dn;
+                        val += c_up * fu + c_dn * fd + c_cen * f0;
+                        if want_grad {
+                            let d_th = (rp * (fu - f0) - rm * (fd - f0)) / (2.0 * r);
+                            if d_th != 0.0 && d_th.is_finite() {
+                                theta_ref.accum_grad_at(x, params, d_th, &mut local_g);
+                            }
+                            for i in 0..ng {
+                                local_g[i] += c_up * gu[i] + c_dn * gd[i];
+                            }
+                            df_df0 += c_cen;
+                        }
+                    } else if th > 0.0 {
+                        val += th * (fu - f0);
+                        if want_grad {
+                            let d_th = fu - f0;
+                            if d_th != 0.0 && d_th.is_finite() {
+                                theta_ref.accum_grad_at(x, params, d_th, &mut local_g);
+                            }
+                            for i in 0..ng {
+                                local_g[i] += th * gu[i];
+                            }
+                            df_df0 -= th;
+                        }
+                    } else if th < 0.0 {
+                        val += th * (f0 - fd);
+                        if want_grad {
+                            let d_th = f0 - fd;
+                            if d_th != 0.0 && d_th.is_finite() {
+                                theta_ref.accum_grad_at(x, params, d_th, &mut local_g);
+                            }
+                            for i in 0..ng {
+                                local_g[i] -= th * gd[i];
+                            }
+                            df_df0 += th;
+                        }
+                    } else if want_grad {
+                        let d_th = 0.5 * (fu - fd);
+                        if d_th != 0.0 && d_th.is_finite() {
+                            theta_ref.accum_grad_at(x, params, d_th, &mut local_g);
+                        }
                     }
-                    for i in 0..ng {
-                        local_g[i] += w_u * gu[i] + w_d * gd[i];
+                } else {
+                    let (h, d_th_h) = Self::smooth_step_and_deriv(th, self.quadratic_region, algo);
+                    let hi = fu - f0;
+                    let lo = fd - f0;
+                    let diff = hi - lo;
+                    let sum = hi + lo;
+                    val += 0.5 * th * (diff + h * sum);
+                    if want_grad {
+                        let w_u = 0.5 * th * (1.0 + h);
+                        let w_d = 0.5 * th * (h - 1.0);
+                        let d_th = 0.5 * (diff + d_th_h * sum);
+                        if d_th != 0.0 && d_th.is_finite() {
+                            theta_ref.accum_grad_at(x, params, d_th, &mut local_g);
+                        }
+                        for i in 0..ng {
+                            local_g[i] += w_u * gu[i] + w_d * gd[i];
+                        }
+                        df_df0 -= w_u + w_d;
                     }
-                    df_df0 -= w_u + w_d;
                 }
             }
             if val > self.pdf_floor && val.is_finite() {

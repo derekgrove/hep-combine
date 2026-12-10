@@ -16,7 +16,7 @@
 //!    `FloatingHiggsWidth:floatingHiggsWidth`, `TrilinearCouplingModels:trilinearHiggskVkF`, `HHModel`)
 //! 7. BSM Higgs (`twoHiggs`/`twohdm`, `HiggsPlusBSM`/`bsm_higgs`, `twoHiggsUnconstrained`, `singletMixing`)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use nalgebra::DMatrix;
@@ -75,8 +75,15 @@ pub fn apply_builtin(
                 || short.eq_ignore_ascii_case("rwzhiggs");
             apply_rwzrz(model, &spec.options, single_poi_default)
         }
-        "stage0" | "stxs_stage0" | "stagezero" => apply_stxs_stage0(model, &spec.options, None),
+        "stage0" | "stxs_stage0" | "stagezero" => {
+            apply_stxs_stage0(model, &spec.options, Some("WW"))
+        }
         "stage0zz" | "stxs_stage0zz" => apply_stxs_stage0(model, &spec.options, Some("ZZ")),
+        "stage0perproc"
+        | "stage0_per_proc"
+        | "stage0signalstrengths"
+        | "stage0_signal_strengths"
+        | "stxs_stage0_mu" => apply_stxs_stage0(model, &spec.options, None),
         "stage1_2" | "stage12" | "stxs_stage1_2" | "stage1_2_fine" => {
             let fine = short.eq_ignore_ascii_case("stage1_2_fine");
             apply_stxs_stage1_2(model, &spec.options, fine)
@@ -3120,9 +3127,10 @@ fn apply_kappas(
     let resolved = variant == KappaVariant::C5;
     let mut add_inv = matches!(variant, KappaVariant::C7Inv | KappaVariant::C7Undet);
     let mut add_undet = variant == KappaVariant::C7Undet;
-    // Explicit `dohmm=0|1` only (default `false` so models without H->mumu do not get an
-    // unconstrained flat `kappa_mu` direction; Combine's LHCHCGModels defaults `promote_hmm=True`).
-    let mut do_hmm = false;
+    // Match Combine's `LHCHCGModels.py:51` (`self.promote_hmm = True`) when the card contains
+    // an H->mumu signal process (auto-detected via exact decay parsing, matching `L1`), while
+    // avoiding an unconstrained flat `kappa_mu` direction on cards with no H->mumu signal.
+    let mut do_hmm_opt: Option<bool> = None;
     let mut do_hzg = false;
     let mut add_kc = false;
     let mut mass = default_mass.unwrap_or(125.0);
@@ -3136,14 +3144,14 @@ fn apply_kappas(
             verbose = true;
         } else if let Some(res) = parse_bru_option(po) {
             bru_opt = Some(res.map_err(|e| format!("c5/c7: {e}"))?);
-        } else if po == "dohmm=1" || po == "dohmm" {
-            do_hmm = true;
-        } else if po == "dohmm=0" {
-            do_hmm = false;
-        } else if po == "dohzg=1" || po == "dohzg" {
+        } else if po == "dohmm" {
+            do_hmm_opt = Some(true);
+        } else if let Some(v) = po.strip_prefix("dohmm=") {
+            do_hmm_opt = Some(parse_bool_val(po, v).map_err(|e| format!("c5/c7: {e}"))?);
+        } else if po == "dohzg" {
             do_hzg = true;
-        } else if po == "dohzg=0" {
-            do_hzg = false;
+        } else if let Some(v) = po.strip_prefix("dohzg=") {
+            do_hzg = parse_bool_val(po, v).map_err(|e| format!("c5/c7: {e}"))?;
         } else if po == "addInvisible=1" || po == "doBSM=1" {
             add_inv = true;
         } else if po == "addInvisible=0" {
@@ -3205,12 +3213,16 @@ fn apply_kappas(
         pois.push(idx);
     }
 
+    let has_hmm_signal = detect_signal_decays(model)?.iter().any(|d| d == "hmm");
+    let do_hmm = do_hmm_opt.unwrap_or(has_hmm_signal);
+
     let kmu_sym = if do_hmm {
-        let (idx, added) = ensure_parameter(model, "kappa_mu", 1.0, (0.0, 5.0), false, true)?;
+        let (_idx, added) = ensure_parameter(model, "kappa_mu", 1.0, (0.0, 5.0), false, true)?;
         if added {
             added_params.push("kappa_mu".into());
         }
-        pois.push(idx);
+        // Match Combine's `LHCHCGModels.py:455,467-481`: `kappa_mu` floats in [0, 5] as a
+        // nuisance parameter and is not forced into the POI set.
         "kappa_mu"
     } else {
         "kappa_tau"
@@ -5203,14 +5215,14 @@ fn apply_lambdas_l1(
             verbose = true;
         } else if let Some(res) = parse_bru_option(po) {
             bru_opt = Some(res.map_err(|e| format!("L1: {e}"))?);
-        } else if po == "dohmm=1" || po == "dohmm" {
+        } else if po == "dohmm" {
             do_hmm_opt = Some(true);
-        } else if po == "dohmm=0" {
-            do_hmm_opt = Some(false);
-        } else if po == "dohzg=1" || po == "dohzg" {
+        } else if let Some(v) = po.strip_prefix("dohmm=") {
+            do_hmm_opt = Some(parse_bool_val(po, v).map_err(|e| format!("L1: {e}"))?);
+        } else if po == "dohzg" {
             do_hzg = true;
-        } else if po == "dohzg=0" {
-            do_hzg = false;
+        } else if let Some(v) = po.strip_prefix("dohzg=") {
+            do_hzg = parse_bool_val(po, v).map_err(|e| format!("L1: {e}"))?;
         } else if let Some(v) = po.strip_prefix("mass=") {
             mass = parse_f64_or_inf(v)?;
         } else if let Some(v) = po.strip_prefix("energy=") {
@@ -6622,38 +6634,32 @@ fn classify_stage0_mode(
     }
 }
 
+/// Exact Combine `STXSModels.py:6-18` `ALL_STXS_PROCS["Stage0"]` `fnmatch` mapping:
+/// - `ggH*`, `bbH*` -> `ggH`
+/// - `qqH*` -> `qqH`
+/// - `ttH*`, `tH[Wq]*` -> `ttH`
+/// - `ggZH_lep*`, `ZH_lep*` -> `QQ2HLL`
+/// - `WH_lep*` -> `QQ2HLNU`
+/// - `[VWZ]H_had*` -> `VH2HQQ`
 fn classify_stage0_combine_group(stripped: &str) -> Option<&'static str> {
     if stripped.starts_with("ggH") || stripped.starts_with("bbH") {
         Some("ggH")
     } else if stripped.starts_with("qqH") {
         Some("qqH")
     } else if stripped.starts_with("ttH")
-        || stripped.starts_with("tHq")
         || stripped.starts_with("tHW")
-        || stripped == "tH"
-        || stripped.starts_with("tH_")
+        || stripped.starts_with("tHq")
     {
         Some("ttH")
-    } else if stripped.starts_with("WH_had")
+    } else if stripped.starts_with("ggZH_lep") || stripped.starts_with("ZH_lep") {
+        Some("QQ2HLL")
+    } else if stripped.starts_with("WH_lep") {
+        Some("QQ2HLNU")
+    } else if stripped.starts_with("VH_had")
+        || stripped.starts_with("WH_had")
         || stripped.starts_with("ZH_had")
-        || stripped.starts_with("VH_had")
-        || stripped.starts_with("ggZH_had")
-        || stripped == "VH"
-        || stripped.starts_with("VH_")
     {
         Some("VH2HQQ")
-    } else if stripped.starts_with("ggZH_lep")
-        || stripped.starts_with("ZH_lep")
-        || stripped.starts_with("ZH")
-        || stripped.starts_with("ggZH")
-    {
-        Some("QQ2HLL")
-    } else if stripped.starts_with("WH_lep")
-        || stripped.starts_with("WH")
-        || stripped.starts_with("WPlusH")
-        || stripped.starts_with("WMinusH")
-    {
-        Some("QQ2HLNU")
     } else {
         None
     }
@@ -6676,7 +6682,7 @@ fn apply_stxs_stage0(
     let mut split_vh = false;
     let mut merge_bbh = false;
     let mut merge_th = false;
-    let mut float_fwd = false;
+    let mut float_fwd_opt: Option<bool> = None;
     let mut default_range = (0.0, 10.0);
     let mut per_mode_range: HashMap<String, (f64, f64)> = HashMap::new();
     let mut mh_range: Option<(f64, f64)> = None;
@@ -6717,9 +6723,9 @@ fn apply_stxs_stage0(
         } else if let Some(v) = po.strip_prefix("mergetH=") {
             merge_th = parse_bool_val(po, v)?;
         } else if po == "floatFwd" {
-            float_fwd = true;
+            float_fwd_opt = Some(true);
         } else if let Some(v) = po.strip_prefix("floatFwd=") {
-            float_fwd = parse_bool_val(po, v)?;
+            float_fwd_opt = Some(parse_bool_val(po, v)?);
         } else if let Some(v) = po.strip_prefix("rRange=") {
             default_range = parse_range_pair(v)?;
         } else if let Some(v) = po.strip_prefix("higgsMassRange=") {
@@ -6735,8 +6741,10 @@ fn apply_stxs_stage0(
         }
     }
 
-    // Mode B: Combine `STXSModels.py:StageZero` XS*BR_denom & BR_D/BR_denom ratio parameterization
+    // Mode B (Combine `STXSModels.py:StageZero` default for `stage0` / `stage0ZZ`):
+    // XS*BR_denom & BR_D/BR_denom ratio parameterization using exact `ALL_STXS_PROCS["Stage0"]`.
     if let Some(denom) = denom_opt {
+        let float_fwd = float_fwd_opt.unwrap_or(true);
         let mut pois: Vec<usize> = Vec::new();
         let mut poi_map: HashMap<String, usize> = HashMap::new();
         let helpers = HashMap::new();
@@ -6840,8 +6848,9 @@ fn apply_stxs_stage0(
         });
     }
 
-    // Mode A (default): standard CMS Stage-0 signal-strength POIs
-    // (`r_ggH`, `r_qqH`, `r_VH` [or `r_WH`/`r_ZH`/`r_ggZH`], `r_ttH`, `r_bbH`, `r_tH`)
+    // Mode A (`STXSModels:stage0PerProc` / `stage0SignalStrengths`): per-production-mode
+    // signal-strength POIs (`r_ggH`, `r_qqH`, `r_VH` [or `r_WH`/`r_ZH`/`r_ggZH`], `r_ttH`, `r_bbH`, `r_tH`).
+    let float_fwd = float_fwd_opt.unwrap_or(false);
     let canonical_order = ["ggH", "qqH", "VH", "WH", "ZH", "ggZH", "ttH", "bbH", "tH"];
     let mut cell_modes: Vec<Option<String>> = vec![None; model.cells.len()];
     let mut detected_modes: Vec<String> = Vec::new();
@@ -6954,7 +6963,7 @@ fn apply_stxs_stage0(
 
     let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
     Ok(PhysicsModelSummary {
-        model_name: "STXSModels:stage0".into(),
+        model_name: "STXSModels:stage0PerProc".into(),
         pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
         added_params,
         scaled_cells,
@@ -8303,6 +8312,76 @@ fn classify_hh_process(
     Ok(None)
 }
 
+/// Extract the normalized final-state / tag suffix of an HH process name after removing the
+/// production prefix (`ggHH`/`qqHH`/...) and benchmark coupling tokens (`kl_<v>`, `kt_<v>`,
+/// `CV_<v>`, `C2V_<v>`) or diagram tags. Ensures channels or final states with distinct benchmark
+/// bases are solved independently (`REV-15`).
+fn hh_final_state_suffix(proc_name: &str, is_explicit: bool) -> String {
+    let tokens: Vec<&str> = proc_name.split('_').collect();
+    if is_explicit {
+        if let Some(&last) = tokens.last() {
+            let l = last.to_ascii_lowercase();
+            if tokens.len() > 1 && l.starts_with('h') && l.len() >= 4 {
+                return l;
+            }
+        }
+        return String::new();
+    }
+    let mut idx = 0usize;
+    if let Some(&first) = tokens.first() {
+        let fl = first.to_ascii_lowercase();
+        if fl == "gghh" || fl == "qqhh" || fl == "vbfhh" {
+            idx = 1;
+        } else if (fl == "ggf" || fl == "vbf")
+            && tokens
+                .get(1)
+                .is_some_and(|s| s.eq_ignore_ascii_case("hh"))
+        {
+            idx = 2;
+        }
+    }
+    let mut tail = Vec::new();
+    while idx < tokens.len() {
+        let lower = tokens[idx].to_ascii_lowercase();
+        if matches!(lower.as_str(), "kl" | "kt" | "cv" | "c2v")
+            && idx + 1 < tokens.len()
+            && parse_hh_num_token(tokens[idx + 1]).is_ok()
+        {
+            idx += 2;
+            continue;
+        }
+        if matches!(
+            lower.as_str(),
+            "box"
+                | "tri"
+                | "triangle"
+                | "int"
+                | "interference"
+                | "cv4"
+                | "c2v2"
+                | "cv2kl2"
+                | "cv2c2v"
+                | "cv3kl"
+                | "cvc2vkl"
+        ) {
+            idx += 1;
+            continue;
+        }
+        tail.push(lower);
+        idx += 1;
+    }
+    tail.join("_")
+}
+
+/// Format a human-readable `(channel, final_state)` group label for `HHModel` diagnostics.
+fn hh_group_label(mode: &str, ch: &str, fs: &str) -> String {
+    if fs.is_empty() {
+        format!("{mode} [{ch}]")
+    } else {
+        format!("{mode} [{ch}/{fs}]")
+    }
+}
+
 /// Compute the Moore-Penrose pseudoinverse `M^+` (size `k x n`) of an `n x k` design matrix `M`
 /// (`n >= k`) with strict full-column-rank conditioning check.
 fn invert_hh_design_matrix(
@@ -8450,51 +8529,74 @@ fn apply_hh_model(model: &mut Model, options: &[String]) -> Result<PhysicsModelS
         }
     }
 
-    // 1. Classify all cells and deduplicate unique ggF / VBF sample points across channels/decays
+    // 1. Classify all cells and build benchmark bases PER `(channel, final_state)` group (`REV-15`).
+    //    Each group must carry its own complete linearly independent ggF (>= 3) or VBF (>= 6) basis
+    //    so heterogeneous channels never silently drop terms from a shared global pseudoinverse.
+    type GgfGroupAccum = (Vec<(f64, f64)>, HashMap<(u64, u64), usize>);
+    type VbfGroupAccum = (Vec<(f64, f64, f64)>, HashMap<(u64, u64, u64), usize>);
+
     let n_cells = model.cells.len();
     let mut cell_kinds: Vec<Option<HhCellKind>> = vec![None; n_cells];
-    let mut ggf_unique: Vec<(f64, f64)> = Vec::new();
-    let mut ggf_key_to_col: HashMap<(u64, u64), usize> = HashMap::new();
-    let mut vbf_unique: Vec<(f64, f64, f64)> = Vec::new();
-    let mut vbf_key_to_col: HashMap<(u64, u64, u64), usize> = HashMap::new();
+    let mut cell_groups: Vec<Option<(String, String)>> = vec![None; n_cells];
+    let mut ggf_groups: BTreeMap<(String, String), GgfGroupAccum> = BTreeMap::new();
+    let mut vbf_groups: BTreeMap<(String, String), VbfGroupAccum> = BTreeMap::new();
+    let mut ggf_diag_groups: HashSet<(String, String)> = HashSet::new();
+    let mut vbf_diag_groups: HashSet<(String, String)> = HashSet::new();
     let mut has_ggf = false;
     let mut has_vbf = false;
 
-    for (i, slot) in cell_kinds.iter_mut().enumerate() {
-        let proc_name = &model.cells[i].1;
-        let kind_opt = classify_hh_process(proc_name, &ggf_explicit, &vbf_explicit)?;
+    for i in 0..n_cells {
+        let ch = model.channel_of[model.cell_bin[i]].clone();
+        let proc_name = model.cells[i].1.clone();
+        let kind_opt = classify_hh_process(&proc_name, &ggf_explicit, &vbf_explicit)?;
         if let Some(kind) = kind_opt {
-            *slot = Some(kind);
+            let is_explicit =
+                ggf_explicit.contains_key(&proc_name) || vbf_explicit.contains_key(&proc_name);
+            let fs = hh_final_state_suffix(&proc_name, is_explicit);
+            let gkey = (ch.clone(), fs);
+            cell_kinds[i] = Some(kind);
+            cell_groups[i] = Some(gkey.clone());
             match kind {
                 HhCellKind::GgfSample { kl, kt } => {
                     has_ggf = true;
+                    let (pts, key_to_col) = ggf_groups.entry(gkey.clone()).or_default();
                     let key = (f64_key(kl), f64_key(kt));
-                    if let std::collections::hash_map::Entry::Vacant(e) = ggf_key_to_col.entry(key)
-                    {
-                        let col = ggf_unique.len();
+                    if let std::collections::hash_map::Entry::Vacant(e) = key_to_col.entry(key) {
+                        let col = pts.len();
                         e.insert(col);
-                        ggf_unique.push((kl, kt));
+                        pts.push((kl, kt));
+                    } else {
+                        return Err(format!(
+                            "HHModel ({}): duplicate ggF benchmark coupling point (kl={kl}, kt={kt}) at process '{proc_name}'",
+                            hh_group_label("ggF", &gkey.0, &gkey.1)
+                        ));
                     }
                 }
                 HhCellKind::GgfDiagram(_) => {
                     has_ggf = true;
+                    ggf_diag_groups.insert(gkey);
                 }
                 HhCellKind::VbfSample { cv, c2v, kl } => {
                     has_vbf = true;
+                    let (pts, key_to_col) = vbf_groups.entry(gkey.clone()).or_default();
                     let key = (f64_key(cv), f64_key(c2v), f64_key(kl));
-                    if let std::collections::hash_map::Entry::Vacant(e) = vbf_key_to_col.entry(key)
-                    {
-                        let col = vbf_unique.len();
+                    if let std::collections::hash_map::Entry::Vacant(e) = key_to_col.entry(key) {
+                        let col = pts.len();
                         e.insert(col);
-                        vbf_unique.push((cv, c2v, kl));
+                        pts.push((cv, c2v, kl));
+                    } else {
+                        return Err(format!(
+                            "HHModel ({}): duplicate VBF benchmark coupling point (CV={cv}, C2V={c2v}, kl={kl}) at process '{proc_name}'",
+                            hh_group_label("VBF", &gkey.0, &gkey.1)
+                        ));
                     }
                 }
                 HhCellKind::VbfDiagram(_) => {
                     has_vbf = true;
+                    vbf_diag_groups.insert(gkey);
                 }
             }
         } else if model.is_signal[i] {
-            let ch = &model.channel_of[model.cell_bin[i]];
             return Err(format!(
                 "HHModel: signal process '{proc_name}' in {ch} does not match ggHH/qqHH benchmark \
                  or diagram naming (expected e.g. 'ggHH_kl_1_kt_1', 'qqHH_CV_1_C2V_1_kl_1', \
@@ -8507,19 +8609,43 @@ fn apply_hh_model(model: &mut Model, options: &[String]) -> Result<PhysicsModelS
         return Err("HHModel: no ggHH or qqHH signal processes matched in datacard".into());
     }
 
-    // 2. Invert ggF (3-term) and VBF (6-term) design matrices via SVD pseudoinverse
-    let ggf_pinv = if !ggf_unique.is_empty() {
-        let rows: Vec<Vec<f64>> = ggf_unique
+    // Reject mixing benchmark samples with diagram templates inside the same (channel, final_state).
+    for gkey in ggf_groups.keys() {
+        if ggf_diag_groups.contains(gkey) {
+            return Err(format!(
+                "HHModel ({}): cannot mix ggF benchmark samples with ggHH_box/tri/int diagram templates in the same channel/final-state",
+                hh_group_label("ggF", &gkey.0, &gkey.1)
+            ));
+        }
+    }
+    for gkey in vbf_groups.keys() {
+        if vbf_diag_groups.contains(gkey) {
+            return Err(format!(
+                "HHModel ({}): cannot mix VBF benchmark samples with qqHH diagram templates in the same channel/final-state",
+                hh_group_label("VBF", &gkey.0, &gkey.1)
+            ));
+        }
+    }
+
+    // 2. Invert ggF (3-term) and VBF (6-term) design matrices per `(channel, final_state)` group.
+    type HhGroupKey = (String, String);
+    type HhGgfSolved = (usize, DMatrix<f64>, HashMap<(u64, u64), usize>);
+    type HhVbfSolved = (usize, DMatrix<f64>, HashMap<(u64, u64, u64), usize>);
+
+    let mut ggf_solved: HashMap<HhGroupKey, HhGgfSolved> = HashMap::with_capacity(ggf_groups.len());
+    for (gid, (gkey, (pts, key_to_col))) in ggf_groups.into_iter().enumerate() {
+        let rows: Vec<Vec<f64>> = pts
             .iter()
             .map(|&(kl, kt)| vec![kt.powi(4), kt.powi(2) * kl.powi(2), kt.powi(3) * kl])
             .collect();
-        Some(invert_hh_design_matrix(&rows, 3, "ggF")?)
-    } else {
-        None
-    };
+        let label = hh_group_label("ggF", &gkey.0, &gkey.1);
+        let pinv = invert_hh_design_matrix(&rows, 3, &label)?;
+        ggf_solved.insert(gkey, (gid, pinv, key_to_col));
+    }
 
-    let vbf_pinv = if !vbf_unique.is_empty() {
-        let rows: Vec<Vec<f64>> = vbf_unique
+    let mut vbf_solved: HashMap<HhGroupKey, HhVbfSolved> = HashMap::with_capacity(vbf_groups.len());
+    for (gid, (gkey, (pts, key_to_col))) in vbf_groups.into_iter().enumerate() {
+        let rows: Vec<Vec<f64>> = pts
             .iter()
             .map(|&(cv, c2v, kl)| {
                 vec![
@@ -8532,10 +8658,10 @@ fn apply_hh_model(model: &mut Model, options: &[String]) -> Result<PhysicsModelS
                 ]
             })
             .collect();
-        Some(invert_hh_design_matrix(&rows, 6, "VBF")?)
-    } else {
-        None
-    };
+        let label = hh_group_label("VBF", &gkey.0, &gkey.1);
+        let pinv = invert_hh_design_matrix(&rows, 6, &label)?;
+        vbf_solved.insert(gkey, (gid, pinv, key_to_col));
+    }
 
     // 3. Register parameters and determine POIs / constants
     let default_poi_names: Vec<&str> = match (has_ggf, has_vbf) {
@@ -8629,22 +8755,27 @@ fn apply_hh_model(model: &mut Model, options: &[String]) -> Result<PhysicsModelS
     let ggf_pref = if do_split_r { "(r * r_gghh)" } else { "r" };
     let vbf_pref = if do_split_r { "(r * r_qqhh)" } else { "r" };
 
-    for (i, kind_opt) in cell_kinds.into_iter().enumerate() {
+    for (i, (kind_opt, group_opt)) in cell_kinds.into_iter().zip(cell_groups).enumerate() {
         let Some(kind) = kind_opt else {
             model.cell_yield_scale[i] = YieldScale::One;
             continue;
         };
         let (label_tag, formula) = match kind {
             HhCellKind::GgfSample { kl, kt } => {
-                let pinv = ggf_pinv.as_ref().ok_or_else(|| {
-                    "HHModel: internal error: missing ggF pseudoinverse".to_string()
+                let gkey = group_opt.as_ref().ok_or_else(|| {
+                    "HHModel: internal error: missing ggF cell group".to_string()
                 })?;
-                let col = ggf_key_to_col[&(f64_key(kl), f64_key(kt))];
+                let (gid, pinv, key_to_col) = ggf_solved.get(gkey).ok_or_else(|| {
+                    "HHModel: internal error: missing ggF pseudoinverse for group".to_string()
+                })?;
+                let &col = key_to_col.get(&(f64_key(kl), f64_key(kt))).ok_or_else(|| {
+                    "HHModel: internal error: missing ggF benchmark column".to_string()
+                })?;
                 let a0 = pinv[(0, col)];
                 let a1 = pinv[(1, col)];
                 let a2 = pinv[(2, col)];
                 (
-                    format!("ggHH_s{col}"),
+                    format!("ggHH_g{gid}_s{col}"),
                     format!(
                         "{ggf_pref} * (({a0:.15e})*kt^4 + ({a1:.15e})*kt^2*kl^2 + ({a2:.15e})*kt^3*kl)"
                     ),
@@ -8659,10 +8790,17 @@ fn apply_hh_model(model: &mut Model, options: &[String]) -> Result<PhysicsModelS
                 (format!("ggHH_{diag}"), expr)
             }
             HhCellKind::VbfSample { cv, c2v, kl } => {
-                let pinv = vbf_pinv.as_ref().ok_or_else(|| {
-                    "HHModel: internal error: missing VBF pseudoinverse".to_string()
+                let gkey = group_opt.as_ref().ok_or_else(|| {
+                    "HHModel: internal error: missing VBF cell group".to_string()
                 })?;
-                let col = vbf_key_to_col[&(f64_key(cv), f64_key(c2v), f64_key(kl))];
+                let (gid, pinv, key_to_col) = vbf_solved.get(gkey).ok_or_else(|| {
+                    "HHModel: internal error: missing VBF pseudoinverse for group".to_string()
+                })?;
+                let &col = key_to_col
+                    .get(&(f64_key(cv), f64_key(c2v), f64_key(kl)))
+                    .ok_or_else(|| {
+                        "HHModel: internal error: missing VBF benchmark column".to_string()
+                    })?;
                 let a0 = pinv[(0, col)];
                 let a1 = pinv[(1, col)];
                 let a2 = pinv[(2, col)];
@@ -8670,7 +8808,7 @@ fn apply_hh_model(model: &mut Model, options: &[String]) -> Result<PhysicsModelS
                 let a4 = pinv[(4, col)];
                 let a5 = pinv[(5, col)];
                 (
-                    format!("qqHH_s{col}"),
+                    format!("qqHH_g{gid}_s{col}"),
                     format!(
                         "{vbf_pref} * (({a0:.15e})*CV^4 + ({a1:.15e})*C2V^2 + ({a2:.15e})*CV^2*kl^2 \
                          + ({a3:.15e})*CV^2*C2V + ({a4:.15e})*CV^3*kl + ({a5:.15e})*CV*C2V*kl)"

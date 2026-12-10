@@ -767,6 +767,172 @@ pub fn moment_morph_1d<T: AsRef<[f64]>>(
     Ok((counts, deriv))
 }
 
+/// CMS Combine v10.3.1 `CMSHistFunc::Moment` horizontal morphing (`htype == 2`).
+///
+/// Reproduces `CMSHistFunc::setMeanSig` / `updateCache` exactly (to `<= 3e-14` across all five
+/// `MomentSetting` modes):
+/// - `mean_i = sum_b (c_{i,b} / I_i) * center_b`
+/// - `sigma_i = sum_b (c_{i,b} / I_i) * (center_b - mean_i)^2` (variance without `sqrt` or `w^2/12`)
+/// - clamps `val` to `[grid_vals[0], grid_vals[m - 1]]`
+/// - shifts each template's unnormalized CDF without post-hoc tail renormalization.
+pub(crate) fn moment_morph_1d_combine<T: AsRef<[f64]>>(
+    edges: &[f64],
+    templates: &[T],
+    grid_vals: &[f64],
+    val: f64,
+    mode: MomentMorphMode,
+) -> Result<(Vec<f64>, Vec<f64>), String> {
+    let n = validate_edges(edges, "moment_morph_1d_combine")?;
+    let m = templates.len();
+    if m < 2 || grid_vals.len() != m {
+        return Err(format!(
+            "moment_morph_1d_combine: need >= 2 templates matching grid_vals len ({m} vs {})",
+            grid_vals.len()
+        ));
+    }
+    if !val.is_finite() || grid_vals.iter().any(|v| !v.is_finite()) {
+        return Err("moment_morph_1d_combine: grid_vals and val must be finite".into());
+    }
+    for w in grid_vals.windows(2) {
+        if w[1] <= w[0] {
+            return Err(format!(
+                "moment_morph_1d_combine: grid_vals must be strictly increasing ({} >= {})",
+                w[0], w[1]
+            ));
+        }
+    }
+
+    let mut integrals = Vec::with_capacity(m);
+    let mut probs_all = Vec::with_capacity(m);
+    let mut cdfs_all = Vec::with_capacity(m);
+    let mut means = Vec::with_capacity(m);
+    let mut vars = Vec::with_capacity(m);
+
+    for (idx, tpl) in templates.iter().enumerate() {
+        let h = tpl.as_ref();
+        let integ = validate_hist(h, n, &format!("templates[{idx}]"), "moment_morph_1d_combine")?;
+        if integ <= 0.0 {
+            return Err(format!(
+                "moment_morph_1d_combine: templates[{idx}] has zero integral"
+            ));
+        }
+        let probs: Vec<f64> = h.iter().map(|&v| v / integ).collect();
+        let mut cdf = vec![0.0; n + 1];
+        for b in 0..n {
+            cdf[b + 1] = cdf[b] + probs[b];
+        }
+        cdf[n] = 1.0;
+
+        let mut mu = 0.0;
+        for b in 0..n {
+            let center = 0.5 * (edges[b] + edges[b + 1]);
+            mu += probs[b] * center;
+        }
+        let mut var = 0.0;
+        for b in 0..n {
+            let center = 0.5 * (edges[b] + edges[b + 1]);
+            let d = center - mu;
+            var += probs[b] * d * d;
+        }
+        integrals.push(integ);
+        probs_all.push(probs);
+        cdfs_all.push(cdf);
+        means.push(mu);
+        vars.push(var);
+    }
+
+    let clamped = val < grid_vals[0] || val > grid_vals[m - 1];
+    let v_eff = val.clamp(grid_vals[0], grid_vals[m - 1]);
+
+    let (c_mom, mut dc_mom, c_frac, mut dc_frac) = match mode {
+        MomentMorphMode::Linear => {
+            let (w, dw) = piecewise_linear_weights(grid_vals, v_eff);
+            (w.clone(), dw.clone(), w, dw)
+        }
+        MomentMorphMode::SineLinear => {
+            let (w, dw) = piecewise_sine_weights(grid_vals, v_eff);
+            (w.clone(), dw.clone(), w, dw)
+        }
+        MomentMorphMode::NonLinear => {
+            let (w, dw) = lagrange_weights_and_derivs(grid_vals, v_eff);
+            (w.clone(), dw.clone(), w, dw)
+        }
+        MomentMorphMode::NonLinearLinFractions => {
+            let (wm, dwm) = lagrange_weights_and_derivs(grid_vals, v_eff);
+            let (wf, dwf) = piecewise_linear_weights(grid_vals, v_eff);
+            (wm, dwm, wf, dwf)
+        }
+        MomentMorphMode::NonLinearPosFractions => {
+            let (wm, dwm) = lagrange_weights_and_derivs(grid_vals, v_eff);
+            let pos: Vec<f64> = wm.iter().map(|&v| v.max(0.0)).collect();
+            let dpos: Vec<f64> = wm
+                .iter()
+                .zip(&dwm)
+                .map(|(&v, &dv)| if v > 0.0 { dv } else { 0.0 })
+                .collect();
+            let s: f64 = pos.iter().sum();
+            let ds: f64 = dpos.iter().sum();
+            if s > 0.0 {
+                let wf: Vec<f64> = pos.iter().map(|&p| p / s).collect();
+                let dwf: Vec<f64> = pos
+                    .iter()
+                    .zip(&dpos)
+                    .map(|(&p, &dp)| (dp * s - p * ds) / (s * s))
+                    .collect();
+                (wm, dwm, wf, dwf)
+            } else {
+                let (wf, dwf) = piecewise_linear_weights(grid_vals, v_eff);
+                (wm, dwm, wf, dwf)
+            }
+        }
+    };
+    if clamped {
+        dc_mom.fill(0.0);
+        dc_frac.fill(0.0);
+    }
+
+    let mu_t: f64 = c_mom.iter().zip(&means).map(|(w, u)| w * u).sum();
+    let dmu_t: f64 = dc_mom.iter().zip(&means).map(|(dw, u)| dw * u).sum();
+    let var_t: f64 = c_mom.iter().zip(&vars).map(|(w, s)| w * s).sum();
+    let dvar_t: f64 = dc_mom.iter().zip(&vars).map(|(dw, s)| dw * s).sum();
+    if var_t <= 0.0 {
+        return Err(format!(
+            "moment_morph_1d_combine: interpolated variance is non-positive ({var_t})"
+        ));
+    }
+
+    let mut counts = vec![0.0; n];
+    let mut deriv = vec![0.0; n];
+
+    for i in 0..m {
+        if c_frac[i] == 0.0 && dc_frac[i] == 0.0 {
+            continue;
+        }
+        let slope = vars[i] / var_t;
+        let d_slope = -vars[i] * dvar_t / (var_t * var_t);
+
+        let mut f_edge = vec![0.0; n + 1];
+        let mut df_edge = vec![0.0; n + 1];
+        for k in 0..=n {
+            let x_mapped = slope * (edges[k] - mu_t) + means[i];
+            let dx_dm = d_slope * (edges[k] - mu_t) - slope * dmu_t;
+            let (cdf_v, dens_v) =
+                eval_hist_cdf_and_density(edges, &cdfs_all[i], &probs_all[i], x_mapped);
+            f_edge[k] = cdf_v;
+            df_edge[k] = dens_v * dx_dm;
+        }
+        let integ_i = integrals[i];
+        for b in 0..n {
+            let pb = f_edge[b + 1] - f_edge[b];
+            let dpb = df_edge[b + 1] - df_edge[b];
+            counts[b] += c_frac[i] * integ_i * pb;
+            deriv[b] += (dc_frac[i] * pb + c_frac[i] * dpb) * integ_i;
+        }
+    }
+
+    Ok((counts, deriv))
+}
+
 // ============================================================================
 // Spline1D (RooSpline1D: CubicNatural, CubicClamped, CubicNotAKnot, Akima, Pchip)
 // ============================================================================

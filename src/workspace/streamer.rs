@@ -266,7 +266,21 @@ impl Info {
                     e.type_name.trim_end_matches('*')
                 };
                 let ty = if matches!(e.type_code, types::STL | types::STL_POINTER) {
-                    parse_type(e.type_name.trim_end_matches('*')).ok()
+                    parse_type(e.type_name.trim_end_matches('*')).ok().map(|mut t| {
+                        // ROOT writes STL containers of C++ enums (e.g.
+                        // `vector<CMSHistFunc::VerticalSetting>`) with a scalar `fCtype`
+                        // (`types::INT = 3`), even though the C++ type string names the enum.
+                        if let (Some((_, ctype)), CppType::Stl { kind, args }) = (e.stl, &mut t) {
+                            if !is_map(*kind)
+                                && args.len() == 1
+                                && matches!(args[0], CppType::Class(_))
+                                && is_scalar_basic_type(ctype)
+                            {
+                                args[0] = CppType::Basic(ctype);
+                            }
+                        }
+                        t
+                    })
                 } else {
                     None
                 };
@@ -1381,7 +1395,16 @@ impl<'i> Reader<'i> {
                 Ok(Value::Str(c.string().map_err(|e| e.to_string())?))
             }
             CppType::Pointer(_) => self.pointer(c),
-            CppType::Class(cls) => Ok(Value::Object(Box::new(self.class(c, cls)?))),
+            CppType::Class(cls) => {
+                if !self.infos.has_info(cls)
+                    && !is_builtin_streamer_class(cls)
+                    && cls.contains("::")
+                {
+                    Ok(Value::Int(c.i32().map_err(|e| e.to_string())? as i64))
+                } else {
+                    Ok(Value::Object(Box::new(self.class(c, cls)?)))
+                }
+            }
             CppType::Stl { kind, args } => {
                 self.enter(c)?;
                 let res = self.read_elements_of(c, *kind, args, what);
@@ -1978,6 +2001,58 @@ fn read_count(c: &mut Cursor, what: &str) -> DecodeResult<usize> {
 
 fn is_fixed_array(t: i32) -> bool {
     types::OFFSET_L < t && t < types::OFFSET_P
+}
+
+fn is_scalar_basic_type(code: i32) -> bool {
+    use types::*;
+    matches!(
+        code,
+        CHAR | SHORT
+            | INT
+            | LONG
+            | FLOAT
+            | DOUBLE
+            | DOUBLE32
+            | UCHAR
+            | USHORT
+            | UINT
+            | ULONG
+            | LONG64
+            | ULONG64
+            | BOOL
+            | FLOAT16
+    )
+}
+
+fn is_builtin_streamer_class(class: &str) -> bool {
+    matches!(
+        class,
+        "TObject"
+            | "TNamed"
+            | "TString"
+            | "TList"
+            | "THashList"
+            | "TObjArray"
+            | "TRefArray"
+            | "TRef"
+            | "TArrayC"
+            | "TArrayS"
+            | "TArrayI"
+            | "TArrayL"
+            | "TArrayL64"
+            | "TArrayF"
+            | "TArrayD"
+            | "TMatrixTSym<double>"
+            | "RooRealVar"
+            | "RooLinkedList"
+            | "RooRefArray"
+            | "RooCategory"
+            | "RooWorkspace::CodeRepo"
+            | "RooAbsBinning"
+            | "RooBinning"
+            | "RooMappedCategory::Entry"
+            | "TBasket"
+    )
 }
 
 fn collect_counters(base: &Object, counters: &mut Counters) {

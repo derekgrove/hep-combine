@@ -975,7 +975,8 @@ rate         40       100      35       100      30       100      25       100 
 
 #[test]
 fn phys27_stxs_stage0_and_stage1_2_models() {
-    // 1. Standard CMS Stage-0: r_ggH, r_qqH, r_VH, r_ttH, r_bbH, r_tH
+    // 1. Per-production-mode Stage-0 convenience model (`STXSModels:stage0PerProc`):
+    //    r_ggH, r_qqH, r_VH, r_ttH, r_bbH, r_tH
     let card_s0 = "\
 imax 6
 jmax *
@@ -990,7 +991,7 @@ rate         40       100      30       100      25       25       100      25  
     let mut m0 = model_from_card(card_s0);
     let s0 = apply_physics_model(
         &mut m0,
-        &PhysicsModelSpec::new("HiggsAnalysis.CombinedLimit.STXSModels:stage0", vec![]),
+        &PhysicsModelSpec::new("STXSModels:stage0PerProc", vec![]),
     )
     .unwrap();
     assert_eq!(
@@ -1021,6 +1022,43 @@ rate         40       100      30       100      25       25       100      25  
     ] {
         assert_close(fit0.point[m0.index(name)], val, 1e-4, name);
     }
+
+    // 1b. Combine's official `STXSModels:stage0` (`StageZero(denominator="WW")`, REV-29)
+    let mut m0_comb = model_from_card(card_s0);
+    let s0_comb = apply_physics_model(
+        &mut m0_comb,
+        &PhysicsModelSpec::new("HiggsAnalysis.CombinedLimit.STXSModels:stage0", vec![]),
+    )
+    .unwrap();
+    assert_eq!(
+        s0_comb.pois,
+        vec![
+            "mu_XS_ggH_x_BR_WW",
+            "mu_BR_gamgam_r_BR_WW",
+            "mu_XS_qqH_x_BR_WW",
+            "mu_XS_QQ2HLNU_x_BR_WW",
+            "mu_BR_bb_r_BR_WW",
+            "mu_XS_QQ2HLL_x_BR_WW",
+            "mu_XS_ttH_x_BR_WW",
+        ]
+    );
+    let mut p0_comb = m0_comb.initial.clone();
+    p0_comb[m0_comb.index("mu_XS_ggH_x_BR_WW")] = 1.2;
+    p0_comb[m0_comb.index("mu_BR_gamgam_r_BR_WW")] = 0.9;
+    p0_comb[m0_comb.index("mu_BR_bb_r_BR_WW")] = 1.1;
+    assert_close(
+        cell_scale_of(&m0_comb, &p0_comb, "b1", "ggH_hgg"),
+        1.2 * 0.9,
+        1e-12,
+        "stage0 WW ratio ggH_hgg",
+    );
+    assert_close(
+        cell_scale_of(&m0_comb, &p0_comb, "b5", "bbH_hbb"),
+        1.2 * 1.1,
+        1e-12,
+        "stage0 WW ratio bbH_hbb (grouped into ggH)",
+    );
+    assert_analytic_grad_matches_fd(&m0_comb, &p0_comb, 1e-6, 1e-7);
 
     // 2. Combine StageZero ratio mode (`STXSModels:stage0ZZ`)
     let card_s0zz = "\

@@ -833,12 +833,35 @@ impl RooWorkspaceGraph {
     pub const FIT_RANGES_KEY: &'static str = "__fit_ranges__";
     /// Reserved key in `named_sets` storing named active fit ranges (`["low", "high", ...]`).
     pub const FIT_RANGE_NAMES_KEY: &'static str = "__fit_range_names__";
+    /// Reserved prefix in `named_sets` storing active bin counts (`FastTemplate::size_`)
+    /// for padded binned templates (`__active_bins__:<name> -> ["<n>"]`).
+    pub const ACTIVE_BINS_PREFIX: &'static str = "__active_bins__:";
 
-    /// Returns `true` if `key` is an internal range metadata entry inside `named_sets`.
+    /// Returns `true` if `key` is an internal metadata entry inside `named_sets`.
     pub fn is_internal_named_set(key: &str) -> bool {
         key.starts_with(Self::NAMED_RANGE_PREFIX)
             || key == Self::FIT_RANGES_KEY
             || key == Self::FIT_RANGE_NAMES_KEY
+            || key.starts_with(Self::ACTIVE_BINS_PREFIX)
+    }
+
+    /// Record the active bin count (`FastTemplate::size_ < values_.len()`) for a padded template.
+    pub fn set_active_bins(&mut self, name: &str, active_bins: usize) {
+        if name.is_empty() {
+            return;
+        }
+        let key = format!("{}{name}", Self::ACTIVE_BINS_PREFIX);
+        self.named_sets.insert(key, vec![active_bins.to_string()]);
+    }
+
+    /// Look up the active bin count recorded for a padded template, if any.
+    pub fn active_bins(&self, name: &str) -> Option<usize> {
+        let key = format!("{}{name}", Self::ACTIVE_BINS_PREFIX);
+        let vals = self.named_sets.get(&key)?;
+        if vals.len() != 1 {
+            return None;
+        }
+        vals[0].parse::<usize>().ok()
     }
 
     /// Record a named range `[lo, hi]` on variable `var_name` (`RooRealVar::setRange`).
@@ -1167,13 +1190,21 @@ fn classify_node<'r>(
     }
     if node.is("RooAbsPdf") {
         let name = obj_name(node);
-        let pdf = extract_pdf(r, node, aux_consts, aux_hists)?;
+        let mut active_bins = None;
+        let pdf = extract_pdf(r, node, aux_consts, aux_hists, &mut active_bins)?;
+        if let Some(ab) = active_bins {
+            graph.set_active_bins(&name, ab);
+        }
         graph.pdfs.insert(name, pdf);
         return Ok(());
     }
     if node.is("RooAbsReal") {
         let name = obj_name(node);
-        let func = extract_func(r, node, aux_consts, aux_hists)?;
+        let mut active_bins = None;
+        let func = extract_func(r, node, aux_consts, aux_hists, &mut active_bins)?;
+        if let Some(ab) = active_bins {
+            graph.set_active_bins(&name, ab);
+        }
         if let RooFuncDef::Formula {
             ref expression,
             ref dependents,
@@ -1580,6 +1611,7 @@ fn extract_pdf<'r>(
     o: &'r Object,
     aux_consts: &mut Vec<(String, f64)>,
     aux_hists: &mut Vec<&'r Object>,
+    active_bins_out: &mut Option<usize>,
 ) -> DecodeResult<RooPdfDef> {
     let cls = o.class.as_str();
 
@@ -2451,6 +2483,7 @@ fn extract_pdf<'r>(
                     coefs.len()
                 ));
             }
+            *active_bins_out = nom.active_bins;
             Ok(RooPdfDef::FastVerticalInterpHistPdf {
                 x,
                 coefs,
@@ -2588,6 +2621,7 @@ fn extract_func<'r>(
     o: &'r Object,
     aux_consts: &mut Vec<(String, f64)>,
     aux_hists: &mut Vec<&'r Object>,
+    active_bins_out: &mut Option<usize>,
 ) -> DecodeResult<RooFuncDef> {
     match o.class.as_str() {
         "RooConstVar" => Ok(RooFuncDef::Const(req_f64(o, "_value")?)),
@@ -2740,8 +2774,16 @@ fn extract_func<'r>(
                 cdf_boundaries,
             })
         }
-        "CMSHistFunc" => extract_cms_hist_func(r, o, aux_consts),
-        "CMSHistSum" => extract_cms_hist_sum(r, o, aux_consts),
+        "CMSHistFunc" => {
+            let (def, ab) = extract_cms_hist_func(r, o, aux_consts)?;
+            *active_bins_out = ab;
+            Ok(def)
+        }
+        "CMSHistSum" => {
+            let (def, ab) = extract_cms_hist_sum(r, o, aux_consts)?;
+            *active_bins_out = ab;
+            Ok(def)
+        }
         "CMSHistFuncWrapper" => {
             let x = req_proxy_name(r, o, "x_", aux_consts)?;
             let func = req_proxy_name(r, o, "func_", aux_consts)?;
@@ -2802,11 +2844,53 @@ fn extract_func<'r>(
     }
 }
 
+/// Decoded CMS Combine `FastTemplate` retaining full bin length with inactive bins zeroed.
+struct DecodedFastTemplate {
+    values: Vec<f64>,
+    active_bins: Option<usize>,
+}
+
 /// Decoded CMS Combine `FastHisto` (inherits `FastTemplate`).
 struct DecodedFastHisto {
     values: Vec<f64>,
     bin_edges: Vec<f64>,
     bin_widths: Vec<f64>,
+    active_bins: Option<usize>,
+}
+
+fn extract_fast_template_with_active(
+    r: &Reader,
+    val: Option<&Value>,
+    context: &str,
+) -> DecodeResult<DecodedFastTemplate> {
+    let Some(v) = val else {
+        return Ok(DecodedFastTemplate {
+            values: Vec::new(),
+            active_bins: None,
+        });
+    };
+    let Some(obj) = r.pointee(v, context)? else {
+        return Ok(DecodedFastTemplate {
+            values: Vec::new(),
+            active_bins: None,
+        });
+    };
+    let mut vals = extract_f64_vec(obj.get("values_"), MAX_BINNING_BINS, context)?;
+    let mut active_bins = None;
+    if let Some(sz) = obj.get_i64("size_") {
+        let n = checked_count(sz, MAX_BINNING_BINS, None, context)?;
+        if n < vals.len() {
+            // Preserve the full bin vector length matching `binEdges_.len() - 1` so padded
+            // `text2workspace.py` channels (`setActiveBins(n)`) keep their true edges, while
+            // zeroing inactive trailing bins (`idx >= size_`) to match Combine's `activebinsonly`.
+            vals[n..].fill(0.0);
+            active_bins = Some(n);
+        }
+    }
+    Ok(DecodedFastTemplate {
+        values: vals,
+        active_bins,
+    })
 }
 
 fn extract_fast_template(
@@ -2814,20 +2898,7 @@ fn extract_fast_template(
     val: Option<&Value>,
     context: &str,
 ) -> DecodeResult<Vec<f64>> {
-    let Some(v) = val else {
-        return Ok(Vec::new());
-    };
-    let Some(obj) = r.pointee(v, context)? else {
-        return Ok(Vec::new());
-    };
-    let mut vals = extract_f64_vec(obj.get("values_"), MAX_BINNING_BINS, context)?;
-    if let Some(sz) = obj.get_i64("size_") {
-        let n = checked_count(sz, MAX_BINNING_BINS, None, context)?;
-        if vals.len() > n {
-            vals.truncate(n);
-        }
-    }
-    Ok(vals)
+    Ok(extract_fast_template_with_active(r, val, context)?.values)
 }
 
 fn extract_fast_histo(
@@ -2840,6 +2911,7 @@ fn extract_fast_histo(
             values: Vec::new(),
             bin_edges: Vec::new(),
             bin_widths: Vec::new(),
+            active_bins: None,
         });
     };
     let Some(obj) = r.pointee(v, context)? else {
@@ -2847,18 +2919,20 @@ fn extract_fast_histo(
             values: Vec::new(),
             bin_edges: Vec::new(),
             bin_widths: Vec::new(),
+            active_bins: None,
         });
     };
-    let values = extract_fast_template(r, Some(v), context)?;
+    let tpl = extract_fast_template_with_active(r, Some(v), context)?;
     let bin_edges = extract_f64_vec(obj.get("binEdges_"), MAX_BINNING_BINS + 1, context)?;
     let mut bin_widths = extract_f64_vec(obj.get("binWidths_"), MAX_BINNING_BINS, context)?;
     if bin_widths.is_empty() && bin_edges.len() >= 2 {
         bin_widths = bin_edges.windows(2).map(|w| w[1] - w[0]).collect();
     }
     Ok(DecodedFastHisto {
-        values,
+        values: tpl.values,
         bin_edges,
         bin_widths,
+        active_bins: tpl.active_bins,
     })
 }
 
@@ -2961,7 +3035,7 @@ fn extract_cms_hist_func(
     r: &Reader,
     o: &Object,
     aux_consts: &mut Vec<(String, f64)>,
-) -> DecodeResult<RooFuncDef> {
+) -> DecodeResult<(RooFuncDef, Option<usize>)> {
     let fname = obj_name(o);
     let x_obj = req_proxy_obj(r, o, "x_")?;
     let x = record_arg_name(x_obj, aux_consts);
@@ -3018,9 +3092,10 @@ fn extract_cms_hist_func(
 
     let cache = extract_fast_histo(r, o.get("cache_"), "CMSHistFunc::cache_")?;
     let rebin_cache = extract_fast_histo(r, o.get("rebin_cache_"), "CMSHistFunc::rebin_cache_")?;
-    let bin_errors = extract_fast_template(r, o.get("binerrors_"), "CMSHistFunc::binerrors_")?;
+    let mut bin_errors = extract_fast_template(r, o.get("binerrors_"), "CMSHistFunc::binerrors_")?;
 
     let mut storage: Vec<Vec<f64>> = Vec::new();
+    let mut storage_active_bins: Option<usize> = None;
     if let Some(Value::Array(items)) = o.get("storage_") {
         checked_count_usize(
             items.len(),
@@ -3030,11 +3105,15 @@ fn extract_cms_hist_func(
         )?;
         storage.reserve(items.len());
         for item in items {
-            storage.push(extract_fast_template(
+            let tpl = extract_fast_template_with_active(
                 r,
                 Some(item),
                 "CMSHistFunc::storage_[i]",
-            )?);
+            )?;
+            if let Some(ab) = tpl.active_bins {
+                storage_active_bins = Some(storage_active_bins.map_or(ab, |cur| cur.min(ab)));
+            }
+            storage.push(tpl.values);
         }
     }
 
@@ -3054,6 +3133,17 @@ fn extract_cms_hist_func(
         && !rebin_scheme.is_empty()
         && rebin_cache.bin_edges.len() >= 2
         && !rebin_cache.bin_widths.is_empty();
+
+    let active_bins = if use_rebin {
+        rebin_cache.active_bins
+    } else {
+        storage_active_bins.or(cache.active_bins)
+    };
+    if let Some(ab) = active_bins {
+        if ab < bin_errors.len() {
+            bin_errors[ab..].fill(0.0);
+        }
+    }
 
     let (bin_edges, bin_widths) = if use_rebin {
         (rebin_cache.bin_edges, rebin_cache.bin_widths)
@@ -3124,22 +3214,25 @@ fn extract_cms_hist_func(
             }
             vmorph_templates.push(vms_hp);
         }
-        return Ok(RooFuncDef::CmsHistHorizontalMorph {
-            x,
-            bin_edges,
-            bin_widths,
-            bin_errors,
-            hmorph: hmorphs[0].clone(),
-            hpoints,
-            templates,
-            vmorphs,
-            vmorph_templates,
-            htype,
-            mtype,
-            vtype,
-            vsmooth_par,
-            divide_by_width,
-        });
+        return Ok((
+            RooFuncDef::CmsHistHorizontalMorph {
+                x,
+                bin_edges,
+                bin_widths,
+                bin_errors,
+                hmorph: hmorphs[0].clone(),
+                hpoints,
+                templates,
+                vmorphs,
+                vmorph_templates,
+                htype,
+                mtype,
+                vtype,
+                vsmooth_par,
+                divide_by_width,
+            },
+            active_bins,
+        ));
     }
 
     // Enforce exact storage layout: `2 * V + 1` templates (or `0` when `V == 0` using `cache_`) (`WS-04`).
@@ -3213,25 +3306,28 @@ fn extract_cms_hist_func(
         vmorph_templates.push((dn, up));
     }
 
-    Ok(RooFuncDef::CmsHistFunc {
-        x,
-        bin_edges,
-        bin_widths,
-        nominal,
-        bin_errors,
-        vmorphs,
-        vmorph_templates,
-        vtype,
-        vsmooth_par,
-        divide_by_width,
-    })
+    Ok((
+        RooFuncDef::CmsHistFunc {
+            x,
+            bin_edges,
+            bin_widths,
+            nominal,
+            bin_errors,
+            vmorphs,
+            vmorph_templates,
+            vtype,
+            vsmooth_par,
+            divide_by_width,
+        },
+        active_bins,
+    ))
 }
 
 fn extract_cms_hist_sum(
     r: &Reader,
     o: &Object,
     aux_consts: &mut Vec<(String, f64)>,
-) -> DecodeResult<RooFuncDef> {
+) -> DecodeResult<(RooFuncDef, Option<usize>)> {
     let fname = obj_name(o);
     let x_obj = req_proxy_obj(r, o, "x_")?;
     let x = record_arg_name(x_obj, aux_consts);
@@ -3269,12 +3365,18 @@ fn extract_cms_hist_sum(
     };
 
     let mut storage = Vec::new();
+    let mut storage_active_bins: Option<usize> = None;
     if let Some(Value::Array(items)) = o.get("storage_") {
         checked_count_usize(items.len(), MAX_MORPH_PARAMS.saturating_mul(4), None, "CMSHistSum::storage_")?;
         for item in items {
-            storage.push(extract_fast_template(r, Some(item), "CMSHistSum::storage_[i]")?);
+            let tpl = extract_fast_template_with_active(r, Some(item), "CMSHistSum::storage_[i]")?;
+            if let Some(ab) = tpl.active_bins {
+                storage_active_bins = Some(storage_active_bins.map_or(ab, |cur| cur.min(ab)));
+            }
+            storage.push(tpl.values);
         }
     }
+    let active_bins = storage_active_bins.or(cache.active_bins);
     let process_fields =
         extract_i32_vec(o.get("process_fields_"), MAX_MORPH_PARAMS, "CMSHistSum::process_fields_")?;
     let vmorph_fields = extract_i32_vec(
@@ -3286,7 +3388,13 @@ fn extract_cms_hist_sum(
     if let Some(Value::Array(items)) = o.get("binerrors_") {
         checked_count_usize(items.len(), MAX_MORPH_PARAMS, None, "CMSHistSum::binerrors_")?;
         for item in items {
-            bin_errors.push(extract_fast_template(r, Some(item), "CMSHistSum::binerrors_[i]")?);
+            let mut errs = extract_fast_template(r, Some(item), "CMSHistSum::binerrors_[i]")?;
+            if let Some(ab) = active_bins {
+                if ab < errs.len() {
+                    errs[ab..].fill(0.0);
+                }
+            }
+            bin_errors.push(errs);
         }
     }
     let vtype = extract_i32_vec(o.get("vtype_"), MAX_MORPH_PARAMS, "CMSHistSum::vtype_")?;
@@ -3306,23 +3414,26 @@ fn extract_cms_hist_sum(
         ));
     }
 
-    Ok(RooFuncDef::CmsHistSum {
-        x,
-        bin_edges,
-        bin_widths,
-        morphpars,
-        coeffpars,
-        binpars,
-        n_procs,
-        n_morphs,
-        storage,
-        process_fields,
-        vmorph_fields,
-        bin_errors,
-        vtype,
-        vsmooth_par,
-        bintypes,
-    })
+    Ok((
+        RooFuncDef::CmsHistSum {
+            x,
+            bin_edges,
+            bin_widths,
+            morphpars,
+            coeffpars,
+            binpars,
+            n_procs,
+            n_morphs,
+            storage,
+            process_fields,
+            vmorph_fields,
+            bin_errors,
+            vtype,
+            vsmooth_par,
+            bintypes,
+        },
+        active_bins,
+    ))
 }
 
 fn extract_matrix_sym_f64(

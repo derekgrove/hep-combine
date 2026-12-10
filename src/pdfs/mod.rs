@@ -41,7 +41,8 @@ use std::sync::Arc;
 use crate::fit::Rng;
 use crate::formula::Expr;
 use crate::morph::{
-    horizontal_morph_grid, moment_morph_1d, Extrapolation, MomentMorphMode, Spline1D, Spline1DKind,
+    horizontal_morph_grid, moment_morph_1d_combine, Extrapolation, MomentMorphMode, Spline1D,
+    Spline1DKind,
 };
 
 use analytic::domain_1d;
@@ -418,97 +419,264 @@ impl HorizontalMorphTable {
         }
     }
 
-    fn apply_vertical_at_hpoint(&self, hp: usize, thetas: &[f64]) -> Vec<f64> {
-        let nom = &self.templates[hp];
-        let nb = nom.len();
-        if thetas.is_empty() || self.vmorph_templates.get(hp).is_none_or(Vec::is_empty) {
-            return nom.clone();
+    /// Horizontally morph a single template family across `self.hpoints` at `hval`, returning
+    /// `(counts, d_counts_dh)`.
+    fn morph_horizontal_single(
+        &self,
+        tpls: &[Vec<f64>],
+        hval: f64,
+    ) -> Result<(Vec<f64>, Vec<f64>), String> {
+        let n_hp = self.hpoints.len();
+        if n_hp == 0 || tpls.len() != n_hp {
+            return Err("HorizontalMorphTable has empty or mismatched templates".into());
         }
-        let vm_list = &self.vmorph_templates[hp];
-        if self.vtype == 1 {
-            // LogQuadLinear preserving nominal integral
-            let nom_sum: f64 = nom.iter().copied().sum();
-            let mut raw = vec![0.0_f64; nb];
-            let mut raw_sum = 0.0_f64;
-            for b in 0..nb {
-                let n0 = nom[b];
-                if n0 <= 0.0 {
-                    continue;
+        let nb = self.bin_edges.len().saturating_sub(1);
+        if n_hp == 1 || self.htype == 0 {
+            // Closest grid point: Combine takes the upper grid point on an exact midpoint tie (`<=`).
+            let mut best = 0usize;
+            let mut best_dist = (hval - self.hpoints[0]).abs();
+            for (k, &hp) in self.hpoints.iter().enumerate().skip(1) {
+                let d = (hval - hp).abs();
+                if d <= best_dist {
+                    best_dist = d;
+                    best = k;
                 }
-                let mut log_v = n0.ln();
-                for (k, &th) in thetas.iter().enumerate() {
-                    if let Some((dn, up)) = vm_list.get(k) {
-                        let d_val = dn.get(b).copied().unwrap_or(n0);
-                        let u_val = up.get(b).copied().unwrap_or(n0);
-                        let hi = if u_val > 0.0 { (u_val / n0).ln() } else { 0.0 };
-                        let lo = if d_val > 0.0 { (d_val / n0).ln() } else { 0.0 };
-                        let (h, _) =
-                            VerticalMorphBin::smooth_step_and_theta_deriv(th, self.vsmooth_par);
-                        log_v += 0.5 * th * ((hi - lo) + h * (hi + lo));
-                    }
-                }
-                let eb = log_v.clamp(-700.0, 700.0).exp();
-                raw[b] = eb;
-                raw_sum += eb;
             }
-            let scale = if raw_sum > 0.0 { nom_sum / raw_sum } else { 1.0 };
-            for v in &mut raw {
-                *v = (*v * scale).max(0.0);
-            }
-            raw
-        } else {
-            let mut out = vec![0.0_f64; nb];
-            for b in 0..nb {
-                let n0 = nom[b];
-                let mut v = n0;
-                for (k, &th) in thetas.iter().enumerate() {
-                    if let Some((dn, up)) = vm_list.get(k) {
-                        let d_val = dn.get(b).copied().unwrap_or(n0);
-                        let u_val = up.get(b).copied().unwrap_or(n0);
-                        let hi = u_val - n0;
-                        let lo = d_val - n0;
-                        let (h, _) =
-                            VerticalMorphBin::smooth_step_and_theta_deriv(th, self.vsmooth_par);
-                        v += 0.5 * th * ((hi - lo) + h * (hi + lo));
-                    }
-                }
-                out[b] = v.max(0.0);
-            }
-            out
+            return Ok((tpls[best].clone(), vec![0.0; nb]));
+        }
+        match self.htype {
+            2 => moment_morph_1d_combine(
+                &self.bin_edges,
+                tpls,
+                &self.hpoints,
+                hval,
+                self.moment_mode(),
+            ),
+            _ => horizontal_morph_grid(&self.bin_edges, tpls, &self.hpoints, hval),
         }
     }
 
-    fn eval_bins_for(&self, hval: f64, thetas: &[f64]) -> Result<(Vec<f64>, Vec<f64>), String> {
+    /// Combine `CMSHistFunc::updateCache` order of operations:
+    /// 1. Horizontally morph nominal and every `(down, up)` variation template in count space.
+    /// 2. Convert to output density units (`bin_scales`).
+    /// 3. Apply vertical morphing (`QuadLinear` or `LogQuadLinear`) to the horizontally morphed
+    ///    `(N, D_k, U_k)` densities, propagating exact analytic derivatives w.r.t. `hval` and
+    ///    every vertical nuisance `thetas[k]`.
+    #[allow(clippy::type_complexity)]
+    fn eval_densities_and_derivs(
+        &self,
+        hval: f64,
+        thetas: &[f64],
+        want_grad: bool,
+    ) -> Result<(Vec<f64>, Vec<f64>, Vec<Vec<f64>>), String> {
         let n_hp = self.hpoints.len();
         if n_hp == 0 || self.templates.len() != n_hp {
             return Err("HorizontalMorphTable has empty or mismatched templates".into());
         }
         let nb = self.bin_edges.len().saturating_sub(1);
-        let eff_templates: Vec<Vec<f64>> = (0..n_hp)
-            .map(|hp| self.apply_vertical_at_hpoint(hp, thetas))
+        let scale_bin = |b: usize| self.bin_scales.get(b).copied().unwrap_or(1.0);
+
+        let (nom_cnt, dnom_cnt_dh) = self.morph_horizontal_single(&self.templates, hval)?;
+        let nom_d: Vec<f64> = (0..nb)
+            .map(|b| nom_cnt.get(b).copied().unwrap_or(0.0) * scale_bin(b))
             .collect();
-        if n_hp == 1 || self.htype == 0 {
-            // Closest grid point
-            let mut best = 0usize;
-            let mut best_dist = (hval - self.hpoints[0]).abs();
-            for (k, &hp) in self.hpoints.iter().enumerate().skip(1) {
-                let d = (hval - hp).abs();
-                if d < best_dist {
-                    best_dist = d;
-                    best = k;
+        let dnom_dh: Vec<f64> = (0..nb)
+            .map(|b| dnom_cnt_dh.get(b).copied().unwrap_or(0.0) * scale_bin(b))
+            .collect();
+
+        let n_vm = thetas.len().min(
+            self.vmorph_templates
+                .first()
+                .map_or(0, Vec::len),
+        );
+        if n_vm == 0 || self.vmorph_templates.len() != n_hp {
+            return Ok((nom_d, dnom_dh, Vec::new()));
+        }
+
+        // Horizontally morph each vertical morph's down and up templates first.
+        let mut dn_d: Vec<Vec<f64>> = Vec::with_capacity(n_vm);
+        let mut ddn_dh: Vec<Vec<f64>> = Vec::with_capacity(n_vm);
+        let mut up_d: Vec<Vec<f64>> = Vec::with_capacity(n_vm);
+        let mut dup_dh: Vec<Vec<f64>> = Vec::with_capacity(n_vm);
+        for k in 0..n_vm {
+            let dn_tpls: Vec<Vec<f64>> = (0..n_hp)
+                .map(|hp| {
+                    self.vmorph_templates[hp]
+                        .get(k)
+                        .map_or_else(|| self.templates[hp].clone(), |(d, _)| d.clone())
+                })
+                .collect();
+            let up_tpls: Vec<Vec<f64>> = (0..n_hp)
+                .map(|hp| {
+                    self.vmorph_templates[hp]
+                        .get(k)
+                        .map_or_else(|| self.templates[hp].clone(), |(_, u)| u.clone())
+                })
+                .collect();
+            let (dc, ddc) = self.morph_horizontal_single(&dn_tpls, hval)?;
+            let (uc, duc) = self.morph_horizontal_single(&up_tpls, hval)?;
+            dn_d.push(
+                (0..nb)
+                    .map(|b| dc.get(b).copied().unwrap_or(0.0) * scale_bin(b))
+                    .collect(),
+            );
+            ddn_dh.push(
+                (0..nb)
+                    .map(|b| ddc.get(b).copied().unwrap_or(0.0) * scale_bin(b))
+                    .collect(),
+            );
+            up_d.push(
+                (0..nb)
+                    .map(|b| uc.get(b).copied().unwrap_or(0.0) * scale_bin(b))
+                    .collect(),
+            );
+            dup_dh.push(
+                (0..nb)
+                    .map(|b| duc.get(b).copied().unwrap_or(0.0) * scale_bin(b))
+                    .collect(),
+            );
+        }
+
+        let smooth_pairs: Vec<(f64, f64)> = thetas[..n_vm]
+            .iter()
+            .map(|&th| VerticalMorphBin::smooth_step_and_theta_deriv(th, self.vsmooth_par))
+            .collect();
+
+        if self.vtype == 1 {
+            // LogQuadLinear in density units with sum-of-densities integral conservation
+            // (matching Combine `CMSHistFunc::updateCache` `FastTemplate::Integral()`).
+            let nom_sum: f64 = nom_d.iter().copied().sum();
+            let dnom_sum_dh: f64 = if want_grad {
+                dnom_dh.iter().copied().sum()
+            } else {
+                0.0
+            };
+            let mut raw = vec![0.0_f64; nb];
+            let mut draw_dh = if want_grad {
+                vec![0.0_f64; nb]
+            } else {
+                Vec::new()
+            };
+            let mut draw_dth = if want_grad {
+                vec![vec![0.0_f64; nb]; n_vm]
+            } else {
+                Vec::new()
+            };
+            let mut raw_sum = 0.0_f64;
+            let mut draw_sum_dh = 0.0_f64;
+            let mut draw_sum_dth = if want_grad {
+                vec![0.0_f64; n_vm]
+            } else {
+                Vec::new()
+            };
+
+            for b in 0..nb {
+                let n0 = nom_d[b];
+                if n0 <= 0.0 {
+                    continue;
+                }
+                let dn0 = dnom_dh[b];
+                let mut log_v = n0.ln();
+                let mut dlog_dh = if want_grad { dn0 / n0 } else { 0.0 };
+                for (k, (&th, &(h, d_th_h))) in
+                    thetas[..n_vm].iter().zip(&smooth_pairs).enumerate()
+                {
+                    let d0 = dn_d[k][b];
+                    let u0 = up_d[k][b];
+                    let hi = if u0 > 0.0 { (u0 / n0).ln() } else { 0.0 };
+                    let lo = if d0 > 0.0 { (d0 / n0).ln() } else { 0.0 };
+                    log_v += 0.5 * th * ((hi - lo) + h * (hi + lo));
+                    if want_grad {
+                        let w_u = 0.5 * th * (1.0 + h);
+                        let w_d = 0.5 * th * (h - 1.0);
+                        if u0 > 0.0 && w_u != 0.0 {
+                            dlog_dh += w_u * (dup_dh[k][b] / u0 - dn0 / n0);
+                        }
+                        if d0 > 0.0 && w_d != 0.0 {
+                            dlog_dh += w_d * (ddn_dh[k][b] / d0 - dn0 / n0);
+                        }
+                        draw_dth[k][b] = 0.5 * ((hi - lo) + d_th_h * (hi + lo));
+                    }
+                }
+                let eb = log_v.clamp(-700.0, 700.0).exp();
+                raw[b] = eb;
+                raw_sum += eb;
+                if want_grad {
+                    let dr = eb * dlog_dh;
+                    draw_dh[b] = dr;
+                    draw_sum_dh += dr;
+                    for k in 0..n_vm {
+                        let dt = eb * draw_dth[k][b];
+                        draw_dth[k][b] = dt;
+                        draw_sum_dth[k] += dt;
+                    }
                 }
             }
-            return Ok((eff_templates[best].clone(), vec![0.0; nb]));
-        }
-        match self.htype {
-            2 => moment_morph_1d(
-                &self.bin_edges,
-                &eff_templates,
-                &self.hpoints,
-                hval,
-                self.moment_mode(),
-            ),
-            _ => horizontal_morph_grid(&self.bin_edges, &eff_templates, &self.hpoints, hval),
+
+            let scale = if raw_sum > 0.0 { nom_sum / raw_sum } else { 1.0 };
+            let mut out = vec![0.0_f64; nb];
+            let mut dout_dh = if want_grad {
+                vec![0.0_f64; nb]
+            } else {
+                Vec::new()
+            };
+            let mut dout_dth = if want_grad {
+                vec![vec![0.0_f64; nb]; n_vm]
+            } else {
+                Vec::new()
+            };
+            for b in 0..nb {
+                let vb = raw[b] * scale;
+                out[b] = vb;
+                if want_grad && raw_sum > 0.0 {
+                    dout_dh[b] =
+                        (draw_dh[b] * nom_sum + raw[b] * dnom_sum_dh - vb * draw_sum_dh) / raw_sum;
+                    for k in 0..n_vm {
+                        dout_dth[k][b] =
+                            (draw_dth[k][b] * nom_sum - vb * draw_sum_dth[k]) / raw_sum;
+                    }
+                }
+            }
+            Ok((out, dout_dh, dout_dth))
+        } else {
+            // QuadLinear vertical morphing in density units.
+            let mut out = vec![0.0_f64; nb];
+            let mut dout_dh = if want_grad {
+                vec![0.0_f64; nb]
+            } else {
+                Vec::new()
+            };
+            let mut dout_dth = if want_grad {
+                vec![vec![0.0_f64; nb]; n_vm]
+            } else {
+                Vec::new()
+            };
+            for b in 0..nb {
+                let n0 = nom_d[b];
+                let mut v = n0;
+                let mut dv_dh = if want_grad { dnom_dh[b] } else { 0.0 };
+                for (k, (&th, &(h, d_th_h))) in
+                    thetas[..n_vm].iter().zip(&smooth_pairs).enumerate()
+                {
+                    let d0 = dn_d[k][b];
+                    let u0 = up_d[k][b];
+                    let hi = u0 - n0;
+                    let lo = d0 - n0;
+                    v += 0.5 * th * ((hi - lo) + h * (hi + lo));
+                    if want_grad {
+                        let w_u = 0.5 * th * (1.0 + h);
+                        let w_d = 0.5 * th * (h - 1.0);
+                        dv_dh += w_u * (dup_dh[k][b] - dnom_dh[b])
+                            + w_d * (ddn_dh[k][b] - dnom_dh[b]);
+                        dout_dth[k][b] = 0.5 * ((hi - lo) + d_th_h * (hi + lo));
+                    }
+                }
+                out[b] = v;
+                if want_grad {
+                    dout_dh[b] = dv_dh;
+                }
+            }
+            Ok((out, dout_dh, dout_dth))
         }
     }
 
@@ -526,12 +694,10 @@ impl HorizontalMorphTable {
         if thetas.iter().any(|v| !v.is_finite()) {
             return f64::NAN;
         }
-        let Ok((counts, _)) = self.eval_bins_for(hval, &thetas) else {
+        let Ok((dens, _, _)) = self.eval_densities_and_derivs(hval, &thetas, false) else {
             return f64::NAN;
         };
-        let raw = counts.get(bin_idx).copied().unwrap_or(0.0);
-        let scale = self.bin_scales.get(bin_idx).copied().unwrap_or(1.0);
-        (raw * scale).max(self.floor)
+        dens.get(bin_idx).copied().unwrap_or(0.0).max(self.floor)
     }
 
     /// Accumulate `adjoint * d(bin_value)/d(params)` into `grad_out`.
@@ -558,42 +724,24 @@ impl HorizontalMorphTable {
         if thetas.iter().any(|v| !v.is_finite()) {
             return;
         }
-        let Ok((counts, dcounts_dh)) = self.eval_bins_for(hval, &thetas) else {
+        let Ok((dens, ddens_dh, ddens_dth)) =
+            self.eval_densities_and_derivs(hval, &thetas, true)
+        else {
             return;
         };
-        let raw = counts.get(bin_idx).copied().unwrap_or(0.0);
-        let scale = self.bin_scales.get(bin_idx).copied().unwrap_or(1.0);
-        let scaled = raw * scale;
-        if !scaled.is_finite() || scaled <= self.floor {
+        let val = dens.get(bin_idx).copied().unwrap_or(0.0);
+        if !val.is_finite() || val <= self.floor {
             return;
         }
-        let dh = dcounts_dh.get(bin_idx).copied().unwrap_or(0.0) * scale;
+        let dh = ddens_dh.get(bin_idx).copied().unwrap_or(0.0);
         if dh != 0.0 && dh.is_finite() {
             self.hmorph.accum_grad_at(x, params, adjoint * dh, grad_out);
         }
-        if !self.vmorphs.is_empty() {
-            let eps = 1e-6_f64;
-            let mut th_work = thetas;
-            for (k, vm_ref) in self.vmorphs.iter().enumerate() {
-                let orig = th_work[k];
-                th_work[k] = orig + eps;
-                let vp = self
-                    .eval_bins_for(hval, &th_work)
-                    .ok()
-                    .and_then(|(c, _)| c.get(bin_idx).copied())
-                    .map(|v| (v * scale).max(self.floor));
-                th_work[k] = orig - eps;
-                let vm = self
-                    .eval_bins_for(hval, &th_work)
-                    .ok()
-                    .and_then(|(c, _)| c.get(bin_idx).copied())
-                    .map(|v| (v * scale).max(self.floor));
-                th_work[k] = orig;
-                if let (Some(p), Some(m)) = (vp, vm) {
-                    let dv = (p - m) / (2.0 * eps);
-                    if dv != 0.0 && dv.is_finite() {
-                        vm_ref.accum_grad_at(x, params, adjoint * dv, grad_out);
-                    }
+        for (k, vm_ref) in self.vmorphs.iter().enumerate() {
+            if let Some(row) = ddens_dth.get(k) {
+                let dv = row.get(bin_idx).copied().unwrap_or(0.0);
+                if dv != 0.0 && dv.is_finite() {
+                    vm_ref.accum_grad_at(x, params, adjoint * dv, grad_out);
                 }
             }
         }

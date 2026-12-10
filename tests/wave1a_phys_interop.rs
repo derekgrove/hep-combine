@@ -510,7 +510,12 @@ fn phys04_phys05_phys06_phys11_phys14_phys15_physics_model_correctness() {
             .unwrap_or_else(|e| panic!("{alias} must remain valid: {e}"));
     }
 
-    // PHYS-11: No substring `contains("hmm")` heuristic! `kappa_mu` only added via `dohmm=1`
+    // PHYS-11 + REV-28: Exact decay-channel matching (no substring `contains("hmm")` false
+    // positives) with Combine's `promote_hmm = True` default:
+    // - A real `ggH_hmm` signal auto-creates floating nuisance `kappa_mu` (not forced into POIs);
+    // - A non-hmm signal (`ggH_hgg`) inside a channel whose name happens to contain `"hmm"` does
+    //   NOT create `kappa_mu`;
+    // - `dohmm=0|false` disables `kappa_mu`, and `dohmm=1|true` enables floating nuisance `kappa_mu`.
     let hmm_card = "\
 imax 1
 jmax 1
@@ -530,16 +535,54 @@ rate 20 100
     .unwrap();
     assert!(
         !s_k1_def.pois.iter().any(|p| p == "kappa_mu"),
-        "kappa_mu must NOT be auto-promoted by substring heuristic: {:?}",
+        "kappa_mu must float as a nuisance (not forced into POIs) matching Combine: {:?}",
         s_k1_def.pois
     );
+    let kmu_idx = m_k1_default
+        .names
+        .iter()
+        .position(|n| n == "kappa_mu")
+        .expect("default K1 on ggH_hmm card must create floating kappa_mu");
+    assert!(!m_k1_default.constant.contains(&kmu_idx));
+
+    let non_hmm_substr_card = "\
+imax 1
+jmax 1
+kmax 0
+bin ch_hmm_cat
+observation 120
+bin ch_hmm_cat ch_hmm_cat
+process ggH_hgg bkg
+process 0 1
+rate 20 100
+";
+    let mut m_k1_non_hmm = model_from_card(non_hmm_substr_card);
+    apply_physics_model(
+        &mut m_k1_non_hmm,
+        &PhysicsModelSpec::new("K1", vec!["BRU=0".into()]),
+    )
+    .unwrap();
+    assert!(
+        !m_k1_non_hmm.names.iter().any(|n| n == "kappa_mu"),
+        "kappa_mu must NOT be auto-created by channel substring heuristic when signal decay is hgg"
+    );
+
+    let mut m_k1_hmm_off = model_from_card(hmm_card);
+    apply_physics_model(
+        &mut m_k1_hmm_off,
+        &PhysicsModelSpec::new("K1", vec!["BRU=0".into(), "dohmm=false".into()]),
+    )
+    .unwrap();
+    assert!(!m_k1_hmm_off.names.iter().any(|n| n == "kappa_mu"));
+
     let mut m_k1_hmm = model_from_card(hmm_card);
     let s_k1_hmm = apply_physics_model(
         &mut m_k1_hmm,
-        &PhysicsModelSpec::new("K1", vec!["BRU=0".into(), "dohmm=1".into()]),
+        &PhysicsModelSpec::new("K1", vec!["BRU=0".into(), "dohmm=true".into()]),
     )
     .unwrap();
-    assert!(s_k1_hmm.pois.iter().any(|p| p == "kappa_mu"));
+    assert!(m_k1_hmm.names.iter().any(|n| n == "kappa_mu"));
+    assert!(!s_k1_hmm.pois.iter().any(|p| p == "kappa_mu"));
 
     // PHYS-14: Keep Combine no-ops (`dohccgluglu=1` on K2, `UseVisibleMu` on singletMixing);
     //          reject genuinely unimplemented active options!
