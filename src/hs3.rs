@@ -124,6 +124,14 @@ fn classify_binned_dist_role(raw_type: &str) -> Hs3BinnedDistRole {
             | PdfKind::FastVerticalInterpHistPdf2D
             | PdfKind::ModZ
             | PdfKind::SumTwoExp
+            | PdfKind::Lognormal
+            | PdfKind::Novosibirsk
+            | PdfKind::Johnson
+            | PdfKind::ExpPdf
+            | PdfKind::PowerLawPdf
+            | PdfKind::FastVerticalInterpHistPdf
+            | PdfKind::VerticalInterpPdf
+            | PdfKind::MultiVarGaussian
             | PdfKind::Unsupported => Hs3BinnedDistRole::Unsupported,
         },
     }

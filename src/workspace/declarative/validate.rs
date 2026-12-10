@@ -284,6 +284,111 @@ fn validate_functions_and_formulas(graph: &RooWorkspaceGraph) -> Result<(), Stri
                     }
                 }
             }
+            RooFuncDef::CmsHistSum {
+                x,
+                bin_edges,
+                morphpars,
+                coeffpars,
+                binpars,
+                n_procs,
+                n_morphs,
+                process_fields,
+                vmorph_fields,
+                ..
+            } => {
+                if !is_real_arg(graph, x) {
+                    return Err(format!("cms_hist_sum '{fname}': unknown observable '{x}'"));
+                }
+                if !bin_edges.is_empty() {
+                    validate_strictly_increasing(
+                        bin_edges,
+                        &format!("cms_hist_sum '{fname}'.bin_edges"),
+                    )?;
+                }
+                for mp in morphpars {
+                    if !is_real_arg(graph, mp) {
+                        return Err(format!(
+                            "cms_hist_sum '{fname}': unknown morphpar '{mp}'"
+                        ));
+                    }
+                }
+                for cp in coeffpars {
+                    if !is_real_arg(graph, cp) {
+                        return Err(format!(
+                            "cms_hist_sum '{fname}': unknown coeffpar '{cp}'"
+                        ));
+                    }
+                }
+                for bp in binpars {
+                    if !is_real_arg(graph, bp) {
+                        return Err(format!("cms_hist_sum '{fname}': unknown binpar '{bp}'"));
+                    }
+                }
+                if !process_fields.is_empty() && process_fields.len() != *n_procs {
+                    return Err(format!(
+                        "cms_hist_sum '{fname}': process_fields length {} != n_procs {}",
+                        process_fields.len(),
+                        n_procs
+                    ));
+                }
+                if !vmorph_fields.is_empty() && vmorph_fields.len() != n_procs * n_morphs {
+                    return Err(format!(
+                        "cms_hist_sum '{fname}': vmorph_fields length {} != n_procs * n_morphs ({})",
+                        vmorph_fields.len(),
+                        n_procs * n_morphs
+                    ));
+                }
+            }
+            RooFuncDef::CmsHistHorizontalMorph {
+                x,
+                bin_edges,
+                hmorph,
+                hpoints,
+                templates,
+                vmorphs,
+                ..
+            } => {
+                if !is_real_arg(graph, x) {
+                    return Err(format!(
+                        "cms_hist_horizontal_morph '{fname}': unknown observable '{x}'"
+                    ));
+                }
+                if !is_real_arg(graph, hmorph) {
+                    return Err(format!(
+                        "cms_hist_horizontal_morph '{fname}': unknown hmorph parameter '{hmorph}'"
+                    ));
+                }
+                for m in vmorphs {
+                    if !is_real_arg(graph, m) {
+                        return Err(format!(
+                            "cms_hist_horizontal_morph '{fname}': unknown vmorph parameter '{m}'"
+                        ));
+                    }
+                }
+                if !bin_edges.is_empty() {
+                    validate_strictly_increasing(
+                        bin_edges,
+                        &format!("cms_hist_horizontal_morph '{fname}'.bin_edges"),
+                    )?;
+                }
+                if hpoints.len() < 2 {
+                    return Err(format!(
+                        "cms_hist_horizontal_morph '{fname}': requires >= 2 hpoints (got {})",
+                        hpoints.len()
+                    ));
+                }
+                validate_strictly_increasing(
+                    hpoints,
+                    &format!("cms_hist_horizontal_morph '{fname}'.hpoints"),
+                )?;
+                if templates.len() != hpoints.len() {
+                    return Err(format!(
+                        "cms_hist_horizontal_morph '{fname}': templates length {} != hpoints length {}",
+                        templates.len(),
+                        hpoints.len()
+                    ));
+                }
+            }
             RooFuncDef::Unsupported { .. } => {}
         }
     }
@@ -794,6 +899,177 @@ fn validate_single_pdf(
             check_real("f", f)?;
             if let Some(mv) = m {
                 check_real("m", mv)?;
+            }
+        }
+        RooPdfDef::Lognormal { x, m0, k, .. } => {
+            check_real("x", x)?;
+            check_real("m0", m0)?;
+            check_real("k", k)?;
+        }
+        RooPdfDef::Novosibirsk {
+            x,
+            peak,
+            width,
+            tail,
+        } => {
+            check_real("x", x)?;
+            check_real("peak", peak)?;
+            check_real("width", width)?;
+            check_real("tail", tail)?;
+        }
+        RooPdfDef::Johnson {
+            x,
+            mu,
+            lambda,
+            gamma,
+            delta,
+            mass_threshold,
+        } => {
+            check_real("x", x)?;
+            check_real("mu", mu)?;
+            check_real("lambda", lambda)?;
+            check_real("gamma", gamma)?;
+            check_real("delta", delta)?;
+            if let Some(thr) = mass_threshold {
+                if !thr.is_finite() {
+                    return Err(format!(
+                        "johnson pdf '{pname}': non-finite mass_threshold {thr}"
+                    ));
+                }
+            }
+        }
+        RooPdfDef::ExpPdf { x, a1, m, .. } => {
+            check_real("x", x)?;
+            check_real("a1", a1)?;
+            if let Some(mv) = m {
+                check_real("m", mv)?;
+            }
+        }
+        RooPdfDef::PowerLawPdf {
+            x, exponent, m, ..
+        } => {
+            check_real("x", x)?;
+            check_real("exponent", exponent)?;
+            if let Some(mv) = m {
+                check_real("m", mv)?;
+            }
+        }
+        RooPdfDef::FastVerticalInterpHistPdf {
+            x,
+            coefs,
+            funcs,
+            smooth_region,
+            inline_edges,
+            inline_nominal,
+            ..
+        } => {
+            check_real("x", x)?;
+            for c in coefs {
+                check_real("coefs", c)?;
+            }
+            if !smooth_region.is_finite() {
+                return Err(format!(
+                    "fast_vertical_interp_hist '{pname}': non-finite smooth_region"
+                ));
+            }
+            if !inline_nominal.is_empty() {
+                validate_strictly_increasing(
+                    inline_edges,
+                    &format!("fast_vertical_interp_hist '{pname}'.edges"),
+                )?;
+                if inline_nominal.len() + 1 != inline_edges.len() {
+                    return Err(format!(
+                        "fast_vertical_interp_hist '{pname}': nominal length {} != n_bins {}",
+                        inline_nominal.len(),
+                        inline_edges.len().saturating_sub(1)
+                    ));
+                }
+            } else {
+                if funcs.len() != 2 * coefs.len() + 1 {
+                    return Err(format!(
+                        "fast_vertical_interp_hist '{pname}': funcs length ({}) != 1 + 2 * coefs ({})",
+                        funcs.len(),
+                        2 * coefs.len() + 1
+                    ));
+                }
+                for f in funcs {
+                    check_pdf("funcs", f)?;
+                }
+            }
+        }
+        RooPdfDef::VerticalInterpPdf {
+            funcs,
+            coefs,
+            quadratic_region,
+            pdf_floor,
+            integral_floor,
+            ..
+        } => {
+            for c in coefs {
+                check_real("coefs", c)?;
+            }
+            if funcs.len() != 2 * coefs.len() + 1 {
+                return Err(format!(
+                    "vertical_interp '{pname}': funcs length ({}) != 1 + 2 * coefs ({})",
+                    funcs.len(),
+                    2 * coefs.len() + 1
+                ));
+            }
+            for f in funcs {
+                check_pdf("funcs", f)?;
+            }
+            if !quadratic_region.is_finite()
+                || !pdf_floor.is_finite()
+                || !integral_floor.is_finite()
+            {
+                return Err(format!(
+                    "vertical_interp '{pname}': non-finite quadratic_region/floor"
+                ));
+            }
+        }
+        RooPdfDef::MultiVarGaussian {
+            x,
+            mu,
+            cov,
+            precision,
+        } => {
+            if x.is_empty() {
+                return Err(format!("multivar_gaussian '{pname}': empty x vector"));
+            }
+            if x.len() != mu.len() {
+                return Err(format!(
+                    "multivar_gaussian '{pname}': x length {} != mu length {}",
+                    x.len(),
+                    mu.len()
+                ));
+            }
+            for xi in x {
+                check_real("x", xi)?;
+            }
+            for mi in mu {
+                check_real("mu", mi)?;
+            }
+            let d2 = x.len() * x.len();
+            if cov.is_empty() && precision.is_empty() {
+                return Err(format!(
+                    "multivar_gaussian '{pname}': requires non-empty 'cov' or 'precision' matrix"
+                ));
+            }
+            if !cov.is_empty() && (cov.len() != d2 || cov.iter().any(|v| !v.is_finite())) {
+                return Err(format!(
+                    "multivar_gaussian '{pname}': cov must have {} finite entries (got {})",
+                    d2,
+                    cov.len()
+                ));
+            }
+            if !precision.is_empty()
+                && (precision.len() != d2 || precision.iter().any(|v| !v.is_finite()))
+            {
+                return Err(format!(
+                    "multivar_gaussian '{pname}': precision must have {} finite entries (got {})",
+                    d2,
+                    precision.len()
+                ));
             }
         }
         RooPdfDef::Unsupported { .. } => {}

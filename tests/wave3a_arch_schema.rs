@@ -83,9 +83,9 @@ fn assert_close(got: f64, want: f64, tol: f64, label: &str) {
 
 #[test]
 fn pdf_and_func_schema_registry_exhaustive_integrity() {
-    // All 34 RooPdfDef variants & all 14 RooFuncDef variants must be registered.
-    assert_eq!(PDF_SCHEMAS.len(), 34, "expected 34 RooPdfDef schema specs");
-    assert_eq!(FUNC_SCHEMAS.len(), 14, "expected 14 RooFuncDef schema specs");
+    // All 42 RooPdfDef variants & all 16 RooFuncDef variants must be registered.
+    assert_eq!(PDF_SCHEMAS.len(), 42, "expected 42 RooPdfDef schema specs");
+    assert_eq!(FUNC_SCHEMAS.len(), 16, "expected 16 RooFuncDef schema specs");
 
     let mut seen_pdf_kinds: HashSet<PdfKind> = HashSet::new();
     let mut seen_toml_kinds: HashSet<&str> = HashSet::new();
@@ -272,6 +272,15 @@ fn all_34_pdf_variants_and_all_14_func_variants_full_toml_and_hs3_roundtrip() {
         make_var("mz_c", 0.5, 0.0, 5.0, false),
         make_var("mz_m", 91.2, 85.0, 95.0, true),
         make_var("mz_w", 2.5, 1.0, 5.0, true),
+        make_var("ln_k", 1.15, 1.01, 2.0, false),
+        make_var("novo_tail", 0.25, -2.0, 2.0, false),
+        make_var("john_gam", 0.2, -5.0, 5.0, false),
+        make_var("john_del", 1.5, 0.2, 5.0, false),
+        make_var("mh", 125.0, 120.0, 130.0, false),
+        make_var("mvg_x1", 0.1, -5.0, 5.0, false),
+        make_var("mvg_x2", -0.1, -5.0, 5.0, false),
+        make_var("mvg_m1", 0.0, -5.0, 5.0, true),
+        make_var("mvg_m2", 0.0, -5.0, 5.0, true),
     ] {
         ws.variables.insert(k, v);
     }
@@ -427,6 +436,61 @@ fn all_34_pdf_variants_and_all_14_func_variants_full_toml_and_hs3_roundtrip() {
             func: "f_cmshist".to_string(),
             err: "f_cmserr".to_string(),
             idx: 0,
+        },
+    );
+    ws.functions.insert(
+        "f_cmssum".to_string(),
+        RooFuncDef::CmsHistSum {
+            x: "x".to_string(),
+            bin_edges: vec![100.0, 120.0, 140.0, 160.0],
+            bin_widths: vec![20.0, 20.0, 20.0],
+            morphpars: vec!["theta".to_string()],
+            coeffpars: vec!["c0".to_string()],
+            binpars: vec![
+                "bb_bin0".to_string(),
+                "bb_bin1".to_string(),
+                "bb_bin2".to_string(),
+            ],
+            n_procs: 1,
+            n_morphs: 1,
+            storage: vec![
+                vec![0.5, 1.2, 0.4],
+                vec![0.0, 0.0, 0.0],
+                vec![0.1, 0.2, 0.1],
+            ],
+            process_fields: vec![0],
+            vmorph_fields: vec![1],
+            bin_errors: vec![vec![0.05, 0.1, 0.04]],
+            vtype: vec![0],
+            vsmooth_par: vec![1.0],
+            bintypes: vec![vec![1], vec![1], vec![1]],
+        },
+    );
+    ws.functions.insert(
+        "f_cmshmorph".to_string(),
+        RooFuncDef::CmsHistHorizontalMorph {
+            x: "x".to_string(),
+            bin_edges: vec![100.0, 120.0, 140.0, 160.0],
+            bin_widths: vec![20.0, 20.0, 20.0],
+            bin_errors: vec![0.05, 0.1, 0.04],
+            hmorph: "mh".to_string(),
+            hpoints: vec![120.0, 125.0, 130.0],
+            templates: vec![
+                vec![0.8, 0.9, 0.3],
+                vec![0.5, 1.2, 0.4],
+                vec![0.3, 0.9, 0.8],
+            ],
+            vmorphs: vec!["theta".to_string()],
+            vmorph_templates: vec![
+                vec![(vec![0.75, 0.85, 0.25], vec![0.85, 0.95, 0.35])],
+                vec![(vec![0.45, 1.10, 0.35], vec![0.55, 1.30, 0.45])],
+                vec![(vec![0.25, 0.85, 0.75], vec![0.35, 0.95, 0.85])],
+            ],
+            htype: 1,
+            mtype: 0,
+            vtype: 0,
+            vsmooth_par: 1.0,
+            divide_by_width: true,
         },
     );
     ws.functions.insert(
@@ -745,6 +809,87 @@ fn all_34_pdf_variants_and_all_14_func_variants_full_toml_and_hs3_roundtrip() {
                 f: "frac".into(),
                 m: Some("mean".into()),
                 offset: true,
+            },
+        ),
+        (
+            "p_lognormal",
+            RooPdfDef::Lognormal {
+                x: "x".into(),
+                m0: "mean".into(),
+                k: "ln_k".into(),
+                use_standard_parametrization: false,
+            },
+        ),
+        (
+            "p_novosibirsk",
+            RooPdfDef::Novosibirsk {
+                x: "x".into(),
+                peak: "mean".into(),
+                width: "sigma".into(),
+                tail: "novo_tail".into(),
+            },
+        ),
+        (
+            "p_johnson",
+            RooPdfDef::Johnson {
+                x: "x".into(),
+                mu: "mean".into(),
+                lambda: "sigma".into(),
+                gamma: "john_gam".into(),
+                delta: "john_del".into(),
+                mass_threshold: Some(100.0),
+            },
+        ),
+        (
+            "p_exppdf",
+            RooPdfDef::ExpPdf {
+                x: "x".into(),
+                a1: "lam".into(),
+                m: Some("mz_m".into()),
+                offset: true,
+            },
+        ),
+        (
+            "p_powlawpdf",
+            RooPdfDef::PowerLawPdf {
+                x: "x".into(),
+                exponent: "arg_p".into(),
+                m: None,
+                offset: true,
+            },
+        ),
+        (
+            "p_fvi1d",
+            RooPdfDef::FastVerticalInterpHistPdf {
+                x: "x".into(),
+                coefs: vec!["theta".into()],
+                funcs: vec![],
+                smooth_region: 1.0,
+                smooth_algo: 6,
+                inline_edges: vec![100.0, 120.0, 140.0, 160.0],
+                inline_nominal: vec![0.01, 0.03, 0.01],
+                inline_morph_diffs: vec![vec![0.002, -0.004, 0.002]],
+                inline_morph_sums: vec![vec![0.0, 0.0, 0.0]],
+            },
+        ),
+        (
+            "p_vinterp",
+            RooPdfDef::VerticalInterpPdf {
+                funcs: vec!["p_gauss".into(), "p_cb".into(), "p_bw".into()],
+                coefs: vec!["theta".into()],
+                quadratic_region: 1.0,
+                quadratic_algo: 0,
+                pdf_floor: 1e-10,
+                integral_floor: 1e-10,
+            },
+        ),
+        (
+            "p_mvg",
+            RooPdfDef::MultiVarGaussian {
+                x: vec!["mvg_x1".into(), "mvg_x2".into()],
+                mu: vec!["mvg_m1".into(), "mvg_m2".into()],
+                cov: vec![1.0, 0.5, 0.5, 1.0],
+                precision: vec![],
             },
         ),
         (

@@ -1295,15 +1295,30 @@ fn summarize_workspace_reports_model_multipdf_datasets_and_unsupported_classes()
         "missing MultiPdf cFactor:\n{s_hgg}"
     );
     assert!(
-        s_hgg.contains("WARNING: Unsupported Custom C++ Classes"),
-        "missing Unsupported warning:\n{s_hgg}"
-    );
-    assert!(
-        s_hgg.contains("RooNovosibirsk"),
-        "missing RooNovosibirsk class:\n{s_hgg}"
+        s_hgg.contains("Novosibirsk("),
+        "missing natively decoded Novosibirsk summary:\n{s_hgg}"
     );
     assert!(s_hgg.contains("data_unw"), "missing dataset:\n{s_hgg}");
     assert!(s_hgg.contains("data_hist"), "missing data_hist:\n{s_hgg}");
+
+    // Verify Unsupported custom C++ PDFs still emit the Unsupported warning section.
+    let mut hgg_unsup = hgg.clone();
+    hgg_unsup.pdfs.insert(
+        "pdf_custom".into(),
+        RooPdfDef::Unsupported {
+            class_name: "MyCustomExoticPdf".into(),
+            servers: vec!["CMS_hgg_mass".into()],
+        },
+    );
+    let s_unsup = summarize_workspace(&hgg_unsup);
+    assert!(
+        s_unsup.contains("WARNING: Unsupported Custom C++ Classes"),
+        "missing Unsupported warning:\n{s_unsup}"
+    );
+    assert!(
+        s_unsup.contains("MyCustomExoticPdf"),
+        "missing MyCustomExoticPdf class:\n{s_unsup}"
+    );
 
     let t2w = read_rooworkspace(&fixture_path("t2w_parametric_ws.root"), None).expect("t2w");
     let s_t2w = summarize_workspace(&t2w);

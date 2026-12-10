@@ -11,7 +11,7 @@ use crate::formula::Expr;
 
 use super::analytic::domain_1d;
 use super::special::{
-    adaptive_integrate_vec_typed, adaptive_integrate_vec_typed_min_panels,
+    adaptive_integrate_vec_typed, adaptive_integrate_vec_typed_min_panels, gauss_legendre_32,
     graded_mesh_edges_params, QuadConfig, QuadError,
 };
 use super::{ParamRef, Pdf};
@@ -1523,11 +1523,15 @@ pub enum HistInterpolation {
     /// Order 1: continuous piecewise-linear interpolation between bin centers $(c_i, d_i)$,
     /// flat in $[e_0, c_0]$ and $[c_{B-1}, e_B]$.
     Linear,
+    /// Order $k \ge 2$: RooFit `RooDataHist::interpolateDim` local Lagrange/Neville polynomial
+    /// interpolation over neighboring bin centers with mirrored boundary ghost bins (`WS-11`).
+    Polynomial(usize),
 }
 
 /// 1D histogram template PDF (`RooHistPdf`) with arbitrary variable bin edges and exact integration.
 ///
-/// **Dimensional limit:** Supports 1D histograms only (interpolation order 0 or 1).
+/// Supports 1D histograms with interpolation order 0 (piecewise-constant), 1 (piecewise-linear),
+/// and higher-order polynomial interpolation `intOrder >= 2` (`WS-11`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistPdf {
     pub obs_idx: usize,
@@ -1563,6 +1567,13 @@ impl HistPdf {
                 return Err(format!("HistPdf bin {i} content must be finite >= 0, got {c}"));
             }
         }
+        if let HistInterpolation::Polynomial(ord) = self.interpolation {
+            if ord == 0 || ord > 16 {
+                return Err(format!(
+                    "HistPdf polynomial interpolation order must be in 1..=16, got {ord}"
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -1577,13 +1588,94 @@ impl HistPdf {
         0.5 * (self.bin_edges[i] + self.bin_edges[i + 1])
     }
 
-    /// Evaluate unnormalized histogram density at `x`.
-    pub fn eval_unnorm(&self, x: &[f64]) -> f64 {
+    /// Lookup stencil knot `(x_k, d_k)` for bin index `idx`, with RooFit-matching ghost bins
+    /// for `idx < 0` and `idx >= nb`.
+    #[inline]
+    fn stencil_point(&self, idx: isize) -> (f64, f64) {
+        let nb = self.bin_contents.len();
+        if idx < 0 {
+            let w0 = self.bin_edges[1] - self.bin_edges[0];
+            (
+                self.bin_edges[0] + (idx as f64 + 0.5) * w0,
+                self.bin_density(0),
+            )
+        } else if idx >= nb as isize {
+            let w_last = self.bin_edges[nb] - self.bin_edges[nb - 1];
+            (
+                self.bin_edges[nb] + ((idx - nb as isize) as f64 + 0.5) * w_last,
+                self.bin_density(nb - 1),
+            )
+        } else {
+            let u = idx as usize;
+            (self.bin_center(u), self.bin_density(u))
+        }
+    }
+
+    /// Evaluate RooFit `RooDataHist::interpolateDim` degree-`order` Neville polynomial at scalar `xv`.
+    fn eval_polynomial_scalar(&self, xv: f64, order: usize) -> f64 {
+        let nb = self.bin_contents.len();
+        if nb == 1 {
+            return self.bin_density(0);
+        }
+        // Largest bin-center index `j` with `bin_center(j) <= xv` (or `-1` if `xv < bin_center(0)`).
+        let j: isize = if xv < self.bin_center(0) {
+            -1
+        } else if xv >= self.bin_center(nb - 1) {
+            (nb - 1) as isize
+        } else {
+            let mut lo = 0usize;
+            let mut hi = nb - 1;
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2;
+                if self.bin_center(mid) <= xv {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo as isize
+        };
+        let eff_order = order.min(16);
+        let half_l = (eff_order / 2) as isize;
+        let half_r = eff_order.div_ceil(2) as isize;
+        let (idx_lo, idx_hi) = if eff_order.is_multiple_of(2) {
+            let center = j.clamp(0, nb as isize - 1);
+            ((center - half_l).max(-1), (center + half_r).min(nb as isize))
+        } else {
+            ((j - half_l).max(-1), (j + half_r).min(nb as isize))
+        };
+        let m = (idx_hi - idx_lo + 1).max(1) as usize;
+        let mut xs = [0.0_f64; 17];
+        let mut p = [0.0_f64; 17];
+        let n_pts = m.min(xs.len());
+        for k in 0..n_pts {
+            let (xk, yk) = self.stencil_point(idx_lo + k as isize);
+            xs[k] = xk;
+            p[k] = yk;
+        }
+        // Neville's table for exact degree-(n_pts - 1) polynomial evaluation.
+        for level in 1..n_pts {
+            for i in (level..n_pts).rev() {
+                let denom = xs[i] - xs[i - level];
+                if denom.abs() > 0.0 {
+                    p[i] = ((xv - xs[i - level]) * p[i] - (xv - xs[i]) * p[i - 1]) / denom;
+                }
+            }
+        }
+        let val = p[n_pts - 1];
+        if val.is_finite() {
+            val.max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Evaluate unnormalized histogram density at scalar observable coordinate `xv`.
+    pub fn eval_unnorm_scalar(&self, xv: f64) -> f64 {
         let nb = self.bin_contents.len();
         if nb == 0 || self.bin_edges.len() != nb + 1 {
             return 0.0;
         }
-        let xv = x.get(self.obs_idx).copied().unwrap_or(f64::NAN);
         let x_lo = self.bin_edges[0];
         let x_hi = self.bin_edges[nb];
         if !xv.is_finite() || xv < x_lo || xv > x_hi {
@@ -1631,7 +1723,14 @@ impl HistPdf {
                 let t = (xv - ci) / (cj - ci);
                 di + t * (dj - di)
             }
+            HistInterpolation::Polynomial(order) => self.eval_polynomial_scalar(xv, order),
         }
+    }
+
+    /// Evaluate unnormalized histogram density at `x`.
+    pub fn eval_unnorm(&self, x: &[f64]) -> f64 {
+        let xv = x.get(self.obs_idx).copied().unwrap_or(f64::NAN);
+        self.eval_unnorm_scalar(xv)
     }
 
     /// Build piecewise-linear segments `(a, b, da, db)` for exact integration & sampling of Linear mode.
@@ -1655,6 +1754,21 @@ impl HistPdf {
         let c_last = self.bin_center(nb - 1);
         let d_last = self.bin_density(nb - 1);
         segs.push((c_last, self.bin_edges[nb], d_last, d_last));
+        segs
+    }
+
+    /// Sorted knot intervals `(a, b)` on which `Polynomial(order)` uses a single fixed stencil.
+    fn polynomial_segments(&self) -> Vec<(f64, f64)> {
+        let nb = self.bin_contents.len();
+        let mut segs = Vec::with_capacity(nb + 1);
+        if nb == 0 {
+            return segs;
+        }
+        segs.push((self.bin_edges[0], self.bin_center(0)));
+        for i in 0..(nb - 1) {
+            segs.push((self.bin_center(i), self.bin_center(i + 1)));
+        }
+        segs.push((self.bin_center(nb - 1), self.bin_edges[nb]));
         segs
     }
 
@@ -1694,10 +1808,23 @@ impl HistPdf {
                 }
                 Ok(sum)
             }
+            HistInterpolation::Polynomial(order) => {
+                let mut sum = 0.0_f64;
+                for (sa, sb) in self.polynomial_segments() {
+                    let a = lo.max(sa);
+                    let b = hi.min(sb);
+                    if b > a {
+                        // 32-pt Gauss-Legendre is exact to machine precision for any polynomial
+                        // up to degree 63 on a fixed-stencil segment.
+                        sum += gauss_legendre_32(a, b, |xv| self.eval_polynomial_scalar(xv, order));
+                    }
+                }
+                Ok(sum)
+            }
         }
     }
 
-    /// Exact inverse-CDF sampling on `[lo, hi]`.
+    /// Exact inverse-CDF (or piecewise majorant rejection for `Polynomial`) sampling on `[lo, hi]`.
     pub fn sample_1d(&self, lo: f64, hi: f64, n: usize, rng: &mut Rng) -> Result<Vec<f64>, String> {
         self.validate()?;
         let mut out = Vec::with_capacity(n);
@@ -1766,6 +1893,50 @@ impl HistPdf {
                     out.push(a + s * (b - a));
                 }
             }
+            HistInterpolation::Polynomial(order) => {
+                // Piecewise-majorant rejection sampling over polynomial segments.
+                let mut segs: Vec<(f64, f64, f64, f64)> = Vec::new(); // (a, b, cap, cum_area)
+                let mut total_area = 0.0_f64;
+                for (sa, sb) in self.polynomial_segments() {
+                    let a = lo.max(sa);
+                    let b = hi.min(sb);
+                    if b > a {
+                        let mut mx = 0.0_f64;
+                        for k in 0..=16 {
+                            let xv = a + (b - a) * (k as f64 / 16.0);
+                            mx = mx.max(self.eval_polynomial_scalar(xv, order));
+                        }
+                        if mx > 0.0 {
+                            let cap = mx * 1.15;
+                            total_area += cap * (b - a);
+                            segs.push((a, b, cap, total_area));
+                        }
+                    }
+                }
+                if total_area <= 0.0 {
+                    return Err("HistPdf has zero probability mass on sampling domain".into());
+                }
+                let max_iters = n.saturating_mul(200).max(50_000);
+                let mut iters = 0usize;
+                while out.len() < n {
+                    iters += 1;
+                    if iters > max_iters {
+                        return Err(
+                            "HistPdf polynomial rejection sampler exceeded iteration limit".into(),
+                        );
+                    }
+                    let target = rng.uniform() * total_area;
+                    let idx = segs
+                        .partition_point(|&(_, _, _, c)| c < target)
+                        .min(segs.len() - 1);
+                    let (a, b, cap, _) = segs[idx];
+                    let xv = a + rng.uniform() * (b - a);
+                    let fx = self.eval_polynomial_scalar(xv, order);
+                    if rng.uniform() * cap <= fx {
+                        out.push(xv);
+                    }
+                }
+            }
         }
         Ok(out)
     }
@@ -1797,13 +1968,16 @@ impl HistPdf {
         feats
     }
 
-    /// Exact discontinuity / kink breakpoints (`bin_edges`, plus `bin_centers` for Linear mode).
+    /// Exact discontinuity / kink breakpoints (`bin_edges`, plus `bin_centers` for Linear/Polynomial).
     pub(crate) fn breakpoints_at(&self, obs_idx: usize) -> Vec<f64> {
         if self.obs_idx != obs_idx {
             return Vec::new();
         }
         let mut bps = self.bin_edges.clone();
-        if self.interpolation == HistInterpolation::Linear {
+        if matches!(
+            self.interpolation,
+            HistInterpolation::Linear | HistInterpolation::Polynomial(_)
+        ) {
             for i in 0..self.bin_contents.len() {
                 bps.push(self.bin_center(i));
             }
@@ -2428,6 +2602,12 @@ impl ProdPdf {
                 Pdf::FftConv(p) => vec![p.obs_idx],
                 Pdf::ModZ(p) => vec![p.obs_idx],
                 Pdf::SumTwoExp(p) => vec![p.obs_idx],
+                Pdf::Lognormal(p) => vec![p.obs_idx],
+                Pdf::Novosibirsk(p) => vec![p.obs_idx],
+                Pdf::Johnson(p) => vec![p.obs_idx],
+                Pdf::ExpPdf(p) => vec![p.obs_idx],
+                Pdf::PowerLawPdf(p) => vec![p.obs_idx],
+                Pdf::VerticalInterp(p) => vec![p.obs_idx],
                 Pdf::FastVerticalInterpHist2D(p) => {
                     if p.conditional {
                         vec![p.obs_y]
@@ -3894,6 +4074,301 @@ impl ParametricHistPdf {
         out.push(self.obs_idx);
         for y in &self.bin_yields {
             y.collect_obs(out);
+        }
+    }
+}
+
+// ============================================================================
+// 7. VerticalInterpPdf (Combine VerticalInterpPdf over arbitrary child PDFs)
+// ============================================================================
+
+/// General vertical interpolation combinator matching CMS Combine's `VerticalInterpPdf`:
+/// morphs a nominal PDF $f_0(x)$ with pairs of $(f^+_k(x), f^-_k(x))$ variation PDFs controlled
+/// by morphing nuisances $\theta_k$, with exact analytic gradients and adaptive quadrature.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerticalInterpPdf {
+    pub obs_idx: usize,
+    pub nominal: Box<Pdf>,
+    /// `(theta, up_pdf, down_pdf)` per morphing nuisance parameter.
+    pub morphs: Vec<(ParamRef, Pdf, Pdf)>,
+    /// Quadratic/smooth transition half-width (`_quadraticRegion`, `0` = piecewise linear).
+    pub quadratic_region: f64,
+    /// Morphing mode (`>= 0`: additive; `< 0`: log-multiplicative).
+    pub quadratic_algo: i32,
+    /// Lower density floor (`_pdfFloorVal`, default `1e-15`).
+    pub pdf_floor: f64,
+}
+
+impl VerticalInterpPdf {
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.quadratic_region.is_finite() || self.quadratic_region < 0.0 {
+            return Err(format!(
+                "VerticalInterpPdf: quadratic_region must be finite and >= 0, got {}",
+                self.quadratic_region
+            ));
+        }
+        if !self.pdf_floor.is_finite() || self.pdf_floor < 0.0 {
+            return Err(format!(
+                "VerticalInterpPdf: pdf_floor must be finite and >= 0, got {}",
+                self.pdf_floor
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn smooth_step_and_deriv(theta: f64, region: f64, algo: i32) -> (f64, f64) {
+        if region <= 0.0 || theta.abs() >= region {
+            let sgn = if theta > 0.0 {
+                1.0
+            } else if theta < 0.0 {
+                -1.0
+            } else {
+                0.0
+            };
+            (sgn, sgn)
+        } else if algo == 0 {
+            let u = theta / region;
+            (u, 2.0 * u)
+        } else {
+            let u = theta / region;
+            let u2 = u * u;
+            let h = 0.125 * u * (u2 * (3.0 * u2 - 10.0) + 15.0);
+            let dh = 0.125 * (15.0 * u2 * u2 - 30.0 * u2 + 15.0);
+            (h, h + u * dh)
+        }
+    }
+
+    pub fn eval_unnorm_and_grad(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> f64 {
+        let want_grad = !grad_out.is_empty();
+        let ng = grad_out.len();
+        let mut g0 = if want_grad {
+            vec![0.0_f64; ng]
+        } else {
+            Vec::new()
+        };
+        let f0 = self.nominal.eval_unnorm_and_grad(x, params, &mut g0);
+        if !f0.is_finite() {
+            return self.pdf_floor;
+        }
+        if self.morphs.is_empty() {
+            if f0 > self.pdf_floor {
+                if want_grad {
+                    for i in 0..ng {
+                        grad_out[i] += g0[i];
+                    }
+                }
+                return f0;
+            }
+            return self.pdf_floor;
+        }
+
+        if self.quadratic_algo < 0 {
+            if f0 <= 0.0 {
+                return self.pdf_floor;
+            }
+            let mut log_val = f0.ln();
+            let mut dlog_df0 = 1.0 / f0;
+            let mut local_g = if want_grad {
+                vec![0.0_f64; ng]
+            } else {
+                Vec::new()
+            };
+            let mut gu = if want_grad {
+                vec![0.0_f64; ng]
+            } else {
+                Vec::new()
+            };
+            let mut gd = if want_grad {
+                vec![0.0_f64; ng]
+            } else {
+                Vec::new()
+            };
+            for (theta_ref, up_pdf, dn_pdf) in &self.morphs {
+                let th = theta_ref.eval_at(x, params);
+                let (h, d_th_h) =
+                    Self::smooth_step_and_deriv(th, self.quadratic_region, self.quadratic_algo);
+                if want_grad {
+                    gu.fill(0.0);
+                    gd.fill(0.0);
+                }
+                let fu = up_pdf.eval_unnorm_and_grad(x, params, &mut gu);
+                let fd = dn_pdf.eval_unnorm_and_grad(x, params, &mut gd);
+                let hi = if fu > 0.0 { (fu / f0).ln() } else { 0.0 };
+                let lo = if fd > 0.0 { (fd / f0).ln() } else { 0.0 };
+                let diff = hi - lo;
+                let sum = hi + lo;
+                log_val += 0.5 * th * (diff + h * sum);
+                if want_grad {
+                    let w_u = 0.5 * th * (1.0 + h);
+                    let w_d = 0.5 * th * (h - 1.0);
+                    let d_th = 0.5 * (diff + d_th_h * sum);
+                    if d_th != 0.0 && d_th.is_finite() {
+                        theta_ref.accum_grad_at(x, params, d_th, &mut local_g);
+                    }
+                    if fu > 0.0 && w_u != 0.0 {
+                        let s = w_u / fu;
+                        for i in 0..ng {
+                            local_g[i] += s * gu[i];
+                        }
+                        dlog_df0 -= w_u / f0;
+                    }
+                    if fd > 0.0 && w_d != 0.0 {
+                        let s = w_d / fd;
+                        for i in 0..ng {
+                            local_g[i] += s * gd[i];
+                        }
+                        dlog_df0 -= w_d / f0;
+                    }
+                }
+            }
+            let val = log_val.clamp(-700.0, 700.0).exp();
+            if val > self.pdf_floor && val.is_finite() {
+                if want_grad {
+                    for i in 0..ng {
+                        grad_out[i] += val * (local_g[i] + dlog_df0 * g0[i]);
+                    }
+                }
+                val
+            } else {
+                self.pdf_floor
+            }
+        } else {
+            let mut val = f0;
+            let mut df_df0 = 1.0_f64;
+            let mut local_g = if want_grad {
+                vec![0.0_f64; ng]
+            } else {
+                Vec::new()
+            };
+            let mut gu = if want_grad {
+                vec![0.0_f64; ng]
+            } else {
+                Vec::new()
+            };
+            let mut gd = if want_grad {
+                vec![0.0_f64; ng]
+            } else {
+                Vec::new()
+            };
+            for (theta_ref, up_pdf, dn_pdf) in &self.morphs {
+                let th = theta_ref.eval_at(x, params);
+                let (h, d_th_h) =
+                    Self::smooth_step_and_deriv(th, self.quadratic_region, self.quadratic_algo);
+                if want_grad {
+                    gu.fill(0.0);
+                    gd.fill(0.0);
+                }
+                let fu = up_pdf.eval_unnorm_and_grad(x, params, &mut gu);
+                let fd = dn_pdf.eval_unnorm_and_grad(x, params, &mut gd);
+                let hi = fu - f0;
+                let lo = fd - f0;
+                let diff = hi - lo;
+                let sum = hi + lo;
+                val += 0.5 * th * (diff + h * sum);
+                if want_grad {
+                    let w_u = 0.5 * th * (1.0 + h);
+                    let w_d = 0.5 * th * (h - 1.0);
+                    let d_th = 0.5 * (diff + d_th_h * sum);
+                    if d_th != 0.0 && d_th.is_finite() {
+                        theta_ref.accum_grad_at(x, params, d_th, &mut local_g);
+                    }
+                    for i in 0..ng {
+                        local_g[i] += w_u * gu[i] + w_d * gd[i];
+                    }
+                    df_df0 -= w_u + w_d;
+                }
+            }
+            if val > self.pdf_floor && val.is_finite() {
+                if want_grad {
+                    for i in 0..ng {
+                        grad_out[i] += local_g[i] + df_df0 * g0[i];
+                    }
+                }
+                val
+            } else {
+                self.pdf_floor
+            }
+        }
+    }
+
+    pub fn integral_and_grad_at(
+        &self,
+        cond_x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        let (lo, hi) = domain_1d(domain, self.obs_idx)?;
+        let want_grad = !grad_out.is_empty();
+        let ng = grad_out.len();
+        let max_obs = cond_x.len().max(self.obs_idx + 1);
+        let mut x_buf = vec![0.0_f64; max_obs];
+        for (i, &v) in cond_x.iter().enumerate() {
+            x_buf[i] = v;
+        }
+        let mut feats = self.nominal.features_at(self.obs_idx, cond_x, domain, params);
+        for (_, up, dn) in &self.morphs {
+            feats.extend(up.features_at(self.obs_idx, cond_x, domain, params));
+            feats.extend(dn.features_at(self.obs_idx, cond_x, domain, params));
+        }
+        dedup_features(&mut feats);
+        let mut bps = self
+            .nominal
+            .breakpoints_at(self.obs_idx, cond_x, domain, params);
+        for (_, up, dn) in &self.morphs {
+            bps.extend(up.breakpoints_at(self.obs_idx, cond_x, domain, params));
+            bps.extend(dn.breakpoints_at(self.obs_idx, cond_x, domain, params));
+        }
+        let edges = graded_mesh_edges_params(lo, hi, 32, &feats, &bps, 0.5, 12.0, 1.4);
+        let cfg = QuadConfig {
+            rtol: 1e-10,
+            atol: 0.0,
+            max_depth: 18,
+        };
+        let (total_val, seg_grad) = adaptive_integrate_vec_typed(
+            lo,
+            hi,
+            if want_grad { ng } else { 0 },
+            cfg,
+            &edges,
+            |xv, g| {
+                g.fill(0.0);
+                x_buf[self.obs_idx] = xv;
+                self.eval_unnorm_and_grad(&x_buf, params, g)
+            },
+        )
+        .map_err(|e| {
+            quad_error_to_engine(
+                e,
+                format!("VerticalInterpPdf quadrature failed on [{lo}, {hi}]"),
+            )
+            .to_string()
+        })?;
+        if want_grad {
+            for (dst, src) in grad_out.iter_mut().zip(seg_grad) {
+                *dst += src;
+            }
+        }
+        Ok(total_val)
+    }
+
+    pub fn collect_params(&self, out: &mut Vec<usize>) {
+        self.nominal.collect_params(out);
+        for (th, up, dn) in &self.morphs {
+            th.collect_params(out);
+            up.collect_params(out);
+            dn.collect_params(out);
+        }
+    }
+
+    pub fn collect_obs(&self, out: &mut Vec<usize>) {
+        out.push(self.obs_idx);
+        self.nominal.collect_obs(out);
+        for (th, up, dn) in &self.morphs {
+            th.collect_obs(out);
+            up.collect_obs(out);
+            dn.collect_obs(out);
         }
     }
 }

@@ -70,6 +70,14 @@ pub const HS3_DIST_FFT_CONV: &str = "fft_conv_dist";
 pub const HS3_DIST_FAST_VERTICAL_INTERP_HIST_2D: &str = "fast_vertical_interp_hist_2d_dist";
 pub const HS3_DIST_MOD_Z: &str = "mod_z_dist";
 pub const HS3_DIST_SUM_TWO_EXP: &str = "sum_two_exp_dist";
+pub const HS3_DIST_ROO_LOGNORMAL: &str = "roolognormal_dist";
+pub const HS3_DIST_NOVOSIBIRSK: &str = "novosibirsk_dist";
+pub const HS3_DIST_JOHNSON: &str = "johnson_dist";
+pub const HS3_DIST_EXP_PDF: &str = "exp_pdf_dist";
+pub const HS3_DIST_POWER_LAW_PDF: &str = "power_law_pdf_dist";
+pub const HS3_DIST_FAST_VERTICAL_INTERP_HIST: &str = "fast_vertical_interp_hist_dist";
+pub const HS3_DIST_VERTICAL_INTERP: &str = "vertical_interp_dist";
+pub const HS3_DIST_MULTIVAR_GAUSSIAN: &str = "multivar_gaussian_dist";
 pub const HS3_DIST_UNSUPPORTED: &str = "unsupported_dist";
 
 // =============================================================================
@@ -125,6 +133,14 @@ pub enum PdfKind {
     FastVerticalInterpHistPdf2D,
     ModZ,
     SumTwoExp,
+    Lognormal,
+    Novosibirsk,
+    Johnson,
+    ExpPdf,
+    PowerLawPdf,
+    FastVerticalInterpHistPdf,
+    VerticalInterpPdf,
+    MultiVarGaussian,
     Unsupported,
 }
 
@@ -152,7 +168,7 @@ pub struct PdfSchemaSpec {
     pub canonical_fields: &'static [&'static str],
 }
 
-/// Single authoritative registry table for all 34 [`RooPdfDef`] variants.
+/// Single authoritative registry table for all 42 [`RooPdfDef`] variants.
 pub const PDF_SCHEMAS: &[PdfSchemaSpec] = &[
     PdfSchemaSpec {
         kind: PdfKind::Gaussian,
@@ -897,6 +913,240 @@ pub const PDF_SCHEMAS: &[PdfSchemaSpec] = &[
         canonical_fields: &["x", "a1", "a2", "f"],
     },
     PdfSchemaSpec {
+        kind: PdfKind::Lognormal,
+        display_name: "Lognormal",
+        category: PdfCategory::Analytic,
+        toml_kind: "lognormal",
+        toml_aliases: &["lognormal", "roolognormal", "log_normal"],
+        toml_allowed_keys: &[
+            "name",
+            "kind",
+            "x",
+            "m0",
+            "mu",
+            "median",
+            "k",
+            "sigma",
+            "use_standard_parametrization",
+            "standard",
+        ],
+        hs3_type: HS3_DIST_ROO_LOGNORMAL,
+        hs3_aliases: &[HS3_DIST_ROO_LOGNORMAL, "lognormal_pdf_dist"],
+        hs3_allowed_keys: &[
+            "name",
+            "type",
+            "x",
+            "m0",
+            "mu",
+            "median",
+            "k",
+            "sigma",
+            "use_standard_parametrization",
+            "standard",
+        ],
+        canonical_fields: &["x", "m0", "k"],
+    },
+    PdfSchemaSpec {
+        kind: PdfKind::Novosibirsk,
+        display_name: "Novosibirsk",
+        category: PdfCategory::Analytic,
+        toml_kind: "novosibirsk",
+        toml_aliases: &["novosibirsk", "roonovosibirsk"],
+        toml_allowed_keys: &[
+            "name", "kind", "x", "peak", "mean", "mu", "width", "sigma", "tail",
+        ],
+        hs3_type: HS3_DIST_NOVOSIBIRSK,
+        hs3_aliases: &[HS3_DIST_NOVOSIBIRSK],
+        hs3_allowed_keys: &[
+            "name", "type", "x", "peak", "mean", "mu", "width", "sigma", "tail",
+        ],
+        canonical_fields: &["x", "peak", "width", "tail"],
+    },
+    PdfSchemaSpec {
+        kind: PdfKind::Johnson,
+        display_name: "Johnson",
+        category: PdfCategory::Analytic,
+        toml_kind: "johnson",
+        toml_aliases: &["johnson", "roojohnson", "johnson_su"],
+        toml_allowed_keys: &[
+            "name",
+            "kind",
+            "x",
+            "mass",
+            "mu",
+            "lambda",
+            "gamma",
+            "delta",
+            "mass_threshold",
+        ],
+        hs3_type: HS3_DIST_JOHNSON,
+        hs3_aliases: &[HS3_DIST_JOHNSON, "johnson_su_dist"],
+        hs3_allowed_keys: &[
+            "name",
+            "type",
+            "x",
+            "mass",
+            "mu",
+            "lambda",
+            "gamma",
+            "delta",
+            "mass_threshold",
+        ],
+        canonical_fields: &["x", "mu", "lambda", "gamma", "delta"],
+    },
+    PdfSchemaSpec {
+        kind: PdfKind::ExpPdf,
+        display_name: "ExpPdf",
+        category: PdfCategory::Analytic,
+        toml_kind: "exp_pdf",
+        toml_aliases: &["exp_pdf", "rooexp", "roo_exp_pdf"],
+        toml_allowed_keys: &["name", "kind", "x", "a1", "lambda", "c", "m", "offset"],
+        hs3_type: HS3_DIST_EXP_PDF,
+        hs3_aliases: &[HS3_DIST_EXP_PDF, "rooexp_dist"],
+        hs3_allowed_keys: &["name", "type", "x", "a1", "lambda", "c", "m", "offset"],
+        canonical_fields: &["x", "a1"],
+    },
+    PdfSchemaSpec {
+        kind: PdfKind::PowerLawPdf,
+        display_name: "PowerLawPdf",
+        category: PdfCategory::Analytic,
+        toml_kind: "power_law_pdf",
+        toml_aliases: &["power_law_pdf", "roopowerlaw", "roo_power_law_pdf"],
+        toml_allowed_keys: &[
+            "name", "kind", "x", "exponent", "a1", "c", "alpha", "m", "offset",
+        ],
+        hs3_type: HS3_DIST_POWER_LAW_PDF,
+        hs3_aliases: &[HS3_DIST_POWER_LAW_PDF, "roopowerlaw_dist"],
+        hs3_allowed_keys: &[
+            "name", "type", "x", "exponent", "a1", "c", "alpha", "m", "offset",
+        ],
+        canonical_fields: &["x", "exponent"],
+    },
+    PdfSchemaSpec {
+        kind: PdfKind::FastVerticalInterpHistPdf,
+        display_name: "FastVerticalInterpHistPdf",
+        category: PdfCategory::BinnedTemplate,
+        toml_kind: "fast_vertical_interp_hist",
+        toml_aliases: &[
+            "fast_vertical_interp_hist",
+            "fast_vertical_interp_hist_pdf",
+            "fast_vertical_interp_hist_pdf2",
+            "vertical_interp_hist_pdf",
+        ],
+        toml_allowed_keys: &[
+            "name",
+            "kind",
+            "x",
+            "coefs",
+            "coeffs",
+            "funcs",
+            "pdfs",
+            "smooth_region",
+            "smooth_algo",
+            "edges",
+            "bin_edges",
+            "nominal",
+            "morph_diffs",
+            "morph_sums",
+        ],
+        hs3_type: HS3_DIST_FAST_VERTICAL_INTERP_HIST,
+        hs3_aliases: &[
+            HS3_DIST_FAST_VERTICAL_INTERP_HIST,
+            "fast_vertical_interp_hist_pdf2_dist",
+        ],
+        hs3_allowed_keys: &[
+            "name",
+            "type",
+            "x",
+            "coefs",
+            "coefficients",
+            "funcs",
+            "pdfs",
+            "smooth_region",
+            "smooth_algo",
+            "edges",
+            "bin_edges",
+            "nominal",
+            "morph_diffs",
+            "morph_sums",
+        ],
+        canonical_fields: &["x", "coefs", "funcs"],
+    },
+    PdfSchemaSpec {
+        kind: PdfKind::VerticalInterpPdf,
+        display_name: "VerticalInterpPdf",
+        category: PdfCategory::Composite,
+        toml_kind: "vertical_interp",
+        toml_aliases: &["vertical_interp", "vertical_interp_pdf"],
+        toml_allowed_keys: &[
+            "name",
+            "kind",
+            "funcs",
+            "pdfs",
+            "coefs",
+            "coeffs",
+            "quadratic_region",
+            "smooth_region",
+            "quadratic_algo",
+            "smooth_algo",
+            "pdf_floor",
+            "integral_floor",
+        ],
+        hs3_type: HS3_DIST_VERTICAL_INTERP,
+        hs3_aliases: &[HS3_DIST_VERTICAL_INTERP, "vertical_interp_pdf_dist"],
+        hs3_allowed_keys: &[
+            "name",
+            "type",
+            "funcs",
+            "pdfs",
+            "coefs",
+            "coefficients",
+            "quadratic_region",
+            "smooth_region",
+            "quadratic_algo",
+            "smooth_algo",
+            "pdf_floor",
+            "integral_floor",
+        ],
+        canonical_fields: &["funcs", "coefs"],
+    },
+    PdfSchemaSpec {
+        kind: PdfKind::MultiVarGaussian,
+        display_name: "MultiVarGaussian",
+        category: PdfCategory::Analytic,
+        toml_kind: "multivar_gaussian",
+        toml_aliases: &["multivar_gaussian", "multivariate_gaussian", "mvg"],
+        toml_allowed_keys: &[
+            "name",
+            "kind",
+            "x",
+            "vars",
+            "mu",
+            "mean",
+            "means",
+            "cov",
+            "covariance",
+            "precision",
+            "inv_cov",
+        ],
+        hs3_type: HS3_DIST_MULTIVAR_GAUSSIAN,
+        hs3_aliases: &[HS3_DIST_MULTIVAR_GAUSSIAN, "multivariate_normal_dist"],
+        hs3_allowed_keys: &[
+            "name",
+            "type",
+            "x",
+            "vars",
+            "mu",
+            "mean",
+            "means",
+            "cov",
+            "covariance",
+            "precision",
+            "inv_cov",
+        ],
+        canonical_fields: &["x", "mu", "cov"],
+    },
+    PdfSchemaSpec {
         kind: PdfKind::Unsupported,
         display_name: "Unsupported",
         category: PdfCategory::Unsupported,
@@ -948,6 +1198,14 @@ impl PdfKind {
             RooPdfDef::FastVerticalInterpHistPdf2D { .. } => Self::FastVerticalInterpHistPdf2D,
             RooPdfDef::ModZ { .. } => Self::ModZ,
             RooPdfDef::SumTwoExp { .. } => Self::SumTwoExp,
+            RooPdfDef::Lognormal { .. } => Self::Lognormal,
+            RooPdfDef::Novosibirsk { .. } => Self::Novosibirsk,
+            RooPdfDef::Johnson { .. } => Self::Johnson,
+            RooPdfDef::ExpPdf { .. } => Self::ExpPdf,
+            RooPdfDef::PowerLawPdf { .. } => Self::PowerLawPdf,
+            RooPdfDef::FastVerticalInterpHistPdf { .. } => Self::FastVerticalInterpHistPdf,
+            RooPdfDef::VerticalInterpPdf { .. } => Self::VerticalInterpPdf,
+            RooPdfDef::MultiVarGaussian { .. } => Self::MultiVarGaussian,
             RooPdfDef::Unsupported { .. } => Self::Unsupported,
         }
     }
@@ -989,7 +1247,15 @@ impl PdfKind {
             Self::FastVerticalInterpHistPdf2D => 30,
             Self::ModZ => 31,
             Self::SumTwoExp => 32,
-            Self::Unsupported => 33,
+            Self::Lognormal => 33,
+            Self::Novosibirsk => 34,
+            Self::Johnson => 35,
+            Self::ExpPdf => 36,
+            Self::PowerLawPdf => 37,
+            Self::FastVerticalInterpHistPdf => 38,
+            Self::VerticalInterpPdf => 39,
+            Self::MultiVarGaussian => 40,
+            Self::Unsupported => 41,
         };
         &PDF_SCHEMAS[idx]
     }
@@ -1060,9 +1326,9 @@ pub(crate) fn pdf_children(pdef: &RooPdfDef) -> Vec<&str> {
         }
         RooPdfDef::RealSumPdf { funcs, .. } => funcs.iter().map(String::as_str).collect(),
         RooPdfDef::FftConv { pdf1, pdf2, .. } => vec![pdf1.as_str(), pdf2.as_str()],
-        RooPdfDef::FastVerticalInterpHistPdf2D { funcs, .. } => {
-            funcs.iter().map(String::as_str).collect()
-        }
+        RooPdfDef::FastVerticalInterpHistPdf2D { funcs, .. }
+        | RooPdfDef::FastVerticalInterpHistPdf { funcs, .. }
+        | RooPdfDef::VerticalInterpPdf { funcs, .. } => funcs.iter().map(String::as_str).collect(),
         RooPdfDef::Gaussian { .. }
         | RooPdfDef::CrystalBall { .. }
         | RooPdfDef::DoubleCrystalBall { .. }
@@ -1087,6 +1353,12 @@ pub(crate) fn pdf_children(pdef: &RooPdfDef) -> Vec<&str> {
         | RooPdfDef::ParametricHist { .. }
         | RooPdfDef::ModZ { .. }
         | RooPdfDef::SumTwoExp { .. }
+        | RooPdfDef::Lognormal { .. }
+        | RooPdfDef::Novosibirsk { .. }
+        | RooPdfDef::Johnson { .. }
+        | RooPdfDef::ExpPdf { .. }
+        | RooPdfDef::PowerLawPdf { .. }
+        | RooPdfDef::MultiVarGaussian { .. }
         | RooPdfDef::Unsupported { .. } => Vec::new(),
     }
 }
@@ -1111,6 +1383,8 @@ pub enum FuncKind {
     CmsHistFunc,
     CmsHistFuncWrapper,
     CmsHistErrorPropagator,
+    CmsHistSum,
+    CmsHistHorizontalMorph,
     Unsupported,
 }
 
@@ -1127,7 +1401,7 @@ pub struct FuncSchemaSpec {
     pub hs3_allowed_keys: &'static [&'static str],
 }
 
-/// Single authoritative registry table for all 14 [`RooFuncDef`] variants.
+/// Single authoritative registry table for all 16 [`RooFuncDef`] variants.
 pub const FUNC_SCHEMAS: &[FuncSchemaSpec] = &[
     FuncSchemaSpec {
         kind: FuncKind::Const,
@@ -1339,6 +1613,96 @@ pub const FUNC_SCHEMAS: &[FuncSchemaSpec] = &[
         hs3_allowed_keys: &["name", "type", "x", "funcs", "coeffs", "binpars", "bintypes"],
     },
     FuncSchemaSpec {
+        kind: FuncKind::CmsHistSum,
+        display_name: "CMSHistSum",
+        toml_kind: "cms_hist_sum",
+        toml_aliases: &["cms_hist_sum"],
+        toml_allowed_keys: &[
+            "name",
+            "kind",
+            "x",
+            "bin_edges",
+            "bin_widths",
+            "morphpars",
+            "coeffpars",
+            "binpars",
+            "n_procs",
+            "n_morphs",
+            "storage",
+            "process_fields",
+            "vmorph_fields",
+            "bin_errors",
+            "vtype",
+            "vsmooth_par",
+            "bintypes",
+        ],
+        hs3_type: "cms_hist_sum",
+        hs3_aliases: &["cms_hist_sum"],
+        hs3_allowed_keys: &[
+            "name",
+            "type",
+            "x",
+            "bin_edges",
+            "bin_widths",
+            "morphpars",
+            "coeffpars",
+            "binpars",
+            "n_procs",
+            "n_morphs",
+            "storage",
+            "process_fields",
+            "vmorph_fields",
+            "bin_errors",
+            "vtype",
+            "vsmooth_par",
+            "bintypes",
+        ],
+    },
+    FuncSchemaSpec {
+        kind: FuncKind::CmsHistHorizontalMorph,
+        display_name: "CMSHistHorizontalMorph",
+        toml_kind: "cms_hist_horizontal_morph",
+        toml_aliases: &["cms_hist_horizontal_morph", "cms_hist_hmorph"],
+        toml_allowed_keys: &[
+            "name",
+            "kind",
+            "x",
+            "bin_edges",
+            "bin_widths",
+            "bin_errors",
+            "hmorph",
+            "hpoints",
+            "templates",
+            "vmorphs",
+            "vmorph_templates",
+            "htype",
+            "mtype",
+            "vtype",
+            "vsmooth_par",
+            "divide_by_width",
+        ],
+        hs3_type: "cms_hist_horizontal_morph",
+        hs3_aliases: &["cms_hist_horizontal_morph", "cms_hist_hmorph"],
+        hs3_allowed_keys: &[
+            "name",
+            "type",
+            "x",
+            "bin_edges",
+            "bin_widths",
+            "bin_errors",
+            "hmorph",
+            "hpoints",
+            "templates",
+            "vmorphs",
+            "vmorph_templates",
+            "htype",
+            "mtype",
+            "vtype",
+            "vsmooth_par",
+            "divide_by_width",
+        ],
+    },
+    FuncSchemaSpec {
         kind: FuncKind::Unsupported,
         display_name: "Unsupported",
         toml_kind: "unsupported",
@@ -1367,6 +1731,8 @@ impl FuncKind {
             RooFuncDef::CmsHistFunc { .. } => Self::CmsHistFunc,
             RooFuncDef::CmsHistFuncWrapper { .. } => Self::CmsHistFuncWrapper,
             RooFuncDef::CmsHistErrorPropagator { .. } => Self::CmsHistErrorPropagator,
+            RooFuncDef::CmsHistSum { .. } => Self::CmsHistSum,
+            RooFuncDef::CmsHistHorizontalMorph { .. } => Self::CmsHistHorizontalMorph,
             RooFuncDef::Unsupported { .. } => Self::Unsupported,
         }
     }
@@ -1387,7 +1753,9 @@ impl FuncKind {
             Self::CmsHistFunc => 10,
             Self::CmsHistFuncWrapper => 11,
             Self::CmsHistErrorPropagator => 12,
-            Self::Unsupported => 13,
+            Self::CmsHistSum => 13,
+            Self::CmsHistHorizontalMorph => 14,
+            Self::Unsupported => 15,
         };
         &FUNC_SCHEMAS[idx]
     }

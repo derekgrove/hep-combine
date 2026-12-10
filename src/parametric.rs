@@ -9,6 +9,7 @@
 //! scans, and 1D/2D/N-D `MultiDim` grid + singles interval drivers.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use nalgebra::{DMatrix, DVector};
@@ -407,6 +408,16 @@ impl ParametricChannel {
     /// Component normalizations $Z_c(\theta)$ and $\nabla_\theta Z_c(\theta)$ are computed once outside the
     /// event loop for all cacheable components.
     pub fn per_event_gradients(&self, params: &[f64]) -> Result<Vec<(f64, Vec<f64>)>, String> {
+        self.per_event_gradients_in_ranges(params, None)
+    }
+
+    /// Evaluate per-event `(w_e, grad_theta ln p_e)` for an [`ParametricChannel::Unbinned`]
+    /// channel restricted to optional multi-interval `fit_ranges` (`PAR-03`, `PAR-19`).
+    pub fn per_event_gradients_in_ranges(
+        &self,
+        params: &[f64],
+        fit_ranges: Option<&[(f64, f64)]>,
+    ) -> Result<Vec<(f64, Vec<f64>)>, String> {
         let Self::Unbinned {
             name,
             domain,
@@ -431,17 +442,38 @@ impl ParametricChannel {
         }
 
         let prep = prepare_unbinned_components(components, domain, params, true)?;
-        let n_tot = prep.n_tot;
-        let mut grad_ntot = vec![0.0_f64; n_params];
-        if !*extended {
-            if !n_tot.is_finite() || n_tot <= 0.0 {
-                return Err(format!(
-                    "non-extended channel '{name}' has non-positive total yield {n_tot}"
-                ));
+        let (n_tot_eff, grad_ntot) = if let Some(ranges) = fit_ranges {
+            let mut nu_sum = 0.0_f64;
+            let mut g_nu = vec![0.0_f64; n_params];
+            for (c, comp) in components.iter().enumerate() {
+                let (fc, dfc) = comp
+                    .pdf
+                    .range_fraction_and_grad(domain, ranges, params, !*extended)?;
+                nu_sum += prep.yields[c] * fc;
+                if !*extended {
+                    comp.yield_ref.accum_grad_at(&[], params, fc, &mut g_nu);
+                    let nu = prep.yields[c];
+                    if nu != 0.0 {
+                        for (dst, &dg) in g_nu.iter_mut().zip(&dfc) {
+                            *dst += nu * dg;
+                        }
+                    }
+                }
             }
-            for comp in components {
-                comp.yield_ref.accum_grad_at(&[], params, 1.0, &mut grad_ntot);
+            (nu_sum, g_nu)
+        } else {
+            let mut g_nu = vec![0.0_f64; n_params];
+            if !*extended {
+                for comp in components {
+                    comp.yield_ref.accum_grad_at(&[], params, 1.0, &mut g_nu);
+                }
             }
+            (prep.n_tot, g_nu)
+        };
+        if !*extended && (!n_tot_eff.is_finite() || n_tot_eff <= 0.0) {
+            return Err(format!(
+                "non-extended channel '{name}' has non-positive total yield {n_tot_eff}"
+            ));
         }
 
         let eval_event = |x_ev: &mut [f64],
@@ -452,7 +484,7 @@ impl ParametricChannel {
             for (d, col) in data.columns.iter().enumerate() {
                 x_ev[d] = col[e];
             }
-            if !event_in_domain(x_ev, domain) {
+            if !event_in_fit_ranges(x_ev, domain, fit_ranges) {
                 return Ok(None);
             }
             let mut f_e = 0.0_f64;
@@ -478,7 +510,7 @@ impl ParametricChannel {
                 *g_slot *= inv_f;
             }
             if !*extended {
-                let inv_ntot = 1.0 / n_tot;
+                let inv_ntot = 1.0 / n_tot_eff;
                 for j in 0..n_params {
                     grad_f[j] -= grad_ntot[j] * inv_ntot;
                 }
@@ -596,6 +628,211 @@ impl CountConstraint {
     }
 }
 
+/// Correlated multivariate Gaussian auxiliary constraint (`RooMultiVarGaussian`):
+/// $\mathrm{NLL}(\theta) = \frac{w}{2} (v(\theta) - \mu_{\mathrm{gobs}})^\top P (v(\theta) - \mu_{\mathrm{gobs}})$
+/// where $P = \Sigma^{-1}$ is a symmetric positive-definite $d \times d$ precision matrix.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MultiVarGaussianConstraint {
+    /// Constraint identifier (e.g. RooFit `RooMultiVarGaussian` PDF name).
+    pub name: String,
+    /// Parameter expressions $v_i(\theta)$ ($i = 0 \dots d - 1$).
+    pub vars: Vec<ParamRef>,
+    /// Global observable / mean vector $\mu_{\mathrm{gobs}}$ ($i = 0 \dots d - 1$).
+    pub gobs: Vec<f64>,
+    /// Symmetric positive-definite $d \times d$ precision matrix $P = \Sigma^{-1}$ (row-major).
+    pub precision: Vec<f64>,
+    /// Dimension $d = \text{vars.len()}$.
+    pub dim: usize,
+    /// Multiplicative NLL weight (`1.0` in full models).
+    pub weight: f64,
+}
+
+impl MultiVarGaussianConstraint {
+    /// Construct from a $d \times d$ row-major symmetric positive-definite covariance matrix $\Sigma$.
+    pub fn from_covariance(
+        name: impl Into<String>,
+        vars: Vec<ParamRef>,
+        gobs: Vec<f64>,
+        cov: &[f64],
+    ) -> Result<Self, String> {
+        let name = name.into();
+        let d = vars.len();
+        if d == 0 {
+            return Err(format!("MultiVarGaussianConstraint '{name}': empty vars"));
+        }
+        if gobs.len() != d || gobs.iter().any(|v| !v.is_finite()) {
+            return Err(format!(
+                "MultiVarGaussianConstraint '{name}': gobs must have {d} finite entries"
+            ));
+        }
+        let sym = symmetrize_spd_matrix(cov, d, &format!("MultiVarGaussianConstraint '{name}'.cov"))?;
+        let chol = sym.cholesky().ok_or_else(|| {
+            format!("MultiVarGaussianConstraint '{name}': covariance matrix is not positive definite")
+        })?;
+        let inv = chol.inverse();
+        let mut precision = Vec::with_capacity(d * d);
+        for r in 0..d {
+            for c in 0..d {
+                let v = 0.5 * (inv[(r, c)] + inv[(c, r)]);
+                if !v.is_finite() {
+                    return Err(format!(
+                        "MultiVarGaussianConstraint '{name}': non-finite precision entry at ({r},{c})"
+                    ));
+                }
+                precision.push(v);
+            }
+        }
+        Ok(Self {
+            name,
+            vars,
+            gobs,
+            precision,
+            dim: d,
+            weight: 1.0,
+        })
+    }
+
+    /// Construct directly from a $d \times d$ row-major symmetric positive-definite precision matrix $P = \Sigma^{-1}$.
+    pub fn from_precision(
+        name: impl Into<String>,
+        vars: Vec<ParamRef>,
+        gobs: Vec<f64>,
+        precision: &[f64],
+    ) -> Result<Self, String> {
+        let name = name.into();
+        let d = vars.len();
+        if d == 0 {
+            return Err(format!("MultiVarGaussianConstraint '{name}': empty vars"));
+        }
+        if gobs.len() != d || gobs.iter().any(|v| !v.is_finite()) {
+            return Err(format!(
+                "MultiVarGaussianConstraint '{name}': gobs must have {d} finite entries"
+            ));
+        }
+        let sym = symmetrize_spd_matrix(
+            precision,
+            d,
+            &format!("MultiVarGaussianConstraint '{name}'.precision"),
+        )?;
+        if sym.clone().cholesky().is_none() {
+            return Err(format!(
+                "MultiVarGaussianConstraint '{name}': precision matrix is not positive definite"
+            ));
+        }
+        let mut prec_flat = Vec::with_capacity(d * d);
+        for r in 0..d {
+            for c in 0..d {
+                prec_flat.push(sym[(r, c)]);
+            }
+        }
+        Ok(Self {
+            name,
+            vars,
+            gobs,
+            precision: prec_flat,
+            dim: d,
+            weight: 1.0,
+        })
+    }
+
+    /// Collect all global parameter indices referenced by this constraint.
+    pub fn collect_params(&self, out: &mut Vec<usize>) {
+        for v in &self.vars {
+            v.collect_params(out);
+        }
+    }
+
+    /// Evaluate $\frac{w}{2} r^\top P r$ and accumulate exact gradient $w \sum_i (P r)_i \nabla v_i$
+    /// into `grad_out` (when `want_grad` is `true`).
+    pub fn nll_and_grad(
+        &self,
+        params: &[f64],
+        want_grad: bool,
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        let d = self.dim;
+        if d == 0
+            || self.vars.len() != d
+            || self.gobs.len() != d
+            || self.precision.len() != d * d
+            || !self.weight.is_finite()
+            || self.weight < 0.0
+        {
+            return Err(format!(
+                "MultiVarGaussianConstraint '{}' has invalid dimensions/weight",
+                self.name
+            ));
+        }
+        if self.weight == 0.0 {
+            return Ok(0.0);
+        }
+        let mut resid = Vec::with_capacity(d);
+        for i in 0..d {
+            let vi = self.vars[i].eval(params);
+            let gi = self.gobs[i];
+            if !vi.is_finite() || !gi.is_finite() {
+                return Err(format!(
+                    "MultiVarGaussianConstraint '{}': non-finite value at dim {i}",
+                    self.name
+                ));
+            }
+            resid.push(vi - gi);
+        }
+        let mut quad = 0.0_f64;
+        for i in 0..d {
+            let row = &self.precision[i * d..(i + 1) * d];
+            let mut pr_i = 0.0_f64;
+            for j in 0..d {
+                pr_i += row[j] * resid[j];
+            }
+            quad += resid[i] * pr_i;
+            if want_grad {
+                self.vars[i].accum_grad_at(&[], params, self.weight * pr_i, grad_out);
+            }
+        }
+        let nll = 0.5 * self.weight * quad;
+        if !nll.is_finite() {
+            return Err(format!(
+                "MultiVarGaussianConstraint '{}': non-finite NLL {nll}",
+                self.name
+            ));
+        }
+        Ok(nll)
+    }
+}
+
+fn symmetrize_spd_matrix(flat: &[f64], d: usize, ctx: &str) -> Result<DMatrix<f64>, String> {
+    if flat.len() != d * d {
+        return Err(format!(
+            "{ctx}: expected {d}x{d}={} entries, got {}",
+            d * d,
+            flat.len()
+        ));
+    }
+    let mut max_abs = 0.0_f64;
+    for &v in flat {
+        if !v.is_finite() {
+            return Err(format!("{ctx}: non-finite matrix entry {v}"));
+        }
+        max_abs = max_abs.max(v.abs());
+    }
+    let sym_tol = 1e-6 * (1.0 + max_abs);
+    let mut mat = DMatrix::zeros(d, d);
+    for r in 0..d {
+        for c in 0..d {
+            let a = flat[r * d + c];
+            let b = flat[c * d + r];
+            if (a - b).abs() > sym_tol {
+                return Err(format!(
+                    "{ctx}: matrix is not symmetric at ({r},{c}): {a} != {b}"
+                ));
+            }
+            mat[(r, c)] = 0.5 * (a + b);
+        }
+    }
+    Ok(mat)
+}
+
 /// Simultaneous parametric, binned-parametric, and hybrid binned-template statistical model.
 ///
 /// All structural fields are `pub` and `Clone + Debug + Send + Sync` so Stage 3B-2 modules
@@ -626,6 +863,13 @@ pub struct ParametricModel {
     pub formula_constraint_gobs: Vec<f64>,
     /// Dedicated Poisson, `gmN`, and `RooGamma` auxiliary constraints (`WS-18`).
     pub count_constraints: Vec<CountConstraint>,
+    /// Correlated multivariate Gaussian auxiliary constraints (`RooMultiVarGaussian`).
+    pub multivar_constraints: Vec<MultiVarGaussianConstraint>,
+    /// Named observable sub-ranges (`observable_name -> (range_name -> (lo, hi))`, `WS-08` / `PAR-03`).
+    pub named_ranges: BTreeMap<String, BTreeMap<String, (f64, f64)>>,
+    /// Optional active multi-interval fit ranges per channel (`channel_name -> canonical sorted
+    /// disjoint intervals [(a_0, b_0), ...]`, e.g. sidebands `[100, 120] U [130, 160]`, `PAR-03` / `PAR-19`).
+    pub channel_fit_ranges: BTreeMap<String, Vec<(f64, f64)>>,
     /// Named nuisance groups (`(group_name, member_param_names)`), populated from workspace
     /// `group_*` named sets or parametric datacard `group` lines (`ARCH-03`).
     pub groups: Vec<(String, Vec<String>)>,
@@ -662,6 +906,9 @@ impl ParametricModel {
             formula_constraints: Vec::new(),
             formula_constraint_gobs: Vec::new(),
             count_constraints: Vec::new(),
+            multivar_constraints: Vec::new(),
+            named_ranges: BTreeMap::new(),
+            channel_fit_ranges: BTreeMap::new(),
             groups: Vec::new(),
             channels: Vec::new(),
             discrete_indices: Vec::new(),
@@ -913,6 +1160,157 @@ impl ParametricModel {
         let idx = self.count_constraints.len();
         self.count_constraints.push(constraint);
         Ok(idx)
+    }
+
+    /// Add a correlated multivariate Gaussian auxiliary constraint (`RooMultiVarGaussian`).
+    pub fn add_multivar_gaussian_constraint(
+        &mut self,
+        constraint: MultiVarGaussianConstraint,
+    ) -> Result<usize, String> {
+        validate_multivar_constraint(&constraint, self.names.len())?;
+        let idx = self.multivar_constraints.len();
+        self.multivar_constraints.push(constraint);
+        Ok(idx)
+    }
+
+    /// Register a named sub-range `[lo, hi]` on observable `observable` (`RooRealVar::setRange`).
+    pub fn add_named_range(
+        &mut self,
+        observable: impl Into<String>,
+        range_name: impl Into<String>,
+        lo: f64,
+        hi: f64,
+    ) -> Result<(), String> {
+        let obs = observable.into();
+        let rname = range_name.into();
+        if obs.is_empty() || rname.is_empty() {
+            return Err("add_named_range: observable and range_name must be non-empty".into());
+        }
+        if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+            return Err(format!(
+                "add_named_range('{obs}', '{rname}'): require finite lo < hi, got [{lo}, {hi}]"
+            ));
+        }
+        self.named_ranges
+            .entry(obs)
+            .or_default()
+            .insert(rname, (lo, hi));
+        Ok(())
+    }
+
+    /// Look up a named sub-range `[lo, hi]` registered on `observable`.
+    pub fn named_range(&self, observable: &str, range_name: &str) -> Option<(f64, f64)> {
+        self.named_ranges
+            .get(observable)
+            .and_then(|m| m.get(range_name).copied())
+    }
+
+    /// Set the active multi-interval fit ranges (e.g. blinded sidebands `[(100.0, 120.0), (130.0, 160.0)]`)
+    /// for `channel_name` (`PAR-03`, `PAR-19`). Intervals are validated, sorted, and merged if overlapping.
+    /// Passing an empty slice clears any fit-range restriction on `channel_name`.
+    pub fn set_fit_ranges(
+        &mut self,
+        channel_name: impl Into<String>,
+        ranges: &[(f64, f64)],
+    ) -> Result<(), String> {
+        let ch_name = channel_name.into();
+        if ranges.is_empty() {
+            self.channel_fit_ranges.remove(&ch_name);
+            return Ok(());
+        }
+        let canonical = canonicalize_fit_ranges(ranges, &format!("channel '{ch_name}' fit_ranges"))?;
+        self.channel_fit_ranges.insert(ch_name, canonical);
+        Ok(())
+    }
+
+    /// Apply the same active multi-interval fit ranges to all `Unbinned` and `BinnedParametric` channels.
+    pub fn set_all_channels_fit_ranges(&mut self, ranges: &[(f64, f64)]) -> Result<(), String> {
+        let names: Vec<String> = self
+            .channels
+            .iter()
+            .filter_map(|ch| match ch {
+                ParametricChannel::Unbinned { name, .. }
+                | ParametricChannel::BinnedParametric { name, .. } => Some(name.clone()),
+                ParametricChannel::BinnedTemplate { .. } => None,
+            })
+            .collect();
+        for name in names {
+            self.set_fit_ranges(name, ranges)?;
+        }
+        Ok(())
+    }
+
+    /// Set the active fit ranges for `channel_name` by resolving one or more named ranges (or
+    /// comma-separated range lists such as `"low,high"`) declared on that channel's primary observable.
+    pub fn set_fit_range_names(
+        &mut self,
+        channel_name: &str,
+        range_names: &[&str],
+    ) -> Result<(), String> {
+        let obs_name = self
+            .channels
+            .iter()
+            .find_map(|ch| match ch {
+                ParametricChannel::Unbinned {
+                    name, observables, ..
+                } if name == channel_name => observables.first().cloned(),
+                ParametricChannel::BinnedParametric {
+                    name, observable, ..
+                } if name == channel_name => Some(observable.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                format!(
+                    "set_fit_range_names: channel '{channel_name}' not found or has no parametric observable"
+                )
+            })?;
+        let mut intervals = Vec::new();
+        for &raw in range_names {
+            for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let (lo, hi) = self.named_range(&obs_name, part).ok_or_else(|| {
+                    format!(
+                        "set_fit_range_names('{channel_name}'): undefined named range '{part}' on observable '{obs_name}'"
+                    )
+                })?;
+                intervals.push((lo, hi));
+            }
+        }
+        if intervals.is_empty() {
+            return Err(format!(
+                "set_fit_range_names('{channel_name}'): empty range list"
+            ));
+        }
+        self.set_fit_ranges(channel_name, &intervals)
+    }
+
+    /// Apply named fit ranges (e.g. `&["low", "high"]` or `&["low,high"]`) to all parametric channels.
+    pub fn set_all_channels_fit_range_names(&mut self, range_names: &[&str]) -> Result<(), String> {
+        let names: Vec<String> = self
+            .channels
+            .iter()
+            .filter_map(|ch| match ch {
+                ParametricChannel::Unbinned { name, .. }
+                | ParametricChannel::BinnedParametric { name, .. } => Some(name.clone()),
+                ParametricChannel::BinnedTemplate { .. } => None,
+            })
+            .collect();
+        for name in names {
+            self.set_fit_range_names(&name, range_names)?;
+        }
+        Ok(())
+    }
+
+    /// Clear any active fit-range restriction on `channel_name` (restoring the full domain).
+    pub fn clear_fit_ranges(&mut self, channel_name: &str) {
+        self.channel_fit_ranges.remove(channel_name);
+    }
+
+    /// Active multi-interval fit ranges for `channel_name`, if restricted.
+    pub fn fit_ranges_for(&self, channel_name: &str) -> Option<&[(f64, f64)]> {
+        self.channel_fit_ranges
+            .get(channel_name)
+            .filter(|v| !v.is_empty())
+            .map(Vec::as_slice)
     }
 
     /// Append a validated [`ParametricChannel`] to this model and return its channel index.
@@ -1243,6 +1641,14 @@ impl ParametricModel {
         for cc in &self.count_constraints {
             validate_count_constraint(cc, n)?;
         }
+        for mvg in &self.multivar_constraints {
+            validate_multivar_constraint(mvg, n)?;
+        }
+        for (ch_name, ranges) in &self.channel_fit_ranges {
+            if !ranges.is_empty() {
+                canonicalize_fit_ranges(ranges, &format!("channel '{ch_name}' fit_ranges"))?;
+            }
+        }
         for ch in &self.channels {
             validate_channel(ch, n)?;
         }
@@ -1310,7 +1716,7 @@ impl ParametricModel {
                 continue;
             }
             if matches!(ch, ParametricChannel::Unbinned { .. }) {
-                let ev_grads = ch.per_event_gradients(params)?;
+                let ev_grads = ch.per_event_gradients_in_ranges(params, self.fit_ranges_for(ch.name()))?;
                 for (we, gf) in &ev_grads {
                     let w2 = we * we;
                     if w2 == 0.0 {
@@ -1345,6 +1751,7 @@ impl ParametricModel {
         let has_other = !non_unbinned.constraints.is_empty()
             || !non_unbinned.formula_constraints.is_empty()
             || !non_unbinned.count_constraints.is_empty()
+            || !non_unbinned.multivar_constraints.is_empty()
             || non_unbinned
                 .channels
                 .iter()
@@ -1390,6 +1797,7 @@ impl ParametricModel {
         for ch in &self.channels {
             match ch {
                 ParametricChannel::Unbinned {
+                    name,
                     domain,
                     components,
                     data,
@@ -1400,11 +1808,13 @@ impl ParametricModel {
                     if *masked {
                         continue;
                     }
+                    let fit_ranges = self.fit_ranges_for(name);
                     match eval_unbinned_channel(
                         components,
                         domain,
                         data,
                         *extended,
+                        fit_ranges,
                         params,
                         &mut grad,
                         weight_squared,
@@ -1414,6 +1824,7 @@ impl ParametricModel {
                     }
                 }
                 ParametricChannel::BinnedParametric {
+                    name,
                     bin_edges,
                     components,
                     data,
@@ -1423,10 +1834,12 @@ impl ParametricModel {
                     if *masked {
                         continue;
                     }
+                    let fit_ranges = self.fit_ranges_for(name);
                     match eval_binned_parametric_channel(
                         components,
                         bin_edges,
                         data,
+                        fit_ranges,
                         params,
                         &mut grad,
                         weight_squared,
@@ -1567,6 +1980,14 @@ impl ParametricModel {
             }
         }
 
+        // Correlated multivariate Gaussian auxiliary constraints (`RooMultiVarGaussian`).
+        for mvg in &self.multivar_constraints {
+            match mvg.nll_and_grad(params, want_grad, &mut grad) {
+                Ok(cnll) if cnll.is_finite() => total_nll += cnll,
+                _ => return (f64::INFINITY, vec![0.0; n_params]),
+            }
+        }
+
         if !total_nll.is_finite() || (want_grad && grad.iter().any(|g| !g.is_finite())) {
             return (f64::INFINITY, vec![0.0; n_params]);
         }
@@ -1591,6 +2012,89 @@ fn event_in_domain(x: &[f64], domain: &[(f64, f64)]) -> bool {
         }
     }
     true
+}
+
+/// Returns `true` iff `x` lies inside `domain` AND (when `fit_ranges` is `Some`) `x[0]` falls
+/// inside at least one active fit interval `[lo, hi]`.
+#[inline]
+fn event_in_fit_ranges(x: &[f64], domain: &[(f64, f64)], fit_ranges: Option<&[(f64, f64)]>) -> bool {
+    if !event_in_domain(x, domain) {
+        return false;
+    }
+    if let Some(ranges) = fit_ranges {
+        let Some(&x0) = x.first() else {
+            return false;
+        };
+        return ranges.iter().any(|&(lo, hi)| x0 >= lo && x0 <= hi);
+    }
+    true
+}
+
+/// Validate, sort, and merge overlapping `[lo, hi]` intervals into canonical disjoint intervals.
+fn canonicalize_fit_ranges(ranges: &[(f64, f64)], ctx: &str) -> Result<Vec<(f64, f64)>, String> {
+    if ranges.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut sorted = Vec::with_capacity(ranges.len());
+    for &(lo, hi) in ranges {
+        if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+            return Err(format!("{ctx}: require finite lo < hi, got [{lo}, {hi}]"));
+        }
+        sorted.push((lo, hi));
+    }
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(sorted.len());
+    for (lo, hi) in sorted {
+        if let Some(last) = merged.last_mut() {
+            if lo <= last.1 {
+                if hi > last.1 {
+                    last.1 = hi;
+                }
+                continue;
+            }
+        }
+        merged.push((lo, hi));
+    }
+    Ok(merged)
+}
+
+fn validate_multivar_constraint(
+    mvg: &MultiVarGaussianConstraint,
+    n_model_params: usize,
+) -> Result<(), String> {
+    if !mvg.weight.is_finite() || mvg.weight < 0.0 {
+        return Err(format!(
+            "multivar Gaussian constraint '{}' has invalid weight {}",
+            mvg.name, mvg.weight
+        ));
+    }
+    let d = mvg.dim;
+    if d == 0 || mvg.vars.len() != d || mvg.gobs.len() != d || mvg.precision.len() != d * d {
+        return Err(format!(
+            "multivar Gaussian constraint '{}' dimension mismatch (dim={d}, vars={}, gobs={}, prec={})",
+            mvg.name,
+            mvg.vars.len(),
+            mvg.gobs.len(),
+            mvg.precision.len()
+        ));
+    }
+    if mvg.gobs.iter().any(|v| !v.is_finite()) || mvg.precision.iter().any(|v| !v.is_finite()) {
+        return Err(format!(
+            "multivar Gaussian constraint '{}' has non-finite gobs or precision entry",
+            mvg.name
+        ));
+    }
+    let mut refs = Vec::new();
+    mvg.collect_params(&mut refs);
+    for idx in refs {
+        if idx >= n_model_params {
+            return Err(format!(
+                "multivar Gaussian constraint '{}' references parameter index {idx} out of range (n={n_model_params})",
+                mvg.name
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Count unbinned events lying strictly outside `domain` along any integrated observable.
@@ -1893,6 +2397,7 @@ struct ChunkAccum {
 fn eval_unbinned_chunk(
     range: std::ops::Range<usize>,
     domain: &[(f64, f64)],
+    fit_ranges: Option<&[(f64, f64)]>,
     data: &UnbinnedDataset,
     n_params: usize,
     prep: &PreparedUnbinned<'_>,
@@ -1927,9 +2432,8 @@ fn eval_unbinned_chunk(
         for (d, col) in data.columns.iter().enumerate() {
             x_ev[d] = col[e];
         }
-        // PAR-01 defense in depth: never evaluate events outside the declared observable domain
-        // against a domain-normalized PDF, even if channel data was mutated directly.
-        if !event_in_domain(&x_ev, domain) {
+        // PAR-01 / PAR-03: never evaluate events outside the declared domain or active fit_ranges.
+        if !event_in_fit_ranges(&x_ev, domain, fit_ranges) {
             continue;
         }
         let w_raw = data.weights.as_ref().map_or(1.0, |ws| ws[e]);
@@ -1998,11 +2502,13 @@ fn eval_unbinned_chunk(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_unbinned_channel(
     components: &[ParamComponent],
     domain: &[(f64, f64)],
     data: &UnbinnedDataset,
     extended: bool,
+    fit_ranges: Option<&[(f64, f64)]>,
     params: &[f64],
     grad_out: &mut [f64],
     weight_squared: bool,
@@ -2013,16 +2519,45 @@ fn eval_unbinned_channel(
     let n_params = params.len();
     let prep = prepare_unbinned_components(components, domain, params, want_grad)?;
 
-    if !extended && (!prep.n_tot.is_finite() || prep.n_tot <= 0.0) {
+    // Compute per-component acceptance fractions f_c(U) = int_U p_c^{(D)}(x) dx and exact
+    // gradients when active multi-interval fit_ranges are configured (PAR-03, PAR-19).
+    let (comp_fracs, comp_dfracs, n_tot_eff) = if let Some(ranges) = fit_ranges {
+        let mut fracs = Vec::with_capacity(n_comp);
+        let mut dfracs = if want_grad {
+            Vec::with_capacity(n_comp)
+        } else {
+            Vec::new()
+        };
+        let mut nu_sum = 0.0_f64;
+        for (c, comp) in components.iter().enumerate() {
+            let (fc, dfc) = comp
+                .pdf
+                .range_fraction_and_grad(domain, ranges, params, want_grad)?;
+            if !fc.is_finite() || fc < 0.0 {
+                return Err(format!(
+                    "component '{}' has invalid fit-range acceptance fraction {fc}",
+                    comp.name
+                ));
+            }
+            nu_sum += prep.yields[c] * fc;
+            fracs.push(fc);
+            if want_grad {
+                dfracs.push(dfc);
+            }
+        }
+        (Some(fracs), dfracs, nu_sum)
+    } else {
+        (None, Vec::new(), prep.n_tot)
+    };
+
+    if !extended && (!n_tot_eff.is_finite() || n_tot_eff <= 0.0) {
         return Err(format!(
-            "non-extended channel has non-positive total yield {}",
-            prep.n_tot
+            "non-extended channel has non-positive total yield {n_tot_eff}"
         ));
     }
-    if extended && n_events == 0 && prep.n_tot < 0.0 {
+    if extended && n_events == 0 && n_tot_eff < 0.0 {
         return Err(format!(
-            "extended channel with 0 events has negative total yield {}",
-            prep.n_tot
+            "extended channel with 0 events has negative total yield {n_tot_eff}"
         ));
     }
 
@@ -2038,6 +2573,7 @@ fn eval_unbinned_channel(
                 eval_unbinned_chunk(
                     start..end,
                     domain,
+                    fit_ranges,
                     data,
                     n_params,
                     &prep,
@@ -2072,6 +2608,7 @@ fn eval_unbinned_channel(
         let ch = eval_unbinned_chunk(
             0..n_events,
             domain,
+            fit_ranges,
             data,
             n_params,
             &prep,
@@ -2087,7 +2624,7 @@ fn eval_unbinned_channel(
     };
 
     // Extended term weight scaling in weight-squared (RooFit SumW2Error) mode:
-    // ext_scale = sum(w^2) / sum(w) over in-domain events when weighted, else 1.0.
+    // ext_scale = sum(w^2) / sum(w) over in-range events when weighted, else 1.0.
     let ext_scale = if weight_squared && data.weights.is_some() {
         if sum_w_raw.abs() > 0.0 {
             sum_w2_raw / sum_w_raw
@@ -2099,22 +2636,35 @@ fn eval_unbinned_channel(
     };
 
     let nll = if extended {
-        ext_scale * prep.n_tot - sum_ll
+        ext_scale * n_tot_eff - sum_ll
     } else {
-        sum_w * prep.n_tot.ln() - sum_ll
+        sum_w * n_tot_eff.ln() - sum_ll
     };
 
     if want_grad {
-        // Accumulate yield parameter gradients ONCE outside the event loop!
+        // Accumulate yield and acceptance-fraction gradients ONCE outside the event loop!
         // (Exact shape normalization derivatives -p * grad Z / Z are already included by PreparedPdf.)
-        let yield_base = if extended {
+        let scale_u = if extended {
             ext_scale
         } else {
-            sum_w / prep.n_tot
+            sum_w / n_tot_eff
         };
-        for (c, comp) in components.iter().enumerate() {
-            comp.yield_ref
-                .accum_grad_at(&[], params, yield_base - sum_s[c], grad_out);
+        if let Some(ref fracs) = comp_fracs {
+            for (c, comp) in components.iter().enumerate() {
+                comp.yield_ref
+                    .accum_grad_at(&[], params, scale_u * fracs[c] - sum_s[c], grad_out);
+                let fac = scale_u * prep.yields[c];
+                if fac != 0.0 {
+                    for (dst, &df_j) in grad_out.iter_mut().zip(&comp_dfracs[c]) {
+                        *dst += fac * df_j;
+                    }
+                }
+            }
+        } else {
+            for (c, comp) in components.iter().enumerate() {
+                comp.yield_ref
+                    .accum_grad_at(&[], params, scale_u - sum_s[c], grad_out);
+            }
         }
     }
 
@@ -2165,10 +2715,12 @@ thread_local! {
     static BINNED_EVAL_SCRATCH: RefCell<BinnedEvalScratch> = RefCell::new(BinnedEvalScratch::default());
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_binned_parametric_channel_with_scratch(
     components: &[ParamComponent],
     bin_edges: &[f64],
     data: &BinnedParametricData,
+    fit_ranges: Option<&[(f64, f64)]>,
     params: &[f64],
     grad_out: &mut [f64],
     weight_squared: bool,
@@ -2209,6 +2761,12 @@ fn eval_binned_parametric_channel_with_scratch(
 
     let mut nll = 0.0_f64;
     for b in 0..n_bins {
+        if let Some(ranges) = fit_ranges {
+            let center = 0.5 * (bin_edges[b] + bin_edges[b + 1]);
+            if !ranges.iter().any(|&(lo, hi)| center >= lo && center <= hi) {
+                continue;
+            }
+        }
         let n_b = data.counts[b];
         let (dev, pull) = poisson_deviance_and_pull(scratch.mu[b], n_b)?;
         let bin_scale = if weight_squared {
@@ -2231,10 +2789,12 @@ fn eval_binned_parametric_channel_with_scratch(
     Ok(nll)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_binned_parametric_channel(
     components: &[ParamComponent],
     bin_edges: &[f64],
     data: &BinnedParametricData,
+    fit_ranges: Option<&[(f64, f64)]>,
     params: &[f64],
     grad_out: &mut [f64],
     weight_squared: bool,
@@ -2245,6 +2805,7 @@ fn eval_binned_parametric_channel(
                 components,
                 bin_edges,
                 data,
+                fit_ranges,
                 params,
                 grad_out,
                 weight_squared,
@@ -2256,6 +2817,7 @@ fn eval_binned_parametric_channel(
                 components,
                 bin_edges,
                 data,
+                fit_ranges,
                 params,
                 grad_out,
                 weight_squared,
@@ -3826,6 +4388,19 @@ pub fn generate_asimov_parametric_at(
         }
     }
 
+    for mvg in &mut asimov.multivar_constraints {
+        for i in 0..mvg.dim {
+            let val = mvg.vars[i].eval(params);
+            if !val.is_finite() {
+                return Err(format!(
+                    "generate_asimov_parametric_at: multivar Gaussian constraint '{}' dim {i} evaluated to non-finite {val}",
+                    mvg.name
+                ));
+            }
+            mvg.gobs[i] = val;
+        }
+    }
+
     for ch in &mut asimov.channels {
         match ch {
             ParametricChannel::Unbinned {
@@ -4985,6 +5560,50 @@ pub fn generate_toy_parametric(
                 let draw = rng.gamma(gv).max(1e-300);
                 *obs = mv + bv * draw;
             }
+        }
+    }
+
+    // Fluctuate correlated multivariate Gaussian constraint global observables.
+    for mvg in &mut toy.multivar_constraints {
+        let mut refs = Vec::new();
+        mvg.collect_params(&mut refs);
+        if !refs.is_empty() && refs.iter().all(|k| toy.constant.contains(k)) {
+            continue;
+        }
+        let d = mvg.dim;
+        let p_mat = DMatrix::from_row_slice(d, d, &mvg.precision);
+        let p_chol = p_mat.cholesky().ok_or_else(|| {
+            format!(
+                "generate_toy_parametric: multivar Gaussian '{}' precision is not SPD",
+                mvg.name
+            )
+        })?;
+        let cov = p_chol.inverse();
+        let sym_cov = (&cov + cov.transpose()) * 0.5;
+        let cov_chol = sym_cov.cholesky().ok_or_else(|| {
+            format!(
+                "generate_toy_parametric: multivar Gaussian '{}' covariance is not SPD",
+                mvg.name
+            )
+        })?;
+        let l_mat = cov_chol.l();
+        let mut z = vec![0.0_f64; d];
+        for zi in &mut z {
+            *zi = rng.normal(0.0, 1.0);
+        }
+        for i in 0..d {
+            let v0 = mvg.vars[i].eval(params);
+            if !v0.is_finite() {
+                return Err(format!(
+                    "generate_toy_parametric: multivar Gaussian '{}' dim {i} evaluated to non-finite {v0}",
+                    mvg.name
+                ));
+            }
+            let mut shift = 0.0_f64;
+            for j in 0..=i {
+                shift += l_mat[(i, j)] * z[j];
+            }
+            mvg.gobs[i] = v0 + shift;
         }
     }
 

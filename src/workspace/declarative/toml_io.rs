@@ -102,6 +102,7 @@ pub fn export_declarative_toml(graph: &RooWorkspaceGraph) -> Result<String, Stri
     // 2. Observables & Parameters.
     let mut observables_arr = Vec::new();
     let mut parameters_arr = Vec::new();
+    let mut emitted_obs_names: HashSet<&str> = HashSet::new();
     for var in graph.variables.values() {
         let is_obs = obs_set.contains(var.name.as_str())
             && !var.constant
@@ -112,6 +113,7 @@ pub fn export_declarative_toml(graph: &RooWorkspaceGraph) -> Result<String, Stri
             && var.max < UNBOUNDED_MAX * 0.5
             && !matches!(var.bins, Some(RooBinning::Unsupported(_)));
         if is_obs {
+            emitted_obs_names.insert(var.name.as_str());
             let mut tbl = toml::map::Map::new();
             tbl.insert("name".to_string(), toml::Value::String(var.name.clone()));
             if !var.title.is_empty() {
@@ -131,6 +133,14 @@ pub fn export_declarative_toml(graph: &RooWorkspaceGraph) -> Result<String, Stri
                     tbl.insert("edges".to_string(), toml_f64_vec(edges)?);
                 }
                 Some(RooBinning::Unsupported(_)) | None => {}
+            }
+            let nr = graph.var_named_ranges(&var.name);
+            if !nr.is_empty() {
+                let mut rmap = toml::map::Map::new();
+                for (rname, (lo, hi)) in nr {
+                    rmap.insert(rname, toml_f64_vec(&[lo, hi])?);
+                }
+                tbl.insert("ranges".to_string(), toml::Value::Table(rmap));
             }
             observables_arr.push(toml::Value::Table(tbl));
         } else {
@@ -272,10 +282,26 @@ pub fn export_declarative_toml(graph: &RooWorkspaceGraph) -> Result<String, Stri
     // 8. Named sets, discrete_params, snapshots.
     if !graph.named_sets.is_empty() {
         let mut ns_tbl = toml::map::Map::new();
+        let has_models = !graph.model_configs.is_empty();
         for (k, v) in &graph.named_sets {
+            if let Some(rest) = k.strip_prefix(RooWorkspaceGraph::NAMED_RANGE_PREFIX) {
+                if let Some((vname, _)) = rest.split_once(':') {
+                    if emitted_obs_names.contains(vname) {
+                        continue;
+                    }
+                }
+            }
+            if has_models
+                && (k == RooWorkspaceGraph::FIT_RANGES_KEY
+                    || k == RooWorkspaceGraph::FIT_RANGE_NAMES_KEY)
+            {
+                continue;
+            }
             ns_tbl.insert(k.clone(), toml_string_vec(v));
         }
-        root.insert("named_sets".to_string(), toml::Value::Table(ns_tbl));
+        if !ns_tbl.is_empty() {
+            root.insert("named_sets".to_string(), toml::Value::Table(ns_tbl));
+        }
     }
     if !graph.discrete_params.is_empty() {
         root.insert(
@@ -308,8 +334,10 @@ pub fn export_declarative_toml(graph: &RooWorkspaceGraph) -> Result<String, Stri
 
     // 9. ModelConfigs.
     if !graph.model_configs.is_empty() {
+        let fit_range_names = graph.fit_range_names();
+        let fit_ranges = graph.fit_ranges();
         let mut models_arr = Vec::with_capacity(graph.model_configs.len());
-        for mc in &graph.model_configs {
+        for (mc_idx, mc) in graph.model_configs.iter().enumerate() {
             let mut tbl = toml::map::Map::new();
             tbl.insert("name".to_string(), toml::Value::String(mc.name.clone()));
             if let Some(ref p) = mc.pdf {
@@ -330,6 +358,20 @@ pub fn export_declarative_toml(graph: &RooWorkspaceGraph) -> Result<String, Stri
                 "global_observables".to_string(),
                 toml_string_vec(&mc.global_observables),
             );
+            if mc_idx == 0 {
+                if !fit_range_names.is_empty() {
+                    tbl.insert(
+                        "fit_ranges".to_string(),
+                        toml_string_vec(&fit_range_names),
+                    );
+                } else if !fit_ranges.is_empty() {
+                    let mut arr = Vec::with_capacity(fit_ranges.len());
+                    for &(lo, hi) in &fit_ranges {
+                        arr.push(toml_f64_vec(&[lo, hi])?);
+                    }
+                    tbl.insert("fit_ranges".to_string(), toml::Value::Array(arr));
+                }
+            }
             models_arr.push(toml::Value::Table(tbl));
         }
         root.insert("models".to_string(), toml::Value::Array(models_arr));
@@ -570,13 +612,16 @@ pub(super) fn parse_declarative_value(
 
     // 2. Observables.
     for item in collect_section_items(obj, "observable", "observables")? {
-        let var = parse_decl_observable(item)?;
+        let (var, named_ranges) = parse_decl_observable(item)?;
         let name = var.name.clone();
         if graph.variables.contains_key(&name) {
             return Err(format!("duplicate observable/variable '{name}'"));
         }
         declared_observables.push(name.clone());
-        graph.variables.insert(name, var);
+        graph.variables.insert(name.clone(), var);
+        for (rname, lo, hi) in named_ranges {
+            graph.add_named_range(&name, &rname, lo, hi);
+        }
     }
 
     // 3. Parameters (and inline nuisance constraints).
@@ -727,7 +772,9 @@ fn collect_section_items<'a>(
     Ok(out)
 }
 
-fn parse_decl_observable(val: &JsonValue) -> Result<RooVarDef, String> {
+type NamedRangeList = Vec<(String, f64, f64)>;
+
+fn parse_decl_observable(val: &JsonValue) -> Result<(RooVarDef, NamedRangeList), String> {
     let obj = val
         .as_object()
         .ok_or_else(|| "[[observable]] entry must be a table / object".to_string())?;
@@ -735,8 +782,19 @@ fn parse_decl_observable(val: &JsonValue) -> Result<RooVarDef, String> {
     check_allowed_keys(
         obj,
         &[
-            "name", "title", "min", "max", "bounds", "bins", "nbins", "edges", "value", "initial",
+            "name",
+            "title",
+            "min",
+            "max",
+            "bounds",
+            "bins",
+            "nbins",
+            "edges",
+            "value",
+            "initial",
             "error",
+            "ranges",
+            "named_ranges",
         ],
         &format!("observable '{name}'"),
     )?;
@@ -817,16 +875,24 @@ fn parse_decl_observable(val: &JsonValue) -> Result<RooVarDef, String> {
         None => 0.0,
     };
 
-    Ok(RooVarDef {
-        name,
-        title,
-        value,
-        min,
-        max,
-        error,
-        constant: false,
-        bins,
-    })
+    let named_ranges = match obj.get("ranges").or_else(|| obj.get("named_ranges")) {
+        Some(v) => parse_named_ranges_map(v, &format!("observable '{name}'.ranges"))?,
+        None => Vec::new(),
+    };
+
+    Ok((
+        RooVarDef {
+            name,
+            title,
+            value,
+            min,
+            max,
+            error,
+            constant: false,
+            bins,
+        },
+        named_ranges,
+    ))
 }
 
 fn parse_decl_parameter(
@@ -1530,6 +1596,140 @@ fn parse_decl_function_by_kind(
                 bintypes,
             })
         }
+        FuncKind::CmsHistSum => {
+            let x = req_arg_field(obj, &["x"], name, "x", graph)?;
+            let ctx = format!("cms_hist_sum '{name}'");
+            let bin_edges = parse_f64_list(
+                obj.get("bin_edges")
+                    .ok_or_else(|| format!("{ctx} missing 'bin_edges'"))?,
+                &format!("{ctx}.bin_edges"),
+            )?;
+            let bin_widths = match obj.get("bin_widths") {
+                Some(v) => parse_f64_list(v, &format!("{ctx}.bin_widths"))?,
+                None => bin_edges.windows(2).map(|w| w[1] - w[0]).collect(),
+            };
+            let morphpars = match obj.get("morphpars") {
+                Some(v) => parse_string_list(v, &format!("{ctx}.morphpars"))?,
+                None => Vec::new(),
+            };
+            let coeffpars = match obj.get("coeffpars") {
+                Some(v) => parse_string_list(v, &format!("{ctx}.coeffpars"))?,
+                None => Vec::new(),
+            };
+            let binpars = match obj.get("binpars") {
+                Some(v) => parse_string_list(v, &format!("{ctx}.binpars"))?,
+                None => Vec::new(),
+            };
+            let storage = parse_nested_f64_list(obj, "storage", &ctx)?;
+            let process_fields = match obj.get("process_fields") {
+                Some(v) => parse_i32_list(v, &format!("{ctx}.process_fields"))?,
+                None => Vec::new(),
+            };
+            let vmorph_fields = match obj.get("vmorph_fields") {
+                Some(v) => parse_i32_list(v, &format!("{ctx}.vmorph_fields"))?,
+                None => Vec::new(),
+            };
+            let n_procs = match obj.get("n_procs") {
+                Some(v) => parse_usize(v, &format!("{ctx}.n_procs"))?,
+                None => process_fields.len().max(coeffpars.len()),
+            };
+            let n_morphs = match obj.get("n_morphs") {
+                Some(v) => parse_usize(v, &format!("{ctx}.n_morphs"))?,
+                None => morphpars.len(),
+            };
+            let bin_errors = parse_nested_f64_list(obj, "bin_errors", &ctx)?;
+            let vtype = match obj.get("vtype") {
+                Some(v) => parse_i32_list(v, &format!("{ctx}.vtype"))?,
+                None => vec![0; n_procs],
+            };
+            let vsmooth_par = match obj.get("vsmooth_par") {
+                Some(v) => parse_f64_list(v, &format!("{ctx}.vsmooth_par"))?,
+                None => vec![1.0; n_procs],
+            };
+            let bintypes = parse_bintypes_matrix(obj, &ctx)?;
+            Ok(RooFuncDef::CmsHistSum {
+                x,
+                bin_edges,
+                bin_widths,
+                morphpars,
+                coeffpars,
+                binpars,
+                n_procs,
+                n_morphs,
+                storage,
+                process_fields,
+                vmorph_fields,
+                bin_errors,
+                vtype,
+                vsmooth_par,
+                bintypes,
+            })
+        }
+        FuncKind::CmsHistHorizontalMorph => {
+            let x = req_arg_field(obj, &["x"], name, "x", graph)?;
+            let ctx = format!("cms_hist_horizontal_morph '{name}'");
+            let bin_edges = parse_f64_list(
+                obj.get("bin_edges")
+                    .ok_or_else(|| format!("{ctx} missing 'bin_edges'"))?,
+                &format!("{ctx}.bin_edges"),
+            )?;
+            let bin_widths = match obj.get("bin_widths") {
+                Some(v) => parse_f64_list(v, &format!("{ctx}.bin_widths"))?,
+                None => bin_edges.windows(2).map(|w| w[1] - w[0]).collect(),
+            };
+            let hmorph = req_arg_field(obj, &["hmorph"], name, "hmorph", graph)?;
+            let hpoints = parse_f64_list(
+                obj.get("hpoints")
+                    .ok_or_else(|| format!("{ctx} missing 'hpoints'"))?,
+                &format!("{ctx}.hpoints"),
+            )?;
+            let templates = parse_nested_f64_list(obj, "templates", &ctx)?;
+            let bin_errors = match obj.get("bin_errors") {
+                Some(v) => parse_f64_list(v, &format!("{ctx}.bin_errors"))?,
+                None => vec![0.0; bin_widths.len()],
+            };
+            let vmorphs = match obj.get("vmorphs") {
+                Some(v) => parse_string_list(v, &format!("{ctx}.vmorphs"))?,
+                None => Vec::new(),
+            };
+            let vmorph_templates = parse_hmorph_vmorph_templates(obj, &ctx)?;
+            let htype = match obj.get("htype") {
+                Some(v) => parse_i32(v, &format!("{ctx}.htype"))?,
+                None => 1,
+            };
+            let mtype = match obj.get("mtype") {
+                Some(v) => parse_i32(v, &format!("{ctx}.mtype"))?,
+                None => 0,
+            };
+            let vtype = match obj.get("vtype") {
+                Some(v) => parse_i32(v, &format!("{ctx}.vtype"))?,
+                None => 0,
+            };
+            let vsmooth_par = match obj.get("vsmooth_par") {
+                Some(v) => parse_finite_f64(v, &format!("{ctx}.vsmooth_par"))?,
+                None => 1.0,
+            };
+            let divide_by_width = match obj.get("divide_by_width") {
+                Some(v) => parse_bool(v, &format!("{ctx}.divide_by_width"))?,
+                None => false,
+            };
+            Ok(RooFuncDef::CmsHistHorizontalMorph {
+                x,
+                bin_edges,
+                bin_widths,
+                bin_errors,
+                hmorph,
+                hpoints,
+                templates,
+                vmorphs,
+                vmorph_templates,
+                htype,
+                mtype,
+                vtype,
+                vsmooth_par,
+                divide_by_width,
+            })
+        }
         FuncKind::Unsupported => {
             let class_name =
                 req_nonempty_string(obj, "class_name", &format!("unsupported function '{name}'"))?;
@@ -1600,6 +1800,146 @@ pub(super) fn parse_bintypes_matrix(
         None => Ok(Vec::new()),
         _ => Err(format!("{ctx}.bintypes must be an array")),
     }
+}
+
+pub(super) fn parse_i32_list(val: &JsonValue, ctx: &str) -> Result<Vec<i32>, String> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("{ctx} must be an array of integers"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, item) in arr.iter().enumerate() {
+        out.push(parse_i32(item, &format!("{ctx}[{i}]"))?);
+    }
+    Ok(out)
+}
+
+pub(super) fn parse_matrix_f64(val: &JsonValue, ctx: &str) -> Result<Vec<f64>, String> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("{ctx} must be a flat array or 2D matrix of numbers"))?;
+    if arr.is_empty() {
+        return Ok(Vec::new());
+    }
+    if arr[0].is_array() {
+        let mut flat = Vec::new();
+        for (r, row_val) in arr.iter().enumerate() {
+            let row = parse_f64_list(row_val, &format!("{ctx}[{r}]"))?;
+            flat.extend(row);
+        }
+        Ok(flat)
+    } else {
+        parse_f64_list(val, ctx)
+    }
+}
+
+pub(super) fn parse_hmorph_vmorph_templates(
+    obj: &JsonMap<String, JsonValue>,
+    ctx: &str,
+) -> Result<Vec<Vec<VmorphTemplatePair>>, String> {
+    match obj.get("vmorph_templates") {
+        Some(JsonValue::Array(hps)) => {
+            let mut out = Vec::with_capacity(hps.len());
+            for (hp, hp_val) in hps.iter().enumerate() {
+                let pairs = hp_val.as_array().ok_or_else(|| {
+                    format!("{ctx}.vmorph_templates[{hp}] must be an array of [down, up] pairs")
+                })?;
+                let mut hp_out = Vec::with_capacity(pairs.len());
+                for (vm, item) in pairs.iter().enumerate() {
+                    let pair = item.as_array().ok_or_else(|| {
+                        format!("{ctx}.vmorph_templates[{hp}][{vm}] must be [down, up]")
+                    })?;
+                    if pair.len() != 2 {
+                        return Err(format!(
+                            "{ctx}.vmorph_templates[{hp}][{vm}] must have length 2"
+                        ));
+                    }
+                    let dn =
+                        parse_f64_list(&pair[0], &format!("{ctx}.vmorph_templates[{hp}][{vm}][0]"))?;
+                    let up =
+                        parse_f64_list(&pair[1], &format!("{ctx}.vmorph_templates[{hp}][{vm}][1]"))?;
+                    hp_out.push((dn, up));
+                }
+                out.push(hp_out);
+            }
+            Ok(out)
+        }
+        None => Ok(Vec::new()),
+        _ => Err(format!("{ctx}.vmorph_templates must be an array")),
+    }
+}
+
+pub(super) fn parse_named_ranges_map(
+    val: &JsonValue,
+    ctx: &str,
+) -> Result<Vec<(String, f64, f64)>, String> {
+    let map = val
+        .as_object()
+        .ok_or_else(|| format!("{ctx} must be a table/object mapping range_name -> [lo, hi]"))?;
+    let mut out = Vec::with_capacity(map.len());
+    for (rname, bounds_v) in map {
+        if rname.trim().is_empty() {
+            return Err(format!("{ctx}: empty range name"));
+        }
+        let (lo, hi) = parse_bounds_pair(bounds_v, &format!("{ctx}.{rname}"))?;
+        if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+            return Err(format!(
+                "{ctx}.{rname}: require finite lo < hi (got [{lo}, {hi}])"
+            ));
+        }
+        out.push((rname.clone(), lo, hi));
+    }
+    Ok(out)
+}
+
+pub(super) fn parse_fit_ranges_spec(
+    val: &JsonValue,
+    ctx: &str,
+    graph: &mut RooWorkspaceGraph,
+) -> Result<(), String> {
+    if let Some(s) = val.as_str() {
+        let names: Vec<String> = s
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        if names.is_empty() {
+            return Err(format!("{ctx}: empty fit range specification"));
+        }
+        graph.set_fit_range_names(names);
+        return Ok(());
+    }
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("{ctx}: expected range name(s) or [[lo, hi], ...]"))?;
+    if arr.is_empty() {
+        return Ok(());
+    }
+    if arr.iter().all(JsonValue::is_string) {
+        let names = parse_string_list(val, ctx)?;
+        graph.set_fit_range_names(names);
+        return Ok(());
+    }
+    if arr.len() == 2 && arr[0].is_number() && arr[1].is_number() {
+        let (lo, hi) = parse_bounds_pair(val, ctx)?;
+        if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+            return Err(format!("{ctx}: require finite lo < hi (got [{lo}, {hi}])"));
+        }
+        graph.set_fit_ranges(&[(lo, hi)]);
+        return Ok(());
+    }
+    let mut intervals = Vec::with_capacity(arr.len());
+    for (i, item) in arr.iter().enumerate() {
+        let (lo, hi) = parse_bounds_pair(item, &format!("{ctx}[{i}]"))?;
+        if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+            return Err(format!(
+                "{ctx}[{i}]: require finite lo < hi (got [{lo}, {hi}])"
+            ));
+        }
+        intervals.push((lo, hi));
+    }
+    graph.set_fit_ranges(&intervals);
+    Ok(())
 }
 
 pub(super) fn parse_sym_log_kappas(
@@ -2511,6 +2851,196 @@ fn parse_decl_pdf_by_kind(
                 offset,
             })
         }
+        PdfKind::Lognormal => {
+            let x = req_arg_field(obj, &["x"], name, "x", graph)?;
+            let m0 = req_arg_field(obj, &["m0", "mu", "median"], name, "m0", graph)?;
+            let k = req_arg_field(obj, &["k", "sigma"], name, "k", graph)?;
+            let use_standard_parametrization = match obj
+                .get("use_standard_parametrization")
+                .or_else(|| obj.get("standard"))
+            {
+                Some(v) => parse_bool(
+                    v,
+                    &format!("lognormal '{name}'.use_standard_parametrization"),
+                )?,
+                None => false,
+            };
+            Ok(RooPdfDef::Lognormal {
+                x,
+                m0,
+                k,
+                use_standard_parametrization,
+            })
+        }
+        PdfKind::Novosibirsk => Ok(RooPdfDef::Novosibirsk {
+            x: req_arg_field(obj, &["x"], name, "x", graph)?,
+            peak: req_arg_field(obj, &["peak", "mean", "mu"], name, "peak", graph)?,
+            width: req_arg_field(obj, &["width", "sigma"], name, "width", graph)?,
+            tail: req_arg_field(obj, &["tail"], name, "tail", graph)?,
+        }),
+        PdfKind::Johnson => {
+            let mass_threshold = match obj.get("mass_threshold") {
+                Some(v) if !v.is_null() => Some(parse_finite_f64(
+                    v,
+                    &format!("johnson '{name}'.mass_threshold"),
+                )?),
+                _ => None,
+            };
+            Ok(RooPdfDef::Johnson {
+                x: req_arg_field(obj, &["x", "mass"], name, "x", graph)?,
+                mu: req_arg_field(obj, &["mu"], name, "mu", graph)?,
+                lambda: req_arg_field(obj, &["lambda"], name, "lambda", graph)?,
+                gamma: req_arg_field(obj, &["gamma"], name, "gamma", graph)?,
+                delta: req_arg_field(obj, &["delta"], name, "delta", graph)?,
+                mass_threshold,
+            })
+        }
+        PdfKind::ExpPdf => {
+            let x = req_arg_field(obj, &["x"], name, "x", graph)?;
+            let a1 = req_arg_field(obj, &["a1", "lambda", "c"], name, "a1", graph)?;
+            let m = match obj.get("m") {
+                Some(v) if !v.is_null() => {
+                    Some(resolve_real_ref(v, &format!("{name}_m"), graph)?)
+                }
+                _ => None,
+            };
+            let offset = match obj.get("offset") {
+                Some(v) => parse_bool(v, &format!("exp_pdf '{name}'.offset"))?,
+                None => false,
+            };
+            Ok(RooPdfDef::ExpPdf { x, a1, m, offset })
+        }
+        PdfKind::PowerLawPdf => {
+            let x = req_arg_field(obj, &["x"], name, "x", graph)?;
+            let exponent = req_arg_field(obj, &["exponent", "a1", "c", "alpha"], name, "exponent", graph)?;
+            let m = match obj.get("m") {
+                Some(v) if !v.is_null() => {
+                    Some(resolve_real_ref(v, &format!("{name}_m"), graph)?)
+                }
+                _ => None,
+            };
+            let offset = match obj.get("offset") {
+                Some(v) => parse_bool(v, &format!("power_law_pdf '{name}'.offset"))?,
+                None => false,
+            };
+            Ok(RooPdfDef::PowerLawPdf {
+                x,
+                exponent,
+                m,
+                offset,
+            })
+        }
+        PdfKind::FastVerticalInterpHistPdf => {
+            let x = req_arg_field(obj, &["x"], name, "x", graph)?;
+            let ctx = format!("fast_vertical_interp_hist '{name}'");
+            let coefs = match obj.get("coefs").or_else(|| obj.get("coeffs")) {
+                Some(v) => resolve_real_ref_list(v, &format!("{name}_c"), graph)?,
+                None => Vec::new(),
+            };
+            let funcs = match obj.get("funcs").or_else(|| obj.get("pdfs")) {
+                Some(v) => parse_string_list(v, &format!("{ctx}.funcs"))?,
+                None => Vec::new(),
+            };
+            let smooth_region = match obj.get("smooth_region") {
+                Some(v) => parse_finite_f64(v, &format!("{ctx}.smooth_region"))?,
+                None => 1.0,
+            };
+            let smooth_algo = match obj.get("smooth_algo") {
+                Some(v) => parse_i32(v, &format!("{ctx}.smooth_algo"))?,
+                None => 1,
+            };
+            let inline_edges = match obj.get("edges").or_else(|| obj.get("bin_edges")) {
+                Some(v) => parse_f64_list(v, &format!("{ctx}.edges"))?,
+                None => Vec::new(),
+            };
+            let inline_nominal = match obj.get("nominal") {
+                Some(v) => parse_f64_list(v, &format!("{ctx}.nominal"))?,
+                None => Vec::new(),
+            };
+            let inline_morph_diffs = parse_nested_f64_list(obj, "morph_diffs", &ctx)?;
+            let inline_morph_sums = parse_nested_f64_list(obj, "morph_sums", &ctx)?;
+            Ok(RooPdfDef::FastVerticalInterpHistPdf {
+                x,
+                coefs,
+                funcs,
+                smooth_region,
+                smooth_algo,
+                inline_edges,
+                inline_nominal,
+                inline_morph_diffs,
+                inline_morph_sums,
+            })
+        }
+        PdfKind::VerticalInterpPdf => {
+            let ctx = format!("vertical_interp '{name}'");
+            let fv = obj
+                .get("funcs")
+                .or_else(|| obj.get("pdfs"))
+                .ok_or_else(|| format!("{ctx} missing 'funcs'"))?;
+            let funcs = parse_string_list(fv, &format!("{ctx}.funcs"))?;
+            let coefs = match obj.get("coefs").or_else(|| obj.get("coeffs")) {
+                Some(v) => resolve_real_ref_list(v, &format!("{name}_c"), graph)?,
+                None => Vec::new(),
+            };
+            let quadratic_region = match obj
+                .get("quadratic_region")
+                .or_else(|| obj.get("smooth_region"))
+            {
+                Some(v) => parse_finite_f64(v, &format!("{ctx}.quadratic_region"))?,
+                None => 1.0,
+            };
+            let quadratic_algo = match obj
+                .get("quadratic_algo")
+                .or_else(|| obj.get("smooth_algo"))
+            {
+                Some(v) => parse_i32(v, &format!("{ctx}.quadratic_algo"))?,
+                None => 0,
+            };
+            let pdf_floor = match obj.get("pdf_floor") {
+                Some(v) => parse_finite_f64(v, &format!("{ctx}.pdf_floor"))?,
+                None => 1e-10,
+            };
+            let integral_floor = match obj.get("integral_floor") {
+                Some(v) => parse_finite_f64(v, &format!("{ctx}.integral_floor"))?,
+                None => 1e-10,
+            };
+            Ok(RooPdfDef::VerticalInterpPdf {
+                funcs,
+                coefs,
+                quadratic_region,
+                quadratic_algo,
+                pdf_floor,
+                integral_floor,
+            })
+        }
+        PdfKind::MultiVarGaussian => {
+            let ctx = format!("multivar_gaussian '{name}'");
+            let xv = obj
+                .get("x")
+                .or_else(|| obj.get("vars"))
+                .ok_or_else(|| format!("{ctx} missing 'x'"))?;
+            let x = resolve_real_ref_list(xv, &format!("{name}_x"), graph)?;
+            let mv = obj
+                .get("mu")
+                .or_else(|| obj.get("mean"))
+                .or_else(|| obj.get("means"))
+                .ok_or_else(|| format!("{ctx} missing 'mu'"))?;
+            let mu = resolve_real_ref_list(mv, &format!("{name}_mu"), graph)?;
+            let cov = match obj.get("cov").or_else(|| obj.get("covariance")) {
+                Some(v) => parse_matrix_f64(v, &format!("{ctx}.cov"))?,
+                None => Vec::new(),
+            };
+            let precision = match obj.get("precision").or_else(|| obj.get("inv_cov")) {
+                Some(v) => parse_matrix_f64(v, &format!("{ctx}.precision"))?,
+                None => Vec::new(),
+            };
+            Ok(RooPdfDef::MultiVarGaussian {
+                x,
+                mu,
+                cov,
+                precision,
+            })
+        }
         PdfKind::Unsupported => {
             let class_name =
                 req_nonempty_string(obj, "class_name", &format!("unsupported pdf '{name}'"))?;
@@ -2711,6 +3241,131 @@ fn export_decl_func(
                 })
                 .collect();
             o.insert("bintypes".to_string(), toml::Value::Array(bt));
+        }
+        RooFuncDef::CmsHistSum {
+            x,
+            bin_edges,
+            bin_widths,
+            morphpars,
+            coeffpars,
+            binpars,
+            n_procs,
+            n_morphs,
+            storage,
+            process_fields,
+            vmorph_fields,
+            bin_errors,
+            vtype,
+            vsmooth_par,
+            bintypes,
+        } => {
+            o.insert("x".to_string(), toml::Value::String(x.clone()));
+            o.insert("bin_edges".to_string(), toml_f64_vec(bin_edges)?);
+            o.insert("bin_widths".to_string(), toml_f64_vec(bin_widths)?);
+            o.insert("morphpars".to_string(), toml_string_vec(morphpars));
+            o.insert("coeffpars".to_string(), toml_string_vec(coeffpars));
+            o.insert("binpars".to_string(), toml_string_vec(binpars));
+            o.insert("n_procs".to_string(), toml::Value::Integer(*n_procs as i64));
+            o.insert(
+                "n_morphs".to_string(),
+                toml::Value::Integer(*n_morphs as i64),
+            );
+            let mut st_arr = Vec::with_capacity(storage.len());
+            for row in storage {
+                st_arr.push(toml_f64_vec(row)?);
+            }
+            o.insert("storage".to_string(), toml::Value::Array(st_arr));
+            o.insert(
+                "process_fields".to_string(),
+                toml::Value::Array(
+                    process_fields
+                        .iter()
+                        .map(|&v| toml::Value::Integer(v as i64))
+                        .collect(),
+                ),
+            );
+            o.insert(
+                "vmorph_fields".to_string(),
+                toml::Value::Array(
+                    vmorph_fields
+                        .iter()
+                        .map(|&v| toml::Value::Integer(v as i64))
+                        .collect(),
+                ),
+            );
+            if !bin_errors.is_empty() {
+                let mut be_arr = Vec::with_capacity(bin_errors.len());
+                for row in bin_errors {
+                    be_arr.push(toml_f64_vec(row)?);
+                }
+                o.insert("bin_errors".to_string(), toml::Value::Array(be_arr));
+            }
+            o.insert(
+                "vtype".to_string(),
+                toml::Value::Array(vtype.iter().map(|&v| toml::Value::Integer(v as i64)).collect()),
+            );
+            o.insert("vsmooth_par".to_string(), toml_f64_vec(vsmooth_par)?);
+            if !bintypes.is_empty() {
+                let bt = bintypes
+                    .iter()
+                    .map(|row| {
+                        toml::Value::Array(
+                            row.iter().map(|&u| toml::Value::Integer(u as i64)).collect(),
+                        )
+                    })
+                    .collect();
+                o.insert("bintypes".to_string(), toml::Value::Array(bt));
+            }
+        }
+        RooFuncDef::CmsHistHorizontalMorph {
+            x,
+            bin_edges,
+            bin_widths,
+            bin_errors,
+            hmorph,
+            hpoints,
+            templates,
+            vmorphs,
+            vmorph_templates,
+            htype,
+            mtype,
+            vtype,
+            vsmooth_par,
+            divide_by_width,
+        } => {
+            o.insert("x".to_string(), toml::Value::String(x.clone()));
+            o.insert("bin_edges".to_string(), toml_f64_vec(bin_edges)?);
+            o.insert("bin_widths".to_string(), toml_f64_vec(bin_widths)?);
+            o.insert("bin_errors".to_string(), toml_f64_vec(bin_errors)?);
+            o.insert("hmorph".to_string(), toml::Value::String(hmorph.clone()));
+            o.insert("hpoints".to_string(), toml_f64_vec(hpoints)?);
+            let mut t_arr = Vec::with_capacity(templates.len());
+            for row in templates {
+                t_arr.push(toml_f64_vec(row)?);
+            }
+            o.insert("templates".to_string(), toml::Value::Array(t_arr));
+            if !vmorphs.is_empty() {
+                o.insert("vmorphs".to_string(), toml_string_vec(vmorphs));
+            }
+            if !vmorph_templates.is_empty() {
+                let mut hps = Vec::with_capacity(vmorph_templates.len());
+                for hp in vmorph_templates {
+                    let mut pairs = Vec::with_capacity(hp.len());
+                    for (dn, up) in hp {
+                        pairs.push(toml::Value::Array(vec![toml_f64_vec(dn)?, toml_f64_vec(up)?]));
+                    }
+                    hps.push(toml::Value::Array(pairs));
+                }
+                o.insert("vmorph_templates".to_string(), toml::Value::Array(hps));
+            }
+            o.insert("htype".to_string(), toml::Value::Integer(*htype as i64));
+            o.insert("mtype".to_string(), toml::Value::Integer(*mtype as i64));
+            o.insert("vtype".to_string(), toml::Value::Integer(*vtype as i64));
+            o.insert("vsmooth_par".to_string(), toml_f64(*vsmooth_par)?);
+            o.insert(
+                "divide_by_width".to_string(),
+                toml::Value::Boolean(*divide_by_width),
+            );
         }
         RooFuncDef::Unsupported {
             class_name,
@@ -3195,6 +3850,147 @@ fn export_decl_pdf(
                 o.insert("m".to_string(), toml::Value::String(mv.clone()));
             }
             o.insert("offset".to_string(), toml::Value::Boolean(*offset));
+        }
+        RooPdfDef::Lognormal {
+            x,
+            m0,
+            k,
+            use_standard_parametrization,
+        } => {
+            o.insert("x".to_string(), toml::Value::String(x.clone()));
+            o.insert("m0".to_string(), toml::Value::String(m0.clone()));
+            o.insert("k".to_string(), toml::Value::String(k.clone()));
+            if *use_standard_parametrization {
+                o.insert(
+                    "use_standard_parametrization".to_string(),
+                    toml::Value::Boolean(true),
+                );
+            }
+        }
+        RooPdfDef::Novosibirsk {
+            x,
+            peak,
+            width,
+            tail,
+        } => {
+            o.insert("x".to_string(), toml::Value::String(x.clone()));
+            o.insert("peak".to_string(), toml::Value::String(peak.clone()));
+            o.insert("width".to_string(), toml::Value::String(width.clone()));
+            o.insert("tail".to_string(), toml::Value::String(tail.clone()));
+        }
+        RooPdfDef::Johnson {
+            x,
+            mu,
+            lambda,
+            gamma,
+            delta,
+            mass_threshold,
+        } => {
+            o.insert("x".to_string(), toml::Value::String(x.clone()));
+            o.insert("mu".to_string(), toml::Value::String(mu.clone()));
+            o.insert("lambda".to_string(), toml::Value::String(lambda.clone()));
+            o.insert("gamma".to_string(), toml::Value::String(gamma.clone()));
+            o.insert("delta".to_string(), toml::Value::String(delta.clone()));
+            if let Some(thr) = mass_threshold {
+                o.insert("mass_threshold".to_string(), toml_f64(*thr)?);
+            }
+        }
+        RooPdfDef::ExpPdf { x, a1, m, offset } => {
+            o.insert("x".to_string(), toml::Value::String(x.clone()));
+            o.insert("a1".to_string(), toml::Value::String(a1.clone()));
+            if let Some(mv) = m {
+                o.insert("m".to_string(), toml::Value::String(mv.clone()));
+            }
+            if *offset {
+                o.insert("offset".to_string(), toml::Value::Boolean(true));
+            }
+        }
+        RooPdfDef::PowerLawPdf {
+            x,
+            exponent,
+            m,
+            offset,
+        } => {
+            o.insert("x".to_string(), toml::Value::String(x.clone()));
+            o.insert(
+                "exponent".to_string(),
+                toml::Value::String(exponent.clone()),
+            );
+            if let Some(mv) = m {
+                o.insert("m".to_string(), toml::Value::String(mv.clone()));
+            }
+            if *offset {
+                o.insert("offset".to_string(), toml::Value::Boolean(true));
+            }
+        }
+        RooPdfDef::FastVerticalInterpHistPdf {
+            x,
+            coefs,
+            funcs,
+            smooth_region,
+            smooth_algo,
+            inline_edges,
+            inline_nominal,
+            inline_morph_diffs,
+            inline_morph_sums,
+        } => {
+            o.insert("x".to_string(), toml::Value::String(x.clone()));
+            o.insert("coefs".to_string(), toml_string_vec(coefs));
+            if !funcs.is_empty() {
+                o.insert("funcs".to_string(), toml_string_vec(funcs));
+            }
+            o.insert("smooth_region".to_string(), toml_f64(*smooth_region)?);
+            o.insert(
+                "smooth_algo".to_string(),
+                toml::Value::Integer(*smooth_algo as i64),
+            );
+            if !inline_nominal.is_empty() {
+                o.insert("edges".to_string(), toml_f64_vec(inline_edges)?);
+                o.insert("nominal".to_string(), toml_f64_vec(inline_nominal)?);
+                let mut diffs = Vec::with_capacity(inline_morph_diffs.len());
+                for d in inline_morph_diffs {
+                    diffs.push(toml_f64_vec(d)?);
+                }
+                let mut sums = Vec::with_capacity(inline_morph_sums.len());
+                for s in inline_morph_sums {
+                    sums.push(toml_f64_vec(s)?);
+                }
+                o.insert("morph_diffs".to_string(), toml::Value::Array(diffs));
+                o.insert("morph_sums".to_string(), toml::Value::Array(sums));
+            }
+        }
+        RooPdfDef::VerticalInterpPdf {
+            funcs,
+            coefs,
+            quadratic_region,
+            quadratic_algo,
+            pdf_floor,
+            integral_floor,
+        } => {
+            o.insert("funcs".to_string(), toml_string_vec(funcs));
+            o.insert("coefs".to_string(), toml_string_vec(coefs));
+            o.insert("quadratic_region".to_string(), toml_f64(*quadratic_region)?);
+            o.insert(
+                "quadratic_algo".to_string(),
+                toml::Value::Integer(*quadratic_algo as i64),
+            );
+            o.insert("pdf_floor".to_string(), toml_f64(*pdf_floor)?);
+            o.insert("integral_floor".to_string(), toml_f64(*integral_floor)?);
+        }
+        RooPdfDef::MultiVarGaussian {
+            x,
+            mu,
+            cov,
+            precision,
+        } => {
+            o.insert("x".to_string(), toml_string_vec(x));
+            o.insert("mu".to_string(), toml_string_vec(mu));
+            if !cov.is_empty() {
+                o.insert("cov".to_string(), toml_f64_vec(cov)?);
+            }
+            if !precision.is_empty() {
+                o.insert("precision".to_string(), toml_f64_vec(precision)?);
+            }
         }
         RooPdfDef::Unsupported {
             class_name,
@@ -4477,9 +5273,19 @@ fn parse_decl_model(
             "parameters_of_interest",
             "nuisances",
             "global_observables",
+            "fit_ranges",
+            "fit_range",
+            "range",
         ],
         "[model]",
     )?;
+    if let Some(fr_val) = obj
+        .get("fit_ranges")
+        .or_else(|| obj.get("fit_range"))
+        .or_else(|| obj.get("range"))
+    {
+        parse_fit_ranges_spec(fr_val, "[model].fit_ranges", graph)?;
+    }
     let name = opt_string(obj, "name")?.unwrap_or_else(|| {
         if idx == 0 {
             "ModelConfig".to_string()

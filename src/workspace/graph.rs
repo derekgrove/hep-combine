@@ -436,6 +436,83 @@ pub enum RooPdfDef {
         m: Option<String>,
         offset: bool,
     },
+    /// RooFit `RooLognormal`: log-normal PDF or constraint (both RooFit `(m0, k)` and ROOT 6.26+
+    /// standard `(mu, sigma)` parameterizations).
+    Lognormal {
+        x: String,
+        m0: String,
+        k: String,
+        use_standard_parametrization: bool,
+    },
+    /// RooFit `RooNovosibirsk`: asymmetric Novosibirsk PDF with smooth Gaussian limit at `tail -> 0`.
+    Novosibirsk {
+        x: String,
+        peak: String,
+        width: String,
+        tail: String,
+    },
+    /// RooFit `RooJohnson`: Johnson $S_U$ distribution with optional lower `mass_threshold`.
+    Johnson {
+        x: String,
+        mu: String,
+        lambda: String,
+        gamma: String,
+        delta: String,
+        mass_threshold: Option<f64>,
+    },
+    /// CMS Combine `RooExpPdf` (`HMuMuRooPdfs.h`): shifted exponential PDF `exp(a1 * (x - m))`.
+    ExpPdf {
+        x: String,
+        a1: String,
+        m: Option<String>,
+        offset: bool,
+    },
+    /// CMS Combine `RooPowerLawPdf` (`HMuMuRooPdfs.h`): shifted power-law PDF `(x - m)^exponent`.
+    PowerLawPdf {
+        x: String,
+        exponent: String,
+        m: Option<String>,
+        offset: bool,
+    },
+    /// CMS Combine 1D vertically-morphed histogram PDF (`FastVerticalInterpHistPdf2`,
+    /// `FastVerticalInterpHistPdf`, `VerticalInterpHistPdf`).
+    FastVerticalInterpHistPdf {
+        x: String,
+        /// Ordered morphing nuisance parameter names (`_coefList`, length `M`).
+        coefs: Vec<String>,
+        /// Component 1D template PDF names (`_funcList`, length `1 + 2*M`: `[nom, up_0, dn_0, ...]`).
+        /// Empty when inline 1D arrays are embedded directly (`FastVerticalInterpHistPdf2`).
+        funcs: Vec<String>,
+        /// Smooth transition half-width (`_smoothRegion`, default `1.0`).
+        smooth_region: f64,
+        /// Morphing algorithm (`_smoothAlgo`: `>= 0` additive, `< 0` log-additive; default `1`).
+        smooth_algo: i32,
+        /// Optional inline 1D bin edges (`FastVerticalInterpHistPdf2::_cacheNominal.binEdges_`).
+        inline_edges: Vec<f64>,
+        /// Optional inline normalized nominal bin densities (`_cacheNominal.values_`).
+        inline_nominal: Vec<f64>,
+        /// Optional inline per-morph `(diff, sum)` arrays (`M x n_bins`).
+        inline_morph_diffs: Vec<Vec<f64>>,
+        inline_morph_sums: Vec<Vec<f64>>,
+    },
+    /// CMS Combine `VerticalInterpPdf`: vertical interpolation across arbitrary child PDFs.
+    VerticalInterpPdf {
+        funcs: Vec<String>,
+        coefs: Vec<String>,
+        quadratic_region: f64,
+        quadratic_algo: i32,
+        pdf_floor: f64,
+        integral_floor: f64,
+    },
+    /// RooFit `RooMultiVarGaussian`: correlated multivariate Gaussian PDF / constraint.
+    MultiVarGaussian {
+        x: Vec<String>,
+        mu: Vec<String>,
+        /// Flattened row-major $d \times d$ covariance matrix $\Sigma$ (empty if only `precision` given).
+        cov: Vec<f64>,
+        /// Flattened row-major $d \times d$ precision matrix $\Sigma^{-1}$ (empty if only `cov` given).
+        precision: Vec<f64>,
+    },
     Unsupported {
         class_name: String,
         servers: Vec<String>,
@@ -479,6 +556,14 @@ impl RooPdfDef {
             Self::FastVerticalInterpHistPdf2D { .. } => "FastVerticalInterpHistPdf2D",
             Self::ModZ { .. } => "RooModZPdf",
             Self::SumTwoExp { .. } => "RooSumTwoExpPdf",
+            Self::Lognormal { .. } => "RooLognormal",
+            Self::Novosibirsk { .. } => "RooNovosibirsk",
+            Self::Johnson { .. } => "RooJohnson",
+            Self::ExpPdf { .. } => "RooExpPdf",
+            Self::PowerLawPdf { .. } => "RooPowerLawPdf",
+            Self::FastVerticalInterpHistPdf { .. } => "FastVerticalInterpHistPdf2",
+            Self::VerticalInterpPdf { .. } => "VerticalInterpPdf",
+            Self::MultiVarGaussian { .. } => "RooMultiVarGaussian",
             Self::Unsupported { class_name, .. } => class_name.as_str(),
         }
     }
@@ -569,6 +654,59 @@ pub enum RooFuncDef {
         /// Per-bin mode codes (`0 = none`, `1 = BB-lite Gaussian`, `2 = per-process Poisson`,
         /// `3 = per-process Gaussian`, `4 = skip`).
         bintypes: Vec<Vec<u32>>,
+    },
+    /// CMS Combine `CMSHistSum`: fused multi-process vertically-morphed binned template sum with
+    /// optional Barlow-Beeston-lite bin parameters.
+    CmsHistSum {
+        x: String,
+        bin_edges: Vec<f64>,
+        bin_widths: Vec<f64>,
+        morphpars: Vec<String>,
+        coeffpars: Vec<String>,
+        binpars: Vec<String>,
+        n_procs: usize,
+        n_morphs: usize,
+        /// All nominal and `(sum, diff)` vertical-morph templates (`storage_`).
+        storage: Vec<Vec<f64>>,
+        /// Index into `storage` for each process nominal template (`process_fields_`, length `n_procs`).
+        process_fields: Vec<i32>,
+        /// Flattened `n_procs * n_morphs` index into `storage` (`-1` if inactive; else `idx` = `sum`, `idx + 1` = `diff`).
+        vmorph_fields: Vec<i32>,
+        /// Per-process per-bin MC-stat errors (`binerrors_`).
+        bin_errors: Vec<Vec<f64>>,
+        /// Per-process vertical morphing type (`0 = QuadLinear`, `1 = LogQuadLinear`).
+        vtype: Vec<i32>,
+        /// Per-process vertical smooth half-width (`vsmooth_par_`).
+        vsmooth_par: Vec<f64>,
+        /// Per-bin MC-stat mode codes (`bintypes_`).
+        bintypes: Vec<Vec<u32>>,
+    },
+    /// CMS Combine `CMSHistFunc` with 1D horizontal morphing (`hmorphs_` / `hpoints_`, `WS-04`)
+    /// and optional vertical morphing layered at each horizontal grid point.
+    CmsHistHorizontalMorph {
+        x: String,
+        bin_edges: Vec<f64>,
+        bin_widths: Vec<f64>,
+        bin_errors: Vec<f64>,
+        /// Horizontal morphing parameter name (e.g. `"MH"`).
+        hmorph: String,
+        /// Strictly increasing horizontal parameter grid values (`hpoints.len() >= 2`).
+        hpoints: Vec<f64>,
+        /// Per-grid-point nominal bin templates (`templates[hp].len() == n_bins`).
+        templates: Vec<Vec<f64>>,
+        /// Optional vertical morphing nuisance parameter names (`vmorphs_`).
+        vmorphs: Vec<String>,
+        /// Per-grid-point per-vmorph `(down, up)` templates (`vmorph_templates[hp][vm]`).
+        vmorph_templates: Vec<Vec<(Vec<f64>, Vec<f64>)>>,
+        /// Horizontal morph mode (`0 = Closest`, `1 = Integral`, `2 = Moment`).
+        htype: i32,
+        /// Moment morph mode (`0 = Linear`, `1 = NonLinear`, `2 = NonLinearPosFractions`,
+        /// `3 = NonLinearLinFractions`, `4 = SineLinear`).
+        mtype: i32,
+        /// Vertical morph mode (`0 = QuadLinear`, `1 = LogQuadLinear`).
+        vtype: i32,
+        vsmooth_par: f64,
+        divide_by_width: bool,
     },
     Unsupported {
         class_name: String,
@@ -686,6 +824,136 @@ impl RooWorkspaceGraph {
 
     pub fn named_set(&self, name: &str) -> Option<&[String]> {
         self.named_sets.get(name).map(Vec::as_slice)
+    }
+
+    /// Reserved prefix in `named_sets` used to persist `RooRealVar` named ranges
+    /// (`__range__:<var>:<range_name> -> [lo, hi]`) without breaking external struct literals.
+    pub const NAMED_RANGE_PREFIX: &'static str = "__range__:";
+    /// Reserved key in `named_sets` storing explicit numeric active fit ranges (`["lo,hi", ...]`).
+    pub const FIT_RANGES_KEY: &'static str = "__fit_ranges__";
+    /// Reserved key in `named_sets` storing named active fit ranges (`["low", "high", ...]`).
+    pub const FIT_RANGE_NAMES_KEY: &'static str = "__fit_range_names__";
+
+    /// Returns `true` if `key` is an internal range metadata entry inside `named_sets`.
+    pub fn is_internal_named_set(key: &str) -> bool {
+        key.starts_with(Self::NAMED_RANGE_PREFIX)
+            || key == Self::FIT_RANGES_KEY
+            || key == Self::FIT_RANGE_NAMES_KEY
+    }
+
+    /// Record a named range `[lo, hi]` on variable `var_name` (`RooRealVar::setRange`).
+    pub fn add_named_range(&mut self, var_name: &str, range_name: &str, lo: f64, hi: f64) {
+        if !lo.is_finite() || !hi.is_finite() || hi <= lo || var_name.is_empty() || range_name.is_empty()
+        {
+            return;
+        }
+        let key = format!("{}{var_name}:{range_name}", Self::NAMED_RANGE_PREFIX);
+        self.named_sets
+            .insert(key, vec![format!("{lo:.17e}"), format!("{hi:.17e}")]);
+    }
+
+    /// Look up a named range `[lo, hi]` declared on variable `var_name`.
+    pub fn named_range(&self, var_name: &str, range_name: &str) -> Option<(f64, f64)> {
+        let key = format!("{}{var_name}:{range_name}", Self::NAMED_RANGE_PREFIX);
+        let pair = self.named_sets.get(&key)?;
+        if pair.len() != 2 {
+            return None;
+        }
+        let lo: f64 = pair[0].parse().ok()?;
+        let hi: f64 = pair[1].parse().ok()?;
+        if lo.is_finite() && hi.is_finite() && hi > lo {
+            Some((lo, hi))
+        } else {
+            None
+        }
+    }
+
+    /// Return all named ranges declared on variable `var_name` (`range_name -> (lo, hi)`).
+    pub fn var_named_ranges(&self, var_name: &str) -> BTreeMap<String, (f64, f64)> {
+        let prefix = format!("{}{var_name}:", Self::NAMED_RANGE_PREFIX);
+        let mut out = BTreeMap::new();
+        for (k, v) in &self.named_sets {
+            if let Some(rname) = k.strip_prefix(&prefix) {
+                if v.len() == 2 {
+                    if let (Ok(lo), Ok(hi)) = (v[0].parse::<f64>(), v[1].parse::<f64>()) {
+                        if lo.is_finite() && hi.is_finite() && hi > lo {
+                            out.insert(rname.to_string(), (lo, hi));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Return all named ranges across all variables (`(var_name, range_name) -> (lo, hi)`).
+    pub fn all_named_ranges(&self) -> BTreeMap<(String, String), (f64, f64)> {
+        let mut out = BTreeMap::new();
+        for (k, v) in &self.named_sets {
+            if let Some(rest) = k.strip_prefix(Self::NAMED_RANGE_PREFIX) {
+                if let Some((var_name, rname)) = rest.split_once(':') {
+                    if v.len() == 2 {
+                        if let (Ok(lo), Ok(hi)) = (v[0].parse::<f64>(), v[1].parse::<f64>()) {
+                            if lo.is_finite() && hi.is_finite() && hi > lo {
+                                out.insert((var_name.to_string(), rname.to_string()), (lo, hi));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Store explicit numeric fit ranges (e.g. sideband intervals `[(100.0, 120.0), (130.0, 160.0)]`).
+    pub fn set_fit_ranges(&mut self, ranges: &[(f64, f64)]) {
+        if ranges.is_empty() {
+            self.named_sets.remove(Self::FIT_RANGES_KEY);
+            return;
+        }
+        let encoded: Vec<String> = ranges
+            .iter()
+            .filter(|&&(lo, hi)| lo.is_finite() && hi.is_finite() && hi > lo)
+            .map(|&(lo, hi)| format!("{lo:.17e},{hi:.17e}"))
+            .collect();
+        self.named_sets
+            .insert(Self::FIT_RANGES_KEY.to_string(), encoded);
+    }
+
+    /// Retrieve explicit numeric fit ranges stored on this workspace.
+    pub fn fit_ranges(&self) -> Vec<(f64, f64)> {
+        let Some(entries) = self.named_sets.get(Self::FIT_RANGES_KEY) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(entries.len());
+        for s in entries {
+            if let Some((a, b)) = s.split_once(',') {
+                if let (Ok(lo), Ok(hi)) = (a.parse::<f64>(), b.parse::<f64>()) {
+                    if lo.is_finite() && hi.is_finite() && hi > lo {
+                        out.push((lo, hi));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Store named active fit ranges (e.g. `["low", "high"]` matching `RooRealVar` named ranges).
+    pub fn set_fit_range_names(&mut self, names: Vec<String>) {
+        if names.is_empty() {
+            self.named_sets.remove(Self::FIT_RANGE_NAMES_KEY);
+        } else {
+            self.named_sets
+                .insert(Self::FIT_RANGE_NAMES_KEY.to_string(), names);
+        }
+    }
+
+    /// Retrieve named active fit ranges stored on this workspace.
+    pub fn fit_range_names(&self) -> Vec<String> {
+        self.named_sets
+            .get(Self::FIT_RANGE_NAMES_KEY)
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
@@ -885,7 +1153,11 @@ fn classify_node<'r>(
 ) -> DecodeResult<()> {
     if node.class == "RooRealVar" {
         let var = extract_var(r, node)?;
-        graph.variables.insert(var.name.clone(), var);
+        let var_name = var.name.clone();
+        graph.variables.insert(var_name.clone(), var);
+        for (rname, (lo, hi)) in extract_all_named_ranges(r, node)? {
+            graph.add_named_range(&var_name, &rname, lo, hi);
+        }
         return Ok(());
     }
     if node.class == "RooCategory" || node.is("RooAbsCategory") {
@@ -1132,6 +1404,60 @@ fn extract_named_range(r: &Reader, var: &Object, range_name: &str) -> DecodeResu
         ));
     }
     Ok(Some((lo, hi)))
+}
+
+/// Extract all named ranges `(range_name, (lo, hi))` attached to a `RooRealVar::_sharedProp::_altBinning`.
+fn extract_all_named_ranges(r: &Reader, var: &Object) -> DecodeResult<Vec<(String, (f64, f64))>> {
+    let Some(shared_val) = var.get("_sharedProp") else {
+        return Ok(Vec::new());
+    };
+    let Some(shared) = r.pointee(shared_val, "RooRealVar::_sharedProp")? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut push_bin = |rname: String, bin_obj: &Object| {
+        if rname.is_empty() || rname == "cache" {
+            return;
+        }
+        if let Ok((lo, hi, bin)) = extract_binning(r, bin_obj) {
+            if !matches!(bin, Some(RooBinning::Unsupported(_)))
+                && lo.is_finite()
+                && hi.is_finite()
+                && hi > lo
+            {
+                out.push((rname, (lo, hi)));
+            }
+        }
+    };
+    match shared.get("_altBinning") {
+        Some(Value::Array(pairs)) => {
+            for p in pairs {
+                if let Value::Object(pair) = p {
+                    if let Some(rname) = pair.get_str("first") {
+                        if let Some(bin_val) = pair.get("second") {
+                            if let Some(bin_obj) = r.pointee(bin_val, "_altBinning")? {
+                                push_bin(rname.to_string(), bin_obj);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(val) => {
+            if let Some(ll) = r.pointee(val, "RooRealVar::_altBinning")? {
+                if ll.class == "RooLinkedList" || ll.class == "TList" {
+                    if let Some(Value::Array(items)) = ll.get("objects") {
+                        for bin_obj in resolve_ptr_list(r, items, "_altBinning")? {
+                            let rname = obj_name(bin_obj);
+                            push_bin(rname, bin_obj);
+                        }
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+    Ok(out)
 }
 
 fn extract_named_binning_nbins(
@@ -2027,6 +2353,226 @@ fn extract_pdf<'r>(
                 offset,
             })
         }
+        "RooLognormal" => {
+            let x = req_proxy_name(r, o, "x", aux_consts)?;
+            let m0 = req_proxy_name(r, o, "m0", aux_consts)?;
+            let k = req_proxy_name(r, o, "k", aux_consts)?;
+            let use_standard_parametrization =
+                o.get_bool("_useStandardParametrization").unwrap_or(false);
+            Ok(RooPdfDef::Lognormal {
+                x,
+                m0,
+                k,
+                use_standard_parametrization,
+            })
+        }
+        "RooNovosibirsk" => Ok(RooPdfDef::Novosibirsk {
+            x: req_proxy_name(r, o, "x", aux_consts)?,
+            peak: req_proxy_name(r, o, "peak", aux_consts)?,
+            width: req_proxy_name(r, o, "width", aux_consts)?,
+            tail: req_proxy_name(r, o, "tail", aux_consts)?,
+        }),
+        "RooJohnson" => {
+            let x = req_proxy_name(r, o, "_mass", aux_consts)?;
+            let mu = req_proxy_name(r, o, "_mu", aux_consts)?;
+            let lambda = req_proxy_name(r, o, "_lambda", aux_consts)?;
+            let gamma = req_proxy_name(r, o, "_gamma", aux_consts)?;
+            let delta = req_proxy_name(r, o, "_delta", aux_consts)?;
+            let mass_threshold = o
+                .get_f64("_massThreshold")
+                .filter(|v| v.is_finite() && *v > -1e200);
+            Ok(RooPdfDef::Johnson {
+                x,
+                mu,
+                lambda,
+                gamma,
+                delta,
+                mass_threshold,
+            })
+        }
+        "RooExpPdf" => {
+            let x = req_proxy_name(r, o, "x", aux_consts)?;
+            let a1 = req_proxy_name(r, o, "a1", aux_consts)?;
+            let m = opt_proxy_name(r, o, "m", aux_consts)?;
+            let offset = o.get_bool("offset").unwrap_or(true);
+            Ok(RooPdfDef::ExpPdf { x, a1, m, offset })
+        }
+        "RooPowerLawPdf" => {
+            let x = req_proxy_name(r, o, "x", aux_consts)?;
+            let exponent = req_proxy_name(r, o, "a1", aux_consts)?;
+            let m = opt_proxy_name(r, o, "m", aux_consts)?;
+            let offset = o.get_bool("offset").unwrap_or(true);
+            Ok(RooPdfDef::PowerLawPdf {
+                x,
+                exponent,
+                m,
+                offset,
+            })
+        }
+        "RooPowerLaw" => Ok(RooPdfDef::PowerLaw {
+            x: req_proxy_name(r, o, "x", aux_consts)?,
+            exponent: req_proxy_name(r, o, "c", aux_consts)?,
+        }),
+        "FastVerticalInterpHistPdf2" => {
+            let x = req_proxy_name(r, o, "_x", aux_consts)?;
+            let coefs = proxy_list_names(r, o, "_coefList", aux_consts)?;
+            checked_count_usize(
+                coefs.len(),
+                MAX_MORPH_PARAMS,
+                None,
+                "FastVerticalInterpHistPdf2::_coefList",
+            )?;
+            let smooth_region = o.get_f64("_smoothRegion").unwrap_or(1.0);
+            if !smooth_region.is_finite() {
+                return Err(format!(
+                    "FastVerticalInterpHistPdf2 {}: non-finite _smoothRegion {smooth_region}",
+                    obj_name(o)
+                ));
+            }
+            let smooth_algo = o.get_i64("_smoothAlgo").unwrap_or(1) as i32;
+            let nom = extract_fast_histo(
+                r,
+                o.get("_cacheNominal"),
+                "FastVerticalInterpHistPdf2::_cacheNominal",
+            )?;
+            if nom.values.is_empty() {
+                return Err(format!(
+                    "FastVerticalInterpHistPdf2 {}: empty _cacheNominal",
+                    obj_name(o)
+                ));
+            }
+            let (inline_morph_diffs, inline_morph_sums) =
+                extract_fast_morphs(r, o.get("_morphs"), "FastVerticalInterpHistPdf2::_morphs")?;
+            if inline_morph_diffs.len() != coefs.len() {
+                return Err(format!(
+                    "FastVerticalInterpHistPdf2 {}: _morphs length ({}) != _coefList length ({})",
+                    obj_name(o),
+                    inline_morph_diffs.len(),
+                    coefs.len()
+                ));
+            }
+            Ok(RooPdfDef::FastVerticalInterpHistPdf {
+                x,
+                coefs,
+                funcs: Vec::new(),
+                smooth_region,
+                smooth_algo,
+                inline_edges: nom.bin_edges,
+                inline_nominal: nom.values,
+                inline_morph_diffs,
+                inline_morph_sums,
+            })
+        }
+        "FastVerticalInterpHistPdf" | "VerticalInterpHistPdf" => {
+            let x = req_proxy_name(r, o, "_x", aux_consts)?;
+            let coefs = proxy_list_names(r, o, "_coefList", aux_consts)?;
+            let funcs = proxy_list_names(r, o, "_funcList", aux_consts)?;
+            checked_count_usize(
+                coefs.len(),
+                MAX_MORPH_PARAMS,
+                None,
+                "FastVerticalInterpHistPdf::_coefList",
+            )?;
+            let expected_funcs = coefs
+                .len()
+                .checked_mul(2)
+                .and_then(|v| v.checked_add(1))
+                .ok_or_else(|| {
+                    format!(
+                        "{cls} {}: _funcList count overflow",
+                        obj_name(o)
+                    )
+                })?;
+            if funcs.len() != expected_funcs {
+                return Err(format!(
+                    "{cls} {}: _funcList length ({}) != 1 + 2 * _coefList length ({expected_funcs})",
+                    obj_name(o),
+                    funcs.len()
+                ));
+            }
+            let smooth_region = o.get_f64("_smoothRegion").unwrap_or(1.0);
+            if !smooth_region.is_finite() {
+                return Err(format!(
+                    "{cls} {}: non-finite _smoothRegion {smooth_region}",
+                    obj_name(o)
+                ));
+            }
+            let smooth_algo = o.get_i64("_smoothAlgo").unwrap_or(1) as i32;
+            Ok(RooPdfDef::FastVerticalInterpHistPdf {
+                x,
+                coefs,
+                funcs,
+                smooth_region,
+                smooth_algo,
+                inline_edges: Vec::new(),
+                inline_nominal: Vec::new(),
+                inline_morph_diffs: Vec::new(),
+                inline_morph_sums: Vec::new(),
+            })
+        }
+        "VerticalInterpPdf" => {
+            let funcs = proxy_list_names(r, o, "_funcList", aux_consts)?;
+            let coefs = proxy_list_names(r, o, "_coefList", aux_consts)?;
+            checked_count_usize(
+                coefs.len(),
+                MAX_MORPH_PARAMS,
+                None,
+                "VerticalInterpPdf::_coefList",
+            )?;
+            let expected_funcs = coefs
+                .len()
+                .checked_mul(2)
+                .and_then(|v| v.checked_add(1))
+                .ok_or_else(|| {
+                    format!("VerticalInterpPdf {}: _funcList count overflow", obj_name(o))
+                })?;
+            if funcs.len() != expected_funcs {
+                return Err(format!(
+                    "VerticalInterpPdf {}: _funcList length ({}) != 1 + 2 * _coefList length ({expected_funcs})",
+                    obj_name(o),
+                    funcs.len()
+                ));
+            }
+            let quadratic_region = o.get_f64("_quadraticRegion").unwrap_or(0.0);
+            let quadratic_algo = o.get_i64("_quadraticAlgo").unwrap_or(0) as i32;
+            let pdf_floor = o.get_f64("_pdfFloorVal").unwrap_or(1e-15);
+            let integral_floor = o.get_f64("_integralFloorVal").unwrap_or(1e-10);
+            Ok(RooPdfDef::VerticalInterpPdf {
+                funcs,
+                coefs,
+                quadratic_region,
+                quadratic_algo,
+                pdf_floor,
+                integral_floor,
+            })
+        }
+        "RooMultiVarGaussian" => {
+            let x = proxy_list_names(r, o, "_x", aux_consts)?;
+            let mu = proxy_list_names(r, o, "_mu", aux_consts)?;
+            let d = x.len();
+            if d == 0 || mu.len() != d {
+                return Err(format!(
+                    "RooMultiVarGaussian {}: _x len ({d}) != _mu len ({}) or empty",
+                    obj_name(o),
+                    mu.len()
+                ));
+            }
+            let cov = extract_matrix_sym_f64(r, o.get("_cov"), d, "RooMultiVarGaussian::_cov")?;
+            let precision =
+                extract_matrix_sym_f64(r, o.get("_covI"), d, "RooMultiVarGaussian::_covI")?;
+            if cov.is_empty() && precision.is_empty() {
+                return Err(format!(
+                    "RooMultiVarGaussian {}: missing both _cov and _covI matrices",
+                    obj_name(o)
+                ));
+            }
+            Ok(RooPdfDef::MultiVarGaussian {
+                x,
+                mu,
+                cov,
+                precision,
+            })
+        }
         _ => {
             let servers = extract_server_names(r, o, aux_consts)?;
             Ok(RooPdfDef::Unsupported {
@@ -2195,6 +2741,7 @@ fn extract_func<'r>(
             })
         }
         "CMSHistFunc" => extract_cms_hist_func(r, o, aux_consts),
+        "CMSHistSum" => extract_cms_hist_sum(r, o, aux_consts),
         "CMSHistFuncWrapper" => {
             let x = req_proxy_name(r, o, "x_", aux_consts)?;
             let func = req_proxy_name(r, o, "func_", aux_consts)?;
@@ -2419,13 +2966,45 @@ fn extract_cms_hist_func(
     let x_obj = req_proxy_obj(r, o, "x_")?;
     let x = record_arg_name(x_obj, aux_consts);
 
-    // Reject horizontal (mass) morphing cleanly rather than silently reading only one point (`WS-04`).
     let hmorphs = proxy_list_names(r, o, "hmorphs_", aux_consts)?;
-    let hpoints = extract_f64_vec(o.get("hpoints_"), MAX_MORPH_PARAMS, "CMSHistFunc::hpoints_")?;
-    if !hmorphs.is_empty() || hpoints.len() > 1 {
+    let hpoints_nested: Vec<Vec<f64>> = match o.get("hpoints_") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Doubles(v)) if !v.is_empty() => vec![v.clone()],
+        Some(Value::Array(items)) => {
+            if items
+                .first()
+                .is_some_and(|v| matches!(v, Value::Float(_) | Value::Int(_) | Value::UInt(_)))
+            {
+                vec![extract_f64_vec(
+                    o.get("hpoints_"),
+                    MAX_MORPH_PARAMS,
+                    "CMSHistFunc::hpoints_",
+                )?]
+            } else {
+                extract_vec_vec_f64(
+                    o.get("hpoints_"),
+                    MAX_MORPH_PARAMS,
+                    MAX_MORPH_PARAMS,
+                    "CMSHistFunc::hpoints_",
+                )?
+            }
+        }
+        Some(other) => {
+            return Err(format!(
+                "CMSHistFunc '{fname}': unexpected hpoints_ type {}",
+                other.kind_name()
+            ));
+        }
+    };
+    let active_hpoints: Vec<Vec<f64>> = hpoints_nested
+        .into_iter()
+        .filter(|v| !v.is_empty())
+        .collect();
+    let is_hmorph = !hmorphs.is_empty() || active_hpoints.iter().any(|v| v.len() > 1);
+    if is_hmorph && (hmorphs.len() != 1 || active_hpoints.len() != 1 || active_hpoints[0].len() < 2)
+    {
         return Err(format!(
-            "CMSHistFunc '{fname}': horizontal morphing is not supported (hmorphs_={hmorphs:?}, hpoints_.len()={})",
-            hpoints.len()
+            "CMSHistFunc '{fname}': only 1D horizontal morphing (1 hmorph parameter, >= 2 hpoints) is supported (got hmorphs_={hmorphs:?}, hpoints_={active_hpoints:?})"
         ));
     }
 
@@ -2445,7 +3024,7 @@ fn extract_cms_hist_func(
     if let Some(Value::Array(items)) = o.get("storage_") {
         checked_count_usize(
             items.len(),
-            MAX_MORPH_PARAMS.saturating_mul(2).saturating_add(1),
+            MAX_MORPH_PARAMS.saturating_mul(4).saturating_add(1),
             None,
             "CMSHistFunc::storage_",
         )?;
@@ -2459,24 +3038,6 @@ fn extract_cms_hist_func(
         }
     }
 
-    // Enforce exact storage layout: `2 * V + 1` templates (or `0` when `V == 0` using `cache_`) (`WS-04`).
-    let expected_storage = vmorphs
-        .len()
-        .checked_mul(2)
-        .and_then(|v| v.checked_add(1))
-        .ok_or_else(|| format!("CMSHistFunc '{fname}': vmorphs_ length overflow"))?;
-    let valid_storage_len = if vmorphs.is_empty() {
-        storage.is_empty() || storage.len() == 1
-    } else {
-        storage.len() == expected_storage
-    };
-    if !valid_storage_len {
-        return Err(format!(
-            "CMSHistFunc '{fname}': storage_ length ({}) != expected 2 * vmorphs_.len() + 1 ({expected_storage})",
-            storage.len()
-        ));
-    }
-
     let rebin = o.get_bool("rebin_").unwrap_or(false);
     let rebin_scheme = extract_u32_vec(
         o.get("rebin_scheme_"),
@@ -2484,6 +3045,8 @@ fn extract_cms_hist_func(
         "CMSHistFunc::rebin_scheme_",
     )?;
     let vtype = o.get_i64("vtype_").unwrap_or(0) as i32;
+    let htype = o.get_i64("htype_").unwrap_or(1) as i32;
+    let mtype = o.get_i64("mtype_").unwrap_or(0) as i32;
     let divide_by_width = o.get_bool("divide_by_width_").unwrap_or(true);
     let vsmooth_par = o.get_f64("vsmooth_par_").unwrap_or(1.0);
 
@@ -2508,6 +3071,94 @@ fn extract_cms_hist_func(
     } else {
         (Vec::new(), Vec::new())
     };
+
+    if is_hmorph {
+        let hpoints = active_hpoints[0].clone();
+        let n_hp = hpoints.len();
+        let stride = vmorphs
+            .len()
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(1))
+            .ok_or_else(|| format!("CMSHistFunc '{fname}': vmorphs_ length overflow"))?;
+        let expected_storage = n_hp
+            .checked_mul(stride)
+            .ok_or_else(|| format!("CMSHistFunc '{fname}': storage_ count overflow"))?;
+        if storage.len() != expected_storage {
+            return Err(format!(
+                "CMSHistFunc '{fname}': horizontal-morph storage_ length ({}) != hpoints ({n_hp}) * (2 * vmorphs + 1) ({expected_storage})",
+                storage.len()
+            ));
+        }
+        let raw_nbins = storage[0].len();
+        for (ti, tpl) in storage.iter().enumerate() {
+            if tpl.len() != raw_nbins {
+                return Err(format!(
+                    "CMSHistFunc '{fname}': storage_[{ti}] has {} bins, expected {raw_nbins}",
+                    tpl.len()
+                ));
+            }
+        }
+        let mut templates = Vec::with_capacity(n_hp);
+        let mut vmorph_templates = Vec::with_capacity(n_hp);
+        for hp in 0..n_hp {
+            let base = hp * stride;
+            let nom_hp = if use_rebin {
+                apply_cms_rebin(&storage[base], &cache.bin_widths, &rebin_scheme, &bin_widths)?
+            } else {
+                storage[base].clone()
+            };
+            templates.push(nom_hp);
+            let mut vms_hp = Vec::with_capacity(vmorphs.len());
+            for k in 0..vmorphs.len() {
+                let dn_raw = &storage[base + 2 * k + 1];
+                let up_raw = &storage[base + 2 * k + 2];
+                let (dn, up) = if use_rebin {
+                    (
+                        apply_cms_rebin(dn_raw, &cache.bin_widths, &rebin_scheme, &bin_widths)?,
+                        apply_cms_rebin(up_raw, &cache.bin_widths, &rebin_scheme, &bin_widths)?,
+                    )
+                } else {
+                    (dn_raw.clone(), up_raw.clone())
+                };
+                vms_hp.push((dn, up));
+            }
+            vmorph_templates.push(vms_hp);
+        }
+        return Ok(RooFuncDef::CmsHistHorizontalMorph {
+            x,
+            bin_edges,
+            bin_widths,
+            bin_errors,
+            hmorph: hmorphs[0].clone(),
+            hpoints,
+            templates,
+            vmorphs,
+            vmorph_templates,
+            htype,
+            mtype,
+            vtype,
+            vsmooth_par,
+            divide_by_width,
+        });
+    }
+
+    // Enforce exact storage layout: `2 * V + 1` templates (or `0` when `V == 0` using `cache_`) (`WS-04`).
+    let expected_storage = vmorphs
+        .len()
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| format!("CMSHistFunc '{fname}': vmorphs_ length overflow"))?;
+    let valid_storage_len = if vmorphs.is_empty() {
+        storage.is_empty() || storage.len() == 1
+    } else {
+        storage.len() == expected_storage
+    };
+    if !valid_storage_len {
+        return Err(format!(
+            "CMSHistFunc '{fname}': storage_ length ({}) != expected 2 * vmorphs_.len() + 1 ({expected_storage})",
+            storage.len()
+        ));
+    }
 
     let raw_nominal = if !storage.is_empty() {
         storage[0].clone()
@@ -2574,6 +3225,175 @@ fn extract_cms_hist_func(
         vsmooth_par,
         divide_by_width,
     })
+}
+
+fn extract_cms_hist_sum(
+    r: &Reader,
+    o: &Object,
+    aux_consts: &mut Vec<(String, f64)>,
+) -> DecodeResult<RooFuncDef> {
+    let fname = obj_name(o);
+    let x_obj = req_proxy_obj(r, o, "x_")?;
+    let x = record_arg_name(x_obj, aux_consts);
+
+    let morphpars = proxy_list_names(r, o, "morphpars_", aux_consts)?;
+    let coeffpars = proxy_list_names(r, o, "coeffpars_", aux_consts)?;
+    let binpars = proxy_list_names(r, o, "binpars_", aux_consts)?;
+    checked_count_usize(morphpars.len(), MAX_MORPH_PARAMS, None, "CMSHistSum::morphpars_")?;
+    checked_count_usize(coeffpars.len(), MAX_MORPH_PARAMS, None, "CMSHistSum::coeffpars_")?;
+    checked_count_usize(binpars.len(), MAX_BINNING_BINS, None, "CMSHistSum::binpars_")?;
+
+    let n_procs = match o.get_i64("n_procs_") {
+        Some(raw) => checked_count(raw, MAX_MORPH_PARAMS, None, "CMSHistSum::n_procs_")?,
+        None => coeffpars.len(),
+    };
+    let n_morphs = match o.get_i64("n_morphs_") {
+        Some(raw) => checked_count(raw, MAX_MORPH_PARAMS, None, "CMSHistSum::n_morphs_")?,
+        None => morphpars.len(),
+    };
+
+    let cache = extract_fast_histo(r, o.get("cache_"), "CMSHistSum::cache_")?;
+    let (bin_edges, bin_widths) = if cache.bin_edges.len() >= 2 {
+        (cache.bin_edges, cache.bin_widths)
+    } else if x_obj.class == "RooRealVar" {
+        let edges = extract_var(r, x_obj)?
+            .bins
+            .as_ref()
+            .map(RooBinning::checked_edges)
+            .transpose()?
+            .unwrap_or_default();
+        let widths = edges.windows(2).map(|w| w[1] - w[0]).collect();
+        (edges, widths)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    let mut storage = Vec::new();
+    if let Some(Value::Array(items)) = o.get("storage_") {
+        checked_count_usize(items.len(), MAX_MORPH_PARAMS.saturating_mul(4), None, "CMSHistSum::storage_")?;
+        for item in items {
+            storage.push(extract_fast_template(r, Some(item), "CMSHistSum::storage_[i]")?);
+        }
+    }
+    let process_fields =
+        extract_i32_vec(o.get("process_fields_"), MAX_MORPH_PARAMS, "CMSHistSum::process_fields_")?;
+    let vmorph_fields = extract_i32_vec(
+        o.get("vmorph_fields_"),
+        MAX_MORPH_PARAMS.saturating_mul(16),
+        "CMSHistSum::vmorph_fields_",
+    )?;
+    let mut bin_errors = Vec::new();
+    if let Some(Value::Array(items)) = o.get("binerrors_") {
+        checked_count_usize(items.len(), MAX_MORPH_PARAMS, None, "CMSHistSum::binerrors_")?;
+        for item in items {
+            bin_errors.push(extract_fast_template(r, Some(item), "CMSHistSum::binerrors_[i]")?);
+        }
+    }
+    let vtype = extract_i32_vec(o.get("vtype_"), MAX_MORPH_PARAMS, "CMSHistSum::vtype_")?;
+    let vsmooth_par =
+        extract_f64_vec(o.get("vsmooth_par_"), MAX_MORPH_PARAMS, "CMSHistSum::vsmooth_par_")?;
+    let bintypes = extract_vec_vec_u32(
+        o.get("bintypes_"),
+        MAX_BINNING_BINS,
+        MAX_MORPH_PARAMS,
+        "CMSHistSum::bintypes_",
+    )?;
+
+    if process_fields.len() != n_procs {
+        return Err(format!(
+            "CMSHistSum '{fname}': process_fields_ length ({}) != n_procs_ ({n_procs})",
+            process_fields.len()
+        ));
+    }
+
+    Ok(RooFuncDef::CmsHistSum {
+        x,
+        bin_edges,
+        bin_widths,
+        morphpars,
+        coeffpars,
+        binpars,
+        n_procs,
+        n_morphs,
+        storage,
+        process_fields,
+        vmorph_fields,
+        bin_errors,
+        vtype,
+        vsmooth_par,
+        bintypes,
+    })
+}
+
+fn extract_matrix_sym_f64(
+    r: &Reader,
+    val: Option<&Value>,
+    expected_dim: usize,
+    context: &str,
+) -> DecodeResult<Vec<f64>> {
+    let Some(v) = val else {
+        return Ok(Vec::new());
+    };
+    let Some(obj) = r.pointee(v, context)? else {
+        return Ok(Vec::new());
+    };
+    let elems = extract_f64_vec(
+        obj.get("fElements"),
+        MAX_2D_TEMPLATE_BINS,
+        context,
+    )?;
+    if elems.is_empty() {
+        return Ok(Vec::new());
+    }
+    let want = expected_dim
+        .checked_mul(expected_dim)
+        .ok_or_else(|| format!("{context}: matrix dimension overflow ({expected_dim})"))?;
+    if elems.len() != want {
+        return Err(format!(
+            "{context}: matrix elements length ({}) != {expected_dim}*{expected_dim} ({want})",
+            elems.len()
+        ));
+    }
+    Ok(elems)
+}
+
+fn extract_i32_vec(
+    val: Option<&Value>,
+    max_cap: usize,
+    context: &str,
+) -> DecodeResult<Vec<i32>> {
+    match val {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            checked_count_usize(items.len(), max_cap, None, context)?;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::Int(x) => {
+                        let v = i32::try_from(*x)
+                            .map_err(|_| format!("{context}: i32 value {x} out of range"))?;
+                        out.push(v);
+                    }
+                    Value::UInt(x) => {
+                        let v = i32::try_from(*x)
+                            .map_err(|_| format!("{context}: i32 value {x} out of range"))?;
+                        out.push(v);
+                    }
+                    other => {
+                        return Err(format!(
+                            "{context}: expected integer element, got {}",
+                            other.kind_name()
+                        ))
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Some(other) => Err(format!(
+            "{context}: expected integer array, got {}",
+            other.kind_name()
+        )),
+    }
 }
 
 fn extract_f64_vec(

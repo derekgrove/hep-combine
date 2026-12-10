@@ -621,6 +621,63 @@ pub(super) fn describe_pdf(pdef: &RooPdfDef) -> String {
             offset,
             ..
         } => format!("{tag}(x={x}, a1={a1}, a2={a2}, f={f}, offset={offset})"),
+        RooPdfDef::Lognormal {
+            x,
+            m0,
+            k,
+            use_standard_parametrization,
+        } => format!("{tag}(x={x}, m0={m0}, k={k}, std={use_standard_parametrization})"),
+        RooPdfDef::Novosibirsk {
+            x,
+            peak,
+            width,
+            tail,
+        } => format!("{tag}(x={x}, peak={peak}, width={width}, tail={tail})"),
+        RooPdfDef::Johnson {
+            x,
+            mu,
+            lambda,
+            gamma,
+            delta,
+            ..
+        } => format!("{tag}(x={x}, mu={mu}, lambda={lambda}, gamma={gamma}, delta={delta})"),
+        RooPdfDef::ExpPdf {
+            x, a1, m, offset, ..
+        } => format!("{tag}(x={x}, a1={a1}, m={m:?}, offset={offset})"),
+        RooPdfDef::PowerLawPdf {
+            x,
+            exponent,
+            m,
+            offset,
+        } => format!("{tag}(x={x}, exp={exponent}, m={m:?}, offset={offset})"),
+        RooPdfDef::FastVerticalInterpHistPdf {
+            x,
+            coefs,
+            funcs,
+            smooth_region,
+            smooth_algo,
+            inline_nominal,
+            ..
+        } => format!(
+            "{tag}(x={x}, morphs={}, funcs={}, inline_bins={}, smooth={smooth_region}, algo={smooth_algo})",
+            coefs.len(),
+            funcs.len(),
+            inline_nominal.len()
+        ),
+        RooPdfDef::VerticalInterpPdf {
+            funcs,
+            coefs,
+            quadratic_region,
+            quadratic_algo,
+            ..
+        } => format!(
+            "{tag}(funcs={}, morphs={}, region={quadratic_region}, algo={quadratic_algo})",
+            funcs.len(),
+            coefs.len()
+        ),
+        RooPdfDef::MultiVarGaussian { x, mu, .. } => {
+            format!("{tag}(dim={}, x=[{}], mu=[{}])", x.len(), x.join(", "), mu.join(", "))
+        }
         RooPdfDef::Unsupported {
             class_name,
             servers,
@@ -700,6 +757,28 @@ pub(super) fn describe_func(fdef: &RooFuncDef) -> String {
             "{tag}(x={x}, funcs={}, binpars={})",
             funcs.len(),
             binpars.len()
+        ),
+        RooFuncDef::CmsHistSum {
+            x,
+            n_procs,
+            n_morphs,
+            binpars,
+            ..
+        } => format!(
+            "{tag}(x={x}, procs={n_procs}, morphs={n_morphs}, binpars={})",
+            binpars.len()
+        ),
+        RooFuncDef::CmsHistHorizontalMorph {
+            x,
+            hmorph,
+            hpoints,
+            vmorphs,
+            htype,
+            ..
+        } => format!(
+            "{tag}(x={x}, hmorph={hmorph}, hpoints={}, vmorphs={}, htype={htype})",
+            hpoints.len(),
+            vmorphs.len()
         ),
         RooFuncDef::Unsupported {
             class_name,

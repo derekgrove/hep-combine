@@ -23,12 +23,13 @@ pub mod special;
 
 pub use analytic::{
     Argus, Bernstein, BifurGauss, BreitWigner, Chebychev, CrystalBall, Dijet, DoubleCrystalBall,
-    Exponential, FastVerticalInterpHist2DPdf, Gamma, Gaussian, Landau, Laurent, ModZPdf, Poisson,
-    PowerLaw, SumExp, SumTwoExpPdf, Uniform, Voigtian,
+    ExpPdf, Exponential, FastVerticalInterpHist2DPdf, Gamma, Gaussian, Johnson, Landau, Laurent,
+    Lognormal, ModZPdf, Novosibirsk, Poisson, PowerLaw, PowerLawPdf, SumExp, SumTwoExpPdf, Uniform,
+    Voigtian,
 };
 pub use combinators::{
     AddMode, AddPdf, GenericArg, GenericPdf, HistInterpolation, HistPdf, ParametricHistPdf,
-    ParametricShapeBinPdf, ProdFactor, ProdPdf,
+    ParametricShapeBinPdf, ProdFactor, ProdPdf, VerticalInterpPdf,
 };
 pub use fft_conv::{
     fft_radix2, ifft_radix2, normalize_fft_bins, BufferStrategy, Complex, FftConvPdf,
@@ -39,7 +40,9 @@ use std::sync::Arc;
 
 use crate::fit::Rng;
 use crate::formula::Expr;
-use crate::morph::{Extrapolation, Spline1D, Spline1DKind};
+use crate::morph::{
+    horizontal_morph_grid, moment_morph_1d, Extrapolation, MomentMorphMode, Spline1D, Spline1DKind,
+};
 
 use analytic::domain_1d;
 use combinators::ProdFactorGroup;
@@ -368,6 +371,249 @@ impl VerticalMorphBin {
     }
 }
 
+/// Shared 1D horizontal (+ optional vertical) template morphing table backing
+/// [`ParamRef::HorizontalMorph`] (`CMSHistFunc` horizontal morphing, `WS-04`).
+///
+/// Reuses [`crate::morph::horizontal_morph_grid`] (`htype == 1`, CDF-quantile `th1fmorph`) and
+/// [`crate::morph::moment_morph_1d`] (`htype == 2`, `RooMomentMorph`), plus nearest-point lookup
+/// (`htype == 0`), with exact analytic implicit-function-theorem derivatives with respect to
+/// `hmorph` and optional vertical morphing nuisances.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HorizontalMorphTable {
+    /// Strictly increasing bin edges (length `n_bins + 1`).
+    pub bin_edges: Vec<f64>,
+    /// Horizontal morphing parameter reference (e.g. `MH`).
+    pub hmorph: ParamRef,
+    /// Strictly increasing grid points matching `templates.len()` (`>= 2`).
+    pub hpoints: Vec<f64>,
+    /// Per-grid-point nominal bin counts (`templates[hp][b] >= 0`, integral-conserving count units).
+    pub templates: Vec<Vec<f64>>,
+    /// Optional vertical morphing nuisance parameters (`vmorphs_`).
+    pub vmorphs: Vec<ParamRef>,
+    /// Optional per-grid-point per-vmorph `(down_counts, up_counts)` templates.
+    pub vmorph_templates: Vec<Vec<(Vec<f64>, Vec<f64>)>>,
+    /// Horizontal morph mode (`0 = Closest`, `1 = Integral` CDF-quantile, `2 = Moment`).
+    pub htype: i32,
+    /// Moment morph mode (`0 = Linear`, `1 = NonLinear`, `2 = NonLinearPosFractions`,
+    /// `3 = NonLinearLinFractions`, `4 = SineLinear`).
+    pub mtype: i32,
+    /// Vertical morph mode (`0 = QuadLinear`, `1 = LogQuadLinear`).
+    pub vtype: i32,
+    /// Vertical smooth half-width (`vsmooth_par_`).
+    pub vsmooth_par: f64,
+    /// Lower crop floor before scaling (`1e-9` for `CMSHistFunc`).
+    pub floor: f64,
+    /// Per-bin scale converting counts to output units (e.g. `1.0 / width[b]` or `1.0`).
+    pub bin_scales: Vec<f64>,
+}
+
+impl HorizontalMorphTable {
+    fn moment_mode(&self) -> MomentMorphMode {
+        match self.mtype {
+            1 => MomentMorphMode::NonLinear,
+            2 => MomentMorphMode::NonLinearPosFractions,
+            3 => MomentMorphMode::NonLinearLinFractions,
+            4 => MomentMorphMode::SineLinear,
+            _ => MomentMorphMode::Linear,
+        }
+    }
+
+    fn apply_vertical_at_hpoint(&self, hp: usize, thetas: &[f64]) -> Vec<f64> {
+        let nom = &self.templates[hp];
+        let nb = nom.len();
+        if thetas.is_empty() || self.vmorph_templates.get(hp).is_none_or(Vec::is_empty) {
+            return nom.clone();
+        }
+        let vm_list = &self.vmorph_templates[hp];
+        if self.vtype == 1 {
+            // LogQuadLinear preserving nominal integral
+            let nom_sum: f64 = nom.iter().copied().sum();
+            let mut raw = vec![0.0_f64; nb];
+            let mut raw_sum = 0.0_f64;
+            for b in 0..nb {
+                let n0 = nom[b];
+                if n0 <= 0.0 {
+                    continue;
+                }
+                let mut log_v = n0.ln();
+                for (k, &th) in thetas.iter().enumerate() {
+                    if let Some((dn, up)) = vm_list.get(k) {
+                        let d_val = dn.get(b).copied().unwrap_or(n0);
+                        let u_val = up.get(b).copied().unwrap_or(n0);
+                        let hi = if u_val > 0.0 { (u_val / n0).ln() } else { 0.0 };
+                        let lo = if d_val > 0.0 { (d_val / n0).ln() } else { 0.0 };
+                        let (h, _) =
+                            VerticalMorphBin::smooth_step_and_theta_deriv(th, self.vsmooth_par);
+                        log_v += 0.5 * th * ((hi - lo) + h * (hi + lo));
+                    }
+                }
+                let eb = log_v.clamp(-700.0, 700.0).exp();
+                raw[b] = eb;
+                raw_sum += eb;
+            }
+            let scale = if raw_sum > 0.0 { nom_sum / raw_sum } else { 1.0 };
+            for v in &mut raw {
+                *v = (*v * scale).max(0.0);
+            }
+            raw
+        } else {
+            let mut out = vec![0.0_f64; nb];
+            for b in 0..nb {
+                let n0 = nom[b];
+                let mut v = n0;
+                for (k, &th) in thetas.iter().enumerate() {
+                    if let Some((dn, up)) = vm_list.get(k) {
+                        let d_val = dn.get(b).copied().unwrap_or(n0);
+                        let u_val = up.get(b).copied().unwrap_or(n0);
+                        let hi = u_val - n0;
+                        let lo = d_val - n0;
+                        let (h, _) =
+                            VerticalMorphBin::smooth_step_and_theta_deriv(th, self.vsmooth_par);
+                        v += 0.5 * th * ((hi - lo) + h * (hi + lo));
+                    }
+                }
+                out[b] = v.max(0.0);
+            }
+            out
+        }
+    }
+
+    fn eval_bins_for(&self, hval: f64, thetas: &[f64]) -> Result<(Vec<f64>, Vec<f64>), String> {
+        let n_hp = self.hpoints.len();
+        if n_hp == 0 || self.templates.len() != n_hp {
+            return Err("HorizontalMorphTable has empty or mismatched templates".into());
+        }
+        let nb = self.bin_edges.len().saturating_sub(1);
+        let eff_templates: Vec<Vec<f64>> = (0..n_hp)
+            .map(|hp| self.apply_vertical_at_hpoint(hp, thetas))
+            .collect();
+        if n_hp == 1 || self.htype == 0 {
+            // Closest grid point
+            let mut best = 0usize;
+            let mut best_dist = (hval - self.hpoints[0]).abs();
+            for (k, &hp) in self.hpoints.iter().enumerate().skip(1) {
+                let d = (hval - hp).abs();
+                if d < best_dist {
+                    best_dist = d;
+                    best = k;
+                }
+            }
+            return Ok((eff_templates[best].clone(), vec![0.0; nb]));
+        }
+        match self.htype {
+            2 => moment_morph_1d(
+                &self.bin_edges,
+                &eff_templates,
+                &self.hpoints,
+                hval,
+                self.moment_mode(),
+            ),
+            _ => horizontal_morph_grid(&self.bin_edges, &eff_templates, &self.hpoints, hval),
+        }
+    }
+
+    /// Evaluate bin `bin_idx` value in scaled output units.
+    pub fn eval_bin(&self, bin_idx: usize, x: &[f64], params: &[f64]) -> f64 {
+        let hval = self.hmorph.eval_at(x, params);
+        if !hval.is_finite() {
+            return f64::NAN;
+        }
+        let thetas: Vec<f64> = self
+            .vmorphs
+            .iter()
+            .map(|r| r.eval_at(x, params))
+            .collect();
+        if thetas.iter().any(|v| !v.is_finite()) {
+            return f64::NAN;
+        }
+        let Ok((counts, _)) = self.eval_bins_for(hval, &thetas) else {
+            return f64::NAN;
+        };
+        let raw = counts.get(bin_idx).copied().unwrap_or(0.0);
+        let scale = self.bin_scales.get(bin_idx).copied().unwrap_or(1.0);
+        (raw * scale).max(self.floor)
+    }
+
+    /// Accumulate `adjoint * d(bin_value)/d(params)` into `grad_out`.
+    pub fn accum_grad_bin(
+        &self,
+        bin_idx: usize,
+        x: &[f64],
+        params: &[f64],
+        adjoint: f64,
+        grad_out: &mut [f64],
+    ) {
+        if adjoint == 0.0 || grad_out.is_empty() {
+            return;
+        }
+        let hval = self.hmorph.eval_at(x, params);
+        if !hval.is_finite() {
+            return;
+        }
+        let thetas: Vec<f64> = self
+            .vmorphs
+            .iter()
+            .map(|r| r.eval_at(x, params))
+            .collect();
+        if thetas.iter().any(|v| !v.is_finite()) {
+            return;
+        }
+        let Ok((counts, dcounts_dh)) = self.eval_bins_for(hval, &thetas) else {
+            return;
+        };
+        let raw = counts.get(bin_idx).copied().unwrap_or(0.0);
+        let scale = self.bin_scales.get(bin_idx).copied().unwrap_or(1.0);
+        let scaled = raw * scale;
+        if !scaled.is_finite() || scaled <= self.floor {
+            return;
+        }
+        let dh = dcounts_dh.get(bin_idx).copied().unwrap_or(0.0) * scale;
+        if dh != 0.0 && dh.is_finite() {
+            self.hmorph.accum_grad_at(x, params, adjoint * dh, grad_out);
+        }
+        if !self.vmorphs.is_empty() {
+            let eps = 1e-6_f64;
+            let mut th_work = thetas;
+            for (k, vm_ref) in self.vmorphs.iter().enumerate() {
+                let orig = th_work[k];
+                th_work[k] = orig + eps;
+                let vp = self
+                    .eval_bins_for(hval, &th_work)
+                    .ok()
+                    .and_then(|(c, _)| c.get(bin_idx).copied())
+                    .map(|v| (v * scale).max(self.floor));
+                th_work[k] = orig - eps;
+                let vm = self
+                    .eval_bins_for(hval, &th_work)
+                    .ok()
+                    .and_then(|(c, _)| c.get(bin_idx).copied())
+                    .map(|v| (v * scale).max(self.floor));
+                th_work[k] = orig;
+                if let (Some(p), Some(m)) = (vp, vm) {
+                    let dv = (p - m) / (2.0 * eps);
+                    if dv != 0.0 && dv.is_finite() {
+                        vm_ref.accum_grad_at(x, params, adjoint * dv, grad_out);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn collect_params(&self, out: &mut Vec<usize>) {
+        self.hmorph.collect_params(out);
+        for v in &self.vmorphs {
+            v.collect_params(out);
+        }
+    }
+
+    pub fn collect_obs(&self, out: &mut Vec<usize>) {
+        self.hmorph.collect_obs(out);
+        for v in &self.vmorphs {
+            v.collect_obs(out);
+        }
+    }
+}
+
 /// Binding for a variable slot `@k` inside [`ParamRef::MixedExpr`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VarBinding {
@@ -406,6 +652,17 @@ pub enum ParamRef {
     /// Quadrature error sum $\sqrt{\sum_k (c_k e_k)^2}$ (`CMSHistErrorPropagator` Barlow-Beeston
     /// total bin MC-stat error, `NaN`-free when all $c_k e_k = 0$).
     QuadSum(Vec<(ParamRef, f64)>),
+    /// Horizontal (+ optional vertical) morphed bin entry backed by [`HorizontalMorphTable`]
+    /// (`CMSHistFunc` horizontal morphing, `WS-04`).
+    HorizontalMorph(Arc<HorizontalMorphTable>, usize),
+    /// Differentiable normalization integral ratio
+    /// $\frac{\sum_j \int_{N_j} g(x;\theta)\,dx}{\sum_m \int_{D_m} g(x;\theta)\,dx}$
+    /// (`WS-08`: `RooExtendPdf::_rangeName` and `RooAddPdf::_refCoefRangeName`).
+    PdfIntegralRatio {
+        pdf: Box<Pdf>,
+        num_ranges: Vec<Vec<(f64, f64)>>,
+        den_ranges: Vec<Vec<(f64, f64)>>,
+    },
 }
 
 impl ParamRef {
@@ -438,6 +695,10 @@ impl ParamRef {
             Self::VerticalMorph(vm) => vm.morphs.iter().any(|(r, _, _)| r.uses_obs()),
             Self::SumClamped { terms, .. } => terms.iter().any(Self::uses_obs),
             Self::QuadSum(terms) => terms.iter().any(|(r, _)| r.uses_obs()),
+            Self::HorizontalMorph(tbl, _) => {
+                tbl.hmorph.uses_obs() || tbl.vmorphs.iter().any(Self::uses_obs)
+            }
+            Self::PdfIntegralRatio { .. } => false,
         }
     }
 
@@ -485,7 +746,9 @@ impl ParamRef {
             | Self::CompositeExpr(_, _)
             | Self::VerticalMorph(_)
             | Self::SumClamped { .. }
-            | Self::QuadSum(_) => {
+            | Self::QuadSum(_)
+            | Self::HorizontalMorph(_, _)
+            | Self::PdfIntegralRatio { .. } => {
                 let val = self.eval_at(&[], params);
                 let mut active = Vec::new();
                 self.collect_params(&mut active);
@@ -581,6 +844,35 @@ impl ParamRef {
                     sum2 += v * v;
                 }
                 sum2.max(0.0).sqrt()
+            }
+            Self::HorizontalMorph(tbl, bin_idx) => tbl.eval_bin(*bin_idx, x, params),
+            Self::PdfIntegralRatio {
+                pdf,
+                num_ranges,
+                den_ranges,
+            } => {
+                if let Some(ratio) = pdf_integral_ratio_1d_composite(pdf, num_ranges, den_ranges, params, None) {
+                    return ratio;
+                }
+                let mut num = 0.0_f64;
+                for dom in num_ranges {
+                    match pdf.integral_and_grad_at(x, dom, params, &mut []) {
+                        Ok(v) if v.is_finite() => num += v,
+                        _ => return f64::NAN,
+                    }
+                }
+                let mut den = 0.0_f64;
+                for dom in den_ranges {
+                    match pdf.integral_and_grad_at(x, dom, params, &mut []) {
+                        Ok(v) if v.is_finite() => den += v,
+                        _ => return f64::NAN,
+                    }
+                }
+                if den <= 0.0 || !den.is_finite() || !num.is_finite() {
+                    f64::NAN
+                } else {
+                    num / den
+                }
             }
         }
     }
@@ -706,6 +998,53 @@ impl ParamRef {
                     }
                 }
             }
+            Self::HorizontalMorph(tbl, bin_idx) => {
+                tbl.accum_grad_bin(*bin_idx, x, params, adjoint, grad_out);
+            }
+            Self::PdfIntegralRatio {
+                pdf,
+                num_ranges,
+                den_ranges,
+            } => {
+                if pdf_integral_ratio_1d_composite(
+                    pdf,
+                    num_ranges,
+                    den_ranges,
+                    params,
+                    Some((adjoint, grad_out)),
+                )
+                .is_some()
+                {
+                    return;
+                }
+                let ng = grad_out.len();
+                let mut g_num = vec![0.0_f64; ng];
+                let mut g_den = vec![0.0_f64; ng];
+                let mut num = 0.0_f64;
+                for dom in num_ranges {
+                    match pdf.integral_and_grad_at(x, dom, params, &mut g_num) {
+                        Ok(v) if v.is_finite() => num += v,
+                        _ => return,
+                    }
+                }
+                let mut den = 0.0_f64;
+                for dom in den_ranges {
+                    match pdf.integral_and_grad_at(x, dom, params, &mut g_den) {
+                        Ok(v) if v.is_finite() => den += v,
+                        _ => return,
+                    }
+                }
+                if den > 0.0 && den.is_finite() && num.is_finite() {
+                    let inv_den = 1.0 / den;
+                    let ratio = num * inv_den;
+                    for i in 0..ng {
+                        let dg = (g_num[i] - ratio * g_den[i]) * inv_den;
+                        if dg != 0.0 && dg.is_finite() {
+                            grad_out[i] += adjoint * dg;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -739,6 +1078,8 @@ impl ParamRef {
                     c.collect_params(out);
                 }
             }
+            Self::HorizontalMorph(tbl, _) => tbl.collect_params(out),
+            Self::PdfIntegralRatio { pdf, .. } => pdf.collect_params(out),
         }
     }
 
@@ -771,8 +1112,69 @@ impl ParamRef {
                     c.collect_obs(out);
                 }
             }
+            Self::HorizontalMorph(tbl, _) => tbl.collect_obs(out),
+            Self::PdfIntegralRatio { .. } => {}
         }
     }
+}
+
+/// Evaluate `int_{num} p / int_{den} p` (and optional gradient accumulation) for 1D self-normalizing
+/// PDFs (`Add`, `SumTwoExp`, `FftConv`) by normalizing on the bounding hull of `num_ranges` and
+/// `den_ranges` via [`Pdf::range_fraction_and_grad`]. Returns `None` for non-1D or standard
+/// unnormalized leaf PDFs so callers use the direct integral ratio path.
+fn pdf_integral_ratio_1d_composite(
+    pdf: &Pdf,
+    num_ranges: &[Vec<(f64, f64)>],
+    den_ranges: &[Vec<(f64, f64)>],
+    params: &[f64],
+    grad_accum: Option<(f64, &mut [f64])>,
+) -> Option<f64> {
+    if !matches!(pdf, Pdf::Add(_) | Pdf::SumTwoExp(_) | Pdf::FftConv(_)) {
+        return None;
+    }
+    if num_ranges.is_empty()
+        || den_ranges.is_empty()
+        || num_ranges.iter().any(|d| d.len() != 1)
+        || den_ranges.iter().any(|d| d.len() != 1)
+    {
+        return None;
+    }
+    let num_1d: Vec<(f64, f64)> = num_ranges.iter().map(|d| d[0]).collect();
+    let den_1d: Vec<(f64, f64)> = den_ranges.iter().map(|d| d[0]).collect();
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for &(a, b) in num_1d.iter().chain(den_1d.iter()) {
+        if !a.is_finite() || !b.is_finite() || b <= a {
+            return Some(f64::NAN);
+        }
+        lo = lo.min(a);
+        hi = hi.max(b);
+    }
+    let hull = [(lo, hi)];
+    let want_grad = grad_accum.is_some();
+    let (num, g_num) = match pdf.range_fraction_and_grad(&hull, &num_1d, params, want_grad) {
+        Ok(v) => v,
+        Err(_) => return Some(f64::NAN),
+    };
+    let (den, g_den) = match pdf.range_fraction_and_grad(&hull, &den_1d, params, want_grad) {
+        Ok(v) => v,
+        Err(_) => return Some(f64::NAN),
+    };
+    if !num.is_finite() || !den.is_finite() || den <= 0.0 {
+        return Some(f64::NAN);
+    }
+    let inv_den = 1.0 / den;
+    let ratio = num * inv_den;
+    if let Some((adjoint, grad_out)) = grad_accum {
+        let ng = grad_out.len().min(g_num.len()).min(g_den.len());
+        for i in 0..ng {
+            let dg = (g_num[i] - ratio * g_den[i]) * inv_den;
+            if dg != 0.0 && dg.is_finite() {
+                grad_out[i] += adjoint * dg;
+            }
+        }
+    }
+    Some(ratio)
 }
 
 /// Composable differentiable probability density function AST matching CMS Combine / RooFit.
@@ -806,6 +1208,12 @@ pub enum Pdf {
     FastVerticalInterpHist2D(FastVerticalInterpHist2DPdf),
     ModZ(ModZPdf),
     SumTwoExp(SumTwoExpPdf),
+    Lognormal(Lognormal),
+    Novosibirsk(Novosibirsk),
+    Johnson(Johnson),
+    ExpPdf(ExpPdf),
+    PowerLawPdf(PowerLawPdf),
+    VerticalInterp(VerticalInterpPdf),
 }
 
 impl Pdf {
@@ -841,6 +1249,12 @@ impl Pdf {
             Self::FastVerticalInterpHist2D(p) => p.eval_unnorm_and_grad(x, params, grad_out),
             Self::ModZ(p) => p.eval_unnorm_and_grad(x, params, grad_out),
             Self::SumTwoExp(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::Lognormal(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::Novosibirsk(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::Johnson(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::ExpPdf(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::PowerLawPdf(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Self::VerticalInterp(p) => p.eval_unnorm_and_grad(x, params, grad_out),
         }
     }
 
@@ -890,6 +1304,12 @@ impl Pdf {
             }
             Self::ModZ(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
             Self::SumTwoExp(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::Lognormal(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::Novosibirsk(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::Johnson(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::ExpPdf(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::PowerLawPdf(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Self::VerticalInterp(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
         }
     }
 
@@ -1232,6 +1652,146 @@ impl Pdf {
         Ok((probs, grads))
     }
 
+    /// Compute the exact normalized acceptance fraction
+    /// $f(\theta) = \int_{U} p^{(D)}(x; \theta)\,dx \in [0, 1]$ of this PDF (normalized over
+    /// `full_domain` $D$) on a union of disjoint intervals `sub_ranges` $U \subseteq D_0$ along
+    /// observable 0 (integrating full `full_domain[1..]` along any higher dimensions), together
+    /// with its exact parameter gradient $\nabla_\theta f(\theta)$ when `want_grad` is `true`.
+    ///
+    /// Works uniformly for ALL PDFs including self-normalizing composites (`AddPdf`, `SumTwoExp`,
+    /// `FftConv`, `ParametricHist`, `GenericPdf`) and all analytic/binned leaf PDFs.
+    pub fn range_fraction_and_grad(
+        &self,
+        full_domain: &[(f64, f64)],
+        sub_ranges: &[(f64, f64)],
+        params: &[f64],
+        want_grad: bool,
+    ) -> Result<(f64, Vec<f64>), String> {
+        if full_domain.is_empty() {
+            return Err("range_fraction_and_grad: empty full_domain".into());
+        }
+        let (d_lo, d_hi) = full_domain[0];
+        if !d_lo.is_finite() || !d_hi.is_finite() || d_hi <= d_lo {
+            return Err(format!(
+                "range_fraction_and_grad: invalid domain[0] = [{d_lo}, {d_hi}]"
+            ));
+        }
+
+        // Clip sub_ranges to [d_lo, d_hi], sort, and merge overlaps.
+        let mut clipped: Vec<(f64, f64)> = Vec::with_capacity(sub_ranges.len());
+        for &(a, b) in sub_ranges {
+            let lo = a.max(d_lo);
+            let hi = b.min(d_hi);
+            if lo.is_finite() && hi.is_finite() && hi > lo {
+                clipped.push((lo, hi));
+            }
+        }
+        clipped.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut merged: Vec<(f64, f64)> = Vec::with_capacity(clipped.len());
+        for (lo, hi) in clipped {
+            if let Some(last) = merged.last_mut() {
+                if lo <= last.1 {
+                    if hi > last.1 {
+                        last.1 = hi;
+                    }
+                    continue;
+                }
+            }
+            merged.push((lo, hi));
+        }
+
+        let n_params = params.len();
+        if merged.is_empty() {
+            return Ok((0.0, if want_grad { vec![0.0; n_params] } else { Vec::new() }));
+        }
+        let tol = 1e-12 * (d_hi - d_lo).max(1.0);
+        if merged.len() == 1 && (merged[0].0 - d_lo).abs() <= tol && (merged[0].1 - d_hi).abs() <= tol
+        {
+            return Ok((1.0, if want_grad { vec![0.0; n_params] } else { Vec::new() }));
+        }
+
+        // Exact 1D path via bin_integrals_opt_grad: handles AddPdf, SumTwoExp, FftConv,
+        // ParametricHist, GenericPdf, HistPdf, and every analytic PDF consistently!
+        if full_domain.len() == 1 {
+            let mut pts = Vec::with_capacity(2 + 2 * merged.len());
+            pts.push(d_lo);
+            pts.push(d_hi);
+            for &(lo, hi) in &merged {
+                pts.push(lo);
+                pts.push(hi);
+            }
+            pts.sort_by(f64::total_cmp);
+            let mut edges: Vec<f64> = Vec::with_capacity(pts.len());
+            for p in pts {
+                if let Some(&prev) = edges.last() {
+                    if (p - prev).abs() <= tol {
+                        continue;
+                    }
+                }
+                edges.push(p);
+            }
+            if edges.len() < 2 {
+                return Ok((1.0, if want_grad { vec![0.0; n_params] } else { Vec::new() }));
+            }
+            let (probs, grads) = self.bin_integrals_opt_grad(&edges, params, want_grad)?;
+            let mut frac = 0.0_f64;
+            let mut grad = if want_grad {
+                vec![0.0_f64; n_params]
+            } else {
+                Vec::new()
+            };
+            for b in 0..(edges.len() - 1) {
+                let mid = 0.5 * (edges[b] + edges[b + 1]);
+                let active = merged.iter().any(|&(lo, hi)| mid >= lo && mid <= hi);
+                if active {
+                    frac += probs[b];
+                    if want_grad {
+                        for (dst, &src) in grad.iter_mut().zip(&grads[b]) {
+                            *dst += src;
+                        }
+                    }
+                }
+            }
+            return Ok((frac, grad));
+        }
+
+        // Multi-dimensional path (domain.len() >= 2): integrate unnormalized density over
+        // each U_m = [lo_m, hi_m] x domain[1..] and divide by full-domain integral Z_D.
+        let mut g_full = if want_grad {
+            vec![0.0_f64; n_params]
+        } else {
+            Vec::new()
+        };
+        let z_full = self.integral_and_grad(full_domain, params, &mut g_full)?;
+        if !z_full.is_finite() || z_full <= 0.0 {
+            return Err(format!(
+                "range_fraction_and_grad: full-domain integral must be > 0, got {z_full}"
+            ));
+        }
+        let mut z_sub = 0.0_f64;
+        let mut g_sub = if want_grad {
+            vec![0.0_f64; n_params]
+        } else {
+            Vec::new()
+        };
+        let mut sub_dom = full_domain.to_vec();
+        for &(lo, hi) in &merged {
+            sub_dom[0] = (lo, hi);
+            let zi = self.integral_and_grad(&sub_dom, params, &mut g_sub)?;
+            z_sub += zi;
+        }
+        let inv_full = 1.0 / z_full;
+        let frac = z_sub * inv_full;
+        let grad = if want_grad {
+            (0..n_params)
+                .map(|j| (g_sub[j] - frac * g_full[j]) * inv_full)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok((frac, grad))
+    }
+
     /// Generate `n` independent samples from this PDF on `domain`, deterministic with `rng`.
     ///
     /// Returns `domain.len()` columns of length `n`, where column `obs_idx` contains the sampled
@@ -1288,6 +1848,11 @@ impl Pdf {
             Self::BreitWigner(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
             Self::Exponential(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
             Self::PowerLaw(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
+            Self::Lognormal(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
+            Self::Novosibirsk(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
+            Self::Johnson(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
+            Self::ExpPdf(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
+            Self::PowerLawPdf(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
             Self::Hist(p) => p.sample_1d(lo, hi, n, rng),
             Self::ParametricHist(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
             Self::FftConv(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
@@ -1355,6 +1920,12 @@ impl Pdf {
             Self::FftConv(p) => Ok(p.obs_idx),
             Self::ModZ(p) => Ok(p.obs_idx),
             Self::SumTwoExp(p) => Ok(p.obs_idx),
+            Self::Lognormal(p) => Ok(p.obs_idx),
+            Self::Novosibirsk(p) => Ok(p.obs_idx),
+            Self::Johnson(p) => Ok(p.obs_idx),
+            Self::ExpPdf(p) => Ok(p.obs_idx),
+            Self::PowerLawPdf(p) => Ok(p.obs_idx),
+            Self::VerticalInterp(p) => Ok(p.obs_idx),
             Self::FastVerticalInterpHist2D(_) => Err(
                 "FastVerticalInterpHist2DPdf is 2D and does not have a single primary observable"
                     .into(),
@@ -1399,6 +1970,17 @@ impl Pdf {
             Self::ParametricShapeBin(p) => p.bin_edges.clone(),
             Self::FftConv(p) => p.hints(cond_x, &[], params),
             Self::ModZ(p) => p.hints(cond_x, params),
+            Self::Lognormal(p) => p.hints(cond_x, params),
+            Self::Novosibirsk(p) => p.hints(cond_x, params),
+            Self::Johnson(p) => p.hints(cond_x, params),
+            Self::VerticalInterp(p) => {
+                let mut h = p.nominal.sampling_hints(cond_x, params);
+                for (_, up, dn) in &p.morphs {
+                    h.extend(up.sampling_hints(cond_x, params));
+                    h.extend(dn.sampling_hints(cond_x, params));
+                }
+                h
+            }
             Self::FastVerticalInterpHist2D(p) => {
                 let mut h = p.x_edges.clone();
                 h.extend_from_slice(&p.y_edges);
@@ -1590,6 +2172,79 @@ impl Pdf {
                     }
                 }
             }
+            Self::Lognormal(p) if p.obs_idx == obs_idx => {
+                let m0 = p.m0.eval_at(cond_x, params);
+                let k = p.k.eval_at(cond_x, params);
+                let (mu, sig) = if p.use_standard_parametrization {
+                    (m0, k)
+                } else if m0 > 0.0 && k > 0.0 {
+                    (m0.ln(), k.ln().abs())
+                } else {
+                    (f64::NAN, f64::NAN)
+                };
+                if mu.is_finite() && sig.is_finite() && sig > 0.0 {
+                    let mode = (mu - sig * sig).exp();
+                    let scale = (mode * sig).max(1e-9);
+                    if mode.is_finite() && scale.is_finite() {
+                        out.push((mode, scale));
+                    }
+                }
+            }
+            Self::Novosibirsk(p) if p.obs_idx == obs_idx => {
+                let pk = p.peak.eval_at(cond_x, params);
+                let w = p.width.eval_at(cond_x, params).abs();
+                if pk.is_finite() && w.is_finite() && w > 0.0 {
+                    out.push((pk, w));
+                }
+            }
+            Self::Johnson(p) if p.obs_idx == obs_idx => {
+                let mu = p.mu.eval_at(cond_x, params);
+                let lam = p.lambda.eval_at(cond_x, params).abs();
+                let gam = p.gamma.eval_at(cond_x, params);
+                let del = p.delta.eval_at(cond_x, params).abs();
+                if mu.is_finite() && lam.is_finite() && lam > 0.0 && gam.is_finite() && del > 0.0 {
+                    let med = mu + lam * (-gam / del).sinh();
+                    let scale = (lam / del).max(1e-9);
+                    if med.is_finite() && scale.is_finite() {
+                        out.push((med, scale));
+                    }
+                }
+            }
+            Self::ExpPdf(p) if p.obs_idx == obs_idx => {
+                if let Some((lo, hi)) = dom_range {
+                    let lam = p.a1.eval_at(cond_x, params);
+                    let range = hi - lo;
+                    if lam.is_finite() && lam != 0.0 {
+                        let s = 1.0 / lam.abs();
+                        if s < 0.05 * range {
+                            let edge = if lam < 0.0 { lo } else { hi };
+                            out.push((edge, s));
+                        }
+                    }
+                }
+            }
+            Self::PowerLawPdf(p) if p.obs_idx == obs_idx => {
+                if let Some((lo, hi)) = dom_range {
+                    let alpha = p.exponent.eval_at(cond_x, params);
+                    let x0 = p.offset.eval_at(cond_x, params);
+                    let range = hi - lo;
+                    if alpha.is_finite() && x0.is_finite() && alpha.abs() > 1.0 {
+                        let edge = if alpha < 0.0 { lo } else { hi };
+                        let s = (edge - x0).abs().max(1e-3 * range) / alpha.abs();
+                        if s > 0.0 && s < 0.05 * range {
+                            out.push((edge, s));
+                        }
+                    }
+                }
+            }
+            Self::VerticalInterp(p) if p.obs_idx == obs_idx => {
+                p.nominal
+                    .collect_features_at(obs_idx, cond_x, domain, params, out);
+                for (_, up, dn) in &p.morphs {
+                    up.collect_features_at(obs_idx, cond_x, domain, params, out);
+                    dn.collect_features_at(obs_idx, cond_x, domain, params, out);
+                }
+            }
             Self::Hist(p) => {
                 out.extend(p.features_at(obs_idx));
             }
@@ -1707,6 +2362,27 @@ impl Pdf {
             }
             Self::Gamma(p) if p.obs_idx == obs_idx => {
                 out.push(p.mu.eval_at(cond_x, params));
+            }
+            Self::Johnson(p) if p.obs_idx == obs_idx => {
+                if p.mass_threshold.is_finite() {
+                    out.push(p.mass_threshold);
+                }
+            }
+            Self::Novosibirsk(p) if p.obs_idx == obs_idx => {
+                let pk = p.peak.eval_at(cond_x, params);
+                let w = p.width.eval_at(cond_x, params);
+                let t = p.tail.eval_at(cond_x, params);
+                if pk.is_finite() && w.is_finite() && w > 0.0 && t.is_finite() && t.abs() > 1e-12 {
+                    out.push(pk + w / t);
+                }
+            }
+            Self::VerticalInterp(p) if p.obs_idx == obs_idx => {
+                p.nominal
+                    .collect_breakpoints_at(obs_idx, cond_x, domain, params, out);
+                for (_, up, dn) in &p.morphs {
+                    up.collect_breakpoints_at(obs_idx, cond_x, domain, params, out);
+                    dn.collect_breakpoints_at(obs_idx, cond_x, domain, params, out);
+                }
             }
             Self::Poisson(p) if p.obs_idx == obs_idx && !p.no_rounding => {
                 if let Some(&(lo, hi)) = domain.get(obs_idx) {
@@ -1858,6 +2534,26 @@ impl Pdf {
                 !p.conditional && p.morph_params.iter().all(|r| !r.uses_obs())
             }
             Self::ModZ(p) => p.has_constant_norm(),
+            Self::Lognormal(p) => !p.m0.uses_obs() && !p.k.uses_obs(),
+            Self::Novosibirsk(p) => {
+                !p.peak.uses_obs() && !p.width.uses_obs() && !p.tail.uses_obs()
+            }
+            Self::Johnson(p) => {
+                !p.mu.uses_obs()
+                    && !p.lambda.uses_obs()
+                    && !p.gamma.uses_obs()
+                    && !p.delta.uses_obs()
+            }
+            Self::ExpPdf(p) => !p.a1.uses_obs() && !p.offset.uses_obs(),
+            Self::PowerLawPdf(p) => !p.exponent.uses_obs() && !p.offset.uses_obs(),
+            Self::VerticalInterp(p) => {
+                p.nominal.has_constant_norm(domain_len)
+                    && p.morphs.iter().all(|(th, up, dn)| {
+                        !th.uses_obs()
+                            && up.has_constant_norm(domain_len)
+                            && dn.has_constant_norm(domain_len)
+                    })
+            }
         }
     }
 
@@ -1891,6 +2587,12 @@ impl Pdf {
             Self::FastVerticalInterpHist2D(p) => p.collect_params(out),
             Self::ModZ(p) => p.collect_params(out),
             Self::SumTwoExp(p) => p.collect_params(out),
+            Self::Lognormal(p) => p.collect_params(out),
+            Self::Novosibirsk(p) => p.collect_params(out),
+            Self::Johnson(p) => p.collect_params(out),
+            Self::ExpPdf(p) => p.collect_params(out),
+            Self::PowerLawPdf(p) => p.collect_params(out),
+            Self::VerticalInterp(p) => p.collect_params(out),
         }
     }
 
@@ -1924,6 +2626,12 @@ impl Pdf {
             Self::FastVerticalInterpHist2D(p) => p.collect_obs(out),
             Self::ModZ(p) => p.collect_obs(out),
             Self::SumTwoExp(p) => p.collect_obs(out),
+            Self::Lognormal(p) => p.collect_obs(out),
+            Self::Novosibirsk(p) => p.collect_obs(out),
+            Self::Johnson(p) => p.collect_obs(out),
+            Self::ExpPdf(p) => p.collect_obs(out),
+            Self::PowerLawPdf(p) => p.collect_obs(out),
+            Self::VerticalInterp(p) => p.collect_obs(out),
         }
     }
 }

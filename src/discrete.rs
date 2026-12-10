@@ -232,6 +232,56 @@ impl DiscreteSlot {
     pub fn penalty_for(&self, cand_idx: usize, constant_mask: &[bool]) -> f64 {
         self.correction * self.effective_n_params(cand_idx, constant_mask)
     }
+
+    /// Flatten a nested discrete choice tree (`WS-05`: e.g. a `RooMultiPdf` whose branches contain
+    /// inner `RooMultiPdf`s) into a single canonical [`DiscreteSlot`] with `correction = 1.0` and
+    /// exact precomputed per-candidate penalty contributions in `cand.n_params`.
+    ///
+    /// Each entry in `branches` is `(branch_penalty_offset, candidates)` where
+    /// `branch_penalty_offset` is any additional outer-level NLL penalty for that branch and each
+    /// `(cand, inner_correction)` carries its inner penalty multiplier.
+    pub fn from_nested_branches(
+        index_name: impl Into<String>,
+        channel_idx: usize,
+        component_idx: usize,
+        branches: Vec<(f64, Vec<(DiscreteCandidate, f64)>)>,
+        default_flat_index: usize,
+        constant_mask: &[bool],
+    ) -> Result<Self, String> {
+        let mut flat = Vec::new();
+        for (outer_pen, cands) in branches {
+            if !outer_pen.is_finite() || outer_pen < 0.0 {
+                return Err(format!(
+                    "from_nested_branches: invalid outer penalty {outer_pen}"
+                ));
+            }
+            for (mut cand, inner_corr) in cands {
+                if !inner_corr.is_finite() || inner_corr < 0.0 {
+                    return Err(format!(
+                        "from_nested_branches: invalid inner correction {inner_corr}"
+                    ));
+                }
+                let eff_n = cand
+                    .n_params
+                    .unwrap_or_else(|| cand.pdf.n_free_shape_params(Some(constant_mask)) as f64);
+                cand.n_params = Some(outer_pen + inner_corr * eff_n);
+                flat.push(cand);
+            }
+        }
+        if flat.is_empty() {
+            return Err("from_nested_branches: requires at least one candidate".into());
+        }
+        let default_index = default_flat_index.min(flat.len() - 1);
+        Ok(Self {
+            index_name: index_name.into(),
+            channel_idx,
+            component_idx,
+            correction: 1.0,
+            candidates: flat,
+            default_index,
+            frozen_index: None,
+        })
+    }
 }
 
 /// Simultaneous parametric statistical model augmented with one or more [`DiscreteSlot`]s
@@ -644,6 +694,15 @@ impl DiscreteModel {
                 }
             }
         }
+        for mvg in &self.base.multivar_constraints {
+            let mut tmp = Vec::new();
+            mvg.collect_params(&mut tmp);
+            for k in tmp {
+                if !self.base.pois.contains(&k) {
+                    indices.insert(k);
+                }
+            }
+        }
         for ch in &self.base.channels {
             if let ParametricChannel::BinnedTemplate {
                 model, param_map, ..
@@ -753,6 +812,7 @@ impl DiscreteModel {
         out.base.gobs = src.gobs.clone();
         out.base.formula_constraint_gobs = src.formula_constraint_gobs.clone();
         out.base.count_constraints = src.count_constraints.clone();
+        out.base.multivar_constraints = src.multivar_constraints.clone();
         for (dst_ch, src_ch) in out.base.channels.iter_mut().zip(&src.channels) {
             match (dst_ch, src_ch) {
                 (
@@ -900,6 +960,13 @@ fn collect_non_slot_params(base: &ParametricModel, slots: &[DiscreteSlot]) -> BT
     for cc in &base.count_constraints {
         let mut tmp = Vec::new();
         cc.collect_params(&mut tmp);
+        for p in tmp {
+            used.insert(p);
+        }
+    }
+    for mvg in &base.multivar_constraints {
+        let mut tmp = Vec::new();
+        mvg.collect_params(&mut tmp);
         for p in tmp {
             used.insert(p);
         }
@@ -1704,6 +1771,9 @@ fn build_single_channel_relaxation(
             Some(scaled)
         })
         .collect();
+    // Correlated multivariate Gaussian terms are non-negative (P > 0), so dropping them from
+    // per-channel relaxations preserves a valid lower bound without cross-channel double-counting.
+    relaxed.multivar_constraints.clear();
 
     let unused_fixed: Vec<(String, f64)> = (0..relaxed.names.len())
         .filter(|p| !used.contains(p))
@@ -2202,6 +2272,7 @@ fn solve_branch_and_bound(
         solo.channels.clear();
         solo.constraints.clear();
         solo.formula_constraints.clear();
+        solo.multivar_constraints.clear();
         solo.count_constraints = vec![cc.clone()];
         let unused_fixed: Vec<(String, f64)> = (0..solo.names.len())
             .filter(|p| !used.contains(p))

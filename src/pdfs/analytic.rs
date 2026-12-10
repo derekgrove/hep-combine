@@ -4506,3 +4506,1005 @@ impl SumTwoExpPdf {
         self.f.collect_obs(out);
     }
 }
+
+// ============================================================================
+// Wave 4 Analytic PDFs (`PDF-21`):
+// Lognormal, Novosibirsk, Johnson, ExpPdf, PowerLawPdf
+// ============================================================================
+
+/// Cancellation-free $\operatorname{erf}(b) - \operatorname{erf}(a)$ supporting infinite endpoints.
+#[inline]
+fn erf_diff_ext(a: f64, b: f64) -> f64 {
+    if a == b {
+        return 0.0;
+    }
+    match (a.is_finite(), b.is_finite()) {
+        (true, true) => erf_diff(a, b),
+        (false, true) => {
+            if a.is_sign_negative() {
+                // erf(b) - (-1) = erfc(-b)
+                super::special::erfc(-b)
+            } else {
+                // erf(b) - 1 = -erfc(b)
+                -super::special::erfc(b)
+            }
+        }
+        (true, false) => {
+            if b.is_sign_positive() {
+                // 1 - erf(a) = erfc(a)
+                super::special::erfc(a)
+            } else {
+                // -1 - erf(a) = -erfc(-a)
+                -super::special::erfc(-a)
+            }
+        }
+        (false, false) => {
+            if a.is_sign_negative() && b.is_sign_positive() {
+                2.0
+            } else if a.is_sign_positive() && b.is_sign_negative() {
+                -2.0
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+/// Sample a standard normal variable $Z \sim \mathcal{N}(0, 1)$ truncated to $[z_a, z_b]$.
+fn sample_truncated_std_normal(
+    za: f64,
+    zb: f64,
+    n: usize,
+    rng: &mut Rng,
+) -> Result<Vec<f64>, String> {
+    if zb <= za {
+        return Err(format!(
+            "truncated normal sampling requires za < zb, got [{za}, {zb}]"
+        ));
+    }
+    let ea = if za.is_finite() {
+        super::special::erf(za * INV_SQRT_2)
+    } else if za.is_sign_negative() {
+        -1.0
+    } else {
+        1.0
+    };
+    let eb = if zb.is_finite() {
+        super::special::erf(zb * INV_SQRT_2)
+    } else if zb.is_sign_positive() {
+        1.0
+    } else {
+        -1.0
+    };
+    let diff = eb - ea;
+    let mut out = Vec::with_capacity(n);
+    if diff > 1e-10 {
+        for _ in 0..n {
+            let u = rng.uniform();
+            let target = (ea + u * diff).clamp(-1.0 + 1e-15, 1.0 - 1e-15);
+            let z = std::f64::consts::SQRT_2 * erf_inv(target);
+            out.push(z.clamp(za, zb));
+        }
+        return Ok(out);
+    }
+    if za.is_finite() && za >= 0.0 {
+        let lam = za.max(1e-6);
+        let span = zb - za;
+        let mut iter = 0usize;
+        let limit = n.saturating_mul(10_000).max(100_000);
+        while out.len() < n {
+            iter += 1;
+            if iter > limit {
+                return Err("truncated normal right-tail sampler exceeded iteration limit".into());
+            }
+            let u = rng.uniform();
+            let s = if span.is_finite() {
+                -(1.0 + u * (-lam * span).exp_m1()).ln() / lam
+            } else {
+                -(1.0 - u).max(1e-300).ln() / lam
+            };
+            if rng.uniform() <= (-0.5 * s * s).exp() {
+                out.push((za + s).clamp(za, zb));
+            }
+        }
+        return Ok(out);
+    }
+    if zb.is_finite() && zb <= 0.0 {
+        let lam = (-zb).max(1e-6);
+        let span = zb - za;
+        let mut iter = 0usize;
+        let limit = n.saturating_mul(10_000).max(100_000);
+        while out.len() < n {
+            iter += 1;
+            if iter > limit {
+                return Err("truncated normal left-tail sampler exceeded iteration limit".into());
+            }
+            let u = rng.uniform();
+            let s = if span.is_finite() {
+                -(1.0 + u * (-lam * span).exp_m1()).ln() / lam
+            } else {
+                -(1.0 - u).max(1e-300).ln() / lam
+            };
+            if rng.uniform() <= (-0.5 * s * s).exp() {
+                out.push((zb - s).clamp(za, zb));
+            }
+        }
+        return Ok(out);
+    }
+    Err(format!(
+        "truncated normal sampler could not cover interval [{za}, {zb}]"
+    ))
+}
+
+// ----------------------------------------------------------------------------
+// 19. Lognormal (RooLognormal)
+// ----------------------------------------------------------------------------
+
+/// Log-normal PDF matching ROOT's `RooLognormal`:
+/// - Default RooFit parameterization (`use_standard_parametrization == false`):
+///   $$g(x; m_0, k) = \frac{1}{\sqrt{2\pi}\,|\ln k|\,x} \exp\!\left(-\frac{(\ln(x / m_0))^2}{2 (\ln k)^2}\right), \quad x > 0,\; m_0 > 0,\; k > 0,\; k \ne 1.$$
+/// - Standard parameterization (`use_standard_parametrization == true`, ROOT 6.26+):
+///   `m0` is $\mu = \mathbb{E}[\ln x]$ and `k` is $\sigma = \mathrm{SD}[\ln x] > 0$.
+///
+/// Closed-form normalization integral via `erf` and exact analytic gradients.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lognormal {
+    pub obs_idx: usize,
+    pub m0: ParamRef,
+    pub k: ParamRef,
+    pub use_standard_parametrization: bool,
+}
+
+impl Lognormal {
+    pub fn new(obs_idx: usize, m0: ParamRef, k: ParamRef) -> Self {
+        Self {
+            obs_idx,
+            m0,
+            k,
+            use_standard_parametrization: false,
+        }
+    }
+
+    pub fn with_standard_parametrization(mut self, standard: bool) -> Self {
+        self.use_standard_parametrization = standard;
+        self
+    }
+
+    #[inline]
+    fn resolve_mu_sigma(&self, m0: f64, k: f64) -> Result<(f64, f64, f64, f64), String> {
+        if !m0.is_finite() || !k.is_finite() {
+            return Err(format!("Lognormal non-finite parameters m0={m0}, k={k}"));
+        }
+        if self.use_standard_parametrization {
+            if k <= 0.0 {
+                return Err(format!("Lognormal standard sigma k must be > 0, got {k}"));
+            }
+            Ok((m0, k, 1.0, 1.0))
+        } else {
+            if m0 <= 0.0 {
+                return Err(format!("Lognormal median m0 must be > 0, got {m0}"));
+            }
+            if k <= 0.0 {
+                return Err(format!("Lognormal shape k must be > 0, got {k}"));
+            }
+            let ln_k = k.ln();
+            let sigma = ln_k.abs();
+            if !sigma.is_finite() || sigma <= 0.0 {
+                return Err(format!("Lognormal shape k must not equal 1.0, got {k}"));
+            }
+            let dmu_dm0 = 1.0 / m0;
+            let dsig_dk = if ln_k > 0.0 { 1.0 / k } else { -1.0 / k };
+            Ok((m0.ln(), sigma, dmu_dm0, dsig_dk))
+        }
+    }
+
+    pub fn eval_unnorm_and_grad(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> f64 {
+        let xv = obs_val(x, self.obs_idx);
+        if !xv.is_finite() || xv <= 0.0 {
+            return 0.0;
+        }
+        let m0 = self.m0.eval_at(x, params);
+        let k = self.k.eval_at(x, params);
+        let Ok((mu, sigma, dmu_dm0, dsig_dk)) = self.resolve_mu_sigma(m0, k) else {
+            return 0.0;
+        };
+        let inv_s = 1.0 / sigma;
+        let z = (xv.ln() - mu) * inv_s;
+        let val = (-0.5 * z * z).exp() / (SQRT_2PI * sigma * xv);
+        if !grad_out.is_empty() && val > 0.0 && val.is_finite() {
+            let d_mu = val * z * inv_s;
+            let d_sigma = val * (z * z - 1.0) * inv_s;
+            self.m0.accum_grad_at(x, params, d_mu * dmu_dm0, grad_out);
+            self.k.accum_grad_at(x, params, d_sigma * dsig_dk, grad_out);
+        }
+        val
+    }
+
+    pub fn integral_and_grad_at(
+        &self,
+        cond_x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        let (lo, hi) = domain_1d(domain, self.obs_idx)?;
+        let m0 = self.m0.eval_at(cond_x, params);
+        let k = self.k.eval_at(cond_x, params);
+        let (mu, sigma, dmu_dm0, dsig_dk) = self.resolve_mu_sigma(m0, k)?;
+        if hi <= 0.0 {
+            return Ok(0.0);
+        }
+        let inv_s = 1.0 / sigma;
+        let z_hi = (hi.ln() - mu) * inv_s;
+        let z_lo = if lo <= 0.0 {
+            f64::NEG_INFINITY
+        } else {
+            (lo.ln() - mu) * inv_s
+        };
+        let erf_lo = if z_lo.is_finite() {
+            z_lo * INV_SQRT_2
+        } else {
+            f64::NEG_INFINITY
+        };
+        let z_val = 0.5 * erf_diff_ext(erf_lo, z_hi * INV_SQRT_2);
+        if !grad_out.is_empty() {
+            let phi_hi = (-0.5 * z_hi * z_hi).exp() / SQRT_2PI;
+            let (phi_lo, z_phi_lo) = if z_lo.is_finite() {
+                let p = (-0.5 * z_lo * z_lo).exp() / SQRT_2PI;
+                (p, z_lo * p)
+            } else {
+                (0.0, 0.0)
+            };
+            let d_mu = (phi_lo - phi_hi) * inv_s;
+            let d_sigma = (z_phi_lo - z_hi * phi_hi) * inv_s;
+            self.m0
+                .accum_grad_at(cond_x, params, d_mu * dmu_dm0, grad_out);
+            self.k
+                .accum_grad_at(cond_x, params, d_sigma * dsig_dk, grad_out);
+        }
+        Ok(z_val)
+    }
+
+    pub fn sample_1d(
+        &self,
+        cond_x: &[f64],
+        lo: f64,
+        hi: f64,
+        params: &[f64],
+        n: usize,
+        rng: &mut Rng,
+    ) -> Result<Vec<f64>, String> {
+        if hi <= 0.0 {
+            return Err(format!("Lognormal sampling requires hi > 0, got [{lo}, {hi}]"));
+        }
+        let m0 = self.m0.eval_at(cond_x, params);
+        let k = self.k.eval_at(cond_x, params);
+        let (mu, sigma, _, _) = self.resolve_mu_sigma(m0, k)?;
+        let z_hi = (hi.ln() - mu) / sigma;
+        let z_lo = if lo <= 0.0 {
+            f64::NEG_INFINITY
+        } else {
+            (lo.ln() - mu) / sigma
+        };
+        let zs = sample_truncated_std_normal(z_lo, z_hi, n, rng)?;
+        let a = lo.max(0.0);
+        Ok(zs
+            .into_iter()
+            .map(|z| (mu + sigma * z).exp().clamp(a, hi))
+            .collect())
+    }
+
+    pub fn collect_params(&self, out: &mut Vec<usize>) {
+        self.m0.collect_params(out);
+        self.k.collect_params(out);
+    }
+
+    pub fn collect_obs(&self, out: &mut Vec<usize>) {
+        out.push(self.obs_idx);
+        self.m0.collect_obs(out);
+        self.k.collect_obs(out);
+    }
+
+    pub fn hints(&self, cond_x: &[f64], params: &[f64]) -> Vec<f64> {
+        let m0 = self.m0.eval_at(cond_x, params);
+        let k = self.k.eval_at(cond_x, params);
+        let Ok((mu, sigma, _, _)) = self.resolve_mu_sigma(m0, k) else {
+            return Vec::new();
+        };
+        let mode = (mu - sigma * sigma).exp();
+        let med = mu.exp();
+        vec![
+            (mu - 3.0 * sigma).exp(),
+            mode,
+            med,
+            (mu + sigma).exp(),
+            (mu + 3.0 * sigma).exp(),
+        ]
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 20. Novosibirsk (RooNovosibirsk)
+// ----------------------------------------------------------------------------
+
+/// $\ln 4$ and $\sqrt{\ln 4}$ matching RooFit `RooNovosibirsk` ($\xi = 2\sqrt{\ln 4}$).
+const NOVO_LN4: f64 = 1.386_294_361_119_890_6;
+const NOVO_SQRT_LN4: f64 = 1.177_410_022_515_474_7;
+
+/// Compute `(r, dr_dt, s0, ds0_dt)` where
+/// $\sigma_0(t) = \frac{\operatorname{asinh}(t\sqrt{\ln 4})}{\sqrt{\ln 4}}$ and $r(t) = \sigma_0(t)/t$,
+/// $C^\infty$-smooth through $t = 0$.
+#[inline]
+fn novo_sigma0_and_ratio(t: f64) -> (f64, f64, f64, f64) {
+    let s0 = (t * NOVO_SQRT_LN4).asinh() / NOVO_SQRT_LN4;
+    let ds0_dt = 1.0 / (1.0 + NOVO_LN4 * t * t).sqrt();
+    if t.abs() > 1e-4 {
+        let r = s0 / t;
+        let dr_dt = (t * ds0_dt - s0) / (t * t);
+        (r, dr_dt, s0, ds0_dt)
+    } else {
+        let z2 = NOVO_LN4 * t * t;
+        let r = 1.0
+            - z2 * (1.0 / 6.0
+                - z2 * (3.0 / 40.0 - z2 * (5.0 / 112.0 - z2 * (35.0 / 1152.0))));
+        let dr_dt = NOVO_LN4
+            * t
+            * (-1.0 / 3.0
+                + z2 * (3.0 / 10.0 - z2 * (15.0 / 56.0 - z2 * (35.0 / 144.0))));
+        (r, dr_dt, s0, ds0_dt)
+    }
+}
+
+/// Compute `(u, du_dd, du_dt)` for $u(d, t) = \ln(1 - t d) / \sigma_0(t)$, returning `None`
+/// when $1 - t d \le 0$. Smooth through $t = 0$ where $u \to -d$, $\partial_d u \to -1$,
+/// $\partial_t u \to -\frac{1}{2} d^2$.
+#[inline]
+fn novo_u_and_derivs(d: f64, t: f64) -> Option<(f64, f64, f64)> {
+    let q = 1.0 - t * d;
+    if !q.is_finite() || q <= 0.0 {
+        return None;
+    }
+    let (r, dr_dt, s0, ds0_dt) = novo_sigma0_and_ratio(t);
+    let p = t * d;
+    if t.abs() > 1e-4 || p.abs() >= 0.1 {
+        let u = q.ln() / s0;
+        let du_dd = -1.0 / (r * q);
+        let du_dt = (-d / q - u * ds0_dt) / s0;
+        Some((u, du_dd, du_dt))
+    } else {
+        // phi = ln(1 - p) / t = -d * sum_{m=0}^7 p^m / (m + 1)
+        let poly = 1.0
+            + p * (0.5
+                + p * (1.0 / 3.0
+                    + p * (0.25
+                        + p * (0.2
+                            + p * (1.0 / 6.0 + p * (1.0 / 7.0 + p * 0.125))))));
+        let dpoly = 0.5
+            + p * (2.0 / 3.0
+                + p * (0.75
+                    + p * (0.8
+                        + p * (5.0 / 6.0 + p * (6.0 / 7.0 + p * 0.875)))));
+        let phi = -d * poly;
+        let dphi_dt = -d * d * dpoly;
+        let u = phi / r;
+        let du_dd = -1.0 / (r * q);
+        let du_dt = (dphi_dt - u * dr_dt) / r;
+        Some((u, du_dd, du_dt))
+    }
+}
+
+/// Novosibirsk PDF matching RooFit's `RooNovosibirsk(x; peak, width, tail)`:
+/// $$g(x) = \exp\!\left(-\frac{1}{2}\left(\frac{\ln(1 - t \cdot (x - \mu)/w)}{\sigma_0(t)}\right)^2 - \frac{1}{2}\sigma_0(t)^2\right),$$
+/// where $\sigma_0(t) = \operatorname{asinh}(t\sqrt{\ln 4})/\sqrt{\ln 4}$.
+///
+/// Smoothly ($C^\infty$) reduces to a Gaussian $\exp(-\frac{1}{2}((x-\mu)/w)^2)$ as `tail -> 0`,
+/// with closed-form `erf` integral and exact analytic gradients across all `tail` values including `0`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Novosibirsk {
+    pub obs_idx: usize,
+    pub peak: ParamRef,
+    pub width: ParamRef,
+    pub tail: ParamRef,
+}
+
+impl Novosibirsk {
+    pub fn eval_unnorm_and_grad(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> f64 {
+        let xv = obs_val(x, self.obs_idx);
+        let pk = self.peak.eval_at(x, params);
+        let w = self.width.eval_at(x, params);
+        let t = self.tail.eval_at(x, params);
+        if !xv.is_finite() || !pk.is_finite() || !w.is_finite() || w <= 0.0 || !t.is_finite() {
+            return 0.0;
+        }
+        let inv_w = 1.0 / w;
+        let d = (xv - pk) * inv_w;
+        let Some((u, du_dd, du_dt)) = novo_u_and_derivs(d, t) else {
+            return 0.0;
+        };
+        let (_, _, s0, ds0_dt) = novo_sigma0_and_ratio(t);
+        let val = (-0.5 * (u * u + s0 * s0)).exp();
+        if !grad_out.is_empty() && val > 0.0 && val.is_finite() {
+            let dg_dpk = val * u * du_dd * inv_w;
+            let dg_dw = val * u * du_dd * d * inv_w;
+            let dg_dt = val * (-u * du_dt - s0 * ds0_dt);
+            self.peak.accum_grad_at(x, params, dg_dpk, grad_out);
+            self.width.accum_grad_at(x, params, dg_dw, grad_out);
+            self.tail.accum_grad_at(x, params, dg_dt, grad_out);
+        }
+        val
+    }
+
+    pub fn integral_and_grad_at(
+        &self,
+        cond_x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        let (lo, hi) = domain_1d(domain, self.obs_idx)?;
+        let pk = self.peak.eval_at(cond_x, params);
+        let w = self.width.eval_at(cond_x, params);
+        let t = self.tail.eval_at(cond_x, params);
+        if !pk.is_finite() || !w.is_finite() || w <= 0.0 || !t.is_finite() {
+            return Err(format!(
+                "Novosibirsk invalid parameters peak={pk}, width={w}, tail={t}"
+            ));
+        }
+        let inv_w = 1.0 / w;
+        let d_lo = (lo - pk) * inv_w;
+        let d_hi = (hi - pk) * inv_w;
+        let (r, dr_dt, s0, ds0_dt) = novo_sigma0_and_ratio(t);
+
+        let lo_u = novo_u_and_derivs(d_lo, t);
+        let hi_u = novo_u_and_derivs(d_hi, t);
+
+        // If neither endpoint is inside support (q <= 0 at both), the entire interval is outside support
+        // since q(x) = 1 - t*(x - pk)/w is monotone in x.
+        if lo_u.is_none() && hi_u.is_none() {
+            return Ok(0.0);
+        }
+
+        let (s_lo, e_lo, g_lo, ds_lo_dt) = match lo_u {
+            Some((u, _, du_dt)) => {
+                let s = u - s0;
+                let e = (-0.5 * s * s).exp();
+                let g = (-0.5 * (u * u + s0 * s0)).exp();
+                (s, e, g, du_dt - ds0_dt)
+            }
+            // q(lo) <= 0 with q(hi) > 0 only happens when t < 0 (s0 < 0), where u -> +inf as q -> 0+.
+            None => (f64::INFINITY, 0.0, 0.0, 0.0),
+        };
+        let (s_hi, e_hi, g_hi, ds_hi_dt) = match hi_u {
+            Some((u, _, du_dt)) => {
+                let s = u - s0;
+                let e = (-0.5 * s * s).exp();
+                let g = (-0.5 * (u * u + s0 * s0)).exp();
+                (s, e, g, du_dt - ds0_dt)
+            }
+            // q(hi) <= 0 with q(lo) > 0 only happens when t > 0 (s0 > 0), where u -> -inf as q -> 0+.
+            None => (f64::NEG_INFINITY, 0.0, 0.0, 0.0),
+        };
+
+        let erf_hi = if s_hi.is_finite() {
+            s_hi * INV_SQRT_2
+        } else {
+            s_hi
+        };
+        let erf_lo = if s_lo.is_finite() {
+            s_lo * INV_SQRT_2
+        } else {
+            s_lo
+        };
+        let e_int = SQRT_PI_OVER_2 * erf_diff_ext(erf_hi, erf_lo);
+        let z = w * r * e_int;
+        if !grad_out.is_empty() {
+            let dz_dpk = g_lo - g_hi;
+            let dz_dw = z * inv_w + d_lo * g_lo - d_hi * g_hi;
+            let dz_dt = w * dr_dt * e_int + w * r * (e_lo * ds_lo_dt - e_hi * ds_hi_dt);
+            self.peak.accum_grad_at(cond_x, params, dz_dpk, grad_out);
+            self.width.accum_grad_at(cond_x, params, dz_dw, grad_out);
+            self.tail.accum_grad_at(cond_x, params, dz_dt, grad_out);
+        }
+        Ok(z)
+    }
+
+    pub fn sample_1d(
+        &self,
+        cond_x: &[f64],
+        lo: f64,
+        hi: f64,
+        params: &[f64],
+        n: usize,
+        rng: &mut Rng,
+    ) -> Result<Vec<f64>, String> {
+        let pk = self.peak.eval_at(cond_x, params);
+        let w = self.width.eval_at(cond_x, params);
+        let t = self.tail.eval_at(cond_x, params);
+        if !pk.is_finite() || !w.is_finite() || w <= 0.0 || !t.is_finite() {
+            return Err(format!(
+                "Novosibirsk invalid parameters peak={pk}, width={w}, tail={t}"
+            ));
+        }
+        let d_lo = (lo - pk) / w;
+        let d_hi = (hi - pk) / w;
+        let (_, _, s0, _) = novo_sigma0_and_ratio(t);
+        let lo_u = novo_u_and_derivs(d_lo, t);
+        let hi_u = novo_u_and_derivs(d_hi, t);
+        if lo_u.is_none() && hi_u.is_none() {
+            return Err("Novosibirsk has zero support on sampling interval".into());
+        }
+        let s_lo = lo_u.map_or(f64::INFINITY, |(u, _, _)| u - s0);
+        let s_hi = hi_u.map_or(f64::NEG_INFINITY, |(u, _, _)| u - s0);
+        let zs = sample_truncated_std_normal(s_hi, s_lo, n, rng)?;
+        let mut out = Vec::with_capacity(n);
+        if t.abs() <= 1e-8 {
+            for z in zs {
+                // s = u - s0 ≈ -d -> x = pk - w * z
+                out.push((pk - w * z).clamp(lo, hi));
+            }
+        } else {
+            for z in zs {
+                let u = z + s0;
+                let q = (s0 * u).exp();
+                let xv = pk + (w / t) * (1.0 - q);
+                out.push(xv.clamp(lo, hi));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn collect_params(&self, out: &mut Vec<usize>) {
+        self.peak.collect_params(out);
+        self.width.collect_params(out);
+        self.tail.collect_params(out);
+    }
+
+    pub fn collect_obs(&self, out: &mut Vec<usize>) {
+        out.push(self.obs_idx);
+        self.peak.collect_obs(out);
+        self.width.collect_obs(out);
+        self.tail.collect_obs(out);
+    }
+
+    pub fn hints(&self, cond_x: &[f64], params: &[f64]) -> Vec<f64> {
+        let pk = self.peak.eval_at(cond_x, params);
+        let w = self.width.eval_at(cond_x, params).abs();
+        if !pk.is_finite() || !w.is_finite() || w <= 0.0 {
+            return Vec::new();
+        }
+        vec![pk - 3.0 * w, pk - w, pk, pk + w, pk + 3.0 * w]
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 21. Johnson S_U (RooJohnson)
+// ----------------------------------------------------------------------------
+
+/// Johnson $S_U$ PDF matching RooFit's `RooJohnson(x; mu, lambda, gamma, delta, mass_threshold)`:
+/// $$g(x) = \frac{\delta}{\lambda\sqrt{2\pi}\sqrt{1 + y^2}} \exp\!\left(-\frac{1}{2}\bigl(\gamma + \delta\operatorname{asinh}(y)\bigr)^2\right), \quad y = \frac{x - \mu}{\lambda},$$
+/// for $x \ge \text{mass\_threshold}$ (zero below `mass_threshold`), with exact closed-form `erf`
+/// normalization integral and exact analytic gradients.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Johnson {
+    pub obs_idx: usize,
+    pub mu: ParamRef,
+    pub lambda: ParamRef,
+    pub gamma: ParamRef,
+    pub delta: ParamRef,
+    /// Optional lower cutoff (`_massThreshold`, defaults to `f64::NEG_INFINITY` / `-1e300`).
+    pub mass_threshold: f64,
+}
+
+impl Johnson {
+    pub fn new(
+        obs_idx: usize,
+        mu: ParamRef,
+        lambda: ParamRef,
+        gamma: ParamRef,
+        delta: ParamRef,
+    ) -> Self {
+        Self {
+            obs_idx,
+            mu,
+            lambda,
+            gamma,
+            delta,
+            mass_threshold: f64::NEG_INFINITY,
+        }
+    }
+
+    pub fn with_mass_threshold(mut self, threshold: f64) -> Self {
+        self.mass_threshold = threshold;
+        self
+    }
+
+    pub fn eval_unnorm_and_grad(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> f64 {
+        let xv = obs_val(x, self.obs_idx);
+        if !xv.is_finite() || xv < self.mass_threshold {
+            return 0.0;
+        }
+        let mu = self.mu.eval_at(x, params);
+        let lam = self.lambda.eval_at(x, params);
+        let gam = self.gamma.eval_at(x, params);
+        let del = self.delta.eval_at(x, params);
+        if !mu.is_finite()
+            || !lam.is_finite()
+            || lam <= 0.0
+            || !gam.is_finite()
+            || !del.is_finite()
+            || del <= 0.0
+        {
+            return 0.0;
+        }
+        let inv_lam = 1.0 / lam;
+        let y = (xv - mu) * inv_lam;
+        let r2 = 1.0 + y * y;
+        let r = r2.sqrt();
+        let s = y.asinh();
+        let z = gam + del * s;
+        let val = (del * inv_lam / (SQRT_2PI * r)) * (-0.5 * z * z).exp();
+        if !grad_out.is_empty() && val > 0.0 && val.is_finite() {
+            let dln_dy = -y / r2 - z * del / r;
+            let d_mu = val * (-inv_lam * dln_dy);
+            let d_lam = val * (-inv_lam - y * inv_lam * dln_dy);
+            let d_gam = -val * z;
+            let d_del = val * (1.0 / del - z * s);
+            self.mu.accum_grad_at(x, params, d_mu, grad_out);
+            self.lambda.accum_grad_at(x, params, d_lam, grad_out);
+            self.gamma.accum_grad_at(x, params, d_gam, grad_out);
+            self.delta.accum_grad_at(x, params, d_del, grad_out);
+        }
+        val
+    }
+
+    pub fn integral_and_grad_at(
+        &self,
+        cond_x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        let (lo, hi) = domain_1d(domain, self.obs_idx)?;
+        let mu = self.mu.eval_at(cond_x, params);
+        let lam = self.lambda.eval_at(cond_x, params);
+        let gam = self.gamma.eval_at(cond_x, params);
+        let del = self.delta.eval_at(cond_x, params);
+        if !mu.is_finite()
+            || !lam.is_finite()
+            || lam <= 0.0
+            || !gam.is_finite()
+            || !del.is_finite()
+            || del <= 0.0
+        {
+            return Err(format!(
+                "Johnson invalid parameters mu={mu}, lambda={lam}, gamma={gam}, delta={del}"
+            ));
+        }
+        let a = lo.max(self.mass_threshold);
+        if a >= hi {
+            return Ok(0.0);
+        }
+        let inv_lam = 1.0 / lam;
+        let ya = (a - mu) * inv_lam;
+        let yb = (hi - mu) * inv_lam;
+        let sa = ya.asinh();
+        let sb = yb.asinh();
+        let za = gam + del * sa;
+        let zb = gam + del * sb;
+        let z_int = 0.5 * erf_diff(za * INV_SQRT_2, zb * INV_SQRT_2);
+        if !grad_out.is_empty() {
+            let ra = (1.0 + ya * ya).sqrt();
+            let rb = (1.0 + yb * yb).sqrt();
+            let phi_a = (-0.5 * za * za).exp() / SQRT_2PI;
+            let phi_b = (-0.5 * zb * zb).exp() / SQRT_2PI;
+            // d(z_e)/dmu = -del / (lam * r_e), d(z_e)/dlam = -del * y_e / (lam * r_e)
+            // d(z_e)/dgam = 1, d(z_e)/ddel = s_e
+            let d_mu = (phi_b * (-del * inv_lam / rb)) - (phi_a * (-del * inv_lam / ra));
+            let d_lam =
+                (phi_b * (-del * yb * inv_lam / rb)) - (phi_a * (-del * ya * inv_lam / ra));
+            let d_gam = phi_b - phi_a;
+            let d_del = phi_b * sb - phi_a * sa;
+            self.mu.accum_grad_at(cond_x, params, d_mu, grad_out);
+            self.lambda.accum_grad_at(cond_x, params, d_lam, grad_out);
+            self.gamma.accum_grad_at(cond_x, params, d_gam, grad_out);
+            self.delta.accum_grad_at(cond_x, params, d_del, grad_out);
+        }
+        Ok(z_int)
+    }
+
+    pub fn sample_1d(
+        &self,
+        cond_x: &[f64],
+        lo: f64,
+        hi: f64,
+        params: &[f64],
+        n: usize,
+        rng: &mut Rng,
+    ) -> Result<Vec<f64>, String> {
+        let a = lo.max(self.mass_threshold);
+        if a >= hi {
+            return Err("Johnson has zero support on sampling interval".into());
+        }
+        let mu = self.mu.eval_at(cond_x, params);
+        let lam = self.lambda.eval_at(cond_x, params);
+        let gam = self.gamma.eval_at(cond_x, params);
+        let del = self.delta.eval_at(cond_x, params);
+        if !mu.is_finite()
+            || !lam.is_finite()
+            || lam <= 0.0
+            || !gam.is_finite()
+            || !del.is_finite()
+            || del <= 0.0
+        {
+            return Err(format!(
+                "Johnson invalid parameters mu={mu}, lambda={lam}, gamma={gam}, delta={del}"
+            ));
+        }
+        let za = gam + del * ((a - mu) / lam).asinh();
+        let zb = gam + del * ((hi - mu) / lam).asinh();
+        let zs = sample_truncated_std_normal(za, zb, n, rng)?;
+        Ok(zs
+            .into_iter()
+            .map(|z| (mu + lam * ((z - gam) / del).sinh()).clamp(a, hi))
+            .collect())
+    }
+
+    pub fn collect_params(&self, out: &mut Vec<usize>) {
+        self.mu.collect_params(out);
+        self.lambda.collect_params(out);
+        self.gamma.collect_params(out);
+        self.delta.collect_params(out);
+    }
+
+    pub fn collect_obs(&self, out: &mut Vec<usize>) {
+        out.push(self.obs_idx);
+        self.mu.collect_obs(out);
+        self.lambda.collect_obs(out);
+        self.gamma.collect_obs(out);
+        self.delta.collect_obs(out);
+    }
+
+    pub fn hints(&self, cond_x: &[f64], params: &[f64]) -> Vec<f64> {
+        let mu = self.mu.eval_at(cond_x, params);
+        let lam = self.lambda.eval_at(cond_x, params).abs();
+        let gam = self.gamma.eval_at(cond_x, params);
+        let del = self.delta.eval_at(cond_x, params).abs();
+        if !mu.is_finite() || !lam.is_finite() || lam <= 0.0 || !gam.is_finite() || del <= 0.0 {
+            return Vec::new();
+        }
+        let med = mu + lam * (-gam / del).sinh();
+        let q1 = mu + lam * ((-1.0 - gam) / del).sinh();
+        let q3 = mu + lam * ((1.0 - gam) / del).sinh();
+        let mut h = vec![q1, med, q3];
+        if self.mass_threshold.is_finite() {
+            h.push(self.mass_threshold);
+        }
+        h
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 22. ExpPdf (CMS Combine `HMuMuRooPdfs::RooExpPdf`)
+// ----------------------------------------------------------------------------
+
+/// Shifted exponential PDF matching CMS Combine's `RooExpPdf(x; a1, offset)`:
+/// $$g(x; a_1, x_0) = e^{a_1 (x - x_0)}.$$
+///
+/// Closed-form integral is $C^\infty$-smooth through $a_1 = 0$, with exact analytic gradients
+/// with respect to both `a1` and `offset`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExpPdf {
+    pub obs_idx: usize,
+    pub a1: ParamRef,
+    pub offset: ParamRef,
+}
+
+impl ExpPdf {
+    pub fn new(obs_idx: usize, a1: ParamRef, offset: ParamRef) -> Self {
+        Self {
+            obs_idx,
+            a1,
+            offset,
+        }
+    }
+
+    pub fn eval_unnorm_and_grad(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> f64 {
+        let xv = obs_val(x, self.obs_idx);
+        let a1 = self.a1.eval_at(x, params);
+        let x0 = self.offset.eval_at(x, params);
+        if !xv.is_finite() || !a1.is_finite() || !x0.is_finite() {
+            return 0.0;
+        }
+        let dx = xv - x0;
+        let val = (a1 * dx).exp();
+        if !grad_out.is_empty() && val.is_finite() {
+            self.a1.accum_grad_at(x, params, dx * val, grad_out);
+            self.offset.accum_grad_at(x, params, -a1 * val, grad_out);
+        }
+        val
+    }
+
+    pub fn integral_and_grad_at(
+        &self,
+        cond_x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        let (lo, hi) = domain_1d(domain, self.obs_idx)?;
+        let a1 = self.a1.eval_at(cond_x, params);
+        let x0 = self.offset.eval_at(cond_x, params);
+        if !a1.is_finite() || !x0.is_finite() {
+            return Err(format!("ExpPdf non-finite parameters a1={a1}, offset={x0}"));
+        }
+        let u_lo = lo - x0;
+        let u_hi = hi - x0;
+        let (z, da1) = exp_integral_and_deriv(a1, u_lo, u_hi);
+        if !z.is_finite() {
+            return Err(format!(
+                "ExpPdf integral overflowed for a1={a1}, offset={x0} on [{lo}, {hi}]"
+            ));
+        }
+        if !grad_out.is_empty() {
+            let dx0 = (a1 * u_lo).exp() - (a1 * u_hi).exp();
+            self.a1.accum_grad_at(cond_x, params, da1, grad_out);
+            self.offset.accum_grad_at(cond_x, params, dx0, grad_out);
+        }
+        Ok(z)
+    }
+
+    pub fn sample_1d(
+        &self,
+        cond_x: &[f64],
+        lo: f64,
+        hi: f64,
+        params: &[f64],
+        n: usize,
+        rng: &mut Rng,
+    ) -> Result<Vec<f64>, String> {
+        let a1 = self.a1.eval_at(cond_x, params);
+        if !a1.is_finite() {
+            return Err(format!("ExpPdf non-finite slope a1={a1}"));
+        }
+        Ok(sample_exponential_1d(a1, lo, hi, n, rng))
+    }
+
+    pub fn collect_params(&self, out: &mut Vec<usize>) {
+        self.a1.collect_params(out);
+        self.offset.collect_params(out);
+    }
+
+    pub fn collect_obs(&self, out: &mut Vec<usize>) {
+        out.push(self.obs_idx);
+        self.a1.collect_obs(out);
+        self.offset.collect_obs(out);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 23. PowerLawPdf (CMS Combine `HMuMuRooPdfs::RooPowerLawPdf`)
+// ----------------------------------------------------------------------------
+
+/// Shifted power-law PDF matching CMS Combine's `RooPowerLawPdf(x; exponent, offset)`:
+/// $$g(x; p, x_0) = (x - x_0)^p, \qquad x > x_0.$$
+///
+/// Covers unshifted `x^p` (`offset = 0`), Z-mass shifted `(x - 91.2)^p` (`offset = 91.2`),
+/// and floating shift `(x - m)^p` with exact closed-form integral that is $C^\infty$-smooth
+/// through $p = -1$ and exact analytic gradients with respect to both `exponent` and `offset`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PowerLawPdf {
+    pub obs_idx: usize,
+    pub exponent: ParamRef,
+    pub offset: ParamRef,
+}
+
+impl PowerLawPdf {
+    pub fn new(obs_idx: usize, exponent: ParamRef, offset: ParamRef) -> Self {
+        Self {
+            obs_idx,
+            exponent,
+            offset,
+        }
+    }
+
+    pub fn eval_unnorm_and_grad(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> f64 {
+        let xv = obs_val(x, self.obs_idx);
+        let p = self.exponent.eval_at(x, params);
+        let x0 = self.offset.eval_at(x, params);
+        if !xv.is_finite() || !p.is_finite() || !x0.is_finite() {
+            return 0.0;
+        }
+        let u = xv - x0;
+        if u <= 0.0 {
+            return 0.0;
+        }
+        let ln_u = u.ln();
+        let val = (p * ln_u).exp();
+        if !grad_out.is_empty() && val.is_finite() {
+            self.exponent.accum_grad_at(x, params, val * ln_u, grad_out);
+            self.offset
+                .accum_grad_at(x, params, -val * p / u, grad_out);
+        }
+        val
+    }
+
+    pub fn integral_and_grad_at(
+        &self,
+        cond_x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        let (lo, hi) = domain_1d(domain, self.obs_idx)?;
+        let p = self.exponent.eval_at(cond_x, params);
+        let x0 = self.offset.eval_at(cond_x, params);
+        if !p.is_finite() || !x0.is_finite() {
+            return Err(format!(
+                "PowerLawPdf non-finite parameters exponent={p}, offset={x0}"
+            ));
+        }
+        let u_lo = lo - x0;
+        let u_hi = hi - x0;
+        if u_lo <= 0.0 || u_hi <= 0.0 {
+            return Err(format!(
+                "PowerLawPdf requires domain [{lo}, {hi}] strictly above offset {x0}"
+            ));
+        }
+        let ln_lo = u_lo.ln();
+        let ln_hi = u_hi.ln();
+        let (z, dp) = exp_integral_and_deriv(p + 1.0, ln_lo, ln_hi);
+        if !z.is_finite() {
+            return Err(format!(
+                "PowerLawPdf integral overflowed for exponent={p}, offset={x0} on [{lo}, {hi}]"
+            ));
+        }
+        if !grad_out.is_empty() {
+            // By Leibniz rule on int_{lo-x0}^{hi-x0} u^p du: dZ/dx0 = u_lo^p - u_hi^p.
+            let dx0 = (p * ln_lo).exp() - (p * ln_hi).exp();
+            self.exponent.accum_grad_at(cond_x, params, dp, grad_out);
+            self.offset.accum_grad_at(cond_x, params, dx0, grad_out);
+        }
+        Ok(z)
+    }
+
+    pub fn sample_1d(
+        &self,
+        cond_x: &[f64],
+        lo: f64,
+        hi: f64,
+        params: &[f64],
+        n: usize,
+        rng: &mut Rng,
+    ) -> Result<Vec<f64>, String> {
+        let p = self.exponent.eval_at(cond_x, params);
+        let x0 = self.offset.eval_at(cond_x, params);
+        if !p.is_finite() || !x0.is_finite() {
+            return Err(format!(
+                "PowerLawPdf non-finite parameters exponent={p}, offset={x0}"
+            ));
+        }
+        let u_lo = lo - x0;
+        let u_hi = hi - x0;
+        if u_lo <= 0.0 || u_hi <= 0.0 {
+            return Err(format!(
+                "PowerLawPdf sampling requires [{lo}, {hi}] > offset {x0}"
+            ));
+        }
+        let mut out = sample_exponential_1d(p + 1.0, u_lo.ln(), u_hi.ln(), n, rng);
+        for v in &mut out {
+            *v = (x0 + v.exp()).clamp(lo, hi);
+        }
+        Ok(out)
+    }
+
+    pub fn collect_params(&self, out: &mut Vec<usize>) {
+        self.exponent.collect_params(out);
+        self.offset.collect_params(out);
+    }
+
+    pub fn collect_obs(&self, out: &mut Vec<usize>) {
+        out.push(self.obs_idx);
+        self.exponent.collect_obs(out);
+        self.offset.collect_obs(out);
+    }
+}

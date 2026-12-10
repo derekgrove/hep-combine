@@ -462,12 +462,11 @@ pdf = "outer_ext"
 data = "data_obs"
 "#;
     let ws = parse_declarative_toml(toml, None).expect("parse ws05");
-    let err = compile_workspace(&ws, &CompileOptions::default())
-        .expect_err("nested RooMultiPdf must fail closed");
-    assert!(
-        err.contains("nested RooMultiPdf") && err.contains("mp"),
-        "expected nested RooMultiPdf error, got: {err}"
-    );
+    let compiled = compile_workspace(&ws, &CompileOptions::default())
+        .expect("nested RooMultiPdf inside AddPdf+ExtendPdf is supported in Wave 4");
+    assert_eq!(compiled.discrete_slots.len(), 1);
+    assert_eq!(compiled.discrete_slots[0].candidates.len(), 2);
+    assert!(compiled.model.nll(&compiled.model.initial).is_finite());
 }
 
 // =============================================================================
@@ -957,14 +956,21 @@ pdf = "hpdf"
 data = "data_obs"
 "#;
     let ws = parse_declarative_toml(toml_o2, None).expect("parse hist order 2");
-    let err = compile_workspace(&ws, &CompileOptions::default())
-        .expect_err("HistPdf interpolation_order=2 must fail closed");
+    let compiled = compile_workspace(&ws, &CompileOptions::default())
+        .expect("HistPdf interpolation_order=2 is supported in Wave 4");
+    assert!(compiled.model.nll(&compiled.model.initial).is_finite());
+
+    // Out-of-range interpolation_order must still fail closed.
+    let toml_bad = toml_o2.replace("interpolation_order = 2", "interpolation_order = 99");
+    let ws_bad = parse_declarative_toml(&toml_bad, None).expect("parse hist order 99");
+    let err_bad = compile_workspace(&ws_bad, &CompileOptions::default())
+        .expect_err("HistPdf interpolation_order=99 must fail closed");
     assert!(
-        err.contains("interpolation_order") && err.contains('2'),
-        "expected interpolation_order=2 error, got: {err}"
+        err_bad.contains("interpolation") || err_bad.contains("99"),
+        "expected interpolation order error, got: {err_bad}"
     );
 
-    // HistFunc with interpolation_order = 1 must also fail closed.
+    // HistFunc with interpolation_order = 1 is now supported in Wave 4.
     let mut g = empty_graph("w_hf");
     add_var(
         &mut g,
@@ -1016,12 +1022,9 @@ data = "data_obs"
         nuisances: Vec::new(),
         global_observables: Vec::new(),
     });
-    let err_hf = compile_workspace(&g, &CompileOptions::default())
-        .expect_err("HistFunc interpolation_order=1 must fail closed");
-    assert!(
-        err_hf.contains("HistFunc") && err_hf.contains("interpolation_order"),
-        "expected HistFunc interpolation_order error, got: {err_hf}"
-    );
+    let compiled_hf = compile_workspace(&g, &CompileOptions::default())
+        .expect("HistFunc interpolation_order=1 is supported in Wave 4");
+    assert_eq!(compiled_hf.model.channels.len(), 1);
 }
 
 // =============================================================================

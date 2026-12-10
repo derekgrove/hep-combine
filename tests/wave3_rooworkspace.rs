@@ -315,16 +315,20 @@ fn decode_hgg_multipdf_workspace_complete() {
         other => panic!("expected AddPdf for model_frac, got {other:?}"),
     }
 
-    // Unsupported custom PDF fallback preserves class name & servers
+    // RooNovosibirsk is now natively decoded in Wave 4.
     match ws.pdf("pdf_novo").expect("pdf_novo") {
-        RooPdfDef::Unsupported { class_name, servers } => {
-            assert_eq!(class_name, "RooNovosibirsk");
-            assert!(servers.contains(&"CMS_hgg_mass".to_string()));
-            assert!(servers.contains(&"MH".to_string()));
-            assert!(servers.contains(&"novo_w".to_string()));
-            assert!(servers.contains(&"novo_t".to_string()));
+        RooPdfDef::Novosibirsk {
+            x,
+            peak,
+            width,
+            tail,
+        } => {
+            assert_eq!(x, "CMS_hgg_mass");
+            assert_eq!(peak, "MH");
+            assert_eq!(width, "novo_w");
+            assert_eq!(tail, "novo_t");
         }
-        other => panic!("expected Unsupported for RooNovosibirsk, got {other:?}"),
+        other => panic!("expected Novosibirsk for pdf_novo, got {other:?}"),
     }
 
     // ---- Functions (Const, Product, Addition, LinearVar) ----

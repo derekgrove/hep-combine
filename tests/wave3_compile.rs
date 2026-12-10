@@ -1182,9 +1182,9 @@ lumi         lnN   1.04  -
 
 #[test]
 fn unsupported_custom_cpp_pdf_and_func_fail_fast_with_class_name() {
-    // 1. Real RooNovosibirsk inside hgg_multipdf_ws.root must fail cleanly naming "RooNovosibirsk".
+    // 1. RooNovosibirsk inside hgg_multipdf_ws.root is now natively supported (Wave 4).
     let ws = read_rooworkspace(&fixture_path("hgg_multipdf_ws.root"), Some("w")).unwrap();
-    let err = compile_workspace(
+    let compiled_novo = compile_workspace(
         &ws,
         &CompileOptions {
             pdf_name: Some("pdf_novo".into()),
@@ -1192,10 +1192,22 @@ fn unsupported_custom_cpp_pdf_and_func_fail_fast_with_class_name() {
             ..CompileOptions::default()
         },
     )
-    .unwrap_err();
+    .expect("RooNovosibirsk should compile natively in Wave 4");
+    assert_eq!(compiled_novo.model.channels.len(), 1);
+
+    // 1b. Synthetic Unsupported custom C++ PDF fails cleanly naming its C++ class.
+    let mut g_pdf = make_minimal_graph();
+    g_pdf.pdfs.insert(
+        "sig".into(),
+        RooPdfDef::Unsupported {
+            class_name: "MyCustomExoticPdf".into(),
+            servers: vec!["x".into(), "mu".into()],
+        },
+    );
+    let err_pdf = compile_workspace(&g_pdf, &CompileOptions::default()).unwrap_err();
     assert!(
-        err.contains("RooNovosibirsk") && err.contains("pdf_novo"),
-        "expected error naming pdf_novo & RooNovosibirsk, got: {err}"
+        err_pdf.contains("MyCustomExoticPdf") && err_pdf.contains("sig"),
+        "expected error naming sig & MyCustomExoticPdf, got: {err_pdf}"
     );
 
     // 2. Unsupported custom RooAbsReal function fails cleanly naming its C++ class.
