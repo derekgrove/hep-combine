@@ -977,12 +977,36 @@ pub fn hessian(
 }
 
 /// Which variables are held at a bound: on their lower bound with a positive gradient, or on their upper bound with
-/// a negative one (the minimiser would push them out).
+/// a negative one (the minimiser would push them out). Uses scale-aware bound tolerances (`REV-19` / Q7).
 fn held_at_bound(x: &[f64], gradient: &[f64], bounds: &[(f64, f64)]) -> Vec<bool> {
     (0..x.len())
         .map(|i| {
             let (lo, hi) = bounds[i];
-            (x[i] <= lo + 1e-12 && gradient[i] > 0.0) || (x[i] >= hi - 1e-12 && gradient[i] < 0.0)
+            let finite_span = if lo.is_finite() && hi.is_finite() && hi > lo {
+                Some(hi - lo)
+            } else {
+                None
+            };
+            let tol_lo = if lo.is_finite() {
+                let base = 1e-12 * lo.abs().max(1.0);
+                match finite_span {
+                    Some(span) => base.min(1e-9 * span).max(1e-15 * span),
+                    None => base,
+                }
+            } else {
+                0.0
+            };
+            let tol_hi = if hi.is_finite() {
+                let base = 1e-12 * hi.abs().max(1.0);
+                match finite_span {
+                    Some(span) => base.min(1e-9 * span).max(1e-15 * span),
+                    None => base,
+                }
+            } else {
+                0.0
+            };
+            (lo.is_finite() && x[i] <= lo + tol_lo && gradient[i] > 0.0)
+                || (hi.is_finite() && x[i] >= hi - tol_hi && gradient[i] < 0.0)
         })
         .collect()
 }
@@ -1378,6 +1402,239 @@ fn estimate_edm_from_hessian(
     edm.is_finite().then_some(edm)
 }
 
+/// Scale-invariant EDM stationarity tolerance (`REV-19` / Q7):
+/// `max(1e-6, 4 * f64::EPSILON * max(|nll|, 1.0))`.
+#[inline]
+pub(crate) fn scale_invariant_edm_tol(nll: f64) -> f64 {
+    1e-6_f64.max(4.0 * f64::EPSILON * nll.abs().max(1.0))
+}
+
+/// Effective finite parameter box `[lo_eff, hi_eff]` for unit-free flat-subspace stationarity
+/// (`|g . v| * L_v <= 5e-4`, `REV-19` / Q7), capping unbounded sides at `±5 sigma_prior`.
+fn effective_param_box(model: &Model, model_idx: usize, x_i: f64, bound: (f64, f64)) -> (f64, f64) {
+    let (lo, hi) = bound;
+    let half_prior = if !model.ignored_constraints.contains(&model_idx) {
+        if let Some(c) = model.constraints.iter().find(|c| c.index == model_idx) {
+            let s = 0.5 * (c.sigma_up + c.sigma_down);
+            if s.is_finite() && s > 0.0 {
+                5.0 * s
+            } else {
+                5.0
+            }
+        } else if model.poisson.contains(&model_idx) {
+            let g0 = model.gobs[model_idx];
+            let s = if g0.is_finite() && g0 > 1.0 {
+                g0.sqrt()
+            } else {
+                1.0
+            };
+            5.0 * s
+        } else if model_idx < model.n_lnn {
+            5.0
+        } else {
+            10.0 * x_i.abs().max(1.0)
+        }
+    } else {
+        10.0 * x_i.abs().max(1.0)
+    };
+    let lo_eff = if lo.is_finite() { lo } else { x_i - half_prior };
+    let hi_eff = if hi.is_finite() { hi } else { x_i + half_prior };
+    if hi_eff >= lo_eff {
+        (lo_eff, hi_eff)
+    } else {
+        (x_i, x_i)
+    }
+}
+
+/// Length `L_w = t_max - t_min` of the effective box segment `{ x + t * w : lo_eff <= x + t*w <= hi_eff }`
+/// along direction `w` (on `indices` into `x`/`eff_boxes`). Because `|g . w| * L_w` is invariant to
+/// multiplying `w` by any nonzero scalar, it is completely coordinate-scale invariant.
+fn box_length_along_direction(
+    x: &[f64],
+    indices: &[usize],
+    eff_boxes: &[(f64, f64)],
+    w: &[f64],
+) -> f64 {
+    let mut t_min = f64::NEG_INFINITY;
+    let mut t_max = f64::INFINITY;
+    let mut any_nz = false;
+    for (&i, &wi) in indices.iter().zip(w) {
+        if wi.abs() <= 1e-30 || !wi.is_finite() {
+            continue;
+        }
+        any_nz = true;
+        let (lo, hi) = eff_boxes[i];
+        let a = (lo - x[i]) / wi;
+        let b = (hi - x[i]) / wi;
+        let (t0, t1) = if a <= b { (a, b) } else { (b, a) };
+        if t0 > t_min {
+            t_min = t0;
+        }
+        if t1 < t_max {
+            t_max = t1;
+        }
+    }
+    if !any_nz || !t_min.is_finite() || !t_max.is_finite() || t_max < t_min {
+        0.0
+    } else {
+        t_max - t_min
+    }
+}
+
+/// Scale-invariant stationarity predicate using a Hessian matrix `h` on `free` (`REV-19` / Q7):
+/// - Free set `F` excludes bound-held variables.
+/// - Stiff subspace (`lambda_j > 1e-8 * lambda_max` of the diagonally equilibrated Hessian):
+///   `EDM_F <= max(1e-6, 4 * EPS * max(|nll|, 1.0))`.
+/// - Flat subspace (`|lambda_j| <= 1e-8 * lambda_max` or zero diagonal):
+///   `|g . v| * L_v <= 5e-4` (unit-free achievable NLL decrease inside the effective parameter box).
+/// - Any significant negative eigenvalue (`lambda_j < -1e-8 * lambda_max`) is rejected.
+pub(crate) fn is_stationary_with_hessian(
+    model: &Model,
+    free: &[usize],
+    h: &DMatrix<f64>,
+    x: &[f64],
+    grad: &[f64],
+    bounds: &[(f64, f64)],
+    nll: f64,
+) -> bool {
+    let n = x.len();
+    if !nll.is_finite()
+        || h.nrows() != n
+        || h.ncols() != n
+        || grad.len() != n
+        || bounds.len() != n
+        || free.len() != n
+        || grad.iter().any(|g| !g.is_finite())
+    {
+        return false;
+    }
+    let held = held_at_bound(x, grad, bounds);
+    let moving: Vec<usize> = (0..n).filter(|&i| !held[i]).collect();
+    if moving.is_empty() {
+        return true;
+    }
+    let edm_tol = scale_invariant_edm_tol(nll);
+
+    // Fast path: strictly SPD equilibrated Cholesky
+    if let Some(edm) = estimate_edm_from_hessian(h, x, grad, bounds) {
+        return edm.is_finite() && edm >= 0.0 && edm <= edm_tol;
+    }
+
+    // Flat/semi-definite path: split stiff vs flat subspace in diagonally equilibrated coordinates
+    let eff_boxes: Vec<(f64, f64)> = (0..n)
+        .map(|i| effective_param_box(model, free[i], x[i], bounds[i]))
+        .collect();
+
+    let mut pos_moving: Vec<usize> = Vec::with_capacity(moving.len());
+    for &i in &moving {
+        let hii = h[(i, i)];
+        if !hii.is_finite() || hii < -1e-12 {
+            return false;
+        }
+        if hii <= 0.0 {
+            let (lo_eff, hi_eff) = eff_boxes[i];
+            if grad[i].abs() * (hi_eff - lo_eff) > 5e-4 {
+                return false;
+            }
+        } else {
+            pos_moving.push(i);
+        }
+    }
+
+    if pos_moving.is_empty() {
+        return true;
+    }
+
+    let m = pos_moving.len();
+    let h_pos = DMatrix::from_fn(m, m, |r, c| h[(pos_moving[r], pos_moving[c])]);
+    let Some((d, eq)) = equilibrate_spd(&h_pos) else {
+        return false;
+    };
+    let eig = eq.symmetric_eigen();
+    let mut lambda_max = 0.0_f64;
+    for j in 0..m {
+        let ev = eig.eigenvalues[j];
+        if !ev.is_finite() {
+            return false;
+        }
+        lambda_max = lambda_max.max(ev.abs());
+    }
+    if lambda_max <= 0.0 {
+        return false;
+    }
+
+    let g_eq = DVector::from_fn(m, |r, _| d[r] * grad[pos_moving[r]]);
+    let flat_thresh = 1e-8 * lambda_max;
+    let mut edm_stiff = 0.0_f64;
+
+    for j in 0..m {
+        let ev = eig.eigenvalues[j];
+        if ev < -flat_thresh {
+            return false;
+        }
+        let q = eig.eigenvectors.column(j);
+        let proj = g_eq.dot(&q);
+        if ev > flat_thresh {
+            edm_stiff += 0.5 * proj * proj / ev;
+        } else {
+            let w: Vec<f64> = (0..m).map(|r| d[r] * q[r]).collect();
+            let l_v = box_length_along_direction(x, &pos_moving, &eff_boxes, &w);
+            if proj.abs() * l_v > 5e-4 {
+                return false;
+            }
+        }
+    }
+
+    edm_stiff.is_finite() && edm_stiff <= edm_tol
+}
+
+/// Scale-invariant diagonal-EDM stationarity check used when no full Hessian `Metric` is present
+/// (`REV-19` / Q7): requires `0.5 * sum_F g_k^2 / H_kk <= max(1e-6, 4 * EPS * max(|nll|, 1.0))`
+/// and `|g_k| * L_k <= 5e-4` on any exactly flat (`H_kk == 0`) coordinate.
+fn is_stationary_diagonal_edm(
+    model: &Model,
+    free: &[usize],
+    x: &[f64],
+    grad: &[f64],
+    bounds: &[(f64, f64)],
+    nll: f64,
+    diag: &[f64],
+) -> bool {
+    let n = x.len();
+    if !nll.is_finite() || grad.len() != n || bounds.len() != n || free.len() != n {
+        return false;
+    }
+    if grad.iter().any(|g| !g.is_finite()) {
+        return false;
+    }
+    let held = held_at_bound(x, grad, bounds);
+    let edm_tol = scale_invariant_edm_tol(nll);
+    let mut edm_diag = 0.0_f64;
+    for i in 0..n {
+        if held[i] {
+            continue;
+        }
+        let model_idx = free[i];
+        let d = diag.get(model_idx).copied().unwrap_or(f64::NAN);
+        if !d.is_finite() || d < 0.0 {
+            return false;
+        }
+        if d == 0.0 {
+            // `hessian_diag` does not include exotic constraint 2nd derivatives; let Newton `fit` verify.
+            if !model.exotic_constraints.is_empty() {
+                return false;
+            }
+            let (lo_eff, hi_eff) = effective_param_box(model, model_idx, x[i], bounds[i]);
+            if grad[i].abs() * (hi_eff - lo_eff) > 5e-4 {
+                return false;
+            }
+        } else {
+            edm_diag += 0.5 * grad[i] * grad[i] / d;
+        }
+    }
+    edm_diag.is_finite() && edm_diag <= edm_tol
+}
+
 /// Shared covariance, eigendecomposition, and `EXT-16`/`EXT-26` free-block SPD calculation
 /// used by both [`fit_with`] and [`hesse`].
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -1724,28 +1981,41 @@ pub fn minimize_typed(
             h_sub,
         );
         total_evals += out.evaluations;
-        let pg = lbfgs::projected_gradient_norm(&out.x, &out.gradient, &bounds);
-        let edm_est = estimate_edm_from_hessian(h_sub, &out.x, &out.gradient, &bounds);
+        // Scale-invariant EDM + flat-subspace stationarity is NECESSARY for convergence (`REV-19`).
         let ok = out.f.is_finite()
             && out.message.starts_with("CONVERGENCE")
-            && (pg <= 1e-5 || edm_est.is_some_and(|e| (0.0..=1e-6).contains(&e)));
+            && is_stationary_with_hessian(
+                active_model,
+                &free,
+                h_sub,
+                &out.x,
+                &out.gradient,
+                &bounds,
+                out.f,
+            );
 
         let mut cur_x = out.x;
         let mut cur_f = out.f;
         let mut cur_g = out.gradient;
         let mut cur_ok = ok;
 
-        // Step 4 refresh: if preconditioned L-BFGS-B did not converge cleanly (e.g. Hessian
-        // drifted far from global fit or hit the 120-eval cap), refresh the local exact HVP
-        // Hessian at `cur_x` and retry once before considering a full Newton `fit()` fallback.
+        // Step 4 refresh: if preconditioned L-BFGS-B did not satisfy scale-invariant EDM
+        // convergence (e.g. Hessian drifted far from global fit, stopped early on ftol/gtol on a
+        // badly scaled coordinate, or hit the 120-eval cap), refresh the local exact HVP Hessian
+        // at `cur_x` and retry once before considering a full Newton `fit()` fallback.
         if !cur_ok && cur_f.is_finite() {
             let cur_pt = expand(&cur_x);
             if let Some(local_metric) = Metric::from_model(active_model, &cur_pt, fixed) {
                 if let Some(local_h) = local_metric.sub_hessian(&free) {
-                    let local_edm = estimate_edm_from_hessian(&local_h, &cur_x, &cur_g, &bounds);
-                    if out.message.starts_with("CONVERGENCE")
-                        && local_edm.is_some_and(|e| (0.0..=1e-6).contains(&e))
-                    {
+                    if is_stationary_with_hessian(
+                        active_model,
+                        &free,
+                        &local_h,
+                        &cur_x,
+                        &cur_g,
+                        &bounds,
+                        cur_f,
+                    ) {
                         cur_ok = true;
                     } else {
                         let out2 = lbfgs::minimize_preconditioned(
@@ -1757,12 +2027,16 @@ pub fn minimize_typed(
                         );
                         total_evals += out2.evaluations;
                         if out2.f.is_finite() && out2.f <= cur_f {
-                            let pg2 =
-                                lbfgs::projected_gradient_norm(&out2.x, &out2.gradient, &bounds);
-                            let edm2 =
-                                estimate_edm_from_hessian(&local_h, &out2.x, &out2.gradient, &bounds);
                             cur_ok = out2.message.starts_with("CONVERGENCE")
-                                && (pg2 <= 1e-5 || edm2.is_some_and(|e| (0.0..=1e-6).contains(&e)));
+                                && is_stationary_with_hessian(
+                                    active_model,
+                                    &free,
+                                    &local_h,
+                                    &out2.x,
+                                    &out2.gradient,
+                                    &bounds,
+                                    out2.f,
+                                );
                             cur_x = out2.x;
                             cur_f = out2.f;
                             cur_g = out2.gradient;
@@ -1808,25 +2082,51 @@ pub fn minimize_typed(
             }
         };
         let (mut x_cur, mut out) = run_lbfgs(&x0, &lbfgs_scales);
+        let mut active_scales = lbfgs_scales.clone();
         total_evals += out.evaluations;
-        if !out.message.starts_with("CONVERGENCE") && out.f.is_finite() {
-            let diag = crate::krylov::hessian_diag(active_model, &expand(&x_cur));
+
+        let mut g_phys = if active_scales.iter().all(|&s| s == 1.0) {
+            out.gradient.clone()
+        } else {
+            fg(&x_cur).1
+        };
+        let mut diag = if out.f.is_finite() {
+            crate::krylov::hessian_diag(active_model, &expand(&x_cur))
+        } else {
+            Vec::new()
+        };
+        // Scale-invariant diagonal EDM is NECESSARY (never accept on absolute `pg <= 1e-5`, `REV-19`).
+        let mut ok = out.f.is_finite()
+            && out.message.starts_with("CONVERGENCE")
+            && is_stationary_diagonal_edm(
+                active_model,
+                &free,
+                &x_cur,
+                &g_phys,
+                &bounds,
+                out.f,
+                &diag,
+            );
+
+        // If L-BFGS stopped early (whether ABNORMAL/STOP or premature ftol/gtol with high EDM on
+        // a badly scaled coordinate), rescale by local diagonal curvature `1 / sqrt(H_kk)` and retry.
+        if !ok && out.f.is_finite() {
             let curv_scales: Vec<f64> = free
                 .iter()
                 .enumerate()
                 .map(|(k, &idx)| {
-                    let d = diag[idx];
+                    let d = diag.get(idx).copied().unwrap_or(f64::NAN);
                     if d.is_finite() && d > 0.0 {
                         let s = (1.0 / d.sqrt()).clamp(1e-15, 1e15);
                         if (0.05..=20.0).contains(&s) { 1.0 } else { s }
                     } else {
-                        lbfgs_scales[k]
+                        active_scales[k]
                     }
                 })
                 .collect();
             let max_ratio = curv_scales
                 .iter()
-                .zip(&lbfgs_scales)
+                .zip(&active_scales)
                 .map(|(&a, &b)| (a / b).max(b / a))
                 .fold(1.0_f64, f64::max);
             if max_ratio > 10.0 {
@@ -1835,34 +2135,25 @@ pub fn minimize_typed(
                 if out2.f.is_finite() && out2.f <= out.f {
                     x_cur = x2;
                     out = out2;
-                }
-            }
-        }
-        let g_phys = if lbfgs_scales.iter().all(|&s| s == 1.0) {
-            out.gradient
-        } else {
-            fg(&x_cur).1
-        };
-        let pg = lbfgs::projected_gradient_norm(&x_cur, &g_phys, &bounds);
-        let mut ok = out.f.is_finite() && out.message.starts_with("CONVERGENCE") && pg <= 1e-5;
-        if !ok && out.f.is_finite() && out.message.starts_with("CONVERGENCE") {
-            // Diagonal EDM check for stiff high-count models where ftol stops while |g| > 1e-5.
-            let pt_tmp = expand(&x_cur);
-            let diag = crate::krylov::hessian_diag(active_model, &pt_tmp);
-            let held_tmp = held_at_bound(&x_cur, &g_phys, &bounds);
-            let edm_diag: f64 = (0..free.len())
-                .filter(|&i| !held_tmp[i])
-                .map(|i| {
-                    let d = diag[free[i]];
-                    if d.is_finite() && d > 0.0 {
-                        0.5 * g_phys[i] * g_phys[i] / d
+                    active_scales = curv_scales;
+                    g_phys = if active_scales.iter().all(|&s| s == 1.0) {
+                        out.gradient.clone()
                     } else {
-                        f64::INFINITY
-                    }
-                })
-                .sum();
-            if edm_diag.is_finite() && edm_diag <= 1e-6 {
-                ok = true;
+                        fg(&x_cur).1
+                    };
+                    diag = crate::krylov::hessian_diag(active_model, &expand(&x_cur));
+                    ok = out.f.is_finite()
+                        && out.message.starts_with("CONVERGENCE")
+                        && is_stationary_diagonal_edm(
+                            active_model,
+                            &free,
+                            &x_cur,
+                            &g_phys,
+                            &bounds,
+                            out.f,
+                            &diag,
+                        );
+                }
             }
         }
         (x_cur, out.f, g_phys, ok)
@@ -2109,34 +2400,44 @@ pub fn fit_with_typed(
         }
     };
     let (mut x, mut res) = run_lbfgs(&x0, &lbfgs_scales);
-    // If L-BFGS-B stopped abnormally (e.g. an unconstrained parameter started many orders of
-    // magnitude away from its local curvature scale), retry once with exact Gauss-Newton
-    // diagonal curvature preconditioning `s_k = 1 / sqrt(H_diag_k)`.
-    if !res.message.starts_with("CONVERGENCE") && res.f.is_finite() {
+    // If L-BFGS-B stopped abnormally OR stopped early on ftol/gtol while scale-invariant diagonal
+    // EDM is still high (e.g. a badly scaled parameter started many orders of magnitude away from
+    // its local curvature scale, `REV-19`), retry once with exact Gauss-Newton diagonal curvature
+    // preconditioning `s_k = 1 / sqrt(H_diag_k)`.
+    if res.f.is_finite() {
+        let g_phys = if lbfgs_scales.iter().all(|&s| s == 1.0) {
+            res.gradient.clone()
+        } else {
+            fg(&x).1
+        };
         let diag = crate::krylov::hessian_diag(model, &expand(&x));
-        let curv_scales: Vec<f64> = free
-            .iter()
-            .enumerate()
-            .map(|(k, &idx)| {
-                let d = diag[idx];
-                if d.is_finite() && d > 0.0 {
-                    let s = (1.0 / d.sqrt()).clamp(1e-15, 1e15);
-                    if (0.05..=20.0).contains(&s) { 1.0 } else { s }
-                } else {
-                    lbfgs_scales[k]
+        let lbfgs_ok = res.message.starts_with("CONVERGENCE")
+            && is_stationary_diagonal_edm(model, &free, &x, &g_phys, &bounds, res.f, &diag);
+        if !lbfgs_ok {
+            let curv_scales: Vec<f64> = free
+                .iter()
+                .enumerate()
+                .map(|(k, &idx)| {
+                    let d = diag[idx];
+                    if d.is_finite() && d > 0.0 {
+                        let s = (1.0 / d.sqrt()).clamp(1e-15, 1e15);
+                        if (0.05..=20.0).contains(&s) { 1.0 } else { s }
+                    } else {
+                        lbfgs_scales[k]
+                    }
+                })
+                .collect();
+            let max_ratio = curv_scales
+                .iter()
+                .zip(&lbfgs_scales)
+                .map(|(&a, &b)| (a / b).max(b / a))
+                .fold(1.0_f64, f64::max);
+            if max_ratio > 10.0 {
+                let (x2, res2) = run_lbfgs(&x, &curv_scales);
+                if res2.f.is_finite() && res2.f <= res.f {
+                    x = x2;
+                    res = res2;
                 }
-            })
-            .collect();
-        let max_ratio = curv_scales
-            .iter()
-            .zip(&lbfgs_scales)
-            .map(|(&a, &b)| (a / b).max(b / a))
-            .fold(1.0_f64, f64::max);
-        if max_ratio > 10.0 {
-            let (x2, res2) = run_lbfgs(&x, &curv_scales);
-            if res2.f.is_finite() && res2.f <= res.f {
-                x = x2;
-                res = res2;
             }
         }
     }
@@ -2326,8 +2627,9 @@ pub fn fit_with_typed(
             &h,
         );
 
+    let eff_tol = tolerance.max(4.0 * f64::EPSILON * nll.abs().max(1.0));
     let converged =
-        nll.is_finite() && edm.is_finite() && edm >= 0.0 && edm < tolerance && free_is_pd;
+        nll.is_finite() && edm.is_finite() && edm >= 0.0 && edm < eff_tol && free_is_pd;
     let mut message = if converged {
         "converged".to_string()
     } else if !nll.is_finite() {

@@ -400,8 +400,8 @@ pub struct GridShape {
     pub complete: bool,
 }
 
-/// Performance and fallback telemetry for predictor-corrector tangent continuation profile scans
-/// (`Wave 5 §2`).
+/// Performance, fallback, and lower-envelope telemetry for predictor-corrector tangent
+/// continuation profile scans (`Wave 5 §2`, `REV-14`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TangentScanStats {
     /// Total scanned grid points evaluated.
@@ -421,11 +421,22 @@ pub struct TangentScanStats {
     /// Number of single-column `H_{\theta r}` exact HVP tangent refreshes performed between
     /// full Hessian factorizations.
     pub tangent_hvps: usize,
-    /// Mean total NLL+grad evaluations per evaluated grid point
+    /// Mean total NLL+grad evaluations per evaluated grid point during the tangent march
     /// (`(corrector_evals + fallback_evals) / points_evaluated`).
     pub mean_evals_per_point: f64,
     /// Mean NLL+grad evaluations per Newton-converged (non-fallback) grid point.
     pub mean_corrector_evals_per_point: f64,
+    /// Whether post-march lower-envelope hysteresis checks (cold edge & periodic interior probes,
+    /// jump/concavity detection, and bidirectional continuation wavefront propagation) ran on this
+    /// scan (`REV-14`). Always `true` on 1D tangent scans with probes enabled; on 2D tangent
+    /// scans, checks run along the anchor spine, every row, and cross-row 4-neighbors.
+    pub envelope_checked: bool,
+    /// Number of independent cold-start probe fits executed to guard against local-branch
+    /// hysteresis (`REV-14`).
+    pub cold_probes: usize,
+    /// Number of scanned grid slots strictly improved (`> 1e-6` NLL) by cold probes or
+    /// post-march continuation wavefront propagation (`REV-14`).
+    pub envelope_replacements: usize,
 }
 
 impl TangentScanStats {
@@ -437,6 +448,9 @@ impl TangentScanStats {
         self.kink_fallbacks += other.kink_fallbacks;
         self.hessian_refreshes += other.hessian_refreshes;
         self.tangent_hvps += other.tangent_hvps;
+        self.envelope_checked |= other.envelope_checked;
+        self.cold_probes += other.cold_probes;
+        self.envelope_replacements += other.envelope_replacements;
         self.recompute_means();
     }
 
@@ -2458,9 +2472,11 @@ fn dedup_wave_tasks(
     out
 }
 
-/// Execute parallel neighbor-seeded continuation wavefront sweeps (`TOY-11`, `REV-STAT-14`):
-/// every wave evaluates all active `(target, source)` refits across all CPU cores via `rayon`,
-/// merging strictly improved slots and propagating only along cells that improved by `> 1e-6`.
+/// Execute parallel neighbor-seeded continuation wavefront sweeps (`TOY-11`, `REV-STAT-14`,
+/// `REV-14`): every wave evaluates all active `(target, source)` refits across all CPU cores via
+/// `rayon`, merging strictly improved slots and propagating only along cells that improved by
+/// `> 1e-6`. Returns the indices of all slots that received a significant (`> 1e-6` NLL or
+/// convergence recovery) improvement during propagation.
 fn propagate_continuation_waves(
     ctx: &EvalContext<'_>,
     best: &FitResult,
@@ -2469,8 +2485,9 @@ fn propagate_continuation_waves(
     initial_tasks: Vec<(usize, usize)>,
     neighbors_of: impl Fn(usize) -> Vec<usize>,
     max_waves: usize,
-) -> Result<(), String> {
+) -> Result<Vec<usize>, String> {
     let mut wave_tasks = dedup_wave_tasks(initial_tasks, slots, ctx.poi_indices);
+    let mut significantly_improved = vec![false; slots.len()];
     for _wave in 0..max_waves {
         if wave_tasks.is_empty() {
             break;
@@ -2498,6 +2515,7 @@ fn propagate_continuation_waves(
                 let sig = is_significant_slot_improvement(&cand, &slots[dst]);
                 slots[dst] = cand;
                 if sig {
+                    significantly_improved[dst] = true;
                     match improved.iter_mut().find(|(d, _)| *d == dst) {
                         Some(entry) => entry.1 = src,
                         None => improved.push((dst, src)),
@@ -2523,7 +2541,11 @@ fn propagate_continuation_waves(
         }
         wave_tasks = dedup_wave_tasks(next_tasks, slots, ctx.poi_indices);
     }
-    Ok(())
+    Ok(significantly_improved
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, changed)| changed.then_some(idx))
+        .collect())
 }
 
 /// Parallel two-phase 1D continuation scan (`TOY-11`, `REV-STAT-14`):
@@ -2675,7 +2697,7 @@ fn run_grid_1d_continuation(
     }
 
     // Phase 2: parallel wavefront propagation (0 fits when `initial_tasks` is empty).
-    propagate_continuation_waves(
+    let _ = propagate_continuation_waves(
         ctx,
         best,
         slice_coords,
@@ -2923,7 +2945,7 @@ fn run_grid_2d_continuation(
     }
 
     // Phase 2: parallel wavefront propagation across the 2D grid (0 fits on smooth unimodal grids).
-    propagate_continuation_waves(
+    let _ = propagate_continuation_waves(
         ctx,
         best,
         &all_coords,
@@ -3635,7 +3657,7 @@ fn run_1d_tangent_line(
     for (idx, slot) in left_slots.into_iter().chain(right_slots.into_iter()) {
         slots[idx] = Some(slot);
     }
-    let final_slots: Vec<GridSlot> = slots
+    let mut final_slots: Vec<GridSlot> = slots
         .into_iter()
         .enumerate()
         .map(|(i, s)| {
@@ -3646,6 +3668,221 @@ fn run_1d_tangent_line(
     let mut total_stats = anchor_stats;
     total_stats.merge(&left_stats);
     total_stats.merge(&right_stats);
+
+    // Post-march lower-envelope hysteresis verification (`REV-14` / Q5):
+    // 1. Run independent cold probes at both scan edges (from `model.initial`, `best.point`, and
+    //    the constraint-centered point when distinct) AND every 8th interior point.
+    // 2. Run the Phase-2 unconverged / concave-kink / nuisance-jump detectors from
+    //    `run_grid_1d_continuation`.
+    // 3. Propagate strictly deeper minima and branch jumps bidirectionally via
+    //    `propagate_continuation_waves` so the returned curve is the true lower envelope.
+    let any_free = (0..n_all).any(|k| !fixed_mask[k]);
+    if any_free && n > 0 {
+        let mut line_coords: Vec<Vec<f64>> = Vec::with_capacity(n);
+        for &r_val in axis_coords {
+            let mut coord = Vec::with_capacity(ctx.poi_names.len());
+            for name in ctx.poi_names {
+                if name == poi_name {
+                    coord.push(r_val);
+                } else if let Some((_, v)) = extra_fixed.iter().find(|(en, _)| en == name) {
+                    coord.push(*v);
+                } else if let Some(k) = model.names.iter().position(|nm| nm == name) {
+                    coord.push(anchor_pt[k]);
+                } else {
+                    coord.push(0.0);
+                }
+            }
+            line_coords.push(coord);
+        }
+
+        // Build constraint-centered start (catches anchor-shifted `model.initial` hysteresis).
+        let mut center_pt = model.initial.clone();
+        for c in &model.constraints {
+            if !model.is_constraint_ignored(c.index) && !fixed_mask[c.index] {
+                let (lo, hi) = model.bounds[c.index];
+                center_pt[c.index] = model.gobs[c.index].clamp(lo, hi);
+            }
+        }
+        for &k in &model.poisson {
+            if !model.is_constraint_ignored(k) && !fixed_mask[k] {
+                let (lo, hi) = model.bounds[k];
+                center_pt[k] = model.gobs[k].clamp(lo, hi);
+            }
+        }
+        let best_differs_init =
+            nuisance_linf_distance(&best.point, &model.initial, ctx.poi_indices) > 1e-6;
+        let center_is_distinct =
+            nuisance_linf_distance(&center_pt, &model.initial, ctx.poi_indices) > 1e-6
+                && nuisance_linf_distance(&center_pt, &best.point, ctx.poi_indices) > 1e-6;
+
+        let mut probe_jobs: Vec<(usize, Vec<f64>)> = Vec::new();
+        let edge_indices: Vec<usize> = if n == 1 { vec![0] } else { vec![0, n - 1] };
+        for &edge in &edge_indices {
+            probe_jobs.push((edge, model.initial.clone()));
+            if best_differs_init {
+                probe_jobs.push((edge, best.point.clone()));
+            }
+            if center_is_distinct {
+                probe_jobs.push((edge, center_pt.clone()));
+            }
+        }
+        // Every 8th interior point catches interior islands that rejoin before either scan edge.
+        let mut interior = 8usize;
+        while interior + 1 < n {
+            probe_jobs.push((interior, model.initial.clone()));
+            if center_is_distinct {
+                probe_jobs.push((interior, center_pt.clone()));
+            }
+            interior += 8;
+        }
+
+        total_stats.cold_probes += probe_jobs.len();
+
+        let probe_results: Vec<(usize, GridSlot)> = probe_jobs
+            .into_par_iter()
+            .map(|(idx, start_pt)| -> Result<(usize, GridSlot), String> {
+                let mut fx: Vec<(String, f64)> =
+                    Vec::with_capacity(ctx.base_fixed.len() + ctx.poi_names.len());
+                for (name, val) in ctx.base_fixed {
+                    if !ctx.poi_names.iter().any(|pn| pn == name) {
+                        fx.push((name.clone(), *val));
+                    }
+                }
+                for (name, &val) in ctx.poi_names.iter().zip(&line_coords[idx]) {
+                    fx.push((name.clone(), val));
+                }
+                // Truly cold probe (no anchor Hessian preconditioning or anchor tangent shift)
+                let res = fit_minimize(model, &fx, Some(&start_pt), None)?;
+                let conv = res.converged && res.nll.is_finite();
+                Ok((
+                    idx,
+                    GridSlot {
+                        nll: res.nll,
+                        converged: conv,
+                        full_point: res.point,
+                        fit_res: None,
+                    },
+                ))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+
+        let mut replaced_mask = vec![false; n];
+        let mut initial_tasks: Vec<(usize, usize)> = Vec::new();
+        for (idx, cand) in probe_results {
+            if is_better_slot(&cand, &final_slots[idx]) {
+                let sig = is_significant_slot_improvement(&cand, &final_slots[idx]);
+                final_slots[idx] = cand;
+                if sig {
+                    replaced_mask[idx] = true;
+                    if idx > 0 {
+                        initial_tasks.push((idx - 1, idx));
+                    }
+                    if idx + 1 < n {
+                        initial_tasks.push((idx + 1, idx));
+                    }
+                }
+            }
+        }
+
+        if n > 1 {
+            // Phase-2 detector 1: unconverged or non-finite points seeded from neighbors.
+            for (i, slot) in final_slots.iter().enumerate() {
+                if !slot.converged || !slot.nll.is_finite() {
+                    if i > 0 {
+                        initial_tasks.push((i, i - 1));
+                    }
+                    if i + 1 < n {
+                        initial_tasks.push((i, i + 1));
+                    }
+                }
+            }
+
+            // Phase-2 detector 2: genuine non-smooth concave NLL kinks or local spikes.
+            for i in 1..(n - 1) {
+                if final_slots[i - 1].converged
+                    && final_slots[i].converged
+                    && final_slots[i + 1].converged
+                    && final_slots[i - 1].nll.is_finite()
+                    && final_slots[i].nll.is_finite()
+                    && final_slots[i + 1].nll.is_finite()
+                {
+                    let x_lo = axis_coords[i - 1];
+                    let x_mid = axis_coords[i];
+                    let x_hi = axis_coords[i + 1];
+                    let span = x_hi - x_lo;
+                    if span.abs() > 1e-15 {
+                        let t = ((x_mid - x_lo) / span).clamp(0.0, 1.0);
+                        let nll_interp =
+                            (1.0 - t) * final_slots[i - 1].nll + t * final_slots[i + 1].nll;
+                        let excess = final_slots[i].nll - nll_interp;
+                        let local_spike = final_slots[i].nll > final_slots[i - 1].nll + 1e-3
+                            && final_slots[i].nll > final_slots[i + 1].nll + 1e-3;
+                        let step_scale = (final_slots[i].nll - final_slots[i - 1].nll).abs()
+                            + (final_slots[i + 1].nll - final_slots[i].nll).abs();
+                        if local_spike || (excess > 1e-3 && excess > 0.05 * step_scale) {
+                            initial_tasks.push((i, i - 1));
+                            initial_tasks.push((i, i + 1));
+                        }
+                    }
+                }
+            }
+
+            // Phase-2 detector 3: nuisance parameter branch jumps between adjacent converged points.
+            let mut edge_dists: Vec<(usize, f64)> = Vec::with_capacity(n - 1);
+            let mut raw_dists: Vec<f64> = Vec::with_capacity(n - 1);
+            for i in 0..(n - 1) {
+                if final_slots[i].converged
+                    && final_slots[i + 1].converged
+                    && final_slots[i].nll.is_finite()
+                    && final_slots[i + 1].nll.is_finite()
+                {
+                    let d = nuisance_linf_distance(
+                        &final_slots[i].full_point,
+                        &final_slots[i + 1].full_point,
+                        ctx.poi_indices,
+                    );
+                    edge_dists.push((i, d));
+                    raw_dists.push(d);
+                }
+            }
+            let med_d = median_f64(&mut raw_dists);
+            let jump_thresh = (5.0 * med_d).max(0.25);
+            for (i, d) in edge_dists {
+                if d > jump_thresh {
+                    initial_tasks.push((i, i + 1));
+                    initial_tasks.push((i + 1, i));
+                }
+            }
+
+            // Bidirectional parallel wavefront propagation when any probe/jump/kink fired.
+            if !initial_tasks.is_empty() {
+                let wave_improved = propagate_continuation_waves(
+                    ctx,
+                    best,
+                    &line_coords,
+                    &mut final_slots,
+                    initial_tasks,
+                    |u| {
+                        let mut nb = Vec::with_capacity(2);
+                        if u > 0 {
+                            nb.push(u - 1);
+                        }
+                        if u + 1 < n {
+                            nb.push(u + 1);
+                        }
+                        nb
+                    },
+                    n,
+                )?;
+                for idx in wave_improved {
+                    replaced_mask[idx] = true;
+                }
+            }
+        }
+
+        total_stats.envelope_replacements += replaced_mask.iter().filter(|&&b| b).count();
+    }
+    total_stats.envelope_checked = true;
     total_stats.recompute_means();
     Ok((final_slots, total_stats))
 }
@@ -3705,12 +3942,89 @@ fn run_grid_2d_tangent(
     let mut total_stats = TangentScanStats {
         hessian_refreshes: spine_stats.hessian_refreshes,
         tangent_hvps: spine_stats.tangent_hvps,
+        envelope_checked: spine_stats.envelope_checked,
+        cold_probes: spine_stats.cold_probes,
+        envelope_replacements: spine_stats.envelope_replacements,
         ..TangentScanStats::default()
     };
     for (row_slots, row_stats) in rows {
         all_slots.extend(row_slots);
         total_stats.merge(&row_stats);
     }
+
+    // Cross-row 4-neighbor jump/concavity check so a lower branch discovered on one row
+    // propagates smoothly into adjacent rows (`REV-14`).
+    if nx > 1 && ny > 0 {
+        let all_coords: Vec<Vec<f64>> = xs
+            .iter()
+            .flat_map(|&x| ys.iter().map(move |&y| vec![x, y]))
+            .collect();
+        let mut cross_tasks: Vec<(usize, usize)> = Vec::new();
+        let mut edge_dists: Vec<(usize, usize, f64)> = Vec::new();
+        let mut raw_dists: Vec<f64> = Vec::new();
+        for ix in 0..(nx - 1) {
+            for iy in 0..ny {
+                let u = ix * ny + iy;
+                let v = (ix + 1) * ny + iy;
+                if all_slots[u].converged
+                    && all_slots[v].converged
+                    && all_slots[u].nll.is_finite()
+                    && all_slots[v].nll.is_finite()
+                {
+                    let d = nuisance_linf_distance(
+                        &all_slots[u].full_point,
+                        &all_slots[v].full_point,
+                        ctx.poi_indices,
+                    );
+                    edge_dists.push((u, v, d));
+                    raw_dists.push(d);
+                } else if all_slots[u].converged && all_slots[u].nll.is_finite() {
+                    cross_tasks.push((v, u));
+                } else if all_slots[v].converged && all_slots[v].nll.is_finite() {
+                    cross_tasks.push((u, v));
+                }
+            }
+        }
+        let med_d = median_f64(&mut raw_dists);
+        let jump_thresh = (5.0 * med_d).max(0.25);
+        for (u, v, d) in edge_dists {
+            if d > jump_thresh {
+                cross_tasks.push((u, v));
+                cross_tasks.push((v, u));
+            }
+        }
+        if !cross_tasks.is_empty() {
+            let improved = propagate_continuation_waves(
+                ctx,
+                best,
+                &all_coords,
+                &mut all_slots,
+                cross_tasks,
+                |u| {
+                    let ix = u / ny;
+                    let iy = u % ny;
+                    let mut nb = Vec::with_capacity(4);
+                    if ix > 0 {
+                        nb.push((ix - 1) * ny + iy);
+                    }
+                    if ix + 1 < nx {
+                        nb.push((ix + 1) * ny + iy);
+                    }
+                    if iy > 0 {
+                        nb.push(ix * ny + (iy - 1));
+                    }
+                    if iy + 1 < ny {
+                        nb.push(ix * ny + (iy + 1));
+                    }
+                    nb
+                },
+                nx + ny,
+            )?;
+            total_stats.envelope_replacements += improved.len();
+        }
+    }
+
+    total_stats.envelope_checked = true;
     total_stats.recompute_means();
     Ok((all_slots, total_stats))
 }
@@ -3832,13 +4146,15 @@ fn run_grid(
     let evaluated: Vec<Result<PointOutcome, String>> = if use_tangent_1d {
         let (slots, stats) = run_grid_1d_tangent(ctx, best, &slice_coords)?;
         log(&format!(
-            "  tangent continuation: {} pts, mean {:.2} evals/pt ({} corrector, {} fallback, {} kink fallbacks, {} Hessian refreshes)",
+            "  tangent continuation: {} pts, mean {:.2} evals/pt ({} corrector, {} fallback, {} kink fallbacks, {} Hessian refreshes, {} cold probes, {} envelope replacements)",
             stats.points_evaluated,
             stats.mean_evals_per_point,
             stats.corrector_evals,
             stats.fallback_evals,
             stats.kink_fallbacks,
-            stats.hessian_refreshes
+            stats.hessian_refreshes,
+            stats.cold_probes,
+            stats.envelope_replacements
         ));
         tangent_stats = Some(stats);
         slice_coords
@@ -3849,13 +4165,15 @@ fn run_grid(
     } else if use_tangent_2d {
         let (slots, stats) = run_grid_2d_tangent(ctx, best, &axes[0], &axes[1])?;
         log(&format!(
-            "  2D tangent continuation: {} pts, mean {:.2} evals/pt ({} corrector, {} fallback, {} kink fallbacks, {} Hessian refreshes)",
+            "  2D tangent continuation: {} pts, mean {:.2} evals/pt ({} corrector, {} fallback, {} kink fallbacks, {} Hessian refreshes, {} cold probes, {} envelope replacements)",
             stats.points_evaluated,
             stats.mean_evals_per_point,
             stats.corrector_evals,
             stats.fallback_evals,
             stats.kink_fallbacks,
-            stats.hessian_refreshes
+            stats.hessian_refreshes,
+            stats.cold_probes,
+            stats.envelope_replacements
         ));
         tangent_stats = Some(stats);
         slice_coords

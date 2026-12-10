@@ -4,13 +4,28 @@
 //! When scanning tens to hundreds of signal hypotheses (mass grids, coupling points, signal
 //! templates) against a single shared background model, CMS Combine repeats the entire
 //! workspace build, background-only fit, Asimov dataset construction, and Hessian factorization
-//! from scratch for every signal point. Because signal cells vanish identically at $r = 0$
-//! (including their Barlow–Beeston-lite MC-error contribution $r \cdot s_i \cdot \delta_i = 0$),
-//! the background-only optimum $\hat{\theta}_b$, its objective $\mathrm{NLL}_b$, the
-//! background-only Asimov dataset, and the nuisance-block Hessian $H_{\theta\theta}(0, \hat{\theta}_b)$
-//! are mathematically invariant across the entire grid.
+//! from scratch for every signal point. For a **fixed model structure** — specifically counting
+//! cards, shape cards using merged `autoMCStats 0` Barlow–Beeston-lite, and per-point
+//! `signal_lnn_overrides` — signal cells vanish identically at $r = 0$ (including their merged
+//! BB-lite quadrature contribution $r \cdot s_i \cdot \delta_i = 0$), so the background-only
+//! optimum $\hat{\theta}_b$, its objective $\mathrm{NLL}_b$, the background-only Asimov dataset,
+//! and the nuisance-block Hessian $H_{\theta\theta}(0, \hat{\theta}_b)$ are mathematically
+//! invariant across the entire grid (exact to `< 1e-6` relative vs independent cold runs).
 //!
-//! This module computes those shared background quantities **once** in [`SharedBackgroundCache`]
+//! ## Structural Invariance Contract (`REV-10`, `REV-11`)
+//!
+//! Model features whose parameter set or morph definitions depend on the base signal hypothesis
+//! are **not** invariant under signal substitution and fail closed with [`EngineError::Unsupported`]:
+//! - per-process `autoMCStats` (`CellStat`) parameters in bins carrying signal cells
+//!   (`autoMCStats N` with `N > 0` below threshold);
+//! - `autoMCStats` channels with `include-signal = 1` and `threshold > 0` (where signal yields can
+//!   toggle bins between merged BB-lite and per-process stat parameters);
+//! - vertical shape morphing systematics (`Template::morphs`) on signal templates.
+//!
+//! For cards with those features, switch to merged `autoMCStats 0` (plus `signal_lnn_overrides`)
+//! or run each per-mass datacard independently.
+//!
+//! This module computes the shared background quantities **once** in [`SharedBackgroundCache`]
 //! (factoring $H_{\theta\theta}$ via equilibrated Cholesky), then evaluates every signal point in
 //! parallel with `rayon` using:
 //! - in-memory signal overlays (zero card reparsing, zero ROOT I/O),
@@ -19,6 +34,8 @@
 //!   and profiled Fisher curvature $I_r = H_{rr} - H_{r\theta} H_{\theta\theta}^{-1} H_{\theta r}$,
 //! - Hessian-preconditioned, tangent-warm-started profile fits reusing the cached background
 //!   [`Metric`],
+//! - bimodal-safe global S+B minimization (checking both the KKT-stationary $r = 0$ seed and an
+//!   independent S+B fit from `model.initial` to prevent local-basin trapping, `REV-09`),
 //! - exact analytical Asimov-minimum short-circuiting whenever Gibbs' inequality guarantees
 //!   $(r = \mu_0, \hat{\theta})$ is the strict global minimum, and
 //! - shared unconstrained data fits across limits, $(\hat{r}, \sigma_r)$, and discovery
@@ -576,9 +593,19 @@ fn minimize_global_with_bordered_hessian(
             h_full,
         );
         *evals += out.evaluations;
-        let pg = lbfgs::projected_gradient_norm(&out.x, &out.gradient, &bounds);
         let pt = expand(&out.x);
-        if out.f.is_finite() && out.message.starts_with("CONVERGENCE") && pg <= 1e-6 {
+        if out.f.is_finite()
+            && out.message.starts_with("CONVERGENCE")
+            && crate::fit::is_stationary_with_hessian(
+                model,
+                free_all,
+                h_full,
+                &out.x,
+                &out.gradient,
+                &bounds,
+                out.f,
+            )
+        {
             let at_bound = compute_bound_held_indices(model, &pt);
             return Ok((pt, out.f, at_bound));
         }
@@ -738,6 +765,7 @@ pub struct SharedBackgroundCache {
     // Observed background-only (r = 0) cache (None when blind or not bg_invariant)
     theta_b_obs: Option<Vec<f64>>,
     nll_b_obs: Option<f64>,
+    bg_obs_diagnostic: Option<String>,
     metric_b_obs: Option<Arc<Metric>>,
     chol_b_obs: Option<CachedCholesky>,
 
@@ -784,6 +812,7 @@ impl SharedBackgroundCache {
         let mut shared_bg_fits = 0usize;
         let mut theta_b_obs = None;
         let mut nll_b_obs = None;
+        let mut bg_obs_diagnostic = None;
         let mut metric_b_obs = None;
         let mut chol_b_obs = None;
 
@@ -798,6 +827,14 @@ impl SharedBackgroundCache {
         if need_obs_bg && bg_invariant {
             let b_fit = fit_typed(&work_base, &fixed_r0, None, &crate::quiet)?;
             let (b_point, b_nll) = if b_fit.nll.is_finite() {
+                if !b_fit.converged {
+                    bg_obs_diagnostic = Some(format!(
+                        "shared background-only fit at {} = 0 did not converge ({}; EDM = {})",
+                        poi_name,
+                        b_fit.message,
+                        g(b_fit.edm, 4)
+                    ));
+                }
                 (b_fit.point, b_fit.nll)
             } else {
                 let fallback = minimize_typed(&work_base, &fixed_r0, None, None)?;
@@ -808,6 +845,12 @@ impl SharedBackgroundCache {
                             "background-only fit at {} = 0 produced non-finite NLL",
                             poi_name
                         ),
+                    ));
+                }
+                if !fallback.converged {
+                    bg_obs_diagnostic = Some(format!(
+                        "shared background-only fallback fit at {} = 0 did not converge",
+                        poi_name
                     ));
                 }
                 (fallback.point, fallback.nll)
@@ -898,6 +941,7 @@ impl SharedBackgroundCache {
             shared_bg_fit_ms,
             theta_b_obs,
             nll_b_obs,
+            bg_obs_diagnostic,
             metric_b_obs,
             chol_b_obs,
             asimov_postfit_data,
@@ -938,6 +982,12 @@ impl SharedBackgroundCache {
     /// Cached observed background-only minimum $\mathrm{NLL}(0, \hat{\theta}_b)$.
     pub fn nll_b_obs(&self) -> Option<f64> {
         self.nll_b_obs
+    }
+
+    /// Optional diagnostic recorded if the shared background-only fit at $r = 0$ did not converge
+    /// cleanly (`REV-50`).
+    pub fn bg_obs_diagnostic(&self) -> Option<&str> {
+        self.bg_obs_diagnostic.as_deref()
     }
 
     /// Cached post-fit background-only Asimov minimum $\mathrm{NLL}_A(0, \hat{\theta}_b)$.
@@ -1452,8 +1502,92 @@ fn apply_resolved_signal_point(
 // Options & Bounds Validation Helpers
 // ============================================================================
 
+/// Verify that `base_model` satisfies the shared-background structural invariance contract
+/// (`REV-10`): no per-process `autoMCStats` (`CellStat`) parameters in bins carrying signal cells
+/// and no vertical shape morphing systematics (`Template::morphs`) on signal templates.
+fn validate_signal_grid_structural_invariance(base_model: &Model) -> EngineResult<()> {
+    let n_bins = base_model.bins.len();
+    let mut sig_bins = vec![false; n_bins];
+    for (c, &is_sig) in base_model.is_signal.iter().enumerate() {
+        if is_sig {
+            let b = base_model.cell_bin[c];
+            if b < n_bins {
+                sig_bins[b] = true;
+            }
+        }
+    }
+
+    // 1. Per-process `autoMCStats` (`CellStat`) in any bin carrying a signal cell.
+    // Checking the bin (not only `is_signal[cs.cell]`) also catches base cards whose signal is
+    // empty in a below-threshold bin (`mcs1e9` empty-base-signal bins) while another point in the
+    // grid populates that bin and would need its own per-process signal stat parameter.
+    let mut bad_cell_stats: Vec<String> = Vec::new();
+    let mut bad_cell_stat_count = 0usize;
+    for cs in &base_model.cell_stats {
+        let in_sig_cell = base_model.is_signal.get(cs.cell).copied().unwrap_or(false);
+        let in_sig_bin = base_model
+            .cell_bin
+            .get(cs.cell)
+            .and_then(|&b| sig_bins.get(b).copied())
+            .unwrap_or(false);
+        if in_sig_cell || in_sig_bin {
+            bad_cell_stat_count += 1;
+            if bad_cell_stats.len() < 4 {
+                let pname = base_model
+                    .names
+                    .get(cs.param)
+                    .cloned()
+                    .unwrap_or_else(|| format!("param#{}", cs.param));
+                bad_cell_stats.push(pname);
+            }
+        }
+    }
+    if bad_cell_stat_count > 0 {
+        return Err(EngineError::unsupported(
+            "signal_grid_per_process_mc_stats",
+            format!(
+                "signal-grid does not support base models with per-process signal autoMCStats (CellStat) parameters in signal bins (found {bad_cell_stat_count}, e.g. {}); per-process Gaussian/Poisson stat kinds and counts depend on the base signal hypothesis. Switch to merged `autoMCStats 0` (BB-lite) or run each per-signal datacard independently.",
+                bad_cell_stats.join(", ")
+            ),
+        ));
+    }
+
+    // 2. Vertical shape morphing systematics on signal templates.
+    let mut sig_morph_names: Vec<String> = Vec::new();
+    for t in &base_model.templates {
+        if t.morphs.is_empty() {
+            continue;
+        }
+        let touches_signal = t
+            .cells
+            .iter()
+            .any(|&c| base_model.is_signal.get(c).copied().unwrap_or(false));
+        if touches_signal {
+            for m in &t.morphs {
+                if !sig_morph_names.contains(&m.name) {
+                    sig_morph_names.push(m.name.clone());
+                }
+            }
+        }
+    }
+    if !sig_morph_names.is_empty() {
+        let preview: Vec<&str> = sig_morph_names.iter().take(6).map(String::as_str).collect();
+        let suffix = if sig_morph_names.len() > 6 { ", ..." } else { "" };
+        return Err(EngineError::unsupported(
+            "signal_grid_signal_shape_morphs",
+            format!(
+                "signal-grid does not support signal shape systematics (vertical morphs on signal templates: {}{suffix}); per-point overlays cannot vary signal shape morphs independently of the base card. Use merged `autoMCStats 0` with `signal_lnn_overrides` or run each per-signal datacard independently.",
+                preview.join(", ")
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
 fn validate_options_and_model(base_model: &Model, opts: &SignalGridOptions) -> EngineResult<()> {
     base_model.validate_likelihood_typed()?;
+    validate_signal_grid_structural_invariance(base_model)?;
     if let Some(lo) = opts.r_min {
         if !lo.is_finite() {
             return Err(EngineError::invalid_argument(
@@ -1693,6 +1827,7 @@ struct WarmProfile<'a> {
     solutions: Vec<(f64, Vec<f64>)>,
     memo: Vec<(f64, f64)>,
     evals: usize,
+    diagnostics: Vec<String>,
 }
 
 impl<'a> WarmProfile<'a> {
@@ -1725,6 +1860,7 @@ impl<'a> WarmProfile<'a> {
             solutions: vec![(best_r, best_point)],
             memo: vec![(best_r, min_nll)],
             evals: initial_evals,
+            diagnostics: Vec::new(),
         }
     }
 
@@ -1800,12 +1936,92 @@ impl<'a> WarmProfile<'a> {
         let mut best_point;
         let mut best_nll;
         let mut best_at_bound;
+        let mut prof_diagnostics: Vec<String> = Vec::new();
+        let mut ran_initial_sb = false;
 
         if bg_is_kkt_stationary {
             if let Some((theta_b, nll_b)) = bg_seed {
-                best_point = theta_b.to_vec();
-                best_nll = nll_b;
-                best_at_bound = compute_bound_held_indices(model, &best_point);
+                // REV-09: Never treat first-order KKT stationarity at (r = 0, theta_b) as global
+                // optimality on potentially bimodal profiles! Keep (0, theta_b, NLL_b) as one
+                // candidate, ALWAYS run an S+B fit starting from `model.initial` (unbiased by
+                // the r = 0 basin's Hessian, as `ProfileCache::new_with_hint_typed` does), and
+                // retain whichever point has the strictly lower finite NLL.
+                ran_initial_sb = true;
+                let cand_a_pt = theta_b.to_vec();
+                let cand_a_nll = nll_b;
+                let cand_a_ab = compute_bound_held_indices(model, &cand_a_pt);
+
+                match minimize_typed(model, &[], None, None) {
+                    Ok(sb) if sb.nll.is_finite() => {
+                        evals += sb.evaluations;
+                        let mut sb_pt = sb.point;
+                        let mut sb_nll = sb.nll;
+                        let mut sb_ab = sb.at_bound;
+                        polish_global_minimum(
+                            model,
+                            &mut sb_pt,
+                            &mut sb_nll,
+                            &mut sb_ab,
+                            &mut evals,
+                        );
+
+                        if cand_a_nll.is_finite() && (sb_nll - cand_a_nll).abs() > 1e-6 {
+                            if sb_nll < cand_a_nll {
+                                prof_diagnostics.push(format!(
+                                    "bimodal profile: S+B fit from initial ({} = {}, NLL = {}) beat KKT-stationary r = 0 minimum (NLL = {}, dNLL = {})",
+                                    poi_name,
+                                    g(sb_pt[poi_idx], 6),
+                                    g(sb_nll, 8),
+                                    g(cand_a_nll, 8),
+                                    g(cand_a_nll - sb_nll, 6)
+                                ));
+                            } else {
+                                prof_diagnostics.push(format!(
+                                    "bimodal profile: KKT-stationary r = 0 minimum (NLL = {}) beat S+B fit from initial ({} = {}, NLL = {}, dNLL = {})",
+                                    g(cand_a_nll, 8),
+                                    poi_name,
+                                    g(sb_pt[poi_idx], 6),
+                                    g(sb_nll, 8),
+                                    g(sb_nll - cand_a_nll, 6)
+                                ));
+                            }
+                        }
+
+                        if !cand_a_nll.is_finite() || sb_nll < cand_a_nll {
+                            best_point = sb_pt;
+                            best_nll = sb_nll;
+                            best_at_bound = sb_ab;
+                        } else {
+                            best_point = cand_a_pt;
+                            best_nll = cand_a_nll;
+                            best_at_bound = cand_a_ab;
+                        }
+                    }
+                    Ok(sb) => {
+                        evals += sb.evaluations;
+                        if cand_a_nll.is_finite() {
+                            best_point = cand_a_pt;
+                            best_nll = cand_a_nll;
+                            best_at_bound = cand_a_ab;
+                        } else {
+                            let (pt, nll_v, ab) = minimize_global_with_bordered_hessian(
+                                model,
+                                None,
+                                bordered_h.as_ref(),
+                                &mut evals,
+                            )?;
+                            best_point = pt;
+                            best_nll = nll_v;
+                            best_at_bound = ab;
+                        }
+                    }
+                    Err(_) if cand_a_nll.is_finite() => {
+                        best_point = cand_a_pt;
+                        best_nll = cand_a_nll;
+                        best_at_bound = cand_a_ab;
+                    }
+                    Err(e) => return Err(e),
+                }
             } else {
                 let (pt, nll_v, ab) =
                     minimize_global_with_bordered_hessian(model, None, bordered_h.as_ref(), &mut evals)?;
@@ -1849,7 +2065,10 @@ impl<'a> WarmProfile<'a> {
             } else {
                 None
             }
-        } else if best_point[poi_idx] <= lo + 1e-6 && hi > lo + 1e-3 {
+        } else if best_point[poi_idx] <= lo + 1e-6
+            && hi > lo + 1e-3
+            && (!ran_initial_sb || model.initial[poi_idx] <= lo + 1e-6)
+        {
             let r_probe = match info_r {
                 Some(ir) if ir > 1e-12 => (1.0 / ir.sqrt()).clamp(lo + 1e-3, hi.min(100.0)),
                 _ => 1.0_f64.clamp(lo, hi),
@@ -1914,6 +2133,7 @@ impl<'a> WarmProfile<'a> {
             solutions,
             memo,
             evals,
+            diagnostics: prof_diagnostics,
         })
     }
 
@@ -2133,27 +2353,78 @@ fn minimize_fixed_poi_warm(
 
 /// Compute exact Hesse uncertainty $\sigma_{\hat{r}}$ on the primary POI at `best_point`,
 /// using a single matrix-free PCG solve (`krylov::poi_covariance_matrix_free`) whenever possible.
+///
+/// `REV-50`: returns `(None, opt_diag)` whenever $\hat{r}$ sits on an active/finite bound or when
+/// the profiled POI Fisher information $I_r$ is singular/flat (never `Some(0.0)`!).
 fn compute_poi_error(
     model: &Model,
     best_point: &[f64],
     at_bound: &[usize],
     poi_idx: usize,
-) -> Option<f64> {
-    if at_bound.contains(&poi_idx) {
-        return Some(0.0);
+    info_r_hint: Option<f64>,
+) -> (Option<f64>, Option<String>) {
+    let (lo, hi) = model.bounds[poi_idx];
+    let r_val = best_point[poi_idx];
+    let tol = 1e-8 * r_val.abs().max(1.0);
+    let sitting_on_bound = at_bound.contains(&poi_idx)
+        || (lo.is_finite() && r_val <= lo + tol)
+        || (hi.is_finite() && r_val >= hi - tol);
+    if sitting_on_bound {
+        // Distinguish a genuine bound-held optimum from a flat/non-identifiable POI resting at the bound
+        let (_, grad) = model.nll_and_grad(best_point);
+        let g_r = grad.get(poi_idx).copied().unwrap_or(f64::NAN);
+        let flat_at_bound = g_r.is_finite()
+            && g_r.abs() <= 1e-6
+            && info_r_hint.is_none_or(|ir| !ir.is_finite() || ir <= 1e-12);
+        let diag = if flat_at_bound {
+            // Confirm via dense Hesse (with POI free) whether profiled I_r is truly singular
+            let mut free_poi_model = model.clone();
+            free_poi_model.bounds[poi_idx] = (f64::NEG_INFINITY, f64::INFINITY);
+            let singular = match hesse_typed(&free_poi_model, best_point, &[]) {
+                Ok(cov) => {
+                    !cov.positive_definite
+                        || cov
+                            .names
+                            .iter()
+                            .position(|n| n == &model.poi)
+                            .and_then(|pos| cov.errors.get(pos).copied())
+                            .is_none_or(|e| !e.is_finite() || e <= 0.0)
+                }
+                Err(_) => true,
+            };
+            singular.then(|| {
+                format!(
+                    "singular profiled POI information I_r on '{}' (flat or non-identifiable POI at bound); r_err unavailable",
+                    model.poi
+                )
+            })
+        } else {
+            None
+        };
+        return (None, diag);
     }
+
     let any_free_nuis = (0..model.names.len())
         .any(|k| k != poi_idx && !model.constant.contains(&k) && !at_bound.contains(&k));
     if !any_free_nuis {
         let (_, _, hv_opt) = eval_poi_hvp(model, best_point, poi_idx);
-        let h_rr = hv_opt.and_then(|hv| hv.get(poi_idx).copied())?;
-        if h_rr.is_finite() && h_rr > 0.0 {
-            return Some((1.0 / h_rr).sqrt());
+        if let Some(h_rr) = hv_opt.and_then(|hv| hv.get(poi_idx).copied()) {
+            if h_rr.is_finite() && h_rr > 1e-12 {
+                return (Some((1.0 / h_rr).sqrt()), None);
+            }
         }
-        return None;
+        return (
+            None,
+            Some(format!(
+                "singular profiled POI information I_r on '{}'; r_err unavailable",
+                model.poi
+            )),
+        );
     }
 
-    if model.exotic_constraints.is_empty() {
+    // Check matrix-free PCG covariance when free Hessian is non-singular and no exotic constraints
+    let info_looks_singular = info_r_hint.is_some_and(|ir| !ir.is_finite() || ir <= 1e-12);
+    if model.exotic_constraints.is_empty() && !info_looks_singular {
         let mut fixed: Vec<usize> = model.constant.clone();
         for &idx in at_bound {
             if !fixed.contains(&idx) {
@@ -2162,17 +2433,41 @@ fn compute_poi_error(
         }
         if let Ok(cov) = poi_covariance_matrix_free(model, best_point, &fixed, &[poi_idx], 1e-10) {
             let var = cov[(0, 0)];
-            if var.is_finite() && var >= 0.0 {
-                return Some(var.sqrt());
+            if var.is_finite() && var > 0.0 {
+                return (Some(var.sqrt()), None);
             }
         }
     }
 
-    // Fallback to dense Hesse when exotic constraints are present or PCG did not converge
-    let cov = hesse_typed(model, best_point, &[]).ok()?;
-    let pos = cov.names.iter().position(|n| n == &model.poi)?;
-    let err = cov.errors.get(pos).copied()?;
-    err.is_finite().then_some(err)
+    // Fallback to dense Hesse (verifies strict positive definiteness via `check_spd_and_invert_free`)
+    match hesse_typed(model, best_point, &[]) {
+        Ok(cov) if cov.positive_definite => {
+            if let Some(err) = cov
+                .names
+                .iter()
+                .position(|n| n == &model.poi)
+                .and_then(|pos| cov.errors.get(pos).copied())
+            {
+                if err.is_finite() && err > 0.0 {
+                    return (Some(err), None);
+                }
+            }
+            (
+                None,
+                Some(format!(
+                    "singular profiled POI information I_r on '{}'; r_err unavailable",
+                    model.poi
+                )),
+            )
+        }
+        _ => (
+            None,
+            Some(format!(
+                "singular profiled POI information I_r on '{}' (Hessian not positive definite); r_err unavailable",
+                model.poi
+            )),
+        ),
+    }
 }
 
 // ============================================================================
@@ -2801,6 +3096,13 @@ fn evaluate_single_point(
     let mut diagnostics: Vec<String> = Vec::new();
     let mut all_ok = true;
 
+    // REV-50: propagate non-converged shared background-only fit into every point's diagnostic
+    if !opts.blind {
+        if let Some(ref bg_diag) = cache.bg_obs_diagnostic {
+            diagnostics.push(bg_diag.clone());
+        }
+    }
+
     // Resolve per-point B-only seed if model was NOT bg_invariant
     let local_bg_obs: Option<(Vec<f64>, f64, DataOverlay, bool, bool)> =
         if !opts.blind && !cache.bg_invariant {
@@ -3130,14 +3432,20 @@ fn evaluate_single_point(
                         None,
                     ) {
                         Ok(mut pd) => {
+                            diagnostics.extend(std::mem::take(&mut pd.diagnostics));
                             if pd.best_r.is_finite() {
                                 r_hat = Some(pd.best_r);
-                                r_err = compute_poi_error(
+                                let (err_opt, err_diag) = compute_poi_error(
                                     &data_model,
                                     &pd.best_point,
                                     &pd.best_at_bound,
                                     poi_idx,
+                                    pd.info_r,
                                 );
+                                r_err = err_opt;
+                                if let Some(d) = err_diag {
+                                    diagnostics.push(d);
+                                }
                             }
                             if let Some(pa) = pa_bkg.as_mut() {
                                 match compute_observed_limit_warm(
@@ -3273,14 +3581,20 @@ fn evaluate_single_point(
                         hint,
                     ) {
                         Ok(mut prof) => {
+                            diagnostics.extend(std::mem::take(&mut prof.diagnostics));
                             if r_hat.is_none() && prof.best_r.is_finite() {
                                 r_hat = Some(prof.best_r);
-                                r_err = compute_poi_error(
+                                let (err_opt, err_diag) = compute_poi_error(
                                     &sig_work,
                                     &prof.best_point,
                                     &prof.best_at_bound,
                                     poi_idx,
+                                    prof.info_r,
                                 );
+                                r_err = err_opt;
+                                if let Some(d) = err_diag {
+                                    diagnostics.push(d);
+                                }
                             }
                             let null_nll = if mu0 == 0.0 {
                                 bg_obs_seed
@@ -3482,7 +3796,7 @@ fn evaluate_single_point(
 
     // If unblinded and neither limits nor significance produced r_hat yet, compute global fit once
     if !opts.blind && r_hat.is_none() && !opts.compute_limits && !opts.compute_significance {
-        if let Ok(prof) = WarmProfile::solve_global_warm(
+        if let Ok(mut prof) = WarmProfile::solve_global_warm(
             &point_model,
             bg_obs_seed,
             metric_obs,
@@ -3491,14 +3805,20 @@ fn evaluate_single_point(
             None,
         ) {
             eval_count += prof.evals;
+            diagnostics.extend(std::mem::take(&mut prof.diagnostics));
             if prof.best_r.is_finite() {
                 r_hat = Some(prof.best_r);
-                r_err = compute_poi_error(
+                let (err_opt, err_diag) = compute_poi_error(
                     &point_model,
                     &prof.best_point,
                     &prof.best_at_bound,
                     poi_idx,
+                    prof.info_r,
                 );
+                r_err = err_opt;
+                if let Some(d) = err_diag {
+                    diagnostics.push(d);
+                }
             }
         }
     }
@@ -3684,9 +4004,318 @@ pub fn load_signal_grid_json(path: impl AsRef<Path>) -> EngineResult<Vec<SignalP
     parse_signal_grid_json(&text)
 }
 
-/// Extract a [`SignalPointSpec`] from a per-point [`Model`] sharing the same cell layout as
-/// `base_model` (capturing signal yields at nominal, relative MC errors, and any signal `lnN`
-/// differences).
+/// Compute the pre-scale per-cell rate (before any `rateParam`, `lnN`, or `YieldScale`
+/// multipliers) for every cell in `model`:
+/// - plain counting cell -> `model.rate[c]`,
+/// - template cell `c` at bin `b` -> `model.rate[c] * (h0[b] / denom)` where `denom` is
+///   `sum(h0)` for `TemplateMode::Density` and `t.integral` for `Events`/`Unnormalized`.
+fn prescale_cell_rates(model: &Model) -> Vec<f64> {
+    let mut out = model.rate.clone();
+    for t in &model.templates {
+        let denom = if t.mode == TemplateMode::Density {
+            t.h0.iter()
+                .map(|&v| if v.is_finite() && v > 0.0 { v } else { 0.0 })
+                .sum::<f64>()
+        } else {
+            t.integral
+        };
+        for (b, &c) in t.cells.iter().enumerate() {
+            if c < out.len() && b < t.h0.len() {
+                let h0_b = if t.h0[b].is_finite() && t.h0[b] > 0.0 {
+                    t.h0[b]
+                } else {
+                    0.0
+                };
+                out[c] = if denom > 0.0 {
+                    model.rate[c] * (h0_b / denom)
+                } else {
+                    0.0
+                };
+            }
+        }
+    }
+    out
+}
+
+/// Simple wildcard matcher matching Combine's `autoMCStats` channel patterns (`*`, `?`).
+fn glob_match_channel(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let s: Vec<char> = name.chars().collect();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let (mut star_pi, mut star_si) = (None, 0usize);
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_si = si;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_si += 1;
+            si = star_si;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn f64_close(a: f64, b: f64, rtol: f64, atol: f64) -> bool {
+    if a == b {
+        return true;
+    }
+    if !(a.is_finite() && b.is_finite()) {
+        return false;
+    }
+    let diff = (a - b).abs();
+    let scale = a.abs().max(b.abs());
+    diff <= atol || diff <= rtol * scale
+}
+
+/// Strictly validate that `point_model` shares the exact background model, observations,
+/// MC-stat structure, and non-signal parameter definitions of `base_model` (`REV-10`, `REV-11`).
+fn validate_base_point_consistency(
+    label: &str,
+    base_model: &Model,
+    point_model: &Model,
+) -> EngineResult<()> {
+    validate_signal_grid_structural_invariance(base_model)?;
+    validate_signal_grid_structural_invariance(point_model)?;
+
+    if base_model.poi != point_model.poi {
+        return Err(EngineError::invalid_argument(
+            "signal_grid",
+            format!(
+                "point '{label}': primary POI '{}' does not match base model '{}'",
+                point_model.poi, base_model.poi
+            ),
+        ));
+    }
+    if base_model.bins != point_model.bins {
+        return Err(EngineError::invalid_argument(
+            "signal_grid",
+            format!(
+                "point '{label}': bin layout ({} bins) does not match base model ({} bins)",
+                point_model.bins.len(),
+                base_model.bins.len()
+            ),
+        ));
+    }
+    if base_model.channel_mask != point_model.channel_mask {
+        return Err(EngineError::invalid_argument(
+            "signal_grid",
+            format!("point '{label}': channel_mask differs from base model"),
+        ));
+    }
+    for (j, (&bo, &po)) in base_model.n_obs.iter().zip(&point_model.n_obs).enumerate() {
+        if !f64_close(bo, po, 1e-12, 1e-12) {
+            return Err(EngineError::invalid_argument(
+                "signal_grid",
+                format!(
+                    "point '{label}': observation in bin '{}' ({}) differs from base model ({})",
+                    base_model.bins[j],
+                    g(po, 8),
+                    g(bo, 8)
+                ),
+            ));
+        }
+    }
+    if base_model.cells != point_model.cells || base_model.is_signal != point_model.is_signal {
+        return Err(EngineError::invalid_argument(
+            "signal_grid",
+            format!("point '{label}': cell/process layout differs from base model"),
+        ));
+    }
+    if base_model.bb != point_model.bb || base_model.mc_stat_model != point_model.mc_stat_model {
+        return Err(EngineError::unsupported(
+            "signal_grid_mc_stat_mismatch",
+            format!(
+                "point '{label}': Barlow-Beeston-lite bin activation or MC-stat model differs from base model"
+            ),
+        ));
+    }
+    if base_model.cell_stats.len() != point_model.cell_stats.len() {
+        return Err(EngineError::unsupported(
+            "signal_grid_mc_stat_mismatch",
+            format!(
+                "point '{label}': per-process CellStat count ({}) differs from base model ({})",
+                point_model.cell_stats.len(),
+                base_model.cell_stats.len()
+            ),
+        ));
+    }
+
+    // Check for any point-only `lnN` systematics (especially touching signal cells, REV-11)
+    for (pt_idx, pt_lnn) in point_model.lnn_names.iter().enumerate() {
+        if !base_model.lnn_names.iter().any(|n| n == pt_lnn) {
+            let touches_sig = point_model.lnn[pt_idx]
+                .cells
+                .iter()
+                .any(|&c| point_model.is_signal.get(c as usize).copied().unwrap_or(false));
+            let kind = if touches_sig {
+                "signal-affecting lnN systematic"
+            } else {
+                "background lnN systematic"
+            };
+            return Err(EngineError::invalid_argument(
+                "signal_grid",
+                format!(
+                    "point '{label}': introduces {kind} '{pt_lnn}' absent from base model; declare it in the base card (or run independent per-card fits)"
+                ),
+            ));
+        }
+    }
+
+    // Check full parameter list compatibility: no extra parameters in point, and no missing
+    // non-signal parameters (e.g. background lnN, rateParam, prop_* MC stat, formula/exotic params).
+    for pt_name in &point_model.names {
+        if !base_model.names.iter().any(|n| n == pt_name) {
+            return Err(EngineError::invalid_argument(
+                "signal_grid",
+                format!(
+                    "point '{label}': introduces parameter '{pt_name}' absent from base model"
+                ),
+            ));
+        }
+    }
+    for (b_idx, base_name) in base_model.names.iter().enumerate() {
+        if !point_model.names.iter().any(|n| n == base_name) {
+            // A base-only signal-only lnN systematic is representable via `(1.0, 1.0)` override;
+            // any other missing parameter (background lnN, rateParam, stat param, POI) is an error.
+            let is_sig_only_lnn = b_idx < base_model.n_lnn
+                && base_model.lnn[b_idx]
+                    .cells
+                    .iter()
+                    .all(|&c| base_model.is_signal.get(c as usize).copied().unwrap_or(false));
+            if !is_sig_only_lnn {
+                return Err(EngineError::invalid_argument(
+                    "signal_grid",
+                    format!(
+                        "point '{label}': missing non-signal parameter '{base_name}' present in base model"
+                    ),
+                ));
+            }
+        }
+    }
+
+    // Validate background pre-scale rates and relative MC errors
+    let base_prescale = prescale_cell_rates(base_model);
+    let pt_prescale = prescale_cell_rates(point_model);
+    for (c, &is_sig) in base_model.is_signal.iter().enumerate() {
+        if is_sig {
+            continue;
+        }
+        if !f64_close(base_prescale[c], pt_prescale[c], 1e-9, 1e-12) {
+            return Err(EngineError::invalid_argument(
+                "signal_grid",
+                format!(
+                    "point '{label}': background rate for cell {:?} ({}) differs from base model ({})",
+                    base_model.cells[c],
+                    g(pt_prescale[c], 8),
+                    g(base_prescale[c], 8)
+                ),
+            ));
+        }
+        let base_err = base_model.rel_err[c] * base_model.rate[c];
+        let pt_err = point_model.rel_err[c] * point_model.rate[c];
+        if !f64_close(base_err, pt_err, 1e-9, 1e-12) {
+            return Err(EngineError::invalid_argument(
+                "signal_grid",
+                format!(
+                    "point '{label}': background MC uncertainty for cell {:?} ({}) differs from base model ({})",
+                    base_model.cells[c],
+                    g(pt_err, 8),
+                    g(base_err, 8)
+                ),
+            ));
+        }
+    }
+
+    // Validate background `lnN` kappas on every shared lnN systematic
+    for (base_idx, syst_name) in base_model.lnn_names.iter().enumerate() {
+        let base_col = &base_model.lnn[base_idx];
+        let pt_col_opt = point_model
+            .lnn_names
+            .iter()
+            .position(|n| n == syst_name)
+            .map(|i| &point_model.lnn[i]);
+        for (c, &is_sig) in base_model.is_signal.iter().enumerate() {
+            if is_sig {
+                continue;
+            }
+            let b_pair = base_col
+                .cells
+                .binary_search(&(c as u32))
+                .ok()
+                .map(|p| (base_col.log_lo[p], base_col.log_hi[p]));
+            let p_pair = pt_col_opt.and_then(|col| {
+                col.cells
+                    .binary_search(&(c as u32))
+                    .ok()
+                    .map(|p| (col.log_lo[p], col.log_hi[p]))
+            });
+            let matches_pair = match (b_pair, p_pair) {
+                (None, None) => true,
+                (Some((bl, bh)), Some((pl, ph))) => {
+                    f64_close(bl, pl, 1e-9, 1e-12) && f64_close(bh, ph, 1e-9, 1e-12)
+                }
+                _ => false,
+            };
+            if !matches_pair {
+                return Err(EngineError::invalid_argument(
+                    "signal_grid",
+                    format!(
+                        "point '{label}': background lnN systematic '{syst_name}' on cell {:?} differs from base model",
+                        base_model.cells[c]
+                    ),
+                ));
+            }
+        }
+    }
+
+    // Validate `rateParam` assignments and parameter initial/bounds (for both background and signal)
+    if base_model.rp_names != point_model.rp_names
+        || base_model.cell_rate_params != point_model.cell_rate_params
+    {
+        return Err(EngineError::invalid_argument(
+            "signal_grid",
+            format!("point '{label}': rateParam definitions or cell assignments differ from base model"),
+        ));
+    }
+    for rp_name in &base_model.rp_names {
+        let Some(bi) = base_model.names.iter().position(|n| n == rp_name) else {
+            continue;
+        };
+        let Some(pi) = point_model.names.iter().position(|n| n == rp_name) else {
+            return Err(EngineError::invalid_argument(
+                "signal_grid",
+                format!("point '{label}': missing rateParam '{rp_name}'"),
+            ));
+        };
+        if !f64_close(base_model.initial[bi], point_model.initial[pi], 1e-12, 1e-12)
+            || !f64_close(base_model.bounds[bi].0, point_model.bounds[pi].0, 1e-12, 1e-12)
+            || !f64_close(base_model.bounds[bi].1, point_model.bounds[pi].1, 1e-12, 1e-12)
+        {
+            return Err(EngineError::invalid_argument(
+                "signal_grid",
+                format!(
+                    "point '{label}': rateParam '{rp_name}' initial value or bounds differ from base model"
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Extract a [`SignalPointSpec`] from a per-point [`Model`] sharing the same cell layout and
+/// background structure as `base_model` (capturing pre-scale signal yields, relative MC errors,
+/// and any signal `lnN` differences, `REV-10`, `REV-11`).
 pub fn signal_point_from_model(
     label: impl Into<String>,
     base_model: &Model,
@@ -3694,6 +4323,8 @@ pub fn signal_point_from_model(
     metadata: BTreeMap<String, f64>,
 ) -> EngineResult<SignalPointSpec> {
     let label = label.into();
+    validate_base_point_consistency(&label, base_model, point_model)?;
+
     let base_sig = signal_cell_indices(base_model);
     let pt_sig = signal_cell_indices(point_model);
     if base_sig.len() != pt_sig.len() {
@@ -3707,9 +4338,9 @@ pub fn signal_point_from_model(
         ));
     }
 
-    let nom_pt = point_model.nominal(1.0);
-    let yields = point_model.cell_yields(&nom_pt);
-    let coeffs = point_model.cell_coeffs(&nom_pt);
+    // REV-11: Extract PRE-SCALE signal rates (`point_model.rate` / nominal template bin yields)
+    // rather than `cell_yields(&nominal)`, which already multiplies by any signal `rateParam`!
+    let prescale = prescale_cell_rates(point_model);
     let mut rates = Vec::with_capacity(pt_sig.len());
     let mut rel_errs = Vec::with_capacity(pt_sig.len());
     let mut any_rel_err = false;
@@ -3724,21 +4355,21 @@ pub fn signal_point_from_model(
                 ),
             ));
         }
-        let y = yields[pc];
+        let y = prescale[pc];
         if !y.is_finite() {
             return Err(EngineError::non_finite(
                 "signal_grid",
                 format!(
-                    "point '{label}': non-finite nominal yield for signal cell {:?}",
+                    "point '{label}': non-finite pre-scale rate for signal cell {:?}",
                     point_model.cells[pc]
                 ),
             ));
         }
         rates.push(if y >= 0.0 { y } else { 0.0 });
-        let abs_err = point_model.rel_err[pc] * coeffs[pc];
-        let re = if y > 0.0 && abs_err.is_finite() && abs_err > 0.0 {
+        let abs_err_prescale = point_model.rel_err[pc] * point_model.rate[pc];
+        let re = if y > 0.0 && abs_err_prescale.is_finite() && abs_err_prescale > 0.0 {
             any_rel_err = true;
-            abs_err / y
+            abs_err_prescale / y
         } else {
             0.0
         };
@@ -3793,6 +4424,18 @@ pub fn load_signal_grid_from_cards(
     card_paths: &[impl AsRef<Path>],
     mass: &str,
 ) -> EngineResult<Vec<SignalPointSpec>> {
+    validate_signal_grid_structural_invariance(base_model)?;
+
+    let mut sig_channels: Vec<&str> = Vec::new();
+    for (c, &is_sig) in base_model.is_signal.iter().enumerate() {
+        if is_sig {
+            let ch = base_model.channel_of[base_model.cell_bin[c]].as_str();
+            if !sig_channels.contains(&ch) {
+                sig_channels.push(ch);
+            }
+        }
+    }
+
     let mut specs = Vec::with_capacity(card_paths.len());
     for path in card_paths {
         let p = path.as_ref();
@@ -3802,8 +4445,29 @@ pub fn load_signal_grid_from_cards(
             .and_then(|s| s.to_str())
             .unwrap_or("point")
             .to_string();
-        let (_, pt_model) = crate::load(&p_str, mass, &crate::quiet)
+        let (pt_card, pt_model) = crate::load(&p_str, mass, &crate::quiet)
             .map_err(|e| EngineError::parse_at(p_str, None, e))?;
+
+        // REV-10: Refuse `autoMCStats` with `include-signal = 1` and `threshold > 0` on any
+        // signal channel because varying signal yields can toggle bins across the threshold.
+        if !pt_card.shapes.is_empty() {
+            for a in &pt_card.auto_mc_stats {
+                if a.include_signal
+                    && a.threshold > 0.0
+                    && sig_channels.iter().any(|ch| glob_match_channel(&a.channel, ch))
+                {
+                    return Err(EngineError::unsupported(
+                        "signal_grid_auto_mc_stats_include_signal",
+                        format!(
+                            "point '{label}': signal-grid does not support `autoMCStats {} 1` (include-signal=1 with threshold > 0 on channel '{}') because signal yields can switch bins between merged BB-lite and per-process MC-stat parameters across points. Use merged `autoMCStats 0` or run each per-signal datacard independently.",
+                            g(a.threshold, 6),
+                            a.channel
+                        ),
+                    ));
+                }
+            }
+        }
+
         let mut meta = BTreeMap::new();
         if let Ok(masses) = crate::names::masses(&label) {
             meta.insert("m_parent".into(), masses.0);

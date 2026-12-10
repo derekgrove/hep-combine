@@ -409,7 +409,7 @@ fn exactness_oracle_25_point_grid_matches_independent_to_1e_6() {
             ));
         }
 
-        // Compare r_hat and r_err
+        // Compare r_hat and r_err (`REV-50`: r_err is None when r_hat sits on a bound, exact Hesse in interior)
         let r_hat_got = got.r_hat.expect("r_hat present");
         max_rel_r_hat = max_rel_r_hat.max(assert_close(
             &format!("pt[{idx}] {} r_hat", got.label),
@@ -418,14 +418,22 @@ fn exactness_oracle_25_point_grid_matches_independent_to_1e_6() {
             1e-6,
             1e-6,
         ));
-        let r_err_got = got.r_err.expect("r_err present");
-        max_rel_r_err = max_rel_r_err.max(assert_close(
-            &format!("pt[{idx}] {} r_err", got.label),
-            r_err_got,
-            r_err_ref,
-            1e-6,
-            1e-6,
-        ));
+        if fit_ref.at_bound.iter().any(|n| n == &pt_model.poi) || r_hat_ref <= 1e-8 {
+            assert_eq!(
+                got.r_err, None,
+                "pt[{idx}] {} at lower bound must report r_err = None (never Some(0.0), REV-50)",
+                got.label
+            );
+        } else {
+            let r_err_got = got.r_err.expect("interior r_err present");
+            max_rel_r_err = max_rel_r_err.max(assert_close(
+                &format!("pt[{idx}] {} r_err", got.label),
+                r_err_got,
+                r_err_ref,
+                1e-6,
+                1e-6,
+            ));
+        }
 
         // Compare observed, pre-fit expected, and post-fit expected significance
         let z_obs_got = got
@@ -563,15 +571,15 @@ fn exactness_oracle_qtilde0_pmu_uncapped_and_shape_templates() {
         );
     }
 
-    // 2b. Real LHC shape-template + morphs + rateParams + autoMCStats card (500 bins!)
+    // 2b. Real LHC shape-template + background morphs + rateParams + merged autoMCStats card (500 bins!)
     let scale_card = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/scale_500bin/card.txt");
-    let (_, shape_model) =
+    let (_, raw_shape_model) =
         hep_combine::load(scale_card.to_str().expect("utf8 path"), "125", &hep_combine::quiet)
             .expect("load 500-bin shape card");
-    let sig_cells = signal_cell_indices(&shape_model);
+    let sig_cells = signal_cell_indices(&raw_shape_model);
     assert_eq!(sig_cells.len(), 500, "scale_500bin has 500 signal cells");
 
-    let nom_yields = shape_model.cell_yields(&shape_model.nominal(1.0));
+    let nom_yields = raw_shape_model.cell_yields(&raw_shape_model.nominal(1.0));
     let mut shape_points = Vec::new();
     for (p, &scale) in [0.5_f64, 1.0, 2.2].iter().enumerate() {
         let rates: Vec<f64> = sig_cells
@@ -583,6 +591,34 @@ fn exactness_oracle_qtilde0_pmu_uncapped_and_shape_templates() {
             })
             .collect();
         shape_points.push(SignalPointSpec::from_rates(format!("shape_pt{p}"), rates));
+    }
+
+    // REV-10: base card with signal template vertical morphs must fail closed with Unsupported
+    let morph_err = run_signal_grid_typed(
+        &raw_shape_model,
+        &shape_points,
+        &SignalGridOptions::default(),
+    )
+    .expect_err("signal template morphs must fail closed (REV-10)");
+    assert!(
+        matches!(morph_err, EngineError::Unsupported { .. }),
+        "expected EngineError::Unsupported for signal shape morphs, got {morph_err:?}"
+    );
+    assert!(
+        morph_err.to_string().contains("signal shape"),
+        "expected descriptive signal-shape error message, got: {morph_err}"
+    );
+
+    // Strip vertical shape morphs from signal templates (keeping all 50 background template morphs,
+    // 35 correlated lnN, 4 floating rateParams, and 500 merged BB-lite bins!) and verify exact parity.
+    let mut shape_model = raw_shape_model;
+    {
+        let st = shape_model.structure_mut();
+        for t in &mut st.templates {
+            if t.cells.iter().any(|&c| st.is_signal[c]) {
+                t.morphs.clear();
+            }
+        }
     }
 
     let shape_res = run_signal_grid(&shape_model, &shape_points, &SignalGridOptions::default())

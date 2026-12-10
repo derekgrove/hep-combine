@@ -322,6 +322,34 @@ impl EquilibratedCholesky {
     }
 }
 
+/// Scale-invariant preconditioned EDM $\tfrac{1}{2} g_F^\top H_{FF}^{-1} g_F$ on the active
+/// non-bound-held subspace using `hessian` (`REV-19`).
+///
+/// Returns `Some(0.0)` when every variable is held at a bound, `Some(edm)` when `H_{FF}` is
+/// strictly positive definite, and `None` when `hessian` has mismatched shape or is not SPD.
+fn precond_active_edm(
+    x: &[f64],
+    g: &[f64],
+    bounds: &[(f64, f64)],
+    hessian: &DMatrix<f64>,
+) -> Option<f64> {
+    let n = x.len();
+    if hessian.nrows() != n || hessian.ncols() != n {
+        return None;
+    }
+    let free_idx: Vec<usize> = (0..n)
+        .filter(|&i| !((x[i] <= bounds[i].0 && g[i] > 0.0) || (x[i] >= bounds[i].1 && g[i] < 0.0)))
+        .collect();
+    if free_idx.is_empty() {
+        return Some(0.0);
+    }
+    let chol = EquilibratedCholesky::from_submatrix(hessian, &free_idx)?;
+    let g_f: Vec<f64> = free_idx.iter().map(|&i| g[i]).collect();
+    let z_f = chol.solve_free(&g_f);
+    let edm = 0.5 * dot(&g_f, &z_f);
+    (edm.is_finite() && edm >= 0.0).then_some(edm)
+}
+
 /// Minimise `fg` (value and gradient) from `x0` within `bounds` using Hessian-preconditioned
 /// active-set L-BFGS-B (`PERF-02`).
 ///
@@ -372,7 +400,14 @@ pub fn minimize_preconditioned(
             "ABNORMAL: THE FUNCTION IS NOT FINITE AT THE START",
         );
     }
-    if projected_gradient_norm(&x, &g, bounds) <= options.gtol {
+    let valid_h = hessian.nrows() == n && hessian.ncols() == n;
+    let edm_tol0 = 1e-12_f64.max(4.0 * f64::EPSILON * f.abs().max(1.0));
+    let pg0_edm_ok = if valid_h {
+        precond_active_edm(&x, &g, bounds, hessian).is_none_or(|e| e <= edm_tol0)
+    } else {
+        true
+    };
+    if projected_gradient_norm(&x, &g, bounds) <= options.gtol && pg0_edm_ok {
         return done(
             x,
             f,
@@ -383,7 +418,6 @@ pub fn minimize_preconditioned(
         );
     }
 
-    let valid_h = hessian.nrows() == n && hessian.ncols() == n;
     let mut cached_free_mask: Vec<bool> = Vec::new();
     let mut cached_free_idx: Vec<usize> = Vec::new();
     let mut cached_chol: Option<EquilibratedCholesky> = None;
@@ -577,7 +611,15 @@ pub fn minimize_preconditioned(
         (x, f, g) = (x_new, f_new, g_new);
         iterations += 1;
 
-        if projected_gradient_norm(&x, &g, bounds) <= options.gtol {
+        let edm_tol = 1e-12_f64.max(4.0 * f64::EPSILON * f.abs().max(1.0));
+        let precond_edm = if valid_h {
+            precond_active_edm(&x, &g, bounds, hessian)
+        } else {
+            None
+        };
+        if projected_gradient_norm(&x, &g, bounds) <= options.gtol
+            && precond_edm.is_none_or(|e| e <= edm_tol)
+        {
             return done(
                 x,
                 f,
@@ -588,6 +630,12 @@ pub fn minimize_preconditioned(
             );
         }
         if f_old - f <= options.ftol * f_old.abs().max(f.abs()).max(1.0) {
+            // If stale L-BFGS history stalled on a weak direction while preconditioned EDM is
+            // still high, reset history once so the next step applies pure -H_{FF}^{-1} g_F.
+            if !history.is_empty() && precond_edm.is_some_and(|e| e > 1e-6_f64.max(edm_tol)) {
+                history.clear();
+                continue;
+            }
             return done(
                 x,
                 f,
