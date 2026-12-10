@@ -727,6 +727,8 @@ sf_lo rateParam * bkg 0.001 [0.0001,0.01]
 
 #[test]
 fn toy22_mcmc_diagnostics_rank_rhat_tail_ess_and_monotone_quantile_mcse() {
+    // Use 4 x 4000 draws so the 95% tail-quantile MCSE stays well inside the cross-platform
+    // tolerance across Apple arm64 and Linux x86_64 libm leapfrog trajectories.
     let m3 = model_from_card(CARD_C3);
     let hmc = markov_chain_mc(
         &m3,
@@ -736,8 +738,8 @@ fn toy22_mcmc_diagnostics_rank_rhat_tail_ess_and_monotone_quantile_mcse() {
             r_max: 30.0,
             proposal: ProposalKind::PreconditionedHmc,
             n_chains: 4,
-            n_samples: 1500,
-            burn_in: 400,
+            n_samples: 4000,
+            burn_in: 800,
             seed: 42,
             ..McmcOptions::default()
         },
@@ -752,8 +754,8 @@ fn toy22_mcmc_diagnostics_rank_rhat_tail_ess_and_monotone_quantile_mcse() {
             r_max: 30.0,
             proposal: ProposalKind::MetropolisHastings,
             n_chains: 4,
-            n_samples: 1500,
-            burn_in: 400,
+            n_samples: 4000,
+            burn_in: 800,
             seed: 42,
             ..McmcOptions::default()
         },
@@ -761,10 +763,16 @@ fn toy22_mcmc_diagnostics_rank_rhat_tail_ess_and_monotone_quantile_mcse() {
     )
     .expect("MH c3");
 
-    assert!(hmc.max_split_rhat < 1.015, "HMC rank split-Rhat = {}", hmc.max_split_rhat);
-    assert!(hmc.ess_tail > 200.0, "HMC tail ESS = {}", hmc.ess_tail);
-    assert!(hmc.min_ess_tail > 100.0, "HMC min tail ESS = {}", hmc.min_ess_tail);
-    assert!((hmc.upper - 6.3733).abs() < 0.25, "HMC upper = {}", hmc.upper);
+    assert!(hmc.max_split_rhat < 1.02, "HMC rank split-Rhat = {}", hmc.max_split_rhat);
+    assert!(hmc.ess_tail > 400.0, "HMC tail ESS = {}", hmc.ess_tail);
+    assert!(hmc.min_ess_tail > 200.0, "HMC min tail ESS = {}", hmc.min_ess_tail);
+    let upper_tol = 0.25_f64.max(5.0 * hmc.limit_err);
+    assert!(
+        (hmc.upper - 6.3733).abs() < upper_tol,
+        "HMC upper = {} (mcse = {}, tol = {upper_tol})",
+        hmc.upper,
+        hmc.limit_err
+    );
     assert!(hmc.ess > mh.ess, "HMC ESS ({}) should exceed MH ESS ({})", hmc.ess, mh.ess);
     assert!(
         hmc.limit_err < mh.limit_err,
