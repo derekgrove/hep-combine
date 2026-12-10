@@ -21,12 +21,14 @@ use ::hep_combine::api::{
     fit as rust_api_fit, goodness_of_fit as rust_api_goodness_of_fit,
     hybrid_limits as rust_api_hybrid_limits, impacts as rust_api_impacts,
     load_binned as rust_load_binned, load_workspace as rust_load_workspace,
-    profile_scan as rust_api_profile_scan, significance as rust_api_significance, to_json_pretty,
-    ApiEnvelopeStrategy, ApiGofAlgorithm, ApiLimitRule, ApiTestStat, ApiToyMode, BinnedModel,
-    DiagnosticsConfig, EnvelopeConfig, FitOptions, FitSummary, GofConfig, HybridConfig,
-    ImpactsConfig, LimitsConfig, ScanConfig, SignificanceConfig, WorkspaceLoadOptions,
-    WorkspaceModel,
+    profile_scan as rust_api_profile_scan, signal_grid as rust_api_signal_grid,
+    significance as rust_api_significance, to_json_pretty, ApiEnvelopeStrategy, ApiGofAlgorithm,
+    ApiLimitRule, ApiTestStat, ApiToyMode, BinnedModel, DiagnosticsConfig, EnvelopeConfig,
+    FitOptions, FitSummary, GofConfig, HybridConfig, ImpactsConfig, LimitsConfig, ScanConfig,
+    SignalGridOptions, SignalPointSpec, SignificanceConfig, WorkspaceLoadOptions, WorkspaceModel,
 };
+use ::hep_combine::signal_grid::{load_signal_grid_json, parse_signal_grid_json};
+use ::hep_combine::stats::{LimitRule, LimitsOptions, SignificanceOptions};
 use ::hep_combine::cards::tools::{
     apply_rebin_map as rust_apply_rebin_map, auto_rebin_histogram as rust_auto_rebin,
     card_to_csv, card_to_records_json, AutoRebinOptions, MergeDirection, PruneOptions,
@@ -143,6 +145,65 @@ fn build_workspace_load_options(
         opts = opts.with_apply_snapshot(snap);
     }
     opts
+}
+
+fn parse_py_signal_points(
+    py: Python<'_>,
+    points: &Bound<'_, PyAny>,
+) -> PyResult<Vec<SignalPointSpec>> {
+    if let Ok(text) = points.extract::<String>() {
+        let trimmed = text.trim_start();
+        if trimmed.starts_with('[') || trimmed.starts_with('{') {
+            return parse_signal_grid_json(&text)
+                .map_err(|e| combine_err_to_py(CombineError::from(e)));
+        }
+        return load_signal_grid_json(&text).map_err(|e| combine_err_to_py(CombineError::from(e)));
+    }
+    let json_text: String = py
+        .import("json")?
+        .call_method1("dumps", (points,))?
+        .extract()?;
+    parse_signal_grid_json(&json_text).map_err(|e| combine_err_to_py(CombineError::from(e)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_signal_grid_options(
+    compute_limits: bool,
+    compute_significance: bool,
+    blind: bool,
+    r_min: Option<f64>,
+    r_max: Option<f64>,
+    cl: f64,
+    qtilde: bool,
+    rule: &str,
+    expect_signal: f64,
+    uncapped: bool,
+    parallel: bool,
+) -> PyResult<SignalGridOptions> {
+    let parsed_rule = match ApiLimitRule::parse(rule).map_err(combine_err_to_py)? {
+        ApiLimitRule::Cls => LimitRule::Cls,
+        ApiLimitRule::Pmu => LimitRule::Pmu,
+    };
+    Ok(SignalGridOptions {
+        compute_limits,
+        compute_significance,
+        r_min,
+        r_max,
+        blind,
+        parallel,
+        limits_options: LimitsOptions {
+            cl,
+            blind,
+            qtilde,
+            rule: parsed_rule,
+            ..LimitsOptions::default()
+        },
+        significance_options: SignificanceOptions {
+            expect_signal,
+            uncapped,
+            ..SignificanceOptions::default()
+        },
+    })
 }
 
 fn rebinned_to_dict<'py>(py: Python<'py>, hist: &RebinnedHistogram) -> PyResult<Bound<'py, PyDict>> {
@@ -485,6 +546,65 @@ impl PyModel {
         let json_str = py
             .detach(move || {
                 let summary = rust_api_impacts(bm, &cfg)?;
+                to_json_pretty(&summary)
+            })
+            .map_err(combine_err_to_py)?;
+        json_str_to_py(py, &json_str)
+    }
+
+    /// Run a shared-background multi-signal hypothesis grid scan on this loaded model.
+    ///
+    /// `points` may be a Python `list[dict]`, a `dict` with `"points"`, a JSON string, or a path
+    /// to a JSON file containing signal point specifications.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        points,
+        compute_limits = true,
+        compute_significance = true,
+        blind = false,
+        r_min = None,
+        r_max = None,
+        cl = 0.95,
+        qtilde = true,
+        rule = "CLs",
+        expect_signal = 1.0,
+        uncapped = false,
+        parallel = true
+    ))]
+    fn signal_grid<'py>(
+        &self,
+        py: Python<'py>,
+        points: &Bound<'py, PyAny>,
+        compute_limits: bool,
+        compute_significance: bool,
+        blind: bool,
+        r_min: Option<f64>,
+        r_max: Option<f64>,
+        cl: f64,
+        qtilde: bool,
+        rule: &str,
+        expect_signal: f64,
+        uncapped: bool,
+        parallel: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let specs = parse_py_signal_points(py, points)?;
+        let opts = build_signal_grid_options(
+            compute_limits,
+            compute_significance,
+            blind,
+            r_min,
+            r_max,
+            cl,
+            qtilde,
+            rule,
+            expect_signal,
+            uncapped,
+            parallel,
+        )?;
+        let bm = &self.inner;
+        let json_str = py
+            .detach(move || -> Result<String, CombineError> {
+                let summary = rust_api_signal_grid(bm, &specs, &opts)?;
                 to_json_pretty(&summary)
             })
             .map_err(combine_err_to_py)?;
@@ -1456,6 +1576,71 @@ fn apply_rebin_map<'py>(
     rebinned_to_dict(py, &res)
 }
 
+/// Run a shared-background multi-signal hypothesis grid scan against `card_path`.
+///
+/// `points_json_or_list` may be a Python `list[dict]`, a `dict` with `"points"`, a JSON string,
+/// or a filesystem path to a signal-grid JSON file.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (
+    card_path,
+    points_json_or_list,
+    mass = "120",
+    compute_limits = true,
+    compute_significance = true,
+    blind = false,
+    r_min = None,
+    r_max = None,
+    cl = 0.95,
+    qtilde = true,
+    rule = "CLs",
+    expect_signal = 1.0,
+    uncapped = false,
+    parallel = true
+))]
+fn signal_grid<'py>(
+    py: Python<'py>,
+    card_path: &str,
+    points_json_or_list: &Bound<'py, PyAny>,
+    mass: &str,
+    compute_limits: bool,
+    compute_significance: bool,
+    blind: bool,
+    r_min: Option<f64>,
+    r_max: Option<f64>,
+    cl: f64,
+    qtilde: bool,
+    rule: &str,
+    expect_signal: f64,
+    uncapped: bool,
+    parallel: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let specs = parse_py_signal_points(py, points_json_or_list)?;
+    let opts = build_signal_grid_options(
+        compute_limits,
+        compute_significance,
+        blind,
+        r_min,
+        r_max,
+        cl,
+        qtilde,
+        rule,
+        expect_signal,
+        uncapped,
+        parallel,
+    )?;
+    let path_owned = card_path.to_string();
+    let mass_owned = mass.to_string();
+    let json_str = py
+        .detach(move || -> Result<String, CombineError> {
+            let model = rust_load_binned(&path_owned, &mass_owned)?;
+            let summary = rust_api_signal_grid(&model, &specs, &opts)?;
+            to_json_pretty(&summary)
+        })
+        .map_err(combine_err_to_py)?;
+    json_str_to_py(py, &json_str)
+}
+
 /// Native PyO3 extension module `_hep_combine` re-exported by `hep_combine`.
 #[pymodule]
 fn _hep_combine(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -1470,6 +1655,7 @@ fn _hep_combine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(api_fit, m)?)?;
     m.add_function(wrap_pyfunction!(api_limits, m)?)?;
     m.add_function(wrap_pyfunction!(api_significance, m)?)?;
+    m.add_function(wrap_pyfunction!(signal_grid, m)?)?;
     m.add_function(wrap_pyfunction!(provenance_sha256, m)?)?;
     m.add_function(wrap_pyfunction!(auto_rebin, m)?)?;
     m.add_function(wrap_pyfunction!(apply_rebin_map, m)?)?;

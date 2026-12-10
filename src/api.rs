@@ -17,6 +17,7 @@
 //! 10. [`goodness_of_fit`] — toy-calibrated saturated, Kolmogorov–Smirnov (`KS`), or Anderson–Darling (`AD`) GoF
 //! 11. [`hybrid_limits`] — parallel toy-based `HybridNew` upper limits and expected bands
 //! 12. [`export_pyhf`] — export a binned model to schema-valid ATLAS/HEPData `pyhf` `v1.0.0` JSON
+//! 13. [`signal_grid`] — shared-background multi-signal hypothesis grid scan (limits + significance)
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -41,7 +42,14 @@ use crate::multidim::{multi_dim_fit, MultiDimAlgo, MultiDimOptions};
 use crate::parametric::{fit_parametric, profile_nll_1d_parametric, ParametricModel};
 use crate::provenance::{sha256_file, sha256_hex, InputDigest, RunProvenance};
 use crate::shapes;
+pub use crate::signal_grid::{
+    SharedBackgroundCache, SignalGridOptions, SignalGridPointResult, SignalGridResult,
+    SignalPointSpec, SignalRates,
+};
 use crate::stats::{LimitRule, Limits, LimitsOptions, Significance, SignificanceOptions};
+
+/// Convenience result alias for top-level [`crate::api`] entry points returning [`CombineError`].
+pub type CombineResult<T> = Result<T, CombineError>;
 use crate::toys::{hybrid_new_limit, HybridNewOptions, HybridRule, TestStatKind, ToyMode};
 use crate::workspace::{
     compile_workspace_typed, parse_declarative_toml_typed, read_workspace_typed,
@@ -3068,6 +3076,25 @@ pub fn hybrid_limits(
 /// 12. Export a [`BinnedModel`] to schema-valid ATLAS/HEPData `pyhf` `v1.0.0` JSON.
 pub fn export_pyhf(model: &BinnedModel) -> Result<String, CombineError> {
     model_to_pyhf(&model.model).map_err(CombineError::classify)
+}
+
+/// 13. Run a shared-background multi-signal hypothesis grid scan on a [`BinnedModel`].
+///
+/// Fits and factors the shared background-only ($r = 0$) model once, then scans all `points` in
+/// parallel with warm-started, Hessian-preconditioned profile inference.
+pub fn signal_grid(
+    base_model: &BinnedModel,
+    points: &[SignalPointSpec],
+    opts: &SignalGridOptions,
+) -> CombineResult<SignalGridResult> {
+    let mut res = crate::signal_grid::run_signal_grid_typed(base_model.inner(), points, opts)?;
+    res.provenance = Some(
+        base_model
+            .provenance("signal_grid")
+            .with_extra("n_points", res.n_points.to_string())
+            .with_extra("blind", opts.blind.to_string()),
+    );
+    Ok(res)
 }
 
 #[cfg(test)]

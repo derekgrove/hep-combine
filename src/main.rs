@@ -166,7 +166,11 @@ options:
   --fixed-r X         ccc: hold nominal common signal strength fixed at X
   --min-lnn X         prune-card: drop lnN entries with max(|kappa - 1|) < X (default 0.005)
   --drop-zero-bkg     prune-card: drop zero-rate background cells
-  --csv FILE          prune-card: write tidy per-(channel, process) CSV table";
+  --csv FILE          prune-card: write tidy per-(channel, process) CSV table
+  --grid FILE         signal-grid: JSON specification of signal points to scan
+  --no-limits         signal-grid: skip asymptotic upper limits
+  --no-significance   signal-grid: skip observed and expected discovery significances
+  --serial            signal-grid: evaluate signal points sequentially instead of in parallel";
 
 /// Authoritative registry of all 40 native `hep-combine` subcommands (`ARCH-08`, `CLI-24`).
 const COMMANDS: &[CommandSpec] = &[
@@ -904,6 +908,30 @@ const COMMANDS: &[CommandSpec] = &[
         required_options: &[],
         arity: PositionalArity::ZeroOrOne,
         handler: migrate_cmd,
+    },
+    CommandSpec {
+        name: "signal-grid",
+        synopsis: "<base-card> --grid <grid.json> [--out <results.json>] [--blind] [--r-min X] [--r-max Y]\n                              [--no-limits] [--no-significance] [--cl 0.95] [--qtilde 0|1] [--rule CLs|Pmu]\n                              [--expect-signal R] [--uncapped] [--serial] [--mass M]",
+        options: &[
+            ("--grid", true),
+            ("--out", true),
+            ("--json", true),
+            ("--blind", false),
+            ("--r-min", true),
+            ("--r-max", true),
+            ("--no-limits", false),
+            ("--no-significance", false),
+            ("--cl", true),
+            ("--qtilde", true),
+            ("--rule", true),
+            ("--expect-signal", true),
+            ("--uncapped", false),
+            ("--serial", false),
+            ("--mass", true),
+        ],
+        required_options: &["--grid"],
+        arity: PositionalArity::One,
+        handler: signal_grid_cmd,
     },
 ];
 
@@ -6199,6 +6227,97 @@ fn prune_card_cmd(args: &Args) -> Result<u8, String> {
     Ok(0)
 }
 
+/// `hep-combine signal-grid <base-card> --grid <grid.json> [--out <results.json>] [--blind] [--r-min X] [--r-max Y] [--no-limits] [--no-significance] [--mass M]`
+fn signal_grid_cmd(args: &Args) -> Result<u8, String> {
+    let grid_path = args
+        .get("--grid")
+        .ok_or_else(|| "signal-grid: missing required --grid <grid.json>".to_string())?;
+    let base_model = hep_combine::api::load_binned(args.card(), args.mass())
+        .map_err(|e| e.to_string())?;
+    let points =
+        hep_combine::signal_grid::load_signal_grid_json(grid_path).map_err(|e| e.to_string())?;
+
+    let blind = args.flag("--blind");
+    let compute_limits = !args.flag("--no-limits");
+    let compute_significance = !args.flag("--no-significance");
+    let parallel = !args.flag("--serial");
+    let cl: f64 = args.number("--cl", 0.95_f64)?;
+    let qtilde_raw: i32 = args.number("--qtilde", 1_i32)?;
+    let qtilde = match qtilde_raw {
+        0 => false,
+        1 => true,
+        other => {
+            return Err(format!(
+                "signal-grid --qtilde must be 0 or 1, got {other}"
+            ));
+        }
+    };
+    let rule = match args
+        .get("--rule")
+        .unwrap_or("CLs")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "cls" => hep_combine::stats::LimitRule::Cls,
+        "pmu" => hep_combine::stats::LimitRule::Pmu,
+        other => {
+            return Err(format!(
+                "signal-grid --rule '{other}': expected CLs or Pmu"
+            ));
+        }
+    };
+    let expect_signal: f64 = args.number("--expect-signal", 1.0_f64)?;
+    let uncapped = args.flag("--uncapped");
+    let r_min = match args.get("--r-min") {
+        Some(_) => Some(args.number("--r-min", 0.0_f64)?),
+        None => None,
+    };
+    let r_max = match args.get("--r-max") {
+        Some(_) => Some(args.number("--r-max", 20.0_f64)?),
+        None => None,
+    };
+
+    let opts = hep_combine::signal_grid::SignalGridOptions {
+        compute_limits,
+        compute_significance,
+        r_min,
+        r_max,
+        blind,
+        parallel,
+        limits_options: hep_combine::stats::LimitsOptions {
+            cl,
+            blind,
+            qtilde,
+            rule,
+            ..hep_combine::stats::LimitsOptions::default()
+        },
+        significance_options: hep_combine::stats::SignificanceOptions {
+            expect_signal,
+            uncapped,
+            ..hep_combine::stats::SignificanceOptions::default()
+        },
+    };
+
+    let res = hep_combine::api::signal_grid(&base_model, &points, &opts)
+        .map_err(|e| e.to_string())?;
+    let out_path = args.get("--out").or_else(|| args.get("--json"));
+    if let Some(path) = out_path {
+        if path == "-" {
+            let pretty = serde_json::to_string_pretty(&res.to_json())
+                .map_err(|e| format!("failed to serialize signal-grid JSON: {e}"))?;
+            println!("{pretty}");
+        } else {
+            write_json_with_dirs(Path::new(path), &res.to_json())?;
+            print!("{}", res.summary_table());
+            println!("wrote {path}");
+        }
+    } else {
+        print!("{}", res.summary_table());
+    }
+    Ok(0)
+}
+
 fn fit(args: &Args) -> Result<u8, String> {
     let (mut model, shape_files) =
         load_binned_model_with_shape_files(args.card(), args.mass(), &hep_combine::print)?;
@@ -6480,6 +6599,9 @@ mod tests {
         assert!(parse_args(&argv("limits a.txt --abcd-spec abcd.toml --unfold-pois r0,r1")).is_ok());
         assert!(parse_args(&argv("fit a.txt --abcd-spec abcd.toml --unfold-pois r0,r1")).is_ok());
         assert!(parse_args(&argv("gof a.txt --abcd-spec abcd.toml --mask SR")).is_ok());
+        // Wave 5 R&D signal-grid subcommand
+        assert!(parse_args(&argv("signal-grid base.txt")).is_err()); // --grid is required
+        assert!(parse_args(&argv("signal-grid base.txt --grid g.json --out res.json --blind --r-min -2 --r-max 10 --no-limits --no-significance --mass 125")).is_ok());
     }
 
     #[test]
