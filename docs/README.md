@@ -10,10 +10,11 @@ Welcome to the documentation hub for **`hep-combine`** — a pure safe Rust (`#!
 |---|---|
 | [Examples & Cookbook](EXAMPLES.md) | Copy-pasteable end-to-end recipes: counting datacard workflow, Combine-style `combine` CLI, parametric & `RooMultiPdf` discrete profiling, Krylov/HS3/`pyhf`/Simplified Likelihoods, Rust `hep_combine::api`, and Python bindings |
 | [Synthetic Benchmark Datacards](../examples/README.md) | Two self-contained, 100% synthetic shape datacards (`quick_demo` 40-bin parity card & `scale_500bin` 500-bin performance card) with side-by-side Combine comparison commands and `bench_scale` harness |
-| [CLI Reference](CLI_REFERENCE.md) | All 40 native `hep-combine` subcommands, global options, `groups.toml`, `--provenance`, plus the complete Combine-style `combine` CLI specification (Boost `program_options` rules, `--combine-filenames`, `--X-rtd`, parameter ranges, datasets, ROOT output schema, and known differences) |
+| [CLI Reference](CLI_REFERENCE.md) | All 41 native `hep-combine` subcommands (including `signal-grid`), global options, `groups.toml`, `--provenance`, plus the complete Combine-style `combine` CLI specification (Boost `program_options` rules, `--combine-filenames`, `--X-rtd`, parameter ranges, datasets, ROOT output schema, and known differences) |
 | [Statistical Methods & Architecture](STATISTICAL_METHODS.md) | Likelihood formulation, datacard parsing rules, `autoMCStats` Barlow–Beeston-lite & `GammaBbLite`, limits, significance, `MultiDimFit`, unfolding, ABCD, `HybridNew`/Feldman–Cousins/LEE, GoF, Bayesian/HMC, `ChannelCompatibilityCheck`, `RooWorkspace` & `RooMultiPdf`, FFT/analytic PDF conventions & limits, Krylov/RABBIT impacts, HS3/`pyhf`, Simplified Likelihoods, and physics models |
-| [Migrating from CMS Combine](MIGRATION_FROM_COMBINE.md) | Side-by-side command and flag mapping from CMS Combine / `CombineHarvester`, the centralized `--quirks strict\|safe\|list` registry, provenance stamping, and performance tips |
+| [Migrating from CMS Combine](MIGRATION_FROM_COMBINE.md) | Side-by-side command and flag mapping from CMS Combine / `CombineHarvester`, physics-model defaults, the centralized `--quirks strict\|safe\|list` registry, provenance stamping, and performance tips |
 | [Validation, Benchmarks & Security](VALIDATION_AND_BENCHMARKS.md) | Repo-reproducible CMS Combine `v10.3.1` oracles & `scale_500bin` benchmarks, version-stamped historical sweeps, three-layer `hep-combine validate`, and ROOT/interchange trust boundaries |
+| [Changelog](../CHANGELOG.md) | Release history and full `v2.0.0` SemVer breaking-changes guide |
 
 ## Recommended Reading Paths
 

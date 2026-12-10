@@ -6,9 +6,9 @@ Native Python bindings (`hep_combine`) for the pure safe Rust [`hep-combine`](ht
 >
 > The underlying Rust engine includes tracked CI oracles against live **CMS Combine `v10.3.1`** (`ROOT 6.34.10` / `6.30.07`) and live `ROOT 6.34` `RooJSONFactoryWSTool` HS3 round-trip tests; see the parity summary below. If you observe any unexpected behavior or discrepancy relative to official Combine, please report it to the developer by opening an issue on [GitLab](https://gitlab.cern.ch/dgrove/hep-combine/-/issues) or [GitHub](https://github.com/derekgrove/hep-combine/issues).
 
-- **CMS Combine likelihood without ROOT:** Reads text datacards, ROOT shape histograms, and supported binary `RooWorkspace` files directly via [`hep-root`](https://crates.io/crates/hep-root) `0.8.0` (CLI option surface tracks `v10.3.1` / `v11.1.0`; stored numerical oracles are measured against live Combine `v10.3.1`). `RooWorkspace` files are read (not written back as binary `.root` workspaces) and exported to HS3 `v0.2` JSON or declarative TOML.
-- **GIL-free multi-core Rust:** Every compute-heavy method (`fit`, `limits`, `significance`, `impacts`, `profile_scan`, `multidim_singles`, `parametric_fit`, `envelope_scan`, `bias_study`) releases the Python GIL while Rayon optimizes across CPU cores (bit-reproducible per platform, independent of `rayon` thread count).
-- **Typed API & provenance:** One-shot `api_fit`, `api_limits`, and `api_significance` helpers stamp FIPS 180-4 SHA-256 input digests and crate versions into returned dicts, and structured Rust errors map directly to Python `OSError`, `ValueError`, `NotImplementedError`, and `RuntimeError`.
+- **CMS Combine likelihood without ROOT:** Reads text datacards (broadest live-Combine parity guarantee), ROOT shape histograms, and the verified binary `RooWorkspace` class subset (including 1D `FastVerticalInterpHistPdf2` from unequal-bin `text2workspace.py` with/without `autoMCStats`, binary `CMSHistSum`, `VerticalInterpPdf`, `CMSHistFunc` horizontal morphing, `RooMultiVarGaussian`, and nested `RooMultiPdf`; experimental for untested/custom C++ classes) directly via [`hep-root`](https://crates.io/crates/hep-root) `0.8.0` (CLI option surface tracks `v10.3.1` / `v11.1.0`; stored numerical oracles are measured against live Combine `v10.3.1`). `RooWorkspace` files are read (not written back as binary `.root` workspaces) and exported to HS3 `v0.2` JSON or declarative TOML.
+- **GIL-free multi-core Rust:** Every compute-heavy method (`fit`, `limits`, `significance`, `impacts`, `profile_scan`, `multidim_singles`, `signal_grid`, `expected_significance_gradient`, `fit_poi_gradient`, `asymptotic_validity`, `parametric_fit`, `envelope_scan`, `bias_study`) releases the Python GIL while Rayon optimizes across CPU cores (bit-reproducible per platform, independent of `rayon` thread count).
+- **Typed `v2.0.0` API & provenance:** Optional arguments after the first positional argument are **keyword-only** in `v2.0.0` (with unified `significance` / `api_significance` option ordering and legacy `Py*` aliases dropped from `__all__`). One-shot helpers stamp FIPS 180-4 SHA-256 input digests and crate versions into returned dicts, and structured Rust errors map directly to Python `OSError`, `ValueError`, `NotImplementedError`, and `RuntimeError`.
 - **Full PEP 561 type annotations:** Ships `py.typed` and `__init__.pyi` stubs for IDE autocompletion and `mypy` / `pyright`.
 
 ## Installation
@@ -55,11 +55,60 @@ singles = model.multidim_singles(do_95=True)
 
 # Standalone offline HTML5 reports & uncertainty pruning
 with open("datacard.html", "w") as f:
-    f.write(model.datacard_html("Analysis Datacard"))
+    f.write(model.datacard_html(title="Analysis Datacard"))
 with open("covariance.html", "w") as f:
-    f.write(fit.covariance_html("Post-Fit Covariance"))
+    f.write(fit.covariance_html(title="Post-Fit Covariance"))
 
 pruned_model, report = model.prune(min_lnn_effect=0.005)
+```
+
+### Beyond-Combine R&D: Signal Grids, Gradients & Asymptotic Validity
+
+All seven Wave-5 R&D entry points are exposed on `Model` (`model.signal_grid`, `model.expected_significance_gradient`, `model.fit_poi_gradient`, `model.asymptotic_validity`) and as one-shot module-level helpers (`hep_combine.signal_grid`, `hep_combine.expected_significance_gradient`, `hep_combine.asymptotic_validity`). In `v2.0.0`, pass optional arguments after the first positional argument by keyword:
+
+```python
+import hep_combine
+
+model = hep_combine.Model.load("card.txt", mass="125")
+
+# 1. Shared-background multi-signal / multi-mass grid scan
+# Exact (< 1e-6) for counting cards, merged `autoMCStats 0` BB-lite, and `signal_lnn_overrides`;
+# fails closed on per-process signal MC stats, `include-signal=1`, and signal shape morphs.
+points = [
+    {"label": "m300", "signal_rates": {"sr1/sig": 12.0, "sr2/sig": 6.0}},
+    {"label": "m400", "signal_rates": {"sr1/sig": 7.5, "sr2/sig": 4.2}},
+]
+grid = model.signal_grid(
+    points,
+    compute_limits=True,
+    compute_significance=True,
+    blind=True,
+    r_min=0.0,
+    cl=0.95,
+    parallel=True,
+)
+# One-shot module-level helper (accepts list[dict], {"points": [...]}, JSON string, or file path)
+grid_oneshot = hep_combine.signal_grid(
+    "card.txt",
+    points_json_or_list=points,
+    mass="125",
+    blind=True,
+)
+
+# 2. Adjoint implicit differentiation: exact d(Z_0)/d(yield) and d(r_hat)/d(yield, n_obs)
+sig_grad = model.expected_significance_gradient(expect_signal=1.0)
+sig_grad_oneshot = hep_combine.expected_significance_gradient(
+    "card.txt", expect_signal=1.0, mass="125"
+)
+poi_grad = model.fit_poi_gradient(poi_name="r")
+
+# 3. Asymptotic Wilks/Wald validity scoring (with optional adaptive toy calibration check)
+validity = model.asymptotic_validity(
+    toy_check_count=200, always_run_toy_check=False, seed=42
+)
+validity_oneshot = hep_combine.asymptotic_validity(
+    "card.txt", toy_check_count=200, always_run_toy_check=False, seed=42, mass="125"
+)
 ```
 
 ### Parametric & `RooMultiPdf` Workspaces (`Workspace`)
@@ -67,7 +116,7 @@ pruned_model, report = model.prune(min_lnn_effect=0.005)
 ```python
 import hep_combine
 
-# Reads supported binary .root RooWorkspace classes, declarative .toml/.json, or HS3 v0.2 JSON
+# Reads verified binary .root RooWorkspace classes, declarative .toml/.json, or HS3 v0.2 JSON
 ws = hep_combine.load_workspace("workspace.root")
 print(ws.summarize())
 
@@ -75,7 +124,7 @@ hs3_json = ws.export_hs3_json()
 fit = ws.parametric_fit()
 print(fit.table())
 
-# RooMultiPdf discrete-profiling envelope scan (+ AIC-weighted model average) & M x M bias study
+# RooMultiPdf discrete-profiling envelope scan (+ penalized-profile / AIC model average) & M x M bias study
 env = ws.envelope_scan(n_points=25, strategy="auto")
 print("68% envelope interval:", env["interval_68"])
 
@@ -92,12 +141,14 @@ edges = [0.0, 10.0, 20.0, 30.0, 40.0, 50.0]
 bkg = [50.0, 40.0, 20.0, 4.0, 1.0]
 bkg_w2 = [50.0, 40.0, 20.0, 4.0, 1.0]
 
-rebinned = hep_combine.auto_rebin(edges, bkg, bkg_w2, min_yield=5.0, max_rel_err=0.25)
+rebinned = hep_combine.auto_rebin(
+    edges, counts=bkg, sumw2=bkg_w2, min_yield=5.0, max_rel_err=0.25
+)
 sig_rebinned = hep_combine.apply_rebin_map(
     edges,
-    [2.0, 3.0, 5.0, 6.0, 4.0],
-    [0.4, 0.6, 1.0, 1.2, 0.8],
-    rebinned["merge_map"],
+    counts=[2.0, 3.0, 5.0, 6.0, 4.0],
+    sumw2=[0.4, 0.6, 1.0, 1.2, 0.8],
+    merge_map=rebinned["merge_map"],
 )
 ```
 

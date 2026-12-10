@@ -278,7 +278,7 @@ hep-combine inspect-workspace hgg_multipdf.toml --export-hs3 hgg_multipdf.hs3.js
 hep-combine parametric-fit hgg_multipdf.toml --strategy auto \
     --json pfit.json --plot pfit.pdf
 
-# 1D discrete-profiling envelope scan + AIC-weighted model average overlay
+# 1D discrete-profiling envelope scan + penalized-profile / AIC model average overlay
 # (Single-slot models run exhaustively; use --strategy bnb on multi-slot / multi-channel RooMultiPdf models.)
 hep-combine envelope-scan hgg_multipdf.toml --poi r --min -1 --max 3 --points 41 \
     --strategy auto --json envelope.json --plot envelope.pdf
@@ -287,8 +287,10 @@ hep-combine envelope-scan hgg_multipdf.toml --poi r --min -1 --max 3 --points 41
 hep-combine bias-study hgg_multipdf.toml --poi r --toys 100 --inject 0,1 \
     --fit-fixed --seed 42 --json bias.json --plot bias.pdf
 
-# Works on binary CMS ROOT RooWorkspaces using supported PDF/function classes (zero ROOT installation;
-# note 1D FastVerticalInterpHistPdf2 from non-autoMCStats text2workspace.py is not decoded — pass the datacard instead):
+# Works on binary CMS ROOT RooWorkspaces for the verified class subset (zero ROOT installation;
+# includes 1D FastVerticalInterpHistPdf2 incl. unequal-bin text2workspace.py with/without autoMCStats,
+# binary CMSHistSum, VerticalInterpPdf, CMSHistFunc horizontal morphing, RooMultiVarGaussian, and nested
+# RooMultiPdf; experimental for untested/custom C++ classes — text datacards carry the broadest parity guarantee):
 # hep-combine envelope-scan workspace.root --ws w --poi r --points 41 --plot env.pdf
 ```
 
@@ -338,9 +340,9 @@ hep-combine simplified sl_model.json --mode sl2 --fit --limits --significance
 
 ## 5. Rust Library API
 
-### Typed 12-function facade (`hep_combine::api`)
+### Typed SemVer-stable facade (`hep_combine::api`)
 
-Every function in `hep_combine::api` returns structured `CombineError` variants and `#[derive(Serialize, Deserialize)]` summary structs automatically stamped with deterministic `RunProvenance` (crate version, command, and FIPS 180-4 SHA-256 input digest):
+As of `v2.0.0`, `hep_combine::api`, `hep_combine::error`, and the crate-root re-exports are SemVer-stable (internal modules are `#[doc(hidden)]`, and public enums / extensible option & result structs are `#[non_exhaustive]`). Every function in `hep_combine::api` returns structured `CombineError` variants and `#[derive(Serialize, Deserialize)]` summary structs automatically stamped with deterministic `RunProvenance` (crate version, command, and FIPS 180-4 SHA-256 input digest):
 
 ```rust,no_run
 use hep_combine::api::{
@@ -355,13 +357,7 @@ fn main() -> Result<(), CombineError> {
 
     let fit_res = fit(&model, &FitOptions::default())?;
     let lim_res = asymptotic_limits(&model, &LimitsConfig::default())?;
-    let sig_res = significance(
-        &model,
-        &SignificanceConfig {
-            expected: true,
-            ..SignificanceConfig::default()
-        },
-    )?;
+    let sig_res = significance(&model, &SignificanceConfig::default().with_expected(true))?;
 
     println!("Best-fit NLL = {:.4}, converged = {}", fit_res.nll, fit_res.converged);
     println!("Observed 95% CLs limit = {:?}", lim_res.observed);
@@ -375,10 +371,12 @@ fn main() -> Result<(), CombineError> {
 
 ### Lower-level kernel API (`hep_combine::load`, `fit`, `find_minima`)
 
-For direct access to `Datacard`, `Model`, Hessian eigenanalysis (`weakest_directions`), and multi-start minima enumeration:
+For direct access to `Datacard`, `Model`, Hessian eigenanalysis (`weakest_directions`), and multi-start minima enumeration (returning typed `EngineResult<T>` as of `v2.0.0`):
 
 ```rust,no_run
-fn main() -> Result<(), String> {
+use hep_combine::error::EngineResult;
+
+fn main() -> EngineResult<()> {
     let (card, model) = hep_combine::load("card.txt", "120", &hep_combine::print)?;
     println!("{}", card.summary());
 
@@ -433,7 +431,7 @@ scan = model.profile_scan(points=25)
 pruned_model, report = model.prune(min_lnn_effect=0.005)
 
 with open("datacard.html", "w") as f:
-    f.write(model.datacard_html("Datacard Inspector"))
+    f.write(model.datacard_html(title="Datacard Inspector"))
 
 # 3. Parametric & RooMultiPdf workspaces (.root, .toml, .json, .hs3)
 ws = hep_combine.load_workspace("hgg_multipdf.toml")

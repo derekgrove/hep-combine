@@ -26,7 +26,7 @@ The Combine-style front end follows Combine's Boost `program_options` parsing ru
 
 - **Output filenames:** By default, uncompressed ROOT outputs are prefixed with `hepCombine*.root` and `hepFitDiagnostics*.root` so R&D runs never overwrite official CMS Combine files. Pass `--combine-filenames` to write `higgsCombine*.root` and `fitDiagnostics*.root`.
 - **Downstream RooFit-object tools:** `hepFitDiagnostics*.root` writes trees (`tree_fit_sb`, `tree_fit_b`, `tree_prefit`) and `shapes_*` directories readable by ROOT and `uproot`, but omits RooFit C++ `RooFitResult` (`fit_s`/`fit_b`), `nuisances_prefit`, `norm_*` `RooArgSet`, and `RooWorkspace` objects. Tools that read those objects (`diffNuisances.py`, `PostFitShapesFromWorkspace`, `combineTool.py -M Impacts`) will not work directly on `hepFitDiagnostics*.root` — use native `hep-combine pulls`, `postfit-shapes`, and `impacts` instead.
-- **Workspace inputs & `--physicsModel`:** On binary `.root` `RooWorkspace` (supported class subset; 1D `FastVerticalInterpHistPdf2` from non-`autoMCStats` `text2workspace.py` is not decoded — pass the datacard instead) or declarative/HS3 workspaces, 5 `-M` methods are supported (`FitDiagnostics`/`MaxLikelihoodFit`, `MultiDimFit`, `Significance`/`ProfileLikelihood`, `AsymptoticLimits`, `GenerateOnly`), and `--physicsModel`/`--PO` apply to datacards only.
+- **Workspace inputs & `--physicsModel`:** The text-datacard path carries the broadest live-Combine parity guarantee. On binary `.root` `RooWorkspace` inputs, decoding covers the verified class subset — including 1D `FastVerticalInterpHistPdf2` (including unequal-bin `text2workspace.py` workspaces with and without `autoMCStats`), binary `CMSHistSum`, `VerticalInterpPdf`, `RooMultiVarGaussian`, `CMSHistFunc` horizontal morphing, nested `RooMultiPdf`, and `RooHistPdf` `intOrder >= 2` (live-verified against Combine `v10.3.1`), while remaining experimental for untested or custom C++ classes — as well as declarative/HS3 workspaces. 5 `-M` methods are supported on workspaces (`FitDiagnostics`/`MaxLikelihoodFit`, `MultiDimFit`, `Significance`/`ProfileLikelihood`, `AsymptoticLimits`, `GenerateOnly`), and `--physicsModel`/`--PO` apply to datacards only.
 
 ### Option B: Native `hep-combine` Subcommands (Recommended for New Workflows)
 
@@ -58,10 +58,11 @@ hep-combine pulls        card.txt --pull-def compatAsym --format markdown
 | Build workspace / physics model | `text2workspace.py card.txt -P ... --PO ... -o ws.root` | Not needed: pass `--model SPEC --po OPT` (or `--model-file`) directly | Pass `--physicsModel SPEC --PO OPT` directly |
 | Maximum-likelihood fit | `combine -M MultiDimFit --algo none card.txt` | `hep-combine fit card.txt [--fix r=0] [--starts 40] [--json f.json] [--provenance]` | `hep-combine combine -M MultiDimFit --algo none card.txt` |
 | Asymptotic CLs / Pmu limits | `combine -M AsymptoticLimits card.txt` + `CollectLimits` | `hep-combine limits cards/*.txt [--blind] [--cl 0.95] [--json limits.json] [--provenance]` | `hep-combine combine -M AsymptoticLimits card.txt` |
+| Shared-background mass/signal grid | Loop `text2workspace.py` + `combine` per point | `hep-combine signal-grid base.txt --grid grid.json --out res.json` | — |
 | Discovery significance | `combine -M Significance card.txt [-t -1 --expectSignal 1]` | `hep-combine significance card.txt [--expected --expect-signal 1] [--uncapped] [--provenance]` | `hep-combine combine -M Significance card.txt` |
-| Pre/post-fit diagnostics & plots | `combine -M FitDiagnostics --saveShapes --saveWithUncertainties` + plot scripts | `hep-combine diagnostics card.txt --out diag/ [--toys 200] [--do95] [--groups g.toml]` | `hep-combine combine -M FitDiagnostics card.txt --saveShapes --saveWithUncertainties` |
-| Nuisance impacts | `combineTool.py -M Impacts` (3 stages) + `plotImpacts.py` | `hep-combine impacts card.txt --out impacts/ [--expected]` | — |
-| Nuisance pull table | `diffNuisances.py fitDiagnostics.root` | `hep-combine pulls card.txt [--pull-def compatAsym] [--format markdown\|latex\|json]` | — |
+| Pre/post-fit diagnostics & plots | `combine -M FitDiagnostics --saveShapes --saveWithUncertainties` + plot scripts | `hep-combine diagnostics card.txt --out diag/ [--toys 200] [--do95] [--profile-nuisances] [--groups g.toml]` | `hep-combine combine -M FitDiagnostics card.txt --saveShapes --saveWithUncertainties` |
+| Nuisance impacts | `combineTool.py -M Impacts` (3 stages) + `plotImpacts.py` | `hep-combine impacts card.txt --out impacts/ [--poi P] [--approx profile\|linear-newton] [--expected]` | `hep-combine combine -M MultiDimFit --algo impact -P <nuis> card.txt` |
+| Nuisance pull table | `diffNuisances.py fitDiagnostics.root` | `hep-combine pulls card.txt [--pull-def compatAsym] [--combine-bug-compat] [--profile-nuisances] [--format markdown\|latex\|json]` | — |
 | 1D likelihood scan (+ breakdown) | `combine -M MultiDimFit --algo grid --points 50` + `plot1DScan.py` | `hep-combine scan card.txt --points 50 [--breakdown syst] [--json s.json] [--out s.pdf]` | `hep-combine combine -M MultiDimFit --algo grid --points 50 card.txt` |
 | 2D likelihood contour | `combine -M MultiDimFit --algo contour2d` | `hep-combine contour card.txt --pois r1,r2 --out c2d.pdf` | `hep-combine combine -M MultiDimFit --algo contour2d card.txt` |
 | Goodness-of-Fit (`saturated`/`KS`/`AD`) | `combine -M GoodnessOfFit --algo ... -t 500` + `CollectGoodnessOfFit` + `plotGof.py` | `hep-combine gof card.txt --algo saturated\|ks\|ad --toys 500 --json gof.json [--plot g.pdf]` | `hep-combine combine -M GoodnessOfFit --algo saturated -t 500 --toysFrequentist card.txt` |
@@ -98,6 +99,14 @@ hep-combine pulls        card.txt --pull-def compatAsym --format markdown
 | *(parametric weighted data)* | `parametric-fit --asymptotic-error` / `--sumw2` | `--asymptotic-error` computes exact Huber–White/Langenbruch sandwich $H^{-1} J H^{-1}$; `--sumw2` matches RooFit `SumW2Error` $H_1^{-1} H_2 H_1^{-1}$ |
 | `--quirks strict\|safe\|list` | *(native is always exact)* | Controls documented Combine compatibility quirks (Section 4) |
 | *(new)* | `--provenance` | Stamps crate version + input SHA-256 (and shape file digests) into `fit`, `limits`, and `significance` outputs |
+
+### 3.1 Physics-Model Defaults & Convention Differences (`v2.0.0`)
+
+- **`STXSModels:stage0` vs `STXSModels:stage0PerProc`:** Starting in `v2.0.0`, `STXSModels:stage0` matches CMS Combine's `StageZero(denominator="WW")` ratio parameterization (`mu_XS_<P>_x_BR_WW`, `mu_BR_<D>_r_BR_WW`; `STXSModels:stage0ZZ` uses `denominator="ZZ"`). The per-production-mode signal-strength model (`r_ggH`, `r_qqH`, `r_VH`, `r_ttH`, `r_bbH`, `r_tH`) moved to **`STXSModels:stage0PerProc`** (aliases `stage0_per_proc`, `stage0SignalStrengths`).
+- **`K1`/`K2` (`c5`/`c7`) `kappa_mu` auto-detection:** Starting in `v2.0.0`, `K1` and `K2` automatically create and float a dedicated `kappa_mu` nuisance whenever the datacard contains an `hmm` ($H \to \mu\mu$) signal process (matching Combine's `LHCHCGModels.py` `promote_hmm = True`), rather than tying $H \to \mu\mu$ to `kappa_tau`. Pass `--PO dohmm=0` to tie $H \to \mu\mu$ to `kappa_tau` explicitly.
+- **`HHModel` scope:** `HHModel` implements the ggF (3-sample) and VBF (6-sample) quadratic coupling-interference algebra per `(channel, final_state)` group without the external CMS HH tool's default NNLO k-factor, $\kappa$-dependent BR, or single-H scaling corrections.
+- **Native `impacts` $\Delta\mathrm{NLL} = 0.5$ vs Combine `0.4945`:** Native `hep-combine impacts` finds exact $\Delta\mathrm{NLL} = 0.5$ ($68.27\%$ CL) profile crossings, whereas `combineTool.py -M Impacts` uses `--robustFit 1` ($\Delta\mathrm{NLL} = 0.4945$, $68.00\%$ CL). Native nuisance intervals and $\Delta r$ impacts are therefore systematically `~0.55%` wider ($\sqrt{0.5 / 0.4945} \approx 1.0055$).
+- **Top-level `RooExtendPdf` on disjoint sideband `fit_ranges`:** On named/disjoint sideband fit ranges, `hep-combine` evaluates the self-consistent truncated extended likelihood ($N_{\text{eff}} = \sum \nu_c f_c(U)$ over the union $U$ of fit ranges, matching RooFit's `RooAddPdf` behavior to `< 1e-12`). By contrast, RooFit's `fitTo(Range(...))` on a standalone top-level `RooExtendPdf` does not scale the expected yield $N$ to the fit range and keeps the wrapped PDF normalized over the full observable domain, so blinded sideband fits on a bare `RooExtendPdf` yield different normalization and slope values between the two tools.
 
 ---
 
@@ -150,7 +159,7 @@ In `limits` and `significance` (which accept multiple datacards), `provenance` i
 
 ## 6. Rust & Python API Facade (`hep_combine::api`)
 
-For programmatic workflows, `hep_combine::api` provides a narrow 12-function facade over `BinnedModel` and `WorkspaceModel` with typed `CombineError` variants (`Io`, `Datacard`, `RootData`, `Unsupported`, `UnknownName`, `Numerical`, `Schema`, `Cli`, `Other`) and `#[derive(Serialize)]` summaries carrying `RunProvenance`:
+As of `v2.0.0`, **`hep_combine::api`, `hep_combine::error`, and the crate-root re-exports** are the SemVer-stable Rust API surface (internal engine modules are `#[doc(hidden)]`, and public enums / extensible option & result structs are `#[non_exhaustive]`). `hep_combine::api` provides a narrow 16-function facade over `BinnedModel` and `WorkspaceModel` with typed `CombineError` variants (`Io`, `Datacard`, `RootData`, `Unsupported`, `UnknownName`, `Numerical`, `Schema`, `Cli`, `Other`) and `#[derive(Serialize)]` summaries carrying `RunProvenance`:
 
 1. `load_binned(path, mass)`
 2. `load_workspace(path, opts)`
@@ -164,8 +173,12 @@ For programmatic workflows, `hep_combine::api` provides a narrow 12-function fac
 10. `goodness_of_fit(model, opts)`
 11. `hybrid_limits(model, opts)`
 12. `export_pyhf(model)`
+13. `signal_grid(model, points, opts)`
+14. `expected_significance_gradient(model, expect_signal)`
+15. `fit_poi_gradient(model, poi_name)`
+16. `assess_asymptotic_validity(model, opts)`
 
-The PyO3 Python bindings (`bindings/python/`) map `CombineError` kinds directly to Python exceptions (`OSError`, `ValueError`, `NotImplementedError`, `RuntimeError`), release the Python GIL during heavy Rust compute (`fit`, `limits`, `significance`, `impacts`, `profile_scan`, `envelope_scan`, `bias_study`), and expose `api_fit`, `api_limits`, `api_significance`, and `provenance_sha256` helpers:
+The PyO3 Python bindings (`bindings/python/`) map `CombineError` kinds directly to Python exceptions (`OSError`, `ValueError`, `NotImplementedError`, `RuntimeError`), release the Python GIL during heavy Rust compute (`fit`, `limits`, `significance`, `impacts`, `profile_scan`, `envelope_scan`, `bias_study`, `signal_grid`, `expected_significance_gradient`, `fit_poi_gradient`, `asymptotic_validity`), require **keyword-only arguments after the first positional argument** in `v2.0.0`, and expose `api_fit`, `api_limits`, `api_significance`, `signal_grid`, `expected_significance_gradient`, `asymptotic_validity`, and `provenance_sha256` helpers:
 
 ```python
 import hep_combine
