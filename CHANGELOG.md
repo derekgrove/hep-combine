@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [2.0.1] - 2026-12-10
+
+### Changed
+
+- **Cross-platform CI & MCMC test stabilization:** Increased HMC/MH sample budgets in Linux x86_64 / macOS arm64 integration tests (`tests/wave1a_toys.rs`, `tests/wave4_cli.rs`, `tests/wave4_tier4.rs`) and relaxed wall-clock timing thresholds in shared-runner performance tests (`tests/wave2_perf_pdfs.rs`, `tests/wave3a_arch_model.rs`, `tests/wave5_rnd_signal_grid.rs`) so both CERN GitLab CI and GitHub Actions (Linux x86_64/aarch64 & macOS universal2 Python `abi3` wheels + sdist) pass cleanly.
+- Library, CLI, and Python API behavior is identical to `2.0.0`.
+
+---
+
 ## [2.0.0] - 2026-12-10
 
 ### Breaking Changes (v2.0.0)
