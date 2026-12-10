@@ -2706,6 +2706,12 @@ impl Model {
                 self.names.len()
             ));
         }
+        if constraint.has_global_observable() {
+            let gobs_nom = constraint.nominal_gobs();
+            let gobs_b = constraint.default_gobs_bounds(self.bounds[param_idx]);
+            self.gobs[param_idx] = gobs_nom;
+            self.gobs_bounds[param_idx] = gobs_b;
+        }
         let idx = self.exotic_constraints.len();
         self.structure_mut().exotic_constraints.push(constraint);
         Ok(idx)
@@ -2821,7 +2827,9 @@ impl Model {
                 return Some(sample_within(lo, hi, || rng.gamma(self.gobs[k] + 1.0)));
             }
             if let Some(ex) = self.exotic_constraints.iter().find(|ex| ex.param_idx() == k) {
-                return Some(sample_within(lo, hi, || ex.sample(rng)));
+                return Some(sample_within(lo, hi, || {
+                    ex.sample_with_gobs(self.gobs[k], rng)
+                }));
             }
         }
         if self.has_uniform_prior(k) {
@@ -2859,6 +2867,15 @@ impl Model {
             } else {
                 sample_within(lo, hi, || rng.poisson(mu))
             };
+        }
+        for ex in &self.exotic_constraints {
+            let k = ex.param_idx();
+            if self.is_constraint_ignored(k) || self.constant.contains(&k) {
+                continue;
+            }
+            if let Some(drawn) = ex.sample_gobs(params[k], self.gobs_bounds[k], rng) {
+                gobs[k] = drawn;
+            }
         }
         let nu_c = self.cell_coeffs(params);
         let nu_b = self.sum_by_bin(self.cell_yields(params).into_iter());
@@ -4636,7 +4653,7 @@ impl Model {
             if self.ignored_constraints.contains(&idx) {
                 continue;
             }
-            let (enll, _) = ex.nll_and_grad(params[idx]);
+            let (enll, _) = ex.nll_and_grad_with_gobs(params[idx], gobs[idx]);
             if !enll.is_finite() {
                 return f64::INFINITY;
             }
@@ -4723,7 +4740,7 @@ impl Model {
             if self.ignored_constraints.contains(&idx) {
                 continue;
             }
-            let (enll, egrad) = ex.nll_and_grad(params[idx]);
+            let (enll, egrad) = ex.nll_and_grad_with_gobs(params[idx], gobs[idx]);
             if !enll.is_finite() || !egrad.is_finite() {
                 return (f64::INFINITY, vec![0.0; params.len()]);
             }
@@ -4813,7 +4830,7 @@ impl Model {
             if self.ignored_constraints.contains(&idx) {
                 continue;
             }
-            let (enll, egrad, ehess) = ex.nll_grad_hess(params[idx]);
+            let (enll, egrad, ehess) = ex.nll_grad_hess_with_gobs(params[idx], self.gobs[idx]);
             if !enll.is_finite() || !egrad.is_finite() || !ehess.is_finite() {
                 return (f64::INFINITY, vec![0.0; n_params], vec![0.0; n_params]);
             }

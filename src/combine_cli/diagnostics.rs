@@ -70,13 +70,15 @@ fn tree_nuisances(card: &Datacard, m: &Model) -> Vec<Nuisance> {
         let param_line = card.params.iter().any(|p| p.name == *name);
         let ln = card.lognormals.iter().find(|l| l.name == *name);
         let shape = card.shape_systs.iter().find(|s| s.name == *name);
+        let exotic = m.exotic_constraints.iter().find(|ex| ex.name() == name);
         let effect = param_line
             || ln.is_some_and(|l| l.effects.iter().any(|e| live(card, e.cell)))
             || shape.is_some_and(|s| s.scales.iter().any(|&(c, _)| live(card, c)))
             || card
                 .gammas
                 .iter()
-                .any(|g| g.name == *name && !g.alphas.is_empty());
+                .any(|g| g.name == *name && !g.alphas.is_empty())
+            || exotic.is_some();
         let Some(k) = m.names.iter().position(|n| n == name) else {
             continue;
         };
@@ -84,10 +86,15 @@ fn tree_nuisances(card: &Datacard, m: &Model) -> Vec<Nuisance> {
             continue;
         }
         let flat = ln.is_some_and(|l| l.flat) || shape.is_some_and(|s| s.kind == "shapeU");
+        let constrained = if let Some(ex) = exotic {
+            ex.has_global_observable()
+        } else {
+            param_line || !flat
+        };
         out.push(Nuisance {
             name: name.clone(),
             param: Param::Model(k),
-            constrained: param_line || !flat,
+            constrained,
             frozen: false,
         });
     }

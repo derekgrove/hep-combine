@@ -265,8 +265,9 @@ fn structure_errors_on_the_text() {
     assert_eq!(lines("mixedNuisanceTypes"), [16]);
     assert_eq!(r.of("mixedNuisanceTypes").next().unwrap().at.columns, Some((5, 7)));
     assert_eq!(lines("unknownDirective"), [18, 24]);
-    assert_eq!(lines("notSupportedByHepCombine"), [19]);
-    assert!(r.of("notSupportedByHepCombine").all(|f| f.severity != Severity::Error));
+    // Line 19 (`unif`) is supported by hep-combine (`REV-44`), so no `notSupportedByHepCombine`
+    // finding is emitted on exotic constraint types.
+    assert_eq!(lines("notSupportedByHepCombine"), Vec::<usize>::new());
     assert_eq!(lines("unknownName"), [20, 25, 22, 21]);
     assert_eq!(lines("badSyntax"), [22, 23]);
     assert_eq!(lines("badNumber"), [6, 25]);

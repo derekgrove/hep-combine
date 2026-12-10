@@ -138,6 +138,14 @@ pub fn asimov_fitted(model: &Model, r: f64) -> Result<(Model, FitResult), String
             gobs[k] = b.point[k].clamp(model.gobs_bounds[k].0, model.gobs_bounds[k].1);
         }
     }
+    for ex in &model.exotic_constraints {
+        let k = ex.param_idx();
+        if !model.is_constraint_ignored(k) {
+            if let Some(g_val) = ex.asimov_gobs_for_param(b.point[k], model.gobs_bounds[k]) {
+                gobs[k] = g_val;
+            }
+        }
+    }
     Ok((model.with_data(Some(counts), Some(gobs), Some(x)), b))
 }
 

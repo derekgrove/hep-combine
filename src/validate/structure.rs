@@ -87,8 +87,6 @@ pub struct Card {
 
 /// The pdf types and directives Combine knows (`parseCard`).
 const KNOWN: &[&str] = &["lnN", "lnU", "gmM", "trG", "gmN", "unif", "dFD", "dFD2", "constr", "param", "flatParam", "extArg", "rateParam", "discrete", "edit", "group", "autoMCStats"];
-/// Those `datacard.rs` stops on.
-const NOT_IN_HEP_COMBINE: &[&str] = &["gmM", "trG", "unif", "dFD", "dFD2"];
 
 fn is_entry_pdf(pdf: &str) -> bool {
     matches!(pdf, "lnN" | "lnU" | "gmM" | "trG" | "gmN" | "unif" | "dFD" | "dFD2") || pdf.starts_with("shape")
@@ -436,9 +434,6 @@ pub fn read(path: &str, text: &str, o: &Options, files: &mut Files, findings: &m
             _ => (0, &[][..]),
         };
         let _ = args_n;
-        if NOT_IN_HEP_COMBINE.contains(&pdf) {
-            out.at("notSupportedByHepCombine", Severity::Info, n, Some(&words[1]), format!("'{pdf}' ({name}) is valid for Combine but not supported by hep-combine (its reader stops here)"));
-        }
         match pdf {
             p if is_entry_pdf(p) => {}
             "constr" => {

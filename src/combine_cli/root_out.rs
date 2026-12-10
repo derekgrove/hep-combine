@@ -40,7 +40,7 @@ pub(super) fn active_i_toy(o: &Options) -> i32 {
         k as i32
     } else if o.toys == -1 && o.toys_file.is_none() {
         -1
-    } else if o.toys_file.is_some() {
+    } else if o.toys_file.is_some() && o.toys != 0 {
         1
     } else {
         0

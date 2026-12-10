@@ -921,34 +921,49 @@ impl ToyGeneratorState {
 
     /// Lazily compute and cache the Asimov Fisher-information [`crate::fit::Metric`] at
     /// `self.base_params` for Hessian-preconditioned toy test-statistic minimisations (`PERF-02`, `TOY-14`).
+    ///
+    /// Computes `Metric::from_model` outside `OnceLock::get_or_init` so a nested rayon parallel
+    /// iterator inside `Metric::from_model` can never deadlock on re-entrant `OnceLock`
+    /// initialization if a worker steals another task calling `metric()` on the same state (`REV-03`).
     pub(crate) fn metric(&self, model: &Model) -> Option<&crate::fit::Metric> {
-        self.metric
-            .get_or_init(|| {
-                let (exp_counts, bb_x) = if self.expected_counts.len() == model.bins.len() {
-                    let bb = if self.bb_x_hat.len() == model.bins.len() {
-                        self.bb_x_hat.clone()
-                    } else {
-                        model.bb_gobs.clone()
-                    };
-                    (self.expected_counts.clone(), bb)
-                } else {
-                    model.expected(&self.base_params)
-                };
-                let mut gobs = model.gobs.clone();
-                for c in &model.constraints {
-                    if !model.constant.contains(&c.index) {
-                        gobs[c.index] = self.base_params[c.index];
-                    }
+        if let Some(cached) = self.metric.get() {
+            return cached.as_ref();
+        }
+        let (exp_counts, bb_x) = if self.expected_counts.len() == model.bins.len() {
+            let bb = if self.bb_x_hat.len() == model.bins.len() {
+                self.bb_x_hat.clone()
+            } else {
+                model.bb_gobs.clone()
+            };
+            (self.expected_counts.clone(), bb)
+        } else {
+            model.expected(&self.base_params)
+        };
+        let mut gobs = model.gobs.clone();
+        for c in &model.constraints {
+            if !model.constant.contains(&c.index) {
+                gobs[c.index] = self.base_params[c.index];
+            }
+        }
+        for &k in &model.poisson {
+            if !model.constant.contains(&k) {
+                gobs[k] = self.base_params[k].max(0.0);
+            }
+        }
+        for ex in &model.exotic_constraints {
+            let k = ex.param_idx();
+            if !model.constant.contains(&k) && !model.is_constraint_ignored(k) {
+                if let Some(g_val) =
+                    ex.asimov_gobs_for_param(self.base_params[k], model.gobs_bounds[k])
+                {
+                    gobs[k] = g_val;
                 }
-                for &k in &model.poisson {
-                    if !model.constant.contains(&k) {
-                        gobs[k] = self.base_params[k].max(0.0);
-                    }
-                }
-                let asimov = model.with_data(Some(exp_counts), Some(gobs), Some(bb_x));
-                crate::fit::Metric::from_model(&asimov, &self.base_params, &[])
-            })
-            .as_ref()
+            }
+        }
+        let asimov = model.with_data(Some(exp_counts), Some(gobs), Some(bb_x));
+        let computed = crate::fit::Metric::from_model(&asimov, &self.base_params, &[]);
+        let _ = self.metric.set(computed);
+        self.metric.get().and_then(Option::as_ref)
     }
 
     /// Prepare the generating state once before throwing `n_toys` parallel pseudo-experiments
@@ -1173,6 +1188,15 @@ impl ToyGeneratorState {
                 crate::model::sample_within(lo, hi, || rng.poisson(mu))
             };
         }
+        for ex in &model.exotic_constraints {
+            let k = ex.param_idx();
+            if model.is_constraint_ignored(k) || model.constant.contains(&k) {
+                continue;
+            }
+            if let Some(drawn) = ex.sample_gobs(self.base_params[k], model.gobs_bounds[k], rng) {
+                gobs[k] = drawn;
+            }
+        }
         let mut bb_gobs = model.bb_gobs.clone();
         for (j, slot) in bb_gobs.iter_mut().enumerate().take(model.bins.len()) {
             if model.bb[j] && model.bb_frozen[j].is_none() {
@@ -1244,6 +1268,18 @@ impl ToyGeneratorState {
                         poisson_icdf_truncated(mu, lo, hi, u)
                     };
                 }
+                for ex in &model.exotic_constraints {
+                    let k = ex.param_idx();
+                    if model.is_constraint_ignored(k) || model.constant.contains(&k) {
+                        continue;
+                    }
+                    let mut ex_rng = Rng::new(derive_toy_seed(toy_seed, 0xE071_C60B, k));
+                    if let Some(drawn) =
+                        ex.sample_gobs(self.base_params[k], model.gobs_bounds[k], &mut ex_rng)
+                    {
+                        gobs[k] = drawn;
+                    }
+                }
                 let mut bb_gobs = model.bb_gobs.clone();
                 for (j, slot) in bb_gobs.iter_mut().enumerate().take(model.bins.len()) {
                     if model.bb[j] && model.bb_frozen[j].is_none() {
@@ -1289,6 +1325,15 @@ impl ToyGeneratorState {
                         }
                         if model.poisson.contains(&k) {
                             *val = gamma_icdf_truncated(model.gobs[k] + 1.0, lo, hi, u);
+                            continue;
+                        }
+                        if let Some(ex) =
+                            model.exotic_constraints.iter().find(|ex| ex.param_idx() == k)
+                        {
+                            let mut ex_rng = Rng::new(derive_toy_seed(toy_seed, 0xE071_C9A7, k));
+                            *val = crate::model::sample_within(lo, hi, || {
+                                ex.sample_with_gobs(model.gobs[k], &mut ex_rng)
+                            });
                             continue;
                         }
                     }
@@ -2306,4 +2351,71 @@ pub(crate) fn parse_f64_vec(
                 .ok_or_else(|| format!("{ctx}: expected finite number in '{key}'"))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod rev03_reentrancy_tests {
+    use super::*;
+    use crate::datacard::parse;
+
+    /// Regression test for `REV-03`: calling `ToyGeneratorState::metric(model)` directly inside a
+    /// `par_iter` on a 2-thread rayon pool 10,000 times must NEVER deadlock via nested `OnceLock`
+    /// re-entrancy when `Metric::from_model` runs its own parallel Hessian pass.
+    #[test]
+    fn toy_generator_state_metric_reentrant_par_iter_never_deadlocks() {
+        let card = "\
+imax 2
+jmax 1
+kmax 2
+bin          sr     cr
+observation  215    400
+bin          sr     sr     cr     cr
+process      sig    bkg    sig    bkg
+process      0      1      0      1
+rate         20.0   100.0  0.0    400.0
+bnorm lnN    -      1.25   -      -
+xtrap lnN    -      1.10   -      1.02
+";
+        let dc = parse("rev03_metric.txt", card).expect("valid card");
+        let model = Model::new(&dc, None).expect("valid model");
+        let base_state = ToyGeneratorState::prepare(
+            &model,
+            &[(model.poi.clone(), 0.0)],
+            ToyMode::Frequentist,
+        )
+        .expect("prepare");
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .expect("2-thread rayon pool");
+        let (tx, rx) = std::sync::mpsc::channel::<usize>();
+        let m_clone = model.clone();
+        std::thread::spawn(move || {
+            let count = pool.install(|| {
+                // Exercise fresh uninitialized OnceLock states across 10,000 parallel waves
+                // where multiple tasks race on `state.metric(&m_clone)` inside a 2-thread pool.
+                let mut total = 0usize;
+                for wave in 0..500usize {
+                    let state = base_state.with_proposal(
+                        base_state.base_params().to_vec(),
+                        base_state.expected_counts().to_vec(),
+                        base_state.bb_x_hat().to_vec(),
+                    );
+                    let hits: usize = (0..20usize)
+                        .into_par_iter()
+                        .map(|_| usize::from(state.metric(&m_clone).is_some()))
+                        .sum();
+                    assert_eq!(hits, 20, "wave {wave} metric init");
+                    total += hits;
+                }
+                total
+            });
+            let _ = tx.send(count);
+        });
+        let total = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("REV-03 deadlock: ToyGeneratorState::metric hung on 2-thread rayon pool");
+        assert_eq!(total, 10_000);
+    }
 }

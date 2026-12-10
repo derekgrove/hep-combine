@@ -282,6 +282,7 @@ impl HybridNewOptions {
 }
 
 /// Hypothesis test evaluation at a single signal-strength point `r`.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct HypoTestPoint {
     /// Tested signal strength `r`.
@@ -292,13 +293,17 @@ pub struct HypoTestPoint {
     pub q_sb: Vec<f64>,
     /// Toy test-statistic distribution under the B-only hypothesis ($\mu = 0$).
     pub q_b: Vec<f64>,
+    /// Optional importance-sampling weights paired with `q_sb` (`None` for unweighted toys).
+    pub w_sb: Option<Vec<f64>>,
+    /// Optional importance-sampling weights paired with `q_b` (`None` for unweighted toys).
+    pub w_b: Option<Vec<f64>>,
     /// $\mathrm{CL}_{s+b} = p_\mu$.
     pub clsb: f64,
-    /// Binomial standard error on $\mathrm{CL}_{s+b}$.
+    /// Standard error on $\mathrm{CL}_{s+b}$ (Clopper–Pearson for unweighted, Horvitz–Thompson for weighted).
     pub clsb_err: f64,
     /// $\mathrm{CL}_b = 1 - p_b$.
     pub clb: f64,
-    /// Binomial standard error on $\mathrm{CL}_b$.
+    /// Standard error on $\mathrm{CL}_b$ (Clopper–Pearson for unweighted, Horvitz–Thompson for weighted).
     pub clb_err: f64,
     /// $\mathrm{CL}_s = \mathrm{CL}_{s+b} / \mathrm{CL}_b$ (`f64::NAN` if $\mathrm{CL}_b = 0$,
     /// never silently `0.0`, per `TOY-01`; valid values are uncapped to match RooStats).
@@ -309,7 +314,8 @@ pub struct HypoTestPoint {
 }
 
 impl HypoTestPoint {
-    /// Build a [`HypoTestPoint`] from observed `q_obs` and toy samples `(q_sb, q_b)` under `tail`.
+    /// Build an unweighted [`HypoTestPoint`] from observed `q_obs` and toy samples `(q_sb, q_b)`
+    /// under `tail`.
     pub fn from_samples(
         r: f64,
         q_obs: f64,
@@ -324,6 +330,8 @@ impl HypoTestPoint {
             q_obs,
             q_sb,
             q_b,
+            w_sb: None,
+            w_b: None,
             clsb,
             clsb_err,
             clb,
@@ -333,13 +341,89 @@ impl HypoTestPoint {
         }
     }
 
-    /// Recompute `(clsb, clsb_err, clb, clb_err, cls, cls_err)` at an arbitrary threshold `q_val`.
+    /// Build a [`HypoTestPoint`] from observed `q_obs`, toy samples `(q_sb, q_b)`, and optional
+    /// importance-sampling weights `(w_sb, w_b)` under `tail` (`REV-02`).
+    pub fn from_weighted_samples(
+        r: f64,
+        q_obs: f64,
+        q_sb: Vec<f64>,
+        w_sb: Option<Vec<f64>>,
+        q_b: Vec<f64>,
+        w_b: Option<Vec<f64>>,
+        tail: TailDirection,
+    ) -> Result<Self, String> {
+        if let Some(ref w) = w_sb {
+            if w.len() != q_sb.len() {
+                return Err(format!(
+                    "HypoTestPoint: w_sb length ({}) != q_sb length ({})",
+                    w.len(),
+                    q_sb.len()
+                ));
+            }
+            if let Some(bad) = w.iter().find(|&&v| !v.is_finite() || v < 0.0) {
+                return Err(format!(
+                    "HypoTestPoint: invalid S+B importance weight {bad} (must be finite and >= 0)"
+                ));
+            }
+        }
+        if let Some(ref w) = w_b {
+            if w.len() != q_b.len() {
+                return Err(format!(
+                    "HypoTestPoint: w_b length ({}) != q_b length ({})",
+                    w.len(),
+                    q_b.len()
+                ));
+            }
+            if let Some(bad) = w.iter().find(|&&v| !v.is_finite() || v < 0.0) {
+                return Err(format!(
+                    "HypoTestPoint: invalid B-only importance weight {bad} (must be finite and >= 0)"
+                ));
+            }
+        }
+        let (clsb, clsb_err, clb, clb_err, cls, cls_err) = compute_cls_stats_weighted(
+            q_obs,
+            &q_sb,
+            w_sb.as_deref(),
+            &q_b,
+            w_b.as_deref(),
+            tail,
+        );
+        Ok(HypoTestPoint {
+            r,
+            q_obs,
+            q_sb,
+            q_b,
+            w_sb,
+            w_b,
+            clsb,
+            clsb_err,
+            clb,
+            clb_err,
+            cls,
+            cls_err,
+        })
+    }
+
+    /// Returns `true` when this point carries importance-sampling weights on either ensemble.
+    pub fn is_weighted(&self) -> bool {
+        self.w_sb.is_some() || self.w_b.is_some()
+    }
+
+    /// Recompute `(clsb, clsb_err, clb, clb_err, cls, cls_err)` at an arbitrary threshold `q_val`,
+    /// using importance weights and Horvitz–Thompson variance whenever `w_sb`/`w_b` are present.
     pub fn recompute_at_q(
         &self,
         q_val: f64,
         tail: TailDirection,
     ) -> (f64, f64, f64, f64, f64, f64) {
-        compute_cls_stats(q_val, &self.q_sb, &self.q_b, tail)
+        compute_cls_stats_weighted(
+            q_val,
+            &self.q_sb,
+            self.w_sb.as_deref(),
+            &self.q_b,
+            self.w_b.as_deref(),
+            tail,
+        )
     }
 
     /// Value and uncertainty of the exclusion metric (`CLs` or `Pmu`) at the observed `q_obs`.
@@ -350,18 +434,33 @@ impl HypoTestPoint {
         }
     }
 
-    /// Number of B-only toys in the observed tail (`k_b`).
+    /// Raw (unweighted) count of B-only toys in the observed tail (`k_b`).
+    /// For importance-weighted points, see [`Self::weighted_k_b`].
     pub fn k_b(&self, tail: TailDirection) -> usize {
         count_tail(&self.q_b, self.q_obs, tail)
     }
 
-    /// Number of S+B toys in the observed tail (`k_sb`).
+    /// Raw (unweighted) count of S+B toys in the observed tail (`k_sb`).
+    /// For importance-weighted points, see [`Self::weighted_k_sb`].
     pub fn k_sb(&self, tail: TailDirection) -> usize {
         count_tail(&self.q_sb, self.q_obs, tail)
     }
 
+    /// Weighted tail sum of B-only toys in the observed tail ($\sum_{i \in \mathrm{tail}} w_{b,i}$,
+    /// equal to `k_b() as f64` for unweighted points).
+    pub fn weighted_k_b(&self, tail: TailDirection) -> f64 {
+        weighted_tail_sum(&self.q_b, self.w_b.as_deref(), self.q_obs, tail)
+    }
+
+    /// Weighted tail sum of S+B toys in the observed tail ($\sum_{i \in \mathrm{tail}} w_{sb,i}$,
+    /// equal to `k_sb() as f64` for unweighted points).
+    pub fn weighted_k_sb(&self, tail: TailDirection) -> f64 {
+        weighted_tail_sum(&self.q_sb, self.w_sb.as_deref(), self.q_obs, tail)
+    }
+
     /// Expected `(metric, metric_err)` at background-only quantile `quantile` $\in [0, 1]$
-    /// (Combine's `applyClsQuantile` algorithm, with OOB-safe clamping).
+    /// (Combine's `applyClsQuantile` algorithm, with OOB-safe clamping and exact importance-weight
+    /// support when `w_sb`/`w_b` are present).
     pub fn expected_metric(
         &self,
         quantile: f64,
@@ -382,33 +481,84 @@ impl HypoTestPoint {
             ));
         }
 
-        let mut sb_sorted = self.q_sb.clone();
-        let mut b_sorted = self.q_b.clone();
-        sb_sorted.sort_by(f64::total_cmp);
-        b_sorted.sort_by(f64::total_cmp);
+        let sb_len = self.q_sb.len();
+        let b_len = self.q_b.len();
+        let mut sb_sorted: Vec<(f64, f64)> = match self.w_sb.as_deref() {
+            Some(w) if w.len() == sb_len => {
+                self.q_sb.iter().copied().zip(w.iter().copied()).collect()
+            }
+            _ => self.q_sb.iter().copied().map(|q| (q, 1.0)).collect(),
+        };
+        let mut b_sorted: Vec<(f64, f64)> = match self.w_b.as_deref() {
+            Some(w) if w.len() == b_len => {
+                self.q_b.iter().copied().zip(w.iter().copied()).collect()
+            }
+            _ => self.q_b.iter().copied().map(|q| (q, 1.0)).collect(),
+        };
+        sb_sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        b_sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-        let n_sb = sb_sorted.len() as f64;
-        let n_b = b_sorted.len() as f64;
+        // Build exact directional cumulative weight tables (suffix for Right, prefix for Left)
+        // so tail sums never suffer catastrophic subtraction cancellation.
+        let (cum_sb, cum_b, total_w_b) = match tail {
+            TailDirection::Right => {
+                let mut suff_sb = vec![0.0_f64; sb_len + 1];
+                for i in (0..sb_len).rev() {
+                    suff_sb[i] = suff_sb[i + 1] + sb_sorted[i].1;
+                }
+                let mut suff_b = vec![0.0_f64; b_len + 1];
+                for i in (0..b_len).rev() {
+                    suff_b[i] = suff_b[i + 1] + b_sorted[i].1;
+                }
+                let tot_b = suff_b[0];
+                (suff_sb, suff_b, tot_b)
+            }
+            TailDirection::Left => {
+                let mut pref_sb = vec![0.0_f64; sb_len + 1];
+                for i in 0..sb_len {
+                    pref_sb[i + 1] = pref_sb[i] + sb_sorted[i].1;
+                }
+                let mut pref_b = vec![0.0_f64; b_len + 1];
+                for i in 0..b_len {
+                    pref_b[i + 1] = pref_b[i] + b_sorted[i].1;
+                }
+                let tot_b = pref_b[b_len];
+                (pref_sb, pref_b, tot_b)
+            }
+        };
 
-        // Evaluate (metric, q_thresh) at every B-only toy in O((N_sb + N_b) log N_sb).
-        let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(b_sorted.len());
-        for &qb in &b_sorted {
-            let (k_sb, k_b) = match tail {
+        if !(total_w_b > 0.0 && total_w_b.is_finite()) {
+            return Err(format!(
+                "expected_metric at r={}: B-only toy weights sum to {total_w_b}",
+                g(self.r, 5)
+            ));
+        }
+
+        let n_sb = sb_len as f64;
+        let n_b = b_len as f64;
+
+        // Evaluate (metric, q_thresh, b_weight) at every positive-weight B-only toy in O((N_sb + N_b) log N_sb).
+        let mut triples: Vec<(f64, f64, f64)> = Vec::with_capacity(b_len);
+        for &(qb, wb) in &b_sorted {
+            if !wb.is_finite() || wb <= 0.0 {
+                continue;
+            }
+            let (sum_w_sb, sum_w_b) = match tail {
                 TailDirection::Right => {
                     let cut = qb - TAIL_EPS;
-                    let idx_sb = sb_sorted.partition_point(|&v| v < cut);
-                    let idx_b = b_sorted.partition_point(|&v| v < cut);
-                    (sb_sorted.len() - idx_sb, b_sorted.len() - idx_b)
+                    let idx_sb = sb_sorted.partition_point(|&(v, _)| v < cut);
+                    let idx_b = b_sorted.partition_point(|&(v, _)| v < cut);
+                    (cum_sb[idx_sb], cum_b[idx_b])
                 }
                 TailDirection::Left => {
                     let cut = qb + TAIL_EPS;
-                    let idx_sb = sb_sorted.partition_point(|&v| v <= cut);
-                    let idx_b = b_sorted.partition_point(|&v| v <= cut);
-                    (idx_sb, idx_b)
+                    let idx_sb = sb_sorted.partition_point(|&(v, _)| v <= cut);
+                    let idx_b = b_sorted.partition_point(|&(v, _)| v <= cut);
+                    (cum_sb[idx_sb], cum_b[idx_b])
                 }
             };
-            let p_sb = k_sb as f64 / n_sb;
-            let p_b = k_b as f64 / n_b;
+            let p_sb = (sum_w_sb / n_sb).min(1.0);
+            let p_b = (sum_w_b / n_b).min(1.0);
             let val = match rule {
                 HybridRule::Cls => {
                     if p_b > 0.0 {
@@ -419,41 +569,63 @@ impl HypoTestPoint {
                 }
                 HybridRule::Pmu => p_sb,
             };
-            pairs.push((val, qb));
+            triples.push((val, qb, wb));
+        }
+        if triples.is_empty() {
+            return Err(format!(
+                "expected_metric at r={}: no positive-weight B-only toys",
+                g(self.r, 5)
+            ));
         }
 
         // Sort ascending by CLs/Pmu: low quantile (e.g. 0.025 = -2 sigma) has small CLs -> lower r limit,
         // high quantile (e.g. 0.975 = +2 sigma) has large CLs -> higher r limit.
-        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        triples.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-        // OOB-safe quantile index (fixes Combine HybridNew.cc:1235 `btoys.size()` OOB bug).
-        let idx = ((quantile * (pairs.len() as f64)).floor() as usize).min(pairs.len() - 1);
-        let q_at_quantile = pairs[idx].1;
+        // OOB-safe weighted quantile index (matches unweighted `floor(q * N).min(N - 1)` when all w = 1).
+        let target_w = quantile * total_w_b;
+        let mut cum_w = 0.0_f64;
+        let mut idx = triples.len() - 1;
+        for (i, &(_, _, wb)) in triples.iter().enumerate() {
+            cum_w += wb;
+            if cum_w > target_w {
+                idx = i;
+                break;
+            }
+        }
+        let q_at_quantile = triples[idx].1;
         let (clsb, clsb_err, _clb, _clb_err, cls, cls_err) =
-            compute_cls_stats(q_at_quantile, &self.q_sb, &self.q_b, tail);
+            self.recompute_at_q(q_at_quantile, tail);
         Ok(match rule {
             HybridRule::Cls => (cls, cls_err),
             HybridRule::Pmu => (clsb, clsb_err),
         })
     }
 
-    /// Serialize this point to JSON.
+    /// Serialize this point to JSON (including `w_sb`/`w_b` when weighted).
     pub fn to_json(&self) -> Value {
-        json!({
-            "r": self.r,
-            "q_obs": self.q_obs,
-            "q_sb": self.q_sb,
-            "q_b": self.q_b,
-            "clsb": self.clsb,
-            "clsb_err": self.clsb_err,
-            "clb": self.clb,
-            "clb_err": self.clb_err,
-            "cls": self.cls,
-            "cls_err": self.cls_err,
-        })
+        let mut map = serde_json::Map::new();
+        map.insert("r".into(), json!(self.r));
+        map.insert("q_obs".into(), json!(self.q_obs));
+        map.insert("q_sb".into(), json!(self.q_sb));
+        map.insert("q_b".into(), json!(self.q_b));
+        if let Some(ref w_sb) = self.w_sb {
+            map.insert("w_sb".into(), json!(w_sb));
+        }
+        if let Some(ref w_b) = self.w_b {
+            map.insert("w_b".into(), json!(w_b));
+        }
+        map.insert("clsb".into(), json!(self.clsb));
+        map.insert("clsb_err".into(), json!(self.clsb_err));
+        map.insert("clb".into(), json!(self.clb));
+        map.insert("clb_err".into(), json!(self.clb_err));
+        map.insert("cls".into(), json!(self.cls));
+        map.insert("cls_err".into(), json!(self.cls_err));
+        Value::Object(map)
     }
 
-    /// Deserialize a point from JSON (recomputing summary statistics if omitted).
+    /// Deserialize a point from JSON (preserving importance weights `w_sb`/`w_b` when present,
+    /// backward-compatible with unweighted JSON where those keys are omitted).
     pub fn from_json(value: &Value, tail: TailDirection) -> Result<Self, String> {
         let obj = value
             .as_object()
@@ -468,7 +640,15 @@ impl HypoTestPoint {
             .ok_or_else(|| "HypoTestPoint: missing or invalid 'q_obs'".to_string())?;
         let q_sb = parse_f64_vec(obj, "q_sb", "HypoTestPoint")?;
         let q_b = parse_f64_vec(obj, "q_b", "HypoTestPoint")?;
-        Ok(HypoTestPoint::from_samples(r, q_obs, q_sb, q_b, tail))
+        let w_sb = match obj.get("w_sb") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(parse_f64_vec(obj, "w_sb", "HypoTestPoint")?),
+        };
+        let w_b = match obj.get("w_b") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(parse_f64_vec(obj, "w_b", "HypoTestPoint")?),
+        };
+        HypoTestPoint::from_weighted_samples(r, q_obs, q_sb, w_sb, q_b, w_b, tail)
     }
 }
 
@@ -509,6 +689,146 @@ fn count_tail(samples: &[f64], q_obs: f64, tail: TailDirection) -> usize {
     match tail {
         TailDirection::Right => samples.iter().filter(|&&q| q >= q_obs - TAIL_EPS).count(),
         TailDirection::Left => samples.iter().filter(|&&q| q <= q_obs + TAIL_EPS).count(),
+    }
+}
+
+/// Weighted sum of toys in the extreme tail relative to `q_obs` (`count_tail` when unweighted).
+fn weighted_tail_sum(
+    samples: &[f64],
+    weights: Option<&[f64]>,
+    q_obs: f64,
+    tail: TailDirection,
+) -> f64 {
+    match weights {
+        Some(w) if w.len() == samples.len() => samples
+            .iter()
+            .zip(w.iter())
+            .filter(|&(&q, _)| match tail {
+                TailDirection::Right => q >= q_obs - TAIL_EPS,
+                TailDirection::Left => q <= q_obs + TAIL_EPS,
+            })
+            .map(|(_, &wi)| wi)
+            .sum(),
+        _ => count_tail(samples, q_obs, tail) as f64,
+    }
+}
+
+/// Compute tail probability and standard error for a single (optionally weighted) toy ensemble.
+///
+/// - Unweighted (`weights == None`): exact Clopper–Pearson 1-sigma binomial uncertainty.
+/// - Weighted (`weights == Some(w)`): unbiased importance-sampling tail estimator
+///   $\hat{p} = \min(1, \frac{1}{N} \sum_{i \in \mathrm{tail}} w_i)$ and Horvitz–Thompson
+///   standard error $\sqrt{\widehat{\mathrm{Var}}(y) / N}$ where $y_i = w_i \mathbf{1}_{i \in \mathrm{tail}}$.
+fn compute_weighted_tail_stats(
+    samples: &[f64],
+    weights: Option<&[f64]>,
+    q_thresh: f64,
+    tail: TailDirection,
+) -> (f64, f64) {
+    let n = samples.len();
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    let Some(w) = weights.filter(|w| w.len() == n) else {
+        let k = count_tail(samples, q_thresh, tail);
+        let p = k as f64 / n as f64;
+        let (_, _, err) = clopper_pearson_1sigma(k, n);
+        return (p, err);
+    };
+    let nf = n as f64;
+    let mut k_tail = 0usize;
+    let mut sum_w_tail = 0.0_f64;
+    let mut sum_w2_tail = 0.0_f64;
+    let mut max_w_all = 0.0_f64;
+    let mut y = Vec::with_capacity(n);
+    for (&q, &wi) in samples.iter().zip(w.iter()) {
+        if wi > max_w_all {
+            max_w_all = wi;
+        }
+        let in_tail = match tail {
+            TailDirection::Right => q >= q_thresh - TAIL_EPS,
+            TailDirection::Left => q <= q_thresh + TAIL_EPS,
+        };
+        if in_tail {
+            k_tail += 1;
+            sum_w_tail += wi;
+            sum_w2_tail += wi * wi;
+            y.push(wi);
+        } else {
+            y.push(0.0);
+        }
+    }
+    let p_hat = (sum_w_tail / nf).min(1.0);
+    let (_, var_y) = sample_mean_and_var(&y);
+    let var_p = var_y / nf;
+    let p_err = if n >= 2 && var_p > 0.0 && var_p.is_finite() {
+        var_p.sqrt()
+    } else if k_tail == 0 {
+        let cp_zero = 1.0 - (1.0 - 0.682_689_492_137_086_f64).powf(1.0 / nf);
+        (cp_zero * max_w_all.max(1.0)).min(1.0)
+    } else if k_tail < n && sum_w2_tail > 0.0 {
+        (sum_w2_tail / (nf * nf)).sqrt()
+    } else {
+        0.0
+    };
+    (p_hat, p_err)
+}
+
+/// Compute `(clsb, clsb_err, clb, clb_err, cls, cls_err)` at threshold `q_obs` for optionally
+/// importance-weighted S+B and B-only toy ensembles (`REV-02`).
+pub(crate) fn compute_cls_stats_weighted(
+    q_obs: f64,
+    q_sb: &[f64],
+    w_sb: Option<&[f64]>,
+    q_b: &[f64],
+    w_b: Option<&[f64]>,
+    tail: TailDirection,
+) -> (f64, f64, f64, f64, f64, f64) {
+    if w_sb.is_none() && w_b.is_none() {
+        return compute_cls_stats(q_obs, q_sb, q_b, tail);
+    }
+    let (clsb, clsb_err) = compute_weighted_tail_stats(q_sb, w_sb, q_obs, tail);
+    let (clb, clb_err) = compute_weighted_tail_stats(q_b, w_b, q_obs, tail);
+    let (cls, cls_err) = if clb > 0.0 && clb.is_finite() {
+        let cls = clsb / clb;
+        let err = (clsb_err * clsb_err + (cls * clb_err).powi(2)).sqrt() / clb;
+        (cls, err)
+    } else {
+        (f64::NAN, f64::NAN)
+    };
+    (clsb, clsb_err, clb, clb_err, cls, cls_err)
+}
+
+/// Concatenate optional importance-weight vectors across two merged toy ensembles at the same `r`.
+///
+/// Each job's likelihood-ratio weights $w_i = p(x_i)/q_{\mathrm{job}}(x_i)$ satisfy
+/// $\mathbb{E}[w_i \mathbf{1}_A(x_i)] = P(A)$, so concatenating raw weights across jobs of sizes
+/// $N_1, N_2$ produces the exact unbiased pooled estimator
+/// $\frac{1}{N_1+N_2}(\sum w^{(1)}\mathbf{1}_A + \sum w^{(2)}\mathbf{1}_A)$.
+/// If one job is unweighted (`None`) and the other is weighted (`Some`), the unweighted samples
+/// receive unit weight `1.0`.
+fn merge_optional_weights(
+    existing_w: Option<Vec<f64>>,
+    existing_len: usize,
+    incoming_w: Option<Vec<f64>>,
+    incoming_len: usize,
+) -> Option<Vec<f64>> {
+    match (existing_w, incoming_w) {
+        (None, None) => None,
+        (Some(mut ew), Some(iw)) => {
+            ew.extend(iw);
+            Some(ew)
+        }
+        (Some(mut ew), None) => {
+            ew.extend(std::iter::repeat_n(1.0, incoming_len));
+            Some(ew)
+        }
+        (None, Some(iw)) => {
+            let mut merged = Vec::with_capacity(existing_len + incoming_len);
+            merged.extend(std::iter::repeat_n(1.0, existing_len));
+            merged.extend(iw);
+            Some(merged)
+        }
     }
 }
 
@@ -1033,6 +1353,8 @@ fn eval_point_adaptive(
         q_obs,
         q_sb,
         q_b,
+        w_sb: None,
+        w_b: None,
         clsb,
         clsb_err,
         clb,
@@ -1079,7 +1401,8 @@ impl HybridNewGrid {
         }
     }
 
-    /// Insert or merge a point into this grid (merging toy pools if an existing point has matching `r`).
+    /// Insert or merge a point into this grid (merging toy pools and importance weights if an
+    /// existing point has matching `r`).
     pub fn insert(&mut self, point: HypoTestPoint) {
         let tol = 1e-9 * point.r.abs().max(1.0);
         let tail = self.test_stat.tail_direction();
@@ -1088,10 +1411,32 @@ impl HybridNewGrid {
             .iter_mut()
             .find(|p| (p.r - point.r).abs() <= tol)
         {
+            let existing_sb_len = existing.q_sb.len();
+            let existing_b_len = existing.q_b.len();
+            let point_sb_len = point.q_sb.len();
+            let point_b_len = point.q_b.len();
+            existing.w_sb = merge_optional_weights(
+                existing.w_sb.take(),
+                existing_sb_len,
+                point.w_sb,
+                point_sb_len,
+            );
+            existing.w_b = merge_optional_weights(
+                existing.w_b.take(),
+                existing_b_len,
+                point.w_b,
+                point_b_len,
+            );
             existing.q_sb.extend(point.q_sb);
             existing.q_b.extend(point.q_b);
-            let (clsb, clsb_err, clb, clb_err, cls, cls_err) =
-                compute_cls_stats(existing.q_obs, &existing.q_sb, &existing.q_b, tail);
+            let (clsb, clsb_err, clb, clb_err, cls, cls_err) = compute_cls_stats_weighted(
+                existing.q_obs,
+                &existing.q_sb,
+                existing.w_sb.as_deref(),
+                &existing.q_b,
+                existing.w_b.as_deref(),
+                tail,
+            );
             existing.clsb = clsb;
             existing.clsb_err = clsb_err;
             existing.clb = clb;
@@ -1248,9 +1593,24 @@ fn hypo_test_point_from_root(r: f64, htr: &RootHypoTestResult) -> (TestStatKind,
     let q_b: Vec<f64> = b_dist
         .map(|d| d.values.iter().map(|&v| 2.0 * v).collect())
         .unwrap_or_default();
+    let extract_weights =
+        |dist: Option<&hep_root::roofit::SamplingDistribution>, n: usize| -> Option<Vec<f64>> {
+            let d = dist?;
+            if d.weights.len() == n
+                && d.weights.iter().all(|&w| w.is_finite() && w >= 0.0)
+                && d.weights.iter().any(|&w| (w - 1.0).abs() > 1e-12)
+            {
+                Some(d.weights.clone())
+            } else {
+                None
+            }
+        };
+    let w_sb = extract_weights(sb_dist, q_sb.len());
+    let w_b = extract_weights(b_dist, q_b.len());
 
     let pt = if !q_sb.is_empty() && !q_b.is_empty() {
-        HypoTestPoint::from_samples(r, q_obs, q_sb, q_b, tail)
+        HypoTestPoint::from_weighted_samples(r, q_obs, q_sb, w_sb, q_b, w_b, tail)
+            .unwrap_or_else(|_| HypoTestPoint::from_samples(r, q_obs, Vec::new(), Vec::new(), tail))
     } else {
         let clsb = htr.cls_b();
         let clb = htr.cl_b();
@@ -1271,6 +1631,8 @@ fn hypo_test_point_from_root(r: f64, htr: &RootHypoTestResult) -> (TestStatKind,
             q_obs,
             q_sb,
             q_b,
+            w_sb: None,
+            w_b: None,
             clsb,
             clsb_err,
             clb,
@@ -2041,7 +2403,7 @@ pub fn hybrid_new_limit(
     }
 
     // Recompute observed from the final merged grid so merged toy pools at repeated r values
-    // are reflected accurately and live search matches `--from-grid` reload bit-for-bit.
+    // are reflected accurately and live search matches `--from-grid` reload.
     if let Ok((grid_obs, grid_err)) = limit_from_grid(&grid, opts.cl, opts.rule, None) {
         observed = grid_obs;
         observed_err = grid_err.max(1e-12);
@@ -3032,6 +3394,8 @@ fn eval_point_adaptive_crn(
         q_obs,
         q_sb,
         q_b,
+        w_sb: None,
+        w_b: None,
         clsb,
         clsb_err,
         clb,
@@ -3700,6 +4064,16 @@ fn frequentist_or_stat_log_weight(
                 return delta;
             }
         }
+        for ex in &model.exotic_constraints {
+            let k = ex.param_idx();
+            if model.is_constraint_ignored(k) || model.constant.contains(&k) {
+                continue;
+            }
+            delta += ex.gobs_log_pdf_ratio(toy.gobs[k], p0[k], pq[k], model.gobs_bounds[k]);
+            if !delta.is_finite() {
+                return delta;
+            }
+        }
         let bb0 = state_0.bb_x_hat();
         let bbq = state_q.bb_x_hat();
         for j in 0..model.bins.len() {
@@ -3904,6 +4278,19 @@ pub fn hybrid_new_significance_importance(
         r_hat_obs
     ));
 
+    // Hoist both Fisher metrics BEFORE entering rayon `into_par_iter()` so `Metric::from_model`
+    // is computed once upfront on the calling thread and never nested inside the toy loop (REV-03).
+    let metric_0 = if cfg.fit_nuisances {
+        state_0.metric(model)
+    } else {
+        None
+    };
+    let metric_q = if cfg.fit_nuisances {
+        state_q.metric(model)
+    } else {
+        None
+    };
+
     // Deterministic parallel per-toy evaluation across rayon threads (REV-ARCH-15).
     let samples: Vec<(f64, bool)> = (0..cfg.n_toys)
         .into_par_iter()
@@ -3943,23 +4330,9 @@ pub fn hybrid_new_significance_importance(
             let w = mixture_weight(delta_ell, alpha_eff);
             let toy_model = toy.to_model(eval_base);
             let (hint, metric) = if is_defensive {
-                (
-                    state_0.base_params(),
-                    if cfg.fit_nuisances {
-                        state_0.metric(model)
-                    } else {
-                        None
-                    },
-                )
+                (state_0.base_params(), metric_0)
             } else {
-                (
-                    state_q.base_params(),
-                    if cfg.fit_nuisances {
-                        state_q.metric(model)
-                    } else {
-                        None
-                    },
-                )
+                (state_q.base_params(), metric_q)
             };
             let q0 = evaluate_test_stat_with_hint_and_metric(
                 &toy_model,
@@ -4240,13 +4613,16 @@ pub struct ImportanceHypoTestPoint {
 
 impl ImportanceHypoTestPoint {
     /// Convert into a standard [`HypoTestPoint`] preserving the exact IS-computed `clsb`, `clb`,
-    /// `cls`, and their Horvitz–Thompson uncertainties.
+    /// `cls`, their Horvitz–Thompson uncertainties, and the paired importance weights `w_sb`/`w_b`
+    /// (`REV-02`).
     pub fn to_hypo_test_point(&self) -> HypoTestPoint {
         HypoTestPoint {
             r: self.r,
             q_obs: self.q_obs,
             q_sb: self.q_sb.clone(),
             q_b: self.q_b.clone(),
+            w_sb: (self.tilt_eta_sb != 0.0).then(|| self.w_sb.clone()),
+            w_b: (self.tilt_eta_b != 0.0).then(|| self.w_b.clone()),
             clsb: self.clsb,
             clsb_err: self.clsb_err,
             clb: self.clb,

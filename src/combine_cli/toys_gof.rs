@@ -61,6 +61,23 @@ fn saturated_constraints_nll(m: &Model, fixed: &[(String, f64)], best_point: &[f
             let sigma = if d >= 0.0 { c.sigma_up } else { c.sigma_down };
             constraints += 0.5 * (d / sigma).powi(2);
         }
+        for ex in &m.exotic_constraints {
+            let k = ex.param_idx();
+            if m.is_constraint_ignored(k) {
+                continue;
+            }
+            let v_sat = if let Some((_, v)) = fixed.iter().find(|(name, _)| *name == m.names[k]) {
+                *v
+            } else if m.constant.contains(&k) {
+                m.initial[k]
+            } else {
+                ex.saturated_param_for_gobs(m.gobs[k], m.bounds[k])
+            };
+            let (enll, _) = ex.nll_and_grad_with_gobs(v_sat, m.gobs[k]);
+            if enll.is_finite() {
+                constraints += enll;
+            }
+        }
         for j in 0..m.bins.len() {
             if m.bb[j] {
                 let x_sat = match m.bb_frozen[j] {
@@ -193,6 +210,15 @@ fn draw_saturated_toy(
         let (lo, hi) = model.gobs_bounds[k];
         gobs[k] = within(lo, hi, true, || poisson(&mut rng, point[k]));
     }
+    for ex in &model.exotic_constraints {
+        let k = ex.param_idx();
+        if held[k] || model.is_constraint_ignored(k) {
+            continue;
+        }
+        if let Some(drawn) = ex.sample_gobs(point[k], model.gobs_bounds[k], &mut rng) {
+            gobs[k] = drawn;
+        }
+    }
     let bb: Vec<f64> = (0..model.bins.len())
         .map(|j| {
             if !model.bb[j] {
@@ -318,8 +344,15 @@ pub(super) fn is_valid_gof_algo(raw: &str) -> bool {
     raw.eq_ignore_ascii_case("saturated") || parse_gof_extra_algo(raw).is_ok()
 }
 
-/// Binned `GoodnessOfFit` (`saturated`, `KS`, `AD`) CLI entry point.
-pub(super) fn goodness_of_fit(model: &Model, o: &Options, card_path: &str) -> Result<(), String> {
+/// Binned `GoodnessOfFit` (`saturated`, `KS`, `AD`) CLI entry point (including `--toysFile -t N`
+/// replay where the card's observed data is preserved and every toy in the file is evaluated,
+/// `REV-06`).
+pub(super) fn goodness_of_fit(
+    model: &Model,
+    o: &Options,
+    card_path: &str,
+    toy_batch: Option<&[(ToyDataset, i32)]>,
+) -> Result<(), String> {
     if !o.algo.eq_ignore_ascii_case("saturated") {
         let algo = parse_gof_extra_algo(&o.algo)?;
         if o.toys < 0 {
@@ -352,35 +385,94 @@ pub(super) fn goodness_of_fit(model: &Model, o: &Options, card_path: &str) -> Re
             Some(&m),
             false,
         )?;
-        let toy_mode = resolve_toy_mode(o, ToyMode::PriorPredictive);
-        let opts = GofExtraOptions {
-            n_toys: o.toys as usize,
-            seed: o.seed as u64,
-            toy_mode,
-            fixed_r: o.fixed_signal,
-            fit_toys: true,
-            mass: mh(o),
-        };
-        // Honor `--expectSignal` for KS / AD toys (`TOY-05`), clamping to POI bounds consistently.
-        let expect_signal = o.expect_signal.map(|_| generated_signal(&m, o));
-        let res = gof_extra::run_gof_extra_with_expect_signal(
-            &m,
-            algo,
-            &opts,
-            expect_signal,
-            &combine_warn_log,
-        )?;
-        if res.n_dropped > 0 {
+        let (observed, toy_rows, n_dropped, n_toys_requested, p_value) =
+            if let Some(batch) = toy_batch {
+                // Evaluate the real observed dataset's KS/AD statistic untouched, then replay every
+                // toy from `--toysFile` (`REV-06`).
+                let obs_bd = gof_extra::evaluate_gof_statistic(&m, algo, &obs_fit.point)?;
+                let outcomes: Vec<Option<(f64, i32)>> = batch
+                    .par_iter()
+                    .map(|(toy, i_toy)| {
+                        let toy_model = toy.to_model(&m);
+                        let toy_fit =
+                            match fit(&toy_model, &fixed, Some(&obs_fit.point), &crate::quiet) {
+                                Ok(res) if res.nll.is_finite() => res,
+                                _ => return None,
+                            };
+                        match gof_extra::evaluate_gof_statistic(&toy_model, algo, &toy_fit.point) {
+                            Ok(bd) if !bd.combined.is_nan() => Some((bd.combined, *i_toy)),
+                            _ => None,
+                        }
+                    })
+                    .collect();
+                let mut rows = Vec::with_capacity(batch.len());
+                let mut dropped = 0usize;
+                for outcome in outcomes {
+                    match outcome {
+                        Some((val, i_toy)) => rows.push((val, 0.0, i_toy, -1.0f32)),
+                        None => dropped += 1,
+                    }
+                }
+                let p_val = if rows.is_empty() || obs_bd.combined.is_nan() {
+                    None
+                } else {
+                    let ge = rows
+                        .iter()
+                        .filter(|&&(t, _, _, _)| {
+                            if obs_bd.combined.is_infinite() {
+                                t.is_infinite() && t.is_sign_positive()
+                            } else {
+                                t >= obs_bd.combined - 1e-15
+                            }
+                        })
+                        .count() as f64;
+                    Some(ge / (rows.len() as f64))
+                };
+                (obs_bd, rows, dropped, batch.len(), p_val)
+            } else {
+                let toy_mode = resolve_toy_mode(o, ToyMode::PriorPredictive);
+                let opts = GofExtraOptions {
+                    n_toys: o.toys as usize,
+                    seed: o.seed as u64,
+                    toy_mode,
+                    fixed_r: o.fixed_signal,
+                    fit_toys: true,
+                    mass: mh(o),
+                };
+                // Honor `--expectSignal` for KS / AD toys (`TOY-05`), clamping to POI bounds consistently.
+                let expect_signal = o.expect_signal.map(|_| generated_signal(&m, o));
+                let res = gof_extra::run_gof_extra_with_expect_signal(
+                    &m,
+                    algo,
+                    &opts,
+                    expect_signal,
+                    &combine_warn_log,
+                )?;
+                let rows: Vec<(f64, f64, i32, f32)> = res
+                    .toy_values
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &t)| (t, 0.0, i as i32 + 1, -1.0f32))
+                    .collect();
+                (
+                    res.observed,
+                    rows,
+                    res.n_dropped,
+                    res.n_toys_requested,
+                    res.p_value,
+                )
+            };
+        if n_dropped > 0 {
             eprintln!(
                 "combine: warning (GoodnessOfFit {}): {} of {} toy fit(s) failed and were dropped",
                 algo.as_str(),
-                res.n_dropped,
-                res.n_toys_requested
+                n_dropped,
+                n_toys_requested
             );
         }
         println!("\n --- GoodnessOfFit ({}) --- ", algo.as_str());
-        println!("Best fit test statistic: {}", g(res.observed.combined, 6));
-        for ch in &res.observed.channels {
+        println!("Best fit test statistic: {}", g(observed.combined, 6));
+        for ch in &observed.channels {
             if ch.empty {
                 println!("  channel {:20}: empty (0 events)", ch.channel);
             } else {
@@ -395,35 +487,31 @@ pub(super) fn goodness_of_fit(model: &Model, o: &Options, card_path: &str) -> Re
             }
         }
         let rows: Vec<(f64, f64, i32, f32)> = if o.toys == 0 {
-            vec![(res.observed.combined, 0.0, 0, -1.0f32)]
+            vec![(observed.combined, 0.0, 0, -1.0f32)]
         } else {
-            let mean = res.toy_values.iter().sum::<f64>() / res.toy_values.len().max(1) as f64;
-            if let Some(p) = res.p_value {
+            let mean = toy_rows.iter().map(|r| r.0).sum::<f64>() / toy_rows.len().max(1) as f64;
+            if let Some(p) = p_value {
                 println!(
                     "{} toys; mean test statistic {} (p-value = {})",
-                    res.toy_values.len(),
+                    toy_rows.len(),
                     g(mean, 6),
                     g(p, 5)
                 );
             } else {
                 println!(
                     "{} toys; mean test statistic {}",
-                    res.toy_values.len(),
+                    toy_rows.len(),
                     g(mean, 6)
                 );
             }
-            res.toy_values
-                .iter()
-                .enumerate()
-                .map(|(i, &t)| (t, 0.0, i as i32 + 1, -1.0f32))
-                .collect()
+            toy_rows
         };
         let root_path = file_name(o, "GoodnessOfFit");
         let mut tree =
             finalize_limit_tree(limit_tree(&rows, mh(o), o.seed), &m, o, Some(&obs_fit))?;
         // Per-channel KS/AD branches on observed runs (`EXT-43.1`, matching Combine `GoodnessOfFit.cc:117`).
         if o.toys == 0 {
-            for ch in &res.observed.channels {
+            for ch in &observed.channels {
                 if !tree.columns.iter().any(|(name, _)| name == &ch.channel) {
                     tree.columns.push((
                         ch.channel.clone(),
@@ -456,6 +544,57 @@ pub(super) fn goodness_of_fit(model: &Model, o: &Options, card_path: &str) -> Re
     let mut m = model.clone();
     with_r_range(&mut m, o);
     let model = &m;
+    if let Some(batch) = toy_batch {
+        // Replay toys from `--toysFile` for saturated Goodness-of-Fit while keeping the card's
+        // real observed dataset intact (`REV-06`).
+        let toy_outcomes: Vec<_> = batch
+            .par_iter()
+            .map(|(toy, i_toy)| {
+                let toy_model = toy.to_model(model);
+                match saturated_with_fit(&toy_model, &fixed, &crate::quiet) {
+                    Ok((t, f)) if t.is_finite() => (Some((t, 0.0, *i_toy, -1.0f32)), !f.converged),
+                    _ => (None, true),
+                }
+            })
+            .collect();
+        let n_failed_toys = toy_outcomes.iter().filter(|(row, _)| row.is_none()).count();
+        let n_unconverged_toys = toy_outcomes
+            .iter()
+            .filter(|(row, unconv)| row.is_some() && *unconv)
+            .count();
+        if n_failed_toys > 0 || n_unconverged_toys > 0 {
+            eprintln!(
+                "combine: warning (GoodnessOfFit saturated): {} of {} toy fit(s) failed ({} dropped, {} did not converge)",
+                n_failed_toys + n_unconverged_toys,
+                batch.len(),
+                n_failed_toys,
+                n_unconverged_toys
+            );
+        }
+        let rows: Vec<_> = toy_outcomes.into_iter().filter_map(|(r, _)| r).collect();
+        let values: Vec<f64> = rows.iter().map(|r| r.0).collect();
+        println!("\n --- GoodnessOfFit --- ");
+        println!(
+            "{} toys; mean test statistic {}",
+            values.len(),
+            g(values.iter().sum::<f64>() / values.len().max(1) as f64, 6)
+        );
+        let root_path = file_name(o, "GoodnessOfFit");
+        let tree = finalize_limit_tree(limit_tree(&rows, mh(o), o.seed), model, o, None)?;
+        write_result(&root_path, tree)?;
+        if o.save_workspace {
+            let best_fit = fit(model, &fixed, None, &crate::quiet).ok();
+            save_workspace_snapshot(
+                &root_path,
+                card_path,
+                model,
+                best_fit.as_ref(),
+                "GoodnessOfFit",
+                mh(o),
+            )?;
+        }
+        return Ok(());
+    }
     if o.toys == 0 {
         let (t, f) = saturated_with_fit(model, &fixed, &combine_warn_log)?;
         check_fit_quality("GoodnessOfFit", &f, Some(model), false)?;

@@ -128,11 +128,40 @@ fn combine_warn_log(msg: &str) {
     }
 }
 
+/// Box span length $L_v$ along unit direction `v` through `x` inside `[lo, hi]` (in the free
+/// subspace), capping every unbounded coordinate to `[x_k - 5, x_k + 5]` (`±5` prior sigma, so a
+/// fully unbounded direction has $L_v = 10.0$, `REV-48`, Q7).
+fn box_length_along_direction(x: &[f64], bounds: &[(f64, f64)], v: &[f64]) -> f64 {
+    let mut t_lo = f64::NEG_INFINITY;
+    let mut t_hi = f64::INFINITY;
+    for ((&xk, &(lo, hi)), &vk) in x.iter().zip(bounds.iter()).zip(v.iter()) {
+        if vk.abs() <= 1e-12 {
+            continue;
+        }
+        let eff_lo = if lo.is_finite() { lo } else { xk - 5.0 };
+        let eff_hi = if hi.is_finite() { hi } else { xk + 5.0 };
+        let (a, b) = if vk > 0.0 {
+            ((eff_lo - xk) / vk, (eff_hi - xk) / vk)
+        } else {
+            ((eff_hi - xk) / vk, (eff_lo - xk) / vk)
+        };
+        if a > t_lo {
+            t_lo = a;
+        }
+        if b < t_hi {
+            t_hi = b;
+        }
+    }
+    let final_lo = if t_lo.is_finite() { t_lo } else { -5.0 };
+    let final_hi = if t_hi.is_finite() { t_hi } else { 5.0 };
+    (final_hi - final_lo).max(0.0)
+}
+
 /// Returns true only when `!res.converged` is caused solely by an exact rank-deficient flat
-/// direction at a stationary KKT minimum (finite NLL, zero projected gradient, positive
-/// semidefinite Hessian with no negative curvature, and no model warnings — e.g. two collinear
-/// unconstrained scale parameters in a 1-bin card, or decoupled signal shape parameters at
-/// `nsig = 0` in a parametric workspace, matching Minuit2 status 2).
+/// direction at a stationary KKT minimum (finite NLL, scale-invariant Q7 stationarity on the
+/// free set, positive semidefinite Hessian with no negative curvature, and no model warnings —
+/// e.g. two collinear unconstrained scale parameters in a 1-bin card, or decoupled signal shape
+/// parameters at `nsig = 0` in a parametric workspace, matching Minuit2 status 2; `REV-48`).
 fn is_stationary_flat_valley<L: crate::likelihood::Likelihood + ?Sized>(
     like: &L,
     res: &FitResult,
@@ -146,30 +175,25 @@ fn is_stationary_flat_valley<L: crate::likelihood::Likelihood + ?Sized>(
     if !res.nll.is_finite() || has_domain_warning {
         return false;
     }
-    if res.edm.is_finite() && res.edm >= 1e-5 {
-        return false;
-    }
     if res.eigenvalues.iter().any(|v| !v.is_finite()) {
         return false;
-    }
-    let max_eig = res
-        .eigenvalues
-        .iter()
-        .copied()
-        .fold(1.0_f64, |a, b| a.max(b.abs()));
-    if let Some(&min_eig) = res.eigenvalues.first() {
-        if min_eig < -1e-6 * max_eig {
-            return false;
-        }
     }
     let (nll_eval, grad) = like.nll_and_grad(&res.point);
     if !nll_eval.is_finite() {
         return false;
     }
+    let edm_tol = 1e-6_f64.max(4.0 * f64::EPSILON * nll_eval.abs().max(1.0));
+    if res.edm.is_finite() && res.edm > edm_tol {
+        return false;
+    }
+
     let names = like.param_names();
     let bounds = like.param_bounds();
-    let has_evec = res.eigenvectors.nrows() == res.names.len()
-        && res.eigenvectors.ncols() == res.eigenvalues.len();
+    let n_res = res.names.len();
+    let mut free_pos: Vec<usize> = Vec::with_capacity(n_res);
+    let mut free_x: Vec<f64> = Vec::with_capacity(n_res);
+    let mut free_g: Vec<f64> = Vec::with_capacity(n_res);
+    let mut free_bounds: Vec<(f64, f64)> = Vec::with_capacity(n_res);
     for (k, name) in res.names.iter().enumerate() {
         let Some(idx) = names.iter().position(|n| n == name) else {
             continue;
@@ -180,27 +204,119 @@ fn is_stationary_flat_valley<L: crate::likelihood::Likelihood + ?Sized>(
         }
         let (lo, hi) = bounds[idx];
         let x_i = res.values[k];
-        let held_lo = x_i <= lo + 1e-9 && g_i >= 0.0;
-        let held_hi = x_i >= hi - 1e-9 && g_i <= 0.0;
-        // Scale-aware stationary tolerance: flat directions (H_kk <= 100) still require
-        // |g_i| <= 1e-4, while steep directions (large H_kk, where 1 ULP of |NLL| yields
-        // |g_i| ~ sqrt(2 * H_kk * eps * |NLL|)) enforce coordinate EDM <= 5e-11.
-        let h_kk = if has_evec {
-            (0..res.eigenvalues.len())
-                .map(|m| {
-                    let v = res.eigenvectors[(k, m)];
-                    res.eigenvalues[m] * v * v
-                })
-                .sum::<f64>()
+        let span = if lo.is_finite() && hi.is_finite() {
+            (hi - lo).abs().max(1.0)
         } else {
-            0.0
+            x_i.abs().max(1.0)
         };
-        let g_tol = 1e-4_f64.max(1e-5 * h_kk.max(0.0).sqrt());
-        if !held_lo && !held_hi && g_i.abs() > g_tol {
-            return false;
+        let delta_k = 1e-9 * span;
+        let held_lo = lo.is_finite() && x_i <= lo + delta_k && g_i >= 0.0;
+        let held_hi = hi.is_finite() && x_i >= hi - delta_k && g_i <= 0.0;
+        if !held_lo && !held_hi {
+            free_pos.push(k);
+            free_x.push(x_i);
+            free_g.push(g_i);
+            free_bounds.push((lo, hi));
         }
     }
-    true
+    if free_pos.is_empty() {
+        return true;
+    }
+
+    let has_evec = res.eigenvectors.nrows() == n_res
+        && res.eigenvectors.ncols() == res.eigenvalues.len()
+        && !res.eigenvalues.is_empty();
+
+    if has_evec {
+        let n_free = free_pos.len();
+        let (eigs_f, evecs_f): (Vec<f64>, nalgebra::DMatrix<f64>) = if n_free == n_res {
+            (res.eigenvalues.clone(), res.eigenvectors.clone())
+        } else {
+            // Restrict the symmetric Hessian H = V diag(lambda) V^T to the non-bound-held free block F.
+            let mut h_ff = nalgebra::DMatrix::zeros(n_free, n_free);
+            for a in 0..n_free {
+                let ia = free_pos[a];
+                for b in a..n_free {
+                    let ib = free_pos[b];
+                    let mut s = 0.0_f64;
+                    for (m, &lam) in res.eigenvalues.iter().enumerate() {
+                        s += lam * res.eigenvectors[(ia, m)] * res.eigenvectors[(ib, m)];
+                    }
+                    h_ff[(a, b)] = s;
+                    h_ff[(b, a)] = s;
+                }
+            }
+            let se = nalgebra::SymmetricEigen::new(h_ff);
+            let mut order: Vec<usize> = (0..n_free).collect();
+            order.sort_by(|&a, &b| se.eigenvalues[a].total_cmp(&se.eigenvalues[b]));
+            let sorted_vals: Vec<f64> = order.iter().map(|&m| se.eigenvalues[m]).collect();
+            let mut sorted_vecs = nalgebra::DMatrix::zeros(n_free, n_free);
+            for (col_new, &col_old) in order.iter().enumerate() {
+                for row in 0..n_free {
+                    sorted_vecs[(row, col_new)] = se.eigenvectors[(row, col_old)];
+                }
+            }
+            (sorted_vals, sorted_vecs)
+        };
+
+        if eigs_f.iter().any(|v| !v.is_finite()) {
+            return false;
+        }
+        let max_eig = eigs_f.iter().copied().fold(0.0_f64, |a, b| a.max(b.abs()));
+        if let Some(&min_eig) = eigs_f.first() {
+            if min_eig < -1e-6 * max_eig.max(1.0) {
+                return false;
+            }
+        }
+        let flat_cut = 1e-8 * max_eig;
+        let mut edm_stiff = 0.0_f64;
+        let mut v_buf = vec![0.0_f64; n_free];
+        for (m, &lam) in eigs_f.iter().enumerate() {
+            let mut g_dot_v = 0.0_f64;
+            for r in 0..n_free {
+                let vr = evecs_f[(r, m)];
+                v_buf[r] = vr;
+                g_dot_v += free_g[r] * vr;
+            }
+            if lam > flat_cut && lam > 0.0 {
+                edm_stiff += 0.5 * (g_dot_v * g_dot_v) / lam;
+            } else {
+                let l_v = box_length_along_direction(&free_x, &free_bounds, &v_buf);
+                let box_drop = g_dot_v.abs() * l_v;
+                let max_drop = if lam > 0.0 {
+                    box_drop.min(0.5 * (g_dot_v * g_dot_v) / lam)
+                } else {
+                    box_drop
+                };
+                if max_drop > 5e-4 {
+                    return false;
+                }
+            }
+        }
+        return edm_stiff.is_finite() && edm_stiff <= edm_tol;
+    }
+
+    // Fallback when no Hessian eigendecomposition is attached to `res`: use diagonal EDM from
+    // finite positive `res.errors` where available, and box-length directional bound otherwise.
+    let mut edm_diag = 0.0_f64;
+    for (idx_f, &k) in free_pos.iter().enumerate() {
+        let g_i = free_g[idx_f];
+        let sigma = res.errors.get(k).copied().unwrap_or(f64::NAN);
+        if sigma.is_finite() && sigma > 0.0 {
+            edm_diag += 0.5 * (g_i * sigma) * (g_i * sigma);
+        } else {
+            let (lo, hi) = free_bounds[idx_f];
+            let l_k = if lo.is_finite() && hi.is_finite() {
+                (hi - lo).max(0.0)
+            } else {
+                10.0
+            };
+            if g_i.abs() * l_k > 5e-4 {
+                return false;
+            }
+        }
+    }
+    edm_diag.is_finite() && edm_diag <= edm_tol
 }
 
 /// Emit fit-quality warnings from `res` to `stderr` and return `Err` if `res` did not converge
@@ -400,10 +516,89 @@ fn effective_crossing_tol(o: &Options) -> f64 {
     raw.unwrap_or(1e-6).clamp(1e-12, 1e-1)
 }
 
+/// Locate the profile-likelihood crossing on one side of `best` (`dir = -1.0` for lower bound,
+/// `dir = +1.0` for upper bound) where `f(r) = q(r) - 2*rise` crosses `0.0` from below (`f(best) < 0`).
+///
+/// Treats non-finite evaluations (`q(r) = NaN` or `+Inf`, e.g. when a negative `--rMin` or wide
+/// `--rMax` drives a bin expectation `<= 0`) as infeasible rather than below threshold, bisecting
+/// toward the innermost finite point to bracket the true crossing (`REV-04`).
+fn solve_profile_crossing_side(
+    f: &mut dyn FnMut(f64) -> f64,
+    best: f64,
+    bound: f64,
+    dir: f64,
+    step_scale: f64,
+    tol: f64,
+) -> Result<f64, String> {
+    if (dir < 0.0 && best <= bound) || (dir > 0.0 && best >= bound) {
+        return Ok(bound);
+    }
+    let mut inner = best;
+    let mut step = (best.abs().max(1.0) * step_scale).max(1e-4);
+    for _ in 0..60 {
+        let raw_cand = best + dir * step;
+        let cand = if bound.is_finite() {
+            if dir < 0.0 {
+                raw_cand.max(bound)
+            } else {
+                raw_cand.min(bound)
+            }
+        } else {
+            raw_cand
+        };
+        let fc = f(cand);
+        if fc.is_finite() && fc > 0.0 {
+            let (a, b) = if cand < best {
+                (cand, best)
+            } else {
+                (best, cand)
+            };
+            return brentq(f, a, b, tol, tol, 100);
+        }
+        if !fc.is_finite() {
+            // `cand` lies outside the feasible domain (e.g. negative bin expectation).
+            // Bisect `(inner, cand)` to locate either a finite crossing bracket `fm > 0`
+            // or the innermost finite feasible boundary.
+            let mut good = inner;
+            let mut bad = cand;
+            let mut finite_above: Option<f64> = None;
+            for _ in 0..60 {
+                let mid = 0.5 * (good + bad);
+                if (mid - good).abs() <= (tol * 0.1).max(1e-13 * good.abs().max(1.0))
+                    || mid == good
+                    || mid == bad
+                {
+                    break;
+                }
+                let fm = f(mid);
+                if !fm.is_finite() {
+                    bad = mid;
+                } else if fm > 0.0 {
+                    finite_above = Some(mid);
+                    break;
+                } else {
+                    good = mid;
+                }
+            }
+            if let Some(pos) = finite_above {
+                let (a, b) = if pos < good { (pos, good) } else { (good, pos) };
+                return brentq(f, a, b, tol, tol, 100);
+            }
+            return Ok(good);
+        }
+        if bound.is_finite() && cand == bound {
+            return Ok(bound);
+        }
+        inner = cand;
+        step *= 2.0;
+    }
+    Ok(if bound.is_finite() { bound } else { inner })
+}
+
 /// Where the profile likelihood in the primary POI rises by `rise` on either side of its minimum, as distances from
 /// `r_hat`, the best fit they are quoted with. Supports both default `r >= 0` and arbitrary bounded/unbounded single
 /// redefined POIs (`--redefineSignalPOIs`), honoring `--stepSize`, `--setRobustFitTolerance`, and
-/// `--setCrossingTolerance` (`CLI-13`).
+/// `--setCrossingTolerance` (`CLI-13`, `REV-04`).
 fn r_interval_with_opts(
     model: &Model,
     r_hat: f64,
@@ -418,49 +613,8 @@ fn r_interval_with_opts(
     let tol = effective_crossing_tol(o);
     let step_scale = o.step_size.unwrap_or(0.5).clamp(1e-3, 10.0);
     let (bottom, top) = model.bounds[model.primary_poi()];
-    let lo = if best <= bottom {
-        bottom
-    } else if bottom.is_finite() {
-        if f(bottom) > 0.0 {
-            brentq(&mut f, bottom, best, tol, tol, 100)?
-        } else {
-            bottom
-        }
-    } else {
-        let mut step = step_scale.max(best.abs() * step_scale);
-        let mut low = best - step;
-        for _ in 0..60 {
-            if f(low) > 0.0 {
-                break;
-            }
-            step *= 2.0;
-            low = best - step;
-        }
-        if f(low) <= 0.0 {
-            low
-        } else {
-            brentq(&mut f, low, best, tol, tol, 100)?
-        }
-    };
-    if best >= top {
-        return Ok((below(lo), 0.0)); // at the range's end: nothing above it
-    }
-    let init_hi = (best + best.abs().max(1.0) * step_scale).max(best + 1e-4);
-    let mut hi = if top.is_finite() {
-        init_hi.min(top)
-    } else {
-        init_hi
-    };
-    for _ in 0..60 {
-        if f(hi) > 0.0 || hi >= top {
-            break;
-        }
-        hi = (best + (hi - best) * 2.0).min(top);
-    }
-    if f(hi) <= 0.0 {
-        return Ok((below(lo), above(if top.is_finite() { top } else { hi })));
-    }
-    let up = brentq(&mut f, best, hi, tol, tol, 100)?;
+    let lo = solve_profile_crossing_side(&mut f, best, bottom, -1.0, step_scale, tol)?;
+    let up = solve_profile_crossing_side(&mut f, best, top, 1.0, step_scale, tol)?;
     Ok((below(lo), above(up)))
 }
 
@@ -555,14 +709,18 @@ fn prepare_toy_batch(
             | "MultiDimFit"
             | "HybridNew"
             | "FeldmanCousins"
+            | "GoodnessOfFit"
     );
     if !supports_toy_loop {
         return Ok(None);
     }
 
-    // Multi-toy replay from `--toysFile` when `-t N` (N > 1) is given without `--pickToy`.
+    // Multi-toy replay from `--toysFile` when `-t N` is given without `--pickToy`.
+    // For `GoodnessOfFit`, `-t N >= 1` replays the file's toys while keeping the real observed data;
+    // for the other toy-loop methods, `-t N > 1` runs the multi-toy loop (`-t 1` runs via `dataset()`).
     if let Some(raw_path) = &o.toys_file {
-        if o.pick_toy.is_none() && o.toys > 1 {
+        let min_toys = if o.method == "GoodnessOfFit" { 1 } else { 2 };
+        if o.pick_toy.is_none() && o.toys >= min_toys {
             let path = PathBuf::from(raw_path);
             let ensemble = toys::load_toys_for_model(&path, ranged)?;
             let n = o.toys as usize;
@@ -580,6 +738,10 @@ fn prepare_toy_batch(
             }
             return Ok(Some(batch));
         }
+        return Ok(None);
+    }
+
+    if o.method == "GoodnessOfFit" {
         return Ok(None);
     }
 
@@ -642,7 +804,11 @@ fn asimov_saved_toy(model: &Model, o: &Options) -> Option<Vec<ToyDataset>> {
 /// the nuisances have.
 fn dataset(model: &Model, o: &Options) -> Result<Model, String> {
     if let Some(toys_file) = &o.toys_file {
-        return load_replayed_toy(model, o, toys_file);
+        // Combine ignores `--toysFile` when `-t 0` (no `-t` flag) unless `--pickToy` is explicitly
+        // requested, leaving the datacard's observed data untouched (REV-37).
+        if o.pick_toy.is_some() || o.toys != 0 {
+            return load_replayed_toy(model, o, toys_file);
+        }
     }
     match o.toys {
         0 => Ok(model.clone()),
@@ -663,6 +829,16 @@ fn dataset(model: &Model, o: &Options) -> Result<Model, String> {
                         if !model.is_constraint_ignored(k) {
                             gobs[k] =
                                 model.initial[k].clamp(model.gobs_bounds[k].0, model.gobs_bounds[k].1);
+                        }
+                    }
+                    for ex in &model.exotic_constraints {
+                        let k = ex.param_idx();
+                        if !model.is_constraint_ignored(k) {
+                            if let Some(g_val) =
+                                ex.asimov_gobs_for_param(model.initial[k], model.gobs_bounds[k])
+                            {
+                                gobs[k] = g_val;
+                            }
                         }
                     }
                     gobs
@@ -922,7 +1098,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         "ChannelCompatibilityCheck" => {
             wave4::channel_compatibility_check_method(&model, &o, &card_path)?
         }
-        _ => toys_gof::goodness_of_fit(&model, &o, &card_path)?,
+        _ => toys_gof::goodness_of_fit(&model, &o, &card_path, toy_batch.as_deref())?,
     }
     Ok(0)
 }
