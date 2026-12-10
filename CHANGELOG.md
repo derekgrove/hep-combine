@@ -29,8 +29,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Performance (Wave 2)
 
-- **20–88× end-to-end speedups on `examples/scale_500bin/card.txt`** (500 bins / 545 parameters, Apple Silicon): global ML fit in **35.5 ms**, `AsymptoticLimits` in **0.22 s** wall, parallel 44-nuisance `impacts` in **0.26 s** wall, and 50-point 1D `MultiDimFit` grid in **93.7 ms**.
-- Added Hessian-preconditioned active-set L-BFGS-B, value-only `Model::nll()` (**2.95×** faster than `nll_and_grad()`), covariance-free `fit::minimize` with shared exact HVP `Metric`, conditional multi-start retries, parallelized `impacts`, parallel `MultiDimFit` continuation, parallel discrete envelopes, hoisted BB-lite and 2-fit per-toy loops, `PreparedPdf` / Chebyshev Landau / analytic FFT convolution, and analytic Hessians for `SLv1`/`SLv2`.
+- **10–85× end-to-end speedups on `examples/scale_500bin/card.txt`** (500 bins / 545 parameters, Apple Silicon, vs pre-Wave-2 `v1.2.2`): global ML fit in **42.2 ms**, `AsymptoticLimits` in **0.23 s** wall (down from `2.40 s`), parallel 44-nuisance `impacts` in **0.27 s** wall (down from `23.1 s`), 50-point 1D `MultiDimFit` grid in **112.4 ms**, and 500-toy `HybridNew` in **2.11 s**.
+- Added Hessian-preconditioned active-set L-BFGS-B, value-only `Model::nll()` (**2.38×** faster than `nll_and_grad()`), covariance-free `fit::minimize` with shared exact HVP `Metric`, conditional multi-start retries, parallelized `impacts`, parallel `MultiDimFit` continuation, parallel discrete envelopes, hoisted BB-lite and 2-fit per-toy loops, `PreparedPdf` / Chebyshev Landau / analytic FFT convolution, and analytic Hessians for `SLv1`/`SLv2`.
 
 ### Architecture (Wave 3)
 

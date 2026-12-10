@@ -160,10 +160,10 @@ CLI option semantics track CMS Combine `v10.3.1` / `v11.1.0`; stored numerical o
 
 | Artifact / Workflow | Measured Agreement vs Live CMS Combine `v10.3.1` |
 |---|---|
-| `scale_500bin` global `fit` (`r_hat`, `ΔNLL`, `r_err`) | `r_hat` `2.79e-5` rel vs `FitDiagnostics` (`3.56e-6` vs `MultiDimFit`), `ΔNLL` `3.74e-8` rel, `r_err` `4.82e-4` rel |
-| `scale_500bin` `AsymptoticLimits` (obs & 5 quantiles) | Observed `1.62e-6` rel (`1.088450` vs `1.088452`), expected max `2.79e-5` rel (`exp0 = 0.514590`) |
-| `scale_500bin` `Significance` (obs & Asimov exp) | `8.64e-8` rel (obs) / `7.84e-8` rel (exp) |
-| `scale_500bin` 10-pt `MultiDimFit` grid & top-3 `Impacts` | Grid `ΔNLL` `1.16e-6` max abs (`1.05e-5` rel); top-3 `Δr` shifts `1.62e-4` max abs |
+| `scale_500bin` global `fit` (`r_hat`, `ΔNLL`, `r_err`) | `r_hat` `3.95e-5` rel vs `FitDiagnostics` (`8.12e-6` vs `MultiDimFit`), `ΔNLL` `3.74e-8` rel, `r_err` `4.79e-4` rel |
+| `scale_500bin` `AsymptoticLimits` (obs & 5 quantiles) | Observed `1.64e-6` rel (`1.088450` vs `1.088452`), expected max `2.97e-5` rel (`exp0 = 0.514589`) |
+| `scale_500bin` `Significance` (obs & Asimov exp) | `8.41e-8` rel (obs) / `7.90e-8` rel (exp) |
+| `scale_500bin` 10-pt `MultiDimFit` grid & top-3 `Impacts` | Grid `ΔNLL` `1.17e-6` max abs (`1.01e-5` rel); top-3 `Δr` shifts `1.62e-4` max abs |
 | 16-entry `combine_oracle_manifest.json` (CI suite) | All 16 entries pass (`0.5%`–`5%` tolerances; `9%` on `-2σ` discrete limit; `0.025` abs on `HybridNew` `CLs`) |
 | Live `ROOT 6.34` `RooJSONFactoryWSTool` HS3 round-trip | Parametric & binned HistFactory bidirectional round-trip verified when PyROOT is installed |
 

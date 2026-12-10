@@ -42,14 +42,14 @@ combine -M AsymptoticLimits ws.root -m 125 -n .official
 combine -M Significance     ws.root -m 125 -t -1 --expectSignal 1 -n .official
 ```
 
-### Reference Outputs & Timings (`hep-combine 1.2.2`, Apple Silicon Release Build)
+### Reference Outputs & Timings (`hep-combine 2.0.0`, Apple Silicon Release Build)
 
 | Command | Wall-Clock Time | Key Result |
 |---|---|---|
 | `hep-combine fit` | **< 0.01 s** | `r = 0.4523 ± 0.2805`, `NLL = -14821.8931`, `EDM = 1.72e-12` |
-| `hep-combine limits` | **0.04 s** | `exp0 = 0.5323` (`[0.2782, 0.3753, 0.5323, 0.7657, 1.0644]`), `obs = 0.9576` |
+| `hep-combine limits` | **< 0.01 s** | `exp0 = 0.5323` (`[0.2782, 0.3753, 0.5323, 0.7657, 1.0644]`), `obs = 0.9576` |
 | `hep-combine significance --expected` | **< 0.01 s** | `q0 = 13.509`, `Z = 3.6755σ`, `p = 1.19e-4` |
-| `hep-combine impacts` (full profile + PDF) | **0.10 s** | `r = 0.4523 -0.2696 / +0.2931`, writes `impacts.json` + `impacts.pdf` |
+| `hep-combine impacts` (full profile + PDF) | **< 0.01 s** | `r = 0.4523 -0.2696 / +0.2931`, writes `impacts.json` + `impacts.pdf` |
 
 ---
 
@@ -76,20 +76,20 @@ hep-combine limits         examples/scale_500bin/card.txt
 hep-combine impacts        examples/scale_500bin/card.txt --out /tmp/scale_impacts
 ```
 
-### Reference Outputs & Timings (`hep-combine 1.2.2`, Apple Silicon Release Build, 10-Thread `rayon` Pool)
+### Reference Outputs & Timings (`hep-combine 2.0.0`, Apple Silicon Release Build, 10-Thread `rayon` Pool)
 
-Numerical agreement against live CMS Combine `v10.3.1` (`ROOT 6.34.10`, tightened tolerances) is checked continuously in CI via [`tests/vectors/scale_500bin_combine_oracle.json`](../tests/vectors/scale_500bin_combine_oracle.json):
+Numerical agreement against live CMS Combine `v10.3.1` (`ROOT 6.34.10`, tightened tolerances) is checked continuously in CI via [`tests/vectors/scale_500bin_combine_oracle.json`](../tests/vectors/scale_500bin_combine_oracle.json) (timings below are medians across 8 runs on an idle machine):
 
 | Benchmark / Command | Measured Time | Key Result & Combine `v10.3.1` Parity |
 |---|---|---|
-| Global ML `fit` (`bench_scale`) | **35.5 ms** | `r = 0.609336 ± 0.273435`, `NLL = -190360.639134` (`r_hat` within `2.79e-5` rel vs `FitDiagnostics` / `3.56e-6` vs `MultiDimFit`) |
-| Kernel `Model::nll()` vs `Model::nll_and_grad()` | **41.5 µs** vs **122.4 µs** | **2.95×** value-only evaluation speedup |
-| 8-pt fixed-`r` profile scan (`fit::minimize` + exact HVP `Metric`) | **22.2 ms** (**2.78 ms/pt**) | **22.12** mean evals/pt; `Metric` build **2.36 ms** |
-| `AsymptoticLimits` (obs + 5 expected quantiles) | **203 ms** (`0.22 s` CLI wall / `0.30 s` user) | `exp0 = 0.514590`, `obs = 1.088450` (`1.62e-6`–`2.79e-5` rel vs Combine `v10.3.1`) |
-| Full `Impacts` (44 nuisances, `rayon`-parallel with shared `Metric`) | **246 ms** (`0.26 s` CLI wall / `1.54 s` user) | Exact `ΔNLL = 0.5` intervals; top-3 `Δr` shifts within `1.62e-4` abs vs Combine `v10.3.1` |
-| 50-pt 1D `MultiDimFit` grid (`r in [0, 2]`) | **93.7 ms** (**1.87 ms/pt**) | `50/50` converged; 10-pt grid `ΔNLL` within `1.16e-6` abs vs Combine `v10.3.1` |
-| 500-toy `HybridNew` single point (`r = 1.0`, seed `123456`) | **2.43 s** | `CLs = 0.11585 ± 0.01557` |
-| `hep-combine significance --expected` | **0.07 s** | `q0 = 15.086`, `Z = 3.884011σ`, `p = 5.14e-5` (`7.84e-8` rel vs Combine `v10.3.1`) |
+| Global ML `fit` (`bench_scale`) | **42.2 ms** | `r = 0.609329 ± 0.273434`, `NLL = -190360.639134` (`r_hat` within `3.95e-5` rel vs `FitDiagnostics` / `8.12e-6` vs `MultiDimFit`) |
+| Kernel `Model::nll()` vs `Model::nll_and_grad()` | **58.8 µs** vs **139.7 µs** | **2.38×** value-only evaluation speedup |
+| 8-pt fixed-`r` profile scan (`fit::minimize` + exact HVP `Metric`) | **32.0 ms** (**4.00 ms/pt**) | **24.88** mean evals/pt; `Metric` build **1.99 ms** |
+| `AsymptoticLimits` (obs + 5 expected quantiles) | **223 ms** (`0.23 s` CLI wall / `0.28 s` user) | `exp0 = 0.514589`, `obs = 1.088450` (`1.64e-6`–`2.97e-5` rel vs Combine `v10.3.1`) |
+| Full `Impacts` (44 nuisances, `rayon`-parallel with shared `Metric`) | **262 ms** (`0.27 s` CLI wall / `1.61 s` user) | Exact `ΔNLL = 0.5` intervals; top-3 `Δr` shifts within `1.62e-4` abs vs Combine `v10.3.1` |
+| 50-pt 1D `MultiDimFit` grid (`r in [0, 2]`) | **112.4 ms** (**2.25 ms/pt**) | `50/50` converged; 10-pt grid `ΔNLL` within `1.17e-6` abs vs Combine `v10.3.1` |
+| 500-toy `HybridNew` single point (`r = 1.0`, seed `123456`) | **2.11 s** | `CLs = 0.11585 ± 0.01557` |
+| `hep-combine significance --expected` | **0.02 s** | `q0 = 15.086`, `Z = 3.884011σ`, `p = 5.14e-5` (`7.90e-8` rel vs Combine `v10.3.1`) |
 
 ### Python API Quick Check on Either Card
 
