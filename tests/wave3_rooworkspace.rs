@@ -8,10 +8,11 @@ use common::assert_close;
 
 use std::path::{Path, PathBuf};
 
-use hep_combine::workspace::graph::extract_workspace;
+use hep_combine::workspace::graph::extract_workspace_objects;
 use hep_combine::workspace::streamer::{Infos, Object, Reader, Value};
 use hep_combine::workspace::{
-    list_rooworkspaces, parse_rooworkspace_bytes, read_rooworkspace, RooBinning, RooFuncDef,
+    list_rooworkspaces, parse_rooworkspace_bytes_from_file_infos, parse_rooworkspace_raw_bytes,
+    read_rooworkspace, RooBinning, RooFuncDef,
     RooPdfDef,
 };
 use hep_root::source::LocalFile;
@@ -710,7 +711,7 @@ fn decode_real_text2workspace_parametric_multipdf() {
 fn synthetic_parametric_shape_bin_pdf_and_asym_pow_extraction() {
     // Verify RooParametricShapeBinPdf (with xArray[0..=xBins]) and AsymPow extraction on an
     // explicit Object graph matching ROOT 6.30's exact streamer layout.
-    let infos = Infos::new(&[]);
+    let infos = Infos::empty();
     let mut reader = Reader::new(&infos, 1024);
 
     let x_var = Object::new("RooRealVar", 9)
@@ -826,7 +827,7 @@ fn synthetic_parametric_shape_bin_pdf_and_asym_pow_extraction() {
         .with("fTitle", Value::Str("synth".into()))
         .with("_allOwnedNodes", Value::Object(Box::new(all_nodes)));
 
-    let graph = extract_workspace::<LocalFile>(&reader, &ws_obj, None, "").unwrap();
+    let graph = extract_workspace_objects(&reader, &ws_obj, "").unwrap();
     assert_eq!(
         graph.pdf("dijet_binned"),
         Some(&RooPdfDef::ParametricShapeBinPdf {
@@ -850,14 +851,14 @@ fn synthetic_parametric_shape_bin_pdf_and_asym_pow_extraction() {
 #[test]
 fn malformed_buffers_return_errors_without_panicking() {
     // Empty and truncated buffers must fail cleanly.
-    assert!(parse_rooworkspace_bytes(&[], &[], 0).is_err());
-    assert!(parse_rooworkspace_bytes(&[], &[0x40, 0x00, 0x00, 0x10, 0x00, 0x08], 0).is_err());
+    assert!(parse_rooworkspace_raw_bytes(&[], 0).is_err());
+    assert!(parse_rooworkspace_raw_bytes(&[0x40, 0x00, 0x00, 0x10, 0x00, 0x08], 0).is_err());
 
     // Malicious huge byte count must fail bounds check without huge allocation.
     let mut bad = Vec::new();
     bad.extend_from_slice(&(0x4000_0000u32 | 0x3FFF_FF00u32).to_be_bytes());
     bad.extend_from_slice(&8u16.to_be_bytes());
-    assert!(parse_rooworkspace_bytes(&[], &bad, 0).is_err());
+    assert!(parse_rooworkspace_raw_bytes(&bad, 0).is_err());
 
     // Nonexistent path returns clear error.
     assert!(read_rooworkspace(Path::new("/nonexistent/does_not_exist.root"), None).is_err());
@@ -907,10 +908,9 @@ fn cross_check_against_hep_root_workspace_and_raw_bytes_api() {
         // For workspaces without out-of-line RooTreeDataStore keys, parse_rooworkspace_bytes
         // must produce an identical graph directly from the raw key buffer.
         if fname != "simul_2d_ws.root" {
-            let infos = file.streamer_infos().unwrap();
             let key = file.key_at(wname).unwrap();
             let (bytes, origin) = file.read_object(&key).unwrap();
-            let from_bytes = parse_rooworkspace_bytes(&infos, &bytes, origin).unwrap();
+            let from_bytes = parse_rooworkspace_bytes_from_file_infos(&path, &bytes, origin).unwrap();
             assert_eq!(from_bytes, graph, "{fname} parse_rooworkspace_bytes parity");
         }
     }

@@ -187,17 +187,7 @@ fn crn_reduces_cls_curve_jitter_and_limit_seed_variance() {
     let mut crn_tv_sum = 0.0;
 
     for seed in 1001u64..1005 {
-        let base_opts = HybridNewOptions {
-            test_stat: TestStatKind::Lhc,
-            toy_mode: ToyMode::Frequentist,
-            rule: HybridRule::Cls,
-            cl: 0.95,
-            toys_per_point: 160,
-            seed,
-            cls_acc: 0.0,
-            full_b_toys: false,
-            ..HybridNewOptions::default()
-        };
+        let base_opts = HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::Frequentist).with_rule(HybridRule::Cls).with_cl(0.95).with_toys_per_point(160).with_seed(seed).with_cls_acc(0.0).with_full_b_toys(false);
 
         let mut std_grid = HybridNewGrid::new(base_opts.test_stat, base_opts.toy_mode);
         let mut crn_grid = HybridNewGrid::new(base_opts.test_stat, base_opts.toy_mode);
@@ -240,13 +230,7 @@ fn crn_reduces_cls_curve_jitter_and_limit_seed_variance() {
     );
 
     // Also explicitly verify `compare_crn_pair` on two close points near the crossing.
-    let pair_opts = HybridNewOptions {
-        toys_per_point: 200,
-        seed: 777,
-        cls_acc: 0.0,
-        full_b_toys: true,
-        ..HybridNewOptions::default()
-    }
+    let pair_opts = HybridNewOptions::default().with_toys_per_point(200).with_seed(777).with_cls_acc(0.0).with_full_b_toys(true)
     .with_crn(true);
     let p_lo = eval_hypo_test(&model, 2.20, &pair_opts).unwrap();
     let p_hi = eval_hypo_test(&model, 2.25, &pair_opts).unwrap();
@@ -275,21 +259,7 @@ fn crn_reduces_cls_curve_jitter_and_limit_seed_variance() {
 
     for i in 0..12u64 {
         let seed = 5000 + i * 137;
-        let opts_std = HybridNewOptions {
-            test_stat: TestStatKind::Lhc,
-            toy_mode: ToyMode::Frequentist,
-            rule: HybridRule::Cls,
-            cl: 0.95,
-            toys_per_point: 160,
-            seed,
-            r_abs_acc: 0.0,
-            r_rel_acc: 0.02,
-            cls_acc: 0.0,
-            full_b_toys: false,
-            r_min: 0.0,
-            r_max: 10.0,
-            ..HybridNewOptions::default()
-        };
+        let opts_std = HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::Frequentist).with_rule(HybridRule::Cls).with_cl(0.95).with_toys_per_point(160).with_seed(seed).with_r_abs_acc(0.0).with_r_rel_acc(0.02).with_cls_acc(0.0).with_full_b_toys(false).with_r_min(0.0).with_r_max(10.0);
         let res_std = hybrid_new_limit(&model, &opts_std, &hep_combine::quiet).unwrap();
         std_limits.push(res_std.observed);
         std_toys_total += res_std.total_toys;
@@ -341,21 +311,7 @@ fn crn_exact_analytic_limit_recovery_and_with_crn_builder() {
     let model = model_from_card(CARD_N0_STAT_ONLY);
     let exact_r95 = -(0.05_f64).ln() / 5.0; // 0.59914645
 
-    let opts = HybridNewOptions {
-        test_stat: TestStatKind::Lhc,
-        toy_mode: ToyMode::NoSystematics,
-        rule: HybridRule::Cls,
-        cl: 0.95,
-        toys_per_point: 256,
-        seed: 2026,
-        r_abs_acc: 0.0,
-        r_rel_acc: 0.01,
-        cls_acc: 0.0,
-        full_b_toys: true,
-        r_min: 0.0,
-        r_max: 2.0,
-        ..HybridNewOptions::default()
-    }
+    let opts = HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::NoSystematics).with_rule(HybridRule::Cls).with_cl(0.95).with_toys_per_point(256).with_seed(2026).with_r_abs_acc(0.0).with_r_rel_acc(0.01).with_cls_acc(0.0).with_full_b_toys(true).with_r_min(0.0).with_r_max(2.0)
     .with_crn(true);
 
     let via_builder = hybrid_new_limit(&model, &opts, &hep_combine::quiet).unwrap();
@@ -387,13 +343,7 @@ fn crn_and_is_are_bit_identical_across_thread_counts() {
         .build()
         .unwrap();
 
-    let crn_opts = HybridNewOptions {
-        toys_per_point: 128,
-        seed: 98765,
-        cls_acc: 0.0,
-        r_rel_acc: 0.03,
-        ..HybridNewOptions::default()
-    }
+    let crn_opts = HybridNewOptions::default().with_toys_per_point(128).with_seed(98765).with_cls_acc(0.0).with_r_rel_acc(0.03)
     .with_crn(true);
 
     let fc_opts = FeldmanCousinsOptions {
@@ -406,12 +356,7 @@ fn crn_and_is_are_bit_identical_across_thread_counts() {
         r_max: 3.0,
     };
 
-    let is_cfg = ImportanceSamplingConfig {
-        n_toys: 500,
-        toy_mode: ToyMode::NoSystematics,
-        seed: 98765,
-        ..ImportanceSamplingConfig::default()
-    };
+    let is_cfg = ImportanceSamplingConfig::default().with_n_toys(500).with_toy_mode(ToyMode::NoSystematics).with_seed(98765);
 
     let (lim1, pt1, fc1, is1) = pool1.install(|| {
         let lim = hybrid_new_limit_crn(&model_lim, &crn_opts, &hep_combine::quiet).unwrap();
@@ -523,7 +468,7 @@ rate         5.0   10.0  5.0   10.0
     );
     let r1_idx = m2.primary_poi();
     let r2_idx = m2.add_parameter("r2", 1.0, (0.0, 10.0)).unwrap();
-    m2.cell_yield_scale[2] = YieldScale::Param(r2_idx);
+    m2.structure_mut().cell_yield_scale[2] = YieldScale::Param(r2_idx);
     m2.redefine_pois(vec![r1_idx, r2_idx]).unwrap();
 
     let opts_2d = FeldmanCousinsOptions {
@@ -552,12 +497,7 @@ fn importance_sampling_exact_5sigma_and_6sigma_poisson() {
     let p0_exact = exact_poisson_tail(10.0, 29);
     let z_exact = stats::norm_isf(p0_exact);
 
-    let cfg5 = ImportanceSamplingConfig {
-        n_toys: 2000,
-        toy_mode: ToyMode::NoSystematics,
-        seed: 202605,
-        ..ImportanceSamplingConfig::default()
-    };
+    let cfg5 = ImportanceSamplingConfig::default().with_n_toys(2000).with_toy_mode(ToyMode::NoSystematics).with_seed(202605);
     let res5 = hybrid_new_significance_importance(&m5, &cfg5, &hep_combine::quiet).unwrap();
 
     eprintln!(
@@ -610,12 +550,7 @@ fn importance_sampling_exact_5sigma_and_6sigma_poisson() {
     let m6 = model_from_card(CARD_6SIGMA_POISSON);
     let p6_exact = exact_poisson_tail(10.0, 35);
     let z6_exact = stats::norm_isf(p6_exact);
-    let cfg6 = ImportanceSamplingConfig {
-        n_toys: 2000,
-        toy_mode: ToyMode::Frequentist,
-        seed: 202606,
-        ..ImportanceSamplingConfig::default()
-    };
+    let cfg6 = ImportanceSamplingConfig::default().with_n_toys(2000).with_toy_mode(ToyMode::Frequentist).with_seed(202606);
     let res6 = hybrid_new_significance_importance(&m6, &cfg6, &hep_combine::quiet).unwrap();
     eprintln!(
         "[IS 6-sigma @ N=2000] exact p0={p6_exact:.4e} (Z={z6_exact:.4}) | IS p0={:.4e} +/- {:.4e} (Z={:.4} +/- {:.4}) | k_tail={} ESS_tail={:.1} mean_w={:.4}",
@@ -659,22 +594,12 @@ fn importance_sampling_multibin_lnn_matches_frequentist_and_asymptotic() {
     );
 
     // 2. Direct frequentist HybridNew toys (12,000 toys -> ~20+ hits at ~3 sigma)
-    let direct_opts = HybridNewOptions {
-        toy_mode: ToyMode::Frequentist,
-        toys_per_point: 12_000,
-        seed: 33333,
-        ..HybridNewOptions::default()
-    };
+    let direct_opts = HybridNewOptions::default().with_toy_mode(ToyMode::Frequentist).with_toys_per_point(12_000).with_seed(33333);
     let direct = hybrid_new_significance(&model, &direct_opts).unwrap();
     assert!(!direct.is_lower_bound(), "expected >0 hits at 3 sigma with 12k toys");
 
     // 3. Importance-sampled frequentist significance with just 2,000 toys!
-    let is_cfg = ImportanceSamplingConfig {
-        n_toys: 2000,
-        toy_mode: ToyMode::Frequentist,
-        seed: 44444,
-        ..ImportanceSamplingConfig::default()
-    };
+    let is_cfg = ImportanceSamplingConfig::default().with_n_toys(2000).with_toy_mode(ToyMode::Frequentist).with_seed(44444);
     let is_res = hybrid_new_significance_importance(&model, &is_cfg, &hep_combine::quiet).unwrap();
 
     eprintln!(
@@ -720,12 +645,7 @@ fn importance_sampling_multibin_lnn_matches_frequentist_and_asymptotic() {
     assert!(!is_res.weight_degeneracy_warning);
 
     // Also verify PriorPredictive mode runs cleanly with mean_weight ~ 1 and healthy ESS!
-    let prior_cfg = ImportanceSamplingConfig {
-        n_toys: 1000,
-        toy_mode: ToyMode::PriorPredictive,
-        seed: 55555,
-        ..ImportanceSamplingConfig::default()
-    };
+    let prior_cfg = ImportanceSamplingConfig::default().with_n_toys(1000).with_toy_mode(ToyMode::PriorPredictive).with_seed(55555);
     let prior_res =
         hybrid_new_significance_importance(&model, &prior_cfg, &hep_combine::quiet).unwrap();
     assert!(prior_res.k_tail > 50);
@@ -739,13 +659,7 @@ fn importance_sampling_guards_degeneracy_and_edge_cases() {
     let m5 = model_from_card(CARD_5SIGMA_POISSON);
 
     // Deliberately bad proposal mu_is = 0.01 on a 5-sigma excess -> 0 tail hits, degeneracy warning!
-    let bad_cfg = ImportanceSamplingConfig {
-        n_toys: 200,
-        toy_mode: ToyMode::NoSystematics,
-        seed: 123,
-        mu_is: Some(0.01),
-        ..ImportanceSamplingConfig::default()
-    };
+    let bad_cfg = ImportanceSamplingConfig::default().with_n_toys(200).with_toy_mode(ToyMode::NoSystematics).with_seed(123).with_mu_is(Some(0.01));
     let bad_res = hybrid_new_significance_importance(&m5, &bad_cfg, &hep_combine::quiet).unwrap();
     assert_eq!(bad_res.k_tail, 0);
     assert!(bad_res.weight_degeneracy_warning);
@@ -768,12 +682,7 @@ rate         1.0    10.0
     );
     let down_res = hybrid_new_significance_importance(
         &m_down,
-        &ImportanceSamplingConfig {
-            n_toys: 100,
-            toy_mode: ToyMode::NoSystematics,
-            seed: 42,
-            ..ImportanceSamplingConfig::default()
-        },
+        &ImportanceSamplingConfig::default().with_n_toys(100).with_toy_mode(ToyMode::NoSystematics).with_seed(42),
         &hep_combine::quiet,
     )
     .unwrap();
@@ -786,28 +695,19 @@ rate         1.0    10.0
     // Validation error checks
     assert!(hybrid_new_significance_importance(
         &m5,
-        &ImportanceSamplingConfig {
-            n_toys: 1,
-            ..ImportanceSamplingConfig::default()
-        },
+        &ImportanceSamplingConfig::default().with_n_toys(1),
         &hep_combine::quiet
     )
     .is_err());
     assert!(hybrid_new_significance_importance(
         &m5,
-        &ImportanceSamplingConfig {
-            mu_is: Some(-1.0),
-            ..ImportanceSamplingConfig::default()
-        },
+        &ImportanceSamplingConfig::default().with_mu_is(Some(-1.0)),
         &hep_combine::quiet
     )
     .is_err());
     assert!(hybrid_new_significance_importance(
         &m5,
-        &ImportanceSamplingConfig {
-            defensive_fraction: 0.99,
-            ..ImportanceSamplingConfig::default()
-        },
+        &ImportanceSamplingConfig::default().with_defensive_fraction(0.99),
         &hep_combine::quiet
     )
     .is_err());
@@ -839,13 +739,7 @@ bkg_scale param 1.0 -0.10/+0.15
         ToyMode::PriorPredictive,
         ToyMode::NoSystematics,
     ] {
-        let opts = HybridNewOptions {
-            toy_mode: mode,
-            toys_per_point: 128,
-            seed: 7070,
-            cls_acc: 0.0,
-            ..HybridNewOptions::default()
-        };
+        let opts = HybridNewOptions::default().with_toy_mode(mode).with_toys_per_point(128).with_seed(7070).with_cls_acc(0.0);
         let p1 = eval_hypo_test_crn(&m_rich, 4.0, &opts).unwrap();
         let p2 = eval_hypo_test_crn(&m_rich, 6.0, &opts).unwrap();
         assert!(p2.cls <= p1.cls + 1e-9, "mode={mode:?}: cls(6)={} > cls(4)={}", p2.cls, p1.cls);
@@ -854,12 +748,7 @@ bkg_scale param 1.0 -0.10/+0.15
     // Importance sampling on gmN + asymmetric param: verify unbiased weight normalization!
     let is_rich = hybrid_new_significance_importance(
         &m_rich,
-        &ImportanceSamplingConfig {
-            n_toys: 1000,
-            toy_mode: ToyMode::Frequentist,
-            seed: 8080,
-            ..ImportanceSamplingConfig::default()
-        },
+        &ImportanceSamplingConfig::default().with_n_toys(1000).with_toy_mode(ToyMode::Frequentist).with_seed(8080),
         &hep_combine::quiet,
     )
     .unwrap();

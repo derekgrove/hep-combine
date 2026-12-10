@@ -417,7 +417,7 @@ pub fn ad_statistic(model: &Model, params: &[f64]) -> Result<GofChannelBreakdown
 ///
 /// 1. Fits the observed dataset (fixing the primary POI to `r0` if `opts.fixed_r == Some(r0)`).
 /// 2. Evaluates the exact observed combined and per-channel `KS`/`AD` statistics.
-/// 3. Generates `opts.n_toys` deterministic parallel toys via the unified [`ToyGeneratorState`]
+/// 3. Generates `opts.n_toys` deterministic parallel toys via the unified `ToyGeneratorState`
 ///    engine (`Frequentist`, `PriorPredictive`, or `NoSystematics`; `TOY-21`), optionally refits
 ///    each toy (`opts.fit_toys`), and evaluates `KS`/`AD`.
 /// 4. Computes exact toy-calibrated combined and per-channel $p$-values, binomial standard error,
@@ -461,7 +461,7 @@ pub fn run_gof_extra_with_expect_signal(
 
 /// Run a toy-calibrated `KS` or `AD` Goodness-of-Fit test with explicit multi-POI toy-generation
 /// coordinates `gen_pois` (using [`OtherPoisPolicy::FixAllPois`] via the unified
-/// [`ToyGeneratorState`] sampler, `TOY-05`, `TOY-12`, `TOY-21`).
+/// `ToyGeneratorState` sampler, `TOY-05`, `TOY-12`, `TOY-21`).
 pub fn run_gof_extra_at_gen_pois(
     model: &Model,
     algo: GofAlgorithm,

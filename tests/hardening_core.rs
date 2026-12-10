@@ -375,7 +375,7 @@ e extArg 2 [0,5]
 f rateParam ch sig (@0^@1) a,e
 ",
     );
-    let e_idx = pow_m.index("e");
+    let e_idx = pow_m.index("e").unwrap();
     pow_m.constant.push(e_idx);
     let fp = fit(&pow_m, &[("r".into(), 1.0)], None, &quiet).unwrap();
     assert!(
@@ -708,11 +708,7 @@ fn rev_stat04_and_ext15_multidim_refreshes_singles_and_preserves_signed_negative
 
     let res = multi_dim_fit(
         &m,
-        &MultiDimOptions {
-            algo: MultiDimAlgo::Singles,
-            parameters: vec!["r".into()],
-            ..MultiDimOptions::default()
-        },
+        &MultiDimOptions::default().with_algo(MultiDimAlgo::Singles).with_parameters(vec!["r".into()]),
         &quiet,
     )
     .unwrap();
@@ -745,19 +741,13 @@ fn rev_stat04_and_ext15_multidim_refreshes_singles_and_preserves_signed_negative
     // 2. Double-well Contour2D: contours must be re-computed around deeper minimum ~3.006!
     let mut mc = load_model("research/review/06_external_repro/p0stat_inputs/dw_contour.txt");
     let rc_idx = mc.primary_poi();
-    let m_idx = mc.index("m");
+    let m_idx = mc.index("m").unwrap();
     mc.bounds[rc_idx] = (-1.0, 5.0);
     mc.initial[rc_idx] = 0.17;
     mc.redefine_pois(vec![rc_idx, m_idx]).unwrap();
     let res_c = multi_dim_fit(
         &mc,
-        &MultiDimOptions {
-            algo: MultiDimAlgo::Contour2D,
-            parameters: vec!["r".into(), "m".into()],
-            grid_points: vec![9, 9],
-            contour_cls: vec![0.68],
-            ..MultiDimOptions::default()
-        },
+        &MultiDimOptions::default().with_algo(MultiDimAlgo::Contour2D).with_parameters(vec!["r".into(), "m".into()]).with_grid_points(vec![9, 9]).with_contour_cls(vec![0.68]),
         &quiet,
     )
     .unwrap();
@@ -790,12 +780,7 @@ rate 5 20
     m_neg.initial[r_neg] = 1.0005;
     let res_neg = multi_dim_fit(
         &m_neg,
-        &MultiDimOptions {
-            algo: MultiDimAlgo::Fixed,
-            fixed_point: vec![("r".into(), 1.0)],
-            skip_initial_fit: true,
-            ..MultiDimOptions::default()
-        },
+        &MultiDimOptions::default().with_algo(MultiDimAlgo::Fixed).with_fixed_point(vec![("r".into(), 1.0)]).with_skip_initial_fit(true),
         &quiet,
     )
     .unwrap();
@@ -830,12 +815,7 @@ lumi lnN 1.1 1.1
     // Native mode (legacy_pmu_compat = false): at 95% CL, exp-2 has s_q = -0.315 < 0 -> exact 0.0!
     let lim95 = limits_with(
         &m,
-        &LimitsOptions {
-            cl: 0.95,
-            rule: LimitRule::Pmu,
-            blind: true,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_cl(0.95).with_rule(LimitRule::Pmu).with_blind(true),
         &quiet,
     )
     .unwrap();
@@ -845,12 +825,7 @@ lumi lnN 1.1 1.1
     // At 90% CL (where legacy Combine/old code had exp-2 > exp-1 inversion: 0.567 > 0.228!):
     let lim90 = limits_with(
         &m,
-        &LimitsOptions {
-            cl: 0.90,
-            rule: LimitRule::Pmu,
-            blind: true,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_cl(0.90).with_rule(LimitRule::Pmu).with_blind(true),
         &quiet,
     )
     .unwrap();
@@ -864,13 +839,7 @@ lumi lnN 1.1 1.1
     // Combine compat mode (legacy_pmu_compat = true) preserves the legacy positive squared branch
     let lim95_legacy = limits_with(
         &m,
-        &LimitsOptions {
-            cl: 0.95,
-            rule: LimitRule::Pmu,
-            blind: true,
-            legacy_pmu_compat: true,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_cl(0.95).with_rule(LimitRule::Pmu).with_blind(true).with_legacy_pmu_compat(true),
         &quiet,
     )
     .unwrap();
@@ -884,13 +853,7 @@ lumi lnN 1.1 1.1
     // must clamp at 0.0, NEVER fall through to the right side above mu0!
     let lim_mu0 = limits_with(
         &m,
-        &LimitsOptions {
-            cl: 0.90,
-            rule: LimitRule::Pmu,
-            blind: true,
-            signal_for_expected: 0.1,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_cl(0.90).with_rule(LimitRule::Pmu).with_blind(true).with_signal_for_expected(0.1),
         &quiet,
     )
     .unwrap();
@@ -938,12 +901,7 @@ fn rev_stat05_clopper_pearson_zero_surviving_toys_never_inf_pm_zero() {
     let m13 = load_model("research/review/06_external_repro/p0stat_inputs/sig13.txt");
     let sig = hybrid_new_significance(
         &m13,
-        &HybridNewOptions {
-            test_stat: TestStatKind::Mlz,
-            toys_per_point: 100,
-            seed: 1,
-            ..HybridNewOptions::default()
-        },
+        &HybridNewOptions::default().with_test_stat(TestStatKind::Mlz).with_toys_per_point(100).with_seed(1),
     )
     .unwrap();
     assert!(
@@ -1223,8 +1181,8 @@ bnorm lnN - - 1.2 - - 1.1
         ],
     );
     apply_physics_model(&mut m, &spec).unwrap();
-    assert_eq!(m.initial[m.index("rA")], 0.0);
-    assert_eq!(m.initial[m.index("rB")], 2.0);
+    assert_eq!(m.initial[m.index("rA").unwrap()], 0.0);
+    assert_eq!(m.initial[m.index("rB").unwrap()], 2.0);
 
     let summary = compute_postfit_shapes(
         &m,

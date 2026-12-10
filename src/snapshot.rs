@@ -802,7 +802,7 @@ pub fn breakdown_with(
     let mut best = fit(model, &[], None, &crate::quiet)?;
     let (poi_lo_b, poi_hi_b) = model.bounds[poi_idx];
     if poi_lo_b <= 0.0 && 0.0 <= poi_hi_b {
-        let start = model.with_value(&model.initial, &poi, 0.0);
+        let start = model.with_value(&model.initial, &poi, 0.0)?;
         if let Ok(alt) = fit(model, &[], Some(&start), &crate::quiet) {
             if alt.nll < best.nll {
                 best = alt;

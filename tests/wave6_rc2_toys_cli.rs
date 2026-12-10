@@ -137,12 +137,7 @@ xtrap lnN    -      1.10   -      1.02
             let t0 = Instant::now();
             let res = hybrid_new_significance_importance(
                 &model,
-                &ImportanceSamplingConfig {
-                    n_toys: 1000,
-                    toy_mode: ToyMode::Frequentist,
-                    seed,
-                    ..ImportanceSamplingConfig::default()
-                },
+                &ImportanceSamplingConfig::default().with_n_toys(1000).with_toy_mode(ToyMode::Frequentist).with_seed(seed),
                 &hep_combine::quiet,
             )
             .expect("IS significance must succeed");
@@ -193,16 +188,7 @@ rate         5.0   20.0
     let cls_exact = clsb_exact / clb_exact;
 
     let opts = |seed: u64| {
-        HybridNewOptions {
-            test_stat: TestStatKind::Lhc,
-            toy_mode: ToyMode::NoSystematics,
-            rule: HybridRule::Cls,
-            toys_per_point: 1000,
-            full_b_toys: true,
-            seed,
-            cls_acc: 0.0,
-            ..HybridNewOptions::default()
-        }
+        HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::NoSystematics).with_rule(HybridRule::Cls).with_toys_per_point(1000).with_full_b_toys(true).with_seed(seed).with_cls_acc(0.0)
         .with_importance_sampling(true)
     };
 
@@ -292,16 +278,7 @@ rate         5.0   20.0
     let plain_pt = eval_hypo_test(
         &m,
         1.0,
-        &HybridNewOptions {
-            test_stat: TestStatKind::Lhc,
-            toy_mode: ToyMode::NoSystematics,
-            rule: HybridRule::Cls,
-            toys_per_point: 200,
-            full_b_toys: true,
-            seed: 91002,
-            cls_acc: 0.0,
-            ..HybridNewOptions::default()
-        },
+        &HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::NoSystematics).with_rule(HybridRule::Cls).with_toys_per_point(200).with_full_b_toys(true).with_seed(91002).with_cls_acc(0.0),
     )
     .unwrap();
     assert!(!plain_pt.is_weighted());
@@ -315,21 +292,7 @@ rate         5.0   20.0
     assert!(mix_pt.cls.is_finite() && (mix_pt.cls - cls_exact).abs() < 0.05);
 
     // (d) full hybrid_new_limit live vs JSON-reloaded (--from-grid path) & expected median
-    let lim_opts = HybridNewOptions {
-        test_stat: TestStatKind::Lhc,
-        toy_mode: ToyMode::NoSystematics,
-        rule: HybridRule::Cls,
-        cl: 0.95,
-        toys_per_point: 600,
-        full_b_toys: true,
-        seed: 71003,
-        r_rel_acc: 0.03,
-        cls_acc: 0.0,
-        r_min: 0.0,
-        r_max: 6.0,
-        expected_quantiles: vec![0.5],
-        ..HybridNewOptions::default()
-    }
+    let lim_opts = HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::NoSystematics).with_rule(HybridRule::Cls).with_cl(0.95).with_toys_per_point(600).with_full_b_toys(true).with_seed(71003).with_r_rel_acc(0.03).with_cls_acc(0.0).with_r_min(0.0).with_r_max(6.0).with_expected_quantiles(vec![0.5])
     .with_importance_sampling(true);
     let live_is = hybrid_new_limit(&m, &lim_opts, &hep_combine::quiet).unwrap();
     let r95_obs_exact = exact_r95_deficit(6);
@@ -589,7 +552,7 @@ rate            4.0    30.0
         );
 
         let dc = parse(&format!("one_{name}.txt"), &text).unwrap();
-        let model = Model::new(&dc, None).unwrap().with_poi_bounds(0.0, 40.0);
+        let model = Model::new(&dc, None).unwrap().try_with_poi_bounds(0.0, 40.0).unwrap();
         let nuis_idx = model.names.iter().position(|n| n == name).unwrap();
 
         // (b) Combine-independent Asimov closure: fitting `asimov_fitted(model, r)` recovers theta_hat!

@@ -535,6 +535,7 @@ pub fn exact_hessian_full(model: &Model, params: &[f64]) -> DMatrix<f64> {
 }
 
 /// Result of a Schur-complement block solve for a partitioned `(poi_pos, nuis_pos)` Hessian.
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct SchurComplement {
     /// Schur-complement reduced Hessian on `poi_pos`:

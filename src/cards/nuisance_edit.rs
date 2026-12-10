@@ -187,7 +187,7 @@ fn escape_channel_plus(pattern: &str) -> String {
 }
 
 /// Compile a Combine full-string regex (`^(?:pattern)$`), ensuring `procA` never matches `procAB`.
-pub fn compile_fullmatch(pattern: &str, is_channel: bool) -> Result<Regex, DatacardError> {
+pub(crate) fn compile_fullmatch(pattern: &str, is_channel: bool) -> Result<Regex, DatacardError> {
     let pat = if is_channel {
         escape_channel_plus(pattern)
     } else {

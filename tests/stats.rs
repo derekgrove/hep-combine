@@ -495,7 +495,7 @@ fn diagnostics_equal_python() {
         // A fit that ends with the signal strength on its bound, 0 (mcstats): the yields' errors are those with r held
         // there, which is the background-only fit, as Minuit's covariance gives Combine. The Python reference takes
         // the inverse of the whole Hessian there, which on this card is not a covariance (correlations of 1e149).
-        let s_on_bound = d.fit_s.as_ref().is_some_and(|f| f.result.at_bound == ["r"] && f.result.point[m.index("r")] == 0.0);
+        let s_on_bound = d.fit_s.as_ref().is_some_and(|f| f.result.at_bound == ["r"] && f.result.point[m.index("r").unwrap()] == 0.0);
         assert_eq!(s_on_bound, name.contains("mcstats"), "{name}");
         // the fits converge to their tolerance (EDM < 1e-6): yields and parameters agree to about 1e-6
         for which in ["prefit", "fit_b", "fit_s"] {

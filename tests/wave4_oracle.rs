@@ -905,8 +905,8 @@ rate         20.0    20.0    25.0    30.0
     let r2_idx = model_2poi
         .add_parameter("r2".to_string(), 1.0, (-5.0, 10.0))
         .expect("add r2");
-    model_2poi.cell_yield_scale[0] = YieldScale::Param(r1_idx);
-    model_2poi.cell_yield_scale[2] = YieldScale::Param(r2_idx);
+    model_2poi.structure_mut().cell_yield_scale[0] = YieldScale::Param(r1_idx);
+    model_2poi.structure_mut().cell_yield_scale[2] = YieldScale::Param(r2_idx);
     let orig_r = model_2poi.primary_poi();
     model_2poi.constant.push(orig_r);
     model_2poi
@@ -1642,7 +1642,7 @@ fn oracle_w4_o4_ks_ad_gof_exotic_pdfs_and_semantic_rtd() {
             flat: false,
         });
         let mut model = Model::new(&card, None).expect("build GoF model");
-        model.channel_of = channel_of;
+        model.structure_mut().channel_of = channel_of;
         model
     };
 
@@ -2493,13 +2493,7 @@ tiny_noise   lnN 1.001  1.002  -      0.999/1.001 1.001 -
     )
     .expect("parse cms_preapproval.txt");
 
-    let prune_opts = PruneOptions {
-        min_lnn_effect: 0.005,
-        drop_empty_systematics: true,
-        drop_zero_rate_backgrounds: true,
-        min_rate: 0.0,
-        ..PruneOptions::default()
-    };
+    let prune_opts = PruneOptions::default().with_min_lnn_effect(0.005).with_drop_empty_systematics(true).with_drop_zero_rate_backgrounds(true).with_min_rate(0.0);
     let (pruned_card, prune_report) = prune_uncertainties(&raw_card, &prune_opts);
     assert!(prune_report.dropped_systematics.contains(&"tiny_noise".to_string()));
     assert!(prune_report.dropped_processes.contains(&"zero_bkg".to_string()));
@@ -2660,12 +2654,7 @@ lumi  lnN    1.05  1.05  1.05
         MergeDirection::LowToHigh,
         MergeDirection::LowestContentFirst,
     ] {
-        let ropts = AutoRebinOptions {
-            min_yield: 5.0,
-            max_rel_err: 0.30,
-            min_bins: 1,
-            direction,
-        };
+        let ropts = AutoRebinOptions::default().with_min_yield(5.0).with_max_rel_err(0.30).with_min_bins(1).with_direction(direction);
         let reb_bkg = auto_rebin_histogram(&h_edges, &bkg_counts, &bkg_sumw2, &ropts)
             .expect("auto_rebin_histogram");
         assert!(reb_bkg.all_pass(&ropts), "{direction:?}: rebinned histogram did not pass opts");

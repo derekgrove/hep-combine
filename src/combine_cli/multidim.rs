@@ -84,7 +84,9 @@ fn apply_q006_disjoint_check(
         return;
     };
     let (bottom, _) = model.bounds[model.primary_poi()];
-    let mut p = stats::Profile::new(model);
+    let Ok(mut p) = stats::Profile::new(model) else {
+        return;
+    };
     let best = p.best_r;
     let target = 2.0 * rise;
     let search_lo = if bottom.is_finite() {

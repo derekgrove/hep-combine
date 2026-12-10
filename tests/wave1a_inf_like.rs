@@ -140,10 +140,7 @@ bnorm lnN   -      1.05   -       1.05
     assert!(pmu_at_r(&mut pd, None::<&mut ProfileCache<'_, Model>>, 5.5, false).is_nan());
 
     // Observed-only limit MUST error instead of returning a bogus `r < 5.0000`!
-    let obs_only = LimitsOptions {
-        observed_only: true,
-        ..LimitsOptions::default()
-    };
+    let obs_only = LimitsOptions::default().with_observed_only(true);
     let err_obs = limits_with(&model, &obs_only, &quiet)
         .expect_err("observed-only limit must fail at domain wall instead of reporting r < 5.0");
     assert!(
@@ -222,22 +219,18 @@ impl ProfileableLikelihood for FailingProfileMock {
     fn fit_free(&self, _extra_fixed: &[(String, f64)], _start: Option<&[f64]>) -> Result<ProfileFit, String> {
         let r = self.center.clamp(self.bounds[0].0, self.bounds[0].1);
         let nll = self.nll(&[r]);
-        Ok(ProfileFit::from_fit(FitResult {
-            names: self.names.clone(),
-            values: vec![r],
-            errors: vec![5.0],
-            covariance: DMatrix::from_element(1, 1, 25.0),
-            point: vec![r],
-            nll,
-            converged: true,
-            edm: 0.0,
-            seconds: 0.0,
-            eigenvalues: vec![1.0 / 25.0],
-            eigenvectors: DMatrix::identity(1, 1),
-            warnings: Vec::new(),
-            at_bound: Vec::new(),
-            message: "ok".into(),
-        }))
+        let mut fr = FitResult::empty();
+        fr.names = self.names.clone();
+        fr.values = vec![r];
+        fr.errors = vec![5.0];
+        fr.covariance = DMatrix::from_element(1, 1, 25.0);
+        fr.point = vec![r];
+        fr.nll = nll;
+        fr.converged = true;
+        fr.eigenvalues = vec![1.0 / 25.0];
+        fr.eigenvectors = DMatrix::identity(1, 1);
+        fr.message = "ok".into();
+        Ok(ProfileFit::from_fit(fr))
     }
     fn fit_fixed_poi(
         &self,
@@ -250,22 +243,12 @@ impl ProfileableLikelihood for FailingProfileMock {
             return Err(format!("mock minimizer diverged at r = {r}"));
         }
         let nll = self.nll(&[r]);
-        Ok(ProfileFit::from_fit(FitResult {
-            names: Vec::new(),
-            values: Vec::new(),
-            errors: Vec::new(),
-            covariance: DMatrix::zeros(0, 0),
-            point: vec![r],
-            nll,
-            converged: true,
-            edm: 0.0,
-            seconds: 0.0,
-            eigenvalues: Vec::new(),
-            eigenvectors: DMatrix::zeros(0, 0),
-            warnings: Vec::new(),
-            at_bound: Vec::new(),
-            message: "ok".into(),
-        }))
+        let mut fr = FitResult::empty();
+        fr.point = vec![r];
+        fr.nll = nll;
+        fr.converged = true;
+        fr.message = "ok".into();
+        Ok(ProfileFit::from_fit(fr))
     }
     fn with_poi_bounds(&self, lower: f64, upper: f64) -> Result<Self, String> {
         let mut c = self.clone();
@@ -288,10 +271,7 @@ fn inf07_failed_conditional_fit_errors_instead_of_excluding() {
         fail_above: 2.0,
         center: 0.0,
     };
-    let opts = LimitsOptions {
-        observed_only: true,
-        ..LimitsOptions::default()
-    };
+    let opts = LimitsOptions::default().with_observed_only(true);
     let res = asymptotic_limits_generic(&mock, &opts, &quiet);
     assert!(
         res.is_err(),
@@ -783,11 +763,7 @@ rate         25    80    0     80
 bkg_norm     lnN   -     1.50  -     1.50
 ";
     let model = parse_model("sig_asimov.txt", card_text);
-    let opts = SignificanceOptions {
-        expected: true,
-        expect_signal: 1.0,
-        ..SignificanceOptions::default()
-    };
+    let opts = SignificanceOptions::default().with_expected(true).with_expect_signal(1.0);
 
     let s_default = significance_generic(&model, &opts, &quiet).unwrap();
     let s_prefit = significance_generic_with_asimov(&model, &opts, true, &quiet).unwrap();
@@ -807,10 +783,7 @@ bkg_norm     lnN   -     1.50  -     1.50
     let (asimov_pf, _) = asimov_fitted(&model, 1.0).unwrap();
     let s_manual = significance_generic(
         &asimov_pf,
-        &SignificanceOptions {
-            expected: false,
-            ..SignificanceOptions::default()
-        },
+        &SignificanceOptions::default().with_expected(false),
         &quiet,
     )
     .unwrap();
@@ -838,13 +811,12 @@ rate         10    100
 ---
 lumi         lnN   1.02  1.02
 ";
-    let m_small_rmax = parse_model("deficit_rmax.txt", deficit_card).with_poi_bounds(0.0, 0.5);
+    let m_small_rmax = parse_model("deficit_rmax.txt", deficit_card)
+        .try_with_poi_bounds(0.0, 0.5)
+        .unwrap();
     let lim_q0 = limits_with(
         &m_small_rmax,
-        &LimitsOptions {
-            qtilde: false,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_qtilde(false),
         &quiet,
     );
     // Expected and observed limits exist cleanly with unbounded lower bound (true best_r ≈ -2.0 < -rMax = -0.5).
@@ -876,7 +848,7 @@ lumi         lnN   1.05  1.05
 
     // 1. Frozen POI -> Err instead of panic at `.expect("a floating parameter")`
     let mut frozen = base.clone();
-    let k_r = frozen.index("r");
+    let k_r = frozen.index("r").unwrap();
     frozen.constant.push(k_r);
     let err_frozen = impacts(&frozen, 0.0, &[], None, &quiet)
         .expect_err("frozen POI must return Err instead of panicking");

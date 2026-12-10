@@ -183,10 +183,7 @@ fn oracle1_unbinned_hgg_dcb_exp_matches_live_roofit_and_combine() {
 
     let sig_uncapped = significance_parametric(
         &m,
-        &SignificanceOptions {
-            uncapped: true,
-            ..SignificanceOptions::default()
-        },
+        &SignificanceOptions::default().with_uncapped(true),
         &hep_combine::quiet,
     )
     .unwrap();
@@ -194,11 +191,7 @@ fn oracle1_unbinned_hgg_dcb_exp_matches_live_roofit_and_combine() {
 
     let sig_exp = significance_parametric(
         &m,
-        &SignificanceOptions {
-            expected: true,
-            expect_signal: 1.0,
-            ..SignificanceOptions::default()
-        },
+        &SignificanceOptions::default().with_expected(true).with_expect_signal(1.0),
         &hep_combine::quiet,
     )
     .unwrap();
@@ -217,10 +210,7 @@ fn oracle1_unbinned_hgg_dcb_exp_matches_live_roofit_and_combine() {
     // Native Pmu (legacy_pmu_compat = false): REV-STAT-03 gives exact 0.0 when s_q <= 0 (exp-2 at 95% CL).
     let lim_pmu = asymptotic_limits_parametric(
         &m,
-        &LimitsOptions {
-            rule: LimitRule::Pmu,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_rule(LimitRule::Pmu),
         &hep_combine::quiet,
     )
     .unwrap();
@@ -233,11 +223,7 @@ fn oracle1_unbinned_hgg_dcb_exp_matches_live_roofit_and_combine() {
     // Legacy Combine compat mode (legacy_pmu_compat = true) reproduces Combine's squared exp-2 branch.
     let lim_pmu_legacy = asymptotic_limits_parametric(
         &m,
-        &LimitsOptions {
-            rule: LimitRule::Pmu,
-            legacy_pmu_compat: true,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_rule(LimitRule::Pmu).with_legacy_pmu_compat(true),
         &hep_combine::quiet,
     )
     .unwrap();
@@ -255,10 +241,7 @@ fn oracle1_unbinned_hgg_dcb_exp_matches_live_roofit_and_combine() {
     // qtilde=0 CLs: finite monotonic quantiles (cleanly avoiding Combine's -19.9997 negative-branch bug).
     let lim_q0 = asymptotic_limits_parametric(
         &m,
-        &LimitsOptions {
-            qtilde: false,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_qtilde(false),
         &hep_combine::quiet,
     )
     .unwrap();
@@ -267,10 +250,7 @@ fn oracle1_unbinned_hgg_dcb_exp_matches_live_roofit_and_combine() {
 
     let lim_blind = asymptotic_limits_parametric(
         &m,
-        &LimitsOptions {
-            blind: true,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_blind(true),
         &hep_combine::quiet,
     )
     .unwrap();

@@ -78,9 +78,9 @@ r2 rateParam * sig2 1.0 [0.0,3.0]
 ";
     let card = parse("two_poi.txt", card_txt).expect("parse 2-POI card");
     let mut m = Model::new(&card, None).expect("build 2-POI model");
-    let r_idx = m.index("r");
-    let r1_idx = m.index("r1");
-    let r2_idx = m.index("r2");
+    let r_idx = m.index("r").unwrap();
+    let r1_idx = m.index("r1").unwrap();
+    let r2_idx = m.index("r2").unwrap();
     m.initial[r_idx] = 1.0;
     m.constant.push(r_idx);
     m.redefine_pois(vec![r1_idx, r2_idx]).expect("2 POIs");
@@ -104,8 +104,8 @@ well constr (a*a-4.0) a 1.5
 ";
     let card = parse("bimodal_1d.txt", card_txt).expect("parse bimodal 1D");
     let mut m = Model::new(&card, None).expect("build bimodal 1D");
-    let r_idx = m.index("r");
-    let a_idx = m.index("a");
+    let r_idx = m.index("r").unwrap();
+    let a_idx = m.index("a").unwrap();
     m.initial[r_idx] = 0.0;
     m.initial[a_idx] = 2.0;
     m.bounds[r_idx] = (0.0, 6.0);
@@ -131,10 +131,10 @@ well constr (a*a-4.0) a 1.5
 ";
     let card = parse("bimodal_2d.txt", card_txt).expect("parse bimodal 2D");
     let mut m = Model::new(&card, None).expect("build bimodal 2D");
-    let r_idx = m.index("r");
-    let r1_idx = m.index("r1");
-    let r2_idx = m.index("r2");
-    let a_idx = m.index("a");
+    let r_idx = m.index("r").unwrap();
+    let r1_idx = m.index("r1").unwrap();
+    let r2_idx = m.index("r2").unwrap();
+    let a_idx = m.index("a").unwrap();
     m.initial[r_idx] = 1.0;
     m.constant.push(r_idx);
     m.redefine_pois(vec![r1_idx, r2_idx]).expect("2 POIs");
@@ -375,11 +375,7 @@ fn toy14_hybrid_new_and_feldman_cousins_accuracy_and_determinism() {
     let r_asym = asym.observed.expect("observed asymptotic limit");
 
     // 1. Single-point HybridNew determinism and sanity.
-    let single_opts = HybridNewOptions {
-        toys_per_point: 120,
-        seed: 77711,
-        ..HybridNewOptions::lhc_limits()
-    };
+    let single_opts = HybridNewOptions::lhc_limits().with_toys_per_point(120).with_seed(77711);
     let pt1 = eval_hypo_test(&quick, r_asym, &single_opts).expect("eval_hypo_test 1");
     let pt2 = eval_hypo_test(&quick, r_asym, &single_opts).expect("eval_hypo_test 2");
     assert_eq!(pt1, pt2, "eval_hypo_test must be bit-deterministic");
@@ -391,14 +387,7 @@ fn toy14_hybrid_new_and_feldman_cousins_accuracy_and_determinism() {
 
     // 2. Full HybridNew limit search (reusing hoisted B-only state & nearest-r warm-start cache)
     //    with expected quantiles.
-    let lim_opts = HybridNewOptions {
-        toys_per_point: 150,
-        seed: 77722,
-        r_rel_acc: 0.08,
-        cls_acc: 0.02,
-        expected_quantiles: vec![0.16, 0.5, 0.84],
-        ..HybridNewOptions::lhc_limits()
-    };
+    let lim_opts = HybridNewOptions::lhc_limits().with_toys_per_point(150).with_seed(77722).with_r_rel_acc(0.08).with_cls_acc(0.02).with_expected_quantiles(vec![0.16, 0.5, 0.84]);
     let res = hybrid_new_limit(&quick, &lim_opts, &quiet).expect("hybrid_new_limit");
     assert!(
         res.observed.is_finite() && (res.observed - r_asym).abs() / r_asym < 0.25,
@@ -415,11 +404,7 @@ fn toy14_hybrid_new_and_feldman_cousins_accuracy_and_determinism() {
     );
 
     // 3. CRN HybridNew limit search matches standard within MC precision.
-    let crn_opts = HybridNewOptions {
-        use_crn: true,
-        expected_quantiles: Vec::new(),
-        ..lim_opts.clone()
-    };
+    let crn_opts = lim_opts.clone().with_crn(true).with_expected_quantiles(Vec::new());
     let res_crn = hybrid_new_limit_crn(&quick, &crn_opts, &quiet).expect("hybrid_new_limit_crn");
     let comb_err = res.observed_err.hypot(res_crn.observed_err).max(0.05 * r_asym);
     assert!(
@@ -432,11 +417,7 @@ fn toy14_hybrid_new_and_feldman_cousins_accuracy_and_determinism() {
     );
 
     // 4. HybridNew significance.
-    let sig_opts = HybridNewOptions {
-        toys_per_point: 100,
-        seed: 77733,
-        ..HybridNewOptions::lhc_significance()
-    };
+    let sig_opts = HybridNewOptions::lhc_significance().with_toys_per_point(100).with_seed(77733);
     let sig = hybrid_new_significance(&quick, &sig_opts).expect("hybrid_new_significance");
     assert!(sig.q0_obs.is_finite() && sig.q0_obs >= 0.0);
     assert!(sig.p_value.is_finite() && (0.0..=1.0).contains(&sig.p_value));
@@ -482,12 +463,7 @@ fn toy11_multidim_parallel_continuation_1d_and_2d_unimodal_matches_oracle() {
     let mut quick = load_quick_demo();
     let poi_idx = quick.primary_poi();
     quick.bounds[poi_idx] = (0.0, 3.0);
-    let base_opts = MultiDimOptions {
-        algo: MultiDimAlgo::Grid,
-        points: 41,
-        align_edges: true,
-        ..MultiDimOptions::default()
-    };
+    let base_opts = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_points(41).with_align_edges(true);
     let res_cont =
         multi_dim_fit(&quick, &base_opts.clone().with_continuation(true), &quiet).expect("1D cont");
     let res_cold =
@@ -519,12 +495,7 @@ fn toy11_multidim_parallel_continuation_1d_and_2d_unimodal_matches_oracle() {
 
     // 2D unimodal: two-POI model
     let two_poi = build_two_poi_unimodal_model();
-    let opts_2d = MultiDimOptions {
-        algo: MultiDimAlgo::Grid,
-        grid_points: vec![7, 7],
-        align_edges: true,
-        ..MultiDimOptions::default()
-    };
+    let opts_2d = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_grid_points(vec![7, 7]).with_align_edges(true);
     let res2_cont =
         multi_dim_fit(&two_poi, &opts_2d.clone().with_continuation(true), &quiet).expect("2D cont");
     let res2_cold =
@@ -567,13 +538,8 @@ fn toy11_multidim_parallel_continuation_1d_and_2d_unimodal_matches_oracle() {
 fn toy11_multidim_parallel_continuation_1d_and_2d_bimodal_exact_lower_envelope() {
     // 1. 1D bimodal fold-bifurcation model (REV-STAT-14 style)
     let m1 = build_bimodal_1d_model();
-    let a1_idx = m1.index("a");
-    let opts_1d = MultiDimOptions {
-        algo: MultiDimAlgo::Grid,
-        points: 31,
-        align_edges: true,
-        ..MultiDimOptions::default()
-    };
+    let a1_idx = m1.index("a").unwrap();
+    let opts_1d = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_points(31).with_align_edges(true);
     let res1_cold = multi_dim_fit(&m1, &opts_1d.clone().with_continuation(false), &quiet)
         .expect("1D bimodal cold");
     let res1_cont = multi_dim_fit(&m1, &opts_1d.clone().with_continuation(true), &quiet)
@@ -615,16 +581,11 @@ fn toy11_multidim_parallel_continuation_1d_and_2d_bimodal_exact_lower_envelope()
     //    model.initial at r=0 discovers Branch + and Phase 2 propagates it across the crossing!
     let mut m1_edge = build_bimodal_1d_model();
     m1_edge.n_obs[0] = 114.0;
-    let r_idx = m1_edge.index("r");
+    let r_idx = m1_edge.index("r").unwrap();
     m1_edge.bounds[r_idx] = (0.0, 3.0);
     m1_edge.initial[r_idx] = 3.0;
     m1_edge.initial[a1_idx] = 2.0;
-    let opts_edge = MultiDimOptions {
-        algo: MultiDimAlgo::Grid,
-        points: 31,
-        align_edges: true,
-        ..MultiDimOptions::default()
-    };
+    let opts_edge = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_points(31).with_align_edges(true);
     let res_edge_cold = multi_dim_fit(&m1_edge, &opts_edge.clone().with_continuation(false), &quiet)
         .expect("1D edge-probe cold");
     let res_edge = multi_dim_fit(&m1_edge, &opts_edge.with_continuation(true), &quiet)
@@ -662,13 +623,8 @@ fn toy11_multidim_parallel_continuation_1d_and_2d_bimodal_exact_lower_envelope()
 
     // 3. 2D bimodal fold-bifurcation model (9x9 grid)
     let m2 = build_bimodal_2d_model();
-    let a2_idx = m2.index("a");
-    let opts_2d = MultiDimOptions {
-        algo: MultiDimAlgo::Grid,
-        grid_points: vec![9, 9],
-        align_edges: true,
-        ..MultiDimOptions::default()
-    };
+    let a2_idx = m2.index("a").unwrap();
+    let opts_2d = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_grid_points(vec![9, 9]).with_align_edges(true);
     let res2_cold = multi_dim_fit(&m2, &opts_2d.clone().with_continuation(false), &quiet)
         .expect("2D bimodal cold");
     let res2_cont = multi_dim_fit(&m2, &opts_2d.clone().with_continuation(true), &quiet)

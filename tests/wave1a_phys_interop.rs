@@ -73,14 +73,14 @@ bkgsys lnN - - 1.05
     )
     .expect("twoHiggsUnconstrained");
     assert_eq!(summary.pois, vec!["r"]);
-    let r_sm_idx = m.index("r_SM");
+    let r_sm_idx = m.index("r_SM").unwrap();
     assert!(
         m.constant.contains(&r_sm_idx),
         "r_SM must be fixed at 1.0 by default matching TwoHiggsModels.py:161,188-193"
     );
     let res = fit(&m, &[], None, &hep_combine::quiet).expect("fit twoHiggsUnconstrained");
     assert!(res.converged, "fit must converge: {}", res.message);
-    let r_hat = res.point[m.index("r")];
+    let r_hat = res.point[m.index("r").unwrap()];
     assert_close(r_hat, 1.0, 1e-4, "twoHiggsUnconstrained r_hat");
     assert!(res.errors[0].is_finite() && res.errors[0] > 0.0);
 
@@ -92,7 +92,7 @@ bkgsys lnN - - 1.05
     )
     .unwrap();
     assert_eq!(s_float.pois, vec!["r"]);
-    assert!(!m_float.constant.contains(&m_float.index("r_SM")));
+    assert!(!m_float.constant.contains(&m_float.index("r_SM").unwrap()));
 
     let mut m_poi = model_from_card(twoh_card);
     let s_poi = apply_physics_model(
@@ -122,8 +122,8 @@ rate     10    20      90
     )
     .unwrap();
     let mut pt = m_bg.initial.clone();
-    pt[m_bg.index("r")] = 2.0;
-    pt[m_bg.index("r_SM")] = 3.0;
+    pt[m_bg.index("r").unwrap()] = 2.0;
+    pt[m_bg.index("r_SM").unwrap()] = 3.0;
     let y = m_bg.cell_yields(&pt);
     assert_close(y[0], 20.0, 1e-12, "ggH BSM scaled by r");
     assert_close(y[1], 60.0, 1e-12, "ggH_SM background scaled by r_SM");
@@ -132,7 +132,7 @@ rate     10    20      90
     let mut m_sing = model_from_card(sm_as_bkg_card);
     apply_physics_model(&mut m_sing, &PhysicsModelSpec::new("singletMixing", vec![])).unwrap();
     let mut ps = m_sing.initial.clone();
-    ps[m_sing.index("r")] = 0.25;
+    ps[m_sing.index("r").unwrap()] = 0.25;
     let ys = m_sing.cell_yields(&ps);
     assert_close(ys[0], 2.5, 1e-12, "singlet ggH BSM = r");
     assert_close(ys[1], 15.0, 1e-12, "singlet ggH_SM background = 1 - r");
@@ -246,8 +246,8 @@ fn phys02_hs3_per_parameter_constraints_aux_center_and_export_obs_defs() {
     let m_base = import_model_from_hs3_json(&base_val.to_string()).expect("import x1");
     let f_base = fit(&m_base, &[], None, &hep_combine::quiet).expect("fit x1");
     assert!(f_base.converged);
-    let mu_base = f_base.point[m_base.index("mu")];
-    let a_base = f_base.point[m_base.index("alpha_syst2")];
+    let mu_base = f_base.point[m_base.index("mu").unwrap()];
+    let a_base = f_base.point[m_base.index("alpha_syst2").unwrap()];
 
     // 1. HistFactory-style explicit gaussian_dist (`x = alpha_syst2, mean = nom_alpha_syst2`)
     let mut x9 = base_val.clone();
@@ -269,8 +269,8 @@ fn phys02_hs3_per_parameter_constraints_aux_center_and_export_obs_defs() {
         "auxiliary observable nom_alpha_syst2 must not become a model parameter"
     );
     let f_x9 = fit(&m_x9, &[], None, &hep_combine::quiet).unwrap();
-    assert_close(f_x9.point[m_x9.index("mu")], mu_base, 1e-10, "x9 mu matches x1");
-    assert_close(f_x9.point[m_x9.index("alpha_syst2")], a_base, 1e-10, "x9 alpha matches x1");
+    assert_close(f_x9.point[m_x9.index("mu").unwrap()], mu_base, 1e-10, "x9 mu matches x1");
+    assert_close(f_x9.point[m_x9.index("alpha_syst2").unwrap()], a_base, 1e-10, "x9 alpha matches x1");
 
     // 2. Unrelated Gaussian constraint on `Lumi` (`x = nominalLumi [const=1.0], mean = Lumi, sigma = 0.02`):
     //    - `alpha_syst2` MUST keep its default N(0,1) constraint!
@@ -293,9 +293,9 @@ fn phys02_hs3_per_parameter_constraints_aux_center_and_export_obs_defs() {
     let m_x11 = import_model_from_hs3_json(&x11.to_string()).expect("import x11");
     let f_x11 = fit(&m_x11, &[], None, &hep_combine::quiet).unwrap();
     assert!(f_x11.converged);
-    assert_close(f_x11.point[m_x11.index("mu")], mu_base, 1e-10, "x11 mu preserves alpha_syst2 constraint");
-    assert_close(f_x11.point[m_x11.index("alpha_syst2")], a_base, 1e-10, "x11 alpha_syst2 matches x1");
-    assert_close(f_x11.point[m_x11.index("Lumi")], 1.0, 1e-10, "x11 Lumi centered at nominalLumi=1.0");
+    assert_close(f_x11.point[m_x11.index("mu").unwrap()], mu_base, 1e-10, "x11 mu preserves alpha_syst2 constraint");
+    assert_close(f_x11.point[m_x11.index("alpha_syst2").unwrap()], a_base, 1e-10, "x11 alpha_syst2 matches x1");
+    assert_close(f_x11.point[m_x11.index("Lumi").unwrap()], 1.0, 1e-10, "x11 Lumi centered at nominalLumi=1.0");
     let lumi_err = f_x11.errors[f_x11.names.iter().position(|n| n == "Lumi").unwrap()];
     assert_close(lumi_err, 0.02, 1e-6, "x11 Lumi sigma = 0.02");
 
@@ -435,7 +435,7 @@ fn phys03_phys07_phys24_hs3_likelihood_lookup_missing_data_staterror_and_strict_
     ]);
     let m_x3 = import_model_from_hs3_json(&x3.to_string()).expect("import generic_function mu*mu");
     let mut p = m_x3.initial.clone();
-    p[m_x3.index("mu")] = 2.0;
+    p[m_x3.index("mu").unwrap()] = 2.0;
     let y = m_x3.cell_yields(&p);
     assert_close(y[0], 80.0, 1e-10, "mu^2 * 20 = 80");
 }
@@ -623,9 +623,9 @@ rate 20 100
     let mut m_k2 = model_from_card(HIGGS_CARD);
     apply_physics_model(&mut m_k2, &PhysicsModelSpec::new("K2", vec!["BRU=0".into()])).unwrap();
     let mut p = m_k2.initial.clone();
-    p[m_k2.index("kappa_gam")] = 1.4;
-    p[m_k2.index("kappa_W")] = 0.8;
-    p[m_k2.index("kappa_Z")] = 0.9;
+    p[m_k2.index("kappa_gam").unwrap()] = 1.4;
+    p[m_k2.index("kappa_W").unwrap()] = 0.8;
+    p[m_k2.index("kappa_Z").unwrap()] = 0.9;
     let y = m_k2.cell_yields(&p);
     // ggH_hzg (cell 9, rate 10) / ggH_hgg (cell 0, rate 30) MUST equal 1.0 identically!
     assert_close(
@@ -658,8 +658,8 @@ fn phys08_phys18_phys20_phys22_phys24_mass_guards_provenance_and_parsing() {
         s12538.notes
     );
     let mut p = m125.initial.clone();
-    p[m125.index("kappa_V")] = 1.2;
-    p[m125.index("kappa_F")] = 0.9;
+    p[m125.index("kappa_V").unwrap()] = 1.2;
+    p[m125.index("kappa_F").unwrap()] = 0.9;
     assert!(
         (m125.cell_yields(&p)[0] - m12538.cell_yields(&p)[0]).abs() > 1e-3,
         "125.38 GeV mass must propagate via PhysicsModelSpec::with_mass"
@@ -696,15 +696,15 @@ fn phys08_phys18_phys20_phys22_phys24_mass_guards_provenance_and_parsing() {
     let s_ku = apply_physics_model(&mut m_ku, &PhysicsModelSpec::new("K2Undet", vec!["BRU=0".into()])).unwrap();
     assert!(s_ku.pois.iter().any(|x| x == "BRundet"));
     let mut p_bad = m_ku.initial.clone();
-    p_bad[m_ku.index("BRinv")] = 0.5;
-    p_bad[m_ku.index("BRundet")] = 0.5;
+    p_bad[m_ku.index("BRinv").unwrap()] = 0.5;
+    p_bad[m_ku.index("BRundet").unwrap()] = 0.5;
     assert!(
         m_ku.nll(&p_bad).is_infinite(),
         "BRinv + BRundet == 1.0 must produce infinite NLL, got {}",
         m_ku.nll(&p_bad)
     );
-    p_bad[m_ku.index("BRinv")] = 0.6;
-    p_bad[m_ku.index("BRundet")] = 0.6;
+    p_bad[m_ku.index("BRinv").unwrap()] = 0.6;
+    p_bad[m_ku.index("BRundet").unwrap()] = 0.6;
     assert!(m_ku.nll(&p_bad).is_infinite(), "BRinv + BRundet > 1 must produce infinite NLL");
 
     // PHYS-18: SMEFT total-width pole guard (`linear_only=1`, `cdH = 0.5` where S_tot = 1 - 2.8*0.5 < 0)
@@ -718,7 +718,7 @@ fn phys08_phys18_phys20_phys22_phys24_mass_guards_provenance_and_parsing() {
     )
     .unwrap();
     let mut p_pole = m_pole.initial.clone();
-    p_pole[m_pole.index("cdH")] = 0.5;
+    p_pole[m_pole.index("cdH").unwrap()] = 0.5;
     assert!(
         m_pole.nll(&p_pole).is_infinite(),
         "SMEFT total-width pole (S_tot <= 0) must yield infinite NLL, got {}",
@@ -788,8 +788,8 @@ rate 20 100
     .expect("scientific notation parameter spec a[1e+2,0,2e+2] must parse");
     let _ = std::fs::remove_file(&tmp);
     assert_eq!(s_sci.pois, vec!["a"]);
-    assert_close(m_sci.initial[m_sci.index("a")], 100.0, 1e-12, "a init = 1e+2");
-    assert_close(m_sci.bounds[m_sci.index("a")].1, 200.0, 1e-12, "a hi = 2e+2");
+    assert_close(m_sci.initial[m_sci.index("a").unwrap()], 100.0, 1e-12, "a init = 1e+2");
+    assert_close(m_sci.bounds[m_sci.index("a").unwrap()].1, 200.0, 1e-12, "a hi = 2e+2");
 }
 
 // ============================================================================
@@ -821,8 +821,8 @@ fn phys09_phys10_phys12_phys13_phys23_phys24_pyhf_interop_and_patchsets() {
         "version": "1.0.0"
     }"#;
     let (m_sig, warns_sig) = import_pyhf_json_with_warnings(ws_sigmas).expect("import ws_sigmas");
-    let sys_idx = m_sig.index("sys");
-    let mu_idx = m_sig.index("mu");
+    let sys_idx = m_sig.index("sys").unwrap();
+    let mu_idx = m_sig.index("mu").unwrap();
     assert_close(m_sig.gobs[sys_idx], 0.0, 1e-12, "normsys default auxdata center == 0.0");
     assert!(
         !m_sig.constraints.iter().any(|c| c.index == mu_idx),
@@ -1105,7 +1105,7 @@ a rateParam b0 bkg 1.0 [0.5,2.0]
 a param 1.0 0.5 [0.5,2.0]
 ";
     let model = model_from_card(card);
-    assert_eq!(model.bounds[model.index("a")], (0.5, 2.0));
+    assert_eq!(model.bounds[model.index("a").unwrap()], (0.5, 2.0));
     let sl = extract_simplified_likelihood_prefit(&model, 20_000, 12345).unwrap();
     let mean_a = sl.background[0] / 100.0;
     // Exact truncated normal mean is ~1.1148 (vs ~1.0374 if clamped!)

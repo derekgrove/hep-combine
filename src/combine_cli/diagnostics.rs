@@ -586,7 +586,7 @@ fn fit_diagnostics_skip_b(
         let prior = diagnostics::prior_covariance(model);
         let detail = diagnostics::yields_detailed(
             model,
-            &model.with_value(&model.initial, &model.poi, 1.0),
+            &model.with_value(&model.initial, &model.poi, 1.0)?,
             &prior,
             fd_opts.toys,
             fd_opts.seed,
@@ -851,7 +851,7 @@ fn fit_diagnostics_toys(
             let nll0 = if o.rtd.remove_constant_zero_point {
                 0.0
             } else {
-                toy_m.nll_prefit(&toy_m.with_value(&toy_m.initial, &toy_m.poi, 0.0))
+                toy_m.nll_prefit(&toy_m.with_value(&toy_m.initial, &toy_m.poi, 0.0)?)
             };
 
             let fb_opt = if o.skip_b {
@@ -1049,7 +1049,7 @@ fn fit_diagnostics_toys(
     let nll0_base = if o.rtd.remove_constant_zero_point {
         0.0
     } else {
-        m.nll_prefit(&m.with_value(&m.initial, &m.poi, 0.0))
+        m.nll_prefit(&m.with_value(&m.initial, &m.poi, 0.0)?)
     };
     for rec in &records {
         if rec.fit_s.point.is_some() && rec.fit_s.poi.0.is_finite() {
@@ -1237,7 +1237,7 @@ pub(super) fn fit_diagnostics(
         let prior = diagnostics::prior_covariance(&nominal_model);
         let pre = diagnostics::yields_detailed(
             &nominal_model,
-            &nominal_model.with_value(&nominal_model.initial, &nominal_model.poi, 1.0),
+            &nominal_model.with_value(&nominal_model.initial, &nominal_model.poi, 1.0)?,
             &prior,
             fd_opts.toys,
             fd_opts.seed,
@@ -1265,7 +1265,7 @@ pub(super) fn fit_diagnostics(
     let nll0 = if o.rtd.remove_constant_zero_point {
         0.0
     } else {
-        m.nll_prefit(&m.with_value(&m.initial, &m.poi, 0.0))
+        m.nll_prefit(&m.with_value(&m.initial, &m.poi, 0.0)?)
     };
     let fb = diag.fit_b.as_ref().map(|f| &f.result);
     // A background-only fit in which nothing floats (no nuisance, or every one frozen; the bins' MC-statistics

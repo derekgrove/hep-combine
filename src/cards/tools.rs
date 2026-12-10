@@ -24,6 +24,7 @@ use crate::datacard::{matches as glob_matches, Datacard, Effect, Gamma, LogNorma
 // ============================================================================
 
 /// Configuration controlling [`prune_uncertainties`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct PruneOptions {
     /// Drop `lnN` entries whose maximum relative deviation
@@ -58,6 +59,50 @@ impl Default for PruneOptions {
             keep_systematics: Vec::new(),
             force_drop_systematics: Vec::new(),
         }
+    }
+}
+
+impl PruneOptions {
+    /// Set the minimum `lnN` relative effect below which entries are pruned.
+    pub fn with_min_lnn_effect(mut self, min_lnn_effect: f64) -> Self {
+        self.min_lnn_effect = min_lnn_effect;
+        self
+    }
+
+    /// Enable or disable pruning of flat unconstrained `lnU` nuisances.
+    pub fn with_prune_flat_lnu(mut self, prune_flat_lnu: bool) -> Self {
+        self.prune_flat_lnu = prune_flat_lnu;
+        self
+    }
+
+    /// Enable or disable dropping systematic rows with zero active cells after pruning.
+    pub fn with_drop_empty_systematics(mut self, drop_empty_systematics: bool) -> Self {
+        self.drop_empty_systematics = drop_empty_systematics;
+        self
+    }
+
+    /// Enable or disable dropping zero/near-zero rate background cells.
+    pub fn with_drop_zero_rate_backgrounds(mut self, drop_zero_rate_backgrounds: bool) -> Self {
+        self.drop_zero_rate_backgrounds = drop_zero_rate_backgrounds;
+        self
+    }
+
+    /// Set the maximum background rate dropped when `drop_zero_rate_backgrounds` is `true`.
+    pub fn with_min_rate(mut self, min_rate: f64) -> Self {
+        self.min_rate = min_rate;
+        self
+    }
+
+    /// Set exact systematic names protected from pruning.
+    pub fn with_keep_systematics(mut self, keep_systematics: Vec<String>) -> Self {
+        self.keep_systematics = keep_systematics;
+        self
+    }
+
+    /// Set exact systematic names unconditionally dropped (unless listed in `keep_systematics`).
+    pub fn with_force_drop_systematics(mut self, force_drop_systematics: Vec<String>) -> Self {
+        self.force_drop_systematics = force_drop_systematics;
+        self
     }
 }
 
@@ -565,6 +610,7 @@ pub enum MergeDirection {
 }
 
 /// Configuration for [`auto_rebin_histogram`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AutoRebinOptions {
     /// Minimum required bin yield (`count >= min_yield`, default: `0.0`).
@@ -586,6 +632,32 @@ impl Default for AutoRebinOptions {
             min_bins: 1,
             direction: MergeDirection::HighToLow,
         }
+    }
+}
+
+impl AutoRebinOptions {
+    /// Set the minimum required bin yield (`count >= min_yield`).
+    pub fn with_min_yield(mut self, min_yield: f64) -> Self {
+        self.min_yield = min_yield;
+        self
+    }
+
+    /// Set the maximum allowed relative MC uncertainty `sqrt(sumw2) / count <= max_rel_err`.
+    pub fn with_max_rel_err(mut self, max_rel_err: f64) -> Self {
+        self.max_rel_err = max_rel_err;
+        self
+    }
+
+    /// Set the minimum number of bins to keep.
+    pub fn with_min_bins(mut self, min_bins: usize) -> Self {
+        self.min_bins = min_bins;
+        self
+    }
+
+    /// Set the adjacent-bin merge order.
+    pub fn with_direction(mut self, direction: MergeDirection) -> Self {
+        self.direction = direction;
+        self
     }
 }
 

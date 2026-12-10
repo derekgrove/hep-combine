@@ -491,11 +491,7 @@ keep_me      lnN  1.001 -           -     -
 g_all group = tiny_all mixed_syst large_asym
 ";
     let card = datacard::parse("prune_test.txt", text).expect("card parses");
-    let opts = PruneOptions {
-        min_lnn_effect: 0.005,
-        keep_systematics: vec!["keep_me".to_string()],
-        ..PruneOptions::default()
-    };
+    let opts = PruneOptions::default().with_min_lnn_effect(0.005).with_keep_systematics(vec!["keep_me".to_string()]);
 
     let (pruned, report) = prune_uncertainties(&card, &opts);
 
@@ -575,12 +571,7 @@ zero_only lnN  -      -      1.20
         },
     )
     .expect("card parses");
-    let opts = PruneOptions {
-        min_lnn_effect: 0.005,
-        drop_zero_rate_backgrounds: true,
-        min_rate: 0.0,
-        ..PruneOptions::default()
-    };
+    let opts = PruneOptions::default().with_min_lnn_effect(0.005).with_drop_zero_rate_backgrounds(true).with_min_rate(0.0);
 
     let (pruned, report) = prune_uncertainties(&card, &opts);
     assert_eq!(
@@ -649,12 +640,7 @@ fn auto_rebin_conserves_counts_sumw2_and_meets_rel_err_all_directions() {
         MergeDirection::LowToHigh,
         MergeDirection::LowestContentFirst,
     ] {
-        let opts = AutoRebinOptions {
-            min_yield: 5.0,
-            max_rel_err: 0.25, // requires count >= 16 for unit weights (sqrt(N)/N <= 0.25)
-            min_bins: 1,
-            direction,
-        };
+        let opts = AutoRebinOptions::default().with_min_yield(5.0).with_max_rel_err(0.25).with_min_bins(1).with_direction(direction);
         let reb = auto_rebin_histogram(&edges, &bkg_counts, &bkg_sumw2, &opts)
             .expect("auto_rebin succeeds");
 
@@ -701,12 +687,7 @@ fn auto_rebin_respects_min_bins_and_rejects_invalid_inputs() {
     let edges = vec![0.0, 1.0, 2.0, 3.0, 4.0];
     let counts = vec![1.0, 1.0, 1.0, 1.0];
     let sumw2 = vec![1.0, 1.0, 1.0, 1.0];
-    let opts = AutoRebinOptions {
-        min_yield: 100.0,
-        max_rel_err: 0.05,
-        min_bins: 2,
-        direction: MergeDirection::HighToLow,
-    };
+    let opts = AutoRebinOptions::default().with_min_yield(100.0).with_max_rel_err(0.05).with_min_bins(2).with_direction(MergeDirection::HighToLow);
     let reb = auto_rebin_histogram(&edges, &counts, &sumw2, &opts).expect("rebin with min_bins");
     assert_eq!(reb.n_bins(), 2);
     assert!((reb.total_count() - 4.0).abs() < 1e-12);

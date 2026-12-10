@@ -153,7 +153,9 @@ fn fit_one_bin_known_answer() {
 fn fixing_an_unknown_parameter_is_an_error() {
     let m = Model::new(&card(), None).unwrap();
     assert_eq!(
-        fit(&m, &[("x".into(), 0.0)], None, &hep_combine::quiet).unwrap_err(),
+        fit(&m, &[("x".into(), 0.0)], None, &hep_combine::quiet)
+            .unwrap_err()
+            .to_string(),
         "cannot fix x: no such parameter"
     );
 }
@@ -216,7 +218,7 @@ fn mc_errors_come_from_the_shapes_file() {
         assert!(close(*got, want, 1e-7), "{got} vs {want}"); // TH1F contents are float32
     }
     let without = Model::new(&card, None).unwrap_err();
-    assert!(without.contains("autoMCStats"));
+    assert!(without.to_string().contains("autoMCStats"));
 }
 
 /// Combine's `getShape` looks for (process, channel), then (*, channel), then (process, *), then (*, *). With a

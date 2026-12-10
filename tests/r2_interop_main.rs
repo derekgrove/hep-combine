@@ -714,10 +714,7 @@ fm1     rateParam a fm_b (@0+1.0) rp1
         },
     )
     .unwrap();
-    let opts = PruneOptions {
-        drop_zero_rate_backgrounds: true,
-        ..PruneOptions::default()
-    };
+    let opts = PruneOptions::default().with_drop_zero_rate_backgrounds(true);
     let (pruned, rep) = prune_uncertainties(&mixed_card, &opts);
     let kept_procs: Vec<&str> = pruned.cells.iter().map(|(_, p)| p.as_str()).collect();
     assert!(kept_procs.contains(&"rp_b"), "rateParam cell dropped: {kept_procs:?}");
@@ -861,7 +858,7 @@ rate    -1   -1
     let err_load = hep_combine::load(mut_card.to_str().unwrap(), "125", &hep_combine::quiet)
         .expect_err("load must reject corrupted ROOT file cleanly");
     assert!(
-        err_load.contains("fNbytesInfo") || err_load.contains("corrupted"),
+        err_load.to_string().contains("fNbytesInfo") || err_load.to_string().contains("corrupted"),
         "unexpected load error: {err_load}"
     );
 }

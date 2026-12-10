@@ -24,6 +24,7 @@ use crate::model::Model;
 use crate::pyfmt::g;
 
 /// Where a fit ended.
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct FitResult {
     /// The free parameters' names.
@@ -57,6 +58,28 @@ pub struct FitResult {
 }
 
 impl FitResult {
+    /// Internal test helper constructing an empty `FitResult` placeholder without struct-literal
+    /// syntax (since `FitResult` is `#[non_exhaustive]`).
+    #[doc(hidden)]
+    pub fn empty() -> Self {
+        Self {
+            names: Vec::new(),
+            values: Vec::new(),
+            errors: Vec::new(),
+            covariance: DMatrix::zeros(0, 0),
+            nll: 0.0,
+            edm: 0.0,
+            converged: false,
+            message: String::new(),
+            seconds: 0.0,
+            eigenvalues: Vec::new(),
+            eigenvectors: DMatrix::zeros(0, 0),
+            warnings: Vec::new(),
+            point: Vec::new(),
+            at_bound: Vec::new(),
+        }
+    }
+
     /// One line per parameter: name, value and error; with `top`, only the `top` largest values by size.
     pub fn table(&self, top: Option<usize>) -> String {
         let mut order: Vec<usize> = (0..self.names.len()).collect();
@@ -119,6 +142,7 @@ impl FitResult {
 }
 
 /// A distinct minimum found by `find_minima`: the best fit that reached it, and how many starts did.
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct Minimum {
     /// The fit, among those that reached this minimum, that came first.
@@ -645,20 +669,8 @@ pub fn find_minima(
     seed: u64,
     spread: f64,
     log: &dyn Fn(&str),
-) -> Result<Vec<Minimum>, String> {
-    find_minima_typed(model, fixed, starts, seed, spread, log).map_err(String::from)
-}
-
-/// Typed variant of [`find_minima`] returning [`EngineError`] directly (`ARCH-04`).
-pub fn find_minima_typed(
-    model: &Model,
-    fixed: &[(String, f64)],
-    starts: usize,
-    seed: u64,
-    spread: f64,
-    log: &dyn Fn(&str),
 ) -> EngineResult<Vec<Minimum>> {
-    find_minima_from_typed(
+    find_minima_from(
         model,
         fixed,
         &random_starts(model, starts, seed, spread),
@@ -672,20 +684,10 @@ pub fn find_minima_from(
     fixed: &[(String, f64)],
     starts: &[Vec<f64>],
     log: &dyn Fn(&str),
-) -> Result<Vec<Minimum>, String> {
-    find_minima_from_typed(model, fixed, starts, log).map_err(String::from)
-}
-
-/// Typed variant of [`find_minima_from`] returning [`EngineError`] directly (`ARCH-04`).
-pub fn find_minima_from_typed(
-    model: &Model,
-    fixed: &[(String, f64)],
-    starts: &[Vec<f64>],
-    log: &dyn Fn(&str),
 ) -> EngineResult<Vec<Minimum>> {
     let mut found: Vec<Minimum> = Vec::new();
     for start in starts {
-        let r = fit_typed(model, fixed, Some(start), &crate::quiet)?;
+        let r = fit(model, fixed, Some(start), &crate::quiet)?;
         match found.iter_mut().find(|m| same_minimum(&m.result, &r)) {
             Some(m) => {
                 m.starts += 1;
@@ -2211,18 +2213,8 @@ pub fn fit(
     fixed: &[(String, f64)],
     start: Option<&[f64]>,
     log: &dyn Fn(&str),
-) -> Result<FitResult, String> {
-    fit_typed(model, fixed, start, log).map_err(String::from)
-}
-
-/// Typed variant of [`fit`] returning [`EngineError`] directly (`ARCH-04`).
-pub fn fit_typed(
-    model: &Model,
-    fixed: &[(String, f64)],
-    start: Option<&[f64]>,
-    log: &dyn Fn(&str),
 ) -> EngineResult<FitResult> {
-    fit_with_typed(model, fixed, start, 1e-6, 50, log)
+    fit_with(model, fixed, start, 1e-6, 50, log)
 }
 
 /// Strict typed variant of [`fit`] that also converts non-finite NLL, singular Hessian, or
@@ -2234,25 +2226,13 @@ pub fn fit_checked_typed(
     start: Option<&[f64]>,
     log: &dyn Fn(&str),
 ) -> EngineResult<FitResult> {
-    let res = fit_typed(model, fixed, start, log)?;
+    let res = fit(model, fixed, start, log)?;
     res.check_status()?;
     Ok(res)
 }
 
 /// `fit` with its EDM tolerance and the most Newton steps it takes.
 pub fn fit_with(
-    model: &Model,
-    fixed: &[(String, f64)],
-    start: Option<&[f64]>,
-    tolerance: f64,
-    max_newton: usize,
-    log: &dyn Fn(&str),
-) -> Result<FitResult, String> {
-    fit_with_typed(model, fixed, start, tolerance, max_newton, log).map_err(String::from)
-}
-
-/// Typed variant of [`fit_with`] returning [`EngineError`] directly (`ARCH-04`).
-pub fn fit_with_typed(
     model: &Model,
     fixed: &[(String, f64)],
     start: Option<&[f64]>,

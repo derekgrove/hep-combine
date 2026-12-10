@@ -9412,12 +9412,12 @@ fn build_binned_model_from_card(
     log: &dyn Fn(&str),
 ) -> Result<Model, String> {
     if let Some((exp_card, mc, expanded)) = crate::shapes::expand(card, mass, log)? {
-        Model::build(&exp_card, Some(&mc), Some(expanded))
+        Model::build(&exp_card, Some(&mc), Some(expanded)).map_err(String::from)
     } else if !card.auto_mc_stats.is_empty() {
         let mc = crate::shapes::read_cells(card, mass, log)?;
-        Model::new(card, Some(&mc))
+        Model::new(card, Some(&mc)).map_err(String::from)
     } else {
-        Model::new(card, None)
+        Model::new(card, None).map_err(String::from)
     }
 }
 

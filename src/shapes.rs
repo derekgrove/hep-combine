@@ -70,7 +70,7 @@ fn read_exact_at(
 /// Validates the `TFile` header (`magic == "root"`, `fBEGIN`, `fEND`, `fSeekInfo`/`fNbytesInfo`,
 /// `fSeekFree`/`fNbytesFree`, `fNbytesName`), the top-level key `fNbytes`, the top `TDirectory`
 /// (`fNbytesKeys`, `fSeekKeys`), and the key-list `TKey` (`fNbytes`, `fObjlen`) against both the
-/// actual file size on disk and [`MAX_ROOT_HEADER_ALLOC`] (`256 MiB`) BEFORE calling
+/// actual file size on disk and `MAX_ROOT_HEADER_ALLOC` (`256 MiB`) BEFORE calling
 /// `hep_root::RootFile::open`, preventing multi-gigabyte OOM allocations on corrupted/crafted files.
 pub fn validate_root_header(path: &Path) -> Result<u64, String> {
     validate_root_header_typed(path).map_err(String::from)
@@ -337,7 +337,7 @@ impl BinEdges {
 
     /// Convert an edge array (`nbins + 1` values) to a `hep_root::write::Axis`, using `Axis::Fixed`
     /// when uniform edges reproduce every edge bit-for-bit and `Axis::Variable` otherwise.
-    pub fn to_hep_axis(edges: &[f64]) -> hep_root::write::Axis {
+    pub(crate) fn to_hep_axis(edges: &[f64]) -> hep_root::write::Axis {
         let n = edges.len().saturating_sub(1);
         if n >= 1 {
             let (min, max) = (edges[0], edges[n]);

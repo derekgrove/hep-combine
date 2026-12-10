@@ -52,7 +52,7 @@ fn data_obs_bin_count() {
         "imax 1\njmax 1\nkmax *\nshapes * * hists.root $CHANNEL/$PROCESS\nshapes bkg * hists.root ok/bkg\nshapes data_obs * hists.root odd/short\nbin odd\nobservation -1\nbin odd odd\nprocess sig bkg\nprocess 0 1\nrate -1 -1\n",
     );
     let e = hep_combine::load(&p, "120", &hep_combine::quiet).unwrap_err();
-    assert!(e.contains("channel odd") && e.contains("2 bins") && e.contains("3"), "{e}");
+    assert!(e.to_string().contains("channel odd") && e.to_string().contains("2 bins") && e.to_string().contains("3"), "{e}");
 }
 
 /// The toy errors of FitDiagnostics do not depend on the threads: the draws are seeded one by one and added up in a

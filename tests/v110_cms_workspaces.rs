@@ -40,12 +40,12 @@ use hep_combine::quiet;
 use hep_combine::workspace::compile::{compile_workspace, CompileOptions};
 use hep_combine::workspace::declarative::{export_hs3_json, summarize_workspace, validate_workspace};
 use hep_combine::workspace::graph::{
-    extract_workspace, RooBinning, RooDataHistDef, RooDataSetDef, RooFuncDef, RooModelConfigDef,
+    extract_workspace_objects, RooBinning, RooDataHistDef, RooDataSetDef, RooFuncDef,
+    RooModelConfigDef,
     RooPdfDef, RooVarDef, RooWorkspaceGraph, MAX_BINNING_BINS, MAX_MORPH_PARAMS, MAX_SPLINE_KNOTS,
 };
 use hep_combine::workspace::read_rooworkspace;
 use hep_combine::workspace::streamer::{Infos, Object, Reader, Value};
-use hep_root::source::LocalFile;
 
 static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -1654,7 +1654,7 @@ fn make_list_proxy(arg_ptrs: Vec<usize>) -> Value {
 
 #[test]
 fn ext06_checked_counts_and_cms_rebin_decoding_in_graph() {
-    let infos = Infos::new(&[]);
+    let infos = Infos::empty();
 
     // 1. RooParametricHist with huge N_bins = 0x7FFF_FFFF -> clean Err!
     {
@@ -1674,7 +1674,7 @@ fn ext06_checked_counts_and_cms_rebin_decoding_in_graph() {
         let ws = Object::new("RooWorkspace", 8)
             .with("fName", Value::Str("w_bad_ph".into()))
             .with("_allOwnedNodes", Value::Object(Box::new(all)));
-        let err = extract_workspace::<LocalFile>(&r, &ws, None, "").unwrap_err();
+        let err = extract_workspace_objects(&r, &ws, "").unwrap_err();
         assert!(
             err.contains("RooParametricHist::N_bins") && err.contains(&MAX_BINNING_BINS.to_string()),
             "expected N_bins cap error, got: {err}"
@@ -1700,7 +1700,7 @@ fn ext06_checked_counts_and_cms_rebin_decoding_in_graph() {
         let ws = Object::new("RooWorkspace", 8)
             .with("fName", Value::Str("w_bad_sp".into()))
             .with("_allOwnedNodes", Value::Object(Box::new(all)));
-        let err = extract_workspace::<LocalFile>(&r, &ws, None, "").unwrap_err();
+        let err = extract_workspace_objects(&r, &ws, "").unwrap_err();
         assert!(
             err.contains("x_ length") && err.contains("y_ length"),
             "expected spline length mismatch error, got: {err}"
@@ -1711,7 +1711,7 @@ fn ext06_checked_counts_and_cms_rebin_decoding_in_graph() {
             obj.members.retain(|(k, _)| k != "x_");
             obj.members.push(("x_".into(), Value::Doubles(vec![0.0; MAX_SPLINE_KNOTS + 1])));
         }
-        let err_cap = extract_workspace::<LocalFile>(&r, &ws, None, "").unwrap_err();
+        let err_cap = extract_workspace_objects(&r, &ws, "").unwrap_err();
         assert!(
             err_cap.contains("RooSpline1D::x_") && err_cap.contains(&MAX_SPLINE_KNOTS.to_string()),
             "expected spline knot cap error, got: {err_cap}"
@@ -1737,7 +1737,7 @@ fn ext06_checked_counts_and_cms_rebin_decoding_in_graph() {
         let ws = Object::new("RooWorkspace", 8)
             .with("fName", Value::Str("w_bad_wrap".into()))
             .with("_allOwnedNodes", Value::Object(Box::new(all)));
-        let err = extract_workspace::<LocalFile>(&r, &ws, None, "").unwrap_err();
+        let err = extract_workspace_objects(&r, &ws, "").unwrap_err();
         assert!(
             err.contains("CMSHistFuncWrapper::idx_") && err.contains(&MAX_MORPH_PARAMS.to_string()),
             "expected idx_ cap error, got: {err}"
@@ -1793,7 +1793,7 @@ fn ext06_checked_counts_and_cms_rebin_decoding_in_graph() {
         let ws = Object::new("RooWorkspace", 8)
             .with("fName", Value::Str("w_rebin".into()))
             .with("_allOwnedNodes", Value::Object(Box::new(all)));
-        let g = extract_workspace::<LocalFile>(&r, &ws, None, "").expect("decode rebinned CMSHistFunc");
+        let g = extract_workspace_objects(&r, &ws, "").expect("decode rebinned CMSHistFunc");
         let Some(RooFuncDef::CmsHistFunc {
             bin_edges,
             bin_widths,
@@ -1817,7 +1817,7 @@ fn ext06_checked_counts_and_cms_rebin_decoding_in_graph() {
                 Value::Array(vec![Value::UInt(0), Value::UInt(99)]),
             ));
         }
-        let err = extract_workspace::<LocalFile>(&r, &ws, None, "").unwrap_err();
+        let err = extract_workspace_objects(&r, &ws, "").unwrap_err();
         assert!(
             err.contains("rebin_scheme_"),
             "expected rebin_scheme_ bounds error, got: {err}"

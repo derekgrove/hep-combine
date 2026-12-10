@@ -344,7 +344,7 @@ fn combine_error_variants_serialize_and_conversions() {
         ),
         (CombineError::Schema("cl must be in (0, 1)".into()), "schema"),
         (CombineError::Cli("unknown option --bad".into()), "cli"),
-        (CombineError::from(String::from("unclassified")), "other"),
+        (CombineError::Other("unclassified".into()), "other"),
     ];
 
     for (err, expected_kind) in variants {
@@ -365,17 +365,29 @@ fn combine_error_variants_serialize_and_conversions() {
     let dc_err: CombineError = DatacardError("x.txt:1: oops".into()).into();
     assert!(std::error::Error::source(&dc_err).is_some());
 
-    // Legacy string classifier maps common messages accurately:
+    // Typed EngineError conversions map to structured CombineError kinds without string guessing:
     assert_eq!(
-        CombineError::classify("unknown POI 'foo'").kind(),
-        "unknown_name"
+        CombineError::from(hep_combine::error::EngineError::invalid_argument(
+            "fit",
+            "unknown POI 'foo'"
+        ))
+        .kind(),
+        "schema"
     );
     assert_eq!(
-        CombineError::classify("workspace has no RooMultiPdf discrete slots").kind(),
+        CombineError::from(hep_combine::error::EngineError::unsupported(
+            "envelope_scan",
+            "workspace has no RooMultiPdf discrete slots"
+        ))
+        .kind(),
         "unsupported"
     );
     assert_eq!(
-        CombineError::classify("failed to open ROOT file x.root").kind(),
+        CombineError::from(hep_combine::error::EngineError::io_with_path(
+            "x.root",
+            "No such file or directory"
+        ))
+        .kind(),
         "io"
     );
 }
@@ -617,10 +629,7 @@ fn all_12_api_facade_functions_end_to_end() {
         .expect("workspace blind limits succeed");
     let eng_ws_lim = asymptotic_limits_parametric(
         &ws_simple.compiled().model,
-        &LimitsOptions {
-            blind: true,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_blind(true),
         &hep_combine::quiet,
     )
     .expect("engine ws limits");
@@ -662,11 +671,7 @@ fn all_12_api_facade_functions_end_to_end() {
     .expect("expected significance succeeds");
     let eng_sig_exp = significance_with(
         binned.inner(),
-        &SignificanceOptions {
-            expected: true,
-            expect_signal: 1.0,
-            ..SignificanceOptions::default()
-        },
+        &SignificanceOptions::default().with_expected(true).with_expect_signal(1.0),
         &hep_combine::quiet,
     )
     .expect("engine expected significance");
@@ -809,13 +814,7 @@ fn all_12_api_facade_functions_end_to_end() {
     m_scan.bounds[poi_idx] = (0.0, 3.0);
     let eng_md = multi_dim_fit(
         &m_scan,
-        &MultiDimOptions {
-            algo: MultiDimAlgo::Grid,
-            parameters: vec!["r".into()],
-            points: 9,
-            align_edges: true,
-            ..MultiDimOptions::default()
-        },
+        &MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_parameters(vec!["r".into()]).with_points(9).with_align_edges(true),
         &hep_combine::quiet,
     )
     .expect("engine multi_dim_fit");
@@ -938,7 +937,7 @@ fn all_12_api_facade_functions_end_to_end() {
                 let g_algo = match algo {
                     ApiGofAlgorithm::Ks => GofAlgorithm::KolmogorovSmirnov,
                     ApiGofAlgorithm::Ad => GofAlgorithm::AndersonDarling,
-                    ApiGofAlgorithm::Saturated => unreachable!(),
+                    _ => unreachable!(),
                 };
                 run_gof_extra(
                     binned.inner(),
@@ -956,6 +955,7 @@ fn all_12_api_facade_functions_end_to_end() {
                 .expect("engine gof_extra")
                 .to_gof_summary()
             }
+            _ => unreachable!(),
         };
         assert_eq!(gof_res.n_toys, eng_gof.toys.len());
         assert_close("gof.observed", gof_res.observed, eng_gof.obs, 1e-12, 1e-12);
@@ -994,22 +994,7 @@ fn all_12_api_facade_functions_end_to_end() {
     .expect("hybrid_limits succeeds");
     let eng_hyb = hybrid_new_limit(
         binned.inner(),
-        &HybridNewOptions {
-            test_stat: TestStatKind::Lhc,
-            toy_mode: ToyMode::Frequentist,
-            rule: HybridRule::Cls,
-            cl: 0.95,
-            toys_per_point: 30,
-            seed: 42,
-            r_abs_acc: 0.0,
-            r_rel_acc: 0.15,
-            cls_acc: 0.05,
-            expected_quantiles: vec![0.5],
-            r_min: 0.0,
-            r_max: 10.0,
-            max_iters: 12,
-            ..HybridNewOptions::default()
-        },
+        &HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::Frequentist).with_rule(HybridRule::Cls).with_cl(0.95).with_toys_per_point(30).with_seed(42).with_r_abs_acc(0.0).with_r_rel_acc(0.15).with_cls_acc(0.05).with_expected_quantiles(vec![0.5]).with_r_min(0.0).with_r_max(10.0).with_max_iters(12),
         &hep_combine::quiet,
     )
     .expect("engine hybrid_new_limit");

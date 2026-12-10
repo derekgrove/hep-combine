@@ -165,11 +165,12 @@ fn apply_default(model: &mut Model, options: &[String]) -> Result<PhysicsModelSu
     }
 
     for i in 0..model.cells.len() {
-        model.cell_yield_scale[i] = if model.is_signal[i] {
+        let scale = if model.is_signal[i] {
             YieldScale::Param(r_idx)
         } else {
             YieldScale::One
         };
+        model.structure_mut().cell_yield_scale[i] = scale;
     }
 
     let mut poi_indices = vec![r_idx];
@@ -407,7 +408,7 @@ fn apply_multi_signal(
                     s
                 }
             };
-            model.cell_yield_scale[i] = zs;
+            model.structure_mut().cell_yield_scale[i] = zs;
             if verbose {
                 notes.push(format!("Will scale {ch_key} by 0 (nobkg)"));
             }
@@ -433,13 +434,13 @@ fn apply_multi_signal(
                         s
                     }
                 };
-                model.cell_yield_scale[i] = zs;
+                model.structure_mut().cell_yield_scale[i] = zs;
                 if verbose {
                     notes.push(format!("Will scale {ch_key} by 0"));
                 }
             }
             Some(MultiTarget::One) => {
-                model.cell_yield_scale[i] = YieldScale::One;
+                model.structure_mut().cell_yield_scale[i] = YieldScale::One;
                 if verbose {
                     notes.push(format!("Will scale {ch_key} by 1"));
                 }
@@ -447,30 +448,30 @@ fn apply_multi_signal(
             Some(MultiTarget::Super) => {
                 if model.is_signal[i] {
                     if let Some(r_idx) = default_r_idx {
-                        model.cell_yield_scale[i] = YieldScale::Param(r_idx);
+                        model.structure_mut().cell_yield_scale[i] = YieldScale::Param(r_idx);
                         if verbose {
                             notes.push(format!("Will scale {ch_key} by r (super)"));
                         }
                     } else {
-                        model.cell_yield_scale[i] = YieldScale::One;
+                        model.structure_mut().cell_yield_scale[i] = YieldScale::One;
                     }
                 } else {
-                    model.cell_yield_scale[i] = YieldScale::One;
+                    model.structure_mut().cell_yield_scale[i] = YieldScale::One;
                     if verbose {
                         notes.push(format!("Will scale {ch_key} by 1 (super)"));
                     }
                 }
             }
             Some(MultiTarget::Param(pname)) => {
-                let idx = model.index(pname);
-                model.cell_yield_scale[i] = YieldScale::Param(idx);
+                let idx = model.index(pname).ok_or_else(|| format!("multiSignalModel: unknown parameter '{pname}'"))?;
+                model.structure_mut().cell_yield_scale[i] = YieldScale::Param(idx);
                 if verbose {
                     notes.push(format!("Will scale {ch_key} by {pname}"));
                 }
             }
             Some(MultiTarget::FactoryExpr { name, .. }) => {
                 let scale = compiled_exprs[name];
-                model.cell_yield_scale[i] = scale;
+                model.structure_mut().cell_yield_scale[i] = scale;
                 if verbose {
                     notes.push(format!("Will scale {ch_key} by {name}"));
                 }
@@ -478,10 +479,10 @@ fn apply_multi_signal(
             None => {
                 if keep_default_signals && model.is_signal[i] {
                     if let Some(r_idx) = default_r_idx {
-                        model.cell_yield_scale[i] = YieldScale::Param(r_idx);
+                        model.structure_mut().cell_yield_scale[i] = YieldScale::Param(r_idx);
                     }
                 } else {
-                    model.cell_yield_scale[i] = YieldScale::One;
+                    model.structure_mut().cell_yield_scale[i] = YieldScale::One;
                     if verbose {
                         notes.push(format!("Will scale {ch_key} by 1"));
                     }
@@ -898,7 +899,7 @@ fn apply_interference_json(
     }
 
     // Reset all cell scales to unity unless scaled by JSON
-    for s in &mut model.cell_yield_scale {
+    for s in &mut model.structure_mut().cell_yield_scale {
         *s = YieldScale::One;
     }
 
@@ -1014,7 +1015,7 @@ fn apply_interference_json(
                 expr,
                 args,
             )?;
-            model.cell_yield_scale[cell_idx] = scale;
+            model.structure_mut().cell_yield_scale[cell_idx] = scale;
         }
         if verbose {
             notes.push(format!(
@@ -1082,7 +1083,7 @@ fn apply_interference_inline(
                 }
             }
         }
-        model.cell_yield_scale[i] = assigned;
+        model.structure_mut().cell_yield_scale[i] = assigned;
     }
 
     if !poi_indices.is_empty() {
@@ -1240,7 +1241,7 @@ fn apply_interference_hh_samples(
                 break;
             }
         }
-        model.cell_yield_scale[i] = assigned;
+        model.structure_mut().cell_yield_scale[i] = assigned;
     }
 
     let pois = if fix_kt { vec![kl_idx] } else { vec![kl_idx, kt_idx] };
@@ -2170,12 +2171,12 @@ pub fn sm_higgs_xs_and_deriv(
     Ok(sp.eval_and_deriv(mass))
 }
 
-/// Evaluate the LHCHXSWG YR4 SM Higgs production cross section `XS(production, energy; MH)` [pb].
+/// Evaluate the LHCHXSWG YR4 SM Higgs production cross section `XS(production, energy; MH)` (pb).
 pub fn sm_higgs_xs(production: &str, energy: &str, mass: f64) -> Result<f64, String> {
     Ok(sm_higgs_xs_and_deriv(production, energy, mass)?.0)
 }
 
-/// Build an exact differentiable [`Expr`] for `XS(production, energy; MH)` [pb] referencing `Expr::Arg(mh_arg_idx)`.
+/// Build an exact differentiable [`Expr`] for `XS(production, energy; MH)` (pb) referencing `Expr::Arg(mh_arg_idx)`.
 pub fn sm_higgs_xs_expr(
     production: &str,
     energy: &str,
@@ -2834,7 +2835,7 @@ fn bind_higgs_cells(
     let n_cells = model.cells.len();
     for i in 0..n_cells {
         if !model.is_signal[i] {
-            model.cell_yield_scale[i] = YieldScale::One;
+            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
             continue;
         }
         let ch = model.channel_of[model.cell_bin[i]].clone();
@@ -2883,7 +2884,7 @@ fn bind_higgs_cells(
             expr,
             args,
         )?;
-        model.cell_yield_scale[i] = scale;
+        model.structure_mut().cell_yield_scale[i] = scale;
         if verbose {
             notes.push(format!("{ch}/{proc_name} ({prod}, {decay}, {energy}) -> {formula}"));
         }
@@ -4531,7 +4532,7 @@ fn apply_stxs_eft(
     let n_cells = model.cells.len();
     for i in 0..n_cells {
         if !model.is_signal[i] {
-            model.cell_yield_scale[i] = YieldScale::One;
+            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
             continue;
         }
         let ch = model.channel_of[model.cell_bin[i]].clone();
@@ -4609,12 +4610,12 @@ fn apply_stxs_eft(
                 expr,
                 args,
             )?;
-            model.cell_yield_scale[i] = scale;
+            model.structure_mut().cell_yield_scale[i] = scale;
             if verbose {
                 notes.push(format!("STXS/EFT: {key} -> {formula}"));
             }
         } else {
-            model.cell_yield_scale[i] = YieldScale::One;
+            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
             if verbose {
                 notes.push(format!("STXS/EFT: {key} unmatched -> 1"));
             }
@@ -5414,7 +5415,7 @@ fn apply_lambdas_l1(
     let n_cells = model.cells.len();
     for i in 0..n_cells {
         if !model.is_signal[i] {
-            model.cell_yield_scale[i] = YieldScale::One;
+            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
             continue;
         }
         let ch = model.channel_of[model.cell_bin[i]].clone();
@@ -5451,7 +5452,7 @@ fn apply_lambdas_l1(
             expr,
             args,
         )?;
-        model.cell_yield_scale[i] = scale;
+        model.structure_mut().cell_yield_scale[i] = scale;
         if verbose {
             notes.push(format!("{ch}/{proc_name} ({prod}, {decay}, {cell_energy}) -> {formula}"));
         }
@@ -5587,7 +5588,7 @@ fn apply_floating_higgs_mass(
         let n_cells = model.cells.len();
         for i in 0..n_cells {
             if !model.is_signal[i] {
-                model.cell_yield_scale[i] = YieldScale::One;
+                model.structure_mut().cell_yield_scale[i] = YieldScale::One;
                 continue;
             }
             let ch = model.channel_of[model.cell_bin[i]].clone();
@@ -5623,7 +5624,7 @@ fn apply_floating_higgs_mass(
                 expr,
                 args,
             )?;
-            model.cell_yield_scale[i] = scale;
+            model.structure_mut().cell_yield_scale[i] = scale;
             if verbose {
                 notes.push(format!(
                     "{ch}/{proc_name} ({prod}, {cell_energy}) -> {formula} (ref MH={ref_mass})"
@@ -5632,11 +5633,12 @@ fn apply_floating_higgs_mass(
         }
     } else {
         for i in 0..model.cells.len() {
-            model.cell_yield_scale[i] = if model.is_signal[i] {
+            let scale = if model.is_signal[i] {
                 YieldScale::Param(r_idx)
             } else {
                 YieldScale::One
             };
+            model.structure_mut().cell_yield_scale[i] = scale;
         }
         warn_if_dead_mh(
             model,
@@ -5776,7 +5778,7 @@ fn apply_floating_br_higgs(
     let n_cells = model.cells.len();
     for i in 0..n_cells {
         if !model.is_signal[i] {
-            model.cell_yield_scale[i] = YieldScale::One;
+            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
             continue;
         }
         let ch = model.channel_of[model.cell_bin[i]].clone();
@@ -5819,7 +5821,7 @@ fn apply_floating_br_higgs(
                 modes.join(", ")
             ));
         };
-        model.cell_yield_scale[i] = scale;
+        model.structure_mut().cell_yield_scale[i] = scale;
     }
 
     if let Some((lo, hi)) = mh_range {
@@ -5898,7 +5900,7 @@ fn apply_floating_xsbr_higgs(
     let n_cells = model.cells.len();
     for i in 0..n_cells {
         if !model.is_signal[i] {
-            model.cell_yield_scale[i] = YieldScale::One;
+            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
             continue;
         }
         let ch = model.channel_of[model.cell_bin[i]].clone();
@@ -5926,7 +5928,7 @@ fn apply_floating_xsbr_higgs(
             pois.push(idx);
             idx
         };
-        model.cell_yield_scale[i] = YieldScale::Param(idx);
+        model.structure_mut().cell_yield_scale[i] = YieldScale::Param(idx);
         if verbose {
             notes.push(format!("{ch}/{proc_name} -> {pname}"));
         }
@@ -6056,7 +6058,7 @@ fn apply_double_ratio_higgs(
     let n_cells = model.cells.len();
     for i in 0..n_cells {
         if !model.is_signal[i] {
-            model.cell_yield_scale[i] = YieldScale::One;
+            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
             continue;
         }
         let ch = model.channel_of[model.cell_bin[i]].clone();
@@ -6079,7 +6081,7 @@ fn apply_double_ratio_higgs(
             }
             if is_f { YieldScale::One } else { YieldScale::Param(rvf_idx) }
         };
-        model.cell_yield_scale[i] = scale;
+        model.structure_mut().cell_yield_scale[i] = scale;
         if verbose {
             notes.push(format!("{ch}/{proc_name} ({prod}, {decay}) -> scaled"));
         }
@@ -6218,7 +6220,7 @@ fn apply_ratio_br_sm_higgs(
     let n_cells = model.cells.len();
     for i in 0..n_cells {
         if !model.is_signal[i] {
-            model.cell_yield_scale[i] = YieldScale::One;
+            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
             continue;
         }
         let ch = model.channel_of[model.cell_bin[i]].clone();
@@ -6237,7 +6239,7 @@ fn apply_ratio_br_sm_higgs(
                 format!("ratioBRSMHiggs: decay '{decay}' in {ch}/{proc_name} not in configured modes")
             })?
         };
-        model.cell_yield_scale[i] = scale;
+        model.structure_mut().cell_yield_scale[i] = scale;
         if verbose {
             notes.push(format!(
                 "{ch}/{proc_name} ({prod}, {decay}) -> {}",
@@ -6346,7 +6348,7 @@ fn apply_rvf_br_higgs(
     let n_cells = model.cells.len();
     for i in 0..n_cells {
         if !model.is_signal[i] {
-            model.cell_yield_scale[i] = YieldScale::One;
+            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
             continue;
         }
         let ch = model.channel_of[model.cell_bin[i]].clone();
@@ -6365,7 +6367,7 @@ fn apply_rvf_br_higgs(
                 format!("rVFBRHiggs: decay '{decay}' not in configured modes")
             })?
         };
-        model.cell_yield_scale[i] = scale;
+        model.structure_mut().cell_yield_scale[i] = scale;
         if verbose {
             notes.push(format!("{ch}/{proc_name} ({prod}, {decay}) -> scaled"));
         }
@@ -6475,7 +6477,7 @@ fn apply_theta_vf_br_higgs(
     let n_cells = model.cells.len();
     for i in 0..n_cells {
         if !model.is_signal[i] {
-            model.cell_yield_scale[i] = YieldScale::One;
+            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
             continue;
         }
         let ch = model.channel_of[model.cell_bin[i]].clone();
@@ -6494,7 +6496,7 @@ fn apply_theta_vf_br_higgs(
                 format!("thetaVFBRHiggs: decay '{decay}' not in configured modes")
             })?
         };
-        model.cell_yield_scale[i] = scale;
+        model.structure_mut().cell_yield_scale[i] = scale;
         if verbose {
             notes.push(format!("{ch}/{proc_name} ({prod}, {decay}) -> scaled"));
         }
@@ -6751,7 +6753,7 @@ fn apply_stxs_stage0(
         let n_cells = model.cells.len();
         for i in 0..n_cells {
             if !model.is_signal[i] {
-                model.cell_yield_scale[i] = YieldScale::One;
+                model.structure_mut().cell_yield_scale[i] = YieldScale::One;
                 continue;
             }
             let ch = model.channel_of[model.cell_bin[i]].clone();
@@ -6762,14 +6764,14 @@ fn apply_stxs_stage0(
                 .next()
                 .is_some_and(|s| s.eq_ignore_ascii_case("fwdh"));
             if is_fwd && !float_fwd {
-                model.cell_yield_scale[i] = YieldScale::One;
+                model.structure_mut().cell_yield_scale[i] = YieldScale::One;
                 continue;
             }
             let Some(group) = classify_stage0_combine_group(&stripped) else {
                 notes.push(format!(
                     "WARNING: STXSModels:stage0: unmatched process {ch}/{proc_name} scaled by 1"
                 ));
-                model.cell_yield_scale[i] = YieldScale::One;
+                model.structure_mut().cell_yield_scale[i] = YieldScale::One;
                 continue;
             };
             let raw_dec = extract_stxs_decay(&ch, &proc_name).ok_or_else(|| {
@@ -6793,7 +6795,7 @@ fn apply_stxs_stage0(
             };
 
             if dec == denom.as_str() {
-                model.cell_yield_scale[i] = YieldScale::Param(xs_idx);
+                model.structure_mut().cell_yield_scale[i] = YieldScale::Param(xs_idx);
                 if verbose {
                     notes.push(format!("{ch}/{proc_name} -> {xs_name}"));
                 }
@@ -6815,7 +6817,7 @@ fn apply_stxs_stage0(
                     expr,
                     args,
                 )?;
-                model.cell_yield_scale[i] = scale;
+                model.structure_mut().cell_yield_scale[i] = scale;
                 if verbose {
                     notes.push(format!("{ch}/{proc_name} -> {xs_name} * {br_name}"));
                 }
@@ -6934,17 +6936,17 @@ fn apply_stxs_stage0(
     for (i, mode_opt) in cell_modes.iter().enumerate() {
         if let Some(ref m) = mode_opt {
             if let Some(&idx) = mode_idx.get(m) {
-                model.cell_yield_scale[i] = YieldScale::Param(idx);
+                model.structure_mut().cell_yield_scale[i] = YieldScale::Param(idx);
                 if verbose {
                     let ch = &model.channel_of[model.cell_bin[i]];
                     let p = &model.cells[i].1;
                     notes.push(format!("{ch}/{p} -> r_{m}"));
                 }
             } else {
-                model.cell_yield_scale[i] = YieldScale::One;
+                model.structure_mut().cell_yield_scale[i] = YieldScale::One;
             }
         } else {
-            model.cell_yield_scale[i] = YieldScale::One;
+            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
         }
     }
 
@@ -7211,7 +7213,7 @@ fn apply_stxs_stage1_2(
 
     for i in 0..n_cells {
         if !model.is_signal[i] {
-            model.cell_yield_scale[i] = YieldScale::One;
+            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
             continue;
         }
         let ch = model.channel_of[model.cell_bin[i]].clone();
@@ -7223,7 +7225,7 @@ fn apply_stxs_stage1_2(
             .next()
             .is_some_and(|s| s.eq_ignore_ascii_case("fwdh"));
         if is_fwd && !float_fwd {
-            model.cell_yield_scale[i] = YieldScale::One;
+            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
             if verbose {
                 notes.push(format!("{ch}/{proc_name} (fwdH) -> 1"));
             }
@@ -7252,7 +7254,7 @@ fn apply_stxs_stage1_2(
             notes.push(format!(
                 "WARNING: STXSModels:stage1_2: unmatched process {ch}/{proc_name} scaled by 1"
             ));
-            model.cell_yield_scale[i] = YieldScale::One;
+            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
             continue;
         } else {
             return Err(format!(
@@ -7273,7 +7275,7 @@ fn apply_stxs_stage1_2(
             pois.push(idx);
             idx
         };
-        model.cell_yield_scale[i] = YieldScale::Param(idx);
+        model.structure_mut().cell_yield_scale[i] = YieldScale::Param(idx);
         if verbose {
             notes.push(format!("{ch}/{proc_name} -> {poi_name}"));
         }
@@ -7666,7 +7668,7 @@ fn apply_higgs_width(
             HiggsWidthRole::OnShellV => onshell_v_scale,
             HiggsWidthRole::Background => YieldScale::One,
         };
-        model.cell_yield_scale[i] = scale;
+        model.structure_mut().cell_yield_scale[i] = scale;
         if verbose && role != HiggsWidthRole::Background {
             let ch = &model.channel_of[model.cell_bin[i]];
             let p = &model.cells[i].1;
@@ -7771,11 +7773,12 @@ fn apply_floating_higgs_width(
     pois.push(w_idx);
 
     for i in 0..model.cells.len() {
-        model.cell_yield_scale[i] = if model.is_signal[i] {
+        let scale = if model.is_signal[i] {
             YieldScale::Param(r_idx)
         } else {
             YieldScale::One
         };
+        model.structure_mut().cell_yield_scale[i] = scale;
     }
     if verbose {
         notes.push(format!(
@@ -8111,7 +8114,7 @@ fn apply_trilinear_kvkf(
     let n_cells = model.cells.len();
     for i in 0..n_cells {
         if !model.is_signal[i] {
-            model.cell_yield_scale[i] = YieldScale::One;
+            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
             continue;
         }
         let ch = model.channel_of[model.cell_bin[i]].clone();
@@ -8151,7 +8154,7 @@ fn apply_trilinear_kvkf(
             expr,
             args,
         )?;
-        model.cell_yield_scale[i] = scale;
+        model.structure_mut().cell_yield_scale[i] = scale;
         if verbose {
             notes.push(format!("{ch}/{proc_name} ({prod}, {decay}, {cell_energy}) -> {formula}"));
         }
@@ -8757,7 +8760,7 @@ fn apply_hh_model(model: &mut Model, options: &[String]) -> Result<PhysicsModelS
 
     for (i, (kind_opt, group_opt)) in cell_kinds.into_iter().zip(cell_groups).enumerate() {
         let Some(kind) = kind_opt else {
-            model.cell_yield_scale[i] = YieldScale::One;
+            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
             continue;
         };
         let (label_tag, formula) = match kind {
@@ -8829,7 +8832,7 @@ fn apply_hh_model(model: &mut Model, options: &[String]) -> Result<PhysicsModelS
         };
         let (expr, args) = compile_named_expr(&formula, &helpers, model)?;
         let (scale, _) = expr_to_yield_scale(model, label_tag, expr, args)?;
-        model.cell_yield_scale[i] = scale;
+        model.structure_mut().cell_yield_scale[i] = scale;
         if verbose {
             let ch = &model.channel_of[model.cell_bin[i]];
             let p = &model.cells[i].1;

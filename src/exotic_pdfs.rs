@@ -1270,7 +1270,7 @@ pub fn linear_yield_scale(v_cp: f64, theta: f64) -> (f64, f64) {
 }
 
 /// Attach a differentiable linear yield-scaling factor $1 + v_{cp}\theta$ on parameter `param_idx`
-/// to one or more `(cell_idx, v_cp)` targets of `model` via [`Model::formulas`].
+/// to one or more `(cell_idx, v_cp)` targets of `model` via `ModelStructure::formulas`.
 ///
 /// Multiple cells sharing the same slope `v_cp` are grouped into one formula entry; cells with
 /// distinct slopes each receive a dedicated formula entry. Also clips `model.bounds[param_idx]`
@@ -1304,7 +1304,7 @@ pub fn attach_linear_yield_scaling(
         let expr_str = format!("1.0 + ({v:.17e}) * @0");
         let expr = crate::formula::parse(&expr_str)
             .map_err(|e| format!("attach_linear_yield_scaling: formula parse error: {e}"))?;
-        model.formulas.push(Formula {
+        model.structure_mut().formulas.push(Formula {
             name: format!("{name_prefix}_lin_{idx}"),
             expr,
             args: vec![param_idx],
@@ -1426,7 +1426,7 @@ pub fn fit_with_exotics(
         augmented.add_exotic_constraint(ex.clone())?;
     }
 
-    fit(&augmented, fixed, None, log)
+    fit(&augmented, fixed, None, log).map_err(String::from)
 }
 
 // ---------------------------------------------------------------------------

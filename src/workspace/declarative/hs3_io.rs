@@ -49,6 +49,11 @@ pub fn parse_hs3_json(
     parse_hs3_value(&root, base_dir)
 }
 
+/// Typed variant of [`export_hs3_json`] returning [`crate::error::EngineResult`].
+pub fn export_hs3_json_typed(graph: &RooWorkspaceGraph) -> crate::error::EngineResult<String> {
+    export_hs3_json(graph).map_err(|e| crate::error::EngineError::workspace("hs3_export", e))
+}
+
 /// Export any [`RooWorkspaceGraph`] into pretty-printed HS3 `v0.2`-compatible JSON.
 ///
 /// The emitted JSON carries `"hs3_version": "0.2"` and round-trips losslessly through

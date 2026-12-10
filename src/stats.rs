@@ -30,6 +30,7 @@
 
 use serde_json::{json, Map, Value};
 
+use crate::error::{EngineError, EngineResult};
 use crate::fit::{fit, FitResult};
 use crate::likelihood::{
     asymptotic_limits_generic, asymptotic_limits_with_flags, cls_at_r, significance_generic,
@@ -68,18 +69,18 @@ pub struct Profile<'a> {
 
 impl<'a> Profile<'a> {
     /// The best fit of `model`, from the initial point and from r = 0 (the likelihood can have several minima).
-    pub fn new(model: &'a Model) -> Self {
-        let cache = ProfileCache::new(model).expect("a fit without fixed parameters");
+    pub fn new(model: &'a Model) -> EngineResult<Self> {
+        let cache = ProfileCache::new(model)?;
         let best = cache.best_fit().result.clone();
         let best_r = cache.best_r();
         let min_nll = cache.min_nll();
-        Profile {
+        Ok(Profile {
             model,
             best,
             best_r,
             min_nll,
             cache,
-        }
+        })
     }
 
     /// The NLL with r fixed at `r` and everything else profiled.
@@ -95,34 +96,41 @@ impl<'a> Profile<'a> {
 
 /// Combine's Asimov dataset for limits: r = 0, the nuisances at a background-only fit to the data (or at their
 /// nominal values with `prefit`), global observables moved to match. Returns a model holding that dataset.
-pub fn asimov_background(model: &Model, prefit: bool, log: &dyn Fn(&str)) -> Model {
+pub fn asimov_background(
+    model: &Model,
+    prefit: bool,
+    log: &dyn Fn(&str),
+) -> EngineResult<Model> {
     if prefit {
-        return model.with_data(
+        return Ok(model.with_data(
             Some(model.bin_yields(&model.nominal(0.0), true)),
             None,
             None,
-        );
+        ));
     }
-    let (asimov, b) = asimov_fitted(model, 0.0).expect("the POI is a parameter");
+    let (asimov, b) = asimov_fitted(model, 0.0)?;
     log(&format!(
         "  Asimov dataset: background-only fit to the data (NLL {:.4}, {})",
         b.nll, b.message
     ));
-    asimov
+    Ok(asimov)
 }
 
 /// The Asimov dataset of a fit to the data with r held at `r` (Combine's `asimovDatasetWithFit`, which makes the
 /// dataset of `-t -1 --toysFrequentist --expectSignal r` and the one the expected limits are computed on): the
 /// counts expected at the fitted nuisances, with the global observables moved to them. Returns the model holding
 /// it, and the fit.
-pub fn asimov_fitted(model: &Model, r: f64) -> Result<(Model, FitResult), String> {
+pub fn asimov_fitted(model: &Model, r: f64) -> EngineResult<(Model, FitResult)> {
     let fixed = [(model.poi.clone(), r)];
     let b = fit(model, &fixed, None, &crate::quiet)?;
     if !b.nll.is_finite() {
-        return Err(format!(
-            "cannot construct Asimov dataset at {} = {}: non-finite NLL",
-            model.poi,
-            g(r, 6)
+        return Err(EngineError::non_finite(
+            "asimov_fitted",
+            format!(
+                "cannot construct Asimov dataset at {} = {}: non-finite NLL",
+                model.poi,
+                g(r, 6)
+            ),
         ));
     }
     let (counts, x) = model.expected(&b.point);
@@ -175,6 +183,7 @@ pub enum LimitRule {
 }
 
 /// Options for [`limits_with`] and [`single_point`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LimitsOptions {
     /// Confidence level in `(0, 1)` (default `0.95`).
@@ -208,6 +217,56 @@ impl Default for LimitsOptions {
             observed_only: false,
             legacy_pmu_compat: false,
         }
+    }
+}
+
+impl LimitsOptions {
+    /// Set the confidence level in `(0, 1)`.
+    pub fn with_cl(mut self, cl: f64) -> Self {
+        self.cl = cl;
+        self
+    }
+
+    /// Enable or disable blind pre-fit Asimov mode.
+    pub fn with_blind(mut self, blind: bool) -> Self {
+        self.blind = blind;
+        self
+    }
+
+    /// Select bounded LHC `q_tilde_mu` (`true`) or unbounded ATLAS `q_mu` (`false`).
+    pub fn with_qtilde(mut self, qtilde: bool) -> Self {
+        self.qtilde = qtilde;
+        self
+    }
+
+    /// Select the exclusion criterion (`LimitRule::Cls` or `LimitRule::Pmu`).
+    pub fn with_rule(mut self, rule: LimitRule) -> Self {
+        self.rule = rule;
+        self
+    }
+
+    /// Set signal strength used to generate the expected-limit Asimov dataset.
+    pub fn with_signal_for_expected(mut self, signal: f64) -> Self {
+        self.signal_for_expected = signal;
+        self
+    }
+
+    /// Compute only expected limits.
+    pub fn with_expected_only(mut self, expected_only: bool) -> Self {
+        self.expected_only = expected_only;
+        self
+    }
+
+    /// Compute only the observed limit.
+    pub fn with_observed_only(mut self, observed_only: bool) -> Self {
+        self.observed_only = observed_only;
+        self
+    }
+
+    /// Enable Combine's legacy `--rule Pmu` negative-`s_q` squaring compatibility quirk.
+    pub fn with_legacy_pmu_compat(mut self, compat: bool) -> Self {
+        self.legacy_pmu_compat = compat;
+        self
     }
 }
 
@@ -333,6 +392,7 @@ pub fn single_point(
 }
 
 /// Options for [`significance_with`] (`Significance` method).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SignificanceOptions {
     /// Evaluate expected significance on a pre-fit Asimov dataset generated at `expect_signal` (`-t -1`).
@@ -357,6 +417,38 @@ impl Default for SignificanceOptions {
             signal_for_significance: 0.0,
             use_minos: true,
         }
+    }
+}
+
+impl SignificanceOptions {
+    /// Evaluate expected significance on a pre-fit Asimov dataset.
+    pub fn with_expected(mut self, expected: bool) -> Self {
+        self.expected = expected;
+        self
+    }
+
+    /// Set signal strength for expected significance Asimov generation.
+    pub fn with_expect_signal(mut self, expect_signal: f64) -> Self {
+        self.expect_signal = expect_signal;
+        self
+    }
+
+    /// Allow signed negative significance for deficits below `signal_for_significance`.
+    pub fn with_uncapped(mut self, uncapped: bool) -> Self {
+        self.uncapped = uncapped;
+        self
+    }
+
+    /// Set the null-hypothesis signal strength `mu_0`.
+    pub fn with_signal_for_significance(mut self, mu0: f64) -> Self {
+        self.signal_for_significance = mu0;
+        self
+    }
+
+    /// Set Combine's `--useMinos` flag.
+    pub fn with_use_minos(mut self, use_minos: bool) -> Self {
+        self.use_minos = use_minos;
+        self
     }
 }
 

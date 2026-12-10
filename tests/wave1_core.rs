@@ -162,13 +162,13 @@ rate 10 2 10 2 15 10
 lumi lnN 1.05 1.05 1.05 1.05 1.05 1.05
 ";
     let (_, mut model) = parse_model(card_txt);
-    assert_eq!(model.pois, vec![model.index("r")]);
-    assert_eq!(model.primary_poi(), model.index("r"));
+    assert_eq!(model.pois, vec![model.index("r").unwrap()]);
+    assert_eq!(model.primary_poi(), model.index("r").unwrap());
 
     // Add two POIs r_ggH and r_VBF, wire cell_yield_scale, redefine POIs
     let k_ggh = model.add_parameter("r_ggH", 1.0, (-5.0, 20.0)).unwrap();
     let k_vbf = model.add_parameter("r_VBF", 1.0, (-5.0, 20.0)).unwrap();
-    let k_r = model.index("r");
+    let k_r = model.index("r").unwrap();
     model.constant.push(k_r); // unused default r held constant
     {
         let st = model.structure_mut();
@@ -197,7 +197,7 @@ lumi lnN 1.05 1.05 1.05 1.05 1.05 1.05
     assert!(res.converged, "multi-POI fit failed: {}", res.message);
     assert!((res.point[k_ggh] - 360.0 / 146.0).abs() < 1e-5);
     assert!((res.point[k_vbf] - 390.0 / 146.0).abs() < 1e-5);
-    assert!(res.point[model.index("lumi")].abs() < 1e-5);
+    assert!(res.point[model.index("lumi").unwrap()].abs() < 1e-5);
 
     // Now test nonlinear YieldScale::Expr (quadratic coupling scaling like HH / SMEFT!)
     let mut expr_model = model.clone();
@@ -205,15 +205,15 @@ lumi lnN 1.05 1.05 1.05 1.05 1.05 1.05
     let e_idx = expr_model
         .add_yield_expr("quad_scale", expr, vec![k_ggh, k_vbf])
         .unwrap();
-    expr_model.cell_yield_scale[0] = YieldScale::Expr(e_idx);
-    expr_model.cell_yield_scale[3] = YieldScale::Expr(e_idx);
+    expr_model.structure_mut().cell_yield_scale[0] = YieldScale::Expr(e_idx);
+    expr_model.structure_mut().cell_yield_scale[3] = YieldScale::Expr(e_idx);
     assert_grad_matches_fd(&expr_model, &[0.15, 1.0, 1.4, -0.7], 1e-7);
     // Also test at zero expr value
     let expr_zero = formula::parse("@0 - 1.0").unwrap();
     let ez = expr_model
         .add_yield_expr("zero_at_one", expr_zero, vec![k_ggh])
         .unwrap();
-    expr_model.cell_yield_scale[0] = YieldScale::Expr(ez);
+    expr_model.structure_mut().cell_yield_scale[0] = YieldScale::Expr(ez);
     assert_grad_matches_fd(&expr_model, &[0.1, 1.0, 1.0, 1.2], 1e-7);
 }
 
@@ -309,7 +309,7 @@ lumi lnN 1.05 1.05 1.05 1.05
 
     // Enable BB-lite manually on both bins (simulating autoMCStats merged bins)
     model.bb = vec![true, true];
-    model.rel_err = vec![0.1, 0.15, 0.1, 0.2];
+    model.structure_mut().rel_err = vec![0.1, 0.15, 0.1, 0.2];
     assert_eq!(model.bb_index("prop_binch1_bin0"), Some(0));
     assert_eq!(model.bb_index("prop_binch2_bin0"), Some(1));
     assert_eq!(model.active_bb_params().len(), 2);
@@ -386,12 +386,12 @@ rate 50 50
 jes lnN - -
 ";
     let (_, mut model) = parse_model_sig_only(card_txt);
-    model.channel_of = vec!["ch1".into(), "ch1".into()];
+    model.structure_mut().channel_of = vec!["ch1".into(), "ch1".into()];
     // Nominal h0 = [20, 30] (integral = 50), Up = [26, 39] (+30% norm!), Down = [16, 24] (-20% norm!)
     // diff = (Up - h0) - (Down - h0) = [6 - (-4), 9 - (-6)] = [10, 15]
     // sum  = (Up - h0) + (Down - h0) = [6 + (-4), 9 + (-6)] = [2, 3]
-    let jes_idx = model.index("jes");
-    model.templates.push(Template {
+    let jes_idx = model.index("jes").unwrap();
+    model.structure_mut().templates.push(Template {
         cells: vec![0, 1],
         h0: vec![20.0, 30.0],
         morphs: vec![Morph {
@@ -422,12 +422,12 @@ jes lnN - -
 
     // Also verify log-space Unnormalized does NOT renormalize
     let mut log_model = model.clone();
-    log_model.templates[0].log = true;
+    log_model.structure_mut().templates[0].log = true;
     // hi = ln(1.3), lo = ln(0.8) => diff = ln(1.3) - ln(0.8), sum = ln(1.3) + ln(0.8)
     let hi = 1.3_f64.ln();
     let lo = 0.8_f64.ln();
-    log_model.templates[0].morphs[0].diff = vec![hi - lo, hi - lo];
-    log_model.templates[0].morphs[0].sum = vec![hi + lo, hi + lo];
+    log_model.structure_mut().templates[0].morphs[0].diff = vec![hi - lo, hi - lo];
+    log_model.structure_mut().templates[0].morphs[0].sum = vec![hi + lo, hi + lo];
     let yl_up = log_model.cell_yields(&[1.0, 1.0]);
     assert!((yl_up[0] - 26.0).abs() < 1e-12);
     assert!((yl_up[1] - 39.0).abs() < 1e-12);
@@ -456,7 +456,7 @@ ch1 autoMCStats 100 0 1
     // content = 8, err = 2 => n_eff = 16 <= 100 => per-process Poisson params for sig (n=4) and bkg (n=16)
     let mc = vec![(4.0, 2.0), (8.0, 2.0)];
     let model = Model::new(&card, Some(&mc)).unwrap();
-    let r_idx = model.index("r");
+    let r_idx = model.index("r").unwrap();
     assert_eq!(r_idx, model.names.len() - 1);
     assert_eq!(model.pois, vec![r_idx]);
     assert_eq!(model.primary_poi(), r_idx);
@@ -488,8 +488,8 @@ rate 10 10 10
     let p1 = model.add_parameter("mu1", 1.0, (0.0, 10.0)).unwrap();
     let p2 = model.add_parameter("mu2", 1.0, (0.0, 10.0)).unwrap();
     let p3 = model.add_parameter("mu3", 1.0, (0.0, 10.0)).unwrap();
-    model.constant.push(model.index("r"));
-    model.cell_yield_scale = vec![
+    model.constant.push(model.index("r").unwrap());
+    model.structure_mut().cell_yield_scale = vec![
         YieldScale::Param(p1),
         YieldScale::Param(p2),
         YieldScale::Param(p3),
@@ -533,8 +533,8 @@ norm_sys lnN - 1.2
 mc_ctrl gmN 10 - 10.0
 ";
     let (_, mut model) = parse_model(card_txt);
-    let k_sys = model.index("norm_sys");
-    let k_ctrl = model.index("mc_ctrl");
+    let k_sys = model.index("norm_sys").unwrap();
+    let k_ctrl = model.index("mc_ctrl").unwrap();
 
     // Before redefining: norm_sys has Gaussian constraint 0.5 * theta^2
     let pt_a = [2.0, 11.0, 1.0];
@@ -652,7 +652,7 @@ rate 10 80
 alpha rateParam ch1 bkg 1.0 [0.5,2.5]
 ";
     let (_, mut model) = parse_model(card_txt);
-    let k_a = model.index("alpha");
+    let k_a = model.index("alpha").unwrap();
     assert!(model.is_flat_param(k_a));
     assert!(!model.has_uniform_prior(k_a));
     assert!(model.sample_prior_param(k_a, &mut rng).is_none());
@@ -704,9 +704,9 @@ exp group = jes_1 jes_2 jes_12
 ";
     let (_, mut model) = parse_model(card_txt);
     model.bb = vec![true];
-    model.rel_err = vec![0.05, 0.05];
-    let lumi_idx = model.index("lumi");
-    model.param_attributes[lumi_idx].push("myCustomTag".into());
+    model.structure_mut().rel_err = vec![0.05, 0.05];
+    let lumi_idx = model.index("lumi").unwrap();
+    model.structure_mut().param_attributes[lumi_idx].push("myCustomTag".into());
 
     // Brace-aware splitting preserves regex quantifiers `{1,2}`
     let parts = split_top_level("rgx{jes_[0-9]{1,2}},lumi", ',').unwrap();
@@ -726,33 +726,33 @@ exp group = jes_1 jes_2 jes_12
         .is_empty());
     assert_eq!(
         resolve_selector(&model, "var{norm_bkg}", SelectorScope::Nuisances).unwrap(),
-        vec![ParamRef::Param(model.index("norm_bkg"))]
+        vec![ParamRef::Param(model.index("norm_bkg").unwrap())]
     );
 
     // `allConstrainedNuisances` includes lnN + active BB-lite `prop_bin*`, excludes `r` and `norm_bkg`
     let constrained =
         resolve_selector(&model, "allConstrainedNuisances", SelectorScope::Nuisances).unwrap();
-    assert!(constrained.contains(&ParamRef::Param(model.index("lumi"))));
+    assert!(constrained.contains(&ParamRef::Param(model.index("lumi").unwrap())));
     assert!(constrained.contains(&ParamRef::BbBin(0)));
-    assert!(!constrained.contains(&ParamRef::Param(model.index("norm_bkg"))));
-    assert!(!constrained.contains(&ParamRef::Param(model.index("r"))));
+    assert!(!constrained.contains(&ParamRef::Param(model.index("norm_bkg").unwrap())));
+    assert!(!constrained.contains(&ParamRef::Param(model.index("r").unwrap())));
 
     // Group + complement `^theory`
     let nuis = active_nuisances(&model);
     let theory = resolve_group(&model, "theory", &nuis).unwrap();
-    assert_eq!(theory, vec![ParamRef::Param(model.index("lumi"))]);
+    assert_eq!(theory, vec![ParamRef::Param(model.index("lumi").unwrap())]);
     let comp = resolve_group(&model, "^theory", &nuis).unwrap();
-    assert!(!comp.contains(&ParamRef::Param(model.index("lumi"))));
-    assert!(comp.contains(&ParamRef::Param(model.index("jes_1"))));
+    assert!(!comp.contains(&ParamRef::Param(model.index("lumi").unwrap())));
+    assert!(comp.contains(&ParamRef::Param(model.index("jes_1").unwrap())));
     assert!(comp.contains(&ParamRef::BbBin(0)));
     assert!(resolve_group(&model, "nonexistent", &nuis).is_err());
 
     // Attributes
-    let lumi_attrs = param_attributes(&model, ParamRef::Param(model.index("lumi")));
+    let lumi_attrs = param_attributes(&model, ParamRef::Param(model.index("lumi").unwrap()));
     assert!(lumi_attrs.contains(&"group_theory".to_string()));
     assert!(lumi_attrs.contains(&"optimizeBounds".to_string()));
     assert!(lumi_attrs.contains(&"myCustomTag".to_string()));
-    let rp_attrs = param_attributes(&model, ParamRef::Param(model.index("norm_bkg")));
+    let rp_attrs = param_attributes(&model, ParamRef::Param(model.index("norm_bkg").unwrap()));
     assert!(rp_attrs.contains(&"flatParam".to_string()));
 }
 
@@ -791,7 +791,7 @@ g1 group = a
         ..cfg_oob
     };
     apply_combine_v11_config(&mut m_clamp, &cfg_clamp).unwrap();
-    assert_eq!(m_clamp.initial[m_clamp.index("a")], 1.0);
+    assert_eq!(m_clamp.initial[m_clamp.index("a").unwrap()], 1.0);
 
     // Full precedence test:
     // (1) rMin/rMax midpoint -> (2) snapshot -> (3) setParameterRanges (incl. rgx{...}=-inf,inf) ->
@@ -800,7 +800,7 @@ g1 group = a
     let fit0 = fit(&m, &[], None, &hep_combine::quiet).unwrap();
     let mut snap = Snapshot::capture_with_mass(&m, &fit0, "postfit", Some(125.0));
     // Freeze `c` in snapshot so we can test `--floatParameters` & `--floatAllNuisances`
-    snap.frozen[m.index("c")] = true;
+    snap.frozen[m.index("c").unwrap()] = true;
 
     let cfg = ParamConfig {
         r_min: Some(0.0),
@@ -817,16 +817,16 @@ g1 group = a
     };
     let applied = apply_combine_v11_config(&mut m, &cfg).unwrap();
     assert_eq!(applied.mass, Some(125.0)); // snapshot mass preserved
-    assert_eq!(m.bounds[m.index("a")], (f64::NEG_INFINITY, f64::INFINITY));
-    assert_eq!(m.bounds[m.index("b")], (f64::NEG_INFINITY, f64::INFINITY));
-    assert_eq!(m.bounds[m.index("r")], (0.0, 8.0));
-    assert_eq!(m.initial[m.index("a")], 0.25);
-    assert_eq!(m.initial[m.index("b")], 0.25);
+    assert_eq!(m.bounds[m.index("a").unwrap()], (f64::NEG_INFINITY, f64::INFINITY));
+    assert_eq!(m.bounds[m.index("b").unwrap()], (f64::NEG_INFINITY, f64::INFINITY));
+    assert_eq!(m.bounds[m.index("r").unwrap()], (0.0, 8.0));
+    assert_eq!(m.initial[m.index("a").unwrap()], 0.25);
+    assert_eq!(m.initial[m.index("b").unwrap()], 0.25);
     // `a` (via g1) and `b` (via freezeParameters) stay frozen despite float_all_nuisances = true!
-    assert!(m.constant.contains(&m.index("a")));
-    assert!(m.constant.contains(&m.index("b")));
+    assert!(m.constant.contains(&m.index("a").unwrap()));
+    assert!(m.constant.contains(&m.index("b").unwrap()));
     // `c` was frozen in snapshot, NOT removed by Step 6 freezes, so float_all_nuisances floated it!
-    assert!(!m.constant.contains(&m.index("c")));
+    assert!(!m.constant.contains(&m.index("c").unwrap()));
 
     // Verify `--overrideSnapshotMass` keeps CLI mass
     let mut m_ov = base.with_combine_ranges(&card);
@@ -863,7 +863,7 @@ norm rateParam cr* bkg 1.0
 ";
     let (_, mut model) = parse_model(card_txt);
     model.bb = vec![true, true, true];
-    model.rel_err = vec![0.0, 0.08, 0.0, 0.08, 0.05, 0.1];
+    model.structure_mut().rel_err = vec![0.0, 0.08, 0.0, 0.08, 0.05, 0.1];
     model.bb_bounds[0] = Some((-5.0, 5.0));
     model.set_channel_masked("sr", false);
 
@@ -923,7 +923,7 @@ norm rateParam cr* bkg 1.0
     // Apply onto a fresh model and confirm identical NLL & BB initial values
     let (_, mut fresh) = parse_model(card_txt);
     fresh.bb = vec![true, true, true];
-    fresh.rel_err = vec![0.0, 0.08, 0.0, 0.08, 0.05, 0.1];
+    fresh.structure_mut().rel_err = vec![0.0, 0.08, 0.0, 0.08, 0.05, 0.1];
     let eff_mass = loaded.apply(&mut fresh, false).unwrap();
     assert_eq!(eff_mass, Some(125.38));
     for (x, y) in fresh.initial.iter().zip(&res.point) {
@@ -979,7 +979,7 @@ exp group = jes lumi
 ";
     let (_, mut model) = parse_model(card_txt);
     model.bb = vec![true, true];
-    model.rel_err = vec![0.0, 0.04, 0.03, 0.05];
+    model.structure_mut().rel_err = vec![0.0, 0.04, 0.03, 0.05];
 
     // 1) Breakdown with explicit groups ["theory", "exp", "autoMCStats"] -> leaves "extra_syst" in "rest"
     let groups = vec![
@@ -1129,14 +1129,14 @@ ctrl gmN 25 - 4.0
 ";
     let (_, mut model) = parse_model(card_txt);
     model.bb = vec![true];
-    model.rel_err = vec![0.05, 0.05];
+    model.structure_mut().rel_err = vec![0.05, 0.05];
     let mut rng = Rng::new(777);
     let params = model.initial.clone();
     let (gobs, bb_gobs) = model.sample_gobs_for_toy(&params, &mut rng);
     assert_eq!(gobs.len(), model.names.len());
     assert_eq!(bb_gobs.len(), 1);
-    assert!(gobs[model.index("a")].is_finite());
-    assert!(gobs[model.index("ctrl")] >= 0.0);
+    assert!(gobs[model.index("a").unwrap()].is_finite());
+    assert!(gobs[model.index("ctrl").unwrap()] >= 0.0);
     assert!(bb_gobs[0].is_finite());
 
     // 2. Zero-nuisance card: `all`, `allConstrainedNuisances`, `^POI`, `floatAllNuisances` must not crash!

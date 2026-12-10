@@ -50,7 +50,7 @@ pub enum TestStatKind {
     /// when $\hat\mu_\Omega > \mu$, respecting the model's physical domain $\Omega$.
     ///
     /// Note: CMS Combine's `--LHCmode LHC-feldman-cousins` uses [`TestStatKind::Profile`] (`PL`,
-    /// non-negative two-sided profile likelihood ratio) paired with [`HybridRule::Pmu`].
+    /// non-negative two-sided profile likelihood ratio) paired with [`crate::toys::HybridRule::Pmu`].
     LhcFc,
     /// Two-sided profile likelihood ratio $t_\mu$ respecting the model's POI bounds (unconstrained
     /// below when `model.bounds[poi].0 < 0`):

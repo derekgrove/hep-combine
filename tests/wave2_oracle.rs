@@ -306,12 +306,7 @@ ch3 autoMCStats 0 0 1
     // 1. Singles with robust_fit=true & do_95=true (Combine DELTA_NLL_68_COMBINE = 0.494473)
     let singles_rf = multi_dim_fit(
         &model,
-        &MultiDimOptions {
-            algo: MultiDimAlgo::Singles,
-            robust_fit: true,
-            do_95: true,
-            ..MultiDimOptions::default()
-        },
+        &MultiDimOptions::default().with_algo(MultiDimAlgo::Singles).with_robust_fit(true).with_do_95(true),
         &quiet,
     )
     .unwrap();
@@ -334,11 +329,7 @@ ch3 autoMCStats 0 0 1
     // 2. Fixed SM (1, 1)
     let fixed_sm = multi_dim_fit(
         &model,
-        &MultiDimOptions {
-            algo: MultiDimAlgo::Fixed,
-            fixed_point: vec![("r1".into(), 1.0), ("r2".into(), 1.0)],
-            ..MultiDimOptions::default()
-        },
+        &MultiDimOptions::default().with_algo(MultiDimAlgo::Fixed).with_fixed_point(vec![("r1".into(), 1.0), ("r2".into(), 1.0)]),
         &quiet,
     )
     .unwrap();
@@ -360,31 +351,20 @@ ch3 autoMCStats 0 0 1
 
     // 3. 2D grid 5x5 alignEdges=1 on [0, 3] x [-0.5, 2.0] (profiled AND fastScan)
     let mut grid_model = model.clone();
-    let idx_r1 = grid_model.index("r1");
-    let idx_r2 = grid_model.index("r2");
+    let idx_r1 = grid_model.index("r1").unwrap();
+    let idx_r2 = grid_model.index("r2").unwrap();
     grid_model.bounds[idx_r1] = (0.0, 3.0);
     grid_model.bounds[idx_r2] = (-0.5, 2.0);
 
     let grid2d = multi_dim_fit(
         &grid_model,
-        &MultiDimOptions {
-            algo: MultiDimAlgo::Grid,
-            points: 25,
-            align_edges: true,
-            ..MultiDimOptions::default()
-        },
+        &MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_points(25).with_align_edges(true),
         &quiet,
     )
     .unwrap();
     let grid2d_fast = multi_dim_fit(
         &grid_model,
-        &MultiDimOptions {
-            algo: MultiDimAlgo::Grid,
-            points: 25,
-            align_edges: true,
-            fast_scan: true,
-            ..MultiDimOptions::default()
-        },
+        &MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_points(25).with_align_edges(true).with_fast_scan(true),
         &quiet,
     )
     .unwrap();
@@ -445,13 +425,7 @@ ch3 autoMCStats 0 0 1
     c_model.bounds[idx_r2] = (-1.0, 2.2);
     let c2d = multi_dim_fit(
         &c_model,
-        &MultiDimOptions {
-            algo: MultiDimAlgo::Contour2D,
-            contour_cls: vec![CL_1SIGMA, 0.95],
-            contour_grid_points: Some(15),
-            contour_radial_rays: 72,
-            ..MultiDimOptions::default()
-        },
+        &MultiDimOptions::default().with_algo(MultiDimAlgo::Contour2D).with_contour_cls(vec![CL_1SIGMA, 0.95]).with_contour_grid_points(Some(15)).with_contour_radial_rays(72),
         &quiet,
     )
     .unwrap();
@@ -478,11 +452,7 @@ ch3 autoMCStats 0 0 1
     // 5. Cross 68.27% (axis-aligned extrema of 2D 68.27% contour!)
     let cross = multi_dim_fit(
         &c_model,
-        &MultiDimOptions {
-            algo: MultiDimAlgo::Cross,
-            cl: CL_1SIGMA,
-            ..MultiDimOptions::default()
-        },
+        &MultiDimOptions::default().with_algo(MultiDimAlgo::Cross).with_cl(CL_1SIGMA),
         &quiet,
     )
     .unwrap();
@@ -510,23 +480,13 @@ ch3 autoMCStats 0 0 1
     // 6. --floatOtherPOIs 0 vs 1 on -P r1 (singles + 1D grid)
     let fop0_s = multi_dim_fit(
         &model,
-        &MultiDimOptions {
-            algo: MultiDimAlgo::Singles,
-            parameters: vec!["r1".into()],
-            float_other_pois: false,
-            ..MultiDimOptions::default()
-        },
+        &MultiDimOptions::default().with_algo(MultiDimAlgo::Singles).with_parameters(vec!["r1".into()]).with_float_other_pois(false),
         &quiet,
     )
     .unwrap();
     let fop1_s = multi_dim_fit(
         &model,
-        &MultiDimOptions {
-            algo: MultiDimAlgo::Singles,
-            parameters: vec!["r1".into()],
-            float_other_pois: true,
-            ..MultiDimOptions::default()
-        },
+        &MultiDimOptions::default().with_algo(MultiDimAlgo::Singles).with_parameters(vec!["r1".into()]).with_float_other_pois(true),
         &quiet,
     )
     .unwrap();
@@ -543,27 +503,13 @@ ch3 autoMCStats 0 0 1
     r1_grid_m.bounds[idx_r1] = (0.5, 2.5);
     let fop0_g = multi_dim_fit(
         &r1_grid_m,
-        &MultiDimOptions {
-            algo: MultiDimAlgo::Grid,
-            parameters: vec!["r1".into()],
-            float_other_pois: false,
-            points: 5,
-            align_edges: true,
-            ..MultiDimOptions::default()
-        },
+        &MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_parameters(vec!["r1".into()]).with_float_other_pois(false).with_points(5).with_align_edges(true),
         &quiet,
     )
     .unwrap();
     let fop1_g = multi_dim_fit(
         &r1_grid_m,
-        &MultiDimOptions {
-            algo: MultiDimAlgo::Grid,
-            parameters: vec!["r1".into()],
-            float_other_pois: true,
-            points: 5,
-            align_edges: true,
-            ..MultiDimOptions::default()
-        },
+        &MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_parameters(vec!["r1".into()]).with_float_other_pois(true).with_points(5).with_align_edges(true),
         &quiet,
     )
     .unwrap();
@@ -686,10 +632,7 @@ nuisance edit add sig sr sig_th lnN 1.05
 
     let s_uncap = significance_with(
         &m_strong,
-        &SignificanceOptions {
-            uncapped: true,
-            ..SignificanceOptions::default()
-        },
+        &SignificanceOptions::default().with_uncapped(true),
         &quiet,
     )
     .unwrap();
@@ -701,11 +644,7 @@ nuisance edit add sig sr sig_th lnN 1.05
     // without Combine --useMinos's broken signFlipDef +3.95646 bug!)
     let s_mu1 = significance_with(
         &m_strong,
-        &SignificanceOptions {
-            uncapped: true,
-            signal_for_significance: 1.0,
-            ..SignificanceOptions::default()
-        },
+        &SignificanceOptions::default().with_uncapped(true).with_signal_for_significance(1.0),
         &quiet,
     )
     .unwrap();
@@ -715,11 +654,7 @@ nuisance edit add sig sr sig_th lnN 1.05
     // signalForSignificance = -2.0 (excess above -2.0 -> positive Z = +2.14490 matching --usePLC!)
     let s_mum2 = significance_with(
         &m_strong,
-        &SignificanceOptions {
-            uncapped: true,
-            signal_for_significance: -2.0,
-            ..SignificanceOptions::default()
-        },
+        &SignificanceOptions::default().with_uncapped(true).with_signal_for_significance(-2.0),
         &quiet,
     )
     .unwrap();
@@ -728,11 +663,7 @@ nuisance edit add sig sr sig_th lnN 1.05
     // Expected significance at expectSignal=1.0
     let s_exp = significance_with(
         &m_strong,
-        &SignificanceOptions {
-            expected: true,
-            expect_signal: 1.0,
-            ..SignificanceOptions::default()
-        },
+        &SignificanceOptions::default().with_expected(true).with_expect_signal(1.0),
         &quiet,
     )
     .unwrap();
@@ -741,11 +672,7 @@ nuisance edit add sig sr sig_th lnN 1.05
     // 3. AsymptoticLimits on strong deficit: qtilde=1 CLs, qtilde=0 CLs, qtilde=1 Pmu, qtilde=0 Pmu
     let lim_qt1_cls = limits_with(
         &m_strong,
-        &LimitsOptions {
-            qtilde: true,
-            rule: LimitRule::Cls,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_qtilde(true).with_rule(LimitRule::Cls),
         &quiet,
     )
     .unwrap();
@@ -757,11 +684,7 @@ nuisance edit add sig sr sig_th lnN 1.05
 
     let lim_qt0_cls = limits_with(
         &m_strong,
-        &LimitsOptions {
-            qtilde: false,
-            rule: LimitRule::Cls,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_qtilde(false).with_rule(LimitRule::Cls),
         &quiet,
     )
     .unwrap();
@@ -770,12 +693,7 @@ nuisance edit add sig sr sig_th lnN 1.05
 
     let lim_qt1_pmu = limits_with(
         &m_strong,
-        &LimitsOptions {
-            qtilde: true,
-            rule: LimitRule::Pmu,
-            expected_only: true,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_qtilde(true).with_rule(LimitRule::Pmu).with_expected_only(true),
         &quiet,
     )
     .unwrap();
@@ -786,13 +704,7 @@ nuisance edit add sig sr sig_th lnN 1.05
     }
     let lim_qt1_pmu_legacy = limits_with(
         &m_strong,
-        &LimitsOptions {
-            qtilde: true,
-            rule: LimitRule::Pmu,
-            expected_only: true,
-            legacy_pmu_compat: true,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_qtilde(true).with_rule(LimitRule::Pmu).with_expected_only(true).with_legacy_pmu_compat(true),
         &quiet,
     )
     .unwrap();
@@ -805,12 +717,7 @@ nuisance edit add sig sr sig_th lnN 1.05
     // so the exact crossing p_mu(r) = 0.05 lies cleanly at negative r < 0!
     let lim_qt0_pmu = limits_with(
         &m_strong,
-        &LimitsOptions {
-            qtilde: false,
-            rule: LimitRule::Pmu,
-            observed_only: true,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_qtilde(false).with_rule(LimitRule::Pmu).with_observed_only(true),
         &quiet,
     )
     .unwrap();
@@ -822,12 +729,7 @@ nuisance edit add sig sr sig_th lnN 1.05
     let sp_check = single_point(
         &m_strong,
         r_neg_pmu,
-        &LimitsOptions {
-            qtilde: false,
-            rule: LimitRule::Pmu,
-            observed_only: true,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_qtilde(false).with_rule(LimitRule::Pmu).with_observed_only(true),
         &quiet,
     )
     .unwrap();
@@ -837,7 +739,7 @@ nuisance edit add sig sr sig_th lnN 1.05
     let sp_qt1_cls = single_point(
         &m_strong,
         0.8,
-        &LimitsOptions { qtilde: true, rule: LimitRule::Cls, ..LimitsOptions::default() },
+        &LimitsOptions::default().with_qtilde(true).with_rule(LimitRule::Cls),
         &quiet,
     )
     .unwrap();
@@ -850,7 +752,7 @@ nuisance edit add sig sr sig_th lnN 1.05
     let sp_qt0_cls = single_point(
         &m_strong,
         0.8,
-        &LimitsOptions { qtilde: false, rule: LimitRule::Cls, ..LimitsOptions::default() },
+        &LimitsOptions::default().with_qtilde(false).with_rule(LimitRule::Cls),
         &quiet,
     )
     .unwrap();
@@ -859,7 +761,7 @@ nuisance edit add sig sr sig_th lnN 1.05
     let sp_qt1_pmu = single_point(
         &m_strong,
         0.8,
-        &LimitsOptions { qtilde: true, rule: LimitRule::Pmu, ..LimitsOptions::default() },
+        &LimitsOptions::default().with_qtilde(true).with_rule(LimitRule::Pmu),
         &quiet,
     )
     .unwrap();
@@ -872,7 +774,7 @@ nuisance edit add sig sr sig_th lnN 1.05
     let sp_qt0_pmu = single_point(
         &m_strong,
         0.8,
-        &LimitsOptions { qtilde: false, rule: LimitRule::Pmu, ..LimitsOptions::default() },
+        &LimitsOptions::default().with_qtilde(false).with_rule(LimitRule::Pmu),
         &quiet,
     )
     .unwrap();
@@ -883,25 +785,25 @@ nuisance edit add sig sr sig_th lnN 1.05
     m_mod.bounds[r_idx] = (-5.0, 5.0);
     let mod_qt1_cls = limits_with(
         &m_mod,
-        &LimitsOptions { qtilde: true, rule: LimitRule::Cls, ..LimitsOptions::default() },
+        &LimitsOptions::default().with_qtilde(true).with_rule(LimitRule::Cls),
         &quiet,
     )
     .unwrap();
     let mod_qt0_cls = limits_with(
         &m_mod,
-        &LimitsOptions { qtilde: false, rule: LimitRule::Cls, observed_only: true, ..LimitsOptions::default() },
+        &LimitsOptions::default().with_qtilde(false).with_rule(LimitRule::Cls).with_observed_only(true),
         &quiet,
     )
     .unwrap();
     let mod_qt1_pmu = limits_with(
         &m_mod,
-        &LimitsOptions { qtilde: true, rule: LimitRule::Pmu, ..LimitsOptions::default() },
+        &LimitsOptions::default().with_qtilde(true).with_rule(LimitRule::Pmu),
         &quiet,
     )
     .unwrap();
     let mod_qt0_pmu = limits_with(
         &m_mod,
-        &LimitsOptions { qtilde: false, rule: LimitRule::Pmu, observed_only: true, ..LimitsOptions::default() },
+        &LimitsOptions::default().with_qtilde(false).with_rule(LimitRule::Pmu).with_observed_only(true),
         &quiet,
     )
     .unwrap();
@@ -919,7 +821,7 @@ nuisance edit add sig sr sig_th lnN 1.05
             single_point(
                 &m_mod,
                 rv,
-                &LimitsOptions { qtilde: true, rule: LimitRule::Cls, ..LimitsOptions::default() },
+                &LimitsOptions::default().with_qtilde(true).with_rule(LimitRule::Cls),
                 &quiet,
             )
             .unwrap()
@@ -1409,15 +1311,7 @@ sr autoMCStats 0 0 1
     let pt_lhc = eval_hypo_test(
         &model,
         1.5,
-        &HybridNewOptions {
-            test_stat: TestStatKind::Lhc,
-            toy_mode: ToyMode::Frequentist,
-            rule: HybridRule::Cls,
-            toys_per_point: 1500,
-            full_b_toys: true,
-            seed: 4242,
-            ..HybridNewOptions::default()
-        },
+        &HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::Frequentist).with_rule(HybridRule::Cls).with_toys_per_point(1500).with_full_b_toys(true).with_seed(4242),
     )
     .unwrap();
     assert_close(pt_lhc.cls, 0.030534, 0.015, 0.0, "W2-O5 LHC(1.5) CLs");
@@ -1427,15 +1321,7 @@ sr autoMCStats 0 0 1
     let pt_tev = eval_hypo_test(
         &model,
         1.5,
-        &HybridNewOptions {
-            test_stat: TestStatKind::Tev,
-            toy_mode: ToyMode::Frequentist,
-            rule: HybridRule::Cls,
-            toys_per_point: 1500,
-            full_b_toys: true,
-            seed: 4242,
-            ..HybridNewOptions::default()
-        },
+        &HybridNewOptions::default().with_test_stat(TestStatKind::Tev).with_toy_mode(ToyMode::Frequentist).with_rule(HybridRule::Cls).with_toys_per_point(1500).with_full_b_toys(true).with_seed(4242),
     )
     .unwrap();
     assert_close(pt_tev.cls, 0.041193, 0.015, 0.0, "W2-O5 TEV(1.5) CLs");
@@ -1445,55 +1331,19 @@ sr autoMCStats 0 0 1
     // 3. HybridNew 95% upper limits: LHC CLs, LHC Pmu, TEV CLs vs live Combine
     let lim_lhc_cls = hybrid_new_limit(
         &model,
-        &HybridNewOptions {
-            test_stat: TestStatKind::Lhc,
-            toy_mode: ToyMode::Frequentist,
-            rule: HybridRule::Cls,
-            toys_per_point: 2000,
-            r_abs_acc: 0.0,
-            r_rel_acc: 0.02,
-            cls_acc: 0.005,
-            r_min: 0.0,
-            r_max: 5.0,
-            seed: 1001,
-            ..HybridNewOptions::default()
-        },
+        &HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::Frequentist).with_rule(HybridRule::Cls).with_toys_per_point(2000).with_r_abs_acc(0.0).with_r_rel_acc(0.02).with_cls_acc(0.005).with_r_min(0.0).with_r_max(5.0).with_seed(1001),
         &quiet,
     )
     .unwrap();
     let lim_lhc_pmu = hybrid_new_limit(
         &model,
-        &HybridNewOptions {
-            test_stat: TestStatKind::Lhc,
-            toy_mode: ToyMode::Frequentist,
-            rule: HybridRule::Pmu,
-            toys_per_point: 2000,
-            r_abs_acc: 0.0,
-            r_rel_acc: 0.02,
-            cls_acc: 0.005,
-            r_min: 0.0,
-            r_max: 5.0,
-            seed: 1002,
-            ..HybridNewOptions::default()
-        },
+        &HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::Frequentist).with_rule(HybridRule::Pmu).with_toys_per_point(2000).with_r_abs_acc(0.0).with_r_rel_acc(0.02).with_cls_acc(0.005).with_r_min(0.0).with_r_max(5.0).with_seed(1002),
         &quiet,
     )
     .unwrap();
     let lim_tev_cls = hybrid_new_limit(
         &model,
-        &HybridNewOptions {
-            test_stat: TestStatKind::Tev,
-            toy_mode: ToyMode::Frequentist,
-            rule: HybridRule::Cls,
-            toys_per_point: 2000,
-            r_abs_acc: 0.0,
-            r_rel_acc: 0.02,
-            cls_acc: 0.005,
-            r_min: 0.0,
-            r_max: 5.0,
-            seed: 1003,
-            ..HybridNewOptions::default()
-        },
+        &HybridNewOptions::default().with_test_stat(TestStatKind::Tev).with_toy_mode(ToyMode::Frequentist).with_rule(HybridRule::Cls).with_toys_per_point(2000).with_r_abs_acc(0.0).with_r_rel_acc(0.02).with_cls_acc(0.005).with_r_min(0.0).with_r_max(5.0).with_seed(1003),
         &quiet,
     )
     .unwrap();
@@ -1539,27 +1389,13 @@ sr autoMCStats 0 0 1
         let pa = eval_hypo_test(
             &model,
             rv,
-            &HybridNewOptions {
-                test_stat: TestStatKind::Lhc,
-                toy_mode: ToyMode::Frequentist,
-                toys_per_point: 600,
-                full_b_toys: true,
-                seed: 2001,
-                ..HybridNewOptions::default()
-            },
+            &HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::Frequentist).with_toys_per_point(600).with_full_b_toys(true).with_seed(2001),
         )
         .unwrap();
         let pb = eval_hypo_test(
             &model,
             rv,
-            &HybridNewOptions {
-                test_stat: TestStatKind::Lhc,
-                toy_mode: ToyMode::Frequentist,
-                toys_per_point: 600,
-                full_b_toys: true,
-                seed: 2002,
-                ..HybridNewOptions::default()
-            },
+            &HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::Frequentist).with_toys_per_point(600).with_full_b_toys(true).with_seed(2002),
         )
         .unwrap();
         g_a.insert(pa);
@@ -1734,11 +1570,7 @@ hzz_13TeV autoMCStats 0 0 1
     // Fixed SM (1,1) and wrong-sign (1.1, -0.9) 2dNLL vs live Combine
     let cvcf_sm = multi_dim_fit(
         &m_cvcf,
-        &MultiDimOptions {
-            algo: MultiDimAlgo::Fixed,
-            fixed_point: vec![("kappa_V".into(), 1.0), ("kappa_F".into(), 1.0)],
-            ..MultiDimOptions::default()
-        },
+        &MultiDimOptions::default().with_algo(MultiDimAlgo::Fixed).with_fixed_point(vec![("kappa_V".into(), 1.0), ("kappa_F".into(), 1.0)]),
         &quiet,
     )
     .unwrap();
@@ -1751,11 +1583,7 @@ hzz_13TeV autoMCStats 0 0 1
     );
     let cvcf_neg = multi_dim_fit(
         &m_cvcf,
-        &MultiDimOptions {
-            algo: MultiDimAlgo::Fixed,
-            fixed_point: vec![("kappa_V".into(), 1.1), ("kappa_F".into(), -0.9)],
-            ..MultiDimOptions::default()
-        },
+        &MultiDimOptions::default().with_algo(MultiDimAlgo::Fixed).with_fixed_point(vec![("kappa_V".into(), 1.1), ("kappa_F".into(), -0.9)]),
         &quiet,
     )
     .unwrap();
@@ -1769,8 +1597,8 @@ hzz_13TeV autoMCStats 0 0 1
 
     // Analytic gradient check on cVcF at an off-minimum point
     let mut probe_cvcf = fit_cvcf.point.clone();
-    let idx_kv = m_cvcf.index("kappa_V");
-    let idx_kf = m_cvcf.index("kappa_F");
+    let idx_kv = m_cvcf.index("kappa_V").unwrap();
+    let idx_kf = m_cvcf.index("kappa_F").unwrap();
     probe_cvcf[idx_kv] = 1.05;
     probe_cvcf[idx_kf] = -0.85;
     check_analytic_gradient("W2-O6 cVcF", &m_cvcf, &probe_cvcf, 1e-6, 1e-5, 1e-5);
@@ -1855,9 +1683,9 @@ hh_sr autoMCStats 0 0 1
     assert_eq!(pm_hh.pois, vec!["kl"]);
 
     // Verify BOTH bi-modal minima against live Combine CMSInterferenceFunc!
-    let idx_kl = m_hh.index("kl");
-    let start_low = m_hh.with_value(&m_hh.initial, "kl", 0.5);
-    let start_hi = m_hh.with_value(&m_hh.initial, "kl", 4.5);
+    let idx_kl = m_hh.index("kl").unwrap();
+    let start_low = m_hh.with_value(&m_hh.initial, "kl", 0.5).unwrap();
+    let start_hi = m_hh.with_value(&m_hh.initial, "kl", 4.5).unwrap();
     let fit_hh1 = fit(&m_hh, &[], Some(&start_low), &quiet).unwrap();
     let fit_hh2 = fit(&m_hh, &[], Some(&start_hi), &quiet).unwrap();
     let combine_mdf_scale = (2.0 * hep_combine::multidim::DELTA_NLL_68_COMBINE).sqrt();
@@ -1872,7 +1700,7 @@ hh_sr autoMCStats 0 0 1
 
     // Analytic gradient check across both basins and barrier (kl = 2.5)
     for &kl_probe in &[0.0, 1.5, 2.5, 4.0, 5.2] {
-        let pt = m_hh.with_value(&fit_hh1.point, "kl", kl_probe);
+        let pt = m_hh.with_value(&fit_hh1.point, "kl", kl_probe).unwrap();
         check_analytic_gradient(&format!("W2-O6 HH(kl={kl_probe})"), &m_hh, &pt, 1e-6, 1e-5, 1e-5);
     }
 
@@ -1881,12 +1709,7 @@ hh_sr autoMCStats 0 0 1
     m_hh_scan.bounds[idx_kl] = (-1.0, 6.0);
     let hh_scan = multi_dim_fit(
         &m_hh_scan,
-        &MultiDimOptions {
-            algo: MultiDimAlgo::Grid,
-            points: 29,
-            align_edges: true,
-            ..MultiDimOptions::default()
-        },
+        &MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_points(29).with_align_edges(true),
         &quiet,
     )
     .unwrap();
@@ -1955,7 +1778,7 @@ expr = "scale_b1"
     let pm_decl = decl.apply(&mut m_decl).unwrap();
     assert_eq!(pm_decl.pois, vec!["kl"]);
     let fit_decl = fit(&m_decl, &[], None, &quiet).unwrap();
-    assert_close(fit_decl.point[m_decl.index("kl")], fit_hh1.point[idx_kl], 1e-8, 1e-8, "W2-O6 DeclarativeModel kl == interferenceModel");
+    assert_close(fit_decl.point[m_decl.index("kl").unwrap()], fit_hh1.point[idx_kl], 1e-8, 1e-8, "W2-O6 DeclarativeModel kl == interferenceModel");
     assert_close(fit_decl.nll, fit_hh1.nll, 1e-8, 1e-8, "W2-O6 DeclarativeModel nll == interferenceModel");
 
     // Also verify interferenceModel HH Lagrange 3-sample mode (kl = 0, 1, 5) reproduces exact same
@@ -2009,7 +1832,7 @@ hh_sr autoMCStats 0 0 1
     .unwrap();
     assert_eq!(pm_lag.pois, vec!["kl"]);
     let fit_lag = fit(&m_hh_lag, &[], None, &quiet).unwrap();
-    assert_close(fit_lag.point[m_hh_lag.index("kl")], fit_hh1.point[idx_kl], 1e-6, 1e-6, "W2-O6 HH Lagrange kl == CMSInterferenceFunc");
+    assert_close(fit_lag.point[m_hh_lag.index("kl").unwrap()], fit_hh1.point[idx_kl], 1e-6, 1e-6, "W2-O6 HH Lagrange kl == CMSInterferenceFunc");
     check_analytic_gradient("W2-O6 HH Lagrange", &m_hh_lag, &fit_lag.point, 1e-6, 1e-5, 1e-5);
 
     // --- Part C: STXStoSMEFT linear_only vs linquad_only + bi-modal quadratic cHG find_minima ---
@@ -2048,14 +1871,14 @@ hh_sr autoMCStats 0 0 1
     assert!(fit_lin.converged && fit_lq.converged);
     // Analytic gradient check on both linear & linquad SMEFT models!
     let mut probe_eft = fit_lq.point.clone();
-    let idx_chg = m_eft_lq.index("cHG");
-    let idx_chw = m_eft_lq.index("cHW");
+    let idx_chg = m_eft_lq.index("cHG").unwrap();
+    let idx_chw = m_eft_lq.index("cHW").unwrap();
     probe_eft[idx_chg] = 0.04;
     probe_eft[idx_chw] = -0.15;
     check_analytic_gradient("W2-O6 SMEFT linquad", &m_eft_lq, &probe_eft, 1e-6, 1e-5, 1e-5);
     let mut probe_lin = fit_lin.point.clone();
-    probe_lin[m_eft_lin.index("cHG")] = 0.04;
-    probe_lin[m_eft_lin.index("cHW")] = -0.15;
+    probe_lin[m_eft_lin.index("cHG").unwrap()] = 0.04;
+    probe_lin[m_eft_lin.index("cHW").unwrap()] = -0.15;
     check_analytic_gradient("W2-O6 SMEFT linear", &m_eft_lin, &probe_lin, 1e-6, 1e-5, 1e-5);
 
     // Bi-modal quadratic SMEFT in 1D cHG (exponent = 2 => ggH scaling = 1 + 0.196*cHG + 0.0096*cHG^2,
@@ -2073,7 +1896,7 @@ hh_sr autoMCStats 0 0 1
         ),
     )
     .unwrap();
-    let chg_i = m_chg.index("cHG");
+    let chg_i = m_chg.index("cHG").unwrap();
     m_chg.bounds[chg_i] = (-25.0, 10.0);
     m_chg.initial[chg_i] = -22.0; // start on the flipped-sign side!
     let minima_chg = find_minima(&m_chg, &[], 16, 99, 2.0, &quiet).unwrap();

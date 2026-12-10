@@ -23,6 +23,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use statrs::distribution::{Beta, ContinuousCDF};
 
+use crate::error::{EngineError, EngineResult};
 use crate::fit::Rng;
 use crate::model::Model;
 use crate::pyfmt::g;
@@ -141,6 +142,7 @@ impl HybridRule {
 }
 
 /// Configuration for [`eval_hypo_test`], [`hybrid_new_limit`], and [`hybrid_new_significance`].
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct HybridNewOptions {
     /// Test statistic (`LHC`, `LHCFC`, `Profile`, `LEP`, `TEV`, `MLZ`).
@@ -243,6 +245,78 @@ impl HybridNewOptions {
     /// Select the test statistic (`LHC`, `LHCFC`, `Profile`, `LEP`, `TEV`, `MLZ`).
     pub fn with_test_stat(mut self, test_stat: TestStatKind) -> Self {
         self.test_stat = test_stat;
+        self
+    }
+
+    /// Select the toy generation prescription (`Frequentist`, `PriorPredictive`, `NoSystematics`).
+    pub fn with_toy_mode(mut self, toy_mode: ToyMode) -> Self {
+        self.toy_mode = toy_mode;
+        self
+    }
+
+    /// Set the confidence level in `(0, 1)`.
+    pub fn with_cl(mut self, cl: f64) -> Self {
+        self.cl = cl;
+        self
+    }
+
+    /// Set the number of S+B toys thrown per hypothesis-test point.
+    pub fn with_toys_per_point(mut self, toys_per_point: usize) -> Self {
+        self.toys_per_point = toys_per_point;
+        self
+    }
+
+    /// Set the master deterministic RNG seed.
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// Set the absolute accuracy requirement on `r` (`0.0` disables).
+    pub fn with_r_abs_acc(mut self, r_abs_acc: f64) -> Self {
+        self.r_abs_acc = r_abs_acc;
+        self
+    }
+
+    /// Set the relative accuracy requirement on `r` (`0.0` disables).
+    pub fn with_r_rel_acc(mut self, r_rel_acc: f64) -> Self {
+        self.r_rel_acc = r_rel_acc;
+        self
+    }
+
+    /// Set the target statistical error on `CLs`/`Pmu` near the crossing (`0.0` disables).
+    pub fn with_cls_acc(mut self, cls_acc: f64) -> Self {
+        self.cls_acc = cls_acc;
+        self
+    }
+
+    /// Throw as many B-only toys as S+B toys at every point.
+    pub fn with_full_b_toys(mut self, full_b_toys: bool) -> Self {
+        self.full_b_toys = full_b_toys;
+        self
+    }
+
+    /// Set background-only expected limit quantiles to compute from the grid.
+    pub fn with_expected_quantiles(mut self, expected_quantiles: Vec<f64>) -> Self {
+        self.expected_quantiles = expected_quantiles;
+        self
+    }
+
+    /// Set the lower bound of the POI search domain.
+    pub fn with_r_min(mut self, r_min: f64) -> Self {
+        self.r_min = r_min;
+        self
+    }
+
+    /// Set the upper bound of the POI search domain.
+    pub fn with_r_max(mut self, r_max: f64) -> Self {
+        self.r_max = r_max;
+        self
+    }
+
+    /// Set the maximum number of adaptive root-finding iterations.
+    pub fn with_max_iters(mut self, max_iters: usize) -> Self {
+        self.max_iters = max_iters;
         self
     }
 
@@ -2095,6 +2169,73 @@ pub struct HybridNewResult {
     pub total_toys: usize,
 }
 
+fn validate_limit_opts_typed(model: &Model, opts: &HybridNewOptions) -> EngineResult<()> {
+    if opts.use_crn && opts.use_importance_sampling {
+        return Err(EngineError::invalid_argument(
+            "HybridNew",
+            "use_crn and use_importance_sampling cannot both be enabled simultaneously",
+        ));
+    }
+    if !(opts.cl > 0.0 && opts.cl < 1.0) {
+        return Err(EngineError::invalid_argument(
+            "HybridNew",
+            format!("cl must be in (0, 1), got {}", opts.cl),
+        ));
+    }
+    if opts.toys_per_point == 0 {
+        return Err(EngineError::invalid_argument(
+            "HybridNew",
+            "toys_per_point must be >= 1",
+        ));
+    }
+    if !(opts.r_min.is_finite() && opts.r_max.is_finite() && opts.r_min < opts.r_max) {
+        return Err(EngineError::invalid_argument(
+            "HybridNew",
+            format!("invalid search range [{}, {}]", opts.r_min, opts.r_max),
+        ));
+    }
+    if matches!(opts.test_stat, TestStatKind::Lhc | TestStatKind::Mlz) && opts.r_max <= 0.0 {
+        return Err(EngineError::invalid_argument(
+            "HybridNew",
+            format!(
+                "r_max ({}) must be > 0 for testStat {}",
+                opts.r_max,
+                opts.test_stat.as_str()
+            ),
+        ));
+    }
+    if let Err(msg) = validate_eval_opts(model, opts.r_max, opts) {
+        return Err(EngineError::invalid_argument("HybridNew", msg));
+    }
+    if opts.max_iters == 0 {
+        return Err(EngineError::invalid_argument(
+            "HybridNew",
+            "max_iters must be >= 1",
+        ));
+    }
+    if !opts.cls_acc.is_finite() || opts.cls_acc < 0.0 {
+        return Err(EngineError::invalid_argument(
+            "HybridNew",
+            format!("cls_acc must be finite and >= 0, got {}", opts.cls_acc),
+        ));
+    }
+    if let Err(msg) = limit_accuracy(1.0, opts.r_abs_acc, opts.r_rel_acc) {
+        return Err(EngineError::invalid_argument("HybridNew", msg));
+    }
+    Ok(())
+}
+
+/// Typed variant of [`hybrid_new_limit`] returning [`EngineError`] directly (`REV-41`).
+pub fn hybrid_new_limit_typed(
+    model: &Model,
+    opts: &HybridNewOptions,
+    log: &dyn Fn(&str),
+) -> EngineResult<HybridNewResult> {
+    validate_limit_opts_typed(model, opts)?;
+    hybrid_new_limit(model, opts, log)
+        .map_err(|e| crate::likelihood::map_likelihood_error("HybridNew", e))
+}
+
 /// Compute exact toy-based upper limit (and optional expected bands) via `HybridNew`:
 /// asymptotic hint $\to$ bracketing $\to$ safeguarded `logSecant` / bisection with Combine `main`
 /// (`684754e`) AND-convergence.
@@ -3832,6 +3973,7 @@ fn ensure_expected_grid_coverage_crn(
 const IS_STREAM_TAG: u64 = 0x15A1_5160_D15C_5EED;
 
 /// Configuration for [`hybrid_new_significance_importance`] (`REV-NUM-15`).
+#[non_exhaustive]
 #[derive(Debug, Clone, Serialize)]
 pub struct ImportanceSamplingConfig {
     /// Total number of importance-sampled pseudo-experiments (default `2000`).
@@ -3869,6 +4011,50 @@ impl Default for ImportanceSamplingConfig {
             ess_min_warning: 20.0,
             fit_nuisances: true,
         }
+    }
+}
+
+impl ImportanceSamplingConfig {
+    /// Set the total number of importance-sampled pseudo-experiments.
+    pub fn with_n_toys(mut self, n_toys: usize) -> Self {
+        self.n_toys = n_toys;
+        self
+    }
+
+    /// Set the toy generation prescription.
+    pub fn with_toy_mode(mut self, toy_mode: ToyMode) -> Self {
+        self.toy_mode = toy_mode;
+        self
+    }
+
+    /// Set the master deterministic RNG seed.
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// Set an explicit tilted proposal signal strength `mu_is >= 0`.
+    pub fn with_mu_is(mut self, mu_is: Option<f64>) -> Self {
+        self.mu_is = mu_is;
+        self
+    }
+
+    /// Set the Owen–Zhou defensive null mixture weight in `[0, 0.9]`.
+    pub fn with_defensive_fraction(mut self, defensive_fraction: f64) -> Self {
+        self.defensive_fraction = defensive_fraction;
+        self
+    }
+
+    /// Set the Kish ESS warning threshold.
+    pub fn with_ess_min_warning(mut self, ess_min_warning: f64) -> Self {
+        self.ess_min_warning = ess_min_warning;
+        self
+    }
+
+    /// Enable or disable nuisance profiling during $q_0$ evaluation.
+    pub fn with_fit_nuisances(mut self, fit_nuisances: bool) -> Self {
+        self.fit_nuisances = fit_nuisances;
+        self
     }
 }
 

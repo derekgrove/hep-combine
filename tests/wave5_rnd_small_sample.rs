@@ -299,12 +299,7 @@ rate         1.0    10.0
     let p0_exact = exact_poisson_upper_tail(10.0, 29);
     let z0_exact = stats::norm_isf(p0_exact);
 
-    let is_cfg = ImportanceSamplingConfig {
-        n_toys: 2000,
-        toy_mode: ToyMode::NoSystematics,
-        seed: 55001,
-        ..ImportanceSamplingConfig::default()
-    };
+    let is_cfg = ImportanceSamplingConfig::default().with_n_toys(2000).with_toy_mode(ToyMode::NoSystematics).with_seed(55001);
     let is_5 = hybrid_new_significance_importance(&m5, &is_cfg, &hep_combine::quiet).unwrap();
     let z_pull_5 = (is_5.p_value - p0_exact).abs() / is_5.p_value_err;
 
@@ -333,12 +328,7 @@ rate         1.0    10.0
     // Also verify opt-in `HybridNewOptions::with_importance_sampling(true)` invokes IS cleanly!
     let via_opts = hybrid_new_significance(
         &m5,
-        &HybridNewOptions {
-            toys_per_point: 2000,
-            toy_mode: ToyMode::NoSystematics,
-            seed: 55001,
-            ..HybridNewOptions::default()
-        }
+        &HybridNewOptions::default().with_toys_per_point(2000).with_toy_mode(ToyMode::NoSystematics).with_seed(55001)
         .with_importance_sampling(true),
     )
     .unwrap();
@@ -363,12 +353,7 @@ bg_mc gmN 24 -      0.5    -      -
 
     let brute = hybrid_new_significance(
         &m_2p5,
-        &HybridNewOptions {
-            toys_per_point: 10_000,
-            toy_mode: ToyMode::Frequentist,
-            seed: 25001,
-            ..HybridNewOptions::default()
-        },
+        &HybridNewOptions::default().with_toys_per_point(10_000).with_toy_mode(ToyMode::Frequentist).with_seed(25001),
     )
     .unwrap();
     assert!(
@@ -379,12 +364,7 @@ bg_mc gmN 24 -      0.5    -      -
 
     let is_2p5 = hybrid_new_significance_importance(
         &m_2p5,
-        &ImportanceSamplingConfig {
-            n_toys: 1500,
-            toy_mode: ToyMode::Frequentist,
-            seed: 25002,
-            ..ImportanceSamplingConfig::default()
-        },
+        &ImportanceSamplingConfig::default().with_n_toys(1500).with_toy_mode(ToyMode::Frequentist).with_seed(25002),
         &hep_combine::quiet,
     )
     .unwrap();
@@ -427,13 +407,7 @@ bg_mc gmN 24 -      0.5    -      -
     // Part C: Weight degeneracy warning & non-fabricated positive error on bad proposal!
     let deg = hybrid_new_significance_importance(
         &m5,
-        &ImportanceSamplingConfig {
-            n_toys: 200,
-            toy_mode: ToyMode::NoSystematics,
-            seed: 999,
-            mu_is: Some(0.05),
-            ..ImportanceSamplingConfig::default()
-        },
+        &ImportanceSamplingConfig::default().with_n_toys(200).with_toy_mode(ToyMode::NoSystematics).with_seed(999).with_mu_is(Some(0.05)),
         &hep_combine::quiet,
     )
     .unwrap();
@@ -467,31 +441,13 @@ rate         5.0   20.0
     let cls_exact = clsb_exact / clb_exact;
 
     // Standard unweighted toys (400 toys) hit 0 B-only tail counts -> CLb = 0, CLs = NaN!
-    let unwt_opts = HybridNewOptions {
-        test_stat: TestStatKind::Lhc,
-        toy_mode: ToyMode::NoSystematics,
-        rule: HybridRule::Cls,
-        toys_per_point: 400,
-        full_b_toys: true,
-        seed: 71001,
-        cls_acc: 0.0,
-        ..HybridNewOptions::default()
-    };
+    let unwt_opts = HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::NoSystematics).with_rule(HybridRule::Cls).with_toys_per_point(400).with_full_b_toys(true).with_seed(71001).with_cls_acc(0.0);
     let unwt = eval_hypo_test(&m_def, 1.0, &unwt_opts).unwrap();
     assert_eq!(unwt.clb, 0.0, "expected unweighted toys to hit CLb == 0");
     assert!(unwt.cls.is_nan(), "TOY-01: unweighted CLs must be NaN when CLb == 0");
 
     // Importance-sampled CLs/CLb (1000 toys) richly populates BOTH tails with exact unbiased estimates!
-    let is_opts = HybridNewOptions {
-        test_stat: TestStatKind::Lhc,
-        toy_mode: ToyMode::NoSystematics,
-        rule: HybridRule::Cls,
-        toys_per_point: 1000,
-        full_b_toys: true,
-        seed: 71002,
-        cls_acc: 0.0,
-        ..HybridNewOptions::default()
-    }
+    let is_opts = HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::NoSystematics).with_rule(HybridRule::Cls).with_toys_per_point(1000).with_full_b_toys(true).with_seed(71002).with_cls_acc(0.0)
     .with_importance_sampling(true);
 
     let is_pt = eval_hypo_test_importance(&m_def, 1.0, &is_opts).unwrap();
@@ -526,20 +482,7 @@ rate         5.0   20.0
     // Exact 95% CLs limit for B=20, S=5, n=6 solves P(N<=6|20+5r)/P(N<=6|20) = 0.05 -> r ≈ 0.7805.
     let lim_is = hybrid_new_limit(
         &m_def,
-        &HybridNewOptions {
-            test_stat: TestStatKind::Lhc,
-            toy_mode: ToyMode::NoSystematics,
-            rule: HybridRule::Cls,
-            cl: 0.95,
-            toys_per_point: 600,
-            full_b_toys: true,
-            seed: 71003,
-            r_rel_acc: 0.03,
-            cls_acc: 0.0,
-            r_min: 0.0,
-            r_max: 4.0,
-            ..HybridNewOptions::default()
-        }
+        &HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::NoSystematics).with_rule(HybridRule::Cls).with_cl(0.95).with_toys_per_point(600).with_full_b_toys(true).with_seed(71003).with_r_rel_acc(0.03).with_cls_acc(0.0).with_r_min(0.0).with_r_max(4.0)
         .with_importance_sampling(true),
         &hep_combine::quiet,
     )
@@ -582,31 +525,13 @@ lumi lnN     1.08   1.08   1.08   1.08
     let bf_mb = eval_hypo_test(
         &m_mb,
         0.8,
-        &HybridNewOptions {
-            test_stat: TestStatKind::Lhc,
-            toy_mode: ToyMode::Frequentist,
-            rule: HybridRule::Cls,
-            toys_per_point: 8000,
-            full_b_toys: true,
-            seed: 72001,
-            cls_acc: 0.0,
-            ..HybridNewOptions::default()
-        },
+        &HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::Frequentist).with_rule(HybridRule::Cls).with_toys_per_point(8000).with_full_b_toys(true).with_seed(72001).with_cls_acc(0.0),
     )
     .unwrap();
     let is_mb = eval_hypo_test_importance(
         &m_mb,
         0.8,
-        &HybridNewOptions {
-            test_stat: TestStatKind::Lhc,
-            toy_mode: ToyMode::Frequentist,
-            rule: HybridRule::Cls,
-            toys_per_point: 1000,
-            full_b_toys: true,
-            seed: 72002,
-            cls_acc: 0.0,
-            ..HybridNewOptions::default()
-        }
+        &HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::Frequentist).with_rule(HybridRule::Cls).with_toys_per_point(1000).with_full_b_toys(true).with_seed(72002).with_cls_acc(0.0)
         .with_importance_sampling(true),
     )
     .unwrap();
@@ -651,19 +576,7 @@ lumi lnN     1.08   1.08
 
     for i in 0..6u64 {
         let seed = 8800 + i * 97;
-        let opts = HybridNewOptions {
-            test_stat: TestStatKind::Lhc,
-            toy_mode: ToyMode::Frequentist,
-            rule: HybridRule::Cls,
-            cl: 0.95,
-            toys_per_point: 180,
-            seed,
-            r_rel_acc: 0.025,
-            cls_acc: 0.0,
-            r_min: 0.0,
-            r_max: 8.0,
-            ..HybridNewOptions::default()
-        };
+        let opts = HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::Frequentist).with_rule(HybridRule::Cls).with_cl(0.95).with_toys_per_point(180).with_seed(seed).with_r_rel_acc(0.025).with_cls_acc(0.0).with_r_min(0.0).with_r_max(8.0);
         let std_res = hybrid_new_limit(&model, &opts, &hep_combine::quiet).unwrap();
         let crn_res = hybrid_new_limit_crn_detailed(
             &model,
@@ -795,15 +708,7 @@ fn build_exp_vs_pow_discrete_model() -> DiscreteModel {
 #[test]
 fn discrete_bias_study_envelope_coverage_and_standard_errors_on_every_summary() {
     let model = build_exp_vs_pow_discrete_model();
-    let cfg = BiasStudyConfig {
-        truth_combos: Vec::new(), // Both Exp and PowerLaw truths
-        fit_fixed_combos: true,
-        injected_signals: vec![0.0, 1.0],
-        n_toys: 40,
-        seed: 202605,
-        strategy: EnvelopeStrategy::Exhaustive,
-        pull_threshold: 0.14,
-    };
+    let cfg = BiasStudyConfig::default().with_truth_combos(Vec::new()).with_fit_fixed_combos(true).with_injected_signals(vec![0.0, 1.0]).with_n_toys(40).with_seed(202605).with_strategy(EnvelopeStrategy::Exhaustive).with_pull_threshold(0.14);
 
     let study = run_bias_study(&model, &cfg, &hep_combine::quiet).unwrap();
     assert_eq!(study.cells.len(), 12); // 2 truths * 2 mu_inj * (1 envelope + 2 fixed)

@@ -894,7 +894,7 @@ ksr rateParam sr bkg (exp(0.2624*@0)) theta
 
 fn brute_profile_1d_theta(m: &Model, r: f64) -> (f64, f64) {
     let ri = m.primary_poi();
-    let ti = m.index("theta");
+    let ti = m.index("theta").unwrap();
     let f = |t: f64| {
         let mut p = m.initial.clone();
         p[ri] = r;
@@ -934,14 +934,7 @@ fn brute_profile_1d_theta(m: &Model, r: f64) -> (f64, f64) {
 fn rev14_tangent_continuation_double_well_all_three_tilts_and_anchor_invariance() {
     for tilt in [0.03_f64, -0.03, 0.0] {
         let m = double_well_model(tilt);
-        let opts = MultiDimOptions {
-            algo: MultiDimAlgo::Grid,
-            parameters: vec!["r".into()],
-            points: 51,
-            align_edges: true,
-            track_parameters: vec!["theta".into()],
-            ..Default::default()
-        };
+        let opts = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_parameters(vec!["r".into()]).with_points(51).with_align_edges(true).with_track_parameters(vec!["theta".into()]);
         let tan = multi_dim_fit_tangent(&m, &opts, &hep_combine::quiet).expect("tangent scan");
         assert!(tan.stats.envelope_checked, "envelope_checked must be true");
         assert!(tan.stats.cold_probes >= 2, "must run cold probes");
@@ -982,17 +975,11 @@ fn rev14_tangent_continuation_double_well_all_three_tilts_and_anchor_invariance(
     let m_a = double_well_model(0.03);
     let mut m_b = m_a.clone();
     let k_r = m_b.primary_poi();
-    let k_t = m_b.index("theta");
+    let k_t = m_b.index("theta").unwrap();
     m_b.initial[k_r] = 3.7;
     m_b.initial[k_t] = -1.0;
 
-    let opts = MultiDimOptions {
-        algo: MultiDimAlgo::Grid,
-        parameters: vec!["r".into()],
-        points: 51,
-        align_edges: true,
-        ..Default::default()
-    };
+    let opts = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_parameters(vec!["r".into()]).with_points(51).with_align_edges(true);
     let tan_a = multi_dim_fit_tangent(&m_a, &opts, &hep_combine::quiet).expect("anchor A");
     let tan_b = multi_dim_fit_tangent(&m_b, &opts, &hep_combine::quiet).expect("anchor B");
     let mut worst_ab = 0.0_f64;
@@ -1029,8 +1016,8 @@ beta   rateParam sr2 bkgB (0.9+0.15*exp(0.25*@0)) alpha
 alpha  param 1.0 0.25
 ";
     let mut base = parse_model(card_txt);
-    let sh_idx = base.index("sh_nuis");
-    base.templates = vec![Template {
+    let sh_idx = base.index("sh_nuis").unwrap();
+    base.structure_mut().templates = vec![Template {
         cells: vec![1, 4, 7, 10],
         h0: vec![45.0, 75.0, 38.0, 140.0],
         morphs: vec![Morph {
@@ -1047,11 +1034,12 @@ alpha  param 1.0 0.25
         err: vec![0.0; 4],
     }];
     for &c in &[1usize, 4, 7, 10] {
-        base.rate[c] = 298.0;
+        base.structure_mut().rate[c] = 298.0;
     }
     base.bb = vec![true; 4];
     for i in 0..base.cells.len() {
-        base.rel_err[i] = if base.is_signal[i] { 0.04 } else { 0.10 };
+        let is_sig = base.is_signal[i];
+        base.structure_mut().rel_err[i] = if is_sig { 0.04 } else { 0.10 };
     }
     base.mc_stat_model = McStatModel::GammaBbLite;
 
@@ -1060,13 +1048,7 @@ alpha  param 1.0 0.25
     let k_r = m_def.primary_poi();
     m_def.bounds[k_r] = (0.0, 6.0);
 
-    let opts = MultiDimOptions {
-        algo: MultiDimAlgo::Grid,
-        parameters: vec!["r".into()],
-        points: 61,
-        align_edges: true,
-        ..Default::default()
-    };
+    let opts = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_parameters(vec!["r".into()]).with_points(61).with_align_edges(true);
     let std_res = multi_dim_fit(&m_def, &opts, &hep_combine::quiet).expect("std deficit");
     let tan_res = multi_dim_fit_tangent(&m_def, &opts, &hep_combine::quiet).expect("tan deficit");
     assert!(tan_res.stats.envelope_checked);
@@ -1202,17 +1184,10 @@ fn rev19_scale_invariance_minimize_impacts_and_scan_across_s0_sweep() {
 
     // 1D grid scan of bnorm with badly scaled r profiled
     let mut m_scan = m_scaled.clone();
-    let k_b = m_scan.index("bnorm");
+    let k_b = m_scan.index("bnorm").unwrap();
     m_scan.bounds[k_b] = (-2.0, 2.0);
     m_scan.redefine_pois(vec![k_b]).expect("redefine poi");
-    let scan_opts = MultiDimOptions {
-        algo: MultiDimAlgo::Grid,
-        parameters: vec!["bnorm".into()],
-        points: 9,
-        align_edges: true,
-        track_parameters: vec!["r".into()],
-        ..Default::default()
-    };
+    let scan_opts = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_parameters(vec!["bnorm".into()]).with_points(9).with_align_edges(true).with_track_parameters(vec!["r".into()]);
     let scan = multi_dim_fit(&m_scan, &scan_opts, &hep_combine::quiet).expect("scan s0=1e-7");
     for p in scan.points.iter().skip(1) {
         assert!(p.converged);
@@ -1226,8 +1201,8 @@ fn rev19_scale_invariance_minimize_impacts_and_scan_across_s0_sweep() {
             * s0;
         let y_true = (130.0 - 100.0 * 1.1_f64.powf(t)).max(0.0);
         let mut pt_true = m_scan.initial.clone();
-        pt_true[m_scan.index("bnorm")] = t;
-        pt_true[m_scan.index("r")] = y_true / s0;
+        pt_true[m_scan.index("bnorm").unwrap()] = t;
+        pt_true[m_scan.index("r").unwrap()] = y_true / s0;
         let nll_err = (p.nll - m_scan.nll(&pt_true)).abs();
         assert!(
             nll_err < 1e-6 && (y_got - y_true).abs() < 1e-3,

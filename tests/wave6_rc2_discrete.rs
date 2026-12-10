@@ -117,15 +117,7 @@ fn build_exp_vs_pow_scaled(r_bounds: (f64, f64), sig_scale: f64) -> DiscreteMode
 /// and verdict as `r in [-20, 20]` (no Pass -> Fail bound flip!).
 #[test]
 fn rev12_default_injection_r_min_zero_matches_symmetric_bounds() {
-    let cfg = BiasStudyConfig {
-        truth_combos: vec![vec![0]],
-        fit_fixed_combos: false,
-        injected_signals: vec![0.0, 1.0],
-        n_toys: 400,
-        seed: 42,
-        strategy: EnvelopeStrategy::Auto,
-        pull_threshold: 0.14,
-    };
+    let cfg = BiasStudyConfig::default().with_truth_combos(vec![vec![0]]).with_fit_fixed_combos(false).with_injected_signals(vec![0.0, 1.0]).with_n_toys(400).with_seed(42).with_strategy(EnvelopeStrategy::Auto).with_pull_threshold(0.14);
 
     let model_zero = build_exp_vs_pow_scaled((0.0, 20.0), 10.0);
     let model_sym = build_exp_vs_pow_scaled((-20.0, 20.0), 10.0);
@@ -183,15 +175,7 @@ fn rev12_near_zero_injection_keeps_all_toys_and_json_fields() {
     for mu_inj in [0.10_f64, 0.25] {
         let model_zero = build_exp_vs_pow_scaled((0.0, 10.0), 40.0);
         let model_sym = build_exp_vs_pow_scaled((-10.0, 10.0), 40.0);
-        let cfg = BiasStudyConfig {
-            truth_combos: vec![vec![0]],
-            fit_fixed_combos: false,
-            injected_signals: vec![mu_inj],
-            n_toys: 150,
-            seed: 20261209,
-            strategy: EnvelopeStrategy::Exhaustive,
-            pull_threshold: 0.14,
-        };
+        let cfg = BiasStudyConfig::default().with_truth_combos(vec![vec![0]]).with_fit_fixed_combos(false).with_injected_signals(vec![mu_inj]).with_n_toys(150).with_seed(20261209).with_strategy(EnvelopeStrategy::Exhaustive).with_pull_threshold(0.14);
         let st_zero = run_bias_study(&model_zero, &cfg, &hep_combine::quiet).unwrap();
         let st_sym = run_bias_study(&model_sym, &cfg, &hep_combine::quiet).unwrap();
         let c0 = &st_zero.cells[0];
@@ -225,15 +209,7 @@ fn rev27_three_valued_verdict_and_inconclusive_not_passed() {
     let model = build_exp_vs_pow_scaled((-5.0, 10.0), 40.0);
     // Run once with 40 toys to obtain a deterministic non-zero median pull and its SE, then vary
     // `pull_threshold` to deterministically exercise Pass, Inconclusive, and Fail on the same toys!
-    let base_cfg = BiasStudyConfig {
-        truth_combos: vec![vec![0]],
-        fit_fixed_combos: false,
-        injected_signals: vec![1.0],
-        n_toys: 40,
-        seed: 7003,
-        strategy: EnvelopeStrategy::Exhaustive,
-        pull_threshold: 0.14,
-    };
+    let base_cfg = BiasStudyConfig::default().with_truth_combos(vec![vec![0]]).with_fit_fixed_combos(false).with_injected_signals(vec![1.0]).with_n_toys(40).with_seed(7003).with_strategy(EnvelopeStrategy::Exhaustive).with_pull_threshold(0.14);
     let probe = run_bias_study(&model, &base_cfg, &hep_combine::quiet).unwrap();
     let med = probe.cells[0].median_pull.abs();
     let se = probe.cells[0].median_pull_se;
@@ -242,10 +218,7 @@ fn rev27_three_valued_verdict_and_inconclusive_not_passed() {
     // 1. Pass: threshold strictly above |median_pull|
     let st_pass = run_bias_study(
         &model,
-        &BiasStudyConfig {
-            pull_threshold: med + 0.25,
-            ..base_cfg.clone()
-        },
+        &base_cfg.clone().with_pull_threshold(med + 0.25),
         &hep_combine::quiet,
     )
     .unwrap();
@@ -264,10 +237,7 @@ fn rev27_three_valued_verdict_and_inconclusive_not_passed() {
     assert!(med >= thr_inc && med <= thr_inc + 2.0 * se);
     let st_inc = run_bias_study(
         &model,
-        &BiasStudyConfig {
-            pull_threshold: thr_inc,
-            ..base_cfg.clone()
-        },
+        &base_cfg.clone().with_pull_threshold(thr_inc),
         &hep_combine::quiet,
     )
     .unwrap();
@@ -366,15 +336,7 @@ fn rev27_three_valued_verdict_and_inconclusive_not_passed() {
     let dm_fail = DiscreteModel::new(base_f, vec![slot_f]).unwrap();
     let st_fail = run_bias_study(
         &dm_fail,
-        &BiasStudyConfig {
-            truth_combos: vec![vec![1]],
-            fit_fixed_combos: false,
-            injected_signals: vec![1.0],
-            n_toys: 30,
-            seed: 42,
-            strategy: EnvelopeStrategy::Exhaustive,
-            pull_threshold: 0.14,
-        },
+        &BiasStudyConfig::default().with_truth_combos(vec![vec![1]]).with_fit_fixed_combos(false).with_injected_signals(vec![1.0]).with_n_toys(30).with_seed(42).with_strategy(EnvelopeStrategy::Exhaustive).with_pull_threshold(0.14),
         &hep_combine::quiet,
     )
     .unwrap();

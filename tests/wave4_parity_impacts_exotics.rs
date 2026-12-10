@@ -80,7 +80,7 @@ jes          lnN       1.012     0.992     1.004     0.995     1.014     1.004  
     // Replace single POI `r` with explicit two-POI (`r1` scaling `sig1`, `r2` scaling `sig2`).
     let r1 = model.add_parameter("r1", 1.0, (-5.0, 10.0)).expect("add r1");
     let r2 = model.add_parameter("r2", 1.0, (-5.0, 10.0)).expect("add r2");
-    let r_old = model.index("r");
+    let r_old = model.index("r").unwrap();
     model.constant.push(r_old);
     let scales: Vec<YieldScale> = model
         .cells
@@ -576,13 +576,7 @@ lumi         lnN   1.05  1.05  -     1.05
     let model = parse_model("postfit_sig.txt", card_txt);
 
     // 4A. Conditional S+B (`PostfitAsimovFit::ExpectSignal`, exact Combine `-t -1 --toysFrequentist`)
-    let opts = SignificanceOptions {
-        expected: true,
-        expect_signal: 1.5,
-        uncapped: false,
-        signal_for_significance: 0.0,
-        use_minos: false,
-    };
+    let opts = SignificanceOptions::default().with_expected(true).with_expect_signal(1.5).with_uncapped(false).with_signal_for_significance(0.0).with_use_minos(false);
     let sig_api = expected_significance_postfit_asimov(&model, &opts, &quiet)
         .expect("expected_significance_postfit_asimov");
     let sig_mode = expected_significance_postfit_asimov_with_mode(
@@ -603,10 +597,7 @@ lumi         lnN   1.05  1.05  -     1.05
     let manual_asimov = model.with_data(Some(counts), Some(gobs), Some(x_bb));
     let sig_manual = significance_generic(
         &manual_asimov,
-        &SignificanceOptions {
-            expected: false,
-            ..opts
-        },
+        &opts.with_expected(false),
         &quiet,
     )
     .expect("manual observed significance on postfit Asimov");
@@ -652,10 +643,7 @@ lumi         lnN   1.05  1.05  -     1.05
     let manual_bonly_asimov = model.with_data(Some(counts_b), Some(gobs_b), Some(x_b));
     let sig_bonly_manual = significance_generic(
         &manual_bonly_asimov,
-        &SignificanceOptions {
-            expected: false,
-            ..opts
-        },
+        &opts.with_expected(false),
         &quiet,
     )
     .expect("manual B-only post-fit significance");
@@ -715,12 +703,12 @@ s_dfd2  dFD2 5.0       -    -     -    0.12  -     0.10
     let model = Model::new(&card, None).expect("Model::new with exotics");
     assert_eq!(model.exotic_constraints.len(), 5);
 
-    let i_gmm = model.index("s_gmm");
-    let i_trg = model.index("s_trg");
-    let i_unif = model.index("s_unif");
-    let i_dfd = model.index("s_dfd");
-    let i_dfd2 = model.index("s_dfd2");
-    let i_r = model.index("r");
+    let i_gmm = model.index("s_gmm").unwrap();
+    let i_trg = model.index("s_trg").unwrap();
+    let i_unif = model.index("s_unif").unwrap();
+    let i_dfd = model.index("s_dfd").unwrap();
+    let i_dfd2 = model.index("s_dfd2").unwrap();
+    let i_r = model.index("r").unwrap();
 
     // Probe interior parameter point
     let mut pt = model.initial.clone();
@@ -822,7 +810,7 @@ rate         10   30   12   40   8    26
 s_gmm rateParam c0 bkg 1.0 [1e-12,inf]
 ";
     let mut manual = parse_model("manual_base.txt", base_txt);
-    let m_gmm = manual.index("s_gmm");
+    let m_gmm = manual.index("s_gmm").unwrap();
     let m_trg = manual
         .add_parameter("s_trg", 0.0, (-1.0 / 0.15, 7.0))
         .unwrap();

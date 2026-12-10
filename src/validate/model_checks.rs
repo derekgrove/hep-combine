@@ -47,9 +47,9 @@ pub fn run(path: &str, card: &Card, _files: &mut Files, o: &Options, out: &mut V
         };
         let parsed = crate::datacard::read_with_options(path, opts).map_err(|e| e.to_string())?;
         if let Some((expanded, mc, extra)) = crate::shapes::expand(&parsed, &o.mass, &crate::quiet)? {
-            return Model::build(&expanded, Some(&mc), Some(extra));
+            return Model::build(&expanded, Some(&mc), Some(extra)).map_err(String::from);
         }
-        Model::new(&parsed, None)
+        Model::new(&parsed, None).map_err(String::from)
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match load_for_validate() {
         Ok(model) => {

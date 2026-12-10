@@ -492,7 +492,8 @@ pub fn build_unfolding_model_with_reference(
 
     let mut out = model.clone();
     // Idempotency: strip any prior Tikhonov regularization constraints injected by this module
-    out.formula_constraints
+    out.structure_mut()
+        .formula_constraints
         .retain(|fc| !fc.name.starts_with(REG_CONSTRAINT_PREFIX));
 
     let old_pois = out.pois.clone();
@@ -535,7 +536,7 @@ pub fn build_unfolding_model_with_reference(
             let (idx, _) = ensure_parameter(&mut out, poi_name, 1.0, bounds, false, true)?;
             for c in 0..out.cells.len() {
                 if out.cells[c].1 == proc_target {
-                    out.cell_yield_scale[c] = YieldScale::Param(idx);
+                    out.structure_mut().cell_yield_scale[c] = YieldScale::Param(idx);
                 }
             }
             poi_indices.push(idx);
@@ -774,10 +775,15 @@ fn compute_sandwich_covariance(
     let k = poi_fit_pos.len();
     let mut data_model = unfold_model.clone();
     data_model
+        .structure_mut()
         .formula_constraints
         .retain(|fc| !fc.name.starts_with(REG_CONSTRAINT_PREFIX));
 
-    let free_indices: Vec<usize> = fit_res.names.iter().map(|n| data_model.index(n)).collect();
+    let Some(free_indices): Option<Vec<usize>> =
+        fit_res.names.iter().map(|n| data_model.index(n)).collect()
+    else {
+        return DMatrix::zeros(k, k);
+    };
     let base_point = fit_res.point.clone();
     let free_x: Vec<f64> = free_indices.iter().map(|&idx| base_point[idx]).collect();
     let free_bounds: Vec<(f64, f64)> = free_indices.iter().map(|&idx| data_model.bounds[idx]).collect();
@@ -862,7 +868,15 @@ pub fn unfold_with_reference(
         .and_then(|procs| migration_matrix(model, &procs, None).ok());
 
     // Evaluate Tikhonov regularization norm and penalty at the fitted point
-    let poi_indices: Vec<usize> = cfg.truth_pois.iter().map(|n| unfold_model.index(n)).collect();
+    let poi_indices: Vec<usize> = cfg
+        .truth_pois
+        .iter()
+        .map(|n| {
+            unfold_model
+                .index(n)
+                .ok_or_else(|| format!("unfolding: unknown truth POI '{n}'"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let reg_rows = build_regularization_rows(
         &poi_indices,
         cfg.reg_order,
@@ -1111,7 +1125,9 @@ fn build_asimov_unfolding_model(
     let mut truth_params = gen_model.initial.clone();
     truth_params[..gen_model.n_lnn].copy_from_slice(&gen_model.gobs[..gen_model.n_lnn]);
     for (name, &val) in cfg.truth_pois.iter().zip(injected_truth) {
-        let idx = gen_model.index(name);
+        let idx = gen_model
+            .index(name)
+            .ok_or_else(|| format!("unfolding: unknown truth POI '{name}'"))?;
         truth_params[idx] = val;
     }
 

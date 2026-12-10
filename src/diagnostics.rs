@@ -1361,7 +1361,15 @@ pub(crate) fn yields_detailed(
 /// and without a systematic of its own leaves r no curvature at 0), from the Hessian itself.
 pub fn full_covariance(model: &Model, res: &FitResult) -> DMatrix<f64> {
     let n = model.names.len();
-    let idx: Vec<usize> = res.names.iter().map(|name| model.index(name)).collect();
+    let idx: Vec<usize> = match res
+        .names
+        .iter()
+        .map(|name| model.index(name))
+        .collect::<Option<Vec<usize>>>()
+    {
+        Some(v) => v,
+        None => return DMatrix::zeros(n, n),
+    };
     let held: Vec<usize> = (0..res.names.len()).filter(|&a| res.at_bound.contains(&res.names[a])).collect();
     let already_zeroed = !held.is_empty()
         && held.iter().all(|&i| res.covariance[(i, i)] == 0.0)
@@ -2417,7 +2425,7 @@ pub fn fit_diagnostics_profiled(
     // pre-fit: the parameters where the model starts, r = 1 (Combine's `preFitValue`)
     let prefit_detail = yields_detailed(
         model,
-        &model.with_value(&model.initial, &poi, 1.0),
+        &model.with_value(&model.initial, &poi, 1.0)?,
         &prior,
         options.toys,
         options.seed,

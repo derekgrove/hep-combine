@@ -198,7 +198,7 @@ fn quick_demo_limits_significance_and_impacts_parity() {
                 1e-4,
             );
             // At interior crossings (not clamped on bound), Delta NLL must equal 0.5.
-            let k = model.index(&entry.name);
+            let k = model.index(&entry.name).unwrap();
             let (lo_b, hi_b) = model.bounds[k];
             let at_bound = (val - lo_b).abs() < 1e-6 || (val - hi_b).abs() < 1e-6;
             if !at_bound {
@@ -367,9 +367,9 @@ rp_free   param 1.1 -0.2/+0.3
     let mut ks = Model::new(&ks_card, None).expect("build kitchen_sink");
 
     // Enable BB-lite on b0, b1, b2 with explicit per-cell relative MC errors (b0 triggers zero-obs pin).
-    ks.rel_err[1] = 3.5 / 4.0;
-    ks.rel_err[4] = 2.0 / 15.0;
-    ks.rel_err[8] = 1.5 / 9.0;
+    ks.structure_mut().rel_err[1] = 3.5 / 4.0;
+    ks.structure_mut().rel_err[4] = 2.0 / 15.0;
+    ks.structure_mut().rel_err[8] = 1.5 / 9.0;
     ks.bb = vec![true, true, true, false];
     ks.bb_range = Some(5.0);
     ks.bb_gobs = vec![0.1, -0.2, 0.3, 0.0];
@@ -394,7 +394,7 @@ rp_free   param 1.1 -0.2/+0.3
     let ye_idx = ks
         .add_yield_expr("sig_mod", y_expr, vec![poi, p_m1])
         .expect("add yield expr");
-    ks.cell_yield_scale[3] = YieldScale::Expr(ye_idx);
+    ks.structure_mut().cell_yield_scale[3] = YieldScale::Expr(ye_idx);
 
     // FormulaConstraint
     ks.add_formula_constraint(
@@ -406,7 +406,7 @@ rp_free   param 1.1 -0.2/+0.3
     .expect("add formula constraint");
 
     // Templates covering Density, Events, and Unnormalized (with shapeN log=true)
-    ks.templates.push(Template {
+    ks.structure_mut().templates.push(Template {
         cells: vec![0, 3],
         h0: vec![2.0, 5.0],
         morphs: vec![Morph {
@@ -422,7 +422,7 @@ rp_free   param 1.1 -0.2/+0.3
         integral: 7.0,
         err: vec![0.2, 0.4],
     });
-    ks.templates.push(Template {
+    ks.structure_mut().templates.push(Template {
         cells: vec![6, 9],
         h0: vec![8.0, 3.0],
         morphs: vec![Morph {
@@ -438,7 +438,7 @@ rp_free   param 1.1 -0.2/+0.3
         integral: 11.0,
         err: vec![0.3, 0.2],
     });
-    ks.templates.push(Template {
+    ks.structure_mut().templates.push(Template {
         cells: vec![2, 5],
         h0: vec![1.5, 6.0],
         morphs: vec![Morph {
@@ -456,13 +456,13 @@ rp_free   param 1.1 -0.2/+0.3
     });
 
     // Per-process cell_stats (Gaussian + Poisson)
-    ks.rel_err[10] = 0.12;
-    ks.cell_stats.push(hep_combine::model::CellStat {
+    ks.structure_mut().rel_err[10] = 0.12;
+    ks.structure_mut().cell_stats.push(hep_combine::model::CellStat {
         cell: 10,
         param: p_cs_g,
         poisson: None,
     });
-    ks.cell_stats.push(hep_combine::model::CellStat {
+    ks.structure_mut().cell_stats.push(hep_combine::model::CellStat {
         cell: 11,
         param: p_cs_p,
         poisson: Some(8.0),
@@ -534,7 +534,7 @@ fn scale_500bin_impacts_determinism_and_eval_efficiency() {
         if name == &model.poi {
             continue;
         }
-        let k = model.index(name);
+        let k = model.index(name).unwrap();
         let x0 = best.point[k];
         let err = best.errors[i];
         let (lo_b, hi_b) = model.bounds[k];

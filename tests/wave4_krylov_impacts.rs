@@ -136,17 +136,17 @@ reg    constr (@0-@1) alpha,lumi 0.5
     let mut model = parse_model(card_txt);
     // Test inside asymmetric smoothstep (|theta| < 0.5) AND outside (|theta| > 0.5)
     let mut p = model.initial.clone();
-    p[model.index("lumi")] = 0.22; // inside |theta| < 0.5
-    p[model.index("jes")] = -0.31; // inside |theta| < 0.5 (quintic smoothstep active!)
-    p[model.index("btag")] = 0.85; // outside |theta| >= 0.5 (linear tail)
-    p[model.index("alpha")] = 1.18; // > gobs (sigma_up branch of bifur Gauss)
-    p[model.index("r")] = 1.25;
+    p[model.index("lumi").unwrap()] = 0.22; // inside |theta| < 0.5
+    p[model.index("jes").unwrap()] = -0.31; // inside |theta| < 0.5 (quintic smoothstep active!)
+    p[model.index("btag").unwrap()] = 0.85; // outside |theta| >= 0.5 (linear tail)
+    p[model.index("alpha").unwrap()] = 1.18; // > gobs (sigma_up branch of bifur Gauss)
+    p[model.index("r").unwrap()] = 1.25;
     assert_hvp_matches_fd(&model, &p, 1e-6, "counting_asym_interior_upper");
 
     // Flip bifur-Gauss to lower branch and smoothstep to negative tail
-    p[model.index("jes")] = -0.78;
-    p[model.index("btag")] = 0.19;
-    p[model.index("alpha")] = 0.82; // < gobs (sigma_down branch)
+    p[model.index("jes").unwrap()] = -0.78;
+    p[model.index("btag").unwrap()] = 0.19;
+    p[model.index("alpha").unwrap()] = 0.82; // < gobs (sigma_down branch)
     assert_hvp_matches_fd(&model, &p, 1e-6, "counting_asym_lower_tail");
 
     // Also audit with channel_mask active on ch3
@@ -170,8 +170,8 @@ sh1   lnN    1.03    1.02    1.03    1.02    1.03    1.02
 sh2   lnN    -       1.04    -       1.04    -       1.04
 ";
     let mut model = parse_model(card_txt);
-    let sh1 = model.index("sh1");
-    let sh2 = model.index("sh2");
+    let sh1 = model.index("sh1").unwrap();
+    let sh2 = model.index("sh2").unwrap();
 
     // Add both Density linear template (bkg) and shapeN log-morph template (sig)
     let bkg_tmpl = Template {
@@ -216,7 +216,7 @@ sh2   lnN    -       1.04    -       1.04    -       1.04
         integral: 33.0,
         err: vec![0.0; 3],
     };
-    model.templates = vec![bkg_tmpl, sig_tmpl];
+    model.structure_mut().templates = vec![bkg_tmpl, sig_tmpl];
 
     // Add both a Poisson CellStat and a Gaussian CellStat
     let p_pois = model
@@ -224,7 +224,7 @@ sh2   lnN    -       1.04    -       1.04    -       1.04
         .expect("add poisson cell_stat");
     model.gobs[p_pois] = 10.0;
     model.poisson.push(p_pois);
-    model.cell_stats.push(CellStat {
+    model.structure_mut().cell_stats.push(CellStat {
         param: p_pois,
         cell: 1,
         poisson: Some(10.0),
@@ -233,14 +233,14 @@ sh2   lnN    -       1.04    -       1.04    -       1.04
     let p_gaus = model
         .add_parameter("prop_ch_b2_bkg", 0.15, (-7.0, 7.0))
         .expect("add gaussian cell_stat");
-    model.rel_err[3] = 0.08;
+    model.structure_mut().rel_err[3] = 0.08;
     model.constraints.push(hep_combine::model::Constraint {
         index: p_gaus,
         mean: 0.0,
         sigma_down: 1.0,
         sigma_up: 1.0,
     });
-    model.cell_stats.push(CellStat {
+    model.structure_mut().cell_stats.push(CellStat {
         param: p_gaus,
         cell: 3,
         poisson: None,
@@ -250,14 +250,14 @@ sh2   lnN    -       1.04    -       1.04    -       1.04
     let mut p = model.initial.clone();
     p[sh1] = 0.37;
     p[sh2] = -0.45;
-    p[model.index("r")] = 1.35;
+    p[model.index("r").unwrap()] = 1.35;
     p[p_pois] = 11.2;
     p[p_gaus] = -0.25;
     assert_hvp_matches_fd(&model, &p, 1e-6, "shape_density_log_cell_stats_inside");
 
     // Outside smooth morphing region (|x| > 1) and Unnormalized mode
     p[sh1] = 1.4;
-    model.templates[0].mode = TemplateMode::Unnormalized;
+    model.structure_mut().templates[0].mode = TemplateMode::Unnormalized;
     assert_hvp_matches_fd(&model, &p, 1e-6, "shape_unnormalized_outside");
 }
 
@@ -283,7 +283,7 @@ theta lnN   {:.15}
     );
     let mut m1 = parse_model_bkg_only(&one_bin);
     m1.bb = vec![true];
-    m1.rel_err = vec![0.1];
+    m1.structure_mut().rel_err = vec![0.1];
     // Fix r (signal-less card still has r at index 1)
     let p0 = vec![0.0, 1.0];
     let hv = hvp(&m1, &p0, &[1.0, 0.0]);
@@ -316,15 +316,15 @@ s2   lnN     -    1.12 -    1.09 -    1.07 -    1.06 -    1.11
 ";
     let mut mb = parse_model(multi_bb);
     mb.bb = vec![true; 5];
-    mb.rel_err = vec![0.08, 0.12, 0.10, 0.15, 0.07, 0.11, 0.05, 0.10, 0.09, 0.12];
+    mb.structure_mut().rel_err = vec![0.08, 0.12, 0.10, 0.15, 0.07, 0.11, 0.05, 0.10, 0.09, 0.12];
     mb.bb_frozen[2] = Some(0.35); // frozen BB bin
     mb.channel_mask[4] = true; // masked BB bin
     mb.bb_bounds[1] = Some((-0.1, 0.1)); // tight bound that clamps b2 when pulled
 
     let mut p = mb.initial.clone();
-    p[mb.index("s1")] = 0.25;
-    p[mb.index("s2")] = -0.35;
-    p[mb.index("r")] = 1.4;
+    p[mb.index("s1").unwrap()] = 0.25;
+    p[mb.index("s2").unwrap()] = -0.35;
+    p[mb.index("r").unwrap()] = 1.4;
     assert_hvp_matches_fd(&mb, &p, 1e-6, "multi_bb_lite_schur_all_regimes");
 
     // Part C: Zero-count pinned BB-lite bin (n_obs = 0, V_b < 0 via negative r -> x_b = -V_b / T_b)
@@ -342,10 +342,10 @@ s1   lnN    1.05 1.08 1.06 1.10
 ";
     let mut mp = parse_model(pinned_card).allow_negative_poi();
     mp.bb = vec![true, true];
-    mp.rel_err = vec![0.05, 0.08, 0.10, 0.15];
+    mp.structure_mut().rel_err = vec![0.05, 0.08, 0.10, 0.15];
     let mut p_pin = mp.initial.clone();
-    p_pin[mp.index("s1")] = 0.12;
-    p_pin[mp.index("r")] = -0.5; // b2 has V_b = -10 + 5 < 0, pinned at mu_b = 0!
+    p_pin[mp.index("s1").unwrap()] = 0.12;
+    p_pin[mp.index("r").unwrap()] = -0.5; // b2 has V_b = -10 + 5 < 0, pinned at mu_b = 0!
     assert_hvp_matches_fd(&mp, &p_pin, 1e-6, "bb_lite_pinned_zero_negative_V");
 }
 
@@ -372,17 +372,17 @@ sys    lnN   0.93/1.09 -     1.06  -       0.95/1.07 1.04
     )
     .expect("apply cVcF");
     let mut p = m_cvcf.initial.clone();
-    p[m_cvcf.index("kappa_V")] = 1.15;
-    p[m_cvcf.index("kappa_F")] = 0.88;
-    p[m_cvcf.index("lumi")] = 0.18;
-    p[m_cvcf.index("sys")] = -0.24;
+    p[m_cvcf.index("kappa_V").unwrap()] = 1.15;
+    p[m_cvcf.index("kappa_F").unwrap()] = 0.88;
+    p[m_cvcf.index("lumi").unwrap()] = 0.18;
+    p[m_cvcf.index("sys").unwrap()] = -0.24;
     assert_hvp_matches_fd(&m_cvcf, &p, 1e-6, "yield_scale_expr_cvcf");
 
     // Verify hvp_free zeroes fixed & constant entries
-    let fixed_idx = vec![m_cvcf.index("lumi")];
+    let fixed_idx = vec![m_cvcf.index("lumi").unwrap()];
     let v = vec![1.0; p.len()];
     let hv_f = hvp_free(&m_cvcf, &p, &fixed_idx, &v);
-    assert_eq!(hv_f[m_cvcf.index("lumi")], 0.0);
+    assert_eq!(hv_f[m_cvcf.index("lumi").unwrap()], 0.0);
     for &c in &m_cvcf.constant {
         assert_eq!(hv_f[c], 0.0);
     }
@@ -404,15 +404,15 @@ sys    lnN   0.93/1.09 -     1.06  -       0.95/1.07 1.04
         .expect("add hh expr");
     for i in 0..m_hh.cells.len() {
         if m_hh.is_signal[i] {
-            m_hh.cell_yield_scale[i] = YieldScale::Expr(e_hh);
+            m_hh.structure_mut().cell_yield_scale[i] = YieldScale::Expr(e_hh);
         }
     }
     m_hh.redefine_pois(vec![kl, kt]).expect("redefine pois");
     let mut p_hh = m_hh.initial.clone();
     p_hh[kl] = 1.8;
     p_hh[kt] = 1.05;
-    p_hh[m_hh.index("lumi")] = -0.15;
-    p_hh[m_hh.index("sys")] = 0.32;
+    p_hh[m_hh.index("lumi").unwrap()] = -0.15;
+    p_hh[m_hh.index("sys").unwrap()] = 0.32;
     assert_hvp_matches_fd(&m_hh, &p_hh, 1e-6, "yield_scale_expr_hh_interference");
 
     // Test 3: Rich math expressions (sin, cos, tan, atan2, tanh, erf, log, sqrt, pow, ternary)
@@ -432,7 +432,7 @@ sys    lnN   0.93/1.09 -     1.06  -       0.95/1.07 1.04
         .expect("add rich expr");
     for i in 0..m_math.cells.len() {
         if m_math.is_signal[i] {
-            m_math.cell_yield_scale[i] = YieldScale::Expr(e_math);
+            m_math.structure_mut().cell_yield_scale[i] = YieldScale::Expr(e_math);
         }
     }
     m_math
@@ -448,8 +448,8 @@ sys    lnN   0.93/1.09 -     1.06  -       0.95/1.07 1.04
     let mut p_math = m_math.initial.clone();
     p_math[a] = 0.42;
     p_math[b] = 1.35;
-    p_math[m_math.index("lumi")] = 0.11;
-    p_math[m_math.index("sys")] = -0.22;
+    p_math[m_math.index("lumi").unwrap()] = 0.11;
+    p_math[m_math.index("sys").unwrap()] = -0.22;
     assert_hvp_matches_fd(&m_math, &p_math, 1e-6, "rich_math_expr_and_formula_constr");
 
     // Verify hessian_diag matches exact Hessian diagonal on Asimov data
@@ -494,7 +494,7 @@ bkg_n  lnN   -     -     1.12  -     -     1.10  -     -     1.14
 ";
     let mut model = parse_model(card_txt);
     model.bb = vec![true, true, true];
-    model.rel_err = vec![0.06, 0.08, 0.09, 0.07, 0.06, 0.08, 0.05, 0.07, 0.10];
+    model.structure_mut().rel_err = vec![0.06, 0.08, 0.09, 0.07, 0.06, 0.08, 0.05, 0.07, 0.10];
     apply_physics_model(
         &mut model,
         &PhysicsModelSpec::new(
@@ -583,7 +583,7 @@ sys  lnN    1.05  1.10
     };
     let kfit = fit_krylov(&m_def, &[], None, &opts, &hep_combine::quiet).expect("krylov fit");
     assert!(kfit.converged, "krylov bound fit failed: {}", kfit.message);
-    assert!((kfit.point[m_def.index("r")] - 0.0).abs() < 1e-9);
+    assert!((kfit.point[m_def.index("r").unwrap()] - 0.0).abs() < 1e-9);
     assert!(kfit.at_bound.contains(&"r".to_string()));
     assert!((kfit.nll - dense.nll).abs() < 1e-8);
 
@@ -604,7 +604,7 @@ rate        100
 sym  lnN    1.8/1.8
 ";
     let m_sad = parse_model_bkg_only(saddle_card);
-    let r_idx = m_sad.index("r");
+    let r_idx = m_sad.index("r").unwrap();
     let start = vec![1e-4, 1.0]; // right next to the unstable saddle theta = 0
     // Verify negative curvature is detected by hinv_solve right at theta = 0
     let pcg_sad = hinv_solve(&m_sad, &[0.0, 1.0], &[r_idx], &[1.0, 0.0], 1e-8, 50)
@@ -885,7 +885,7 @@ fn mega_scale_1000_bins_600_nuisances_bb_lite_benchmark() {
         res.edm,
         res.grad_norm,
         res.seconds,
-        res.point[model.index("r")],
+        res.point[model.index("r").unwrap()],
         res.poi_error("r").unwrap_or(f64::NAN),
     );
 
@@ -914,7 +914,7 @@ fn mega_scale_1000_bins_600_nuisances_bb_lite_benchmark() {
     );
 
     // Certify matrix-free H^-1 e_r solve residual directly
-    let r_idx = model.index("r");
+    let r_idx = model.index("r").unwrap();
     let mut e_r = vec![0.0; model.names.len()];
     e_r[r_idx] = 1.0;
     let pcg = hinv_solve(&model, &res.point, &[], &e_r, 1e-10, 1000).expect("certify PCG");
@@ -964,7 +964,7 @@ theo_grp  group = theory mcB scaleA
 ";
     let mut model = parse_model(card_txt);
     model.bb = vec![true; 4];
-    model.rel_err = vec![
+    model.structure_mut().rel_err = vec![
         0.05, 0.08, 0.07, 0.06, 0.09, 0.08, 0.05, 0.07, 0.06, 0.08, 0.10, 0.09,
     ];
 
@@ -984,7 +984,7 @@ theo_grp  group = theory mcB scaleA
         let dense = fit(&test_model, &[], None, &hep_combine::quiet).expect("dense fit");
         assert!(dense.converged, "{tag}: dense fit failed");
         let full_cov = full_covariance(&test_model, &dense);
-        let r_idx = test_model.index("r");
+        let r_idx = test_model.index("r").unwrap();
         let sigma_r_sq = full_cov[(r_idx, r_idx)];
 
         // Dense-covariance path
@@ -1155,9 +1155,9 @@ theta lnN   {:.15}
     );
     let mut model = parse_model_bkg_only(&one_bin);
     model.bb = vec![true];
-    model.rel_err = vec![0.1];
+    model.structure_mut().rel_err = vec![0.1];
 
-    let fixed = vec![model.index("r")];
+    let fixed = vec![model.index("r").unwrap()];
     let params = vec![0.0, 1.0];
     let specs = vec![DerivedObservableSpec::channel_total("b1_total", "b1")];
     let prop = propagate_masked_observables(&model, &params, &fixed, None, &specs)
@@ -1191,7 +1191,7 @@ bkg_nf rateParam * bkg 1.0 [0.1,5.0]
 ";
     let mut model = parse_model(card_txt);
     model.bb = vec![true, true];
-    model.rel_err = vec![0.0, 0.06, 0.05, 0.08];
+    model.structure_mut().rel_err = vec![0.0, 0.06, 0.05, 0.08];
     // Mask the SR channel (blinded fit using CR only, r fixed to 1.0)
     model.set_channel_masked("SR", true);
     assert!(model.is_channel_masked("SR"));
@@ -1227,7 +1227,7 @@ bkg_nf rateParam * bkg 1.0 [0.1,5.0]
 
     let prop_dense =
         propagate_masked_observables_from_fit(&model, &fit_cr, &specs).expect("dense propagate");
-    let fixed_r = vec![model.index("r")];
+    let fixed_r = vec![model.index("r").unwrap()];
     let prop_mf = propagate_masked_observables(&model, &fit_cr.point, &fixed_r, None, &specs)
         .expect("matrix-free propagate");
 
@@ -1263,7 +1263,7 @@ bkg_nf rateParam * bkg 1.0 [0.1,5.0]
 
     // 2. Verify against explicit augmented (theta, x_CR, x_SR) Hessian inverse (no BB profiling!)
     //    Parameters: [lumi, tf_sys, bkg_nf, x_CR, x_SR] (r fixed at 1.0)
-    let r_idx = model.index("r");
+    let r_idx = model.index("r").unwrap();
     let free_theta: Vec<usize> = (0..model.names.len()).filter(|&k| k != r_idx).collect();
     let p_hat = &fit_cr.point;
     let nu_c_hat = model.cell_coeffs(p_hat);

@@ -56,12 +56,12 @@ use hep_combine::workspace::declarative::{
     validate_workspace,
 };
 use hep_combine::workspace::graph::{
-    extract_workspace, RooDataHistDef, RooDataSetDef, RooModelConfigDef, RooPdfDef, RooVarDef,
+    extract_workspace_objects, RooDataHistDef, RooDataSetDef, RooModelConfigDef, RooPdfDef,
+    RooVarDef,
     RooWorkspaceGraph, MAX_2D_TEMPLATE_BINS, MAX_MORPH_PARAMS,
 };
 use hep_combine::workspace::read_rooworkspace;
 use hep_combine::workspace::streamer::{Infos, Object, Reader, Value};
-use hep_root::source::LocalFile;
 
 static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -1222,7 +1222,7 @@ data = "data_obs"
     audit_model_gradient("Inline Morph2D TOML", &comp_inl.model, &[0.6], 1e-7);
 
     // Inline FastVerticalInterpHistPdf2D2 streamer object decoding via extract_workspace.
-    let infos = Infos::new(&[]);
+    let infos = Infos::empty();
     let (r_2d2, ws_obj_2d2) = build_fake_ws_with_pdf(
         &infos,
         vec![
@@ -1232,7 +1232,7 @@ data = "data_obs"
         ],
         make_morph2d2_obj("m2d2", 2, 2, vec![0.0, 1.0, 2.0], vec![0.0, 1.0, 2.0], vec![0.2, 0.3, 0.3, 0.2], 1),
     );
-    let ws_2d2 = extract_workspace::<LocalFile>(&r_2d2, &ws_obj_2d2, None, "")
+    let ws_2d2 = extract_workspace_objects(&r_2d2, &ws_obj_2d2, "")
         .expect("decode FastVerticalInterpHistPdf2D2");
     assert_eq!(ws_2d2.pdf("m2d2").unwrap().kind_tag(), "FastVerticalInterpHistPdf2D");
 }
@@ -1770,7 +1770,7 @@ fn build_fake_ws_with_pdf<'a>(
 
 #[test]
 fn ext06_rejects_corrupted_fft_morph2d_and_modz_allocations() {
-    let infos = Infos::new(&[]);
+    let infos = Infos::empty();
 
     // 1. Corrupted RooFFTConvPdf _bufFrac (negative, huge, NaN).
     for &bad_buf in &[-0.25, 1e9, f64::NAN] {
@@ -1798,7 +1798,7 @@ fn ext06_rejects_corrupted_fft_morph2d_and_modz_allocations() {
             ],
             fft_bad,
         );
-        let err = extract_workspace::<LocalFile>(&r, &ws, None, "").unwrap_err();
+        let err = extract_workspace_objects(&r, &ws, "").unwrap_err();
         assert!(
             err.contains("_bufFrac"),
             "expected _bufFrac rejection for {bad_buf}, got: {err}"
@@ -1845,7 +1845,7 @@ fn ext06_rejects_corrupted_fft_morph2d_and_modz_allocations() {
             ],
             fft_huge,
         );
-        let err = extract_workspace::<LocalFile>(&r, &ws, None, "").unwrap_err();
+        let err = extract_workspace_objects(&r, &ws, "").unwrap_err();
         assert!(
             err.contains("cache_binning") || err.contains("exceeds"),
             "expected EXT-06 FFT cache binning rejection, got: {err}"
@@ -1872,7 +1872,7 @@ fn ext06_rejects_corrupted_fft_morph2d_and_modz_allocations() {
             ],
             bad_2d2,
         );
-        let err = extract_workspace::<LocalFile>(&r, &ws, None, "").unwrap_err();
+        let err = extract_workspace_objects(&r, &ws, "").unwrap_err();
         assert!(
             err.contains("exceeds") || err.contains("binX"),
             "expected EXT-06 2D template bounds rejection, got: {err}"
@@ -1898,7 +1898,7 @@ fn ext06_rejects_corrupted_fft_morph2d_and_modz_allocations() {
             ],
             bad_2d,
         );
-        let err = extract_workspace::<LocalFile>(&r, &ws, None, "").unwrap_err();
+        let err = extract_workspace_objects(&r, &ws, "").unwrap_err();
         assert!(
             err.contains("exceeds") || err.contains("_coefList"),
             "expected EXT-06 morph count rejection, got: {err}"
@@ -1922,7 +1922,7 @@ fn ext06_rejects_corrupted_fft_morph2d_and_modz_allocations() {
             ],
             bad_modz,
         );
-        let err = extract_workspace::<LocalFile>(&r, &ws, None, "").unwrap_err();
+        let err = extract_workspace_objects(&r, &ws, "").unwrap_err();
         assert!(
             err.contains("exceeds") || err.contains("bernCoef"),
             "expected EXT-06 bernCoef rejection, got: {err}"

@@ -24,18 +24,19 @@ pub use compile::{
     CompiledCandidate, CompiledDiscreteSlot, CompiledWorkspace,
 };
 pub use declarative::{
-    export_hs3_json, load_declarative_file, load_workspace_any, parse_declarative_json,
-    parse_declarative_toml, parse_hs3_json, summarize_workspace, validate_workspace,
+    export_hs3_json, export_hs3_json_typed, load_declarative_file, load_workspace_any,
+    parse_declarative_json, parse_declarative_toml, parse_hs3_json, summarize_workspace,
+    validate_workspace,
 };
 pub use graph::{
     RooBinning, RooCatDef, RooDataHistDef, RooDataSetDef, RooFormulaDef, RooFuncDef,
     RooModelConfigDef, RooPdfDef, RooVarDef, RooWorkspaceGraph,
 };
 pub use streamer::{
-    root_header_alloc_cap_bytes, validate_root_file_header, BoundedFile,
-    MAX_DECODED_GRAPH_BUDGET, MAX_ROOT_HEADER_ALLOC_BYTES, ROOT_MAX_OBJECT_BYTES,
+    root_header_alloc_cap_bytes, validate_root_file_header, MAX_DECODED_GRAPH_BUDGET,
+    MAX_ROOT_HEADER_ALLOC_BYTES, ROOT_MAX_OBJECT_BYTES,
 };
-use streamer::{on_deep_stack, Infos, Reader};
+use streamer::{on_deep_stack, BoundedFile, Infos, Reader};
 
 /// List the names (or `dir/name` paths) of all `RooWorkspace` keys in a ROOT file.
 pub fn list_rooworkspaces(path: &Path) -> Result<Vec<String>, String> {
@@ -58,12 +59,15 @@ pub fn list_rooworkspaces_typed(path: &Path) -> EngineResult<Vec<String>> {
 }
 
 /// List all `RooWorkspace` key paths in an already-opened [`RootFile`].
-pub fn list_rooworkspaces_in_file<S: ByteSource>(file: &RootFile<S>) -> Result<Vec<String>, String> {
+#[allow(dead_code)]
+pub(crate) fn list_rooworkspaces_in_file<S: ByteSource>(
+    file: &RootFile<S>,
+) -> Result<Vec<String>, String> {
     list_rooworkspaces_in_file_typed(file).map_err(String::from)
 }
 
 /// Typed variant of [`list_rooworkspaces_in_file`].
-pub fn list_rooworkspaces_in_file_typed<S: ByteSource>(
+pub(crate) fn list_rooworkspaces_in_file_typed<S: ByteSource>(
     file: &RootFile<S>,
 ) -> EngineResult<Vec<String>> {
     let mut out = Vec::new();
@@ -239,7 +243,8 @@ pub fn compile_workspace_typed(
 }
 
 /// Read and decode a binary `RooWorkspace` from an already-opened [`RootFile`].
-pub fn read_rooworkspace_from_file<S: ByteSource + Sync>(
+#[allow(dead_code)]
+pub(crate) fn read_rooworkspace_from_file<S: ByteSource + Sync>(
     file: &RootFile<S>,
     ws_name: Option<&str>,
 ) -> Result<RooWorkspaceGraph, String> {
@@ -248,7 +253,7 @@ pub fn read_rooworkspace_from_file<S: ByteSource + Sync>(
 
 /// Typed variant of [`read_rooworkspace_from_file`] returning [`EngineError::WorkspaceError`]
 /// directly (`ARCH-04`).
-pub fn read_rooworkspace_from_file_typed<S: ByteSource + Sync>(
+pub(crate) fn read_rooworkspace_from_file_typed<S: ByteSource + Sync>(
     file: &RootFile<S>,
     ws_name: Option<&str>,
 ) -> EngineResult<RooWorkspaceGraph> {
@@ -374,7 +379,7 @@ pub fn read_rooworkspace_from_file_typed<S: ByteSource + Sync>(
 /// Decode a `RooWorkspace` directly from its decompressed `TKey` object bytes and
 /// `TStreamerInfo` table (without a backing [`RootFile`]; out-of-line `RooTreeDataStore`
 /// datasets cannot be loaded through this entry point).
-pub fn parse_rooworkspace_bytes(
+pub(crate) fn parse_rooworkspace_bytes(
     infos: &[StreamerInfo],
     bytes: &[u8],
     origin: u64,
@@ -387,4 +392,30 @@ pub fn parse_rooworkspace_bytes(
         let ws_obj = reader.object(top)?;
         graph::extract_workspace::<LocalFile>(&reader, ws_obj, None, "")
     })
+}
+
+/// Decode a `RooWorkspace` from raw decompressed `TKey` bytes using an empty streamer-info table
+/// (internal fuzz/hardening test helper; exposes no `hep_root` types).
+#[doc(hidden)]
+pub fn parse_rooworkspace_raw_bytes(
+    bytes: &[u8],
+    origin: u64,
+) -> Result<RooWorkspaceGraph, String> {
+    parse_rooworkspace_bytes(&[], bytes, origin)
+}
+
+/// Decode raw `RooWorkspace` `TKey` bytes using the `TStreamerInfo` table from `infos_file`
+/// (internal hardening test helper; exposes no `hep_root` types).
+#[doc(hidden)]
+pub fn parse_rooworkspace_bytes_from_file_infos(
+    infos_file: &Path,
+    bytes: &[u8],
+    origin: u64,
+) -> Result<RooWorkspaceGraph, String> {
+    let source = BoundedFile::open(infos_file)?;
+    let file = RootFile::open(source).map_err(|e| format!("failed to open ROOT file: {e}"))?;
+    let infos = file
+        .streamer_infos()
+        .map_err(|e| format!("failed to read TStreamerInfo list: {e}"))?;
+    parse_rooworkspace_bytes(&infos, bytes, origin)
 }

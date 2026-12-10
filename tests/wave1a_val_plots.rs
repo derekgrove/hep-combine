@@ -192,7 +192,7 @@ fn val01_unfolding_freezes_old_poi_with_ooa_signal() {
 
     // Old POI `r` must be frozen even though `sig_ooa` stays scaled by `r = 1`.
     let unf_model = build_unfolding_model(&model, &cfg).expect("build unfolding model");
-    let r_idx = unf_model.index("r");
+    let r_idx = unf_model.index("r").unwrap();
     assert!(
         unf_model.constant.contains(&r_idx),
         "old POI `r` must be frozen when replacing POIs with explicit truth_pois"
@@ -1058,22 +1058,16 @@ fn val21_contour_uses_best_fit_and_warns_on_coarse_grid() {
             });
         }
     }
-    let best_fit = FitResult {
-        names: vec!["r0".into(), "r1".into()],
-        values: vec![bx, by],
-        errors: vec![0.35, 0.35],
-        covariance: DMatrix::from_diagonal_element(2, 2, 0.35 * 0.35),
-        nll: 0.0,
-        edm: 0.0,
-        converged: true,
-        message: "ok".into(),
-        seconds: 0.0,
-        eigenvalues: vec![1.0, 1.0],
-        eigenvectors: DMatrix::identity(2, 2),
-        warnings: Vec::new(),
-        point: vec![bx, by],
-        at_bound: Vec::new(),
-    };
+    let mut best_fit = FitResult::empty();
+    best_fit.names = vec!["r0".into(), "r1".into()];
+    best_fit.values = vec![bx, by];
+    best_fit.errors = vec![0.35, 0.35];
+    best_fit.covariance = DMatrix::from_diagonal_element(2, 2, 0.35 * 0.35);
+    best_fit.converged = true;
+    best_fit.message = "ok".into();
+    best_fit.eigenvalues = vec![1.0, 1.0];
+    best_fit.eigenvectors = DMatrix::identity(2, 2);
+    best_fit.point = vec![bx, by];
     let md = MultiDimResult {
         algo: MultiDimAlgo::Grid,
         best_fit,

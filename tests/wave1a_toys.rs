@@ -192,17 +192,7 @@ fn toy01_cdef0_deficit_resolves_instead_of_collapsing_across_seeds() {
     for seed in 1u64..=6 {
         let res = hybrid_new_limit(
             &model,
-            &HybridNewOptions {
-                test_stat: TestStatKind::Lhc,
-                toy_mode: ToyMode::NoSystematics,
-                rule: HybridRule::Cls,
-                cl: 0.95,
-                toys_per_point: 500,
-                seed,
-                r_min: 0.0,
-                r_max: 20.0,
-                ..HybridNewOptions::default()
-            },
+            &HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::NoSystematics).with_rule(HybridRule::Cls).with_cl(0.95).with_toys_per_point(500).with_seed(seed).with_r_min(0.0).with_r_max(20.0),
             &quiet,
         )
         .unwrap_or_else(|e| panic!("cdef0 seed {seed} failed unexpectedly: {e}"));
@@ -244,16 +234,7 @@ rate 1.0 50.0
     let model = model_from_card(card);
     let err = hybrid_new_limit(
         &model,
-        &HybridNewOptions {
-            test_stat: TestStatKind::Lhc,
-            toy_mode: ToyMode::NoSystematics,
-            rule: HybridRule::Cls,
-            toys_per_point: 40,
-            seed: 7,
-            r_min: 0.0,
-            r_max: 20.0,
-            ..HybridNewOptions::default()
-        },
+        &HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::NoSystematics).with_rule(HybridRule::Cls).with_toys_per_point(40).with_seed(7).with_r_min(0.0).with_r_max(20.0),
         &quiet,
     )
     .expect_err("unresolvable CLb = 0 must return Err, never silently exclude");
@@ -270,21 +251,7 @@ fn toy20_bracket_tight_sets_converged_true_with_explicit_stop_reason() {
     // `half_bracket <= 0.25 * dr_req`: MUST set `converged = true` and `StopReason::BracketTight`!
     let res = hybrid_new_limit(
         &model,
-        &HybridNewOptions {
-            test_stat: TestStatKind::Lhc,
-            toy_mode: ToyMode::NoSystematics,
-            rule: HybridRule::Cls,
-            cl: 0.95,
-            toys_per_point: 150,
-            cls_acc: 1e-6,
-            r_abs_acc: 0.0,
-            r_rel_acc: 0.05,
-            seed: 42,
-            r_min: 0.0,
-            r_max: 20.0,
-            max_iters: 30,
-            ..HybridNewOptions::default()
-        },
+        &HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::NoSystematics).with_rule(HybridRule::Cls).with_cl(0.95).with_toys_per_point(150).with_cls_acc(1e-6).with_r_abs_acc(0.0).with_r_rel_acc(0.05).with_seed(42).with_r_min(0.0).with_r_max(20.0).with_max_iters(30),
         &quiet,
     )
     .expect("hybrid_new_limit succeeds");
@@ -308,15 +275,7 @@ fn toy03_batch_script_merge_command_executes_successfully() {
     std::fs::create_dir_all(&out_dir).unwrap();
 
     let model = model_from_card(CARD_C1);
-    let eval_opts = HybridNewOptions {
-        test_stat: TestStatKind::Lhc,
-        toy_mode: ToyMode::NoSystematics,
-        rule: HybridRule::Cls,
-        toys_per_point: 300,
-        full_b_toys: true,
-        seed: 101,
-        ..HybridNewOptions::default()
-    };
+    let eval_opts = HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::NoSystematics).with_rule(HybridRule::Cls).with_toys_per_point(300).with_full_b_toys(true).with_seed(101);
 
     // Write two worker grid files matching the batch manifest naming convention.
     for (ri, &r_val) in [2.0_f64, 8.0_f64].iter().enumerate() {
@@ -527,7 +486,7 @@ rate         1.0  28.0 2.0  52.0 15.0 72.0 2.0  43.0 1.0  24.0
 lumi lnN     1.05 1.05 1.05 1.05 1.05 1.05 1.05 1.05 1.05 1.05
 ";
     let mut model = model_from_card(card);
-    model.channel_of = vec!["ch1".into(); 5];
+    model.structure_mut().channel_of = vec!["ch1".into(); 5];
     let opts = GofExtraOptions {
         n_toys: 80,
         seed: 9,
@@ -567,7 +526,7 @@ lumi lnN     1.05  1.05  1.05  1.05
     let mut model = model_from_card(card);
     let r1 = model.primary_poi();
     let r2 = model.add_parameter("r2".to_string(), 1.0, (0.0, 20.0)).unwrap();
-    model.cell_yield_scale[2] = YieldScale::Param(r2);
+    model.structure_mut().cell_yield_scale[2] = YieldScale::Param(r2);
     model.redefine_pois(vec![r1, r2]).unwrap();
 
     // ch2 observes 60 vs nominal 20 (r2_hat ~ 5.0):
@@ -629,7 +588,7 @@ rate         0.0  0.0  1.0  14.0 1.0  19.0 1.0  9.0
     )
     .expect("valid datacard");
     let mut model = Model::new(&card_parsed, None).expect("build model");
-    model.channel_of = vec!["ch1".into(); 4];
+    model.structure_mut().channel_of = vec!["ch1".into(); 4];
     let p = model.nominal(1.0);
     let ad = ad_statistic(&model, &p).expect("AD evaluates cleanly");
     assert!(
@@ -828,13 +787,7 @@ fn toy09_zero_tail_significance_is_marked_lower_bound_without_symmetric_err() {
     for seed in 1u64..=10 {
         let sig = hybrid_new_significance(
             &m10,
-            &HybridNewOptions {
-                test_stat: TestStatKind::Mlz,
-                toy_mode: ToyMode::NoSystematics,
-                toys_per_point: 200,
-                seed,
-                ..HybridNewOptions::default()
-            },
+            &HybridNewOptions::default().with_test_stat(TestStatKind::Mlz).with_toy_mode(ToyMode::NoSystematics).with_toys_per_point(200).with_seed(seed),
         )
         .unwrap();
         if sig.k_tail == 0 {
@@ -880,16 +833,12 @@ rate         10.0  10.0  10.0  20.0
     let r1 = model.primary_poi();
     let r2 = model.add_parameter("r2".to_string(), 1.0, (-5.0, 10.0)).unwrap();
     model.bounds[r1] = (-5.0, 10.0);
-    model.cell_yield_scale[2] = YieldScale::Param(r2);
+    model.structure_mut().cell_yield_scale[2] = YieldScale::Param(r2);
     model.redefine_pois(vec![r1, r2]).unwrap();
 
     let res_default = multi_dim_fit(
         &model,
-        &MultiDimOptions {
-            algo: MultiDimAlgo::Cross,
-            cl: 0.68,
-            ..MultiDimOptions::default()
-        },
+        &MultiDimOptions::default().with_algo(MultiDimAlgo::Cross).with_cl(0.68),
         &quiet,
     )
     .unwrap();
@@ -897,12 +846,7 @@ rate         10.0  10.0  10.0  20.0
 
     let res_diag = multi_dim_fit(
         &model,
-        &MultiDimOptions {
-            algo: MultiDimAlgo::Cross,
-            cl: 0.68,
-            include_diagonal_rays: true,
-            ..MultiDimOptions::default()
-        },
+        &MultiDimOptions::default().with_algo(MultiDimAlgo::Cross).with_cl(0.68).with_include_diagonal_rays(true),
         &quiet,
     )
     .unwrap();
@@ -927,16 +871,12 @@ rate         10.0  10.0  10.0  20.0
     let r1 = model.primary_poi();
     let r2 = model.add_parameter("r2".to_string(), 1.0, (-2.0, 6.0)).unwrap();
     model.bounds[r1] = (-2.0, 6.0);
-    model.cell_yield_scale[2] = YieldScale::Param(r2);
+    model.structure_mut().cell_yield_scale[2] = YieldScale::Param(r2);
     model.redefine_pois(vec![r1, r2]).unwrap();
 
     let res = multi_dim_fit(
         &model,
-        &MultiDimOptions {
-            algo: MultiDimAlgo::Contour2D,
-            contour_grid_points: Some(11),
-            ..MultiDimOptions::default()
-        },
+        &MultiDimOptions::default().with_algo(MultiDimAlgo::Contour2D).with_contour_grid_points(Some(11)),
         &quiet,
     )
     .unwrap();
@@ -969,11 +909,7 @@ kA rateParam A bkg (1+0.5*(@0-2)*(@0-2)) r
     model.initial[poi] = 2.0; // local barrier where NLL is high
     let res = multi_dim_fit(
         &model,
-        &MultiDimOptions {
-            algo: MultiDimAlgo::Singles,
-            skip_initial_fit: true,
-            ..MultiDimOptions::default()
-        },
+        &MultiDimOptions::default().with_algo(MultiDimAlgo::Singles).with_skip_initial_fit(true),
         &quiet,
     )
     .expect("Singles reruns from discovered deeper minimum and stabilizes");
@@ -1014,10 +950,7 @@ kA rateParam A bkg (0.85+0.15*exp(-3.0*(@0-3.0)*(@0-3.0))+0.05*exp(-3.0*@0*@0)) 
     m_asym.initial[p2] = 0.0; // trapped in shallow local minimum near r = 0 (bkg = 54)
     let res2 = multi_dim_fit(
         &m_asym,
-        &MultiDimOptions {
-            algo: MultiDimAlgo::Singles,
-            ..MultiDimOptions::default()
-        },
+        &MultiDimOptions::default().with_algo(MultiDimAlgo::Singles),
         &quiet,
     )
     .expect("Singles discovers and polishes deeper minimum at r = 3.0");
@@ -1090,8 +1023,8 @@ lumi lnN 1.05 1.05 1.05 1.05
     let e_idx = m_expr
         .add_yield_expr("scaled_r", formula::parse("2.0 * @0").unwrap(), vec![r_idx])
         .unwrap();
-    m_expr.cell_yield_scale[0] = YieldScale::Expr(e_idx);
-    m_expr.cell_yield_scale[2] = YieldScale::Expr(e_idx);
+    m_expr.structure_mut().cell_yield_scale[0] = YieldScale::Expr(e_idx);
+    m_expr.structure_mut().cell_yield_scale[2] = YieldScale::Expr(e_idx);
     let res_expr = channel_compatibility_check(&m_expr, &opts, &quiet).unwrap();
     assert!(
         res_expr.nll_alternate <= res_expr.nll_nominal + 1e-6,

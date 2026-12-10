@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde_json::{json, Map, Value};
 
 use crate::datacard::{AutoMcStats, Datacard, Effect, Gamma, LogNormal, Param, RateParam};
+use crate::error::{EngineError, EngineResult};
 use crate::formula::{CmpOp, Expr, LogicOp};
 use crate::model::{
     CellStat, Constraint, Formula, FormulaConstraint, LnNColumn, Model, Morph, Template,
@@ -4413,8 +4414,18 @@ fn pyhf_shapesys_base_name(full: &str, ch_name: &str, proc_name: &str) -> String
 /// approximate `pyhf` counterpart (asymmetric `lnN` `normsys`, Gaussian `autoMCStats` `staterror`,
 /// or `shape` morphing with `scale != 1` / `log` morphing). All emitted bounds are strictly finite.
 pub fn export_pyhf_json_with_warnings(model: &Model) -> Result<PyhfExport, String> {
+    export_pyhf_json_with_warnings_typed(model).map_err(String::from)
+}
+
+/// Typed variant of [`export_pyhf_json_with_warnings`] returning [`EngineError::Unsupported`] for
+/// unsupported Combine constructs (`gmN`, yield/constraint formulas, masked channels, asymmetric
+/// constraints, per-process `autoMCStats`, non-uniform `lnU`, etc.) (`REV-41`).
+pub fn export_pyhf_json_with_warnings_typed(model: &Model) -> EngineResult<PyhfExport> {
     if model.bins.is_empty() {
-        return Err("export_pyhf_json: model has no bins".into());
+        return Err(EngineError::invalid_argument(
+            "export_pyhf_json",
+            "model has no bins",
+        ));
     }
     let channels = group_channels(model);
     let (nom_shapes, cell_template) = nominal_template_shapes(model);
@@ -4425,17 +4436,32 @@ pub fn export_pyhf_json_with_warnings(model: &Model) -> Result<PyhfExport, Strin
     // Pre-flight exactness validation (`EXT-21`): refuse constructs pyhf cannot represent
     // -------------------------------------------------------------------------
     if let Some(ye) = model.yield_exprs.first() {
-        return Err(format!(
-            "export_pyhf_json: cannot represent yield formula '{}' ({}) in pyhf v1.0.0 (pyhf has no formula modifier); use HS3 v0.2 (--to-hs3) for exact export",
-            ye.name,
-            expr_to_string(&ye.expr)
+        return Err(EngineError::unsupported(
+            "pyhf_yield_formula",
+            format!(
+                "export_pyhf_json: cannot represent yield formula '{}' ({}) in pyhf v1.0.0 (pyhf has no formula modifier); use HS3 v0.2 (--to-hs3) for exact export",
+                ye.name,
+                expr_to_string(&ye.expr)
+            ),
         ));
     }
     if let Some(fc) = model.formula_constraints.first() {
-        return Err(format!(
-            "export_pyhf_json: cannot represent formula constraint '{}' ({}) in pyhf v1.0.0 (pyhf has no formula constraint); use HS3 v0.2 (--to-hs3) for exact export",
-            fc.name,
-            expr_to_string(&fc.expr)
+        return Err(EngineError::unsupported(
+            "pyhf_formula_constraint",
+            format!(
+                "export_pyhf_json: cannot represent formula constraint '{}' ({}) in pyhf v1.0.0 (pyhf has no formula constraint); use HS3 v0.2 (--to-hs3) for exact export",
+                fc.name,
+                expr_to_string(&fc.expr)
+            ),
+        ));
+    }
+    if let Some(ex) = model.exotic_constraints.first() {
+        return Err(EngineError::unsupported(
+            "pyhf_exotic_constraint",
+            format!(
+                "export_pyhf_json: cannot represent exotic constraint '{}' in pyhf v1.0.0; use HS3 v0.2 (--to-hs3) for exact export",
+                ex.name()
+            ),
         ));
     }
     if model.channel_mask.iter().any(|&m| m) {
@@ -4444,9 +4470,12 @@ pub fn export_pyhf_json_with_warnings(model: &Model) -> Result<PyhfExport, Strin
             .filter(|(_, bins)| bins.iter().any(|&b| model.channel_mask[b]))
             .map(|(ch, _)| ch.clone())
             .collect();
-        return Err(format!(
-            "export_pyhf_json: cannot represent masked channel(s) [{}] in pyhf v1.0.0; use HS3 v0.2 (--to-hs3) for exact export",
-            masked_chs.join(", ")
+        return Err(EngineError::unsupported(
+            "pyhf_masked_channel",
+            format!(
+                "export_pyhf_json: cannot represent masked channel(s) [{}] in pyhf v1.0.0; use HS3 v0.2 (--to-hs3) for exact export",
+                masked_chs.join(", ")
+            ),
         ));
     }
     for c in &model.constraints {
@@ -4456,9 +4485,12 @@ pub fn export_pyhf_json_with_warnings(model: &Model) -> Result<PyhfExport, Strin
                 .get(c.index)
                 .map(String::as_str)
                 .unwrap_or("<unknown>");
-            return Err(format!(
-                "export_pyhf_json: cannot represent asymmetric bifurcated Gaussian constraint on parameter '{pname}' (sigma_down={}, sigma_up={}) in pyhf v1.0.0; use HS3 v0.2 (--to-hs3) for exact export",
-                c.sigma_down, c.sigma_up
+            return Err(EngineError::unsupported(
+                "pyhf_asymmetric_constraint",
+                format!(
+                    "export_pyhf_json: cannot represent asymmetric bifurcated Gaussian constraint on parameter '{pname}' (sigma_down={}, sigma_up={}) in pyhf v1.0.0; use HS3 v0.2 (--to-hs3) for exact export",
+                    c.sigma_down, c.sigma_up
+                ),
             ));
         }
     }
@@ -4468,9 +4500,12 @@ pub fn export_pyhf_json_with_warnings(model: &Model) -> Result<PyhfExport, Strin
             .iter()
             .filter_map(|&k| model.names.get(k).map(String::as_str))
             .collect();
-        return Err(format!(
-            "export_pyhf_json: cannot represent ignored constraint(s) [{}] in pyhf v1.0.0; use HS3 v0.2 (--to-hs3) for exact export",
-            ignored_names.join(", ")
+        return Err(EngineError::unsupported(
+            "pyhf_ignored_constraint",
+            format!(
+                "export_pyhf_json: cannot represent ignored constraint(s) [{}] in pyhf v1.0.0; use HS3 v0.2 (--to-hs3) for exact export",
+                ignored_names.join(", ")
+            ),
         ));
     }
     // Refuse Combine `gmN` systematics (`rateParam` with Poisson constraint)
@@ -4483,8 +4518,11 @@ pub fn export_pyhf_json_with_warnings(model: &Model) -> Result<PyhfExport, Strin
                 .map(String::as_str)
                 .unwrap_or("<gmN>");
             let n_gmn = model.gobs.get(p_idx).copied().unwrap_or(0.0);
-            return Err(format!(
-                "export_pyhf_json: cannot faithfully represent Combine 'gmN' systematic '{rp_name}' (N={n_gmn}) in pyhf v1.0.0 (pyhf has no exact equivalent for Combine gmN event-count/cross-channel Poisson systematics); use HS3 v0.2 (--to-hs3) for exact export"
+            return Err(EngineError::unsupported(
+                "pyhf_gmn",
+                format!(
+                    "export_pyhf_json: cannot faithfully represent Combine 'gmN' systematic '{rp_name}' (N={n_gmn}) in pyhf v1.0.0 (pyhf has no exact equivalent for Combine gmN event-count/cross-channel Poisson systematics); use HS3 v0.2 (--to-hs3) for exact export"
+                ),
             ));
         }
         // `PHYS-10`: Refuse Gaussian-constrained non-`lumi` `rateParam`s rather than silently
@@ -4501,11 +4539,14 @@ pub fn export_pyhf_json_with_warnings(model: &Model) -> Result<PyhfExport, Strin
                     .iter()
                     .any(|f| !f.cells.is_empty() && f.args.contains(&p_idx));
             if rp_active && rp_name != "lumi" {
-                return Err(format!(
-                    "export_pyhf_json: cannot faithfully represent Gaussian-constrained rateParam '{rp_name}' \
-                     (mean={}, sigma={}) in pyhf v1.0.0 (pyhf 'normfactor' is unconstrained and ignores \
-                     auxdata/sigmas; only 'lumi' supports a Gaussian constraint); use HS3 v0.2 (--to-hs3) for exact export",
-                    c.mean, c.sigma_up
+                return Err(EngineError::unsupported(
+                    "pyhf_constrained_rate_param",
+                    format!(
+                        "export_pyhf_json: cannot faithfully represent Gaussian-constrained rateParam '{rp_name}' \
+                         (mean={}, sigma={}) in pyhf v1.0.0 (pyhf 'normfactor' is unconstrained and ignores \
+                         auxdata/sigmas; only 'lumi' supports a Gaussian constraint); use HS3 v0.2 (--to-hs3) for exact export",
+                        c.mean, c.sigma_up
+                    ),
                 ));
             }
         }
@@ -4519,11 +4560,14 @@ pub fn export_pyhf_json_with_warnings(model: &Model) -> Result<PyhfExport, Strin
                 .map(String::as_str)
                 .unwrap_or("<poi>");
             if pname != "lumi" {
-                return Err(format!(
-                    "export_pyhf_json: cannot faithfully represent Gaussian-constrained POI '{pname}' \
-                     (mean={}, sigma={}) in pyhf v1.0.0 (pyhf 'normfactor' is unconstrained); \
-                     use HS3 v0.2 (--to-hs3) for exact export",
-                    c.mean, c.sigma_up
+                return Err(EngineError::unsupported(
+                    "pyhf_constrained_poi",
+                    format!(
+                        "export_pyhf_json: cannot faithfully represent Gaussian-constrained POI '{pname}' \
+                         (mean={}, sigma={}) in pyhf v1.0.0 (pyhf 'normfactor' is unconstrained); \
+                         use HS3 v0.2 (--to-hs3) for exact export",
+                        c.mean, c.sigma_up
+                    ),
                 ));
             }
         }
@@ -4536,13 +4580,19 @@ pub fn export_pyhf_json_with_warnings(model: &Model) -> Result<PyhfExport, Strin
             .map(String::as_str)
             .unwrap_or("<cell_stat>");
         if cs.poisson.is_none() {
-            return Err(format!(
-                "export_pyhf_json: cannot faithfully represent Combine per-process Gaussian autoMCStats parameter '{pname}' in pyhf v1.0.0; use HS3 v0.2 (--to-hs3) for exact export"
+            return Err(EngineError::unsupported(
+                "pyhf_per_process_mc_stats",
+                format!(
+                    "export_pyhf_json: cannot faithfully represent Combine per-process Gaussian autoMCStats parameter '{pname}' in pyhf v1.0.0; use HS3 v0.2 (--to-hs3) for exact export"
+                ),
             ));
         }
         if pname.starts_with("prop_bin") {
-            return Err(format!(
-                "export_pyhf_json: cannot faithfully represent Combine Poisson-regime per-process autoMCStats parameter '{pname}' in pyhf v1.0.0 (pyhf shapesys semantics differ and collide across processes); use HS3 v0.2 (--to-hs3) for exact export"
+            return Err(EngineError::unsupported(
+                "pyhf_per_process_mc_stats",
+                format!(
+                    "export_pyhf_json: cannot faithfully represent Combine Poisson-regime per-process autoMCStats parameter '{pname}' in pyhf v1.0.0 (pyhf shapesys semantics differ and collide across processes); use HS3 v0.2 (--to-hs3) for exact export"
+                ),
             ));
         }
     }
@@ -4584,8 +4634,11 @@ pub fn export_pyhf_json_with_warnings(model: &Model) -> Result<PyhfExport, Strin
             .map(String::as_str)
             .unwrap_or("<lnU>");
         if morph_params.contains(&k) {
-            return Err(format!(
-                "export_pyhf_json: cannot faithfully represent flat shape nuisance '{lnn_name}' (`shapeU`) in pyhf v1.0.0 (pyhf histosys always adds a unit Gaussian constraint); use HS3 v0.2 (--to-hs3) for exact export"
+            return Err(EngineError::unsupported(
+                "pyhf_flat_shape",
+                format!(
+                    "export_pyhf_json: cannot faithfully represent flat shape nuisance '{lnn_name}' (`shapeU`) in pyhf v1.0.0 (pyhf histosys always adds a unit Gaussian constraint); use HS3 v0.2 (--to-hs3) for exact export"
+                ),
             ));
         }
         let (lhi0, llo0) = (col.log_hi[0], col.log_lo[0]);
@@ -4607,8 +4660,11 @@ pub fn export_pyhf_json_with_warnings(model: &Model) -> Result<PyhfExport, Strin
             };
             flat_lnu_bounds.insert(k, (lo, hi));
         } else {
-            return Err(format!(
-                "export_pyhf_json: cannot faithfully represent non-uniform flat 'lnU' systematic '{lnn_name}' in pyhf v1.0.0 (pyhf normsys adds a unit Gaussian constraint); use HS3 v0.2 (--to-hs3) for exact export"
+            return Err(EngineError::unsupported(
+                "pyhf_nonuniform_lnu",
+                format!(
+                    "export_pyhf_json: cannot faithfully represent non-uniform flat 'lnU' systematic '{lnn_name}' in pyhf v1.0.0 (pyhf normsys adds a unit Gaussian constraint); use HS3 v0.2 (--to-hs3) for exact export"
+                ),
             ));
         }
     }
@@ -4629,26 +4685,35 @@ pub fn export_pyhf_json_with_warnings(model: &Model) -> Result<PyhfExport, Strin
                 .iter()
                 .filter_map(|&k| model.names.get(k).map(String::as_str))
                 .collect();
-            return Err(format!(
-                "export_pyhf_json: cannot represent rateParam formula '{}' = '{}' (args: [{}]) in pyhf v1.0.0 (pyhf has no formula modifier); use HS3 v0.2 (--to-hs3) for exact export",
-                fm.name,
-                expr_to_string(&fm.expr),
-                arg_names.join(", ")
+            return Err(EngineError::unsupported(
+                "pyhf_rate_param_formula",
+                format!(
+                    "export_pyhf_json: cannot represent rateParam formula '{}' = '{}' (args: [{}]) in pyhf v1.0.0 (pyhf has no formula modifier); use HS3 v0.2 (--to-hs3) for exact export",
+                    fm.name,
+                    expr_to_string(&fm.expr),
+                    arg_names.join(", ")
+                ),
             ));
         };
         if !(cscale.is_finite() && cscale > 0.0) {
-            return Err(format!(
-                "export_pyhf_json: cannot represent rateParam formula '{}' = '{}' with non-positive scale {cscale} in pyhf v1.0.0; use HS3 v0.2 (--to-hs3) for exact export",
-                fm.name,
-                expr_to_string(&fm.expr)
+            return Err(EngineError::unsupported(
+                "pyhf_rate_param_formula",
+                format!(
+                    "export_pyhf_json: cannot represent rateParam formula '{}' = '{}' with non-positive scale {cscale} in pyhf v1.0.0; use HS3 v0.2 (--to-hs3) for exact export",
+                    fm.name,
+                    expr_to_string(&fm.expr)
+                ),
             ));
         }
         if let Some(pk) = param_opt {
             if poisson_set.contains(&pk) {
                 let pname = model.names.get(pk).map(String::as_str).unwrap_or("<param>");
-                return Err(format!(
-                    "export_pyhf_json: cannot represent rateParam formula '{}' referencing Poisson parameter '{pname}' in pyhf v1.0.0; use HS3 v0.2 (--to-hs3) for exact export",
-                    fm.name
+                return Err(EngineError::unsupported(
+                    "pyhf_rate_param_formula",
+                    format!(
+                        "export_pyhf_json: cannot represent rateParam formula '{}' referencing Poisson parameter '{pname}' in pyhf v1.0.0; use HS3 v0.2 (--to-hs3) for exact export",
+                        fm.name
+                    ),
                 ));
             }
         }
@@ -4706,10 +4771,13 @@ pub fn export_pyhf_json_with_warnings(model: &Model) -> Result<PyhfExport, Strin
                     continue;
                 }
                 if param_opt.is_some() && touched != present_cells.len() {
-                    return Err(format!(
-                        "export_pyhf_json: rateParam formula '{}' applies to only {touched}/{} bins of sample '{proc_name}' in channel '{ch_name}' (pyhf normfactor scales all bins equally); use HS3 v0.2 (--to-hs3) for exact export",
-                        fm.name,
-                        present_cells.len()
+                    return Err(EngineError::unsupported(
+                        "pyhf_partial_bin_formula",
+                        format!(
+                            "export_pyhf_json: rateParam formula '{}' applies to only {touched}/{} bins of sample '{proc_name}' in channel '{ch_name}' (pyhf normfactor scales all bins equally); use HS3 v0.2 (--to-hs3) for exact export",
+                            fm.name,
+                            present_cells.len()
+                        ),
                     ));
                 }
                 for (loc, &opt_c) in slots.iter().enumerate() {
@@ -4729,9 +4797,12 @@ pub fn export_pyhf_json_with_warnings(model: &Model) -> Result<PyhfExport, Strin
                         });
                     if already_on_sample {
                         let pname = model.names.get(pk).map(String::as_str).unwrap_or("<param>");
-                        return Err(format!(
-                            "export_pyhf_json: rateParam formula '{}' multiplies sample '{proc_name}' in '{ch_name}' by parameter '{pname}' which already scales that sample (quadratic scaling is not representable in pyhf v1.0.0); use HS3 v0.2 (--to-hs3) for exact export",
-                            fm.name
+                        return Err(EngineError::unsupported(
+                            "pyhf_quadratic_formula",
+                            format!(
+                                "export_pyhf_json: rateParam formula '{}' multiplies sample '{proc_name}' in '{ch_name}' by parameter '{pname}' which already scales that sample (quadratic scaling is not representable in pyhf v1.0.0); use HS3 v0.2 (--to-hs3) for exact export",
+                                fm.name
+                            ),
                         ));
                     }
                     formula_nf_params.push(pk);
@@ -5072,8 +5143,11 @@ pub fn export_pyhf_json_with_warnings(model: &Model) -> Result<PyhfExport, Strin
             }
             for (base_name, cs_vals) in cs_groups {
                 if let Some((prev_ch, prev_proc)) = shapesys_owner.get(&base_name) {
-                    return Err(format!(
-                        "export_pyhf_json: shapesys modifier '{base_name}' collides between ({prev_ch}, {prev_proc}) and ({ch_name}, {proc_name}); pyhf forbids duplicate shapesys names"
+                    return Err(EngineError::unsupported(
+                        "pyhf_duplicate_shapesys",
+                        format!(
+                            "export_pyhf_json: shapesys modifier '{base_name}' collides between ({prev_ch}, {prev_proc}) and ({ch_name}, {proc_name}); pyhf forbids duplicate shapesys names"
+                        ),
                     ));
                 }
                 shapesys_owner.insert(base_name.clone(), (ch_name.clone(), proc_name.clone()));
@@ -5233,7 +5307,7 @@ pub fn export_pyhf_json_with_warnings(model: &Model) -> Result<PyhfExport, Strin
     });
 
     let json_str = serde_json::to_string_pretty(&doc)
-        .map_err(|e| format!("export_pyhf_json: failed to serialize JSON: {e}"))?;
+        .map_err(|e| EngineError::internal(format!("export_pyhf_json: failed to serialize JSON: {e}")))?;
     Ok(PyhfExport {
         json: json_str,
         warnings,
@@ -5257,9 +5331,9 @@ pub fn export_pyhf_json(model: &Model) -> Result<String, String> {
 /// Build a binned [`Model`] from a [`Datacard`], expanding `shapes` histograms when present.
 fn build_model_from_datacard(card: &Datacard, mass: &str) -> Result<Model, String> {
     if let Some((expanded, mc, extra)) = crate::shapes::expand(card, mass, &crate::quiet)? {
-        Model::build(&expanded, Some(&mc), Some(extra))
+        Model::build(&expanded, Some(&mc), Some(extra)).map_err(String::from)
     } else {
-        Model::new(card, None)
+        Model::new(card, None).map_err(String::from)
     }
 }
 
@@ -5268,6 +5342,12 @@ fn build_model_from_datacard(card: &Datacard, mass: &str) -> Result<Model, Strin
 /// Alias for [`export_pyhf_json`] completing the `REV-PHYS-16` open-oracle codec API.
 pub fn model_to_pyhf(model: &Model) -> Result<String, String> {
     export_pyhf_json(model)
+}
+
+/// Typed variant of [`model_to_pyhf`] returning [`EngineError::Unsupported`] for unsupported
+/// Combine constructs (`REV-41`).
+pub fn model_to_pyhf_typed(model: &Model) -> EngineResult<String> {
+    export_pyhf_json_with_warnings_typed(model).map(|e| e.json)
 }
 
 /// Export a Combine [`Datacard`] (counting or multi-bin shapes with `lnN`, `lnU`, `shape*`,

@@ -1,7 +1,7 @@
 //! Typed intermediate representation ([`RooWorkspaceGraph`]) and extractor for decoded
 //! binary ROOT 6 / CMS Combine `RooWorkspace` object graphs.
 //!
-//! Translates the raw [`streamer::Object`] graph produced by [`streamer::Reader`] (plus any
+//! Translates the raw [`super::streamer::Object`] graph produced by [`super::streamer::Reader`] (plus any
 //! companion out-of-line `TTree` keys for `RooTreeDataStore` datasets) into clean, self-contained,
 //! strongly typed Rust structures ready for Stage 3B compilation into parametric likelihoods,
 //! discrete-profiling `MultiPdf` envelopes, and binned models.
@@ -980,11 +980,22 @@ impl RooWorkspaceGraph {
     }
 }
 
+/// Extract a [`RooWorkspaceGraph`] from a decoded top-level `RooWorkspace` object without a
+/// backing `RootFile` (internal test helper; avoids exposing `hep_root` types publicly).
+#[doc(hidden)]
+pub fn extract_workspace_objects(
+    r: &Reader,
+    ws: &Object,
+    dir: &str,
+) -> DecodeResult<RooWorkspaceGraph> {
+    extract_workspace::<hep_root::source::LocalFile>(r, ws, None, dir)
+}
+
 /// Extract a [`RooWorkspaceGraph`] from a decoded top-level `RooWorkspace` object.
 ///
 /// `file` and `dir` are used only when a `RooDataSet` uses an out-of-line `RooTreeDataStore`
 /// stored as a sibling `TTree` key in the same ROOT directory.
-pub fn extract_workspace<S: ByteSource>(
+pub(crate) fn extract_workspace<S: ByteSource>(
     r: &Reader,
     ws: &Object,
     file: Option<&RootFile<S>>,

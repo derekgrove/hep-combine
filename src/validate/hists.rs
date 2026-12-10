@@ -118,14 +118,14 @@ pub struct H {
     pub entries: f64,
     /// `GetBinErrorOption()`: the errors the histogram is set to give (`kNormal`, or Poisson intervals). It stays
     /// with the histogram through `Clone`, `Scale` and `Copy`.
-    pub error_option: BinErrorOption,
+    pub(crate) error_option: BinErrorOption,
     /// For 2D histograms (`TH2*`), the `(nx, ny)` bin counts; `None` for 1D histograms.
     pub dims_2d: Option<(usize, usize)>,
 }
 
 impl H {
     /// The one-dimensional histogram of class `class` as read from a file.
-    pub fn from_root(class: Class, h: &hep_root::Histogram1D) -> H {
+    pub(crate) fn from_root(class: Class, h: &hep_root::Histogram1D) -> H {
         H {
             class,
             cells: h.contents.clone(),
@@ -138,7 +138,7 @@ impl H {
 
     /// The two-dimensional histogram of class `class` as read from a file, flattened in Combine's deterministic
     /// `FastHisto2D` / `FastVerticalInterpHistPdf2D2` order (`ix` in `0..nx`, `iy` in `0..ny`).
-    pub fn from_root_2d(class: Class, h: &hep_root::Histogram2D) -> H {
+    pub(crate) fn from_root_2d(class: Class, h: &hep_root::Histogram2D) -> H {
         let (nx, ny) = (h.x_axis.bins, h.y_axis.bins);
         let mut cells = Vec::with_capacity(nx * ny + 2);
         cells.push(0.0);
@@ -316,7 +316,7 @@ struct Opened {
 /// file's streamer infos describe, so that what `RooWorkspace::function` and `dynamic_cast` would accept can be told.
 #[derive(Debug)]
 pub struct Ws {
-    pub w: Workspace,
+    pub(crate) w: Workspace,
     bases: HashMap<String, Vec<String>>,
 }
 
@@ -342,12 +342,12 @@ impl Ws {
     }
 
     /// `RooWorkspace::data(name)`: a dataset of the workspace (not an embedded one).
-    pub fn data(&self, name: &str) -> Option<&Dataset> {
+    pub(crate) fn data(&self, name: &str) -> Option<&Dataset> {
         self.w.datasets.iter().find(|d| d.name == name)
     }
 
     /// `RooWorkspace::arg(name)`: a node the workspace owns (a pdf, a function, a variable, a category).
-    pub fn arg(&self, name: &str) -> Option<&Node> {
+    pub(crate) fn arg(&self, name: &str) -> Option<&Node> {
         self.w.nodes.iter().find(|n| n.name == name)
     }
 }

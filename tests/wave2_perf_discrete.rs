@@ -436,15 +436,7 @@ fn par18_bias_study_fit_fixed_reuses_envelope_evals_with_identical_output() {
     }
     let model = DiscreteModel::new(base, slots).unwrap();
 
-    let make_cfg = |strategy: EnvelopeStrategy, fit_fixed_combos: bool| BiasStudyConfig {
-        truth_combos: vec![vec![0, 0]],
-        fit_fixed_combos,
-        injected_signals: vec![1.0],
-        n_toys: 6,
-        seed: 777,
-        strategy,
-        pull_threshold: 0.14,
-    };
+    let make_cfg = |strategy: EnvelopeStrategy, fit_fixed_combos: bool| BiasStudyConfig::default().with_truth_combos(vec![vec![0, 0]]).with_fit_fixed_combos(fit_fixed_combos).with_injected_signals(vec![1.0]).with_n_toys(6).with_seed(777).with_strategy(strategy).with_pull_threshold(0.14);
 
     let res_exh = run_bias_study(&model, &make_cfg(EnvelopeStrategy::Exhaustive, true), &quiet)
         .unwrap();

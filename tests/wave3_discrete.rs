@@ -349,10 +349,7 @@ fn oracle_hgg_multipdf_matches_live_combine() {
 
     let sig_uncapped = envelope_significance(
         &model,
-        &SignificanceOptions {
-            uncapped: true,
-            ..SignificanceOptions::default()
-        },
+        &SignificanceOptions::default().with_uncapped(true),
         EnvelopeStrategy::Exhaustive,
         &hep_combine::quiet,
     )
@@ -361,11 +358,7 @@ fn oracle_hgg_multipdf_matches_live_combine() {
 
     let sig_exp = envelope_significance(
         &model,
-        &SignificanceOptions {
-            expected: true,
-            expect_signal: 1.0,
-            ..SignificanceOptions::default()
-        },
+        &SignificanceOptions::default().with_expected(true).with_expect_signal(1.0),
         EnvelopeStrategy::Exhaustive,
         &hep_combine::quiet,
     )
@@ -395,11 +388,7 @@ fn oracle_hgg_multipdf_matches_live_combine() {
     // Verify qtilde=0, Pmu (both fixed native REV-STAT-03 and legacy Combine parity), and blind modes.
     let lim_q0 = envelope_limits(
         &model,
-        &LimitsOptions {
-            qtilde: false,
-            rule: LimitRule::Pmu,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_qtilde(false).with_rule(LimitRule::Pmu),
         EnvelopeStrategy::Exhaustive,
         &hep_combine::quiet,
     )
@@ -415,12 +404,7 @@ fn oracle_hgg_multipdf_matches_live_combine() {
 
     let lim_q0_legacy = envelope_limits(
         &model,
-        &LimitsOptions {
-            qtilde: false,
-            rule: LimitRule::Pmu,
-            legacy_pmu_compat: true,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_qtilde(false).with_rule(LimitRule::Pmu).with_legacy_pmu_compat(true),
         EnvelopeStrategy::Exhaustive,
         &hep_combine::quiet,
     )
@@ -429,10 +413,7 @@ fn oracle_hgg_multipdf_matches_live_combine() {
 
     let lim_blind = envelope_limits(
         &model,
-        &LimitsOptions {
-            blind: true,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_blind(true),
         EnvelopeStrategy::Exhaustive,
         &hep_combine::quiet,
     )
@@ -821,15 +802,7 @@ fn build_bias_study_model() -> DiscreteModel {
 #[test]
 fn bias_study_closure_and_publication_plots() {
     let model = build_bias_study_model();
-    let cfg = BiasStudyConfig {
-        truth_combos: Vec::new(), // all 2 truth PDFs -> full 2 x 2 + envelope matrix
-        fit_fixed_combos: true,
-        injected_signals: vec![0.0, 1.0],
-        n_toys: 50,
-        seed: 42,
-        strategy: EnvelopeStrategy::Exhaustive,
-        pull_threshold: 0.14,
-    };
+    let cfg = BiasStudyConfig::default().with_truth_combos(Vec::new()).with_fit_fixed_combos(true).with_injected_signals(vec![0.0, 1.0]).with_n_toys(50).with_seed(42).with_strategy(EnvelopeStrategy::Exhaustive).with_pull_threshold(0.14);
 
     let study = run_bias_study(&model, &cfg, &hep_combine::quiet).unwrap();
     // 2 truths * 2 mu_inj * (1 envelope + 2 fixed fits) = 12 cells.
@@ -983,15 +956,7 @@ fn bias_study_closure_and_publication_plots() {
         }
 
         // Bias study Pull Histogram mode (1 truth x envelope with unit-Gaussian overlay).
-        let single_cfg = BiasStudyConfig {
-            truth_combos: vec![vec![0]],
-            fit_fixed_combos: false,
-            injected_signals: vec![1.0],
-            n_toys: 30,
-            seed: 99,
-            strategy: EnvelopeStrategy::Exhaustive,
-            pull_threshold: 0.14,
-        };
+        let single_cfg = BiasStudyConfig::default().with_truth_combos(vec![vec![0]]).with_fit_fixed_combos(false).with_injected_signals(vec![1.0]).with_n_toys(30).with_seed(99).with_strategy(EnvelopeStrategy::Exhaustive).with_pull_threshold(0.14);
         let single_study = run_bias_study(&model, &single_cfg, &hep_combine::quiet).unwrap();
         assert_eq!(single_study.cells.len(), 1);
         let hist_opts = BiasPlotOptions {
@@ -1041,10 +1006,7 @@ fn validation_and_error_handling() {
 
     assert!(run_bias_study(
         &model,
-        &BiasStudyConfig {
-            n_toys: 0,
-            ..BiasStudyConfig::default()
-        },
+        &BiasStudyConfig::default().with_n_toys(0),
         &hep_combine::quiet
     )
     .is_err());

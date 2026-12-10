@@ -1276,13 +1276,7 @@ fn rev_stat_03_discrete_envelope_limits_pmu_and_injected_signal() {
     //    exp-2 has s_q = -0.31511 <= 0 -> exact 0.0 (never squared into > 0!), monotonic bands.
     let lim_95 = envelope_limits(
         &model,
-        &LimitsOptions {
-            cl: 0.95,
-            qtilde: true,
-            rule: LimitRule::Pmu,
-            blind: true,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_cl(0.95).with_qtilde(true).with_rule(LimitRule::Pmu).with_blind(true),
         EnvelopeStrategy::Exhaustive,
         &hep_combine::quiet,
     )
@@ -1298,13 +1292,7 @@ fn rev_stat_03_discrete_envelope_limits_pmu_and_injected_signal() {
     //    previously inverted (exp-2 > exp-1)! Now exp-2 == 0.0 < exp-1 < exp0 < exp+1 < exp+2.
     let lim_90 = envelope_limits(
         &model,
-        &LimitsOptions {
-            cl: 0.90,
-            qtilde: true,
-            rule: LimitRule::Pmu,
-            blind: true,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_cl(0.90).with_qtilde(true).with_rule(LimitRule::Pmu).with_blind(true),
         EnvelopeStrategy::Exhaustive,
         &hep_combine::quiet,
     )
@@ -1320,14 +1308,7 @@ fn rev_stat_03_discrete_envelope_limits_pmu_and_injected_signal() {
     // 3. legacy_pmu_compat = true preserves Combine's legacy squared branch (> 0 for exp-2).
     let lim_95_legacy = envelope_limits(
         &model,
-        &LimitsOptions {
-            cl: 0.95,
-            qtilde: true,
-            rule: LimitRule::Pmu,
-            blind: true,
-            legacy_pmu_compat: true,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_cl(0.95).with_qtilde(true).with_rule(LimitRule::Pmu).with_blind(true).with_legacy_pmu_compat(true),
         EnvelopeStrategy::Exhaustive,
         &hep_combine::quiet,
     )
@@ -1354,14 +1335,7 @@ fn rev_stat_03_discrete_envelope_limits_pmu_and_injected_signal() {
     let mu_small = 0.05;
     let lim_inj_sat = envelope_limits(
         &model,
-        &LimitsOptions {
-            cl: 0.90,
-            qtilde: true,
-            rule: LimitRule::Pmu,
-            blind: true,
-            signal_for_expected: mu_small,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_cl(0.90).with_qtilde(true).with_rule(LimitRule::Pmu).with_blind(true).with_signal_for_expected(mu_small),
         EnvelopeStrategy::Exhaustive,
         &hep_combine::quiet,
     )
@@ -1384,14 +1358,7 @@ fn rev_stat_03_discrete_envelope_limits_pmu_and_injected_signal() {
     let mu_big = 2.0;
     let lim_inj_left = envelope_limits(
         &model,
-        &LimitsOptions {
-            cl: 0.95,
-            qtilde: true,
-            rule: LimitRule::Pmu,
-            blind: true,
-            signal_for_expected: mu_big,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_cl(0.95).with_qtilde(true).with_rule(LimitRule::Pmu).with_blind(true).with_signal_for_expected(mu_big),
         EnvelopeStrategy::Exhaustive,
         &hep_combine::quiet,
     )
@@ -1411,14 +1378,7 @@ fn rev_stat_03_discrete_envelope_limits_pmu_and_injected_signal() {
     //    must search strictly left of best_r (never fall through to > mu0)!
     let lim_inj_q0 = envelope_limits(
         &model,
-        &LimitsOptions {
-            cl: 0.90,
-            qtilde: false,
-            rule: LimitRule::Pmu,
-            blind: true,
-            signal_for_expected: mu_small,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_cl(0.90).with_qtilde(false).with_rule(LimitRule::Pmu).with_blind(true).with_signal_for_expected(mu_small),
         EnvelopeStrategy::Exhaustive,
         &hep_combine::quiet,
     )

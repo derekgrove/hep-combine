@@ -257,20 +257,20 @@ impl DeclarativeModel {
                 }
             }
             if let Some((scale, expr_text)) = matched {
-                model.cell_yield_scale[i] = scale;
+                model.structure_mut().cell_yield_scale[i] = scale;
                 notes.push(format!("{ch_name}/{proc_name} -> {expr_text}"));
             } else if !self.scales.is_empty() {
                 match unmapped_mode {
-                    "1" => model.cell_yield_scale[i] = YieldScale::One,
+                    "1" => model.structure_mut().cell_yield_scale[i] = YieldScale::One,
                     "0" => {
                         if model.is_signal[i] {
                             let zs = zero_scale.ok_or_else(|| {
                                 "declarative model: internal error resolving zero yield scale"
                                     .to_string()
                             })?;
-                            model.cell_yield_scale[i] = zs;
+                            model.structure_mut().cell_yield_scale[i] = zs;
                         } else {
-                            model.cell_yield_scale[i] = YieldScale::One;
+                            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
                         }
                     }
                     "keep" => {}

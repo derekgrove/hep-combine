@@ -5,13 +5,13 @@
 //! named `combine`. A flag it does not know stops the run: silently ignoring one could change the answer.
 //!
 //! Submodule layout (`REV-ARCH-09`):
-//! - [`options`]: Boost-compatible option parser, typed selector error mapping, snapshot & card loading.
-//! - [`limits`]: Unified `AsymptoticLimits` & `Significance` handlers over [`crate::likelihood::ProfileableLikelihood`].
-//! - [`multidim`]: `MultiDimFit` handlers across binned, parametric, and discrete models.
-//! - [`diagnostics`]: `FitDiagnostics`, pre/post-fit shapes, masked-channel tagging, and `tree_fit_s`/`tree_fit_b` trees.
-//! - [`toys_gof`]: `HybridNew`, `FeldmanCousins`, `GenerateOnly`, and `GoodnessOfFit` (`saturated`, `KS`, `AD`).
-//! - [`wave4`]: `BayesianSimple`, `BayesianToyMC`, `MarkovChainMC`, `ChannelCompatibilityCheck`, `--X-rtd`, and workspace dispatch.
-//! - [`root_out`]: ROOT `limit` / `fitDiagnostics` writers and filename formatting.
+//! - `options`: Boost-compatible option parser, typed selector error mapping, snapshot & card loading.
+//! - `limits`: Unified `AsymptoticLimits` & `Significance` handlers over [`crate::likelihood::ProfileableLikelihood`].
+//! - `multidim`: `MultiDimFit` handlers across binned, parametric, and discrete models.
+//! - `diagnostics`: `FitDiagnostics`, pre/post-fit shapes, masked-channel tagging, and `tree_fit_s`/`tree_fit_b` trees.
+//! - `toys_gof`: `HybridNew`, `FeldmanCousins`, `GenerateOnly`, and `GoodnessOfFit` (`saturated`, `KS`, `AD`).
+//! - `wave4`: `BayesianSimple`, `BayesianToyMC`, `MarkovChainMC`, `ChannelCompatibilityCheck`, `--X-rtd`, and workspace dispatch.
+//! - `root_out`: ROOT `limit` / `fitDiagnostics` writers and filename formatting.
 
 mod diagnostics;
 mod limits;
@@ -398,14 +398,14 @@ fn check_profile_best_fit(
     let poi_idx = model.primary_poi();
     let (lo, hi) = model.bounds[poi_idx];
     let (mut best, mut best_logs) = fit_capturing_warnings(model, &[], None)?;
-    let start0 = model.with_value(&model.initial, &model.poi, 0.0_f64.clamp(lo, hi));
+    let start0 = model.with_value(&model.initial, &model.poi, 0.0_f64.clamp(lo, hi))?;
     let (alt0, alt0_logs) = fit_capturing_warnings(model, &[], Some(&start0))?;
     if alt0.nll.is_finite() && (!best.nll.is_finite() || alt0.nll < best.nll) {
         best = alt0;
         best_logs = alt0_logs;
     }
     if let Some(hr) = hint_r {
-        let start_h = model.with_value(&model.initial, &model.poi, hr.clamp(lo, hi));
+        let start_h = model.with_value(&model.initial, &model.poi, hr.clamp(lo, hi))?;
         let (alt_h, alt_h_logs) = fit_capturing_warnings(model, &[], Some(&start_h))?;
         if alt_h.nll.is_finite() && (!best.nll.is_finite() || alt_h.nll < best.nll) {
             best = alt_h;
@@ -605,7 +605,7 @@ fn r_interval_with_opts(
     rise: f64,
     o: &Options,
 ) -> Result<(f64, f64), String> {
-    let mut p = stats::Profile::new(model);
+    let mut p = stats::Profile::new(model)?;
     let best = p.best_r;
     let below = |x: f64| (r_hat - x).max(0.0);
     let above = |x: f64| (x - r_hat).max(0.0);
@@ -815,7 +815,7 @@ fn dataset(model: &Model, o: &Options) -> Result<Model, String> {
         -1 => {
             let r = generated_signal(model, o);
             if !o.toys_frequentist || o.bypass_frequentist_fit {
-                let at = model.with_value(&model.initial, &model.poi, r);
+                let at = model.with_value(&model.initial, &model.poi, r)?;
                 // --toysFrequentist without its fit: the global observables still move to the nuisances' values,
                 // which are the card's (a gmN parameter starts at N + 1, and its observable goes there from N)
                 let gobs = o.toys_frequentist.then(|| {

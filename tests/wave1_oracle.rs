@@ -360,12 +360,12 @@ exp group = lumi jes
     assert!(model.names.contains(&"sp2".to_string()));
     assert!(!model.names.contains(&"to_drop".to_string()));
     assert!(!model.names.contains(&"to_split".to_string()));
-    let freeze_idx = model.index("to_freeze");
+    let freeze_idx = model.index("to_freeze").unwrap();
     assert!(
         model.constant.contains(&freeze_idx),
         "nuisance edit freeze must freeze to_freeze"
     );
-    let chpdf_idx = model.index("to_chpdf");
+    let chpdf_idx = model.index("to_chpdf").unwrap();
     assert!(
         model.is_flat(chpdf_idx),
         "nuisance edit changepdf must convert to_chpdf to lnU"
@@ -394,7 +394,7 @@ exp group = lumi jes
         ("added_sys", -0.0051638690),
         ("to_freeze", 0.0),
     ] {
-        let actual = fit_s.point[model.index(name)];
+        let actual = fit_s.point[model.index(name).unwrap()];
         assert_close(actual, expected, 1.5e-3, 1.5e-3, &format!("S1 fit_s {name}"));
     }
     assert_close(r_lo_err, 0.5046359455, 1e-3, 1e-3, "S1 rLoErr");
@@ -465,9 +465,9 @@ ch1 autoMCStats 0 0 1
     let fit_s = fit(&model, &[], None, &quiet).unwrap();
     let fit_b = fit(&model, &[("r".into(), 0.0)], None, &quiet).unwrap();
     let (r_lo_err, r_hi_err) = profile_poi_interval(&model, &fit_s, 0.5).unwrap();
-    assert_close(fit_s.point[model.index("r")], 1.4361269475, 2e-4, 2e-4, "S2A r");
-    assert_close(fit_s.point[model.index("jes")], -0.2585203427, 2e-4, 2e-4, "S2A jes");
-    assert_close(fit_s.point[model.index("lumi")], 0.0856466751, 2e-4, 2e-4, "S2A lumi");
+    assert_close(fit_s.point[model.index("r").unwrap()], 1.4361269475, 2e-4, 2e-4, "S2A r");
+    assert_close(fit_s.point[model.index("jes").unwrap()], -0.2585203427, 2e-4, 2e-4, "S2A jes");
+    assert_close(fit_s.point[model.index("lumi").unwrap()], 0.0856466751, 2e-4, 2e-4, "S2A lumi");
     assert_close(r_lo_err, 0.5231544318, 5e-4, 5e-4, "S2A rLoErr");
     assert_close(r_hi_err, 0.5641716617, 5e-4, 5e-4, "S2A rHiErr");
     assert_close(fit_s.nll - fit_b.nll, -4.4655581687, 1e-4, 1e-4, "S2A nll_nll0");
@@ -602,9 +602,9 @@ ch2d autoMCStats 0 0 1
 
     let fit_s = fit(&model, &[], None, &quiet).unwrap();
     let fit_b = fit(&model, &[("r".into(), 0.0)], None, &quiet).unwrap();
-    let r_hat = fit_s.point[model.index("r")];
-    let sh_hat = fit_s.point[model.index("sh")];
-    let lumi_hat = fit_s.point[model.index("lumi")];
+    let r_hat = fit_s.point[model.index("r").unwrap()];
+    let sh_hat = fit_s.point[model.index("sh").unwrap()];
+    let lumi_hat = fit_s.point[model.index("lumi").unwrap()];
     let nll_nll0 = fit_s.nll - fit_b.nll;
     assert_close(r_hat, 1.2802336243, 5e-4, 5e-4, "S2B 2D+BB r");
     assert_close(sh_hat, -0.1731650308, 5e-4, 5e-4, "S2B 2D+BB sh");
@@ -708,14 +708,14 @@ lumi         lnN    1.04   1.04
     let fit_nm_s = fit(&model_nm, &[], None, &quiet).unwrap();
     let fit_nm_b = fit(&model_nm, &[("r".into(), 0.0)], None, &quiet).unwrap();
     assert_close(
-        fit_nm_s.point[model_nm.index("r")],
+        fit_nm_s.point[model_nm.index("r").unwrap()],
         1.2239471104,
         2e-4,
         2e-4,
         "S2B 2D nomorph r",
     );
     assert_close(
-        fit_nm_s.point[model_nm.index("lumi")],
+        fit_nm_s.point[model_nm.index("lumi").unwrap()],
         0.1351414702,
         2e-4,
         2e-4,
@@ -732,7 +732,7 @@ lumi         lnN    1.04   1.04
     // 2C: Exact Schur-complement freeze identity vs (H_AA)^{-1} AND nonlinear refitting
     let cov_full = full_covariance(&model, &fit_s);
     let h_full = cov_full.clone().try_inverse().unwrap();
-    let idx_sh = model.index("sh");
+    let idx_sh = model.index("sh").unwrap();
     let cond_cov = schur_complement(&cov_full, &[idx_sh]).unwrap();
     let a_idx: Vec<usize> = (0..model.names.len()).filter(|&k| k != idx_sh).collect();
     let h_aa = DMatrix::from_fn(a_idx.len(), a_idx.len(), |r, c| h_full[(a_idx[r], a_idx[c])]);
@@ -771,8 +771,8 @@ lumi         lnN    1.04   1.04
             .unwrap();
     let fit_shifted = fit(&model, &[("sh".into(), 0.5)], Some(&fit_s.point), &quiet).unwrap();
     assert_close(
-        shifted_pt[model.index("r")],
-        fit_shifted.point[model.index("r")],
+        shifted_pt[model.index("r").unwrap()],
+        fit_shifted.point[model.index("r").unwrap()],
         0.04,
         0.04,
         "Schur shifted r vs nonlinear refit (sh=0.5)",
@@ -909,7 +909,7 @@ exp group = lumi jes
     )
     .unwrap();
     let fit_comp = fit(&m_comp, &[], None, &quiet).unwrap();
-    let c_best = fit_comp.point[m_comp.index("r")];
+    let c_best = fit_comp.point[m_comp.index("r").unwrap()];
     let (c_lo_err, c_hi_err) = profile_poi_interval(&m_comp, &fit_comp, 0.5).unwrap();
     assert_close(c_best, 1.12806726, 1e-3, 1e-3, "S3 ^theory r");
     assert_close(c_best - c_lo_err, 0.76559359, 1e-3, 1e-3, "S3 ^theory lo");
@@ -927,7 +927,7 @@ exp group = lumi jes
     )
     .unwrap();
     let fit_bb0 = fit(&m_bb0, &[], None, &quiet).unwrap();
-    let b0_best = fit_bb0.point[m_bb0.index("r")];
+    let b0_best = fit_bb0.point[m_bb0.index("r").unwrap()];
     let (b0_lo_err, b0_hi_err) = profile_poi_interval(&m_bb0, &fit_bb0, 0.5).unwrap();
     assert_close(b0_best, 1.11439216, 1e-3, 1e-3, "S3 bb_freeze0 r");
     assert_close(b0_best - b0_lo_err, 0.68111730, 1e-3, 1e-3, "S3 bb_freeze0 lo");
@@ -945,7 +945,7 @@ exp group = lumi jes
     .unwrap();
     assert_eq!(applied_rgx.frozen_bb_bins, vec![0, 1]);
     let fit_rgx = fit(&m_bbrgx, &[], None, &quiet).unwrap();
-    let rgx_best = fit_rgx.point[m_bbrgx.index("r")];
+    let rgx_best = fit_rgx.point[m_bbrgx.index("r").unwrap()];
     let (rgx_lo_err, rgx_hi_err) = profile_poi_interval(&m_bbrgx, &fit_rgx, 0.5).unwrap();
     assert_close(rgx_best, 1.12788284, 1e-3, 1e-3, "S3 bb_rgx r");
     assert_close(rgx_best - rgx_lo_err, 0.69668466, 1e-3, 1e-3, "S3 bb_rgx lo");
@@ -976,7 +976,7 @@ exp group = lumi jes
     )
     .unwrap();
     assert_close(
-        m_v10.initial[m_v10.index("bkg_norm")],
+        m_v10.initial[m_v10.index("bkg_norm").unwrap()],
         5.0,
         1e-12,
         0.0,
@@ -1027,18 +1027,18 @@ reg2         constr @0-1.0-0.5*@1 {r,nu1} 0.60
     assert_eq!(m_constr.formula_constraints.len(), 2);
     let fit_s = fit(&m_constr, &[], None, &quiet).unwrap();
     let fit_b = fit(&m_constr, &[("r".into(), 0.0)], None, &quiet).unwrap();
-    let r_hat = fit_s.point[m_constr.index("r")];
+    let r_hat = fit_s.point[m_constr.index("r").unwrap()];
     let (r_lo_err, r_hi_err) = profile_poi_interval(&m_constr, &fit_s, 0.5).unwrap();
     assert_close(r_hat, 1.3883040797, 2e-4, 2e-4, "S4A constr r");
     assert_close(r_hat - r_lo_err, 0.9406229258, 5e-4, 5e-4, "S4A constr r_lo");
     assert_close(r_hat + r_hi_err, 1.8347077370, 5e-4, 5e-4, "S4A constr r_hi");
-    assert_close(fit_s.point[m_constr.index("nu0")], -0.0802435324, 2e-4, 2e-4, "S4A constr nu0");
-    assert_close(fit_s.point[m_constr.index("nu1")], -0.0180935411, 2e-4, 2e-4, "S4A constr nu1");
-    assert_close(fit_s.point[m_constr.index("nu2")], 0.2982844510, 2e-4, 2e-4, "S4A constr nu2");
+    assert_close(fit_s.point[m_constr.index("nu0").unwrap()], -0.0802435324, 2e-4, 2e-4, "S4A constr nu0");
+    assert_close(fit_s.point[m_constr.index("nu1").unwrap()], -0.0180935411, 2e-4, 2e-4, "S4A constr nu1");
+    assert_close(fit_s.point[m_constr.index("nu2").unwrap()], 0.2982844510, 2e-4, 2e-4, "S4A constr nu2");
     assert_close(fit_s.nll - fit_b.nll, -4.7701606548, 1e-4, 1e-4, "S4A constr nll_nll0");
-    assert_close(fit_b.point[m_constr.index("nu0")], 0.3733846171, 2e-4, 2e-4, "S4A constr fit_b nu0");
-    assert_close(fit_b.point[m_constr.index("nu1")], 0.4315586985, 2e-4, 2e-4, "S4A constr fit_b nu1");
-    assert_close(fit_b.point[m_constr.index("nu2")], 0.9120168321, 2e-4, 2e-4, "S4A constr fit_b nu2");
+    assert_close(fit_b.point[m_constr.index("nu0").unwrap()], 0.3733846171, 2e-4, 2e-4, "S4A constr fit_b nu0");
+    assert_close(fit_b.point[m_constr.index("nu1").unwrap()], 0.4315586985, 2e-4, 2e-4, "S4A constr fit_b nu1");
+    assert_close(fit_b.point[m_constr.index("nu2").unwrap()], 0.9120168321, 2e-4, 2e-4, "S4A constr fit_b nu2");
 
     // --- 4B: hist-mode=1 (normalized + AsymPow) vs hist-mode=2 (unnormalized linear morphing) ---
     let edges = [0.0, 100.0, 200.0, 300.0];
@@ -1105,10 +1105,10 @@ ch1 autoMCStats 0 0 {hm}
         let (_, m, _) = build_model_from_card_path(&p);
         let fs = fit(&m, &[], None, &quiet).unwrap();
         let fb = fit(&m, &[("r".into(), 0.0)], None, &quiet).unwrap();
-        let r_v = fs.point[m.index("r")];
+        let r_v = fs.point[m.index("r").unwrap()];
         let (lo_err, hi_err) = profile_poi_interval(&m, &fs, 0.5).unwrap();
-        let big_v = fs.point[m.index("big")];
-        let b_big = fb.point[m.index("big")];
+        let big_v = fs.point[m.index("big").unwrap()];
+        let b_big = fb.point[m.index("big").unwrap()];
         let dnll = fs.nll - fb.nll;
         assert_close(r_v, exp_r, 5e-4, 5e-4, &format!("S4B hm={hm} r"));
         assert_close(big_v, exp_big, 5e-4, 5e-4, &format!("S4B hm={hm} big"));
@@ -1460,10 +1460,10 @@ nuisance edit rename bkg ch1 jes jes_bkg
     let (_, m, _) = build_model_from_card_path(&p_ren);
     let fs = fit(&m, &[], None, &quiet).unwrap();
     // Live Combine v10.3.1 FitDiagnostics reference:
-    assert_close(fs.point[m.index("r")], 1.4003869911, 5e-4, 5e-4, "shape_rename r");
-    assert_close(fs.point[m.index("jes")], -0.1084116460, 5e-4, 5e-4, "shape_rename jes");
-    assert_close(fs.point[m.index("jes_bkg")], -0.2026116775, 5e-4, 5e-4, "shape_rename jes_bkg");
-    assert_close(fs.point[m.index("lumi")], 0.1038960463, 5e-4, 5e-4, "shape_rename lumi");
+    assert_close(fs.point[m.index("r").unwrap()], 1.4003869911, 5e-4, 5e-4, "shape_rename r");
+    assert_close(fs.point[m.index("jes").unwrap()], -0.1084116460, 5e-4, 5e-4, "shape_rename jes");
+    assert_close(fs.point[m.index("jes_bkg").unwrap()], -0.2026116775, 5e-4, 5e-4, "shape_rename jes_bkg");
+    assert_close(fs.point[m.index("lumi").unwrap()], 0.1038960463, 5e-4, 5e-4, "shape_rename lumi");
 }
 
 /// Blocked on Stage 1A Bug #1B (`src/shapes.rs:531-533`):
@@ -1498,9 +1498,9 @@ nuisance edit flip bkg ch1 jes
     let fs = fit(&m, &[], None, &quiet).unwrap();
     let fb = fit(&m, &[("r".into(), 0.0)], None, &quiet).unwrap();
     // Live Combine v10.3.1 reference (with bkg_jesUp/bkg_jesDown swapped):
-    assert_close(fs.point[m.index("r")], 1.3458235973, 5e-4, 5e-4, "flipped_shapes r");
-    assert_close(fs.point[m.index("jes")], 0.1201682244, 5e-4, 5e-4, "flipped_shapes jes");
-    assert_close(fs.point[m.index("lumi")], 0.1316670825, 5e-4, 5e-4, "flipped_shapes lumi");
+    assert_close(fs.point[m.index("r").unwrap()], 1.3458235973, 5e-4, 5e-4, "flipped_shapes r");
+    assert_close(fs.point[m.index("jes").unwrap()], 0.1201682244, 5e-4, 5e-4, "flipped_shapes jes");
+    assert_close(fs.point[m.index("lumi").unwrap()], 0.1316670825, 5e-4, 5e-4, "flipped_shapes lumi");
     assert_close(fs.nll - fb.nll, -4.4199581759, 2e-4, 2e-4, "flipped_shapes nll_nll0");
 }
 
@@ -1533,8 +1533,8 @@ jes shape? 1.0 1.0 - 0.85/1.2
     let (_, m, _) = build_model_from_card_path(&p_asym);
     let fs = fit(&m, &[], None, &quiet).unwrap();
     // Live Combine v10.3.1 FitDiagnostics reference:
-    assert_close(fs.point[m.index("r")], 1.2060512127, 5e-4, 5e-4, "shape? asym r");
-    assert_close(fs.point[m.index("jes")], 0.7379480073, 5e-4, 5e-4, "shape? asym jes");
+    assert_close(fs.point[m.index("r").unwrap()], 1.2060512127, 5e-4, 5e-4, "shape? asym r");
+    assert_close(fs.point[m.index("jes").unwrap()], 0.7379480073, 5e-4, 5e-4, "shape? asym jes");
 }
 
 /// Blocked on Stage 1A Bug #3 (`src/model.rs:878`):
@@ -1570,9 +1570,9 @@ reg2 constr r-1.0-0.5*nu1 0.60
     let fs = fit(&m, &[], None, &quiet).unwrap();
     let fb = fit(&m, &[("r".into(), 0.0)], None, &quiet).unwrap();
     // Identical to positional syntax in Combine v10.3.1:
-    assert_close(fs.point[m.index("r")], 1.3883040797, 2e-4, 2e-4, "constr named r");
-    assert_close(fs.point[m.index("nu0")], -0.0802435324, 2e-4, 2e-4, "constr named nu0");
-    assert_close(fs.point[m.index("nu1")], -0.0180935411, 2e-4, 2e-4, "constr named nu1");
-    assert_close(fs.point[m.index("nu2")], 0.2982844510, 2e-4, 2e-4, "constr named nu2");
+    assert_close(fs.point[m.index("r").unwrap()], 1.3883040797, 2e-4, 2e-4, "constr named r");
+    assert_close(fs.point[m.index("nu0").unwrap()], -0.0802435324, 2e-4, 2e-4, "constr named nu0");
+    assert_close(fs.point[m.index("nu1").unwrap()], -0.0180935411, 2e-4, 2e-4, "constr named nu1");
+    assert_close(fs.point[m.index("nu2").unwrap()], 0.2982844510, 2e-4, 2e-4, "constr named nu2");
     assert_close(fs.nll - fb.nll, -4.7701606548, 1e-4, 1e-4, "constr named nll_nll0");
 }

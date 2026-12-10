@@ -712,7 +712,7 @@ fn prepare_parametric_cells(model: &mut Model, cells: &[usize]) {
 
     // Pass 1: apply ALL placeholder bin fixes across touched templates BEFORE computing any rates.
     let mut old_density_sums: Vec<Option<f64>> = Vec::with_capacity(model.templates.len());
-    for t in &mut model.templates {
+    for t in &mut model.structure_mut().templates {
         let orig_sum = if t.mode == TemplateMode::Density {
             Some(t.h0.iter().sum::<f64>())
         } else {
@@ -779,12 +779,13 @@ fn prepare_parametric_cells(model: &mut Model, cells: &[usize]) {
                 break;
             }
         }
-        model.rate[cell] = if shape_nominal > 0.0 {
+        let st = model.structure_mut();
+        st.rate[cell] = if shape_nominal > 0.0 {
             1.0 / shape_nominal
         } else {
             1.0
         };
-        model.rel_err[cell] = 0.0;
+        st.rel_err[cell] = 0.0;
     }
 
     // Pass 3: drop and freeze stale per-process `cell_stats` attached to converted cells, and
@@ -805,7 +806,10 @@ fn prepare_parametric_cells(model: &mut Model, cells: &[usize]) {
         }
     }
     if !dropped_stat_params.is_empty() {
-        model.cell_stats.retain(|s| !cell_set.contains(&s.cell));
+        model
+            .structure_mut()
+            .cell_stats
+            .retain(|s| !cell_set.contains(&s.cell));
         model
             .constraints
             .retain(|c| !dropped_stat_params.contains(&c.index));
@@ -1001,7 +1005,7 @@ pub fn apply_transfer_factors(
             spec.max_yield_factor,
         );
         let (p_idx, _) = ensure_parameter(model, &pname, init, bounds, false, true)?;
-        model.cell_yield_scale[cell_idx] = YieldScale::Param(p_idx);
+        model.structure_mut().cell_yield_scale[cell_idx] = YieldScale::Param(p_idx);
         bin_params.push(pname);
     }
 
@@ -1023,7 +1027,7 @@ pub fn apply_transfer_factors(
                 expr,
                 args,
             )?;
-            model.cell_yield_scale[cell_idx] = scale;
+            model.structure_mut().cell_yield_scale[cell_idx] = scale;
             linked_cells += 1;
         }
     }
@@ -1155,7 +1159,7 @@ pub fn apply_abcd(model: &mut Model, spec: &AbcdSpec) -> Result<TransferSummary,
             );
             let (p_idx, _) = ensure_parameter(model, pname, init, bounds, false, true)?;
             parametric_cells.push(c_idx);
-            model.cell_yield_scale[c_idx] = YieldScale::Param(p_idx);
+            model.structure_mut().cell_yield_scale[c_idx] = YieldScale::Param(p_idx);
             bin_params.push(pname.clone());
         }
 
@@ -1179,7 +1183,7 @@ pub fn apply_abcd(model: &mut Model, spec: &AbcdSpec) -> Result<TransferSummary,
         )?;
         let (_sr_b, sr_c) = sr_cells[k];
         parametric_cells.push(sr_c);
-        model.cell_yield_scale[sr_c] = scale;
+        model.structure_mut().cell_yield_scale[sr_c] = scale;
         linked_cells += 1;
     }
 

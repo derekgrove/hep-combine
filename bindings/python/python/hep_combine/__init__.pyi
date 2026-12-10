@@ -31,17 +31,18 @@ class FitResult:
     @property
     def provenance(self) -> dict[str, Any]: ...
     def to_dict(self) -> dict[str, Any]: ...
-    def table(self, top: int | None = None) -> str: ...
-    def covariance_html(self, title: str = "Post-Fit Covariance") -> str: ...
+    def table(self, *, top: int | None = None) -> str: ...
+    def covariance_html(self, *, title: str = "Post-Fit Covariance") -> str: ...
     def __repr__(self) -> str: ...
 
 class Model:
     @classmethod
-    def load(cls, path: str, mass: str = "120") -> Model: ...
+    def load(cls, path: str, *, mass: str = "120") -> Model: ...
     @classmethod
-    def from_text(cls, text: str, name: str = "card.txt") -> Model: ...
+    def from_text(cls, text: str, *, name: str = "card.txt") -> Model: ...
     def fit(
         self,
+        *,
         fixed: Mapping[str, float] | None = None,
         r_min: float | None = None,
         r_max: float | None = None,
@@ -51,6 +52,7 @@ class Model:
     ) -> FitResult: ...
     def limits(
         self,
+        *,
         cl: float = 0.95,
         qtilde: bool = True,
         rule: str = "CLs",
@@ -62,14 +64,16 @@ class Model:
     ) -> dict[str, Any]: ...
     def significance(
         self,
-        uncapped: bool = False,
+        *,
         expected: bool = False,
         expect_signal: float = 1.0,
+        uncapped: bool = False,
         null_signal: float = 0.0,
         r_min: float | None = None,
     ) -> dict[str, Any]: ...
     def diagnostics(
         self,
+        *,
         toys: int = 0,
         seed: int = 1,
         skip_sb: bool = False,
@@ -80,13 +84,31 @@ class Model:
     ) -> dict[str, Any]: ...
     def impacts(
         self,
+        *,
         poi: str | None = None,
         r_min: float = 0.0,
         nuisances: Sequence[str] | None = None,
         expect_signal: float | None = None,
     ) -> dict[str, Any]: ...
+    def signal_grid(
+        self,
+        points: Sequence[Mapping[str, Any]] | Mapping[str, Any] | str,
+        *,
+        compute_limits: bool = True,
+        compute_significance: bool = True,
+        blind: bool = False,
+        r_min: float | None = None,
+        r_max: float | None = None,
+        cl: float = 0.95,
+        qtilde: bool = True,
+        rule: str = "CLs",
+        expect_signal: float = 1.0,
+        uncapped: bool = False,
+        parallel: bool = True,
+    ) -> dict[str, Any]: ...
     def profile_scan(
         self,
+        *,
         poi: str | None = None,
         points: int = 25,
         r_min: float | None = None,
@@ -96,6 +118,7 @@ class Model:
     ) -> dict[str, Any]: ...
     def goodness_of_fit(
         self,
+        *,
         algorithm: str = "saturated",
         toys: int = 100,
         seed: int = 1,
@@ -105,6 +128,7 @@ class Model:
     ) -> dict[str, Any]: ...
     def hybrid_limits(
         self,
+        *,
         test_stat: str = "lhc",
         toy_mode: str = "frequentist",
         rule: str = "CLs",
@@ -122,6 +146,7 @@ class Model:
     def export_pyhf(self) -> str: ...
     def multidim_singles(
         self,
+        *,
         pois: Sequence[str] | None = None,
         do_95: bool = False,
         float_other_pois: bool = False,
@@ -137,16 +162,34 @@ class Model:
     def sha256(self) -> str | None: ...
     @property
     def shape_files(self) -> list[dict[str, str]]: ...
-    def datacard_html(self, title: str = "Datacard Inspector") -> str: ...
+    def datacard_html(self, *, title: str = "Datacard Inspector") -> str: ...
     def to_csv(self) -> str: ...
     def to_records_json(self) -> str: ...
     def prune(
         self,
+        *,
         min_lnn_effect: float = 0.005,
         drop_empty_systematics: bool = True,
         drop_zero_rate_backgrounds: bool = False,
         min_rate: float = 0.0,
     ) -> tuple[Model, str]: ...
+    def expected_significance_gradient(
+        self,
+        *,
+        expect_signal: float = 1.0,
+    ) -> dict[str, Any]: ...
+    def fit_poi_gradient(
+        self,
+        *,
+        poi_name: str | None = None,
+    ) -> dict[str, Any]: ...
+    def asymptotic_validity(
+        self,
+        *,
+        toy_check_count: int | None = None,
+        always_run_toy_check: bool = False,
+        seed: int = 42,
+    ) -> dict[str, Any]: ...
     def __repr__(self) -> str: ...
 
 class Workspace:
@@ -154,6 +197,7 @@ class Workspace:
     def load_workspace(
         cls,
         path: str,
+        *,
         ws_name: str | None = None,
         pdf_name: str | None = None,
         data_name: str | None = None,
@@ -166,6 +210,7 @@ class Workspace:
     def from_toml(
         cls,
         text: str,
+        *,
         pdf_name: str | None = None,
         data_name: str | None = None,
         pois: Sequence[str] | None = None,
@@ -191,6 +236,7 @@ class Workspace:
     def export_hs3_json(self) -> str: ...
     def fit(
         self,
+        *,
         fixed: Mapping[str, float] | None = None,
         r_min: float | None = None,
         r_max: float | None = None,
@@ -198,6 +244,7 @@ class Workspace:
     ) -> FitResult: ...
     def parametric_fit(
         self,
+        *,
         fixed: Mapping[str, float] | None = None,
         pdf_name: str | None = None,
         data_name: str | None = None,
@@ -210,6 +257,7 @@ class Workspace:
     ) -> FitResult: ...
     def limits(
         self,
+        *,
         cl: float = 0.95,
         qtilde: bool = True,
         rule: str = "CLs",
@@ -221,14 +269,16 @@ class Workspace:
     ) -> dict[str, Any]: ...
     def significance(
         self,
-        uncapped: bool = False,
+        *,
         expected: bool = False,
         expect_signal: float = 1.0,
+        uncapped: bool = False,
         null_signal: float = 0.0,
         r_min: float | None = None,
     ) -> dict[str, Any]: ...
     def profile_scan(
         self,
+        *,
         poi: str | None = None,
         points: int = 25,
         r_min: float | None = None,
@@ -238,6 +288,7 @@ class Workspace:
     ) -> dict[str, Any]: ...
     def envelope_scan(
         self,
+        *,
         poi: str | None = None,
         points: Sequence[float] | None = None,
         n_points: int = 21,
@@ -252,6 +303,7 @@ class Workspace:
     ) -> dict[str, Any]: ...
     def bias_study(
         self,
+        *,
         n_toys: int = 50,
         injected_signals: Sequence[float] | None = None,
         fit_fixed_combos: bool = True,
@@ -272,6 +324,7 @@ PyWorkspace = Workspace
 
 def load_workspace(
     path: str,
+    *,
     ws_name: str | None = None,
     pdf_name: str | None = None,
     data_name: str | None = None,
@@ -283,6 +336,7 @@ def load_workspace(
 
 def api_fit(
     path: str,
+    *,
     mass: str = "120",
     fixed: Mapping[str, float] | None = None,
     r_min: float | None = None,
@@ -294,6 +348,7 @@ def api_fit(
 
 def api_limits(
     path: str,
+    *,
     mass: str = "120",
     cl: float = 0.95,
     qtilde: bool = True,
@@ -307,6 +362,7 @@ def api_limits(
 
 def api_significance(
     path: str,
+    *,
     mass: str = "120",
     expected: bool = False,
     expect_signal: float = 1.0,
@@ -315,12 +371,47 @@ def api_significance(
     r_min: float | None = None,
 ) -> dict[str, Any]: ...
 
+def signal_grid(
+    card_path: str,
+    points_json_or_list: Sequence[Mapping[str, Any]] | Mapping[str, Any] | str,
+    *,
+    mass: str = "120",
+    compute_limits: bool = True,
+    compute_significance: bool = True,
+    blind: bool = False,
+    r_min: float | None = None,
+    r_max: float | None = None,
+    cl: float = 0.95,
+    qtilde: bool = True,
+    rule: str = "CLs",
+    expect_signal: float = 1.0,
+    uncapped: bool = False,
+    parallel: bool = True,
+) -> dict[str, Any]: ...
+
+def expected_significance_gradient(
+    card_path: str,
+    *,
+    expect_signal: float = 1.0,
+    mass: str = "120",
+) -> dict[str, Any]: ...
+
+def asymptotic_validity(
+    card_path: str,
+    *,
+    toy_check_count: int | None = None,
+    always_run_toy_check: bool = False,
+    seed: int = 42,
+    mass: str = "120",
+) -> dict[str, Any]: ...
+
 def provenance_sha256(path: str) -> str: ...
 
 def auto_rebin(
     edges: Sequence[float],
     counts: Sequence[float],
     sumw2: Sequence[float],
+    *,
     min_yield: float = 0.0,
     max_rel_err: float = 0.3,
     min_bins: int = 1,

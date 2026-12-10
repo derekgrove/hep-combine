@@ -24,11 +24,11 @@ use hep_combine::workspace::compile::{
     compile_parametric_datacard, compile_workspace, compile_workspace_strict, CompileOptions,
 };
 use hep_combine::workspace::graph::{
-    extract_workspace, RooBinning, RooDataSetDef, RooPdfDef, RooVarDef, RooWorkspaceGraph,
+    extract_workspace_objects, RooBinning, RooDataSetDef, RooPdfDef, RooVarDef, RooWorkspaceGraph,
     MAX_BINNING_BINS,
 };
 use hep_combine::workspace::streamer::{Infos, Object, Reader, Value};
-use hep_combine::workspace::parse_rooworkspace_bytes;
+use hep_combine::workspace::parse_rooworkspace_bytes_from_file_infos;
 use hep_root::source::LocalFile;
 use hep_root::write::{Axis, Directory, Histogram, HistogramClass, Options as WriteOptions};
 
@@ -90,7 +90,7 @@ fn ext06_huge_binning_counts_return_clean_err_without_oom() {
     assert!(huge.edges().is_empty());
 
     // Malformed RooUniformBinning::_nbins = 0x7FFF_FFFF (the 4-byte -> 17.2 GB bomb)
-    let infos = Infos::new(&[]);
+    let infos = Infos::empty();
     let mut reader = Reader::new(&infos, 0);
 
     let bad_binning = Object::new("RooUniformBinning", 1)
@@ -108,7 +108,7 @@ fn ext06_huge_binning_counts_return_clean_err_without_oom() {
         .with("fName", Value::Str("w_oom_bin".into()))
         .with("_allOwnedNodes", Value::Object(Box::new(all_nodes)));
 
-    let err = extract_workspace::<LocalFile>(&reader, &ws_obj, None, "").unwrap_err();
+    let err = extract_workspace_objects(&reader, &ws_obj, "").unwrap_err();
     assert!(
         err.contains("RooUniformBinning::_nbins") && err.contains(&MAX_BINNING_BINS.to_string()),
         "expected RooUniformBinning cap error, got: {err}"
@@ -129,7 +129,7 @@ fn ext06_huge_binning_counts_return_clean_err_without_oom() {
         .with("fName", Value::Str("w_oom_fitbins".into()))
         .with("_allOwnedNodes", Value::Object(Box::new(all_nodes2)));
 
-    let err2 = extract_workspace::<LocalFile>(&reader2, &ws_obj2, None, "").unwrap_err();
+    let err2 = extract_workspace_objects(&reader2, &ws_obj2, "").unwrap_err();
     assert!(
         err2.contains("RooRealVar::fitBins"),
         "expected fitBins cap error, got: {err2}"
@@ -139,11 +139,10 @@ fn ext06_huge_binning_counts_return_clean_err_without_oom() {
     let ws_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/validate/ws.root");
     if ws_path.exists() {
         let file = hep_root::RootFile::open(LocalFile::open(&ws_path).unwrap()).unwrap();
-        let ws_infos = file.streamer_infos().unwrap();
         let key = file.key_at("w").unwrap();
         let (orig_bytes, origin) = file.read_object(&key).unwrap();
         // Verify pristine decodes cleanly
-        assert!(parse_rooworkspace_bytes(&ws_infos, &orig_bytes, origin).is_ok());
+        assert!(parse_rooworkspace_bytes_from_file_infos(&ws_path, &orig_bytes, origin).is_ok());
 
         // Find the RooUniformBinning (_xlo=0.0, _xhi=4.0, _nbins=4) pattern or test offset 1519
         let mut needle = Vec::new();
@@ -153,7 +152,8 @@ fn ext06_huge_binning_counts_return_clean_err_without_oom() {
         if let Some(pos) = orig_bytes.windows(needle.len()).position(|w| w == needle.as_slice()) {
             let mut mutated = orig_bytes.clone();
             mutated[pos + 16..pos + 20].copy_from_slice(&0x7FFF_FFFFi32.to_be_bytes());
-            let err_bin = parse_rooworkspace_bytes(&ws_infos, &mutated, origin).unwrap_err();
+            let err_bin =
+                parse_rooworkspace_bytes_from_file_infos(&ws_path, &mutated, origin).unwrap_err();
             assert!(
                 err_bin.contains("exceeds maximum allowed limit") || err_bin.contains("bin"),
                 "mutated binary workspace should fail cleanly, got: {err_bin}"
@@ -164,7 +164,7 @@ fn ext06_huge_binning_counts_return_clean_err_without_oom() {
 
 #[test]
 fn ext06_inline_tree_huge_fentries_and_truncated_columns_return_clean_err() {
-    let infos = Infos::new(&[]);
+    let infos = Infos::empty();
 
     // Helper to build a synthetic RooWorkspace containing a RooDataSet with inline TTree.
     let build_inline_ws = |f_entries: i64, nev_buf: i64, buf_doubles: &[f64]| -> Result<RooWorkspaceGraph, String> {
@@ -239,7 +239,7 @@ fn ext06_inline_tree_huge_fentries_and_truncated_columns_return_clean_err() {
             .with("_allOwnedNodes", Value::Object(Box::new(all_nodes)))
             .with("_dataList", Value::Object(Box::new(data_list)));
 
-        extract_workspace::<LocalFile>(&reader, &ws_obj, None, "")
+        extract_workspace_objects(&reader, &ws_obj, "")
     };
 
     // 1. Valid inline tree decodes cleanly
@@ -266,7 +266,7 @@ fn ext06_inline_tree_huge_fentries_and_truncated_columns_return_clean_err() {
 
 #[test]
 fn ext06_composite_store_huge_entries_returns_clean_err() {
-    let infos = Infos::new(&[]);
+    let infos = Infos::empty();
     let x_var = Object::new("RooRealVar", 1)
         .with("fName", Value::Str("x".into()))
         .with("_value", Value::Float(1.0));
@@ -302,7 +302,7 @@ fn ext06_composite_store_huge_entries_returns_clean_err() {
         .with("_allOwnedNodes", Value::Object(Box::new(all_nodes)))
         .with("_dataList", Value::Object(Box::new(data_list)));
 
-    let err = extract_workspace::<LocalFile>(&reader, &ws_obj, None, "").unwrap_err();
+    let err = extract_workspace_objects(&reader, &ws_obj, "").unwrap_err();
     assert!(
         err.contains("exceeds"),
         "expected composite-store count error, got: {err}"
@@ -669,7 +669,7 @@ rate -1 -1
     .unwrap();
     let err = hep_combine::load(card_neg.to_str().unwrap(), "125", &hep_combine::quiet).unwrap_err();
     assert!(
-        err.contains("non-positive integral"),
+        err.to_string().contains("non-positive integral"),
         "expected hard error on negative-integral template, got: {err}"
     );
 
@@ -765,7 +765,7 @@ cr gmN 0 - 0.5
     .unwrap();
     let err0 = hep_combine::load(card_gmn0.to_str().unwrap(), "125", &hep_combine::quiet).unwrap_err();
     assert!(
-        err0.contains("Mismatch in normalizations"),
+        err0.to_string().contains("Mismatch in normalizations"),
         "expected normalization mismatch error for gmN 0 + non-empty template, got: {err0}"
     );
 
@@ -1021,19 +1021,19 @@ rate 10 10 20
     .unwrap();
 
     let mut p_hw = m.initial.clone();
-    p_hw[m.index("cHW")] = 1.0;
+    p_hw[m.index("cHW").unwrap()] = 1.0;
     let y_hw = m.cell_yields(&p_hw);
     assert_close(y_hw[0], 8.1288032454, 1e-3, 0.0, "ggH_0J_hgg at cHW=1");
     assert_close(y_hw[0], y_hw[1], 1e-10, 0.0, "ggH_0J_hgg matches factorized at cHW=1");
 
     let mut p_hb = m.initial.clone();
-    p_hb[m.index("cHB")] = 1.0;
+    p_hb[m.index("cHB").unwrap()] = 1.0;
     let y_hb = m.cell_yields(&p_hb);
     assert_close(y_hb[0], 4.2084168337, 1e-3, 0.0, "ggH_0J_hgg at cHB=1");
     assert_close(y_hb[0], y_hb[1], 1e-10, 0.0, "ggH_0J_hgg matches factorized at cHB=1");
 
     let mut p_hg = m.initial.clone();
-    p_hg[m.index("cHG")] = 1.0;
+    p_hg[m.index("cHG").unwrap()] = 1.0;
     let y_hg = m.cell_yields(&p_hg);
     assert_close(y_hg[0], 11.855802912, 1e-3, 0.0, "ggH_0J_hgg at cHG=1 (with total width)");
 
@@ -1048,7 +1048,7 @@ rate 10 10 20
     )
     .unwrap();
     let mut p_exp = m_exp.initial.clone();
-    p_exp[m_exp.index("cHW")] = 0.1;
+    p_exp[m_exp.index("cHW").unwrap()] = 0.1;
     let y_exp = m_exp.cell_yields(&p_exp);
     assert!(
         (y_exp[0] - 10.0).abs() > 0.1,
@@ -1100,17 +1100,17 @@ rate 10 10 10 10 20
         summary.notes
     );
     let mut p_mh = m.initial.clone();
-    p_mh[m.index("kappa_Z")] = 1.4;
+    p_mh[m.index("kappa_Z").unwrap()] = 1.4;
     let (_, g_mh) = m.nll_and_grad(&p_mh);
     assert!(
-        g_mh[m.index("MH")].abs() > 1e-4,
+        g_mh[m.index("MH").unwrap()].abs() > 1e-4,
         "expected non-zero analytic dNLL/dMH from YR4 BR splines, got {}",
-        g_mh[m.index("MH")]
+        g_mh[m.index("MH").unwrap()]
     );
 
     // VH uses r_vh = 0.642 (sigma_ZH / sigma_WH), NOT VBF's 0.364!
     let mut p_kz = m.initial.clone();
-    p_kz[m.index("kappa_Z")] = 2.0;
+    p_kz[m.index("kappa_Z").unwrap()] = 2.0;
     let y_kz = m.cell_yields(&p_kz);
     // VH_hbb = (WH_hbb + 0.642 * ZH_hbb) / 1.642
     let exp_vh_kz = (y_kz[0] + 0.642 * y_kz[1]) / 1.642;
@@ -1118,7 +1118,7 @@ rate 10 10 10 10 20
     assert!((y_kz[2] - y_kz[3]).abs() > 3.0, "VH must differ from qqH (VBF 0.364)");
 
     let mut p_kw = m.initial.clone();
-    p_kw[m.index("kappa_W")] = 2.0;
+    p_kw[m.index("kappa_W").unwrap()] = 2.0;
     let y_kw = m.cell_yields(&p_kw);
     let exp_vh_kw = (y_kw[0] + 0.642 * y_kw[1]) / 1.642;
     assert_close(y_kw[2], exp_vh_kw, 1e-10, 0.0, "VH_hbb at kappa_W=2 uses 0.642");
@@ -1149,7 +1149,7 @@ rate 0 1 0 1 10 1 5 1
 
     // Attach a multi-bin Density template to CR bkg cells (1 and 3) with h0 = [1.0, 0.0]!
     // Previously cell 1 got rate = 1.0, then cell 3 patched h0[1] = 0.5 -> sum 1.5 -> cell 1 drifted to 0.667!
-    m.templates.push(Template {
+    m.structure_mut().templates.push(Template {
         cells: vec![1, 3],
         h0: vec![1.0, 0.0],
         morphs: Vec::new(),
@@ -1162,16 +1162,16 @@ rate 0 1 0 1 10 1 5 1
     let stat_p = m.add_parameter("prop_CR_bkg_0", 4.0, (0.0, 50.0)).unwrap();
     m.poisson.push(stat_p);
     m.gobs[stat_p] = 4.0;
-    m.cell_stats.push(CellStat {
+    m.structure_mut().cell_stats.push(CellStat {
         param: stat_p,
         cell: 1,
         poisson: Some(4.0),
     });
     m.bb[0] = true; // CR__b1: only bkg had MC error -> should become false!
     m.bb[2] = true; // SR__b1: sig still has rel_err = 0.10 -> should stay true!
-    m.rel_err[1] = 0.2;
-    m.rel_err[4] = 0.1; // SR__b1 sig
-    m.rel_err[5] = 0.15; // SR__b1 bkg
+    m.structure_mut().rel_err[1] = 0.2;
+    m.structure_mut().rel_err[4] = 0.1; // SR__b1 sig
+    m.structure_mut().rel_err[5] = 0.15; // SR__b1 bkg
 
     let spec = TransferRegionSpec {
         process: "bkg".into(),
@@ -1190,8 +1190,8 @@ rate 0 1 0 1 10 1 5 1
 
     // 1. ZERO normalization drift: setting qcd_bin_0 = 50, qcd_bin_1 = 30 yields EXACTLY 50 and 30!
     let mut p = m.initial.clone();
-    p[m.index("qcd_bin_0")] = 50.0;
-    p[m.index("qcd_bin_1")] = 30.0;
+    p[m.index("qcd_bin_0").unwrap()] = 50.0;
+    p[m.index("qcd_bin_1").unwrap()] = 30.0;
     let y = m.cell_yields(&p);
     assert_close(y[1], 50.0, 1e-12, 0.0, "CR__b1 bkg zero normalization drift");
     assert_close(y[3], 30.0, 1e-12, 0.0, "CR__b2 bkg zero normalization drift");
@@ -1252,7 +1252,7 @@ rate 70 20 5 40 20 70 20 40 5 20 70 40
         base.bb[b] = true;
     }
     for c in 0..base.cells.len() {
-        base.rel_err[c] = 0.08;
+        base.structure_mut().rel_err[c] = 0.08;
     }
     let truth = [0.8, 1.3, 0.9];
     let cfg_unreg = UnfoldConfig::new(pois.clone(), RegOrder::Second, None);

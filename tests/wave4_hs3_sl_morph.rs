@@ -58,13 +58,13 @@ sys_grp      group = lumi jes
     let mut model = Model::new(&card, None).unwrap();
 
     // Group sr_b1..sr_b3 into one multi-bin channel "sr" and attach a Template with shape morphing
-    model.channel_of = vec!["sr".into(), "sr".into(), "sr".into(), "cr".into()];
+    model.structure_mut().channel_of = vec!["sr".into(), "sr".into(), "sr".into(), "cr".into()];
     // Cells of bkg in sr are indices 1, 3, 5; rates were [18, 32, 15], sum = 65.0
     let bkg_cells = vec![1usize, 3, 5];
     let h0 = vec![18.0, 32.0, 15.0];
     let integral = 65.0;
     for &c in &bkg_cells {
-        model.rate[c] = integral;
+        model.structure_mut().rate[c] = integral;
     }
     let up = [21.0, 30.0, 14.0];
     let dn = [15.5, 33.5, 16.0];
@@ -76,8 +76,8 @@ sys_grp      group = lumi jes
         diff[b] = hd - ld;
         sum[b] = hd + ld;
     }
-    let shape_idx = model.index("bkg_shape");
-    model.templates.push(Template {
+    let shape_idx = model.index("bkg_shape").unwrap();
+    model.structure_mut().templates.push(Template {
         cells: bkg_cells,
         h0,
         morphs: vec![Morph {
@@ -98,13 +98,13 @@ sys_grp      group = lumi jes
     model.bb = vec![true, true, true, false];
     model.bb_gobs = vec![0.15, 0.0, -0.05, 0.0];
     model.bb_range = Some(7.0);
-    model.rel_err[1] = 1.2 / integral;
-    model.rel_err[3] = 1.8 / integral;
-    model.rel_err[5] = 1.1 / integral;
+    model.structure_mut().rel_err[1] = 1.2 / integral;
+    model.structure_mut().rel_err[3] = 1.8 / integral;
+    model.structure_mut().rel_err[5] = 1.1 / integral;
 
     // Add a formula constraint (`constr`) tying jes and lumi gently
-    let lumi_idx = model.index("lumi");
-    let jes_idx = model.index("jes");
+    let lumi_idx = model.index("lumi").unwrap();
+    let jes_idx = model.index("jes").unwrap();
     let c_expr = formula::parse("@0 - 0.5*@1").unwrap();
     model
         .add_formula_constraint("reg_lumi_jes", c_expr, vec![lumi_idx, jes_idx], 2.5)
@@ -112,13 +112,13 @@ sys_grp      group = lumi jes
 
     // Add a second POI + YieldScale::Expr on signal bin 3 (cell index 4)
     let r2_idx = model.add_parameter("r_eft", 1.0, (-5.0, 5.0)).unwrap();
-    let r_idx = model.index("r");
+    let r_idx = model.index("r").unwrap();
     model.pois.push(r2_idx);
     let ye_expr = formula::parse("@0 + 0.15*@1*@1").unwrap();
     let ye_idx = model
         .add_yield_expr("sig_eft_scale", ye_expr, vec![r_idx, r2_idx])
         .unwrap();
-    model.cell_yield_scale[4] = YieldScale::Expr(ye_idx);
+    model.structure_mut().cell_yield_scale[4] = YieldScale::Expr(ye_idx);
 
     model
 }
@@ -165,23 +165,23 @@ fn hs3_v02_roundtrip_nll_grad_mle_limits_parity() {
     // Check NLL & analytic gradient parity at multiple diverse parameter points (< 1e-10)
     let mut test_points: Vec<Vec<f64>> = vec![model.initial.clone()];
     let mut p1 = model.initial.clone();
-    p1[model.index("lumi")] = 0.35;
-    p1[model.index("jes")] = -0.72;
-    p1[model.index("bkg_shape")] = 0.41;
-    p1[model.index("flat_norm")] = -0.25;
-    p1[model.index("sf_bkg")] = 1.08;
-    p1[model.index("mc_stat_cr")] = 103.5;
-    p1[model.index("r")] = 1.35;
-    p1[model.index("r_eft")] = -0.6;
+    p1[model.index("lumi").unwrap()] = 0.35;
+    p1[model.index("jes").unwrap()] = -0.72;
+    p1[model.index("bkg_shape").unwrap()] = 0.41;
+    p1[model.index("flat_norm").unwrap()] = -0.25;
+    p1[model.index("sf_bkg").unwrap()] = 1.08;
+    p1[model.index("mc_stat_cr").unwrap()] = 103.5;
+    p1[model.index("r").unwrap()] = 1.35;
+    p1[model.index("r_eft").unwrap()] = -0.6;
     test_points.push(p1);
 
     let mut p2 = model.initial.clone();
-    p2[model.index("lumi")] = -1.2;
-    p2[model.index("jes")] = 0.22; // inside smooth |theta| < 0.5 AsymPow regime
-    p2[model.index("bkg_shape")] = -1.4; // outside smooth region
-    p2[model.index("sf_bkg")] = 0.91; // below asymmetric param mean (uses sigma_down)
-    p2[model.index("r")] = 0.4;
-    p2[model.index("r_eft")] = 1.2;
+    p2[model.index("lumi").unwrap()] = -1.2;
+    p2[model.index("jes").unwrap()] = 0.22; // inside smooth |theta| < 0.5 AsymPow regime
+    p2[model.index("bkg_shape").unwrap()] = -1.4; // outside smooth region
+    p2[model.index("sf_bkg").unwrap()] = 0.91; // below asymmetric param mean (uses sigma_down)
+    p2[model.index("r").unwrap()] = 0.4;
+    p2[model.index("r_eft").unwrap()] = 1.2;
     test_points.push(p2);
 
     for (idx, pt) in test_points.iter().enumerate() {
@@ -236,10 +236,10 @@ fn hs3_v02_roundtrip_nll_grad_mle_limits_parity() {
 
     // Single-POI limits comparison (with r_eft frozen as constant)
     let mut m_1poi = model.clone();
-    let r_eft_idx = m_1poi.index("r_eft");
+    let r_eft_idx = m_1poi.index("r_eft").unwrap();
     m_1poi.initial[r_eft_idx] = 0.0;
     m_1poi.constant.push(r_eft_idx);
-    m_1poi.pois = vec![m_1poi.index("r")];
+    m_1poi.pois = vec![m_1poi.index("r").unwrap()];
     let m_1poi_rt =
         import_model_from_hs3_json(&export_model_to_hs3_json(&m_1poi, "one_poi").unwrap()).unwrap();
     let lim_a = limits(&m_1poi, 0.95, false, true, &hep_combine::quiet).unwrap();
@@ -316,7 +316,7 @@ fn hs3_v02_pure_external_json_without_misc() {
     let res = fit(&m, &[], None, &hep_combine::quiet).unwrap();
     assert!(res.converged);
     // Expected best-fit mu close to (56-50 + 50-40)/(8+12) = 16/20 = 0.8 (slightly shifted by bkg_sys)
-    let mu_hat = res.point[m.index("mu")];
+    let mu_hat = res.point[m.index("mu").unwrap()];
     assert!((mu_hat - 0.8).abs() < 0.05, "mu_hat = {mu_hat}");
 }
 
@@ -401,12 +401,12 @@ fn pyhf_atlas_workspace_and_patchset_analytic_match() {
 
     // Analytic likelihood verification at a specific test point
     let mut pt = model.initial.clone();
-    pt[model.index("ttbar_norm")] = 0.5; // symmetric lnN -> 1.1^0.5
-    pt[model.index("ttbar_shape")] = 1.0; // exact hi_data [54, 26]
-    pt[model.index("lumi")] = 1.02;
-    pt[model.index("mu_SIG")] = 0.8;
-    let ws0 = model.index("wjets_stat_bin0");
-    let ws1 = model.index("wjets_stat_bin1");
+    pt[model.index("ttbar_norm").unwrap()] = 0.5; // symmetric lnN -> 1.1^0.5
+    pt[model.index("ttbar_shape").unwrap()] = 1.0; // exact hi_data [54, 26]
+    pt[model.index("lumi").unwrap()] = 1.02;
+    pt[model.index("mu_SIG").unwrap()] = 0.8;
+    let ws0 = model.index("wjets_stat_bin0").unwrap();
+    let ws1 = model.index("wjets_stat_bin1").unwrap();
     // shapesys n_eff = (20/2)^2 = 100 and (15/1.5)^2 = 100
     assert!((model.gobs[ws0] - 100.0).abs() < 1e-12);
     assert!((model.gobs[ws1] - 100.0).abs() < 1e-12);
@@ -630,7 +630,7 @@ nb2          param 1.0 0.10
 
     let f_full = fit_with(&model, &[], None, 1e-12, 50, &hep_combine::quiet).unwrap();
     let f_sl = slv1.fit(None).unwrap();
-    let r_full = f_full.point[model.index("r")];
+    let r_full = f_full.point[model.index("r").unwrap()];
     let r_sl = f_sl.point[slv1.n_nuisances()];
     assert!(
         (r_full - r_sl).abs() < 1e-8,
@@ -743,10 +743,10 @@ cHB          param -0.4 0.4  [-10,10]
     let mut model = Model::new(&card, None).unwrap();
     // Mask the dummy Poisson bin & freeze r so Model contributes the EXACT diagonal Gaussian on (cHW, cHB)
     model.set_channel_masked("dummy", true);
-    let r_idx = model.index("r");
+    let r_idx = model.index("r").unwrap();
     model.constant.push(r_idx);
-    let chw_idx = model.index("cHW");
-    let chb_idx = model.index("cHB");
+    let chw_idx = model.index("cHW").unwrap();
+    let chb_idx = model.index("cHB").unwrap();
     model.pois = vec![chw_idx, chb_idx];
     model.poi = "cHW".into();
 

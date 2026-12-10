@@ -22,6 +22,7 @@ pub type EngineResult<T> = Result<T, EngineError>;
 ///
 /// Converts directly into [`CombineError`] via `From<EngineError>` with exact variant-to-variant
 /// mapping (zero substring matching) and into `String` via `From<EngineError>` for legacy callers.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineError {
     /// Filesystem or stream I/O failure.
@@ -230,7 +231,7 @@ impl EngineError {
     }
 
     /// Format this error with a deterministic `[<kind>] ` prefix tag so even legacy `String`
-    /// boundaries can round-trip back through [`CombineError::classify`] without heuristic
+    /// boundaries can round-trip back through internal error classification without heuristic
     /// substring matching.
     pub fn tagged_string(&self) -> String {
         format!("[{}] {}", self.kind(), self)
@@ -484,7 +485,7 @@ impl CombineError {
     /// matching word-bounded diagnostic phrases so user filesystem paths or parameter/channel
     /// names (such as `/tmp/toml_cards/nan_singular_resonance.txt` or `nan_schema_unsupported`)
     /// cannot misclassify errors (`ARCH-04`, `CLI-16`).
-    pub fn classify(message: impl Into<String>) -> Self {
+    pub(crate) fn classify(message: impl Into<String>) -> Self {
         let msg = message.into();
         if let Some(prefixed) = classify_tagged_prefix(&msg) {
             return prefixed;
@@ -839,18 +840,6 @@ impl Serialize for CombineError {
     }
 }
 
-impl From<String> for CombineError {
-    fn from(message: String) -> Self {
-        CombineError::Other(message)
-    }
-}
-
-impl From<&str> for CombineError {
-    fn from(message: &str) -> Self {
-        CombineError::Other(message.to_string())
-    }
-}
-
 impl From<DatacardError> for CombineError {
     fn from(err: DatacardError) -> Self {
         CombineError::Datacard(err)
@@ -899,7 +888,7 @@ mod tests {
                 "schema",
             ),
             (CombineError::Cli("unknown flag --foo".into()), "cli"),
-            (CombineError::from("misc error".to_string()), "other"),
+            (CombineError::Other("misc error".to_string()), "other"),
         ];
 
         for (err, expected_kind) in cases {
@@ -920,9 +909,6 @@ mod tests {
         let e: CombineError = dc_err.into();
         assert_eq!(e.kind(), "datacard");
         assert!(std::error::Error::source(&e).is_some());
-
-        let s_err: CombineError = String::from("raw").into();
-        assert_eq!(s_err.kind(), "other");
     }
 
     #[test]

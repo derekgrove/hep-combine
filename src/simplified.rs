@@ -6,7 +6,7 @@
 //!   (`overall_total_covar` — `SLv1`), optional central third moments (`overall_total_M3` — `SLv2`),
 //!   and nominal signal yields.
 //! - [`extract_simplified_likelihood`]: extracts exact background expectations, covariance, and
-//!   central third moments $m_{3,i} = \mathbb{E}[(b_i - \mathbb{E}[b_i])^3]$ from any fitted
+//!   central third moments $m_{3,i} = \mathbb{E}\[(b_i - \mathbb{E}\[b_i\])^3\]$ from any fitted
 //!   [`Model`] via deterministic `rayon` toy resampling (with exact Pébay parallel central-moment
 //!   accumulation and linear-propagation fallback when `n_toys == 0`).
 //! - [`Slv1Likelihood`] (`CMS-NOTE-2017-001`): Gaussian-background simplified likelihood
@@ -52,7 +52,7 @@ pub struct SimplifiedLikelihood {
     pub background: Vec<f64>,
     /// Background covariance matrix $C_{ij}$ (`overall_total_covar`, $P \times P$ — `SLv1`).
     pub covariance: DMatrix<f64>,
-    /// Optional per-bin central third moments $m_{3,i} = \mathbb{E}[(b_i - \mathbb{E}[b_i])^3]$
+    /// Optional per-bin central third moments $m_{3,i} = \mathbb{E}\[(b_i - \mathbb{E}\[b_i\])^3\]$
     /// (`overall_total_M3` — `SLv2`).
     pub third_moments: Option<Vec<f64>>,
     /// Nominal signal yields per bin $s_i$.

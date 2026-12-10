@@ -690,11 +690,11 @@ pub fn channel_compatibility_check(
         let gname = &group_order[g_idx];
         match alt_model.cell_yield_scale[i] {
             YieldScale::Param(k) if k == orig_poi_idx => {
-                alt_model.cell_yield_scale[i] = YieldScale::Param(pidx);
+                alt_model.structure_mut().cell_yield_scale[i] = YieldScale::Param(pidx);
                 group_uses_orig_poi_sub[g_idx] = true;
             }
             YieldScale::One => {
-                alt_model.cell_yield_scale[i] = YieldScale::Param(pidx);
+                alt_model.structure_mut().cell_yield_scale[i] = YieldScale::Param(pidx);
             }
             YieldScale::Param(other_k) => {
                 // Compose multiplicatively with the existing non-primary POI/parameter scale
@@ -706,7 +706,7 @@ pub fn channel_compatibility_check(
                 );
                 let expr_name = format!("ccc_mul_{}_{}_{}", alt_model.names[other_k], gname, i);
                 let new_e = alt_model.add_yield_expr(expr_name, mul_expr, vec![other_k, pidx])?;
-                alt_model.cell_yield_scale[i] = YieldScale::Expr(new_e);
+                alt_model.structure_mut().cell_yield_scale[i] = YieldScale::Expr(new_e);
             }
             YieldScale::Expr(e) => {
                 let ye = alt_model.yield_exprs[e].clone();
@@ -720,7 +720,7 @@ pub fn channel_compatibility_check(
                         .collect();
                     let expr_name = format!("{}_ccc_{}_{}", ye.name, gname, i);
                     let new_e = alt_model.add_yield_expr(expr_name, ye.expr, new_args)?;
-                    alt_model.cell_yield_scale[i] = YieldScale::Expr(new_e);
+                    alt_model.structure_mut().cell_yield_scale[i] = YieldScale::Expr(new_e);
                     group_uses_orig_poi_sub[g_idx] = true;
                 } else {
                     // Compose multiplicatively (`old_expr * r_g`) so the existing expression is
@@ -735,7 +735,7 @@ pub fn channel_compatibility_check(
                     );
                     let expr_name = format!("{}_ccc_mul_{}_{}", ye.name, gname, i);
                     let new_e = alt_model.add_yield_expr(expr_name, mul_expr, new_args)?;
-                    alt_model.cell_yield_scale[i] = YieldScale::Expr(new_e);
+                    alt_model.structure_mut().cell_yield_scale[i] = YieldScale::Expr(new_e);
                 }
             }
         }

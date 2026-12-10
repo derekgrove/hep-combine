@@ -39,13 +39,13 @@ use ::hep_combine::cards::tools::{
     RebinnedHistogram,
 };
 use ::hep_combine::discrete::{
-    run_bias_study, BiasStudyConfig, DiscreteModel, EnvelopeStrategy,
+    run_bias_study_typed, BiasStudyConfig, DiscreteModel, EnvelopeStrategy,
 };
 use ::hep_combine::error::CombineError;
 use ::hep_combine::html_viewer::render_datacard_viewer_html;
-use ::hep_combine::multidim::{multi_dim_fit, MultiDimAlgo, MultiDimOptions};
+use ::hep_combine::multidim::{multi_dim_fit_typed, MultiDimAlgo, MultiDimOptions};
 use ::hep_combine::provenance::sha256_file;
-use ::hep_combine::workspace::export_hs3_json;
+use ::hep_combine::workspace::export_hs3_json_typed;
 
 /// Map structured [`CombineError`] kinds to idiomatic Python exception classes.
 fn combine_err_to_py(err: CombineError) -> PyErr {
@@ -62,12 +62,6 @@ fn combine_err_to_py(err: CombineError) -> PyErr {
         | CombineError::Other(_) => PyRuntimeError::new_err(msg),
         _ => PyRuntimeError::new_err(msg),
     }
-}
-
-/// Classify legacy internal `String` errors into structured [`CombineError`] variants before
-/// converting to Python exceptions.
-fn legacy_err_to_py(msg: String) -> PyErr {
-    combine_err_to_py(CombineError::classify(msg))
 }
 
 /// Convert a JSON string produced by `hep_combine::api` into a native Python dict/value via stdlib `json.loads`.
@@ -99,12 +93,15 @@ fn parse_fixed_btree(fixed: Option<HashMap<String, f64>>) -> PyResult<BTreeMap<S
 
 fn parse_engine_strategy(strategy: &str) -> PyResult<EnvelopeStrategy> {
     let api_strat = ApiEnvelopeStrategy::parse(strategy).map_err(combine_err_to_py)?;
-    Ok(match api_strat {
-        ApiEnvelopeStrategy::Auto => EnvelopeStrategy::Auto,
-        ApiEnvelopeStrategy::Exhaustive => EnvelopeStrategy::Exhaustive,
-        ApiEnvelopeStrategy::CoordDescent => EnvelopeStrategy::CoordDescent,
-        ApiEnvelopeStrategy::BranchAndBound => EnvelopeStrategy::BranchAndBound,
-    })
+    match api_strat {
+        ApiEnvelopeStrategy::Auto => Ok(EnvelopeStrategy::Auto),
+        ApiEnvelopeStrategy::Exhaustive => Ok(EnvelopeStrategy::Exhaustive),
+        ApiEnvelopeStrategy::CoordDescent => Ok(EnvelopeStrategy::CoordDescent),
+        ApiEnvelopeStrategy::BranchAndBound => Ok(EnvelopeStrategy::BranchAndBound),
+        other => Err(PyValueError::new_err(format!(
+            "unsupported envelope strategy '{other:?}'"
+        ))),
+    }
 }
 
 fn parse_merge_direction(direction: &str) -> PyResult<MergeDirection> {
@@ -187,27 +184,31 @@ fn build_signal_grid_options(
     let parsed_rule = match ApiLimitRule::parse(rule).map_err(combine_err_to_py)? {
         ApiLimitRule::Cls => LimitRule::Cls,
         ApiLimitRule::Pmu => LimitRule::Pmu,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "unsupported limit rule '{other:?}'"
+            )));
+        }
     };
-    Ok(SignalGridOptions {
-        compute_limits,
-        compute_significance,
-        r_min,
-        r_max,
-        blind,
-        parallel,
-        limits_options: LimitsOptions {
-            cl,
-            blind,
-            qtilde,
-            rule: parsed_rule,
-            ..LimitsOptions::default()
-        },
-        significance_options: SignificanceOptions {
-            expect_signal,
-            uncapped,
-            ..SignificanceOptions::default()
-        },
-    })
+    Ok(SignalGridOptions::default()
+        .with_compute_limits(compute_limits)
+        .with_compute_significance(compute_significance)
+        .with_r_min(r_min)
+        .with_r_max(r_max)
+        .with_blind(blind)
+        .with_parallel(parallel)
+        .with_limits_options(
+            LimitsOptions::default()
+                .with_cl(cl)
+                .with_blind(blind)
+                .with_qtilde(qtilde)
+                .with_rule(parsed_rule),
+        )
+        .with_significance_options(
+            SignificanceOptions::default()
+                .with_expect_signal(expect_signal)
+                .with_uncapped(uncapped),
+        ))
 }
 
 fn rebinned_to_dict<'py>(py: Python<'py>, hist: &RebinnedHistogram) -> PyResult<Bound<'py, PyDict>> {
@@ -325,13 +326,13 @@ impl PyFitResult {
     }
 
     /// Format a human-readable parameter table (optionally limited to the `top` largest shifts).
-    #[pyo3(signature = (top = None))]
+    #[pyo3(signature = (*, top = None))]
     fn table(&self, top: Option<usize>) -> String {
         self.inner.table(top)
     }
 
     /// Render a standalone, zero-CDN offline HTML5 correlation & covariance heatmap viewer.
-    #[pyo3(signature = (title = "Post-Fit Covariance"))]
+    #[pyo3(signature = (*, title = "Post-Fit Covariance"))]
     fn covariance_html(&self, title: &str) -> String {
         self.inner.covariance_html(title)
     }
@@ -367,7 +368,7 @@ impl PyModel {
     /// Load a CMS Combine datacard from `path` (expanding ROOT shapes when needed with `$MASS = mass`
     /// and hashing both the datacard and all opened ROOT shape files for provenance).
     #[classmethod]
-    #[pyo3(signature = (path, mass = "120"))]
+    #[pyo3(signature = (path, *, mass = "120"))]
     fn load(_cls: &Bound<'_, PyType>, py: Python<'_>, path: &str, mass: &str) -> PyResult<Self> {
         let path_owned = path.to_string();
         let mass_owned = mass.to_string();
@@ -379,7 +380,7 @@ impl PyModel {
 
     /// Parse an in-memory CMS Combine datacard string and build its counting likelihood model.
     #[classmethod]
-    #[pyo3(signature = (text, name = "card.txt"))]
+    #[pyo3(signature = (text, *, name = "card.txt"))]
     fn from_text(
         _cls: &Bound<'_, PyType>,
         py: Python<'_>,
@@ -396,7 +397,7 @@ impl PyModel {
 
     /// Run a maximum-likelihood fit via `hep_combine::api::fit` on the held model.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (fixed = None, r_min = None, r_max = None, starts = 0, seed = 1, include_covariance = true))]
+    #[pyo3(signature = (*, fixed = None, r_min = None, r_max = None, starts = 0, seed = 1, include_covariance = true))]
     fn fit(
         &self,
         py: Python<'_>,
@@ -427,7 +428,7 @@ impl PyModel {
 
     /// Compute asymptotic upper limits (`AsymptoticLimits`) via `hep_combine::api::asymptotic_limits`.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (cl = 0.95, qtilde = true, rule = "CLs", blind = false, expected_only = false, observed_only = false, signal_for_expected = 0.0, r_min = None))]
+    #[pyo3(signature = (*, cl = 0.95, qtilde = true, rule = "CLs", blind = false, expected_only = false, observed_only = false, signal_for_expected = 0.0, r_min = None))]
     fn limits<'py>(
         &self,
         py: Python<'py>,
@@ -463,13 +464,13 @@ impl PyModel {
     }
 
     /// Compute profile-likelihood discovery significance via `hep_combine::api::significance`.
-    #[pyo3(signature = (uncapped = false, expected = false, expect_signal = 1.0, null_signal = 0.0, r_min = None))]
+    #[pyo3(signature = (*, expected = false, expect_signal = 1.0, uncapped = false, null_signal = 0.0, r_min = None))]
     fn significance<'py>(
         &self,
         py: Python<'py>,
-        uncapped: bool,
         expected: bool,
         expect_signal: f64,
+        uncapped: bool,
         null_signal: f64,
         r_min: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
@@ -494,7 +495,7 @@ impl PyModel {
     /// Run `FitDiagnostics` (pre/post-fit yields, pulls, intervals, and saturated chi2) via
     /// `hep_combine::api::diagnostics`.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (toys = 0, seed = 1, skip_sb = false, robust_hesse = false, do95 = false, init_from_bonly = false, r_min = None))]
+    #[pyo3(signature = (*, toys = 0, seed = 1, skip_sb = false, robust_hesse = false, do95 = false, init_from_bonly = false, r_min = None))]
     fn diagnostics<'py>(
         &self,
         py: Python<'py>,
@@ -527,7 +528,7 @@ impl PyModel {
     }
 
     /// Compute exact profile-likelihood nuisance impacts via `hep_combine::api::impacts`.
-    #[pyo3(signature = (poi = None, r_min = 0.0, nuisances = None, expect_signal = None))]
+    #[pyo3(signature = (*, poi = None, r_min = 0.0, nuisances = None, expect_signal = None))]
     fn impacts<'py>(
         &self,
         py: Python<'py>,
@@ -563,6 +564,7 @@ impl PyModel {
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         points,
+        *,
         compute_limits = true,
         compute_significance = true,
         blind = false,
@@ -617,7 +619,7 @@ impl PyModel {
 
     /// Compute a 1D profiled `2 * Delta NLL` scan on `poi` (default: primary POI), releasing the GIL.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (poi = None, points = 25, r_min = None, r_max = None, align_edges = true, fast_scan = false))]
+    #[pyo3(signature = (*, poi = None, points = 25, r_min = None, r_max = None, align_edges = true, fast_scan = false))]
     fn profile_scan<'py>(
         &self,
         py: Python<'py>,
@@ -654,7 +656,7 @@ impl PyModel {
     /// Compute toy-calibrated Goodness-of-Fit (`saturated`, `KS`, or `AD`) via
     /// `hep_combine::api::goodness_of_fit`.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (algorithm = "saturated", toys = 100, seed = 1, toy_mode = "frequentist", fixed_r = None, mass = 120.0))]
+    #[pyo3(signature = (*, algorithm = "saturated", toys = 100, seed = 1, toy_mode = "frequentist", fixed_r = None, mass = 120.0))]
     fn goodness_of_fit<'py>(
         &self,
         py: Python<'py>,
@@ -688,7 +690,7 @@ impl PyModel {
 
     /// Compute toy-based `HybridNew` upper limits via `hep_combine::api::hybrid_limits`.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (test_stat = "lhc", toy_mode = "frequentist", rule = "CLs", cl = 0.95, toys_per_point = 200, seed = 123456, r_abs_acc = 0.0, r_rel_acc = 0.05, cls_acc = 0.005, expected_quantiles = None, r_min = 0.0, r_max = 20.0, max_iters = 30))]
+    #[pyo3(signature = (*, test_stat = "lhc", toy_mode = "frequentist", rule = "CLs", cl = 0.95, toys_per_point = 200, seed = 123456, r_abs_acc = 0.0, r_rel_acc = 0.05, cls_acc = 0.005, expected_quantiles = None, r_min = 0.0, r_max = 20.0, max_iters = 30))]
     fn hybrid_limits<'py>(
         &self,
         py: Python<'py>,
@@ -741,7 +743,7 @@ impl PyModel {
     }
 
     /// Compute 1D profile-likelihood 68% (and optional 95%) intervals (`MultiDimFit --algo singles`).
-    #[pyo3(signature = (pois = None, do_95 = false, float_other_pois = false))]
+    #[pyo3(signature = (*, pois = None, do_95 = false, float_other_pois = false))]
     fn multidim_singles<'py>(
         &self,
         py: Python<'py>,
@@ -749,17 +751,15 @@ impl PyModel {
         do_95: bool,
         float_other_pois: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let opts = MultiDimOptions {
-            algo: MultiDimAlgo::Singles,
-            parameters: pois.unwrap_or_default(),
-            do_95,
-            float_other_pois,
-            ..MultiDimOptions::default()
-        };
+        let opts = MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Singles)
+            .with_parameters(pois.unwrap_or_default())
+            .with_do_95(do_95)
+            .with_float_other_pois(float_other_pois);
         let model = self.inner.inner();
         let res = py
-            .detach(move || multi_dim_fit(model, &opts, &::hep_combine::quiet))
-            .map_err(legacy_err_to_py)?;
+            .detach(move || multi_dim_fit_typed(model, &opts, &::hep_combine::quiet))
+            .map_err(|e| combine_err_to_py(CombineError::from(e)))?;
 
         let d = PyDict::new(py);
         d.set_item("poi_names", res.poi_names.clone())?;
@@ -837,7 +837,7 @@ impl PyModel {
     }
 
     /// Render a standalone, zero-CDN offline HTML5 datacard inspector for this model.
-    #[pyo3(signature = (title = "Datacard Inspector"))]
+    #[pyo3(signature = (*, title = "Datacard Inspector"))]
     fn datacard_html(&self, title: &str) -> String {
         render_datacard_viewer_html(self.inner.card(), Some(self.inner.inner()), title)
     }
@@ -854,7 +854,7 @@ impl PyModel {
 
     /// Prune small `lnN` uncertainties and optional zero-rate backgrounds while preserving all
     /// shape templates, `autoMCStats` MC errors, and recomputing the datacard SHA-256 (`CLI-08`).
-    #[pyo3(signature = (min_lnn_effect = 0.005, drop_empty_systematics = true, drop_zero_rate_backgrounds = false, min_rate = 0.0))]
+    #[pyo3(signature = (*, min_lnn_effect = 0.005, drop_empty_systematics = true, drop_zero_rate_backgrounds = false, min_rate = 0.0))]
     fn prune(
         &self,
         py: Python<'_>,
@@ -873,13 +873,11 @@ impl PyModel {
                 "min_rate must be finite, got {min_rate}"
             )));
         }
-        let opts = PruneOptions {
-            min_lnn_effect,
-            drop_empty_systematics,
-            drop_zero_rate_backgrounds,
-            min_rate,
-            ..PruneOptions::default()
-        };
+        let opts = PruneOptions::default()
+            .with_min_lnn_effect(min_lnn_effect)
+            .with_drop_empty_systematics(drop_empty_systematics)
+            .with_drop_zero_rate_backgrounds(drop_zero_rate_backgrounds)
+            .with_min_rate(min_rate);
         let bm = &self.inner;
         let (pruned_binned, summary) = py
             .detach(move || -> Result<(BinnedModel, String), CombineError> {
@@ -892,7 +890,7 @@ impl PyModel {
 
     /// Compute exact implicit-differentiation gradients `d(expected significance)/d(yield)` on
     /// the Asimov dataset at `r = expect_signal` (`Wave 5 R&D`).
-    #[pyo3(signature = (expect_signal = 1.0))]
+    #[pyo3(signature = (*, expect_signal = 1.0))]
     fn expected_significance_gradient<'py>(
         &self,
         py: Python<'py>,
@@ -910,7 +908,7 @@ impl PyModel {
 
     /// Compute exact implicit-differentiation gradients `d(poi_hat)/d(n_obs)` and
     /// `d(poi_hat)/d(rate)` via a single adjoint solve with the exact Hessian (`Wave 5 R&D`).
-    #[pyo3(signature = (poi_name = None))]
+    #[pyo3(signature = (*, poi_name = None))]
     fn fit_poi_gradient<'py>(
         &self,
         py: Python<'py>,
@@ -928,7 +926,7 @@ impl PyModel {
 
     /// Assess whether asymptotic Wilks/Wald approximations are reliable for this model,
     /// optionally running a small adaptive toy calibration check (`Wave 5 R&D`).
-    #[pyo3(signature = (toy_check_count = None, always_run_toy_check = false, seed = 42))]
+    #[pyo3(signature = (*, toy_check_count = None, always_run_toy_check = false, seed = 42))]
     fn asymptotic_validity<'py>(
         &self,
         py: Python<'py>,
@@ -936,12 +934,10 @@ impl PyModel {
         always_run_toy_check: bool,
         seed: u64,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let opts = AsymptoticValidityOptions {
-            toy_check_count,
-            always_run_toy_check,
-            toy_seed: seed,
-            ..AsymptoticValidityOptions::default()
-        };
+        let opts = AsymptoticValidityOptions::default()
+            .with_toy_check_count(toy_check_count)
+            .with_always_run_toy_check(always_run_toy_check)
+            .with_toy_seed(seed);
         let bm = &self.inner;
         let json_str = py
             .detach(move || -> Result<String, CombineError> {
@@ -1004,7 +1000,7 @@ impl PyWorkspace {
     /// or HS3 `.hs3`), storing its SHA-256 provenance digest and honoring `apply_snapshot`.
     #[classmethod]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (path, ws_name = None, pdf_name = None, data_name = None, pois = None, mass = None, apply_snapshot = None, strict = false))]
+    #[pyo3(signature = (path, *, ws_name = None, pdf_name = None, data_name = None, pois = None, mass = None, apply_snapshot = None, strict = false))]
     fn load_workspace(
         _cls: &Bound<'_, PyType>,
         py: Python<'_>,
@@ -1036,7 +1032,7 @@ impl PyWorkspace {
     /// Parse and compile an in-memory declarative TOML workspace string.
     #[classmethod]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (text, pdf_name = None, data_name = None, pois = None, mass = None, apply_snapshot = None, strict = false))]
+    #[pyo3(signature = (text, *, pdf_name = None, data_name = None, pois = None, mass = None, apply_snapshot = None, strict = false))]
     fn from_toml(
         _cls: &Bound<'_, PyType>,
         py: Python<'_>,
@@ -1113,12 +1109,13 @@ impl PyWorkspace {
 
     /// Export this workspace as lossless pretty-printed HS3 `v0.2` JSON.
     fn export_hs3_json(&self) -> PyResult<String> {
-        export_hs3_json(self.inner.graph()).map_err(legacy_err_to_py)
+        export_hs3_json_typed(self.inner.graph())
+            .map_err(|e| combine_err_to_py(CombineError::from(e)))
     }
 
     /// Run a maximum-likelihood fit via `hep_combine::api::fit` (automatically using discrete
     /// profiling when `has_multipdf` is true).
-    #[pyo3(signature = (fixed = None, r_min = None, r_max = None, include_covariance = true))]
+    #[pyo3(signature = (*, fixed = None, r_min = None, r_max = None, include_covariance = true))]
     fn fit(
         &self,
         py: Python<'_>,
@@ -1146,7 +1143,7 @@ impl PyWorkspace {
     /// Run an unbinned/binned/hybrid parametric (or `RooMultiPdf` discrete-profiled) fit via
     /// `hep_combine::api::fit`, honoring optional compilation overrides and `apply_snapshot`.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (fixed = None, pdf_name = None, data_name = None, pois = None, mass = None, apply_snapshot = None, r_min = None, r_max = None, include_covariance = true))]
+    #[pyo3(signature = (*, fixed = None, pdf_name = None, data_name = None, pois = None, mass = None, apply_snapshot = None, r_min = None, r_max = None, include_covariance = true))]
     fn parametric_fit(
         &self,
         py: Python<'_>,
@@ -1180,7 +1177,7 @@ impl PyWorkspace {
 
     /// Compute asymptotic upper limits via `hep_combine::api::asymptotic_limits`.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (cl = 0.95, qtilde = true, rule = "CLs", blind = false, expected_only = false, observed_only = false, signal_for_expected = 0.0, r_min = None))]
+    #[pyo3(signature = (*, cl = 0.95, qtilde = true, rule = "CLs", blind = false, expected_only = false, observed_only = false, signal_for_expected = 0.0, r_min = None))]
     fn limits<'py>(
         &self,
         py: Python<'py>,
@@ -1216,13 +1213,13 @@ impl PyWorkspace {
     }
 
     /// Compute profile-likelihood discovery significance via `hep_combine::api::significance`.
-    #[pyo3(signature = (uncapped = false, expected = false, expect_signal = 1.0, null_signal = 0.0, r_min = None))]
+    #[pyo3(signature = (*, expected = false, expect_signal = 1.0, uncapped = false, null_signal = 0.0, r_min = None))]
     fn significance<'py>(
         &self,
         py: Python<'py>,
-        uncapped: bool,
         expected: bool,
         expect_signal: f64,
+        uncapped: bool,
         null_signal: f64,
         r_min: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
@@ -1247,7 +1244,7 @@ impl PyWorkspace {
     /// Compute a 1D profiled `2 * Delta NLL` scan via `hep_combine::api::profile_scan`
     /// (automatically using discrete profiling when `has_multipdf` is true).
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (poi = None, points = 25, r_min = None, r_max = None, align_edges = true, fast_scan = false))]
+    #[pyo3(signature = (*, poi = None, points = 25, r_min = None, r_max = None, align_edges = true, fast_scan = false))]
     fn profile_scan<'py>(
         &self,
         py: Python<'py>,
@@ -1283,7 +1280,7 @@ impl PyWorkspace {
 
     /// Run a 1D `RooMultiPdf` discrete-profiling envelope scan via `hep_combine::api::envelope_scan`.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (poi = None, points = None, n_points = 21, min_val = None, max_val = None, fixed = None, strategy = "auto", pdf_name = None, data_name = None, mass = None, apply_snapshot = None))]
+    #[pyo3(signature = (*, poi = None, points = None, n_points = 21, min_val = None, max_val = None, fixed = None, strategy = "auto", pdf_name = None, data_name = None, mass = None, apply_snapshot = None))]
     fn envelope_scan<'py>(
         &self,
         py: Python<'py>,
@@ -1345,7 +1342,7 @@ impl PyWorkspace {
 
     /// Run a single-command discrete-profiling bias study over frequentist toys.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (n_toys = 50, injected_signals = None, fit_fixed_combos = true, seed = 42, pull_threshold = 0.14, strategy = "auto", poi = None, pdf_name = None, data_name = None, mass = None, apply_snapshot = None))]
+    #[pyo3(signature = (*, n_toys = 50, injected_signals = None, fit_fixed_combos = true, seed = 42, pull_threshold = 0.14, strategy = "auto", poi = None, pdf_name = None, data_name = None, mass = None, apply_snapshot = None))]
     fn bias_study<'py>(
         &self,
         py: Python<'py>,
@@ -1362,15 +1359,14 @@ impl PyWorkspace {
         apply_snapshot: Option<String>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let strat = parse_engine_strategy(strategy)?;
-        let cfg = BiasStudyConfig {
-            truth_combos: Vec::new(),
-            fit_fixed_combos,
-            injected_signals: injected_signals.unwrap_or_else(|| vec![0.0, 1.0]),
-            n_toys,
-            seed,
-            strategy: strat,
-            pull_threshold,
-        };
+        let cfg = BiasStudyConfig::default()
+            .with_truth_combos(Vec::new())
+            .with_fit_fixed_combos(fit_fixed_combos)
+            .with_injected_signals(injected_signals.unwrap_or_else(|| vec![0.0, 1.0]))
+            .with_n_toys(n_toys)
+            .with_seed(seed)
+            .with_strategy(strat)
+            .with_pull_threshold(pull_threshold);
         let recompile_pois = poi.map(|p| vec![p]);
 
         let (res, prov) = py
@@ -1394,10 +1390,8 @@ impl PyWorkspace {
                             "workspace has no RooMultiPdf discrete slots for bias_study".into(),
                         ));
                     }
-                    let dm = DiscreteModel::from_compiled(ws.compiled())
-                        .map_err(CombineError::classify)?;
-                    let bias = run_bias_study(&dm, &cfg, &::hep_combine::quiet)
-                        .map_err(CombineError::classify)?;
+                    let dm = DiscreteModel::from_compiled_typed(ws.compiled())?;
+                    let bias = run_bias_study_typed(&dm, &cfg, &::hep_combine::quiet)?;
                     let prov = ws.provenance_for("bias_study").with_seed(seed);
                     Ok((bias, prov))
                 },
@@ -1407,6 +1401,7 @@ impl PyWorkspace {
         let d = PyDict::new(py);
         d.set_item("poi", &res.poi)?;
         d.set_item("pull_threshold", finite_opt(res.pull_threshold))?;
+        d.set_item("overall_verdict", res.overall_verdict.as_json_str())?;
         d.set_item("all_passed", res.all_passed)?;
         d.set_item("summary_table", res.summary_table())?;
         d.set_item("json", res.to_json())?;
@@ -1419,11 +1414,14 @@ impl PyWorkspace {
             entry.set_item("injected_mu", finite_opt(c.injected_mu))?;
             entry.set_item("n_converged", c.n_converged)?;
             entry.set_item("n_toys", c.n_toys)?;
+            entry.set_item("n_at_poi_bound", c.n_at_poi_bound)?;
+            entry.set_item("n_no_crossing", c.n_no_crossing)?;
             entry.set_item("mean_pull", finite_opt(c.mean_pull))?;
             entry.set_item("median_pull", finite_opt(c.median_pull))?;
             entry.set_item("pull_width", finite_opt(c.pull_width))?;
             entry.set_item("mean_bias_mu", finite_opt(c.mean_bias_mu))?;
             entry.set_item("coverage_68", finite_opt(c.coverage_68))?;
+            entry.set_item("verdict", c.verdict.as_json_str())?;
             entry.set_item("passed", c.passed)?;
             cells.append(entry)?;
         }
@@ -1453,7 +1451,7 @@ impl PyWorkspace {
 /// or HS3 `.hs3`), storing its SHA-256 provenance digest and honoring `apply_snapshot`.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (path, ws_name = None, pdf_name = None, data_name = None, pois = None, mass = None, apply_snapshot = None, strict = false))]
+#[pyo3(signature = (path, *, ws_name = None, pdf_name = None, data_name = None, pois = None, mass = None, apply_snapshot = None, strict = false))]
 fn load_workspace(
     py: Python<'_>,
     path: &str,
@@ -1484,7 +1482,7 @@ fn load_workspace(
 /// Run a maximum-likelihood fit via `hep_combine::api` and return a structured dict with provenance.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (path, mass = "120", fixed = None, r_min = None, r_max = None, starts = 0, seed = 1, include_covariance = true))]
+#[pyo3(signature = (path, *, mass = "120", fixed = None, r_min = None, r_max = None, starts = 0, seed = 1, include_covariance = true))]
 fn api_fit<'py>(
     py: Python<'py>,
     path: &str,
@@ -1522,7 +1520,7 @@ fn api_fit<'py>(
 /// Compute asymptotic CLs/Pmu upper limits via `hep_combine::api` and return a structured dict with provenance.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (path, mass = "120", cl = 0.95, qtilde = true, rule = "CLs", blind = false, expected_only = false, observed_only = false, signal_for_expected = 0.0, r_min = None))]
+#[pyo3(signature = (path, *, mass = "120", cl = 0.95, qtilde = true, rule = "CLs", blind = false, expected_only = false, observed_only = false, signal_for_expected = 0.0, r_min = None))]
 fn api_limits<'py>(
     py: Python<'py>,
     path: &str,
@@ -1563,7 +1561,7 @@ fn api_limits<'py>(
 /// Compute profile-likelihood discovery significance via `hep_combine::api` and return a structured dict with provenance.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (path, mass = "120", expected = false, expect_signal = 1.0, uncapped = false, null_signal = 0.0, r_min = None))]
+#[pyo3(signature = (path, *, mass = "120", expected = false, expect_signal = 1.0, uncapped = false, null_signal = 0.0, r_min = None))]
 fn api_significance<'py>(
     py: Python<'py>,
     path: &str,
@@ -1606,7 +1604,7 @@ fn provenance_sha256(py: Python<'_>, path: &str) -> PyResult<String> {
 /// `sqrt(sumw2) / count <= max_rel_err` (respecting `min_bins`).
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (edges, counts, sumw2, min_yield = 0.0, max_rel_err = 0.3, min_bins = 1, direction = "high_to_low"))]
+#[pyo3(signature = (edges, counts, sumw2, *, min_yield = 0.0, max_rel_err = 0.3, min_bins = 1, direction = "high_to_low"))]
 fn auto_rebin<'py>(
     py: Python<'py>,
     edges: Vec<f64>,
@@ -1618,12 +1616,11 @@ fn auto_rebin<'py>(
     direction: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
     let dir = parse_merge_direction(direction)?;
-    let opts = AutoRebinOptions {
-        min_yield,
-        max_rel_err,
-        min_bins,
-        direction: dir,
-    };
+    let opts = AutoRebinOptions::default()
+        .with_min_yield(min_yield)
+        .with_max_rel_err(max_rel_err)
+        .with_min_bins(min_bins)
+        .with_direction(dir);
     let res = rust_auto_rebin(&edges, &counts, &sumw2, &opts).map_err(PyValueError::new_err)?;
     rebinned_to_dict(py, &res)
 }
@@ -1651,6 +1648,7 @@ fn apply_rebin_map<'py>(
 #[pyo3(signature = (
     card_path,
     points_json_or_list,
+    *,
     mass = "120",
     compute_limits = true,
     compute_significance = true,
@@ -1709,7 +1707,7 @@ fn signal_grid<'py>(
 
 /// Compute exact `d(expected significance)/d(yield)` arrays for a datacard (`Wave 5 R&D`).
 #[pyfunction]
-#[pyo3(signature = (card_path, expect_signal = 1.0, mass = "120"))]
+#[pyo3(signature = (card_path, *, expect_signal = 1.0, mass = "120"))]
 fn expected_significance_gradient<'py>(
     py: Python<'py>,
     card_path: &str,
@@ -1730,7 +1728,7 @@ fn expected_significance_gradient<'py>(
 
 /// Assess asymptotic validity for a datacard (`Wave 5 R&D`).
 #[pyfunction]
-#[pyo3(signature = (card_path, toy_check_count = None, always_run_toy_check = false, seed = 42, mass = "120"))]
+#[pyo3(signature = (card_path, *, toy_check_count = None, always_run_toy_check = false, seed = 42, mass = "120"))]
 fn asymptotic_validity<'py>(
     py: Python<'py>,
     card_path: &str,
@@ -1741,12 +1739,10 @@ fn asymptotic_validity<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let path_owned = card_path.to_string();
     let mass_owned = mass.to_string();
-    let opts = AsymptoticValidityOptions {
-        toy_check_count,
-        always_run_toy_check,
-        toy_seed: seed,
-        ..AsymptoticValidityOptions::default()
-    };
+    let opts = AsymptoticValidityOptions::default()
+        .with_toy_check_count(toy_check_count)
+        .with_always_run_toy_check(always_run_toy_check)
+        .with_toy_seed(seed);
     let json_str = py
         .detach(move || -> Result<String, CombineError> {
             let model = rust_load_binned(&path_owned, &mass_owned)?;

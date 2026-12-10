@@ -52,7 +52,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::error::{EngineError, EngineResult};
-use crate::fit::{fit_typed, hesse_typed, minimize_typed, Metric};
+use crate::fit::{fit, hesse_typed, minimize_typed, Metric};
 use crate::krylov::{hinv_solve, nll_grad_hvp, poi_covariance_matrix_free};
 use crate::lbfgs;
 use crate::likelihood::{
@@ -74,6 +74,7 @@ use crate::stats::{LimitRule, LimitsOptions, SignificanceOptions, QUANTILES};
 /// Accepts either a positional `Vec<f64>` matching the canonical signal-cell order of the base
 /// model (`Model::is_signal`), or a keyed map (`"bin/proc"` or `"bin"` when a bin contains a
 /// single signal process; omitted signal cells default to `0.0`).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum SignalRates {
@@ -96,6 +97,7 @@ impl From<BTreeMap<String, f64>> for SignalRates {
 }
 
 /// Specification of one signal hypothesis (mass point / template) in a signal-grid scan.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SignalPointSpec {
     /// Human-readable identifier (e.g. `"m300_250"` or `"Higgs_m125"`).
@@ -162,6 +164,7 @@ impl SignalPointSpec {
 }
 
 /// Configuration for [`run_signal_grid`] / [`run_signal_grid_typed`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct SignalGridOptions {
     /// Compute observed and 5 expected asymptotic upper-limit quantiles (`-2σ..+2σ`, default `true`).
@@ -199,7 +202,58 @@ impl Default for SignalGridOptions {
     }
 }
 
+impl SignalGridOptions {
+    /// Enable or disable observed and expected asymptotic upper-limit computation.
+    pub fn with_compute_limits(mut self, compute_limits: bool) -> Self {
+        self.compute_limits = compute_limits;
+        self
+    }
+
+    /// Enable or disable observed and expected discovery significance computation.
+    pub fn with_compute_significance(mut self, compute_significance: bool) -> Self {
+        self.compute_significance = compute_significance;
+        self
+    }
+
+    /// Override the primary POI lower bound.
+    pub fn with_r_min(mut self, r_min: Option<f64>) -> Self {
+        self.r_min = r_min;
+        self
+    }
+
+    /// Override the primary POI upper bound.
+    pub fn with_r_max(mut self, r_max: Option<f64>) -> Self {
+        self.r_max = r_max;
+        self
+    }
+
+    /// Enable or disable blind mode (pre-fit expected limits/significance only).
+    pub fn with_blind(mut self, blind: bool) -> Self {
+        self.blind = blind;
+        self
+    }
+
+    /// Enable or disable parallel evaluation across signal points via `rayon`.
+    pub fn with_parallel(mut self, parallel: bool) -> Self {
+        self.parallel = parallel;
+        self
+    }
+
+    /// Set the asymptotic limits options used at each signal point.
+    pub fn with_limits_options(mut self, limits_options: LimitsOptions) -> Self {
+        self.limits_options = limits_options;
+        self
+    }
+
+    /// Set the discovery significance options used at each signal point.
+    pub fn with_significance_options(mut self, significance_options: SignificanceOptions) -> Self {
+        self.significance_options = significance_options;
+        self
+    }
+}
+
 /// Per-point statistical inference results from a shared-background signal-grid scan.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SignalGridPointResult {
     /// Signal hypothesis label copied from [`SignalPointSpec::label`].
@@ -234,6 +288,7 @@ pub struct SignalGridPointResult {
 }
 
 /// Complete output of a shared-background signal-grid scan.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SignalGridResult {
     /// Wall-clock time (ms) spent fitting and factoring the shared background model once.
@@ -657,7 +712,7 @@ fn polish_global_minimum(
         }
 
         if !model.exotic_constraints.is_empty() {
-            if let Ok(pol) = fit_typed(model, &[], Some(point), &crate::quiet) {
+            if let Ok(pol) = fit(model, &[], Some(point), &crate::quiet) {
                 *evals += 2;
                 if pol.nll.is_finite() && pol.nll <= *nll + 1e-12 {
                     *point = pol.point;
@@ -686,9 +741,9 @@ fn polish_global_minimum(
         };
         *evals += pcg.iterations + 1;
         if pcg.negative_curvature || !pcg.solution.iter().all(|v| v.is_finite()) {
-            // Fall back to damped dense Newton `fit_typed` if local curvature is indefinite
+            // Fall back to damped dense Newton `fit` if local curvature is indefinite
             if max_free_g > 1e-7 {
-                if let Ok(pol) = fit_typed(model, &[], Some(point), &crate::quiet) {
+                if let Ok(pol) = fit(model, &[], Some(point), &crate::quiet) {
                     *evals += 2;
                     if pol.nll.is_finite() && pol.nll <= *nll + 1e-12 {
                         *point = pol.point;
@@ -825,7 +880,7 @@ impl SharedBackgroundCache {
         let fixed_r0 = [(poi_name.clone(), 0.0)];
 
         if need_obs_bg && bg_invariant {
-            let b_fit = fit_typed(&work_base, &fixed_r0, None, &crate::quiet)?;
+            let b_fit = fit(&work_base, &fixed_r0, None, &crate::quiet)?;
             let (b_point, b_nll) = if b_fit.nll.is_finite() {
                 if !b_fit.converged {
                     bg_obs_diagnostic = Some(format!(
@@ -1582,6 +1637,50 @@ fn validate_signal_grid_structural_invariance(base_model: &Model) -> EngineResul
         ));
     }
 
+    Ok(())
+}
+
+/// Validate that `card` does not declare `autoMCStats <threshold> 1` (`include_signal = true`
+/// with `threshold > 0`) on any channel carrying a signal process (`REV-10`).
+///
+/// Varying signal yields across signal-grid points can flip bins across `threshold` between merged
+/// Barlow–Beeston-lite and per-process MC-stat parameters, breaking the shared-background model
+/// structure assumption.
+pub(crate) fn validate_card_auto_mc_stats_for_signal_grid(
+    card: &crate::datacard::Datacard,
+    base_model: &Model,
+    point_label: Option<&str>,
+) -> EngineResult<()> {
+    if card.shapes.is_empty() || card.auto_mc_stats.is_empty() {
+        return Ok(());
+    }
+    let mut sig_channels: Vec<&str> = Vec::new();
+    for (c, &is_sig) in base_model.is_signal.iter().enumerate() {
+        if is_sig {
+            let ch = base_model.channel_of[base_model.cell_bin[c]].as_str();
+            if !sig_channels.contains(&ch) {
+                sig_channels.push(ch);
+            }
+        }
+    }
+    for a in &card.auto_mc_stats {
+        if a.include_signal
+            && a.threshold > 0.0
+            && sig_channels.iter().any(|ch| glob_match_channel(&a.channel, ch))
+        {
+            let prefix = point_label
+                .map(|lbl| format!("point '{lbl}': "))
+                .unwrap_or_default();
+            return Err(EngineError::unsupported(
+                "signal_grid_auto_mc_stats_include_signal",
+                format!(
+                    "{prefix}signal-grid does not support `autoMCStats {} 1` (include-signal=1 with threshold > 0 on channel '{}') because signal yields can switch bins between merged BB-lite and per-process MC-stat parameters across points. Use merged `autoMCStats 0` or run each per-signal datacard independently.",
+                    g(a.threshold, 6),
+                    a.channel
+                ),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -4445,28 +4544,11 @@ pub fn load_signal_grid_from_cards(
             .and_then(|s| s.to_str())
             .unwrap_or("point")
             .to_string();
-        let (pt_card, pt_model) = crate::load(&p_str, mass, &crate::quiet)
-            .map_err(|e| EngineError::parse_at(p_str, None, e))?;
+        let (pt_card, pt_model) = crate::load(&p_str, mass, &crate::quiet)?;
 
         // REV-10: Refuse `autoMCStats` with `include-signal = 1` and `threshold > 0` on any
         // signal channel because varying signal yields can toggle bins across the threshold.
-        if !pt_card.shapes.is_empty() {
-            for a in &pt_card.auto_mc_stats {
-                if a.include_signal
-                    && a.threshold > 0.0
-                    && sig_channels.iter().any(|ch| glob_match_channel(&a.channel, ch))
-                {
-                    return Err(EngineError::unsupported(
-                        "signal_grid_auto_mc_stats_include_signal",
-                        format!(
-                            "point '{label}': signal-grid does not support `autoMCStats {} 1` (include-signal=1 with threshold > 0 on channel '{}') because signal yields can switch bins between merged BB-lite and per-process MC-stat parameters across points. Use merged `autoMCStats 0` or run each per-signal datacard independently.",
-                            g(a.threshold, 6),
-                            a.channel
-                        ),
-                    ));
-                }
-            }
-        }
+        validate_card_auto_mc_stats_for_signal_grid(&pt_card, base_model, Some(&label))?;
 
         let mut meta = BTreeMap::new();
         if let Ok(masses) = crate::names::masses(&label) {

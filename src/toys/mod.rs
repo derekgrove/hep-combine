@@ -50,7 +50,7 @@ pub use feldman_cousins::{
 pub use hybrid_new::{
     compare_crn_pair, eval_hypo_test, eval_hypo_test_crn, eval_hypo_test_crn_with_sequence,
     eval_hypo_test_importance, eval_hypo_test_with_clb_refinement, generate_batch_script,
-    hybrid_new_limit, hybrid_new_limit_crn, hybrid_new_limit_crn_detailed,
+    hybrid_new_limit, hybrid_new_limit_crn, hybrid_new_limit_crn_detailed, hybrid_new_limit_typed,
     hybrid_new_significance, hybrid_new_significance_importance, is_converged, limit_accuracy,
     limit_from_grid, load_grid, load_grid_from_root, merge_grids, save_grid, summarize_crn_grid,
     BatchBackend, BatchBundle, BatchConfig, CrnHybridNewResult, CrnPairSummary, CrnSummary,

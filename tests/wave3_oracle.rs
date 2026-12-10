@@ -498,11 +498,7 @@ fn oracle_w3_o2_hs3_v02_full_discrete_roundtrip_parity() {
         assert_close(mu0_h, 125.0, 1e-12, 1e-12, "simul_2d HS3 snapshot mu0");
         assert_close(mu0_h, mu0_r, 1e-12, 1e-12, "simul_2d HS3 vs ROOT mu0");
 
-        let sig_opts = SignificanceOptions {
-            uncapped: true,
-            signal_for_significance: 125.0,
-            ..SignificanceOptions::default()
-        };
+        let sig_opts = SignificanceOptions::default().with_uncapped(true).with_signal_for_significance(125.0);
         assert_discrete_roundtrip(
             "simul_2d_ws",
             &dm_root,
@@ -1107,15 +1103,7 @@ data = "data_obs"
     assert_eq!(scan_json["points"].as_array().unwrap().len(), scan_grid.len());
 
     // Deterministic 3x3 (+ envelope = 12 cells) M x M bias study!
-    let bias_cfg = BiasStudyConfig {
-        truth_combos: Vec::new(), // all 3 active combos -> full 3x3 (+ envelope) matrix
-        fit_fixed_combos: true,
-        injected_signals: vec![1.0],
-        n_toys: 30,
-        seed: 20260606,
-        strategy: EnvelopeStrategy::Exhaustive,
-        pull_threshold: 0.35, // finite-sample 30-toy statistical fluctuation budget (~1.25/sqrt(30) ~ 0.23)
-    };
+    let bias_cfg = BiasStudyConfig::default().with_truth_combos(Vec::new()).with_fit_fixed_combos(true).with_injected_signals(vec![1.0]).with_n_toys(30).with_seed(20260606).with_strategy(EnvelopeStrategy::Exhaustive).with_pull_threshold(0.35);
     let study = run_bias_study(&dm1, &bias_cfg, &quiet).unwrap();
     assert_eq!(study.poi, "r");
     assert_eq!(study.cells.len(), 12, "3 truths x (3 fixed + 1 envelope) = 12 cells");
@@ -1164,15 +1152,7 @@ data = "data_obs"
     assert!(!study.summary_table().is_empty());
 
     // Verify deterministic bit-exact repeatability for a 2-toy check.
-    let small_cfg = BiasStudyConfig {
-        truth_combos: vec![vec![0]],
-        fit_fixed_combos: false,
-        injected_signals: vec![1.0],
-        n_toys: 3,
-        seed: 99999,
-        strategy: EnvelopeStrategy::Exhaustive,
-        pull_threshold: 0.5,
-    };
+    let small_cfg = BiasStudyConfig::default().with_truth_combos(vec![vec![0]]).with_fit_fixed_combos(false).with_injected_signals(vec![1.0]).with_n_toys(3).with_seed(99999).with_strategy(EnvelopeStrategy::Exhaustive).with_pull_threshold(0.5);
     let rep1 = run_bias_study(&dm1, &small_cfg, &quiet).unwrap();
     let rep2 = run_bias_study(&dm1, &small_cfg, &quiet).unwrap();
     assert_eq!(rep1.cells[0].pulls, rep2.cells[0].pulls, "bias-study must be bit-deterministic");
@@ -1210,19 +1190,13 @@ data = "data_obs"
             lumi_label: Some("138 fb$^{-1}$ (13 TeV)".into()),
             ..BiasPlotOptions::default()
         };
-        let single_study = hep_combine::discrete::BiasStudyResult {
-            poi: study.poi.clone(),
-            pull_threshold: study.pull_threshold,
-            cells: vec![study
-                .cells
-                .iter()
-                .find(|c| c.fit_label == "envelope")
-                .cloned()
-                .unwrap()],
-            overall_verdict: study.overall_verdict,
-            all_passed: study.all_passed,
-            warnings: study.warnings.clone(),
-        };
+        let mut single_study = study.clone();
+        single_study.cells = vec![study
+            .cells
+            .iter()
+            .find(|c| c.fit_label == "envelope")
+            .cloned()
+            .unwrap()];
         let hist_opts = BiasPlotOptions {
             mode: Some(BiasPlotMode::PullHistogram),
             title: Some("Envelope Pull Distribution".into()),

@@ -247,7 +247,7 @@ fn bayesian_jeffreys_prior_exact_reparameterization_invariance() {
     let ye_idx = model_g
         .add_yield_expr("g_sq", expr, vec![g_idx])
         .expect("add yield expr");
-    model_g.cell_yield_scale[0] = YieldScale::Expr(ye_idx);
+    model_g.structure_mut().cell_yield_scale[0] = YieldScale::Expr(ye_idx);
     model_g.constant.push(r_idx);
     model_g.redefine_pois(vec![g_idx]).expect("redefine POI g");
 
@@ -578,7 +578,7 @@ fn make_5bin_shape_model(obs: [f64; 5], bkg: [f64; 5], sig: [f64; 5]) -> Model {
     );
     let (_, mut model) = build_model(&card_txt);
     // Group all 5 bins into a single histogram channel `sr_hist` (matching shapes::expand).
-    model.channel_of = vec!["sr_hist".to_string(); 5];
+    model.structure_mut().channel_of = vec!["sr_hist".to_string(); 5];
     model
 }
 
@@ -620,7 +620,7 @@ fn gof_extra_exact_analytic_ks_and_ad_with_zero_count_bin() {
         [1.0, 1.0, 1.0, 1.0, 1.0],
     );
     // Split into chA (bins 0,2,3,4) and empty chB (bin 1 with obs=0).
-    two_ch.channel_of = vec![
+    two_ch.structure_mut().channel_of = vec![
         "chA".into(),
         "chB_empty".into(),
         "chA".into(),
@@ -1079,8 +1079,8 @@ rp_bkg param 1.0 0.2 [0.5,1.5]
 ";
     let (card, base_model) = build_model(card_txt);
     let ranged = base_model.with_combine_ranges(&card);
-    let lumi_idx = ranged.index("lumi");
-    let rp_idx = ranged.index("rp_bkg");
+    let lumi_idx = ranged.index("lumi").unwrap();
+    let rp_idx = ranged.index("rp_bkg").unwrap();
 
     assert_eq!(ranged.bounds[lumi_idx], (-7.0, 7.0));
     assert_eq!(ranged.bounds[rp_idx], (0.5, 1.5));

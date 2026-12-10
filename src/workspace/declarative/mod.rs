@@ -1,10 +1,10 @@
 //! Declarative TOML / JSON / HS3 v0.2-subset parametric & `MultiPdf` workspace frontend (`G2.04`–`G2.06`).
 //!
 //! Organized around one canonical schema registry ([`schema`]) driving:
-//! - [`toml_io`]: physicist-friendly declarative TOML/JSON parsing & export
-//! - [`hs3_io`]: standard HS3 `v0.2` JSON import & lossless export
-//! - [`validate`]: reference, domain, and PDF DAG acyclicity validation
-//! - [`inspect`]: human-readable terminal workspace summary
+//! - `toml_io`: physicist-friendly declarative TOML/JSON parsing & export
+//! - `hs3_io`: standard HS3 `v0.2` JSON import & lossless export
+//! - `validate`: reference, domain, and PDF DAG acyclicity validation
+//! - `inspect`: human-readable terminal workspace summary
 //!
 //! All existing public entry points are re-exported at the module root so external callers
 //! compile unchanged.
@@ -25,7 +25,7 @@ use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 use crate::workspace::graph::{RooFuncDef, RooWorkspaceGraph};
 use crate::workspace::read_rooworkspace;
 
-pub use hs3_io::{export_hs3_json, parse_hs3_json};
+pub use hs3_io::{export_hs3_json, export_hs3_json_typed, parse_hs3_json};
 pub use inspect::summarize_workspace;
 pub use schema::{
     classify_hs3_dialect, resolve_hs3_dist_kind, FuncKind, FuncSchemaSpec, Hs3Dialect, Hs3DistKind,

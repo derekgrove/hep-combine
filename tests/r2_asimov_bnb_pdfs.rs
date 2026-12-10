@@ -94,10 +94,7 @@ fn ext23_card_f1_f2_narrow_hgg_mhcon_and_resnuis() {
     .expect("compile card_F1.txt");
     let lim_f1 = asymptotic_limits_parametric(
         &compiled_f1.model,
-        &LimitsOptions {
-            blind: true,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_blind(true),
         &hep_combine::quiet,
     )
     .expect("asymptotic limits card_F1.txt");
@@ -122,10 +119,7 @@ fn ext23_card_f1_f2_narrow_hgg_mhcon_and_resnuis() {
     .expect("compile card_F2.txt");
     let lim_f2 = asymptotic_limits_parametric(
         &compiled_f2.model,
-        &LimitsOptions {
-            blind: true,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_blind(true),
         &hep_combine::quiet,
     )
     .expect("asymptotic limits card_F2.txt");
@@ -176,10 +170,7 @@ fn ext23_card_f1_f2_narrow_hgg_mhcon_and_resnuis() {
         .unwrap();
         let lim = asymptotic_limits_parametric(
             &m,
-            &LimitsOptions {
-                blind: true,
-                ..LimitsOptions::default()
-            },
+            &LimitsOptions::default().with_blind(true),
             &hep_combine::quiet,
         )
         .unwrap();
@@ -234,10 +225,7 @@ fn ext23_card_f1_f2_narrow_hgg_mhcon_and_resnuis() {
         .unwrap();
         let lim = asymptotic_limits_parametric(
             &m,
-            &LimitsOptions {
-                blind: true,
-                ..LimitsOptions::default()
-            },
+            &LimitsOptions::default().with_blind(true),
             &hep_combine::quiet,
         )
         .unwrap();
@@ -298,10 +286,7 @@ fn ext23_card_f1_f2_narrow_hgg_mhcon_and_resnuis() {
         .unwrap();
         let lim = asymptotic_limits_parametric(
             &m,
-            &LimitsOptions {
-                blind: true,
-                ..LimitsOptions::default()
-            },
+            &LimitsOptions::default().with_blind(true),
             &hep_combine::quiet,
         )
         .unwrap();
@@ -698,10 +683,7 @@ fn ext38_generic_pdf_hidden_peaks_sum_and_zero_integral_err() {
             .unwrap();
             m
         };
-        let lim_opts = LimitsOptions {
-            blind: true,
-            ..LimitsOptions::default()
-        };
+        let lim_opts = LimitsOptions::default().with_blind(true);
 
         // (a) Expanded quadratic hidden narrow peak at sn = 0.1 alongside wide Gaussian:
         let sn_q = 0.1_f64;

@@ -32,6 +32,7 @@ use crate::stats::asimov_signal;
 /// - `d_z0_d_background_bin[b]`: exact derivative of $Z_0$ with respect to bin $b$'s nominal
 ///   background yield $B_b$ (scaling all background cells in bin $b$ proportionally; equals
 ///   `d_z0_d_rate[c]` directly when bin $b$ has a single unit-shape background cell).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExpectedSignificanceSensitivity {
     /// Expected discovery significance $Z_0 = \sqrt{q_0} \ge 0$.
@@ -100,6 +101,7 @@ impl ExpectedSignificanceSensitivity {
 /// Exact adjoint implicit-differentiation sensitivities of a fitted parameter of interest $\hat r$
 /// with respect to every bin's observed count $n_{\text{obs}, b}$ and every cell's template rate
 /// `model.rate[c]` (`Wave 5 §6`).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct FitSensitivity {
     /// Name of the differentiated parameter of interest.

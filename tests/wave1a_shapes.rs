@@ -236,7 +236,7 @@ lumi lnN 1.02 1.02
     let (_, model_fake) = hep_combine::load(fake_path.to_str().unwrap(), "125", &quiet).unwrap();
     let fit_fake = fit(&model_fake, &[], None, &quiet).unwrap();
     assert!(fit_fake.converged);
-    assert_close(fit_fake.point[model_fake.index("r")], 1.0, 1e-6, 0.0, "FAKE r");
+    assert_close(fit_fake.point[model_fake.index("r").unwrap()], 1.0, 1e-6, 0.0, "FAKE r");
 }
 
 // ============================================================================
@@ -333,7 +333,7 @@ lumi lnN 1.02 1.02
     let fit_a = fit(&model_a, &[], None, &quiet).unwrap();
     assert!(fit_a.converged);
     assert_close(
-        fit_a.point[model_a.index("r")],
+        fit_a.point[model_a.index("r").unwrap()],
         2.9108,
         5e-4,
         0.0,

@@ -89,7 +89,7 @@ alpha  param 1.0 0.25
     let mut model = parse_model(card_txt);
 
     // Add vertical morphing template across bkgA cells (indices 1, 4, 7, 10)
-    let sh_idx = model.index("sh_nuis");
+    let sh_idx = model.index("sh_nuis").unwrap();
     let bkg_a_tmpl = Template {
         cells: vec![1, 4, 7, 10],
         h0: vec![45.0, 75.0, 38.0, 140.0],
@@ -106,16 +106,16 @@ alpha  param 1.0 0.25
         integral: 298.0,
         err: vec![0.0; 4],
     };
-    model.templates = vec![bkg_a_tmpl];
+    model.structure_mut().templates = vec![bkg_a_tmpl];
     // For Density template cells, rate holds the total template integral (298.0) so rate * f_b = h0_b
     for &c in &[1usize, 4, 7, 10] {
-        model.rate[c] = 298.0;
+        model.structure_mut().rate[c] = 298.0;
     }
 
     // Enable autoMCStats BB-lite on all 4 bins with realistic relative MC errors
     model.bb = vec![true; 4];
     for i in 0..model.cells.len() {
-        model.rel_err[i] = if model.is_signal[i] { 0.04 } else { 0.06 };
+        model.structure_mut().rel_err[i] = if model.is_signal[i] { 0.04 } else { 0.06 };
     }
     model
 }
@@ -142,7 +142,7 @@ alpha  rateParam * bkgA 1.0 [0.2,4.0]
     let mut model = parse_model(card_txt);
     model.bb = vec![true; 4];
     for i in 0..model.cells.len() {
-        model.rel_err[i] = if model.is_signal[i] { 0.05 } else { 0.07 };
+        model.structure_mut().rel_err[i] = if model.is_signal[i] { 0.05 } else { 0.07 };
     }
     model
 }
@@ -167,14 +167,14 @@ fn exact_hessian_matches_fd_lnn_shape_rateparam_bblite() {
         let model = rich_physics_model().with_mc_stat_model(mc_mode);
         let mut p = model.initial.clone();
         // Mix inside asymmetric smoothstep (|theta|<0.5) and outside (|theta|>0.5), plus shape morphing
-        p[model.index("lumi")] = 0.18;
-        p[model.index("jes")] = -0.27;
-        p[model.index("btag")] = 0.72;
-        p[model.index("pdf")] = -0.35;
-        p[model.index("trig")] = 0.12;
-        p[model.index("sh_nuis")] = 0.41;
-        p[model.index("alpha")] = 1.08;
-        p[model.index("r")] = 1.15;
+        p[model.index("lumi").unwrap()] = 0.18;
+        p[model.index("jes").unwrap()] = -0.27;
+        p[model.index("btag").unwrap()] = 0.72;
+        p[model.index("pdf").unwrap()] = -0.35;
+        p[model.index("trig").unwrap()] = 0.12;
+        p[model.index("sh_nuis").unwrap()] = 0.41;
+        p[model.index("alpha").unwrap()] = 1.08;
+        p[model.index("r").unwrap()] = 1.15;
 
         // Free count is 8 (>= 8 -> exercises rayon parallel path!)
         let eh = exact_hessian(&model, &p, &[]);
@@ -216,7 +216,7 @@ fn exact_hessian_matches_fd_lnn_shape_rateparam_bblite() {
             "{mc_mode:?}: exact_hessian_full differs from exact_hessian by {diff_full:.3e}"
         );
 
-        let fixed_subset = vec![model.index("pdf"), model.index("trig"), model.index("lumi")];
+        let fixed_subset = vec![model.index("pdf").unwrap(), model.index("trig").unwrap(), model.index("lumi").unwrap()];
         let eh_seq = exact_hessian(&model, &p, &fixed_subset);
         assert_eq!(eh_seq.dim(), 5);
         for (ri, &ki) in eh_seq.free_indices.iter().enumerate() {
@@ -447,7 +447,7 @@ bkg_s  lnN   -        -        1.10     -        -        1.12
     let mut m2 = parse_model(two_poi_card);
     let r_ggh = m2.add_parameter("r_ggH", 1.0, (0.0, 5.0)).expect("add r_ggH");
     let r_vbf = m2.add_parameter("r_VBF", 1.0, (0.0, 5.0)).expect("add r_VBF");
-    let r_old = m2.index("r");
+    let r_old = m2.index("r").unwrap();
     m2.constant.push(r_old);
     let scales: Vec<YieldScale> = m2
         .cells
@@ -492,14 +492,7 @@ fn tangent_continuation_1d_smooth_eval_budget_and_accuracy() {
     let poi_idx = model.primary_poi();
     model.bounds[poi_idx] = (0.2, 2.2);
 
-    let std_opts = MultiDimOptions {
-        algo: MultiDimAlgo::Grid,
-        parameters: vec!["r".into()],
-        points: 31,
-        align_edges: true,
-        tangent_continuation: false,
-        ..Default::default()
-    };
+    let std_opts = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_parameters(vec!["r".into()]).with_points(31).with_align_edges(true).with_tangent_continuation(false);
     let std_res = multi_dim_fit(&model, &std_opts, &hep_combine::quiet).expect("std grid");
     let tan_res = scan_1d_predictor_corrector(&model, "r", 0.2, 2.2, 31, true, &hep_combine::quiet)
         .expect("tangent grid");
@@ -560,7 +553,7 @@ lumi    lnN  1.03    1.03    1.03    1.03    1.03    1.03
 bkg_scale rateParam * bkg 1.0 [0.85,1.15]
 ";
     let mut model = parse_model(card_txt);
-    let ms_idx = model.index("morph_s");
+    let ms_idx = model.index("morph_s").unwrap();
     let bkg_tmpl = Template {
         cells: vec![1, 3, 5],
         h0: vec![55.0, 75.0, 45.0],
@@ -577,30 +570,19 @@ bkg_scale rateParam * bkg 1.0 [0.85,1.15]
         integral: 175.0,
         err: vec![0.0; 3],
     };
-    model.templates = vec![bkg_tmpl];
+    model.structure_mut().templates = vec![bkg_tmpl];
     for &c in &[1usize, 3, 5] {
-        model.rate[c] = 175.0;
+        model.structure_mut().rate[c] = 175.0;
     }
     model.bb = vec![true, true, true];
-    model.rel_err = vec![0.04, 0.12, 0.04, 0.12, 0.04, 0.12];
+    model.structure_mut().rel_err = vec![0.04, 0.12, 0.04, 0.12, 0.04, 0.12];
     model.bb_range = Some(1.5);
     let poi_idx = model.primary_poi();
     model.bounds[poi_idx] = (0.0, 4.5);
 
-    let std_opts = MultiDimOptions {
-        algo: MultiDimAlgo::Grid,
-        parameters: vec!["r".into()],
-        points: 31,
-        align_edges: true,
-        tangent_continuation: false,
-        track_parameters: vec!["morph_s".into(), "bkg_scale".into()],
-        ..Default::default()
-    };
+    let std_opts = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_parameters(vec!["r".into()]).with_points(31).with_align_edges(true).with_tangent_continuation(false).with_track_parameters(vec!["morph_s".into(), "bkg_scale".into()]);
     let std_res = multi_dim_fit(&model, &std_opts, &hep_combine::quiet).expect("std kink grid");
-    let tan_opts = MultiDimOptions {
-        tangent_continuation: true,
-        ..std_opts
-    };
+    let tan_opts = std_opts.with_tangent_continuation(true);
     let tan_res = multi_dim_fit_tangent(&model, &tan_opts, &hep_combine::quiet).expect("tangent kink grid");
 
     // Confirm the scan genuinely crosses |morph_s| = 1 and hits the bkg_scale bound!
@@ -666,7 +648,7 @@ jes    lnN   0.95/1.06 0.93/1.08 1.03   0.96/1.05 0.94/1.07 1.04
     let mut model = parse_model(card_txt);
     let r_ggh = model.add_parameter("r_ggH", 1.0, (0.2, 2.0)).expect("add r_ggH");
     let r_vbf = model.add_parameter("r_VBF", 1.0, (0.2, 2.0)).expect("add r_VBF");
-    let r_old = model.index("r");
+    let r_old = model.index("r").unwrap();
     model.constant.push(r_old);
     let scales: Vec<YieldScale> = model
         .cells
@@ -680,13 +662,7 @@ jes    lnN   0.95/1.06 0.93/1.08 1.03   0.96/1.05 0.94/1.07 1.04
     model.structure_mut().cell_yield_scale = scales;
     model.redefine_pois(vec![r_ggh, r_vbf]).expect("redefine 2-POI");
 
-    let std_opts = MultiDimOptions {
-        algo: MultiDimAlgo::Grid,
-        grid_points: vec![7, 7],
-        align_edges: true,
-        tangent_continuation: false,
-        ..Default::default()
-    };
+    let std_opts = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_grid_points(vec![7, 7]).with_align_edges(true).with_tangent_continuation(false);
     let std_res = multi_dim_fit(&model, &std_opts, &hep_combine::quiet).expect("std 2D grid");
     let tan_res = multi_dim_fit_tangent(&model, &std_opts, &hep_combine::quiet).expect("tan 2D grid");
 
@@ -720,11 +696,7 @@ fn expected_significance_gradient_vs_central_fd_correlated_lnn_rateparam_bblite(
             .expect("expected_significance_gradient succeeds");
 
         // Verify z0 and q0 match `stats::significance_with` directly
-        let sig_opts = SignificanceOptions {
-            expected: true,
-            expect_signal: expect_sig,
-            ..Default::default()
-        };
+        let sig_opts = SignificanceOptions::default().with_expected(true).with_expect_signal(expect_sig);
         let sig_ref = significance_with(&model, &sig_opts, &hep_combine::quiet)
             .expect("significance_with");
         assert_rel_close(sens.z0, sig_ref.significance, 1e-9, 1e-10, "z0 vs significance_with");
@@ -741,8 +713,8 @@ fn expected_significance_gradient_vs_central_fd_correlated_lnn_rateparam_bblite(
             let eps = 1e-4 * model.rate[i].abs().max(1.0);
             let mut m_up = model.clone();
             let mut m_dn = model.clone();
-            m_up.rate[i] += eps;
-            m_dn.rate[i] -= eps;
+            m_up.structure_mut().rate[i] += eps;
+            m_dn.structure_mut().rate[i] -= eps;
             let (z_up, q_up) = eval_z_q(&m_up);
             let (z_dn, q_dn) = eval_z_q(&m_dn);
             let fd_z = (z_up - z_dn) / (2.0 * eps);
@@ -778,8 +750,8 @@ fn expected_significance_gradient_vs_central_fd_correlated_lnn_rateparam_bblite(
             let mut ms_dn = model.clone();
             for i in 0..model.cells.len() {
                 if model.cell_bin[i] == j && model.is_signal[i] {
-                    ms_up.rate[i] *= 1.0 + eps_s / s_nom;
-                    ms_dn.rate[i] *= 1.0 - eps_s / s_nom;
+                    ms_up.structure_mut().rate[i] *= 1.0 + eps_s / s_nom;
+                    ms_dn.structure_mut().rate[i] *= 1.0 - eps_s / s_nom;
                 }
             }
             let fd_zs = (eval_z_q(&ms_up).0 - eval_z_q(&ms_dn).0) / (2.0 * eps_s);
@@ -802,8 +774,8 @@ fn expected_significance_gradient_vs_central_fd_correlated_lnn_rateparam_bblite(
             let mut mb_dn = model.clone();
             for i in 0..model.cells.len() {
                 if model.cell_bin[i] == j && !model.is_signal[i] {
-                    mb_up.rate[i] *= 1.0 + eps_b / b_nom;
-                    mb_dn.rate[i] *= 1.0 - eps_b / b_nom;
+                    mb_up.structure_mut().rate[i] *= 1.0 + eps_b / b_nom;
+                    mb_dn.structure_mut().rate[i] *= 1.0 - eps_b / b_nom;
                 }
             }
             let fd_zb = (eval_z_q(&mb_up).0 - eval_z_q(&mb_dn).0) / (2.0 * eps_b);
@@ -883,8 +855,8 @@ fn fit_poi_gradient_vs_central_fd_correlated_lnn_shape_rateparam_bblite() {
             let eps = 1e-5 * model.rate[i].abs().max(1.0);
             let mut m_up = model.clone();
             let mut m_dn = model.clone();
-            m_up.rate[i] += eps;
-            m_dn.rate[i] -= eps;
+            m_up.structure_mut().rate[i] += eps;
+            m_dn.structure_mut().rate[i] -= eps;
             let fd = (eval_r_hat(&m_up) - eval_r_hat(&m_dn)) / (2.0 * eps);
             let rel = (sens.d_poi_d_rate[i] - fd).abs() / fd.abs().max(1e-12);
             max_rel_rate = max_rel_rate.max(rel);
@@ -911,7 +883,7 @@ fn fit_poi_gradient_vs_central_fd_correlated_lnn_shape_rateparam_bblite() {
     // Also test active-bound handling:
     // (a) An unrelated nuisance pinned at its box bound still gives exact dr_hat/dn_obs!
     let mut m_bound = multi_bin_counting_bb_model();
-    let alpha_idx = m_bound.index("alpha");
+    let alpha_idx = m_bound.index("alpha").unwrap();
     // Force alpha onto upper bound 0.90 (since observed counts want alpha > 1.0)
     m_bound.bounds[alpha_idx] = (0.2, 0.90);
     let sens_b = fit_poi_gradient(&m_bound, None).expect("fit_poi_gradient with active bound");
@@ -965,7 +937,7 @@ jes    lnN   0.95/1.06 0.93/1.08 1.03   0.96/1.05 0.94/1.07 1.04
     let mut m2 = parse_model(two_poi_card);
     let r_ggh = m2.add_parameter("r_ggH", 1.0, (0.0, 5.0)).expect("add r_ggH");
     let r_vbf = m2.add_parameter("r_VBF", 1.0, (0.0, 5.0)).expect("add r_VBF");
-    let r_old = m2.index("r");
+    let r_old = m2.index("r").unwrap();
     m2.constant.push(r_old);
     let scales: Vec<YieldScale> = m2
         .cells

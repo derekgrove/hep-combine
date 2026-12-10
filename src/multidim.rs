@@ -34,7 +34,8 @@ use rayon::prelude::*;
 use serde_json::{json, Map, Value};
 use statrs::distribution::{ChiSquared, ContinuousCDF};
 
-use crate::fit::{fit_with, minimize as fit_minimize, FitResult, Metric, Rng};
+use crate::error::{EngineError, EngineResult};
+use crate::fit::{fit_with, minimize_typed as fit_minimize, FitResult, Metric, Rng};
 use crate::krylov::{exact_hessian, FactoredHessian};
 use crate::model::Model;
 use crate::pyfmt::g;
@@ -155,6 +156,7 @@ impl MultiDimAlgo {
 }
 
 /// Configuration for [`multi_dim_fit`].
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct MultiDimOptions {
     /// Algorithm to execute (default: [`MultiDimAlgo::None`]).
@@ -285,10 +287,190 @@ impl Default for MultiDimOptions {
 }
 
 impl MultiDimOptions {
+    /// Set the algorithm to execute (`--algo`).
+    pub fn with_algo(mut self, algo: MultiDimAlgo) -> Self {
+        self.algo = algo;
+        self
+    }
+
+    /// Set the explicit subset of parameters to scan/fit (`-P`).
+    pub fn with_parameters(mut self, parameters: Vec<String>) -> Self {
+        self.parameters = parameters;
+        self
+    }
+
+    /// Keep non-selected model POIs floating (`--floatOtherPOIs 1`) or frozen (`false`).
+    pub fn with_float_other_pois(mut self, float_other_pois: bool) -> Self {
+        self.float_other_pois = float_other_pois;
+        self
+    }
+
+    /// Set the confidence level for `Cross` and single-CL helpers.
+    pub fn with_cl(mut self, cl: f64) -> Self {
+        self.cl = cl;
+        self
+    }
+
+    /// Use Combine's exact 68.00% CL threshold (`0.494473...`) instead of $1\sigma$ (`0.5`).
+    pub fn with_combine_exact_68(mut self, combine_exact_68: bool) -> Self {
+        self.combine_exact_68 = combine_exact_68;
+        self
+    }
+
+    /// Enable or disable Combine's `--robustFit 1` mode.
+    pub fn with_robust_fit(mut self, robust_fit: bool) -> Self {
+        self.robust_fit = robust_fit;
+        self
+    }
+
+    /// Also compute 95% CL intervals in `Singles` and `Mus` (`--do95`).
+    pub fn with_do_95(mut self, do_95: bool) -> Self {
+        self.do_95 = do_95;
+        self
+    }
+
+    /// Override the $\Delta\mathrm{NLL}$ crossing level for `Singles` / `Impact`.
+    pub fn with_delta_nll(mut self, delta_nll: Option<f64>) -> Self {
+        self.delta_nll = delta_nll;
+        self
+    }
+
+    /// Set the target total point count for `Grid`, `Random`, and `Contour2D`.
+    pub fn with_points(mut self, points: usize) -> Self {
+        self.points = points;
+        self
+    }
+
+    /// Set explicit per-axis point counts for `Grid` (`--gridPoints`).
+    pub fn with_grid_points(mut self, grid_points: Vec<usize>) -> Self {
+        self.grid_points = grid_points;
+        self
+    }
+
+    /// Align grid points onto exact `[min, max]` edges (`--alignEdges 1`).
+    pub fn with_align_edges(mut self, align_edges: bool) -> Self {
+        self.align_edges = align_edges;
+        self
+    }
+
+    /// Use Combine's `--squareDistPoiStep` spacing.
+    pub fn with_square_dist_poi_step(mut self, square_dist_poi_step: bool) -> Self {
+        self.square_dist_poi_step = square_dist_poi_step;
+        self
+    }
+
+    /// Set the 0-based inclusive start index for splitting a grid scan (`--firstPoint`).
+    pub fn with_first_point(mut self, first_point: Option<usize>) -> Self {
+        self.first_point = first_point;
+        self
+    }
+
+    /// Set the 0-based inclusive end index for splitting a grid scan (`--lastPoint`).
+    pub fn with_last_point(mut self, last_point: Option<usize>) -> Self {
+        self.last_point = last_point;
+        self
+    }
+
+    /// Hold all non-scanned nuisances fixed at global best-fit values (`--fastScan`).
+    pub fn with_fast_scan(mut self, fast_scan: bool) -> Self {
+        self.fast_scan = fast_scan;
+        self
+    }
+
+    /// Skip the initial global fit (`--skipInitialFit`).
+    pub fn with_skip_initial_fit(mut self, skip_initial_fit: bool) -> Self {
+        self.skip_initial_fit = skip_initial_fit;
+        self
+    }
+
+    /// Set auto-expanded POI bounds names (`--autoBoundsPOIs`).
+    pub fn with_auto_bounds_pois(mut self, auto_bounds_pois: Vec<String>) -> Self {
+        self.auto_bounds_pois = auto_bounds_pois;
+        self
+    }
+
+    /// Set auto-expanded upper POI bounds names (`--autoMaxPOIs`).
+    pub fn with_auto_max_pois(mut self, auto_max_pois: Vec<String>) -> Self {
+        self.auto_max_pois = auto_max_pois;
+        self
+    }
+
+    /// Set fixed POI coordinates for [`MultiDimAlgo::Fixed`].
+    pub fn with_fixed_point(mut self, fixed_point: Vec<(String, f64)>) -> Self {
+        self.fixed_point = fixed_point;
+        self
+    }
+
+    /// Set confidence levels for [`MultiDimAlgo::Contour2D`].
+    pub fn with_contour_cls(mut self, contour_cls: Vec<f64>) -> Self {
+        self.contour_cls = contour_cls;
+        self
+    }
+
+    /// Set per-axis resolution for `Contour2D`'s refined 2D profile grid.
+    pub fn with_contour_grid_points(mut self, contour_grid_points: Option<usize>) -> Self {
+        self.contour_grid_points = contour_grid_points;
+        self
+    }
+
+    /// Set the number of radial rays for `Contour2D`.
+    pub fn with_contour_radial_rays(mut self, contour_radial_rays: usize) -> Self {
+        self.contour_radial_rays = contour_radial_rays;
+        self
+    }
+
+    /// Set the deterministic RNG seed for [`MultiDimAlgo::Random`].
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// Enable or disable Latin Hypercube Sampling in [`MultiDimAlgo::Random`].
+    pub fn with_latin_hypercube(mut self, latin_hypercube: bool) -> Self {
+        self.latin_hypercube = latin_hypercube;
+        self
+    }
+
+    /// Set extra parameter names to record at every evaluated point (`--trackParameters`).
+    pub fn with_track_parameters(mut self, track_parameters: Vec<String>) -> Self {
+        self.track_parameters = track_parameters;
+        self
+    }
+
+    /// Set extra parameter names whose Hesse errors to record (`--trackErrors`).
+    pub fn with_track_errors(mut self, track_errors: Vec<String>) -> Self {
+        self.track_errors = track_errors;
+        self
+    }
+
+    /// Set EDM tolerance forwarded to [`fit_with`].
+    pub fn with_tolerance(mut self, tolerance: f64) -> Self {
+        self.tolerance = tolerance;
+        self
+    }
+
+    /// Set maximum Newton iterations forwarded to [`fit_with`].
+    pub fn with_max_newton(mut self, max_newton: usize) -> Self {
+        self.max_newton = max_newton;
+        self
+    }
+
     /// Enable or disable parallel two-phase continuation sweeps for 1D and 2D grid scans
     /// (`TOY-11`, `REV-STAT-14`).
     pub fn with_continuation(mut self, continuation: bool) -> Self {
         self.continuation = continuation;
+        self
+    }
+
+    /// Include diagonal-ray boundary crossings in [`MultiDimAlgo::Cross`].
+    pub fn with_include_diagonal_rays(mut self, include_diagonal_rays: bool) -> Self {
+        self.include_diagonal_rays = include_diagonal_rays;
+        self
+    }
+
+    /// Keep row 0 anchored to the initial global fit without re-zeroing on deeper basins.
+    pub fn with_preserve_initial_reference(mut self, preserve_initial_reference: bool) -> Self {
+        self.preserve_initial_reference = preserve_initial_reference;
         self
     }
 
@@ -402,6 +584,7 @@ pub struct GridShape {
 
 /// Performance, fallback, and lower-envelope telemetry for predictor-corrector tangent
 /// continuation profile scans (`Wave 5 §2`, `REV-14`).
+#[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TangentScanStats {
     /// Total scanned grid points evaluated.
@@ -984,7 +1167,8 @@ pub fn multi_dim_fit_tangent(
 ) -> Result<TangentScanResult, String> {
     let mut tan_opts = opts.clone();
     tan_opts.tangent_continuation = true;
-    let (result, stats) = multi_dim_fit_inner(model, &tan_opts, log)?;
+    let (result, stats) =
+        multi_dim_fit_inner(model, &tan_opts, log).map_err(String::from)?;
     Ok(TangentScanResult {
         result,
         stats: stats.unwrap_or_default(),
@@ -1028,38 +1212,48 @@ pub fn scan_1d_predictor_corrector(
     multi_dim_fit_tangent(&work, &opts, log)
 }
 
+/// Run the full multi-POI `MultiDimFit` engine on `model`, returning a typed [`EngineError`].
+pub fn multi_dim_fit_typed(
+    model: &Model,
+    opts: &MultiDimOptions,
+    log: &dyn Fn(&str),
+) -> EngineResult<MultiDimResult> {
+    Ok(multi_dim_fit_inner(model, opts, log)?.0)
+}
+
 /// Run the full multi-POI `MultiDimFit` engine on `model`.
 pub fn multi_dim_fit(
     model: &Model,
     opts: &MultiDimOptions,
     log: &dyn Fn(&str),
 ) -> Result<MultiDimResult, String> {
-    Ok(multi_dim_fit_inner(model, opts, log)?.0)
+    multi_dim_fit_typed(model, opts, log).map_err(String::from)
 }
 
 fn multi_dim_fit_inner(
     model: &Model,
     opts: &MultiDimOptions,
     log: &dyn Fn(&str),
-) -> Result<(MultiDimResult, Option<TangentScanStats>), String> {
+) -> EngineResult<(MultiDimResult, Option<TangentScanStats>)> {
     // Validate basic numeric options
     if !(opts.tolerance > 0.0 && opts.tolerance.is_finite()) {
-        return Err(format!(
-            "multi_dim_fit: tolerance must be finite and > 0, got {}",
-            opts.tolerance
+        return Err(EngineError::invalid_argument(
+            "multi_dim_fit",
+            format!("tolerance must be finite and > 0, got {}", opts.tolerance),
         ));
     }
     if let Some(dnll) = opts.delta_nll {
         if !(dnll > 0.0 && dnll.is_finite()) {
-            return Err(format!(
-                "multi_dim_fit: delta_nll must be finite and > 0, got {dnll}"
+            return Err(EngineError::invalid_argument(
+                "multi_dim_fit",
+                format!("delta_nll must be finite and > 0, got {dnll}"),
             ));
         }
     }
     if matches!(opts.algo, MultiDimAlgo::Cross) && !(opts.cl > 0.0 && opts.cl < 1.0) {
-        return Err(format!(
-            "multi_dim_fit: cl must lie in (0, 1), got {}",
-            opts.cl
+        return Err(EngineError::invalid_argument(
+            "multi_dim_fit",
+            format!("cl must lie in (0, 1), got {}", opts.cl),
         ));
     }
 
@@ -1070,8 +1264,9 @@ fn multi_dim_fit_inner(
         .chain(opts.track_errors.iter())
     {
         if !model.names.iter().any(|n| n == name) && model.bb_index(name).is_none() {
-            return Err(format!(
-                "multi_dim_fit: unknown tracked parameter '{name}'"
+            return Err(EngineError::invalid_argument(
+                "multi_dim_fit",
+                format!("unknown tracked parameter '{name}'"),
             ));
         }
     }
@@ -1278,11 +1473,14 @@ fn multi_dim_fit_inner(
                     if pass + 1 < MAX_PASSES {
                         continue;
                     }
-                    return Err(format!(
-                        "multi_dim_fit ({}): global minimum failed to stabilize after {MAX_PASSES} passes (latest NLL {:.6}, improvement {:.6}); refusing to return stale derived results",
-                        opts.algo.name(),
-                        best_nll,
-                        init_nll - best_nll
+                    return Err(EngineError::non_convergence(
+                        "multi_dim_fit",
+                        format!(
+                            "multi_dim_fit ({}): global minimum failed to stabilize after {MAX_PASSES} passes (latest NLL {:.6}, improvement {:.6}); refusing to return stale derived results",
+                            opts.algo.name(),
+                            best_nll,
+                            init_nll - best_nll
+                        ),
                     ));
                 }
 
@@ -1387,7 +1585,7 @@ impl<'a> EvalContext<'a> {
         extra_fixed: &[(String, f64)],
         start: &[f64],
         best_point: &[f64],
-    ) -> Result<(f64, bool, Vec<f64>, Option<FitResult>), String> {
+    ) -> EngineResult<(f64, bool, Vec<f64>, Option<FitResult>)> {
         if let Some(fm) = self.fast_model {
             let mut p = best_point.to_vec();
             for (name, val) in self.base_fixed.iter().chain(extra_fixed.iter()) {
@@ -1395,7 +1593,12 @@ impl<'a> EvalContext<'a> {
                     .names
                     .iter()
                     .position(|n| n == name)
-                    .ok_or_else(|| format!("fast_scan: unknown parameter '{name}'"))?;
+                    .ok_or_else(|| {
+                        EngineError::invalid_argument(
+                            "fast_scan",
+                            format!("unknown parameter '{name}'"),
+                        )
+                    })?;
                 p[k] = *val;
             }
             let nll = fm.nll(&p);
@@ -1474,10 +1677,13 @@ impl<'a> EvalContext<'a> {
 }
 
 /// Resolve active POI indices from `parameters` (or `model.pois` when empty).
-fn resolve_active_pois(model: &Model, parameters: &[String]) -> Result<Vec<usize>, String> {
+fn resolve_active_pois(model: &Model, parameters: &[String]) -> EngineResult<Vec<usize>> {
     if parameters.is_empty() {
         if model.pois.is_empty() {
-            return Err("multi_dim_fit: model has no active POIs".into());
+            return Err(EngineError::invalid_argument(
+                "multi_dim_fit",
+                "model has no active POIs",
+            ));
         }
         return Ok(model.pois.clone());
     }
@@ -1487,7 +1693,12 @@ fn resolve_active_pois(model: &Model, parameters: &[String]) -> Result<Vec<usize
             .names
             .iter()
             .position(|n| n == name)
-            .ok_or_else(|| format!("multi_dim_fit: unknown parameter '{name}'"))?;
+            .ok_or_else(|| {
+                EngineError::invalid_argument(
+                    "multi_dim_fit",
+                    format!("unknown parameter '{name}'"),
+                )
+            })?;
         if !out.contains(&idx) {
             out.push(idx);
         }
@@ -1508,7 +1719,7 @@ fn initial_global_fit(
     opts: &MultiDimOptions,
     warnings: &mut Vec<String>,
     log: &dyn Fn(&str),
-) -> Result<FitResult, String> {
+) -> EngineResult<FitResult> {
     if opts.skip_initial_fit {
         let mut p = model.initial.clone();
         for (name, val) in base_fixed {
@@ -1554,7 +1765,7 @@ fn initial_global_fit(
     if zero_valid && differs_from_zero {
         let mut start_zero = model.initial.clone();
         for &k in poi_indices {
-            start_zero = model.with_value(&start_zero, &model.names[k], 0.0);
+            start_zero = model.with_value(&start_zero, &model.names[k], 0.0)?;
         }
         if let Ok(alt) = fit_with(
             model,
@@ -1817,7 +2028,7 @@ fn find_crossing_1d(
     direction: f64,
     target_delta_nll: f64,
     extra_fixed: &[(String, f64)],
-) -> Result<Crossing1D, String> {
+) -> EngineResult<Crossing1D> {
     let param_name = ctx.model.names[param_idx].clone();
     let x0 = best.point[param_idx];
     let min_nll = best.nll;
@@ -1847,7 +2058,7 @@ fn find_crossing_1d(
     let mut cache: Vec<(f64, Vec<f64>)> = vec![(x0, best.point.clone())];
     let mut deepest: Option<(f64, Vec<f64>)> = None;
 
-    let mut eval_at = |val: f64| -> Result<(f64, bool, Vec<f64>, Option<FitResult>), String> {
+    let mut eval_at = |val: f64| -> EngineResult<(f64, bool, Vec<f64>, Option<FitResult>)> {
         let near = cache
             .iter()
             .enumerate()
@@ -1916,7 +2127,7 @@ fn find_crossing_1d(
     }
 
     let crossing = if let Some((x_lo, x_hi)) = bracket {
-        let mut err_holder: Option<String> = None;
+        let mut err_holder: Option<EngineError> = None;
         let mut f = |v: f64| -> f64 {
             match eval_at(v) {
                 Ok((nll, _, _, _)) => nll - min_nll - target_delta_nll,
@@ -1966,7 +2177,7 @@ fn find_ray_crossing(
     p0: &[f64],
     dir: &[f64],
     target_delta_nll: f64,
-) -> Result<RayCrossing, String> {
+) -> EngineResult<RayCrossing> {
     let k_dim = ctx.poi_indices.len();
     let min_nll = best.nll;
 
@@ -2014,7 +2225,7 @@ fn find_ray_crossing(
     let mut cache: Vec<(f64, Vec<f64>)> = vec![(0.0, best.point.clone())];
     let mut deepest: Option<(f64, Vec<f64>)> = None;
 
-    let mut eval_t = |t: f64| -> Result<(f64, bool, Vec<f64>, Option<FitResult>), String> {
+    let mut eval_t = |t: f64| -> EngineResult<(f64, bool, Vec<f64>, Option<FitResult>)> {
         let near = cache
             .iter()
             .enumerate()
@@ -2087,7 +2298,7 @@ fn find_ray_crossing(
     }
 
     let t_star = if let Some((t_lo, t_hi)) = bracket {
-        let mut err_holder: Option<String> = None;
+        let mut err_holder: Option<EngineError> = None;
         let mut f = |t: f64| -> f64 {
             match eval_t(t) {
                 Ok((nll, _, _, _)) => nll - min_nll - target_delta_nll,
@@ -2124,12 +2335,12 @@ fn run_singles(
     ctx: &EvalContext<'_>,
     best: &FitResult,
     log: &dyn Fn(&str),
-) -> Result<SinglesOutcome, String> {
+) -> EngineResult<SinglesOutcome> {
     let level_68 = ctx.opts.effective_delta_nll_68();
     let best_pois: Vec<f64> = ctx.poi_indices.iter().map(|&k| best.point[k]).collect();
 
     // Each POI's 1D interval search is independent -> run in parallel across active POIs
-    let per_poi: Vec<Result<SinglesItemOutcome, String>> = ctx
+    let per_poi: Vec<EngineResult<SinglesItemOutcome>> = ctx
         .poi_indices
         .par_iter()
         .enumerate()
@@ -2328,7 +2539,7 @@ fn eval_grid_slot(
     coords: &[f64],
     start: &[f64],
     best_point: &[f64],
-) -> Result<GridSlot, String> {
+) -> EngineResult<GridSlot> {
     let fx: Vec<(String, f64)> = ctx
         .poi_names
         .iter()
@@ -2485,7 +2696,7 @@ fn propagate_continuation_waves(
     initial_tasks: Vec<(usize, usize)>,
     neighbors_of: impl Fn(usize) -> Vec<usize>,
     max_waves: usize,
-) -> Result<Vec<usize>, String> {
+) -> EngineResult<Vec<usize>> {
     let mut wave_tasks = dedup_wave_tasks(initial_tasks, slots, ctx.poi_indices);
     let mut significantly_improved = vec![false; slots.len()];
     for _wave in 0..max_waves {
@@ -2507,7 +2718,7 @@ fn propagate_continuation_waves(
                 let cand = eval_grid_slot(ctx, &all_coords[dst], &seed_pt, &best.point)?;
                 Ok((dst, src, cand))
             })
-            .collect::<Result<Vec<_>, String>>()?;
+            .collect::<EngineResult<Vec<_>>>()?;
 
         let mut improved: Vec<(usize, usize)> = Vec::new();
         for (dst, src, cand) in evaluated {
@@ -2560,7 +2771,7 @@ fn run_grid_1d_continuation(
     ctx: &EvalContext<'_>,
     best: &FitResult,
     slice_coords: &[Vec<f64>],
-) -> Result<Vec<GridSlot>, String> {
+) -> EngineResult<Vec<GridSlot>> {
     let n = slice_coords.len();
     if n == 0 {
         return Ok(Vec::new());
@@ -2595,7 +2806,7 @@ fn run_grid_1d_continuation(
             let slot = eval_grid_slot(ctx, &slice_coords[i], start, &best.point)?;
             Ok((i, use_init, slot))
         })
-        .collect::<Result<Vec<_>, String>>()?;
+        .collect::<EngineResult<Vec<_>>>()?;
 
     let mut slots: Vec<GridSlot> = Vec::with_capacity(n);
     let mut improved_edges: Vec<usize> = Vec::new();
@@ -2731,7 +2942,7 @@ fn run_grid_2d_continuation(
     best: &FitResult,
     xs: &[f64],
     ys: &[f64],
-) -> Result<Vec<GridSlot>, String> {
+) -> EngineResult<Vec<GridSlot>> {
     let (nx, ny) = (xs.len(), ys.len());
     let total = nx * ny;
     if total == 0 {
@@ -2781,7 +2992,7 @@ fn run_grid_2d_continuation(
             let slot = eval_grid_slot(ctx, &all_coords[idx], start, &best.point)?;
             Ok((idx, use_init, slot))
         })
-        .collect::<Result<Vec<_>, String>>()?;
+        .collect::<EngineResult<Vec<_>>>()?;
 
     let mut slots: Vec<GridSlot> = Vec::with_capacity(total);
     let mut improved_corners: Vec<usize> = Vec::new();
@@ -3228,7 +3439,7 @@ fn step_tangent_1d(
     state: &mut TangentBranchState,
     next_r: f64,
     stats: &mut TangentScanStats,
-) -> Result<GridSlot, String> {
+) -> EngineResult<GridSlot> {
     let model = ctx.model;
     let n_all = model.names.len();
     stats.points_evaluated += 1;
@@ -3578,7 +3789,7 @@ fn run_1d_tangent_line(
     extra_fixed: &[(String, f64)],
     anchor_pt: &[f64],
     axis_coords: &[f64],
-) -> Result<(Vec<GridSlot>, TangentScanStats), String> {
+) -> EngineResult<(Vec<GridSlot>, TangentScanStats)> {
     let n = axis_coords.len();
     if n == 0 {
         return Ok((Vec::new(), TangentScanStats::default()));
@@ -3618,7 +3829,7 @@ fn run_1d_tangent_line(
 
     let run_branch = |indices: &[usize],
                       init_state: &TangentBranchState|
-     -> Result<(Vec<(usize, GridSlot)>, TangentScanStats), String> {
+     -> EngineResult<(Vec<(usize, GridSlot)>, TangentScanStats)> {
         let mut st = init_state.clone();
         let mut b_stats = TangentScanStats::default();
         let mut out = Vec::with_capacity(indices.len());
@@ -3661,9 +3872,11 @@ fn run_1d_tangent_line(
         .into_iter()
         .enumerate()
         .map(|(i, s)| {
-            s.ok_or_else(|| format!("tangent continuation: missing evaluated slot {i}"))
+            s.ok_or_else(|| {
+                EngineError::internal(format!("tangent continuation: missing evaluated slot {i}"))
+            })
         })
-        .collect::<Result<Vec<_>, String>>()?;
+        .collect::<EngineResult<Vec<_>>>()?;
 
     let mut total_stats = anchor_stats;
     total_stats.merge(&left_stats);
@@ -3740,7 +3953,7 @@ fn run_1d_tangent_line(
 
         let probe_results: Vec<(usize, GridSlot)> = probe_jobs
             .into_par_iter()
-            .map(|(idx, start_pt)| -> Result<(usize, GridSlot), String> {
+            .map(|(idx, start_pt)| -> EngineResult<(usize, GridSlot)> {
                 let mut fx: Vec<(String, f64)> =
                     Vec::with_capacity(ctx.base_fixed.len() + ctx.poi_names.len());
                 for (name, val) in ctx.base_fixed {
@@ -3764,7 +3977,7 @@ fn run_1d_tangent_line(
                     },
                 ))
             })
-            .collect::<Result<Vec<_>, String>>()?;
+            .collect::<EngineResult<Vec<_>>>()?;
 
         let mut replaced_mask = vec![false; n];
         let mut initial_tasks: Vec<(usize, usize)> = Vec::new();
@@ -3892,7 +4105,7 @@ fn run_grid_1d_tangent(
     ctx: &EvalContext<'_>,
     best: &FitResult,
     slice_coords: &[Vec<f64>],
-) -> Result<(Vec<GridSlot>, TangentScanStats), String> {
+) -> EngineResult<(Vec<GridSlot>, TangentScanStats)> {
     let poi_idx = ctx.poi_indices[0];
     let poi_name = &ctx.poi_names[0];
     let axis: Vec<f64> = slice_coords.iter().map(|c| c[0]).collect();
@@ -3906,7 +4119,7 @@ fn run_grid_2d_tangent(
     best: &FitResult,
     xs: &[f64],
     ys: &[f64],
-) -> Result<(Vec<GridSlot>, TangentScanStats), String> {
+) -> EngineResult<(Vec<GridSlot>, TangentScanStats)> {
     let (nx, ny) = (xs.len(), ys.len());
     if nx == 0 || ny == 0 {
         return Ok((Vec::new(), TangentScanStats::default()));
@@ -3923,7 +4136,7 @@ fn run_grid_2d_tangent(
         run_1d_tangent_line(ctx, best, poi_x, name_x, &spine_fixed, &best.point, xs)?;
 
     // Parallel tangent continuation along Y for each X row
-    let row_results: Result<Vec<(Vec<GridSlot>, TangentScanStats)>, String> = xs
+    let row_results: EngineResult<Vec<(Vec<GridSlot>, TangentScanStats)>> = xs
         .par_iter()
         .enumerate()
         .map(|(ix, &x_val)| {
@@ -4037,15 +4250,18 @@ fn run_grid(
     ctx: &EvalContext<'_>,
     best: &FitResult,
     log: &dyn Fn(&str),
-) -> Result<GridOutcome, String> {
+) -> EngineResult<GridOutcome> {
     let k_dim = ctx.poi_indices.len();
     let mut bounds = Vec::with_capacity(k_dim);
     for &k in ctx.poi_indices {
         let (lo, hi) = ctx.model.bounds[k];
         if !lo.is_finite() || !hi.is_finite() || hi <= lo {
-            return Err(format!(
-                "MultiDimFit --algo grid requires finite bounds with lo < hi on POI '{}' (got [{lo}, {hi}])",
-                ctx.model.names[k]
+            return Err(EngineError::invalid_argument(
+                "multi_dim_fit",
+                format!(
+                    "MultiDimFit --algo grid requires finite bounds with lo < hi on POI '{}' (got [{lo}, {hi}])",
+                    ctx.model.names[k]
+                ),
             ));
         }
         bounds.push((lo, hi));
@@ -4053,14 +4269,20 @@ fn run_grid(
 
     let axis_counts: Vec<usize> = if !ctx.opts.grid_points.is_empty() {
         if ctx.opts.grid_points.len() != k_dim {
-            return Err(format!(
-                "MultiDimFit --algo grid: grid_points has {} entries but there are {} active POIs",
-                ctx.opts.grid_points.len(),
-                k_dim
+            return Err(EngineError::invalid_argument(
+                "multi_dim_fit",
+                format!(
+                    "MultiDimFit --algo grid: grid_points has {} entries but there are {} active POIs",
+                    ctx.opts.grid_points.len(),
+                    k_dim
+                ),
             ));
         }
         if ctx.opts.grid_points.contains(&0) {
-            return Err("MultiDimFit --algo grid: every grid_points entry must be >= 1".into());
+            return Err(EngineError::invalid_argument(
+                "multi_dim_fit",
+                "MultiDimFit --algo grid: every grid_points entry must be >= 1",
+            ));
         }
         ctx.opts.grid_points.clone()
     } else {
@@ -4143,7 +4365,7 @@ fn run_grid(
 
     let ndof = ctx.ndof();
     let mut tangent_stats: Option<TangentScanStats> = None;
-    let evaluated: Vec<Result<PointOutcome, String>> = if use_tangent_1d {
+    let evaluated: Vec<EngineResult<PointOutcome>> = if use_tangent_1d {
         let (slots, stats) = run_grid_1d_tangent(ctx, best, &slice_coords)?;
         log(&format!(
             "  tangent continuation: {} pts, mean {:.2} evals/pt ({} corrector, {} fallback, {} kink fallbacks, {} Hessian refreshes, {} cold probes, {} envelope replacements)",
@@ -4224,10 +4446,11 @@ fn run_cross(
     ctx: &EvalContext<'_>,
     best: &FitResult,
     log: &dyn Fn(&str),
-) -> Result<PointsOutcome, String> {
+) -> EngineResult<PointsOutcome> {
     let k_dim = ctx.poi_indices.len();
     let ndof = ctx.ndof();
-    let target_2dnll = chi2_quantile(ctx.opts.cl, ndof)?;
+    let target_2dnll = chi2_quantile(ctx.opts.cl, ndof)
+        .map_err(|e| EngineError::invalid_argument("multi_dim_fit", e))?;
     let target_dnll = 0.5 * target_2dnll;
     let p0: Vec<f64> = ctx.poi_indices.iter().map(|&k| best.point[k]).collect();
     let sigmas: Vec<f64> = ctx
@@ -4245,7 +4468,7 @@ fn run_cross(
     let axis_jobs: Vec<(usize, f64)> = (0..k_dim)
         .flat_map(|d| [(d, -1.0), (d, 1.0)])
         .collect();
-    let axis_results: Vec<Result<PointOutcome, String>> = axis_jobs
+    let axis_results: Vec<EngineResult<PointOutcome>> = axis_jobs
         .into_par_iter()
         .map(|(d, dir)| {
             let k = ctx.poi_indices[d];
@@ -4279,7 +4502,7 @@ fn run_cross(
 
     // Part B: Optional diagonal rays in every (a, b) pair plane (opt-in via `include_diagonal_rays`;
     // default `false` matches CMS Combine's `1 + 2K` axis-crossing row count — `TOY-19`).
-    let diag_results: Vec<Result<PointOutcome, String>> = if ctx.opts.include_diagonal_rays {
+    let diag_results: Vec<EngineResult<PointOutcome>> = if ctx.opts.include_diagonal_rays {
         let mut diag_dirs: Vec<Vec<f64>> = Vec::new();
         for a in 0..k_dim {
             for b in (a + 1)..k_dim {
@@ -4356,12 +4579,15 @@ fn run_contour2d(
     ctx: &EvalContext<'_>,
     best: &FitResult,
     log: &dyn Fn(&str),
-) -> Result<Contour2DOutcome, String> {
+) -> EngineResult<Contour2DOutcome> {
     if ctx.poi_indices.len() != 2 {
-        return Err(format!(
-            "MultiDimFit --algo contour2d requires exactly 2 active POIs, got {} ({:?})",
-            ctx.poi_indices.len(),
-            ctx.poi_names
+        return Err(EngineError::invalid_argument(
+            "multi_dim_fit",
+            format!(
+                "MultiDimFit --algo contour2d requires exactly 2 active POIs, got {} ({:?})",
+                ctx.poi_indices.len(),
+                ctx.poi_names
+            ),
         ));
     }
     let ndof = ctx.ndof();
@@ -4372,7 +4598,8 @@ fn run_contour2d(
     };
     let mut levels: Vec<(f64, f64, String)> = Vec::with_capacity(cls.len());
     for cl in cls {
-        let lvl = chi2_quantile(cl, ndof)?;
+        let lvl = chi2_quantile(cl, ndof)
+            .map_err(|e| EngineError::invalid_argument("multi_dim_fit", e))?;
         levels.push((cl, lvl, format_cl_label(cl)));
     }
     let max_level = levels
@@ -4429,7 +4656,7 @@ fn run_contour2d(
         grid_coords
             .par_iter()
             .map(|&(x, y)| eval_grid_slot(ctx, &[x, y], &best.point, &best.point))
-            .collect::<Result<Vec<_>, String>>()?
+            .collect::<EngineResult<Vec<_>>>()?
     };
 
     // TOY-18: retry non-converged (`NaN`) cells from converged neighbors (up to 2 waves) before
@@ -4526,7 +4753,7 @@ fn run_contour2d(
     let mut contour_levels = Vec::with_capacity(levels.len());
     for (cl, level, label) in levels {
         let ms_loops = extract_contours_from_grid(&xs, &ys, &z_row_major, level);
-        let ray_results: Vec<Result<RayCrossing, String>> = (0..n_rays)
+        let ray_results: Vec<EngineResult<RayCrossing>> = (0..n_rays)
             .into_par_iter()
             .map(|m| {
                 let theta = 2.0 * std::f64::consts::PI * (m as f64) / (n_rays as f64);
@@ -4602,15 +4829,18 @@ fn run_random(
     ctx: &EvalContext<'_>,
     best: &FitResult,
     log: &dyn Fn(&str),
-) -> Result<PointsOutcome, String> {
+) -> EngineResult<PointsOutcome> {
     let k_dim = ctx.poi_indices.len();
     let mut bounds = Vec::with_capacity(k_dim);
     for &k in ctx.poi_indices {
         let (lo, hi) = ctx.model.bounds[k];
         if !lo.is_finite() || !hi.is_finite() || hi <= lo {
-            return Err(format!(
-                "MultiDimFit --algo random requires finite bounds with lo < hi on POI '{}' (got [{lo}, {hi}])",
-                ctx.model.names[k]
+            return Err(EngineError::invalid_argument(
+                "multi_dim_fit",
+                format!(
+                    "MultiDimFit --algo random requires finite bounds with lo < hi on POI '{}' (got [{lo}, {hi}])",
+                    ctx.model.names[k]
+                ),
             ));
         }
         bounds.push((lo, hi));
@@ -4666,7 +4896,7 @@ fn run_random(
     ));
 
     let ndof = ctx.ndof();
-    let evaluated: Vec<Result<PointOutcome, String>> = coords_list
+    let evaluated: Vec<EngineResult<PointOutcome>> = coords_list
         .into_par_iter()
         .map(|coords| {
             let fx: Vec<(String, f64)> = ctx
@@ -4724,15 +4954,19 @@ fn eval_fixed_spec(
     ctx: &EvalContext<'_>,
     best: &FitResult,
     spec: &[(String, f64)],
-) -> Result<PointOutcome, String> {
+) -> EngineResult<PointOutcome> {
     let mut fx: Vec<(String, f64)> = Vec::new();
     for (name, val) in spec {
         if !ctx.model.names.iter().any(|n| n == name) {
-            return Err(format!("MultiDimFit fixed point: unknown parameter '{name}'"));
+            return Err(EngineError::invalid_argument(
+                "multi_dim_fit",
+                format!("MultiDimFit fixed point: unknown parameter '{name}'"),
+            ));
         }
         if !val.is_finite() {
-            return Err(format!(
-                "MultiDimFit fixed point: non-finite value {val} for '{name}'"
+            return Err(EngineError::invalid_argument(
+                "multi_dim_fit",
+                format!("MultiDimFit fixed point: non-finite value {val} for '{name}'"),
             ));
         }
         fx.push((name.clone(), *val));
@@ -4781,7 +5015,7 @@ fn run_fixed(
     ctx: &EvalContext<'_>,
     best: &FitResult,
     fixed_point: &[(String, f64)],
-) -> Result<PointOutcome, String> {
+) -> EngineResult<PointOutcome> {
     eval_fixed_spec(ctx, best, fixed_point)
 }
 
@@ -4790,8 +5024,8 @@ fn run_from_file(
     ctx: &EvalContext<'_>,
     best: &FitResult,
     rows: &[Vec<(String, f64)>],
-) -> Result<PointsOutcome, String> {
-    let evaluated: Vec<Result<PointOutcome, String>> = rows
+) -> EngineResult<PointsOutcome> {
+    let evaluated: Vec<EngineResult<PointOutcome>> = rows
         .par_iter()
         .map(|spec| eval_fixed_spec(ctx, best, spec))
         .collect();
@@ -4820,16 +5054,22 @@ fn run_impact(
     nuis_name: &str,
     probe_pois: bool,
     log: &dyn Fn(&str),
-) -> Result<ImpactOutcome, String> {
+) -> EngineResult<ImpactOutcome> {
     let nuis_idx = ctx
         .model
         .names
         .iter()
         .position(|n| n == nuis_name)
-        .ok_or_else(|| format!("MultiDimFit --algo impact: unknown parameter '{nuis_name}'"))?;
+        .ok_or_else(|| {
+            EngineError::invalid_argument(
+                "multi_dim_fit",
+                format!("MultiDimFit --algo impact: unknown parameter '{nuis_name}'"),
+            )
+        })?;
     if ctx.model.constant.contains(&nuis_idx) {
-        return Err(format!(
-            "MultiDimFit --algo impact: parameter '{nuis_name}' is constant/frozen"
+        return Err(EngineError::invalid_argument(
+            "multi_dim_fit",
+            format!("MultiDimFit --algo impact: parameter '{nuis_name}' is constant/frozen"),
         ));
     }
 

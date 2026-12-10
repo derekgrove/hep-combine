@@ -1940,25 +1940,22 @@ fn parse_limits_or_significance_mode(args: &Args) -> Result<LimitsSigMode, Strin
             None => None,
         };
         Ok(LimitsSigMode::Limits {
-            opts: hep_combine::stats::LimitsOptions {
-                cl,
-                blind,
-                qtilde,
-                rule,
-                signal_for_expected,
-                ..hep_combine::stats::LimitsOptions::default()
-            },
+            opts: hep_combine::stats::LimitsOptions::default()
+                .with_cl(cl)
+                .with_blind(blind)
+                .with_qtilde(qtilde)
+                .with_rule(rule)
+                .with_signal_for_expected(signal_for_expected),
             single_point,
         })
     } else {
         Ok(LimitsSigMode::Significance {
-            opts: hep_combine::stats::SignificanceOptions {
-                expected: args.flag("--expected"),
-                expect_signal: args.number("--expect-signal", 1.0)?,
-                uncapped: args.flag("--uncapped"),
-                signal_for_significance: args.number("--null-signal", 0.0)?,
-                use_minos: true,
-            },
+            opts: hep_combine::stats::SignificanceOptions::default()
+                .with_expected(args.flag("--expected"))
+                .with_expect_signal(args.number("--expect-signal", 1.0)?)
+                .with_uncapped(args.flag("--uncapped"))
+                .with_signal_for_significance(args.number("--null-signal", 0.0)?)
+                .with_use_minos(true),
             print_pvalue: args.flag("--pvalue"),
         })
     }
@@ -2669,7 +2666,7 @@ fn scan_cmd(args: &Args) -> Result<u8, String> {
     if points < 2 {
         return Err(format!("scan: --points must be at least 2, got {points}"));
     }
-    let mut prof = hep_combine::stats::Profile::new(&model);
+    let mut prof = hep_combine::stats::Profile::new(&model)?;
     let poi = model.poi.clone();
     let best_r = prof.best_r;
     let (lo_b, hi_b) = model.bounds[poi_idx];
@@ -2740,7 +2737,7 @@ fn scan_cmd(args: &Args) -> Result<u8, String> {
                 }
             }
             active_nuis.retain(|p| !targets.contains(p));
-            let mut pf = hep_combine::stats::Profile::new(&frozen_model);
+            let mut pf = hep_combine::stats::Profile::new(&frozen_model)?;
             let ys: Vec<f64> = xs.iter().map(|&x| pf.q(x)).collect();
             curves_data.push((format!("Freeze {grp}"), xs.clone(), ys));
             breakdown_labels.push(grp.clone());
@@ -2759,7 +2756,7 @@ fn scan_cmd(args: &Args) -> Result<u8, String> {
                     }
                 }
             }
-            let mut pf = hep_combine::stats::Profile::new(&frozen_model);
+            let mut pf = hep_combine::stats::Profile::new(&frozen_model)?;
             let ys: Vec<f64> = xs.iter().map(|&x| pf.q(x)).collect();
             curves_data.push(("Stat. only".to_string(), xs.clone(), ys));
             breakdown_labels.push("other".to_string());
@@ -3251,17 +3248,15 @@ fn hybrid_limits_cmd(args: &Args) -> Result<u8, String> {
         let r_max: f64 = args.number("--r-max", 20.0)?;
         let toys_per_point: usize = args.number("--toys", 500)?;
         let seed: u64 = args.number("--seed", 123456)?;
-        let opts = hep_combine::toys::HybridNewOptions {
-            test_stat: hep_combine::toys::TestStatKind::Mlz,
-            toy_mode,
-            rule,
-            cl,
-            toys_per_point,
-            seed,
-            r_min,
-            r_max,
-            ..hep_combine::toys::HybridNewOptions::default()
-        };
+        let opts = hep_combine::toys::HybridNewOptions::default()
+            .with_test_stat(hep_combine::toys::TestStatKind::Mlz)
+            .with_toy_mode(toy_mode)
+            .with_rule(rule)
+            .with_cl(cl)
+            .with_toys_per_point(toys_per_point)
+            .with_seed(seed)
+            .with_r_min(r_min)
+            .with_r_max(r_max);
         let sig = hep_combine::toys::hybrid_new_significance(&model, &opts)?;
         println!("{}", sig.format_summary(pvalue_mode));
         println!("  q0_obs = {}", hep_combine::pyfmt::g(sig.q0_obs, 6));
@@ -3310,19 +3305,17 @@ fn hybrid_limits_cmd(args: &Args) -> Result<u8, String> {
             let r_max: f64 = args.number("--r-max", 20.0)?;
             let toys_per_point: usize = args.number("--toys", 500)?;
             let seed: u64 = args.number("--seed", 123456)?;
-            let opts = hep_combine::toys::HybridNewOptions {
-                test_stat,
-                toy_mode,
-                rule,
-                cl,
-                toys_per_point,
-                seed,
-                full_b_toys: want_expected,
-                expected_quantiles: quantiles.clone(),
-                r_min,
-                r_max,
-                ..hep_combine::toys::HybridNewOptions::default()
-            };
+            let opts = hep_combine::toys::HybridNewOptions::default()
+                .with_test_stat(test_stat)
+                .with_toy_mode(toy_mode)
+                .with_rule(rule)
+                .with_cl(cl)
+                .with_toys_per_point(toys_per_point)
+                .with_seed(seed)
+                .with_full_b_toys(want_expected)
+                .with_expected_quantiles(quantiles.clone())
+                .with_r_min(r_min)
+                .with_r_max(r_max);
             if want_expected {
                 let res = hep_combine::combine_cli::hybrid_new_expected_search(
                     &model,
@@ -3809,16 +3802,14 @@ fn contour_cmd(args: &Args) -> Result<u8, String> {
         Vec::new()
     };
 
-    let mut opts = hep_combine::multidim::MultiDimOptions {
-        algo,
-        parameters: pois,
-        float_other_pois: args.flag("--float-other-pois"),
-        fast_scan: args.flag("--fast-scan"),
-        points: args.number("--points", 50usize)?,
-        fixed_point,
-        seed: args.number("--seed", 123456u64)?,
-        ..hep_combine::multidim::MultiDimOptions::default()
-    };
+    let mut opts = hep_combine::multidim::MultiDimOptions::default()
+        .with_algo(algo)
+        .with_parameters(pois)
+        .with_float_other_pois(args.flag("--float-other-pois"))
+        .with_fast_scan(args.flag("--fast-scan"))
+        .with_points(args.number("--points", 50usize)?)
+        .with_fixed_point(fixed_point)
+        .with_seed(args.number("--seed", 123456u64)?);
     if args.get("--cl").is_some() {
         let cl: f64 = args.number("--cl", hep_combine::multidim::CL_1SIGMA)?;
         opts.cl = cl;
@@ -4868,15 +4859,14 @@ fn bias_study_cmd(args: &Args) -> Result<u8, String> {
     let seed: u64 = args.number("--seed", 42u64)?;
     let pull_threshold: f64 = args.number("--threshold", 0.14f64)?;
 
-    let cfg = hep_combine::discrete::BiasStudyConfig {
-        truth_combos,
-        fit_fixed_combos: args.flag("--fit-fixed"),
-        injected_signals,
-        n_toys,
-        seed,
-        strategy,
-        pull_threshold,
-    };
+    let cfg = hep_combine::discrete::BiasStudyConfig::default()
+        .with_truth_combos(truth_combos)
+        .with_fit_fixed_combos(args.flag("--fit-fixed"))
+        .with_injected_signals(injected_signals)
+        .with_n_toys(n_toys)
+        .with_seed(seed)
+        .with_strategy(strategy)
+        .with_pull_threshold(pull_threshold);
     let result = hep_combine::discrete::run_bias_study(&dm, &cfg, &hep_combine::print)?;
     println!("\n{}", result.summary_table());
 
@@ -5203,10 +5193,11 @@ fn load_nuisance_groups_toml(
     }
 
     for (gname, members) in parsed {
-        if let Some(existing) = model.groups.iter_mut().find(|(n, _)| *n == gname) {
+        let groups = &mut model.structure_mut().groups;
+        if let Some(existing) = groups.iter_mut().find(|(n, _)| *n == gname) {
             existing.1 = members;
         } else {
-            model.groups.push((gname, members));
+            groups.push((gname, members));
         }
     }
     Ok(())
@@ -6144,21 +6135,22 @@ fn html_report_cmd(args: &Args) -> Result<u8, String> {
                         .max(lo + 1.0)
                         .min(if b_hi.is_finite() { b_hi } else { best_r + 10.0 * sigma });
                     if hi > lo && lo.is_finite() && hi.is_finite() {
-                        let mut prof = hep_combine::stats::Profile::new(&model);
-                        let n_pts = 25usize;
-                        let pts: Vec<(f64, f64)> = (0..n_pts)
-                            .map(|i| {
-                                let x = lo + (hi - lo) * (i as f64) / ((n_pts - 1) as f64);
-                                (x, prof.q(x))
-                            })
-                            .collect();
-                        scans.push(hep_combine::html_viewer::HtmlScanSeries {
-                            label: "Total".into(),
-                            poi_name: model.poi.clone(),
-                            points: pts,
-                            interval_68: None,
-                            interval_95: None,
-                        });
+                        if let Ok(mut prof) = hep_combine::stats::Profile::new(&model) {
+                            let n_pts = 25usize;
+                            let pts: Vec<(f64, f64)> = (0..n_pts)
+                                .map(|i| {
+                                    let x = lo + (hi - lo) * (i as f64) / ((n_pts - 1) as f64);
+                                    (x, prof.q(x))
+                                })
+                                .collect();
+                            scans.push(hep_combine::html_viewer::HtmlScanSeries {
+                                label: "Total".into(),
+                                poi_name: model.poi.clone(),
+                                points: pts,
+                                interval_68: None,
+                                interval_95: None,
+                            });
+                        }
                     }
                 }
                 (fres, pulls, impacts, limits, significance, scans)
@@ -6200,11 +6192,9 @@ fn prune_card_cmd(args: &Args) -> Result<u8, String> {
             "prune-card --min-lnn must be finite and >= 0, got {min_lnn_effect}"
         ));
     }
-    let opts = hep_combine::cards::tools::PruneOptions {
-        min_lnn_effect,
-        drop_zero_rate_backgrounds: args.flag("--drop-zero-bkg"),
-        ..hep_combine::cards::tools::PruneOptions::default()
-    };
+    let opts = hep_combine::cards::tools::PruneOptions::default()
+        .with_min_lnn_effect(min_lnn_effect)
+        .with_drop_zero_rate_backgrounds(args.flag("--drop-zero-bkg"));
     let (mut pruned, report) = hep_combine::cards::tools::prune_uncertainties(&card, &opts);
     print!("{}", report.summary());
     if let Some(out) = args.get("--out") {
@@ -6278,26 +6268,25 @@ fn signal_grid_cmd(args: &Args) -> Result<u8, String> {
         None => None,
     };
 
-    let opts = hep_combine::signal_grid::SignalGridOptions {
-        compute_limits,
-        compute_significance,
-        r_min,
-        r_max,
-        blind,
-        parallel,
-        limits_options: hep_combine::stats::LimitsOptions {
-            cl,
-            blind,
-            qtilde,
-            rule,
-            ..hep_combine::stats::LimitsOptions::default()
-        },
-        significance_options: hep_combine::stats::SignificanceOptions {
-            expect_signal,
-            uncapped,
-            ..hep_combine::stats::SignificanceOptions::default()
-        },
-    };
+    let opts = hep_combine::signal_grid::SignalGridOptions::default()
+        .with_compute_limits(compute_limits)
+        .with_compute_significance(compute_significance)
+        .with_r_min(r_min)
+        .with_r_max(r_max)
+        .with_blind(blind)
+        .with_parallel(parallel)
+        .with_limits_options(
+            hep_combine::stats::LimitsOptions::default()
+                .with_cl(cl)
+                .with_blind(blind)
+                .with_qtilde(qtilde)
+                .with_rule(rule),
+        )
+        .with_significance_options(
+            hep_combine::stats::SignificanceOptions::default()
+                .with_expect_signal(expect_signal)
+                .with_uncapped(uncapped),
+        );
 
     let res = hep_combine::api::signal_grid(&base_model, &points, &opts)
         .map_err(|e| e.to_string())?;

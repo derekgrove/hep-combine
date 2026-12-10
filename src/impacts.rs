@@ -225,6 +225,7 @@ pub fn profile_interval(
 }
 
 /// One parameter's entry in `impacts.json`.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct Impact {
     /// The parameter.
@@ -247,6 +248,7 @@ pub struct Impact {
 }
 
 /// The result of an impacts run.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct Impacts {
     /// The parameter of interest's name.
@@ -259,6 +261,7 @@ pub struct Impacts {
 
 /// Approximation mode for nuisance impact computation (`INF-17`, matching
 /// `combineTool.py -M Impacts --approx hesse|robust`).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ImpactApprox {
     /// Exact 1D profile-likelihood 68% CL intervals and conditional refits (default).
@@ -388,7 +391,44 @@ impl MultiPoiImpacts {
     }
 }
 
+impl Impact {
+    /// Internal test helper constructing an `Impact` entry without struct-literal syntax.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        name: String,
+        prefit: [f64; 3],
+        fit: [f64; 3],
+        r: [f64; 3],
+        impact: f64,
+        constrained: bool,
+        prior_kind: PriorKind,
+        groups: Vec<String>,
+    ) -> Self {
+        Self {
+            name,
+            prefit,
+            fit,
+            r,
+            impact,
+            constrained,
+            prior_kind,
+            groups,
+        }
+    }
+}
+
 impl Impacts {
+    /// Internal test helper constructing an `Impacts` summary without struct-literal syntax.
+    #[doc(hidden)]
+    pub fn from_parts(poi: String, poi_fit: [f64; 3], params: Vec<Impact>) -> Self {
+        Self {
+            poi,
+            poi_fit,
+            params,
+        }
+    }
+
     /// combineTool's `impacts.json`: `{"POIs": [{"name", "fit"}], "params": [{"name", "fit", "prefit", "type",
     /// "groups", "r", "impact_r"}], "method": "default"}`.
     pub fn to_json(&self) -> Value {

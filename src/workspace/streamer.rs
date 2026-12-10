@@ -310,7 +310,13 @@ pub struct Infos {
 }
 
 impl Infos {
-    pub fn new(list: &[StreamerInfo]) -> Self {
+    /// Construct an empty streamer-info registry (for unit/integration tests without a ROOT file).
+    #[doc(hidden)]
+    pub fn empty() -> Self {
+        Self::new(&[])
+    }
+
+    pub(crate) fn new(list: &[StreamerInfo]) -> Self {
         let mut by_version: HashMap<Name, HashMap<i32, usize>> = HashMap::new();
         let mut by_checksum: HashMap<Name, HashMap<u32, usize>> = HashMap::new();
         let mut nonzero = HashMap::new();
@@ -719,7 +725,7 @@ impl<'i> Reader<'i> {
 
     /// Read the top-level object of a `TKey` buffer, registering displacement `1`
     /// (matching ROOT `TKey`'s `MapObject`) so internal self-references resolve.
-    pub fn read_top(&mut self, c: &mut Cursor, class: &str) -> DecodeResult<usize> {
+    pub(crate) fn read_top(&mut self, c: &mut Cursor, class: &str) -> DecodeResult<usize> {
         let index = self.objects.len();
         self.objects.push(None);
         self.tags.insert(1, index);
@@ -759,7 +765,7 @@ impl<'i> Reader<'i> {
     }
 
     /// Decode a ROOT object pointer (`TBufferFile::ReadObjectAny`).
-    pub fn pointer(&mut self, c: &mut Cursor) -> DecodeResult<Value> {
+    pub(crate) fn pointer(&mut self, c: &mut Cursor) -> DecodeResult<Value> {
         let beginning = c.displacement();
         let first = c.u32().map_err(|e| e.to_string())?;
         if first == 0 {
@@ -844,7 +850,7 @@ impl<'i> Reader<'i> {
     }
 
     /// Decode an object of `class` (including its version header if applicable).
-    pub fn class(&mut self, c: &mut Cursor, class: &str) -> DecodeResult<Object> {
+    pub(crate) fn class(&mut self, c: &mut Cursor, class: &str) -> DecodeResult<Object> {
         self.charge(c, 2 * OBJECT_BYTES + 4 * MEMBER_BYTES)?;
         self.enter(c)?;
         let result = self.dispatch(c, class);
@@ -2093,7 +2099,7 @@ pub fn root_header_alloc_cap_bytes() -> u64 {
 /// file length and [`root_header_alloc_cap_bytes`] BEFORE any buffer is allocated
 /// (`EXT-35`, `WS-15`; acts as configurable defense-in-depth alongside `hep-root 0.8`'s built-in
 /// hostile-input bounds).
-pub struct BoundedFile {
+pub(crate) struct BoundedFile {
     inner: hep_root::source::LocalFile,
     alloc_cap: u64,
 }

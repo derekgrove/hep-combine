@@ -31,9 +31,6 @@ from ._hep_combine import (
 __all__ = [
     "FitResult",
     "Model",
-    "PyFitResult",
-    "PyModel",
-    "PyWorkspace",
     "Workspace",
     "__version__",
     "api_fit",

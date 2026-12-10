@@ -168,8 +168,8 @@ morph_kink   lnN     1.0001  1.0001
     let card = datacard::parse_with_options("kink_c0.txt", card_str, bkg_only).unwrap();
     let mut model = Model::new(&card, None).unwrap();
     // Attach an Events-mode template with a morph that drives bin 2 below 1e-9 for theta < -0.5.
-    let k_morph = model.index("morph_kink");
-    model.templates.push(Template {
+    let k_morph = model.index("morph_kink").unwrap();
+    model.structure_mut().templates.push(Template {
         cells: vec![0, 1],
         h0: vec![10.0, 2.0],
         morphs: vec![Morph {
@@ -187,7 +187,7 @@ morph_kink   lnN     1.0001  1.0001
         err: vec![0.0, 0.0],
     });
     // Adjust rates to match template integral so nu = integral * (h / integral) = h.
-    model.rate = vec![12.0, 12.0];
+    model.structure_mut().rate = vec![12.0, 12.0];
 
     let cfg = FastScanConfig {
         points: 41,

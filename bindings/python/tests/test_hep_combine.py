@@ -238,6 +238,12 @@ class TestModuleMetadata(unittest.TestCase):
         self.assertIs(hep_combine.PyModel, hep_combine.Model)
         self.assertIs(hep_combine.PyFitResult, hep_combine.FitResult)
         self.assertIs(hep_combine.PyWorkspace, hep_combine.Workspace)
+        self.assertNotIn("PyModel", hep_combine.__all__)
+        self.assertNotIn("PyFitResult", hep_combine.__all__)
+        self.assertNotIn("PyWorkspace", hep_combine.__all__)
+        self.assertIn("Model", hep_combine.__all__)
+        self.assertIn("FitResult", hep_combine.__all__)
+        self.assertIn("Workspace", hep_combine.__all__)
         self.assertEqual(hep_combine.Model.__module__, "hep_combine")
         self.assertEqual(hep_combine.FitResult.__module__, "hep_combine")
         self.assertEqual(hep_combine.Workspace.__module__, "hep_combine")
@@ -263,7 +269,7 @@ class TestBinnedModel(unittest.TestCase):
         records = json.loads(self.model.to_records_json())
         self.assertEqual(len(records), 4)
 
-        html = self.model.datacard_html("Unit Test Card")
+        html = self.model.datacard_html(title="Unit Test Card")
         self.assertIn("<!DOCTYPE html>", html)
         self.assertIn("Unit Test Card", html)
 
@@ -276,7 +282,7 @@ class TestBinnedModel(unittest.TestCase):
         self.assertEqual(len(fit.covariance), len(fit.names))
         self.assertIn("FitResult(", repr(fit))
         self.assertIn("r", fit.table())
-        self.assertIn("<!DOCTYPE html>", fit.covariance_html("Cov"))
+        self.assertIn("<!DOCTYPE html>", fit.covariance_html(title="Cov"))
 
         fit_dict = fit.to_dict()
         self.assertTrue(fit_dict["converged"])
@@ -369,6 +375,64 @@ class TestBinnedModel(unittest.TestCase):
             self.model.fit(fixed={"r": float("nan")})
         with self.assertRaises(ValueError):
             self.model.limits(rule="invalid_rule")
+        # Keyword-only optional arguments reject positional calls (`REV-43`).
+        with self.assertRaises(TypeError):
+            self.model.limits(0.95)  # type: ignore[misc]
+        with self.assertRaises(TypeError):
+            self.model.significance(True)  # type: ignore[misc]
+        with self.assertRaises(TypeError):
+            self.model.datacard_html("Positional Title")  # type: ignore[misc]
+        # Nuisance names containing error keywords must NEVER misclassify (`REV-41`).
+        for bad_name in ("lumi", "unsupported", "nan", "rooworkspace"):
+            dup_card = (
+                "imax 1\njmax 1\nkmax 2\n---\n"
+                "bin sr\nobservation 10\n---\n"
+                "bin sr sr\nprocess sig bkg\nprocess 0 1\nrate 5 10\n---\n"
+                f"{bad_name} lnN 1.1 1.1\n"
+                f"{bad_name} lnN 1.2 1.2\n"
+            )
+            with self.assertRaises(ValueError, msg=f"bad_name={bad_name}"):
+                hep_combine.Model.from_text(dup_card, name=f"dup_{bad_name}.txt")
+        # Invalid HybridNew search range must raise ValueError, not RuntimeError (`REV-41`).
+        with self.assertRaises(ValueError):
+            self.model.hybrid_limits(r_min=9.0, r_max=1.0, toys_per_point=4)
+        # pyhf refusal (gmN) must raise NotImplementedError (`REV-41`).
+        gmn_card = (
+            "imax 1\njmax 1\nkmax 1\n---\n"
+            "bin sr\nobservation 12\n---\n"
+            "bin sr sr\nprocess sig bkg\nprocess 0 1\nrate 4 10\n---\n"
+            "mc_stat gmN 10 - 1.0\n"
+        )
+        gmn_model = hep_combine.Model.from_text(gmn_card, name="gmn.txt")
+        with self.assertRaises(NotImplementedError):
+            gmn_model.export_pyhf()
+
+    def test_wave5_methods(self) -> None:
+        pts = [
+            {"label": "m300", "signal_rates": [12.0, 6.0]},
+            {"label": "m400", "signal_rates": [8.0, 4.0]},
+        ]
+        sg = self.model.signal_grid(pts, blind=True, parallel=False)
+        self.assertEqual(sg["n_points"], 2)
+        self.assertEqual(len(sg["points"]), 2)
+        self.assertIn("provenance", sg)
+
+        z_grad = self.model.expected_significance_gradient(expect_signal=1.0)
+        self.assertIn("z0", z_grad)
+        self.assertIn("d_z0_d_signal_bin", z_grad)
+        self.assertIn("d_z0_d_background_bin", z_grad)
+        self.assertEqual(len(z_grad["d_z0_d_signal_bin"]), 2)
+
+        poi_grad = self.model.fit_poi_gradient(poi_name="r")
+        self.assertEqual(poi_grad["poi_name"], "r")
+        self.assertIn("d_poi_d_n_obs", poi_grad)
+        self.assertIn("d_poi_d_rate", poi_grad)
+        self.assertEqual(len(poi_grad["d_poi_d_n_obs"]), 2)
+
+        av = self.model.asymptotic_validity(toy_check_count=None, always_run_toy_check=False, seed=42)
+        self.assertIn("regime", av)
+        self.assertIn("score", av)
+        self.assertIn("sensitive_bin_min_expected_b", av)
 
 
 class TestApiFacadeAndProvenance(unittest.TestCase):
@@ -397,6 +461,21 @@ class TestApiFacadeAndProvenance(unittest.TestCase):
             sig_res = hep_combine.api_significance(card_path, mass="125", expected=True)
             self.assertGreater(sig_res["significance"], 1.0)
             self.assertEqual(sig_res["provenance"]["input_sha256"], sha)
+
+            pts = [{"label": "m300", "signal_rates": [12.0, 6.0]}]
+            sg_res = hep_combine.signal_grid(card_path, pts, mass="125", blind=True)
+            self.assertEqual(sg_res["n_points"], 1)
+            self.assertEqual(sg_res["provenance"]["input_sha256"], sha)
+
+            grad_res = hep_combine.expected_significance_gradient(
+                card_path, expect_signal=1.0, mass="125"
+            )
+            self.assertIn("z0", grad_res)
+            self.assertIn("d_z0_d_signal_bin", grad_res)
+
+            av_res = hep_combine.asymptotic_validity(card_path, seed=7, mass="125")
+            self.assertIn("regime", av_res)
+            self.assertIn("score", av_res)
 
 
 class TestWorkspacesAndAutoRebin(unittest.TestCase):
@@ -440,7 +519,12 @@ class TestWorkspacesAndAutoRebin(unittest.TestCase):
 
             bias = ws.bias_study(n_toys=4, injected_signals=[0.0], fit_fixed_combos=False, seed=7)
             self.assertEqual(bias["poi"], "r")
+            self.assertIn(bias["overall_verdict"], ("pass", "inconclusive", "fail"))
             self.assertGreaterEqual(len(bias["cells"]), 2)
+            for cell in bias["cells"]:
+                self.assertIn(cell["verdict"], ("pass", "inconclusive", "fail"))
+                self.assertIn("n_at_poi_bound", cell)
+                self.assertIn("n_no_crossing", cell)
             self.assertIsInstance(bias["summary_table"], str)
             self.assertIn("provenance", bias)
 

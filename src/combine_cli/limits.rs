@@ -419,7 +419,8 @@ fn adjust_binned_observed_range(
     // and where the limit is far above the range
     let mut reached = top;
     if o.run == "both" && (at(r, top) || limit > search_ends(r, top, 0.5)) {
-        reached = top_after_expected_search(&stats::asimov_background(model, prefit, &crate::quiet), o)?;
+        let asimov_bg = stats::asimov_background(model, prefit, &crate::quiet)?;
+        reached = top_after_expected_search(&asimov_bg, o)?;
     }
     if at(r, top) && reached > top {
         let mut wide = model.clone();
@@ -694,7 +695,7 @@ fn top_after_expected_search(asimov: &Model, o: &Options) -> Result<f64, String>
     let poi_idx = asimov.primary_poi();
     let top = asimov.bounds[poi_idx].1;
     let mut reached = top;
-    let mut p = stats::Profile::new(asimov);
+    let mut p = stats::Profile::new(asimov)?;
     let nll0 = p.min_nll;
     let alpha = 1.0 - o.cl;
     // the NLL above the best fit where the limit of a quantile is
@@ -710,7 +711,7 @@ fn top_after_expected_search(asimov: &Model, o: &Options) -> Result<f64, String>
     // the nuisances at the best fit
     let wanted = level(0.5);
     let mut there =
-        asimov.nll(&asimov.with_value(&p.best.point, &asimov.poi, 0.5 * top)) - nll0;
+        asimov.nll(&asimov.with_value(&p.best.point, &asimov.poi, 0.5 * top)?) - nll0;
     let (mut r, mut err, mut overstepped) = (0.05 * top, top, false);
     let mut stride = r;
     let mut stepped = false;

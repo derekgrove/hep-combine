@@ -1138,14 +1138,7 @@ fn hybrid_new_frequentist_nuisance_controls_tev_fork_and_small_clb() {
     let def_card = counting_card(5.0, 5.0, 12.0);
     let dc = datacard::parse("deficit.txt", &def_card).expect("parse deficit card");
     let def_model = Model::new(&dc, None).expect("deficit model");
-    let opts = HybridNewOptions {
-        test_stat: TestStatKind::Lhc,
-        toy_mode: ToyMode::Frequentist,
-        rule: HybridRule::Cls,
-        toys_per_point: 60,
-        seed: 42,
-        ..HybridNewOptions::default()
-    };
+    let opts = HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::Frequentist).with_rule(HybridRule::Cls).with_toys_per_point(60).with_seed(42);
     let pt = toys::eval_hypo_test_with_clb_refinement(&def_model, 1.0, &opts)
         .expect("adaptive small-CLb single point");
     assert!(
@@ -1165,10 +1158,7 @@ fn hybrid_new_frequentist_nuisance_controls_tev_fork_and_small_clb() {
     let ext_card = counting_card(0.0, 5.0, 30.0);
     let dc_ext = datacard::parse("extreme_deficit.txt", &ext_card).expect("parse extreme card");
     let ext_model = Model::new(&dc_ext, None).expect("extreme model");
-    let ext_opts = HybridNewOptions {
-        toys_per_point: 20,
-        ..opts
-    };
+    let ext_opts = opts.with_toys_per_point(20);
     let ext_pt = toys::eval_hypo_test_with_clb_refinement(&ext_model, 1.0, &ext_opts)
         .expect("extreme deficit single point");
     assert_eq!(ext_pt.q_b.len(), 200, "should reach adaptive B-only ceiling 10*T=200");

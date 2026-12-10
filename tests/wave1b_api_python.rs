@@ -440,11 +440,7 @@ fn cli08_and_cli15_shape_provenance_and_prune_preserve_templates_and_mcstats() {
     assert!(orig_n_templates > 0, "quick_demo must have shape templates");
     assert!(orig_n_bb > 0, "quick_demo must have autoMCStats BB bins");
 
-    let prune_opts = PruneOptions {
-        min_lnn_effect: 0.02, // drops `lumi` (1.8%) and `trig_eff` (1.5%), keeps `lep_id`, `btag_sf`, `sig_theory`, `bkg3_norm`, `jes_shape`
-        drop_empty_systematics: true,
-        ..PruneOptions::default()
-    };
+    let prune_opts = PruneOptions::default().with_min_lnn_effect(0.02).with_drop_empty_systematics(true);
     let (pruned, report) = bm
         .prune(&prune_opts)
         .expect("CLI-08: pruning shape+autoMCStats card must succeed");
@@ -496,10 +492,7 @@ fn cli08_and_cli15_shape_provenance_and_prune_preserve_templates_and_mcstats() {
 
     // No-op prune (`min_lnn_effect: 0.0`) preserves exact SHA-256 and exact fit NLL.
     let (unchanged, noop_report) = bm
-        .prune(&PruneOptions {
-            min_lnn_effect: 0.0,
-            ..PruneOptions::default()
-        })
+        .prune(&PruneOptions::default().with_min_lnn_effect(0.0))
         .expect("no-op prune succeeds");
     assert!(noop_report.dropped_systematics.is_empty());
     assert_eq!(unchanged.source_sha256(), bm.source_sha256());
@@ -526,48 +519,55 @@ fn cli08_and_cli15_shape_provenance_and_prune_preserve_templates_and_mcstats() {
 
 #[test]
 fn cli16_error_classify_handles_adversarial_paths_and_identifiers() {
-    let adversarial = [
-        "/work/toml_cards/analysis/card.txt: unexpected state",
-        "toml_cards/card.txt: unexpected state",
-        "/eos/user/nanoAOD/signal.txt: unexpected state",
-        "nanoAOD/card.txt: unexpected state",
-        "singular_region.txt:42: unexpected state",
-        "/tmp/schemas/v2/card.txt: unexpected state",
-        "parameter 'resonance' could not be processed",
-        "parameter 'nan' could not be processed",
-        "channel 'underflow_bin' excluded",
-    ];
-    for msg in adversarial {
-        let err = CombineError::classify(msg);
-        assert_eq!(
-            err.kind(),
-            "other",
-            "CLI-16: adversarial path/identifier misclassified as {:?}: {msg}",
-            err
-        );
-    }
+    use hep_combine::error::EngineError;
 
+    // Typed EngineError -> CombineError mappings ignore adversarial paths and parameter names.
     assert_eq!(
-        CombineError::classify("failed to open toml_cards/nanoAOD/singular_region.txt: No such file or directory")
-            .kind(),
+        CombineError::from(EngineError::io_with_path(
+            "toml_cards/nanoAOD/singular_region.txt",
+            "No such file or directory"
+        ))
+        .kind(),
         "io"
     );
     assert_eq!(
-        CombineError::classify("unknown nuisance 'nanoAOD'"),
-        CombineError::unknown_name("nuisance", "nanoAOD")
-    );
-    assert_eq!(
-        CombineError::classify("singular Hessian in Newton refinement").kind(),
+        CombineError::from(EngineError::singular_hessian(
+            "fit",
+            "singular Hessian in Newton refinement"
+        ))
+        .kind(),
         "numerical"
     );
     assert_eq!(
-        CombineError::classify("invalid TOML at line 12").kind(),
+        CombineError::from(EngineError::invalid_argument(
+            "toml",
+            "invalid TOML at line 12"
+        ))
+        .kind(),
         "schema"
     );
     assert_eq!(
-        CombineError::classify("no RooWorkspace keys found in ROOT file").kind(),
+        CombineError::from(EngineError::workspace(
+            "rooworkspace",
+            "no RooWorkspace keys found in ROOT file"
+        ))
+        .kind(),
         "root_data"
     );
+    // Real public API call with adversarial nuisance names (`nan`, `unsupported`, `rooworkspace`)
+    // MUST classify identically as `CombineError::Schema`, never misrouting to numerical/unsupported.
+    for bad_name in ["nanoAOD", "nan", "unsupported", "rooworkspace", "singular"] {
+        let dup_card = format!(
+            "imax 1\njmax 1\nkmax 2\n---\nbin sr\nobservation 10\n---\nbin sr sr\nprocess sig bkg\nprocess 0 1\nrate 5 10\n---\n{bad_name} lnN 1.1 1.1\n{bad_name} lnN 1.2 1.2\n"
+        );
+        let err = BinnedModel::from_text("toml_cards/nanoAOD/card.txt", &dup_card)
+            .expect_err("duplicate nuisance must fail");
+        assert_eq!(
+            err.kind(),
+            "schema",
+            "CLI-16/REV-41: adversarial nuisance '{bad_name}' misclassified as {err:?}"
+        );
+    }
 }
 
 #[test]

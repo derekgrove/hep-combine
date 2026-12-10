@@ -16,7 +16,7 @@ use statrs::distribution::{ContinuousCDF, Normal};
 
 use crate::discrete::{fit_discrete_with, DiscreteModel, EnvelopeStrategy};
 use crate::error::{has_diagnostic_phrase, sanitize_diagnostic_text, EngineError, EngineResult};
-use crate::fit::{fit, fit_typed, minimize, minimize_typed, FitResult, Metric, MinimizeResult};
+use crate::fit::{fit, minimize, minimize_typed, FitResult, Metric, MinimizeResult};
 use crate::model::{Model, YieldScale};
 use crate::parametric::{
     fit_parametric_with, generate_asimov_parametric, generate_asimov_parametric_at,
@@ -647,7 +647,7 @@ impl ProfileableLikelihood for Model {
         extra_fixed: &[(String, f64)],
         start: Option<&[f64]>,
     ) -> EngineResult<ProfileFit> {
-        Ok(ProfileFit::from_fit(fit_typed(
+        Ok(ProfileFit::from_fit(fit(
             self,
             extra_fixed,
             start,
@@ -1640,29 +1640,14 @@ pub struct ProfileCache<'a, B: ProfileableLikelihood> {
 impl<'a, B: ProfileableLikelihood> ProfileCache<'a, B> {
     /// Construct a profile cache for `backend`'s primary POI using multi-start global optimization
     /// (from `param_initial` and from `POI = 0` clamped to bounds).
-    pub fn new(backend: &'a B) -> Result<Self, String> {
-        Self::new_typed(backend).map_err(String::from)
-    }
-
-    /// Typed variant of [`Self::new`] returning [`EngineError`] directly (`ARCH-04`).
-    pub fn new_typed(backend: &'a B) -> EngineResult<Self> {
+    pub fn new(backend: &'a B) -> EngineResult<Self> {
         let poi_name = backend.primary_poi_name().to_string();
-        Self::new_with_hint_typed(backend, &poi_name, Vec::new(), None)
+        Self::new_with_hint(backend, &poi_name, Vec::new(), None)
     }
 
     /// Construct a profile cache for named `poi_name` with optional `extra_fixed` parameters and
     /// an optional starting-point `hint_r`.
     pub fn new_with_hint(
-        backend: &'a B,
-        poi_name: &str,
-        extra_fixed: Vec<(String, f64)>,
-        hint_r: Option<f64>,
-    ) -> Result<Self, String> {
-        Self::new_with_hint_typed(backend, poi_name, extra_fixed, hint_r).map_err(String::from)
-    }
-
-    /// Typed variant of [`Self::new_with_hint`] returning [`EngineError`] directly (`ARCH-04`).
-    pub fn new_with_hint_typed(
         backend: &'a B,
         poi_name: &str,
         extra_fixed: Vec<(String, f64)>,
@@ -2469,7 +2454,7 @@ pub fn asymptotic_limits_with_flags_typed<L: ProfileableLikelihood>(
 
     let mut pa_bkg = match asimov_bkg.as_ref() {
         Some(m_bkg) => {
-            let pa = ProfileCache::new_with_hint_typed(m_bkg, &poi_name, Vec::new(), None)?;
+            let pa = ProfileCache::new_with_hint(m_bkg, &poi_name, Vec::new(), None)?;
             if let Some(lbl) = &pa.best_fit().label {
                 log(&format!(
                     "  Asimov best fit {} = {} (winner [{}])",
@@ -2499,7 +2484,7 @@ pub fn asymptotic_limits_with_flags_typed<L: ProfileableLikelihood>(
             let raw_exp = model.generate_asimov_at_typed(mu0, prefit_asimov, log)?;
             let asimov_exp = prepare_asimov_model_typed(&raw_exp, mu0, opts.qtilde)?;
             let mut pa_exp =
-                ProfileCache::new_with_hint_typed(&asimov_exp, &poi_name, Vec::new(), Some(mu0))?;
+                ProfileCache::new_with_hint(&asimov_exp, &poi_name, Vec::new(), Some(mu0))?;
             compute_expected_limits_typed(&mut pa_exp, opts, alpha, log)?
         }
     } else {
@@ -2508,7 +2493,7 @@ pub fn asymptotic_limits_with_flags_typed<L: ProfileableLikelihood>(
 
     let observed = if compute_observed {
         let data_model = prepare_data_model_typed(model, opts.qtilde)?;
-        let mut pd = ProfileCache::new_with_hint_typed(&data_model, &poi_name, Vec::new(), None)?;
+        let mut pd = ProfileCache::new_with_hint(&data_model, &poi_name, Vec::new(), None)?;
         if let Some(lbl) = &pd.best_fit().label {
             log(&format!(
                 "  data best fit {} = {} (winner [{}])",
@@ -2683,7 +2668,7 @@ pub fn single_point_generic_typed<L: ProfileableLikelihood>(
         None
     };
     let mut pa_bkg = match asimov_bkg.as_ref() {
-        Some(m_bkg) => Some(ProfileCache::new_with_hint_typed(
+        Some(m_bkg) => Some(ProfileCache::new_with_hint(
             m_bkg,
             &poi_name,
             Vec::new(),
@@ -2702,7 +2687,7 @@ pub fn single_point_generic_typed<L: ProfileableLikelihood>(
             let raw_exp = model.generate_asimov_at_typed(mu0, opts.blind, log)?;
             let asimov_exp = prepare_asimov_model_typed(&raw_exp, mu0, opts.qtilde)?;
             let mut pa_exp =
-                ProfileCache::new_with_hint_typed(&asimov_exp, &poi_name, Vec::new(), Some(mu0))?;
+                ProfileCache::new_with_hint(&asimov_exp, &poi_name, Vec::new(), Some(mu0))?;
             compute_single_point_expected_typed(&mut pa_exp, r, opts)?
         }
     } else {
@@ -2711,7 +2696,7 @@ pub fn single_point_generic_typed<L: ProfileableLikelihood>(
 
     let (cls_val, cls_obs, clsb, clb) = if compute_observed {
         let data_model = prepare_data_model_typed(model, opts.qtilde)?;
-        let mut pd = ProfileCache::new_with_hint_typed(&data_model, &poi_name, Vec::new(), None)?;
+        let mut pd = ProfileCache::new_with_hint(&data_model, &poi_name, Vec::new(), None)?;
         let pa = pa_bkg.as_mut().ok_or_else(|| {
             EngineError::internal("internal error: background Asimov profile missing")
         })?;
@@ -3133,7 +3118,7 @@ pub fn significance_generic_with_asimov_typed<L: ProfileableLikelihood>(
         None
     };
 
-    let mut prof = ProfileCache::new_with_hint_typed(&work, &poi_name, Vec::new(), hint)?;
+    let mut prof = ProfileCache::new_with_hint(&work, &poi_name, Vec::new(), hint)?;
     let null = prof.nll(mu0);
     if !null.is_finite() || !prof.min_nll().is_finite() {
         return Err(EngineError::non_finite(
@@ -3357,7 +3342,7 @@ pub fn check_asymptotic_validity_typed<L: ProfileableLikelihood>(
     let poi_name = like.primary_poi_name().to_string();
     let (r_lo, r_hi) = like.param_bounds()[poi_idx];
 
-    let mut obs = ProfileCache::new_typed(like)?;
+    let mut obs = ProfileCache::new(like)?;
     let best_r = obs.best_r();
     if !best_r.is_finite() || !obs.min_nll().is_finite() {
         return Err(EngineError::non_finite(
@@ -3515,7 +3500,7 @@ pub fn check_asymptotic_validity_typed<L: ProfileableLikelihood>(
         .generate_asimov_at_typed(0.0, false, &crate::quiet)
         .or_else(|_| like.generate_asimov_at_typed(0.0, true, &crate::quiet))?;
     let asimov_work = prepare_asimov_model_typed(&asimov_raw, 0.0, true)?;
-    let mut asim = ProfileCache::new_typed(&asimov_work)?;
+    let mut asim = ProfileCache::new(&asimov_work)?;
     let asim_r = asim.best_r();
     let (_, asim_hi) = asimov_work.param_bounds()[poi_idx];
     let asim_probe_step = (0.25 * sigma_obs)
@@ -3643,6 +3628,7 @@ pub fn check_asymptotic_validity_typed<L: ProfileableLikelihood>(
 
 /// Qualitative validity classification of asymptotic (Wilks / Wald / CCGV) approximations for a
 /// specific likelihood model.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum AsymptoticRegime {
     /// High-count, interior-point, near-quadratic regime (`score >= 0.75`): asymptotic limits and
@@ -3668,6 +3654,7 @@ impl AsymptoticRegime {
 }
 
 /// Configuration for [`assess_asymptotic_validity`].
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct AsymptoticValidityOptions {
     /// Confidence level at which asymptotic limits and optional toy calibration are probed
@@ -3733,6 +3720,30 @@ impl AsymptoticValidityOptions {
         self
     }
 
+    /// Set the optional adaptive toy calibration batch size (`None` disables toy calibration).
+    pub fn with_toy_check_count(mut self, count: Option<usize>) -> Self {
+        self.toy_check_count = count;
+        self
+    }
+
+    /// Set the minimum Fisher sensitivity fraction for signal-sensitive bins.
+    pub fn with_sensitivity_threshold(mut self, threshold: f64) -> Self {
+        self.sensitivity_threshold = threshold;
+        self
+    }
+
+    /// Set the relative box-boundary tolerance used to detect boundary-active nuisances.
+    pub fn with_bound_tol(mut self, bound_tol: f64) -> Self {
+        self.bound_tol = bound_tol;
+        self
+    }
+
+    /// Set the test statistic for the optional calibration check.
+    pub fn with_test_stat(mut self, test_stat: crate::toys::TestStatKind) -> Self {
+        self.test_stat = test_stat;
+        self
+    }
+
     /// Set the toy generation mode for the optional calibration check.
     pub fn with_toy_mode(mut self, mode: crate::toys::ToyMode) -> Self {
         self.toy_mode = mode;
@@ -3742,6 +3753,7 @@ impl AsymptoticValidityOptions {
 
 /// Results of a small adaptive B-only / S+B toy calibration check comparing asymptotic `p_b` /
 /// `CLs` against empirical frequentist toys at the asymptotic exclusion crossing `r_probe`.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ToyCalibrationCheck {
     /// Signal strength at which asymptotic and empirical toy `CLs` / `p_b` were compared.
@@ -3772,6 +3784,7 @@ pub struct ToyCalibrationCheck {
 
 /// Comprehensive per-result asymptotic validity score combining cheap deterministic Poisson,
 /// Asimov-quadraticity, and boundary-regularity indicators with an optional adaptive toy check.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AsymptoticValidityScore {
     /// Primary POI name inspected.
@@ -3901,33 +3914,47 @@ pub fn assess_asymptotic_validity(
     model: &Model,
     opts: &AsymptoticValidityOptions,
 ) -> Result<AsymptoticValidityScore, String> {
-    model.validate_likelihood_typed().map_err(String::from)?;
-    let alpha = validate_cl_typed(opts.cl).map_err(String::from)?;
+    assess_asymptotic_validity_typed(model, opts).map_err(String::from)
+}
+
+/// Typed variant of [`assess_asymptotic_validity`] returning [`EngineError`] directly (`REV-41`).
+pub fn assess_asymptotic_validity_typed(
+    model: &Model,
+    opts: &AsymptoticValidityOptions,
+) -> EngineResult<AsymptoticValidityScore> {
+    model.validate_likelihood_typed()?;
+    let alpha = validate_cl_typed(opts.cl)?;
     if !opts.sensitivity_threshold.is_finite()
         || opts.sensitivity_threshold <= 0.0
         || opts.sensitivity_threshold > 1.0
     {
-        return Err(format!(
-            "assess_asymptotic_validity: sensitivity_threshold must be in (0, 1], got {}",
-            opts.sensitivity_threshold
+        return Err(EngineError::invalid_argument(
+            "assess_asymptotic_validity",
+            format!(
+                "sensitivity_threshold must be in (0, 1], got {}",
+                opts.sensitivity_threshold
+            ),
         ));
     }
     if !opts.bound_tol.is_finite() || opts.bound_tol < 0.0 {
-        return Err(format!(
-            "assess_asymptotic_validity: bound_tol must be finite and >= 0, got {}",
-            opts.bound_tol
+        return Err(EngineError::invalid_argument(
+            "assess_asymptotic_validity",
+            format!("bound_tol must be finite and >= 0, got {}", opts.bound_tol),
         ));
     }
     if let Some(0) = opts.toy_check_count {
-        return Err("assess_asymptotic_validity: toy_check_count must be >= 1 when set".into());
+        return Err(EngineError::invalid_argument(
+            "assess_asymptotic_validity",
+            "toy_check_count must be >= 1 when set",
+        ));
     }
 
     let poi_idx = model.primary_poi();
     let poi_name = model.names[poi_idx].clone();
 
     // 1. B-only conditional fit (r = 0) and unconstrained S+B fit.
-    let bonly_min = minimize(model, &[(poi_name.clone(), 0.0)], None, None)?;
-    let sb_min = minimize(model, &[], None, None)?;
+    let bonly_min = minimize_typed(model, &[(poi_name.clone(), 0.0)], None, None)?;
+    let sb_min = minimize_typed(model, &[], None, None)?;
     let (exp_b, bb_b) = model.expected(&bonly_min.point);
     let (_, bb_sb) = model.expected(&sb_min.point);
 
@@ -4060,8 +4087,7 @@ pub fn assess_asymptotic_validity(
     // 4. Exact Asimov quadraticity check at r = r_A + 1*sigma_A and r = r_A + 2*sigma_A.
     let asimov_raw = model
         .generate_asimov_at_typed(0.0, false, &crate::quiet)
-        .or_else(|_| model.generate_asimov_at_typed(0.0, true, &crate::quiet))
-        .map_err(String::from)?;
+        .or_else(|_| model.generate_asimov_at_typed(0.0, true, &crate::quiet))?;
     let (_, orig_hi) = model.bounds[poi_idx];
     let probe_hi = if orig_hi.is_finite() {
         orig_hi.max(1e6)
@@ -4081,18 +4107,19 @@ pub fn assess_asymptotic_validity(
     } else {
         0.05 * sigma_init
     };
-    let asimov_work = asimov_raw.with_poi_bounds(0.0, probe_hi);
-    let mut asim = ProfileCache::new_typed(&asimov_work).map_err(String::from)?;
+    let asimov_work = asimov_raw.try_with_poi_bounds(0.0, probe_hi)?;
+    let mut asim = ProfileCache::new(&asimov_work)?;
     let r_a = asim.best_r();
 
     let mut asimov_sigma = f64::NAN;
     if neg_pad > 1e-12 {
-        let asim_interior = asimov_raw.with_poi_bounds(-neg_pad, probe_hi);
-        if let Ok(fr) = fit(&asim_interior, &[], Some(&bonly_min.point), &crate::quiet) {
-            if let Some(pos) = fr.names.iter().position(|n| n == &poi_name) {
-                let se = fr.errors[pos];
-                if se.is_finite() && se > 1e-12 && se < 1e12 {
-                    asimov_sigma = se;
+        if let Ok(asim_interior) = asimov_raw.try_with_poi_bounds(-neg_pad, probe_hi) {
+            if let Ok(fr) = fit(&asim_interior, &[], Some(&bonly_min.point), &crate::quiet) {
+                if let Some(pos) = fr.names.iter().position(|n| n == &poi_name) {
+                    let se = fr.errors[pos];
+                    if se.is_finite() && se > 1e-12 && se < 1e12 {
+                        asimov_sigma = se;
+                    }
                 }
             }
         }
@@ -4255,8 +4282,8 @@ pub fn assess_asymptotic_validity(
                     (base + z_cl * sig).max(0.25)
                 });
 
-            let data_work = prepare_data_model_typed(model, true).map_err(String::from)?;
-            let mut obs_cache = ProfileCache::new_typed(&data_work).map_err(String::from)?;
+            let data_work = prepare_data_model_typed(model, true)?;
+            let mut obs_cache = ProfileCache::new(&data_work)?;
             let (asymptotic_cls, _asym_clsb, asymptotic_clb) =
                 cls_at_r(&mut obs_cache, &mut asim, r_probe, true);
             let asymptotic_pb = 1.0 - asymptotic_clb;
@@ -4272,7 +4299,8 @@ pub fn assess_asymptotic_validity(
                 full_b_toys: true,
                 ..crate::toys::HybridNewOptions::default()
             };
-            let pt = crate::toys::eval_hypo_test_with_clb_refinement(model, r_probe, &toy_opts)?;
+            let pt = crate::toys::eval_hypo_test_with_clb_refinement(model, r_probe, &toy_opts)
+                .map_err(|e| map_likelihood_error("assess_asymptotic_validity", e))?;
             let toy_pb = 1.0 - pt.clb;
             let z_discrepancy =
                 if pt.cls.is_finite() && asymptotic_cls.is_finite() && pt.cls_err > 0.0 {

@@ -501,10 +501,7 @@ fn compile_t2w_parametric_root_and_match_live_hep_combine_sig_limits() {
     );
     let sig_uncapped = significance_parametric(
         &cw.model,
-        &SignificanceOptions {
-            uncapped: true,
-            ..SignificanceOptions::default()
-        },
+        &SignificanceOptions::default().with_uncapped(true),
         &quiet,
     )
     .unwrap();
@@ -538,10 +535,7 @@ fn compile_t2w_parametric_root_and_match_live_hep_combine_sig_limits() {
     // Native Pmu (legacy_pmu_compat = false): REV-STAT-03 gives exact 0.0 when s_q <= 0 (exp-2 at 95% CL).
     let lim_pmu = asymptotic_limits_parametric(
         &cw.model,
-        &LimitsOptions {
-            rule: LimitRule::Pmu,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_rule(LimitRule::Pmu),
         &quiet,
     )
     .unwrap();
@@ -561,11 +555,7 @@ fn compile_t2w_parametric_root_and_match_live_hep_combine_sig_limits() {
     // Legacy Combine compat mode reproduces Combine's squared exp-2 branch.
     let lim_pmu_legacy = asymptotic_limits_parametric(
         &cw.model,
-        &LimitsOptions {
-            rule: LimitRule::Pmu,
-            legacy_pmu_compat: true,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_rule(LimitRule::Pmu).with_legacy_pmu_compat(true),
         &quiet,
     )
     .unwrap();

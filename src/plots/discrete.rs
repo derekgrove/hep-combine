@@ -1,6 +1,6 @@
 //! Discrete profiling envelope scan & `bias-study` pull/matrix plotter (`G2.06`, PNG / SVG / PDF).
 //!
-//! Provides two publication-grade zero-ROOT visualizers built on [`super::canvas::Canvas`]:
+//! Provides two publication-grade zero-ROOT visualizers built on `super::canvas::Canvas`:
 //! - [`plot_envelope_scan`]: renders every individual candidate PDF's colored $2\Delta\mathrm{NLL}$
 //!   curve, the bold black lower envelope, optional dotted Laplace-BMA smooth diagnostic curve
 //!   (`REV-STAT-13`), vertical switching-point markers, horizontal $1\sigma$ (`1.0`) and $2\sigma$

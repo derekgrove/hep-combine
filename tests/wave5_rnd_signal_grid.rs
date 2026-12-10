@@ -335,7 +335,7 @@ fn exactness_oracle_25_point_grid_matches_independent_to_1e_6() {
 
         // Independent cold global fit (multi-start via Profile::new, polished to EDM < 1e-12 so
         // the reference MLE itself has < 1e-9 coordinate precision rather than 1e-6-EDM jitter)
-        let prof_ref = stats::Profile::new(&pt_model);
+        let prof_ref = stats::Profile::new(&pt_model).unwrap();
         let fit_ref = fit::fit_with(
             &pt_model,
             &[],
@@ -370,10 +370,7 @@ fn exactness_oracle_25_point_grid_matches_independent_to_1e_6() {
         // Independent cold pre-fit expected significance
         let sig_pre_ref = stats::significance_with(
             &pt_model,
-            &SignificanceOptions {
-                expected: true,
-                ..SignificanceOptions::default()
-            },
+            &SignificanceOptions::default().with_expected(true),
             &hep_combine::quiet,
         )
         .expect("independent pre-fit expected significance");
@@ -490,22 +487,7 @@ fn exactness_oracle_qtilde0_pmu_uncapped_and_shape_templates() {
     // 2a. Unbounded q_mu (qtilde=false), Pmu rule, uncapped signed significance
     let (_card, base_model) = build_realistic_card_and_model(2, 3, 5, 1);
     let points = build_signal_points(&base_model, 6, false);
-    let opts = SignalGridOptions {
-        compute_limits: true,
-        compute_significance: true,
-        limits_options: LimitsOptions {
-            cl: 0.90,
-            qtilde: false,
-            rule: LimitRule::Pmu,
-            ..LimitsOptions::default()
-        },
-        significance_options: SignificanceOptions {
-            uncapped: true,
-            expect_signal: 1.5,
-            ..SignificanceOptions::default()
-        },
-        ..SignalGridOptions::default()
-    };
+    let opts = SignalGridOptions::default().with_compute_limits(true).with_compute_significance(true).with_limits_options(LimitsOptions::default().with_cl(0.90).with_qtilde(false).with_rule(LimitRule::Pmu)).with_significance_options(SignificanceOptions::default().with_uncapped(true).with_expect_signal(1.5));
 
     let res = run_signal_grid(&base_model, &points, &opts).expect("run alt-mode grid");
     assert_eq!(res.shared_bg_fits, 1);
@@ -523,10 +505,7 @@ fn exactness_oracle_qtilde0_pmu_uncapped_and_shape_templates() {
         .expect("ref obs sig");
         let sig_pre_ref = stats::significance_with(
             &pt_model,
-            &SignificanceOptions {
-                expected: true,
-                ..opts.significance_options
-            },
+            &opts.significance_options.with_expected(true),
             &hep_combine::quiet,
         )
         .expect("ref pre sig");
@@ -638,10 +617,7 @@ fn exactness_oracle_qtilde0_pmu_uncapped_and_shape_templates() {
         .expect("ref shape obs sig");
         let sig_pre_ref = stats::significance_with(
             &pt_model,
-            &SignificanceOptions {
-                expected: true,
-                ..SignificanceOptions::default()
-            },
+            &SignificanceOptions::default().with_expected(true),
             &hep_combine::quiet,
         )
         .expect("ref shape pre sig");
@@ -700,10 +676,7 @@ fn speedup_verification_50_point_grid_and_single_shared_bg_fit() {
     );
 
     // 2. Also measure sequential shared-background mode (isolating algorithmic speedup)
-    let serial_opts = SignalGridOptions {
-        parallel: false,
-        ..SignalGridOptions::default()
-    };
+    let serial_opts = SignalGridOptions::default().with_parallel(false);
     let t_grid_seq = Instant::now();
     let grid_seq = run_signal_grid(&base_model, &points, &serial_opts)
         .expect("sequential 50-point signal grid");
@@ -724,10 +697,7 @@ fn speedup_verification_50_point_grid_and_single_shared_bg_fit() {
         .expect("indep obs sig");
         let z_pre = stats::significance_with(
             &pt_model,
-            &SignificanceOptions {
-                expected: true,
-                ..SignificanceOptions::default()
-            },
+            &SignificanceOptions::default().with_expected(true),
             &hep_combine::quiet,
         )
         .expect("indep pre sig");
@@ -808,10 +778,7 @@ fn edge_cases_blind_zero_signal_validation_and_json_loaders() {
     let base_points = build_signal_points(&base_model, 4, false);
 
     // 4a. Blind mode: observed data is NEVER used and observed outputs are None
-    let blind_opts = SignalGridOptions {
-        blind: true,
-        ..SignalGridOptions::default()
-    };
+    let blind_opts = SignalGridOptions::default().with_blind(true);
     let blind_res = run_signal_grid(&base_model, &base_points, &blind_opts).expect("blind grid");
     assert_eq!(blind_res.shared_bg_fits, 0, "blind mode must not fit observed data");
 
@@ -839,10 +806,7 @@ fn edge_cases_blind_zero_signal_validation_and_json_loaders() {
         let pt_model = apply_signal_point(&base_model, spec).expect("apply point");
         let lim_ref = stats::limits_with(
             &pt_model,
-            &LimitsOptions {
-                blind: true,
-                ..LimitsOptions::default()
-            },
+            &LimitsOptions::default().with_blind(true),
             &hep_combine::quiet,
         )
         .expect("ref blind limits");
@@ -852,10 +816,7 @@ fn edge_cases_blind_zero_signal_validation_and_json_loaders() {
         }
         let z_ref = stats::significance_with(
             &pt_model,
-            &SignificanceOptions {
-                expected: true,
-                ..SignificanceOptions::default()
-            },
+            &SignificanceOptions::default().with_expected(true),
             &hep_combine::quiet,
         )
         .expect("ref blind sig");

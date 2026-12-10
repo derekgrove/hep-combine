@@ -66,10 +66,10 @@ fn build_bb_model(
     let card = parse("bb_test.txt", &card_txt).expect("valid card");
     let mut model = Model::new(&card, None).expect("valid model");
     model.bb = vec![true; nb];
-    model.rel_err = vec![0.0; 2 * nb];
+    model.structure_mut().rel_err = vec![0.0; 2 * nb];
     for j in 0..nb {
-        model.rel_err[2 * j] = sig_rel_err[j];
-        model.rel_err[2 * j + 1] = bkg_rel_err[j];
+        model.structure_mut().rel_err[2 * j] = sig_rel_err[j];
+        model.structure_mut().rel_err[2 * j + 1] = bkg_rel_err[j];
     }
     model.with_mc_stat_model(mode)
 }
@@ -370,7 +370,7 @@ fn gamma_bb_lite_asimov_closure_gobs_bounds_frozen_masked_and_templates() {
         sigma_down: 1.0,
     });
     // Attach a 3-bin Events template on the 3 background cells (indices 1, 3, 5)
-    morphed.templates.push(Template {
+    morphed.structure_mut().templates.push(Template {
         cells: vec![1, 3, 5],
         h0: vec![5.0, 0.9, 9.0],
         morphs: vec![Morph {
@@ -603,8 +603,8 @@ well constr (a*a-4.0) a 1.5
     let card = parse("bimodal_1d.txt", card_txt).expect("valid bimodal 1D card");
     let mut m = Model::new(&card, None).expect("valid bimodal 1D model");
     // Ensure initial a sits on Branch `+` (`a = 2.0`), r in [0, 6]
-    let r_idx = m.index("r");
-    let a_idx = m.index("a");
+    let r_idx = m.index("r").unwrap();
+    let a_idx = m.index("a").unwrap();
     m.initial[r_idx] = 0.0;
     m.initial[a_idx] = 2.0;
     m.bounds[r_idx] = (0.0, 6.0);
@@ -632,10 +632,10 @@ well constr (a*a-4.0) a 1.5
 ";
     let card = parse("bimodal_2d.txt", card_txt).expect("valid bimodal 2D card");
     let mut m = Model::new(&card, None).expect("valid bimodal 2D model");
-    let r_idx = m.index("r");
-    let r1_idx = m.index("r1");
-    let r2_idx = m.index("r2");
-    let a_idx = m.index("a");
+    let r_idx = m.index("r").unwrap();
+    let r1_idx = m.index("r1").unwrap();
+    let r2_idx = m.index("r2").unwrap();
+    let a_idx = m.index("a").unwrap();
     m.initial[r_idx] = 1.0;
     m.constant.push(r_idx);
     m.redefine_pois(vec![r1_idx, r2_idx]).expect("2 POIs");
@@ -649,13 +649,7 @@ well constr (a*a-4.0) a 1.5
 fn bidirectional_continuation_1d_recovers_exact_lower_envelope_on_bimodal_card() {
     let model = build_bimodal_1d_model();
 
-    let opts_cold = MultiDimOptions {
-        algo: MultiDimAlgo::Grid,
-        points: 31,
-        align_edges: true,
-        continuation: false,
-        ..MultiDimOptions::default()
-    };
+    let opts_cold = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_points(31).with_align_edges(true).with_continuation(false);
     let res_cold = multi_dim_fit(&model, &opts_cold, &quiet).expect("cold-start grid");
     let res_cont = multi_dim_fit_continuation(&model, &opts_cold, &quiet).expect("continuation grid");
 
@@ -664,7 +658,7 @@ fn bidirectional_continuation_1d_recovers_exact_lower_envelope_on_bimodal_card()
 
     // Independently compute the true exact lower envelope at every grid point by starting
     // from BOTH branches (a = +2 and a = -2) and taking min(NLL_+, NLL_-).
-    let a_idx = model.index("a");
+    let a_idx = model.index("a").unwrap();
     let mut strict_improvements = 0usize;
     let mut max_improvement = 0.0_f64;
 
@@ -715,20 +709,14 @@ fn bidirectional_continuation_1d_recovers_exact_lower_envelope_on_bimodal_card()
 fn bidirectional_continuation_2d_serpentine_recovers_exact_lower_envelope() {
     let model = build_bimodal_2d_model();
 
-    let opts_cold = MultiDimOptions {
-        algo: MultiDimAlgo::Grid,
-        grid_points: vec![9, 9],
-        align_edges: true,
-        continuation: false,
-        ..MultiDimOptions::default()
-    };
+    let opts_cold = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_grid_points(vec![9, 9]).with_align_edges(true).with_continuation(false);
     let res_cold = multi_dim_fit(&model, &opts_cold, &quiet).expect("2D cold grid");
     let res_cont = multi_dim_fit_continuation(&model, &opts_cold, &quiet).expect("2D continuation grid");
 
     assert_eq!(res_cold.points.len(), 82); // 1 best + 81 grid
     assert_eq!(res_cont.points.len(), 82);
 
-    let a_idx = model.index("a");
+    let a_idx = model.index("a").unwrap();
     let mut strict_improvements = 0usize;
     let mut max_improvement = 0.0_f64;
 

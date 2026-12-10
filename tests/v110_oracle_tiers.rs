@@ -98,10 +98,7 @@ fn verify_asymptotic_limits_binned(
     let ref_lim = &entry["reference"]["asymptotic_limits"];
     let rtol = entry["tolerances"]["limits_rel"].as_f64().unwrap_or(5e-3);
     let ranged = model.with_combine_ranges(card);
-    let opts = LimitsOptions {
-        blind: !ref_lim["observed"].is_f64(),
-        ..LimitsOptions::default()
-    };
+    let opts = LimitsOptions::default().with_blind(!ref_lim["observed"].is_f64());
     let lim = limits_with(&ranged, &opts, &quiet)
         .unwrap_or_else(|e| panic!("{id}: limits_with failed: {e}"));
 
@@ -156,13 +153,7 @@ fn verify_multidim_singles(id: &str, model: &Model, entry: &Value) {
         .map(|p| p["name"].as_str().expect("poi.name").to_string())
         .collect();
 
-    let opts = MultiDimOptions {
-        algo: MultiDimAlgo::Singles,
-        parameters: poi_names.clone(),
-        float_other_pois: poi_names.len() > 1,
-        combine_exact_68: true,
-        ..MultiDimOptions::default()
-    };
+    let opts = MultiDimOptions::default().with_algo(MultiDimAlgo::Singles).with_parameters(poi_names.clone()).with_float_other_pois(poi_names.len() > 1).with_combine_exact_68(true);
     let res = multi_dim_fit(&m, &opts, &quiet)
         .unwrap_or_else(|e| panic!("{id}: multi_dim_fit singles failed: {e}"));
 
@@ -553,10 +544,7 @@ fn oracle_tier_narrow_peak_unbinned_asimov() {
 
         let cw = compile_parametric_datacard(&card_abs, mass, &CompileOptions::default(), &quiet)
             .unwrap_or_else(|e| panic!("{id}: compile_parametric_datacard failed: {e}"));
-        let opts = LimitsOptions {
-            blind: true,
-            ..LimitsOptions::default()
-        };
+        let opts = LimitsOptions::default().with_blind(true);
         let lim = asymptotic_limits_parametric(&cw.model, &opts, &quiet)
             .unwrap_or_else(|e| panic!("{id}: asymptotic_limits_parametric failed: {e}"));
 
@@ -595,12 +583,7 @@ fn oracle_tier_hybrid_new_live_combine() {
     let lim_rtol = entry["tolerances"]["limit_rel"].as_f64().unwrap();
 
     // 6A. Single-point CLs at the asymptotic limit r = 4.5682
-    let sp_opts = HybridNewOptions {
-        toys_per_point: 1000,
-        full_b_toys: true,
-        seed: 123456,
-        ..HybridNewOptions::default()
-    };
+    let sp_opts = HybridNewOptions::default().with_toys_per_point(1000).with_full_b_toys(true).with_seed(123456);
     let pt = eval_hypo_test(&ranged, sp_r, &sp_opts).expect("HybridNew eval_hypo_test");
     let (cls_got, cls_err) = pt.metric(HybridRule::Cls);
     assert!(cls_err > 0.0 && cls_err < 0.02, "unexpected CLs err {cls_err}");
@@ -613,14 +596,7 @@ fn oracle_tier_hybrid_new_live_combine() {
     );
 
     // 6B. Full observed limit search
-    let lim_opts = HybridNewOptions {
-        toys_per_point: 400,
-        seed: 123456,
-        r_abs_acc: 0.05,
-        r_rel_acc: 0.02,
-        cls_acc: 0.005,
-        ..HybridNewOptions::default()
-    };
+    let lim_opts = HybridNewOptions::default().with_toys_per_point(400).with_seed(123456).with_r_abs_acc(0.05).with_r_rel_acc(0.02).with_cls_acc(0.005);
     let res = hybrid_new_limit(&ranged, &lim_opts, &quiet).expect("HybridNew observed limit");
     assert!(res.observed.is_finite() && res.observed > 0.0);
     assert_close(
@@ -965,19 +941,13 @@ fn verify_model_inference_parity(label: &str, orig: &Model, rt: &Model, tol: f64
     }
     let ze_orig = significance_with(
         &orig_for_exp,
-        &SignificanceOptions {
-            expected: true,
-            ..SignificanceOptions::default()
-        },
+        &SignificanceOptions::default().with_expected(true),
         &quiet,
     )
     .unwrap();
     let ze_rt = significance_with(
         rt,
-        &SignificanceOptions {
-            expected: true,
-            ..SignificanceOptions::default()
-        },
+        &SignificanceOptions::default().with_expected(true),
         &quiet,
     )
     .unwrap();

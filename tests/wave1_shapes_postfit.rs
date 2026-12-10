@@ -198,7 +198,7 @@ ch2d autoMCStats 0 0 1
     let model = Model::build(&expanded, Some(&mc), Some(extra)).unwrap();
     assert_eq!(model.bins.len(), 6);
     assert!(model.bb.iter().all(|&b| b), "all 6 bins should have BB-lite active");
-    let flat_idx = model.index("flat2d");
+    let flat_idx = model.index("flat2d").unwrap();
     assert!(model.is_flat(flat_idx));
 
     let prefit_sig: Vec<f64> = model
@@ -216,7 +216,7 @@ ch2d autoMCStats 0 0 1
     // Fit converges cleanly on the 2D card
     let res = fit(&model, &[], None, &quiet).unwrap();
     assert!(res.converged, "2D fit should converge: {}", res.message);
-    let r_hat = res.point[model.index("r")];
+    let r_hat = res.point[model.index("r").unwrap()];
     assert!(r_hat > 0.8 && r_hat < 2.2, "unexpected 2D r_hat = {r_hat}");
 
     // ValidateDatacards reads TH2 histograms cleanly with zero hard errors
@@ -296,9 +296,9 @@ ch2d autoMCStats 0 0 1
     .unwrap();
 
     let fs = diag.fit_s.as_ref().unwrap();
-    let r_hat = fs.result.point[model.index("r")];
-    let lumi = fs.result.point[model.index("lumi")];
-    let morph = fs.result.point[model.index("morph")];
+    let r_hat = fs.result.point[model.index("r").unwrap()];
+    let lumi = fs.result.point[model.index("lumi").unwrap()];
+    let morph = fs.result.point[model.index("morph").unwrap()];
 
     // Live CMS Combine v10.3.1 oracle values:
     //   r     = 1.525381 (--minos poi 68% CL: -0.353174 / +0.391537; --robustFit --do95 95% CL: -0.6597 / +0.8072)
@@ -575,8 +575,8 @@ beta  lnN - -    1.30
     let fb = fit(&model, &[("r".into(), 0.0)], None, &quiet).unwrap();
     let cov_b = full_covariance(&model, &fb);
 
-    let ia = model.index("alpha");
-    let ib = model.index("beta");
+    let ia = model.index("alpha").unwrap();
+    let ib = model.index("beta").unwrap();
     let rho = cov_b[(ia, ib)] / (cov_b[(ia, ia)] * cov_b[(ib, ib)]).sqrt();
     assert!(
         rho < -0.5,
@@ -1006,7 +1006,7 @@ lumi lnN 1.02 1.02
     .unwrap();
 
     let fs = diag.fit_s.as_ref().unwrap();
-    let r_hat = fs.result.point[model.index("r")];
+    let r_hat = fs.result.point[model.index("r").unwrap()];
     let lo68 = diag.r_err_68_lo.expect("68% lo");
     let hi68 = diag.r_err_68_hi.expect("68% hi");
     let lo95 = diag.r_err_95_lo.expect("95% lo");

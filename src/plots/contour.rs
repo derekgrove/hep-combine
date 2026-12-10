@@ -1,7 +1,7 @@
 //! Native zero-ROOT 2D profile-likelihood contour plotter (PNG / SVG / PDF, `G2.02`).
 //!
 //! Draws a smooth viridis $-2\Delta\ln L$ heatmap with colorbar, solid 68% CL and dashed 95% CL
-//! confidence contours (using exact [`Contour2DLevel`] curves when present or [`grid::contour`] over
+//! confidence contours (using exact [`crate::multidim::Contour2DLevel`] curves when present or `grid::contour` over
 //! a smoothly interpolated grid), best-fit crosshair marker, optional Standard Model 5-pointed star,
 //! and collision-avoiding legend.
 

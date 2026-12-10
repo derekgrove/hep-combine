@@ -598,7 +598,10 @@ fn apply_inner(
     if result.names.is_empty() {
         return (0, Vec::new());
     }
-    let free: Vec<usize> = result.names.iter().map(|n| model.index(n)).collect();
+    let Some(free): Option<Vec<usize>> = result.names.iter().map(|n| model.index(n)).collect()
+    else {
+        return (0, Vec::new());
+    };
     let bounds: Vec<(f64, f64)> = free.iter().map(|&i| model.bounds[i]).collect();
     // EXT-26: exclude non-POI parameters held at an active bound (matching fit()'s free-block
     // inverse and Combine Hesse on bound-held correlated nuisances like B1/B1b, while preserving

@@ -97,8 +97,8 @@ fn default_model_applies_ranges_and_mass() {
     .unwrap();
     assert_eq!(summary.model_name, "defaultModel");
     assert_eq!(summary.pois, vec!["r", "MH"]);
-    assert_eq!(m.bounds[m.index("r")], (-2.0, 10.0));
-    assert_eq!(m.bounds[m.index("MH")], (120.0, 130.0));
+    assert_eq!(m.bounds[m.index("r").unwrap()], (-2.0, 10.0));
+    assert_eq!(m.bounds[m.index("MH").unwrap()], (120.0, 130.0));
     assert_eq!(summary.scaled_cells, 4);
     assert_eq!(summary.unity_cells, 2);
 }
@@ -162,7 +162,7 @@ fn multi_signal_model_zero_one_expr_turnoff_and_options() {
     // ch1: ggH = 30*2 = 60, qqH = 0, bkg = 100*(1 + 0.2) = 120
     // ch2: ggH = 10*2 = 20, qqH = 25*1 = 25, bkg = 80*1 = 80
     let mut p = m.initial.clone();
-    p[m.index("r_ggH")] = 2.0;
+    p[m.index("r_ggH").unwrap()] = 2.0;
     let y = m.cell_yields(&p);
     assert_close(y[0], 60.0, 1e-12, 0.0, "ch1/ggH");
     assert_close(y[1], 0.0, 1e-12, 0.0, "ch1/qqH turned off");
@@ -233,8 +233,8 @@ fn interference_hh_diagrams_negative_weights_exact_gradients() {
     // cat1 signal = 70*kt^4 + 12*kt^2*kl^2 + (-50)*kt^3*kl
     let mut p = m.initial.clone();
     let (kl, kt) = (2.5_f64, 1.2_f64);
-    p[m.index("kl")] = kl;
-    p[m.index("kt")] = kt;
+    p[m.index("kl").unwrap()] = kl;
+    p[m.index("kt").unwrap()] = kt;
     let expected_cat1_sig = 70.0 * kt.powi(4) + 12.0 * kt.powi(2) * kl.powi(2) - 50.0 * kt.powi(3) * kl;
     let expected_cat2_sig = 40.0 * kt.powi(4) + 30.0 * kt.powi(2) * kl.powi(2) - 35.0 * kt.powi(3) * kl;
     let bin_y = m.bin_yields(&p, true);
@@ -252,11 +252,11 @@ fn interference_hh_diagrams_negative_weights_exact_gradients() {
     )
     .unwrap();
     let mut p_true = m_fix.initial.clone();
-    p_true[m_fix.index("kl")] = 2.0;
+    p_true[m_fix.index("kl").unwrap()] = 2.0;
     let (asimov_obs, _) = m_fix.expected(&p_true);
     let m_asimov = m_fix.with_data(Some(asimov_obs), None, None);
     let mut start = m_asimov.initial.clone();
-    start[m_asimov.index("kl")] = 1.8;
+    start[m_asimov.index("kl").unwrap()] = 1.8;
     let res = fit(&m_asimov, &[], Some(&start), &hep_combine::quiet).unwrap();
     assert!(res.converged);
     let kl_fit = res.values[res.names.iter().position(|n| n == "kl").unwrap()];
@@ -290,8 +290,8 @@ rate         70         32         3870        100
     .unwrap();
     let mut p = m.initial.clone();
     let (kl, kt) = (3.5_f64, 1.3_f64);
-    p[m.index("kl")] = kl;
-    p[m.index("kt")] = kt;
+    p[m.index("kl").unwrap()] = kl;
+    p[m.index("kt").unwrap()] = kt;
     let expected = 70.0 * kt.powi(4) - 50.0 * kt.powi(3) * kl + 12.0 * kt.powi(2) * kl.powi(2) + 100.0;
     assert_close(m.bin_yields(&p, true)[0], expected, 1e-9, 0.0, "Lagrange HH identity");
     assert_analytic_grad_matches_fd(&m, &p, 1e-6, 1e-6);
@@ -329,7 +329,7 @@ rate         20      80      85
     .unwrap();
     for &mu in &[0.25_f64, 1.0, 2.5] {
         let mut ps = m_sbi.initial.clone();
-        ps[m_sbi.index("r")] = mu;
+        ps[m_sbi.index("r").unwrap()] = mu;
         let expected_sbi = mu * 20.0 + mu.sqrt() * (-15.0) + 80.0;
         assert_close(m_sbi.bin_yields(&ps, true)[0], expected_sbi, 1e-10, 0.0, "SBI identity");
         assert_analytic_grad_matches_fd(&m_sbi, &ps, 1e-6, 1e-6);
@@ -375,8 +375,8 @@ rate         50    100   40    80
 
     let mut pj = m_j.initial.clone();
     let (a0, a1) = (1.5_f64, -0.8_f64);
-    pj[m_j.index("a0")] = a0;
-    pj[m_j.index("a1")] = a1;
+    pj[m_j.index("a0").unwrap()] = a0;
+    pj[m_j.index("a1").unwrap()] = a1;
     // Exact factor-of-2 on off-diagonal lower-tri entry: M00*a0^2 + 2*M10*a0*a1 + M11*a1^2
     let s_ch1 = 1.4 * a0 * a0 + 2.0 * (-0.5) * a0 * a1 + 0.6 * a1 * a1;
     let s_ch2 = 0.8 * a0 * a0 + 2.0 * 0.25 * a0 * a1 + 0.7 * a1 * a1;
@@ -436,8 +436,8 @@ fn sm_higgs_cvcf_c5_c7_exact_yr_scaling_and_gradients() {
     // Off-SM analytic verification at (kV=1.15, kF=0.85) against exact Combine BR4/couplings tables:
     let (kv, kf) = (1.15_f64, 0.85_f64);
     let mut p = m.initial.clone();
-    p[m.index("kappa_V")] = kv;
-    p[m.index("kappa_F")] = kf;
+    p[m.index("kappa_V").unwrap()] = kv;
+    p[m.index("kappa_F").unwrap()] = kf;
     let y = m.cell_yields(&p);
     // Analytic hgg scaling for (kV, kF):
     let hgg_c = [
@@ -480,11 +480,11 @@ fn sm_higgs_cvcf_c5_c7_exact_yr_scaling_and_gradients() {
         assert_close(yi, m5.rate[i], 1e-8, 0.0, &format!("c5 SM unity cell {i}"));
     }
     let mut p5 = m5.initial.clone();
-    p5[m5.index("kappa_W")] = 1.1;
-    p5[m5.index("kappa_Z")] = 0.95;
-    p5[m5.index("kappa_t")] = 1.2;
-    p5[m5.index("kappa_b")] = 0.9;
-    p5[m5.index("kappa_tau")] = 1.05;
+    p5[m5.index("kappa_W").unwrap()] = 1.1;
+    p5[m5.index("kappa_Z").unwrap()] = 0.95;
+    p5[m5.index("kappa_t").unwrap()] = 1.2;
+    p5[m5.index("kappa_b").unwrap()] = 0.9;
+    p5[m5.index("kappa_tau").unwrap()] = 1.05;
     // Check WH_hbb / ZH_hbb ratio equals (kW / kZ)^2 identically!
     let y5 = m5.cell_yields(&p5);
     assert_close(
@@ -504,10 +504,10 @@ fn sm_higgs_cvcf_c5_c7_exact_yr_scaling_and_gradients() {
         vec!["kappa_W", "kappa_Z", "kappa_tau", "kappa_t", "kappa_b", "kappa_g", "kappa_gam"]
     );
     let mut p7 = m7.initial.clone();
-    p7[m7.index("kappa_g")] = 1.15;
-    p7[m7.index("kappa_gam")] = 0.92;
-    p7[m7.index("kappa_W")] = 1.1;
-    p7[m7.index("kappa_Z")] = 0.95;
+    p7[m7.index("kappa_g").unwrap()] = 1.15;
+    p7[m7.index("kappa_gam").unwrap()] = 0.92;
+    p7[m7.index("kappa_W").unwrap()] = 1.1;
+    p7[m7.index("kappa_Z").unwrap()] = 0.95;
     let y7 = m7.cell_yields(&p7);
     // In c7, ggH_hgg / ggH_hzz == (kappa_gam / kappa_Z)^2 identically!
     assert_close(
@@ -559,8 +559,8 @@ fn sm_higgs_floating_xs_rvrf_rwzrz_match_live_combine_oracle() {
     .unwrap();
     assert_eq!(s_whzh.pois, vec!["r_ggH", "r_qqH", "r_WH", "r_ZH"]);
     let mut p_w = m_whzh.initial.clone();
-    p_w[m_whzh.index("r_WH")] = 2.0;
-    p_w[m_whzh.index("r_ZH")] = 3.0;
+    p_w[m_whzh.index("r_WH").unwrap()] = 2.0;
+    p_w[m_whzh.index("r_ZH").unwrap()] = 3.0;
     let y_w = m_whzh.cell_yields(&p_w);
     assert_close(y_w[6], 40.0, 1e-12, 0.0, "r_WH actually scales WH_hww!");
     assert_close(y_w[7], 45.0, 1e-12, 0.0, "r_ZH actually scales ZH_hww!");
@@ -651,8 +651,8 @@ fn stxs_eft_presets_linear_vs_linquad_and_custom_matrix() {
 
     // Small perturbation: rational and Taylor-expanded agree to O(c^3)
     let mut p_small = m_lq.initial.clone();
-    p_small[m_lq.index("cHG")] = 0.05;
-    p_small[m_lq.index("cHW")] = 0.05;
+    p_small[m_lq.index("cHG").unwrap()] = 0.05;
+    p_small[m_lq.index("cHW").unwrap()] = 0.05;
     let y_rat = m_lq.cell_yields(&p_small);
     let y_tay = m_taylor.cell_yields(&p_small);
     for i in 0..y_rat.len() {
@@ -661,8 +661,8 @@ fn stxs_eft_presets_linear_vs_linquad_and_custom_matrix() {
 
     // Larger perturbation: linquad strictly differs from linear_only due to +96 * (0.01*cHG)^2 > 0
     let mut p_big = m_lq.initial.clone();
-    p_big[m_lq.index("cHG")] = 2.0;
-    p_big[m_lq.index("cHW")] = 0.5;
+    p_big[m_lq.index("cHG").unwrap()] = 2.0;
+    p_big[m_lq.index("cHW").unwrap()] = 0.5;
     assert!(m_lq.cell_yields(&p_big)[0] > m_lin.cell_yields(&p_big)[0]);
     assert_analytic_grad_matches_fd(&m_lq, &p_big, 1e-6, 1e-6);
     assert_analytic_grad_matches_fd(&m_taylor, &p_big, 1e-6, 1e-6);
@@ -706,8 +706,8 @@ quadratic = { "c2*c2" = 0.8 }
 
     // c1_phys = 0.1 * c1_val, c2_phys = c2_val
     let mut pc = m_custom.initial.clone();
-    pc[m_custom.index("c1")] = 2.0; // c1_phys = 0.2
-    pc[m_custom.index("c2")] = 0.4; // c2_phys = 0.4
+    pc[m_custom.index("c1").unwrap()] = 2.0; // c1_phys = 0.2
+    pc[m_custom.index("c2").unwrap()] = 0.4; // c2_phys = 0.4
     let expected_ggh = 1.0 + 2.0 * 0.2 - 0.5 * 0.4 + 10.0 * 0.04 + 4.0 * 0.08 + 0.25 * 0.16;
     let expected_qqh = 1.0 + 1.5 * 0.4 + 0.8 * 0.16;
     let yc = m_custom.cell_yields(&pc);
@@ -735,8 +735,8 @@ fn bsm_twohdm_exact_alignment_and_types_1_to_4() {
         // (Fixes Combine AdditionalModels.py:336 sign bug where Type 2/4 flipped kappa_d to -1!)
         for &tb in &[0.5_f64, 1.0, 5.0, 20.0] {
             let mut p = m.initial.clone();
-            p[m.index("cosbma")] = 0.0;
-            p[m.index("tanbeta")] = tb;
+            p[m.index("cosbma").unwrap()] = 0.0;
+            p[m.index("tanbeta").unwrap()] = tb;
             let y = m.cell_yields(&p);
             for (i, &yi) in y.iter().enumerate() {
                 assert_close(
@@ -753,8 +753,8 @@ fn bsm_twohdm_exact_alignment_and_types_1_to_4() {
         // sin(b-a) = sqrt(1 - 0.15^2), ku = s + c/tb, kd_alt = s - tb*c
         let mut p = m.initial.clone();
         let (c, tb) = (0.15_f64, 2.0_f64);
-        p[m.index("cosbma")] = c;
-        p[m.index("tanbeta")] = tb;
+        p[m.index("cosbma").unwrap()] = c;
+        p[m.index("tanbeta").unwrap()] = tb;
         let s = (1.0 - c * c).sqrt();
         let ku = s + c / tb;
         let kd = if thdm_type == 2 || thdm_type == 4 {
@@ -807,8 +807,8 @@ rate         40      5       100     5       25      100
     .unwrap();
     assert_eq!(s_sing.pois, vec!["r", "BR_BSM"]);
     let mut p = m_sing.initial.clone();
-    p[m_sing.index("r")] = 0.3;
-    p[m_sing.index("BR_BSM")] = 0.2;
+    p[m_sing.index("r").unwrap()] = 0.3;
+    p[m_sing.index("BR_BSM").unwrap()] = 0.2;
     let y = m_sing.cell_yields(&p);
     assert_close(y[0], 40.0 * 0.7, 1e-12, 0.0, "singlet SM = 1 - r");
     assert_close(y[1], 5.0 * 0.3 * 0.8, 1e-12, 0.0, "singlet BSM = r*(1 - BR_BSM)");
@@ -903,8 +903,8 @@ sigma = 0.5
 
     // Verify TOML and JSON produce identical NLL and gradients
     let mut p = m_toml.initial.clone();
-    p[m_toml.index("kV")] = 1.3;
-    p[m_toml.index("kF")] = 0.8;
+    p[m_toml.index("kV").unwrap()] = 1.3;
+    p[m_toml.index("kF").unwrap()] = 0.8;
     let (n1, g1) = m_toml.nll_and_grad(&p);
     let (n2, g2) = m_json.nll_and_grad(&p);
     assert_close(n1, n2, 1e-12, 0.0, "TOML vs JSON NLL");
@@ -1252,15 +1252,15 @@ sigma = 1.0
 
     // Even when bin A1 has obs=0 and denominator approaches min_yield, NLL and grad are finite (NO 0/0 NaN!)
     let mut p_edge = m.initial.clone();
-    p_edge[m.index("qcd_crd_bin_1")] = 1.0e-4;
+    p_edge[m.index("qcd_crd_bin_1").unwrap()] = 1.0e-4;
     let (nll_edge, grad_edge) = m.nll_and_grad(&p_edge);
     assert!(nll_edge.is_finite(), "edge NLL must not be NaN/Inf");
     assert!(grad_edge.iter().all(|g| g.is_finite()), "edge grad must not be NaN/Inf");
 
     // Verify interior analytic gradients and fit convergence
     let mut p_mid = m.initial.clone();
-    p_mid[m.index("qcd_crd_bin_1")] = 10.0;
-    p_mid[m.index("nc_syst")] = 0.2;
+    p_mid[m.index("qcd_crd_bin_1").unwrap()] = 10.0;
+    p_mid[m.index("nc_syst").unwrap()] = 0.2;
     assert_analytic_grad_matches_fd(&m, &p_mid, 1e-6, 1e-6);
 
     let res = fit(&m, &[], Some(&p_mid), &hep_combine::quiet).unwrap();
@@ -1309,9 +1309,9 @@ rate         0   100 0   200 0   150 20  50  35  100 10  75
     }
     for c in 0..m.cells.len() {
         if m.is_signal[c] {
-            m.rel_err[c] = 0.10;
+            m.structure_mut().rel_err[c] = 0.10;
         } else {
-            m.rel_err[c] = 0.05; // should be cleared to 0 on data-driven bkg by apply_transfer_factors!
+            m.structure_mut().rel_err[c] = 0.05; // should be cleared to 0 on data-driven bkg by apply_transfer_factors!
         }
     }
 
@@ -1336,8 +1336,8 @@ rate         0   100 0   200 0   150 20  50  35  100 10  75
     // Exact yields at nominal (r=1, tf_eff=0, tf_acc=0):
     // SR0 = 20 + 0.5*100 = 70 == obs, SR1 = 35 + 0.5*200 = 135 == obs, SR2 = 10 + 0.5*150 = 85 == obs!
     let mut p_test = m.initial.clone();
-    p_test[m.index("tf_eff")] = 0.4;
-    p_test[m.index("tf_acc")] = -0.3;
+    p_test[m.index("tf_eff").unwrap()] = 0.4;
+    p_test[m.index("tf_acc").unwrap()] = -0.3;
     assert_analytic_grad_matches_fd(&m, &p_test, 1e-6, 1e-5);
 
     // Fit recovers exact truth (r = 1.0, zjets_bin = [100, 200, 150], tf_eff = 0, tf_acc = 0)

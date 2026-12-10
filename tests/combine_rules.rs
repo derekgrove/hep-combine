@@ -34,7 +34,7 @@ fn background_fit(m: &Model) -> ((f64, f64), impl Fn(&str) -> f64 + '_) {
     let y = m.cell_yields(&fb.point);
     assert_eq!(m.cells[1], ("A".to_string(), "bkg".to_string()));
     assert_eq!(m.cells[3], ("B".to_string(), "bkg".to_string()));
-    ((y[1], y[3]), move |name: &str| fb.point[m.index(name)])
+    ((y[1], y[3]), move |name: &str| fb.point[m.index(name).unwrap()])
 }
 
 fn near(got: f64, want: f64, tolerance: f64) -> bool {
@@ -105,7 +105,7 @@ fn a_param_line_makes_its_parameter() {
     // the rateParam line says 1.2 in 0 to 5; the parameter is 1 in 0.6 to 1.4
     let start = two_channels("30 200", "5 25 0.5 190", "tf param 1 0.1\ntf rateParam A bkg 1.2 [0,5]\n");
     let m = model("param_start", &start);
-    let k = m.index("tf");
+    let k = m.index("tf").unwrap();
     assert_eq!(m.initial[k], 1.0);
     assert!(near(m.bounds[k].0, 0.6, 1e-12) && near(m.bounds[k].1, 1.4, 1e-12), "{:?}", m.bounds[k]);
     assert!(near(m.cell_yields(&m.nominal(1.0))[1], 25.0, 1e-12)); // Combine's pre-fit A/bkg: 25, not 30
@@ -123,7 +123,7 @@ fn a_param_line_makes_its_parameter() {
     // the line's own range
     let ranged = two_channels("30 200", "5 25 0.5 190", "tf param 1 0.1 [0.9,1.3]\ntf rateParam A bkg 1.2 [0,5]\n");
     let m = model("param_range", &ranged);
-    assert_eq!(m.bounds[m.index("tf")], (0.9, 1.3));
+    assert_eq!(m.bounds[m.index("tf").unwrap()], (0.9, 1.3));
     let bad = two_channels("30 200", "5 25 0.5 190", "tf param 1 0.1 0.9,1.3\ntf rateParam A bkg 1.2 [0,5]\n");
     let e = hep_combine::read(&card("param_bad_range", &bad)).unwrap_err().to_string();
     assert!(e.contains("param range should be [min,max]"), "{e}");
@@ -136,7 +136,7 @@ fn a_param_line_makes_its_parameter() {
 fn a_formula_can_use_a_parameter_a_param_line_makes() {
     let text = two_channels("16 90", "4 9 1 100", "scale rateParam * bkg 1 [0.5,1.5]\neff param 1.0 0.1\neffscale rateParam A sig @0 eff\n");
     let m = model("param_formula", &text);
-    let k = m.index("eff");
+    let k = m.index("eff").unwrap();
     assert_eq!(m.initial[k], 1.0);
     assert!(near(m.bounds[k].0, 0.6, 1e-12) && near(m.bounds[k].1, 1.4, 1e-12), "{:?}", m.bounds[k]);
     // the formula scales A's signal: 4 at eff = 1, 4.4 at 1.1
@@ -157,8 +157,8 @@ fn a_formula_can_use_a_parameter_a_param_line_makes() {
 fn a_flat_nuisance_is_uniform_before_the_fit() {
     let path = format!("{}/tests/vectors/inputs/counting.txt", env!("CARGO_MANIFEST_DIR"));
     let (_, m) = load(&path, "120", &quiet).unwrap();
-    let sc = m.index("sc");
-    assert!(m.is_flat(sc) && !m.is_flat(m.index("lumi")) && !m.is_flat(m.index("r")));
+    let sc = m.index("sc").unwrap();
+    assert!(m.is_flat(sc) && !m.is_flat(m.index("lumi").unwrap()) && !m.is_flat(m.index("r").unwrap()));
     assert_eq!(m.bounds[sc], (-1.0, 1.0));
     let bg2 = m.cells.iter().position(|c| c == &("a".to_string(), "bg2".to_string())).unwrap();
     let toys = fit_diagnostics_with(&m, 20_000, 123456, true, false, &quiet).unwrap().prefit;
@@ -184,7 +184,7 @@ fn a_signal_strength_at_zero_has_no_variance_in_the_yields() {
         let d = fit_diagnostics_with(&m, toys, 123456, false, false, &quiet).unwrap();
         let fs = d.fit_s.as_ref().unwrap();
         assert_eq!(fs.result.at_bound, ["r"]);
-        assert_eq!(fs.result.point[m.index("r")], 0.0);
+        assert_eq!(fs.result.point[m.index("r").unwrap()], 0.0);
         for (bin, (value, error)) in [(0usize, (18.003, 1.943)), (1, (41.854, 3.10))] {
             for (which, y) in [("fit_b", &d.fit_b.yields), ("fit_s", &fs.yields)] {
                 let b = &y.bins[bin];
@@ -202,7 +202,7 @@ fn a_signal_strength_at_zero_has_no_variance_in_the_yields() {
     let fs = fit(&m, &[], None, &quiet).unwrap();
     let fb = fit(&m, &[("r".into(), 0.0)], None, &quiet).unwrap();
     let (cs, cb) = (hep_combine::diagnostics::full_covariance(&m, &fs), hep_combine::diagnostics::full_covariance(&m, &fb));
-    let r = m.index("r");
+    let r = m.index("r").unwrap();
     for i in 0..m.names.len() {
         assert_eq!(cs[(i, r)], 0.0);
         assert_eq!(cs[(r, i)], 0.0);
@@ -321,12 +321,12 @@ fn a_param_line_on_the_signal_strength_constrains_it() {
     assert_eq!(m.names.iter().filter(|name| *name == "r").count(), 1);
     assert_eq!(m.r_max, Some(3.0));
     let f = fit(&m, &[], None, &quiet).unwrap();
-    assert!(near(f.point[m.index("r")], 0.819898, 2e-5), "{}", f.point[m.index("r")]);
+    assert!(near(f.point[m.index("r").unwrap()], 0.819898, 2e-5), "{}", f.point[m.index("r").unwrap()]);
     // 4 sigma below the mean is 0 here, and the line needs no range of its own: Combine's 0.944191 in 0 to 2
     let m = model("param_r_4sigma", &one_channel("12", "1.05", "r param 1 0.25\n"));
     assert_eq!(m.r_max, Some(2.0));
     let f = fit(&m, &[], None, &quiet).unwrap();
-    assert!(near(f.point[m.index("r")], 0.944191, 2e-5), "{}", f.point[m.index("r")]);
+    assert!(near(f.point[m.index("r").unwrap()], 0.944191, 2e-5), "{}", f.point[m.index("r").unwrap()]);
     assert_eq!(model("param_r_none", &one_channel("12", "1.05", "")).r_max, None);
     // `REV-PHYS-07.7c`: `r param` with negative or non-zero lower bounds is accepted cleanly.
     for (line, expected_bounds) in [
@@ -356,7 +356,7 @@ fn one_name_is_one_parameter_made_by_the_first_of_its_lines() {
     assert!(m.formulas.is_empty());
     assert!(near(m.cell_yields(&m.nominal(1.0))[1], 20.0, 1e-12));
     let fb = fit(&m, &[("r".into(), 0.0)], None, &quiet).unwrap();
-    assert!(near(m.cell_yields(&fb.point)[1], 20.893, 1e-4) && near(fb.point[m.index("x")], 2.04454, 2e-5), "{:?}", fb.point);
+    assert!(near(m.cell_yields(&fb.point)[1], 20.893, 1e-4) && near(fb.point[m.index("x").unwrap()], 2.04454, 2e-5), "{:?}", fb.point);
 
     // a number and a formula: k, made by the number, scales b/bkg too. Combine: 20 and 20 before the fit (30 from the
     // formula), 25 and 25 after.
@@ -371,7 +371,7 @@ fn one_name_is_one_parameter_made_by_the_first_of_its_lines() {
     // an extArg and a rateParam: the extArg's 3 in 0 to 10, not the rateParam's 1 in 0 to 2. Combine: 30 before the
     // fit, 60 after (20.3 with the rateParam's range).
     let m = model("name_extarg", &one_channel("60", "1.02", "k extArg 3 [0,10]\nk rateParam a bkg 1 [0,2]\n"));
-    let k = m.index("k");
+    let k = m.index("k").unwrap();
     assert_eq!((m.initial[k], m.bounds[k]), (3.0, (0.0, 10.0)));
     assert!(near(m.cell_yields(&m.nominal(1.0))[1], 30.0, 1e-12));
     let fb = fit(&m, &[("r".into(), 0.0)], None, &quiet).unwrap();
@@ -386,26 +386,26 @@ fn names_that_no_card_means_are_refused() {
     // a/bkg named by two lines of k: Combine multiplies it by k twice (40 before the fit for 10 times 2)
     let twice = "imax 2\njmax 1\nkmax *\n---\nbin a b\nobservation 30 20\n---\nbin a a b b\nprocess sig bkg sig bkg\nprocess 0 1 0 1\nrate 5 10 5 10\n---\nk rateParam a bkg 2 [0,10]\nk rateParam * bkg 2 [0,10]\n";
     let e = refused("twice", twice);
-    assert!(e.contains("rateParam k: two of its lines name a/bkg"), "{e}");
+    assert!(e.to_string().contains("rateParam k: two of its lines name a/bkg"), "{e}");
     let e = refused("twice_formula", &twice.replace("2 [0,10]", "(@0*2) r"));
-    assert!(e.contains("rateParam k: two of its lines name a/bkg"), "{e}");
+    assert!(e.to_string().contains("rateParam k: two of its lines name a/bkg"), "{e}");
     // a systematic that is also a param line: Combine keeps the lnN's unit constraint and starts lumi at 0.5, or the
     // reverse with the lines the other way round
     let e = refused("lnn_param", &one_channel("12", "1.1", "lumi param 0.5 1\n"));
-    assert!(e.contains("lumi is a systematic of the rate table and a param line"), "{e}");
+    assert!(e.to_string().contains("lumi is a systematic of the rate table and a param line"), "{e}");
     // a rateParam, an extArg or a formula of the name of a systematic or of r: Combine scales the rate by that variable
     for (name, line) in [("lumi", "lumi rateParam a bkg 1"), ("lumi", "lumi extArg 1"), ("lumi", "lumi rateParam a bkg (@0*2) r"), ("r", "r rateParam a bkg 1")] {
         let e = refused("named_twice", &one_channel("12", "1.1", &format!("{line}\n")));
-        assert!(e.starts_with(&format!("{name} is ")) && e.contains("one name is one variable"), "{line}: {e}");
+        assert!(e.to_string().starts_with(&format!("{name} is ")) && e.to_string().contains("one name is one variable"), "{line}: {e}");
     }
     // two formulas of one name: Combine makes the first and takes the other for it
     let e = refused("two_formulas", &two_channels("30 20", "5 10 5 10", "f rateParam A bkg (@0*2) r\nf rateParam B bkg (@0*3) r\n"));
-    assert!(e.contains("card.txt:15:") && e.contains("rateParam f is the formula (@0*2) of r on another line"), "{e}");
+    assert!(e.to_string().contains("card.txt:15:") && e.to_string().contains("rateParam f is the formula (@0*2) of r on another line"), "{e}");
     // a rateParam made outside its range; not one a param line makes first, whose rateParam lines are not looked at
     let e = refused("out_of_range", &one_channel("12", "1.1", "k rateParam a bkg 7 [0,5]\n"));
-    assert!(e.contains("card.txt:14:") && e.contains("rateParam k starts at 7, outside its range [0,5]"), "{e}");
+    assert!(e.to_string().contains("card.txt:14:") && e.to_string().contains("rateParam k starts at 7, outside its range [0,5]"), "{e}");
     let m = model("out_of_range_param", &one_channel("12", "1.1", "k param 1 0.1\nk rateParam a bkg 7 [0,5]\n"));
-    assert_eq!(m.initial[m.index("k")], 1.0);
+    assert_eq!(m.initial[m.index("k").unwrap()], 1.0);
 }
 
 /// After the `rate` line Combine reads every line as a systematic: one of the card's keywords there stops it
@@ -458,12 +458,12 @@ fn a_group_is_named_once_and_added_to() {
 fn an_ext_arg_can_be_constant() {
     let formula = "f rateParam a bkg (@0) k\n";
     let m = model("extarg_const", &one_channel("60", "1.02", &format!("k extArg 2 [const]\n{formula}")));
-    assert_eq!(m.constant, [m.index("k")]);
+    assert_eq!(m.constant, [m.index("k").unwrap()]);
     let fb = fit(&m, &[("r".into(), 0.0)], None, &quiet).unwrap();
     assert!(!fb.names.iter().any(|name| name == "k"));
-    assert!(near(m.cell_yields(&fb.point)[1], 20.314, 1e-4) && near(fb.point[m.index("lumi")], 0.785893, 2e-5), "{:?}", fb.point);
+    assert!(near(m.cell_yields(&fb.point)[1], 20.314, 1e-4) && near(fb.point[m.index("lumi").unwrap()], 0.785893, 2e-5), "{:?}", fb.point);
     let fs = fit(&m, &[], None, &quiet).unwrap();
-    assert!(near(fs.point[m.index("r")], 8.0, 1e-5) && fs.point[m.index("k")] == 2.0, "{:?}", fs.point);
+    assert!(near(fs.point[m.index("r").unwrap()], 8.0, 1e-5) && fs.point[m.index("k").unwrap()] == 2.0, "{:?}", fs.point);
 
     let m = model("extarg_floating", &one_channel("60", "1.02", &format!("k extArg 2\n{formula}")));
     assert!(m.constant.is_empty());
@@ -473,14 +473,14 @@ fn an_ext_arg_can_be_constant() {
     let m = model("extarg_const_param", &one_channel("60", "1.02", &format!("k param 2 0.1\nk extArg 2 [const]\n{formula}")));
     assert!(m.constant.is_empty());
     let fb = fit(&m, &[("r".into(), 0.0)], None, &quiet).unwrap();
-    assert!(near(m.cell_yields(&fb.point)[1], 22.07, 1e-4) && near(fb.point[m.index("k")], 2.17444, 2e-5), "{:?}", fb.point);
+    assert!(near(m.cell_yields(&fb.point)[1], 22.07, 1e-4) && near(fb.point[m.index("k").unwrap()], 2.17444, 2e-5), "{:?}", fb.point);
 
     // Combine keeps one line for each name, the last: 3 in 0 to 10 and floating here (30 before the fit, 60 after)
     let m = model("extarg_twice", &one_channel("60", "1.02", &format!("k extArg 2 [const]\nk extArg 3 [0,10]\n{formula}")));
     assert!(m.constant.is_empty());
-    assert_eq!((m.initial[m.index("k")], m.bounds[m.index("k")]), (3.0, (0.0, 10.0)));
+    assert_eq!((m.initial[m.index("k").unwrap()], m.bounds[m.index("k").unwrap()]), (3.0, (0.0, 10.0)));
     let m = model("extarg_twice_const", &one_channel("60", "1.02", &format!("k extArg 3 [0,10]\nk extArg 2 [const]\n{formula}")));
-    assert_eq!((m.constant.len(), m.initial[m.index("k")]), (1, 2.0));
+    assert_eq!((m.constant.len(), m.initial[m.index("k").unwrap()]), (1, 2.0));
 
     // a value outside the range starts at its nearer end: Combine's 100 before the fit, for 20 in 0 to 10
     let m = model("extarg_clip", &one_channel("60", "1.02", &format!("k extArg 20 [0,10]\n{formula}")));
@@ -513,7 +513,7 @@ fn nan_and_inf_are_no_numbers_of_a_card() {
         assert!(e.contains("expected a number, got"), "{new}: {e}");
     }
     let m = model("open_range", &one_channel("60", "1.02", "k rateParam a bkg 1 [0,inf]\n"));
-    assert_eq!(m.bounds[m.index("k")], (0.0, f64::INFINITY));
+    assert_eq!(m.bounds[m.index("k").unwrap()], (0.0, f64::INFINITY));
 }
 
 /// A param line with a sigma of 0 or below, or a range that holds nothing: RooFit says so and Combine goes on, with
@@ -526,7 +526,7 @@ fn a_param_line_needs_a_width_and_a_range_that_holds_something() {
     }
     // the two widths of an asymmetric constraint are written with their signs
     let m = model("param_asymmetric", &one_channel("60", "1.02", "x param 1 -0.1/+0.2\nf rateParam a bkg (@0) x\n"));
-    assert!(near(m.bounds[m.index("x")].0, 0.6, 1e-12) && near(m.bounds[m.index("x")].1, 1.8, 1e-12));
+    assert!(near(m.bounds[m.index("x").unwrap()].0, 0.6, 1e-12) && near(m.bounds[m.index("x").unwrap()].1, 1.8, 1e-12));
 }
 
 /// `combineCards.py` writes a line for every bin a `*` matched, also where the bin has no such process. Combine wants
@@ -550,7 +550,7 @@ fn a_rate_param_pair_need_not_be_a_cell() {
     }
 
     let order = model("noncell_order", &format!("{head}Y rateParam b * 1 [0,5]\nX rateParam a qcd 2 [0,5]\nX rateParam b qcd 3 [0,10]\n"));
-    let x = order.index("X");
+    let x = order.index("X").unwrap();
     assert_eq!((order.initial[x], order.bounds[x]), (3.0, (0.0, 10.0)));
     assert!(near(order.cell_yields(&order.nominal(1.0))[2], 30.0, 1e-12));
 
@@ -576,10 +576,10 @@ fn a_parameter_nothing_depends_on_is_held() {
     let head = "imax 1\njmax 1\nkmax *\n---\nbin a\nobservation 30\n---\nbin a a\nprocess sig bkg\nprocess 0 1\nrate 5 20\n---\nlumi lnN 1.02 1.1\n";
     let plain = fit(&model("unused_plain", head), &[], None, &quiet).unwrap();
     let m = model("unused_extarg", &format!("{head}k extArg 2\n"));
-    assert_eq!(m.constant, [m.index("k")]);
+    assert_eq!(m.constant, [m.index("k").unwrap()]);
     let f = fit(&m, &[], None, &quiet).unwrap();
     assert_eq!(f.names, plain.names);
-    assert!(near(f.point[m.index("r")], 2.0, 1e-6) && f.point[m.index("k")] == 2.0, "{:?}", f.point);
+    assert!(near(f.point[m.index("r").unwrap()], 2.0, 1e-6) && f.point[m.index("k").unwrap()] == 2.0, "{:?}", f.point);
     assert!(f.errors.iter().zip(&plain.errors).all(|(a, b)| a.is_finite() && near(*a, *b, 1e-9)), "{:?} {:?}", f.errors, plain.errors);
     // one that a formula uses, or that a param line constrains, is a parameter of the fit
     assert!(model("used_formula", &format!("{head}k extArg 2\nf rateParam a bkg (@0/2) k\n")).constant.is_empty());
@@ -587,9 +587,9 @@ fn a_parameter_nothing_depends_on_is_held() {
 
     let two = "imax 2\njmax 2\nkmax *\n---\nbin a b\nobservation 60 45\n---\nbin a a a b b\nprocess sig bkg qcd sig bkg\nprocess 0 1 2 0 1\nrate 5 20 10 4 30\n---\nlumi lnN 1.02 1.02 1.02 1.02 1.02\n";
     let m = model("unused_rateparam", &format!("{two}SF rateParam b qcd 1 [0,5]\n"));
-    assert_eq!(m.constant, [m.index("SF")]);
+    assert_eq!(m.constant, [m.index("SF").unwrap()]);
     let f = fit(&m, &[], None, &quiet).unwrap();
-    assert!(near(f.point[m.index("r")], 5.07288, 2e-5) && f.errors.iter().all(|e| e.is_finite()), "{:?} {:?}", f.point, f.errors);
+    assert!(near(f.point[m.index("r").unwrap()], 5.07288, 2e-5) && f.errors.iter().all(|e| e.is_finite()), "{:?} {:?}", f.point, f.errors);
 }
 
 /// After the rate line Combine skips a line of one word, and a line that starts with two dashes (before it, any line
@@ -626,7 +626,7 @@ fn a_gmn_count_is_a_whole_number() {
         assert!(e.contains("card.txt:14") && e.contains(&format!("gmN cr: N is a whole number, 0 or more, got {n}")), "{n}: {e}");
     }
     let m = model("gmn_whole", &one_channel("60", "1.02", "cr gmN 2 - 5\n"));
-    assert_eq!(m.gobs[m.index("cr")], 2.0);
+    assert_eq!(m.gobs[m.index("cr").unwrap()], 2.0);
 }
 
 /// An autoMCStats line names a channel of the card, or a pattern with a `*`, and has up to three numbers: Combine
@@ -680,6 +680,6 @@ fn which_channels_get_mc_statistics_parameters() {
     assert!(model("auto_fake_none", &fake).bb.iter().all(|b| !b));
     for line in ["* autoMCStats 0", "a autoMCStats -1"] {
         let e = load(&card("auto_fake", &format!("{fake}{line}\n")), "120", &quiet).map(|_| ()).unwrap_err();
-        assert!(e.contains("autoMCStats on channel a, which has no histograms (shapes FAKE): Combine stops there"), "{line}: {e}");
+        assert!(e.to_string().contains("autoMCStats on channel a, which has no histograms (shapes FAKE): Combine stops there"), "{line}: {e}");
     }
 }

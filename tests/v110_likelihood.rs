@@ -419,10 +419,7 @@ fn run_inference<L: ProfileableLikelihood>(tag: &str, model: &L) -> PolymorphicS
 
     let lim_cls_q0 = asymptotic_limits_generic(
         model,
-        &LimitsOptions {
-            qtilde: false,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_qtilde(false),
         &quiet,
     )
     .unwrap();
@@ -431,11 +428,7 @@ fn run_inference<L: ProfileableLikelihood>(tag: &str, model: &L) -> PolymorphicS
     // REV-STAT-03: Pmu native (!legacy_pmu_compat) has exact 0.0 for negative s_q (exp-2 at 95% CL)
     let lim_pmu_native = asymptotic_limits_generic(
         model,
-        &LimitsOptions {
-            rule: LimitRule::Pmu,
-            legacy_pmu_compat: false,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_rule(LimitRule::Pmu).with_legacy_pmu_compat(false),
         &quiet,
     )
     .unwrap();
@@ -449,11 +442,7 @@ fn run_inference<L: ProfileableLikelihood>(tag: &str, model: &L) -> PolymorphicS
     // Legacy compat preserves Combine's positive squared exp-2 while matching exp-1..exp+2
     let lim_pmu_legacy = asymptotic_limits_generic(
         model,
-        &LimitsOptions {
-            rule: LimitRule::Pmu,
-            legacy_pmu_compat: true,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_rule(LimitRule::Pmu).with_legacy_pmu_compat(true),
         &quiet,
     )
     .unwrap();
@@ -479,10 +468,7 @@ fn run_inference<L: ProfileableLikelihood>(tag: &str, model: &L) -> PolymorphicS
     // Injected signal (--signalStrengthForExpected)
     let lim_injected = asymptotic_limits_generic(
         model,
-        &LimitsOptions {
-            signal_for_expected: 1.5,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_signal_for_expected(1.5),
         &quiet,
     )
     .unwrap();
@@ -495,10 +481,7 @@ fn run_inference<L: ProfileableLikelihood>(tag: &str, model: &L) -> PolymorphicS
 
     let lim_blind = asymptotic_limits_generic(
         model,
-        &LimitsOptions {
-            blind: true,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_blind(true),
         &quiet,
     )
     .unwrap();
@@ -548,10 +531,7 @@ fn run_inference<L: ProfileableLikelihood>(tag: &str, model: &L) -> PolymorphicS
 
     let sig_uncapped = significance_generic(
         model,
-        &SignificanceOptions {
-            uncapped: true,
-            ..SignificanceOptions::default()
-        },
+        &SignificanceOptions::default().with_uncapped(true),
         &quiet,
     )
     .unwrap();
@@ -564,11 +544,7 @@ fn run_inference<L: ProfileableLikelihood>(tag: &str, model: &L) -> PolymorphicS
 
     let sig_expected = significance_generic(
         model,
-        &SignificanceOptions {
-            expected: true,
-            expect_signal: 1.0,
-            ..SignificanceOptions::default()
-        },
+        &SignificanceOptions::default().with_expected(true).with_expect_signal(1.0),
         &quiet,
     )
     .unwrap();
@@ -664,73 +640,39 @@ fn exact_parity_binned_stats_vs_generic_likelihood() {
         ("CLs qtilde=1", LimitsOptions::default()),
         (
             "CLs qtilde=0",
-            LimitsOptions {
-                qtilde: false,
-                ..LimitsOptions::default()
-            },
+            LimitsOptions::default().with_qtilde(false),
         ),
         (
             "Pmu qtilde=1 native",
-            LimitsOptions {
-                rule: LimitRule::Pmu,
-                legacy_pmu_compat: false,
-                ..LimitsOptions::default()
-            },
+            LimitsOptions::default().with_rule(LimitRule::Pmu).with_legacy_pmu_compat(false),
         ),
         (
             "Pmu qtilde=1 legacy",
-            LimitsOptions {
-                rule: LimitRule::Pmu,
-                legacy_pmu_compat: true,
-                ..LimitsOptions::default()
-            },
+            LimitsOptions::default().with_rule(LimitRule::Pmu).with_legacy_pmu_compat(true),
         ),
         (
             "Pmu qtilde=0 native",
-            LimitsOptions {
-                rule: LimitRule::Pmu,
-                qtilde: false,
-                legacy_pmu_compat: false,
-                ..LimitsOptions::default()
-            },
+            LimitsOptions::default().with_rule(LimitRule::Pmu).with_qtilde(false).with_legacy_pmu_compat(false),
         ),
         (
             "CLs mu0=1.5",
-            LimitsOptions {
-                signal_for_expected: 1.5,
-                ..LimitsOptions::default()
-            },
+            LimitsOptions::default().with_signal_for_expected(1.5),
         ),
         (
             "Pmu mu0=0.1 CL=0.90 native",
-            LimitsOptions {
-                cl: 0.90,
-                rule: LimitRule::Pmu,
-                signal_for_expected: 0.1,
-                legacy_pmu_compat: false,
-                ..LimitsOptions::default()
-            },
+            LimitsOptions::default().with_cl(0.90).with_rule(LimitRule::Pmu).with_signal_for_expected(0.1).with_legacy_pmu_compat(false),
         ),
         (
             "blind",
-            LimitsOptions {
-                blind: true,
-                ..LimitsOptions::default()
-            },
+            LimitsOptions::default().with_blind(true),
         ),
         (
             "expected_only",
-            LimitsOptions {
-                expected_only: true,
-                ..LimitsOptions::default()
-            },
+            LimitsOptions::default().with_expected_only(true),
         ),
         (
             "observed_only",
-            LimitsOptions {
-                observed_only: true,
-                ..LimitsOptions::default()
-            },
+            LimitsOptions::default().with_observed_only(true),
         ),
     ];
 
@@ -750,24 +692,15 @@ fn exact_parity_binned_stats_vs_generic_likelihood() {
         ("sp CLs q1", LimitsOptions::default()),
         (
             "sp CLs q0",
-            LimitsOptions {
-                qtilde: false,
-                ..LimitsOptions::default()
-            },
+            LimitsOptions::default().with_qtilde(false),
         ),
         (
             "sp Pmu q1",
-            LimitsOptions {
-                rule: LimitRule::Pmu,
-                ..LimitsOptions::default()
-            },
+            LimitsOptions::default().with_rule(LimitRule::Pmu),
         ),
         (
             "sp CLs mu0=1.0",
-            LimitsOptions {
-                signal_for_expected: 1.0,
-                ..LimitsOptions::default()
-            },
+            LimitsOptions::default().with_signal_for_expected(1.0),
         ),
     ] {
         let a = single_point(&m_exc, 2.0, &opts, &quiet).unwrap();
@@ -776,10 +709,10 @@ fn exact_parity_binned_stats_vs_generic_likelihood() {
     }
 
     // cls_with vs cls_at_r & pmu_at_r parity
-    let asimov = hep_combine::stats::asimov_background(&m_def, false, &quiet);
+    let asimov = hep_combine::stats::asimov_background(&m_def, false, &quiet).unwrap();
     let m_def_neg = m_def.allow_negative_poi();
-    let mut pd_s = Profile::new(&m_def_neg);
-    let mut pa_s = Profile::new(&asimov);
+    let mut pd_s = Profile::new(&m_def_neg).unwrap();
+    let mut pa_s = Profile::new(&asimov).unwrap();
     let mut pd_g = ProfileCache::new(&m_def_neg).unwrap();
     let mut pa_g = ProfileCache::new(&asimov).unwrap();
     for qtilde in [true, false] {
@@ -798,26 +731,15 @@ fn exact_parity_binned_stats_vs_generic_likelihood() {
             ("capped", SignificanceOptions::default()),
             (
                 "uncapped",
-                SignificanceOptions {
-                    uncapped: true,
-                    ..SignificanceOptions::default()
-                },
+                SignificanceOptions::default().with_uncapped(true),
             ),
             (
                 "expected",
-                SignificanceOptions {
-                    expected: true,
-                    expect_signal: 1.5,
-                    ..SignificanceOptions::default()
-                },
+                SignificanceOptions::default().with_expected(true).with_expect_signal(1.5),
             ),
             (
                 "null=0.5 uncapped",
-                SignificanceOptions {
-                    uncapped: true,
-                    signal_for_significance: 0.5,
-                    ..SignificanceOptions::default()
-                },
+                SignificanceOptions::default().with_uncapped(true).with_signal_for_significance(0.5),
             ),
         ] {
             let a = significance_with(m, &opts, &quiet).unwrap();
@@ -833,10 +755,7 @@ fn exact_parity_binned_stats_vs_generic_likelihood() {
     assert_eq!(def_cap.pvalue, 0.5);
     let def_unc = significance_generic(
         &m_def,
-        &SignificanceOptions {
-            uncapped: true,
-            ..SignificanceOptions::default()
-        },
+        &SignificanceOptions::default().with_uncapped(true),
         &quiet,
     )
     .unwrap();
@@ -852,51 +771,27 @@ fn exact_parity_parametric_vs_generic_likelihood() {
         ("CLs qtilde=1", LimitsOptions::default()),
         (
             "CLs qtilde=0",
-            LimitsOptions {
-                qtilde: false,
-                ..LimitsOptions::default()
-            },
+            LimitsOptions::default().with_qtilde(false),
         ),
         (
             "Pmu qtilde=1 native",
-            LimitsOptions {
-                rule: LimitRule::Pmu,
-                legacy_pmu_compat: false,
-                ..LimitsOptions::default()
-            },
+            LimitsOptions::default().with_rule(LimitRule::Pmu).with_legacy_pmu_compat(false),
         ),
         (
             "Pmu qtilde=1 legacy",
-            LimitsOptions {
-                rule: LimitRule::Pmu,
-                legacy_pmu_compat: true,
-                ..LimitsOptions::default()
-            },
+            LimitsOptions::default().with_rule(LimitRule::Pmu).with_legacy_pmu_compat(true),
         ),
         (
             "CLs mu0=1.5",
-            LimitsOptions {
-                signal_for_expected: 1.5,
-                ..LimitsOptions::default()
-            },
+            LimitsOptions::default().with_signal_for_expected(1.5),
         ),
         (
             "Pmu mu0=0.05 CL=0.90 native",
-            LimitsOptions {
-                cl: 0.90,
-                rule: LimitRule::Pmu,
-                signal_for_expected: 0.05,
-                legacy_pmu_compat: false,
-                blind: true,
-                ..LimitsOptions::default()
-            },
+            LimitsOptions::default().with_cl(0.90).with_rule(LimitRule::Pmu).with_signal_for_expected(0.05).with_legacy_pmu_compat(false).with_blind(true),
         ),
         (
             "blind",
-            LimitsOptions {
-                blind: true,
-                ..LimitsOptions::default()
-            },
+            LimitsOptions::default().with_blind(true),
         ),
     ] {
         let a = asymptotic_limits_parametric(&m_exc, &opts, &quiet).unwrap();
@@ -909,26 +804,15 @@ fn exact_parity_parametric_vs_generic_likelihood() {
             ("capped", SignificanceOptions::default()),
             (
                 "uncapped",
-                SignificanceOptions {
-                    uncapped: true,
-                    ..SignificanceOptions::default()
-                },
+                SignificanceOptions::default().with_uncapped(true),
             ),
             (
                 "expected",
-                SignificanceOptions {
-                    expected: true,
-                    expect_signal: 1.0,
-                    ..SignificanceOptions::default()
-                },
+                SignificanceOptions::default().with_expected(true).with_expect_signal(1.0),
             ),
             (
                 "null=0.5 uncapped",
-                SignificanceOptions {
-                    uncapped: true,
-                    signal_for_significance: 0.5,
-                    ..SignificanceOptions::default()
-                },
+                SignificanceOptions::default().with_uncapped(true).with_signal_for_significance(0.5),
             ),
         ] {
             let a = significance_parametric(m, &opts, &quiet).unwrap();
@@ -957,34 +841,19 @@ fn exact_parity_discrete_exhaustive_and_branch_and_bound_through_trait() {
             ("CLs qtilde=1", LimitsOptions::default()),
             (
                 "CLs qtilde=0",
-                LimitsOptions {
-                    qtilde: false,
-                    ..LimitsOptions::default()
-                },
+                LimitsOptions::default().with_qtilde(false),
             ),
             (
                 "Pmu qtilde=1 native",
-                LimitsOptions {
-                    rule: LimitRule::Pmu,
-                    legacy_pmu_compat: false,
-                    ..LimitsOptions::default()
-                },
+                LimitsOptions::default().with_rule(LimitRule::Pmu).with_legacy_pmu_compat(false),
             ),
             (
                 "Pmu qtilde=1 legacy",
-                LimitsOptions {
-                    rule: LimitRule::Pmu,
-                    legacy_pmu_compat: true,
-                    ..LimitsOptions::default()
-                },
+                LimitsOptions::default().with_rule(LimitRule::Pmu).with_legacy_pmu_compat(true),
             ),
             (
                 "CLs mu0=1.2",
-                LimitsOptions {
-                    signal_for_expected: 1.2,
-                    blind: true,
-                    ..LimitsOptions::default()
-                },
+                LimitsOptions::default().with_signal_for_expected(1.2).with_blind(true),
             ),
         ] {
             let a = envelope_limits(&m1, &opts, strategy, &quiet).unwrap();
@@ -996,18 +865,11 @@ fn exact_parity_discrete_exhaustive_and_branch_and_bound_through_trait() {
             ("capped", SignificanceOptions::default()),
             (
                 "uncapped",
-                SignificanceOptions {
-                    uncapped: true,
-                    ..SignificanceOptions::default()
-                },
+                SignificanceOptions::default().with_uncapped(true),
             ),
             (
                 "expected",
-                SignificanceOptions {
-                    expected: true,
-                    expect_signal: 1.0,
-                    ..SignificanceOptions::default()
-                },
+                SignificanceOptions::default().with_expected(true).with_expect_signal(1.0),
             ),
         ] {
             let a = envelope_significance(&m1, &opts, strategy, &quiet).unwrap();

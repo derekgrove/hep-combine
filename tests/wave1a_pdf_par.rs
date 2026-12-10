@@ -982,15 +982,7 @@ fn par05_par06_par07_par10_par17_discrete_correctness() {
     );
 
     // PAR-05 & PAR-06: True envelope interval pull/coverage, median_pull_se, 3-state verdict & warnings.
-    let cfg = BiasStudyConfig {
-        truth_combos: vec![vec![0]],
-        fit_fixed_combos: true,
-        injected_signals: vec![1.0],
-        n_toys: 16,
-        seed: 20261209,
-        strategy: EnvelopeStrategy::Exhaustive,
-        pull_threshold: 0.14,
-    };
+    let cfg = BiasStudyConfig::default().with_truth_combos(vec![vec![0]]).with_fit_fixed_combos(true).with_injected_signals(vec![1.0]).with_n_toys(16).with_seed(20261209).with_strategy(EnvelopeStrategy::Exhaustive).with_pull_threshold(0.14);
     let study = run_bias_study(&dm, &cfg, &quiet).unwrap();
     let env = study
         .cells

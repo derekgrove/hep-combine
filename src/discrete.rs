@@ -38,6 +38,7 @@ use serde_json::{json, Map, Value};
 use statrs::function::erf::erfc_inv;
 use statrs::function::gamma::ln_gamma;
 
+use crate::error::{EngineError, EngineResult};
 use crate::fit::{hessian_fg, FitResult, Rng};
 use crate::likelihood::{asymptotic_limits_generic, significance_generic, DiscreteLikelihood};
 use crate::multidim::{DELTA_NLL_1SIGMA, DELTA_NLL_95_1D};
@@ -299,6 +300,14 @@ pub struct DiscreteModel {
 }
 
 impl DiscreteModel {
+    /// Typed variant of [`Self::from_compiled`] returning [`EngineResult`].
+    pub fn from_compiled_typed(
+        compiled: &crate::workspace::compile::CompiledWorkspace,
+    ) -> EngineResult<Self> {
+        Self::from_compiled(compiled)
+            .map_err(|e| EngineError::invalid_argument("DiscreteModel::from_compiled", e))
+    }
+
     /// Build a [`DiscreteModel`] directly from a [`crate::workspace::compile::CompiledWorkspace`],
     /// unfreezing all candidate-exclusive parameters so [`Self::materialize`] dynamically holds
     /// inactive candidates constant per combination.
@@ -1160,6 +1169,7 @@ fn infer_fit_averaging_method(model: &DiscreteModel) -> ModelAveragingMethod {
 }
 
 /// Model-averaging weighting scheme for discrete background families (`PAR-07`, `PAR-08`, `REV-25`).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelAveragingMethod {
     /// Combine's `PVAL` penalized profile-NLL weights
@@ -1190,6 +1200,7 @@ impl ModelAveragingMethod {
 
 /// Explicit per-parameter prior density $\pi(\theta)$ used in [`ModelAveragingMethod::LaplaceEvidence`]
 /// (`PAR-07`: priors are always explicit and never hidden).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParameterPrior {
     /// Uniform prior over the closed finite box `[lo, hi]`, with constant density
@@ -6510,6 +6521,7 @@ pub fn envelope_limits(
 // ============================================================================
 
 /// Configuration for [`run_bias_study`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct BiasStudyConfig {
     /// Truth discrete combinations to generate toys from. If empty, uses ALL active combinations
@@ -6545,9 +6557,54 @@ impl Default for BiasStudyConfig {
     }
 }
 
+impl BiasStudyConfig {
+    /// Set explicit truth discrete combinations to generate toys from.
+    pub fn with_truth_combos(mut self, truth_combos: Vec<Vec<usize>>) -> Self {
+        self.truth_combos = truth_combos;
+        self
+    }
+
+    /// Enable or disable fitting every fixed candidate combination in addition to `"envelope"`.
+    pub fn with_fit_fixed_combos(mut self, fit_fixed_combos: bool) -> Self {
+        self.fit_fixed_combos = fit_fixed_combos;
+        self
+    }
+
+    /// Set the injected signal strengths $\mu_{\text{inj}}$ to test.
+    pub fn with_injected_signals(mut self, injected_signals: Vec<f64>) -> Self {
+        self.injected_signals = injected_signals;
+        self
+    }
+
+    /// Set the number of frequentist toys per `(truth_combo, injected_mu)` cell.
+    pub fn with_n_toys(mut self, n_toys: usize) -> Self {
+        self.n_toys = n_toys;
+        self
+    }
+
+    /// Set the deterministic base seed for SplitMix64 per-toy streams.
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// Set the envelope optimization strategy used when fitting `"envelope"`.
+    pub fn with_strategy(mut self, strategy: EnvelopeStrategy) -> Self {
+        self.strategy = strategy;
+        self
+    }
+
+    /// Set the pass criterion on $|\text{median pull}|$.
+    pub fn with_pull_threshold(mut self, pull_threshold: f64) -> Self {
+        self.pull_threshold = pull_threshold;
+        self
+    }
+}
+
 /// Three-state statistical verdict for a bias-study cell accounting for the finite-toy
 /// standard error of the median pull $\mathrm{SE}_{\text{med}} = \sqrt{\pi/2}\,\sigma_{\text{pull}} / \sqrt{N}$
 /// (`PAR-06`).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BiasVerdict {
     /// $|\text{median pull}| < \text{pull\_threshold}$.
@@ -6581,6 +6638,7 @@ impl BiasVerdict {
 }
 
 /// Summary statistics for one `(truth_label, fit_label, injected_mu)` cell of a bias study.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct BiasCellSummary {
     /// Label of the generating truth PDF combination.
@@ -6660,6 +6718,7 @@ pub struct BiasCellSummary {
 }
 
 /// Aggregated result of [`run_bias_study`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct BiasStudyResult {
     /// Primary POI name (e.g., `"r"`).
@@ -7434,6 +7493,54 @@ fn summarize_bias_cell(
         passed,
         pulls,
     }
+}
+
+/// Typed variant of [`run_bias_study`] returning [`EngineResult`].
+pub fn run_bias_study_typed(
+    model: &DiscreteModel,
+    cfg: &BiasStudyConfig,
+    log: &dyn Fn(&str),
+) -> EngineResult<BiasStudyResult> {
+    model
+        .validate()
+        .map_err(|e| EngineError::invalid_argument("run_bias_study", e))?;
+    if cfg.n_toys == 0 {
+        return Err(EngineError::invalid_argument(
+            "run_bias_study",
+            "n_toys must be >= 1",
+        ));
+    }
+    if cfg.injected_signals.is_empty() {
+        return Err(EngineError::invalid_argument(
+            "run_bias_study",
+            "injected_signals must not be empty",
+        ));
+    }
+    if cfg.injected_signals.iter().any(|v| !v.is_finite()) {
+        return Err(EngineError::invalid_argument(
+            "run_bias_study",
+            "all injected_signals must be finite",
+        ));
+    }
+    if !cfg.pull_threshold.is_finite() || cfg.pull_threshold <= 0.0 {
+        return Err(EngineError::invalid_argument(
+            "run_bias_study",
+            format!(
+                "pull_threshold must be finite > 0, got {}",
+                cfg.pull_threshold
+            ),
+        ));
+    }
+    let _ = model
+        .base
+        .primary_poi()
+        .map_err(|e| EngineError::invalid_argument("run_bias_study", e))?;
+    for tc in &cfg.truth_combos {
+        let _ = model
+            .penalty(tc)
+            .map_err(|e| EngineError::invalid_argument("run_bias_study", e))?;
+    }
+    run_bias_study(model, cfg, log).map_err(|e| EngineError::non_convergence("run_bias_study", e))
 }
 
 /// Run a single-command discrete-profiling bias study (`G2.06` + `REV-STAT-13`):

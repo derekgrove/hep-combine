@@ -7,7 +7,6 @@
 //! - `INF-11`: `fit_krylov` explicit `cg_met_tol` EDM validity, tight `pg_tol`, zero-step exit,
 //!   truthful log message, and parity with dense `fit()`.
 
-use std::sync::Arc;
 use std::time::Instant;
 
 use nalgebra::DMatrix;
@@ -67,7 +66,7 @@ rp_constr    param     1.0     0.15
     let mut model = Model::new(&card, None).expect("build kitchen_sink model");
 
     // Add an extra parameter `kappa` and attach a nonlinear YieldScale::Expr on ch_unnorm/sig & ch_sr_mask/sig
-    let r_idx = model.index("r");
+    let r_idx = model.index("r").unwrap();
     let kappa_idx = model
         .add_parameter("kappa", 0.8, (-2.0, 3.0))
         .expect("add kappa");
@@ -85,8 +84,8 @@ rp_constr    param     1.0     0.15
         .expect("add yield expr");
 
     // Add a formula rateParam scaling ch_ev/bkg1 and ch_unnorm/bkg1
-    let rp_free_idx = model.index("rp_free");
-    let rp_constr_idx = model.index("rp_constr");
+    let rp_free_idx = model.index("rp_free").unwrap();
+    let rp_constr_idx = model.index("rp_constr").unwrap();
     let fm_expr = formula::parse("0.85 + 0.15 * @0 * @1").expect("parse formula rateParam");
 
     // Add a FormulaConstraint tying rp_free and kappa together
@@ -113,8 +112,8 @@ rp_constr    param     1.0     0.15
     });
     model.gobs[cs_gauss_idx] = 0.0;
 
-    let shape_lin_idx = model.index("shape_lin");
-    let shape_log_idx = model.index("shape_log");
+    let shape_lin_idx = model.index("shape_lin").unwrap();
+    let shape_log_idx = model.index("shape_log").unwrap();
 
     // Wire structural features (templates, formula rateParam, cell_yield_scale, rel_err, cell_stats)
     {
@@ -290,7 +289,7 @@ fn arch01_arc_sharing_cow_detach_overlays_and_scratch_parity() {
         // Cloning and overlay-only builders share Arc<ModelStructure>
         let c1 = base.clone();
         assert!(base.shares_structure(&c1));
-        assert!(Arc::ptr_eq(base.structure(), c1.structure()));
+        assert!(std::ptr::eq(base.structure(), c1.structure()));
 
         let overlay = DataOverlay {
             n_obs: vec![51.0, 58.0, 39.0, 44.0, 123.0],
@@ -308,7 +307,9 @@ fn arch01_arc_sharing_cow_detach_overlays_and_scratch_parity() {
         assert!(base.shares_structure(&m_data2));
         assert_eq!(m_data2.data_overlay(), overlay);
 
-        let m_bounds = base.with_poi_bounds(-1.0, 5.0);
+        let m_bounds = base
+            .try_with_poi_bounds(-1.0, 5.0)
+            .expect("valid bounds");
         assert!(base.shares_structure(&m_bounds));
         let m_try_bounds = base.try_with_poi_bounds(-1.0, 5.0).expect("valid bounds");
         assert!(base.shares_structure(&m_try_bounds));
@@ -345,22 +346,22 @@ fn arch01_arc_sharing_cow_detach_overlays_and_scratch_parity() {
         assert!(base.shares_structure(&m_cfg));
         assert_eq!(m_cfg.config_overlay(), cfg);
 
-        // Copy-on-write mutation via DerefMut detaches cleanly without mutating base
+        // Copy-on-write mutation via explicit structure_mut() detaches cleanly without mutating base
         let orig_rate0 = base.rate[0];
         let mut detached = base.clone();
         assert!(base.shares_structure(&detached));
-        detached.rate[0] *= 1.5;
+        detached.structure_mut().rate[0] *= 1.5;
         assert!(!base.shares_structure(&detached));
         assert_eq!(base.rate[0], orig_rate0);
         assert!((detached.rate[0] - 1.5 * orig_rate0).abs() < 1e-14);
 
         // Zero-clone DataOverlay evaluation matches with_data_overlay().nll_and_grad() to < 1e-14
         let mut params = base.initial.clone();
-        params[base.index("lumi")] = 0.25;
-        params[base.index("asym_syst")] = -0.3; // inside |theta| < 0.5
-        params[base.index("shape_lin")] = 0.35;
-        params[base.index("shape_log")] = -0.25;
-        params[base.index("r")] = 1.25;
+        params[base.index("lumi").unwrap()] = 0.25;
+        params[base.index("asym_syst").unwrap()] = -0.3; // inside |theta| < 0.5
+        params[base.index("shape_lin").unwrap()] = 0.35;
+        params[base.index("shape_log").unwrap()] = -0.25;
+        params[base.index("r").unwrap()] = 1.25;
 
         let (nll_ref, grad_ref) = m_data2.nll_and_grad(&params);
         let nll_val_ref = m_data2.nll(&params);
@@ -381,8 +382,8 @@ fn arch01_arc_sharing_cow_detach_overlays_and_scratch_parity() {
         let mut scratch = base.new_scratch();
         for step in 0..4 {
             let mut p = params.clone();
-            p[base.index("r")] = 0.7 + 0.35 * (step as f64);
-            p[base.index("asym_syst")] = -0.8 + 0.55 * (step as f64); // crosses +-0.5 boundaries
+            p[base.index("r").unwrap()] = 0.7 + 0.35 * (step as f64);
+            p[base.index("asym_syst").unwrap()] = -0.8 + 0.55 * (step as f64); // crosses +-0.5 boundaries
 
             assert_eq!(base.nll(&p), base.nll_with_scratch(&p, &mut scratch));
             assert_eq!(
@@ -555,7 +556,9 @@ fn arch01_clone_and_with_data_speedup_over_deep_structure_copy() {
 
     let t_shallow = Instant::now();
     for _ in 0..iters {
-        let m2 = std::hint::black_box(&model).with_poi_bounds(-1.0, 10.0);
+        let m2 = std::hint::black_box(&model)
+            .try_with_poi_bounds(-1.0, 10.0)
+            .expect("valid bounds");
         last_shared &= model.shares_structure(&m2);
         std::hint::black_box(m2);
     }
@@ -565,7 +568,7 @@ fn arch01_clone_and_with_data_speedup_over_deep_structure_copy() {
     let t_deep = Instant::now();
     let mut checksum = 0usize;
     for _ in 0..iters {
-        let s2 = std::hint::black_box(model.structure().as_ref()).clone();
+        let s2 = std::hint::black_box(model.structure()).clone();
         checksum = checksum.wrapping_add(s2.cells.len() + s2.lnn.len());
         std::hint::black_box(s2);
     }
@@ -608,21 +611,21 @@ fn arch02_inf08_inf15_full_systematic_parity_both_mc_stat_models() {
 
         // Test at TWO points: one inside |asym_syst| < 0.5 smoothstep and one outside |asym_syst| > 0.5
         let mut p_in = model.initial.clone();
-        p_in[model.index("lumi")] = 0.3;
-        p_in[model.index("asym_syst")] = -0.28;
-        p_in[model.index("shape_lin")] = 0.42;
-        p_in[model.index("shape_log")] = -0.33;
-        p_in[model.index("gmn_bkg")] = 15.2;
-        p_in[model.index("rp_free")] = 1.12;
-        p_in[model.index("rp_constr")] = 0.91;
-        p_in[model.index("r")] = 1.15;
-        p_in[model.index("kappa")] = 0.95;
-        p_in[model.index("prop_cell_pois")] = 11.4;
-        p_in[model.index("prop_cell_gauss")] = 0.35;
+        p_in[model.index("lumi").unwrap()] = 0.3;
+        p_in[model.index("asym_syst").unwrap()] = -0.28;
+        p_in[model.index("shape_lin").unwrap()] = 0.42;
+        p_in[model.index("shape_log").unwrap()] = -0.33;
+        p_in[model.index("gmn_bkg").unwrap()] = 15.2;
+        p_in[model.index("rp_free").unwrap()] = 1.12;
+        p_in[model.index("rp_constr").unwrap()] = 0.91;
+        p_in[model.index("r").unwrap()] = 1.15;
+        p_in[model.index("kappa").unwrap()] = 0.95;
+        p_in[model.index("prop_cell_pois").unwrap()] = 11.4;
+        p_in[model.index("prop_cell_gauss").unwrap()] = 0.35;
 
         let mut p_out = p_in.clone();
-        p_out[model.index("asym_syst")] = 0.72; // linear upper tail
-        p_out[model.index("shape_lin")] = -1.25; // outside smoothstep region
+        p_out[model.index("asym_syst").unwrap()] = 0.72; // linear upper tail
+        p_out[model.index("shape_lin").unwrap()] = -1.25; // outside smoothstep region
 
         for (tag, p) in [("interior", &p_in), ("tail", &p_out)] {
             // --- A. model.rs nll_and_grad vs krylov.rs directional_decomposition vs central FD ---
@@ -960,7 +963,7 @@ fn inf11_fit_krylov_cg_tol_edm_zero_step_logging_and_dense_parity() {
             kf.nll,
             dense.nll
         );
-        let r_idx = model.index("r");
+        let r_idx = model.index("r").unwrap();
         assert!(
             (kf.point[r_idx] - dense.point[r_idx]).abs() < 1e-5,
             "{mc_mode:?}: r mismatch krylov={} vs dense={}",
@@ -1019,9 +1022,9 @@ fn inf11_fit_krylov_cg_tol_edm_zero_step_logging_and_dense_parity() {
     // so EDM MUST remain infinite (not falsely set to the 1-iteration CG pred!) and NOT claim convergence.
     let model = build_kitchen_sink_model(McStatModel::GaussianBbLite);
     let mut bad_start = model.initial.clone();
-    bad_start[model.index("r")] = 2.5;
-    bad_start[model.index("lumi")] = 1.2;
-    bad_start[model.index("rp_free")] = 1.6;
+    bad_start[model.index("r").unwrap()] = 2.5;
+    bad_start[model.index("lumi").unwrap()] = 1.2;
+    bad_start[model.index("rp_free").unwrap()] = 1.6;
     let truncated_opts = KrylovOptions {
         use_lbfgs_warmup: false,
         max_outer_iter: 1,

@@ -32,13 +32,15 @@ use crate::diagnostics::{
 };
 use crate::discrete::{fit_discrete, profile_envelope_1d, DiscreteModel, EnvelopeStrategy};
 use crate::error::CombineError;
-use crate::fit::{find_minima_typed, fit_typed, FitResult};
+use crate::fit::{find_minima, fit as kernel_fit, FitResult};
 use crate::gof_extra::{run_gof_extra, GofAlgorithm, GofExtraOptions};
-use crate::hs3::model_to_pyhf;
+use crate::hs3::model_to_pyhf_typed;
 use crate::impacts::impacts as rust_impacts;
-use crate::likelihood::{asymptotic_limits_generic_typed, significance_generic_typed};
+use crate::likelihood::{
+    assess_asymptotic_validity_typed, asymptotic_limits_generic_typed, significance_generic_typed,
+};
 use crate::model::{McErrors, Model};
-use crate::multidim::{multi_dim_fit, MultiDimAlgo, MultiDimOptions};
+use crate::multidim::{multi_dim_fit_typed, MultiDimAlgo, MultiDimOptions};
 use crate::parametric::{fit_parametric, profile_nll_1d_parametric, ParametricModel};
 use crate::provenance::{sha256_file, sha256_hex, InputDigest, RunProvenance};
 use crate::shapes;
@@ -50,7 +52,7 @@ use crate::stats::{LimitRule, Limits, LimitsOptions, Significance, SignificanceO
 
 /// Convenience result alias for top-level [`crate::api`] entry points returning [`CombineError`].
 pub type CombineResult<T> = Result<T, CombineError>;
-use crate::toys::{hybrid_new_limit, HybridNewOptions, HybridRule, TestStatKind, ToyMode};
+use crate::toys::{hybrid_new_limit_typed, HybridNewOptions, HybridRule, TestStatKind, ToyMode};
 use crate::workspace::{
     compile_workspace_typed, parse_declarative_toml_typed, read_workspace_typed,
     summarize_workspace, CompileOptions, CompiledWorkspace, RooWorkspaceGraph,
@@ -111,11 +113,10 @@ impl BinnedModel {
         let (final_card, raw_card, shape_payload, model) = if let Some((expanded, mc, extra)) =
             expanded_opt
         {
-            let m = Model::build(&expanded, Some(&mc), Some(extra.clone()))
-                .map_err(CombineError::classify)?;
+            let m = Model::build(&expanded, Some(&mc), Some(extra.clone()))?;
             (expanded, Some(card), Some((mc, extra)), m)
         } else {
-            let m = Model::new(&card, None).map_err(CombineError::classify)?;
+            let m = Model::new(&card, None)?;
             (card, None, None, m)
         };
 
@@ -141,7 +142,7 @@ impl BinnedModel {
     pub fn from_text(name: &str, text: &str) -> Result<Self, CombineError> {
         let sha = sha256_hex(text.as_bytes());
         let card = datacard::parse_typed(name, text)?;
-        let model = Model::new(&card, None).map_err(CombineError::classify)?;
+        let model = Model::new(&card, None)?;
         Ok(Self {
             card,
             raw_card: None,
@@ -195,8 +196,7 @@ impl BinnedModel {
             match shapes::expand_with_files_typed(&pruned_raw, &self.mass, &crate::quiet) {
                 Ok((Some((expanded, mc, extra)), opened_files)) => {
                     let shape_files = hash_shape_paths(&opened_files)?;
-                    let model = Model::build(&expanded, Some(&mc), Some(extra.clone()))
-                        .map_err(CombineError::classify)?;
+                    let model = Model::build(&expanded, Some(&mc), Some(extra.clone()))?;
                     return Ok((
                         Self {
                             card: expanded,
@@ -212,8 +212,7 @@ impl BinnedModel {
                     ));
                 }
                 Ok((None, _)) => {
-                    let model =
-                        Model::new(&pruned_raw, None).map_err(CombineError::classify)?;
+                    let model = Model::new(&pruned_raw, None)?;
                     return Ok((
                         Self {
                             card: pruned_raw,
@@ -261,8 +260,7 @@ impl BinnedModel {
                                 self.source_sha256.clone()
                             };
                             let model =
-                                Model::build(&pruned_expanded, Some(mc), Some(extra.clone()))
-                                    .map_err(CombineError::classify)?;
+                                Model::build(&pruned_expanded, Some(mc), Some(extra.clone()))?;
                             return Ok((
                                 Self {
                                     card: pruned_expanded,
@@ -292,7 +290,7 @@ impl BinnedModel {
         } else {
             self.source_sha256.clone()
         };
-        let model = Model::new(&pruned_card, None).map_err(CombineError::classify)?;
+        let model = Model::new(&pruned_card, None)?;
         Ok((
             Self {
                 card: pruned_card,
@@ -375,11 +373,13 @@ impl BinnedModel {
     }
 
     /// Read-only access to the underlying binned [`Model`] kernel.
+    #[doc(hidden)]
     pub fn inner(&self) -> &Model {
         &self.model
     }
 
     /// Read-only access to the underlying parsed [`Datacard`].
+    #[doc(hidden)]
     pub fn card(&self) -> &Datacard {
         &self.card
     }
@@ -518,11 +518,13 @@ impl WorkspaceModel {
     }
 
     /// Read-only access to the underlying [`CompiledWorkspace`].
+    #[doc(hidden)]
     pub fn compiled(&self) -> &CompiledWorkspace {
         &self.compiled
     }
 
     /// Read-only access to the decoded [`RooWorkspaceGraph`].
+    #[doc(hidden)]
     pub fn graph(&self) -> &RooWorkspaceGraph {
         &self.graph
     }
@@ -541,6 +543,7 @@ impl WorkspaceModel {
 }
 
 /// Borrowed reference to either supported model family ([`BinnedModel`] or [`WorkspaceModel`]).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy)]
 pub enum ModelRef<'a> {
     /// A CMS Combine binned datacard model.
@@ -566,6 +569,7 @@ impl<'a> From<&'a WorkspaceModel> for ModelRef<'a> {
 // ============================================================================
 
 /// Exclusion rule for asymptotic and hybrid upper limits.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApiLimitRule {
@@ -604,6 +608,7 @@ impl ApiLimitRule {
 }
 
 /// Discrete-profiling envelope optimization strategy.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApiEnvelopeStrategy {
@@ -657,6 +662,7 @@ fn strategy_name(s: EnvelopeStrategy) -> String {
 }
 
 /// Goodness-of-Fit test statistic algorithm.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApiGofAlgorithm {
@@ -684,6 +690,7 @@ impl ApiGofAlgorithm {
 }
 
 /// Toy generation prescription for GoF and `HybridNew`.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApiToyMode {
@@ -719,6 +726,7 @@ impl ApiToyMode {
 }
 
 /// Test statistic selector for `HybridNew`.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApiTestStat {
@@ -2155,15 +2163,14 @@ pub fn fit<'a>(
                 fixed.push((name.clone(), val));
             }
             let res = if opts.starts > 0 {
-                let minima =
-                    find_minima_typed(&m, &fixed, opts.starts, opts.seed, 1.0, &crate::quiet)?;
+                let minima = find_minima(&m, &fixed, opts.starts, opts.seed, 1.0, &crate::quiet)?;
                 minima
                     .into_iter()
                     .next()
                     .ok_or_else(|| CombineError::Numerical("find_minima returned no minimum".into()))?
                     .result
             } else {
-                fit_typed(&m, &fixed, None, &crate::quiet)?
+                kernel_fit(&m, &fixed, None, &crate::quiet)?
             };
 
             let mut prov = bm.provenance("fit");
@@ -2204,8 +2211,7 @@ pub fn fit<'a>(
                 fixed.push((name.clone(), val));
             }
             let res = if compiled.has_multipdf() {
-                let dm =
-                    DiscreteModel::from_compiled(&compiled).map_err(CombineError::classify)?;
+                let dm = DiscreteModel::from_compiled_typed(&compiled)?;
                 fit_discrete(&dm, &fixed, EnvelopeStrategy::Auto, &crate::quiet)
                     .map_err(CombineError::classify)?
                     .best_fit
@@ -2271,8 +2277,7 @@ pub fn asymptotic_limits<'a>(
             let poi_idx = compiled.model.primary_poi().map_err(CombineError::classify)?;
             let poi = compiled.model.names[poi_idx].clone();
             let lim = if compiled.has_multipdf() {
-                let dm =
-                    DiscreteModel::from_compiled(&compiled).map_err(CombineError::classify)?;
+                let dm = DiscreteModel::from_compiled_typed(&compiled)?;
                 asymptotic_limits_generic_typed(
                     &dm.with_strategy(EnvelopeStrategy::Auto),
                     &engine_opts,
@@ -2330,8 +2335,7 @@ pub fn significance<'a>(
             let poi_idx = compiled.model.primary_poi().map_err(CombineError::classify)?;
             let poi = compiled.model.names[poi_idx].clone();
             let sig = if compiled.has_multipdf() {
-                let dm =
-                    DiscreteModel::from_compiled(&compiled).map_err(CombineError::classify)?;
+                let dm = DiscreteModel::from_compiled_typed(&compiled)?;
                 significance_generic_typed(
                     &dm.with_strategy(EnvelopeStrategy::Auto),
                     &engine_opts,
@@ -2585,7 +2589,7 @@ pub fn profile_scan<'a>(
             let need_auto = opts.r_min.is_none() && !cur_lo.is_finite()
                 || opts.r_max.is_none() && !cur_hi.is_finite();
             let (lo, hi) = if need_auto {
-                let best = fit_typed(&m, &[], None, &crate::quiet)?;
+                let best = kernel_fit(&m, &[], None, &crate::quiet)?;
                 let best_val = require_finite("profile_scan best_fit", best.point[poi_idx])?;
                 let err = best
                     .names
@@ -2624,8 +2628,7 @@ pub fn profile_scan<'a>(
                 fast_scan: opts.fast_scan,
                 ..MultiDimOptions::default()
             };
-            let res = multi_dim_fit(&m, &md_opts, &crate::quiet)
-                .map_err(CombineError::classify)?;
+            let res = multi_dim_fit_typed(&m, &md_opts, &crate::quiet)?;
 
             let mut points: Vec<ScanPointSummary> = res
                 .points
@@ -2664,8 +2667,7 @@ pub fn profile_scan<'a>(
             // `CLI-07`: dispatch RooMultiPdf workspaces through discrete profiling
             // (`profile_envelope_1d`) rather than silently freezing discrete PDF indices.
             if ws.has_multipdf() {
-                let dm =
-                    DiscreteModel::from_compiled(&ws.compiled).map_err(CombineError::classify)?;
+                let dm = DiscreteModel::from_compiled_typed(&ws.compiled)?;
                 let poi_idx = match &opts.poi {
                     Some(name) => dm
                         .base
@@ -2800,7 +2802,7 @@ pub fn envelope_scan(
             "workspace has no RooMultiPdf discrete slots for envelope_scan".into(),
         ));
     }
-    let dm = DiscreteModel::from_compiled(&ws.compiled).map_err(CombineError::classify)?;
+    let dm = DiscreteModel::from_compiled_typed(&ws.compiled)?;
     let poi_idx = match &opts.poi {
         Some(name) => dm
             .base
@@ -3019,8 +3021,7 @@ pub fn hybrid_limits(
         ..HybridNewOptions::default()
     };
 
-    let res = hybrid_new_limit(&model.model, &engine_opts, &crate::quiet)
-        .map_err(CombineError::classify)?;
+    let res = hybrid_new_limit_typed(&model.model, &engine_opts, &crate::quiet)?;
 
     let expected = res
         .expected
@@ -3075,7 +3076,7 @@ pub fn hybrid_limits(
 
 /// 12. Export a [`BinnedModel`] to schema-valid ATLAS/HEPData `pyhf` `v1.0.0` JSON.
 pub fn export_pyhf(model: &BinnedModel) -> Result<String, CombineError> {
-    model_to_pyhf(&model.model).map_err(CombineError::classify)
+    Ok(model_to_pyhf_typed(&model.model)?)
 }
 
 /// 13. Run a shared-background multi-signal hypothesis grid scan on a [`BinnedModel`].
@@ -3087,6 +3088,18 @@ pub fn signal_grid(
     points: &[SignalPointSpec],
     opts: &SignalGridOptions,
 ) -> CombineResult<SignalGridResult> {
+    if let Some(raw) = &base_model.raw_card {
+        crate::signal_grid::validate_card_auto_mc_stats_for_signal_grid(
+            raw,
+            base_model.inner(),
+            None,
+        )?;
+    }
+    crate::signal_grid::validate_card_auto_mc_stats_for_signal_grid(
+        &base_model.card,
+        base_model.inner(),
+        None,
+    )?;
     let mut res = crate::signal_grid::run_signal_grid_typed(base_model.inner(), points, opts)?;
     res.provenance = Some(
         base_model
@@ -3103,6 +3116,11 @@ pub fn expected_significance_gradient(
     model: &BinnedModel,
     expect_signal: f64,
 ) -> CombineResult<crate::differentiable::ExpectedSignificanceSensitivity> {
+    if !expect_signal.is_finite() || expect_signal <= 0.0 {
+        return Err(CombineError::Schema(format!(
+            "expected_significance_gradient: expect_signal must be finite and > 0, got {expect_signal}"
+        )));
+    }
     crate::differentiable::expected_significance_gradient(model.inner(), expect_signal)
         .map_err(CombineError::classify)
 }
@@ -3113,6 +3131,11 @@ pub fn fit_poi_gradient(
     model: &BinnedModel,
     poi_name: Option<&str>,
 ) -> CombineResult<crate::differentiable::FitSensitivity> {
+    if let Some(name) = poi_name {
+        if !model.inner().names.iter().any(|n| n == name) {
+            return Err(CombineError::unknown_name("poi", name));
+        }
+    }
     crate::differentiable::fit_poi_gradient(model.inner(), poi_name).map_err(CombineError::classify)
 }
 
@@ -3123,8 +3146,7 @@ pub fn assess_asymptotic_validity(
     model: &BinnedModel,
     opts: &crate::likelihood::AsymptoticValidityOptions,
 ) -> CombineResult<crate::likelihood::AsymptoticValidityScore> {
-    crate::likelihood::assess_asymptotic_validity(model.inner(), opts)
-        .map_err(CombineError::classify)
+    Ok(assess_asymptotic_validity_typed(model.inner(), opts)?)
 }
 
 #[cfg(test)]

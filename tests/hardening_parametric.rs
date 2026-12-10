@@ -348,10 +348,7 @@ fn ext03_ext04_median_limits_match_exact_and_combine() {
         let nb = beff * i2_unit;
         let s = beff.sqrt();
         let model = build_1d_model(sig_pdf, s, nb);
-        let opts = LimitsOptions {
-            blind: true,
-            ..LimitsOptions::default()
-        };
+        let opts = LimitsOptions::default().with_blind(true);
         let lim = asymptotic_limits_parametric(&model, &opts, &hep_combine::quiet).unwrap();
         let med = lim.expected[2];
         let rel_err = (med - expected_med).abs() / expected_med;
@@ -574,10 +571,7 @@ fn ext05_conditional_asimov_permutation_invariance() {
         model
     };
 
-    let opts = LimitsOptions {
-        blind: true,
-        ..LimitsOptions::default()
-    };
+    let opts = LimitsOptions::default().with_blind(true);
     let ref_model = build_cond_model(base_m.clone(), base_sigma_m.clone());
     let ref_lim = asymptotic_limits_parametric(&ref_model, &opts, &hep_combine::quiet)
         .unwrap()
@@ -1106,13 +1100,7 @@ fn rev_stat_03_parametric_pmu_negative_sq_branch() {
     //    exp-2 has s_q = -1.95996 + 1.64485 = -0.3151 < 0 -> MUST return 0.0 (not positive squared!).
     let lim_95 = asymptotic_limits_parametric(
         &model,
-        &LimitsOptions {
-            cl: 0.95,
-            blind: true,
-            rule: LimitRule::Pmu,
-            legacy_pmu_compat: false,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_cl(0.95).with_blind(true).with_rule(LimitRule::Pmu).with_legacy_pmu_compat(false),
         &hep_combine::quiet,
     )
     .unwrap();
@@ -1127,13 +1115,7 @@ fn rev_stat_03_parametric_pmu_negative_sq_branch() {
     //    Both exp-2 (s_q = -0.678) and exp-1 (s_q = +0.287) must be properly ordered (exp-2 == 0.0 < exp-1)!
     let lim_90 = asymptotic_limits_parametric(
         &model,
-        &LimitsOptions {
-            cl: 0.90,
-            blind: true,
-            rule: LimitRule::Pmu,
-            legacy_pmu_compat: false,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_cl(0.90).with_blind(true).with_rule(LimitRule::Pmu).with_legacy_pmu_compat(false),
         &hep_combine::quiet,
     )
     .unwrap();
@@ -1147,13 +1129,7 @@ fn rev_stat_03_parametric_pmu_negative_sq_branch() {
     // 3. Legacy compat mode (legacy_pmu_compat = true): reproduces Combine's squared positive branch.
     let lim_95_legacy = asymptotic_limits_parametric(
         &model,
-        &LimitsOptions {
-            cl: 0.95,
-            blind: true,
-            rule: LimitRule::Pmu,
-            legacy_pmu_compat: true,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_cl(0.95).with_blind(true).with_rule(LimitRule::Pmu).with_legacy_pmu_compat(true),
         &hep_combine::quiet,
     )
     .unwrap();
@@ -1166,15 +1142,7 @@ fn rev_stat_03_parametric_pmu_negative_sq_branch() {
     //    must clamp at left_anchor = 0.0 and NEVER fall through to a value > mu0!
     let lim_mu0 = asymptotic_limits_parametric(
         &model,
-        &LimitsOptions {
-            cl: 0.95,
-            blind: true,
-            qtilde: true,
-            rule: LimitRule::Pmu,
-            signal_for_expected: 0.1,
-            legacy_pmu_compat: false,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_cl(0.95).with_blind(true).with_qtilde(true).with_rule(LimitRule::Pmu).with_signal_for_expected(0.1).with_legacy_pmu_compat(false),
         &hep_combine::quiet,
     )
     .unwrap();
@@ -1377,10 +1345,7 @@ fn ext23_floating_shape_asimov_closure_across_entire_mh_corridor() {
 
     let lim = asymptotic_limits_parametric(
         &m,
-        &LimitsOptions {
-            blind: true,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_blind(true),
         &hep_combine::quiet,
     )
     .unwrap();

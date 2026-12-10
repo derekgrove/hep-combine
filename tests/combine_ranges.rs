@@ -54,11 +54,11 @@ fn counting_card(observation: u32, background: u32, lines: &str) -> String {
 }
 
 fn range(m: &Model, name: &str) -> (f64, f64) {
-    m.bounds[m.index(name)]
+    m.bounds[m.index(name).unwrap()]
 }
 
 fn observable(m: &Model, name: &str) -> (f64, f64) {
-    m.gobs_bounds[m.index(name)]
+    m.gobs_bounds[m.index(name).unwrap()]
 }
 
 fn close(got: f64, want: f64, tolerance: f64) -> bool {
@@ -101,7 +101,7 @@ fn the_ranges_are_those_of_combines_workspace() {
         ("prop_binC_bin0_bkg", 7.0, (0.06817386414760764, 45.788923322585134), (0.0, 37.0)),
     ];
     for (name, n, (lo, hi), seen) in poisson {
-        assert_eq!(built.initial[built.index(name)], n, "{name}");
+        assert_eq!(built.initial[built.index(name).unwrap()], n, "{name}");
         for m in [&built, &ranged] {
             let (a, b) = range(m, name);
             assert!(close(a, lo, 1e-9) && close(b, hi, 1e-12), "{name}: {a:e} {b}");
@@ -158,7 +158,7 @@ fn an_lnn_nuisance_stays_within_seven() {
     let free = stats::significance(&built, false, 0.0, &quiet).significance;
     assert!(close(free, 14.89, 1e-3), "{free}");
     let b = fit(&ranged, &[("r".into(), 0.0)], None, &quiet).unwrap();
-    assert_eq!(b.point[ranged.index("lumi")], 7.0);
+    assert_eq!(b.point[ranged.index("lumi").unwrap()], 7.0);
 
     let text = "imax 2\njmax 1\nkmax *\n---\nbin a b\nobservation 45 150\n---\nbin a a b b\nprocess sig bkg sig bkg\nprocess 0 1 0 1\nrate 5 20 0.001 20\n---\nlumi lnN 1.02 1.02 1.02 1.02\nnorm lnN - 1.1 - 1.1\n";
     let (card, built) = written("control", text);
@@ -219,16 +219,16 @@ fn a_gmn_parameter_and_its_observable_stay_in_their_ranges() {
     let (card, built) = written("gmn", &counting_card(60, 1, "lumi lnN 1.02 -\ncr gmN 2 - 0.5\n"));
     assert_eq!(range(&built, "cr"), (1e-6, 38.517554));
     let b = fit(&built, &[("r".into(), 0.0)], None, &quiet).unwrap();
-    assert_eq!(b.point[built.index("cr")], 38.517554);
+    assert_eq!(b.point[built.index("cr").unwrap()], 38.517554);
     assert!(close(built.cell_yields(&b.point)[1], 19.258777, 1e-9));
     let ranged = for_limits(&card, &built, 40.0);
     let z = stats::significance(&ranged, false, 0.0, &quiet).significance;
     assert!(close(z, 10.7743, 1e-5), "{z}");
 
     let (asimov, _) = stats::asimov_fitted(&ranged, 0.0).unwrap();
-    assert_eq!(asimov.gobs[asimov.index("cr")], 24.0);
+    assert_eq!(asimov.gobs[asimov.index("cr").unwrap()], 24.0);
     let best = fit(&asimov, &[], None, &quiet).unwrap();
-    assert!(close(best.point[asimov.index("r")], 1.455, 5e-3), "{:?}", best.point);
+    assert!(close(best.point[asimov.index("r").unwrap()], 1.455, 5e-3), "{:?}", best.point);
     let l = stats::limits(&ranged, 0.95, false, true, &quiet).unwrap();
     assert!(close(l.observed.unwrap(), 14.5606, 6e-3), "{l:?}");
     for (got, combine) in l.expected.iter().zip([2.5801, 2.9741, 3.6094, 4.5877, 5.8104]) {
@@ -244,7 +244,7 @@ fn a_poisson_mc_statistics_parameter_stays_in_its_range() {
     templates("poisson", &[("data_obs", &[80.0, 100.0], &[0.0; 2]), ("sig", &[5.0, 1.0], &[0.1, 0.1]), ("bkg", &[1.0, 100.0], &[1.0, 2.0])]);
     let (card, built) = written("poisson", &shape_card("lumi lnN 1.02 1.02\n* autoMCStats 10\n"));
     let b = fit(&built, &[("r".into(), 0.0)], None, &quiet).unwrap();
-    assert!(close(b.point[built.index("prop_bina_bin0_bkg")], 30.84515157560254, 1e-9), "{:?}", b.point);
+    assert!(close(b.point[built.index("prop_bina_bin0_bkg").unwrap()], 30.84515157560254, 1e-9), "{:?}", b.point);
     let ranged = for_limits(&card, &built, 40.0);
     let z = stats::significance(&ranged, false, 0.0, &quiet).significance;
     assert!(close(z, 10.2017, 1e-5), "{z}");
@@ -260,9 +260,9 @@ fn the_frequentist_asimov_dataset_is_combines() {
     let (card, built) = vector("counting.txt");
     let ranged = for_limits(&card, &built, 20.0);
     let (asimov, fitted) = stats::asimov_fitted(&ranged, 1.0).unwrap();
-    assert_eq!(asimov.gobs[asimov.index("cr")], fitted.point[ranged.index("cr")]);
-    assert_eq!(asimov.gobs[asimov.index("lumi")], fitted.point[ranged.index("lumi")]);
-    assert_eq!(asimov.gobs[asimov.index("sc")], 0.0); // a flat nuisance has no observable
+    assert_eq!(asimov.gobs[asimov.index("cr").unwrap()], fitted.point[ranged.index("cr").unwrap()]);
+    assert_eq!(asimov.gobs[asimov.index("lumi").unwrap()], fitted.point[ranged.index("lumi").unwrap()]);
+    assert_eq!(asimov.gobs[asimov.index("sc").unwrap()], 0.0); // a flat nuisance has no observable
     let z = stats::significance(&asimov, false, 0.0, &quiet).significance;
     assert!(close(z, 1.00873, 1e-4), "{z}");
     let (asimov, _) = stats::asimov_fitted(&ranged, 0.0).unwrap();

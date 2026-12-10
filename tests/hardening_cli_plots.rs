@@ -818,21 +818,21 @@ big_norm rateParam CR bkg 500 [10,1000]
     );
 
     // --- Bug 5 (UX-10.5): Same-sided impact bars do NOT occlude each other ---
-    let imp = Impacts {
-        poi: "r".into(),
-        poi_fit: [0.5, 1.0, 1.5],
-        params: vec![Impact {
-            name: "same_side_nuis".into(),
-            prefit: [-1.0, 0.0, 1.0],
-            fit: [-0.8, 0.1, 0.9],
+    let imp = Impacts::from_parts(
+        "r".into(),
+        [0.5, 1.0, 1.5],
+        vec![Impact::from_parts(
+            "same_side_nuis".into(),
+            [-1.0, 0.0, 1.0],
+            [-0.8, 0.1, 0.9],
             // Both shifts are positive (+0.2 up, +0.5 down); blue (-1 sigma) is longer than red (+1 sigma)!
-            r: [1.5, 1.0, 1.2],
-            impact: 0.5,
-            constrained: true,
-            prior_kind: hep_combine::pulls::PriorKind::Gaussian,
-            groups: Vec::new(),
-        }],
-    };
+            [1.5, 1.0, 1.2],
+            0.5,
+            true,
+            hep_combine::pulls::PriorKind::Gaussian,
+            Vec::new(),
+        )],
+    );
     let imp_svg_path = dir.path("impacts_same_side.svg");
     plots::impacts_plot(&imp, &imp_svg_path, 10).unwrap();
     let imp_svg = std::fs::read_to_string(&imp_svg_path).unwrap();

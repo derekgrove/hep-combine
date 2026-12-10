@@ -1328,13 +1328,7 @@ fn arch07_arch08_library_helpers_quiet_and_usage_generated() {
     assert!(runaway_scan(&model, &[], &fr).is_none());
     let gof = saturated_gof(&model, 5, 7, 125.0).expect("saturated_gof");
     assert!(gof.obs.is_finite());
-    let hn_opts = HybridNewOptions {
-        toys_per_point: 20,
-        r_min: 0.0,
-        r_max: 15.0,
-        max_iters: 4,
-        ..HybridNewOptions::default()
-    };
+    let hn_opts = HybridNewOptions::default().with_toys_per_point(20).with_r_min(0.0).with_r_max(15.0).with_max_iters(4);
     let expected = hybrid_new_expected_search(&model, &hn_opts, &[0.5], &quiet)
         .expect("hybrid_new_expected_search");
     assert_eq!(expected.expected.len(), 1);

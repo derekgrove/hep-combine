@@ -116,10 +116,10 @@ fn build_bb_model(
     let card = parse("bb_test.txt", &card_txt).expect("valid card");
     let mut model = Model::new(&card, None).expect("valid model");
     model.bb = vec![true; nb];
-    model.rel_err = vec![0.0; 2 * nb];
+    model.structure_mut().rel_err = vec![0.0; 2 * nb];
     for j in 0..nb {
-        model.rel_err[2 * j] = sig_rel_err[j];
-        model.rel_err[2 * j + 1] = bkg_rel_err[j];
+        model.structure_mut().rel_err[2 * j] = sig_rel_err[j];
+        model.structure_mut().rel_err[2 * j + 1] = bkg_rel_err[j];
     }
     model.with_mc_stat_model(mode)
 }
@@ -509,7 +509,7 @@ fn inf08_gamma_bb_lite_matches_exact_joint_hessian_and_toys_and_schur_freeze() {
 
     let fb = &diag_gamma.fit_b.result;
     assert!(fb.converged);
-    let theta_hat = fb.point[gamma_model.index("bkg_syst")];
+    let theta_hat = fb.point[gamma_model.index("bkg_syst").unwrap()];
 
     // Independently construct the exact unprofiled Gamma BB-lite NLL L(theta, beta) for fit_b (r = 0):
     // V(theta) = 10 * 1.15^theta, T(theta) = 0.5 * V(theta) => s = V/T = 2, m = 4 (constant for single-process bin).

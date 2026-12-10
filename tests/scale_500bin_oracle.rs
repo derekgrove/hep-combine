@@ -154,11 +154,7 @@ fn scale_500bin_oracle_provenance_and_fit() {
 
     // MultiDimFit --algo singles --robustFit 1 (Combine exact 68.00% CL)
     let ref_rob = &oracle["reference"]["multidim_singles"]["robust_fit_68cl"];
-    let opts_rob = MultiDimOptions {
-        algo: MultiDimAlgo::Singles,
-        robust_fit: true,
-        ..MultiDimOptions::default()
-    };
+    let opts_rob = MultiDimOptions::default().with_algo(MultiDimAlgo::Singles).with_robust_fit(true);
     let mdf_rob = multi_dim_fit(&model, &opts_rob, &quiet).expect("MultiDimFit singles robust");
     let iv_rob = &mdf_rob.singles_intervals[0];
     assert_close(
@@ -234,11 +230,7 @@ fn scale_500bin_oracle_significance() {
 
     let sig_exp = significance_with(
         &model,
-        &SignificanceOptions {
-            expected: true,
-            expect_signal: ref_sig["expect_signal"].as_f64().unwrap(),
-            ..SignificanceOptions::default()
-        },
+        &SignificanceOptions::default().with_expected(true).with_expect_signal(ref_sig["expect_signal"].as_f64().unwrap()),
         &quiet,
     )
     .expect("expected significance");
@@ -264,12 +256,7 @@ fn scale_500bin_oracle_multidim_grid_and_impacts() {
         ref_grid["r_min"].as_f64().unwrap(),
         ref_grid["r_max"].as_f64().unwrap(),
     );
-    let opts = MultiDimOptions {
-        algo: MultiDimAlgo::Grid,
-        points: ref_grid["points"].as_u64().unwrap() as usize,
-        align_edges: ref_grid["align_edges"].as_bool().unwrap(),
-        ..MultiDimOptions::default()
-    };
+    let opts = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_points(ref_grid["points"].as_u64().unwrap() as usize).with_align_edges(ref_grid["align_edges"].as_bool().unwrap());
     let grid = multi_dim_fit(&model, &opts, &quiet).expect("10-pt MultiDimFit grid");
     let scan_ref = ref_grid["scan"].as_array().unwrap();
     // points[0] is global best fit; points[1..] are the 10 grid points
@@ -318,11 +305,7 @@ fn scale_500bin_oracle_multidim_grid_and_impacts() {
         .unwrap()
     {
         let name = entry["name"].as_str().unwrap();
-        let opts_imp = MultiDimOptions {
-            algo: MultiDimAlgo::Impact(name.to_string()),
-            robust_fit: true,
-            ..MultiDimOptions::default()
-        };
+        let opts_imp = MultiDimOptions::default().with_algo(MultiDimAlgo::Impact(name.to_string())).with_robust_fit(true);
         let imp_res = multi_dim_fit(&model, &opts_imp, &quiet)
             .unwrap_or_else(|e| panic!("impact {name} failed: {e}"));
         let imp = imp_res.impact.as_ref().expect("impact entry present");

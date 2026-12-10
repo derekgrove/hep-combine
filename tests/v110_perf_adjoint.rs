@@ -93,7 +93,7 @@ fn build_synth_shape_model(
     let mut sig_morphs = Vec::with_capacity(n_morphs);
     let mut bkg_morphs = Vec::with_capacity(n_morphs);
     for m in 0..n_morphs {
-        let param = model.index(&format!("s{m}"));
+        let param = model.index(&format!("s{m}")).unwrap();
         let scale = if m % 3 == 0 { 0.85 } else { 1.0 };
         let region = if m % 4 == 0 { 0.75 } else { 1.0 };
         let mut s_diff = Vec::with_capacity(n_bins);
@@ -145,7 +145,7 @@ fn build_synth_shape_model(
             sum: b_sum,
         });
     }
-    model.templates = vec![
+    model.structure_mut().templates = vec![
         Template {
             cells: (0..n_bins).map(|b| 2 * b).collect(),
             h0: sig_h0,
@@ -170,8 +170,8 @@ fn build_synth_shape_model(
         model.bb = vec![true; n_bins];
         for b in 0..n_bins {
             // Moderate MC error on bkg cells, larger on last bin when zero-obs to exercise pinned BB-lite
-            model.rel_err[2 * b] = 0.03;
-            model.rel_err[2 * b + 1] = if with_zero_obs && b == n_bins - 1 {
+            model.structure_mut().rel_err[2 * b] = 0.03;
+            model.structure_mut().rel_err[2 * b + 1] = if with_zero_obs && b == n_bins - 1 {
                 1.2
             } else {
                 0.05
@@ -185,7 +185,7 @@ fn build_synth_shape_model(
             .expect("add poisson cell_stat");
         model.gobs[p_pois] = 10.0;
         model.poisson.push(p_pois);
-        model.cell_stats.push(CellStat {
+        model.structure_mut().cell_stats.push(CellStat {
             param: p_pois,
             cell: 3, // bin 1, bkg
             poisson: Some(10.0),
@@ -194,14 +194,14 @@ fn build_synth_shape_model(
         let p_gaus = model
             .add_parameter("prop_b2_bkg", 0.2, (-7.0, 7.0))
             .expect("add gaussian cell_stat");
-        model.rel_err[5] = 0.06; // bin 2, bkg
+        model.structure_mut().rel_err[5] = 0.06; // bin 2, bkg
         model.constraints.push(Constraint {
             index: p_gaus,
             mean: 0.0,
             sigma_down: 1.0,
             sigma_up: 1.0,
         });
-        model.cell_stats.push(CellStat {
+        model.structure_mut().cell_stats.push(CellStat {
             param: p_gaus,
             cell: 5,
             poisson: None,
@@ -280,7 +280,7 @@ fn reference_shape_grad_via_t_shape(model: &Model, params: &[f64]) -> Vec<f64> {
 /// `reference_shape_grad_via_t_shape`.
 fn full_reference_grad_via_t_shape(model: &Model, params: &[f64]) -> Vec<f64> {
     let mut frozen = model.clone();
-    for t in &mut frozen.templates {
+    for t in &mut frozen.structure_mut().templates {
         let (f, _) = t.shape(params, None);
         // Scale by 1e9 so cropped bins (f_b ~ 1e-12) stay >> 1e-9 and are not re-cropped!
         let scale = 1e9;
@@ -469,7 +469,7 @@ fn rev_num07_sub_1e11_fd_parity_on_moderate_yield_templates() {
             for v in &mut model.n_obs {
                 *v = (*v / 1000.0).round();
             }
-            for r in &mut model.rate {
+            for r in &mut model.structure_mut().rate {
                 *r /= 1000.0;
             }
             let p = make_mixed_eval_point(&model);
@@ -518,13 +518,13 @@ fn rev_num07_smooth_boundary_crop_floor_masked_and_bb_lite_edge_cases() {
     model.channel_mask[3] = true;
 
     let mut p = model.initial.clone();
-    p[model.index("r")] = 0.9;
-    p[model.index("s0")] = 1.0 / 0.85; // exact boundary x = scale * theta = +region (Wait: region=0.75, scale=0.85)
-    p[model.index("s1")] = -1.0; // exact boundary |x| == region == 1.0
-    p[model.index("s2")] = 0.999; // just inside smooth region
-    p[model.index("s3")] = -1.001; // just outside smooth region
-    p[model.index("s4")] = 0.75; // exact boundary with region=0.75
-    p[model.index("s5")] = 0.0; // zero nuisance value
+    p[model.index("r").unwrap()] = 0.9;
+    p[model.index("s0").unwrap()] = 1.0 / 0.85; // exact boundary x = scale * theta = +region (Wait: region=0.75, scale=0.85)
+    p[model.index("s1").unwrap()] = -1.0; // exact boundary |x| == region == 1.0
+    p[model.index("s2").unwrap()] = 0.999; // just inside smooth region
+    p[model.index("s3").unwrap()] = -1.001; // just outside smooth region
+    p[model.index("s4").unwrap()] = 0.75; // exact boundary with region=0.75
+    p[model.index("s5").unwrap()] = 0.0; // zero nuisance value
 
     // Confirm bin 0 of sig is genuinely cropped below 1e-9!
     let (sig_f, _) = model.templates[0].shape(&p, None);
@@ -573,7 +573,7 @@ fn rev_num07_smooth_boundary_crop_floor_masked_and_bb_lite_edge_cases() {
     assert!(grad_m.iter().all(|v| v.is_finite()));
     // Morph-only params (odd s_k have no lnN, only Gaussian prior grad = theta_k)
     for k in [1usize, 3, 5, 7] {
-        let idx = all_masked.index(&format!("s{k}"));
+        let idx = all_masked.index(&format!("s{k}")).unwrap();
         assert!(
             (grad_m[idx] - p[idx]).abs() < 1e-14,
             "fully masked pure-shape nuisance s{k} should have only prior grad {}: got {}",

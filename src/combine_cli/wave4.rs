@@ -510,7 +510,7 @@ pub(super) fn markov_chain_mc_method(
     let poi_idx = m_check.primary_poi();
     let (lo_c, hi_c) = m_check.bounds[poi_idx];
     let (mut best_fit, mut best_logs) = fit_capturing_warnings(&m_check, &[], None)?;
-    let start0 = m_check.with_value(&m_check.initial, &m_check.poi, 0.0_f64.clamp(lo_c, hi_c));
+    let start0 = m_check.with_value(&m_check.initial, &m_check.poi, 0.0_f64.clamp(lo_c, hi_c))?;
     let (alt0, alt0_logs) = fit_capturing_warnings(&m_check, &[], Some(&start0))?;
     if alt0.nll.is_finite() && (!best_fit.nll.is_finite() || alt0.nll < best_fit.nll) {
         best_fit = alt0;

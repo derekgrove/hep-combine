@@ -249,14 +249,7 @@ fn public_api_exports_intact() {
     assert_eq!(gof.toys.len(), 5);
 
     // 5. `hybrid_new_expected_search` & `HybridExpectedResult`
-    let hn_opts = HybridNewOptions {
-        toys_per_point: 20,
-        seed: 77,
-        max_iters: 4,
-        r_min: 0.0,
-        r_max: 20.0,
-        ..HybridNewOptions::default()
-    };
+    let hn_opts = HybridNewOptions::default().with_toys_per_point(20).with_seed(77).with_max_iters(4).with_r_min(0.0).with_r_max(20.0);
     let hn_res: HybridExpectedResult =
         hybrid_new_expected_search(&model, &hn_opts, &[0.5], &hep_combine::quiet)
             .expect("hybrid_new_expected_search");
@@ -565,12 +558,7 @@ fn unified_asymptotic_limits_binned_parametric_and_discrete() {
     let dm = DiscreteModel::from_compiled(&compiled_d).expect("DiscreteModel");
     let ref_d = asymptotic_limits_generic(
         &dm,
-        &LimitsOptions {
-            blind: true,
-            rule: LimitRule::Pmu,
-            legacy_pmu_compat: false,
-            ..LimitsOptions::default()
-        },
+        &LimitsOptions::default().with_blind(true).with_rule(LimitRule::Pmu).with_legacy_pmu_compat(false),
         &hep_combine::quiet,
     )
     .expect("direct discrete asymptotic_limits_generic");
@@ -691,11 +679,7 @@ fn unified_significance_binned_parametric_and_discrete() {
     let dm = DiscreteModel::from_compiled(&compiled_d).unwrap();
     let ref_d = significance_generic(
         &dm,
-        &SignificanceOptions {
-            expected: true,
-            expect_signal: 1.0,
-            ..SignificanceOptions::default()
-        },
+        &SignificanceOptions::default().with_expected(true).with_expect_signal(1.0),
         &hep_combine::quiet,
     )
     .unwrap();

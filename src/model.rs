@@ -41,12 +41,13 @@
 //! `x^2 + x (T + V/T - g_b) + (V - n - g_b V/T) = 0`. [`Model::with_data`] makes such a dataset's model.
 
 use std::f64::consts::{FRAC_2_SQRT_PI, LN_10, PI};
-use std::ops::{Add, AddAssign, Deref, DerefMut, Div, Mul, Neg, Sub, SubAssign};
+use std::ops::{Add, AddAssign, Deref, Div, Mul, Neg, Sub, SubAssign};
 use std::sync::Arc;
 
 use nalgebra::DMatrix;
 
 use crate::datacard::{matches, AutoMcStats, Datacard};
+use crate::error::{EngineError, EngineResult};
 use crate::formula::{CmpOp, Expr, LogicOp};
 
 /// The smoothstep of Combine's interpolation, h(x) = (3x^5 - 10x^3 + 15x) / 8: h(±1) = ±1, h'(±1) = h''(±1) = 0.
@@ -1287,13 +1288,14 @@ pub struct ConfigOverlay {
 
 /// The likelihood of one datacard.
 ///
-/// Heavy structural arrays live in `structure: Arc<ModelStructure>` and are transparently
-/// accessible through `Deref` (immutable) and `DerefMut` (copy-on-write via [`Arc::make_mut`]),
-/// while per-toy data and per-fit configuration overlays live directly on `Model` (`ARCH-01`).
+/// Heavy structural arrays live in `structure: Arc<ModelStructure>` and are accessible read-only
+/// through `Deref` and [`Model::structure`] (and explicitly copy-on-write via
+/// [`Model::structure_mut`]), while per-toy data and per-fit configuration overlays live directly
+/// on `Model` (`ARCH-01`, `REV-42`).
 #[derive(Debug, Clone)]
 pub struct Model {
     /// Shared structural core (cells, templates, systematics, formulas).
-    pub structure: Arc<ModelStructure>,
+    pub(crate) structure: Arc<ModelStructure>,
     /// Observed count of each bin.
     pub n_obs: Vec<f64>,
     /// The parameter of interest's name (`r`), always the last parameter.
@@ -1356,13 +1358,6 @@ impl Deref for Model {
     #[inline]
     fn deref(&self) -> &Self::Target {
         &self.structure
-    }
-}
-
-impl DerefMut for Model {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        Arc::make_mut(&mut self.structure)
     }
 }
 
@@ -1699,9 +1694,9 @@ impl Model {
         }
     }
 
-    /// Shared handle to this model's structural core (`ARCH-01`).
+    /// Read-only view of this model's structural core (`ARCH-01`, `REV-42`).
     #[inline]
-    pub fn structure(&self) -> &Arc<ModelStructure> {
+    pub fn structure(&self) -> &ModelStructure {
         &self.structure
     }
 
@@ -1720,22 +1715,26 @@ impl Model {
     }
 
     /// Build the model of `card`. `mc_errors` is needed when the card has `autoMCStats`.
-    pub fn new(card: &Datacard, mc_errors: Option<&McErrors>) -> Result<Model, String> {
+    pub fn new(card: &Datacard, mc_errors: Option<&McErrors>) -> EngineResult<Model> {
         Self::build(card, mc_errors, None)
     }
 
     /// `new`, for a card made by `shapes::expand`.
-    pub fn build(card: &Datacard, mc_errors: Option<&McErrors>, expanded: Option<crate::shapes::Expanded>) -> Result<Model, String> {
+    pub fn build(
+        card: &Datacard,
+        mc_errors: Option<&McErrors>,
+        expanded: Option<crate::shapes::Expanded>,
+    ) -> EngineResult<Model> {
         let bins = card.bins.clone();
         let cells = card.cells.clone();
         let cell_bin: Vec<usize> = cells
             .iter()
             .map(|(b, _)| {
-                bins.iter()
-                    .position(|x| x == b)
-                    .ok_or_else(|| format!("cell references unknown bin '{b}'"))
+                bins.iter().position(|x| x == b).ok_or_else(|| {
+                    EngineError::invalid_argument("", format!("cell references unknown bin '{b}'"))
+                })
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<EngineResult<Vec<_>>>()?;
         let mut rate = card.rates.clone();
         for g in &card.gammas {
             for &(c, alpha) in &g.alphas {
@@ -1774,13 +1773,19 @@ impl Model {
         for name in scaling {
             if systematic(name) || name == "r" {
                 let what = if name == "r" { "the signal strength" } else { "a systematic of the rate table" };
-                return Err(format!("{name} is {what} and a rateParam or an extArg: one name is one variable in Combine"));
+                return Err(EngineError::invalid_argument(
+                    "",
+                    format!("{name} is {what} and a rateParam or an extArg: one name is one variable in Combine"),
+                ));
             }
         }
         if let Some(p) = card.params.iter().find(|p| systematic(&p.name)) {
-            return Err(format!(
-                "{} is a systematic of the rate table and a param line: Combine keeps the constraint of whichever line comes first",
-                p.name
+            return Err(EngineError::invalid_argument(
+                "",
+                format!(
+                    "{} is a systematic of the rate table and a param line: Combine keeps the constraint of whichever line comes first",
+                    p.name
+                ),
             ));
         }
 
@@ -1831,7 +1836,7 @@ impl Model {
             let j = rp_names
                 .iter()
                 .position(|n| *n == g.name)
-                .ok_or_else(|| format!("gmN {}: internal parameter lookup failed", g.name))?;
+                .ok_or_else(|| EngineError::internal(format!("gmN {}: internal parameter lookup failed", g.name)))?;
             for &(c, _) in &g.alphas {
                 cell_rate_params[c].push(j);
                 rate_param_cells[j].push(c);
@@ -1867,7 +1872,7 @@ impl Model {
             }
             hit.sort_unstable();
             if let Some(pair) = hit.windows(2).find(|pair| pair[0] == pair[1]) {
-                return Err(twice(&rp.name, pair[0]));
+                return Err(EngineError::invalid_argument("", twice(&rp.name, pair[0])));
             }
             for i in hit {
                 cell_rate_params[i].push(j);
@@ -1882,7 +1887,10 @@ impl Model {
         names.extend(rp_names.iter().cloned());
         names.push(poi.clone());
         if let Some((_, name)) = names.iter().enumerate().find(|(k, name)| names[..*k].contains(name)) {
-            return Err(format!("{name}: two parameters of the model have this name"));
+            return Err(EngineError::invalid_argument(
+                "",
+                format!("{name}: two parameters of the model have this name"),
+            ));
         }
         // an extArg with [const] is constant, unless a param line made the parameter: Combine does not look at the
         // extArg line then
@@ -1913,7 +1921,10 @@ impl Model {
             .collect();
         for p in &card.params {
             let Some(index) = names.iter().position(|n| *n == p.name) else {
-                return Err(format!("param {}: no such parameter in the model", p.name));
+                return Err(EngineError::invalid_argument(
+                    "",
+                    format!("param {}: no such parameter in the model", p.name),
+                ));
             };
             let c = Constraint {
                 index,
@@ -1938,7 +1949,7 @@ impl Model {
             let j = names
                 .iter()
                 .position(|n| *n == g.name)
-                .ok_or_else(|| format!("gmN {}: internal parameter lookup failed", g.name))?;
+                .ok_or_else(|| EngineError::internal(format!("gmN {}: internal parameter lookup failed", g.name)))?;
             gobs[j] = g.n;
             poisson.push(j);
         }
@@ -1947,7 +1958,10 @@ impl Model {
             let mut args = Vec::new();
             for a in &f.args {
                 let Some(k) = names.iter().position(|n| n == a) else {
-                    return Err(format!("rateParam {}: {a} is not a parameter of the model", f.name));
+                    return Err(EngineError::invalid_argument(
+                        "",
+                        format!("rateParam {}: {a} is not a parameter of the model", f.name),
+                    ));
                 };
                 args.push(k);
             }
@@ -1957,7 +1971,7 @@ impl Model {
                 match f.targets.iter().filter(|(bp, pp)| matches(bp, &b) && matches(pp, p)).count() {
                     0 => {}
                     1 => cells_of.push(i),
-                    _ => return Err(twice(&f.name, i)),
+                    _ => return Err(EngineError::invalid_argument("", twice(&f.name, i))),
                 }
             }
             formulas.push(Formula { name: f.name.clone(), expr: f.expr.clone(), args, cells: cells_of });
@@ -1982,7 +1996,9 @@ impl Model {
         let mut templates = expanded.map(|e| e.templates).unwrap_or_default();
         for t in &mut templates {
             for m in &mut t.morphs {
-                m.param = names.iter().position(|n| *n == m.name).ok_or("a shape systematic has no parameter")?;
+                m.param = names.iter().position(|n| *n == m.name).ok_or_else(|| {
+                    EngineError::invalid_argument("", "a shape systematic has no parameter")
+                })?;
             }
         }
 
@@ -2065,9 +2081,12 @@ impl Model {
         );
         model.setup_mc_stats(card, mc_errors)?;
         if !card.discretes.is_empty() {
-            return Err(format!(
-                "discrete parameter {:?}: discrete profiling (RooMultiPdf) is not supported yet",
-                card.discretes[0].name
+            return Err(EngineError::unsupported(
+                "discrete",
+                format!(
+                    "discrete parameter {:?}: discrete profiling (RooMultiPdf) is not supported yet",
+                    card.discretes[0].name
+                ),
             ));
         }
         for name in &card.frozen_nuisances {
@@ -2079,18 +2098,26 @@ impl Model {
         }
         for c in &card.constrs {
             let rewritten = rewrite_named_formula(&c.formula, &c.args);
-            let expr = crate::formula::parse(&rewritten)
-                .map_err(|e| format!("constr {}: {e}", c.name))?;
+            let expr = crate::formula::parse(&rewritten).map_err(|e| {
+                EngineError::invalid_argument("", format!("constr {}: {e}", c.name))
+            })?;
             let mut arg_indices = Vec::with_capacity(c.args.len());
             for a in &c.args {
                 let idx = model
                     .names
                     .iter()
                     .position(|n| n == a)
-                    .ok_or_else(|| format!("constr {}: unknown parameter {a}", c.name))?;
+                    .ok_or_else(|| {
+                        EngineError::invalid_argument(
+                            "",
+                            format!("constr {}: unknown parameter {a}", c.name),
+                        )
+                    })?;
                 arg_indices.push(idx);
             }
-            model.add_formula_constraint(&c.name, expr, arg_indices, c.delta)?;
+            model
+                .add_formula_constraint(&c.name, expr, arg_indices, c.delta)
+                .map_err(|e| EngineError::invalid_argument("", e))?;
         }
         for ex_s in exotic_systs {
             let param_idx = model
@@ -2098,10 +2125,10 @@ impl Model {
                 .iter()
                 .position(|n| n == &ex_s.name)
                 .ok_or_else(|| {
-                    format!(
+                    EngineError::internal(format!(
                         "exotic systematic '{}': internal parameter lookup failed",
                         ex_s.name
-                    )
+                    ))
                 })?;
             let constraint = match ex_s.kind {
                 crate::datacard::ExoticSystKind::GammaMult { delta } => {
@@ -2109,7 +2136,8 @@ impl Model {
                         &ex_s.name,
                         param_idx,
                         delta,
-                    )?
+                    )
+                    .map_err(|e| EngineError::invalid_argument("", e))?
                 }
                 crate::datacard::ExoticSystKind::TruncatedGauss { lo, hi } => {
                     crate::exotic_pdfs::ExoticConstraint::TruncatedGauss {
@@ -2135,17 +2163,21 @@ impl Model {
                         param_idx,
                         0.0,
                         steepness_k,
-                    )?
+                    )
+                    .map_err(|e| EngineError::invalid_argument("", e))?
                 }
                 crate::datacard::ExoticSystKind::DoubleFermiDirac { steepness_k } => {
                     crate::exotic_pdfs::ExoticConstraint::from_combine_dfd2(
                         &ex_s.name,
                         param_idx,
                         steepness_k,
-                    )?
+                    )
+                    .map_err(|e| EngineError::invalid_argument("", e))?
                 }
             };
-            model.add_exotic_constraint(constraint)?;
+            model
+                .add_exotic_constraint(constraint)
+                .map_err(|e| EngineError::invalid_argument("", e))?;
         }
         Ok(model)
     }
@@ -2155,7 +2187,7 @@ impl Model {
         &mut self,
         card: &Datacard,
         mc_errors: Option<&McErrors>,
-    ) -> Result<(), String> {
+    ) -> EngineResult<()> {
         // a card without a shapes line is a counting experiment to Combine, which then makes no MC-statistics
         // parameters whatever the card's autoMCStats lines say
         if card.auto_mc_stats.is_empty() || card.shapes.is_empty() {
@@ -2166,13 +2198,19 @@ impl Model {
         for (bin, process) in &card.cells {
             let fake = crate::shapes::rule(card, process, bin).is_some_and(|l| l.file == "FAKE");
             if fake && card.auto_mc_stats.iter().any(|a| matches(&a.channel, bin)) {
-                return Err(format!(
-                    "autoMCStats on channel {bin}, which has no histograms (shapes FAKE): Combine stops there. Name the channels that have histograms, one autoMCStats line each"
+                return Err(EngineError::invalid_argument(
+                    "",
+                    format!(
+                        "autoMCStats on channel {bin}, which has no histograms (shapes FAKE): Combine stops there. Name the channels that have histograms, one autoMCStats line each"
+                    ),
                 ));
             }
         }
         let Some(mc_errors) = mc_errors else {
-            return Err("the card has autoMCStats: pass the MC errors (shapes::read_cells)".into());
+            return Err(EngineError::invalid_argument(
+                "",
+                "the card has autoMCStats: pass the MC errors (shapes::read_cells)",
+            ));
         };
         // The last autoMCStats line matching a bin's channel decides for it (the pattern names the card's channel, not
         // the `<channel>__b<k>` bins a multi-bin template is split into).
@@ -2478,18 +2516,28 @@ impl Model {
     }
 
     /// The parameter vector with `name` set to `value`.
-    pub fn with_value(&self, params: &[f64], name: &str, value: f64) -> Vec<f64> {
+    pub fn with_value(&self, params: &[f64], name: &str, value: f64) -> EngineResult<Vec<f64>> {
+        if params.len() != self.names.len() {
+            return Err(EngineError::invalid_argument(
+                "",
+                format!(
+                    "with_value: parameter slice length ({}) does not match model ({})",
+                    params.len(),
+                    self.names.len()
+                ),
+            ));
+        }
+        let idx = self.index(name).ok_or_else(|| {
+            EngineError::invalid_argument("", format!("unknown parameter '{name}'"))
+        })?;
         let mut p = params.to_vec();
-        p[self.index(name)] = value;
-        p
+        p[idx] = value;
+        Ok(p)
     }
 
-    /// The index of parameter `name` (panics if there is none).
-    pub fn index(&self, name: &str) -> usize {
-        self.names
-            .iter()
-            .position(|n| n == name)
-            .unwrap_or_else(|| panic!("no parameter {name}"))
+    /// The index of parameter `name`, or `None` if no parameter has that name.
+    pub fn index(&self, name: &str) -> Option<usize> {
+        self.names.iter().position(|n| n == name)
     }
 
     /// Index of the primary parameter of interest (`pois[0]`, synced with `self.poi`).
@@ -2497,33 +2545,24 @@ impl Model {
         self.pois
             .first()
             .copied()
-            .unwrap_or_else(|| self.index(&self.poi))
+            .or_else(|| self.index(&self.poi))
+            .unwrap_or_else(|| self.names.len().saturating_sub(1))
     }
 
-    /// Checked version of [`Self::with_poi_bounds`] returning `Err` instead of panicking on invalid bounds.
+    /// Clone this model with the primary POI's bounds set to `(lo, hi)`, returning
+    /// [`EngineError::InvalidArgument`] on `NaN` or inverted bounds (`lo > hi`).
     /// Shares `Arc<ModelStructure>` with `self`.
-    pub fn try_with_poi_bounds(&self, lo: f64, hi: f64) -> Result<Model, String> {
+    pub fn try_with_poi_bounds(&self, lo: f64, hi: f64) -> EngineResult<Model> {
         if lo.is_nan() || hi.is_nan() || lo > hi {
-            return Err(format!("try_with_poi_bounds: invalid bounds [{lo}, {hi}]"));
+            return Err(EngineError::invalid_argument(
+                "try_with_poi_bounds",
+                format!("invalid bounds [{lo}, {hi}]"),
+            ));
         }
         let mut m = self.clone();
         let poi_idx = m.primary_poi();
         m.bounds[poi_idx] = (lo, hi);
         Ok(m)
-    }
-
-    /// Clone this model with the primary POI's bounds set to `(lo, hi)`.
-    ///
-    /// Panics if `lo` or `hi` is `NaN` or `lo > hi`. Use [`Self::try_with_poi_bounds`] for a non-panicking version.
-    pub fn with_poi_bounds(&self, lo: f64, hi: f64) -> Model {
-        assert!(
-            !lo.is_nan() && !hi.is_nan() && lo <= hi,
-            "with_poi_bounds: invalid bounds [{lo}, {hi}]"
-        );
-        let mut m = self.clone();
-        let poi_idx = m.primary_poi();
-        m.bounds[poi_idx] = (lo, hi);
-        m
     }
 
     /// Clone this model with the primary POI's lower bound opened to `-infinity`
@@ -2585,7 +2624,7 @@ impl Model {
         self.bounds.push(bounds);
         self.gobs.push(0.0);
         self.gobs_bounds.push((f64::NEG_INFINITY, f64::INFINITY));
-        self.param_attributes.push(Vec::new());
+        self.structure_mut().param_attributes.push(Vec::new());
         Ok(idx)
     }
 
@@ -2644,7 +2683,7 @@ impl Model {
             }
         }
         let idx = self.yield_exprs.len();
-        self.yield_exprs.push(YieldExpr {
+        self.structure_mut().yield_exprs.push(YieldExpr {
             name: name.into(),
             expr,
             args,
@@ -2681,7 +2720,7 @@ impl Model {
             }
         }
         let idx = self.formula_constraints.len();
-        self.formula_constraints.push(FormulaConstraint {
+        self.structure_mut().formula_constraints.push(FormulaConstraint {
             name: name.into(),
             expr,
             args,
@@ -4754,7 +4793,7 @@ impl Model {
     }
 
     /// Exact single-pass forward-over-reverse `Dual` evaluation returning `(nll, grad, hvp)`
-    /// (`H(params) * v`) through the shared [`YieldScalar`] kernel, covering all binned yields,
+    /// (`H(params) * v`) through the shared `YieldScalar` kernel, covering all binned yields,
     /// templates, BB-lite Schur terms, Gaussian/Poisson/formula constraints, and exotic auxiliary
     /// constraints (`gmM`, `trG`, `unif`, `dFD`, `dFD2`) (`PDF-09`, `ARCH-06`).
     pub fn eval_dual(&self, params: &[f64], v: &[f64]) -> (f64, Vec<f64>, Vec<f64>) {

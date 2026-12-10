@@ -266,7 +266,7 @@ fn ext27_krylov_preconditioned_norm_converges_on_n6_3_6_and_checks_convergence()
     );
 
     // 3. Direct hinv_solve & poi_covariance_matrix_free converge in preconditioned norm
-    let r_idx = m.index("r");
+    let r_idx = m.index("r").unwrap();
     let mut e_r = vec![0.0; m.names.len()];
     e_r[r_idx] = 1.0;
     let pcg = hinv_solve(&m, &df.point, &[], &e_r, 1e-8, 50).expect("hinv_solve N6");
@@ -297,12 +297,12 @@ fn ext27_krylov_preconditioned_norm_converges_on_n6_3_6_and_checks_convergence()
         "research/review/07_external_repro/eng_inputs/cov/B4_flat.txt",
         B4_FLAT_CARD,
     );
-    let r1_idx = m_flat.index("R1");
+    let r1_idx = m_flat.index("R1").unwrap();
     let flat_pt = {
         let mut p = m_flat.initial.clone();
-        p[m_flat.index("r")] = 4.0;
-        p[m_flat.index("R1")] = 0.6324555320336759;
-        p[m_flat.index("R2")] = 0.6324555320336759;
+        p[m_flat.index("r").unwrap()] = 4.0;
+        p[m_flat.index("R1").unwrap()] = 0.6324555320336759;
+        p[m_flat.index("R2").unwrap()] = 0.6324555320336759;
         p
     };
     let err = poi_covariance_matrix_free(&m_flat, &flat_pt, &[], &[r1_idx], 1e-8);
@@ -335,8 +335,8 @@ exp_grp group = lumi bnorm
 ";
     let mut m = parse_model(card_txt);
     m.bb = vec![true, true];
-    m.rel_err = vec![0.05, 0.08, 0.06, 0.07];
-    let r_idx = m.index("r");
+    m.structure_mut().rel_err = vec![0.05, 0.08, 0.06, 0.07];
+    let r_idx = m.index("r").unwrap();
     m.bounds[r_idx] = (0.0, 20.0);
 
     let fres = fit(&m, &[], None, &quiet).expect("dense fit");
@@ -415,7 +415,7 @@ exp_grp group = lumi bnorm
 
     // EXT-43.10: misspelt group member or empty group returns a clear Err
     let mut m_typo = m.clone();
-    m_typo.groups.push(("typo".into(), vec!["lumii".into()]));
+    m_typo.structure_mut().groups.push(("typo".into(), vec!["lumii".into()]));
     let err_typo = global_observable_impacts_from_fit(&m_typo, &fres, "r").unwrap_err();
     assert!(
         err_typo.contains("typo") && err_typo.contains("lumii"),
@@ -423,7 +423,7 @@ exp_grp group = lumi bnorm
     );
 
     let mut m_empty = m.clone();
-    m_empty.groups.push(("empty_grp".into(), Vec::new()));
+    m_empty.structure_mut().groups.push(("empty_grp".into(), Vec::new()));
     let err_empty = global_observable_impacts_from_fit(&m_empty, &fres, "r").unwrap_err();
     assert!(
         err_empty.contains("empty_grp"),
@@ -453,11 +453,11 @@ lumi   lnN   1.05    1.05    1.05    1.05    1.05    1.05
 bnorm  lnN   -       1.15    -       1.10    -       1.20
 ";
     let mut m = parse_model(card_txt);
-    let r_idx = m.index("r");
+    let r_idx = m.index("r").unwrap();
     m.bounds[r_idx] = (-10.0, 20.0);
     m.bb = vec![true, true, true];
     // b_pin (bin 2): sig rate 3 (rel_err 0.6), bkg rate 1.5 (rel_err 1.2) => V ~ 4.5, T ~ 2.5 => T^2 = 6.25 > V => pinned!
-    m.rel_err = vec![0.08, 0.10, 0.05, 0.06, 0.60, 1.20];
+    m.structure_mut().rel_err = vec![0.08, 0.10, 0.05, 0.06, 0.60, 1.20];
 
     let res = fit_with(&m, &[], None, 1e-13, 100, &quiet).expect("dense fit");
     assert!(res.converged, "pinned-BB card fit failed: {}", res.message);
@@ -597,7 +597,7 @@ rate         0.0      2.0      0.0     0.5
     // Both bins have T = 1.0:
     //   b_highV: V = 2.0, T = 1.0 (T^2 = 1 < V = 2) -> unpinned at g = 0, PINNED at g = -2 (x_pin = -2 > x_int = -3)
     //   b_lowV:  V = 0.5, T = 1.0 (T^2 = 1 > V = 0.5) -> pinned at g = 0, UNPINNED at g = +2 (x_pin = -0.5 < x_int = +1)
-    m.rel_err = vec![0.0, 0.5, 0.0, 2.0];
+    m.structure_mut().rel_err = vec![0.0, 0.5, 0.0, 2.0];
     let pt = m.nominal(1.0);
 
     // At g = [0, 0]: only b_lowV is pinned
@@ -703,19 +703,19 @@ lumi   lnN   1.05  1.05
     let cov = full_covariance(&m_a, &fs);
 
     let c_rgx = condition_covariance(&m_a, &cov, &["rgx{jes_[0-9]{1,2}}".into()]).unwrap();
-    assert_eq!(c_rgx[(m_a.index("jes_1"), m_a.index("jes_1"))], 0.0);
-    assert_eq!(c_rgx[(m_a.index("jes_2"), m_a.index("jes_2"))], 0.0);
-    assert!(c_rgx[(m_a.index("lumi"), m_a.index("lumi"))] > 0.0);
+    assert_eq!(c_rgx[(m_a.index("jes_1").unwrap(), m_a.index("jes_1").unwrap())], 0.0);
+    assert_eq!(c_rgx[(m_a.index("jes_2").unwrap(), m_a.index("jes_2").unwrap())], 0.0);
+    assert!(c_rgx[(m_a.index("lumi").unwrap(), m_a.index("lumi").unwrap())] > 0.0);
 
     let c_csv = condition_covariance(&m_a, &cov, &["rgx{jes_[0-9]{1,2}},lumi".into()]).unwrap();
-    assert_eq!(c_csv[(m_a.index("jes_1"), m_a.index("jes_1"))], 0.0);
-    assert_eq!(c_csv[(m_a.index("jes_2"), m_a.index("jes_2"))], 0.0);
-    assert_eq!(c_csv[(m_a.index("lumi"), m_a.index("lumi"))], 0.0);
+    assert_eq!(c_csv[(m_a.index("jes_1").unwrap(), m_a.index("jes_1").unwrap())], 0.0);
+    assert_eq!(c_csv[(m_a.index("jes_2").unwrap(), m_a.index("jes_2").unwrap())], 0.0);
+    assert_eq!(c_csv[(m_a.index("lumi").unwrap(), m_a.index("lumi").unwrap())], 0.0);
 
     let c_var = condition_covariance(&m_a, &cov, &["var{r|lumi}".into()]).unwrap();
-    assert_eq!(c_var[(m_a.index("r"), m_a.index("r"))], 0.0);
-    assert_eq!(c_var[(m_a.index("lumi"), m_a.index("lumi"))], 0.0);
-    assert!(c_var[(m_a.index("jes_1"), m_a.index("jes_1"))] > 0.0);
+    assert_eq!(c_var[(m_a.index("r").unwrap(), m_a.index("r").unwrap())], 0.0);
+    assert_eq!(c_var[(m_a.index("lumi").unwrap(), m_a.index("lumi").unwrap())], 0.0);
+    assert!(c_var[(m_a.index("jes_1").unwrap(), m_a.index("jes_1").unwrap())] > 0.0);
 
     // Unknown literal still fails cleanly
     assert!(condition_covariance(&m_a, &cov, &["no_such_nuis".into()]).is_err());
@@ -737,7 +737,7 @@ lnk    lnN   -     1.1051709180756477
 ";
     let mut m_bb = parse_model(card_bb);
     m_bb.bb = vec![true];
-    m_bb.rel_err = vec![0.0, 0.1];
+    m_bb.structure_mut().rel_err = vec![0.0, 0.1];
 
     let base_opts = PostFitShapesOptions {
         include_prefit: false,
@@ -808,11 +808,7 @@ fn ext43_11_multidim_impact_recomputes_from_deeper_global_minimum_with_warning()
 
     let res = multi_dim_fit(
         &m,
-        &MultiDimOptions {
-            algo: MultiDimAlgo::Impact("bkgsys".into()),
-            parameters: vec!["r".into()],
-            ..MultiDimOptions::default()
-        },
+        &MultiDimOptions::default().with_algo(MultiDimAlgo::Impact("bkgsys".into())).with_parameters(vec!["r".into()]),
         &quiet,
     )
     .expect("MultiDimFit Impact on double-well card");

@@ -375,12 +375,12 @@ fn phys05_bru_nuisances_preserve_br_sum_and_match_exact_yr4_shifts() {
 
     // Verify all 6 THU + 4 parametric BRU nuisances exist and are Gaussian-constrained
     for &(thu, _) in YR4_BRU_THU_GROUPS {
-        let idx = m.index(thu);
+        let idx = m.index(thu).unwrap();
         assert!(m.is_constrained(idx), "{thu} must have a Gaussian constraint");
         assert!(!m.constant.contains(&idx), "{thu} must float");
     }
     for &p in YR4_BRU_PARAM_NAMES {
-        let idx = m.index(p);
+        let idx = m.index(p).unwrap();
         assert!(m.is_constrained(idx), "{p} must have a Gaussian constraint");
         assert!(!m.constant.contains(&idx), "{p} must float");
     }
@@ -423,7 +423,7 @@ fn phys05_bru_nuisances_preserve_br_sum_and_match_exact_yr4_shifts() {
     for &(nuis_name, affected) in expected_shifts {
         for &sigma in &[-1.0, 1.0] {
             let mut p = p0.clone();
-            p[m.index(nuis_name)] = sigma;
+            p[m.index(nuis_name).unwrap()] = sigma;
 
             // Compute exact expected total width factor Gamma_H / Gamma_H^SM
             let mut gamma_tot_ratio = 0.0;
@@ -466,12 +466,12 @@ fn phys05_bru_nuisances_preserve_br_sum_and_match_exact_yr4_shifts() {
     }
 
     // Verify analytic gradients w.r.t. kappa_V, kappa_F, AND all 10 BRU nuisances at off-SM point
-    p0[m.index("kappa_V")] = 1.12;
-    p0[m.index("kappa_F")] = 0.91;
-    p0[m.index("HiggsDecayWidthTHU_hqq")] = 0.6;
-    p0[m.index("HiggsDecayWidthTHU_hgg")] = -0.4;
-    p0[m.index("param_alphaS")] = 0.35;
-    p0[m.index("param_mB")] = -0.25;
+    p0[m.index("kappa_V").unwrap()] = 1.12;
+    p0[m.index("kappa_F").unwrap()] = 0.91;
+    p0[m.index("HiggsDecayWidthTHU_hqq").unwrap()] = 0.6;
+    p0[m.index("HiggsDecayWidthTHU_hgg").unwrap()] = -0.4;
+    p0[m.index("param_alphaS").unwrap()] = 0.35;
+    p0[m.index("param_mB").unwrap()] = -0.25;
     assert_analytic_grad_matches_fd(&m, &p0, 1e-6, 1e-7);
 }
 
@@ -503,7 +503,7 @@ HiggsDecayWidthTHU_hgg param 0.0 1.0
     assert!(!m_auto.names.iter().any(|n| n == "param_mB"));
     // Shifting HiggsDecayWidth_mb by +1 sigma must visibly shift WH_hbb scale!
     let mut p = m_auto.initial.clone();
-    p[m_auto.index("HiggsDecayWidth_mb")] = 1.0;
+    p[m_auto.index("HiggsDecayWidth_mb").unwrap()] = 1.0;
     let s_bb = cell_scale_of(&m_auto, &p, "ch_bb", "WH_hbb");
     assert!(
         (s_bb - 1.0).abs() > 5e-3,
@@ -560,11 +560,11 @@ rate         40       100      30       100
     assert_eq!(summary.pois, vec!["kappa_V", "kappa_F", "MH"]);
     // At off-SM kappa_V != kappa_F, total width kappa_H2 depends smoothly on MH via YR4 BR splines!
     let mut p = m.initial.clone();
-    p[m.index("kappa_V")] = 1.25;
-    p[m.index("kappa_F")] = 0.80;
-    p[m.index("MH")] = 125.38;
+    p[m.index("kappa_V").unwrap()] = 1.25;
+    p[m.index("kappa_F").unwrap()] = 0.80;
+    p[m.index("MH").unwrap()] = 125.38;
     let (_, grad) = m.nll_and_grad(&p);
-    let d_mh = grad[m.index("MH")];
+    let d_mh = grad[m.index("MH").unwrap()];
     assert!(
         d_mh.abs() > 1e-4,
         "floating MH in cVcF must have non-zero dNLL/dMH when kappa_V != kappa_F, got {d_mh}"
@@ -602,7 +602,7 @@ fn phys27_floating_higgs_mass_standard_and_xsbr_scaling() {
     )
     .unwrap();
     assert_eq!(s_poi.pois, vec!["r", "MH"]);
-    assert_eq!(m_poi.bounds[m_poi.index("MH")], (122.0, 128.0));
+    assert_eq!(m_poi.bounds[m_poi.index("MH").unwrap()], (122.0, 128.0));
 
     let mut m_fix = model_from_card(CARD_HIGGS_MULTI);
     let s_fix = apply_physics_model(
@@ -614,7 +614,7 @@ fn phys27_floating_higgs_mass_standard_and_xsbr_scaling() {
     )
     .unwrap();
     assert_eq!(s_fix.pois, vec!["MH"]);
-    assert!(m_fix.constant.contains(&m_fix.index("r")));
+    assert!(m_fix.constant.contains(&m_fix.index("r").unwrap()));
     assert_close(
         cell_scale_of(&m_fix, &m_fix.initial, "c1", "ggH_hgg"),
         1.5,
@@ -656,8 +656,8 @@ rate         400      100      400      100
 
     // Off-reference point (r=1.18, MH=127.40): exact XS(MH)/XS(125.09) * BR(MH)/BR(125.09)
     let mut p = m.initial.clone();
-    p[m.index("r")] = 1.18;
-    p[m.index("MH")] = 127.40;
+    p[m.index("r").unwrap()] = 1.18;
+    p[m.index("MH").unwrap()] = 127.40;
     let exp_bb = 1.18
         * (sm_higgs_xs("ggH", "13TeV", 127.40).unwrap()
             / sm_higgs_xs("ggH", "13TeV", 125.09).unwrap())
@@ -672,8 +672,8 @@ rate         400      100      400      100
 
     // End-to-end Asimov fit recovers injected (r=1.18, MH=127.40) because H->bb drops & H->ZZ rises with MH!
     let fit_res = fit_asimov_at(&m, &p);
-    assert_close(fit_res.point[m.index("r")], 1.18, 1e-4, "recovered r");
-    assert_close(fit_res.point[m.index("MH")], 127.40, 1e-3, "recovered MH");
+    assert_close(fit_res.point[m.index("r").unwrap()], 1.18, 1e-4, "recovered r");
+    assert_close(fit_res.point[m.index("MH").unwrap()], 127.40, 1e-3, "recovered MH");
 }
 
 #[test]
@@ -690,9 +690,9 @@ fn phys27_floating_br_and_floating_xsbr_higgs() {
     .unwrap();
     assert_eq!(s_br.pois, vec!["r_hbb", "r_hgg", "r_hzz"]);
     let mut p_br = m_br.initial.clone();
-    p_br[m_br.index("r_hgg")] = 1.3;
-    p_br[m_br.index("r_hzz")] = 0.85;
-    p_br[m_br.index("r_hbb")] = 1.15;
+    p_br[m_br.index("r_hgg").unwrap()] = 1.3;
+    p_br[m_br.index("r_hzz").unwrap()] = 0.85;
+    p_br[m_br.index("r_hbb").unwrap()] = 1.15;
     assert_close(cell_scale_of(&m_br, &p_br, "c1", "ggH_hgg"), 1.3, 1e-12, "ggH_hgg");
     assert_close(cell_scale_of(&m_br, &p_br, "c1", "qqH_hgg"), 1.3, 1e-12, "qqH_hgg");
     assert_close(cell_scale_of(&m_br, &p_br, "c2", "ggH_hzz"), 0.85, 1e-12, "ggH_hzz");
@@ -701,9 +701,9 @@ fn phys27_floating_br_and_floating_xsbr_higgs() {
     assert_analytic_grad_matches_fd(&m_br, &p_br, 1e-6, 1e-7);
 
     let fit_br = fit_asimov_at(&m_br, &p_br);
-    assert_close(fit_br.point[m_br.index("r_hgg")], 1.3, 1e-4, "fit r_hgg");
-    assert_close(fit_br.point[m_br.index("r_hzz")], 0.85, 1e-4, "fit r_hzz");
-    assert_close(fit_br.point[m_br.index("r_hbb")], 1.15, 1e-4, "fit r_hbb");
+    assert_close(fit_br.point[m_br.index("r_hgg").unwrap()], 1.3, 1e-4, "fit r_hgg");
+    assert_close(fit_br.point[m_br.index("r_hzz").unwrap()], 0.85, 1e-4, "fit r_hzz");
+    assert_close(fit_br.point[m_br.index("r_hbb").unwrap()], 1.15, 1e-4, "fit r_hbb");
 
     // 2. floatingXSBRHiggs (merged VH default & splitVH=1)
     let card_xsbr = "\
@@ -726,17 +726,17 @@ rate         40       100      30       100      35       100      25       100
     assert_eq!(s_xsbr.pois, vec!["r_ggH_hgg", "r_qqH_hzz", "r_VH_hbb"]);
 
     let mut p_x = m_xsbr.initial.clone();
-    p_x[m_xsbr.index("r_ggH_hgg")] = 1.25;
-    p_x[m_xsbr.index("r_qqH_hzz")] = 0.75;
-    p_x[m_xsbr.index("r_VH_hbb")] = 1.40;
+    p_x[m_xsbr.index("r_ggH_hgg").unwrap()] = 1.25;
+    p_x[m_xsbr.index("r_qqH_hzz").unwrap()] = 0.75;
+    p_x[m_xsbr.index("r_VH_hbb").unwrap()] = 1.40;
     assert_close(cell_scale_of(&m_xsbr, &p_x, "c3", "WH_hbb"), 1.40, 1e-12, "WH -> r_VH_hbb");
     assert_close(cell_scale_of(&m_xsbr, &p_x, "c4", "ZH_hbb"), 1.40, 1e-12, "ZH -> r_VH_hbb");
     assert_analytic_grad_matches_fd(&m_xsbr, &p_x, 1e-6, 1e-7);
 
     let fit_x = fit_asimov_at(&m_xsbr, &p_x);
-    assert_close(fit_x.point[m_xsbr.index("r_ggH_hgg")], 1.25, 1e-4, "fit r_ggH_hgg");
-    assert_close(fit_x.point[m_xsbr.index("r_qqH_hzz")], 0.75, 1e-4, "fit r_qqH_hzz");
-    assert_close(fit_x.point[m_xsbr.index("r_VH_hbb")], 1.40, 1e-4, "fit r_VH_hbb");
+    assert_close(fit_x.point[m_xsbr.index("r_ggH_hgg").unwrap()], 1.25, 1e-4, "fit r_ggH_hgg");
+    assert_close(fit_x.point[m_xsbr.index("r_qqH_hzz").unwrap()], 0.75, 1e-4, "fit r_qqH_hzz");
+    assert_close(fit_x.point[m_xsbr.index("r_VH_hbb").unwrap()], 1.40, 1e-4, "fit r_VH_hbb");
 
     let mut m_split = model_from_card(card_xsbr);
     let s_split = apply_physics_model(
@@ -778,9 +778,9 @@ rate         40       100      30       100      50       100      25       100
     assert_close(cell_scale_of(&m_dr, &m_dr.initial, "v_zz", "qqH_hzz"), 1.0, 1e-12, "SM dr");
 
     let mut p_dr = m_dr.initial.clone();
-    p_dr[m_dr.index("rho")] = 1.35;
-    p_dr[m_dr.index("Rvf")] = 0.80;
-    p_dr[m_dr.index("rf_hgg")] = 1.20;
+    p_dr[m_dr.index("rho").unwrap()] = 1.35;
+    p_dr[m_dr.index("Rvf").unwrap()] = 0.80;
+    p_dr[m_dr.index("rf_hgg").unwrap()] = 1.20;
     assert_close(cell_scale_of(&m_dr, &p_dr, "f_gg", "ggH_hgg"), 1.20, 1e-12, "rf_hgg");
     assert_close(cell_scale_of(&m_dr, &p_dr, "v_gg", "qqH_hgg"), 0.80 * 1.20, 1e-12, "rv_hgg");
     assert_close(cell_scale_of(&m_dr, &p_dr, "f_zz", "ggH_hzz"), 1.35 * 1.20, 1e-12, "rf_hzz");
@@ -792,9 +792,9 @@ rate         40       100      30       100      50       100      25       100
     );
     assert_analytic_grad_matches_fd(&m_dr, &p_dr, 1e-6, 1e-7);
     let fit_dr = fit_asimov_at(&m_dr, &p_dr);
-    assert_close(fit_dr.point[m_dr.index("rho")], 1.35, 1e-4, "fit rho");
-    assert_close(fit_dr.point[m_dr.index("Rvf")], 0.80, 1e-4, "fit Rvf");
-    assert_close(fit_dr.point[m_dr.index("rf_hgg")], 1.20, 1e-4, "fit rf_hgg");
+    assert_close(fit_dr.point[m_dr.index("rho").unwrap()], 1.35, 1e-4, "fit rho");
+    assert_close(fit_dr.point[m_dr.index("Rvf").unwrap()], 0.80, 1e-4, "fit Rvf");
+    assert_close(fit_dr.point[m_dr.index("rf_hgg").unwrap()], 1.20, 1e-4, "fit rf_hgg");
 
     // 2. ratioBRSMHiggs
     let mut m_rb = model_from_card(card_2x2);
@@ -808,9 +808,9 @@ rate         40       100      30       100      50       100      25       100
     .unwrap();
     assert_eq!(s_rb.pois, vec!["r_hgg_hzz"]);
     let mut p_rb = m_rb.initial.clone();
-    p_rb[m_rb.index("r_hgg_hzz")] = 1.45;
-    p_rb[m_rb.index("r_VF")] = 0.90;
-    p_rb[m_rb.index("r_F_hzz")] = 1.10;
+    p_rb[m_rb.index("r_hgg_hzz").unwrap()] = 1.45;
+    p_rb[m_rb.index("r_VF").unwrap()] = 0.90;
+    p_rb[m_rb.index("r_F_hzz").unwrap()] = 1.10;
     assert_close(cell_scale_of(&m_rb, &p_rb, "f_zz", "ggH_hzz"), 1.10, 1e-12, "r_F_hzz");
     assert_close(cell_scale_of(&m_rb, &p_rb, "v_zz", "qqH_hzz"), 0.90 * 1.10, 1e-12, "r_V_hzz");
     assert_close(cell_scale_of(&m_rb, &p_rb, "f_gg", "ggH_hgg"), 1.10 * 1.45, 1e-12, "r_F_hgg");
@@ -822,7 +822,7 @@ rate         40       100      30       100      50       100      25       100
     );
     assert_analytic_grad_matches_fd(&m_rb, &p_rb, 1e-6, 1e-7);
     let fit_rb = fit_asimov_at(&m_rb, &p_rb);
-    assert_close(fit_rb.point[m_rb.index("r_hgg_hzz")], 1.45, 1e-4, "fit r_hgg_hzz");
+    assert_close(fit_rb.point[m_rb.index("r_hgg_hzz").unwrap()], 1.45, 1e-4, "fit r_hgg_hzz");
 
     // 3. rVFBRHiggs & thetaVFBRHiggs
     let mut m_rvf = model_from_card(card_2x2);
@@ -833,13 +833,13 @@ rate         40       100      30       100      50       100      25       100
     .unwrap();
     assert_eq!(s_rvf.pois, vec!["Rvf", "r_hgg", "r_hzz"]);
     let mut p_rvf = m_rvf.initial.clone();
-    p_rvf[m_rvf.index("Rvf")] = 1.25;
-    p_rvf[m_rvf.index("r_hgg")] = 0.90;
-    p_rvf[m_rvf.index("r_hzz")] = 1.15;
+    p_rvf[m_rvf.index("Rvf").unwrap()] = 1.25;
+    p_rvf[m_rvf.index("r_hgg").unwrap()] = 0.90;
+    p_rvf[m_rvf.index("r_hzz").unwrap()] = 1.15;
     assert_close(cell_scale_of(&m_rvf, &p_rvf, "v_gg", "qqH_hgg"), 1.25 * 0.90, 1e-12, "rv_hgg");
     assert_analytic_grad_matches_fd(&m_rvf, &p_rvf, 1e-6, 1e-7);
     let fit_rvf = fit_asimov_at(&m_rvf, &p_rvf);
-    assert_close(fit_rvf.point[m_rvf.index("Rvf")], 1.25, 1e-4, "fit Rvf");
+    assert_close(fit_rvf.point[m_rvf.index("Rvf").unwrap()], 1.25, 1e-4, "fit Rvf");
 
     let mut m_th = model_from_card(card_2x2);
     let s_th = apply_physics_model(
@@ -850,9 +850,9 @@ rate         40       100      30       100      50       100      25       100
     assert_eq!(s_th.pois, vec!["thetaVF", "r_hgg", "r_hzz"]);
     let mut p_th = m_th.initial.clone();
     let th = 0.62;
-    p_th[m_th.index("thetaVF")] = th;
-    p_th[m_th.index("r_hgg")] = 1.4;
-    p_th[m_th.index("r_hzz")] = 1.2;
+    p_th[m_th.index("thetaVF").unwrap()] = th;
+    p_th[m_th.index("r_hgg").unwrap()] = 1.4;
+    p_th[m_th.index("r_hzz").unwrap()] = 1.2;
     assert_close(cell_scale_of(&m_th, &p_th, "f_gg", "ggH_hgg"), th.cos() * 1.4, 1e-12, "rf_th");
     assert_close(cell_scale_of(&m_th, &p_th, "v_zz", "qqH_hzz"), th.sin() * 1.2, 1e-12, "rv_th");
     assert_analytic_grad_matches_fd(&m_th, &p_th, 1e-6, 1e-7);
@@ -906,15 +906,15 @@ rate         40       100      35       100      30       100      25       100 
 
     // Exact off-SM check matching Combine LHCHCGModels.py:664-720
     let mut p = m.initial.clone();
-    p[m.index("kappa_gZ")] = 1.15;
-    p[m.index("lambda_WZ")] = 0.92;
-    p[m.index("lambda_Zg")] = 1.08;
-    p[m.index("lambda_bZ")] = 0.88;
-    p[m.index("lambda_gamZ")] = 1.05;
-    p[m.index("lambda_tauZ")] = 0.95;
-    p[m.index("lambda_tg")] = 1.12;
-    p[m.index("HiggsDecayWidthTHU_hgg")] = 0.7;
-    p[m.index("HiggsDecayWidthTHU_hvv")] = -0.5;
+    p[m.index("kappa_gZ").unwrap()] = 1.15;
+    p[m.index("lambda_WZ").unwrap()] = 0.92;
+    p[m.index("lambda_Zg").unwrap()] = 1.08;
+    p[m.index("lambda_bZ").unwrap()] = 0.88;
+    p[m.index("lambda_gamZ").unwrap()] = 1.05;
+    p[m.index("lambda_tauZ").unwrap()] = 0.95;
+    p[m.index("lambda_tg").unwrap()] = 1.12;
+    p[m.index("HiggsDecayWidthTHU_hgg").unwrap()] = 0.7;
+    p[m.index("HiggsDecayWidthTHU_hvv").unwrap()] = -0.5;
 
     let u_hgg = (0.010 * 0.7_f64).exp();
     let u_hzz = (0.005 * -0.5_f64).exp();
@@ -952,13 +952,13 @@ rate         40       100      35       100      30       100      25       100 
     )
     .unwrap();
     let mut inj = m_nobru.initial.clone();
-    inj[m_nobru.index("kappa_gZ")] = 1.10;
-    inj[m_nobru.index("lambda_WZ")] = 0.90;
-    inj[m_nobru.index("lambda_Zg")] = 1.15;
-    inj[m_nobru.index("lambda_bZ")] = 0.85;
-    inj[m_nobru.index("lambda_gamZ")] = 1.20;
-    inj[m_nobru.index("lambda_tauZ")] = 0.95;
-    inj[m_nobru.index("lambda_tg")] = 1.05;
+    inj[m_nobru.index("kappa_gZ").unwrap()] = 1.10;
+    inj[m_nobru.index("lambda_WZ").unwrap()] = 0.90;
+    inj[m_nobru.index("lambda_Zg").unwrap()] = 1.15;
+    inj[m_nobru.index("lambda_bZ").unwrap()] = 0.85;
+    inj[m_nobru.index("lambda_gamZ").unwrap()] = 1.20;
+    inj[m_nobru.index("lambda_tauZ").unwrap()] = 0.95;
+    inj[m_nobru.index("lambda_tg").unwrap()] = 1.05;
     let res = fit_asimov_at(&m_nobru, &inj);
     for (name, target) in [
         ("kappa_gZ", 1.10),
@@ -969,7 +969,7 @@ rate         40       100      35       100      30       100      25       100 
         ("lambda_tauZ", 0.95),
         ("lambda_tg", 1.05),
     ] {
-        assert_close(res.point[m_nobru.index(name)], target, 1e-4, name);
+        assert_close(res.point[m_nobru.index(name).unwrap()], target, 1e-4, name);
     }
 }
 
@@ -999,12 +999,12 @@ rate         40       100      30       100      25       25       100      25  
         vec!["r_ggH", "r_qqH", "r_VH", "r_ttH", "r_bbH", "r_tH"]
     );
     let mut p0 = m0.initial.clone();
-    p0[m0.index("r_ggH")] = 1.10;
-    p0[m0.index("r_qqH")] = 0.90;
-    p0[m0.index("r_VH")] = 1.25;
-    p0[m0.index("r_ttH")] = 0.85;
-    p0[m0.index("r_bbH")] = 1.40;
-    p0[m0.index("r_tH")] = 1.30;
+    p0[m0.index("r_ggH").unwrap()] = 1.10;
+    p0[m0.index("r_qqH").unwrap()] = 0.90;
+    p0[m0.index("r_VH").unwrap()] = 1.25;
+    p0[m0.index("r_ttH").unwrap()] = 0.85;
+    p0[m0.index("r_bbH").unwrap()] = 1.40;
+    p0[m0.index("r_tH").unwrap()] = 1.30;
     assert_close(cell_scale_of(&m0, &p0, "b3", "WH_lep_hbb"), 1.25, 1e-12, "WH -> r_VH");
     assert_close(cell_scale_of(&m0, &p0, "b3", "ZH_lep_hbb"), 1.25, 1e-12, "ZH -> r_VH");
     assert_close(cell_scale_of(&m0, &p0, "b6", "tHq_hgg"), 1.30, 1e-12, "tHq -> r_tH");
@@ -1020,7 +1020,7 @@ rate         40       100      30       100      25       25       100      25  
         ("r_bbH", 1.40),
         ("r_tH", 1.30),
     ] {
-        assert_close(fit0.point[m0.index(name)], val, 1e-4, name);
+        assert_close(fit0.point[m0.index(name).unwrap()], val, 1e-4, name);
     }
 
     // 1b. Combine's official `STXSModels:stage0` (`StageZero(denominator="WW")`, REV-29)
@@ -1043,9 +1043,9 @@ rate         40       100      30       100      25       25       100      25  
         ]
     );
     let mut p0_comb = m0_comb.initial.clone();
-    p0_comb[m0_comb.index("mu_XS_ggH_x_BR_WW")] = 1.2;
-    p0_comb[m0_comb.index("mu_BR_gamgam_r_BR_WW")] = 0.9;
-    p0_comb[m0_comb.index("mu_BR_bb_r_BR_WW")] = 1.1;
+    p0_comb[m0_comb.index("mu_XS_ggH_x_BR_WW").unwrap()] = 1.2;
+    p0_comb[m0_comb.index("mu_BR_gamgam_r_BR_WW").unwrap()] = 0.9;
+    p0_comb[m0_comb.index("mu_BR_bb_r_BR_WW").unwrap()] = 1.1;
     assert_close(
         cell_scale_of(&m0_comb, &p0_comb, "b1", "ggH_hgg"),
         1.2 * 0.9,
@@ -1087,9 +1087,9 @@ rate         40       100      30       100      35       100
         ]
     );
     let mut pzz = mzz.initial.clone();
-    pzz[mzz.index("mu_XS_ggH_x_BR_ZZ")] = 1.20;
-    pzz[mzz.index("mu_BR_gamgam_r_BR_ZZ")] = 0.85;
-    pzz[mzz.index("mu_XS_qqH_x_BR_ZZ")] = 1.35;
+    pzz[mzz.index("mu_XS_ggH_x_BR_ZZ").unwrap()] = 1.20;
+    pzz[mzz.index("mu_BR_gamgam_r_BR_ZZ").unwrap()] = 0.85;
+    pzz[mzz.index("mu_XS_qqH_x_BR_ZZ").unwrap()] = 1.35;
     assert_close(
         cell_scale_of(&mzz, &pzz, "c2", "ggH_hgg"),
         1.20 * 0.85,
@@ -1131,11 +1131,11 @@ rate         30                           10                        5           
     );
 
     let mut p12 = m12.initial.clone();
-    p12[m12.index("r_ggH_0J_PTH_0_10")] = 1.15;
-    p12[m12.index("r_qqH_GE2J_MJJ_350_700_PTH_0_200_PTHJJ_0_25")] = 0.80;
-    p12[m12.index("r_WH_lep_PTV_GT250")] = 1.35;
-    p12[m12.index("r_ttH_PTH_0_60")] = 0.90;
-    p12[m12.index("r_ggH_highPT")] = 1.25;
+    p12[m12.index("r_ggH_0J_PTH_0_10").unwrap()] = 1.15;
+    p12[m12.index("r_qqH_GE2J_MJJ_350_700_PTH_0_200_PTHJJ_0_25").unwrap()] = 0.80;
+    p12[m12.index("r_WH_lep_PTV_GT250").unwrap()] = 1.35;
+    p12[m12.index("r_ttH_PTH_0_60").unwrap()] = 0.90;
+    p12[m12.index("r_ggH_highPT").unwrap()] = 1.25;
 
     // Cross-decay sharing + fine rollup + fwdH kept at 1.0
     assert_close(cell_scale_of(&m12, &p12, "cat1", "ggH_0J_PTH_0_10_hgg"), 1.15, 1e-12, "ggH_0J hgg");
@@ -1148,9 +1148,9 @@ rate         30                           10                        5           
     assert_analytic_grad_matches_fd(&m12, &p12, 1e-6, 1e-7);
 
     let fit12 = fit_asimov_at(&m12, &p12);
-    assert_close(fit12.point[m12.index("r_ggH_0J_PTH_0_10")], 1.15, 1e-4, "fit ggH_0J");
-    assert_close(fit12.point[m12.index("r_WH_lep_PTV_GT250")], 1.35, 1e-4, "fit WH_GT250");
-    assert_close(fit12.point[m12.index("r_ggH_highPT")], 1.25, 1e-4, "fit ggH_highPT");
+    assert_close(fit12.point[m12.index("r_ggH_0J_PTH_0_10").unwrap()], 1.15, 1e-4, "fit ggH_0J");
+    assert_close(fit12.point[m12.index("r_WH_lep_PTV_GT250").unwrap()], 1.35, 1e-4, "fit WH_GT250");
+    assert_close(fit12.point[m12.index("r_ggH_highPT").unwrap()], 1.25, 1e-4, "fit ggH_highPT");
 
     // Stage-1.2 fine mode separates fine sub-bins
     let mut m_fine = model_from_card(card_s12);
@@ -1205,10 +1205,10 @@ lumi   lnN   1.02    -       1.02    -       1.02     1.02     1.02     -       
     let rf = 1.15;
     let rv = 0.88;
     let kbkg = 1.12;
-    p[m.index("CMS_zz4l_GGsm")] = ggsm;
-    p[m.index("RF")] = rf;
-    p[m.index("RV")] = rv;
-    p[m.index("CMS_widthH_kbkg")] = kbkg;
+    p[m.index("CMS_zz4l_GGsm").unwrap()] = ggsm;
+    p[m.index("RF").unwrap()] = rf;
+    p[m.index("RV").unwrap()] = rv;
+    p[m.index("CMS_widthH_kbkg").unwrap()] = kbkg;
 
     let s_ggh = 20.0;
     let b_ggh = 100.0;
@@ -1225,14 +1225,14 @@ lumi   lnN   1.02    -       1.02    -       1.02     1.02     1.02     -       
     assert_close(bin_y[3], expected_off_vbf, 1e-10, "off_vbf S+I+B exact reconstruction");
 
     // Analytic gradient matches central FD (< 1e-7)
-    p[m.index("CMS_widthH_kbkg")] = 1.0; // restore fixed kbkg
+    p[m.index("CMS_widthH_kbkg").unwrap()] = 1.0; // restore fixed kbkg
     assert_analytic_grad_matches_fd(&m, &p, 1e-6, 1e-7);
 
     // End-to-end Asimov fit recovers injected Gamma_H / Gamma_SM = 2.6, RF = 1.15, RV = 0.88!
     let fit_hw = fit_asimov_at(&m, &p);
-    assert_close(fit_hw.point[m.index("CMS_zz4l_GGsm")], 2.6, 1e-4, "fit GGsm");
-    assert_close(fit_hw.point[m.index("RF")], 1.15, 1e-4, "fit RF");
-    assert_close(fit_hw.point[m.index("RV")], 0.88, 1e-4, "fit RV");
+    assert_close(fit_hw.point[m.index("CMS_zz4l_GGsm").unwrap()], 2.6, 1e-4, "fit GGsm");
+    assert_close(fit_hw.point[m.index("RF").unwrap()], 1.15, 1e-4, "fit RF");
+    assert_close(fit_hw.point[m.index("RV").unwrap()], 0.88, 1e-4, "fit RV");
 
     // 2. Test RVRFfixed, ACfai1 + forbidPMF, and direct S/I/B mode
     let mut m_ac = model_from_card(card_hw);
@@ -1245,9 +1245,9 @@ lumi   lnN   1.02    -       1.02    -       1.02     1.02     1.02     -       
     )
     .unwrap();
     assert_eq!(s_ac.pois, vec!["CMS_zz4l_GGsm", "CMS_zz4l_fai1"]);
-    assert_eq!(m_ac.bounds[m_ac.index("CMS_zz4l_fai1")], (0.0, 1.0));
-    assert!(m_ac.constant.contains(&m_ac.index("RV")));
-    assert!(m_ac.constant.contains(&m_ac.index("RF")));
+    assert_eq!(m_ac.bounds[m_ac.index("CMS_zz4l_fai1").unwrap()], (0.0, 1.0));
+    assert!(m_ac.constant.contains(&m_ac.index("RV").unwrap()));
+    assert!(m_ac.constant.contains(&m_ac.index("RF").unwrap()));
 
     // Direct S/I/B card (`ggH_s`, `ggH_i`, `ggH_b`)
     let card_sib = "\
@@ -1268,8 +1268,8 @@ rate         40      100     20       -15      100      85
     )
     .unwrap();
     let mut p_sib = m_sib.initial.clone();
-    p_sib[m_sib.index("CMS_zz4l_GGsm")] = 3.0;
-    p_sib[m_sib.index("R")] = 1.2;
+    p_sib[m_sib.index("CMS_zz4l_GGsm").unwrap()] = 3.0;
+    p_sib[m_sib.index("R").unwrap()] = 1.2;
     assert_close(cell_scale_of(&m_sib, &p_sib, "off_ggh", "ggH_s"), 3.6, 1e-12, "direct S");
     assert_close(
         cell_scale_of(&m_sib, &p_sib, "off_ggh", "ggH_i"),
@@ -1291,7 +1291,7 @@ rate         40      100     20       -15      100      85
     )
     .unwrap();
     assert_eq!(s_fhw.pois, vec!["r", "MH", "HiggsDecayWidth"]);
-    assert_eq!(m_fhw.bounds[m_fhw.index("HiggsDecayWidth")], (0.001, 100.0));
+    assert_eq!(m_fhw.bounds[m_fhw.index("HiggsDecayWidth").unwrap()], (0.001, 100.0));
 }
 
 #[test]
@@ -1353,7 +1353,7 @@ rate         100      100      80       100      70       100      60       100 
     }
 
     let mut p = m.initial.clone();
-    p[m.index("kappa_lambda")] = kl;
+    p[m.index("kappa_lambda").unwrap()] = kl;
     let expected_cases = [
         ("c1", "ggH_hgg", 0.66e-2, 1.049, 0.49e-2),
         ("c2", "qqH_hzz", 0.64e-2, 0.932, 0.83e-2),
@@ -1373,16 +1373,16 @@ rate         100      100      80       100      70       100      60       100 
     }
 
     // 3. Analytic gradient vs central FD at general off-SM (kappa_V, kappa_F, kappa_lambda)
-    p[m.index("kappa_V")] = 1.08;
-    p[m.index("kappa_F")] = 0.94;
-    p[m.index("kappa_lambda")] = 3.2;
+    p[m.index("kappa_V").unwrap()] = 1.08;
+    p[m.index("kappa_F").unwrap()] = 0.94;
+    p[m.index("kappa_lambda").unwrap()] = 3.2;
     assert_analytic_grad_matches_fd(&m, &p, 1e-6, 1e-7);
 
     // 4. End-to-end Asimov MLE fit recovers injected (kappa_V, kappa_F, kappa_lambda)!
     let fit_tri = fit_asimov_at(&m, &p);
-    assert_close(fit_tri.point[m.index("kappa_V")], 1.08, 1e-4, "fit kappa_V");
-    assert_close(fit_tri.point[m.index("kappa_F")], 0.94, 1e-4, "fit kappa_F");
-    assert_close(fit_tri.point[m.index("kappa_lambda")], 3.2, 1e-3, "fit kappa_lambda");
+    assert_close(fit_tri.point[m.index("kappa_V").unwrap()], 1.08, 1e-4, "fit kappa_V");
+    assert_close(fit_tri.point[m.index("kappa_F").unwrap()], 0.94, 1e-4, "fit kappa_F");
+    assert_close(fit_tri.point[m.index("kappa_lambda").unwrap()], 3.2, 1e-3, "fit kappa_lambda");
 }
 
 #[test]
@@ -1511,11 +1511,11 @@ rate         {r_g1_0:.12} {r_g1_1:.12} {r_g1_2:.12} 100.0  {r_g2_0:.12} {r_g2_1:
     // Arbitrary off-SM point: exact reconstruction of quadratic ggF + VBF yields to < 1e-10!
     let mut p = m.initial.clone();
     let (r_val, kl_val, kt_val, c2v_val, cv_val) = (1.35, -1.7, 1.15, 1.65, 0.92);
-    p[m.index("r")] = r_val;
-    p[m.index("kl")] = kl_val;
-    p[m.index("kt")] = kt_val;
-    p[m.index("C2V")] = c2v_val;
-    p[m.index("CV")] = cv_val;
+    p[m.index("r").unwrap()] = r_val;
+    p[m.index("kl").unwrap()] = kl_val;
+    p[m.index("kt").unwrap()] = kt_val;
+    p[m.index("C2V").unwrap()] = c2v_val;
+    p[m.index("CV").unwrap()] = cv_val;
     let (y_off, _) = m.expected(&p);
     assert_close(y_off[0], r_val * ggf_yield(kl_val, kt_val) + 100.0, 1e-10, "off-SM gg1");
     assert_close(y_off[1], r_val * ggf_y2(kl_val, kt_val) + 100.0, 1e-10, "off-SM gg2");
@@ -1551,15 +1551,15 @@ rate         {r_g1_0:.12} {r_g1_1:.12} {r_g1_2:.12} 100.0  {r_g2_0:.12} {r_g2_1:
     .unwrap();
     assert_eq!(s_fit.pois, vec!["kl", "kt", "C2V", "CV"]);
     let mut inj = m_fit.initial.clone();
-    inj[m_fit.index("kl")] = 2.1;
-    inj[m_fit.index("kt")] = 1.12;
-    inj[m_fit.index("C2V")] = 1.45;
-    inj[m_fit.index("CV")] = 0.90;
+    inj[m_fit.index("kl").unwrap()] = 2.1;
+    inj[m_fit.index("kt").unwrap()] = 1.12;
+    inj[m_fit.index("C2V").unwrap()] = 1.45;
+    inj[m_fit.index("CV").unwrap()] = 0.90;
     let fit_hh = fit_asimov_at(&m_fit, &inj);
-    assert_close(fit_hh.point[m_fit.index("kl")], 2.1, 1e-3, "fit kl");
-    assert_close(fit_hh.point[m_fit.index("kt")], 1.12, 1e-3, "fit kt");
-    assert_close(fit_hh.point[m_fit.index("C2V")], 1.45, 1e-3, "fit C2V");
-    assert_close(fit_hh.point[m_fit.index("CV")], 0.90, 1e-3, "fit CV");
+    assert_close(fit_hh.point[m_fit.index("kl").unwrap()], 2.1, 1e-3, "fit kl");
+    assert_close(fit_hh.point[m_fit.index("kt").unwrap()], 1.12, 1e-3, "fit kt");
+    assert_close(fit_hh.point[m_fit.index("C2V").unwrap()], 1.45, 1e-3, "fit C2V");
+    assert_close(fit_hh.point[m_fit.index("CV").unwrap()], 0.90, 1e-3, "fit CV");
 
     // 3. Overcomplete 4-sample ggF (`HHModelPinv`: kl = 0, 1, 2.45, 5) reproduces exact quadratic!
     let card_pinv = format!(
@@ -1587,8 +1587,8 @@ rate         {:.12} {:.12} {:.12} {:.12} 100.0
     .unwrap();
     assert_eq!(s_pinv.pois, vec!["r", "kl", "kt"]);
     let mut pp = m_pinv.initial.clone();
-    pp[m_pinv.index("kl")] = 3.7;
-    pp[m_pinv.index("kt")] = 0.85;
+    pp[m_pinv.index("kl").unwrap()] = 3.7;
+    pp[m_pinv.index("kt").unwrap()] = 0.85;
     let (yp, _) = m_pinv.expected(&pp);
     assert_close(yp[0], ggf_yield(3.7, 0.85) + 100.0, 1e-10, "HHModelPinv 4-sample exact");
     assert_analytic_grad_matches_fd(&m_pinv, &pp, 1e-6, 1e-7);
@@ -1608,8 +1608,8 @@ rate         70        18        -52       100
     let mut m_diag = model_from_card(card_diag);
     apply_physics_model(&mut m_diag, &PhysicsModelSpec::new("HHModel", vec![])).unwrap();
     let mut pd = m_diag.initial.clone();
-    pd[m_diag.index("kl")] = 2.5;
-    pd[m_diag.index("kt")] = 1.2;
+    pd[m_diag.index("kl").unwrap()] = 2.5;
+    pd[m_diag.index("kt").unwrap()] = 1.2;
     let (yd, _) = m_diag.expected(&pd);
     assert_close(yd[0], ggf_yield(2.5, 1.2) + 100.0, 1e-10, "HHModel diagram basis");
 
