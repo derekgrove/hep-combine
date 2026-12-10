@@ -30,12 +30,13 @@
 //!   stat-only discrete floating ([`DiscreteModel::freeze_constrained_nuisances_keeping_discrete`]),
 //!   index locking ([`DiscreteModel::lock_index`]), and single-command [`run_bias_study`].
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
+use nalgebra::DMatrix;
 use rayon::prelude::*;
 use serde_json::{json, Map, Value};
 
-use crate::fit::{FitResult, Rng};
+use crate::fit::{hessian_fg, FitResult, Rng};
 use crate::likelihood::{asymptotic_limits_generic, significance_generic, DiscreteLikelihood};
 use crate::multidim::{DELTA_NLL_1SIGMA, DELTA_NLL_95_1D};
 use crate::parametric::{
@@ -1111,6 +1112,728 @@ impl DiscreteFitResult {
     pub fn bma_free_energy(&self) -> f64 {
         aic_model_avg_free_energy(&self.per_combo_nll)
     }
+
+    /// Explicitly labelled alias for [`Self::bma_free_energy`], identifying it as AIC / penalized
+    /// profile-NLL averaging (without Laplace Hessian-determinant Occam factor, `PAR-08`).
+    pub fn aic_free_energy(&self) -> f64 {
+        self.bma_free_energy()
+    }
+
+    /// Explicitly labelled alias for [`Self::bma_weights`], identifying them as AIC / penalized
+    /// profile-NLL weights (`PAR-08`).
+    pub fn aic_weights(&self) -> &[(Vec<usize>, f64)] {
+        &self.bma_weights
+    }
+
+    /// Model-averaging method used to populate [`Self::bma_weights`] (always
+    /// [`ModelAveragingMethod::Aic`]; call [`model_average_discrete`] with
+    /// [`ModelAveragingMethod::LaplaceEvidence`] for true Hessian-determinant Bayesian evidence).
+    pub fn model_averaging_method(&self) -> ModelAveragingMethod {
+        ModelAveragingMethod::Aic
+    }
+}
+
+/// Model-averaging weighting scheme for discrete background families (`PAR-07`, `PAR-08`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelAveragingMethod {
+    /// Akaike / penalized profile-NLL weights $w_m \propto \exp(-\mathrm{NLL}_{\mathrm{pen}, m})$
+    /// (does NOT include a Hessian-determinant or prior-volume Occam factor; honestly labelled per `PAR-08`).
+    Aic,
+    /// Full Laplace marginal-likelihood evidence approximation:
+    /// $\ln Z_m = -\mathrm{NLL}_m(\hat{\theta}_m) + \frac{d_m}{2}\ln(2\pi) - \frac{1}{2}\ln\det H_m(\hat{\theta}_m) + \ln \pi_m(\hat{\theta}_m)$
+    /// using the exact local Hessian determinant and explicitly specified prior $\pi_m$ (`PAR-07`).
+    LaplaceEvidence,
+}
+
+impl ModelAveragingMethod {
+    /// Canonical lowercase identifier for logs and JSON output.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Aic => "aic",
+            Self::LaplaceEvidence => "laplace_evidence",
+        }
+    }
+}
+
+/// Explicit per-parameter prior density $\pi(\theta)$ used in [`ModelAveragingMethod::LaplaceEvidence`]
+/// (`PAR-07`: priors are always explicit and never hidden).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParameterPrior {
+    /// Uniform prior over the closed finite box `[lo, hi]`, with constant density
+    /// $\pi(\theta) = 1 / (\mathrm{hi} - \mathrm{lo})$ and $\ln \pi(\theta) = -\ln(\mathrm{hi} - \mathrm{lo})$.
+    UniformBox { lo: f64, hi: f64 },
+    /// Normalized Gaussian prior $\mathcal{N}(\mathrm{mean}, \sigma^2)$ with
+    /// $\ln \pi(\theta) = -\tfrac{1}{2}\ln(2\pi\sigma^2) - \tfrac{(\theta - \mathrm{mean})^2}{2\sigma^2}$.
+    Gaussian { mean: f64, sigma: f64 },
+}
+
+impl ParameterPrior {
+    /// Evaluate $\ln \pi(\theta)$ and return a human-readable prior label.
+    fn eval_log_density(&self, val: f64, name: &str) -> Result<(f64, String), String> {
+        match *self {
+            ParameterPrior::UniformBox { lo, hi } => {
+                if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+                    return Err(format!(
+                        "LaplacePriorSpec: UniformBox for '{name}' requires finite lo < hi, got [{lo}, {hi}]"
+                    ));
+                }
+                let span = hi - lo;
+                let tol = 1e-9 * span.max(1.0);
+                let log_p = if val < lo - tol || val > hi + tol {
+                    f64::NEG_INFINITY
+                } else {
+                    -span.ln()
+                };
+                Ok((log_p, format!("Uniform([{lo:.6}, {hi:.6}])")))
+            }
+            ParameterPrior::Gaussian { mean, sigma } => {
+                if !mean.is_finite() || !sigma.is_finite() || sigma <= 0.0 {
+                    return Err(format!(
+                        "LaplacePriorSpec: Gaussian prior for '{name}' requires finite mean and sigma > 0, got mean={mean}, sigma={sigma}"
+                    ));
+                }
+                let z = (val - mean) / sigma;
+                let log_p =
+                    -0.5 * (2.0 * std::f64::consts::PI).ln() - sigma.ln() - 0.5 * z * z;
+                Ok((log_p, format!("Normal({mean:.6}, {sigma:.6}^2)")))
+            }
+        }
+    }
+}
+
+/// Explicit prior specification for [`ModelAveragingMethod::LaplaceEvidence`] (`PAR-07`).
+///
+/// By default (`default_box_uniform = true`), every free parameter without an explicit override in
+/// `param_priors` receives a uniform prior over its declared finite box `[lo, hi]` from
+/// `DiscreteModel::base.bounds` ($\ln\pi = -\sum_j \ln(\mathrm{hi}_j - \mathrm{lo}_j)$). Any free
+/// parameter with an unbounded limit (`±inf`) and no override in `param_priors` returns an explicit
+/// error rather than silently assuming an improper/hidden prior.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LaplacePriorSpec {
+    /// When `true` (default), free parameters not present in `param_priors` use a uniform prior
+    /// over their finite box `[lo, hi]` declared on the model.
+    pub default_box_uniform: bool,
+    /// Optional explicit per-parameter prior overrides keyed by parameter name.
+    pub param_priors: HashMap<String, ParameterPrior>,
+    /// Optional explicit prior probabilities $P(M_m)$ over discrete combinations (`None` = uniform
+    /// prior $P(M_m) = 1 / M$ across all active combinations).
+    pub model_prior_weights: Option<Vec<(Vec<usize>, f64)>>,
+    /// When `true` (default), integrates over ALL free active parameters of candidate $m$ (shared
+    /// + candidate-exclusive); when `false`, integrates only over candidate-exclusive `own_params`.
+    pub include_shared_params: bool,
+}
+
+impl Default for LaplacePriorSpec {
+    fn default() -> Self {
+        Self {
+            default_box_uniform: true,
+            param_priors: HashMap::new(),
+            model_prior_weights: None,
+            include_shared_params: true,
+        }
+    }
+}
+
+impl LaplacePriorSpec {
+    /// Attach an explicit prior for parameter `name`.
+    pub fn with_param_prior(mut self, name: impl Into<String>, prior: ParameterPrior) -> Self {
+        self.param_priors.insert(name.into(), prior);
+        self
+    }
+
+    /// Set explicit prior probabilities over discrete combinations.
+    pub fn with_model_priors(mut self, weights: Vec<(Vec<usize>, f64)>) -> Self {
+        self.model_prior_weights = Some(weights);
+        self
+    }
+
+    /// Control whether shared free parameters are included in the Laplace marginal integral.
+    pub fn with_include_shared_params(mut self, include: bool) -> Self {
+        self.include_shared_params = include;
+        self
+    }
+}
+
+/// Per-combination marginal-likelihood evidence and posterior weight record produced by
+/// [`model_average_discrete`].
+#[derive(Debug, Clone)]
+pub struct CandidateEvidence {
+    /// Active discrete combination indices.
+    pub combo: Vec<usize>,
+    /// Candidate PDF names per slot.
+    pub labels: Vec<String>,
+    /// Unpenalized best-fit NLL $\mathrm{NLL}_m(\hat{\theta}_m)$.
+    pub raw_nll: f64,
+    /// Discrete profiling AIC penalty $\sum_s c_s N_{\text{param}, s, k_s}$.
+    pub penalty: f64,
+    /// Penalized NLL `raw_nll + penalty`.
+    pub penalized_nll: f64,
+    /// Dimension $d_m$ of the integrated free parameter space for candidate $m$.
+    pub n_free_params: usize,
+    /// $\ln\det H_m(\hat{\theta}_m)$ from Cholesky / symmetric eigendecomposition (`NaN` if not PD).
+    pub log_det_hessian: f64,
+    /// Explicit parameter prior log-density $\ln \pi_m(\hat{\theta}_m)$.
+    pub log_prior: f64,
+    /// Explicit discrete model prior $\ln P(M_m)$.
+    pub log_model_prior: f64,
+    /// Laplace log-evidence:
+    /// $\ln Z_m = -\mathrm{NLL}_m(\hat{\theta}_m) + \frac{d_m}{2}\ln(2\pi) - \frac{1}{2}\ln\det H_m(\hat{\theta}_m) + \ln \pi_m(\hat{\theta}_m)$.
+    pub log_evidence: f64,
+    /// Unnormalized log posterior $\ln Z_m + \ln P(M_m)$.
+    pub log_posterior_unnorm: f64,
+    /// Normalized Laplace posterior model probability $w_m^{\mathrm{Laplace}}$.
+    pub weight_laplace: f64,
+    /// Normalized AIC / penalized profile-NLL weight $w_m^{\mathrm{AIC}}$ for comparison.
+    pub weight_aic: f64,
+    /// Primary POI MLE $\hat{\mu}_m$ under candidate $m$.
+    pub poi_estimate: f64,
+    /// Within-model primary POI variance $\sigma_{\hat{\mu}, m}^2$ under candidate $m$.
+    pub poi_variance: f64,
+    /// `true` iff $H_m(\hat{\theta}_m)$ was strictly positive definite.
+    pub hessian_positive_definite: bool,
+    /// Whether candidate $m$'s continuous fit converged.
+    pub converged: bool,
+    /// Explicit per-parameter prior descriptions `(param_name, prior_spec)` (`PAR-07`).
+    pub prior_terms: Vec<(String, String)>,
+}
+
+/// Complete model-averaging output from [`model_average_discrete`] (`PAR-07`, `PAR-08`), including
+/// normalized posterior probabilities, combined BMA POI estimate, and Law-of-Total-Variance
+/// decomposition (`within + between`).
+#[derive(Debug, Clone)]
+pub struct ModelAveragingResult {
+    /// Weighting method selected (`Aic` or `LaplaceEvidence`).
+    pub method: ModelAveragingMethod,
+    /// Primary POI name averaged across candidates.
+    pub poi_name: String,
+    /// Always `true` (`model_average_discrete` evaluates all active combinations exhaustively).
+    pub is_exact: bool,
+    /// Per-combination evidence and fit summaries in deterministic lexicographic order.
+    pub candidates: Vec<CandidateEvidence>,
+    /// Normalized model probabilities `(combo, weight)` for the selected `method`.
+    pub weights: Vec<(Vec<usize>, f64)>,
+    /// Explicitly labelled AIC / penalized profile-NLL weights `(combo, weight)`.
+    pub aic_weights: Vec<(Vec<usize>, f64)>,
+    /// Laplace marginal-likelihood posterior weights `(combo, weight)` (populated for
+    /// `LaplaceEvidence`; empty when `method == ModelAveragingMethod::Aic`).
+    pub laplace_weights: Vec<(Vec<usize>, f64)>,
+    /// Log total marginal evidence $\ln \sum_m P(M_m) Z_m$ (or `-aic_free_energy` for `Aic`).
+    pub log_total_evidence: f64,
+    /// Effective free energy `-log_total_evidence`.
+    pub free_energy: f64,
+    /// Combined model-averaged POI estimate $\bar{\mu} = \sum_m w_m \hat{\mu}_m$.
+    pub bma_poi_estimate: f64,
+    /// Within-model variance $V_{\mathrm{within}} = \sum_m w_m \sigma_{\hat{\mu}, m}^2$.
+    pub bma_within_variance: f64,
+    /// Between-model variance $V_{\mathrm{between}} = \sum_m w_m (\hat{\mu}_m - \bar{\mu})^2$.
+    pub bma_between_variance: f64,
+    /// Total BMA variance $V_{\mathrm{total}} = V_{\mathrm{within}} + V_{\mathrm{between}}$.
+    pub bma_total_variance: f64,
+    /// Total BMA POI uncertainty $\sqrt{V_{\mathrm{total}}}$.
+    pub bma_poi_err: f64,
+    /// Diagnostic warnings (e.g., non-PD Hessians excluded from Laplace evidence).
+    pub warnings: Vec<String>,
+}
+
+impl ModelAveragingResult {
+    /// Serialize this model-averaging result to RFC 8259 compliant JSON [`Value`].
+    pub fn to_json(&self) -> Value {
+        let opt_num = |v: f64| -> Value {
+            if v.is_finite() {
+                json!(v)
+            } else {
+                Value::Null
+            }
+        };
+        let cands: Vec<Value> = self
+            .candidates
+            .iter()
+            .map(|c| {
+                let priors: Map<String, Value> = c
+                    .prior_terms
+                    .iter()
+                    .map(|(k, v)| (k.clone(), json!(v)))
+                    .collect();
+                json!({
+                    "combo": c.combo,
+                    "labels": c.labels,
+                    "raw_nll": opt_num(c.raw_nll),
+                    "penalty": opt_num(c.penalty),
+                    "penalized_nll": opt_num(c.penalized_nll),
+                    "n_free_params": c.n_free_params,
+                    "log_det_hessian": opt_num(c.log_det_hessian),
+                    "log_prior": opt_num(c.log_prior),
+                    "log_model_prior": opt_num(c.log_model_prior),
+                    "log_evidence": opt_num(c.log_evidence),
+                    "weight_laplace": opt_num(c.weight_laplace),
+                    "weight_aic": opt_num(c.weight_aic),
+                    "poi_estimate": opt_num(c.poi_estimate),
+                    "poi_variance": opt_num(c.poi_variance),
+                    "hessian_positive_definite": c.hessian_positive_definite,
+                    "converged": c.converged,
+                    "priors": Value::Object(priors),
+                })
+            })
+            .collect();
+        json!({
+            "method": self.method.as_str(),
+            "poi_name": self.poi_name,
+            "is_exact": self.is_exact,
+            "log_total_evidence": opt_num(self.log_total_evidence),
+            "free_energy": opt_num(self.free_energy),
+            "bma_poi_estimate": opt_num(self.bma_poi_estimate),
+            "bma_within_variance": opt_num(self.bma_within_variance),
+            "bma_between_variance": opt_num(self.bma_between_variance),
+            "bma_total_variance": opt_num(self.bma_total_variance),
+            "bma_poi_err": opt_num(self.bma_poi_err),
+            "warnings": self.warnings,
+            "candidates": cands,
+        })
+    }
+}
+
+/// Compute exact $\ln\det H$ for a symmetric matrix `h` using Cholesky factorization (exact and
+/// overflow-free for SPD matrices), falling back to symmetric eigendecomposition only to check
+/// positive definiteness without clamping non-positive eigenvalues.
+fn symmetric_log_det_pd(h: &DMatrix<f64>) -> (bool, f64) {
+    let d = h.nrows();
+    if d == 0 {
+        return (true, 0.0);
+    }
+    if h.ncols() != d || !h.iter().all(|v| v.is_finite()) {
+        return (false, f64::NAN);
+    }
+    let sym = (h + h.transpose()) * 0.5;
+    if let Some(chol) = sym.clone().cholesky() {
+        let l = chol.l();
+        let mut log_det = 0.0_f64;
+        for i in 0..d {
+            let diag = l[(i, i)];
+            if !diag.is_finite() || diag <= 0.0 {
+                return (false, f64::NAN);
+            }
+            log_det += 2.0 * diag.ln();
+        }
+        if log_det.is_finite() {
+            return (true, log_det);
+        }
+    }
+    let eig = sym.symmetric_eigen();
+    let mut log_det = 0.0_f64;
+    for &lam in eig.eigenvalues.iter() {
+        if !lam.is_finite() || lam <= 0.0 {
+            return (false, f64::NAN);
+        }
+        log_det += lam.ln();
+    }
+    if log_det.is_finite() {
+        (true, log_det)
+    } else {
+        (false, f64::NAN)
+    }
+}
+
+/// Perform exact discrete model averaging over all active combinations of `model` using either
+/// explicitly labelled AIC weights ([`ModelAveragingMethod::Aic`]) or the full Laplace
+/// Hessian-determinant marginal-likelihood evidence approximation
+/// ([`ModelAveragingMethod::LaplaceEvidence`], `PAR-07`, `PAR-08`).
+pub fn model_average_discrete(
+    model: &DiscreteModel,
+    fixed: &[(String, f64)],
+    method: ModelAveragingMethod,
+    prior_spec: &LaplacePriorSpec,
+    fit_opts: &ParametricFitOptions,
+    log: &dyn Fn(&str),
+) -> Result<ModelAveragingResult, String> {
+    model.validate()?;
+    for (name, val) in fixed {
+        if model.base.index(name).is_none() {
+            return Err(format!(
+                "model_average_discrete: unknown fixed parameter '{name}'"
+            ));
+        }
+        if !val.is_finite() {
+            return Err(format!(
+                "model_average_discrete: fixed parameter '{name}' has non-finite value {val}"
+            ));
+        }
+    }
+
+    let poi_idx = model.base.primary_poi()?;
+    let poi_name = model.base.names[poi_idx].clone();
+    let poi_fixed_val = fixed
+        .iter()
+        .find(|(n, _)| n == &poi_name)
+        .map(|(_, v)| *v);
+
+    let combos: Vec<Vec<usize>> = if model.slots.is_empty() {
+        vec![Vec::new()]
+    } else {
+        model.enumerate_combinations()
+    };
+    let n_models = combos.len();
+    if n_models == 0 {
+        return Err("model_average_discrete: no active discrete combinations".into());
+    }
+
+    // Resolve explicit discrete model priors P(M_m) (uniform 1/M unless explicitly specified).
+    let model_priors: Vec<f64> = if let Some(ref custom) = prior_spec.model_prior_weights {
+        let mut raw = Vec::with_capacity(n_models);
+        for c in &combos {
+            let w = custom
+                .iter()
+                .find(|(k, _)| k == c)
+                .map(|(_, v)| *v)
+                .ok_or_else(|| {
+                    format!(
+                        "model_average_discrete: model_prior_weights missing active combination {c:?}"
+                    )
+                })?;
+            if !w.is_finite() || w < 0.0 {
+                return Err(format!(
+                    "model_average_discrete: invalid model prior weight {w} for combination {c:?}"
+                ));
+            }
+            raw.push(w);
+        }
+        let sum_w: f64 = raw.iter().sum();
+        if !(sum_w > 0.0 && sum_w.is_finite()) {
+            return Err("model_average_discrete: model_prior_weights must have positive sum".into());
+        }
+        raw.into_iter().map(|w| w / sum_w).collect()
+    } else {
+        vec![1.0 / (n_models as f64); n_models]
+    };
+
+    let cov_opts = ParametricFitOptions {
+        compute_covariance: true,
+        ..*fit_opts
+    };
+
+    // Evaluate every active combination in parallel with full covariance and (for Laplace) exact
+    // Hessian determinant + explicit prior density.
+    let mut warnings: Vec<String> = Vec::new();
+    let raw_results: Vec<Result<CandidateEvidence, String>> = combos
+        .par_iter()
+        .zip(model_priors.par_iter())
+        .map(|(combo, &p_model)| -> Result<CandidateEvidence, String> {
+            let (mat, inactive_fixed, penalty) = if model.slots.is_empty() {
+                (model.base.clone(), Vec::new(), 0.0)
+            } else {
+                model.materialize(combo)?
+            };
+            let merged = merge_fixed(fixed, &inactive_fixed);
+            let fit = fit_parametric_with(&mat, &merged, None, &cov_opts, &crate::quiet)?;
+            let raw_nll = fit.nll;
+            let penalized_nll = if raw_nll.is_finite() {
+                raw_nll + penalty
+            } else {
+                f64::INFINITY
+            };
+            let labels = if model.slots.is_empty() {
+                Vec::new()
+            } else {
+                model.combo_names(combo)
+            };
+
+            let (poi_estimate, poi_variance) = if let Some(v) = poi_fixed_val {
+                (v, 0.0)
+            } else if let Some((val, err)) = extract_poi_val_err(&fit, &poi_name, poi_idx) {
+                (val, err * err)
+            } else {
+                let val = fit.point.get(poi_idx).copied().unwrap_or(f64::NAN);
+                (val, f64::NAN)
+            };
+
+            let log_model_prior = if p_model > 0.0 {
+                p_model.ln()
+            } else {
+                f64::NEG_INFINITY
+            };
+
+            if method == ModelAveragingMethod::Aic {
+                return Ok(CandidateEvidence {
+                    combo: combo.clone(),
+                    labels,
+                    raw_nll,
+                    penalty,
+                    penalized_nll,
+                    n_free_params: fit.names.len(),
+                    log_det_hessian: f64::NAN,
+                    log_prior: f64::NAN,
+                    log_model_prior,
+                    log_evidence: f64::NAN,
+                    log_posterior_unnorm: f64::NAN,
+                    weight_laplace: f64::NAN,
+                    weight_aic: 0.0,
+                    poi_estimate,
+                    poi_variance,
+                    hessian_positive_definite: fit.converged,
+                    converged: fit.converged,
+                    prior_terms: Vec::new(),
+                });
+            }
+
+            // Collect integrated free parameter indices for candidate `combo`.
+            let own_set: BTreeSet<usize> = if prior_spec.include_shared_params {
+                BTreeSet::new()
+            } else {
+                let mut set = BTreeSet::new();
+                for (slot, &c_idx) in model.slots.iter().zip(combo.iter()) {
+                    for &p in &slot.candidates[c_idx].own_params {
+                        set.insert(p);
+                    }
+                }
+                set
+            };
+            let mut free_indices: Vec<usize> = Vec::with_capacity(fit.names.len());
+            for name in &fit.names {
+                if let Some(idx) = mat.index(name) {
+                    if prior_spec.include_shared_params || own_set.contains(&idx) {
+                        free_indices.push(idx);
+                    }
+                }
+            }
+            let d = free_indices.len();
+
+            // Evaluate explicit parameter prior density pi_m(theta_hat) (`PAR-07`).
+            let mut log_prior = 0.0_f64;
+            let mut prior_terms: Vec<(String, String)> = Vec::with_capacity(d);
+            for &p_idx in &free_indices {
+                let pname = &mat.names[p_idx];
+                let val = fit.point[p_idx];
+                let prior = if let Some(explicit) = prior_spec.param_priors.get(pname) {
+                    explicit.clone()
+                } else if prior_spec.default_box_uniform {
+                    let (lo, hi) = mat.bounds[p_idx];
+                    if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+                        return Err(format!(
+                            "model_average_discrete(LaplaceEvidence): free parameter '{pname}' has non-finite or degenerate bounds [{lo}, {hi}] and no explicit entry in LaplacePriorSpec::param_priors; supply finite bounds or an explicit ParameterPrior (no hidden priors, PAR-07)"
+                        ));
+                    }
+                    ParameterPrior::UniformBox { lo, hi }
+                } else {
+                    return Err(format!(
+                        "model_average_discrete(LaplaceEvidence): default_box_uniform=false and no explicit prior provided for free parameter '{pname}'"
+                    ));
+                };
+                let (lp, desc) = prior.eval_log_density(val, pname)?;
+                log_prior += lp;
+                prior_terms.push((pname.clone(), desc));
+            }
+
+            // Compute exact Hessian H_m(theta_hat) on the integrated free subspace via `hessian_fg`.
+            let (hessian_positive_definite, log_det_hessian) = if !raw_nll.is_finite() {
+                (false, f64::NAN)
+            } else if d == 0 {
+                (true, 0.0)
+            } else {
+                let x_free: Vec<f64> = free_indices.iter().map(|&idx| fit.point[idx]).collect();
+                let free_bounds: Vec<(f64, f64)> =
+                    free_indices.iter().map(|&idx| mat.bounds[idx]).collect();
+                let base_point = fit.point.clone();
+                let fg = |x: &[f64]| -> (f64, Vec<f64>) {
+                    let mut full = base_point.clone();
+                    for (&idx, &xv) in free_indices.iter().zip(x.iter()) {
+                        full[idx] = xv;
+                    }
+                    let (val, grad_full) = mat.nll_and_grad(&full);
+                    let grad_free: Vec<f64> =
+                        free_indices.iter().map(|&idx| grad_full[idx]).collect();
+                    (val, grad_free)
+                };
+                let h = hessian_fg(&fg, &x_free, 1e-5, Some(&free_bounds));
+                symmetric_log_det_pd(&h)
+            };
+
+            let log_evidence = if raw_nll.is_finite()
+                && hessian_positive_definite
+                && log_det_hessian.is_finite()
+                && log_prior.is_finite()
+            {
+                -raw_nll + 0.5 * (d as f64) * (2.0 * std::f64::consts::PI).ln()
+                    - 0.5 * log_det_hessian
+                    + log_prior
+            } else {
+                f64::NAN
+            };
+            let log_posterior_unnorm = if log_evidence.is_finite() && log_model_prior.is_finite() {
+                log_evidence + log_model_prior
+            } else {
+                f64::NAN
+            };
+
+            Ok(CandidateEvidence {
+                combo: combo.clone(),
+                labels,
+                raw_nll,
+                penalty,
+                penalized_nll,
+                n_free_params: d,
+                log_det_hessian,
+                log_prior,
+                log_model_prior,
+                log_evidence,
+                log_posterior_unnorm,
+                weight_laplace: 0.0,
+                weight_aic: 0.0,
+                poi_estimate,
+                poi_variance,
+                hessian_positive_definite,
+                converged: fit.converged,
+                prior_terms,
+            })
+        })
+        .collect();
+
+    let mut candidates: Vec<CandidateEvidence> = Vec::with_capacity(n_models);
+    for r in raw_results {
+        candidates.push(r?);
+    }
+    candidates.sort_by(|a, b| a.combo.cmp(&b.combo));
+
+    // AIC weights (always computed for side-by-side transparency).
+    let aic_records: Vec<(Vec<usize>, f64, f64, bool)> = candidates
+        .iter()
+        .map(|c| (c.combo.clone(), c.penalized_nll, c.raw_nll, c.converged))
+        .collect();
+    let aic_weights = compute_aic_model_weights(&aic_records);
+    let aic_fe = aic_model_avg_free_energy(&aic_records);
+    for (c, (_, wa)) in candidates.iter_mut().zip(&aic_weights) {
+        c.weight_aic = *wa;
+    }
+
+    // Laplace normalized posterior model probabilities (when LaplaceEvidence requested).
+    let (weights, laplace_weights, log_total_evidence, free_energy) = match method {
+        ModelAveragingMethod::Aic => (aic_weights.clone(), Vec::new(), -aic_fe, aic_fe),
+        ModelAveragingMethod::LaplaceEvidence => {
+            for c in &candidates {
+                if !c.hessian_positive_definite || !c.log_posterior_unnorm.is_finite() {
+                    warnings.push(format!(
+                        "candidate {:?} [{}] excluded from Laplace evidence (converged={}, hessian_pd={}, logZ={:.4})",
+                        c.combo,
+                        c.labels.join(" / "),
+                        c.converged,
+                        c.hessian_positive_definite,
+                        c.log_evidence
+                    ));
+                }
+            }
+            let max_lp = candidates
+                .iter()
+                .map(|c| c.log_posterior_unnorm)
+                .filter(|v| v.is_finite())
+                .fold(f64::NEG_INFINITY, f64::max);
+            if !max_lp.is_finite() {
+                return Err(
+                    "model_average_discrete(LaplaceEvidence): no candidate had a finite positive-definite Laplace log-evidence"
+                        .into(),
+                );
+            }
+            let unnorm: Vec<f64> = candidates
+                .iter()
+                .map(|c| {
+                    if c.log_posterior_unnorm.is_finite() {
+                        (c.log_posterior_unnorm - max_lp).exp()
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            let sum_u: f64 = unnorm.iter().sum();
+            let log_tot = max_lp + sum_u.ln();
+            let mut lw = Vec::with_capacity(candidates.len());
+            for (c, u) in candidates.iter_mut().zip(unnorm) {
+                let w = if sum_u > 0.0 && sum_u.is_finite() {
+                    u / sum_u
+                } else {
+                    0.0
+                };
+                c.weight_laplace = w;
+                lw.push((c.combo.clone(), w));
+            }
+            (lw.clone(), lw, log_tot, -log_tot)
+        }
+    };
+
+    // Law of Total Variance: BMA combined POI estimate + within-model + between-model variance.
+    let active_w_sum: f64 = candidates
+        .iter()
+        .zip(&weights)
+        .filter(|(c, (_, w))| *w > 0.0 && c.poi_estimate.is_finite())
+        .map(|(_, (_, w))| *w)
+        .sum();
+    let (bma_poi_estimate, bma_within_variance, bma_between_variance, bma_total_variance, bma_poi_err) =
+        if active_w_sum > 0.0 {
+            let mu_bar: f64 = candidates
+                .iter()
+                .zip(&weights)
+                .filter(|(c, (_, w))| *w > 0.0 && c.poi_estimate.is_finite())
+                .map(|(c, (_, w))| (*w / active_w_sum) * c.poi_estimate)
+                .sum();
+            let v_between: f64 = candidates
+                .iter()
+                .zip(&weights)
+                .filter(|(c, (_, w))| *w > 0.0 && c.poi_estimate.is_finite())
+                .map(|(c, (_, w))| (*w / active_w_sum) * (c.poi_estimate - mu_bar).powi(2))
+                .sum();
+            let all_within_finite = candidates
+                .iter()
+                .zip(&weights)
+                .filter(|(_, (_, w))| *w > 1e-12)
+                .all(|(c, _)| c.poi_variance.is_finite() && c.poi_variance >= 0.0);
+            let v_within = if all_within_finite {
+                candidates
+                    .iter()
+                    .zip(&weights)
+                    .filter(|(c, (_, w))| *w > 0.0 && c.poi_variance.is_finite())
+                    .map(|(c, (_, w))| (*w / active_w_sum) * c.poi_variance)
+                    .sum()
+            } else {
+                f64::NAN
+            };
+            let v_tot = if v_within.is_finite() {
+                v_within + v_between
+            } else {
+                f64::NAN
+            };
+            let err = if v_tot.is_finite() && v_tot >= 0.0 {
+                v_tot.sqrt()
+            } else {
+                f64::NAN
+            };
+            (mu_bar, v_within, v_between, v_tot, err)
+        } else {
+            (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN)
+        };
+
+    log(&format!(
+        "discrete model-averaging ({}): {poi_name} = {:.5} +/- {:.5} (V_within={:.5}, V_between={:.5}, logZ={:.5})",
+        method.as_str(),
+        bma_poi_estimate,
+        bma_poi_err,
+        bma_within_variance,
+        bma_between_variance,
+        log_total_evidence
+    ));
+
+    Ok(ModelAveragingResult {
+        method,
+        poi_name,
+        is_exact: true,
+        candidates,
+        weights,
+        aic_weights,
+        laplace_weights,
+        log_total_evidence,
+        free_energy,
+        bma_poi_estimate,
+        bma_within_variance,
+        bma_between_variance,
+        bma_total_variance,
+        bma_poi_err,
+        warnings,
+    })
 }
 
 /// Overflow-free AIC / penalized profile-NLL log-sum-exp $-\ln \sum_i \exp(-v_i)$ from
@@ -2152,36 +2875,376 @@ fn fit_relaxation_multistart(
     Ok(best)
 }
 
-/// Output of [`solve_branch_and_bound`], tracking any safety fallback to `Exhaustive`.
+/// Options controlling discrete-profiled optimization and optional Branch-and-Bound pruned-leaf
+/// certification (`PAR-10`).
+#[derive(Debug, Clone)]
+pub struct DiscreteFitOptions {
+    /// Continuous optimizer options forwarded to each candidate fit.
+    pub fit_opts: ParametricFitOptions,
+    /// Discrete envelope solver strategy (`Auto`, `Exhaustive`, `CoordDescent`, `BranchAndBound`).
+    pub strategy: EnvelopeStrategy,
+    /// When `true` and using `BranchAndBound`, explicitly evaluate pruned leaves post-hoc to
+    /// certify `false_prune_count == 0` and measure `worst_bound_slack` (`PAR-10`).
+    pub audit_pruned_leaves: bool,
+    /// Optional cap on how many pruned leaves to evaluate during auditing (`None` = audit ALL
+    /// pruned leaves exhaustively; `Some(k)` = deterministically sample up to `k` pruned leaves).
+    pub max_audit_leaves: Option<usize>,
+    /// Deterministic RNG seed used when `max_audit_leaves` sub-samples pruned leaves.
+    pub audit_seed: u64,
+}
+
+impl Default for DiscreteFitOptions {
+    fn default() -> Self {
+        Self {
+            fit_opts: ParametricFitOptions::default(),
+            strategy: EnvelopeStrategy::Auto,
+            audit_pruned_leaves: false,
+            max_audit_leaves: None,
+            audit_seed: 0xB4BA_0D17,
+        }
+    }
+}
+
+impl DiscreteFitOptions {
+    /// Select the envelope strategy.
+    pub fn with_strategy(mut self, strategy: EnvelopeStrategy) -> Self {
+        self.strategy = strategy;
+        self
+    }
+
+    /// Enable or disable post-hoc Branch-and-Bound pruned-leaf auditing (`PAR-10`).
+    pub fn with_audit_pruned_leaves(mut self, audit: bool) -> Self {
+        self.audit_pruned_leaves = audit;
+        self
+    }
+
+    /// Cap the number of pruned leaves audited (`None` = exhaustive audit of every pruned leaf).
+    pub fn with_max_audit_leaves(mut self, max_leaves: Option<usize>) -> Self {
+        self.max_audit_leaves = max_leaves;
+        self
+    }
+
+    /// Set the continuous optimizer options.
+    pub fn with_fit_opts(mut self, fit_opts: ParametricFitOptions) -> Self {
+        self.fit_opts = fit_opts;
+        self
+    }
+}
+
+/// Numerical audit certificate for a Branch-and-Bound discrete profiling fit (`PAR-10`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BnbAuditReport {
+    /// Total active candidate combinations $\prod_s K_s$ in the discrete space.
+    pub total_leaves: usize,
+    /// Exact number of full-model leaves evaluated by Branch-and-Bound.
+    pub evaluated_leaves: usize,
+    /// Exact number of leaves pruned by Branch-and-Bound (`total_leaves - evaluated_leaves` when
+    /// BnB completed without fallback, `0` when Exhaustive ran).
+    pub pruned_leaves: usize,
+    /// `true` if Branch-and-Bound fell back to `Exhaustive` (e.g., `< 2` slots or detected
+    /// relaxation bound violation on an evaluated leaf).
+    pub fell_back_to_exhaustive: bool,
+    /// Minimum pruning gap $\min_{\text{pruned } c}(\mathrm{LB}(c) - \mathrm{NLL}_{\text{best}})$
+    /// across all pruned subtrees (`f64::INFINITY` if `pruned_leaves == 0`).
+    pub min_prune_gap: f64,
+    /// Number of pruned leaves explicitly evaluated during post-hoc auditing (`0` if auditing was
+    /// not enabled or `pruned_leaves == 0`).
+    pub audited_pruned_leaves: usize,
+    /// Number of audited pruned leaves whose true full-model `penalized_nll` strictly beat the
+    /// Branch-and-Bound winning combination (`0` for a sound run).
+    pub false_prune_count: usize,
+    /// Number of audited pruned leaves where the relaxation lower bound exceeded the achieved
+    /// penalized NLL by more than `bnb_prune_margin`.
+    pub bound_violation_count: usize,
+    /// Minimum slack $\min_{c \in \text{audited}}(\mathrm{NLL}_{\text{achieved}}(c) - \mathrm{LB}(c))$
+    /// across audited pruned leaves (`>= 0` proves the lower bound was strictly valid on every
+    /// audited leaf; `f64::NAN` if `audited_pruned_leaves == 0`).
+    pub worst_bound_slack: f64,
+    /// Minimum winner margin
+    /// $\min_{c \in \text{audited}}(\mathrm{NLL}_{\text{achieved}}(c) - \mathrm{NLL}_{\text{winner}})$
+    /// across audited pruned leaves (`> 0` confirms every audited pruned leaf was strictly worse
+    /// than the BnB winner; `f64::NAN` if `audited_pruned_leaves == 0`).
+    pub worst_winner_gap: f64,
+    /// `true` iff no false prunes or bound violations occurred (and when `pruned_leaves > 0`,
+    /// at least one pruned leaf audit passed cleanly).
+    pub certified: bool,
+}
+
+impl BnbAuditReport {
+    /// Serialize this Branch-and-Bound audit certificate to RFC 8259 compliant JSON [`Value`].
+    pub fn to_json(&self) -> Value {
+        let opt_num = |v: f64| -> Value {
+            if v.is_finite() {
+                json!(v)
+            } else {
+                Value::Null
+            }
+        };
+        json!({
+            "total_leaves": self.total_leaves,
+            "evaluated_leaves": self.evaluated_leaves,
+            "pruned_leaves": self.pruned_leaves,
+            "fell_back_to_exhaustive": self.fell_back_to_exhaustive,
+            "min_prune_gap": opt_num(self.min_prune_gap),
+            "audited_pruned_leaves": self.audited_pruned_leaves,
+            "false_prune_count": self.false_prune_count,
+            "bound_violation_count": self.bound_violation_count,
+            "worst_bound_slack": opt_num(self.worst_bound_slack),
+            "worst_winner_gap": opt_num(self.worst_winner_gap),
+            "certified": self.certified,
+        })
+    }
+}
+
+/// Combined output of [`fit_discrete_bnb_audited`]: standard [`DiscreteFitResult`] paired with its
+/// concrete numerical [`BnbAuditReport`] certificate (`PAR-10`).
+#[derive(Debug, Clone)]
+pub struct AuditedBnbFitResult {
+    /// Discrete-profiled fit result.
+    pub fit: DiscreteFitResult,
+    /// Exact leaf-count, pruning-gap, and pruned-leaf verification certificate.
+    pub audit: BnbAuditReport,
+}
+
+/// Fit a [`DiscreteModel`] with [`DiscreteFitOptions`], returning both the [`DiscreteFitResult`]
+/// and (when `EnvelopeStrategy::BranchAndBound` is active) a concrete [`BnbAuditReport`] (`PAR-10`).
+pub fn fit_discrete_bnb_audited(
+    model: &DiscreteModel,
+    fixed: &[(String, f64)],
+    start_hint: Option<&[f64]>,
+    opts: &DiscreteFitOptions,
+    log: &dyn Fn(&str),
+) -> Result<AuditedBnbFitResult, String> {
+    model.validate()?;
+    for (name, val) in fixed {
+        if model.base.index(name).is_none() {
+            return Err(format!(
+                "fit_discrete_bnb_audited: unknown fixed parameter '{name}'"
+            ));
+        }
+        if !val.is_finite() {
+            return Err(format!(
+                "fit_discrete_bnb_audited: fixed parameter '{name}' has non-finite value {val}"
+            ));
+        }
+    }
+
+    let total_leaves = if model.slots.is_empty() {
+        1
+    } else {
+        model.total_combinations()
+    };
+
+    if model.slots.is_empty() {
+        let fit = fit_discrete_with(
+            model,
+            fixed,
+            start_hint,
+            &opts.fit_opts,
+            EnvelopeStrategy::Exhaustive,
+            log,
+        )?;
+        let audit = BnbAuditReport {
+            total_leaves: 1,
+            evaluated_leaves: 1,
+            pruned_leaves: 0,
+            fell_back_to_exhaustive: true,
+            min_prune_gap: f64::INFINITY,
+            audited_pruned_leaves: 0,
+            false_prune_count: 0,
+            bound_violation_count: 0,
+            worst_bound_slack: f64::NAN,
+            worst_winner_gap: f64::NAN,
+            certified: true,
+        };
+        return Ok(AuditedBnbFitResult { fit, audit });
+    }
+
+    let search_opts = ParametricFitOptions {
+        compute_covariance: false,
+        ..opts.fit_opts
+    };
+
+    let bnb_out = solve_branch_and_bound_with_audit(
+        model,
+        fixed,
+        start_hint,
+        &search_opts,
+        opts.audit_pruned_leaves,
+        opts.max_audit_leaves,
+        opts.audit_seed,
+    )?;
+
+    let mut warnings = bnb_out.warnings;
+    let resolved_strategy = if bnb_out.fell_back_to_exhaustive {
+        EnvelopeStrategy::Exhaustive
+    } else {
+        EnvelopeStrategy::BranchAndBound
+    };
+    let mut evals = bnb_out.evals;
+    let audit = bnb_out.audit;
+
+    if evals.is_empty() {
+        return Err("fit_discrete_bnb_audited: no discrete combinations evaluated".into());
+    }
+    let mut best_pos = 0usize;
+    for i in 1..evals.len() {
+        if is_better_combo(
+            evals[i].penalized_nll,
+            &evals[i].combo,
+            evals[best_pos].penalized_nll,
+            &evals[best_pos].combo,
+        ) {
+            best_pos = i;
+        }
+    }
+
+    let candidates_evaluated = evals.len();
+    let mut per_combo_nll: Vec<(Vec<usize>, f64, f64, bool)> = evals
+        .iter()
+        .map(|e| (e.combo.clone(), e.penalized_nll, e.raw_nll, e.fit.converged))
+        .collect();
+    per_combo_nll.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let best_combo = evals[best_pos].combo.clone();
+    let best_labels = model.combo_names(&best_combo);
+
+    let (best_fit, raw_nll, penalty, penalized_nll) = if opts.fit_opts.compute_covariance {
+        let polished = evaluate_combo(
+            model,
+            &best_combo,
+            fixed,
+            Some(&evals[best_pos].fit.point),
+            &opts.fit_opts,
+        )?;
+        if let Some(rec) = per_combo_nll.iter_mut().find(|(c, _, _, _)| *c == best_combo) {
+            rec.1 = polished.penalized_nll;
+            rec.2 = polished.raw_nll;
+            rec.3 = polished.fit.converged;
+        }
+        let out = (
+            polished.fit.clone(),
+            polished.raw_nll,
+            polished.penalty,
+            polished.penalized_nll,
+        );
+        evals[best_pos] = polished;
+        out
+    } else {
+        let best_eval = &evals[best_pos];
+        (
+            best_eval.fit.clone(),
+            best_eval.raw_nll,
+            best_eval.penalty,
+            best_eval.penalized_nll,
+        )
+    };
+
+    let bma_is_exact = resolved_strategy == EnvelopeStrategy::Exhaustive;
+    if !bma_is_exact {
+        warnings.push(format!(
+            "BMA weights and free energy were computed over the {candidates_evaluated}/{total_leaves} combinations evaluated by {resolved_strategy:?} and are not exact over the full discrete space; use EnvelopeStrategy::Exhaustive or model_average_discrete for exact BMA"
+        ));
+    }
+    if audit.false_prune_count > 0 {
+        warnings.push(format!(
+            "BranchAndBound pruned-leaf audit detected {} false prune(s) out of {} audited pruned leaves (worst_winner_gap = {:.6})",
+            audit.false_prune_count, audit.audited_pruned_leaves, audit.worst_winner_gap
+        ));
+    }
+    if audit.bound_violation_count > 0 {
+        warnings.push(format!(
+            "BranchAndBound pruned-leaf audit detected {} relaxation lower-bound violation(s) (worst_bound_slack = {:.6})",
+            audit.bound_violation_count, audit.worst_bound_slack
+        ));
+    }
+
+    let bma_weights = compute_aic_model_weights(&per_combo_nll);
+    log(&format!(
+        "discrete fit ({resolved_strategy:?}, audited={}): winner [{}] pen_nll={penalized_nll:.6}, evaluated {}/{}, pruned={}, false_prunes={}",
+        audit.audited_pruned_leaves,
+        best_labels.join(" / "),
+        audit.evaluated_leaves,
+        audit.total_leaves,
+        audit.pruned_leaves,
+        audit.false_prune_count
+    ));
+
+    Ok(AuditedBnbFitResult {
+        fit: DiscreteFitResult {
+            best_combo,
+            best_labels,
+            best_fit,
+            penalized_nll,
+            raw_nll,
+            penalty,
+            candidates_evaluated,
+            per_combo_nll,
+            bma_weights,
+            resolved_strategy,
+            is_heuristic: resolved_strategy.is_heuristic(),
+            bma_is_exact,
+            warnings,
+        },
+        audit,
+    })
+}
+
+/// Output of [`solve_branch_and_bound`], tracking any safety fallback to `Exhaustive` and an
+/// exact [`BnbAuditReport`].
 struct BnbOutcome {
     evals: Vec<ComboEval>,
     fell_back_to_exhaustive: bool,
     warnings: Vec<String>,
+    audit: BnbAuditReport,
 }
 
-/// Solver 3 (*Beyond Combine*): Depth-first branch-and-bound pruning using per-channel uncoupled
-/// lower bounds.
-///
-/// **Conditional soundness note (`PAR-10`):** The pruning bound is valid *conditional* on each
-/// (potentially non-convex) per-channel relaxation sub-fit attaining its global minimum. The
-/// multi-start 1D screening (`EXT-02`/`EXT-33`) is a finite-sample global-search heuristic and
-/// pruned subtrees are not exhaustively audited, though every evaluated leaf verifies the bound
-/// invariant and triggers automatic fallback to `Exhaustive` if any violation is detected.
 fn solve_branch_and_bound(
     model: &DiscreteModel,
     fixed: &[(String, f64)],
     start_hint: Option<&[f64]>,
     fit_opts: &ParametricFitOptions,
 ) -> Result<BnbOutcome, String> {
+    solve_branch_and_bound_with_audit(model, fixed, start_hint, fit_opts, false, None, 0xB4BA_0D17)
+}
+
+/// Solver 3 (*Beyond Combine*): Depth-first branch-and-bound pruning using per-channel uncoupled
+/// lower bounds, with exact pruned-leaf accounting and optional post-hoc pruned-leaf certification
+/// (`PAR-10`).
+fn solve_branch_and_bound_with_audit(
+    model: &DiscreteModel,
+    fixed: &[(String, f64)],
+    start_hint: Option<&[f64]>,
+    fit_opts: &ParametricFitOptions,
+    audit_pruned_leaves: bool,
+    max_audit_leaves: Option<usize>,
+    audit_seed: u64,
+) -> Result<BnbOutcome, String> {
     let total_combos = model.total_combinations();
+    let exhaustive_audit = |n_eval: usize| BnbAuditReport {
+        total_leaves: total_combos,
+        evaluated_leaves: n_eval,
+        pruned_leaves: 0,
+        fell_back_to_exhaustive: true,
+        min_prune_gap: f64::INFINITY,
+        audited_pruned_leaves: 0,
+        false_prune_count: 0,
+        bound_violation_count: 0,
+        worst_bound_slack: f64::NAN,
+        worst_winner_gap: f64::NAN,
+        certified: true,
+    };
     if model.slots.len() <= 1 || total_combos <= 1 {
+        let evals = solve_exhaustive(model, fixed, start_hint, fit_opts)?;
+        let n_ev = evals.len();
         return Ok(BnbOutcome {
-            evals: solve_exhaustive(model, fixed, start_hint, fit_opts)?,
+            evals,
             fell_back_to_exhaustive: true,
             warnings: vec![format!(
                 "BranchAndBound requires >= 2 discrete slots and > 1 active combinations (found {} slot(s), {total_combos} active combination(s)); falling back to Exhaustive evaluation",
                 model.slots.len()
             )],
+            audit: exhaustive_audit(n_ev),
         });
     }
 
@@ -2251,10 +3314,13 @@ fn solve_branch_and_bound(
                 ch_idx,
                 ch.name()
             );
+            let evals = solve_exhaustive(model, fixed, start_hint, fit_opts)?;
+            let n_ev = evals.len();
             return Ok(BnbOutcome {
-                evals: solve_exhaustive(model, fixed, start_hint, fit_opts)?,
+                evals,
                 fell_back_to_exhaustive: true,
                 warnings: vec![warn],
+                audit: exhaustive_audit(n_ev),
             });
         }
         fixed_channels_lb += res.nll;
@@ -2298,10 +3364,13 @@ fn solve_branch_and_bound(
                 "BranchAndBound orphan Gamma count constraint {} ('{}') relaxation failed to converge; falling back to Exhaustive",
                 cc_idx, cc.name
             );
+            let evals = solve_exhaustive(model, fixed, start_hint, fit_opts)?;
+            let n_ev = evals.len();
             return Ok(BnbOutcome {
-                evals: solve_exhaustive(model, fixed, start_hint, fit_opts)?,
+                evals,
                 fell_back_to_exhaustive: true,
                 warnings: vec![warn],
+                audit: exhaustive_audit(n_ev),
             });
         }
     }
@@ -2352,10 +3421,13 @@ fn solve_branch_and_bound(
                 ch_idx,
                 local_combos.len()
             );
+            let evals = solve_exhaustive(model, fixed, start_hint, fit_opts)?;
+            let n_ev = evals.len();
             return Ok(BnbOutcome {
-                evals: solve_exhaustive(model, fixed, start_hint, fit_opts)?,
+                evals,
                 fell_back_to_exhaustive: true,
                 warnings: vec![warn],
+                audit: exhaustive_audit(n_ev),
             });
         }
         if !is_masked {
@@ -2470,21 +3542,33 @@ fn solve_branch_and_bound(
             "BranchAndBound detected lower-bound violation on default combo {:?} (lower_bound={:.6} > achieved={:.6} + margin={:.3e}); falling back to Exhaustive",
             default_combo, default_lb, default_eval.penalized_nll, default_margin
         );
+        let evals = solve_exhaustive(model, fixed, start_hint, fit_opts)?;
+        let n_ev = evals.len();
         return Ok(BnbOutcome {
-            evals: solve_exhaustive(model, fixed, start_hint, fit_opts)?,
+            evals,
             fell_back_to_exhaustive: true,
             warnings: vec![warn],
+            audit: exhaustive_audit(n_ev),
         });
     }
 
-    // Precompute suffix sums of minimum achievable lower bounds.
+    // Precompute suffix sums of minimum achievable lower bounds and suffix leaf counts.
     let n_groups = groups.len();
     let mut suffix_min = vec![0.0_f64; n_groups + 1];
+    let mut suffix_leaves = vec![1usize; n_groups + 1];
     for d in (0..n_groups).rev() {
         suffix_min[d] = suffix_min[d + 1] + groups[d].min_lb;
+        suffix_leaves[d] = suffix_leaves[d + 1].saturating_mul(groups[d].options.len());
     }
 
-    // Depth-first branch-and-bound search with per-leaf bound verification.
+    struct PrunedSubtree {
+        depth: usize,
+        prefix_combo: Vec<usize>,
+        accum_lb: f64,
+        prune_gap: f64,
+    }
+
+    // Depth-first branch-and-bound search with per-leaf bound verification and exact pruned-subtree recording.
     struct SearchState<'a> {
         model: &'a DiscreteModel,
         fixed: &'a [(String, f64)],
@@ -2498,6 +3582,7 @@ fn solve_branch_and_bound(
         best_pen: f64,
         best_point: Option<Vec<f64>>,
         evals: Vec<ComboEval>,
+        pruned_subtrees: Vec<PrunedSubtree>,
         violation: Option<(Vec<usize>, f64, f64, f64)>,
     }
 
@@ -2517,13 +3602,18 @@ fn solve_branch_and_bound(
             lower_bound,
             st.best_pen,
         );
-        // Conditional pruning test (PAR-10): valid assuming per-channel relaxation lower bounds
-        // attained their global minima; pruned subtrees are not exhaustively audited, while all
-        // evaluated leaves verify the bound invariant below.
+        // Conditional pruning test (PAR-10): record every pruned subtree for exact leaf accounting
+        // and optional post-hoc verification.
         if st.best_pen.is_finite()
             && lower_bound.is_finite()
             && lower_bound - prune_margin > st.best_pen
         {
+            st.pruned_subtrees.push(PrunedSubtree {
+                depth,
+                prefix_combo: combo.to_vec(),
+                accum_lb,
+                prune_gap: lower_bound - st.best_pen,
+            });
             return Ok(());
         }
 
@@ -2583,7 +3673,7 @@ fn solve_branch_and_bound(
         }
 
         let grp = &st.groups[depth];
-        for (local, lb) in &grp.options {
+        for (opt_idx, (local, lb)) in grp.options.iter().enumerate() {
             if st.violation.is_some() {
                 break;
             }
@@ -2598,7 +3688,21 @@ fn solve_branch_and_bound(
                 && next_lb.is_finite()
                 && next_lb - next_margin > st.best_pen
             {
-                // Options are sorted ascending by `lb`: all remaining siblings also exceed best_pen!
+                // Options are sorted ascending by `lb`: record all pruned remaining siblings.
+                for (rem_local, rem_lb) in &grp.options[opt_idx..] {
+                    let mut pref = combo.to_vec();
+                    for (&s_idx, &c_idx) in grp.slot_indices.iter().zip(rem_local) {
+                        pref[s_idx] = c_idx;
+                    }
+                    let sib_lb =
+                        st.fixed_channels_lb + accum_lb + *rem_lb + st.suffix_min[depth + 1];
+                    st.pruned_subtrees.push(PrunedSubtree {
+                        depth: depth + 1,
+                        prefix_combo: pref,
+                        accum_lb: accum_lb + *rem_lb,
+                        prune_gap: sib_lb - st.best_pen,
+                    });
+                }
                 break;
             }
             for (&s_idx, &c_idx) in grp.slot_indices.iter().zip(local) {
@@ -2629,6 +3733,7 @@ fn solve_branch_and_bound(
         best_pen: init_best_pen,
         best_point: init_best_point,
         evals: vec![default_eval],
+        pruned_subtrees: Vec::new(),
         violation: None,
     };
     let mut combo = model.default_combo();
@@ -2639,17 +3744,242 @@ fn solve_branch_and_bound(
             "BranchAndBound detected lower-bound violation on combo {:?} (lower_bound={:.6} > achieved={:.6} + margin={:.3e}); falling back to Exhaustive",
             bad_combo, lb, achieved, margin
         );
+        let evals = solve_exhaustive(model, fixed, start_hint, fit_opts)?;
+        let n_ev = evals.len();
         return Ok(BnbOutcome {
-            evals: solve_exhaustive(model, fixed, start_hint, fit_opts)?,
+            evals,
             fell_back_to_exhaustive: true,
             warnings: vec![warn],
+            audit: exhaustive_audit(n_ev),
         });
     }
+
+    // Exact pruned-leaf accounting (excluding `default_combo` if it lies inside a pruned subtree
+    // because `default_combo` was already evaluated upfront before DFS).
+    let subtree_contains_default = |sub: &PrunedSubtree| -> bool {
+        for grp in &groups[..sub.depth] {
+            for &s_idx in &grp.slot_indices {
+                if sub.prefix_combo[s_idx] != default_combo[s_idx] {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    let mut subtree_counts: Vec<usize> = Vec::with_capacity(state.pruned_subtrees.len());
+    let mut pruned_leaves = 0usize;
+    let mut min_prune_gap = f64::INFINITY;
+    for sub in &state.pruned_subtrees {
+        let raw_count = suffix_leaves[sub.depth];
+        let eff_count = if subtree_contains_default(sub) {
+            raw_count.saturating_sub(1)
+        } else {
+            raw_count
+        };
+        subtree_counts.push(eff_count);
+        pruned_leaves = pruned_leaves.saturating_add(eff_count);
+        if eff_count > 0 && sub.prune_gap.is_finite() && sub.prune_gap < min_prune_gap {
+            min_prune_gap = sub.prune_gap;
+        }
+    }
+
+    let evaluated_leaves = state.evals.len();
+
+    // Determine BnB winning combination for post-hoc false-prune verification.
+    let mut winner_pos = 0usize;
+    for i in 1..state.evals.len() {
+        if is_better_combo(
+            state.evals[i].penalized_nll,
+            &state.evals[i].combo,
+            state.evals[winner_pos].penalized_nll,
+            &state.evals[winner_pos].combo,
+        ) {
+            winner_pos = i;
+        }
+    }
+    let winner_pen = state.evals[winner_pos].penalized_nll;
+    let winner_combo = state.evals[winner_pos].combo.clone();
+    let winner_point: Option<&[f64]> = if winner_pen.is_finite() {
+        Some(state.evals[winner_pos].fit.point.as_slice())
+    } else {
+        None
+    };
+
+    // Optional post-hoc audit of pruned leaves (`PAR-10`): evaluate all pruned leaves (or a
+    // deterministic SplitMix64 sample of size `max_audit_leaves`) to certify 0 false prunes.
+    let mut audited_pruned_leaves = 0usize;
+    let mut false_prune_count = 0usize;
+    let mut bound_violation_count = 0usize;
+    let mut worst_bound_slack = f64::NAN;
+    let mut worst_winner_gap = f64::NAN;
+
+    if audit_pruned_leaves && pruned_leaves > 0 {
+        // Mixed-radix unranking helper: map raw index `k in 0..suffix_leaves[sub.depth]` inside
+        // `sub` to its exact `(combo, exact_leaf_lb)`.
+        let unrank_leaf = |sub: &PrunedSubtree, mut k: usize| -> (Vec<usize>, f64) {
+            let mut leaf = sub.prefix_combo.clone();
+            let mut lb = fixed_channels_lb + sub.accum_lb;
+            for d in sub.depth..n_groups {
+                let stride = suffix_leaves[d + 1].max(1);
+                let opt_i = k / stride;
+                k %= stride;
+                let (ref local, opt_lb) = groups[d].options[opt_i];
+                for (&s_idx, &c_idx) in groups[d].slot_indices.iter().zip(local) {
+                    leaf[s_idx] = c_idx;
+                }
+                lb += opt_lb;
+            }
+            (leaf, lb)
+        };
+
+        let target_count = match max_audit_leaves {
+            Some(cap) => cap.min(pruned_leaves),
+            None => pruned_leaves,
+        };
+
+        let mut audit_targets: Vec<(Vec<usize>, f64)> = Vec::with_capacity(target_count);
+        if target_count >= pruned_leaves {
+            // Exhaustive audit of every pruned leaf.
+            for sub in &state.pruned_subtrees {
+                let raw_n = suffix_leaves[sub.depth];
+                for k in 0..raw_n {
+                    let (leaf, lb) = unrank_leaf(sub, k);
+                    if leaf != default_combo {
+                        audit_targets.push((leaf, lb));
+                    }
+                }
+            }
+        } else if target_count > 0 {
+            // Deterministic uniform sample of `target_count` distinct pruned leaf ranks in `0..pruned_leaves`.
+            let mut chosen: HashSet<usize> = HashSet::with_capacity(target_count * 2);
+            let mut step = 0u64;
+            while chosen.len() < target_count {
+                let r = splitmix64(audit_seed ^ step.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let rank = (r as usize) % pruned_leaves;
+                chosen.insert(rank);
+                step = step.wrapping_add(1);
+            }
+            let mut sorted_ranks: Vec<usize> = chosen.into_iter().collect();
+            sorted_ranks.sort_unstable();
+
+            // Build cumulative effective leaf counts per pruned subtree.
+            let mut prefix_sums = Vec::with_capacity(subtree_counts.len() + 1);
+            prefix_sums.push(0usize);
+            for &cnt in &subtree_counts {
+                prefix_sums.push(prefix_sums[prefix_sums.len() - 1] + cnt);
+            }
+            for rank in sorted_ranks {
+                let sub_i = prefix_sums
+                    .partition_point(|&s| s <= rank)
+                    .saturating_sub(1);
+                let sub = &state.pruned_subtrees[sub_i];
+                let local_rank = rank - prefix_sums[sub_i];
+                if !subtree_contains_default(sub) {
+                    audit_targets.push(unrank_leaf(sub, local_rank));
+                } else {
+                    // Find default_combo's raw index inside `sub` and skip it cleanly.
+                    let mut def_raw = 0usize;
+                    let mut matched = true;
+                    for d in sub.depth..n_groups {
+                        let local_def: Vec<usize> =
+                            groups[d].slot_indices.iter().map(|&s| default_combo[s]).collect();
+                        if let Some(pos) = groups[d].options.iter().position(|(l, _)| *l == local_def)
+                        {
+                            def_raw += pos * suffix_leaves[d + 1];
+                        } else {
+                            matched = false;
+                            break;
+                        }
+                    }
+                    let raw_k = if matched && local_rank >= def_raw {
+                        local_rank + 1
+                    } else {
+                        local_rank
+                    };
+                    audit_targets.push(unrank_leaf(sub, raw_k));
+                }
+            }
+        }
+
+        let n_sub_eff = n_subproblems.max(1);
+        let audit_evals: Vec<(Vec<usize>, f64, f64)> = audit_targets
+            .par_iter()
+            .map(|(leaf, leaf_lb)| -> Result<(Vec<usize>, f64, f64), String> {
+                let ev_cold = evaluate_combo(model, leaf, fixed, start_hint, fit_opts)?;
+                let best_pen = if let Some(wp) = winner_point {
+                    let ev_warm = evaluate_combo(model, leaf, fixed, Some(wp), fit_opts)?;
+                    if ev_warm.penalized_nll.is_finite()
+                        && (!ev_cold.penalized_nll.is_finite()
+                            || ev_warm.penalized_nll < ev_cold.penalized_nll)
+                    {
+                        ev_warm.penalized_nll
+                    } else {
+                        ev_cold.penalized_nll
+                    }
+                } else {
+                    ev_cold.penalized_nll
+                };
+                Ok((leaf.clone(), *leaf_lb, best_pen))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        audited_pruned_leaves = audit_evals.len();
+        let mut min_slack = f64::INFINITY;
+        let mut min_wgap = f64::INFINITY;
+        for (leaf, leaf_lb, achieved_pen) in audit_evals {
+            if achieved_pen.is_finite() && leaf_lb.is_finite() {
+                let slack = achieved_pen - leaf_lb;
+                if slack < min_slack {
+                    min_slack = slack;
+                }
+                let margin =
+                    bnb_prune_margin(fit_opts.tolerance, n_sub_eff, leaf_lb, achieved_pen);
+                if leaf_lb > achieved_pen + margin {
+                    bound_violation_count += 1;
+                }
+            }
+            if achieved_pen.is_finite() && winner_pen.is_finite() {
+                let wgap = achieved_pen - winner_pen;
+                if wgap < min_wgap {
+                    min_wgap = wgap;
+                }
+                if is_better_combo(achieved_pen, &leaf, winner_pen, &winner_combo) {
+                    false_prune_count += 1;
+                }
+            }
+        }
+        if min_slack.is_finite() {
+            worst_bound_slack = min_slack;
+        }
+        if min_wgap.is_finite() {
+            worst_winner_gap = min_wgap;
+        }
+    }
+
+    let certified = if pruned_leaves == 0 {
+        true
+    } else {
+        audited_pruned_leaves > 0 && false_prune_count == 0 && bound_violation_count == 0
+    };
 
     Ok(BnbOutcome {
         evals: state.evals,
         fell_back_to_exhaustive: false,
         warnings: Vec::new(),
+        audit: BnbAuditReport {
+            total_leaves: total_combos,
+            evaluated_leaves,
+            pruned_leaves,
+            fell_back_to_exhaustive: false,
+            min_prune_gap,
+            audited_pruned_leaves,
+            false_prune_count,
+            bound_violation_count,
+            worst_bound_slack,
+            worst_winner_gap,
+            certified,
+        },
     })
 }
 
@@ -3759,6 +5089,8 @@ pub struct BiasCellSummary {
     /// Sample mean of pulls $(\hat\mu - \mu_{\text{inj}}) / \sigma_{\hat\mu}$.
     /// For `"envelope"` cells, uses the true asymmetric 1σ envelope error toward $\mu_{\text{inj}}$ (`PAR-05`).
     pub mean_pull: f64,
+    /// Standard error of `mean_pull`: $\sigma_{\text{pull}} / \sqrt{N_{\text{conv}}}$ (`PAR-06`).
+    pub mean_pull_err: f64,
     /// Sample median of pulls $(\hat\mu - \mu_{\text{inj}}) / \sigma_{\hat\mu}$.
     /// For `"envelope"` cells, uses the true asymmetric 1σ envelope error toward $\mu_{\text{inj}}$ (`PAR-05`).
     pub median_pull: f64,
@@ -3766,18 +5098,44 @@ pub struct BiasCellSummary {
     /// $\sqrt{\pi/2} \cdot \text{pull\_width} / \sqrt{N_{\text{conv}}} \approx 1.2533 \cdot \sigma_{\text{pull}} / \sqrt{N}$
     /// (`PAR-06`).
     pub median_pull_se: f64,
+    /// Alias of [`Self::median_pull_se`] for uniform `*_err` naming across all summaries (`PAR-06`).
+    pub median_pull_err: f64,
     /// Sample standard deviation of pulls.
     pub pull_width: f64,
+    /// Asymptotic standard error of `pull_width` (fourth-moment / kurtosis-adjusted SE of sample SD,
+    /// falling back to $\sigma_{\text{pull}} / \sqrt{2(N_{\text{conv}} - 1)}$ when $N < 4$, `PAR-06`).
+    pub pull_width_err: f64,
     /// Mean raw signal-strength bias $\langle \hat\mu - \mu_{\text{inj}} \rangle$.
     pub mean_bias_mu: f64,
+    /// Standard error of raw signal-strength bias `mean_bias_mu`: $\sigma_{\text{bias}} / \sqrt{N_{\text{conv}}}$ (`PAR-06`).
+    pub bias_err: f64,
     /// Empirical 68% coverage. For `"envelope"` cells, computed from the exact constrained
     /// envelope test $2(\mathrm{NLL}_{\text{env}}(\mu_{\text{inj}}) - \mathrm{NLL}_{\text{env}}(\hat\mu)) \le 1.0$ (`PAR-05`).
     pub coverage_68: f64,
+    /// Exact binomial standard error on `coverage_68` (with 68.3% Clopper–Pearson boundary guard when $k \in \{0, N\}$, `PAR-06`).
+    pub coverage_68_err: f64,
+    /// Empirical 95% coverage. For `"envelope"` cells, computed from the exact constrained
+    /// envelope test $2(\mathrm{NLL}_{\text{env}}(\mu_{\text{inj}}) - \mathrm{NLL}_{\text{env}}(\hat\mu)) \le 3.8415$ (`PAR-05`).
+    pub coverage_95: f64,
+    /// Exact binomial standard error on `coverage_95` (with 68.3% Clopper–Pearson boundary guard when $k \in \{0, N\}$, `PAR-06`).
+    pub coverage_95_err: f64,
+    /// Profile-likelihood envelope 68% coverage (`coverage_68` for `"envelope"` cells, `PAR-05`).
+    pub envelope_coverage_68: f64,
+    /// Standard error on `envelope_coverage_68` (`PAR-05`, `PAR-06`).
+    pub envelope_coverage_68_err: f64,
+    /// Profile-likelihood envelope median pull (`median_pull` for `"envelope"` cells, `PAR-05`).
+    pub envelope_median_pull: f64,
+    /// Profile-likelihood envelope mean pull (`mean_pull` for `"envelope"` cells, `PAR-05`).
+    pub envelope_mean_pull: f64,
+    /// Standard error on `envelope_mean_pull` (`PAR-05`, `PAR-06`).
+    pub envelope_mean_pull_err: f64,
     /// Diagnostic winning-candidate Hesse median pull (equals `median_pull` for fixed-combo cells;
     /// lets `"envelope"` cells be compared directly against the naive winner-Hesse approximation, `PAR-05`).
     pub hesse_median_pull: f64,
     /// Diagnostic winning-candidate Hesse 68% coverage (equals `coverage_68` for fixed-combo cells, `PAR-05`).
     pub hesse_coverage_68: f64,
+    /// Exact binomial standard error on `hesse_coverage_68` (`PAR-06`).
+    pub hesse_coverage_68_err: f64,
     /// Three-state statistical verdict (`Pass`, `Inconclusive`, `Fail`) incorporating `median_pull_se` (`PAR-06`).
     pub verdict: BiasVerdict,
     /// `true` iff `|median_pull| > pull_threshold + 2 * median_pull_se` (statistically significant exceedance, `PAR-06`).
@@ -3826,13 +5184,41 @@ impl BiasStudyResult {
                 obj.insert("n_converged".into(), json!(c.n_converged));
                 obj.insert("n_toys".into(), json!(c.n_toys));
                 obj.insert("mean_pull".into(), opt_num(c.mean_pull));
+                obj.insert("mean_pull_err".into(), opt_num(c.mean_pull_err));
                 obj.insert("median_pull".into(), opt_num(c.median_pull));
                 obj.insert("median_pull_se".into(), opt_num(c.median_pull_se));
+                obj.insert("median_pull_err".into(), opt_num(c.median_pull_err));
                 obj.insert("pull_width".into(), opt_num(c.pull_width));
+                obj.insert("pull_width_err".into(), opt_num(c.pull_width_err));
                 obj.insert("mean_bias_mu".into(), opt_num(c.mean_bias_mu));
+                obj.insert("bias_err".into(), opt_num(c.bias_err));
                 obj.insert("coverage_68".into(), opt_num(c.coverage_68));
+                obj.insert("coverage_68_err".into(), opt_num(c.coverage_68_err));
+                obj.insert("coverage_95".into(), opt_num(c.coverage_95));
+                obj.insert("coverage_95_err".into(), opt_num(c.coverage_95_err));
+                obj.insert(
+                    "envelope_coverage_68".into(),
+                    opt_num(c.envelope_coverage_68),
+                );
+                obj.insert(
+                    "envelope_coverage_68_err".into(),
+                    opt_num(c.envelope_coverage_68_err),
+                );
+                obj.insert(
+                    "envelope_median_pull".into(),
+                    opt_num(c.envelope_median_pull),
+                );
+                obj.insert("envelope_mean_pull".into(), opt_num(c.envelope_mean_pull));
+                obj.insert(
+                    "envelope_mean_pull_err".into(),
+                    opt_num(c.envelope_mean_pull_err),
+                );
                 obj.insert("hesse_median_pull".into(), opt_num(c.hesse_median_pull));
                 obj.insert("hesse_coverage_68".into(), opt_num(c.hesse_coverage_68));
+                obj.insert(
+                    "hesse_coverage_68_err".into(),
+                    opt_num(c.hesse_coverage_68_err),
+                );
                 obj.insert("verdict".into(), json!(c.verdict.as_json_str()));
                 obj.insert(
                     "statistically_significant_bias".into(),
@@ -3932,13 +5318,35 @@ fn extract_poi_val_err(fit: &FitResult, poi_name: &str, poi_idx: usize) -> Optio
     }
 }
 
-/// Per-toy sample for bias-study aggregation: `(bias_mu, pull, covered_68, hesse_pull, hesse_cov)`.
-type BiasSample = (f64, f64, bool, f64, bool);
+/// Per-toy sample for bias-study aggregation:
+/// `(bias_mu, pull, covered_68, covered_95, hesse_pull, hesse_cov)`.
+type BiasSample = (f64, f64, bool, bool, f64, bool);
 
-/// Compute the true discrete-envelope asymmetric pull and exact 68% envelope coverage for one toy
+/// Compute exact binomial standard error for coverage count `k` out of `n`, using the exact
+/// 68.27% Clopper–Pearson boundary half-width when `k == 0` or `k == n` so coverage SE never
+/// falsely collapses to zero at small toy counts (`PAR-06`).
+fn binomial_coverage_se(k: usize, n: usize) -> f64 {
+    if n == 0 {
+        return f64::NAN;
+    }
+    let nf = n as f64;
+    if k == 0 || k >= n {
+        1.0 - (1.0 - 0.682_689_492_137_086_f64).powf(1.0 / nf)
+    } else {
+        let p = (k as f64) / nf;
+        let v = p * (1.0 - p) / nf;
+        if v > 0.0 {
+            v.sqrt()
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Compute the true discrete-envelope asymmetric pull and exact 68% & 95% envelope coverage for one toy
 /// (`PAR-05`):
-/// - 68% coverage uses **1** constrained envelope fit at `mu_inj`:
-///   `2 * (NLL_env(mu_inj) - NLL_env(r_hat)) <= 1.0`.
+/// - 68% and 95% coverage use **1** constrained envelope fit at `mu_inj`:
+///   `2 * (NLL_env(mu_inj) - NLL_env(r_hat)) <= 1.0` (68%) and `<= 3.8415` (95%).
 /// - Asymmetric envelope pull uses **1** one-sided envelope 1σ crossing toward `mu_inj`
 ///   (`sigma_- = r_hat - r_lo` if `r_hat > mu_inj`, `sigma_+ = r_hi - r_hat` if `r_hat < mu_inj`).
 /// - Also records the winning candidate's Hesse pull and coverage for diagnostic comparison.
@@ -3968,10 +5376,11 @@ fn compute_envelope_toy_sample(
     let hesse_cov = bias.abs() <= hesse_err;
 
     if bias.abs() <= 1e-12 * (1.0 + hesse_err) {
-        return Some((bias, 0.0, true, hesse_pull, hesse_cov));
+        return Some((bias, 0.0, true, true, hesse_pull, hesse_cov));
     }
 
     let target_2dnll = 2.0 * DELTA_NLL_1SIGMA; // 1.0 on 2*DeltaNLL (0.5 on DeltaNLL)
+    let target_2dnll_95 = 2.0 * DELTA_NLL_95_1D; // 3.8414588 on 2*DeltaNLL
     let eval_delta_minus_1 = |x: f64| -> f64 {
         let fixed = [(poi_name.to_string(), x)];
         match fit_discrete_with(
@@ -3989,7 +5398,7 @@ fn compute_envelope_toy_sample(
         }
     };
 
-    // 1. Exact 68% envelope coverage via ONE constrained envelope evaluation at mu_inj.
+    // 1. Exact 68% and 95% envelope coverage via ONE constrained envelope evaluation at mu_inj.
     let mut f_cache: Vec<(f64, f64)> = vec![(r_hat, -target_2dnll)];
     let f_inj = eval_delta_minus_1(mu_inj);
     if !f_inj.is_finite() {
@@ -3998,6 +5407,7 @@ fn compute_envelope_toy_sample(
     f_cache.push((mu_inj, f_inj));
     let delta_inj = f_inj + target_2dnll;
     let covered_68 = delta_inj <= target_2dnll;
+    let covered_95 = delta_inj <= target_2dnll_95;
 
     // 2. Exact one-sided 1-sigma envelope crossing toward mu_inj.
     let dir = if mu_inj < r_hat { -1.0 } else { 1.0 };
@@ -4008,7 +5418,14 @@ fn compute_envelope_toy_sample(
     let bracket: Option<(f64, f64)> = if f_inj >= 0.0 {
         if f_inj <= 1e-4 {
             let sigma_env = (mu_inj - r_hat).abs();
-            return (sigma_env > 0.0).then_some((bias, bias / sigma_env, covered_68, hesse_pull, hesse_cov));
+            return (sigma_env > 0.0).then_some((
+                bias,
+                bias / sigma_env,
+                covered_68,
+                covered_95,
+                hesse_pull,
+                hesse_cov,
+            ));
         }
         // Already bracketed strictly between r_hat (f = -1) and mu_inj (f > 0).
         // Use a single quadratic-profile probe `r_hat + (mu_inj - r_hat) / sqrt(delta_inj)` to
@@ -4026,6 +5443,7 @@ fn compute_envelope_toy_sample(
                         bias,
                         bias / sigma_env,
                         covered_68,
+                        covered_95,
                         hesse_pull,
                         hesse_cov,
                     ));
@@ -4088,7 +5506,14 @@ fn compute_envelope_toy_sample(
         .unwrap_or(0.5 * (a + b));
     let sigma_env = (x_cross - r_hat).abs();
     if sigma_env.is_finite() && sigma_env > 0.0 {
-        Some((bias, bias / sigma_env, covered_68, hesse_pull, hesse_cov))
+        Some((
+            bias,
+            bias / sigma_env,
+            covered_68,
+            covered_95,
+            hesse_pull,
+            hesse_cov,
+        ))
     } else {
         None
     }
@@ -4108,7 +5533,8 @@ fn sample_median(values: &[f64]) -> f64 {
     }
 }
 
-/// Summarize collected `(bias_mu, pull, covered_68, hesse_pull, hesse_cov)` samples for one bias-study cell.
+/// Summarize collected `(bias_mu, pull, covered_68, covered_95, hesse_pull, hesse_cov)` samples
+/// for one bias-study cell with exact standard errors on EVERY summary metric (`PAR-05`, `PAR-06`).
 fn summarize_bias_cell(
     truth_label: String,
     fit_label: String,
@@ -4126,13 +5552,26 @@ fn summarize_bias_cell(
             n_converged: 0,
             n_toys,
             mean_pull: f64::NAN,
+            mean_pull_err: f64::NAN,
             median_pull: f64::NAN,
             median_pull_se: f64::NAN,
+            median_pull_err: f64::NAN,
             pull_width: f64::NAN,
+            pull_width_err: f64::NAN,
             mean_bias_mu: f64::NAN,
+            bias_err: f64::NAN,
             coverage_68: 0.0,
+            coverage_68_err: f64::NAN,
+            coverage_95: 0.0,
+            coverage_95_err: f64::NAN,
+            envelope_coverage_68: 0.0,
+            envelope_coverage_68_err: f64::NAN,
+            envelope_median_pull: f64::NAN,
+            envelope_mean_pull: f64::NAN,
+            envelope_mean_pull_err: f64::NAN,
             hesse_median_pull: f64::NAN,
             hesse_coverage_68: 0.0,
+            hesse_coverage_68_err: f64::NAN,
             verdict: BiasVerdict::Fail,
             statistically_significant_bias: false,
             passed: false,
@@ -4141,27 +5580,70 @@ fn summarize_bias_cell(
     }
 
     let nf = n_converged as f64;
-    let pulls: Vec<f64> = samples.iter().map(|&(_, p, _, _, _)| p).collect();
-    let hesse_pulls: Vec<f64> = samples.iter().map(|&(_, _, _, hp, _)| hp).collect();
+    let biases: Vec<f64> = samples.iter().map(|&(b, _, _, _, _, _)| b).collect();
+    let pulls: Vec<f64> = samples.iter().map(|&(_, p, _, _, _, _)| p).collect();
+    let hesse_pulls: Vec<f64> = samples.iter().map(|&(_, _, _, _, hp, _)| hp).collect();
     let mean_pull = pulls.iter().sum::<f64>() / nf;
-    let mean_bias_mu = samples.iter().map(|&(b, _, _, _, _)| b).sum::<f64>() / nf;
-    let n_cov = samples.iter().filter(|&&(_, _, cov, _, _)| cov).count();
-    let coverage_68 = n_cov as f64 / nf;
-    let n_hesse_cov = samples.iter().filter(|&&(_, _, _, _, hc)| hc).count();
+    let mean_bias_mu = biases.iter().sum::<f64>() / nf;
+    let n_cov68 = samples.iter().filter(|&&(_, _, cov, _, _, _)| cov).count();
+    let coverage_68 = n_cov68 as f64 / nf;
+    let coverage_68_err = binomial_coverage_se(n_cov68, n_converged);
+    let n_cov95 = samples.iter().filter(|&&(_, _, _, cov95, _, _)| cov95).count();
+    let coverage_95 = n_cov95 as f64 / nf;
+    let coverage_95_err = binomial_coverage_se(n_cov95, n_converged);
+    let n_hesse_cov = samples.iter().filter(|&&(_, _, _, _, _, hc)| hc).count();
     let hesse_coverage_68 = n_hesse_cov as f64 / nf;
+    let hesse_coverage_68_err = binomial_coverage_se(n_hesse_cov, n_converged);
 
     let median_pull = sample_median(&pulls);
     let hesse_median_pull = sample_median(&hesse_pulls);
 
-    let pull_width = if n_converged >= 2 {
+    let (pull_width, pull_width_err) = if n_converged >= 2 {
         let var: f64 = pulls
             .iter()
             .map(|&p| (p - mean_pull).powi(2))
             .sum::<f64>()
             / (nf - 1.0);
-        var.max(0.0).sqrt()
+        let sd = var.max(0.0).sqrt();
+        let se_sd = if n_converged >= 4 && sd > 1e-15 {
+            let mu4: f64 = pulls
+                .iter()
+                .map(|&p| (p - mean_pull).powi(4))
+                .sum::<f64>()
+                / nf;
+            let var_s2 = (mu4 - ((nf - 3.0) / (nf - 1.0)) * var * var) / nf;
+            if var_s2 > 0.0 && var_s2.is_finite() {
+                var_s2.sqrt() / (2.0 * sd)
+            } else {
+                sd / (2.0 * (nf - 1.0)).sqrt()
+            }
+        } else {
+            sd / (2.0 * (nf - 1.0)).sqrt()
+        };
+        (sd, se_sd)
     } else {
-        0.0
+        (0.0, f64::NAN)
+    };
+
+    let mean_pull_err = if n_converged >= 2 && pull_width.is_finite() {
+        pull_width / nf.sqrt()
+    } else {
+        f64::NAN
+    };
+
+    let bias_err = if n_converged >= 2 {
+        let var_b: f64 = biases
+            .iter()
+            .map(|&b| (b - mean_bias_mu).powi(2))
+            .sum::<f64>()
+            / (nf - 1.0);
+        if var_b > 0.0 && var_b.is_finite() {
+            (var_b / nf).sqrt()
+        } else {
+            0.0
+        }
+    } else {
+        f64::NAN
     };
 
     // Asymptotic standard error of the median pull: sqrt(pi / 2) * pull_width / sqrt(N) (`PAR-06`).
@@ -4171,6 +5653,7 @@ fn summarize_bias_cell(
     } else {
         f64::NAN
     };
+    let median_pull_err = median_pull_se;
 
     let (verdict, statistically_significant_bias, passed) = if !median_pull.is_finite() {
         (BiasVerdict::Fail, false, false)
@@ -4195,13 +5678,26 @@ fn summarize_bias_cell(
         n_converged,
         n_toys,
         mean_pull,
+        mean_pull_err,
         median_pull,
         median_pull_se,
+        median_pull_err,
         pull_width,
+        pull_width_err,
         mean_bias_mu,
+        bias_err,
         coverage_68,
+        coverage_68_err,
+        coverage_95,
+        coverage_95_err,
+        envelope_coverage_68: coverage_68,
+        envelope_coverage_68_err: coverage_68_err,
+        envelope_median_pull: median_pull,
+        envelope_mean_pull: mean_pull,
+        envelope_mean_pull_err: mean_pull_err,
         hesse_median_pull,
         hesse_coverage_68,
+        hesse_coverage_68_err,
         verdict,
         statistically_significant_bias,
         passed,
@@ -4342,7 +5838,8 @@ pub fn run_bias_study(
                                 let bias = r_hat - mu_inj;
                                 let pull = bias / r_err;
                                 let cov = bias.abs() <= r_err;
-                                fixed_samples[c_idx] = Some((bias, pull, cov, pull, cov));
+                                let cov95 = bias.abs() <= 1.959_963_984_540_054 * r_err;
+                                fixed_samples[c_idx] = Some((bias, pull, cov, cov95, pull, cov));
                             }
                             let better = match best_combo_idx {
                                 None => ev.penalized_nll.is_finite(),
@@ -4434,7 +5931,9 @@ pub fn run_bias_study(
                                     let bias = r_hat - mu_inj;
                                     let pull = bias / r_err;
                                     let cov = bias.abs() <= r_err;
-                                    fixed_samples[c_idx] = Some((bias, pull, cov, pull, cov));
+                                    let cov95 = bias.abs() <= 1.959_963_984_540_054 * r_err;
+                                    fixed_samples[c_idx] =
+                                        Some((bias, pull, cov, cov95, pull, cov));
                                 }
                             }
                         }

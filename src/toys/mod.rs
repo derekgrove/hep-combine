@@ -49,13 +49,14 @@ pub use feldman_cousins::{
 };
 pub use hybrid_new::{
     compare_crn_pair, eval_hypo_test, eval_hypo_test_crn, eval_hypo_test_crn_with_sequence,
-    eval_hypo_test_with_clb_refinement, generate_batch_script, hybrid_new_limit,
-    hybrid_new_limit_crn, hybrid_new_limit_crn_detailed, hybrid_new_significance,
-    hybrid_new_significance_importance, is_converged, limit_accuracy, limit_from_grid, load_grid,
-    load_grid_from_root, merge_grids, save_grid, summarize_crn_grid, BatchBackend, BatchBundle,
-    BatchConfig, CrnHybridNewResult, CrnPairSummary, CrnSummary, HybridNewGrid, HybridNewOptions,
-    HybridNewResult, HybridRule, HybridSignificanceResult, HypoTestPoint,
-    ImportanceSampledSignificance, ImportanceSamplingConfig, StopReason,
+    eval_hypo_test_importance, eval_hypo_test_with_clb_refinement, generate_batch_script,
+    hybrid_new_limit, hybrid_new_limit_crn, hybrid_new_limit_crn_detailed,
+    hybrid_new_significance, hybrid_new_significance_importance, is_converged, limit_accuracy,
+    limit_from_grid, load_grid, load_grid_from_root, merge_grids, save_grid, summarize_crn_grid,
+    BatchBackend, BatchBundle, BatchConfig, CrnHybridNewResult, CrnPairSummary, CrnSummary,
+    HybridNewGrid, HybridNewOptions, HybridNewResult, HybridRule, HybridSignificanceResult,
+    HypoTestPoint, ImportanceHypoTestPoint, ImportanceSampledSignificance,
+    ImportanceSamplingConfig, StopReason,
 };
 pub use lee::{
     chi2_to_one_sided_upcrossings, count_upcrossings, count_upcrossings_in_range,
@@ -544,6 +545,46 @@ pub(crate) fn bifur_gauss_cdf(x: f64, mode: f64, sigma_l: f64, sigma_r: f64) -> 
     }
 }
 
+/// Exact survival function $1 - F_{\mathrm{BifurGauss}}(x)$ computed without `1 - CDF`
+/// catastrophic cancellation in the far right tail.
+pub(crate) fn bifur_gauss_sf(x: f64, mode: f64, sigma_l: f64, sigma_r: f64) -> f64 {
+    if x == f64::NEG_INFINITY {
+        return 1.0;
+    }
+    if x == f64::INFINITY {
+        return 0.0;
+    }
+    if (sigma_l - sigma_r).abs() <= 1e-12 * sigma_l.max(sigma_r).max(1.0) {
+        return norm_sf((x - mode) / sigma_r);
+    }
+    let w_l = sigma_l / (sigma_l + sigma_r);
+    let w_r = 1.0 - w_l;
+    if x >= mode {
+        (2.0 * w_r * norm_sf((x - mode) / sigma_r)).clamp(0.0, 1.0)
+    } else {
+        (1.0 - 2.0 * w_l * norm_cdf((x - mode) / sigma_l)).clamp(0.0, 1.0)
+    }
+}
+
+/// Tail-safe interval probability $P(X \in [\mathrm{lo}, \mathrm{hi}])$ for a bifurcated Gaussian,
+/// avoiding catastrophic `1 - 1` cancellation when both bounds lie far into the right tail.
+fn bifur_gauss_interval_prob(lo: f64, hi: f64, mode: f64, sigma_l: f64, sigma_r: f64) -> f64 {
+    if hi <= lo {
+        return 0.0;
+    }
+    if lo >= mode {
+        (bifur_gauss_sf(lo, mode, sigma_l, sigma_r) - bifur_gauss_sf(hi, mode, sigma_l, sigma_r))
+            .max(0.0)
+    } else if hi <= mode {
+        (bifur_gauss_cdf(hi, mode, sigma_l, sigma_r) - bifur_gauss_cdf(lo, mode, sigma_l, sigma_r))
+            .max(0.0)
+    } else {
+        (1.0 - bifur_gauss_cdf(lo, mode, sigma_l, sigma_r)
+            - bifur_gauss_sf(hi, mode, sigma_l, sigma_r))
+        .max(0.0)
+    }
+}
+
 /// Exact inverse CDF of a bifurcated Gaussian (`RooBifurGauss`).
 pub(crate) fn bifur_gauss_icdf(p: f64, mode: f64, sigma_l: f64, sigma_r: f64) -> f64 {
     let p = p.clamp(1e-16, 1.0 - 1e-16);
@@ -692,7 +733,8 @@ pub(crate) fn gamma_icdf_truncated(shape: f64, lo: f64, hi: f64, u: f64) -> f64 
 }
 
 /// Exact log-PMF ratio $\ln P_{\mathrm{Pois}(\mu_0)}(n) - \ln P_{\mathrm{Pois}(\mu_q)}(n)$
-/// (accounting for optional truncation bounds `[lo, hi]`).
+/// computed strictly in log-space (avoiding ratio underflow/overflow and right-tail truncation
+/// cancellation across optional bounds `[lo, hi]`).
 pub(crate) fn poisson_log_pmf_ratio(n: f64, mu_0: f64, mu_q: f64, lo: f64, hi: f64) -> f64 {
     let mu_0 = mu_0.max(0.0);
     let mu_q = mu_q.max(0.0);
@@ -700,45 +742,89 @@ pub(crate) fn poisson_log_pmf_ratio(n: f64, mu_0: f64, mu_q: f64, lo: f64, hi: f
         return 0.0;
     }
     let mut delta = if mu_0 <= 0.0 {
-        if n == 0.0 {
+        let clamped0 = 0.0_f64.clamp(lo, hi);
+        if (n - clamped0).abs() <= 1e-12 {
+            if lo > 0.0 {
+                // Point mass at `lo` vs truncated Poisson(mu_q) evaluated at `n`:
+                // log P_0(n) = 0; subtract log P_q(n) below.
+                let k = n.round().max(0.0);
+                if mu_q <= 0.0 {
+                    return 0.0;
+                }
+                let log_pq_untrunc = -mu_q + k * mu_q.ln() - ln_gamma(k + 1.0);
+                let mut mass_q = poisson_interval_prob(mu_q, lo, hi);
+                if mass_q < 1e-300 {
+                    mass_q = 1e-300;
+                }
+                return -(log_pq_untrunc - mass_q.ln());
+            }
             mu_q
         } else {
             return f64::NEG_INFINITY;
         }
     } else if mu_q <= 0.0 {
-        if n == 0.0 {
+        let clamped0 = 0.0_f64.clamp(lo, hi);
+        if (n - clamped0).abs() <= 1e-12 {
+            if lo > 0.0 {
+                let k = n.round().max(0.0);
+                let log_p0_untrunc = -mu_0 + k * mu_0.ln() - ln_gamma(k + 1.0);
+                let mut mass_0 = poisson_interval_prob(mu_0, lo, hi);
+                if mass_0 < 1e-300 {
+                    mass_0 = 1e-300;
+                }
+                return log_p0_untrunc - mass_0.ln();
+            }
             -mu_0
         } else {
             return f64::INFINITY;
         }
+    } else if n == 0.0 {
+        mu_q - mu_0
     } else {
-        (mu_q - mu_0) + n * (mu_0 / mu_q).ln()
+        (mu_q - mu_0) + n * (mu_0.ln() - mu_q.ln())
     };
 
     if lo > 0.0 || hi.is_finite() {
-        let k_min = lo.max(0.0).ceil() as u64;
-        let trunc_mass = |mu: f64| -> f64 {
-            let p_below = if k_min == 0 {
-                0.0
-            } else {
-                poisson_cdf(mu, k_min - 1)
-            };
-            let p_upto = if hi.is_infinite() {
-                1.0
-            } else if hi < 0.0 {
-                0.0
-            } else {
-                poisson_cdf(mu, hi.floor() as u64)
-            };
-            (p_upto - p_below).max(1e-300)
-        };
-        delta -= trunc_mass(mu_0).ln() - trunc_mass(mu_q).ln();
+        let z0 = poisson_interval_prob(mu_0, lo, hi).max(1e-300);
+        let zq = poisson_interval_prob(mu_q, lo, hi).max(1e-300);
+        delta -= z0.ln() - zq.ln();
     }
     delta
 }
 
+/// Tail-safe interval probability $P(X \in [\mathrm{lo}, \mathrm{hi}])$ for $X \sim \mathrm{Pois}(\mu)$,
+/// using the regularized lower gamma survival function $P(X \ge k) = P(k, \mu)$ in the right tail
+/// to avoid `1 - 1` cancellation.
+fn poisson_interval_prob(mu: f64, lo: f64, hi: f64) -> f64 {
+    if hi < 0.0 || hi < lo {
+        return 0.0;
+    }
+    let k_min = lo.max(0.0).ceil() as u64;
+    let p_below = if k_min == 0 {
+        0.0
+    } else {
+        poisson_cdf(mu, k_min - 1)
+    };
+    if p_below > 0.5 && mu > 0.0 && mu.is_finite() {
+        let sf_lo = gamma_lr(k_min as f64, mu).clamp(0.0, 1.0);
+        let sf_hi = if hi.is_infinite() {
+            0.0
+        } else {
+            gamma_lr((hi.floor() as u64 + 1) as f64, mu).clamp(0.0, 1.0)
+        };
+        (sf_lo - sf_hi).max(0.0)
+    } else {
+        let p_upto = if hi.is_infinite() {
+            1.0
+        } else {
+            poisson_cdf(mu, hi.floor() as u64)
+        };
+        (p_upto - p_below).max(0.0)
+    }
+}
+
 /// Exact log-PDF ratio $\ln p_{\mathrm{BifurGauss}}(x \mid \mathrm{mode}_0) - \ln p_{\mathrm{BifurGauss}}(x \mid \mathrm{mode}_q)$
-/// (accounting for optional truncation bounds `[lo, hi]`).
+/// (accounting for optional truncation bounds `[lo, hi]` without right-tail cancellation).
 pub(crate) fn bifur_gauss_log_pdf_ratio(
     x: f64,
     mode_0: f64,
@@ -757,12 +843,8 @@ pub(crate) fn bifur_gauss_log_pdf_ratio(
     let sq = if dq >= 0.0 { sigma_r } else { sigma_l };
     let mut delta = -0.5 * (d0 / s0).powi(2) + 0.5 * (dq / sq).powi(2);
     if !lo.is_infinite() || !hi.is_infinite() {
-        let z0 = (bifur_gauss_cdf(hi, mode_0, sigma_l, sigma_r)
-            - bifur_gauss_cdf(lo, mode_0, sigma_l, sigma_r))
-        .max(1e-300);
-        let zq = (bifur_gauss_cdf(hi, mode_q, sigma_l, sigma_r)
-            - bifur_gauss_cdf(lo, mode_q, sigma_l, sigma_r))
-        .max(1e-300);
+        let z0 = bifur_gauss_interval_prob(lo, hi, mode_0, sigma_l, sigma_r).max(1e-300);
+        let zq = bifur_gauss_interval_prob(lo, hi, mode_q, sigma_l, sigma_r).max(1e-300);
         delta -= z0.ln() - zq.ln();
     }
     delta
@@ -815,6 +897,26 @@ impl ToyGeneratorState {
 
     pub(crate) fn bb_x_hat(&self) -> &[f64] {
         &self.bb_x_hat
+    }
+
+    /// Build a custom-proposal [`ToyGeneratorState`] (e.g., exponentially tilted bin expectations
+    /// and shifted global-observable centers for deficit-regime importance sampling) sharing the
+    /// exact same [`Self::sample_one`] draw semantics as the target distribution.
+    pub(crate) fn with_proposal(
+        &self,
+        base_params: Vec<f64>,
+        expected_counts: Vec<f64>,
+        bb_x_hat: Vec<f64>,
+    ) -> Self {
+        ToyGeneratorState {
+            mode: self.mode,
+            base_params,
+            expected_counts,
+            bb_x_hat,
+            fixed_poi_indices: self.fixed_poi_indices.clone(),
+            signal_strength: self.signal_strength,
+            metric: OnceLock::new(),
+        }
     }
 
     /// Lazily compute and cache the Asimov Fisher-information [`crate::fit::Metric`] at

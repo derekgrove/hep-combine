@@ -11,6 +11,7 @@
 use std::sync::Arc;
 
 use serde::Serialize;
+use serde_json::{json, Value};
 use statrs::distribution::{ContinuousCDF, Normal};
 
 use crate::discrete::{fit_discrete_with, DiscreteModel, EnvelopeStrategy};
@@ -3615,5 +3616,709 @@ pub fn check_asymptotic_validity_typed<L: ProfileableLikelihood>(
         total_expected_signal_bins,
         low_count_signal_bins,
         warnings,
+    })
+}
+
+// ============================================================================
+// 7. Per-Result Asymptotic Validity Scoring (Wave 5 Beyond-Combine R&D)
+// ============================================================================
+
+/// Qualitative validity classification of asymptotic (Wilks / Wald / CCGV) approximations for a
+/// specific likelihood model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum AsymptoticRegime {
+    /// High-count, interior-point, near-quadratic regime (`score >= 0.75`): asymptotic limits and
+    /// significances are trustworthy without toys.
+    Reliable,
+    /// Intermediate regime (`0.50 <= score < 0.75`): moderate non-quadraticity, sparse bins, or
+    /// boundary-active nuisances; consider spot-checking with frequentist toys.
+    Borderline,
+    /// Asymptotic breakdown (`score < 0.50`): low Poisson counts, severe non-Gaussianity, active
+    /// nuisance bounds, or confirmed toy-vs-asymptotic discrepancy; `HybridNew` toys recommended.
+    Unreliable,
+}
+
+impl AsymptoticRegime {
+    /// Canonical lowercase label for logs and JSON output.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AsymptoticRegime::Reliable => "reliable",
+            AsymptoticRegime::Borderline => "borderline",
+            AsymptoticRegime::Unreliable => "unreliable",
+        }
+    }
+}
+
+/// Configuration for [`assess_asymptotic_validity`].
+#[derive(Debug, Clone)]
+pub struct AsymptoticValidityOptions {
+    /// Confidence level at which asymptotic limits and optional toy calibration are probed
+    /// (default `0.95`).
+    pub cl: f64,
+    /// Minimum fraction of total Fisher sensitivity $\sum_j S_j^2 / \max(B_j, 10^{-6})$ for a
+    /// bin to be classified as signal-sensitive (default `0.05`, i.e. 5%).
+    pub sensitivity_threshold: f64,
+    /// Relative box-boundary tolerance used to detect boundary-active nuisances (default `1e-3`).
+    pub bound_tol: f64,
+    /// Optional adaptive toy calibration batch size (e.g., `Some(150)` or `Some(200)`). When set,
+    /// runs a small B-only + S+B toy calibration batch whenever `regime != AsymptoticRegime::Reliable`
+    /// (or always when `always_run_toy_check` is `true`).
+    pub toy_check_count: Option<usize>,
+    /// If `true` and `toy_check_count` is `Some(_)`, run the toy calibration check even when cheap
+    /// deterministic indicators classify the model as [`AsymptoticRegime::Reliable`].
+    pub always_run_toy_check: bool,
+    /// Deterministic RNG seed for the optional adaptive toy calibration batch (default `123456`).
+    pub toy_seed: u64,
+    /// Toy generation prescription for the optional calibration check (default `Frequentist`).
+    pub toy_mode: crate::toys::ToyMode,
+    /// Test statistic for the optional calibration check (default `Lhc`).
+    pub test_stat: crate::toys::TestStatKind,
+}
+
+impl Default for AsymptoticValidityOptions {
+    fn default() -> Self {
+        Self {
+            cl: 0.95,
+            sensitivity_threshold: 0.05,
+            bound_tol: 1e-3,
+            toy_check_count: None,
+            always_run_toy_check: false,
+            toy_seed: 123456,
+            toy_mode: crate::toys::ToyMode::Frequentist,
+            test_stat: crate::toys::TestStatKind::Lhc,
+        }
+    }
+}
+
+impl AsymptoticValidityOptions {
+    /// Enable optional adaptive toy calibration with `n_toys` toys per hypothesis.
+    pub fn with_toy_check(mut self, n_toys: usize) -> Self {
+        self.toy_check_count = Some(n_toys);
+        self
+    }
+
+    /// Force the optional toy calibration check to run even in the `Reliable` regime.
+    pub fn with_always_run_toy_check(mut self, always: bool) -> Self {
+        self.always_run_toy_check = always;
+        self
+    }
+
+    /// Set the confidence level for probing asymptotic limits and toy calibration.
+    pub fn with_cl(mut self, cl: f64) -> Self {
+        self.cl = cl;
+        self
+    }
+
+    /// Set the deterministic RNG seed for the optional toy calibration batch.
+    pub fn with_toy_seed(mut self, seed: u64) -> Self {
+        self.toy_seed = seed;
+        self
+    }
+
+    /// Set the toy generation mode for the optional calibration check.
+    pub fn with_toy_mode(mut self, mode: crate::toys::ToyMode) -> Self {
+        self.toy_mode = mode;
+        self
+    }
+}
+
+/// Results of a small adaptive B-only / S+B toy calibration check comparing asymptotic `p_b` /
+/// `CLs` against empirical frequentist toys at the asymptotic exclusion crossing `r_probe`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ToyCalibrationCheck {
+    /// Signal strength at which asymptotic and empirical toy `CLs` / `p_b` were compared.
+    pub r_probe: f64,
+    /// Number of S+B toys evaluated.
+    pub n_toys: usize,
+    /// Number of B-only toys evaluated.
+    pub n_b_toys: usize,
+    /// Asymptotic background-only p-value $p_b = 1 - \mathrm{CL}_b^{\mathrm{asym}}$.
+    pub asymptotic_pb: f64,
+    /// Asymptotic $\mathrm{CL}_b^{\mathrm{asym}}$.
+    pub asymptotic_clb: f64,
+    /// Empirical toy background-only p-value $p_b = 1 - \mathrm{CL}_b^{\mathrm{toy}}$.
+    pub toy_pb: f64,
+    /// Empirical toy $\mathrm{CL}_b^{\mathrm{toy}}$.
+    pub toy_clb: f64,
+    /// Binomial/Clopper–Pearson 1σ uncertainty on `toy_clb`.
+    pub toy_clb_err: f64,
+    /// Asymptotic $\mathrm{CL}_s(r_{\mathrm{probe}})$.
+    pub asymptotic_cls: f64,
+    /// Empirical toy $\mathrm{CL}_s(r_{\mathrm{probe}})$.
+    pub toy_cls: f64,
+    /// Uncertainty on `toy_cls`.
+    pub toy_cls_err: f64,
+    /// Standardized discrepancy $|{\mathrm{CL}_s^{\mathrm{toy}}} - {\mathrm{CL}_s^{\mathrm{asym}}}| / \sigma({\mathrm{CL}_s^{\mathrm{toy}}})$.
+    pub z_discrepancy: f64,
+}
+
+/// Comprehensive per-result asymptotic validity score combining cheap deterministic Poisson,
+/// Asimov-quadraticity, and boundary-regularity indicators with an optional adaptive toy check.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AsymptoticValidityScore {
+    /// Primary POI name inspected.
+    pub poi_name: String,
+    /// Confidence level at which the validity score was computed.
+    pub cl: f64,
+    /// Composite validity score in `[0.0, 1.0]` (`1.0` = textbook asymptotic regime, `< 0.5` =
+    /// unreliable / toys recommended).
+    pub score: f64,
+    /// Qualitative asymptotic regime (`Reliable`, `Borderline`, or `Unreliable`).
+    pub regime: AsymptoticRegime,
+    /// `true` when frequentist toys (`HybridNew`) are recommended instead of relying solely on
+    /// asymptotic formulas.
+    pub recommend_toys: bool,
+    /// Number of unmasked bins meeting the signal-sensitivity threshold.
+    pub sensitive_bin_count: usize,
+    /// Minimum B-only expected count across signal-sensitive bins.
+    pub sensitive_bin_min_expected_b: f64,
+    /// Minimum S+B expected count across signal-sensitive bins (evaluated at S+B best fit when
+    /// $\hat{r} > 0$, otherwise at nominal $r = 1$).
+    pub sensitive_bin_min_expected_sb: f64,
+    /// Signal-weighted effective Poisson count
+    /// $N_{\mathrm{eff}} = \bigl(\sum_j S_j^2 / \max(B_j, 10^{-6})\bigr)^3 / \bigl(\sum_j |S_j|^3 / \max(B_j, 10^{-6})^2\bigr)^2$
+    /// (equals $B$ for a single bin, $K B$ for $K$ identical bins, and is invariant to zero-signal control regions).
+    pub effective_count_n_eff: f64,
+    /// Local B-only Asimov curvature uncertainty $\sigma_A$ on the primary POI.
+    pub asimov_sigma: f64,
+    /// Exact B-only Asimov test statistic $q_A(\hat{r}_A + \sigma_A)$ (`1.0` for exact Wald quadratic).
+    pub asimov_q_1sigma: f64,
+    /// Exact B-only Asimov test statistic $q_A(\hat{r}_A + 2\sigma_A)$ (`4.0` for exact Wald quadratic).
+    pub asimov_q_2sigma: f64,
+    /// Maximum relative deviation between exact Asimov $q_A(r)$ and the pure Wald quadratic
+    /// $(r - \hat{r}_A)^2 / \sigma_A^2$ across $r = \hat{r}_A + 1\sigma_A, \hat{r}_A + 2\sigma_A$.
+    pub asimov_quadratic_deviation: f64,
+    /// Constrained or floating nuisance parameters (and active BB-lite parameters) sitting within
+    /// `opts.bound_tol` of a finite lower or upper box bound at the B-only or S+B best fit.
+    pub active_bound_nuisances: Vec<String>,
+    /// Count of signal-sensitive bins with `n_obs == 0` or `expected_b < 5.0`.
+    pub zero_count_sensitive_bins: usize,
+    /// Human-readable actionable diagnostic warnings.
+    pub warnings: Vec<String>,
+    /// Optional small adaptive toy calibration check comparing asymptotic vs toy `CLs` / `p_b`.
+    pub toy_calibration: Option<ToyCalibrationCheck>,
+}
+
+impl AsymptoticValidityScore {
+    /// Serialize this validity score to an RFC 8259 compliant JSON [`Value`] (representing any
+    /// non-finite floats as `null`).
+    pub fn to_json(&self) -> Value {
+        let opt_num = |v: f64| -> Value {
+            if v.is_finite() {
+                json!(v)
+            } else {
+                Value::Null
+            }
+        };
+        let toy_json = match &self.toy_calibration {
+            Some(tc) => json!({
+                "r_probe": opt_num(tc.r_probe),
+                "n_toys": tc.n_toys,
+                "n_b_toys": tc.n_b_toys,
+                "asymptotic_pb": opt_num(tc.asymptotic_pb),
+                "asymptotic_clb": opt_num(tc.asymptotic_clb),
+                "toy_pb": opt_num(tc.toy_pb),
+                "toy_clb": opt_num(tc.toy_clb),
+                "toy_clb_err": opt_num(tc.toy_clb_err),
+                "asymptotic_cls": opt_num(tc.asymptotic_cls),
+                "toy_cls": opt_num(tc.toy_cls),
+                "toy_cls_err": opt_num(tc.toy_cls_err),
+                "z_discrepancy": opt_num(tc.z_discrepancy),
+            }),
+            None => Value::Null,
+        };
+        json!({
+            "poi_name": self.poi_name,
+            "cl": opt_num(self.cl),
+            "score": opt_num(self.score),
+            "regime": self.regime.as_str(),
+            "recommend_toys": self.recommend_toys,
+            "sensitive_bin_count": self.sensitive_bin_count,
+            "sensitive_bin_min_expected_b": opt_num(self.sensitive_bin_min_expected_b),
+            "sensitive_bin_min_expected_sb": opt_num(self.sensitive_bin_min_expected_sb),
+            "effective_count_n_eff": opt_num(self.effective_count_n_eff),
+            "asimov_sigma": opt_num(self.asimov_sigma),
+            "asimov_q_1sigma": opt_num(self.asimov_q_1sigma),
+            "asimov_q_2sigma": opt_num(self.asimov_q_2sigma),
+            "asimov_quadratic_deviation": opt_num(self.asimov_quadratic_deviation),
+            "active_bound_nuisances": self.active_bound_nuisances,
+            "zero_count_sensitive_bins": self.zero_count_sensitive_bins,
+            "warnings": self.warnings,
+            "toy_calibration": toy_json,
+        })
+    }
+}
+
+fn is_value_near_bound(val: f64, lo: f64, hi: f64, bound_tol: f64) -> bool {
+    if !val.is_finite() {
+        return false;
+    }
+    if lo.is_finite() {
+        let span = if hi.is_finite() {
+            (hi - lo).abs().max(1e-12)
+        } else {
+            1.0_f64.max(lo.abs())
+        };
+        if val - lo <= bound_tol * span {
+            return true;
+        }
+    }
+    if hi.is_finite() {
+        let span = if lo.is_finite() {
+            (hi - lo).abs().max(1e-12)
+        } else {
+            1.0_f64.max(hi.abs())
+        };
+        if hi - val <= bound_tol * span {
+            return true;
+        }
+    }
+    false
+}
+
+/// Assess whether asymptotic (Wilks / Wald / CCGV) profile-likelihood approximations are valid
+/// for a binned [`Model`], combining deterministic small-sample, Asimov-quadraticity, and
+/// boundary-regularity indicators with an optional small adaptive toy calibration check.
+pub fn assess_asymptotic_validity(
+    model: &Model,
+    opts: &AsymptoticValidityOptions,
+) -> Result<AsymptoticValidityScore, String> {
+    model.validate_likelihood_typed().map_err(String::from)?;
+    let alpha = validate_cl_typed(opts.cl).map_err(String::from)?;
+    if !opts.sensitivity_threshold.is_finite()
+        || opts.sensitivity_threshold <= 0.0
+        || opts.sensitivity_threshold > 1.0
+    {
+        return Err(format!(
+            "assess_asymptotic_validity: sensitivity_threshold must be in (0, 1], got {}",
+            opts.sensitivity_threshold
+        ));
+    }
+    if !opts.bound_tol.is_finite() || opts.bound_tol < 0.0 {
+        return Err(format!(
+            "assess_asymptotic_validity: bound_tol must be finite and >= 0, got {}",
+            opts.bound_tol
+        ));
+    }
+    if let Some(0) = opts.toy_check_count {
+        return Err("assess_asymptotic_validity: toy_check_count must be >= 1 when set".into());
+    }
+
+    let poi_idx = model.primary_poi();
+    let poi_name = model.names[poi_idx].clone();
+
+    // 1. B-only conditional fit (r = 0) and unconstrained S+B fit.
+    let bonly_min = minimize(model, &[(poi_name.clone(), 0.0)], None, None)?;
+    let sb_min = minimize(model, &[], None, None)?;
+    let (exp_b, bb_b) = model.expected(&bonly_min.point);
+    let (_, bb_sb) = model.expected(&sb_min.point);
+
+    let mut p_r1 = bonly_min.point.clone();
+    p_r1[poi_idx] = 1.0;
+    let (exp_r1, _) = model.expected(&p_r1);
+
+    let r_hat_sb = sb_min.point[poi_idx];
+    let (exp_sb, _) = if r_hat_sb.is_finite() && r_hat_sb > 1e-6 {
+        model.expected(&sb_min.point)
+    } else {
+        (exp_r1.clone(), bb_b.clone())
+    };
+
+    // 2. Per-bin Fisher sensitivity S^2 / max(B, 1e-6), sensitive bin subset, and effective N_eff.
+    let n_bins = model.bins.len();
+    let mut bin_sens: Vec<(usize, f64, f64, f64)> = Vec::with_capacity(n_bins);
+    let mut total_sens = 0.0_f64;
+    let mut sum_s2_over_b = 0.0_f64;
+    let mut sum_s3_over_b2 = 0.0_f64;
+    let mut min_b_over_s = f64::INFINITY;
+
+    for j in 0..n_bins {
+        if model.channel_mask[j] {
+            continue;
+        }
+        let b_j = exp_b[j].max(0.0);
+        let s_j = (exp_r1[j] - exp_b[j]).abs();
+        let b_reg = b_j.max(1e-6);
+        let sens_j = (s_j * s_j) / b_reg;
+        if sens_j > 0.0 && sens_j.is_finite() {
+            total_sens += sens_j;
+            sum_s2_over_b += sens_j;
+            sum_s3_over_b2 += (s_j * s_j * s_j) / (b_reg * b_reg);
+            if b_j > 0.0 && s_j > 0.0 {
+                min_b_over_s = min_b_over_s.min(b_j / s_j);
+            }
+            bin_sens.push((j, sens_j, b_j, exp_sb[j].max(0.0)));
+        }
+    }
+
+    let mut sensitive_bins: Vec<(usize, f64, f64, f64)> = if total_sens > 0.0 {
+        bin_sens
+            .iter()
+            .copied()
+            .filter(|&(_, sens_j, _, _)| sens_j >= opts.sensitivity_threshold * total_sens)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // Fallback for finely binned histograms where no single bin exceeds the threshold alone:
+    // select the top bins accounting for >= 90% of total Fisher sensitivity.
+    if sensitive_bins.is_empty() && !bin_sens.is_empty() {
+        let mut sorted = bin_sens.clone();
+        sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut accum = 0.0;
+        for item in sorted {
+            sensitive_bins.push(item);
+            accum += item.1;
+            if accum >= 0.90 * total_sens {
+                break;
+            }
+        }
+    }
+
+    let sensitive_bin_count = sensitive_bins.len();
+    let sensitive_bin_min_expected_b = if sensitive_bins.is_empty() {
+        f64::NAN
+    } else {
+        sensitive_bins
+            .iter()
+            .map(|&(_, _, b_j, _)| b_j)
+            .fold(f64::INFINITY, f64::min)
+    };
+    let sensitive_bin_min_expected_sb = if sensitive_bins.is_empty() {
+        f64::NAN
+    } else {
+        sensitive_bins
+            .iter()
+            .map(|&(_, _, _, sb_j)| sb_j)
+            .fold(f64::INFINITY, f64::min)
+    };
+    let zero_count_sensitive_bins = sensitive_bins
+        .iter()
+        .filter(|&&(j, _, b_j, _)| model.n_obs[j] <= 0.0 || b_j < 5.0)
+        .count();
+
+    let effective_count_n_eff = if sum_s3_over_b2 > 0.0 && sum_s2_over_b > 0.0 {
+        let num = sum_s2_over_b * sum_s2_over_b * sum_s2_over_b;
+        let den = sum_s3_over_b2 * sum_s3_over_b2;
+        if den > 0.0 && num.is_finite() && den.is_finite() {
+            num / den
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    // 3. Active box-bound nuisances at B-only or S+B best fit (violating Wilks interior regularity).
+    let mut active_bound_nuisances: Vec<String> = Vec::new();
+    for k in 0..model.names.len() {
+        if model.constant.contains(&k) || model.pois.contains(&k) {
+            continue;
+        }
+        let (lo, hi) = model.bounds[k];
+        if !lo.is_finite() && !hi.is_finite() {
+            continue;
+        }
+        if is_value_near_bound(bonly_min.point[k], lo, hi, opts.bound_tol)
+            || is_value_near_bound(sb_min.point[k], lo, hi, opts.bound_tol)
+        {
+            active_bound_nuisances.push(model.names[k].clone());
+        }
+    }
+    for j in 0..n_bins {
+        if model.bb[j] && model.bb_frozen[j].is_none() {
+            let (lo, hi) = model.bb_effective_bounds(j);
+            if !lo.is_finite() && !hi.is_finite() {
+                continue;
+            }
+            if is_value_near_bound(bb_b[j], lo, hi, opts.bound_tol)
+                || is_value_near_bound(bb_sb[j], lo, hi, opts.bound_tol)
+            {
+                active_bound_nuisances.push(model.bb_names[j].clone());
+            }
+        }
+    }
+
+    // 4. Exact Asimov quadraticity check at r = r_A + 1*sigma_A and r = r_A + 2*sigma_A.
+    let asimov_raw = model
+        .generate_asimov_at_typed(0.0, false, &crate::quiet)
+        .or_else(|_| model.generate_asimov_at_typed(0.0, true, &crate::quiet))
+        .map_err(String::from)?;
+    let (_, orig_hi) = model.bounds[poi_idx];
+    let probe_hi = if orig_hi.is_finite() {
+        orig_hi.max(1e6)
+    } else {
+        orig_hi
+    };
+
+    // Estimate local Asimov Fisher sigma_A cleanly at r = 0 using an interior-padded Hesse fit
+    // (safely keeping B_j + r * S_j > 0 in every bin), falling back to a small-step profile probe.
+    let sigma_init = if total_sens > 1e-12 {
+        1.0 / total_sens.sqrt()
+    } else {
+        1.0
+    };
+    let neg_pad = if min_b_over_s.is_finite() && min_b_over_s > 0.0 {
+        (0.05 * min_b_over_s).min(0.1 * sigma_init)
+    } else {
+        0.05 * sigma_init
+    };
+    let asimov_work = asimov_raw.with_poi_bounds(0.0, probe_hi);
+    let mut asim = ProfileCache::new_typed(&asimov_work).map_err(String::from)?;
+    let r_a = asim.best_r();
+
+    let mut asimov_sigma = f64::NAN;
+    if neg_pad > 1e-12 {
+        let asim_interior = asimov_raw.with_poi_bounds(-neg_pad, probe_hi);
+        if let Ok(fr) = fit(&asim_interior, &[], Some(&bonly_min.point), &crate::quiet) {
+            if let Some(pos) = fr.names.iter().position(|n| n == &poi_name) {
+                let se = fr.errors[pos];
+                if se.is_finite() && se > 1e-12 && se < 1e12 {
+                    asimov_sigma = se;
+                }
+            }
+        }
+    }
+    if !asimov_sigma.is_finite() {
+        let step = (0.05 * sigma_init).max(1e-4);
+        let qa_step = asim.q(r_a + step);
+        if qa_step.is_finite() && qa_step > 1e-12 {
+            asimov_sigma = step / qa_step.sqrt();
+        } else if let Some(s1) = estimate_profile_1sigma(&mut asim, r_a, 0.0, probe_hi) {
+            asimov_sigma = s1;
+        }
+    }
+
+    let (asimov_q_1sigma, asimov_q_2sigma, asimov_quadratic_deviation) =
+        if asimov_sigma.is_finite() && asimov_sigma > 0.0 {
+            let q1 = asim.q(r_a + asimov_sigma);
+            let q2 = asim.q(r_a + 2.0 * asimov_sigma);
+            let d1 = if q1.is_finite() {
+                (q1 - 1.0).abs()
+            } else {
+                f64::NAN
+            };
+            let d2 = if q2.is_finite() {
+                (q2 / 4.0 - 1.0).abs()
+            } else {
+                f64::NAN
+            };
+            let dev = match (d1.is_finite(), d2.is_finite()) {
+                (true, true) => d1.max(d2),
+                (true, false) => d1,
+                (false, true) => d2,
+                (false, false) => f64::NAN,
+            };
+            (q1, q2, dev)
+        } else {
+            (f64::NAN, f64::NAN, f64::NAN)
+        };
+
+    // 5. Composite validity score in [0.0, 1.0] and actionable warnings.
+    let mut warnings: Vec<String> = Vec::new();
+    let mut score = 1.0_f64;
+
+    if sensitive_bin_count == 0 {
+        score *= 0.25;
+        warnings.push(
+            "no signal-sensitive unmasked bins found; asymptotic limit sensitivity is degenerate"
+                .into(),
+        );
+    } else {
+        // (a) Effective Poisson count N_eff and sparse/zero sensitive bins.
+        if effective_count_n_eff < 5.0 {
+            let frac = (effective_count_n_eff / 5.0).clamp(0.0, 1.0);
+            score *= 0.20 + 0.45 * frac;
+            warnings.push(format!(
+                "low signal-weighted effective count N_eff = {:.2} (< 5.0; min sensitive B = {:.2}, S+B = {:.2}): discrete Poisson regime invalidates Wilks/Wald asymptotics — run HybridNew toys",
+                effective_count_n_eff, sensitive_bin_min_expected_b, sensitive_bin_min_expected_sb
+            ));
+        } else if effective_count_n_eff < 20.0 {
+            let frac = ((effective_count_n_eff - 5.0) / 15.0).clamp(0.0, 1.0);
+            score *= 0.65 + 0.35 * frac;
+            warnings.push(format!(
+                "moderate signal-weighted effective count N_eff = {:.2} (< 20.0; min sensitive B = {:.2}): consider cross-checking asymptotic limits with HybridNew toys",
+                effective_count_n_eff, sensitive_bin_min_expected_b
+            ));
+        }
+
+        if zero_count_sensitive_bins > 0 {
+            let frac_low = (zero_count_sensitive_bins as f64) / (sensitive_bin_count as f64);
+            score *= 1.0 - 0.35 * frac_low;
+            let any_zero_obs = sensitive_bins
+                .iter()
+                .any(|&(j, _, _, _)| model.n_obs[j] <= 0.0);
+            if any_zero_obs && sensitive_bin_min_expected_b < 5.0 {
+                score *= 0.85;
+            }
+            warnings.push(format!(
+                "{zero_count_sensitive_bins} of {sensitive_bin_count} signal-sensitive bin(s) have n_obs == 0 or expected_b < 5.0 (min expected_b = {:.2})",
+                sensitive_bin_min_expected_b
+            ));
+        }
+    }
+
+    // (b) Asimov quadratic deviation (non-Gaussianity / Wilks breakdown).
+    if !asimov_quadratic_deviation.is_finite() {
+        score *= 0.40;
+        warnings.push(
+            "could not evaluate Asimov profile quadraticity at 1σ/2σ; run HybridNew toys".into(),
+        );
+    } else if asimov_quadratic_deviation > 0.35 {
+        let factor = (0.65 - 0.9 * (asimov_quadratic_deviation - 0.35)).max(0.20);
+        score *= factor;
+        warnings.push(format!(
+            "strong Asimov non-quadraticity ({:.1}% deviation from Wald parabola: q_A(1σ)={:.3}, q_A(2σ)={:.3}): Wilks/Wald approximation breaks down — run HybridNew toys",
+            100.0 * asimov_quadratic_deviation,
+            asimov_q_1sigma,
+            asimov_q_2sigma
+        ));
+    } else if asimov_quadratic_deviation > 0.10 {
+        let factor = 0.95 - 1.2 * (asimov_quadratic_deviation - 0.10);
+        score *= factor;
+        if asimov_quadratic_deviation > 0.15 {
+            warnings.push(format!(
+                "moderate Asimov non-quadraticity ({:.1}% deviation from Wald parabola: q_A(1σ)={:.3}, q_A(2σ)={:.3})",
+                100.0 * asimov_quadratic_deviation,
+                asimov_q_1sigma,
+                asimov_q_2sigma
+            ));
+        }
+    } else {
+        score *= 1.0 - 0.5 * asimov_quadratic_deviation;
+    }
+
+    // (c) Active box-bound nuisances (Wilks interior-point regularity violation).
+    if !active_bound_nuisances.is_empty() {
+        let n_active = active_bound_nuisances.len();
+        let factor = if n_active == 1 {
+            0.72
+        } else {
+            (0.72 * 0.85_f64.powi((n_active - 1).min(4) as i32)).max(0.35)
+        };
+        score *= factor;
+        warnings.push(format!(
+            "{n_active} nuisance parameter(s) sitting on a box bound at best fit ({}): violates Wilks interior-point regularity",
+            active_bound_nuisances.join(", ")
+        ));
+    }
+
+    score = score.clamp(0.0, 1.0);
+    let mut regime = if score >= 0.75 {
+        AsymptoticRegime::Reliable
+    } else if score >= 0.50 {
+        AsymptoticRegime::Borderline
+    } else {
+        AsymptoticRegime::Unreliable
+    };
+
+    // 6. Optional small adaptive toy calibration check when not Reliable (or always_run_toy_check).
+    let mut toy_calibration: Option<ToyCalibrationCheck> = None;
+    if let Some(n_check) = opts.toy_check_count {
+        if regime != AsymptoticRegime::Reliable || opts.always_run_toy_check {
+            let asym_lim = crate::stats::limits(model, opts.cl, false, true, &crate::quiet)
+                .or_else(|_| crate::stats::limits(model, opts.cl, true, true, &crate::quiet))
+                .ok();
+            let z_cl = norm_isf(alpha);
+            let r_probe = asym_lim
+                .and_then(|l| l.observed.or(Some(l.expected[2])))
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or_else(|| {
+                    let base = if r_hat_sb.is_finite() {
+                        r_hat_sb.max(0.0)
+                    } else {
+                        0.0
+                    };
+                    let sig = if asimov_sigma.is_finite() && asimov_sigma > 0.0 {
+                        asimov_sigma
+                    } else {
+                        1.0
+                    };
+                    (base + z_cl * sig).max(0.25)
+                });
+
+            let data_work = prepare_data_model_typed(model, true).map_err(String::from)?;
+            let mut obs_cache = ProfileCache::new_typed(&data_work).map_err(String::from)?;
+            let (asymptotic_cls, _asym_clsb, asymptotic_clb) =
+                cls_at_r(&mut obs_cache, &mut asim, r_probe, true);
+            let asymptotic_pb = 1.0 - asymptotic_clb;
+
+            let toy_opts = crate::toys::HybridNewOptions {
+                test_stat: opts.test_stat,
+                toy_mode: opts.toy_mode,
+                rule: crate::toys::HybridRule::Cls,
+                cl: opts.cl,
+                toys_per_point: n_check,
+                seed: opts.toy_seed,
+                cls_acc: 0.0,
+                full_b_toys: true,
+                ..crate::toys::HybridNewOptions::default()
+            };
+            let pt = crate::toys::eval_hypo_test_with_clb_refinement(model, r_probe, &toy_opts)?;
+            let toy_pb = 1.0 - pt.clb;
+            let z_discrepancy =
+                if pt.cls.is_finite() && asymptotic_cls.is_finite() && pt.cls_err > 0.0 {
+                    (pt.cls - asymptotic_cls).abs() / pt.cls_err
+                } else if pt.clb.is_finite() && asymptotic_clb.is_finite() && pt.clb_err > 0.0 {
+                    (pt.clb - asymptotic_clb).abs() / pt.clb_err
+                } else {
+                    f64::NAN
+                };
+
+            if z_discrepancy.is_finite()
+                && z_discrepancy > 2.5
+                && (!pt.cls.is_finite() || (pt.cls - asymptotic_cls).abs() > 0.015)
+            {
+                warnings.push(format!(
+                    "toy calibration discrepancy at r = {}: asymptotic CLs = {:.4} vs toy CLs = {:.4} +/- {:.4} ({:.2}σ discrepancy)",
+                    g(r_probe, 4),
+                    asymptotic_cls,
+                    pt.cls,
+                    pt.cls_err,
+                    z_discrepancy
+                ));
+                if z_discrepancy > 3.0 && score >= 0.45 {
+                    score = 0.45;
+                    regime = AsymptoticRegime::Unreliable;
+                }
+            }
+
+            toy_calibration = Some(ToyCalibrationCheck {
+                r_probe,
+                n_toys: pt.q_sb.len(),
+                n_b_toys: pt.q_b.len(),
+                asymptotic_pb,
+                asymptotic_clb,
+                toy_pb,
+                toy_clb: pt.clb,
+                toy_clb_err: pt.clb_err,
+                asymptotic_cls,
+                toy_cls: pt.cls,
+                toy_cls_err: pt.cls_err,
+                z_discrepancy,
+            });
+        }
+    }
+
+    let recommend_toys = score < 0.50 || regime == AsymptoticRegime::Unreliable;
+
+    Ok(AsymptoticValidityScore {
+        poi_name,
+        cl: opts.cl,
+        score,
+        regime,
+        recommend_toys,
+        sensitive_bin_count,
+        sensitive_bin_min_expected_b,
+        sensitive_bin_min_expected_sb,
+        effective_count_n_eff,
+        asimov_sigma,
+        asimov_q_1sigma,
+        asimov_q_2sigma,
+        asimov_quadratic_deviation,
+        active_bound_nuisances,
+        zero_count_sensitive_bins,
+        warnings,
+        toy_calibration,
     })
 }
