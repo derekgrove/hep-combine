@@ -251,7 +251,7 @@ pub fn directional_decomposition(
         if is_ignored(idx) {
             continue;
         }
-        let (enll, egrad, ehess) = ex.nll_grad_hess(params[idx]);
+        let (enll, egrad, ehess) = ex.nll_grad_hess_with_gobs(params[idx], model.gobs[idx]);
         if !enll.is_finite() || !egrad.is_finite() || !ehess.is_finite() {
             return zero_decomp(f64::INFINITY);
         }
