@@ -105,7 +105,7 @@ sig_rebinned = hep_combine.apply_rebin_map(
 
 CLI option semantics track CMS Combine `v10.3.1` / `v11.1.0`; stored numerical oracles in the repository are measured against live **CMS Combine `v10.3.1`** (`ROOT 6.34.10` / `6.30.07`):
 
-### Repo-Reproducible Oracles (`hep-combine 1.2.2`, CI-Verified)
+### Repo-Reproducible Oracles (`hep-combine 2.0.0`, CI-Verified)
 
 | Artifact / Workflow | Measured Agreement vs Live CMS Combine `v10.3.1` |
 |---|---|

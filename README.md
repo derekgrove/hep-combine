@@ -21,7 +21,7 @@ cargo install hep-combine --no-default-features  # headless CLI without plotting
 
 ```toml
 [dependencies]
-hep-combine = "1.2"
+hep-combine = "2.0"
 ```
 
 Run native single-step subcommands directly on a text datacard, or symlink `combine` for a Combine-style CLI (writes safety-prefixed `hepCombine*.root` / `hepFitDiagnostics*.root` by default so official Combine files are never overwritten; pass `--combine-filenames` to write `higgsCombine*.root` / `fitDiagnostics*.root`):
@@ -135,7 +135,7 @@ The repository also includes the pure-Python reference package `hep-combine-ref`
 
 CLI option semantics track CMS Combine `v10.3.1` / `v11.1.0`; all stored numerical oracles in this repository are measured against live **CMS Combine `v10.3.1`** (`ROOT 6.34.10` / `6.30.07`). The tracked test suite comprises **74 test suites / 838+ tests** passing (0 failed; 4 wall-clock benchmark assertions marked `#[ignore]`).
 
-### 5.1 Repo-reproducible validation (`hep-combine 1.2.2`, CI-verified)
+### 5.1 Repo-reproducible validation (`hep-combine 2.0.0`, CI-verified)
 
 Every row below is directly reproducible from this repository via `cargo test --locked`:
 

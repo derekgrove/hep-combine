@@ -134,7 +134,7 @@ Each stamped JSON object carries a `provenance` block:
 ```json
 {
   "crate_name": "hep-combine",
-  "crate_version": "1.2.2",
+  "crate_version": "2.0.0",
   "command": "fit",
   "input_path": "card.txt",
   "input_sha256": "<64-char lowercase hex>",
