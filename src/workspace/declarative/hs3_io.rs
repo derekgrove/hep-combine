@@ -896,22 +896,71 @@ fn parse_hs3_function_by_kind(
             )?))
         }
         FuncKind::ProcessNormalization => {
-            let nominal = match obj.get("nominal") {
+            let nominal = match obj.get("nominal").or_else(|| obj.get("nominalValue")) {
                 Some(v) => parse_finite_f64(
                     v,
                     &format!("HS3 process_normalization '{name}'.nominal"),
                 )?,
                 None => 1.0,
             };
-            let sym_log_kappas = match obj.get("sym_log_kappas") {
+            let mut sym_log_kappas = match obj.get("sym_log_kappas") {
                 Some(v) => parse_sym_log_kappas(v, name)?,
                 None => Vec::new(),
             };
-            let asym_log_kappas = match obj.get("asym_log_kappas") {
+            if let Some(thetas_v) = obj.get("thetaList") {
+                let thetas =
+                    parse_string_list(thetas_v, &format!("HS3 process_normalization '{name}'.thetaList"))?;
+                let log_kappas = match obj.get("logKappa") {
+                    Some(lk_v) => {
+                        parse_f64_list(lk_v, &format!("HS3 process_normalization '{name}'.logKappa"))?
+                    }
+                    None => vec![0.0; thetas.len()],
+                };
+                if log_kappas.len() != thetas.len() {
+                    return Err(format!(
+                        "HS3 process_normalization '{name}': thetaList length {} != logKappa length {}",
+                        thetas.len(),
+                        log_kappas.len()
+                    ));
+                }
+                for (th, lk) in thetas.into_iter().zip(log_kappas) {
+                    sym_log_kappas.push((th, lk));
+                }
+            }
+            let mut asym_log_kappas = match obj.get("asym_log_kappas") {
                 Some(v) => parse_asym_log_kappas(v, name)?,
                 None => Vec::new(),
             };
-            let other_factors = match obj.get("other_factors") {
+            if let Some(athe_v) = obj.get("asymmThetaList") {
+                let athetas = parse_string_list(
+                    athe_v,
+                    &format!("HS3 process_normalization '{name}'.asymmThetaList"),
+                )?;
+                let alks = parse_nested_f64_list(
+                    obj,
+                    "logAsymmKappa",
+                    &format!("HS3 process_normalization '{name}'"),
+                )?;
+                if alks.len() != athetas.len() {
+                    return Err(format!(
+                        "HS3 process_normalization '{name}': asymmThetaList length {} != logAsymmKappa length {}",
+                        athetas.len(),
+                        alks.len()
+                    ));
+                }
+                for (th, pair) in athetas.into_iter().zip(alks) {
+                    if pair.len() != 2 {
+                        return Err(format!(
+                            "HS3 process_normalization '{name}': logAsymmKappa entry for '{th}' must have length 2"
+                        ));
+                    }
+                    asym_log_kappas.push((th, pair[0], pair[1]));
+                }
+            }
+            let other_factors = match obj
+                .get("other_factors")
+                .or_else(|| obj.get("otherFactorList"))
+            {
                 Some(v) => resolve_real_ref_list(v, &format!("{name}_other"), graph)?,
                 None => Vec::new(),
             };
@@ -923,8 +972,8 @@ fn parse_hs3_function_by_kind(
             })
         }
         FuncKind::AsymPow => Ok(RooFuncDef::AsymPow {
-            kappa_low: req_arg_field(obj, &["kappa_low"], name, "kappa_low", graph)?,
-            kappa_high: req_arg_field(obj, &["kappa_high"], name, "kappa_high", graph)?,
+            kappa_low: req_arg_field(obj, &["kappa_low", "kappaLow"], name, "kappa_low", graph)?,
+            kappa_high: req_arg_field(obj, &["kappa_high", "kappaHigh"], name, "kappa_high", graph)?,
             theta: req_arg_field(obj, &["theta"], name, "theta", graph)?,
         }),
         FuncKind::Spline1D => {
@@ -1470,6 +1519,52 @@ fn parse_hs3_distribution_by_kind(
             })
         }
         PdfKind::GenericPdf => {
+            let raw_type = obj.get("type").and_then(JsonValue::as_str).unwrap_or("");
+            if raw_type.eq_ignore_ascii_case("cms::ggzz_background_dist") {
+                check_allowed_keys(
+                    obj,
+                    &["name", "type", "m4l", "a1", "a2", "a3"],
+                    &format!("HS3 CMS::ggZZ_background_dist '{name}'"),
+                )?;
+                let m4l = req_arg_field(obj, &["m4l"], name, "m4l", graph)?;
+                let a1 = req_arg_field(obj, &["a1"], name, "a1", graph)?;
+                let a2 = req_arg_field(obj, &["a2"], name, "a2", graph)?;
+                let a3 = req_arg_field(obj, &["a3"], name, "a3", graph)?;
+                return Ok(RooPdfDef::GenericPdf {
+                    formula: "@1 * pow(@0, @2) * exp(-@3 * @0)".to_string(),
+                    dependents: vec![m4l, a1, a2, a3],
+                });
+            }
+            if raw_type.eq_ignore_ascii_case("cms::qqzz_background_dist") {
+                check_allowed_keys(
+                    obj,
+                    &["name", "type", "m4l", "a1", "a2", "a3", "a4"],
+                    &format!("HS3 CMS::qqZZ_background_dist '{name}'"),
+                )?;
+                let m4l = req_arg_field(obj, &["m4l"], name, "m4l", graph)?;
+                let a1 = req_arg_field(obj, &["a1"], name, "a1", graph)?;
+                let a2 = req_arg_field(obj, &["a2"], name, "a2", graph)?;
+                let a3 = req_arg_field(obj, &["a3"], name, "a3", graph)?;
+                let a4 = req_arg_field(obj, &["a4"], name, "a4", graph)?;
+                return Ok(RooPdfDef::GenericPdf {
+                    formula: "@1 * pow(@0 + @2, @3) * exp(-@4 * @0)".to_string(),
+                    dependents: vec![m4l, a1, a2, a3, a4],
+                });
+            }
+            check_allowed_keys(
+                obj,
+                &[
+                    "name",
+                    "type",
+                    "expression",
+                    "formula",
+                    "dependents",
+                    "args",
+                    "parameters",
+                    "observables",
+                ],
+                &format!("HS3 generic_dist '{name}'"),
+            )?;
             let raw = opt_string(obj, "expression")?
                 .or_else(|| opt_string(obj, "formula").ok().flatten())
                 .ok_or_else(|| format!("HS3 generic_dist '{name}' missing 'expression'"))?;
@@ -1865,7 +1960,11 @@ fn parse_hs3_distribution_by_kind(
         PdfKind::FastVerticalInterpHistPdf2D => {
             let x = req_arg_field(obj, &["x"], name, "x", graph)?;
             let y = req_arg_field(obj, &["y"], name, "y", graph)?;
-            let coefs = match obj.get("coefs").or_else(|| obj.get("coefficients")) {
+            let coefs = match obj
+                .get("coefs")
+                .or_else(|| obj.get("coefficients"))
+                .or_else(|| obj.get("coefList"))
+            {
                 Some(v) => resolve_real_ref_list(v, &format!("{name}_c"), graph)?,
                 None => Vec::new(),
             };
@@ -2002,6 +2101,9 @@ fn parse_hs3_distribution_by_kind(
             let x = req_arg_field(obj, &["x"], name, "x", graph)?;
             let m0 = req_arg_field(obj, &["m0", "mu", "median"], name, "m0", graph)?;
             let k = req_arg_field(obj, &["k", "sigma"], name, "k", graph)?;
+            let raw_type = obj.get("type").and_then(JsonValue::as_str).unwrap_or("");
+            let default_std = raw_type.eq_ignore_ascii_case("lognormal_dist")
+                || (obj.contains_key("mu") && obj.contains_key("sigma") && !obj.contains_key("m0") && !obj.contains_key("k"));
             let use_standard_parametrization = match obj
                 .get("use_standard_parametrization")
                 .or_else(|| obj.get("standard"))
@@ -2010,7 +2112,7 @@ fn parse_hs3_distribution_by_kind(
                     v,
                     &format!("HS3 lognormal '{name}'.use_standard_parametrization"),
                 )?,
-                None => false,
+                None => default_std,
             };
             Ok(RooPdfDef::Lognormal {
                 x,
@@ -2086,7 +2188,11 @@ fn parse_hs3_distribution_by_kind(
         PdfKind::FastVerticalInterpHistPdf => {
             let x = req_arg_field(obj, &["x"], name, "x", graph)?;
             let ctx = format!("HS3 fast_vertical_interp_hist '{name}'");
-            let coefs = match obj.get("coefs").or_else(|| obj.get("coefficients")) {
+            let coefs = match obj
+                .get("coefs")
+                .or_else(|| obj.get("coefficients"))
+                .or_else(|| obj.get("coefList"))
+            {
                 Some(v) => resolve_real_ref_list(v, &format!("{name}_c"), graph)?,
                 None => Vec::new(),
             };
@@ -3238,6 +3344,116 @@ fn export_hs3_var_param(var: &RooVarDef, include_bounds: bool) -> Result<JsonVal
     Ok(JsonValue::Object(p))
 }
 
+fn format_portable_expr_named(expr: &crate::formula::Expr, dependents: &[String]) -> Option<String> {
+    use crate::formula::{CmpOp, Expr, LogicOp};
+    match expr {
+        Expr::Number(v) => {
+            if v.is_sign_negative() {
+                Some(format!("({v})"))
+            } else {
+                Some(v.to_string())
+            }
+        }
+        Expr::Arg(i) => dependents.get(*i).cloned(),
+        Expr::Neg(e) => Some(format!("(-({}))", format_portable_expr_named(e, dependents)?)),
+        Expr::Not(e) => Some(format!("(!({}))", format_portable_expr_named(e, dependents)?)),
+        Expr::Binary('^', a, b) => Some(format!(
+            "pow({}, {})",
+            format_portable_expr_named(a, dependents)?,
+            format_portable_expr_named(b, dependents)?
+        )),
+        Expr::Binary(op, a, b) => Some(format!(
+            "({} {op} {})",
+            format_portable_expr_named(a, dependents)?,
+            format_portable_expr_named(b, dependents)?
+        )),
+        Expr::Compare(op, a, b) => {
+            let sym = match op {
+                CmpOp::Lt => "<",
+                CmpOp::Le => "<=",
+                CmpOp::Gt => ">",
+                CmpOp::Ge => ">=",
+                CmpOp::Eq => "==",
+                CmpOp::Ne => "!=",
+            };
+            Some(format!(
+                "({} {sym} {})",
+                format_portable_expr_named(a, dependents)?,
+                format_portable_expr_named(b, dependents)?
+            ))
+        }
+        Expr::Logic(op, a, b) => {
+            let sym = match op {
+                LogicOp::And => "&&",
+                LogicOp::Or => "||",
+            };
+            Some(format!(
+                "({} {sym} {})",
+                format_portable_expr_named(a, dependents)?,
+                format_portable_expr_named(b, dependents)?
+            ))
+        }
+        Expr::Ternary(c, t, f) => Some(format!(
+            "(({}) ? ({}) : ({}))",
+            format_portable_expr_named(c, dependents)?,
+            format_portable_expr_named(t, dependents)?,
+            format_portable_expr_named(f, dependents)?
+        )),
+        Expr::Call(name, args) => {
+            let mut inner = Vec::with_capacity(args.len());
+            for a in args {
+                inner.push(format_portable_expr_named(a, dependents)?);
+            }
+            Some(format!("{name}({})", inner.join(", ")))
+        }
+    }
+}
+
+/// Rewrite positional `@0`, `@1`, ... placeholders to named dependent identifiers (and `^` to
+/// `pow(a, b)` when present) for portable HS3 `v0.2` / `pyhs3` compatibility while preserving
+/// exact round-trip idempotency for formulas without `^`.
+fn rewrite_positional_to_named_hs3(expr: &str, dependents: &[String]) -> String {
+    if expr.contains('^') {
+        if let Ok(ast) = crate::formula::parse(expr) {
+            if let Some(rendered) = format_portable_expr_named(&ast, dependents) {
+                return rendered;
+            }
+        }
+    }
+    if dependents.is_empty() || !expr.contains('@') {
+        return expr.to_string();
+    }
+    let bytes = expr.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + 16);
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'@' {
+            let start = i + 1;
+            let mut end = start;
+            while end < len && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > start {
+                if let Ok(idx) = expr[start..end].parse::<usize>() {
+                    if let Some(dep_name) = dependents.get(idx) {
+                        out.push_str(dep_name);
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(ch) = expr[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 #[deny(clippy::wildcard_enum_match_arm)]
 fn export_hs3_function(name: &str, fdef: &RooFuncDef) -> Result<JsonValue, String> {
     let mut o = JsonMap::new();
@@ -3256,7 +3472,7 @@ fn export_hs3_function(name: &str, fdef: &RooFuncDef) -> Result<JsonValue, Strin
         } => {
             o.insert(
                 "expression".to_string(),
-                JsonValue::String(expression.clone()),
+                JsonValue::String(rewrite_positional_to_named_hs3(expression, dependents)),
             );
             o.insert("dependents".to_string(), json_string_vec(dependents));
         }
@@ -3680,7 +3896,10 @@ fn export_hs3_pdf(name: &str, pdef: &RooPdfDef) -> Result<JsonValue, String> {
             formula,
             dependents,
         } => {
-            o.insert("expression".to_string(), JsonValue::String(formula.clone()));
+            o.insert(
+                "expression".to_string(),
+                JsonValue::String(rewrite_positional_to_named_hs3(formula, dependents)),
+            );
             o.insert("dependents".to_string(), json_string_vec(dependents));
         }
         RooPdfDef::HistPdf {
