@@ -31,8 +31,23 @@ use crate::stats::{Limits, LimitsOptions, Significance, SignificanceOptions};
 /// Minimum event count in an unbinned channel to enable deterministic chunked `rayon` parallelization.
 const PARALLEL_EVENT_THRESHOLD: usize = 2048;
 
-/// Chunk size for deterministic parallel reduction across unbinned events.
-const PARALLEL_CHUNK_SIZE: usize = 512;
+/// Minimum chunk size for deterministic parallel reduction across unbinned events.
+const PARALLEL_CHUNK_SIZE_MIN: usize = 512;
+
+/// Maximum chunk size for deterministic parallel reduction across unbinned events.
+const PARALLEL_CHUNK_SIZE_MAX: usize = 8192;
+
+/// Target chunk count for large unbinned datasets.
+///
+/// The chunk size depends strictly on `n_events` (never on `rayon::current_num_threads()`),
+/// guaranteeing bitwise-identical reductions across thread counts while keeping chunks coarse
+/// enough to eliminate allocator and scheduling contention.
+const PARALLEL_TARGET_CHUNKS: usize = 128;
+
+#[inline]
+fn deterministic_unbinned_chunk_size(n_events: usize) -> usize {
+    (n_events / PARALLEL_TARGET_CHUNKS).clamp(PARALLEL_CHUNK_SIZE_MIN, PARALLEL_CHUNK_SIZE_MAX)
+}
 
 /// Positive half of the 8-point Gauss–Legendre rule `(node, weight)` on `[-1, 1]` for exact
 /// high-order continuous Asimov dataset quadrature.
@@ -1688,12 +1703,15 @@ impl ParametricModel {
             .any(|ch| !ch.is_masked() && ch.is_weighted())
     }
 
-    /// Compute the exact Huber–White / Langenbruch empirical score sandwich covariance
+    /// Compute the Huber–White / Langenbruch empirical score sandwich covariance
     /// $\Sigma_{\text{sandwich}} = H^{-1} J H^{-1}$ over the `free` parameter subset using
     /// [`ParametricChannel::per_event_gradients`].
     ///
-    /// - Unmasked unbinned channels contribute $J_{\text{unb}} = \sum_e w_e^2 g_e g_e^\top$ (restricted to `free`).
-    /// - Auxiliary constraints and any non-unbinned channels contribute their observed Hessian blocks to $J$.
+    /// - Unmasked unbinned channels contribute exact empirical score outer products
+    ///   $J_{\text{unb}} = \sum_e w_e^2 g_e g_e^\top$ (restricted to `free`).
+    /// - Auxiliary constraints and any non-unbinned channels contribute their observed Hessian
+    ///   blocks to $J$ via adaptive central finite differences (`adaptive_hessian` / `hessian_fg`)
+    ///   of exact analytic gradients.
     pub fn sandwich_covariance(
         &self,
         params: &[f64],
@@ -1741,7 +1759,8 @@ impl ParametricModel {
             }
         }
 
-        // 2. Add exact curvature contributions from constraints & any non-unbinned channels.
+        // 2. Add finite-difference curvature contributions (`adaptive_hessian` over exact
+        // gradients) from constraints & any non-unbinned channels.
         let mut non_unbinned = self.clone();
         for ch in &mut non_unbinned.channels {
             if matches!(ch, ParametricChannel::Unbinned { .. }) {
@@ -2384,13 +2403,75 @@ fn prepare_unbinned_components<'a>(
     })
 }
 
+/// Inline small-buffer accumulator avoiding per-chunk heap allocations (and cross-thread
+/// allocator lock contention) for typical unbinned models while scaling transparently to
+/// arbitrary component/parameter counts.
+enum SmallAccumVec<const N: usize> {
+    Inline { len: usize, buf: [f64; N] },
+    Heap(Vec<f64>),
+}
+
+impl<const N: usize> SmallAccumVec<N> {
+    #[inline]
+    fn zeros(len: usize) -> Self {
+        if len <= N {
+            Self::Inline {
+                len,
+                buf: [0.0_f64; N],
+            }
+        } else {
+            Self::Heap(vec![0.0_f64; len])
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[f64] {
+        match self {
+            Self::Inline { len, buf } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [f64] {
+        match self {
+            Self::Inline { len, buf } => &mut buf[..*len],
+            Self::Heap(v) => v.as_mut_slice(),
+        }
+    }
+}
+
 struct ChunkAccum {
     sum_ll: f64,
     sum_w: f64,
     sum_w_raw: f64,
     sum_w2_raw: f64,
-    sum_s: Vec<f64>,
-    grad_data: Vec<f64>,
+    sum_s: SmallAccumVec<8>,
+    grad_data: SmallAccumVec<16>,
+}
+
+/// Per-worker reusable scratch buffers initialized once per Rayon task via `map_init`.
+///
+/// Aligned to 128 bytes with inline small-buffer fast paths (`SmallAccumVec`) so hot per-event
+/// writes (`x_ev`, `comp_p`, `ev_grad`, `pdf_scratch.leaf_grad`) live in cache-line-isolated
+/// stack/inline storage with zero heap allocations and zero cross-core false sharing.
+#[repr(align(128))]
+struct UnbinnedChunkScratch {
+    x_ev: SmallAccumVec<8>,
+    comp_p: SmallAccumVec<8>,
+    ev_grad: SmallAccumVec<32>,
+    pdf_scratch: PreparedScratch,
+}
+
+impl UnbinnedChunkScratch {
+    fn new(n_obs: usize, n_comp: usize, n_params: usize, has_shape_grad: bool) -> Self {
+        Self {
+            x_ev: SmallAccumVec::zeros(n_obs),
+            comp_p: SmallAccumVec::zeros(n_comp),
+            ev_grad: SmallAccumVec::zeros(if has_shape_grad { n_params } else { 0 }),
+            pdf_scratch: PreparedScratch::new(n_params),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2403,29 +2484,23 @@ fn eval_unbinned_chunk(
     prep: &PreparedUnbinned<'_>,
     want_grad: bool,
     weight_squared: bool,
+    work: &mut UnbinnedChunkScratch,
 ) -> Result<ChunkAccum, String> {
     let n_comp = prep.pdfs.len();
-    let n_obs = data.columns.len();
 
     let mut sum_ll = 0.0_f64;
     let mut sum_w = 0.0_f64;
     let mut sum_w_raw = 0.0_f64;
     let mut sum_w2_raw = 0.0_f64;
-    let mut sum_s = vec![0.0_f64; n_comp];
-    let mut grad_data = if want_grad {
-        vec![0.0_f64; n_params]
-    } else {
-        Vec::new()
-    };
+    let mut sum_s_buf = SmallAccumVec::<8>::zeros(n_comp);
+    let mut grad_data_buf = SmallAccumVec::<16>::zeros(if want_grad { n_params } else { 0 });
+    let sum_s = sum_s_buf.as_mut_slice();
+    let grad_data = grad_data_buf.as_mut_slice();
 
-    let mut x_ev = vec![0.0_f64; n_obs];
-    let mut comp_p = vec![0.0_f64; n_comp];
-    let mut scratch = PreparedScratch::new(n_params);
-    let mut ev_grad = if want_grad && !prep.shape_active.is_empty() {
-        vec![0.0_f64; n_params]
-    } else {
-        Vec::new()
-    };
+    let x_ev = work.x_ev.as_mut_slice();
+    let comp_p = work.comp_p.as_mut_slice();
+    let ev_grad = work.ev_grad.as_mut_slice();
+    let scratch = &mut work.pdf_scratch;
     let has_shape_grad = want_grad && !prep.shape_active.is_empty();
 
     for e in range {
@@ -2433,7 +2508,7 @@ fn eval_unbinned_chunk(
             x_ev[d] = col[e];
         }
         // PAR-01 / PAR-03: never evaluate events outside the declared domain or active fit_ranges.
-        if !event_in_fit_ranges(&x_ev, domain, fit_ranges) {
+        if !event_in_fit_ranges(x_ev, domain, fit_ranges) {
             continue;
         }
         let w_raw = data.weights.as_ref().map_or(1.0, |ws| ws[e]);
@@ -2447,9 +2522,9 @@ fn eval_unbinned_chunk(
             for (c, cp) in comp_p.iter_mut().enumerate() {
                 let nu = prep.yields[c];
                 let p_c = if nu != 0.0 {
-                    prep.pdfs[c].eval_scaled_and_accum_grad(&x_ev, nu, &mut scratch, &mut ev_grad)?
+                    prep.pdfs[c].eval_scaled_and_accum_grad(x_ev, nu, scratch, ev_grad)?
                 } else {
-                    prep.pdfs[c].eval(&x_ev, &mut scratch)?
+                    prep.pdfs[c].eval(x_ev, scratch)?
                 };
                 *cp = p_c;
                 f_e += nu * p_c;
@@ -2463,7 +2538,7 @@ fn eval_unbinned_chunk(
             sum_w2_raw += w_raw * w_raw;
 
             let inv_f = we / f_e;
-            for (s, &cp) in sum_s.iter_mut().zip(&comp_p) {
+            for (s, &cp) in sum_s.iter_mut().zip(comp_p.iter()) {
                 *s += inv_f * cp;
             }
             for &idx in &prep.shape_active {
@@ -2471,7 +2546,7 @@ fn eval_unbinned_chunk(
             }
         } else {
             for (c, cp) in comp_p.iter_mut().enumerate() {
-                let p_c = prep.pdfs[c].eval(&x_ev, &mut scratch)?;
+                let p_c = prep.pdfs[c].eval(x_ev, scratch)?;
                 *cp = p_c;
                 f_e += prep.yields[c] * p_c;
             }
@@ -2485,7 +2560,7 @@ fn eval_unbinned_chunk(
 
             if want_grad && we != 0.0 {
                 let inv_f = we / f_e;
-                for (s, &cp) in sum_s.iter_mut().zip(&comp_p) {
+                for (s, &cp) in sum_s.iter_mut().zip(comp_p.iter()) {
                     *s += inv_f * cp;
                 }
             }
@@ -2497,8 +2572,8 @@ fn eval_unbinned_chunk(
         sum_w,
         sum_w_raw,
         sum_w2_raw,
-        sum_s,
-        grad_data,
+        sum_s: sum_s_buf,
+        grad_data: grad_data_buf,
     })
 }
 
@@ -2561,26 +2636,33 @@ fn eval_unbinned_channel(
         ));
     }
 
+    let n_obs = data.columns.len();
+    let has_shape_grad = want_grad && !prep.shape_active.is_empty();
     let (sum_ll, sum_w, sum_w_raw, sum_w2_raw, sum_s) = if n_events == 0 {
         (0.0, 0.0, 0.0, 0.0, vec![0.0; n_comp])
     } else if n_events >= PARALLEL_EVENT_THRESHOLD {
-        let n_chunks = n_events.div_ceil(PARALLEL_CHUNK_SIZE);
+        let chunk_size = deterministic_unbinned_chunk_size(n_events);
+        let n_chunks = n_events.div_ceil(chunk_size);
         let chunks: Result<Vec<ChunkAccum>, String> = (0..n_chunks)
             .into_par_iter()
-            .map(|ci| {
-                let start = ci * PARALLEL_CHUNK_SIZE;
-                let end = (start + PARALLEL_CHUNK_SIZE).min(n_events);
-                eval_unbinned_chunk(
-                    start..end,
-                    domain,
-                    fit_ranges,
-                    data,
-                    n_params,
-                    &prep,
-                    want_grad,
-                    weight_squared,
-                )
-            })
+            .map_init(
+                || UnbinnedChunkScratch::new(n_obs, n_comp, n_params, has_shape_grad),
+                |work, ci| {
+                    let start = ci * chunk_size;
+                    let end = (start + chunk_size).min(n_events);
+                    eval_unbinned_chunk(
+                        start..end,
+                        domain,
+                        fit_ranges,
+                        data,
+                        n_params,
+                        &prep,
+                        want_grad,
+                        weight_squared,
+                        work,
+                    )
+                },
+            )
             .collect();
         let chunks = chunks?;
         // Deterministic sequential reduction over chunks in index order.
@@ -2594,17 +2676,18 @@ fn eval_unbinned_channel(
             tot_w += ch.sum_w;
             tot_w_raw += ch.sum_w_raw;
             tot_w2_raw += ch.sum_w2_raw;
-            for (dst, &src) in tot_s.iter_mut().zip(&ch.sum_s) {
+            for (dst, &src) in tot_s.iter_mut().zip(ch.sum_s.as_slice()) {
                 *dst += src;
             }
             if want_grad {
-                for (dst, &src) in grad_out.iter_mut().zip(&ch.grad_data) {
+                for (dst, &src) in grad_out.iter_mut().zip(ch.grad_data.as_slice()) {
                     *dst += src;
                 }
             }
         }
         (tot_ll, tot_w, tot_w_raw, tot_w2_raw, tot_s)
     } else {
+        let mut work = UnbinnedChunkScratch::new(n_obs, n_comp, n_params, has_shape_grad);
         let ch = eval_unbinned_chunk(
             0..n_events,
             domain,
@@ -2614,13 +2697,20 @@ fn eval_unbinned_channel(
             &prep,
             want_grad,
             weight_squared,
+            &mut work,
         )?;
         if want_grad {
-            for (dst, &src) in grad_out.iter_mut().zip(&ch.grad_data) {
+            for (dst, &src) in grad_out.iter_mut().zip(ch.grad_data.as_slice()) {
                 *dst += src;
             }
         }
-        (ch.sum_ll, ch.sum_w, ch.sum_w_raw, ch.sum_w2_raw, ch.sum_s)
+        (
+            ch.sum_ll,
+            ch.sum_w,
+            ch.sum_w_raw,
+            ch.sum_w2_raw,
+            ch.sum_s.as_slice().to_vec(),
+        )
     };
 
     // Extended term weight scaling in weight-squared (RooFit SumW2Error) mode:
@@ -3241,6 +3331,8 @@ pub fn fit_parametric_with(
             warnings,
             point: full,
             at_bound: Vec::new(),
+            hessian_method: crate::fit::HessianMethod::FdStraddle,
+            kink_sites: Vec::new(),
         });
     }
 
@@ -3671,6 +3763,8 @@ pub fn fit_parametric_with(
         warnings,
         point,
         at_bound,
+        hessian_method: crate::fit::HessianMethod::FdStraddle,
+        kink_sites: Vec::new(),
     })
 }
 

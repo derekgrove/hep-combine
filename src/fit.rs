@@ -17,11 +17,28 @@
 use std::time::Instant;
 
 use nalgebra::{DMatrix, DVector};
+use serde::{Deserialize, Serialize};
 
 use crate::error::{EngineError, EngineResult};
 use crate::lbfgs;
-use crate::model::Model;
+use crate::model::{KinkSite, Model, NllScratch};
 use crate::pyfmt::g;
+
+/// Method used to compute the reported Hessian and covariance matrix in [`FitResult`] (`PROP-03`).
+///
+/// Reported covariances always use straddling finite differences ([`HessianMethod::FdStraddle`])
+/// so uncertainties stay well-behaved across non-smooth likelihood kinks (e.g. bifurcated Gaussian
+/// `param` constraints); exact forward-over-reverse Hessians ([`HessianMethod::Exact`]) are
+/// one-sided at kinks and are only used internally for Newton search directions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum HessianMethod {
+    /// Straddling finite differences of the analytic gradient (`hessian_fg`).
+    #[default]
+    FdStraddle,
+    /// Exact forward-over-reverse analytic Hessian (`krylov::exact_hessian`).
+    Exact,
+}
 
 /// Where a fit ended.
 #[non_exhaustive]
@@ -49,12 +66,17 @@ pub struct FitResult {
     pub eigenvalues: Vec<f64>,
     /// Its eigenvectors, as columns, in the order of `eigenvalues`.
     pub eigenvectors: DMatrix<f64>,
-    /// Conditions at the minimum that make the errors unreliable (`Model::warnings`).
+    /// Conditions at the minimum that make the errors unreliable (`Model::warnings` + kink warnings).
     pub warnings: Vec<String>,
     /// Every parameter of the model at the result, fixed ones included (in the order of `Model::names`).
     pub point: Vec<f64>,
     /// The free parameters that ended on a bound, held there by their gradient.
     pub at_bound: Vec<String>,
+    /// Method used to compute `covariance` and `errors` (always [`HessianMethod::FdStraddle`]
+    /// for reported binned covariances).
+    pub hessian_method: HessianMethod,
+    /// Non-smooth likelihood kink sites detected within `1e-5` of `point` (`PROP-03`).
+    pub kink_sites: Vec<KinkSite>,
 }
 
 impl FitResult {
@@ -77,6 +99,8 @@ impl FitResult {
             warnings: Vec::new(),
             point: Vec::new(),
             at_bound: Vec::new(),
+            hessian_method: HessianMethod::FdStraddle,
+            kink_sites: Vec::new(),
         }
     }
 
@@ -212,6 +236,8 @@ impl MinimizeResult {
             warnings: self.warnings.clone(),
             point: self.point.clone(),
             at_bound,
+            hessian_method: HessianMethod::FdStraddle,
+            kink_sites: Vec::new(),
         }
     }
 
@@ -308,23 +334,28 @@ impl Metric {
         let n_params = active_model.names.len();
         let n = free.len();
 
-        // Exact analytic Hessian via N parallel forward-over-reverse HVPs (zero FD step noise).
+        // Exact analytic Hessian via N parallel forward-over-reverse HVPs reusing per-thread
+        // `DualScratch` buffers (`PROP-07`, zero FD step noise, bit-reproducible across threads).
         let hvp_cols: Vec<Option<Vec<f64>>> = (0..n)
             .into_par_iter()
-            .map(|j| {
-                let mut e = vec![0.0; n_params];
-                e[free[j]] = 1.0;
-                let (v, _g, hv) = crate::krylov::nll_grad_hvp(active_model, point, &e);
-                if !v.is_finite() {
-                    return None;
-                }
-                let col: Vec<f64> = free.iter().map(|&i| hv[i]).collect();
-                if col.iter().all(|c| c.is_finite()) {
-                    Some(col)
-                } else {
-                    None
-                }
-            })
+            .map_init(
+                || (active_model.new_dual_scratch(), vec![0.0; n_params]),
+                |(scratch, e), j| {
+                    let k_j = free[j];
+                    e[k_j] = 1.0;
+                    let (v, _g, hv) = active_model.eval_dual_with_scratch(point, e, scratch);
+                    e[k_j] = 0.0;
+                    if !v.is_finite() {
+                        return None;
+                    }
+                    let col: Vec<f64> = free.iter().map(|&i| hv[i]).collect();
+                    if col.iter().all(|c| c.is_finite()) {
+                        Some(col)
+                    } else {
+                        None
+                    }
+                },
+            )
             .collect();
 
         let h = if hvp_cols.iter().all(Option::is_some) {
@@ -341,20 +372,7 @@ impl Metric {
             // Graceful fallback to finite-difference Hessian when exact HVP hits a non-finite branch.
             let bounds: Vec<(f64, f64)> = free.iter().map(|&i| active_model.bounds[i]).collect();
             let x_free: Vec<f64> = free.iter().map(|&i| point[i]).collect();
-            let fg = |x: &[f64]| {
-                let mut p = point.to_vec();
-                for (k, &idx) in free.iter().enumerate() {
-                    p[idx] = x[k];
-                }
-                let (v, gr) = active_model.nll_and_grad(&p);
-                let g_free: Vec<f64> = free.iter().map(|&i| gr[i]).collect();
-                if !v.is_finite() || g_free.iter().any(|c| !c.is_finite()) {
-                    (f64::INFINITY, vec![0.0; n])
-                } else {
-                    (v, g_free)
-                }
-            };
-            hessian_fg(&fg, &x_free, 1e-5, Some(&bounds))
+            hessian_model(active_model, point, &free, &x_free, 1e-5, Some(&bounds))
         };
 
         if !h.iter().all(|v| v.is_finite()) {
@@ -723,31 +741,33 @@ pub fn find_minima_from(
 /// A thread-safe `(value, gradient)` callback for Hessian finite differences.
 pub type ValueGradFn<'a> = dyn Fn(&[f64]) -> (f64, Vec<f64>) + Sync + 'a;
 
-/// The Hessian by finite differences of `(value, gradient)` `fg` at `x` with relative base `step`
-/// (the fit uses 1e-5), symmetrised: central differences using a per-parameter scale-relative step
-/// `h_k = step * scale_k` that accounts for parameter magnitude, bound span, and proximity to finite
-/// bounds, or adaptive / one-sided differences where a step would cross a box bound in `bounds` or a
-/// non-finite likelihood domain wall (such as negative expected bin yields when `r < 0`).
-pub fn hessian_fg(
-    fg: &ValueGradFn<'_>,
+/// Internal parallel finite-difference Hessian driver using `rayon::map_init` so model-backed
+/// callers can reuse per-thread scratch buffers without `RefCell` (`PROP-07`).
+fn hessian_fg_with_init<S, Init, F>(
+    init: Init,
+    fg: F,
     x: &[f64],
     step: f64,
     bounds: Option<&[(f64, f64)]>,
-) -> DMatrix<f64> {
+) -> DMatrix<f64>
+where
+    Init: Fn() -> S + Sync + Send,
+    F: Fn(&mut S, &[f64]) -> (f64, Vec<f64>) + Sync,
+{
     use rayon::prelude::*;
     use std::sync::OnceLock;
     let n = x.len();
     let at_bound = |i: usize| bounds.map_or((f64::NEG_INFINITY, f64::INFINITY), |b| b[i]);
     let g0_cell: OnceLock<Option<Vec<f64>>> = OnceLock::new();
-    let eval_ok = |p: &[f64]| -> Option<Vec<f64>> {
-        let (v, g) = fg(p);
+    let eval_ok = |st: &mut S, p: &[f64]| -> Option<Vec<f64>> {
+        let (v, g) = fg(st, p);
         (v.is_finite() && g.iter().all(|c| c.is_finite())).then_some(g)
     };
-    let get_g0 = || g0_cell.get_or_init(|| eval_ok(x)).as_deref();
+    let get_g0 = |st: &mut S| g0_cell.get_or_init(|| eval_ok(st, x)).as_deref();
     // the columns are independent: one gradient pair each
     let columns: Vec<Vec<f64>> = (0..n)
         .into_par_iter()
-        .map(|i| {
+        .map_init(init, |state, i| {
             let (lo, hi) = at_bound(i);
             if lo.is_finite() && hi.is_finite() && hi <= lo {
                 return vec![0.0; n];
@@ -790,8 +810,8 @@ pub fn hessian_fg(
                 up[i] = x[i] + step_i;
                 down[i] = x[i] - step_i;
                 let denom = up[i] - down[i];
-                let gu = eval_ok(&up);
-                let gd = eval_ok(&down);
+                let gu = eval_ok(state, &up);
+                let gd = eval_ok(state, &down);
                 match (gu, gd) {
                     (Some(gu), Some(gd)) if denom > 0.0 => {
                         return (0..n).map(|k| (gu[k] - gd[k]) / denom).collect();
@@ -802,14 +822,16 @@ pub fn hessian_fg(
                         for _ in 0..50 {
                             up[i] = x[i] + h;
                             down[i] = x[i] - h;
-                            if eval_ok(&down).is_some() {
+                            if eval_ok(state, &down).is_some() {
                                 // Back well away from the domain-wall pole (h <= dist/32) so curvature stays accurate.
                                 let safe_h = (h * 0.03125).max(min_h);
                                 up[i] = x[i] + safe_h;
                                 down[i] = x[i] - safe_h;
                                 let d_safe = up[i] - down[i];
                                 if d_safe > 0.0 {
-                                    if let (Some(gu_h), Some(gd_h)) = (eval_ok(&up), eval_ok(&down)) {
+                                    if let (Some(gu_h), Some(gd_h)) =
+                                        (eval_ok(state, &up), eval_ok(state, &down))
+                                    {
                                         return (0..n).map(|k| (gu_h[k] - gd_h[k]) / d_safe).collect();
                                     }
                                 }
@@ -817,7 +839,9 @@ pub fn hessian_fg(
                                 down[i] = x[i] - h;
                                 let d_h = up[i] - down[i];
                                 if d_h > 0.0 {
-                                    if let (Some(gu_h), Some(gd_h)) = (eval_ok(&up), eval_ok(&down)) {
+                                    if let (Some(gu_h), Some(gd_h)) =
+                                        (eval_ok(state, &up), eval_ok(state, &down))
+                                    {
                                         return (0..n).map(|k| (gu_h[k] - gd_h[k]) / d_h).collect();
                                     }
                                 }
@@ -827,7 +851,7 @@ pub fn hessian_fg(
                                 break;
                             }
                         }
-                        if let Some(g0) = get_g0() {
+                        if let Some(g0) = get_g0(state) {
                             let d_f = (x[i] + step_i) - x[i];
                             if d_f > 0.0 {
                                 return (0..n).map(|k| (gu[k] - g0[k]) / d_f).collect();
@@ -841,13 +865,15 @@ pub fn hessian_fg(
                         for _ in 0..50 {
                             up[i] = x[i] + h;
                             down[i] = x[i] - h;
-                            if eval_ok(&up).is_some() {
+                            if eval_ok(state, &up).is_some() {
                                 let safe_h = (h * 0.03125).max(min_h);
                                 up[i] = x[i] + safe_h;
                                 down[i] = x[i] - safe_h;
                                 let d_safe = up[i] - down[i];
                                 if d_safe > 0.0 {
-                                    if let (Some(gu_h), Some(gd_h)) = (eval_ok(&up), eval_ok(&down)) {
+                                    if let (Some(gu_h), Some(gd_h)) =
+                                        (eval_ok(state, &up), eval_ok(state, &down))
+                                    {
                                         return (0..n).map(|k| (gu_h[k] - gd_h[k]) / d_safe).collect();
                                     }
                                 }
@@ -855,7 +881,9 @@ pub fn hessian_fg(
                                 down[i] = x[i] - h;
                                 let d_h = up[i] - down[i];
                                 if d_h > 0.0 {
-                                    if let (Some(gu_h), Some(gd_h)) = (eval_ok(&up), eval_ok(&down)) {
+                                    if let (Some(gu_h), Some(gd_h)) =
+                                        (eval_ok(state, &up), eval_ok(state, &down))
+                                    {
                                         return (0..n).map(|k| (gu_h[k] - gd_h[k]) / d_h).collect();
                                     }
                                 }
@@ -865,7 +893,7 @@ pub fn hessian_fg(
                                 break;
                             }
                         }
-                        if let Some(g0) = get_g0() {
+                        if let Some(g0) = get_g0(state) {
                             let d_b = x[i] - (x[i] - step_i);
                             if d_b > 0.0 {
                                 return (0..n).map(|k| (g0[k] - gd[k]) / d_b).collect();
@@ -881,17 +909,17 @@ pub fn hessian_fg(
                             let d_c = up[i] - down[i];
                             let d_f = up[i] - x[i];
                             let d_b = x[i] - down[i];
-                            match (eval_ok(&up), eval_ok(&down)) {
+                            match (eval_ok(state, &up), eval_ok(state, &down)) {
                                 (Some(gu_h), Some(gd_h)) if d_c > 0.0 => {
                                     return (0..n).map(|k| (gu_h[k] - gd_h[k]) / d_c).collect();
                                 }
                                 (Some(gu_h), None) if d_f > 0.0 => {
-                                    if let Some(g0) = get_g0() {
+                                    if let Some(g0) = get_g0(state) {
                                         return (0..n).map(|k| (gu_h[k] - g0[k]) / d_f).collect();
                                     }
                                 }
                                 (None, Some(gd_h)) if d_b > 0.0 => {
-                                    if let Some(g0) = get_g0() {
+                                    if let Some(g0) = get_g0(state) {
                                         return (0..n).map(|k| (g0[k] - gd_h[k]) / d_b).collect();
                                     }
                                 }
@@ -903,17 +931,17 @@ pub fn hessian_fg(
                     }
                 }
             }
-            let Some(g0) = get_g0() else {
+            let Some(g0) = get_g0(state) else {
                 return vec![0.0; n];
             };
-            let try_forward = |up: &mut Vec<f64>| -> Option<Vec<f64>> {
+            let try_forward = |st: &mut S, up: &mut Vec<f64>| -> Option<Vec<f64>> {
                 let mut h = step_i;
                 for _ in 0..24 {
                     if x[i] + h <= hi {
                         up[i] = x[i] + h;
                         let d_f = up[i] - x[i];
                         if d_f > 0.0 {
-                            if let Some(gu) = eval_ok(up) {
+                            if let Some(gu) = eval_ok(st, up) {
                                 return Some((0..n).map(|k| (gu[k] - g0[k]) / d_f).collect());
                             }
                         }
@@ -922,14 +950,14 @@ pub fn hessian_fg(
                 }
                 None
             };
-            let try_backward = |down: &mut Vec<f64>| -> Option<Vec<f64>> {
+            let try_backward = |st: &mut S, down: &mut Vec<f64>| -> Option<Vec<f64>> {
                 let mut h = step_i;
                 for _ in 0..24 {
                     if x[i] - h >= lo {
                         down[i] = x[i] - h;
                         let d_b = x[i] - down[i];
                         if d_b > 0.0 {
-                            if let Some(gd) = eval_ok(down) {
+                            if let Some(gd) = eval_ok(st, down) {
                                 return Some((0..n).map(|k| (g0[k] - gd[k]) / d_b).collect());
                             }
                         }
@@ -939,20 +967,20 @@ pub fn hessian_fg(
                 None
             };
             if !can_down && can_up {
-                try_forward(&mut up)
-                    .or_else(|| try_backward(&mut down))
+                try_forward(state, &mut up)
+                    .or_else(|| try_backward(state, &mut down))
                     .unwrap_or_else(|| vec![0.0; n])
             } else if !can_up && can_down {
-                try_backward(&mut down)
-                    .or_else(|| try_forward(&mut up))
+                try_backward(state, &mut down)
+                    .or_else(|| try_forward(state, &mut up))
                     .unwrap_or_else(|| vec![0.0; n])
             } else if (hi - x[i]) >= (x[i] - lo) {
-                try_forward(&mut up)
-                    .or_else(|| try_backward(&mut down))
+                try_forward(state, &mut up)
+                    .or_else(|| try_backward(state, &mut down))
                     .unwrap_or_else(|| vec![0.0; n])
             } else {
-                try_backward(&mut down)
-                    .or_else(|| try_forward(&mut up))
+                try_backward(state, &mut down)
+                    .or_else(|| try_forward(state, &mut up))
                     .unwrap_or_else(|| vec![0.0; n])
             }
         })
@@ -964,6 +992,50 @@ pub fn hessian_fg(
         }
     }
     (&h + h.transpose()) * 0.5
+}
+
+/// The Hessian by finite differences of `(value, gradient)` `fg` at `x` with relative base `step`
+/// (the fit uses 1e-5), symmetrised: central differences using a per-parameter scale-relative step
+/// `h_k = step * scale_k` that accounts for parameter magnitude, bound span, and proximity to finite
+/// bounds, or adaptive / one-sided differences where a step would cross a box bound in `bounds` or a
+/// non-finite likelihood domain wall (such as negative expected bin yields when `r < 0`).
+pub fn hessian_fg(
+    fg: &ValueGradFn<'_>,
+    x: &[f64],
+    step: f64,
+    bounds: Option<&[(f64, f64)]>,
+) -> DMatrix<f64> {
+    hessian_fg_with_init(|| (), |(), p| fg(p), x, step, bounds)
+}
+
+/// Model-backed straddling finite-difference Hessian reusing per-thread [`NllScratch`] and
+/// full-parameter buffers via `rayon::map_init` (`PROP-07`, bit-reproducible across threads).
+fn hessian_model(
+    model: &Model,
+    base_full: &[f64],
+    free: &[usize],
+    x: &[f64],
+    step: f64,
+    bounds: Option<&[(f64, f64)]>,
+) -> DMatrix<f64> {
+    hessian_fg_with_init(
+        || (model.new_scratch(), base_full.to_vec()),
+        |(scratch, buf), p_free| {
+            for (k, &idx) in free.iter().enumerate() {
+                buf[idx] = p_free[k];
+            }
+            let (v, gr) = model.nll_and_grad_with_scratch(buf, scratch);
+            let g_free: Vec<f64> = free.iter().map(|&idx| gr[idx]).collect();
+            if !v.is_finite() || g_free.iter().any(|c| !c.is_finite()) {
+                (f64::INFINITY, vec![0.0; free.len()])
+            } else {
+                (v, g_free)
+            }
+        },
+        x,
+        step,
+        bounds,
+    )
 }
 
 /// The Hessian by finite differences of the gradient `grad` at `x` with `step` (the fit uses 1e-5), symmetrised:
@@ -1786,22 +1858,10 @@ pub fn hesse_typed(
             at_bound: Vec::new(),
         });
     }
-    let fg = |p_free: &[f64]| {
-        let mut p = full.clone();
-        for (k, &i) in free.iter().enumerate() {
-            p[i] = p_free[k];
-        }
-        let (v, gr) = model.nll_and_grad(&p);
-        let g_free: Vec<f64> = free.iter().map(|&i| gr[i]).collect();
-        if !v.is_finite() || g_free.iter().any(|c| !c.is_finite()) {
-            (f64::INFINITY, vec![0.0; free.len()])
-        } else {
-            (v, g_free)
-        }
-    };
-    let (nll, final_grad) = fg(&x);
+    let mut eval = SerialModelEval::new(model, &full, &free);
+    let (nll, final_grad) = eval.eval_fg(&x);
     let h = if nll.is_finite() {
-        hessian_fg(&fg, &x, 1e-5, Some(&bounds))
+        hessian_model(model, &full, &free, &x, 1e-5, Some(&bounds))
     } else {
         DMatrix::from_element(x.len(), x.len(), f64::NAN)
     };
@@ -1847,6 +1907,505 @@ pub fn minimize(
     metric: Option<&Metric>,
 ) -> Result<MinimizeResult, String> {
     minimize_typed(model, fixed, start, metric).map_err(String::from)
+}
+
+/// Serial reusable model evaluator holding one [`NllScratch`] and one full parameter buffer
+/// for allocation-free L-BFGS-B and Newton backtracking loops (`PROP-07`).
+struct SerialModelEval<'a> {
+    model: &'a Model,
+    free: &'a [usize],
+    full_buf: Vec<f64>,
+    scratch: NllScratch,
+}
+
+impl<'a> SerialModelEval<'a> {
+    fn new(model: &'a Model, base_full: &[f64], free: &'a [usize]) -> Self {
+        Self {
+            model,
+            free,
+            full_buf: base_full.to_vec(),
+            scratch: model.new_scratch(),
+        }
+    }
+
+    fn expand(&mut self, x: &[f64]) -> &[f64] {
+        for (k, &i) in self.free.iter().enumerate() {
+            self.full_buf[i] = x[k];
+        }
+        &self.full_buf
+    }
+
+    fn eval_f(&mut self, x: &[f64]) -> f64 {
+        for (k, &i) in self.free.iter().enumerate() {
+            self.full_buf[i] = x[k];
+        }
+        self.model
+            .nll_with_scratch(&self.full_buf, &mut self.scratch)
+    }
+
+    fn eval_fg(&mut self, x: &[f64]) -> (f64, Vec<f64>) {
+        for (k, &i) in self.free.iter().enumerate() {
+            self.full_buf[i] = x[k];
+        }
+        let (v, gr) = self
+            .model
+            .nll_and_grad_with_scratch(&self.full_buf, &mut self.scratch);
+        let g_free: Vec<f64> = self.free.iter().map(|&i| gr[i]).collect();
+        if !v.is_finite() || g_free.iter().any(|c| !c.is_finite()) {
+            (f64::INFINITY, vec![0.0; self.free.len()])
+        } else {
+            (v, g_free)
+        }
+    }
+}
+
+/// Run L-BFGS-B with optional diagonal coordinate scaling and optional constant objective offset
+/// subtraction (`f_shift`, applied ONLY inside the L-BFGS objective so `ftol` is offset-independent
+/// in Phase 1 while reported NLL always stays strictly raw, `PROP-01` / `PROP-07`).
+fn run_lbfgs_scaled(
+    eval: &mut SerialModelEval<'_>,
+    start_x: &[f64],
+    bounds: &[(f64, f64)],
+    scales: &[f64],
+    opts: &lbfgs::Options,
+    f_shift: Option<f64>,
+) -> (Vec<f64>, lbfgs::Outcome) {
+    if scales.iter().all(|&s| s == 1.0) {
+        let mut obj = |p: &[f64]| -> (f64, Vec<f64>) {
+            let (v, gr) = eval.eval_fg(p);
+            let f = match f_shift {
+                Some(s) if v.is_finite() => v - s,
+                _ => v,
+            };
+            (f, gr)
+        };
+        let out = lbfgs::minimize(&mut obj, start_x, bounds, opts);
+        (out.x.clone(), out)
+    } else {
+        let n_loc = start_x.len();
+        let u0: Vec<f64> = (0..n_loc)
+            .map(|i| start_x[i].clamp(bounds[i].0, bounds[i].1) / scales[i])
+            .collect();
+        let u_bounds: Vec<(f64, f64)> = (0..n_loc)
+            .map(|i| (bounds[i].0 / scales[i], bounds[i].1 / scales[i]))
+            .collect();
+        let mut xp = vec![0.0; n_loc];
+        let mut fg_scaled = |u: &[f64]| -> (f64, Vec<f64>) {
+            for i in 0..n_loc {
+                xp[i] = (u[i] * scales[i]).clamp(bounds[i].0, bounds[i].1);
+            }
+            let (v, mut gr) = eval.eval_fg(&xp);
+            for i in 0..n_loc {
+                gr[i] *= scales[i];
+            }
+            let f = match f_shift {
+                Some(s) if v.is_finite() => v - s,
+                _ => v,
+            };
+            (f, gr)
+        };
+        let out = lbfgs::minimize(&mut fg_scaled, &u0, &u_bounds, opts);
+        let x_phys: Vec<f64> = (0..n_loc)
+            .map(|i| (out.x[i] * scales[i]).clamp(bounds[i].0, bounds[i].1))
+            .collect();
+        (x_phys, out)
+    }
+}
+
+/// Run L-BFGS-B followed by the `REV-19` Gauss-Newton diagonal curvature-rescaling retry (using
+/// the same `opts` and `f_shift`, and gated on `max_ratio > 10.0` so Phase 1's iteration-limit
+/// stop never triggers an unnecessary retry on well-scaled models, `PROP-01`).
+fn run_lbfgs_with_rev19_retry(
+    bounds: &[(f64, f64)],
+    eval: &mut SerialModelEval<'_>,
+    start_x: &[f64],
+    scales: &[f64],
+    opts: &lbfgs::Options,
+    f_shift: Option<f64>,
+) -> (Vec<f64>, lbfgs::Outcome) {
+    let model = eval.model;
+    let free = eval.free;
+    let (mut x, mut res) = run_lbfgs_scaled(eval, start_x, bounds, scales, opts, f_shift);
+    if res.f.is_finite() {
+        let (raw_f, g_phys) = if scales.iter().all(|&s| s == 1.0) {
+            let rf = match f_shift {
+                Some(s) => res.f + s,
+                None => res.f,
+            };
+            (rf, res.gradient.clone())
+        } else {
+            eval.eval_fg(&x)
+        };
+        let diag = crate::krylov::hessian_diag(model, eval.expand(&x));
+        let lbfgs_ok = res.message.starts_with("CONVERGENCE")
+            && is_stationary_diagonal_edm(model, free, &x, &g_phys, bounds, raw_f, &diag);
+        if !lbfgs_ok {
+            let curv_scales: Vec<f64> = free
+                .iter()
+                .enumerate()
+                .map(|(k, &idx)| {
+                    let d = diag[idx];
+                    if d.is_finite() && d > 0.0 {
+                        let s = (1.0 / d.sqrt()).clamp(1e-15, 1e15);
+                        if (0.05..=20.0).contains(&s) { 1.0 } else { s }
+                    } else {
+                        scales[k]
+                    }
+                })
+                .collect();
+            let max_ratio = curv_scales
+                .iter()
+                .zip(scales)
+                .map(|(&a, &b)| (a / b).max(b / a))
+                .fold(1.0_f64, f64::max);
+            if max_ratio > 10.0 {
+                let (x2, res2) =
+                    run_lbfgs_scaled(eval, &x, bounds, &curv_scales, opts, f_shift);
+                if res2.f.is_finite() && res2.f <= res.f {
+                    x = x2;
+                    res = res2;
+                }
+            }
+        }
+    }
+    (x, res)
+}
+
+/// Solve the active-set Newton linear system `H_move * s = g_move` using diagonally equilibrated
+/// Cholesky (falling back to LU when ill-conditioned or indefinite), returning `(s, edm)`.
+fn solve_newton_system(
+    h_move: &DMatrix<f64>,
+    g_move: &DVector<f64>,
+) -> (Option<DVector<f64>>, Option<f64>) {
+    let m = g_move.len();
+    let solved = if m == 0 {
+        Some(DVector::zeros(0))
+    } else if !h_move.iter().all(|v| v.is_finite()) || !g_move.iter().all(|v| v.is_finite()) {
+        None
+    } else if let Some((d, h_eq)) = equilibrate_spd(h_move) {
+        if let Some(chol) = h_eq.cholesky() {
+            let l = chol.l();
+            let well_cond = (0..m).all(|r| l[(r, r)].is_finite() && l[(r, r)] > 1e-12);
+            if well_cond {
+                let g_eq = DVector::from_fn(m, |r, _| d[r] * g_move[r]);
+                let s_eq = chol.solve(&g_eq);
+                Some(DVector::from_fn(m, |r, _| d[r] * s_eq[r]))
+            } else {
+                h_move.clone().lu().solve(g_move)
+            }
+        } else {
+            h_move.clone().lu().solve(g_move)
+        }
+    } else {
+        h_move.clone().lu().solve(g_move)
+    };
+    let raw_edm = solved.as_ref().map(|sm| 0.5 * g_move.dot(sm));
+    (solved, raw_edm)
+}
+
+/// Recompute EDM `0.5 * g_move^T H_move^-1 g_move` consistent with `h` (`PROP-01`).
+fn compute_newton_edm(
+    h: &DMatrix<f64>,
+    x: &[f64],
+    grad: &[f64],
+    bounds: &[(f64, f64)],
+) -> f64 {
+    let n = x.len();
+    if h.nrows() != n
+        || h.ncols() != n
+        || grad.len() != n
+        || !h.iter().all(|v| v.is_finite())
+        || !grad.iter().all(|v| v.is_finite())
+    {
+        return f64::INFINITY;
+    }
+    let held = held_at_bound(x, grad, bounds);
+    let moving: Vec<usize> = (0..n).filter(|&i| !held[i]).collect();
+    let g_move = DVector::from_fn(moving.len(), |r, _| grad[moving[r]]);
+    let h_move = submatrix(h, &held.iter().map(|b| !b).collect::<Vec<_>>());
+    match solve_newton_system(&h_move, &g_move).1 {
+        Some(e) if e.is_finite() => e,
+        _ => f64::INFINITY,
+    }
+}
+
+/// Output of one guarded Newton polishing loop.
+struct NewtonLoopOutcome {
+    x: Vec<f64>,
+    h: DMatrix<f64>,
+    h_stale: bool,
+    h_is_fd: bool,
+    edm: f64,
+    steps: usize,
+}
+
+/// Run guarded Newton polishing with either guarded exact search Hessians (`exact_hessian` when
+/// finite and symmetric within `1e-8 * max_diag`, falling back to `hessian_model`) or FD
+/// `hessian_model`, preserving active-set bounds, shifted-Hessian saddle escape, and backtracking
+/// (`PROP-01`).
+#[allow(clippy::too_many_arguments)]
+fn run_newton_loop(
+    model: &Model,
+    base_full: &[f64],
+    free: &[usize],
+    fixed_indices: &[usize],
+    bounds: &[(f64, f64)],
+    eval: &mut SerialModelEval<'_>,
+    mut x: Vec<f64>,
+    caller_tolerance: f64,
+    polish_tolerance: f64,
+    max_newton: usize,
+    allow_exact_search_hessian: bool,
+    log: &dyn Fn(&str),
+) -> NewtonLoopOutcome {
+    let n = x.len();
+    // NumPy's clip: a NaN stays NaN
+    let clip = |v: Vec<f64>| -> Vec<f64> {
+        v.iter()
+            .zip(bounds)
+            .map(|(&v, &(lo, hi))| {
+                if v < lo {
+                    lo
+                } else if v > hi {
+                    hi
+                } else {
+                    v
+                }
+            })
+            .collect()
+    };
+    let mut edm = f64::INFINITY;
+    let mut h = DMatrix::zeros(n, n);
+    let mut h_stale = true;
+    let mut h_is_fd = false;
+    let mut steps = 0;
+
+    if eval.eval_fg(&x).0.is_finite() {
+        for it in 0..max_newton {
+            steps = it + 1;
+            let (f_old, gr) = eval.eval_fg(&x);
+            if !f_old.is_finite() || gr.iter().any(|c| !c.is_finite()) {
+                break;
+            }
+            if allow_exact_search_hessian {
+                let ex = crate::krylov::exact_hessian(model, eval.expand(&x), fixed_indices);
+                debug_assert_eq!(ex.free_indices, free);
+                let max_diag = (0..n)
+                    .map(|i| ex.matrix[(i, i)].abs())
+                    .fold(1.0_f64, f64::max);
+                if ex.is_finite()
+                    && max_diag.is_finite()
+                    && ex.max_asymmetry <= 1e-8 * max_diag
+                {
+                    h = ex.matrix;
+                    h_is_fd = false;
+                } else {
+                    h = hessian_model(model, base_full, free, &x, 1e-5, Some(bounds));
+                    h_is_fd = true;
+                }
+            } else {
+                h = hessian_model(model, base_full, free, &x, 1e-5, Some(bounds));
+                h_is_fd = true;
+            }
+            h_stale = false;
+
+            let held = held_at_bound(&x, &gr, bounds);
+            let moving: Vec<usize> = (0..n).filter(|&i| !held[i]).collect();
+            let g_old_inf = moving.iter().map(|&i| gr[i].abs()).fold(0.0_f64, f64::max);
+            let g_move = DVector::from_fn(moving.len(), |r, _| gr[moving[r]]);
+            let h_move = submatrix(&h, &held.iter().map(|b| !b).collect::<Vec<_>>());
+            let (solved, raw_edm) = solve_newton_system(&h_move, &g_move);
+            let step_move = match (solved, raw_edm) {
+                (Some(sm), Some(e)) if e.is_finite() && e >= 0.0 => {
+                    edm = e;
+                    let grad_polished = polish_tolerance >= caller_tolerance || g_old_inf <= 1e-10;
+                    if edm < polish_tolerance && grad_polished {
+                        break;
+                    }
+                    sm
+                }
+                (_, opt_e) => {
+                    // Saddle (edm < 0) or singular/indefinite Hessian: take a diagonally-equilibrated
+                    // shifted-Hessian descent step rather than breaking early on negative EDM.
+                    edm = opt_e.unwrap_or(f64::INFINITY);
+                    let m_len = moving.len();
+                    let d_eq: Vec<f64> = (0..m_len)
+                        .map(|r| {
+                            let diag = h_move[(r, r)].abs();
+                            if diag.is_finite() && diag > 0.0 {
+                                1.0 / diag.sqrt()
+                            } else {
+                                1.0
+                            }
+                        })
+                        .collect();
+                    let sym_eq = DMatrix::from_fn(m_len, m_len, |r, c| {
+                        0.5 * (h_move[(r, c)] + h_move[(c, r)]) * d_eq[r] * d_eq[c]
+                    });
+                    let eig = sym_eq.symmetric_eigen();
+                    let min_ev = eig
+                        .eigenvalues
+                        .iter()
+                        .copied()
+                        .fold(f64::INFINITY, f64::min);
+                    let max_ev = eig
+                        .eigenvalues
+                        .iter()
+                        .copied()
+                        .fold(0.0_f64, |a, b| a.max(b.abs()));
+                    if !min_ev.is_finite() || !max_ev.is_finite() {
+                        log("  Newton: singular Hessian, stopping");
+                        break;
+                    }
+                    if g_move.norm() > 0.0 {
+                        let g_eq = DVector::from_fn(m_len, |r, _| d_eq[r] * g_move[r]);
+                        let shift = if min_ev <= 0.0 {
+                            (-min_ev) + 1e-3 * max_ev.max(1.0)
+                        } else {
+                            1e-3 * max_ev.max(1.0)
+                        };
+                        let mut sm_eq = DVector::zeros(m_len);
+                        for j in 0..m_len {
+                            let q = eig.eigenvectors.column(j);
+                            let coeff = q.dot(&g_eq) / (eig.eigenvalues[j] + shift);
+                            sm_eq += q * coeff;
+                        }
+                        DVector::from_fn(m_len, |r, _| d_eq[r] * sm_eq[r])
+                    } else if min_ev < 0.0 {
+                        // Exact stationary saddle (grad == 0, negative curvature): escape along min eigenvector.
+                        let min_j = eig
+                            .eigenvalues
+                            .iter()
+                            .enumerate()
+                            .min_by(|a, b| a.1.total_cmp(b.1))
+                            .map(|(j, _)| j)
+                            .unwrap_or(0);
+                        let q = eig.eigenvectors.column(min_j);
+                        let q_phys = DVector::from_fn(m_len, |r, _| d_eq[r] * q[r]);
+                        let mut sp = vec![0.0; n];
+                        let mut sm_v = vec![0.0; n];
+                        for (r, &i) in moving.iter().enumerate() {
+                            sp[i] = 1e-3 * q_phys[r];
+                            sm_v[i] = -1e-3 * q_phys[r];
+                        }
+                        let fp = eval
+                            .eval_fg(&clip((0..n).map(|i| x[i] - sp[i]).collect()))
+                            .0;
+                        let fm = eval
+                            .eval_fg(&clip((0..n).map(|i| x[i] - sm_v[i]).collect()))
+                            .0;
+                        let sign = if fm < fp { -1.0 } else { 1.0 };
+                        q_phys * (sign * 1e-3)
+                    } else {
+                        log("  Newton: singular Hessian, stopping");
+                        break;
+                    }
+                }
+            };
+            let mut step = vec![0.0; n];
+            for (r, &i) in moving.iter().enumerate() {
+                step[i] = step_move[r];
+            }
+            let caller_eff_tol = caller_tolerance.max(4.0 * f64::EPSILON * f_old.abs().max(1.0));
+            let u_floor = 8.0 * f64::EPSILON * f_old.abs().max(1.0);
+            let min_scale = if edm < caller_eff_tol { 0.25 } else { 1e-12 };
+            let mut scale = 1.0;
+            let mut new = clip((0..n).map(|i| x[i] - step[i]).collect());
+            let (mut f_new, mut g_new) = eval.eval_fg(&new);
+            let g_new_inf_full = moving
+                .iter()
+                .map(|&i| g_new[i].abs())
+                .fold(0.0_f64, f64::max);
+            let full_step_superlinear_at_floor = edm < caller_eff_tol
+                && f_new.is_finite()
+                && f_new <= f_old + u_floor
+                && g_new_inf_full < 0.5 * g_old_inf;
+            if !full_step_superlinear_at_floor {
+                while (!f_new.is_finite() || f_new > f_old) && scale > min_scale {
+                    // backtrack if a full step goes uphill or crosses a non-finite domain wall
+                    scale /= 2.0;
+                    new = clip((0..n).map(|i| x[i] - scale * step[i]).collect());
+                    (f_new, g_new) = eval.eval_fg(&new);
+                }
+            }
+            let g_new_inf = moving
+                .iter()
+                .map(|&i| g_new[i].abs())
+                .fold(0.0_f64, f64::max);
+            // Stop polishing immediately once we satisfy the caller's effective EDM tolerance and
+            // hit the floating-point ULP floor of raw NLL without genuine superlinear gradient drop.
+            let stalled_at_floor = edm < caller_eff_tol
+                && f_new >= f_old
+                && !(scale == 1.0 && g_new_inf < 0.5 * g_old_inf);
+            if f_new.is_finite()
+                && (f_new <= f_old || full_step_superlinear_at_floor)
+                && new != x
+                && !stalled_at_floor
+            {
+                x = new;
+                h_stale = true;
+                // Avoid computing a redundant exact search Hessian at the already-converged point
+                // when we are about to assemble the final straddling FD Hessian anyway (`PROP-01`):
+                // if `h` (still accurate to O(||step||)) already shows sub-ULP EDM AND tight gradient
+                // norm (`<= 1e-10`) at the new point, exit straight into final FD Hessian + EDM.
+                if allow_exact_search_hessian {
+                    let est_edm = compute_newton_edm(&h, &x, &g_new, bounds);
+                    let sub_ulp_tol = polish_tolerance
+                        .max(0.25 * f64::EPSILON * f_new.abs().max(1.0))
+                        .min(caller_eff_tol);
+                    if est_edm.is_finite()
+                        && est_edm >= 0.0
+                        && est_edm < sub_ulp_tol
+                        && g_new_inf <= 1e-10
+                    {
+                        edm = est_edm;
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    NewtonLoopOutcome {
+        x,
+        h,
+        h_stale,
+        h_is_fd,
+        edm,
+        steps,
+    }
+}
+
+/// Format a concise human-readable warning when one or more non-smooth interior likelihood kink
+/// sites lie within the finite-difference Hessian step (`1e-5`) of the optimum (`PROP-03`).
+///
+/// `KinkKind::ActiveBound` entries are retained in [`FitResult::kink_sites`] for programmatic
+/// inspection, while active parameter bounds are already reported via [`FitResult::at_bound`] and
+/// masked by `held_at_bound` during covariance inversion.
+fn format_kink_warning(kink_sites: &[KinkSite]) -> Option<String> {
+    let non_bound: Vec<&KinkSite> = kink_sites
+        .iter()
+        .filter(|s| s.kind != crate::model::KinkKind::ActiveBound)
+        .collect();
+    if non_bound.is_empty() {
+        return None;
+    }
+    let preview: Vec<String> = non_bound
+        .iter()
+        .take(3)
+        .map(|s| format!("{} ({:?})", s.name, s.kind))
+        .collect();
+    let suffix = if non_bound.len() > 3 {
+        format!(" (+{} more)", non_bound.len() - 3)
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "likelihood kink within FD step (1e-5) at {}{suffix}; reported covariance uses straddling FD Hessian",
+        preview.join(", ")
+    ))
 }
 
 /// Typed variant of [`minimize`] returning [`EngineError::InvalidArgument`] on bad inputs (`ARCH-04`).
@@ -1914,8 +2473,9 @@ pub fn minimize_typed(
             if let Some(pred_full) =
                 m.predict_warm_start(start_pt, &fixed_updates, &free, &bounds)
             {
-                let nll_raw = active_model.nll(&full);
-                let nll_pred = active_model.nll(&pred_full);
+                let mut warm_scratch = active_model.new_scratch();
+                let nll_raw = active_model.nll_with_scratch(&full, &mut warm_scratch);
+                let nll_pred = active_model.nll_with_scratch(&pred_full, &mut warm_scratch);
                 if nll_pred.is_finite() && (!nll_raw.is_finite() || nll_pred < nll_raw) {
                     full = pred_full;
                 }
@@ -1923,16 +2483,9 @@ pub fn minimize_typed(
         }
     }
 
-    let expand = |x: &[f64]| {
-        let mut p = full.clone();
-        for (k, &i) in free.iter().enumerate() {
-            p[i] = x[k];
-        }
-        p
-    };
-
+    let mut eval = SerialModelEval::new(active_model, &full, &free);
     let mut x0: Vec<f64> = free.iter().map(|&i| full[i]).collect();
-    if !active_model.nll(&expand(&x0)).is_finite() {
+    if !eval.eval_f(&x0).is_finite() {
         let mut alt_x0 = x0.clone();
         for (k, &idx) in free.iter().enumerate() {
             if active_model.pois.contains(&idx) {
@@ -1940,7 +2493,7 @@ pub fn minimize_typed(
                 alt_x0[k] = 0.0_f64.clamp(lo, hi);
             }
         }
-        if active_model.nll(&expand(&alt_x0)).is_finite() {
+        if eval.eval_f(&alt_x0).is_finite() {
             x0 = alt_x0;
         } else {
             let poi_idx = active_model.primary_poi();
@@ -1948,7 +2501,7 @@ pub fn minimize_typed(
                 let (lo, hi) = bounds[pos];
                 for candidate in [1.0_f64, 0.5, 2.0, 10.0, 0.1] {
                     alt_x0[pos] = candidate.clamp(lo, hi);
-                    if active_model.nll(&expand(&alt_x0)).is_finite() {
+                    if eval.eval_f(&alt_x0).is_finite() {
                         x0 = alt_x0;
                         break;
                     }
@@ -1956,16 +2509,6 @@ pub fn minimize_typed(
             }
         }
     }
-
-    let fg = |x: &[f64]| {
-        let (v, gr) = active_model.nll_and_grad(&expand(x));
-        let g_free: Vec<f64> = free.iter().map(|&i| gr[i]).collect();
-        if !v.is_finite() || g_free.iter().any(|c| !c.is_finite()) {
-            (f64::INFINITY, vec![0.0; free.len()])
-        } else {
-            (v, g_free)
-        }
-    };
 
     let mut total_evals: usize = 0;
     let sub_h = metric.and_then(|m| m.sub_hessian(&free));
@@ -1976,7 +2519,7 @@ pub fn minimize_typed(
             ..lbfgs::Options::default()
         };
         let out = lbfgs::minimize_preconditioned(
-            &mut |p: &[f64]| fg(p),
+            &mut |p: &[f64]| eval.eval_fg(p),
             &x0,
             &bounds,
             &precond_opts,
@@ -2006,7 +2549,7 @@ pub fn minimize_typed(
         // badly scaled coordinate, or hit the 120-eval cap), refresh the local exact HVP Hessian
         // at `cur_x` and retry once before considering a full Newton `fit()` fallback.
         if !cur_ok && cur_f.is_finite() {
-            let cur_pt = expand(&cur_x);
+            let cur_pt = eval.expand(&cur_x).to_vec();
             if let Some(local_metric) = Metric::from_model(active_model, &cur_pt, fixed) {
                 if let Some(local_h) = local_metric.sub_hessian(&free) {
                     if is_stationary_with_hessian(
@@ -2021,7 +2564,7 @@ pub fn minimize_typed(
                         cur_ok = true;
                     } else {
                         let out2 = lbfgs::minimize_preconditioned(
-                            &mut |p: &[f64]| fg(p),
+                            &mut |p: &[f64]| eval.eval_fg(p),
                             &cur_x,
                             &bounds,
                             &precond_opts,
@@ -2050,50 +2593,19 @@ pub fn minimize_typed(
         (cur_x, cur_f, cur_g, cur_ok)
     } else {
         let lbfgs_scales = compute_lbfgs_scales(active_model, &free, &x0, &bounds);
-        let run_lbfgs = |start_x: &[f64], scales: &[f64]| -> (Vec<f64>, lbfgs::Outcome) {
-            if scales.iter().all(|&s| s == 1.0) {
-                let out = lbfgs::minimize(
-                    &mut |p: &[f64]| fg(p),
-                    start_x,
-                    &bounds,
-                    &lbfgs::Options::default(),
-                );
-                (out.x.clone(), out)
-            } else {
-                let n_loc = start_x.len();
-                let u0: Vec<f64> = (0..n_loc)
-                    .map(|i| start_x[i].clamp(bounds[i].0, bounds[i].1) / scales[i])
-                    .collect();
-                let u_bounds: Vec<(f64, f64)> = (0..n_loc)
-                    .map(|i| (bounds[i].0 / scales[i], bounds[i].1 / scales[i]))
-                    .collect();
-                let mut fg_scaled = |u: &[f64]| -> (f64, Vec<f64>) {
-                    let xp: Vec<f64> = (0..n_loc)
-                        .map(|i| (u[i] * scales[i]).clamp(bounds[i].0, bounds[i].1))
-                        .collect();
-                    let (v, gr) = fg(&xp);
-                    let gu: Vec<f64> = (0..n_loc).map(|i| gr[i] * scales[i]).collect();
-                    (v, gu)
-                };
-                let out =
-                    lbfgs::minimize(&mut fg_scaled, &u0, &u_bounds, &lbfgs::Options::default());
-                let x_phys: Vec<f64> = (0..n_loc)
-                    .map(|i| (out.x[i] * scales[i]).clamp(bounds[i].0, bounds[i].1))
-                    .collect();
-                (x_phys, out)
-            }
-        };
-        let (mut x_cur, mut out) = run_lbfgs(&x0, &lbfgs_scales);
+        let default_opts = lbfgs::Options::default();
+        let (mut x_cur, mut out) =
+            run_lbfgs_scaled(&mut eval, &x0, &bounds, &lbfgs_scales, &default_opts, None);
         let mut active_scales = lbfgs_scales.clone();
         total_evals += out.evaluations;
 
         let mut g_phys = if active_scales.iter().all(|&s| s == 1.0) {
             out.gradient.clone()
         } else {
-            fg(&x_cur).1
+            eval.eval_fg(&x_cur).1
         };
         let mut diag = if out.f.is_finite() {
-            crate::krylov::hessian_diag(active_model, &expand(&x_cur))
+            crate::krylov::hessian_diag(active_model, eval.expand(&x_cur))
         } else {
             Vec::new()
         };
@@ -2132,7 +2644,14 @@ pub fn minimize_typed(
                 .map(|(&a, &b)| (a / b).max(b / a))
                 .fold(1.0_f64, f64::max);
             if max_ratio > 10.0 {
-                let (x2, out2) = run_lbfgs(&x_cur, &curv_scales);
+                let (x2, out2) = run_lbfgs_scaled(
+                    &mut eval,
+                    &x_cur,
+                    &bounds,
+                    &curv_scales,
+                    &default_opts,
+                    None,
+                );
                 total_evals += out2.evaluations;
                 if out2.f.is_finite() && out2.f <= out.f {
                     x_cur = x2;
@@ -2141,9 +2660,9 @@ pub fn minimize_typed(
                     g_phys = if active_scales.iter().all(|&s| s == 1.0) {
                         out.gradient.clone()
                     } else {
-                        fg(&x_cur).1
+                        eval.eval_fg(&x_cur).1
                     };
-                    diag = crate::krylov::hessian_diag(active_model, &expand(&x_cur));
+                    diag = crate::krylov::hessian_diag(active_model, eval.expand(&x_cur));
                     ok = out.f.is_finite()
                         && out.message.starts_with("CONVERGENCE")
                         && is_stationary_diagonal_edm(
@@ -2163,14 +2682,14 @@ pub fn minimize_typed(
 
     // Final safety net: if still not cleanly converged, fall back to full Newton `fit()` so
     // `minimize()` can never return a worse solution than `fit()`.
-    let mut point = expand(&best_x);
+    let mut point = eval.expand(&best_x).to_vec();
     if !converged {
         if let Ok(fb) = fit(model, fixed, Some(&point), &crate::quiet) {
             if fb.nll.is_finite() && (!best_f.is_finite() || fb.nll <= best_f + 1e-12) {
                 point = fb.point;
                 best_f = fb.nll;
                 best_x = free.iter().map(|&i| point[i]).collect();
-                best_g = fg(&best_x).1;
+                best_g = eval.eval_fg(&best_x).1;
                 converged = fb.converged;
             }
         }
@@ -2275,23 +2794,6 @@ pub fn fit_with(
     let names: Vec<String> = free.iter().map(|&i| model.names[i].clone()).collect();
     let bounds: Vec<(f64, f64)> = free.iter().map(|&i| model.bounds[i]).collect();
 
-    let expand = |x: &[f64]| {
-        let mut p = full.clone();
-        for (k, &i) in free.iter().enumerate() {
-            p[i] = x[k];
-        }
-        p
-    };
-    let fg = |x: &[f64]| {
-        let (v, gr) = model.nll_and_grad(&expand(x));
-        let g_free: Vec<f64> = free.iter().map(|&i| gr[i]).collect();
-        if !v.is_finite() || g_free.iter().any(|c| !c.is_finite()) {
-            (f64::INFINITY, vec![0.0; free.len()])
-        } else {
-            (v, g_free)
-        }
-    };
-
     let fixed_text: Vec<String> = held
         .iter()
         .map(|&(k, v)| format!("{}={}", model.names[k], g(v, 6)))
@@ -2302,10 +2804,17 @@ pub fn fit_with(
         held.len(),
         fixed_text.join(", ")
     ));
+    let mut eval = SerialModelEval::new(model, &full, &free);
     let mut x0: Vec<f64> = free.iter().map(|&i| full[i]).collect();
     if x0.is_empty() {
         // nothing to fit: the NLL at the given point
-        let nll = fg(&x0).0;
+        let nll = eval.eval_fg(&x0).0;
+        let mut kink_sites = model.kink_report(&full, 1e-5);
+        kink_sites.retain(|site| site.param_index.is_none());
+        let mut warnings = model.warnings(&full);
+        if let Some(kink_warn) = format_kink_warning(&kink_sites) {
+            warnings.push(kink_warn);
+        }
         return Ok(FitResult {
             names,
             values: Vec::new(),
@@ -2322,9 +2831,11 @@ pub fn fit_with(
             seconds: t0.elapsed().as_secs_f64(),
             eigenvalues: Vec::new(),
             eigenvectors: DMatrix::zeros(0, 0),
-            warnings: model.warnings(&full),
+            warnings,
             point: full.clone(),
             at_bound: Vec::new(),
+            hessian_method: HessianMethod::FdStraddle,
+            kink_sites,
         });
     }
     // If the clamped starting point lies outside the finite Poisson domain (e.g. a negative POI start
@@ -2334,7 +2845,8 @@ pub fn fit_with(
         .zip(&bounds)
         .map(|(&v, &(lo, hi))| v.clamp(lo, hi))
         .collect();
-    if !fg(&x0_clamped).0.is_finite() {
+    let mut f0_raw = eval.eval_fg(&x0_clamped).0;
+    if !f0_raw.is_finite() {
         let mut alt_x0 = x0_clamped;
         for (k, &idx) in free.iter().enumerate() {
             if model.pois.contains(&idx) {
@@ -2342,256 +2854,196 @@ pub fn fit_with(
                 alt_x0[k] = 0.0_f64.clamp(lo, hi);
             }
         }
-        if fg(&alt_x0).0.is_finite() {
+        let f_alt = eval.eval_fg(&alt_x0).0;
+        if f_alt.is_finite() {
             x0 = alt_x0;
+            f0_raw = f_alt;
         }
     }
-    let lbfgs_scales = compute_lbfgs_scales(model, &free, &x0, &bounds);
-    let run_lbfgs = |start_x: &[f64], scales: &[f64]| -> (Vec<f64>, lbfgs::Outcome) {
-        if scales.iter().all(|&s| s == 1.0) {
-            let out = lbfgs::minimize(
-                &mut |p: &[f64]| fg(p),
-                start_x,
-                &bounds,
-                &lbfgs::Options::default(),
-            );
-            (out.x.clone(), out)
-        } else {
-            let n_loc = start_x.len();
-            let u0: Vec<f64> = (0..n_loc)
-                .map(|i| start_x[i].clamp(bounds[i].0, bounds[i].1) / scales[i])
-                .collect();
-            let u_bounds: Vec<(f64, f64)> = (0..n_loc)
-                .map(|i| (bounds[i].0 / scales[i], bounds[i].1 / scales[i]))
-                .collect();
-            let mut fg_scaled = |u: &[f64]| -> (f64, Vec<f64>) {
-                let xp: Vec<f64> = (0..n_loc)
-                    .map(|i| (u[i] * scales[i]).clamp(bounds[i].0, bounds[i].1))
-                    .collect();
-                let (v, gr) = fg(&xp);
-                let gu: Vec<f64> = (0..n_loc).map(|i| gr[i] * scales[i]).collect();
-                (v, gu)
-            };
-            let out = lbfgs::minimize(&mut fg_scaled, &u0, &u_bounds, &lbfgs::Options::default());
-            let x_phys: Vec<f64> = (0..n_loc)
-                .map(|i| (out.x[i] * scales[i]).clamp(bounds[i].0, bounds[i].1))
-                .collect();
-            (x_phys, out)
-        }
-    };
-    let (mut x, mut res) = run_lbfgs(&x0, &lbfgs_scales);
-    // If L-BFGS-B stopped abnormally OR stopped early on ftol/gtol while scale-invariant diagonal
-    // EDM is still high (e.g. a badly scaled parameter started many orders of magnitude away from
-    // its local curvature scale, `REV-19`), retry once with exact Gauss-Newton diagonal curvature
-    // preconditioning `s_k = 1 / sqrt(H_diag_k)`.
-    if res.f.is_finite() {
-        let g_phys = if lbfgs_scales.iter().all(|&s| s == 1.0) {
-            res.gradient.clone()
-        } else {
-            fg(&x).1
-        };
-        let diag = crate::krylov::hessian_diag(model, &expand(&x));
-        let lbfgs_ok = res.message.starts_with("CONVERGENCE")
-            && is_stationary_diagonal_edm(model, &free, &x, &g_phys, &bounds, res.f, &diag);
-        if !lbfgs_ok {
-            let curv_scales: Vec<f64> = free
-                .iter()
-                .enumerate()
-                .map(|(k, &idx)| {
-                    let d = diag[idx];
-                    if d.is_finite() && d > 0.0 {
-                        let s = (1.0 / d.sqrt()).clamp(1e-15, 1e15);
-                        if (0.05..=20.0).contains(&s) { 1.0 } else { s }
-                    } else {
-                        lbfgs_scales[k]
-                    }
-                })
-                .collect();
-            let max_ratio = curv_scales
-                .iter()
-                .zip(&lbfgs_scales)
-                .map(|(&a, &b)| (a / b).max(b / a))
-                .fold(1.0_f64, f64::max);
-            if max_ratio > 10.0 {
-                let (x2, res2) = run_lbfgs(&x, &curv_scales);
-                if res2.f.is_finite() && res2.f <= res.f {
-                    x = x2;
-                    res = res2;
-                }
-            }
-        }
-    }
-    log(&format!(
-        "  L-BFGS-B: {} iterations, NLL {:.6}, {}",
-        res.iterations, res.f, res.message
-    ));
 
-    let n = x.len();
-    // NumPy's clip: a NaN stays NaN
-    let clip = |v: Vec<f64>| -> Vec<f64> {
-        v.iter()
-            .zip(&bounds)
-            .map(|(&v, &(lo, hi))| {
-                if v < lo {
-                    lo
-                } else if v > hi {
-                    hi
-                } else {
-                    v
-                }
-            })
-            .collect()
-    };
-    let mut edm = f64::INFINITY;
-    let mut h = DMatrix::zeros(n, n);
-    let mut h_stale = true;
-    let mut steps = 0;
-    // Newton steps on the variables that are not held at a bound (a variable on its bound whose gradient points
-    // outwards stays there, as in L-BFGS-B's active set)
-    if fg(&x).0.is_finite() {
-        for it in 0..max_newton {
-            steps = it + 1;
-            let (f_old, gr) = fg(&x);
-            if !f_old.is_finite() || gr.iter().any(|c| !c.is_finite()) {
-                break;
-            }
-            h = hessian_fg(&fg, &x, 1e-5, Some(&bounds));
-            h_stale = false;
-            let held = held_at_bound(&x, &gr, &bounds);
-            let moving: Vec<usize> = (0..n).filter(|&i| !held[i]).collect();
-            let g_move = DVector::from_fn(moving.len(), |r, _| gr[moving[r]]);
-            let h_move = submatrix(&h, &held.iter().map(|b| !b).collect::<Vec<_>>());
-            let solved = if moving.is_empty() {
-                Some(DVector::zeros(0))
-            } else if let Some((d, h_eq)) = equilibrate_spd(&h_move) {
-                if let Some(chol) = h_eq.cholesky() {
-                    let l = chol.l();
-                    let well_cond = (0..moving.len())
-                        .all(|r| l[(r, r)].is_finite() && l[(r, r)] > 1e-12);
-                    if well_cond {
-                        let g_eq = DVector::from_fn(moving.len(), |r, _| d[r] * g_move[r]);
-                        let s_eq = chol.solve(&g_eq);
-                        Some(DVector::from_fn(moving.len(), |r, _| d[r] * s_eq[r]))
-                    } else {
-                        h_move.clone().lu().solve(&g_move)
-                    }
-                } else {
-                    h_move.clone().lu().solve(&g_move)
-                }
-            } else {
-                h_move.clone().lu().solve(&g_move)
-            };
-            let raw_edm = solved.as_ref().map(|sm| 0.5 * g_move.dot(sm));
-            let step_move = match (solved, raw_edm) {
-                (Some(sm), Some(e)) if e.is_finite() && e >= 0.0 => {
-                    edm = e;
-                    if edm < tolerance {
-                        break;
-                    }
-                    sm
-                }
-                (_, opt_e) => {
-                    // Saddle (edm < 0) or singular/indefinite Hessian: take a diagonally-equilibrated
-                    // shifted-Hessian descent step rather than breaking early on negative EDM.
-                    edm = opt_e.unwrap_or(f64::INFINITY);
-                    let m_len = moving.len();
-                    let d_eq: Vec<f64> = (0..m_len)
-                        .map(|r| {
-                            let diag = h_move[(r, r)].abs();
-                            if diag.is_finite() && diag > 0.0 {
-                                1.0 / diag.sqrt()
-                            } else {
-                                1.0
-                            }
-                        })
-                        .collect();
-                    let sym_eq = DMatrix::from_fn(m_len, m_len, |r, c| {
-                        0.5 * (h_move[(r, c)] + h_move[(c, r)]) * d_eq[r] * d_eq[c]
-                    });
-                    let eig = sym_eq.symmetric_eigen();
-                    let min_ev = eig
-                        .eigenvalues
-                        .iter()
-                        .copied()
-                        .fold(f64::INFINITY, f64::min);
-                    let max_ev = eig
-                        .eigenvalues
-                        .iter()
-                        .copied()
-                        .fold(0.0_f64, |a, b| a.max(b.abs()));
-                    if !min_ev.is_finite() || !max_ev.is_finite() {
-                        log("  Newton: singular Hessian, stopping");
-                        break;
-                    }
-                    if g_move.norm() > 0.0 {
-                        let g_eq = DVector::from_fn(m_len, |r, _| d_eq[r] * g_move[r]);
-                        let shift = if min_ev <= 0.0 {
-                            (-min_ev) + 1e-3 * max_ev.max(1.0)
-                        } else {
-                            1e-3 * max_ev.max(1.0)
-                        };
-                        let mut sm_eq = DVector::zeros(m_len);
-                        for j in 0..m_len {
-                            let q = eig.eigenvectors.column(j);
-                            let coeff = q.dot(&g_eq) / (eig.eigenvalues[j] + shift);
-                            sm_eq += q * coeff;
-                        }
-                        DVector::from_fn(m_len, |r, _| d_eq[r] * sm_eq[r])
-                    } else if min_ev < 0.0 {
-                        // Exact stationary saddle (grad == 0, negative curvature): escape along min eigenvector.
-                        let min_j = eig
-                            .eigenvalues
-                            .iter()
-                            .enumerate()
-                            .min_by(|a, b| a.1.total_cmp(b.1))
-                            .map(|(j, _)| j)
-                            .unwrap_or(0);
-                        let q = eig.eigenvectors.column(min_j);
-                        let q_phys = DVector::from_fn(m_len, |r, _| d_eq[r] * q[r]);
-                        let mut sp = vec![0.0; n];
-                        let mut sm_v = vec![0.0; n];
-                        for (r, &i) in moving.iter().enumerate() {
-                            sp[i] = 1e-3 * q_phys[r];
-                            sm_v[i] = -1e-3 * q_phys[r];
-                        }
-                        let fp = fg(&clip((0..n).map(|i| x[i] - sp[i]).collect())).0;
-                        let fm = fg(&clip((0..n).map(|i| x[i] - sm_v[i]).collect())).0;
-                        let sign = if fm < fp { -1.0 } else { 1.0 };
-                        q_phys * (sign * 1e-3)
-                    } else {
-                        log("  Newton: singular Hessian, stopping");
-                        break;
-                    }
-                }
-            };
-            let mut step = vec![0.0; n];
-            for (r, &i) in moving.iter().enumerate() {
-                step[i] = step_move[r];
-            }
-            let mut scale = 1.0;
-            let mut new = clip((0..n).map(|i| x[i] - step[i]).collect());
-            let mut f_new = fg(&new).0;
-            while (!f_new.is_finite() || f_new > f_old) && scale > 1e-12 {
-                // backtrack if a full step goes uphill or crosses a non-finite domain wall
-                scale /= 2.0;
-                new = clip((0..n).map(|i| x[i] - scale * step[i]).collect());
-                f_new = fg(&new).0;
-            }
-            if f_new.is_finite() && f_new <= f_old && new != x {
-                x = new;
-                h_stale = true;
-            } else {
-                break;
-            }
+    let fixed_indices: Vec<usize> = held.iter().map(|&(idx, _)| idx).collect();
+    let lbfgs_scales = compute_lbfgs_scales(model, &free, &x0, &bounds);
+    // Gate coarse two-phase L-BFGS + guarded exact-Hessian Newton on `max_newton >= 5` and
+    // `8 <= free.len() <= 400`: below 8 parameters L-BFGS (`memory = 10`) already acts as full
+    // BFGS in microseconds (faster than building an extra search Hessian), and above 400 dense
+    // Hessian assembly is skipped in favor of full-budget L-BFGS / `fit_krylov` (`PROP-01`).
+    let use_two_phase = max_newton >= 5 && (8..=400).contains(&free.len());
+
+    let (x, mut h, mut h_stale, mut h_is_fd, mut edm, steps) = if use_two_phase {
+        // PROP-01 Phase 1: coarse L-BFGS-B with offset-independent `ftol` (constant shift applied
+        // strictly inside the L-BFGS objective; `FitResult::nll` remains raw).
+        let phase1_opts = lbfgs::Options {
+            ftol: 1e-7,
+            max_iterations: 30,
+            ..lbfgs::Options::default()
+        };
+        let f_sat = model.saturated_nll_offset();
+        let f_ref = f_sat
+            .is_finite()
+            .then_some(f_sat)
+            .or_else(|| f0_raw.is_finite().then_some(f0_raw));
+        let (x_p1, res_p1) = run_lbfgs_with_rev19_retry(
+            &bounds,
+            &mut eval,
+            &x0,
+            &lbfgs_scales,
+            &phase1_opts,
+            f_ref,
+        );
+        let raw_p1 = match f_ref {
+            Some(s) if res_p1.f.is_finite() => res_p1.f + s,
+            _ => res_p1.f,
+        };
+        log(&format!(
+            "  L-BFGS-B (phase 1): {} iterations, NLL {:.6}, {}",
+            res_p1.iterations, raw_p1, res_p1.message
+        ));
+
+        // PROP-01 Phase 2: guarded exact-Hessian Newton polishing (automatically falls back to FD
+        // on any non-finite or asymmetric exact Hessian). Polish to `min(tolerance, 1e-14)` inside
+        // the quadratic basin so parameter accuracy matches tight full-budget L-BFGS (`gtol=1e-9`)
+        // and nonlinear flat manifolds (e.g. `k1*k2 = const`) drive residual gradient noise below
+        // the `EXT-16` degeneracy detector; acceptance still uses the caller's `tolerance`.
+        let phase2_polish_tol = tolerance.min(1e-14);
+        let mut p2 = run_newton_loop(
+            model,
+            &full,
+            &free,
+            &fixed_indices,
+            &bounds,
+            &mut eval,
+            x_p1,
+            tolerance,
+            phase2_polish_tol,
+            max_newton,
+            true,
+            log,
+        );
+
+        let (f_cur, g_cur) = eval.eval_fg(&p2.x);
+        let eff_tol_cur = tolerance.max(4.0 * f64::EPSILON * f_cur.abs().max(1.0));
+        // If Phase 2 Newton converged using exact search Hessians, assemble the final straddling FD
+        // Hessian now and recompute EDM consistently before deciding whether fallback is needed.
+        if f_cur.is_finite()
+            && p2.edm.is_finite()
+            && p2.edm >= 0.0
+            && p2.edm < eff_tol_cur
+            && (p2.h_stale || !p2.h_is_fd)
+        {
+            p2.h = hessian_model(model, &full, &free, &p2.x, 1e-5, Some(&bounds));
+            p2.h_stale = false;
+            p2.h_is_fd = true;
+            p2.edm = compute_newton_edm(&p2.h, &p2.x, &g_cur, &bounds);
         }
+
+        let phase2_converged =
+            f_cur.is_finite() && p2.edm.is_finite() && p2.edm >= 0.0 && p2.edm < eff_tol_cur;
+        if phase2_converged {
+            (p2.x, p2.h, p2.h_stale, p2.h_is_fd, p2.edm, p2.steps)
+        } else {
+            // Clean fallback to full-budget raw L-BFGS-B + FD Newton from the best point found so far.
+            let (fb_start, fb_best_f) = if f_cur.is_finite() && (!f0_raw.is_finite() || f_cur <= f0_raw)
+            {
+                (p2.x, f_cur)
+            } else {
+                (x0.clone(), f0_raw)
+            };
+            let fb_scales = compute_lbfgs_scales(model, &free, &fb_start, &bounds);
+            let default_opts = lbfgs::Options::default();
+            let (x_fb_lbfgs, res_fb) = run_lbfgs_with_rev19_retry(
+                &bounds,
+                &mut eval,
+                &fb_start,
+                &fb_scales,
+                &default_opts,
+                None,
+            );
+            log(&format!(
+                "  L-BFGS-B (fallback): {} iterations, NLL {:.6}, {}",
+                res_fb.iterations, res_fb.f, res_fb.message
+            ));
+            let newton_start = if res_fb.f.is_finite()
+                && (!fb_best_f.is_finite() || res_fb.f <= fb_best_f)
+            {
+                x_fb_lbfgs
+            } else {
+                fb_start
+            };
+            let fb_n = run_newton_loop(
+                model,
+                &full,
+                &free,
+                &fixed_indices,
+                &bounds,
+                &mut eval,
+                newton_start,
+                tolerance,
+                tolerance,
+                max_newton,
+                false,
+                log,
+            );
+            (
+                fb_n.x,
+                fb_n.h,
+                fb_n.h_stale,
+                fb_n.h_is_fd,
+                fb_n.edm,
+                p2.steps + fb_n.steps,
+            )
+        }
+    } else {
+        let default_opts = lbfgs::Options::default();
+        let (x_lbfgs, res) = run_lbfgs_with_rev19_retry(
+            &bounds,
+            &mut eval,
+            &x0,
+            &lbfgs_scales,
+            &default_opts,
+            None,
+        );
+        log(&format!(
+            "  L-BFGS-B: {} iterations, NLL {:.6}, {}",
+            res.iterations, res.f, res.message
+        ));
+        let n_out = run_newton_loop(
+            model,
+            &full,
+            &free,
+            &fixed_indices,
+            &bounds,
+            &mut eval,
+            x_lbfgs,
+            tolerance,
+            tolerance,
+            max_newton,
+            false,
+            log,
+        );
+        (
+            n_out.x,
+            n_out.h,
+            n_out.h_stale,
+            n_out.h_is_fd,
+            n_out.edm,
+            n_out.steps,
+        )
+    };
+
+    // One raw evaluation at the final optimum guarantees `FitResult::nll` is strictly unshifted.
+    let (nll, final_grad) = eval.eval_fg(&x);
+    // Reported covariances ALWAYS use straddling finite differences (`HessianMethod::FdStraddle`);
+    // skip recomputation iff the last Newton iteration already computed FD `h` at this exact `x`.
+    if (h_stale || !h_is_fd) && nll.is_finite() {
+        h = hessian_model(model, &full, &free, &x, 1e-5, Some(&bounds));
+        h_stale = false;
+        h_is_fd = true;
+        edm = compute_newton_edm(&h, &x, &final_grad, &bounds);
     }
-    if h_stale && fg(&x).0.is_finite() {
-        h = hessian_fg(&fg, &x, 1e-5, Some(&bounds));
-    }
+    let _ = (h_stale, h_is_fd);
     log(&format!("  Newton: {steps} step(s), EDM {}", g(edm, 3)));
 
-    let (nll, final_grad) = fg(&x);
-    let point = expand(&x);
+    let point = eval.expand(&x).to_vec();
     // Eigenvalues ascending (of the full free-parameter Hessian, for diagnostics), plus
     // consistent free-block (`!held`) positive-definiteness and covariance (`EXT-16` / `EXT-26`).
     let (eigenvalues, eigenvectors, smallest, free_is_pd, covariance, errors, at_bound) =
@@ -2627,7 +3079,12 @@ pub fn fit_with(
         "  {message}; NLL {nll:.6}; smallest Hessian eigenvalue {}; {seconds:.1} s",
         g(smallest, 3)
     ));
-    let warnings = model.warnings(&point);
+    let mut kink_sites = model.kink_report(&point, 1e-5);
+    kink_sites.retain(|site| site.param_index.is_none_or(|idx| free.contains(&idx)));
+    let mut warnings = model.warnings(&point);
+    if let Some(kink_warn) = format_kink_warning(&kink_sites) {
+        warnings.push(kink_warn);
+    }
     for w in &warnings {
         log(&format!("  WARNING: {w}"));
     }
@@ -2649,5 +3106,7 @@ pub fn fit_with(
         warnings,
         point,
         at_bound,
+        hessian_method: HessianMethod::FdStraddle,
+        kink_sites,
     })
 }

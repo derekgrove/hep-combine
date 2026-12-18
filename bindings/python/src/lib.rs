@@ -20,16 +20,20 @@ use ::hep_combine::api::{
     asymptotic_limits as rust_api_limits, diagnostics as rust_api_diagnostics,
     envelope_scan as rust_api_envelope_scan,
     expected_significance_gradient as rust_api_expected_significance_gradient,
+    export_hs3_with_profile as rust_api_export_hs3_with_profile,
     export_pyhf as rust_api_export_pyhf, fit as rust_api_fit,
     fit_poi_gradient as rust_api_fit_poi_gradient, goodness_of_fit as rust_api_goodness_of_fit,
     hybrid_limits as rust_api_hybrid_limits, impacts as rust_api_impacts,
-    load_binned as rust_load_binned, load_workspace as rust_load_workspace,
+    load_binned as rust_load_binned, load_binned_hs3 as rust_load_binned_hs3,
+    load_binned_hs3_json as rust_load_binned_hs3_json, load_workspace as rust_load_workspace,
     profile_scan as rust_api_profile_scan, signal_grid as rust_api_signal_grid,
     significance as rust_api_significance, to_json_pretty, ApiEnvelopeStrategy, ApiGofAlgorithm,
     ApiLimitRule, ApiTestStat, ApiToyMode, BinnedModel, DiagnosticsConfig, EnvelopeConfig,
     FitOptions, FitSummary, GofConfig, HybridConfig, ImpactsConfig, LimitsConfig, ScanConfig,
     SignalGridOptions, SignalPointSpec, SignificanceConfig, WorkspaceLoadOptions, WorkspaceModel,
 };
+use ::hep_combine::fit::HessianMethod;
+use ::hep_combine::hs3::{export_workspace_to_hs3_json_with_profile, Hs3ExportProfile};
 use ::hep_combine::likelihood::AsymptoticValidityOptions;
 use ::hep_combine::signal_grid::{load_signal_grid_json, parse_signal_grid_json};
 use ::hep_combine::stats::{LimitRule, LimitsOptions, SignificanceOptions};
@@ -88,6 +92,19 @@ fn parse_fixed_btree(fixed: Option<HashMap<String, f64>>) -> PyResult<BTreeMap<S
             Ok(out)
         }
         None => Ok(BTreeMap::new()),
+    }
+}
+
+fn parse_hs3_profile(profile: &str) -> PyResult<Hs3ExportProfile> {
+    match profile.trim().to_ascii_lowercase().as_str() {
+        "portable_exact" | "portable-exact" | "exact" | "portable" => {
+            Ok(Hs3ExportProfile::PortableExact)
+        }
+        "compact_approx" | "compact-approx" | "compact" => Ok(Hs3ExportProfile::CompactApprox),
+        "legacy_inline" | "legacy-inline" | "legacy" => Ok(Hs3ExportProfile::LegacyInline),
+        other => Err(PyValueError::new_err(format!(
+            "unknown HS3 export profile '{other}'; expected 'portable_exact', 'compact_approx', or 'legacy_inline'"
+        ))),
     }
 }
 
@@ -312,6 +329,24 @@ impl PyFitResult {
         self.inner.covariance.clone()
     }
 
+    /// Hessian computation method used for the reported covariance (`"FdStraddle"` or `"Exact"`).
+    #[getter]
+    fn hessian_method(&self) -> &'static str {
+        match self.inner.hessian_method {
+            HessianMethod::FdStraddle => "FdStraddle",
+            HessianMethod::Exact => "Exact",
+            _ => "FdStraddle",
+        }
+    }
+
+    /// Non-smooth likelihood kink and active boundary sites detected within the FD step (`1e-5`)
+    /// at the fit optimum.
+    #[getter]
+    fn kink_sites<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let json_str = to_json_pretty(&self.inner.kink_sites).map_err(combine_err_to_py)?;
+        json_str_to_py(py, &json_str)
+    }
+
     /// Deterministic run provenance dictionary.
     #[getter]
     fn provenance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -391,6 +426,28 @@ impl PyModel {
         let name_owned = name.to_string();
         let inner = py
             .detach(move || BinnedModel::from_text(&name_owned, &text_owned))
+            .map_err(combine_err_to_py)?;
+        Ok(Self { inner })
+    }
+
+    /// Load a binned HistFactory HS3 `v0.2` JSON file from `path` with SHA-256 provenance.
+    #[classmethod]
+    #[pyo3(signature = (path))]
+    fn load_hs3(_cls: &Bound<'_, PyType>, py: Python<'_>, path: &str) -> PyResult<Self> {
+        let path_owned = path.to_string();
+        let inner = py
+            .detach(move || rust_load_binned_hs3(&path_owned))
+            .map_err(combine_err_to_py)?;
+        Ok(Self { inner })
+    }
+
+    /// Parse an in-memory binned HistFactory HS3 `v0.2` JSON string into a `Model`.
+    #[classmethod]
+    #[pyo3(signature = (json_str))]
+    fn from_hs3_json(_cls: &Bound<'_, PyType>, py: Python<'_>, json_str: &str) -> PyResult<Self> {
+        let owned = json_str.to_string();
+        let inner = py
+            .detach(move || rust_load_binned_hs3_json(&owned))
             .map_err(combine_err_to_py)?;
         Ok(Self { inner })
     }
@@ -740,6 +797,98 @@ impl PyModel {
         let bm = &self.inner;
         py.detach(move || rust_api_export_pyhf(bm))
             .map_err(combine_err_to_py)
+    }
+
+    /// Export this binned model to HS3 `v0.2` JSON (`"portable_exact"` default, `"compact_approx"`,
+    /// or `"legacy_inline"`).
+    #[pyo3(signature = (*, name = "model", profile = "portable_exact"))]
+    fn export_hs3(&self, py: Python<'_>, name: &str, profile: &str) -> PyResult<String> {
+        let prof = parse_hs3_profile(profile)?;
+        let name_owned = name.to_string();
+        let bm = &self.inner;
+        let out = py
+            .detach(move || rust_api_export_hs3_with_profile(bm, &name_owned, prof))
+            .map_err(combine_err_to_py)?;
+        Ok(out.json)
+    }
+
+    /// Export this binned model to HS3 `v0.2` JSON and return `(json_str, warnings)`.
+    #[pyo3(signature = (*, name = "model", profile = "portable_exact"))]
+    fn export_hs3_with_warnings(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        profile: &str,
+    ) -> PyResult<(String, Vec<String>)> {
+        let prof = parse_hs3_profile(profile)?;
+        let name_owned = name.to_string();
+        let bm = &self.inner;
+        let out = py
+            .detach(move || rust_api_export_hs3_with_profile(bm, &name_owned, prof))
+            .map_err(combine_err_to_py)?;
+        Ok((out.json, out.warnings))
+    }
+
+    /// Report non-smooth likelihood kink and active boundary sites within `tol` of `params`.
+    ///
+    /// `params` may be `None` (uses `model.initial`), a `{name: value}` mapping overlaying
+    /// `model.initial`, or a full sequence matching `model.names`.
+    #[pyo3(signature = (params = None, *, tol = 1e-5))]
+    fn kink_report<'py>(
+        &self,
+        py: Python<'py>,
+        params: Option<&Bound<'py, PyAny>>,
+        tol: f64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if !tol.is_finite() || tol < 0.0 {
+            return Err(PyValueError::new_err(format!(
+                "tol must be finite and >= 0, got {tol}"
+            )));
+        }
+        let model = self.inner.inner();
+        let p_vec: Vec<f64> = match params {
+            None => model.initial.clone(),
+            Some(obj) => {
+                if let Ok(map) = obj.extract::<HashMap<String, f64>>() {
+                    let mut p = model.initial.clone();
+                    for (name, val) in map {
+                        if !val.is_finite() {
+                            return Err(PyValueError::new_err(format!(
+                                "parameter '{name}' must be finite, got {val}"
+                            )));
+                        }
+                        let idx = model.index(&name).ok_or_else(|| {
+                            PyValueError::new_err(format!("unknown parameter '{name}'"))
+                        })?;
+                        p[idx] = val;
+                    }
+                    p
+                } else {
+                    let seq: Vec<f64> = obj.extract().map_err(|_| {
+                        PyValueError::new_err(
+                            "params must be None, a mapping of {name: float}, or a sequence of floats",
+                        )
+                    })?;
+                    if seq.len() != model.names.len() {
+                        return Err(PyValueError::new_err(format!(
+                            "params length {} does not match model parameter count {}",
+                            seq.len(),
+                            model.names.len()
+                        )));
+                    }
+                    if let Some((i, &v)) = seq.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+                        return Err(PyValueError::new_err(format!(
+                            "params[{i}] ('{}') must be finite, got {v}",
+                            model.names[i]
+                        )));
+                    }
+                    seq
+                }
+            }
+        };
+        let sites = py.detach(move || model.kink_report(&p_vec, tol));
+        let json_str = to_json_pretty(&sites).map_err(combine_err_to_py)?;
+        json_str_to_py(py, &json_str)
     }
 
     /// Compute 1D profile-likelihood 68% (and optional 95%) intervals (`MultiDimFit --algo singles`).
@@ -1107,10 +1256,30 @@ impl PyWorkspace {
         self.inner.summarize()
     }
 
-    /// Export this workspace as lossless pretty-printed HS3 `v0.2` JSON.
-    fn export_hs3_json(&self) -> PyResult<String> {
-        export_hs3_json_typed(self.inner.graph())
-            .map_err(|e| combine_err_to_py(CombineError::from(e)))
+    /// Export this workspace as HS3 `v0.2` JSON.
+    ///
+    /// With `profile=None` (default), emits lossless HS3 `v0.2` JSON (supporting `RooMultiPdf`
+    /// round-trips). Passing `profile="portable_exact"` or `"compact_approx"` enforces strict
+    /// `pyhs3`/ROOT portability (raising `NotImplementedError` on `RooMultiPdf` discrete slots).
+    #[pyo3(signature = (*, profile = None))]
+    fn export_hs3_json(&self, py: Python<'_>, profile: Option<&str>) -> PyResult<String> {
+        let graph = self.inner.graph();
+        match profile {
+            None => py
+                .detach(move || export_hs3_json_typed(graph))
+                .map_err(|e| combine_err_to_py(CombineError::from(e))),
+            Some(p) => {
+                let prof = parse_hs3_profile(p)?;
+                py.detach(move || export_workspace_to_hs3_json_with_profile(graph, prof))
+                    .map_err(|msg| {
+                        if msg.contains("RooMultiPdf") || msg.contains("no normative HS3") {
+                            PyNotImplementedError::new_err(msg)
+                        } else {
+                            PyValueError::new_err(msg)
+                        }
+                    })
+            }
+        }
     }
 
     /// Run a maximum-likelihood fit via `hep_combine::api::fit` (automatically using discrete
@@ -1753,6 +1922,28 @@ fn asymptotic_validity<'py>(
     json_str_to_py(py, &json_str)
 }
 
+/// Load a binned HistFactory HS3 `v0.2` JSON file from `path` into a [`PyModel`].
+#[pyfunction]
+#[pyo3(signature = (path))]
+fn load_binned_hs3(py: Python<'_>, path: &str) -> PyResult<PyModel> {
+    let path_owned = path.to_string();
+    let inner = py
+        .detach(move || rust_load_binned_hs3(&path_owned))
+        .map_err(combine_err_to_py)?;
+    Ok(PyModel { inner })
+}
+
+/// Parse an in-memory binned HistFactory HS3 `v0.2` JSON string into a [`PyModel`].
+#[pyfunction]
+#[pyo3(signature = (json_str))]
+fn load_binned_hs3_json(py: Python<'_>, json_str: &str) -> PyResult<PyModel> {
+    let owned = json_str.to_string();
+    let inner = py
+        .detach(move || rust_load_binned_hs3_json(&owned))
+        .map_err(combine_err_to_py)?;
+    Ok(PyModel { inner })
+}
+
 /// Native PyO3 extension module `_hep_combine` re-exported by `hep_combine`.
 #[pymodule]
 fn _hep_combine(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -1763,6 +1954,8 @@ fn _hep_combine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("PyModel", m.getattr("Model")?)?;
     m.add("PyFitResult", m.getattr("FitResult")?)?;
     m.add("PyWorkspace", m.getattr("Workspace")?)?;
+    m.add_function(wrap_pyfunction!(load_binned_hs3, m)?)?;
+    m.add_function(wrap_pyfunction!(load_binned_hs3_json, m)?)?;
     m.add_function(wrap_pyfunction!(load_workspace, m)?)?;
     m.add_function(wrap_pyfunction!(api_fit, m)?)?;
     m.add_function(wrap_pyfunction!(api_limits, m)?)?;

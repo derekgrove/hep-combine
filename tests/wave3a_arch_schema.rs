@@ -1364,8 +1364,16 @@ bkg_s  param 0.0    -0.8/+1.2
     );
 
     // 3) Binned HS3 importer accepts shared registry aliases (`normal_dist` and ROOT's
-    //    `bifurkated_gaussian_dist` with `sigmaL`/`sigmaR`) with exact fit NLL parity!
-    let mut aliased_val = binned_val.clone();
+    //    `bifurkated_gaussian_dist` with `sigmaL`/`sigmaR`) as well as PortableExact
+    //    bifurcated `generic_dist` (with `misc` stripped) with exact fit NLL parity!
+    let legacy_hs3 = hep_combine::hs3::export_model_to_hs3_json_with_profile(
+        &binned_model,
+        "binned_test_legacy",
+        hep_combine::hs3::Hs3ExportProfile::LegacyInline,
+    )
+    .expect("export legacy binned")
+    .json;
+    let mut aliased_val: Value = serde_json::from_str(&legacy_hs3).expect("parse legacy JSON");
     let mut rewrote_gauss = false;
     let mut rewrote_bifur = false;
     for d in aliased_val["distributions"].as_array_mut().unwrap() {
@@ -1383,15 +1391,22 @@ bkg_s  param 0.0    -0.8/+1.2
         }
     }
     assert!(rewrote_gauss, "expected gaussian_dist in exported binned HS3");
-    assert!(rewrote_bifur, "expected bifurcated_gaussian_dist in exported binned HS3");
+    assert!(rewrote_bifur, "expected bifurcated_gaussian_dist in exported legacy binned HS3");
+
+    let mut norm_portable_val = binned_val.clone();
+    norm_portable_val.as_object_mut().unwrap().remove("misc");
 
     let m_canon = import_model_from_hs3_json(&binned_hs3).expect("import canonical binned HS3");
     let m_alias = import_model_from_hs3_json(&aliased_val.to_string())
         .expect("import aliased normal_dist + bifurkated_gaussian_dist binned HS3");
+    let m_norm = import_model_from_hs3_json(&norm_portable_val.to_string())
+        .expect("import normative PortableExact generic_dist binned HS3");
     let f_canon = fit(&m_canon, &[], None, &hep_combine::quiet).expect("fit canonical");
     let f_alias = fit(&m_alias, &[], None, &hep_combine::quiet).expect("fit aliased");
+    let f_norm = fit(&m_norm, &[], None, &hep_combine::quiet).expect("fit normative portable");
     assert_close(f_alias.nll, f_canon.nll, 1e-10, "aliased constraint NLL parity");
     assert_close(f_alias.values[0], f_canon.values[0], 1e-8, "aliased constraint MLE parity");
+    assert_close(f_norm.nll, f_canon.nll, 1e-10, "portable generic_dist constraint NLL parity");
 }
 
 // ============================================================================
@@ -1605,15 +1620,21 @@ mc_gmn gmN 50 -     1.9
 // ============================================================================
 
 fn find_root_python() -> Option<String> {
-    let candidates = [
-        "/Users/derekgrove/Analysis/KU_SUSY_framework/combine/bin/python3",
-        "python3",
-    ];
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(env_py) = std::env::var("ROOT_PYTHON") {
+        let trimmed = env_py.trim();
+        if !trimmed.is_empty() {
+            candidates.push(trimmed.to_string());
+        }
+    }
+    candidates.push("python3".to_string());
+    candidates.push("python".to_string());
+    candidates.push("/Users/derekgrove/Analysis/KU_SUSY_framework/combine/bin/python3".to_string());
     for py in candidates {
-        if py.starts_with('/') && !Path::new(py).exists() {
+        if py.starts_with('/') && !Path::new(&py).exists() {
             continue;
         }
-        let ok = Command::new(py)
+        let ok = Command::new(&py)
             .args([
                 "-c",
                 "import ROOT; ROOT.gErrorIgnoreLevel = ROOT.kFatal; assert hasattr(ROOT, 'RooJSONFactoryWSTool')",
@@ -1622,7 +1643,7 @@ fn find_root_python() -> Option<String> {
             .map(|o| o.status.success())
             .unwrap_or(false);
         if ok {
-            return Some(py.to_string());
+            return Some(py);
         }
     }
     None

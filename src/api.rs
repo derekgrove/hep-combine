@@ -34,7 +34,11 @@ use crate::discrete::{fit_discrete, profile_envelope_1d, DiscreteModel, Envelope
 use crate::error::CombineError;
 use crate::fit::{find_minima, fit as kernel_fit, FitResult};
 use crate::gof_extra::{run_gof_extra, GofAlgorithm, GofExtraOptions};
-use crate::hs3::model_to_pyhf_typed;
+use crate::hs3::{
+    export_model_to_hs3_json_with_profile_typed, import_model_from_hs3_json_typed,
+    model_to_hs3_typed, model_to_pyhf_typed,
+};
+pub use crate::hs3::{Hs3Export, Hs3ExportProfile};
 use crate::impacts::impacts as rust_impacts;
 use crate::likelihood::{
     assess_asymptotic_validity_typed, asymptotic_limits_generic_typed, significance_generic_typed,
@@ -1072,6 +1076,12 @@ pub struct FitSummary {
     pub warnings: Vec<String>,
     /// Deterministic run provenance metadata.
     pub provenance: RunProvenance,
+    /// Method used to compute the reported Hessian and covariance matrix (`PROP-03`).
+    #[serde(default)]
+    pub hessian_method: crate::fit::HessianMethod,
+    /// Non-smooth likelihood kink sites detected within `1e-5` of the optimum (`PROP-03`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kink_sites: Vec<crate::model::KinkSite>,
 }
 
 impl FitSummary {
@@ -2190,6 +2200,8 @@ pub fn fit<'a>(
                 covariance: extract_covariance(&res, opts.include_covariance),
                 warnings: res.warnings.clone(),
                 provenance: prov,
+                hessian_method: res.hessian_method,
+                kink_sites: res.kink_sites.clone(),
             })
         }
         ModelRef::Workspace(ws) => {
@@ -2230,6 +2242,8 @@ pub fn fit<'a>(
                 covariance: extract_covariance(&res, opts.include_covariance),
                 warnings: res.warnings.clone(),
                 provenance: prov,
+                hessian_method: res.hessian_method,
+                kink_sites: res.kink_sites.clone(),
             })
         }
     }
@@ -3079,6 +3093,119 @@ pub fn export_pyhf(model: &BinnedModel) -> Result<String, CombineError> {
     Ok(model_to_pyhf_typed(&model.model)?)
 }
 
+/// Export a [`BinnedModel`] to portable, numerically exact HS3 `v0.2` JSON
+/// ([`Hs3ExportProfile::PortableExact`], `pyhs3` + ROOT compatible).
+pub fn export_hs3(model: &BinnedModel, name: &str) -> Result<String, CombineError> {
+    Ok(model_to_hs3_typed(&model.model, name)?)
+}
+
+/// Export a [`BinnedModel`] to HS3 `v0.2` JSON using an explicit [`Hs3ExportProfile`],
+/// returning both the JSON payload and any diagnostic/approximation warnings.
+pub fn export_hs3_with_profile(
+    model: &BinnedModel,
+    name: &str,
+    profile: Hs3ExportProfile,
+) -> Result<Hs3Export, CombineError> {
+    Ok(export_model_to_hs3_json_with_profile_typed(
+        &model.model,
+        name,
+        profile,
+    )?)
+}
+
+fn synthetic_datacard_for_hs3(path: &str, model: &Model) -> Datacard {
+    let mut signals = std::collections::HashSet::new();
+    for (c, (_, proc_name)) in model.cells.iter().enumerate() {
+        if model.is_signal.get(c).copied().unwrap_or(false) {
+            signals.insert(proc_name.clone());
+        }
+    }
+    let mut proc_id_map: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    let mut next_sig: i64 = 0;
+    let mut next_bkg: i64 = 1;
+    let mut process_ids = Vec::with_capacity(model.cells.len());
+    for (_, proc_name) in &model.cells {
+        let id = *proc_id_map.entry(proc_name.clone()).or_insert_with(|| {
+            if signals.contains(proc_name) {
+                let v = next_sig;
+                next_sig -= 1;
+                v
+            } else {
+                let v = next_bkg;
+                next_bkg += 1;
+                v
+            }
+        });
+        process_ids.push(id);
+    }
+    Datacard {
+        path: path.to_string(),
+        bins: model.structure.bins.clone(),
+        observation: model.n_obs.clone(),
+        cells: model.structure.cells.clone(),
+        rates: model.structure.rate.clone(),
+        signals,
+        shapes: Vec::new(),
+        lognormals: Vec::new(),
+        rate_params: Vec::new(),
+        params: Vec::new(),
+        auto_mc_stats: Vec::new(),
+        gammas: Vec::new(),
+        shape_systs: Vec::new(),
+        formulas: Vec::new(),
+        ext_args: Vec::new(),
+        constants: Vec::new(),
+        groups: model.structure.groups.clone(),
+        systematics: Vec::new(),
+        first_kinds: Vec::new(),
+        constrs: Vec::new(),
+        discretes: Vec::new(),
+        nuisance_edits: Vec::new(),
+        frozen_nuisances: Vec::new(),
+        shape_rename_map: std::collections::HashMap::new(),
+        param_rename_map: std::collections::HashMap::new(),
+        flipped_shapes: std::collections::HashSet::new(),
+        shape_opt_asym: std::collections::HashMap::new(),
+        process_ids,
+        flat_params: Vec::new(),
+        nofloat: std::collections::HashSet::new(),
+        edits_applied: false,
+    }
+}
+
+/// Load a binned HistFactory HS3 `v0.2` JSON string into a [`BinnedModel`] with SHA-256 provenance.
+pub fn load_binned_hs3_json(json_str: &str) -> Result<BinnedModel, CombineError> {
+    let sha = sha256_hex(json_str.as_bytes());
+    let model = import_model_from_hs3_json_typed(json_str)?;
+    let card = synthetic_datacard_for_hs3("<inline.hs3.json>", &model);
+    Ok(BinnedModel::from_parts(
+        card,
+        model,
+        Some("<inline.hs3.json>".to_string()),
+        Some(sha),
+        "125",
+    ))
+}
+
+/// Load a binned HistFactory HS3 `v0.2` JSON file from `path` into a [`BinnedModel`] with SHA-256
+/// provenance.
+pub fn load_binned_hs3(path: impl AsRef<Path>) -> Result<BinnedModel, CombineError> {
+    let path_ref = path.as_ref();
+    let path_str = path_ref.display().to_string();
+    let text = std::fs::read_to_string(path_ref)
+        .map_err(|e| CombineError::io_with_path(&path_str, e))?;
+    let sha = sha256_hex(text.as_bytes());
+    let model = import_model_from_hs3_json_typed(&text)?;
+    let card = synthetic_datacard_for_hs3(&path_str, &model);
+    Ok(BinnedModel::from_parts(
+        card,
+        model,
+        Some(path_str),
+        Some(sha),
+        "125",
+    ))
+}
+
 /// 13. Run a shared-background multi-signal hypothesis grid scan on a [`BinnedModel`].
 ///
 /// Fits and factors the shared background-only ($r = 0$) model once, then scans all `points` in
@@ -3196,6 +3323,8 @@ mod tests {
             at_bound: Vec::new(),
             seconds: 0.01,
             warnings: Vec::new(),
+            hessian_method: crate::fit::HessianMethod::FdStraddle,
+            kink_sites: Vec::new(),
         };
         let params = extract_parameters(&fr).expect("finite value with NaN error is valid");
         assert_eq!(params.len(), 1);

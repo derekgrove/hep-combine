@@ -795,11 +795,12 @@ fn minimize_free_subspace(
     metric: Option<&fit::Metric>,
 ) -> (f64, Vec<f64>, f64) {
     let mut work = full.to_vec();
+    let mut scratch = model.new_scratch();
     let mut fg = |x: &[f64]| {
         for (k, &i) in free.iter().enumerate() {
             work[i] = x[k];
         }
-        let (v, gr) = model.nll_and_grad(&work);
+        let (v, gr) = model.nll_and_grad_with_scratch(&work, &mut scratch);
         let g_free: Vec<f64> = free.iter().map(|&i| gr[i]).collect();
         if !v.is_finite() || g_free.iter().any(|c| !c.is_finite()) {
             (f64::INFINITY, vec![0.0; free.len()])

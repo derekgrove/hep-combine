@@ -763,29 +763,7 @@ fn condition_model_point_and_cov(
     } else {
         let k_bb = active_bb.len();
         let sym = (cov + cov.transpose()) * 0.5;
-        let mut j_x = DMatrix::zeros(k_bb, n);
-        let mut p_work = point.to_vec();
-        for k in 0..n {
-            if sym[(k, k)] <= 0.0 || !sym[(k, k)].is_finite() {
-                continue;
-            }
-            let (lo, hi) = model.bounds[k];
-            let step = 1e-6 * point[k].abs().max(1.0);
-            let hi_pt = (point[k] + step).min(hi);
-            let lo_pt = (point[k] - step).max(lo);
-            let denom = hi_pt - lo_pt;
-            if denom <= 0.0 {
-                continue;
-            }
-            p_work[k] = hi_pt;
-            let x_hi = model.bb_profile(&model.cell_coeffs(&p_work), &model.bin_yields(&p_work, true)).0;
-            p_work[k] = lo_pt;
-            let x_lo = model.bb_profile(&model.cell_coeffs(&p_work), &model.bin_yields(&p_work, true)).0;
-            p_work[k] = point[k];
-            for (r, &(b, _)) in active_bb.iter().enumerate() {
-                j_x[(r, k)] = (x_hi[b] - x_lo[b]) / denom;
-            }
-        }
+        let j_x = exact_bb_pull_jacobian(model, point, &sym, &active_bb);
 
         let s_x_sq: Vec<f64> = active_bb
             .iter()
@@ -1428,4 +1406,144 @@ fn make_process_matrix_hist(
         .with_values(&vals);
     h.labels = [labels.clone(), labels, Vec::new()];
     h
+}
+
+/// Exact analytic Jacobian `d x_hat_b / d theta_k` for active unfrozen unmasked BB-lite bins via
+/// the chain rule `dx_b/dV_b * dV_b/dtheta_k + dx_b/dT_b * dT_b/dtheta_k`, using
+/// `Model::bb_bin_sensitivity` and `Model::sparse_yield_jacobian` (`PROP-03`).
+fn exact_bb_pull_jacobian(
+    model: &Model,
+    point: &[f64],
+    sym_cov: &DMatrix<f64>,
+    active_bb: &[(usize, Option<f64>)],
+) -> DMatrix<f64> {
+    let n = model.names.len();
+    let k_bb = active_bb.len();
+    let jac = model.sparse_yield_jacobian(point);
+    let active_col: Vec<bool> = (0..n)
+        .map(|k| {
+            let (lo, hi) = model.bounds[k];
+            sym_cov[(k, k)].is_finite() && sym_cov[(k, k)] > 0.0 && lo < hi
+        })
+        .collect();
+    let mut j_x = DMatrix::zeros(k_bb, n);
+    for (r, &(b, _)) in active_bb.iter().enumerate() {
+        let bs = model.bb_bin_sensitivity(b, jac.nu_b[b], jac.t_b[b], false);
+        if bs.dx_dv != 0.0 {
+            for &(k, dv) in &jac.bin_dv[b] {
+                if active_col[k] {
+                    j_x[(r, k)] += bs.dx_dv * dv;
+                }
+            }
+        }
+        if bs.dx_dt != 0.0 {
+            for &(k, dt) in &jac.bin_dt[b] {
+                if active_col[k] {
+                    j_x[(r, k)] += bs.dx_dt * dt;
+                }
+            }
+        }
+    }
+    j_x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::McStatModel;
+
+    #[test]
+    fn exact_bb_pull_jacobian_matches_central_fd_gaussian_and_gamma() {
+        let (_card, base_model) =
+            crate::load("examples/quick_demo/card.txt", "125", &crate::quiet)
+                .expect("load quick_demo");
+        for mc_mode in [McStatModel::GaussianBbLite, McStatModel::GammaBbLite] {
+            let mut model = base_model.clone();
+            model.mc_stat_model = mc_mode;
+            let res = fit(&model, &[], None, &crate::quiet).expect("fit quick_demo");
+            assert!(res.converged);
+            let cov = full_covariance(&model, &res);
+            let sym = (&cov + cov.transpose()) * 0.5;
+            let active_bb: Vec<(usize, Option<f64>)> = (0..model.bins.len())
+                .filter(|&b| model.bb[b] && model.bb_frozen[b].is_none() && !model.channel_mask[b])
+                .map(|b| (b, None))
+                .collect();
+            assert!(!active_bb.is_empty(), "quick_demo must have active BB bins");
+
+            let exact = exact_bb_pull_jacobian(&model, &res.point, &sym, &active_bb);
+
+            let n = model.names.len();
+            let mut p_work = res.point.clone();
+            let mut max_err = 0.0_f64;
+            let mut worst_info = String::new();
+            let mut max_nonzero = 0.0_f64;
+            for k in 0..n {
+                if sym[(k, k)] <= 0.0 || !sym[(k, k)].is_finite() {
+                    for r in 0..active_bb.len() {
+                        assert_eq!(exact[(r, k)], 0.0);
+                    }
+                    continue;
+                }
+                let (lo, hi) = model.bounds[k];
+                let step = 1e-4 * res.point[k].abs().max(1.0);
+                let x_at = |val: f64, buf: &mut Vec<f64>| {
+                    buf[k] = val;
+                    let x = model
+                        .bb_profile(&model.cell_coeffs(buf), &model.bin_yields(buf, true))
+                        .0;
+                    buf[k] = res.point[k];
+                    x
+                };
+                // Use 4th-order central FD when `±2*step` lies inside bounds (eliminates both
+                // O(h^2) truncation and O(eps/h) cancellation), falling back to 2-point central FD.
+                let fd_col: Vec<f64> = if res.point[k] + 2.0 * step <= hi
+                    && res.point[k] - 2.0 * step >= lo
+                {
+                    let xp1 = x_at(res.point[k] + step, &mut p_work);
+                    let xm1 = x_at(res.point[k] - step, &mut p_work);
+                    let xp2 = x_at(res.point[k] + 2.0 * step, &mut p_work);
+                    let xm2 = x_at(res.point[k] - 2.0 * step, &mut p_work);
+                    active_bb
+                        .iter()
+                        .map(|&(b, _)| {
+                            (8.0 * (xp1[b] - xm1[b]) - (xp2[b] - xm2[b])) / (12.0 * step)
+                        })
+                        .collect()
+                } else {
+                    let hi_pt = (res.point[k] + step).min(hi);
+                    let lo_pt = (res.point[k] - step).max(lo);
+                    let denom = hi_pt - lo_pt;
+                    if denom <= 0.0 {
+                        continue;
+                    }
+                    let x_hi = x_at(hi_pt, &mut p_work);
+                    let x_lo = x_at(lo_pt, &mut p_work);
+                    active_bb
+                        .iter()
+                        .map(|&(b, _)| (x_hi[b] - x_lo[b]) / denom)
+                        .collect()
+                };
+                for (r, &(b, _)) in active_bb.iter().enumerate() {
+                    let fd = fd_col[r];
+                    let diff = (exact[(r, k)] - fd).abs();
+                    if diff > max_err {
+                        max_err = diff;
+                        worst_info = format!(
+                            "bin={} param={} exact={:.12e} fd={:.12e} diff={:.3e}",
+                            model.bins[b], model.names[k], exact[(r, k)], fd, diff
+                        );
+                    }
+                    max_nonzero = max_nonzero.max(exact[(r, k)].abs());
+                }
+            }
+            assert!(
+                max_nonzero > 1e-3,
+                "expected non-trivial BB pull Jacobian entries for {mc_mode:?}"
+            );
+            assert!(
+                max_err < 1e-10,
+                "exact BB pull Jacobian vs central FD max_err={max_err:.3e} >= 1e-10 for {mc_mode:?} ({worst_info})"
+            );
+        }
+    }
 }

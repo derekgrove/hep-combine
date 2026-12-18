@@ -29,6 +29,10 @@ class FitResult:
     @property
     def covariance(self) -> list[list[float]] | None: ...
     @property
+    def hessian_method(self) -> str: ...
+    @property
+    def kink_sites(self) -> list[dict[str, Any]]: ...
+    @property
     def provenance(self) -> dict[str, Any]: ...
     def to_dict(self) -> dict[str, Any]: ...
     def table(self, *, top: int | None = None) -> str: ...
@@ -40,6 +44,10 @@ class Model:
     def load(cls, path: str, *, mass: str = "120") -> Model: ...
     @classmethod
     def from_text(cls, text: str, *, name: str = "card.txt") -> Model: ...
+    @classmethod
+    def load_hs3(cls, path: str) -> Model: ...
+    @classmethod
+    def from_hs3_json(cls, json_str: str) -> Model: ...
     def fit(
         self,
         *,
@@ -144,6 +152,24 @@ class Model:
         max_iters: int = 30,
     ) -> dict[str, Any]: ...
     def export_pyhf(self) -> str: ...
+    def export_hs3(
+        self,
+        *,
+        name: str = "model",
+        profile: str = "portable_exact",
+    ) -> str: ...
+    def export_hs3_with_warnings(
+        self,
+        *,
+        name: str = "model",
+        profile: str = "portable_exact",
+    ) -> tuple[str, list[str]]: ...
+    def kink_report(
+        self,
+        params: Mapping[str, float] | Sequence[float] | None = None,
+        *,
+        tol: float = 1e-5,
+    ) -> list[dict[str, Any]]: ...
     def multidim_singles(
         self,
         *,
@@ -194,7 +220,11 @@ class Model:
 
 class Workspace:
     @classmethod
-    def load_workspace(
+    def load_binned_hs3(path: str) -> Model: ...
+
+def load_binned_hs3_json(json_str: str) -> Model: ...
+
+def load_workspace(
         cls,
         path: str,
         *,
@@ -233,7 +263,7 @@ class Workspace:
     @property
     def warnings(self) -> list[str]: ...
     def summarize(self) -> str: ...
-    def export_hs3_json(self) -> str: ...
+    def export_hs3_json(self, *, profile: str | None = None) -> str: ...
     def fit(
         self,
         *,
@@ -321,6 +351,10 @@ class Workspace:
 PyModel = Model
 PyFitResult = FitResult
 PyWorkspace = Workspace
+
+def load_binned_hs3(path: str) -> Model: ...
+
+def load_binned_hs3_json(json_str: str) -> Model: ...
 
 def load_workspace(
     path: str,
