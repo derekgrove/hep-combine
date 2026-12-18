@@ -364,6 +364,21 @@ enum TapeOp {
     Binary(usize, f64, usize, f64),
 }
 
+/// Reusable internal tape and adjoint buffers for zero-allocation reverse-mode differentiation
+/// via [`Expr::eval_grad_into`].
+#[derive(Debug, Default, Clone)]
+pub struct ExprScratch {
+    tape: Vec<TapeOp>,
+    adj: Vec<f64>,
+}
+
+impl ExprScratch {
+    /// Create an empty reusable scratch workspace.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 fn eval_cmp(op: CmpOp, x: f64, y: f64) -> f64 {
     let b = match op {
         CmpOp::Lt => x < y,
@@ -737,44 +752,65 @@ impl Expr {
         }
     }
 
-    /// Single-pass evaluation returning `(value, gradient)` with respect to all `args` via reverse-mode AD.
-    pub fn eval_grad(&self, args: &[f64]) -> (f64, Vec<f64>) {
-        let mut tape = Vec::new();
+    /// Single-pass reverse-mode AD writing the gradient with respect to `args` into `out` using
+    /// reusable `scratch` buffers (zero heap allocations in steady state).
+    ///
+    /// `out` is zeroed before accumulation (or filled with `NaN` when an out-of-bounds `@k`
+    /// argument is encountered, matching [`Self::eval_grad`]). Any `@k` with `k >= out.len()` is
+    /// ignored for gradient output while still contributing to the returned value.
+    pub fn eval_grad_into(
+        &self,
+        args: &[f64],
+        scratch: &mut ExprScratch,
+        out: &mut [f64],
+    ) -> f64 {
+        scratch.tape.clear();
         let mut oob = false;
-        let (root, val) = self.forward(args, &mut tape, &mut oob);
+        let (root, val) = self.forward(args, &mut scratch.tape, &mut oob);
         if oob {
-            return (f64::NAN, vec![f64::NAN; args.len()]);
+            out.fill(f64::NAN);
+            return f64::NAN;
         }
-        let mut adj = vec![0.0; tape.len()];
-        adj[root] = 1.0;
-        let mut grad = vec![0.0; args.len()];
-        for i in (0..tape.len()).rev() {
-            let a = adj[i];
+        let tape_len = scratch.tape.len();
+        scratch.adj.clear();
+        scratch.adj.resize(tape_len, 0.0);
+        scratch.adj[root] = 1.0;
+        out.fill(0.0);
+        for i in (0..tape_len).rev() {
+            let a = scratch.adj[i];
             if a == 0.0 {
                 continue;
             }
-            match tape[i] {
+            match scratch.tape[i] {
                 TapeOp::Const => {}
                 TapeOp::Arg(k) => {
-                    if k < grad.len() {
-                        grad[k] += a;
+                    if let Some(slot) = out.get_mut(k) {
+                        *slot += a;
                     }
                 }
                 TapeOp::Unary(c, dc) => {
                     if dc != 0.0 {
-                        adj[c] += a * dc;
+                        scratch.adj[c] += a * dc;
                     }
                 }
                 TapeOp::Binary(c1, dc1, c2, dc2) => {
                     if dc1 != 0.0 {
-                        adj[c1] += a * dc1;
+                        scratch.adj[c1] += a * dc1;
                     }
                     if dc2 != 0.0 {
-                        adj[c2] += a * dc2;
+                        scratch.adj[c2] += a * dc2;
                     }
                 }
             }
         }
+        val
+    }
+
+    /// Single-pass evaluation returning `(value, gradient)` with respect to all `args` via reverse-mode AD.
+    pub fn eval_grad(&self, args: &[f64]) -> (f64, Vec<f64>) {
+        let mut scratch = ExprScratch::new();
+        let mut grad = vec![0.0; args.len()];
+        let val = self.eval_grad_into(args, &mut scratch, &mut grad);
         (val, grad)
     }
 
@@ -938,5 +974,33 @@ mod tests {
                 assert!((g[k] - fd).abs() < 1e-7, "{src}: arg {k} grad {} vs fd {fd}", g[k]);
             }
         }
+    }
+
+    #[test]
+    fn eval_grad_into_matches_eval_grad_and_reuses_scratch() {
+        use super::ExprScratch;
+        let mut scratch = ExprScratch::new();
+        let exprs = [
+            "(@0 * @1) / (1.0 + exp(@0)) + sin(@2)",
+            "pow(@0 + 2.0, @1) + atan2(@2, @0 + 1.0)",
+            "@0 > 0.5 ? exp(-@0 * @1) : sqrt(@1 + 1.0) + @2",
+        ];
+        let args = [0.7, 1.4, -0.3];
+        let mut out = [99.0_f64; 3];
+        for src in exprs {
+            let e = parse(src).unwrap();
+            let (v_ref, g_ref) = e.eval_grad(&args);
+            let v_into = e.eval_grad_into(&args, &mut scratch, &mut out);
+            assert_eq!(v_into.to_bits(), v_ref.to_bits());
+            for k in 0..3 {
+                assert_eq!(out[k].to_bits(), g_ref[k].to_bits());
+            }
+        }
+        // Out-of-bounds arg produces NaN across value and out slice.
+        let oob_expr = parse("@0 + @5").unwrap();
+        let mut oob_out = [1.0_f64; 2];
+        let v_oob = oob_expr.eval_grad_into(&[1.0, 2.0], &mut scratch, &mut oob_out);
+        assert!(v_oob.is_nan());
+        assert!(oob_out.iter().all(|x| x.is_nan()));
     }
 }

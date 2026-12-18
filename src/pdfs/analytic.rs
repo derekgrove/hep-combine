@@ -47,6 +47,7 @@ pub struct Gaussian {
 }
 
 impl Gaussian {
+    #[inline]
     pub fn eval_unnorm_and_grad(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> f64 {
         let xv = obs_val(x, self.obs_idx);
         let mu = self.mean.eval_at(x, params);
@@ -1415,6 +1416,7 @@ pub struct Exponential {
 }
 
 impl Exponential {
+    #[inline]
     pub fn eval_unnorm_and_grad(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> f64 {
         let xv = obs_val(x, self.obs_idx);
         let lam = self.lambda.eval_at(x, params);
