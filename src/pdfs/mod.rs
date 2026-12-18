@@ -39,7 +39,7 @@ pub use fft_conv::{
 use std::sync::Arc;
 
 use crate::fit::Rng;
-use crate::formula::Expr;
+use crate::formula::{Expr, ExprScratch};
 use crate::morph::{
     horizontal_morph_grid, moment_morph_1d_combine, Extrapolation, MomentMorphMode, Spline1D,
     Spline1DKind,
@@ -336,6 +336,18 @@ impl VerticalMorphBin {
     }
 
     pub fn accum_grad_at(&self, x: &[f64], params: &[f64], adjoint: f64, grad_out: &mut [f64]) {
+        let mut scratch = ExprScratch::new();
+        self.accum_grad_at_with_scratch(x, params, adjoint, grad_out, &mut scratch);
+    }
+
+    pub fn accum_grad_at_with_scratch(
+        &self,
+        x: &[f64],
+        params: &[f64],
+        adjoint: f64,
+        grad_out: &mut [f64],
+        scratch: &mut ExprScratch,
+    ) {
         if adjoint == 0.0 || grad_out.is_empty() {
             return;
         }
@@ -354,7 +366,7 @@ impl VerticalMorphBin {
             let (_, d_th_h) = Self::smooth_step_and_theta_deriv(th, self.smooth_region);
             let dv_dth = 0.5 * (diff + d_th_h * sum);
             if dv_dth != 0.0 && dv_dth.is_finite() {
-                theta_ref.accum_grad_at(x, params, adj * dv_dth, grad_out);
+                theta_ref.accum_grad_at_with_scratch(x, params, adj * dv_dth, grad_out, scratch);
             }
         }
     }
@@ -846,8 +858,68 @@ impl ParamRef {
             Self::HorizontalMorph(tbl, _) => {
                 tbl.hmorph.uses_obs() || tbl.vmorphs.iter().any(Self::uses_obs)
             }
-            Self::PdfIntegralRatio { .. } => false,
+            Self::PdfIntegralRatio {
+                pdf,
+                num_ranges,
+                den_ranges,
+            } => {
+                let min_dom = num_ranges
+                    .iter()
+                    .chain(den_ranges.iter())
+                    .map(Vec::len)
+                    .min()
+                    .unwrap_or(0);
+                pdf.integral_uses_cond_obs(min_dom)
+            }
         }
+    }
+
+    /// Whether this parameter expression depends on any observable index other than `target_obs`
+    /// (zero heap allocations).
+    pub(crate) fn has_obs_other_than(&self, target_obs: usize) -> bool {
+        match self {
+            Self::Const(_) | Self::Param(_) | Self::Expr(_, _) => false,
+            Self::Obs(oi) => *oi != target_obs,
+            Self::MixedExpr(_, bindings) => bindings
+                .iter()
+                .any(|b| matches!(b, VarBinding::Obs(oi) if *oi != target_obs)),
+            Self::Spline1D(_, arg) => arg.has_obs_other_than(target_obs),
+            Self::CompositeExpr(_, children) => {
+                children.iter().any(|c| c.has_obs_other_than(target_obs))
+            }
+            Self::VerticalMorph(vm) => vm
+                .morphs
+                .iter()
+                .any(|(r, _, _)| r.has_obs_other_than(target_obs)),
+            Self::SumClamped { terms, .. } => {
+                terms.iter().any(|t| t.has_obs_other_than(target_obs))
+            }
+            Self::QuadSum(terms) => terms.iter().any(|(r, _)| r.has_obs_other_than(target_obs)),
+            Self::HorizontalMorph(tbl, _) => {
+                tbl.hmorph.has_obs_other_than(target_obs)
+                    || tbl.vmorphs.iter().any(|r| r.has_obs_other_than(target_obs))
+            }
+            Self::PdfIntegralRatio {
+                pdf,
+                num_ranges,
+                den_ranges,
+            } => {
+                let min_dom = num_ranges
+                    .iter()
+                    .chain(den_ranges.iter())
+                    .map(Vec::len)
+                    .min()
+                    .unwrap_or(0);
+                pdf.integral_uses_cond_obs(min_dom)
+            }
+        }
+    }
+
+    /// Whether this `ParamRef` is a compound (non-trivial) observable-independent expression
+    /// that can be hoisted once per parameter point inside [`PreparedPdf`].
+    #[inline]
+    pub(crate) fn is_hoistable_compound(&self) -> bool {
+        !matches!(self, Self::Const(_) | Self::Param(_)) && !self.uses_obs()
     }
 
     /// Evaluate a non-observable-dependent parameter reference.
@@ -1039,21 +1111,59 @@ impl ParamRef {
                     *slot += adjoint;
                 }
             }
+            _ => {
+                let mut scratch = ExprScratch::new();
+                self.accum_grad_at_with_scratch(x, params, adjoint, grad_out, &mut scratch);
+            }
+        }
+    }
+
+    /// Accumulate `adjoint * d(param_ref)/d(params)` into `grad_out` using a reusable
+    /// [`ExprScratch`] workspace so `Expr`, `MixedExpr`, `CompositeExpr`, `Spline1D`,
+    /// `VerticalMorph`, `SumClamped`, and `QuadSum` (up to 16 arguments/terms) perform zero
+    /// per-event heap allocations.
+    #[inline]
+    pub fn accum_grad_at_with_scratch(
+        &self,
+        x: &[f64],
+        params: &[f64],
+        adjoint: f64,
+        grad_out: &mut [f64],
+        scratch: &mut ExprScratch,
+    ) {
+        if adjoint == 0.0 || grad_out.is_empty() {
+            return;
+        }
+        match self {
+            Self::Const(_) | Self::Obs(_) => {}
+            Self::Param(i) => {
+                if let Some(slot) = grad_out.get_mut(*i) {
+                    *slot += adjoint;
+                }
+            }
             Self::Expr(expr, indices) => {
                 let n = indices.len();
-                let mut stack_buf = [0.0_f64; 16];
-                let mut heap_buf;
-                let args: &mut [f64] = if n <= stack_buf.len() {
-                    &mut stack_buf[..n]
+                let mut stack_args = [0.0_f64; 16];
+                let mut heap_args;
+                let args: &mut [f64] = if n <= stack_args.len() {
+                    &mut stack_args[..n]
                 } else {
-                    heap_buf = vec![0.0_f64; n];
-                    &mut heap_buf
+                    heap_args = vec![0.0_f64; n];
+                    &mut heap_args
                 };
                 for (k, &idx) in indices.iter().enumerate() {
                     args[k] = params.get(idx).copied().unwrap_or(f64::NAN);
                 }
-                let (_, local_grad) = expr.eval_grad(args);
-                for (&idx, &dg) in indices.iter().zip(&local_grad) {
+                let mut stack_grad = [0.0_f64; 16];
+                let mut heap_grad;
+                let local_grad: &mut [f64] = if n <= stack_grad.len() {
+                    &mut stack_grad[..n]
+                } else {
+                    heap_grad = vec![0.0_f64; n];
+                    &mut heap_grad
+                };
+                expr.eval_grad_into(args, scratch, local_grad);
+                for (&idx, &dg) in indices.iter().zip(local_grad.iter()) {
                     if dg != 0.0 {
                         if let Some(slot) = grad_out.get_mut(idx) {
                             *slot += adjoint * dg;
@@ -1063,13 +1173,13 @@ impl ParamRef {
             }
             Self::MixedExpr(expr, bindings) => {
                 let n = bindings.len();
-                let mut stack_buf = [0.0_f64; 16];
-                let mut heap_buf;
-                let args: &mut [f64] = if n <= stack_buf.len() {
-                    &mut stack_buf[..n]
+                let mut stack_args = [0.0_f64; 16];
+                let mut heap_args;
+                let args: &mut [f64] = if n <= stack_args.len() {
+                    &mut stack_args[..n]
                 } else {
-                    heap_buf = vec![0.0_f64; n];
-                    &mut heap_buf
+                    heap_args = vec![0.0_f64; n];
+                    &mut heap_args
                 };
                 for (k, b) in bindings.iter().enumerate() {
                     args[k] = match b {
@@ -1077,8 +1187,16 @@ impl ParamRef {
                         VarBinding::Obs(oi) => x.get(*oi).copied().unwrap_or(f64::NAN),
                     };
                 }
-                let (_, local_grad) = expr.eval_grad(args);
-                for (b, &dg) in bindings.iter().zip(&local_grad) {
+                let mut stack_grad = [0.0_f64; 16];
+                let mut heap_grad;
+                let local_grad: &mut [f64] = if n <= stack_grad.len() {
+                    &mut stack_grad[..n]
+                } else {
+                    heap_grad = vec![0.0_f64; n];
+                    &mut heap_grad
+                };
+                expr.eval_grad_into(args, scratch, local_grad);
+                for (b, &dg) in bindings.iter().zip(local_grad.iter()) {
                     if let VarBinding::Param(idx) = b {
                         if dg != 0.0 {
                             if let Some(slot) = grad_out.get_mut(*idx) {
@@ -1092,30 +1210,40 @@ impl ParamRef {
                 let xv = arg.eval_at(x, params);
                 let (_, deriv) = curve.eval_and_deriv(xv);
                 if deriv != 0.0 && deriv.is_finite() {
-                    arg.accum_grad_at(x, params, adjoint * deriv, grad_out);
+                    arg.accum_grad_at_with_scratch(x, params, adjoint * deriv, grad_out, scratch);
                 }
             }
             Self::CompositeExpr(expr, children) => {
                 let n = children.len();
-                let mut stack_buf = [0.0_f64; 16];
-                let mut heap_buf;
-                let args: &mut [f64] = if n <= stack_buf.len() {
-                    &mut stack_buf[..n]
+                let mut stack_args = [0.0_f64; 16];
+                let mut heap_args;
+                let args: &mut [f64] = if n <= stack_args.len() {
+                    &mut stack_args[..n]
                 } else {
-                    heap_buf = vec![0.0_f64; n];
-                    &mut heap_buf
+                    heap_args = vec![0.0_f64; n];
+                    &mut heap_args
                 };
                 for (k, c) in children.iter().enumerate() {
                     args[k] = c.eval_at(x, params);
                 }
-                let (_, local_grad) = expr.eval_grad(args);
-                for (c, &dg) in children.iter().zip(&local_grad) {
+                let mut stack_grad = [0.0_f64; 16];
+                let mut heap_grad;
+                let local_grad: &mut [f64] = if n <= stack_grad.len() {
+                    &mut stack_grad[..n]
+                } else {
+                    heap_grad = vec![0.0_f64; n];
+                    &mut heap_grad
+                };
+                expr.eval_grad_into(args, scratch, local_grad);
+                for (c, &dg) in children.iter().zip(local_grad.iter()) {
                     if dg != 0.0 && dg.is_finite() {
-                        c.accum_grad_at(x, params, adjoint * dg, grad_out);
+                        c.accum_grad_at_with_scratch(x, params, adjoint * dg, grad_out, scratch);
                     }
                 }
             }
-            Self::VerticalMorph(vm) => vm.accum_grad_at(x, params, adjoint, grad_out),
+            Self::VerticalMorph(vm) => {
+                vm.accum_grad_at_with_scratch(x, params, adjoint, grad_out, scratch)
+            }
             Self::SumClamped { terms, min_val } => {
                 let mut total = 0.0_f64;
                 for t in terms {
@@ -1123,25 +1251,33 @@ impl ParamRef {
                 }
                 if total.is_finite() && total > *min_val {
                     for t in terms {
-                        t.accum_grad_at(x, params, adjoint, grad_out);
+                        t.accum_grad_at_with_scratch(x, params, adjoint, grad_out, scratch);
                     }
                 }
             }
             Self::QuadSum(terms) => {
-                let mut vals = Vec::with_capacity(terms.len());
+                let n = terms.len();
+                let mut stack_vals = [0.0_f64; 16];
+                let mut heap_vals;
+                let vals: &mut [f64] = if n <= stack_vals.len() {
+                    &mut stack_vals[..n]
+                } else {
+                    heap_vals = vec![0.0_f64; n];
+                    &mut heap_vals
+                };
                 let mut sum2 = 0.0_f64;
-                for (c_ref, err) in terms {
+                for (k, (c_ref, err)) in terms.iter().enumerate() {
                     let c = c_ref.eval_at(x, params);
                     let v = c * (*err);
                     sum2 += v * v;
-                    vals.push(c);
+                    vals[k] = c;
                 }
                 if sum2 > 0.0 && sum2.is_finite() {
                     let inv_s = adjoint / sum2.sqrt();
-                    for ((c_ref, err), c) in terms.iter().zip(vals) {
+                    for ((c_ref, err), &c) in terms.iter().zip(vals.iter()) {
                         let fac = inv_s * c * (*err) * (*err);
                         if fac != 0.0 && fac.is_finite() {
-                            c_ref.accum_grad_at(x, params, fac, grad_out);
+                            c_ref.accum_grad_at_with_scratch(x, params, fac, grad_out, scratch);
                         }
                     }
                 }
@@ -1261,15 +1397,27 @@ impl ParamRef {
                 }
             }
             Self::HorizontalMorph(tbl, _) => tbl.collect_obs(out),
-            Self::PdfIntegralRatio { .. } => {}
+            Self::PdfIntegralRatio {
+                pdf,
+                num_ranges,
+                den_ranges,
+            } => {
+                let min_dom = num_ranges
+                    .iter()
+                    .chain(den_ranges.iter())
+                    .map(Vec::len)
+                    .min()
+                    .unwrap_or(0);
+                pdf.collect_cond_obs(min_dom, out);
+            }
         }
     }
 }
 
 /// Evaluate `int_{num} p / int_{den} p` (and optional gradient accumulation) for 1D self-normalizing
 /// PDFs (`Add`, `SumTwoExp`, `FftConv`) by normalizing on the bounding hull of `num_ranges` and
-/// `den_ranges` via [`Pdf::range_fraction_and_grad`]. Returns `None` for non-1D or standard
-/// unnormalized leaf PDFs so callers use the direct integral ratio path.
+/// `den_ranges` via [`Pdf::range_fraction_and_grad`]. Returns `None` for non-1D, conditional, or
+/// standard unnormalized leaf PDFs so callers use the direct integral ratio path.
 fn pdf_integral_ratio_1d_composite(
     pdf: &Pdf,
     num_ranges: &[Vec<(f64, f64)>],
@@ -1278,6 +1426,9 @@ fn pdf_integral_ratio_1d_composite(
     grad_accum: Option<(f64, &mut [f64])>,
 ) -> Option<f64> {
     if !matches!(pdf, Pdf::Add(_) | Pdf::SumTwoExp(_) | Pdf::FftConv(_)) {
+        return None;
+    }
+    if pdf.integral_uses_cond_obs(1) {
         return None;
     }
     if num_ranges.is_empty()
@@ -2705,6 +2856,474 @@ impl Pdf {
         }
     }
 
+    /// Whether `self.integral_and_grad_at(cond_x, domain, params, ..)` for a domain of length
+    /// `domain_len` can depend on per-event conditioning coordinates in `cond_x`
+    /// (zero heap allocations).
+    pub(crate) fn integral_uses_cond_obs(&self, domain_len: usize) -> bool {
+        match self {
+            Self::Hist(_) | Self::Uniform(_) => false,
+            Self::Gaussian(p) => p.mean.uses_obs() || p.sigma.uses_obs(),
+            Self::CrystalBall(p) => {
+                p.mean.uses_obs() || p.sigma.uses_obs() || p.alpha.uses_obs() || p.n.uses_obs()
+            }
+            Self::DoubleCrystalBall(p) => {
+                p.mean.uses_obs()
+                    || p.sigma.uses_obs()
+                    || p.alpha_l.uses_obs()
+                    || p.n_l.uses_obs()
+                    || p.alpha_r.uses_obs()
+                    || p.n_r.uses_obs()
+            }
+            Self::Voigtian(p) => p.mean.uses_obs() || p.width.uses_obs() || p.sigma.uses_obs(),
+            Self::BreitWigner(p) => p.mean.uses_obs() || p.width.uses_obs(),
+            Self::Landau(p) => p.mpv.uses_obs() || p.sigma.uses_obs(),
+            Self::Argus(p) => p.m0.uses_obs() || p.c.uses_obs() || p.p.uses_obs(),
+            Self::Exponential(p) => p.lambda.uses_obs(),
+            Self::SumExp(p) => p.terms.iter().any(|(c, l)| c.uses_obs() || l.uses_obs()),
+            Self::PowerLaw(p) => p.alpha.uses_obs(),
+            Self::Bernstein(p) => p.coeffs.iter().any(ParamRef::uses_obs),
+            Self::Chebychev(p) => p.coeffs.iter().any(ParamRef::uses_obs),
+            Self::Laurent(p) => p.coeffs.iter().any(ParamRef::uses_obs),
+            Self::Dijet(p) => p.params.iter().any(ParamRef::uses_obs),
+            Self::BifurGauss(p) => {
+                p.mean.uses_obs() || p.sigma_l.uses_obs() || p.sigma_r.uses_obs()
+            }
+            Self::Gamma(p) => p.gamma.uses_obs() || p.beta.uses_obs() || p.mu.uses_obs(),
+            Self::Poisson(p) => p.mean.uses_obs(),
+            Self::Generic(p) => p.bindings.iter().any(|b| match b {
+                GenericArg::Obs(oi) => *oi >= domain_len,
+                GenericArg::Param(r) => r.uses_obs(),
+            }),
+            Self::Add(p) => {
+                p.coeffs.iter().any(ParamRef::uses_obs)
+                    || p.pdfs.iter().any(|c| c.integral_uses_cond_obs(domain_len))
+            }
+            Self::Prod(p) => p.factors.iter().any(|f| {
+                f.conditional_obs.is_some() || f.pdf.integral_uses_cond_obs(domain_len)
+            }),
+            Self::ParametricShapeBin(p) => p.pdf.integral_uses_cond_obs(domain_len),
+            Self::ParametricHist(p) => p.bin_yields.iter().any(ParamRef::uses_obs),
+            Self::FftConv(p) => {
+                p.physics.has_obs_other_than(p.obs_idx)
+                    || p.resolution.has_obs_other_than(p.obs_idx)
+                    || p.physics.integral_uses_cond_obs(domain_len)
+                    || p.resolution.integral_uses_cond_obs(domain_len)
+            }
+            Self::FastVerticalInterpHist2D(p) => {
+                p.conditional || p.morph_params.iter().any(ParamRef::uses_obs)
+            }
+            Self::ModZ(p) => {
+                p.a.uses_obs()
+                    || p.b.uses_obs()
+                    || p.c.uses_obs()
+                    || p.m.uses_obs()
+                    || p.w.uses_obs()
+                    || p.bern_coeffs.iter().any(ParamRef::uses_obs)
+            }
+            Self::SumTwoExp(p) => p.a1.uses_obs() || p.a2.uses_obs() || p.f.uses_obs(),
+            Self::Lognormal(p) => p.m0.uses_obs() || p.k.uses_obs(),
+            Self::Novosibirsk(p) => p.peak.uses_obs() || p.width.uses_obs() || p.tail.uses_obs(),
+            Self::Johnson(p) => {
+                p.mu.uses_obs()
+                    || p.lambda.uses_obs()
+                    || p.gamma.uses_obs()
+                    || p.delta.uses_obs()
+            }
+            Self::ExpPdf(p) => p.a1.uses_obs() || p.offset.uses_obs(),
+            Self::PowerLawPdf(p) => p.exponent.uses_obs() || p.offset.uses_obs(),
+            Self::VerticalInterp(p) => {
+                p.nominal.integral_uses_cond_obs(domain_len)
+                    || p.morphs.iter().any(|(th, up, dn)| {
+                        th.uses_obs()
+                            || up.integral_uses_cond_obs(domain_len)
+                            || dn.integral_uses_cond_obs(domain_len)
+                    })
+            }
+        }
+    }
+
+    /// Whether this PDF tree references any observable index other than `target_obs`
+    /// (zero heap allocations).
+    pub(crate) fn has_obs_other_than(&self, target_obs: usize) -> bool {
+        match self {
+            Self::Gaussian(p) => {
+                p.obs_idx != target_obs
+                    || p.mean.has_obs_other_than(target_obs)
+                    || p.sigma.has_obs_other_than(target_obs)
+            }
+            Self::CrystalBall(p) => {
+                p.obs_idx != target_obs
+                    || p.mean.has_obs_other_than(target_obs)
+                    || p.sigma.has_obs_other_than(target_obs)
+                    || p.alpha.has_obs_other_than(target_obs)
+                    || p.n.has_obs_other_than(target_obs)
+            }
+            Self::DoubleCrystalBall(p) => {
+                p.obs_idx != target_obs
+                    || p.mean.has_obs_other_than(target_obs)
+                    || p.sigma.has_obs_other_than(target_obs)
+                    || p.alpha_l.has_obs_other_than(target_obs)
+                    || p.n_l.has_obs_other_than(target_obs)
+                    || p.alpha_r.has_obs_other_than(target_obs)
+                    || p.n_r.has_obs_other_than(target_obs)
+            }
+            Self::Voigtian(p) => {
+                p.obs_idx != target_obs
+                    || p.mean.has_obs_other_than(target_obs)
+                    || p.width.has_obs_other_than(target_obs)
+                    || p.sigma.has_obs_other_than(target_obs)
+            }
+            Self::BreitWigner(p) => {
+                p.obs_idx != target_obs
+                    || p.mean.has_obs_other_than(target_obs)
+                    || p.width.has_obs_other_than(target_obs)
+            }
+            Self::Landau(p) => {
+                p.obs_idx != target_obs
+                    || p.mpv.has_obs_other_than(target_obs)
+                    || p.sigma.has_obs_other_than(target_obs)
+            }
+            Self::Argus(p) => {
+                p.obs_idx != target_obs
+                    || p.m0.has_obs_other_than(target_obs)
+                    || p.c.has_obs_other_than(target_obs)
+                    || p.p.has_obs_other_than(target_obs)
+            }
+            Self::Exponential(p) => {
+                p.obs_idx != target_obs || p.lambda.has_obs_other_than(target_obs)
+            }
+            Self::SumExp(p) => {
+                p.obs_idx != target_obs
+                    || p.terms
+                        .iter()
+                        .any(|(c, l)| c.has_obs_other_than(target_obs) || l.has_obs_other_than(target_obs))
+            }
+            Self::PowerLaw(p) => p.obs_idx != target_obs || p.alpha.has_obs_other_than(target_obs),
+            Self::Bernstein(p) => {
+                p.obs_idx != target_obs || p.coeffs.iter().any(|r| r.has_obs_other_than(target_obs))
+            }
+            Self::Chebychev(p) => {
+                p.obs_idx != target_obs || p.coeffs.iter().any(|r| r.has_obs_other_than(target_obs))
+            }
+            Self::Laurent(p) => {
+                p.obs_idx != target_obs || p.coeffs.iter().any(|r| r.has_obs_other_than(target_obs))
+            }
+            Self::Dijet(p) => {
+                p.obs_idx != target_obs || p.params.iter().any(|r| r.has_obs_other_than(target_obs))
+            }
+            Self::BifurGauss(p) => {
+                p.obs_idx != target_obs
+                    || p.mean.has_obs_other_than(target_obs)
+                    || p.sigma_l.has_obs_other_than(target_obs)
+                    || p.sigma_r.has_obs_other_than(target_obs)
+            }
+            Self::Uniform(p) => p.obs_indices.iter().any(|&o| o != target_obs),
+            Self::Gamma(p) => {
+                p.obs_idx != target_obs
+                    || p.gamma.has_obs_other_than(target_obs)
+                    || p.beta.has_obs_other_than(target_obs)
+                    || p.mu.has_obs_other_than(target_obs)
+            }
+            Self::Poisson(p) => p.obs_idx != target_obs || p.mean.has_obs_other_than(target_obs),
+            Self::Generic(p) => p.bindings.iter().any(|b| match b {
+                GenericArg::Obs(oi) => *oi != target_obs,
+                GenericArg::Param(r) => r.has_obs_other_than(target_obs),
+            }),
+            Self::Hist(p) => p.obs_idx != target_obs,
+            Self::Add(p) => {
+                p.coeffs.iter().any(|r| r.has_obs_other_than(target_obs))
+                    || p.pdfs.iter().any(|c| c.has_obs_other_than(target_obs))
+            }
+            Self::Prod(p) => p.factors.iter().any(|f| f.pdf.has_obs_other_than(target_obs)),
+            Self::ParametricShapeBin(p) => p.pdf.has_obs_other_than(target_obs),
+            Self::ParametricHist(p) => {
+                p.obs_idx != target_obs
+                    || p.bin_yields
+                        .iter()
+                        .any(|r| r.has_obs_other_than(target_obs))
+            }
+            Self::FftConv(p) => {
+                p.obs_idx != target_obs
+                    || p.physics.has_obs_other_than(target_obs)
+                    || p.resolution.has_obs_other_than(target_obs)
+            }
+            Self::FastVerticalInterpHist2D(p) => {
+                p.obs_x != target_obs
+                    || p.obs_y != target_obs
+                    || p.morph_params
+                        .iter()
+                        .any(|r| r.has_obs_other_than(target_obs))
+            }
+            Self::ModZ(p) => {
+                p.obs_idx != target_obs
+                    || p.a.has_obs_other_than(target_obs)
+                    || p.b.has_obs_other_than(target_obs)
+                    || p.c.has_obs_other_than(target_obs)
+                    || p.m.has_obs_other_than(target_obs)
+                    || p.w.has_obs_other_than(target_obs)
+                    || p.bern_coeffs
+                        .iter()
+                        .any(|r| r.has_obs_other_than(target_obs))
+            }
+            Self::SumTwoExp(p) => {
+                p.obs_idx != target_obs
+                    || p.a1.has_obs_other_than(target_obs)
+                    || p.a2.has_obs_other_than(target_obs)
+                    || p.f.has_obs_other_than(target_obs)
+            }
+            Self::Lognormal(p) => {
+                p.obs_idx != target_obs
+                    || p.m0.has_obs_other_than(target_obs)
+                    || p.k.has_obs_other_than(target_obs)
+            }
+            Self::Novosibirsk(p) => {
+                p.obs_idx != target_obs
+                    || p.peak.has_obs_other_than(target_obs)
+                    || p.width.has_obs_other_than(target_obs)
+                    || p.tail.has_obs_other_than(target_obs)
+            }
+            Self::Johnson(p) => {
+                p.obs_idx != target_obs
+                    || p.mu.has_obs_other_than(target_obs)
+                    || p.lambda.has_obs_other_than(target_obs)
+                    || p.gamma.has_obs_other_than(target_obs)
+                    || p.delta.has_obs_other_than(target_obs)
+            }
+            Self::ExpPdf(p) => {
+                p.obs_idx != target_obs
+                    || p.a1.has_obs_other_than(target_obs)
+                    || p.offset.has_obs_other_than(target_obs)
+            }
+            Self::PowerLawPdf(p) => {
+                p.obs_idx != target_obs
+                    || p.exponent.has_obs_other_than(target_obs)
+                    || p.offset.has_obs_other_than(target_obs)
+            }
+            Self::VerticalInterp(p) => {
+                p.obs_idx != target_obs
+                    || p.nominal.has_obs_other_than(target_obs)
+                    || p.morphs.iter().any(|(th, up, dn)| {
+                        th.has_obs_other_than(target_obs)
+                            || up.has_obs_other_than(target_obs)
+                            || dn.has_obs_other_than(target_obs)
+                    })
+            }
+        }
+    }
+
+    /// Collect all free conditioning observable indices that `self.integral_and_grad_at(cond_x, domain, ..)`
+    /// can read from `cond_x` (excluding bound integrated observables).
+    pub(crate) fn collect_cond_obs(&self, domain_len: usize, out: &mut Vec<usize>) {
+        match self {
+            Self::Hist(_) | Self::Uniform(_) => {}
+            Self::Gaussian(p) => {
+                p.mean.collect_obs(out);
+                p.sigma.collect_obs(out);
+            }
+            Self::CrystalBall(p) => {
+                p.mean.collect_obs(out);
+                p.sigma.collect_obs(out);
+                p.alpha.collect_obs(out);
+                p.n.collect_obs(out);
+            }
+            Self::DoubleCrystalBall(p) => {
+                p.mean.collect_obs(out);
+                p.sigma.collect_obs(out);
+                p.alpha_l.collect_obs(out);
+                p.n_l.collect_obs(out);
+                p.alpha_r.collect_obs(out);
+                p.n_r.collect_obs(out);
+            }
+            Self::Voigtian(p) => {
+                p.mean.collect_obs(out);
+                p.width.collect_obs(out);
+                p.sigma.collect_obs(out);
+            }
+            Self::BreitWigner(p) => {
+                p.mean.collect_obs(out);
+                p.width.collect_obs(out);
+            }
+            Self::Landau(p) => {
+                p.mpv.collect_obs(out);
+                p.sigma.collect_obs(out);
+            }
+            Self::Argus(p) => {
+                p.m0.collect_obs(out);
+                p.c.collect_obs(out);
+                p.p.collect_obs(out);
+            }
+            Self::Exponential(p) => p.lambda.collect_obs(out),
+            Self::SumExp(p) => {
+                for (c, l) in &p.terms {
+                    c.collect_obs(out);
+                    l.collect_obs(out);
+                }
+            }
+            Self::PowerLaw(p) => p.alpha.collect_obs(out),
+            Self::Bernstein(p) => {
+                for r in &p.coeffs {
+                    r.collect_obs(out);
+                }
+            }
+            Self::Chebychev(p) => {
+                for r in &p.coeffs {
+                    r.collect_obs(out);
+                }
+            }
+            Self::Laurent(p) => {
+                for r in &p.coeffs {
+                    r.collect_obs(out);
+                }
+            }
+            Self::Dijet(p) => {
+                for r in &p.params {
+                    r.collect_obs(out);
+                }
+            }
+            Self::BifurGauss(p) => {
+                p.mean.collect_obs(out);
+                p.sigma_l.collect_obs(out);
+                p.sigma_r.collect_obs(out);
+            }
+            Self::Gamma(p) => {
+                p.gamma.collect_obs(out);
+                p.beta.collect_obs(out);
+                p.mu.collect_obs(out);
+            }
+            Self::Poisson(p) => p.mean.collect_obs(out),
+            Self::Generic(p) => {
+                for b in &p.bindings {
+                    match b {
+                        GenericArg::Obs(oi) => {
+                            if *oi >= domain_len {
+                                out.push(*oi);
+                            }
+                        }
+                        GenericArg::Param(r) => r.collect_obs(out),
+                    }
+                }
+            }
+            Self::Add(p) => {
+                for c in &p.coeffs {
+                    c.collect_obs(out);
+                }
+                for child in &p.pdfs {
+                    child.collect_cond_obs(domain_len, out);
+                }
+            }
+            Self::Prod(p) => {
+                for f in &p.factors {
+                    f.pdf.collect_cond_obs(domain_len, out);
+                    if let Some(cobs) = &f.conditional_obs {
+                        if let Self::Generic(g) = &f.pdf {
+                            for b in &g.bindings {
+                                if let GenericArg::Obs(oi) = b {
+                                    if !cobs.contains(oi) {
+                                        out.push(*oi);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Self::ParametricShapeBin(p) => p.pdf.collect_cond_obs(domain_len, out),
+            Self::ParametricHist(p) => {
+                for r in &p.bin_yields {
+                    r.collect_obs(out);
+                }
+            }
+            Self::FftConv(p) => {
+                out.extend(p.conditioning_obs_indices());
+            }
+            Self::FastVerticalInterpHist2D(p) => {
+                if p.conditional {
+                    out.push(p.obs_x);
+                }
+                for r in &p.morph_params {
+                    r.collect_obs(out);
+                }
+            }
+            Self::ModZ(p) => {
+                p.a.collect_obs(out);
+                p.b.collect_obs(out);
+                p.c.collect_obs(out);
+                p.m.collect_obs(out);
+                p.w.collect_obs(out);
+                for r in &p.bern_coeffs {
+                    r.collect_obs(out);
+                }
+            }
+            Self::SumTwoExp(p) => {
+                p.a1.collect_obs(out);
+                p.a2.collect_obs(out);
+                p.f.collect_obs(out);
+            }
+            Self::Lognormal(p) => {
+                p.m0.collect_obs(out);
+                p.k.collect_obs(out);
+            }
+            Self::Novosibirsk(p) => {
+                p.peak.collect_obs(out);
+                p.width.collect_obs(out);
+                p.tail.collect_obs(out);
+            }
+            Self::Johnson(p) => {
+                p.mu.collect_obs(out);
+                p.lambda.collect_obs(out);
+                p.gamma.collect_obs(out);
+                p.delta.collect_obs(out);
+            }
+            Self::ExpPdf(p) => {
+                p.a1.collect_obs(out);
+                p.offset.collect_obs(out);
+            }
+            Self::PowerLawPdf(p) => {
+                p.exponent.collect_obs(out);
+                p.offset.collect_obs(out);
+            }
+            Self::VerticalInterp(p) => {
+                p.nominal.collect_cond_obs(domain_len, out);
+                for (th, up, dn) in &p.morphs {
+                    th.collect_obs(out);
+                    up.collect_cond_obs(domain_len, out);
+                    dn.collect_cond_obs(domain_len, out);
+                }
+            }
+        }
+    }
+
+    /// Whether this PDF is a pure analytic leaf whose `eval_norm_and_grad` delegates directly
+    /// to `eval_leaf_norm_and_grad` and whose `integral_and_grad_at` evaluates all `ParamRef`s
+    /// at fixed `cond_x`.
+    fn is_pure_analytic_leaf(&self) -> bool {
+        matches!(
+            self,
+            Self::Gaussian(_)
+                | Self::CrystalBall(_)
+                | Self::DoubleCrystalBall(_)
+                | Self::Voigtian(_)
+                | Self::BreitWigner(_)
+                | Self::Landau(_)
+                | Self::Argus(_)
+                | Self::Exponential(_)
+                | Self::SumExp(_)
+                | Self::PowerLaw(_)
+                | Self::Bernstein(_)
+                | Self::Chebychev(_)
+                | Self::Laurent(_)
+                | Self::Dijet(_)
+                | Self::BifurGauss(_)
+                | Self::Gamma(_)
+                | Self::Poisson(_)
+                | Self::Lognormal(_)
+                | Self::Novosibirsk(_)
+                | Self::Johnson(_)
+                | Self::ExpPdf(_)
+                | Self::PowerLawPdf(_)
+        )
+    }
+
     pub(crate) fn collect_params(&self, out: &mut Vec<usize>) {
         match self {
             Self::Gaussian(p) => p.collect_params(out),
@@ -2983,39 +3602,93 @@ pub(crate) fn sample_1d_rejection<F: FnMut(f64) -> f64>(
 
 /// Reusable per-thread / per-chunk scratch buffers for zero-allocation [`PreparedPdf`] evaluation
 /// (`PDF-18`).
-#[derive(Debug, Default)]
+///
+/// Aligned to 128 bytes with an inline 32-parameter buffer for `leaf_grad` so parallel Rayon
+/// worker threads never experience cross-core cache-line false sharing on small-parameter models.
+#[repr(align(128))]
+#[derive(Debug)]
 pub struct PreparedScratch {
-    leaf_grad: Vec<f64>,
+    leaf_grad_inline: [f64; 32],
+    leaf_grad_heap: Vec<f64>,
     frames: Vec<Vec<f64>>,
     prod_vals: Vec<f64>,
     prod_grads: Vec<f64>,
     add_vals: Vec<f64>,
     bern_grad: Vec<f64>,
+    expr_scratch: ExprScratch,
+    dyn_params: Vec<f64>,
+    expr_args: Vec<f64>,
+    expr_local_grad: Vec<f64>,
     n_params: usize,
+}
+
+impl Default for PreparedScratch {
+    fn default() -> Self {
+        Self::new(0)
+    }
 }
 
 impl PreparedScratch {
     /// Allocate scratch buffers sized for a model with `n_params` global parameters.
     pub fn new(n_params: usize) -> Self {
+        let leaf_grad_heap = if n_params > 32 {
+            vec![0.0_f64; n_params.next_multiple_of(16)]
+        } else {
+            Vec::new()
+        };
         Self {
-            leaf_grad: vec![0.0_f64; n_params],
+            leaf_grad_inline: [0.0_f64; 32],
+            leaf_grad_heap,
             frames: Vec::new(),
             prod_vals: Vec::new(),
             prod_grads: Vec::new(),
             add_vals: Vec::new(),
             bern_grad: Vec::new(),
+            expr_scratch: ExprScratch::new(),
+            dyn_params: Vec::new(),
+            expr_args: Vec::new(),
+            expr_local_grad: Vec::new(),
             n_params,
         }
     }
 
     #[inline]
-    fn ensure_leaf_len(&mut self, len: usize) {
-        if self.leaf_grad.len() < len {
-            self.leaf_grad.resize(len, 0.0);
-        }
+    fn leaf_grad_mut(&mut self, len: usize) -> &mut [f64] {
         if self.n_params < len {
             self.n_params = len;
         }
+        if len <= self.leaf_grad_inline.len() {
+            &mut self.leaf_grad_inline[..len]
+        } else {
+            if self.leaf_grad_heap.len() < len {
+                self.leaf_grad_heap.resize(len.next_multiple_of(16), 0.0);
+            }
+            &mut self.leaf_grad_heap[..len]
+        }
+    }
+
+    #[inline]
+    fn split_for_generic(
+        &mut self,
+        len: usize,
+    ) -> (&mut [f64], &mut ExprScratch, &mut Vec<f64>, &mut Vec<f64>) {
+        if self.n_params < len {
+            self.n_params = len;
+        }
+        let leaf = if len <= self.leaf_grad_inline.len() {
+            &mut self.leaf_grad_inline[..len]
+        } else {
+            if self.leaf_grad_heap.len() < len {
+                self.leaf_grad_heap.resize(len.next_multiple_of(16), 0.0);
+            }
+            &mut self.leaf_grad_heap[..len]
+        };
+        (
+            leaf,
+            &mut self.expr_scratch,
+            &mut self.expr_args,
+            &mut self.expr_local_grad,
+        )
     }
 
     #[inline]
@@ -3023,11 +3696,11 @@ impl PreparedScratch {
         match self.frames.pop() {
             Some(mut f) => {
                 if f.len() < len {
-                    f.resize(len, 0.0);
+                    f.resize(len.next_multiple_of(16), 0.0);
                 }
                 f
             }
-            None => vec![0.0_f64; len.max(self.n_params)],
+            None => vec![0.0_f64; len.max(self.n_params).next_multiple_of(16)],
         }
     }
 
@@ -3037,13 +3710,52 @@ impl PreparedScratch {
     }
 }
 
+/// Sparse global parameter gradient `[(param_idx, d/dtheta_idx)]`.
+type SparseGrad = Vec<(usize, f64)>;
+
 /// Extract filtered sparse gradient `(param_idx, dp/dtheta)` for an observable-independent
 /// [`ParamRef`] once per parameter point.
-fn sparse_param_grad(r: &ParamRef, params: &[f64]) -> Vec<(usize, f64)> {
+fn sparse_param_grad(r: &ParamRef, params: &[f64]) -> SparseGrad {
     let (_, raw) = r.eval_grad(params);
     raw.into_iter()
         .filter(|&(idx, d)| idx < params.len() && d != 0.0 && d.is_finite())
         .collect()
+}
+
+/// Evaluate a hoistable non-observable compound [`ParamRef`] with gradient, returning
+/// `Some((val, merged_sparse_grad))` iff `val` and all active partial derivatives are finite.
+/// Returns `None` on non-finite value/derivative so callers fall back to per-event evaluation.
+fn try_hoist_param_grad(r: &ParamRef, params: &[f64]) -> Option<(f64, Vec<(usize, f64)>)> {
+    let (val, raw) = r.eval_grad(params);
+    if !val.is_finite() {
+        return None;
+    }
+    if raw
+        .iter()
+        .any(|&(idx, d)| idx < params.len() && !d.is_finite())
+    {
+        return None;
+    }
+    let mut sparse: Vec<(usize, f64)> = raw
+        .into_iter()
+        .filter(|&(idx, d)| idx < params.len() && d != 0.0)
+        .collect();
+    if sparse.len() > 1 {
+        sparse.sort_unstable_by_key(|&(idx, _)| idx);
+        let mut write = 0usize;
+        for read in 0..sparse.len() {
+            let (idx, d) = sparse[read];
+            if write > 0 && sparse[write - 1].0 == idx {
+                sparse[write - 1].1 += d;
+            } else {
+                sparse[write] = (idx, d);
+                write += 1;
+            }
+        }
+        sparse.truncate(write);
+        sparse.retain(|&(_, d)| d != 0.0 && d.is_finite());
+    }
+    Some((val, sparse))
 }
 
 #[inline]
@@ -3056,6 +3768,404 @@ fn accum_sparse(sparse: &[(usize, f64)], adjoint: f64, grad_out: &mut [f64]) {
             *slot += adjoint * dc;
         }
     }
+}
+
+/// Whether any `ParamRef` owned by a leaf PDF satisfies `pred` (zero allocations).
+fn any_leaf_pdf_param(pdf: &Pdf, pred: &impl Fn(&ParamRef) -> bool) -> bool {
+    match pdf {
+        Pdf::Gaussian(p) => pred(&p.mean) || pred(&p.sigma),
+        Pdf::CrystalBall(p) => {
+            pred(&p.mean) || pred(&p.sigma) || pred(&p.alpha) || pred(&p.n)
+        }
+        Pdf::DoubleCrystalBall(p) => {
+            pred(&p.mean)
+                || pred(&p.sigma)
+                || pred(&p.alpha_l)
+                || pred(&p.n_l)
+                || pred(&p.alpha_r)
+                || pred(&p.n_r)
+        }
+        Pdf::Voigtian(p) => pred(&p.mean) || pred(&p.width) || pred(&p.sigma),
+        Pdf::BreitWigner(p) => pred(&p.mean) || pred(&p.width),
+        Pdf::Landau(p) => pred(&p.mpv) || pred(&p.sigma),
+        Pdf::Argus(p) => pred(&p.m0) || pred(&p.c) || pred(&p.p),
+        Pdf::Exponential(p) => pred(&p.lambda),
+        Pdf::SumExp(p) => p.terms.iter().any(|(c, l)| pred(c) || pred(l)),
+        Pdf::PowerLaw(p) => pred(&p.alpha),
+        Pdf::Bernstein(p) => p.coeffs.iter().any(pred),
+        Pdf::Chebychev(p) => p.coeffs.iter().any(pred),
+        Pdf::Laurent(p) => p.coeffs.iter().any(pred),
+        Pdf::Dijet(p) => p.params.iter().any(pred),
+        Pdf::BifurGauss(p) => pred(&p.mean) || pred(&p.sigma_l) || pred(&p.sigma_r),
+        Pdf::Gamma(p) => pred(&p.gamma) || pred(&p.beta) || pred(&p.mu),
+        Pdf::Poisson(p) => pred(&p.mean),
+        Pdf::ParametricHist(p) => p.bin_yields.iter().any(pred),
+        Pdf::Lognormal(p) => pred(&p.m0) || pred(&p.k),
+        Pdf::Novosibirsk(p) => pred(&p.peak) || pred(&p.width) || pred(&p.tail),
+        Pdf::Johnson(p) => {
+            pred(&p.mu) || pred(&p.lambda) || pred(&p.gamma) || pred(&p.delta)
+        }
+        Pdf::ExpPdf(p) => pred(&p.a1) || pred(&p.offset),
+        Pdf::PowerLawPdf(p) => pred(&p.exponent) || pred(&p.offset),
+        Pdf::VerticalInterp(p) => {
+            any_leaf_pdf_param(&p.nominal, pred)
+                || p.morphs.iter().any(|(th, up, dn)| {
+                    pred(th) || any_leaf_pdf_param(up, pred) || any_leaf_pdf_param(dn, pred)
+                })
+        }
+        Pdf::Uniform(_)
+        | Pdf::Hist(_)
+        | Pdf::Generic(_)
+        | Pdf::Add(_)
+        | Pdf::Prod(_)
+        | Pdf::ParametricShapeBin(_)
+        | Pdf::FftConv(_)
+        | Pdf::FastVerticalInterpHist2D(_)
+        | Pdf::ModZ(_)
+        | Pdf::SumTwoExp(_) => false,
+    }
+}
+
+/// Clone a leaf PDF replacing every `ParamRef` through `map_ref`.
+fn map_leaf_pdf_params<'a>(
+    pdf: &'a Pdf,
+    map_ref: &mut impl FnMut(&'a ParamRef) -> ParamRef,
+) -> Option<Pdf> {
+    let mapped = match pdf {
+        Pdf::Gaussian(p) => Pdf::Gaussian(Gaussian {
+            obs_idx: p.obs_idx,
+            mean: map_ref(&p.mean),
+            sigma: map_ref(&p.sigma),
+        }),
+        Pdf::CrystalBall(p) => Pdf::CrystalBall(CrystalBall {
+            obs_idx: p.obs_idx,
+            mean: map_ref(&p.mean),
+            sigma: map_ref(&p.sigma),
+            alpha: map_ref(&p.alpha),
+            n: map_ref(&p.n),
+        }),
+        Pdf::DoubleCrystalBall(p) => Pdf::DoubleCrystalBall(DoubleCrystalBall {
+            obs_idx: p.obs_idx,
+            mean: map_ref(&p.mean),
+            sigma: map_ref(&p.sigma),
+            alpha_l: map_ref(&p.alpha_l),
+            n_l: map_ref(&p.n_l),
+            alpha_r: map_ref(&p.alpha_r),
+            n_r: map_ref(&p.n_r),
+        }),
+        Pdf::Voigtian(p) => Pdf::Voigtian(Voigtian {
+            obs_idx: p.obs_idx,
+            mean: map_ref(&p.mean),
+            width: map_ref(&p.width),
+            sigma: map_ref(&p.sigma),
+        }),
+        Pdf::BreitWigner(p) => Pdf::BreitWigner(BreitWigner {
+            obs_idx: p.obs_idx,
+            mean: map_ref(&p.mean),
+            width: map_ref(&p.width),
+        }),
+        Pdf::Landau(p) => Pdf::Landau(Landau {
+            obs_idx: p.obs_idx,
+            mpv: map_ref(&p.mpv),
+            sigma: map_ref(&p.sigma),
+        }),
+        Pdf::Argus(p) => Pdf::Argus(Argus {
+            obs_idx: p.obs_idx,
+            m0: map_ref(&p.m0),
+            c: map_ref(&p.c),
+            p: map_ref(&p.p),
+        }),
+        Pdf::Exponential(p) => Pdf::Exponential(Exponential {
+            obs_idx: p.obs_idx,
+            lambda: map_ref(&p.lambda),
+        }),
+        Pdf::SumExp(p) => Pdf::SumExp(SumExp {
+            obs_idx: p.obs_idx,
+            terms: p
+                .terms
+                .iter()
+                .map(|(c, l)| (map_ref(c), map_ref(l)))
+                .collect(),
+        }),
+        Pdf::PowerLaw(p) => Pdf::PowerLaw(PowerLaw {
+            obs_idx: p.obs_idx,
+            alpha: map_ref(&p.alpha),
+        }),
+        Pdf::Bernstein(p) => Pdf::Bernstein(Bernstein {
+            obs_idx: p.obs_idx,
+            coeffs: p.coeffs.iter().map(&mut *map_ref).collect(),
+            x_min: p.x_min,
+            x_max: p.x_max,
+            squared_coeffs: p.squared_coeffs,
+        }),
+        Pdf::Chebychev(p) => Pdf::Chebychev(Chebychev {
+            obs_idx: p.obs_idx,
+            coeffs: p.coeffs.iter().map(&mut *map_ref).collect(),
+            x_min: p.x_min,
+            x_max: p.x_max,
+        }),
+        Pdf::Laurent(p) => Pdf::Laurent(Laurent {
+            obs_idx: p.obs_idx,
+            coeffs: p.coeffs.iter().map(&mut *map_ref).collect(),
+            powers: p.powers.clone(),
+        }),
+        Pdf::Dijet(p) => Pdf::Dijet(Dijet {
+            obs_idx: p.obs_idx,
+            sqrt_s: p.sqrt_s,
+            params: p.params.iter().map(&mut *map_ref).collect(),
+        }),
+        Pdf::BifurGauss(p) => Pdf::BifurGauss(BifurGauss {
+            obs_idx: p.obs_idx,
+            mean: map_ref(&p.mean),
+            sigma_l: map_ref(&p.sigma_l),
+            sigma_r: map_ref(&p.sigma_r),
+        }),
+        Pdf::Gamma(p) => Pdf::Gamma(Gamma {
+            obs_idx: p.obs_idx,
+            gamma: map_ref(&p.gamma),
+            beta: map_ref(&p.beta),
+            mu: map_ref(&p.mu),
+        }),
+        Pdf::Poisson(p) => Pdf::Poisson(Poisson {
+            obs_idx: p.obs_idx,
+            mean: map_ref(&p.mean),
+            no_rounding: p.no_rounding,
+            protect_negative: p.protect_negative,
+        }),
+        Pdf::ParametricHist(p) => Pdf::ParametricHist(ParametricHistPdf {
+            obs_idx: p.obs_idx,
+            bin_edges: p.bin_edges.clone(),
+            bin_yields: p.bin_yields.iter().map(&mut *map_ref).collect(),
+            min_bin_yield: p.min_bin_yield,
+        }),
+        Pdf::Lognormal(p) => Pdf::Lognormal(Lognormal {
+            obs_idx: p.obs_idx,
+            m0: map_ref(&p.m0),
+            k: map_ref(&p.k),
+            use_standard_parametrization: p.use_standard_parametrization,
+        }),
+        Pdf::Novosibirsk(p) => Pdf::Novosibirsk(Novosibirsk {
+            obs_idx: p.obs_idx,
+            peak: map_ref(&p.peak),
+            width: map_ref(&p.width),
+            tail: map_ref(&p.tail),
+        }),
+        Pdf::Johnson(p) => Pdf::Johnson(Johnson {
+            obs_idx: p.obs_idx,
+            mu: map_ref(&p.mu),
+            lambda: map_ref(&p.lambda),
+            gamma: map_ref(&p.gamma),
+            delta: map_ref(&p.delta),
+            mass_threshold: p.mass_threshold,
+        }),
+        Pdf::ExpPdf(p) => Pdf::ExpPdf(ExpPdf {
+            obs_idx: p.obs_idx,
+            a1: map_ref(&p.a1),
+            offset: map_ref(&p.offset),
+        }),
+        Pdf::PowerLawPdf(p) => Pdf::PowerLawPdf(PowerLawPdf {
+            obs_idx: p.obs_idx,
+            exponent: map_ref(&p.exponent),
+            offset: map_ref(&p.offset),
+        }),
+        Pdf::VerticalInterp(p) => Pdf::VerticalInterp(VerticalInterpPdf {
+            obs_idx: p.obs_idx,
+            nominal: Box::new(
+                map_leaf_pdf_params(&p.nominal, map_ref).unwrap_or_else(|| (*p.nominal).clone()),
+            ),
+            morphs: p
+                .morphs
+                .iter()
+                .map(|(th, up, dn)| {
+                    (
+                        map_ref(th),
+                        map_leaf_pdf_params(up, map_ref).unwrap_or_else(|| up.clone()),
+                        map_leaf_pdf_params(dn, map_ref).unwrap_or_else(|| dn.clone()),
+                    )
+                })
+                .collect(),
+            quadratic_region: p.quadratic_region,
+            quadratic_algo: p.quadratic_algo,
+            pdf_floor: p.pdf_floor,
+        }),
+        _ => return None,
+    };
+    Some(mapped)
+}
+
+/// Pre-hoisted constant-norm leaf PDF where compound non-observable `ParamRef`s have been
+/// evaluated ONCE per parameter point into `ParamRef::Const(val)` (when `!need_grad` or zero
+/// gradient) or virtual parameter slots `ParamRef::Param(n_params + h)` backed by
+/// `hoisted_params` and `hoisted_grads`.
+struct HoistedLeaf {
+    pdf: Box<Pdf>,
+    /// Extended parameter slice `[params..., hoisted_val_0, ...]`, or empty if all hoisted
+    /// parameters were lowered directly to `ParamRef::Const(val)`.
+    hoisted_params: Vec<f64>,
+    /// Sparse global parameter gradients `(param_idx, dr/dtheta)` for each virtual slot `h`.
+    hoisted_grads: Vec<Vec<(usize, f64)>>,
+}
+
+impl HoistedLeaf {
+    fn try_build(pdf: &Pdf, params: &[f64], need_grad: bool) -> Option<Self> {
+        if !any_leaf_pdf_param(pdf, &ParamRef::is_hoistable_compound) {
+            return None;
+        }
+        // Guard against any raw out-of-bounds parameter indices colliding with virtual slots.
+        let n_params = params.len();
+        if pdf.active_params().iter().any(|&idx| idx >= n_params) {
+            return None;
+        }
+        let mut hoisted_vals = Vec::new();
+        let mut hoisted_grads = Vec::new();
+        let mut rewrote_any = false;
+        let rewritten = map_leaf_pdf_params(pdf, &mut |r| {
+            if !r.is_hoistable_compound() {
+                return r.clone();
+            }
+            if !need_grad {
+                let val = r.eval(params);
+                if val.is_finite() {
+                    rewrote_any = true;
+                    ParamRef::Const(val)
+                } else {
+                    // Non-finite hoisted value -> fall back to per-event evaluation.
+                    r.clone()
+                }
+            } else if let Some((val, sparse)) = try_hoist_param_grad(r, params) {
+                rewrote_any = true;
+                if sparse.is_empty() {
+                    ParamRef::Const(val)
+                } else {
+                    let slot = n_params + hoisted_vals.len();
+                    hoisted_vals.push(val);
+                    hoisted_grads.push(sparse);
+                    ParamRef::Param(slot)
+                }
+            } else {
+                // Non-finite value or derivative -> fall back to per-event evaluation.
+                r.clone()
+            }
+        })?;
+        if !rewrote_any {
+            return None;
+        }
+        let hoisted_params = if hoisted_vals.is_empty() {
+            Vec::new()
+        } else {
+            let mut ext = Vec::with_capacity(n_params + hoisted_vals.len());
+            ext.extend_from_slice(params);
+            ext.extend_from_slice(&hoisted_vals);
+            ext
+        };
+        Some(Self {
+            pdf: Box::new(rewritten),
+            hoisted_params,
+            hoisted_grads,
+        })
+    }
+
+    #[inline]
+    fn eff_params<'a>(&'a self, base: &'a [f64]) -> &'a [f64] {
+        if self.hoisted_params.is_empty() {
+            base
+        } else {
+            &self.hoisted_params
+        }
+    }
+}
+
+/// Virtual parameter slot inside a prepared dynamic analytic leaf PDF (`PreparedKind::DynamicLeaf`).
+enum DynamicVirtualSlot<'a> {
+    /// Hoisted compound non-observable parameter evaluated once per parameter point.
+    Hoisted {
+        val: f64,
+        grad: Vec<(usize, f64)>,
+    },
+    /// Observable-dependent (or non-finite fallback) compound parameter evaluated once per event
+    /// and differentiated using [`PreparedScratch::expr_scratch`].
+    Dynamic(&'a ParamRef),
+}
+
+struct PreparedConstNorm {
+    z: f64,
+    ln_z: f64,
+    inv_z: f64,
+    z_grad: Vec<f64>,
+}
+
+enum PreparedGenericArg<'a> {
+    Obs(usize),
+    Const(f64),
+    Param(usize),
+    Hoisted {
+        val: f64,
+        grad: Vec<(usize, f64)>,
+    },
+    Dynamic(&'a ParamRef),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_generic_unnorm(
+    pdf: &GenericPdf,
+    args: &[PreparedGenericArg<'_>],
+    x: &[f64],
+    params: &[f64],
+    want_grad: bool,
+    expr_scratch: &mut ExprScratch,
+    expr_args: &mut Vec<f64>,
+    expr_local_grad: &mut Vec<f64>,
+    grad_out: &mut [f64],
+) -> f64 {
+    let nb = args.len();
+    let mut arg_stack = [0.0_f64; 16];
+    let arg_vals: &mut [f64] = if nb <= arg_stack.len() {
+        &mut arg_stack[..nb]
+    } else {
+        expr_args.resize(nb, 0.0);
+        &mut expr_args[..nb]
+    };
+    for (k, b) in args.iter().enumerate() {
+        arg_vals[k] = match b {
+            PreparedGenericArg::Obs(oi) => x.get(*oi).copied().unwrap_or(f64::NAN),
+            PreparedGenericArg::Const(v) => *v,
+            PreparedGenericArg::Param(i) => params.get(*i).copied().unwrap_or(f64::NAN),
+            PreparedGenericArg::Hoisted { val, .. } => *val,
+            PreparedGenericArg::Dynamic(r) => r.eval_at(x, params),
+        };
+    }
+    if !want_grad {
+        return pdf.expr.eval_value(arg_vals);
+    }
+    let mut lg_stack = [0.0_f64; 16];
+    let local_grad: &mut [f64] = if nb <= lg_stack.len() {
+        &mut lg_stack[..nb]
+    } else {
+        expr_local_grad.resize(nb, 0.0);
+        &mut expr_local_grad[..nb]
+    };
+    let val = pdf.expr.eval_grad_into(arg_vals, expr_scratch, local_grad);
+    for (k, b) in args.iter().enumerate() {
+        let dg = local_grad[k];
+        if dg == 0.0 || !dg.is_finite() {
+            continue;
+        }
+        match b {
+            PreparedGenericArg::Obs(_) | PreparedGenericArg::Const(_) => {}
+            PreparedGenericArg::Param(i) => {
+                if let Some(slot) = grad_out.get_mut(*i) {
+                    *slot += dg;
+                }
+            }
+            PreparedGenericArg::Hoisted { grad, .. } => {
+                accum_sparse(grad, dg, grad_out);
+            }
+            PreparedGenericArg::Dynamic(r) => {
+                r.accum_grad_at_with_scratch(x, params, dg, grad_out, expr_scratch);
+            }
+        }
+    }
+    val
 }
 
 enum PreparedProdFactor<'a> {
@@ -3130,6 +4240,7 @@ enum PreparedOverlapFactor<'a> {
     },
     UnnormLeaf {
         pdf: &'a Pdf,
+        hoisted: Option<HoistedLeaf>,
         active: Vec<usize>,
     },
 }
@@ -3157,7 +4268,39 @@ impl<'a> PreparedOverlapFactor<'a> {
             Self::Conditional { pdf, cond_obs, .. } => {
                 pdf.eval_norm_conditional_and_grad(x, cond_obs, domain, params, grad_out)
             }
-            Self::UnnormLeaf { pdf, .. } => Ok(pdf.eval_unnorm_and_grad(x, params, grad_out)),
+            Self::UnnormLeaf {
+                pdf,
+                hoisted,
+                active,
+            } => {
+                let Some(h) = hoisted else {
+                    return Ok(pdf.eval_unnorm_and_grad(x, params, grad_out));
+                };
+                let eff_params = h.eff_params(params);
+                if grad_out.is_empty() || h.hoisted_grads.is_empty() {
+                    return Ok(h.pdf.eval_unnorm_and_grad(x, eff_params, grad_out));
+                }
+                let n_params = params.len();
+                let n_hoisted = h.hoisted_grads.len();
+                let leaf_grad = scratch.leaf_grad_mut(n_params + n_hoisted);
+                for &idx in active {
+                    leaf_grad[idx] = 0.0;
+                }
+                leaf_grad[n_params..(n_params + n_hoisted)].fill(0.0);
+                let val = h.pdf.eval_unnorm_and_grad(x, eff_params, leaf_grad);
+                for (off, hgrad) in h.hoisted_grads.iter().enumerate() {
+                    let adj = leaf_grad[n_params + off];
+                    if adj != 0.0 {
+                        accum_sparse(hgrad, adj, leaf_grad);
+                    }
+                }
+                for &idx in active {
+                    if let Some(dst) = grad_out.get_mut(idx) {
+                        *dst += leaf_grad[idx];
+                    }
+                }
+                Ok(val)
+            }
         }
     }
 }
@@ -3188,13 +4331,53 @@ impl<'a> PreparedProdGroup<'a> {
 }
 
 enum PreparedKind<'a> {
-    /// Constant-norm leaf PDF: `p(x) = g(x) / Z`, with `(Z, grad Z)` precomputed ONCE.
-    Leaf {
-        pdf: &'a Pdf,
+    /// Constant-norm `Gaussian` with hoisted `(mu, inv_sigma)` and sparse parameter gradients
+    /// (zero per-event division, `ParamRef` dispatch, or `leaf_grad` traffic).
+    Gaussian {
+        obs_idx: usize,
+        mu: f64,
+        inv_sigma: f64,
         z: f64,
         ln_z: f64,
         inv_z: f64,
         z_grad: Vec<f64>,
+        mean_grad: Vec<(usize, f64)>,
+        sigma_grad: Vec<(usize, f64)>,
+    },
+    /// Constant-norm `Exponential` with hoisted `lam` and sparse parameter gradient.
+    Exponential {
+        obs_idx: usize,
+        lam: f64,
+        z: f64,
+        ln_z: f64,
+        inv_z: f64,
+        z_grad: Vec<f64>,
+        lam_grad: Vec<(usize, f64)>,
+    },
+    /// Constant-norm leaf PDF: `p(x) = g(x) / Z`, with `(Z, grad Z)` and any compound
+    /// non-observable `ParamRef`s precomputed ONCE.
+    Leaf {
+        pdf: &'a Pdf,
+        hoisted: Option<HoistedLeaf>,
+        z: f64,
+        ln_z: f64,
+        inv_z: f64,
+        z_grad: Vec<f64>,
+    },
+    /// Prepared `GenericPdf`: hoists compound non-observable `GenericArg::Param`s and evaluates
+    /// `expr` using [`PreparedScratch::expr_scratch`] (`Expr::eval_grad_into`) with zero per-event
+    /// heap allocations.
+    Generic {
+        pdf: &'a GenericPdf,
+        args: Vec<PreparedGenericArg<'a>>,
+        const_norm: Option<PreparedConstNorm>,
+    },
+    /// Dynamic (observable-dependent) analytic leaf PDF: hoists compound non-observable
+    /// `ParamRef`s once and evaluates/differentiates compound observable-dependent `ParamRef`s
+    /// (such as `MixedExpr`) once per event using [`PreparedScratch::expr_scratch`].
+    DynamicLeaf {
+        rewritten: Box<Pdf>,
+        slots: Vec<DynamicVirtualSlot<'a>>,
     },
     /// Mixture `AddPdf` with observable-independent weights (arbitrary nesting depth, `PDF-07`).
     Add {
@@ -3303,6 +4486,8 @@ impl<'a> PreparedPdf<'a> {
         need_grad: bool,
     ) -> Result<Self, String> {
         match pdf {
+            Pdf::Gaussian(g) => Self::prepare_gaussian(g, pdf, domain, params, need_grad),
+            Pdf::Exponential(e) => Self::prepare_exponential(e, pdf, domain, params, need_grad),
             Pdf::Add(add) => Self::prepare_add(add, domain, params, need_grad),
             Pdf::Prod(prod) => Self::prepare_prod(prod, domain, params, need_grad),
             Pdf::ParametricShapeBin(psb) => {
@@ -3314,6 +4499,7 @@ impl<'a> PreparedPdf<'a> {
             Pdf::FastVerticalInterpHist2D(h2) => {
                 Self::prepare_fast_interp_2d(h2, domain, params, need_grad)
             }
+            Pdf::Generic(g) => Self::prepare_generic(g, pdf, domain, params, need_grad),
             _ => Self::prepare_leaf_or_dynamic(pdf, domain, params, need_grad),
         }
     }
@@ -3326,7 +4512,127 @@ impl<'a> PreparedPdf<'a> {
         active
     }
 
-    fn prepare_leaf_or_dynamic(
+    fn prepare_gaussian(
+        g: &'a Gaussian,
+        pdf: &'a Pdf,
+        domain: &'a [(f64, f64)],
+        params: &'a [f64],
+        need_grad: bool,
+    ) -> Result<Self, String> {
+        if g.mean.uses_obs() || g.sigma.uses_obs() {
+            return Self::prepare_leaf_or_dynamic(pdf, domain, params, need_grad);
+        }
+        let n_params = params.len();
+        let active = Self::filtered_active(pdf.active_params(), n_params);
+        let compute_grad = need_grad && !active.is_empty();
+        let (mu, mean_grad, sigma, sigma_grad) = if !compute_grad {
+            let mu = g.mean.eval(params);
+            let sigma = g.sigma.eval(params);
+            if !mu.is_finite() || !sigma.is_finite() || sigma <= 0.0 {
+                return Self::prepare_leaf_or_dynamic(pdf, domain, params, need_grad);
+            }
+            (mu, Vec::new(), sigma, Vec::new())
+        } else {
+            let (Some((mu, mg)), Some((sigma, sg))) = (
+                try_hoist_param_grad(&g.mean, params),
+                try_hoist_param_grad(&g.sigma, params),
+            ) else {
+                return Self::prepare_leaf_or_dynamic(pdf, domain, params, need_grad);
+            };
+            if sigma <= 0.0 {
+                return Self::prepare_leaf_or_dynamic(pdf, domain, params, need_grad);
+            }
+            (mu, mg, sigma, sg)
+        };
+        let mut z_grad_full = if compute_grad {
+            vec![0.0_f64; n_params]
+        } else {
+            Vec::new()
+        };
+        let z = g.integral_and_grad_at(&[], domain, params, &mut z_grad_full)?;
+        if !z.is_finite() || z <= 0.0 {
+            return Err(format!("PDF has non-positive normalization integral {z}"));
+        }
+        let z_grad = if compute_grad {
+            active.iter().map(|&idx| z_grad_full[idx]).collect()
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            params,
+            domain,
+            active,
+            kind: PreparedKind::Gaussian {
+                obs_idx: g.obs_idx,
+                mu,
+                inv_sigma: 1.0 / sigma,
+                z,
+                ln_z: z.ln(),
+                inv_z: 1.0 / z,
+                z_grad,
+                mean_grad,
+                sigma_grad,
+            },
+        })
+    }
+
+    fn prepare_exponential(
+        e: &'a Exponential,
+        pdf: &'a Pdf,
+        domain: &'a [(f64, f64)],
+        params: &'a [f64],
+        need_grad: bool,
+    ) -> Result<Self, String> {
+        if e.lambda.uses_obs() {
+            return Self::prepare_leaf_or_dynamic(pdf, domain, params, need_grad);
+        }
+        let n_params = params.len();
+        let active = Self::filtered_active(pdf.active_params(), n_params);
+        let compute_grad = need_grad && !active.is_empty();
+        let (lam, lam_grad) = if !compute_grad {
+            let lam = e.lambda.eval(params);
+            if !lam.is_finite() {
+                return Self::prepare_leaf_or_dynamic(pdf, domain, params, need_grad);
+            }
+            (lam, Vec::new())
+        } else {
+            let Some((lam, lg)) = try_hoist_param_grad(&e.lambda, params) else {
+                return Self::prepare_leaf_or_dynamic(pdf, domain, params, need_grad);
+            };
+            (lam, lg)
+        };
+        let mut z_grad_full = if compute_grad {
+            vec![0.0_f64; n_params]
+        } else {
+            Vec::new()
+        };
+        let z = e.integral_and_grad_at(&[], domain, params, &mut z_grad_full)?;
+        if !z.is_finite() || z <= 0.0 {
+            return Err(format!("PDF has non-positive normalization integral {z}"));
+        }
+        let z_grad = if compute_grad {
+            active.iter().map(|&idx| z_grad_full[idx]).collect()
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            params,
+            domain,
+            active,
+            kind: PreparedKind::Exponential {
+                obs_idx: e.obs_idx,
+                lam,
+                z,
+                ln_z: z.ln(),
+                inv_z: 1.0 / z,
+                z_grad,
+                lam_grad,
+            },
+        })
+    }
+
+    fn prepare_generic(
+        g: &'a GenericPdf,
         pdf: &'a Pdf,
         domain: &'a [(f64, f64)],
         params: &'a [f64],
@@ -3334,8 +4640,40 @@ impl<'a> PreparedPdf<'a> {
     ) -> Result<Self, String> {
         let n_params = params.len();
         let active = Self::filtered_active(pdf.active_params(), n_params);
-        if pdf.has_constant_norm(domain.len()) {
-            let compute_grad = need_grad && !active.is_empty();
+        let compute_grad = need_grad && !active.is_empty();
+
+        let mut args = Vec::with_capacity(g.bindings.len());
+        for b in &g.bindings {
+            let pb = match b {
+                GenericArg::Obs(oi) => PreparedGenericArg::Obs(*oi),
+                GenericArg::Param(r) => match r {
+                    ParamRef::Const(v) => PreparedGenericArg::Const(*v),
+                    ParamRef::Param(i) => PreparedGenericArg::Param(*i),
+                    _ if !r.uses_obs() => {
+                        if !compute_grad {
+                            let val = r.eval(params);
+                            if val.is_finite() {
+                                PreparedGenericArg::Const(val)
+                            } else {
+                                PreparedGenericArg::Dynamic(r)
+                            }
+                        } else if let Some((val, grad)) = try_hoist_param_grad(r, params) {
+                            if grad.is_empty() {
+                                PreparedGenericArg::Const(val)
+                            } else {
+                                PreparedGenericArg::Hoisted { val, grad }
+                            }
+                        } else {
+                            PreparedGenericArg::Dynamic(r)
+                        }
+                    }
+                    _ => PreparedGenericArg::Dynamic(r),
+                },
+            };
+            args.push(pb);
+        }
+
+        let const_norm = if pdf.has_constant_norm(domain.len()) {
             let mut z_grad_full = if compute_grad {
                 vec![0.0_f64; n_params]
             } else {
@@ -3350,17 +4688,120 @@ impl<'a> PreparedPdf<'a> {
             } else {
                 Vec::new()
             };
+            Some(PreparedConstNorm {
+                z,
+                ln_z: z.ln(),
+                inv_z: 1.0 / z,
+                z_grad,
+            })
+        } else {
+            None
+        };
+
+        Ok(Self {
+            params,
+            domain,
+            active,
+            kind: PreparedKind::Generic {
+                pdf: g,
+                args,
+                const_norm,
+            },
+        })
+    }
+
+    fn prepare_leaf_or_dynamic(
+        pdf: &'a Pdf,
+        domain: &'a [(f64, f64)],
+        params: &'a [f64],
+        need_grad: bool,
+    ) -> Result<Self, String> {
+        let n_params = params.len();
+        let active = Self::filtered_active(pdf.active_params(), n_params);
+        let compute_grad = need_grad && !active.is_empty();
+        if pdf.has_constant_norm(domain.len()) {
+            let mut z_grad_full = if compute_grad {
+                vec![0.0_f64; n_params]
+            } else {
+                Vec::new()
+            };
+            let z = pdf.integral_and_grad(domain, params, &mut z_grad_full)?;
+            if !z.is_finite() || z <= 0.0 {
+                return Err(format!("PDF has non-positive normalization integral {z}"));
+            }
+            let z_grad = if compute_grad {
+                active.iter().map(|&idx| z_grad_full[idx]).collect()
+            } else {
+                Vec::new()
+            };
+            let hoisted = HoistedLeaf::try_build(pdf, params, compute_grad);
             Ok(Self {
                 params,
                 domain,
                 active,
                 kind: PreparedKind::Leaf {
                     pdf,
+                    hoisted,
                     z,
                     ln_z: z.ln(),
                     inv_z: 1.0 / z,
                     z_grad,
                 },
+            })
+        } else if pdf.is_pure_analytic_leaf()
+            && !pdf.active_params().iter().any(|&idx| idx >= n_params)
+            && any_leaf_pdf_param(pdf, &|r| {
+                !matches!(r, ParamRef::Const(_) | ParamRef::Param(_) | ParamRef::Obs(_))
+            })
+        {
+            let mut slots = Vec::new();
+            if let Some(rewritten) = map_leaf_pdf_params(pdf, &mut |r| match r {
+                ParamRef::Const(_) | ParamRef::Param(_) | ParamRef::Obs(_) => r.clone(),
+                _ if !r.uses_obs() => {
+                    if !compute_grad {
+                        let val = r.eval(params);
+                        if val.is_finite() {
+                            ParamRef::Const(val)
+                        } else {
+                            let idx = n_params + slots.len();
+                            slots.push(DynamicVirtualSlot::Dynamic(r));
+                            ParamRef::Param(idx)
+                        }
+                    } else if let Some((val, grad)) = try_hoist_param_grad(r, params) {
+                        if grad.is_empty() {
+                            ParamRef::Const(val)
+                        } else {
+                            let idx = n_params + slots.len();
+                            slots.push(DynamicVirtualSlot::Hoisted { val, grad });
+                            ParamRef::Param(idx)
+                        }
+                    } else {
+                        let idx = n_params + slots.len();
+                        slots.push(DynamicVirtualSlot::Dynamic(r));
+                        ParamRef::Param(idx)
+                    }
+                }
+                _ => {
+                    let idx = n_params + slots.len();
+                    slots.push(DynamicVirtualSlot::Dynamic(r));
+                    ParamRef::Param(idx)
+                }
+            }) {
+                return Ok(Self {
+                    params,
+                    domain,
+                    active,
+                    kind: PreparedKind::DynamicLeaf {
+                        rewritten: Box::new(rewritten),
+                        slots,
+                    },
+                });
+            }
+            Ok(Self {
+                params,
+                domain,
+                active,
+                kind: PreparedKind::Dynamic { pdf },
             })
         } else {
             Ok(Self {
@@ -3458,6 +4899,9 @@ impl<'a> PreparedPdf<'a> {
                 None => Ok(PreparedProdFactor::Prepared(Box::new(Self::new(
                     &f.pdf, domain, params, need_grad,
                 )?))),
+                Some(_) if f.pdf.is_pure_analytic_leaf() => Ok(PreparedProdFactor::Prepared(
+                    Box::new(Self::new(&f.pdf, domain, params, need_grad)?),
+                )),
                 Some(cobs) => Ok(PreparedProdFactor::Conditional {
                     pdf: &f.pdf,
                     cond_obs: cobs.as_slice(),
@@ -3528,9 +4972,14 @@ impl<'a> PreparedPdf<'a> {
                                 }),
                             }
                         } else {
+                            let f_active =
+                                Self::filtered_active(f.pdf.active_params(), params.len());
+                            let hoisted =
+                                HoistedLeaf::try_build(&f.pdf, params, need_grad && !f_active.is_empty());
                             ov_factors.push(PreparedOverlapFactor::UnnormLeaf {
                                 pdf: &f.pdf,
-                                active: Self::filtered_active(f.pdf.active_params(), params.len()),
+                                hoisted,
+                                active: f_active,
                             });
                         }
                     }
@@ -3994,12 +5443,41 @@ impl<'a> PreparedPdf<'a> {
     /// Evaluate the exact normalized density $p(x; \theta)$ without computing gradients.
     #[inline]
     pub fn eval(&self, x: &[f64], scratch: &mut PreparedScratch) -> Result<f64, String> {
-        self.eval_scaled_and_accum_grad(x, 0.0, scratch, &mut [])
+        match &self.kind {
+            PreparedKind::Gaussian {
+                obs_idx,
+                mu,
+                inv_sigma,
+                inv_z,
+                ..
+            } => {
+                let xv = x.get(*obs_idx).copied().unwrap_or(f64::NAN);
+                if !xv.is_finite() {
+                    return Ok(0.0);
+                }
+                let t = (xv - *mu) * (*inv_sigma);
+                Ok((-0.5 * t * t).exp() * (*inv_z))
+            }
+            PreparedKind::Exponential {
+                obs_idx,
+                lam,
+                inv_z,
+                ..
+            } => {
+                let xv = x.get(*obs_idx).copied().unwrap_or(f64::NAN);
+                if !xv.is_finite() {
+                    return Ok(0.0);
+                }
+                Ok((*lam * xv).exp() * (*inv_z))
+            }
+            _ => self.eval_scaled_and_accum_grad_other(x, 0.0, false, scratch, &mut []),
+        }
     }
 
     /// Evaluate the exact normalized density $p(x; \theta)$ in a single pass and accumulate
     /// `scale * \nabla_\theta p(x; \theta)` into `grad_out` (skipped when `scale == 0.0` or
     /// `grad_out.is_empty()`).
+    #[inline]
     pub fn eval_scaled_and_accum_grad(
         &self,
         x: &[f64],
@@ -4009,27 +5487,318 @@ impl<'a> PreparedPdf<'a> {
     ) -> Result<f64, String> {
         let want_grad = scale != 0.0 && !grad_out.is_empty() && !self.active.is_empty();
         match &self.kind {
+            PreparedKind::Gaussian {
+                obs_idx,
+                mu,
+                inv_sigma,
+                inv_z,
+                z_grad,
+                mean_grad,
+                sigma_grad,
+                ..
+            } => {
+                let xv = x.get(*obs_idx).copied().unwrap_or(f64::NAN);
+                if !xv.is_finite() {
+                    return Ok(0.0);
+                }
+                let t = (xv - *mu) * (*inv_sigma);
+                let val = (-0.5 * t * t).exp();
+                let p = val * (*inv_z);
+                if want_grad {
+                    let fac = scale * (*inv_z);
+                    if val > 0.0 {
+                        let t_inv_s = t * (*inv_sigma);
+                        accum_sparse(mean_grad, fac * val * t_inv_s, grad_out);
+                        accum_sparse(sigma_grad, fac * val * t * t_inv_s, grad_out);
+                    }
+                    let z_fac = fac * p;
+                    for (slot, &idx) in self.active.iter().enumerate() {
+                        if let Some(dst) = grad_out.get_mut(idx) {
+                            *dst -= z_fac * z_grad[slot];
+                        }
+                    }
+                }
+                Ok(p)
+            }
+            PreparedKind::Exponential {
+                obs_idx,
+                lam,
+                inv_z,
+                z_grad,
+                lam_grad,
+                ..
+            } => {
+                let xv = x.get(*obs_idx).copied().unwrap_or(f64::NAN);
+                if !xv.is_finite() {
+                    return Ok(0.0);
+                }
+                let val = (*lam * xv).exp();
+                let p = val * (*inv_z);
+                if want_grad {
+                    let fac = scale * (*inv_z);
+                    if val.is_finite() {
+                        accum_sparse(lam_grad, fac * xv * val, grad_out);
+                    }
+                    let z_fac = fac * p;
+                    for (slot, &idx) in self.active.iter().enumerate() {
+                        if let Some(dst) = grad_out.get_mut(idx) {
+                            *dst -= z_fac * z_grad[slot];
+                        }
+                    }
+                }
+                Ok(p)
+            }
+            _ => self.eval_scaled_and_accum_grad_other(x, scale, want_grad, scratch, grad_out),
+        }
+    }
+
+    fn eval_scaled_and_accum_grad_other(
+        &self,
+        x: &[f64],
+        scale: f64,
+        want_grad: bool,
+        scratch: &mut PreparedScratch,
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        match &self.kind {
+            PreparedKind::Gaussian { .. } | PreparedKind::Exponential { .. } => {
+                self.eval_scaled_and_accum_grad(x, scale, scratch, grad_out)
+            }
             PreparedKind::Leaf {
                 pdf,
+                hoisted,
                 inv_z,
                 z_grad,
                 ..
             } => {
+                let (eff_pdf, eff_params, hoisted_grads): (&Pdf, &[f64], &[SparseGrad]) =
+                    match hoisted {
+                        Some(h) => (&h.pdf, h.eff_params(self.params), &h.hoisted_grads),
+                        None => (pdf, self.params, &[]),
+                    };
                 if !want_grad {
-                    return Ok(pdf.eval_unnorm_and_grad(x, self.params, &mut []) * (*inv_z));
+                    return Ok(eff_pdf.eval_unnorm_and_grad(x, eff_params, &mut []) * (*inv_z));
                 }
-                scratch.ensure_leaf_len(self.params.len());
+                let n_params = self.params.len();
+                let n_hoisted = hoisted_grads.len();
+                let leaf_grad = scratch.leaf_grad_mut(n_params + n_hoisted);
                 for &idx in &self.active {
-                    scratch.leaf_grad[idx] = 0.0;
+                    leaf_grad[idx] = 0.0;
                 }
-                let g = pdf.eval_unnorm_and_grad(x, self.params, &mut scratch.leaf_grad);
+                leaf_grad[n_params..(n_params + n_hoisted)].fill(0.0);
+                let g = eff_pdf.eval_unnorm_and_grad(x, eff_params, leaf_grad);
+                for (off, hgrad) in hoisted_grads.iter().enumerate() {
+                    let adj = leaf_grad[n_params + off];
+                    if adj != 0.0 {
+                        accum_sparse(hgrad, adj, leaf_grad);
+                    }
+                }
                 let p = g * (*inv_z);
                 let fac = scale * (*inv_z);
                 for (slot, &idx) in self.active.iter().enumerate() {
                     if let Some(dst) = grad_out.get_mut(idx) {
-                        *dst += fac * (scratch.leaf_grad[idx] - p * z_grad[slot]);
+                        *dst += fac * (leaf_grad[idx] - p * z_grad[slot]);
                     }
                 }
+                Ok(p)
+            }
+            PreparedKind::Generic {
+                pdf,
+                args,
+                const_norm,
+            } => {
+                if let Some(cn) = const_norm {
+                    if !want_grad {
+                        let PreparedScratch {
+                            expr_scratch,
+                            expr_args,
+                            expr_local_grad,
+                            ..
+                        } = scratch;
+                        let g = eval_generic_unnorm(
+                            pdf,
+                            args,
+                            x,
+                            self.params,
+                            false,
+                            expr_scratch,
+                            expr_args,
+                            expr_local_grad,
+                            &mut [],
+                        );
+                        return Ok(g * cn.inv_z);
+                    }
+                    let (leaf_grad, expr_scratch, expr_args, expr_local_grad) =
+                        scratch.split_for_generic(self.params.len());
+                    for &idx in &self.active {
+                        leaf_grad[idx] = 0.0;
+                    }
+                    let g = eval_generic_unnorm(
+                        pdf,
+                        args,
+                        x,
+                        self.params,
+                        true,
+                        expr_scratch,
+                        expr_args,
+                        expr_local_grad,
+                        leaf_grad,
+                    );
+                    let p = g * cn.inv_z;
+                    let fac = scale * cn.inv_z;
+                    for (slot, &idx) in self.active.iter().enumerate() {
+                        if let Some(dst) = grad_out.get_mut(idx) {
+                            *dst += fac * (leaf_grad[idx] - p * cn.z_grad[slot]);
+                        }
+                    }
+                    Ok(p)
+                } else if !want_grad {
+                    let PreparedScratch {
+                        expr_scratch,
+                        expr_args,
+                        expr_local_grad,
+                        ..
+                    } = scratch;
+                    let val = eval_generic_unnorm(
+                        pdf,
+                        args,
+                        x,
+                        self.params,
+                        false,
+                        expr_scratch,
+                        expr_args,
+                        expr_local_grad,
+                        &mut [],
+                    );
+                    let z = pdf.integral_and_grad_at(x, self.domain, self.params, &mut [])?;
+                    if !z.is_finite() || z <= 0.0 {
+                        return Err(format!("PDF has non-positive normalization integral {z}"));
+                    }
+                    Ok(val / z)
+                } else {
+                    let mut gx = scratch.take_frame(self.params.len());
+                    let mut gz = scratch.take_frame(self.params.len());
+                    for &idx in &self.active {
+                        gx[idx] = 0.0;
+                        gz[idx] = 0.0;
+                    }
+                    let val = eval_generic_unnorm(
+                        pdf,
+                        args,
+                        x,
+                        self.params,
+                        true,
+                        &mut scratch.expr_scratch,
+                        &mut scratch.expr_args,
+                        &mut scratch.expr_local_grad,
+                        &mut gx,
+                    );
+                    let z = match pdf.integral_and_grad_at(x, self.domain, self.params, &mut gz) {
+                        Ok(zv) if zv.is_finite() && zv > 0.0 => zv,
+                        Ok(zv) => {
+                            scratch.return_frame(gx);
+                            scratch.return_frame(gz);
+                            return Err(format!("PDF has non-positive normalization integral {zv}"));
+                        }
+                        Err(e) => {
+                            scratch.return_frame(gx);
+                            scratch.return_frame(gz);
+                            return Err(e);
+                        }
+                    };
+                    let p = val / z;
+                    let fac = scale / z;
+                    for &idx in &self.active {
+                        if let Some(dst) = grad_out.get_mut(idx) {
+                            *dst += fac * (gx[idx] - p * gz[idx]);
+                        }
+                    }
+                    scratch.return_frame(gx);
+                    scratch.return_frame(gz);
+                    Ok(p)
+                }
+            }
+            PreparedKind::DynamicLeaf { rewritten, slots } => {
+                let n_params = self.params.len();
+                let total_len = n_params + slots.len();
+                if scratch.dyn_params.len() < total_len {
+                    scratch.dyn_params.resize(total_len, 0.0);
+                }
+                for &idx in &self.active {
+                    scratch.dyn_params[idx] = self.params[idx];
+                }
+                for (off, slot) in slots.iter().enumerate() {
+                    scratch.dyn_params[n_params + off] = match slot {
+                        DynamicVirtualSlot::Hoisted { val, .. } => *val,
+                        DynamicVirtualSlot::Dynamic(r) => r.eval_at(x, self.params),
+                    };
+                }
+                if !want_grad {
+                    let eff_params = &scratch.dyn_params[..total_len];
+                    let val = rewritten.eval_unnorm_and_grad(x, eff_params, &mut []);
+                    let z = rewritten.integral_and_grad_at(x, self.domain, eff_params, &mut [])?;
+                    if !z.is_finite() || z <= 0.0 {
+                        return Err(format!("PDF has non-positive normalization integral {z}"));
+                    }
+                    return Ok(val / z);
+                }
+                let mut gx = scratch.take_frame(total_len);
+                let mut gz = scratch.take_frame(total_len);
+                for &idx in &self.active {
+                    gx[idx] = 0.0;
+                    gz[idx] = 0.0;
+                }
+                for s in n_params..total_len {
+                    gx[s] = 0.0;
+                    gz[s] = 0.0;
+                }
+                let val = rewritten.eval_unnorm_and_grad(x, &scratch.dyn_params[..total_len], &mut gx);
+                let z = match rewritten.integral_and_grad_at(
+                    x,
+                    self.domain,
+                    &scratch.dyn_params[..total_len],
+                    &mut gz,
+                ) {
+                    Ok(zv) if zv.is_finite() && zv > 0.0 => zv,
+                    Ok(zv) => {
+                        scratch.return_frame(gx);
+                        scratch.return_frame(gz);
+                        return Err(format!("PDF has non-positive normalization integral {zv}"));
+                    }
+                    Err(e) => {
+                        scratch.return_frame(gx);
+                        scratch.return_frame(gz);
+                        return Err(e);
+                    }
+                };
+                let p = val / z;
+                let fac = scale / z;
+                for &idx in &self.active {
+                    if let Some(dst) = grad_out.get_mut(idx) {
+                        *dst += fac * (gx[idx] - p * gz[idx]);
+                    }
+                }
+                for (off, slot) in slots.iter().enumerate() {
+                    let adj = fac * (gx[n_params + off] - p * gz[n_params + off]);
+                    if adj != 0.0 {
+                        match slot {
+                            DynamicVirtualSlot::Hoisted { grad, .. } => {
+                                accum_sparse(grad, adj, grad_out);
+                            }
+                            DynamicVirtualSlot::Dynamic(r) => {
+                                r.accum_grad_at_with_scratch(
+                                    x,
+                                    self.params,
+                                    adj,
+                                    grad_out,
+                                    &mut scratch.expr_scratch,
+                                );
+                            }
+                        }
+                    }
+                }
+                scratch.return_frame(gx);
+                scratch.return_frame(gz);
                 Ok(p)
             }
             PreparedKind::Add {
@@ -4763,16 +6532,118 @@ impl<'a> PreparedPdf<'a> {
         let mut x_buf = vec![0.0_f64; columns.len()];
         let mut scratch = PreparedScratch::new(self.params.len());
 
+        // Fast specialized single-pass loops for constant-norm Gaussian and Exponential
+        // (defer grad Z subtraction until once after the event loop).
+        if let PreparedKind::Gaussian {
+            obs_idx,
+            mu,
+            inv_sigma,
+            z,
+            ln_z,
+            z_grad,
+            mean_grad,
+            sigma_grad,
+            ..
+        } = &self.kind
+        {
+            let Some(&col) = columns.get(*obs_idx) else {
+                return Err("non-positive unnormalized PDF value 0 at event 0".into());
+            };
+            let mut total_ll = 0.0_f64;
+            let mut sum_w = 0.0_f64;
+            for (e, &xv) in col.iter().enumerate() {
+                let we = weights.map_or(1.0, |w| w[e]);
+                if !xv.is_finite() {
+                    return Err(format!("non-positive unnormalized PDF value 0 at event {e}"));
+                }
+                let t = (xv - *mu) * (*inv_sigma);
+                let g = (-0.5 * t * t).exp();
+                if !g.is_finite() || g <= 0.0 {
+                    return Err(format!(
+                        "non-positive unnormalized PDF value {g} at event {e}"
+                    ));
+                }
+                total_ll += we * (-0.5 * t * t - *ln_z);
+                sum_w += we;
+                if want_grad && we != 0.0 {
+                    let t_inv_s = t * (*inv_sigma);
+                    accum_sparse(mean_grad, we * t_inv_s, grad_out);
+                    accum_sparse(sigma_grad, we * t * t_inv_s, grad_out);
+                }
+            }
+            if want_grad {
+                let fac = sum_w / *z;
+                for (slot, &idx) in self.active.iter().enumerate() {
+                    if let Some(dst) = grad_out.get_mut(idx) {
+                        *dst -= fac * z_grad[slot];
+                    }
+                }
+            }
+            return Ok(total_ll);
+        }
+
+        if let PreparedKind::Exponential {
+            obs_idx,
+            lam,
+            z,
+            ln_z,
+            z_grad,
+            lam_grad,
+            ..
+        } = &self.kind
+        {
+            let Some(&col) = columns.get(*obs_idx) else {
+                return Err("non-positive unnormalized PDF value 0 at event 0".into());
+            };
+            let mut total_ll = 0.0_f64;
+            let mut sum_w = 0.0_f64;
+            for (e, &xv) in col.iter().enumerate() {
+                let we = weights.map_or(1.0, |w| w[e]);
+                if !xv.is_finite() {
+                    return Err(format!("non-positive unnormalized PDF value 0 at event {e}"));
+                }
+                let lx = *lam * xv;
+                let g = lx.exp();
+                if !g.is_finite() || g <= 0.0 {
+                    return Err(format!(
+                        "non-positive unnormalized PDF value {g} at event {e}"
+                    ));
+                }
+                total_ll += we * (lx - *ln_z);
+                sum_w += we;
+                if want_grad && we != 0.0 {
+                    accum_sparse(lam_grad, we * xv, grad_out);
+                }
+            }
+            if want_grad {
+                let fac = sum_w / *z;
+                for (slot, &idx) in self.active.iter().enumerate() {
+                    if let Some(dst) = grad_out.get_mut(idx) {
+                        *dst -= fac * z_grad[slot];
+                    }
+                }
+            }
+            return Ok(total_ll);
+        }
+
         // Fast specialized single-pass loop for constant-norm leaf PDFs (defers grad Z subtraction
         // until once after the event loop).
         if let PreparedKind::Leaf {
             pdf,
+            hoisted,
             z,
             ln_z,
             z_grad,
             ..
         } = &self.kind
         {
+            let (eff_pdf, eff_params, hoisted_grads): (&Pdf, &[f64], &[SparseGrad]) =
+                match hoisted {
+                    Some(h) => (&h.pdf, h.eff_params(self.params), &h.hoisted_grads),
+                    None => (pdf, self.params, &[]),
+                };
+            let n_params = self.params.len();
+            let n_hoisted = hoisted_grads.len();
             let mut total_ll = 0.0_f64;
             let mut sum_w = 0.0_f64;
             for e in 0..n_events {
@@ -4781,25 +6652,33 @@ impl<'a> PreparedPdf<'a> {
                     x_buf[c] = col[e];
                 }
                 if want_grad && we != 0.0 {
+                    let leaf_grad = scratch.leaf_grad_mut(n_params + n_hoisted);
                     for &idx in &self.active {
-                        scratch.leaf_grad[idx] = 0.0;
+                        leaf_grad[idx] = 0.0;
                     }
-                    let g = pdf.eval_unnorm_and_grad(&x_buf, self.params, &mut scratch.leaf_grad);
+                    leaf_grad[n_params..(n_params + n_hoisted)].fill(0.0);
+                    let g = eff_pdf.eval_unnorm_and_grad(&x_buf, eff_params, leaf_grad);
                     if !g.is_finite() || g <= 0.0 {
                         return Err(format!(
                             "non-positive unnormalized PDF value {g} at event {e}"
                         ));
+                    }
+                    for (off, hgrad) in hoisted_grads.iter().enumerate() {
+                        let adj = leaf_grad[n_params + off];
+                        if adj != 0.0 {
+                            accum_sparse(hgrad, adj, leaf_grad);
+                        }
                     }
                     total_ll += we * (g.ln() - *ln_z);
                     sum_w += we;
                     let fac = we / g;
                     for &idx in &self.active {
                         if let Some(dst) = grad_out.get_mut(idx) {
-                            *dst += fac * scratch.leaf_grad[idx];
+                            *dst += fac * leaf_grad[idx];
                         }
                     }
                 } else {
-                    let g = pdf.eval_unnorm_and_grad(&x_buf, self.params, &mut []);
+                    let g = eff_pdf.eval_unnorm_and_grad(&x_buf, eff_params, &mut []);
                     if !g.is_finite() || g <= 0.0 {
                         return Err(format!(
                             "non-positive unnormalized PDF value {g} at event {e}"
@@ -4814,6 +6693,88 @@ impl<'a> PreparedPdf<'a> {
                 for (slot, &idx) in self.active.iter().enumerate() {
                     if let Some(dst) = grad_out.get_mut(idx) {
                         *dst -= fac * z_grad[slot];
+                    }
+                }
+            }
+            return Ok(total_ll);
+        }
+
+        // Fast specialized single-pass loop for constant-norm GenericPdf (zero per-event allocs).
+        if let PreparedKind::Generic {
+            pdf,
+            args,
+            const_norm: Some(cn),
+        } = &self.kind
+        {
+            let mut total_ll = 0.0_f64;
+            let mut sum_w = 0.0_f64;
+            for e in 0..n_events {
+                let we = weights.map_or(1.0, |w| w[e]);
+                for (c, col) in columns.iter().enumerate() {
+                    x_buf[c] = col[e];
+                }
+                if want_grad && we != 0.0 {
+                    let (leaf_grad, expr_scratch, expr_args, expr_local_grad) =
+                        scratch.split_for_generic(self.params.len());
+                    for &idx in &self.active {
+                        leaf_grad[idx] = 0.0;
+                    }
+                    let g = eval_generic_unnorm(
+                        pdf,
+                        args,
+                        &x_buf,
+                        self.params,
+                        true,
+                        expr_scratch,
+                        expr_args,
+                        expr_local_grad,
+                        leaf_grad,
+                    );
+                    if !g.is_finite() || g <= 0.0 {
+                        return Err(format!(
+                            "non-positive unnormalized PDF value {g} at event {e}"
+                        ));
+                    }
+                    total_ll += we * (g.ln() - cn.ln_z);
+                    sum_w += we;
+                    let fac = we / g;
+                    for &idx in &self.active {
+                        if let Some(dst) = grad_out.get_mut(idx) {
+                            *dst += fac * leaf_grad[idx];
+                        }
+                    }
+                } else {
+                    let PreparedScratch {
+                        expr_scratch,
+                        expr_args,
+                        expr_local_grad,
+                        ..
+                    } = &mut scratch;
+                    let g = eval_generic_unnorm(
+                        pdf,
+                        args,
+                        &x_buf,
+                        self.params,
+                        false,
+                        expr_scratch,
+                        expr_args,
+                        expr_local_grad,
+                        &mut [],
+                    );
+                    if !g.is_finite() || g <= 0.0 {
+                        return Err(format!(
+                            "non-positive unnormalized PDF value {g} at event {e}"
+                        ));
+                    }
+                    total_ll += we * (g.ln() - cn.ln_z);
+                    sum_w += we;
+                }
+            }
+            if want_grad {
+                let fac = sum_w / cn.z;
+                for (slot, &idx) in self.active.iter().enumerate() {
+                    if let Some(dst) = grad_out.get_mut(idx) {
+                        *dst -= fac * cn.z_grad[slot];
                     }
                 }
             }
