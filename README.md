@@ -2,7 +2,7 @@
 
 Pure safe Rust (`#![forbid(unsafe_code)]`) CMS Combine statistical analysis and combination engine: maximum-likelihood fits, pulls, pre/post-fit yields, parallel profile-likelihood impacts, `AsymptoticLimits`, parallel `HybridNew`, discovery significances, goodness-of-fit, Bayesian & HMC credible intervals, `RooMultiPdf` discrete profiling, HS3 `v0.2` / `pyhf` interoperability, CMS Simplified Likelihoods (`SLv1`/`SLv2`), and publication-ready plots — with **zero ROOT or CMSSW installation**. Binary ROOT shape histograms and supported `RooWorkspace` files are read directly (and ROOT limit/diagnostic output files are written directly) via [`hep-root`](https://crates.io/crates/hep-root) `0.8.0`; `RooWorkspace` inputs are read (not written back as binary `.root` workspaces) and exported to HS3 `v0.2` JSON or declarative TOML.
 
-`hep-combine` implements the CMS Combine likelihood (CLI option surface tracks Combine `v10.3.1` / `v11.1.0`; stored numerical oracles are measured against live CMS Combine `v10.3.1`, ROOT `6.34.10`). On the tracked synthetic 500-bin / 545-parameter benchmark card (`examples/scale_500bin/card.txt`, Apple Silicon), a full global fit takes **42.2 ms**, `AsymptoticLimits` takes **0.23 s** wall, and parallel 44-nuisance `impacts` takes **0.27 s** wall. Matrix-free exact Hessian-vector products (`krylov-fit`, `global-impacts --krylov`, exact full Hessian, `LinearNewton` impacts, lower-envelope-checked predictor-corrector tangent continuation scans, and adjoint implicit differentiation `dZ_0/d(yield)`) avoid finite-difference step tuning and dense $N \times N$ allocation on high-dimensional models. It provides a Combine-style `combine` CLI mode, 41 native single-step subcommands (including shared-background `signal-grid` mass scans), a SemVer-stable `2.0` Rust library facade (`hep_combine::api`) with FIPS 180-4 SHA-256 run provenance, GIL-released Python bindings (`bindings/python/`), and a frozen v0.2 pure-Python reference package (`python/`, `hep-combine-ref`).
+`hep-combine` implements the CMS Combine likelihood (CLI option surface tracks Combine `v10.3.1` / `v11.1.0`; stored numerical oracles are measured against live CMS Combine `v10.3.1`, ROOT `6.34.10`). On the tracked synthetic 500-bin / 545-parameter benchmark card (`examples/scale_500bin/card.txt`, Apple Silicon), a full global fit takes **15 ms** (**10.8 ms** warm), `AsymptoticLimits` takes **0.13 s**, and parallel 44-nuisance `impacts` takes **0.13 s**. Matrix-free exact Hessian-vector products (`krylov-fit`, `global-impacts --krylov`, exact full Hessian, `LinearNewton` impacts, lower-envelope-checked predictor-corrector tangent continuation scans, and adjoint implicit differentiation `dZ_0/d(yield)`) avoid finite-difference step tuning and dense $N \times N$ allocation on high-dimensional models. It provides a Combine-style `combine` CLI mode, 41 native single-step subcommands (including shared-background `signal-grid` mass scans), a SemVer-stable `2.x` Rust library facade (`hep_combine::api`) with portable exact HS3 `v0.2` (`pyhs3`/JAX + ROOT verified) and FIPS 180-4 SHA-256 run provenance, GIL-released Python bindings (`bindings/python/`), and a frozen v0.2 pure-Python reference package (`python/`, `hep-combine-ref`).
 
 Minimum Rust version: `1.91`. The `plots` feature (vector PDF/SVG and PNG rendering via bundled DejaVu Sans fonts) is enabled by default; pass `--no-default-features` for a leaner headless build. Parallel runs are bit-reproducible per platform (independent of `rayon` thread count; minor ULP differences across OS/architecture `libm` implementations can shift MCMC trajectories). *(Previously published as `cardfit` through `0.3.0` and `combine-fit` through `0.3.2`.)*
 
@@ -137,7 +137,7 @@ The repository also includes the pure-Python reference package `hep-combine-ref`
 
 CLI option semantics track CMS Combine `v10.3.1` / `v11.1.0`; all stored numerical oracles in this repository are measured against live **CMS Combine `v10.3.1`** (`ROOT 6.34.10` / `6.30.07`). The suite is verified in CI via `cargo test --locked --all-targets` and `cargo test --doc --locked` (over 930 tracked unit, integration, and live Combine/ROOT oracle tests across 86+ tracked test binaries; 0 failed, 4 wall-clock benchmark assertions marked `#[ignore]`).
 
-### 5.1 Repo-reproducible validation (`hep-combine 2.0.0`, CI-verified)
+### 5.1 Repo-reproducible validation (`hep-combine 2.1.0`, CI-verified)
 
 Every row below is directly reproducible from this repository via `cargo test --locked`:
 
@@ -145,23 +145,23 @@ Every row below is directly reproducible from this repository via `cargo test --
 |---|---|---|
 | `tests/vectors/scale_500bin_combine_oracle.json` (`examples/scale_500bin/card.txt`) | Live CMS Combine `v10.3.1` (`ROOT 6.34.10`, tightened `--rRelAcc 1e-5 --rAbsAcc 1e-6 --cminDefaultMinimizerTolerance 1e-4`), 10 channels / 500 bins / 545 params | `fit` `r_hat`: `3.95e-5` rel vs `FitDiagnostics` (`8.12e-6` vs `MultiDimFit`), `ΔNLL` `3.74e-8` rel, Hesse `r_err` `4.79e-4` rel; `AsymptoticLimits` obs `1.64e-6` rel (`1.088450` vs `1.088452`), exp max `2.97e-5` rel (`exp0 = 0.514589`); `Significance` obs `8.41e-8` rel / exp `7.90e-8` rel; 10-pt 1D grid max `ΔNLL` `1.17e-6` abs (`1.01e-5` rel); top-3 `Impacts` max `Δr` `1.62e-4` abs |
 | `tests/vectors/combine_oracle_manifest.json` (`tests/v110_oracle_tiers.rs`) | 16 live CMS Combine `v10.3.1` (`CMSSW_14_1_0_pre4`, `ROOT 6.30.07`) entries (counting, shape, `autoMCStats`, pinned BB-lite, masked channels, unbinned Asimov, `HybridNew`, 2-POI `multiSignalModel`, `RooMultiPdf`) | All 16 entries pass in CI (`0.5%`–`5%` tolerances; `9%` on `-2σ` discrete expected limit; `0.025` abs on `HybridNew` `CLs`) |
-| `tests/wave3a_arch_schema.rs` | Live `ROOT 6.34` `RooJSONFactoryWSTool::importJSON` / `exportJSON` bidirectional HS3 `v0.2` round-trip | Parametric & binned HistFactory HS3 round-trip passes when PyROOT is installed (skips gracefully when absent) |
+| `tests/wave3a_arch_schema.rs`, `tests/pyhs3_interop.rs` | Live `ROOT 6.34`/`6.38` `RooJSONFactoryWSTool` & live `pyhs3` (`0.4.2` / HEAD, JAX `x64`) HS3 `v0.2` round-trip | Parametric & binned HistFactory HS3 parity (`|ΔNLL| ≤ 7.6e-12` vs `pyhs3` incl. 160-γ `autoMCStats` & negative pulls; `0.0` vs ROOT; auto-skips when absent) |
 | `tests/validate.rs` | Hand-derived `tests/vectors/validate/official.json` (CombineHarvester `ValidationTools.cc` rules; not a stored `ValidateDatacards.py` transcript) | Exact match against committed `official.json` |
 | `tests/hep_combine.rs`, `tests/stats.rs` | Pure-Python reference `hep-combine-ref` (`python/`, frozen at `v0.2` rules) | `<= 1e-12` on the core reference card |
 
 ### 5.2 Repo-reproducible benchmarks (`examples/scale_500bin/card.txt`)
 
-Measured with `cargo run --release --example bench_scale` on `examples/scale_500bin/card.txt` (500 bins, 3,000 cells, 45 explicit parameters + 500 Barlow–Beeston-lite bins, Apple Silicon 10-thread `rayon` pool, median of 8 runs on an idle machine):
+Measured with `cargo run --release --example bench_scale` on `examples/scale_500bin/card.txt` (500 bins, 3,000 cells, 45 explicit parameters + 500 Barlow–Beeston-lite bins, Apple Silicon 10-thread `rayon` pool, `v2.1.0`):
 
 | Benchmark (`bench_scale`) | Measured Time | Notes |
 |---|---|---|
-| Global ML `fit` | **42.2 ms** | `r = 0.609329 ± 0.273434`, `NLL = -190360.639134` |
-| Kernel `Model::nll()` vs `Model::nll_and_grad()` | **58.8 µs** vs **139.7 µs** | **2.38×** value-only speedup |
-| 8-pt fixed-`r` profile scan (`fit::minimize` + exact HVP `Metric`) | **32.0 ms** (**4.00 ms/pt**) | **24.88** mean evals/pt; metric build **1.99 ms** |
-| `AsymptoticLimits` (obs + 5 expected quantiles) | **223 ms** (`0.23 s` CLI wall / `0.28 s` user) | `obs = 1.088450`, `exp0 = 0.514589` (`1.6e-6`–`3.0e-5` rel vs Combine `v10.3.1`) |
-| Full `Impacts` (44 nuisances, `rayon`-parallel with shared `Metric`) | **262 ms** (`0.27 s` CLI wall / `1.61 s` user) | Exact $\Delta\mathrm{NLL} = 0.5$ profile intervals |
-| 50-pt 1D `MultiDimFit` grid (`r in [0, 2]`) | **112.4 ms** (**2.25 ms/pt**) | `50/50` converged |
-| 500-toy `HybridNew` single point (`r = 1.0`, seed `123456`) | **2.11 s** | `CLs = 0.11585 ± 0.01557` |
+| Global ML `fit` | **15.0 ms** (**10.8 ms** warm) | `r = 0.609339 ± 0.273435`, `NLL = -190360.639134`, `EDM = 1.84e-24` |
+| Kernel `Model::nll()` vs `Model::nll_and_grad()` | **24.5 µs** vs **69.2 µs** | **2.82×** value-only speedup (`LnnGroups` compression) |
+| 8-pt fixed-`r` profile scan (`fit::minimize` + exact HVP `Metric`) | **15.8 ms** (**1.98 ms/pt**) | `27.1` mean evals/pt; metric build **1.2–1.6 ms** |
+| `AsymptoticLimits` (obs + 5 expected quantiles) | **125 ms** | `obs = 1.088451`, `exp0 = 0.514590` (`1.6e-6`–`3.0e-5` rel vs Combine `v10.3.1`) |
+| Full `Impacts` (44 nuisances, `rayon`-parallel with shared `Metric`) | **133 ms** | Exact $\Delta\mathrm{NLL} = 0.5$ profile intervals |
+| 50-pt 1D `MultiDimFit` grid (`r in [0, 2]`) | **41.4 ms** (**0.83 ms/pt**) | `50/50` converged |
+| 500-toy `HybridNew` single point (`r = 1.0`, seed `123456`) | **2.61 s** | `CLs = 0.11585 ± 0.01557` |
 
 ### 5.3 Historical measurements (external/private cards, not in repository)
 

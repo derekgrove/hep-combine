@@ -6,6 +6,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [2.1.0] - 2026-12-18
+
+### Added
+
+- **Portable exact HS3 `v0.2` export & live `pyhs3` interoperability (`PROP-05`):**
+  - Default `Hs3ExportProfile::PortableExact` (`model_to_hs3`, `api::export_hs3`, `api::export_hs3_with_profile`, `Model.export_hs3`, `Model.export_hs3_with_warnings`) produces normative HS3 `v0.2` JSON verified live against both `pyhs3 0.4.2` and `pyhs3 HEAD` (JAX `x64`, `max |ΔNLL| ≤ 7.6e-12` across asymmetric `lnN`, shape morphing, negative shape pulls, and 160-γ `autoMCStats`, with finite `jax.grad` and `jax.hessian` at knots `θ = -0.5, 0, +0.5`) as well as live ROOT `RooJSONFactoryWSTool` (`|ΔNLL| = 0.0`).
+  - Encodes asymmetric `lnN` via signature-grouped, branch-free quintic smoothstep `generic_function` (`normfactor` / `shapefactor`) + explicit `gaussian_dist` constraints, Gaussian `autoMCStats` via `barlow_beeston_method: "full"` per-sample γ + nominal/zero-nominal `{proc}__shape` twin split for shape-morphed MC-stat processes, and bifurcated `param` constraints via branch-free `generic_dist`.
+  - Quarantines all Combine round-trip metadata under `misc.hep_combine` guarded by a FIPS 180-4 `normative_sha256` digest of canonical normative JSON (with automatic normative-only import fallback on tamper/edit), emits named variables and `pow(x, y)` (no `@k`, `^`, `?:`, or scientific-notation literals that trip ROOT's formula parser), and keeps the strict `hs3_version: "0.2"` gate (rejecting `"0.3"`). Also provides `Hs3ExportProfile::CompactApprox` (with explicit approximation warning) and `Hs3ExportProfile::LegacyInline` for transition.
+  - Added `api::load_binned_hs3` and `api::load_binned_hs3_json` (Rust) plus `Model.load_hs3`, `Model.from_hs3_json`, `hep_combine.load_binned_hs3`, `hep_combine.load_binned_hs3_json`, and `Workspace.export_hs3_json(profile=...)` (Python).
+  - Added HS3 `v0.2` import support for `product`, `sum`, `interpolation`, `lognormal_dist` auxiliary constraints, optional `analyses`, and `pyhs3` `CMS::` aliases (`CMS::process_normalization`, `CMS::asympow`, `CMS::fastverticalinterphistpdf2`, `CMS::FastVerticalInterpHistPdf2D2`, `CMS::ggZZ_background_dist`, `CMS::qqZZ_background_dist`, `crystalball_doublesided_dist`).
+- **Kink-safe Hessian contract & diagnostics (`PROP-03`):**
+  - Added `HessianMethod` (`FdStraddle` / `Exact`), `KinkKind`, `KinkSite`, `Model::kink_report`, and `Model::kink_report_with_data` covering bifurcated constraints, BB-lite clamps and zero-count pin boundaries, `SumClamped` floors, exotic constraint boundaries, template `1e-9` clamp floors, and active parameter bounds.
+  - Added additive `hessian_method` and `kink_sites` fields to `FitResult` and `api::FitSummary` (plus `FitResult.hessian_method`, `FitResult.kink_sites`, and `Model.kink_report(...)` in Python). Reported covariances strictly remain `HessianMethod::FdStraddle` (never one-sided exact Hessians at kinks), and interior likelihood kinks within the FD step (`1e-5`) emit a diagnostic warning in `FitResult::warnings`.
+- **Kernel & expression scratch APIs (`PROP-02`, `PROP-04`, `PROP-07`):**
+  - Added `LnnGroups` (`Model::lnn_groups`, `Model::rebuild_lnn_groups`), `DualScratch` (`Model::new_dual_scratch`, `Model::eval_dual_with_scratch`, `Model::eval_dual_with_data`, `Model::eval_dual_with_data_and_scratch`), `krylov::exact_hessian_with_data`, and `formula::ExprScratch` / `Expr::eval_grad_into`.
+
+### Performance
+
+- **Two-phase minimization (`PROP-01`):** `fit_with` runs coarse offset-shifted Phase-1 L-BFGS-B (`ftol = 1e-7`, `max_iterations = 30`, keeping `FitResult::nll` strictly raw unshifted) followed by guarded exact-Hessian Newton polishing and final straddling FD covariance + consistent EDM recomputation (with clean full-budget fallback). Cuts `scale_500bin` `fit()` from `36.0 ms → 10.8 ms` (`3.3×`) and a 1,786-bin / 97-param CMS SUSY card (`card1`) from `1,055 ms → 207 ms` (`5.1×`) while reaching tighter NLL and EDM.
+- **`lnN` signature-group compression (`PROP-02`):** Compresses cells sharing identical canonical `(col, log_hi, log_lo)` signatures across all 4 binned evaluation paths (`eval_yield_forward_into`, `yield_reverse_pass_into`, `eval_nll_only_with_data`, `cell_coeffs`), cutting `scale_500bin` `nll_and_grad` from `124.6 µs → 63.1 µs` (`2.0×`) and `card1` from `1,701 µs → 883 µs` (`1.9×`) with bitwise-identical forward NLL and automatic invalidation on `Model::structure_mut()`.
+- **Warm `Metric` + `fit::minimize` in Minos & tracked-error grids (`PROP-06`):** `PoiProfile::at` / `FitDiagnostics` reuse a single warm `Metric::from_model` + `fit::minimize` (speeding up `scale_500bin` `FitDiagnostics` Minos `14.5×`, `715 ms → 49.5 ms`, and `card1` `pulls` `9.6×`, `12.4 s → 1.3 s`); `MultiDimFit` with `track_errors` runs `hesse_typed` once on the winning start.
+- **Unbinned `ParamRef` hoisting, zero-alloc `Expr` gradients & 10-core scaling (`PROP-04`):** Hoists compound non-observable `ParamRef`s in `PreparedPdf`, eliminates per-event `Vec` allocations via `Expr::eval_grad_into`, and switches unbinned parallel evaluation to deterministic thread-count-independent chunking with cache-line-aligned `rayon::map_init` worker scratch — cutting 1M-event Gaussian+Exp `nll_and_grad` on 10 cores from `27.1 ms → 3.95 ms` (`6.9×`, direct) and `44.4 ms → 4.79 ms` (`9.3×`, formula-derived; `9.5×` single-thread) while remaining 100% bitwise reproducible across thread counts.
+- **Optimizer & HVP scratch reuse (`PROP-07`):** Eliminated per-eval scratch churn across `fit.rs`, `krylov.rs` (`exact_hessian*` via `rayon::map_init`), `Metric::from_model`, `signal_grid.rs`, and `toys::test_stats`.
+
+### Fixed
+
+- **HS3 P0 import bug:** Stopped silently substituting `"1"` for missing or non-`generic_function` HS3 `functions` entries; unsupported/malformed functions now return a hard error.
+- **`ParamRef::uses_obs()` soundness:** `ParamRef::PdfIntegralRatio` now recursively checks whether its wrapped PDF depends on conditioning observables instead of unconditionally returning `false`.
+- **Residual FD cleanup (`PROP-03`):** Replaced finite-difference BB-lite Jacobians in `postfit_shapes.rs` with the exact chain rule (`bb_bin_sensitivity` + `sparse_yield_jacobian` into both `dnu_b/dtheta` and `dt_b/dtheta`, `< 1e-10` vs FD), replaced FD yield Jacobians in `bayesian::jeffreys_fisher_info` and `ccc`, and corrected stale `"exact"` doc comments over FD paths.
+
+---
+
 ## [2.0.1] - 2026-12-10
 
 ### Changed
